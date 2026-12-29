@@ -320,8 +320,11 @@ test('M1037 P1-2 coalesced full-page updateSubTexture: false mid-loop aborts mir
 // ---------------------------------------------------------------------------
 
 test('M1037 P1-3 unpackPinSection: pixelStorei throwing during pin never leaks outstanding-pin counter', () => {
-  for (const throwOnPinCall of [1, 6]) {
-    // throwOnPinCall=1 hits outer flush pin; 6 hits inner uploadSubRectNow pin.
+  // M23: a flush pins the UNPACK tuple once (outer section only — nested
+  // uploadSubRectNow sections reuse it), so the single pin sequence has 5
+  // calls (skipPixels, skipRows, flipY, premultiply, alignment). Throw on the
+  // first and on the last pin of that sequence.
+  for (const throwOnPinCall of [1, 5]) {
     const gl = unpackMockGl();
     const tm = createTextureManager({ gl });
     const texId = tm.createTexture({ width: 32, height: 32, format: 'r8', data: new Uint8Array(1024) });
@@ -439,12 +442,20 @@ test('M1037 unpack (P2-1): flush with multiple rects pins once (no per-rect rest
   gl.resetCalls();
   const res = tm.flushAtlasUploads();
   assert.equal(res.uploaded, 2);
-  // Each transfer is pinned; the caller tuple is rewritten exactly once at
-  // the end (nested sections do not restore between transfers).
+  // M23: nested uploadSubRectNow sections reuse the outer pin — the whole
+  // flush snapshots/pins the UNPACK tuple exactly once, every transfer runs
+  // pinned, and the caller tuple is rewritten exactly once at the end.
   const pins = gl.callsTo('pixelStorei').filter((c) => c.args[0] === GL.UNPACK_ALIGNMENT && c.args[1] === 1);
   const restores = gl.callsTo('pixelStorei').filter((c) => c.args[0] === GL.UNPACK_ALIGNMENT && c.args[1] === 8);
-  assert.equal(pins.length >= 2, true, 'every transfer pinned');
+  assert.equal(pins.length, 1, 'whole flush pins the UNPACK tuple once');
   assert.equal(restores.length, 1, 'exactly one outermost restore for the whole flush');
+  const uploads = tm.getTextureHandle(texId).subUploads.slice(-2);
+  assert.equal(uploads.length, 2, 'both transfers uploaded');
+  for (const up of uploads) {
+    assert.deepEqual(up.unpack, {
+      alignment: 1, skipPixels: 0, skipRows: 0, flipY: false, premultiplyAlpha: false,
+    }, 'every transfer runs under the pinned UNPACK tuple');
+  }
   assert.equal(gl.pixelStore.get(GL.UNPACK_ALIGNMENT), 8);
   assert.equal(gl.pixelStore.get(GL.UNPACK_FLIP_Y_WEBGL), true);
   tm.destroyAll();

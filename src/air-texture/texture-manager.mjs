@@ -57,13 +57,28 @@
 //   after every texSubImage2D succeeds (a `false` return counts as failure
 //   like a throw), and restores the exact unsent rects on failure so the
 //   next flush retries them verbatim.
-// - UNPACK save/restore: every pin section (createTexture upload,
-//   uploadSubRectNow, flushAtlasUploads*, immediate and coalesced
-//   updateSubTexture) snapshots the live caller UNPACK_FLIP_Y /
+// - UNPACK save/restore: the outermost pin section per upload operation
+//   (createTexture upload, uploadSubRectNow / flushAtlasUploads*, immediate
+//   and coalesced updateSubTexture) snapshots the live caller UNPACK_FLIP_Y /
 //   PREMULTIPLY / ALIGNMENT / SKIP_* tuple before pinning and restores it
-//   in a finally; nested sections restore once at the outermost exit.
-//   restoreUnpackState() remains an explicit escape hatch for hosts that
-//   batch several manager calls under one pin.
+//   in a finally; nested sections reuse the outer pin and restore once at
+//   the outermost exit. restoreUnpackState() remains an explicit escape
+//   hatch for hosts that batch several manager calls under one pin.
+//
+// M23: upload-state query and dirty-subrect cost reductions (contracts kept).
+// - Nested unpackPinSection/pboPinSection sections no longer re-query every
+//   UNPACK/PBO pname or re-issue pins per transfer: a multi-rect flush
+//   snapshots UNPACK once, snapshots/unbinds PIXEL_UNPACK_BUFFER once, and
+//   restores both once on exit.
+// - Idle flushAtlasUploads / flushBeforeDraw (nothing pending for the filter)
+//   returns zeros without touching GL state; the opt-in draw hook skips its
+//   UNPACK/PBO/primary-binding bracket when the batcher has no pending work.
+// - hasPendingAtlasUploads([texIdOrKey]) is an additive O(1)-ish pending probe.
+// - queueAtlasDirty blits full-row deferred pixel data straight from the
+//   caller buffer instead of allocating an intermediate tightly packed rect.
+// - createAtlasUploadBatcher caches the coalesced dirty snapshot across
+//   peek()/consume() (invalidated on every new mark, snapshots still cloned
+//   for isolation) and exposes hasAnyPending().
 //
 // M1463: upload GL-state convergence.
 // - Extended UNPACK tuple: when the context exposes UNPACK_ROW_LENGTH /
@@ -74,13 +89,14 @@
 //   host left at ROW_LENGTH=<page width> can no longer skew tightly packed
 //   sub-rect uploads. Minimal mocks that omit those constants keep the
 //   historical five-parameter pin sequence.
-// - PIXEL_UNPACK_BUFFER: every CPU texSubImage2D/texStorage2D bracket reads
-//   the live PIXEL_UNPACK_BUFFER_BINDING; if a PBO is bound (shared WebGL2
+// - PIXEL_UNPACK_BUFFER: the outermost CPU upload bracket reads the live
+//   PIXEL_UNPACK_BUFFER_BINDING once; if a PBO is bound (shared WebGL2
 //   context left one bound by other code) the manager unbinds it to null
 //   before texStorage2D/texSubImage2D and restores the exact previous binding
-//   in the finally (success, false-return or throw). CPU ArrayBufferView
-//   uploads never run while a PBO is bound (they would be misread as PBO
-//   offsets or throw INVALID_OPERATION).
+//   in the finally (success, false-return or throw). Nested per-rect
+//   sections reuse that bracket. CPU ArrayBufferView uploads never run while
+//   a PBO is bound (they would be misread as PBO offsets or throw
+//   INVALID_OPERATION).
 // - preserveGLState:true opt-in: upload paths also snapshot the caller's
 //   live primary TEXTURE_BINDING_2D before binding the upload target and
 //   restore it in the finally (success or throw), so an upload is invisible
@@ -910,20 +926,26 @@ export function createTextureManager(options = {}) {
   // section; done() restores the caller tuple exactly once when the last
   // nested section exits (including on throw). Nested pins (coalesced
   // full-page loop reusing uploadSubRectNow, draw hooks around a flush) must
-  // stay pinned for the outer section, so only the outermost exit restores.
+  // stay pinned for the outer section, so only the outermost exit restores —
+  // and only the outermost entry snapshots/re-pins the live UNPACK tuple;
+  // nested sections reuse the already-pinned tuple instead of re-querying
+  // every UNPACK pname and re-issuing every pin per transfer.
   function unpackPinSection() {
+    const nested = unpackPinsOutstanding > 0;
     unpackPinsOutstanding += 1;
-    try {
-      normalizeUnpackState();
-    } catch (err) {
-      // M1037 (P1-3): a throwing pixelStorei during the pin must not leak
-      // the outstanding-pin counter, or no later upload ever restores.
-      unpackPinsOutstanding -= 1;
-      if (unpackPinsOutstanding === 0) {
-        restoreCallerUnpackSnapshot();
-        callerUnpackSnapshot = null;
+    if (!nested) {
+      try {
+        normalizeUnpackState();
+      } catch (err) {
+        // M1037 (P1-3): a throwing pixelStorei during the pin must not leak
+        // the outstanding-pin counter, or no later upload ever restores.
+        unpackPinsOutstanding -= 1;
+        if (unpackPinsOutstanding === 0) {
+          restoreCallerUnpackSnapshot();
+          callerUnpackSnapshot = null;
+        }
+        throw err;
       }
-      throw err;
     }
     let done = false;
     return () => {
@@ -1065,6 +1087,30 @@ export function createTextureManager(options = {}) {
     } catch (_pboRestoreError) {
       // Best-effort restore: a failing PBO restore must never mask the upload result.
     }
+  }
+
+  // Nested PBO bracket mirroring unpackPinSection: the outermost section
+  // snapshots the live PIXEL_UNPACK_BUFFER_BINDING once (unbinding it for the
+  // whole upload interval when needed) and restores it once on exit; inner
+  // per-rect sections skip the redundant getParameter/bindBuffer churn.
+  let pboPinsOutstanding = 0;
+  let pboSnapHeld = null;
+
+  function pboPinSection() {
+    pboPinsOutstanding += 1;
+    if (pboPinsOutstanding === 1) pboSnapHeld = uploadPboSnapshot();
+    let done = false;
+    return () => {
+      if (done) return;
+      done = true;
+      pboPinsOutstanding -= 1;
+      if (pboPinsOutstanding <= 0) {
+        pboPinsOutstanding = 0;
+        const snap = pboSnapHeld;
+        pboSnapHeld = null;
+        restoreUploadPbo(snap);
+      }
+    };
   }
 
   // M1463: opt-in ambient primary-binding restore (preserveGLState:true).
@@ -1225,11 +1271,11 @@ export function createTextureManager(options = {}) {
     // M1037: the pin interval is exactly this upload; the finally restores
     // the caller's UNPACK_* tuple (on success, false-return and throw).
     const restoreUnpack = unpackPinSection();
-    let pboSnap = null;
+    let restorePbo = null;
     let savedPrimary = null;
     try {
     savedPrimary = capturePrimaryForUpload();
-    pboSnap = uploadPboSnapshot();
+    restorePbo = pboPinSection();
     withActiveUnit(0, () => {
       forceBindOnActiveUnit(rec.texId, rec.handle, 0);
       // M1037: a `false` return is failure exactly like a throw — do not
@@ -1245,7 +1291,7 @@ export function createTextureManager(options = {}) {
     });
     } finally {
       restorePrimaryForUpload(savedPrimary);
-      restoreUploadPbo(pboSnap);
+      if (restorePbo) restorePbo();
       restoreUnpack();
     }
     if (failed) return false;
@@ -1445,15 +1491,20 @@ export function createTextureManager(options = {}) {
       const originX = Math.floor(Number(rx));
       const originY = Math.floor(Number(ry));
       const dataRowStride = Math.max(1, Math.floor(rw));
-      const local = {
-        x: norm.x - originX,
-        y: norm.y - originY,
-        w: norm.w,
-        h: norm.h,
-      };
-      const tight = extractTightlyPackedSubRect(dataView, dataRowStride, local, bpp);
-      if (tight) {
-        blitIntoMirror(mirror, width, norm.x, norm.y, norm.w, norm.h, tight, norm.w, bpp);
+      const localX = norm.x - originX;
+      const localY = norm.y - originY;
+      if (localX === 0 && localY === 0 && norm.w === dataRowStride
+        && dataView.byteLength >= norm.w * norm.h * bpp) {
+        // Common case: the queued rect covers full data rows from the data
+        // origin — blit directly from the caller's buffer instead of
+        // allocating and copying an intermediate tightly packed sub-rect.
+        blitIntoMirror(mirror, width, norm.x, norm.y, norm.w, norm.h, dataView, dataRowStride, bpp);
+      } else {
+        const local = { x: localX, y: localY, w: norm.w, h: norm.h };
+        const tight = extractTightlyPackedSubRect(dataView, dataRowStride, local, bpp);
+        if (tight) {
+          blitIntoMirror(mirror, width, norm.x, norm.y, norm.w, norm.h, tight, norm.w, bpp);
+        }
       }
     }
     const added = atlasBatcher.markDirty(rec.texId, { x: rx, y: ry, w: rw, h: rh }, { width, height });
@@ -1462,19 +1513,32 @@ export function createTextureManager(options = {}) {
   }
 
   function flushAtlasUploadsInternal(texFilter) {
+    // Nothing pending for this filter: skip the GL state snapshot/pin/restore
+    // bracket entirely (an idle flush used to query and re-issue every UNPACK
+    // flag for zero transfers).
+    if (texFilter !== undefined) {
+      if (!atlasBatcher.hasPending(texFilter)) return { uploaded: 0, rects: 0, bytes: 0 };
+    } else if (!atlasBatcher.hasAnyPending()) {
+      return { uploaded: 0, rects: 0, bytes: 0 };
+    }
     // M1037: one pin section per flush; inner uploadSubRectNow sections stay
     // pinned (no restore/repin churn between transfers) and the caller
     // tuple lands back exactly once when the flush returns or throws.
     const restoreUnpack = unpackPinSection();
+    const restorePbo = pboPinSection();
     try {
       return flushAtlasUploadsInner(texFilter);
     } finally {
+      restorePbo();
       restoreUnpack();
     }
   }
 
   function flushAtlasUploadsInner(texFilter) {
-    const keys = atlasBatcher.pendingKeys();
+    // Filtered flushes (per-atlas-page flushAtlasUploads(texId) calls from the
+    // glyph uploader) only need to visit that texture: skip building/scanning
+    // the full pending-key list when nothing is queued for it.
+    const keys = texFilter !== undefined ? [texFilter] : atlasBatcher.pendingKeys();
     if (keys.length === 0) return { uploaded: 0, rects: 0, bytes: 0 };
     let uploaded = 0;
     let rects = 0;
@@ -1609,6 +1673,9 @@ export function createTextureManager(options = {}) {
         }
         if (typeof fn !== 'function') continue;
         const wrapped = function batchedDrawHook(...args) {
+          // Idle draw: nothing queued, so skip the UNPACK/PBO/primary-binding
+          // snapshot+restore bracket entirely and call the real draw directly.
+          if (!atlasBatcher.hasAnyPending()) return fn.apply(this, args);
           const ctx = saveUploadContextForDraw();
           const restore = () => {
             try {
@@ -2050,11 +2117,11 @@ export function createTextureManager(options = {}) {
       let uploadFailed = false;
       let storageAllocated = false;
       let savedPrimary = null;
-      let pboSnap = null;
+      let restorePbo = null;
       const restoreUnpack = unpackPinSection();
       try {
         savedPrimary = capturePrimaryForUpload();
-        pboSnap = uploadPboSnapshot();
+        restorePbo = pboPinSection();
         withActiveUnit(0, () => {
           // M908: a fresh handle is never the live binding, but verify the
           // same way as updateSubTexture so a hostile/echoing getParameter
@@ -2123,7 +2190,7 @@ export function createTextureManager(options = {}) {
         throw err;
       } finally {
         restorePrimaryForUpload(savedPrimary);
-        restoreUploadPbo(pboSnap);
+        if (restorePbo) restorePbo();
         restoreUnpack();
       }
 
@@ -2462,6 +2529,16 @@ export function createTextureManager(options = {}) {
       return flushAtlasUploadsInternal(filter);
     },
 
+    // Pending probe for callers (atlas texture uploader idle checks): true
+    // when any queued dirty rect/full flag targets the given texture (or any
+    // texture when omitted).
+    hasPendingAtlasUploads(texIdOrKey) {
+      if (texIdOrKey === undefined || texIdOrKey === null) return atlasBatcher.hasAnyPending();
+      if (typeof texIdOrKey === 'number') return atlasBatcher.hasPending(texIdOrKey);
+      const rec = resolveRecord(texIdOrKey);
+      return rec ? atlasBatcher.hasPending(rec.texId) : false;
+    },
+
     flushBeforeDraw() {
       return flushAtlasUploadsInternal(undefined);
     },
@@ -2631,6 +2708,7 @@ export function createTextureManager(options = {}) {
               // section and only the outermost finally restores.
               let coalescedFailed = false;
               const restoreUnpack = unpackPinSection();
+              const restorePbo = pboPinSection();
               try {
                 for (const item of payloads) {
                   if (uploadSubRectNow(rec, item.rect.x, item.rect.y, item.rect.w, item.rect.h, item.tight) === false) {
@@ -2639,6 +2717,7 @@ export function createTextureManager(options = {}) {
                   }
                 }
               } finally {
+                restorePbo();
                 restoreUnpack();
               }
               if (coalescedFailed) {
@@ -2686,11 +2765,11 @@ export function createTextureManager(options = {}) {
       }
       let immediateFailed = false;
       let savedPrimary = null;
-      let pboSnap = null;
+      let restorePbo = null;
       const restoreUnpack = unpackPinSection();
       try {
       savedPrimary = capturePrimaryForUpload();
-      pboSnap = uploadPboSnapshot();
+      restorePbo = pboPinSection();
       withActiveUnit(0, () => {
         // M908: never trust the dedup cache alone here. The renderer rebinds
         // unit 0 directly every frame (TEXTURE_UNIT_MAIN), so after external
@@ -2734,7 +2813,7 @@ export function createTextureManager(options = {}) {
       });
       } finally {
         restorePrimaryForUpload(savedPrimary);
-        restoreUploadPbo(pboSnap);
+        if (restorePbo) restorePbo();
         restoreUnpack();
       }
       if (immediateFailed) {

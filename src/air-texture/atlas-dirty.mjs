@@ -226,41 +226,94 @@ export function extractTightlyPackedSubRect(pixels, atlasWidth, rect, bytesPerPi
 }
 
 export function createAtlasUploadBatcher(options = {}) {
+  // M23: peek()/consume() share a cached coalesced snapshot per key (rebuilt
+  // on the next mark after invalidation) and hasAnyPending() probes without
+  // allocating a key list; callers still receive cloned rect objects so a
+  // mutated snapshot can never corrupt pending state.
   const opts = options && typeof options === 'object' ? options : {};
   const maxRectsRaw = Number(opts.maxRects);
   const maxRects = Number.isInteger(maxRectsRaw) && maxRectsRaw >= 1 ? maxRectsRaw : ATLAS_DIRTY_DEFAULTS.maxRects;
   const ratioRaw = Number(opts.unionAreaRatio);
   const unionAreaRatio = Number.isFinite(ratioRaw) && ratioRaw > 0 ? ratioRaw : ATLAS_DIRTY_DEFAULTS.unionAreaRatio;
 
-  // state per tracked object (texId or page key): { rects: [], full: boolean, invalidated: boolean }
+  // state per tracked object (texId or page key): { rects: [], full: boolean, merged: rects|null }
+  // `merged` caches the coalesced snapshot for the pending rects; it is
+  // invalidated on every markDirty/markFull/restore so repeated peek() calls
+  // and the peek()+consume() pair in one flush coalesce only once.
   const states = new Map();
   const owners = new Map();
 
   function stateFor(key) {
     let s = states.get(key);
     if (!s) {
-      s = { rects: [], full: false };
+      s = { rects: [], full: false, merged: null };
       states.set(key, s);
     }
     return s;
   }
 
+  function mergeOwner(key, owner) {
+    if (!owner || typeof owner !== 'object') return;
+    const keys = Object.keys(owner);
+    if (keys.length === 0) return;
+    let existing = owners.get(key);
+    if (!existing) {
+      existing = {};
+      owners.set(key, existing);
+    }
+    for (const name of keys) {
+      if (name === '__proto__') {
+        Object.defineProperty(existing, name, {
+          value: owner[name], enumerable: true, writable: true, configurable: true,
+        });
+      } else {
+        existing[name] = owner[name];
+      }
+    }
+  }
+
+  function mergedRectsFor(key, s) {
+    if (s.merged !== null) return s.merged;
+    const meta = owners.get(key) || {};
+    const width = meta.width !== undefined ? Number(meta.width) : undefined;
+    const height = meta.height !== undefined ? Number(meta.height) : undefined;
+    s.merged = coalesceDirtyRects(s.rects, { width, height, maxRects, unionAreaRatio });
+    return s.merged;
+  }
+
+  function cloneRects(rects) {
+    const out = new Array(rects.length);
+    for (let i = 0; i < rects.length; i += 1) {
+      const r = rects[i];
+      out[i] = { x: r.x, y: r.y, w: r.w, h: r.h, width: r.width, height: r.height };
+    }
+    return out;
+  }
+
   function markDirty(key, rect, meta = {}) {
     if (key === undefined || key === null) return false;
     const owner = meta && typeof meta === 'object' ? meta : {};
-    owners.set(key, { ...owners.get(key), ...owner });
+    mergeOwner(key, owner);
     const width = owner.width !== undefined ? Number(owner.width) : (owner.atlasWidth !== undefined ? Number(owner.atlasWidth) : undefined);
     const height = owner.height !== undefined ? Number(owner.height) : (owner.atlasHeight !== undefined ? Number(owner.atlasHeight) : undefined);
     const s = stateFor(key);
+    // P2-1: mergeOwner may have changed this key's width/height even when
+    // the rect below fails normalization — peek() re-derives bounds from the
+    // owner map, so any cached snapshot coalesced under the old bounds must
+    // be dropped here unconditionally (a failed mark then only forces one
+    // re-coalesce on the next peek, matching the pre-cache semantics).
+    s.merged = null;
     if (s.full) return true;
     if (rect === undefined || rect === null || owner.full === true) {
       s.full = true;
       s.rects.length = 0;
+      s.merged = null;
       return true;
     }
     const n = normalizeDirtyRect(rect, width !== undefined ? width : 0x7fffffff, height !== undefined ? height : 0x7fffffff);
     if (!n) return false;
     s.rects.push(n);
+    s.merged = null;
     if (s.rects.length > MAX_TRACKED_RECTS) {
       s.rects = coalesceDirtyRects(s.rects, { width, height, maxRects, unionAreaRatio });
     }
@@ -284,18 +337,22 @@ export function createAtlasUploadBatcher(options = {}) {
   function peek(key) {
     const s = states.get(key);
     if (!s) return { full: false, rects: [] };
-    const meta = owners.get(key) || {};
-    const width = meta.width !== undefined ? Number(meta.width) : undefined;
-    const height = meta.height !== undefined ? Number(meta.height) : undefined;
     return {
       full: s.full,
-      rects: coalesceDirtyRects(s.rects, { width, height, maxRects, unionAreaRatio }),
+      rects: s.full ? [] : cloneRects(mergedRectsFor(key, s)),
     };
   }
 
   function hasPending(key) {
     const s = states.get(key);
     return Boolean(s && (s.full || s.rects.length > 0));
+  }
+
+  function hasAnyPending() {
+    for (const s of states.values()) {
+      if (s.full || s.rects.length > 0) return true;
+    }
+    return false;
   }
 
   function pendingKeys() {
@@ -307,7 +364,12 @@ export function createAtlasUploadBatcher(options = {}) {
   }
 
   function consume(key) {
-    const snapshot = peek(key);
+    const s = states.get(key);
+    if (!s) return { full: false, rects: [] };
+    const snapshot = {
+      full: s.full,
+      rects: s.full ? [] : cloneRects(mergedRectsFor(key, s)),
+    };
     states.delete(key);
     return snapshot;
   }
@@ -345,6 +407,7 @@ export function createAtlasUploadBatcher(options = {}) {
     consume,
     restore,
     hasPending,
+    hasAnyPending,
     pendingKeys,
   };
 }
