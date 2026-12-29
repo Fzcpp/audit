@@ -466,6 +466,52 @@ test('hotpath: toMetricsProvider memoizes targets per face bag but honors mutati
   assert.equal(defaulted.getKern(undefined, 65, 86), 0);
 });
 
+test('hotpath: provider memos honor in-place mutation of fallback-chain arrays (P2-1 regression)', () => {
+  const shaper = new AirFontShaper(makeMockShaperExports());
+  shaper.openFace(new Uint8Array(16), { family: 'ChainA', sizePx: 16, weight: 500 });
+  shaper.openFace(new Uint8Array(16), { family: 'ChainB', sizePx: 16, weight: 600 });
+  shaper.openFace(new Uint8Array(16), { family: 'ChainC', sizePx: 16, weight: 700 });
+
+  // toMetricsProvider target memo: same-reference element writes and pushes
+  // on fallbacks / familyList / fallbackFamilies must re-resolve, matching
+  // the base behavior where the target was rebuilt on every call.
+  const provider = shaper.toMetricsProvider();
+  const face = { family: 'Missing', fallbacks: ['ChainA'], sizePx: 16 };
+  assert.equal(provider.getMetrics(face).weight, 500);
+  face.fallbacks[0] = 'ChainB';
+  assert.equal(provider.getMetrics(face).weight, 600);
+  face.fallbacks.push('ChainC');
+  face.fallbacks[0] = 'Missing2';
+  assert.equal(provider.getMetrics(face).weight, 700);
+  face.fallbacks.length = 0;
+  face.familyList = ['ChainA'];
+  assert.equal(provider.getMetrics(face).weight, 500);
+  face.familyList[0] = 'ChainB';
+  assert.equal(provider.getMetrics(face).weight, 600);
+  face.familyList.push('ChainC');
+  face.familyList[0] = 'Missing';
+  assert.equal(provider.getMetrics(face).weight, 700);
+  const ff = { family: 'Missing', fallbackFamilies: ['ChainA'], sizePx: 16 };
+  assert.equal(provider.getMetrics(ff).weight, 500);
+  ff.fallbackFamilies[0] = 'ChainB';
+  assert.equal(provider.getMetrics(ff).weight, 600);
+
+  // toFallbackMetricsProvider record-entry memo: same in-place writes on
+  // fallbacks / familyList must re-resolve the chain instead of reusing it.
+  const fbProvider = shaper.toFallbackMetricsProvider({
+    coverage: { hasCodePoint: (_descriptor, cp) => cp === 65 },
+  });
+  const fbFace = { family: 'Missing', fallbacks: ['ChainA'], sizePx: 16 };
+  assert.equal(fbProvider.getMetrics(fbFace).family, 'ChainA');
+  fbFace.fallbacks[0] = 'ChainB';
+  assert.equal(fbProvider.getMetrics(fbFace).family, 'ChainB');
+  const fbList = { family: 'Missing', familyList: ['ChainA'], sizePx: 16 };
+  assert.equal(fbProvider.getMetrics(fbList).family, 'ChainA');
+  fbList.familyList.push('ChainB');
+  fbList.familyList[0] = 'Missing';
+  assert.equal(fbProvider.getMetrics(fbList).family, 'ChainB');
+});
+
 test('hotpath: toFallbackMetricsProvider caches chain/resolution/descriptors and invalidates correctly', () => {
   const shaper = new AirFontShaper(makeMockShaperExports());
   shaper.openFace(new Uint8Array(16), { family: 'Latin', sizePx: 16 });

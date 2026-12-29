@@ -483,6 +483,30 @@ function fallbackFamilyList(target, label) {
   return [];
 }
 
+// Value fingerprint for a fallback-chain field (string or string array).
+// Joining the actual values (not just reference + length) means an array
+// mutated in place — element writes and pushes included — misses the memo
+// and is re-resolved, matching the pre-memo contract where descriptors may
+// be mutated between queries. Returns null for descriptor objects, which
+// fall back to reference identity.
+function chainValueFingerprint(value) {
+  if (value === undefined || value === null) return '';
+  if (typeof value === 'string') return `s:${value}`;
+  if (Array.isArray(value)) {
+    let fingerprint = 'a:';
+    for (let i = 0; i < value.length; i += 1) {
+      const item = value[i];
+      fingerprint += `${i}:${typeof item}:${String(item)}\x00`;
+    }
+    return fingerprint;
+  }
+  return null;
+}
+
+function chainFieldMatches(fingerprint, ref, current) {
+  return fingerprint === null ? ref === current : fingerprint === chainValueFingerprint(current);
+}
+
 function faceFontId(faceRec) {
   if (faceRec._fontId !== undefined) return faceRec._fontId;
   const base = `${faceRec.family}|${faceRec.weight}|${faceRec.style}|${faceRec.faceIndex}`;
@@ -1430,12 +1454,10 @@ export class AirFontShaper {
       && entry.sizePx === face.sizePx
       && entry.fontSizePx === face.fontSizePx
       && entry.fontSize === face.fontSize
-      && entry.familyList === face.familyList
-      && entry.familyListLen === (face.familyList && face.familyList.length)
-      && entry.fallbackFamilies === face.fallbackFamilies
-      && entry.fallbackFamiliesLen === (face.fallbackFamilies && face.fallbackFamilies.length)
-      && entry.fallbacks === face.fallbacks
-      && entry.fallbackFamily === face.fallbackFamily
+      && chainFieldMatches(entry.familyListFp, entry.familyList, face.familyList)
+      && chainFieldMatches(entry.fallbackFamiliesFp, entry.fallbackFamilies, face.fallbackFamilies)
+      && chainFieldMatches(entry.fallbacksFp, entry.fallbacks, face.fallbacks)
+      && chainFieldMatches(entry.fallbackFamilyFp, entry.fallbackFamily, face.fallbackFamily)
       && entry.variations === face.variations
       && entry.epoch === shaper._facesEpoch;
     const resolveTarget = (face) => {
@@ -1464,11 +1486,13 @@ export class AirFontShaper {
             fontSizePx: face.fontSizePx,
             fontSize: face.fontSize,
             familyList: face.familyList,
-            familyListLen: face.familyList && face.familyList.length,
+            familyListFp: chainValueFingerprint(face.familyList),
             fallbackFamilies: face.fallbackFamilies,
-            fallbackFamiliesLen: face.fallbackFamilies && face.fallbackFamilies.length,
+            fallbackFamiliesFp: chainValueFingerprint(face.fallbackFamilies),
             fallbacks: face.fallbacks,
+            fallbacksFp: chainValueFingerprint(face.fallbacks),
             fallbackFamily: face.fallbackFamily,
+            fallbackFamilyFp: chainValueFingerprint(face.fallbackFamily),
             variations: face.variations,
             epoch: shaper._facesEpoch,
           });
@@ -1639,7 +1663,6 @@ export class AirFontShaper {
     const resolutionMaps = new Map();
     const RESOLUTION_MAP_LIMIT = 128;
     const PRIMITIVE_ENTRY_LIMIT = 64;
-    const lenOf = (value) => (value === undefined || value === null ? undefined : value.length);
     const buildRecordEntry = (face) => {
       const records = resolveRecords(face);
       let idsKey = '';
@@ -1673,22 +1696,24 @@ export class AirFontShaper {
         fontSizePx: isObj ? face.fontSizePx : undefined,
         fontSize: isObj ? face.fontSize : undefined,
         familyList: isObj ? face.familyList : undefined,
-        familyListLen: isObj ? lenOf(face.familyList) : undefined,
+        familyListFp: isObj ? chainValueFingerprint(face.familyList) : undefined,
         fontFamilyList: isObj ? face.fontFamilyList : undefined,
-        fontFamilyListLen: isObj ? lenOf(face.fontFamilyList) : undefined,
+        fontFamilyListFp: isObj ? chainValueFingerprint(face.fontFamilyList) : undefined,
         families: isObj ? face.families : undefined,
-        familiesLen: isObj ? lenOf(face.families) : undefined,
+        familiesFp: isObj ? chainValueFingerprint(face.families) : undefined,
         chain: isObj ? face.chain : undefined,
-        chainLen: isObj ? lenOf(face.chain) : undefined,
+        chainFp: isObj ? chainValueFingerprint(face.chain) : undefined,
         fontFamilies: isObj ? face.fontFamilies : undefined,
-        fontFamiliesLen: isObj ? lenOf(face.fontFamilies) : undefined,
+        fontFamiliesFp: isObj ? chainValueFingerprint(face.fontFamilies) : undefined,
         fontFamilyCss: isObj ? face.fontFamilyCss : undefined,
         familyCss: isObj ? face.familyCss : undefined,
         name: isObj ? face.name : undefined,
         fallbackFamilies: isObj ? face.fallbackFamilies : undefined,
-        fallbackFamiliesLen: isObj ? lenOf(face.fallbackFamilies) : undefined,
+        fallbackFamiliesFp: isObj ? chainValueFingerprint(face.fallbackFamilies) : undefined,
         fallbacks: isObj ? face.fallbacks : undefined,
+        fallbacksFp: isObj ? chainValueFingerprint(face.fallbacks) : undefined,
         fallbackFamily: isObj ? face.fallbackFamily : undefined,
+        fallbackFamilyFp: isObj ? chainValueFingerprint(face.fallbackFamily) : undefined,
         variations: isObj ? face.variations : undefined,
         epoch: shaper._facesEpoch,
         primitiveKey: isObj ? undefined : `${typeof face}:${String(face)}`,
@@ -1704,23 +1729,17 @@ export class AirFontShaper {
         && entry.sizePx === face.sizePx
         && entry.fontSizePx === face.fontSizePx
         && entry.fontSize === face.fontSize
-        && entry.familyList === face.familyList
-        && entry.familyListLen === lenOf(face.familyList)
-        && entry.fontFamilyList === face.fontFamilyList
-        && entry.fontFamilyListLen === lenOf(face.fontFamilyList)
-        && entry.families === face.families
-        && entry.familiesLen === lenOf(face.families)
-        && entry.chain === face.chain
-        && entry.chainLen === lenOf(face.chain)
-        && entry.fontFamilies === face.fontFamilies
-        && entry.fontFamiliesLen === lenOf(face.fontFamilies)
+        && chainFieldMatches(entry.familyListFp, entry.familyList, face.familyList)
+        && chainFieldMatches(entry.fontFamilyListFp, entry.fontFamilyList, face.fontFamilyList)
+        && chainFieldMatches(entry.familiesFp, entry.families, face.families)
+        && chainFieldMatches(entry.chainFp, entry.chain, face.chain)
+        && chainFieldMatches(entry.fontFamiliesFp, entry.fontFamilies, face.fontFamilies)
         && entry.fontFamilyCss === face.fontFamilyCss
         && entry.familyCss === face.familyCss
         && entry.name === face.name
-        && entry.fallbackFamilies === face.fallbackFamilies
-        && entry.fallbackFamiliesLen === lenOf(face.fallbackFamilies)
-        && entry.fallbacks === face.fallbacks
-        && entry.fallbackFamily === face.fallbackFamily
+        && chainFieldMatches(entry.fallbackFamiliesFp, entry.fallbackFamilies, face.fallbackFamilies)
+        && chainFieldMatches(entry.fallbacksFp, entry.fallbacks, face.fallbacks)
+        && chainFieldMatches(entry.fallbackFamilyFp, entry.fallbackFamily, face.fallbackFamily)
         && entry.variations === face.variations
       ) : entry.primitiveKey === `${typeof face}:${String(face)}`);
     const resolveRecordEntry = (face) => {
