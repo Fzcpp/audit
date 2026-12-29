@@ -192,6 +192,15 @@ export const WASM_EXPORT_PROFILES = Object.freeze({
   }),
 });
 
+// M58: prebuilt required-export lookup sets, keyed by profile name.
+// The profile objects themselves are frozen (not extensible), so the sets
+// live in this private map and are never exposed.
+const WASM_PROFILE_REQUIRED_SETS = Object.freeze(
+  Object.fromEntries(
+    Object.entries(WASM_EXPORT_PROFILES).map(([name, profile]) => [name, new Set(profile.requiredExports)]),
+  ),
+);
+
 const HOST_KINDS = Object.freeze(['wxwebassembly', 'webassembly', 'injected']);
 const HOST_KIND_SET = new Set(HOST_KINDS);
 const LOADER_MODES = Object.freeze(['auto', 'wx-path', 'bytes']);
@@ -229,13 +238,51 @@ function invalidPath(rawPath, why) {
 // 包内 wasm 路径守卫（fail-closed）。返回规范化后的包根相对 POSIX 路径：
 // 仅允许剥离单个前导 "./"（与 build-wx / docs/07 §4.3 归一化口径一致），
 // 前导 "/" 直接拒绝，不静默裁剪；"?"、"#" 直接拒绝，不静默剥离查询串。
+// M58 hot-path micro-opts in cleanPackageWasmPath (behavior-preserving):
+// * whole-path control check is a single-pass char-code scan;
+// * per-segment checks are char-code loops (no per-segment regex / split('.')[0]);
+// * only the scheme-prefix test keeps its anchored regex.
+// Reject reasons and order are unchanged (see wx-m58-hotpath.test.mjs).
+function allAsciiPrintable(p) {
+  for (let i = 0; i < p.length; i++) {
+    const c = p.charCodeAt(i);
+    if (c < 0x20 || c === 0x7f) return false;
+  }
+  return true;
+}
+function hasIllegalSegmentChar(seg) {
+  for (let i = 0; i < seg.length; i++) {
+    const c = seg.charCodeAt(i);
+    if (c === 0x3c || c === 0x3e || c === 0x3a || c === 0x22 || c === 0x7c || c === 0x3f || c === 0x2a) return true;
+  }
+  return false;
+}
+function isReservedDeviceName(seg) {
+  const dot = seg.indexOf('.');
+  const head = dot === -1 ? seg.toLowerCase() : seg.slice(0, dot).toLowerCase();
+  if (head === 'con' || head === 'prn' || head === 'aux' || head === 'nul') return true;
+  if (head.length !== 4) return false;
+  const a = head.charCodeAt(0);
+  const b = head.charCodeAt(1);
+  const c = head.charCodeAt(2);
+  const d = head.charCodeAt(3);
+  if (a === 0x63 ? b !== 0x6f : b !== 0x70) return false;
+  if (a === 0x63) {
+    if (c !== 0x6d) return false;
+  } else if (a === 0x6c) {
+    if (c !== 0x74) return false;
+  } else {
+    return false;
+  }
+  return d >= 0x31 && d <= 0x39;
+}
 export function cleanPackageWasmPath(rawPath) {
   if (typeof rawPath !== 'string') {
     throw invalidPath(rawPath, 'path must be a non-empty string (byte sources are not accepted by WXWebAssembly.instantiate)');
   }
   if (rawPath.length === 0) throw invalidPath(rawPath, 'path must be non-empty');
   if (rawPath.includes('\0')) throw invalidPath(rawPath, 'path contains NUL');
-  if (/[\x00-\x1f\x7f]/.test(rawPath)) throw invalidPath(rawPath, 'path contains control characters');
+  if (!allAsciiPrintable(rawPath)) throw invalidPath(rawPath, 'path contains control characters');
   if (rawPath.includes('\\')) throw invalidPath(rawPath, 'backslash is rejected; wx package paths must use "/" separators');
   if (rawPath.includes('?')) throw invalidPath(rawPath, 'query string ("?") is rejected (no ?v= cache-busting on WXWebAssembly paths)');
   if (rawPath.includes('#')) throw invalidPath(rawPath, 'fragment ("#") is rejected');
@@ -248,18 +295,19 @@ export function cleanPackageWasmPath(rawPath) {
   for (const seg of posix.split('/')) {
     if (seg === '') throw invalidPath(rawPath, 'empty path segment (leading, double, or trailing "/")');
     if (seg === '.' || seg === '..') throw invalidPath(rawPath, '"." and ".." segments are rejected');
-    if (/[<>:"|?*]/.test(seg)) throw invalidPath(rawPath, 'segment contains illegal characters');
-    if (seg.endsWith(' ') || seg.endsWith('.') || seg !== seg.trim()) {
+    if (hasIllegalSegmentChar(seg)) throw invalidPath(rawPath, 'segment contains illegal characters');
+    const first = seg.charCodeAt(0);
+    const last = seg.charCodeAt(seg.length - 1);
+    if (first === 0x20 || last === 0x20 || last === 0x2e || seg !== seg.trim()) {
       throw invalidPath(rawPath, 'segment has leading/trailing whitespace or a trailing dot');
     }
-    if (/^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i.test(seg.split('.')[0])) {
+    if (isReservedDeviceName(seg)) {
       throw invalidPath(rawPath, 'segment is a Windows reserved device name');
     }
   }
   if (!WASM_URL_RE.test(posix)) throw invalidPath(rawPath, 'path must end with .wasm or .wasm.br');
   return posix;
 }
-
 function optionError(message) {
   return new WxWasmLoaderError(message, WX_WASM_ERROR_CODES.INVALID_OPTIONS, { phase: 'options' });
 }
@@ -297,7 +345,7 @@ function resolveExpectedExports(options) {
     // Copy-on-write: the frozen profile list itself is never copied when no
     // extra exports are merged (the common boot/prewarm hot path).
     expectedNames = WASM_EXPORT_PROFILES[profileName].requiredExports;
-    expectedSet = new Set(expectedNames);
+    expectedSet = WASM_PROFILE_REQUIRED_SETS[profileName];
   }
   if (options.expectedExports !== undefined) {
     const extra = normalizeExpectedExportsList(options.expectedExports, 'options.expectedExports');
