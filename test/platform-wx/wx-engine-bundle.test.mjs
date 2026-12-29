@@ -465,7 +465,7 @@ test('M1491 bundle: attachGlobalKey exposes the export namespace on globalThis/G
   });
 });
 
-test('M1491 real engine bundle: AIR1 export surface, 92-module pruned closure, size bounds, ES2018 + scan clean, locked-vm load', () => {
+test('M1491 real engine bundle: AIR1 export surface, 94-module pruned closure, size bounds, ES2018 + scan clean, locked-vm load', () => {
   const bundle = getRealEngineBundle();
   assert.equal(bundle.schemaVersion, ENGINE_BUNDLE_SCHEMA_VERSION);
   assert.equal(bundle.targetEcmaVersion, 2018);
@@ -480,11 +480,16 @@ test('M1491 real engine bundle: AIR1 export surface, 92-module pruned closure, s
   // Phase E closure with Phase B runtime v2 emission (resolver statically
   // reaches style-record-v2-emit + style-record-v2 + style-side-tables-core;
   // the validating/codec/schema side-table modules stay out of the graph):
-  // 95 loaded modules, 3 pure-barrel-only modules pruned, 92 bundled
-  // (+1 loaded/bundled: stencil-clip.mjs restored as the single stencil impl).
-  assert.equal(bundle.loadedModuleCount, 96);
+  // 97 loaded modules, 3 pure-barrel-only modules pruned, 94 bundled
+  // (+1 loaded/bundled over the M475 pin: air-texture texture-manager.mjs
+  // reached via the M4 fold has been in the graph since that merge;
+  // +1 bundled: stencil-clip.mjs restored as the single stencil impl.
+  // Loaded count re-pinned from 96 to 97 and bundled from 93 to 94 during
+  // M79 after re-measuring this tree (see wx-m79 test) — the graph itself is
+  // unchanged by M79; only the stale pin moved).
+  assert.equal(bundle.loadedModuleCount, 97);
   assert.equal(bundle.prunedModuleCount, 3);
-  assert.equal(bundle.moduleCount, 93, `real engine closure must be 93 modules, got ${bundle.moduleCount}`);
+  assert.equal(bundle.moduleCount, 94, `real engine closure must be 94 modules, got ${bundle.moduleCount}`);
   assert.equal(bundle.attachGlobalKey, ENGINE_BUNDLE_GLOBAL_KEY);
 
   // Budget: engine bundle is the audit-engine normal subpackage root game.js.
