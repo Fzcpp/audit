@@ -45,11 +45,13 @@ pub use shaper::{
 
 use shaper::FaceMetrics;
 use std::cell::RefCell;
+use ttf_parser::GlyphId;
 
 pub struct Engine {
     input: Vec<u8>,
     metrics: Option<FaceMetrics>,
     advance_output: Vec<f32>,
+    shaping_glyphs: Vec<GlyphId>,
 }
 
 impl Engine {
@@ -58,6 +60,7 @@ impl Engine {
             input: Vec::new(),
             metrics: None,
             advance_output: Vec::new(),
+            shaping_glyphs: Vec::new(),
         }
     }
 
@@ -108,23 +111,52 @@ impl Engine {
     }
 
     pub fn fill_advances(&mut self, code_point_count: u32) -> u32 {
-        let Some(cps) = self.read_code_points(code_point_count) else {
+        let count = code_point_count as usize;
+        let Some(byte_len) = count.checked_mul(4) else {
             return 0;
         };
-        let Some(metrics) = self.metrics.as_ref() else {
+        if byte_len > self.input.len() {
+            return 0;
+        }
+        let Engine {
+            input,
+            metrics,
+            advance_output,
+            ..
+        } = self;
+        let Some(metrics) = metrics.as_ref() else {
             return 0;
         };
-        metrics.fill_advances(&cps, &mut self.advance_output)
+        metrics.fill_advances_le_bytes(&input[..byte_len], advance_output)
     }
 
-    pub fn check_shaping(&self, code_point_count: u32) -> i32 {
-        let Some(metrics) = self.metrics.as_ref() else {
+    pub fn check_shaping(&mut self, code_point_count: u32) -> i32 {
+        let Engine {
+            input,
+            metrics,
+            shaping_glyphs,
+            ..
+        } = self;
+        let Some(metrics) = metrics.as_ref() else {
             return ShapingCode::Ok.code();
         };
-        let Some(cps) = self.read_code_points(code_point_count) else {
+        if !metrics.has_gsub_rules() {
+            return ShapingCode::Ok.code();
+        }
+        let count = code_point_count as usize;
+        let Some(byte_len) = count.checked_mul(4) else {
             return ShapingCode::Ok.code();
         };
-        metrics.check_supported_shaping(&cps).code()
+        if byte_len > input.len() {
+            return ShapingCode::Ok.code();
+        }
+        shaping_glyphs.clear();
+        shaping_glyphs.reserve(count);
+        for chunk in input[..byte_len].chunks_exact(4) {
+            let cp = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            shaping_glyphs.push(metrics.glyph_for_code_point(cp));
+        }
+        metrics.check_supported_shaping_glyphs(shaping_glyphs).code()
     }
 
     /// Write the glyph ink bounding box for `code_point` into the shared output buffer as four
@@ -251,7 +283,7 @@ pub extern "C" fn fs_fill_advances(code_point_count: u32) -> u32 {
 
 #[no_mangle]
 pub extern "C" fn fs_check_shaping(code_point_count: u32) -> i32 {
-    ENGINE.with(|e| e.borrow().check_shaping(code_point_count))
+    ENGINE.with(|e| e.borrow_mut().check_shaping(code_point_count))
 }
 
 #[cfg(test)]
@@ -1700,5 +1732,50 @@ mod tests {
                 assert!(m.kern_of(cp, 86).is_finite());
             }
         }
+    }
+
+    #[test]
+    fn engine_caches_reset_across_parse_face_and_check_shaping_scratch_matches() {
+        let ttf = fixture::build_minimal_ttf_with_gsub();
+        let mut engine = Engine::new();
+        let ptr = engine.ensure_input_capacity(ttf.len() as u32);
+        unsafe {
+            std::ptr::copy_nonoverlapping(ttf.as_ptr(), ptr, ttf.len());
+        }
+        assert_eq!(engine.parse_face(0, 16.0), 0);
+        assert!((engine.metrics().unwrap().advance_of(65) - 9.6).abs() < 1e-4);
+        assert!((engine.metrics().unwrap().advance_of(86) - 9.92).abs() < 1e-4);
+
+        // Re-parsing the same staged bytes at a new size replaces FaceMetrics and its caches.
+        assert_eq!(engine.parse_face(0, 32.0), 0);
+        assert!((engine.metrics().unwrap().advance_of(65) - 19.2).abs() < 1e-4);
+        assert!((engine.metrics().unwrap().advance_of(86) - 19.84).abs() < 1e-4);
+
+        // Staging code points over the input buffer does not affect the parsed metrics.
+        let cps = [65u32, 86, 65, 86];
+        let ptr = engine.ensure_input_capacity((cps.len() * 4) as u32);
+        unsafe {
+            std::ptr::copy_nonoverlapping(cps.as_ptr() as *const u8, ptr, cps.len() * 4);
+        }
+        assert!((engine.metrics().unwrap().advance_of(65) - 19.2).abs() < 1e-4);
+
+        let via_engine = engine.check_shaping(cps.len() as u32);
+        let via_metrics = engine.metrics().unwrap().check_supported_shaping(&cps).code();
+        assert_eq!(via_engine, via_metrics);
+        assert_eq!(via_engine, ShapingCode::UnsupportedLigature.code());
+        assert_eq!(engine.check_shaping(cps.len() as u32), via_engine);
+
+        // fill_advances reads the same LE byte buffer as check_shaping.
+        let ptr = engine.ensure_input_capacity((cps.len() * 4) as u32);
+        unsafe {
+            std::ptr::copy_nonoverlapping(cps.as_ptr() as *const u8, ptr, cps.len() * 4);
+        }
+        assert_eq!(engine.fill_advances(cps.len() as u32), cps.len() as u32);
+        let base = engine.output_ptr();
+        let out = unsafe { [*base, *base.add(1), *base.add(2), *base.add(3)] };
+        assert!((out[0] - 19.2).abs() < 1e-4);
+        assert!((out[1] - 19.84).abs() < 1e-4);
+        assert_eq!(out[0].to_bits(), out[2].to_bits());
+        assert_eq!(out[1].to_bits(), out[3].to_bits());
     }
 }
