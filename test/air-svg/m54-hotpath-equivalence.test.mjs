@@ -243,4 +243,11 @@ test('M54 source invariants hold (no node: imports, dead helpers gone)', () => {
   assert.equal((serialize.match(/const PRESENTATION_PLUS_EXTRA_PROPS =/g) || []).length, 1);
   assert.equal((serialize.match(/const INLINE_ATTR_FOLD_PROPS =/g) || []).length, 1);
   assert.equal(/from\s*['"]node:/.test(serialize), false);
+  // M54-r2 P2 rework pin: serializeElement must build the final decl
+  // index exactly once (post-map). The dead pre-filter seed
+  // (`let finalDeclIndex = overrides.size > 0 ? buildDeclIndex(...) : ...`
+  // followed by an unconditional rebuild) made the overrides>0 case build
+  // twice while never being read; re-adding it must fail here.
+  assert.equal((serialize.match(/buildDeclIndex\(finalInlineDecls\)/g) || []).length, 1);
+  assert.equal(/let finalDeclIndex/.test(serialize), false);
 });

@@ -4100,11 +4100,6 @@ function serializeElement(node, ctx, inheritedColor, depth, ancestors, isRoot) {
   // Subsequent .map builds new decl objects, so the index stays valid as
   // a winner *lookup* (the fold mutates value on the final objects and
   // re-resolves by prop name, never by object identity).
-  // M54 round-2: when nothing was filtered the pre-filter index already
-  // describes this exact array (the subsequent .map keeps that lookup
-  // contract), so the duplicate index build is skipped; a filtered list
-  // still builds its own index below before any read.
-  let finalDeclIndex = overrides.size > 0 ? buildDeclIndex(finalInlineDecls) : declIndex;
   finalInlineDecls = finalInlineDecls.map((d) => {
     const propLower = d.prop.toLowerCase();
     // M742: resolve var() in inline paint/color declarations before the
@@ -4151,10 +4146,7 @@ function serializeElement(node, ctx, inheritedColor, depth, ancestors, isRoot) {
     }
     return d;
   }).filter((d) => d !== null);
-  // M54 round-2: the .map above may drop/rewrite declarations, so the
-  // final index must describe the mapped list (the pre-filter seed only
-  // covered the unfiltered case).
-  finalDeclIndex = buildDeclIndex(finalInlineDecls);
+  const finalDeclIndex = buildDeclIndex(finalInlineDecls);
 
   for (const propName of BAKE_PROPS_LIST) {
     const entry = attrs.get(propName);
