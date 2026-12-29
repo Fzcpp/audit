@@ -10,8 +10,9 @@
 //   by M179 for the M175/M176/M177 arena-backed kernels, by M195 for
 //   the M180 font arena + M182 style UST1 payload kernels, by M227
 //   after M209 layout zero-copy inputs + M210 render-plan abi-v2
-//   shadows/backgroundLayers, and by M224 against the renumbered
-//   audit-ust1 gridTracks mask — size/sha are provenance in
+//   shadows/backgroundLayers, by M224 against the renumbered
+//   audit-ust1 gridTracks mask, and by M234 against the M213 font /
+//   M224 ust1 / M231 render-plan kernels — size/sha are provenance in
 //   README/ABI/manifest, not pinned here).
 //
 // The static pass proves the byte-level structure (magic/version, zero

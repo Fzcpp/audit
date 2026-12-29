@@ -148,10 +148,12 @@ export const EXPECTED_CAPABILITIES = KNOWN_CAPABILITIES;
 
 // ---------------------------------------------------------------------------
 // Core ABI v2 expected surface (M199 §7-§8, dual-artifact compatibility
-// window C1). v2 keeps every v1 export verbatim and is strictly additive:
-//   154 function exports = core 2 + layout 40 (+6) + style 15 + render 50
-//   (+7) + font 15 + hit 11 + svg 9 + anim 12; plus memory / __data_end /
-//   __heap_base = 157 exports. Capability mask 0xffe (bits 1..11):
+// window C1, M231 additive render text-shadow exports). v2 keeps every v1
+// export verbatim and is strictly additive:
+//   156 function exports = core 2 + layout 40 (+6) + style 15 + render 52
+//   (+9: 7 Phase 4 side-table/clip/draw-map + 2 M231 text-shadow output) +
+//   font 15 + hit 11 + svg 9 + anim 12; plus memory / __data_end /
+//   __heap_base = 159 exports. Capability mask 0xffe (bits 1..11):
 //   bit7 CAP_TEXT 0x80, bit8 CAP_HIT_TEST 0x100, bit9 CAP_SVG 0x200,
 //   bit10 CAP_ANIM 0x400, bit11 CAP_RENDER_EXT 0x800.
 // ---------------------------------------------------------------------------
@@ -183,6 +185,9 @@ export const RENDER_FUNCTION_EXPORTS_V2 = Object.freeze([
   'air_render_draw_item_count',
   'air_render_draw_items_ptr',
   'air_render_set_side_tables',
+  // M231 (Phase 4b next families) text-shadow output table exports.
+  'air_render_text_shadow_count',
+  'air_render_text_shadow_ptr',
 ].sort());
 
 export const HIT_FUNCTION_EXPORTS = Object.freeze([

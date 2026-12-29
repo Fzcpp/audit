@@ -8,10 +8,11 @@ render-plan, font-shaper) are linked into this crate, so
 `__heap_base`) = 112 exports. This document defines that union contract,
 preserved verbatim from the four standalone crates.
 
-Core ABI version 2 (M199 §7 dual-artifact compatibility window C1, M211) is
+Core ABI version 2 (M199 §7 dual-artifact compatibility window C1, M211;
+additive M231 render-plan text-shadow exports linked by M234) is
 an opt-in Cargo feature `abi-v2` (default off): it links the additive
 layout / render-plan `abi-v2` exports and the hit-test, SVG and animation
-namespaces, producing **154 function exports + 3 linker exports = 157
+namespaces, producing **156 function exports + 3 linker exports = 159
 exports**, `air_core_abi_version() == 2` and `air_core_capabilities() ==
 0xffe`. The v1 sections §1–§7 and §9 stay authoritative for the default
 build; §10 specifies the additive v2 surface and its committed artifact
@@ -366,13 +367,16 @@ cargo test --offline --locked --features abi-v2 --manifest-path crates/audit-cor
 ```
 
 `build-wasm.mjs --abi 2` appends `--features abi-v2` to the cargo build;
-`verify-wasm.mjs --abi 2` and `check-core.mjs --abi 2` select the 157-export
-/ ABI 2 / `0xffe` profile.
+`verify-wasm.mjs --abi 2` and `check-core.mjs --abi 2` select the 159-export
+/ ABI 2 / `0xffe` profile (the gate's pinned default v2 table in the
+out-of-scope `tools/air-core-gate/core-gate.mjs` still lists the pre-M231
+157 exports; the gate accepts the 159-export expected list via
+`--expect-file` until that tool is updated).
 
 ## 9. Provenance and limitations
 
-- Committed `dist/audit_core.wasm`: **1591946 B**, sha256
-  `9a72c3e4bd5e2bec363e1031e1c0154f6cb04da5061390a004497bbeb6428d66`,
+- Committed `dist/audit_core.wasm`: **1596009 B**, sha256
+  `3b1b445d2ba8dfae75f90a23e19f4c54eb02e57c52202f12fe1ebfb2a5405e7e`,
   0 imports, 1 memory, 112 exports = the 109 function exports above +
   `memory` + `__data_end` + `__heap_base`; `air_core_abi_version() == 1`,
   `air_core_capabilities() == 0x7e`. The linked style namespace emits the
@@ -380,15 +384,22 @@ cargo test --offline --locked --features abi-v2 --manifest-path crates/audit-cor
   string pool; the bridge reconstructs the four category pools) and the
   linked font namespace stages inputs through the `audit-arena` Font slot
   (`audit-ust1` is linked with `default-features = false`, so the core
-  exports no `ust1_*` symbols). Rebuilt deterministically by M224 (two
+  exports no `ust1_*` symbols). Rebuilt deterministically by M234 (two
   fresh-target offline `--locked` builds byte-identical) against the
-  renumbered `audit-ust1` gridTracks mask and the current merged kernels
-  (previous M227 build: 1592061 B /
+  current merged kernels (M213 font-shaper arena zero-copy input, M224
+  `audit-ust1` gridTracks renumber, M231 render-plan abi-v2 filters /
+  backdrop / text-shadow; the v1 profile links the feature-off 43-export
+  render-plan surface; previous M224 build: 1591946 B /
+  `9a72c3e4bd5e2bec363e1031e1c0154f6cb04da5061390a004497bbeb6428d66`;
+  previous M227 build: 1592061 B /
   `a72a401e2aba483d53f5e1eb87051141e5b9a780bf6ba12f07e01f52347c70e0`),
-  without changing any export name or count. The M227 rebuild carried
-  M209 `audit-layout-kernel` zero-copy arena-borrowed layout inputs and
-  M210 `audit-render-plan-kernel` abi-v2 shadows / backgroundLayers
-  expansion (previous M195 build: 1585210 B /
+  without changing any export name or count. The M224 rebuild carried the
+  renumbered `audit-ust1` gridTracks mask and the current merged kernels
+  (M209 layout zero-copy inputs, M210 render-plan abi-v2, M212 style
+  zero-copy input, M214 svg adapter, M230 arena handoff registry). The M227
+  rebuild carried M209 `audit-layout-kernel` zero-copy arena-borrowed
+  layout inputs and M210 `audit-render-plan-kernel` abi-v2 shadows /
+  backgroundLayers expansion (previous M195 build: 1585210 B /
   `4a937cbcddf02979a08ec1fcbd49369826b4461d765a7c9da5145448a94bc7a7`).
   The M195 rebuild followed M180
   (`audit-font-shaper` Font-slot arena input staging, 192752 B standalone,
@@ -406,13 +417,13 @@ cargo test --offline --locked --features abi-v2 --manifest-path crates/audit-cor
   `688341291553b3ba0c4e237476a4679d1273a7249cdf460030260bff1fa7d673`;
   M116 build: 1498628 B /
   `087db090b399dc4b368be3c86f0be1c3a5ded6f58da604a28a1af5c3355cfd03`).
-- Committed `dist/audit_core.wasm.br`: **434695 B**, sha256
-  `bdb9a1411562d80f5e438f5640dbc663028f92adceee96738fca7db9b73d1356`
-  (brotli quality 11 / lgwin 22 / generic, ratio 0.2731 vs the raw wasm;
+- Committed `dist/audit_core.wasm.br`: **436546 B**, sha256
+  `8c45dc8111bd6a7499428c0808a131a24aab4220e18349eaffcc40d74239982b`
+  (brotli quality 11 / lgwin 22 / generic, ratio 0.2735 vs the raw wasm;
   the twin first committed in M173, refreshed by M179, refreshed by M195,
-  refreshed by M227 and refreshed by M224 together with the wasm above;
-  previous M227 twin: 434788 B /
-  `015f5e8d58268909d00ab0847da33a681d415c535be8046082e6200477199f6d`),
+  refreshed by M227, refreshed by M224 and refreshed by M234 together with
+  the wasm above; previous M224 twin: 434695 B /
+  `bdb9a1411562d80f5e438f5640dbc663028f92adceee96738fca7db9b73d1356`),
   generated deterministically by
   `node tools/wasm-pack/pack-wasm-br.mjs --core --in crates/audit-core/dist/audit_core.wasm --out crates/audit-core/dist`
   (schema `audit-wasm-core-pack/1`; manifest
@@ -424,27 +435,32 @@ cargo test --offline --locked --features abi-v2 --manifest-path crates/audit-cor
   byte-level compressed copy of the wasm above.
 - Size and sha256 are provenance only; no size budget is asserted by tests
   or scripts.
-- **Core ABI v2 artifact (M211, refreshed by M227, refreshed by M224), `crates/audit-core/dist-v2/`**:
-  - `dist-v2/audit_core.wasm`: **2157087 B**, sha256
-    `a11b901e24495affbdab75e2a1acb47a4f32885bd80265cfa2ade51882fccb78`,
-    0 imports, 1 memory, 157 exports = the 154 function exports of §10 +
+- **Core ABI v2 artifact (M211, refreshed by M227, refreshed by M224, refreshed by M234), `crates/audit-core/dist-v2/`**:
+  - `dist-v2/audit_core.wasm`: **2177994 B**, sha256
+    `874e370c2d87a3fccccc54b50ff6b6eb801252345355474e87db3df318b9eb3c`,
+    0 imports, 1 memory, 159 exports = the 156 function exports of §10 +
     `memory` + `__data_end` + `__heap_base`; `air_core_abi_version() == 2`,
-    `air_core_capabilities() == 0xffe`. Rebuilt deterministically by M224 via
+    `air_core_capabilities() == 0xffe`. Rebuilt deterministically by M234 via
     `node crates/audit-core/scripts/build-wasm.mjs --abi 2 --deterministic`
     (two fresh-target offline `--locked` builds byte-identical, both sha256
-    `a11b901e24495affbdab75e2a1acb47a4f32885bd80265cfa2ade51882fccb78`)
-    from the same base as the v1 rebuild (previous M227 build: 2157453 B /
+    `874e370c2d87a3fccccc54b50ff6b6eb801252345355474e87db3df318b9eb3c`)
+    against the current merged kernels (M213 font / M224 ust1 / M231
+    render-plan; M231 adds the 2 text-shadow output exports: render-plan
+    50 -> 52, functions 154 -> 156, exports 157 -> 159; previous M224
+    build: 2157087 B /
+    `a11b901e24495affbdab75e2a1acb47a4f32885bd80265cfa2ade51882fccb78`;
+    previous M227 build: 2157453 B /
     `71d65b2a9555fec0507220aa78b65cf038c3afce47a03f41bbb27b94f071bed3`;
     M211 build: 2147427 B /
     `6d25d0783375996d75f2a5ccbcd4a56a8791fb3b4e0ad4e791cc1c92195953fc`),
     linking `audit-hit-kernel` (`wasm-abi`), `audit-svg-kernel`
     (`wasm-abi` + `core-embed`), `audit-anim-kernel` (`wasm-abi`) and the
     layout / render-plan `abi-v2` features.
-  - `dist-v2/audit_core.wasm.br`: **548527 B**, sha256
-    `02fdcc86933ad68c0e6d7f246e73098eb93fa043672dd9f5d7fc0bfbace2afe1`
-    (brotli quality 11 / lgwin 22 / generic, ratio 0.2543 vs the 2157087 B
-    raw wasm; previous M227 twin: 548113 B /
-    `4ff3e140eceedac9fd7d3efbf15acfc0afc38b22c0ab59eb60608c9473b94722`),
+  - `dist-v2/audit_core.wasm.br`: **553761 B**, sha256
+    `2a9759808cf5144560c81c75c091e8ab008d01de9cde7beb744c984f7a8610c5`
+    (brotli quality 11 / lgwin 22 / generic, ratio 0.2543 vs the 2177994 B
+    raw wasm; previous M224 twin: 548527 B /
+    `02fdcc86933ad68c0e6d7f246e73098eb93fa043672dd9f5d7fc0bfbace2afe1`),
     generated deterministically by
     `node tools/wasm-pack/pack-wasm-br.mjs --core --in crates/audit-core/dist-v2/audit_core.wasm --out crates/audit-core/dist-v2`
     with committed manifest `dist-v2/wasm-core-pack.manifest.json` (schema
@@ -452,15 +468,16 @@ cargo test --offline --locked --features abi-v2 --manifest-path crates/audit-cor
     `dist-v2/audit_core.wasm`; `test/air-core-gate/core-v2-dist-pin.test.mjs`
     pins presence, round-trip in `auto` and `required` modes, the manifest,
     the live ABI probe and the CLI gates.
-  - The committed v1 artifact `dist/audit_core.wasm` (1591946 B, sha256
-    `9a72c3e4bd5e2bec363e1031e1c0154f6cb04da5061390a004497bbeb6428d66`)
-    and its twin `dist/audit_core.wasm.br` (434695 B, sha256
-    `bdb9a1411562d80f5e438f5640dbc663028f92adceee96738fca7db9b73d1356`)
-    were rebuilt together with the v2 artifact by M224 (M227 previously
-    rebuilt both at 1592061 B / `a72a401e…` and 2157453 B / `71d65b2a…`);
-    the `abi-v2` Cargo feature stays default off, so the default build
-    still produces 112 exports / ABI 1 / `0x7e` and the v2 build 157
-    exports / ABI 2 / `0xffe`.
+  - The committed v1 artifact `dist/audit_core.wasm` (1596009 B, sha256
+    `3b1b445d2ba8dfae75f90a23e19f4c54eb02e57c52202f12fe1ebfb2a5405e7e`)
+    and its twin `dist/audit_core.wasm.br` (436546 B, sha256
+    `8c45dc8111bd6a7499428c0808a131a24aab4220e18349eaffcc40d74239982b`)
+    were rebuilt together with the v2 artifact by M234 (M224 previously
+    rebuilt both at 1591946 B / `9a72c3e4…` and 2157087 B /
+    `a11b901e…`; M227 at 1592061 B / `a72a401e…` and 2157453 B /
+    `71d65b2a…`); the `abi-v2` Cargo feature stays default off, so the
+    default build still produces 112 exports / ABI 1 / `0x7e` and the v2
+    build 159 exports / ABI 2 / `0xffe`.
 - Byte determinism is verified for two fresh `CARGO_TARGET_DIR` offline
   `--locked` rebuilds of the same source tree at the same path. Builds from
   different source paths are not byte-identical (embedded source paths; see
@@ -483,8 +500,9 @@ version 1 (`112` exports, `0x7e`) exactly as specified in §1–§7.
 ### 10.1 Cargo feature wiring
 
 - `audit-layout-kernel/abi-v2`: enables the 6 additive CAP_TEXT exports.
-- `audit-render-plan-kernel/abi-v2`: enables the 7 additive CAP_RENDER_EXT
-  exports.
+- `audit-render-plan-kernel/abi-v2`: enables the 9 additive CAP_RENDER_EXT
+  exports (7 Phase 4 side-table / clip-table / draw-map exports from
+  M206/M210 plus the 2 M231 text-shadow output exports).
 - `audit-hit-kernel/wasm-abi`: enables the 11 `air_hit_*` exports (the
   dependency is linked with `default-features = false` so the v1 build
   leaks zero `air_hit_*` symbols).
@@ -499,23 +517,27 @@ each kernel's `core_embed` surface, pin the export-name lists below and call
 the kernel `init` hook from `init_linked_namespaces` (reachable from both
 core exports) so every C ABI export survives LTO and wasm section GC.
 
-### 10.2 Union export count under `abi-v2` (154 functions)
+### 10.2 Union export count under `abi-v2` (156 functions)
 
 | Namespace | Prefix | Exports | Capability bit | Source contract |
 | --- | --- | --- | --- | --- |
 | Core | `air_core_` | 2 | — | `crates/audit-core` (this document) |
 | Layout | `air_layout_` | 40 (+6) | `0x02` + `0x80` (`CAP_TEXT`) | `crates/audit-layout-kernel/src/v2_abi.rs` (`abi-v2`) |
 | Style | `air_style_` | 15 | `0x04` | `crates/audit-style-kernel/src/abi.rs` (ABI v1) |
-| Render-plan | `air_render_` | 50 (+7) | `0x08` + `0x800` (`CAP_RENDER_EXT`) | `crates/audit-render-plan-kernel/src/wasm_abi.rs` (`abi-v2`) |
+| Render-plan | `air_render_` | 52 (+9) | `0x08` + `0x800` (`CAP_RENDER_EXT`) | `crates/audit-render-plan-kernel/src/wasm_abi.rs` (`abi-v2`) |
 | Font-shaper | `fs_` | 15 | `0x10` | `crates/audit-font-shaper/src/lib.rs` |
 | Hit-test | `air_hit_` | 11 | `0x100` (`CAP_HIT_TEST`) | `crates/audit-hit-kernel/src/wasm_abi.rs` (namespace ABI 1) |
 | SVG | `air_svg_` | 9 | `0x200` (`CAP_SVG`) | `crates/audit-svg-kernel/src/wasm_abi.rs` (namespace ABI 1) |
 | Animation | `air_anim_` | 12 | `0x400` (`CAP_ANIM`) | `crates/audit-anim-kernel/src/wasm_abi.rs` (namespace ABI 1) |
-| **Total** | | **154** | | 2 + 40 + 15 + 50 + 15 + 11 + 9 + 12 |
+| **Total** | | **156** | | 2 + 40 + 15 + 52 + 15 + 11 + 9 + 12 |
 
-157 combined exports in the integrated v2 module = 154 functions +
+159 combined exports in the integrated v2 module = 156 functions +
 `memory` + `__data_end` + `__heap_base` (the same three linker exports as
-§1.1). Export names stay verbatim from the standalone crates; the v2 surface
+§1.1). The 52 render-plan exports are the 43 v1 exports plus 9 additive
+`CAP_RENDER_EXT` exports: 7 Phase 4 side-table / clip-table / draw-map
+exports (M206/M210) and the 2 M231 text-shadow output exports
+(`air_render_text_shadow_count`, `air_render_text_shadow_ptr`). Export
+names stay verbatim from the standalone crates; the v2 surface
 is a strict superset of the 109 v1 functions.
 
 ### 10.3 Capability bitmask under `abi-v2` (`air_core_capabilities`)
@@ -525,7 +547,7 @@ is a strict superset of the 109 v1 functions.
 | 0 | `0x01` | reserved | RESERVED under core ABI version 2; must always be `0` |
 | 1 | `0x02` | `CAP_LAYOUT` | Layout namespace (`air_layout_*`, 40 exports with `CAP_TEXT`) |
 | 2 | `0x04` | `CAP_STYLE` | Style namespace (15 `air_style_*` exports) |
-| 3 | `0x08` | `CAP_RENDER_PLAN` | Render-plan namespace (50 exports with `CAP_RENDER_EXT`) |
+| 3 | `0x08` | `CAP_RENDER_PLAN` | Render-plan namespace (52 exports with `CAP_RENDER_EXT`) |
 | 4 | `0x10` | `CAP_FONT` | Font-shaper namespace (15 `fs_*` exports) |
 | 5 | `0x20` | `CAP_SHARED_MEMORY` | One shared linear memory (`memory`) |
 | 6 | `0x40` | `CAP_ZERO_COPY_ARENA` | Zero-copy arena layout in use |
@@ -533,7 +555,7 @@ is a strict superset of the 109 v1 functions.
 | 8 | `0x100` | `CAP_HIT_TEST` | 11 `air_hit_*` exports are linked |
 | 9 | `0x200` | `CAP_SVG` | 9 `air_svg_*` exports are linked |
 | 10 | `0x400` | `CAP_ANIM` | 12 `air_anim_*` exports are linked |
-| 11 | `0x800` | `CAP_RENDER_EXT` | 7 additive render-plan exports are linked |
+| 11 | `0x800` | `CAP_RENDER_EXT` | 9 additive render-plan exports are linked (7 Phase 4 + 2 M231 text-shadow output exports) |
 | 12..31 | — | reserved | Must be `0` under core ABI version 2 |
 
 - Known mask (`KNOWN_CAPABILITIES`): `0xffe` (bits 1..11). Bit 0 is
@@ -568,7 +590,7 @@ Source: `crates/audit-layout-kernel/src/v2_abi.rs` (`--features abi-v2`).
 - `air_layout_text_out_ptr(handle: u32) -> *const u8` — normalized visual UTF-8 text buffer pointer (null for invalid handle / empty buffer).
 - `air_layout_text_out_len(handle: u32) -> u32` — normalized visual text buffer byte length (`0` none/invalid).
 
-### 10.6 Additive render-plan exports under `abi-v2` (7, `CAP_RENDER_EXT`)
+### 10.6 Additive render-plan exports under `abi-v2` (9, `CAP_RENDER_EXT`)
 
 Source: `crates/audit-render-plan-kernel/src/wasm_abi.rs` (`--features abi-v2`).
 
@@ -579,6 +601,8 @@ Source: `crates/audit-render-plan-kernel/src/wasm_abi.rs` (`--features abi-v2`).
 - `air_render_clip_table_height(handle: u32) -> u32` — clip table row count (`0` absent).
 - `air_render_draw_item_count(handle: u32) -> u32` — drawable item count after composite-marker exclusion.
 - `air_render_draw_items_ptr(handle: u32) -> *const u32` — draw index map (`draw_i -> source item row index`, length `draw_item_count`).
+- `air_render_text_shadow_count(handle: u32) -> u32` — M231 text-shadow output row count; each row is 8 f32 words `[itemIndex, x, y, blur, r, g, b, a]` matching glyph `item.textShadow` layers (`0` none/invalid handle).
+- `air_render_text_shadow_ptr(handle: u32) -> *const f32` — M231 text-shadow output table pointer (f32; gate on `air_render_text_shadow_count`; valid until the next mutating call on the session; null when `0`/invalid).
 
 ### 10.7 Hit-test namespace (11 functions, `CAP_HIT_TEST`, namespace ABI 1)
 
@@ -659,21 +683,22 @@ node tools/wasm-pack/pack-wasm-br.mjs --core --in crates/audit-core/dist-v2/audi
 ```
 
 Committed `dist-v2/audit_core.wasm` (M211, refreshed by M227, refreshed by
-M224): **2157087 B**,
-sha256 `a11b901e24495affbdab75e2a1acb47a4f32885bd80265cfa2ade51882fccb78`,
-0 imports, 1 memory, 157 exports (154 functions + 3 linker exports),
+M224, refreshed by M234): **2177994 B**,
+sha256 `874e370c2d87a3fccccc54b50ff6b6eb801252345355474e87db3df318b9eb3c`,
+0 imports, 1 memory, 159 exports (156 functions + 3 linker exports),
 `air_core_abi_version() == 2`, `air_core_capabilities() == 0xffe`;
 deterministic two-build rebuild via `build-wasm.mjs --abi 2 --deterministic`
-(both builds byte-identical). `dist-v2/audit_core.wasm.br`: **548527 B**,
-sha256 `02fdcc86933ad68c0e6d7f246e73098eb93fa043672dd9f5d7fc0bfbace2afe1`
+(both builds byte-identical). `dist-v2/audit_core.wasm.br`: **553761 B**,
+sha256 `2a9759808cf5144560c81c75c091e8ab008d01de9cde7beb744c984f7a8610c5`
 (brotli quality 11 / lgwin 22 / generic, ratio 0.2543), with manifest
 `dist-v2/wasm-core-pack.manifest.json` (schema `audit-wasm-core-pack/1`).
-The committed v1 `dist/audit_core.wasm` (1591946 B, sha256
-`9a72c3e4bd5e2bec363e1031e1c0154f6cb04da5061390a004497bbeb6428d66`) and its
-twin (434695 B, sha256
-`bdb9a1411562d80f5e438f5640dbc663028f92adceee96738fca7db9b73d1356`) were
-rebuilt together with the v2 artifact by M224 (previous M227: 1592061 B /
+The committed v1 `dist/audit_core.wasm` (1596009 B, sha256
+`3b1b445d2ba8dfae75f90a23e19f4c54eb02e57c52202f12fe1ebfb2a5405e7e`) and its
+twin (436546 B, sha256
+`8c45dc8111bd6a7499428c0808a131a24aab4220e18349eaffcc40d74239982b`) were
+rebuilt together with the v2 artifact by M234 (previous M224: 1591946 B /
+`9a72c3e4…`, 2157087 B / `a11b901e…`; previous M227: 1592061 B /
 `a72a401e…`, 2157453 B / `71d65b2a…`): the default profile stays
-112 exports / ABI 1 / `0x7e` and the v2 profile 157 exports / ABI 2 /
+112 exports / ABI 1 / `0x7e` and the v2 profile 159 exports / ABI 2 /
 `0xffe`. Size and sha256 are provenance only; byte-identical rebuilds hold
 for the same source path (cross-path builds embed source paths, see §9).
