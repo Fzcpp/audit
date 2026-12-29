@@ -15,6 +15,8 @@
 //! `fs_*`, plus the linker-generated `memory` / `__data_end` / `__heap_base`).
 //! Names are preserved verbatim from the four standalone crates.
 
+/// Re-export of the `audit-arena` leaf crate: `CoreArena`, constants and the
+/// thread-local singleton staging API.
 pub mod arena;
 pub mod font;
 pub mod layout;

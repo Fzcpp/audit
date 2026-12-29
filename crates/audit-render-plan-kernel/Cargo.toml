@@ -12,6 +12,7 @@ name = "audit_render_plan_kernel"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+audit-arena = { path = "../audit-arena" }
 
 [profile.release]
 opt-level = 3

@@ -13,6 +13,7 @@ name = "audit_style_kernel"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+audit-arena = { path = "../audit-arena" }
 
 [profile.release]
 opt-level = "s"
