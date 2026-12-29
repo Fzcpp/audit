@@ -10,6 +10,12 @@
  *   - the first snapshot seeds the fields once from getParameter/isEnabled;
  *   - state-mutating GL methods on the context are wrapped once per context so
  *     external writers (renderer, Three, host callbacks) keep the cache in sync;
+ *   - pixelStorei is wrapped like the other mutators, but a host that replaces
+ *     `gl.pixelStorei` after the seed (a common pattern: instrumented contexts,
+ *     test doubles, host-side pin wrappers) silently bypasses the mutator, so
+ *     the installed wrapper's identity is re-checked before tracked reads —
+ *     on mismatch the pixel-store cache is reseeded from GL and the replacement
+ *     is wrapped (per-read live queries when it cannot be wrapped);
  *   - pre-installed transform wrappers on viewport/scissor (air-web-boot's
  *     letterbox proxy, marked `__airViewportProxyState`/`__airScissorProxyState`)
  *     map caller args before they reach GL: those methods are left unwrapped
@@ -55,6 +61,12 @@ const GL_FALLBACK = Object.freeze({
   BLEND_DST_ALPHA: 0x80ca,
   BLEND_EQUATION_RGB: 0x8009,
   BLEND_EQUATION_ALPHA: 0x883d,
+  UNPACK_FLIP_Y_WEBGL: 0x9240,
+  UNPACK_PREMULTIPLY_ALPHA_WEBGL: 0x9241,
+  UNPACK_ROW_LENGTH: 0x0cf2,
+  UNPACK_SKIP_ROWS: 0x0cf6,
+  UNPACK_SKIP_PIXELS: 0x0cf4,
+  UNPACK_ALIGNMENT: 0x0cf5,
 });
 
 const COMPOSITE_CAP_NAMES = Object.freeze(['BLEND', 'SCISSOR_TEST', 'STENCIL_TEST', 'DEPTH_TEST']);
@@ -133,7 +145,40 @@ function createTrackerState() {
     clearColor: null,
     caps: new Map(),
     blend: [undefined, undefined, undefined, undefined, undefined, undefined],
+    pixelStore: new Map(),
+    // Identity of the pixelStorei wrapper this tracker installed (null when
+    // the method was not wrapped). Re-checked before tracked pixel-store
+    // reads: a host replacement bypasses the mutator and would leave the
+    // cache stale. `false` = unwrappable: reseed per read instead.
+    pixelStoreiWrapped: undefined,
   };
+}
+
+const TRACKED_PIXEL_STORE_NAMES = Object.freeze([
+  'UNPACK_FLIP_Y_WEBGL',
+  'UNPACK_PREMULTIPLY_ALPHA_WEBGL',
+  'UNPACK_ROW_LENGTH',
+  'UNPACK_SKIP_ROWS',
+  'UNPACK_SKIP_PIXELS',
+  'UNPACK_ALIGNMENT',
+]);
+
+function readPixelStoreFromGL(state, gl) {
+  const values = new Map();
+  if (!state.hasGetParameter) return values;
+  for (const name of TRACKED_PIXEL_STORE_NAMES) {
+    const pname = enumOf(gl, name);
+    let value;
+    try {
+      value = safeGetParameter(gl, pname);
+    } catch {
+      continue;
+    }
+    if (typeof value === 'boolean' || (typeof value === 'number' && Number.isFinite(value))) {
+      values.set(pname, value);
+    }
+  }
+  return values;
 }
 
 // Read every tracked field from the live context (one-time seed, or the
@@ -155,6 +200,7 @@ function readStateFromGL(state, gl) {
     state.prog = undefined;
     state.vao = undefined;
     state.clearColor = null;
+    state.pixelStore = new Map();
     const caps = new Map();
     if (state.hasIsEnabled) {
       for (const name of TRACKED_CAP_NAMES) {
@@ -163,6 +209,7 @@ function readStateFromGL(state, gl) {
     }
     state.caps = caps;
     state.blend = [undefined, undefined, undefined, undefined, undefined, undefined];
+    state.pixelStore = readPixelStoreFromGL(state, gl);
     return;
   }
 
@@ -212,6 +259,7 @@ function readStateFromGL(state, gl) {
   state.renderbuffer = normalizeBinding(safeGetParameter(gl, enumOf(gl, 'RENDERBUFFER_BINDING')));
   state.prog = safeGetParameter(gl, enumOf(gl, 'CURRENT_PROGRAM'));
   state.vao = safeGetParameter(gl, enumOf(gl, 'VERTEX_ARRAY_BINDING'));
+  state.pixelStore = readPixelStoreFromGL(state, gl);
 }
 
 function setBlendFactors(state, factors) {
@@ -316,6 +364,15 @@ const STATE_MUTATORS = Object.freeze([
     const vao = args[0];
     if (vao && state.vao === vao) state.vao = null;
   }],
+  ['pixelStorei', (state, gl, args) => {
+    const pname = args[0];
+    const value = args[1];
+    if (typeof pname !== 'number' || !Number.isFinite(pname)) return;
+    if (typeof value === 'boolean' || (typeof value === 'number' && Number.isFinite(value))) {
+      if (!(state.pixelStore instanceof Map)) state.pixelStore = new Map();
+      state.pixelStore.set(pname, value);
+    }
+  }],
 ]);
 
 const PROXY_FIELDS = Object.freeze([
@@ -385,6 +442,7 @@ function makeTrackedMutator(gl, state, original, update) {
 
 function installStateWrappers(gl, state) {
   const installed = [];
+  state.pixelStoreiWrapped = false;
   const prevProxyViewport = state.proxyViewport;
   const prevProxyScissor = state.proxyScissor;
   state.proxyViewport = false;
@@ -409,6 +467,7 @@ function installStateWrappers(gl, state) {
       gl[name] = wrapped;
       if (gl[name] !== wrapped) throw new Error('GL state tracker wrapper was not installed');
       installed.push([name, original]);
+      if (name === 'pixelStorei') state.pixelStoreiWrapped = wrapped;
     }
     return true;
   } catch {
@@ -421,6 +480,7 @@ function installStateWrappers(gl, state) {
     }
     state.proxyViewport = prevProxyViewport;
     state.proxyScissor = prevProxyScissor;
+    state.pixelStoreiWrapped = false;
     return false;
   }
 }
@@ -665,6 +725,44 @@ export function readTrackedTextureBinding(gl, unit) {
 export function readTrackedRenderbuffer(gl) {
   const state = ensureState(gl);
   return state.renderbuffer === undefined ? null : state.renderbuffer;
+}
+
+// The wrapped pixelStorei mutator is the only thing keeping the pixel-store
+// cache current, so a post-seed replacement of `gl.pixelStorei` (host-side
+// instrumentation, test doubles, another module's pin wrapper) silently
+// writes around the tracker. Detect that by identity — mirroring the
+// viewport-proxy handling — and re-establish tracking: reseed from GL, then
+// wrap the replacement so later writes stay tracked. When the replacement
+// cannot be wrapped (or there is no getParameter to read from), the cache is
+// refreshed from GL per read via the `false` sentinel; `undefined` means the
+// method was never wrapped and the untracked per-snapshot path owns the seed.
+function refreshPixelStoreTracking(gl, state) {
+  let current;
+  try {
+    current = gl ? gl.pixelStorei : undefined;
+  } catch {
+    current = undefined;
+  }
+  if (current === state.pixelStoreiWrapped) return;
+  state.pixelStore = readPixelStoreFromGL(state, gl);
+  state.pixelStoreiWrapped = false;
+  if (typeof current !== 'function') return;
+  const update = STATE_MUTATOR_BY_NAME.get('pixelStorei');
+  if (!update) return;
+  const wrapped = makeTrackedMutator(gl, state, current, update);
+  try {
+    gl.pixelStorei = wrapped;
+    if (gl.pixelStorei === wrapped) state.pixelStoreiWrapped = wrapped;
+  } catch {
+    // Unwrappable replacement: the `false` sentinel keeps later reads live.
+  }
+}
+
+export function readTrackedPixelStorei(gl, pname) {
+  const state = ensureState(gl);
+  if (state.pixelStoreiWrapped !== undefined) refreshPixelStoreTracking(gl, state);
+  if (!(state.pixelStore instanceof Map) || !state.pixelStore.has(pname)) return undefined;
+  return state.pixelStore.get(pname);
 }
 
 /**
