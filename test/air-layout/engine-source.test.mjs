@@ -7,32 +7,12 @@ import { el, text, layout, layoutTree, charMeasurer, createRawLayout } from './h
 import {
   createLayoutEngine,
   createWasmLayoutAdapter,
-  probeWasmLayoutSupport,
-  WASM_MIGRATION_GAPS,
-  LK2_ABI_EXPORTS,
-  FUTURE_AIR_LAYOUT_ABI_EXPORTS,
   LAYOUT_ENGINE_NAME,
 } from '../../src/air-layout/engine.mjs';
 import * as indexExports from '../../src/air-layout/index.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const SRC_DIR = path.resolve(HERE, '../../src/air-layout');
-
-function makeMockWebAssemblyModule(exportsSpec) {
-  class MockModule {
-    constructor(bytes) {
-      if (!(bytes instanceof Uint8Array)) throw new Error('expected Uint8Array wasm bytes');
-      this.bytes = bytes;
-    }
-  }
-  class MockInstance {
-    constructor(mod) {
-      this.exports = {};
-      for (const name of exportsSpec) this.exports[name] = function mockFn() {};
-    }
-  }
-  return { Module: MockModule, Instance: MockInstance };
-}
 
 function snapshotNodes(result) {
   const out = [];
@@ -48,10 +28,7 @@ test('createLayoutEngine without wasmBytes runs the wasm engine and reports capa
   assert.equal(engine.name, LAYOUT_ENGINE_NAME);
   const caps = engine.getCapabilities();
   assert.equal(caps.source, 'wasm');
-  assert.equal(caps.wasm.provided, false);
-  assert.equal(caps.wasm.reason, 'NO_WASM_BYTES');
-  assert.equal(caps.wasm.usableForAirStyleTree, false);
-  assert.ok(caps.gaps.length >= 5);
+  assert.equal(caps.wasm.available, true);
   const a = el({ width: 50, height: 20 });
   const root = el({ width: 100 }, [a]);
   const res = engine.layoutTree(root, {
@@ -61,74 +38,6 @@ test('createLayoutEngine without wasmBytes runs the wasm engine and reports capa
   assert.equal(res.source, 'wasm');
   assert.equal(res.nodes.get(a).w, 50);
   assert.equal(engine.getStats().layoutPasses, 1);
-});
-
-test('probeWasmLayoutSupport with invalid bytes never throws and reports INVALID_WASM', () => {
-  const probe = probeWasmLayoutSupport(new Uint8Array([1, 2, 3, 4]));
-  assert.equal(probe.provided, true);
-  assert.equal(probe.validWasm, false);
-  assert.equal(probe.available, false);
-  assert.equal(probe.usableForAirStyleTree, false);
-  assert.equal(probe.reason, 'INVALID_WASM');
-  const engine = createLayoutEngine({ wasmBytes: new Uint8Array([9, 9, 9]) });
-  assert.equal(engine.getCapabilities().wasm.reason, 'INVALID_WASM');
-  const root = el({ width: 30, height: 10 });
-  const res = engine.layoutTree(root, { getStyleRecord: (n) => n.record, viewport: { width: 30, height: 10 } });
-  assert.equal(res.source, 'wasm');
-  assert.equal(res.nodes.get(root).w, 30);
-});
-
-test('probe detects LK2 ABI but declares it incompatible with air StyleRecord tree', () => {
-  const WA = makeMockWebAssemblyModule(LK2_ABI_EXPORTS);
-  const probe = probeWasmLayoutSupport(new Uint8Array([0, 97, 115, 109]), { WebAssemblyModule: WA });
-  assert.equal(probe.validWasm, true);
-  assert.equal(probe.instantiated, true);
-  assert.equal(probe.lk2Abi, true);
-  assert.equal(probe.airLayoutAbi, false);
-  assert.equal(probe.usableForAirStyleTree, false);
-  assert.equal(probe.reason, 'LK2_ABI_INCOMPATIBLE_WITH_AIR_STYLE_RECORD');
-  assert.equal(probe.missingLk2Exports.length, 0);
-  assert.ok(probe.exports.includes('audit_step'));
-  assert.ok(probe.missingAirLayoutExports.length === FUTURE_AIR_LAYOUT_ABI_EXPORTS.length);
-});
-
-test('probe reports UNKNOWN_WASM_ABI for partial export set', () => {
-  const WA = makeMockWebAssemblyModule(['audit_step', 'other']);
-  const probe = probeWasmLayoutSupport(new Uint8Array([0, 97, 115, 109]), { WebAssemblyModule: WA });
-  assert.equal(probe.lk2Abi, false);
-  assert.equal(probe.reason, 'UNKNOWN_WASM_ABI');
-  assert.ok(probe.missingLk2Exports.includes('audit_session_new'));
-  assert.equal(probe.usableForAirStyleTree, false);
-});
-
-test('probe detects future AIR layout ABI but does not bridge it in this stage', () => {
-  const WA = makeMockWebAssemblyModule(FUTURE_AIR_LAYOUT_ABI_EXPORTS);
-  const probe = probeWasmLayoutSupport(new Uint8Array([0, 97, 115, 109]), { WebAssemblyModule: WA });
-  assert.equal(probe.airLayoutAbi, true);
-  assert.equal(probe.lk2Abi, false);
-  assert.equal(probe.usableForAirStyleTree, false);
-  assert.equal(probe.reason, 'AIR_LAYOUT_ABI_DETECTED_NOT_BRIDGED');
-  const adapter = createWasmLayoutAdapter({ wasmBytes: new Uint8Array([0, 97, 115, 109]), WebAssemblyModule: WA });
-  assert.equal(adapter.source, 'wasm');
-  assert.equal(adapter.getCapabilities().wasm.airLayoutAbi, true);
-});
-
-test('probe with real WebAssembly module validates a minimal wasm binary', () => {
-  // (module (func (export "f") (result i32) i32.const 0))
-  const wasm = new Uint8Array([
-    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
-    0x01, 0x05, 0x01, 0x60, 0x00, 0x01, 0x7f,
-    0x03, 0x02, 0x01, 0x00,
-    0x07, 0x05, 0x01, 0x01, 0x66, 0x00, 0x00,
-    0x0a, 0x06, 0x01, 0x04, 0x00, 0x41, 0x00, 0x0b,
-  ]);
-  const probe = probeWasmLayoutSupport(wasm);
-  assert.equal(probe.validWasm, true);
-  assert.equal(probe.instantiated, true);
-  assert.deepEqual(probe.exports, ['f']);
-  assert.equal(probe.lk2Abi, false);
-  assert.equal(probe.reason, 'UNKNOWN_WASM_ABI');
-  assert.equal(probe.usableForAirStyleTree, false);
 });
 
 test('getStats tracks nodeCount/measuredTextNodes per last pass and layoutPasses cumulatively', () => {
@@ -210,31 +119,19 @@ test('text node as root gets a box at origin', () => {
   assert.deepEqual(box.lines, [{ x: 0, y: 0, w: 20, h: 20 }]);
 });
 
-test('WASM_MIGRATION_GAPS is exported and mentions required ABI gaps', () => {
-  assert.ok(Object.isFrozen(WASM_MIGRATION_GAPS));
-  assert.ok(WASM_MIGRATION_GAPS.length >= 6);
-  const joined = WASM_MIGRATION_GAPS.join('\n');
-  assert.match(joined, /StyleRecord/);
-  assert.match(joined, /measureTextRun/);
-  assert.match(joined, /clipRect/);
-  assert.match(joined, /flex-basis/);
-});
-
 test('index.mjs re-exports engine API surface and drops legacy JS layout exports', () => {
   for (const name of [
     'createLayoutEngine',
     'createWasmLayoutAdapter',
-    'probeWasmLayoutSupport',
-    'WASM_MIGRATION_GAPS',
-    'LK2_ABI_EXPORTS',
-    'FUTURE_AIR_LAYOUT_ABI_EXPORTS',
     'LAYOUT_ENGINE_NAME',
+    'LAYOUT_ENGINE_SOURCE',
   ]) {
     assert.notEqual(indexExports[name], undefined, `missing export ${name}`);
   }
   for (const legacy of [
     'layoutTree', 'getStats', 'resetStats', 'createJsLayout', 'LAYOUT_SPEC', 'LAYOUT_EPS',
     'lookupPseudoBox', 'layoutPseudos',
+    'probeWasmLayoutSupport', 'WASM_MIGRATION_GAPS', 'LK2_ABI_EXPORTS', 'FUTURE_AIR_LAYOUT_ABI_EXPORTS',
   ]) {
     assert.equal(indexExports[legacy], undefined, `legacy export ${legacy} must be gone`);
   }

@@ -93,7 +93,7 @@
  *   center/right（M940/M927 Chrome 实测、M1222 复核确认）：对齐量度与 line.width 一样
  *   使用含行尾 letterSpacing 的折叠宽（untrimmed），不减最后一个可见字素簇折叠的
  *   trailing letterSpacing——Chrome span rect、居中 pen、右对齐 pen 与 flex/wrap 预算
- *   均按未去尾宽（M940 在 js-layout 的 trailingTrim 仅记录信息、永不扣减对齐量度）。
+ *   均按未去尾宽（M940，布局侧 trailingTrim 仅记录信息、永不扣减对齐量度）。
  *   FN .title-en 的 ink 中心与容器中心重合由同值 text-indent:.42em（== letter-spacing）
  *   对居中首行 +indent/2 的位移解释（Blink 只在作者用 indent 补偿时才视觉居中），
  *   而 BB .title-en 是左对齐块（left edge 不变），故 M1222 不改对齐量度：新增回归测试
@@ -2156,11 +2156,11 @@ export function layoutText(options = {}) {
     // M940/M1222: center/right alignment measures the folded (untrimmed) width —
     // letterSpacing on the last cluster stays in the extent, exactly like
     // line.width. Chrome puts centred/right letter-spaced pens on the
-    // untrimmed geometry (M940 headless Range rects; js-layout keeps
-    // trailingTrim informational only and never subtracts it). Subtracting
+    // untrimmed geometry (M940 headless Range rects; trailingTrim stays
+    // informational only and never subtracts). Subtracting
     // one step here (r1 of M1222) put capped/host layoutText at odds with
-    // js-layout finishLine/intrinsic (67.59/135.19 vs 68.2), and made an
-    // unbounded centred line report x = ls/2 instead of 0, which js-layout
+    // the layout host's finishLine/intrinsic (67.59/135.19 vs 68.2), and made an
+    // unbounded centred line report x = ls/2 instead of 0, which the host
     // reads as host-aligned. FN ink centring is explained by
     // text-indent == letter-spacing (+indent/2 on a centred first line);
     // BB .title-en is left-aligned. Do not trim the alignment extent here.

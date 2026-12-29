@@ -145,10 +145,9 @@
  *     explicit `0` survives (never `||`-defaulted to 16), and missing /
  *     invalid values are omitted so consumers' 16px default applies only
  *     when font-size is genuinely absent. Engine-level consumption of
- *     `getTextStyle` inside air-layout's
- *     `createJsLayout` / `createLayoutEngine` is out of scope here (owned by
- *     js-layout) — until that consumer wiring lands, the hook is carried on
- *     the per-call `layoutTree` context for hosts and callers that read it.
+ *     `getTextStyle` inside air-layout's Rust ABI v2 engine (`createLayoutEngine`)
+ *     remains out of scope here — until that consumer wiring lands, the hook is
+ *     carried on the per-call `layoutTree` context for hosts and callers that read it.
  *
  * Explicit caller hooks always win: hooks supplied in `options.layoutOptions` or in a per-call
  * `layoutTree(root, ctx)` context are never overridden by the resolver adapters. An explicit
