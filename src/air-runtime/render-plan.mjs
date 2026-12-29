@@ -284,7 +284,12 @@
  *     registry untouched (plans without a clock never start tracks).
  *
  * `normalizeStyle(raw, sideTables, extras, v2?)` accepts an optional pre-fetched extras record directly.
- * `v2` is a StyleRecord v2 `Uint32Array(128)` or `{ styleRecordV2, sideTablesV2 }`; for a legacy
+ * `v2` is a StyleRecord v2 `Uint32Array(128)` or `{ styleRecordV2, sideTablesV2 }`; both schema rev 0
+ * and schema rev 1 records are accepted. Rev 1 words 120..125 are validated fail-closed
+ * (`displayOverride`/`textOverflow` enum ranges, `verticalAlign` unit/value consistency,
+ * `transformPctFlags` mask and transforms-row agreement, reserved words 126..127 zero) and must not
+ * contradict the paired legacy display / extras `text-overflow`; any violation rejects the stamp and
+ * takes the legacy path. For a legacy
  * StyleRecord whose v2 words/rows agree with it (colour/font/spacing/geometry/opacity/z-index
  * words, display/overflow/text-align/white-space enums, shadow presence, and side-row payloads
  * checked against paired legacy handles/extras — including structured animation/transition
@@ -555,10 +560,17 @@ import {
   readStyleU32,
 } from '../air-contracts/style-contract.mjs';
 import {
+  STYLE_RECORD_V2_SCHEMA_REV_V1,
+  STYLE_RECORD_V2_STRIDE_WORDS,
   STYLE_V2_ENUM,
   STYLE_V2_KIND,
+  STYLE_V2_REV0_RESERVED_WORDS,
+  STYLE_V2_REV1_DISPLAY_OVERRIDE,
+  STYLE_V2_REV1_TEXT_OVERFLOW,
+  STYLE_V2_REV1_TRANSFORM_PCT,
   STYLE_V2_UNIT,
   STYLE_V2_WORD,
+  decodeStyleRecordV2Strict,
 } from '../air-contracts/style-record-v2.mjs';
 import {
   SIDE_TABLE_REF_WORD,
@@ -2266,9 +2278,70 @@ function v2NormalizePositionText(value) {
 // decoded entries disagree with the parsed shorthand, rejects the stamp. When
 // the extras record itself is absent (v2-only inputs), the animations row is
 // trusted as the sole source, like every other side row.
+// Schema rev 1 records (M112/M141) are accepted after fail-closed validation:
+// reserved words 126..127 must be zero, enum/unit ranges and verticalAlign
+// unit/value bits are checked by decodeStyleRecordV2Strict, transformPctFlags
+// must match the transforms side row (when present), and non-zero
+// displayOverride / textOverflow words must not contradict the legacy display
+// slot / extras text-overflow. Rev 0 records keep words 120..127 zero. Any
+// failure rejects the v2 ctx and the caller falls back to the legacy record.
+function v2Rev1TransformPctFlagsFromRow(row) {
+  if (!row || typeof row !== 'object' || Array.isArray(row)) return null;
+  const matrix = row.matrix;
+  if (!Array.isArray(matrix) || matrix.length !== 6) return null;
+  for (let i = 0; i < 6; i += 1) {
+    if (!Number.isFinite(Number(matrix[i]))) return null;
+  }
+  const tx = finiteOr(Number(row.translatePercentX), 0);
+  const ty = finiteOr(Number(row.translatePercentY), 0);
+  const cx = finiteOr(Number(row.translatePercentCrossX), 0);
+  const cy = finiteOr(Number(row.translatePercentCrossY), 0);
+  let flags = 0;
+  if (tx !== 0 || cx !== 0) flags |= STYLE_V2_REV1_TRANSFORM_PCT.translateX;
+  if (ty !== 0 || cy !== 0) flags |= STYLE_V2_REV1_TRANSFORM_PCT.translateY;
+  return flags & STYLE_V2_REV1_TRANSFORM_PCT.mask;
+}
+
 function v2WordsConsistentWithRecord(words, record, sideTables, extras, tables) {
   try {
-    if ((words[STYLE_V2_WORD.SCHEMA_REV] >>> 0) !== 0) return false;
+    if (words.length !== STYLE_RECORD_V2_STRIDE_WORDS) return false;
+    const schemaRev = words[STYLE_V2_WORD.SCHEMA_REV] >>> 0;
+    if (schemaRev === 0) {
+      for (const word of STYLE_V2_REV0_RESERVED_WORDS) {
+        if ((words[word] >>> 0) !== 0) return false;
+      }
+    } else if (schemaRev === STYLE_RECORD_V2_SCHEMA_REV_V1) {
+      let expectedTransformPctFlags = null;
+      if (tables && typeof tables === 'object' && Array.isArray(tables.transforms)) {
+        const transformRef = words[SIDE_TABLE_REF_WORD.transforms] >>> 0;
+        expectedTransformPctFlags = transformRef === 0
+          ? 0
+          : v2Rev1TransformPctFlagsFromRow(tables.transforms[transformRef - 1]);
+      }
+      const rev1 = decodeStyleRecordV2Strict(
+        words,
+        expectedTransformPctFlags === null ? undefined : { expectedTransformPctFlags },
+      );
+      if (rev1.displayOverride !== 0) {
+        const legacyDisplayName = LEGACY_DISPLAY_NAME_BY_CODE.get(readStyleU32(record, STYLE_U32.DISPLAY) >>> 0);
+        if (legacyDisplayName !== undefined) {
+          const expectedDisplayOverride = STYLE_V2_REV1_DISPLAY_OVERRIDE[legacyDisplayName];
+          if (expectedDisplayOverride !== undefined && rev1.displayOverride !== expectedDisplayOverride) return false;
+        }
+      }
+      if (rev1.textOverflow !== 0 && extras && typeof extras === 'object' && !Array.isArray(extras)) {
+        const rawTextOverflow = extras.textOverflow !== undefined ? extras.textOverflow : extras['text-overflow'];
+        if (typeof rawTextOverflow === 'string' && rawTextOverflow.trim() !== '') {
+          const keyword = rawTextOverflow.trim().toLowerCase();
+          const expectedTextOverflow = keyword === 'clip'
+            ? STYLE_V2_REV1_TEXT_OVERFLOW.clip
+            : (keyword === 'ellipsis' ? STYLE_V2_REV1_TEXT_OVERFLOW.ellipsis : 0);
+          if (rev1.textOverflow !== expectedTextOverflow) return false;
+        }
+      }
+    } else {
+      return false;
+    }
     for (const [v2Word, legacySlot] of V2_PAINT_F32_CHECKS) {
       if (!sameV2Number(readV2F32(words, v2Word), readStyleF32(record, legacySlot))) return false;
     }

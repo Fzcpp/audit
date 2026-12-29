@@ -4,8 +4,11 @@
  * `createAirRuntime(deps)` wires:
  *   - `deps.styleResolver`: `{ styleOf(node) }` / `{ getStyle(node) }` / `{ resolveNode(node, opts) }`
  *     (or `deps.styleOf`) plus optional `resolveTree(root, ctx)` (full pass) and
- *     `resolveDirty(dirtyNodes, ctx)` (incremental pass). Returned `{ styles, sideTables }` results are
- *     adopted: `styles` feeds `styleOf` and `sideTables` is kept live across frames for `buildRenderPlan`.
+ *     `resolveDirty(dirtyNodes, ctx)` (incremental pass). Returned `{ styles, sideTables, stylesV2,
+ *     sideTablesV2 }` results are adopted: `styles` feeds `styleOf`, `sideTables` is kept live across
+ *     frames for `buildRenderPlan`, and `stylesV2` / `sideTablesV2` feed `styleRecordV2Of` /
+ *     `styleRecordV2SideTables` so the plan consumes StyleRecord v2 words + typed side rows (full
+ *     resolves replace the adopted v2 map; dirty passes merge their partial maps).
  *     Text nodes resolve through `resolveNode` (which returns the inherited computed style record) with a
  *     nearest-ancestor element fallback, so layout and glyph painting agree on inherited font metrics;
  *   - `deps.layoutEngine`: `{ layoutTree(root, ctx) }` returning layout boxes or exposing `layoutOf(node)`
@@ -103,7 +106,9 @@
  *     conservative rebuild path; an SVG resource resolver on `resourceMap` still disables reuse.
  *   - `deps.publishDiagnostics(snapshot)` (optional), `deps.resourceMap`, `deps.sideTables` (object or function
  *     returning side tables; merged with optional `deps.getSideTables()` and the latest `resolveTree` /
- *     `resolveDirty` result side tables, cached per frame), `deps.viewport`,
+ *     `resolveDirty` result side tables, cached per frame), `deps.sideTablesV2` (object or function returning
+ *     StyleRecord v2 typed side tables; merged with the resolver's `getStyleRecordV2SideTables()` / latest
+ *     `resolveTree` / `resolveDirty` `sideTablesV2` result, cached per frame), `deps.viewport`,
  *     `deps.now`, `deps.requestFrame`, `deps.cancelFrame`, `deps.bootPrewarmMs`, `deps.packOptions`, `deps.scheduler`.
  *   - `deps.renderPlanKernel` (optional, M114): prepared render-plan kernel invocation. Accepts an already-resolved
  *     kernel handle (from `resolveRenderPlanKernel` / `createRenderPlanKernel`, exported by
@@ -1567,6 +1572,8 @@ export function createAirRuntime(deps) {
   const renderPlanKernelResolverFn = kernelInjection.resolver;
   let resolvedStyles = null;
   let resolvedSideTables = null;
+  let resolvedStylesV2 = null;
+  let resolvedSideTablesV2 = null;
   const directBoxExtrasOf = typeof deps.boxExtrasOf === 'function'
     ? deps.boxExtrasOf
     : (typeof deps.getBoxExtras === 'function' ? deps.getBoxExtras : null);
@@ -1954,10 +1961,16 @@ export function createAirRuntime(deps) {
   let framePseudoBackgroundLayersCache = null;
   let frameSideTablesCache = null;
   let frameSideTablesComputed = false;
+  let frameSideTablesV2Cache = null;
+  let frameSideTablesV2Computed = false;
+  let frameSideTablesV2Sources = null;
 
   function invalidateFrameSideTables() {
     frameSideTablesCache = null;
     frameSideTablesComputed = false;
+    frameSideTablesV2Cache = null;
+    frameSideTablesV2Computed = false;
+    frameSideTablesV2Sources = null;
   }
 
   let attachedSideTablesDoc = null;
@@ -1990,13 +2003,64 @@ export function createAirRuntime(deps) {
     attachedSideTablesDoc = null;
   }
 
-  function adoptStyleResult(result) {
+  function adoptStyleResult(result, replaceV2 = false) {
     if (!result || typeof result !== 'object') return;
     if (result.styles && typeof result.styles.get === 'function') resolvedStyles = result.styles;
     if (result.sideTables && typeof result.sideTables === 'object') {
       resolvedSideTables = result.sideTables;
       invalidateFrameSideTables();
     }
+    if (replaceV2) {
+      resolvedStylesV2 = result.stylesV2 && typeof result.stylesV2.get === 'function'
+        ? result.stylesV2
+        : null;
+    } else if (result.stylesV2 && typeof result.stylesV2.get === 'function' && result.stylesV2 !== resolvedStylesV2) {
+      if (resolvedStylesV2 === null) {
+        resolvedStylesV2 = result.stylesV2;
+      } else if (typeof resolvedStylesV2.set === 'function' && typeof result.stylesV2.forEach === 'function') {
+        try {
+          result.stylesV2.forEach((words, node) => { resolvedStylesV2.set(node, words); });
+        } catch (_stylesV2MergeError) {
+          resolvedStylesV2 = result.stylesV2;
+        }
+      } else {
+        resolvedStylesV2 = result.stylesV2;
+      }
+    }
+    if (result.sideTablesV2 && typeof result.sideTablesV2 === 'object') {
+      resolvedSideTablesV2 = result.sideTablesV2;
+      invalidateFrameSideTables();
+    }
+  }
+
+  function styleRecordV2Of(node, pseudo) {
+    if (!node || typeof node !== 'object') return null;
+    const pseudoKey = pseudo === undefined ? null : pseudo;
+    if (pseudoKey === null && resolvedStylesV2 !== null && typeof resolvedStylesV2.get === 'function') {
+      try {
+        const mapped = resolvedStylesV2.get(node);
+        if (mapped !== undefined) return mapped;
+      } catch (_stylesV2LookupError) {
+        // Fall through to resolver / node lookups.
+      }
+    }
+    if (styleResolver && typeof styleResolver === 'object' && typeof styleResolver.getStyleRecordV2 === 'function') {
+      try {
+        const words = styleResolver.getStyleRecordV2(node, pseudoKey);
+        if (words !== undefined && words !== null) return words;
+      } catch (_resolverV2LookupError) {
+        // Fall through to the node stamp.
+      }
+    }
+    if (pseudoKey === null) {
+      try {
+        const stamped = node.styleRecordV2;
+        if (stamped !== undefined && stamped !== null) return stamped;
+      } catch (_stampedV2LookupError) {
+        // Hostile getter: treat as no v2 record.
+      }
+    }
+    return null;
   }
 
   function styleOf(node) {
@@ -2067,6 +2131,50 @@ export function createAirRuntime(deps) {
       }
     }
     frameSideTablesCache = merged;
+    return merged;
+  }
+
+  function currentSideTablesV2() {
+    if (frameSideTablesV2Computed) return frameSideTablesV2Cache || undefined;
+    frameSideTablesV2Computed = true;
+    const sources = [];
+    let base = deps.sideTablesV2;
+    if (typeof base === 'function') {
+      try {
+        base = base();
+      } catch (_sideTablesV2Error) {
+        base = null;
+      }
+    }
+    if (base && typeof base === 'object') sources.push(base);
+    let resolved = null;
+    if (styleResolver && typeof styleResolver === 'object' && typeof styleResolver.getStyleRecordV2SideTables === 'function') {
+      try {
+        resolved = styleResolver.getStyleRecordV2SideTables();
+      } catch (_resolverSideTablesV2Error) {
+        resolved = null;
+      }
+    }
+    if ((!resolved || typeof resolved !== 'object') && resolvedSideTablesV2 && typeof resolvedSideTablesV2 === 'object') {
+      resolved = resolvedSideTablesV2;
+    }
+    if (resolved && typeof resolved === 'object' && !sources.includes(resolved)) sources.push(resolved);
+    frameSideTablesV2Sources = sources;
+    if (sources.length === 0) {
+      frameSideTablesV2Cache = null;
+      return undefined;
+    }
+    if (sources.length === 1) {
+      frameSideTablesV2Cache = sources[0];
+      return frameSideTablesV2Cache;
+    }
+    const merged = { ...sources[0] };
+    for (let i = 1; i < sources.length; i += 1) {
+      for (const key of Object.keys(sources[i])) {
+        if (sources[i][key] !== undefined && sources[i][key] !== null) merged[key] = sources[i][key];
+      }
+    }
+    frameSideTablesV2Cache = merged;
     return merged;
   }
 
@@ -3790,6 +3898,7 @@ export function createAirRuntime(deps) {
   let cachedViewport = null;
   let cachedStickyDisplacements = null;
   let cachedSideTablesSignature = null;
+  let cachedSideTablesV2Sources = null;
   let cachedResourceSignature = null;
   let cachedProviderSnapshot = null;
   let cachedPlanProviderVersion = null;
@@ -4216,7 +4325,7 @@ export function createAirRuntime(deps) {
     return true;
   }
 
-  function cacheCleanRenderOnlyPlan(plan, drawPlan, packed, drawPacked, viewport, stickyDisplacements, sideTables) {
+  function cacheCleanRenderOnlyPlan(plan, drawPlan, packed, drawPacked, viewport, stickyDisplacements, sideTables, sideTablesV2Sources) {
     cachedPlan = plan;
     cachedDrawPlan = drawPlan;
     cachedFullPacked = packed;
@@ -4232,6 +4341,7 @@ export function createAirRuntime(deps) {
     };
     cachedStickyDisplacements = stickyDisplacements ? new Map(stickyDisplacements) : null;
     cachedSideTablesSignature = null;
+    cachedSideTablesV2Sources = null;
     cachedResourceSignature = resourceSignatureOf(deps.resourceMap) ?? 'opaque';
     cachedProviderSnapshot = providerInputSnapshot;
     cachedPlanProviderVersion = renderPlanProviderVersionOf();
@@ -4241,6 +4351,7 @@ export function createAirRuntime(deps) {
     // null for deep gradient layer tables) is only computed for unversioned plans.
     if (cachedPlanProviderVersion === null) {
       cachedSideTablesSignature = sideTablesSignatureOf(sideTables) ?? 'opaque';
+      cachedSideTablesV2Sources = Array.isArray(sideTablesV2Sources) ? sideTablesV2Sources.slice() : [];
     }
   }
 
@@ -4252,6 +4363,7 @@ export function createAirRuntime(deps) {
     cachedViewport = null;
     cachedStickyDisplacements = null;
     cachedSideTablesSignature = null;
+    cachedSideTablesV2Sources = null;
     cachedResourceSignature = null;
     cachedProviderSnapshot = null;
     cachedPlanProviderVersion = null;
@@ -4278,7 +4390,7 @@ export function createAirRuntime(deps) {
   // dirty/versioned frame. Without a valid token, an unversioned SVG resource resolver,
   // or any changed M1400 input (resource signature, viewport, sticky, provider input
   // identities, side-table fingerprint), the conservative rebuild gate stays.
-  function canReuseCachedPlan(renderOnlyFrame, keyframeRebuildPending, viewport, stickyDisplacements, sideTables) {
+  function canReuseCachedPlan(renderOnlyFrame, keyframeRebuildPending, viewport, stickyDisplacements, sideTables, sideTablesV2Sources) {
     if (!renderOnlyFrame || keyframeRebuildPending) return false;
     if (!cachedPlan || !cachedDrawPlan || !cachedFullPacked || !cachedDrawPacked) return false;
     if (layoutOfExternal) return false;
@@ -4326,6 +4438,12 @@ export function createAirRuntime(deps) {
       // fingerprint gate unchanged.
       const sideSignature = sideTablesSignatureOf(sideTables);
       if (sideSignature === null || sideSignature !== cachedSideTablesSignature) return false;
+      const v2Sources = Array.isArray(sideTablesV2Sources) ? sideTablesV2Sources : [];
+      const cachedV2Sources = Array.isArray(cachedSideTablesV2Sources) ? cachedSideTablesV2Sources : [];
+      if (v2Sources.length !== cachedV2Sources.length) return false;
+      for (let i = 0; i < v2Sources.length; i += 1) {
+        if (v2Sources[i] !== cachedV2Sources[i]) return false;
+      }
     }
     const resourceSignature = resourceSignatureOf(deps.resourceMap);
     if (resourceSignature === null || resourceSignature !== cachedResourceSignature) return false;
@@ -4476,7 +4594,7 @@ export function createAirRuntime(deps) {
     if (fullResolveFlag) {
       if (typeof styleResolver.resolveTree === 'function') {
         const result = styleResolver.resolveTree(root, { viewport, dirtyNodes: frameDirtyNodes, timestamp });
-        adoptStyleResult(result);
+        adoptStyleResult(result, true);
         return { via: 'resolveTree', result };
       }
       if (frameDirtyRecords.length > 0 && typeof styleResolver.resolveDirty === 'function') {
@@ -4494,6 +4612,7 @@ export function createAirRuntime(deps) {
       }
       // A full-tree style map would be stale after a dirty batch; fall back to per-node lookup.
       resolvedStyles = null;
+      resolvedStylesV2 = null;
       return NO_STYLE_OUTCOME;
     }
     return NO_STYLE_OUTCOME;
@@ -4832,12 +4951,14 @@ export function createAirRuntime(deps) {
       // Side-table providers are evaluated once per frame (frame cache) before the
       // reuse decision so per-frame provider contracts hold on both frame paths.
       const frameSideTables = currentSideTables();
+      const frameSideTablesV2 = currentSideTablesV2();
       const reuseCachedPlan = canReuseCachedPlan(
         renderOnlyFrame,
         keyframeRebuildPending,
         viewport,
         stickyDisplacements,
         frameSideTables,
+        frameSideTablesV2Sources,
       );
       const basePackOptions = deps.packOptions || {};
       // M1474: group-FBO ownership. A composite hook that exposes
@@ -4869,6 +4990,8 @@ export function createAirRuntime(deps) {
           textRunsProvider: textRunsProvider || undefined,
           resourceMap: deps.resourceMap,
           sideTables: frameSideTables,
+          styleRecordV2Of,
+          styleRecordV2SideTables: frameSideTablesV2,
           boxExtrasOf: boxExtrasProvider ? readBoxExtras : undefined,
           backgroundLayersOf: backgroundLayersProvider ? readBackgroundLayers : undefined,
           pseudoBackgroundLayersOf: pseudoBackgroundLayersProvider ? readPseudoBackgroundLayers : undefined,
@@ -4915,7 +5038,7 @@ export function createAirRuntime(deps) {
           }
           drawPacked = packRenderPlan(drawPlan, drawPackOptions);
         }
-        cacheCleanRenderOnlyPlan(plan, drawPlan, packed, drawPacked, viewport, stickyDisplacements, frameSideTables);
+        cacheCleanRenderOnlyPlan(plan, drawPlan, packed, drawPacked, viewport, stickyDisplacements, frameSideTables, frameSideTablesV2Sources);
       }
       const buildMs = elapsed(buildT0);
 
