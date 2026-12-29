@@ -746,6 +746,64 @@ impl V2Session {
         Ok(self.session_generation)
     }
 
+    /// 仅替换节点列（复用当前已解码的 StyleTable 与各 `style_gen`），原子提交并返回
+    /// 新的 `session_generation`。
+    ///
+    /// 供持久伪盒展开视图在基础会话节点列/拓扑变化后原位更新展开行：不重复拷贝或解码
+    /// 128-word 样式表，只校验新树并重算 `node_gen` / `pending_touched` / `external_to_row`。
+    /// 校验与失败语义同 [`Self::set_full_tree`]：任一失败返回 `Err` 且 `self` 逐位不变。
+    pub(crate) fn replace_columns_keep_styles(
+        &mut self,
+        columns: V2OwnedTreeColumns,
+        text_run_count: u32,
+    ) -> Result<u64, V2SessionError> {
+        check_column_lengths(&columns)?;
+        if columns.parent_index.len() > u32::MAX as usize {
+            return Err(V2SessionError::Tree(V2TreeError::TooManyNodes {
+                count: columns.parent_index.len(),
+            }));
+        }
+        let tree = validate_candidate(&columns, self.styles.len(), text_run_count)?;
+        let new_external_to_row = build_external_to_row(&columns);
+        let forced = structural_dirty_mask(
+            &self.columns,
+            &self.external_to_row,
+            &columns,
+            &new_external_to_row,
+        );
+        let (node_gen, changed_rows) = compute_row_generations(
+            &self.columns,
+            &self.node_gen,
+            &self.style_gen,
+            &columns,
+            &self.style_gen,
+            &forced,
+        );
+        let pending_touched = compute_pending_touched(
+            &self.tree,
+            &self.columns,
+            &self.pending_touched,
+            &changed_rows,
+            &new_external_to_row,
+            &tree,
+        )?;
+
+        let new_n = columns.parent_index.len();
+        let mut row_output_gen = self.row_output_gen.clone();
+        row_output_gen.resize(new_n, 0);
+
+        // ---- Atomic commit: no fallible operations below this line ----
+        self.columns = columns;
+        self.tree = tree;
+        self.node_gen = node_gen;
+        self.row_output_gen = row_output_gen;
+        self.external_to_row = new_external_to_row;
+        self.text_run_count = text_run_count;
+        self.pending_touched = pending_touched;
+        self.session_generation += 1;
+        Ok(self.session_generation)
+    }
+
     /// 应用节点/样式/文本增量，原子提交；返回提交后的 `session_generation`。
     ///
     /// 候选状态在局部副本上完成全部构建与校验（详见 [`V2SessionDelta`] 文档的顺序），
@@ -3301,5 +3359,71 @@ mod tests {
         assert!(samples[6].to_string().contains("42"));
         let converted: V2SessionError = V2TreeError::EmptyTree.into();
         assert_eq!(converted, V2SessionError::Tree(V2TreeError::EmptyTree));
+    }
+
+    #[test]
+    fn replace_columns_keep_styles_reuses_style_table_and_updates_generations() {
+        let styles = vec![style_words(100.0), style_words(50.0), style_words(25.0)];
+        let mut session = V2Session::new();
+        session
+            .set_full_tree(V2SessionInput {
+                columns: sample_columns(),
+                styles,
+                text_run_count: 3,
+            })
+            .unwrap();
+        let style_words_before = session.style_raw_words_flat().to_vec();
+        let style_gens_before = session.style_gen().to_vec();
+        let node_gen_before = session.node_gen().to_vec();
+
+        // 只改 row 2 的 style_id（2→0）：保留样式表与 style_gen，仅该行 node_gen 推进。
+        let mut next = sample_columns();
+        next.style_id[2] = 0;
+        let generation = session
+            .replace_columns_keep_styles(next.clone(), 3)
+            .expect("columns-only update succeeds");
+        assert_eq!(generation, 2);
+        assert_eq!(session.columns().style_id, next.style_id);
+        assert_eq!(session.style_raw_words_flat(), style_words_before.as_slice());
+        assert_eq!(session.style_gen(), style_gens_before.as_slice());
+        assert_eq!(session.node_gen()[0], node_gen_before[0]);
+        assert_eq!(session.node_gen()[1], node_gen_before[1]);
+        assert_eq!(session.node_gen()[2], node_gen_before[2] + 1);
+        assert_eq!(session.node_gen()[3], node_gen_before[3]);
+
+        // 失败原子性：文本 run 越界与非法父链拒绝且状态逐位不变。
+        let hash_before = session.serialize_state_hash();
+        let mut bad_run = next.clone();
+        bad_run.text_run_id[3] = 9;
+        let err = session.replace_columns_keep_styles(bad_run, 3).unwrap_err();
+        assert!(matches!(err, V2SessionError::TextRunIdOutOfRange { node: 3, .. }));
+        assert_eq!(session.serialize_state_hash(), hash_before);
+        let mut bad_parent = next.clone();
+        bad_parent.parent_index[2] = 2;
+        let err = session.replace_columns_keep_styles(bad_parent, 3).unwrap_err();
+        assert!(matches!(err, V2SessionError::Tree(_)));
+        assert_eq!(session.serialize_state_hash(), hash_before);
+
+        // 叶子行删除后的列替换同样更新树索引并保持样式表不变。
+        let mut removed = next.clone();
+        removed.parent_index.remove(2);
+        removed.style_id.remove(2);
+        removed.flags.remove(2);
+        removed.text_run_id.remove(2);
+        removed.intrinsic_w.remove(2);
+        removed.intrinsic_h.remove(2);
+        removed.col_span.remove(2);
+        removed.row_span.remove(2);
+        removed.external_node_id.remove(2);
+        let generation = session.replace_columns_keep_styles(removed, 3).unwrap();
+        assert_eq!(generation, 3);
+        assert_eq!(session.node_count(), 3);
+        assert_eq!(session.style_gen(), style_gens_before.as_slice());
+        assert_eq!(session.style_raw_words_flat(), style_words_before.as_slice());
+        assert_eq!(
+            session.columns().external_node_id,
+            vec![100, 101, 103],
+            "row 3 shifts to row 2 after removing leaf row 2"
+        );
     }
 }

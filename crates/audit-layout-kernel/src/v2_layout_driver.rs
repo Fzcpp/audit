@@ -41,7 +41,8 @@
 //! - **边界**：wasm 导出层只在 `v2_abi.rs`（旧 v1 `audit_*` 导出已在 Phase E 删除）。v2 节点列没有
 //!   `tag` / `first_line` 样式槽，`LayoutSource::tag`/`tag_flags`/`first_line_*` 恒为空。
 //!   伪元素合成由 `V2AbiSession` 经 `layout::pseudo_box::synthesize_pseudo_rows` 展开为
-//!   前序临时会话后再交给本桥（伪盒获得真实引擎盒/行）；sticky 视口求解
+//!   前序展开视图（M39：`V2AbiSession` 持久缓存该视图，连续 relayout 复用、基础会话变化
+//!   时原位更新）后再交给本桥（伪盒获得真实引擎盒/行）；sticky 视口求解
 //!   （`layout::positioning::solve_sticky_tree` + Header `scroll_x/y`）与 resolved clip /
 //!   伪盒元数据/rich 输出列在 `v2_abi` 输出组装阶段接线。
 //!
