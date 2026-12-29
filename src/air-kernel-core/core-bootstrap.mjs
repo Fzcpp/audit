@@ -38,12 +38,14 @@
  * process-global engine with no session handle). The top-level `arena`
  * (alias `rustOwnedArena`) is deliberately non-allocating metadata only
  * (`source: 'rust-owned'`, `owner: 'rust'`, `jsAllocates: false`, live
- * `capacityBytes` / `bufferByteLength`): the canonical allocator is the
- * Rust-owned CoreArena inside `audit_core.wasm`
- * (`crates/audit-core/src/arena.rs`), so JS must never bump-allocate over
+ * `capacityBytes` / `bufferByteLength`, plus the canonical Rust `CoreArena`
+ * layout constants `slotAlign` / `maxAlign` / `minSlotCapacity` / `maxBytes`
+ * / `slots` imported from `./core-arena-layout.mjs`): the canonical
+ * allocator is the Rust-owned `CoreArena` inside `audit_core.wasm`
+ * (`crates/audit-arena/src/lib.rs`, re-exported by
+ * `crates/audit-core/src/arena.rs`), so JS must never bump-allocate over
  * `core.memory` — offset 0 is wasm static data and `__heap_base` is the
- * Rust heap, both of which a JS shared-arena cursor starting at 0 would
- * overwrite.
+ * Rust heap, both of which a JS bump cursor starting at 0 would overwrite.
  *
  * Pure JS: imports only sibling `air-kernel-core` modules, no `node:`
  * built-ins, no DOM/host globals, no dynamic code generation, LF endings.
@@ -64,6 +66,17 @@ import {
   CORE_NAMESPACE_EXPORTS,
 } from './core-loader.mjs';
 import { createSessionLifecycle } from './session-lifecycle.mjs';
+import {
+  CORE_ARENA_DEFAULT_RESERVE_ALIGN,
+  CORE_ARENA_JS_ALLOCATES,
+  CORE_ARENA_MAX_ALIGN,
+  CORE_ARENA_MAX_BYTES,
+  CORE_ARENA_MIN_SLOT_CAPACITY,
+  CORE_ARENA_OWNER,
+  CORE_ARENA_SLOT_ALIGN,
+  CORE_ARENA_SLOTS,
+  CORE_ARENA_SOURCE,
+} from './core-arena-layout.mjs';
 
 export const CORE_BOOTSTRAP_SCHEMA = 'air-kernel-core-bootstrap/1';
 export const CORE_BOOTSTRAP_NAMESPACES = CORE_NAMESPACES;
@@ -126,21 +139,29 @@ export const CORE_BOOTSTRAP_ERROR = Object.freeze({
 
 /**
  * Non-allocating arena metadata: the canonical allocator is the Rust-owned
- * CoreArena (`crates/audit-core/src/arena.rs`) inside the unified core, so
- * this module never builds a JS bump allocator over `core.memory`.
- * Frozen metadata reports the live backing capacity (re-read
- * from `memory.buffer.byteLength` on every access, because `memory.grow`
- * detaches the old buffer and grows the new one) and explicitly forbids JS
- * allocation over wasm memory.
+ * CoreArena (`crates/audit-arena/src/lib.rs`, re-exported by
+ * `crates/audit-core/src/arena.rs`) inside the unified core, so this module
+ * never builds a JS bump allocator over `core.memory`. Frozen metadata
+ * reports the live backing capacity (re-read from `memory.buffer.byteLength`
+ * on every access, because `memory.grow` detaches the old buffer and grows
+ * the new one), mirrors the canonical Rust layout constants from
+ * `./core-arena-layout.mjs` and explicitly forbids JS allocation over wasm
+ * memory.
  */
-export const CORE_BOOTSTRAP_ARENA_SOURCE = 'rust-owned';
-export const CORE_BOOTSTRAP_ARENA_OWNER = 'rust';
+export const CORE_BOOTSTRAP_ARENA_SOURCE = CORE_ARENA_SOURCE;
+export const CORE_BOOTSTRAP_ARENA_OWNER = CORE_ARENA_OWNER;
 
 function buildRustOwnedArenaMetadata(memory) {
   const metadata = {
     source: CORE_BOOTSTRAP_ARENA_SOURCE,
     owner: CORE_BOOTSTRAP_ARENA_OWNER,
-    jsAllocates: false,
+    jsAllocates: CORE_ARENA_JS_ALLOCATES,
+    slotAlign: CORE_ARENA_SLOT_ALIGN,
+    maxAlign: CORE_ARENA_MAX_ALIGN,
+    defaultReserveAlign: CORE_ARENA_DEFAULT_RESERVE_ALIGN,
+    minSlotCapacity: CORE_ARENA_MIN_SLOT_CAPACITY,
+    maxBytes: CORE_ARENA_MAX_BYTES,
+    slots: CORE_ARENA_SLOTS,
     memory,
   };
   Object.defineProperties(metadata, {
@@ -716,7 +737,8 @@ export function bootstrapCore(core, options) {
   }
 
   // Non-allocating metadata only: the Rust-owned CoreArena is canonical, so
-  // JS never bump-allocates over core.memory (offset 0 / __heap_base).
+  // JS never bump-allocates over core.memory (offset 0 / __heap_base). The
+  // canonical layout constants come from ./core-arena-layout.mjs.
   const rustOwnedArena = buildRustOwnedArenaMetadata(memory);
   const arena = rustOwnedArena;
 
