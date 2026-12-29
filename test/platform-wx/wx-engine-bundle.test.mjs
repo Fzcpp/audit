@@ -142,14 +142,17 @@ function makeWasmPair(tmp) {
   fs.mkdirSync(dir, { recursive: true });
   const layout = path.join(dir, 'audit_layout_kernel.wasm');
   const font = path.join(dir, 'audit_font_shaper.wasm');
-  // >= 50,001 B clears the package-gate audit wasm size floor (tiny stubs fail closed).
-  const layoutBytes = new Uint8Array(60000);
-  layoutBytes.set(WASM_MAGIC, 0);
-  const fontBytes = new Uint8Array(60001);
-  fontBytes.set(WASM_MAGIC, 0);
+  // M92 final-form contract: builds that run the package gate now validate the
+  // staged audit wasm as a genuine module (compiles, 0 imports, pinned export
+  // surface), so header-only fakes fail with AUDIT_WASM_FINAL_FORM_COMPILE_FAILED.
+  // Stage the real committed dist bytes (the same copies the budget-probe test
+  // below uses directly) under the canonical basenames so build-wx maps them
+  // to the audit-wasm twin paths and the gate passes on genuine artifacts.
+  const layoutBytes = fs.readFileSync(path.join(AUDIT_ROOT, 'crates', 'audit-layout-kernel', 'dist', 'audit_layout_kernel.wasm'));
+  const fontBytes = fs.readFileSync(path.join(AUDIT_ROOT, 'crates', 'audit-font-shaper', 'dist', 'audit_font_shaper.wasm'));
   fs.writeFileSync(layout, layoutBytes);
   fs.writeFileSync(font, fontBytes);
-  return { layout, font };
+  return { layout, font, layoutBytes: layoutBytes.length, fontBytes: fontBytes.length };
 }
 
 function writeSemanticFixture(root) {
@@ -641,7 +644,7 @@ test('M1491 real engine bundle: AIR1 export surface, 94-module pruned closure, s
 test('M1491 build: engine bundle lands at audit-engine/game.js, wasm at audit-wasm/*, template.html baked, gate PASS; main stays launcher-only', async () => {
   await withTempDirAsync('audit-wx-build-engine-', async (tmp) => {
     writeSimpleEngine(tmp);
-    const { layout, font } = makeWasmPair(tmp);
+    const { layout, font, layoutBytes, fontBytes } = makeWasmPair(tmp);
     const built = buildWxPackage({
       cwd: tmp,
       synthetic: true,
@@ -758,7 +761,7 @@ test('M1491 build: engine bundle lands at audit-engine/game.js, wasm at audit-wa
     assert.equal(engineSub.pass, true);
     assert.equal(engineSub.bytes, Buffer.byteLength(engineCode, 'utf8'));
     assert.equal(wasmSub.pass, true);
-    assert.ok(wasmSub.bytes >= 60000 + 60001);
+    assert.equal(wasmSub.bytes, layoutBytes + fontBytes + fs.statSync(path.join(outDir, 'audit-wasm', 'game.js')).size);
     assert.equal(budgets.mainLimitBytes, MAIN_PACKAGE_HARD_LIMIT_BYTES);
     assert.equal(budgets.mainWarningBytes, MAIN_PACKAGE_WARNING_BYTES);
   });
