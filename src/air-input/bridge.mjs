@@ -1026,6 +1026,17 @@ export function createAirInputBridge(options = {}) {
         nextArr.push(node);
       }
     }
+    // M56 round2: unchanged hover chain (same elements, same order) is a
+    // no-op — applyPseudoDiff would emit zero pseudo writes, so skipping
+    // the Set diff + reassignment preserves observable state exactly
+    // while avoiding per-move allocations on stationary pointers.
+    if (nextArr.length === hoverChain.length) {
+      let same = true;
+      for (let i = 0; i < nextArr.length; i += 1) {
+        if (nextArr[i] !== hoverChain[i]) { same = false; break; }
+      }
+      if (same) return;
+    }
     applyPseudoDiff(hoverSet, nextSet, 'hover');
     hoverSet = nextSet;
     hoverChain = nextArr;
@@ -1255,6 +1266,17 @@ export function createAirInputBridge(options = {}) {
           nextArr.push(node);
         }
       }
+    }
+    // M56 round2: unchanged active chain (same elements, same order) is a
+    // no-op — applyPseudoDiff would emit zero pseudo writes. reconcile-
+    // FocusPseudo calls this on EVERY handled input, so the steady-state
+    // pointermove stream paid a full Set rebuild per event.
+    if (nextArr.length === activeChain.length) {
+      let same = true;
+      for (let i = 0; i < nextArr.length; i += 1) {
+        if (nextArr[i] !== activeChain[i]) { same = false; break; }
+      }
+      if (same) return;
     }
     applyPseudoDiff(activeSet, nextSet, 'active');
     activeSet = nextSet;
@@ -1735,6 +1757,15 @@ export function createAirInputBridge(options = {}) {
     return ev.defaultPrevented !== true;
   }
 
+  // M56 round2: pointer-type memo write — skip the Map#set when the
+  // recorded type already matches (the common steady-state move stream).
+  // pointerTypeForCapture is the only reader; identical observable state.
+  function rememberPointerType(pointerId, pointerType) {
+    if (state.pointerTypes.get(pointerId) !== pointerType) {
+      state.pointerTypes.set(pointerId, pointerType);
+    }
+  }
+
   function recordLastEvent(type, fields) {
     const entry = { type };
     if (fields.x !== undefined) entry.x = fields.x;
@@ -1845,7 +1876,7 @@ export function createAirInputBridge(options = {}) {
     if (prev) releaseCaptureInternal(pointerId, { dispatch: true });
     // 本次显式建立解除隐式抑制（裸命中窗口内重新捕获仍生效）。
     state.implicitSuppressed.delete(pointerId);
-    state.pointerTypes.set(pointerId, pointerTypeForCapture(pointerId));
+    rememberPointerType(pointerId, pointerTypeForCapture(pointerId));
     state.captures.set(pointerId, node);
     stats.captureSets += 1;
     const press = state.presses.get(`p:${pointerId}`);
@@ -2911,6 +2942,11 @@ export function createAirInputBridge(options = {}) {
       const legacyY = finiteOrNull(safeField(raw, 'wheelDeltaY')) ?? finiteOrNull(safeField(raw, 'wheelDelta'));
       if (legacyY !== null) deltaY = -legacyY;
     }
+    // M56 round2: key/code read once each (legacy read them twice:
+    // typeof check + value). A hostile getter now fires exactly once —
+    // same value-or-undefined outcome per field via safeField.
+    const keyRaw = safeField(raw, 'key');
+    const codeRaw = safeField(raw, 'code');
     return {
       raw,
       type,
@@ -2926,8 +2962,8 @@ export function createAirInputBridge(options = {}) {
       deltaX: deltaX ?? 0,
       deltaY: deltaY ?? 0,
       deltaMode: finiteOrNull(safeField(raw, 'deltaMode')) ?? 0,
-      key: typeof safeField(raw, 'key') === 'string' ? safeField(raw, 'key') : '',
-      code: typeof safeField(raw, 'code') === 'string' ? safeField(raw, 'code') : '',
+      key: typeof keyRaw === 'string' ? keyRaw : '',
+      code: typeof codeRaw === 'string' ? codeRaw : '',
       ctrlKey: !!safeField(raw, 'ctrlKey'),
       shiftKey: !!safeField(raw, 'shiftKey'),
       altKey: !!safeField(raw, 'altKey'),
@@ -3147,7 +3183,7 @@ export function createAirInputBridge(options = {}) {
   // ---- 指针通道 ----
   function handlePointerDown(norm) {
     const { pointerId, pointerType } = pointerIdentity(norm, 'mouse');
-    state.pointerTypes.set(pointerId, pointerType);
+    rememberPointerType(pointerId, pointerType);
     const key = `p:${pointerId}`;
     const resolved = resolveHit(norm);
     const hit = resolved.hit;
@@ -3256,7 +3292,7 @@ export function createAirInputBridge(options = {}) {
 
   function handlePointerMove(norm) {
     const { pointerId, pointerType } = pointerIdentity(norm, 'mouse');
-    state.pointerTypes.set(pointerId, pointerType);
+    rememberPointerType(pointerId, pointerType);
     const key = `p:${pointerId}`;
     const press = state.presses.get(key) || null;
     const resolved = resolveHit(norm);
@@ -3297,13 +3333,17 @@ export function createAirInputBridge(options = {}) {
     }
     const target = captureTarget || (hit ? hit.target : rootElement());
     const hoverTarget = hoverTargetFor(captureTarget, hit);
+    // M56 round2: the press compatSuppressed latch is read once here
+    // (it was re-looked-up in presses for both rememberHoverPointer and
+    // syncHoverBoundary on every move).
+    const compatSuppressed = !!(press && press.compatSuppressed);
     if (pointerType !== 'touch') {
       rememberHoverPointer(x, y, {
         outside: resolved.outside,
         channel: 'pointer',
         pointerId,
         pointerType,
-        compatSuppressed: compatSuppressedFor(pointerId),
+        compatSuppressed,
         ctrlKey: norm.ctrlKey,
         shiftKey: norm.shiftKey,
         altKey: norm.altKey,
@@ -3320,7 +3360,7 @@ export function createAirInputBridge(options = {}) {
       mouseHoverChain = hoverTarget ? elementChainOf(hoverTarget) : [];
       applyEffectiveHover();
     }
-    syncHoverBoundary({ channel: 'pointer', x, y, pointerId, pointerType, compatSuppressed: compatSuppressedFor(pointerId), timeStamp: norm.timeStamp, ctrlKey: norm.ctrlKey, shiftKey: norm.shiftKey, altKey: norm.altKey, metaKey: norm.metaKey });
+    syncHoverBoundary({ channel: 'pointer', x, y, pointerId, pointerType, compatSuppressed, timeStamp: norm.timeStamp, ctrlKey: norm.ctrlKey, shiftKey: norm.shiftKey, altKey: norm.altKey, metaKey: norm.metaKey });
     let buttons = norm.buttons;
     if (buttons === null) buttons = press ? press.buttons : 0;
     if (press) {
@@ -3369,7 +3409,7 @@ export function createAirInputBridge(options = {}) {
 
   function handlePointerUp(norm) {
     const { pointerId, pointerType } = pointerIdentity(norm, 'mouse');
-    state.pointerTypes.set(pointerId, pointerType);
+    rememberPointerType(pointerId, pointerType);
     const key = `p:${pointerId}`;
     const press = state.presses.get(key) || null;
     const resolved = resolveHit(norm);
@@ -3483,7 +3523,7 @@ export function createAirInputBridge(options = {}) {
 
   function handlePointerCancel(norm) {
     const { pointerId, pointerType } = pointerIdentity(norm, 'mouse');
-    state.pointerTypes.set(pointerId, pointerType);
+    rememberPointerType(pointerId, pointerType);
     const key = `p:${pointerId}`;
     const press = state.presses.get(key) || null;
     const resolved = resolveHit(norm);
@@ -3863,14 +3903,6 @@ export function createAirInputBridge(options = {}) {
   }
 
   // ---- 滚轮 ----
-  function resolveWheelTarget(norm, resolved) {
-    const rawTarget = safeField(norm.raw, 'target');
-    if (rawTarget && typeof rawTarget === 'object' && typeof rawTarget.dispatchEvent === 'function') {
-      if (rawTarget === doc || connectedToDoc(rawTarget)) return rawTarget;
-    }
-    return resolved.hit ? resolved.hit.target : rootElement();
-  }
-
   function handleWheel(norm) {
     const explicitTarget = safeField(norm.raw, 'target');
     const hasExplicitTarget = !!(explicitTarget && typeof explicitTarget === 'object'
@@ -3884,7 +3916,11 @@ export function createAirInputBridge(options = {}) {
       : resolveHit(norm);
     const x = resolved.x;
     const y = resolved.y;
-    const target = resolveWheelTarget(norm, resolved);
+    // M56 round2: reuse the already-validated explicit target instead of
+    // re-reading `target` and re-walking connectedToDoc in
+    // resolveWheelTarget. hasExplicitTarget already encodes exactly the
+    // legacy acceptance test (object + dispatchEvent + doc/connected).
+    const target = hasExplicitTarget ? explicitTarget : (resolved.hit ? resolved.hit.target : rootElement());
     // M862：与 pointer/mouse 通道同口径，wheel 目标同样获得惰性捕获 API。
     ensureCaptureApiOnPath(target);
     const init = {
