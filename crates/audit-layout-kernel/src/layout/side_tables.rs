@@ -415,7 +415,7 @@ fn push_f32(out: &mut String, value: f32) {
     let _ = write!(out, "{}", normalized);
 }
 
-fn display_keyword(code: u32) -> Option<&'static str> {
+pub(crate) fn display_keyword(code: u32) -> Option<&'static str> {
     match code {
         SIDE_DISPLAY_NONE => Some("none"),
         SIDE_DISPLAY_BLOCK => Some("block"),
