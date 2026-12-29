@@ -15,18 +15,25 @@
 //!
 //! # 单位与符号契约（实测自 `style/font_asset.rs` 解码器与 `tools/font-asset-bake/bake-font-asset.mjs`）
 //!
-//! - FAF1 的 `advances[]` / `kernPairs[].value` 是**烘焙字号 `metrics.font_size_px` 下的
-//!   像素值**（`font_advance.rs` 模块文档已钉住），请求字号下的缩放：
-//!   `scale = font_size_px / asset.metrics.font_size_px`；
+//! - **v1**：FAF1 的 `advances[]` / `kernPairs[].value` 是**烘焙字号 `metrics.font_size_px`
+//!   下的像素值**（`font_advance.rs` 模块文档已钉住），请求字号下按
+//!   `scale = font_size_px / asset.metrics.font_size_px` 缩放：
 //!   `advance_px = raw * scale`，`kern_px = raw_kern * scale`。
-//! - FAF1 的 `ascent` / `descent` **都是非负像素幅度**（`bake-font-asset.mjs` 对两者取
-//!   `Math.abs(...)`，解码器校验 `ascent >= 0`、`descent >= 0`）；`line_gap` 是有限可负值
-//!   （解码器只校验有限，`font_asset.rs` 测试明确允许负 `lineGap`）。
-//! - 主 face 缩放后度量：`ascent = metrics.ascent * scale`、
-//!   `descent = metrics.descent * scale`（输出均 >= 0）、
-//!   **自然行高 = `(metrics.ascent + metrics.descent + metrics.line_gap) * scale`**
-//!   （主 face 的 ascent/descent/lineGap 先求和再乘 scale，与 `font_advance.rs` 的
-//!   px 基准契约一致）；`x_height = metrics.x_height.map(|x| x * scale)`。
+//! - **v2**：`advancesUnits` / `kernPairsUnits` / 度量是字体单位；请求字号下每个值经
+//!   `units_to_px`（`f32(f32(units) * f32(font_size_px)) / f32(units_per_em)`，先乘后除）
+//!   直接派生，禁止先算烘焙 px 再乘 `font_size_px / baked`（f32 舍入不同）。
+//! - FAF1 的 `ascent` / `descent` **都是非负幅度**（v1 px；v2 `ascenderUnits` /
+//!   `descenderUnits` 单位；`bake-font-asset.mjs` 对两者取 `Math.abs(...)`，解码器校验
+//!   `>= 0`）；`lineGap` / `lineGapUnits` 是有限可负值（`font_asset.rs` 测试明确允许负值）。
+//! - 主 face 缩放后度量：
+//!   - v1：`ascent = metrics.ascent * scale`、`descent = metrics.descent * scale`
+//!     （输出均 >= 0）、**自然行高 = `(metrics.ascent + metrics.descent + metrics.line_gap)
+//!     * scale`**（先求和再乘 scale，与 `font_advance.rs` 的 px 基准契约一致）；
+//!     `x_height = metrics.x_height.map(|x| x * scale)`。
+//!   - v2：`ascent = units_to_px(ascenderUnits)`、`descent = units_to_px(descenderUnits)`、
+//!     `line_gap = units_to_px(lineGapUnits)`（各按请求字号独立派生），
+//!     **自然行高 = `ascent + descent + line_gap`**；
+//!     `x_height = xHeightUnits.map(|u| units_to_px(u))`。
 //! - `line_height_px: None`（CSS `line-height: normal`）：`line_ascent` /
 //!   `line_box_height` 输出 `None`，由 driver 按其文档缺省取 `ascent` / `normal_line_height`
 //!   （无半行距的自然行盒）。
@@ -130,6 +137,7 @@
 use std::fmt;
 
 use super::font_advance::{FontAdvanceError, FontChain};
+use crate::style::font_asset::units_to_px;
 use crate::v2_layout_driver::V2TextInput;
 
 /// CSS `tab-size` 缺省值（CSS Text 3 §4.2）。
@@ -445,39 +453,76 @@ fn resolve_metrics(
 ) -> Result<RunMetrics, FontRunBridgeError> {
     let primary = chain.primary().ok_or(FontRunBridgeError::EmptyFontChain)?;
     let metrics = &primary.asset.metrics;
-    let scale = spec.font_size_px / metrics.font_size_px;
-    if !scale.is_finite() {
-        return Err(FontRunBridgeError::FontSizeScaleOverflow { field: "scale" });
-    }
-    let ascent = metrics.ascent * scale;
-    if !ascent.is_finite() {
-        return Err(FontRunBridgeError::FontSizeScaleOverflow { field: "ascent" });
-    }
-    let descent = metrics.descent * scale;
-    if !descent.is_finite() {
-        return Err(FontRunBridgeError::FontSizeScaleOverflow { field: "descent" });
-    }
-    let natural = (metrics.ascent + metrics.descent + metrics.line_gap) * scale;
-    if !natural.is_finite() {
-        return Err(FontRunBridgeError::FontSizeScaleOverflow {
-            field: "normal_line_height",
-        });
-    }
-    if natural <= 0.0 {
-        return Err(FontRunBridgeError::NonPositiveLineHeight {
-            field: "normal_line_height",
-            value: natural,
-        });
-    }
-    let x_height = match metrics.x_height {
-        Some(x) => {
-            let scaled = x * scale;
-            if !scaled.is_finite() {
-                return Err(FontRunBridgeError::FontSizeScaleOverflow { field: "x_height" });
-            }
-            Some(clean_zero(scaled))
+    let (ascent, descent, natural, x_height) = if let Some(units) = primary.asset.unit_metrics() {
+        let units_per_em = metrics.units_per_em;
+        let ascent = units_to_px(units.ascender_units, spec.font_size_px, units_per_em);
+        if !ascent.is_finite() {
+            return Err(FontRunBridgeError::FontSizeScaleOverflow { field: "ascent" });
         }
-        None => None,
+        let descent = units_to_px(units.descender_units, spec.font_size_px, units_per_em);
+        if !descent.is_finite() {
+            return Err(FontRunBridgeError::FontSizeScaleOverflow { field: "descent" });
+        }
+        let line_gap = units_to_px(units.line_gap_units, spec.font_size_px, units_per_em);
+        let natural = ascent + descent + line_gap;
+        if !natural.is_finite() {
+            return Err(FontRunBridgeError::FontSizeScaleOverflow {
+                field: "normal_line_height",
+            });
+        }
+        if natural <= 0.0 {
+            return Err(FontRunBridgeError::NonPositiveLineHeight {
+                field: "normal_line_height",
+                value: natural,
+            });
+        }
+        let x_height = match units.x_height_units {
+            Some(x_units) => {
+                let scaled = units_to_px(x_units, spec.font_size_px, units_per_em);
+                if !scaled.is_finite() {
+                    return Err(FontRunBridgeError::FontSizeScaleOverflow { field: "x_height" });
+                }
+                Some(clean_zero(scaled))
+            }
+            None => None,
+        };
+        (ascent, descent, natural, x_height)
+    } else {
+        let scale = spec.font_size_px / metrics.font_size_px;
+        if !scale.is_finite() {
+            return Err(FontRunBridgeError::FontSizeScaleOverflow { field: "scale" });
+        }
+        let ascent = metrics.ascent * scale;
+        if !ascent.is_finite() {
+            return Err(FontRunBridgeError::FontSizeScaleOverflow { field: "ascent" });
+        }
+        let descent = metrics.descent * scale;
+        if !descent.is_finite() {
+            return Err(FontRunBridgeError::FontSizeScaleOverflow { field: "descent" });
+        }
+        let natural = (metrics.ascent + metrics.descent + metrics.line_gap) * scale;
+        if !natural.is_finite() {
+            return Err(FontRunBridgeError::FontSizeScaleOverflow {
+                field: "normal_line_height",
+            });
+        }
+        if natural <= 0.0 {
+            return Err(FontRunBridgeError::NonPositiveLineHeight {
+                field: "normal_line_height",
+                value: natural,
+            });
+        }
+        let x_height = match metrics.x_height {
+            Some(x) => {
+                let scaled = x * scale;
+                if !scaled.is_finite() {
+                    return Err(FontRunBridgeError::FontSizeScaleOverflow { field: "x_height" });
+                }
+                Some(clean_zero(scaled))
+            }
+            None => None,
+        };
+        (ascent, descent, natural, x_height)
     };
     let (line_ascent, line_box_height) = match spec.line_height_px {
         Some(line_height) => {
@@ -2255,5 +2300,141 @@ mod tests {
                 "font_run_bridge.rs must not contain half-em guess pattern {pattern:?}"
             );
         }
+    }
+
+    // ------------------------------------------------------------------
+    // M158: FAF1 v2 bridge metrics/advances from font units
+    // ------------------------------------------------------------------
+
+    const V2_BASIC_HEX: &str = include_str!("../../../audit-font-metrics/tests/golden/faf1_v2_basic.hex");
+    const V2_M140_RICH_HEX: &str =
+        include_str!("../../../audit-font-metrics/tests/golden/faf1_v2_m140_rich.hex");
+
+    fn v2_hex_bytes(text: &str) -> Vec<u8> {
+        let clean: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+        let bytes = clean.as_bytes();
+        assert!(bytes.len() % 2 == 0);
+        let mut out = Vec::with_capacity(bytes.len() / 2);
+        for index in (0..bytes.len()).step_by(2) {
+            let pair = std::str::from_utf8(&bytes[index..index + 2]).expect("hex pair");
+            out.push(u8::from_str_radix(pair, 16).expect("valid hex"));
+        }
+        out
+    }
+
+    fn v2_reseal(bytes: &mut [u8]) {
+        let mut hash: u32 = 0x811c_9dc5;
+        for (index, &byte) in bytes.iter().enumerate() {
+            let value = if (OFF_CHECKSUM..OFF_CHECKSUM + 4).contains(&index) { 0 } else { byte };
+            hash ^= u32::from(value);
+            hash = hash.wrapping_mul(0x0100_0193);
+        }
+        put_u32(bytes, OFF_CHECKSUM, hash);
+    }
+
+    fn v2_chain_from_hex(text: &str) -> FontChain {
+        let asset = decode_font_asset(&v2_hex_bytes(text)).expect("v2 golden decodes");
+        assert!(asset.is_v2());
+        FontChain::new(vec![FontChainEntry::new(asset, 1)])
+    }
+
+    #[test]
+    fn m158_v2_bridge_metrics_and_advances_use_units_to_px_at_requested_size() {
+        let chain = v2_chain_from_hex(V2_BASIC_HEX);
+        let ascent = units_to_px(800.0, 13.0, 1000);
+        let descent = units_to_px(200.0, 13.0, 1000);
+        let line_gap = units_to_px(-50.0, 13.0, 1000);
+        let natural = ascent + descent + line_gap;
+        let x_height = units_to_px(500.0, 13.0, 1000);
+        let advance_a = units_to_px(600.0, 13.0, 1000);
+        // Canonical order (800 * 13) / 1000 = 0x41266666 differs from scaling
+        // the baked 12.8px by 13/16 = 0x41266667.
+        let baked_ascent = units_to_px(800.0, 16.0, 1000) * (13.0_f32 / 16.0_f32);
+        assert_eq!(ascent.to_bits(), 0x4126_6666);
+        assert_eq!(baked_ascent.to_bits(), 0x4126_6667);
+
+        let input = build_text_input(&chain, "A", &TextRunFontSpec::new(13.0)).expect("v2 bridge input");
+        assert_eq!(input.text, "A");
+        assert_eq!(input.ascent.to_bits(), ascent.to_bits());
+        assert_eq!(input.descent.to_bits(), descent.to_bits());
+        assert_eq!(input.normal_line_height.to_bits(), natural.to_bits());
+        assert_eq!(input.x_height.unwrap().to_bits(), x_height.to_bits());
+        assert_eq!(input.line_ascent, None);
+        assert_eq!(input.line_box_height, None);
+        assert_eq!(input.trim_width, None);
+        assert_eq!(input.advances, vec![advance_a]);
+        assert_eq!(input.advances[0].to_bits(), advance_a.to_bits());
+        assert_ne!(input.ascent.to_bits(), baked_ascent.to_bits());
+
+        let with_line_height = build_text_input(
+            &chain,
+            "A",
+            &TextRunFontSpec::new(13.0).with_line_height(Some(20.0)),
+        )
+        .expect("v2 bridge explicit line-height");
+        let expected_line_ascent = (20.0 - (ascent + descent)) / 2.0 + ascent;
+        assert_eq!(with_line_height.line_ascent.unwrap(), expected_line_ascent);
+        assert_eq!(with_line_height.line_box_height, Some(20.0));
+
+        // Rich golden (upem 2048, bake 16) at 32px: exact units-to-px values + kern.
+        let rich = v2_chain_from_hex(V2_M140_RICH_HEX);
+        let rich_input = build_text_input(&rich, "AV", &TextRunFontSpec::new(32.0)).expect("rich v2 input");
+        assert_eq!(rich_input.ascent, 25.59375);
+        assert_eq!(rich_input.descent, 6.40625);
+        assert_eq!(rich_input.normal_line_height, 33.046875);
+        assert_eq!(rich_input.x_height, Some(16.90625));
+        assert_eq!(rich_input.advances, vec![21.0, 19.5]);
+        let rich_no_kern = build_text_input(
+            &rich,
+            "AV",
+            &TextRunFontSpec::new(32.0).with_apply_kerning(false),
+        )
+        .expect("rich v2 no-kern input");
+        assert_eq!(rich_no_kern.advances, vec![21.0, 22.0]);
+
+        // Whitespace normalization keeps advances aligned with the normalized chars.
+        let collapsed = build_text_input(&rich, "A  V", &TextRunFontSpec::new(32.0)).expect("collapsed v2 input");
+        assert_eq!(collapsed.text, "A V");
+        assert_eq!(collapsed.advances.len(), 3);
+        assert_eq!(collapsed.advances[0], 21.0);
+        assert_eq!(collapsed.advances[1], units_to_px(656.0, 32.0, 2048));
+        assert_eq!(collapsed.advances[2], 22.0);
+    }
+
+    #[test]
+    fn m158_v2_bridge_rejects_non_positive_line_height_overflow_and_missing_glyph() {
+        // Zero unit metrics decode fine (all derived px finite) but yield a non-positive
+        // natural line height, which the bridge fails closed on.
+        let mut zero_metrics = v2_hex_bytes(V2_BASIC_HEX);
+        for offset in [OFF_ASCENT, OFF_DESCENT, OFF_LINE_GAP] {
+            put_f32(&mut zero_metrics, offset, 0.0);
+        }
+        v2_reseal(&mut zero_metrics);
+        let zero_asset = decode_font_asset(&zero_metrics).expect("zero unit metrics decode");
+        let zero_chain = FontChain::new(vec![FontChainEntry::new(zero_asset, 1)]);
+        let err = build_text_input(&zero_chain, "A", &TextRunFontSpec::new(16.0)).unwrap_err();
+        assert_eq!(
+            err,
+            FontRunBridgeError::NonPositiveLineHeight {
+                field: "normal_line_height",
+                value: 0.0
+            }
+        );
+        assert_eq!(err.code(), 8);
+
+        // Huge requested size overflows the canonical ascent derivation.
+        let basic = v2_chain_from_hex(V2_BASIC_HEX);
+        let err = build_text_input(&basic, "A", &TextRunFontSpec::new(1.0e38)).unwrap_err();
+        assert_eq!(err, FontRunBridgeError::FontSizeScaleOverflow { field: "ascent" });
+        let rich = v2_chain_from_hex(V2_M140_RICH_HEX);
+        assert_eq!(
+            build_text_input(&rich, "A", &TextRunFontSpec::new(1.0e38)).unwrap_err(),
+            FontRunBridgeError::FontSizeScaleOverflow { field: "ascent" }
+        );
+
+        // Missing glyph: rich has a 0x3001 advance row but its coverage intervals exclude it.
+        let err = build_text_input(&rich, "A\u{3001}", &TextRunFontSpec::new(16.0)).unwrap_err();
+        assert_eq!(err, FontRunBridgeError::MissingGlyph { code_point: 0x3001, char_index: 1 });
+        assert_eq!(err.code(), 1);
     }
 }

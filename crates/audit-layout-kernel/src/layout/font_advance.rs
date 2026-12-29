@@ -5,24 +5,28 @@
 //! 不含任何猜宽分支（无 0.5em 回退）：一个 run 的 face 链按顺序选面，链上所有面都缺字
 //! 或未被 cmap 覆盖时返回 [`FontAdvanceError::MissingGlyph`]。
 //!
-//! # 单位契约（实测 baker 与 shaper 源码）
+//! # 单位契约（v1 px 口径 / v2 字体单位口径）
 //!
-//! FAF1 的 `advances[]` 与 `kernPairs[].value` 是**烘焙字号 `metrics.font_size_px` 下的
-//! f32 像素值**（`tools/font-asset-bake/bake-font-asset.mjs` 以 `fontSizePx` 开面；
-//! `crates/audit-font-shaper/src/shaper.rs` 计算 `px = font_size_px * units / units_per_em`），
-//! **不是**字体设计单位。请求字号 `font_size_px` 下的缩放：
+//! - **v1（`FontAsset::v2 == None`）**：FAF1 的 `advances[]` 与 `kernPairs[].value` 是
+//!   **烘焙字号 `metrics.font_size_px` 下的 f32 像素值**（`tools/font-asset-bake/bake-font-asset.mjs`
+//!   以 `fontSizePx` 开面；`crates/audit-font-shaper/src/shaper.rs` 计算
+//!   `px = font_size_px * units / units_per_em`），**不是**字体设计单位。请求字号下的缩放：
 //!
-//! ```text
-//! scale      = font_size_px / asset.metrics.font_size_px
-//! advance_px = raw_advance * scale
-//! kern_px    = raw_kern * scale
-//! ```
+//!   ```text
+//!   scale      = font_size_px / asset.metrics.font_size_px
+//!   advance_px = raw_advance * scale
+//!   kern_px    = raw_kern * scale
+//!   ```
 //!
-//! 因为烘焙值本身已经过 `font_size_px * units / units_per_em`，这与「字体单位 ×
-//! 请求字号 / units_per_em」数学等价；`units_per_em` 不直接出现在运行期公式里。
-//! 若误把烘焙值当字体单位再乘 `font_size_px / units_per_em`，16px Arial 的 10.5px
-//! 会变成 0.082px，属错误口径（测试 `m1482_advance_unit_contract_is_px_at_baked_size`
-//! 钉住）。
+//!   若误把烘焙值当字体单位再乘 `font_size_px / units_per_em`，16px Arial 的 10.5px
+//!   会变成 0.082px，属错误口径（测试 `m1482_advance_unit_contract_is_px_at_baked_size`
+//!   钉住）。
+//! - **v2（`FontAsset::v2 == Some(..)`）**：表存字体单位（`advances_units` /
+//!   `kern_pairs_units`），请求字号下的 px 一律经 `units_to_px`（先乘后除）：
+//!   `px = f32(f32(units) * f32(font_size_px)) / f32(units_per_em)`（与
+//!   `crates/audit-font-metrics` 单一权威同序；禁止先把单位折算成烘焙 px 再乘
+//!   `font_size_px / baked`，两者 f32 舍入不同）。`ResolvedAdvance::scale` 仍报告
+//!   请求/烘焙字号比（诊断值），不参与 v2 px 计算。
 //!
 //! # 字号契约
 //!
@@ -60,7 +64,7 @@
 
 use std::fmt;
 
-use crate::style::font_asset::FontAsset;
+use crate::style::font_asset::{units_to_px, FontAsset};
 
 /// 字链中的一个面：已解码的只读 FontAsset + 族标识（仅作上游分组/诊断用）。
 #[derive(Clone, Debug, PartialEq)]
@@ -74,7 +78,8 @@ impl FontChainEntry {
         Self { asset, family_id }
     }
 
-    /// 烘焙字号（px）：`asset.advances` / `kern_pairs` 的像素基准。
+    /// 烘焙字号（px）：v1 `asset.advances` / `kern_pairs` 的像素基准，以及
+    /// `ResolvedAdvance::scale` 的请求/烘焙比值分母（v2 px 由 units + 请求字号直接派生）。
     pub fn baked_font_size_px(&self) -> f32 {
         self.asset.metrics.font_size_px
     }
@@ -117,7 +122,8 @@ pub struct ResolvedAdvance {
     pub advance_px: f32,
     /// 命中的 face 在链中的下标（0 = 主 face）。
     pub face_index: usize,
-    /// 施加的缩放系数：`font_size_px / baked_font_size_px`。
+    /// 请求/烘焙字号比 `font_size_px / baked_font_size_px`（v1 缩放系数；v2 仅作诊断值，
+    /// px 由 `units_to_px` 直接派生）。
     pub scale: f32,
 }
 
@@ -150,38 +156,97 @@ impl FontChain {
         Ok(())
     }
 
-    /// 按链顺序选面：有覆盖表且未覆盖 → 跳过该面；否则查稀疏 advance 表，首个 `Some` 命中。
-    /// 返回 `(face_index, entry, raw_advance_px_at_baked_size)`。
-    fn select_face(&self, code_point: u32) -> Option<(usize, &FontChainEntry, f32)> {
+    /// 按链顺序选面：有覆盖表且未覆盖 → 跳过该面；否则查稀疏 advance 表（v1 烘焙 px /
+    /// v2 字体单位），首个命中的面胜出。
+    fn select_face(&self, code_point: u32) -> Option<(usize, &FontChainEntry)> {
         for (index, entry) in self.faces.iter().enumerate() {
             if entry.asset.has_coverage() && !entry.asset.is_covered(code_point) {
                 continue;
             }
-            if let Some(raw) = entry.asset.advance_for_code_point(code_point) {
-                return Some((index, entry, raw));
+            let has_advance = if entry.asset.is_v2() {
+                entry.asset.advance_units_for_code_point(code_point).is_some()
+            } else {
+                entry.asset.advance_for_code_point(code_point).is_some()
+            };
+            if has_advance {
+                return Some((index, entry));
             }
         }
         None
     }
 
-    /// 以请求字号解析单个码点的 advance：返回 `advance_px = raw * (font_size_px / baked)`。
+    /// 请求字号下的单码点 advance（px）：v1 = 烘焙 px × scale；v2 = `units_to_px(units)`。
+    fn entry_advance_px(
+        entry: &FontChainEntry,
+        code_point: u32,
+        font_size_px: f32,
+        scale: f32,
+    ) -> Result<f32, FontAdvanceError> {
+        let asset = &entry.asset;
+        let advance_px = if asset.is_v2() {
+            let units = asset
+                .advance_units_for_code_point(code_point)
+                .ok_or(FontAdvanceError::MissingGlyph { code_point })?;
+            units_to_px(units, font_size_px, asset.metrics.units_per_em)
+        } else {
+            let raw = asset
+                .advance_for_code_point(code_point)
+                .ok_or(FontAdvanceError::MissingGlyph { code_point })?;
+            raw * scale
+        };
+        if !advance_px.is_finite() {
+            return Err(FontAdvanceError::FontSizeScaleOverflow);
+        }
+        Ok(advance_px)
+    }
+
+    /// 请求字号下同面 kern 增量（px）：v1 烘焙 px × scale；v2 `units_to_px(units)`；
+    /// 缺失对返回 `0.0`。
+    fn entry_kern_px(
+        entry: &FontChainEntry,
+        left: u32,
+        right: u32,
+        font_size_px: f32,
+        scale: f32,
+    ) -> Result<f32, FontAdvanceError> {
+        let asset = &entry.asset;
+        let kern_px = if asset.is_v2() {
+            let units = asset.kern_units_for_pair(left, right);
+            if units == 0.0 {
+                0.0
+            } else {
+                units_to_px(units, font_size_px, asset.metrics.units_per_em)
+            }
+        } else {
+            let raw = asset.kern_for_pair(left, right);
+            if raw == 0.0 {
+                0.0
+            } else {
+                raw * scale
+            }
+        };
+        if !kern_px.is_finite() {
+            return Err(FontAdvanceError::FontSizeScaleOverflow);
+        }
+        Ok(kern_px)
+    }
+
+    /// 以请求字号解析单个码点的 advance：v1 为 `raw * (font_size_px / baked)`；
+    /// v2 为规范 `units_to_px(units, font_size_px, units_per_em)`。
     pub fn resolve_advance(
         &self,
         code_point: u32,
         font_size_px: f32,
     ) -> Result<ResolvedAdvance, FontAdvanceError> {
         Self::validate_font_size(font_size_px)?;
-        let (face_index, entry, raw) = self
+        let (face_index, entry) = self
             .select_face(code_point)
             .ok_or(FontAdvanceError::MissingGlyph { code_point })?;
         let scale = font_size_px / entry.asset.metrics.font_size_px;
         if !scale.is_finite() {
             return Err(FontAdvanceError::FontSizeScaleOverflow);
         }
-        let advance_px = raw * scale;
-        if !advance_px.is_finite() {
-            return Err(FontAdvanceError::FontSizeScaleOverflow);
-        }
+        let advance_px = Self::entry_advance_px(entry, code_point, font_size_px, scale)?;
         Ok(ResolvedAdvance {
             advance_px: if advance_px == 0.0 { 0.0 } else { advance_px },
             face_index,
@@ -202,27 +267,21 @@ impl FontChain {
         let mut advances = Vec::with_capacity(codepoints.len());
         let mut previous: Option<(u32, usize)> = None;
         for &code_point in codepoints {
-            let (face_index, entry, raw) = self
+            let (face_index, entry) = self
                 .select_face(code_point)
                 .ok_or(FontAdvanceError::MissingGlyph { code_point })?;
             let scale = font_size_px / entry.asset.metrics.font_size_px;
             if !scale.is_finite() {
                 return Err(FontAdvanceError::FontSizeScaleOverflow);
             }
-            let glyph_advance = raw * scale;
-            if !glyph_advance.is_finite() {
-                return Err(FontAdvanceError::FontSizeScaleOverflow);
-            }
+            let glyph_advance = Self::entry_advance_px(entry, code_point, font_size_px, scale)?;
             let mut step = glyph_advance;
             if apply_kerning {
                 if let Some((previous_code_point, previous_face)) = previous {
                     if previous_face == face_index {
-                        let kern_raw = entry.asset.kern_for_pair(previous_code_point, code_point);
-                        if kern_raw != 0.0 {
-                            let kern_px = kern_raw * scale;
-                            if !kern_px.is_finite() {
-                                return Err(FontAdvanceError::FontSizeScaleOverflow);
-                            }
+                        let kern_px =
+                            Self::entry_kern_px(entry, previous_code_point, code_point, font_size_px, scale)?;
+                        if kern_px != 0.0 {
                             step += kern_px;
                             if !step.is_finite() {
                                 return Err(FontAdvanceError::FontSizeScaleOverflow);
@@ -1711,5 +1770,165 @@ mod tests {
                 Ok(10.5f32 * 1.5 + (10.25f32 - 1.25) * 1.5)
             );
         }
+    }
+
+    // ------------------------------------------------------------------
+    // M158: FAF1 v2 FontChain canonical unit scaling (M139/M140)
+    // ------------------------------------------------------------------
+
+    const V2_BASIC_HEX: &str = include_str!("../../../audit-font-metrics/tests/golden/faf1_v2_basic.hex");
+    const V2_MINIMAL_HEX: &str = include_str!("../../../audit-font-metrics/tests/golden/faf1_v2_minimal.hex");
+    const V2_M140_RICH_HEX: &str =
+        include_str!("../../../audit-font-metrics/tests/golden/faf1_v2_m140_rich.hex");
+
+    fn hex_bytes(text: &str) -> Vec<u8> {
+        let clean: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+        let bytes = clean.as_bytes();
+        assert!(bytes.len() % 2 == 0);
+        let mut out = Vec::with_capacity(bytes.len() / 2);
+        for index in (0..bytes.len()).step_by(2) {
+            let pair = std::str::from_utf8(&bytes[index..index + 2]).expect("hex pair");
+            out.push(u8::from_str_radix(pair, 16).expect("valid hex"));
+        }
+        out
+    }
+
+    fn v2_asset(hex: &str) -> FontAsset {
+        let asset = decode_font_asset(&hex_bytes(hex)).expect("v2 golden decodes");
+        assert!(asset.is_v2(), "expected v2 asset");
+        asset
+    }
+
+    fn v2_chain(hex: &str) -> FontChain {
+        FontChain::new(vec![FontChainEntry::new(v2_asset(hex), 1)])
+    }
+
+    #[test]
+    fn m158_v2_chain_resolves_canonical_units_not_baked_px_scaling() {
+        let chain = v2_chain(V2_BASIC_HEX);
+        // Baked size 16px: canonical units_to_px == baked derived px (9.6).
+        let at_baked = chain.resolve_advance(0x41, 16.0).expect("A at 16px");
+        assert_eq!(at_baked.face_index, 0);
+        assert_eq!(at_baked.scale, 1.0);
+        assert_eq!(at_baked.advance_px.to_bits(), units_to_px(600.0, 16.0, 1000).to_bits());
+        assert_eq!(at_baked.advance_px, 9.6);
+
+        // At 24px canonical (600 * 24) / 1000 differs in f32 bits from scaling the
+        // baked 9.6px by 24/16: 0x41666666 vs 0x41666667.
+        let canonical = units_to_px(600.0, 24.0, 1000);
+        let legacy = units_to_px(600.0, 16.0, 1000) * (24.0_f32 / 16.0_f32);
+        assert_eq!(canonical.to_bits(), 0x4166_6666);
+        assert_eq!(legacy.to_bits(), 0x4166_6667);
+        let at_24 = chain.resolve_advance(0x41, 24.0).expect("A at 24px");
+        assert_eq!(at_24.advance_px.to_bits(), canonical.to_bits());
+        assert_ne!(at_24.advance_px.to_bits(), legacy.to_bits());
+        assert_eq!(at_24.scale, 1.5);
+
+        // The same canonical order applies to kern: at 23px the pair (A,V) step
+        // uses units_to_px(-40, 23, 1000) = 0xbf6b851f (legacy baked scaling
+        // would give 0xbf6b851e), and the accumulated second advance is
+        // 0x413bae14 vs legacy 0x413bae15.
+        let kern_canonical = units_to_px(-40.0, 23.0, 1000);
+        let kern_legacy = units_to_px(-40.0, 16.0, 1000) * (23.0_f32 / 16.0_f32);
+        assert_eq!(kern_canonical.to_bits(), 0xbf6b_851f);
+        assert_eq!(kern_legacy.to_bits(), 0xbf6b_851e);
+        let advances = chain.measure_run_advances(&[0x41, 0x56], 23.0, true).expect("AV at 23px");
+        assert_eq!(advances[0].to_bits(), units_to_px(600.0, 23.0, 1000).to_bits());
+        let expected_second = units_to_px(550.0, 23.0, 1000) + kern_canonical;
+        assert_eq!(advances[1].to_bits(), expected_second.to_bits());
+        assert_eq!(advances[1].to_bits(), 0x413b_ae14);
+        let legacy_second = units_to_px(550.0, 16.0, 1000) * (23.0_f32 / 16.0_f32)
+            + units_to_px(-40.0, 16.0, 1000) * (23.0_f32 / 16.0_f32);
+        assert_eq!(legacy_second.to_bits(), 0x413b_ae15);
+        assert_ne!(advances[1].to_bits(), legacy_second.to_bits());
+        // run width sums the canonical per-glyph steps left to right.
+        let expected_width = expected_second + advances[0];
+        assert_eq!(chain.measure_run_width(&[0x41, 0x56], 23.0, true), Ok(expected_width));
+
+        // Rich golden (upem 2048, bake 16) at 32px: exact canonical values.
+        let rich = v2_chain(V2_M140_RICH_HEX);
+        let rich_a = rich.resolve_advance(0x41, 32.0).expect("rich A at 32px");
+        assert_eq!(rich_a.scale, 2.0);
+        assert_eq!(rich_a.advance_px, 21.0);
+        assert_eq!(rich.measure_run_advances(&[0x41, 0x56], 32.0, true).unwrap(), vec![21.0, 19.5]);
+        assert_eq!(rich.measure_run_width(&[0x41, 0x56], 32.0, true).unwrap(), 40.5);
+        assert_eq!(rich.measure_run_advances(&[0x41, 0x56], 32.0, false).unwrap(), vec![21.0, 22.0]);
+        assert_eq!(rich.resolve_advance(0x4e2d, 16.0).unwrap().advance_px, 16.0);
+    }
+
+    #[test]
+    fn m158_v2_chain_coverage_fallback_and_same_face_kern_rules() {
+        let rich_asset = v2_asset(V2_M140_RICH_HEX);
+        let rich = FontChain::new(vec![FontChainEntry::new(rich_asset.clone(), 10)]);
+        // v2 rich has a 0x3001 advance table row but its coverage intervals do
+        // not include 0x3001 → the face is gated out and the chain misses.
+        assert!(rich_asset.advance_units_for_code_point(0x3001).is_some());
+        assert!(!rich_asset.is_covered(0x3001));
+        assert_eq!(
+            rich.resolve_advance(0x3001, 16.0),
+            Err(FontAdvanceError::MissingGlyph { code_point: 0x3001 })
+        );
+
+        // v2 primary + v1 fallback: uncovered 0x3001 falls back to the v1 face.
+        let mixed = FontChain::new(vec![
+            FontChainEntry::new(rich_asset.clone(), 10),
+            FontChainEntry::new(fixture_asset(), 20),
+        ]);
+        let fallback = mixed.resolve_advance(0x3001, 16.0).expect("v1 fallback covers 0x3001");
+        assert_eq!(fallback.face_index, 1);
+        assert_eq!(fallback.scale, 1.0);
+        assert_eq!(fallback.advance_px, 16.0);
+
+        // Same-face v2 kern applies on rich (0x41, 0x56) at 16px: 11.0 + (-1.25) = 9.75.
+        assert_eq!(rich.measure_run_advances(&[0x41, 0x56], 16.0, true).unwrap(), vec![10.5, 9.75]);
+        assert_eq!(rich.measure_run_advances(&[0x41, 0x56], 16.0, false).unwrap(), vec![10.5, 11.0]);
+
+        // Cross-face kern must not apply: trailing face is v1 synthetic with
+        // advance for 0x10ffff and a kern pair (0x41, 0x10ffff, -5.0), while the
+        // leading v2 rich face resolves 0x41. Same-face check suppresses the pair.
+        let mut secondary = SynthAsset::new();
+        secondary.coverage = vec![(0x10ffff, 0x10ffff)];
+        secondary.code_points = vec![0x10ffff];
+        secondary.advances = vec![8.0];
+        secondary.kern = vec![(0x41, 0x10ffff, -5.0)];
+        let cross = FontChain::new(vec![
+            FontChainEntry::new(rich_asset, 10),
+            FontChainEntry::new(secondary.decode(), 20),
+        ]);
+        let cross_run = cross.measure_run_advances(&[0x41, 0x10ffff], 16.0, true).expect("cross-face run");
+        assert_eq!(cross_run, vec![10.5, 8.0], "kern pair on trailing face must not apply across faces");
+
+        // Minimal golden: HAS_COVERAGE clear means no table gating; advance lookup works.
+        let minimal = v2_chain(V2_MINIMAL_HEX);
+        assert_eq!(minimal.resolve_advance(65, 16.0).unwrap().advance_px, 16.0);
+        assert_eq!(minimal.resolve_advance(65, 32.0).unwrap().advance_px, 32.0);
+        assert_eq!(minimal.resolve_advance(66, 16.0), Err(FontAdvanceError::MissingGlyph { code_point: 66 }));
+    }
+
+    #[test]
+    fn m158_v2_chain_overflow_zero_and_missing_glyph_edges() {
+        let chain = v2_chain(V2_BASIC_HEX);
+        // Zero requested size: unit-derived advance is +0.0 and scale is +0.0.
+        let zero = chain.resolve_advance(0x41, 0.0).expect("zero size");
+        assert_eq!(zero.advance_px.to_bits(), 0);
+        assert_eq!(zero.scale.to_bits(), 0);
+        let zero_run = chain.measure_run_advances(&[0x41, 0x56], 0.0, true).expect("zero run");
+        assert_eq!(zero_run.len(), 2);
+        assert!(zero_run.iter().all(|value| value.to_bits() == 0));
+        assert_eq!(chain.measure_run_width(&[0x41, 0x56], 0.0, true), Ok(0.0));
+        // Invalid sizes still fail before unit derivation.
+        assert_eq!(chain.resolve_advance(0x41, f32::NAN), Err(FontAdvanceError::NonFiniteFontSize));
+        assert_eq!(chain.resolve_advance(0x41, -1.0), Err(FontAdvanceError::InvalidFontSize));
+        // units 600 * 1e38 overflows f32 when derived at a huge requested size.
+        assert_eq!(chain.resolve_advance(0x41, 1.0e38), Err(FontAdvanceError::FontSizeScaleOverflow));
+        assert_eq!(
+            chain.measure_run_advances(&[0x41], 1.0e38, true),
+            Err(FontAdvanceError::FontSizeScaleOverflow)
+        );
+        // Missing code point in v2 asset.
+        assert_eq!(
+            chain.resolve_advance(0x43, 16.0),
+            Err(FontAdvanceError::MissingGlyph { code_point: 0x43 })
+        );
     }
 }

@@ -2826,11 +2826,41 @@ impl V2AbiSession {
                 hash_u32(&mut hash, face.family_id);
                 hash_u32(&mut hash, face.asset.font_hash);
                 hash_u32(&mut hash, face.asset.face_index);
+                hash_u32(&mut hash, face.asset.version);
                 hash_u32(&mut hash, face.asset.metrics.units_per_em);
                 hash_u32(&mut hash, face.asset.metrics.font_size_px.to_bits());
                 hash_u32(&mut hash, face.asset.metrics.ascent.to_bits());
                 hash_u32(&mut hash, face.asset.metrics.descent.to_bits());
                 hash_u32(&mut hash, face.asset.metrics.line_gap.to_bits());
+                match &face.asset.v2 {
+                    None => hash_u32(&mut hash, 0),
+                    Some(v2) => {
+                        hash_u32(&mut hash, 1);
+                        hash_u32(&mut hash, v2.ascender_units.to_bits());
+                        hash_u32(&mut hash, v2.descender_units.to_bits());
+                        hash_u32(&mut hash, v2.line_gap_units.to_bits());
+                        match v2.x_height_units {
+                            None => hash_u32(&mut hash, 0),
+                            Some(units) => {
+                                hash_u32(&mut hash, 1);
+                                hash_u32(&mut hash, units.to_bits());
+                            }
+                        }
+                        hash_u32(&mut hash, v2.metric_algo_version);
+                        hash_u32(&mut hash, v2.shaping_flags);
+                        hash_u32(&mut hash, v2.coverage_source);
+                        hash_u32(&mut hash, v2.advances_units.len() as u32);
+                        for &units in &v2.advances_units {
+                            hash_u32(&mut hash, units.to_bits());
+                        }
+                        hash_u32(&mut hash, v2.kern_pairs_units.len() as u32);
+                        for pair in &v2.kern_pairs_units {
+                            hash_u32(&mut hash, pair.left);
+                            hash_u32(&mut hash, pair.right);
+                            hash_u32(&mut hash, pair.value.to_bits());
+                        }
+                    }
+                }
             }
         }
         hash_u64(&mut hash, self.pseudo_specs.len() as u64);
@@ -8278,6 +8308,7 @@ mod tests {
             coverage_intervals: Vec::new(),
             prohibit_start_intervals: Vec::new(),
             prohibit_end_intervals: Vec::new(),
+            v2: None,
         }
     }
 
@@ -8422,6 +8453,95 @@ mod tests {
         assert_eq!(registry.register_font_chain(8, Vec::new()).unwrap_err().code(), V2_ABI_ERR_EMPTY_FONT_CHAIN);
         registry.clear_font_assets();
         assert_eq!(registry.font_asset_count(), 0);
+    }
+
+    // -----------------------------------------------------------------
+    // 13b. FontAsset FAF1 v2 decode wiring (M158)
+    // -----------------------------------------------------------------
+
+    fn decode_hex_v2(text: &str) -> Vec<u8> {
+        let clean: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+        let bytes = clean.as_bytes();
+        assert!(bytes.len() % 2 == 0);
+        let mut out = Vec::with_capacity(bytes.len() / 2);
+        for index in (0..bytes.len()).step_by(2) {
+            let pair = std::str::from_utf8(&bytes[index..index + 2]).expect("hex pair");
+            out.push(u8::from_str_radix(pair, 16).expect("valid hex"));
+        }
+        out
+    }
+
+    #[test]
+    fn m158_v2_font_asset_bytes_register_and_drive_layout_from_font_units() {
+        use crate::style::font_asset::units_to_px;
+        const V2_RICH_HEX: &str =
+            include_str!("../../audit-font-metrics/tests/golden/faf1_v2_m140_rich.hex");
+        const V2_BASIC_HEX: &str =
+            include_str!("../../audit-font-metrics/tests/golden/faf1_v2_basic.hex");
+        const V1_FIXTURE: &[u8] = include_bytes!("../tests/fixtures/font_asset_v1.faf1");
+
+        let rich_bytes = decode_hex_v2(V2_RICH_HEX);
+        assert_eq!(rich_bytes.len(), 312);
+        let styles = vec![bfc_block(300.0, 160.0), auto_block()];
+        let specs = [spec(-1, 0, 100), text_spec(0, 1, 101)];
+
+        let mut session = V2AbiSession::new();
+        session.register_font_asset(7, &rich_bytes).expect("v2 rich golden registers");
+        assert_eq!(session.font_asset_ids(), vec![7]);
+        let mut h = header(2, 2, 1);
+        h.viewport_w = 300.0;
+        h.viewport_h = 160.0;
+        h.font_asset_id = 7;
+        h.root_font_size = 32.0;
+        session.set_tree(&h, columns_from(&specs), styles.clone()).unwrap();
+        session.stage_text_run(0, V2AbiTextRunInput::utf8("AV")).unwrap();
+        relayout_now(&mut session);
+        let lines = session.output_lines();
+        assert_eq!(lines.len(), 1);
+        // A: 1344*32/2048 = 21.0; V: 1408*32/2048 = 22.0; kern -160*32/2048 = -2.5.
+        assert_close(lines[0].w, 40.5, "v2 canonical kerned width");
+        assert_close(lines[0].baseline_y, 25.59375, "v2 ascender-units baseline");
+        assert_close(lines[0].h, 33.046875, "v2 natural line height from units");
+        assert_close(session.output_rows()[1].rect_border[3], 33.046875, "v2 text box height");
+
+        // v1 fixture still registers alongside v2 bytes.
+        session.register_font_asset(5, V1_FIXTURE).expect("v1 fixture still registers");
+        assert_eq!(session.font_asset_ids(), vec![5, 7]);
+
+        // Tampered v2 bytes fail closed and leave the registry untouched.
+        let mut tampered = rich_bytes.clone();
+        tampered[104] ^= 0x01;
+        assert!(matches!(
+            session.register_font_asset(9, &tampered),
+            Err(V2AbiError::FontAssetDecode { font_asset_id: 9, .. })
+        ));
+        assert_eq!(session.font_asset_ids(), vec![5, 7]);
+
+        // Non-power-of-two upem: 24px basic golden exercises canonical units_to_px
+        // rounding (600*24/1000 bits 0x41666666 vs legacy baked-px scaling 0x41666667).
+        let basic_bytes = decode_hex_v2(V2_BASIC_HEX);
+        let mut basic_session = V2AbiSession::new();
+        basic_session.register_font_asset(8, &basic_bytes).expect("v2 basic golden registers");
+        let mut bh = header(2, 2, 1);
+        bh.viewport_w = 300.0;
+        bh.viewport_h = 160.0;
+        bh.font_asset_id = 8;
+        bh.root_font_size = 24.0;
+        basic_session.set_tree(&bh, columns_from(&specs), styles).unwrap();
+        basic_session.stage_text_run(0, V2AbiTextRunInput::utf8("A")).unwrap();
+        relayout_now(&mut basic_session);
+        let basic_lines = basic_session.output_lines();
+        assert_eq!(basic_lines.len(), 1);
+        let expected_advance = units_to_px(600.0, 24.0, 1000);
+        let legacy_advance = units_to_px(600.0, 16.0, 1000) * (24.0_f32 / 16.0_f32);
+        assert_eq!(expected_advance.to_bits(), 0x4166_6666);
+        assert_eq!(legacy_advance.to_bits(), 0x4166_6667);
+        assert_eq!(basic_lines[0].w.to_bits(), expected_advance.to_bits());
+        assert_eq!(
+            basic_lines[0].baseline_y.to_bits(),
+            units_to_px(800.0, 24.0, 1000).to_bits(),
+            "v2 baseline derives from ascenderUnits, not baked px"
+        );
     }
 
     // -----------------------------------------------------------------
