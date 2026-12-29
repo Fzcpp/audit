@@ -19,8 +19,8 @@
 
 pub use crate::KernelSession;
 pub use crate::{
-    ABI_VERSION, STATUS_BAD_HANDLE, STATUS_OK, STATUS_OUT_OF_BOUNDS, STATUS_RULES_NOT_SET,
-    STATUS_TREE_NOT_SET, TREE_ERROR_BASE,
+    ABI_VERSION, STATUS_BAD_HANDLE, STATUS_INPUT_MISALIGNED, STATUS_OK, STATUS_OUT_OF_BOUNDS,
+    STATUS_RULES_NOT_SET, STATUS_TREE_NOT_SET, TREE_ERROR_BASE,
 };
 
 use crate::abi;
@@ -99,15 +99,21 @@ pub fn session_free(handle: u32) -> bool {
 /// Decode and install an APR1 v1 rule table for `handle`.
 ///
 /// Returns `0` on success, `1..=9` for APR1 decode errors (atomic: previous
-/// rules stay) and `10` for a bad handle.
+/// rules stay) and `10` for a bad handle. The borrowed `bytes` slice is
+/// decoded in place (no owned `Vec<u8>` input copy); the raw pointer ABI
+/// ([`crate::abi::air_style_register_rules`]) requires blobs to live inside
+/// the shared `audit-arena` Style slot window (M212).
 pub fn register_rules(handle: u32, bytes: &[u8]) -> u32 {
     abi::register_rules_bytes(handle, bytes)
 }
 
 /// Decode and install an AST1 tree snapshot for `handle`.
 ///
-/// Returns `0` on success, `100 + tree error` (`101..=107`) for AST1 decode
-/// errors (atomic: previous tree stays) and `10` for a bad handle.
+/// Returns `0` on success, `100 + tree error` (`101..=108`) for AST1 decode
+/// errors (atomic: previous tree stays) and `10` for a bad handle. The
+/// borrowed `bytes` slice is decoded in place; the raw pointer ABI
+/// ([`crate::abi::air_style_set_tree`]) requires blobs to live inside the
+/// shared `audit-arena` Style slot window (M212).
 pub fn set_tree(handle: u32, bytes: &[u8]) -> u32 {
     abi::set_tree_bytes(handle, bytes)
 }

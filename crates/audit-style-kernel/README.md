@@ -194,7 +194,7 @@ corpus):
   background-color, border-color) and does not put them in gradient stop /
   shadow color rows.
 
-## ABI (wasm32-unknown-unknown, 0 imports, ~621 KB)
+## ABI (wasm32-unknown-unknown, 0 imports, ~622 KB)
 
 Exports (`air_style_*` namespace):
 
@@ -212,15 +212,25 @@ Exports (`air_style_*` namespace):
   gate writes on a non-zero `air_style_input_ensure` result)
 - `air_style_register_rules(handle, ptr, len) -> status` (0 OK, 1..9 APR1
   error codes matching JS `decodePrecompiledRules` acceptance; 6/7 map to
-  `TypeError`, the rest to `RangeError`; 10 bad handle, 11 out-of-bounds;
-  for `len > 0`, `ptr+len` is checked against the wasm linear memory length and
-  a bad handle is reported before the bounds check; a zero-length input is
-  accepted at any pointer, never dereferenced, and decoded as an empty
-  (truncated) APR1 blob; atomic: on error previous rules stay)
+  `TypeError`, the rest to `RangeError`; 10 bad handle, 11 out-of-bounds,
+  12 misaligned; M212 zero-copy input: the blob is borrowed directly from the
+  shared `audit-arena` Style slot window and decoded in place without copying
+  into an owned `Vec`; for `len > 0`, `[ptr, ptr + len)` must lie inside the
+  live Style slot window, validated fail-closed with typed
+  `audit_arena::ArenaError` semantics — null pointer, pointers outside the
+  slot (including other namespace slots or unrelated linear-memory addresses),
+  stale pointers from before an arena relocation, spans crossing the slot end
+  and oversized lengths return 11 (`ArenaError::Bounds`), while an in-window
+  pointer that is not 4-byte aligned returns 12
+  (`ArenaError::Misaligned`); a bad handle is reported before pointer
+  validation; a zero-length input is accepted at any pointer, never
+  dereferenced, and decoded as an empty (truncated) APR1 blob; atomic: on
+  error previous rules stay)
 - `air_style_set_tree(handle, ptr, len) -> status` (0 OK, `100 + tree_err`
   with tree errors 1..8 (`101` magic, `102` version, `103` truncated, `104`
   limit, `105` bad parent/leaf violation, `106` bad kind, `107` bad flag,
-  `108` bad pseudo name), 10 bad handle, 11 out-of-bounds as above)
+  `108` bad pseudo name), 10 bad handle, 11/12 pointer validation as above,
+  same atomicity)
 - `air_style_resolve(handle) -> status` (0 OK; 20 rules missing, 21 tree
   missing)
 - `air_style_node_count(handle)`, `air_style_styles_ptr(handle)` (node_count *
@@ -242,7 +252,12 @@ unchanged, so no ABI bump is needed for this slice. M182 switched the
 non-canonical UST1 v1 stream while keeping the 15-function ABI and 18-export
 surface identical. The JS bridge magic-dispatches both formats, so a stale
 `audit-core` dist that still emits SST1 v2 stays readable until its next
-rebuild.
+rebuild. M212 made the raw input ABI zero-copy and fail-closed against the
+shared `audit-arena` Style slot window (status 11 out-of-window/stale/
+oversized, 12 misaligned; `len == 0` unchanged at any pointer); the 15-function
+ABI, 18-export surface, ABI version and valid-input output bytes are
+unchanged, and the committed `audit-core` dist keeps its pre-M212 style
+namespace until the next core rebuild.
 
 Pointers are valid until the next mutating call.
 
@@ -269,7 +284,16 @@ is the safe embedding surface:
   `register_rules(handle, bytes)`, `set_tree(handle, bytes)`, `resolve(handle)`,
   `node_count`, `recomputed_count`, `side_bytes_len`, `side_row_count`, plus
   owned copies via `records`, `errors` and `side_bytes` — same status codes as
-  the ABI without raw pointers.
+  the ABI without raw pointers. Both slice setters decode the borrowed slice
+  in place (no owned `Vec<u8>` input copy).
+- M212 typed zero-copy raw-pointer entries live in `crate::abi`:
+  `register_rules_arena(handle, ptr, len)` / `set_tree_arena(handle, ptr, len)`
+  validate `[ptr, ptr + len)` against the shared `audit-arena` Style slot
+  window fail-closed (`validate_style_input_span`, `STYLE_INPUT_ALIGN = 4`)
+  and return `StyleInputError::Arena(audit_arena::ArenaError)` semantics
+  (`Bounds` -> status 11, `Misaligned`/`InvalidAlignment` -> status 12
+  `STATUS_INPUT_MISALIGNED`); they are the pointer/usize analogues of the
+  `air_style_register_rules` / `air_style_set_tree` exports.
 - `KernelSession` is re-exported as the fully session-owned reentrant API for
   Rust callers (no handle indirection or global state).
 
@@ -372,8 +396,8 @@ node --test test/air-style-kernel/*.test.mjs
 
 ## Verification status
 
-- `cargo test --offline --locked`: 54 unit + 9 `core_embed` integration = 63
-  passed / 0 failed (APR1 decode, values
+- `cargo test --offline --locked`: 57 unit + 7 `arena_input_zero_copy`
+  integration + 9 `core_embed` integration = 73 passed / 0 failed (APR1 decode, values
   incl. `grad` angles / prefixed gradients / `background` shorthand expansion
   and affine percentage-calc decomposition, selector incl. per-node
   `:has`/complex state pseudos and pseudo-element buckets/cascade (M200),
@@ -386,13 +410,35 @@ node --test test/air-style-kernel/*.test.mjs
   rows), rollback of all four pools after mid-emit error, and fail-closed decode
   rejects for legacy v1/unknown version, bad magic/table count/pool count,
   non-zero `gridTracks`, invalid boolean flag, truncation and trailing bytes;
-  integration `tests/core_embed.rs` covers rlib linkage via `core_embed`
+  `abi::tests` (M212) covers the borrowed slice aliasing the Style slot
+  without copying, `len == 0` at any pointer, typed `StyleInputError`/
+  `ArenaError` mapping (Bounds/Misaligned/InvalidAlignment) and raw-u32
+  null/low-pointer rejection; integration `tests/arena_input_zero_copy.rs`
+  covers arena-borrowed rules/tree decode matching the slice APIs byte for
+  byte, arena layout untouched by register/set_tree, in-window 4-byte-aligned
+  offsets accepted, out-of-slot / heap / null / cross-namespace-slot pointers
+  (Font/Layout/Render) rejected with status 11, misaligned in-window pointers
+  rejected with status 12, oversized/end-crossing spans rejected with 11,
+  truncated blobs reaching typed decode errors (APR1 1, AST1 103), stale
+  pointers after Style-slot or cross-slot relocation rejected while the
+  relocated slot works, zero-length inputs at any pointer and bad-handle
+  precedence, with session state atomic on every failure; integration
+  `tests/core_embed.rs` covers rlib linkage via `core_embed`
   init/force-link, full handle pipeline statuses, SST1 v2 decode of side bytes,
   fail-closed atomic rejection, multi-session and cross-thread
   isolation, session-owned `KernelSession` API, raw-ABI handle/input edges, and
   a source guard against mutable static globals).
-- `node --test test/air-style-kernel/*.test.mjs`: 41 passed / 0 failed:
-  - APR1 decode parity: valid corpus table + truncation/header corruptions +
+- `node --test test/air-style-kernel/*.test.mjs`: 47 passed / 0 failed:
+  - M212 `arena-zero-copy-input.test.mjs`: arena-borrowed rules/tree resolve
+    byte-identically to `runKernel` and stay independent of later slot writes;
+    out-of-slot pointers (heap records/errors, null, below slot base, beyond
+    memory, `0xfffffff0` overflow span) return 11 atomically; misaligned
+    in-window offsets 1..3 return 12 for both rules and tree while offset 4 is
+    accepted; oversized spans (10 MiB / `0xffffffff`) return 11 and truncated
+    blobs return decoder errors 1 / 103 atomically; stale pre-relocation
+    pointers return 11 and the 1 MiB relocated Style slot accepts fresh input;
+    zero-length inputs stay accepted at any pointer (`1` / `103`) and bad
+    handle precedes pointer validation;
     every single-byte mutation (accept/reject parity with JS; error kind
     parity on structural corruptions);
   - corpus parity: 128-word StyleRecord v2 rows for every element node +
@@ -516,14 +562,19 @@ node --test test/air-style-kernel/*.test.mjs
     pseudo names rejected at tree decode (`treeStatus` 108 =
     `100 + TREE_ERR_BAD_PSEUDO`), and pseudo-free trees keeping the
     pre-existing AST1 byte layout.
-- wasm artifact: `dist/audit_style_kernel.wasm` (M200: 621,429 B, sha256
+- wasm artifact: `dist/audit_style_kernel.wasm` (M212: 622,688 B, sha256
+  `8a281d034cfddd15c8055a1a658f9e8aa2304b158cabcf1a9f6d157032c1b343`;
+  M200 provenance: 621,429 B, sha256
   `97cb3e47036dec0b7f7d23223a0209bb2e3b97cdb9a5f4a11fe80a272ed519df`;
   M182 provenance: 615,803 B, sha256
   `bcdc24bacbdecda756e1a162d76074116522672a15ac9ebed69ef8d28a90fd6e`),
   0 imports, 18 exports (`memory`, 15 `air_style_*`, `__data_end`,
   `__heap_base`, no `ust1_*` exports because `audit-ust1` is linked with
   `default-features = false`); an offline rebuild in two clean temp
-  `CARGO_TARGET_DIR`s is byte-identical (re-verified for M200). M141 added the rev1 words/validator
+  `CARGO_TARGET_DIR`s is byte-identical (re-verified for M212).
+  M212 adds the Style-slot window/alignment validation and typed
+  `StyleInputError` borrow path (+1,259 B) with the export surface and
+  valid-input bytes unchanged; M141 added the rev1 words/validator
   logic and the opt-in tree flag; M182 switches the side-table payload to
   UST1 v1 while keeping the 15-function ABI and 18-export surface unchanged
   (ABI version stays 1). `audit-ust1`'s standalone default-feature wasm
