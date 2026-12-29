@@ -95,31 +95,43 @@ export function createMemoryStorage(initial) {
       seed(key, value);
     }
   }
-  const storage = {
-    get length() { return map.size; },
-    key(index) {
-      const i = toStorageIndex(index);
-      if (i === null || i >= map.size) return null;
-      let n = 0;
-      for (const key of map.keys()) {
-        if (n === i) return key;
-        n += 1;
-      }
-      return null;
-    },
-    getItem(key) {
-      const k = safeDomString(key);
-      return map.has(k) ? map.get(k) : null;
-    },
-    setItem(key, value) {
-      map.set(safeDomString(key), safeDomString(value));
-    },
-    removeItem(key) {
-      map.delete(safeDomString(key));
-    },
-    clear() {
-      map.clear();
-    },
+  const storage = {};
+  // M14：键数组直取挂为非枚举 Symbol 键，避免新增可枚举 own 键污染
+  // Object.keys(storage)（既有契约：仅存储键 + length/key/getItem/... 内置面）。
+  const KEYS_ARRAY = Symbol('storageKeysArray');
+  Object.defineProperty(storage, 'length', {
+    enumerable: true,
+    configurable: true,
+    get() { return map.size; },
+  });
+  storage.key = function key(index) {
+    const i = toStorageIndex(index);
+    if (i === null || i >= map.size) return null;
+    let n = 0;
+    for (const key of map.keys()) {
+      if (n === i) return key;
+      n += 1;
+    }
+    return null;
+  };
+  Object.defineProperty(storage, KEYS_ARRAY, {
+    enumerable: false,
+    configurable: true,
+    writable: true,
+    value() { return [...map.keys()]; },
+  });
+  storage.getItem = function getItem(key) {
+    const k = safeDomString(key);
+    return map.has(k) ? map.get(k) : null;
+  };
+  storage.setItem = function setItem(key, value) {
+    map.set(safeDomString(key), safeDomString(value));
+  };
+  storage.removeItem = function removeItem(key) {
+    map.delete(safeDomString(key));
+  };
+  storage.clear = function clear() {
+    map.clear();
   };
   const BUILTIN_NAMES = new Set(['length', 'key', 'getItem', 'setItem', 'removeItem', 'clear']);
   const isBuiltin = (prop) => typeof prop === 'string' && BUILTIN_NAMES.has(prop);
@@ -227,10 +239,10 @@ export function createMemoryStorage(initial) {
     ownKeys(target) {
       const own = Reflect.ownKeys(target);
       if (!Object.isExtensible(target)) return own;
+      // M14：一次取全量键数组，替代逐下标 key(i) 的 O(n²) 扫描（键序不变）。
       const keys = [];
-      for (let i = 0; i < target.length; i += 1) {
-        const key = target.key(i);
-        if (key !== null && !isBuiltin(key) && !Object.prototype.hasOwnProperty.call(target, key)) {
+      for (const key of storage[KEYS_ARRAY]()) {
+        if (!isBuiltin(key) && !Object.prototype.hasOwnProperty.call(target, key)) {
           keys.push(key);
         }
       }
