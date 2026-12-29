@@ -9,11 +9,16 @@ import { fileURLToPath } from 'node:url';
 
 import {
   ADAPTER_RUNTIME_REL,
+  CORE_WASM_BR_REL_PATH,
+  CORE_WASM_REL_PATH,
   DEFAULT_ENGINE_ROOT,
   ENGINE_ASSET_FILES,
   ENGINE_BASE,
   ENGINE_DIR_NAME,
   GAME_BASE,
+  LEGACY_ENGINE_ASSET_FILES,
+  LEGACY_LAYOUT_WASM_REL_PATH,
+  LEGACY_SHAPER_WASM_REL_PATH,
   PREBAKE_FONT_ASSET_FILENAME,
   PREBAKE_FONT_ASSET_FORMAT,
   PREBAKE_KEYFRAMES_FILENAME,
@@ -31,6 +36,7 @@ import {
   parseArgs,
   renderGameIndexHtml,
   renderSceneText,
+  resolveEngineAssetFiles,
   resolveGameEntry,
   toPosix,
 } from '../../tools/browser-adapter/build-game-adapter.mjs';
@@ -117,8 +123,10 @@ function makeEngineFixture(tmp) {
     path.join(engineRoot, ...ADAPTER_RUNTIME_REL.split('/')),
     'export async function bootAirAdapter() { return null; }\n',
   );
-  writeText(path.join(engineRoot, 'crates', 'audit-layout-kernel', 'dist', 'audit_layout_kernel.wasm'), 'FAKE-LAYOUT-WASM');
-  writeText(path.join(engineRoot, 'crates', 'audit-font-shaper', 'dist', 'audit_font_shaper.wasm'), 'FAKE-SHAPER-WASM');
+  writeText(path.join(engineRoot, ...CORE_WASM_REL_PATH.split('/')), 'FAKE-CORE-WASM');
+  writeText(path.join(engineRoot, ...CORE_WASM_BR_REL_PATH.split('/')), 'FAKE-CORE-WASM-BR');
+  writeText(path.join(engineRoot, ...LEGACY_LAYOUT_WASM_REL_PATH.split('/')), 'FAKE-LAYOUT-WASM');
+  writeText(path.join(engineRoot, ...LEGACY_SHAPER_WASM_REL_PATH.split('/')), 'FAKE-SHAPER-WASM');
   return engineRoot;
 }
 
@@ -351,11 +359,16 @@ test('构建两款假游戏：AIR1 宿主页、game 副本、scene 元数据与�
     'tools/air-sample-runner/browser-boot.mjs',
     'tools/air-sample-runner/step-clock.mjs',
     ADAPTER_RUNTIME_REL,
-    'crates/audit-layout-kernel/dist/audit_layout_kernel.wasm',
-    'crates/audit-font-shaper/dist/audit_font_shaper.wasm',
+    CORE_WASM_REL_PATH,
+    CORE_WASM_BR_REL_PATH,
   ]) {
     assert.equal(engineFiles.includes(required), true, `__engine 缺少 ${required}`);
   }
+  for (const legacyRel of [LEGACY_LAYOUT_WASM_REL_PATH, LEGACY_SHAPER_WASM_REL_PATH]) {
+    assert.equal(engineFiles.includes(legacyRel), false, `默认 __engine 不应复制独立 wasm ${legacyRel}`);
+  }
+  assert.equal(readText(path.join(engineOut, ...CORE_WASM_REL_PATH.split('/'))), 'FAKE-CORE-WASM');
+  assert.equal(readText(path.join(engineOut, ...CORE_WASM_BR_REL_PATH.split('/'))), 'FAKE-CORE-WASM-BR');
   assert.equal(
     readText(path.join(engineOut, 'tools', 'air-sample-runner', 'step-clock.mjs')),
     'export const FAKE_STEP_CLOCK = 1;\n',
@@ -404,9 +417,15 @@ test('旧 overlay 运行时与 overrides 已从构建链清除', () => {
   assert.equal(adapterSrc.includes('resolveAdapterPrebakeBootOptions'), true, 'air-adapter 应解析 scene.prebake 并以预烘焙默认为 boot 输入');
   assert.equal(adapterSrc.includes('allowCssTextCompile'), true, 'air-adapter 应支持显式 allowCssTextCompile 回退');
   assert.equal(adapterSrc.includes('bootOptions.prebake'), true, 'air-adapter 应转发 prebake 描述符');
+  assert.equal(adapterSrc.includes('CORE_WASM_REL_PATH'), true, 'air-adapter 默认读取统一核心 audit_core.wasm 路径');
+  assert.equal(adapterSrc.includes('loadCoreWasmAsync'), true, 'air-adapter 应经 core-loader 校验统一核心');
+  assert.equal(adapterSrc.includes('unifiedCore'), true, 'air-adapter 应向 boot 转发 unifiedCore handle');
+  assert.equal(adapterSrc.includes('decompressWasmBr'), true, 'air-adapter 应支持 .wasm.br 回退解压');
+  assert.equal(adapterSrc.includes('legacyWasm'), true, 'air-adapter 应保留显式 legacy 双 wasm 路径');
+  assert.equal(adapterSrc.includes('resolveRenderPlanKernel'), true, 'air-adapter 应把 unifiedCore RENDER 能力接到 render-plan resolver');
 });
 
-test('真实引擎根构建：共享 __engine 复制双 wasm 与运行时最小集合', (t) => {
+test('真实引擎根构建：共享 __engine 复制统一核心 wasm(.br) 与运行时最小集合', (t) => {
   const { gamesRoot, engineRoot, outRoot } = makeEnv(t, { realEngine: true });
   const result = buildGameAdapter({ gameId: 'alpha-game', gamesRoot, engineRoot, outRoot });
   assert.equal(result.ok, true);
@@ -425,20 +444,76 @@ test('真实引擎根构建：共享 __engine 复制双 wasm 与运行时最小�
     assert.equal(fs.existsSync(dstAbs), true, `__engine 缺少 ${rel}`);
     assert.equal(Buffer.compare(fs.readFileSync(srcAbs), fs.readFileSync(dstAbs)), 0, `${rel} 应与引擎源逐字节一致`);
   }
-  for (const wasmRel of [
-    'crates/audit-layout-kernel/dist/audit_layout_kernel.wasm',
-    'crates/audit-font-shaper/dist/audit_font_shaper.wasm',
-  ]) {
+  for (const wasmRel of [CORE_WASM_REL_PATH, CORE_WASM_BR_REL_PATH]) {
     const srcBuf = fs.readFileSync(path.join(engineRoot, ...wasmRel.split('/')));
     const dstBuf = fs.readFileSync(path.join(engineOut, ...wasmRel.split('/')));
     assert.ok(srcBuf.length > 1024, `${wasmRel} 源 wasm 应非空`);
     assert.equal(Buffer.compare(srcBuf, dstBuf), 0, `${wasmRel} 应逐字节复制`);
+  }
+  for (const legacyRel of [LEGACY_LAYOUT_WASM_REL_PATH, LEGACY_SHAPER_WASM_REL_PATH]) {
+    assert.equal(fs.existsSync(path.join(engineOut, ...legacyRel.split('/'))), false, `默认构建不应复制独立 wasm ${legacyRel}`);
   }
   // 真实 README 里的绝对 /src 路径与旧 overlay 都不应出现在产物中。
   const indexText = readText(path.join(outRoot, 'alpha-game', 'index.html'));
   assertNoAbsoluteSrc(indexText, 'alpha index.html');
   assertNoOldOverlay(indexText, 'alpha index.html');
   assert.equal(fs.existsSync(path.join(outRoot, 'alpha-game', 'game', '__audit')), false);
+});
+
+test('legacy 显式路径（--legacy-wasm / options.legacyWasm）：复制独立双 wasm 并写入 scene.legacyWasm', (t) => {
+  const { tmp, gamesRoot, outRoot } = makeEnv(t);
+  const legacyOnlyEngine = path.join(tmp, 'legacy-only-engine');
+  writeText(path.join(legacyOnlyEngine, 'src', 'air-web-boot', 'index.mjs'), 'export const FAKE_BOOT = 1;\n');
+  writeText(path.join(legacyOnlyEngine, 'src', 'air-platform', 'browser-host.mjs'), 'export const FAKE_HOST = 1;\n');
+  writeText(path.join(legacyOnlyEngine, 'tools', 'air-sample-runner', 'browser-boot.mjs'), 'export const FAKE_BROWSER_BOOT = 1;\n');
+  writeText(path.join(legacyOnlyEngine, 'tools', 'air-sample-runner', 'step-clock.mjs'), 'export const FAKE_STEP_CLOCK = 1;\n');
+  writeText(path.join(legacyOnlyEngine, ...ADAPTER_RUNTIME_REL.split('/')), 'export async function bootAirAdapter() { return null; }\n');
+  writeText(path.join(legacyOnlyEngine, ...LEGACY_LAYOUT_WASM_REL_PATH.split('/')), 'FAKE-LAYOUT-WASM');
+  writeText(path.join(legacyOnlyEngine, ...LEGACY_SHAPER_WASM_REL_PATH.split('/')), 'FAKE-SHAPER-WASM');
+
+  // 默认统一核心模式对 legacy-only 引擎 fail-closed（缺 audit_core.wasm）。
+  assert.throws(
+    () => buildGameAdapter({ gameId: 'alpha-game', gamesRoot, engineRoot: legacyOnlyEngine, outRoot }),
+    /Audit 引擎资产缺失.*audit_core\.wasm/,
+  );
+  // 显式 legacy 模式通过并复制独立双 wasm。
+  const legacy = buildGameAdapter({ gameId: 'alpha-game', gamesRoot, engineRoot: legacyOnlyEngine, outRoot, legacyWasm: true });
+  assert.equal(legacy.ok, true);
+  assert.equal(legacy.legacyWasm, true);
+  assert.equal(legacy.scene.legacyWasm, true);
+  const scene = JSON.parse(readText(path.join(outRoot, 'alpha-game', 'scene.json')));
+  assert.equal(scene.legacyWasm, true);
+  const engineFiles = collectRelFiles(path.join(outRoot, ENGINE_DIR_NAME));
+  assert.equal(engineFiles.includes(LEGACY_LAYOUT_WASM_REL_PATH), true);
+  assert.equal(engineFiles.includes(LEGACY_SHAPER_WASM_REL_PATH), true);
+  assert.equal(engineFiles.includes(CORE_WASM_REL_PATH), false);
+  assert.equal(engineFiles.includes(CORE_WASM_BR_REL_PATH), false);
+
+  // 默认 build 再次覆盖回统一核心资产，scene 不再带 legacyWasm。
+  const coreOnlyEngine = makeEngineFixture(path.join(tmp, 'core-only'));
+  const rebuilt = buildGameAdapter({ gameId: 'alpha-game', gamesRoot, engineRoot: coreOnlyEngine, outRoot });
+  assert.equal('legacyWasm' in rebuilt.scene, false);
+  const rebuiltFiles = collectRelFiles(path.join(outRoot, ENGINE_DIR_NAME));
+  assert.equal(rebuiltFiles.includes(CORE_WASM_REL_PATH), true);
+  assert.equal(rebuiltFiles.includes(CORE_WASM_BR_REL_PATH), true);
+  assert.equal(rebuiltFiles.includes(LEGACY_LAYOUT_WASM_REL_PATH), false);
+
+  // CLI --legacy-wasm。
+  const cli = spawnSync(process.execPath, [BUILDER, '--game', 'alpha-game', '--games-root', gamesRoot, '--engine-root', legacyOnlyEngine, '--out-root', path.join(tmp, 'cli', 'audit'), '--legacy-wasm'], { encoding: 'utf8' });
+  assert.equal(cli.status, 0, `CLI legacy 构建应成功：${cli.stderr}`);
+  const cliScene = JSON.parse(readText(path.join(tmp, 'cli', 'audit', 'alpha-game', 'scene.json')));
+  assert.equal(cliScene.legacyWasm, true);
+
+  // 资产清单与默认/legacy 解析。
+  assert.equal(resolveEngineAssetFiles(false), ENGINE_ASSET_FILES);
+  assert.equal(resolveEngineAssetFiles(true), LEGACY_ENGINE_ASSET_FILES);
+  assert.equal(ENGINE_ASSET_FILES.some((a) => a.dest === CORE_WASM_REL_PATH), true);
+  assert.equal(ENGINE_ASSET_FILES.some((a) => a.dest === CORE_WASM_BR_REL_PATH), true);
+  assert.equal(ENGINE_ASSET_FILES.some((a) => a.dest === LEGACY_LAYOUT_WASM_REL_PATH || a.dest === LEGACY_SHAPER_WASM_REL_PATH), false);
+  assert.equal(LEGACY_ENGINE_ASSET_FILES.some((a) => a.dest === LEGACY_LAYOUT_WASM_REL_PATH), true);
+  assert.equal(LEGACY_ENGINE_ASSET_FILES.some((a) => a.dest === LEGACY_SHAPER_WASM_REL_PATH), true);
+  assert.equal(LEGACY_ENGINE_ASSET_FILES.some((a) => a.dest === CORE_WASM_REL_PATH), false);
+  assert.throws(() => buildGameAdapter({ gameId: 'alpha-game', gamesRoot, engineRoot: legacyOnlyEngine, outRoot, legacyWasm: 'yes' }), /legacyWasm 必须为布尔值/);
 });
 
 test('entry 读取顺序：--entry 优先级高于 lowpoly.json', (t) => {
@@ -480,6 +555,11 @@ test('CLI 参数解析、必填校验、子进程输出与批量构建', (t) => 
   const opts = parseArgs(['--game', 'alpha-game', '--games-root', '/tmp/games', '--out-root', '/tmp/out']);
   assert.equal(opts.game, 'alpha-game');
   assert.equal(opts.gamesRoot, '/tmp/games');
+  assert.equal(opts.legacyWasm, false);
+  assert.equal(parseArgs(['--game', 'alpha-game', '--legacy-wasm']).legacyWasm, true);
+  assert.equal(parseArgs(['--game', 'alpha-game', '--legacy-wasm=true']).legacyWasm, true);
+  assert.equal(parseArgs(['--game', 'alpha-game', '--legacy-wasm=false']).legacyWasm, false);
+  assert.throws(() => parseArgs(['--game', 'alpha-game', '--legacy-wasm=maybe']), /--legacy-wasm 取值非法/);
   const batch = parseArgs(['--games', 'alpha-game, beta-game', '--games-root=/tmp/games', '--out-root=/tmp/out', '--engine-root=/tmp/engine']);
   assert.deepEqual(batch.games, ['alpha-game', 'beta-game']);
   assert.throws(() => main(['--game', 'x']), /--games-root/);

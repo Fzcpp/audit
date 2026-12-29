@@ -3,10 +3,12 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { brotliCompressSync, brotliDecompressSync } from 'node:zlib';
 
 import {
   ADAPTER_KIND,
   ADAPTER_SCHEMA,
+  CORE_WASM_REL_PATH,
   MAX_ADAPTER_DPR,
   MIN_ADAPTER_DPR,
   bootAirAdapter,
@@ -14,14 +16,23 @@ import {
   clampViewport,
   createAdapterState,
   extractRenderedText,
+  fetchAdapterCoreWasmBytes,
+  loadAdapterCoreWasm,
   normalizeAdapterEntry,
   protectSharedWebGLContext,
   resolveAdapterBaseUrl,
+  resolveAdapterLegacyWasm,
   resolveAdapterPrebakeBootOptions,
+  resolveAdapterWasmUrls,
   wrapAdapterHost,
 } from '../../tools/browser-adapter/runtime/air-adapter.mjs';
+import { resolveRenderPlanKernel } from '../../src/air-runtime/index.mjs';
+import { createAirGameBoot } from '../../src/air-web-boot/index.mjs';
+import { bakeFontAssetSync } from '../../tools/font-asset-bake/bake-font-asset.mjs';
+import { buildTestTtf, createFakeEnv, createMockGL2 } from '../air-web-boot/helpers.mjs';
 
 const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
+const AUDIT_ROOT = path.resolve(TEST_DIR, '..', '..');
 const SOURCE_PATH = path.resolve(TEST_DIR, '../../tools/browser-adapter/runtime/air-adapter.mjs');
 
 test('createAdapterState 发布契约形状', () => {
@@ -306,7 +317,12 @@ test('bootAirAdapter 启动失败：ready=false、error 形状、dataset=error �
   assert.equal(adapter.error.name, 'AirAdapterError');
   assert.equal(typeof adapter.error.code, 'string');
   assert.ok(
-    ['FONT_SHAPER_WASM_FETCH_FAILED', 'GAME_ENTRY_FETCH_FAILED', 'ADAPTER_FONT_ASSET_FETCH_FAILED'].includes(adapter.error.code),
+    [
+      'ADAPTER_CORE_WASM_FETCH_FAILED',
+      'FONT_SHAPER_WASM_FETCH_FAILED',
+      'GAME_ENTRY_FETCH_FAILED',
+      'ADAPTER_FONT_ASSET_FETCH_FAILED',
+    ].includes(adapter.error.code),
     `got ${adapter.error.code}`,
   );
   assert.equal(typeof adapter.error.message, 'string');
@@ -377,6 +393,108 @@ test('bootAirAdapter 缺预烘焙 FontAsset 时 fail-closed（ADAPTER_FONT_ASSET
   assert.equal(fetchCalls, 0);
 });
 
+test('bootAirAdapter 默认抓取统一核心路径，不再抓取独立 shaper/layout wasm', async () => {
+  const appended = [];
+  const el = {
+    id: '',
+    textContent: '',
+    style: {},
+    setAttribute(name, value) { this[name] = value; },
+  };
+  const doc = {
+    documentElement: { dataset: {} },
+    body: {
+      children: [],
+      appendChild(node) { appended.push(node); this.children.push(node); return node; },
+    },
+    createElement(tag) {
+      if (tag === 'div') return el;
+      throw new Error(`unexpected tag ${tag}`);
+    },
+    getElementById(id) { return id === 'air-adapter-error' && appended.includes(el) ? el : null; },
+  };
+  const fetchCalls = [];
+  const win = {
+    location: { href: 'https://example.github.io/lowpoly-game/audit/fake-game/index.html' },
+    document: doc,
+    performance: { now: () => 0 },
+    fetch: async (url) => {
+      const href = String(url);
+      fetchCalls.push(href);
+      if (href.endsWith('/fake-game/game/index.html')) {
+        return { ok: true, status: 200, async text() { return '<!doctype html><html><body><div>x</div></body></html>'; } };
+      }
+      if (href.endsWith('/fake-game/font.faf1')) {
+        const bytes = new Uint8Array([1, 2, 3, 4]);
+        return { ok: true, status: 200, async arrayBuffer() { return bytes.buffer.slice(0); } };
+      }
+      return { ok: false, status: 404, async arrayBuffer() { return new ArrayBuffer(0); } };
+    },
+  };
+  win.window = win;
+  const adapter = await bootAirAdapter({
+    gameId: 'fake-game',
+    entry: 'index.html',
+    engineBase: '../__engine/',
+    gameBase: './game/',
+    prebake: { rules: 'rules.apr1', keyframes: 'keyframes.json', fontAsset: { file: 'font.faf1', family: 'FakeSans' } },
+  }, { window: win, document: doc });
+  assert.equal(adapter.ready, false);
+  assert.equal(adapter.error && adapter.error.name, 'AirAdapterError');
+  assert.equal(adapter.error.code, 'ADAPTER_CORE_WASM_FETCH_FAILED');
+  const coreUrl = 'https://example.github.io/lowpoly-game/audit/__engine/crates/audit-core/dist/audit_core.wasm';
+  assert.equal(fetchCalls.includes(coreUrl), true, `默认应抓取统一核心：${fetchCalls.join(' , ')}`);
+  assert.equal(fetchCalls.some((u) => u.includes('audit_font_shaper')), false, '默认不再抓取独立 font shaper wasm');
+  assert.equal(fetchCalls.some((u) => u.includes('audit_layout_kernel')), false, '默认不再抓取独立 layout kernel wasm');
+  assert.equal(fetchCalls.includes(`${coreUrl}.br`), false, '无解压器时不探测 .wasm.br');
+});
+
+test('bootAirAdapter 显式 legacyWasm 才抓取独立 shaper 并保留 layoutWasmUrl 路径', async () => {
+  const el = {
+    id: '',
+    textContent: '',
+    style: {},
+    setAttribute(name, value) { this[name] = value; },
+  };
+  const doc = {
+    documentElement: { dataset: {} },
+    body: { children: [], appendChild(node) { this.children.push(node); return node; } },
+    createElement(tag) { return tag === 'div' ? el : null; },
+    getElementById(id) { return id === 'air-adapter-error' ? el : null; },
+  };
+  const fetchCalls = [];
+  const win = {
+    location: { href: 'https://example.github.io/lowpoly-game/audit/fake-game/index.html' },
+    document: doc,
+    performance: { now: () => 0 },
+    fetch: async (url) => {
+      const href = String(url);
+      fetchCalls.push(href);
+      if (href.endsWith('/fake-game/game/index.html')) {
+        return { ok: true, status: 200, async text() { return '<!doctype html><html><body><div>x</div></body></html>'; } };
+      }
+      if (href.endsWith('/fake-game/font.faf1')) {
+        const bytes = new Uint8Array([1, 2, 3, 4]);
+        return { ok: true, status: 200, async arrayBuffer() { return bytes.buffer.slice(0); } };
+      }
+      return { ok: false, status: 404, async arrayBuffer() { return new ArrayBuffer(0); } };
+    },
+  };
+  win.window = win;
+  const adapter = await bootAirAdapter({
+    gameId: 'fake-game',
+    entry: 'index.html',
+    engineBase: '../__engine/',
+    gameBase: './game/',
+    prebake: { rules: 'rules.apr1', keyframes: 'keyframes.json', fontAsset: { file: 'font.faf1', family: 'FakeSans' } },
+  }, { window: win, document: doc, legacyWasm: true });
+  assert.equal(adapter.ready, false);
+  assert.equal(adapter.error && adapter.error.code, 'FONT_SHAPER_WASM_FETCH_FAILED');
+  const shaperUrl = 'https://example.github.io/lowpoly-game/audit/__engine/crates/audit-font-shaper/dist/audit_font_shaper.wasm';
+  assert.equal(fetchCalls.includes(shaperUrl), true, `legacy 应抓取独立 shaper：${fetchCalls.join(' , ')}`);
+  assert.equal(fetchCalls.some((u) => u.includes('audit-core')), false, 'legacy 不抓取统一核心');
+});
+
 test('air-adapter 源码静态检查：浏览器安全、无绝对 /src、无旧 overlay', () => {
   const src = readFileSync(SOURCE_PATH, 'utf8');
   assert.equal(/\r/.test(src), false, '必须保持 LF 行尾');
@@ -389,15 +507,224 @@ test('air-adapter 源码静态检查：浏览器安全、无绝对 /src、无旧
   assert.equal(src.includes("setAdapterDataset(doc, 'error')"), true);
   for (const rel of [
     "'../../../src/air-web-boot/index.mjs'",
+    "'../../../src/air-kernel-core/core-loader.mjs'",
+    "'../../../src/air-runtime/index.mjs'",
     "'../../../src/air-platform/browser-host.mjs'",
     "'../../air-sample-runner/browser-boot.mjs'",
   ]) {
     assert.equal(src.includes(rel), true, `缺少相对导入 ${rel}`);
   }
+  // M197: unified audit_core.wasm(+.wasm.br) is the default wasm source; the
+  // standalone shaper/layout fetch stays behind the explicit legacyWasm flag.
+  assert.equal(src.includes("CORE_WASM_REL_PATH = 'crates/audit-core/dist/audit_core.wasm'"), true);
+  assert.equal(src.includes('fetchAdapterCoreWasmBytes'), true);
+  assert.equal(src.includes('loadCoreWasmAsync'), true);
+  assert.equal(src.includes('unifiedCore'), true);
+  assert.equal(src.includes('ADAPTER_CORE_WASM_FETCH_FAILED'), true);
+  assert.equal(src.includes('ADAPTER_CORE_WASM_LOAD_FAILED'), true);
+  assert.equal(src.includes('legacyWasm'), true);
   // M189: the Canvas measureText metrics provider fallback is gone; the only
   // metrics source is the baked FontAsset, and its absence fails closed.
   assert.equal(src.includes('browser-font-metrics'), false, '不得再导入 Canvas measureText 度量提供器');
   assert.equal(src.includes('createBrowserMetricsProvider'), false, '不得再创建 Canvas measureText 度量提供器');
   assert.equal(src.includes('metricsProvider'), false, '不得向 boot 注入 Canvas metricsProvider 回退');
   assert.equal(src.includes('ADAPTER_FONT_ASSET_REQUIRED'), true, '缺 FontAsset 时必须 fail-closed 错误码');
+});
+
+test('resolveAdapterLegacyWasm：默认统一核心，显式 options/scene legacyWasm 才走独立双 wasm', () => {
+  assert.equal(resolveAdapterLegacyWasm({}, {}), false);
+  assert.equal(resolveAdapterLegacyWasm(null, null), false);
+  assert.equal(resolveAdapterLegacyWasm({ legacyWasm: false }, {}), false);
+  assert.equal(resolveAdapterLegacyWasm({ legacyWasm: true }, {}), true);
+  assert.equal(resolveAdapterLegacyWasm({}, { legacyWasm: true }), true);
+  assert.equal(resolveAdapterLegacyWasm({ legacyWasm: true }, { legacyWasm: false }), false, '显式 runtime 选项优先');
+  assert.throws(
+    () => resolveAdapterLegacyWasm({ legacyWasm: 'yes' }, {}),
+    (err) => err && err.name === 'AirAdapterError' && err.code === 'ADAPTER_INVALID_OPTIONS',
+  );
+  assert.throws(
+    () => resolveAdapterLegacyWasm({}, { legacyWasm: 1 }),
+    (err) => err && err.name === 'AirAdapterError' && err.code === 'ADAPTER_INVALID_OPTIONS',
+  );
+});
+
+test('resolveAdapterWasmUrls：核心/legacy URL 均相对 __engine 基址解析', () => {
+  const base = 'https://example.github.io/lowpoly-game/audit/__engine/';
+  const urls = resolveAdapterWasmUrls(base);
+  assert.equal(urls.coreUrl, `${base}${CORE_WASM_REL_PATH}`);
+  assert.equal(urls.coreBrUrl, `${base}${CORE_WASM_REL_PATH}.br`);
+  assert.equal(urls.shaperUrl, `${base}crates/audit-font-shaper/dist/audit_font_shaper.wasm`);
+  assert.equal(urls.layoutWasmUrl, `${base}crates/audit-layout-kernel/dist/audit_layout_kernel.wasm`);
+  assert.equal(urls.coreUrl.includes('/crates/audit-core/dist/audit_core.wasm'), true);
+});
+
+function makeFetchEnv(handler) {
+  const calls = [];
+  return {
+    calls,
+    env: {
+      async fetch(url) {
+        calls.push(String(url));
+        const result = handler(String(url));
+        if (result instanceof Error) throw result;
+        if (result === undefined || result === null) {
+          return { ok: false, status: 404, async arrayBuffer() { return new ArrayBuffer(0); } };
+        }
+        const bytes = result instanceof Uint8Array ? result : new Uint8Array(result);
+        return {
+          ok: true,
+          status: 200,
+          async arrayBuffer() {
+            return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+          },
+        };
+      },
+    },
+  };
+}
+
+test('fetchAdapterCoreWasmBytes：plain 优先，plain 失败后回退 .wasm.br 并解压', async () => {
+  const coreUrl = `https://example.github.io/lowpoly-game/audit/__engine/${CORE_WASM_REL_PATH}`;
+  const plainPayload = new Uint8Array([0, 0x61, 0x73, 0x6d, 1, 0, 0, 0, 7, 7]);
+  {
+    const { env, calls } = makeFetchEnv((url) => (url === coreUrl ? plainPayload : new Error(`unexpected ${url}`)));
+    const out = await fetchAdapterCoreWasmBytes(env, coreUrl, {});
+    assert.equal(out.source, 'plain');
+    assert.equal(out.url, coreUrl);
+    assert.equal(out.compressedBytes, plainPayload.byteLength);
+    assert.equal(out.decompressedBytes, plainPayload.byteLength);
+    assert.deepEqual(Array.from(out.bytes), Array.from(plainPayload));
+    assert.deepEqual(calls, [coreUrl], 'plain 成功时不探测 .wasm.br');
+  }
+  {
+    const brBytes = new Uint8Array(brotliCompressSync(Buffer.from(plainPayload)));
+    let decompressedInput = null;
+    const { env, calls } = makeFetchEnv((url) => (url === `${coreUrl}.br` ? brBytes : new Error(`404 ${url}`)));
+    const out = await fetchAdapterCoreWasmBytes(env, coreUrl, {
+      decompressBrotli: (bytes) => {
+        decompressedInput = new Uint8Array(bytes);
+        return new Uint8Array(brotliDecompressSync(Buffer.from(bytes)));
+      },
+    });
+    assert.equal(out.source, 'br');
+    assert.equal(out.url, `${coreUrl}.br`);
+    assert.equal(out.compressedBytes, brBytes.byteLength);
+    assert.equal(out.decompressedBytes, plainPayload.byteLength);
+    assert.deepEqual(Array.from(out.bytes), Array.from(plainPayload));
+    assert.deepEqual(Array.from(decompressedInput), Array.from(brBytes));
+    assert.deepEqual(calls, [coreUrl, `${coreUrl}.br`], 'plain 候选先探测，再探测 .wasm.br 孪生');
+  }
+});
+
+test('fetchAdapterCoreWasmBytes：无解压器/双失败/解压失败均 fail-closed 且不伪造成功', async () => {
+  const coreUrl = `https://example.github.io/lowpoly-game/audit/__engine/${CORE_WASM_REL_PATH}`;
+  // 无 brotli 解压器：plain 失败后不再抓 .br，直接 fail-closed。
+  {
+    const { env, calls } = makeFetchEnv((url) => new Error(`404 ${url}`));
+    await assert.rejects(
+      () => fetchAdapterCoreWasmBytes(env, coreUrl, {}),
+      (err) => err && err.name === 'AirAdapterError'
+        && err.code === 'ADAPTER_CORE_WASM_FETCH_FAILED'
+        && /\.wasm\.br/.test(err.message),
+    );
+    assert.deepEqual(calls, [coreUrl]);
+  }
+  // 无 fetch 能力：同样 typed 失败。
+  await assert.rejects(
+    () => fetchAdapterCoreWasmBytes({}, coreUrl, {}),
+    (err) => err && err.code === 'ADAPTER_CORE_WASM_FETCH_FAILED',
+  );
+  // plain 与 .br 均 404。
+  {
+    const { env, calls } = makeFetchEnv((url) => new Error(`404 ${url}`));
+    await assert.rejects(
+      () => fetchAdapterCoreWasmBytes(env, coreUrl, { decompressBrotli: () => new Uint8Array([0]) }),
+      (err) => err && err.code === 'ADAPTER_CORE_WASM_FETCH_FAILED' && /plain 与 \.wasm\.br 均失败/.test(err.message),
+    );
+    assert.deepEqual(calls, [coreUrl, `${coreUrl}.br`]);
+  }
+  // .br 抓取成功但解压函数抛错 / 返回非法载荷。
+  {
+    const brBytes = new Uint8Array([1, 2, 3, 4]);
+    const { env } = makeFetchEnv((url) => (url === `${coreUrl}.br` ? brBytes : new Error('404')));
+    await assert.rejects(
+      () => fetchAdapterCoreWasmBytes(env, coreUrl, { decompressBrotli: () => { throw new Error('brotli boom'); } }),
+      (err) => err && err.code === 'ADAPTER_CORE_WASM_BR_DECOMPRESS_FAILED' && /解压失败/.test(err.message),
+    );
+    await assert.rejects(
+      () => fetchAdapterCoreWasmBytes(env, coreUrl, { decompressBrotli: () => 'not-bytes' }),
+      (err) => err && err.code === 'ADAPTER_CORE_WASM_BR_DECOMPRESS_FAILED',
+    );
+  }
+});
+
+test('loadAdapterCoreWasm：真实统一核心经 core-loader 校验并带 layout/font/render 能力', async () => {
+  const buf = readFileSync(path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist', 'audit_core.wasm'));
+  const coreBytes = new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+  const handle = await loadAdapterCoreWasm(coreBytes);
+  assert.equal(handle.capabilities, 0x7e);
+  assert.equal(typeof handle.exports.air_layout_abi_version, 'function');
+  assert.equal(typeof handle.exports.fs_advance_of, 'function');
+  assert.equal(typeof handle.exports.air_render_abi_version, 'function');
+  assert.equal(handle.memory, handle.exports.memory);
+  // Handle shape is consumable by the RENDER-capability resolver (unified-core kernel mode).
+  const kernel = resolveRenderPlanKernel({ unifiedCore: handle });
+  assert.ok(kernel);
+  assert.equal(kernel.mode, 'unified-core');
+  kernel.dispose();
+  // 非 wasm 字节 fail-closed 为 typed adapter 错误。
+  await assert.rejects(
+    () => loadAdapterCoreWasm(new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8])),
+    (err) => err && err.name === 'AirAdapterError' && err.code === 'ADAPTER_CORE_WASM_LOAD_FAILED',
+  );
+  await assert.rejects(
+    () => loadAdapterCoreWasm(new Uint8Array(0)),
+    (err) => err && err.code === 'ADAPTER_CORE_WASM_LOAD_FAILED',
+  );
+});
+
+test('unified 核心 boot 契约：adapter 的 unifiedCore handle + FontAsset + render resolver 直接渲染一帧', async () => {
+  const buf = readFileSync(path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist', 'audit_core.wasm'));
+  const coreHandle = await loadAdapterCoreWasm(new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength));
+  const ttf = buildTestTtf();
+  const baked = bakeFontAssetSync({
+    fontBytes: ttf,
+    codePoints: [65, 86, 0x4e00],
+    kernScope: 'none',
+  });
+  const gl = createMockGL2({});
+  const { env } = createFakeEnv({ gl });
+  const fetchCalls = [];
+  const boot = createAirGameBoot({
+    env,
+    baseUrl: 'https://games.test/m197/index.html',
+    fetchBytes: (url) => {
+      fetchCalls.push(String(url));
+      return Promise.reject(new Error(`unexpected fetch ${url}`));
+    },
+    options: {
+      html: '<html><body><div id="box" style="width:120px;height:40px;font-family:TestSans;font-size:20px;background:#ff0000">A</div></body></html>',
+      fontAsset: baked.bytes,
+      fontAssetFamily: 'TestSans',
+      unifiedCore: coreHandle,
+      renderPlanKernelResolver: resolveRenderPlanKernel,
+    },
+  });
+  try {
+    await boot.init();
+    assert.ok(boot.core, 'prebuilt unifiedCore handle accepted by boot');
+    assert.equal(boot.core.capabilities, 0x7e);
+    assert.deepEqual(fetchCalls, [], '统一核心 boot 不再抓取独立 layout/shaper wasm');
+    const handle = boot.runtimeHandle;
+    assert.ok(handle, 'real assembly handle exposed');
+    assert.ok(handle.runtime.renderPlanKernel, 'RENDER capability resolved via renderPlanKernelResolver');
+    assert.equal(handle.runtime.renderPlanKernel.mode, 'unified-core');
+    const frame = boot.render(16);
+    assert.equal(frame.rendered, true, 'core-backed boot renders a frame');
+    assert.ok(gl.state.draws.length >= 1);
+    const box = handle.runtime.getLayoutBox(boot.doc.getElementById('box'));
+    assert.ok(box && box.w === 120 && box.h === 40, `box laid out via core layout, got ${box && box.w}x${box && box.h}`);
+  } finally {
+    if (boot) boot.dispose();
+  }
 });
