@@ -81,6 +81,12 @@ function isElement(node) {
 
 export const TREE_FLAG_UA_DEFAULTS = 1 << 0;
 export const TREE_FLAG_SCHEMA_REV1 = 1 << 1;
+// M236: header flag bit2 appends four f64 safe-area insets (top, right,
+// bottom, left) after the flags word so the Rust cascade can resolve
+// env(safe-area-inset-*). Clear keeps the pre-M236 AST1 byte layout and
+// defaults every inset to 0 (desktop default). Mirrors
+// `TREE_FLAG_SAFE_AREA_INSETS` in crates/audit-style-kernel/src/tree.rs.
+export const TREE_FLAG_SAFE_AREA_INSETS = 1 << 2;
 
 function collectPseudoNodes(entries) {
   const out = [];
@@ -124,9 +130,12 @@ export function treeNodeCount(root) {
  * origin element index, normalized pseudo name string) appended after all
  * normal nodes.
  * @param {object} root
- * @param {{viewport?:{width:number,height:number}, defaultFontSize?:number, uaDefaults?:boolean, schemaRev?:0|1}} options
+ * @param {{viewport?:{width:number,height:number}, defaultFontSize?:number, uaDefaults?:boolean, schemaRev?:0|1, safeAreaInsets?:{top?:number,right?:number,bottom?:number,left?:number}|number[]}} options
  *   `schemaRev: 1` sets `TREE_FLAG_SCHEMA_REV1` so the style kernel emits
  *   StyleRecord v2 rev1 words 120-125; default (0 / omitted) keeps rev0.
+ *   `safeAreaInsets` (M236) sets `TREE_FLAG_SAFE_AREA_INSETS` and writes four
+ *   f64 insets (top, right, bottom, left) after the header flags; omitted
+ *   keeps the pre-M236 layout with zero insets.
  * @returns {Uint8Array}
  */
 export function encodeTree(root, options) {
@@ -136,8 +145,21 @@ export function encodeTree(root, options) {
   if (schemaRev !== 0 && schemaRev !== 1) {
     throw new RangeError(`encodeTree: schemaRev must be 0 or 1, got ${String(options.schemaRev)}`);
   }
+  let safeArea = null;
+  if (options.safeAreaInsets !== undefined && options.safeAreaInsets !== null) {
+    const raw = options.safeAreaInsets;
+    const read = (key, index) => {
+      const v = Array.isArray(raw) ? raw[index] : raw[key];
+      if (v === undefined) return 0;
+      const n = Number(v);
+      if (!Number.isFinite(n)) throw new RangeError(`encodeTree: safeAreaInsets.${key} must be finite`);
+      return n > 0 ? n : 0;
+    };
+    safeArea = [read('top', 0), read('right', 1), read('bottom', 2), read('left', 3)];
+  }
   const flags = (options.uaDefaults === false ? 0 : TREE_FLAG_UA_DEFAULTS)
-    | (schemaRev === 1 ? TREE_FLAG_SCHEMA_REV1 : 0);
+    | (schemaRev === 1 ? TREE_FLAG_SCHEMA_REV1 : 0)
+    | (safeArea !== null ? TREE_FLAG_SAFE_AREA_INSETS : 0);
   const entries = collectNodes(root);
   const pseudos = collectPseudoNodes(entries);
   const w = new Writer();
@@ -148,6 +170,9 @@ export function encodeTree(root, options) {
   w.f64(vp.height || 0);
   w.f64(defaultFontSize);
   w.u32(flags);
+  if (safeArea !== null) {
+    for (const v of safeArea) w.f64(v);
+  }
   for (const { node, parentIndex } of entries) {
     w.i32(parentIndex);
     let kind = 0;

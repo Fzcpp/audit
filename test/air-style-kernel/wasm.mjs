@@ -188,8 +188,13 @@ export function decodeUst1SideTables(bytes) {
   }
   const tables = decoded.tables;
   const strings = decoded.strings;
-  if (tables.gridTracks.length !== 0) throw new Error(`unexpected gridTracks rows ${tables.gridTracks.length}`);
-  const ids = { resources: new Set(), fontFamilies: new Set(), keyframes: new Set(), properties: new Set() };
+  const ids = {
+    resources: new Set(),
+    fontFamilies: new Set(),
+    keyframes: new Set(),
+    properties: new Set(),
+    gridLineNames: new Set(),
+  };
   // One deduplicated UST1 pool: a StringId may be claimed by several categories.
   const referenced = new Set();
   const claim = (category, id) => {
@@ -209,6 +214,23 @@ export function decodeUst1SideTables(bytes) {
       claim('properties', entry.propertyId);
     }
   }
+  const claimTrackNames = (node) => {
+    for (const id of node.nameIds) claim('gridLineNames', id);
+    if (node.min !== null && node.min !== undefined) claimTrackNames(node.min);
+    if (node.max !== null && node.max !== undefined) claimTrackNames(node.max);
+    if (node.fitValue !== null && node.fitValue !== undefined) claimTrackNames(node.fitValue);
+    for (const child of node.tracks) claimTrackNames(child);
+  };
+  for (const row of tables.gridTracks) {
+    for (const lineKey of ['columnStart', 'columnEnd', 'rowStart', 'rowEnd']) {
+      const line = row[lineKey];
+      if (line) claim('gridLineNames', line.name);
+    }
+    for (const list of [row.tracks, row.columnTracks, row.rowTracks, row.autoColumns, row.autoRows]) {
+      if (!Array.isArray(list)) continue;
+      for (const node of list) claimTrackNames(node);
+    }
+  }
   for (let id = 1; id <= strings.length; id += 1) {
     if (!referenced.has(id)) throw new Error(`string id ${id} is not referenced by any category`);
   }
@@ -224,6 +246,7 @@ export function decodeUst1SideTables(bytes) {
     fontFamilies: build('fontFamilies'),
     keyframes: build('keyframes'),
     properties: build('properties'),
+    gridLineNames: build('gridLineNames'),
   };
   const remap = (category, id) => (id === 0 ? 0 : pools[category].map.get(id));
 
@@ -315,7 +338,39 @@ export function decodeUst1SideTables(bytes) {
       attachment: layer.attachment,
     })),
   }));
-  out.gridTracks = [];
+  const remapTrack = (node) => {
+    const mapped = { ...node };
+    mapped.min = node.min === null || node.min === undefined ? null : remapTrack(node.min);
+    mapped.max = node.max === null || node.max === undefined ? null : remapTrack(node.max);
+    mapped.fitValue = node.fitValue === null || node.fitValue === undefined ? null : remapTrack(node.fitValue);
+    mapped.tracks = node.tracks.map(remapTrack);
+    mapped.nameIds = node.nameIds.map((id) => remap('gridLineNames', id));
+    return mapped;
+  };
+  const remapLine = (line) => ({ ...line, name: remap('gridLineNames', line.name) });
+  out.gridTracks = tables.gridTracks.map((row) => {
+    const raw = {
+      axis: row.axis,
+      tracks: row.tracks.map(remapTrack),
+      columnTracks: (row.columnTracks ?? []).map(remapTrack),
+      rowTracks: (row.rowTracks ?? []).map(remapTrack),
+    };
+    if (row.autoFlow !== undefined && row.autoFlow !== 0) raw.autoFlow = row.autoFlow;
+    for (const lineKey of ['columnStart', 'columnEnd', 'rowStart', 'rowEnd']) {
+      const line = row[lineKey];
+      if (line && (line.kind !== 0 || line.value !== 0 || line.name !== 0)) {
+        raw[lineKey] = remapLine(line);
+      }
+    }
+    if (row.flags !== undefined && row.flags !== 0) raw.flags = row.flags;
+    if (Array.isArray(row.autoColumns) && row.autoColumns.length !== 0) {
+      raw.autoColumns = row.autoColumns.map(remapTrack);
+    }
+    if (Array.isArray(row.autoRows) && row.autoRows.length !== 0) {
+      raw.autoRows = row.autoRows.map(remapTrack);
+    }
+    return raw;
+  });
   out.animations = tables.animations.map((row) => ({
     entries: row.entries.map((entry) => ({
       entryKind: entry.entryKind,
@@ -382,6 +437,10 @@ export function decodeUst1SideTables(bytes) {
   out.fontFamilies = pools.fontFamilies.pool;
   out.keyframes = pools.keyframes.pool;
   out.properties = pools.properties.pool;
+  // Grid line names are a fifth UST1 category (M236). The key is only
+  // exposed when the pool is non-empty so streams without named grid lines
+  // keep the legacy four-pool decoded shape.
+  if (pools.gridLineNames.pool.length > 0) out.gridLineNames = pools.gridLineNames.pool;
   return out;
 }
 
@@ -538,10 +597,49 @@ export function decodeSst1(bytes) {
     backgroundLayers.push({ layers });
   }
   tables.backgroundLayers = backgroundLayers;
-  // gridTracks, animations: animations table carries entries in this slice
-  const gridCount = r.u32();
-  if (gridCount !== 0) throw new Error(`unexpected gridTracks rows ${gridCount}`);
-  tables.gridTracks = [];
+  // gridTracks
+  const readTrackNode = () => {
+    const kind = r.u32();
+    const unit = r.u32();
+    const value = r.f64();
+    const pxTerm = r.u8() === 1 ? r.f64() : 0;
+    const countKind = r.u32();
+    const count = r.u32();
+    const min = r.u8() === 1 ? readTrackNode() : null;
+    const max = r.u8() === 1 ? readTrackNode() : null;
+    const fitValue = r.u8() === 1 ? readTrackNode() : null;
+    const tracks = [];
+    for (let i = 0, n = r.u32(); i < n; i += 1) tracks.push(readTrackNode());
+    const nameIds = [];
+    for (let i = 0, n = r.u32(); i < n; i += 1) nameIds.push(r.u32());
+    return { kind, unit, value, pxTerm, countKind, count, min, max, fitValue, tracks, nameIds };
+  };
+  const readTrackList = () => {
+    const out = [];
+    for (let i = 0, n = r.u32(); i < n; i += 1) out.push(readTrackNode());
+    return out;
+  };
+  const readGridLine = () => ({ kind: r.u32(), value: r.u32(), name: r.u32() });
+  const gridTracks = [];
+  for (let i = 0, n = r.u32(); i < n; i += 1) {
+    const axis = r.u32();
+    const tracks = readTrackList();
+    const columnTracks = readTrackList();
+    const rowTracks = readTrackList();
+    const autoFlow = r.u32();
+    const columnStart = readGridLine();
+    const columnEnd = readGridLine();
+    const rowStart = readGridLine();
+    const rowEnd = readGridLine();
+    const flags = r.u32();
+    const autoColumns = readTrackList();
+    const autoRows = readTrackList();
+    gridTracks.push({
+      axis, tracks, columnTracks, rowTracks, autoFlow,
+      columnStart, columnEnd, rowStart, rowEnd, flags, autoColumns, autoRows,
+    });
+  }
+  tables.gridTracks = gridTracks;
   const animations = [];
   for (let i = 0, n = r.u32(); i < n; i += 1) {
     const entries = [];
@@ -628,13 +726,18 @@ export function decodeSst1(bytes) {
   tables.images = images;
   // SST1 v2 string intern pools: resources, fontFamilies, keyframes, properties.
   const poolCount = r.u32();
-  if (poolCount !== SST1_STRING_POOLS.length) {
+  if (poolCount !== SST1_STRING_POOLS.length && poolCount !== SST1_STRING_POOLS.length + 1) {
     throw new Error(`bad SST1 string pool count ${poolCount}`);
   }
   for (const pool of SST1_STRING_POOLS) {
     const list = [];
     for (let i = 0, n = r.u32(); i < n; i += 1) list.push(r.string());
     tables[pool] = list;
+  }
+  if (poolCount === SST1_STRING_POOLS.length + 1) {
+    const list = [];
+    for (let i = 0, n = r.u32(); i < n; i += 1) list.push(r.string());
+    tables.gridLineNames = list;
   }
   if (r.offset !== bytes.length) {
     throw new Error(`SST1 trailing bytes: ${bytes.length - r.offset}`);

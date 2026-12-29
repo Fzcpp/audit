@@ -18,18 +18,17 @@ import { doc, el, textNode } from '../air-style/helpers.mjs';
 export const VIEWPORT = Object.freeze({ width: 1000, height: 800 });
 
 /**
- * Elements whose matched declarations hit out-of-slice `env()`; the JS
- * resolver resolves these values, so the kernel must fail closed with
- * `NODE_ERR_UNSUPPORTED` (2) + zeroed rows. The parity test checks the Rust
- * error/zeroed record for these nodes and excludes them from JS
- * record/side-table comparison.
+ * Elements whose matched declarations hit fail-closed kernel behavior.
+ *
+ * M236 implemented `env()` (known safe-area names + unknown-name fallbacks,
+ * calc()/var() expansions), so the former `env-calc` / `env-fallback` /
+ * `env-filter` / `env-var` corpus nodes now resolve identically to JS with
+ * error 0 and take part in the full record/side-table parity comparison.
+ * Only unresolvable `env()` (unknown name without a fallback) fails closed
+ * with `NODE_ERR_UNSUPPORTED` (2); that case lives in `negative.test.mjs`
+ * and the dedicated `grid-env.test.mjs` fixtures.
  */
-export const CORPUS_FAIL_CLOSED = Object.freeze([
-  'env-calc',
-  'env-fallback',
-  'env-filter',
-  'env-var',
-]);
+export const CORPUS_FAIL_CLOSED = Object.freeze([]);
 
 export const CORPUS_RULES = [
   {

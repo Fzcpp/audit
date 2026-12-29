@@ -129,9 +129,9 @@ export const PSEUDO_RULES = [
   },
   {
     selector: '.env-origin::before',
-    declarations: { 'padding-left': 'env(unknown-var, 12px)' },
+    declarations: { 'padding-left': 'env(no-such-var)' },
   },
-  { selector: '.env-parent', declarations: { color: 'env(unknown-var, red)' } },
+  { selector: '.env-parent', declarations: { color: 'env(no-such-var)' } },
   { selector: '.env-parent::before', declarations: { display: 'inline' } },
   { selector: '.widget::before', declarations: { opacity: '0.75' } },
 ];

@@ -14,9 +14,14 @@ Standalone Rust prototype for the ADR-030 / M8-survey style kernel slice:
   longhand expansion for `margin/padding/inset/border-width/border-radius/
   border/border-<side>/overflow/flex/gap/text-stroke/background/animation/
   transition`, CSS-wide keywords, inherited property propagation.
-  `grid-template-columns/rows` and
-  `grid-auto-columns/rows` with non-`none` values are out of slice and report
-  the typed row error `2`.
+  CSS grid tracks: `grid-template-columns/rows` and `grid-auto-columns/rows`
+  (non-`none` track lists), `grid-auto-flow`, grid-line placements
+  (`grid-column-start/end`, `grid-row-start/end`, `grid-column/row/area`
+  shorthands) and `grid-template` shorthand are ported from the JS resolver
+  (M236) and emitted as `gridTracks` side rows. Known safe-area `env()`
+  expressions resolve from the AST1 header safe-area insets, unknown env
+  names resolve through their fallback; unresolvable env (unknown name
+  without a fallback) reports the typed row error `2`.
 - **pseudo-element rules (M200)**: selector lists split into element complexes
   and pseudo-element complexes (`::before`, `::after`, legacy `:before`,
   `::first-line`, `::first-letter`, `::marker`, `::placeholder`, `::selection`,
@@ -44,7 +49,12 @@ Standalone Rust prototype for the ADR-030 / M8-survey style kernel slice:
   layers, size/position incl. 3/4-value edge+offset positions/repeat/clip/
   origin/attachment), `animations` (animation + transition entries with
   keyframes/property string ids), `textExtras`, `tableStyles`, `images`.
-  `gridTracks` stays empty in this slice.
+  `gridTracks` (M236): `axis` 1 columns / 2 rows / 3 both, `tracks` +
+  `columnTracks`/`rowTracks`, and the UST1 extension fields `autoFlow`
+  (row|column|dense bits), four placement `GridLine` records, `flags`
+  (explicit) and `autoColumns`/`autoRows` track lists. Named grid lines intern
+  into the fifth UST1 string-pool category `gridLineNames` (appended after
+  `properties`, matching the JS UST1 translator).
 - **StyleRecord v2 schema rev 1 (opt-in, M141)**: when the AST1 header flag
   bit1 (`TREE_FLAG_SCHEMA_REV1 = 1 << 1`) is set, emitted records carry
   word 0 = 1 and the rev1 extension words from M112 (contract mirrored by
@@ -139,21 +149,27 @@ Per-node error codes returned by `air_style_errors_ptr` (also `NodeError`):
   shorthand box keyword `text` that lands on the origin list — and linear
   percentage lengths in rows whose rev-0 unit table rejects `linear`, such as
   table `border-spacing`)
-- `2` unsupported feature (the JS resolver supports these families, so the
-  kernel reports the typed row error instead of silently diverging):
-  - `env()` in any non-custom declaration value — inside `calc()`, unknown-name
-    `env(name, fallback)` forms, shorthands, unit-slot properties
-    (`left/top/right/bottom/width/height/min-*/max-*`), side-table properties
-    (`filter`, `backdrop-filter`, `box-shadow`, `text-shadow`, `transform`,
-    `clip-path`, `object-position`, `background*`, `border*`, spacing/flex),
-    and values produced by `var()` substitution from custom properties. An
-    unreferenced custom property holding `env()` stays error `0`, matching the
-    JS resolver;
-  - grid track templates/auto tracks with non-`none` values
-    (`grid-template-columns`, `grid-template-rows`, `grid-auto-rows`,
-    `grid-auto-columns`); other `grid-*` longhands (`grid-column`, `grid-row`,
-    `grid-area`, `grid-template-areas`, `grid-auto-flow`) follow the JS
-    resolver with error `0`.
+- `2` unsupported feature (the kernel reports the typed row error instead of
+  silently diverging):
+  - unresolvable `env()` in a non-custom declaration value: an unknown env
+    name without a fallback (`env(no-such-var)`), a nested fallback that is
+    itself unresolvable (`env(a, env(no-such-var))`), a malformed call
+    (unterminated `env(`) or an unusable (negative/non-finite) viewport —
+    including values produced by `var()` substitution from custom properties.
+    Known safe-area names (`safe-area-inset-top/right/bottom/left`, camelCase
+    and underscore spellings accepted) and unknown names with a resolvable
+    fallback resolve exactly like JS (fallback substitution is bounded to 8
+    rounds). An unreferenced custom property holding `env()` stays error `0`,
+    matching the JS resolver. M236: `env()` is resolved in the same contexts
+    as JS — resolve-time unit slots/margins/padding/border/radius,
+    letter-spacing, font-size, line-height, flex-basis, filters, shadows,
+    transforms, row/column-gap (calc form) — using the tree safe-area insets;
+    emit-time side-table evaluations (clip-path, object-position, gradient
+    center/stop, background-position/size, grid track calc) mirror the JS
+    emitter's viewport, which drops safe-area insets (0px). Bare `env()` in
+    places the JS parser rejects (shadows, transform, clip-path,
+    object-position, background shorthand, grid track lists, gap shorthand,
+    colors) is dropped on both sides with error `0`.
 
 Rows with an error keep the previous zeroed record (no partial/silent data).
 If an emit-time error happens after a node already interned side-table rows
@@ -182,7 +198,17 @@ corpus):
   `0`; `background` shorthand values whose longhand side rows the JS emitter
   rejects with a `RangeError` (`background: url(a.png) text`, origin `text`)
   report typed error `1` on both sides;
-- other invalid length/color values dropped by the JS side-table filters.
+- other invalid length/color values dropped by the JS side-table filters;
+- invalid grid track/line/auto-flow values that JS drops (`subgrid`,
+  `grid-template-columns: bogus`, `grid-auto-flow: bogus`,
+  `grid-column-start: 0`, auto-only `repeat(...)`/`[name]` in
+  `grid-auto-*`, malformed `repeat()`/`minmax()`/`fit-content()` bodies):
+  template tracks fall back to `[]`, auto tracks to `[auto]`, lines to `auto`,
+  auto-flow to `row`, and an invalid declaration is filtered out — error `0`
+  on both sides. `env()` inside a grid track list is not a JS grid math
+  function, so bare/fallback `env()` track lists fall back to `[]`; a
+  `calc()` track with `env()` resolves at emit time with the emitter's
+  zero-inset viewport, matching JS.
 
 ### Known numeric jitter (documented)
 
@@ -247,7 +273,14 @@ Exports (`air_style_*` namespace):
 
 The ABI version stays `1`: rev1 emission is opt-in through the AST1 tree
 flag and the default rev0 record output plus the 18-export surface are
-unchanged, so no ABI bump is needed for this slice. M182 switched the
+unchanged, so no ABI bump is needed for this slice. M236 (gridTracks +
+env()) adds no export either: gridTracks rows ride the existing side-table
+stream and `W_GRID_TRACKS_REF`, env() reads the existing tree input plus the
+opt-in header flag bit2, so the unconditional export surface stays exactly
+15 `air_style_*` functions / 18 wasm exports (survey M237 constraint) and
+core v2 pins / wx allowed-export lists are untouched. The unified
+`audit-core` dist still embeds the pre-M236 style kernel and needs its next
+rebuild to pick up gridTracks rows and env() resolution (out of scope here). M182 switched the
 `air_style_side_bytes_ptr/len` payload from the prototype SST1 v2 dump to the
 non-canonical UST1 v1 stream while keeping the 15-function ABI and 18-export
 surface identical. The JS bridge magic-dispatches both formats, so a stale
@@ -306,7 +339,12 @@ module keeps exactly 18 exports (`memory`, 15 `air_style_*`, `__data_end`,
 
 Header `AST1`, version 1, node_count, viewport w/h f64, defaultFontSize f64,
 flags (bit0 UA defaults, bit1 `TREE_FLAG_SCHEMA_REV1` opts into StyleRecord
-v2 schema rev 1 emission; bit1 clear keeps rev0), then per node: parent i32
+v2 schema rev 1 emission; bit1 clear keeps rev0; bit2
+`TREE_FLAG_SAFE_AREA_INSETS` appends four f64 safe-area insets
+`top, right, bottom, left` after the flags word, feeding
+`env(safe-area-inset-*)`; bit2 clear keeps the pre-M236 byte layout and
+defaults all insets to 0 — backward compatible with the existing version 1
+header), then per node: parent i32
 (-1 root), kind u8
 (0 element / 1 text / 2 document / 3 comment / 4 pseudo element), flags u32 (bit0 disabled,
 bit1 checked, bit2 non-empty text), pseudo_state_bits u32 (hover=1, active=2,
@@ -334,25 +372,35 @@ test-harness `ust1_*` wasm ABI is not re-exported): `UST1` magic, version 1,
 schemaRev 1, styleSchemaRev 1, flags bit0 clear (rows stay in insertion order
 so 1-based row ids align with the StyleRecord v2 side-table ref words), bit1
 set when the string pool is non-empty, 12 canonical table entries (canonical
-extension masks `gridTracks` 0x1f / `textExtras` 0x01) and the FNV-1a checksum.
-Row numbers are rounded f64 -> f32 (finite only, `-0.0` normalized to `+0.0`).
-The four 1-based string intern pools (`resources`, `fontFamilies`,
-`keyframes`, `properties`) are merged into one deduplicated UTF-8 string pool
-in that fixed category order (first occurrence keeps its id) and every row
-string reference is remapped to the merged pool. `KernelSession::resolve`
+extension masks `gridTracks` 0x07 base + 0x08 autoColumns / 0x10 autoRows
+payload bits -> 0x07 / 0x0f / 0x1f, `textExtras` 0x01) and the FNV-1a
+checksum. Row numbers are rounded f64 -> f32 (finite only, `-0.0` normalized
+to `+0.0`). The five 1-based string intern pools (`resources`,
+`fontFamilies`, `keyframes`, `properties`, `gridLineNames` — M236) are merged
+into one deduplicated UTF-8 string pool in that fixed category order (first
+occurrence keeps its id) and every row string reference is remapped to the
+merged pool (gridTracks track `nameIds[]` across tracks/columnTracks/
+rowTracks/autoColumns/autoRows and the four placement `GridLine.name`
+fields). `KernelSession::resolve`
 returns status `30` (`STATUS_SIDE_ENCODE_FAILED`, atomic: previous output and
 bytes stay) if conversion or UST1 validation fails (non-finite/overflowing
 row values, unknown refs, invalid rows).
 
 Legacy `SST1` version 2 (`src/side_tables.rs`) stays as the migration
 serializer/decoder: `SST1`, version 2, 12 tables in `SIDE_TABLE_KIND` order
-followed by the 4 string intern pools; each row encodes the raw JS emitter row
-fields in binary order (f64 for numbers). Its trailer after `images` carries
-`u32` pool count 4 and, in fixed order `resources`, `fontFamilies`,
-`keyframes`, `properties`, `u32` entry count + per entry `u32` UTF-16
-code-unit length + LE `u16` units (same string encoding as AST1).
+followed by the string intern pools; each row encodes the raw JS emitter row
+fields in binary order (f64 for numbers). `gridTracks` rows (M236) encode
+`axis`, `tracks`/`columnTracks`/`rowTracks` track-node trees (kind, unit,
+value, optional pxTerm, countKind, count, optional min/max/fitValue, child
+tracks, nameIds), `autoFlow`, four `GridLine` records, `flags`,
+`autoColumns` and `autoRows`. Its trailer after `images` carries `u32` pool
+count 4 and, in fixed order `resources`, `fontFamilies`, `keyframes`,
+`properties`, `u32` entry count + per entry `u32` UTF-16 code-unit length + LE
+`u16` units (same string encoding as AST1); when named grid lines exist an
+optional fifth `gridLineNames` pool is appended and the pool count is 5 (old
+4-pool dumps keep their exact byte layout and stay decodable).
 `decode_side_tables` fails closed on any other version, bad magic, wrong
-table/pool counts, non-zero `gridTracks`, invalid boolean flags, non-UTF16
+table/pool counts (accepts only 4 or 5), invalid boolean flags, non-UTF16
 bounds, truncation and trailing bytes.
 
 `src/air-kernel-bridge/style-kernel-bridge.mjs` `decodeSideTables` magic-
@@ -397,20 +445,22 @@ node --test test/air-style-kernel/*.test.mjs
 
 ## Verification status
 
-- `cargo test --offline --locked`: 57 unit + 7 `arena_input_zero_copy`
-  integration + 9 `core_embed` integration = 73 passed / 0 failed (APR1 decode, values
+- `cargo test --offline --locked`: 62 unit + 7 `arena_input_zero_copy`
+  integration + 9 `core_embed` integration = 78 passed / 0 failed (APR1 decode, values
   incl. `grad` angles / prefixed gradients / `background` shorthand expansion
   and affine percentage-calc decomposition, selector incl. per-node
   `:has`/complex state pseudos and pseudo-element buckets/cascade (M200),
-  cascade incl. fail-closed unsupported value families, `env()` in non-custom
-  declarations and `KIND_PSEUDO` rows, emit, side-table
+  cascade incl. M236 env() safe-area/fallback resolution + fail-closed
+  unresolvable env() and grid style, `KIND_PSEUDO` rows, emit, side-table
   interning/serialization/snapshot rollback; SST1 v2 roundtrip across all 12
-  tables + four string pools incl. non-BMP UTF-16 strings, deterministic bytes,
-  a 10-row `tableStyles` roundtrip regression pinning the 46-byte per-row
-  minimum (the decoder previously overstated it as 50 and rejected >= 7
-  rows), rollback of all four pools after mid-emit error, and fail-closed decode
-  rejects for legacy v1/unknown version, bad magic/table count/pool count,
-  non-zero `gridTracks`, invalid boolean flag, truncation and trailing bytes;
+  tables + string pools (four legacy pools, optional fifth `gridLineNames`
+  pool) incl. non-BMP UTF-16 strings and a M236 gridTracks row (nested track
+  nodes, extension fields, line names), deterministic bytes, a 10-row
+  `tableStyles` roundtrip regression pinning the 46-byte per-row minimum (the
+  decoder previously overstated it as 50 and rejected >= 7 rows), rollback of
+  all pools after mid-emit error, and fail-closed decode rejects for legacy
+  v1/unknown version, bad magic/table count/pool count (4 or 5 only), invalid
+  boolean flag, truncation and trailing bytes;
   `abi::tests` (M212) covers the borrowed slice aliasing the Style slot
   without copying, `len == 0` at any pointer, typed `StyleInputError`/
   `ArenaError` mapping (Bounds/Misaligned/InvalidAlignment) and raw-u32
@@ -429,7 +479,7 @@ node --test test/air-style-kernel/*.test.mjs
   fail-closed atomic rejection, multi-session and cross-thread
   isolation, session-owned `KernelSession` API, raw-ABI handle/input edges, and
   a source guard against mutable static globals).
-- `node --test test/air-style-kernel/*.test.mjs`: 47 passed / 0 failed:
+- `node --test test/air-style-kernel/*.test.mjs`: 53 passed / 0 failed:
   - M212 `arena-zero-copy-input.test.mjs`: arena-borrowed rules/tree resolve
     byte-identically to `runKernel` and stay independent of later slot writes;
     out-of-slot pointers (heap records/errors, null, below slot base, beyond
@@ -467,12 +517,16 @@ node --test test/air-style-kernel/*.test.mjs
     longhands + invalid values, `.anchor:has(.child:hover)`,
     `.hover-host:hover .hover-guest`, and parity-safe invalid values
     `.bad-unit` / `.table-bad` / `.objfit-bad` / `.objpos-bad` / `.clip-bad`
-    / `.obj-pos3` / `.obj-pos4` / `.bg-sh-bad` / `.bg-sh-two-colors`; the four
-    fail-closed `env()` corpus nodes (`.env-calc`, `.env-fallback`,
-    `.env-filter`, `.env-var`) assert Rust row error `2` + zeroed record while
-    JS resolves the values (spot checks: JS `padding-left: calc(10px +
-    env(safe-area-inset-left))` = 10px, JS `filter: blur(env(...))` emits a
-    filter row);
+    / `.obj-pos3` / `.obj-pos4` / `.bg-sh-bad` / `.bg-sh-two-colors`; M236
+    resolves the former fail-closed `env()` corpus nodes (`.env-calc`,
+    `.env-fallback`, `.env-filter`, `.env-var`) identically to JS with error
+    `0` (desktop default insets -> `padding-left: calc(10px + env(...))` =
+    10px, fallback 12px, `var()`-expanded fallback 12px, `filter:
+    blur(env(...))` filter row blur 0px) and they take part in the full
+    record/side-table comparison; the main parity corpus keeps `gridTracks`
+    empty so the out-of-scope JS bridge decoder (which still rejects
+    gridTracks rows) can decode the live stream — grid/env coverage lives in
+    `grid-env.test.mjs`;
   - M141 rev1 parity (`rev1.test.mjs` + the rev1 case in `parity.test.mjs`,
     corpus adds display/text-overflow/vertical-align/transform rev1 nodes):
     default rev0 tree output stays byte-identical to JS rev0; the opt-in
@@ -507,17 +561,20 @@ node --test test/air-style-kernel/*.test.mjs
     `contract.rs` word/unit/enum/ref cross-check plus slice-2 enum cross-check
     (gradient kind/shape/size, axis kind, animation
     easing/steps/iteration/direction/fill/play state), Rust ↔ JS SST1
-    version/pool-count constant cross-check, and M141 rev1 constant
+    version/pool-count constant cross-check, M141 rev1 constant
     cross-check (words 120..127, SIDE_DISPLAY 1..21, textOverflow,
-    verticalAlign units, transform pct mask, AST1 rev1 flag bit, ABI stays 1);
-  - fail-closed negatives: unsupported nodes report error 2 with zeroed rows
-    while supported siblings still resolve; remaining out-of-slice grid
-    template/auto track families report error 2; `env()` in non-custom
-    declarations (pad/margin/gap/border/radius/letter-spacing/flex/font/
-    line-height/filter/backdrop-filter/shadow/transform/clip-path/object-
-    position/unit slots, including `calc()` and `var()`-resolved values)
-    reports error 2 + zeroed rows; an unreferenced custom property holding
-    `env()` and parity-safe invalid values stay error 0; mixed-unit/piecewise
+    verticalAlign units, transform pct mask, AST1 rev1 flag bit, ABI stays 1),
+    and M236 grid constant cross-check (SIDE_V2_GRID_AXIS/TRACK_KIND/
+    REPEAT_KIND/AUTO_FLOW/FLAG/LINE_KIND vs `contract.rs`, AST1
+    `TREE_FLAG_SAFE_AREA_INSETS` bit2, 15 `air_style_*` / 18 wasm exports
+    unchanged);
+  - fail-closed negatives: unresolvable `env()` without a fallback
+    (`env(no-such-var)` across pad/width/filter/shadow/`var()`-resolved/
+    `calc()`/nested forms) reports error 2 + zeroed rows while supported
+    siblings still resolve; M236 grid track families resolve with error 0
+    (invalid grid values fall back like JS with error 0); an unreferenced
+    custom property holding `env()` and parity-safe invalid values stay
+    error 0; mixed-unit/piecewise
     `min()`/`max()`/`clamp()` percentage calc (`background-size:
     clamp(100px, 50%, 300px)`, `calc(1px + clamp(10%, 5px, 20%))`,
     `calc(clamp(10%, 5px, 20%) - 1px)`) reports error 1 + zeroed rows in
@@ -563,8 +620,53 @@ node --test test/air-style-kernel/*.test.mjs
     pseudo names rejected at tree decode (`treeStatus` 108 =
     `100 + TREE_ERR_BAD_PSEUDO`), and pseudo-free trees keeping the
     pre-existing AST1 byte layout.
-- wasm artifact: `dist/audit_style_kernel.wasm` (M224 rebuild against the
-  renumbered audit-ust1 gridTracks mask: 622,398 B, sha256
+- M236 gridTracks + env() (`grid-env.test.mjs` + Rust tests + updated
+  parity/negative/pseudo/hygiene fixtures):
+  - grid parity corpus (17 grid nodes: columns/rows/both axes, auto tracks,
+    auto-flow column dense, named/int/span/span-named placements, line-name
+    brackets, repeat integer + auto-fill, fit-content/minmax/min-content/
+    max-content/auto, calc `%`+px linear and px/em lengths, grid-column/row/
+    area/template shorthands, inline-grid, env inside grid calc/bare, invalid
+    subgrid/auto-flow/line values, CSS-initial defaults) matches JS 128-word
+    records and f32-projected side tables; `gridLineNames` pool order
+    `['header','col-a','col-b','col-c','row-a','row-b','main','b','d','a','c']`;
+    UST1 bytes equal JS `encodeUst1` for the same 5-category merged pool;
+    field mask 0x07 (base) / 0x1f (autoColumns+autoRows payload) verified via
+    `decodeUst1` directory and a dedicated field-mask test;
+  - env parity with AST1 safe-area insets `[top 47,right 5,bottom 34,left 2]`
+    (29 nodes: unit slots, calc `%`+env, margins/padding/border/radius,
+    letter-spacing, font-size/line-height/flex-basis, filters incl. bare env
+    and calc env, shadows, transform, row/column-gap calc, var()-expanded env,
+    camelCase env name, nested fallback, clip-path/object-position/gradient
+    center/background-position/background-size emit-time zero-inset
+    evaluation, JS-dropped bare env in color/gap/shadow, unreferenced custom
+    env): records + side tables deep-equal JS; background-size percentage calc
+    with env reports error 1 like the JS emitter RangeError;
+  - AST1 header flag bit2 layout test: four f64 insets at byte offset 40..72,
+    flag bit at offset 36, +32-byte size delta vs legacy header, legacy header
+    defaults to 0px;
+  - unknown env without a fallback (`env(no-such-var)`, `var()`-expanded,
+    `calc(10px + env(no-such-var))`, nested `env(a, env(no-such-var))`,
+    filter/shadow) reports error 2 + zeroed row; unreferenced custom property
+    stays error 0; Rust `values::tests::env_length_resolution_matches_js_semantics`
+    covers camelCase/underscore names, nested fallbacks, 0x0 usable viewport,
+    negative viewport fail-closed and quoted-string skipping;
+    `side_tables`/`ust1` tests round-trip gridTracks rows (nested nodes,
+    extension fields, 0x1f mask) through SST1 (poolCount 5) and UST1;
+  - JS follow-ups left out of scope (src/ is read-only for M236):
+    `src/air-kernel-bridge/style-kernel-bridge.mjs` `decodeUst1SideTables`
+    still rejects non-empty `gridTracks` and reconstructs only 4 string-pool
+    categories (needs gridTracks mapping + 5th `gridLineNames` category);
+    its legacy `decodeSst1SideTables` accepts pool count 4 only (needs
+    optional 5); the production JS AST1 encoder must pass `safeAreaInsets`
+    from viewport-env as `TREE_FLAG_SAFE_AREA_INSETS` + 4 f64 (only
+    `test/air-style-kernel/tree-encode.mjs` supports it today); `audit-core`
+    dist rebuilds (v1/v2) embed the pre-M236 style kernel and need their next
+    rebuild to pick up gridTracks rows and env() resolution.
+- wasm artifact: `dist/audit_style_kernel.wasm` (M236 rebuild with
+  gridTracks emission + env() resolution: 674,783 B, sha256
+  `3e7a69e13b07dd4a8e346c2e25d90458b58723e54d1459020debf335cb8fc2ec`;
+  M224 provenance: 622,398 B, sha256
   `fbf2a51aad8370811ba52ea9ab1a2dbfd01257b0d2bdeac7c8ab50eb2962d26f`;
   M212 provenance: 622,688 B, sha256
   `8a281d034cfddd15c8055a1a658f9e8aa2304b158cabcf1a9f6d157032c1b343`;
@@ -575,7 +677,9 @@ node --test test/air-style-kernel/*.test.mjs
   0 imports, 18 exports (`memory`, 15 `air_style_*`, `__data_end`,
   `__heap_base`, no `ust1_*` exports because `audit-ust1` is linked with
   `default-features = false`); an offline rebuild in two clean temp
-  `CARGO_TARGET_DIR`s is byte-identical (re-verified for M212).
+  `CARGO_TARGET_DIR`s is byte-identical (re-verified for M236: two clean
+  temp target dirs produced the identical 674,783 B artifact / sha256
+  `3e7a69e13b07dd4a8e346c2e25d90458b58723e54d1459020debf335cb8fc2ec`).
   M212 adds the Style-slot window/alignment validation and typed
   `StyleInputError` borrow path (+1,259 B) with the export surface and
   valid-input bytes unchanged; M141 added the rev1 words/validator

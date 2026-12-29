@@ -35,7 +35,7 @@ function rulesToApr1(rules) {
   });
 }
 
-test('M15 unsupported features yield NODE_ERR_UNSUPPORTED (2) per row without poisoning other rows', async () => {
+test('M236 supported features resolve and unresolvable env() reports NODE_ERR_UNSUPPORTED (2) without poisoning other rows', async () => {
   const rules = [
     { selector: '.ok', declarations: { color: '#ff0000', width: '10px' } },
     { selector: '.rot', declarations: { transform: 'rotate(30deg)' } },
@@ -43,6 +43,7 @@ test('M15 unsupported features yield NODE_ERR_UNSUPPORTED (2) per row without po
     { selector: '.gridt', declarations: { display: 'grid', 'grid-template-columns': '1fr 1fr' } },
     { selector: '.gridrows', declarations: { 'grid-auto-rows': '40px' } },
     { selector: '.calc-env', declarations: { width: 'env(safe-area-inset-top)' } },
+    { selector: '.envnofb', declarations: { width: 'env(no-such-var)' } },
   ];
   const root = doc([
     el('div', { className: 'ok' }),
@@ -51,6 +52,7 @@ test('M15 unsupported features yield NODE_ERR_UNSUPPORTED (2) per row without po
     el('div', { className: 'gridt' }),
     el('div', { className: 'gridrows' }),
     el('div', { className: 'calc-env' }),
+    el('div', { className: 'envnofb' }),
   ]);
   const run = await runKernel(
     rulesToApr1(rules),
@@ -70,11 +72,17 @@ test('M15 unsupported features yield NODE_ERR_UNSUPPORTED (2) per row without po
   // rotate / animation are supported in slice 2 and resolve with error 0.
   assert.equal(run.errors[byClass.get('rot')], 0, 'rotate transform resolves');
   assert.equal(run.errors[byClass.get('anim')], 0, 'animation resolves');
-  for (const cls of ['gridt', 'gridrows', 'calc-env']) {
-    const idx = byClass.get(cls);
-    assert.equal(run.errors[idx], 2, `${cls} must report NODE_ERR_UNSUPPORTED`);
-    assert.ok(run.records[idx].every((w) => w === 0), `${cls} record must be zeroed`);
-  }
+  // M236: grid templates and known safe-area env() resolve with error 0.
+  assert.equal(run.errors[byClass.get('gridt')], 0, 'grid template resolves');
+  assert.equal(run.errors[byClass.get('gridrows')], 0, 'grid auto tracks resolve');
+  assert.equal(run.errors[byClass.get('calc-env')], 0, 'known safe-area env resolves');
+  assert.equal(run.records[byClass.get('calc-env')][7], 1, 'env(safe-area-inset-top) width px');
+  assert.equal(run.records[byClass.get('calc-env')][8], 0, 'default 0 insets -> 0px');
+  assert.equal(run.sideTables.gridTracks.length, 1, 'gridTracks row interned for 1fr 1fr');
+  // Unknown env name without a fallback fails closed with the typed row error.
+  const nofbIdx = byClass.get('envnofb');
+  assert.equal(run.errors[nofbIdx], 2, 'unresolvable env() reports NODE_ERR_UNSUPPORTED');
+  assert.ok(run.records[nofbIdx].every((w) => w === 0), 'envnofb record must be zeroed');
 });
 
 test('M15 invalid APR1/tree inputs are rejected atomically (previous rules/tree kept)', async () => {
@@ -102,13 +110,15 @@ test('M15 invalid APR1/tree inputs are rejected atomically (previous rules/tree 
   assert.equal(badRulesRun.nodeCount, 0);
 });
 
-test('M15 slice2: remaining out-of-slice grid template families fail closed (error 2, zeroed rows)', async () => {
+test('M236 grid track families resolve with error 0; invalid grid values follow JS drop/default parity', async () => {
   const cases = [
     ['grid-cols', { display: 'grid', 'grid-template-columns': '1fr 1fr' }],
     ['grid-rows', { display: 'grid', 'grid-template-rows': '1fr 2fr' }],
     ['grid-auto-rows', { 'grid-auto-rows': 'minmax(10px, 1fr)' }],
     ['grid-auto-cols', { 'grid-auto-columns': '50px' }],
     ['grid-rows-fr', { 'grid-template-rows': '1fr' }],
+    ['grid-bad', { display: 'grid', 'grid-template-columns': 'subgrid 1fr', 'grid-auto-flow': 'bogus' }],
+    ['grid-bad-line', { display: 'grid', 'grid-template-columns': '1fr', 'grid-column-start': '0' }],
     ['ok', { color: '#00ff00', display: 'block' }],
   ];
   const rules = cases.map(([cls, declarations], i) => ({
@@ -126,16 +136,23 @@ test('M15 slice2: remaining out-of-slice grid template families fail closed (err
   for (const { node, index } of elementNodeIndices(root)) {
     byClass.set(node.className, index);
   }
-  for (const [cls] of cases.slice(0, -1)) {
+  for (const [cls] of cases) {
     const idx = byClass.get(cls);
-    assert.equal(run.errors[idx], 2, `${cls} must report NODE_ERR_UNSUPPORTED`);
-    assert.ok(run.records[idx].every((w) => w === 0), `${cls} record must be zeroed`);
+    assert.equal(run.errors[idx], 0, `${cls} resolves with error 0 (M236)`);
+    assert.ok(run.records[idx].some((w) => w !== 0), `${cls} record must not be zeroed`);
   }
-  assert.equal(run.errors[byClass.get('ok')], 0, 'supported sibling still resolves');
+  // gridTracks side rows: 1fr 1fr (columns), 1fr 2fr (rows), 1fr (rows),
+  // 1fr (columns, from grid-bad-line); auto-only and invalid track lists
+  // emit no row (JS fallback semantics).
+  assert.equal(run.sideTables.gridTracks.length, 4);
+  const axes = run.sideTables.gridTracks.map((row) => row.axis).sort();
+  assert.deepEqual(axes, [1, 1, 2, 2]);
+  assert.equal(run.records[byClass.get('grid-bad')][115], 0, 'invalid grid template emits no row');
+  assert.equal(run.records[byClass.get('grid-auto-rows')][115], 0, 'auto tracks without template emit no row');
 });
 
-test('M15 r2 P2-1: env() in non-custom declarations fails closed (error 2, zeroed rows)', async () => {
-  const cases = [
+test('M236 env() resolves safe-area/fallback values across properties; unknown env without fallback fails closed (error 2)', async () => {
+  const resolvable = [
     ['env-calc-pad', { 'padding-left': 'calc(10px + env(safe-area-inset-left))' }],
     ['env-fallback', { 'padding-left': 'env(unknown-var, 12px)' }],
     ['env-shorthand', { padding: 'env(unknown-var, 12px)' }],
@@ -161,6 +178,16 @@ test('M15 r2 P2-1: env() in non-custom declarations fails closed (error 2, zeroe
     ['env-var-pad', { '--x': 'env(unknown-var, 12px)', 'padding-left': 'var(--x)' }],
     ['env-var-filter', { '--x': 'blur(env(safe-area-inset-left))', filter: 'var(--x)' }],
   ];
+  const failClosed = [
+    ['env-nofb-pad', { 'padding-left': 'env(no-such-var)' }],
+    ['env-nofb-width', { width: 'env(no-such-var)' }],
+    ['env-nofb-filter', { filter: 'blur(env(no-such-var))' }],
+    ['env-nofb-shadow', { 'box-shadow': '1px 1px env(no-such-var)' }],
+    ['env-nofb-var', { '--x': 'env(no-such-var)', 'padding-left': 'var(--x)' }],
+    ['env-nofb-mixed', { 'padding-left': 'calc(10px + env(no-such-var))' }],
+    ['env-nofb-nested', { 'padding-left': 'env(a, env(no-such-var))' }],
+  ];
+  const cases = [...resolvable, ...failClosed];
   const rules = cases.map(([cls, declarations], i) => ({
     selector: '.' + cls,
     declarations,
@@ -176,7 +203,18 @@ test('M15 r2 P2-1: env() in non-custom declarations fails closed (error 2, zeroe
   for (const { node, index } of elementNodeIndices(root)) {
     byClass.set(node.className, index);
   }
-  for (const [cls] of cases) {
+  for (const [cls] of resolvable) {
+    const idx = byClass.get(cls);
+    assert.equal(run.errors[idx], 0, `${cls} resolves with error 0 (M236)`);
+    assert.ok(run.records[idx].some((w) => w !== 0), `${cls} record must not be zeroed`);
+  }
+  // Desktop default viewport has no safe-area insets -> 0px terms.
+  const padIdx = byClass.get('env-calc-pad');
+  assert.equal(run.records[padIdx][33], 1, 'padding-left px unit');
+  assert.equal(run.records[padIdx][34], 0x41200000, 'calc(10px + 0px) = 10px');
+  const fbIdx = byClass.get('env-fallback');
+  assert.equal(run.records[fbIdx][34], 0x41400000, 'fallback 12px');
+  for (const [cls] of failClosed) {
     const idx = byClass.get(cls);
     assert.equal(run.errors[idx], 2, `${cls} must report NODE_ERR_UNSUPPORTED`);
     assert.ok(run.records[idx].every((w) => w === 0), `${cls} record must be zeroed`);

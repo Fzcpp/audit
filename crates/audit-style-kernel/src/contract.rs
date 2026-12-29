@@ -578,3 +578,41 @@ pub const BG_ORIGIN_CONTENT_BOX: u32 = 3;
 pub const BG_ATTACHMENT_SCROLL: u32 = 1;
 pub const BG_ATTACHMENT_FIXED: u32 = 2;
 pub const BG_ATTACHMENT_LOCAL: u32 = 3;
+
+// Grid tracks side-row enum codes (mirrors SIDE_V2_GRID_* / UST1 gridTracks
+// constants in src/air-contracts/style-side-tables-core.mjs and ust1-codec.mjs).
+pub const GRID_AXIS_COLUMNS: u32 = 1;
+pub const GRID_AXIS_ROWS: u32 = 2;
+pub const GRID_AXIS_BOTH: u32 = 3;
+
+pub const GRID_TRACK_AUTO: u32 = 1;
+pub const GRID_TRACK_LENGTH: u32 = 2;
+pub const GRID_TRACK_FR: u32 = 3;
+pub const GRID_TRACK_MIN_CONTENT: u32 = 4;
+pub const GRID_TRACK_MAX_CONTENT: u32 = 5;
+pub const GRID_TRACK_MINMAX: u32 = 6;
+pub const GRID_TRACK_FIT_CONTENT: u32 = 7;
+pub const GRID_TRACK_REPEAT: u32 = 8;
+pub const GRID_TRACK_LINE_NAMES: u32 = 9;
+
+pub const GRID_REPEAT_UNSET: u32 = 0;
+pub const GRID_REPEAT_INTEGER: u32 = 1;
+pub const GRID_REPEAT_AUTO_FILL: u32 = 2;
+pub const GRID_REPEAT_AUTO_FIT: u32 = 3;
+
+pub const GRID_AUTO_FLOW_ROW: u32 = 1;
+pub const GRID_AUTO_FLOW_COLUMN: u32 = 2;
+pub const GRID_AUTO_FLOW_DENSE: u32 = 4;
+pub const GRID_AUTO_FLOW_KNOWN: u32 = 7;
+
+pub const GRID_FLAG_EXPLICIT: u32 = 1;
+pub const GRID_FLAGS_KNOWN: u32 = 1;
+
+pub const GRID_LINE_AUTO: u32 = 0;
+pub const GRID_LINE_INTEGER: u32 = 1;
+pub const GRID_LINE_SPAN: u32 = 2;
+pub const GRID_LINE_NAMED: u32 = 3;
+pub const GRID_LINE_SPAN_NAMED: u32 = 4;
+
+/// AST1 header flag bit2 (safe-area insets follow the header flags).
+pub const TREE_FLAG_SAFE_AREA_INSETS: u32 = 4;

@@ -1790,6 +1790,367 @@ fn animations_row(entry: &ComputedEntry, side_tables: &mut SideTables) -> Result
     Ok(Some(AnimationsRow { entries }))
 }
 
+// ---------------------------------------------------------------------------
+// Grid tracks (M236, mirrors JS `gridTracksRowFromStyle`)
+// ---------------------------------------------------------------------------
+
+fn grid_integer_token(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    if bytes.is_empty() {
+        return false;
+    }
+    let mut i = 0usize;
+    if bytes[i] == b'+' || bytes[i] == b'-' {
+        i += 1;
+    }
+    if i >= bytes.len() {
+        return false;
+    }
+    bytes[i..].iter().all(|b| b.is_ascii_digit())
+}
+
+fn grid_track_node_from(
+    track: &crate::grid::GridTrack,
+    entry: &ComputedEntry,
+    viewport_w: f64,
+    viewport_h: f64,
+    side_tables: &mut SideTables,
+) -> Result<GridTrackNode, NodeError> {
+    use crate::grid::{GridTrack, RepeatCount};
+    match track {
+        GridTrack::Auto => Ok(GridTrackNode::simple(GRID_TRACK_AUTO)),
+        GridTrack::MinContent => Ok(GridTrackNode::simple(GRID_TRACK_MIN_CONTENT)),
+        GridTrack::MaxContent => Ok(GridTrackNode::simple(GRID_TRACK_MAX_CONTENT)),
+        GridTrack::Length { value, unit, expression } => {
+            let len = if *unit == LenUnit::Calc {
+                calc_length_or_linear(expression, entry, viewport_w, viewport_h)?
+            } else {
+                length_from_unit_enum(*value, unit)?
+            };
+            if !len.value.is_finite() {
+                return Err(err_non_rep());
+            }
+            if len.unit != SIDE_U2_LINEAR && len.value < 0.0 {
+                return Err(err_non_rep());
+            }
+            if len.unit == SIDE_U2_UNSET {
+                return Err(err_non_rep());
+            }
+            let mut node = GridTrackNode::simple(GRID_TRACK_LENGTH);
+            node.unit = len.unit;
+            node.value = len.value;
+            node.px_term = len.px_term;
+            Ok(node)
+        }
+        GridTrack::Fr(value) => {
+            if !value.is_finite() || *value < 0.0 {
+                return Err(err_non_rep());
+            }
+            let mut node = GridTrackNode::simple(GRID_TRACK_FR);
+            node.value = *value;
+            Ok(node)
+        }
+        GridTrack::MinMax { min, max } => {
+            let mut node = GridTrackNode::simple(GRID_TRACK_MINMAX);
+            node.min = Some(Box::new(grid_track_node_from(min, entry, viewport_w, viewport_h, side_tables)?));
+            node.max = Some(Box::new(grid_track_node_from(max, entry, viewport_w, viewport_h, side_tables)?));
+            Ok(node)
+        }
+        GridTrack::FitContent { value } => {
+            let inner = grid_track_node_from(value, entry, viewport_w, viewport_h, side_tables)?;
+            if inner.kind != GRID_TRACK_LENGTH {
+                return Err(err_non_rep());
+            }
+            let mut node = GridTrackNode::simple(GRID_TRACK_FIT_CONTENT);
+            node.fit_value = Some(Box::new(inner));
+            Ok(node)
+        }
+        GridTrack::Repeat { count, tracks } => {
+            let mut node = GridTrackNode::simple(GRID_TRACK_REPEAT);
+            match count {
+                RepeatCount::Integer(n) => {
+                    if *n < 1 {
+                        return Err(err_non_rep());
+                    }
+                    node.count_kind = GRID_REPEAT_INTEGER;
+                    node.count = *n;
+                }
+                RepeatCount::AutoFill => {
+                    node.count_kind = GRID_REPEAT_AUTO_FILL;
+                    node.count = 0;
+                }
+                RepeatCount::AutoFit => {
+                    node.count_kind = GRID_REPEAT_AUTO_FIT;
+                    node.count = 0;
+                }
+            }
+            if tracks.is_empty() {
+                return Err(err_non_rep());
+            }
+            let mut out = Vec::with_capacity(tracks.len());
+            for child in tracks {
+                out.push(grid_track_node_from(child, entry, viewport_w, viewport_h, side_tables)?);
+            }
+            node.tracks = out;
+            Ok(node)
+        }
+        GridTrack::LineNames { names } => {
+            if names.is_empty() {
+                return Err(err_non_rep());
+            }
+            let mut node = GridTrackNode::simple(GRID_TRACK_LINE_NAMES);
+            let mut ids = Vec::with_capacity(names.len());
+            for name in names {
+                ids.push(side_tables.intern_grid_line_name(name));
+            }
+            node.name_ids = ids;
+            Ok(node)
+        }
+    }
+}
+
+/// JS `gridLineFromStyle`: parse a normalized grid-line string into the UST1
+/// extension `GridLine` record. `auto` returns `None` (omitted default).
+fn grid_line_from_style(
+    text: &str,
+    side_tables: &mut SideTables,
+) -> Result<Option<GridLineRow>, NodeError> {
+    let trimmed: String = trim_ws(text).split_whitespace().collect::<Vec<_>>().join(" ");
+    if trimmed.is_empty() {
+        return Err(err_non_rep());
+    }
+    if trimmed.eq_ignore_ascii_case("auto") {
+        return Ok(None);
+    }
+    if grid_integer_token(&trimmed) {
+        let n: i64 = trimmed.parse().map_err(|_| err_non_rep())?;
+        if n == 0 || n.unsigned_abs() > (1u64 << 53) - 1 {
+            return Err(err_non_rep());
+        }
+        return Ok(Some(GridLineRow {
+            kind: GRID_LINE_INTEGER,
+            value: (n as i32) as u32,
+            name: 0,
+        }));
+    }
+    let tokens: Vec<&str> = trimmed.split(' ').collect();
+    if tokens.len() > 3 {
+        return Err(err_non_rep());
+    }
+    let mut span = false;
+    let mut int_val: Option<i64> = None;
+    let mut ident: Option<String> = None;
+    for tok in &tokens {
+        let low = tok.to_ascii_lowercase();
+        if low == "span" {
+            if span {
+                return Err(err_non_rep());
+            }
+            span = true;
+            continue;
+        }
+        if grid_integer_token(&low) {
+            if int_val.is_some() {
+                return Err(err_non_rep());
+            }
+            let n: i64 = low.parse().map_err(|_| err_non_rep())?;
+            if n == 0 || n.unsigned_abs() > (1u64 << 53) - 1 {
+                return Err(err_non_rep());
+            }
+            int_val = Some(n);
+            continue;
+        }
+        if low == "auto" || ident.is_some() {
+            return Err(err_non_rep());
+        }
+        ident = Some((*tok).to_string());
+    }
+    if span {
+        if let Some(name) = ident {
+            let nth = int_val.unwrap_or(1);
+            if nth < 1 {
+                return Err(err_non_rep());
+            }
+            let name_id = side_tables.intern_grid_line_name(&name);
+            return Ok(Some(GridLineRow {
+                kind: GRID_LINE_SPAN_NAMED,
+                value: nth as u32,
+                name: name_id,
+            }));
+        }
+        return match int_val {
+            Some(n) if n >= 1 => Ok(Some(GridLineRow {
+                kind: GRID_LINE_SPAN,
+                value: n as u32,
+                name: 0,
+            })),
+            _ => Err(err_non_rep()),
+        };
+    }
+    if let Some(name) = ident {
+        let nth = int_val.unwrap_or(1);
+        let name_id = side_tables.intern_grid_line_name(&name);
+        return Ok(Some(GridLineRow {
+            kind: GRID_LINE_NAMED,
+            value: (nth as i32) as u32,
+            name: name_id,
+        }));
+    }
+    Err(err_non_rep())
+}
+
+fn grid_auto_flow_bits(text: &str) -> Result<u32, NodeError> {
+    let tokens: Vec<String> = trim_ws(text)
+        .to_ascii_lowercase()
+        .split_whitespace()
+        .map(|s| s.to_string())
+        .collect();
+    if tokens.is_empty() {
+        return Err(err_non_rep());
+    }
+    let mut axis: Option<&str> = None;
+    let mut dense = false;
+    for tok in &tokens {
+        if tok == "row" || tok == "column" {
+            if axis.is_some() {
+                return Err(err_non_rep());
+            }
+            axis = Some(if tok == "row" { "row" } else { "column" });
+            continue;
+        }
+        if tok == "dense" {
+            if dense {
+                return Err(err_non_rep());
+            }
+            dense = true;
+            continue;
+        }
+        return Err(err_non_rep());
+    }
+    let resolved = axis.unwrap_or("row");
+    if resolved == "row" && !dense {
+        return Ok(0);
+    }
+    Ok((if resolved == "column" {
+        GRID_AUTO_FLOW_COLUMN
+    } else {
+        GRID_AUTO_FLOW_ROW
+    }) | if dense { GRID_AUTO_FLOW_DENSE } else { 0 })
+}
+
+fn grid_auto_tracks_from_style(
+    tracks: &[crate::grid::GridTrack],
+    entry: &ComputedEntry,
+    viewport_w: f64,
+    viewport_h: f64,
+    side_tables: &mut SideTables,
+) -> Result<Option<Vec<GridTrackNode>>, NodeError> {
+    if tracks.is_empty() {
+        return Ok(None);
+    }
+    // CSS initial `grid-auto-*: auto` ([{type:'auto'}]) is the omitted default.
+    if tracks.len() == 1 && matches!(tracks[0], crate::grid::GridTrack::Auto) {
+        return Ok(None);
+    }
+    let mut out = Vec::with_capacity(tracks.len());
+    for t in tracks {
+        out.push(grid_track_node_from(t, entry, viewport_w, viewport_h, side_tables)?);
+    }
+    Ok(Some(out))
+}
+
+fn grid_tracks_row(
+    entry: &ComputedEntry,
+    viewport_w: f64,
+    viewport_h: f64,
+    side_tables: &mut SideTables,
+) -> Result<Option<GridTracksRow>, NodeError> {
+    let gs = match &entry.grid_style {
+        Some(g) => g,
+        None => return Ok(None),
+    };
+    let columns = &gs.template_columns;
+    let rows = &gs.template_rows;
+    let mut row = if !columns.is_empty() && !rows.is_empty() {
+        let mut column_tracks = Vec::with_capacity(columns.len());
+        for t in columns {
+            column_tracks.push(grid_track_node_from(t, entry, viewport_w, viewport_h, side_tables)?);
+        }
+        let mut row_tracks = Vec::with_capacity(rows.len());
+        for t in rows {
+            row_tracks.push(grid_track_node_from(t, entry, viewport_w, viewport_h, side_tables)?);
+        }
+        GridTracksRow {
+            axis: GRID_AXIS_BOTH,
+            tracks: column_tracks.clone(),
+            column_tracks,
+            row_tracks,
+            ..GridTracksRow::default()
+        }
+    } else if !columns.is_empty() {
+        let mut tracks = Vec::with_capacity(columns.len());
+        for t in columns {
+            tracks.push(grid_track_node_from(t, entry, viewport_w, viewport_h, side_tables)?);
+        }
+        GridTracksRow {
+            axis: GRID_AXIS_COLUMNS,
+            tracks,
+            ..GridTracksRow::default()
+        }
+    } else if !rows.is_empty() {
+        let mut tracks = Vec::with_capacity(rows.len());
+        for t in rows {
+            tracks.push(grid_track_node_from(t, entry, viewport_w, viewport_h, side_tables)?);
+        }
+        GridTracksRow {
+            axis: GRID_AXIS_ROWS,
+            tracks,
+            ..GridTracksRow::default()
+        }
+    } else {
+        return Ok(None);
+    };
+    let auto_flow = grid_auto_flow_bits(&gs.auto_flow)?;
+    let column_start = grid_line_from_style(&gs.column_start, side_tables)?;
+    let column_end = grid_line_from_style(&gs.column_end, side_tables)?;
+    let row_start = grid_line_from_style(&gs.row_start, side_tables)?;
+    let row_end = grid_line_from_style(&gs.row_end, side_tables)?;
+    let auto_columns =
+        grid_auto_tracks_from_style(&gs.auto_columns, entry, viewport_w, viewport_h, side_tables)?;
+    let auto_rows =
+        grid_auto_tracks_from_style(&gs.auto_rows, entry, viewport_w, viewport_h, side_tables)?;
+    let has_payload = auto_flow != 0
+        || column_start.is_some()
+        || column_end.is_some()
+        || row_start.is_some()
+        || row_end.is_some()
+        || auto_columns.is_some()
+        || auto_rows.is_some();
+    if has_payload {
+        row.grid_flags = GRID_FLAG_EXPLICIT;
+        row.auto_flow = auto_flow;
+        if let Some(line) = column_start {
+            row.column_start = line;
+        }
+        if let Some(line) = column_end {
+            row.column_end = line;
+        }
+        if let Some(line) = row_start {
+            row.row_start = line;
+        }
+        if let Some(line) = row_end {
+            row.row_end = line;
+        }
+        if let Some(tracks) = auto_columns {
+            row.auto_columns = tracks;
+        }
+        if let Some(tracks) = auto_rows {
+            row.auto_rows = tracks;
+        }
+    }
+    Ok(Some(row))
+}
+
 pub(crate) fn emit_node(
     entry: &ComputedEntry,
     side_tables: &mut SideTables,
@@ -1979,6 +2340,11 @@ pub(crate) fn emit_node(
     if let Some(row) = table_styles_row(entry, viewport_w, viewport_h)? {
         table_styles_ref = side_tables.intern_table_styles(row);
     }
+    // 12. gridTracks (M236)
+    let mut grid_tracks_ref = 0u32;
+    if let Some(row) = grid_tracks_row(entry, viewport_w, viewport_h, side_tables)? {
+        grid_tracks_ref = side_tables.intern_grid_tracks(row);
+    }
 
     words[W_GRADIENT_REF] = gradient_ref;
     words[W_SHADOW_REF] = shadow_ref;
@@ -1987,7 +2353,7 @@ pub(crate) fn emit_node(
     words[W_FILTER_REF] = filter_ref;
     words[W_BACKDROP_FILTER_REF] = backdrop_ref;
     words[W_BG_LAYERS_REF] = bg_layers_ref;
-    words[W_GRID_TRACKS_REF] = 0;
+    words[W_GRID_TRACKS_REF] = grid_tracks_ref;
     words[W_ANIMATION_REF] = animation_ref;
     words[W_TEXT_EXTRAS_REF] = text_extras_ref;
     words[W_TABLE_STYLE_REF] = table_styles_ref;

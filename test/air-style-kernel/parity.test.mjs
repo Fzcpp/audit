@@ -525,21 +525,31 @@ test('M15 corpus parity: 128-word StyleRecord v2 rows + typed side tables (JS re
   const f32bits = (v) => new Uint32Array(new Float32Array([v]).buffer)[0];
   assert.equal(run.records[guestIdx][93], f32bits(10 / 255), '.hover-host:hover .hover-guest color R = 10/255');
 
-  // env() fail-closed nodes (round-2 P2-1): JS resolves the values (not a
-  // silent default), the kernel reports error 2 + zeroed rows.
+  // M236 env() parity: the former fail-closed env corpus nodes now resolve
+  // with the desktop default (no safe-area insets -> 0px), matching JS.
   const envCalc = expected.indexed.find(({ node }) => String(node.className || '') === 'env-calc');
   assert.ok(envCalc, 'corpus must contain <div.env-calc>');
-  const jsEnvCalc = expected.failClosedJs.get(envCalc.node);
-  assert.equal(jsEnvCalc[STYLE_V2_WORD.PADDING_LEFT_UNIT], STYLE_V2_UNIT.px, 'JS resolves calc(10px + env(...)) to px');
-  assert.equal(jsEnvCalc[STYLE_V2_WORD.PADDING_LEFT_VALUE], 0x41200000, 'JS resolves the safe-area term to 0 -> 10px');
-  assert.equal(run.errors[envCalc.index], 2);
-  assert.ok(run.records[envCalc.index].every((w) => w === 0), 'kernel fail-closed record must be zeroed');
+  assert.equal(run.errors[envCalc.index], 0, 'known safe-area env resolves');
+  assert.equal(run.records[envCalc.index][STYLE_V2_WORD.PADDING_LEFT_UNIT], STYLE_V2_UNIT.px);
+  assert.equal(run.records[envCalc.index][STYLE_V2_WORD.PADDING_LEFT_VALUE], 0x41200000, 'calc(10px + env(...)) = 10px');
+  const envFallback = expected.indexed.find(({ node }) => String(node.className || '') === 'env-fallback');
+  assert.ok(envFallback, 'corpus must contain <div.env-fallback>');
+  assert.equal(run.errors[envFallback.index], 0, 'unknown env with fallback resolves');
+  assert.equal(run.records[envFallback.index][STYLE_V2_WORD.PADDING_LEFT_UNIT], STYLE_V2_UNIT.px);
+  assert.equal(run.records[envFallback.index][STYLE_V2_WORD.PADDING_LEFT_VALUE], 0x41400000, 'fallback 12px');
+  const envVar = expected.indexed.find(({ node }) => String(node.className || '') === 'env-var');
+  assert.ok(envVar, 'corpus must contain <div.env-var>');
+  assert.equal(run.errors[envVar.index], 0, 'var() -> env fallback resolves');
+  assert.equal(run.records[envVar.index][STYLE_V2_WORD.PADDING_LEFT_VALUE], 0x41400000, 'var(--env-pad) = 12px');
   const envFilter = expected.indexed.find(({ node }) => String(node.className || '') === 'env-filter');
   assert.ok(envFilter, 'corpus must contain <div.env-filter>');
-  const jsEnvFilter = expected.failClosedJs.get(envFilter.node);
-  assert.notEqual(jsEnvFilter[STYLE_V2_SIDE_REF.filterChainId], 0, 'JS emits a filter row for blur(env(...))');
-  assert.equal(run.errors[envFilter.index], 2);
-  assert.ok(run.records[envFilter.index].every((w) => w === 0), 'kernel fail-closed record must be zeroed');
+  assert.equal(run.errors[envFilter.index], 0, 'filter env() resolves');
+  assert.notEqual(run.records[envFilter.index][STYLE_V2_SIDE_REF.filterChainId], 0, 'filter row emitted');
+  const envFilterRow = run.sideTables.filters[
+    run.records[envFilter.index][STYLE_V2_SIDE_REF.filterChainId] - 1
+  ];
+  assert.equal(envFilterRow.steps[0].kind, 1, 'blur filter step');
+  assert.equal(envFilterRow.steps[0].value, 0, 'blur(env(safe-area-inset-left)) = 0px without insets');
 });
 
 test('M15 parity assertion has teeth: a single mutated word or rule change is detected', async () => {

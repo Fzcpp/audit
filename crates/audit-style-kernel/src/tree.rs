@@ -10,7 +10,12 @@
 //!   f64 default_font_size
 //!   u32 flags (bit0 = UA default rules enabled, bit1 = emit StyleRecord v2
 //!       schema rev 1 words 120..125; bit1 clear keeps rev0 records
-//!       byte-identical to the pre-rev1 emitter)
+//!       byte-identical to the pre-rev1 emitter; bit2 = four f64 safe-area
+//!       insets (top, right, bottom, left) follow the flags word before the
+//!       nodes; bit2 clear keeps the pre-M236 byte layout and defaults the
+//!       insets to 0)
+//!   [bit2 only] f64 safe_area_top, safe_area_right, safe_area_bottom,
+//!       safe_area_left (finite; negative values clamp to 0)
 //!   node_count x node:
 //!     i32 parent (-1 for root)
 //!     u8  kind (0 element, 1 text, 2 document, 3 comment, 4 pseudo element)
@@ -37,6 +42,11 @@ pub const TREE_FLAG_UA_DEFAULTS: u32 = 1 << 0;
 /// Header `flags` bit1: emit StyleRecord v2 schema rev 1 (words 120..125).
 /// Clear keeps the legacy rev-0 128-word records byte-identical.
 pub const TREE_FLAG_SCHEMA_REV1: u32 = 1 << 1;
+/// Header `flags` bit2: four f64 safe-area insets (`top`, `right`, `bottom`,
+/// `left`) follow the flags word before the node list. They feed
+/// `env(safe-area-inset-*)` resolution in the cascade (M236). Clear keeps the
+/// pre-M236 AST1 byte layout and every inset defaults to 0 (desktop default).
+pub const TREE_FLAG_SAFE_AREA_INSETS: u32 = 1 << 2;
 
 pub const KIND_ELEMENT: u8 = 0;
 pub const KIND_TEXT: u8 = 1;
@@ -111,6 +121,10 @@ pub struct Tree {
     /// Emitted StyleRecord schema rev (0 default, 1 when
     /// `TREE_FLAG_SCHEMA_REV1` is set in the AST1 header flags).
     pub schema_rev: u32,
+    /// Safe-area insets in the fixed `[top, right, bottom, left]` order
+    /// (M236). Zero when the header flag bit is clear; non-negative finite
+    /// pixels otherwise. Feeds `env(safe-area-inset-*)`.
+    pub safe_area: [f64; 4],
     pub nodes: Vec<TreeNode>,
 }
 
@@ -203,6 +217,25 @@ pub fn decode_tree(bytes: &[u8]) -> Result<Tree, u32> {
     if !viewport_w.is_finite() || !viewport_h.is_finite() || !default_font_size.is_finite() {
         return Err(TREE_ERR_LIMIT);
     }
+    let safe_area = if (flags & TREE_FLAG_SAFE_AREA_INSETS) != 0 {
+        let top = r.f64()?;
+        let right = r.f64()?;
+        let bottom = r.f64()?;
+        let left = r.f64()?;
+        for v in [top, right, bottom, left] {
+            if !v.is_finite() {
+                return Err(TREE_ERR_LIMIT);
+            }
+        }
+        [
+            if top > 0.0 { top } else { 0.0 },
+            if right > 0.0 { right } else { 0.0 },
+            if bottom > 0.0 { bottom } else { 0.0 },
+            if left > 0.0 { left } else { 0.0 },
+        ]
+    } else {
+        [0.0; 4]
+    };
     let mut nodes: Vec<TreeNode> = Vec::with_capacity(node_count);
     for index in 0..node_count {
         let parent_raw = r.i32()?;
@@ -308,6 +341,7 @@ pub fn decode_tree(bytes: &[u8]) -> Result<Tree, u32> {
         default_font_size,
         ua_defaults: (flags & TREE_FLAG_UA_DEFAULTS) != 0,
         schema_rev: if (flags & TREE_FLAG_SCHEMA_REV1) != 0 { 1 } else { 0 },
+        safe_area,
         nodes,
     })
 }
@@ -411,6 +445,32 @@ pub fn encode_tree_with_pseudos_for_test(
     nodes: &[(i32, u8, u32, u32, &str, &str, &str, Vec<(&str, &str)>, Vec<(&str, &str, bool)>)],
     pseudos: &[(i32, &str)],
 ) -> Vec<u8> {
+    encode_tree_with_safe_area_for_test(
+        viewport_w,
+        viewport_h,
+        default_font_size,
+        flags,
+        None,
+        nodes,
+        pseudos,
+    )
+}
+
+/// Test helper: same as [`encode_tree_with_pseudos_for_test`] plus an
+/// optional `[top, right, bottom, left]` safe-area inset block. Passing
+/// `Some` sets `TREE_FLAG_SAFE_AREA_INSETS` and appends the four f64 values
+/// after the header flags; `None` leaves the header flags untouched (callers
+/// that want the pre-M236 layout must not set bit2 themselves).
+#[cfg(test)]
+pub fn encode_tree_with_safe_area_for_test(
+    viewport_w: f64,
+    viewport_h: f64,
+    default_font_size: f64,
+    flags: u32,
+    safe_area: Option<[f64; 4]>,
+    nodes: &[(i32, u8, u32, u32, &str, &str, &str, Vec<(&str, &str)>, Vec<(&str, &str, bool)>)],
+    pseudos: &[(i32, &str)],
+) -> Vec<u8> {
     fn push_str(out: &mut Vec<u8>, s: &str) {
         let units: Vec<u16> = s.encode_utf16().collect();
         out.extend_from_slice(&(units.len() as u32).to_le_bytes());
@@ -418,6 +478,10 @@ pub fn encode_tree_with_pseudos_for_test(
             out.extend_from_slice(&u.to_le_bytes());
         }
     }
+    let flags = match safe_area {
+        Some(_) => flags | TREE_FLAG_SAFE_AREA_INSETS,
+        None => flags & !TREE_FLAG_SAFE_AREA_INSETS,
+    };
     let mut out = Vec::new();
     out.extend_from_slice(&TREE_MAGIC);
     out.extend_from_slice(&TREE_VERSION.to_le_bytes());
@@ -426,6 +490,11 @@ pub fn encode_tree_with_pseudos_for_test(
     out.extend_from_slice(&viewport_h.to_le_bytes());
     out.extend_from_slice(&default_font_size.to_le_bytes());
     out.extend_from_slice(&flags.to_le_bytes());
+    if let Some(insets) = safe_area {
+        for v in insets {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+    }
     for (parent, kind, flags, pseudo, tag, id, class, attrs, inline) in nodes {
         out.extend_from_slice(&parent.to_le_bytes());
         out.push(*kind);
@@ -539,6 +608,76 @@ mod tests {
         .unwrap();
         assert_eq!(rev1_only.schema_rev, 1);
         assert!(!rev1_only.ua_defaults);
+    }
+
+    #[test]
+    fn safe_area_header_flag_roundtrips_and_keeps_legacy_bytes() {
+        let nodes = [(-1, KIND_ELEMENT, 0, 0, "DIV", "", "", vec![], vec![])];
+        // Flag clear: legacy layout, zero insets, byte-identical to the
+        // pre-M236 encoding.
+        let plain = encode_tree_for_test(10.0, 10.0, 16.0, &nodes);
+        let decoded_plain = decode_tree(&plain).unwrap();
+        assert_eq!(decoded_plain.safe_area, [0.0; 4]);
+        assert_eq!(
+            plain,
+            encode_tree_with_safe_area_for_test(
+                10.0,
+                10.0,
+                16.0,
+                TREE_FLAG_UA_DEFAULTS,
+                None,
+                &nodes,
+                &[]
+            )
+        );
+        // Flag set: four f64 insets follow the header flags (top,right,bottom,left).
+        let with_insets = encode_tree_with_safe_area_for_test(
+            10.0,
+            10.0,
+            16.0,
+            TREE_FLAG_UA_DEFAULTS,
+            Some([47.0, 5.0, 34.0, 2.0]),
+            &nodes,
+            &[],
+        );
+        let decoded = decode_tree(&with_insets).unwrap();
+        assert_eq!(decoded.safe_area, [47.0, 5.0, 34.0, 2.0]);
+        assert_eq!(decoded.nodes.len(), 1);
+        // Negative insets clamp to 0 (JS positiveFiniteOrZero semantics).
+        let clamped = decode_tree(&encode_tree_with_safe_area_for_test(
+            10.0,
+            10.0,
+            16.0,
+            TREE_FLAG_UA_DEFAULTS,
+            Some([-3.0, 4.0, -0.0, 0.5]),
+            &nodes,
+            &[],
+        ))
+        .unwrap();
+        assert_eq!(clamped.safe_area, [0.0, 4.0, 0.0, 0.5]);
+        // Truncated inset block fails closed with TREE_ERR_TRUNCATED
+        // (header is 32 bytes: magic+version+count+3*f64+flags).
+        assert_eq!(with_insets.len(), plain.len() + 32);
+        for keep in [32usize, 40, 56, plain.len() + 24] {
+            let truncated = with_insets[..keep].to_vec();
+            assert_eq!(
+                decode_tree(&truncated).unwrap_err(),
+                TREE_ERR_TRUNCATED,
+                "truncated safe-area header at {keep} bytes"
+            );
+        }
+        // Non-finite inset fails closed with TREE_ERR_LIMIT.
+        let nan = decode_tree(&encode_tree_with_safe_area_for_test(
+            10.0,
+            10.0,
+            16.0,
+            TREE_FLAG_UA_DEFAULTS,
+            Some([f64::NAN, 0.0, 0.0, 0.0]),
+            &nodes,
+            &[],
+        ))
+        .unwrap_err();
+        assert_eq!(nan, TREE_ERR_LIMIT);
     }
 
     #[test]

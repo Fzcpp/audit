@@ -284,6 +284,12 @@ pub struct LengthCtx {
     pub viewport_w: f64,
     pub viewport_h: f64,
     pub percent_base: Option<f64>,
+    /// Safe-area insets `[top, right, bottom, left]` in CSS px feeding
+    /// `env(safe-area-inset-*)` (M236). Defaults to zeros (desktop default);
+    /// emit-time contexts intentionally leave it zero so side-table calc()
+    /// evaluations mirror the JS emitter's viewport (which drops the insets
+    /// during `normalizeViewport`).
+    pub safe_area: [f64; 4],
 }
 
 impl LengthCtx {
@@ -294,6 +300,7 @@ impl LengthCtx {
             viewport_w,
             viewport_h,
             percent_base: None,
+            safe_area: [0.0; 4],
         }
     }
 
@@ -302,6 +309,19 @@ impl LengthCtx {
         self
     }
 
+    pub fn with_safe_area(mut self, safe_area: [f64; 4]) -> Self {
+        self.safe_area = safe_area;
+        self
+    }
+
+    /// Mirror JS `hasUsableViewportDims`: finite width >= 0 and height >= 0
+    /// (a 0x0 viewport is usable and resolves safe-area insets to 0px).
+    pub fn has_usable_viewport(&self) -> bool {
+        self.viewport_w.is_finite()
+            && self.viewport_w >= 0.0
+            && self.viewport_h.is_finite()
+            && self.viewport_h >= 0.0
+    }
 }
 
 fn font_size_base_or_default(raw: f64) -> f64 {
@@ -706,7 +726,10 @@ impl<'a> CalcParser<'a> {
     }
 }
 
-fn has_env_call(text: &str) -> bool {
+/// True when `text` contains an `env(` call token (JS
+/// `SAFE_AREA_ENV_CALL_RE = /(?:^|[^A-Za-z0-9_-])env\s*\(/i`, identifier
+/// boundary aware, optional whitespace between `env` and `(`).
+pub fn has_env_call(text: &str) -> bool {
     let lower = text.to_lowercase();
     let bytes = lower.as_bytes();
     let mut idx = 0usize;
@@ -731,11 +754,290 @@ fn has_env_call(text: &str) -> bool {
     false
 }
 
-pub fn evaluate_calc(text: &str, ctx: &LengthCtx) -> Option<CalcResult> {
-    if has_env_call(text) {
-        // env()/safe-area resolution is out of the PoC slice (documented).
+/// True when `text` starts with an `env(` call token (JS `/^env\s*\(/i`,
+/// used by the filter-list length parser to route bare `env()` through the
+/// calc path like `calc(env(...))`).
+pub fn starts_with_env_call(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    if bytes.len() < 4 || !text.is_char_boundary(3) {
+        return false;
+    }
+    if !text[..3].eq_ignore_ascii_case("env") {
+        return false;
+    }
+    let mut i = 3usize;
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    i < bytes.len() && bytes[i] == b'('
+}
+
+fn has_env_paren(text: &str) -> bool {
+    text.to_ascii_lowercase().contains("env(")
+}
+
+fn positive_finite_or_zero(value: f64) -> f64 {
+    if value.is_finite() && value > 0.0 {
+        value
+    } else {
+        0.0
+    }
+}
+
+fn camel_to_kebab(name: &str) -> String {
+    let chars: Vec<char> = name.chars().collect();
+    let mut out = String::with_capacity(name.len() + 4);
+    for (i, &ch) in chars.iter().enumerate() {
+        if i > 0 && ch.is_ascii_uppercase() {
+            let prev = chars[i - 1];
+            if prev.is_ascii_lowercase() || prev.is_ascii_digit() {
+                out.push('-');
+            }
+        }
+        out.push(ch.to_ascii_lowercase());
+    }
+    out
+}
+
+/// JS `safeAreaEdgeForEnvName`: camelCase -> kebab, `_` -> `-`, lower-cased,
+/// matched against the four safe-area env names. Returns the
+/// `LengthCtx::safe_area` index (top=0, right=1, bottom=2, left=3).
+fn safe_area_edge_for_env_name(name: &str) -> Option<usize> {
+    let kebab = camel_to_kebab(trim_ws(name)).replace('_', "-").to_ascii_lowercase();
+    match kebab.as_str() {
+        "safe-area-inset-top" => Some(0),
+        "safe-area-inset-right" => Some(1),
+        "safe-area-inset-bottom" => Some(2),
+        "safe-area-inset-left" => Some(3),
+        _ => None,
+    }
+}
+
+/// Split an `env()` call body at the first top-level comma into the trimmed
+/// variable name and optional non-empty fallback text.
+fn parse_env_call_body(body: &str) -> (String, Option<String>) {
+    let chars: Vec<char> = body.chars().collect();
+    let mut depth = 0i32;
+    let mut comma: Option<usize> = None;
+    for (i, &ch) in chars.iter().enumerate() {
+        match ch {
+            '(' => depth += 1,
+            ')' => depth -= 1,
+            ',' if depth == 0 => {
+                comma = Some(i);
+                break;
+            }
+            _ => {}
+        }
+    }
+    let (name_text, fallback_text) = match comma {
+        Some(idx) => (
+            chars[..idx].iter().collect::<String>(),
+            Some(chars[idx + 1..].iter().collect::<String>()),
+        ),
+        None => (body.to_string(), None),
+    };
+    let name = trim_ws(&name_text).to_string();
+    let fallback = fallback_text.and_then(|fb| {
+        let t = trim_ws(&fb).to_string();
+        if t.is_empty() {
+            None
+        } else {
+            Some(t)
+        }
+    });
+    (name, fallback)
+}
+
+/// JS `substituteSafeAreaEnvTerms`: replace every `env(...)` call in `text`
+/// with `<inset>px` (known safe-area names) or its fallback text (unknown
+/// names with a fallback). Returns `None` for an unterminated `env(`, or an
+/// unknown name without a fallback (fail-closed). Quoted strings are copied
+/// verbatim.
+fn substitute_safe_area_env_terms(text: &str, ctx: &LengthCtx) -> Option<String> {
+    let chars: Vec<char> = text.chars().collect();
+    let n = chars.len();
+    let mut out = String::new();
+    let mut i = 0usize;
+    while i < n {
+        let ch = chars[i];
+        if ch == '"' || ch == '\'' {
+            let quote = ch;
+            out.push(ch);
+            i += 1;
+            while i < n && chars[i] != quote {
+                if chars[i] == '\\' && i + 1 < n {
+                    out.push(chars[i]);
+                    out.push(chars[i + 1]);
+                    i += 2;
+                    continue;
+                }
+                out.push(chars[i]);
+                i += 1;
+            }
+            if i < n {
+                out.push(chars[i]);
+                i += 1;
+            }
+            continue;
+        }
+        let is_env = (ch == 'e' || ch == 'E')
+            && i + 4 <= n
+            && chars[i + 1].eq_ignore_ascii_case(&'n')
+            && chars[i + 2].eq_ignore_ascii_case(&'v')
+            && chars[i + 3] == '('
+            && (i == 0 || {
+                let prev = chars[i - 1];
+                !(prev.is_ascii_alphanumeric() || prev == '_' || prev == '-')
+            });
+        if is_env {
+            let mut depth = 0i32;
+            let mut body_end: Option<usize> = None;
+            for j in i..n {
+                if chars[j] == '(' {
+                    depth += 1;
+                } else if chars[j] == ')' {
+                    depth -= 1;
+                    if depth == 0 {
+                        body_end = Some(j);
+                        break;
+                    }
+                }
+            }
+            let end = body_end?;
+            let body: String = chars[i + 4..end].iter().collect();
+            let (name, fallback) = parse_env_call_body(&body);
+            match safe_area_edge_for_env_name(&name) {
+                Some(edge) => {
+                    let value = positive_finite_or_zero(ctx.safe_area[edge]);
+                    out.push_str(&format!("{}px", value));
+                }
+                None => {
+                    let fb = fallback?;
+                    out.push_str(&fb);
+                }
+            }
+            i = end + 1;
+            continue;
+        }
+        out.push(ch);
+        i += 1;
+    }
+    Some(out)
+}
+
+fn norm_zero(value: f64) -> f64 {
+    if value == 0.0 {
+        0.0
+    } else {
+        value
+    }
+}
+
+fn resolve_plain_length_px(text: &str, ctx: &LengthCtx) -> Option<f64> {
+    let trimmed = trim_ws(text);
+    if trimmed.is_empty() {
         return None;
     }
+    if is_math_expression(trimmed) {
+        let res = evaluate_calc_core(trimmed, ctx)?;
+        return if res.is_length && res.value.is_finite() {
+            Some(norm_zero(res.value))
+        } else {
+            None
+        };
+    }
+    let len = parse_length(trimmed)?;
+    if len.unit == LenUnit::Calc {
+        return None;
+    }
+    resolve_length(&len, ctx).map(norm_zero)
+}
+
+/// JS `resolveSafeAreaLengthPx`: resolve a plain length, a bare
+/// `env(safe-area-inset-*)`, or a math expression containing `env()` terms to
+/// pixels against `ctx.safe_area`. Known safe-area names read the inset
+/// (0 when absent), unknown names use their fallback, unknown names without a
+/// fallback and malformed calls fail closed (`None`). Mirrors the 8-round
+/// nested-fallback substitution loop and the usable-viewport gate.
+pub fn resolve_env_length_px(text: &str, ctx: &LengthCtx) -> Option<f64> {
+    if !ctx.has_usable_viewport() {
+        return None;
+    }
+    let mut substituted = substitute_safe_area_env_terms(text, ctx)?;
+    for _ in 0..8 {
+        if !has_env_paren(&substituted) {
+            break;
+        }
+        let next = substitute_safe_area_env_terms(&substituted, ctx)?;
+        if next == substituted {
+            break;
+        }
+        substituted = next;
+    }
+    if has_env_paren(&substituted) {
+        return None;
+    }
+    if substituted == trim_ws(text) {
+        return resolve_plain_length_px(text, ctx);
+    }
+    let res = evaluate_calc_core(&substituted, ctx)?;
+    if res.is_length && res.value.is_finite() {
+        Some(norm_zero(res.value))
+    } else {
+        None
+    }
+}
+
+/// True when every `env()` term in `text` resolves to a safe-area inset or a
+/// fallback (nested fallbacks included, bounded to 8 rounds). Used by the
+/// cascade fail-closed pre-scan: unresolvable `env()` (unknown name without a
+/// fallback, malformed call, unusable viewport) reports the typed unsupported
+/// row error instead of silently dropping the declaration.
+pub fn env_terms_resolvable(text: &str, ctx: &LengthCtx) -> bool {
+    if !has_env_call(text) {
+        return true;
+    }
+    if !ctx.has_usable_viewport() {
+        return false;
+    }
+    let mut substituted = match substitute_safe_area_env_terms(text, ctx) {
+        Some(s) => s,
+        None => return false,
+    };
+    for _ in 0..8 {
+        if !has_env_paren(&substituted) {
+            break;
+        }
+        let next = match substitute_safe_area_env_terms(&substituted, ctx) {
+            Some(s) => s,
+            None => return false,
+        };
+        if next == substituted {
+            break;
+        }
+        substituted = next;
+    }
+    !has_env_paren(&substituted)
+}
+
+pub fn evaluate_calc(text: &str, ctx: &LengthCtx) -> Option<CalcResult> {
+    if has_env_call(text) {
+        // JS `evaluateCalcInner`: any expression containing an env() call is
+        // routed through resolveSafeAreaLengthPx and yields a px length.
+        let value = resolve_env_length_px(text, ctx)?;
+        if !value.is_finite() {
+            return None;
+        }
+        return Some(CalcResult {
+            value: norm_zero(value),
+            is_length: true,
+        });
+    }
+    evaluate_calc_core(text, ctx)
+}
+
+fn evaluate_calc_core(text: &str, ctx: &LengthCtx) -> Option<CalcResult> {
     let source = text.trim();
     if source.is_empty() {
         return None;
@@ -1330,7 +1632,7 @@ pub fn decompose_affine_percent_calc(text: &str, ctx: &LengthCtx) -> Option<(f64
 
 pub fn resolve_length(len: &Length, ctx: &LengthCtx) -> Option<f64> {
     if len.unit == LenUnit::Calc && has_env_call(&len.expression) {
-        return None;
+        return resolve_env_length_px(&len.expression, ctx);
     }
     let len_value = if len.unit == LenUnit::Calc {
         0.0
@@ -1361,6 +1663,7 @@ pub fn resolve_length(len: &Length, ctx: &LengthCtx) -> Option<f64> {
                 viewport_w: vw,
                 viewport_h: vh,
                 percent_base: Some(ctx.percent_base.unwrap_or(vw)),
+                safe_area: ctx.safe_area,
             };
             let res = evaluate_calc(&len.expression, &calc_ctx)?;
             if res.is_length {
@@ -1384,7 +1687,7 @@ fn finite_or_none(v: f64) -> Option<f64> {
 /// Resolver `resolvePxValue`: parse + resolve, auto/none -> null.
 pub fn resolve_px_value(raw: &str, ctx: &LengthCtx) -> Option<f64> {
     if has_env_call(raw) {
-        return None;
+        return resolve_env_length_px(raw, ctx);
     }
     let len = parse_length(raw)?;
     if len.unit == LenUnit::Auto || len.unit == LenUnit::None {
@@ -2149,6 +2452,7 @@ fn parse_color_mix_percent_token(token: &str) -> Option<f64> {
             viewport_w: 0.0,
             viewport_h: 0.0,
             percent_base: Some(100.0),
+            safe_area: [0.0; 4],
         };
         let res = evaluate_calc(tok, &ctx)?;
         if !res.is_length || !res.value.is_finite() {
@@ -2778,6 +3082,10 @@ pub fn is_known_shorthand(prop: &str) -> bool {
             | "background"
             | "animation"
             | "transition"
+            | "grid-column"
+            | "grid-row"
+            | "grid-area"
+            | "grid-template"
     )
 }
 
@@ -2812,6 +3120,15 @@ pub fn shorthand_longhands(prop: &str) -> Vec<&'static str> {
         "border-left" => vec!["border-left-width", "border-left-style", "border-left-color"],
         "flex" => vec!["flex-grow", "flex-shrink", "flex-basis"],
         "gap" | "grid-gap" => vec!["row-gap", "column-gap"],
+        "grid-column" => vec!["grid-column-start", "grid-column-end"],
+        "grid-row" => vec!["grid-row-start", "grid-row-end"],
+        "grid-area" => vec![
+            "grid-row-start",
+            "grid-column-start",
+            "grid-row-end",
+            "grid-column-end",
+        ],
+        "grid-template" => vec!["grid-template-rows", "grid-template-columns"],
         "overflow" => vec!["overflow-x", "overflow-y"],
         "text-stroke" => vec!["text-stroke-width", "text-stroke-color"],
         "background" => vec![
@@ -3157,6 +3474,9 @@ pub fn expand_shorthand(prop: &str, value: &str, current: Option<Color>) -> Opti
         "background" => expand_background(v),
         "animation" => expand_animation_shorthand(v),
         "transition" => expand_transition_shorthand(v),
+        "grid-column" | "grid-row" => crate::grid::expand_grid_line_shorthand(&p, v),
+        "grid-area" => crate::grid::expand_grid_area(v),
+        "grid-template" => crate::grid::expand_grid_template(v),
         _ => None,
     }
 }
@@ -3462,6 +3782,7 @@ pub fn check_math_expression_valid(expression: &str) -> bool {
         viewport_w: 0.0,
         viewport_h: 0.0,
         percent_base: Some(0.0),
+        safe_area: [0.0; 4],
     };
     evaluate_calc(expression, &ctx).is_some()
 }
@@ -3475,6 +3796,7 @@ pub fn check_math_provably_negative(expression: &str) -> bool {
         viewport_w: 0.0,
         viewport_h: 0.0,
         percent_base: Some(0.0),
+        safe_area: [0.0; 4],
     };
     match evaluate_calc(expression, &ctx) {
         Some(res) => res.value < 0.0,
@@ -3625,6 +3947,7 @@ fn parse_transform_length(raw: &str, ctx: &LengthCtx, percent_base: f64) -> Opti
             viewport_w: ctx.viewport_w,
             viewport_h: ctx.viewport_h,
             percent_base: Some(percent_base),
+            safe_area: ctx.safe_area,
         },
     )
 }
@@ -3722,6 +4045,7 @@ fn parse_transform_translate_parts(raw: &str, ctx: &LengthCtx) -> Option<(f64, f
                 viewport_w: ctx.viewport_w,
                 viewport_h: ctx.viewport_h,
                 percent_base: Some(percent_base),
+                safe_area: ctx.safe_area,
             },
         )
     };
@@ -3766,6 +4090,7 @@ pub fn parse_transform(text: &str, ctx: &LengthCtx) -> TransformOutcome {
         viewport_w: ctx.viewport_w,
         viewport_h: ctx.viewport_h,
         percent_base: None,
+        safe_area: ctx.safe_area,
     };
     let mut combined = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
     let mut pct_w = [0.0f64, 0.0];
@@ -4082,7 +4407,11 @@ fn is_transform_origin_length_token(tok: &str) -> bool {
     match len.unit {
         LenUnit::Px | LenUnit::Em | LenUnit::Rem | LenUnit::Percent | LenUnit::Vw | LenUnit::Vh => true,
         LenUnit::Calc => {
-            // Spaced calc operators are required by the JS parser.
+            // Spaced calc operators are required by the JS parser
+            // (`hasSpacedCalcOps`, used by `parseTransformOrigin`). In
+            // particular a hyphen inside a function name such as
+            // `env(safe-area-inset-left)` has no surrounding spaces and
+            // rejects the token exactly like JS.
             let has_spaced_ops = {
                 let chars: Vec<char> = tok.chars().collect();
                 let mut depth = 0i32;
@@ -4094,15 +4423,27 @@ fn is_transform_origin_length_token(tok: &str) -> bool {
                     } else if ch == ')' {
                         depth = (depth - 1).max(0);
                     } else if depth >= 1 && (ch == '+' || ch == '-') {
-                        let prev = if i > 0 { Some(chars[i - 1]) } else { None };
-                        let next = if i + 1 < chars.len() { Some(chars[i + 1]) } else { None };
-                        if prev == Some('(') || prev == Some(',') {
+                        let mut prev_idx = i as isize - 1;
+                        while prev_idx >= 0 && chars[prev_idx as usize].is_whitespace() {
+                            prev_idx -= 1;
+                        }
+                        if prev_idx < 0 {
                             continue;
                         }
-                        if ch == '-' {
+                        let prev_char = chars[prev_idx as usize];
+                        if matches!(prev_char, '(' | ',' | '+' | '-' | '*' | '/') {
                             continue;
                         }
-                        if !matches!(prev, Some(' ')) || !matches!(next, Some(' ')) {
+                        if (prev_char == 'e' || prev_char == 'E')
+                            && prev_idx >= 1
+                            && (chars[prev_idx as usize - 1].is_ascii_digit()
+                                || chars[prev_idx as usize - 1] == '.')
+                        {
+                            continue;
+                        }
+                        let prev_is_space = i > 0 && chars[i - 1].is_whitespace();
+                        let next_is_space = i + 1 < chars.len() && chars[i + 1].is_whitespace();
+                        if !prev_is_space || !next_is_space {
                             ok = false;
                             break;
                         }
@@ -5377,10 +5718,10 @@ fn contains_function_ident(text: &str, names: &[&str]) -> bool {
 }
 
 /// True when `text` contains an `env()` function token (case-insensitive,
-/// identifier boundary aware, quoted strings skipped). `env()`/safe-area
-/// resolution is out of the PoC slice while the JS resolver implements it, so
-/// the kernel routes any non-custom declaration value containing `env()` to
-/// `NODE_ERR_UNSUPPORTED` instead of silently dropping the declaration.
+/// identifier boundary aware, quoted strings skipped). Kept as the generic
+/// detector for callers/tests; M236 routes env() through
+/// `resolve_env_length_px` / `env_terms_resolvable` instead of failing every
+/// declaration closed.
 pub fn has_env_function(text: &str) -> bool {
     const NAMES: &[&str] = &["env"];
     contains_function_ident(text, NAMES)
@@ -6168,7 +6509,20 @@ fn split_filter_function_tokens(text: &str) -> Option<Vec<String>> {
 }
 
 fn parse_filter_length_token(tok: &str) -> Option<Length> {
-    parse_length(tok)
+    if let Some(len) = parse_length(tok) {
+        return Some(len);
+    }
+    // JS `parseFilterLengthToken`: bare `env(...)` is a function token rather
+    // than a calc() token, so route it through the calc path like
+    // `calc(env(...))` (both share resolveEnvLengthPxSafe and the viewport gate).
+    if starts_with_env_call(tok) {
+        return Some(Length {
+            value: 0.0,
+            unit: LenUnit::Calc,
+            expression: tok.to_string(),
+        });
+    }
+    None
 }
 
 fn resolve_filter_length(len: &Length, ctx: &LengthCtx, allow_negative: bool) -> Option<f64> {
@@ -6176,8 +6530,14 @@ fn resolve_filter_length(len: &Length, ctx: &LengthCtx, allow_negative: bool) ->
         LenUnit::Px => len.value,
         LenUnit::Rem | LenUnit::Em | LenUnit::Ch => resolve_length(len, ctx)?,
         LenUnit::Calc => {
+            // JS gates calc()/viewport/env terms on a usable lengthCtx
+            // viewport; env() then resolves through resolveLength with the
+            // lengthCtx safe-area insets.
             let expr_low = len.expression.to_lowercase();
-            if expr_low.contains("vw") || expr_low.contains("vh") || expr_low.contains("env(") {
+            let has_viewport_term = expr_low.contains("vw")
+                || expr_low.contains("vh")
+                || has_env_call(&len.expression);
+            if has_viewport_term && !ctx.has_usable_viewport() {
                 return None;
             }
             resolve_length(len, ctx)?
@@ -6649,7 +7009,7 @@ pub fn parse_alignment_keyword(prop: &str, text: &str) -> Option<String> {
 }
 
 /// Resolver `parseFontSize` keywords and `resolveFontSize`.
-pub fn resolve_font_size(raw: &str, parent_font_size: f64, root_font_size: f64, viewport_w: f64, viewport_h: f64) -> Option<f64> {
+pub fn resolve_font_size(raw: &str, parent_font_size: f64, root_font_size: f64, viewport_w: f64, viewport_h: f64, safe_area: [f64; 4]) -> Option<f64> {
     let s = trim_ws(raw).to_lowercase();
     if s.is_empty() {
         return None;
@@ -6680,7 +7040,9 @@ pub fn resolve_font_size(raw: &str, parent_font_size: f64, root_font_size: f64, 
     }
     let px = resolve_length(
         &len,
-        &LengthCtx::new(parent_font_size, root_font_size, viewport_w, viewport_h).with_percent_base(parent_font_size),
+        &LengthCtx::new(parent_font_size, root_font_size, viewport_w, viewport_h)
+            .with_percent_base(parent_font_size)
+            .with_safe_area(safe_area),
     )?;
     if !px.is_finite() {
         return None;
@@ -6710,7 +7072,7 @@ pub fn resolve_font_weight(raw: &str, parent_weight: f64) -> Option<f64> {
     }
 }
 
-pub fn resolve_line_height(raw: &str, font_size: f64, parent_font_size: f64, root_font_size: f64, viewport_w: f64, viewport_h: f64) -> Option<f64> {
+pub fn resolve_line_height(raw: &str, font_size: f64, parent_font_size: f64, root_font_size: f64, viewport_w: f64, viewport_h: f64, safe_area: [f64; 4]) -> Option<f64> {
     let s = trim_ws(raw).to_lowercase();
     if s.is_empty() {
         return None;
@@ -6729,7 +7091,9 @@ pub fn resolve_line_height(raw: &str, font_size: f64, parent_font_size: f64, roo
     if len.unit == LenUnit::Calc {
         let res = evaluate_calc(
             &len.expression,
-            &LengthCtx::new(parent_font_size, root_font_size, viewport_w, viewport_h).with_percent_base(font_size),
+            &LengthCtx::new(parent_font_size, root_font_size, viewport_w, viewport_h)
+                .with_percent_base(font_size)
+                .with_safe_area(safe_area),
         )?;
         if !res.value.is_finite() {
             return None;
@@ -6741,7 +7105,9 @@ pub fn resolve_line_height(raw: &str, font_size: f64, parent_font_size: f64, roo
     }
     let px = resolve_length(
         &len,
-        &LengthCtx::new(parent_font_size, root_font_size, viewport_w, viewport_h).with_percent_base(font_size),
+        &LengthCtx::new(parent_font_size, root_font_size, viewport_w, viewport_h)
+            .with_percent_base(font_size)
+            .with_safe_area(safe_area),
     )?;
     Some(px.max(0.0))
 }
@@ -7030,6 +7396,55 @@ mod tests {
         assert_eq!(decompose_affine_percent_calc("calc(10% + env(x))", &c), None);
         assert_eq!(decompose_affine_percent_calc("calc(10%+)", &c), None);
         assert_eq!(decompose_affine_percent_calc("", &c), None);
+    }
+
+    #[test]
+    fn env_length_resolution_matches_js_semantics() {
+        let insets = [47.0, 5.0, 34.0, 2.0];
+        let env_ctx = ctx().with_safe_area(insets);
+        // Known safe-area names read the insets; camelCase/underscore spellings
+        // normalize like JS safeAreaEdgeForEnvName.
+        assert_eq!(resolve_env_length_px("env(safe-area-inset-top)", &env_ctx), Some(47.0));
+        assert_eq!(resolve_env_length_px("env(safeAreaInsetLeft)", &env_ctx), Some(2.0));
+        assert_eq!(resolve_env_length_px("env(safe_area_inset_bottom)", &env_ctx), Some(34.0));
+        assert_eq!(resolve_env_length_px("calc(10px + env(safe-area-inset-left))", &env_ctx), Some(12.0));
+        assert_eq!(resolve_env_length_px("max(10px, env(safe-area-inset-right))", &env_ctx), Some(10.0));
+        assert_eq!(resolve_env_length_px("calc(50% + env(safe-area-inset-left))", &env_ctx.with_percent_base(400.0)), Some(202.0));
+        // Unknown names use their fallback; nested fallbacks resolve (bounded).
+        assert_eq!(resolve_env_length_px("env(unknown-var, 12px)", &env_ctx), Some(12.0));
+        assert_eq!(resolve_env_length_px("env(a, env(b, 9px))", &env_ctx), Some(9.0));
+        assert_eq!(resolve_env_length_px("env(a, env(safe-area-inset-top))", &env_ctx), Some(47.0));
+        assert_eq!(resolve_env_length_px("env(unknown, calc(2px + 3px))", &env_ctx), Some(5.0));
+        // Unknown names without a fallback fail closed; malformed calls too.
+        assert_eq!(resolve_env_length_px("env(no-such-var)", &env_ctx), None);
+        assert_eq!(resolve_env_length_px("env(a, env(no-such-var))", &env_ctx), None);
+        assert_eq!(resolve_env_length_px("calc(10px + env(no-such-var))", &env_ctx), None);
+        assert_eq!(resolve_env_length_px("env(safe-area-inset-top", &env_ctx), None);
+        // A 0x0 viewport is usable and resolves insets to 0px (JS desktop
+        // default); negative/non-finite viewports fail closed.
+        let zero_vp = LengthCtx::new(16.0, 16.0, 0.0, 0.0);
+        assert_eq!(resolve_env_length_px("env(safe-area-inset-top)", &zero_vp), Some(0.0));
+        let negative_vp = LengthCtx::new(16.0, 16.0, -1.0, 800.0);
+        assert_eq!(resolve_env_length_px("env(safe-area-inset-top)", &negative_vp), None);
+        // evaluate_calc / resolve_length / resolve_px_value route env().
+        let res = evaluate_calc("calc(5px + env(safe-area-inset-left))", &env_ctx).unwrap();
+        assert_eq!(res.value, 7.0);
+        assert!(res.is_length);
+        assert!(evaluate_calc("calc(5px + env(no-such-var))", &env_ctx).is_none());
+        let len = parse_length("calc(env(safe-area-inset-bottom) + 1px)").unwrap();
+        assert_eq!(resolve_length(&len, &env_ctx), Some(35.0));
+        assert_eq!(resolve_px_value("env(safe-area-inset-left)", &env_ctx), Some(2.0));
+        assert_eq!(resolve_px_value("env(no-such-var)", &env_ctx), None);
+        // env_terms_resolvable mirrors the substitution loop.
+        assert!(env_terms_resolvable("env(a, 1px)", &env_ctx));
+        assert!(!env_terms_resolvable("env(no-such-var)", &env_ctx));
+        assert!(!env_terms_resolvable("env(a, env(no-such-var))", &env_ctx));
+        // Quoted strings are not substituted.
+        let quoted = substitute_safe_area_env_terms("url(\"env(x).png\") env(a, 1px)", &env_ctx).unwrap();
+        assert!(quoted.contains("env(x).png"));
+        assert!(quoted.ends_with(" 1px"));
+        // decompose_affine_percent_calc keeps failing closed on env() like JS.
+        assert_eq!(decompose_affine_percent_calc("calc(10% + env(safe-area-inset-left))", &env_ctx), None);
     }
 
 }
