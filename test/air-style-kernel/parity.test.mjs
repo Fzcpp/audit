@@ -131,6 +131,22 @@ function isFailClosedNode(node, failClosed) {
   return failClosed.has(String(node.className || ''));
 }
 
+// M167 flipped the JS emitter default to schema rev 1. The M15 kernel tests
+// still exercise the default rev0 tree path, so compare against the rev0
+// projection (word 0 + words 120..127 zeroed; words 1..119 unchanged).
+function rev0Projection(words) {
+  const projected = new Uint32Array(words);
+  projected[0] = 0;
+  for (let word = 120; word < 128; word += 1) projected[word] = 0;
+  return projected;
+}
+
+function projectExpectedRev0(expected) {
+  const records = new Map();
+  for (const [node, words] of expected.records) records.set(node, rev0Projection(words));
+  return { ...expected, records };
+}
+
 function assertRecordsParity(run, expected, failClosed = new Set()) {
   const { indexed, records } = expected;
   assert.ok(run.nodeCount >= indexed.length, 'node count covers all elements');
@@ -235,6 +251,7 @@ test('M15 corpus parity: 128-word StyleRecord v2 rows + typed side tables (JS re
   const treeBytes = encodeTree(root, { viewport: VIEWPORT });
   const failClosed = new Set(CORPUS_FAIL_CLOSED);
   const expected = expectedFromJs(rulesBytes, failClosed);
+  const expectedRev0 = projectExpectedRev0(expected);
   const run = await runKernel(rulesBytes, treeBytes);
   assert.equal(run.status, 0);
   assert.equal(run.treeStatus, 0);
@@ -251,7 +268,7 @@ test('M15 corpus parity: 128-word StyleRecord v2 rows + typed side tables (JS re
       assert.equal(run.errors[index], 0, `unexpected row error ${run.errors[index]} for ${describeNode(node)}`);
     }
   }
-  assertRecordsParity(run, expected, failClosed);
+  assertRecordsParity(run, expectedRev0, failClosed);
 
   // SST1 v2 header: magic, version 2, 12 tables; decoded dump includes the
   // four string intern pools matching the JS emitter interner arrays.
@@ -273,7 +290,7 @@ test('M15 corpus parity: 128-word StyleRecord v2 rows + typed side tables (JS re
   // Decoded StyleRecord v2 field views agree per node.
   for (const { node, index } of expected.indexed) {
     if (isFailClosedNode(node, failClosed)) continue;
-    const jsView = decodeStyleRecordV2Fields(expected.records.get(node), expected.tables);
+    const jsView = decodeStyleRecordV2Fields(expectedRev0.records.get(node), expected.tables);
     const rustView = decodeStyleRecordV2Fields(run.records[index], run.sideTables);
     assert.deepEqual(rustView, jsView, `decoded view mismatch for ${describeNode(node)}`);
   }
@@ -442,15 +459,16 @@ test('M15 parity assertion has teeth: a single mutated word or rule change is de
   const treeBytes = encodeTree(root, { viewport: VIEWPORT });
   const failClosed = new Set(CORPUS_FAIL_CLOSED);
   const expected = expectedFromJs(rulesBytes, failClosed);
+  const expectedRev0 = projectExpectedRev0(expected);
   const run = await runKernel(rulesBytes, treeBytes);
-  assertRecordsParity(run, expected, failClosed);
+  assertRecordsParity(run, expectedRev0, failClosed);
 
   // 1. mutate one expected word -> parity helper must throw
-  const first = expected.indexed.find(({ node }) => !isFailClosedNode(node, failClosed));
-  const original = expected.records.get(first.node);
+  const first = expectedRev0.indexed.find(({ node }) => !isFailClosedNode(node, failClosed));
+  const original = expectedRev0.records.get(first.node);
   const mutated = original.slice();
   mutated[STYLE_V2_WORD.WIDTH_VALUE] ^= 1;
-  const mutatedExpected = { ...expected, records: new Map(expected.records) };
+  const mutatedExpected = { ...expectedRev0, records: new Map(expectedRev0.records) };
   mutatedExpected.records.set(first.node, mutated);
   assert.throws(() => assertRecordsParity(run, mutatedExpected, failClosed), /record mismatch/);
 
@@ -492,6 +510,7 @@ test('M141 rev1 corpus parity: opt-in schema rev1 words 120-125, strict validati
   const treeBytesRev1 = encodeTree(root, { viewport: VIEWPORT, schemaRev: 1 });
   const failClosed = new Set(CORPUS_FAIL_CLOSED);
   const expected = expectedFromJs(rulesBytes, failClosed);
+  const expectedRev0 = projectExpectedRev0(expected);
   const rev0 = await runKernel(rulesBytes, treeBytesRev0);
   const rev1 = await runKernel(rulesBytes, treeBytesRev1);
   assert.equal(rev0.status, 0);
@@ -500,8 +519,11 @@ test('M141 rev1 corpus parity: opt-in schema rev1 words 120-125, strict validati
   assert.equal(rev1.recomputedCount, rev0.recomputedCount);
   // rev1 only extends record words; the side-table dump is byte-identical.
   assert.deepEqual(Array.from(rev1.sideBytes), Array.from(rev0.sideBytes));
-  // Default (rev0) tree keeps the full 128-word JS rev0 parity.
-  assertRecordsParity(rev0, expected, failClosed);
+  // Default (rev0) tree keeps the old rev0 compatibility contract: it must
+  // equal the JS rev1 emitter's rev0 projection (schema word + overlay zeroed).
+  assertRecordsParity(rev0, expectedRev0, failClosed);
+  // Opt-in rev1 tree matches the JS rev1 emitter word-for-word.
+  assertRecordsParity(rev1, expected, failClosed);
 
   for (const { node, index } of expected.indexed) {
     const label = describeNode(node);
@@ -518,7 +540,7 @@ test('M141 rev1 corpus parity: opt-in schema rev1 words 120-125, strict validati
     assert.equal(actual[REV1_WORD.RESERVED_126], 0, `rev1 reserved 126 ${label}`);
     assert.equal(actual[REV1_WORD.RESERVED_127], 0, `rev1 reserved 127 ${label}`);
     for (let word = 1; word < 120; word += 1) {
-      assert.equal(actual[word], js[word], `rev1 layout word ${word} must match JS rev0 emitter for ${label}`);
+      assert.equal(actual[word], js[word], `rev1 layout word ${word} must match the JS rev1 emitter for ${label}`);
       assert.equal(actual[word], base[word], `rev1 layout word ${word} must equal rev0 record for ${label}`);
     }
     const expect = expected.rev1Expect.get(node);

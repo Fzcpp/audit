@@ -7,9 +7,10 @@
  * emitter (`src/air-style/resolver.mjs`, `style-record-v2-emit.mjs`), then
  * serializes the typed side tables with the ASV2 codec
  * (`src/air-contracts/style-side-tables.mjs`). The emitted artifacts are
- * the rev-0 parity targets a future UST1 (rev-1) translator must reproduce:
+ * the schema rev 1 parity targets a future UST1 (rev-1) translator must
+ * reproduce (M167 flipped the JS emitter default to rev 1):
  *   - `asv2`           — `encodeSideTablesV2(tables)` bytes (base64 in JSON)
- *   - `records`        — one 128-word StyleRecord v2 per element, in tree order
+ *   - `records`        — one 128-word StyleRecord v2 rev1 per element, in tree order
  *   - `internerPools`  — the string→u32 interner pools `getStyleRecordV2Interner`
  *                        attaches to the tables container (resources,
  *                        fontFamilies, keyframes, properties, gridLineNames);

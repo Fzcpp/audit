@@ -41,7 +41,10 @@ import {
 import { StyleResolver } from '../../src/air-style/resolver.mjs';
 import { parseSelectorList } from '../../src/air-style/selector.mjs';
 import {
+  STYLE_RECORD_V2_SCHEMA_REV_V1,
   STYLE_V2_ENUM,
+  STYLE_V2_REV1_RESERVED_WORDS,
+  STYLE_V2_REV1_WORD,
   STYLE_V2_SIDE_REF,
   STYLE_V2_UNIT,
   STYLE_V2_WORD,
@@ -146,6 +149,22 @@ function expectedFromJs(rulesBytes, failClosed = new Set()) {
   return { root, indexed, records, failClosedJs, tables: context.tables };
 }
 
+// M167 flipped the JS emitter default to schema rev 1. The default AST1
+// tree (no TREE_FLAG_SCHEMA_REV1) still emits rev0 kernel records, so those
+// tests compare against the JS rev1 emitter's rev0 projection.
+function rev0Projection(words) {
+  const projected = new Uint32Array(words);
+  projected[0] = 0;
+  for (let word = 120; word < 128; word += 1) projected[word] = 0;
+  return projected;
+}
+
+function projectExpectedRev0(expected) {
+  const records = new Map();
+  for (const [node, words] of expected.records) records.set(node, rev0Projection(words));
+  return { ...expected, records };
+}
+
 function assertRecordsParity(run, expected, failClosed = new Set()) {
   const { indexed, records } = expected;
   assert.ok(run.nodeCount >= indexed.length, 'node count covers all elements');
@@ -187,6 +206,7 @@ const bridge = createStyleKernelBridge({ wasmBytes: WASM_BYTES });
 const CORPUS_RULES_BYTES = rulesToApr1(CORPUS_RULES);
 const CORPUS_TREE = buildCorpus().root;
 const CORPUS_TREE_BYTES = encodeTree(CORPUS_TREE, { viewport: VIEWPORT });
+const CORPUS_TREE_BYTES_REV1 = encodeTree(CORPUS_TREE, { viewport: VIEWPORT, schemaRev: 1 });
 const CORPUS_FAIL_CLOSED_SET = new Set(CORPUS_FAIL_CLOSED);
 
 // ---------------------------------------------------------------------------
@@ -624,6 +644,24 @@ test('M67 encodeTree is byte-identical to the M15 harness and indices map to pre
     Array.from(encodeTree(customRoot)),
     Array.from(referenceEncodeTree(customRoot, {})),
   );
+  // M141/M167: schemaRev 1 forwards TREE_FLAG_SCHEMA_REV1 and stays
+  // byte-identical to the M15 harness; invalid revs fail closed typed.
+  const rev1Options = { viewport: { width: 640, height: 480 }, defaultFontSize: 14, schemaRev: 1 };
+  assert.deepEqual(
+    Array.from(encodeTree(customRoot, rev1Options)),
+    Array.from(referenceEncodeTree(customRoot, rev1Options)),
+  );
+  assert.deepEqual(
+    Array.from(encodeTree(CORPUS_TREE, { viewport: VIEWPORT, schemaRev: 1 })),
+    Array.from(referenceEncodeTree(CORPUS_TREE, { viewport: VIEWPORT, schemaRev: 1 })),
+  );
+  for (const badSchemaRev of [2, -1, '1', null]) {
+    assert.throws(
+      () => encodeTree(customRoot, { schemaRev: badSchemaRev }),
+      hasCode(STYLE_KERNEL_ERROR.INVALID_TREE),
+      `schemaRev ${JSON.stringify(badSchemaRev)} must fail closed`,
+    );
+  }
 
   assert.deepEqual(collectElementNodeIndices(CORPUS_TREE), referenceElementNodeIndices(CORPUS_TREE));
   assert.deepEqual(collectElementNodeIndices(customRoot), referenceElementNodeIndices(customRoot));
@@ -651,6 +689,7 @@ test('M67 encodeTree is byte-identical to the M15 harness and indices map to pre
 
 test('M67 corpus parity: 128-word records, typed row errors, SST1 side tables and decoded views match JS', () => {
   const expected = expectedFromJs(CORPUS_RULES_BYTES, CORPUS_FAIL_CLOSED_SET);
+  const expectedRev0 = projectExpectedRev0(expected);
   const run = bridge.resolve({
     rules: CORPUS_RULES_BYTES,
     tree: CORPUS_TREE_BYTES,
@@ -693,7 +732,7 @@ test('M67 corpus parity: 128-word records, typed row errors, SST1 side tables an
       .map(({ index }) => index),
   );
 
-  assertRecordsParity(run, expected, CORPUS_FAIL_CLOSED_SET);
+  assertRecordsParity(run, expectedRev0, CORPUS_FAIL_CLOSED_SET);
 
   // Raw side-table dump equality (row ids, row fields, row order, interned ids)
   // plus the SST1 v2 string intern pools matched against the JS interner.
@@ -719,7 +758,7 @@ test('M67 corpus parity: 128-word records, typed row errors, SST1 side tables an
   // Decoded StyleRecord v2 field views agree per node.
   for (const { node, index } of expected.indexed) {
     if (isFailClosedNode(node, CORPUS_FAIL_CLOSED_SET)) continue;
-    const jsView = decodeStyleRecordV2Fields(expected.records.get(node), expected.tables);
+    const jsView = decodeStyleRecordV2Fields(expectedRev0.records.get(node), expected.tables);
     const rustView = decodeStyleRecordV2Fields(run.records[index], run.sideTables);
     assert.deepEqual(rustView, jsView, `decoded view mismatch for ${describeNode(node)}`);
   }
@@ -1198,17 +1237,56 @@ test('M67 determinism: repeated runs, fresh sessions and fresh bridges produce i
   assert.deepEqual(a.errors, c.errors);
 });
 
+test('M67 rev1 corpus parity: schemaRev 1 tree matches the JS rev1 records, side tables and decoded views', () => {
+  const expected = expectedFromJs(CORPUS_RULES_BYTES, CORPUS_FAIL_CLOSED_SET);
+  const run = bridge.resolve({
+    rules: CORPUS_RULES_BYTES,
+    tree: CORPUS_TREE_BYTES_REV1,
+    allowNodeErrors: true,
+  });
+  const rev0Run = bridge.resolve({
+    rules: CORPUS_RULES_BYTES,
+    tree: CORPUS_TREE_BYTES,
+    allowNodeErrors: true,
+  });
+  assert.equal(run.status, 0);
+  assert.equal(run.rulesStatus, 0);
+  assert.equal(run.treeStatus, 0);
+  assert.equal(run.ok, false);
+  assert.equal(run.errorCount, CORPUS_FAIL_CLOSED.length);
+  assert.deepEqual(run.errors, rev0Run.errors);
+  assert.equal(run.recomputedCount, rev0Run.recomputedCount);
+  assert.deepEqual(Array.from(run.sideBytes), Array.from(rev0Run.sideBytes), 'rev1 only extends record words');
+  assertRecordsParity(run, expected, CORPUS_FAIL_CLOSED_SET);
+  for (const { node, index } of expected.indexed) {
+    if (isFailClosedNode(node, CORPUS_FAIL_CLOSED_SET)) {
+      assert.ok(run.records[index].every((w) => w === 0), `rev1 fail-closed record must be zeroed ${describeNode(node)}`);
+      continue;
+    }
+    assert.equal(run.records[index][0], STYLE_RECORD_V2_SCHEMA_REV_V1, `rev1 schema rev ${describeNode(node)}`);
+    for (const word of STYLE_V2_REV1_RESERVED_WORDS) {
+      assert.equal(run.records[index][word], 0, `rev1 reserved word ${word} ${describeNode(node)}`);
+    }
+    assert.deepEqual(
+      decodeStyleRecordV2Fields(run.records[index], run.sideTables),
+      decodeStyleRecordV2Fields(expected.records.get(node), expected.tables),
+      `rev1 decoded view mismatch for ${describeNode(node)}`,
+    );
+  }
+});
+
 test('M67 parity assertions have teeth: a single mutated word or rule change is detected', () => {
   const expected = expectedFromJs(CORPUS_RULES_BYTES, CORPUS_FAIL_CLOSED_SET);
+  const expectedRev0 = projectExpectedRev0(expected);
   const run = bridge.resolve({ rules: CORPUS_RULES_BYTES, tree: CORPUS_TREE_BYTES, allowNodeErrors: true });
-  assertRecordsParity(run, expected, CORPUS_FAIL_CLOSED_SET);
+  assertRecordsParity(run, expectedRev0, CORPUS_FAIL_CLOSED_SET);
 
   // 1. mutate one expected word -> parity helper must throw
-  const first = expected.indexed.find(({ node }) => !isFailClosedNode(node, CORPUS_FAIL_CLOSED_SET));
-  const original = expected.records.get(first.node);
+  const first = expectedRev0.indexed.find(({ node }) => !isFailClosedNode(node, CORPUS_FAIL_CLOSED_SET));
+  const original = expectedRev0.records.get(first.node);
   const mutated = original.slice();
   mutated[STYLE_V2_WORD.WIDTH_VALUE] ^= 1;
-  const mutatedExpected = { ...expected, records: new Map(expected.records) };
+  const mutatedExpected = { ...expectedRev0, records: new Map(expectedRev0.records) };
   mutatedExpected.records.set(first.node, mutated);
   assert.throws(() => assertRecordsParity(run, mutatedExpected, CORPUS_FAIL_CLOSED_SET), /record mismatch/);
 
@@ -1231,6 +1309,22 @@ test('M67 parity assertions have teeth: a single mutated word or rule change is 
     if (JSON.stringify(a) !== JSON.stringify(b)) differingNodes += 1;
   }
   assert.ok(differingNodes >= 1, 'changing height:2rem -> 3rem must change at least one record');
+
+  // 3. rev1 mutation teeth: a single mutated rev1 word is detected too.
+  const rev1Run = bridge.resolve({
+    rules: CORPUS_RULES_BYTES,
+    tree: CORPUS_TREE_BYTES_REV1,
+    allowNodeErrors: true,
+  });
+  assertRecordsParity(rev1Run, expected, CORPUS_FAIL_CLOSED_SET);
+  const rev1Mutated = new Map(expected.records);
+  const rev1Words = expected.records.get(first.node).slice();
+  rev1Words[STYLE_V2_REV1_WORD.TEXT_OVERFLOW] ^= 1;
+  rev1Mutated.set(first.node, rev1Words);
+  assert.throws(
+    () => assertRecordsParity(rev1Run, { ...expected, records: rev1Mutated }, CORPUS_FAIL_CLOSED_SET),
+    /record mismatch/,
+  );
 });
 
 // ---------------------------------------------------------------------------

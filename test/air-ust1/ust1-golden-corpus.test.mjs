@@ -5,7 +5,7 @@
  * StyleResolver + StyleRecord v2 emitter and pins, per case:
  *   - the exact ASV2 bytes (`encodeSideTablesV2`) against the committed
  *     fixture in `./golden/<case>.json` (base64 + sha256 + byte length);
- *   - the 128-word StyleRecord v2 words and ref-word map per element;
+ *   - the 128-word StyleRecord v2 rev1 words and ref-word map per element;
  *   - the interner string pools (resources/fontFamilies/keyframes/
  *     properties/gridLineNames) in intern order;
  *   - the UST1 (rev-1) pins translated from the ASV2 stream via
@@ -21,7 +21,7 @@
  *
  * Collectively the cases must cover all 12 typed side tables and all five
  * interner pools, so a future UST1 (rev-1) translator has a complete
- * rev-0 parity corpus. Regenerate fixtures with
+ * schema rev 1 parity corpus. Regenerate fixtures with
  * `node test/air-ust1/generate-golden.mjs` after intentional emitter/codec
  * changes; never hand-edit `golden/*.json`.
  */
@@ -59,7 +59,12 @@ import {
   decodeSideTablesV2,
   encodeSideTablesV2,
 } from '../../src/air-contracts/style-side-tables.mjs';
-import { STYLE_RECORD_V2_STRIDE_WORDS } from '../../src/air-contracts/style-record-v2.mjs';
+import {
+  STYLE_RECORD_V2_SCHEMA_REV_V1,
+  STYLE_RECORD_V2_STRIDE_WORDS,
+  STYLE_V2_REV1_RESERVED_WORDS,
+  decodeStyleRecordV2Strict,
+} from '../../src/air-contracts/style-record-v2.mjs';
 import {
   UST1_FLAG_CANONICAL_SORTED_ROWS,
   UST1_FLAG_HAS_STRING_POOL,
@@ -385,10 +390,20 @@ test('ust1 invariants: ref words address existing rows and reserved words stay z
     const { records, tables } = resolveCorpusCase(corpusCase);
     for (const record of records) {
       assert.equal(record.words.length, STYLE_RECORD_V2_STRIDE_WORDS, `${corpusCase.id}/${record.className}: 128 words`);
-      assert.equal(record.words[0], 0, `${corpusCase.id}/${record.className}: schema rev 0`);
-      for (let word = 120; word < STYLE_RECORD_V2_STRIDE_WORDS; word += 1) {
+      assert.equal(
+        record.words[0],
+        STYLE_RECORD_V2_SCHEMA_REV_V1,
+        `${corpusCase.id}/${record.className}: schema rev 1`,
+      );
+      for (const word of STYLE_V2_REV1_RESERVED_WORDS) {
         assert.equal(record.words[word], 0, `${corpusCase.id}/${record.className}: reserved word ${word}`);
       }
+      const decoded = decodeStyleRecordV2Strict(Uint32Array.from(record.words));
+      assert.equal(
+        decoded.schemaRev,
+        STYLE_RECORD_V2_SCHEMA_REV_V1,
+        `${corpusCase.id}/${record.className}: strict rev1 decoding`,
+      );
       for (const kind of SIDE_TABLE_KIND) {
         const ref = record.words[SIDE_TABLE_REF_WORD[kind]] >>> 0;
         assert.equal(record.refs[kind], ref, `${corpusCase.id}/${record.className}: refs[${kind}] mirrors word`);

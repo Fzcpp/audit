@@ -54,6 +54,9 @@ export const STYLE_KERNEL_SST1_VERSION = 2;
 export const STYLE_KERNEL_SST1_STRING_POOLS = Object.freeze(['resources', 'fontFamilies', 'keyframes', 'properties']);
 export const STYLE_KERNEL_SST1_STRING_POOL_COUNT = STYLE_KERNEL_SST1_STRING_POOLS.length;
 
+export const TREE_FLAG_UA_DEFAULTS = 1 << 0;
+export const TREE_FLAG_SCHEMA_REV1 = 1 << 1;
+
 export const STYLE_KERNEL_REQUIRED_EXPORTS = Object.freeze([
   'memory',
   'air_style_abi_version',
@@ -1069,7 +1072,9 @@ function pseudoBitsOf(node) {
  * test harness (`test/air-style-kernel/tree-encode.mjs`).
  *
  * @param {object} root
- * @param {{viewport?:{width:number,height:number}, defaultFontSize?:number, uaDefaults?:boolean}} [options]
+ * @param {{viewport?:{width:number,height:number}, defaultFontSize?:number, uaDefaults?:boolean, schemaRev?:0|1}} [options]
+ *   `schemaRev: 1` sets `TREE_FLAG_SCHEMA_REV1` so the style kernel emits
+ *   StyleRecord v2 rev1 words 120-125; default (0 / omitted) keeps rev0.
  * @returns {Uint8Array}
  */
 export function encodeTree(root, options = {}) {
@@ -1079,7 +1084,12 @@ export function encodeTree(root, options = {}) {
   const opts = options && typeof options === 'object' ? options : {};
   const viewport = opts.viewport || { width: 0, height: 0 };
   const defaultFontSize = opts.defaultFontSize === undefined ? 16 : opts.defaultFontSize;
-  const flags = opts.uaDefaults === false ? 0 : 1;
+  const schemaRev = opts.schemaRev === undefined ? 0 : opts.schemaRev;
+  if (schemaRev !== 0 && schemaRev !== 1) {
+    throw treeEncodeError('schemaRev must be 0 or 1', { schemaRev: opts.schemaRev });
+  }
+  const flags = (opts.uaDefaults === false ? 0 : TREE_FLAG_UA_DEFAULTS)
+    | (schemaRev === 1 ? TREE_FLAG_SCHEMA_REV1 : 0);
   const entries = collectTreeEntries(root);
   const writer = new ByteWriter(64 + entries.length * 64);
   writer.ascii('AST1');
