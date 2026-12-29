@@ -1670,10 +1670,19 @@ export function createCanvasTexturePresenter(options = {}) {
       : null;
 
     if (fieldSource) {
-      const mergedOpts = { ...targetOrOptions };
+      // M80 round-3: the merged view shadows the instance fields under the
+      // outer ones. A null-prototype object carrying ONLY the outer own
+      // keys plus the instance's missing keys serves defaultQuadFields
+      // and resolveQuadEntry identically, without the {...target} spread
+      // (which copied every own property, non-enumerable included, per
+      // call) and without Object.entries allocation. Field-ROW precedence
+      // is unchanged: applyQuadFieldOverrides runs outer first, then the
+      // instance, so instance rows win (pinned by M80 tests).
+      const mergedOpts = Object.create(null);
+      for (const k of Object.keys(targetOrOptions)) mergedOpts[k] = targetOrOptions[k];
       if (isObjectLike(targetOrOptions.instance)) {
-        for (const [k, v] of Object.entries(targetOrOptions.instance)) {
-          if (mergedOpts[k] === undefined) mergedOpts[k] = v;
+        for (const k of Object.keys(targetOrOptions.instance)) {
+          if (mergedOpts[k] === undefined) mergedOpts[k] = targetOrOptions.instance[k];
         }
       }
       const fields = defaultQuadFields(mergedOpts, mergedOpts.aPosSize || (isObjectLike(targetOrOptions.instance) ? targetOrOptions.instance.aPosSize : null) || rect);
@@ -1770,18 +1779,38 @@ export function createCanvasTexturePresenter(options = {}) {
     };
   }
 
+  // M80 round-3: the override row names as one frozen list (no per-call
+  // array literal in applyQuadFieldOverrides).
+  const QUAD_FIELD_ROWS = Object.freeze([
+    'aPosSize', 'aMatLoc1', 'aMatLoc2', 'aRadius', 'aRadiusY', 'aColor',
+    'aParams', 'aExtra', 'aBorderColor', 'aClipRect', 'aUVRect',
+  ]);
+
   function applyQuadFieldOverrides(fields, source) {
     if (!isObjectLike(source)) return;
     let radiusOverridden = false;
     let radiusYExplicit = false;
-    for (const name of ['aPosSize', 'aMatLoc1', 'aMatLoc2', 'aRadius', 'aRadiusY', 'aColor', 'aParams', 'aExtra', 'aBorderColor', 'aClipRect', 'aUVRect']) {
+    for (const name of QUAD_FIELD_ROWS) {
       const v = source[name];
       if (Array.isArray(v) || ArrayBuffer.isView(v)) {
-        const merged = fields[name].slice();
-        for (let i = 0; i < 4; i++) {
-          if (v[i] !== undefined) merged[i] = v[i];
+        // M80 round-3: a length-4 override row is copied element-wise
+        // in place (fields[name] is a per-call row, never shared), so
+        // no .slice() throwaway when every lane overwrites anyway.
+        // Partial rows keep the slice-merge exactly as before.
+        if (v.length >= 4 && v[0] !== undefined && v[1] !== undefined
+          && v[2] !== undefined && v[3] !== undefined) {
+          const row = fields[name];
+          row[0] = v[0];
+          row[1] = v[1];
+          row[2] = v[2];
+          row[3] = v[3];
+        } else {
+          const merged = fields[name].slice();
+          for (let i = 0; i < 4; i++) {
+            if (v[i] !== undefined) merged[i] = v[i];
+          }
+          fields[name] = merged;
         }
-        fields[name] = merged;
         if (name === 'aRadius') radiusOverridden = true;
         if (name === 'aRadiusY') radiusYExplicit = true;
       }
