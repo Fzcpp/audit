@@ -6,12 +6,20 @@ use audit_core::{
     CAP_ZERO_COPY_ARENA, CORE_EXPORT_NAMES, KNOWN_CAPABILITIES, LINKED_CAPABILITIES,
     NAMESPACE_CAPABILITIES,
 };
+#[cfg(feature = "abi-v2")]
+use audit_core::{
+    anim, hit, svg, CAP_ANIM, CAP_HIT_TEST, CAP_RENDER_EXT, CAP_SVG, CAP_TEXT,
+};
 
 const ABI_MD: &str = include_str!("../ABI.md");
 const README_MD: &str = include_str!("../README.md");
+const CARGO_TOML: &str = include_str!("../Cargo.toml");
 
 const EXPECTED_TOTAL_EXPORTS: usize = 109;
 
+/// The 109-function core ABI v1 contract, independent of the active Cargo
+/// feature profile: under `abi-v2` the layout/render modules expose their 40
+/// / 50-name v2 tables, so the 13 additive v2 names are filtered back out.
 fn all_contract_exports() -> Vec<&'static str> {
     let mut names = Vec::with_capacity(EXPECTED_TOTAL_EXPORTS);
     names.extend_from_slice(&CORE_EXPORT_NAMES);
@@ -19,15 +27,22 @@ fn all_contract_exports() -> Vec<&'static str> {
     names.extend_from_slice(style::EXPORT_NAMES);
     names.extend_from_slice(render_plan::EXPORT_NAMES);
     names.extend_from_slice(font::EXPORT_NAMES);
+    #[cfg(feature = "abi-v2")]
+    names.retain(|name| {
+        !ABI_V2_ADDED_LAYOUT_EXPORTS.contains(name)
+            && !ABI_V2_ADDED_RENDER_EXPORTS.contains(name)
+    });
     names
 }
 
+#[cfg(not(feature = "abi-v2"))]
 #[test]
 fn core_abi_version_is_one() {
     assert_eq!(ABI_VERSION, 1);
     assert_eq!(air_core_abi_version(), 1);
 }
 
+#[cfg(not(feature = "abi-v2"))]
 #[test]
 fn linked_capabilities_are_canonical_mask_and_within_known_mask() {
     let capabilities = air_core_capabilities();
@@ -49,6 +64,7 @@ fn linked_capabilities_are_canonical_mask_and_within_known_mask() {
     assert_eq!(NAMESPACE_CAPABILITIES.count_ones(), 4);
 }
 
+#[cfg(not(feature = "abi-v2"))]
 #[test]
 fn namespace_export_lists_match_linked_kernel_embed_tables() {
     let set = |names: &[&'static str]| names.iter().copied().collect::<BTreeSet<_>>();
@@ -71,6 +87,7 @@ fn namespace_export_lists_match_linked_kernel_embed_tables() {
     assert_eq!(font::core_embed::EXPORTS.len(), 15);
 }
 
+#[cfg(not(feature = "abi-v2"))]
 #[test]
 fn namespace_init_and_force_link_are_idempotent_and_retain_exports() {
     assert_eq!(layout::force_link(), layout::EXPORT_NAMES.len());
@@ -103,6 +120,7 @@ fn namespace_init_and_force_link_are_idempotent_and_retain_exports() {
     assert_eq!(air_core_capabilities(), 0x7e);
 }
 
+#[cfg(not(feature = "abi-v2"))]
 #[test]
 fn capability_bits_are_single_distinct_bits_matching_namespace_modules() {
     // Canonical mapping (M102/M110/M113/M114/M99 majority):
@@ -141,6 +159,7 @@ fn capability_bits_are_single_distinct_bits_matching_namespace_modules() {
     assert_eq!(font::CAPABILITY_BIT, CAP_FONT);
 }
 
+#[cfg(not(feature = "abi-v2"))]
 #[test]
 fn namespace_export_counts_match_union_contract() {
     assert_eq!(CORE_EXPORT_NAMES.len(), 2);
@@ -158,6 +177,7 @@ fn namespace_export_counts_match_union_contract() {
     );
 }
 
+#[cfg(not(feature = "abi-v2"))]
 #[test]
 fn union_has_109_unique_export_names_with_namespace_prefixes() {
     let names = all_contract_exports();
@@ -238,8 +258,17 @@ fn abi_md_documents_every_contract_export() {
 
 #[test]
 fn abi_md_mentions_only_known_export_identifiers() {
-    let known: BTreeSet<&str> = all_contract_exports().into_iter().collect();
-    let prefixes = ["air_core_", "air_layout_", "air_style_", "air_render_", "fs_"];
+    let known: BTreeSet<&str> = abi_v2_function_exports().into_iter().collect();
+    let prefixes = [
+        "air_core_",
+        "air_layout_",
+        "air_style_",
+        "air_render_",
+        "fs_",
+        "air_hit_",
+        "air_svg_",
+        "air_anim_",
+    ];
     for token in ABI_MD.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')) {
         if token.is_empty() {
             continue;
@@ -248,7 +277,7 @@ fn abi_md_mentions_only_known_export_identifiers() {
             if token.starts_with(prefix) && token.len() > prefix.len() {
                 assert!(
                     known.contains(token),
-                    "ABI.md mentions export-like identifier `{token}` outside the 109-function contract"
+                    "ABI.md mentions export-like identifier `{token}` outside the 154-function v1+v2 contract"
                 );
                 break;
             }
@@ -256,6 +285,7 @@ fn abi_md_mentions_only_known_export_identifiers() {
     }
 }
 
+#[cfg(not(feature = "abi-v2"))]
 #[test]
 fn linked_namespaces_answer_through_the_shared_core() {
     assert_eq!(layout::core_embed::abi_version(), 2);
@@ -471,7 +501,8 @@ fn abi_v2_capability_mask_is_bits_one_through_eleven() {
         CAP_LAYOUT | CAP_STYLE | CAP_RENDER_PLAN | CAP_FONT | CAP_SHARED_MEMORY | CAP_ZERO_COPY_ARENA;
     assert_eq!(v1_mask, 0x7e);
     assert_eq!(CAP_RESERVED_BIT0, 0x01);
-    assert_eq!(CAP_LAYOUT | CAP_STYLE | CAP_RENDER_PLAN | CAP_FONT, NAMESPACE_CAPABILITIES);
+    let v1_namespace_bits = CAP_LAYOUT | CAP_STYLE | CAP_RENDER_PLAN | CAP_FONT;
+    assert_eq!(v1_namespace_bits, 0x1e);
 
     assert_eq!(ABI_V2_CAP_TEXT, 0x80);
     assert_eq!(ABI_V2_CAP_HIT_TEST, 0x100);
@@ -501,5 +532,277 @@ fn abi_v2_capability_mask_is_bits_one_through_eleven() {
         assert_eq!(bit.count_ones(), 1, "v2 feature bit must be a single bit");
         assert_eq!(bit & v1_mask, 0, "v2 feature bit must not overlap v1 bits");
         assert_eq!(bit & ABI_V2_KNOWN_CAPABILITIES, bit);
+    }
+}
+
+#[test]
+fn cargo_feature_abi_v2_is_default_off_and_wires_kernel_features() {
+    assert!(CARGO_TOML.contains("default = []"), "abi-v2 must stay default off");
+    assert!(CARGO_TOML.contains("abi-v2 = ["), "abi-v2 feature must be declared");
+    for needle in [
+        "\"audit-layout-kernel/abi-v2\"",
+        "\"audit-render-plan-kernel/abi-v2\"",
+        "\"audit-hit-kernel/wasm-abi\"",
+        "\"audit-svg-kernel/wasm-abi\"",
+        "\"audit-svg-kernel/core-embed\"",
+        "\"audit-anim-kernel/wasm-abi\"",
+    ] {
+        assert!(
+            CARGO_TOML.contains(needle),
+            "Cargo.toml abi-v2 feature must enable {needle}"
+        );
+    }
+    for crate_name in ["audit-hit-kernel", "audit-svg-kernel", "audit-anim-kernel"] {
+        let needle = format!(
+            "{crate_name} = {{ path = \"../{crate_name}\", default-features = false }}"
+        );
+        assert!(
+            CARGO_TOML.contains(&needle),
+            "Cargo.toml must link {crate_name} with default-features = false"
+        );
+    }
+}
+
+#[test]
+fn abi_md_and_readme_document_v2_profile() {
+    for name in abi_v2_function_exports() {
+        let call = format!("{name}(");
+        assert!(
+            ABI_MD.contains(&call),
+            "ABI.md must document v2 export `{name}` with its signature"
+        );
+    }
+    for needle in [
+        "154",
+        "157",
+        "0xffe",
+        "0x80",
+        "0x100",
+        "0x200",
+        "0x400",
+        "0x800",
+        "CAP_TEXT",
+        "CAP_HIT_TEST",
+        "CAP_SVG",
+        "CAP_ANIM",
+        "CAP_RENDER_EXT",
+        "KNOWN_CAPABILITIES",
+        "abi-v2",
+        "dist-v2",
+    ] {
+        assert!(ABI_MD.contains(needle), "ABI.md must document v2 token {needle}");
+    }
+    for needle in ["abi-v2", "dist-v2", "157", "0xffe"] {
+        assert!(README_MD.contains(needle), "README.md must mention v2 token {needle}");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Core ABI v2 live linkage (Cargo feature `abi-v2`, default off): pins the
+// active module export tables, capability mask and namespace init hooks. Only
+// compiled when the feature is enabled; the default-feature build keeps the
+// v1 tests above authoritative.
+// ---------------------------------------------------------------------------
+
+#[cfg(feature = "abi-v2")]
+mod abi_v2_linked {
+    use super::*;
+
+    #[test]
+    fn abi_v2_core_exports_report_version_two_and_capabilities_0xffe() {
+        assert_eq!(ABI_VERSION, 2);
+        assert_eq!(air_core_abi_version(), 2);
+        assert_eq!(air_core_capabilities(), 0xffe);
+        assert_eq!(LINKED_CAPABILITIES, 0xffe);
+        assert_eq!(KNOWN_CAPABILITIES, 0xffe);
+        assert_eq!(LINKED_CAPABILITIES, KNOWN_CAPABILITIES);
+        assert_eq!(LINKED_CAPABILITIES, ABI_V2_KNOWN_CAPABILITIES);
+        assert_eq!(LINKED_CAPABILITIES & CAP_RESERVED_BIT0, 0, "bit 0 is reserved");
+        assert_eq!(LINKED_CAPABILITIES & !KNOWN_CAPABILITIES, 0);
+        assert_eq!(KNOWN_CAPABILITIES.count_ones(), 11);
+        assert_eq!(CAP_TEXT, ABI_V2_CAP_TEXT);
+        assert_eq!(CAP_HIT_TEST, ABI_V2_CAP_HIT_TEST);
+        assert_eq!(CAP_SVG, ABI_V2_CAP_SVG);
+        assert_eq!(CAP_ANIM, ABI_V2_CAP_ANIM);
+        assert_eq!(CAP_RENDER_EXT, ABI_V2_CAP_RENDER_EXT);
+        assert_eq!(CAP_TEXT, 0x80);
+        assert_eq!(CAP_HIT_TEST, 0x100);
+        assert_eq!(CAP_SVG, 0x200);
+        assert_eq!(CAP_ANIM, 0x400);
+        assert_eq!(CAP_RENDER_EXT, 0x800);
+        assert_eq!(
+            NAMESPACE_CAPABILITIES,
+            CAP_LAYOUT | CAP_STYLE | CAP_RENDER_PLAN | CAP_FONT | CAP_HIT_TEST | CAP_SVG | CAP_ANIM
+        );
+        assert_eq!(NAMESPACE_CAPABILITIES, 0x71e);
+        assert_eq!(NAMESPACE_CAPABILITIES.count_ones(), 7);
+        assert_eq!(
+            LINKED_CAPABILITIES,
+            CAP_LAYOUT
+                | CAP_STYLE
+                | CAP_RENDER_PLAN
+                | CAP_FONT
+                | CAP_SHARED_MEMORY
+                | CAP_ZERO_COPY_ARENA
+                | CAP_TEXT
+                | CAP_HIT_TEST
+                | CAP_SVG
+                | CAP_ANIM
+                | CAP_RENDER_EXT
+        );
+        assert_eq!(CAP_HIT_TEST | CAP_SVG | CAP_ANIM, 0x700);
+    }
+
+    #[test]
+    fn abi_v2_namespace_tables_match_linked_kernels_and_union_is_154() {
+        let set = |names: &[&'static str]| names.iter().copied().collect::<BTreeSet<_>>();
+        assert_eq!(set(layout::EXPORT_NAMES), set(&layout::core_embed::EXPORTS));
+        assert_eq!(
+            set(style::EXPORT_NAMES),
+            set(&style::core_embed::ABI_FUNCTION_EXPORTS)
+        );
+        assert_eq!(
+            set(render_plan::EXPORT_NAMES),
+            set(&render_plan::core_embed::EXPORT_FUNCTION_NAMES)
+        );
+        assert_eq!(set(font::EXPORT_NAMES), set(&font::core_embed::EXPORTS));
+        assert_eq!(
+            set(hit::EXPORT_NAMES),
+            set(&hit::core_embed::EXPORT_FUNCTION_NAMES)
+        );
+        assert_eq!(
+            set(svg::EXPORT_NAMES),
+            set(&svg::core_embed::EXPORT_FUNCTION_NAMES)
+        );
+        assert_eq!(
+            set(anim::EXPORT_NAMES),
+            set(&anim::core_embed::EXPORT_FUNCTION_NAMES)
+        );
+
+        assert_eq!(layout::EXPORT_NAMES.len(), 40);
+        assert_eq!(style::EXPORT_NAMES.len(), 15);
+        assert_eq!(render_plan::EXPORT_NAMES.len(), 50);
+        assert_eq!(font::EXPORT_NAMES.len(), 15);
+        assert_eq!(hit::EXPORT_NAMES.len(), 11);
+        assert_eq!(svg::EXPORT_NAMES.len(), 9);
+        assert_eq!(anim::EXPORT_NAMES.len(), 12);
+        assert_eq!(layout::core_embed::EXPORTS.len(), 40);
+        assert_eq!(render_plan::core_embed::EXPORT_FUNCTION_NAMES.len(), 50);
+        assert_eq!(hit::core_embed::EXPORT_FUNCTION_NAMES.len(), 11);
+        assert_eq!(svg::core_embed::EXPORT_FUNCTION_NAMES.len(), 9);
+        assert_eq!(anim::core_embed::EXPORT_FUNCTION_NAMES.len(), 12);
+
+        let mut union: Vec<&'static str> = Vec::with_capacity(ABI_V2_EXPECTED_FUNCTION_EXPORTS);
+        union.extend_from_slice(&CORE_EXPORT_NAMES);
+        union.extend_from_slice(layout::EXPORT_NAMES);
+        union.extend_from_slice(style::EXPORT_NAMES);
+        union.extend_from_slice(render_plan::EXPORT_NAMES);
+        union.extend_from_slice(font::EXPORT_NAMES);
+        union.extend_from_slice(hit::EXPORT_NAMES);
+        union.extend_from_slice(svg::EXPORT_NAMES);
+        union.extend_from_slice(anim::EXPORT_NAMES);
+        assert_eq!(union.len(), ABI_V2_EXPECTED_FUNCTION_EXPORTS);
+        let unique: BTreeSet<&str> = union.iter().copied().collect();
+        assert_eq!(unique.len(), ABI_V2_EXPECTED_FUNCTION_EXPORTS);
+        assert_eq!(set(&union), set(&abi_v2_function_exports()));
+
+        for name in hit::EXPORT_NAMES {
+            assert!(name.starts_with("air_hit_"), "hit export {name} prefix");
+        }
+        for name in svg::EXPORT_NAMES {
+            assert!(name.starts_with("air_svg_"), "svg export {name} prefix");
+        }
+        for name in anim::EXPORT_NAMES {
+            assert!(name.starts_with("air_anim_"), "anim export {name} prefix");
+        }
+        assert_eq!(hit::CAPABILITY_BIT, CAP_HIT_TEST);
+        assert_eq!(svg::CAPABILITY_BIT, CAP_SVG);
+        assert_eq!(anim::CAPABILITY_BIT, CAP_ANIM);
+    }
+
+    #[test]
+    fn abi_v2_namespace_init_force_link_and_live_exports() {
+        assert_eq!(layout::force_link(), layout::EXPORT_NAMES.len());
+        assert_eq!(layout::force_link(), 40);
+        assert_eq!(layout::init(), layout::core_embed::V2_ABI_VERSION);
+        assert_eq!(layout::init(), 2);
+
+        style::force_link();
+        style::force_link();
+        style::init();
+        style::init();
+        assert_eq!(style::core_embed::abi_version(), 1);
+
+        assert_eq!(render_plan::init(), 0);
+        assert_eq!(render_plan::init(), 0);
+        let render_symbols = render_plan::core_embed::export_symbols();
+        assert_eq!(render_symbols.len(), 50);
+        let render_addresses: BTreeSet<usize> =
+            render_symbols.iter().map(|s| s.address).collect();
+        assert_eq!(render_addresses.len(), 50, "render exports must be distinct");
+        assert!(render_addresses.iter().all(|&address| address != 0));
+
+        font::init();
+        font::init();
+
+        assert_eq!(hit::init(), 0);
+        assert_eq!(hit::init(), 0);
+        let hit_symbols = hit::core_embed::export_symbols();
+        assert_eq!(hit_symbols.len(), 11);
+        let hit_addresses: BTreeSet<usize> = hit_symbols.iter().map(|s| s.address).collect();
+        assert_eq!(hit_addresses.len(), 11, "hit exports must be distinct");
+        assert!(hit_addresses.iter().all(|&address| address != 0));
+
+        svg::init();
+        svg::init();
+
+        assert_eq!(anim::init(), 0);
+        assert_eq!(anim::init(), 0);
+        let anim_symbols = anim::core_embed::export_symbols();
+        assert_eq!(anim_symbols.len(), 12);
+        let anim_addresses: BTreeSet<usize> = anim_symbols.iter().map(|s| s.address).collect();
+        assert_eq!(anim_addresses.len(), 12, "anim exports must be distinct");
+        assert!(anim_addresses.iter().all(|&address| address != 0));
+
+        assert_eq!(air_core_abi_version(), 2);
+        assert_eq!(air_core_capabilities(), 0xffe);
+
+        // Namespace ABI versions through the linked exports.
+        assert_eq!(layout::core_embed::abi_version(), 2);
+        assert_eq!(style::core_embed::abi_version(), 1);
+        assert_eq!(render_plan::core_embed::ABI_VERSION, 3);
+        assert_eq!(audit_hit_kernel::wasm_abi::air_hit_abi_version(), 1);
+        assert_eq!(audit_svg_kernel::wasm_abi::air_svg_abi_version(), 1);
+        assert_eq!(audit_anim_kernel::wasm_abi::air_anim_abi_version(), 1);
+        assert_eq!(hit::core_embed::ABI_VERSION, 1);
+        assert_eq!(svg::core_embed::ABI_VERSION, 1);
+        assert_eq!(anim::core_embed::ABI_VERSION, 1);
+
+        // Additive layout/render v2 exports are live and callable.
+        assert_eq!(audit_layout_kernel::v2_abi::air_layout_glyphs_stride(), 64);
+        assert_eq!(
+            audit_render_plan_kernel::wasm_abi::air_render_clip_table_height(0),
+            0
+        );
+
+        // Session lifecycle through the three new namespaces.
+        let hit_handle = audit_hit_kernel::wasm_abi::air_hit_session_new();
+        assert_ne!(hit_handle, 0);
+        assert_eq!(
+            audit_hit_kernel::wasm_abi::air_hit_session_free(hit_handle),
+            0
+        );
+        let svg_handle = audit_svg_kernel::wasm_abi::air_svg_session_new();
+        assert_ne!(svg_handle, 0);
+        assert_eq!(
+            audit_svg_kernel::wasm_abi::air_svg_session_free(svg_handle),
+            0
+        );
+        let anim_handle = audit_anim_kernel::wasm_abi::air_anim_session_new();
+        assert_ne!(anim_handle, 0);
+        assert_eq!(
+            audit_anim_kernel::wasm_abi::air_anim_session_free(anim_handle),
+            0
+        );
     }
 }
