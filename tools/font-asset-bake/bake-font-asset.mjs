@@ -297,8 +297,12 @@ function readWasmBytes(options) {
  *                  xHeight export, so null sentinel + HAS_XHEIGHT clear)
  *   prohibitStartIntervals / prohibitEndIntervals (default: derived from
  *                  buildLineBreakProhibitIntervals() single source)
+ *
+ * `bakeFontAssetSync` is the synchronous implementation (the pinned shaper is
+ * instantiated synchronously from wasmBytes); `bakeFontAsset` keeps the async
+ * API and returns the same result.
  */
-export async function bakeFontAsset(options = {}) {
+export function bakeFontAssetSync(options = {}) {
   if (options == null || typeof options !== 'object') {
     throw new TypeError('bakeFontAsset options must be an object');
   }
@@ -453,6 +457,10 @@ export async function bakeFontAsset(options = {}) {
     byteLength: bytes.byteLength,
   };
   return { asset, bytes, meta };
+}
+
+export async function bakeFontAsset(options = {}) {
+  return bakeFontAssetSync(options);
 }
 
 /**

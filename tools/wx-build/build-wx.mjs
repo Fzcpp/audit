@@ -64,6 +64,7 @@ import {
   WX_ENTRY_AUDIT_ENGINE_SUBPACKAGE,
   WX_ENTRY_AUDIT_WASM_PATHS,
   WX_ENTRY_AUDIT_WASM_SUBPACKAGE,
+  WX_ENTRY_DEFAULT_FONT_ASSET_PATH,
   WX_ENTRY_DEFAULT_FONT_FAMILY,
   WX_ENTRY_DEFAULT_FONT_WASM_PATH,
   WX_ENTRY_DEFAULT_KEYFRAMES_PATH,
@@ -78,6 +79,20 @@ import {
   scanHtmlCssSources,
 } from '../air-compiler/bake-rules.mjs';
 import { decodePrecompiledRules } from '../air-compiler/precompiled-rules.mjs';
+import {
+  DEFAULT_FAF1_KERN_SCOPE,
+  DEFAULT_FAF1_KERN_TOP_N,
+  bakeFontAssetSync,
+} from '../font-asset-bake/bake-font-asset.mjs';
+import {
+  codePointInIntervals,
+  decodeFontAsset,
+} from '../font-asset-bake/font-asset-format.mjs';
+import {
+  extractCharsetFromSite,
+  normalizeCharset,
+  unionCharsets,
+} from '../air-font-bake/charset.mjs';
 import {
   AUDIT_WASM_PACKAGE_PATHS,
   LEGACY_TYPORA_WASM_BASENAME,
@@ -110,6 +125,7 @@ export const WX_BUILD_AIR_FONT_WASM_PATH = WX_ENTRY_DEFAULT_FONT_WASM_PATH;
 export const WX_BUILD_AIR_TEMPLATE_PATH = WX_ENTRY_DEFAULT_TEMPLATE_PATH;
 export const WX_BUILD_AIR_RULES_PATH = WX_ENTRY_DEFAULT_RULES_PATH;
 export const WX_BUILD_AIR_KEYFRAMES_PATH = WX_ENTRY_DEFAULT_KEYFRAMES_PATH;
+export const WX_BUILD_AIR_FONT_ASSET_PATH = WX_ENTRY_DEFAULT_FONT_ASSET_PATH;
 export const WX_BUILD_AIR_KEYFRAMES_FORMAT = WX_ENTRY_KEYFRAMES_FORMAT;
 export const WX_BUILD_ENGINE_GLOBAL_KEY = ENGINE_BUNDLE_GLOBAL_KEY;
 export const WX_BUILD_DEFAULT_ENGINE_ENTRY = 'tools/wx-build/engine-entry.mjs';
@@ -804,6 +820,151 @@ function resolvePrebakedRulesAsset(options, templates, templateHtmlAsset, cwdAbs
   };
 }
 
+// Phase F F-4: build-time FontAsset (FAF1) baking. A host TTF font source
+// (subpackageFontSource or main fontSource) plus a siteDir charset source
+// (extractCharsetFromSite: static text + printable ASCII, control chars
+// excluded) bakes an FAF1 asset whose advances/kerns/metrics are measured by
+// the real shaper wasm (never guessed). Explicit fontAssetBake:true also
+// allows deriving the charset from the template HTML when no siteDir is given.
+// Missing glyph coverage or bake/shaper failures fail the build closed.
+function resolveBakedFontAsset(options, templates, mainFontAsset, subpackageFont, templateHtmlAsset, cwdAbs) {
+  if (options.fontAssetBake === false) return null;
+  if (!Array.isArray(templates) || templates.length === 0) return null;
+  let fontSource = null;
+  let targetGameIds = null;
+  if (subpackageFont && subpackageFont.sourcePath) {
+    fontSource = {
+      absPath: subpackageFont.sourcePath,
+      relPath: toPosix(path.relative(cwdAbs, subpackageFont.sourcePath)),
+      kind: 'subpackageFontSource',
+    };
+    targetGameIds = [subpackageFont.gameId];
+  } else if (mainFontAsset && mainFontAsset.sourcePath) {
+    fontSource = {
+      absPath: mainFontAsset.sourcePath,
+      relPath: toPosix(path.relative(cwdAbs, mainFontAsset.sourcePath)),
+      kind: 'fontSource',
+    };
+    targetGameIds = templates.map((t) => t.gameId);
+  }
+  if (!fontSource) {
+    if (options.fontAssetBake === true) {
+      throw new WxBuildError(
+        'options.fontAssetBake requires a host font source (options.subpackageFontSource/--subpackage-font-source or options.fontSource/--font)',
+        'WX_BUILD_INVALID_FONT_ASSET',
+      );
+    }
+    return null;
+  }
+  const hasSiteDir = options.siteDir !== undefined && options.siteDir !== null;
+  if (!hasSiteDir && options.fontAssetBake !== true) return null;
+  let baseCodePoints;
+  let charsetSource;
+  let siteDirPath = null;
+  if (hasSiteDir) {
+    if (typeof options.siteDir !== 'string' || !options.siteDir.trim()) {
+      throw new WxBuildError('options.siteDir (--site) must be a non-empty site directory path', 'WX_BUILD_INVALID_FONT_ASSET');
+    }
+    siteDirPath = path.resolve(cwdAbs, options.siteDir);
+    let extracted;
+    try {
+      extracted = extractCharsetFromSite(siteDirPath, { excludeControlChars: true });
+    } catch (e) {
+      throw new WxBuildError(
+        `options.siteDir (--site) "${options.siteDir}": failed to extract font charset: ${e && e.message ? e.message : String(e)}`,
+        'WX_BUILD_INVALID_FONT_ASSET',
+      );
+    }
+    baseCodePoints = extracted.codePoints;
+    charsetSource = `site:${toPosix(path.relative(cwdAbs, siteDirPath)) || '.'}`;
+  } else if (templateHtmlAsset && templateHtmlAsset.bytes) {
+    const htmlText = Buffer.from(templateHtmlAsset.bytes).toString('utf8');
+    baseCodePoints = normalizeCharset(htmlText, { includeAsciiPrintable: true, excludeControlChars: true });
+    charsetSource = `template:${templateHtmlAsset.source}`;
+  } else {
+    throw new WxBuildError(
+      'options.fontAssetBake: true requires options.siteDir (--site <dir>) or a template source to derive the font charset',
+      'WX_BUILD_INVALID_FONT_ASSET',
+    );
+  }
+  let codePoints = baseCodePoints.slice();
+  if (options.fontAssetExtraChars !== undefined && options.fontAssetExtraChars !== null) {
+    const extra = options.fontAssetExtraChars;
+    const validExtra = typeof extra === 'string'
+      || Array.isArray(extra)
+      || (typeof extra === 'object' && typeof extra[Symbol.iterator] === 'function');
+    if (!validExtra) {
+      throw new WxBuildError('options.fontAssetExtraChars must be a string or an array/iterable of code points or characters', 'WX_BUILD_INVALID_FONT_ASSET');
+    }
+    try {
+      codePoints = unionCharsets([codePoints, extra], { excludeControlChars: true }).codePoints;
+    } catch (e) {
+      throw new WxBuildError(`options.fontAssetExtraChars is invalid: ${e && e.message ? e.message : String(e)}`, 'WX_BUILD_INVALID_FONT_ASSET');
+    }
+  }
+  if (codePoints.length === 0) {
+    throw new WxBuildError('font charset resolved to an empty code point set', 'WX_BUILD_INVALID_FONT_ASSET');
+  }
+  let baked;
+  try {
+    baked = bakeFontAssetSync({
+      fontPath: fontSource.absPath,
+      codePoints,
+      kernScope: options.fontAssetKernScope !== undefined ? options.fontAssetKernScope : DEFAULT_FAF1_KERN_SCOPE,
+      kernTopN: options.fontAssetKernTopN !== undefined ? options.fontAssetKernTopN : DEFAULT_FAF1_KERN_TOP_N,
+    });
+  } catch (e) {
+    throw new WxBuildError(
+      `font asset bake failed for ${fontSource.kind} "${fontSource.relPath}": ${e && e.message ? e.message : String(e)}`,
+      'WX_BUILD_FONT_ASSET_BAKE_FAILED',
+    );
+  }
+  let decoded;
+  try {
+    decoded = decodeFontAsset(baked.bytes);
+  } catch (e) {
+    throw new WxBuildError(
+      `font asset bake produced invalid FAF1 bytes: ${e && e.message ? e.message : String(e)}`,
+      'WX_BUILD_FONT_ASSET_BAKE_FAILED',
+    );
+  }
+  const missing = codePoints.filter((cp) => !codePointInIntervals(decoded.coverageIntervals, cp));
+  if (missing.length > 0) {
+    const sample = missing.slice(0, 8).map((cp) => `U+${cp.toString(16).toUpperCase()}`).join(',');
+    throw new WxBuildError(
+      `font ${fontSource.relPath} lacks glyph coverage for ${missing.length} requested code point(s) from ${charsetSource}: ${sample}${missing.length > 8 ? ',...' : ''} (bake failed closed; extend the font or narrow the site charset)`,
+      'WX_BUILD_FONT_ASSET_MISSING_GLYPHS',
+    );
+  }
+  const bytes = Buffer.from(baked.bytes);
+  return {
+    format: 'FAF1',
+    formatVersion: 1,
+    fileName: WX_BUILD_AIR_FONT_ASSET_PATH,
+    bytes,
+    sha256: sha256Hex(bytes),
+    meta: baked.meta,
+    fontSizePx: decoded.fontSizePx,
+    unitsPerEm: decoded.unitsPerEm,
+    fontHash: decoded.fontHash,
+    glyphCount: decoded.glyphCount,
+    kernPairCount: decoded.kernPairs.length,
+    kernPoolSize: baked.meta.kernPoolSize,
+    kernScope: baked.meta.kernScope,
+    coverageIntervalCount: decoded.coverageIntervals.length,
+    coverageProbedCount: baked.meta.coverageProbedCount,
+    codePoints: codePoints.slice(),
+    codePointCount: codePoints.length,
+    charsetSource,
+    fontSource: fontSource.relPath,
+    fontSourcePath: fontSource.absPath,
+    fontSourceKind: fontSource.kind,
+    siteDirPath,
+    source: `baked:${charsetSource}+${fontSource.kind}:${fontSource.relPath}`,
+    gameIds: targetGameIds.slice(),
+  };
+}
+
 function resolveSubpackageFontAsset(options, templates, cwdAbs) {
   const hasPath = options.subpackageFontPath !== undefined && options.subpackageFontPath !== null;
   const hasSource = options.subpackageFontSource !== undefined && options.subpackageFontSource !== null;
@@ -933,6 +1094,7 @@ export function launcherGameJs(plan) {
   const fontPaths = {};
   const rulesPaths = {};
   const keyframesPaths = {};
+  const fontAssetPaths = {};
   for (const t of (plan && plan.templates ? plan.templates : [])) {
     // bootGame templatePath is relative to the subpackage root (games/<id>/).
     if (plan && plan.templateHtmlAsset) templatePaths[t.gameId] = WX_BUILD_AIR_TEMPLATE_PATH;
@@ -942,8 +1104,13 @@ export function launcherGameJs(plan) {
     }
     if (plan && typeof plan.fontPath === 'string' && plan.fontPath) fontPaths[t.gameId] = plan.fontPath;
     else if (plan && plan.subpackageFont && plan.subpackageFont.gameId === t.gameId) fontPaths[t.gameId] = plan.subpackageFont.dest;
+    if (plan && Array.isArray(plan.fontAssets)
+      && plan.fontAssets.some((asset) => asset.dest === `games/${t.gameId}/${WX_BUILD_AIR_FONT_ASSET_PATH}`)) {
+      fontAssetPaths[t.gameId] = WX_BUILD_AIR_FONT_ASSET_PATH;
+    }
   }
   const hasPrebakedRules = Object.keys(rulesPaths).length > 0;
+  const hasFontAssetPaths = Object.keys(fontAssetPaths).length > 0;
   const subpackageLoadLines = (pad, withAirBoot, withSubpackageFontProbe) => [
     `${pad}if (wxApi && typeof wxApi.loadSubpackage === 'function') {`,
     `${pad}  SUBPACKAGES.forEach(function (name) {`,
@@ -1124,6 +1291,9 @@ export function launcherGameJs(plan) {
       '        precompiledRulesPath: RULES_PATHS[name] || null,',
       '        keyframesPath: KEYFRAMES_PATHS[name] || null,',
     ] : []),
+    ...(hasFontAssetPaths ? [
+      '        fontAssetPath: FONT_ASSET_PATHS[name] || null,',
+    ] : []),
     '        fontFamily: AIR_FONT_FAMILY,',
     '        fontWasmPackagePath: AIR_FONT_WASM_PATH',
     '      };',
@@ -1294,6 +1464,9 @@ export function launcherGameJs(plan) {
       ...(hasPrebakedRules ? [
         `  var RULES_PATHS = ${JSON.stringify(rulesPaths)};`,
         `  var KEYFRAMES_PATHS = ${JSON.stringify(keyframesPaths)};`,
+      ] : []),
+      ...(hasFontAssetPaths ? [
+        `  var FONT_ASSET_PATHS = ${JSON.stringify(fontAssetPaths)};`,
       ] : []),
       `  var FONT_PATHS = ${JSON.stringify(fontPaths)};`,
       `  var AIR_FONT_FAMILY = ${JSON.stringify(WX_BUILD_AIR_FONT_FAMILY)};`,
@@ -1971,9 +2144,36 @@ export function planWxBuild(options = {}) {
   const fontPath = fontAsset ? fontAsset.dest : (options.fontPath ? validateFontPath(options.fontPath) : null);
   const subpackageFont = resolveSubpackageFontAsset(options, templates, cwdAbs);
   const subpackageFontPath = subpackageFont ? subpackageFont.dest : null;
-  const fontAssets = collectFontAssets(options, templates, cwdAbs);
   const templateHtmlAsset = resolveTemplateHtmlAsset(options, templates, cwdAbs);
   const prebakedRules = resolvePrebakedRulesAsset(options, templates, templateHtmlAsset, cwdAbs);
+  const bakedFontAsset = resolveBakedFontAsset(options, templates, fontAsset, subpackageFont, templateHtmlAsset, cwdAbs);
+  const explicitFontAssets = collectFontAssets(options, templates, cwdAbs);
+  let fontAssets = explicitFontAssets;
+  let bakedFontAssetPlan = null;
+  if (bakedFontAsset) {
+    const dests = bakedFontAsset.gameIds.map((gameId) => `games/${gameId}/${WX_BUILD_AIR_FONT_ASSET_PATH}`);
+    for (const dest of dests) {
+      if (explicitFontAssets.some((asset) => asset.dest === dest)) {
+        throw new WxBuildError(
+          `options.fontAssets already declares "${dest}"; remove the explicit entry or disable auto-bake (options.fontAssetBake:false / --no-font-asset-bake)`,
+          'WX_BUILD_INVALID_FONT_ASSET',
+        );
+      }
+    }
+    const rawExplicit = Array.isArray(options.fontAssets) ? options.fontAssets : [];
+    fontAssets = collectFontAssets({
+      ...options,
+      fontAssets: [
+        ...rawExplicit,
+        ...bakedFontAsset.gameIds.map((gameId) => ({
+          bytes: bakedFontAsset.bytes,
+          fileName: WX_BUILD_AIR_FONT_ASSET_PATH,
+          subpackage: gameId,
+        })),
+      ],
+    }, templates, cwdAbs);
+    bakedFontAssetPlan = { ...bakedFontAsset, dests };
+  }
   const engineBundle = resolveEngineBundlePlan(options, cwdAbs);
   const subpackages = templates.map((t) => ({ name: t.gameId, root: `games/${t.gameId}` }));
   if (engineBundle) {
@@ -1989,7 +2189,7 @@ export function planWxBuild(options = {}) {
     ...wasmAssets.map((asset, index) => ({ dest: asset.dest, label: `options.wasmUrl[${index}] (--wasm-out)` })),
     ...(fontPath ? [{ dest: fontPath, label: 'options.fontPath (--font-out)' }] : []),
     ...(subpackageFontPath ? [{ dest: subpackageFontPath, label: 'options.subpackageFontPath (--subpackage-font)' }] : []),
-    ...fontAssets.map((asset, index) => ({ dest: asset.dest, label: `options.fontAssets[${index}]` })),
+    ...fontAssets.map((asset, index) => ({ dest: asset.dest, label: bakedFontAssetPlan && bakedFontAssetPlan.dests.includes(asset.dest) ? `baked fontAsset (${asset.dest})` : `options.fontAssets[${index}]` })),
     ...(engineBundle ? [{ dest: engineBundle.dest, label: 'shared engine bundle' }] : []),
     ...(prebakedRules ? templates.flatMap((t) => [
       { dest: `games/${t.gameId}/${WX_BUILD_AIR_RULES_PATH}`, label: 'precompiled rules (APR1)' },
@@ -2003,6 +2203,8 @@ export function planWxBuild(options = {}) {
     ...fontAssets.map((a) => a.sourcePath),
     templateHtmlAsset && templateHtmlAsset.sourcePath ? templateHtmlAsset.sourcePath : null,
     prebakedRules && prebakedRules.inputPath ? prebakedRules.inputPath : null,
+    bakedFontAssetPlan ? bakedFontAssetPlan.fontSourcePath : null,
+    bakedFontAssetPlan && bakedFontAssetPlan.siteDirPath ? bakedFontAssetPlan.siteDirPath : null,
     engineBundle ? engineBundle.entryAbs : null,
   ].filter(Boolean);
   assertSafeOutDir({
@@ -2026,6 +2228,7 @@ export function planWxBuild(options = {}) {
     subpackageFont,
     fontAssets,
     fontAssetSubpackage: options.fontAssetSubpackage || null,
+    bakedFontAsset: bakedFontAssetPlan,
     templateHtmlAsset,
     prebakedRules,
     subpackages,
@@ -2136,15 +2339,38 @@ export function buildWxPackage(options = {}) {
   }
   // M1460: FontAsset blobs (.faf1 / *.fontasset) land ONLY under their target
   // subpackage root games/<id>/… — never the main package (§3.4-3/§3.3.3).
+  const bakedFontAsset = plan.bakedFontAsset || null;
+  const bakedFontAssetDests = new Set(bakedFontAsset ? bakedFontAsset.dests : []);
+  const bakedFontAssetFields = () => (bakedFontAsset ? {
+    format: bakedFontAsset.format,
+    formatVersion: bakedFontAsset.formatVersion,
+    baked: true,
+    codePointCount: bakedFontAsset.codePointCount,
+    codePoints: bakedFontAsset.codePoints.slice(),
+    glyphCount: bakedFontAsset.glyphCount,
+    coverageIntervalCount: bakedFontAsset.coverageIntervalCount,
+    coverageProbedCount: bakedFontAsset.coverageProbedCount,
+    kernScope: bakedFontAsset.kernScope,
+    kernPairCount: bakedFontAsset.kernPairCount,
+    kernPoolSize: bakedFontAsset.kernPoolSize,
+    unitsPerEm: bakedFontAsset.unitsPerEm,
+    fontSizePx: bakedFontAsset.fontSizePx,
+    fontHash: bakedFontAsset.fontHash,
+    charsetSource: bakedFontAsset.charsetSource,
+    fontSource: bakedFontAsset.fontSource,
+  } : {});
   const fontAssetManifest = [];
   for (const asset of plan.fontAssets || []) {
     writeBytesFile(path.join(outDir, asset.dest), asset.bytes);
     written.push(asset.dest);
-    const source = asset.sourcePath
-      ? toPosix(path.relative(path.resolve(options.cwd || process.cwd()), asset.sourcePath))
-      : '(bytes)';
+    const isBaked = bakedFontAssetDests.has(asset.dest);
+    const source = isBaked
+      ? bakedFontAsset.source
+      : (asset.sourcePath
+        ? toPosix(path.relative(path.resolve(options.cwd || process.cwd()), asset.sourcePath))
+        : '(bytes)');
     copiedAssets.push({ kind: 'font-asset', source, dest: asset.dest, bytes: asset.bytes.byteLength });
-    fontAssetManifest.push({
+    const manifestEntry = {
       fileName: asset.fileName,
       gameId: asset.gameId,
       subpackage: asset.gameId,
@@ -2152,7 +2378,9 @@ export function buildWxPackage(options = {}) {
       bytes: asset.bytes.byteLength,
       sha256: sha256Hex(asset.bytes),
       source,
-    });
+    };
+    if (isBaked) Object.assign(manifestEntry, bakedFontAssetFields());
+    fontAssetManifest.push(manifestEntry);
   }
   if (plan.engineBundle) {
     writeTextFile(path.join(outDir, plan.engineBundle.dest), plan.engineBundle.code);
@@ -2214,6 +2442,15 @@ export function buildWxPackage(options = {}) {
         },
       };
     }
+    const fontAssetManifestEntry = bakedFontAsset && bakedFontAsset.gameIds.includes(item.gameId)
+      ? {
+        ...bakedFontAssetFields(),
+        relPath: `games/${item.gameId}/${WX_BUILD_AIR_FONT_ASSET_PATH}`,
+        bytes: bakedFontAsset.bytes.byteLength,
+        sha256: bakedFontAsset.sha256,
+        source: bakedFontAsset.source,
+      }
+      : null;
     air1Manifest.push({
       gameId: item.gameId,
       source: item.synthetic ? '(synthetic)' : toPosix(path.relative(path.resolve(options.cwd || process.cwd()), item.sourcePath)),
@@ -2221,6 +2458,7 @@ export function buildWxPackage(options = {}) {
       bytes: bytes.byteLength,
       templateHtml: templateHtmlManifest,
       precompiledRules: precompiledRulesManifest,
+      fontAsset: fontAssetManifestEntry,
     });
   }
 
@@ -2308,6 +2546,15 @@ export function buildWxPackage(options = {}) {
       source: plan.templateHtmlAsset.source,
       bytes: plan.templateHtmlAsset.bytes.byteLength,
       paths: plan.templates.map((t) => `games/${t.gameId}/${WX_BUILD_AIR_TEMPLATE_PATH}`),
+    }
+    : null;
+  buildInfo.fontAsset = bakedFontAsset
+    ? {
+      ...bakedFontAssetFields(),
+      source: bakedFontAsset.source,
+      bytes: bakedFontAsset.bytes.byteLength,
+      sha256: bakedFontAsset.sha256,
+      paths: bakedFontAsset.gameIds.map((gameId) => `games/${gameId}/${WX_BUILD_AIR_FONT_ASSET_PATH}`),
     }
     : null;
   buildInfo.precompiledRules = plan.prebakedRules
@@ -2428,6 +2675,8 @@ export function parseBuildWxArgs(argv) {
     siteDir: null,
     engineEntry: null,
     engineBundle: false,
+    fontAssetBake: null,
+    fontAssetExtraChars: null,
   };
   const needValue = (flag, idx) => {
     const v = argv[idx + 1];
@@ -2441,6 +2690,16 @@ export function parseBuildWxArgs(argv) {
     if (arg === '--synthetic') { options.synthetic = true; continue; }
     if (arg === '--no-gate') { options.noGate = true; continue; }
     if (arg === '--force') { options.force = true; continue; }
+    if (arg === '--font-asset-bake') {
+      if (options.fontAssetBake === false) throw new Error('option --font-asset-bake cannot be combined with --no-font-asset-bake');
+      options.fontAssetBake = true;
+      continue;
+    }
+    if (arg === '--no-font-asset-bake') {
+      if (options.fontAssetBake === true) throw new Error('option --no-font-asset-bake cannot be combined with --font-asset-bake');
+      options.fontAssetBake = false;
+      continue;
+    }
     const eq = arg.indexOf('=');
     const flag = eq > 0 && arg.startsWith('--') ? arg.slice(0, eq) : arg;
     if (flag === '--engine-bundle') {
@@ -2464,7 +2723,7 @@ export function parseBuildWxArgs(argv) {
       options.engineEntry = value;
       continue;
     }
-    if (flag === '--ir' || flag === '--templates' || flag === '--out' || flag === '--game' || flag === '--appid' || flag === '--wasm' || flag === '--wasm-out' || flag === '--font' || flag === '--font-out' || flag === '--probe-font' || flag === '--subpackage-font' || flag === '--subpackage-font-source' || flag === '--subpackage-probe-font' || flag === '--template-html' || flag === '--site') {
+    if (flag === '--ir' || flag === '--templates' || flag === '--out' || flag === '--game' || flag === '--appid' || flag === '--wasm' || flag === '--wasm-out' || flag === '--font' || flag === '--font-out' || flag === '--probe-font' || flag === '--subpackage-font' || flag === '--subpackage-font-source' || flag === '--subpackage-probe-font' || flag === '--template-html' || flag === '--site' || flag === '--font-asset-extra-chars') {
       let value;
       if (eq > 0 && arg.startsWith('--')) value = arg.slice(eq + 1);
       else { value = needValue(flag, i); i += 1; }
@@ -2514,6 +2773,9 @@ export function parseBuildWxArgs(argv) {
       } else if (flag === '--site') {
         if (options.siteDir) throw new Error('option --site may be specified only once');
         options.siteDir = value;
+      } else if (flag === '--font-asset-extra-chars') {
+        if (options.fontAssetExtraChars) throw new Error('option --font-asset-extra-chars may be specified only once');
+        options.fontAssetExtraChars = value;
       }
       continue;
     }
@@ -2682,6 +2944,15 @@ export function usageText() {
     '  bootGame reads both fail-closed and never silently falls back to CSS text',
     '  games/<id>/fonts/<name>.ttf (only with --subpackage-font) + optional',
     '  main-package --font/--probe-font asset',
+    '  games/<id>/font.faf1 (Phase F F-4 FontAsset: auto-baked with the real',
+    '  shaper wasm from a host TTF font source (--subpackage-font-source or',
+    '  --font) + the --site <dir> charset scan (static text + printable ASCII;',
+    '  --font-asset-extra-chars <chars> unions extra characters; --font-asset-bake',
+    '  enables template-text charset when no --site is given;',
+    '  --no-font-asset-bake disables auto-bake). Missing glyph coverage or bake',
+    '  errors fail the build closed. bootGame reads it fail-closed and injects',
+    '  fontAsset/fontAssetFamily/strictFontAsset (mutually exclusive with the',
+    '  explicit .ttf fontPath/fontFaces path)',
     '',    '--out safety: the target must not equal the working directory, be the',
     'filesystem root, or contain templates/inputs. A pre-existing non-empty',
     'directory without wx-build.marker.json is refused unless --force is',
@@ -2729,6 +3000,8 @@ export function runCli(argv, io = {}) {
       subpackageProbeFont: opts.subpackageProbeFont || undefined,
       templateHtmlSource: opts.templateHtmlSource || undefined,
       siteDir: opts.siteDir || undefined,
+      fontAssetBake: opts.fontAssetBake === null ? undefined : opts.fontAssetBake,
+      fontAssetExtraChars: opts.fontAssetExtraChars || undefined,
       engineEntry: opts.engineEntry || undefined,
       engineBundle: opts.engineBundle === false ? undefined : opts.engineBundle,
       outDir: opts.outDir || DEFAULT_OUT_DIR,
