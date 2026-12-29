@@ -1,17 +1,19 @@
-//! Render-plan namespace skeleton (`air_render_*`, 43 exports).
+//! Render-plan namespace (`air_render_*`, 43 exports) linked from
+//! `audit-render-plan-kernel` as an `rlib` dependency.
 //!
 //! Export contract source: `crates/audit-render-plan-kernel/src/wasm_abi.rs`
 //! (standalone ABI v3, 0 imports, 43 function exports + `memory` /
 //! `__data_end` / `__heap_base`; input/output row layouts are documented in
-//! `crates/audit-render-plan-kernel/ABI.md`). The render-plan kernel is
-//! embedded into this crate as an rlib in a later integration step; until
-//! then this module only pins the namespace export-name list and its
-//! capability bit.
+//! `crates/audit-render-plan-kernel/ABI.md`). The kernel's `core_embed` module
+//! is re-exported here; [`init`] touches the render-plan thread-local state
+//! and retains all 43 C ABI exports through LTO and wasm section GC.
 
-/// Capability bit set in `air_core_capabilities()` once this namespace is linked.
+pub use audit_render_plan_kernel::core_embed;
+
+/// Capability bit set in `air_core_capabilities()` while this namespace is linked.
 pub const CAPABILITY_BIT: u32 = crate::CAP_RENDER_PLAN;
 
-/// The 43 `air_render_*` exports that the unified core must preserve verbatim.
+/// The 43 `air_render_*` exports that the unified core preserves verbatim.
 pub const EXPORT_NAMES: &[&str] = &[
     "air_render_abi_version",
     "air_render_batch_count",
@@ -57,3 +59,10 @@ pub const EXPORT_NAMES: &[&str] = &[
     "air_render_unsupported_feature",
     "air_render_unsupported_node",
 ];
+
+/// Initialize the embedded render-plan kernel and retain its 43 C ABI exports.
+///
+/// Delegates to [`core_embed::init`]; idempotent and returns `0` (`STATUS_OK`).
+pub fn init() -> u32 {
+    core_embed::init()
+}

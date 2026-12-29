@@ -1,15 +1,18 @@
-//! Layout namespace skeleton (`air_layout_*`, 34 exports).
+//! Layout namespace (`air_layout_*`, 34 exports) linked from
+//! `audit-layout-kernel` as an `rlib` dependency.
 //!
 //! Export contract source: `crates/audit-layout-kernel/src/v2_abi.rs`
 //! (standalone ABI v2, 0 imports, 34 function exports + `memory` /
-//! `__data_end` / `__heap_base`). The layout kernel is embedded into this
-//! crate as an rlib in a later integration step; until then this module
-//! only pins the namespace export-name list and its capability bit.
+//! `__data_end` / `__heap_base`). The kernel's `core_embed` module is
+//! re-exported here; [`init`] and [`force_link`] retain all 34 C ABI exports
+//! through LTO and wasm section GC.
 
-/// Capability bit set in `air_core_capabilities()` once this namespace is linked.
+pub use audit_layout_kernel::core_embed;
+
+/// Capability bit set in `air_core_capabilities()` while this namespace is linked.
 pub const CAPABILITY_BIT: u32 = crate::CAP_LAYOUT;
 
-/// The 34 `air_layout_*` exports that the unified core must preserve verbatim.
+/// The 34 `air_layout_*` exports that the unified core preserves verbatim.
 pub const EXPORT_NAMES: &[&str] = &[
     "air_layout_abi_version",
     "air_layout_apply_delta",
@@ -46,3 +49,18 @@ pub const EXPORT_NAMES: &[&str] = &[
     "air_layout_touched_ranges_ptr",
     "air_layout_touched_stride",
 ];
+
+/// Retain every `air_layout_*` C ABI export in the unified core artifact.
+///
+/// Delegates to [`core_embed::force_link`]; returns the number of non-null
+/// retained symbols (`34`).
+pub fn force_link() -> usize {
+    core_embed::force_link()
+}
+
+/// Initialize the embedded layout kernel and return its ABI version (`2`).
+///
+/// Delegates to [`core_embed::init`]; idempotent.
+pub fn init() -> u32 {
+    core_embed::init()
+}

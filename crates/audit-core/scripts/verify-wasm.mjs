@@ -8,9 +8,130 @@ export const CORE_FUNCTION_EXPORTS = Object.freeze([
   'air_core_abi_version',
   'air_core_capabilities',
 ]);
+export const LAYOUT_FUNCTION_EXPORTS = Object.freeze([
+  'air_layout_abi_version',
+  'air_layout_apply_delta',
+  'air_layout_clip_count',
+  'air_layout_clip_ptr',
+  'air_layout_input_capacity',
+  'air_layout_input_ensure_capacity',
+  'air_layout_input_ptr',
+  'air_layout_lines_count',
+  'air_layout_lines_ptr',
+  'air_layout_lines_stride',
+  'air_layout_output_count',
+  'air_layout_output_ptr',
+  'air_layout_output_stride',
+  'air_layout_pseudo_count',
+  'air_layout_pseudo_ptr',
+  'air_layout_register_font_asset',
+  'air_layout_relayout',
+  'air_layout_relayout_viewport',
+  'air_layout_session_free',
+  'air_layout_session_new',
+  'air_layout_set_clip_shapes',
+  'air_layout_set_pseudo_specs',
+  'air_layout_set_side_tables',
+  'air_layout_set_tree',
+  'air_layout_set_tree_flat_styles',
+  'air_layout_stage_text_run',
+  'air_layout_sticky_count',
+  'air_layout_sticky_ptr',
+  'air_layout_touched_count',
+  'air_layout_touched_ptr',
+  'air_layout_touched_range_count',
+  'air_layout_touched_range_stride',
+  'air_layout_touched_ranges_ptr',
+  'air_layout_touched_stride',
+]);
+export const STYLE_FUNCTION_EXPORTS = Object.freeze([
+  'air_style_abi_version',
+  'air_style_errors_ptr',
+  'air_style_input_ensure',
+  'air_style_input_ptr',
+  'air_style_node_count',
+  'air_style_recomputed_count',
+  'air_style_register_rules',
+  'air_style_resolve',
+  'air_style_session_free',
+  'air_style_session_new',
+  'air_style_set_tree',
+  'air_style_side_bytes_len',
+  'air_style_side_bytes_ptr',
+  'air_style_side_row_count',
+  'air_style_styles_ptr',
+]);
+export const RENDER_FUNCTION_EXPORTS = Object.freeze([
+  'air_render_abi_version',
+  'air_render_batch_count',
+  'air_render_batch_stride_u32',
+  'air_render_batches_ptr',
+  'air_render_build',
+  'air_render_glyph_stride_u32',
+  'air_render_grad_table_len',
+  'air_render_grad_table_present',
+  'air_render_grad_table_ptr',
+  'air_render_grad_table_stop_count',
+  'air_render_grad_table_used_texels',
+  'air_render_grad_table_version',
+  'air_render_grad_table_width',
+  'air_render_gradient_stop_stride_u32',
+  'air_render_gradient_stride_u32',
+  'air_render_input_capacity_u32',
+  'air_render_input_ensure_capacity',
+  'air_render_instance_count',
+  'air_render_instance_stride_floats',
+  'air_render_instances_ptr',
+  'air_render_item_count',
+  'air_render_item_matrices_ptr',
+  'air_render_item_matrix_stride_floats',
+  'air_render_item_stride_floats',
+  'air_render_items_ptr',
+  'air_render_last_status',
+  'air_render_node_stride_u32',
+  'air_render_plan_version',
+  'air_render_protocol_error_len',
+  'air_render_protocol_error_ptr',
+  'air_render_run_stride_u32',
+  'air_render_session_free',
+  'air_render_session_new',
+  'air_render_set_gradients',
+  'air_render_set_styles',
+  'air_render_set_text',
+  'air_render_set_transforms',
+  'air_render_set_tree',
+  'air_render_set_viewport',
+  'air_render_style_stride_u32',
+  'air_render_transform_stride_u32',
+  'air_render_unsupported_feature',
+  'air_render_unsupported_node',
+]);
+export const FONT_FUNCTION_EXPORTS = Object.freeze([
+  'fs_advance_of',
+  'fs_ascender_px',
+  'fs_check_shaping',
+  'fs_descender_px',
+  'fs_fill_advances',
+  'fs_font_hash',
+  'fs_glyph_bbox',
+  'fs_input_capacity',
+  'fs_input_ensure_capacity',
+  'fs_input_ptr',
+  'fs_kern_of',
+  'fs_line_height_px',
+  'fs_output_ptr',
+  'fs_parse_face',
+  'fs_units_per_em',
+]);
+export const EXPECTED_FUNCTION_EXPORTS = Object.freeze([
+  ...CORE_FUNCTION_EXPORTS,
+  ...LAYOUT_FUNCTION_EXPORTS,
+  ...STYLE_FUNCTION_EXPORTS,
+  ...RENDER_FUNCTION_EXPORTS,
+  ...FONT_FUNCTION_EXPORTS,
+]);
 export const REQUIRED_LINKER_EXPORTS = Object.freeze(['memory', '__data_end', '__heap_base']);
 export const EXPECTED_ABI_VERSION = 1;
-export const EXPECTED_BOOTSTRAP_CAPABILITIES = 0;
 // Canonical capability mapping (M102/M110/M113/M114/M99 majority):
 // bit0 RESERVED (must be 0), bit1 LAYOUT=0x02, bit2 STYLE=0x04,
 // bit3 RENDER_PLAN=0x08, bit4 FONT=0x10, bit5 SHARED_MEMORY=0x20,
@@ -23,6 +144,7 @@ export const CAP_FONT = 0x10;
 export const CAP_SHARED_MEMORY = 0x20;
 export const CAP_ZERO_COPY_ARENA = 0x40;
 export const KNOWN_CAPABILITIES = 0x7e;
+export const EXPECTED_CAPABILITIES = KNOWN_CAPABILITIES;
 
 const EXPORT_KINDS = ['function', 'table', 'memory', 'global', 'tag'];
 
@@ -153,15 +275,39 @@ export function verifyCoreWasm(input, options = {}) {
   for (const required of ['__data_end', '__heap_base']) {
     if (!globals.includes(required)) fail(`missing linker global export ${required}`);
   }
-  const expectedFunctions = [...(options.expectedFunctions ?? CORE_FUNCTION_EXPORTS)].sort();
+  const expectedFunctions = [...(options.expectedFunctions ?? EXPECTED_FUNCTION_EXPORTS)].sort();
   const actualFunctions = parsed.exports
     .filter((entry) => entry.kind === 0)
     .map((entry) => entry.name)
     .sort();
   if (JSON.stringify(actualFunctions) !== JSON.stringify(expectedFunctions)) {
+    const expectedSet = new Set(expectedFunctions);
+    const actualSet = new Set(actualFunctions);
+    const missing = expectedFunctions.filter((name) => !actualSet.has(name));
+    const extra = actualFunctions.filter((name) => !expectedSet.has(name));
     fail(
-      `function export mismatch: expected [${expectedFunctions.join(', ')}], got [${actualFunctions.join(', ')}]`,
+      `function export mismatch: expected ${expectedFunctions.length}, got ${actualFunctions.length}` +
+        (missing.length ? `; missing [${missing.join(', ')}]` : '') +
+        (extra.length ? `; extra [${extra.join(', ')}]` : ''),
     );
+  }
+  const expectedKinds = new Map();
+  for (const name of expectedFunctions) expectedKinds.set(name, 'function');
+  expectedKinds.set('memory', 'memory');
+  expectedKinds.set('__data_end', 'global');
+  expectedKinds.set('__heap_base', 'global');
+  const actualKinds = new Map(parsed.exports.map((entry) => [entry.name, entry.kindName]));
+  const extraExports = [...actualKinds.keys()].filter((name) => !expectedKinds.has(name)).sort();
+  if (extraExports.length > 0) {
+    fail(`unexpected extra exports: [${extraExports.join(', ')}]`);
+  }
+  const kindMismatches = [];
+  for (const [name, kindName] of expectedKinds) {
+    const actualKind = actualKinds.get(name);
+    if (actualKind !== kindName) kindMismatches.push(`${name} expected ${kindName}, got ${actualKind ?? 'missing'}`);
+  }
+  if (kindMismatches.length > 0) {
+    fail(`export kind mismatch: ${kindMismatches.join('; ')}`);
   }
   let instance;
   try {
@@ -175,8 +321,7 @@ export function verifyCoreWasm(input, options = {}) {
     fail(`air_core_abi_version()=${abiVersion}, expected ${EXPECTED_ABI_VERSION}`);
   }
   const capabilities = exports.air_core_capabilities();
-  const expectedCapabilities =
-    options.expectedCapabilities ?? EXPECTED_BOOTSTRAP_CAPABILITIES;
+  const expectedCapabilities = options.expectedCapabilities ?? EXPECTED_CAPABILITIES;
   if (capabilities !== expectedCapabilities) {
     fail(
       `air_core_capabilities()=${capabilities}, expected ${expectedCapabilities}`,
@@ -197,6 +342,7 @@ export function verifyCoreWasm(input, options = {}) {
     memories: memories.length,
     globals,
     functions: actualFunctions,
+    exportCount: parsed.exports.length,
     exports: parsed.exports.map((entry) => `${entry.name}:${entry.kindName}`),
     abiVersion,
     capabilities,
