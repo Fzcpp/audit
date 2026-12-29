@@ -81,6 +81,21 @@ export function multiplyTransforms(m1, m2) {
   const a = normalizeTransformMatrix(m1);
   const b = normalizeTransformMatrix(m2);
   if (!a || !b) return null;
+  // a/b 均已归一化为纯 6 元组时直接乘积，避免 multiplyCssTransformMatrices
+  // 再经 readPlainMatrixSix 逐元复读（清洗口径与 multiplyRaw 一致：-0 归一为 +0）。
+  if (a.length === 6 && b.length === 6
+    && a.pctW === undefined && a.pctH === undefined && a.pctX === undefined && a.pctY === undefined
+    && b.pctW === undefined && b.pctH === undefined && b.pctX === undefined && b.pctY === undefined) {
+    const cz = (v) => (v === 0 ? 0 : v);
+    return [
+      cz(a[0] * b[0] + a[2] * b[1]),
+      cz(a[1] * b[0] + a[3] * b[1]),
+      cz(a[0] * b[2] + a[2] * b[3]),
+      cz(a[1] * b[2] + a[3] * b[3]),
+      cz(a[0] * b[4] + a[2] * b[5] + a[4]),
+      cz(a[1] * b[4] + a[3] * b[5] + a[5]),
+    ];
+  }
   return multiplyCssTransformMatrices(a, b);
 }
 
@@ -129,9 +144,28 @@ export function transformPoint(matrix, x, y) {
  * @returns {{x:number,y:number}|null}
  */
 export function inverseTransformPoint(matrix, x, y) {
-  const inv = inverseTransform(matrix);
-  if (!inv) return null;
-  return transformPoint(inv, x, y);
+  const pt = readPointInput(x, y);
+  if (!pt) return null;
+  const m = normalizeTransformMatrix(matrix);
+  if (!m) return null;
+  // 内联求逆变换：与 inverseTransform 后 transformPoint 同口径（行列式门、
+  // 非有限分量判空、-0 归一），但免中间逆矩阵数组与二次归一化。
+  const det = m[0] * m[3] - m[1] * m[2];
+  if (!Number.isFinite(det) || Math.abs(det) <= TRANSFORM_DETERMINANT_EPSILON) return null;
+  const outX = (m[3] * pt.x - m[2] * pt.y + (m[2] * m[5] - m[3] * m[4])) / det;
+  const outY = (-m[1] * pt.x + m[0] * pt.y + (m[1] * m[4] - m[0] * m[5])) / det;
+  if (!Number.isFinite(outX) || !Number.isFinite(outY)) return null;
+  return { x: outX === 0 ? 0 : outX, y: outY === 0 ? 0 : outY };
+}
+
+// 已归一化 6 元组的恒等判定（boxTransformParams 的 matrix 恒为归一化输出）。
+function isIdentityNormalized6(m) {
+  return m[0] === 1 && m[1] === 0 && m[2] === 0 && m[3] === 1 && m[4] === 0 && m[5] === 0;
+}
+
+const IDENTITY_DOC_MATRIX = Object.freeze([1, 0, 0, 1, 0, 0]);
+function identityDocMatrix() {
+  return IDENTITY_DOC_MATRIX.slice();
 }
 
 function isNoneTransformString(value) {
@@ -181,12 +215,12 @@ function boxTransformParams(box, transform, options) {
     return null;
   }
   if (matrixRaw === null || matrixRaw === undefined || isNoneTransformString(matrixRaw)) {
-    return { rect, docMatrix: IDENTITY_TRANSFORM.slice(), scroll: opts.scroll };
+    return { rect, docMatrix: identityDocMatrix(), scroll: opts.scroll };
   }
   const matrix = normalizeTransformMatrix(matrixRaw, parseOpts);
   if (!matrix) return null;
-  if (isIdentityTransform(matrix)) {
-    return { rect, docMatrix: IDENTITY_TRANSFORM.slice(), scroll: opts.scroll };
+  if (isIdentityNormalized6(matrix)) {
+    return { rect, docMatrix: identityDocMatrix(), scroll: opts.scroll };
   }
   const docMatrix = composeTransformMatrix(
     matrix,
@@ -213,10 +247,15 @@ export function localToDocumentPoint(box, transform, x, y, options = {}) {
   if (!pt) return null;
   const params = boxTransformParams(box, transform, pointOptions(options, y));
   if (!params) return null;
-  return transformPoint(params.docMatrix, {
-    x: params.rect.x + pt.x,
-    y: params.rect.y + pt.y,
-  });
+  // docMatrix 恒为归一化 6 元组：直接内联仿射变换，免 transformPoint 的
+  // 二次归一化与点对象往返；非有限结果收敛为 null 与原口径一致。
+  const m = params.docMatrix;
+  const docX = params.rect.x + pt.x;
+  const docY = params.rect.y + pt.y;
+  const outX = m[0] * docX + m[2] * docY + m[4];
+  const outY = m[1] * docX + m[3] * docY + m[5];
+  if (!Number.isFinite(outX) || !Number.isFinite(outY)) return null;
+  return { x: outX === 0 ? 0 : outX, y: outY === 0 ? 0 : outY };
 }
 
 /**
@@ -235,10 +274,15 @@ export function documentToLocalPoint(box, transform, x, y, options = {}) {
   if (!pt) return null;
   const params = boxTransformParams(box, transform, pointOptions(options, y));
   if (!params) return null;
-  const docPt = inverseTransformPoint(params.docMatrix, pt.x, pt.y);
-  if (!docPt) return null;
-  const outX = docPt.x - params.rect.x;
-  const outY = docPt.y - params.rect.y;
+  // docMatrix 恒为归一化 6 元组：内联求逆后直接变换（与 inverseTransformPoint
+  // 同口径：行列式 |det| <= EPSILON 视为奇异返回 null），免中间点对象与二次归一化。
+  const m = params.docMatrix;
+  const det = m[0] * m[3] - m[1] * m[2];
+  if (!Number.isFinite(det) || Math.abs(det) <= TRANSFORM_DETERMINANT_EPSILON) return null;
+  const invX = (m[3] * pt.x - m[2] * pt.y + (m[2] * m[5] - m[3] * m[4])) / det;
+  const invY = (-m[1] * pt.x + m[0] * pt.y + (m[1] * m[4] - m[0] * m[5])) / det;
+  const outX = invX - params.rect.x;
+  const outY = invY - params.rect.y;
   if (!Number.isFinite(outX) || !Number.isFinite(outY)) return null;
   return { x: outX === 0 ? 0 : outX, y: outY === 0 ? 0 : outY };
 }

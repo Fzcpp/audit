@@ -52,6 +52,22 @@ export function normalizeRect(raw) {
     if (!Number.isFinite(x + width) || !Number.isFinite(y + height)) return null;
     return { x: canonZero(x), y: canonZero(y), width: canonZero(width), height: canonZero(height) };
   }
+  // 常见形态（{x,y,width,height} / {x,y,w,h}）先行快路径：x/y 与宽高齐备、
+  // 且无 left/top/right/bottom 干扰时直接判定，免 8 次 firstFinite 变参调用；
+  // 其余形态（edge-only、缺分量、混写）落回下方通用口径（语义不变）。
+  const fx = finiteNumber(raw.x);
+  const fy = finiteNumber(raw.y);
+  if (fx !== null && fy !== null
+    && finiteNumber(raw.left) === null && finiteNumber(raw.top) === null
+    && finiteNumber(raw.right) === null && finiteNumber(raw.bottom) === null) {
+    const fw = finiteNumber(raw.width) ?? finiteNumber(raw.w);
+    const fh = finiteNumber(raw.height) ?? finiteNumber(raw.h);
+    if (fw !== null && fh !== null) {
+      if (fw < 0 || fh < 0) return null;
+      if (!Number.isFinite(fx + fw) || !Number.isFinite(fy + fh)) return null;
+      return { x: canonZero(fx), y: canonZero(fy), width: canonZero(fw), height: canonZero(fh) };
+    }
+  }
   const left = firstFinite(raw.left);
   const top = firstFinite(raw.top);
   const right = firstFinite(raw.right);
@@ -233,9 +249,32 @@ export function intersectRects(a, b) {
   if (aAbsent && bAbsent) return null;
   if (aAbsent) return normalizeRect(b) ? b : null;
   if (bAbsent) return normalizeRect(a) ? a : null;
-  const na = normalizeRect(a);
-  const nb = normalizeRect(b);
-  if (!na || !nb) return null;
+  // 双方均为已归一化对象形态时直接读字段（与 normalizeRect 同口径校验：
+  // 四分量有限、非负宽高、右/下边缘有限），免两次归一化分配。
+  const na = fastRectFields(a);
+  const nb = na ? fastRectFields(b) : null;
+  if (na && nb) return intersectNormalized(na, nb);
+  const fa = normalizeRect(a);
+  const fb = normalizeRect(b);
+  if (!fa || !fb) return null;
+  return intersectNormalized(fa, fb);
+}
+
+function fastRectFields(r) {
+  if (!r || typeof r !== 'object' || Array.isArray(r)) return null;
+  if (finiteNumber(r.left) !== null || finiteNumber(r.top) !== null
+    || finiteNumber(r.right) !== null || finiteNumber(r.bottom) !== null) return null;
+  const x = finiteNumber(r.x);
+  const y = finiteNumber(r.y);
+  const width = finiteNumber(r.width) ?? finiteNumber(r.w);
+  const height = finiteNumber(r.height) ?? finiteNumber(r.h);
+  if (x === null || y === null || width === null || height === null) return null;
+  if (width < 0 || height < 0) return null;
+  if (!Number.isFinite(x + width) || !Number.isFinite(y + height)) return null;
+  return { x, y, width, height };
+}
+
+function intersectNormalized(na, nb) {
   const left = Math.max(na.x, nb.x);
   const top = Math.max(na.y, nb.y);
   const right = Math.min(na.x + na.width, nb.x + nb.width);
