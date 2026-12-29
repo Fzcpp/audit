@@ -84,7 +84,7 @@
 //! | `scroll_w/h` | padding box（border 全为 px/未设置）+ 后代 border box 溢出（fixed 后代逃逸不计），沿用旧 JS 公式（溢出侧加 padding） | 逐行可用；无盒行或 border 非确定性宽度返回 `None`（[`V2AbiSession::scroll_size`]） |
 //! | `sticky_index` / sticky 表 | 真实 `layout::positioning::solve_sticky_tree`（节点 flags/style `position:sticky` + inset 槽 + Header `scroll_x/y` 视口 + 最近祖先 content box 钳制），前序求解后按输出行映射 | 逐行可用；sticky 行经 `apply_sticky_rows` 回填 `rect_margin` 为位移后 margin box |
 //! | `clip_resolved` / resolved clip 几何表 | 真实 `layout::clip_resolve::resolve_clip_shape_for_box`（typed style word 111 `clipShapeRef` → `clipShapes` 侧表，1-based；`air_layout_set_clip_shapes` 注册 word 流） | 逐行可用；成功求解且非 `None` 形状写入可变长 word 表 |
-//! | 伪盒合成行 / 伪盒元数据表 | `layout::pseudo_box::synthesize_pseudo_rows`（`air_layout_set_pseudo_specs` 注册 `OriginPseudoSpecs`；展开为前序行交给真实引擎布局，输出 `FLAG_PSEUDO` + before/after 位，`air_layout_pseudo_ptr/count` 暴露 `(node_row, origin_row, pseudo_kind)`） | 存在伪规格时输出行数 = 展开行数；无规格时保持原始行序 |
+//! | 伪盒合成行 / 伪盒元数据表 | `layout::pseudo_box::synthesize_pseudo_rows`（`air_layout_set_pseudo_specs` 注册 `OriginPseudoSpecs`；展开为前序行交给真实引擎布局，输出 `FLAG_PSEUDO` + before/after 位，`air_layout_pseudo_ptr/count` 暴露 `(node_row, origin_row, pseudo_kind)`） | 存在伪规格时输出行数 = 展开行数；无规格时保持原始行序。M39：`V2AbiSession` 持久化展开视图，连续 `relayout` 复用缓存、基础会话变化时原位更新（样式表未变则保留已解码样式），不每次重建临时 `V2Session` |
 //! | `FLAG_ELLIPSIS` / `LINE_FLAG_ELLIPSIS` | 单行 nowrap/pre 文本行在 clipping 父盒溢出 + 样式链（side 表 `text-overflow`）声明 ellipsis + 省略号 advance 可测（side 表提示或 FontAsset `…` advance）时按扩展字素簇（UAX #29，同 `src/air-font/grapheme-break.mjs`）截断到父内容宽 | 逐行可用；无法实测省略号宽时 fail-safe 不截断不置位。**契约**：`LINE_FLAG_ELLIPSIS` 置位行的 `[start_char, end_char)` 末字符槽（`end_char - 1`）是保留给 `…`（U+2026）的虚拟占位槽，源前缀为 `[start_char, end_char - 1)`（可为空），末槽不消费源文本字符、`end_char` 之后仍可能有未显示源文本；消费方渲染 `源前缀 + "…"` |
 //! | `FLAG_PCT_TRANSFORM` / `transform_pct_flags` | side 表 `transform pct flags`（`TRANSFORM_PCT_MASK` 子集）直通 | 逐行可用；无侧表记录为 0 |
 //! | touched 行/区间、`row_output_gen`、`line_gen` | `V2Session::relayout_begin/mark_relayout_complete` 与按行行盒 diff | 始终可用（`relayout` 成功后） |
@@ -105,6 +105,18 @@
 //! - `text_run_count` 校验：被 `HAS_TEXT` 节点引用的 `text_run_id` 必须已暂存；暂存表
 //!   中未被引用的 id 不强制 `< text_run_count`（`stage_text_run` 在 `set_tree` 之后会
 //!   直接拒绝越界 id）。
+//! - **持久伪盒展开视图 / gen-keyed 文本行缓存（M39 Stage 1，内部优化；输出与全新
+//!   全量布局逐字节一致）**：伪规格激活时 [`V2AbiSession`] 持有持久展开视图，以
+//!   （基础会话 `session_generation`，`pseudo_specs_epoch`）为 key：连续 `relayout` 直接
+//!   复用；基础会话变化时若样式表未变（`style_count` 与 `style_gen` 序列相同）则保留
+//!   展开会话已解码样式表并原位替换展开列（[`V2Session::replace_columns_keep_styles`]），
+//!   样式表变化或首次构建才重新同步样式。`HAS_TEXT` 行的 [`V2TextInput`] 物化与省略号
+//!   advance 按 `(run_id, run_gen, style_id, style_gen, font_asset_gen, header
+//!   font_asset_id, root_font_size, side_tables_gen)` key 缓存，命中时不重新调用
+//!   `materialize_text_run`。累计计数经 [`V2AbiSession::cache_stats`] 暴露，每次
+//!   `relayout` 的计数经 [`V2AbiRelayoutReport`] 的 `pseudo_view_reused` /
+//!   `text_rows_materialized` / `text_rows_reused` 暴露（Rust API；wasm 导出契约保持
+//!   34 个 `air_layout_*` 不变，stats 不进入 wasm ABI）。
 //!
 //! wasm 导出面之外的内部辅助（如摘要/可用性查询）仍为 crate/测试消费，模块级
 //! `allow(dead_code)` 避免未接线辅助刷屏告警（与 `v2_session` / `v2_layout_driver` /
@@ -1058,6 +1070,23 @@ pub struct V2AbiDeltaReport {
     pub text_run_count: u32,
 }
 
+/// 缓存与增量物化累计统计（M39 Stage 1；纯 Rust 诊断面，wasm 34 导出契约不变）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct V2AbiCacheStats {
+    /// 伪盒展开视图因基础会话/规格变化而重算展开的次数（key miss）。
+    pub pseudo_view_rebuilds: u64,
+    /// 伪盒展开视图在连续 relayout 间按 key 整体复用的次数（未重算展开）。
+    pub pseudo_view_reuses: u64,
+    /// 重算中仅替换展开列、复用已解码样式表的次数（持久视图原位更新）。
+    pub pseudo_view_column_updates: u64,
+    /// 重算中需要拷贝/解码样式表的次数（首次构建或样式表变化）。
+    pub pseudo_view_style_syncs: u64,
+    /// 文本行经 `materialize_text_run` 新物化的累计行数。
+    pub text_rows_materialized: u64,
+    /// 文本行从 gen-keyed 行缓存复用的累计行数。
+    pub text_rows_reused: u64,
+}
+
 /// `relayout` 成功报告（含 viewport/scroll/dpr 回显与 driver 统计）。
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct V2AbiRelayoutReport {
@@ -1077,6 +1106,12 @@ pub struct V2AbiRelayoutReport {
     pub scroll_x: f32,
     pub scroll_y: f32,
     pub dpr: f32,
+    /// 本次 relayout 是否整体复用持久伪盒展开视图（无伪规格时为 false）。
+    pub pseudo_view_reused: bool,
+    /// 本次 relayout 新物化（经 `materialize_text_run`）的文本行数。
+    pub text_rows_materialized: u32,
+    /// 本次 relayout 从 gen-keyed 行缓存复用的文本行数。
+    pub text_rows_reused: u32,
 }
 
 /// 输出列可用性摘要（配合逐行 `Option` getter 使用）。
@@ -1650,7 +1685,7 @@ struct PseudoRowMeta {
     pseudo_kind: u32,
 }
 
-/// 伪盒展开后的一次布局视图（临时 `V2Session` 仅承载展开行，原会话仍为输入真源）。
+/// 伪盒展开后的一次布局视图：持久 `V2Session` 承载展开行，原会话仍为输入真源。
 struct ExpandedPseudoView {
     session: V2Session,
     pseudo_meta: Vec<PseudoRowMeta>,
@@ -1659,16 +1694,51 @@ struct ExpandedPseudoView {
     base_to_expanded_row: Vec<u32>,
 }
 
-/// 用 `pseudo_box::synthesize_pseudo_rows` 把原始节点列展开为前序行（真实行 + 合成伪行），
-/// 建临时 [`V2Session`] 供 `V2LayoutDriver` 走真实引擎（含伪盒的盒/行输出）。
+/// `V2AbiSession` 内持有的持久伪盒展开视图缓存。
+///
+/// `base_session_generation` + `pseudo_specs_epoch` 为复用 key：连续 relayout 只要基础
+/// 会话未提交新版本且伪规格未变，直接复用 `view`（不重建临时 `V2Session`、不重算展开）。
+/// 基础会话变化时按 `base_style_gens` 决定是否复用 `view.session` 的已解码样式表
+/// （仅替换展开列），样式表变化时才重新拷贝/解码样式并 `set_full_tree`。
+struct PseudoViewState {
+    base_session_generation: u64,
+    pseudo_specs_epoch: u64,
+    base_style_count: usize,
+    base_style_gens: Vec<u64>,
+    view: ExpandedPseudoView,
+}
+
+/// 一次伪盒展开视图 miss 的更新方式（用于累计统计）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PseudoViewOutcome {
+    /// key 命中：整体复用缓存视图，未重算展开。
+    Reused,
+    /// 重算展开后展开列与缓存会话一致，未触碰缓存会话（仅 `text_run_count`/列无变化）。
+    ExpansionOnly,
+    /// 原位替换展开列并保留已解码样式表（`replace_columns_keep_styles`）。
+    UpdatedColumns,
+    /// 重新拷贝/解码样式表并 `set_full_tree`（首次构建或样式表变化）。
+    SyncedStyles,
+}
+
+/// 伪盒展开的纯列结果（尚未绑定 [`V2Session`]）。
+struct PseudoExpansionRows {
+    columns: V2OwnedTreeColumns,
+    pseudo_meta: Vec<PseudoRowMeta>,
+    output_external: Vec<u32>,
+    expanded_to_base_row: Vec<Option<u32>>,
+    base_to_expanded_row: Vec<u32>,
+}
+
+/// 用 `pseudo_box::synthesize_pseudo_rows` 把原始节点列展开为前序行（真实行 + 合成伪行）。
 ///
 /// 伪行 `external_node_id` 在展开会话内分配唯一合成值（满足 `v2_tree` 唯一性校验），
 /// 输出层再映射回 `NONE_EXTERNAL_NODE_ID`；`original_row_to_expanded` 供宿主状态/脏行
 /// 映射（保留原始行序）。
-fn build_pseudo_expanded_view(
+fn expand_pseudo_rows(
     base: &V2Session,
     specs: &[OriginPseudoSpecs],
-) -> Result<ExpandedPseudoView, V2AbiError> {
+) -> Result<PseudoExpansionRows, V2AbiError> {
     let columns = base.columns();
     let n = columns.parent_index.len();
     let style_count = base.style_count();
@@ -1752,26 +1822,158 @@ fn build_pseudo_expanded_view(
             }
         }
     }
-    let styles: Vec<Vec<u32>> = (0..style_count)
-        .map(|style_id| {
-            base.style_raw_words(style_id as u32)
-                .map(|words| words.to_vec())
-                .unwrap_or_default()
-        })
-        .collect();
-    let mut session = V2Session::new();
-    session.set_full_tree(V2SessionInput {
+    Ok(PseudoExpansionRows {
         columns: expanded,
-        styles,
-        text_run_count,
-    })?;
-    Ok(ExpandedPseudoView {
-        session,
         pseudo_meta,
         output_external,
         expanded_to_base_row,
         base_to_expanded_row: expansion.original_row_to_expanded,
     })
+}
+
+/// 位精确比较两份节点列（f32 按 `to_bits`；`-0.0` 与 `+0.0` 视为不同）。
+fn columns_bit_equal(left: &V2OwnedTreeColumns, right: &V2OwnedTreeColumns) -> bool {
+    let n = left.parent_index.len();
+    if right.parent_index.len() != n {
+        return false;
+    }
+    for row in 0..n {
+        if left.parent_index[row] != right.parent_index[row]
+            || left.style_id[row] != right.style_id[row]
+            || left.flags[row] != right.flags[row]
+            || left.text_run_id[row] != right.text_run_id[row]
+            || left.intrinsic_w[row].to_bits() != right.intrinsic_w[row].to_bits()
+            || left.intrinsic_h[row].to_bits() != right.intrinsic_h[row].to_bits()
+            || left.col_span[row] != right.col_span[row]
+            || left.row_span[row] != right.row_span[row]
+            || left.external_node_id[row] != right.external_node_id[row]
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// gen-keyed 单行文本物化缓存键：覆盖 `materialize_text_run` 与省略号 advance 的全部
+/// 输入依赖（run 内容代次、style 内容代次、FontAsset 注册代次、Header font_asset_id /
+/// root_font_size、布局侧表代次）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RowTextCacheKey {
+    run_id: u32,
+    run_gen: u64,
+    style_id: u32,
+    style_gen: u64,
+    font_asset_gen: u64,
+    header_font_asset_id: u32,
+    root_font_size_bits: u32,
+    side_tables_gen: u64,
+}
+
+/// gen-keyed 逐输出行文本缓存：`V2TextInput` + 行盒度量 + 省略号 advance。
+///
+/// `inputs` 直接作为 `V2LayoutRequest::text_inputs` 传入 driver（命中时不克隆）；
+/// 拓扑变化导致行号移位时按 key 判定（key 覆盖全部输入依赖，同 key 即同输入）。
+#[derive(Clone, Debug, Default)]
+struct RowTextCache {
+    keys: Vec<Option<RowTextCacheKey>>,
+    inputs: Vec<Option<V2TextInput>>,
+    line_metrics: Vec<Option<(f32, f32)>>,
+    ellipsis_advances: Vec<Option<f32>>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct RowTextSyncStats {
+    materialized: u32,
+    reused: u32,
+}
+
+impl RowTextCache {
+    fn resize_rows(&mut self, len: usize) {
+        self.keys.resize(len, None);
+        self.inputs.resize_with(len, || None);
+        self.line_metrics.resize(len, None);
+        self.ellipsis_advances.resize(len, None);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn sync(
+        &mut self,
+        view_columns: &V2OwnedTreeColumns,
+        base_session: &V2Session,
+        text_runs: &BTreeMap<u32, StagedTextRun>,
+        text_run_gens: &BTreeMap<u32, u64>,
+        font_assets: &BTreeMap<u32, FontChain>,
+        side_tables: &V2SideTables,
+        header: &V2AbiHeader,
+        font_asset_gen: u64,
+        side_tables_gen: u64,
+    ) -> Result<RowTextSyncStats, V2AbiError> {
+        let n = view_columns.parent_index.len();
+        self.resize_rows(n);
+        let zero_words = [0u32; TYPED_STYLE_STRIDE_WORDS];
+        let mut stats = RowTextSyncStats::default();
+        for row in 0..n {
+            if view_columns.flags[row] & V2NodeFlags::HAS_TEXT == 0 {
+                if self.keys[row].is_some() {
+                    self.keys[row] = None;
+                    self.inputs[row] = None;
+                    self.line_metrics[row] = None;
+                    self.ellipsis_advances[row] = None;
+                }
+                continue;
+            }
+            let run_id = view_columns.text_run_id[row];
+            if run_id == NONE_TEXT_RUN {
+                return Err(V2AbiError::TextRunMissing { run_id });
+            }
+            let staged = match text_runs.get(&run_id) {
+                Some(staged) => staged,
+                None => return Err(V2AbiError::TextRunMissing { run_id }),
+            };
+            let style_id = view_columns.style_id[row];
+            let style_gen = base_session
+                .style_gen()
+                .get(style_id as usize)
+                .copied()
+                .unwrap_or(0);
+            let key = RowTextCacheKey {
+                run_id,
+                run_gen: text_run_gens.get(&run_id).copied().unwrap_or(0),
+                style_id,
+                style_gen,
+                font_asset_gen,
+                header_font_asset_id: header.font_asset_id,
+                root_font_size_bits: header.root_font_size.to_bits(),
+                side_tables_gen,
+            };
+            if self.keys[row] == Some(key) && self.inputs[row].is_some() {
+                stats.reused += 1;
+                continue;
+            }
+            let style_words = base_session.style_raw_words(style_id).unwrap_or(&zero_words);
+            let input = materialize_text_run(
+                row as u32,
+                run_id,
+                staged,
+                header,
+                font_assets,
+                style_words,
+            )?;
+            let line_ascent = input.line_ascent.unwrap_or(input.ascent);
+            let line_box_height = input.line_box_height.unwrap_or(input.normal_line_height);
+            let hint = side_tables
+                .style(style_id)
+                .and_then(|side| side.ellipsis_advance);
+            let ellipsis = hint
+                .or_else(|| ellipsis_advance_for_run(staged, header, font_assets, style_words));
+            self.keys[row] = Some(key);
+            self.inputs[row] = Some(input);
+            self.line_metrics[row] = Some((line_ascent, line_box_height));
+            self.ellipsis_advances[row] = ellipsis;
+            stats.materialized += 1;
+        }
+        Ok(stats)
+    }
 }
 
 fn push_u32_le(out: &mut Vec<u8>, value: u32) {
@@ -1953,6 +2155,21 @@ pub struct V2AbiSession {
     last_viewport: Option<(f32, f32)>,
     last_scroll: Option<(f32, f32)>,
     last_dpr: f32,
+    /// 已暂存文本运行的内容代次（与 `text_runs` 键集合一一对应；单调递增）。
+    text_run_gens: BTreeMap<u32, u64>,
+    next_text_run_gen: u64,
+    /// FontAsset 注册表内容代次（注册/清空时递增，供行文本缓存 key 失效）。
+    font_asset_gen: u64,
+    /// 布局侧表代次（侧表内容变化时递增，供行文本缓存 key 失效）。
+    side_tables_gen: u64,
+    /// 伪规格内容代次（`set_pseudo_specs`/`clear_pseudo_specs`/截断时递增）。
+    pseudo_specs_epoch: u64,
+    /// 持久伪盒展开视图缓存（按基础会话 generation + 伪规格 epoch 复用）。
+    pseudo_view: Option<PseudoViewState>,
+    /// gen-keyed 逐输出行文本物化缓存。
+    text_cache: RowTextCache,
+    /// 累计缓存/增量物化统计（仅成功 relayout 后提交）。
+    cache_stats: V2AbiCacheStats,
 }
 
 impl Default for V2AbiSession {
@@ -1999,12 +2216,31 @@ impl V2AbiSession {
             last_viewport: None,
             last_scroll: None,
             last_dpr: 0.0,
+            text_run_gens: BTreeMap::new(),
+            next_text_run_gen: 0,
+            font_asset_gen: 0,
+            side_tables_gen: 0,
+            pseudo_specs_epoch: 0,
+            pseudo_view: None,
+            text_cache: RowTextCache::default(),
+            cache_stats: V2AbiCacheStats::default(),
         }
     }
 
     /// 本对象的 ABI 版本（恒 [`V2_ABI_VERSION`]）。
     pub fn abi_version(&self) -> u32 {
         V2_ABI_VERSION
+    }
+
+    /// 累计缓存/增量物化统计（Rust 诊断面；不改 wasm 导出契约）。
+    pub fn cache_stats(&self) -> V2AbiCacheStats {
+        self.cache_stats
+    }
+
+    /// 下一次暂存文本运行分配的内容代次（单调递增；测试/诊断用）。
+    fn bump_text_run_gen(&mut self) -> u64 {
+        self.next_text_run_gen = self.next_text_run_gen.saturating_add(1).max(1);
+        self.next_text_run_gen
     }
 
     // ---- Read-only accessors ----
@@ -2264,6 +2500,7 @@ impl V2AbiSession {
             font_asset_id,
             FontChain::new(vec![FontChainEntry::new(asset, font_asset_id)]),
         );
+        self.font_asset_gen = self.font_asset_gen.saturating_add(1);
         Ok(())
     }
 
@@ -2286,6 +2523,7 @@ impl V2AbiSession {
                 .collect(),
         );
         self.font_assets.insert(font_asset_id, chain);
+        self.font_asset_gen = self.font_asset_gen.saturating_add(1);
         Ok(())
     }
 
@@ -2299,7 +2537,10 @@ impl V2AbiSession {
     }
 
     pub fn clear_font_assets(&mut self) {
-        self.font_assets.clear();
+        if !self.font_assets.is_empty() {
+            self.font_assets.clear();
+            self.font_asset_gen = self.font_asset_gen.saturating_add(1);
+        }
     }
 
     // ---- Pseudo box specs (`::before` / `::after`, `pseudo_box` synthesis) ----
@@ -2336,20 +2577,27 @@ impl V2AbiSession {
         }
         synthesize_pseudo_rows(&rows, &candidate, self.session.style_count() as u32)
             .map_err(V2AbiError::Pseudo)?;
-        if candidate
+        let next = if candidate
             .iter()
             .all(|spec| spec.before.is_none() && spec.after.is_none())
         {
-            self.pseudo_specs.clear();
+            Vec::new()
         } else {
-            self.pseudo_specs = candidate;
+            candidate
+        };
+        if next != self.pseudo_specs {
+            self.pseudo_specs = next;
+            self.pseudo_specs_epoch = self.pseudo_specs_epoch.saturating_add(1);
         }
         Ok(())
     }
 
     /// 清除伪元素规格（下次 relayout 输出行数回到原始节点数）。
     pub fn clear_pseudo_specs(&mut self) {
-        self.pseudo_specs.clear();
+        if !self.pseudo_specs.is_empty() {
+            self.pseudo_specs.clear();
+            self.pseudo_specs_epoch = self.pseudo_specs_epoch.saturating_add(1);
+        }
     }
 
     pub fn pseudo_specs(&self) -> &[OriginPseudoSpecs] {
@@ -2411,17 +2659,26 @@ impl V2AbiSession {
             what: "side_tables",
             value: error.code(),
         })?;
-        self.side_tables = tables;
+        if tables != self.side_tables {
+            self.side_tables = tables;
+            self.side_tables_gen = self.side_tables_gen.saturating_add(1);
+        }
         Ok(())
     }
 
     /// 直接设置已解析的侧表（Rust 测试/内部复用）。
     pub(crate) fn set_side_tables(&mut self, tables: V2SideTables) {
-        self.side_tables = tables;
+        if tables != self.side_tables {
+            self.side_tables = tables;
+            self.side_tables_gen = self.side_tables_gen.saturating_add(1);
+        }
     }
 
     pub fn clear_side_tables(&mut self) {
-        self.side_tables = V2SideTables::default();
+        if self.side_tables.len() > 0 {
+            self.side_tables = V2SideTables::default();
+            self.side_tables_gen = self.side_tables_gen.saturating_add(1);
+        }
     }
 
     pub fn side_table_count(&self) -> usize {
@@ -2453,17 +2710,30 @@ impl V2AbiSession {
             }
         }
         let staged = stage_text_input(run_id, &input)?;
+        let changed = self
+            .text_runs
+            .get(&run_id)
+            .map_or(true, |previous| previous != &staged);
         self.text_runs.insert(run_id, staged);
+        if changed {
+            let gen = self.bump_text_run_gen();
+            self.text_run_gens.insert(run_id, gen);
+        }
         Ok(())
     }
 
     /// 移除暂存文本运行；返回是否确实移除。
     pub fn remove_text_run(&mut self, run_id: u32) -> bool {
-        self.text_runs.remove(&run_id).is_some()
+        let removed = self.text_runs.remove(&run_id).is_some();
+        if removed {
+            self.text_run_gens.remove(&run_id);
+        }
+        removed
     }
 
     pub fn clear_text_runs(&mut self) {
         self.text_runs.clear();
+        self.text_run_gens.clear();
     }
 
     /// 已暂存文本运行 id 列表（升序）。
@@ -2517,7 +2787,11 @@ impl V2AbiSession {
         self.header = Some(*header);
         self.clear_output_state();
         self.line_baseline = None;
-        self.pseudo_specs.clear();
+        if !self.pseudo_specs.is_empty() {
+            self.pseudo_specs.clear();
+            self.pseudo_specs_epoch = self.pseudo_specs_epoch.saturating_add(1);
+        }
+        self.pseudo_view = None;
         Ok(V2AbiSetTreeReport {
             session_generation: generation,
             node_count: self.session.node_count(),
@@ -2594,10 +2868,19 @@ impl V2AbiSession {
             text_run_count: delta.text_run_count,
         })?;
         for (run_id, staged) in staged_updates {
+            let changed = self
+                .text_runs
+                .get(&run_id)
+                .map_or(true, |previous| previous != &staged);
             self.text_runs.insert(run_id, staged);
+            if changed {
+                let gen = self.bump_text_run_gen();
+                self.text_run_gens.insert(run_id, gen);
+            }
         }
         for run_id in delta.text_run_removals {
             self.text_runs.remove(&run_id);
+            self.text_run_gens.remove(&run_id);
         }
         if let Some(header) = self.header.as_mut() {
             header.node_count = usize_to_u32_saturating(self.session.node_count());
@@ -2606,6 +2889,7 @@ impl V2AbiSession {
         }
         if self.pseudo_specs.len() > self.session.node_count() {
             self.pseudo_specs.truncate(self.session.node_count());
+            self.pseudo_specs_epoch = self.pseudo_specs_epoch.saturating_add(1);
         }
         self.clear_output_state();
         Ok(V2AbiDeltaReport {
@@ -2621,12 +2905,14 @@ impl V2AbiSession {
     /// 按 Header（viewport / root_font_size / font_asset_id / scroll / dpr + 当前计数）与
     /// 额外 dirty 行重排：
     /// 1. 校验 Header 与当前会话计数匹配；
-    /// 2. 为每个 `HAS_TEXT` 节点物化 [`V2TextInput`]（缺 run / 缺 advance / 缺度量 → 结构化错误）；
-    /// 3. `V2Session::relayout_begin` 生成 touched 计划（绑定当前 session generation）；
-    /// 4. `V2LayoutDriver::run` 驱动真实布局引擎；
-    /// 5. 组装富输出 SoA 行/行表 + 可用性数组；
-    /// 6. `V2Session::mark_relayout_complete` 推进 touched 行 `row_output_gen` 并清空 pending；
-    /// 7. 整体提交输出状态。
+    /// 2. 伪规格激活时复用/更新持久伪盒展开视图（不重建临时 `V2Session`）；
+    /// 3. 逐 `HAS_TEXT` 行按 gen-keyed 缓存复用或物化 [`V2TextInput`]（缺 run / 缺 advance /
+    ///    缺度量 → 结构化错误），并随缓存提供行盒度量与省略号 advance；
+    /// 4. `V2Session::relayout_begin` 生成 touched 计划（绑定当前 session generation）；
+    /// 5. `V2LayoutDriver::run` 驱动真实布局引擎；
+    /// 6. 组装富输出 SoA 行/行表 + 可用性数组；
+    /// 7. `V2Session::mark_relayout_complete` 推进 touched 行 `row_output_gen` 并清空 pending；
+    /// 8. 整体提交输出状态与缓存统计（失败不提交统计）。
     pub fn relayout(
         &mut self,
         header: &V2AbiHeader,
@@ -2656,61 +2942,29 @@ impl V2AbiSession {
         }
 
         let node_count = self.session.node_count();
-        let expanded_view = if self.pseudo_active() {
-            Some(build_pseudo_expanded_view(&self.session, &self.pseudo_specs)?)
+        let pseudo_outcome = if self.pseudo_active() {
+            Some(self.ensure_pseudo_view()?)
         } else {
+            self.pseudo_view = None;
             None
         };
-        let layout_session: &V2Session = match &expanded_view {
-            Some(view) => &view.session,
+        let layout_session: &V2Session = match &self.pseudo_view {
+            Some(state) => &state.view.session,
             None => &self.session,
         };
         let view_columns = layout_session.columns();
-        let output_row_count = view_columns.parent_index.len();
-        let zero_words = [0u32; TYPED_STYLE_STRIDE_WORDS];
-        let mut text_inputs: Vec<Option<V2TextInput>> = Vec::with_capacity(output_row_count);
-        let mut row_line_metrics: Vec<Option<(f32, f32)>> = Vec::with_capacity(output_row_count);
-        let mut ellipsis_advances: Vec<Option<f32>> = Vec::with_capacity(output_row_count);
-        for row in 0..output_row_count {
-            if view_columns.flags[row] & V2NodeFlags::HAS_TEXT != 0 {
-                let run_id = view_columns.text_run_id[row];
-                if run_id == NONE_TEXT_RUN {
-                    return Err(V2AbiError::TextRunMissing { run_id });
-                }
-                let staged = match self.text_runs.get(&run_id) {
-                    Some(staged) => staged,
-                    None => return Err(V2AbiError::TextRunMissing { run_id }),
-                };
-                let style_id = view_columns.style_id[row];
-                let style_words = self.session.style_raw_words(style_id).unwrap_or(&zero_words);
-                let input = materialize_text_run(
-                    row as u32,
-                    run_id,
-                    staged,
-                    header,
-                    &self.font_assets,
-                    style_words,
-                )?;
-                let line_ascent = input.line_ascent.unwrap_or(input.ascent);
-                let line_box_height = input.line_box_height.unwrap_or(input.normal_line_height);
-                row_line_metrics.push(Some((line_ascent, line_box_height)));
-                text_inputs.push(Some(input));
-                // Ellipsis glyph advance: explicit side-table hint (explicit-advance
-                // oracle path) first, then the registered FontAsset chain for U+2026.
-                let hint = self
-                    .side_tables
-                    .style(style_id)
-                    .and_then(|side| side.ellipsis_advance);
-                let advance = hint.or_else(|| {
-                    ellipsis_advance_for_run(staged, header, &self.font_assets, style_words)
-                });
-                ellipsis_advances.push(advance);
-            } else {
-                row_line_metrics.push(None);
-                text_inputs.push(None);
-                ellipsis_advances.push(None);
-            }
-        }
+        let text_stats = RowTextCache::sync(
+            &mut self.text_cache,
+            view_columns,
+            &self.session,
+            &self.text_runs,
+            &self.text_run_gens,
+            &self.font_assets,
+            &self.side_tables,
+            header,
+            self.font_asset_gen,
+            self.side_tables_gen,
+        )?;
 
         let plan = self.session.relayout_begin(
             dirty_rows,
@@ -2719,11 +2973,13 @@ impl V2AbiSession {
             header.scroll_x,
             header.scroll_y,
         )?;
-        let expanded_dirty: Vec<u32> = match &expanded_view {
-            Some(view) => dirty_rows
+        let expanded_dirty: Vec<u32> = match &self.pseudo_view {
+            Some(state) => dirty_rows
                 .iter()
                 .map(|&row| {
-                    view.base_to_expanded_row
+                    state
+                        .view
+                        .base_to_expanded_row
                         .get(row as usize)
                         .copied()
                         .unwrap_or(0)
@@ -2733,23 +2989,23 @@ impl V2AbiSession {
         };
         let request = V2LayoutRequest::new(header.viewport_w, header.viewport_h)
             .with_dirty_rows(&expanded_dirty)
-            .with_text_inputs(&text_inputs);
+            .with_text_inputs(&self.text_cache.inputs);
         self.driver.set_side_tables(&self.side_tables);
         let driver_out = self.driver.run(layout_session, &request)?;
-        let (pseudo_meta, output_external): (&[PseudoRowMeta], &[u32]) = match &expanded_view {
-            Some(view) => (&view.pseudo_meta, &view.output_external),
+        let (pseudo_meta, output_external): (&[PseudoRowMeta], &[u32]) = match &self.pseudo_view {
+            Some(state) => (&state.view.pseudo_meta, &state.view.output_external),
             None => (&[], &[]),
         };
         let built = self.build_output_tables(
             &driver_out,
-            &row_line_metrics,
+            &self.text_cache.line_metrics,
             header,
             view_columns,
             layout_session.validated_tree(),
             pseudo_meta,
             output_external,
-            &text_inputs,
-            &ellipsis_advances,
+            &self.text_cache.inputs,
+            &self.text_cache.ellipsis_advances,
         )?;
         let bumped = self.session.mark_relayout_complete(&plan)?;
 
@@ -2780,6 +3036,39 @@ impl V2AbiSession {
         self.last_dpr = header.dpr;
         self.header = Some(*header);
 
+        if let Some(outcome) = pseudo_outcome {
+            match outcome {
+                PseudoViewOutcome::Reused => {
+                    self.cache_stats.pseudo_view_reuses =
+                        self.cache_stats.pseudo_view_reuses.saturating_add(1);
+                }
+                PseudoViewOutcome::ExpansionOnly => {
+                    self.cache_stats.pseudo_view_rebuilds =
+                        self.cache_stats.pseudo_view_rebuilds.saturating_add(1);
+                }
+                PseudoViewOutcome::UpdatedColumns => {
+                    self.cache_stats.pseudo_view_rebuilds =
+                        self.cache_stats.pseudo_view_rebuilds.saturating_add(1);
+                    self.cache_stats.pseudo_view_column_updates =
+                        self.cache_stats.pseudo_view_column_updates.saturating_add(1);
+                }
+                PseudoViewOutcome::SyncedStyles => {
+                    self.cache_stats.pseudo_view_rebuilds =
+                        self.cache_stats.pseudo_view_rebuilds.saturating_add(1);
+                    self.cache_stats.pseudo_view_style_syncs =
+                        self.cache_stats.pseudo_view_style_syncs.saturating_add(1);
+                }
+            }
+        }
+        self.cache_stats.text_rows_materialized = self
+            .cache_stats
+            .text_rows_materialized
+            .saturating_add(u64::from(text_stats.materialized));
+        self.cache_stats.text_rows_reused = self
+            .cache_stats
+            .text_rows_reused
+            .saturating_add(u64::from(text_stats.reused));
+
         Ok(V2AbiRelayoutReport {
             session_generation,
             output_generation: self.relayout_count,
@@ -2794,7 +3083,99 @@ impl V2AbiSession {
             scroll_x: header.scroll_x,
             scroll_y: header.scroll_y,
             dpr: header.dpr,
+            pseudo_view_reused: matches!(pseudo_outcome, Some(PseudoViewOutcome::Reused)),
+            text_rows_materialized: text_stats.materialized,
+            text_rows_reused: text_stats.reused,
         })
+    }
+
+    /// 确保持久伪盒展开视图与当前基础会话状态同步，并返回本次缓存结果。
+    ///
+    /// 复用 key =（基础会话 `session_generation`，`pseudo_specs_epoch`）：命中时整体复用
+    /// 缓存 `V2Session`（不重算展开、不重建临时会话）；未命中时重算展开并优先原位更新：
+    /// 基础样式表未变（`style_count` 与 `style_gen` 序列相同）时保留缓存会话已解码样式表，
+    /// 仅以 [`V2Session::replace_columns_keep_styles`] 替换展开列；展开列与 `text_run_count`
+    /// 也一致时只刷新元数据。样式表变化或首次构建才拷贝/解码样式并 `set_full_tree`。
+    fn ensure_pseudo_view(&mut self) -> Result<PseudoViewOutcome, V2AbiError> {
+        let base_generation = self.session.session_generation();
+        let specs_epoch = self.pseudo_specs_epoch;
+        if let Some(state) = &self.pseudo_view {
+            if state.base_session_generation == base_generation
+                && state.pseudo_specs_epoch == specs_epoch
+            {
+                return Ok(PseudoViewOutcome::Reused);
+            }
+        }
+
+        let expansion = expand_pseudo_rows(&self.session, &self.pseudo_specs)?;
+        let base_style_count = self.session.style_count();
+        let base_style_gens: Vec<u64> = self.session.style_gen().to_vec();
+        let base_text_run_count = self.session.text_run_count();
+        let reusable_styles = match &self.pseudo_view {
+            Some(state) => {
+                state.base_style_count == base_style_count
+                    && state.base_style_gens == base_style_gens
+            }
+            None => false,
+        };
+
+        if reusable_styles {
+            let mut state = self
+                .pseudo_view
+                .take()
+                .expect("reusable_styles requires cached view state");
+            let columns_unchanged =
+                columns_bit_equal(state.view.session.columns(), &expansion.columns)
+                    && state.view.session.text_run_count() == base_text_run_count;
+            let outcome = if columns_unchanged {
+                PseudoViewOutcome::ExpansionOnly
+            } else {
+                state
+                    .view
+                    .session
+                    .replace_columns_keep_styles(expansion.columns, base_text_run_count)?;
+                PseudoViewOutcome::UpdatedColumns
+            };
+            state.view.pseudo_meta = expansion.pseudo_meta;
+            state.view.output_external = expansion.output_external;
+            state.view.expanded_to_base_row = expansion.expanded_to_base_row;
+            state.view.base_to_expanded_row = expansion.base_to_expanded_row;
+            state.base_session_generation = base_generation;
+            state.pseudo_specs_epoch = specs_epoch;
+            state.base_style_count = base_style_count;
+            state.base_style_gens = base_style_gens;
+            self.pseudo_view = Some(state);
+            Ok(outcome)
+        } else {
+            let styles: Vec<Vec<u32>> = (0..base_style_count)
+                .map(|style_id| {
+                    self.session
+                        .style_raw_words(style_id as u32)
+                        .map(|words| words.to_vec())
+                        .unwrap_or_default()
+                })
+                .collect();
+            let mut session = V2Session::new();
+            session.set_full_tree(V2SessionInput {
+                columns: expansion.columns,
+                styles,
+                text_run_count: base_text_run_count,
+            })?;
+            self.pseudo_view = Some(PseudoViewState {
+                base_session_generation: base_generation,
+                pseudo_specs_epoch: specs_epoch,
+                base_style_count,
+                base_style_gens,
+                view: ExpandedPseudoView {
+                    session,
+                    pseudo_meta: expansion.pseudo_meta,
+                    output_external: expansion.output_external,
+                    expanded_to_base_row: expansion.expanded_to_base_row,
+                    base_to_expanded_row: expansion.base_to_expanded_row,
+                },
+            });
+            Ok(PseudoViewOutcome::SyncedStyles)
+        }
     }
 
     /// 便捷 relayout：以最近一次 Header 为基础替换 viewport / scroll / dpr（计数取当前会话值）。
@@ -9963,5 +10344,634 @@ mod tests {
         relayout_now(&mut session);
         let pct_y = session.output_rows()[2].rect_border[1];
         assert_close(baseline_y - pct_y, 10.0, "50% vertical-align raise");
+    }
+
+    // -----------------------------------------------------------------
+    // M39 Stage 1: persistent pseudo expanded view + gen-keyed row text cache
+    // -----------------------------------------------------------------
+
+    fn assert_outputs_bit_exact(actual: &V2AbiSession, expected: &V2AbiSession, what: &str) {
+        assert_eq!(actual.output_rows().len(), expected.output_rows().len(), "{what}: row count");
+        assert_eq!(actual.output_lines().len(), expected.output_lines().len(), "{what}: line count");
+        assert_eq!(actual.output_bytes(), expected.output_bytes(), "{what}: output bytes");
+        assert_eq!(actual.lines_bytes(), expected.lines_bytes(), "{what}: line bytes");
+        assert_eq!(actual.pseudo_row_bytes(), expected.pseudo_row_bytes(), "{what}: pseudo bytes");
+        assert_eq!(actual.sticky_row_bytes(), expected.sticky_row_bytes(), "{what}: sticky bytes");
+        assert_eq!(actual.clip_table_words(), expected.clip_table_words(), "{what}: clip words");
+    }
+
+    fn m39_pseudo_styles() -> Vec<Vec<u32>> {
+        vec![
+            flex_column(200.0, 100.0),
+            flex_column(200.0, 60.0),
+            block(100.0, 20.0),
+            block(100.0, 10.0),
+        ]
+    }
+
+    fn m39_pseudo_specs() -> (Vec<ColSpec>, Vec<OriginPseudoSpecs>) {
+        let specs = vec![spec(-1, 0, 100), spec(0, 1, 101)];
+        let mut pseudo = vec![OriginPseudoSpecs::default(); 2];
+        pseudo[1] = OriginPseudoSpecs {
+            before: Some(PseudoBoxSpec {
+                style_id: 2,
+                text_run_id: Some(0),
+                display_none: false,
+                flags_extra: 0,
+                intrinsic_w: 0.0,
+                intrinsic_h: 0.0,
+            }),
+            after: Some(PseudoBoxSpec {
+                style_id: 3,
+                text_run_id: None,
+                display_none: false,
+                flags_extra: 0,
+                intrinsic_w: 0.0,
+                intrinsic_h: 0.0,
+            }),
+        };
+        (specs, pseudo)
+    }
+
+    #[test]
+    fn m39_persistent_pseudo_view_reuses_across_relayout_and_matches_fresh_full() {
+        let styles = m39_pseudo_styles();
+        let (specs, pseudo) = m39_pseudo_specs();
+        let h = header(2, 4, 1);
+
+        let mut session = V2AbiSession::new();
+        session.set_tree(&h, columns_from(&specs), styles.clone()).unwrap();
+        session.stage_text_run(0, run_advances("ab", &[5.0, 5.0])).unwrap();
+        session.set_pseudo_specs(&pseudo).unwrap();
+
+        let first = relayout_now(&mut session);
+        assert!(!first.pseudo_view_reused);
+        assert_eq!(first.text_rows_materialized, 1);
+        assert_eq!(first.text_rows_reused, 0);
+        assert_eq!(session.output_rows().len(), 4);
+        let first_output = session.output_bytes();
+        let first_lines = session.lines_bytes();
+        assert_eq!(
+            session.cache_stats(),
+            V2AbiCacheStats {
+                pseudo_view_rebuilds: 1,
+                pseudo_view_reuses: 0,
+                pseudo_view_column_updates: 0,
+                pseudo_view_style_syncs: 1,
+                text_rows_materialized: 1,
+                text_rows_reused: 0,
+            }
+        );
+
+        let second = relayout_now(&mut session);
+        assert!(
+            second.pseudo_view_reused,
+            "consecutive relayout must reuse the persistent expanded view"
+        );
+        assert_eq!(second.text_rows_materialized, 0);
+        assert_eq!(second.text_rows_reused, 1);
+        assert_eq!(session.output_bytes(), first_output);
+        assert_eq!(session.lines_bytes(), first_lines);
+        let stats = session.cache_stats();
+        assert_eq!(stats.pseudo_view_reuses, 1);
+        assert_eq!(stats.pseudo_view_rebuilds, 1);
+        assert_eq!(stats.text_rows_materialized, 1);
+        assert_eq!(stats.text_rows_reused, 1);
+
+        let mut fresh = V2AbiSession::new();
+        fresh.set_tree(&h, columns_from(&specs), styles).unwrap();
+        fresh.stage_text_run(0, run_advances("ab", &[5.0, 5.0])).unwrap();
+        fresh.set_pseudo_specs(&pseudo).unwrap();
+        let fresh_report = relayout_now(&mut fresh);
+        assert_eq!(fresh_report.text_rows_materialized, 1);
+        assert_eq!(fresh.cache_stats().pseudo_view_rebuilds, 1);
+        assert_eq!(fresh.cache_stats().pseudo_view_reuses, 0);
+        assert_outputs_bit_exact(&session, &fresh, "reused persistent pseudo view vs fresh full");
+    }
+
+    #[test]
+    fn m39_persistent_pseudo_view_updates_in_place_and_matches_fresh_full() {
+        let styles = m39_pseudo_styles();
+        let (specs, pseudo) = m39_pseudo_specs();
+        let h = header(2, 4, 1);
+        let mut session = V2AbiSession::new();
+        session.set_tree(&h, columns_from(&specs), styles.clone()).unwrap();
+        session.stage_text_run(0, run_advances("ab", &[5.0, 5.0])).unwrap();
+        session.set_pseudo_specs(&pseudo).unwrap();
+        relayout_now(&mut session);
+
+        // 1) Text-run-only delta: expansion columns unchanged → ExpansionOnly.
+        session
+            .apply_delta(V2AbiDelta {
+                text_run_updates: vec![(0, run_advances("abc", &[5.0, 5.0, 5.0]))],
+                ..Default::default()
+            })
+            .unwrap();
+        let r1 = relayout_now(&mut session);
+        assert!(!r1.pseudo_view_reused);
+        assert_eq!(r1.text_rows_materialized, 1);
+        assert_eq!(r1.text_rows_reused, 0);
+        let s1 = session.cache_stats();
+        assert_eq!(s1.pseudo_view_rebuilds, 2);
+        assert_eq!(s1.pseudo_view_column_updates, 0);
+        assert_eq!(s1.pseudo_view_style_syncs, 1);
+        let mut fresh1 = V2AbiSession::new();
+        fresh1.set_tree(&h, columns_from(&specs), styles.clone()).unwrap();
+        fresh1
+            .stage_text_run(0, run_advances("abc", &[5.0, 5.0, 5.0]))
+            .unwrap();
+        fresh1.set_pseudo_specs(&pseudo).unwrap();
+        relayout_now(&mut fresh1);
+        assert_outputs_bit_exact(&session, &fresh1, "pseudo expansion-only update vs fresh full");
+
+        // 2) Node column patch: expansion columns change → UpdatedColumns (styles reused).
+        let specs2 = [spec(-1, 0, 100), spec(0, 1, 201)];
+        session
+            .apply_delta(V2AbiDelta {
+                node_patches: vec![V2NodePatch::at_external(101).with_external_node_id(201)],
+                ..Default::default()
+            })
+            .unwrap();
+        let r2 = relayout_now(&mut session);
+        assert!(!r2.pseudo_view_reused);
+        assert_eq!(r2.text_rows_materialized, 0);
+        assert_eq!(r2.text_rows_reused, 1);
+        let s2 = session.cache_stats();
+        assert_eq!(s2.pseudo_view_rebuilds, 3);
+        assert_eq!(s2.pseudo_view_column_updates, 1);
+        assert_eq!(s2.pseudo_view_style_syncs, 1);
+        let mut fresh2 = V2AbiSession::new();
+        fresh2.set_tree(&h, columns_from(&specs2), styles.clone()).unwrap();
+        fresh2
+            .stage_text_run(0, run_advances("abc", &[5.0, 5.0, 5.0]))
+            .unwrap();
+        fresh2.set_pseudo_specs(&pseudo).unwrap();
+        relayout_now(&mut fresh2);
+        assert_outputs_bit_exact(&session, &fresh2, "pseudo column update vs fresh full");
+
+        // 3) Style upsert: styles change → SyncedStyles; pseudo text row style unchanged → reused.
+        let mut styles3 = styles.clone();
+        styles3[1] = flex_column(200.0, 80.0);
+        session
+            .apply_delta(V2AbiDelta {
+                style_upserts: vec![(1, flex_column(200.0, 80.0))],
+                ..Default::default()
+            })
+            .unwrap();
+        let r3 = relayout_now(&mut session);
+        assert!(!r3.pseudo_view_reused);
+        assert_eq!(r3.text_rows_materialized, 0);
+        assert_eq!(r3.text_rows_reused, 1);
+        let s3 = session.cache_stats();
+        assert_eq!(s3.pseudo_view_rebuilds, 4);
+        assert_eq!(s3.pseudo_view_column_updates, 1);
+        assert_eq!(s3.pseudo_view_style_syncs, 2);
+        let mut fresh3 = V2AbiSession::new();
+        fresh3.set_tree(&h, columns_from(&specs2), styles3.clone()).unwrap();
+        fresh3
+            .stage_text_run(0, run_advances("abc", &[5.0, 5.0, 5.0]))
+            .unwrap();
+        fresh3.set_pseudo_specs(&pseudo).unwrap();
+        relayout_now(&mut fresh3);
+        assert_outputs_bit_exact(&session, &fresh3, "pseudo style sync vs fresh full");
+
+        // 4) Pseudo spec change: epoch miss; styles unchanged → UpdatedColumns; style_id change rematerializes text.
+        let mut pseudo2 = pseudo.clone();
+        pseudo2[1].before.as_mut().unwrap().style_id = 3;
+        session.set_pseudo_specs(&pseudo2).unwrap();
+        let r4 = relayout_now(&mut session);
+        assert!(!r4.pseudo_view_reused);
+        assert_eq!(r4.text_rows_materialized, 1);
+        assert_eq!(r4.text_rows_reused, 0);
+        let s4 = session.cache_stats();
+        assert_eq!(s4.pseudo_view_rebuilds, 5);
+        assert_eq!(s4.pseudo_view_column_updates, 2);
+        assert_eq!(s4.pseudo_view_style_syncs, 2);
+        let mut fresh4 = V2AbiSession::new();
+        fresh4.set_tree(&h, columns_from(&specs2), styles3.clone()).unwrap();
+        fresh4
+            .stage_text_run(0, run_advances("abc", &[5.0, 5.0, 5.0]))
+            .unwrap();
+        fresh4.set_pseudo_specs(&pseudo2).unwrap();
+        relayout_now(&mut fresh4);
+        assert_outputs_bit_exact(&session, &fresh4, "pseudo spec epoch update vs fresh full");
+
+        // 5) Clearing pseudo specs returns to base rows and drops the cached view.
+        session.clear_pseudo_specs();
+        let r5 = relayout_now(&mut session);
+        assert!(!r5.pseudo_view_reused);
+        assert_eq!(r5.text_rows_materialized, 0);
+        assert_eq!(r5.text_rows_reused, 0);
+        assert_eq!(session.output_rows().len(), 2);
+        let s5 = session.cache_stats();
+        assert_eq!(s5.pseudo_view_rebuilds, 5, "clearing pseudo specs does not rebuild a view");
+        assert_eq!(s5.pseudo_view_reuses, 0);
+        let mut fresh5 = V2AbiSession::new();
+        fresh5.set_tree(&h, columns_from(&specs2), styles3).unwrap();
+        relayout_now(&mut fresh5);
+        assert_outputs_bit_exact(&session, &fresh5, "cleared pseudo vs fresh full");
+    }
+
+    #[test]
+    fn m39_gen_keyed_text_cache_reuses_skips_and_matches_fresh_full() {
+        let styles = vec![
+            flex_column(200.0, 100.0), // 0 root
+            auto_block(),               // 1 text style A
+            auto_block(),               // 2 text style B
+            block(100.0, 20.0),         // 3 block
+        ];
+        let specs = [
+            spec(-1, 0, 100),
+            text_spec(0, 1, 101),
+            text_spec(0, 2, 102),
+            spec(0, 3, 103),
+        ];
+        let runs = [
+            (0u32, run_advances("ab", &[10.0, 20.0])),
+            (1u32, run_advances("cd", &[5.0, 5.0])),
+        ];
+        let make_session = |styles: &[Vec<u32>], runs: &[(u32, V2AbiTextRunInput)]| {
+            let mut built = V2AbiSession::new();
+            let mut h = header(4, 4, 2);
+            h.viewport_w = 200.0;
+            h.viewport_h = 100.0;
+            let mut cols = columns_from(&specs);
+            cols.text_run_id[2] = 1;
+            built.set_tree(&h, cols, styles.to_vec()).unwrap();
+            for (run_id, input) in runs {
+                built.stage_text_run(*run_id, input.clone()).unwrap();
+            }
+            built
+        };
+        let mut session = make_session(&styles, &runs);
+
+        let first = relayout_now(&mut session);
+        assert_eq!(first.text_rows_materialized, 2);
+        assert_eq!(first.text_rows_reused, 0);
+        let first_output = session.output_bytes();
+        let first_lines = session.lines_bytes();
+        assert_eq!(session.cache_stats().text_rows_materialized, 2);
+        assert_eq!(session.cache_stats().text_rows_reused, 0);
+
+        let second = relayout_now(&mut session);
+        assert_eq!(second.text_rows_materialized, 0);
+        assert_eq!(second.text_rows_reused, 2);
+        assert_eq!(session.output_bytes(), first_output);
+        assert_eq!(session.lines_bytes(), first_lines);
+        assert_eq!(session.cache_stats().text_rows_materialized, 2);
+        assert_eq!(session.cache_stats().text_rows_reused, 2);
+
+        let mut fresh = make_session(&styles, &runs);
+        relayout_now(&mut fresh);
+        assert_outputs_bit_exact(&session, &fresh, "cached text reuse vs fresh full");
+
+        // Text run 1 changes → only row 2 rematerializes; row 1 stays cached.
+        let updated_run = run_advances("cde", &[5.0, 5.0, 5.0]);
+        session
+            .apply_delta(V2AbiDelta {
+                text_run_updates: vec![(1, updated_run.clone())],
+                ..Default::default()
+            })
+            .unwrap();
+        let third = relayout_now(&mut session);
+        assert_eq!(third.text_rows_materialized, 1);
+        assert_eq!(third.text_rows_reused, 1);
+        assert_eq!(session.cache_stats().text_rows_materialized, 3);
+        assert_eq!(session.cache_stats().text_rows_reused, 3);
+        let mut runs_after = runs.clone();
+        runs_after[1].1 = updated_run;
+        let mut fresh2 = make_session(&styles, &runs_after);
+        relayout_now(&mut fresh2);
+        assert_outputs_bit_exact(&session, &fresh2, "text run update vs fresh full");
+
+        // Style 2 changes → only row 2 rematerializes; row 1 reused.
+        let style2 = block(150.0, 35.0);
+        session
+            .apply_delta(V2AbiDelta {
+                style_upserts: vec![(2, style2.clone())],
+                ..Default::default()
+            })
+            .unwrap();
+        let fourth = relayout_now(&mut session);
+        assert_eq!(fourth.text_rows_materialized, 1);
+        assert_eq!(fourth.text_rows_reused, 1);
+        let mut styles_after = styles.clone();
+        styles_after[2] = style2;
+        let mut fresh3 = make_session(&styles_after, &runs_after);
+        relayout_now(&mut fresh3);
+        assert_outputs_bit_exact(&session, &fresh3, "style upsert text cache vs fresh full");
+
+        // root_font_size change invalidates all text cache keys.
+        let mut h2 = current_header(&session);
+        h2.root_font_size = 20.0;
+        let fifth = session.relayout(&h2, &[]).unwrap();
+        assert_eq!(fifth.text_rows_materialized, 2);
+        assert_eq!(fifth.text_rows_reused, 0);
+        let mut fresh4 = make_session(&styles_after, &runs_after);
+        let mut h_fresh = current_header(&fresh4);
+        h_fresh.root_font_size = 20.0;
+        fresh4.relayout(&h_fresh, &[]).unwrap();
+        assert_eq!(session.output_bytes(), fresh4.output_bytes());
+        assert_outputs_bit_exact(&session, &fresh4, "root_font_size invalidation vs fresh full");
+        let mut h_back = current_header(&session);
+        h_back.root_font_size = 16.0;
+        let back = session.relayout(&h_back, &[]).unwrap();
+        assert_eq!(back.text_rows_materialized, 2);
+        assert_eq!(back.text_rows_reused, 0);
+
+        // Side-table change invalidates all text cache keys.
+        let side = side_stream_abi(&[(
+            2,
+            vec![(
+                crate::layout::side_tables::SIDE_FIELD_VERTICAL_ALIGN,
+                vec![crate::layout::side_tables::SIDE_UNIT_PX, 5.0f32.to_bits()],
+            )],
+        )]);
+        session.set_side_tables_words(&side).unwrap();
+        let sixth = relayout_now(&mut session);
+        assert_eq!(sixth.text_rows_materialized, 2);
+        assert_eq!(sixth.text_rows_reused, 0);
+        let mut fresh5 = make_session(&styles_after, &runs_after);
+        fresh5.set_side_tables_words(&side).unwrap();
+        relayout_now(&mut fresh5);
+        assert_outputs_bit_exact(&session, &fresh5, "side table invalidation vs fresh full");
+
+        // FontAsset registration bumps font_asset_gen: cache invalidated, explicit-advance output unchanged.
+        let asset = synthetic_asset(
+            vec![u32::from('a')],
+            vec![10.0],
+            Vec::new(),
+            12.0,
+            4.0,
+            0.0,
+        );
+        session.register_font_chain(7, vec![asset]).unwrap();
+        let seventh = relayout_now(&mut session);
+        assert_eq!(seventh.text_rows_materialized, 2);
+        assert_eq!(seventh.text_rows_reused, 0);
+        assert_eq!(
+            session.output_bytes(),
+            fresh5.output_bytes(),
+            "font asset registration only invalidates cache, not explicit-advance output"
+        );
+
+        // HAS_TEXT flag toggle clears the row cache entry and rematerializes on restore.
+        session
+            .apply_delta(V2AbiDelta {
+                node_patches: vec![V2NodePatch::at_external(102).with_flags(0)],
+                ..Default::default()
+            })
+            .unwrap();
+        let eighth = relayout_now(&mut session);
+        assert_eq!(eighth.text_rows_materialized, 0);
+        assert_eq!(eighth.text_rows_reused, 1, "row 1 reused; row 2 cleared as non-text");
+        session
+            .apply_delta(V2AbiDelta {
+                node_patches: vec![V2NodePatch::at_external(102)
+                    .with_flags(V2NodeFlags::HAS_TEXT)],
+                ..Default::default()
+            })
+            .unwrap();
+        let ninth = relayout_now(&mut session);
+        assert_eq!(ninth.text_rows_materialized, 1);
+        assert_eq!(ninth.text_rows_reused, 1, "row 2 rematerialized after HAS_TEXT restored");
+        let mut fresh6 = make_session(&styles_after, &runs_after);
+        fresh6.set_side_tables_words(&side).unwrap();
+        relayout_now(&mut fresh6);
+        assert_outputs_bit_exact(&session, &fresh6, "HAS_TEXT toggle roundtrip vs fresh full");
+
+        // Failed relayout leaves state hash, cache stats and previous output untouched.
+        session.remove_text_run(1);
+        let state_before = session.state_hash();
+        let stats_before = session.cache_stats();
+        let output_before = session.output_bytes();
+        let header_now = current_header(&session);
+        let err = session.relayout(&header_now, &[]).unwrap_err();
+        assert_eq!(err, V2AbiError::TextRunMissing { run_id: 1 });
+        assert_eq!(session.state_hash(), state_before);
+        assert_eq!(session.cache_stats(), stats_before);
+        assert_eq!(session.output_bytes(), output_before);
+    }
+
+    #[test]
+    fn m39_font_asset_text_cache_reuses_and_matches_fresh_full() {
+        let asset = synthetic_asset(
+            vec![u32::from('a'), u32::from('b')],
+            vec![40.0, 20.0],
+            vec![KernEntry {
+                left: u32::from('a'),
+                right: u32::from('b'),
+                value: -4.0,
+            }],
+            12.0,
+            4.0,
+            0.0,
+        );
+        let styles = vec![bfc_block(200.0, 100.0), auto_block()];
+        let specs = [spec(-1, 0, 100), text_spec(0, 1, 101)];
+        let mut h = header(2, 2, 1);
+        h.viewport_w = 200.0;
+        h.viewport_h = 100.0;
+        h.font_asset_id = 7;
+        h.root_font_size = 16.0;
+
+        let mut session = V2AbiSession::new();
+        session.register_font_chain(7, vec![asset.clone()]).unwrap();
+        session.set_tree(&h, columns_from(&specs), styles.clone()).unwrap();
+        session.stage_text_run(0, V2AbiTextRunInput::utf8("ab")).unwrap();
+
+        let first = relayout_now(&mut session);
+        assert_eq!(first.text_rows_materialized, 1);
+        assert_eq!(first.text_rows_reused, 0);
+        assert_close(session.output_lines()[0].w, 56.0, "kerned advance width");
+        let first_output = session.output_bytes();
+
+        let second = relayout_now(&mut session);
+        assert_eq!(second.text_rows_materialized, 0);
+        assert_eq!(second.text_rows_reused, 1);
+        assert_eq!(session.output_bytes(), first_output);
+
+        let mut fresh = V2AbiSession::new();
+        fresh.register_font_chain(7, vec![asset.clone()]).unwrap();
+        fresh.set_tree(&h, columns_from(&specs), styles.clone()).unwrap();
+        fresh.stage_text_run(0, V2AbiTextRunInput::utf8("ab")).unwrap();
+        relayout_now(&mut fresh);
+        assert_outputs_bit_exact(&session, &fresh, "font asset cached text vs fresh full");
+
+        // Text update: derived shaping changes; row rematerializes and matches fresh full.
+        let updated = V2AbiTextRunInput::utf8("ba")
+            .with_font_size_px(32.0)
+            .with_apply_kerning(false);
+        session
+            .apply_delta(V2AbiDelta {
+                text_run_updates: vec![(0, updated.clone())],
+                ..Default::default()
+            })
+            .unwrap();
+        let third = relayout_now(&mut session);
+        assert_eq!(third.text_rows_materialized, 1);
+        assert_eq!(third.text_rows_reused, 0);
+        let mut fresh2 = V2AbiSession::new();
+        fresh2.register_font_chain(7, vec![asset.clone()]).unwrap();
+        fresh2.set_tree(&h, columns_from(&specs), styles.clone()).unwrap();
+        fresh2.stage_text_run(0, updated.clone()).unwrap();
+        relayout_now(&mut fresh2);
+        assert_outputs_bit_exact(&session, &fresh2, "font asset text update vs fresh full");
+
+        // Header font_asset_id switch invalidates the row cache and matches fresh full.
+        session.register_font_chain(8, vec![asset.clone()]).unwrap();
+        let mut h8 = current_header(&session);
+        h8.font_asset_id = 8;
+        let fourth = session.relayout(&h8, &[]).unwrap();
+        assert_eq!(fourth.text_rows_materialized, 1);
+        assert_eq!(fourth.text_rows_reused, 0);
+        let mut fresh3 = V2AbiSession::new();
+        fresh3.register_font_chain(8, vec![asset]).unwrap();
+        fresh3.set_tree(&h8, columns_from(&specs), styles).unwrap();
+        fresh3.stage_text_run(0, updated).unwrap();
+        relayout_now(&mut fresh3);
+        assert_outputs_bit_exact(&session, &fresh3, "font asset id switch vs fresh full");
+    }
+
+    fn fresh_oracle_from_state(session: &V2AbiSession) -> V2AbiSession {
+        let mut fresh = V2AbiSession::new();
+        fresh.font_assets = session.font_assets.clone();
+        fresh.text_runs = session.text_runs.clone();
+        fresh.text_run_gens = session.text_run_gens.clone();
+        fresh.font_asset_gen = session.font_asset_gen;
+        fresh.side_tables = session.side_tables.clone();
+        fresh.side_tables_gen = session.side_tables_gen;
+        let styles: Vec<Vec<u32>> = (0..session.style_count())
+            .map(|style_id| {
+                session
+                    .session
+                    .style_raw_words(style_id as u32)
+                    .map(|words| words.to_vec())
+                    .unwrap_or_default()
+            })
+            .collect();
+        let h = current_header(session);
+        fresh
+            .set_tree(&h, session.session.columns().clone(), styles)
+            .expect("oracle set_tree");
+        if !session.pseudo_specs.is_empty() {
+            fresh
+                .set_pseudo_specs(&session.pseudo_specs)
+                .expect("oracle pseudo specs");
+        }
+        fresh
+    }
+
+    #[test]
+    fn m39_pseudo_and_text_cache_sequence_matches_fresh_oracle_every_step() {
+        let styles = m39_pseudo_styles();
+        let (specs, pseudo) = m39_pseudo_specs();
+        let h = header(2, 4, 1);
+        let mut session = V2AbiSession::new();
+        session.set_tree(&h, columns_from(&specs), styles).unwrap();
+        session.stage_text_run(0, run_advances("ab", &[5.0, 5.0])).unwrap();
+        session.set_pseudo_specs(&pseudo).unwrap();
+
+        let check = |session: &mut V2AbiSession, what: &str| {
+            relayout_now(session);
+            let mut fresh = fresh_oracle_from_state(session);
+            relayout_now(&mut fresh);
+            assert_outputs_bit_exact(session, &fresh, what);
+        };
+
+        check(&mut session, "step 0 initial");
+
+        session
+            .apply_delta(V2AbiDelta {
+                text_run_updates: vec![(0, run_advances("abcd", &[5.0, 5.0, 5.0, 5.0]))],
+                ..Default::default()
+            })
+            .unwrap();
+        check(&mut session, "step 1 text run update");
+
+        session
+            .apply_delta(V2AbiDelta {
+                node_patches: vec![V2NodePatch::at_external(101).with_external_node_id(201)],
+                ..Default::default()
+            })
+            .unwrap();
+        check(&mut session, "step 2 external id patch");
+
+        session
+            .apply_delta(V2AbiDelta {
+                style_upserts: vec![(1, flex_column(200.0, 70.0))],
+                ..Default::default()
+            })
+            .unwrap();
+        check(&mut session, "step 3 style upsert");
+
+        let mut pseudo2 = pseudo.clone();
+        pseudo2[1].before.as_mut().unwrap().style_id = 3;
+        pseudo2[0].before = Some(PseudoBoxSpec {
+            style_id: 2,
+            text_run_id: None,
+            display_none: false,
+            flags_extra: 0,
+            intrinsic_w: 30.0,
+            intrinsic_h: 10.0,
+        });
+        session.set_pseudo_specs(&pseudo2).unwrap();
+        check(&mut session, "step 4 pseudo specs change");
+
+        session
+            .apply_delta(V2AbiDelta {
+                append_rows: vec![V2NewRow::child(1, 301)
+                    .with_style_id(1)
+                    .with_flags(V2NodeFlags::HAS_TEXT)
+                    .with_text_run_id(1)],
+                text_run_count: Some(2),
+                text_run_updates: vec![(1, run_advances("xy", &[4.0, 4.0]))],
+                ..Default::default()
+            })
+            .unwrap();
+        check(&mut session, "step 5 append text row");
+
+        session
+            .apply_delta(V2AbiDelta {
+                node_patches: vec![V2NodePatch::at_external(301)
+                    .with_flags(V2NodeFlags::DISPLAY_NONE | V2NodeFlags::HAS_TEXT)],
+                ..Default::default()
+            })
+            .unwrap();
+        check(&mut session, "step 6 display none patch");
+
+        session
+            .apply_delta(V2AbiDelta {
+                remove_rows: vec![V2RowSelector::External(301)],
+                ..Default::default()
+            })
+            .unwrap();
+        check(&mut session, "step 7 remove appended row");
+
+        session.clear_pseudo_specs();
+        check(&mut session, "step 8 clear pseudo specs");
+
+        session.set_pseudo_specs(&pseudo).unwrap();
+        check(&mut session, "step 9 re-enable pseudo specs");
+
+        // A no-mutation relayout must reuse both the persistent pseudo view and text cache.
+        let extra = relayout_now(&mut session);
+        assert!(extra.pseudo_view_reused, "no-mutation relayout reuses persistent pseudo view");
+        assert_eq!(extra.text_rows_materialized, 0);
+        assert!(extra.text_rows_reused > 0);
+        let mut fresh_extra = fresh_oracle_from_state(&session);
+        relayout_now(&mut fresh_extra);
+        assert_outputs_bit_exact(&session, &fresh_extra, "step 10 no-mutation reuse");
+
+        assert!(
+            session.cache_stats().text_rows_reused > 0,
+            "sequence must exercise text cache reuse: {:?}",
+            session.cache_stats()
+        );
+        assert!(
+            session.cache_stats().pseudo_view_reuses > 0,
+            "sequence must exercise persistent pseudo view reuse: {:?}",
+            session.cache_stats()
+        );
     }
 }
