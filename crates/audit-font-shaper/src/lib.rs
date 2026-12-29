@@ -21,6 +21,9 @@
 //! reports `41` when a GSUB `liga`/`clig` ligature rule matches a subsequence and `42` when a
 //! GSUB contextual / chained contextual / reverse-chaining rule matches; callers must treat
 //! such sequences as unsupported instead of presenting summed plain advances as shaped width.
+//! `43` is fail-closed: no face is parsed, or the requested code-point count overflows or
+//! exceeds the staged input buffer, so the sequence could not be evaluated and must not be
+//! treated as plain-meterable.
 //! Fonts whose Unicode cmap offers no format 4 / 12 base mapping subtable are rejected at parse
 //! time (9); format 14 Unicode Variation Sequence subtables are ignored because
 //! `Face::glyph_index` never reads them for base code point mapping.
@@ -48,6 +51,12 @@ use shaper::FaceMetrics;
 use std::cell::RefCell;
 use ttf_parser::GlyphId;
 
+/// Upper bound accepted by [`Engine::ensure_input_capacity`] / `fs_input_ensure_capacity`.
+/// Requests above the cap leave the staged buffer unchanged instead of attempting a
+/// multi-gigabyte `Vec::resize` (which aborts the `panic = "abort"` wasm build). Callers
+/// observe the refusal fail-closed through `fs_input_capacity()` staying below the request.
+pub const MAX_INPUT_CAPACITY: u32 = 256 * 1024 * 1024;
+
 pub struct Engine {
     input: Vec<u8>,
     metrics: Option<FaceMetrics>,
@@ -73,7 +82,13 @@ impl Engine {
         self.input.len() as u32
     }
 
+    /// Resize the staged input buffer to `bytes` (zero-filled) and return its pointer.
+    /// Requests above [`MAX_INPUT_CAPACITY`] are refused without resizing: callers must check
+    /// [`Engine::input_len`] / `fs_input_capacity` and fail closed if it stayed below `bytes`.
     pub fn ensure_input_capacity(&mut self, bytes: u32) -> *mut u8 {
+        if bytes > MAX_INPUT_CAPACITY {
+            return self.input.as_mut_ptr();
+        }
         self.input.resize(bytes as usize, 0);
         self.input.as_mut_ptr()
     }
@@ -143,6 +158,13 @@ impl Engine {
         metrics.fill_advances_le_bytes(&input[..byte_len], advance_output)
     }
 
+    /// Shaping honesty check over the staged code-point input buffer.
+    ///
+    /// Returns `0` (Ok: plain advances + direct pair kerning are exact), `41` (matching GSUB
+    /// ligature), `42` (matching GSUB contextual rule), or `43` (fail-closed: no face parsed,
+    /// or `code_point_count * 4` overflows / exceeds the staged input buffer). A face with no
+    /// GSUB ligature/contextual rules returns `0` regardless of the buffer because no sequence
+    /// can match such rules.
     pub fn check_shaping(&mut self, code_point_count: u32) -> i32 {
         let Engine {
             input,
@@ -151,17 +173,17 @@ impl Engine {
             ..
         } = self;
         let Some(metrics) = metrics.as_ref() else {
-            return ShapingCode::Ok.code();
+            return ShapingCode::InvalidInput.code();
         };
         if !metrics.has_gsub_rules() {
             return ShapingCode::Ok.code();
         }
         let count = code_point_count as usize;
         let Some(byte_len) = count.checked_mul(4) else {
-            return ShapingCode::Ok.code();
+            return ShapingCode::InvalidInput.code();
         };
         if byte_len > input.len() {
-            return ShapingCode::Ok.code();
+            return ShapingCode::InvalidInput.code();
         }
         metrics.fill_glyphs_le_bytes(&input[..byte_len], shaping_glyphs);
         metrics.check_supported_shaping_glyphs(shaping_glyphs).code()
@@ -740,9 +762,9 @@ mod tests {
         let ttf = fixture::build_minimal_ttf();
         let mut engine = Engine::new();
 
-        // Engine with no face parsed: every query is a safe no-op.
+        // Engine with no face parsed: every query is a safe no-op (shaping is fail-closed).
         assert_eq!(engine.fill_advances(3), 0);
-        assert_eq!(engine.check_shaping(3), ShapingCode::Ok.code());
+        assert_eq!(engine.check_shaping(3), ShapingCode::InvalidInput.code());
         assert_eq!(engine.glyph_bbox(0x41), GlyphBBoxCode::NoFace.code());
         assert_eq!(engine.metrics().map(|m| m.advance_of(0x41)), None);
         let _ = engine.input_ptr();
@@ -813,7 +835,8 @@ mod tests {
             assert_eq!(result.unwrap(), ShapingCode::Ok);
         }
 
-        // fill_advances count larger than the input buffer: fail-safe 0.
+        // fill_advances count larger than the input buffer: fail-safe 0. The minimal TTF has no
+        // GSUB rules so shaping stays Ok regardless of the oversized count.
         assert_eq!(engine.fill_advances(u32::MAX), 0);
         assert_eq!(engine.check_shaping(u32::MAX), ShapingCode::Ok.code());
     }
@@ -1974,5 +1997,341 @@ mod tests {
         stage_bytes(&mut engine, &ttf);
         assert_eq!(engine.parse_face(0, 16.0), 0);
         assert_eq!(engine.metrics().unwrap().units_per_em(), 1000);
+    }
+
+    /// M128: `check_shaping` is fail-closed (43) when there is no parsed face or the requested
+    /// code-point count exceeds/overflows the staged input buffer; a valid staged sequence
+    /// still reports 0/41/42 exactly like `FaceMetrics::check_supported_shaping`.
+    #[test]
+    fn engine_check_shaping_fail_closed_on_short_or_missing_input() {
+        let gsub = fixture::build_minimal_ttf_with_gsub();
+        let mut engine = Engine::new();
+
+        // No face parsed: never report Ok.
+        assert_eq!(engine.check_shaping(0), ShapingCode::InvalidInput.code());
+        assert_eq!(engine.check_shaping(2), ShapingCode::InvalidInput.code());
+        assert_eq!(engine.check_shaping(u32::MAX), ShapingCode::InvalidInput.code());
+
+        stage_bytes(&mut engine, &gsub);
+        assert_eq!(engine.parse_face(0, 16.0), 0);
+
+        let cps = [65u32, 86, 86, 65];
+        let mut cp_bytes = Vec::new();
+        for cp in cps {
+            cp_bytes.extend_from_slice(&cp.to_le_bytes());
+        }
+        let fresh = FaceMetrics::parse(&gsub, 0, 16.0).unwrap();
+
+        // Exact-fit buffer: every prefix count matches the slice API.
+        stage_bytes(&mut engine, &cp_bytes);
+        for count in 0..=cps.len() {
+            assert_eq!(
+                engine.check_shaping(count as u32),
+                fresh.check_supported_shaping(&cps[..count]).code(),
+                "count {count}"
+            );
+        }
+        assert_eq!(engine.check_shaping(2), ShapingCode::UnsupportedLigature.code());
+
+        // Under-sized buffers fail closed for any count that needs unread code points.
+        for staged in 0..cp_bytes.len() {
+            stage_bytes(&mut engine, &cp_bytes[..staged]);
+            let available = staged / 4;
+            for count in 0..=5u32 {
+                let got = engine.check_shaping(count);
+                if count as usize > available {
+                    assert_eq!(
+                        got,
+                        ShapingCode::InvalidInput.code(),
+                        "staged={staged} count={count} must fail closed"
+                    );
+                } else {
+                    assert_eq!(
+                        got,
+                        fresh.check_supported_shaping(&cps[..count as usize]).code(),
+                        "staged={staged} count={count}"
+                    );
+                }
+            }
+        }
+
+        // Overflow / hostile counts fail closed and never panic.
+        stage_bytes(&mut engine, &cp_bytes);
+        for count in [
+            u32::MAX,
+            u32::MAX / 4,
+            u32::MAX / 4 + 1,
+            0x4000_0000,
+            1_000_000,
+        ] {
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                engine.check_shaping(count)
+            }));
+            assert!(res.is_ok(), "check_shaping({count}) panicked");
+            assert_eq!(
+                res.unwrap(),
+                ShapingCode::InvalidInput.code(),
+                "check_shaping({count}) must fail closed"
+            );
+        }
+
+        // fill_advances stays fail-safe (0 written) on the same under-sized buffers.
+        stage_bytes(&mut engine, &cp_bytes[..4]);
+        assert_eq!(engine.fill_advances(2), 0);
+        assert_eq!(engine.fill_advances(u32::MAX), 0);
+        assert_eq!(engine.fill_advances(1), 1);
+    }
+
+    /// M128: oversized `ensure_input_capacity` requests are refused without allocating or
+    /// touching the staged bytes, so callers see `input_len() < requested` and fail closed
+    /// instead of tripping a multi-gigabyte allocation abort in wasm.
+    #[test]
+    fn engine_buffer_capacity_cap_refuses_oversized_requests() {
+        let ttf = fixture::build_minimal_ttf();
+        let mut engine = Engine::new();
+        stage_bytes(&mut engine, &ttf);
+        assert_eq!(engine.parse_face(0, 16.0), 0);
+        let before_len = engine.input_len();
+        assert_eq!(before_len as usize, ttf.len());
+        assert_eq!(before_len, engine.input.len() as u32);
+
+        for bytes in [
+            MAX_INPUT_CAPACITY + 1,
+            MAX_INPUT_CAPACITY + 4096,
+            u32::MAX - 1,
+            u32::MAX,
+        ] {
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                engine.ensure_input_capacity(bytes)
+            }));
+            assert!(res.is_ok(), "capacity request {bytes} panicked");
+            let ptr = res.unwrap();
+            assert!(!ptr.is_null());
+            assert_eq!(
+                engine.input_len(),
+                before_len,
+                "refused request {bytes} must leave the staged length unchanged"
+            );
+            assert_eq!(engine.input, ttf, "refused request {bytes} must preserve staged bytes");
+            // The intact staged source still reuses the resident metrics (or reparses).
+            assert_eq!(engine.parse_face(0, 16.0), 0, "after refused request {bytes}");
+            assert_eq!(engine.metrics().unwrap().units_per_em(), 1000);
+        }
+
+        // Ordinary growth and shrink below the cap keep the previous resize semantics.
+        let grown = engine.ensure_input_capacity(64);
+        assert!(!grown.is_null());
+        assert_eq!(engine.input_len(), 64);
+        let shrunk = engine.ensure_input_capacity(8);
+        assert!(!shrunk.is_null());
+        assert_eq!(engine.input_len(), 8);
+        let zero = engine.ensure_input_capacity(0);
+        assert!(!zero.is_null());
+        assert_eq!(engine.input_len(), 0);
+        assert_eq!(MAX_INPUT_CAPACITY, 256 * 1024 * 1024);
+    }
+
+    /// M128: randomized-order size transitions through `Engine::parse_face` are bit-exact
+    /// against a fresh `FaceMetrics` parse at each size, cache-resident reuse does not leak
+    /// stale size-scaled values, and invalid sizes drop the face fail-closed.
+    #[test]
+    fn engine_size_transition_properties_bit_exact_and_invalid_sizes_fail_closed() {
+        let ttf = fixture::build_minimal_ttf_with_outlines();
+        let mut engine = Engine::new();
+        stage_bytes(&mut engine, &ttf);
+
+        let sample: [u32; 10] = [
+            65, 86, 32, 0x4E00, 0x4E01, 0x4E2D, 0x0301, 0x1F600, 0xD800, 0xFFFF,
+        ];
+        let pairs = [
+            (65u32, 86u32),
+            (86, 65),
+            (65, 65),
+            (0x4E00, 0x0301),
+            (0xD800, 65),
+            (0, 65),
+        ];
+        // Deterministic pseudo-random order over valid finite non-negative sizes, including
+        // 0, -0.0, subnormal-ish, huge and repeated sizes.
+        let sizes = [
+            16.0f32, 32.0, 0.0, -0.0, 0.5, 100.0, f32::MAX, 16.0, 1e-30, 24.0, 0.0,
+            f32::MIN_POSITIVE, 48.0, 32.0, -0.0, 16.0,
+        ];
+        for (step, &size) in sizes.iter().enumerate() {
+            // Prime caches for the previous resident size before switching.
+            if let Some(m) = engine.metrics() {
+                for &cp in &sample {
+                    let _ = m.advance_of(cp);
+                    let _ = m.glyph_bbox(cp);
+                }
+                for &(l, r) in &pairs {
+                    let _ = m.kern_of(l, r);
+                }
+            }
+            assert_eq!(engine.parse_face(0, size), 0, "step {step} size {size:?}");
+            let fresh = FaceMetrics::parse(&ttf, 0, size).unwrap();
+            let m = engine.metrics().expect("metrics present after valid parse");
+            assert_eq!(m.units_per_em(), fresh.units_per_em());
+            assert_eq!(m.font_hash(), fresh.font_hash());
+            assert_eq!(m.ascender_px().to_bits(), fresh.ascender_px().to_bits(), "step {step} ascender");
+            assert_eq!(m.descender_px().to_bits(), fresh.descender_px().to_bits(), "step {step} descender");
+            assert_eq!(m.line_height_px().to_bits(), fresh.line_height_px().to_bits(), "step {step} line height");
+            for &cp in &sample {
+                assert_eq!(
+                    m.advance_of(cp).to_bits(),
+                    fresh.advance_of(cp).to_bits(),
+                    "step {step} size {size:?} advance U+{cp:X}"
+                );
+                assert_eq!(
+                    m.glyph_bbox(cp).map(|r| r.map(f32::to_bits)),
+                    fresh.glyph_bbox(cp).map(|r| r.map(f32::to_bits)),
+                    "step {step} size {size:?} bbox U+{cp:X}"
+                );
+            }
+            for &(l, r) in &pairs {
+                assert_eq!(
+                    m.kern_of(l, r).to_bits(),
+                    fresh.kern_of(l, r).to_bits(),
+                    "step {step} size {size:?} kern ({l},{r})"
+                );
+            }
+
+            // Engine buffer path must agree bit-for-bit with the fresh slice path.
+            let mut cp_bytes = Vec::new();
+            for &cp in &sample {
+                cp_bytes.extend_from_slice(&cp.to_le_bytes());
+            }
+            stage_bytes(&mut engine, &cp_bytes);
+            assert_eq!(engine.fill_advances(sample.len() as u32), sample.len() as u32);
+            let mut slice_out = Vec::new();
+            assert_eq!(fresh.fill_advances(&sample, &mut slice_out), sample.len() as u32);
+            let base = engine.output_ptr();
+            let out = unsafe { std::slice::from_raw_parts(base, sample.len()) };
+            for (i, expected) in slice_out.iter().enumerate() {
+                assert_eq!(out[i].to_bits(), expected.to_bits(), "step {step} fill {i}");
+            }
+            // Restage font bytes for the next parse_face (source must match the resident face).
+            stage_bytes(&mut engine, &ttf);
+        }
+
+        // Invalid sizes drop the resident face and every query fails closed.
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -0.5, -1.0, f32::MIN] {
+            assert_eq!(
+                engine.parse_face(0, bad),
+                ShaperError::InvalidFontSize.code(),
+                "bad size {bad:?}"
+            );
+            assert!(engine.metrics().is_none(), "bad size {bad:?} must clear metrics");
+            assert_eq!(engine.fill_advances(1), 0);
+            assert_eq!(engine.glyph_bbox(65), GlyphBBoxCode::NoFace.code());
+            assert_eq!(engine.check_shaping(1), ShapingCode::InvalidInput.code());
+            // A valid size restores a fresh face.
+            stage_bytes(&mut engine, &ttf);
+            assert_eq!(engine.parse_face(0, 16.0), 0);
+            assert!((engine.metrics().unwrap().advance_of(65) - 9.6).abs() < 1e-4);
+        }
+    }
+
+    /// M128: face-index edge cases on TTC and non-TTC sources match stock `ttf-parser`
+    /// accept/reject outcomes, including hostile index values and malformed TTC offsets.
+    #[test]
+    fn face_index_edges_match_stock_ttf_parser_and_fail_closed() {
+        let ttc = fixture::build_minimal_ttc();
+
+        // Valid TTC faces 0/1; every other index value is FaceIndexOutOfBounds with no metrics.
+        let mut engine = Engine::new();
+        stage_bytes(&mut engine, &ttc);
+        assert_eq!(engine.parse_face(0, 16.0), 0);
+        assert_eq!(engine.metrics().unwrap().units_per_em(), 1000);
+        assert!((engine.metrics().unwrap().advance_of(65) - 9.6).abs() < 1e-4);
+        assert_eq!(engine.parse_face(1, 16.0), 0);
+        assert_eq!(engine.metrics().unwrap().units_per_em(), 2000);
+        assert!((engine.metrics().unwrap().advance_of(65) - 4.8).abs() < 1e-4);
+        for idx in [2u32, 3, 7, 0x8000_0000, u32::MAX - 1, u32::MAX] {
+            assert_eq!(
+                engine.parse_face(idx, 16.0),
+                ShaperError::FaceIndexOutOfBounds.code(),
+                "TTC index {idx}"
+            );
+            assert!(engine.metrics().is_none(), "index {idx} must clear metrics");
+            assert_eq!(engine.fill_advances(1), 0);
+            assert_eq!(engine.glyph_bbox(65), GlyphBBoxCode::NoFace.code());
+            assert_eq!(engine.check_shaping(1), ShapingCode::InvalidInput.code());
+            assert_eq!(ttf_parser::Face::parse(&ttc, idx).err().map(ShaperError::from), Some(ShaperError::FaceIndexOutOfBounds));
+        }
+        // Recovering after out-of-bounds errors still works.
+        assert_eq!(engine.parse_face(0, 16.0), 0);
+
+        // Non-TTC sources reject any non-zero index exactly like stock ttf-parser.
+        let ttf = fixture::build_minimal_ttf();
+        stage_bytes(&mut engine, &ttf);
+        for idx in [1u32, 2, 0xFFFF, u32::MAX] {
+            assert_eq!(FaceMetrics::parse(&ttf, idx, 16.0).unwrap_err(), ShaperError::FaceIndexOutOfBounds);
+            assert_eq!(
+                ttf_parser::Face::parse(&ttf, idx).err().map(ShaperError::from),
+                Some(ShaperError::FaceIndexOutOfBounds)
+            );
+            assert_eq!(engine.parse_face(idx, 16.0), ShaperError::FaceIndexOutOfBounds.code());
+            assert!(engine.metrics().is_none());
+        }
+        assert_eq!(engine.parse_face(0, 16.0), 0);
+        assert_eq!(engine.metrics().unwrap().units_per_em(), 1000);
+
+        // TTC header edge cases: compare our parse with stock ttf-parser where stock is safe.
+        let check_both = |bytes: &[u8], idx: u32, context: &str| -> Option<ShaperError> {
+            let ours = FaceMetrics::parse(bytes, idx, 16.0).err();
+            let stock = ttf_parser::Face::parse(bytes, idx).err().map(ShaperError::from);
+            assert_eq!(ours, stock, "{context} idx {idx}");
+            ours
+        };
+
+        // numFonts = 0: index 0 is out of bounds.
+        let mut ttc0 = Vec::new();
+        ttc0.extend_from_slice(b"ttcf");
+        ttc0.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+        ttc0.extend_from_slice(&0u32.to_be_bytes());
+        assert_eq!(check_both(&ttc0, 0, "ttc numFonts=0"), Some(ShaperError::FaceIndexOutOfBounds));
+
+        // Version field is ignored by both parsers (accepts arbitrary versions).
+        for version in [0u32, 0x0002_0000, 0xDEAD_BEEF] {
+            let mut v = ttc.clone();
+            v[4..8].copy_from_slice(&version.to_be_bytes());
+            assert_eq!(check_both(&v, 0, "ttc version"), None);
+            assert_eq!(check_both(&v, 1, "ttc version face1"), None);
+        }
+
+        // Second face offset pointing at the TTC header / offsets array (< offsets_end):
+        let mut self_ref = ttc.clone();
+        self_ref[16..20].copy_from_slice(&0u32.to_be_bytes());
+        assert_eq!(check_both(&self_ref, 1, "ttc self ref"), Some(ShaperError::MalformedFont));
+
+        let mut into_offsets = ttc.clone();
+        into_offsets[16..20].copy_from_slice(&16u32.to_be_bytes());
+        assert_eq!(check_both(&into_offsets, 1, "ttc offset into array"), Some(ShaperError::MalformedFont));
+
+        // Face offset past the buffer and exactly at the buffer end.
+        let mut past_end = ttc.clone();
+        past_end[16..20].copy_from_slice(&((ttc.len() + 1) as u32).to_be_bytes());
+        assert_eq!(check_both(&past_end, 1, "ttc offset past end"), Some(ShaperError::MalformedFont));
+
+        let mut at_end = ttc.clone();
+        at_end[16..20].copy_from_slice(&(ttc.len() as u32).to_be_bytes());
+        assert_eq!(check_both(&at_end, 1, "ttc offset at end"), Some(ShaperError::UnknownMagic));
+
+        // Face offset pointing at a nested TTC header (magic = ttcf) or invalid magic.
+        let face1_offset = u32::from_be_bytes([ttc[16], ttc[17], ttc[18], ttc[19]]) as usize;
+        let mut nested = ttc.clone();
+        nested[face1_offset..face1_offset + 4].copy_from_slice(b"ttcf");
+        assert_eq!(check_both(&nested, 1, "ttc nested magic"), Some(ShaperError::UnknownMagic));
+
+        let mut bad_magic = ttc.clone();
+        bad_magic[face1_offset..face1_offset + 4].copy_from_slice(b"BAD!");
+        assert_eq!(check_both(&bad_magic, 1, "ttc bad face magic"), Some(ShaperError::UnknownMagic));
+
+        // Duplicate offsets are allowed by both parsers (two collection entries -> same face).
+        let mut dup = ttc.clone();
+        let face0_offset_bytes = ttc[12..16].to_vec();
+        dup[16..20].copy_from_slice(&face0_offset_bytes);
+        assert_eq!(check_both(&dup, 1, "ttc duplicate face offset"), None);
     }
 }

@@ -272,5 +272,89 @@ fn core_embed_reexports_public_engine_and_metrics_api() {
     assert!(core_embed::is_combining_mark_or_variation_selector(0x0301));
     assert_eq!(core_embed::ShaperError::InvalidFontSize.code(), 7);
     assert_eq!(core_embed::ShapingCode::UnsupportedLigature.code(), 41);
+    assert_eq!(core_embed::ShapingCode::InvalidInput.code(), 43);
     assert_eq!(core_embed::GlyphBBoxCode::NoGlyph.code(), 2);
+    assert_eq!(core_embed::MAX_INPUT_CAPACITY, 256 * 1024 * 1024);
+}
+
+/// M128: FFI shell fail-closed contracts through the exported `fs_*` entry points:
+/// `fs_check_shaping` returns 43 (never 0) when no face is parsed or the staged buffer is
+/// shorter than `count * 4`; `fs_fill_advances` writes 0 on the same under-sized buffer;
+/// oversized `fs_input_ensure_capacity` requests are refused without resizing; invalid sizes
+/// and failed parses clear the resident face.
+#[test]
+fn ffi_buffer_cap_and_fail_closed_shaping_codes() {
+    core_embed::init();
+
+    // Reset the thread-local resident face deterministically: a failed parse clears metrics.
+    let bad = [0x42u8, 0x41, 0x44, 0x21];
+    let ptr = fs_input_ensure_capacity(bad.len() as u32);
+    unsafe {
+        std::ptr::copy_nonoverlapping(bad.as_ptr(), ptr, bad.len());
+    }
+    assert_eq!(fs_parse_face(0, 16.0), core_embed::ShaperError::UnknownMagic.code());
+
+    // No face parsed: every query fails closed.
+    assert_eq!(fs_check_shaping(0), 43);
+    assert_eq!(fs_check_shaping(1), 43);
+    assert_eq!(fs_check_shaping(u32::MAX), 43);
+    assert_eq!(fs_units_per_em(), 0);
+    assert_eq!(fs_font_hash(), 0);
+    assert_eq!(fs_ascender_px(), 0.0);
+    assert_eq!(fs_descender_px(), 0.0);
+    assert_eq!(fs_line_height_px(), 0.0);
+    assert_eq!(fs_advance_of(65), 0.0);
+    assert_eq!(fs_kern_of(65, 86), 0.0);
+    assert_eq!(fs_glyph_bbox(65), 1);
+    assert_eq!(fs_fill_advances(1), 0);
+
+    let gsub = fixture::build_minimal_ttf_with_gsub();
+    stage_font(&gsub);
+    assert_eq!(fs_parse_face(0, 16.0), 0);
+    assert_ne!(fs_font_hash(), 0);
+    assert_eq!(fs_units_per_em(), 1000);
+
+    // Stage one code point (4 bytes): count 2 must fail closed, count 1 is valid.
+    stage_code_points(&[65]);
+    assert_eq!(fs_input_capacity(), 4);
+    assert_eq!(fs_check_shaping(2), 43);
+    assert_eq!(fs_check_shaping(u32::MAX), 43);
+    assert_eq!(fs_check_shaping(1), 0);
+    assert_eq!(fs_fill_advances(2), 0);
+    assert_eq!(fs_fill_advances(1), 1);
+    assert!((fs_advance_of(65) - 9.6).abs() < 1e-4);
+
+    // Exact-fit ligature sequence still reports 41.
+    stage_code_points(&[65, 86]);
+    assert_eq!(fs_check_shaping(2), 41);
+
+    // Oversized capacity requests are refused: capacity and staged bytes stay unchanged.
+    for request in [core_embed::MAX_INPUT_CAPACITY + 1, u32::MAX] {
+        let ptr = fs_input_ensure_capacity(request);
+        assert!(!ptr.is_null());
+        assert_eq!(fs_input_capacity(), 8, "request {request} must not resize");
+    }
+    // The staged bytes are still [65, 86] (not a font): parse fails UnknownMagic (1) and drops
+    // the resident face fail-closed.
+    assert_eq!(fs_parse_face(0, 16.0), 1);
+    assert_eq!(fs_units_per_em(), 0);
+    assert_eq!(fs_check_shaping(2), 43);
+    assert_eq!(fs_fill_advances(1), 0);
+
+    // Invalid sizes return 7 and clear the resident face.
+    stage_font(&gsub);
+    assert_eq!(fs_parse_face(0, 16.0), 0);
+    assert_eq!(fs_parse_face(0, f32::NAN), 7);
+    assert_eq!(fs_parse_face(0, -1.0), 7);
+    assert_eq!(fs_units_per_em(), 0);
+    assert_eq!(fs_check_shaping(2), 43);
+
+    // Re-staging the font recovers, and normal capacity growth still works.
+    stage_font(&gsub);
+    assert_eq!(fs_parse_face(0, 16.0), 0);
+    stage_code_points(&[65, 86]);
+    assert_eq!(fs_check_shaping(2), 41);
+    let grown = fs_input_ensure_capacity(4096);
+    assert!(!grown.is_null());
+    assert_eq!(fs_input_capacity(), 4096);
 }

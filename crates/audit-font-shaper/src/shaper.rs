@@ -46,6 +46,10 @@ pub enum ShapingCode {
     /// A GSUB contextual / chained contextual rule (or a reverse-chaining substitution)
     /// matches the sequence; the metered glyph would differ from the plain code-point glyph.
     UnsupportedContextual,
+    /// The engine could not evaluate the sequence at all (no face parsed, or the requested
+    /// code-point count overflows / exceeds the staged input buffer). Fail-closed: callers
+    /// must not treat this as [`ShapingCode::Ok`].
+    InvalidInput,
 }
 
 impl ShapingCode {
@@ -54,6 +58,7 @@ impl ShapingCode {
             Self::Ok => 0,
             Self::UnsupportedLigature => 41,
             Self::UnsupportedContextual => 42,
+            Self::InvalidInput => 43,
         }
     }
 }
@@ -2104,6 +2109,8 @@ mod m1216_shaper_tests {
         assert_eq!(ShapingCode::Ok.code(), 0);
         assert_eq!(ShapingCode::UnsupportedLigature.code(), 41);
         assert_eq!(ShapingCode::UnsupportedContextual.code(), 42);
+        assert_eq!(ShapingCode::InvalidInput.code(), 43);
+        assert_ne!(ShapingCode::InvalidInput.code(), ShapingCode::Ok.code());
         assert_eq!(GlyphBBoxCode::Ok.code(), 0);
         assert_eq!(GlyphBBoxCode::NoFace.code(), 1);
         assert_eq!(GlyphBBoxCode::NoGlyph.code(), 2);
@@ -3135,5 +3142,115 @@ mod m1216_shaper_tests {
             .unwrap();
         assert!(full.decode_coverage(&subtable.coverage()).is_none());
         assert_eq!(full.glyphs.len(), MAX_DECODED_GLYPH_POOL);
+    }
+
+    /// M128: fixed-capacity open-addressed cache invariants: key 0 is the empty sentinel and
+    /// never stored; duplicate inserts update in place; load never exceeds `max_load`; the
+    /// table resets as a whole on saturation and keeps answering correctly; `clear` empties it
+    /// and lookups/probing always terminate.
+    #[test]
+    fn open_cache_bounds_reset_and_key_zero_semantics() {
+        let mut cache: OpenCache<u32> = OpenCache::new(8);
+        assert_eq!(cache.max_load, 6);
+        assert_eq!(cache.get(1), None);
+        cache.insert(0, 99); // key 0 is rejected and must not allocate or claim a slot
+        assert!(cache.keys.is_empty());
+        assert_eq!(cache.get(0), None);
+        cache.insert(1, 10);
+        cache.insert(2, 20);
+        assert_eq!(cache.get(1), Some(10));
+        assert_eq!(cache.get(2), Some(20));
+        cache.insert(1, 11); // update in place, no growth
+        assert_eq!(cache.get(1), Some(11));
+        assert_eq!(cache.len, 2);
+        for key in 3..=6u64 {
+            cache.insert(key, key as u32 * 10);
+        }
+        assert_eq!(cache.len, cache.max_load);
+        assert_eq!(cache.keys.len(), 8);
+        for key in 1..=6u64 {
+            let expected = if key == 1 { 11 } else { key as u32 * 10 };
+            assert_eq!(cache.get(key), Some(expected), "key {key}");
+        }
+        // Next insert resets the whole table (bounded memory, no probe loop) and stores the new key.
+        cache.insert(7, 70);
+        assert_eq!(cache.len, 1);
+        assert_eq!(cache.get(7), Some(70));
+        assert_eq!(cache.get(1), None);
+        assert!(cache.len <= cache.max_load);
+        // `clear` empties without reallocating; inserts still work afterwards.
+        cache.clear();
+        assert_eq!(cache.len, 0);
+        assert_eq!(cache.get(7), None);
+        cache.insert(7, 71);
+        assert_eq!(cache.get(7), Some(71));
+
+        // Saturation stress: table stays bounded and every resident entry stays retrievable.
+        let mut stress: OpenCache<u32> = OpenCache::new(16);
+        for i in 1..=1000u64 {
+            stress.insert(i, i as u32);
+            assert!(stress.len <= stress.max_load);
+            assert!(stress.keys.len() <= 16);
+            assert_eq!(stress.get(i), Some(i as u32));
+        }
+        let mut resident = 0usize;
+        for i in 1..=1000u64 {
+            if let Some(value) = stress.get(i) {
+                assert_eq!(value, i as u32);
+                resident += 1;
+            }
+        }
+        assert_eq!(resident, stress.len);
+        assert!(stress.len <= stress.max_load);
+    }
+
+    /// M128: in-place size reuse drops only size-scaled caches (advance/kern) and keeps the
+    /// parsed face, glyph map and font-unit bbox cache; values rescale bit-exact both ways.
+    #[test]
+    fn reuse_for_size_drops_size_scaled_caches_keeps_font_unit_ones() {
+        let ttf = fixture::build_minimal_ttf_with_outlines();
+        let mut m = FaceMetrics::parse(&ttf, 0, 16.0).unwrap();
+        assert!((m.advance_of(65) - 9.6).abs() < 1e-4);
+        assert!((m.kern_of(65, 86) - -0.8).abs() < 1e-4);
+        assert_eq!(m.glyph_bbox(65), Ok([-20.0, -10.0, 580.0, 720.0]));
+        let g65 = m.glyph_for_code_point(65);
+        {
+            let caches = m.caches.borrow();
+            assert!(caches.advance.len > 0);
+            assert!(caches.kern.len > 0);
+            assert!(caches.bbox.len > 0);
+            assert!(caches.glyph.len > 0);
+        }
+
+        m.reuse_for_size(32.0);
+        {
+            let caches = m.caches.borrow();
+            assert_eq!(caches.advance.len, 0, "size-scaled advance cache must reset");
+            assert_eq!(caches.kern.len, 0, "size-scaled kern cache must reset");
+            assert!(caches.bbox.len > 0, "font-unit bbox cache may stay resident");
+            assert!(caches.glyph.len > 0, "size-independent glyph map cache may stay resident");
+        }
+        assert!((m.advance_of(65) - 19.2).abs() < 1e-4);
+        assert!((m.kern_of(65, 86) - -1.6).abs() < 1e-4);
+        assert_eq!(m.glyph_bbox(65), Ok([-20.0, -10.0, 580.0, 720.0]));
+        assert_eq!(m.glyph_for_code_point(65), g65);
+
+        let fresh32 = FaceMetrics::parse(&ttf, 0, 32.0).unwrap();
+        for cp in [65u32, 86, 0x4E00, 0x4E2D, 0x0301, 0x1F600, 0xD800] {
+            assert_eq!(m.advance_of(cp).to_bits(), fresh32.advance_of(cp).to_bits());
+            assert_eq!(m.glyph_bbox(cp), fresh32.glyph_bbox(cp));
+        }
+        for (left, right) in [(65u32, 86u32), (86, 65), (65, 65), (0x4E00, 0x0301)] {
+            assert_eq!(m.kern_of(left, right).to_bits(), fresh32.kern_of(left, right).to_bits());
+        }
+
+        // Switch back to 16px in place: same bit-exact rescale in the other direction.
+        m.reuse_for_size(16.0);
+        assert!((m.advance_of(65) - 9.6).abs() < 1e-4);
+        assert!((m.kern_of(65, 86) - -0.8).abs() < 1e-4);
+        assert_eq!(
+            m.advance_of(65).to_bits(),
+            FaceMetrics::parse(&ttf, 0, 16.0).unwrap().advance_of(65).to_bits()
+        );
     }
 }
