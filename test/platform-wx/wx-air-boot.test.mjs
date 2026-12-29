@@ -12,10 +12,15 @@ import {
   WX_AIR_BOOT_ERROR_CODES,
   WX_AIR_BOOT_EVIDENCE_LAYER,
   WX_AIR_BOOT_SCHEMA_VERSION,
+  WX_AIR_CORE_WASM_PACKAGE_PATH,
   WxAirBootError,
   createWxAirBoot,
 } from '../../src/platform/wx/wx-air-boot.mjs';
-import { WX_AIR_FONT_PACKAGE_PATH } from '../../src/platform/wx/wx-air-font.mjs';
+import {
+  WX_AIR_FONT_CORE_PACKAGE_PATH,
+  WX_AIR_FONT_CORE_PROFILE,
+  WX_AIR_FONT_PACKAGE_PATH,
+} from '../../src/platform/wx/wx-air-font.mjs';
 import { AirFontShaper } from '../../src/air-font/font-shaper.mjs';
 import { buildDocumentFromHtml } from '../../src/air-vnode/html-builder.mjs';
 import { validatePlatform } from '../../src/air-contracts/platform-contract.mjs';
@@ -29,9 +34,20 @@ const AUDIT_ROOT = path.resolve(TEST_DIR, '..', '..');
 const SRC_PATH = path.join(AUDIT_ROOT, 'src', 'platform', 'wx', 'wx-air-boot.mjs');
 const WASM_PATH = path.join(AUDIT_ROOT, 'crates', 'audit-font-shaper', 'dist', 'audit_font_shaper.wasm');
 const LAYOUT_WASM_PATH = path.join(AUDIT_ROOT, 'crates', 'audit-layout-kernel', 'dist', 'audit_layout_kernel.wasm');
+const CORE_WASM_PATH = path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist', 'audit_core.wasm');
 
 function readWasmBytes() {
   const buf = fs.readFileSync(WASM_PATH);
+  return new Uint8Array(buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength));
+}
+
+function readLayoutWasmBytes() {
+  const buf = fs.readFileSync(LAYOUT_WASM_PATH);
+  return new Uint8Array(buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength));
+}
+
+function readCoreWasmBytes() {
+  const buf = fs.readFileSync(CORE_WASM_PATH);
   return new Uint8Array(buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength));
 }
 
@@ -556,6 +572,7 @@ function buildTestTtf() {
 
 const WASM = readWasmBytes();
 const LAYOUT_WASM = fs.readFileSync(LAYOUT_WASM_PATH);
+const CORE_WASM = readCoreWasmBytes();
 const TTF = buildTestTtf();
 
 // ---------------------------------------------------------------------------
@@ -640,6 +657,12 @@ function createMockWx(options = {}) {
         state.wasmCalls.push(packagePath);
         if (options.failWasm) {
           return Promise.reject(new Error('mock WXWebAssembly instantiate failure'));
+        }
+        if (packagePath === WX_AIR_CORE_WASM_PACKAGE_PATH || packagePath === 'audit-wasm/audit_core.wasm') {
+          return WebAssembly.instantiate(state.coreWasm || CORE_WASM, imports || {});
+        }
+        if (packagePath === `${WX_AIR_CORE_WASM_PACKAGE_PATH}.br`) {
+          return WebAssembly.instantiate(state.coreWasm || CORE_WASM, imports || {});
         }
         if (packagePath === WX_AIR_FONT_PACKAGE_PATH) {
           return WebAssembly.instantiate(state.wasm || WASM, imports || {});
@@ -786,6 +809,7 @@ test('hygiene: wx-air-boot source is pure ESM, LF-only, zero legacy-chain tokens
     './wx-air-host.mjs',
     './wx-air-font.mjs',
     './wx-wasm-loader.mjs',
+    './wx-entry.mjs',
     '../../air-vnode/html-builder.mjs',
     '../../air-assembly/css-text.mjs',
     '../../air-assembly/assembly.mjs',
@@ -821,16 +845,23 @@ test('options.html boots on one VirtualDocument with real AirFontShaper/provider
     assert.equal(boot.doc.getElementById('card').ownerDocument, boot.doc);
     assert.equal(boot.runtime, boot.assembly.runtime);
 
-    // Canonical wx font pipeline on the committed audit_font_shaper.wasm.
+    // M186: single unified core instantiation supplies both the font namespace
+    // (shared exports -> createWxFontShaper({ coreExports })) and layout.
     assert.equal(boot.shaper instanceof AirFontShaper, true);
     assert.equal(boot.assembly.shaper, boot.shaper);
     assert.equal(boot.assembly.fontEngine.metricsProvider, boot.fontMetricsProvider);
-    assert.deepEqual(mock.state.wasmCalls, [WX_AIR_FONT_PACKAGE_PATH, 'audit_layout_kernel.wasm']);
-    assert.equal(boot.fontWasm.profile, 'audit-font-shaper');
-    assert.equal(boot.fontWasm.path, WX_AIR_FONT_PACKAGE_PATH);
+    assert.deepEqual(mock.state.wasmCalls, [WX_AIR_CORE_WASM_PACKAGE_PATH]);
+    assert.equal(boot.coreWasm.profile, 'audit-core');
+    assert.equal(boot.coreWasm.path, WX_AIR_CORE_WASM_PACKAGE_PATH);
+    assert.equal(boot.coreWasm.exportCount, 112);
+    assert.equal(boot.coreWasm.expectedExportCount, 112);
+    assert.equal(boot.coreWasm.usedBrFallback, false);
+    assert.deepEqual(boot.coreWasm.attemptedPaths, [WX_AIR_CORE_WASM_PACKAGE_PATH]);
+    assert.equal(boot.fontWasm.profile, 'audit-core');
+    assert.equal(boot.fontWasm.path, WX_AIR_CORE_WASM_PACKAGE_PATH);
     assert.equal(boot.fontWasm.mode, 'wx-path');
     assert.equal(boot.fontWasm.usedByteFallback, false);
-    assert.equal(boot.fontWasm.exportCount, 18);
+    assert.equal(boot.fontWasm.exportCount, 112);
     assert.equal(boot.fontWasm.openedFaces.length, 1);
     assert.equal(boot.fontWasm.openedFaces[0].family, 'TestSans');
     assert.ok(Math.abs(boot.fontMetricsProvider.getAdvance({ family: 'TestSans', sizePx: 20 }, 65) - 12) < 1e-6);
@@ -1101,7 +1132,8 @@ test('documented fontMetricsProvider override drives deterministic metrics while
     assert.equal(boot.fontMetricsProvider, override);
     assert.equal(boot.assembly.fontEngine.metricsProvider, override);
     assert.equal(boot.fontWasm.mode, 'wx-path');
-    assert.equal(boot.fontWasm.exportCount, 18);
+    assert.equal(boot.fontWasm.profile, 'audit-core');
+    assert.equal(boot.fontWasm.exportCount, 112);
     assert.deepEqual(boot.fontWasm.openedFaces, []);
     assert.equal(boot.stats.font.metricsProviderOverridden, true);
     const frame = boot.renderFrame(16);
@@ -1135,7 +1167,7 @@ test('options.fontFaces also accepts assembly-style descriptor arrays and derive
   }
 });
 
-test('preloaded fontWasmBytes uses the byte instantiate path without wx.WXWebAssembly', async () => {
+test('preloaded coreWasmBytes uses the byte instantiate path without wx.WXWebAssembly', async () => {
   const mock = createMockWx({ noWasmHost: true });
   const boot = await createWxAirBoot({
     wx: mock.wx,
@@ -1143,19 +1175,46 @@ test('preloaded fontWasmBytes uses the byte instantiate path without wx.WXWebAss
     html: UI_HTML,
     fontFaces: { TestSans: TTF },
     fontFamily: 'TestSans',
-    fontWasmBytes: WASM,
-    layoutWasmBytes: LAYOUT_WASM,
+    coreWasmBytes: readCoreWasmBytes(),
   });
   try {
     assert.equal(boot.shaper instanceof AirFontShaper, true);
+    assert.equal(boot.coreWasm.injected, false);
+    assert.equal(boot.coreWasm.mode, 'bytes');
+    assert.equal(boot.coreWasm.path, WX_AIR_CORE_WASM_PACKAGE_PATH);
+    assert.equal(boot.coreWasm.exportCount, 112);
     assert.equal(boot.fontWasm.mode, 'bytes');
-    assert.equal(boot.fontWasm.path, WX_AIR_FONT_PACKAGE_PATH);
+    assert.equal(boot.fontWasm.path, WX_AIR_CORE_WASM_PACKAGE_PATH);
+    assert.equal(boot.fontWasm.profile, 'audit-core');
     assert.equal(boot.fontWasm.usedByteFallback, false);
-    assert.equal(boot.fontWasm.exportCount, 18);
+    assert.equal(boot.fontWasm.exportCount, 112);
     assert.equal(boot.renderFrame(16).rendered, true);
     assert.ok(mock.state.gl.state.draws.length >= 1);
   } finally {
     boot.dispose();
+  }
+
+  // Legacy two-wasm explicit byte path stays available for callers that still
+  // inject the standalone font/layout artifacts.
+  const legacy = await createWxAirBoot({
+    wx: mock.wx,
+    screenCanvas: mock.state.screenCanvas,
+    html: UI_HTML,
+    fontFaces: { TestSans: TTF },
+    fontFamily: 'TestSans',
+    fontWasmBytes: WASM,
+    layoutWasmBytes: readLayoutWasmBytes(),
+  });
+  try {
+    assert.equal(legacy.shaper instanceof AirFontShaper, true);
+    assert.equal(legacy.coreWasm, null);
+    assert.equal(legacy.fontWasm.mode, 'bytes');
+    assert.equal(legacy.fontWasm.path, WX_AIR_FONT_PACKAGE_PATH);
+    assert.equal(legacy.fontWasm.profile, 'audit-font-shaper');
+    assert.equal(legacy.fontWasm.exportCount, 18);
+    assert.equal(legacy.renderFrame(16).rendered, true);
+  } finally {
+    legacy.dispose();
   }
 });
 
@@ -1394,7 +1453,7 @@ test('options validation and failure paths fail closed with structured errors an
   assert.equal(liveTouchListeners(badFaceMock.state), 0);
   assert.equal(badFaceMock.state.resizeHandlers.length, 0);
 
-  // WXWebAssembly path failure fails the boot with the loader error as cause.
+  // WXWebAssembly path failure fails the boot with the unified-core loader error as cause.
   const failWasmMock = createMockWx({ failWasm: true });
   await assert.rejects(
     createWxAirBoot({
@@ -1405,11 +1464,48 @@ test('options validation and failure paths fail closed with structured errors an
       fontFamily: 'TestSans',
     }),
     (err) => err instanceof WxAirBootError
-      && err.code === WX_AIR_BOOT_ERROR_CODES.FONT_SHAPER_FAILED
-      && err.cause instanceof Error,
+      && err.code === WX_AIR_BOOT_ERROR_CODES.CORE_WASM_FAILED
+      && err.cause instanceof Error
+      && err.cause.code === 'WX_WASM_CORE_UNAVAILABLE',
   );
   assert.equal(liveTouchListeners(failWasmMock.state), 0);
   assert.equal(failWasmMock.state.resizeHandlers.length, 0);
+
+  // Legacy two-wasm mode failure still surfaces through the font shaper stage.
+  const failLegacyMock = createMockWx({ failWasm: true });
+  await assert.rejects(
+    createWxAirBoot({
+      wx: failLegacyMock.wx,
+      screenCanvas: failLegacyMock.state.screenCanvas,
+      html: UI_HTML,
+      fontFaces: { TestSans: TTF },
+      fontFamily: 'TestSans',
+      fontWasmPackagePath: WX_AIR_FONT_PACKAGE_PATH,
+    }),
+    (err) => err instanceof WxAirBootError
+      && err.code === WX_AIR_BOOT_ERROR_CODES.FONT_SHAPER_FAILED
+      && err.cause instanceof Error,
+  );
+  assert.equal(liveTouchListeners(failLegacyMock.state), 0);
+
+  // Explicit core options combined with explicit legacy options fail closed
+  // (no silent core-over-legacy precedence) and release host subscriptions.
+  const conflictMock = createMockWx();
+  await assert.rejects(
+    createWxAirBoot({
+      wx: conflictMock.wx,
+      screenCanvas: conflictMock.state.screenCanvas,
+      html: UI_HTML,
+      fontFaces: { TestSans: TTF },
+      fontFamily: 'TestSans',
+      coreWasmPackagePath: WX_AIR_CORE_WASM_PACKAGE_PATH,
+      fontWasmPackagePath: WX_AIR_FONT_PACKAGE_PATH,
+    }),
+    (err) => err instanceof WxAirBootError && err.code === WX_AIR_BOOT_ERROR_CODES.WASM_SOURCE_CONFLICT,
+  );
+  assert.equal(conflictMock.state.wasmCalls.length, 0, 'conflicting wasm options must not instantiate anything');
+  assert.equal(liveTouchListeners(conflictMock.state), 0);
+  assert.equal(conflictMock.state.resizeHandlers.length, 0);
 
   // WebGL2 missing fails closed at assembly creation (no fallback context).
   const noGlMock = createMockWx({
@@ -1692,7 +1788,6 @@ test('Phase F F-3: bootGame injects packaged font.faf1 and the real assembly rep
   const controller = await entry.bootGame('audit-smoke', {
     screenCanvas: mock.state.screenCanvas,
     allowCssTextCompile: true,
-    fontWasmPackagePath: WX_AIR_FONT_PACKAGE_PATH,
     fontFamily: 'TestSans',
   });
   try {

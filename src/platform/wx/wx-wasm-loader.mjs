@@ -18,8 +18,12 @@
 //   统一 audit-core profile，或调用方显式 expectedExports 非空列表）；缺导出、
 //   类型不符、结果形状畸形或 audit-core profile 出现额外未声明导出一律抛
 //   WxWasmLoaderError，绝不伪造成功。既有 layout/font profile 的校验语义保持不变。
+// - M186 单核加载面：loadWxCoreWasm 以 audit-core profile 优先加载
+//   audit_core.wasm（plain），宿主无法实例化时回退 .wasm.br 孪生一次；导出/ABI
+//   （air_core_abi_version===1、air_core_capabilities 已知掩码）校验失败绝不重试
+//   掩盖，双缺失抛 WX_WASM_CORE_UNAVAILABLE。
 
-import { WASM_URL_RE } from './wx-entry.mjs';
+import { WASM_URL_RE, WX_ENTRY_AUDIT_CORE_WASM_PATHS } from './wx-entry.mjs';
 
 export const WX_WASM_LOADER_SCHEMA_VERSION = 'audit-wx-wasm-loader/1';
 export const WX_WASM_LOADER_EVIDENCE_LAYER = 'L1-static-host-shim';
@@ -35,7 +39,14 @@ export const WX_WASM_ERROR_CODES = Object.freeze({
   UNEXPECTED_EXPORTS: 'WX_WASM_UNEXPECTED_EXPORTS',
   FALLBACK_UNAVAILABLE: 'WX_WASM_FALLBACK_UNAVAILABLE',
   FALLBACK_FAILED: 'WX_WASM_FALLBACK_FAILED',
+  CORE_UNAVAILABLE: 'WX_WASM_CORE_UNAVAILABLE',
+  CORE_ABI_INVALID: 'WX_WASM_CORE_ABI_INVALID',
 });
+
+export const WX_WASM_CORE_PROFILE = 'audit-core';
+export const WX_WASM_CORE_ABI_VERSION = 1;
+export const WX_WASM_CORE_CAPABILITY_MASK = 0x7e;
+export const WX_WASM_CORE_PACKAGE_PATHS = WX_ENTRY_AUDIT_CORE_WASM_PATHS;
 
 export class WxWasmLoaderError extends Error {
   constructor(message, code, details = {}) {
@@ -44,7 +55,7 @@ export class WxWasmLoaderError extends Error {
     this.code = code || 'WX_WASM_ERROR';
     this.errCode = this.code;
     if (details && typeof details === 'object') {
-      for (const key of ['phase', 'path', 'missing', 'invalid', 'unexpected', 'hostKind', 'cause', 'primaryError']) {
+      for (const key of ['phase', 'path', 'brPath', 'attempts', 'missing', 'invalid', 'unexpected', 'hostKind', 'cause', 'primaryError']) {
         if (details[key] !== undefined) this[key] = details[key];
       }
     }
@@ -946,4 +957,226 @@ export async function instantiateWxWasm(packagePath, options = {}) {
     expected,
     fallbackReason: errorMessage(pathError),
   });
+}
+
+// M186: single unified-core load path (audit_core.wasm / audit_core.wasm.br,
+// 112-export `audit-core` profile). Plain `.wasm` is attempted first; when the
+// host cannot instantiate it (missing file / compile failure in path mode) the
+// brotli twin `.wasm.br` is attempted once. Export/ABI validation failures are
+// never masked by the `.br` retry, and when both candidates fail the loader
+// throws a typed WX_WASM_CORE_UNAVAILABLE error listing every attempt.
+const CORE_RETRYABLE_ERROR_CODES = new Set([
+  WX_WASM_ERROR_CODES.INSTANTIATE_FAILED,
+  WX_WASM_ERROR_CODES.FALLBACK_FAILED,
+  WX_WASM_ERROR_CODES.FALLBACK_UNAVAILABLE,
+]);
+
+export function coreWasmBrPath(cleanPath) {
+  if (typeof cleanPath !== 'string' || cleanPath.length === 0) {
+    throw new WxWasmLoaderError(
+      `coreWasmBrPath: path must be a non-empty string, got ${describeValue(cleanPath)}`,
+      WX_WASM_ERROR_CODES.INVALID_PATH,
+      { phase: 'path-guard' },
+    );
+  }
+  if (/\.wasm\.br$/i.test(cleanPath)) return cleanPath;
+  return `${cleanPath}.br`;
+}
+
+// Validate the unified core ABI probes fail-closed: `air_core_abi_version()`
+// must return 1 and `air_core_capabilities()` a known bitmask (reserved bit 0
+// clear, no bits outside 0x7e) carrying both the layout (0x2) and font (0x10)
+// capability bits the wx boot path relies on (mirrors build-wx
+// validateAuditCoreArtifact, font-core-adapter and layout-options requirements;
+// callers that need an extra namespace bit still gate on the returned mask).
+export function verifyCoreWasmAbi(exportsObj, label = 'audit-core') {
+  const fail = (why, details = {}) => new WxWasmLoaderError(
+    `verifyCoreWasmAbi(${label}): ${why}`,
+    WX_WASM_ERROR_CODES.CORE_ABI_INVALID,
+    { phase: 'core-abi', path: typeof label === 'string' ? label : undefined, ...details },
+  );
+  if (!exportsObj || typeof exportsObj !== 'object') {
+    throw fail(`exports object is required, got ${describeValue(exportsObj)}`);
+  }
+  if (typeof exportsObj.air_core_abi_version !== 'function' || typeof exportsObj.air_core_capabilities !== 'function') {
+    throw fail('air_core_abi_version / air_core_capabilities exports are missing');
+  }
+  let version;
+  try {
+    version = exportsObj.air_core_abi_version();
+  } catch (e) {
+    throw fail(`air_core_abi_version() threw: ${errorMessage(e)}`, { cause: e });
+  }
+  if (version !== WX_WASM_CORE_ABI_VERSION) {
+    throw fail(`air_core_abi_version() returned ${describeValue(version)} (expected ${WX_WASM_CORE_ABI_VERSION})`);
+  }
+  let capabilities;
+  try {
+    capabilities = exportsObj.air_core_capabilities();
+  } catch (e) {
+    throw fail(`air_core_capabilities() threw: ${errorMessage(e)}`, { cause: e });
+  }
+  if (typeof capabilities !== 'number' || !Number.isInteger(capabilities) || capabilities < 0 || capabilities > 0xffffffff) {
+    throw fail(`air_core_capabilities() returned an invalid mask ${describeValue(capabilities)}`);
+  }
+  const mask = capabilities >>> 0;
+  if ((mask & 1) !== 0) {
+    throw fail(`air_core_capabilities() sets reserved bit 0 (mask ${mask})`);
+  }
+  if ((mask & ~WX_WASM_CORE_CAPABILITY_MASK) !== 0) {
+    throw fail(`air_core_capabilities() carries unknown bits (mask ${mask}; known mask 0x7e)`);
+  }
+  if ((mask & 0x12) !== 0x12) {
+    throw fail(`air_core_capabilities() mask ${mask} lacks the required layout(0x2)/font(0x10) capability bits`);
+  }
+  return { abiVersion: version, capabilities: mask };
+}
+
+// Load the unified persistent core through the wx wasm loader's `audit-core`
+// profile (112 exports, strict unexpected-export rejection, ABI probe).
+// Signature mirrors instantiateWxWasm's options object plus:
+//   - options.packagePath (default WX_ENTRY_AUDIT_CORE_WASM_PATHS.core)
+//   - options.brPackagePath (explicit .wasm.br twin; default `${path}.br`)
+//   - options.brFallback (default true; skipped for explicit `.wasm.br` input,
+//     `bytes` input or `mode: 'bytes'`; an injected instantiateWxWasmFn
+//     receives both candidate paths)
+//   - options.instantiateWxWasmFn (test/integration injection)
+// `options.expectedExports` is rejected: the unified core is pinned to the
+// strict 112-export audit-core profile (no widening).
+// Success result: instantiateWxWasm result plus `corePath`, `coreBrFallback`,
+// `attemptedPaths`, `coreAbiVersion`, `capabilities`.
+export async function loadWxCoreWasm(options = {}) {
+  if (!isPlainObject(options)) throw new TypeError('loadWxCoreWasm: options must be a plain object');
+  if (options.expectedExports !== undefined) {
+    throw optionError('options.expectedExports is not supported by loadWxCoreWasm: the unified core is pinned to the strict 112-export audit-core profile');
+  }
+  const rawPath = options.packagePath !== undefined ? options.packagePath : WX_ENTRY_AUDIT_CORE_WASM_PATHS.core;
+  const cleanPath = cleanPackageWasmPath(rawPath);
+  if (options.brPackagePath !== undefined && options.brPackagePath !== null) {
+    if (typeof options.brPackagePath !== 'string' || options.brPackagePath.length === 0) {
+      throw optionError(`options.brPackagePath must be a non-empty string, got ${describeValue(options.brPackagePath)}`);
+    }
+  }
+  if (options.brFallback !== undefined && typeof options.brFallback !== 'boolean') {
+    throw optionError('options.brFallback must be a boolean');
+  }
+  const isBrInput = /\.wasm\.br$/i.test(cleanPath);
+  const brCandidate = isBrInput
+    ? null
+    : (options.brPackagePath !== undefined && options.brPackagePath !== null
+      ? cleanPackageWasmPath(options.brPackagePath)
+      : coreWasmBrPath(cleanPath));
+  const instantiateFn = options.instantiateWxWasmFn !== undefined ? options.instantiateWxWasmFn : instantiateWxWasm;
+  if (typeof instantiateFn !== 'function') {
+    throw optionError(`options.instantiateWxWasmFn must be a function, got ${describeValue(options.instantiateWxWasmFn)}`);
+  }
+  const loaderOptions = { profile: WX_WASM_CORE_PROFILE };
+  for (const key of ['host', 'hostKind', 'byteHost', 'mode', 'imports', 'readBytes', 'fetch', 'bytes', 'allowByteFallback']) {
+    if (options[key] !== undefined) loaderOptions[key] = options[key];
+  }
+  const brFallbackEnabled = options.brFallback !== false
+    && brCandidate !== null
+    && brCandidate !== cleanPath
+    && options.bytes === undefined
+    && options.mode !== 'bytes';
+
+  const attempt = async (candidatePath) => {
+    const raw = await instantiateFn(candidatePath, { ...loaderOptions });
+    if (!raw || (typeof raw !== 'object' && typeof raw !== 'function') || Array.isArray(raw)) {
+      throw new WxWasmLoaderError(
+        `loadWxCoreWasm(${candidatePath}): instantiate returned ${describeValue(raw)}`,
+        WX_WASM_ERROR_CODES.INVALID_RESULT,
+        { phase: 'core-load', path: candidatePath },
+      );
+    }
+    const exportsObj = raw.exports
+      || (raw.instance && typeof raw.instance === 'object' && raw.instance.exports)
+      || null;
+    if (!exportsObj || typeof exportsObj !== 'object' || Array.isArray(exportsObj)) {
+      throw new WxWasmLoaderError(
+        `loadWxCoreWasm(${candidatePath}): instantiate result exposes no exports object`,
+        WX_WASM_ERROR_CODES.INVALID_RESULT,
+        { phase: 'core-load', path: candidatePath },
+      );
+    }
+    // Idempotent re-validation: injected loaders get the same strict 112-export
+    // check as instantiateWxWasm(path, { profile: 'audit-core' }).
+    const validated = validateWasmExports(exportsObj, { profile: WX_WASM_CORE_PROFILE });
+    const abi = verifyCoreWasmAbi(validated, candidatePath);
+    return {
+      result: raw,
+      exportsObj: validated,
+      abi,
+    };
+  };
+
+  const attempts = [];
+  let primaryError;
+  try {
+    const first = await attempt(cleanPath);
+    attempts.push({ path: cleanPath, ok: true });
+    const result = {
+      ...first.result,
+      exports: first.exportsObj,
+      corePath: cleanPath,
+      coreBrFallback: false,
+      attemptedPaths: attempts.map((a) => a.path),
+      coreAbiVersion: first.abi.abiVersion,
+      capabilities: first.abi.capabilities,
+    };
+    if (result.exportNames === undefined && result.exports) result.exportNames = Object.keys(result.exports);
+    if (result.exportCount === undefined && result.exports) result.exportCount = result.exportNames.length;
+    return result;
+  } catch (e) {
+    primaryError = e;
+    const code = e && typeof e === 'object' ? (e.code || e.errCode || null) : null;
+    attempts.push({ path: cleanPath, ok: false, code, message: errorMessage(e) });
+    const retryable = e instanceof WxWasmLoaderError
+      ? CORE_RETRYABLE_ERROR_CODES.has(e.code)
+      : true;
+    if (!retryable || !brFallbackEnabled) {
+      if (e && typeof e === 'object' && e.attempts === undefined) e.attempts = attempts;
+      throw e;
+    }
+  }
+
+  try {
+    const second = await attempt(brCandidate);
+    attempts.push({ path: brCandidate, ok: true });
+    const result = {
+      ...second.result,
+      exports: second.exportsObj,
+      corePath: brCandidate,
+      coreBrFallback: true,
+      attemptedPaths: attempts.map((a) => a.path),
+      coreAbiVersion: second.abi.abiVersion,
+      capabilities: second.abi.capabilities,
+    };
+    if (result.exportNames === undefined && result.exports) result.exportNames = Object.keys(result.exports);
+    if (result.exportCount === undefined && result.exports) result.exportCount = result.exportNames.length;
+    return result;
+  } catch (brError) {
+    const code = brError && typeof brError === 'object' ? (brError.code || brError.errCode || null) : null;
+    attempts.push({ path: brCandidate, ok: false, code, message: errorMessage(brError) });
+    if (brError instanceof WxWasmLoaderError && !CORE_RETRYABLE_ERROR_CODES.has(brError.code)) {
+      // ABI/export/result validation failure on the .br twin: surface it
+      // fail-closed with the plain attempt kept as primaryError context.
+      if (brError.primaryError === undefined) brError.primaryError = primaryError;
+      if (brError.brPath === undefined) brError.brPath = brCandidate;
+      if (brError.attempts === undefined) brError.attempts = attempts;
+      throw brError;
+    }
+    throw new WxWasmLoaderError(
+      `loadWxCoreWasm: neither "${cleanPath}" nor "${brCandidate}" could be instantiated (${errorMessage(primaryError)}; ${errorMessage(brError)})`,
+      WX_WASM_ERROR_CODES.CORE_UNAVAILABLE,
+      {
+        phase: 'core-load',
+        path: cleanPath,
+        brPath: brCandidate,
+        attempts,
+        cause: brError,
+        primaryError,
+      },
+    );
+  }
 }

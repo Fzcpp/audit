@@ -22,6 +22,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import vm from 'node:vm';
+import { brotliDecompressSync } from 'node:zlib';
 import { fileURLToPath } from 'node:url';
 
 import { parse, tokenizer, tokTypes } from '../../tools/wx-ir-audit/vendor/acorn/acorn.mjs';
@@ -46,6 +47,7 @@ import * as wxAirHostModule from '../../src/platform/wx/wx-air-host.mjs';
 import * as wxAirFontModule from '../../src/platform/wx/wx-air-font.mjs';
 import * as wxWasmLoaderModule from '../../src/platform/wx/wx-wasm-loader.mjs';
 import {
+  WX_ENTRY_AUDIT_CORE_WASM_PATHS,
   WX_ENTRY_AUDIT_WASM_PATHS,
   WX_ENTRY_ENGINE_GLOBAL_KEY,
 } from '../../src/platform/wx/wx-entry.mjs';
@@ -56,10 +58,10 @@ const LAYOUT_WASM_PATH = path.join(AUDIT_ROOT, 'crates', 'audit-layout-kernel', 
 const FONT_WASM_PATH = path.join(AUDIT_ROOT, 'crates', 'audit-font-shaper', 'dist', 'audit_font_shaper.wasm');
 
 const BOOT_OK_RE = new RegExp(
-  '^\\[audit-wx-engine\\] boot prewarm ok bootPrewarmMs=\\d+(?:\\.\\d+)? wasmLayoutMs=\\d+(?:\\.\\d+)?'
-  + ' wasmFontMs=\\d+(?:\\.\\d+)? moduleLoadMs=\\d+(?:\\.\\d+)? clock=(?:performance|date|injected)$',
+  '^\\[audit-wx-engine\\] boot prewarm ok bootPrewarmMs=\\d+(?:\\.\\d+)? wasmCoreMs=\\d+(?:\\.\\d+)?'
+  + ' moduleLoadMs=\\d+(?:\\.\\d+)? clock=(?:performance|date|injected)$',
 );
-const BOOT_FAILED_RE = /^\[audit-wx-engine\] boot prewarm failed stage=wasm-layout code=WX_ENGINE_BOOT_WASM_LAYOUT_FAILED bootPrewarmMs=null wasmLayoutMs=null wasmFontMs=null moduleLoadMs=(?:\d+(?:\.\d+)?|null) clock=(?:performance|date|injected) message=/;
+const BOOT_FAILED_RE = /^\[audit-wx-engine\] boot prewarm failed stage=wasm-core code=WX_ENGINE_BOOT_WASM_CORE_FAILED bootPrewarmMs=null wasmCoreMs=null moduleLoadMs=(?:\d+(?:\.\d+)?|null) clock=(?:performance|date|injected) message=/;
 
 function withTempDir(prefix, fn) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -79,6 +81,8 @@ function makeFakeExports(names) {
   for (const name of names) {
     if (name === 'memory') out.memory = { buffer: new ArrayBuffer(64) };
     else if (name.startsWith('__')) out[name] = 0;
+    else if (name === 'air_core_abi_version') out[name] = () => 1;
+    else if (name === 'air_core_capabilities') out[name] = () => 0x7e;
     else out[name] = () => 0;
   }
   return out;
@@ -197,22 +201,19 @@ test('M1491 engine-entry exports the AIR1 wx engine surface and drops the retire
 // ---------------------------------------------------------------------------
 // AIR1 boot prewarm
 // ---------------------------------------------------------------------------
-test('M1491 AIR1 prewarm bootWxAuditEngine instantiates both audit wasm profiles via wx-wasm-loader and logs structured timings', async () => {
-  assert.equal(engineEntryModule.BOOT_PREWARM_WASM_PATHS.layout, 'audit-wasm/audit_layout_kernel.wasm');
-  assert.equal(engineEntryModule.BOOT_PREWARM_WASM_PATHS.font, 'audit-wasm/audit_font_shaper.wasm');
-  assert.equal(engineEntryModule.BOOT_PREWARM_PROFILES.layout, 'audit-layout-kernel');
-  assert.equal(engineEntryModule.BOOT_PREWARM_PROFILES.font, 'audit-font-shaper');
+test('M186 AIR1 prewarm bootWxAuditEngine instantiates the single unified core via the audit-core profile and logs structured timings', async () => {
+  assert.equal(engineEntryModule.BOOT_PREWARM_WASM_PATHS.core, 'audit-wasm/audit_core.wasm');
+  assert.equal(engineEntryModule.BOOT_PREWARM_WASM_PATHS.coreBr, 'audit-wasm/audit_core.wasm.br');
+  assert.equal(engineEntryModule.BOOT_PREWARM_PROFILES.core, 'audit-core');
   assert.equal(engineEntryModule.BOOT_PREWARM_BOUNDARY.templateDataTouched, false);
   assert.equal(engineEntryModule.BOOT_PREWARM_BOUNDARY.includedIn20msGate, false);
 
   const calls = [];
-  const layoutExports = makeFakeExports(wxWasmLoaderModule.AUDIT_LAYOUT_KERNEL_EXPORTS);
-  const fontExports = makeFakeExports(wxWasmLoaderModule.AUDIT_FONT_SHAPER_EXPORTS);
+  const coreExports = makeFakeExports(wxWasmLoaderModule.AUDIT_CORE_EXPORTS);
   const fakeHost = {
     instantiate(p, imports) {
       calls.push([p, imports]);
-      if (p === WX_ENTRY_AUDIT_WASM_PATHS.layout) return Promise.resolve({ instance: { exports: layoutExports } });
-      if (p === WX_ENTRY_AUDIT_WASM_PATHS.font) return Promise.resolve({ instance: { exports: fontExports } });
+      if (p === WX_ENTRY_AUDIT_CORE_WASM_PATHS.core) return Promise.resolve({ instance: { exports: coreExports } });
       throw new Error(`unexpected wasm path ${p}`);
     },
   };
@@ -228,19 +229,17 @@ test('M1491 AIR1 prewarm bootWxAuditEngine instantiates both audit wasm profiles
   assert.equal(result.ok, true);
   assert.equal(result.schemaVersion, engineEntryModule.WX_ENGINE_BOOT_SCHEMA_VERSION);
   assert.equal(result.evidenceLayer, engineEntryModule.WX_ENGINE_BOOT_EVIDENCE_LAYER);
-  assert.deepEqual(calls.map(([p]) => p), [WX_ENTRY_AUDIT_WASM_PATHS.layout, WX_ENTRY_AUDIT_WASM_PATHS.font]);
-  assert.equal(result.layout.path, WX_ENTRY_AUDIT_WASM_PATHS.layout);
-  assert.equal(result.layout.profile, 'audit-layout-kernel');
-  assert.equal(result.layout.exportCount, wxWasmLoaderModule.WASM_EXPORT_PROFILES['audit-layout-kernel'].expectedExportCount);
-  assert.equal(result.layout.expectedExportCount, wxWasmLoaderModule.WASM_EXPORT_PROFILES['audit-layout-kernel'].expectedExportCount);
-  assert.equal(result.font.path, WX_ENTRY_AUDIT_WASM_PATHS.font);
-  assert.equal(result.font.profile, 'audit-font-shaper');
-  assert.equal(result.font.exportCount, wxWasmLoaderModule.WASM_EXPORT_PROFILES['audit-font-shaper'].expectedExportCount);
-  assert.equal(result.layout.hostKind, 'injected');
+  assert.deepEqual(calls.map(([p]) => p), [WX_ENTRY_AUDIT_CORE_WASM_PATHS.core], 'exactly one core instantiation');
+  assert.equal(result.core.profile, 'audit-core');
+  assert.equal(result.core.path, WX_ENTRY_AUDIT_CORE_WASM_PATHS.core);
+  assert.equal(result.core.exportCount, wxWasmLoaderModule.WASM_EXPORT_PROFILES['audit-core'].expectedExportCount);
+  assert.equal(result.core.expectedExportCount, wxWasmLoaderModule.WASM_EXPORT_PROFILES['audit-core'].expectedExportCount);
+  assert.equal(result.core.hostKind, 'injected');
+  assert.equal(result.core.usedBrFallback, false);
+  assert.equal(result.coreExports.air_core_abi_version(), 1);
   assert.equal(typeof result.bootPrewarmMs, 'number');
   assert.ok(result.bootPrewarmMs >= 0);
-  assert.equal(typeof result.wasmLayoutMs, 'number');
-  assert.equal(typeof result.wasmFontMs, 'number');
+  assert.equal(typeof result.wasmCoreMs, 'number');
   assert.equal(result.clock, 'injected');
   assert.equal(result.boundary.templateDataTouched, false);
   assert.equal(result.boundary.includedIn20msGate, false);
@@ -250,6 +249,8 @@ test('M1491 AIR1 prewarm bootWxAuditEngine instantiates both audit wasm profiles
   assert.equal(logs[0], result.logLine);
   assert.match(logs[0], BOOT_OK_RE);
   assert.equal(Object.prototype.hasOwnProperty.call(result, 'kernelEmptyStepMs'), false, 'AIR1 prewarm must not fabricate a kernel-session timing');
+  assert.equal(Object.prototype.hasOwnProperty.call(result, 'wasmLayoutMs'), false, 'M186 single-core prewarm has no per-wasm layout/font timings');
+  assert.equal(Object.prototype.hasOwnProperty.call(result, 'wasmFontMs'), false);
 
   // createWxAuditEngineBoot returns a reusable controller; options validation.
   const controller = engineEntryModule.createWxAuditEngineBoot({
@@ -271,9 +272,13 @@ test('M1491 AIR1 prewarm bootWxAuditEngine instantiates both audit wasm profiles
     engineEntryModule.bootWxAuditEngine({ host: fakeHost, clock: { now: () => 'nope' }, log: () => undefined }),
     (e) => e.code === 'WX_ENGINE_BOOT_CLOCK_INVALID' && e.stage === 'clock' && e.ok === false,
   );
+  await assert.rejects(
+    engineEntryModule.bootWxAuditEngine({ host: fakeHost, coreWasmPath: '', log: () => undefined }),
+    (e) => e.code === 'WX_ENGINE_BOOT_INVALID_OPTIONS' && e.ok === false,
+  );
 });
 
-test('M1491 AIR1 prewarm fails closed with structured stage/code/log lines (no forged ok, no font stage after layout failure)', async () => {
+test('M186 AIR1 prewarm fails closed with structured stage/code/log lines and falls back to the .wasm.br twin', async () => {
   const logs = [];
   const calls = [];
   let tickValue = 0;
@@ -292,43 +297,45 @@ test('M1491 AIR1 prewarm fails closed with structured stage/code/log lines (no f
     }),
     (e) => {
       assert.equal(e instanceof engineEntryModule.WxEngineBootError, true);
-      assert.equal(e.code, 'WX_ENGINE_BOOT_WASM_LAYOUT_FAILED');
-      assert.equal(e.stage, 'wasm-layout');
+      assert.equal(e.code, 'WX_ENGINE_BOOT_WASM_CORE_FAILED');
+      assert.equal(e.stage, 'wasm-core');
       assert.equal(e.ok, false);
+      assert.equal(e.causeCode, 'WX_WASM_CORE_UNAVAILABLE');
       assert.match(e.logLine, BOOT_FAILED_RE);
       return true;
     },
   );
   assert.deepEqual(
     calls,
-    [WX_ENTRY_AUDIT_WASM_PATHS.layout, WX_ENTRY_AUDIT_WASM_PATHS.font],
-    'M26 parallel prewarm starts both stages concurrently; layout failure still dominates the reported stage/code',
+    [WX_ENTRY_AUDIT_CORE_WASM_PATHS.core, WX_ENTRY_AUDIT_CORE_WASM_PATHS.coreBr],
+    'missing plain core retries the .wasm.br twin once, then fails closed',
   );
   assert.equal(logs.length, 1);
   assert.match(logs[0], BOOT_FAILED_RE);
   assert.equal(logs[0].includes('boot prewarm ok'), false);
 
-  // Font stage failure (layout ok, font rejects) -> stage wasm-font code WASM_FONT_FAILED.
-  const layoutExports = makeFakeExports(wxWasmLoaderModule.AUDIT_LAYOUT_KERNEL_EXPORTS);
-  const fontLogs = [];
-  await assert.rejects(
-    engineEntryModule.bootWxAuditEngine({
-      host: {
-        instantiate(p) {
-          if (p === WX_ENTRY_AUDIT_WASM_PATHS.layout) return Promise.resolve({ instance: { exports: layoutExports } });
-          return Promise.reject(new Error('font boom'));
-        },
+  // Plain fails, .wasm.br twin succeeds and validates the 112-export profile.
+  const coreExports = makeFakeExports(wxWasmLoaderModule.AUDIT_CORE_EXPORTS);
+  const brCalls = [];
+  const brResult = await engineEntryModule.bootWxAuditEngine({
+    host: {
+      instantiate(p) {
+        brCalls.push(p);
+        if (p === WX_ENTRY_AUDIT_CORE_WASM_PATHS.coreBr) return Promise.resolve({ instance: { exports: coreExports } });
+        return Promise.reject(new Error('plain missing'));
       },
-      clock: { now: clock, source: 'injected' },
-      moduleLoadStartMs: 0,
-      log: (line) => fontLogs.push(line),
-    }),
-    (e) => e.code === 'WX_ENGINE_BOOT_WASM_FONT_FAILED' && e.stage === 'wasm-font' && e.ok === false,
-  );
-  assert.equal(fontLogs.some((l) => l.includes('boot prewarm ok')), false);
-  assert.equal(fontLogs.some((l) => l.includes('boot prewarm failed stage=wasm-font code=WX_ENGINE_BOOT_WASM_FONT_FAILED')), true);
+    },
+    clock: { now: clock, source: 'injected' },
+    moduleLoadStartMs: 0,
+    log: () => undefined,
+  });
+  assert.equal(brResult.ok, true);
+  assert.equal(brResult.core.path, WX_ENTRY_AUDIT_CORE_WASM_PATHS.coreBr);
+  assert.equal(brResult.core.usedBrFallback, true);
+  assert.deepEqual(brResult.core.attemptedPaths, [WX_ENTRY_AUDIT_CORE_WASM_PATHS.core, WX_ENTRY_AUDIT_CORE_WASM_PATHS.coreBr]);
+  assert.deepEqual(brCalls, [WX_ENTRY_AUDIT_CORE_WASM_PATHS.core, WX_ENTRY_AUDIT_CORE_WASM_PATHS.coreBr]);
 
-  // Missing export profile (stub instance missing memory/exports) fails closed at layout stage.
+  // Missing export profile (stub instance missing memory/exports) fails closed at wasm-core.
   const noExportsLogs = [];
   await assert.rejects(
     engineEntryModule.bootWxAuditEngine({
@@ -337,7 +344,7 @@ test('M1491 AIR1 prewarm fails closed with structured stage/code/log lines (no f
       moduleLoadStartMs: 0,
       log: (line) => noExportsLogs.push(line),
     }),
-    (e) => e.code === 'WX_ENGINE_BOOT_WASM_LAYOUT_FAILED' && e.causeCode === 'WX_WASM_MISSING_EXPORTS',
+    (e) => e.code === 'WX_ENGINE_BOOT_WASM_CORE_FAILED' && e.causeCode === 'WX_WASM_MISSING_EXPORTS',
   );
   assert.equal(noExportsLogs.some((l) => l.includes('boot prewarm ok')), false);
 });
@@ -387,7 +394,12 @@ function makeLauncherWx(files) {
         state.wasmCalls.push(packagePath);
         const bytes = files.get(packagePath);
         if (!bytes) return Promise.reject(new Error(`missing wasm ${packagePath}`));
-        return Promise.resolve(WebAssembly.instantiate(new Uint8Array(bytes), imports || {}));
+        // WXWebAssembly natively accepts .wasm.br package paths; the Node mock
+        // decompresses the brotli twin before compiling.
+        const raw = /\.wasm\.br$/i.test(packagePath)
+          ? new Uint8Array(brotliDecompressSync(new Uint8Array(bytes)))
+          : new Uint8Array(bytes);
+        return Promise.resolve(WebAssembly.instantiate(raw, imports || {}));
       },
     },
     onTouchStart() {}, onTouchMove() {}, onTouchEnd() {}, onTouchCancel() {},
@@ -406,7 +418,6 @@ test('M1491 real engine bundle launcher: loads audit-engine + audit-wasm, prewar
       synthetic: true,
       gameId: 'audit-smoke',
       outDir: 'out/real',
-      wasmSources: [LAYOUT_WASM_PATH, FONT_WASM_PATH],
       engineBundle: true,
     });
     assert.equal(built.gate.pass, true, `gate must pass: ${JSON.stringify(built.gate.failures)}`);
@@ -428,9 +439,11 @@ test('M1491 real engine bundle launcher: loads audit-engine + audit-wasm, prewar
       assert.equal(modulePaths.includes(rel), false, `default engine bundle must not include ${rel}`);
     }
     assert.deepEqual(built.buildInfo.wasmFiles.map((f) => f.packagePath), [
-      'audit-wasm/audit_layout_kernel.wasm',
-      'audit-wasm/audit_font_shaper.wasm',
+      'audit-wasm/audit_core.wasm',
+      'audit-wasm/audit_core.wasm.br',
     ]);
+    assert.equal(built.buildInfo.auditWasm.stagingMode, 'core');
+    assert.equal(built.buildInfo.auditCore.validated, true);
 
     const outDir = built.outDir;
     const launcherSrc = fs.readFileSync(path.join(outDir, 'game.js'), 'utf8');
@@ -481,8 +494,8 @@ test('M1491 real engine bundle launcher: loads audit-engine + audit-wasm, prewar
       }
       if (logs.some((l) => l.text.includes('boot prewarm ok'))
         && logs.some((l) => l.text.includes('air boot failed game=audit-smoke'))
-        && logs.some((l) => l.text.includes('probe wasm instantiate ok: audit-wasm/audit_layout_kernel.wasm'))
-        && logs.some((l) => l.text.includes('probe wasm instantiate ok: audit-wasm/audit_font_shaper.wasm'))) break;
+        && logs.some((l) => l.text.includes('probe wasm instantiate ok: audit-wasm/audit_core.wasm'))
+        && logs.some((l) => l.text.includes('probe wasm instantiate ok: audit-wasm/audit_core.wasm.br'))) break;
       await tick(5);
     }
 
@@ -501,8 +514,8 @@ test('M1491 real engine bundle launcher: loads audit-engine + audit-wasm, prewar
     assert.equal(text.includes('air boot ok'), false, 'failure must never forge an air boot ok line');
     // Legacy L3 probe lines still run after the AIR1 boot attempt.
     assert.ok(text.includes('[audit-wx-build] air1 sections=2'));
-    assert.ok(text.includes('probe wasm instantiate ok: audit-wasm/audit_layout_kernel.wasm'));
-    assert.ok(text.includes('probe wasm instantiate ok: audit-wasm/audit_font_shaper.wasm'));
+    assert.ok(text.includes('probe wasm instantiate ok: audit-wasm/audit_core.wasm'));
+    assert.ok(text.includes('probe wasm instantiate ok: audit-wasm/audit_core.wasm.br'));
     assert.ok(text.includes('probe loadFont skipped: no font asset in package'));
 
     // Ordering: engine -> wasm -> prewarm ok -> game subpackage -> air boot attempt.
@@ -521,9 +534,12 @@ test('M1491 real engine bundle launcher: loads audit-engine + audit-wasm, prewar
     }
     assert.equal(sandbox[ENGINE_BUNDLE_GLOBAL_KEY], sandbox.module.exports);
     // Prewarm + AIR1 shaper attempt + probe all instantiate the canonical subpackage wasm paths.
-    assert.ok(state.wasmCalls.includes(WX_ENTRY_AUDIT_WASM_PATHS.layout));
-    assert.ok(state.wasmCalls.includes(WX_ENTRY_AUDIT_WASM_PATHS.font));
-    assert.equal(state.wasmCalls.every((p) => p === WX_ENTRY_AUDIT_WASM_PATHS.layout || p === WX_ENTRY_AUDIT_WASM_PATHS.font), true);
+    assert.ok(state.wasmCalls.includes(WX_ENTRY_AUDIT_CORE_WASM_PATHS.core));
+    assert.equal(
+      state.wasmCalls.every((p) => p === WX_ENTRY_AUDIT_CORE_WASM_PATHS.core || p === WX_ENTRY_AUDIT_CORE_WASM_PATHS.coreBr),
+      true,
+      `unexpected wasm calls: ${JSON.stringify(state.wasmCalls)}`,
+    );
   });
 });
 
@@ -533,7 +549,7 @@ test('M1491 real engine bundle launcher: loads audit-engine + audit-wasm, prewar
 function enginePlan() {
   return {
     templates: [{ gameId: 'audit-smoke' }],
-    wasmUrls: [WX_ENTRY_AUDIT_WASM_PATHS.layout, WX_ENTRY_AUDIT_WASM_PATHS.font],
+    wasmUrls: [WX_ENTRY_AUDIT_CORE_WASM_PATHS.core, WX_ENTRY_AUDIT_CORE_WASM_PATHS.coreBr],
     fontPath: null,
     templateHtmlAsset: { bytes: Buffer.from('<html></html>', 'utf8') },
     subpackages: [
@@ -750,7 +766,8 @@ test('M1491 launcher AIR1 boot: renderFrame ok log with drawCalls/disposed; boot
       assert.equal(name, 'audit-smoke');
       assert.equal(opts.templatePath, 'template.html');
       assert.equal(opts.fontFamily, 'audit-wx-font');
-      assert.equal(opts.fontWasmPackagePath, 'audit-wasm/audit_font_shaper.wasm');
+      assert.equal(opts.coreWasmPackagePath, 'audit-wasm/audit_core.wasm');
+      assert.equal(Object.prototype.hasOwnProperty.call(opts, 'fontWasmPackagePath'), false);
       assert.equal(opts.token && opts.token.stopped, false);
       return Promise.resolve(controller);
     }),

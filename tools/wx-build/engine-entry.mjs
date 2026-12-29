@@ -11,8 +11,9 @@
 //   - wx-entry（纯 JS 包入口：分包加载 / AIR1 容器只读解码 / bootGame）
 //   - wx-air-host / wx-air-font / wx-wasm-loader 的运行时工具与常量
 //   - AIR1 版引擎级零模板 boot 预热 bootWxAuditEngine / createWxAuditEngineBoot
-//     （经 wx-wasm-loader 按 export profile 实例化 audit_layout_kernel.wasm 与
-//     audit_font_shaper.wasm；不触碰模板/IR，也不依赖旧 kernel 会话或旧字体封装）
+//     （M186：经 wx-wasm-loader 的 audit-core profile 单次实例化统一
+//     audit_core.wasm[.wasm.br]，112 exports；不再默认装载两份独立
+//     layout/font wasm；不触碰模板/IR，也不依赖旧 kernel 会话或旧字体封装）
 //
 // 注意：wx-entry.mjs 本身不 import wx-air-boot（避免与 wx-wasm-loader ->
 // wx-entry 的 WASM_URL_RE 边形成静态环）；本入口的 createWxEntry 包装器负责
@@ -36,6 +37,8 @@ import {
   createWxAirHost,
 } from '../../src/platform/wx/wx-air-host.mjs';
 import {
+  WX_AIR_FONT_CORE_PACKAGE_PATH,
+  WX_AIR_FONT_CORE_PROFILE,
   WX_AIR_FONT_ERROR_CODES,
   WX_AIR_FONT_EVIDENCE_LAYER,
   WX_AIR_FONT_PACKAGE_PATH,
@@ -46,25 +49,33 @@ import {
   createWxFontShaper,
 } from '../../src/platform/wx/wx-air-font.mjs';
 import {
+  AUDIT_CORE_EXPORTS,
+  AUDIT_CORE_NAMESPACE_EXPORTS,
+  AUDIT_CORE_REQUIRED_EXPORTS,
   AUDIT_FONT_SHAPER_EXPORTS,
   AUDIT_FONT_SHAPER_REQUIRED_EXPORTS,
   AUDIT_LAYOUT_KERNEL_EXPORTS,
   AUDIT_LAYOUT_KERNEL_REQUIRED_EXPORTS,
   WASM_EXPORT_PROFILES,
+  WX_WASM_CORE_PROFILE,
   WX_WASM_ERROR_CODES,
   WX_WASM_LOADER_EVIDENCE_LAYER,
   WX_WASM_LOADER_SCHEMA_VERSION,
   WxWasmLoaderError,
   cleanPackageWasmPath,
   instantiateWxWasm,
+  loadWxCoreWasm,
   validateWasmExports,
+  verifyCoreWasmAbi,
 } from '../../src/platform/wx/wx-wasm-loader.mjs';
 import {
   PROBE_LOG_PREFIX,
   WASM_URL_RE,
+  WX_ENTRY_AUDIT_CORE_WASM_PATHS,
   WX_ENTRY_AUDIT_ENGINE_SUBPACKAGE,
   WX_ENTRY_AUDIT_WASM_PATHS,
   WX_ENTRY_AUDIT_WASM_SUBPACKAGE,
+  WX_ENTRY_DEFAULT_CORE_WASM_PATH,
   WX_ENTRY_DEFAULT_FONT_ASSET_PATH,
   WX_ENTRY_DEFAULT_FONT_FAMILY,
   WX_ENTRY_DEFAULT_FONT_WASM_PATH,
@@ -107,6 +118,8 @@ export {
 };
 
 export {
+  WX_AIR_FONT_CORE_PACKAGE_PATH,
+  WX_AIR_FONT_CORE_PROFILE,
   WX_AIR_FONT_ERROR_CODES,
   WX_AIR_FONT_EVIDENCE_LAYER,
   WX_AIR_FONT_PACKAGE_PATH,
@@ -118,26 +131,34 @@ export {
 };
 
 export {
+  AUDIT_CORE_EXPORTS,
+  AUDIT_CORE_NAMESPACE_EXPORTS,
+  AUDIT_CORE_REQUIRED_EXPORTS,
   AUDIT_FONT_SHAPER_EXPORTS,
   AUDIT_FONT_SHAPER_REQUIRED_EXPORTS,
   AUDIT_LAYOUT_KERNEL_EXPORTS,
   AUDIT_LAYOUT_KERNEL_REQUIRED_EXPORTS,
   WASM_EXPORT_PROFILES,
+  WX_WASM_CORE_PROFILE,
   WX_WASM_ERROR_CODES,
   WX_WASM_LOADER_EVIDENCE_LAYER,
   WX_WASM_LOADER_SCHEMA_VERSION,
   WxWasmLoaderError,
   cleanPackageWasmPath,
   instantiateWxWasm,
+  loadWxCoreWasm,
   validateWasmExports,
+  verifyCoreWasmAbi,
 };
 
 export {
   PROBE_LOG_PREFIX,
   WASM_URL_RE,
+  WX_ENTRY_AUDIT_CORE_WASM_PATHS,
   WX_ENTRY_AUDIT_ENGINE_SUBPACKAGE,
   WX_ENTRY_AUDIT_WASM_PATHS,
   WX_ENTRY_AUDIT_WASM_SUBPACKAGE,
+  WX_ENTRY_DEFAULT_CORE_WASM_PATH,
   WX_ENTRY_DEFAULT_FONT_ASSET_PATH,
   WX_ENTRY_DEFAULT_FONT_FAMILY,
   WX_ENTRY_DEFAULT_FONT_WASM_PATH,
@@ -173,31 +194,34 @@ export function createWxEntry(options = {}) {
 }
 
 // ---------------------------------------------------------------------------
-// AIR1 引擎级零模板 boot 预热（M437 语义在 Phase E 的 AIR1 接线）
+// AIR1 引擎级零模板 boot 预热（M437 语义在 Phase E 的 AIR1 接线；M186 单核化）
 // ---------------------------------------------------------------------------
 
 export const WX_ENGINE_BOOT_SCHEMA_VERSION = 'audit-wx-air-prewarm/1';
 export const WX_ENGINE_BOOT_EVIDENCE_LAYER = 'L1-static-host-shim';
 export const BOOT_PREWARM_LOG_PREFIX = '[audit-wx-engine]';
-export const BOOT_PREWARM_WASM_PATHS = WX_ENTRY_AUDIT_WASM_PATHS;
+// M186: single unified persistent core prewarm (audit_core.wasm, `.wasm.br`
+// twin fallback); legacy standalone layout/font paths remain exported for
+// compatibility only and are never loaded by the default prewarm.
+export const BOOT_PREWARM_WASM_PATHS = Object.freeze({
+  core: WX_ENTRY_AUDIT_CORE_WASM_PATHS.core,
+  coreBr: WX_ENTRY_AUDIT_CORE_WASM_PATHS.coreBr,
+});
 export const BOOT_PREWARM_PROFILES = Object.freeze({
-  layout: 'audit-layout-kernel',
-  font: 'audit-font-shaper',
+  core: 'audit-core',
 });
 
 export const WX_ENGINE_BOOT_ERROR_CODES = Object.freeze({
   INVALID_OPTIONS: 'WX_ENGINE_BOOT_INVALID_OPTIONS',
   CLOCK_INVALID: 'WX_ENGINE_BOOT_CLOCK_INVALID',
-  WASM_LAYOUT_FAILED: 'WX_ENGINE_BOOT_WASM_LAYOUT_FAILED',
-  WASM_FONT_FAILED: 'WX_ENGINE_BOOT_WASM_FONT_FAILED',
+  WASM_CORE_FAILED: 'WX_ENGINE_BOOT_WASM_CORE_FAILED',
   BOOT_FAILED: 'WX_ENGINE_BOOT_FAILED',
 });
 
 export const BOOT_PREWARM_STAGES = Object.freeze({
   OPTIONS: 'options',
   CLOCK: 'clock',
-  WASM_LAYOUT: 'wasm-layout',
-  WASM_FONT: 'wasm-font',
+  WASM_CORE: 'wasm-core',
   BOOT: 'boot',
 });
 
@@ -324,15 +348,14 @@ function emitLog(logFn, line) {
 function formatSuccessLogLine(t) {
   return `${BOOT_PREWARM_LOG_PREFIX} boot prewarm ok`
     + ` bootPrewarmMs=${formatTiming(t.bootPrewarmMs)}`
-    + ` wasmLayoutMs=${formatTiming(t.wasmLayoutMs)}`
-    + ` wasmFontMs=${formatTiming(t.wasmFontMs)}`
+    + ` wasmCoreMs=${formatTiming(t.wasmCoreMs)}`
     + ` moduleLoadMs=${formatTiming(t.moduleLoadMs)}`
     + ` clock=${t.clock}`;
 }
 
 function formatFailureLogLine(failure, timings, clockSource) {
   return `${BOOT_PREWARM_LOG_PREFIX} boot prewarm failed stage=${failure.stage} code=${failure.code}`
-    + ` bootPrewarmMs=null wasmLayoutMs=null wasmFontMs=null moduleLoadMs=${formatTiming(timings.moduleLoadMs)} clock=${clockSource}`
+    + ` bootPrewarmMs=null wasmCoreMs=null moduleLoadMs=${formatTiming(timings.moduleLoadMs)} clock=${clockSource}`
     + ` message=${sanitizeLogMessage(failure.message)}`;
 }
 
@@ -364,34 +387,24 @@ function buildLoaderOptions(options, host, profile, bytes) {
   for (const key of ['hostKind', 'byteHost', 'mode', 'imports', 'readBytes', 'fetch', 'allowByteFallback']) {
     if (options[key] !== undefined) loader[key] = options[key];
   }
+  if (options.coreBrWasmPath !== undefined && options.coreBrWasmPath !== null) {
+    loader.brPackagePath = options.coreBrWasmPath;
+  }
   return loader;
 }
 
-const PREWARM_STAGE_META = Object.freeze({
-  layout: Object.freeze({
-    logicalName: 'layout',
-    path: BOOT_PREWARM_WASM_PATHS.layout,
-    profile: BOOT_PREWARM_PROFILES.layout,
-    bytesOptionKey: 'layoutBytes',
-    errorCode: WX_ENGINE_BOOT_ERROR_CODES.WASM_LAYOUT_FAILED,
-    stage: BOOT_PREWARM_STAGES.WASM_LAYOUT,
-  }),
-  font: Object.freeze({
-    logicalName: 'font',
-    path: BOOT_PREWARM_WASM_PATHS.font,
-    profile: BOOT_PREWARM_PROFILES.font,
-    bytesOptionKey: 'fontBytes',
-    errorCode: WX_ENGINE_BOOT_ERROR_CODES.WASM_FONT_FAILED,
-    stage: BOOT_PREWARM_STAGES.WASM_FONT,
-  }),
-});
-
 function validatePrewarmOptions(options) {
-  if (options.layoutWasmPath !== undefined && (typeof options.layoutWasmPath !== 'string' || options.layoutWasmPath.length === 0)) {
-    throw optionError(`options.layoutWasmPath must be a non-empty string, got ${describeValue(options.layoutWasmPath)}`);
+  if (options.coreWasmPath !== undefined && (typeof options.coreWasmPath !== 'string' || options.coreWasmPath.length === 0)) {
+    throw optionError(`options.coreWasmPath must be a non-empty string, got ${describeValue(options.coreWasmPath)}`);
   }
-  if (options.fontWasmPath !== undefined && (typeof options.fontWasmPath !== 'string' || options.fontWasmPath.length === 0)) {
-    throw optionError(`options.fontWasmPath must be a non-empty string, got ${describeValue(options.fontWasmPath)}`);
+  if (options.coreBrWasmPath !== undefined && (typeof options.coreBrWasmPath !== 'string' || options.coreBrWasmPath.length === 0)) {
+    throw optionError(`options.coreBrWasmPath must be a non-empty string, got ${describeValue(options.coreBrWasmPath)}`);
+  }
+  if (options.coreWasmBytes !== undefined
+    && !(options.coreWasmBytes instanceof ArrayBuffer)
+    && !ArrayBuffer.isView(options.coreWasmBytes)
+    && !(typeof SharedArrayBuffer !== 'undefined' && options.coreWasmBytes instanceof SharedArrayBuffer)) {
+    throw optionError(`options.coreWasmBytes must be an ArrayBuffer or ArrayBufferView, got ${describeValue(options.coreWasmBytes)}`);
   }
   if (options.log !== undefined && typeof options.log !== 'function') throw optionError('options.log must be a function');
   if (options.moduleLoadStartMs !== undefined && (typeof options.moduleLoadStartMs !== 'number' || !Number.isFinite(options.moduleLoadStartMs))) {
@@ -427,7 +440,11 @@ export function createWxAuditEngineBoot(options = {}) {
   }
   const clock = resolveClock(options.clock);
   validatePrewarmOptions(options);
-  const instantiate = options.instantiate === undefined ? instantiateWxWasm : options.instantiate;
+  // Default loader: single unified core via loadWxCoreWasm (plain .wasm first,
+  // `.wasm.br` twin fallback, strict audit-core 112-export + ABI probe). An
+  // injected options.instantiate keeps the (packagePath, loaderOptions) shape.
+  const defaultInstantiate = (packagePath, loaderOptions) => loadWxCoreWasm({ ...loaderOptions, packagePath });
+  const instantiate = options.instantiate === undefined ? defaultInstantiate : options.instantiate;
   const logFn = options.log !== undefined
     ? options.log
     : (typeof console !== 'undefined' && console && typeof console.log === 'function' ? console.log.bind(console) : null);
@@ -455,7 +472,7 @@ export function createWxAuditEngineBoot(options = {}) {
   });
 
   async function boot() {
-    const timings = { moduleLoadMs: null, wasmLayoutMs: null, wasmFontMs: null };
+    const timings = { moduleLoadMs: null, wasmCoreMs: null };
     try {
       const bootStart = readClockValue(config.clock);
       const moduleLoadRaw = bootStart - config.moduleLoadStartMs;
@@ -469,84 +486,60 @@ export function createWxAuditEngineBoot(options = {}) {
       }
       timings.moduleLoadMs = roundMs(moduleLoadRaw);
 
-      const loadStage = async (stageSpec) => {
-        const pkgPath = stageSpec.logicalName === 'layout' && options.layoutWasmPath !== undefined
-          ? options.layoutWasmPath
-          : (stageSpec.logicalName === 'font' && options.fontWasmPath !== undefined
-            ? options.fontWasmPath
-            : stageSpec.path);
-        const bytes = options[stageSpec.bytesOptionKey];
-        let stageResult;
-        try {
-          stageResult = await config.instantiate(pkgPath, buildLoaderOptions(options, config.host, stageSpec.profile, bytes));
-        } catch (e) {
-          if (e instanceof BootFailure) throw e;
-          throw new BootFailure(stageSpec.stage, stageSpec.errorCode, e, errorMessage(e));
-        }
-        if (!stageResult || typeof stageResult !== 'object') {
-          throw new BootFailure(stageSpec.stage, stageSpec.errorCode, null, `instantiate returned ${describeValue(stageResult)} for ${pkgPath}`);
-        }
-        const exportsObj = stageResult.exports || (stageResult.instance && stageResult.instance.exports) || null;
-        const exportCount = exportsObj && typeof exportsObj === 'object' ? Object.keys(exportsObj).length : 0;
-        return {
-          exports: exportsObj,
-          meta: {
-            logicalName: stageSpec.logicalName,
-            profile: stageSpec.profile,
-            path: typeof stageResult.path === 'string' ? stageResult.path : pkgPath,
-            hostKind: typeof stageResult.hostKind === 'string' ? stageResult.hostKind : null,
-            hostSource: typeof stageResult.hostSource === 'string' ? stageResult.hostSource : null,
-            mode: typeof stageResult.mode === 'string' ? stageResult.mode : null,
-            usedByteFallback: stageResult.usedByteFallback === true,
-            exportCount,
-            expectedExportCount: WASM_EXPORT_PROFILES[stageSpec.profile].expectedExportCount,
-          },
-        };
-      };
-
-      // M26: start layout + font instantiations concurrently (independent
-      // wasm assets/host calls); wall clock is then max(stage) instead of
-      // the sum. Failures stay deterministic: layout dominates, then font.
-      // Per-stage timings are elapsed-from-bootStart to that stage's settle
-      // stamp; bootPrewarmMs ends at the later stamp.
-      const settleStamped = async (stageSpec) => {
-        const stage = await loadStage(stageSpec);
-        return { stage, endedAt: readClockValue(config.clock) };
-      };
-      const toSettled = (promise) => promise.then(
-        (value) => ({ status: 'fulfilled', value }),
-        (reason) => ({ status: 'rejected', reason }),
-      );
-      const [layoutSettled, fontSettled] = await Promise.all([
-        toSettled(settleStamped(PREWARM_STAGE_META.layout)),
-        toSettled(settleStamped(PREWARM_STAGE_META.font)),
-      ]);
-      if (layoutSettled.status === 'fulfilled') {
-        timings.wasmLayoutMs = elapsedMs('wasmLayoutMs', bootStart, layoutSettled.value.endedAt);
-      }
-      if (fontSettled.status === 'fulfilled') {
-        timings.wasmFontMs = elapsedMs('wasmFontMs', bootStart, fontSettled.value.endedAt);
-      }
-      if (layoutSettled.status === 'rejected') {
-        const e = layoutSettled.reason;
+      const pkgPath = options.coreWasmPath !== undefined
+        ? options.coreWasmPath
+        : BOOT_PREWARM_WASM_PATHS.core;
+      const loaderOptions = buildLoaderOptions(options, config.host, 'audit-core', options.coreWasmBytes);
+      let stageResult;
+      try {
+        stageResult = await config.instantiate(pkgPath, loaderOptions);
+      } catch (e) {
         if (e instanceof BootFailure) throw e;
-        throw new BootFailure(BOOT_PREWARM_STAGES.WASM_LAYOUT, WX_ENGINE_BOOT_ERROR_CODES.WASM_LAYOUT_FAILED, e, errorMessage(e));
+        throw new BootFailure(BOOT_PREWARM_STAGES.WASM_CORE, WX_ENGINE_BOOT_ERROR_CODES.WASM_CORE_FAILED, e, errorMessage(e));
       }
-      if (fontSettled.status === 'rejected') {
-        const e = fontSettled.reason;
-        if (e instanceof BootFailure) throw e;
-        throw new BootFailure(BOOT_PREWARM_STAGES.WASM_FONT, WX_ENGINE_BOOT_ERROR_CODES.WASM_FONT_FAILED, e, errorMessage(e));
+      if (!stageResult || typeof stageResult !== 'object') {
+        throw new BootFailure(BOOT_PREWARM_STAGES.WASM_CORE, WX_ENGINE_BOOT_ERROR_CODES.WASM_CORE_FAILED, null, `instantiate returned ${describeValue(stageResult)} for ${pkgPath}`);
       }
-      const layoutStage = layoutSettled.value.stage;
-      const fontStage = fontSettled.value.stage;
-      const afterAll = Math.max(layoutSettled.value.endedAt, fontSettled.value.endedAt);
+      let exportsObj = stageResult.exports || (stageResult.instance && stageResult.instance.exports) || null;
+      if (!exportsObj || typeof exportsObj !== 'object' || Array.isArray(exportsObj)) {
+        throw new BootFailure(BOOT_PREWARM_STAGES.WASM_CORE, WX_ENGINE_BOOT_ERROR_CODES.WASM_CORE_FAILED, null, `prewarm instantiate returned no exports object (${pkgPath})`);
+      }
+      // Fail-closed re-validation even for injected instantiate functions:
+      // strict 112-export audit-core profile + ABI version/capability probe.
+      try {
+        exportsObj = validateWasmExports(exportsObj, { profile: WX_WASM_CORE_PROFILE });
+        verifyCoreWasmAbi(exportsObj, pkgPath);
+      } catch (e) {
+        throw new BootFailure(BOOT_PREWARM_STAGES.WASM_CORE, WX_ENGINE_BOOT_ERROR_CODES.WASM_CORE_FAILED, e, errorMessage(e));
+      }
+      const afterAll = readClockValue(config.clock);
+      timings.wasmCoreMs = elapsedMs('wasmCoreMs', bootStart, afterAll);
       const bootPrewarmMs = elapsedMs('bootPrewarmMs', bootStart, afterAll);
+      const exportCount = Object.keys(exportsObj).length;
+      const resolvedPath = typeof stageResult.path === 'string'
+        ? stageResult.path
+        : (typeof stageResult.corePath === 'string' ? stageResult.corePath : pkgPath);
+      const meta = {
+        logicalName: 'core',
+        profile: WX_WASM_CORE_PROFILE,
+        path: resolvedPath,
+        requestedPath: pkgPath,
+        hostKind: typeof stageResult.hostKind === 'string' ? stageResult.hostKind : null,
+        hostSource: typeof stageResult.hostSource === 'string' ? stageResult.hostSource : null,
+        mode: typeof stageResult.mode === 'string' ? stageResult.mode : null,
+        usedByteFallback: stageResult.usedByteFallback === true,
+        usedBrFallback: stageResult.coreBrFallback === true || stageResult.usedBrFallback === true,
+        attemptedPaths: Array.isArray(stageResult.attemptedPaths)
+          ? stageResult.attemptedPaths.slice()
+          : (Array.isArray(stageResult.core && stageResult.core.attemptedPaths) ? stageResult.core.attemptedPaths.slice() : [pkgPath]),
+        exportCount,
+        expectedExportCount: WASM_EXPORT_PROFILES[WX_WASM_CORE_PROFILE].expectedExportCount,
+      };
 
       const timingsMs = Object.freeze({ ...timings });
       const logLine = formatSuccessLogLine({
         bootPrewarmMs,
-        wasmLayoutMs: timingsMs.wasmLayoutMs,
-        wasmFontMs: timingsMs.wasmFontMs,
+        wasmCoreMs: timingsMs.wasmCoreMs,
         moduleLoadMs: timingsMs.moduleLoadMs,
         clock: config.clock.source,
       });
@@ -557,16 +550,13 @@ export function createWxAuditEngineBoot(options = {}) {
         schemaVersion: WX_ENGINE_BOOT_SCHEMA_VERSION,
         evidenceLayer: WX_ENGINE_BOOT_EVIDENCE_LAYER,
         bootPrewarmMs,
-        wasmLayoutMs: timingsMs.wasmLayoutMs,
-        wasmFontMs: timingsMs.wasmFontMs,
+        wasmCoreMs: timingsMs.wasmCoreMs,
         moduleLoadMs: timingsMs.moduleLoadMs,
         timingsMs,
         clock: config.clock.source,
         logLine,
-        layout: layoutStage.meta,
-        font: fontStage.meta,
-        layoutExports: layoutStage.exports,
-        fontExports: fontStage.exports,
+        core: meta,
+        coreExports: exportsObj,
         boundary,
       };
     } catch (e) {

@@ -7,11 +7,14 @@
 // 设计红线：
 // - 字体管线唯一（ARCHITECTURE-NO-COMPROMISE §3.5 / Phase E）：微信侧与 Web 共用
 //   同一份 canonical fs_* 适配器 air-font/font-core-adapter.mjs、canonical JS 封装
-//   air-font/font-shaper.mjs 与同一份 audit_font_shaper.wasm（18 exports profile
-//   「audit-font-shaper」），经 wx-wasm-loader.instantiateWxWasm 加载并校验导出 ABI；
-//   缺导出一律以 WxWasmLoaderError fail-closed，绝不回退到第二套字体封装、绝不伪造度量。
-// - 默认包路径与 wx-engine-boot 的 BOOT_PREWARM_WASM_PATHS.font 一致
-//   （'audit_font_shaper.wasm'，包根相对路径，经 cleanPackageWasmPath 守卫）。
+//   air-font/font-shaper.mjs；M186 起默认从统一持久核心 audit_core.wasm 的
+//   `audit-core` 112-export 命名空间（fs_* 子集）经 wx-wasm-loader.loadWxCoreWasm
+//   加载（plain 失败回退 .wasm.br，双缺失 fail-closed）；旧的独立
+//   audit_font_shaper.wasm（18 exports `audit-font-shaper` profile）仅作显式
+//   legacy 选项保留；缺导出一律以 WxWasmLoaderError fail-closed，绝不回退到第二套
+//   字体封装、绝不伪造度量。
+// - 默认包路径为 unified core 路径 'audit-wasm/audit_core.wasm'（与 wx-entry
+//   WX_ENTRY_AUDIT_CORE_WASM_PATHS / engine-entry BOOT_PREWARM_WASM_PATHS 一致）。
 // - 度量只来自已打开 face 的真实整形结果：provider 由 canonical
 //   createFontMetricsProvider(shaper, defaults) 构造，调用方必须先经
 //   options.faces / options.fontBytes 注册 face 字节（shaper.openFace）；
@@ -27,15 +30,23 @@ import {
   createFontShaper,
 } from '../../air-font/font-shaper.mjs';
 import { createFontCoreAdapter } from '../../air-font/font-core-adapter.mjs';
+import { WX_ENTRY_AUDIT_CORE_WASM_PATHS } from './wx-entry.mjs';
 import {
   WASM_EXPORT_PROFILES,
   cleanPackageWasmPath,
   instantiateWxWasm,
+  loadWxCoreWasm,
   validateWasmExports,
 } from './wx-wasm-loader.mjs';
 
 export const WX_AIR_FONT_SCHEMA_VERSION = 'audit-wx-air-font/1';
 export const WX_AIR_FONT_EVIDENCE_LAYER = 'L1-static-host-shim';
+// M186: the font namespace now comes from the unified persistent core
+// (`audit_core.wasm`, 112-export `audit-core` profile) by default. The former
+// standalone `audit_font_shaper.wasm` profile stays available only as an
+// explicit legacy option (`profile: 'audit-font-shaper'`).
+export const WX_AIR_FONT_CORE_PROFILE = 'audit-core';
+export const WX_AIR_FONT_CORE_PACKAGE_PATH = WX_ENTRY_AUDIT_CORE_WASM_PATHS.core;
 export const WX_AIR_FONT_PROFILE = 'audit-font-shaper';
 export const WX_AIR_FONT_PACKAGE_PATH = 'audit_font_shaper.wasm';
 
@@ -70,7 +81,10 @@ const LOADER_PASSTHROUGH_KEYS = Object.freeze([
   'fetch',
   'allowByteFallback',
   'expectedExports',
+  'brFallback',
+  'brPackagePath',
 ]);
+const FONT_SHAPER_PROFILES = Object.freeze([WX_AIR_FONT_CORE_PROFILE, WX_AIR_FONT_PROFILE]);
 const FONT_SHAPER_OPTION_CONFLICT_KEYS = Object.freeze([
   'adapter',
   'exports',
@@ -374,8 +388,12 @@ function extractWasmExports(rawResult) {
 export async function createWxFontShaper(options = {}) {
   const opts = assertPlainOptions(options, 'createWxFontShaper');
 
-  if (opts.profile !== undefined && opts.profile !== WX_AIR_FONT_PROFILE) {
-    throw optionError(`options.profile must be ${JSON.stringify(WX_AIR_FONT_PROFILE)} (the single canonical font shaper profile), got ${describeValue(opts.profile)}`);
+  let profileName = WX_AIR_FONT_CORE_PROFILE;
+  if (opts.profile !== undefined) {
+    if (typeof opts.profile !== 'string' || !FONT_SHAPER_PROFILES.includes(opts.profile)) {
+      throw optionError(`options.profile must be one of ${FONT_SHAPER_PROFILES.map((p) => JSON.stringify(p)).join(', ')}, got ${describeValue(opts.profile)}`);
+    }
+    profileName = opts.profile;
   }
 
   let fontShaperOptions = {};
@@ -391,33 +409,60 @@ export async function createWxFontShaper(options = {}) {
     fontShaperOptions = opts.fontShaperOptions;
   }
 
-  const rawPath = opts.packagePath !== undefined ? opts.packagePath : WX_AIR_FONT_PACKAGE_PATH;
-  const cleanPath = cleanPackageWasmPath(rawPath);
-
-  const instantiateFn = opts.instantiateWxWasmFn !== undefined ? opts.instantiateWxWasmFn : instantiateWxWasm;
-  if (typeof instantiateFn !== 'function') {
-    throw optionError(`options.instantiateWxWasmFn must be a function, got ${describeValue(opts.instantiateWxWasmFn)}`);
-  }
-
   const resolvedHost = resolveExplicitHost(opts);
   const { descriptors, faceOptions } = normalizeFaceDescriptors(opts);
   const defaults = buildWxFontMetricsDefaults(opts);
-
-  const loaderOptions = { profile: WX_AIR_FONT_PROFILE };
-  if (resolvedHost) {
-    loaderOptions.host = resolvedHost.host;
-    if (resolvedHost.hostKind !== undefined) loaderOptions.hostKind = resolvedHost.hostKind;
+  if (opts.instantiateWxWasmFn !== undefined && typeof opts.instantiateWxWasmFn !== 'function') {
+    throw optionError(`options.instantiateWxWasmFn must be a function, got ${describeValue(opts.instantiateWxWasmFn)}`);
   }
-  for (const key of LOADER_PASSTHROUGH_KEYS) {
-    if (opts[key] !== undefined) loaderOptions[key] = opts[key];
+
+  let rawResult = null;
+  let wasmExports = null;
+  let cleanPath = null;
+
+  if (opts.coreExports !== undefined && opts.coreExports !== null) {
+    // M186: caller (wx-air-boot) already instantiated the unified core once;
+    // share the same exports table instead of a second instantiation. Strict
+    // `audit-core` validation runs here again (idempotent, fail-closed).
+    if (opts.packagePath !== undefined || opts.bytes !== undefined || opts.wasmBytes !== undefined) {
+      throw optionError('options.coreExports cannot be combined with packagePath/bytes/wasmBytes');
+    }
+    wasmExports = validateWasmExports(opts.coreExports, { profile: WX_AIR_FONT_CORE_PROFILE });
+    profileName = WX_AIR_FONT_CORE_PROFILE;
+    rawResult = { path: null, mode: 'preloaded', hostKind: null, hostSource: null, usedByteFallback: false, usedBrFallback: false };
+  } else {
+    const defaultPath = profileName === WX_AIR_FONT_CORE_PROFILE ? WX_AIR_FONT_CORE_PACKAGE_PATH : WX_AIR_FONT_PACKAGE_PATH;
+    const rawPath = opts.packagePath !== undefined ? opts.packagePath : defaultPath;
+    cleanPath = cleanPackageWasmPath(rawPath);
+
+    const loaderOptions = { profile: profileName };
+    if (resolvedHost) {
+      loaderOptions.host = resolvedHost.host;
+      if (resolvedHost.hostKind !== undefined) loaderOptions.hostKind = resolvedHost.hostKind;
+    }
+    for (const key of LOADER_PASSTHROUGH_KEYS) {
+      if (opts[key] !== undefined) loaderOptions[key] = opts[key];
+    }
+    const wasmBytes = firstDefined(opts.bytes, opts.wasmBytes);
+    if (wasmBytes !== undefined) loaderOptions.bytes = wasmBytes;
+
+    if (profileName === WX_AIR_FONT_CORE_PROFILE) {
+      // Single-core path: plain audit_core.wasm first, `.wasm.br` twin
+      // fallback; export/ABI failures fail closed and are never masked.
+      const coreOptions = { ...loaderOptions, packagePath: cleanPath };
+      if (opts.instantiateWxWasmFn !== undefined) coreOptions.instantiateWxWasmFn = opts.instantiateWxWasmFn;
+      rawResult = await loadWxCoreWasm(coreOptions);
+      wasmExports = validateWasmExports(extractWasmExports(rawResult).exportsObj, { profile: WX_AIR_FONT_CORE_PROFILE });
+    } else {
+      const instantiateFn = opts.instantiateWxWasmFn !== undefined ? opts.instantiateWxWasmFn : instantiateWxWasm;
+      if (typeof instantiateFn !== 'function') {
+        throw optionError(`options.instantiateWxWasmFn must be a function, got ${describeValue(opts.instantiateWxWasmFn)}`);
+      }
+      rawResult = await instantiateFn(cleanPath, loaderOptions);
+      const { exportsObj } = extractWasmExports(rawResult);
+      wasmExports = validateWasmExports(exportsObj, { profile: WX_AIR_FONT_PROFILE });
+    }
   }
-  const wasmBytes = firstDefined(opts.bytes, opts.wasmBytes);
-  if (wasmBytes !== undefined) loaderOptions.bytes = wasmBytes;
-
-  const rawResult = await instantiateFn(cleanPath, loaderOptions);
-
-  const { exportsObj } = extractWasmExports(rawResult);
-  const wasmExports = validateWasmExports(exportsObj, { profile: WX_AIR_FONT_PROFILE });
 
   let shaper;
   try {
@@ -493,12 +538,13 @@ export async function createWxFontShaper(options = {}) {
     shaper,
     fontMetricsProvider,
     wasmExports,
-    profile: WASM_EXPORT_PROFILES[WX_AIR_FONT_PROFILE].profile,
-    path: typeof rawObj.path === 'string' ? rawObj.path : cleanPath,
+    profile: WASM_EXPORT_PROFILES[profileName].profile,
+    path: typeof rawObj.path === 'string' ? rawObj.path : (rawObj.corePath || cleanPath),
     mode: typeof rawObj.mode === 'string' ? rawObj.mode : null,
     hostKind: typeof rawObj.hostKind === 'string' ? rawObj.hostKind : null,
     hostSource: typeof rawObj.hostSource === 'string' ? rawObj.hostSource : null,
     usedByteFallback: rawObj.usedByteFallback === true,
+    usedBrFallback: rawObj.coreBrFallback === true || rawObj.usedBrFallback === true,
     exportCount: Object.keys(wasmExports).length,
     openedFaces,
   };

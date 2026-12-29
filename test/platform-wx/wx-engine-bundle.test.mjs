@@ -44,11 +44,11 @@ import {
   validateWasmUrl,
 } from '../../tools/wx-build/build-wx.mjs';
 import {
-  AUDIT_WASM_PACKAGE_PATHS,
   inspectWxPackageDir,
   runPackageGate,
 } from '../../tools/wx-package-gate/package-gate.mjs';
 import {
+  WX_ENTRY_AUDIT_CORE_WASM_PATHS,
   WX_ENTRY_AUDIT_WASM_PATHS,
   WX_ENTRY_ENGINE_GLOBAL_KEY,
 } from '../../src/platform/wx/wx-entry.mjs';
@@ -153,6 +153,20 @@ function makeWasmPair(tmp) {
   fs.writeFileSync(layout, layoutBytes);
   fs.writeFileSync(font, fontBytes);
   return { layout, font, layoutBytes: layoutBytes.length, fontBytes: fontBytes.length };
+}
+
+// M186: engine-bundle packages stage ONLY the unified audit_core.wasm pair;
+// explicit --wasm sources for an engine-bundle build must be the core twin.
+function makeCorePair(tmp) {
+  const dir = path.join(tmp, 'assets');
+  fs.mkdirSync(dir, { recursive: true });
+  const core = path.join(dir, 'audit_core.wasm');
+  const coreBr = path.join(dir, 'audit_core.wasm.br');
+  const coreBytes = fs.readFileSync(path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist', 'audit_core.wasm'));
+  const coreBrBytes = fs.readFileSync(path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist', 'audit_core.wasm.br'));
+  fs.writeFileSync(core, coreBytes);
+  fs.writeFileSync(coreBr, coreBrBytes);
+  return { core, coreBr, coreBytes: coreBytes.length, coreBrBytes: coreBrBytes.length };
 }
 
 function writeSemanticFixture(root) {
@@ -639,16 +653,16 @@ test('M1491 real engine bundle: AIR1 export surface, 94-module pruned closure, s
   assert.throws(() => ex.createWxEntry({ wx: {}, subpackages: [{ name: 'x', root: 'games/x' }], createAirBoot: 'nope' }), (e) => e && e.name === 'TypeError');
 });
 
-test('M1491 build: engine bundle lands at audit-engine/game.js, wasm at audit-wasm/*, template.html baked, gate PASS; main stays launcher-only', async () => {
+test('M1491/M186 build: engine bundle lands at audit-engine/game.js, unified core at audit-wasm/*, template.html baked, gate PASS; main stays launcher-only', async () => {
   await withTempDirAsync('audit-wx-build-engine-', async (tmp) => {
     writeSimpleEngine(tmp);
-    const { layout, font, layoutBytes, fontBytes } = makeWasmPair(tmp);
+    const { core, coreBr, coreBytes, coreBrBytes } = makeCorePair(tmp);
     const built = buildWxPackage({
       cwd: tmp,
       synthetic: true,
       gameId: 'audit-smoke',
       outDir: 'out/dual',
-      wasmSources: [layout, font],
+      wasmSources: [core, coreBr],
       engineEntry: path.join(tmp, 'engine', 'main.mjs'),
     });
     assert.equal(built.gate.pass, true, `gate must pass: ${JSON.stringify(built.gate.failures)}`);
@@ -674,7 +688,7 @@ test('M1491 build: engine bundle lands at audit-engine/game.js, wasm at audit-wa
     // Files land at canonical paths; nothing multi-MB / wasm lands in main.
     const engineAbs = path.join(outDir, 'audit-engine', 'game.js');
     assert.ok(fs.existsSync(engineAbs));
-    for (const rel of ['shared/audit-engine.js', 'audit_layout_kernel.wasm', 'audit_font_shaper.wasm']) {
+    for (const rel of ['shared/audit-engine.js', 'audit_layout_kernel.wasm', 'audit_font_shaper.wasm', 'audit_core.wasm']) {
       assert.equal(fs.existsSync(path.join(outDir, rel)), false, `main package must not contain ${rel}`);
     }
     assert.equal(built.buildInfo.engineBundle.dest, 'audit-engine/game.js');
@@ -683,10 +697,17 @@ test('M1491 build: engine bundle lands at audit-engine/game.js, wasm at audit-wa
     assert.equal(fs.existsSync(path.join(outDir, 'audit-wasm', 'game.js')), true);
     assert.deepEqual(
       built.buildInfo.wasmFiles.map((f) => f.packagePath),
-      [AUDIT_WASM_PACKAGE_PATHS.layout, AUDIT_WASM_PACKAGE_PATHS.font],
+      [WX_ENTRY_AUDIT_CORE_WASM_PATHS.core, WX_ENTRY_AUDIT_CORE_WASM_PATHS.coreBr],
     );
-    assert.equal(AUDIT_WASM_PACKAGE_PATHS.layout, WX_ENTRY_AUDIT_WASM_PATHS.layout);
-    assert.equal(AUDIT_WASM_PACKAGE_PATHS.font, WX_ENTRY_AUDIT_WASM_PATHS.font);
+    assert.equal(WX_ENTRY_AUDIT_CORE_WASM_PATHS.core, 'audit-wasm/audit_core.wasm');
+    assert.equal(WX_ENTRY_AUDIT_CORE_WASM_PATHS.coreBr, 'audit-wasm/audit_core.wasm.br');
+    assert.equal(built.buildInfo.auditWasm.stagingMode, 'core');
+    assert.equal(built.buildInfo.auditCore.validated, true);
+    assert.equal(built.buildInfo.auditCore.exports, 112);
+    assert.equal(built.buildInfo.auditCore.imports, 0);
+    assert.equal(built.buildInfo.auditCore.br.matchesPlain, true);
+    assert.equal(fs.existsSync(path.join(outDir, WX_ENTRY_AUDIT_WASM_PATHS.layout)), false, 'legacy layout kernel must not be staged by default');
+    assert.equal(fs.existsSync(path.join(outDir, WX_ENTRY_AUDIT_WASM_PATHS.font)), false, 'legacy font shaper must not be staged by default');
     for (const entry of built.buildInfo.wasmFiles) {
       assert.equal(entry.auditWasm, true);
       assert.equal(entry.packagePath.startsWith('audit-wasm/'), true);
@@ -759,7 +780,7 @@ test('M1491 build: engine bundle lands at audit-engine/game.js, wasm at audit-wa
     assert.equal(engineSub.pass, true);
     assert.equal(engineSub.bytes, Buffer.byteLength(engineCode, 'utf8'));
     assert.equal(wasmSub.pass, true);
-    assert.equal(wasmSub.bytes, layoutBytes + fontBytes + fs.statSync(path.join(outDir, 'audit-wasm', 'game.js')).size);
+    assert.equal(wasmSub.bytes, coreBytes + coreBrBytes + fs.statSync(path.join(outDir, 'audit-wasm', 'game.js')).size);
     assert.equal(budgets.mainLimitBytes, MAIN_PACKAGE_HARD_LIMIT_BYTES);
     assert.equal(budgets.mainWarningBytes, MAIN_PACKAGE_WARNING_BYTES);
   });
@@ -811,9 +832,12 @@ test('M1491 CLI/parse: --engine-entry/--engine-bundle aliases, --template-html, 
       stdout: { write: (s) => chunks.push(String(s)) },
       stderr: { write: (s) => chunks.push(String(s)) },
     };
+    // M186: explicit --wasm sources for an engine-bundle build must be the
+    // unified core pair (legacy layout/font basenames are rejected fail-closed).
+    const { core, coreBr } = makeCorePair(tmp);
     const code = runCli([
       '--synthetic', '--game', 'audit-smoke', '--out', 'out/cli-dual',
-      '--wasm', layout, '--wasm', font,
+      '--wasm', core, '--wasm', coreBr,
       '--engine-entry', 'engine/main.mjs',
       '--template-html', 'game.html',
     ], { ...streams, cwd: tmp });
@@ -822,13 +846,18 @@ test('M1491 CLI/parse: --engine-entry/--engine-bundle aliases, --template-html, 
     assert.match(joined, /engine bundle: audit-engine\/game\.js \d+ B sha256=[0-9a-f]{64} modules=\d+/);
     assert.match(joined, /PASS/);
     assert.ok(fs.existsSync(path.join(tmp, 'out', 'cli-dual', 'audit-engine', 'game.js')));
-    assert.ok(fs.existsSync(path.join(tmp, 'out', 'cli-dual', 'audit-wasm', 'audit_layout_kernel.wasm')));
-    assert.ok(fs.existsSync(path.join(tmp, 'out', 'cli-dual', 'audit-wasm', 'audit_font_shaper.wasm')));
+    assert.ok(fs.existsSync(path.join(tmp, 'out', 'cli-dual', 'audit-wasm', 'audit_core.wasm')));
+    assert.ok(fs.existsSync(path.join(tmp, 'out', 'cli-dual', 'audit-wasm', 'audit_core.wasm.br')));
+    assert.equal(fs.existsSync(path.join(tmp, 'out', 'cli-dual', 'audit-wasm', 'audit_layout_kernel.wasm')), false, 'legacy layout kernel must not be staged');
+    assert.equal(fs.existsSync(path.join(tmp, 'out', 'cli-dual', 'audit-wasm', 'audit_font_shaper.wasm')), false, 'legacy font shaper must not be staged');
     assert.equal(fs.readFileSync(path.join(tmp, 'out', 'cli-dual', 'games', 'audit-smoke', 'template.html'), 'utf8'), '<html><body><div id="x">CLI</div></body></html>');
 
     // CLI usage errors exit 2; missing engine entry fail-closed exit 1 with no output dir.
     assert.equal(runCli(['--synthetic', '--engine-entry', 'a.mjs', '--engine-bundle'], { ...streams, cwd: tmp }), 2);
     assert.equal(runCli(['--synthetic', '--wasm', layout, '--wasm', font, '--wasm-out', 'one.wasm'], { ...streams, cwd: tmp }), 2);
+    // Legacy two-wasm sources combined with an engine bundle are a usage error (exit 2).
+    assert.equal(runCli(['--synthetic', '--wasm', layout, '--wasm', font, '--engine-entry', 'engine/main.mjs', '--out', 'out/cli-legacy-engine'], { ...streams, cwd: tmp }), 2);
+    assert.equal(fs.existsSync(path.join(tmp, 'out', 'cli-legacy-engine')), false, 'rejected legacy+engine CLI run must not create output');
     const missingOut = path.join(tmp, 'out', 'missing-engine');
     const missingCode = runCli(['--synthetic', '--game', 'audit-smoke', '--out', 'out/missing-engine', '--engine-entry', 'engine/nope.mjs'], { ...streams, cwd: tmp });
     assert.equal(missingCode, 1);
@@ -873,7 +902,6 @@ test('M1491 guards/fail-closed: reserved subpackage paths, wasm/font collisions,
       synthetic: true,
       gameId: 'audit-smoke',
       outDir: outRel,
-      wasmSources: [layout, font],
       engineEntry: 'engine/main.mjs',
     });
     assert.equal(baseline.gate.pass, true);
@@ -881,7 +909,7 @@ test('M1491 guards/fail-closed: reserved subpackage paths, wasm/font collisions,
     for (const rel of [
       'game.js', 'game.json', 'project.config.json', WX_BUILD_MARKER_FILE,
       'games/audit-smoke/package.bin', 'games/audit-smoke/game.js', 'games/audit-smoke/template.html',
-      'audit-engine/game.js', 'audit-wasm/game.js', 'audit-wasm/audit_layout_kernel.wasm', 'audit-wasm/audit_font_shaper.wasm',
+      'audit-engine/game.js', 'audit-wasm/game.js', 'audit-wasm/audit_core.wasm', 'audit-wasm/audit_core.wasm.br',
     ]) {
       snapshot.set(rel, fs.readFileSync(path.join(outAbs, rel)));
     }
@@ -970,9 +998,13 @@ test('M1491 --force/marker: engine subpackages respect unmarked-dir guard, prese
     assert.equal(forced.gate.pass, true);
     assert.ok(fs.existsSync(path.join(outAbs, WX_BUILD_MARKER_FILE)));
     assert.ok(fs.existsSync(path.join(outAbs, 'audit-engine', 'game.js')));
-    // Engine bundle intent auto-stages the canonical audit wasm into audit-wasm (M1460 policy).
-    const layoutDist = path.join(AUDIT_ROOT, 'crates', 'audit-layout-kernel', 'dist', 'audit_layout_kernel.wasm');
-    assert.deepEqual(fs.readFileSync(path.join(outAbs, 'audit-wasm', 'audit_layout_kernel.wasm')), fs.readFileSync(layoutDist));
+    // Engine bundle intent auto-stages the unified audit core (+ .wasm.br twin) into audit-wasm (M186 policy).
+    const coreDist = path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist', 'audit_core.wasm');
+    const coreBrDist = path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist', 'audit_core.wasm.br');
+    assert.deepEqual(fs.readFileSync(path.join(outAbs, 'audit-wasm', 'audit_core.wasm')), fs.readFileSync(coreDist));
+    assert.deepEqual(fs.readFileSync(path.join(outAbs, 'audit-wasm', 'audit_core.wasm.br')), fs.readFileSync(coreBrDist));
+    assert.equal(fs.existsSync(path.join(outAbs, 'audit-wasm', 'audit_layout_kernel.wasm')), false, 'legacy layout kernel must not be staged by default');
+    assert.equal(fs.existsSync(path.join(outAbs, 'audit-wasm', 'audit_font_shaper.wasm')), false, 'legacy font shaper must not be staged by default');
     assert.equal(fs.readFileSync(path.join(outAbs, 'user-data.txt'), 'utf8'), 'do-not-delete');
     const firstEngine = fs.readFileSync(path.join(outAbs, 'audit-engine', 'game.js'), 'utf8');
     const marker = fs.readFileSync(path.join(outAbs, WX_BUILD_MARKER_FILE), 'utf8');
@@ -1021,8 +1053,8 @@ test('ADR-029: a >4 MiB engine bundle passes (normal subpackage uncapped); offic
 
 test('budget scope after ADR-029: real probe package keeps main tiny, audit-engine normal subpackage uncapped, official limits unchanged', () => {
   withTempDir('audit-wx-budget-probe-', (tmp) => {
-    const layoutWasm = path.join(AUDIT_ROOT, 'crates', 'audit-layout-kernel', 'dist', 'audit_layout_kernel.wasm');
-    const fontWasm = path.join(AUDIT_ROOT, 'crates', 'audit-font-shaper', 'dist', 'audit_font_shaper.wasm');
+    const coreWasm = path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist', 'audit_core.wasm');
+    const coreBrWasm = path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist', 'audit_core.wasm.br');
     const probeFont = path.join(tmp, 'arial.ttf');
     fs.writeFileSync(probeFont, Buffer.alloc(1045956));
     const outDir = path.join(tmp, 'out', 'budget-probe');
@@ -1031,7 +1063,7 @@ test('budget scope after ADR-029: real probe package keeps main tiny, audit-engi
       synthetic: true,
       gameId: 'audit-smoke',
       outDir,
-      wasmSources: [layoutWasm, fontWasm],
+      wasmSources: [coreWasm, coreBrWasm],
       fontSource: probeFont,
       engineEntry: ENGINE_ENTRY_REL,
     });
@@ -1063,7 +1095,7 @@ test('budget scope after ADR-029: real probe package keeps main tiny, audit-engi
     assert.equal(wasmSub.pass, true);
     assert.equal(
       wasmSub.bytes,
-      fs.statSync(layoutWasm).size + fs.statSync(fontWasm).size + fs.statSync(path.join(outDir, 'audit-wasm', 'game.js')).size,
+      fs.statSync(coreWasm).size + fs.statSync(coreBrWasm).size + fs.statSync(path.join(outDir, 'audit-wasm', 'game.js')).size,
     );
     assert.ok(built.gate.actual.totalBytes < 30 * MiB);
     // Independent re-inspection agrees with the manifest-full gate result.

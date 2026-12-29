@@ -15,6 +15,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import vm from 'node:vm';
+import { brotliDecompressSync } from 'node:zlib';
 import { fileURLToPath } from 'node:url';
 
 import { parse as acornParse, tokenizer, tokTypes } from '../../tools/wx-ir-audit/vendor/acorn/acorn.mjs';
@@ -22,14 +23,14 @@ import { scanSourceText } from '../../tools/wx-ir-audit/check-wx-sources.mjs';
 import { ENGINE_BUNDLE_GLOBAL_KEY, ENGINE_BUNDLE_PACKAGE_PATH } from '../../tools/wx-build/engine-bundle.mjs';
 import { buildWxPackage, launcherGameJs } from '../../tools/wx-build/build-wx.mjs';
 import { WX_AIR_BOOT_ERROR_CODES, WxAirBootError } from '../../src/platform/wx/wx-air-boot.mjs';
-import { WX_ENTRY_AUDIT_WASM_PATHS } from '../../src/platform/wx/wx-entry.mjs';
+import { WX_ENTRY_AUDIT_CORE_WASM_PATHS } from '../../src/platform/wx/wx-entry.mjs';
 import { buildMinimalAir1BytesForTest } from './helpers.mjs';
 
 const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
 const AUDIT_ROOT = path.resolve(TEST_DIR, '..', '..');
 const LAYOUT_WASM_PATH = path.join(AUDIT_ROOT, 'crates', 'audit-layout-kernel', 'dist', 'audit_layout_kernel.wasm');
 const FONT_WASM_PATH = path.join(AUDIT_ROOT, 'crates', 'audit-font-shaper', 'dist', 'audit_font_shaper.wasm');
-const BOOT_OK_RE = /^\[audit-wx-engine\] boot prewarm ok bootPrewarmMs=\d+(?:\.\d+)? wasmLayoutMs=\d+(?:\.\d+)? wasmFontMs=\d+(?:\.\d+)? moduleLoadMs=\d+(?:\.\d+)? clock=(?:performance|date|injected)$/;
+const BOOT_OK_RE = /^\[audit-wx-engine\] boot prewarm ok bootPrewarmMs=\d+(?:\.\d+)? wasmCoreMs=\d+(?:\.\d+)? moduleLoadMs=\d+(?:\.\d+)? clock=(?:performance|date|injected)$/;
 
 function withTempDir(prefix, fn) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -93,7 +94,12 @@ function makeWxEnv(files) {
         state.wasmCalls.push(packagePath);
         const bytes = files.get(packagePath);
         if (!bytes) return Promise.reject(new Error(`missing wasm ${packagePath}`));
-        return Promise.resolve(WebAssembly.instantiate(new Uint8Array(bytes), imports || {}));
+        // WXWebAssembly natively accepts .wasm.br package paths; the Node mock
+        // decompresses the brotli twin before compiling.
+        const raw = /\.wasm\.br$/i.test(packagePath)
+          ? new Uint8Array(brotliDecompressSync(new Uint8Array(bytes)))
+          : new Uint8Array(bytes);
+        return Promise.resolve(WebAssembly.instantiate(raw, imports || {}));
       },
     },
     onTouchStart() {}, onTouchMove() {}, onTouchEnd() {}, onTouchCancel() {},
@@ -219,7 +225,6 @@ test('M1491 real default bundle launcher: prewarm ok, game subpackage loads, AIR
       synthetic: true,
       gameId: 'audit-smoke',
       outDir: 'out/l3',
-      wasmSources: [LAYOUT_WASM_PATH, FONT_WASM_PATH],
       probeFont: 'minimal',
       engineBundle: true,
     });
@@ -239,7 +244,8 @@ test('M1491 real default bundle launcher: prewarm ok, game subpackage loads, AIR
       bundleSrc,
       files,
       stopWhen: (logs) => logs.some((l) => l.text.includes('air boot failed game=audit-smoke'))
-        && logs.some((l) => l.text.includes('probe wasm instantiate ok: audit-wasm/audit_font_shaper.wasm'))
+        && logs.some((l) => l.text.includes('probe wasm instantiate ok: audit-wasm/audit_core.wasm'))
+        && logs.some((l) => l.text.includes('probe wasm instantiate ok: audit-wasm/audit_core.wasm.br'))
         && logs.some((l) => l.text.includes('probe canvas2d')),
     });
     const { logs, text, state, sandbox } = harness;
@@ -265,16 +271,19 @@ test('M1491 real default bundle launcher: prewarm ok, game subpackage loads, AIR
 
     // Legacy [audit-wx-build] probe lines continue after the AIR1 boot attempt.
     assert.match(text, /\[audit-wx-build\] air1 sections=2 bytes=168 pool=ok poolCount=1 name=audit-smoke/);
-    assert.ok(text.includes('probe wasm instantiate ok: audit-wasm/audit_layout_kernel.wasm'));
-    assert.ok(text.includes('probe wasm instantiate ok: audit-wasm/audit_font_shaper.wasm'));
+    assert.ok(text.includes('probe wasm instantiate ok: audit-wasm/audit_core.wasm'));
+    assert.ok(text.includes('probe wasm instantiate ok: audit-wasm/audit_core.wasm.br'));
     assert.ok(text.includes('probe loadFont family=null'), 'packaged probe font path is passed to wx.loadFont');
     assert.ok(text.includes('probe canvas2d unavailable'));
     assert.deepEqual(state.loadFontCalls, ['fonts/minimal.ttf']);
 
-    // Canonical subpackage wasm paths only (prewarm + AIR1 font shaper + probe).
-    assert.ok(state.wasmCalls.includes(WX_ENTRY_AUDIT_WASM_PATHS.layout));
-    assert.ok(state.wasmCalls.includes(WX_ENTRY_AUDIT_WASM_PATHS.font));
-    assert.equal(state.wasmCalls.every((p) => p === WX_ENTRY_AUDIT_WASM_PATHS.layout || p === WX_ENTRY_AUDIT_WASM_PATHS.font), true);
+    // Canonical single-core subpackage wasm paths only (prewarm + AIR1 boot + probe).
+    assert.ok(state.wasmCalls.includes(WX_ENTRY_AUDIT_CORE_WASM_PATHS.core));
+    assert.equal(
+      state.wasmCalls.every((p) => p === WX_ENTRY_AUDIT_CORE_WASM_PATHS.core || p === WX_ENTRY_AUDIT_CORE_WASM_PATHS.coreBr),
+      true,
+      `unexpected wasm calls: ${JSON.stringify(state.wasmCalls)}`,
+    );
 
     // Ordering: prewarm ok -> game subpackage loaded -> air boot failed; probes afterwards.
     const iPrewarm = text.indexOf('boot prewarm ok');
