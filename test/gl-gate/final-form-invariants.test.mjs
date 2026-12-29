@@ -292,6 +292,51 @@ test('M72: warmup-to-steady boundary is never a steady interval', () => {
   assert.equal(res.checks['steady-state-no-queries'].measured.intervalsChecked, 1);
 });
 
+test('M72 r2: JSON-string frames with a shadowed/conflicting phase tag are invalid', () => {
+  const warmupStr = JSON.stringify(invariantFrame('warmup'));
+  const steadyA = invariantFrame('steady');
+  const steadyB = invariantFrame('steady');
+  const teardownStr = JSON.stringify(invariantFrame('teardown', { resourceDeletes: 2, resourceLive: 0 }));
+
+  // Baseline: plain JSON-string frames whose tag and parsed phase agree PASS.
+  const good = evaluateFinalFormInvariants(
+    [warmupStr, JSON.stringify(steadyA), JSON.stringify(steadyB), teardownStr], VALID);
+  assert.equal(good.gateStatus, 'pass', JSON.stringify(good.reasonCodes));
+
+  // Regression (reviewer probe): an earlier conflicting "phase" tag shadows the parsed
+  // phase. JSON.parse collapses duplicates (last wins -> 'steady'), so the old first-match
+  // regex read 'warmup' and never fired invariant-frame-phase-mismatch. Must be invalid
+  // with the mismatch reason, REGARDLESS of downstream steady-count outcomes.
+  const shadowed = `{"phase":"warmup",${JSON.stringify(steadyA).slice(1)}`;
+  const resShadowed = evaluateFinalFormInvariants(
+    [warmupStr, shadowed, JSON.stringify(steadyB), teardownStr], VALID);
+  assert.equal(resShadowed.gateStatus, 'invalid', JSON.stringify(resShadowed.reasonCodes));
+  assert.ok(resShadowed.invalidReasons.includes('invariant-frame-phase-mismatch@1'),
+    JSON.stringify(resShadowed.invalidReasons));
+
+  // Reverse defect: first matching tag, later conflicting nested phase — must not pass silently.
+  const nestedConflict = JSON.stringify({ ...steadyA, meta: { phase: 'teardown' } });
+  const resNested = evaluateFinalFormInvariants(
+    [warmupStr, nestedConflict, JSON.stringify(steadyB), teardownStr], VALID);
+  assert.equal(resNested.gateStatus, 'invalid', JSON.stringify(resNested.reasonCodes));
+  assert.ok(resNested.invalidReasons.includes('invariant-frame-phase-mismatch@1'),
+    JSON.stringify(resNested.invalidReasons));
+
+  // Phase carried only inside a {gl} envelope (merged record resolves to 'steady') but not
+  // at the parsed top level: JSON-string frames must carry phase inline at the top level.
+  const envelopeOnly = JSON.stringify({ gl: { ...steadyA }, label: 'envelope' });
+  const resEnvelope = evaluateFinalFormInvariants(
+    [warmupStr, envelopeOnly, JSON.stringify(steadyB), teardownStr], VALID);
+  assert.equal(resEnvelope.gateStatus, 'invalid', JSON.stringify(resEnvelope.reasonCodes));
+  assert.ok(resEnvelope.invalidReasons.includes('invariant-frame-phase-mismatch@1'),
+    JSON.stringify(resEnvelope.invalidReasons));
+
+  // Object envelopes are unaffected: {gl} envelope with top-level phase stays a valid path.
+  const objectEnvelope = evaluateFinalFormInvariants(
+    [warmupStr, { gl: { ...steadyA }, phase: 'steady' }, JSON.stringify(steadyB), teardownStr], VALID);
+  assert.equal(objectEnvelope.gateStatus, 'pass', JSON.stringify(objectEnvelope.reasonCodes));
+});
+
 function makeMockEnv() {
   const log = [];
   let errorFlag = 0;
@@ -353,7 +398,8 @@ test('M72 wrapper: state queries counted by pname bucket; MAX_TEXTURE_SIZE exemp
   api.resetAllStateForTesting();
   gl.getParameter(0x8CA6); // FRAMEBUFFER_BINDING
   gl.getParameter(0x8CA9); // DRAW_FRAMEBUFFER_BINDING
-  gl.getParameter(0x8CA8); // READ_FRAMEBUFFER_BINDING
+  gl.getParameter(0x8CAA); // READ_FRAMEBUFFER_BINDING (binding pname, not bind target)
+  gl.getParameter(0x8CA8); // READ_FRAMEBUFFER bind-target enum: never a binding pname, must stay uncounted
   gl.getParameter(0x8B8D); // CURRENT_PROGRAM
   gl.getParameter(0x85B5); // VERTEX_ARRAY_BINDING
   gl.getParameter(0x0D33); // MAX_TEXTURE_SIZE: exempt

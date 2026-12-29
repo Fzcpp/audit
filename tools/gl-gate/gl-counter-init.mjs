@@ -163,7 +163,7 @@ export function buildAuditGlCounterInitScript(options = {}) {
   // Binding pnames whose getParameter read is a synchronous state query.
   var PN_FRAMEBUFFER_BINDING = 0x8CA6;
   var PN_DRAW_FRAMEBUFFER_BINDING = 0x8CA9;
-  var PN_READ_FRAMEBUFFER_BINDING = 0x8CA8;
+  var PN_READ_FRAMEBUFFER_BINDING = 0x8CAA;
   var PN_CURRENT_PROGRAM = 0x8B8D;
   var PN_VERTEX_ARRAY_BINDING = 0x85B5;
 

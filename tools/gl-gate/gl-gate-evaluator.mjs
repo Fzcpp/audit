@@ -809,6 +809,34 @@ function materializeInvariantFrame(raw) {
   return { record: snapshotFrameObject(norm.record), reasons: [] };
 }
 
+// Sound phase cross-check for JSON-string frames (M72 r2). normalizeFrameRecord merges
+// `{gl}` envelopes (inner spread first, outer fields override) and JSON.parse collapses
+// duplicate keys (last wins), so neither the merged record nor a single regex match can
+// detect a conflicting `"phase"` tag elsewhere in the raw text. Require ALL of:
+// 1. the parsed top-level object's OWN phase equals the merged phase (phase must be
+//    carried inline at the top level, not only inside an inner `gl` envelope), and
+// 2. every `"phase"` tag in the raw text equals the merged phase (no shadowed earlier
+//    tag, no conflicting nested tag, at least one tag present).
+function jsonStringPhaseMatches(rawText, mergedPhase) {
+  let parsed;
+  try {
+    parsed = JSON.parse(rawText);
+  } catch {
+    return false;
+  }
+  if (!isPlainObject(parsed)) return false;
+  if (!hasOwn(parsed, 'phase') || parsed.phase !== mergedPhase) return false;
+  let seen = 0;
+  const re = /"phase"\s*:\s*"([^"]*)"/g;
+  let m = re.exec(rawText);
+  while (m !== null) {
+    seen += 1;
+    if (m[1] !== mergedPhase) return false;
+    m = re.exec(rawText);
+  }
+  return seen > 0;
+}
+
 function validateFinalFormSelfCheck(selfCheck, invalidReasons) {
   if (!isPlainObject(selfCheck)) {
     invalidReasons.push('wrapper-self-check-missing');
@@ -921,10 +949,9 @@ export function evaluateFinalFormInvariants(frames, options = {}) {
           continue;
         }
         if (typeof frames[i] === 'string') {
-          let tagOk = true;
+          let tagOk = false;
           try {
-            const tag = frames[i].match(/"phase"\s*:\s*"(warmup|steady|teardown)"/);
-            tagOk = tag !== null && tag[1] === rec.phase;
+            tagOk = jsonStringPhaseMatches(frames[i], rec.phase);
           } catch {
             tagOk = false;
           }
