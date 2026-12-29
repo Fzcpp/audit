@@ -8,9 +8,10 @@
 //!   air_style_input_ptr() -> u32 (current pointer of the shared input scratch;
 //!       re-read `memory.buffer` after any call that may grow memory)
 //!   air_style_register_rules(handle, ptr, len) -> u32 (0 ok, 1..9 APR1 error,
-//!       10 bad handle, 11 out-of-bounds: ptr+len is bounds-checked against the
-//!       wasm linear memory length; bad handle is reported before the bounds
-//!       check)
+//!       10 bad handle, 11 out-of-bounds: for len > 0, ptr+len is
+//!       bounds-checked against the wasm linear memory length; bad handle is
+//!       reported before the bounds check; len == 0 is treated as an empty
+//!       input and skips the bounds check without dereferencing ptr)
 //!   air_style_set_tree(handle, ptr, len) -> u32 (0 ok, 100..106 AST1 error,
 //!       10 bad handle, 11 out-of-bounds as above)
 //!   air_style_resolve(handle) -> u32 (0 ok, 10 bad handle, 20 rules not set,

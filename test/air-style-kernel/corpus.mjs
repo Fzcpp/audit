@@ -17,6 +17,20 @@ import { doc, el, textNode } from '../air-style/helpers.mjs';
 
 export const VIEWPORT = Object.freeze({ width: 1000, height: 800 });
 
+/**
+ * Elements whose matched declarations hit out-of-slice `env()`; the JS
+ * resolver resolves these values, so the kernel must fail closed with
+ * `NODE_ERR_UNSUPPORTED` (2) + zeroed rows. The parity test checks the Rust
+ * error/zeroed record for these nodes and excludes them from JS
+ * record/side-table comparison.
+ */
+export const CORPUS_FAIL_CLOSED = Object.freeze([
+  'env-calc',
+  'env-fallback',
+  'env-filter',
+  'env-var',
+]);
+
 export const CORPUS_RULES = [
   {
     selector: '.card',
@@ -76,7 +90,13 @@ export const CORPUS_RULES = [
   { selector: '.row:where(.active)', declarations: { 'border-top-width': '6px' } },
   { selector: '.anchor:has(.child:hover)', declarations: { color: '#ff0000' } },
   { selector: '.hover-host:hover .hover-guest', declarations: { color: '#0a0b0c' } },
-  { selector: '.env-safe', declarations: { 'padding-left': 'env(safe-area-inset-left)' } },
+  { selector: '.env-calc', declarations: { 'padding-left': 'calc(10px + env(safe-area-inset-left))' } },
+  { selector: '.env-fallback', declarations: { 'padding-left': 'env(unknown-var, 12px)' } },
+  { selector: '.env-filter', declarations: { filter: 'blur(env(safe-area-inset-left))' } },
+  {
+    selector: '.env-var',
+    declarations: { '--env-pad': 'env(unknown-var, 12px)', 'padding-left': 'var(--env-pad)' },
+  },
   { selector: '.bad-unit', declarations: { width: '2rch' } },
   { selector: '.table-bad', declarations: { 'caption-side': 'top-outside' } },
   { selector: '.objfit-bad', declarations: { 'object-fit': 'bogus' } },
@@ -318,7 +338,10 @@ export function buildCorpus() {
     el('div', { className: 'other card' }),
     anchor,
     hoverHost,
-    el('div', { className: 'env-safe' }),
+    el('div', { className: 'env-calc' }),
+    el('div', { className: 'env-fallback' }),
+    el('div', { className: 'env-filter' }),
+    el('div', { className: 'env-var' }),
     el('div', { className: 'bad-unit' }),
     el('div', { className: 'table-bad' }),
     el('div', { className: 'objfit-bad' }),

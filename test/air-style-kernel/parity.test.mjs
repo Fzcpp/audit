@@ -18,6 +18,7 @@ import {
   decodePrecompiledRules,
 } from '../../tools/air-compiler/precompiled-rules.mjs';
 import {
+  STYLE_V2_SIDE_REF,
   STYLE_V2_UNIT,
   STYLE_V2_WORD,
 } from '../../src/air-contracts/style-record-v2.mjs';
@@ -29,7 +30,7 @@ import {
   decodeStyleRecordV2Fields,
   emitStyleRecordV2ForNode,
 } from '../../src/air-style/style-record-v2-emit.mjs';
-import { CORPUS_RULES, buildCorpus, VIEWPORT } from './corpus.mjs';
+import { CORPUS_FAIL_CLOSED, CORPUS_RULES, buildCorpus, VIEWPORT } from './corpus.mjs';
 import { encodeTree, elementNodeIndices } from './tree-encode.mjs';
 import { runKernel } from './wasm.mjs';
 
@@ -52,7 +53,7 @@ function rulesToApr1(rules) {
   return encodePrecompiledRules({ version: 1, rules: tableRules });
 }
 
-function expectedFromJs(rulesBytes) {
+function expectedFromJs(rulesBytes, failClosed = new Set()) {
   const decoded = decodePrecompiledRules(rulesBytes);
   const resolver = new StyleResolver();
   resolver.setRules(decoded.rules);
@@ -62,7 +63,21 @@ function expectedFromJs(rulesBytes) {
   const context = createStyleRecordV2EmitContext({ viewport: VIEWPORT });
   const indexed = elementNodeIndices(root);
   const records = new Map();
+  const failClosedJs = new Map();
   for (const { node } of indexed) {
+    if (failClosed.has(String(node.className || ''))) {
+      // JS resolves env() values; emit into a throwaway context so the main
+      // side-table dump stays free of rows the kernel never interns.
+      const scratch = createStyleRecordV2EmitContext({ viewport: VIEWPORT });
+      const words = emitStyleRecordV2ForNode(resolver, node, {
+        viewport: VIEWPORT,
+        pseudoStates,
+        context: scratch,
+      });
+      assert.ok(words instanceof Uint32Array, 'JS emitter must return a 128-word record');
+      failClosedJs.set(node, words);
+      continue;
+    }
     const words = emitStyleRecordV2ForNode(resolver, node, {
       viewport: VIEWPORT,
       pseudoStates,
@@ -71,13 +86,22 @@ function expectedFromJs(rulesBytes) {
     assert.ok(words instanceof Uint32Array, 'JS emitter must return a 128-word record');
     records.set(node, words);
   }
-  return { root, indexed, records, tables: context.tables };
+  return { root, indexed, records, failClosedJs, tables: context.tables };
 }
 
-function assertRecordsParity(run, expected) {
+function isFailClosedNode(node, failClosed) {
+  return failClosed.has(String(node.className || ''));
+}
+
+function assertRecordsParity(run, expected, failClosed = new Set()) {
   const { indexed, records } = expected;
   assert.ok(run.nodeCount >= indexed.length, 'node count covers all elements');
   for (const { node, index } of indexed) {
+    if (isFailClosedNode(node, failClosed)) {
+      assert.equal(run.errors[index], 2, `fail-closed row error ${run.errors[index]} for ${describeNode(node)}`);
+      assert.ok(run.records[index].every((w) => w === 0), `zeroed record for fail-closed ${describeNode(node)}`);
+      continue;
+    }
     if (run.errors[index] !== 0) {
       const label = describeNode(node);
       assert.fail(`rust row error ${run.errors[index]} for ${label}`);
@@ -171,21 +195,32 @@ test('M15 corpus parity: 128-word StyleRecord v2 rows + typed side tables (JS re
   const rulesBytes = rulesToApr1(CORPUS_RULES);
   const { root } = buildCorpus();
   const treeBytes = encodeTree(root, { viewport: VIEWPORT });
-  const expected = expectedFromJs(rulesBytes);
+  const failClosed = new Set(CORPUS_FAIL_CLOSED);
+  const expected = expectedFromJs(rulesBytes, failClosed);
   const run = await runKernel(rulesBytes, treeBytes);
   assert.equal(run.status, 0);
   assert.equal(run.treeStatus, 0);
-  assert.equal(run.recomputedCount, expected.indexed.length);
+  const failClosedCount = expected.indexed.filter(({ node }) => isFailClosedNode(node, failClosed)).length;
+  assert.equal(failClosedCount, CORPUS_FAIL_CLOSED.length, 'corpus must contain every fail-closed env node');
+  assert.equal(run.recomputedCount, expected.indexed.length - failClosedCount);
   assert.equal(run.nodeCount, run.records.length);
   assert.equal(run.nodeCount, run.errors.length);
-  assert.ok(run.errors.every((e) => e === 0), `rust row errors: ${run.errors.join(',')}`);
-  assertRecordsParity(run, expected);
+  for (const { node, index } of expected.indexed) {
+    if (isFailClosedNode(node, failClosed)) {
+      assert.equal(run.errors[index], 2, `fail-closed env node ${describeNode(node)} must report error 2`);
+      assert.ok(run.records[index].every((w) => w === 0), `fail-closed env node ${describeNode(node)} record must be zeroed`);
+    } else {
+      assert.equal(run.errors[index], 0, `unexpected row error ${run.errors[index]} for ${describeNode(node)}`);
+    }
+  }
+  assertRecordsParity(run, expected, failClosed);
 
   // Raw side-table dump equality (row ids, row fields, row order, interned ids).
   assert.deepEqual(run.sideTables, expected.tables);
 
   // Decoded StyleRecord v2 field views agree per node.
   for (const { node, index } of expected.indexed) {
+    if (isFailClosedNode(node, failClosed)) continue;
     const jsView = decodeStyleRecordV2Fields(expected.records.get(node), expected.tables);
     const rustView = decodeStyleRecordV2Fields(run.records[index], run.sideTables);
     assert.deepEqual(rustView, jsView, `decoded view mismatch for ${describeNode(node)}`);
@@ -244,24 +279,41 @@ test('M15 corpus parity: 128-word StyleRecord v2 rows + typed side tables (JS re
   // #0a0b0c -> r = 10/255
   const f32bits = (v) => new Uint32Array(new Float32Array([v]).buffer)[0];
   assert.equal(run.records[guestIdx][93], f32bits(10 / 255), '.hover-host:hover .hover-guest color R = 10/255');
+
+  // env() fail-closed nodes (round-2 P2-1): JS resolves the values (not a
+  // silent default), the kernel reports error 2 + zeroed rows.
+  const envCalc = expected.indexed.find(({ node }) => String(node.className || '') === 'env-calc');
+  assert.ok(envCalc, 'corpus must contain <div.env-calc>');
+  const jsEnvCalc = expected.failClosedJs.get(envCalc.node);
+  assert.equal(jsEnvCalc[STYLE_V2_WORD.PADDING_LEFT_UNIT], STYLE_V2_UNIT.px, 'JS resolves calc(10px + env(...)) to px');
+  assert.equal(jsEnvCalc[STYLE_V2_WORD.PADDING_LEFT_VALUE], 0x41200000, 'JS resolves the safe-area term to 0 -> 10px');
+  assert.equal(run.errors[envCalc.index], 2);
+  assert.ok(run.records[envCalc.index].every((w) => w === 0), 'kernel fail-closed record must be zeroed');
+  const envFilter = expected.indexed.find(({ node }) => String(node.className || '') === 'env-filter');
+  assert.ok(envFilter, 'corpus must contain <div.env-filter>');
+  const jsEnvFilter = expected.failClosedJs.get(envFilter.node);
+  assert.notEqual(jsEnvFilter[STYLE_V2_SIDE_REF.filterChainId], 0, 'JS emits a filter row for blur(env(...))');
+  assert.equal(run.errors[envFilter.index], 2);
+  assert.ok(run.records[envFilter.index].every((w) => w === 0), 'kernel fail-closed record must be zeroed');
 });
 
 test('M15 parity assertion has teeth: a single mutated word or rule change is detected', async () => {
   const rulesBytes = rulesToApr1(CORPUS_RULES);
   const { root } = buildCorpus();
   const treeBytes = encodeTree(root, { viewport: VIEWPORT });
-  const expected = expectedFromJs(rulesBytes);
+  const failClosed = new Set(CORPUS_FAIL_CLOSED);
+  const expected = expectedFromJs(rulesBytes, failClosed);
   const run = await runKernel(rulesBytes, treeBytes);
-  assertRecordsParity(run, expected);
+  assertRecordsParity(run, expected, failClosed);
 
   // 1. mutate one expected word -> parity helper must throw
-  const first = expected.indexed[0];
+  const first = expected.indexed.find(({ node }) => !isFailClosedNode(node, failClosed));
   const original = expected.records.get(first.node);
   const mutated = original.slice();
   mutated[STYLE_V2_WORD.WIDTH_VALUE] ^= 1;
   const mutatedExpected = { ...expected, records: new Map(expected.records) };
   mutatedExpected.records.set(first.node, mutated);
-  assert.throws(() => assertRecordsParity(run, mutatedExpected), /record mismatch/);
+  assert.throws(() => assertRecordsParity(run, mutatedExpected, failClosed), /record mismatch/);
 
   // 2. mutate one rule declaration on the JS side -> kernel output differs
   const mutatedRules = CORPUS_RULES.map((rule) =>

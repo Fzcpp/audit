@@ -4,11 +4,13 @@
 //!
 //! Out of the PoC slice (typed `NODE_ERR_UNSUPPORTED` row error when a node
 //! needs them): grid tracks/lines, animation/transition, pseudo-elements,
-//! rotate/skew transforms, radial/conic gradients, env() in unit-slot lengths,
+//! rotate/skew transforms, radial/conic gradients, env() in any non-custom
+//! declaration value (including calc(), unknown-name fallbacks, shorthands,
+//! side-table properties and var()-resolved custom properties),
 //! hsl/hwb/lab/color()/color-mix colors (color-bearing declarations), 3/4-value
 //! object-position and background-position edge offsets. Other invalid values
-//! (unknown units, caption-side keywords outside top/bottom/left/right, env()
-//! in float-px slots) follow JS drop/default handling and stay error 0.
+//! (unknown units, caption-side keywords outside top/bottom/left/right) follow
+//! JS drop/default handling and stay error 0.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -1536,7 +1538,14 @@ fn resolve_node(
             continue;
         }
         let prop = d.prop.as_str();
-        if value_can_carry_color(prop) && values::has_unsupported_color_function(&value) {
+        if values::has_env_function(&value) {
+            // env()/safe-area resolution is out of the PoC slice while the JS
+            // resolver implements it (known safe-area names, unknown-name
+            // fallbacks, calc(), filter/shadow/transform/clip-path values).
+            // Fail closed for every non-custom property instead of silently
+            // dropping the declaration.
+            unsupported_value = true;
+        } else if value_can_carry_color(prop) && values::has_unsupported_color_function(&value) {
             unsupported_value = true;
         } else if prop.starts_with("background")
             && values::has_unsupported_gradient_function(&value)
@@ -2675,5 +2684,57 @@ mod tests {
         }
         assert_eq!(out.errors[10], NODE_ERR_NONE);
         assert_eq!(out.resolved_nodes, 1);
+    }
+
+    #[test]
+    fn env_functions_fail_closed_for_non_custom_declarations() {
+        let rules = table(&[
+            class_rule("envcalc", &[("padding-left", "calc(10px + env(safe-area-inset-left))")], 0.0),
+            class_rule("envfallback", &[("padding-left", "env(unknown-var, 12px)")], 1.0),
+            class_rule("envpad", &[("padding", "env(unknown-var, 12px)")], 2.0),
+            class_rule("envfilter", &[("filter", "blur(env(safe-area-inset-left))")], 3.0),
+            class_rule("envbackdrop", &[("backdrop-filter", "blur(env(unknown-var, 4px))")], 4.0),
+            class_rule("envshadow", &[("box-shadow", "1px 1px calc(5px + env(safe-area-inset-left))")], 5.0),
+            class_rule("envtransform", &[("transform", "translateX(calc(5px + env(safe-area-inset-left)))")], 6.0),
+            class_rule("envclip", &[("clip-path", "inset(calc(5px + env(safe-area-inset-left)))")], 7.0),
+            class_rule("envobj", &[("object-position", "calc(10px + env(safe-area-inset-left)) 25%")], 8.0),
+            class_rule("envfont", &[("font-size", "calc(5px + env(safe-area-inset-left))")], 9.0),
+            class_rule("envvar", &[("--x", "env(unknown-var, 12px)"), ("padding-left", "var(--x)")], 10.0),
+            class_rule("unused", &[("--x", "env(unknown-var, 12px)"), ("color", "#00ff00")], 11.0),
+            class_rule("ok", &[("color", "#ff0000")], 12.0),
+        ]);
+        let tree_bytes = encode_tree_for_test(
+            1000.0,
+            800.0,
+            16.0,
+            &[
+                (-1, KIND_DOCUMENT, 0, 0, "#DOCUMENT", "", "", vec![], vec![]),
+                (0, KIND_ELEMENT, 0, 0, "DIV", "", "envcalc", vec![], vec![]),
+                (0, KIND_ELEMENT, 0, 0, "DIV", "", "envfallback", vec![], vec![]),
+                (0, KIND_ELEMENT, 0, 0, "DIV", "", "envpad", vec![], vec![]),
+                (0, KIND_ELEMENT, 0, 0, "DIV", "", "envfilter", vec![], vec![]),
+                (0, KIND_ELEMENT, 0, 0, "DIV", "", "envbackdrop", vec![], vec![]),
+                (0, KIND_ELEMENT, 0, 0, "DIV", "", "envshadow", vec![], vec![]),
+                (0, KIND_ELEMENT, 0, 0, "DIV", "", "envtransform", vec![], vec![]),
+                (0, KIND_ELEMENT, 0, 0, "DIV", "", "envclip", vec![], vec![]),
+                (0, KIND_ELEMENT, 0, 0, "DIV", "", "envobj", vec![], vec![]),
+                (0, KIND_ELEMENT, 0, 0, "DIV", "", "envfont", vec![], vec![]),
+                (0, KIND_ELEMENT, 0, 0, "DIV", "", "envvar", vec![], vec![]),
+                (0, KIND_ELEMENT, 0, 0, "DIV", "", "unused", vec![], vec![]),
+                (0, KIND_ELEMENT, 0, 0, "DIV", "", "ok", vec![], vec![]),
+            ],
+        );
+        let tree = decode_tree(&tree_bytes).unwrap();
+        let out = resolve_all(&rules, &tree);
+        assert_eq!(out.errors[0], NODE_ERR_NONE);
+        for idx in 1..=11 {
+            assert_eq!(out.errors[idx], NODE_ERR_UNSUPPORTED, "node {idx} must fail closed");
+            assert!(out.records[idx].iter().all(|&w| w == 0), "node {idx} record must be zeroed");
+        }
+        // An unreferenced custom property holding env() is not a declaration
+        // value itself; it stays error 0 like the JS resolver.
+        assert_eq!(out.errors[12], NODE_ERR_NONE);
+        assert_eq!(out.errors[13], NODE_ERR_NONE);
+        assert_eq!(out.resolved_nodes, 2);
     }
 }

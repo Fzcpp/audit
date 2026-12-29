@@ -2637,6 +2637,16 @@ pub fn has_unsupported_gradient_function(text: &str) -> bool {
     contains_function_ident(text, NAMES)
 }
 
+/// True when `text` contains an `env()` function token (case-insensitive,
+/// identifier boundary aware, quoted strings skipped). `env()`/safe-area
+/// resolution is out of the PoC slice while the JS resolver implements it, so
+/// the kernel routes any non-custom declaration value containing `env()` to
+/// `NODE_ERR_UNSUPPORTED` instead of silently dropping the declaration.
+pub fn has_env_function(text: &str) -> bool {
+    const NAMES: &[&str] = &["env"];
+    contains_function_ident(text, NAMES)
+}
+
 /// True when `text` is a 3/4-value CSS `<position>` (`object-position`), e.g.
 /// `left 10px top` or `left 10px top 20px`. The JS resolver rejects >2-token
 /// object-position (falling back to 50% 50%) but still emits a box-extras row
@@ -4154,6 +4164,14 @@ mod tests {
         assert!(!is_unsupported_object_position("25% 75%"));
         assert!(!is_unsupported_object_position("left 10px"));
         assert!(!is_unsupported_object_position("bogus bogus bogus"));
+        assert!(has_env_function("env(safe-area-inset-left)"));
+        assert!(has_env_function("calc(10px + ENV(safe-area-inset-left))"));
+        assert!(has_env_function("blur(env(unknown-var, 12px))"));
+        assert!(has_env_function("translateX(calc(5px + env(safe-area-inset-left)))"));
+        assert!(!has_env_function("url(\"env(icon).png\")"));
+        assert!(!has_env_function("environment"));
+        assert!(!has_env_function("myenv(x)"));
+        assert!(!has_env_function("10px"));
     }
 
 }

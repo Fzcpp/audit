@@ -46,16 +46,28 @@ Per-node error codes returned by `air_style_errors_ptr` (also `NodeError`):
   - `radial-gradient()` / `conic-gradient()` families (including vendor-prefixed
     and `repeating-` forms) in `background*` declarations;
   - color functions outside the supported subset — `hsl()/hsla()/hwb()/lab()/
-    lch()/oklab()/oklch()/color()/color-mix()` — anywhere in a color-bearing
+    lch()/oklab()/oklch()/color()/color-mix()` — in any matched color-bearing
     declaration (`color`, `*-color`, `border*`/`background*`/`outline*`
     shorthands, `box-shadow`, `text-shadow`, `filter`, `backdrop-filter`,
-    `text-stroke*`, gradient stop colors);
+    `text-stroke*`, gradient stop colors). Matched declarations that a
+    higher-priority declaration later overrides still count
+    (fail-closed over-approximation);
+  - `env()` in any non-custom declaration value — inside `calc()`, unknown-name
+    `env(name, fallback)` forms, shorthands, unit-slot properties
+    (`left/top/right/bottom/width/height/min-*/max-*`), side-table properties
+    (`filter`, `backdrop-filter`, `box-shadow`, `text-shadow`, `transform`,
+    `clip-path`, `object-position`, `background*`, `border*`, spacing/flex),
+    and values produced by `var()` substitution from custom properties. An
+    unreferenced custom property holding `env()` stays error `0`, matching the
+    JS resolver;
   - 3/4-value `object-position` (`left 10px top`, `left 10px top 20px`);
   - `background-position` 3/4-value edge+offset forms (detected during emit);
-  - `env()` in unit-slot properties (`left/top/right/bottom/width/height/
-    min-width/max-width/min-height/max-height`, including inside `calc()`);
   - `animation`/`transition` declarations (+ longhands);
-  - grid templates/lines with non-`none` values;
+  - grid track templates/auto tracks with non-`none` values
+    (`grid-template-columns`, `grid-template-rows`, `grid-auto-rows`,
+    `grid-auto-columns`); other `grid-*` longhands (`grid-column`, `grid-row`,
+    `grid-area`, `grid-template-areas`, `grid-auto-flow`) follow the JS
+    resolver with error `0`;
   - pseudo-element selectors (never matched as element selectors).
 
 Rows with an error keep the previous zeroed record (no partial/silent data).
@@ -72,7 +84,6 @@ corpus):
 - `caption-side` keywords outside `top/bottom/left/right` (e.g. `top-outside`);
 - unknown CSS length units (e.g. `width: 2rch`); both sides support only
   `px/em/rem/ch/%/vw/vh`, unitless zero and `calc()`;
-- `env()` in non-unit-slot length properties (e.g. `padding-left: env(...)`);
 - other invalid length/color values dropped by the JS side-table filters.
 
 ## ABI (wasm32-unknown-unknown, 0 imports, ~400 KB)
@@ -88,8 +99,10 @@ Exports (`air_style_*` namespace):
 - `air_style_register_rules(handle, ptr, len) -> status` (0 OK, 1..9 APR1
   error codes matching JS `decodePrecompiledRules` acceptance; 6/7 map to
   `TypeError`, the rest to `RangeError`; 10 bad handle, 11 out-of-bounds;
-  `ptr+len` is checked against the wasm linear memory length and a bad handle
-  is reported before the bounds check; atomic: on error previous rules stay)
+  for `len > 0`, `ptr+len` is checked against the wasm linear memory length and
+  a bad handle is reported before the bounds check; a zero-length input is
+  accepted at any pointer, never dereferenced, and decoded as an empty
+  (truncated) APR1 blob; atomic: on error previous rules stay)
 - `air_style_set_tree(handle, ptr, len) -> status` (0 OK, `100 + tree_err`,
   10 bad handle, 11 out-of-bounds as above)
 - `air_style_resolve(handle) -> status` (0 OK; 20 rules missing, 21 tree
@@ -139,21 +152,25 @@ node --test test/air-style-kernel/parity.test.mjs \
 
 ## Verification status
 
-- `cargo test --offline --locked`: 25 passed / 0 failed (APR1 decode, values,
+- `cargo test --offline --locked`: 26 passed / 0 failed (APR1 decode, values,
   selector incl. per-node `:has`/complex state pseudos, cascade incl.
-  fail-closed unsupported value families, emit, side-table
-  interning/serialization/snapshot rollback).
-- `node --test test/air-style-kernel/*.test.mjs`: 12 passed / 0 failed:
+  fail-closed unsupported value families and `env()` in non-custom
+  declarations, emit, side-table interning/serialization/snapshot rollback).
+- `node --test test/air-style-kernel/*.test.mjs`: 13 passed / 0 failed:
   - APR1 decode parity: valid corpus table + truncation/header corruptions +
     every single-byte mutation (accept/reject parity with JS; error kind
     parity on structural corruptions);
   - corpus parity: 128-word StyleRecord v2 rows for every element node +
     decoded v2 views + raw side tables (10 implemented tables, all
     non-empty) deep-equal to JS `StyleResolver` + `style-record-v2-emit.mjs`
-    (corpus includes `.anchor:has(.child:hover)`,
-    `.hover-host:hover .hover-guest`, and parity-safe invalid values
-    `.env-safe` / `.bad-unit` / `.table-bad` / `.objfit-bad` / `.objpos-bad` /
-    `.clip-bad`);
+    on the supported corpus nodes (corpus includes
+    `.anchor:has(.child:hover)`, `.hover-host:hover .hover-guest`, and
+    parity-safe invalid values `.bad-unit` / `.table-bad` / `.objfit-bad` /
+    `.objpos-bad` / `.clip-bad`); the four fail-closed `env()` corpus nodes
+    (`.env-calc`, `.env-fallback`, `.env-filter`, `.env-var`) assert Rust row
+    error `2` + zeroed record while JS resolves the values (spot checks:
+    JS `padding-left: calc(10px + env(safe-area-inset-left))` = 10px, JS
+    `filter: blur(env(...))` emits a filter row);
   - mutation teeth: one flipped word in the expected record and one rule
     declaration change are detected;
   - determinism: repeated runs/fresh sessions produce identical bytes;
@@ -164,12 +181,17 @@ node --test test/air-style-kernel/parity.test.mjs \
     while supported siblings still resolve; out-of-slice value families
     (hsl/hwb/lab/color-mix/color(), radial/conic gradients, 3/4-value
     object-position, hsl in gradient stops/shadows/border shorthands) report
-    error 2; parity-safe invalid values stay error 0; mid-emit error rolls
-    back interned side rows (no SST1 orphans); ABI out-of-bounds ptr/len
-    returns status 11 (no wasm trap) and `air_style_input_ptr` matches
-    `air_style_input_ensure`; invalid APR1/tree rejected atomically.
-- wasm artifact: `dist/audit_style_kernel.wasm` (400,350 B, sha256
-  `8415fcdc29a2451fe9d2ae4b96a15e5f0ff516807ee4df80d54e9f9548a58ba3`),
+    error 2; `env()` in non-custom declarations (pad/margin/gap/border/
+    radius/letter-spacing/flex/font/line-height/filter/backdrop-filter/
+    shadow/transform/clip-path/object-position/unit slots, including
+    `calc()` and `var()`-resolved values) reports error 2 + zeroed rows;
+    an unreferenced custom property holding `env()` and parity-safe invalid
+    values stay error 0; mid-emit error rolls back interned side rows (no
+    SST1 orphans); ABI out-of-bounds ptr/len returns status 11 (no wasm trap)
+    and `air_style_input_ptr` matches `air_style_input_ensure`; invalid
+    APR1/tree rejected atomically.
+- wasm artifact: `dist/audit_style_kernel.wasm` (400,394 B, sha256
+  `a7fc611c6d0e1997e45b04993baa8249d102badf862610e4bf902189a00a4370`),
   0 imports, 18 exports (`memory`, 15 `air_style_*`, `__data_end`,
   `__heap_base`); an offline rebuild in a clean temp `CARGO_TARGET_DIR` is
   byte-identical.

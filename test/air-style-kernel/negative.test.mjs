@@ -136,14 +136,61 @@ test('M15 P2-2: out-of-slice value families fail closed (error 2, zeroed rows)',
   }
 });
 
+test('M15 r2 P2-1: env() in non-custom declarations fails closed (error 2, zeroed rows)', async () => {
+  const cases = [
+    ['env-calc-pad', { 'padding-left': 'calc(10px + env(safe-area-inset-left))' }],
+    ['env-fallback', { 'padding-left': 'env(unknown-var, 12px)' }],
+    ['env-shorthand', { padding: 'env(unknown-var, 12px)' }],
+    ['env-radius', { 'border-radius': 'calc(4px + env(safe-area-inset-left))' }],
+    ['env-borderw', { 'border-width': 'env(unknown-var, 2px)' }],
+    ['env-letter', { 'letter-spacing': 'env(unknown-var, 2px)' }],
+    ['env-margin', { 'margin-top': 'calc(10px + env(safe-area-inset-left))' }],
+    ['env-gap', { gap: 'calc(5px + env(safe-area-inset-left))' }],
+    ['env-flex', { 'flex-basis': 'calc(5px + env(safe-area-inset-left))' }],
+    ['env-font', { 'font-size': 'calc(5px + env(safe-area-inset-left))' }],
+    ['env-lineheight', { 'line-height': 'calc(5px + env(safe-area-inset-left))' }],
+    ['env-filter', { filter: 'blur(env(safe-area-inset-left))' }],
+    ['env-filter-calc', { filter: 'blur(calc(5px + env(safe-area-inset-left)))' }],
+    ['env-backdrop', { 'backdrop-filter': 'blur(env(unknown-var, 4px))' }],
+    ['env-shadow', { 'box-shadow': '1px 1px calc(5px + env(safe-area-inset-left))' }],
+    ['env-textshadow', { 'text-shadow': '1px 1px calc(5px + env(safe-area-inset-left))' }],
+    ['env-transform', { transform: 'translateX(calc(5px + env(safe-area-inset-left)))' }],
+    ['env-clip', { 'clip-path': 'inset(calc(5px + env(safe-area-inset-left)))' }],
+    ['env-objpos', { 'object-position': 'calc(10px + env(safe-area-inset-left)) 25%' }],
+    ['env-width', { width: 'env(safe-area-inset-top)' }],
+    ['env-var-pad', { '--x': 'env(unknown-var, 12px)', 'padding-left': 'var(--x)' }],
+    ['env-var-filter', { '--x': 'blur(env(safe-area-inset-left))', filter: 'var(--x)' }],
+  ];
+  const rules = cases.map(([cls, declarations], i) => ({
+    selector: '.' + cls,
+    declarations,
+    index: i,
+  }));
+  const root = doc(cases.map(([cls]) => el('div', { className: cls })));
+  const run = await runKernel(
+    rulesToApr1(rules.map(({ selector, declarations, index }) => ({ selector, declarations, index }))),
+    encodeTree(root, { viewport: VIEWPORT }),
+  );
+  assert.equal(run.status, 0);
+  const byClass = new Map();
+  for (const { node, index } of elementNodeIndices(root)) {
+    byClass.set(node.className, index);
+  }
+  for (const [cls] of cases) {
+    const idx = byClass.get(cls);
+    assert.equal(run.errors[idx], 2, `${cls} must report NODE_ERR_UNSUPPORTED`);
+    assert.ok(run.records[idx].every((w) => w === 0), `${cls} record must be zeroed`);
+  }
+});
+
 test('M15 P2-2: parity-safe invalid values keep error 0 (JS drop/default semantics)', async () => {
   const rules = [
-    { selector: '.env-pad', declarations: { 'padding-left': 'env(safe-area-inset-left)' } },
+    { selector: '.unused-env-var', declarations: { '--x': 'env(unknown-var, 12px)', color: '#ff0000' } },
     { selector: '.bad-unit', declarations: { width: '2rch' } },
     { selector: '.table-bad', declarations: { 'caption-side': 'top-outside' } },
   ];
   const root = doc([
-    el('div', { className: 'env-pad' }),
+    el('div', { className: 'unused-env-var' }),
     el('div', { className: 'bad-unit' }),
     el('div', { className: 'table-bad' }),
   ]);
@@ -153,7 +200,7 @@ test('M15 P2-2: parity-safe invalid values keep error 0 (JS drop/default semanti
   for (const { node, index } of elementNodeIndices(root)) {
     byClass.set(node.className, index);
   }
-  for (const cls of ['env-pad', 'bad-unit', 'table-bad']) {
+  for (const cls of ['unused-env-var', 'bad-unit', 'table-bad']) {
     assert.equal(run.errors[byClass.get(cls)], 0, `${cls} stays parity-safe (error 0)`);
   }
 });
