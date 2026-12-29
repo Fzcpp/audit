@@ -116,6 +116,8 @@ function compareSpecificity(a, b) {
 }
 
 function maxSpecificityOf(items) {
+  // M78: return a fresh array (never alias an input specificity, so callers
+  // may mutate the result without corrupting the source complex node).
   let best = [0, 0, 0];
   for (const item of items) {
     const spec = item && Array.isArray(item.specificity) ? item.specificity : null;
@@ -305,6 +307,10 @@ function bakeCssTextsInternal(cssTexts) {
     for (const rule of parsed.rules) {
       const selectorAst = compileRuleSelectorAst(rule.selector, rule.order, diagnostics);
       if (!selectorAst) continue;
+      // M78: selectorAst.specificity is already a fresh copy produced by
+      // maxSpecificityOf inside compileRuleSelectorAst; copy once more so the
+      // rule-level slot never aliases the AST-level slot (deepEqual parity;
+      // mutation isolation between the two slots).
       rules.push({
         selector: selectorAst,
         selectorKey: rule.selector,

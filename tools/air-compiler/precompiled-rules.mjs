@@ -199,31 +199,47 @@ class Writer {
     this.view = new DataView(next.buffer);
   }
 
+  // M78 hot writers: tag/specificity/count triples go through these unchecked
+  // primitives. Callers have already validated the value (requireSpecificity /
+  // isUint32 / finite checks at the node boundary), so the per-call validation
+  // in u8/u32/f64 is skipped at these sites only. Capacity is still ensured.
+  u8Raw(value) {
+    this._ensure(1);
+    this.bytes[this.length] = value;
+    this.length += 1;
+  }
+
+  u32Raw(value) {
+    this._ensure(4);
+    this.view.setUint32(this.length, value, true);
+    this.length += 4;
+  }
+
+  f64Raw(value) {
+    this._ensure(8);
+    this.view.setFloat64(this.length, value, true);
+    this.length += 8;
+  }
+
   u8(value) {
     if (!isUint32(value) || value > 0xff) {
       throw new TypeError(`precompiled rules: u8 out of range (${String(value)})`);
     }
-    this._ensure(1);
-    this.bytes[this.length] = value;
-    this.length += 1;
+    this.u8Raw(value);
   }
 
   u32(value) {
     if (!isUint32(value)) {
       throw new TypeError(`precompiled rules: u32 out of range (${String(value)})`);
     }
-    this._ensure(4);
-    this.view.setUint32(this.length, value, true);
-    this.length += 4;
+    this.u32Raw(value);
   }
 
   f64(value) {
     if (typeof value !== 'number' || !Number.isFinite(value)) {
       throw new TypeError(`precompiled rules: f64 requires a finite number (${String(value)})`);
     }
-    this._ensure(8);
-    this.view.setFloat64(this.length, value, true);
-    this.length += 8;
+    this.f64Raw(value);
   }
 
   string(value) {
@@ -236,8 +252,9 @@ class Writer {
     this._ensure(4 + value.length * 2);
     this.view.setUint32(this.length, value.length, true);
     this.length += 4;
-    // M57: DataView uint16 writes beat the per-unit byte-split + mask loop on
-    // V8. Identical little-endian UTF-16 code units, lone surrogates included.
+    // M57/M78: DataView uint16 writes beat the per-unit byte-split + mask
+    // loop on V8. Identical little-endian UTF-16 code units, lone
+    // surrogates included.
     for (let i = 0; i < value.length; i += 1) {
       this.view.setUint16(this.length, value.charCodeAt(i), true);
       this.length += 2;
@@ -366,13 +383,13 @@ function leaveAstNode(state) {
 
 function writeNullableString(writer, value, label) {
   if (value === null || value === undefined) {
-    writer.u8(0);
+    writer.u8Raw(0);
     return;
   }
   if (typeof value !== 'string') {
     throw new TypeError(`precompiled rules: ${label} must be a string or null`);
   }
-  writer.u8(1);
+  writer.u8Raw(1);
   writer.string(value);
 }
 
@@ -385,9 +402,10 @@ function readNullableString(reader, label) {
 
 function writeSpecificity(writer, value, label) {
   requireSpecificity(value, label);
-  writer.u32(value[0]);
-  writer.u32(value[1]);
-  writer.u32(value[2]);
+  // M78: components are validated uint32s, so the raw writer is safe here.
+  writer.u32Raw(value[0]);
+  writer.u32Raw(value[1]);
+  writer.u32Raw(value[2]);
 }
 
 function readSpecificity(reader, label) {
@@ -432,7 +450,7 @@ function writeComplexArray(writer, value, label, state, requireNonEmpty) {
   if (requireNonEmpty && value.length === 0) {
     throw new TypeError(`precompiled rules: ${label} must contain at least one selector`);
   }
-  writer.u32(value.length);
+  writer.u32Raw(value.length);
   for (const node of value) writeComplexNode(writer, node, state);
 }
 
@@ -454,27 +472,27 @@ function writeAttrNode(writer, node, state, specificity) {
     throw new TypeError(`precompiled rules: unsupported attr operator ${String(op)}`);
   }
   const opCode = ATTR_OP_CODES.get(op);
-  writer.u8(TAG.ATTR);
+  writer.u8Raw(TAG.ATTR);
   writeSpecificity(writer, specificity, 'attr.specificity');
   writer.string(name);
-  writer.u8(opCode);
+  writer.u8Raw(opCode);
   if (op === null) {
     if (node.value !== null && node.value !== undefined) {
       throw new TypeError('precompiled rules: attr without operator must have null value');
     }
-    writer.u8(0);
+    writer.u8Raw(0);
   } else {
     if (typeof node.value !== 'string') {
       throw new TypeError('precompiled rules: attr with operator requires a string value');
     }
-    writer.u8(1);
+    writer.u8Raw(1);
     writer.string(node.value);
   }
   const caseInsensitive = node.caseInsensitive === true;
   if (node.caseInsensitive !== undefined && typeof node.caseInsensitive !== 'boolean') {
     throw new TypeError('precompiled rules: attr.caseInsensitive must be a boolean');
   }
-  writer.u8(caseInsensitive ? 1 : 0);
+  writer.u8Raw(caseInsensitive ? 1 : 0);
 }
 
 function writePseudoNode(writer, node, state, specificity) {
@@ -486,10 +504,10 @@ function writePseudoNode(writer, node, state, specificity) {
   else if (NTH_PSEUDO_NAMES.has(name)) variant = PSEUDO_VARIANT_NTH;
   else if (SIMPLE_PSEUDO_NAMES.has(name)) variant = PSEUDO_VARIANT_SIMPLE;
   else throw new TypeError(`precompiled rules: unsupported pseudo-class "${name}"`);
-  writer.u8(TAG.PSEUDO);
+  writer.u8Raw(TAG.PSEUDO);
   writeSpecificity(writer, specificity, 'pseudo.specificity');
   writer.string(name);
-  writer.u8(variant);
+  writer.u8Raw(variant);
   if (variant === PSEUDO_VARIANT_SIMPLE) {
     if (node.selectors !== undefined || node.relatives !== undefined
       || node.of !== undefined || node.a !== undefined || node.b !== undefined
@@ -513,12 +531,12 @@ function writePseudoNode(writer, node, state, specificity) {
       && (!Array.isArray(node.selectors) || node.selectors.length !== node.relatives.length)) {
       throw new TypeError('precompiled rules: :has() selectors must match relatives length');
     }
-    writer.u32(node.relatives.length);
+    writer.u32Raw(node.relatives.length);
     for (const relative of node.relatives) {
       if (!isPlainObject(relative) || !isPlainObject(relative.selector)) {
         throw new TypeError('precompiled rules: :has() relative entries must be { anchor, selector }');
       }
-      writer.u8(encodeAnchor(relative.anchor === undefined ? ' ' : relative.anchor));
+      writer.u8Raw(encodeAnchor(relative.anchor === undefined ? ' ' : relative.anchor));
       writeComplexNode(writer, relative.selector, state);
     }
     return;
@@ -526,13 +544,13 @@ function writePseudoNode(writer, node, state, specificity) {
   // nth-* variant
   const a = requireFiniteNumber(node.a, `${name}.a`);
   const b = requireFiniteNumber(node.b, `${name}.b`);
-  writer.f64(a);
-  writer.f64(b);
+  writer.f64Raw(a);
+  writer.f64Raw(b);
   writer.string(requireString(node.arg, `${name}.arg`));
   if (node.of === undefined) {
-    writer.u8(0);
+    writer.u8Raw(0);
   } else {
-    writer.u8(1);
+    writer.u8Raw(1);
     writeComplexArray(writer, node.of, `${name}.of`, state, true);
   }
 }
@@ -547,19 +565,19 @@ function writeSimpleNode(writer, node, state) {
     case 'type': {
       const name = requireString(node.name, 'type.name');
       if (!name) throw new TypeError('precompiled rules: type.name must be non-empty');
-      writer.u8(TAG.TYPE);
+      writer.u8Raw(TAG.TYPE);
       writeSpecificity(writer, specificity, 'type.specificity');
       writer.string(name);
       break;
     }
     case 'universal':
-      writer.u8(TAG.UNIVERSAL);
+      writer.u8Raw(TAG.UNIVERSAL);
       writeSpecificity(writer, specificity, 'universal.specificity');
       break;
     case 'id': {
       const name = requireString(node.name, 'id.name');
       if (!name) throw new TypeError('precompiled rules: id.name must be non-empty');
-      writer.u8(TAG.ID);
+      writer.u8Raw(TAG.ID);
       writeSpecificity(writer, specificity, 'id.specificity');
       writer.string(name);
       break;
@@ -567,7 +585,7 @@ function writeSimpleNode(writer, node, state) {
     case 'class': {
       const name = requireString(node.name, 'class.name');
       if (!name) throw new TypeError('precompiled rules: class.name must be non-empty');
-      writer.u8(TAG.CLASS);
+      writer.u8Raw(TAG.CLASS);
       writeSpecificity(writer, specificity, 'class.specificity');
       writer.string(name);
       break;
@@ -601,10 +619,10 @@ function writeCompoundNode(writer, node, state) {
   if (node.simples.length === 0 && pseudoElement === null) {
     throw new TypeError('precompiled rules: compound selector without simples requires a pseudo-element');
   }
-  writer.u8(TAG.COMPOUND);
+  writer.u8Raw(TAG.COMPOUND);
   writeSpecificity(writer, specificity, 'compound.specificity');
   writeNullableString(writer, pseudoElement, 'compound.pseudoElement');
-  writer.u32(node.simples.length);
+  writer.u32Raw(node.simples.length);
   for (const simple of node.simples) writeSimpleNode(writer, simple, state);
   leaveAstNode(state);
 }
@@ -624,13 +642,13 @@ function writeComplexNode(writer, node, state) {
   if (node.combinators.length !== node.parts.length - 1) {
     throw new TypeError('precompiled rules: complex.combinators length must equal parts.length - 1');
   }
-  writer.u8(TAG.COMPLEX);
+  writer.u8Raw(TAG.COMPLEX);
   writeSpecificity(writer, specificity, 'complex.specificity');
   writeNullableString(writer, node.pseudoElement === undefined ? null : node.pseudoElement, 'complex.pseudoElement');
-  writer.u32(node.parts.length);
+  writer.u32Raw(node.parts.length);
   for (const part of node.parts) writeCompoundNode(writer, part, state);
-  writer.u32(node.combinators.length);
-  for (const combinator of node.combinators) writer.u8(encodeCombinator(combinator));
+  writer.u32Raw(node.combinators.length);
+  for (const combinator of node.combinators) writer.u8Raw(encodeCombinator(combinator));
   leaveAstNode(state);
 }
 
@@ -641,7 +659,7 @@ function writeListAst(writer, node) {
   const state = { depth: 0, nodes: 0 };
   enterAstNode(state);
   const specificity = requireSpecificity(node.specificity, 'list.specificity');
-  writer.u8(TAG.LIST);
+  writer.u8Raw(TAG.LIST);
   writeSpecificity(writer, specificity, 'list.specificity');
   writer.string(requireString(node.text === undefined ? '' : node.text, 'list.text'));
   writeComplexArray(writer, node.selectors, 'list.selectors', state, true);
@@ -841,11 +859,11 @@ function readListAst(reader) {
 
 function writeMedia(writer, media) {
   if (media === null || media === undefined) {
-    writer.u8(0);
+    writer.u8Raw(0);
     return;
   }
   if (typeof media === 'string') {
-    writer.u8(1);
+    writer.u8Raw(1);
     writer.string(media);
     return;
   }
@@ -865,9 +883,9 @@ function writeMedia(writer, media) {
     values.push(requireFiniteNumber(media[field], `media.${field}`));
     mask |= (1 << i);
   }
-  writer.u8(2);
-  writer.u8(mask);
-  for (const value of values) writer.f64(value);
+  writer.u8Raw(2);
+  writer.u8Raw(mask);
+  for (const value of values) writer.f64Raw(value);
 }
 
 function readMedia(reader) {
@@ -903,7 +921,7 @@ function writeRule(writer, rule, index) {
   if (rule.declarations.length > MAX_ARRAY_ITEMS) {
     throw new RangeError(`precompiled rules: rule ${index} declaration count exceeds limit`);
   }
-  writer.u32(rule.declarations.length);
+  writer.u32Raw(rule.declarations.length);
   for (const decl of rule.declarations) {
     if (!isPlainObject(decl)) {
       throw new TypeError(`precompiled rules: rule ${index} declaration must be an object`);
@@ -913,22 +931,22 @@ function writeRule(writer, rule, index) {
     if (typeof decl.important !== 'boolean') {
       throw new TypeError(`precompiled rules: rule ${index} declaration important must be a boolean`);
     }
-    writer.u8(decl.important ? 1 : 0);
+    writer.u8Raw(decl.important ? 1 : 0);
   }
   writeMedia(writer, rule.media);
   const specificity = rule.specificity === undefined
     ? (isPlainObject(rule.selector) ? rule.selector.specificity : undefined)
     : rule.specificity;
   writeSpecificity(writer, specificity, `rule ${index} specificity`);
-  writer.f64(requireFiniteNumber(rule.order, `rule ${index} order`));
+  writer.f64Raw(requireFiniteNumber(rule.order, `rule ${index} order`));
   for (const field of ['selectorKey', 'supports', 'container']) {
     const value = rule[field];
     if (value === undefined) {
-      writer.u8(0);
+      writer.u8Raw(0);
     } else if (value === null) {
-      writer.u8(1);
+      writer.u8Raw(1);
     } else if (typeof value === 'string') {
-      writer.u8(2);
+      writer.u8Raw(2);
       writer.string(value);
     } else {
       throw new TypeError(`precompiled rules: rule ${index} ${field} must be string, null, or absent`);
@@ -973,11 +991,11 @@ function writeDiagnostic(writer, diagnostic, index) {
   }
   const selectorKey = diagnostic.selectorKey;
   if (selectorKey === undefined) {
-    writer.u8(0);
+    writer.u8Raw(0);
   } else if (selectorKey === null) {
-    writer.u8(1);
+    writer.u8Raw(1);
   } else if (typeof selectorKey === 'string') {
-    writer.u8(2);
+    writer.u8Raw(2);
     writer.string(selectorKey);
   } else {
     throw new TypeError(`precompiled rules: diagnostic ${index} selectorKey must be string, null, or absent`);
@@ -985,21 +1003,21 @@ function writeDiagnostic(writer, diagnostic, index) {
   writer.string(requireString(diagnostic.reason, `diagnostic ${index} reason`));
   const order = diagnostic.order;
   if (order === undefined) {
-    writer.u8(0);
+    writer.u8Raw(0);
   } else if (order === null) {
-    writer.u8(1);
+    writer.u8Raw(1);
   } else if (typeof order === 'number' && Number.isFinite(order)) {
-    writer.u8(2);
-    writer.f64(order);
+    writer.u8Raw(2);
+    writer.f64Raw(order);
   } else {
     throw new TypeError(`precompiled rules: diagnostic ${index} order must be finite number, null, or absent`);
   }
   const branchIndex = diagnostic.branchIndex;
   if (branchIndex === undefined) {
-    writer.u8(0);
+    writer.u8Raw(0);
   } else if (isUint32(branchIndex)) {
-    writer.u8(1);
-    writer.u32(branchIndex);
+    writer.u8Raw(1);
+    writer.u32Raw(branchIndex);
   } else {
     throw new TypeError(`precompiled rules: diagnostic ${index} branchIndex must be a uint32 or absent`);
   }
@@ -1049,12 +1067,12 @@ function writeBucket(writer, bucket, index, ruleCount) {
   if (bucket.ruleIndices.length > MAX_ARRAY_ITEMS) {
     throw new RangeError(`precompiled rules: selectorBuckets[${index}] index count exceeds limit`);
   }
-  writer.u32(bucket.ruleIndices.length);
+  writer.u32Raw(bucket.ruleIndices.length);
   for (const ruleIndex of bucket.ruleIndices) {
     if (!isUint32(ruleIndex) || ruleIndex >= ruleCount) {
       throw new RangeError(`precompiled rules: selectorBuckets[${index}] rule index ${String(ruleIndex)} out of range`);
     }
-    writer.u32(ruleIndex);
+    writer.u32Raw(ruleIndex);
   }
 }
 
@@ -1107,21 +1125,21 @@ export function encodePrecompiledRules(table) {
   // still grows on demand for exotic tables).
   const hintedCapacity = Math.min(64 * 1024 * 1024, Math.max(256, table.rules.length * 256));
   const writer = new Writer(hintedCapacity);
-  for (const byte of PRECOMPILED_RULES_MAGIC) writer.u8(byte);
-  writer.u32(PRECOMPILED_RULES_VERSION);
-  writer.u32(flags);
-  writer.u32(table.rules.length);
+  for (const byte of PRECOMPILED_RULES_MAGIC) writer.u8Raw(byte);
+  writer.u32Raw(PRECOMPILED_RULES_VERSION);
+  writer.u32Raw(flags);
+  writer.u32Raw(table.rules.length);
   if (diagnostics !== undefined) {
     if (diagnostics.length > MAX_ARRAY_ITEMS) {
       throw new RangeError('encodePrecompiledRules: diagnostic count exceeds limit');
     }
-    writer.u32(diagnostics.length);
+    writer.u32Raw(diagnostics.length);
   }
   if (buckets !== undefined) {
     if (buckets.length > MAX_ARRAY_ITEMS) {
       throw new RangeError('encodePrecompiledRules: selectorBuckets count exceeds limit');
     }
-    writer.u32(buckets.length);
+    writer.u32Raw(buckets.length);
   }
   for (let i = 0; i < table.rules.length; i += 1) writeRule(writer, table.rules[i], i);
   if (diagnostics !== undefined) {
