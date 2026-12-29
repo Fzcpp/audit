@@ -12,6 +12,7 @@ name = "audit_core"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+audit-arena = { path = "../audit-arena" }
 audit-font-shaper = { path = "../audit-font-shaper" }
 audit-layout-kernel = { path = "../audit-layout-kernel" }
 audit-render-plan-kernel = { path = "../audit-render-plan-kernel" }

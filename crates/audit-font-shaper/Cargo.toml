@@ -11,6 +11,7 @@ name = "audit_font_shaper"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+audit-arena = { path = "../audit-arena" }
 ttf-parser = "0.25"
 
 [profile.release]

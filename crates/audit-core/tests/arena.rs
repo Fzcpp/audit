@@ -4,6 +4,55 @@ use audit_core::arena::{
 };
 
 #[test]
+fn singleton_api_is_reexported_and_shares_one_arena_across_slots() {
+    std::thread::spawn(|| {
+        use audit_core::arena::{
+            capacity, ptr, slot_layout, stage_ensure, total_bytes, ArenaLayout,
+        };
+        assert_eq!(total_bytes(), 0);
+        let initial: ArenaLayout = slot_layout();
+        assert_eq!(initial.capacities, [0, 0, 0, 0]);
+        assert_eq!(initial.used, [0, 0, 0, 0]);
+        assert_eq!(initial.total_bytes, 0);
+
+        let font = stage_ensure(FONT_SLOT, 128).unwrap();
+        let layout = stage_ensure(LAYOUT_SLOT, 320).unwrap();
+        assert_eq!(font as usize % SLOT_ALIGN, 0);
+        assert_eq!(layout as usize % SLOT_ALIGN, 0);
+
+        let snapshot = slot_layout();
+        assert_eq!(snapshot.offsets, [0, 128, 128, 448]);
+        assert_eq!(snapshot.capacities, [128, 0, 320, 0]);
+        assert_eq!(snapshot.used, [128, 0, 320, 0]);
+        assert_eq!(snapshot.total_bytes, 448);
+        assert_eq!(snapshot.relocation_epoch, 2);
+        assert_eq!(total_bytes(), 448);
+        assert_eq!(capacity(FONT_SLOT), 128);
+        assert_eq!(capacity(LAYOUT_SLOT), 320);
+        assert_eq!(ptr(FONT_SLOT) as usize % SLOT_ALIGN, 0);
+        assert_eq!(ptr(LAYOUT_SLOT) as usize % SLOT_ALIGN, 0);
+        assert_eq!(ptr(LAYOUT_SLOT) as usize - ptr(FONT_SLOT) as usize, 128);
+        assert_eq!(layout as usize - ptr(FONT_SLOT) as usize, 128);
+
+        stage_ensure(LAYOUT_SLOT, 64).unwrap();
+        let restaged = slot_layout();
+        assert_eq!(restaged.used, [128, 0, 64, 0]);
+        assert_eq!(restaged.capacities, [128, 0, 320, 0]);
+        assert_eq!(restaged.relocation_epoch, 2);
+
+        let before = slot_layout();
+        assert_eq!(
+            stage_ensure(STYLE_SLOT, ARENA_MAX_BYTES + 1).unwrap_err(),
+            ArenaError::OutOfMemory
+        );
+        assert_eq!(slot_layout(), before);
+        assert_eq!(capacity(STYLE_SLOT), 0);
+    })
+    .join()
+    .expect("singleton re-export test thread panicked");
+}
+
+#[test]
 fn slots_have_fixed_deterministic_order_and_initial_state() {
     assert_eq!(SLOT_COUNT, 4);
     assert_eq!(

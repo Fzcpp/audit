@@ -3,9 +3,14 @@
 version = 4
 
 [[package]]
+name = "audit-arena"
+version = "0.1.0"
+
+[[package]]
 name = "audit-font-shaper"
 version = "0.1.0"
 dependencies = [
+ "audit-arena",
  "ttf-parser",
 ]
 
