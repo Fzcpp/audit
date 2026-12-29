@@ -73,6 +73,10 @@
  *   - In FontAsset mode `measureText` uses the baked real line height instead of the legacy
  *     `1.2em` guess; shaper/fake-provider/no-face modes keep their legacy defaults (pinned by
  *     existing assembly tests).
+ *   - M192: `fontEngine.getFontAssetSources()` exposes the ordered FontAsset entries with
+ *     their canonical FAF1 bytes (`{ family, familyKey, primary, label, bytes }`, shared
+ *     read-only Uint8Array) so the Rust layout kernel registers them via
+ *     `air_layout_register_font_asset` and computes text-run metrics with FontChain.
  *
  * All host access (font bytes, rasterizer, wasm) is injected; no ambient globals are read.
  */
@@ -904,8 +908,10 @@ export function createAssemblyFontEngine(options = {}) {
   let multiResolver = null;
 
   // FontAsset options (M1498): normalized once into an ordered entry list:
-  //   { family: string | null, familyKey: string | null, asset: decodedFontAsset, label }
+  //   { family: string | null, familyKey: string | null, asset: decodedFontAsset,
+  //     bytes: canonical FAF1 Uint8Array, label }
   // `fontAsset` is the primary asset; `fontAssets` adds family-bound or fallback assets.
+  // `bytes` is what the layout kernel registers via air_layout_register_font_asset.
   const fontAssetEntries = [];
   let fontAssetPrimaryEntry = null;
   const fontAssetOptionActive = (options.fontAsset !== undefined && options.fontAsset !== null)
@@ -918,10 +924,22 @@ export function createAssemblyFontEngine(options = {}) {
       const explicit = hinted || (typeof unwrapped.family === 'string' && unwrapped.family.trim() !== ''
         ? unwrapped.family.trim()
         : null) || explicitFontAssetFamily(unwrapped.input);
+      let bytes = null;
+      if (isBinaryFontAssetInput(unwrapped.input)) {
+        const raw = toBytes(unwrapped.input);
+        bytes = raw ? new Uint8Array(raw) : null;
+      } else {
+        try {
+          bytes = encodeFontAsset(asset);
+        } catch (_encodeError) {
+          bytes = null;
+        }
+      }
       const entry = {
         family: explicit,
         familyKey: explicit ? normalizeFontAssetFamilyKey(explicit) : null,
         asset,
+        bytes,
         label,
       };
       fontAssetEntries.push(entry);
@@ -969,6 +987,13 @@ export function createAssemblyFontEngine(options = {}) {
     }
   }
   const fontAssetMode = fontAssetEntries.length > 0;
+  const fontAssetSources = Object.freeze(fontAssetEntries.map((entry) => Object.freeze({
+    family: entry.family,
+    familyKey: entry.familyKey,
+    primary: entry === fontAssetPrimaryEntry,
+    label: entry.label,
+    bytes: entry.bytes,
+  })));
   // Default TRUE whenever a FontAsset is supplied: no guessed 0.5em fallback branch.
   const strictFontAsset = options.strictFontAsset === undefined ? true : Boolean(options.strictFontAsset);
 
@@ -2039,6 +2064,14 @@ export function createAssemblyFontEngine(options = {}) {
     },
     get fontAssetBacked() {
       return fontAssetProvider !== null && metricsProvider === fontAssetProvider;
+    },
+    /**
+     * Ordered FontAsset sources for the Rust layout kernel (`air_layout_register_font_asset`):
+     * `{ family, familyKey, primary, label, bytes }` entries. `bytes` is the canonical FAF1
+     * Uint8Array shared with this engine (read-only for callers; do not mutate).
+     */
+    getFontAssetSources() {
+      return fontAssetSources;
     },
     hasRegisteredFamily,
     resolveFaceSpec,

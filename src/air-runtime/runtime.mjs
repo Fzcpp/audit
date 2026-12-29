@@ -4679,6 +4679,22 @@ export function createAirRuntime(deps) {
       timestamp,
     };
     if (measureTextRaw) layoutOptions.measureTextRun = measureTextRunAdapted;
+    // M192: FontAsset bytes from the assembly font engine register with the Rust
+    // layout kernel (`air_layout_register_font_asset`) so FontChain metrics/advances/
+    // kern/line-height drive text runs; `measureTextRun` stays the fallback for runs
+    // with no registered asset.
+    const fontAssetSources = fontEngine && typeof fontEngine.getFontAssetSources === 'function'
+      ? fontEngine.getFontAssetSources()
+      : null;
+    if (fontAssetSources && fontAssetSources.length > 0) {
+      layoutOptions.fontAssets = fontAssetSources;
+      layoutOptions.resolveFontFamilyList = (style, record) => {
+        const fontBase = fontEngine && fontEngine.font && typeof fontEngine.font === 'object' ? fontEngine.font : null;
+        const resolved = resolveLayoutFontFamily(style, record, fontBase);
+        const names = parseFontFamilyList(resolved);
+        return Array.isArray(names) ? names : [];
+      };
+    }
     const layoutSideTables = currentSideTables();
     if (layoutSideTables !== undefined) {
       layoutOptions.sideTables = layoutSideTables;
