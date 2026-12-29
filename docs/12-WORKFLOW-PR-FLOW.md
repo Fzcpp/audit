@@ -273,6 +273,8 @@ Tower 内部：`tower.plan` 建 mission；`tower.spawn` 派 worker/reviewer；`t
 
 > 本节续 §9.7，只记并行维持、串行开单、真实规格 dry-run 与 CI 触发面四类新教训；与 §9.1–§9.7 重复的细节只给指针、不重抄。本节不新增、不放宽任何阈值或门禁。
 
+- **条件更新（2026-12-30，ADR-032）**：「每 wake 三步：清 inbox → 合绿灯 PR → 不足 6 立即补位到 6–8」中的 **6–8 并行维持目标已由 §10 的波次制（每波最多 32 个并行 worker、每波收尾 commit+push）取代**；本节其余操作牙口（补位须有真实缺口出处、冲突面串行化、PR 串行开单与树哈希核对）继续有效，PR 流程在终态迁移期间按 §10.3 收窄评审阻塞面。
+
 #### 9.8.1 每 wake 三步：清 inbox → 合绿灯 PR → 不足 6 立即补位到 6–8
 
 - **固定顺序，不得跳步**：① `tower.inbox.list()` 处理未读消息并 `ack`（`tower.complete` 在有未读时拒绝，见 `AGENTS.md` §8）；② 合并 CI 绿灯 PR：`scope-guard` + `directed-tests` 双 `success`、`review-clean`、模板完整且分支与 `main` 同步（§4 合并准入），串行一次一合；③ 统计在途线程（`active` + 待评审未合入）：**<6 立即从真实缺口补位，目标维持 6–8**，不等下个批次。
@@ -300,3 +302,41 @@ Tower 内部：`tower.plan` 建 mission；`tower.spawn` 派 worker/reviewer；`t
 - **映射是整目录，不是单文件**（`tools/pr-gate/directed-tests.mjs`）：改动 `src/<name>/**`、`tools/<name>/**` 或 `test/<name>/**` 映射到 `test/<name>/*.test.mjs` 全目录，单进程 `--test-concurrency=1` 执行；无映射才走 `test/smoke.test.mjs` 兜底。提交前自检口径须与 CI 同目录同并发，只跑自己新增的那一个文件绿 ≠ CI 绿。
 - **真实翻车形态（PR #164，M403 派单依据）**：M395 改 `test/compiler` / `test/golden-compare` 后 CI directed 3/358 红——`intrinsic-width-proof` 在 CI 无 typora 基线资产时「baseline LK2 wasm got 0 / must be locatable」，`golden-compare/adversarial` 先报 `pixelmatch` 缺失而非 `/mode/` 拒绝（参数校验排在重依赖加载之后）。本地有外部资产/已装 codec 时全绿恰好掩盖这两类缺失。
 - **牙口**：① 改 `test/**` 或其被映射的 `src/tools` 后，按映射整目录复跑并读真实退出码；② 模拟 CI 缺外部依赖场景（无 `pixelmatch` 等 codec、无 LK2 基线 wasm、无同级 `games/`/`typora`），缺失按既有约定 fail-closed 或显式 `skip` 并在交卷说明（`AGENTS.md` §6.2），**不得新增 skip 洗绿、不得放宽断言/阈值**；③ 参数校验须前置于重依赖加载（先判 `mode` 再加载 codec），缺依赖不得遮蔽参数错误。
+
+## 10. 激进终态策略：架构优先与波次并行工作政策（ADR-032，2026-12-30 用户指令生效）
+
+> 本节是 2026-12-30 用户指令（「先更新文档，然后按调整后的激进终态策略全速推进：每波最多 32 个并行 worker，每波 commit+push」）的流程单一事实源，对应 `DECISIONS.md` **ADR-032**。本节在**终态迁移期**取代与本政策冲突的早期流程条款（§4 合并准入的「全测试必绿」、§8 的「全量测试 0 fail 才开 PR」、§9.8.1 的「6–8 并行维持目标」、`AGENTS.md` §2A/§6 的「每交付必跑全量 npm test」）；硬边界 H1–H8、诚实口径红线与数值硬门本身不放宽，只是在**终态收敛完成后的稳定化阶段（stabilization）**统一恢复执行。`docs/09` §0.1h/§0.1i 维护剩余过渡形态路线图与延后测试/已知回归 backlog。
+
+### 10.1 架构优先（architecture-first）总则
+
+1. **目标序**：当前唯一优先是尽快收敛到 ADR-030 终态架构（重 Rust 轻 JS、单一持久核心 `audit_core.wasm`、UST1 单边表流、StyleRecord rev1 全链、FAF1 v2 单一权威、CoreArena 共享输入、删除全部过渡双轨/兼容路径）。一切任务排期、评审取舍与默认切换以终态架构收敛速度为第一判据。
+2. **迁移期允许回归（regressions allowed）**：终态迁移（默认路径切换、删除旧双轨/旧格式/旧适配器、改造输入 staging、统一边表）**允许现有测试按设计转红或临时退化**。由迁移引起的红测、行为差异与未更新断言不必当场修绿：在交付报告与 backlog（`docs/09` §0.1i）如实登记，稳定化阶段统一修复；不得把已知回归隐瞒成「通过」。
+3. **逐任务测试延后到稳定化阶段（per-task tests deferred to stabilization）**：迁移期 worker 只需保证**构建成功**（可编译/可打包）与**架构、数据完整性、内存安全、ABI 契约正确**；逐任务定向测试/全量 `npm test` 不强制在每单执行。文档/白名单类任务仍跑 `node --test test/smoke.test.mjs` 与 `git diff --check`。
+4. **评测与计时类测试明确延后（2026-12-30 tower 补充口径）**：**wall-clock / 性能 / 计时阈值类测试失败（如 `m566-r2` timer ceilings、microbenchmark 阈值齿、墙钟漂移类断言）在终态迁移期间不修、不重跑**；性能优化与计时门禁（含 M1/M2 干净窗、ABI 计时、bench 阈值）整体延后到终态完成后的稳定化阶段。worker 直接忽略此类红测，只保持 build / ABI / memory-safety / contract correctness。
+5. **评审阻塞面收窄**：终态迁移期间的评审**只阻塞四类问题**：① 架构偏离（新增 JS 重复计算、保留/引入终态已判死刑的双轨或兼容开关、偏离 ADR-030/ADR-028 终态）；② 数据完整性（错误编码、静默截断/丢数据、非法输入 fail-open）；③ 内存安全（越界、悬垂/过期指针、`memory.grow` 后旧视图、`Vec::from_raw_parts` 接管共享指针、`static mut`）；④ ABI 契约（112 导出/0 imports/能力掩码 `0x7e` 漂移、`.wasm.br` 往返破坏、协议线格式破坏、跨语言 codec 不兼容）。代码风格、覆盖面不足、测试缺失、性能/计时红测、文档措辞**不作为阻塞项**（可作 P2 附注）。
+
+### 10.2 波次制并行与提交推送
+
+1. **波次并行上限 32**：由主管/Tower 按波次批量派发，**每波最多 32 个并行 worker**（取代 §9.8.1 的 6–8 维持目标）；波次内冲突文件域仍按既有规则串行化或拆分 scope。
+2. **每波收尾 commit+push**：每个波次收尾由 Tower/Chief 统一 **commit 并 push 到 `Fzcpp/audit`**（不再等待逐单独立 PR 评审/合并；`main` 或其波次集成分支按主管指令推进）。worker 自身仍只在各自 worktree 内按 scope 提交、不直接 push（`AGENTS.md` §7），推送由波次收尾统一执行。
+3. **波次登记**：每波收尾在 `docs/09` / `docs/11` 追加当波合入/在途二分台账与本波延后测试/已知回归登记；未完成项与在途分支尖如实登记、不预写。
+
+### 10.3 迁移期与稳定化阶段的边界
+
+| 项 | 终态迁移期（现行，ADR-032） | 稳定化阶段（终态完成后，另行宣布） |
+|---|---|---|
+| 任务目标 | 架构收敛速度优先；默认切换、删旧双轨/旧格式/旧适配器 | 全面恢复质量门与性能验收 |
+| 回归 | 允许；如实登记到 `docs/09` §0.1i backlog | 全部清零，逐项回归 |
+| 测试 | 构建 + ABI/内存安全/契约正确；逐任务测试延后 | 恢复每单定向测试 + 全量 `npm test` 0 fail |
+| 性能/计时测试 | **不修、不重跑、不阻塞**（timer ceilings、microbench 等） | 恢复全部计时门禁与 M1/M2 正式 `windowValid=true` 硬门 |
+| 评审阻塞项 | 仅架构 / 数据完整性 / 内存安全 / ABI 契约 | 恢复完整评审牙口（§9.1–§9.8 全部条目） |
+| 硬门数值 | 不修改、不放宽（`00` §3/§4） | 同左，恢复执行与验收 |
+
+### 10.4 模型策略（2026-12-30 用户指令）
+
+- **默认 worker 模型**：**UnseeFast DeepSeek V4.1 Flash 1214**（默认）。
+- **视觉类任务模型**：**Unsee K3.2 Flash**（截图/像素/视觉核对类任务）。
+
+### 10.5 诚实口径不变的例外
+
+本政策只延后执行与阻塞，不改变证据分层与诚实红线：迁移期产生的任何临时回归/跳过/未跑测试必须在交卷与 backlog 中如实标注（【代码实证】/【估算/推断】/【未证实待验】），禁止把未跑的门、延后的计时或临时红测写成通过；已入库 `reports/` 数字不得手改。
