@@ -363,7 +363,7 @@ impl SelectorIndex {
             if !media_matches(table, &rule.media, env) {
                 continue;
             }
-            if !match_complex(table, tree, entry.complex, node_index, node.state_bits()) {
+            if !match_complex(table, tree, entry.complex, node_index) {
                 continue;
             }
             let spec = entry.spec;
@@ -382,16 +382,6 @@ impl SelectorIndex {
             out.push((rule_index, spec));
         }
         out
-    }
-}
-
-trait NodeStateBits {
-    fn state_bits(&self) -> u32;
-}
-
-impl NodeStateBits for crate::tree::TreeNode {
-    fn state_bits(&self) -> u32 {
-        self.pseudo_bits
     }
 }
 
@@ -566,7 +556,7 @@ fn matches_nth(index: usize, a: f64, b: f64) -> bool {
     diff / a >= 0.0
 }
 
-fn filtered_siblings(table: &RuleTable, tree: &Tree, node_index: u32, of: Option<&[ComplexId]>, of_type: bool, _bits: u32) -> Vec<u32> {
+fn filtered_siblings(table: &RuleTable, tree: &Tree, node_index: u32, of: Option<&[ComplexId]>, of_type: bool) -> Vec<u32> {
     let node = &tree.nodes[node_index as usize];
     let siblings: Vec<u32> = match node.parent {
         None => vec![node_index],
@@ -582,7 +572,7 @@ fn filtered_siblings(table: &RuleTable, tree: &Tree, node_index: u32, of: Option
     if let Some(of_list) = of {
         return siblings
             .into_iter()
-            .filter(|&s| of_list.iter().any(|&cid| match_complex(table, tree, cid, s, bits_of(tree, s))))
+            .filter(|&s| of_list.iter().any(|&cid| match_complex(table, tree, cid, s)))
             .collect();
     }
     if of_type {
@@ -597,12 +587,6 @@ fn filtered_siblings(table: &RuleTable, tree: &Tree, node_index: u32, of: Option
 
 fn bits_of(tree: &Tree, node_index: u32) -> u32 {
     tree.nodes[node_index as usize].pseudo_bits
-}
-
-fn effective_pseudo_bits(tree: &Tree, node_index: u32, outer_bits: u32) -> u32 {
-    let _ = tree;
-    let _ = node_index;
-    outer_bits
 }
 
 fn is_disableable_tag(tag: &str) -> bool {
@@ -697,13 +681,12 @@ fn match_has_chain_from(
     node_index: u32,
     scope: u32,
     anchor: u8,
-    bits: u32,
 ) -> bool {
     if index < 0 || index as usize >= parts.len() {
         return false;
     }
     let idx = index as usize;
-    if !match_compound(table, tree, parts[idx], node_index, bits) {
+    if !match_compound(table, tree, parts[idx], node_index) {
         return false;
     }
     if idx == 0 {
@@ -750,7 +733,7 @@ fn match_has_chain_from(
     match comb {
         // '>'
         1 => match parent_element(tree, node_index) {
-            Some(p) => match_has_chain_from(table, tree, parts, combinators, index - 1, p, scope, anchor, bits),
+            Some(p) => match_has_chain_from(table, tree, parts, combinators, index - 1, p, scope, anchor),
             None => false,
         },
         // ' ' descendant
@@ -758,7 +741,7 @@ fn match_has_chain_from(
             let mut p = parent_element(tree, node_index);
             let mut guard = 0;
             while let Some(anc) = p {
-                if match_has_chain_from(table, tree, parts, combinators, index - 1, anc, scope, anchor, bits) {
+                if match_has_chain_from(table, tree, parts, combinators, index - 1, anc, scope, anchor) {
                     return true;
                 }
                 p = parent_element(tree, anc);
@@ -771,7 +754,7 @@ fn match_has_chain_from(
         }
         // '+' adjacent sibling
         2 => match prev_element_sibling(tree, node_index) {
-            Some(prev) => match_has_chain_from(table, tree, parts, combinators, index - 1, prev, scope, anchor, bits),
+            Some(prev) => match_has_chain_from(table, tree, parts, combinators, index - 1, prev, scope, anchor),
             None => false,
         },
         // '~' general sibling
@@ -779,7 +762,7 @@ fn match_has_chain_from(
             let mut prev = prev_element_sibling(tree, node_index);
             let mut guard = 0;
             while let Some(p) = prev {
-                if match_has_chain_from(table, tree, parts, combinators, index - 1, p, scope, anchor, bits) {
+                if match_has_chain_from(table, tree, parts, combinators, index - 1, p, scope, anchor) {
                     return true;
                 }
                 prev = prev_element_sibling(tree, p);
@@ -794,7 +777,7 @@ fn match_has_chain_from(
     }
 }
 
-fn match_has_relative(table: &RuleTable, tree: &Tree, relative: &crate::apr1::Relative, scope: u32, bits: u32) -> bool {
+fn match_has_relative(table: &RuleTable, tree: &Tree, relative: &crate::apr1::Relative, scope: u32) -> bool {
     let selector = table.complex(relative.selector);
     let parts = &selector.parts;
     let combinators = &selector.combinators;
@@ -832,7 +815,6 @@ fn match_has_relative(table: &RuleTable, tree: &Tree, relative: &crate::apr1::Re
             cand,
             scope,
             relative.anchor,
-            bits,
         ) {
             return true;
         }
@@ -840,7 +822,8 @@ fn match_has_relative(table: &RuleTable, tree: &Tree, relative: &crate::apr1::Re
     false
 }
 
-fn match_simple(table: &RuleTable, tree: &Tree, simple_id: u32, node_index: u32, bits: u32) -> bool {
+fn match_simple(table: &RuleTable, tree: &Tree, simple_id: u32, node_index: u32) -> bool {
+    let bits = bits_of(tree, node_index);
     match table.simple(simple_id) {
         Simple::Universal { .. } => true,
         Simple::Type { name, .. } => {
@@ -890,15 +873,15 @@ fn match_simple(table: &RuleTable, tree: &Tree, simple_id: u32, node_index: u32,
                         }
                     },
                     "first-of-type" => {
-                        let list = filtered_siblings(table, tree, node_index, None, true, bits);
+                        let list = filtered_siblings(table, tree, node_index, None, true);
                         !list.is_empty() && list[0] == node_index
                     }
                     "last-of-type" => {
-                        let list = filtered_siblings(table, tree, node_index, None, true, bits);
+                        let list = filtered_siblings(table, tree, node_index, None, true);
                         !list.is_empty() && *list.last().unwrap() == node_index
                     }
                     "only-of-type" => {
-                        filtered_siblings(table, tree, node_index, None, true, bits).len() == 1
+                        filtered_siblings(table, tree, node_index, None, true).len() == 1
                     }
                     "empty" => is_empty_element(tree, node_index),
                     "root" => is_root_element(tree, node_index),
@@ -931,16 +914,16 @@ fn match_simple(table: &RuleTable, tree: &Tree, simple_id: u32, node_index: u32,
                     }
                 },
                 PseudoKind::Selectors(list) => match name_str.as_str() {
-                    "not" => !list.iter().any(|&cid| match_complex(table, tree, cid, node_index, bits)),
-                    "is" | "where" => list.iter().any(|&cid| match_complex(table, tree, cid, node_index, bits)),
+                    "not" => !list.iter().any(|&cid| match_complex(table, tree, cid, node_index)),
+                    "is" | "where" => list.iter().any(|&cid| match_complex(table, tree, cid, node_index)),
                     _ => false,
                 },
                 PseudoKind::Has(relatives) => relatives
                     .iter()
-                    .any(|rel| match_has_relative(table, tree, rel, node_index, bits)),
+                    .any(|rel| match_has_relative(table, tree, rel, node_index)),
                 PseudoKind::Nth { a, b, of, .. } => {
                     let of_type = name_str == "nth-of-type" || name_str == "nth-last-of-type";
-                    let list = filtered_siblings(table, tree, node_index, of.as_deref(), of_type, bits);
+                    let list = filtered_siblings(table, tree, node_index, of.as_deref(), of_type);
                     let idx = match list.iter().position(|&c| c == node_index) {
                         Some(i) => i,
                         None => return false,
@@ -957,14 +940,14 @@ fn match_simple(table: &RuleTable, tree: &Tree, simple_id: u32, node_index: u32,
     }
 }
 
-fn match_compound(table: &RuleTable, tree: &Tree, compound_id: u32, node_index: u32, bits: u32) -> bool {
+fn match_compound(table: &RuleTable, tree: &Tree, compound_id: u32, node_index: u32) -> bool {
     let node = &tree.nodes[node_index as usize];
     if !node.is_element() {
         return false;
     }
     let compound = table.compound(compound_id);
     for &sid in &compound.simples {
-        if !match_simple(table, tree, sid, node_index, bits) {
+        if !match_simple(table, tree, sid, node_index) {
             return false;
         }
     }
@@ -977,14 +960,13 @@ fn match_complex_from(
     complex_id: ComplexId,
     index: i32,
     node_index: u32,
-    bits: u32,
 ) -> bool {
     let complex = table.complex(complex_id);
     if index < 0 || index as usize >= complex.parts.len() {
         return false;
     }
     let idx = index as usize;
-    if !match_compound(table, tree, complex.parts[idx], node_index, bits) {
+    if !match_compound(table, tree, complex.parts[idx], node_index) {
         return false;
     }
     if idx == 0 {
@@ -993,14 +975,14 @@ fn match_complex_from(
     let comb = complex.combinators[idx - 1];
     match comb {
         1 => match parent_element(tree, node_index) {
-            Some(p) => match_complex_from(table, tree, complex_id, index - 1, p, bits),
+            Some(p) => match_complex_from(table, tree, complex_id, index - 1, p),
             None => false,
         },
         0 => {
             let mut p = parent_element(tree, node_index);
             let mut guard = 0;
             while let Some(anc) = p {
-                if match_complex_from(table, tree, complex_id, index - 1, anc, bits) {
+                if match_complex_from(table, tree, complex_id, index - 1, anc) {
                     return true;
                 }
                 p = parent_element(tree, anc);
@@ -1012,14 +994,14 @@ fn match_complex_from(
             false
         }
         2 => match prev_element_sibling(tree, node_index) {
-            Some(prev) => match_complex_from(table, tree, complex_id, index - 1, prev, bits),
+            Some(prev) => match_complex_from(table, tree, complex_id, index - 1, prev),
             None => false,
         },
         3 => {
             let mut prev = prev_element_sibling(tree, node_index);
             let mut guard = 0;
             while let Some(p) = prev {
-                if match_complex_from(table, tree, complex_id, index - 1, p, bits) {
+                if match_complex_from(table, tree, complex_id, index - 1, p) {
                     return true;
                 }
                 prev = prev_element_sibling(tree, p);
@@ -1034,25 +1016,23 @@ fn match_complex_from(
     }
 }
 
-pub fn match_complex(table: &RuleTable, tree: &Tree, complex_id: ComplexId, node_index: u32, bits: u32) -> bool {
+pub fn match_complex(table: &RuleTable, tree: &Tree, complex_id: ComplexId, node_index: u32) -> bool {
     let complex = table.complex(complex_id);
     if complex.parts.is_empty() {
         return false;
     }
-    let _ = effective_pseudo_bits;
     match_complex_from(
         table,
         tree,
         complex_id,
         complex.parts.len() as i32 - 1,
         node_index,
-        bits,
     )
 }
 
 /// Convenience for tests / callers: match a single rule's list against a node
 /// and return the best matched specificity (mirrors `matchSelector`).
-pub fn match_rule_selector(table: &RuleTable, tree: &Tree, rule_index: usize, node_index: u32, bits: u32) -> MatchResult {
+pub fn match_rule_selector(table: &RuleTable, tree: &Tree, rule_index: usize, node_index: u32) -> MatchResult {
     let rule = &table.rules[rule_index];
     let mut matched = false;
     let mut best = Spec([0, 0, 0]);
@@ -1061,7 +1041,7 @@ pub fn match_rule_selector(table: &RuleTable, tree: &Tree, rule_index: usize, no
         if complex.pseudo_element.is_some() {
             continue;
         }
-        if match_complex(table, tree, cid, node_index, bits) {
+        if match_complex(table, tree, cid, node_index) {
             let spec = complex.spec;
             if !matched || compare_spec(spec, best) == std::cmp::Ordering::Greater {
                 matched = true;
@@ -1368,5 +1348,112 @@ mod tests {
             },
             &media_env
         ));
+    }
+
+    fn class_simple(class: &str, spec: [u32; 3]) -> Vec<u8> {
+        let mut s = Vec::new();
+        simple_class(&mut s, class, spec);
+        s
+    }
+
+    fn pseudo_simple(name: &str, variant: u8, spec: [u32; 3]) -> Vec<u8> {
+        let mut s = Vec::new();
+        simple_pseudo(&mut s, name, variant, spec);
+        s
+    }
+
+    fn single_compound_complex(simples: &[Vec<u8>], spec: [u32; 3]) -> Vec<u8> {
+        let mut c = Vec::new();
+        compound_from_simples(&mut c, simples, spec);
+        let mut cx = Vec::new();
+        complex_from_compounds(&mut cx, &[c], &[], spec);
+        cx
+    }
+
+    #[test]
+    fn has_and_complex_state_pseudos_use_per_node_bits() {
+        // doc -> div.anchor (no bits) -> div.child (hover bit)
+        let bytes = encode_tree_for_test(
+            1000.0,
+            800.0,
+            16.0,
+            &[
+                (-1, KIND_DOCUMENT, 0, 0, "#DOCUMENT", "", "", vec![], vec![]),
+                (0, KIND_ELEMENT, 0, 0, "DIV", "", "anchor", vec![], vec![]),
+                (1, KIND_ELEMENT, 0, PSEUDO_BIT_HOVER, "DIV", "", "child", vec![], vec![]),
+            ],
+        );
+        let tree = crate::tree::decode_tree(&bytes).unwrap();
+        let env = MediaEnv::from_tree(&tree);
+        // .anchor:has(.child:hover)
+        let mut has = Vec::new();
+        has.push(9);
+        enc_spec(&mut has, [0, 1, 0]);
+        enc_str(&mut has, "has");
+        has.push(2); // HAS variant
+        has.extend_from_slice(&1u32.to_le_bytes());
+        has.push(0); // descendant anchor ' '
+        complex_from_compounds(
+            &mut has,
+            &[{
+                let mut c = Vec::new();
+                compound_from_simples(
+                    &mut c,
+                    &[class_simple("child", [0, 1, 0]), pseudo_simple("hover", 0, [0, 1, 0])],
+                    [0, 2, 0],
+                );
+                c
+            }],
+            &[],
+            [0, 2, 0],
+        );
+        let mut anchor_c = Vec::new();
+        compound_from_simples(
+            &mut anchor_c,
+            &[class_simple("anchor", [0, 1, 0]), has],
+            [0, 3, 0],
+        );
+        let mut cx = Vec::new();
+        complex_from_compounds(&mut cx, &[anchor_c], &[], [0, 3, 0]);
+        let table = table_from_rules(&[rule_bytes(&[cx], [0, 3, 0], 0.0)]);
+        let index = SelectorIndex::build(&table);
+        let matched = index.matching_rules(&table, &tree, 1, &env);
+        assert_eq!(matched.len(), 1, ".anchor:has(.child:hover) must use candidate bits");
+        assert_eq!(matched[0].0, 0);
+
+        // doc -> div.state-parent (hover) -> div.state-child (no bits)
+        let bytes2 = encode_tree_for_test(
+            1000.0,
+            800.0,
+            16.0,
+            &[
+                (-1, KIND_DOCUMENT, 0, 0, "#DOCUMENT", "", "", vec![], vec![]),
+                (0, KIND_ELEMENT, 0, PSEUDO_BIT_HOVER, "DIV", "", "state-parent", vec![], vec![]),
+                (1, KIND_ELEMENT, 0, 0, "DIV", "", "state-child", vec![], vec![]),
+            ],
+        );
+        let tree2 = crate::tree::decode_tree(&bytes2).unwrap();
+        let env2 = MediaEnv::from_tree(&tree2);
+        let mut parent_c = Vec::new();
+        compound_from_simples(
+            &mut parent_c,
+            &[
+                class_simple("state-parent", [0, 1, 0]),
+                pseudo_simple("hover", 0, [0, 1, 0]),
+            ],
+            [0, 2, 0],
+        );
+        let mut child_c = Vec::new();
+        compound_from_simples(&mut child_c, &[class_simple("state-child", [0, 1, 0])], [0, 1, 0]);
+        let mut cx2 = Vec::new();
+        complex_from_compounds(&mut cx2, &[parent_c, child_c], &[0], [0, 3, 0]);
+        let table2 = table_from_rules(&[rule_bytes(&[cx2], [0, 3, 0], 0.0)]);
+        let index2 = SelectorIndex::build(&table2);
+        let matched2 = index2.matching_rules(&table2, &tree2, 2, &env2);
+        assert_eq!(matched2.len(), 1, "complex ancestor :hover must use the ancestor node bits");
+        // direct match_rule_selector / single compound sanity
+        let single = single_compound_complex(&[class_simple("state-child", [0, 1, 0])], [0, 1, 0]);
+        let table3 = table_from_rules(&[rule_bytes(&[single], [0, 1, 0], 0.0)]);
+        assert!(match_rule_selector(&table3, &tree2, 0, 2).matched);
     }
 }

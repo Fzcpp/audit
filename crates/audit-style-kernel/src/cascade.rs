@@ -4,9 +4,11 @@
 //!
 //! Out of the PoC slice (typed `NODE_ERR_UNSUPPORTED` row error when a node
 //! needs them): grid tracks/lines, animation/transition, pseudo-elements,
-//! rotate/skew transforms, radial/conic gradients, env()/safe-area lengths,
-//! extended CSS length units, hsl/hwb/lab/color()/color-mix colors,
-//! background-position 3/4-value edge offsets.
+//! rotate/skew transforms, radial/conic gradients, env() in unit-slot lengths,
+//! hsl/hwb/lab/color()/color-mix colors (color-bearing declarations), 3/4-value
+//! object-position and background-position edge offsets. Other invalid values
+//! (unknown units, caption-side keywords outside top/bottom/left/right, env()
+//! in float-px slots) follow JS drop/default handling and stay error 0.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -203,6 +205,23 @@ fn is_side_table_cascade_prop(prop: &str) -> bool {
 
 fn is_grid_related_prop(prop: &str) -> bool {
     prop.starts_with("grid-") || GRID_EXTRA_LONGHANDS.contains(&prop)
+}
+
+/// Properties whose values may carry a color token; used by the fail-closed
+/// scan for color functions outside the kernel's supported subset.
+fn value_can_carry_color(prop: &str) -> bool {
+    prop == "color"
+        || prop.ends_with("-color")
+        || prop.starts_with("border")
+        || prop.starts_with("background")
+        || prop.starts_with("outline")
+        || prop == "box-shadow"
+        || prop == "text-shadow"
+        || prop == "filter"
+        || prop == "backdrop-filter"
+        || prop == "text-stroke"
+        || prop == "column-rule"
+        || prop == "text-decoration"
 }
 
 pub(crate) fn normalize_property_name(prop: &str) -> String {
@@ -1410,6 +1429,7 @@ pub fn resolve_all(table: &RuleTable, tree: &Tree) -> ResolveOutput {
             .parent
             .and_then(|p| entries[p as usize].as_ref());
         let entry = resolve_node(table, tree, &index, &env, node_index as u32, parent_entry);
+        let side_snapshot = out.side_tables.snapshot();
         match emit_node(&entry, &mut out.side_tables, tree.viewport_w, tree.viewport_h) {
             Ok(words) => {
                 out.records[node_index] = words;
@@ -1417,6 +1437,7 @@ pub fn resolve_all(table: &RuleTable, tree: &Tree) -> ResolveOutput {
                 out.resolved_nodes += 1;
             }
             Err(err) => {
+                out.side_tables.restore(side_snapshot);
                 if entry.error.is_none() {
                     out.errors[node_index] = err.0;
                 }
@@ -1498,6 +1519,33 @@ fn resolve_node(
         }
     }
     let lookup = |name: &str| -> Option<String> { raw_custom.get(name).cloned() };
+
+    // Fail-closed detection for JS-supported value families the kernel slice
+    // does not implement. Without this the declaration would be silently
+    // dropped and the row would diverge with error 0.
+    let mut unsupported_value = false;
+    for d in &decls {
+        if d.prop.starts_with("--") {
+            continue;
+        }
+        let value = match resolve_vars(&d.value, &lookup) {
+            Some(v) => trim_ws(&v).to_string(),
+            None => continue,
+        };
+        if value.is_empty() {
+            continue;
+        }
+        let prop = d.prop.as_str();
+        if value_can_carry_color(prop) && values::has_unsupported_color_function(&value) {
+            unsupported_value = true;
+        } else if prop.starts_with("background")
+            && values::has_unsupported_gradient_function(&value)
+        {
+            unsupported_value = true;
+        } else if prop == "object-position" && values::is_unsupported_object_position(&value) {
+            unsupported_value = true;
+        }
+    }
 
     let parent_font_size = parent.map(|p| p.font_size).unwrap_or(default_font_size);
     let root_font_size = parent
@@ -2335,6 +2383,9 @@ fn resolve_node(
         || declared_side_props
             .iter()
             .any(|p| BOX_EXTRAS_PROPS.contains(&p.as_str()))
+        || all_decl_props
+            .iter()
+            .any(|p| BOX_EXTRAS_PROPS.contains(&p.as_str()))
         || effective
             .keys()
             .any(|p| BOX_EXTRAS_PROPS.contains(&p.as_str()));
@@ -2415,6 +2466,9 @@ fn resolve_node(
     }
 
     entry.record = rec;
+    if unsupported_value {
+        entry.error = Some(NodeError::unsupported());
+    }
     let _ = reset_longhands;
     let _ = node_id;
     let _ = pseudo_bit_for_name;
@@ -2578,5 +2632,48 @@ mod tests {
         assert_eq!(normalize_property_name("--myVar"), "--myVar");
         assert_eq!(split_important(" 1px  solid ", false), ("1px  solid".to_string(), false));
         assert_eq!(split_important("red !important", false), ("red".to_string(), true));
+    }
+
+    #[test]
+    fn unsupported_value_families_report_typed_row_error() {
+        let rules = table(&[
+            class_rule("hsl", &[("color", "hsl(120 100% 50%)")], 0.0),
+            class_rule("mix", &[("color", "color-mix(in srgb, red 50%, blue)")], 1.0),
+            class_rule("radial", &[("background-image", "radial-gradient(circle, #ff0000, #0000ff)")], 2.0),
+            class_rule("conic", &[("background-image", "conic-gradient(red, blue)")], 3.0),
+            class_rule("obj3", &[("object-position", "left 10px top")], 4.0),
+            class_rule("obj4", &[("object-position", "left 10px top 20px")], 5.0),
+            class_rule("hslstop", &[("background-image", "linear-gradient(90deg, hsl(0 100% 50%), blue)")], 6.0),
+            class_rule("hslshadow", &[("box-shadow", "1px 1px hsl(0 100% 50%)")], 7.0),
+            class_rule("hslborder", &[("border", "1px solid hsl(0 100% 50%)")], 8.0),
+            class_rule("ok", &[("color", "#00ff00")], 9.0),
+        ]);
+        let tree_bytes = encode_tree_for_test(
+            1000.0,
+            800.0,
+            16.0,
+            &[
+                (-1, KIND_DOCUMENT, 0, 0, "#DOCUMENT", "", "", vec![], vec![]),
+                (0, KIND_ELEMENT, 0, 0, "DIV", "", "hsl", vec![], vec![]),
+                (0, KIND_ELEMENT, 0, 0, "DIV", "", "mix", vec![], vec![]),
+                (0, KIND_ELEMENT, 0, 0, "DIV", "", "radial", vec![], vec![]),
+                (0, KIND_ELEMENT, 0, 0, "DIV", "", "conic", vec![], vec![]),
+                (0, KIND_ELEMENT, 0, 0, "DIV", "", "obj3", vec![], vec![]),
+                (0, KIND_ELEMENT, 0, 0, "DIV", "", "obj4", vec![], vec![]),
+                (0, KIND_ELEMENT, 0, 0, "DIV", "", "hslstop", vec![], vec![]),
+                (0, KIND_ELEMENT, 0, 0, "DIV", "", "hslshadow", vec![], vec![]),
+                (0, KIND_ELEMENT, 0, 0, "DIV", "", "hslborder", vec![], vec![]),
+                (0, KIND_ELEMENT, 0, 0, "DIV", "", "ok", vec![], vec![]),
+            ],
+        );
+        let tree = decode_tree(&tree_bytes).unwrap();
+        let out = resolve_all(&rules, &tree);
+        assert_eq!(out.errors[0], NODE_ERR_NONE);
+        for idx in 1..=9 {
+            assert_eq!(out.errors[idx], NODE_ERR_UNSUPPORTED, "node {idx} must fail closed");
+            assert!(out.records[idx].iter().all(|&w| w == 0), "node {idx} record must be zeroed");
+        }
+        assert_eq!(out.errors[10], NODE_ERR_NONE);
+        assert_eq!(out.resolved_nodes, 1);
     }
 }

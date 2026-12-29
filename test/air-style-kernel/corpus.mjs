@@ -74,6 +74,14 @@ export const CORPUS_RULES = [
   { selector: '.row:has(> .badge)', declarations: { color: '#010203' } },
   { selector: '.row:is(.active, .open)', declarations: { opacity: '0.5' } },
   { selector: '.row:where(.active)', declarations: { 'border-top-width': '6px' } },
+  { selector: '.anchor:has(.child:hover)', declarations: { color: '#ff0000' } },
+  { selector: '.hover-host:hover .hover-guest', declarations: { color: '#0a0b0c' } },
+  { selector: '.env-safe', declarations: { 'padding-left': 'env(safe-area-inset-left)' } },
+  { selector: '.bad-unit', declarations: { width: '2rch' } },
+  { selector: '.table-bad', declarations: { 'caption-side': 'top-outside' } },
+  { selector: '.objfit-bad', declarations: { 'object-fit': 'bogus' } },
+  { selector: '.objpos-bad', declarations: { 'object-position': 'bogus' } },
+  { selector: '.clip-bad', declarations: { 'clip-path': 'bogus' } },
   { selector: '.only-parent > .only-child:only-child', declarations: { opacity: '0.4' } },
   { selector: '.empty-test:empty', declarations: { opacity: '0.25' } },
   {
@@ -298,9 +306,24 @@ export function buildCorpus() {
     children: [el('div', { className: 'inner', children: [textNode('hello')] })],
   });
 
+  const anchorChild = el('div', { className: 'child' });
+  anchorChild.__pseudoStates = ['hover'];
+  const anchor = el('div', { className: 'anchor', children: [anchorChild] });
+  const hoverGuest = el('div', { className: 'hover-guest' });
+  const hoverHost = el('div', { className: 'hover-host', children: [hoverGuest] });
+  hoverHost.__pseudoStates = ['hover'];
+
   const topLevel = [
     card,
     el('div', { className: 'other card' }),
+    anchor,
+    hoverHost,
+    el('div', { className: 'env-safe' }),
+    el('div', { className: 'bad-unit' }),
+    el('div', { className: 'table-bad' }),
+    el('div', { className: 'objfit-bad' }),
+    el('div', { className: 'objpos-bad' }),
+    el('div', { className: 'clip-bad' }),
     list,
     text,
     el('div', { className: 'unit' }),

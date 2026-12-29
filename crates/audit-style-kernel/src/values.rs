@@ -2545,6 +2545,112 @@ pub fn parse_background_image_layers(text: &str, current: Option<Color>) -> Opti
     Some(layers)
 }
 
+/// True when `text` contains a CSS function token whose identifier is one of
+/// `names` (case-insensitive, identifier boundary aware, quoted strings skipped).
+fn contains_function_ident(text: &str, names: &[&str]) -> bool {
+    let lower = text.to_lowercase();
+    let bytes = lower.as_bytes();
+    let mut i = 0usize;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let ch = bytes[i];
+        if let Some(q) = quote {
+            if ch == b'\\' {
+                i += 2;
+                continue;
+            }
+            if ch == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if ch == b'"' || ch == b'\'' {
+            quote = Some(ch);
+            i += 1;
+            continue;
+        }
+        let starts_dash_ident = ch == b'-'
+            && i + 1 < bytes.len()
+            && bytes[i + 1].is_ascii_alphabetic();
+        let starts_ident = ch.is_ascii_alphabetic() || ch == b'_';
+        let prev_is_ident = i > 0 && {
+            let p = bytes[i - 1];
+            p.is_ascii_alphanumeric() || p == b'_'
+        };
+        if (starts_ident || starts_dash_ident) && !prev_is_ident {
+            let start = i;
+            i += 1;
+            while i < bytes.len() {
+                let c = bytes[i];
+                if c.is_ascii_alphanumeric() || c == b'_' || c == b'-' {
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+            let ident = &lower[start..i];
+            let stripped = ident
+                .strip_prefix("-webkit-")
+                .or_else(|| ident.strip_prefix("-moz-"))
+                .or_else(|| ident.strip_prefix("-ms-"))
+                .or_else(|| ident.strip_prefix("-o-"))
+                .or_else(|| ident.strip_prefix("-khtml-"))
+                .unwrap_or(ident);
+            let mut j = i;
+            while j < bytes.len() && (bytes[j] as char).is_ascii_whitespace() {
+                j += 1;
+            }
+            if j < bytes.len()
+                && bytes[j] == b'('
+                && (names.contains(&ident) || names.contains(&stripped))
+            {
+                return true;
+            }
+            continue;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// True when `text` uses a CSS color function outside the supported subset
+/// (`hsl()/hsla()/hwb()/lab()/lch()/oklab()/oklch()/color()/color-mix()`).
+/// The JS resolver supports these families, so the kernel reports a typed
+/// `NODE_ERR_UNSUPPORTED` row error instead of silently dropping the value.
+pub fn has_unsupported_color_function(text: &str) -> bool {
+    const NAMES: &[&str] = &[
+        "hsl", "hsla", "hwb", "lab", "lch", "oklab", "oklch", "color", "color-mix",
+    ];
+    contains_function_ident(text, NAMES)
+}
+
+/// True when `text` uses a `radial-gradient()` / `conic-gradient()` family
+/// function (including vendor-prefixed and `repeating-` forms).
+pub fn has_unsupported_gradient_function(text: &str) -> bool {
+    const NAMES: &[&str] = &[
+        "radial-gradient",
+        "repeating-radial-gradient",
+        "conic-gradient",
+        "repeating-conic-gradient",
+    ];
+    contains_function_ident(text, NAMES)
+}
+
+/// True when `text` is a 3/4-value CSS `<position>` (`object-position`), e.g.
+/// `left 10px top` or `left 10px top 20px`. The JS resolver rejects >2-token
+/// object-position (falling back to 50% 50%) but still emits a box-extras row
+/// for the declaration; the kernel fails closed with `NODE_ERR_UNSUPPORTED`.
+pub fn is_unsupported_object_position(text: &str) -> bool {
+    let tokens = split_value_tokens(trim_ws(text));
+    if tokens.len() < 3 || tokens.len() > 4 {
+        return false;
+    }
+    tokens
+        .iter()
+        .all(|t| classify_bg_position_token(t, true).is_some())
+}
+
 // ---------------------------------------------------------------------------
 // Background position/size + object-position canonicalizers
 // ---------------------------------------------------------------------------
@@ -4026,6 +4132,28 @@ mod tests {
         assert_eq!(parse_border_spacing("4px 8px", &c), Some(vec!["4px".to_string(), "8px".to_string()]));
         assert!(parse_border_spacing("8px", &c).is_some());
         assert_eq!(parse_alignment_keyword("align-items", "FLEX-START"), Some("flex-start".to_string()));
+    }
+
+    #[test]
+    fn unsupported_function_detectors() {
+        assert!(has_unsupported_color_function("hsl(120 100% 50%)"));
+        assert!(has_unsupported_color_function("HSLA(0, 100%, 50%, .5)"));
+        assert!(has_unsupported_color_function("color-mix(in srgb, red 50%, blue)"));
+        assert!(has_unsupported_color_function("linear-gradient(90deg, hsl(0 100% 50%), blue)"));
+        assert!(has_unsupported_color_function("color(display-p3 1 0 0)"));
+        assert!(!has_unsupported_color_function("#112233"));
+        assert!(!has_unsupported_color_function("rgb(1 2 3 / 50%)"));
+        assert!(!has_unsupported_color_function("rgba(1, 2, 3, 0.5)"));
+        assert!(!has_unsupported_color_function("currentcolor"));
+        assert!(!has_unsupported_color_function("url(\"color(1).png\")"));
+        assert!(has_unsupported_gradient_function("radial-gradient(circle, #ff0000, #0000ff)"));
+        assert!(has_unsupported_gradient_function("-webkit-repeating-conic-gradient(red, blue)"));
+        assert!(!has_unsupported_gradient_function("linear-gradient(90deg, red, blue)"));
+        assert!(is_unsupported_object_position("left 10px top"));
+        assert!(is_unsupported_object_position("left 10px top 20px"));
+        assert!(!is_unsupported_object_position("25% 75%"));
+        assert!(!is_unsupported_object_position("left 10px"));
+        assert!(!is_unsupported_object_position("bogus bogus bogus"));
     }
 
 }

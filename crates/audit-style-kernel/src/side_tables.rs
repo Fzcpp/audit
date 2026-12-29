@@ -227,6 +227,22 @@ pub struct ImagesRow {
     pub object_position_y: AxisPos,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct SideTablesSnapshot {
+    gradients: usize,
+    shadows: usize,
+    transforms: usize,
+    clip_shapes: usize,
+    filters: usize,
+    backdrop_filters: usize,
+    background_layers: usize,
+    text_extras: usize,
+    table_styles: usize,
+    images: usize,
+    resources: usize,
+    font_families: usize,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct SideTables {
     pub gradients: Vec<GradientRow>,
@@ -295,6 +311,40 @@ impl SideTables {
             self.table_styles.len(),
             self.images.len(),
         ]
+    }
+
+    pub fn snapshot(&self) -> SideTablesSnapshot {
+        SideTablesSnapshot {
+            gradients: self.gradients.len(),
+            shadows: self.shadows.len(),
+            transforms: self.transforms.len(),
+            clip_shapes: self.clip_shapes.len(),
+            filters: self.filters.len(),
+            backdrop_filters: self.backdrop_filters.len(),
+            background_layers: self.background_layers.len(),
+            text_extras: self.text_extras.len(),
+            table_styles: self.table_styles.len(),
+            images: self.images.len(),
+            resources: self.resources.len(),
+            font_families: self.font_families.len(),
+        }
+    }
+
+    /// Roll back rows interned since `snapshot` (used when a node's emit fails
+    /// after partially interning side rows, so no orphan rows leak into SST1).
+    pub fn restore(&mut self, snapshot: SideTablesSnapshot) {
+        self.gradients.truncate(snapshot.gradients);
+        self.shadows.truncate(snapshot.shadows);
+        self.transforms.truncate(snapshot.transforms);
+        self.clip_shapes.truncate(snapshot.clip_shapes);
+        self.filters.truncate(snapshot.filters);
+        self.backdrop_filters.truncate(snapshot.backdrop_filters);
+        self.background_layers.truncate(snapshot.background_layers);
+        self.text_extras.truncate(snapshot.text_extras);
+        self.table_styles.truncate(snapshot.table_styles);
+        self.images.truncate(snapshot.images);
+        self.resources.truncate(snapshot.resources);
+        self.font_families.truncate(snapshot.font_families);
     }
 }
 
@@ -607,5 +657,38 @@ mod tests {
         let b = serialize_side_tables(&tables);
         assert_eq!(a, b);
         assert_eq!(&a[..4], &SST1_MAGIC);
+    }
+
+    #[test]
+    fn snapshot_and_restore_roll_back_interning() {
+        let mut tables = SideTables::default();
+        let row = TextExtrasRow {
+            has_text_stroke: false,
+            text_stroke_width: 0.0,
+            text_stroke_color: [0.0; 4],
+            has_text_fill_color: false,
+            text_fill_color: [0.0; 4],
+            font_variant_numeric_mask: 1,
+            font_family_id: 0,
+            font_style: 1,
+            white_space: 1,
+            word_break: 1,
+            overflow_wrap: 1,
+            flex_basis_kind: 0,
+            flex_basis_value: 0.0,
+            flex_basis_px_term: 0.0,
+        };
+        assert_eq!(tables.intern_text_extras(row.clone()), 1);
+        assert_eq!(tables.intern_resource("https://x/a.png"), 1);
+        let snap = tables.snapshot();
+        let mut other = row;
+        other.font_style = 2;
+        assert_eq!(tables.intern_text_extras(other), 2);
+        assert_eq!(tables.intern_resource("https://x/b.png"), 2);
+        tables.restore(snap);
+        assert_eq!(tables.text_extras.len(), 1);
+        assert_eq!(tables.resources.len(), 1);
+        // interning after restore reuses ids deterministically
+        assert_eq!(tables.intern_resource("https://x/b.png"), 2);
     }
 }

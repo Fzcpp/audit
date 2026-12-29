@@ -225,6 +225,25 @@ test('M15 corpus parity: 128-word StyleRecord v2 rows + typed side tables (JS re
     Math.fround(51 / 255),
     1,
   ]);
+
+  // :has() and complex-selector state pseudos use the candidate/ancestor
+  // node's own pseudo bits (P2-1 regression).
+  const anchorIdx = byIndex.get('<div.anchor>');
+  assert.ok(anchorIdx !== undefined, 'corpus must contain <div.anchor>');
+  assert.equal(run.errors[anchorIdx], 0);
+  const anchorWords = run.records[anchorIdx];
+  assert.equal(anchorWords[93], 0x3f800000, '.anchor:has(.child:hover) color R = 1.0f32');
+  assert.equal(anchorWords[94], 0, 'color G = 0');
+  assert.equal(anchorWords[95], 0, 'color B = 0');
+  assert.equal(anchorWords[96], 0x3f800000, 'color A = 1.0f32');
+  const hostIdx = byIndex.get('<div.hover-host>');
+  assert.ok(hostIdx !== undefined, 'corpus must contain <div.hover-host>');
+  const guestIdx = byIndex.get('<div.hover-guest>');
+  assert.ok(guestIdx !== undefined, 'corpus must contain <div.hover-guest>');
+  assert.equal(run.errors[guestIdx], 0);
+  // #0a0b0c -> r = 10/255
+  const f32bits = (v) => new Uint32Array(new Float32Array([v]).buffer)[0];
+  assert.equal(run.records[guestIdx][93], f32bits(10 / 255), '.hover-host:hover .hover-guest color R = 10/255');
 });
 
 test('M15 parity assertion has teeth: a single mutated word or rule change is detected', async () => {

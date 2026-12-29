@@ -11,7 +11,7 @@ import { parseSelectorList } from '../../src/air-style/selector.mjs';
 import { encodePrecompiledRules } from '../../tools/air-compiler/precompiled-rules.mjs';
 import { doc, el } from '../air-style/helpers.mjs';
 import { encodeTree, elementNodeIndices } from './tree-encode.mjs';
-import { runKernel } from './wasm.mjs';
+import { instantiateKernel, runKernel } from './wasm.mjs';
 
 const VIEWPORT = { width: 1000, height: 800 };
 
@@ -95,4 +95,107 @@ test('M15 invalid APR1/tree inputs are rejected atomically (previous rules/tree 
   assert.equal(badRulesRun.treeStatus, 0);
   // resolve is not called when registration failed -> no output rows
   assert.equal(badRulesRun.nodeCount, 0);
+});
+
+test('M15 P2-2: out-of-slice value families fail closed (error 2, zeroed rows)', async () => {
+  const cases = [
+    ['hsl', { color: 'hsl(120 100% 50%)' }],
+    ['hwb', { 'background-color': 'hwb(120 0% 0%)' }],
+    ['lab', { color: 'lab(50% 40 59.5)' }],
+    ['mix', { color: 'color-mix(in srgb, red 50%, blue)' }],
+    ['colorfn', { color: 'color(display-p3 1 0 0)' }],
+    ['radial', { 'background-image': 'radial-gradient(circle, #ff0000, #0000ff)' }],
+    ['radial-rep', { 'background-image': 'repeating-radial-gradient(circle, red, blue 10px)' }],
+    ['conic', { 'background-image': 'conic-gradient(red, blue)' }],
+    ['objpos3', { 'object-position': 'left 10px top' }],
+    ['objpos4', { 'object-position': 'left 10px top 20px' }],
+    ['hsl-stop', { 'background-image': 'linear-gradient(90deg, hsl(0 100% 50%), blue)' }],
+    ['hsl-shadow', { 'box-shadow': '1px 1px hsl(0 100% 50%)' }],
+    ['hsl-border', { border: '1px solid hsl(0 100% 50%)' }],
+    ['hsl-fill', { 'text-fill-color': 'hsl(0 100% 50%)' }],
+  ];
+  const rules = cases.map(([cls, declarations], i) => ({
+    selector: '.' + cls,
+    declarations,
+    index: i,
+  }));
+  const root = doc(cases.map(([cls]) => el('div', { className: cls })));
+  const run = await runKernel(
+    rulesToApr1(rules.map(({ selector, declarations, index }) => ({ selector, declarations, index }))),
+    encodeTree(root, { viewport: VIEWPORT }),
+  );
+  assert.equal(run.status, 0);
+  const byClass = new Map();
+  for (const { node, index } of elementNodeIndices(root)) {
+    byClass.set(node.className, index);
+  }
+  for (const [cls] of cases) {
+    const idx = byClass.get(cls);
+    assert.equal(run.errors[idx], 2, `${cls} must report NODE_ERR_UNSUPPORTED`);
+    assert.ok(run.records[idx].every((w) => w === 0), `${cls} record must be zeroed`);
+  }
+});
+
+test('M15 P2-2: parity-safe invalid values keep error 0 (JS drop/default semantics)', async () => {
+  const rules = [
+    { selector: '.env-pad', declarations: { 'padding-left': 'env(safe-area-inset-left)' } },
+    { selector: '.bad-unit', declarations: { width: '2rch' } },
+    { selector: '.table-bad', declarations: { 'caption-side': 'top-outside' } },
+  ];
+  const root = doc([
+    el('div', { className: 'env-pad' }),
+    el('div', { className: 'bad-unit' }),
+    el('div', { className: 'table-bad' }),
+  ]);
+  const run = await runKernel(rulesToApr1(rules), encodeTree(root, { viewport: VIEWPORT }));
+  assert.equal(run.status, 0);
+  const byClass = new Map();
+  for (const { node, index } of elementNodeIndices(root)) {
+    byClass.set(node.className, index);
+  }
+  for (const cls of ['env-pad', 'bad-unit', 'table-bad']) {
+    assert.equal(run.errors[byClass.get(cls)], 0, `${cls} stays parity-safe (error 0)`);
+  }
+});
+
+test('M15 P2-2: mid-emit error rolls back interned side rows (no orphans in SST1)', async () => {
+  const rules = [
+    {
+      selector: '.orphan',
+      declarations: {
+        'background-image': 'linear-gradient(90deg, #ff0000, #00ff00)',
+        'background-position': 'left 10px top',
+      },
+    },
+  ];
+  const root = doc([el('div', { className: 'orphan' })]);
+  const run = await runKernel(rulesToApr1(rules), encodeTree(root, { viewport: VIEWPORT }));
+  assert.equal(run.status, 0);
+  assert.equal(run.errors[1], 2, '3/4-value background-position reports error 2');
+  assert.ok(run.records[1].every((w) => w === 0), 'record must stay zeroed');
+  assert.deepEqual(run.sideTables.gradients, [], 'no orphan gradient row after rollback');
+  assert.deepEqual(run.sideTables.backgroundLayers, [], 'no orphan backgroundLayers row');
+  assert.deepEqual(run.sideTables.images, [], 'no orphan images row');
+  assert.deepEqual(run.sideTables.textExtras, [], 'no orphan textExtras row');
+});
+
+test('M15 P2-3: ABI bounds check returns status 11 for out-of-bounds ptr/len', async () => {
+  const instance = await instantiateKernel();
+  const ex = instance.exports;
+  const session = ex.air_style_session_new();
+  try {
+    const memBytes = ex.memory.buffer.byteLength;
+    assert.equal(ex.air_style_register_rules(session, memBytes + 16, 8), 11, 'ptr beyond memory -> 11');
+    assert.equal(ex.air_style_register_rules(session, 0xfffffff0, 64), 11, 'u32 overflow -> 11');
+    assert.equal(ex.air_style_register_rules(session, memBytes - 2, 4), 11, 'ptr+len crosses end -> 11');
+    assert.equal(ex.air_style_set_tree(session, memBytes, 1), 11, 'set_tree OOB -> 11');
+    assert.equal(ex.air_style_set_tree(session, 0xffffffff, 2), 11, 'set_tree overflow -> 11');
+    assert.equal(ex.air_style_register_rules(0, memBytes + 16, 8), 10, 'bad handle is reported first');
+    const ptr = ex.air_style_input_ensure(16);
+    assert.notEqual(ptr, 0);
+    assert.equal(ex.air_style_input_ptr(), ptr, 'air_style_input_ptr mirrors input_ensure');
+    assert.equal(ex.air_style_register_rules(session, 999999999, 0), 1, 'len 0 is an empty (truncated) APR1 blob');
+  } finally {
+    ex.air_style_session_free(session);
+  }
 });

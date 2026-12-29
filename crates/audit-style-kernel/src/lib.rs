@@ -39,6 +39,7 @@ pub struct KernelSession {
 
 pub const STATUS_OK: u32 = 0;
 pub const STATUS_BAD_HANDLE: u32 = 10;
+pub const STATUS_OUT_OF_BOUNDS: u32 = 11;
 pub const STATUS_RULES_NOT_SET: u32 = 20;
 pub const STATUS_TREE_NOT_SET: u32 = 21;
 pub const TREE_ERROR_BASE: u32 = 100;

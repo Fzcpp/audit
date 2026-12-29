@@ -5,10 +5,14 @@
 //!   air_style_session_new() -> u32 (1-based handle) / 0 on failure
 //!   air_style_session_free(handle)
 //!   air_style_input_ensure(len: u32) -> u32 (pointer to shared input scratch)
+//!   air_style_input_ptr() -> u32 (current pointer of the shared input scratch;
+//!       re-read `memory.buffer` after any call that may grow memory)
 //!   air_style_register_rules(handle, ptr, len) -> u32 (0 ok, 1..9 APR1 error,
-//!       10 bad handle, 11 out-of-bounds)
+//!       10 bad handle, 11 out-of-bounds: ptr+len is bounds-checked against the
+//!       wasm linear memory length; bad handle is reported before the bounds
+//!       check)
 //!   air_style_set_tree(handle, ptr, len) -> u32 (0 ok, 100..106 AST1 error,
-//!       10 bad handle, 11 out-of-bounds)
+//!       10 bad handle, 11 out-of-bounds as above)
 //!   air_style_resolve(handle) -> u32 (0 ok, 10 bad handle, 20 rules not set,
 //!       21 tree not set)
 //!   air_style_node_count(handle) -> u32
@@ -25,10 +29,44 @@
 //! that may grow memory.
 
 use crate::side_tables::SIDE_TABLE_COUNT;
-use crate::{KernelSession, STATUS_BAD_HANDLE, STATUS_OK, TREE_ERROR_BASE};
+use crate::{KernelSession, STATUS_BAD_HANDLE, STATUS_OK, STATUS_OUT_OF_BOUNDS, TREE_ERROR_BASE};
 
 static mut SESSIONS: Vec<Option<KernelSession>> = Vec::new();
 static mut INPUT: Vec<u8> = Vec::new();
+
+#[cfg(target_arch = "wasm32")]
+fn linear_memory_len() -> usize {
+    core::arch::wasm32::memory_size(0) * 65536
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn linear_memory_len() -> usize {
+    // Native test builds have no wasm linear memory; the ABI bounds check is
+    // only meaningful for the wasm32 artifact (checked by the Node tests).
+    usize::MAX
+}
+
+fn input_slice<'a>(ptr: u32, len: u32) -> Option<&'a [u8]> {
+    if len == 0 {
+        return Some(&[]);
+    }
+    let start = ptr as usize;
+    let end = start.checked_add(len as usize)?;
+    if end > linear_memory_len() {
+        return None;
+    }
+    Some(unsafe { std::slice::from_raw_parts(start as *const u8, len as usize) })
+}
+
+fn has_session(handle: u32) -> bool {
+    if handle == 0 {
+        return false;
+    }
+    sessions()
+        .get((handle - 1) as usize)
+        .map(|slot| slot.is_some())
+        .unwrap_or(false)
+}
 
 fn sessions() -> &'static mut Vec<Option<KernelSession>> {
     unsafe { &mut *std::ptr::addr_of_mut!(SESSIONS) }
@@ -97,12 +135,12 @@ pub extern "C" fn air_style_input_ptr() -> u32 {
 
 #[no_mangle]
 pub extern "C" fn air_style_register_rules(handle: u32, ptr: u32, len: u32) -> u32 {
-    let bytes: &[u8] = unsafe {
-        if len == 0 {
-            &[]
-        } else {
-            std::slice::from_raw_parts(ptr as usize as *const u8, len as usize)
-        }
+    if !has_session(handle) {
+        return STATUS_BAD_HANDLE;
+    }
+    let bytes: &[u8] = match input_slice(ptr, len) {
+        Some(b) => b,
+        None => return STATUS_OUT_OF_BOUNDS,
     };
     match with_session(handle, |session| match session.register_rules(bytes) {
         Ok(()) => STATUS_OK,
@@ -115,12 +153,12 @@ pub extern "C" fn air_style_register_rules(handle: u32, ptr: u32, len: u32) -> u
 
 #[no_mangle]
 pub extern "C" fn air_style_set_tree(handle: u32, ptr: u32, len: u32) -> u32 {
-    let bytes: &[u8] = unsafe {
-        if len == 0 {
-            &[]
-        } else {
-            std::slice::from_raw_parts(ptr as usize as *const u8, len as usize)
-        }
+    if !has_session(handle) {
+        return STATUS_BAD_HANDLE;
+    }
+    let bytes: &[u8] = match input_slice(ptr, len) {
+        Some(b) => b,
+        None => return STATUS_OUT_OF_BOUNDS,
     };
     match with_session(handle, |session| match session.set_tree(bytes) {
         Ok(()) => STATUS_OK,
