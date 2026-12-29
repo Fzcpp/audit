@@ -8,6 +8,11 @@
  *   - the 128-word StyleRecord v2 words and ref-word map per element;
  *   - the interner string pools (resources/fontFamilies/keyframes/
  *     properties/gridLineNames) in intern order;
+ *   - the UST1 (rev-1) pins translated from the ASV2 stream via
+ *     `asv2ToUst1`: `nonCanonical` in runtime insertion order (flags bit0
+ *     clear) and the separate `canonical` form (sorted/deduped rows and
+ *     strings, remapped refs, flags bit0 set), both decode/re-encode fixed
+ *     points with row counts matching the ASV2 fixture;
  *   - byte determinism: a from-scratch re-resolve reproduces identical
  *     bytes, and a warm re-resolve on the same resolver reuses the cached
  *     words without interning new rows;
@@ -55,6 +60,13 @@ import {
   encodeSideTablesV2,
 } from '../../src/air-contracts/style-side-tables.mjs';
 import { STYLE_RECORD_V2_STRIDE_WORDS } from '../../src/air-contracts/style-record-v2.mjs';
+import {
+  UST1_FLAG_CANONICAL_SORTED_ROWS,
+  UST1_FLAG_HAS_STRING_POOL,
+  asv2ToUst1,
+  decodeUst1,
+  encodeUst1,
+} from '../../src/air-contracts/ust1-codec.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const goldenDir = join(here, 'golden');
@@ -72,6 +84,78 @@ function bytesEqual(a, b) {
   if (a.length !== b.length) return false;
   for (let i = 0; i < a.length; i += 1) if (a[i] !== b[i]) return false;
   return true;
+}
+
+function withUst1Sha(ust1) {
+  return {
+    nonCanonical: {
+      ...ust1.nonCanonical,
+      sha256: sha256Hex(base64ToBytes(ust1.nonCanonical.base64)),
+    },
+    canonical: {
+      ...ust1.canonical,
+      sha256: sha256Hex(base64ToBytes(ust1.canonical.base64)),
+    },
+  };
+}
+
+/**
+ * Assert one UST1 pin against its committed golden copy and return the
+ * decoded payload. The pin must be a decode/re-encode fixed point; the
+ * non-canonical form keeps flags bit0 clear, the canonical form sets it and
+ * has strictly ascending UTF-8 strings. Both forms must carry the same row
+ * counts as the ASV2 fixture.
+ */
+function assertUst1Pin(pin, goldenPin, label, expectedTableCounts, { canonical, canonicalBytes }) {
+  assert.ok(goldenPin, `${label}: golden UST1 pin exists`);
+  assert.equal(pin.bytes, goldenPin.bytes, `${label}: UST1 byte length`);
+  const bytes = base64ToBytes(pin.base64);
+  const goldenBytes = base64ToBytes(goldenPin.base64);
+  assert.ok(bytesEqual(bytes, goldenBytes), `${label}: UST1 bytes differ from golden fixture`);
+  assert.equal(sha256Hex(bytes), goldenPin.sha256, `${label}: UST1 sha256`);
+  assert.equal(pin.flags, goldenPin.flags, `${label}: UST1 flags`);
+  assert.deepEqual(pin.strings, goldenPin.strings, `${label}: UST1 strings`);
+
+  const decoded = decodeUst1(bytes);
+  assert.equal(decoded.header.flags, pin.flags, `${label}: decoded flags mirror pin`);
+  assert.deepEqual(decoded.strings, pin.strings, `${label}: decoded strings mirror pin`);
+  for (const kind of SIDE_TABLE_KIND) {
+    assert.equal(decoded.tables[kind].length, expectedTableCounts[kind], `${label}: UST1 ${kind} row count`);
+  }
+  const canonicalFlag = decoded.header.flags & UST1_FLAG_CANONICAL_SORTED_ROWS;
+  const poolFlag = decoded.header.flags & UST1_FLAG_HAS_STRING_POOL;
+  assert.equal(canonicalFlag, canonical ? UST1_FLAG_CANONICAL_SORTED_ROWS : 0, `${label}: flags bit0`);
+  assert.equal(poolFlag, decoded.strings.length > 0 ? UST1_FLAG_HAS_STRING_POOL : 0, `${label}: flags bit1`);
+  if (canonical) {
+    for (let i = 1; i < decoded.strings.length; i += 1) {
+      const prev = Buffer.from(decoded.strings[i - 1], 'utf8');
+      const next = Buffer.from(decoded.strings[i], 'utf8');
+      assert.ok(Buffer.compare(prev, next) < 0, `${label}: strings strictly ascending by UTF-8 bytes at ${i}`);
+    }
+  }
+  // Decode/re-encode fixed points: the non-canonical form re-encodes in its
+  // stream order, the canonical form is canonical-stable, canonicalizing the
+  // non-canonical pin reproduces the canonical pin, and re-encoding the
+  // canonical decode without the flag is a stable non-canonical stream.
+  if (canonical) {
+    assert.ok(
+      bytesEqual(encodeUst1(decoded, { canonical: true }), bytes),
+      `${label}: canonical re-encode fixed point`,
+    );
+    const rePlain = encodeUst1(decoded);
+    assert.equal((decodeUst1(rePlain).header.flags & UST1_FLAG_CANONICAL_SORTED_ROWS), 0, `${label}: plain re-encode clears flag bit0`);
+    assert.deepEqual(decodeUst1(rePlain).tables, decoded.tables, `${label}: plain re-encode preserves content`);
+    assert.ok(bytesEqual(encodeUst1(decodeUst1(rePlain)), rePlain), `${label}: plain re-encode is a fixed point`);
+  } else {
+    assert.ok(bytesEqual(encodeUst1(decoded), bytes), `${label}: non-canonical re-encode fixed point`);
+    if (canonicalBytes) {
+      assert.ok(
+        bytesEqual(encodeUst1(decoded, { canonical: true }), canonicalBytes),
+        `${label}: canonicalizing the non-canonical pin matches the canonical pin`,
+      );
+    }
+  }
+  return { bytes, decoded };
 }
 
 const manifest = readGolden('manifest.json');
@@ -149,6 +233,63 @@ for (const corpusCase of CORPUS_CASES) {
     assert.equal(bytes.length % 4, 0, `${corpusCase.id}: ASV2 stream is word aligned`);
 
     assert.deepEqual(snapshot.internerPools, golden.internerPools, `${corpusCase.id}: interner pools`);
+
+    // UST1 (rev-1) pins: non-canonical insertion order + separate canonical form.
+    assert.deepEqual(withUst1Sha(snapshot.ust1), golden.ust1, `${corpusCase.id}: UST1 pins`);
+    assert.equal(manifestEntry.ust1Bytes, golden.ust1.nonCanonical.bytes, `${corpusCase.id}: manifest ust1Bytes`);
+    assert.equal(manifestEntry.ust1Sha256, golden.ust1.nonCanonical.sha256, `${corpusCase.id}: manifest ust1Sha256`);
+    assert.equal(
+      manifestEntry.ust1CanonicalBytes,
+      golden.ust1.canonical.bytes,
+      `${corpusCase.id}: manifest ust1CanonicalBytes`,
+    );
+    assert.equal(
+      manifestEntry.ust1CanonicalSha256,
+      golden.ust1.canonical.sha256,
+      `${corpusCase.id}: manifest ust1CanonicalSha256`,
+    );
+    const canonicalPin = assertUst1Pin(
+      snapshot.ust1.nonCanonical,
+      golden.ust1.nonCanonical,
+      `${corpusCase.id} non-canonical`,
+      snapshot.tableCounts,
+      { canonical: false, canonicalBytes: base64ToBytes(snapshot.ust1.canonical.base64) },
+    );
+    const canonicalForm = assertUst1Pin(
+      snapshot.ust1.canonical,
+      golden.ust1.canonical,
+      `${corpusCase.id} canonical`,
+      snapshot.tableCounts,
+      { canonical: true },
+    );
+    assert.notEqual(
+      sha256Hex(canonicalPin.bytes),
+      sha256Hex(canonicalForm.bytes),
+      `${corpusCase.id}: non-canonical and canonical pins differ`,
+    );
+    // Canonicalization only reorders/dedups; the logical string set is unchanged.
+    assert.deepEqual(
+      [...canonicalForm.decoded.strings].sort(),
+      [...canonicalPin.decoded.strings].sort(),
+      `${corpusCase.id}: canonical keeps the string set`,
+    );
+    // The pin re-derives from the pinned ASV2 stream and interner pools.
+    const asv2Bytes = base64ToBytes(golden.asv2Base64);
+    const stringPools = {};
+    for (const [poolName, entries] of Object.entries(golden.internerPools)) {
+      if (entries.length === 0) continue;
+      const pool = new Array(entries[entries.length - 1][1] + 1);
+      for (const [value, id] of entries) pool[id] = value;
+      stringPools[poolName] = pool;
+    }
+    assert.ok(
+      bytesEqual(asv2ToUst1(asv2Bytes, { stringPools }), canonicalPin.bytes),
+      `${corpusCase.id}: non-canonical UST1 pin re-derives from the pinned ASV2 stream`,
+    );
+    assert.ok(
+      bytesEqual(asv2ToUst1(asv2Bytes, { stringPools, canonical: true }), canonicalForm.bytes),
+      `${corpusCase.id}: canonical UST1 pin re-derives from the pinned ASV2 stream`,
+    );
   });
 }
 
@@ -169,6 +310,42 @@ test('ust1 golden supplementary typed rows match the committed fixture', () => {
   assert.equal(anim.entries[0].easingKind, 4, 'linearStops easing kind');
   assert.deepEqual(anim.entries[0].easingStops, [0, 0, 0.5, 2, 1, 1]);
   assert.deepEqual(snapshot.tables.clipShapes.map((r) => r.kind), [5, 6], 'rect then xywh clip kinds');
+
+  // UST1 (rev-1) pins: the raw keyframesRef=11 resolves through the pinned
+  // synthetic pool; non-canonical and canonical pins are both decode/encode
+  // fixed points and re-derive from the pinned ASV2 stream.
+  assert.deepEqual(golden.ust1StringPools, { keyframes: { 11: 'supp-keyframes-11' } });
+  assert.deepEqual(withUst1Sha(snapshot.ust1), golden.ust1, 'supplementary: UST1 pins');
+  assert.equal(manifest.supplementary.ust1Bytes, golden.ust1.nonCanonical.bytes);
+  assert.equal(manifest.supplementary.ust1Sha256, golden.ust1.nonCanonical.sha256);
+  assert.equal(manifest.supplementary.ust1CanonicalBytes, golden.ust1.canonical.bytes);
+  assert.equal(manifest.supplementary.ust1CanonicalSha256, golden.ust1.canonical.sha256);
+  const nc = assertUst1Pin(
+    snapshot.ust1.nonCanonical,
+    golden.ust1.nonCanonical,
+    'supplementary non-canonical',
+    snapshot.tableCounts,
+    { canonical: false, canonicalBytes: base64ToBytes(snapshot.ust1.canonical.base64) },
+  );
+  const cn = assertUst1Pin(
+    snapshot.ust1.canonical,
+    golden.ust1.canonical,
+    'supplementary canonical',
+    snapshot.tableCounts,
+    { canonical: true },
+  );
+  assert.deepEqual(nc.decoded.strings, ['supp-keyframes-11']);
+  assert.deepEqual(cn.decoded.strings, ['supp-keyframes-11']);
+  assert.equal(nc.decoded.header.flags, UST1_FLAG_HAS_STRING_POOL);
+  assert.equal(cn.decoded.header.flags, UST1_FLAG_HAS_STRING_POOL | UST1_FLAG_CANONICAL_SORTED_ROWS);
+  assert.ok(
+    bytesEqual(asv2ToUst1(bytes, { stringPools: golden.ust1StringPools }), nc.bytes),
+    'supplementary: non-canonical UST1 pin re-derives from the pinned ASV2 stream',
+  );
+  assert.ok(
+    bytesEqual(asv2ToUst1(bytes, { stringPools: golden.ust1StringPools, canonical: true }), cn.bytes),
+    'supplementary: canonical UST1 pin re-derives from the pinned ASV2 stream',
+  );
 });
 
 test('ust1 determinism: from-scratch re-resolution reproduces identical bytes and words', () => {
@@ -178,6 +355,7 @@ test('ust1 determinism: from-scratch re-resolution reproduces identical bytes an
     assert.equal(second.asv2Base64, first.asv2Base64, `${corpusCase.id}: ASV2 bytes are deterministic`);
     assert.deepEqual(second.records, first.records, `${corpusCase.id}: records are deterministic`);
     assert.deepEqual(second.internerPools, first.internerPools, `${corpusCase.id}: pools are deterministic`);
+    assert.deepEqual(second.ust1, first.ust1, `${corpusCase.id}: UST1 pins are deterministic`);
   }
 });
 

@@ -14,6 +14,16 @@
  *                        attaches to the tables container (resources,
  *                        fontFamilies, keyframes, properties, gridLineNames);
  *                        ids are 1-based in first-intern order, 0 = none.
+ *   - `ust1`           — UST1 (rev-1) pins translated from the ASV2 stream
+ *                        with `asv2ToUst1`:
+ *                          `nonCanonical` — runtime insertion order (rows in
+ *                            table insertion order, string pool in first-use
+ *                            translation order, header flags bit0 clear);
+ *                          `canonical` — canonical form (sorted/deduped rows
+ *                            and strings, remapped StringIds and cross-table
+ *                            refs, header flags bit0 set).
+ *                        Each pin carries base64, byte length, header flags
+ *                        and the decoded string pool.
  *
  * Corpus design: cases are chosen so that, collectively, every one of the
  * 12 typed side tables (`SIDE_TABLE_KIND`) receives at least one row via
@@ -53,6 +63,10 @@ import {
 } from '../../src/air-contracts/style-side-tables.mjs';
 import { getStyleRecordV2Interner } from '../../src/air-style/style-record-v2-emit.mjs';
 import { STYLE_RECORD_V2_STRIDE_WORDS } from '../../src/air-contracts/style-record-v2.mjs';
+import {
+  asv2ToUst1,
+  decodeUst1,
+} from '../../src/air-contracts/ust1-codec.mjs';
 
 export const CORPUS_VIEWPORT = Object.freeze({ width: 1000, height: 800 });
 
@@ -548,6 +562,52 @@ export function base64ToBytes(text) {
 }
 
 /**
+ * 1-based string pool arrays for `asv2ToUst1` from the tables' interner pools
+ * (only non-empty pools are emitted; sparse ids stay holes).
+ */
+export function ust1StringPoolsOf(tables) {
+  const pools = {};
+  for (const [poolName, entries] of Object.entries(internerPoolsOf(tables))) {
+    if (entries.length === 0) continue;
+    const lastId = entries[entries.length - 1][1];
+    const pool = new Array(lastId + 1);
+    for (const [value, id] of entries) pool[id] = value;
+    pools[poolName] = pool;
+  }
+  return pools;
+}
+
+/**
+ * Supplementary typed rows carry raw ASV2 numeric ids without an interner.
+ * Their only nonzero StringId is the animations entry `keyframesRef: 11`, so
+ * the UST1 pin resolves it through this explicit synthetic pool.
+ */
+export const SUPPLEMENTARY_UST1_STRING_POOLS = Object.freeze({
+  keyframes: Object.freeze({ 11: 'supp-keyframes-11' }),
+});
+
+function ust1PinOf(bytes) {
+  const decoded = decodeUst1(bytes);
+  return {
+    base64: bytesToBase64(bytes),
+    bytes: bytes.length,
+    flags: decoded.header.flags,
+    strings: decoded.strings,
+  };
+}
+
+/**
+ * UST1 (rev-1) pins for one ASV2 stream: runtime insertion order
+ * (`nonCanonical`) plus the separate canonical form.
+ */
+export function serializeUst1Pins(asv2Bytes, stringPools) {
+  return {
+    nonCanonical: ust1PinOf(asv2ToUst1(asv2Bytes, { stringPools })),
+    canonical: ust1PinOf(asv2ToUst1(asv2Bytes, { stringPools, canonical: true })),
+  };
+}
+
+/**
  * Full serialized snapshot of one corpus case: the ASV2 stream plus the
  * style records and interner pools, in the exact JSON shape committed
  * under `golden/`. `asv2Sha256` is filled in by the caller (the corpus
@@ -570,6 +630,7 @@ export function serializeCase(corpusCase) {
     internerPools: internerPoolsOf(tables),
     asv2Base64: bytesToBase64(asv2),
     asv2Bytes: asv2.length,
+    ust1: serializeUst1Pins(asv2, ust1StringPoolsOf(tables)),
   };
 }
 
@@ -590,6 +651,8 @@ export function serializeSupplementary() {
     tables: JSON.parse(JSON.stringify(tables)),
     asv2Base64: bytesToBase64(asv2),
     asv2Bytes: asv2.length,
+    ust1StringPools: JSON.parse(JSON.stringify(SUPPLEMENTARY_UST1_STRING_POOLS)),
+    ust1: serializeUst1Pins(asv2, SUPPLEMENTARY_UST1_STRING_POOLS),
   };
 }
 

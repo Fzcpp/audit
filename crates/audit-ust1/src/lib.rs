@@ -7,7 +7,10 @@
 //!
 //! See `README.md` for the complete binary layout and field order.
 
-#![forbid(unsafe_code)]
+// `#[no_mangle]` in `wasm_abi` counts as unsafe code under the `unsafe_code`
+// lint, so the crate denies `unsafe` everywhere and allows the lint only on
+// that export module (which contains no unsafe blocks or raw-pointer reads).
+#![deny(unsafe_code)]
 
 mod canonical;
 pub mod checksum;
@@ -18,6 +21,8 @@ pub mod encode;
 pub mod error;
 pub mod types;
 pub mod validate;
+#[allow(unsafe_code)]
+pub mod wasm_abi;
 
 pub use canonical::canonicalize;
 pub use checksum::{compute_checksum, fnv1a32, update_checksum};
