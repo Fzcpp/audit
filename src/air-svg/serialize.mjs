@@ -169,6 +169,12 @@ const SVG_LOCAL_NAME_RE = /^[A-Za-z][A-Za-z0-9._-]*$/;
 const XML_ATTR_NAME_RE = /^[A-Za-z_][A-Za-z0-9._-]*(?::[A-Za-z_][A-Za-z0-9._-]*)?$/;
 const ALLOWED_XML_ATTRS = new Set(['xml:lang', 'xml:space', 'xml:id']);
 const CSS_PROP_NAME_RE = /^(?:--[A-Za-z0-9_-]+|-?[A-Za-z][A-Za-z0-9-]*)$/;
+// M22 hot-path: shared regexes for the per-element/per-attribute sanitizer
+// scans (no /g flag, so .test() carries no lastIndex state between calls).
+const VAR_TOKEN_RE = /var\(/i;
+const UNSAFE_ATTR_TOKEN_RE = /(?:javascript|vbscript|livescript)\s*:|@import|expression\s*\(|(?:url|image(?:-set)?|src)\s*\(/i;
+const TEXT_ESCAPE_MAP = Object.freeze({ '&': '&amp;', '<': '&lt;', '>': '&gt;' });
+const ATTR_ESCAPE_MAP = Object.freeze({ '&': '&amp;', '"': '&quot;', '<': '&lt;' });
 
 const URL_ATTRS = new Set([
   'href', 'xlink:href', 'src', 'action', 'formaction', 'poster',
@@ -460,17 +466,17 @@ function xmlSafeText(value) {
 // text* now yields the double-escaped form — callers must
 // parse/standard-decode first if they want the fixed point.
 function escapeText(s) {
-  return xmlSafeText(s)
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;');
+  const safe = xmlSafeText(s);
+  // M22 hot-path: one pass over the already-cleaned string. Every other
+  // character passes through unchanged, so this reproduces the chained
+  // &/</> replacements byte-for-byte (including re-escaping a stored
+  // literal `&amp;` sequence exactly once via the `&` branch).
+  return safe.replace(/[&<>]/g, (ch) => TEXT_ESCAPE_MAP[ch]);
 }
 
 function escapeAttr(s) {
-  return xmlSafeText(s)
-    .replace(/&/g, '&amp;')
-    .replace(/"/g, '&quot;')
-    .replace(/</g, '&lt;');
+  const safe = xmlSafeText(s);
+  return safe.replace(/[&"<]/g, (ch) => ATTR_ESCAPE_MAP[ch]);
 }
 
 function clamp01(n) {
@@ -808,10 +814,16 @@ function attrEntries(node) {
     let names = null;
     try { names = getNames.call(node); } catch { names = null; }
     if (Array.isArray(names)) {
+      // M22 hot-path: one guarded getAttribute binding for the whole loop
+      // (duck-typed nodes may expose getAttribute only as a getter; the
+      // previous per-name re-read re-probed it for every attribute).
+      let getAttr = null;
+      try { getAttr = typeof node.getAttribute === 'function' ? node.getAttribute : null; }
+      catch { getAttr = null; }
       for (const name of names) {
         let v = '';
         try {
-          v = typeof node.getAttribute === 'function' ? node.getAttribute(name) : '';
+          v = getAttr ? getAttr.call(node, name) : '';
         } catch { v = ''; }
         out.push([name, v ?? '']);
       }
@@ -826,9 +838,51 @@ function attrEntries(node) {
 }
 
 function nodeAttrValue(node, lowerName) {
-  for (const [k, v] of attrEntries(node)) {
-    if (String(k).toLowerCase() === lowerName) {
-      return xmlSafeText(v == null ? '' : v);
+  // M22 hot-path: single-attribute lookup reads the map directly instead of
+  // materializing every attrEntries pair (the paint-fallback recovery and
+  // inherited-reset walks call this per property). Friendly names
+  // (lowerName is always lowercase at call sites) match case-insensitively
+  // over _attrs first, then attributes, exactly like attrEntries.
+  const keyed = (key) => {
+    let v;
+    try { v = node ? node[key] : undefined; } catch { return null; }
+    if (!(v instanceof Map)) return null;
+    if (v.has(lowerName)) return v.get(lowerName);
+    for (const [k, value] of v) {
+      if (String(k).toLowerCase() === lowerName) return value;
+    }
+    return null;
+  };
+  let found = keyed('_attrs');
+  if (found === null) found = keyed('attributes');
+  if (found !== null) return xmlSafeText(found == null ? '' : found);
+  // Fall back to the getAttributeNames/getAttribute channel (nodeAttrValue
+  // previously reached it through attrEntries when no Map existed).
+  let getNames = null;
+  try { getNames = node ? node.getAttributeNames : null; } catch { getNames = null; }
+  if (typeof getNames === 'function') {
+    let names = null;
+    try { names = getNames.call(node); } catch { names = null; }
+    if (Array.isArray(names)) {
+      let getAttr = null;
+      try { getAttr = typeof node.getAttribute === 'function' ? node.getAttribute : null; }
+      catch { getAttr = null; }
+      for (const name of names) {
+        if (String(name).toLowerCase() !== lowerName) continue;
+        let v = '';
+        try { v = getAttr ? getAttr.call(node, name) : ''; } catch { v = ''; }
+        return xmlSafeText(v == null ? '' : v);
+      }
+    }
+    return null;
+  }
+  let attrsObj = null;
+  try { attrsObj = node ? node.attributes : null; } catch { attrsObj = null; }
+  if (attrsObj && typeof attrsObj === 'object' && !(attrsObj instanceof Map)) {
+    for (const k of Object.keys(attrsObj)) {
+      if (String(k).toLowerCase() === lowerName) {
+        return xmlSafeText(attrsObj[k] == null ? '' : attrsObj[k]);
+      }
     }
   }
   return null;
@@ -1918,6 +1972,19 @@ function isSafeAttrValue(nameLower, rawValue) {
   }
   const probe = normalizeUrlProbe(value);
   if (/^(?:javascript|vbscript|livescript)\s*:/i.test(probe)) return false;
+  // M22 hot-path: an ordinary attribute value (id, class, d, width, … — the
+  // bulk of every svg) needs no CSS tokenization when its probe carries none
+  // of the token classes the scan below guards against AND the value equals
+  // the probe, so no control characters were stripped. decodeCssForScan only
+  // matters when the value embeds `/*`/`*/` or a backslash escape (an escaped
+  // or comment-joined token must still decode for comparison), and a value
+  // that is unchanged by decoding cannot hide a token the probe scan missed.
+  // The shortcut result is identical: no url( -> no urls -> not malformed,
+  // and no image-set/image/src( -> cssResourceFunctionsAreSafe stays true.
+  if (value === probe && !UNSAFE_ATTR_TOKEN_RE.test(probe)
+    && !probe.includes('/*') && !probe.includes('\\')) {
+    return true;
+  }
   const decoded = decodeCssForScan(value);
   if (/@import\b/i.test(decoded)) return false;
   if (/(?:javascript|vbscript|livescript)\s*:/i.test(decoded)) return false;
@@ -2123,6 +2190,41 @@ function declValue(decls, propLower) {
     if (decls[i].prop.toLowerCase() === propLower) return decls[i].value;
   }
   return null;
+}
+
+// M22 hot-path: index the sanitized inline declarations once per element.
+// serializeElement probes winningInlineDecl/declValue for the same props up
+// to a dozen times (opacity, display, fold set, paint/alpha state), and each
+// probe rescanned the array with a fresh toLowerCase per entry. The index
+// keeps the exact winners (last wins at equal importance, !important wins
+// overall) and the last value per prop, keyed by already-lowercased prop.
+function buildDeclIndex(decls) {
+  const winners = new Map();
+  const lastValue = new Map();
+  for (const d of decls || []) {
+    if (!d || typeof d.prop !== 'string') continue;
+    const lower = d.prop.toLowerCase();
+    lastValue.set(lower, d.value);
+    const best = winners.get(lower);
+    if (!best) {
+      winners.set(lower, d);
+    } else if (d.important && !best.important) {
+      winners.set(lower, d);
+    } else if (d.important === best.important) {
+      winners.set(lower, d);
+    }
+  }
+  return { winners, lastValue, hasCustom: [...lastValue.keys()].some((k) => k.startsWith('--')) };
+}
+
+function winnerOf(index, propLower) {
+  return index && index.winners ? (index.winners.get(propLower) || null) : null;
+}
+
+function lastValueOf(index, propLower) {
+  return index && index.lastValue && index.lastValue.has(propLower)
+    ? index.lastValue.get(propLower)
+    : null;
 }
 
 function winningInlineDecl(decls, propLower) {
@@ -2494,18 +2596,13 @@ function resolveInheritedResetValue(resolver, node, prop) {
   return CSS_INITIAL_VALUES[prop];
 }
 
-function readResolverResets(resolver, node, entry) {
+function computeResolverResets(resolver, node, entry, candidates) {
   if (!entry || !(entry.effective instanceof Map)) return null;
+  if (candidates === null) return null;
   const effective = entry.effective;
   const pending = RESET_CAPABLE_PROPS.filter((prop) => !effective.has(prop));
   if (pending.length === 0) return null;
   const wanted = new Set(pending);
-  let candidates;
-  try {
-    candidates = collectResolverCandidates(resolver, node);
-  } catch {
-    return null;
-  }
   const winners = new Map();
   for (const candidate of candidates) {
     if (!wanted.has(candidate.prop)) continue;
@@ -2530,17 +2627,11 @@ function readResolverResets(resolver, node, entry) {
 // M720: which bake props have a winning *direct* declaration (rule or
 // inline) on this element, reusing the reset candidate walk. Returns null
 // when the walk cannot run; callers then keep the pre-M720 behavior.
-function readResolverDirectCascades(resolver, node, entry) {
+function computeResolverDirectCascades(entry, candidates) {
   if (!entry || !(entry.effective instanceof Map)) return null;
   const wanted = new Set([...PRESENTATION_PROPS, ...RESOLVED_EXTRA_PROPS]);
-  let candidates;
-  try {
-    candidates = collectResolverCandidates(resolver, node);
-  } catch {
-    return null;
-  }
   const direct = new Set();
-  for (const candidate of candidates) {
+  for (const candidate of candidates || []) {
     if (wanted.has(candidate.prop)) direct.add(candidate.prop);
   }
   return direct;
@@ -2584,7 +2675,27 @@ function resolveStyleFor(node, resolveStyle) {
     }
     const base = normalizeResolved(raw);
     const entry = readResolverEntry(resolveStyle, node);
-    const resets = readResolverResets(resolveStyle, node, entry);
+    // M22 hot-path: one resolver-candidate walk serves both the resets
+    // and direct-cascade passes (previously collectResolverCandidates ran
+    // twice per element — once per helper — and each call re-matched
+    // every rule and re-collected the inline declarations). The walk is
+    // skipped entirely when the entry has no effective map (both helpers
+    // returned null then).
+    let candidates = null;
+    let candidatesFailed = false;
+    if (entry && entry.effective instanceof Map) {
+      // The walk always runs when an effective entry exists: resets need
+      // it whenever any RESET_CAPABLE prop is still pending, and the M720
+      // direct-cascade set needs it unconditionally (a fully-populated
+      // effective map still carries direct declarations the bake must
+      // honor over inherited values).
+      try {
+        candidates = collectResolverCandidates(resolveStyle, node);
+      } catch {
+        candidatesFailed = true;
+      }
+    }
+    const resets = candidatesFailed ? null : computeResolverResets(resolveStyle, node, entry, candidates);
     if (base && base[RECORD_NORMALIZED]) {
       base[RECORD_OPACITY_CASCADE] = Boolean(
         (entry && entry.effective instanceof Map && entry.effective.has('opacity'))
@@ -2592,7 +2703,9 @@ function resolveStyleFor(node, resolveStyle) {
       );
     }
     const cascaded = readResolverCascaded(entry);
-    const direct = readResolverDirectCascades(resolveStyle, node, entry);
+    const direct = candidatesFailed
+      ? null
+      : computeResolverDirectCascades(entry, candidates);
     let merged = null;
     if (cascaded && base) merged = Object.assign({}, cascaded, base);
     else if (cascaded) merged = { ...cascaded };
@@ -3172,9 +3285,12 @@ export function resolveVarTokenValue(value, scope) {
  * @param {{resolveStyle?: *, customProps?: object|Map}} [options]
  * @returns {string}
  */
-export function rootEffectiveColor(node, options = {}) {
-  if (!node || typeof node !== 'object') return '';
-  const resolveStyle = options && options.resolveStyle !== undefined ? options.resolveStyle : null;
+function rootScopePieces(node, resolveStyle, options) {
+  // M22 hot-path: rootEffectiveColor/rootEffectiveFill each resolved the
+  // resolver, re-collected+sanitized the inline declarations, rebuilt the
+  // attr map and re-walked the custom-property scope — three near-identical
+  // traversals per registry spec (and rootEffectiveFill recursed into
+  // rootEffectiveColor for currentColor). One shared traversal feeds both.
   const ctx = {
     resolveStyle,
     width: null,
@@ -3187,13 +3303,9 @@ export function rootEffectiveColor(node, options = {}) {
   try { resolved = resolveStyleFor(node, resolveStyle); } catch { resolved = null; }
   let inlineDecls = [];
   try { inlineDecls = sanitizeStyleDecls(collectInlineDecls(node)); } catch { inlineDecls = []; }
+  const declIndex = buildDeclIndex(inlineDecls);
   let attrs;
   try { attrs = buildAttrMap(node, ctx); } catch { attrs = new Map(); }
-  const inlineColor = declValue(inlineDecls, 'color');
-  const attrColor = attrs.has('color') ? attrs.get('color').value : null;
-  // M742: mirror serializeElement's var() resolution so the registry key
-  // color matches the baked root color (a resolved `var(--paper)` must not
-  // key as the literal token).
   const varScope = customScopeFor(node, null);
   if (resolved && resolved[CUSTOM_PROPS] && typeof resolved[CUSTOM_PROPS] === 'object') {
     for (const [k, v] of Object.entries(resolved[CUSTOM_PROPS])) varScope.set(k, v);
@@ -3205,17 +3317,24 @@ export function rootEffectiveColor(node, options = {}) {
   // mirroring serializeSvgNode's boot scope (options.customProps wins
   // over inline/ancestor declarations).
   mergeCustomPropsIntoScope(varScope, options && options.customProps);
-  const resolveVarsIn = (value) => (typeof value === 'string' && /var\(/i.test(value)
+  const resolveVarsIn = (value) => (typeof value === 'string' && VAR_TOKEN_RE.test(value)
     ? resolveVarTokens(value, varScope)
     : value);
+  const directCascades = resolved && resolved[RESOLVED_DIRECT_CASCADES] instanceof Set
+    ? resolved[RESOLVED_DIRECT_CASCADES]
+    : null;
+  return { resolved, inlineDecls, declIndex, attrs, varScope, resolveVarsIn, directCascades };
+}
+
+function rootColorFromPieces(pieces) {
+  const { resolved, declIndex, attrs, resolveVarsIn, directCascades } = pieces;
+  const inlineColor = lastValueOf(declIndex, 'color');
+  const attrColor = attrs.has('color') ? attrs.get('color').value : null;
   let ownColor = resolved && resolved.color !== undefined
     ? normalizeColorCandidate(resolveVarsIn(resolved.color))
     : null;
   // M720: mirror serializeElement — an inherited-only resolver color does
   // not outrank an authored color attribute on the root.
-  const directCascades = resolved && resolved[RESOLVED_DIRECT_CASCADES] instanceof Set
-    ? resolved[RESOLVED_DIRECT_CASCADES]
-    : null;
   if (ownColor !== null
     && directCascades !== null
     && !directCascades.has('color')
@@ -3228,6 +3347,78 @@ export function rootEffectiveColor(node, options = {}) {
   if (ownColor === 'inherit' || ownColor === 'unset'
     || ownColor === 'currentcolor' || ownColor === 'initial') return '';
   return ownColor;
+}
+
+function rootFillFromPieces(pieces, node, options, overrideColorRaw, knownColor) {
+  const { resolved, declIndex, attrs, resolveVarsIn, directCascades } = pieces;
+  const sanitizeFill = (raw) => {
+    if (raw === null || raw === undefined) return null;
+    const v = resolveVarsIn(raw);
+    if (v === null || v === undefined) return null;
+    return sanitizeResolvedPresentationValue('fill', v);
+  };
+  const attrFill = attrs.has('fill') ? attrs.get('fill').value : null;
+  let ownFill = resolved && resolved.fill !== undefined
+    ? sanitizeFill(resolved.fill)
+    : null;
+  if (ownFill !== null
+    && directCascades !== null
+    && !directCascades.has('fill')
+    && attrFill !== null) {
+    ownFill = null;
+  }
+  if (ownFill === null) ownFill = sanitizeFill(lastValueOf(declIndex, 'fill'));
+  if (ownFill === null) ownFill = attrFill !== null ? sanitizeFill(attrFill) : null;
+  if (ownFill === null) return '';
+  const low = ownFill.trim().toLowerCase();
+  if (low === 'inherit' || low === 'unset' || low === 'initial') return '';
+  if (/currentcolor/i.test(ownFill)) {
+    const override = typeof overrideColorRaw === 'string'
+      ? overrideColorRaw.trim()
+      : '';
+    const overrideLow = override.toLowerCase();
+    const color = override !== ''
+      && overrideLow !== 'currentcolor' && overrideLow !== 'inherit'
+      && overrideLow !== 'unset' && overrideLow !== 'initial'
+      ? override
+      : (knownColor !== undefined && knownColor !== null
+        ? knownColor
+        : rootColorFromPieces(pieces));
+    if (!color || color.toLowerCase() === 'currentcolor') {
+      return bakeCurrentColor(ownFill, DEFAULT_COLOR);
+    }
+    const colorLow = color.trim().toLowerCase();
+    if (colorLow === 'inherit' || colorLow === 'unset' || colorLow === 'initial') {
+      return bakeCurrentColor(ownFill, DEFAULT_COLOR);
+    }
+    return bakeCurrentColor(ownFill, color);
+  }
+  return ownFill;
+}
+
+export function rootEffectiveColor(node, options = {}) {
+  if (!node || typeof node !== 'object') return '';
+  const resolveStyle = options && options.resolveStyle !== undefined ? options.resolveStyle : null;
+  return rootColorFromPieces(rootScopePieces(node, resolveStyle, options));
+}
+
+/**
+ * Combined root color + fill (M22 hot-path): one shared resolver/inline/
+ * attr/scope traversal for both, instead of the two independent walks
+ * rootEffectiveColor + rootEffectiveFill performed (the registry keyed every
+ * variant through both). `options.colorOverride` semantics match
+ * rootEffectiveFill exactly.
+ * @param {object} node
+ * @param {{resolveStyle?: *, customProps?: object|Map, colorOverride?: string}} [options]
+ * @returns {{color: string, fill: string}}
+ */
+export function rootEffectiveColorAndFill(node, options = {}) {
+  if (!node || typeof node !== 'object') return { color: '', fill: '' };
+  const resolveStyle = options && options.resolveStyle !== undefined ? options.resolveStyle : null;
+  const pieces = rootScopePieces(node, resolveStyle, options);
+  const color = rootColorFromPieces(pieces);
+  const fill = rootFillFromPieces(pieces, node, options, options && options.colorOverride, color);
+  return { color, fill };
 }
 
 /**
@@ -3247,78 +3438,8 @@ export function rootEffectiveColor(node, options = {}) {
 export function rootEffectiveFill(node, options = {}) {
   if (!node || typeof node !== 'object') return '';
   const resolveStyle = options && options.resolveStyle !== undefined ? options.resolveStyle : null;
-  const ctx = {
-    resolveStyle,
-    width: null,
-    height: null,
-    color: null,
-    usesXlink: false,
-    derived: { width: null, height: null },
-  };
-  let resolved = null;
-  try { resolved = resolveStyleFor(node, resolveStyle); } catch { resolved = null; }
-  let inlineDecls = [];
-  try { inlineDecls = sanitizeStyleDecls(collectInlineDecls(node)); } catch { inlineDecls = []; }
-  let attrs;
-  try { attrs = buildAttrMap(node, ctx); } catch { attrs = new Map(); }
-  const varScope = customScopeFor(node, null);
-  if (resolved && resolved[CUSTOM_PROPS] && typeof resolved[CUSTOM_PROPS] === 'object') {
-    for (const [k, v] of Object.entries(resolved[CUSTOM_PROPS])) varScope.set(k, v);
-  }
-  for (const d of inlineDecls) {
-    if (d.prop.startsWith('--')) varScope.set(d.prop, d.value);
-  }
-  mergeCustomPropsIntoScope(varScope, options && options.customProps);
-  const resolveVarsIn = (value) => (typeof value === 'string' && /var\(/i.test(value)
-    ? resolveVarTokens(value, varScope)
-    : value);
-  const sanitizeFill = (raw) => {
-    if (raw === null || raw === undefined) return null;
-    const v = resolveVarsIn(raw);
-    if (v === null || v === undefined) return null;
-    return sanitizeResolvedPresentationValue('fill', v);
-  };
-  const attrFill = attrs.has('fill') ? attrs.get('fill').value : null;
-  const directCascades = resolved && resolved[RESOLVED_DIRECT_CASCADES] instanceof Set
-    ? resolved[RESOLVED_DIRECT_CASCADES]
-    : null;
-  let ownFill = resolved && resolved.fill !== undefined
-    ? sanitizeFill(resolved.fill)
-    : null;
-  if (ownFill !== null
-    && directCascades !== null
-    && !directCascades.has('fill')
-    && attrFill !== null) {
-    ownFill = null;
-  }
-  if (ownFill === null) ownFill = sanitizeFill(declValue(inlineDecls, 'fill'));
-  if (ownFill === null) ownFill = attrFill !== null ? sanitizeFill(attrFill) : null;
-  if (ownFill === null) return '';
-  const low = ownFill.trim().toLowerCase();
-  if (low === 'inherit' || low === 'unset' || low === 'initial') return '';
-  if (/currentcolor/i.test(ownFill)) {
-    const override = options && typeof options.colorOverride === 'string'
-      ? options.colorOverride.trim()
-      : '';
-    const overrideLow = override.toLowerCase();
-    const color = override !== ''
-      && overrideLow !== 'currentcolor' && overrideLow !== 'inherit'
-      && overrideLow !== 'unset' && overrideLow !== 'initial'
-      ? override
-      : rootEffectiveColor(node, {
-        resolveStyle,
-        customProps: options && options.customProps,
-      });
-    if (!color || color.toLowerCase() === 'currentcolor') {
-      return bakeCurrentColor(ownFill, DEFAULT_COLOR);
-    }
-    const colorLow = color.trim().toLowerCase();
-    if (colorLow === 'inherit' || colorLow === 'unset' || colorLow === 'initial') {
-      return bakeCurrentColor(ownFill, DEFAULT_COLOR);
-    }
-    return bakeCurrentColor(ownFill, color);
-  }
-  return ownFill;
+  const pieces = rootScopePieces(node, resolveStyle, options);
+  return rootFillFromPieces(pieces, node, options, options && options.colorOverride, undefined);
 }
 
 /**
@@ -3452,8 +3573,8 @@ function applyRootDim(attrs, name, optValue, derivedValue) {
   }
 }
 
-function authoredOpacityOverrideNeeded(inlineDecls, attrs, computed) {
-  const winner = winningInlineDecl(inlineDecls, 'opacity');
+function authoredOpacityOverrideNeeded(declIndex, attrs, computed) {
+  const winner = winnerOf(declIndex, 'opacity');
   if (winner) {
     const parsed = parseOpacityValue(winner.value);
     if (parsed === null || Math.abs(parsed - computed) > 0.0005) return true;
@@ -3466,8 +3587,8 @@ function authoredOpacityOverrideNeeded(inlineDecls, attrs, computed) {
   return false;
 }
 
-function inlineSuppliesPaintValue(inlineDecls, prop, resolvedValue) {
-  const winner = winningInlineDecl(inlineDecls, prop);
+function inlineSuppliesPaintValue(declIndex, prop, resolvedValue) {
+  const winner = winnerOf(declIndex, prop);
   if (!winner) return false;
   const a = winner.value.trim();
   const b = resolvedValue.trim();
@@ -3490,6 +3611,7 @@ function serializeElement(node, ctx, inheritedColor, depth, ancestors, isRoot) {
 
   const resolved = resolveStyleFor(node, ctx.resolveStyle);
   const inlineDecls = sanitizeStyleDecls(collectInlineDecls(node));
+  const declIndex = buildDeclIndex(inlineDecls);
   const attrs = buildAttrMap(node, ctx);
 
   // M742: var() scope for this element. Precedence low→high: ancestor
@@ -3498,13 +3620,31 @@ function serializeElement(node, ctx, inheritedColor, depth, ancestors, isRoot) {
   // rawCustom, inline custom declarations on this element, plain-object
   // custom props from a function/Map resolveStyle. Unresolvable var()
   // tokens keep their authored form (see resolveVarTokens).
-  const varScope = new Map(ctx.varScope || undefined);
-  if (resolved && resolved[CUSTOM_PROPS] && typeof resolved[CUSTOM_PROPS] === 'object') {
-    for (const [k, v] of Object.entries(resolved[CUSTOM_PROPS])) varScope.set(k, v);
-  }
-  for (const d of inlineDecls) {
-    if (d.prop.startsWith('--')) varScope.set(d.prop, d.value);
-  }
+  // M22 hot-path: copy the inherited scope lazily — most elements declare
+  // no custom properties of their own and nothing resolves var(), so the
+  // per-element Map copy (and parent->child Map churn) is skipped until a
+  // var() token or an own custom declaration actually needs it. ctx.varScope
+  // is only ever read (resolveVarTokens / buildStyleScope) once set here,
+  // and serializeStyleElement copies it again before adding its own.
+  let varScope = ctx.varScope || null;
+  const ownCustomDecls = declIndex.hasCustom
+    ? inlineDecls.filter((d) => d.prop.startsWith('--'))
+    : null;
+  const ensureVarScope = () => {
+    if (varScope === null || varScope === ctx.varScope) {
+      varScope = new Map(varScope || undefined);
+    }
+    if (resolved && resolved[CUSTOM_PROPS] && typeof resolved[CUSTOM_PROPS] === 'object') {
+      for (const [k, v] of Object.entries(resolved[CUSTOM_PROPS])) varScope.set(k, v);
+    }
+    if (ownCustomDecls) {
+      for (const d of ownCustomDecls) varScope.set(d.prop, d.value);
+    }
+    return varScope;
+  };
+  const hasVarScopeInputs = ownCustomDecls !== null
+    || (resolved && resolved[CUSTOM_PROPS] && typeof resolved[CUSTOM_PROPS] === 'object');
+  if (hasVarScopeInputs) ensureVarScope();
   const resolveVarsIn = (value) => {
     if (typeof value !== 'string' || !/var\(/i.test(value)) return typeof value === 'string' ? value : value;
     const out = resolveVarTokens(value, varScope);
@@ -3518,7 +3658,7 @@ function serializeElement(node, ctx, inheritedColor, depth, ancestors, isRoot) {
     ? resolveVarTokens(value, varScope, 0, new Set(), true)
     : value);
 
-  const inlineColor = declValue(inlineDecls, 'color');
+  const inlineColor = lastValueOf(declIndex, 'color');
   const attrColor = attrs.has('color') ? attrs.get('color').value : null;
   const rootOverride = isRoot && ctx.overrideColor !== null && ctx.overrideColor !== undefined
     ? ctx.overrideColor
@@ -3631,7 +3771,7 @@ function serializeElement(node, ctx, inheritedColor, depth, ancestors, isRoot) {
           && resolved[RECORD_NORMALIZED]
           && n >= 0.9995) {
           if (resolved[RECORD_OPACITY_CASCADE] !== true) continue;
-          if (!authoredOpacityOverrideNeeded(inlineDecls, attrs, n)) continue;
+          if (!authoredOpacityOverrideNeeded(declIndex, attrs, n)) continue;
         }
         v = fmtNum(n);
       } else {
@@ -3656,7 +3796,7 @@ function serializeElement(node, ctx, inheritedColor, depth, ancestors, isRoot) {
           && attrs.has(prop)) {
           continue;
         }
-        if (prop !== 'color' && inlineSuppliesPaintValue(inlineDecls, prop, safe)) {
+        if (prop !== 'color' && inlineSuppliesPaintValue(declIndex, prop, safe)) {
           const attrEntry = attrs.get(prop);
           if (!attrEntry || attrEntry.value.trim() === safe) continue;
         }
@@ -3673,7 +3813,7 @@ function serializeElement(node, ctx, inheritedColor, depth, ancestors, isRoot) {
   } else if (useShadowColor !== null
     && !overrides.has('color')
     && !attrs.has('color')
-    && declValue(inlineDecls, 'color') === null) {
+    && lastValueOf(declIndex, 'color') === null) {
     // M910: carry the use-instance color onto the emitted `<use>` (see
     // the useShadowColor note above). Only when nothing else already
     // emits a color for this element.
@@ -3704,7 +3844,7 @@ function serializeElement(node, ctx, inheritedColor, depth, ancestors, isRoot) {
     if (overrides.has(prop)) continue;
     const attrEntry = attrs.get(prop);
     if (!attrEntry) continue;
-    const winner = winningInlineDecl(inlineDecls, prop);
+    const winner = winnerOf(declIndex, prop);
     if (!winner) continue;
     // M982: fold only the *concrete* winning inline value. A `var()`
     // token the scope cannot resolve, or a paint-server value whose
@@ -3811,7 +3951,7 @@ function serializeElement(node, ctx, inheritedColor, depth, ancestors, isRoot) {
   // keywords and unresolvable var() tokens never decide visibility here.
   const computedKeyword = (prop) => {
     if (overrides.has(prop)) return overrides.get(prop);
-    const winner = winningInlineDecl(inlineDecls, prop);
+    const winner = winnerOf(declIndex, prop);
     if (winner) {
       const raw = String(winner.value ?? '').trim();
       if (!PAINT_FALLBACK_WIDE_KEYWORDS.has(raw.toLowerCase())) {
@@ -3830,7 +3970,7 @@ function serializeElement(node, ctx, inheritedColor, depth, ancestors, isRoot) {
       const parsed = parseOpacityValue(overrides.get('opacity'));
       if (parsed !== null) return parsed;
     }
-    const winner = winningInlineDecl(inlineDecls, 'opacity');
+    const winner = winnerOf(declIndex, 'opacity');
     if (winner) {
       const raw = String(winner.value ?? '').trim();
       if (!PAINT_FALLBACK_WIDE_KEYWORDS.has(raw.toLowerCase())) {
@@ -3871,7 +4011,7 @@ function serializeElement(node, ctx, inheritedColor, depth, ancestors, isRoot) {
     if (!omitForDisplay) {
       const inlineDisplay = computedKeyword('display');
       if (typeof inlineDisplay === 'string' && inlineDisplay.toLowerCase() === 'none'
-        && winningInlineDecl(inlineDecls, 'display') !== null
+        && winnerOf(declIndex, 'display') !== null
         && !overrides.has('display')) {
         omitForDisplay = true;
       }
@@ -3883,6 +4023,13 @@ function serializeElement(node, ctx, inheritedColor, depth, ancestors, isRoot) {
   if (overrides.size > 0) {
     finalInlineDecls = finalInlineDecls.filter((d) => !overrides.has(d.prop.toLowerCase()));
   }
+  // M22 hot-path: index the *final* (post-override-filter) declarations
+  // before the rewrite below, because the paint-state fold and the root
+  // color emission read winners from finalInlineDecls, not inlineDecls.
+  // Subsequent .map builds new decl objects, so the index stays valid as
+  // a winner *lookup* (the fold mutates value on the final objects and
+  // re-resolves by prop name, never by object identity).
+  let finalDeclIndex = declIndex;
   finalInlineDecls = finalInlineDecls.map((d) => {
     const propLower = d.prop.toLowerCase();
     // M742: resolve var() in inline paint/color declarations before the
@@ -3929,6 +4076,7 @@ function serializeElement(node, ctx, inheritedColor, depth, ancestors, isRoot) {
     }
     return d;
   }).filter((d) => d !== null);
+  finalDeclIndex = buildDeclIndex(finalInlineDecls);
 
   for (const propName of BAKE_PROPS) {
     const entry = attrs.get(propName);
@@ -3994,12 +4142,12 @@ function serializeElement(node, ctx, inheritedColor, depth, ancestors, isRoot) {
     const prevAlpha = prevEntry ? prevEntry.alpha : undefined;
     const prevCssOpacity = prevEntry ? prevEntry.cssOpacity : 1;
     const hasSynthetic = syntheticPaintAlpha.has(paintProp);
-    const inlinePaint = winningInlineDecl(finalInlineDecls, paintProp);
+    const inlinePaint = winnerOf(finalDeclIndex, paintProp);
     const ownPaint = overrides.has(paintProp) || inlinePaint !== null || attrs.has(paintProp);
     const overrideOpacity = overrides.has(opacityProp)
       ? parseOpacityValue(overrides.get(opacityProp))
       : null;
-    const inlineOpacity = winningInlineDecl(finalInlineDecls, opacityProp);
+    const inlineOpacity = winnerOf(finalDeclIndex, opacityProp);
     const inlineOpacityValue = inlineOpacity ? parseOpacityValue(inlineOpacity.value) : null;
     const attrOpacity = attrs.has(opacityProp)
       ? parseOpacityValue(attrs.get(opacityProp).value)
@@ -4028,6 +4176,10 @@ function serializeElement(node, ctx, inheritedColor, depth, ancestors, isRoot) {
   const prevPaintStateCtx = ctx.paintState;
   ctx.varScope = varScope;
   ctx.paintState = nextPaintState;
+  // From here on, children see this element's scope (own custom props
+  // included) exactly as the eager `new Map(ctx.varScope)` copy did;
+  // materialize now if an own-custom/resolver input was deferred.
+  if (hasVarScopeInputs) ensureVarScope();
   for (const [prop, v] of overrides) {
     const existing = attrs.get(prop);
     if (existing) existing.value = v;
@@ -4068,7 +4220,7 @@ function serializeElement(node, ctx, inheritedColor, depth, ancestors, isRoot) {
     // not mistaken for an unsized one.
     if (resolved.width === null || resolved.height === null) {
       const styleLen = (prop, parentSize) => {
-        const decl = winningInlineDecl(inlineDecls, prop);
+        const decl = winnerOf(declIndex, prop);
         if (!decl || typeof decl.value !== 'string') return null;
         const t = decl.value.trim();
         const pct = /^(\d+\.?\d*|\.\d+)%$/.exec(t);
@@ -4186,7 +4338,7 @@ function serializeElement(node, ctx, inheritedColor, depth, ancestors, isRoot) {
     }
     if (ctx.color !== null
       && !attrs.has('color')
-      && declValue(finalInlineDecls, 'color') === null
+      && lastValueOf(finalDeclIndex, 'color') === null
       && !overrides.has('color')) {
       attrs.set('color', { name: 'color', value: ctx.color });
     }

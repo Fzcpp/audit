@@ -145,15 +145,24 @@ function viewBoxSize(node) {
     const fallbackMap = attrsMap ? null : mapOf('attributes');
     const map = attrsMap ?? fallbackMap;
     if (map) {
-      try { entries = [...map.entries()]; } catch { entries = []; }
-    }
-    for (const pair of entries) {
-      let k;
-      let v;
-      try { [k, v] = pair; } catch { continue; }
-      let ks;
-      try { ks = String(k).toLowerCase(); } catch { continue; }
-      if (ks === 'viewbox') { vb = v; break; }
+      // M22 hot-path: iterate the Map directly — the [...entries()] copy
+      // allocated a pair array for every node on every rasterize.
+      let fastHit = false;
+      try {
+        if (map.get('viewBox') !== undefined) { vb = map.get('viewBox'); fastHit = true; }
+        else if (map.has('viewbox')) { vb = map.get('viewbox'); fastHit = true; }
+      } catch { fastHit = false; }
+      if (!fastHit) {
+        try { entries = [...map.entries()]; } catch { entries = []; }
+        for (const pair of entries) {
+          let k;
+          let v;
+          try { [k, v] = pair; } catch { continue; }
+          let ks;
+          try { ks = String(k).toLowerCase(); } catch { continue; }
+          if (ks === 'viewbox') { vb = v; break; }
+        }
+      }
     }
   }
   if (typeof vb !== 'string') return null;
@@ -447,18 +456,23 @@ export function createSvgRasterCache(options = {}) {
     // M841: definite CSS display width for the no-explicit-size upscale
     // (explicit options.cssWidthPx wins; else the node's resolved/inline
     // width via svgCssWidthPxOf — unconvertible widths keep intrinsic).
+    // M22 hot-path: deriveRasterSize only consumes cssWidthPx when BOTH
+    // dimensions are implicit, so with an explicit size the resolver/inline
+    // width probe (a full resolveStyleFor + declaration walk) never runs.
     let cssWidthPx = null;
-    if (typeof cssWidthPxRaw === 'number' && Number.isFinite(cssWidthPxRaw) && cssWidthPxRaw > 0) {
-      cssWidthPx = cssWidthPxRaw;
-    } else {
-      try {
-        const css = svgCssWidthPxOf(svgNode, {
-          resolveStyle,
-          rootFontSize,
-        });
-        if (css && css.kind === 'px' && css.value > 0) cssWidthPx = css.value;
-      } catch {
-        cssWidthPx = null;
+    if (explicitWidth === null && explicitHeight === null) {
+      if (typeof cssWidthPxRaw === 'number' && Number.isFinite(cssWidthPxRaw) && cssWidthPxRaw > 0) {
+        cssWidthPx = cssWidthPxRaw;
+      } else {
+        try {
+          const css = svgCssWidthPxOf(svgNode, {
+            resolveStyle,
+            rootFontSize,
+          });
+          if (css && css.kind === 'px' && css.value > 0) cssWidthPx = css.value;
+        } catch {
+          cssWidthPx = null;
+        }
       }
     }
     const base = deriveRasterSize(svgNode, explicitWidth, explicitHeight, cssWidthPx, dpr);
@@ -573,7 +587,10 @@ export function createSvgRasterCache(options = {}) {
           );
         }
         entry.settled = true;
-        trimSettledEntries();
+        // M22 hot-path: evictToFit() already ran before insert, so a settle
+        // can only push the cache over the bound when concurrent decodes
+        // raced past it; only then pay the trim scan.
+        if (bounded && entries.size > maxEntries) trimSettledEntries();
         return {
           key,
           width: dw,

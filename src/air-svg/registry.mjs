@@ -143,7 +143,7 @@
 
 import { createSvgRasterCache, SvgRasterError } from './raster-cache.mjs';
 import {
-  rootEffectiveColor, rootEffectiveFill, resolvedStyleSignature,
+  rootEffectiveColorAndFill, resolvedStyleSignature,
   mergeCustomPropsIntoScope, buildCustomScopeFor, resolveVarTokenValue,
   svgIntrinsicSizeOf, svgAspectRatioOf, svgCssWidthPxOf,
 } from './serialize.mjs';
@@ -184,7 +184,14 @@ function isSvgElement(node) {
 }
 
 function childrenOf(node) {
-  return node && Array.isArray(node.childNodes) ? node.childNodes : [];
+  // M22 hot-path: hostile childNodes getters degrade to [] (collectSvgNodes
+  // and signatureOf walk through this helper; a Proxy-backed tree must not
+  // throw out of scan/refresh).
+  try {
+    return node && Array.isArray(node.childNodes) ? node.childNodes : [];
+  } catch {
+    return [];
+  }
 }
 
 function attrEntriesOf(node) {
@@ -296,23 +303,20 @@ function scaleOneSided(width, height, node, explicitWidth, explicitHeight) {
   return { width, height };
 }
 
-function rootColorFor(node, resolveStyle, customProps) {
+// M22 hot-path: root color + fill in ONE shared serialize traversal
+// (resolver/inline/attr/scope pieces built once), instead of the two
+// independent rootEffectiveColor/rootEffectiveFill walks every spec used
+// to pay. `colorOverride` (M1393) mirrors rootEffectiveFill exactly:
+// currentColor fills resolve against it when concrete; the resolved fill
+// paint is used for variant identity and mirrors the serializer's root
+// fill resolution, so the key segment tracks exactly what the raster
+// bakes ('' when the root declares no fill).
+function rootColorFillFor(node, resolveStyle, customProps, colorOverride) {
   try {
-    return rootEffectiveColor(node, { resolveStyle, customProps });
+    const both = rootEffectiveColorAndFill(node, { resolveStyle, customProps, colorOverride });
+    return { color: both.color, fill: both.fill };
   } catch {
-    return '';
-  }
-}
-
-// M1393: resolved root fill paint for variant identity. Mirrors the
-// serializer's root fill resolution (currentColor resolved through the
-// effective root color or an explicit variant color) so the key segment
-// tracks exactly what the raster bakes; '' when the root declares no fill.
-function rootFillFor(node, resolveStyle, customProps, colorOverride) {
-  try {
-    return rootEffectiveFill(node, { resolveStyle, customProps, colorOverride });
-  } catch {
-    return '';
+    return { color: '', fill: '' };
   }
 }
 
@@ -536,10 +540,16 @@ function signatureOf(root, resolveStyle) {
   return out;
 }
 
-function collectSvgNodes(root) {
-  const out = [];
+function collectSvgNodes(root, into, alreadySeen) {
+  // M22 hot-path: `into`/`alreadySeen` let onDirtyBatch/markDirty walk many
+  // dirty subtrees against ONE visited set (previously every record/node
+  // re-walked its whole subtree with a fresh set, so a batch touching many
+  // descendants of one large subtree re-scanned it per record). The seen
+  // set now spans the whole batch; results deduplicate by node identity
+  // exactly like the per-walk sets did.
+  const out = into || [];
   if (!root || typeof root !== 'object') return out;
-  const seen = new Set();
+  const seen = alreadySeen || new Set();
   const stack = [root];
   let visited = 0;
   while (stack.length) {
@@ -660,12 +670,16 @@ export function createSvgResourceRegistry(options = {}) {
     return root;
   }
 
-  function isContained(node) {
+  function isContained(node, scanRoot) {
+    // M22 hot-path: scanRootOf(currentDoc) was recomputed (and re-read
+    // documentElement) on every ancestor step of every containment check;
+    // resolve it once at the call site and pass it in.
+    const root = scanRoot !== undefined ? scanRoot : scanRootOf(currentDoc);
     const seen = new Set();
     let cur = node;
     while (cur && typeof cur === 'object' && !seen.has(cur)) {
       seen.add(cur);
-      if (cur === currentDoc || cur === scanRootOf(currentDoc)) return true;
+      if (cur === currentDoc || cur === root) return true;
       cur = cur.parentNode;
     }
     return false;
@@ -703,12 +717,13 @@ export function createSvgResourceRegistry(options = {}) {
 
   function defaultSpecFor(node) {
     const size = defaultSizeFor(node, resolveStyle, defaultRootFontSize);
+    const both = rootColorFillFor(node, resolveStyle);
     return {
       width: size ? size.width : null,
       height: size ? size.height : null,
       dpr: defaultDpr,
-      color: rootColorFor(node, resolveStyle),
-      fillKey: rootFillFor(node, resolveStyle),
+      color: both.color,
+      fillKey: both.fill,
       explicitColor: null,
       customProps: null,
       scopeKey: '',
@@ -801,6 +816,7 @@ export function createSvgResourceRegistry(options = {}) {
     // still fail closed with SERIALIZE_FAILED at rasterize time.
     const scopeKey = customScopeFingerprint(node, customProps);
     let color;
+    let fillKey;
     if (explicitColor !== null) {
       color = explicitColor;
       if (/var\(/i.test(explicitColor)) {
@@ -815,17 +831,18 @@ export function createSvgResourceRegistry(options = {}) {
         }
         if (resolved !== null && resolved.trim()) color = resolved.trim();
       }
+      // M22 hot-path: one combined traversal for the fill identity (the
+      // color half re-derives the same pieces, but the fill needs the
+      // traversal anyway; with an explicit color the fill must resolve
+      // currentColor against it).
+      fillKey = rootColorFillFor(node, resolveStyle, customProps, color).fill;
     } else {
-      color = rootColorFor(node, resolveStyle, customProps);
+      const both = rootColorFillFor(node, resolveStyle, customProps, undefined);
+      color = both.color;
+      fillKey = both.fill;
     }
     const explicitWidth = v.width !== null && v.width !== undefined;
     const explicitHeight = v.height !== null && v.height !== undefined;
-    const fillKey = rootFillFor(
-      node,
-      resolveStyle,
-      customProps,
-      explicitColor !== null ? color : undefined,
-    );
     if (explicitWidth !== explicitHeight) {
       const scaled = scaleOneSided(width, height, node, explicitWidth, explicitHeight);
       return {
@@ -891,8 +908,11 @@ export function createSvgResourceRegistry(options = {}) {
     );
   }
 
-  function makeEntry(node, state, spec) {
-    const variantId = variantIdFor(spec);
+  function makeEntry(node, state, spec, knownVariantId) {
+    // M22 hot-path: callers that already built the variant id for the
+    // existence check (registerDefault/ensure) pass it in instead of
+    // re-encoding color/scope/fill segments a second time.
+    const variantId = knownVariantId !== undefined ? knownVariantId : variantIdFor(spec);
     const key = `svg:n${tokenFor(node)}:${variantId}|v${state.version}`;
     const entry = {
       key,
@@ -931,10 +951,13 @@ export function createSvgResourceRegistry(options = {}) {
     return entry;
   }
 
-  function freshState(node, version) {
+  function freshState(node, version, signature) {
     const state = {
       version,
-      signature: signatureOf(node, resolveStyle),
+      // M22 hot-path: callers that already computed the signature (reconcile,
+      // registerDefault) pass it in instead of paying a second full subtree
+      // walk to fill the fresh state.
+      signature: signature !== undefined ? signature : signatureOf(node, resolveStyle),
       variants: new Map(),
       defaultVariantId: null,
     };
@@ -942,9 +965,9 @@ export function createSvgResourceRegistry(options = {}) {
     return state;
   }
 
-  function ensureState(node) {
+  function ensureState(node, signature) {
     let state = byNode.get(node);
-    if (!state) state = freshState(node, 1);
+    if (!state) state = freshState(node, 1, signature);
     return state;
   }
 
@@ -965,17 +988,24 @@ export function createSvgResourceRegistry(options = {}) {
     }
     let state = byNode.get(node);
     if (!state || state.variants.size === 0) {
-      if (state) state.signature = signatureOf(node, resolveStyle);
-      else state = ensureState(node);
+      // M22 hot-path: a caller-provided signature (reconcile already walked
+      // the subtree) fills the fresh/empty state without a second walk.
+      const knownSig = registrationOptions.signature;
+      if (state) state.signature = knownSig !== undefined ? knownSig : signatureOf(node, resolveStyle);
+      else state = ensureState(node, knownSig);
     }
-    const entry = makeEntry(node, state, spec);
+    const entry = makeEntry(node, state, spec, variantId);
     return { entry, error: null };
   }
 
-  function invalidateNode(node) {
+  function invalidateNode(node, knownSignature) {
     const state = byNode.get(node);
     if (!state) return 0;
     const nextVersion = state.version + 1;
+    // M22 hot-path: reconcile() already computed the new signature to
+    // detect the change; carry it through instead of re-walking the
+    // subtree twice more (freshState + registerDefault).
+    const signature = knownSignature !== undefined ? knownSignature : signatureOf(node, resolveStyle);
     for (const entry of [...state.variants.values()]) removeEntry(entry);
     byNode.delete(node);
     // Exact-node drop only: invalidation bookkeeping above already visits
@@ -983,8 +1013,8 @@ export function createSvgResourceRegistry(options = {}) {
     // walking markDirty would also stale nested svg entries whose own
     // subtree did not change.
     rasterCache.markDirtyExact(node);
-    freshState(node, nextVersion);
-    const registered = registerDefault(node);
+    freshState(node, nextVersion, signature);
+    const registered = registerDefault(node, { signature });
     if (registered.error) byNode.delete(node);
     return 1;
   }
@@ -1036,12 +1066,14 @@ export function createSvgResourceRegistry(options = {}) {
       }
       const signature = signatureOf(node, resolveStyle);
       if (signature !== state.signature) {
-        invalidateNode(node);
+        invalidateNode(node, signature);
         changed += 1;
       } else {
         unchanged += 1;
       }
     }
+    // M22 hot-path: filter in place — the summary's `nodes` array is
+    // freshly allocated either way, so no caller-visible aliasing changes.
     const nodes = svgs.filter((node) => {
       const state = byNode.get(node);
       return Boolean(state && state.variants.size > 0);
@@ -1054,6 +1086,10 @@ export function createSvgResourceRegistry(options = {}) {
     if (disposed || !Array.isArray(batch)) return;
     const affected = new Set();
     const candidates = new Set();
+    // M22 hot-path: one visited set across the whole batch — records
+    // commonly touch sibling subtrees of one large host subtree, and each
+    // used to re-walk everything below its node with a fresh set.
+    const batchSeen = new Set();
     for (const record of batch) {
       if (!record || typeof record !== 'object') continue;
       const node = record.node;
@@ -1061,21 +1097,22 @@ export function createSvgResourceRegistry(options = {}) {
       for (const ancestor of svgAncestorsOf(node)) {
         if (byNode.has(ancestor)) affected.add(ancestor);
       }
-      for (const svg of collectSvgNodes(node)) {
+      for (const svg of collectSvgNodes(node, null, batchSeen)) {
         if (byNode.has(svg)) affected.add(svg);
         else candidates.add(svg);
       }
     }
+    const scanRoot = scanRootOf(currentDoc);
     for (const svg of affected) {
-      if (isContained(svg)) invalidateNode(svg);
+      if (isContained(svg, scanRoot)) invalidateNode(svg);
       else removeNode(svg);
     }
     for (const node of [...byNode.keys()]) {
-      if (!isContained(node)) removeNode(node);
+      if (!isContained(node, scanRoot)) removeNode(node);
     }
     const errors = [];
     for (const svg of candidates) {
-      if (byNode.has(svg) || !isContained(svg)) continue;
+      if (byNode.has(svg) || !isContained(svg, scanRoot)) continue;
       const registered = registerDefault(svg, { allowEvict: false });
       if (registered.error) errors.push({ node: svg, error: registered.error });
     }
@@ -1281,7 +1318,7 @@ export function createSvgResourceRegistry(options = {}) {
       }
       state = target;
       entry = state.variants.get(variantId);
-      if (!entry) entry = makeEntry(node, state, spec);
+      if (!entry) entry = makeEntry(node, state, spec, variantId);
     }
     return decodeEntry(node, entry, spec, variantOptions);
   }
@@ -1397,9 +1434,10 @@ export function createSvgResourceRegistry(options = {}) {
     for (const svg of collectSvgNodes(node)) {
       if (byNode.has(svg)) affected.add(svg);
     }
+    const scanRoot = scanRootOf(currentDoc);
     let invalidated = 0;
     for (const svg of affected) {
-      if (isContained(svg)) invalidated += invalidateNode(svg);
+      if (isContained(svg, scanRoot)) invalidated += invalidateNode(svg);
       else invalidated += removeNode(svg);
     }
     return invalidated;
