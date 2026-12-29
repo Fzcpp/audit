@@ -550,8 +550,62 @@ function resetFrameStats(stats, frameIndex, instanceBufferBytes, timed) {
   return stats;
 }
 
+// M51: plan-item carrier probe for the per-frame canonicalization sweep. The
+// sweep only has to run when the item (or its nested `fields`) carries one of
+// the declaration keys below; probing the union once keeps plain
+// BOX/GLYPH/Gradient items on a flat own-property scan instead of ~12
+// predicate calls, closures and array allocations. A prototype hit is a
+// conservative false positive (falls through to the full sweep) so results
+// stay byte-identical; hostile traps take the full sweep.
+const PLAN_CANONICALIZATION_KEYS = Object.freeze([
+  'shadow', 'textShadow', 'textShadows', 'textGradient', 'boxShadow', 'boxShadows',
+  'outline', 'outlineWidth', 'outlineColor', 'outlineOffset', 'outlineStyle',
+  'formControl', 'accentColor', 'formControlKind', 'formFraction', 'checked', 'indeterminate',
+  'textStroke', 'strokeWidth', 'strokeColor',
+  'gradient', 'resolvedClipPath', 'clipPath', 'clipSlot', 'clipHandle',
+  'borderWidths', 'borderWidthTop', 'borderWidthRight', 'borderWidthBottom', 'borderWidthLeft',
+]);
+
+function planItemHasCanonicalizationCarrier(item) {
+  for (let i = 0; i < PLAN_CANONICALIZATION_KEYS.length; i += 1) {
+    if (Object.prototype.hasOwnProperty.call(item, PLAN_CANONICALIZATION_KEYS[i])) return true;
+  }
+  // These three are also read by direct (prototype-inclusive) property
+  // access in the predicates below.
+  if ('shadow' in item || 'textGradient' in item || 'gradient' in item) return true;
+  const inner = item.fields && typeof item.fields === 'object' ? item.fields : null;
+  if (inner) {
+    for (let i = 0; i < PLAN_CANONICALIZATION_KEYS.length; i += 1) {
+      if (PLAN_CANONICALIZATION_KEYS[i] in inner) return true;
+    }
+  }
+  return false;
+}
+
+function pickItemField(item, inner, key) {
+  if (Object.prototype.hasOwnProperty.call(item, key) && item[key] !== undefined) return item[key];
+  if (inner && Object.prototype.hasOwnProperty.call(inner, key) && inner[key] !== undefined) return inner[key];
+  return undefined;
+}
+
 function planItemRequiresCanonicalization(item, clipAncestry) {
   if (!item || typeof item !== 'object') return false;
+  // M51: without any declaration carrier the remaining repack triggers are
+  // the conic kind carrier (kind 'conic' string, or a numeric CONIC kind
+  // with no interned stopBase) and the pure role-declared outline /
+  // form-control band items (M852/M873 flag-word reconciliation).
+  let hasCarrier = true;
+  try { hasCarrier = planItemHasCanonicalizationCarrier(item); } catch (_e) { hasCarrier = true; }
+  if (!hasCarrier) {
+    if (planItemHasConicGradient(item)) return true;
+    const inner = item.fields && typeof item.fields === 'object' ? item.fields : null;
+    const role = item.role !== undefined ? item.role : (inner ? inner.role : undefined);
+    if (role === 'outline' || role === 'form-control') return true;
+    // M1415: tree-inherited clip (ancestor item may live in another slice)
+    // is a repack trigger carried by nodeId, not by an item-level key.
+    if (clipAncestry && planItemInheritsTreeClip(item, clipAncestry)) return true;
+    return false;
+  }
   const flags = Math.round(finiteNumber(item.flags, 0));
   if (item.shadow && (flags & SHADOW_FLAG_MASK) === 0) return true;
   if ((item.kind === RENDER_KIND.LINEAR_GRAD || item.kind === RENDER_KIND.RADIAL_GRAD)
@@ -603,12 +657,15 @@ function planItemRequiresCanonicalization(item, clipAncestry) {
 function planItemHasNonUniformBorderWidths(item) {
   if (!item || typeof item !== 'object' || Array.isArray(item) || ArrayBuffer.isView(item)) return false;
   try {
+    // M51: no per-side width carrier -> uniform fast path (no closures, no
+    // longhand array, no params probes for plain items).
     const inner = item.fields && typeof item.fields === 'object' ? item.fields : null;
-    const pick = (key) => {
-      if (Object.prototype.hasOwnProperty.call(item, key) && item[key] !== undefined) return item[key];
-      if (inner && Object.prototype.hasOwnProperty.call(inner, key) && inner[key] !== undefined) return inner[key];
-      return undefined;
-    };
+    const outerHas = ('borderWidths' in item) || ('borderWidthTop' in item) || ('borderWidthRight' in item)
+      || ('borderWidthBottom' in item) || ('borderWidthLeft' in item);
+    const innerHas = inner !== null && (('borderWidths' in inner) || ('borderWidthTop' in inner) || ('borderWidthRight' in inner)
+      || ('borderWidthBottom' in inner) || ('borderWidthLeft' in inner));
+    if (!outerHas && !innerHas) return false;
+    const pick = (key) => pickItemField(item, inner, key);
     const clampSide = (raw) => Math.max(0, finiteNumber(raw, 0));
     let widths = null;
     const rawWidths = pick('borderWidths');
@@ -707,28 +764,22 @@ function planItemHasConicGradient(item) {
   if (!item || typeof item !== 'object') return false;
   try {
     const inner = item.fields && typeof item.fields === 'object' ? item.fields : null;
-    const pick = (key) => {
-      if (Object.prototype.hasOwnProperty.call(item, key) && item[key] !== undefined) return item[key];
-      if (inner && Object.prototype.hasOwnProperty.call(inner, key) && inner[key] !== undefined) return inner[key];
-      return undefined;
-    };
-    const kind = pick('kind');
-    const gradient = pick('gradient');
+    const kind = pickItemField(item, inner, 'kind');
+    const gradient = pickItemField(item, inner, 'gradient');
     const gradObj = gradient && typeof gradient === 'object' && !Array.isArray(gradient) && !ArrayBuffer.isView(gradient)
       ? gradient : null;
     // A pre-interned stopBase on either carrier means stops are already
     // packed; the numeric-kind path below must honor it too (a kind-10 item
     // carrying an interned gradient must not force a repack).
-    if (pick('stopBase') !== undefined) return false;
+    if (pickItemField(item, inner, 'stopBase') !== undefined) return false;
     if (gradObj && gradObj.stopBase !== undefined) return false;
     if (kind !== undefined && (kind === 'conic'
       || (typeof kind === 'string' && kind.trim().toLowerCase() === 'conic')
       || Math.round(finiteNumber(kind, NaN)) === CONIC_GRAD_KIND)) return true;
     if (gradObj) {
-      const carriers = [gradObj.kind, gradObj.type, gradObj.gradientType];
-      for (const value of carriers) {
-        if (typeof value === 'string' && value.trim().toLowerCase() === 'conic') return true;
-      }
+      if (typeof gradObj.kind === 'string' && gradObj.kind.trim().toLowerCase() === 'conic') return true;
+      if (typeof gradObj.type === 'string' && gradObj.type.trim().toLowerCase() === 'conic') return true;
+      if (typeof gradObj.gradientType === 'string' && gradObj.gradientType.trim().toLowerCase() === 'conic') return true;
     }
     return false;
   } catch (_e) {
@@ -870,21 +921,25 @@ function planItemHasFormControl(item) {
 // signals and explicit prepacked slots clear the frame (their geometry
 // cannot be re-interned here), and items carrying either are never
 // stamped. True tree inheritance belongs in the walker (follow-up).
+// M51: shared scratch for planItemClipSignal (callers consume the fields
+// synchronously before the next call) so the per-item sweep allocates no
+// signal objects.
+const CLIP_SIGNAL_SCRATCH = { shape: null, hasSignal: false, hasSlot: false };
+
 function planItemClipSignal(item) {
-  const out = { shape: null, hasSignal: false, hasSlot: false };
+  const out = CLIP_SIGNAL_SCRATCH;
+  out.shape = null;
+  out.hasSignal = false;
+  out.hasSlot = false;
   if (!item || typeof item !== 'object') return out;
   try {
     const inner = item.fields && typeof item.fields === 'object' ? item.fields : null;
-    const pick = (key) => {
-      if (Object.prototype.hasOwnProperty.call(item, key) && item[key] !== undefined) return item[key];
-      if (inner && Object.prototype.hasOwnProperty.call(inner, key) && inner[key] !== undefined) return inner[key];
-      return undefined;
-    };
-    const shape = pick('resolvedClipPath');
+    const shape = pickItemField(item, inner, 'resolvedClipPath');
     if (shape !== undefined && shape !== null) { out.shape = shape; out.hasSignal = true; }
-    const slot = pick('clipSlot') !== undefined ? pick('clipSlot') : pick('clipHandle');
+    const slotRaw = pickItemField(item, inner, 'clipSlot');
+    const slot = slotRaw !== undefined ? slotRaw : pickItemField(item, inner, 'clipHandle');
     if (typeof slot === 'number' && Number.isFinite(slot) && Math.round(slot) >= 0) out.hasSlot = true;
-    const symbolic = pick('clipPath');
+    const symbolic = pickItemField(item, inner, 'clipPath');
     if (symbolic !== undefined && symbolic !== null) out.hasSignal = true;
     return out;
   } catch (_e) {
@@ -927,13 +982,17 @@ function planItemInheritedClipShapesLegacy(items) {
   for (let i = 0; i < items.length; i += 1) {
     const item = items[i];
     const signal = planItemClipSignal(item);
-    const rect = planItemClipRect(item);
     if (!signal.hasSignal && !signal.hasSlot) {
-      while (stack.length > 0 && rect && !rectsOverlap(rect, stack[stack.length - 1].rect)) stack.pop();
-      if (rect && stack.length > 0) inherited.set(i, stack[stack.length - 1].shape);
+      // M51: only an active clip frame can inherit; skip the rect probe
+      // (and its array) while the stack is empty.
+      if (stack.length > 0) {
+        const rect = planItemClipRect(item);
+        while (stack.length > 0 && rect && !rectsOverlap(rect, stack[stack.length - 1].rect)) stack.pop();
+        if (rect && stack.length > 0) inherited.set(i, stack[stack.length - 1].shape);
+      }
     }
     if (signal.shape !== null) {
-      stack.push({ shape: signal.shape, rect: rect || [0, 0, 0, 0] });
+      stack.push({ shape: signal.shape, rect: planItemClipRect(item) || [0, 0, 0, 0] });
     } else if (signal.hasSignal || signal.hasSlot) {
       stack.length = 0;
     }
@@ -1028,9 +1087,9 @@ function planItemInheritsTreeClip(item, ancestry) {
 }
 
 function planItemInheritedClipShapes(items, ancestry) {
-  const legacy = planItemInheritedClipShapesLegacy(items);
-  if (!ancestry) return legacy;
+  if (!ancestry) return planItemInheritedClipShapesLegacy(items);
   const inherited = new Map();
+  let legacy = null;
   for (let i = 0; i < items.length; i += 1) {
     const item = items[i];
     const signal = planItemClipSignal(item);
@@ -1039,9 +1098,11 @@ function planItemInheritedClipShapes(items, ancestry) {
     if (nodeId >= 0) {
       const shape = resolveTreeClipShape(nodeId, ancestry);
       if (shape) inherited.set(i, shape);
-    } else if (legacy.has(i)) {
+    } else {
       // Synthetic item without a nodeId: geometry containment fallback only.
-      inherited.set(i, legacy.get(i));
+      // Computed lazily so all-nodeId plans skip the legacy paint-order scan.
+      if (legacy === null) legacy = planItemInheritedClipShapesLegacy(items);
+      if (legacy.has(i)) inherited.set(i, legacy.get(i));
     }
   }
   return inherited;
@@ -3085,6 +3146,14 @@ export class WebGL2InstancedRenderer {
 
   _trackInstanceClips(instances, first, n, hasClip) {
     const clip = this._lastClip;
+    const stats = this._stats;
+    // M51: keep the running clip in locals and write the 4-slot record once
+    // per range instead of per instance (identical clipChanges accounting).
+    let cx = clip[0];
+    let cy = clip[1];
+    let cw = clip[2];
+    let ch = clip[3];
+    let hasPrev = this._hasLastClip;
     if (hasClip === false) {
       // M37: the caller already proved no CLIP_PATH flag in this range; skip
       // the per-instance flags read (only clip-rect stats remain).
@@ -3099,22 +3168,28 @@ export class WebGL2InstancedRenderer {
         const ly = disabled ? 0 : y;
         const lw = disabled ? -1 : w;
         const lh = disabled ? 0 : h;
-        if (this._hasLastClip) {
-          if (clip[0] !== lx || clip[1] !== ly || clip[2] !== lw || clip[3] !== lh) {
-            this._stats.clipChanges += 1;
+        if (hasPrev) {
+          if (cx !== lx || cy !== ly || cw !== lw || ch !== lh) {
+            stats.clipChanges += 1;
           }
         }
-        clip[0] = lx;
-        clip[1] = ly;
-        clip[2] = lw;
-        clip[3] = lh;
-        this._hasLastClip = true;
+        cx = lx;
+        cy = ly;
+        cw = lw;
+        ch = lh;
+        hasPrev = true;
       }
+      clip[0] = cx;
+      clip[1] = cy;
+      clip[2] = cw;
+      clip[3] = ch;
+      this._hasLastClip = hasPrev;
       return;
     }
+    let clipped = 0;
     for (let i = 0; i < n; i += 1) {
       const base = (first + i) * INSTANCE_STRIDE_FLOATS + CLIP_OFFSET;
-      if ((Math.round(instances[base - CLIP_OFFSET + PARAMS_OFFSET + 3]) & INSTANCE_FLAGS.CLIP_PATH) !== 0) this._stats.clippedInstances += 1;
+      if ((Math.round(instances[base - CLIP_OFFSET + PARAMS_OFFSET + 3]) & INSTANCE_FLAGS.CLIP_PATH) !== 0) clipped += 1;
       const x = instances[base];
       const y = instances[base + 1];
       const w = instances[base + 2];
@@ -3124,17 +3199,23 @@ export class WebGL2InstancedRenderer {
       const ly = disabled ? 0 : y;
       const lw = disabled ? -1 : w;
       const lh = disabled ? 0 : h;
-      if (this._hasLastClip) {
-        if (clip[0] !== lx || clip[1] !== ly || clip[2] !== lw || clip[3] !== lh) {
-          this._stats.clipChanges += 1;
+      if (hasPrev) {
+        if (cx !== lx || cy !== ly || cw !== lw || ch !== lh) {
+          stats.clipChanges += 1;
         }
       }
-      clip[0] = lx;
-      clip[1] = ly;
-      clip[2] = lw;
-      clip[3] = lh;
-      this._hasLastClip = true;
+      cx = lx;
+      cy = ly;
+      cw = lw;
+      ch = lh;
+      hasPrev = true;
     }
+    if (clipped > 0) stats.clippedInstances += clipped;
+    clip[0] = cx;
+    clip[1] = cy;
+    clip[2] = cw;
+    clip[3] = ch;
+    this._hasLastClip = hasPrev;
   }
 
   _applyBatchScissor(scissor) {
