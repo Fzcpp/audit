@@ -63,7 +63,8 @@ C ABI exports survive LTO and wasm section GC.
 - `dist/audit_core.wasm` — committed linked wasm artifact.
 - `dist/audit_core.wasm.br` + `dist/wasm-core-pack.manifest.json` —
   committed deterministic Brotli twin of the wasm and its core-pack
-  manifest (schema `audit-wasm-core-pack/1`; M173, see Provenance).
+  manifest (schema `audit-wasm-core-pack/1`; M173, refreshed by M179,
+  see Provenance).
 
 ## Build and test
 
@@ -86,28 +87,29 @@ building.
 
 ## Provenance
 
-- `dist/audit_core.wasm`: 1516513 B, sha256
-  `c977ebad77d6d2db39ef3c4ecac667748f349d1744474b08b735951570dfccf0`,
+- `dist/audit_core.wasm`: 1523719 B, sha256
+  `c326576b5fbdb1515fc6cd2c2810edc0246aae941b6876d20d72934b6fc2c843`,
   0 imports, 1 memory, 112 exports (`memory`, `__data_end`, `__heap_base` +
   109 function exports), `air_core_abi_version` (-> 1),
-  `air_core_capabilities` (-> 0x7e). Rebuilt by M173 from the merged base
-  carrying the M158 `audit-layout-kernel` FAF1 v2 decode and the M170
-  `audit-arena` crate extraction (`audit-arena` path dependency of both
-  `audit-core` and `audit-layout-kernel`); both changed kernel rlibs
-  after the previous M156 build at 1510458 B /
-  `688341291553b3ba0c4e237476a4679d1273a7249cdf460030260bff1fa7d673`
-  (which itself followed the M116 build at 1498628 B /
-  `087db090b399dc4b368be3c86f0be1c3a5ded6f58da604a28a1af5c3355cfd03`);
+  `air_core_capabilities` (-> 0x7e). Rebuilt by M179 from the merged base
+  carrying M175 `audit-layout-kernel` arena-backed input staging
+  (898054 B standalone), M176 `audit-style-kernel` arena-backed input
+  staging (554018 B standalone) and M177 `audit-render-plan-kernel`
+  arena-backed input staging with 64 MiB cap (124728 B standalone); those
+  changed kernel rlibs after the previous M173 build at 1516513 B /
+  `c977ebad77d6d2db39ef3c4ecac667748f349d1744474b08b735951570dfccf0`
+  (which itself followed the M156 build at 1510458 B /
+  `688341291553b3ba0c4e237476a4679d1273a7249cdf460030260bff1fa7d673`);
   exports 112 / imports 0 / capabilities 0x7e are unchanged, and
   `createStyleKernelBridge` resolves SST1 v2 through the unified core
   (`test/air-kernel-core/style-unified-core-sst1.test.mjs`).
-- `dist/audit_core.wasm.br` (M173): deterministic Brotli twin of the
-  committed `dist/audit_core.wasm`, produced by
+- `dist/audit_core.wasm.br` (M173, refreshed by M179): deterministic
+  Brotli twin of the committed `dist/audit_core.wasm`, produced by
   `tools/wasm-pack/pack-wasm-br.mjs --core` (schema
   `audit-wasm-core-pack/1`, brotli quality 11 / lgwin 22 / generic):
-  418902 B, sha256
-  `31ff5909998af4c2e3de44dfd9f23051d56ed47b91c04a199b7b8f5efb13b116`,
-  ratio 0.2762 vs the 1516513 B raw wasm; decompresses byte-identically
+  418773 B, sha256
+  `afd42745218b45b3b5833af1e51132178226f5a0c9234fc4970101f3595b4fcf`,
+  ratio 0.2748 vs the 1523719 B raw wasm; decompresses byte-identically
   to `dist/audit_core.wasm`. The twin and its deterministic manifest
   `dist/wasm-core-pack.manifest.json` are committed together with the
   wasm. `test/air-core-gate/core-dist-pin.test.mjs` pins the twin

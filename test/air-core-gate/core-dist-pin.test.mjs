@@ -6,7 +6,9 @@
 // pins the *current* audit-core dist bytes end to end:
 //   exports 112, imports 0, memory 1, capabilities 0x7e, deterministic report,
 //   plus the committed brotli twin audit_core.wasm.br (M173: present and
-//   round-tripping in both auto and required modes).
+//   round-tripping in both auto and required modes; twin+wasm refreshed
+//   by M179 for the M175/M176/M177 arena-backed kernels — size/sha are
+//   provenance in README/ABI/manifest, not pinned here).
 //
 // The static pass proves the byte-level structure (magic/version, zero
 // imports, single memory32, exact 112-export pin, section order / index

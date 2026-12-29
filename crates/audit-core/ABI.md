@@ -344,22 +344,28 @@ node tools/wasm-pack/pack-wasm-br.mjs --core --in crates/audit-core/dist/audit_c
 
 ## 9. Provenance and limitations
 
-- Committed `dist/audit_core.wasm`: **1516513 B**, sha256
-  `c977ebad77d6d2db39ef3c4ecac667748f349d1744474b08b735951570dfccf0`,
+- Committed `dist/audit_core.wasm`: **1523719 B**, sha256
+  `c326576b5fbdb1515fc6cd2c2810edc0246aae941b6876d20d72934b6fc2c843`,
   0 imports, 1 memory, 112 exports = the 109 function exports above +
   `memory` + `__data_end` + `__heap_base`; `air_core_abi_version() == 1`,
   `air_core_capabilities() == 0x7e`. The linked style namespace emits SST1
   version 2 (12 side tables + the four string intern pools); the core was
-  rebuilt for M173 after M158 (layout FAF1 v2 decode) and M170
-  (`audit-arena` crate extraction into `audit-core` / `audit-layout-kernel`
-  path dependencies) changed the kernel rlibs, without changing any
-  export name or count (previous build M156: 1510458 B /
+  rebuilt for M179 after M175 (`audit-layout-kernel` arena-backed input
+  staging, 898054 B standalone), M176 (`audit-style-kernel` arena-backed
+  input staging, 554018 B standalone) and M177
+  (`audit-render-plan-kernel` arena-backed input staging with 64 MiB cap,
+  124728 B standalone) changed the kernel rlibs, without changing any
+  export name or count (M173 build after M158/M170: 1516513 B /
+  `c977ebad77d6d2db39ef3c4ecac667748f349d1744474b08b735951570dfccf0`;
+  previous build M156: 1510458 B /
   `688341291553b3ba0c4e237476a4679d1273a7249cdf460030260bff1fa7d673`;
   before that M116: 1498628 B /
   `087db090b399dc4b368be3c86f0be1c3a5ded6f58da604a28a1af5c3355cfd03`).
-- Committed `dist/audit_core.wasm.br`: **418902 B**, sha256
-  `31ff5909998af4c2e3de44dfd9f23051d56ed47b91c04a199b7b8f5efb13b116`
-  (brotli quality 11 / lgwin 22 / generic, ratio 0.2762 vs the raw wasm),
+- Committed `dist/audit_core.wasm.br`: **418773 B**, sha256
+  `afd42745218b45b3b5833af1e51132178226f5a0c9234fc4970101f3595b4fcf`
+  (brotli quality 11 / lgwin 22 / generic, ratio 0.2748 vs the raw wasm;
+  the twin first committed in M173, refreshed by M179 together with the
+  wasm above),
   generated deterministically by
   `node tools/wasm-pack/pack-wasm-br.mjs --core --in crates/audit-core/dist/audit_core.wasm --out crates/audit-core/dist`
   (schema `audit-wasm-core-pack/1`; manifest
