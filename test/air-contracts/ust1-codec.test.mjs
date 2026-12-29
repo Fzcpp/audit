@@ -11,16 +11,17 @@ import {
   UST1_GRID_AUTO_FLOW_DENSE,
   UST1_GRID_AUTO_FLOW_KNOWN,
   UST1_GRID_AUTO_FLOW_ROW,
+  UST1_GRID_CANONICAL_BASE_FIELD_MASK,
   UST1_GRID_CANONICAL_FIELD_MASK,
-  UST1_GRID_EXT_AREA,
+  UST1_GRID_EXT_AUTO_COLUMNS,
   UST1_GRID_EXT_AUTO_FLOW,
+  UST1_GRID_EXT_AUTO_ROWS,
   UST1_GRID_EXT_FLAGS,
   UST1_GRID_EXT_PLACEMENT,
-  UST1_GRID_EXT_TEMPLATE_AREAS,
   UST1_GRID_FLAG_EXPLICIT,
-  UST1_GRID_FLAG_TEMPLATE_AREAS_PRESENT,
   UST1_GRID_FLAGS_KNOWN,
   UST1_GRID_KNOWN_FIELD_MASK,
+  UST1_GRID_PAYLOAD_FIELD_MASK,
   UST1_GRID_LINE_AUTO,
   UST1_GRID_LINE_INTEGER,
   UST1_GRID_LINE_NAMED,
@@ -717,11 +718,13 @@ test('M135 UST1 constants mirror the M112 / audit-ust1 wire spec', () => {
   assert.equal(UST1_KNOWN_FLAGS, 3);
   assert.equal(UST1_GRID_EXT_AUTO_FLOW, 1);
   assert.equal(UST1_GRID_EXT_PLACEMENT, 2);
-  assert.equal(UST1_GRID_EXT_TEMPLATE_AREAS, 4);
-  assert.equal(UST1_GRID_EXT_AREA, 8);
-  assert.equal(UST1_GRID_EXT_FLAGS, 16);
+  assert.equal(UST1_GRID_EXT_FLAGS, 4);
+  assert.equal(UST1_GRID_EXT_AUTO_COLUMNS, 8);
+  assert.equal(UST1_GRID_EXT_AUTO_ROWS, 16);
   assert.equal(UST1_GRID_KNOWN_FIELD_MASK, 0x1f);
-  assert.equal(UST1_GRID_CANONICAL_FIELD_MASK, 0x1f);
+  assert.equal(UST1_GRID_CANONICAL_BASE_FIELD_MASK, 0x07);
+  assert.equal(UST1_GRID_CANONICAL_FIELD_MASK, 0x07);
+  assert.equal(UST1_GRID_PAYLOAD_FIELD_MASK, 0x18);
   assert.equal(UST1_TEXT_EXTRAS_EXT_FONT_CHAIN_ID, 1);
   assert.equal(UST1_TEXT_EXTRAS_KNOWN_FIELD_MASK, 1);
   assert.equal(UST1_TEXT_EXTRAS_CANONICAL_FIELD_MASK, 1);
@@ -730,8 +733,7 @@ test('M135 UST1 constants mirror the M112 / audit-ust1 wire spec', () => {
   assert.equal(UST1_GRID_AUTO_FLOW_DENSE, 4);
   assert.equal(UST1_GRID_AUTO_FLOW_KNOWN, 7);
   assert.equal(UST1_GRID_FLAG_EXPLICIT, 1);
-  assert.equal(UST1_GRID_FLAG_TEMPLATE_AREAS_PRESENT, 2);
-  assert.equal(UST1_GRID_FLAGS_KNOWN, 3);
+  assert.equal(UST1_GRID_FLAGS_KNOWN, 1);
   assert.deepEqual([
     UST1_GRID_LINE_AUTO,
     UST1_GRID_LINE_INTEGER,
@@ -800,7 +802,7 @@ test('M135 empty side tables encode to header + 12 empty tables and round-trip',
     assert.deepEqual(decoded.directory[i], {
       kind: i,
       tableVersion: 1,
-      fieldMaskLo: i === 7 ? 0x1f : (i === 9 ? 0x01 : 0),
+      fieldMaskLo: i === 7 ? 0x07 : (i === 9 ? 0x01 : 0),
       fieldMaskHi: 0,
       rowCount: 0,
       rowsOffsetWords: 88,
@@ -863,7 +865,7 @@ test('M135 encode/decode round-trips all 12 tables with deep equality and byte s
     assert.equal(decoded.directory[i].kind, i);
     assert.equal(decoded.directory[i].tableVersion, 1);
     assert.equal(decoded.directory[i].fieldMaskHi, 0);
-    const expectedMask = i === 7 ? 0x1f : (i === 9 ? 0x01 : 0);
+    const expectedMask = i === 7 ? 0x07 : (i === 9 ? 0x01 : 0);
     assert.equal(decoded.directory[i].fieldMaskLo, expectedMask);
     assert.equal(decoded.directory[i].rowCount, doc.tables[SIDE_TABLE_KIND[i]].length);
   }
@@ -929,7 +931,7 @@ test('M135 canonical encoding is insertion-order independent and sorts strings b
   const decoded = decodeUst1(c1);
   assert.equal(decoded.header.flags, UST1_FLAG_CANONICAL_SORTED_ROWS | UST1_FLAG_HAS_STRING_POOL);
   for (let i = 0; i < 12; i += 1) {
-    const expected = i === 7 ? 0x1f : (i === 9 ? 0x01 : 0);
+    const expected = i === 7 ? 0x07 : (i === 9 ? 0x01 : 0);
     assert.equal(decoded.directory[i].fieldMaskLo, expected);
   }
   for (let i = 1; i < decoded.strings.length; i += 1) {
@@ -1070,35 +1072,28 @@ test('M135 gridTracks extension fields round-trip with explicit flags semantics'
     columnEnd: { kind: UST1_GRID_LINE_SPAN, value: 3, name: 0 },
     rowStart: { kind: UST1_GRID_LINE_NAMED, value: 1, name: 1 },
     rowEnd: { kind: UST1_GRID_LINE_SPAN_NAMED, value: 2, name: 2 },
-    templateAreas: 3,
-    area: 2,
   });
   tables.gridTracks.push(extRow);
-  const strings = ['main', 'area-a', 'template-rows'];
+  const strings = ['main', 'area-a'];
   const bytes = encodeUst1({ tables, strings });
   const decoded = decodeUst1(bytes);
   const row = decoded.tables.gridTracks[0];
-  assert.equal(decoded.directory[7].fieldMaskLo, 0x1f);
+  assert.equal(decoded.directory[7].fieldMaskLo, UST1_GRID_CANONICAL_BASE_FIELD_MASK);
   assert.equal(row.autoFlow, 5);
   assert.deepEqual(row.columnStart, { kind: 1, value: 2, name: 0 });
   assert.deepEqual(row.columnEnd, { kind: 2, value: 3, name: 0 });
   assert.deepEqual(row.rowStart, { kind: 3, value: 1, name: 1 });
   assert.deepEqual(row.rowEnd, { kind: 4, value: 2, name: 2 });
-  assert.equal(row.templateAreas, 3);
-  assert.equal(row.area, 2);
-  assert.equal(row.flags, UST1_GRID_FLAG_EXPLICIT | UST1_GRID_FLAG_TEMPLATE_AREAS_PRESENT);
-  assert.equal(decoded.directory[7].fieldMaskLo, UST1_GRID_CANONICAL_FIELD_MASK);
+  assert.equal(row.flags, UST1_GRID_FLAG_EXPLICIT);
   bytesEqual(encodeUst1(decoded), bytes);
   // canonical string remap follows the extension StringIds too
   const canonical = decodeUst1(encodeUst1({ tables, strings }, { canonical: true }));
-  assert.deepEqual(canonical.strings, ['area-a', 'main', 'template-rows']);
+  assert.deepEqual(canonical.strings, ['area-a', 'main']);
   const crow = canonical.tables.gridTracks[0];
   assert.equal(crow.tracks[0].nameIds[0], 2);
   assert.equal(crow.rowStart.name, 2);
   assert.equal(crow.rowEnd.name, 1);
-  assert.equal(crow.templateAreas, 3);
-  assert.equal(crow.area, 1);
-  assert.equal(crow.flags, 3);
+  assert.equal(crow.flags, UST1_GRID_FLAG_EXPLICIT);
 });
 
 test('M135 gridTracks absent vs explicit-empty flags are preserved', () => {
@@ -1125,20 +1120,9 @@ test('M135 gridTracks absent vs explicit-empty flags are preserved', () => {
     assert.deepEqual(row.columnEnd, { kind: 0, value: 0, name: 0 });
     assert.deepEqual(row.rowStart, { kind: 0, value: 0, name: 0 });
     assert.deepEqual(row.rowEnd, { kind: 0, value: 0, name: 0 });
-    assert.equal(row.templateAreas, 0);
-    assert.equal(row.area, 0);
     bytesEqual(encodeUst1(decoded), bytes);
   }
-  // 3. templateAreas: 0 explicitly present -> templateAreasPresent + explicit.
-  {
-    const tables = emptyTables();
-    tables.gridTracks.push(gridBaseRow({ templateAreas: 0 }));
-    const decoded = decodeUst1(encodeUst1({ tables }));
-    const row = decoded.tables.gridTracks[0];
-    assert.equal(row.templateAreas, 0);
-    assert.equal(row.flags, UST1_GRID_FLAG_EXPLICIT | UST1_GRID_FLAG_TEMPLATE_AREAS_PRESENT);
-  }
-  // 4. autoFlow only -> explicit set automatically, present bit clear.
+  // 3. autoFlow only -> explicit set automatically.
   {
     const tables = emptyTables();
     tables.gridTracks.push(gridBaseRow({ autoFlow: UST1_GRID_AUTO_FLOW_COLUMN }));
@@ -1173,10 +1157,10 @@ test('M135 gridTracks extension validation rejects hostile payloads fail-closed'
     [{ rowEnd: { kind: 4, value: 0, name: 0 } }, /gridTracks\.rowEnd/],
     [{ rowStart: { kind: 1, value: 1, name: 1 } }, /gridTracks\.rowStart/],
     [{ flags: 4 }, /gridTracks\.flags/],
-    [{ flags: 1, templateAreas: 1 }, /gridTracks\.templateAreas/],
-    [{ autoFlow: 1, flags: 0 }, /gridTracks\.flags/],
     [{ flags: 2 }, /gridTracks\.flags/],
-    [{ area: 1, flags: 0 }, /gridTracks\.flags/],
+    [{ templateAreas: 1 }, /unknown field/],
+    [{ area: 1 }, /unknown field/],
+    [{ autoFlow: 1, flags: 0 }, /gridTracks\.flags/],
   ];
   for (const [ext, pattern] of cases) {
     const tables = emptyTables();
@@ -1199,16 +1183,6 @@ test('M135 gridTracks extension validation rejects hostile payloads fail-closed'
       flags: 1,
     }));
     expectEncodeError({ tables, strings: [] }, undefined, /rowStart/);
-  }
-  {
-    const tables = emptyTables();
-    tables.gridTracks.push(gridBaseRow({ templateAreas: 2, flags: 3 }));
-    expectEncodeError({ tables, strings: ['only-one'] }, undefined, /templateAreas/);
-  }
-  {
-    const tables = emptyTables();
-    tables.gridTracks.push(gridBaseRow({ area: 2, flags: 1 }));
-    expectEncodeError({ tables, strings: ['only-one'] }, undefined, /gridTracks\.area/);
   }
   // Unknown fields on the row / line object.
   {
@@ -1278,7 +1252,7 @@ test('M135 non-canonical streams accept subset table field masks; canonical stre
   const words = splitWords(fullBytes);
   const gridOffset = words[16 + 7 * 6 + 5];
   const textOffset = words[16 + 9 * 6 + 5];
-  const gridExtWords = 16; // full grid mask 0x1f: 1 + 12 + 1 + 1 + 1
+  const gridExtWords = 14; // full grid mask 0x07: 1 + 12 + 1
   const gridBase = words.slice(gridOffset, textOffset - gridExtWords);
   const textBase = words.slice(textOffset, words.length - 1);
   assert.equal(words.length - textOffset, 21);
@@ -1564,7 +1538,7 @@ test('M135 decoder rejects header corruption fail-closed', () => {
   expect(mutateWords(base, (w) => { w[16 + 7 * 6 + 3] = 1; }), /table 7 field mask .* has unknown bits/);
   expect(mutateWords(base, (w) => { w[16 + 2 * 6 + 2] = 1; }), /table 2 field mask .* has unknown bits/);
   expect(mutateWords(base, (w) => { w[16 + 1 * 6 + 2] = 1; }), /table 1 field mask .* has unknown bits/);
-  expect(mutateWords(canonical, (w) => { w[16 + 7 * 6 + 2] = 0x0f; }), /table 7 field mask .* is not canonical/);
+  expect(mutateWords(canonical, (w) => { w[16 + 7 * 6 + 2] = 0x03; }), /table 7 field mask .* is not canonical/);
   expect(mutateWords(canonical, (w) => { w[16 + 9 * 6 + 2] = 0; }), /table 9 field mask .* is not canonical/);
   expect(mutateWords(base, (w) => { w[16 + 7 * 6 + 4] = UST1_MAX_ROWS_PER_TABLE + 1; }), /table 7 row count .* exceeds limit/);
   expect(mutateWords(base, (w) => { w[16 + 0 * 6 + 4] = 100000; }), /cannot fit remaining words/);
@@ -1888,7 +1862,7 @@ test('M135 empty ASV2 <-> UST1 translation carries no string pool', () => {
   assert.deepEqual(decodeSideTablesV2(ust1ToAsv2(zeroUst1)), zeroTables);
 });
 
-test('M135 translator rejects missing pools, unknown strings, extended UST1 rows and bad input', () => {
+test('M135 translator rejects missing pools, unknown strings, unrepresentable UST1 rows and bad input', () => {
   const imgTables = emptyTables();
   imgTables.images.push(imagesRow({ resourceId: 2 }));
   assert.throws(() => asv2ToUst1(imgTables, {}), /stringPools\.resources is required for id 2/);
@@ -1914,11 +1888,16 @@ test('M135 translator rejects missing pools, unknown strings, extended UST1 rows
   );
   assert.throws(() => ust1ToAsv2('nope'), /input must be UST1 bytes/);
 
-  // UST1-only extension fields cannot round-trip to ASV2.
+  // gridTracks extension fields now round-trip through ASV2.
   const extTables = emptyTables();
-  extTables.gridTracks.push(gridBaseRow({ flags: UST1_GRID_FLAG_EXPLICIT }));
+  extTables.gridTracks.push(gridBaseRow({
+    autoFlow: UST1_GRID_AUTO_FLOW_COLUMN,
+    rowStart: { kind: UST1_GRID_LINE_INTEGER, value: 2, name: 0 },
+    flags: UST1_GRID_FLAG_EXPLICIT,
+  }));
   const extDecoded = decodeUst1(encodeUst1({ tables: extTables }));
-  assert.throws(() => ust1ToAsv2(extDecoded), /gridTracks row 0 carries UST1 extended field/);
+  assert.deepEqual(decodeSideTablesV2(ust1ToAsv2(extDecoded)), extTables);
+  // textExtras.fontChainId stays UST1-only and fails closed.
   const fontTables = emptyTables();
   fontTables.textExtras.push(textExtrasRow({ fontFamilyId: 0, fontChainId: 7 }));
   const fontDecoded = decodeUst1(encodeUst1({ tables: fontTables }));

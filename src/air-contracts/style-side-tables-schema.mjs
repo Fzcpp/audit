@@ -13,6 +13,20 @@
  * color, length, angle, lengthPair, axisPosition, radius, f32[] (fixed or
  * variable by context), length[], trackNode, trackNode[], u32[].
  */
+const TRACK_NODE_ELEMENT_FIELDS = Object.freeze([
+  Object.freeze({ name: 'kind', type: 'enum' }),
+  Object.freeze({ name: 'unit', type: 'u32' }),
+  Object.freeze({ name: 'value', type: 'f32' }),
+  Object.freeze({ name: 'pxTerm', type: 'f32' }),
+  Object.freeze({ name: 'countKind', type: 'enum' }),
+  Object.freeze({ name: 'count', type: 'u32' }),
+  Object.freeze({ name: 'min', type: 'trackNode|null' }),
+  Object.freeze({ name: 'max', type: 'trackNode|null' }),
+  Object.freeze({ name: 'fitValue', type: 'trackNode|null' }),
+  Object.freeze({ name: 'tracks', type: 'trackNode[]' }),
+  Object.freeze({ name: 'nameIds', type: 'u32[]' }),
+]);
+
 export const SIDE_TABLES_V2_SCHEMA = Object.freeze({
   gradients: Object.freeze({
     tableIndex: 0,
@@ -222,25 +236,45 @@ export const SIDE_TABLES_V2_SCHEMA = Object.freeze({
       Object.freeze({ name: 'tracks', type: 'array<trackNode>' }),
       Object.freeze({ name: 'columnTracks', type: 'array<trackNode>' }),
       Object.freeze({ name: 'rowTracks', type: 'array<trackNode>' }),
+      Object.freeze({ name: 'autoFlow', type: 'u32' }),
+      Object.freeze({ name: 'columnStart', type: 'gridLine' }),
+      Object.freeze({ name: 'columnEnd', type: 'gridLine' }),
+      Object.freeze({ name: 'rowStart', type: 'gridLine' }),
+      Object.freeze({ name: 'rowEnd', type: 'gridLine' }),
+      Object.freeze({ name: 'flags', type: 'u32' }),
+      Object.freeze({ name: 'autoColumns', type: 'array<trackNode>' }),
+      Object.freeze({ name: 'autoRows', type: 'array<trackNode>' }),
     ]),
     arrays: Object.freeze([
       Object.freeze({
         name: 'tracks',
         min: 1,
         max: 4096,
-        elementFields: Object.freeze([
-          Object.freeze({ name: 'kind', type: 'enum' }),
-          Object.freeze({ name: 'unit', type: 'u32' }),
-          Object.freeze({ name: 'value', type: 'f32' }),
-          Object.freeze({ name: 'pxTerm', type: 'f32' }),
-          Object.freeze({ name: 'countKind', type: 'enum' }),
-          Object.freeze({ name: 'count', type: 'u32' }),
-          Object.freeze({ name: 'min', type: 'trackNode|null' }),
-          Object.freeze({ name: 'max', type: 'trackNode|null' }),
-          Object.freeze({ name: 'fitValue', type: 'trackNode|null' }),
-          Object.freeze({ name: 'tracks', type: 'trackNode[]' }),
-          Object.freeze({ name: 'nameIds', type: 'u32[]' }),
-        ]),
+        elementFields: TRACK_NODE_ELEMENT_FIELDS,
+      }),
+      Object.freeze({
+        name: 'columnTracks',
+        min: 0,
+        max: 4096,
+        elementFields: TRACK_NODE_ELEMENT_FIELDS,
+      }),
+      Object.freeze({
+        name: 'rowTracks',
+        min: 0,
+        max: 4096,
+        elementFields: TRACK_NODE_ELEMENT_FIELDS,
+      }),
+      Object.freeze({
+        name: 'autoColumns',
+        min: 0,
+        max: 4096,
+        elementFields: TRACK_NODE_ELEMENT_FIELDS,
+      }),
+      Object.freeze({
+        name: 'autoRows',
+        min: 0,
+        max: 4096,
+        elementFields: TRACK_NODE_ELEMENT_FIELDS,
       }),
     ]),
   }),

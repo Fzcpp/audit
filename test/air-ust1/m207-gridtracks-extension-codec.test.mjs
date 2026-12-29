@@ -1,11 +1,13 @@
 /**
- * M207 UST1 gridTracks extension (autoColumns / autoRows).
+ * M207/M224 UST1 gridTracks extension (autoFlow / placement / flags /
+ * autoColumns / autoRows).
  *
- * The gridTracks table mask carries two payload-derived bits: bit5
- * autoColumns and bit6 autoRows. Bits 5/6 are set in every stream exactly
- * when at least one row of the table holds a non-empty list, so tables
- * without auto-track payload keep mask 0x1f and their pre-extension bytes.
- * The extension fields encode as track lists appended after the flags word.
+ * The gridTracks table mask carries base bits 0..2 (autoFlow, placement
+ * lines, flags) plus two payload-derived bits: bit3 autoColumns and bit4
+ * autoRows. Bits 3/4 are set in every stream exactly when at least one row
+ * of the table holds a non-empty list; rows without auto-track payload keep
+ * mask 0x07. The extension fields encode as autoFlow, four GridLines, flags,
+ * then the auto track lists.
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -20,9 +22,7 @@ import {
   UST1_GRID_EXT_AUTO_FLOW,
   UST1_GRID_EXT_AUTO_ROWS,
   UST1_GRID_EXT_FLAGS,
-  UST1_GRID_EXT_AREA,
   UST1_GRID_EXT_PLACEMENT,
-  UST1_GRID_EXT_TEMPLATE_AREAS,
   UST1_GRID_FLAG_EXPLICIT,
   UST1_GRID_KNOWN_FIELD_MASK,
   UST1_GRID_LINE_AUTO,
@@ -40,6 +40,7 @@ import {
 import {
   SIDE_V2_GRID_TRACK_KIND,
   createSideTables,
+  decodeSideTablesV2,
 } from '../../src/air-contracts/style-side-tables.mjs';
 
 const GRID_MASK_WORD = 16 + 7 * 6 + 2;
@@ -68,8 +69,6 @@ function gridRow(overrides = {}) {
     || overrides.columnEnd !== undefined
     || overrides.rowStart !== undefined
     || overrides.rowEnd !== undefined
-    || overrides.templateAreas !== undefined
-    || overrides.area !== undefined
     || overrides.flags !== undefined;
   return {
     axis: 1,
@@ -115,15 +114,13 @@ function mutateWords(bytes, mutate) {
 test('M207 gridTracks extension mask constants', () => {
   assert.equal(UST1_GRID_EXT_AUTO_FLOW, 1);
   assert.equal(UST1_GRID_EXT_PLACEMENT, 2);
-  assert.equal(UST1_GRID_EXT_TEMPLATE_AREAS, 4);
-  assert.equal(UST1_GRID_EXT_AREA, 8);
-  assert.equal(UST1_GRID_EXT_FLAGS, 16);
-  assert.equal(UST1_GRID_EXT_AUTO_COLUMNS, 0x20);
-  assert.equal(UST1_GRID_EXT_AUTO_ROWS, 0x40);
-  assert.equal(UST1_GRID_KNOWN_FIELD_MASK, 0x7f);
-  assert.equal(UST1_GRID_CANONICAL_BASE_FIELD_MASK, 0x1f);
-  assert.equal(UST1_GRID_CANONICAL_FIELD_MASK, 0x1f);
-  assert.equal(UST1_GRID_PAYLOAD_FIELD_MASK, 0x60);
+  assert.equal(UST1_GRID_EXT_FLAGS, 4);
+  assert.equal(UST1_GRID_EXT_AUTO_COLUMNS, 8);
+  assert.equal(UST1_GRID_EXT_AUTO_ROWS, 16);
+  assert.equal(UST1_GRID_KNOWN_FIELD_MASK, 0x1f);
+  assert.equal(UST1_GRID_CANONICAL_BASE_FIELD_MASK, 0x07);
+  assert.equal(UST1_GRID_CANONICAL_FIELD_MASK, 0x07);
+  assert.equal(UST1_GRID_PAYLOAD_FIELD_MASK, 0x18);
   assert.equal(UST1_GRID_LINE_AUTO, 0);
   assert.equal(UST1_GRID_LINE_INTEGER, 1);
   assert.equal(UST1_GRID_LINE_SPAN, 2);
@@ -133,10 +130,10 @@ test('M207 gridTracks extension mask constants', () => {
 
 test('M207 autoColumns/autoRows round-trip with payload-derived mask bits', () => {
   const cases = [
-    ['none', {}, 0x1f],
-    ['columns', { autoColumns: [track()] }, 0x1f | 0x20],
-    ['rows', { autoRows: [track(), track({ kind: SIDE_V2_GRID_TRACK_KIND.length, unit: 1, value: 40 })] }, 0x1f | 0x40],
-    ['both', { autoColumns: [track()], autoRows: [track()] }, 0x7f],
+    ['none', {}, 0x07],
+    ['columns', { autoColumns: [track()] }, 0x07 | 0x08],
+    ['rows', { autoRows: [track(), track({ kind: SIDE_V2_GRID_TRACK_KIND.length, unit: 1, value: 40 })] }, 0x07 | 0x10],
+    ['both', { autoColumns: [track()], autoRows: [track()] }, 0x1f],
   ];
   for (const [label, ext, mask] of cases) {
     const tables = createSideTables();
@@ -175,15 +172,15 @@ test('M207 table with a payload row keeps empty auto lists on sibling rows', () 
   const tables = createSideTables();
   tables.gridTracks.push(gridRow({ autoColumns: [track()] }));
   tables.gridTracks.push(gridRow({ axis: 2, tracks: [track({ kind: SIDE_V2_GRID_TRACK_KIND.fr, value: 1 })] }));
-  assert.equal(ust1GridTracksFieldMask(tables.gridTracks), 0x1f | 0x20);
+  assert.equal(ust1GridTracksFieldMask(tables.gridTracks), 0x07 | 0x08);
   const bytes = encodeUst1({ tables });
   const decoded = decodeUst1(bytes);
-  assert.equal(decoded.directory[7].fieldMaskLo, 0x1f | 0x20);
+  assert.equal(decoded.directory[7].fieldMaskLo, 0x07 | 0x08);
   assert.equal(decoded.tables.gridTracks[0].autoColumns.length, 1);
   assert.equal((decoded.tables.gridTracks[1].autoColumns || []).length, 0, 'sibling row encodes a zero-count list');
   assert.equal((decoded.tables.gridTracks[1].autoRows || []).length, 0);
   assert.deepEqual(encodeUst1(decoded), bytes);
-  assert.ok(decodeUst1(encodeUst1({ tables }, { canonical: true })).directory[7].fieldMaskLo === (0x1f | 0x20));
+  assert.ok(decodeUst1(encodeUst1({ tables }, { canonical: true })).directory[7].fieldMaskLo === (0x07 | 0x08));
 });
 
 test('M207 auto track StringIds remap in canonical form and auto payload keeps row identity', () => {
@@ -194,11 +191,11 @@ test('M207 auto track StringIds remap in canonical form and auto payload keeps r
   const strings = ['zeta', 'alpha'];
   const decoded = decodeUst1(encodeUst1({ tables, strings }));
   assert.equal(decoded.tables.gridTracks.length, 2, 'rows differing only in auto payload are not deduplicated');
-  assert.equal(decoded.directory[7].fieldMaskLo, 0x7f);
+  assert.equal(decoded.directory[7].fieldMaskLo, 0x1f);
 
   const canonical = decodeUst1(encodeUst1({ tables, strings }, { canonical: true }));
   assert.deepEqual(canonical.strings, ['alpha', 'zeta']);
-  assert.equal(canonical.directory[7].fieldMaskLo, 0x7f);
+  assert.equal(canonical.directory[7].fieldMaskLo, 0x1f);
   const colRow = canonical.tables.gridTracks.find((row) => row.autoColumns.length === 1);
   const rowRow = canonical.tables.gridTracks.find((row) => row.autoRows.length === 1);
   assert.ok(colRow && rowRow);
@@ -268,37 +265,37 @@ test('M207 auto track validation fails closed', () => {
 
 test('M207 payload-derived mask bits reject mismatched streams fail-closed', () => {
   const emptyBytes = encodeUst1({ tables: createSideTables() });
-  assert.equal(decodeUst1(emptyBytes).directory[7].fieldMaskLo, 0x1f);
+  assert.equal(decodeUst1(emptyBytes).directory[7].fieldMaskLo, 0x07);
 
-  // bit5 set on an empty gridTracks table (non-canonical stream): reject.
-  const badNc = mutateWords(emptyBytes, (w) => { w[GRID_MASK_WORD] = 0x1f | 0x20; });
+  // bit3 set on an empty gridTracks table (non-canonical stream): reject.
+  const badNc = mutateWords(emptyBytes, (w) => { w[GRID_MASK_WORD] = 0x07 | 0x08; });
   assert.throws(
     () => decodeUst1(badNc),
-    /table 7 field mask 0x000000000000003f is not canonical/,
+    /table 7 field mask 0x000000000000000f is not canonical/,
   );
-  // bit6 set on a canonical empty table: reject.
+  // bit4 set on a canonical empty table: reject.
   const canonicalEmpty = encodeUst1({ tables: createSideTables() }, { canonical: true });
   assert.equal(decodeUst1(canonicalEmpty).header.flags & UST1_FLAG_CANONICAL_SORTED_ROWS, 1);
-  const badCanon = mutateWords(canonicalEmpty, (w) => { w[GRID_MASK_WORD] = 0x1f | 0x40; });
+  const badCanon = mutateWords(canonicalEmpty, (w) => { w[GRID_MASK_WORD] = 0x07 | 0x10; });
   assert.throws(
     () => decodeUst1(badCanon),
-    /table 7 field mask 0x000000000000005f is not canonical/,
+    /table 7 field mask 0x0000000000000017 is not canonical/,
   );
   // canonical gridTracks mask missing base bits: reject.
-  const badBase = mutateWords(canonicalEmpty, (w) => { w[GRID_MASK_WORD] = 0x0f; });
+  const badBase = mutateWords(canonicalEmpty, (w) => { w[GRID_MASK_WORD] = 0x03; });
   assert.throws(
     () => decodeUst1(badBase),
-    /table 7 field mask 0x000000000000000f is not canonical/,
+    /table 7 field mask 0x0000000000000003 is not canonical/,
   );
   // unknown bit7: unknown field mask class.
   const badUnknown = mutateWords(emptyBytes, (w) => { w[GRID_MASK_WORD] = 0x80; });
   assert.throws(() => decodeUst1(badUnknown), /table 7 field mask 0x0000000000000080 has unknown bits/);
-  // legacy subset masks for bits 0..4 stay accepted in non-canonical streams.
+  // legacy subset masks for bits 0..2 stay accepted in non-canonical streams.
   const subset = mutateWords(emptyBytes, (w) => { w[GRID_MASK_WORD] = 0x01; });
   assert.equal(decodeUst1(subset).directory[7].fieldMaskLo, 0x01);
 });
 
-test('M207 ASV2 translator accepts extended rows and rejects non-representable fields', () => {
+test('M224 ASV2 translator round-trips extended rows and rejects removed fields', () => {
   const tables = createSideTables();
   tables.gridTracks.push(gridRow({
     autoFlow: UST1_GRID_AUTO_FLOW_COLUMN,
@@ -309,28 +306,30 @@ test('M207 ASV2 translator accepts extended rows and rejects non-representable f
   const stringPools = { gridLineNames: { 1: 'main' } };
   const bytes = asv2ToUst1(tables, { stringPools });
   const decoded = decodeUst1(bytes);
-  assert.equal(decoded.directory[7].fieldMaskLo, 0x1f | 0x20);
+  assert.equal(decoded.directory[7].fieldMaskLo, 0x07 | 0x08);
   assert.deepEqual(decoded.strings, ['main']);
   assert.equal(decoded.tables.gridTracks[0].autoFlow, UST1_GRID_AUTO_FLOW_COLUMN);
   assert.equal(decoded.tables.gridTracks[0].autoColumns.length, 1);
   assert.deepEqual(decoded.tables.gridTracks[0].columnStart, { kind: 3, value: 1, name: 1 });
-  assert.throws(() => ust1ToAsv2(decoded, { stringPools }), /not representable in ASV2/);
+  const back = ust1ToAsv2(decoded, { stringPools });
+  assert.deepEqual(decodeSideTablesV2(back).gridTracks, tables.gridTracks);
 
+  // Deleted templateAreas/area wire fields fail closed as unknown ASV2 fields.
   const withAreas = createSideTables();
   withAreas.gridTracks.push(gridRow({ templateAreas: 1, flags: 3 }));
   assert.throws(
     () => asv2ToUst1(withAreas, { stringPools }),
-    /templateAreas has no ASV2 string pool category/,
+    /templateAreas is not a declared field/,
   );
   const withArea = createSideTables();
   withArea.gridTracks.push(gridRow({ area: 1 }));
   assert.throws(
     () => asv2ToUst1(withArea, { stringPools }),
-    /area has no ASV2 string pool category/,
+    /area is not a declared field/,
   );
-  // Explicit AUTO_FLOW_ROW round-trips through the 0x1f base mask unchanged.
+  // Explicit AUTO_FLOW_ROW round-trips through the 0x07 base mask unchanged.
   const base = createSideTables();
   base.gridTracks.push(gridRow({ autoFlow: UST1_GRID_AUTO_FLOW_ROW }));
-  assert.equal(ust1GridTracksFieldMask(base.gridTracks), 0x1f);
+  assert.equal(ust1GridTracksFieldMask(base.gridTracks), 0x07);
   assert.equal(decodeUst1(encodeUst1({ tables: base })).tables.gridTracks[0].autoFlow, UST1_GRID_AUTO_FLOW_ROW);
 });

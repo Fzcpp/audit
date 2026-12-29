@@ -18,6 +18,7 @@ import {
   SIDE_TABLE_REF_WORD,
   SIDE_V2_GRID_AXIS,
   SIDE_V2_GRID_TRACK_KIND,
+  decodeSideTablesV2,
 } from '../../src/air-contracts/style-side-tables.mjs';
 import {
   UST1_GRID_AUTO_FLOW_COLUMN,
@@ -70,7 +71,7 @@ function hasExtKeys(row) {
   return EXT_KEYS.some((key) => Object.prototype.hasOwnProperty.call(row, key));
 }
 
-test('M207 CSS-initial gridStyle emits no extension fields and keeps mask 0x1f', () => {
+test('M207 CSS-initial gridStyle emits no extension fields and keeps base mask 0x07', () => {
   const { resolver } = resolveRules([
     {
       selector: '.g',
@@ -94,10 +95,10 @@ test('M207 CSS-initial gridStyle emits no extension fields and keeps mask 0x1f',
   }
   assert.equal(node.gridTracks[0].axis, SIDE_V2_GRID_AXIS.columns);
   assert.equal(node.gridTracks[1].axis, SIDE_V2_GRID_AXIS.rows);
-  assert.equal(ust1GridTracksFieldMask(node.gridTracks), 0x1f);
+  assert.equal(ust1GridTracksFieldMask(node.gridTracks), 0x07);
   const bytes = asv2ToUst1(node, { stringPools: stringPoolsOf(node) });
   const decoded = decodeUst1(bytes);
-  assert.equal(decoded.directory[7].fieldMaskLo, 0x1f, 'default grid table keeps base mask 0x1f');
+  assert.equal(decoded.directory[7].fieldMaskLo, 0x07, 'default grid table keeps base mask 0x07');
   for (const row of decoded.tables.gridTracks) {
     assert.equal('autoFlow' in row, false, 'decoded base row carries no extension keys');
     assert.equal('autoColumns' in row, false);
@@ -143,8 +144,8 @@ test('M207 non-default gridStyle fills autoFlow / placement / autoColumns / auto
   assert.equal(row.autoRows[0].min.value, 40);
   assert.equal(row.autoRows[0].max.kind, SIDE_V2_GRID_TRACK_KIND.auto);
   assert.equal(row.flags, UST1_GRID_FLAG_EXPLICIT);
-  assert.equal(row.templateAreas, undefined, 'v1 resolver gridStyle exposes no templateAreas');
-  assert.equal(row.area, undefined, 'v1 resolver gridStyle exposes no area');
+  assert.equal(row.templateAreas, undefined, 'v1 resolver gridStyle exposes no templateAreas (wire field removed)');
+  assert.equal(row.area, undefined, 'v1 resolver gridStyle exposes no area (wire field removed)');
 
   // Named line ids point into the gridLineNames interner pool.
   const pools = stringPoolsOf(tables);
@@ -154,10 +155,10 @@ test('M207 non-default gridStyle fills autoFlow / placement / autoColumns / auto
   assert.equal(interned.gridLineNames.get('header'), 1);
 
   // UST1 round-trip: mask derives both payload bits and the fields decode back.
-  assert.equal(ust1GridTracksFieldMask(tables.gridTracks), 0x7f);
+  assert.equal(ust1GridTracksFieldMask(tables.gridTracks), 0x1f);
   const bytes = asv2ToUst1(tables, { stringPools: pools });
   const decoded = decodeUst1(bytes);
-  assert.equal(decoded.directory[7].fieldMaskLo, 0x7f);
+  assert.equal(decoded.directory[7].fieldMaskLo, 0x1f);
   assert.deepEqual(decoded.strings, ['header']);
   const drow = decoded.tables.gridTracks[0];
   assert.equal(drow.autoFlow, 6);
@@ -170,11 +171,13 @@ test('M207 non-default gridStyle fills autoFlow / placement / autoColumns / auto
   assert.equal(drow.flags, 1);
   assert.equal(encodeUst1(decoded).length, bytes.length, 'decoded extension stream re-encodes');
 
-  // UST1-only extension fields stay rejected by the ASV2 translator.
-  assert.throws(() => ust1ToAsv2(decoded, { stringPools: pools }), /not representable in ASV2/);
+  // The extension now round-trips through the ASV2 translator.
+  const back = ust1ToAsv2(decoded, { stringPools: pools });
+  assert.deepEqual(decodeSideTablesV2(back).gridTracks, tables.gridTracks);
+  // Removed templateAreas wire field fails closed on ASV2 input.
   assert.throws(
     () => asv2ToUst1({ ...tables, gridTracks: [{ ...row, templateAreas: 1 }] }, { stringPools: pools }),
-    /templateAreas has no ASV2 string pool category/,
+    /templateAreas is not a declared field/,
   );
 });
 
@@ -201,7 +204,7 @@ test('M207 placement lines map every normalised grid-line form', () => {
     assert.equal(row.flags, UST1_GRID_FLAG_EXPLICIT, `${label}: explicit flag set`);
     assert.equal(row.autoColumns, undefined, `${label}: default autoColumns omitted`);
     assert.equal(row.autoRows, undefined, `${label}: default autoRows omitted`);
-    assert.equal(ust1GridTracksFieldMask([row]), 0x1f, `${label}: no auto payload -> base mask`);
+    assert.equal(ust1GridTracksFieldMask([row]), 0x07, `${label}: no auto payload -> base mask`);
     const pools = stringPoolsOf(resolver.getStyleRecordV2SideTables());
     const decoded = decodeUst1(asv2ToUst1(resolver.getStyleRecordV2SideTables(), { stringPools: pools }));
     assert.deepEqual(decoded.tables.gridTracks[0].columnStart, expected, `${label}: UST1 round-trip`);
@@ -236,11 +239,11 @@ test('M207 row dense autoFlow and non-default auto rows/columns emit independent
   assert.equal(rows[1].autoFlow, undefined);
   assert.equal(rows[1].autoColumns.length, 1);
   assert.equal(rows[1].autoRows, undefined);
-  assert.equal(ust1GridTracksFieldMask(rows), 0x1f | 0x20 | 0x40);
+  assert.equal(ust1GridTracksFieldMask(rows), 0x07 | 0x08 | 0x10);
 
   const tables = resolver.getStyleRecordV2SideTables();
   const decoded = decodeUst1(asv2ToUst1(tables, { stringPools: stringPoolsOf(tables) }));
-  assert.equal(decoded.directory[7].fieldMaskLo, 0x7f);
+  assert.equal(decoded.directory[7].fieldMaskLo, 0x1f);
   assert.equal(decoded.tables.gridTracks[0].autoFlow, 5);
   assert.equal(decoded.tables.gridTracks[0].autoColumns.length, 0, 'empty list round-trips as empty');
   assert.equal(decoded.tables.gridTracks[1].autoColumns.length, 1);

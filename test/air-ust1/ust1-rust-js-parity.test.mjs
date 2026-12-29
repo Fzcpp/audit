@@ -44,13 +44,11 @@ import { dirname, join } from 'node:path';
 import {
   CORPUS_CASES,
   base64ToBytes,
-  serializeCase,
   serializeSupplementary,
 } from './corpus.mjs';
 import {
   UST1_FLAG_CANONICAL_SORTED_ROWS,
   UST1_FLAG_HAS_STRING_POOL,
-  UST1_GRID_CANONICAL_FIELD_MASK,
   UST1_MAX_WORDS,
   UST1_TABLE_KIND,
   UST1_TEXT_EXTRAS_CANONICAL_FIELD_MASK,
@@ -61,7 +59,7 @@ import {
   ust1GridTracksFieldMask,
   validateUst1,
 } from '../../src/air-contracts/ust1-codec.mjs';
-import { createSideTables } from '../../src/air-contracts/style-side-tables-core.mjs';
+import { SIDE_V2_GRID_TRACK_KIND, createSideTables } from '../../src/air-contracts/style-side-tables-core.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const WASM_PATH = join(HERE, '..', '..', 'crates', 'audit-ust1', 'dist', 'audit_ust1.wasm');
@@ -615,29 +613,15 @@ test('M144 corpus UST1 pins: Rust reproduces non-canonical and canonical JS byte
     assert.equal(golden.ust1.nonCanonical.flags & UST1_FLAG_CANONICAL_SORTED_ROWS, 0);
     assert.equal(golden.ust1.canonical.flags & UST1_FLAG_CANONICAL_SORTED_ROWS, UST1_FLAG_CANONICAL_SORTED_ROWS);
 
-    // Re-derive both pins from the pinned ASV2 stream + interner pools.
-    // UST1-only gridTracks extension fields are absent from ASV2: those
-    // fixtures re-derive the pins from the live resolver tables instead.
+    // Re-derive both pins from the pinned ASV2 stream + interner pools;
+    // ASV2 now carries the full gridTracks extension for every fixture.
     const asv2 = new Uint8Array(Buffer.from(golden.asv2Base64, 'base64'));
     const stringPools = poolsFromInterner(golden.internerPools);
-    if (golden.ust1Extensions === true) {
-      const snapshot = serializeCase(corpusCase);
-      assert.equal(snapshot.ust1Extensions, true, `${corpusCase.id}: extension fixture flag`);
-      assert.ok(
-        bytesEqual(base64ToBytes(snapshot.ust1.nonCanonical.base64), nc),
-        `${corpusCase.id}: non-canonical UST1 pin re-derives from the resolver tables`,
-      );
-      assert.ok(
-        bytesEqual(base64ToBytes(snapshot.ust1.canonical.base64), cn),
-        `${corpusCase.id}: canonical UST1 pin re-derives from the resolver tables`,
-      );
-    } else {
-      assert.equal(golden.ust1Extensions, undefined, `${corpusCase.id}: no extension flag on base fixtures`);
-      const derivedNc = asv2ToUst1(asv2, { stringPools });
-      const derivedCn = asv2ToUst1(asv2, { stringPools, canonical: true });
-      assert.ok(bytesEqual(derivedNc, nc), `${corpusCase.id}: non-canonical UST1 pin re-derives from pinned ASV2`);
-      assert.ok(bytesEqual(derivedCn, cn), `${corpusCase.id}: canonical UST1 pin re-derives from pinned ASV2`);
-    }
+    assert.equal(golden.ust1Extensions, undefined, `${corpusCase.id}: no projection-only marker`);
+    const derivedNc = asv2ToUst1(asv2, { stringPools });
+    const derivedCn = asv2ToUst1(asv2, { stringPools, canonical: true });
+    assert.ok(bytesEqual(derivedNc, nc), `${corpusCase.id}: non-canonical UST1 pin re-derives from pinned ASV2`);
+    assert.ok(bytesEqual(derivedCn, cn), `${corpusCase.id}: canonical UST1 pin re-derives from pinned ASV2`);
 
     // JS decode → canonical matches the canonical pin; decoded metadata matches.
     const decodedNc = decodeUst1(nc);
@@ -880,20 +864,20 @@ function buildCorruptionMatrix() {
   add('unknown field mask bits (lo)', mutateWords(nc, (w) => { w[16 + 7 * 6 + 2] = 0x80; }), 'UNKNOWN_FIELD_MASK');
   add('unknown field mask bits (hi)', mutateWords(nc, (w) => { w[16 + 7 * 6 + 3] = 1; }), 'UNKNOWN_FIELD_MASK');
   add('unknown field mask on plain table', mutateWords(nc, (w) => { w[16 + 2 * 6 + 2] = 1; }), 'UNKNOWN_FIELD_MASK');
-  add('canonical stream with subset field mask', mutateWords(cn, (w) => { w[16 + 7 * 6 + 2] = 0x0f; }), 'NON_CANONICAL_FIELD_MASK');
+  add('canonical stream with subset field mask', mutateWords(cn, (w) => { w[16 + 7 * 6 + 2] = 0x03; }), 'NON_CANONICAL_FIELD_MASK');
   {
-    // Payload-derived gridTracks mask bits: bit5/bit6 must match the decoded
-    // table payload in every stream (empty table with bit5/bit6 set fails).
+    // Payload-derived gridTracks mask bits: bit3/bit4 must match the decoded
+    // table payload in every stream (empty table with bit3/bit4 set fails).
     const plainNc = goldenBytes(readGolden('plain-empty.json'), 'nonCanonical');
     add(
       'grid auto-columns mask bit without payload (non-canonical)',
-      mutateWords(plainNc, (w) => { w[16 + 7 * 6 + 2] = 0x1f | 0x20; }),
+      mutateWords(plainNc, (w) => { w[16 + 7 * 6 + 2] = 0x07 | 0x08; }),
       'NON_CANONICAL_FIELD_MASK',
     );
     const plainCn = goldenBytes(readGolden('plain-empty.json'), 'canonical');
     add(
       'grid auto-rows mask bit without payload (canonical)',
-      mutateWords(plainCn, (w) => { w[16 + 7 * 6 + 2] = 0x1f | 0x40; }),
+      mutateWords(plainCn, (w) => { w[16 + 7 * 6 + 2] = 0x07 | 0x10; }),
       'NON_CANONICAL_FIELD_MASK',
     );
   }
@@ -1123,5 +1107,107 @@ test('corruption parity sweeps: byte flips, word prefixes, header/dir word flips
     }
     if (next() % 2 === 0) buf = withChecksum(buf);
     assertParity(`fuzz iter ${iter}`, buf);
+  }
+});
+// ---------------------------------------------------------------------------
+// 6. M224 gridTracks extension round-trip parity
+// ---------------------------------------------------------------------------
+
+function gridTrackNode(overrides = {}) {
+  return {
+    kind: SIDE_V2_GRID_TRACK_KIND.auto,
+    unit: 0,
+    value: 0,
+    countKind: 0,
+    count: 0,
+    min: null,
+    max: null,
+    fitValue: null,
+    tracks: [],
+    nameIds: [],
+    ...overrides,
+  };
+}
+
+test('M224 gridTracks extension parity: canonical base, derived bits, invalid masks and truncated rows', () => {
+  const tables = createSideTables();
+  tables.gridTracks.push({
+    axis: 3,
+    tracks: [gridTrackNode()],
+    columnTracks: [gridTrackNode()],
+    rowTracks: [gridTrackNode({ kind: SIDE_V2_GRID_TRACK_KIND.lineNames, nameIds: [2] })],
+    autoFlow: 5,
+    columnStart: { kind: 3, value: 1, name: 1 },
+    columnEnd: { kind: 4, value: 2, name: 1 },
+    rowStart: { kind: 1, value: 2, name: 0 },
+    rowEnd: { kind: 2, value: 3, name: 0 },
+    flags: 1,
+    autoColumns: [gridTrackNode({ kind: SIDE_V2_GRID_TRACK_KIND.length, unit: 1, value: 60 })],
+    autoRows: [gridTrackNode({
+      kind: SIDE_V2_GRID_TRACK_KIND.minmax,
+      min: gridTrackNode({ kind: SIDE_V2_GRID_TRACK_KIND.length, unit: 1, value: 40 }),
+      max: gridTrackNode(),
+    })],
+  });
+  tables.gridTracks.push({ axis: 1, tracks: [gridTrackNode()], flags: 1 });
+  const stringPools = { gridLineNames: [undefined, 'header', 'line-a'] };
+  const nc = asv2ToUst1(tables, { stringPools });
+  const cn = asv2ToUst1(tables, { stringPools, canonical: true });
+  const baseTables = createSideTables();
+  baseTables.gridTracks.push({ axis: 1, tracks: [gridTrackNode()], autoFlow: 2, flags: 1 });
+  const baseNc = asv2ToUst1(baseTables);
+  const baseCn = asv2ToUst1(baseTables, { canonical: true });
+  const gridMaskWord = 16 + 7 * 6 + 2;
+  assert.equal(bytesToWords(nc)[gridMaskWord], 0x1f, 'base 0x07 + derived autoColumns 0x08 + autoRows 0x10');
+  assert.equal(bytesToWords(cn)[gridMaskWord], 0x1f);
+  assert.equal(bytesToWords(baseNc)[gridMaskWord], 0x07);
+  assert.equal(bytesToWords(baseCn)[gridMaskWord], 0x07);
+
+  for (const [label, bytes] of [
+    ['extension non-canonical', nc],
+    ['extension canonical', cn],
+    ['base non-canonical', baseNc],
+    ['base canonical', baseCn],
+  ]) {
+    assertParity(`M224 gridTracks ${label}`, bytes);
+  }
+  const decoded = decodeUst1(nc);
+  const row = decoded.tables.gridTracks[0];
+  assert.equal(row.autoFlow, 5);
+  assert.equal(row.autoColumns.length, 1);
+  assert.equal(row.autoRows.length, 1);
+  // First-use intern order across the row: rowTracks line-a (ASV2 id 2) is
+  // interned before columnStart header (ASV2 id 1).
+  assert.deepEqual(decoded.strings, ['line-a', 'header']);
+  assert.deepEqual(row.columnStart, { kind: 3, value: 1, name: 2 });
+  assert.equal(row.rowTracks[0].nameIds[0], 1);
+  const rustCanon = rustEncode(nc, 1);
+  assert.equal(rustCanon.status, STATUS_OK);
+  assert.ok(bytesEqual(rustCanon.output, cn), 'Rust canonicalization matches JS grid extension bytes');
+
+  // Invalid masks fail identically in JS and Rust.
+  const negativeMasks = [
+    ['unknown bit5 (old templateAreas slot)', mutateWords(baseNc, (w) => { w[gridMaskWord] = 0x07 | 0x20; })],
+    ['unknown bit6 (old area slot)', mutateWords(baseNc, (w) => { w[gridMaskWord] = 0x07 | 0x40; })],
+    ['derived autoColumns bit without payload (non-canonical)', mutateWords(baseNc, (w) => { w[gridMaskWord] = 0x07 | 0x08; })],
+    ['derived autoRows bit without payload (canonical)', mutateWords(baseCn, (w) => { w[gridMaskWord] = 0x07 | 0x10; })],
+    ['canonical mask missing base flags bit', mutateWords(cn, (w) => { w[gridMaskWord] = 0x03; })],
+    ['canonical mask missing derived autoColumns bit', mutateWords(cn, (w) => { w[gridMaskWord] = 0x07 | 0x10; })],
+  ];
+  for (const [label, bytes] of negativeMasks) {
+    assertParity(`M224 gridTracks ${label}`, bytes);
+  }
+
+  // Truncated gridTracks rows: cut trailing words inside the gridTracks rows
+  // (and repair totalWords/checksum) so decoding fails mid-row on both sides.
+  const ncWords = bytesToWords(nc);
+  const gridRowsStart = ncWords[16 + 7 * 6 + 5];
+  const gridRowsEnd = ncWords[16 + 8 * 6 + 5];
+  assert.ok(gridRowsEnd > gridRowsStart, 'gridTracks rows precede animations');
+  for (const shortBy of [1, 2, 3, 5, 8]) {
+    const cutWords = gridRowsEnd - shortBy;
+    const cut = new Uint8Array(nc.slice(0, cutWords * 4));
+    new DataView(cut.buffer).setUint32(20, cutWords, true);
+    assertParity(`M224 gridTracks truncated row (${shortBy} words short)`, withChecksum(cut));
   }
 });

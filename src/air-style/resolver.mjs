@@ -112,6 +112,10 @@
  *       }
  *     Track shapes are described on `parseGridTrackList` in values.mjs
  *     (length/fr/auto/min-content/max-content/minmax/fit-content/repeat/line-names).
+ *     Named grid areas (`grid-template-areas` / named `grid-area`) are not
+ *     parsed or exposed: no CSS producer exists in the pipeline and the
+ *     dead `templateAreas`/`area` UST1/ASV2 wire fields were removed
+ *     (unknown fields fail closed in both codecs).
  *
  *   resolver.getTableStyle(node, pseudoElement?) -> TableStyle | null
  *     Returns the table style side record for a resolved node (optionally a

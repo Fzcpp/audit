@@ -219,18 +219,14 @@ pub struct GridTracksRow {
     pub tracks: Vec<TrackNode>,
     pub column_tracks: Vec<TrackNode>,
     pub row_tracks: Vec<TrackNode>,
-    // v1 extension fields (fieldMask bits 0..4; absent bits default to zero).
+    // v1 extension fields (fieldMask bits 0..2; absent bits default to zero).
     pub auto_flow: u32,
     pub column_start: GridLine,
     pub column_end: GridLine,
     pub row_start: GridLine,
     pub row_end: GridLine,
-    /// StringId into the UST1 string pool (`0` = none).
-    pub template_areas: u32,
-    /// StringId into the UST1 string pool (`0` = none).
-    pub area: u32,
     pub grid_flags: u32,
-    // v1 extension fields (fieldMask bits 5/6; empty = default `auto` track).
+    // v1 extension fields (fieldMask bits 3/4; empty = default `auto` track).
     pub auto_columns: Vec<TrackNode>,
     pub auto_rows: Vec<TrackNode>,
 }

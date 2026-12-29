@@ -1009,31 +1009,19 @@ fn validate_grid_tracks(row: &GridTracksRow, ctx: &RefCtx) -> Result<(), Ust1Err
     validate_grid_line(&row.column_end, ctx, "gridTracks.columnEnd")?;
     validate_grid_line(&row.row_start, ctx, "gridTracks.rowStart")?;
     validate_grid_line(&row.row_end, ctx, "gridTracks.rowEnd")?;
-    check_string_ref(row.template_areas, ctx, "gridTracks.templateAreas")?;
-    check_string_ref(row.area, ctx, "gridTracks.area")?;
     if row.grid_flags & !GRID_FLAGS_KNOWN != 0 {
         return Err(Ust1Error::InvalidEnum {
             context: "gridTracks.flags",
             value: row.grid_flags,
         });
     }
-    let template_areas_present = row.grid_flags & GRID_FLAG_TEMPLATE_AREAS_PRESENT != 0;
     let explicit = row.grid_flags & GRID_FLAG_EXPLICIT != 0;
-    if !template_areas_present && row.template_areas != 0 {
-        return Err(Ust1Error::InvalidValue {
-            context: "gridTracks.templateAreas",
-            value: row.template_areas,
-        });
-    }
     let line_set = |line: &GridLine| line.kind != 0 || line.value != 0 || line.name != 0;
     let has_extension_payload = row.auto_flow != 0
         || line_set(&row.column_start)
         || line_set(&row.column_end)
         || line_set(&row.row_start)
         || line_set(&row.row_end)
-        || row.template_areas != 0
-        || row.area != 0
-        || template_areas_present
         || !row.auto_columns.is_empty()
         || !row.auto_rows.is_empty();
     if has_extension_payload && !explicit {

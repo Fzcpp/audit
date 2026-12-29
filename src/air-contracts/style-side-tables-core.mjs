@@ -308,6 +308,29 @@ export const SIDE_V2_GRID_REPEAT_KIND = Object.freeze({
   autoFit: 3,
 });
 
+/** gridTracks extension `autoFlow` bits (row | column | dense). */
+export const SIDE_V2_GRID_AUTO_FLOW = Object.freeze({
+  row: 1 << 0,
+  column: 1 << 1,
+  dense: 1 << 2,
+  known: (1 << 0) | (1 << 1) | (1 << 2),
+});
+
+/** gridTracks extension `flags` bits (explicit = payload declared). */
+export const SIDE_V2_GRID_FLAG = Object.freeze({
+  explicit: 1 << 0,
+  known: 1 << 0,
+});
+
+/** gridTracks extension `GridLine` kinds. */
+export const SIDE_V2_GRID_LINE_KIND = Object.freeze({
+  auto: 0,
+  integer: 1,
+  span: 2,
+  named: 3,
+  spanNamed: 4,
+});
+
 export const SIDE_V2_ANIMATION_ENTRY_KIND = Object.freeze({
   animation: 1,
   transition: 2,

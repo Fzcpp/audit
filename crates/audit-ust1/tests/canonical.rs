@@ -94,9 +94,7 @@ fn canonicalize_sorts_dedups_strings_and_remaps_ids() {
             value: 1,
             name: 1,
         }, // zeta -> 4
-        template_areas: 4, // beta -> 2
-        area: 5,           // line -> 3
-        grid_flags: GRID_FLAG_EXPLICIT | GRID_FLAG_TEMPLATE_AREAS_PRESENT,
+        grid_flags: GRID_FLAG_EXPLICIT,
         ..GridTracksRow::default()
     });
 
@@ -125,10 +123,6 @@ fn canonicalize_sorts_dedups_strings_and_remaps_ids() {
     assert_eq!(canonical.string_id(entries[1].property_id), Some("beta"));
 
     let grid = &canonical.tables.grid_tracks[0];
-    assert_eq!(grid.template_areas, 2);
-    assert_eq!(canonical.string_id(grid.template_areas), Some("beta"));
-    assert_eq!(grid.area, 3);
-    assert_eq!(canonical.string_id(grid.area), Some("line"));
     assert_eq!(
         grid.column_start,
         GridLine {

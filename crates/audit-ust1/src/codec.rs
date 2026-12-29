@@ -95,10 +95,9 @@ fn push_track_list(
     Ok(())
 }
 
-/// Canonical field mask for a `gridTracks` table: base canonical mask `0x1f`
-/// plus bit5 `autoColumns` / bit6 `autoRows` when at least one row carries a
-/// non-empty list. Tables without auto-track payload keep mask `0x1f`, so
-/// their encoded bytes are identical to the pre-extension encoding.
+/// Canonical field mask for a `gridTracks` table: base canonical mask `0x07`
+/// plus bit3 `autoColumns` / bit4 `autoRows` when at least one row carries a
+/// non-empty list.
 pub fn grid_tracks_field_mask(rows: &[GridTracksRow]) -> u32 {
     let mut mask = GRID_CANONICAL_FIELD_MASK;
     if rows.iter().any(|row| !row.auto_columns.is_empty()) {
@@ -257,12 +256,6 @@ pub fn encode_row_words(
                 push_line(&mut out, &r.column_end);
                 push_line(&mut out, &r.row_start);
                 push_line(&mut out, &r.row_end);
-            }
-            if field_mask_lo & GRID_EXT_TEMPLATE_AREAS != 0 {
-                out.push(r.template_areas);
-            }
-            if field_mask_lo & GRID_EXT_AREA != 0 {
-                out.push(r.area);
             }
             if field_mask_lo & GRID_EXT_FLAGS != 0 {
                 out.push(r.grid_flags);
@@ -833,12 +826,6 @@ pub(crate) fn decode_grid_tracks_row(
         out.column_end = r.line("gridTracks.columnEnd")?;
         out.row_start = r.line("gridTracks.rowStart")?;
         out.row_end = r.line("gridTracks.rowEnd")?;
-    }
-    if field_mask_lo & GRID_EXT_TEMPLATE_AREAS != 0 {
-        out.template_areas = r.u32("gridTracks.templateAreas")?;
-    }
-    if field_mask_lo & GRID_EXT_AREA != 0 {
-        out.area = r.u32("gridTracks.area")?;
     }
     if field_mask_lo & GRID_EXT_FLAGS != 0 {
         out.grid_flags = r.u32("gridTracks.flags")?;

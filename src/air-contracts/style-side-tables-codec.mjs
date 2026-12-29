@@ -49,6 +49,9 @@ import {
   SIDE_V2_GRID_AXIS,
   SIDE_V2_GRID_REPEAT_KIND,
   SIDE_V2_GRID_TRACK_KIND,
+  SIDE_V2_GRID_AUTO_FLOW,
+  SIDE_V2_GRID_FLAG,
+  SIDE_V2_GRID_LINE_KIND,
   SIDE_V2_ITERATION_KIND,
   SIDE_V2_OBJECT_FIT,
   SIDE_V2_OVERFLOW_WRAP,
@@ -144,6 +147,15 @@ function pushAxis(words, axis) {
   words.push(axis.unit >>> 0);
   words.push(f32Word(axis.value, 'axis.value'));
   words.push(f32Word(axis.pxTerm === undefined ? 0 : axis.pxTerm, 'axis.pxTerm'));
+}
+
+const ZERO_GRID_LINE = Object.freeze({ kind: 0, value: 0, name: 0 });
+
+function pushGridLine(words, line) {
+  const value = line === undefined ? ZERO_GRID_LINE : line;
+  words.push(value.kind >>> 0);
+  words.push(value.value >>> 0);
+  words.push(value.name >>> 0);
 }
 
 function pushTrackNode(words, track) {
@@ -312,6 +324,17 @@ function encodeRowWords(tableKind, row) {
       for (const track of columnTracks) pushTrackNode(words, track);
       words.push(rowTracks.length >>> 0);
       for (const track of rowTracks) pushTrackNode(words, track);
+      words.push((row.autoFlow === undefined ? 0 : row.autoFlow) >>> 0);
+      for (const field of ['columnStart', 'columnEnd', 'rowStart', 'rowEnd']) {
+        pushGridLine(words, row[field]);
+      }
+      words.push((row.flags === undefined ? 0 : row.flags) >>> 0);
+      const autoColumns = row.autoColumns === undefined ? [] : row.autoColumns;
+      const autoRows = row.autoRows === undefined ? [] : row.autoRows;
+      words.push(autoColumns.length >>> 0);
+      for (const track of autoColumns) pushTrackNode(words, track);
+      words.push(autoRows.length >>> 0);
+      for (const track of autoRows) pushTrackNode(words, track);
       break;
     }
     case 'animations': {
@@ -562,6 +585,13 @@ function readAxis(reader, what, keywordTable) {
   return out;
 }
 
+function readGridLine(reader, what) {
+  const kind = readEnum(reader, SIDE_V2_GRID_LINE_KIND, `${what}.kind`, true);
+  const value = readWord(reader, `${what}.value`);
+  const name = readWord(reader, `${what}.name`);
+  return { kind, value, name };
+}
+
 function readTrackNode(reader, what, depth) {
   if (depth > SIDE_TABLES_V2_MAX_TRACK_DEPTH) {
     throw new RangeError(`decodeSideTablesV2: track nesting exceeds depth ${SIDE_TABLES_V2_MAX_TRACK_DEPTH} at ${what}`);
@@ -782,12 +812,37 @@ function readRow(reader, tableKind, what) {
         for (let i = 0; i < count; i += 1) list.push(readTrackNode(reader, `${what}.${field}[${i}]`, 1));
         return list;
       };
-      const tracks = readTrackList('tracks');
-      const columnTracks = readTrackList('columnTracks');
-      const rowTracks = readTrackList('rowTracks');
-      return (columnTracks.length === 0 && rowTracks.length === 0)
+      const reads = [];
+      reads.push(readTrackList('tracks'));
+      reads.push(readTrackList('columnTracks'));
+      reads.push(readTrackList('rowTracks'));
+      const [tracks, columnTracks, rowTracks] = reads;
+      const autoFlow = readWord(reader, `${what}.autoFlow`);
+      if ((autoFlow & ~SIDE_V2_GRID_AUTO_FLOW.known) !== 0) {
+        throw new RangeError(`decodeSideTablesV2: unknown autoFlow bits ${autoFlow} while reading ${what}.autoFlow`);
+      }
+      const lines = {};
+      for (const field of ['columnStart', 'columnEnd', 'rowStart', 'rowEnd']) {
+        lines[field] = readGridLine(reader, `${what}.${field}`);
+      }
+      const flags = readWord(reader, `${what}.flags`);
+      if ((flags & ~SIDE_V2_GRID_FLAG.known) !== 0) {
+        throw new RangeError(`decodeSideTablesV2: unknown flags bits ${flags} while reading ${what}.flags`);
+      }
+      const autoColumns = readTrackList('autoColumns');
+      const autoRows = readTrackList('autoRows');
+      const out = (columnTracks.length === 0 && rowTracks.length === 0)
         ? { axis, tracks }
         : { axis, tracks, columnTracks, rowTracks };
+      if (autoFlow !== 0) out.autoFlow = autoFlow;
+      for (const field of ['columnStart', 'columnEnd', 'rowStart', 'rowEnd']) {
+        const line = lines[field];
+        if (line.kind !== 0 || line.value !== 0 || line.name !== 0) out[field] = line;
+      }
+      if (flags !== 0) out.flags = flags;
+      if (autoColumns.length !== 0) out.autoColumns = autoColumns;
+      if (autoRows.length !== 0) out.autoRows = autoRows;
+      return out;
     }
     case 'animations': {
       const entryCount = readCount(reader, 4096, `${what}.entries`);

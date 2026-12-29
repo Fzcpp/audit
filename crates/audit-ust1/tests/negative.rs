@@ -916,26 +916,6 @@ fn missing_ref_negative_matrix() {
     ));
 
     let mut doc = sample_document();
-    doc.tables.grid_tracks[0].template_areas = 999;
-    assert!(matches!(
-        validate_document(&doc),
-        Err(Ust1Error::InvalidRef {
-            context: "gridTracks.templateAreas",
-            ..
-        })
-    ));
-
-    let mut doc = sample_document();
-    doc.tables.grid_tracks[0].area = 999;
-    assert!(matches!(
-        validate_document(&doc),
-        Err(Ust1Error::InvalidRef {
-            context: "gridTracks.area",
-            ..
-        })
-    ));
-
-    let mut doc = sample_document();
     doc.tables.grid_tracks[0].column_start = GridLine {
         kind: 3,
         value: 1,
@@ -1006,31 +986,9 @@ fn grid_tracks_extension_negative_matrix() {
         })
     ));
 
-    // template_areas nonzero requires templateAreasPresent bit
-    let mut doc = sample_document();
-    doc.tables.grid_tracks[1].template_areas = 1;
-    assert!(matches!(
-        validate_document(&doc),
-        Err(Ust1Error::InvalidValue {
-            context: "gridTracks.templateAreas",
-            ..
-        })
-    ));
-
     // non-default extension payload requires explicit bit
     let mut doc = sample_document();
     doc.tables.grid_tracks[1].grid_flags = 0;
-    assert!(matches!(
-        validate_document(&doc),
-        Err(Ust1Error::InvalidValue {
-            context: "gridTracks.flags",
-            ..
-        })
-    ));
-
-    // templateAreasPresent alone requires explicit bit
-    let mut doc = sample_document();
-    doc.tables.grid_tracks[1].grid_flags = GRID_FLAG_TEMPLATE_AREAS_PRESENT;
     assert!(matches!(
         validate_document(&doc),
         Err(Ust1Error::InvalidValue {
@@ -1256,7 +1214,7 @@ fn grid_auto_tracks_negative_matrix() {
 
     // non-empty auto payload without the explicit flag
     let mut doc = sample_document();
-    doc.tables.grid_tracks[0].grid_flags = GRID_FLAG_TEMPLATE_AREAS_PRESENT;
+    doc.tables.grid_tracks[0].grid_flags = 0;
     assert!(matches!(
         validate_document(&doc),
         Err(Ust1Error::InvalidValue {
@@ -1919,4 +1877,31 @@ fn short_table_directory_streams_fail_closed() {
             version: 0
         })
     );
+}
+
+
+#[test]
+fn grid_extension_truncated_row_negative() {
+    let doc = sample_document();
+    let bytes = encode(&doc).unwrap();
+    let grid_dir = dir_base(TableKind::GridTracks.index());
+    let grid_start = get_word(&bytes, grid_dir + 5) as usize;
+    let grid_end = get_word(&bytes, dir_base(TableKind::Animations.index()) + 5) as usize;
+    assert!(grid_end > grid_start + 8, "sample grid rows must hold extension payload");
+    for short_by in [1usize, 2, 3, 5, 8] {
+        let cut_words = grid_end - short_by;
+        let mut cut = bytes[..cut_words * 4].to_vec();
+        set_word(&mut cut, 5, cut_words as u32);
+        fix_checksum(&mut cut);
+        assert!(
+            matches!(decode(&cut), Err(Ust1Error::Truncated { .. })),
+            "cut {short_by} words short of the gridTracks rows must truncate a row"
+        );
+    }
+    // A directory rowCount beyond the remaining stream fails closed.
+    let mut bad = bytes.clone();
+    let row_count = get_word(&bytes, grid_dir + 4);
+    set_word(&mut bad, grid_dir + 4, row_count + 1);
+    fix_checksum(&mut bad);
+    assert!(decode(&bad).is_err());
 }

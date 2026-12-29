@@ -292,12 +292,7 @@ fn grid_tracks_extended_fields_and_font_chain_survive_decode() {
     );
     assert_eq!(grid.row_start, GridLine::default());
     assert_eq!(grid.row_end, GridLine::default());
-    assert_eq!(grid.template_areas, STR_AREA_HEADER);
-    assert_eq!(grid.area, STR_LINE_ONE);
-    assert_eq!(
-        grid.grid_flags,
-        GRID_FLAG_EXPLICIT | GRID_FLAG_TEMPLATE_AREAS_PRESENT
-    );
+    assert_eq!(grid.grid_flags, GRID_FLAG_EXPLICIT);
     assert_eq!(grid.auto_columns.len(), 1);
     assert_eq!(grid.auto_columns[0].kind, 2);
     assert_eq!(grid.auto_columns[0].value, 60.0);
@@ -406,22 +401,22 @@ fn grid_auto_tracks_derive_mask_bits_and_keep_base_mask_without_payload() {
             },
         }
     };
-    // No auto payload: mask stays the pre-extension canonical 0x1f.
+    // No auto payload: canonical base mask 0x07.
     let plain = make(Vec::new(), Vec::new());
-    assert_eq!(grid_tracks_field_mask(&plain.tables.grid_tracks), 0x1f);
+    assert_eq!(grid_tracks_field_mask(&plain.tables.grid_tracks), 0x07);
     let plain_bytes = encode(&plain).unwrap();
-    assert_eq!(get_word(&plain_bytes, dir_base(TableKind::GridTracks.index()) + 2), 0x1f);
+    assert_eq!(get_word(&plain_bytes, dir_base(TableKind::GridTracks.index()) + 2), 0x07);
 
     // Each payload bit is set iff the table holds a non-empty list.
     let cols = make(vec![TrackNode::simple(1)], Vec::new());
     assert_eq!(
         grid_tracks_field_mask(&cols.tables.grid_tracks),
-        0x1f | GRID_EXT_AUTO_COLUMNS
+        0x07 | GRID_EXT_AUTO_COLUMNS
     );
     let rows = make(Vec::new(), vec![TrackNode::simple(1), TrackNode::simple(1)]);
     assert_eq!(
         grid_tracks_field_mask(&rows.tables.grid_tracks),
-        0x1f | GRID_EXT_AUTO_ROWS
+        0x07 | GRID_EXT_AUTO_ROWS
     );
     let both = make(vec![TrackNode::simple(1)], vec![TrackNode::simple(1)]);
     assert_eq!(
@@ -479,7 +474,7 @@ fn grid_auto_tracks_absent_and_empty_lists_roundtrip() {
     };
     let bytes = encode(&doc).unwrap();
     let mask = grid_tracks_field_mask(&doc.tables.grid_tracks);
-    assert_eq!(mask, 0x1f | GRID_EXT_AUTO_COLUMNS);
+    assert_eq!(mask, 0x07 | GRID_EXT_AUTO_COLUMNS);
     assert_eq!(decode(&bytes).unwrap(), doc);
     assert_eq!(encode(&decode(&bytes).unwrap()).unwrap(), bytes);
     let canon = encode_canonical(&doc).unwrap();
@@ -489,35 +484,27 @@ fn grid_auto_tracks_absent_and_empty_lists_roundtrip() {
 
 #[test]
 fn grid_flags_absent_and_explicit_empty_variants_are_valid() {
-    let make = |grid_flags: u32, template_areas: u32| Ust1Document {
+    let make = |grid_flags: u32| Ust1Document {
         style_count: 0,
-        strings: vec!["areas".to_string()],
+        strings: Vec::new(),
         tables: SideTables {
             grid_tracks: vec![GridTracksRow {
                 axis: 1,
                 tracks: vec![TrackNode::simple(1)],
                 grid_flags,
-                template_areas,
                 ..GridTracksRow::default()
             }],
             ..SideTables::default()
         },
     };
     // all-default, absent
-    let doc = make(0, 0);
+    let doc = make(0);
     assert!(validate_document(&doc).is_ok());
     assert_eq!(decode(&encode(&doc).unwrap()).unwrap(), doc);
     assert_eq!(decode(&encode_canonical(&doc).unwrap()).unwrap(), doc);
     // explicit bit with all-default payload = explicitly declared empty
-    let doc = make(GRID_FLAG_EXPLICIT, 0);
+    let doc = make(GRID_FLAG_EXPLICIT);
     assert!(validate_document(&doc).is_ok());
     assert_eq!(decode(&encode(&doc).unwrap()).unwrap(), doc);
-    // templateAreasPresent alone requires explicit; both set means explicit empty
-    let doc = make(GRID_FLAG_EXPLICIT | GRID_FLAG_TEMPLATE_AREAS_PRESENT, 0);
-    assert!(validate_document(&doc).is_ok());
-    assert_eq!(decode(&encode(&doc).unwrap()).unwrap(), doc);
-    // template string with present bit set
-    let doc = make(GRID_FLAG_EXPLICIT | GRID_FLAG_TEMPLATE_AREAS_PRESENT, 1);
-    assert!(validate_document(&doc).is_ok());
-    assert_eq!(decode(&encode(&doc).unwrap()).unwrap(), doc);
+    assert_eq!(decode(&encode_canonical(&doc).unwrap()).unwrap(), doc);
 }
