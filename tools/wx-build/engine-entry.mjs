@@ -504,26 +504,43 @@ export function createWxAuditEngineBoot(options = {}) {
         };
       };
 
-      let layoutStage;
-      try {
-        layoutStage = await loadStage(PREWARM_STAGE_META.layout);
-      } catch (e) {
+      // M26: start layout + font instantiations concurrently (independent
+      // wasm assets/host calls); wall clock is then max(stage) instead of
+      // the sum. Failures stay deterministic: layout dominates, then font.
+      // Per-stage timings are elapsed-from-bootStart to that stage's settle
+      // stamp; bootPrewarmMs ends at the later stamp.
+      const settleStamped = async (stageSpec) => {
+        const stage = await loadStage(stageSpec);
+        return { stage, endedAt: readClockValue(config.clock) };
+      };
+      const toSettled = (promise) => promise.then(
+        (value) => ({ status: 'fulfilled', value }),
+        (reason) => ({ status: 'rejected', reason }),
+      );
+      const [layoutSettled, fontSettled] = await Promise.all([
+        toSettled(settleStamped(PREWARM_STAGE_META.layout)),
+        toSettled(settleStamped(PREWARM_STAGE_META.font)),
+      ]);
+      if (layoutSettled.status === 'fulfilled') {
+        timings.wasmLayoutMs = elapsedMs('wasmLayoutMs', bootStart, layoutSettled.value.endedAt);
+      }
+      if (fontSettled.status === 'fulfilled') {
+        timings.wasmFontMs = elapsedMs('wasmFontMs', bootStart, fontSettled.value.endedAt);
+      }
+      if (layoutSettled.status === 'rejected') {
+        const e = layoutSettled.reason;
         if (e instanceof BootFailure) throw e;
         throw new BootFailure(BOOT_PREWARM_STAGES.WASM_LAYOUT, WX_ENGINE_BOOT_ERROR_CODES.WASM_LAYOUT_FAILED, e, errorMessage(e));
       }
-      const afterLayout = readClockValue(config.clock);
-      timings.wasmLayoutMs = elapsedMs('wasmLayoutMs', bootStart, afterLayout);
-
-      let fontStage;
-      try {
-        fontStage = await loadStage(PREWARM_STAGE_META.font);
-      } catch (e) {
+      if (fontSettled.status === 'rejected') {
+        const e = fontSettled.reason;
         if (e instanceof BootFailure) throw e;
         throw new BootFailure(BOOT_PREWARM_STAGES.WASM_FONT, WX_ENGINE_BOOT_ERROR_CODES.WASM_FONT_FAILED, e, errorMessage(e));
       }
-      const afterFont = readClockValue(config.clock);
-      timings.wasmFontMs = elapsedMs('wasmFontMs', afterLayout, afterFont);
-      const bootPrewarmMs = elapsedMs('bootPrewarmMs', bootStart, afterFont);
+      const layoutStage = layoutSettled.value.stage;
+      const fontStage = fontSettled.value.stage;
+      const afterAll = Math.max(layoutSettled.value.endedAt, fontSettled.value.endedAt);
+      const bootPrewarmMs = elapsedMs('bootPrewarmMs', bootStart, afterAll);
 
       const timingsMs = Object.freeze({ ...timings });
       const logLine = formatSuccessLogLine({
