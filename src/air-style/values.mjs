@@ -1452,6 +1452,422 @@ export function resolveCalcLength(text, ctx = {}) {
   return res.value;
 }
 
+// ---------------------------------------------------------------------------
+// Exact affine-in-percent decomposition for calc()/min()/max()/clamp()
+// ---------------------------------------------------------------------------
+
+const AFFINE_MAX_SEGMENTS = 32;
+const AFFINE_EPS = 1e-12;
+
+function affineCleanZero(value) {
+  return Object.is(value, -0) ? 0 : value;
+}
+
+function affineFinite(value) {
+  return typeof value === 'number' && Number.isFinite(value) ? affineCleanZero(value) : null;
+}
+
+function affineClose(a, b) {
+  return Math.abs(a - b) <= AFFINE_EPS * Math.max(1, Math.abs(a), Math.abs(b));
+}
+
+// A length as a function of the percentage base B (B >= 0) is stored as a
+// sorted piecewise-affine list: on [start_i, start_{i+1}) the value is
+// `p_i * B / 100 + c_i` (p in percent units, c in px). A single segment means
+// the expression is affine in B over the whole non-negative base domain, so it
+// can be carried as one typed v2 length. Two or more segments stay
+// box-dependent and yield null (callers keep fail-closed semantics).
+function affineLenTerm(segments) {
+  if (!Array.isArray(segments) || segments.length === 0 || segments.length > AFFINE_MAX_SEGMENTS) return null;
+  const out = [];
+  for (let i = 0; i < segments.length; i += 1) {
+    const seg = segments[i];
+    const start = affineFinite(seg.start);
+    const p = affineFinite(seg.p);
+    const c = affineFinite(seg.c);
+    if (start === null || p === null || c === null) return null;
+    if (i === 0 && start !== 0) return null;
+    if (i > 0 && !(start > out[i - 1].start)) return null;
+    out.push({ start, p, c });
+  }
+  return { kind: 'len', segs: out };
+}
+
+function affineConstLen(px) {
+  const c = affineFinite(px);
+  return c === null ? null : affineLenTerm([{ start: 0, p: 0, c }]);
+}
+
+function affinePercentLen(pct) {
+  const p = affineFinite(pct);
+  return p === null ? null : affineLenTerm([{ start: 0, p, c: 0 }]);
+}
+
+function affinePushSegment(out, start, p, c) {
+  if (out.length > 0) {
+    const prev = out[out.length - 1];
+    if (prev.start === start) {
+      out[out.length - 1] = { start, p, c };
+      return true;
+    }
+    if (affineClose(prev.p, p) && affineClose(prev.c, c)) return true;
+  }
+  if (out.length >= AFFINE_MAX_SEGMENTS) return false;
+  out.push({ start, p, c });
+  return true;
+}
+
+function affineBreakpoints(a, b) {
+  const points = new Set([0]);
+  for (const seg of a.segs) points.add(seg.start);
+  for (const seg of b.segs) points.add(seg.start);
+  return Array.from(points).sort((x, y) => x - y);
+}
+
+function affineSegmentAt(segs, x) {
+  let lo = 0;
+  let hi = segs.length - 1;
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >> 1;
+    if (segs[mid].start <= x) lo = mid;
+    else hi = mid - 1;
+  }
+  return segs[lo];
+}
+
+function affineLinearCombine(a, b, sign) {
+  if (!a || !b) return null;
+  const points = affineBreakpoints(a, b);
+  const out = [];
+  for (let i = 0; i < points.length; i += 1) {
+    const start = points[i];
+    const end = i + 1 < points.length ? points[i + 1] : Infinity;
+    if (end <= start) continue;
+    const sa = affineSegmentAt(a.segs, start);
+    const sb = affineSegmentAt(b.segs, start);
+    const p = affineFinite(sa.p + sign * sb.p);
+    const c = affineFinite(sa.c + sign * sb.c);
+    if (p === null || c === null) return null;
+    if (!affinePushSegment(out, start, p, c)) return null;
+  }
+  return affineLenTerm(out);
+}
+
+function affineScale(a, factor, divide) {
+  if (!a) return null;
+  const k = affineFinite(factor);
+  if (k === null || (divide && k === 0)) return null;
+  const out = [];
+  for (const seg of a.segs) {
+    const p = affineFinite(divide ? seg.p / k : seg.p * k);
+    const c = affineFinite(divide ? seg.c / k : seg.c * k);
+    if (p === null || c === null) return null;
+    if (!affinePushSegment(out, seg.start, p, c)) return null;
+  }
+  return affineLenTerm(out);
+}
+
+function affineMinMax(a, b, isMin) {
+  if (!a || !b) return null;
+  const points = affineBreakpoints(a, b);
+  const out = [];
+  for (let i = 0; i < points.length; i += 1) {
+    const lo = points[i];
+    const hi = i + 1 < points.length ? points[i + 1] : Infinity;
+    if (hi <= lo) continue;
+    const sa = affineSegmentAt(a.segs, lo);
+    const sb = affineSegmentAt(b.segs, lo);
+    const dp = sa.p - sb.p;
+    const dc = sa.c - sb.c;
+    const cuts = [lo];
+    if (!affineClose(dp, 0)) {
+      // Crossing of the two affine branches: (dp * B) / 100 + dc = 0.
+      const root = (-dc * 100) / dp;
+      const eps = AFFINE_EPS * Math.max(1, Math.abs(lo), Number.isFinite(hi) ? Math.abs(hi) : 0);
+      if (Number.isFinite(root) && root > lo + eps && (!Number.isFinite(hi) || root < hi - eps)) {
+        cuts.push(root);
+      }
+    }
+    for (let k = 0; k < cuts.length; k += 1) {
+      const start = cuts[k];
+      const end = k + 1 < cuts.length ? cuts[k + 1] : hi;
+      if (end <= start) continue;
+      let pickA;
+      if (affineClose(dp, 0) && affineClose(dc, 0)) {
+        pickA = true;
+      } else if (affineClose(dp, 0)) {
+        pickA = isMin ? dc <= 0 : dc >= 0;
+      } else {
+        const finiteEnd = Number.isFinite(end);
+        let probe = finiteEnd ? start + (end - start) / 2 : (start > 0 ? start * 2 : 1);
+        let diff = (dp * probe) / 100 + dc;
+        if (!Number.isFinite(diff) || affineClose(diff, 0)) {
+          probe = finiteEnd ? start + (end - start) * 0.75 : (start > 0 ? start * 1.5 : 1.5);
+          diff = (dp * probe) / 100 + dc;
+          if (!Number.isFinite(diff) || affineClose(diff, 0)) diff = dp;
+        }
+        pickA = isMin ? diff <= 0 : diff >= 0;
+      }
+      const chosen = pickA ? sa : sb;
+      if (!affinePushSegment(out, start, chosen.p, chosen.c)) return null;
+    }
+  }
+  return affineLenTerm(out);
+}
+
+/**
+ * Exact affine decomposition of a CSS math expression in its percentage base.
+ *
+ * Evaluates the expression symbolically over the non-negative percentage base
+ * domain B >= 0 (every CSS reference box / span is non-negative) and returns
+ * `{ pct, px }` when the result is affine in B: `pct% of B + px`. Plain calc()
+ * arithmetic is affine by construction; min()/max()/clamp() stay affine when
+ * all branches share one percentage slope (e.g. `min(10% + 5px, 10% + 20px)`)
+ * or are pure percentages on a non-negative base (e.g. `clamp(10%, 20%, 30%)`
+ * folds to 20%, `min(20%, 50%)` to 20%). Expressions that are genuinely
+ * piecewise over B (e.g. `min(10%, 20px)`, `clamp(10%, 20px, 80%)`) return
+ * null so callers keep fail-closed box-dependent semantics. Expressions
+ * containing env() also return null (safe-area insets resolve through a
+ * viewport-fixed path, not the percent base). Grammar, whitespace rules and
+ * unit conversion match `evaluateCalc` exactly.
+ *
+ * @param {string} text
+ * @param {{parentFontSize?:number, rootFontSize?:number, viewport?:{width:number,height:number}}} [ctx]
+ * @returns {{pct:number, px:number}|null}
+ */
+export function decomposeAffinePercentCalc(text, ctx = {}) {
+  try {
+    return decomposeAffinePercentCalcInner(text, ctx);
+  } catch {
+    return null;
+  }
+}
+
+function decomposeAffinePercentCalcInner(text, ctx = {}) {
+  if (typeof text !== 'string') return null;
+  if (/(?:^|[^A-Za-z0-9_-])env\s*\(/i.test(text)) return null;
+  const source = text.trim();
+  if (!source) return null;
+  const context = ctx && (typeof ctx === 'object' || typeof ctx === 'function') ? ctx : {};
+  const { width: vwBase, height: vhBase } = safeViewportDims(context);
+  const parentFontSize = fontSizeBaseOrDefault(safeCtxGet(context, 'parentFontSize'));
+  const rootFontSize = fontSizeBaseOrDefault(safeCtxGet(context, 'rootFontSize'));
+  const chBase = resolveChBase(context);
+
+  let pos = 0;
+  const n = source.length;
+
+  const skipWs = () => {
+    while (pos < n && /\s/.test(source[pos])) pos += 1;
+  };
+
+  const makeNum = (value) => {
+    const v = affineFinite(value);
+    return v === null ? null : { kind: 'num', value: v };
+  };
+
+  const parseNumber = () => {
+    const start = pos;
+    let sawDigit = false;
+    while (pos < n && isDigitChar(source[pos])) {
+      pos += 1;
+      sawDigit = true;
+    }
+    if (source[pos] === '.') {
+      pos += 1;
+      while (pos < n && isDigitChar(source[pos])) {
+        pos += 1;
+        sawDigit = true;
+      }
+    }
+    if (!sawDigit) {
+      pos = start;
+      return null;
+    }
+    if (source[pos] === 'e' || source[pos] === 'E') {
+      const expStart = pos;
+      pos += 1;
+      if (source[pos] === '+' || source[pos] === '-') pos += 1;
+      if (pos < n && isDigitChar(source[pos])) {
+        while (pos < n && isDigitChar(source[pos])) pos += 1;
+      } else {
+        pos = expStart;
+      }
+    }
+    const value = Number(source.slice(start, pos));
+    return Number.isFinite(value) ? value : null;
+  };
+
+  const parseNumberWithUnit = (sign) => {
+    if (pos >= n) return null;
+    const num = parseNumber();
+    if (num === null) return null;
+    const signed = sign * num;
+    let unit = '';
+    if (source[pos] === '%') {
+      unit = '%';
+      pos += 1;
+    } else {
+      const uStart = pos;
+      while (pos < n && isAlphaChar(source[pos])) pos += 1;
+      unit = source.slice(uStart, pos).toLowerCase();
+    }
+    switch (unit) {
+      case '': return makeNum(signed);
+      case 'px': return affineConstLen(signed);
+      case 'em': return affineConstLen(signed * parentFontSize);
+      case 'rem': return affineConstLen(signed * rootFontSize);
+      case 'ch': return affineConstLen(signed * chBase);
+      case 'vw': return affineConstLen(percentBaseToPx(signed, vwBase));
+      case 'vh': return affineConstLen(percentBaseToPx(signed, vhBase));
+      case '%': return affinePercentLen(signed);
+      default: return null;
+    }
+  };
+
+  const parseFunction = () => {
+    const nameStart = pos;
+    while (pos < n && (isAlphaChar(source[pos]) || isDigitChar(source[pos]) || source[pos] === '_' || source[pos] === '-')) pos += 1;
+    const name = source.slice(nameStart, pos).toLowerCase();
+    if (!name || source[pos] !== '(') return null;
+    if (name !== 'calc' && name !== 'clamp' && name !== 'min' && name !== 'max') return null;
+    pos += 1;
+    skipWs();
+    if (pos >= n || source[pos] === ')') return null;
+    const args = [];
+    while (true) {
+      const arg = parseSum();
+      if (!arg) return null;
+      args.push(arg);
+      skipWs();
+      if (source[pos] === ',') {
+        pos += 1;
+        skipWs();
+        continue;
+      }
+      if (source[pos] === ')') {
+        pos += 1;
+        break;
+      }
+      return null;
+    }
+    if (name === 'calc') return args.length === 1 ? args[0] : null;
+    const kind = args[0].kind;
+    for (let i = 1; i < args.length; i += 1) {
+      if (args[i].kind !== kind) return null;
+    }
+    if (kind === 'num') {
+      const values = args.map((a) => a.value);
+      if (name === 'clamp') {
+        if (values.length !== 3) return null;
+        return makeNum(Math.max(values[0], Math.min(values[1], values[2])));
+      }
+      let value = values[0];
+      for (let i = 1; i < values.length; i += 1) {
+        value = name === 'min' ? Math.min(value, values[i]) : Math.max(value, values[i]);
+      }
+      return makeNum(value);
+    }
+    if (name === 'clamp') {
+      if (args.length !== 3) return null;
+      const inner = affineMinMax(args[1], args[2], true);
+      if (!inner) return null;
+      return affineMinMax(args[0], inner, false);
+    }
+    let value = args[0];
+    for (let i = 1; i < args.length; i += 1) {
+      value = affineMinMax(value, args[i], name === 'min');
+      if (!value) return null;
+    }
+    return value;
+  };
+
+  const parseValue = () => {
+    skipWs();
+    if (pos >= n) return null;
+    const ch = source[pos];
+    if (ch === '(') {
+      pos += 1;
+      const inner = parseSum();
+      if (!inner) return null;
+      skipWs();
+      if (source[pos] !== ')') return null;
+      pos += 1;
+      return inner;
+    }
+    if (ch === '+' || ch === '-') {
+      pos += 1;
+      return parseNumberWithUnit(ch === '-' ? -1 : 1);
+    }
+    if (isDigitChar(ch) || ch === '.') return parseNumberWithUnit(1);
+    if (isAlphaChar(ch) || ch === '_' || ch === '-') return parseFunction();
+    return null;
+  };
+
+  const parseProduct = () => {
+    let left = parseValue();
+    if (!left) return null;
+    while (true) {
+      skipWs();
+      const ch = source[pos];
+      if (ch !== '*' && ch !== '/') break;
+      pos += 1;
+      const right = parseValue();
+      if (!right) return null;
+      if (ch === '*') {
+        if (left.kind === 'len' && right.kind === 'len') return null;
+        if (left.kind === 'num' && right.kind === 'num') {
+          left = makeNum(left.value * right.value);
+        } else {
+          const lenTerm = left.kind === 'len' ? left : right;
+          const numTerm = left.kind === 'len' ? right : left;
+          left = affineScale(lenTerm, numTerm.value, false);
+        }
+      } else {
+        if (right.kind !== 'num' || right.value === 0) return null;
+        if (left.kind === 'num') left = makeNum(left.value / right.value);
+        else left = affineScale(left, right.value, true);
+      }
+      if (!left) return null;
+    }
+    return left;
+  };
+
+  const parseSum = () => {
+    let left = parseProduct();
+    if (!left) return null;
+    while (true) {
+      skipWs();
+      const ch = source[pos];
+      if (ch !== '+' && ch !== '-') break;
+      // CSS Values 4 §10.8: binary + and - require whitespace on both sides.
+      if (pos === 0 || !/\s/.test(source[pos - 1]) || pos + 1 >= n || !/\s/.test(source[pos + 1])) return null;
+      pos += 1;
+      const right = parseProduct();
+      if (!right) return null;
+      if (left.kind !== right.kind) return null;
+      if (left.kind === 'num') {
+        left = makeNum(ch === '+' ? left.value + right.value : left.value - right.value);
+      } else {
+        left = affineLinearCombine(left, right, ch === '+' ? 1 : -1);
+      }
+      if (!left) return null;
+    }
+    return left;
+  };
+
+  const result = parseSum();
+  if (!result) return null;
+  skipWs();
+  if (pos !== n || result.kind !== 'len') return null;
+  if (result.segs.length !== 1) return null;
+  const seg = result.segs[0];
+  const pct = affineFinite(seg.p);
+  const px = affineFinite(seg.c);
+  if (pct === null || px === null) return null;
+  return { pct, px };
+}
+
 /**
  * Test whether a parsed math expression is provably negative for every
  * non-negative evaluation base (font sizes, viewport axes and percentage

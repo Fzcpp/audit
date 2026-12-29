@@ -39,10 +39,12 @@
  *     `style_from_typed_words` ignores the paint/font region for layout but
  *     declares these word indices/types; every emitted payload is a finite
  *     IEEE-754 f32 bit pattern (Rust rejects NaN/±Inf layout payloads and any
- *     non-zero reserved word 120..127). Words 86..88, 107 are paint/font
- *     *enum* words with no keyword table in `typed_style_v2` / no JS enum in
- *     `STYLE_V2_ENUM`; they stay 0 in rev 0 and the parity manifest lists
- *     those legacy fields as explicitly unrepresented.
+ *     non-zero reserved word 120..127). Words 86..88, 107 are the paint/font
+ *     *enum* words (`BORDER_STYLE`/`VISIBILITY`/`POINTER_EVENTS`/
+ *     `TEXT_TRANSFORM`): `typed_style_v2` declares them as enum words with no
+ *     keyword table, so they carry the frozen legacy enum code from
+ *     `style-contract.mjs` verbatim (same code as the v1 record slot) and
+ *     decode back through `decodeStyleRecordV2Fields().paint.*Code`.
  *   - Words 108..119 (`SIDE_TABLE_REF_WORD`): 1-based u32 ids into the 12
  *     typed side tables (`style-side-tables.mjs`), 0 = none.
  *   - Words 120..127: reserved-zero, never written.
@@ -63,14 +65,23 @@
  * typed side rows (clip radii/coordinates, gradient stops, grid tracks,
  * transform-origin, background size/position) are evaluated once at this
  * emission boundary against the resolve context (font size / root font size
- * / viewport). Percentage-bearing calc() that is affine in `%` (plain calc
- * arithmetic only) is decomposed into a `linear` length
- * (`value` = pct coefficient, `pxTerm` = constant px; consumer resolves
- * pct against its reference axis). Non-linear percentage math
- * (min/max/clamp over %) and percentage border-spacing still need a
- * reference box at resolve time and are rejected with a RangeError instead
- * of emitting a string or a hidden `__airMathLengths` key; `ch` lengths are
- * carried as unit 9 (resolved against font metrics at consumption).
+ * / viewport). Percentage-bearing math is decomposed exactly over the
+ * non-negative percentage base domain (`decomposeAffinePercentCalc`): plain
+ * calc() arithmetic, min()/max()/clamp() branches sharing one percentage
+ * slope (e.g. `min(10% + 5px, 10% + 20px)`) and pure-percentage branches
+ * (`min(20%, 50%)`, `clamp(10%, 20%, 30%)`) that stay affine in the base
+ * emit a `percent` length when the px term is 0 or a `linear` length
+ * (`value` = pct coefficient, `pxTerm` = constant px; consumers resolve the
+ * pct against their reference axis). Genuinely piecewise percentage math
+ * (`min(10%, 20px)`, `clamp(10%, 20px, 80%)`) needs the reference box at
+ * layout time and stays fail-closed with a RangeError instead of emitting a
+ * string or a hidden `__airMathLengths` key; `env()` stays on its
+ * viewport-fixed path and `ch` lengths ride unit 9 (resolved against font
+ * metrics at consumption). Percentage border-spacing is not a CSS length
+ * (CSS Tables 3 §3.5.2.1: `<length [0,∞]>{1,2}`, percentages n/a): v1's
+ * parser rejects it at cascade time and the rev-0 tableStyles schema forbids
+ * percent/linear units there, so synthetic percentage snapshots stay
+ * fail-closed with a RangeError.
  *
  * Single-ref-word completeness: one shadows row and one gridTracks row per
  * record suffice because combined rows exist — box+text shadows share a
@@ -147,6 +158,7 @@ import {
   readStyleU32,
 } from '../air-contracts/style-contract.mjs';
 import {
+  decomposeAffinePercentCalc,
   evaluateCalc,
   parseBackgroundPosition,
   parseBackgroundSize,
@@ -466,34 +478,21 @@ function resolveUnresolvedCalc(expression, resolved, ctx, label) {
   return result.value;
 }
 
-function evalCalcAtPercentBase(expression, resolved, ctx, percentBase) {
-  try {
-    const result = evaluateCalc(expression, { ...calcContext(resolved, ctx), percentBase });
-    return result && result.unit === 'px' && Number.isFinite(result.value) ? result.value : null;
-  } catch {
-    return null;
-  }
-}
-
-// Decompose a plain-calc() length expression that is affine in `%`
-// (f(p) = pct * p / 100 + px) by probing percent bases 0/100/200 through
-// the canonical evaluator, mirroring resolver's decomposeLinearCalc.
-// min/max/clamp arms are not affine and fail closed (null) here; the env()
-// fast path is excluded because safe-area insets are viewport-fixed.
-function decomposeLinearCalcLength(expression, resolved, ctx, label) {
+// Exact affine decomposition in the percent base (f(B) = pct * B / 100 + px)
+// for calc()/min()/max()/clamp() expressions. Plain calc() is affine by
+// construction; min/max/clamp stay affine when every branch shares one
+// percentage slope or when every branch is a pure percentage on the
+// non-negative base domain (clamp(10%, 20%, 30%) -> 20%, min(20%, 50%) ->
+// 20%). Genuinely piecewise expressions (min(10%, 20px), clamp(10%, 20px,
+// 80%)) need the reference box at layout time and fail closed (null); env()
+// resolves through a viewport-fixed path instead of the percent base.
+function decomposeLinearCalcLength(expression, resolved, ctx) {
   if (typeof expression !== 'string') return null;
   if (/(?:^|[^A-Za-z0-9_-])env\s*\(/i.test(expression)) return null;
-  if (/\b(?:min|max|clamp)\s*\(/i.test(expression)) return null;
-  const v0 = evalCalcAtPercentBase(expression, resolved, ctx, 0);
-  if (v0 === null) return null;
-  const v100 = evalCalcAtPercentBase(expression, resolved, ctx, 100);
-  if (v100 === null) return null;
-  const v200 = evalCalcAtPercentBase(expression, resolved, ctx, 200);
-  if (v200 === null) return null;
-  const pct = v100 - v0;
-  const tol = 1e-6 * (1 + Math.abs(v0) + Math.abs(v200));
-  if (Math.abs(v200 - (v0 + 2 * pct)) > tol) return null;
-  return { pct, px: v0 };
+  const decomp = decomposeAffinePercentCalc(expression, calcContext(resolved, ctx));
+  if (decomp === null) return null;
+  if (!Number.isFinite(decomp.pct) || !Number.isFinite(decomp.px)) return null;
+  return { pct: decomp.pct, px: decomp.px };
 }
 
 function calcLengthOrLinear(expression, resolved, ctx, label) {
@@ -501,13 +500,17 @@ function calcLengthOrLinear(expression, resolved, ctx, label) {
     throw new RangeError(`style-record-v2-emit: ${label} calc expression missing`);
   }
   if (/%/.test(expression)) {
-    const decomp = decomposeLinearCalcLength(expression, resolved, ctx, label);
-    if (decomp !== null && decomp.pct !== 0) {
-      return {
-        value: finiteNumber(decomp.pct, `${label}.pct`),
-        unit: SIDE_V2_UNIT.linear,
-        pxTerm: finiteNumber(decomp.px, `${label}.pxTerm`),
-      };
+    const decomp = decomposeLinearCalcLength(expression, resolved, ctx);
+    if (decomp !== null) {
+      if (decomp.pct !== 0 && decomp.px !== 0) {
+        return {
+          value: finiteNumber(decomp.pct, `${label}.pct`),
+          unit: SIDE_V2_UNIT.linear,
+          pxTerm: finiteNumber(decomp.px, `${label}.pxTerm`),
+        };
+      }
+      if (decomp.pct !== 0) return { value: finiteNumber(decomp.pct, label), unit: SIDE_V2_UNIT.percent };
+      return { value: finiteNumber(decomp.px, label), unit: SIDE_V2_UNIT.px };
     }
   }
   return { value: resolveUnresolvedCalc(expression, resolved, ctx, label), unit: SIDE_V2_UNIT.px };
@@ -1073,24 +1076,30 @@ function backgroundPositionAxis(token, resolved, ctx, label) {
 const HORIZONTAL_EDGES = Object.freeze({ left: SIDE_V2_POSITION_KEYWORD.left, right: SIDE_V2_POSITION_KEYWORD.right });
 const VERTICAL_EDGES = Object.freeze({ top: SIDE_V2_POSITION_KEYWORD.top, bottom: SIDE_V2_POSITION_KEYWORD.bottom });
 
-// CSS <position> 3/4-value forms (`right 10px bottom`, `left 10px bottom
-// 20px`, also `10px top`): the canonical parser preserves token order, so
-// pair a leading edge keyword with its following offset, else default the
-// unmentioned axis to center. Only px-constant offsets are emitted here:
-// percentage offsets need the positioning area (layout box), deferred to
-// the consumer like the 3/4-value background-position case below.
+// CSS <position> 3/4-value forms (`right 10% bottom`, `left 10% bottom
+// 20%`, `right calc(10% + 2px) bottom`): the canonical parser preserves token
+// order, so pair a leading edge keyword with its following offset, else
+// default the unmentioned axis to center. Offsets ride axis kind 3
+// (edge+offset) with their typed length unit: px/em/rem/vw/vh/ch stay
+// symbolic, percentages carry unit `percent`, and percentage calc() affine in
+// `%` carries unit `linear` (value = pct coefficient, pxTerm = px constant).
+// Consumers resolve percent/linear against the positioning area like every
+// other percentage background-position/size length.
 function positionLayerFromTokens(tokens, resolved, ctx, label) {
-  const toks = tokens.map((t) => String(t).trim());
+  let toks = tokens.map((t) => String(t).trim());
+  if (toks.length === 1) {
+    const canonical = parseObjectPosition(toks[0]);
+    if (canonical !== null) toks = splitValueTokens(canonical);
+  }
   const low = toks.map((t) => t.toLowerCase());
   const centerAxis = () => backgroundPositionAxis('center', resolved, ctx, label);
   const offsetAxis = (edgeToken, offsetToken, axisLabel) => {
-    const len = lengthFromCssToken(offsetToken, resolved, ctx, axisLabel);
-    if (len.unit === SIDE_V2_UNIT.percent || len.unit === SIDE_V2_UNIT.linear) {
-      throw new RangeError(`style-record-v2-emit: ${axisLabel} percentage/linear offset needs a reference box (${offsetToken})`);
-    }
     const code = POSITION_KEYWORDS[String(edgeToken).trim().toLowerCase()];
     if (code === undefined) throw new RangeError(`style-record-v2-emit: ${axisLabel} unknown position keyword "${String(edgeToken)}"`);
-    return { kind: SIDE_V2_AXIS_KIND.edgeOffset, keyword: code, unit: len.unit, value: len.value };
+    const len = lengthFromCssToken(offsetToken, resolved, ctx, axisLabel);
+    const axis = { kind: SIDE_V2_AXIS_KIND.edgeOffset, keyword: code, unit: len.unit, value: len.value };
+    if (len.pxTerm !== undefined) axis.pxTerm = len.pxTerm;
+    return axis;
   };
   if (toks.length <= 2) {
     const xToken = toks[0];
@@ -1718,6 +1727,21 @@ const EMPTY_CELLS_CODE = Object.freeze({
   hide: SIDE_V2_EMPTY_CELLS.hide,
 });
 
+function borderSpacingLength(len, label) {
+  // CSS Tables 3 §3.5.2.1: border-spacing is <length [0,∞]>{1,2}, percentages
+  // are n/a. v1's table-style parser rejects `%`/percentage math at cascade
+  // time and the rev-0 v2 contract forbids percent/linear units on
+  // tableStyles.borderSpacingX/Y, so synthetic percentage snapshots stay
+  // fail-closed here instead of carrying a box-dependent value.
+  if (len.unit === SIDE_V2_UNIT.percent || len.unit === SIDE_V2_UNIT.linear) {
+    throw new RangeError(`style-record-v2-emit: ${label} border-spacing is <length [0,∞]>{1,2} and cannot carry percentages or linear percentage calc`);
+  }
+  if (finiteNumber(len.value, `${label}.value`) < 0) {
+    throw new RangeError(`style-record-v2-emit: ${label} border-spacing length must be non-negative`);
+  }
+  return len;
+}
+
 function tableStylesRowFromStyle(tableStyle, resolved, ctx) {
   if (!tableStyle) return null;
   const tableLayout = TABLE_LAYOUT_CODE[tableStyle.tableLayout];
@@ -1733,18 +1757,10 @@ function tableStylesRowFromStyle(tableStyle, resolved, ctx) {
   if (tokens.length < 1 || tokens.length > 2) {
     throw new RangeError(`style-record-v2-emit: border-spacing "${String(tableStyle.borderSpacing)}" must hold 1-2 lengths`);
   }
-  const x = lengthFromCssToken(tokens[0], resolved, ctx, 'borderSpacing.x');
-  if (x.unit === SIDE_V2_UNIT.percent || x.unit === SIDE_V2_UNIT.linear
-    || (x.unit !== SIDE_V2_UNIT.linear && finiteNumber(x.value, 'borderSpacing.x.value') < 0)) {
-    throw new RangeError(`style-record-v2-emit: border-spacing length must be non-negative and not percent/linear`);
-  }
+  const x = borderSpacingLength(lengthFromCssToken(tokens[0], resolved, ctx, 'borderSpacing.x'), 'borderSpacing.x');
   let y = unsetLength();
   if (tokens.length === 2) {
-    y = lengthFromCssToken(tokens[1], resolved, ctx, 'borderSpacing.y');
-    if (y.unit === SIDE_V2_UNIT.percent || y.unit === SIDE_V2_UNIT.linear
-      || (y.unit !== SIDE_V2_UNIT.linear && finiteNumber(y.value, 'borderSpacing.y.value') < 0)) {
-      throw new RangeError(`style-record-v2-emit: border-spacing length must be non-negative and not percent/linear`);
-    }
+    y = borderSpacingLength(lengthFromCssToken(tokens[1], resolved, ctx, 'borderSpacing.y'), 'borderSpacing.y');
   }
   return {
     tableLayout,
@@ -1776,13 +1792,23 @@ function objectPositionAxes(text, resolved, ctx) {
     return { x: unsetAxis(), y: unsetAxis() };
   }
   const tokens = splitValueTokens(text.trim().toLowerCase());
-  if (tokens.length !== 2) {
-    throw new RangeError(`style-record-v2-emit: object-position "${text}" must normalize to 2 tokens`);
+  if (tokens.length === 0) return { x: unsetAxis(), y: unsetAxis() };
+  if (tokens.length <= 2) {
+    const canonical = parseObjectPosition(tokens.join(' '));
+    if (canonical === null) {
+      throw new RangeError(`style-record-v2-emit: object-position "${text}" must normalize to 2 tokens`);
+    }
+    const parts = splitValueTokens(canonical);
+    if (parts.length !== 2) {
+      throw new RangeError(`style-record-v2-emit: object-position "${text}" must normalize to 2 tokens`);
+    }
+    return {
+      x: backgroundPositionAxis(parts[0], resolved, ctx, 'objectPosition.x'),
+      y: backgroundPositionAxis(parts[1], resolved, ctx, 'objectPosition.y'),
+    };
   }
-  return {
-    x: backgroundPositionAxis(tokens[0], resolved, ctx, 'objectPosition.x'),
-    y: backgroundPositionAxis(tokens[1], resolved, ctx, 'objectPosition.y'),
-  };
+  const position = positionLayerFromTokens(tokens, resolved, ctx, 'objectPosition');
+  return { x: position.positionX, y: position.positionY };
 }
 
 // ---------------------------------------------------------------------------
@@ -1807,11 +1833,11 @@ function classifyFlexBasis(flexBasis, resolved, ctx) {
         throw new RangeError('style-record-v2-emit: unresolved calc() flex-basis has no rev-0 length encoding');
       }
       if (/%/.test(expression)) {
-        const decomp = decomposeLinearCalcLength(expression, resolved, ctx, 'flexBasis');
+        const decomp = decomposeLinearCalcLength(expression, resolved, ctx);
         if (decomp === null) {
           throw new RangeError(`style-record-v2-emit: flex-basis non-linear percentage calc() needs a reference box (${expression})`);
         }
-        if (decomp.pct !== 0) {
+        if (decomp.pct !== 0 && decomp.px !== 0) {
           return {
             record: undefined,
             kind: SIDE_V2_FLEX_BASIS_KIND.linear,
@@ -1819,6 +1845,7 @@ function classifyFlexBasis(flexBasis, resolved, ctx) {
             pxTerm: finiteNumber(decomp.px, 'flexBasis.pxTerm'),
           };
         }
+        if (decomp.pct !== 0) return { ...unset, record: { value: finiteNumber(decomp.pct, 'flexBasis'), unit: '%' } };
         return { ...unset, record: finiteNumber(decomp.px, 'flexBasis') };
       }
       return { ...unset, record: resolveUnresolvedCalc(expression, resolved, ctx, 'flexBasis') };
@@ -2108,7 +2135,15 @@ export function buildStyleRecordV2FromResolved(resolved, context) {
   paintF32(STYLE_V2_PAINT_WORD.BORDER_RADIUS_BOTTOM_LEFT, readStyleF32(record, STYLE_U32.RADIUS_BL), 'border-bottom-left-radius');
   paintF32(STYLE_V2_PAINT_WORD.LETTER_SPACING, readStyleF32(record, STYLE_U32.LETTER_SPACING), 'letter-spacing');
   paintF32(STYLE_V2_PAINT_WORD.FONT_WEIGHT, readStyleF32(record, STYLE_U32.FONT_WEIGHT), 'font-weight');
-  // Enum paint words 86..88, 107 have no rev-0 code table; words 120..127 stay 0.
+  // Paint/font enum words 86..88, 107: typed_style_v2 declares them as enum
+  // words without a keyword table, so they carry the frozen legacy enum code
+  // (style-contract.mjs BORDER_STYLE / VISIBILITY / POINTER_EVENTS /
+  // TEXT_TRANSFORM) verbatim, keeping v1/v2 parity exact. Words 120..127 stay
+  // reserved-zero.
+  words[STYLE_V2_PAINT_WORD.BORDER_STYLE] = readStyleU32(record, STYLE_U32.BORDER_STYLE) >>> 0;
+  words[STYLE_V2_PAINT_WORD.VISIBILITY] = readStyleU32(record, STYLE_U32.VISIBILITY) >>> 0;
+  words[STYLE_V2_PAINT_WORD.POINTER_EVENTS] = readStyleU32(record, STYLE_U32.POINTER_EVENTS) >>> 0;
+  words[STYLE_V2_PAINT_WORD.TEXT_TRANSFORM] = readStyleU32(record, STYLE_U32.TEXT_TRANSFORM) >>> 0;
 
   return words;
 }

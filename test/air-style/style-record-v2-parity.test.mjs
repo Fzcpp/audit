@@ -1224,18 +1224,20 @@ const COVERAGE_MANIFEST = (() => {
   recordEnum('textAlign', 'textAlign');
   recordEnum('whiteSpace', 'whiteSpace');
 
-  // ---- record: paint/font enum words with no rev-0 code table (stay 0) ----
+  // ---- record: paint/font enum words (legacy enum codes verbatim) ----
   for (const [field, paintKey] of [
     ['borderStyle', 'borderStyleCode'],
     ['textTransform', 'textTransformCode'],
     ['visibility', 'visibilityCode'],
     ['pointerEvents', 'pointerEventsCode'],
   ]) {
-    m[`record.${field}`] = unrepresented(`words[${STYLE_V2_PAINT_WORD[field === 'borderStyle' ? 'BORDER_STYLE' : field === 'textTransform' ? 'TEXT_TRANSFORM' : field === 'visibility' ? 'VISIBILITY' : 'POINTER_EVENTS']}] (rev-0 enum code table unpinned; stays 0)`, (g, ctx) => {
+    const paintWord = STYLE_V2_PAINT_WORD[field === 'borderStyle' ? 'BORDER_STYLE' : field === 'textTransform' ? 'TEXT_TRANSFORM' : field === 'visibility' ? 'VISIBILITY' : 'POINTER_EVENTS'];
+    m[`record.${field}`] = word(`words[${paintWord}] (frozen legacy enum code)`, (g, ctx) => {
       assert.equal(typeof g, 'string');
-      assert.equal(ctx.decoded.paint[paintKey], 0, `record.${field}: rev-0 enum word stays 0`);
       const legacyTable = field === 'borderStyle' ? BORDER_STYLE : field === 'textTransform' ? TEXT_TRANSFORM : field === 'visibility' ? VISIBILITY : POINTER_EVENTS;
-      assert.ok(Object.values(legacyTable).some((code) => LEGACY_NAMES[field][code] === g), `record.${field}: legacy keyword`);
+      const entry = Object.entries(legacyTable).find(([, code]) => LEGACY_NAMES[field][code] === g);
+      assert.ok(entry, `record.${field}: legacy keyword ${String(g)}`);
+      assert.equal(ctx.decoded.paint[paintKey], entry[1], `record.${field}: word carries the legacy enum code`);
     });
   }
 
@@ -1848,10 +1850,10 @@ test('M1468 explicit literal spot values (not circular snapshots)', () => {
   assert.ok(Math.abs(marginAll.paint.borderColor[2] - 0xef / 255) <= 1e-6);
   assert.equal(marginAll.paint.letterSpacing, 1.5);
   assert.equal(marginAll.paint.fontWeight, 600);
-  assert.equal(marginAll.paint.borderStyleCode, 0, 'unpinned paint enum word stays 0');
-  assert.equal(marginAll.paint.textTransformCode, 0);
-  assert.equal(marginAll.paint.visibilityCode, 0);
-  assert.equal(marginAll.paint.pointerEventsCode, 0);
+  assert.equal(marginAll.paint.borderStyleCode, BORDER_STYLE.SOLID, 'paint enum words carry the legacy enum codes');
+  assert.equal(marginAll.paint.textTransformCode, TEXT_TRANSFORM.UPPERCASE);
+  assert.equal(marginAll.paint.visibilityCode, VISIBILITY.HIDDEN);
+  assert.equal(marginAll.paint.pointerEventsCode, POINTER_EVENTS.NONE);
 
   const overflowSame = decode('overflow-same');
   assert.equal(overflowSame.enums.overflow, STYLE_V2_ENUM.overflow.scroll);
@@ -2594,11 +2596,18 @@ test('M1468 manifest/emitter guard: encoder leaves paint/ref/reserved words unto
   // Guard that the pure JS layout encoder contract (paint/ref/reserved zero) is intact.
   const sample = encodeStyleRecordV2({ display: 'flex', width: 10 });
   for (let word = 86; word < 128; word += 1) assert.equal(sample[word], 0, `encodeStyleRecordV2 word ${word}`);
-  // Emitter writes paint f32 at Rust-documented indices but keeps enum paint + reserved zero.
+  // Emitter writes paint f32 at Rust-documented indices, fills the paint enum
+  // words with legacy enum codes, and keeps reserved words zero.
   const { elements, records } = resolveCorpus();
   const marginAll = records.get(elements.find((n) => n.className === 'margin-all'));
   assert.notEqual(marginAll[STYLE_V2_PAINT_WORD.COLOR_R], 0, 'paint color word is populated');
-  for (const word of [86, 87, 88, 107]) assert.equal(marginAll[word], 0, `unpinned paint enum word ${word} stays 0`);
+  assert.equal(marginAll[STYLE_V2_PAINT_WORD.BORDER_STYLE], BORDER_STYLE.SOLID);
+  assert.equal(marginAll[STYLE_V2_PAINT_WORD.VISIBILITY], VISIBILITY.HIDDEN);
+  assert.equal(marginAll[STYLE_V2_PAINT_WORD.POINTER_EVENTS], POINTER_EVENTS.NONE);
+  assert.equal(marginAll[STYLE_V2_PAINT_WORD.TEXT_TRANSFORM], TEXT_TRANSFORM.UPPERCASE);
+  for (const word of [120, 121, 122, 123, 124, 125, 126, 127]) {
+    assert.equal(marginAll[word], 0, `reserved word ${word} stays 0`);
+  }
 });
 
 test('M1468 R1 regression: gradient at <position> keyword axis order and implicit radial circle shape (literal probes)', () => {
