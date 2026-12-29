@@ -28,12 +28,14 @@
  *                               fixture instead of --self-test (one HUD text write per
  *                               100ms simulated bucket; combinable with --abba-pairs only
  *                               via --serve-dir/--url for the real game)
- *   --abba-pairs <n>            ABBA PLAN STUB (executor pending): record an ABBA
+ *   --abba-pairs <n>            ABBA PLAN ONLY in this CLI: record an ABBA
  *                               (A B B A x n, n in [1,1000]) pairing plan in the
  *                               report only. No arm is executed by this CLI and
  *                               abbaComparison stays null -- a recorded plan is
- *                               NOT a paired orig-vs-air measurement. Arm labels
- *                               default orig/air; see --abba-a/--abba-b.
+ *                               NOT a paired orig-vs-air measurement. The paired
+ *                               executor is the programmatic runner in
+ *                               tools/air-perf/abba-runner.mjs (caller-injected arms).
+ *                               Arm labels default orig/air; see --abba-a/--abba-b.
  *   --help, -h                  Show usage
  *
  * Exit codes:
@@ -206,8 +208,8 @@ export function formatUsage() {
   return [
     'Usage:',
     '  node audit/tools/air-perf/run-air-perf.mjs --self-test [--out <dir-or-json>] [--rounds N] [--require-valid-window]',
-    '  node audit/tools/air-perf/run-air-perf.mjs --hud-stress [--out <dir-or-json>] [--rounds N] [--abba-pairs N]  (abba-pairs = plan stub, executor pending)',
-    '  node audit/tools/air-perf/run-air-perf.mjs (--url <url> | --serve-dir <dir> [--path </index.html>]) [--selector <css>] [--rounds N] [--abba-pairs N]  (abba-pairs = plan stub, executor pending)',
+    '  node audit/tools/air-perf/run-air-perf.mjs --hud-stress [--out <dir-or-json>] [--rounds N] [--abba-pairs N]  (abba-pairs = plan only; paired executor = abba-runner.mjs)',
+    '  node audit/tools/air-perf/run-air-perf.mjs (--url <url> | --serve-dir <dir> [--path </index.html>]) [--selector <css>] [--rounds N] [--abba-pairs N]  (abba-pairs = plan only; paired executor = abba-runner.mjs)',
     '',
     'Exit codes: 0=completed (and windowValid when --require-valid-window), 1=invalid window with --require-valid-window or run failure, 2=argument error.',
   ].join('\n');
@@ -293,11 +295,12 @@ export async function main(argv = process.argv.slice(2), deps = {}) {
         interactionRounds: 12,
         idleDurationMs: 2000,
       },
-      // M16: ABBA pairing plan stub (executor pending): pure plan recorded
-      // in the report only -- this CLI runs no arm, produces no abbaRuns,
-      // and abbaComparison stays null. buildAbbaOrder caps pairs at
-      // ABBA_PAIRS_CAP, already enforced at parse (exit 2), so this plan
-      // is valid whenever abbaPairs is set.
+      // M16: ABBA pairing plan only in this CLI: pure plan recorded in the
+      // report only -- this CLI runs no arm, produces no abbaRuns, and
+      // abbaComparison stays null. The paired executor is the programmatic
+      // tools/air-perf/abba-runner.mjs (caller-injected arms). buildAbbaOrder
+      // caps pairs at ABBA_PAIRS_CAP, already enforced at parse (exit 2), so
+      // this plan is valid whenever abbaPairs is set.
       abbaPlan: args.abbaPairs ? buildAbbaOrder([args.abbaA, args.abbaB], args.abbaPairs) : null,
     });
   } catch (err) {
@@ -330,7 +333,7 @@ export async function main(argv = process.argv.slice(2), deps = {}) {
   stdout(`[air-perf] timing p50(ms): bootPrewarm=${fmt(t.bootPrewarmMs)} mount=${fmt(t.mountMs)} firstFrame=${fmt(t.firstFrameMs)}`);
   stdout(`[air-perf] phase p50(ms): frame=${fmt(t.frameMs)} layout=${fmt(t.layoutMs)} plan=${fmt(t.planMs)} glUpload=${fmt(t.glUploadMs)} draw=${fmt(t.drawMs)} backdrop=${fmt(t.backdropMs)} wallToSettled=${fmt(t.wallToSettled)}`);
   if (report.abbaPlan) {
-    stdout(`[air-perf] abbaPlan (plan stub, executor pending; comparison not run) valid=${report.abbaPlan.valid} pairs=${report.abbaPlan.pairs} order=${JSON.stringify(report.abbaPlan.order)}`);
+    stdout(`[air-perf] abbaPlan (plan only in this CLI; comparison not run) valid=${report.abbaPlan.valid} pairs=${report.abbaPlan.pairs} order=${JSON.stringify(report.abbaPlan.order)}`);
   }
   const clickSummary = s.interaction && s.interaction.clickToNextPaintMs ? s.interaction.clickToNextPaintMs : null;
   const frameSummary = s.frameStats || null;
