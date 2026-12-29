@@ -2,6 +2,8 @@
 
 ## 0. 最新证据坐标与未达标总表（2026-12-29，`Fzcpp/audit` `main`）
 
+> **体积门禁口径更新（2026-12-29，PR #291）**：自设 3.85 MiB 引擎 bundle 舒适目标已移除，仅保留 4 MiB 分包/主包硬限与 3.8 MiB 主包余量 warning；下文历史行（§0.1c 及更早 §1～§14）中出现的 3.85 MiB 目标/4,037,017 B 均为当时口径快照，不再作为当前门禁。
+
 > 下方 §1～§14 为从立项、MS1 到 2026-12-26/27 各批次的历史证据留档（其中 `mountIR`/`LK2` 原型指标与 typora `M0b` 基线指标均非当前 AIR1 直驱运行链成绩）。**现行结论以本节与 [`ARCHITECTURE-NO-COMPROMISE.md`](ARCHITECTURE-NO-COMPROMISE.md) 顶部状态栏为准。** 所有数字均按三类证据标签标注。
 
 ### 0.1 已合入 `main`（PR #255 / 历史 PR，经独立评审与测试）的本轮关键证据【代码实证 / 报告实测】
@@ -76,7 +78,7 @@
 
 **口径注记（wave3）**：
 
-- **bundle/wasm 实测**【代码实证】：当前 wx 引擎 bundle **4,017,320 B / 93 modules**（3.85 MiB 目标 4,037,017 B 余 **19,697 B**；4 MiB 硬限余约 177 KB；L1 静态口径，`test/platform-wx` 断言 `moduleCount=93`）；布局 wasm **790,805 B / 37 exports / 0 imports**（sha256 `0d57e72d…c58bfc2bd52d`）、FontShaper wasm **176,642 B / 18 exports / 0 imports**（sha256 `23aeba487734e827…`），均为本任务 `stat`+`WebAssembly.Module.exports/imports` 复算。
+- **bundle/wasm 实测**【代码实证】：当前 wx 引擎 bundle **4,017,320 B / 93 modules**（仅保留 4 MiB 分包硬限，余约 177 KB（自设 3.85 MiB 舒适目标已由 PR #291 移除，上传压缩后余量更宽裕）；L1 静态口径，`test/platform-wx` 断言 `moduleCount=93`）；布局 wasm **790,805 B / 37 exports / 0 imports**（sha256 `0d57e72d…c58bfc2bd52d`）、FontShaper wasm **176,642 B / 18 exports / 0 imports**（sha256 `23aeba487734e827…`），均为本任务 `stat`+`WebAssembly.Module.exports/imports` 复算。
 - **全量测试（F-7 等价基线实跑）**【报告实测】：`node --test` **13,791 tests / 13,776 pass / 15 skipped / 0 fail / exit 0**（124.9s）；bundle 门与 minify 门全过。
 - **Chrome 复测（#273 生效）**【报告实测】：fruit-ninja 主菜单双视口 tol24 像素差从 #272 的 10.95%/11.54% 回落 **3.52%/3.24%**（新采原版）或 **3.73%/3.70%**（Phase 0 黄金），低于 Phase 0 基线 3.87%/5.83%；胶囊/卡片竖排塌陷消失；零 console/page error、无 `RenderContractError`；残余为小字文本 1–2 字折行微差与背景随机水果位置差；SwiftShader 参考窗 `windowValid=false/perfClaim=false`；产物在 `verify-output/audit-migration-work/verify-273-fruit-ninja/`（仓外，不入库）。不得升级为正式像素门或性能结论。
 - **§6.6 D1 对账**【代码实证】：已删 17、保留 2（`gpu-uploader` 例外、`perf-gate` 暂留 F-4 条件批）；`src/viewport-env`/`src/transition`/`tools/m1`/`tools/m2`/`tools/harness` 保留，`tools/mountir`+`prototypes/mountir` 剩余属 F-2 待定。逐行见 ARCHITECTURE-NO-COMPROMISE §6.6。
