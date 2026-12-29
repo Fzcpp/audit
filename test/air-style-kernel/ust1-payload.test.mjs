@@ -4,9 +4,10 @@
  * Covers the magic-dispatching `decodeSideTables` (UST1 live payload, legacy
  * SST1 v2 migration path), the four-pool reconstruction from the merged UST1
  * string pool, f32 row projection, and the fail-closed negative matrix
- * (canonical streams, conflicting/unreferenced string categories, gridTracks,
- * malformed streams, out-of-range refs, fontChainId/flexBasis edge cases) plus
- * the ABI row-count cross-check.
+ * (canonical streams, unreferenced string ids, shared cross-category
+ * StringIds, gridTracks, malformed streams, out-of-range refs,
+ * fontChainId/flexBasis edge cases) plus the ABI row-count cross-check and a
+ * live colliding-name CSS Rust<->JS parity case.
  */
 
 import test from 'node:test';
@@ -24,14 +25,24 @@ import {
   decodeUst1SideTables,
   encodeTree,
 } from '../../src/air-kernel-bridge/style-kernel-bridge.mjs';
-import { encodeUst1 } from '../../src/air-contracts/ust1-codec.mjs';
+import { decodeUst1, encodeUst1 } from '../../src/air-contracts/ust1-codec.mjs';
 import {
   SIDE_TABLE_KIND,
   createSideTables,
 } from '../../src/air-contracts/style-side-tables-core.mjs';
+import { StyleResolver } from '../../src/air-style/resolver.mjs';
 import { parseSelectorList } from '../../src/air-style/selector.mjs';
-import { encodePrecompiledRules } from '../../tools/air-compiler/precompiled-rules.mjs';
+import {
+  createStyleRecordV2EmitContext,
+  emitStyleRecordV2ForNode,
+  getStyleRecordV2Interner,
+} from '../../src/air-style/style-record-v2-emit.mjs';
+import {
+  decodePrecompiledRules,
+  encodePrecompiledRules,
+} from '../../tools/air-compiler/precompiled-rules.mjs';
 import { doc, el } from '../air-style/helpers.mjs';
+import { elementNodeIndices } from './tree-encode.mjs';
 import {
   decodeSideTables as referenceDecodeSideTables,
   decodeUst1SideTables as referenceDecodeUst1SideTables,
@@ -318,18 +329,46 @@ test('M182 UST1 decoder maps rows and reconstructs the four pools with local ids
   assert.equal(f32Decoded.shadows[0].layers[0].blur, f32(0.3));
 });
 
-test('M182 UST1 decoder fails closed on canonical streams, string category conflicts and unreferenced strings', () => {
+test('M182 UST1 decoder fails closed on canonical streams and unreferenced strings; shared StringIds roundtrip', () => {
   const tables = smallTables();
   const strings = smallStrings();
   const canonical = encodeUst1({ tables, strings, styleCount: 0 }, { canonical: true });
   expectUst1Invalid(() => decodeUst1SideTables(canonical), /canonical/);
   expectUst1Invalid(() => decodeSideTables(canonical), /canonical/);
 
-  const conflictTables = emptyTables();
-  conflictTables.images.push(imageRow(1));
-  conflictTables.textExtras.push(textExtrasRow({ fontFamilyId: 1 }));
-  const conflict = encodeUst1({ tables: conflictTables, strings: ['shared'], styleCount: 0 }, { canonical: false });
-  expectUst1Invalid(() => decodeUst1SideTables(conflict), /conflicting categories/);
+  // One StringId referenced by resources, fontFamilies, keyframes and
+  // properties is valid: the Rust encoder emits a single deduplicated pool, so
+  // each category pool maps the shared id to its local 1-based id 1.
+  const sharedTables = emptyTables();
+  sharedTables.images.push(imageRow(1));
+  sharedTables.textExtras.push(textExtrasRow({ fontFamilyId: 1 }));
+  sharedTables.animations.push({ entries: [animationEntry(1, 1, 0), animationEntry(2, 0, 1)] });
+  const sharedBytes = encodeUst1({ tables: sharedTables, strings: ['shared'], styleCount: 0 }, { canonical: false });
+  const sharedDecoded = decodeUst1SideTables(sharedBytes);
+  assert.deepEqual(sharedDecoded.resources, ['shared']);
+  assert.deepEqual(sharedDecoded.fontFamilies, ['shared']);
+  assert.deepEqual(sharedDecoded.keyframes, ['shared']);
+  assert.deepEqual(sharedDecoded.properties, ['shared']);
+  assert.equal(sharedDecoded.images[0].resourceId, 1);
+  assert.equal(sharedDecoded.textExtras[0].fontFamilyId, 1);
+  assert.equal(sharedDecoded.animations[0].entries[0].keyframesRef, 1);
+  assert.equal(sharedDecoded.animations[0].entries[1].propertyId, 1);
+  assert.deepEqual(sharedDecoded, referenceDecodeUst1SideTables(sharedBytes));
+  assert.deepEqual(sharedDecoded, decodeSideTables(sharedBytes));
+  assert.deepEqual(decodeUst1(sharedBytes).strings, ['shared'], 'shared string stays one StringId');
+  // Two-category pair (the former conflicting-category rejection): images
+  // resourceId and textExtras fontFamilyId both point at StringId 1.
+  const pairTables = emptyTables();
+  pairTables.images.push(imageRow(1));
+  pairTables.textExtras.push(textExtrasRow({ fontFamilyId: 1 }));
+  const pairBytes = encodeUst1({ tables: pairTables, strings: ['shared'], styleCount: 0 }, { canonical: false });
+  const pairDecoded = decodeUst1SideTables(pairBytes);
+  assert.deepEqual(pairDecoded.resources, ['shared']);
+  assert.deepEqual(pairDecoded.fontFamilies, ['shared']);
+  assert.equal(pairDecoded.images[0].resourceId, 1);
+  assert.equal(pairDecoded.textExtras[0].fontFamilyId, 1);
+  assert.deepEqual(pairDecoded, referenceDecodeUst1SideTables(pairBytes));
+  assert.deepEqual(pairDecoded, decodeSideTables(pairBytes));
 
   const unreferencedTables = emptyTables();
   unreferencedTables.images.push(imageRow(1));
@@ -428,4 +467,186 @@ test('M182 bridge row-count cross-check fails closed when wasm counts disagree w
   );
   assert.ok(called, 'bridge consulted air_style_side_row_count');
   assert.equal(STYLE_KERNEL_STATUS.SIDE_ENCODE_FAILED, 30);
+});
+
+// --- P1-1 live parity: colliding cross-category string names ---
+
+function rulesToApr1(rules) {
+  return encodePrecompiledRules({
+    version: 1,
+    rules: rules.map((rule, index) => {
+      const ast = parseSelectorList(rule.selector);
+      return {
+        selector: ast,
+        declarations: Object.entries(rule.declarations).map(([prop, value]) => ({
+          prop,
+          value: String(value),
+          important: false,
+        })),
+        media: null,
+        specificity: ast.specificity,
+        order: index,
+      };
+    }),
+  });
+}
+
+function jsEmitterSideTables(rulesBytes, root) {
+  const decoded = decodePrecompiledRules(rulesBytes);
+  const resolver = new StyleResolver();
+  resolver.setRules(decoded.rules);
+  const pseudoStates = (node) => node.__pseudoStates || [];
+  resolver.resolveTree(root, { viewport: VIEWPORT, pseudoStates });
+  const context = createStyleRecordV2EmitContext({ viewport: VIEWPORT });
+  for (const { node } of elementNodeIndices(root)) {
+    const words = emitStyleRecordV2ForNode(resolver, node, {
+      viewport: VIEWPORT,
+      pseudoStates,
+      context,
+    });
+    assert.ok(words instanceof Uint32Array, 'JS emitter must return a 128-word record');
+  }
+  const interner = getStyleRecordV2Interner(context.tables);
+  return {
+    ...context.tables,
+    resources: [...interner.resources.keys()],
+    fontFamilies: [...interner.fontFamilies.keys()],
+    keyframes: [...interner.keyframes.keys()],
+    properties: [...interner.properties.keys()],
+  };
+}
+
+function f32RoundDeep(value) {
+  if (typeof value === 'number') {
+    const rounded = Math.fround(value);
+    return rounded === 0 ? 0 : rounded;
+  }
+  if (Array.isArray(value)) return value.map(f32RoundDeep);
+  if (value && typeof value === 'object') {
+    const out = {};
+    for (const key of Object.keys(value)) out[key] = f32RoundDeep(value[key]);
+    return out;
+  }
+  return value;
+}
+
+// Replace 1-based local string refs with their resolved pool strings so the
+// Rust UST1 reconstruction (pool ids sorted by merged StringId) and the JS
+// emitter interner (insertion order) can be compared semantically.
+function stringResolveSideTables(tables) {
+  const ref = (pool, id, context) => {
+    if (!Number.isInteger(id) || id < 0 || id > tables[pool].length) {
+      throw new Error(`${context}: string ref ${id} out of range for pool ${pool} (${tables[pool].length})`);
+    }
+    return id === 0 ? 0 : tables[pool][id - 1];
+  };
+  const stringRefs = (rows, kind) => rows.map((row) => ({
+    steps: row.steps.map((step) => ({
+      ...step,
+      resourceId: ref('resources', step.resourceId, `${kind}.steps.resourceId`),
+    })),
+  }));
+  return {
+    ...tables,
+    // Category pool order is not semantic (the UST1 stream only keeps merged
+    // StringId order); refs are already replaced by their resolved strings.
+    resources: [...tables.resources].sort(),
+    fontFamilies: [...tables.fontFamilies].sort(),
+    keyframes: [...tables.keyframes].sort(),
+    properties: [...tables.properties].sort(),
+    filters: stringRefs(tables.filters, 'filters'),
+    backdropFilters: stringRefs(tables.backdropFilters, 'backdropFilters'),
+    animations: tables.animations.map((row) => ({
+      entries: row.entries.map((entry) => ({
+        ...entry,
+        keyframesRef: ref('keyframes', entry.keyframesRef, 'animations.keyframesRef'),
+        propertyId: ref('properties', entry.propertyId, 'animations.propertyId'),
+      })),
+    })),
+    textExtras: tables.textExtras.map((row) => ({
+      ...row,
+      fontFamilyId: ref('fontFamilies', row.fontFamilyId, 'textExtras.fontFamilyId'),
+    })),
+    images: tables.images.map((row) => ({
+      ...row,
+      resourceId: ref('resources', row.resourceId, 'images.resourceId'),
+    })),
+  };
+}
+
+test('M182 live kernel/bridge roundtrip for colliding cross-category string names', async () => {
+  const rules = [
+    { selector: '.collide-kp', declarations: { animation: 'transform 1s linear', transition: 'transform 0.3s ease' } },
+    { selector: '.collide-fk', declarations: { animation: 'spin 1s linear', 'font-family': 'spin' } },
+    { selector: '.collide-fp', declarations: { 'font-family': 'opacity', transition: 'opacity 0.3s ease' } },
+    { selector: '.collide-ctl', declarations: { animation: 'other 1s linear', transition: 'color 0.3s ease', 'font-family': 'SomeFont' } },
+  ];
+  const rulesBytes = rulesToApr1(rules);
+  const root = doc([
+    el('div', { className: 'collide-kp' }),
+    el('div', { className: 'collide-fk' }),
+    el('div', { className: 'collide-fp' }),
+    el('div', { className: 'collide-ctl' }),
+  ]);
+  const tree = encodeTree(root, { viewport: VIEWPORT });
+
+  // The live bridge previously threw STYLE_KERNEL_UST1_INVALID for any
+  // StringId shared by two categories; valid colliding CSS must resolve.
+  const bridge = createStyleKernelBridge({ wasmBytes: loadWasmBytes() });
+  const resolved = bridge.resolve({ rules: rulesBytes, tree });
+  assert.equal(resolved.ok, true);
+  assert.ok(resolved.nodeCount >= 5);
+  assert.ok(resolved.errors.every((code) => code === 0));
+
+  const run = await runKernel(rulesBytes, tree);
+  assert.equal(run.status, 0);
+  assert.deepEqual(resolved.sideTables, run.sideTables);
+  assert.deepEqual(resolved.sideTables, decodeUst1SideTables(run.sideBytes));
+  assert.deepEqual(resolved.sideTables, referenceDecodeUst1SideTables(run.sideBytes));
+  assert.deepEqual(resolved.sideTables, referenceDecodeSideTables(run.sideBytes));
+
+  // The single deduplicated UST1 pool keeps one StringId per shared name.
+  const raw = decodeUst1(run.sideBytes);
+  for (const shared of ['transform', 'spin', 'opacity']) {
+    assert.equal(
+      raw.strings.filter((value) => value === shared).length,
+      1,
+      `${shared} must be deduped to a single StringId`,
+    );
+  }
+
+  // Semantic Rust<->JS parity: every row string ref resolves to the same
+  // string the JS emitter interner assigns, and the f32-projected rows match.
+  const jsSide = f32RoundDeep(jsEmitterSideTables(rulesBytes, root));
+  assert.deepEqual(stringResolveSideTables(resolved.sideTables), stringResolveSideTables(jsSide));
+
+  // Spot checks on the colliding rows: keyframe name == transition property
+  // name, keyframe name == font family name, font family == transition
+  // property name.
+  const resolvedAnimations = resolved.sideTables.animations.map((row) => row.entries.map((entry) => ({
+    entryKind: entry.entryKind,
+    keyframe: entry.keyframesRef === 0 ? 0 : resolved.sideTables.keyframes[entry.keyframesRef - 1],
+    property: entry.propertyId === 0 ? 0 : resolved.sideTables.properties[entry.propertyId - 1],
+  })));
+  assert.ok(
+    resolvedAnimations.some((entries) => entries.length === 2
+      && entries[0].entryKind === 1 && entries[0].keyframe === 'transform'
+      && entries[1].entryKind === 2 && entries[1].property === 'transform'),
+    'animation transform + transition transform must resolve to the shared name',
+  );
+  assert.ok(
+    resolvedAnimations.some((entries) => entries.length === 1
+      && entries[0].entryKind === 1 && entries[0].keyframe === 'spin'),
+    'animation spin must resolve to the shared keyframe/family name',
+  );
+  assert.ok(
+    resolvedAnimations.some((entries) => entries.length === 1
+      && entries[0].entryKind === 2 && entries[0].property === 'opacity'),
+    'transition opacity must resolve to the shared font-family/property name',
+  );
+  const familyStrings = resolved.sideTables.textExtras
+    .map((row) => (row.fontFamilyId === 0 ? 0 : resolved.sideTables.fontFamilies[row.fontFamilyId - 1]));
+  assert.ok(familyStrings.includes('spin'), 'font-family spin resolves through the reconstructed pool');
+  assert.ok(familyStrings.includes('opacity'), 'font-family opacity resolves through the reconstructed pool');
+  assert.ok(familyStrings.includes('SomeFont'), 'distinct font-family SomeFont resolves');
 });

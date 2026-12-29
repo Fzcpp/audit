@@ -1636,7 +1636,11 @@ function mapUst1SideTables(decoded) {
     keyframes: new Set(),
     properties: new Set(),
   };
-  const ownerByString = new Map();
+  // The UST1 stream carries one deduplicated pool, so a StringId may be
+  // referenced by several categories (e.g. a keyframe name that also names a
+  // transition property or a font family). Every StringId must still be
+  // claimed by at least one category.
+  const referenced = new Set();
   const claim = (category, id, context) => {
     if (id === 0) return;
     if (!Number.isInteger(id) || id < 0 || id > strings.length) {
@@ -1646,15 +1650,8 @@ function mapUst1SideTables(decoded) {
         limit: strings.length,
       });
     }
-    const existing = ownerByString.get(id);
-    if (existing !== undefined && existing !== category) {
-      throw ustError(
-        `string id ${id} is referenced by conflicting categories ${existing} and ${category} at ${context}`,
-        { context, stringId: id, categories: [existing, category] },
-      );
-    }
-    ownerByString.set(id, category);
     categoryIds[category].add(id);
+    referenced.add(id);
   };
   for (const row of tables.images) claim('resources', row.resourceId, 'images.resourceId');
   for (const kind of ['filters', 'backdropFilters']) {
@@ -1670,7 +1667,7 @@ function mapUst1SideTables(decoded) {
     }
   }
   for (let id = 1; id <= strings.length; id += 1) {
-    if (!ownerByString.has(id)) {
+    if (!referenced.has(id)) {
       throw ustError(`string id ${id} is not referenced by any string category`, {
         stringId: id,
         value: strings[id - 1],
@@ -1884,11 +1881,12 @@ function mapUst1SideTables(decoded) {
  * arrays (1-based ids = index + 1).
  *
  * The UST1 stream carries one deduplicated string pool; the four category
- * pools are reconstructed fail-closed from the row references: a StringId
- * claimed by conflicting categories, an unreferenced StringId, an
- * out-of-range reference, a canonical (sorted) stream, a non-empty
- * gridTracks table or any UST1 codec/validation error throws
- * `STYLE_KERNEL_UST1_INVALID`.
+ * pools are reconstructed fail-closed from the row references: a StringId may
+ * be claimed by several categories (each category pool lists its claimed ids
+ * in ascending StringId order mapped to local 1-based ids), while an
+ * unreferenced StringId, an out-of-range reference, a canonical (sorted)
+ * stream, a non-empty gridTracks table or any UST1 codec/validation error
+ * throws `STYLE_KERNEL_UST1_INVALID`.
  */
 export function decodeUst1SideTables(bytes) {
   const input = normalizeInputBytes(bytes, 'sideBytes');

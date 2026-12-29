@@ -190,16 +190,13 @@ export function decodeUst1SideTables(bytes) {
   const strings = decoded.strings;
   if (tables.gridTracks.length !== 0) throw new Error(`unexpected gridTracks rows ${tables.gridTracks.length}`);
   const ids = { resources: new Set(), fontFamilies: new Set(), keyframes: new Set(), properties: new Set() };
-  const owner = new Map();
+  // One deduplicated UST1 pool: a StringId may be claimed by several categories.
+  const referenced = new Set();
   const claim = (category, id) => {
     if (id === 0) return;
     if (id > strings.length) throw new Error(`string reference ${id} out of range (limit ${strings.length})`);
-    const existing = owner.get(id);
-    if (existing !== undefined && existing !== category) {
-      throw new Error(`string id ${id} claimed by conflicting categories ${existing} and ${category}`);
-    }
-    owner.set(id, category);
     ids[category].add(id);
+    referenced.add(id);
   };
   for (const row of tables.images) claim('resources', row.resourceId);
   for (const kind of ['filters', 'backdropFilters']) {
@@ -213,7 +210,7 @@ export function decodeUst1SideTables(bytes) {
     }
   }
   for (let id = 1; id <= strings.length; id += 1) {
-    if (!owner.has(id)) throw new Error(`string id ${id} is not referenced by any category`);
+    if (!referenced.has(id)) throw new Error(`string id ${id} is not referenced by any category`);
   }
   const build = (category) => {
     const list = Array.from(ids[category]).sort((a, b) => a - b);

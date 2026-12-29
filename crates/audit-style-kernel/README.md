@@ -303,7 +303,9 @@ bounds, truncation and trailing bytes.
 dispatches: `UST1` streams go through `decodeUst1SideTables` (built on the JS
 `decodeUst1` codec; rejects canonical streams and non-empty `gridTracks`,
 reconstructs the four category pools fail-closed from the row references —
-conflicting categories, unreferenced StringIds and out-of-range refs throw
+a StringId may be shared by several categories (the single deduplicated pool
+maps to each category pool's claimed ids sorted ascending, local 1-based),
+while unreferenced StringIds and out-of-range refs throw
 `STYLE_KERNEL_UST1_INVALID` — and remaps row string ids back to per-category
 1-based ids); `SST1` v2 dumps stay decodable through the legacy decoder. Both
 paths map to the raw JS emitter row shapes (`shadows` always carries
@@ -415,10 +417,12 @@ node --test test/air-style-kernel/*.test.mjs
     `encodeUst1` for the same rows + merged pool; header carries magic `UST1`,
     version 1, schemaRev 1, non-canonical flags and 12 tables; mid-emit error
     rolls back pools with no orphan ids and keeps prior 1-based ids; negative
-    matrix covers canonical streams, conflicting/unreferenced string
-    categories, non-empty `gridTracks`, fontChainId/flexBasis edge cases,
-    malformed streams, out-of-range StringIds, legacy SST1 dispatch and the
-    bridge row-count cross-check;
+    matrix covers canonical streams, unreferenced string ids, non-empty
+    `gridTracks`, fontChainId/flexBasis edge cases, malformed streams,
+    out-of-range StringIds, legacy SST1 dispatch and the bridge row-count
+    cross-check; shared StringIds across categories (colliding keyframe /
+    transition-property / font-family names) roundtrip and match the JS
+    resolver through the live bridge;
   - hygiene: wasm 0 imports, unchanged export surface (15 `air_style_*`
     functions, 18 module exports incl. `air_style_input_ptr`), JS ↔
     `contract.rs` word/unit/enum/ref cross-check plus slice-2 enum cross-check
