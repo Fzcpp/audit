@@ -7,8 +7,8 @@
 // 设计红线：
 // - 字体管线唯一（ARCHITECTURE-NO-COMPROMISE §3.5 / Phase E）：微信侧与 Web 共用
 //   同一份 canonical fs_* 适配器 air-font/font-core-adapter.mjs、canonical JS 封装
-//   air-font/font-shaper.mjs；M186/M223 起唯一来源是统一持久核心 audit_core.wasm
-//   的 `audit-core` 112-export 命名空间（fs_* 子集），经
+//   air-font/font-shaper.mjs；M186/M223/M232 起唯一来源是统一持久核心 ABI v2
+//   audit_core.wasm (dist-v2) 的 `audit-core` ABI v2 命名空间（fs_* 子集，155 必需导出），经
 //   wx-wasm-loader.loadWxCoreWasm 加载（plain 失败回退 .wasm.br，双缺失
 //   fail-closed）；旧独立 audit_font_shaper.wasm 的 `audit-font-shaper` profile 已
 //   随 M223 删除（传入即 fail-closed 拒绝）；缺导出一律以 WxWasmLoaderError
@@ -32,17 +32,20 @@ import {
 import { createFontCoreAdapter } from '../../air-font/font-core-adapter.mjs';
 import { WX_ENTRY_AUDIT_CORE_WASM_PATHS } from './wx-entry.mjs';
 import {
+  AUDIT_CORE_FONT_EXPORTS,
   WASM_EXPORT_PROFILES,
   cleanPackageWasmPath,
   loadWxCoreWasm,
+  selectCoreNamespaceExports,
   validateWasmExports,
+  verifyCoreWasmAbi,
 } from './wx-wasm-loader.mjs';
 
 export const WX_AIR_FONT_SCHEMA_VERSION = 'audit-wx-air-font/1';
 export const WX_AIR_FONT_EVIDENCE_LAYER = 'L1-static-host-shim';
-// M186/M223: the font namespace comes only from the unified persistent core
-// (`audit_core.wasm`, 112-export `audit-core` profile). The former standalone
-// `audit_font_shaper.wasm` profile was retired and is rejected fail-closed.
+// M186/M223/M232: the font namespace comes only from the unified persistent
+// core (`audit_core.wasm` ABI v2, 155-required-export `audit-core` profile). The former
+// standalone `audit_font_shaper.wasm` profile was retired and is rejected fail-closed.
 export const WX_AIR_FONT_CORE_PROFILE = 'audit-core';
 export const WX_AIR_FONT_CORE_PACKAGE_PATH = WX_ENTRY_AUDIT_CORE_WASM_PATHS.core;
 
@@ -454,9 +457,30 @@ export async function createWxFontShaper(options = {}) {
     wasmExports = validateWasmExports(extractWasmExports(rawResult).exportsObj, { profile: WX_AIR_FONT_CORE_PROFILE });
   }
 
+  // M232 P1: enforce the core-level ABI v2 / capability contract on BOTH
+  // paths (preloaded coreExports and loadWxCoreWasm — idempotent for the
+  // loader path). Previously the preloaded branch only ran export-name
+  // validation and relied on the canonical adapter's own probe, which pins
+  // v1 and is skipped once the fs_* namespace projection is passed instead.
+  verifyCoreWasmAbi(wasmExports, 'wx-air-font-core');
+
   let shaper;
+  // The canonical font-core adapter still pins its optional unified-core
+  // probe to v1, so it consumes the validated fs_* namespace projection
+  // (15 fs_* functions + shared memory); the core-probe surface stays on the
+  // wx loader/verifyCoreWasmAbi above, never re-litigated with a v1 pin here.
+  let fontNamespaceExports;
   try {
-    const adapter = createFontCoreAdapter({ fontExports: wasmExports });
+    fontNamespaceExports = selectCoreNamespaceExports(wasmExports, AUDIT_CORE_FONT_EXPORTS, 'wx-font-namespace');
+  } catch (e) {
+    throw new WxAirFontError(
+      `createWxFontShaper: failed to project the font namespace from the unified core exports: ${errorMessage(e)}`,
+      WX_AIR_FONT_ERROR_CODES.SHAPER_INVALID,
+      { phase: 'shaper-wrap', path: cleanPath, cause: e },
+    );
+  }
+  try {
+    const adapter = createFontCoreAdapter({ fontExports: fontNamespaceExports });
     shaper = createFontShaper({ ...fontShaperOptions, adapter });
   } catch (e) {
     throw new WxAirFontError(
@@ -528,6 +552,7 @@ export async function createWxFontShaper(options = {}) {
     shaper,
     fontMetricsProvider,
     wasmExports,
+    fontNamespaceExports,
     profile: WASM_EXPORT_PROFILES[profileName].profile,
     path: typeof rawObj.path === 'string' ? rawObj.path : (rawObj.corePath || cleanPath),
     mode: typeof rawObj.mode === 'string' ? rawObj.mode : null,

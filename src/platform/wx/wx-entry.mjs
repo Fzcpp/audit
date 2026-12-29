@@ -42,8 +42,8 @@ export const WX_ENTRY_EVIDENCE_LAYER = 'L1-static-host-shim';
 export const WX_ENTRY_AUDIT_ENGINE_SUBPACKAGE = 'audit-engine';
 export const WX_ENTRY_AUDIT_WASM_SUBPACKAGE = 'audit-wasm';
 export const WX_ENTRY_ENGINE_GLOBAL_KEY = '__AUDIT_WX_AIR_ENGINE__';
-// M186 final form: the single unified persistent core (112 exports) is the
-// only default wasm the wx package stages and loads. `audit-wasm/` carries
+// M186/M232 final form: the single unified persistent core (ABI v2, 155
+// required exports) is the only default wasm the wx package stages and loads. `audit-wasm/` carries
 // the plain module plus its brotli twin; the loader prefers the plain path
 // and falls back to `.wasm.br` fail-closed when the plain file is missing.
 export const WX_ENTRY_AUDIT_CORE_WASM_PATHS = Object.freeze({

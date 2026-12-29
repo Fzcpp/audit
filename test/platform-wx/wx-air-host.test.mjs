@@ -19,6 +19,14 @@ import { createAirInputBridge } from '../../src/air-input/index.mjs';
 
 const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
 const AUDIT_ROOT = path.resolve(TEST_DIR, '..', '..');
+const CORE_WASM_PATH = path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist-v2', 'audit_core.wasm');
+
+async function loadCoreHandle() {
+  const bytes = fs.readFileSync(CORE_WASM_PATH);
+  const { instance } = await WebAssembly.instantiate(bytes, {});
+  const ex = instance.exports;
+  return { exports: ex, memory: ex.memory, capabilities: ex.air_core_capabilities() };
+}
 
 function makeGl2(extra = {}) {
   return {
@@ -1023,7 +1031,7 @@ test('onInput wx-env shim integration and unsubscribe removes listeners', () => 
   assert.equal(events.length, countBefore);
 });
 
-test('onInput touch sequence drives the air-input bridge: tap synthesizes click with no compat mouse events', () => {
+test('onInput touch sequence drives the air-input bridge: tap synthesizes click with no compat mouse events', async () => {
   const doc = createVirtualDocument();
   doc.body.innerHTML = '<button id="tap">Tap</button>';
   const button = doc.getElementById('tap');
@@ -1040,11 +1048,13 @@ test('onInput touch sequence drives the air-input bridge: tap synthesizes click 
       y: ev.y,
     }));
   }
+  const core = await loadCoreHandle();
   const bridge = createAirInputBridge({
     doc,
     platform: host,
     getLayoutOf: (node) => layout.get(node) || null,
     getViewport: () => ({ width: 390, height: 844, dpr: 2 }),
+    core,
   });
   assert.equal(bridge.connect(), true);
   touch.dispatch('touchstart', { changedTouches: [{ identifier: 3, clientX: 50, clientY: 40 }] });
@@ -1059,11 +1069,75 @@ test('onInput touch sequence drives the air-input bridge: tap synthesizes click 
   assert.equal(log[2].y, 41);
   assert.equal(bridge.getState().stats.clicks, 1);
   assert.equal(bridge.getState().stats.compatMouse, 0);
+  assert.equal(bridge.getState().stats.hits, 2);
+  assert.equal(bridge.getState().stats.hitTestErrors, 0);
 
   assert.equal(bridge.disconnect(), true);
   const before = log.length;
   touch.dispatch('touchstart', { changedTouches: [{ identifier: 3, clientX: 50, clientY: 40 }] });
   assert.equal(log.length, before, 'bridge.disconnect() unsubscribes through the host unsubscribe');
+});
+
+test('M232 air-input bridge hit tests fail closed without a core or without CAP_HIT_TEST', async () => {
+  const doc = createVirtualDocument();
+  doc.body.innerHTML = '<button id="tap">Tap</button>';
+  const button = doc.getElementById('tap');
+  const layout = new Map([[button, { x: 0, y: 0, width: 200, height: 100 }]]);
+  const touch = createTouchWx();
+  const host = createWxAirHost({ wx: touch.wx, now: () => 1000 });
+  const log = [];
+  for (const type of ['pointerdown', 'pointerup', 'click']) {
+    button.addEventListener(type, (ev) => log.push({ type, x: ev.x, y: ev.y }));
+  }
+
+  // No core at all: hit tests fail closed (no events dispatched, error counter increments).
+  const noCoreBridge = createAirInputBridge({
+    doc,
+    platform: host,
+    getLayoutOf: (node) => layout.get(node) || null,
+    getViewport: () => ({ width: 390, height: 844, dpr: 2 }),
+  });
+  assert.equal(noCoreBridge.connect(), true);
+  touch.dispatch('touchstart', { changedTouches: [{ identifier: 1, clientX: 50, clientY: 40 }] });
+  touch.dispatch('touchend', { changedTouches: [{ identifier: 1, clientX: 51, clientY: 41 }] });
+  assert.deepEqual(log, [], 'missing core must not dispatch pointer events or clicks');
+  assert.equal(noCoreBridge.getState().stats.hits, 0);
+  assert.ok(noCoreBridge.getState().stats.hitTestErrors >= 1, 'missing core increments hitTestErrors');
+  noCoreBridge.disconnect();
+
+  // A core without CAP_HIT_TEST (0x100) is rejected eagerly fail-closed.
+  const core = await loadCoreHandle();
+  const noHitCore = {
+    exports: { ...core.exports, air_core_capabilities: () => 0x1e },
+    memory: core.memory,
+    capabilities: 0x1e,
+  };
+  assert.throws(
+    () => createAirInputBridge({
+      doc,
+      platform: host,
+      getLayoutOf: (node) => layout.get(node) || null,
+      getViewport: () => ({ width: 390, height: 844, dpr: 2 }),
+      core: noHitCore,
+    }),
+    (e) => e && e.code === 'HIT_CORE_ADAPTER_CAPABILITY_MISSING',
+  );
+
+  // A wrong core ABI version (v1) is rejected eagerly fail-closed.
+  const v1Core = {
+    exports: { ...core.exports, air_core_abi_version: () => 1 },
+    memory: core.memory,
+  };
+  assert.throws(
+    () => createAirInputBridge({
+      doc,
+      platform: host,
+      getLayoutOf: (node) => layout.get(node) || null,
+      getViewport: () => ({ width: 390, height: 844, dpr: 2 }),
+      core: v1Core,
+    }),
+    (e) => e && e.code === 'HIT_CORE_ADAPTER_CORE_ABI_VERSION_MISMATCH',
+  );
 });
 
 test('onInput falls back to screen canvas pointer listeners when wx touch APIs are absent', () => {

@@ -1,7 +1,8 @@
 // M171/M186/M223: wx canonical font bridge parity — createWxFontShaper builds
 // the canonical font-core adapter from the validated wasm exports and hands it
 // to the canonical AirFontShaper wrapper. The single unified audit_core.wasm
-// (`audit-core` 112-export profile, adapter mode `unified-core`) is the only
+// (`audit-core` ABI v2 157-export profile; the canonical adapter consumes the
+// projected fs_* namespace — core probes stay on the wx loader) is the only
 // font wasm source; the retired standalone audit_font_shaper.wasm profile is
 // rejected fail-closed.
 // L1-static-host-shim only (pure Node, real committed dist wasm).
@@ -21,11 +22,13 @@ import {
   isFontCoreAdapter,
 } from '../../src/air-font/font-core-adapter.mjs';
 import { AirFontShaper } from '../../src/air-font/font-shaper.mjs';
+import { AUDIT_CORE_FONT_EXPORTS, selectCoreNamespaceExports } from '../../src/platform/wx/wx-wasm-loader.mjs';
 import { buildMinimalTtf } from '../air-font/fixture.mjs';
 
 const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
 const AUDIT_ROOT = path.resolve(TEST_DIR, '..', '..');
-const CORE_WASM_PATH = path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist', 'audit_core.wasm');
+const CORE_WASM_PATH = path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist-v2', 'audit_core.wasm');
+const CORE_WASM_EXPORT_COUNT = WebAssembly.Module.exports(new WebAssembly.Module(fs.readFileSync(CORE_WASM_PATH))).length;
 
 function readWasmBytes(filePath) {
   const buf = fs.readFileSync(filePath);
@@ -42,15 +45,18 @@ test('M186 createWxFontShaper default uses the unified audit_core exports and wi
   });
   assert.ok(result.shaper instanceof AirFontShaper);
   assert.equal(isFontCoreAdapter(result.shaper.adapter), true, 'wx shaper exposes the canonical adapter');
-  assert.equal(result.shaper.adapter.mode, 'unified-core');
-  assert.equal(result.shaper.adapter.exports, result.wasmExports, 'adapter wraps the validated wasm exports');
-  assert.equal(result.shaper.exports, result.wasmExports);
+  assert.equal(result.shaper.adapter.mode, 'standalone', 'adapter consumes the projected fs_* namespace; core ABI v2 is enforced by the loader');
+  assert.equal(result.shaper.adapter.exports, result.fontNamespaceExports, 'adapter wraps the projected font namespace exports');
+  assert.equal(result.shaper.exports, result.fontNamespaceExports);
+  assert.equal(result.wasmExports.air_core_abi_version(), 2);
+  assert.equal(result.wasmExports.air_core_capabilities(), 0xffe);
   assert.equal(result.profile, 'audit-core');
-  assert.equal(result.exportCount, 112);
+  assert.equal(result.exportCount, CORE_WASM_EXPORT_COUNT);
 
   // Parity against a direct canonical adapter + AirFontShaper on a fresh instance.
   const directExports = new WebAssembly.Instance(new WebAssembly.Module(readWasmBytes(CORE_WASM_PATH))).exports;
-  const directAdapter = createFontCoreAdapter({ fontExports: directExports });
+  const directFontExports = selectCoreNamespaceExports(directExports, AUDIT_CORE_FONT_EXPORTS, 'test-font-namespace');
+  const directAdapter = createFontCoreAdapter({ fontExports: directFontExports });
   const directShaper = new AirFontShaper(directAdapter);
   directShaper.openFace(ttf, { family: 'TestSans', fontSizePx: 20 });
 

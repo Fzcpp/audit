@@ -17,8 +17,8 @@
  *     passed to `createAir1RuntimeAssembly`; screen canvas / WebGL2 / touch /
  *     resize / font loading / image decoding / package reads all stay behind
  *     that contract.
- *   - Fonts: M186/M223 loads the single unified persistent core (`audit_core.wasm`
- *     + `.wasm.br` twin, `audit-core` 112-export profile) once through
+ *   - Fonts: M186/M223/M232 loads the single unified persistent core (`audit_core.wasm`
+ *     + `.wasm.br` twin, `audit-core` ABI v2 profile, 155 required exports) once through
  *     `loadWxCoreWasm`; the same exports feed the font namespace (shared
  *     `coreExports` -> `createWxFontShaper`, canonical font-core adapter) and
  *     the layout namespace (assembly `layoutExports`). The retired standalone
@@ -40,7 +40,10 @@
  *     tears down the input bridge, layout feedback, assembly, host and owned
  *     shaper idempotently.
  *   - Input: the shared air-input bridge is connected to `platform.onInput`
- *     and hit-tests the live document through `runtime.getLayoutBox(node)`.
+ *     and hit-tests the live document through `runtime.getLayoutBox(node)`;
+ *     the validated unified core handle is forwarded as `bridgeOptions.core`
+ *     so hit tests run in-core (`air_hit_*`, CAP_HIT_TEST) and taps/clicks
+ *     dispatch. Missing/invalid core capability fails closed.
  *   - Scripts: the assembly never executes `<script>` text. Game scripts run
  *     only through the caller-supplied synchronous native callback
  *     `options.runGameScripts({ window, document, platform })`; the boot never
@@ -51,7 +54,14 @@
 
 import { createWxAirHost } from './wx-air-host.mjs';
 import { WX_AIR_FONT_CORE_PROFILE, createWxFontShaper } from './wx-air-font.mjs';
-import { WASM_EXPORT_PROFILES, loadWxCoreWasm, validateWasmExports } from './wx-wasm-loader.mjs';
+import {
+  AUDIT_CORE_LAYOUT_EXPORTS,
+  WASM_EXPORT_PROFILES,
+  loadWxCoreWasm,
+  selectCoreNamespaceExports,
+  validateWasmExports,
+  verifyCoreWasmAbi,
+} from './wx-wasm-loader.mjs';
 import { WX_ENTRY_AUDIT_CORE_WASM_PATHS } from './wx-entry.mjs';
 import { buildDocumentFromHtml } from '../../air-vnode/html-builder.mjs';
 import { createAir1RuntimeAssembly } from '../../air-assembly/assembly.mjs';
@@ -60,9 +70,10 @@ import { createLayoutFeedback } from '../../air-web-boot/layout.mjs';
 
 export const WX_AIR_BOOT_SCHEMA_VERSION = 'audit-wx-air-boot/1';
 export const WX_AIR_BOOT_EVIDENCE_LAYER = 'L1-static-host-shim';
-// M186/M223: the only wasm source is the single unified persistent core
-// (`audit-wasm/audit_core.wasm` + `.wasm.br` twin, 112-export `audit-core`
-// profile). Standalone layout/font shaper loading was retired.
+// M186/M223/M232: the only wasm source is the single unified persistent core
+// (`audit-wasm/audit_core.wasm` + `.wasm.br` twin, ABI v2 `audit-core` profile:
+// 155 required exports, optional additive render exports allowed). Standalone
+// layout/font shaper loading was retired.
 export const WX_AIR_CORE_WASM_PACKAGE_PATH = WX_ENTRY_AUDIT_CORE_WASM_PATHS.core;
 const CORE_LOADER_PASSTHROUGH_KEYS = Object.freeze([
   'byteHost', 'mode', 'imports', 'readBytes', 'fetch', 'allowByteFallback', 'expectedExports', 'hostKind',
@@ -513,12 +524,14 @@ export async function createWxAirBoot(options = {}) {
     //    No <style>/cssTexts collection happens on the wx path.
     const cssTexts = [];
 
-    // 4. Wasm source (M186/M223): the single unified persistent core.
+    // 4. Wasm source (M186/M223/M232): the single unified persistent core.
     //    One audit_core.wasm (.wasm.br twin fallback) instantiation via the
-    //    strict 112-export `audit-core` profile feeds BOTH the font namespace
-    //    (shared exports -> createWxFontShaper({ coreExports })) and the layout
-    //    namespace (assembly layoutExports = coreExports).
+    //    strict ABI v2 `audit-core` profile (155 required exports) feeds the font namespace
+    //    (createWxFontShaper({ coreExports })), the layout namespace (assembly
+    //    layoutExports = layout namespace projection) and the input bridge
+    //    (core handle -> air_hit_* in-core hit tests).
     let coreExports = null;
+    let coreCapabilities = null;
     let coreWasmMeta = null;
     {
       let injectedCore = options.coreExports
@@ -540,8 +553,10 @@ export async function createWxAirBoot(options = {}) {
         }
       }
       if (injectedCore) {
+        let injectedAbi;
         try {
           coreExports = validateWasmExports(injectedCore, { profile: 'audit-core' });
+          injectedAbi = verifyCoreWasmAbi(coreExports, 'injected-core');
         } catch (err) {
           throw new WxAirBootError(
             `createWxAirBoot: injected unified core exports failed audit-core validation: ${errorMessage(err)}`,
@@ -549,6 +564,7 @@ export async function createWxAirBoot(options = {}) {
             err,
           );
         }
+        coreCapabilities = injectedAbi.capabilities;
         coreWasmMeta = {
           profile: 'audit-core',
           injected: true,
@@ -560,6 +576,8 @@ export async function createWxAirBoot(options = {}) {
           usedBrFallback: false,
           exportCount: Object.keys(coreExports).length,
           expectedExportCount: WASM_EXPORT_PROFILES['audit-core'].expectedExportCount,
+          abiVersion: injectedAbi.abiVersion,
+          capabilities: injectedAbi.capabilities,
         };
       } else {
         const pkgPath = typeof options.coreWasmPackagePath === 'string' && options.coreWasmPackagePath.length > 0
@@ -586,6 +604,7 @@ export async function createWxAirBoot(options = {}) {
           );
         }
         coreExports = coreResult.exports;
+        coreCapabilities = typeof coreResult.capabilities === 'number' ? coreResult.capabilities : null;
         coreWasmMeta = {
           profile: 'audit-core',
           injected: false,
@@ -599,6 +618,10 @@ export async function createWxAirBoot(options = {}) {
           attemptedPaths: Array.isArray(coreResult.attemptedPaths) ? coreResult.attemptedPaths.slice() : [pkgPath],
           exportCount: Object.keys(coreExports).length,
           expectedExportCount: WASM_EXPORT_PROFILES['audit-core'].expectedExportCount,
+          abiVersion: typeof coreResult.coreAbiVersion === 'number'
+            ? coreResult.coreAbiVersion
+            : (typeof coreResult.abiVersion === 'number' ? coreResult.abiVersion : null),
+          capabilities: coreCapabilities,
         };
       }
     }
@@ -643,10 +666,20 @@ export async function createWxAirBoot(options = {}) {
       ? explicitMetricsProvider
       : (fontAssetOptionActive ? null : fontResult.fontMetricsProvider);
 
-    // 4b. Layout kernel exports (ABI v2) come from the same unified core
-    // instantiation: the core's air_layout_* namespace is the only layout
-    // source on the wx path.
-    const resolvedLayoutExports = coreExports;
+    // 4b. Layout kernel exports (layout ABI v2) come from the same unified core
+    // instantiation. M232: hand the layout namespace projection (40
+    // air_layout_* functions + shared memory) to the assembly; the core-level
+    // ABI v2 / caps 0xffe contract is enforced once by verifyCoreWasmAbi.
+    let resolvedLayoutExports;
+    try {
+      resolvedLayoutExports = selectCoreNamespaceExports(coreExports, AUDIT_CORE_LAYOUT_EXPORTS, 'wx-layout-namespace');
+    } catch (err) {
+      throw new WxAirBootError(
+        `createWxAirBoot: unified core layout namespace projection failed: ${errorMessage(err)}`,
+        WX_AIR_BOOT_ERROR_CODES.CORE_WASM_FAILED,
+        err,
+      );
+    }
 
     // 5. Runtime assembly on the single tree.
     const assemblyOptions = {
@@ -734,6 +767,17 @@ export async function createWxAirBoot(options = {}) {
     };
     for (const key of INPUT_BRIDGE_OPTION_KEYS) {
       if (options[key] !== undefined) bridgeOptions[key] = options[key];
+    }
+    // M232: forward the validated unified core handle so hit tests run in-core
+    // through the air_hit_* namespace (CAP_HIT_TEST). The handle carries the
+    // full core exports + shared memory + verified capabilities mask; the
+    // bridge adapter fails closed if the core lacks CAP_HIT_TEST.
+    if (coreExports && coreCapabilities !== null) {
+      bridgeOptions.core = {
+        exports: coreExports,
+        memory: coreExports.memory,
+        capabilities: coreCapabilities,
+      };
     }
     try {
       inputBridge = createAirInputBridge(bridgeOptions);

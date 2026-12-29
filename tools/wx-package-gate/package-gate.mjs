@@ -37,10 +37,10 @@ export const DEFAULT_TOP_FILES_LIMIT = 20;
 // pin both sides to these literals.
 export const AUDIT_WASM_SUBPACKAGE_ROOT = 'audit-wasm';
 
-// M186/M196/M223: canonical single unified persistent core package paths.
-// wx-build stages/loads ONLY `audit-wasm/audit_core.wasm` + its brotli twin
-// `audit-wasm/audit_core.wasm.br` (logical names `core` / `core-br`; mirrors
-// wx-entry WX_ENTRY_AUDIT_CORE_WASM_PATHS / engine-entry
+// M186/M196/M223/M232: canonical single unified persistent core package paths.
+// wx-build stages/loads ONLY the ABI v2 core `audit-wasm/audit_core.wasm` + its
+// brotli twin `audit-wasm/audit_core.wasm.br` (logical names `core` /
+// `core-br`; mirrors wx-entry WX_ENTRY_AUDIT_CORE_WASM_PATHS / engine-entry
 // BOOT_PREWARM_WASM_PATHS).
 export const AUDIT_CORE_WASM_PACKAGE_PATHS = Object.freeze({
   core: 'audit-wasm/audit_core.wasm',
@@ -73,8 +73,11 @@ export function isStandaloneKernelWasmPath(relPath) {
 
 export const LEGACY_TYPORA_WASM_BASENAME = 'layout_kernel.wasm';
 
-// M92/M196/M223: pinned final-form export surface for the single unified core.
-// Mirrors src/platform/wx/wx-wasm-loader.mjs (AUDIT_CORE_*_EXPORTS) but stays a
+// M92/M196/M223/M232: pinned final-form export surface for the single unified
+// core (ABI v2, 155 required / 159 allowed: 152 namespace functions + 2 optional
+// additive render exports + 2 core
+// ABI exports + memory; __data_end/__heap_base optional). Mirrors
+// src/platform/wx/wx-wasm-loader.mjs (AUDIT_CORE_*_EXPORTS) but stays a
 // self-contained literal: tools/ must not import src/ (the wx-build manifest
 // and this gate share the package paths above by literal pinning, and tests
 // pin the export lists to the loader profiles so drift fails loudly).
@@ -83,10 +86,36 @@ export const LEGACY_TYPORA_WASM_BASENAME = 'layout_kernel.wasm';
 // `memory` (memory) and the __data_end/__heap_base internal globals (global,
 // allowed but not required).
 const AUDIT_CORE_NAMESPACE_EXPORT_NAMES = Object.freeze([
+  'air_anim_abi_version',
+  'air_anim_input_ensure',
+  'air_anim_last_status',
+  'air_anim_sample',
+  'air_anim_session_free',
+  'air_anim_session_new',
+  'air_anim_set_keyframes',
+  'air_anim_set_side_tables',
+  'air_anim_side_tables_ptr',
+  'air_anim_side_tables_word_count',
+  'air_anim_styles_count',
+  'air_anim_styles_ptr',
+  'air_hit_abi_version',
+  'air_hit_hit_count',
+  'air_hit_hits_ptr',
+  'air_hit_input_ensure',
+  'air_hit_last_status',
+  'air_hit_path_count',
+  'air_hit_path_ptr',
+  'air_hit_session_free',
+  'air_hit_session_new',
+  'air_hit_set_scene',
+  'air_hit_test',
   'air_layout_abi_version',
   'air_layout_apply_delta',
   'air_layout_clip_count',
   'air_layout_clip_ptr',
+  'air_layout_glyphs_count',
+  'air_layout_glyphs_ptr',
+  'air_layout_glyphs_stride',
   'air_layout_input_capacity',
   'air_layout_input_ensure_capacity',
   'air_layout_input_ptr',
@@ -106,37 +135,31 @@ const AUDIT_CORE_NAMESPACE_EXPORT_NAMES = Object.freeze([
   'air_layout_set_clip_shapes',
   'air_layout_set_pseudo_specs',
   'air_layout_set_side_tables',
+  'air_layout_set_text_options',
   'air_layout_set_tree',
   'air_layout_set_tree_flat_styles',
   'air_layout_stage_text_run',
   'air_layout_sticky_count',
   'air_layout_sticky_ptr',
+  'air_layout_text_out_len',
+  'air_layout_text_out_ptr',
   'air_layout_touched_count',
   'air_layout_touched_ptr',
   'air_layout_touched_range_count',
   'air_layout_touched_range_stride',
   'air_layout_touched_ranges_ptr',
   'air_layout_touched_stride',
-  'air_style_abi_version',
-  'air_style_errors_ptr',
-  'air_style_input_ensure',
-  'air_style_input_ptr',
-  'air_style_node_count',
-  'air_style_recomputed_count',
-  'air_style_register_rules',
-  'air_style_resolve',
-  'air_style_session_free',
-  'air_style_session_new',
-  'air_style_set_tree',
-  'air_style_side_bytes_len',
-  'air_style_side_bytes_ptr',
-  'air_style_side_row_count',
-  'air_style_styles_ptr',
   'air_render_abi_version',
   'air_render_batch_count',
   'air_render_batch_stride_u32',
   'air_render_batches_ptr',
   'air_render_build',
+  'air_render_clip_table_height',
+  'air_render_clip_table_len',
+  'air_render_clip_table_ptr',
+  'air_render_clip_table_width',
+  'air_render_draw_item_count',
+  'air_render_draw_items_ptr',
   'air_render_glyph_stride_u32',
   'air_render_grad_table_len',
   'air_render_grad_table_present',
@@ -166,6 +189,7 @@ const AUDIT_CORE_NAMESPACE_EXPORT_NAMES = Object.freeze([
   'air_render_session_free',
   'air_render_session_new',
   'air_render_set_gradients',
+  'air_render_set_side_tables',
   'air_render_set_styles',
   'air_render_set_text',
   'air_render_set_transforms',
@@ -175,6 +199,30 @@ const AUDIT_CORE_NAMESPACE_EXPORT_NAMES = Object.freeze([
   'air_render_transform_stride_u32',
   'air_render_unsupported_feature',
   'air_render_unsupported_node',
+  'air_style_abi_version',
+  'air_style_errors_ptr',
+  'air_style_input_ensure',
+  'air_style_input_ptr',
+  'air_style_node_count',
+  'air_style_recomputed_count',
+  'air_style_register_rules',
+  'air_style_resolve',
+  'air_style_session_free',
+  'air_style_session_new',
+  'air_style_set_tree',
+  'air_style_side_bytes_len',
+  'air_style_side_bytes_ptr',
+  'air_style_side_row_count',
+  'air_style_styles_ptr',
+  'air_svg_abi_version',
+  'air_svg_input_ensure',
+  'air_svg_last_status',
+  'air_svg_output_len',
+  'air_svg_output_ptr',
+  'air_svg_serialize',
+  'air_svg_session_free',
+  'air_svg_session_new',
+  'air_svg_set_input',
   'fs_advance_of',
   'fs_ascender_px',
   'fs_check_shaping',
@@ -192,7 +240,19 @@ const AUDIT_CORE_NAMESPACE_EXPORT_NAMES = Object.freeze([
   'fs_units_per_em',
 ]);
 
-function pinnedExports(allNames, requiredNames) {
+// M232: unified core ABI v2 contract pinned at gate level (mirrors
+// wx-wasm-loader WX_WASM_CORE_ABI_VERSION / WX_WASM_CORE_CAPABILITY_MASK /
+// WX_WASM_CORE_REQUIRED_CAPABILITY_MASK; self-contained literal).
+export const AUDIT_CORE_FINAL_FORM_ABI_VERSION = 2;
+export const AUDIT_CORE_FINAL_FORM_CAPABILITY_MASK = 0xffe;
+export const AUDIT_CORE_FINAL_FORM_REQUIRED_CAPABILITIES = 0x11e;
+
+const AUDIT_CORE_OPTIONAL_EXPORT_NAMES = Object.freeze([
+  'air_render_text_shadow_count',
+  'air_render_text_shadow_ptr',
+]);
+
+function pinnedExports(allNames, requiredNames, abiPin = null) {
   const required = new Set(requiredNames);
   return Object.freeze({
     requiredExports: Object.freeze(requiredNames.map((name) => Object.freeze({
@@ -202,14 +262,20 @@ function pinnedExports(allNames, requiredNames) {
     allowedExports: Object.freeze([...allNames]),
     requiredNames: Object.freeze([...requiredNames]),
     allNames: Object.freeze([...allNames]),
+    ...(abiPin || {}),
     _requiredSet: required,
   });
 }
 
 export const AUDIT_WASM_FINAL_FORM = Object.freeze({
   core: pinnedExports(
-    [...AUDIT_CORE_NAMESPACE_EXPORT_NAMES, 'air_core_abi_version', 'air_core_capabilities', 'memory', '__data_end', '__heap_base'],
+    [...AUDIT_CORE_NAMESPACE_EXPORT_NAMES, ...AUDIT_CORE_OPTIONAL_EXPORT_NAMES, 'air_core_abi_version', 'air_core_capabilities', 'memory', '__data_end', '__heap_base'],
     [...AUDIT_CORE_NAMESPACE_EXPORT_NAMES, 'air_core_abi_version', 'air_core_capabilities', 'memory'],
+    {
+      abiVersion: AUDIT_CORE_FINAL_FORM_ABI_VERSION,
+      capabilities: AUDIT_CORE_FINAL_FORM_CAPABILITY_MASK,
+      requiredCapabilitiesMask: AUDIT_CORE_FINAL_FORM_REQUIRED_CAPABILITIES,
+    },
   ),
 });
 
@@ -306,6 +372,9 @@ export function resolveWasmFinalFormExpectation(logicalName, overrides) {
     allowedExports: Object.freeze(allowed),
     requiredNames: Object.freeze(required.map((r) => r.name)),
     allNames: pinned.allNames,
+    ...(pinned.abiVersion !== undefined ? { abiVersion: pinned.abiVersion } : {}),
+    ...(pinned.capabilities !== undefined ? { capabilities: pinned.capabilities } : {}),
+    ...(pinned.requiredCapabilitiesMask !== undefined ? { requiredCapabilitiesMask: pinned.requiredCapabilitiesMask } : {}),
     _requiredSet: new Set(required.map((r) => r.name)),
   });
 }
@@ -443,6 +512,68 @@ export function validateWasmModuleFinalForm(bytes, expected = {}) {
     const unexpected = exportsList.map((e) => e.name).filter((n) => !allowed.has(n));
     if (unexpected.length > 0) {
       return fail('AUDIT_WASM_FINAL_FORM_UNEXPECTED_EXPORTS', `audit wasm declares ${unexpected.length} unexpected export(s) outside the pinned surface: ${unexpected.join(', ')}`, { unexpectedExports: unexpected });
+    }
+  }
+  // M232: pinned ABI/capability probe for the unified core final form. When
+  // the expectation pins the core ABI version and capability contract, the
+  // module is instantiated (import-free was already enforced above) and the
+  // probes must match exactly: wrong ABI version, unknown/reserved capability
+  // bits or a missing required capability bit fail closed.
+  if (expectation.abiVersion !== undefined || expectation.capabilities !== undefined || expectation.requiredCapabilitiesMask !== undefined) {
+    let instance;
+    try {
+      instance = new WebAssembly.Instance(mod);
+    } catch (err) {
+      return fail('AUDIT_WASM_FINAL_FORM_ABI_PROBE_FAILED', `audit wasm ABI probe instantiation failed: ${err && err.message ? err.message : String(err)}`);
+    }
+    const ex = instance.exports;
+    if (expectation.abiVersion !== undefined) {
+      if (typeof ex.air_core_abi_version !== 'function') {
+        return fail('AUDIT_WASM_FINAL_FORM_ABI_PROBE_FAILED', 'audit wasm ABI probe export air_core_abi_version is missing or not callable');
+      }
+      let abiVersion;
+      try {
+        abiVersion = ex.air_core_abi_version();
+      } catch (err) {
+        return fail('AUDIT_WASM_FINAL_FORM_ABI_PROBE_FAILED', `air_core_abi_version() threw: ${err && err.message ? err.message : String(err)}`);
+      }
+      if (abiVersion !== expectation.abiVersion) {
+        return fail(
+          'AUDIT_WASM_FINAL_FORM_ABI_VERSION_MISMATCH',
+          `air_core_abi_version() returned ${String(abiVersion)} (expected ${expectation.abiVersion}; ABI v2 unified core required)`,
+          { abiVersion, expectedAbiVersion: expectation.abiVersion },
+        );
+      }
+    }
+    if (expectation.capabilities !== undefined || expectation.requiredCapabilitiesMask !== undefined) {
+      if (typeof ex.air_core_capabilities !== 'function') {
+        return fail('AUDIT_WASM_FINAL_FORM_ABI_PROBE_FAILED', 'audit wasm ABI probe export air_core_capabilities is missing or not callable');
+      }
+      let rawCaps;
+      try {
+        rawCaps = ex.air_core_capabilities();
+      } catch (err) {
+        return fail('AUDIT_WASM_FINAL_FORM_ABI_PROBE_FAILED', `air_core_capabilities() threw: ${err && err.message ? err.message : String(err)}`);
+      }
+      if (typeof rawCaps !== 'number' || !Number.isInteger(rawCaps) || rawCaps < 0 || rawCaps > 0xffffffff) {
+        return fail('AUDIT_WASM_FINAL_FORM_CAPABILITY_INVALID', `air_core_capabilities() returned an invalid mask ${String(rawCaps)}`);
+      }
+      const mask = rawCaps >>> 0;
+      if ((mask & 1) !== 0) {
+        return fail('AUDIT_WASM_FINAL_FORM_CAPABILITY_INVALID', `air_core_capabilities() sets reserved bit 0 (mask ${mask})`, { capabilities: mask });
+      }
+      const knownMask = expectation.capabilities !== undefined ? expectation.capabilities : 0xffffffff;
+      if ((mask & ~knownMask) !== 0) {
+        return fail('AUDIT_WASM_FINAL_FORM_CAPABILITY_INVALID', `air_core_capabilities() carries unknown bits (mask ${mask}; known mask 0x${knownMask.toString(16)})`, { capabilities: mask, knownMask });
+      }
+      const requiredMask = expectation.requiredCapabilitiesMask !== undefined ? expectation.requiredCapabilitiesMask : 0;
+      if ((mask & requiredMask) !== requiredMask) {
+        return fail(
+          'AUDIT_WASM_FINAL_FORM_CAPABILITY_MISSING',
+          `air_core_capabilities() mask ${mask} lacks required capability bits 0x${requiredMask.toString(16)}`,
+          { capabilities: mask, requiredCapabilitiesMask: requiredMask },
+        );
+      }
     }
   }
   return {
