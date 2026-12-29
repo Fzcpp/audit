@@ -14,8 +14,9 @@ use audit_render_plan_kernel::{
     INSTANCE_FLAG_OUTER_SHADOW, INSTANCE_STRIDE_FLOATS, ITEM_MATRIX_STRIDE_FLOATS,
     ITEM_OFF_AUX_HANDLE, ITEM_OFF_BORDER_COLOR, ITEM_OFF_BORDER_WIDTH, ITEM_OFF_COLOR,
     ITEM_OFF_EXTRA, ITEM_OFF_FLAGS, ITEM_OFF_KIND, ITEM_OFF_NODE_ID, ITEM_OFF_RECT,
-    ITEM_OFF_ROLE, ITEM_OFF_UV_RECT, ITEM_OFF_UV_RECT_PRESENT, ITEM_STRIDE_FLOATS,
-    NODE_STRIDE_U32, ROLE_CODE_BACKGROUND, ROLE_CODE_BORDER, ROLE_CODE_GRADIENT,
+    ITEM_OFF_ROLE, ITEM_OFF_TEXT_STROKE_COLOR, ITEM_OFF_TEXT_STROKE_PRESENT,
+    ITEM_OFF_TEXT_STROKE_WIDTH, ITEM_OFF_UV_RECT, ITEM_OFF_UV_RECT_PRESENT, ITEM_STRIDE_FLOATS,
+    NODE_STRIDE_U32, ROLE_CODE_BACKGROUND, ROLE_CODE_BACKDROP_BLUR, ROLE_CODE_BORDER, ROLE_CODE_GRADIENT,
     ROLE_CODE_SHADOW, STATUS_INVALID_ARGUMENT, STATUS_INVALID_HANDLE, STATUS_OK,
     STATUS_PROTOCOL_ERROR, STATUS_UNSUPPORTED_FEATURE, STYLE_STRIDE_U32, TRANSFORM_STRIDE_U32,
 };
@@ -2217,15 +2218,28 @@ fn shadow_rows_negative_matrix_fail_closed() {
     assert_eq!(protocol_error(handle), "shadow-ref-out-of-range");
     wasm_abi::air_render_session_free(handle);
 
-    // Text-only and combined rows -> feature 2 (text-shadow metadata out of slice).
-    for (target, box_layers, text_layers, layers) in [
-        (
-            2u32,
-            0u32,
-            0u32,
+    // Text-only and combined rows resolve: target 2 paints no box items,
+    // target 3 paints its box half normally.
+    {
+        let handle = new_session();
+        set_basic(handle, &nodes, &[], &with_shadow_ref(style_row(), 1));
+        let mut tables = empty_tables();
+        tables.shadows.push(shadow_row(
+            2,
+            0,
+            0,
             vec![shadow_layer(0.0, 0.0, 2.0, 0.0, [0.0, 0.0, 0.0, 1.0], false)],
-        ),
-        (
+        ));
+        assert_eq!(set_side_tables(handle, &stream(&doc(tables))), STATUS_OK);
+        assert_eq!(wasm_abi::air_render_build(handle), STATUS_OK, "target 2");
+        assert_eq!(wasm_abi::air_render_item_count(handle), 0, "target 2 box half empty");
+        wasm_abi::air_render_session_free(handle);
+    }
+    {
+        let handle = new_session();
+        set_basic(handle, &nodes, &[], &with_shadow_ref(style_row(), 1));
+        let mut tables = empty_tables();
+        tables.shadows.push(shadow_row(
             3,
             1,
             1,
@@ -2233,21 +2247,27 @@ fn shadow_rows_negative_matrix_fail_closed() {
                 shadow_layer(1.0, 1.0, 1.0, 0.0, [0.0, 0.0, 0.0, 1.0], false),
                 shadow_layer(0.0, 0.0, 1.0, 0.0, [0.0, 0.0, 0.0, 1.0], false),
             ],
-        ),
-    ] {
-        let handle = new_session();
-        set_basic(handle, &nodes, &[], &with_shadow_ref(style_row(), 1));
-        let mut tables = empty_tables();
-        tables.shadows.push(shadow_row(target, box_layers, text_layers, layers));
+        ));
         assert_eq!(set_side_tables(handle, &stream(&doc(tables))), STATUS_OK);
-        assert_eq!(
-            wasm_abi::air_render_build(handle),
-            STATUS_UNSUPPORTED_FEATURE,
-            "target {target}"
-        );
-        assert_eq!(wasm_abi::air_render_unsupported_feature(handle), 2);
-        assert_eq!(wasm_abi::air_render_unsupported_node(handle), 83);
+        assert_eq!(wasm_abi::air_render_build(handle), STATUS_OK, "target 3");
+        assert_eq!(wasm_abi::air_render_item_count(handle), 1, "target 3 box half");
+        let items = items_f32(handle);
+        assert_eq!(item_row(&items, 0)[ITEM_OFF_ROLE], ROLE_CODE_SHADOW as f32);
         wasm_abi::air_render_session_free(handle);
+    }
+    // Inconsistent combined counts (unreachable through the validating UST1
+    // encoder) stay a protocol error at the resolver boundary.
+    {
+        let inconsistent = shadow_row(
+            3,
+            2,
+            0,
+            vec![shadow_layer(1.0, 1.0, 1.0, 0.0, [0.0, 0.0, 0.0, 1.0], false)],
+        );
+        assert_eq!(
+            kernel::side_tables::resolve_ust1_shadow(&inconsistent),
+            Err(kernel::side_tables::RowResolveError::Protocol("shadow-row-invalid"))
+        );
     }
 
     // No side tables staged -> pre-slice feature 2.
@@ -2407,90 +2427,146 @@ fn background_layers_negative_matrix_fail_closed() {
     assert_eq!(protocol_error(handle), "background-layers-ref-out-of-range");
     wasm_abi::air_render_session_free(handle);
 
-    // Unsupported layer kinds / gradient kinds -> feature 7.
+    // Unsupported layer kinds / gradient kinds -> explicit feature codes;
+    // em/linear stop units and non-default radial geometry keep feature 7.
     let linear_stops = || {
         vec![
             stop(2, 0.0, [1.0, 0.0, 0.0, 1.0]),
             stop(2, 100.0, [0.0, 0.0, 1.0, 1.0]),
         ]
     };
-    let cases: Vec<Box<dyn Fn(&mut SideTables)>> = vec![
-        // image (url) layer
-        Box::new(|t| {
-            t.images.push(ImagesRow {
-                resource_id: 0,
-                intrinsic_width: 10.0,
-                intrinsic_height: 10.0,
-                object_fit: 0,
-                object_position_x: unset_axis(),
-                object_position_y: unset_axis(),
-            });
-            t.background_layers.push(BackgroundLayersRow {
-                layers: vec![bg_layer(3, 0, 1)],
-            });
-        }),
-        // color layer kind
-        Box::new(|t| {
-            t.background_layers.push(BackgroundLayersRow {
-                layers: vec![bg_layer(1, 0, 0)],
-            });
-        }),
-        // conic gradient layer
-        Box::new(|t| {
-            let mut row = linear_gradient_row(90.0, false, linear_stops());
-            row.kind = 3;
-            t.gradients.push(row);
-            t.background_layers.push(BackgroundLayersRow {
-                layers: vec![bg_layer(2, 1, 0)],
-            });
-        }),
-        // repeating linear gradient layer
-        Box::new(|t| {
-            t.gradients
-                .push(linear_gradient_row(90.0, true, linear_stops()));
-            t.background_layers.push(BackgroundLayersRow {
-                layers: vec![bg_layer(2, 1, 0)],
-            });
-        }),
-        // repeating radial gradient layer
-        Box::new(|t| {
-            t.gradients
-                .push(radial_default_row(true, linear_stops()));
-            t.background_layers.push(BackgroundLayersRow {
-                layers: vec![bg_layer(2, 1, 0)],
-            });
-        }),
-        // em length stop (needs font metrics the layer slice does not carry)
-        Box::new(|t| {
-            t.gradients.push(linear_gradient_row(
-                180.0,
-                false,
-                vec![
-                    stop(3, 2.0, [1.0, 0.0, 0.0, 1.0]),
-                    stop(2, 100.0, [0.0, 0.0, 1.0, 1.0]),
-                ],
-            ));
-            t.background_layers.push(BackgroundLayersRow {
-                layers: vec![bg_layer(2, 1, 0)],
-            });
-        }),
-        // linear calc length stop (unit 8, decomposed calc the layer grammar
-        // does not resolve)
-        Box::new(|t| {
-            t.gradients.push(linear_gradient_row(
-                180.0,
-                false,
-                vec![
-                    stop(8, 50.0, [1.0, 0.0, 0.0, 1.0]),
-                    stop(2, 100.0, [0.0, 0.0, 1.0, 1.0]),
-                ],
-            ));
-            t.background_layers.push(BackgroundLayersRow {
-                layers: vec![bg_layer(2, 1, 0)],
-            });
-        }),
+    let cases: Vec<(Box<dyn Fn(&mut SideTables)>, u32)> = vec![
+        // image (url) layer -> 20
+        (
+            Box::new(|t| {
+                t.images.push(ImagesRow {
+                    resource_id: 0,
+                    intrinsic_width: 10.0,
+                    intrinsic_height: 10.0,
+                    object_fit: 0,
+                    object_position_x: unset_axis(),
+                    object_position_y: unset_axis(),
+                });
+                t.background_layers.push(BackgroundLayersRow {
+                    layers: vec![bg_layer(3, 0, 1)],
+                });
+            }),
+            20,
+        ),
+        // color layer kind -> 21
+        (
+            Box::new(|t| {
+                t.background_layers.push(BackgroundLayersRow {
+                    layers: vec![bg_layer(1, 0, 0)],
+                });
+            }),
+            21,
+        ),
+        // text layer kind -> 21
+        (
+            Box::new(|t| {
+                t.background_layers.push(BackgroundLayersRow {
+                    layers: vec![bg_layer(4, 0, 0)],
+                });
+            }),
+            21,
+        ),
+        // conic gradient layer -> 19
+        (
+            Box::new(|t| {
+                let mut row = linear_gradient_row(90.0, false, linear_stops());
+                row.kind = 3;
+                t.gradients.push(row);
+                t.background_layers.push(BackgroundLayersRow {
+                    layers: vec![bg_layer(2, 1, 0)],
+                });
+            }),
+            19,
+        ),
+        // em length stop (needs font metrics the layer slice does not carry) -> 7
+        (
+            Box::new(|t| {
+                t.gradients.push(linear_gradient_row(
+                    180.0,
+                    false,
+                    vec![
+                        stop(3, 2.0, [1.0, 0.0, 0.0, 1.0]),
+                        stop(2, 100.0, [0.0, 0.0, 1.0, 1.0]),
+                    ],
+                ));
+                t.background_layers.push(BackgroundLayersRow {
+                    layers: vec![bg_layer(2, 1, 0)],
+                });
+            }),
+            7,
+        ),
+        // linear calc length stop (unit 8) -> 7
+        (
+            Box::new(|t| {
+                t.gradients.push(linear_gradient_row(
+                    180.0,
+                    false,
+                    vec![
+                        stop(8, 50.0, [1.0, 0.0, 0.0, 1.0]),
+                        stop(2, 100.0, [0.0, 0.0, 1.0, 1.0]),
+                    ],
+                ));
+                t.background_layers.push(BackgroundLayersRow {
+                    layers: vec![bg_layer(2, 1, 0)],
+                });
+            }),
+            7,
+        ),
+        // non-default radial geometry (circle shape) -> 7
+        (
+            Box::new(|t| {
+                let mut row = radial_default_row(false, linear_stops());
+                row.shape = 1;
+                t.gradients.push(row);
+                t.background_layers.push(BackgroundLayersRow {
+                    layers: vec![bg_layer(2, 1, 0)],
+                });
+            }),
+            7,
+        ),
+        // repeating linear layer, axis-aligned unrounded, period < 1 ->
+        // multi-item tiling outside the slice -> 22
+        (
+            Box::new(|t| {
+                t.gradients.push(linear_gradient_row(
+                    90.0,
+                    true,
+                    vec![
+                        stop(2, 25.0, [1.0, 0.0, 0.0, 1.0]),
+                        stop(2, 75.0, [0.0, 0.0, 1.0, 1.0]),
+                    ],
+                ));
+                t.background_layers.push(BackgroundLayersRow {
+                    layers: vec![bg_layer(2, 1, 0)],
+                });
+            }),
+            22,
+        ),
+        // repeating linear layer, period >= 1 with stops outside [0, 1] ->
+        // cycle-window clipping outside the slice -> 23
+        (
+            Box::new(|t| {
+                t.gradients.push(linear_gradient_row(
+                    90.0,
+                    true,
+                    vec![
+                        stop(2, -50.0, [1.0, 0.0, 0.0, 1.0]),
+                        stop(2, 150.0, [0.0, 0.0, 1.0, 1.0]),
+                    ],
+                ));
+                t.background_layers.push(BackgroundLayersRow {
+                    layers: vec![bg_layer(2, 1, 0)],
+                });
+            }),
+            23,
+        ),
     ];
-    for (index, mutate) in cases.iter().enumerate() {
+    for (index, (mutate, expected)) in cases.iter().enumerate() {
         let handle = new_session();
         set_basic(handle, &nodes, &[], &with_bg_layers_ref(style_row(), 1));
         let mut tables = empty_tables();
@@ -2501,7 +2577,11 @@ fn background_layers_negative_matrix_fail_closed() {
             STATUS_UNSUPPORTED_FEATURE,
             "case {index}"
         );
-        assert_eq!(wasm_abi::air_render_unsupported_feature(handle), 7, "case {index}");
+        assert_eq!(
+            wasm_abi::air_render_unsupported_feature(handle),
+            *expected,
+            "case {index}"
+        );
         assert_eq!(wasm_abi::air_render_unsupported_node(handle), 86, "case {index}");
         wasm_abi::air_render_session_free(handle);
     }
@@ -2532,13 +2612,13 @@ fn background_layers_px_length_stops_use_layer_gradient_semantics() {
     let layer_row = BackgroundLayersRow {
         layers: vec![bg_layer(2, 1, 0)],
     };
-    let layers = resolve_ust1_background_layers(&layer_row, std::slice::from_ref(&row), &rect)
+    let layers = resolve_ust1_background_layers(&layer_row, std::slice::from_ref(&row), &rect, false)
         .unwrap()
         .unwrap();
     assert_eq!(layers.len(), 1);
-    assert!((layers[0].stops[0].offset - 0.1).abs() < 1e-12);
-    assert!((layers[0].stops[1].offset - 0.5).abs() < 1e-12);
-    assert_eq!(layers[0].stops[0].color, [1.0, 0.0, 0.0, 1.0]);
+    assert!((layers[0].gradient.stops[0].offset - 0.1).abs() < 1e-12);
+    assert!((layers[0].gradient.stops[1].offset - 0.5).abs() < 1e-12);
+    assert_eq!(layers[0].gradient.stops[0].color, [1.0, 0.0, 0.0, 1.0]);
 
     let legacy = resolve_ust1_gradient(&row).unwrap();
     assert_eq!(legacy.stops[0].offset, 0.0);
@@ -2555,21 +2635,21 @@ fn background_layers_px_length_stops_use_layer_gradient_semantics() {
     );
     let rx = 50.0 * 2.0f64.sqrt();
     let radial_layers =
-        resolve_ust1_background_layers(&layer_row, std::slice::from_ref(&radial), &rect)
+        resolve_ust1_background_layers(&layer_row, std::slice::from_ref(&radial), &rect, false)
             .unwrap()
             .unwrap();
-    assert!((radial_layers[0].stops[0].offset - 10.0 * (1.0 / rx)).abs() < 1e-12);
-    assert!((radial_layers[0].stops[1].offset - 70.0 * (1.0 / rx)).abs() < 1e-12);
+    assert!((radial_layers[0].gradient.stops[0].offset - 10.0 * (1.0 / rx)).abs() < 1e-12);
+    assert!((radial_layers[0].gradient.stops[1].offset - 70.0 * (1.0 / rx)).abs() < 1e-12);
 
     // Zero-size rect has no usable scale: px stops fall back to omitted
     // positions ([0, 1]) like JS `hasUsableScale = false`.
     let zero_rect = [0.0, 0.0, 0.0, 0.0];
     let zero_layers =
-        resolve_ust1_background_layers(&layer_row, std::slice::from_ref(&row), &zero_rect)
+        resolve_ust1_background_layers(&layer_row, std::slice::from_ref(&row), &zero_rect, false)
             .unwrap()
             .unwrap();
-    assert_eq!(zero_layers[0].stops[0].offset, 0.0);
-    assert_eq!(zero_layers[0].stops[1].offset, 1.0);
+    assert_eq!(zero_layers[0].gradient.stops[0].offset, 0.0);
+    assert_eq!(zero_layers[0].gradient.stops[1].offset, 1.0);
 
     // Full build: the gradient table carries the scaled offsets (0.1, 0.5).
     let nodes = node(-1, 0, 0, 89, 0, u32::MAX, 0, Some([0.0, 0.0, 100.0, 100.0]));
@@ -2730,39 +2810,717 @@ fn text_node_own_style_rows_ignore_bg_layers_and_validate_shadow_rows() {
         vec![shadow_layer(0.0, 1.0, 2.0, 0.0, [0.0, 0.0, 0.0, 1.0], false)],
     ));
     assert_eq!(set_side_tables(handle, &stream(&doc(tables))), STATUS_OK);
-    assert_eq!(wasm_abi::air_render_build(handle), STATUS_UNSUPPORTED_FEATURE);
-    assert_eq!(wasm_abi::air_render_unsupported_feature(handle), 2);
-    assert_eq!(wasm_abi::air_render_unsupported_node(handle), 88);
+    // Target 2 text-shadow rows resolve for the glyph item; the scaled layer
+    // lands in the abi-v2 text-shadow output table (one row).
+    assert_eq!(wasm_abi::air_render_build(handle), STATUS_OK);
+    assert_eq!(wasm_abi::air_render_item_count(handle), 1);
+    assert_eq!(wasm_abi::air_render_text_shadow_count(handle), 1);
+    let shadow_len = wasm_abi::air_render_text_shadow_count(handle) as usize * 8;
+    let shadow_data: Vec<f32> = read_f32_bits(wasm_abi::air_render_text_shadow_ptr(handle), shadow_len)
+        .into_iter()
+        .map(f32::from_bits)
+        .collect();
+    assert_eq!(
+        shadow_data,
+        vec![0.0, 0.0, 1.0, 2.0, 0.0, 0.0, 0.0, 1.0],
+        "text shadow row [itemIndex, x, y, blur, r, g, b, a]"
+    );
     wasm_abi::air_render_session_free(handle);
 }
 
 #[test]
-fn filters_and_backdrop_filters_stay_fail_closed_with_rows_staged() {
+fn filters_and_backdrop_filters_blur_rows_emit_composite_items() {
     let nodes = node(-1, 0, 0, 89, 0, u32::MAX, 0, Some([0.0, 0.0, 40.0, 40.0]));
+    let blur_step = |value: f32| FilterStep {
+        kind: 1,
+        value,
+        resource_id: 0,
+        shadow_ref: 0,
+        offset_x: 0.0,
+        offset_y: 0.0,
+        blur: 0.0,
+        color: [0.0, 0.0, 0.0, 0.0],
+    };
+    // filters word 112: blur(4) + blur(2) -> one LAYER_QUAD filter item with
+    // extra[0] = sum of blur radii (JS buildElementFilterState blurPxSum).
+    let handle = new_session();
+    set_basic(
+        handle,
+        &nodes,
+        &[],
+        &with_bg(with_side_word(style_row(), 112, 1), [0.2, 0.3, 0.4, 1.0]),
+    );
+    let mut tables = empty_tables();
+    tables.filters.push(FilterRow {
+        steps: vec![blur_step(4.0), blur_step(2.0)],
+    });
+    assert_eq!(set_side_tables(handle, &stream(&doc(tables))), STATUS_OK);
+    assert_eq!(wasm_abi::air_render_build(handle), STATUS_OK);
+    assert_eq!(wasm_abi::air_render_item_count(handle), 2);
+    let items = items_f32(handle);
+    assert_eq!(item_row(&items, 0)[ITEM_OFF_ROLE], ROLE_CODE_BACKGROUND as f32);
+    assert_eq!(item_row(&items, 1)[ITEM_OFF_KIND], 9.0); // LAYER_QUAD
+    assert_eq!(item_row(&items, 1)[ITEM_OFF_ROLE], 7.0); // filter
+    assert_eq!(
+        &item_row(&items, 1)[ITEM_OFF_EXTRA..ITEM_OFF_EXTRA + 4],
+        &[6.0, 0.0, 0.0, 0.0]
+    );
+    assert_eq!(item_row(&items, 1)[ITEM_OFF_AUX_HANDLE], -1.0);
+    // Draw map excludes the filter composite marker.
+    assert_eq!(wasm_abi::air_render_draw_item_count(handle), 1);
+    wasm_abi::air_render_session_free(handle);
+
+    // backdropFilters word 113: blur(2) + blur(3) -> BACKDROP_BLUR item first
+    // with extra[0] = sqrt(2^2 + 3^2) (JS backdropBlurFromFilterChain).
+    let handle = new_session();
+    set_basic(
+        handle,
+        &nodes,
+        &[],
+        &with_bg(with_side_word(style_row(), 113, 1), [0.2, 0.3, 0.4, 1.0]),
+    );
+    let mut tables = empty_tables();
+    tables.backdrop_filters.push(FilterRow {
+        steps: vec![blur_step(2.0), blur_step(3.0)],
+    });
+    assert_eq!(set_side_tables(handle, &stream(&doc(tables))), STATUS_OK);
+    assert_eq!(wasm_abi::air_render_build(handle), STATUS_OK);
+    assert_eq!(wasm_abi::air_render_item_count(handle), 2);
+    let items = items_f32(handle);
+    assert_eq!(item_row(&items, 0)[ITEM_OFF_KIND], 8.0); // BACKDROP_BLUR
+    assert_eq!(item_row(&items, 0)[ITEM_OFF_ROLE], ROLE_CODE_BACKDROP_BLUR as f32);
+    let blur = item_row(&items, 0)[ITEM_OFF_EXTRA];
+    assert!((blur - 13.0f32.sqrt()).abs() < 1e-6, "rss blur {blur}");
+    assert_eq!(item_row(&items, 1)[ITEM_OFF_ROLE], ROLE_CODE_BACKGROUND as f32);
+    assert_eq!(wasm_abi::air_render_draw_item_count(handle), 1);
+    wasm_abi::air_render_session_free(handle);
+
+    // Identity-only chains emit no composite item (JS buildElementFilterState
+    // returns null); blur(0) alone likewise.
+    for (steps, label) in [
+        (vec![FilterStep { kind: 2, value: 1.0, ..blur_step(0.0) }], "brightness(1)"),
+        (vec![blur_step(0.0)], "blur(0)"),
+        (vec![FilterStep { kind: 6, value: 1.0, ..blur_step(0.0) }], "opacity(1)"),
+    ] {
+        let handle = new_session();
+        set_basic(handle, &nodes, &[], &with_side_word(style_row(), 112, 1));
+        let mut tables = empty_tables();
+        tables.filters.push(FilterRow { steps });
+        assert_eq!(set_side_tables(handle, &stream(&doc(tables))), STATUS_OK);
+        assert_eq!(wasm_abi::air_render_build(handle), STATUS_OK, "{label}");
+        assert_eq!(wasm_abi::air_render_item_count(handle), 0, "{label}");
+        wasm_abi::air_render_session_free(handle);
+    }
+
+    // Identity color step + blur still emits the filter item.
+    let handle = new_session();
+    set_basic(handle, &nodes, &[], &with_side_word(style_row(), 112, 1));
+    let mut tables = empty_tables();
+    tables.filters.push(FilterRow {
+        steps: vec![
+            FilterStep { kind: 2, value: 1.0, ..blur_step(0.0) },
+            blur_step(3.0),
+        ],
+    });
+    assert_eq!(set_side_tables(handle, &stream(&doc(tables))), STATUS_OK);
+    assert_eq!(wasm_abi::air_render_build(handle), STATUS_OK);
+    let items = items_f32(handle);
+    assert_eq!(item_row(&items, 0)[ITEM_OFF_KIND], 9.0);
+    assert_eq!(&item_row(&items, 0)[ITEM_OFF_EXTRA..ITEM_OFF_EXTRA + 2], &[3.0, 0.0]);
+    wasm_abi::air_render_session_free(handle);
+}
+
+#[test]
+fn filters_unsupported_functions_fail_closed_with_distinct_codes() {
+    let nodes = node(-1, 0, 0, 90, 0, u32::MAX, 0, Some([0.0, 0.0, 40.0, 40.0]));
+    let base_step = |kind: u32, value: f32| FilterStep {
+        kind,
+        value,
+        resource_id: 0,
+        shadow_ref: 0,
+        offset_x: 2.0,
+        offset_y: 3.0,
+        blur: 4.0,
+        color: [0.0, 0.0, 1.0, 1.0],
+    };
+    let cases: Vec<(u32, f32, u32, &str)> = vec![
+        (10, 0.0, 16, "url"),
+        (11, 0.0, 17, "drop-shadow"),
+        (2, 2.0, 18, "brightness(2)"),
+        (3, 2.0, 18, "contrast(2)"),
+        (4, 0.5, 18, "grayscale(0.5)"),
+        (5, 0.5, 18, "invert(0.5)"),
+        (6, 0.5, 18, "opacity(0.5)"),
+        (7, 2.0, 18, "saturate(2)"),
+        (8, 0.5, 18, "sepia(0.5)"),
+        (9, 45.0, 18, "hue-rotate(45)"),
+    ];
+    for (kind, value, expected, label) in cases {
+        for (word, table_label) in [(112usize, "filters"), (113usize, "backdropFilters")] {
+            let handle = new_session();
+            set_basic(handle, &nodes, &[], &with_side_word(style_row(), word, 1));
+            let mut tables = empty_tables();
+            let mut step = base_step(kind, value);
+            if kind == 10 {
+                step.resource_id = 1;
+            }
+            let row = FilterRow { steps: vec![step] };
+            tables.filters.push(row.clone());
+            tables.backdrop_filters.push(row);
+            let mut document = doc(tables);
+            if kind == 10 {
+                document.strings = vec!["https://example.invalid/f.svg".to_string()];
+            }
+            assert_eq!(
+                set_side_tables(handle, &stream(&document)),
+                STATUS_OK,
+                "{label} {table_label}"
+            );
+            assert_eq!(
+                wasm_abi::air_render_build(handle),
+                STATUS_UNSUPPORTED_FEATURE,
+                "{label} {table_label}"
+            );
+            assert_eq!(
+                wasm_abi::air_render_unsupported_feature(handle),
+                expected,
+                "{label} {table_label}"
+            );
+            assert_eq!(wasm_abi::air_render_unsupported_node(handle), 90);
+            wasm_abi::air_render_session_free(handle);
+        }
+    }
+    // Pre-slice fail-closed without staged rows keeps features 5 / 6.
     for (word, feature) in [(112usize, 5u32), (113, 6)] {
         let handle = new_session();
         set_basic(handle, &nodes, &[], &with_side_word(style_row(), word, 1));
+        assert_eq!(set_side_tables(handle, &stream(&doc(empty_tables()))), STATUS_OK);
+        assert_eq!(wasm_abi::air_render_build(handle), STATUS_UNSUPPORTED_FEATURE);
+        assert_eq!(wasm_abi::air_render_unsupported_feature(handle), feature);
+        wasm_abi::air_render_session_free(handle);
+    }
+    // Out-of-range refs are protocol errors.
+    for (word, code, table_kind) in [
+        (112usize, "filter-ref-out-of-range", 0u32),
+        (113, "backdrop-filter-ref-out-of-range", 1),
+    ] {
+        let handle = new_session();
+        set_basic(handle, &nodes, &[], &with_side_word(style_row(), word, 2));
         let mut tables = empty_tables();
-        let step = FilterStep {
+        let row = FilterRow { steps: vec![base_step(1, 1.0)] };
+        if table_kind == 0 {
+            tables.filters.push(row);
+        } else {
+            tables.backdrop_filters.push(row);
+        }
+        assert_eq!(set_side_tables(handle, &stream(&doc(tables))), STATUS_OK);
+        assert_eq!(wasm_abi::air_render_build(handle), STATUS_PROTOCOL_ERROR);
+        assert_eq!(protocol_error(handle), code);
+        wasm_abi::air_render_session_free(handle);
+    }
+}
+
+#[test]
+fn text_shadow_targets_drive_glyph_text_shadow_table() {
+    // Root element with a combined target 3 row (box layer + two text layers)
+    // and a shared-style text child: glyph item gets the text layers scaled by
+    // the text node opacity; the element paints its box half.
+    let nodes = {
+        let mut n = Vec::new();
+        n.extend_from_slice(&node(-1, 0, 1, 100, 0, u32::MAX, 0, Some([0.0, 0.0, 100.0, 60.0])));
+        n.extend_from_slice(&node(0, 0, 0, 101, 0, 0, 1, Some([5.0, 5.0, 20.0, 20.0])));
+        n
+    };
+    let children = [1u32];
+    let run = {
+        let mut row = [0u32; kernel::RUN_STRIDE_U32];
+        row[0] = f32w(5.0);
+        row[1] = f32w(5.0);
+        row[2] = f32w(20.0);
+        row[3] = f32w(20.0);
+        row[4] = 0;
+        row[5] = 1;
+        row[6] = 4;
+        row[12] = u32::MAX;
+        row
+    };
+    let glyph = {
+        let mut row = [0u32; kernel::GLYPH_STRIDE_U32];
+        row[0] = f32w(5.0);
+        row[1] = f32w(5.0);
+        row[2] = f32w(10.0);
+        row[3] = f32w(20.0);
+        row[4] = f32w(0.0);
+        row[5] = f32w(0.0);
+        row[6] = f32w(1.0);
+        row[7] = f32w(1.0);
+        row
+    };
+    let handle = new_session();
+    set_basic(handle, &nodes, &children, &with_side_word(style_row(), 109, 1));
+    assert_eq!(
+        unsafe {
+            wasm_abi::air_render_set_text(
+                handle,
+                run.as_ptr(),
+                run.len() as u32,
+                glyph.as_ptr(),
+                glyph.len() as u32,
+            )
+        },
+        STATUS_OK
+    );
+    let mut tables = empty_tables();
+    tables.shadows.push(shadow_row(
+        3,
+        1,
+        2,
+        vec![
+            shadow_layer(2.0, 3.0, 4.0, 1.0, [0.0, 0.0, 1.0, 0.5], false),
+            shadow_layer(0.0, 1.0, 2.0, 0.0, [0.0, 0.0, 0.0, 1.0], false),
+            shadow_layer(1.0, 2.0, 3.0, 0.0, [1.0, 0.5, 0.0, 0.75], false),
+        ],
+    ));
+    assert_eq!(set_side_tables(handle, &stream(&doc(tables))), STATUS_OK);
+    assert_eq!(wasm_abi::air_render_build(handle), STATUS_OK);
+    let items = items_f32(handle);
+    assert_eq!(wasm_abi::air_render_item_count(handle), 2);
+    assert_eq!(item_row(&items, 0)[ITEM_OFF_ROLE], ROLE_CODE_SHADOW as f32);
+    assert_eq!(item_row(&items, 1)[ITEM_OFF_ROLE], 3.0); // glyph
+    assert_eq!(wasm_abi::air_render_text_shadow_count(handle), 2);
+    let data: Vec<f32> = read_f32_bits(wasm_abi::air_render_text_shadow_ptr(handle), 16)
+        .into_iter()
+        .map(f32::from_bits)
+        .collect();
+    assert_eq!(
+        data,
+        vec![
+            1.0, 0.0, 1.0, 2.0, 0.0, 0.0, 0.0, 1.0,
+            1.0, 1.0, 2.0, 3.0, 1.0, 0.5, 0.0, 0.75,
+        ]
+    );
+    wasm_abi::air_render_session_free(handle);
+
+    // Text node's own style row references a target 2 text-only row with
+    // opacity 0.5: the scaled layer alpha multiplies by opacity.
+    let handle = new_session();
+    let styles = {
+        let mut rows = style_row();
+        rows.extend_from_slice(&with_opacity(with_side_word(style_row(), 109, 1), 0.5));
+        rows
+    };
+    set_basic(handle, &nodes, &children, &styles);
+    assert_eq!(
+        unsafe {
+            wasm_abi::air_render_set_text(
+                handle,
+                run.as_ptr(),
+                run.len() as u32,
+                glyph.as_ptr(),
+                glyph.len() as u32,
+            )
+        },
+        STATUS_OK
+    );
+    // Shared style row 0 has no shadow ref; text node uses style row 1.
+    let nodes_own = {
+        let mut n = Vec::new();
+        n.extend_from_slice(&node(-1, 0, 1, 100, 0, u32::MAX, 0, Some([0.0, 0.0, 100.0, 60.0])));
+        n.extend_from_slice(&node(0, 0, 0, 101, 1, 0, 1, Some([5.0, 5.0, 20.0, 20.0])));
+        n
+    };
+    set_basic(handle, &nodes_own, &children, &styles);
+    assert_eq!(
+        unsafe {
+            wasm_abi::air_render_set_text(
+                handle,
+                run.as_ptr(),
+                run.len() as u32,
+                glyph.as_ptr(),
+                glyph.len() as u32,
+            )
+        },
+        STATUS_OK
+    );
+    let mut tables = empty_tables();
+    tables.shadows.push(shadow_row(
+        2,
+        0,
+        0,
+        vec![shadow_layer(0.0, 1.0, 2.0, 0.0, [0.0, 0.0, 0.0, 1.0], false)],
+    ));
+    assert_eq!(set_side_tables(handle, &stream(&doc(tables))), STATUS_OK);
+    assert_eq!(wasm_abi::air_render_build(handle), STATUS_OK);
+    assert_eq!(wasm_abi::air_render_item_count(handle), 1);
+    assert_eq!(wasm_abi::air_render_text_shadow_count(handle), 1);
+    let data: Vec<f32> = read_f32_bits(wasm_abi::air_render_text_shadow_ptr(handle), 8)
+        .into_iter()
+        .map(f32::from_bits)
+        .collect();
+    assert_eq!(data, vec![0.0, 0.0, 1.0, 2.0, 0.0, 0.0, 0.0, 0.5]);
+    wasm_abi::air_render_session_free(handle);
+}
+
+#[test]
+fn text_extras_stroke_and_fill_apply_to_glyph_items() {
+    let nodes = {
+        let mut n = Vec::new();
+        n.extend_from_slice(&node(-1, 0, 1, 110, 0, u32::MAX, 0, Some([0.0, 0.0, 100.0, 60.0])));
+        n.extend_from_slice(&node(0, 0, 0, 111, 0, 0, 1, Some([5.0, 5.0, 20.0, 20.0])));
+        n
+    };
+    let children = [1u32];
+    let run = {
+        let mut row = [0u32; kernel::RUN_STRIDE_U32];
+        row[0] = f32w(5.0);
+        row[1] = f32w(5.0);
+        row[2] = f32w(20.0);
+        row[3] = f32w(20.0);
+        row[4] = 0;
+        row[5] = 1;
+        row[6] = 4;
+        row[12] = u32::MAX;
+        row
+    };
+    let glyph_with = |color: Option<[f32; 4]>, stroke: Option<(f32, [f32; 4])>| {
+        let mut row = [0u32; kernel::GLYPH_STRIDE_U32];
+        row[0] = f32w(5.0);
+        row[1] = f32w(5.0);
+        row[2] = f32w(10.0);
+        row[3] = f32w(20.0);
+        row[4] = f32w(0.0);
+        row[5] = f32w(0.0);
+        row[6] = f32w(1.0);
+        row[7] = f32w(1.0);
+        if let Some(c) = color {
+            row[12] |= 1;
+            for i in 0..4 {
+                row[8 + i] = f32w(c[i]);
+            }
+        }
+        if let Some((width, c)) = stroke {
+            row[14] = f32w(width);
+            for i in 0..4 {
+                row[15 + i] = f32w(c[i]);
+            }
+        }
+        row
+    };
+    let extras_row = TextExtrasRow {
+        has_text_stroke: true,
+        text_stroke_width: 2.0,
+        text_stroke_color: [1.0, 0.0, 0.0, 1.0],
+        has_text_fill_color: true,
+        text_fill_color: [0.0, 0.8, 0.2, 0.9],
+        ..Default::default()
+    };
+
+    // Style-level textExtras stroke + fill apply to the glyph; the glyph-row
+    // color (blue) is overridden by the text fill color (JS glyphFill wins).
+    let handle = new_session();
+    set_basic(handle, &nodes, &children, &with_side_word(style_row(), 117, 1));
+    let glyph = glyph_with(Some([0.0, 0.0, 1.0, 1.0]), None);
+    assert_eq!(
+        unsafe {
+            wasm_abi::air_render_set_text(
+                handle,
+                run.as_ptr(),
+                run.len() as u32,
+                glyph.as_ptr(),
+                glyph.len() as u32,
+            )
+        },
+        STATUS_OK
+    );
+    let mut tables = empty_tables();
+    tables.text_extras.push(extras_row.clone());
+    assert_eq!(set_side_tables(handle, &stream(&doc(tables))), STATUS_OK);
+    assert_eq!(wasm_abi::air_render_build(handle), STATUS_OK);
+    let items = items_f32(handle);
+    assert_eq!(wasm_abi::air_render_item_count(handle), 1);
+    let row = item_row(&items, 0);
+    assert_eq!(row[ITEM_OFF_COLOR..ITEM_OFF_COLOR + 4], [0.0, 0.8, 0.2, 0.9]);
+    assert_eq!(row[ITEM_OFF_TEXT_STROKE_PRESENT], 1.0);
+    assert_eq!(row[ITEM_OFF_TEXT_STROKE_WIDTH], 2.0);
+    assert_eq!(
+        row[ITEM_OFF_TEXT_STROKE_COLOR..ITEM_OFF_TEXT_STROKE_COLOR + 4],
+        [1.0, 0.0, 0.0, 1.0]
+    );
+    wasm_abi::air_render_session_free(handle);
+
+    // Glyph-row stroke wins over the textExtras style stroke; fill still
+    // overrides the glyph-row fill color.
+    let handle = new_session();
+    set_basic(handle, &nodes, &children, &with_side_word(style_row(), 117, 1));
+    let glyph = glyph_with(Some([1.0, 1.0, 0.0, 1.0]), Some((3.0, [0.0, 0.0, 1.0, 1.0])));
+    assert_eq!(
+        unsafe {
+            wasm_abi::air_render_set_text(
+                handle,
+                run.as_ptr(),
+                run.len() as u32,
+                glyph.as_ptr(),
+                glyph.len() as u32,
+            )
+        },
+        STATUS_OK
+    );
+    let mut tables = empty_tables();
+    tables.text_extras.push(extras_row.clone());
+    assert_eq!(set_side_tables(handle, &stream(&doc(tables))), STATUS_OK);
+    assert_eq!(wasm_abi::air_render_build(handle), STATUS_OK);
+    let items = items_f32(handle);
+    let row = item_row(&items, 0);
+    assert_eq!(row[ITEM_OFF_COLOR..ITEM_OFF_COLOR + 4], [0.0, 0.8, 0.2, 0.9]);
+    assert_eq!(row[ITEM_OFF_TEXT_STROKE_WIDTH], 3.0);
+    assert_eq!(
+        row[ITEM_OFF_TEXT_STROKE_COLOR..ITEM_OFF_TEXT_STROKE_COLOR + 4],
+        [0.0, 0.0, 1.0, 1.0]
+    );
+    wasm_abi::air_render_session_free(handle);
+
+    // Distinct own-style text child without word 117 inherits the parent
+    // element's textExtras stroke/fill through the walk context.
+    let nodes_own = {
+        let mut n = Vec::new();
+        n.extend_from_slice(&node(-1, 0, 1, 110, 0, u32::MAX, 0, Some([0.0, 0.0, 100.0, 60.0])));
+        n.extend_from_slice(&node(0, 0, 0, 111, 1, 0, 1, Some([5.0, 5.0, 20.0, 20.0])));
+        n
+    };
+    let two_styles = {
+        let mut rows = with_side_word(style_row(), 117, 1);
+        rows.extend_from_slice(&style_row());
+        rows
+    };
+    let handle = new_session();
+    set_basic(handle, &nodes_own, &children, &two_styles);
+    let glyph = glyph_with(None, None);
+    assert_eq!(
+        unsafe {
+            wasm_abi::air_render_set_text(
+                handle,
+                run.as_ptr(),
+                run.len() as u32,
+                glyph.as_ptr(),
+                glyph.len() as u32,
+            )
+        },
+        STATUS_OK
+    );
+    let mut tables = empty_tables();
+    tables.text_extras.push(extras_row);
+    assert_eq!(set_side_tables(handle, &stream(&doc(tables))), STATUS_OK);
+    assert_eq!(wasm_abi::air_render_build(handle), STATUS_OK);
+    let items = items_f32(handle);
+    assert_eq!(wasm_abi::air_render_item_count(handle), 1);
+    let row = item_row(&items, 0);
+    assert_eq!(row[ITEM_OFF_COLOR..ITEM_OFF_COLOR + 4], [0.0, 0.8, 0.2, 0.9]);
+    assert_eq!(row[ITEM_OFF_TEXT_STROKE_WIDTH], 2.0);
+    wasm_abi::air_render_session_free(handle);
+
+    // Out-of-range textExtras ref -> protocol error; empty table -> feature 10.
+    let elem_only = node(-1, 0, 0, 110, 0, u32::MAX, 0, Some([0.0, 0.0, 100.0, 60.0]));
+    let handle = new_session();
+    set_basic(handle, &elem_only, &[], &with_side_word(style_row(), 117, 2));
+    let mut tables = empty_tables();
+    tables.text_extras.push(TextExtrasRow::default());
+    assert_eq!(set_side_tables(handle, &stream(&doc(tables))), STATUS_OK);
+    assert_eq!(wasm_abi::air_render_build(handle), STATUS_PROTOCOL_ERROR);
+    assert_eq!(protocol_error(handle), "text-extras-ref-out-of-range");
+    wasm_abi::air_render_session_free(handle);
+    let handle = new_session();
+    set_basic(handle, &elem_only, &[], &with_side_word(style_row(), 117, 1));
+    assert_eq!(set_side_tables(handle, &stream(&doc(empty_tables()))), STATUS_OK);
+    assert_eq!(wasm_abi::air_render_build(handle), STATUS_UNSUPPORTED_FEATURE);
+    assert_eq!(wasm_abi::air_render_unsupported_feature(handle), 10);
+    wasm_abi::air_render_session_free(handle);
+}
+
+#[test]
+fn background_layers_repeating_single_item_branches() {
+    let nodes = node(-1, 0, 0, 120, 0, u32::MAX, 0, Some([0.0, 0.0, 100.0, 100.0]));
+    let red = [1.0, 0.0, 0.0, 1.0];
+    let blue = [0.0, 0.0, 1.0, 1.0];
+    let layer_row = BackgroundLayersRow {
+        layers: vec![bg_layer(2, 1, 0)],
+    };
+
+    // inBoxOrdered exact: repeating linear 90deg stops 0..100 -> one item with
+    // the repeat flag and stops [0, 1].
+    let handle = new_session();
+    set_basic(handle, &nodes, &[], &with_bg_layers_ref(style_row(), 1));
+    let mut tables = empty_tables();
+    tables.gradients.push(linear_gradient_row(
+        90.0,
+        true,
+        vec![stop(2, 0.0, red), stop(2, 100.0, blue)],
+    ));
+    tables.background_layers.push(layer_row.clone());
+    assert_eq!(set_side_tables(handle, &stream(&doc(tables))), STATUS_OK);
+    assert_eq!(wasm_abi::air_render_build(handle), STATUS_OK);
+    let items = items_f32(handle);
+    assert_eq!(wasm_abi::air_render_item_count(handle), 1);
+    let row = item_row(&items, 0);
+    assert_eq!(row[ITEM_OFF_KIND], 2.0);
+    assert_eq!(row[ITEM_OFF_FLAGS], kernel::INSTANCE_FLAG_GRADIENT_REPEAT as f32);
+    assert_eq!(&row[ITEM_OFF_EXTRA..ITEM_OFF_EXTRA + 4], &[90.0, 0.0, 2.0, 0.0]);
+    wasm_abi::air_render_session_free(handle);
+
+    // Radial repeating period 0.5: cycle-relative stops [0, 1] and geometry
+    // scaled by the period (rx = 50*sqrt(2)*0.5), repeat flag set.
+    let handle = new_session();
+    set_basic(handle, &nodes, &[], &with_bg_layers_ref(style_row(), 1));
+    let mut tables = empty_tables();
+    tables.gradients.push(radial_default_row(
+        true,
+        vec![stop(2, 20.0, red), stop(2, 70.0, blue)],
+    ));
+    tables.background_layers.push(layer_row.clone());
+    assert_eq!(set_side_tables(handle, &stream(&doc(tables))), STATUS_OK);
+    assert_eq!(wasm_abi::air_render_build(handle), STATUS_OK);
+    let items = items_f32(handle);
+    let row = item_row(&items, 0);
+    assert_eq!(row[ITEM_OFF_KIND], 3.0);
+    assert_eq!(row[ITEM_OFF_FLAGS], kernel::INSTANCE_FLAG_GRADIENT_REPEAT as f32);
+    let expected_rx = (50.0f64 * 2.0f64.sqrt() * 0.5) as f32;
+    assert!((row[ITEM_OFF_EXTRA] - expected_rx).abs() < 1e-4);
+    assert!((row[ITEM_OFF_EXTRA + 1] - expected_rx).abs() < 1e-4);
+    wasm_abi::air_render_session_free(handle);
+
+    // Axis-aligned linear period < 1 with rounded corners: JS single-item
+    // fallback keeps the original stops with the repeat flag.
+    let handle = new_session();
+    set_basic(
+        handle,
+        &nodes,
+        &[],
+        &with_radius(with_bg_layers_ref(style_row(), 1), 8.0),
+    );
+    let mut tables = empty_tables();
+    tables.gradients.push(linear_gradient_row(
+        90.0,
+        true,
+        vec![stop(2, 10.0, red), stop(2, 60.0, blue)],
+    ));
+    tables.background_layers.push(layer_row.clone());
+    assert_eq!(set_side_tables(handle, &stream(&doc(tables))), STATUS_OK);
+    assert_eq!(wasm_abi::air_render_build(handle), STATUS_OK);
+    let items = items_f32(handle);
+    let row = item_row(&items, 0);
+    assert_eq!(row[ITEM_OFF_FLAGS], kernel::INSTANCE_FLAG_GRADIENT_REPEAT as f32);
+    let grad = grad_table_of(handle);
+    assert_eq!(grad.3, 2); // stopCount
+    let offsets = [
+        f32::from_bits(grad.6[4]),
+        f32::from_bits(grad.6[12]),
+    ];
+    assert!((offsets[0] - 0.1).abs() < 1e-6);
+    assert!((offsets[1] - 0.6).abs() < 1e-6);
+    wasm_abi::air_render_session_free(handle);
+
+    // Zero-period repeating layer (single stop at 50%): fallback single item
+    // with the repeat flag and one stop.
+    let handle = new_session();
+    set_basic(handle, &nodes, &[], &with_bg_layers_ref(style_row(), 1));
+    let mut tables = empty_tables();
+    tables.gradients.push(linear_gradient_row(
+        90.0,
+        true,
+        vec![stop(2, 50.0, red)],
+    ));
+    tables.background_layers.push(layer_row);
+    assert_eq!(set_side_tables(handle, &stream(&doc(tables))), STATUS_OK);
+    assert_eq!(wasm_abi::air_render_build(handle), STATUS_OK);
+    let items = items_f32(handle);
+    let row = item_row(&items, 0);
+    assert_eq!(row[ITEM_OFF_FLAGS], kernel::INSTANCE_FLAG_GRADIENT_REPEAT as f32);
+    let grad = grad_table_of(handle);
+    assert_eq!(grad.3, 1);
+    wasm_abi::air_render_session_free(handle);
+}
+
+#[test]
+fn opacity_isolates_filter_composites_and_draw_map_skips_markers() {
+    let nodes = node(-1, 0, 0, 130, 0, u32::MAX, 0, Some([10.0, 10.0, 80.0, 40.0]));
+    let blur_row = FilterRow {
+        steps: vec![FilterStep {
             kind: 1,
-            value: 4.0,
+            value: 2.0,
             resource_id: 0,
             shadow_ref: 0,
             offset_x: 0.0,
             offset_y: 0.0,
             blur: 0.0,
-            color: [0.0, 0.0, 0.0, 1.0],
-        };
-        tables.filters.push(FilterRow { steps: vec![step.clone()] });
-        tables.backdrop_filters.push(FilterRow { steps: vec![step] });
-        assert_eq!(set_side_tables(handle, &stream(&doc(tables))), STATUS_OK);
-        assert_eq!(
-            wasm_abi::air_render_build(handle),
-            STATUS_UNSUPPORTED_FEATURE,
-            "word {word}"
-        );
-        assert_eq!(wasm_abi::air_render_unsupported_feature(handle), feature);
-        assert_eq!(wasm_abi::air_render_unsupported_node(handle), 89);
-        wasm_abi::air_render_session_free(handle);
-    }
+            color: [0.0, 0.0, 0.0, 0.0],
+        }],
+    };
+
+    // opacity < 1 with an own paint-bearing filter chain fails closed with the
+    // group-isolation code (JS emits group boundaries the slice does not).
+    let handle = new_session();
+    set_basic(
+        handle,
+        &nodes,
+        &[],
+        &with_bg(with_opacity(with_side_word(style_row(), 112, 1), 0.5), [0.2, 0.2, 0.2, 1.0]),
+    );
+    let mut tables = empty_tables();
+    tables.filters.push(blur_row.clone());
+    let mut document = doc(tables);
+    assert_eq!(set_side_tables(handle, &stream(&document)), STATUS_OK);
+    assert_eq!(wasm_abi::air_render_build(handle), STATUS_UNSUPPORTED_FEATURE);
+    assert_eq!(wasm_abi::air_render_unsupported_feature(handle), kernel::FEATURE_GROUP_ISOLATION);
+    assert_eq!(wasm_abi::air_render_unsupported_node(handle), 130);
+    wasm_abi::air_render_session_free(handle);
+
+    // opacity < 1 on an ancestor with a descendant carrying a filter trigger
+    // fails closed at the ancestor as well.
+    let handle = new_session();
+    let mut two_nodes = Vec::new();
+    two_nodes.extend_from_slice(&node(-1, 0, 1, 131, 0, u32::MAX, 0, Some([0.0, 0.0, 100.0, 60.0])));
+    two_nodes.extend_from_slice(&node(0, 0, 0, 132, 1, u32::MAX, 0, Some([5.0, 5.0, 20.0, 20.0])));
+    let children = [1u32];
+    let mut styles = with_opacity(style_row(), 0.5);
+    styles.extend_from_slice(&with_side_word(style_row(), 112, 1));
+    set_basic(handle, &two_nodes, &children, &styles);
+    let mut tables = empty_tables();
+    tables.filters.push(blur_row.clone());
+    document = doc(tables);
+    assert_eq!(set_side_tables(handle, &stream(&document)), STATUS_OK);
+    assert_eq!(wasm_abi::air_render_build(handle), STATUS_UNSUPPORTED_FEATURE);
+    assert_eq!(wasm_abi::air_render_unsupported_feature(handle), kernel::FEATURE_GROUP_ISOLATION);
+    assert_eq!(wasm_abi::air_render_unsupported_node(handle), 131);
+    wasm_abi::air_render_session_free(handle);
+
+    // opacity < 1 without any filter trigger builds normally.
+    let handle = new_session();
+    set_basic(handle, &nodes, &[], &with_bg(with_opacity(style_row(), 0.5), [0.2, 0.2, 0.2, 1.0]));
+    assert_eq!(wasm_abi::air_render_build(handle), STATUS_OK);
+    assert_eq!(wasm_abi::air_render_item_count(handle), 1);
+    wasm_abi::air_render_session_free(handle);
+
+    // Backdrop + background + filter: 3 items, draw map keeps only the
+    // background box (composite markers excluded and indices preserved).
+    let handle = new_session();
+    let mut styles = with_bg(
+        with_side_word(with_side_word(style_row(), 112, 1), 113, 1),
+        [0.2, 0.2, 0.2, 1.0],
+    );
+    styles = with_bg(styles, [0.2, 0.2, 0.2, 1.0]);
+    set_basic(handle, &nodes, &[], &styles);
+    let mut tables = empty_tables();
+    tables.filters.push(blur_row.clone());
+    tables.backdrop_filters.push(blur_row);
+    let document = doc(tables);
+    assert_eq!(set_side_tables(handle, &stream(&document)), STATUS_OK);
+    assert_eq!(wasm_abi::air_render_build(handle), STATUS_OK);
+    assert_eq!(wasm_abi::air_render_item_count(handle), 3);
+    let items = items_f32(handle);
+    assert_eq!(item_row(&items, 0)[ITEM_OFF_KIND], kernel::KIND_BACKDROP_BLUR as f32);
+    assert_eq!(item_row(&items, 1)[ITEM_OFF_ROLE], ROLE_CODE_BACKGROUND as f32);
+    assert_eq!(item_row(&items, 2)[ITEM_OFF_KIND], kernel::KIND_LAYER_QUAD as f32);
+    let (count, map) = draw_map_of(handle);
+    assert_eq!(count, 1);
+    assert_eq!(map, vec![1]);
+    wasm_abi::air_render_session_free(handle);
 }

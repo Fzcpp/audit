@@ -81,10 +81,14 @@ pub struct RenderSession {
     #[cfg(feature = "abi-v2")]
     pub clip_table_height: u32,
     /// Draw index map `draw_i -> source item row index` of the last successful
-    /// build (feature `abi-v2`); identity over all items while the slice emits
-    /// no filter/backdrop/group composite markers.
+    /// build (feature `abi-v2`); excludes composite markers (BACKDROP_BLUR
+    /// items and LAYER_QUAD filter items) mirroring `createDrawRenderPlan`.
     #[cfg(feature = "abi-v2")]
     pub draw_items: Vec<u32>,
+    /// Text-shadow output rows (stride 8: `[itemIndex, x, y, blur, r, g, b,
+    /// a]`) of the last successful build (feature `abi-v2`).
+    #[cfg(feature = "abi-v2")]
+    pub text_shadows: Vec<f32>,
 }
 
 impl Default for RenderSession {
@@ -141,6 +145,8 @@ impl RenderSession {
             clip_table_height: 0,
             #[cfg(feature = "abi-v2")]
             draw_items: Vec::new(),
+            #[cfg(feature = "abi-v2")]
+            text_shadows: Vec::new(),
         }
     }
 
@@ -280,6 +286,7 @@ impl RenderSession {
             self.clip_table_width = 0;
             self.clip_table_height = 0;
             self.draw_items.clear();
+            self.text_shadows.clear();
         }
         self.last_status = status;
         self.unsupported_feature = feature;
@@ -332,6 +339,10 @@ impl RenderSession {
         };
         #[cfg(feature = "abi-v2")]
         let clip_table = output.clip_table;
+        #[cfg(feature = "abi-v2")]
+        let draw_items = output.draw_items;
+        #[cfg(feature = "abi-v2")]
+        let text_shadows = output.text_shadows;
         let items = output.items;
 
         let mut item_table: Vec<f32> = Vec::with_capacity(items.len() * ITEM_STRIDE_FLOATS);
@@ -383,7 +394,8 @@ impl RenderSession {
                     self.clip_table_height = 0;
                 }
             }
-            self.draw_items = (0..items.len() as u32).collect();
+            self.draw_items = draw_items;
+            self.text_shadows = text_shadows;
         }
         self.plan_version = self.plan_version.wrapping_add(1);
         self.last_status = STATUS_OK;

@@ -28,17 +28,18 @@ pub const NAMESPACE_PREFIX: &str = "air_render_";
 /// keep the namespace ABI at 3).
 pub const ABI_VERSION: u32 = crate::AIR_RENDER_ABI_VERSION;
 /// Number of `#[no_mangle]` `air_render_*` function exports: 43 in the v1
-/// artifact, 50 with Cargo feature `abi-v2`.
+/// artifact, 52 with Cargo feature `abi-v2` (43 v1 + 7 Phase 4 + 2 text-shadow
+/// output exports).
 #[cfg(not(feature = "abi-v2"))]
 pub const EXPORT_FUNCTION_COUNT: usize = 43;
 #[cfg(feature = "abi-v2")]
-pub const EXPORT_FUNCTION_COUNT: usize = 50;
+pub const EXPORT_FUNCTION_COUNT: usize = 52;
 /// Total exports of the standalone/embedded render-plan module: 43 functions
-/// plus `memory`, `__data_end` and `__heap_base` (53 with `abi-v2`).
+/// plus `memory`, `__data_end` and `__heap_base` (55 with `abi-v2`).
 #[cfg(not(feature = "abi-v2"))]
 pub const WASM_EXPORT_COUNT: usize = 46;
 #[cfg(feature = "abi-v2")]
-pub const WASM_EXPORT_COUNT: usize = 53;
+pub const WASM_EXPORT_COUNT: usize = 55;
 /// Imports required by the module (none).
 pub const WASM_IMPORT_COUNT: usize = 0;
 /// Non-function exports supplied by the wasm linker for every cdylib.
@@ -93,8 +94,8 @@ pub const V1_EXPORT_FUNCTION_NAMES: [&str; 43] = [
 ];
 
 /// Sorted names of the `air_render_*` function exports of the active build:
-/// the 43 v1 names when `abi-v2` is off, or the 50-name v2 surface (v1 + 7
-/// Phase 4 exports) when it is on.
+/// the 43 v1 names when `abi-v2` is off, or the 52-name v2 surface (v1 + 7
+/// Phase 4 exports + 2 text-shadow output exports) when it is on.
 #[cfg(not(feature = "abi-v2"))]
 pub const EXPORT_FUNCTION_NAMES: [&str; EXPORT_FUNCTION_COUNT] = V1_EXPORT_FUNCTION_NAMES;
 #[cfg(feature = "abi-v2")]
@@ -146,6 +147,8 @@ pub const EXPORT_FUNCTION_NAMES: [&str; EXPORT_FUNCTION_COUNT] = [
     "air_render_set_tree",
     "air_render_set_viewport",
     "air_render_style_stride_u32",
+    "air_render_text_shadow_count",
+    "air_render_text_shadow_ptr",
     "air_render_transform_stride_u32",
     "air_render_unsupported_feature",
     "air_render_unsupported_node",
@@ -220,7 +223,7 @@ pub fn export_symbols() -> [ExportSymbol; EXPORT_FUNCTION_COUNT] {
     ]
 }
 
-/// Addresses of all 50 active `air_render_*` exports in
+/// Addresses of all 52 active `air_render_*` exports in
 /// [`EXPORT_FUNCTION_NAMES`] order (feature `abi-v2`).
 #[cfg(feature = "abi-v2")]
 pub fn export_symbols() -> [ExportSymbol; EXPORT_FUNCTION_COUNT] {
@@ -272,6 +275,8 @@ pub fn export_symbols() -> [ExportSymbol; EXPORT_FUNCTION_COUNT] {
         render_symbol!(air_render_set_tree),
         render_symbol!(air_render_set_viewport),
         render_symbol!(air_render_style_stride_u32),
+        render_symbol!(air_render_text_shadow_count),
+        render_symbol!(air_render_text_shadow_ptr),
         render_symbol!(air_render_transform_stride_u32),
         render_symbol!(air_render_unsupported_feature),
         render_symbol!(air_render_unsupported_node),

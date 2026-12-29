@@ -12,29 +12,31 @@
 //!   non-default radial geometry fail closed as unsupported),
 //! - clipShapes (table 3) -> concrete resolved clip geometry and the
 //!   `ClipShapeTableBuilder` payload (`width * height * 4` f32 texels),
-//! - shadows (table 1, word 109) -> box-shadow layer lists mirroring
-//!   `v2ShadowLayerSplit` + `normalizeShadowLayers` (outer/inset, x/y/blur/
-//!   spread/color); text-shadow layers are glyph metadata outside this item
-//!   slice and fail closed as unsupported feature 2,
+//! - shadow targets (table 1, word 109) -> resolved box-shadow layer lists
+//!   plus text-shadow layers mirroring `v2ShadowLayerSplit` +
+//!   `normalizeShadowLayers` / `normalizeTextShadowLayers` (target 1 box,
+//!   target 2 text, target 3 combined),
 //! - backgroundLayers (table 6, word 114) -> multi-layer gradient lists
 //!   mirroring `legacyBackgroundLayersFromV2Row` + `normalizeLayerGradient`
-//!   (non-repeating linear / default radial gradient layers; px-length stop
-//!   offsets scale against the element rect by the gradient line length or
-//!   radial rx, while em/rem/vw/vh/ch/linear stop units fail closed); image/url
-//!   layers, color/text layers, repeating layers and conic gradients fail
-//!   closed as unsupported feature 7.
+//!   + `emitPreparedGradientLayer` (non-repeating and repeating single-item
+//!   branches; conic / image / color / text layers and tiled / clipped
+//!   repeating layers fail closed with explicit codes 19..23),
+//! - filters / backdropFilters (tables 4/5, words 112/113) -> composite item
+//!   payloads for blur + exact-identity chains (url 16, drop-shadow 17 and
+//!   non-identity color-matrix/opacity steps 18 fail closed),
+//! - textExtras (table 9, word 117) -> style-level glyph text stroke / fill
+//!   fallback.
 //!
-//! Every other side-table family (filters, backdropFilters, gridTracks,
-//! animations, textExtras, tableStyles, images) stays fail-closed through the
-//! existing `FEATURE_*` codes in `plan.rs`.
+//! gridTracks, animations, tableStyles and images stay fail-closed through
+//! the existing `FEATURE_*` codes in `plan.rs`.
 //!
 //! Canonical UST1 streams (header flag bit0 set) are rejected: canonical
 //! ordering renumbers rows and would break the StyleRecord v2 ref-word
 //! alignment (`words 108..119` = 1-based row ids in insertion order).
 
 use audit_ust1::{
-    Axis, BackgroundLayersRow, ClipShapeRow, GradientRow, Length, ShadowsRow, TransformRow as UstTransformRow,
-    Ust1Error,
+    Axis, BackgroundLayersRow, ClipShapeRow, FilterRow, FilterStep, GradientRow, Length, ShadowsRow,
+    TextExtrasRow, TransformRow as UstTransformRow, Ust1Error,
 };
 
 use crate::gradient::{
@@ -61,6 +63,9 @@ pub struct SideTableSet {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RowResolveError {
     Unsupported,
+    /// Valid row whose specific sub-family is outside the slice; carries the
+    /// explicit `FEATURE_*` code to report.
+    UnsupportedCode(u32),
     Protocol(&'static str),
 }
 
@@ -208,11 +213,17 @@ struct GradientHeader {
 /// Decode the shared gradient header (kind, repeating flag, angle, default
 /// radial geometry check) consumed by both the legacy word 108 resolver and
 /// the backgroundLayers word 114 layer resolver.
-fn gradient_header(row: &GradientRow) -> Result<GradientHeader, RowResolveError> {
+fn gradient_header(row: &GradientRow, for_layers: bool) -> Result<GradientHeader, RowResolveError> {
     let (base_kind, repeating) = match row.kind {
         1 => (1u32, false),
         2 => (2u32, false),
-        3 | 6 => return Err(RowResolveError::Unsupported),
+        3 | 6 => {
+            return Err(if for_layers {
+                RowResolveError::UnsupportedCode(crate::FEATURE_BG_LAYER_CONIC)
+            } else {
+                RowResolveError::Unsupported
+            })
+        }
         4 => (1u32, true),
         5 => (2u32, true),
         _ => return Err(RowResolveError::Protocol("gradient-row-invalid")),
@@ -259,7 +270,7 @@ fn gradient_header(row: &GradientRow) -> Result<GradientHeader, RowResolveError>
 /// linear(8) -> unsupported. The backgroundLayers path instead resolves length
 /// stops through [`resolve_ust1_layer_gradient`].
 pub fn resolve_ust1_gradient(row: &GradientRow) -> Result<NormalizedGradient, RowResolveError> {
-    let header = gradient_header(row)?;
+    let header = gradient_header(row, false)?;
     if row.stops.is_empty() {
         return Err(RowResolveError::Protocol("gradient-row-invalid"));
     }
@@ -354,22 +365,100 @@ fn linear_gradient_line_length(angle_deg: f64, w: f64, h: f64) -> f64 {
     (w * sin).abs() + (h * cos).abs()
 }
 
-/// Resolve a UST1 gradients row with `normalizeLayerGradient` stop semantics
-/// for the backgroundLayers path (word 114).
-///
-/// `rect` is the element layout rect `[x, y, w, h]`. px(1) length stops scale
-/// by `1 / linearGradientLineLength(angle, w, h)` for linear gradients or by
-/// `1 / radialGeometryOf(gradient, rect).rx` for radial gradients, matching
-/// JS `normalizeLayerGradient`. When the scale is unusable (zero-size rect)
-/// px stops become omitted positions like JS `hasUsableScale = false`. Units
-/// the kernel cannot resolve (em/rem/vw/vh/ch, linear calc, autoKeyword) fail
-/// closed as unsupported feature 7 instead of silently becoming omitted
-/// positions.
-pub fn resolve_ust1_layer_gradient(
+/// Mirrors `fillRepeatingStopPositions` from `src/air-runtime/render-plan.mjs`:
+/// fills omitted repeating-gradient positions (first -> 0 / last -> 1 for two
+/// or more stops, even interpolation between known neighbours, trailing fill),
+/// forward-clamps non-decreasing and never clamps into `[0, 1]` (unlike the
+/// non-repeating `resolveGradientStopOffsets`).
+pub fn fill_repeating_stop_positions(positions: &[Option<f64>]) -> Vec<f64> {
+    let n = positions.len();
+    let mut pos: Vec<Option<f64>> = positions
+        .iter()
+        .map(|p| match p {
+            Some(v) if v.is_finite() => Some(*v),
+            _ => None,
+        })
+        .collect();
+    if n == 0 {
+        return Vec::new();
+    }
+    if n >= 2 {
+        if pos[0].is_none() {
+            pos[0] = Some(0.0);
+        }
+        if pos[n - 1].is_none() {
+            pos[n - 1] = Some(1.0);
+        }
+    } else if pos[0].is_none() {
+        pos[0] = Some(0.0);
+    }
+    let mut last: Option<f64> = None;
+    for slot in pos.iter_mut() {
+        if let Some(value) = *slot {
+            let clamped = match last {
+                Some(prev) if value < prev => prev,
+                _ => value,
+            };
+            *slot = Some(clamped);
+            last = Some(clamped);
+        }
+    }
+    let mut i = 0usize;
+    while i < n {
+        if pos[i].is_some() {
+            i += 1;
+            continue;
+        }
+        let start = i as isize - 1;
+        let mut end = i;
+        while end < n && pos[end].is_none() {
+            end += 1;
+        }
+        if end >= n || start < 0 {
+            let fallback = if start >= 0 {
+                pos[start as usize].unwrap_or(0.0)
+            } else if end < n {
+                pos[end].unwrap_or(0.0)
+            } else {
+                0.0
+            };
+            for slot in pos.iter_mut().skip(i) {
+                *slot = Some(fallback);
+            }
+            break;
+        }
+        let s = start as usize;
+        let p0 = pos[s].unwrap_or(0.0);
+        let p1 = pos[end].unwrap_or(0.0);
+        let span = (end - s) as f64;
+        for k in i..end {
+            pos[k] = Some(p0 + ((p1 - p0) * ((k - s) as f64)) / span);
+        }
+        i = end;
+    }
+    let mut prev: Option<f64> = None;
+    let mut out = Vec::with_capacity(n);
+    for slot in pos {
+        let mut value = match slot {
+            Some(v) if v.is_finite() => v,
+            _ => prev.unwrap_or(0.0),
+        };
+        if let Some(prev_value) = prev {
+            if value < prev_value {
+                value = prev_value;
+            }
+        }
+        prev = Some(value);
+        out.push(value);
+    }
+    out
+}
+
+fn normalize_layer_gradient(
     row: &GradientRow,
+    header: &GradientHeader,
     rect: &[f64; 4],
-) -> Result<NormalizedGradient, RowResolveError> {
-    let header = gradient_header(row)?;
+) -> Result<(NormalizedGradient, bool), RowResolveError> {
     if row.stops.is_empty() {
         return Err(RowResolveError::Protocol("gradient-row-invalid"));
     }
@@ -419,15 +508,182 @@ pub fn resolve_ust1_layer_gradient(
         }
     };
     let mut entries: Vec<(Option<f64>, [f64; 4])> = Vec::with_capacity(raw.len());
+    let mut length_unresolved = false;
     for (offset, color) in raw {
         let resolved = match offset {
             LayerStopOffset::Offset(offset) => offset,
-            LayerStopOffset::LengthPx(px) => px_scale.map(|scale| px * scale),
+            LayerStopOffset::LengthPx(px) => match px_scale {
+                Some(scale) => Some(px * scale),
+                None => {
+                    length_unresolved = true;
+                    None
+                }
+            },
         };
         entries.push((resolved, color));
     }
-    gradient.stops = resolve_gradient_stop_offsets(&entries);
+    if header.repeating {
+        let positions: Vec<Option<f64>> = entries.iter().map(|e| e.0).collect();
+        let filled = fill_repeating_stop_positions(&positions);
+        gradient.stops = filled
+            .into_iter()
+            .enumerate()
+            .map(|(i, offset)| crate::gradient::GradientStop {
+                offset,
+                color: entries[i].1,
+            })
+            .collect();
+    } else {
+        gradient.stops = resolve_gradient_stop_offsets(&entries);
+    }
+    Ok((gradient, length_unresolved))
+}
+
+/// Resolve a UST1 gradients row with `normalizeLayerGradient` stop semantics
+/// for the backgroundLayers path (word 114).
+///
+/// `rect` is the element layout rect `[x, y, w, h]`. px(1) length stops scale
+/// by `1 / linearGradientLineLength(angle, w, h)` for linear gradients or by
+/// `1 / radialGeometryOf(gradient, rect).rx` for radial gradients, matching
+/// JS `normalizeLayerGradient`. When the scale is unusable (zero-size rect)
+/// px stops become omitted positions like JS `hasUsableScale = false`. Units
+/// the kernel cannot resolve (em/rem/vw/vh/ch, linear calc, autoKeyword) fail
+/// closed as unsupported feature 7 instead of silently becoming omitted
+/// positions. Repeating rows fill positions through
+/// [`fill_repeating_stop_positions`].
+pub fn resolve_ust1_layer_gradient(
+    row: &GradientRow,
+    rect: &[f64; 4],
+) -> Result<NormalizedGradient, RowResolveError> {
+    let header = gradient_header(row, true)?;
+    let (gradient, _length_unresolved) = normalize_layer_gradient(row, &header, rect)?;
     Ok(gradient)
+}
+
+fn axis_aligned_gradient_axis(angle_deg: f64) -> bool {
+    let normalized = normalize_gradient_angle(angle_deg);
+    normalized <= 1e-6
+        || (normalized - 90.0).abs() <= 1e-6
+        || (normalized - 180.0).abs() <= 1e-6
+        || (normalized - 270.0).abs() <= 1e-6
+}
+
+fn repeating_epsilon() -> f64 {
+    1e-9
+}
+
+/// One backgroundLayers gradient layer emission plan: the normalized gradient
+/// (stops/angle/kind), the item `flags` (`INSTANCE_FLAG_GRADIENT_REPEAT` for
+/// repeating layers) and an optional radial geometry override (scaled radial
+/// repeating layers scale `rx`/`ry` by the cycle period).
+#[derive(Debug, Clone, PartialEq)]
+pub struct BackgroundGradientLayer {
+    pub gradient: NormalizedGradient,
+    pub flags: u32,
+    pub geometry: Option<[f64; 4]>,
+}
+
+fn background_gradient_layer_from_row(
+    row: &GradientRow,
+    rect: &[f64; 4],
+    rounded_corners: bool,
+) -> Result<BackgroundGradientLayer, RowResolveError> {
+    let header = gradient_header(row, true)?;
+    let (gradient, length_unresolved) = normalize_layer_gradient(row, &header, rect)?;
+    if !gradient.repeating {
+        return Ok(BackgroundGradientLayer {
+            gradient,
+            flags: 0,
+            geometry: None,
+        });
+    }
+    let eps = repeating_epsilon();
+    let repeat_flag = crate::INSTANCE_FLAG_GRADIENT_REPEAT;
+    let fallback = |g: NormalizedGradient| BackgroundGradientLayer {
+        gradient: g,
+        flags: repeat_flag,
+        geometry: None,
+    };
+    if length_unresolved {
+        return Ok(fallback(gradient));
+    }
+    let p_first = gradient.stops.first().map(|s| s.offset).unwrap_or(0.0);
+    let p_last = gradient.stops.last().map(|s| s.offset).unwrap_or(0.0);
+    let period = p_last - p_first;
+    if !(period > 0.0) {
+        // JS `fallback('zero-period')`: one repeat-flag item with the stop list.
+        return Ok(fallback(gradient));
+    }
+    if p_first >= -eps && p_last <= 1.0 + eps && period >= 1.0 - eps {
+        // `inBoxOrdered`: one repeating item covering the whole line.
+        if p_last == 1.0 && p_first == 0.0 {
+            return Ok(fallback(gradient));
+        }
+        let clamped: Vec<crate::gradient::GradientStop> = gradient
+            .stops
+            .iter()
+            .map(|s| crate::gradient::GradientStop {
+                offset: s.offset.min(1.0).max(0.0),
+                color: s.color,
+            })
+            .collect();
+        let mut g = gradient;
+        g.stops = clamped;
+        return Ok(fallback(g));
+    }
+    if period >= 1.0 - eps {
+        // `sliceCycleWindow` clipped ramp: outside the slice.
+        return Err(RowResolveError::UnsupportedCode(
+            crate::FEATURE_BG_LAYER_REPEATING_CLIPPED,
+        ));
+    }
+    if gradient.kind == GradientKind::Radial {
+        // Radial repeating: cycle-relative stops + scaled geometry
+        // (`emitPreparedGradientLayer` radial branch, phased or not).
+        let scaled_stops: Vec<crate::gradient::GradientStop> = gradient
+            .stops
+            .iter()
+            .map(|stop| {
+                let mut offset = (stop.offset - p_first) / period;
+                if (offset - 1.0).abs() <= 1e-9 {
+                    offset = 1.0;
+                }
+                if offset.abs() <= 1e-9 {
+                    offset = 0.0;
+                }
+                crate::gradient::GradientStop {
+                    offset: offset.min(1.0).max(0.0),
+                    color: stop.color,
+                }
+            })
+            .collect();
+        let geom = radial_geometry_of(&gradient, rect);
+        let scaled_geometry = [
+            (geom[0] * period).max(0.0001),
+            (geom[1] * period).max(0.0001),
+            geom[2],
+            geom[3],
+        ];
+        let mut g = gradient;
+        g.stops = scaled_stops;
+        return Ok(BackgroundGradientLayer {
+            gradient: g,
+            flags: repeat_flag,
+            geometry: Some(scaled_geometry),
+        });
+    }
+    // Linear repeating, period < 1: angled gradients and rounded corners take
+    // JS's single-item fallback; axis-aligned unrounded gradients tile
+    // (`planRepeatingGradientTiles`), which is outside the slice.
+    if !axis_aligned_gradient_axis(gradient.angle) {
+        return Ok(fallback(gradient));
+    }
+    if rounded_corners {
+        return Ok(fallback(gradient));
+    }
+    Err(RowResolveError::UnsupportedCode(
+        crate::FEATURE_BG_LAYER_REPEATING_TILED,
+    ))
 }
 
 /// Concrete resolved box-shadow layer mirroring `normalizeShadowLayer`: blur
@@ -462,17 +718,71 @@ fn shadow_color(raw: [f32; 4]) -> [f64; 4] {
     }
 }
 
-/// Resolve a UST1 shadows row (table 1) into the box-shadow layer list,
-/// mirroring `v2ShadowLayerSplit` + `normalizeShadowLayers`.
+/// Concrete resolved text-shadow layer mirroring `normalizeTextShadowLayers`:
+/// blur clamped `>= 0`, color clamped 0..1 with invalid color falling back to
+/// `[0, 0, 0, 1]`, layers whose alpha is `<= 0` dropped.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResolvedTextShadowLayer {
+    pub x: f64,
+    pub y: f64,
+    pub blur: f64,
+    pub color: [f64; 4],
+}
+
+/// Split shadow row: box-shadow layers (element paint) and text-shadow layers
+/// (glyph metadata). Target 1 -> box only, target 2 -> text only, target 3 ->
+/// first `boxLayers` box, next `textLayers` text.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ResolvedShadowRow {
+    pub box_layers: Vec<ResolvedShadowLayer>,
+    pub text_layers: Vec<ResolvedTextShadowLayer>,
+}
+
+fn text_shadow_layer(layer: &audit_ust1::ShadowLayer) -> Option<ResolvedTextShadowLayer> {
+    let color = shadow_text_color(layer.color);
+    if !(color[3] > 0.0) {
+        return None;
+    }
+    Some(ResolvedTextShadowLayer {
+        x: layer.offset_x as f64,
+        y: layer.offset_y as f64,
+        blur: (layer.blur as f64).max(0.0),
+        color,
+    })
+}
+
+fn shadow_text_color(raw: [f32; 4]) -> [f64; 4] {
+    let values = [
+        raw[0] as f64,
+        raw[1] as f64,
+        raw[2] as f64,
+        raw[3] as f64,
+    ];
+    if values.iter().all(|v| v.is_finite()) {
+        [
+            clamp01(values[0]),
+            clamp01(values[1]),
+            clamp01(values[2]),
+            clamp01(values[3]),
+        ]
+    } else {
+        [0.0, 0.0, 0.0, 1.0]
+    }
+}
+
+/// Resolve a UST1 shadows row (table 1) into the box-shadow and text-shadow
+/// layer lists, mirroring `v2ShadowLayerSplit` + `normalizeShadowLayers` /
+/// `normalizeTextShadowLayers`.
 ///
-/// Split rules: target 1 (`box`) uses every layer; target 2 (`text`) carries
-/// no box layers; target 3 (`combined`) takes the first `boxLayers` entries as
-/// box layers and the next `textLayers` entries as text layers. Text-shadow
-/// layers are glyph paint metadata outside this item slice, so any row that
-/// carries text layers (target 2, or target 3) fails closed as unsupported
-/// feature 2; an unknown target or inconsistent `combined` counts is a
-/// protocol error.
-pub fn resolve_ust1_shadow(row: &ShadowsRow) -> Result<Vec<ResolvedShadowLayer>, RowResolveError> {
+/// Split rules: target 1 (`box`) uses every layer as box layers; target 2
+/// (`text`) carries text layers only (box layer list empty); target 3
+/// (`combined`) takes the first `boxLayers` entries as box layers and the next
+/// `textLayers` entries as text layers. An unknown target or inconsistent
+/// `combined` counts is a protocol error (`shadow-row-invalid`). Box layers
+/// clamp blur `>= 0` and fall back to `[0, 0, 0, 0.5]` on non-finite color;
+/// text layers clamp blur `>= 0`, clamp color 0..1 and drop layers with
+/// alpha `<= 0` (CSS text-shadow has no spread / inset).
+pub fn resolve_ust1_shadow(row: &ShadowsRow) -> Result<ResolvedShadowRow, RowResolveError> {
     let (box_count, text_count) = match row.target {
         1 => (row.layers.len(), 0usize),
         2 => (0usize, row.layers.len()),
@@ -489,13 +799,10 @@ pub fn resolve_ust1_shadow(row: &ShadowsRow) -> Result<Vec<ResolvedShadowLayer>,
         }
         _ => return Err(RowResolveError::Protocol("shadow-row-invalid")),
     };
-    if text_count > 0 {
-        return Err(RowResolveError::Unsupported);
-    }
-    let mut out = Vec::with_capacity(box_count);
+    let mut box_layers = Vec::with_capacity(box_count);
     for layer in &row.layers[..box_count] {
         let blur = (layer.blur as f64).max(0.0);
-        out.push(ResolvedShadowLayer {
+        box_layers.push(ResolvedShadowLayer {
             x: layer.offset_x as f64,
             y: layer.offset_y as f64,
             blur,
@@ -504,27 +811,252 @@ pub fn resolve_ust1_shadow(row: &ShadowsRow) -> Result<Vec<ResolvedShadowLayer>,
             inset: layer.inset,
         });
     }
-    Ok(out)
+    let mut text_layers = Vec::with_capacity(text_count);
+    for layer in &row.layers[box_count..box_count + text_count] {
+        if let Some(text_layer) = text_shadow_layer(layer) {
+            text_layers.push(text_layer);
+        }
+    }
+    Ok(ResolvedShadowRow {
+        box_layers,
+        text_layers,
+    })
 }
 
-/// Resolve a UST1 backgroundLayers row (table 6) into its gradient layer list
-/// in CSS layer order (index 0 = topmost, painted last), mirroring
-/// `legacyBackgroundLayersFromV2Row` + `normalizeLayerGradient`.
+const FILTER_KIND_BLUR: u32 = 1;
+const FILTER_KIND_BRIGHTNESS: u32 = 2;
+const FILTER_KIND_CONTRAST: u32 = 3;
+const FILTER_KIND_GRAYSCALE: u32 = 4;
+const FILTER_KIND_INVERT: u32 = 5;
+const FILTER_KIND_OPACITY: u32 = 6;
+const FILTER_KIND_SATURATE: u32 = 7;
+const FILTER_KIND_SEPIA: u32 = 8;
+const FILTER_KIND_HUE_ROTATE: u32 = 9;
+const FILTER_KIND_URL: u32 = 10;
+const FILTER_KIND_DROP_SHADOW: u32 = 11;
+
+/// Exact identity test for the `hue-rotate` color matrix at `deg` degrees,
+/// computed with the same f64 formula as JS `filterMatrixFor('hue-rotate')`
+/// (`src/air-composite/filters.mjs`) and compared exactly against the identity
+/// matrix + zero offset like `isIdentityFilterStep`.
+fn hue_rotate_is_identity(deg: f64) -> bool {
+    const LUMA_R: f64 = 0.2126;
+    const LUMA_G: f64 = 0.7152;
+    const LUMA_B: f64 = 0.0722;
+    let rad = (deg * std::f64::consts::PI) / 180.0;
+    let cos = rad.cos();
+    let sin = rad.sin();
+    let matrix = [
+        LUMA_R + cos * (1.0 - LUMA_R) - sin * LUMA_R,
+        LUMA_G - cos * LUMA_G - sin * LUMA_G,
+        LUMA_B - cos * LUMA_B + sin * (1.0 - LUMA_B),
+        LUMA_R - cos * LUMA_R + sin * 0.143,
+        LUMA_G + cos * (1.0 - LUMA_G) + sin * 0.140,
+        LUMA_B - cos * LUMA_B - sin * 0.283,
+        LUMA_R - cos * LUMA_R - sin * (1.0 - LUMA_R),
+        LUMA_G - cos * LUMA_G + sin * LUMA_G,
+        LUMA_B + cos * (1.0 - LUMA_B) + sin * LUMA_B,
+    ];
+    matrix == [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
+}
+
+/// Classify one filter step against the kernel's item-row representation.
 ///
-/// Only kind 2 (`gradient`) layers whose `gradientRef` resolves to a supported
-/// non-repeating linear / default-radial gradient are in slice; stop offsets
-/// follow the layer semantics of [`resolve_ust1_layer_gradient`] (px length
-/// stops scale against `rect`, the element layout rect). Image/url layers
-/// (need the host resource map + texture pages), color/text layer kinds (not
-/// decoded by the JS v2 row decoder) and repeating / conic / non-default
-/// radial gradients fail closed as unsupported feature 7. A gradient ref that
-/// points outside the gradients table is a protocol error; an empty layer list
+/// Representable: `blur` (kind 1) and color-matrix/opacity steps whose
+/// `filterMatrixFor` output is the exact identity (`opacity` combiner alpha
+/// 1). Everything else fails closed with an explicit feature code:
+/// `url()` -> `FEATURE_FILTER_URL`, `drop-shadow()` ->
+/// `FEATURE_FILTER_DROP_SHADOW`, any non-identity color-matrix/opacity step ->
+/// `FEATURE_FILTER_COMPOSITE` (step matrices / filter-alpha are outside the
+/// 72-float item row).
+fn check_filter_step_representable(step: &FilterStep) -> Result<(), RowResolveError> {
+    let v = step.value as f64;
+    let composite = || Err(RowResolveError::UnsupportedCode(crate::FEATURE_FILTER_COMPOSITE));
+    match step.kind {
+        FILTER_KIND_BLUR => Ok(()),
+        FILTER_KIND_BRIGHTNESS => {
+            if v.max(0.0) == 1.0 {
+                Ok(())
+            } else {
+                composite()
+            }
+        }
+        FILTER_KIND_CONTRAST => {
+            let scaled = v.max(0.0);
+            let offset = 0.5 - 0.5 * scaled;
+            if scaled == 1.0 && offset == 0.0 {
+                Ok(())
+            } else {
+                composite()
+            }
+        }
+        FILTER_KIND_GRAYSCALE | FILTER_KIND_SEPIA => {
+            if clamp01(v) == 0.0 {
+                Ok(())
+            } else {
+                composite()
+            }
+        }
+        FILTER_KIND_INVERT => {
+            if clamp01(v) == 0.0 {
+                Ok(())
+            } else {
+                composite()
+            }
+        }
+        FILTER_KIND_OPACITY => {
+            if clamp01(v) == 1.0 {
+                Ok(())
+            } else {
+                composite()
+            }
+        }
+        FILTER_KIND_SATURATE => {
+            if v.max(0.0) == 1.0 {
+                Ok(())
+            } else {
+                composite()
+            }
+        }
+        FILTER_KIND_HUE_ROTATE => {
+            if hue_rotate_is_identity(v) {
+                Ok(())
+            } else {
+                composite()
+            }
+        }
+        FILTER_KIND_URL => Err(RowResolveError::UnsupportedCode(crate::FEATURE_FILTER_URL)),
+        FILTER_KIND_DROP_SHADOW => {
+            Err(RowResolveError::UnsupportedCode(crate::FEATURE_FILTER_DROP_SHADOW))
+        }
+        _ => Err(RowResolveError::Protocol("filter-row-invalid")),
+    }
+}
+
+/// Resolve a UST1 filters row (table 4, word 112) to the element filter
+/// composite item payload: `Some(blurPx)` where `blurPx` is the sum of the
+/// positive blur radii (JS `buildElementFilterState` `blurPxSum`, mirroring
+/// `buildFilterState({ functions, blurPx })`), or `None` when JS emits no
+/// filter item (no paint work: e.g. only identity steps, `blur(0)`).
+///
+/// Non-representable functions return `UnsupportedCode` with the explicit
+/// feature codes described on [`check_filter_step_representable`]; the first
+/// unsupported step in chain order decides the code.
+pub fn resolve_ust1_filter(row: &FilterRow) -> Result<Option<f64>, RowResolveError> {
+    let mut blur_sum = 0.0f64;
+    for step in &row.steps {
+        check_filter_step_representable(step)?;
+        if step.kind == FILTER_KIND_BLUR {
+            let value = step.value as f64;
+            if value.is_finite() && value > 0.0 {
+                blur_sum += value;
+            }
+        }
+    }
+    Ok(if blur_sum > 0.0 { Some(blur_sum) } else { None })
+}
+
+/// Resolve a UST1 backdropFilters row (table 5, word 113) to the backdrop
+/// blur radius mirroring JS `backdropBlurFromFilterChain`: root sum of squares
+/// of the positive blur radii (`sqrt(sum(v^2))`), `None` when zero / no
+/// positive blur (no `BACKDROP_BLUR` item). Step representability uses the
+/// same rules as [`resolve_ust1_filter`].
+pub fn resolve_ust1_backdrop_filter(row: &FilterRow) -> Result<Option<f64>, RowResolveError> {
+    let mut sum_squares = 0.0f64;
+    for step in &row.steps {
+        check_filter_step_representable(step)?;
+        if step.kind == FILTER_KIND_BLUR {
+            let value = step.value as f64;
+            if value.is_finite() && value > 0.0 {
+                sum_squares += value * value;
+            }
+        }
+    }
+    Ok(if sum_squares > 0.0 {
+        Some(sum_squares.sqrt())
+    } else {
+        None
+    })
+}
+
+/// Typography fields a UST1 textExtras row (table 9, word 117) contributes to
+/// the glyph slice: the style-level text stroke (`hasTextStroke` width > 0 /
+/// alpha > 0, mirroring `v2TextExtrasRowDecoded`) and text fill color
+/// (`hasTextFillColor`). Other textExtras fields (font family/style/white-space/
+/// word-break/overflow-wrap/flex-basis/font-variant-numeric/fontChainId) are
+/// layout or metadata fields with no slot in the 72-float item row.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ResolvedTextExtras {
+    pub text_stroke: Option<(f64, [f64; 4])>,
+    pub text_fill_color: Option<[f64; 4]>,
+}
+
+fn clamp_text_extra_color(raw: [f32; 4]) -> [f64; 4] {
+    [
+        clamp01(raw[0] as f64),
+        clamp01(raw[1] as f64),
+        clamp01(raw[2] as f64),
+        clamp01(raw[3] as f64),
+    ]
+}
+
+/// Resolve a UST1 textExtras row into the glyph-relevant fields this slice
+/// carries. A `hasTextStroke` row whose width is `<= 0` or whose clamped alpha
+/// is `<= 0` yields no style stroke (JS `v2TextExtrasRowDecoded` rejects the
+/// row and falls back to legacy extras; the kernel has no extras fallback).
+pub fn resolve_ust1_text_extras(row: &TextExtrasRow) -> ResolvedTextExtras {
+    let text_stroke = if row.has_text_stroke {
+        let width = row.text_stroke_width as f64;
+        let color = clamp_text_extra_color(row.text_stroke_color);
+        if width.is_finite() && width > 0.0 && color[3] > 0.0 {
+            Some((width, color))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let text_fill_color = if row.has_text_fill_color {
+        Some(clamp_text_extra_color(row.text_fill_color))
+    } else {
+        None
+    };
+    ResolvedTextExtras {
+        text_stroke,
+        text_fill_color,
+    }
+}
+
+/// Resolve a UST1 backgroundLayers row (table 6) into its gradient layer
+/// emission plans in CSS layer order (index 0 = topmost, painted last),
+/// mirroring `legacyBackgroundLayersFromV2Row` + `normalizeLayerGradient` +
+/// `emitPreparedGradientLayer`.
+///
+/// Subcase decisions (documented in ABI.md):
+/// - gradient(2) layers with non-repeating linear / default radial geometry:
+///   implemented (stop offsets follow [`resolve_ust1_layer_gradient`]);
+/// - repeating linear / default radial gradient layers: implemented for the
+///   single-item branches (`inBoxOrdered`, zero-period fallback, radial scaled
+///   stops + geometry, angled / rounded-corner single-item fallback); the
+///   multi-item tiled branch fails closed `FEATURE_BG_LAYER_REPEATING_TILED`
+///   and the clipped cycle-window branch fails closed
+///   `FEATURE_BG_LAYER_REPEATING_CLIPPED`;
+/// - conic gradients fail closed `FEATURE_BG_LAYER_CONIC`; image/url layers
+///   fail closed `FEATURE_BG_LAYER_IMAGE`; color(1)/text(4) layers fail closed
+///   `FEATURE_BG_LAYER_COLOR`; non-default radial geometry and em/rem/vw/vh/
+///   ch/linear stop units keep the generic feature 7 failure.
+///
+/// `rect` is the element layout rect `[x, y, w, h]`; `rounded_corners` is
+/// whether the element resolves any positive box corner radius (JS layer
+/// emitter's rounded-corner repeating fallback). A gradient ref that points
+/// outside the gradients table is a protocol error; an empty layer list
 /// resolves to `None` (no layers path).
 pub fn resolve_ust1_background_layers(
     row: &BackgroundLayersRow,
     gradients: &[GradientRow],
     rect: &[f64; 4],
-) -> Result<Option<Vec<NormalizedGradient>>, RowResolveError> {
+    rounded_corners: bool,
+) -> Result<Option<Vec<BackgroundGradientLayer>>, RowResolveError> {
     if row.layers.is_empty() {
         return Ok(None);
     }
@@ -540,14 +1072,14 @@ pub fn resolve_ust1_background_layers(
                 let Some(gradient_row) = gradients.get(index) else {
                     return Err(RowResolveError::Protocol("background-layers-ref-out-of-range"));
                 };
-                match resolve_ust1_layer_gradient(gradient_row, rect) {
-                    Ok(gradient) if !gradient.repeating => out.push(gradient),
-                    Ok(_) => return Err(RowResolveError::Unsupported),
-                    Err(RowResolveError::Unsupported) => return Err(RowResolveError::Unsupported),
-                    Err(RowResolveError::Protocol(msg)) => return Err(RowResolveError::Protocol(msg)),
-                }
+                out.push(background_gradient_layer_from_row(
+                    gradient_row,
+                    rect,
+                    rounded_corners,
+                )?);
             }
-            1 | 3 | 4 => return Err(RowResolveError::Unsupported),
+            1 | 4 => return Err(RowResolveError::UnsupportedCode(crate::FEATURE_BG_LAYER_COLOR)),
+            3 => return Err(RowResolveError::UnsupportedCode(crate::FEATURE_BG_LAYER_IMAGE)),
             _ => return Err(RowResolveError::Unsupported),
         }
     }

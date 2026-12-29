@@ -14,6 +14,12 @@ No runtime wiring: `src/air-runtime/render-plan.mjs`, `src/air-render/batch.mjs`
 and the renderer are untouched. The crate is consumed only by its own Node
 parity/ABI tests under `test/air-render-plan-kernel/`.
 
+M231 (Phase 4b next families, 2026-12-30) extends the `abi-v2` feature (export
+surface and behavior of the feature-off v1 artifact unchanged) with
+filters/backdropFilters composite items (words 112/113), text-shadow targets
+2/3, textExtras glyph stroke/fill (word 117), repeating backgroundLayers
+single-item branches and the text-shadow output table — see "ABI v2" below.
+
 ## Reference JS parity targets
 
 All parity checks compare against the live JS implementation:
@@ -195,9 +201,9 @@ the plan interns no stops). The parity harness maps a 0-based JS
      validate their transform row fail-closed, mirroring the gradient row
      behavior.
 3. **Box paint** (`paintBoxSurface` combined path, no shadows / background
-   layers / images / filters in the v1 slice; shadows and gradient
-   backgroundLayers are enabled under Cargo feature `abi-v2`, see "ABI v2"
-   below):
+   layers / images / filters in the v1 slice; shadows, backgroundLayers,
+   filters/backdropFilters and text-shadow/textExtras are enabled under Cargo
+   feature `abi-v2`, see "ABI v2" below):
    - `borderVisible = borderWidth > 0 && borderStyle != none && borderColor.a > 0`
    - `bgVisible = bgColor.a > 0`; combined BOX item role `background` (or
      `border` when only the border is visible); when a legacy `GRAD_REF`
@@ -293,22 +299,37 @@ Handle table is a thread-local `RefCell<Vec<Option<RenderSession>>>`; handle
   4 INVALID_ARGUMENT.
 - Unsupported feature codes: 1 = gradient ref (word 108) without any staged
   gradient rows (pre-slice fail-closed behavior), 2 = shadow (word 109) with
-  no staged shadow rows or with text-shadow layers (box layers are supported
-  under `abi-v2` when shadow rows are staged), 3 = transform ref (word 110)
-  without any staged transform rows (pre-slice fail-closed behavior; supported
-  when transform rows are staged), 4 = clipShapes ref (word 111) with no
-  staged rows / unsupported clip kind, 5 = filter ref (word 112), 6 =
-  backdropFilter ref (word 113), 7 = backgroundLayers ref (word 114) with no
-  staged rows or an unsupported layer kind/gradient (gradient layers are
-  supported under `abi-v2`), 8..12 = SideRef words 115..119 (gridTracks,
-  animations, textExtras, tableStyle, images), 13 = non-px border width unit,
-  14 = unknown enum/kind, 15 = visibility hidden/collapse.
+  no staged shadow rows or a malformed/unsupported shadow row (box and
+  text-shadow targets 1/2/3 are supported under `abi-v2` when shadow rows are
+  staged), 3 = transform ref (word 110) without any staged transform rows
+  (pre-slice fail-closed behavior; supported when transform rows are staged),
+  4 = clipShapes ref (word 111) with no staged rows / unsupported clip kind,
+  5 = filter ref (word 112) with no staged rows, 6 = backdropFilter ref
+  (word 113) with no staged rows, 7 = backgroundLayers ref (word 114) with no
+  staged rows or an unsupported layer kind/gradient (gradient layers and the
+  repeating single-item branches are supported under `abi-v2`), 8..12 =
+  SideRef words 115..119 (gridTracks, animations, textExtras, tableStyle,
+  images; words 112/113/117 are consumed under `abi-v2`), 13 = non-px border
+  width unit, 14 = unknown enum/kind, 15 = visibility hidden/collapse.
+  `abi-v2` explicit sub-family codes: 16 = filter/backdropFilter `url()` step
+  (`FEATURE_FILTER_URL`), 17 = `drop-shadow()` step
+  (`FEATURE_FILTER_DROP_SHADOW`), 18 = non-identity color-matrix / opacity
+  step (`FEATURE_FILTER_COMPOSITE`), 19 = backgroundLayers conic gradient
+  (`FEATURE_BG_LAYER_CONIC`), 20 = backgroundLayers image/url layer
+  (`FEATURE_BG_LAYER_IMAGE`), 21 = backgroundLayers solid color/text layer
+  (`FEATURE_BG_LAYER_COLOR`), 22 = backgroundLayers repeating tiled linear
+  layer (`FEATURE_BG_LAYER_REPEATING_TILED`), 23 = backgroundLayers repeating
+  clipped cycle-window layer (`FEATURE_BG_LAYER_REPEATING_CLIPPED`),
+  24 = element opacity < 1 with a filter/backdrop-filter isolation trigger
+  (`FEATURE_GROUP_ISOLATION`).
 - Protocol error codes added in v2: `gradient-ref-out-of-range`,
   `gradient-row-invalid`, `gradient-descriptor-invalid`,
   `gradient-stop-range-out-of-bounds`, `gradient-stop-row-invalid`.
 - Protocol error codes added in v3: `transform-ref-out-of-range`,
   `transform-row-invalid`, `transform-origin-invalid`,
   `transform-baked-shift-not-translation`.
+- Protocol error codes added under `abi-v2` (M231): `filter-ref-out-of-range`,
+  `backdrop-filter-ref-out-of-range`, `text-extras-ref-out-of-range`.
 
 ### Export list (43 functions; plus `memory`, `__data_end`, `__heap_base`)
 
@@ -439,7 +460,8 @@ record or the already-resolved pure-translation matrix, and set
 - `air_render_item_count(h)`, `air_render_items_ptr(h)` — flat f32 rows, stride
   72; offsets are constants in `src/lib.rs` (`ITEM_OFF_*`) and mirrored in
   `test/air-render-plan-kernel/helpers.mjs`. Fields: kind, role (1 background,
-  2 border, 3 glyph, 4 gradient), nodeId, rect(4), radius(4), color(4),
+  2 border, 3 glyph, 4 gradient, 5 shadow, 6 backdrop-blur, 7 filter), nodeId,
+  rect(4), radius(4), color(4),
   borderColor(4),
   borderWidth, clip present+rect(4), textureRef (word 67 present flag; raw
   numeric value in word 25), texOrAtlasPage,
@@ -497,17 +519,21 @@ record or the already-resolved pure-translation matrix, and set
 These are not implemented and must fail closed or be supplied by a later
 slice; they are listed so no caller mistakes the prototype for full parity:
 
-- **Plan features**: text shadows (`text-shadow` layers in shadow rows target
-  text/combined fail closed feature 2; glyph items carry no `textShadow`
-  metadata), repeating background-layer gradients and url/image background
-  layers (`backgroundLayers` kinds 3/4, image layers; feature 7), conic
-  gradients (kernel gradient rows only carry linear/radial), gradient
-  descriptors outside the CSS Images 3 keyword / `px` / `%` grammar (e.g.
-  `em`/`rem`/`calc`), `descriptor` strings that are not ASCII, percent/string
-  stop positions (adapter-level normalization), background images /
-  `TEXTURE_QUAD` / `SVG_QUAD`, object-fit, backdrop blur, element filters,
-  group markers (`mixBlendMode` / `isolation` / opacity group FBO semantics —
-  opacity always multiplies per item), 3D/perspective transforms or matrix
+- **Plan features**: glyph/run-level text-shadow overrides (`glyph.textShadow` /
+  run-level lists are not carried by the kernel row inputs; style-level shadow
+  rows target 2/3 drive the text-shadow output table), the full filter
+  `filterState` descriptor (color-matrix steps / filterAlpha) and
+  `plan.filters` / `plan.backdropBlurs` mirrors (only the composite items and
+  the text-shadow table are output), backdrop-filter non-blur functions,
+  repeating background-layer tiling / clipped cycle windows / conic / image /
+  color / text layers (explicit feature codes 19..23), gradient descriptors
+  outside the CSS Images 3 keyword / `px` / `%` grammar (e.g.
+  `em`/`rem`/`calc`), `descriptor` strings that are not ASCII,
+  percent/string stop positions (adapter-level normalization), background
+  images / `TEXTURE_QUAD` / `SVG_QUAD`, object-fit, group markers
+  (`mixBlendMode` / `isolation` / opacity group FBO semantics — opacity
+  always multiplies per item, and opacity < 1 with filter/backdrop triggers
+  fails closed feature 24), 3D/perspective transforms or matrix
   decomposition (the transform row carries a 2D affine
   `[a, b, c, d, tx, ty]` only; percent `translate` coefficients resolve
   against the box, other percentage units stay adapter-normalized),
@@ -522,20 +548,26 @@ slice; they are listed so no caller mistakes the prototype for full parity:
   animations/transitions sampling, ellipsis.
 - **Style inputs**: percent/em/rem/etc. border widths (fail closed with
   feature 13), percentage/raw border radius (numeric px only), `visibility:
-  hidden/collapse` (feature 15), SideRef tables 112/113 and 115..119 (features
-  5/6 and 8..12; under `abi-v2` words 108 gradient, 109 shadow, 110 transform,
-  111 clipShapes and 114 backgroundLayers are consumed), box extras fields
-  not present in the 128-word v2 record (mix-blend, isolation, clip-path,
-  filter, transform-origin tokens, text-decoration, etc.).
+  hidden/collapse` (feature 15), SideRef tables 115, 116, 118, 119 (features
+  8, 9, 11, 12; under `abi-v2` words 108 gradient, 109 shadow, 110 transform,
+  111 clipShapes, 112 filters, 113 backdropFilters, 114 backgroundLayers and
+  117 textExtras are consumed), box extras fields not present in the 128-word
+  v2 record (mix-blend, isolation, clip-path, filter, transform-origin tokens,
+  text-decoration, etc.).
   Gradient refs: inline gradient objects are adapter-interned rows; the
   kernel's `auxHandle` is the resolver handle (`word 108 - 1`), not `-1`.
   Transform refs: transform records are adapter-interned transform rows
   (word 110 = row id + 1); `transform-origin` must be carried in that row.
-  Shadow refs: box-shadow rows are adapter-interned UST1 shadow rows (word 109
-  = row id + 1); text-shadow layers are outside the slice (feature 2).
+  Shadow refs: shadow rows are adapter-interned UST1 shadow rows (word 109 =
+  row id + 1) covering box targets 1, text target 2 and combined target 3;
+  text-shadow layers surface through the text-shadow output table.
   Background layer refs: UST1 backgroundLayers rows (word 114 = row id + 1)
-  support non-repeating gradient layers only; url/image/color/text layers
-  fail closed feature 7.
+  support gradient layers (non-repeating and the repeating single-item
+  branches); url/image/color/text layers fail closed feature 20/21.
+  Filter refs: UST1 filters rows (word 112 = row id + 1) support blur + exact
+  identity steps; backdropFilters rows (word 113 = row id + 1) derive the
+  backdrop blur RSS. textExtras rows (word 117 = row id + 1) supply the
+  style-level glyph stroke/fill fallback.
 - **Text**: text-only runs without glyphs emit nothing; `textRuns`,
   `textDecorations`, `selectionHighlights` mirrors are not produced; run text
   string is not carried; inherited style-level text stroke and run-level
@@ -548,11 +580,13 @@ slice; they are listed so no caller mistakes the prototype for full parity:
 - **Mirrors/metadata**: `boxes`, `textRuns`, `images`, `backdropBlurs`,
   `filters`, `groups`, `backgroundLayers`, `backgroundClipText`,
   `texturePages`, `nodeParentIds`, `nodeClipShapes` are not produced; the
-  gradient table IS produced (`air_render_grad_table_*`) and the per-item
+  gradient table IS produced (`air_render_grad_table_*`), the per-item
   transform matrix/origin table IS produced (`air_render_item_matrices_ptr`,
-  mirroring `aMatLoc1` / `aMatLoc2`), while `boxes`
-  mirrors and `plan.gradTable` metadata beyond data/width/stopCount/usedTexels/
-  version (e.g. builder reuse across frames) are not modelled.
+  mirroring `aMatLoc1` / `aMatLoc2`), and the text-shadow layer table IS
+  produced (`air_render_text_shadow_count` / `_ptr`, mirroring glyph
+  `item.textShadow`), while `boxes` mirrors and `plan.gradTable` metadata
+  beyond data/width/stopCount/usedTexels/version (e.g. builder reuse across
+  frames) are not modelled.
 - **Instance/batch prep**: no clip table outside `abi-v2` (legacy rows carry
   `clipRect` only; under `abi-v2` the clip table is produced from word 111
   clipShapes — see Consumption), no draw-plan filtering
@@ -632,6 +666,27 @@ cp crates/audit-render-plan-kernel/target/wasm32-unknown-unknown/release/audit_r
 node --test test/air-render-plan-kernel/*.test.mjs
 ```
 
+M231 (Phase 4b next families, 2026-12-30) rebuilt the committed feature-off
+`dist/audit_render_plan_kernel.wasm` from the current tree: 124,727 B, sha256
+`039e165a78d31c068bac018e9f45a008d60b89e7b01544aa98c1102b2500cb53`, 0 imports,
+46 exports (43 functions + `memory` / `__data_end` / `__heap_base`); identical
+across two fresh `CARGO_TARGET_DIR` offline `--locked` release rebuilds (the
+pre-M231 committed artifact was 124,754 B, sha256
+`a40fdd62fb5624661356ab73309a6daae3cfff2ad4e3a0be7ca2f041936dd8d7`; behavior
+is unchanged, the byte difference is codegen from the shared source changes
+that compile away under the feature-off configuration; size/sha are provenance
+only — no exact pin is asserted by tests). The M231 feature-on parity artifact
+(not committed; built for `test/air-render-plan-kernel/abi-v2*.test.mjs`) is
+277,775 B, sha256
+`152673aa30f03c9fb6894c81f3f727d2730c81835d456bd6713da6ce87a2e3ce`, 0 imports,
+55 exports (52 functions: v1 43 + Phase 4 7 + text-shadow output 2), also
+byte-identical across two fresh `CARGO_TARGET_DIR` offline `--locked` release
+rebuilds. The M210 r1 layer-gradient fix (linear
+`linearGradientLineLength` / radial `radialGeometryOf` px-stop scaling) adds
+the libm `sin`/`cos` code for non-axis linear angles, growing the feature-on
+artifact from the M210 first-cut 244,120 B / `17c11740...`; M210 feature-on was
+257,332 B / `4e3536eb0c031b09c07463bbbc5f336c31bc7967ad051df01baa24b902b0cb05`.
+
 Deterministic fuzz / property coverage (M127): `tests/fuzz_property.rs` (fixed
 SplitMix64 seeds, no external crates) drives random StyleRecord rows, gradient
 and transform rows, `gradient::GradientTableBuilder` stop lists, plan builds
@@ -710,8 +765,9 @@ artifact from the M210 first-cut 244,120 B / `17c11740...`.
 All M199 §3 additive exports compile only with `--features abi-v2` (default
 off). With the feature off the crate surface is the v1 43-function / 46-export
 artifact described above and behavior is unchanged. With the feature on the
-namespace keeps `air_render_abi_version() == 3` and adds 7 exports
-(`CAP_RENDER_EXT` 0x800 in the core cutover), 50 functions / 53 exports total:
+namespace keeps `air_render_abi_version() == 3` and adds 9 exports (7 Phase 4
+exports, `CAP_RENDER_EXT` 0x800 in the core cutover, plus the 2 M231
+text-shadow output exports), 52 functions / 55 exports total:
 
 - `air_render_set_side_tables(handle, ptr, word_count) -> u32` — stages a
   complete **non-canonical** UST1 v1 stream (`word_count` = header
@@ -738,9 +794,20 @@ namespace keeps `air_render_abi_version() == 3` and adds 7 exports
 - `air_render_draw_item_count(handle) -> u32` — drawable item count after
   composite-marker exclusion (mirror of `createDrawRenderPlan` `itemCount`).
 - `air_render_draw_items_ptr(handle) -> *const u32` — draw index map
-  `draw_i -> source item row index` (length `draw_item_count`). The slice
-  emits no filter/backdrop/group composite markers (those families stay
-  fail-closed), so the map is the identity over all item rows.
+  `draw_i -> source item row index` (length `draw_item_count`). Composite
+  markers mirroring `createDrawRenderPlan`: `kind = 8` (`BACKDROP_BLUR`) items
+  and `kind = 9` (`LAYER_QUAD`) items with role `filter` (code 7) are excluded
+  from the map; all other items keep their source row index. No group markers
+  are emitted, so with no filter/backdrop items the map is the identity.
+- `air_render_text_shadow_count(handle) -> u32` — text-shadow output row count
+  (M231). Each row is 8 f32 words (`TEXT_SHADOW_STRIDE_FLOATS`):
+  `[itemIndex, x, y, blur, r, g, b, a]`, mirroring JS glyph
+  `item.textShadow` layers (`scaledTextShadows`): layers ordered as authored,
+  `alpha = clamp01(color.a * itemOpacity)`, layers with `alpha <= 0` dropped,
+  `itemIndex` the glyph item row index. 0 when no glyph carries a visible
+  layer; failed builds clear the table.
+- `air_render_text_shadow_ptr(handle) -> *const f32` — text-shadow table
+  payload pointer (gate on count; valid until the next mutating call).
 
 ### Consumption under `abi-v2`
 
@@ -790,25 +857,36 @@ namespace keeps `air_render_abi_version() == 3` and adds 7 exports
   unused columns zero. The owning items get `auxHandle = slot` (overwriting
   the gradient row handle like `packRenderPlan`) and `INSTANCE_FLAGS.CLIP_PATH`
   (bit 7 = 128), so instance `aParams.z/w` and batch `has_clip_path` follow.
-- **Unported families fail closed with existing codes**: filters/backdropFilters
-  (words 112/113 -> features 5/6), gridTracks (115 -> 8), animations (116 -> 9),
-  textExtras (117 -> 10), tableStyles (118 -> 11), images (119 -> 12), with the
-  offending node id in `unsupported_node`. Word 109 (shadows) and word 114
-  (backgroundLayers) are consumed under `abi-v2` (see the two bullets above)
-  and keep their pre-slice fail-closed codes (2 / 7) when the referenced UST1
-  table is empty or no side tables are staged. Text-node own style rows ignore
-  word 114 (like word 111 and word 108, JS `visitTextNode` never reads them);
-  a distinct own style row with word 109 validates the shadow row (box layers
-  are ignored for glyphs; text-shadow layers fail closed feature 2).
+- **Remaining unported families fail closed with existing codes**: gridTracks
+  (word 115 -> feature 8), animations (116 -> 9), tableStyles (118 -> 11),
+  images (119 -> 12), with the offending node id in `unsupported_node`.
+  Words 109 (shadows), 111 (clipShapes), 112 (filters), 113 (backdropFilters),
+  114 (backgroundLayers), 117 (textExtras) are consumed under `abi-v2` and
+  keep their pre-slice fail-closed codes (2 / 4 / 5 / 6 / 7 / 10) when no side
+  tables are staged or the referenced UST1 table is empty. Text-node own style
+  rows ignore words 108/111/112/113/114 (JS `visitTextNode` never reads them
+  and emits no box/composite items for text nodes); an own style row with word
+  109 resolves the shadow row's text half, and word 117 resolves textExtras
+  stroke/fill fallbacks.
 - **Shadows (table 1, word 109)**: a 1-based shadow row id resolves through
-  `resolve_ust1_shadow` mirroring `v2ShadowLayerSplit` + `normalizeShadowLayers`:
-  target 1 (`box`) uses every layer, target 2 (`text`) and target 3 (`combined`)
-  carry text layers and fail closed as `STATUS_UNSUPPORTED_FEATURE` feature 2
-  (text-shadow glyph metadata is outside the 72-float item row); an inconsistent
-  combined row (`boxLayers`/`textLayers` counts) is a protocol error
-  `shadow-row-invalid`. Each box layer decodes `offsetX`/`offsetY`/`blur`
-  (clamped `>= 0`)/`spread`/`color` (clamped 0..1, fallback `[0,0,0,0.5]` on
-  non-finite)/`inset`. Emission mirrors JS `paintBoxSurface`:
+  `resolve_ust1_shadow` mirroring `v2ShadowLayerSplit` + `normalizeShadowLayers`
+  / `normalizeTextShadowLayers`: target 1 (`box`) uses every layer as box
+  layers, target 2 (`text`) carries text layers only (source row for the
+  glyph text-shadow table; an element with target 2 paints no box-shadow
+  items), target 3 (`combined`) takes the first `boxLayers` entries as box
+  layers and the next `textLayers` entries as text layers; an inconsistent
+  combined row (`boxLayers`/`textLayers` counts, unreachable through the
+  validating UST1 encoder) is a protocol error `shadow-row-invalid`. Each box
+  layer decodes `offsetX`/`offsetY`/`blur` (clamped `>= 0`)/`spread`/`color`
+  (clamped 0..1, fallback `[0,0,0,0.5]` on non-finite)/`inset`; text layers
+  decode `x`/`y`/`blur` (clamped `>= 0`)/`color` (clamped 0..1, layers with
+  alpha `<= 0` dropped; CSS text-shadow has no spread/inset). Text layers
+  inherit like JS (`ctx.inheritedTextShadow`: nearest non-empty row wins; an
+  own text-node style row with word 109 overrides the inherited list) and
+  produce one `air_render_text_shadow_*` row per visible glyph layer scaled by
+  the glyph item opacity. Glyph/run-level `textShadow` overrides are not
+  carried by the kernel row inputs (see Gaps). Emission mirrors JS
+  `paintBoxSurface`:
   outer shadows (flags `1` = `OUTER_SHADOW`) emit before the background/border;
   inset shadows (flags `2` = `INSET_SHADOW`) emit above the background/border
   (the legacy single-gradient path keeps its historical pre-gradient inset
@@ -820,16 +898,34 @@ namespace keeps `air_render_abi_version() == 3` and adds 7 exports
   against the active clip. Out-of-range refs are `shadow-ref-out-of-range`.
 - **Background layers (table 6, word 114)**: a 1-based backgroundLayers row id
   resolves through `resolve_ust1_background_layers` mirroring
-  `legacyBackgroundLayersFromV2Row` + `normalizeLayerGradient`. Only kind 2
-  (`gradient`) layers whose `gradientRef` resolves to a supported
-  non-repeating linear / default-geometry radial gradient are in slice;
-  image/url layers (need the host resource map + texture pages), color/text
-  layer kinds (not decoded by the JS v2 row decoder), repeating layer
-  gradients, conic gradients and non-default radial geometry fail closed as
-  `STATUS_UNSUPPORTED_FEATURE` feature 7. Stop offsets follow
-  `normalizeLayerGradient`: percent(2) -> value/100; px(1) length stops scale
-  by `1 / linearGradientLineLength(angle, w, h)` (`|w*sin| + |h*cos|` at the
-  gradient angle) for linear gradients or by
+  `legacyBackgroundLayersFromV2Row` + `normalizeLayerGradient` +
+  `emitPreparedGradientLayer`. Subcase matrix:
+  - gradient(2) layers with non-repeating linear / default-geometry radial
+    gradients: implemented;
+  - repeating linear / default radial gradient layers: implemented for the
+    single-item JS branches — `inBoxOrdered` (stops in `[-eps, 1+eps]` with
+    period `>= 1-eps`; stops clamped to `[0, 1]` unless exact 0..1),
+    zero-period fallback (single stop / non-positive period), radial scaled
+    (period < 1: cycle-relative stops `(offset - pFirst) / period` snapped at
+    `1e-9` and geometry `rx/ry * period`, min `0.0001`), and the angled /
+    rounded-corner single-item fallback (original stops + repeat flag) — with
+    `flags = INSTANCE_FLAG_GRADIENT_REPEAT` (8). Repeating stop positions fill
+    through `fillRepeatingStopPositions` (first 0 / last 1, even interior
+    interpolation, forward clamp, no `[0, 1]` clamp) before branch selection.
+    The multi-item tiled branch (axis-aligned unrounded linear, period < 1)
+    fails closed `FEATURE_BG_LAYER_REPEATING_TILED` (22); the clipped
+    cycle-window branch (period >= 1 with stops outside `[0, 1]`) fails closed
+    `FEATURE_BG_LAYER_REPEATING_CLIPPED` (23);
+  - conic gradients fail closed `FEATURE_BG_LAYER_CONIC` (19); image/url
+    layers (kind 3, need the host resource map + texture pages) fail closed
+    `FEATURE_BG_LAYER_IMAGE` (20); color(1) / text(4) layer kinds (not decoded
+    by the JS v2 row decoder, no legacy extras fallback in the kernel) fail
+    closed `FEATURE_BG_LAYER_COLOR` (21); non-default radial geometry,
+    non-deg angles and em/rem/vw/vh/ch/autoKeyword/linear(8) stop units keep
+    the generic feature 7 failure.
+  Stop offsets follow `normalizeLayerGradient`: percent(2) -> value/100;
+  px(1) length stops scale by `1 / linearGradientLineLength(angle, w, h)`
+  (`|w*sin| + |h*cos|` at the gradient angle) for linear gradients or by
   `1 / radialGeometryOf(gradient, rect).rx` for default radial gradients,
   where `rect` is the element layout rect (so 100x100 linear 180deg with px
   10 / px 50 stops -> offsets `[0.1, 0.5]`); when the scale is unusable
@@ -848,6 +944,77 @@ namespace keeps `air_render_abi_version() == 3` and adds 7 exports
   interned into the `uGradTable` in emission order (alpha scaled by opacity).
   Out-of-range refs are `background-layers-ref-out-of-range`; `box`/`text`
   layer kinds and url/image layers are unsupported subcases (feature 7).
+- **Filters (table 4, word 112)**: a 1-based filters row id resolves through
+  `resolve_ust1_filter` mirroring JS `v2FilterChainFromRow` +
+  `filterChainEntryToCompositeFunction` + `buildElementFilterState` /
+  `buildFilterState` for the item-row-representable subset:
+  - `blur(n)` (kind 1): represented; `blurPx` is the sum of the positive blur
+    radii (JS `buildElementFilterState` `blurPxSum`). When the chain carries
+    no paint work (all blur radii 0 / empty effective chain) JS emits no item
+    and the kernel emits no item; otherwise the element emits one
+    `RENDER_KIND.LAYER_QUAD` (kind 9) role `filter` (code 7) composite item
+    AFTER its own paint and inset shadows (before descendants), with
+    `color = [1, 1, 1, opacity]`, `borderColor` transparent, `borderWidth 0`,
+    `uvRect = DEFAULT_UV`, `auxHandle = -1`, `flags = 0`,
+    `extra = [blurPx, 0, 0, 0]`, resolved element matrix and no transform-origin
+    token (JS emits this item without `transformOrigin`, origin slots `[0, 0]`).
+  - color-matrix / opacity steps (kinds 2..9) are representable only when
+    their JS `filterMatrixFor` output is the exact identity (brightness 1,
+    contrast 1, grayscale 0, invert 0, opacity clamped to 1, saturate 1,
+    sepia 0, hue-rotate with exact identity matrix at 0deg). Identity steps
+    emit no item on their own and do not block a blur item; any non-identity
+    step fails closed `FEATURE_FILTER_COMPOSITE` (18) because the step
+    matrices / `filterAlpha` descriptor has no slot in the 72-float item row.
+  - `url()` (kind 10) fails closed `FEATURE_FILTER_URL` (16);
+    `drop-shadow()` (kind 11) fails closed `FEATURE_FILTER_DROP_SHADOW` (17).
+    The first unsupported step in chain order decides the feature code.
+  - A filter ref with no staged rows / empty filters table keeps feature 5;
+    out-of-range refs are `filter-ref-out-of-range`.
+- **Backdrop filters (table 5, word 113)**: a 1-based backdropFilters row id
+  resolves through `resolve_ust1_backdrop_filter` mirroring JS
+  `backdropBlurFromFilterChain`: `blurPx = sqrt(sum(v^2))` over the positive
+  blur radii; when `> 0` the element emits one `RENDER_KIND.BACKDROP_BLUR`
+  (kind 8) role `backdrop-blur` (code 6) item BEFORE its outer shadows /
+  background / border, with the same composite-item field encoding as the
+  filter item (`extra = [blurPx, 0, 0, 0]`, `color = [1,1,1,opacity]`,
+  `uvRect = DEFAULT_UV`, `auxHandle = -1`, no transform-origin token).
+  Step representability matches the filter rules (blur + exact-identity
+  steps only; url 16, drop-shadow 17, non-identity composite 18); a zero
+  blur RSS emits no item. An empty table / no side tables keeps feature 6;
+  out-of-range refs are `backdrop-filter-ref-out-of-range`.
+- **Group isolation fail-closed**: CSS promotes an element with own
+  `opacity < 1` and a filter/backdrop-filter isolation trigger (itself or a
+  descendant) to a group boundary (`group-open` / `group-close` items +
+  `plan.groups`), which this slice does not emit. A positive-rect element with
+  decoded own opacity `< 1` and either an emitted own filter/backdrop item or
+  any descendant element whose raw style row carries a non-zero word 112/113
+  fails closed with `FEATURE_GROUP_ISOLATION` (24) and the element's node id.
+  The descendant scan is conservative (any non-zero word 112/113, including
+  identity-only chains that JS would not treat as a trigger). Scenes with
+  opacity `< 1` and no filter/backdrop trigger keep the per-item opacity
+  multiplication. Parity fixtures for filter/backdrop items keep element
+  opacity 1.
+- **TextExtras (table 9, word 117)**: a 1-based textExtras row id resolves
+  through `resolve_ust1_text_extras` mirroring `v2TextExtrasRowDecoded` for the
+  glyph-representable fields: style-level text stroke (`hasTextStroke`,
+  width > 0, clamped alpha > 0) and text fill color (`hasTextFillColor`,
+  clamped 0..1). Elements with word 117 propagate stroke/fill to children
+  through the walk context (`ctx.inheritedTextStroke` / `inheritedTextFill`),
+  matching JS `childCtx`; text nodes use own textExtras over the inherited
+  values. On each GLYPH item:
+  - text stroke: a valid glyph-row stroke wins (`glyph.textStroke` ||
+    `run.textStroke` || inherited style stroke); when the glyph row stroke is
+    absent/zero the style stroke is used with `alpha = clamp01(a * opacity)`,
+    dropped when `<= 0`;
+  - text fill: a resolved style fill overrides glyph-row / run colors
+    (`color = clamp01(fill)`, `alpha = clamp01(fill.a * opacity)`), matching
+    JS `glyphFill` precedence over `glyph.color`;
+  - other textExtras fields (textFillColor under `background-clip: text`,
+    `fontVariantNumeric`, `fontStyle`, `whiteSpace`, `wordBreak`,
+    `overflowWrap`, flex-basis, `fontFamilyId`, `fontChainId`) have no slot in
+    the 72-float item row and are consumed without emission effect.
+  A word 117 ref with no staged rows / empty table keeps feature 10;
+  out-of-range refs are `text-extras-ref-out-of-range`.
 - **Legacy compatibility**: `air_render_set_gradients` / `set_transforms`
   remain supported; each replaces its own slice when called after
   `set_side_tables` (a zero-row call overrides that slice to empty), while
@@ -878,7 +1045,8 @@ Protocol error codes added under `abi-v2`: `ust1-empty-stream`,
 `transform-ref-out-of-range`, `gradient-ref-out-of-range`,
 `clip-shape-ref-out-of-range`, `clip-shape-invalid`,
 `shadow-ref-out-of-range`, `shadow-row-invalid`,
-`background-layers-ref-out-of-range`.
+`background-layers-ref-out-of-range`, `filter-ref-out-of-range`,
+`backdrop-filter-ref-out-of-range`, `text-extras-ref-out-of-range`.
 
 Build / verify commands:
 
@@ -887,7 +1055,7 @@ cargo test --offline --locked --manifest-path crates/audit-render-plan-kernel/Ca
 cargo test --offline --locked --features abi-v2 --manifest-path crates/audit-render-plan-kernel/Cargo.toml
 cargo build --offline --locked --release --target wasm32-unknown-unknown --features abi-v2 --manifest-path crates/audit-render-plan-kernel/Cargo.toml
 cp crates/audit-render-plan-kernel/target/wasm32-unknown-unknown/release/audit_render_plan_kernel.wasm out/abi-v2/
-node --test test/air-render-plan-kernel/abi-v2.test.mjs test/air-render-plan-kernel/abi-v2-shadows-bg.test.mjs
+node --test test/air-render-plan-kernel/abi-v2.test.mjs test/air-render-plan-kernel/abi-v2-shadows-bg.test.mjs test/air-render-plan-kernel/abi-v2-filters-text-shadow.test.mjs
 ```
 
 M210 (Phase 4b, 2026-12-30) coverage: `tests/abi_v2.rs` adds
@@ -914,3 +1082,26 @@ tests). Run results at commit time: Rust feature-off 7 + 12 + 21 passed
 21 passed, `node --test test/air-render-plan-kernel/*.test.mjs` 60 passed / 0
 failed (13 new + 47 existing, including the abi-v2 UST1/clip-table parity
 suite).
+
+M231 (Phase 4b next families, 2026-12-30) coverage: `tests/abi_v2.rs` adds
+`filters_and_backdrop_filters_blur_rows_emit_composite_items`,
+`filters_unsupported_functions_fail_closed_with_distinct_codes`,
+`text_shadow_targets_drive_glyph_text_shadow_table`,
+`text_extras_stroke_and_fill_apply_to_glyph_items`,
+`background_layers_repeating_single_item_branches` and
+`opacity_isolates_filter_composites_and_draw_map_skips_markers` (plus updated
+shadow/filter/backgroundLayers negative-matrix expectations for the new
+explicit codes 16..24); `test/air-render-plan-kernel/abi-v2-filters-text-shadow.test.mjs`
+adds 8 JS-oracle tests (blur filter item parity vs `buildRenderPlan`/item
+rows/instances/batches/draw map, identity filter steps, backdrop-filter RSS
+item order, text-shadow targets 2/3 vs glyph `item.textShadow`, textExtras
+stroke/fill inheritance and glyph-stroke precedence, repeating backgroundLayers
+single-item branches, textExtras negative matrix, opacity<1 filter isolation
+code 24); `abi-v2.test.mjs` and `tests/core_embed.rs` export counts move from
+50/53 to 52/55 with `air_render_text_shadow_count` /
+`air_render_text_shadow_ptr`. Run results at commit time: Rust feature-off
+7 (core_embed) + 12 (fuzz) + 21 (plan_slice) passed; Rust feature-on 29
+(abi_v2) + 7 + 12 + 21 passed; `node --test test/air-render-plan-kernel/*.test.mjs`
+68 passed / 0 failed (8 new + 60 existing). Core rebuild
+(`crates/audit-core` feature-on `dist-v2`) follows after merge, out of this
+mission's scope.

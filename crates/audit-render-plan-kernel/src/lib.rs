@@ -33,10 +33,18 @@
 //! transforms / gradients / clipShapes tables into the plan, plus the clip
 //! table (`air_render_clip_table_*`) and draw map (`air_render_draw_item_*`)
 //! outputs. M210 (Phase 4b) also consumes the shadows (word 109, box-shadow
-//! layer lists) and backgroundLayers (word 114, non-repeating gradient layers)
-//! side tables; text-shadow layers, url/image/repeating background layers and
-//! filters/backdropFilters stay typed fail-closed. `air_render_abi_version`
-//! stays 3.
+//! layers) and backgroundLayers (word 114, gradient layers) side tables.
+//! M231 (Phase 4b next families) adds 2 exports
+//! (`air_render_text_shadow_count` / `air_render_text_shadow_ptr`, 52
+//! functions / 55 exports total with `abi-v2` on) and consumes filters /
+//! backdropFilters (words 112/113, composite items for blur + exact-identity
+//! chains), text-shadow targets 2/3 (text-shadow output table), textExtras
+//! (word 117, glyph stroke/fill fallback) and the repeating backgroundLayers
+//! single-item branches; unsupported filter functions, color-matrix filter
+//! steps, conic/image/color/tiled/clipped background layers and opacity<1
+//! filter isolation stay typed fail-closed (features 16..24). Words 115/116/
+//! 118/119 and the remaining sub-families listed in `ABI.md` stay
+//! fail-closed. `air_render_abi_version` stays 3.
 
 pub mod core_embed;
 pub mod gradient;
@@ -112,6 +120,18 @@ pub const WORD_SHADOW_REF: usize = 109;
 /// into the UST1 backgroundLayers table) consumed under Cargo feature `abi-v2`.
 #[cfg(feature = "abi-v2")]
 pub const WORD_BACKGROUND_LAYERS_REF: usize = 114;
+/// StyleRecord v2 word 112: `filters` side-table ref (1-based row id into the
+/// UST1 filters table) consumed under Cargo feature `abi-v2`.
+#[cfg(feature = "abi-v2")]
+pub const WORD_FILTER_REF: usize = 112;
+/// StyleRecord v2 word 113: `backdropFilters` side-table ref (1-based row id
+/// into the UST1 backdropFilters table) consumed under Cargo feature `abi-v2`.
+#[cfg(feature = "abi-v2")]
+pub const WORD_BACKDROP_FILTER_REF: usize = 113;
+/// StyleRecord v2 word 117: `textExtras` side-table ref (1-based row id into
+/// the UST1 textExtras table) consumed under Cargo feature `abi-v2`.
+#[cfg(feature = "abi-v2")]
+pub const WORD_TEXT_EXTRAS_REF: usize = 117;
 
 // Unsupported feature codes (SideRef word 108..119 map to 1..12).
 pub const FEATURE_GRADIENT_TABLE: u32 = 1;
@@ -129,6 +149,38 @@ pub const FEATURE_IMAGES: u32 = 12;
 pub const FEATURE_BORDER_WIDTH_UNIT: u32 = 13;
 pub const FEATURE_UNKNOWN_ENUM: u32 = 14;
 pub const FEATURE_VISIBILITY: u32 = 15;
+/// Filter / backdropFilter chain contains `url()` (host resource map is outside
+/// the item-row slice). Feature `abi-v2`.
+pub const FEATURE_FILTER_URL: u32 = 16;
+/// Filter / backdropFilter chain contains `drop-shadow()` (composite shadow
+/// geometry is outside the item-row slice). Feature `abi-v2`.
+pub const FEATURE_FILTER_DROP_SHADOW: u32 = 17;
+/// Filter / backdropFilter chain contains a non-identity color-matrix or
+/// opacity step whose step matrices / filter alpha are outside the 72-float
+/// item row. Feature `abi-v2`.
+pub const FEATURE_FILTER_COMPOSITE: u32 = 18;
+/// backgroundLayers gradient is a conic gradient (3 / 6) — outside the slice.
+/// Feature `abi-v2`.
+pub const FEATURE_BG_LAYER_CONIC: u32 = 19;
+/// backgroundLayers image/url layer (kind 3) needs the host resource map and
+/// texture pages — outside the slice. Feature `abi-v2`.
+pub const FEATURE_BG_LAYER_IMAGE: u32 = 20;
+/// backgroundLayers solid color (kind 1) / text (kind 4) layer — the JS v2 row
+/// decoder does not decode these kinds and the kernel has no legacy extras
+/// fallback, so they fail closed. Feature `abi-v2`.
+pub const FEATURE_BG_LAYER_COLOR: u32 = 21;
+/// backgroundLayers repeating gradient layer that the JS layer emitter expands
+/// into multiple tiles (axis-aligned linear, unrounded, period < 1) — the
+/// multi-item tiling emission is outside the slice. Feature `abi-v2`.
+pub const FEATURE_BG_LAYER_REPEATING_TILED: u32 = 22;
+/// backgroundLayers repeating gradient layer clipped through the cycle window
+/// (`sliceCycleWindow`, period >= 1 with stops outside [0, 1]) — outside the
+/// slice. Feature `abi-v2`.
+pub const FEATURE_BG_LAYER_REPEATING_CLIPPED: u32 = 23;
+/// Element opacity < 1 combined with a filter / backdrop-filter isolation
+/// trigger (CSS group-boundary semantics; group markers are outside the
+/// slice). Feature `abi-v2`.
+pub const FEATURE_GROUP_ISOLATION: u32 = 24;
 
 // Item output row field offsets (f32 words).
 pub const ITEM_OFF_KIND: usize = 0;
@@ -172,11 +224,22 @@ pub const ROLE_CODE_GLYPH: f64 = 3.0;
 pub const ROLE_CODE_GRADIENT: f64 = 4.0;
 /// Box-shadow item role (JS `role: 'shadow'`).
 pub const ROLE_CODE_SHADOW: f64 = 5.0;
+/// Backdrop-blur composite item role (JS `role: 'backdrop-blur'`).
+pub const ROLE_CODE_BACKDROP_BLUR: f64 = 6.0;
+/// Element filter composite item role (JS `role: 'filter'`).
+pub const ROLE_CODE_FILTER: f64 = 7.0;
 
 pub const KIND_BOX: f64 = 1.0;
 pub const KIND_LINEAR_GRAD: f64 = 2.0;
 pub const KIND_RADIAL_GRAD: f64 = 3.0;
 pub const KIND_GLYPH: f64 = 5.0;
+/// `RENDER_KIND.BACKDROP_BLUR` from `src/air-contracts/instance-layout.mjs`.
+pub const KIND_BACKDROP_BLUR: f64 = 8.0;
+/// `RENDER_KIND.LAYER_QUAD` (element filter composite item).
+pub const KIND_LAYER_QUAD: f64 = 9.0;
+
+/// Text-shadow output table row stride: `[itemIndex, x, y, blur, r, g, b, a]`.
+pub const TEXT_SHADOW_STRIDE_FLOATS: usize = 8;
 
 /// `INSTANCE_FLAGS.GRADIENT_REPEAT` from `src/air-runtime/render-plan.mjs`.
 pub const INSTANCE_FLAG_GRADIENT_REPEAT: u32 = 8;
