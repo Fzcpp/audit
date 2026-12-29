@@ -4,11 +4,12 @@
 //! `rlib` dependency and calls [`init`] at least once. Referencing the crate
 //! pulls in the 43 `#[no_mangle] pub extern "C"` `air_render_*` functions
 //! defined in [`crate::wasm_abi`]; with Cargo feature `abi-v2` (default off)
-//! the 7 Phase 4 additive exports (M199 §3: UST1 side tables, clip table,
-//! draw map) are compiled in as well (50 functions). The linker emits the
-//! combined module's single `memory`, `__data_end` and `__heap_base`, so the
-//! embedded artifact keeps the same 46 exports (53 with `abi-v2`) / 0 imports
-//! contract as the standalone `dist/audit_render_plan_kernel.wasm`.
+//! the 9 additive exports (M199 §3: UST1 side tables, clip table, draw map;
+//! plus the 2 M231 text-shadow output exports) are compiled in as well
+//! (52 functions). The linker emits the combined module's single `memory`,
+//! `__data_end` and `__heap_base`, so the embedded artifact keeps the same
+//! 46 exports (55 with `abi-v2`) / 0 imports contract as the standalone
+//! `dist/audit_render_plan_kernel.wasm`.
 //!
 //! This module defines no `#[no_mangle]` / `#[export_name]` symbols and no
 //! `static mut`; session state lives in the `const`-initialized thread-local

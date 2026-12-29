@@ -45,7 +45,8 @@ default v1 build (`112` exports / ABI 1 / `0x7e`):
   - v2 additive bits: `CAP_TEXT 0x80` (6 layout text-output exports),
     `CAP_HIT_TEST 0x100` (11 `air_hit_*` exports), `CAP_SVG 0x200`
     (9 `air_svg_*` exports), `CAP_ANIM 0x400` (12 `air_anim_*` exports),
-    `CAP_RENDER_EXT 0x800` (7 additive render-plan exports)
+    `CAP_RENDER_EXT 0x800` (9 additive render-plan exports: 7 Phase 4 +
+    the 2 M231 text-shadow output exports)
   - bit 0 and bits 12..31 reserved (must be 0); known mask `0xffe`
     (`KNOWN_CAPABILITIES`), namespace mask `0x71e`
 - 0 imports, one shared `memory`; exactly 159 exports = 156 function exports

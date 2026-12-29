@@ -189,9 +189,10 @@ export const CORE_REQUIRED_EXPORTS = Object.freeze([
 // Core ABI v2 export tables (M199 §7-§8, dual-artifact compatibility period
 // C1). v1 defaults above stay unchanged during the compat period; callers
 // opt into v2 with `options.abi = 2`. v2 is strictly additive over v1:
-//   154 function exports = core 2 + layout 40 (+6) + style 15 + render 50
-//   (+7) + font 15 + hit 11 + svg 9 + anim 12; plus the single `memory`
-//   export = 155 required; memory / __data_end / __heap_base = 157 total.
+//   156 function exports = core 2 + layout 40 (+6) + style 15 + render 52
+//   (+9: 7 Phase 4 + 2 M231 text-shadow) + font 15 + hit 11 + svg 9 +
+//   anim 12; plus the single `memory` export = 157 required; memory /
+//   __data_end / __heap_base = 159 total.
 // ---------------------------------------------------------------------------
 export const CORE_WASM_RELATIVE_PATH_V2 = 'crates/audit-core/dist-v2/audit_core.wasm';
 export const CORE_ABI_VERSION_V2 = 2;
@@ -215,6 +216,8 @@ export const CORE_RENDER_EXPORTS_V2 = Object.freeze([
   'air_render_draw_item_count',
   'air_render_draw_items_ptr',
   'air_render_set_side_tables',
+  'air_render_text_shadow_count',
+  'air_render_text_shadow_ptr',
 ].sort());
 
 export const CORE_HIT_EXPORTS = Object.freeze([
@@ -268,7 +271,7 @@ export const CORE_NAMESPACE_EXPORTS_V2 = Object.freeze({
   anim: CORE_ANIM_EXPORTS,
 });
 
-/** All 154 required v2 function exports. */
+/** All 156 required v2 function exports. */
 export const CORE_FUNCTION_EXPORTS_V2 = Object.freeze([
   ...CORE_CORE_EXPORTS,
   ...CORE_LAYOUT_EXPORTS_V2,
@@ -280,9 +283,9 @@ export const CORE_FUNCTION_EXPORTS_V2 = Object.freeze([
   ...CORE_ANIM_EXPORTS,
 ]);
 
-export const CORE_FUNCTION_EXPORT_COUNT_V2 = 154;
+export const CORE_FUNCTION_EXPORT_COUNT_V2 = 156;
 
-/** The 154 v2 function exports plus the single required `memory` export (155). */
+/** The 156 v2 function exports plus the single required `memory` export (157). */
 export const CORE_REQUIRED_EXPORTS_V2 = Object.freeze([
   ...CORE_FUNCTION_EXPORTS_V2,
   CORE_MEMORY_EXPORT,
@@ -972,7 +975,7 @@ function validateModuleMetadataInternal(module, WA, profile = CORE_ABI_PROFILES[
  * (`air_core_abi_version` / `air_core_capabilities`) still require
  * instantiation and `validateCoreExports`.
  *
- * Options: `abi` selects the profile (1 default: 109 functions; 2: 154
+ * Options: `abi` selects the profile (1 default: 109 functions; 2: 156
  * functions). Returns the validated module for chaining; throws
  * `CoreLoaderError` (`MISSING_EXPORT`, `INVALID_EXPORT_TYPE`,
  * `MISSING_MEMORY`, `MULTIPLE_MEMORIES`, `INVALID_MODULE`).
@@ -1097,7 +1100,7 @@ function callCoreExport(exportsObj, name) {
  * `air_core_capabilities()` bitmask under that profile's known mask.
  *
  * Options: `abi` selects the profile (1 default: 109 functions / abi 1 /
- * caps 0x7e; 2: 154 functions / abi 2 / caps 0xffe).
+ * caps 0x7e; 2: 156 functions / abi 2 / caps 0xffe).
  *
  * Returns `{ exports, memory, capabilities }`; throws `CoreLoaderError`.
  */
@@ -1383,7 +1386,7 @@ async function instantiateCoreAsync(source, WA, opts, profile = CORE_ABI_PROFILE
  *     { instance }`; a Promise result throws `ASYNC_LOAD_REQUIRED`.
  *   - `imports`: wasm import object (default `{}`).
  *   - `abi`: core ABI profile, 1 (default: 109 functions / abi 1 / caps
- *     0x7e) or 2 (154 functions / abi 2 / caps 0xffe).
+ *     0x7e) or 2 (156 functions / abi 2 / caps 0xffe).
  *
  * Returns `{ exports, memory, capabilities }`; throws `CoreLoaderError`.
  */

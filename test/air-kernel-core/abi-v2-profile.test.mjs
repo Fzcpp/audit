@@ -1,8 +1,8 @@
 // M204 ABI v1/v2 dual-profile tests for air-kernel-core (pure JS).
 //
 // Covers the M199 §7-§8 compatibility window on the JS side:
-//   - core-loader.mjs v2 export tables (154 functions / 155 required /
-//     157 total) + CORE_CAPABILITY_BITS_V2 (0xffe) via explicit abi: 2,
+//   - core-loader.mjs v2 export tables (156 functions / 157 required /
+//     159 total) + CORE_CAPABILITY_BITS_V2 (0xffe) via explicit abi: 2,
 //     with v1 defaults (109/112, 0x7e, abi 1) unchanged
 //   - capability-router.mjs v2 caps/namespaces/prefixes (hit/svg/anim) via
 //     explicit abi: 2, v1 defaults unchanged
@@ -105,7 +105,7 @@ function buildCoreExports({ abi = 2, mask = 0xffe, overrides = {}, omit = [] } =
 // Constants and v1 default preservation
 // ---------------------------------------------------------------------------
 
-test('M204 v1 defaults stay unchanged while v2 tables add 45 functions / caps 0xffe', () => {
+test('M204 v1 defaults stay unchanged while v2 tables add 47 functions / caps 0xffe', () => {
   // v1 defaults
   assert.equal(CORE_ABI_VERSION, 1);
   assert.equal(CORE_FUNCTION_EXPORT_COUNT, 109);
@@ -115,18 +115,21 @@ test('M204 v1 defaults stay unchanged while v2 tables add 45 functions / caps 0x
   assert.deepEqual(CORE_NAMESPACES, ['layout', 'style', 'render', 'font']);
   assert.deepEqual(CORE_NAMESPACE_ABI_VERSION, { layout: 2, style: 1, render: 3, font: null });
 
-  // v2 loader tables
+  // v2 loader tables (M234: includes the 2 M231 text-shadow output exports)
   assert.equal(CORE_ABI_VERSION_V2, 2);
-  assert.equal(CORE_FUNCTION_EXPORT_COUNT_V2, 154);
-  assert.equal(CORE_FUNCTION_EXPORTS_V2.length, 154);
-  assert.equal(new Set(CORE_FUNCTION_EXPORTS_V2).size, 154);
-  assert.equal(CORE_REQUIRED_EXPORTS_V2.length, 155);
-  assert.equal(CORE_REQUIRED_EXPORTS_V2[154], 'memory');
+  assert.equal(CORE_FUNCTION_EXPORT_COUNT_V2, 156);
+  assert.equal(CORE_FUNCTION_EXPORTS_V2.length, 156);
+  assert.equal(new Set(CORE_FUNCTION_EXPORTS_V2).size, 156);
+  assert.equal(CORE_REQUIRED_EXPORTS_V2.length, 157);
+  assert.equal(CORE_REQUIRED_EXPORTS_V2[156], 'memory');
   for (const name of CORE_FUNCTION_EXPORTS) assert.ok(CORE_FUNCTION_EXPORTS_V2.includes(name), name);
-  assert.equal(CORE_FUNCTION_EXPORTS_V2.length - CORE_FUNCTION_EXPORTS.length, 45);
+  for (const name of ['air_render_text_shadow_count', 'air_render_text_shadow_ptr']) {
+    assert.ok(CORE_FUNCTION_EXPORTS_V2.includes(name), `core-loader v2 table must contain ${name}`);
+  }
+  assert.equal(CORE_FUNCTION_EXPORTS_V2.length - CORE_FUNCTION_EXPORTS.length, 47);
   assert.deepEqual(Object.keys(CORE_NAMESPACE_EXPORTS_V2).sort(), ['anim', 'font', 'hit', 'layout', 'render', 'style', 'svg']);
   assert.equal(CORE_NAMESPACE_EXPORTS_V2.layout.length, 40);
-  assert.equal(CORE_NAMESPACE_EXPORTS_V2.render.length, 50);
+  assert.equal(CORE_NAMESPACE_EXPORTS_V2.render.length, 52);
   assert.equal(CORE_NAMESPACE_EXPORTS_V2.hit.length, 11);
   assert.equal(CORE_NAMESPACE_EXPORTS_V2.svg.length, 9);
   assert.equal(CORE_NAMESPACE_EXPORTS_V2.anim.length, 12);
@@ -255,13 +258,14 @@ test('M204 core-loader: v2 export validation and loadCoreWasm(abi: 2) while defa
       && err.expected === 1,
   );
 
-  // abi 2 on a v1 module fails closed on the 45 missing exports.
+  // abi 2 on a v1 module fails closed on the 47 missing exports.
   const coreV1 = buildCoreExports({ abi: 1, mask: 0x7e });
   assert.throws(
     () => validateCoreExports(coreV1.exports, { abi: 2 }),
     (err) => {
       assert.ok(err instanceof CoreLoaderError);
       assert.equal(err.code, CORE_LOADER_ERROR.MISSING_EXPORT);
+      assert.equal(err.missing.length, 47);
       assert.ok(err.missing.includes('air_hit_test'));
       assert.ok(err.missing.includes('air_svg_serialize'));
       assert.ok(err.missing.includes('air_anim_sample'));

@@ -251,12 +251,13 @@ export const EXPECTED_EXPORT_COUNT = EXPECTED_EXPORTS.length; // 112
 
 // ---------------------------------------------------------------------------
 // Core ABI v2 profile (M199 §7-§8, dual-artifact compatibility window C1).
-// Additive over v1: every v1 export stays verbatim and 45 new function
-// exports are added (layout +6, render +7, hit 11, svg 9, anim 12) ->
-// 154 functions + memory / __data_end / __heap_base = 157 exports.
+// Additive over v1: every v1 export stays verbatim and 47 new function
+// exports are added (layout +6, render +9 = 7 Phase 4 + 2 M231 text-shadow
+// output exports, hit 11, svg 9, anim 12) -> 156 functions + memory /
+// __data_end / __heap_base = 159 exports.
 // Capability mask 0xffe (bits 1..11): bit7 CAP_TEXT 0x80,
 // bit8 CAP_HIT_TEST 0x100, bit9 CAP_SVG 0x200, bit10 CAP_ANIM 0x400,
-// bit11 CAP_RENDER_EXT 0x800.
+// bit11 CAP_RENDER_EXT 0x800 (9 additive render-plan exports).
 // ---------------------------------------------------------------------------
 export const CAP_TEXT = 0x80;
 export const CAP_HIT_TEST = 0x100;
@@ -279,6 +280,8 @@ const V2_ADDED_FUNCTION_EXPORTS = Object.freeze([
   'air_render_draw_item_count',
   'air_render_draw_items_ptr',
   'air_render_set_side_tables',
+  'air_render_text_shadow_count',
+  'air_render_text_shadow_ptr',
   'air_hit_abi_version',
   'air_hit_hit_count',
   'air_hit_hits_ptr',
@@ -324,7 +327,7 @@ export const EXPECTED_EXPORTS_V2 = Object.freeze([
   Object.freeze({ name: '__heap_base', kind: 'global' }),
 ].map((e) => Object.freeze({ name: e.name, kind: e.kind, namespace: namespaceOf(e.name) })));
 
-export const EXPECTED_EXPORT_COUNT_V2 = EXPECTED_EXPORTS_V2.length; // 157
+export const EXPECTED_EXPORT_COUNT_V2 = EXPECTED_EXPORTS_V2.length; // 159
 
 export const ABI_PROFILES = Object.freeze({
   1: Object.freeze({
@@ -1345,7 +1348,7 @@ async function runAbiProbe(bytes, parsedExports, profile) {
 
 // Evaluate the full gate. Options:
 //   abi        core ABI profile: 1 (default, 112 exports / abi 1 / caps 0x7e)
-//              or 2 (157 exports / abi 2 / caps 0xffe); selects the default
+//              or 2 (159 exports / abi 2 / caps 0xffe); selects the default
 //              expected export table and the ABI probe expectations
 //   expected   normalized expected list (default: profile's pinned table)
 //   inputLabel short label stored in the report (default 'input.wasm')
