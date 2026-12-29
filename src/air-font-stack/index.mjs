@@ -224,11 +224,13 @@ function isHexDigit(ch) {
 }
 
 function isIdentStartChar(ch) {
-  return /^[A-Za-z_\u0080-\uFFFF]$/.test(ch);
+  const cp = ch.charCodeAt(0);
+  return (cp >= 0x41 && cp <= 0x5a) || (cp >= 0x61 && cp <= 0x7a) || cp === 0x5f || cp >= 0x80;
 }
 
 function isIdentChar(ch) {
-  return /^[A-Za-z0-9_\u0080-\uFFFF-]$/.test(ch);
+  const cp = ch.charCodeAt(0);
+  return (cp >= 0x41 && cp <= 0x5a) || (cp >= 0x61 && cp <= 0x7a) || (cp >= 0x30 && cp <= 0x39) || cp === 0x5f || cp === 0x2d || cp >= 0x80;
 }
 
 const WEIGHT_KEYWORDS = Object.freeze({ normal: 400, bold: 700 });
@@ -290,6 +292,8 @@ export const CJK_FALLBACK_FAMILIES = Object.freeze([
   'NSimSun',
   'FangSong',
 ]);
+
+const CJK_FALLBACK_KEYS = Object.freeze(CJK_FALLBACK_FAMILIES.map((family) => family.toLowerCase()));
 
 /**
  * Code point ranges that must route to a CJK-capable face when the primary
@@ -445,6 +449,20 @@ export function resolveGenericFamily(name) {
 
 const CSS_WIDE_FONT_KEYWORDS = new Set(['inherit', 'initial', 'unset', 'revert', 'revert-layer']);
 
+// Bounded parse caches: CSS font-family strings repeat across style
+// resolution, so cache the parsed names (frozen) and the resolveNames
+// entries. Failures are never cached; the bound is a hard cap with
+// clear-on-overflow, mirroring the coverage cache policy.
+const PARSE_CACHE_LIMIT = 1024;
+const parseResultCache = new Map();
+const resolveNamesCache = new Map();
+
+function cacheBounded(map, key, value) {
+  if (map.size >= PARSE_CACHE_LIMIT) map.clear();
+  map.set(key, value);
+  return value;
+}
+
 /**
  * Parse a CSS font-family declaration value into an ordered array of family names.
  *
@@ -463,6 +481,8 @@ const CSS_WIDE_FONT_KEYWORDS = new Set(['inherit', 'initial', 'unset', 'revert',
  * @returns {string[]}
  */
 function parseFontFamilyListInternal(cssValue) {
+  const cached = parseResultCache.get(cssValue);
+  if (cached !== undefined) return cached;
   const source = cssValue;
   const length = source.length;
   let pos = 0;
@@ -618,14 +638,16 @@ function parseFontFamilyListInternal(cssValue) {
     skipWhitespace();
     if (pos >= length) fail('trailing comma in font-family list', pos);
   }
-  return { families, familyKinds };
+  const result = { families: Object.freeze(families), familyKinds: Object.freeze(familyKinds) };
+  cacheBounded(parseResultCache, cssValue, result);
+  return result;
 }
 
 export function parseFontFamilyList(cssValue) {
   if (typeof cssValue !== 'string') {
     throw fontStackError(FONT_STACK_ERROR.INVALID_CSS_VALUE, 'parseFontFamilyList: cssValue must be a string', { valueType: typeof cssValue });
   }
-  return parseFontFamilyListInternal(cssValue).families;
+  return parseFontFamilyListInternal(cssValue).families.slice();
 }
 
 /* -------------------------------------------------------------------------- */
@@ -785,7 +807,7 @@ function catalogFaceDescriptor(family, entry, index, catalogLabel) {
  * @param {object} [catalog]
  * @returns {Array<object>}
  */
-export function facesFromCatalog(catalog = WINDOWS_FONT_CATALOG) {
+function flattenCatalog(catalog) {
   if (!isPlainObject(catalog)) {
     throw fontStackError(FONT_STACK_ERROR.INVALID_CATALOG, 'facesFromCatalog: catalog must be a plain object mapping family names to faces');
   }
@@ -813,6 +835,24 @@ export function facesFromCatalog(catalog = WINDOWS_FONT_CATALOG) {
   return faces;
 }
 
+// Flattened descriptors are cached per catalog object identity (the default
+// Windows catalog is frozen, so this also makes repeated default lookups
+// allocation-free); each call still returns a fresh array copy, and
+// validation failures are never cached.
+const catalogFacesCache = new WeakMap();
+
+export function facesFromCatalog(catalog = WINDOWS_FONT_CATALOG) {
+  if (!isPlainObject(catalog)) {
+    throw fontStackError(FONT_STACK_ERROR.INVALID_CATALOG, 'facesFromCatalog: catalog must be a plain object mapping family names to faces');
+  }
+  let cached = catalogFacesCache.get(catalog);
+  if (cached === undefined) {
+    cached = Object.freeze(flattenCatalog(catalog));
+    catalogFacesCache.set(catalog, cached);
+  }
+  return cached.slice();
+}
+
 /* -------------------------------------------------------------------------- */
 /* Font face weight / style matching                                          */
 /* -------------------------------------------------------------------------- */
@@ -823,23 +863,29 @@ const STYLE_FALLBACK_ORDER = Object.freeze({
   oblique: Object.freeze(['oblique', 'italic', 'normal']),
 });
 
+// styleRank[target][faceStyle] mirrors STYLE_FALLBACK_ORDER without
+// allocating group arrays in matchFontFace.
+const STYLE_RANK = Object.freeze({
+  normal: Object.freeze({ normal: 0, oblique: 1, italic: 2 }),
+  italic: Object.freeze({ italic: 0, oblique: 1, normal: 2 }),
+  oblique: Object.freeze({ oblique: 0, italic: 1, normal: 2 }),
+});
+
+// Per-face normalized {weight, style} memo (validation failures never cached).
+const faceNormCache = new WeakMap();
+
 function weightPreferenceRank(weight, target) {
   if (target >= 400 && target <= 500) {
-    if (weight >= target && weight <= 500) return [0, weight];
-    if (weight < target) return [1, -weight];
-    return [2, weight];
+    if (weight >= target && weight <= 500) return weight - target;
+    if (weight < target) return 2000 + (target - weight);
+    return 4000 + (weight - 500);
   }
   if (target < 400) {
-    if (weight <= target) return [0, -weight];
-    return [1, weight];
+    if (weight <= target) return target - weight;
+    return 2000 + (weight - target);
   }
-  if (weight >= target) return [0, weight];
-  return [1, -weight];
-}
-
-function compareRank(a, b) {
-  if (a[0] !== b[0]) return a[0] - b[0];
-  return a[1] - b[1];
+  if (weight >= target) return weight - target;
+  return 2000 + (target - weight);
 }
 
 function faceWeightValue(face, code) {
@@ -879,37 +925,37 @@ export function matchFontFace(faces, options = {}) {
   const targetStyle = opts.style === undefined ? 'normal' : normalizeStyle(opts.style);
   if (faces.length === 0) return null;
 
-  const candidates = faces.map((face, index) => {
-    if (!isPlainObject(face)) {
-      throw fontStackError(FONT_STACK_ERROR.INVALID_FACE, `matchFontFace: face[${index}] must be a face object`, { index });
-    }
-    return {
-      face,
-      weight: faceWeightValue(face, FONT_STACK_ERROR.INVALID_FACE),
-      style: faceStyleValue(face, FONT_STACK_ERROR.INVALID_FACE),
-    };
-  });
-
-  let group = null;
-  for (const style of STYLE_FALLBACK_ORDER[targetStyle]) {
-    const matchingStyle = candidates.filter((candidate) => candidate.style === style);
-    if (matchingStyle.length > 0) {
-      group = matchingStyle;
-      break;
-    }
-  }
-  if (!group) return null;
-
+  // Validate and normalize each face once per object (WeakMap), so a
+  // repeated resolveChain over the same pool skips re-normalization.
+  // Validation errors are caught on first sight of a bad face and are
+  // never cached; a face mutated after first sight keeps its first
+  // normalized weight/style (frozen catalog faces never mutate).
   let best = null;
-  let bestRank = null;
-  for (const candidate of group) {
-    const rank = weightPreferenceRank(candidate.weight, targetWeight);
-    if (bestRank === null || compareRank(rank, bestRank) < 0) {
-      best = candidate;
+  let bestRank = Infinity;
+  let bestStyleRank = Infinity;
+  for (let index = 0; index < faces.length; index += 1) {
+    const face = faces[index];
+    let normalized = faceNormCache.get(face);
+    if (normalized === undefined) {
+      if (!isPlainObject(face)) {
+        throw fontStackError(FONT_STACK_ERROR.INVALID_FACE, `matchFontFace: face[${index}] must be a face object`, { index });
+      }
+      normalized = {
+        weight: faceWeightValue(face, FONT_STACK_ERROR.INVALID_FACE),
+        style: faceStyleValue(face, FONT_STACK_ERROR.INVALID_FACE),
+      };
+      faceNormCache.set(face, normalized);
+    }
+    const styleRank = STYLE_RANK[targetStyle][normalized.style];
+    if (styleRank > bestStyleRank) continue;
+    const rank = weightPreferenceRank(normalized.weight, targetWeight);
+    if (styleRank < bestStyleRank || rank < bestRank) {
+      best = face;
+      bestStyleRank = styleRank;
       bestRank = rank;
     }
   }
-  return best ? best.face : null;
+  return best;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -1163,6 +1209,10 @@ function validateExplicitFace(face, index) {
   if (file !== undefined && file !== null && (typeof file !== 'string' || file.trim() === '')) {
     throw fontStackError(FONT_STACK_ERROR.INVALID_FACE, `createFontStack: faces[${index}] file must be a non-empty string`, { index });
   }
+  faceNormCache.set(face, {
+    weight: faceWeightValue(face, FONT_STACK_ERROR.INVALID_FACE),
+    style: faceStyleValue(face, FONT_STACK_ERROR.INVALID_FACE),
+  });
   return face;
 }
 
@@ -1328,11 +1378,15 @@ export function createFontStack(options = {}) {
 
   function resolveNames(cssFamilyList) {
     if (typeof cssFamilyList === 'string') {
+      const cached = resolveNamesCache.get(cssFamilyList);
+      if (cached !== undefined) return cached;
       const parsed = parseFontFamilyListInternal(cssFamilyList);
-      return parsed.families.map((name, index) => ({
+      const entries = parsed.families.map((name, index) => Object.freeze({
         name,
         generic: parsed.familyKinds[index] !== 'quoted',
+        lookupKey: name.trim().toLowerCase(),
       }));
+      return cacheBounded(resolveNamesCache, cssFamilyList, Object.freeze(entries));
     }
     if (Array.isArray(cssFamilyList)) {
       return cssFamilyList.map((entry, index) => {
@@ -1343,7 +1397,8 @@ export function createFontStack(options = {}) {
             { index, value: entry },
           );
         }
-        return { name: entry.trim(), generic: true };
+        const name = entry.trim();
+        return { name, generic: true, lookupKey: name.toLowerCase() };
       });
     }
     throw fontStackError(
@@ -1353,14 +1408,29 @@ export function createFontStack(options = {}) {
     );
   }
 
-  function appendFamilyFace(chain, seen, lookup, weight, style) {
-    const familyFaces = facesByFamily.get(lookup.trim().toLowerCase());
+  function appendFamilyFace(chain, seen, key, weight, style) {
+    const familyFaces = facesByFamily.get(key);
     if (!familyFaces || familyFaces.length === 0) return;
     const best = matchFontFace(familyFaces, { weight, style });
     if (best !== null && !seen.has(best)) {
       seen.add(best);
       chain.push(best);
     }
+  }
+
+  function resolveChainInternal(cssFamilyList, weight, style) {
+    const names = resolveNames(cssFamilyList);
+    const chain = [];
+    const seen = new Set();
+    for (const entry of names) {
+      let key = entry.lookupKey;
+      if (entry.generic) {
+        const resolved = genericMap.get(key);
+        if (resolved !== undefined) key = resolved.toLowerCase();
+      }
+      appendFamilyFace(chain, seen, key, weight, style);
+    }
+    return chain;
   }
 
   function resolveChain(cssFamilyList, matchOptions = {}) {
@@ -1370,28 +1440,27 @@ export function createFontStack(options = {}) {
     }
     const weight = opts.weight === undefined ? 400 : normalizeWeight(opts.weight);
     const style = opts.style === undefined ? 'normal' : normalizeStyle(opts.style);
-    const names = resolveNames(cssFamilyList);
-    const chain = [];
-    const seen = new Set();
-    for (const { name: rawName, generic: mayResolveGeneric } of names) {
-      const generic = mayResolveGeneric ? (genericMap.get(rawName.trim().toLowerCase()) ?? null) : null;
-      appendFamilyFace(chain, seen, generic === null ? rawName : generic, weight, style);
-    }
-    return chain;
+    return resolveChainInternal(cssFamilyList, weight, style);
   }
 
   // Coverage chain: CSS list faces first, then the CJK fallback order
   // (skipping faces already present). Used by forCodePoint / resolve /
   // segmentRuns so a primary face without CJK coverage still routes CJK
-  // code points to a CJK face present in the pool.
+  // code points to a CJK face present in the pool. Weight/style are
+  // normalized once here instead of once per fallback family.
   function coverageChain(cssFamilyList, matchOptions) {
-    const chain = resolveChain(cssFamilyList, matchOptions);
-    if (!cjkAutoFallback) return chain;
     const opts = matchOptions === undefined ? {} : matchOptions;
+    if (!isPlainObject(opts)) {
+      throw fontStackError(FONT_STACK_ERROR.INVALID_OPTIONS, 'resolveChain: options must be a plain object');
+    }
+    const weight = opts.weight === undefined ? 400 : normalizeWeight(opts.weight);
+    const style = opts.style === undefined ? 'normal' : normalizeStyle(opts.style);
+    const chain = resolveChainInternal(cssFamilyList, weight, style);
+    if (!cjkAutoFallback) return chain;
     if (opts.noCjkAutoFallback) return chain;
     const seen = new Set(chain);
-    for (const family of CJK_FALLBACK_FAMILIES) {
-      appendFamilyFace(chain, seen, family, opts.weight === undefined ? 400 : normalizeWeight(opts.weight), opts.style === undefined ? 'normal' : normalizeStyle(opts.style));
+    for (const key of CJK_FALLBACK_KEYS) {
+      appendFamilyFace(chain, seen, key, weight, style);
     }
     return chain;
   }
@@ -1588,12 +1657,18 @@ export function createFontStack(options = {}) {
     return loop();
   }
 
+  const faceKeyCache = new WeakMap();
+
   function faceKeyOf(face) {
+    const cachedKey = faceKeyCache.get(face);
+    if (cachedKey !== undefined) return cachedKey;
     const family = typeof face.family === 'string' ? face.family.trim() : '';
     const weight = face.weight !== undefined ? face.weight : 400;
     const style = typeof face.style === 'string' ? face.style : 'normal';
     const faceIndex = face.faceIndex !== undefined ? face.faceIndex : 0;
-    return `${family}|${weight}|${style}|${faceIndex}`;
+    const key = `${family}|${weight}|${style}|${faceIndex}`;
+    faceKeyCache.set(face, key);
+    return key;
   }
 
   function forCodePoint(cssFamilyList, matchOptions, codePoint) {
