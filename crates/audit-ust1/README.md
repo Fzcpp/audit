@@ -8,9 +8,13 @@ v2 side tables, one validated UTF-8 string pool, versioned table directory,
 FNV-1a checksum, strict fail-closed decode/validate and deterministic
 canonical sort/dedup.
 
-Stage 0 only: no production wiring, no ABI exports; the crate is an `rlib`
-ready to be linked into `audit-core` and mirrored by the M135 JS UST1 codec
-(`src/air-contracts/ust1-codec.mjs`).
+Stage 0 only: no production wiring. The crate builds as an `rlib` (ready to be
+linked into `audit-core`) and as a standalone `cdylib`
+(`dist/audit_ust1.wasm`) whose minimal `ust1_*` byte-stream ABI exists solely
+for the M168 cross-language parity harness, which drives the Rust codec from
+Node against the M135 JS UST1 codec (`src/air-contracts/ust1-codec.mjs`) —
+see "Cross-language parity" below. The `ust1_*` exports are test-harness-only
+and are not linked into `audit-core` or any runtime bundle.
 
 ## Binary layout (all words are little-endian u32, 4-byte aligned)
 
@@ -195,11 +199,64 @@ canonical masks, strictly ascending rows and strictly ascending strings.
 non-empty header, `TruncatedHeader`); `decode_clearable` maps an empty byte
 slice to `Ok(None)` (clear semantics) while keeping non-empty malformed
 headers as errors. A stream shorter than the full 16-word header plus 72-word
-table directory (word 88) fails with `Truncated { context: "tableDirectory" }`
-even when its header and checksum are valid; every directory entry is read
-through a bounds-checked slice. Every count is checked against limits and
-remaining words before allocation; non-finite f32, invalid bools, unknown
-enums, invalid UTF-8, non-monotonic/out-of-bounds string offsets, non-zero
-padding, duplicate strings/rows, unsorted canonical streams, bad checksum,
-bad header/directory fields, cross-table/StringId refs out of range and
-semantic row violations all fail closed with a typed `Ust1Error`.
+table directory (word 88) fails with `TruncatedTableDirectory` even when its
+header and checksum are valid; every directory entry is read through a
+bounds-checked slice. Every count is checked against limits and remaining
+words before allocation; non-finite f32, invalid bools, unknown enums,
+invalid UTF-8, non-monotonic/out-of-bounds string offsets, non-zero padding,
+duplicate strings/rows, unsorted canonical streams, bad checksum, bad
+header/directory fields, cross-table/StringId refs out of range and semantic
+row violations all fail closed with a typed `Ust1Error`.
+
+Check order and `Display` wording mirror the JS codec so the same corrupt
+input reports the same error class and (except the documented float
+`invalid value` token below) the same message: header identity fields →
+reserved words → `totalWords` → checksum → table count/dir offsets → string
+pool flag consistency → table directory length (`TruncatedTableDirectory`) →
+directory entries/rows → string pool → row validation → per-table duplicate /
+canonical-order checks. `RowCountLimit` renders the `1048576` limit, and
+`TruncatedTableDirectory` renders `truncated UST1 table directory`, matching
+`src/air-contracts/ust1-codec.mjs`. Known residual wording difference: an
+`InvalidValue` on an f32 field renders the f32 bit pattern in Rust
+(`invalid value 1065353216 at …`) while JS renders the JS number
+(`invalid value 1 at …`); the error class and context suffix still align.
+
+## Cross-language parity & wasm ABI (M168)
+
+`crates/audit-ust1/dist/audit_ust1.wasm` is the committed `cdylib` artifact
+(0 imports, 11 functions + `memory`/`__data_end`/`__heap_base`, built from
+this crate's source with `cargo build --release --offline --locked --target
+wasm32-unknown-unknown`). Provenance of the committed bytes: 215,871 B,
+sha256 `ea0192ecc8133846220506ab73dc5a22725ac0778d9f3d1cef3cbe73f4f9ed9a`,
+rustc 1.96.1 (two fresh `CARGO_TARGET_DIR` builds of the same source tree
+were byte-identical). No test pins the exact size/sha; the parity test checks
+structural invariants (0 imports, exact export list, 1024 B < size < 512 KiB).
+
+Minimal byte-stream ABI (`src/wasm_abi.rs`, `#![deny(unsafe_code)]` with the
+`no_mangle` lint allowed only on that module; no raw-pointer reads, the
+staged `Vec<u8>` is read through safe slices):
+
+| export | contract |
+| ------ | -------- |
+| `ust1_abi_version()` | `1` |
+| `ust1_input_ensure_capacity(bytes)` | grow shared staging `Vec<u8>` to `bytes`, returns pointer (null above 64 MiB = `UST1_MAX_WORDS * 4`) |
+| `ust1_input_capacity()` | current staged capacity in bytes |
+| `ust1_output_ptr()` / `ust1_output_len()` | last successful `ust1_encode` output (ptr null when empty) |
+| `ust1_error_ptr()` / `ust1_error_len()` / `ust1_error_class()` | last error `Display` UTF-8 bytes (ptr null when none) and stable class `1..=44` in `error.rs` declaration order, `0` when none |
+| `ust1_encode(input_len, canonical)` | decode staged stream, re-encode: `canonical = 0` preserves stream order (flags bit0 clear), `canonical = 1` emits `encode_canonical`; status `0` ok / `1` codec error / `2` invalid arg |
+| `ust1_decode(input_len)` | strict decode+validate only (output cleared); status `0` ok / `1` error / `2` invalid arg |
+| `ust1_decode_clearable(input_len)` | clear semantics: status `0` decoded / `1` cleared (empty stream) / `2` error / `3` invalid arg |
+
+The ABI is stream-level: it proves decode/validate/re-encode/canonicalize
+parity on wire bytes (non-canonical insertion order vs separate canonical
+form); Rust encode-side document validation and duplicate-row/string dedup on
+raw documents stay covered by `crates/audit-ust1/tests/*` and the JS codec
+tests.
+
+`test/air-ust1/ust1-rust-js-parity.test.mjs` loads this wasm and checks: M144
+golden-corpus UST1 pins (non-canonical + canonical bytes for all fixtures and
+the supplementary rows), insertion-order/canonical separation, an error-class
+matrix covering all 44 `Ust1Error` classes, and deterministic corruption
+sweeps (single-byte flips, word-aligned prefixes, header/directory word
+flips, PRNG fuzz). The UST1 pins live in `test/air-ust1/golden/*.json` and are
+regenerated (never hand-edited) by `node test/air-ust1/generate-golden.mjs`.

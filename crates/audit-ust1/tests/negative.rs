@@ -1761,21 +1761,15 @@ fn short_table_directory_streams_fail_closed() {
     fix_checksum(&mut header_only);
     assert_eq!(
         decode(&header_only),
-        Err(Ust1Error::Truncated {
-            context: "tableDirectory"
-        })
+        Err(Ust1Error::TruncatedTableDirectory)
     );
     assert_eq!(
         decode_clearable(&header_only),
-        Err(Ust1Error::Truncated {
-            context: "tableDirectory"
-        })
+        Err(Ust1Error::TruncatedTableDirectory)
     );
     assert_eq!(
         validate_bytes(&header_only),
-        Err(Ust1Error::Truncated {
-            context: "tableDirectory"
-        })
+        Err(Ust1Error::TruncatedTableDirectory)
     );
 
     // Every valid-checksum word length from 16..=87 must return a typed
@@ -1788,16 +1782,12 @@ fn short_table_directory_streams_fail_closed() {
         assert_eq!(get_word(&cut, 14), compute_checksum(&cut).unwrap());
         assert_eq!(
             decode(&cut),
-            Err(Ust1Error::Truncated {
-                context: "tableDirectory"
-            }),
+            Err(Ust1Error::TruncatedTableDirectory),
             "{words}-word stream"
         );
         assert_eq!(
             decode_clearable(&cut),
-            Err(Ust1Error::Truncated {
-                context: "tableDirectory"
-            }),
+            Err(Ust1Error::TruncatedTableDirectory),
             "{words}-word stream"
         );
     }

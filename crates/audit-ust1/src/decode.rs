@@ -110,11 +110,6 @@ pub fn decode_with_header(bytes: &[u8]) -> Result<DecodedUst1, Ust1Error> {
         return Err(Ust1Error::BadTableDirWords(table_dir_words));
     }
     let table_dir_end = table_dir_offset as usize + table_dir_words as usize;
-    if word_len < UST1_ROWS_BASE_OFFSET_WORDS || word_len < table_dir_end {
-        return Err(Ust1Error::Truncated {
-            context: "tableDirectory",
-        });
-    }
 
     let canonical = flags & FLAG_CANONICAL_SORTED_ROWS != 0;
     let has_pool = flags & FLAG_HAS_STRING_POOL != 0;
@@ -126,15 +121,16 @@ pub fn decode_with_header(bytes: &[u8]) -> Result<DecodedUst1, Ust1Error> {
         return Err(Ust1Error::StringPoolFlagMismatch);
     }
 
+    if word_len < UST1_ROWS_BASE_OFFSET_WORDS || word_len < table_dir_end {
+        return Err(Ust1Error::TruncatedTableDirectory);
+    }
+
     let mut directory: Vec<TableDirEntry> = Vec::with_capacity(UST1_TABLE_COUNT);
     for index in 0..UST1_TABLE_COUNT {
         let base = UST1_HEADER_WORDS + index * UST1_TABLE_DIR_ENTRY_WORDS;
-        let entry =
-            words
-                .get(base..base + UST1_TABLE_DIR_ENTRY_WORDS)
-                .ok_or(Ust1Error::Truncated {
-                    context: "tableDirectory",
-                })?;
+        let entry = words
+            .get(base..base + UST1_TABLE_DIR_ENTRY_WORDS)
+            .ok_or(Ust1Error::TruncatedTableDirectory)?;
         let kind_raw = entry[0];
         if kind_raw as usize != index {
             return Err(Ust1Error::BadTableKind {

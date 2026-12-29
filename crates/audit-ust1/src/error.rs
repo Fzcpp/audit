@@ -2,6 +2,8 @@
 
 use std::fmt;
 
+use crate::constants::UST1_MAX_ROWS_PER_TABLE;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Ust1Error {
     /// Zero-length input to strict `decode`; distinct from a truncated header.
@@ -11,6 +13,9 @@ pub enum Ust1Error {
     UnalignedLength(usize),
     /// Non-empty input shorter than the 16-word header.
     TruncatedHeader,
+    /// Non-empty input shorter than the full 16-word header plus 72-word
+    /// table directory (word 88), even when header and checksum are valid.
+    TruncatedTableDirectory,
     /// Bounds/truncation failure while reading the named field.
     Truncated {
         context: &'static str,
@@ -147,6 +152,7 @@ impl fmt::Display for Ust1Error {
                 write!(f, "UST1 byte length {n} is not a multiple of 4")
             }
             Ust1Error::TruncatedHeader => write!(f, "truncated UST1 header"),
+            Ust1Error::TruncatedTableDirectory => write!(f, "truncated UST1 table directory"),
             Ust1Error::Truncated { context } => write!(f, "truncated UST1 stream at {context}"),
             Ust1Error::BadMagic(v) => write!(f, "bad UST1 magic 0x{v:08x}"),
             Ust1Error::UnsupportedVersion(v) => write!(f, "unsupported UST1 version {v}"),
@@ -199,7 +205,10 @@ impl fmt::Display for Ust1Error {
                 )
             }
             Ust1Error::RowCountLimit { kind, count } => {
-                write!(f, "table {kind} row count {count} exceeds limit")
+                write!(
+                    f,
+                    "table {kind} row count {count} exceeds limit {UST1_MAX_ROWS_PER_TABLE}"
+                )
             }
             Ust1Error::RowCountOverflow { kind, count } => {
                 write!(
