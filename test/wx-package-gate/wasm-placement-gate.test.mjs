@@ -7,6 +7,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 import {
   AUDIT_WASM_MIN_BYTES,
@@ -182,6 +183,12 @@ test('M1460 legacy typora wasm anywhere in the package fails when enabled', () =
   const nestedLegacy = gateFor([...goodFiles(), { path: 'audit-wasm/layout_kernel.wasm', bytes: 733959 }], { requireAuditWasm: true });
   assert.equal(nestedLegacy.pass, false);
   assert.ok(nestedLegacy.failures.some((f) => f.code === 'LEGACY_WASM_PRESENT'));
+
+  // M92: the brotli twin of the legacy artifact is equally forbidden.
+  const legacyBr = gateFor([...goodFiles(), { path: 'audit-wasm/layout_kernel.wasm.br', bytes: 733959 }], { requireAuditWasm: true });
+  assert.equal(legacyBr.pass, false);
+  assert.ok(legacyBr.failures.some((f) => f.code === 'LEGACY_WASM_PRESENT'));
+  assert.equal(isLegacyTyporaWasmPath('audit-wasm/layout_kernel.wasm.br'), true);
 });
 
 test('M1460 FontAsset in main fails; in subpackage passes; disabled keeps legacy verdict', () => {
@@ -257,14 +264,25 @@ test('M1491 dir-level end-to-end via evaluate on a temp package dir (audit-wasm 
     fs.mkdirSync(path.join(tmp, 'audit-wasm'), { recursive: true });
     fs.writeFileSync(path.join(tmp, 'game.js'), Buffer.alloc(100, 0x61));
     fs.writeFileSync(path.join(tmp, 'audit-wasm', 'game.js'), Buffer.alloc(133, 0x62));
-    fs.writeFileSync(path.join(tmp, 'audit-wasm', 'audit_layout_kernel.wasm'), Buffer.alloc(60000, 0x61));
-    fs.writeFileSync(path.join(tmp, 'audit-wasm', 'audit_font_shaper.wasm'), Buffer.alloc(60000, 0x62));
+    // M92: dir inspections carry readable bytes, so the final-form content
+    // check now runs here. Stage the real dist wasm (60,000 B zero stubs no
+    // longer satisfy final-form content) and assert the placement verdict
+    // plus the performed final-form checks.
+    const layoutBytes = fs.readFileSync(path.join(path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..'), 'crates/audit-layout-kernel/dist/audit_layout_kernel.wasm'));
+    const fontBytes = fs.readFileSync(path.join(path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..'), 'crates/audit-font-shaper/dist/audit_font_shaper.wasm'));
+    fs.writeFileSync(path.join(tmp, 'audit-wasm', 'audit_layout_kernel.wasm'), layoutBytes);
+    fs.writeFileSync(path.join(tmp, 'audit-wasm', 'audit_font_shaper.wasm'), fontBytes);
     fs.writeFileSync(path.join(tmp, 'games', 'audit-smoke', 'ui.faf1'), Buffer.alloc(1234, 0x63));
     const ok = evaluateWxPackageSizes(inspectWxPackageDir(tmp), { requireAuditWasm: true });
     assert.equal(ok.pass, true, JSON.stringify(ok.failures));
     assert.equal(ok.auditWasmPlacement.enabled, true);
     assert.ok(ok.actual.mainBytes < 5000, `main must stay tiny: ${ok.actual.mainBytes}`);
-    assert.equal(ok.actual.allSubpackages.find((s) => s.root === 'audit-wasm').bytes, 133 + 60000 + 60000);
+    assert.equal(ok.actual.allSubpackages.find((s) => s.root === 'audit-wasm').bytes, 133 + layoutBytes.length + fontBytes.length);
+    for (const name of ['layout', 'font']) {
+      const check = ok.auditWasmPlacement.checks.find((c) => c.logicalName === name);
+      assert.equal(check.finalForm.performed, true, `${name} final-form must be performed for dir input`);
+      assert.equal(check.finalForm.importCount, 0);
+    }
 
     fs.writeFileSync(path.join(tmp, 'rogue.faf1'), Buffer.alloc(10, 0x64));
     const bad = evaluateWxPackageSizes(inspectWxPackageDir(tmp), { requireAuditWasm: true });

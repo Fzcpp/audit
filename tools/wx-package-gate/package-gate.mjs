@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { gzipSync } from 'node:zlib';
+import { gzipSync, brotliDecompressSync } from 'node:zlib';
 import { TextDecoder } from 'node:util';
 import { fileURLToPath } from 'node:url';
 
@@ -43,6 +43,319 @@ export const AUDIT_WASM_PACKAGE_PATHS = Object.freeze({
 
 export const LEGACY_TYPORA_WASM_BASENAME = 'layout_kernel.wasm';
 
+// M92: pinned final-form export surfaces for the two audit wasm modules.
+// Mirrors src/platform/wx/wx-wasm-loader.mjs (AUDIT_*_EXPORTS /
+// AUDIT_*_REQUIRED_EXPORTS) but stays a self-contained literal: tools/
+// must not import src/ (the wx-build manifest and this gate share the
+// package paths above by literal pinning, and tests pin the export lists
+// to the loader profiles so drift fails loudly). Required exports must be
+// present; the allowed surface is the full pinned list (no unexpected
+// exports). Kinds: everything is a function except `memory` (memory) and
+// the __data_end/__heap_base internal globals (global, allowed but not
+// required).
+function pinnedExports(allNames, requiredNames) {
+  const required = new Set(requiredNames);
+  return Object.freeze({
+    requiredExports: Object.freeze(requiredNames.map((name) => Object.freeze({
+      name,
+      kind: name === 'memory' ? 'memory' : 'function',
+    }))),
+    allowedExports: Object.freeze([...allNames]),
+    requiredNames: Object.freeze([...requiredNames]),
+    allNames: Object.freeze([...allNames]),
+    _requiredSet: required,
+  });
+}
+
+export const AUDIT_WASM_FINAL_FORM = Object.freeze({
+  layout: pinnedExports(
+    ['memory', 'air_layout_abi_version', 'air_layout_apply_delta', 'air_layout_clip_count', 'air_layout_clip_ptr', 'air_layout_input_capacity', 'air_layout_input_ensure_capacity', 'air_layout_input_ptr', 'air_layout_lines_count', 'air_layout_lines_ptr', 'air_layout_lines_stride', 'air_layout_output_count', 'air_layout_output_ptr', 'air_layout_output_stride', 'air_layout_pseudo_count', 'air_layout_pseudo_ptr', 'air_layout_register_font_asset', 'air_layout_relayout', 'air_layout_relayout_viewport', 'air_layout_session_free', 'air_layout_session_new', 'air_layout_set_clip_shapes', 'air_layout_set_pseudo_specs', 'air_layout_set_side_tables', 'air_layout_set_tree', 'air_layout_set_tree_flat_styles', 'air_layout_stage_text_run', 'air_layout_sticky_count', 'air_layout_sticky_ptr', 'air_layout_touched_count', 'air_layout_touched_ptr', 'air_layout_touched_range_count', 'air_layout_touched_range_stride', 'air_layout_touched_ranges_ptr', 'air_layout_touched_stride', '__data_end', '__heap_base'],
+    ['air_layout_abi_version', 'air_layout_apply_delta', 'air_layout_clip_count', 'air_layout_clip_ptr', 'air_layout_input_capacity', 'air_layout_input_ensure_capacity', 'air_layout_input_ptr', 'air_layout_lines_count', 'air_layout_lines_ptr', 'air_layout_lines_stride', 'air_layout_output_count', 'air_layout_output_ptr', 'air_layout_output_stride', 'air_layout_pseudo_count', 'air_layout_pseudo_ptr', 'air_layout_register_font_asset', 'air_layout_relayout', 'air_layout_relayout_viewport', 'air_layout_session_free', 'air_layout_session_new', 'air_layout_set_clip_shapes', 'air_layout_set_pseudo_specs', 'air_layout_set_side_tables', 'air_layout_set_tree', 'air_layout_set_tree_flat_styles', 'air_layout_stage_text_run', 'air_layout_sticky_count', 'air_layout_sticky_ptr', 'air_layout_touched_count', 'air_layout_touched_ptr', 'air_layout_touched_range_count', 'air_layout_touched_range_stride', 'air_layout_touched_ranges_ptr', 'air_layout_touched_stride', 'memory'],
+  ),
+  font: pinnedExports(
+    ['memory', 'fs_advance_of', 'fs_ascender_px', 'fs_check_shaping', 'fs_descender_px', 'fs_fill_advances', 'fs_font_hash', 'fs_glyph_bbox', 'fs_input_capacity', 'fs_input_ensure_capacity', 'fs_input_ptr', 'fs_kern_of', 'fs_line_height_px', 'fs_output_ptr', 'fs_parse_face', 'fs_units_per_em', '__data_end', '__heap_base'],
+    ['fs_input_capacity', 'fs_input_ensure_capacity', 'fs_input_ptr', 'fs_parse_face', 'fs_units_per_em', 'fs_font_hash', 'fs_ascender_px', 'fs_descender_px', 'fs_line_height_px', 'fs_advance_of', 'fs_kern_of', 'fs_output_ptr', 'fs_fill_advances', 'fs_check_shaping', 'memory'],
+  ),
+});
+
+// Resolve the final-form expectation for a logical wasm name. Callers may
+// supply custom expectations via options.wasmFinalForm { layout?, font? },
+// but fail-closed: a custom expectation may only ADD required exports or
+// SHRINK the allowed surface relative to the pinned profile; it may never
+// drop a pinned required export or widen the allowed set (that would be a
+// threshold relaxation). Malformed overrides throw INVALID_ARGUMENTS
+// rather than being silently ignored.
+export function resolveWasmFinalFormExpectation(logicalName, overrides) {
+  const pinned = AUDIT_WASM_FINAL_FORM[logicalName];
+  if (!pinned) {
+    throw new PackageGateError(`unknown audit wasm logical name '${logicalName}' (layout/font only)`, 'INVALID_ARGUMENTS');
+  }
+  if (overrides === undefined || overrides === null) return pinned;
+  if (typeof overrides !== 'object' || Array.isArray(overrides)) {
+    throw new PackageGateError('wasmFinalForm overrides must be an object { requiredExports?, allowedExports? }', 'INVALID_ARGUMENTS');
+  }
+  const normNames = (list, label) => {
+    if (!Array.isArray(list)) throw new PackageGateError(`wasmFinalForm.${label} must be an array`, 'INVALID_ARGUMENTS');
+    const out = [];
+    for (const item of list) {
+      const name = typeof item === 'string' ? item : (item && typeof item === 'object' ? item.name : null);
+      const kind = item && typeof item === 'object' ? (item.kind || null) : null;
+      if (typeof name !== 'string' || name.length === 0) {
+        throw new PackageGateError(`wasmFinalForm.${label} entries must be non-empty names or {name, kind}`, 'INVALID_ARGUMENTS');
+      }
+      out.push({ name, kind });
+    }
+    return out;
+  };
+  let required = pinned.requiredExports.map((r) => ({ name: r.name, kind: r.kind }));
+  let allowed = [...pinned.allowedExports];
+  if (overrides.requiredExports !== undefined) {
+    const extra = normNames(overrides.requiredExports, 'requiredExports');
+    const have = new Set(required.map((r) => r.name));
+    for (const e of extra) {
+      if (!have.has(e.name)) {
+        required.push({ name: e.name, kind: e.kind || 'function' });
+        have.add(e.name);
+      }
+    }
+    // Fail-closed: pinned required exports can never be dropped by an
+    // override (a missing pinned export in the override list is ignored,
+    // i.e. the pin still applies); only additions widen the requirement.
+  }
+  if (overrides.allowedExports !== undefined) {
+    const wanted = normNames(overrides.allowedExports, 'allowedExports').map((e) => e.name);
+    const pinnedSet = new Set(pinned.allowedExports);
+    for (const name of wanted) {
+      if (!pinnedSet.has(name)) {
+        throw new PackageGateError(
+          `wasmFinalForm.allowedExports may only shrink the pinned '${logicalName}' surface; '${name}' is outside the pin (relaxation forbidden)`,
+          'INVALID_ARGUMENTS',
+        );
+      }
+    }
+    // Intersection keeps every pinned-required name allowed even if the
+    // caller shrank aggressively; required presence is enforced above.
+    allowed = pinned.allowedExports.filter((n) => wanted.includes(n) || pinned._requiredSet.has(n));
+  }
+  return Object.freeze({
+    requiredExports: Object.freeze(required.map((r) => Object.freeze(r))),
+    allowedExports: Object.freeze(allowed),
+    requiredNames: Object.freeze(required.map((r) => r.name)),
+    allNames: pinned.allNames,
+    _requiredSet: new Set(required.map((r) => r.name)),
+  });
+}
+
+function readWasmFileBytes(file) {
+  if (!file || typeof file !== 'object') return null;
+  const direct = toUint8Array(file.bytesContent !== undefined ? file.bytesContent : file.content);
+  if (direct) return direct;
+  if (typeof file.readBytes === 'function') {
+    try {
+      const got = toUint8Array(file.readBytes());
+      if (got) return got;
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+// ---------------------------------------------------------------------------
+// M92 final-form checks. The final form of a wx package ships the two audit
+// wasm modules either as plain .wasm or as brotli-compressed .wasm.br
+// artifacts (WXWebAssembly accepts both; docs/07 section 4), and carries
+// bundle-limits metadata declaring the platform byte limits it was built
+// against. The gate previously only checked plain-.wasm placement by path +
+// size: a zero-filled stub, a corrupt brotli stream, a wasm with the wrong
+// export surface, or a metadata block claiming relaxed limits would all pass
+// silently. The validators below close those holes. They only ever run when
+// the audit placement check is already enabled (requireAuditWasm / flagged
+// manifest entries, see shouldCheckAuditWasmPlacement), so packages without
+// audit wasm keep the historical sizing-only verdict untouched, and no
+// threshold is ever relaxed: declared limits may only tighten the defaults.
+// ---------------------------------------------------------------------------
+
+// Canonical .wasm.br companions of the plain audit wasm artifacts
+// ('audit-wasm/audit_layout_kernel.wasm.br' / '..._font_shaper.wasm.br').
+export const AUDIT_WASM_BR_PACKAGE_PATHS = Object.freeze(
+  Object.fromEntries(Object.entries(AUDIT_WASM_PACKAGE_PATHS).map(([name, p]) => [name, `${p}.br`])),
+);
+
+export function isWasmBrPackagePath(relPath) {
+  return toPosixPath(relPath).toLowerCase().endsWith('.wasm.br');
+}
+
+// Brotli decompression budget for .wasm.br validation. The decompressed
+// module must plausibly be a real audit wasm (the size floor applies to the
+// decompressed bytes), and the budget stops a zip-bomb-style brotli stream
+// from expanding without bound during a static gate run.
+export const AUDIT_WASM_BR_MAX_DECOMPRESSED_BYTES = 16 * MiB;
+
+const WASM_MAGIC = Object.freeze([0x00, 0x61, 0x73, 0x6d]); // "\0asm"
+
+function toUint8Array(bytes) {
+  if (bytes instanceof Uint8Array) return bytes;
+  if (bytes instanceof ArrayBuffer) return new Uint8Array(bytes);
+  if (ArrayBuffer.isView(bytes)) return new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  return null;
+}
+
+// Validate one wasm module's final form: magic header, compiles, zero
+// imports, and the expected export surface (every required export present
+// with the right kind; no unexpected exports). Pure and fail-closed: any
+// malformed input yields { pass:false, code, message }, never a throw past
+// the caller and never a guessed pass. `expected` is
+// { requiredExports: [{name, kind}], allowedExports?: string[] } where kind
+// is a WebAssembly.Module export kind ('function' | 'memory' | ...).
+export function validateWasmModuleFinalForm(bytes, expected = {}) {
+  const fail = (code, message, extra = {}) => ({ pass: false, code, message, ...extra });
+  const buf = toUint8Array(bytes);
+  if (!buf) return fail('AUDIT_WASM_FINAL_FORM_INVALID_BYTES', 'wasm bytes must be a Uint8Array / ArrayBuffer view');
+  if (buf.length < 8) return fail('AUDIT_WASM_FINAL_FORM_TRUNCATED', `wasm module is ${buf.length} B; shorter than the 8 B magic+version header`);
+  if (buf[0] !== WASM_MAGIC[0] || buf[1] !== WASM_MAGIC[1] || buf[2] !== WASM_MAGIC[2] || buf[3] !== WASM_MAGIC[3]) {
+    return fail('AUDIT_WASM_FINAL_FORM_BAD_MAGIC', 'wasm module does not start with the \\0asm magic header');
+  }
+  let mod;
+  try {
+    mod = new WebAssembly.Module(buf);
+  } catch (err) {
+    return fail('AUDIT_WASM_FINAL_FORM_COMPILE_FAILED', `wasm module failed to compile: ${err && err.message ? err.message : String(err)}`);
+  }
+  let imports;
+  let exportsList;
+  try {
+    imports = WebAssembly.Module.imports(mod);
+    exportsList = WebAssembly.Module.exports(mod);
+  } catch (err) {
+    return fail('AUDIT_WASM_FINAL_FORM_INSPECT_FAILED', `wasm module introspection failed: ${err && err.message ? err.message : String(err)}`);
+  }
+  if (imports.length > 0) {
+    return fail(
+      'AUDIT_WASM_FINAL_FORM_HAS_IMPORTS',
+      `audit wasm must be import-free (0 imports) but declares ${imports.length}: ${imports.slice(0, 5).map((i) => `${i.module}.${i.name}`).join(', ')}`,
+      { importCount: imports.length },
+    );
+  }
+  const required = Array.isArray(expected.requiredExports) ? expected.requiredExports : [];
+  const allowed = Array.isArray(expected.allowedExports) ? new Set(expected.allowedExports) : null;
+  const byName = new Map(exportsList.map((e) => [e.name, e.kind]));
+  const missing = [];
+  const wrongKind = [];
+  for (const req of required) {
+    const name = typeof req === 'string' ? req : req && req.name;
+    const kind = typeof req === 'string' ? null : (req && req.kind) || null;
+    if (typeof name !== 'string' || !name) continue;
+    if (!byName.has(name)) missing.push(name);
+    else if (kind && byName.get(name) !== kind) wrongKind.push(`${name} (want ${kind}, got ${byName.get(name)})`);
+  }
+  if (missing.length > 0) {
+    return fail('AUDIT_WASM_FINAL_FORM_MISSING_EXPORTS', `audit wasm is missing ${missing.length} required export(s): ${missing.join(', ')}`, { missingExports: missing });
+  }
+  if (wrongKind.length > 0) {
+    return fail('AUDIT_WASM_FINAL_FORM_EXPORT_KIND_MISMATCH', `audit wasm export kind mismatch: ${wrongKind.join(', ')}`, { wrongKindExports: wrongKind });
+  }
+  if (allowed) {
+    const unexpected = exportsList.map((e) => e.name).filter((n) => !allowed.has(n));
+    if (unexpected.length > 0) {
+      return fail('AUDIT_WASM_FINAL_FORM_UNEXPECTED_EXPORTS', `audit wasm declares ${unexpected.length} unexpected export(s) outside the pinned surface: ${unexpected.join(', ')}`, { unexpectedExports: unexpected });
+    }
+  }
+  return {
+    pass: true,
+    code: null,
+    message: null,
+    exportCount: exportsList.length,
+    exportNames: exportsList.map((e) => e.name),
+    importCount: 0,
+  };
+}
+
+// Validate one brotli-compressed .wasm.br artifact: the stream must
+// decompress within budget, the decompressed bytes must clear the same
+// size floor as plain .wasm, and the inner module must pass the final-form
+// export check. Plain-.wasm bytes stored under a .br name (or vice versa)
+// fail closed here.
+export function validateWasmBrFinalForm(brBytes, expected = {}, options = {}) {
+  const fail = (code, message, extra = {}) => ({ pass: false, code, message, ...extra });
+  const buf = toUint8Array(brBytes);
+  if (!buf) return fail('AUDIT_WASM_BR_INVALID_BYTES', 'wasm.br bytes must be a Uint8Array / ArrayBuffer view');
+  if (buf.length === 0) return fail('AUDIT_WASM_BR_EMPTY', 'wasm.br artifact is empty (0 B)');
+  const maxDecompressed = options.maxDecompressedBytes !== undefined
+    ? options.maxDecompressedBytes
+    : AUDIT_WASM_BR_MAX_DECOMPRESSED_BYTES;
+  if (!Number.isSafeInteger(maxDecompressed) || maxDecompressed <= 0) {
+    return fail('AUDIT_WASM_BR_INVALID_BUDGET', `maxDecompressedBytes must be a positive safe integer, got ${maxDecompressed}`);
+  }
+  let decompressed;
+  try {
+    decompressed = brotliDecompressSync(buf, { maxOutputLength: maxDecompressed + 1 });
+  } catch (err) {
+    return fail('AUDIT_WASM_BR_DECOMPRESS_FAILED', `wasm.br brotli decompression failed: ${err && err.message ? err.message : String(err)}`);
+  }
+  if (decompressed.length > maxDecompressed) {
+    return fail('AUDIT_WASM_BR_TOO_LARGE', `wasm.br decompresses to ${decompressed.length} B, over the ${maxDecompressed} B validation budget`);
+  }
+  const minBytes = options.minDecompressedBytes !== undefined ? options.minDecompressedBytes : AUDIT_WASM_MIN_BYTES;
+  if (!(decompressed.length > minBytes)) {
+    return fail('AUDIT_WASM_BR_TOO_SMALL', `wasm.br decompresses to ${decompressed.length} B (must exceed ${minBytes} B; tiny stubs do not satisfy the final-form check)`, { decompressedBytes: decompressed.length });
+  }
+  const inner = validateWasmModuleFinalForm(decompressed, expected);
+  if (!inner.pass) return { ...inner, decompressedBytes: decompressed.length };
+  return { ...inner, decompressedBytes: decompressed.length };
+}
+
+// Bundle-limits metadata carried by final-form packages (game.json field
+// `bundleLimits`): it declares the platform byte limits the package was
+// built against. Fail-closed rules: the block, when present, must be a
+// plain object with only known positive-integer fields, and every declared
+// limit must be <= the gate defaults (tightening is fine, relaxing the
+// official hard limits is forbidden). Absent metadata is valid:
+// normalizeBundleLimitsMetadata returns {} and the gate falls back to the
+// defaults, so historical packages keep their verdict.
+export const BUNDLE_LIMITS_METADATA_FIELD = 'bundleLimits';
+export const BUNDLE_LIMITS_METADATA_KEYS = Object.freeze(Object.keys(DEFAULT_LIMITS));
+
+export function normalizeBundleLimitsMetadata(manifest) {
+  if (manifest === null || manifest === undefined) return {};
+  if (typeof manifest !== 'object' || Array.isArray(manifest)) {
+    throw new PackageGateError('bundleLimits 元数据宿主必须是 JSON 对象（game.json/app.json 根）', 'INVALID_BUNDLE_LIMITS_METADATA');
+  }
+  if (!Object.prototype.hasOwnProperty.call(manifest, BUNDLE_LIMITS_METADATA_FIELD)) return {};
+  const raw = manifest[BUNDLE_LIMITS_METADATA_FIELD];
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new PackageGateError(
+      `game.json.${BUNDLE_LIMITS_METADATA_FIELD} 必须是对象 { ${BUNDLE_LIMITS_METADATA_KEYS.join(', ')} }，收到 ${raw === null ? 'null' : typeof raw}`,
+      'INVALID_BUNDLE_LIMITS_METADATA',
+    );
+  }
+  const out = {};
+  for (const key of Object.keys(raw)) {
+    if (!BUNDLE_LIMITS_METADATA_KEYS.includes(key)) {
+      throw new PackageGateError(
+        `game.json.${BUNDLE_LIMITS_METADATA_FIELD}.${key} 是未知限额键（仅允许 ${BUNDLE_LIMITS_METADATA_KEYS.join('/')}）`,
+        'INVALID_BUNDLE_LIMITS_METADATA',
+      );
+    }
+    const val = raw[key];
+    if (val === undefined) continue;
+    if (typeof val !== 'number' || !Number.isSafeInteger(val) || val <= 0) {
+      throw new PackageGateError(
+        `game.json.${BUNDLE_LIMITS_METADATA_FIELD}.${key} 必须是正安全整数（字节数），收到 ${val}`,
+        'INVALID_BUNDLE_LIMITS_METADATA',
+      );
+    }
+    if (val > DEFAULT_LIMITS[key]) {
+      throw new PackageGateError(
+        `game.json.${BUNDLE_LIMITS_METADATA_FIELD}.${key}=${val} 试图放宽平台硬限 ${DEFAULT_LIMITS[key]} B；bundleLimits 元数据只允许收紧、不允许放宽（docs/07 硬门 / ADR-029）`,
+        'BUNDLE_LIMITS_METADATA_RELAXATION_FORBIDDEN',
+      );
+    }
+    out[key] = val;
+  }
+  return out;
+}
+
 // FontAsset blobs ship in subpackages only (§3.4-3 / §3.3.3): .faf1 binaries
 // plus *.fontasset files. Placement in the main package is a hard fail when
 // the audit-wasm check is enabled.
@@ -62,7 +375,8 @@ export function isPrecompiledRulesPackagePath(relPath) {
 export function isLegacyTyporaWasmPath(relPath) {
   const posix = toPosixPath(relPath).replace(/^\/+/, '');
   const base = posix.split('/').pop().toLowerCase();
-  return base === LEGACY_TYPORA_WASM_BASENAME;
+  // M92: the brotli twin of the legacy artifact is equally forbidden.
+  return base === LEGACY_TYPORA_WASM_BASENAME || base === `${LEGACY_TYPORA_WASM_BASENAME}.br`;
 }
 
 // M1460: size floor for "real" audit wasm. Both committed dist files are far
@@ -117,6 +431,24 @@ export function collectAuditWasmPlacement(files, subpackages) {
       auditFiles.push({
         logicalName,
         packagePath,
+        artifactKind: 'wasm',
+        bytes: typeof found.bytes === 'number' ? found.bytes : 0,
+        ownerType: found.ownerType || 'main',
+        subpackageRoot: found.subpackageRoot ?? null,
+      });
+    }
+  }
+  // M92: brotli final-form companions ('<canonical>.wasm.br') collected the
+  // same way; placement/export validation happens in evaluateWxPackageSizes
+  // when readable bytes are available.
+  const wasmBrFiles = [];
+  for (const [logicalName, packagePath] of Object.entries(AUDIT_WASM_BR_PACKAGE_PATHS)) {
+    const found = byPath.get(packagePath);
+    if (found) {
+      wasmBrFiles.push({
+        logicalName,
+        packagePath,
+        artifactKind: 'wasm.br',
         bytes: typeof found.bytes === 'number' ? found.bytes : 0,
         ownerType: found.ownerType || 'main',
         subpackageRoot: found.subpackageRoot ?? null,
@@ -151,6 +483,7 @@ export function collectAuditWasmPlacement(files, subpackages) {
     fontAssetsInMain,
     precompiledRulesFiles,
     precompiledRulesInMain,
+    wasmBrFiles,
     subpackageRoots: subs.map((s) => s.root),
   };
 }
@@ -543,6 +876,13 @@ function normalizeFilesInput(files) {
     const entry = { path: norm.path, bytes };
     if (typeof item.readText === 'function') entry.readText = item.readText;
     if (typeof item.readBytes === 'function') entry.readBytes = item.readBytes;
+    else if (item.bytesContent !== undefined) {
+      // M92 final-form: literal file bytes supplied by direct list callers
+      // (Uint8Array / ArrayBuffer / Buffer). Kept on the entry so the wasm
+      // final-form checks can validate content, not just declared sizes.
+      entry.bytesContent = item.bytesContent;
+      entry.readBytes = () => entry.bytesContent;
+    }
     out.push(entry);
   }
   out.sort((a, b) => (a.path < b.path ? -1 : (a.path > b.path ? 1 : 0)));
@@ -1388,7 +1728,22 @@ export function evaluateWxPackageSizes(input, options = {}) {
     throw new PackageGateError('evaluateWxPackageSizes 需要 inspectWxPackage* 的返回结果（含 stats）', 'INVALID_INPUT');
   }
 
-  const limits = normalizeLimits(options.limits);
+  // M92: bundle-limits metadata declared by the package itself (game.json
+  // `bundleLimits`) may only tighten the platform defaults. Invalid or
+  // relaxing metadata is a fail-closed structural error (PackageGateError),
+  // never a silent fallback to the defaults.
+  const rawManifestForLimits = inspection && inspection.manifestObject && typeof inspection.manifestObject === 'object'
+    ? inspection.manifestObject
+    : null;
+  const bundleLimitsMetadata = normalizeBundleLimitsMetadata(rawManifestForLimits);
+  // Effective limits are the per-key minimum of package-declared metadata
+  // and caller overrides (both already validated tighten-only against the
+  // defaults): neither source may loosen the other.
+  const limitsFromMetadata = normalizeLimits(bundleLimitsMetadata);
+  const limitsFromOptions = normalizeLimits(options.limits);
+  const limits = Object.freeze(Object.fromEntries(
+    Object.keys(DEFAULT_LIMITS).map((key) => [key, Math.min(limitsFromMetadata[key], limitsFromOptions[key])]),
+  ));
   const warningThresholds = {
     ...DEFAULT_WARNING_THRESHOLDS,
     ...(options.warningThresholds || {}),
@@ -1583,6 +1938,43 @@ export function evaluateWxPackageSizes(input, options = {}) {
         code = 'AUDIT_WASM_SIZE_MISMATCH';
         message = `audit wasm '${logicalName}' at '${packagePath}' is ${found.bytes} B but the manifest declares ${expectedBytes} B`;
       }
+      // M92 final-form content validation: when readable bytes are
+      // available (dir/ZIP inspections and list inputs carrying
+      // bytesContent/readBytes), the artifact must be a real import-free
+      // wasm with exactly the pinned export surface. Pure {path, bytes}
+      // manifests without readers keep the historical sizing-only verdict
+      // (finalForm.performed=false) instead of guessing.
+      let finalForm = null;
+      if (pass && found) {
+        const expectation = resolveWasmFinalFormExpectation(
+          logicalName,
+          options && options.wasmFinalForm ? options.wasmFinalForm[logicalName] : undefined,
+        );
+        const fileRow = (stats.packageFiles || []).find((f) => f.path === packagePath) || null;
+        const rawBytes = readWasmFileBytes(fileRow);
+        if (rawBytes !== null) {
+          const verdict = validateWasmModuleFinalForm(rawBytes, expectation);
+          finalForm = {
+            performed: true,
+            artifactKind: 'wasm',
+            exportCount: verdict.exportCount ?? null,
+            importCount: verdict.importCount ?? null,
+            missingExports: verdict.missingExports || [],
+            unexpectedExports: verdict.unexpectedExports || [],
+          };
+          if (!verdict.pass) {
+            pass = false;
+            code = verdict.code;
+            message = `audit wasm '${logicalName}' at '${packagePath}' failed final-form validation (M92): ${verdict.message}`;
+          }
+        } else {
+          finalForm = {
+            performed: false,
+            artifactKind: 'wasm',
+            reason: 'no readable wasm bytes (pure {path, bytes} manifest); content final-form not verified, sizing-only verdict kept',
+          };
+        }
+      }
       auditWasmChecks.push({
         logicalName,
         packagePath,
@@ -1593,6 +1985,7 @@ export function evaluateWxPackageSizes(input, options = {}) {
         pass,
         code,
         message,
+        finalForm,
       });
       if (!pass) {
         failures.push({
@@ -1606,6 +1999,113 @@ export function evaluateWxPackageSizes(input, options = {}) {
           expectedBytes,
           severity: 'fail',
           ruleSource: 'M1460/M1491 audit wasm subpackage placement (wx-entry WX_ENTRY_AUDIT_WASM_PATHS; docs/07 section 7.6)',
+        });
+      }
+    }
+    // M92: .wasm.br final-form artifacts. A .br companion is valid only as
+    // the brotli-compressed twin of the canonical wasm: same subpackage
+    // placement, brotli-decompressible within budget, decompressed size
+    // above the same floor, and the inner module must satisfy the pinned
+    // export surface. When the plain .wasm twin is also present both must
+    // agree (the .br must decompress to the shipped .wasm bytes); a .br
+    // without its plain twin is validated on its own. Unreadable .br
+    // entries without readers fail closed as NOT_VERIFIED instead of
+    // passing on declared size alone.
+    const brByLogical = new Map((auditPlacement.wasmBrFiles || []).map((f) => [f.logicalName, f]));
+    const plainBytesByLogical = new Map();
+    for (const [logicalName, packagePath] of Object.entries(AUDIT_WASM_PACKAGE_PATHS)) {
+      const fileRow = (stats.packageFiles || []).find((f) => f.path === packagePath) || null;
+      const raw = readWasmFileBytes(fileRow);
+      if (raw !== null) plainBytesByLogical.set(logicalName, raw);
+    }
+    for (const [logicalName, packagePath] of Object.entries(AUDIT_WASM_BR_PACKAGE_PATHS)) {
+      const found = brByLogical.get(logicalName) || null;
+      if (!found) continue;
+      let pass = true;
+      let code = null;
+      let message = null;
+      let finalForm = null;
+      if (found.ownerType === 'main') {
+        pass = false;
+        code = 'AUDIT_WASM_BR_WRONG_PACKAGE';
+        message = `audit wasm.br '${logicalName}' must live in the '${AUDIT_WASM_SUBPACKAGE_ROOT}' subpackage at '${packagePath}', not in the main package`;
+      } else if (found.ownerType === 'subpackage' && found.subpackageRoot !== AUDIT_WASM_SUBPACKAGE_ROOT) {
+        pass = false;
+        code = 'AUDIT_WASM_BR_WRONG_PACKAGE';
+        message = `audit wasm.br '${logicalName}' at '${packagePath}' is attributed to subpackage '${found.subpackageRoot}' instead of '${AUDIT_WASM_SUBPACKAGE_ROOT}'`;
+      } else {
+        const expectation = resolveWasmFinalFormExpectation(
+          logicalName,
+          options && options.wasmFinalForm ? options.wasmFinalForm[logicalName] : undefined,
+        );
+        const fileRow = (stats.packageFiles || []).find((f) => f.path === packagePath) || null;
+        const rawBr = readWasmFileBytes(fileRow);
+        if (rawBr === null) {
+          pass = false;
+          code = 'AUDIT_WASM_BR_NOT_VERIFIED';
+          message = `audit wasm.br '${logicalName}' at '${packagePath}' has no readable bytes in this inspection (pure {path, bytes} manifest); brotli final-form cannot be verified -- refusing to pass on declared size alone (M92 fail-closed)`;
+          finalForm = { performed: false, artifactKind: 'wasm.br', reason: 'no readable .wasm.br bytes' };
+        } else {
+          const verdict = validateWasmBrFinalForm(rawBr, expectation, {
+            minDecompressedBytes: auditWasmMinBytes[logicalName],
+          });
+          finalForm = {
+            performed: true,
+            artifactKind: 'wasm.br',
+            decompressedBytes: verdict.decompressedBytes ?? null,
+            exportCount: verdict.exportCount ?? null,
+            importCount: verdict.importCount ?? null,
+            missingExports: verdict.missingExports || [],
+            unexpectedExports: verdict.unexpectedExports || [],
+          };
+          if (!verdict.pass) {
+            pass = false;
+            code = verdict.code;
+            message = `audit wasm.br '${logicalName}' at '${packagePath}' failed final-form validation (M92): ${verdict.message}`;
+          } else {
+            const plain = plainBytesByLogical.get(logicalName) || null;
+            if (plain !== null) {
+              let decompressedAgain = null;
+              try {
+                decompressedAgain = brotliDecompressSync(rawBr);
+              } catch {
+                decompressedAgain = null;
+              }
+              const same = decompressedAgain !== null
+                && decompressedAgain.length === plain.length
+                && decompressedAgain.every((b, i) => b === plain[i]);
+              if (!same) {
+                pass = false;
+                code = 'AUDIT_WASM_BR_PLAIN_MISMATCH';
+                message = `audit wasm.br '${logicalName}' at '${packagePath}' does not decompress to the shipped plain '${AUDIT_WASM_PACKAGE_PATHS[logicalName]}' bytes (final-form twins must agree)`;
+              }
+            }
+          }
+        }
+      }
+      auditWasmChecks.push({
+        logicalName,
+        packagePath,
+        present: true,
+        bytes: found.bytes,
+        expectedBytes: null,
+        ownerType: found.ownerType,
+        pass,
+        code,
+        message,
+        finalForm,
+      });
+      if (!pass) {
+        failures.push({
+          kind: 'audit-wasm-placement',
+          code,
+          root: null,
+          name: logicalName,
+          message,
+          file: packagePath,
+          bytes: found.bytes,
+          severity: 'fail',
+          ruleSource: 'M92 audit wasm.br final-form (brotli twin of canonical audit wasm; docs/07 section 4)',
         });
       }
     }
@@ -1785,6 +2285,11 @@ export function evaluateWxPackageSizes(input, options = {}) {
       minBytes: AUDIT_WASM_MIN_BYTES,
       minBytesByLogical: { ...auditWasmMinBytes },
       canonicalPaths: { ...AUDIT_WASM_PACKAGE_PATHS },
+      // M92 final-form facts (wasm.br companions + bundle-limits metadata).
+      wasmBrPackagePaths: { ...AUDIT_WASM_BR_PACKAGE_PATHS },
+      wasmBrFiles: auditPlacement.wasmBrFiles || [],
+      wasmBrMaxDecompressedBytes: AUDIT_WASM_BR_MAX_DECOMPRESSED_BYTES,
+      bundleLimitsMetadata: { ...bundleLimitsMetadata },
     },
     independentReferences: independentRefs,
     symlinkEntries,
@@ -1844,6 +2349,7 @@ function sourceTypeIsWebDir(source) {
 export function runPackageGate({
   dir, zip, manifest, limits, topFilesLimit,
   requireAuditWasm, wasmManifestEntries, auditWasmManifest, auditWasmMinBytes,
+  auditWasmManifestEntries, wasmFinalForm,
 } = {}) {
   if (dir && zip) {
     throw new PackageGateError('--dir 与 --zip 互斥，请只指定一种输入来源', 'INVALID_ARGUMENTS');
@@ -1859,8 +2365,10 @@ export function runPackageGate({
     limits: normalizedLimits,
     topFilesLimit,
     requireAuditWasm,
-    wasmManifestEntries,
-    auditWasmManifest,
+    wasmManifestEntries: wasmManifestEntries || auditWasmManifestEntries,
+    auditWasmManifest: auditWasmManifest || auditWasmManifestEntries,
+    auditWasmMinBytes,
+    wasmFinalForm,
   });
 }
 
@@ -1907,6 +2415,11 @@ export function formatPackageGateReport(result) {
     }
     if (ap.enabled) {
       lines.push(`    fontAssets: total=${(ap.fontAssetFiles || []).length} inMain=${(ap.fontAssetsInMain || []).length} legacyWasm=${(ap.legacyWasmFiles || []).length}`);
+      lines.push(`    wasm.br finals: total=${(ap.wasmBrFiles || []).length} maxDecompressedBytes=${ap.wasmBrMaxDecompressedBytes}`);
+      const metaKeys = Object.keys(ap.bundleLimitsMetadata || {});
+      if (metaKeys.length > 0) {
+        lines.push(`    bundleLimits metadata: ${metaKeys.map((k) => `${k}=${ap.bundleLimitsMetadata[k]}`).join(', ')} (tighten-only; declared limits already folded into limits above)`);
+      }
     }
   }
   if (result.failures.length > 0) {
