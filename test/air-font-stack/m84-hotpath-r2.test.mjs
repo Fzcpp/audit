@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import vm from 'node:vm';
 
 import {
   FONT_STACK_ERROR,
@@ -201,6 +202,181 @@ test('M84 coverageChain memo keeps css/noCjk/weight/style shapes separate', () =
     'Microsoft YaHei|400|normal|0',
     'LatinFake|400|normal|0',
   ]);
+});
+
+test('M84 face/options input contract stays realm-agnostic (R1 P1 parity)', () => {
+  const { latinBytes } = fakeFaces();
+  class FaceClass {
+    constructor(family) {
+      this.family = family;
+      this.bytes = latinBytes;
+      this.weight = 400;
+      this.style = 'normal';
+      this.faceIndex = 0;
+    }
+  }
+  const customProto = { family: 'ProtoFace', weight: 400, style: 'normal' };
+  const protoChildFace = Object.create(customProto);
+  protoChildFace.bytes = latinBytes;
+  protoChildFace.faceIndex = 0;
+  const nullProtoFace = Object.create(null);
+  nullProtoFace.family = 'NullProtoFace';
+  nullProtoFace.bytes = latinBytes;
+  nullProtoFace.weight = 400;
+  nullProtoFace.style = 'normal';
+  nullProtoFace.faceIndex = 0;
+  const plainFace = {
+    family: 'PlainFace', bytes: latinBytes, weight: 400, style: 'normal', faceIndex: 0,
+  };
+  // null-prototype options + class-instance / prototype-child genericFamilies.
+  const nullProtoOptions = Object.create(null);
+  nullProtoOptions.faces = [nullProtoFace];
+  class OptionsMap {
+    constructor() { this['sans-serif'] = 'PlainFace'; }
+  }
+  const protoOptions = Object.create({ genericFamilies: { serif: 'PlainFace' } });
+  protoOptions.faces = [plainFace];
+  const protoGenericFamilies = Object.create({ serif: 'PlainFace' });
+  class OptionsClass {
+    constructor(faces) { this.faces = faces; }
+  }
+  const crossRealmSource = [
+    '({',
+    'face: { family: "CrossRealmFace", bytes: null, weight: 400, style: "normal", faceIndex: 0 },',
+    'entry: { file: "cross.ttf", weight: 400, style: "normal" },',
+    'options: { faces: null },',
+    'genericFamilies: { "sans-serif": "CrossRealmFace" },',
+    'catalog: null,',
+    '})',
+  ].join('\n');
+  const crossRealm = vm.runInNewContext(crossRealmSource);
+  crossRealm.face.bytes = latinBytes;
+  crossRealm.options.faces = [crossRealm.face];
+  crossRealm.catalog = vm.runInNewContext('({ CrossRealmFace: { file: "cross.ttf" } })');
+
+  const expectStack = (faces, options, expectedFamilies) => {
+    const stack = createFontStack(Object.assign({}, options));
+    // M84 round-2 facesFromCatalog/pool keeps input identity, and matches.
+    assert.equal(stack.faces.length, faces.length);
+    faces.forEach((face, index) => {
+      assert.equal(stack.faces[index], face, `pool identity at ${index}`);
+    });
+    if (expectedFamilies !== undefined) {
+      assert.deepEqual(stack.resolveChain('serif').map((f) => f.family), expectedFamilies);
+    }
+    return stack;
+  };
+
+  // Direct plain-literal parity.
+  const plainStack = expectStack([plainFace], { faces: [plainFace] });
+  assert.equal(plainStack.forCodePoint('PlainFace', {}, 0x41), plainFace);
+  assert.equal(matchFontFace([plainFace], { weight: 400, style: 'normal' }), plainFace);
+
+  // Class-instance face + class-instance options (base acceptance).
+  const classFace = new FaceClass('ClassFace');
+  const classStack = expectStack([classFace], new OptionsClass([classFace]));
+  assert.equal(classStack.forCodePoint('ClassFace', {}, 0x41), classFace);
+  assert.equal(matchFontFace([classFace], { weight: 400, style: 'normal' }), classFace);
+  assert.equal(matchFontFace([classFace], new OptionsClass([]) && { weight: 400, style: 'normal' }), classFace);
+
+  // Prototype-child face inherits family/weight/style from custom proto.
+  const protoStack = expectStack([protoChildFace], { faces: [protoChildFace] });
+  assert.equal(protoStack.forCodePoint('ProtoFace', {}, 0x41), protoChildFace);
+  assert.equal(matchFontFace([protoChildFace], { weight: 400, style: 'normal' }), protoChildFace);
+
+  // Null-prototype face and options.
+  const nullProtoStack = expectStack([nullProtoFace], nullProtoOptions);
+  assert.equal(nullProtoStack.forCodePoint('NullProtoFace', {}, 0x41), nullProtoFace);
+
+  // Cross-realm face/options/genericFamilies under node:vm.
+  const crossStack = expectStack([crossRealm.face], crossRealm.options);
+  assert.equal(crossStack.forCodePoint('CrossRealmFace', {}, 0x41), crossRealm.face);
+  const crossGenericStack = createFontStack({
+    faces: [crossRealm.face],
+    genericFamilies: crossRealm.genericFamilies,
+  });
+  assert.deepEqual(crossGenericStack.resolveChain('sans-serif').map((f) => f.family), ['CrossRealmFace']);
+  assert.equal(matchFontFace([crossRealm.face], crossRealm.genericFamilies && { weight: 400, style: 'normal' }), crossRealm.face);
+  // Cross-realm matchFontFace options object itself.
+  const crossRealmMatchOptions = vm.runInNewContext('({ weight: 400, style: "normal" })');
+  assert.equal(matchFontFace([crossRealm.face], crossRealmMatchOptions), crossRealm.face);
+
+  // Class-instance and prototype-child genericFamilies / options nesting.
+  const classGenericStack = createFontStack({
+    faces: [plainFace],
+    genericFamilies: new OptionsMap(),
+  });
+  assert.deepEqual(classGenericStack.resolveChain('sans-serif').map((f) => f.family), ['PlainFace']);
+  const protoGenericStack = createFontStack(protoOptions);
+  // Prototype-child top-level options are accepted; resolveChain handles
+  // the inherited genericFamilies via property read (own/inherited both).
+  assert.equal(protoGenericStack.faces[0], plainFace);
+  assert.equal(protoGenericStack.forCodePoint('PlainFace', {}, 0x41), plainFace);
+
+  // Catalog parity: class-instance catalog, prototype-child catalog,
+  // null-prototype catalog, cross-realm catalog + entries, class face entries.
+  const classEntry = new FaceClass('ClassFace');
+  const classCatalog = new (class {
+    constructor() { this.ClassFace = classEntry; }
+  })();
+  const classCatalogFaces = facesFromCatalog(classCatalog);
+  assert.equal(classCatalogFaces.length, 1);
+  assert.equal(classCatalogFaces[0].family, 'ClassFace');
+  assert.equal(classCatalogFaces[0].file, null);
+  assert.equal(classCatalogFaces[0].bytes, latinBytes);
+  const protoCatalog = Object.create({ ProtoCatalogFace: { file: 'proto.ttf' } });
+  const protoCatalogFaces = facesFromCatalog(protoCatalog);
+  assert.equal(protoCatalogFaces.length, 0);
+  const nullProtoCatalog = Object.create(null);
+  nullProtoCatalog.NullProtoFace = { file: 'nullproto.ttf' };
+  const nullProtoCatalogFaces = facesFromCatalog(nullProtoCatalog);
+  assert.equal(nullProtoCatalogFaces.length, 1);
+  assert.equal(nullProtoCatalogFaces[0].family, 'NullProtoFace');
+  const crossCatalogFaces = facesFromCatalog(crossRealm.catalog);
+  assert.equal(crossCatalogFaces.length, 1);
+  assert.equal(crossCatalogFaces[0].family, 'CrossRealmFace');
+  assert.equal(crossCatalogFaces[0].file, 'cross.ttf');
+  class CatalogEntry {
+    constructor() {
+      this.file = 'class-entry.ttf';
+      this.weight = 700;
+      this.style = 'italic';
+    }
+  }
+  const classEntryCatalogFaces = facesFromCatalog({ ClassEntryFace: new CatalogEntry() });
+  assert.equal(classEntryCatalogFaces.length, 1);
+  assert.equal(classEntryCatalogFaces[0].file, 'class-entry.ttf');
+  assert.equal(classEntryCatalogFaces[0].weight, 700);
+
+  // Rejected shapes keep the same error codes as base.
+  const isCode = (code) => (err) => err instanceof FontStackError && err.code === code;
+  for (const bad of [null, [], new Date(0), new Map(), new Error('x'), () => {}]) {
+    assert.throws(
+      () => matchFontFace([plainFace], bad),
+      isCode(FONT_STACK_ERROR.INVALID_OPTIONS),
+      `matchFontFace options ${String(bad)}`,
+    );
+    assert.throws(
+      () => matchFontFace([bad], {}),
+      isCode(FONT_STACK_ERROR.INVALID_FACE),
+      `matchFontFace face ${String(bad)}`,
+    );
+    assert.throws(
+      () => createFontStack({ faces: [bad] }),
+      isCode(FONT_STACK_ERROR.INVALID_FACE),
+      `createFontStack face ${String(bad)}`,
+    );
+    assert.throws(
+      () => createFontStack(bad),
+      isCode(FONT_STACK_ERROR.INVALID_OPTIONS),
+      `createFontStack options ${String(bad)}`,
+    );
+    assert.throws(
+      () => facesFromCatalog(bad),
+      isCode(FONT_STACK_ERROR.INVALID_CATALOG),
+      `facesFromCatalog catalog ${String(bad)}`,
+    );
+  }
 });
 
 test('M84 matchFontFace and facesFromCatalog stay exact after side optimizations', () => {
