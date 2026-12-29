@@ -4,6 +4,8 @@
 
 > **现状对齐（wave3，2026-12-29）**：本文三模式机/present-split/隔离桥等旧渲染章节为历史规范，统一 WebGL2 pass 图已合入（#264）且 stencil 已收敛单一实现（#279：按 hunk 回退 #265 renderer 内联版、恢复 `src/air-render/stencil-clip.mjs` 栈实现，保留空区域 NEVER 语义），group FBO composite hook 已合入（#275）；旧 `src/render-plan`/`src/scene-assembler` 已删（F-3a #285、F-0 #280），活路径为唯一 pass 图。现时状态见 `docs/09` §0.1b / `docs/11` §0.1d【代码实证】。
 
+> **2026-12-30 状态指针（as-of base `e6e223f7`，M216）**：本文为渲染/合批规范正文；当前合入状态（统一核心 v1/v2、render-plan kernel 124,754 B / 46 exports 含 M206/M210 abi-v2 扩面、新 `audit-hit-kernel`/`audit-svg-kernel`/`audit-anim-kernel` crate）与本波在途见 [`09-CURRENT-STATUS-AND-ROADMAP.md`](09-CURRENT-STATUS-AND-ROADMAP.md) §0.1j；下方 wave3 注记为 `91e94d153` 时点快照保留。
+
 ## 0. 基线、双像素靶契约与统一硬门
 
 ### 0.1 基线与证据分层【代码实证】
