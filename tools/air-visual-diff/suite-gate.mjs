@@ -726,6 +726,27 @@ async function evaluateScreen(entry, run, screen, compareImages) {
   const meanAbs = statsObj ? readMeanAbs(statsObj) : null;
   if (statsObj && tol24 === null) reasons.push(`screen "${name}": compareImages returned no tol24 (fail-closed)`);
   if (statsObj && meanAbs === null) reasons.push(`screen "${name}": compareImages returned no meanAbs (fail-closed)`);
+  // Final-form fail-closed bounds (M48): a negative or >1 fraction, a negative
+  // mean absolute delta, or a negative/out-of-range configured budget can
+  // never turn a bad measurement into a green screen.
+  if (tol24 !== null && (tol24 < 0 || tol24 > 1)) {
+    reasons.push(`screen "${name}": tol24 ${tol24} outside [0, 1] (fail-closed)`);
+  }
+  if (meanAbs !== null && meanAbs < 0) {
+    reasons.push(`screen "${name}": meanAbs ${meanAbs} must be >= 0 (fail-closed)`);
+  }
+  if (s.tol24Max !== undefined && s.tol24Max !== null && tol24Max === null) {
+    reasons.push(`screen "${name}": tol24Max must be a finite number (fail-closed)`);
+  }
+  if (tol24Max !== null && (tol24Max < 0 || tol24Max > 1)) {
+    reasons.push(`screen "${name}": tol24Max ${tol24Max} must be in [0, 1] (fail-closed)`);
+  }
+  if (s.meanAbsMax !== undefined && s.meanAbsMax !== null && meanAbsMax === null) {
+    reasons.push(`screen "${name}": meanAbsMax must be a finite number (fail-closed)`);
+  }
+  if (meanAbsMax !== null && meanAbsMax < 0) {
+    reasons.push(`screen "${name}": meanAbsMax ${meanAbsMax} must be >= 0 (fail-closed)`);
+  }
   if (tol24 !== null && tol24Max !== null && tol24 > tol24Max) {
     reasons.push(`screen "${name}": tol24 ${tol24} exceeds tol24Max ${tol24Max}`);
   }
@@ -771,15 +792,49 @@ export function buildSuiteReport(entryVerdicts = []) {
     const screens = (Array.isArray(src.screens) ? src.screens : []).map((s) => {
       const sSrc = isObjectLike(s) ? s : {};
       const sReasons = Array.isArray(sSrc.reasons) ? sSrc.reasons.slice() : [];
+      const tol24Val = numOrNull(sSrc.tol24);
+      const meanAbsVal = numOrNull(sSrc.meanAbs);
+      const tol24MaxVal = numOrNull(sSrc.tol24Max);
+      const meanAbsMaxVal = numOrNull(sSrc.meanAbsMax);
+      if (sSrc.tol24 !== undefined && sSrc.tol24 !== null && tol24Val === null) {
+        sReasons.push('tol24 must be a finite number (fail-closed)');
+      }
+      if (sSrc.meanAbs !== undefined && sSrc.meanAbs !== null && meanAbsVal === null) {
+        sReasons.push('meanAbs must be a finite number (fail-closed)');
+      }
+      if (tol24Val !== null && (tol24Val < 0 || tol24Val > 1)) {
+        sReasons.push(`tol24 ${tol24Val} outside [0, 1] (fail-closed)`);
+      }
+      if (meanAbsVal !== null && meanAbsVal < 0) {
+        sReasons.push(`meanAbs ${meanAbsVal} must be >= 0 (fail-closed)`);
+      }
+      if (sSrc.tol24Max !== undefined && sSrc.tol24Max !== null && tol24MaxVal === null) {
+        sReasons.push('tol24Max must be a finite number (fail-closed)');
+      }
+      if (tol24MaxVal !== null && (tol24MaxVal < 0 || tol24MaxVal > 1)) {
+        sReasons.push(`tol24Max ${tol24MaxVal} must be in [0, 1] (fail-closed)`);
+      }
+      if (sSrc.meanAbsMax !== undefined && sSrc.meanAbsMax !== null && meanAbsMaxVal === null) {
+        sReasons.push('meanAbsMax must be a finite number (fail-closed)');
+      }
+      if (meanAbsMaxVal !== null && meanAbsMaxVal < 0) {
+        sReasons.push(`meanAbsMax ${meanAbsMaxVal} must be >= 0 (fail-closed)`);
+      }
+      if (tol24MaxVal !== null && tol24Val !== null && tol24Val > tol24MaxVal) {
+        sReasons.push(`tol24 ${tol24Val} exceeds tol24Max ${tol24MaxVal} (fail-closed)`);
+      }
+      if (meanAbsMaxVal !== null && meanAbsVal !== null && meanAbsVal > meanAbsMaxVal) {
+        sReasons.push(`meanAbs ${meanAbsVal} exceeds meanAbsMax ${meanAbsMaxVal} (fail-closed)`);
+      }
       const sPass = sSrc.pass === true && sReasons.length === 0;
       return {
         name: sSrc.name ?? null,
         pass: sPass,
         ok: sPass,
-        tol24: sSrc.tol24 ?? null,
-        tol24Max: sSrc.tol24Max ?? null,
-        meanAbs: sSrc.meanAbs ?? null,
-        meanAbsMax: sSrc.meanAbsMax ?? null,
+        tol24: tol24Val,
+        tol24Max: tol24MaxVal,
+        meanAbs: meanAbsVal,
+        meanAbsMax: meanAbsMaxVal,
         diffPixels: sSrc.diffPixels ?? null,
         maxChannelDiff: sSrc.maxChannelDiff ?? null,
         inkMass: sSrc.inkMass ?? null,

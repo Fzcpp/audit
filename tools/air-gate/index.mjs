@@ -10,3 +10,4 @@ export * from './render-run-check.mjs';
 export * from './virtual-clock.mjs';
 export * from './recall.mjs';
 export * from './browser-gate.mjs';
+export * from './final-form-gate.mjs';

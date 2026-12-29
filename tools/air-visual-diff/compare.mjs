@@ -137,6 +137,7 @@ import {
   buildVisualDiffHtmlReport,
   buildVisualDiffMarkdownReport,
   stableStringify,
+  resolveVisualDiffThresholds,
 } from './report.mjs';
 import { validateGameId, AUDIT_ROOT } from '../air-sample-runner/serve-sample.mjs';
 
@@ -823,6 +824,12 @@ export async function runVisualDiffCompare(options = {}, deps = {}) {
     throw wrapUsage(err);
   }
   const maskRegions = parseMaskOption(opts.maskRegions);
+  if (opts.thresholds !== undefined && opts.thresholds !== null) {
+    const resolvedThresholds = resolveVisualDiffThresholds(opts.thresholds);
+    if (resolvedThresholds.problems.length > 0) {
+      throw new UsageConfigError(`invalid thresholds option: ${resolvedThresholds.problems.join('; ')}`);
+    }
+  }
 
   let outPaths;
   try {

@@ -76,6 +76,35 @@ export const DEFAULT_PIXEL_THRESHOLDS = Object.freeze({
   maxInkMass: 0,
 });
 
+export const BROWSER_GATE_CONFIG_KEYS = Object.freeze([
+  'canvasId',
+  'closeDriver',
+  'drive',
+  'evaluateMode',
+  'expected',
+  'expectedRuns',
+  'frameBudget',
+  'golden',
+  'goldenPng',
+  'maxConsoleErrors',
+  'minFrameCount',
+  'pixel',
+  'pixelThresholds',
+  'pixelTolerance',
+  'recall',
+  'recallThresholds',
+  'requireConsoleChannel',
+  'requirePixelGate',
+  'requireReady',
+  'requireRecall',
+  'requireRenderedRuns',
+  'requireZeroConsoleErrors',
+  'strictConfig',
+  'thresholds',
+  'requireCanvasId',
+  'globalName',
+]);
+
 const DEFAULT_PROBE_LIMITS = Object.freeze({
   maxVisibleNonCanvas: 20,
   maxCanvases: 16,
@@ -141,11 +170,15 @@ function safeShallowCopy(obj) {
   const out = {};
   try {
     for (const key of Object.keys(obj)) {
+      let value;
       try {
-        out[key] = obj[key];
+        value = obj[key];
       } catch {
-        out[key] = undefined;
+        value = undefined;
       }
+      Object.defineProperty(out, key, {
+        value, enumerable: true, writable: true, configurable: true,
+      });
     }
   } catch {
     return {};
@@ -733,38 +766,154 @@ function extractGoldenInput(config, topLevelGolden) {
 }
 
 function extractPixelOptions(config) {
-  const pixelObj = isPlainObjectLike(config.pixel) ? config.pixel : {};
-  const rawThresholds = config.pixelThresholds ?? config.thresholds ?? pixelObj.thresholds ?? {};
-  const merged = { ...DEFAULT_PIXEL_THRESHOLDS };
   const thresholdErrors = [];
+  const hasPixelOwn = own(config, 'pixel') && config.pixel !== undefined && config.pixel !== null;
+  if (hasPixelOwn && !isPlainObjectLike(config.pixel)) {
+    thresholdErrors.push(`config.pixel must be a plain object when present, got ${describeValue(config.pixel)}`);
+  }
+  const pixelObj = isPlainObjectLike(config.pixel) ? config.pixel : {};
+  for (const key of Object.keys(pixelObj)) {
+    if (key !== 'thresholds' && key !== 'tolerance' && key !== 'golden' && key !== 'goldenPng') {
+      thresholdErrors.push(`unknown pixel config key: ${key}`);
+    }
+  }
+  // `config.thresholds` doubles as the recall namespace carrier when it holds
+  // a `recall` sub-object (`thresholds.recall`); strip `recall` before treating
+  // `config.thresholds` as pixel thresholds so the two never collide.
+  const withoutRecallNs = (obj) => {
+    if (!isPlainObjectLike(obj)) return obj;
+    if (!Object.hasOwn(obj, 'recall')) return obj;
+    const out = {};
+    for (const k of Object.keys(obj)) {
+      if (k !== 'recall') out[k] = obj[k];
+    }
+    return out;
+  };
+  let rawThresholds = {};
+  const hasPixelThresholds = own(config, 'pixelThresholds') && config.pixelThresholds !== undefined;
+  const hasThresholds = own(config, 'thresholds') && config.thresholds !== undefined;
+  const pixelFromThresholds = hasThresholds ? withoutRecallNs(config.thresholds) : undefined;
+  const hasPixelInThresholds = hasThresholds && (isPlainObjectLike(config.thresholds)
+    ? Object.keys(pixelFromThresholds).length > 0 || !Object.hasOwn(config.thresholds, 'recall')
+    : true);
+  if (hasPixelThresholds) {
+    if (hasPixelInThresholds && JSON.stringify(config.pixelThresholds) !== JSON.stringify(pixelFromThresholds)) {
+      thresholdErrors.push('pixelThresholds and config.thresholds conflict (fail-closed)');
+    }
+    rawThresholds = config.pixelThresholds;
+  } else if (hasPixelInThresholds) {
+    rawThresholds = pixelFromThresholds;
+  } else if (pixelObj.thresholds !== undefined) {
+    rawThresholds = pixelObj.thresholds;
+  }
+  const merged = { ...DEFAULT_PIXEL_THRESHOLDS };
   if (!isPlainObjectLike(rawThresholds)) {
     thresholdErrors.push('pixelThresholds must be a plain object');
   } else {
-    for (const [key, value] of Object.entries(rawThresholds)) {
-      // Own-property check only: `in` would also match prototype names
-      // (`constructor`, `toString`, `__proto__`), letting an unknown
-      // prototype-named key from a caller JSON config slip through
-      // instead of failing closed.
-      if (!Object.hasOwn(DEFAULT_PIXEL_THRESHOLDS, key)) {
-        thresholdErrors.push(`unknown pixel threshold key: ${key}`);
-      } else if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) {
-        thresholdErrors.push(`pixel threshold ${key} must be a finite number >= 0`);
-      } else {
-        merged[key] = value;
+    let entries = [];
+    try {
+      entries = Object.entries(rawThresholds);
+    } catch (err) {
+      thresholdErrors.push(`pixelThresholds entries could not be read: ${errorMessage(err)}`);
+      entries = null;
+    }
+    if (Array.isArray(entries)) {
+      for (const [key, value] of entries) {
+        if (!Object.hasOwn(DEFAULT_PIXEL_THRESHOLDS, key)) {
+          thresholdErrors.push(`unknown pixel threshold key: ${key}`);
+        } else if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) {
+          thresholdErrors.push(`pixel threshold ${key} must be a finite number >= 0`);
+        } else if (key === 'maxDiffPixels' && !Number.isInteger(value)) {
+          thresholdErrors.push(`pixel threshold ${key} must be an integer >= 0`);
+        } else if ((key === 'maxDiffRatio' || key === 'maxInkMass') && value > 1) {
+          thresholdErrors.push(`pixel threshold ${key} must be <= 1`);
+        } else if (key === 'maxChannelDiff' && value > 255) {
+          thresholdErrors.push(`pixel threshold ${key} must be <= 255`);
+        } else {
+          merged[key] = value;
+        }
       }
     }
+  }
+  if (config.pixelTolerance !== undefined && pixelObj.tolerance !== undefined
+    && config.pixelTolerance !== pixelObj.tolerance) {
+    thresholdErrors.push('pixelTolerance and pixel.tolerance conflict (fail-closed)');
   }
   const tolerance = config.pixelTolerance ?? pixelObj.tolerance ?? 0;
   if (typeof tolerance !== 'number' || !Number.isFinite(tolerance) || tolerance < 0 || tolerance > 255) {
     thresholdErrors.push(`pixelTolerance must be a finite number in [0, 255], got ${describeValue(tolerance)}`);
   }
-  return { thresholds: merged, tolerance, thresholdErrors };
+  return { thresholds: merged, tolerance, thresholdErrors: dedupe(thresholdErrors) };
 }
 
-function extractRecallThresholds(config) {
-  if (isPlainObjectLike(config.recallThresholds)) return config.recallThresholds;
-  if (isPlainObjectLike(config.recall)) return config.recall;
-  return {};
+function extractRecallThresholds(config, outErrors) {
+  const candidates = [];
+  if (own(config, 'recallThresholds') && config.recallThresholds !== undefined && config.recallThresholds !== null) {
+    candidates.push(['config.recallThresholds', config.recallThresholds]);
+  }
+  if (own(config, 'recall') && config.recall !== undefined && config.recall !== null) {
+    candidates.push(['config.recall', config.recall]);
+  }
+  if (isPlainObjectLike(config.thresholds) && config.thresholds.recall !== undefined && config.thresholds.recall !== null) {
+    candidates.push(['config.thresholds.recall', config.thresholds.recall]);
+  }
+  if (candidates.length === 0) return {};
+  for (const [label, candidate] of candidates) {
+    if (!isPlainObjectLike(candidate)) {
+      outErrors.push(`${label} must be a plain object when present, got ${describeValue(candidate)}`);
+      continue;
+    }
+  }
+  const valid = candidates.filter(([, candidate]) => isPlainObjectLike(candidate));
+  if (valid.length === 0) return { __invalidRecallConfig: true };
+  const merged = {};
+  for (const [, candidate] of valid) {
+    for (const key of Object.keys(candidate)) merged[key] = candidate[key];
+  }
+  for (let i = 0; i < valid.length; i++) {
+    for (let j = i + 1; j < valid.length; j++) {
+      if (JSON.stringify(valid[i][1]) !== JSON.stringify(valid[j][1])) {
+        // Only conflicting values on shared keys conflict; disjoint partial
+        // overrides merge deterministically.
+        const a = valid[i][1];
+        const b = valid[j][1];
+        const sharedConflict = Object.keys(a).some((k) => Object.hasOwn(b, k) && a[k] !== b[k]);
+        if (sharedConflict) outErrors.push(`${valid[i][0]} conflicts with ${valid[j][0]} (fail-closed)`);
+      }
+    }
+  }
+  return merged;
+}
+
+function validateBrowserConfigOptions(config, configInvalid) {
+  const reasons = [];
+  if (configInvalid) {
+    reasons.push('config must be a plain object');
+    return reasons;
+  }
+  const strict = config.strictConfig === true || config.strictConfig === 'reject';
+  if (own(config, 'strictConfig') && config.strictConfig !== true && config.strictConfig !== false && config.strictConfig !== undefined) {
+    reasons.push(`strictConfig must be a boolean when present, got ${describeValue(config.strictConfig)}`);
+  }
+  if (strict) {
+    try {
+      for (const key of Object.keys(config)) {
+        if (!BROWSER_GATE_CONFIG_KEYS.includes(key)) {
+          reasons.push(`unknown browser-gate config option: ${key}`);
+        }
+      }
+    } catch (err) {
+      reasons.push(`config keys could not be read: ${errorMessage(err)}`);
+    }
+  }
+  if (own(config, 'requirePixelGate') && typeof config.requirePixelGate !== 'boolean' && config.requirePixelGate !== undefined) {
+    reasons.push(`requirePixelGate must be a boolean when present, got ${describeValue(config.requirePixelGate)}`);
+  }
+  if (own(config, 'canvasId') && config.canvasId !== undefined
+    && (typeof config.canvasId !== 'string' || config.canvasId.length === 0)) {
+    reasons.push(`canvasId must be a non-empty string when present, got ${describeValue(config.canvasId)}`);
+  }
+  return reasons;
 }
 
 function evaluateFrameBudgetGate(frameBudget, frameSummary, samplesValid) {
@@ -880,8 +1029,7 @@ async function runBrowserGateInner(args = {}, maybeConfig) {
   const config = configInvalid || rawConfig === undefined || rawConfig === null ? {} : safeShallowCopy(rawConfig);
   const driverObj = driverSource !== null && (typeof driverSource === 'object' || typeof driverSource === 'function') ? driverSource : null;
 
-  const probeReasons = [];
-  if (configInvalid) probeReasons.push('config must be a plain object');
+  const probeReasons = validateBrowserConfigOptions(config, configInvalid);
 
   const canvasId = typeof config.canvasId === 'string' && config.canvasId ? config.canvasId : SCREEN_CANVAS_ID;
   let probeRaw = null;
@@ -1233,11 +1381,17 @@ async function runBrowserGateInner(args = {}, maybeConfig) {
   const expectedRuns = inputExpectedRuns !== undefined
     ? inputExpectedRuns
     : (config.expectedRuns !== undefined ? config.expectedRuns : config.expected);
+  const recallConfigErrors = [];
+  const recallThresholds = extractRecallThresholds(config, recallConfigErrors);
   let recallGate;
   let recallMetrics = null;
   if (expectedRuns === undefined || expectedRuns === null) {
-    if (config.requireRecall === true) {
-      recallGate = makeGate('recall', false, ['recall gate required (requireRecall=true) but expectedRuns were not provided']);
+    if (config.requireRecall === true || recallConfigErrors.length > 0 || Object.keys(recallThresholds).length > 0) {
+      recallGate = makeGate('recall', false, [
+        ...recallConfigErrors,
+        ...(!recallConfigErrors.length ? ['recall thresholds configured but expectedRuns were not provided (fail-closed)'] : []),
+        ...(config.requireRecall === true ? ['recall gate required (requireRecall=true) but expectedRuns were not provided'] : []),
+      ]);
     } else {
       recallGate = makeGate('recall', true, ['recall gate skipped: no expectedRuns configured'], 'skipped');
     }
@@ -1246,15 +1400,16 @@ async function runBrowserGateInner(args = {}, maybeConfig) {
     let recallResult;
     if (!runsForRecall) {
       recallResult = { pass: false, reasons: ['recall gate requires renderedRuns array from diagnostics snapshot'], expectedTotal: 0, renderedTotal: 0, matched: 0, recall: null, missing: [], missingCount: 0, falseExtraCount: 0 };
+    } else if (recallConfigErrors.length > 0 || recallThresholds.__invalidRecallConfig === true) {
+      recallResult = { pass: false, reasons: recallConfigErrors.length > 0 ? recallConfigErrors : ['invalid recall thresholds configuration'], expectedTotal: 0, renderedTotal: 0, matched: 0, recall: null, missing: [], missingCount: 0, falseExtraCount: 0 };
     } else {
-      const recallThresholds = extractRecallThresholds(config);
       try {
         recallResult = evaluateRecallGate(expectedRuns, runsForRecall, recallThresholds);
       } catch (err) {
         recallResult = { pass: false, reasons: [`recall evaluation failed: ${errorMessage(err)}`], expectedTotal: 0, renderedTotal: 0, matched: 0, recall: null, missing: [], missingCount: 0, falseExtraCount: 0 };
       }
     }
-    const recallReasons = [...(Array.isArray(recallResult.reasons) ? recallResult.reasons : ['malformed recall result'])];
+    const recallReasons = [...recallConfigErrors, ...(Array.isArray(recallResult.reasons) ? recallResult.reasons : ['malformed recall result'])];
     if (runsForRecall && inspectSerializable(runsForRecall).ok === false) {
       recallReasons.push('renderedRuns evidence is not JSON-serializable for recall comparison');
     }
@@ -1275,6 +1430,15 @@ async function runBrowserGateInner(args = {}, maybeConfig) {
   const goldenInput = extractGoldenInput(config, topGoldenPng ?? safeGetProp(input, 'golden'));
   const hasGolden = goldenInput !== undefined && goldenInput !== null;
   const pixelOpts = extractPixelOptions(config);
+  const requirePixelGate = config.requirePixelGate === true;
+  const thresholdsHasPixelKeys = own(config, 'thresholds') && isPlainObjectLike(config.thresholds)
+    ? Object.keys(config.thresholds).some((k) => k !== 'recall')
+    : (own(config, 'thresholds') && config.thresholds !== undefined);
+  const pixelOptionsSupplied = (own(config, 'pixelThresholds') && config.pixelThresholds !== undefined)
+    || thresholdsHasPixelKeys
+    || (own(config, 'pixelTolerance') && config.pixelTolerance !== undefined)
+    || (own(config, 'pixel') && config.pixel !== undefined && config.pixel !== null);
+  const pixelConfigFailed = pixelOpts.thresholdErrors.length > 0;
   let pixelGate;
   let pixelMetrics = null;
   let screenshotMeta = {
@@ -1286,13 +1450,30 @@ async function runBrowserGateInner(args = {}, maybeConfig) {
   };
 
   if (!hasGolden) {
-    pixelGate = makeGate('pixel', true, ['pixel gate skipped: no golden PNG configured'], 'skipped');
+    const pixelSkippedReasons = [...pixelOpts.thresholdErrors];
+    if (requirePixelGate) {
+      pixelSkippedReasons.push('pixel gate required (requirePixelGate=true) but no golden PNG configured (fail-closed)');
+    } else if (pixelOptionsSupplied) {
+      if (pixelConfigFailed) {
+        // fall through to evaluated failure reasons below
+      } else {
+        pixelSkippedReasons.push('pixel thresholds configured but no golden PNG configured (pixel gate cannot run; fail-closed)');
+      }
+    }
+    if (pixelSkippedReasons.length > 0) {
+      pixelGate = makeGate('pixel', false, pixelSkippedReasons);
+    } else {
+      pixelGate = makeGate('pixel', true, ['pixel gate skipped: no golden PNG configured'], 'skipped');
+    }
     if (screenshotBytes && screenshotBytes.byteLength > 0) {
       try {
         const decoded = decodePng(screenshotBytes);
         screenshotMeta = { ...screenshotMeta, ok: true, width: decoded.width, height: decoded.height, error: null };
       } catch (err) {
         screenshotMeta = { ...screenshotMeta, ok: false, error: `screenshot PNG decode failed: ${errorMessage(err)}` };
+        if (requirePixelGate) {
+          pixelGate = makeGate('pixel', false, [...pixelGate.reasons, screenshotMeta.error]);
+        }
       }
     }
   } else {
