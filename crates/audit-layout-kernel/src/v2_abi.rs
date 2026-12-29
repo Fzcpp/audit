@@ -123,7 +123,7 @@
 //! `rich_output` 同惯例）。
 #![allow(dead_code)]
 
-use crate::fx_hash::FxHashSet;
+use crate::fx_hash::{FxHashMap, FxHashSet};
 use crate::input::is_valid_viewport_dimension;
 use crate::layout::clip_resolve::{
     resolve_clip_shape_for_box, BorderRadii, FillRule, PositionComponent, PositionKeyword,
@@ -188,8 +188,8 @@ use crate::style::{
     TYPED_STYLE_WORD_Z_INDEX_VALUE,
 };
 use crate::v2_layout_driver::{
-    V2DriverBoxRow, V2LayoutDriver, V2LayoutDriverError, V2LayoutOutput,
-    V2LayoutRequest, V2LayoutStats, V2TextInput, V2_DRIVER_BOX_FLAG_CONTENT, V2_DRIVER_BOX_FLAG_RECT,
+    V2DriverBoxRow, V2DriverLineRow, V2LayoutDriver, V2LayoutDriverError, V2LayoutRequest,
+    V2LayoutStats, V2TextInput, V2_DRIVER_BOX_FLAG_CONTENT, V2_DRIVER_BOX_FLAG_RECT,
 };
 use crate::v2_session::{
     V2NewRow, V2NodePatch, V2RowSelector, V2Session, V2SessionDelta,
@@ -1081,11 +1081,56 @@ pub struct V2AbiCacheStats {
     pub pseudo_view_column_updates: u64,
     /// 重算中需要拷贝/解码样式表的次数（首次构建或样式表变化）。
     pub pseudo_view_style_syncs: u64,
-    /// 文本行经 `materialize_text_run` 新物化的累计行数。
+    /// 文本行经 `materialize_text_run` 新物化的累计行数（测量备忘未命中）。
     pub text_rows_materialized: u64,
-    /// 文本行从 gen-keyed 行缓存复用的累计行数。
+    /// 文本行从 gen-keyed 行缓存复用的累计行数（行 key 未变）。
     pub text_rows_reused: u64,
+    /// 文本行经测量备忘命中、未调用 `materialize_text_run` 的累计行数。
+    pub text_rows_memo_hits: u64,
+    /// 文本行测量备忘未命中并新物化的累计行数。
+    pub text_rows_memo_misses: u64,
+    /// 整次 relayout 完整复用上次输出（key 命中：未调用 driver、未重算输出表）的次数。
+    pub output_reuses: u64,
+    /// 跳过 driver 布局求值并复用缓存 driver 输出行（纯输出侧变化，如 scroll）的次数。
+    pub driver_output_reuses: u64,
+    /// 历次 relayout 实际输出变化行（`changed_output_rows()`）累计数。
+    pub output_rows_changed: u64,
 }
+
+/// 测量备忘（M69 Stage 3）当前用量与累计统计。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct V2AbiMeasureMemoStats {
+    pub entries: u32,
+    pub bytes: u32,
+    pub max_entries: u32,
+    pub max_bytes: u32,
+    pub hits: u64,
+    pub misses: u64,
+    pub evictions: u64,
+    pub inserts: u64,
+}
+
+/// 内核能力位（M69 Stage 3；additive Rust API，wasm 导出面保持 34 个 `air_layout_*`）。
+pub const V2_ABI_CAP_OUTPUT_REUSE: u32 = 1 << 0;
+pub const V2_ABI_CAP_OUTPUT_CHANGED_ROWS: u32 = 1 << 1;
+pub const V2_ABI_CAP_DRIVER_OUTPUT_REUSE: u32 = 1 << 2;
+pub const V2_ABI_CAP_MEASURE_MEMO: u32 = 1 << 3;
+pub const V2_ABI_CAP_MEMO_BUDGETS: u32 = 1 << 4;
+
+/// 内核能力与当前预算快照（[`V2AbiSession::capabilities`]）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct V2AbiCapabilities {
+    pub abi_version: u32,
+    pub feature_bits: u32,
+    pub output_stride_bytes: u32,
+    pub line_stride_bytes: u32,
+    pub measure_memo_max_entries: u32,
+    pub measure_memo_max_bytes: u32,
+}
+
+/// 测量备忘默认预算：4096 条 / 2 MiB（可按会话收紧或放大）。
+pub const V2_ABI_MEASURE_MEMO_DEFAULT_MAX_ENTRIES: usize = 4096;
+pub const V2_ABI_MEASURE_MEMO_DEFAULT_MAX_BYTES: usize = 2 * 1024 * 1024;
 
 /// `relayout` 成功报告（含 viewport/scroll/dpr 回显与 driver 统计）。
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1112,6 +1157,18 @@ pub struct V2AbiRelayoutReport {
     pub text_rows_materialized: u32,
     /// 本次 relayout 从 gen-keyed 行缓存复用的文本行数。
     pub text_rows_reused: u32,
+    /// 本次 relayout 测量备忘命中的文本行数（未调用 `materialize_text_run`）。
+    pub text_rows_memo_hits: u32,
+    /// 本次 relayout 测量备忘未命中的文本行数。
+    pub text_rows_memo_misses: u32,
+    /// 整次 relayout 是否完整复用上次输出（未调用 driver、未重算输出表）。
+    pub output_reused: bool,
+    /// 本次 relayout 是否跳过 driver 布局求值并复用缓存 driver 输出行。
+    pub driver_output_reused: bool,
+    /// 实际输出变化行数（`changed_output_rows().len()`；与布局脏行 `touched_rows` 独立）。
+    pub output_changed_row_count: u32,
+    /// 输出逐字节未变、可跳过的行数（输出总行数（含合成伪盒行）减 `output_changed_row_count`）。
+    pub output_reused_row_count: u32,
 }
 
 /// 输出列可用性摘要（配合逐行 `Option` getter 使用）。
@@ -1660,6 +1717,18 @@ struct LineBaseline {
     ranges: Vec<(u32, u32)>,
     lines: Vec<RichLineRow>,
     gens: Vec<u64>,
+    /// 上一次成功输出的完整 `RichOutputRow`（含 sticky 位移后的最终行；跨 `apply_delta`
+    /// 保留，用于判定实际输出变化行与 `output_row_gen`）。
+    rows: Vec<RichOutputRow>,
+    /// 上一次成功输出的逐行输出代次（实际输出变化行 +1，首次输出为 1）。
+    output_gens: Vec<u64>,
+    /// 上一次成功输出的 sticky 紧凑表（用于判定 sticky 行元数据字节是否变化）。
+    sticky_rows: Vec<StickyOutputRow>,
+    /// 上一次成功输出的逐行伪盒元数据（`air_layout_pseudo_ptr` 表源）。
+    pseudo_rows: Vec<PseudoRowMeta>,
+    /// 上一次成功输出的 clip 记录词表与逐行区间（`clip_ranges[row] = (start, len)`）。
+    clip_words: Vec<u32>,
+    clip_ranges: Vec<(u32, u32)>,
 }
 
 /// 单次 relayout 组装好的输出状态（全部成功后才整体提交到 [`V2AbiSession`]）。
@@ -1671,10 +1740,71 @@ struct BuiltOutputTables {
     scroll_rows: Vec<Option<[f32; 2]>>,
     line_ranges: Vec<(u32, u32)>,
     line_gen: Vec<u64>,
+    output_row_gen: Vec<u64>,
+    changed_output_rows: Vec<u32>,
+    pseudo_rows: Vec<PseudoRowMeta>,
     sticky_bytes: Vec<u8>,
     pseudo_bytes: Vec<u8>,
     clip_words: Vec<u32>,
+    clip_ranges: Vec<(u32, u32)>,
     clip_entry_count: usize,
+}
+
+/// 整次 relayout 输出复用的完整输入 key（命中即可跳过 driver 与输出组装，输出逐字节不变）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct OutputReuseKey {
+    session_generation: u64,
+    pseudo_active: bool,
+    pseudo_specs_epoch: u64,
+    side_tables_gen: u64,
+    clip_shapes_epoch: u64,
+    font_asset_gen: u64,
+    text_cache_revision: u64,
+    viewport_bits: (u32, u32),
+    scroll_bits: (u32, u32),
+    dpr_bits: u32,
+    root_font_size_bits: u32,
+    font_asset_id: u32,
+}
+
+/// 跳过 `V2LayoutDriver::run`、复用缓存 driver 输出行的输入 key（布局依赖：view key、
+/// 会话代次、伪视图 epoch、侧表/字体代次、文本缓存修订；不含 scroll/dpr/clip shapes）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DriverReuseKey {
+    session_generation: u64,
+    pseudo_active: bool,
+    pseudo_specs_epoch: u64,
+    viewport_bits: (u32, u32),
+    side_tables_gen: u64,
+    font_asset_gen: u64,
+    text_cache_revision: u64,
+    root_font_size_bits: u32,
+    font_asset_id: u32,
+}
+
+/// 上次成功 relayout 的 driver 输出（全量盒行 + 行盒行），供纯输出侧变化
+/// （如仅 scroll 改变）复用而跳过布局引擎重排。
+struct CachedDriverOutput {
+    key: DriverReuseKey,
+    boxes: Vec<V2DriverBoxRow>,
+    lines: Vec<V2DriverLineRow>,
+}
+
+fn layout_session_ref<'a>(
+    pseudo_view: &'a Option<PseudoViewState>,
+    session: &'a V2Session,
+) -> &'a V2Session {
+    match pseudo_view {
+        Some(state) => &state.view.session,
+        None => session,
+    }
+}
+
+fn pseudo_row_slices(pseudo_view: &Option<PseudoViewState>) -> (&[PseudoRowMeta], &[u32]) {
+    match pseudo_view {
+        Some(state) => (&state.view.pseudo_meta, &state.view.output_external),
+        None => (&[], &[]),
+    }
 }
 
 /// 每输出行的伪盒元数据（`air_layout_pseudo_ptr` 表的 Rust 源）。
@@ -1832,6 +1962,26 @@ fn expand_pseudo_rows(
 }
 
 /// 位精确比较两份节点列（f32 按 `to_bits`；`-0.0` 与 `+0.0` 视为不同）。
+fn line_slice(lines: &[RichLineRow], range: (u32, u32)) -> &[RichLineRow] {
+    lines
+        .get(range.0 as usize..(range.0 as usize).saturating_add(range.1 as usize))
+        .unwrap_or(&[])
+}
+
+fn line_slices_bit_equal(left: &[RichLineRow], right: &[RichLineRow]) -> bool {
+    left.len() == right.len()
+        && left
+            .iter()
+            .zip(right.iter())
+            .all(|(a, b)| a.to_le_bytes() == b.to_le_bytes())
+}
+
+fn word_slice(words: &[u32], range: (u32, u32)) -> &[u32] {
+    words
+        .get(range.0 as usize..(range.0 as usize).saturating_add(range.1 as usize))
+        .unwrap_or(&[])
+}
+
 fn columns_bit_equal(left: &V2OwnedTreeColumns, right: &V2OwnedTreeColumns) -> bool {
     let n = left.parent_index.len();
     if right.parent_index.len() != n {
@@ -1857,7 +2007,7 @@ fn columns_bit_equal(left: &V2OwnedTreeColumns, right: &V2OwnedTreeColumns) -> b
 /// gen-keyed 单行文本物化缓存键：覆盖 `materialize_text_run` 与省略号 advance 的全部
 /// 输入依赖（run 内容代次、style 内容代次、FontAsset 注册代次、Header font_asset_id /
 /// root_font_size、布局侧表代次）。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct RowTextCacheKey {
     run_id: u32,
     run_gen: u64,
@@ -1869,22 +2019,218 @@ struct RowTextCacheKey {
     side_tables_gen: u64,
 }
 
-/// gen-keyed 逐输出行文本缓存：`V2TextInput` + 行盒度量 + 省略号 advance。
+/// 测量备忘单条固定开销估算（key + 元数据）。
+const MEASURE_MEMO_ENTRY_OVERHEAD_BYTES: usize = 96;
+
+fn measure_memo_weight(input: &V2TextInput) -> usize {
+    MEASURE_MEMO_ENTRY_OVERHEAD_BYTES
+        .saturating_add(input.text.len())
+        .saturating_add(input.advances.len().saturating_mul(4))
+}
+
+#[derive(Clone, Debug)]
+struct MeasureMemoEntry {
+    input: V2TextInput,
+    line_metrics: (f32, f32),
+    ellipsis_advance: Option<f32>,
+    weight_bytes: usize,
+    tick: u64,
+}
+
+/// 有界 LRU 文本测量备忘（M69 Stage 3）：按 [`RowTextCacheKey`] 缓存
+/// `materialize_text_run` 结果（`V2TextInput` + 行盒度量 + 省略号 advance）。
+///
+/// 行 key 变化后被换出的旧测量值进入备忘，多行共享同一 `(run, style, …)` key 时
+/// 只测量一次；容量受 `max_entries` 与 `max_bytes` 双重预算约束，超限时按最近最少
+/// 使用（`last_used` 最小的 tick，确定性顺序）逐条淘汰。备忘只影响性能，内容变化
+/// 键（gen / 字号 / 侧表代次）任意变化都会自然 miss，绝不改变输出字节。
+#[derive(Clone, Debug)]
+struct MeasureMemo {
+    entries: FxHashMap<RowTextCacheKey, MeasureMemoEntry>,
+    /// `tick → key` 的最近使用顺序（BTreeMap 首元素即最久未用，淘汰确定性）。
+    order: BTreeMap<u64, RowTextCacheKey>,
+    tick: u64,
+    bytes: usize,
+    max_entries: usize,
+    max_bytes: usize,
+    hits: u64,
+    misses: u64,
+    evictions: u64,
+    inserts: u64,
+}
+
+impl Default for MeasureMemo {
+    fn default() -> Self {
+        Self::with_budget(
+            V2_ABI_MEASURE_MEMO_DEFAULT_MAX_ENTRIES,
+            V2_ABI_MEASURE_MEMO_DEFAULT_MAX_BYTES,
+        )
+    }
+}
+
+impl MeasureMemo {
+    fn with_budget(max_entries: usize, max_bytes: usize) -> Self {
+        Self {
+            entries: FxHashMap::default(),
+            order: BTreeMap::new(),
+            tick: 0,
+            bytes: 0,
+            max_entries,
+            max_bytes,
+            hits: 0,
+            misses: 0,
+            evictions: 0,
+            inserts: 0,
+        }
+    }
+
+    fn set_budget(&mut self, max_entries: usize, max_bytes: usize) {
+        self.max_entries = max_entries;
+        self.max_bytes = max_bytes;
+        self.evict_to_budget(0);
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.order.clear();
+        self.tick = 0;
+        self.bytes = 0;
+    }
+
+    fn contains(&self, key: &RowTextCacheKey) -> bool {
+        self.entries.contains_key(key)
+    }
+
+    /// 淘汰最久未用条目直到满足预算（`reserve_weight` 为即将插入条目的字节权重；
+    /// `reserve_weight == 0` 时只做预算收缩）。
+    fn evict_to_budget(&mut self, reserve_weight: usize) {
+        loop {
+            if self.order.is_empty() {
+                break;
+            }
+            let projected_entries = self.entries.len().saturating_add(usize::from(reserve_weight > 0));
+            let over_entries = projected_entries > self.max_entries;
+            let over_bytes = self.bytes.saturating_add(reserve_weight) > self.max_bytes;
+            if !over_entries && !over_bytes {
+                break;
+            }
+            let Some(&first_tick) = self.order.keys().next() else {
+                break;
+            };
+            let Some(evicted_key) = self.order.remove(&first_tick) else {
+                break;
+            };
+            if let Some(entry) = self.entries.remove(&evicted_key) {
+                self.bytes = self.bytes.saturating_sub(entry.weight_bytes);
+                self.evictions = self.evictions.saturating_add(1);
+            }
+        }
+    }
+
+    fn get(&mut self, key: &RowTextCacheKey) -> Option<(V2TextInput, (f32, f32), Option<f32>)> {
+        let old_tick = self.entries.get(key)?.tick;
+        self.tick = self.tick.saturating_add(1);
+        let tick = self.tick;
+        self.order.remove(&old_tick);
+        let entry = self.entries.get_mut(key)?;
+        entry.tick = tick;
+        let value = (
+            entry.input.clone(),
+            entry.line_metrics,
+            entry.ellipsis_advance,
+        );
+        self.order.insert(tick, *key);
+        Some(value)
+    }
+
+    fn insert(
+        &mut self,
+        key: RowTextCacheKey,
+        input: V2TextInput,
+        line_metrics: (f32, f32),
+        ellipsis_advance: Option<f32>,
+    ) {
+        let weight = measure_memo_weight(&input);
+        if self.max_entries == 0 || self.max_bytes == 0 || weight > self.max_bytes {
+            return;
+        }
+        if let Some(old) = self.entries.remove(&key) {
+            self.order.remove(&old.tick);
+            self.bytes = self.bytes.saturating_sub(old.weight_bytes);
+        }
+        self.evict_to_budget(weight);
+        if self.entries.len() >= self.max_entries
+            || self.bytes.saturating_add(weight) > self.max_bytes
+        {
+            return;
+        }
+        self.tick = self.tick.saturating_add(1);
+        let tick = self.tick;
+        self.bytes = self.bytes.saturating_add(weight);
+        self.entries.insert(
+            key,
+            MeasureMemoEntry {
+                input,
+                line_metrics,
+                ellipsis_advance,
+                weight_bytes: weight,
+                tick,
+            },
+        );
+        self.order.insert(tick, key);
+        self.inserts = self.inserts.saturating_add(1);
+    }
+
+    fn stats(&self) -> V2AbiMeasureMemoStats {
+        V2AbiMeasureMemoStats {
+            entries: usize_to_u32_saturating(self.entries.len()),
+            bytes: usize_to_u32_saturating(self.bytes),
+            max_entries: usize_to_u32_saturating(self.max_entries),
+            max_bytes: usize_to_u32_saturating(self.max_bytes),
+            hits: self.hits,
+            misses: self.misses,
+            evictions: self.evictions,
+            inserts: self.inserts,
+        }
+    }
+}
+
+/// gen-keyed 逐输出行文本缓存：`V2TextInput` + 行盒度量 + 省略号 advance，
+/// 加一层有界 LRU [`MeasureMemo`]（M69 Stage 3）。
 ///
 /// `inputs` 直接作为 `V2LayoutRequest::text_inputs` 传入 driver（命中时不克隆）；
 /// 拓扑变化导致行号移位时按 key 判定（key 覆盖全部输入依赖，同 key 即同输入）。
-#[derive(Clone, Debug, Default)]
+/// 行 key 变化时先把旧测量值退役进备忘，新 key 先查备忘（命中不调用
+/// `materialize_text_run`），未命中才新物化并把结果写入行缓存与备忘。
+#[derive(Clone, Debug)]
 struct RowTextCache {
     keys: Vec<Option<RowTextCacheKey>>,
     inputs: Vec<Option<V2TextInput>>,
     line_metrics: Vec<Option<(f32, f32)>>,
     ellipsis_advances: Vec<Option<f32>>,
+    memo: MeasureMemo,
+}
+
+impl Default for RowTextCache {
+    fn default() -> Self {
+        Self {
+            keys: Vec::new(),
+            inputs: Vec::new(),
+            line_metrics: Vec::new(),
+            ellipsis_advances: Vec::new(),
+            memo: MeasureMemo::default(),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct RowTextSyncStats {
     materialized: u32,
     reused: u32,
+    memo_hits: u32,
+    memo_misses: u32,
+    /// 本次 sync 是否改动了逐行 `text_inputs` 数组（键变化 / 清除 / 行数变化）。
+    rows_changed: bool,
 }
 
 impl RowTextCache {
@@ -1893,6 +2239,23 @@ impl RowTextCache {
         self.inputs.resize_with(len, || None);
         self.line_metrics.resize(len, None);
         self.ellipsis_advances.resize(len, None);
+    }
+
+    /// 清空行缓存与测量备忘（保留预算设置）；`set_tree` 全量替换时调用。
+    fn clear_entries(&mut self) {
+        self.keys.clear();
+        self.inputs.clear();
+        self.line_metrics.clear();
+        self.ellipsis_advances.clear();
+        self.memo.clear();
+    }
+
+    fn set_memo_budget(&mut self, max_entries: usize, max_bytes: usize) {
+        self.memo.set_budget(max_entries, max_bytes);
+    }
+
+    fn memo_stats(&self) -> V2AbiMeasureMemoStats {
+        self.memo.stats()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1909,16 +2272,17 @@ impl RowTextCache {
         side_tables_gen: u64,
     ) -> Result<RowTextSyncStats, V2AbiError> {
         let n = view_columns.parent_index.len();
+        let mut stats = RowTextSyncStats {
+            rows_changed: self.keys.len() != n,
+            ..RowTextSyncStats::default()
+        };
         self.resize_rows(n);
         let zero_words = [0u32; TYPED_STYLE_STRIDE_WORDS];
-        let mut stats = RowTextSyncStats::default();
         for row in 0..n {
             if view_columns.flags[row] & V2NodeFlags::HAS_TEXT == 0 {
                 if self.keys[row].is_some() {
-                    self.keys[row] = None;
-                    self.inputs[row] = None;
-                    self.line_metrics[row] = None;
-                    self.ellipsis_advances[row] = None;
+                    self.retire_row_into_memo(row);
+                    stats.rows_changed = true;
                 }
                 continue;
             }
@@ -1950,6 +2314,21 @@ impl RowTextCache {
                 stats.reused += 1;
                 continue;
             }
+            stats.rows_changed = true;
+            if self.keys[row].is_some() {
+                self.retire_row_into_memo(row);
+            }
+            if let Some((input, line_metrics, ellipsis)) = self.memo.get(&key) {
+                self.memo.hits = self.memo.hits.saturating_add(1);
+                stats.memo_hits += 1;
+                self.keys[row] = Some(key);
+                self.inputs[row] = Some(input);
+                self.line_metrics[row] = Some(line_metrics);
+                self.ellipsis_advances[row] = ellipsis;
+                continue;
+            }
+            self.memo.misses = self.memo.misses.saturating_add(1);
+            stats.memo_misses += 1;
             let style_words = base_session.style_raw_words(style_id).unwrap_or(&zero_words);
             let input = materialize_text_run(
                 row as u32,
@@ -1966,6 +2345,12 @@ impl RowTextCache {
                 .and_then(|side| side.ellipsis_advance);
             let ellipsis = hint
                 .or_else(|| ellipsis_advance_for_run(staged, header, font_assets, style_words));
+            self.memo.insert(
+                key,
+                input.clone(),
+                (line_ascent, line_box_height),
+                ellipsis,
+            );
             self.keys[row] = Some(key);
             self.inputs[row] = Some(input);
             self.line_metrics[row] = Some((line_ascent, line_box_height));
@@ -1973,6 +2358,24 @@ impl RowTextCache {
             stats.materialized += 1;
         }
         Ok(stats)
+    }
+
+    /// 把某行旧的测量值退役进 LRU 备忘（同 key 已存在则丢弃旧值，不重复计费）。
+    fn retire_row_into_memo(&mut self, row: usize) {
+        let Some(old_key) = self.keys[row].take() else {
+            return;
+        };
+        let Some(old_input) = self.inputs[row].take() else {
+            return;
+        };
+        let old_metrics = self.line_metrics[row]
+            .take()
+            .unwrap_or((old_input.ascent, old_input.normal_line_height));
+        let old_ellipsis = self.ellipsis_advances[row].take();
+        if !self.memo.contains(&old_key) {
+            self.memo
+                .insert(old_key, old_input, old_metrics, old_ellipsis);
+        }
     }
 }
 
@@ -2148,6 +2551,10 @@ pub struct V2AbiSession {
     touched_ranges: Vec<(u32, u32)>,
     touched_rows: Vec<u32>,
     line_gen: Vec<u64>,
+    /// 逐行输出代次（实际输出行/行盒切片变化时 +1；与布局脏行 touched 独立）。
+    output_row_gen: Vec<u64>,
+    /// 最近一次 relayout 相对上一次成功输出**实际变化**的行号（前序顺序；首次输出为全部行）。
+    output_changed_rows: Vec<u32>,
     line_baseline: Option<LineBaseline>,
     relayout_count: u64,
     output_session_generation: u64,
@@ -2162,6 +2569,14 @@ pub struct V2AbiSession {
     font_asset_gen: u64,
     /// 布局侧表代次（侧表内容变化时递增，供行文本缓存 key 失效）。
     side_tables_gen: u64,
+    /// clipShapes 侧表代次（内容变化时递增；输出表 clip 求解依赖）。
+    clip_shapes_epoch: u64,
+    /// 文本行缓存内容修订（任一成功 relayout 新物化文本行时 +1；输出复用 key 用）。
+    text_cache_revision: u64,
+    /// 上一次成功 relayout 的完整输出复用 key（`None` = 无输出或已失效）。
+    last_output_key: Option<OutputReuseKey>,
+    /// 上一次成功 relayout 的 driver 输出缓存（供纯输出侧变化跳过重排）。
+    driver_output_cache: Option<CachedDriverOutput>,
     /// 伪规格内容代次（`set_pseudo_specs`/`clear_pseudo_specs`/截断时递增）。
     pseudo_specs_epoch: u64,
     /// 持久伪盒展开视图缓存（按基础会话 generation + 伪规格 epoch 复用）。
@@ -2209,6 +2624,8 @@ impl V2AbiSession {
             touched_ranges: Vec::new(),
             touched_rows: Vec::new(),
             line_gen: Vec::new(),
+            output_row_gen: Vec::new(),
+            output_changed_rows: Vec::new(),
             line_baseline: None,
             relayout_count: 0,
             output_session_generation: 0,
@@ -2220,6 +2637,10 @@ impl V2AbiSession {
             next_text_run_gen: 0,
             font_asset_gen: 0,
             side_tables_gen: 0,
+            clip_shapes_epoch: 0,
+            text_cache_revision: 0,
+            last_output_key: None,
+            driver_output_cache: None,
             pseudo_specs_epoch: 0,
             pseudo_view: None,
             text_cache: RowTextCache::default(),
@@ -2235,6 +2656,32 @@ impl V2AbiSession {
     /// 累计缓存/增量物化统计（Rust 诊断面；不改 wasm 导出契约）。
     pub fn cache_stats(&self) -> V2AbiCacheStats {
         self.cache_stats
+    }
+
+    /// 内核能力位与当前测量备忘预算快照（M69 Stage 3 additive Rust API）。
+    pub fn capabilities(&self) -> V2AbiCapabilities {
+        V2AbiCapabilities {
+            abi_version: V2_ABI_VERSION,
+            feature_bits: V2_ABI_CAP_OUTPUT_REUSE
+                | V2_ABI_CAP_OUTPUT_CHANGED_ROWS
+                | V2_ABI_CAP_DRIVER_OUTPUT_REUSE
+                | V2_ABI_CAP_MEASURE_MEMO
+                | V2_ABI_CAP_MEMO_BUDGETS,
+            output_stride_bytes: usize_to_u32_saturating(V2_ABI_OUTPUT_STRIDE_BYTES),
+            line_stride_bytes: usize_to_u32_saturating(V2_ABI_LINE_STRIDE_BYTES),
+            measure_memo_max_entries: usize_to_u32_saturating(self.text_cache.memo.max_entries),
+            measure_memo_max_bytes: usize_to_u32_saturating(self.text_cache.memo.max_bytes),
+        }
+    }
+
+    /// 测量备忘当前用量与累计命中/未命中/淘汰/插入统计。
+    pub fn measure_memo_stats(&self) -> V2AbiMeasureMemoStats {
+        self.text_cache.memo_stats()
+    }
+
+    /// 调整测量备忘预算（条数、字节）；收紧时按 LRU 立即确定性淘汰超限条目。
+    pub fn set_measure_memo_budget(&mut self, max_entries: usize, max_bytes: usize) {
+        self.text_cache.set_memo_budget(max_entries, max_bytes);
     }
 
     /// 下一次暂存文本运行分配的内容代次（单调递增；测试/诊断用）。
@@ -2476,11 +2923,15 @@ impl V2AbiSession {
         self.touched_ranges.clear();
         self.touched_rows.clear();
         self.line_gen.clear();
+        self.output_row_gen.clear();
+        self.output_changed_rows.clear();
         self.has_output = false;
         self.output_session_generation = 0;
         self.last_viewport = None;
         self.last_scroll = None;
         self.last_dpr = 0.0;
+        self.last_output_key = None;
+        self.driver_output_cache = None;
     }
 
     // ---- FontAsset registration ----
@@ -2626,7 +3077,10 @@ impl V2AbiSession {
         for (index, shape) in shapes.iter().enumerate() {
             map.insert((index + 1) as u32, shape.clone());
         }
-        self.clip_shapes = map;
+        if map != self.clip_shapes {
+            self.clip_shapes = map;
+            self.clip_shapes_epoch = self.clip_shapes_epoch.saturating_add(1);
+        }
         Ok(())
     }
 
@@ -2638,12 +3092,18 @@ impl V2AbiSession {
                 value: ref_id,
             });
         }
-        self.clip_shapes.insert(ref_id, shape);
+        if self.clip_shapes.get(&ref_id) != Some(&shape) {
+            self.clip_shapes.insert(ref_id, shape);
+            self.clip_shapes_epoch = self.clip_shapes_epoch.saturating_add(1);
+        }
         Ok(())
     }
 
     pub fn clear_clip_shapes(&mut self) {
-        self.clip_shapes.clear();
+        if !self.clip_shapes.is_empty() {
+            self.clip_shapes.clear();
+            self.clip_shapes_epoch = self.clip_shapes_epoch.saturating_add(1);
+        }
     }
 
     pub fn clip_shape_count(&self) -> usize {
@@ -2787,6 +3247,8 @@ impl V2AbiSession {
         self.header = Some(*header);
         self.clear_output_state();
         self.line_baseline = None;
+        self.text_cache.clear_entries();
+        self.text_cache_revision = self.text_cache_revision.saturating_add(1);
         if !self.pseudo_specs.is_empty() {
             self.pseudo_specs.clear();
             self.pseudo_specs_epoch = self.pseudo_specs_epoch.saturating_add(1);
@@ -2909,8 +3371,10 @@ impl V2AbiSession {
     /// 3. 逐 `HAS_TEXT` 行按 gen-keyed 缓存复用或物化 [`V2TextInput`]（缺 run / 缺 advance /
     ///    缺度量 → 结构化错误），并随缓存提供行盒度量与省略号 advance；
     /// 4. `V2Session::relayout_begin` 生成 touched 计划（绑定当前 session generation）；
-    /// 5. `V2LayoutDriver::run` 驱动真实布局引擎；
-    /// 6. 组装富输出 SoA 行/行表 + 可用性数组；
+    /// 5. 输出复用判定（M69 Stage 3）：完整输出 key 命中则跳过 driver 与输出组装（未变化行
+    ///    逐字节保持）；仅输出侧输入（scroll / dpr / clipShapes 等）变化时复用缓存 driver
+    ///    输出行跳过重排（如滚动只更新 sticky/clip）；否则 `V2LayoutDriver::run` 驱动引擎；
+    /// 6. 组装富输出 SoA 行/行表 + 可用性数组，并与上次输出逐行比较实际变化行；
     /// 7. `V2Session::mark_relayout_complete` 推进 touched 行 `row_output_gen` 并清空 pending；
     /// 8. 整体提交输出状态与缓存统计（失败不提交统计）。
     pub fn relayout(
@@ -2948,23 +3412,35 @@ impl V2AbiSession {
             self.pseudo_view = None;
             None
         };
-        let layout_session: &V2Session = match &self.pseudo_view {
-            Some(state) => &state.view.session,
-            None => &self.session,
+        let pseudo_active = self.pseudo_view.is_some();
+
+        let text_stats = {
+            let layout_session = layout_session_ref(&self.pseudo_view, &self.session);
+            let view_columns = layout_session.columns();
+            match RowTextCache::sync(
+                &mut self.text_cache,
+                view_columns,
+                &self.session,
+                &self.text_runs,
+                &self.text_run_gens,
+                &self.font_assets,
+                &self.side_tables,
+                header,
+                self.font_asset_gen,
+                self.side_tables_gen,
+            ) {
+                Ok(stats) => stats,
+                Err(error) => {
+                    self.text_cache_revision = self.text_cache_revision.saturating_add(1);
+                    self.last_output_key = None;
+                    self.driver_output_cache = None;
+                    return Err(error);
+                }
+            }
         };
-        let view_columns = layout_session.columns();
-        let text_stats = RowTextCache::sync(
-            &mut self.text_cache,
-            view_columns,
-            &self.session,
-            &self.text_runs,
-            &self.text_run_gens,
-            &self.font_assets,
-            &self.side_tables,
-            header,
-            self.font_asset_gen,
-            self.side_tables_gen,
-        )?;
+        if text_stats.rows_changed {
+            self.text_cache_revision = self.text_cache_revision.saturating_add(1);
+        }
 
         let plan = self.session.relayout_begin(
             dirty_rows,
@@ -2973,59 +3449,171 @@ impl V2AbiSession {
             header.scroll_x,
             header.scroll_y,
         )?;
-        let expanded_dirty: Vec<u32> = match &self.pseudo_view {
-            Some(state) => dirty_rows
-                .iter()
-                .map(|&row| {
-                    state
-                        .view
-                        .base_to_expanded_row
-                        .get(row as usize)
-                        .copied()
-                        .unwrap_or(0)
-                })
-                .collect(),
-            None => dirty_rows.to_vec(),
+        let session_generation = self.session.session_generation();
+        let touched_row_count = plan.touched_row_count;
+
+        let viewport_bits = (header.viewport_w.to_bits(), header.viewport_h.to_bits());
+        let scroll_bits = (header.scroll_x.to_bits(), header.scroll_y.to_bits());
+        let driver_key = DriverReuseKey {
+            session_generation,
+            pseudo_active,
+            pseudo_specs_epoch: self.pseudo_specs_epoch,
+            viewport_bits,
+            side_tables_gen: self.side_tables_gen,
+            font_asset_gen: self.font_asset_gen,
+            text_cache_revision: self.text_cache_revision,
+            root_font_size_bits: header.root_font_size.to_bits(),
+            font_asset_id: header.font_asset_id,
         };
-        let request = V2LayoutRequest::new(header.viewport_w, header.viewport_h)
-            .with_dirty_rows(&expanded_dirty)
-            .with_text_inputs(&self.text_cache.inputs);
-        self.driver.set_side_tables(&self.side_tables);
-        let driver_out = self.driver.run(layout_session, &request)?;
-        let (pseudo_meta, output_external): (&[PseudoRowMeta], &[u32]) = match &self.pseudo_view {
-            Some(state) => (&state.view.pseudo_meta, &state.view.output_external),
-            None => (&[], &[]),
+        let output_key = OutputReuseKey {
+            session_generation,
+            pseudo_active,
+            pseudo_specs_epoch: self.pseudo_specs_epoch,
+            side_tables_gen: self.side_tables_gen,
+            clip_shapes_epoch: self.clip_shapes_epoch,
+            font_asset_gen: self.font_asset_gen,
+            text_cache_revision: self.text_cache_revision,
+            viewport_bits,
+            scroll_bits,
+            dpr_bits: header.dpr.to_bits(),
+            root_font_size_bits: header.root_font_size.to_bits(),
+            font_asset_id: header.font_asset_id,
         };
-        let built = self.build_output_tables(
-            &driver_out,
-            &self.text_cache.line_metrics,
-            header,
-            view_columns,
-            layout_session.validated_tree(),
-            pseudo_meta,
-            output_external,
-            &self.text_cache.inputs,
-            &self.text_cache.ellipsis_advances,
-        )?;
+
+        let full_output_reuse = self.has_output
+            && self.line_baseline.is_some()
+            && self.last_output_key == Some(output_key);
+
+        let mut built_output: Option<BuiltOutputTables> = None;
+        let mut driver_output_reused = false;
+        let mut report_stats = V2LayoutStats::default();
+        let mut report_full = false;
+        let mut new_driver_cache: Option<CachedDriverOutput> = None;
+
+        if !full_output_reuse {
+            let driver_reuse = self.has_output
+                && self
+                    .driver_output_cache
+                    .as_ref()
+                    .is_some_and(|cache| cache.key == driver_key);
+            if driver_reuse {
+                driver_output_reused = true;
+                let cache = self
+                    .driver_output_cache
+                    .as_ref()
+                    .expect("driver reuse requires cached driver output");
+                let layout_session = layout_session_ref(&self.pseudo_view, &self.session);
+                let view_columns = layout_session.columns();
+                let (pseudo_meta, output_external) = pseudo_row_slices(&self.pseudo_view);
+                built_output = Some(self.build_output_tables(
+                    &cache.boxes,
+                    &cache.lines,
+                    &self.text_cache.line_metrics,
+                    header,
+                    view_columns,
+                    layout_session.validated_tree(),
+                    pseudo_meta,
+                    output_external,
+                    &self.text_cache.inputs,
+                    &self.text_cache.ellipsis_advances,
+                )?);
+            } else {
+                self.driver.set_side_tables(&self.side_tables);
+                let layout_session = layout_session_ref(&self.pseudo_view, &self.session);
+                let view_columns = layout_session.columns();
+                let expanded_dirty: Vec<u32> = match &self.pseudo_view {
+                    Some(state) => dirty_rows
+                        .iter()
+                        .map(|&row| {
+                            state
+                                .view
+                                .base_to_expanded_row
+                                .get(row as usize)
+                                .copied()
+                                .unwrap_or(0)
+                        })
+                        .collect(),
+                    None => dirty_rows.to_vec(),
+                };
+                let request = V2LayoutRequest::new(header.viewport_w, header.viewport_h)
+                    .with_dirty_rows(&expanded_dirty)
+                    .with_text_inputs(&self.text_cache.inputs);
+                let driver_out = self.driver.run(layout_session, &request)?;
+                report_stats = driver_out.stats;
+                report_full = driver_out.stats.full;
+                let (pseudo_meta, output_external) = pseudo_row_slices(&self.pseudo_view);
+                let built = self.build_output_tables(
+                    &driver_out.boxes,
+                    &driver_out.lines,
+                    &self.text_cache.line_metrics,
+                    header,
+                    view_columns,
+                    layout_session.validated_tree(),
+                    pseudo_meta,
+                    output_external,
+                    &self.text_cache.inputs,
+                    &self.text_cache.ellipsis_advances,
+                )?;
+                new_driver_cache = Some(CachedDriverOutput {
+                    key: driver_key,
+                    boxes: driver_out.boxes,
+                    lines: driver_out.lines,
+                });
+                built_output = Some(built);
+            }
+        }
+
         let bumped = self.session.mark_relayout_complete(&plan)?;
 
-        let session_generation = self.session.session_generation();
-        let line_count = usize_to_u32_saturating(built.tables.lines.len());
-        self.tables = built.tables;
-        self.margin_rows = built.margin_rows;
-        self.clip_rows = built.clip_rows;
-        self.transform_rows = built.transform_rows;
-        self.scroll_rows = built.scroll_rows;
-        self.sticky_bytes = built.sticky_bytes;
-        self.pseudo_bytes = built.pseudo_bytes;
-        self.clip_words = built.clip_words;
-        self.clip_entry_count = built.clip_entry_count;
-        self.line_gen = built.line_gen;
-        self.line_baseline = Some(LineBaseline {
-            ranges: built.line_ranges,
-            lines: self.tables.lines.clone(),
-            gens: self.line_gen.clone(),
-        });
+        let output_row_count;
+        let changed_row_count;
+        if let Some(built) = built_output {
+            output_row_count = usize_to_u32_saturating(built.tables.rows.len());
+            changed_row_count = usize_to_u32_saturating(built.changed_output_rows.len());
+            self.tables = built.tables;
+            self.margin_rows = built.margin_rows;
+            self.clip_rows = built.clip_rows;
+            self.transform_rows = built.transform_rows;
+            self.scroll_rows = built.scroll_rows;
+            self.sticky_bytes = built.sticky_bytes;
+            self.pseudo_bytes = built.pseudo_bytes;
+            self.clip_words = built.clip_words;
+            self.clip_entry_count = built.clip_entry_count;
+            self.line_gen = built.line_gen;
+            self.output_row_gen = built.output_row_gen;
+            self.output_changed_rows = built.changed_output_rows;
+            self.line_baseline = Some(LineBaseline {
+                ranges: built.line_ranges,
+                lines: self.tables.lines.clone(),
+                gens: self.line_gen.clone(),
+                rows: self.tables.rows.clone(),
+                output_gens: self.output_row_gen.clone(),
+                sticky_rows: self.tables.sticky_rows.clone(),
+                pseudo_rows: built.pseudo_rows,
+                clip_words: self.clip_words.clone(),
+                clip_ranges: built.clip_ranges,
+            });
+            if let Some(cache) = new_driver_cache {
+                self.driver_output_cache = Some(cache);
+            }
+            self.last_output_key = Some(output_key);
+            if driver_output_reused {
+                self.cache_stats.driver_output_reuses =
+                    self.cache_stats.driver_output_reuses.saturating_add(1);
+            }
+            self.cache_stats.output_rows_changed = self
+                .cache_stats
+                .output_rows_changed
+                .saturating_add(u64::from(changed_row_count));
+        } else {
+            output_row_count = usize_to_u32_saturating(self.tables.rows.len());
+            changed_row_count = 0;
+            self.output_changed_rows.clear();
+            self.last_output_key = Some(output_key);
+            self.cache_stats.output_reuses = self.cache_stats.output_reuses.saturating_add(1);
+        }
+
+        let line_count = usize_to_u32_saturating(self.tables.lines.len());
         self.touched_rows = plan.touched_rows_slice().to_vec();
         self.touched_ranges = plan.touched_subtree_ranges.clone();
         self.relayout_count = self.relayout_count.saturating_add(1);
@@ -3068,16 +3656,24 @@ impl V2AbiSession {
             .cache_stats
             .text_rows_reused
             .saturating_add(u64::from(text_stats.reused));
+        self.cache_stats.text_rows_memo_hits = self
+            .cache_stats
+            .text_rows_memo_hits
+            .saturating_add(u64::from(text_stats.memo_hits));
+        self.cache_stats.text_rows_memo_misses = self
+            .cache_stats
+            .text_rows_memo_misses
+            .saturating_add(u64::from(text_stats.memo_misses));
 
         Ok(V2AbiRelayoutReport {
             session_generation,
             output_generation: self.relayout_count,
             node_count: usize_to_u32_saturating(node_count),
             line_count,
-            touched_row_count: plan.touched_row_count,
+            touched_row_count,
             bumped_row_count: bumped,
-            full: driver_out.stats.full,
-            stats: driver_out.stats,
+            full: report_full,
+            stats: report_stats,
             viewport_w: header.viewport_w,
             viewport_h: header.viewport_h,
             scroll_x: header.scroll_x,
@@ -3086,6 +3682,12 @@ impl V2AbiSession {
             pseudo_view_reused: matches!(pseudo_outcome, Some(PseudoViewOutcome::Reused)),
             text_rows_materialized: text_stats.materialized,
             text_rows_reused: text_stats.reused,
+            text_rows_memo_hits: text_stats.memo_hits,
+            text_rows_memo_misses: text_stats.memo_misses,
+            output_reused: full_output_reuse,
+            driver_output_reused,
+            output_changed_row_count: changed_row_count,
+            output_reused_row_count: output_row_count.saturating_sub(changed_row_count),
         })
     }
 
@@ -3206,7 +3808,8 @@ impl V2AbiSession {
     #[allow(clippy::too_many_arguments)]
     fn build_output_tables(
         &self,
-        driver_out: &V2LayoutOutput,
+        driver_boxes: &[V2DriverBoxRow],
+        driver_lines: &[V2DriverLineRow],
         row_line_metrics: &[Option<(f32, f32)>],
         header: &V2AbiHeader,
         columns: &V2OwnedTreeColumns,
@@ -3224,10 +3827,10 @@ impl V2AbiSession {
                 actual: pseudo_meta.len().max(output_external.len()),
             });
         }
-        if driver_out.boxes.len() != n {
+        if driver_boxes.len() != n {
             return Err(V2AbiError::OutputShapeMismatch {
                 expected: n,
-                actual: driver_out.boxes.len(),
+                actual: driver_boxes.len(),
             });
         }
         let zero_words = [0u32; TYPED_STYLE_STRIDE_WORDS];
@@ -3246,7 +3849,7 @@ impl V2AbiSession {
         }
 
         let mut box_rows: Vec<&V2DriverBoxRow> = Vec::with_capacity(n);
-        for (row, box_row) in driver_out.boxes.iter().enumerate() {
+        for (row, box_row) in driver_boxes.iter().enumerate() {
             if box_row.row as usize != row {
                 return Err(V2AbiError::OutputShapeMismatch {
                     expected: row,
@@ -3520,6 +4123,7 @@ impl V2AbiSession {
         // `clip_resolved` 列 = 紧凑表下标；未引用/未注册/求解失败/None 形状保持哨兵。
         let mut clip_resolved_rows = vec![V2_ABI_CLIP_RESOLVED_NONE; n];
         let mut clip_words: Vec<u32> = Vec::new();
+        let mut clip_ranges: Vec<(u32, u32)> = vec![(0, 0); n];
         let mut clip_entry_count = 0usize;
         for row in 0..n {
             if !has_box[row] {
@@ -3539,7 +4143,13 @@ impl V2AbiSession {
                 if let Some(resolved) = resolve_clip_shape_for_box(shape, rect) {
                     if !matches!(resolved, ResolvedClipShape::None) {
                         clip_resolved_rows[row] = clip_entry_count as u32;
+                        let start = clip_words.len();
                         append_clip_record(&mut clip_words, row as u32, &resolved);
+                        let end = clip_words.len();
+                        clip_ranges[row] = (
+                            usize_to_u32_saturating(start),
+                            usize_to_u32_saturating(end - start),
+                        );
                         clip_entry_count += 1;
                     }
                 }
@@ -3698,7 +4308,7 @@ impl V2AbiSession {
 
         // 行表：先按行计数与前缀和，再按 driver 行序（行号升序、行内 line_index 升序）填充。
         let mut line_counts = vec![0u32; n];
-        for line in &driver_out.lines {
+        for line in driver_lines {
             let row = line.row as usize;
             if row >= n {
                 return Err(V2AbiError::OutputShapeMismatch {
@@ -3728,7 +4338,7 @@ impl V2AbiSession {
         };
         let mut lines: Vec<RichLineRow> = vec![empty_line; total_lines as usize];
         let mut fill_cursors = line_starts.clone();
-        for line in &driver_out.lines {
+        for line in driver_lines {
             let row = line.row as usize;
             let slot = fill_cursors[row] as usize;
             if slot >= lines.len() {
@@ -3955,29 +4565,14 @@ impl V2AbiSession {
         match &self.line_baseline {
             Some(baseline) => {
                 for row in 0..n {
-                    let (new_start, new_count) = line_ranges[row];
-                    let new_slice = lines
-                        .get(
-                            new_start as usize
-                                ..(new_start as usize).saturating_add(new_count as usize),
-                        )
-                        .unwrap_or(&[]);
+                    let new_slice = line_slice(&lines, line_ranges[row]);
                     let previous_gen = baseline.gens.get(row).copied().unwrap_or(0);
                     let old_slice = baseline
                         .ranges
                         .get(row)
-                        .map(|&(old_start, old_count)| {
-                            baseline
-                                .lines
-                                .get(
-                                    old_start as usize
-                                        ..(old_start as usize)
-                                            .saturating_add(old_count as usize),
-                                )
-                                .unwrap_or(&[])
-                        })
+                        .map(|&range| line_slice(&baseline.lines, range))
                         .unwrap_or(&[]);
-                    line_gen[row] = if old_slice != new_slice {
+                    line_gen[row] = if !line_slices_bit_equal(old_slice, new_slice) {
                         previous_gen.saturating_add(1).max(1)
                     } else {
                         previous_gen
@@ -4029,6 +4624,61 @@ impl V2AbiSession {
             .collect();
         let pseudo_bytes = pack_pseudo_rows(&pseudo_rows_meta);
 
+        // 实际输出变化行（M69 Stage 3）：对比上一次成功输出的 `RichOutputRow` 字节、行盒切片
+        // 字节、sticky 紧凑行、伪盒元数据与 clip 记录；首次输出全部行变化。untouched 行保持
+        // 原代次且不计入 `changed_output_rows`（与输入/布局脏行 `touched_rows` 独立）。
+        let mut output_row_gen = vec![0u64; n];
+        let mut changed_output_rows: Vec<u32> = Vec::new();
+        match &self.line_baseline {
+            Some(baseline) => {
+                for row in 0..n {
+                    let previous_gen = baseline.output_gens.get(row).copied().unwrap_or(0);
+                    let new_row = &tables.rows[row];
+                    let row_changed = match baseline.rows.get(row) {
+                        Some(old_row) => old_row.to_le_bytes() != new_row.to_le_bytes(),
+                        None => true,
+                    };
+                    let lines_changed = !line_slices_bit_equal(
+                        baseline
+                            .ranges
+                            .get(row)
+                            .map(|&range| line_slice(&baseline.lines, range))
+                            .unwrap_or(&[]),
+                        line_slice(&tables.lines, line_ranges[row]),
+                    );
+                    let sticky_changed = if new_row.sticky_index >= 0 {
+                        let slot = new_row.sticky_index as usize;
+                        baseline.sticky_rows.get(slot) != tables.sticky_rows.get(slot)
+                    } else {
+                        false
+                    };
+                    let pseudo_changed =
+                        baseline.pseudo_rows.get(row) != Some(&pseudo_rows_meta[row]);
+                    let clip_changed = word_slice(
+                        &baseline.clip_words,
+                        baseline.clip_ranges.get(row).copied().unwrap_or((0, 0)),
+                    ) != word_slice(&clip_words, clip_ranges[row]);
+                    let changed = row_changed
+                        || lines_changed
+                        || sticky_changed
+                        || pseudo_changed
+                        || clip_changed;
+                    if changed {
+                        output_row_gen[row] = previous_gen.saturating_add(1).max(1);
+                        changed_output_rows.push(row as u32);
+                    } else {
+                        output_row_gen[row] = previous_gen;
+                    }
+                }
+            }
+            None => {
+                for row in 0..n {
+                    output_row_gen[row] = 1;
+                    changed_output_rows.push(row as u32);
+                }
+            }
+        }
+
         Ok(BuiltOutputTables {
             tables,
             margin_rows,
@@ -4037,9 +4687,13 @@ impl V2AbiSession {
             scroll_rows,
             line_ranges,
             line_gen,
+            output_row_gen,
+            changed_output_rows,
+            pseudo_rows: pseudo_rows_meta,
             sticky_bytes,
             pseudo_bytes,
             clip_words,
+            clip_ranges,
             clip_entry_count,
         })
     }
@@ -4106,6 +4760,18 @@ impl V2AbiSession {
     /// 每行输出代次（来自 [`V2Session::row_output_gen`]，touched 行每个成功 relayout +1）。
     pub fn row_output_gen(&self) -> &[u64] {
         self.session.row_output_gen()
+    }
+
+    /// 每行**实际输出**代次（M69 Stage 3）：仅当该行输出字节（`RichOutputRow` / 行盒切片）相对
+    /// 上一次成功输出实际变化时 +1，首次输出为 1；与布局/输入脏行 `row_output_gen()` 独立。
+    pub fn output_row_gen(&self) -> &[u64] {
+        &self.output_row_gen
+    }
+
+    /// 最近一次成功 relayout 相对上一次输出实际变化的行号（前序行号升序；首次输出为全部行；
+    /// 整次输出复用时为空）。与 `touched_rows()`（布局/输入脏行）独立。
+    pub fn changed_output_rows(&self) -> &[u32] {
+        &self.output_changed_rows
     }
 
     /// 每行行盒代次（行盒表切片变化时 +1；首次输出有行的节点为 1）。
@@ -6229,6 +6895,7 @@ pub extern "C" fn air_layout_touched_range_count(handle: u32) -> u32 {
 mod tests {
     use super::*;
     use crate::layout::rich_output::RichOutputTables;
+    use crate::v2_layout_driver::V2LayoutOutput;
     use crate::style::font_asset::{FontAsset, FontMetrics as AssetFontMetrics, KernEntry};
     use crate::style::{
         TYPED_STYLE_DISPLAY_KEYWORDS, TYPED_STYLE_FLEX_DIRECTION_KEYWORDS,
@@ -10420,6 +11087,11 @@ mod tests {
                 pseudo_view_style_syncs: 1,
                 text_rows_materialized: 1,
                 text_rows_reused: 0,
+                text_rows_memo_hits: 0,
+                text_rows_memo_misses: 1,
+                output_reuses: 0,
+                driver_output_reuses: 0,
+                output_rows_changed: 4,
             }
         );
 
@@ -10676,8 +11348,10 @@ mod tests {
         let mut h_back = current_header(&session);
         h_back.root_font_size = 16.0;
         let back = session.relayout(&h_back, &[]).unwrap();
-        assert_eq!(back.text_rows_materialized, 2);
-        assert_eq!(back.text_rows_reused, 0);
+        assert_eq!(back.text_rows_materialized, 0, "root_font_size 16 rows served from measure memo");
+        assert_eq!(back.text_rows_reused, 0, "row keys changed from root_font_size 20");
+        assert_eq!(back.text_rows_memo_hits, 2);
+        assert_eq!(back.text_rows_memo_misses, 0);
 
         // Side-table change invalidates all text cache keys.
         let side = side_stream_abi(&[(
@@ -10733,8 +11407,10 @@ mod tests {
             })
             .unwrap();
         let ninth = relayout_now(&mut session);
-        assert_eq!(ninth.text_rows_materialized, 1);
-        assert_eq!(ninth.text_rows_reused, 1, "row 2 rematerialized after HAS_TEXT restored");
+        assert_eq!(ninth.text_rows_materialized, 0);
+        assert_eq!(ninth.text_rows_memo_hits, 1, "row 2 served from measure memo");
+        assert_eq!(ninth.text_rows_memo_misses, 0);
+        assert_eq!(ninth.text_rows_reused, 1, "row 1 reused; row 2 restored via memo");
         let mut fresh6 = make_session(&styles_after, &runs_after);
         fresh6.set_side_tables_words(&side).unwrap();
         relayout_now(&mut fresh6);
@@ -10841,6 +11517,7 @@ mod tests {
         fresh.font_asset_gen = session.font_asset_gen;
         fresh.side_tables = session.side_tables.clone();
         fresh.side_tables_gen = session.side_tables_gen;
+        fresh.clip_shapes = session.clip_shapes.clone();
         let styles: Vec<Vec<u32>> = (0..session.style_count())
             .map(|style_id| {
                 session
@@ -10973,5 +11650,515 @@ mod tests {
             "sequence must exercise persistent pseudo view reuse: {:?}",
             session.cache_stats()
         );
+    }
+
+    // -----------------------------------------------------------------
+    // M69 Stage 3: output reuse across relayout + measure memo budgets/LRU
+    // -----------------------------------------------------------------
+
+    #[test]
+    fn m69_output_reuse_full_noop_skips_driver_and_is_bit_exact() {
+        let styles = vec![
+            flex_column(200.0, 120.0),
+            auto_block(),
+            block(50.0, 20.0),
+        ];
+        let specs = [spec(-1, 0, 100), text_spec(0, 1, 101), spec(0, 2, 102)];
+        let mut session = build_session_with(
+            styles.clone(),
+            &specs,
+            &[(0, run_advances("ab", &[10.0, 20.0]))],
+            1,
+            (200.0, 120.0),
+        );
+
+        let caps = session.capabilities();
+        assert_eq!(caps.abi_version, 2);
+        assert_eq!(
+            caps.feature_bits,
+            V2_ABI_CAP_OUTPUT_REUSE
+                | V2_ABI_CAP_OUTPUT_CHANGED_ROWS
+                | V2_ABI_CAP_DRIVER_OUTPUT_REUSE
+                | V2_ABI_CAP_MEASURE_MEMO
+                | V2_ABI_CAP_MEMO_BUDGETS
+        );
+        assert_eq!(caps.output_stride_bytes, 136);
+        assert_eq!(caps.line_stride_bytes, 40);
+        assert_eq!(caps.measure_memo_max_entries, 4096);
+        assert_eq!(caps.measure_memo_max_bytes, 2 * 1024 * 1024);
+        assert_eq!(session.measure_memo_stats().entries, 0);
+        assert_eq!(session.measure_memo_stats().bytes, 0);
+
+        let first = relayout_now(&mut session);
+        assert!(first.full);
+        assert!(!first.output_reused);
+        assert!(!first.driver_output_reused);
+        assert_eq!(first.output_changed_row_count, 3);
+        assert_eq!(first.output_reused_row_count, 0);
+        assert_eq!(first.text_rows_materialized, 1);
+        assert_eq!(first.text_rows_memo_misses, 1);
+        assert_eq!(first.text_rows_memo_hits, 0);
+        assert_eq!(session.changed_output_rows(), &[0, 1, 2]);
+        assert_eq!(session.output_row_gen(), &[1, 1, 1]);
+        assert_eq!(session.driver.layout_run_count(), 1);
+        let bytes = session.output_bytes();
+        let line_bytes = session.lines_bytes();
+        let sticky_bytes = session.sticky_row_bytes().to_vec();
+        let pseudo_bytes = session.pseudo_row_bytes().to_vec();
+        let clip_words = session.clip_table_words().to_vec();
+
+        // Second identical relayout: whole-output reuse, driver untouched, rows byte-identical.
+        let second = relayout_now(&mut session);
+        assert!(!second.full);
+        assert!(second.output_reused);
+        assert!(!second.driver_output_reused);
+        assert_eq!(second.output_changed_row_count, 0);
+        assert_eq!(second.output_reused_row_count, 3);
+        assert_eq!(second.touched_row_count, 0);
+        assert_eq!(second.bumped_row_count, 0);
+        assert_eq!(second.text_rows_materialized, 0);
+        assert_eq!(second.text_rows_reused, 1);
+        assert_eq!(second.text_rows_memo_hits, 0);
+        assert_eq!(session.driver.layout_run_count(), 1, "full reuse must not run driver");
+        assert_eq!(session.changed_output_rows(), &[] as &[u32]);
+        assert_eq!(session.output_row_gen(), &[1, 1, 1]);
+        assert_eq!(session.output_bytes(), bytes);
+        assert_eq!(session.lines_bytes(), line_bytes);
+        assert_eq!(session.sticky_row_bytes(), sticky_bytes.as_slice());
+        assert_eq!(session.pseudo_row_bytes(), pseudo_bytes.as_slice());
+        assert_eq!(session.clip_table_words(), clip_words.as_slice());
+        let stats = session.cache_stats();
+        assert_eq!(stats.output_reuses, 1);
+        assert_eq!(stats.driver_output_reuses, 0);
+        assert_eq!(stats.output_rows_changed, 3);
+
+        // Fresh full oracle is bit-exact with the reused output.
+        let mut fresh = fresh_oracle_from_state(&session);
+        relayout_now(&mut fresh);
+        assert_outputs_bit_exact(&session, &fresh, "full output reuse vs fresh full");
+    }
+
+    #[test]
+    fn m69_output_changed_rows_are_separate_from_layout_dirty() {
+        let styles = vec![bfc_block(300.0, 200.0), block(100.0, 40.0), block(100.0, 30.0)];
+        let specs = [spec(-1, 0, 100), spec(0, 1, 101), spec(0, 2, 102)];
+        let mut session = build_session(styles.clone(), &specs);
+
+        let first = relayout_now(&mut session);
+        assert_eq!(first.touched_row_count, 3);
+        assert_eq!(first.output_changed_row_count, 3);
+        assert_eq!(session.touched_rows(), &[0, 1, 2]);
+        assert_eq!(session.changed_output_rows(), &[0, 1, 2]);
+        assert_eq!(session.output_row_gen(), &[1, 1, 1]);
+        assert_eq!(session.driver.layout_run_count(), 1);
+
+        // Style delta changes row 1 height (40 -> 60): touched input rows = [1], but row 2's
+        // output position also shifts, so actual output-changed rows are [1, 2].
+        session
+            .apply_delta(V2AbiDelta {
+                style_upserts: vec![(1, block(100.0, 60.0))],
+                ..Default::default()
+            })
+            .expect("style delta");
+        assert!(!session.has_output());
+        let second = relayout_now(&mut session);
+        assert!(!second.full, "incremental style delta must reuse engine cache");
+        assert!(!second.output_reused);
+        assert!(!second.driver_output_reused, "apply_delta clears reuse caches");
+        assert_eq!(second.touched_row_count, 1);
+        assert_eq!(second.bumped_row_count, 1);
+        assert_eq!(session.touched_rows(), &[1]);
+        assert_eq!(session.changed_output_rows(), &[1, 2]);
+        assert_eq!(session.output_row_gen(), &[1, 2, 2]);
+        assert_eq!(session.row_output_gen(), &[1, 2, 1], "input/gen bookkeeping stays touched-based");
+        assert_eq!(second.output_changed_row_count, 2);
+        assert_eq!(second.output_reused_row_count, 1);
+        assert_eq!(session.driver.layout_run_count(), 2);
+        let stats = session.cache_stats();
+        assert_eq!(stats.output_rows_changed, 5);
+        assert_eq!(stats.output_reuses, 0);
+
+        let mut fresh_styles = styles.clone();
+        fresh_styles[1] = block(100.0, 60.0);
+        let mut fresh = build_session(fresh_styles, &specs);
+        relayout_now(&mut fresh);
+        assert_outputs_bit_exact(&session, &fresh, "style delta output rows vs fresh full");
+
+        // No-op relayout after the delta: full reuse again; changed rows empty, gens retained.
+        let third = relayout_now(&mut session);
+        assert!(third.output_reused);
+        assert_eq!(third.output_changed_row_count, 0);
+        assert_eq!(third.output_reused_row_count, 3);
+        assert_eq!(session.changed_output_rows(), &[] as &[u32]);
+        assert_eq!(session.output_row_gen(), &[1, 2, 2]);
+        assert_eq!(session.driver.layout_run_count(), 2);
+        assert_eq!(session.cache_stats().output_reuses, 1);
+
+        // Explicit dirty rows are layout-dirty input bookkeeping only: output bytes unchanged.
+        let before_bytes = session.output_bytes();
+        let before_output_gen = session.output_row_gen().to_vec();
+        let mut h = current_header(&session);
+        h.node_count = session.node_count() as u32;
+        let dirty = session.relayout(&h, &[1]).expect("explicit dirty relayout");
+        assert!(dirty.output_reused);
+        assert_eq!(dirty.touched_row_count, 1);
+        assert_eq!(dirty.bumped_row_count, 1);
+        assert_eq!(dirty.output_changed_row_count, 0);
+        assert_eq!(session.touched_rows(), &[1]);
+        assert_eq!(session.changed_output_rows(), &[] as &[u32]);
+        assert_eq!(session.row_output_gen(), &[1, 3, 1]);
+        assert_eq!(session.output_row_gen(), before_output_gen.as_slice());
+        assert_eq!(session.output_bytes(), before_bytes);
+        assert_eq!(session.driver.layout_run_count(), 2);
+    }
+
+    #[test]
+    fn m69_scroll_only_reuses_driver_output_and_updates_sticky_without_reflow() {
+        let mut sticky_style = block(100.0, 30.0);
+        set_px(
+            &mut sticky_style,
+            TYPED_STYLE_WORD_TOP_UNIT,
+            TYPED_STYLE_WORD_TOP_VALUE,
+            10.0,
+        );
+        set_px(
+            &mut sticky_style,
+            TYPED_STYLE_WORD_LEFT_UNIT,
+            TYPED_STYLE_WORD_LEFT_VALUE,
+            4.0,
+        );
+        let styles = vec![bfc_block(200.0, 100.0), sticky_style];
+        let specs = [
+            spec(-1, 0, 100),
+            ColSpec {
+                parent: 0,
+                style_id: 1,
+                external: 101,
+                flags: V2NodeFlags::STICKY,
+            },
+        ];
+        let mut session = build_session(styles, &specs);
+
+        let first = session
+            .relayout_viewport(&[], 400.0, 300.0, 12.5, -7.0, 2.0)
+            .expect("initial sticky relayout");
+        assert!(first.full);
+        assert!(!first.driver_output_reused);
+        assert_eq!(first.output_changed_row_count, 2);
+        assert_eq!(session.driver.layout_run_count(), 1);
+        assert_eq!(session.output_rows()[1].rect_margin, [16.5, 3.0, 100.0, 30.0]);
+        let first_root_bytes = session.output_rows()[0].to_le_bytes();
+        let first_sticky_bytes = session.sticky_row_bytes().to_vec();
+        let before_reuse = session.cache_stats();
+
+        // Scroll-only change: driver layout evaluation is reused; sticky margin/table updates.
+        let scroll_only = session
+            .relayout_viewport(&[], 400.0, 300.0, -3.0, 22.0, 2.0)
+            .expect("scroll-only relayout");
+        assert!(!scroll_only.full);
+        assert!(!scroll_only.output_reused);
+        assert!(scroll_only.driver_output_reused);
+        assert_eq!(scroll_only.touched_row_count, 0);
+        assert_eq!(scroll_only.output_changed_row_count, 1);
+        assert_eq!(scroll_only.output_reused_row_count, 1);
+        assert_eq!(session.driver.layout_run_count(), 1, "scroll-only must not reflow");
+        assert_eq!(
+            session.output_rows()[0].to_le_bytes(),
+            first_root_bytes,
+            "untouched non-sticky row stays byte-identical"
+        );
+        assert_eq!(session.output_rows()[1].rect_border, [0.0, 0.0, 100.0, 30.0]);
+        assert_eq!(session.output_rows()[1].rect_margin, [1.0, 32.0, 100.0, 30.0]);
+        assert_ne!(session.sticky_row_bytes(), first_sticky_bytes.as_slice());
+        assert_eq!(session.changed_output_rows(), &[1]);
+        assert_eq!(session.output_row_gen(), &[1, 2]);
+        assert_eq!(session.last_scroll(), Some((-3.0, 22.0)));
+        assert_eq!(
+            session.cache_stats().driver_output_reuses,
+            before_reuse.driver_output_reuses + 1
+        );
+        assert_eq!(session.cache_stats().output_rows_changed, 3);
+        let mut fresh = fresh_oracle_from_state(&session);
+        relayout_now(&mut fresh);
+        assert_outputs_bit_exact(&session, &fresh, "scroll-only sticky update vs fresh full");
+        let scroll_bytes = session.output_bytes();
+        let scroll_lines = session.lines_bytes();
+        let scroll_sticky_bytes = session.sticky_row_bytes().to_vec();
+
+        // Same scroll again: full output reuse; driver still not run.
+        let again = session
+            .relayout_viewport(&[], 400.0, 300.0, -3.0, 22.0, 2.0)
+            .expect("repeat scroll relayout");
+        assert!(again.output_reused);
+        assert!(!again.driver_output_reused);
+        assert_eq!(again.output_changed_row_count, 0);
+        assert_eq!(again.output_reused_row_count, 2);
+        assert_eq!(session.driver.layout_run_count(), 1);
+        assert_eq!(session.output_bytes(), scroll_bytes);
+        assert_eq!(session.lines_bytes(), scroll_lines);
+        assert_eq!(session.sticky_row_bytes(), scroll_sticky_bytes.as_slice());
+        assert_eq!(session.changed_output_rows(), &[] as &[u32]);
+        assert_eq!(session.output_row_gen(), &[1, 2]);
+        assert_eq!(session.cache_stats().output_reuses, 1);
+
+        // DPR-only change is also output-side: driver reused, output rows unchanged bytes.
+        let dpr_only = session
+            .relayout_viewport(&[], 400.0, 300.0, -3.0, 22.0, 1.5)
+            .expect("dpr-only relayout");
+        assert!(!dpr_only.output_reused);
+        assert!(dpr_only.driver_output_reused);
+        assert_eq!(dpr_only.output_changed_row_count, 0);
+        assert_eq!(session.driver.layout_run_count(), 1);
+        assert_eq!(session.last_dpr(), 1.5);
+        assert_eq!(session.output_bytes(), scroll_bytes);
+        assert_eq!(session.changed_output_rows(), &[] as &[u32]);
+        assert_eq!(session.output_row_gen(), &[1, 2]);
+        assert_eq!(session.cache_stats().driver_output_reuses, 2);
+
+        // Viewport change invalidates driver reuse and actually runs the layout driver.
+        let viewport = session
+            .relayout_viewport(&[], 420.0, 300.0, -3.0, 22.0, 1.5)
+            .expect("viewport relayout");
+        assert!(!viewport.driver_output_reused, "viewport change must rerun driver");
+        assert!(!viewport.output_reused);
+        assert_eq!(session.driver.layout_run_count(), 2);
+        let mut fresh2 = fresh_oracle_from_state(&session);
+        relayout_now(&mut fresh2);
+        assert_outputs_bit_exact(&session, &fresh2, "viewport relayout vs fresh full");
+    }
+
+    #[test]
+    fn m69_clip_shape_change_reuses_driver_output_without_reflow() {
+        let mut child_circle = block(40.0, 40.0);
+        child_circle[TYPED_STYLE_WORD_CLIP_SHAPE_REF] = 1;
+        let mut child_inset = block(40.0, 40.0);
+        child_inset[TYPED_STYLE_WORD_CLIP_SHAPE_REF] = 2;
+        let styles = vec![block(200.0, 200.0), child_circle, child_inset];
+        let specs = [spec(-1, 0, 100), spec(0, 1, 101), spec(0, 2, 102)];
+        let circle25 = SymbolicClipShape::Circle {
+            radius: ShapeRadius::Length(ShapeLength::Px(25.0)),
+            position: ShapePosition::center(),
+        };
+        let inset = SymbolicClipShape::Inset {
+            top: ShapeLength::Px(5.0),
+            right: ShapeLength::Px(5.0),
+            bottom: ShapeLength::Px(5.0),
+            left: ShapeLength::Px(5.0),
+            round: None,
+        };
+        let shapes = vec![circle25, inset];
+        let mut session = build_session(styles.clone(), &specs);
+        session.set_clip_shapes(&shapes).unwrap();
+
+        let first = relayout_now(&mut session);
+        assert!(first.full);
+        assert_eq!(first.output_changed_row_count, 3);
+        assert_eq!(session.driver.layout_run_count(), 1);
+        assert_eq!(session.output_rows()[1].clip_resolved, 0);
+        assert_eq!(session.output_rows()[2].clip_resolved, 1);
+        let clip_words_v1 = session.clip_table_words().to_vec();
+        let row0_v1 = session.output_rows()[0].to_le_bytes();
+
+        // Circle geometry change only: clip table changes for row 1; driver layout is reused.
+        let circle30 = SymbolicClipShape::Circle {
+            radius: ShapeRadius::Length(ShapeLength::Px(30.0)),
+            position: ShapePosition::center(),
+        };
+        session.set_clip_shape(1, circle30.clone()).unwrap();
+        let second = relayout_now(&mut session);
+        assert!(!second.output_reused);
+        assert!(second.driver_output_reused);
+        assert_eq!(second.output_changed_row_count, 1);
+        assert_eq!(second.output_reused_row_count, 2);
+        assert_eq!(session.driver.layout_run_count(), 1, "clip change must not reflow");
+        assert_eq!(session.output_rows()[1].clip_resolved, 0);
+        assert_eq!(session.output_rows()[2].clip_resolved, 1);
+        assert_eq!(session.changed_output_rows(), &[1]);
+        assert_eq!(session.output_row_gen(), &[1, 2, 1]);
+        assert_eq!(session.output_rows()[0].to_le_bytes(), row0_v1);
+        let clip_words_v2 = session.clip_table_words().to_vec();
+        assert_ne!(clip_words_v2, clip_words_v1);
+        let mut fresh = fresh_oracle_from_state(&session);
+        relayout_now(&mut fresh);
+        assert_outputs_bit_exact(&session, &fresh, "clip shape change vs fresh full");
+
+        // Setting the identical clip shape table again does not bump the epoch: full reuse.
+        let shapes_v2 = vec![circle30, shapes[1].clone()];
+        session.set_clip_shapes(&shapes_v2).unwrap();
+        let third = relayout_now(&mut session);
+        assert!(third.output_reused);
+        assert!(!third.driver_output_reused);
+        assert_eq!(third.output_changed_row_count, 0);
+        assert_eq!(session.driver.layout_run_count(), 1);
+        assert_eq!(session.clip_table_words(), clip_words_v2.as_slice());
+        assert_eq!(session.output_row_gen(), &[1, 2, 1]);
+    }
+
+    #[test]
+    fn m69_measure_memo_hits_for_shared_keys_and_budget_lru_eviction() {
+        // --- Part 1: two rows sharing one measurement key -> one materialize, one memo hit ---
+        let styles = vec![flex_column(200.0, 100.0), auto_block()];
+        let specs = [spec(-1, 0, 100), text_spec(0, 1, 101), text_spec(0, 1, 102)];
+        let mut shared = build_session_with(
+            styles.clone(),
+            &specs,
+            &[(0, run_advances("ab", &[10.0, 20.0]))],
+            1,
+            (200.0, 100.0),
+        );
+        let first = relayout_now(&mut shared);
+        assert_eq!(first.text_rows_materialized, 1);
+        assert_eq!(first.text_rows_memo_hits, 1);
+        assert_eq!(first.text_rows_memo_misses, 1);
+        assert_eq!(first.text_rows_reused, 0);
+        let memo = shared.measure_memo_stats();
+        assert_eq!(memo.entries, 1);
+        assert_eq!(memo.hits, 1);
+        assert_eq!(memo.misses, 1);
+        assert_eq!(memo.inserts, 1);
+        assert_eq!(memo.evictions, 0);
+        // 96 B fixed overhead + "ab" (2 B) + 2 advances * 4 B.
+        assert_eq!(memo.bytes, 96 + 2 + 8);
+        assert_eq!(memo.max_entries, 4096);
+        assert_eq!(memo.max_bytes, 2 * 1024 * 1024);
+        assert_eq!(shared.changed_output_rows(), &[0, 1, 2]);
+        let second = relayout_now(&mut shared);
+        assert!(second.output_reused);
+        assert_eq!(second.text_rows_materialized, 0);
+        assert_eq!(second.text_rows_memo_hits, 0);
+        assert_eq!(second.text_rows_reused, 2);
+        assert_eq!(shared.measure_memo_stats().entries, 1);
+        let mut fresh = fresh_oracle_from_state(&shared);
+        relayout_now(&mut fresh);
+        assert_outputs_bit_exact(&shared, &fresh, "shared-key memo hit vs fresh full");
+
+        // --- Part 2: bounded LRU over root_font_size keys (entries budget) ---
+        let styles = vec![bfc_block(200.0, 100.0), auto_block()];
+        let specs = [spec(-1, 0, 100), text_spec(0, 1, 101)];
+        let mut session = build_session_with(
+            styles,
+            &specs,
+            &[(0, run_advances("ab", &[10.0, 20.0]))],
+            1,
+            (200.0, 100.0),
+        );
+        session.set_measure_memo_budget(2, 1024 * 1024);
+        let caps = session.capabilities();
+        assert_eq!(caps.measure_memo_max_entries, 2);
+        assert_eq!(caps.measure_memo_max_bytes, 1024 * 1024);
+        assert_eq!(session.measure_memo_stats().max_entries, 2);
+
+        let mut h16 = current_header(&session);
+        h16.root_font_size = 16.0;
+        let a1 = session.relayout(&h16, &[]).unwrap();
+        assert_eq!(a1.text_rows_materialized, 1);
+        assert_eq!(a1.text_rows_memo_misses, 1);
+        assert_eq!(a1.text_rows_memo_hits, 0);
+        let mut h20 = h16;
+        h20.root_font_size = 20.0;
+        let b1 = session.relayout(&h20, &[]).unwrap();
+        assert_eq!(b1.text_rows_materialized, 1);
+        assert_eq!(b1.text_rows_memo_misses, 1);
+        assert_eq!(b1.text_rows_memo_hits, 0);
+        assert_eq!(session.measure_memo_stats().entries, 2);
+        assert_eq!(session.measure_memo_stats().evictions, 0);
+
+        // Back to 16: key A is still in the 2-entry memo -> hit, nothing materialized.
+        let a2 = session.relayout(&h16, &[]).unwrap();
+        assert_eq!(a2.text_rows_materialized, 0);
+        assert_eq!(a2.text_rows_reused, 0);
+        assert_eq!(a2.text_rows_memo_hits, 1);
+        assert_eq!(a2.text_rows_memo_misses, 0);
+        let memo = session.measure_memo_stats();
+        assert_eq!(memo.entries, 2);
+        assert_eq!(memo.hits, 1);
+        assert_eq!(memo.misses, 2);
+        assert_eq!(memo.evictions, 0);
+        assert_eq!(memo.inserts, 2);
+        assert!(memo.bytes <= memo.max_bytes);
+        let mut fresh16 = fresh_oracle_from_state(&session);
+        relayout_now(&mut fresh16);
+        assert_outputs_bit_exact(&session, &fresh16, "memo LRU hit vs fresh full");
+
+        // Shrink entries budget to 1: deterministic LRU eviction of the least-recently-used key
+        // (B, inserted before A's hit), keeping the freshly-hit A.
+        session.set_measure_memo_budget(1, 1024 * 1024);
+        let memo = session.measure_memo_stats();
+        assert_eq!(memo.entries, 1);
+        assert_eq!(memo.evictions, 1);
+        assert_eq!(memo.bytes, 96 + 2 + 8);
+        let capped = session.capabilities();
+        assert_eq!(capped.measure_memo_max_entries, 1);
+
+        // 20 -> 16 -> 20 all miss now (1-entry budget evicts the other key each time).
+        let b2 = session.relayout(&h20, &[]).unwrap();
+        assert_eq!(b2.text_rows_materialized, 1);
+        assert_eq!(b2.text_rows_memo_misses, 1);
+        assert_eq!(b2.text_rows_memo_hits, 0);
+        let a3 = session.relayout(&h16, &[]).unwrap();
+        assert_eq!(a3.text_rows_materialized, 1);
+        assert_eq!(a3.text_rows_memo_hits, 0);
+        let memo = session.measure_memo_stats();
+        assert_eq!(memo.hits, 1, "evicted key must not hit memo");
+        assert_eq!(memo.misses, 4);
+        assert_eq!(memo.evictions, 3);
+        assert_eq!(memo.inserts, 4);
+        assert_eq!(memo.entries, 1);
+        assert!(memo.bytes <= memo.max_bytes);
+
+        // Byte budget tighter than one entry: inserts are refused, existing entries evicted.
+        session.set_measure_memo_budget(10, 50);
+        let memo = session.measure_memo_stats();
+        assert_eq!(memo.entries, 0);
+        assert_eq!(memo.bytes, 0);
+        let evictions_before = memo.evictions;
+        let b3 = session.relayout(&h20, &[]).unwrap();
+        assert_eq!(b3.text_rows_materialized, 1, "oversized memo entry still materializes output");
+        let memo = session.measure_memo_stats();
+        assert_eq!(memo.entries, 0);
+        assert_eq!(memo.bytes, 0);
+        assert_eq!(memo.inserts, 4, "rejected oversized insert must not count as insert");
+        assert_eq!(memo.evictions, evictions_before);
+        assert_eq!(session.capabilities().measure_memo_max_bytes, 50);
+        let mut fresh20 = fresh_oracle_from_state(&session);
+        relayout_now(&mut fresh20);
+        assert_outputs_bit_exact(&session, &fresh20, "zero-budget memo vs fresh full");
+    }
+
+    #[test]
+    fn m69_output_reuse_with_pseudo_rows_reports_output_row_counts() {
+        let styles = m39_pseudo_styles();
+        let (specs, pseudo) = m39_pseudo_specs();
+        let h = header(2, 4, 1);
+        let mut session = V2AbiSession::new();
+        session.set_tree(&h, columns_from(&specs), styles.clone()).unwrap();
+        session.stage_text_run(0, run_advances("ab", &[5.0, 5.0])).unwrap();
+        session.set_pseudo_specs(&pseudo).unwrap();
+
+        let first = relayout_now(&mut session);
+        assert!(first.full);
+        assert_eq!(session.output_rows().len(), 4);
+        assert_eq!(first.output_changed_row_count, 4);
+        assert_eq!(first.output_reused_row_count, 0);
+        assert_eq!(session.changed_output_rows(), &[0, 1, 2, 3]);
+        assert_eq!(session.output_row_gen(), &[1, 1, 1, 1]);
+        assert_eq!(session.driver.layout_run_count(), 1);
+        let output_bytes = session.output_bytes();
+        let pseudo_bytes = session.pseudo_row_bytes().to_vec();
+
+        let second = relayout_now(&mut session);
+        assert!(second.output_reused);
+        assert!(second.pseudo_view_reused);
+        assert_eq!(second.output_changed_row_count, 0);
+        assert_eq!(second.output_reused_row_count, 4, "counts output rows including pseudo rows");
+        assert_eq!(session.driver.layout_run_count(), 1);
+        assert_eq!(session.changed_output_rows(), &[] as &[u32]);
+        assert_eq!(session.output_row_gen(), &[1, 1, 1, 1]);
+        assert_eq!(session.output_bytes(), output_bytes);
+        assert_eq!(session.pseudo_row_bytes(), pseudo_bytes.as_slice());
+
+        let mut fresh = fresh_oracle_from_state(&session);
+        relayout_now(&mut fresh);
+        assert_outputs_bit_exact(&session, &fresh, "pseudo output reuse vs fresh full");
     }
 }
