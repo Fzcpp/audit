@@ -196,7 +196,12 @@ function airCollectPageRules(pageArg) {
         var effectiveSelector = combineNestedSelector(context.selectorText, selectorText);
         result.rules.push({
           selectorText: effectiveSelector,
-          cssText: typeof rule.cssText === 'string' ? rule.cssText : '',
+          // M57: no longer copying rule.cssText per rule — a real CSSOM
+          // cssText getter re-serializes the whole rule (expensive on large
+          // sheets) and no Stage-3 consumer reads the field (extractRules
+          // uses selectorText/media/supports/container/declarations only;
+          // the field is kept as '' for shape stability).
+          cssText: '',
           mediaText: context.mediaText || '',
           supportsText: (context.supportsText || ''),
           containerText: (context.containerText || ''),

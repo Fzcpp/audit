@@ -35,16 +35,21 @@ const ATTR_OPERATORS = ['~=', '|=', '^=', '$=', '*=', '='];
 
 function isIdentStartChar(ch) {
   if (typeof ch !== 'string' || ch.length === 0) return false;
-  return ch === '-' || /[A-Za-z_\u00A0-\uFFFF]/.test(ch);
+  const cp = ch.codePointAt(0);
+  return cp === 0x2d || cp === 0x5f || (cp >= 0x41 && cp <= 0x5a) || (cp >= 0x61 && cp <= 0x7a) || cp >= 0xa0;
 }
 
 function isIdentChar(ch) {
   if (typeof ch !== 'string' || ch.length === 0) return false;
-  return /[A-Za-z0-9_\-\u00A0-\uFFFF]/.test(ch);
+  const cp = ch.codePointAt(0);
+  return cp === 0x2d || cp === 0x5f || (cp >= 0x30 && cp <= 0x39)
+    || (cp >= 0x41 && cp <= 0x5a) || (cp >= 0x61 && cp <= 0x7a) || cp >= 0xa0;
 }
 
 function isHexDigit(ch) {
-  return typeof ch === 'string' && /[0-9A-Fa-f]/.test(ch);
+  if (typeof ch !== 'string' || ch.length === 0) return false;
+  const cp = ch.charCodeAt(0);
+  return (cp >= 0x30 && cp <= 0x39) || (cp >= 0x41 && cp <= 0x46) || (cp >= 0x61 && cp <= 0x66);
 }
 
 function isIdentStartCodePoint(cp) {
@@ -1276,20 +1281,67 @@ function normalizeSingleMediaQuery(trimmed) {
  * 含 MQ4 范围语法 (width >= Npx) / (Npx <= width <= Mpx)（严格不等号折入为包含界）；
  * 其余特性/媒体类型记入 unsupported。运行时 air-style resolver 已消费 minHeight/maxHeight。
  */
+// Bounded memo for normalizeMediaQuery (M57): the same media text recurs
+// across extracted/baked rules (a handful of breakpoints repeated hundreds
+// of times), and the split + per-branch parse is pure. String inputs are
+// cached by exact text; results are shared views, so callers must not
+// mutate them (css-extract only reads `unsupported`). Non-string inputs
+// keep the legacy `{ unsupported: [String(x)] }` path and are never cached.
+// Failures cannot occur (the function never throws for string input), so
+// there is no error-caching concern. Clear-on-full mirrors the selector memo.
+const NORMALIZE_MEDIA_CACHE_MAX = 1024;
+const normalizeMediaCache = new Map();
+export function normalizeMediaCacheSize() { return normalizeMediaCache.size; }
+export function clearNormalizeMediaCache() { normalizeMediaCache.clear(); }
+
+function sameMediaResult(a, b) {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  const aUnsupported = a.unsupported;
+  const bUnsupported = b.unsupported;
+  if ((aUnsupported === undefined) !== (bUnsupported === undefined)) return false;
+  if (aUnsupported !== undefined) {
+    if (!Array.isArray(aUnsupported) || !Array.isArray(bUnsupported)
+      || aUnsupported.length !== bUnsupported.length) return false;
+    for (let i = 0; i < aUnsupported.length; i += 1) {
+      if (aUnsupported[i] !== bUnsupported[i]) return false;
+    }
+  }
+  return a.minWidth === b.minWidth && a.maxWidth === b.maxWidth
+    && a.minHeight === b.minHeight && a.maxHeight === b.maxHeight;
+}
+
 export function normalizeMediaQuery(mediaText) {
   if (mediaText === null || mediaText === undefined) return null;
   if (typeof mediaText !== 'string') return { unsupported: [String(mediaText)] };
+  const cached = normalizeMediaCache.get(mediaText);
+  if (cached !== undefined) return cached;
   const collapsed = collapseWhitespace(mediaText).trim();
-  if (!collapsed) return null;
+  if (!collapsed) {
+    if (normalizeMediaCache.size >= NORMALIZE_MEDIA_CACHE_MAX) normalizeMediaCache.clear();
+    normalizeMediaCache.set(mediaText, null);
+    return null;
+  }
   const branches = splitTopLevelWithOffsets(collapsed, ',')
     .map((segment) => collapsed.slice(segment.start, segment.end).trim())
     .filter((branch) => branch.length > 0);
-  if (branches.length === 0) return null;
+  if (branches.length === 0) {
+    if (normalizeMediaCache.size >= NORMALIZE_MEDIA_CACHE_MAX) normalizeMediaCache.clear();
+    normalizeMediaCache.set(mediaText, null);
+    return null;
+  }
   const results = branches.map((branch) => normalizeSingleMediaQuery(branch));
-  if (results.some((result) => result === null)) return null;
-  const firstKey = JSON.stringify(results[0]);
-  if (results.every((result) => JSON.stringify(result) === firstKey)) return results[0];
-  return { unsupported: [collapsed] };
+  let result;
+  if (results.some((entry) => entry === null)) {
+    result = null;
+  } else if (results.every((entry) => sameMediaResult(entry, results[0]))) {
+    result = results[0];
+  } else {
+    result = { unsupported: [collapsed] };
+  }
+  if (normalizeMediaCache.size >= NORMALIZE_MEDIA_CACHE_MAX) normalizeMediaCache.clear();
+  normalizeMediaCache.set(mediaText, result);
+  return result;
 }
 
 const NAMED_COLORS = Object.freeze({
@@ -1894,19 +1946,41 @@ function isLengthLikeProp(prop) {
  *   - shorthand：normalized = 折叠空白后的原值
  *   - other：不支持的写法，normalized = null（保留 raw）
  */
+// Fast path for the overwhelmingly common clean input (M57): already-trimmed
+// prop, a raw value with no whitespace run / trailing `;` / `!important`, and
+// no uppercase needs. When it hits, `cleaned === raw` and `lower` is skipped
+// unless the value is already lowercase. Any other shape falls through to the
+// legacy cleaning below, so semantics are unchanged for dirty inputs.
+function declarationFastPath(prop, rawValue) {
+  if (typeof prop !== 'string' || typeof rawValue !== 'string') return null;
+  if (prop !== prop.trim() || !prop) return null;
+  if (rawValue !== rawValue.trim()) return null;
+  if (/\s{2,}|\t|\n|\r|\f/.test(rawValue)) return null;
+  if (/[;!]/.test(rawValue)) return null;
+  const isCustom = prop.startsWith('--');
+  const normalizedProp = isCustom ? prop : prop.toLowerCase();
+  return { rawProp: prop, isCustom, normalizedProp, raw: rawValue, cleaned: rawValue };
+}
+
 export function normalizeDeclaration(prop, rawValue) {
-  const rawProp = String(prop == null ? '' : prop).trim();
-  const isCustom = rawProp.startsWith('--');
-  const normalizedProp = isCustom ? rawProp : rawProp.toLowerCase();
-  const raw = String(rawValue == null ? '' : rawValue);
-  let cleaned = collapseWhitespace(raw).trim();
-  cleaned = cleaned.replace(/;+\s*$/, '').trim();
-  cleaned = cleaned.replace(/\s*!important\s*$/i, '').trim();
-  cleaned = collapseWhitespace(cleaned).trim();
+  const fast = declarationFastPath(prop, rawValue);
+  const rawProp = fast ? fast.rawProp : String(prop == null ? '' : prop).trim();
+  const isCustom = fast ? fast.isCustom : rawProp.startsWith('--');
+  const normalizedProp = fast ? fast.normalizedProp : (isCustom ? rawProp : rawProp.toLowerCase());
+  const raw = fast ? fast.raw : String(rawValue == null ? '' : rawValue);
+  let cleaned;
+  if (fast) {
+    cleaned = fast.cleaned;
+  } else {
+    cleaned = collapseWhitespace(raw).trim();
+    cleaned = cleaned.replace(/;+\s*$/, '').trim();
+    cleaned = cleaned.replace(/\s*!important\s*$/i, '').trim();
+    cleaned = collapseWhitespace(cleaned).trim();
+  }
   const unsupported = { prop: normalizedProp, raw, kind: 'other', normalized: null };
   if (!normalizedProp || !cleaned) return unsupported;
   if (isCustom) return { prop: normalizedProp, raw, kind: 'other', normalized: cleaned };
-  const lower = cleaned.toLowerCase();
+  const lower = fast && !/[A-Z]/.test(cleaned) ? cleaned : cleaned.toLowerCase();
   if (CSS_WIDE_KEYWORDS.has(lower)) return unsupported;
 
   const quoted = /^("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*')$/.exec(cleaned);

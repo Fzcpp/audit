@@ -181,8 +181,9 @@ function isPlainObject(value) {
 }
 
 class Writer {
-  constructor() {
-    this.bytes = new Uint8Array(256);
+  constructor(initialCapacity = 256) {
+    const capacity = Number.isInteger(initialCapacity) && initialCapacity > 0 ? initialCapacity : 256;
+    this.bytes = new Uint8Array(capacity);
     this.view = new DataView(this.bytes.buffer);
     this.length = 0;
   }
@@ -235,10 +236,10 @@ class Writer {
     this._ensure(4 + value.length * 2);
     this.view.setUint32(this.length, value.length, true);
     this.length += 4;
+    // M57: DataView uint16 writes beat the per-unit byte-split + mask loop on
+    // V8. Identical little-endian UTF-16 code units, lone surrogates included.
     for (let i = 0; i < value.length; i += 1) {
-      const unit = value.charCodeAt(i);
-      this.bytes[this.length] = unit & 0xff;
-      this.bytes[this.length + 1] = (unit >>> 8) & 0xff;
+      this.view.setUint16(this.length, value.charCodeAt(i), true);
       this.length += 2;
     }
   }
@@ -313,6 +314,21 @@ class Reader {
       throw new RangeError(
         `precompiled rules: ${label} length ${units} exceeds remaining data (${remaining} bytes)`,
       );
+    }
+    // M57: one native pass over the UTF-16LE slice when the source is a whole
+    // Uint8Array (the common decode path) — TextDecoder-free by design (the
+    // codec is zero-dependency and browser/wx safe), but DataView reads beat
+    // the byte-split loop. Subarray views fall back to the chunked path so
+    // byteOffset is honored exactly (the LE swap makes a raw reinterpret
+    // unsafe on big-endian hosts, hence the explicit getUint16).
+    if (this.bytes.byteOffset === 0 && this.bytes.buffer.byteLength === this.length) {
+      let out = '';
+      const start = this.offset;
+      for (let i = 0; i < units; i += 1) {
+        out += String.fromCharCode(this.view.getUint16(start + i * 2, true));
+      }
+      this.offset += units * 2;
+      return out;
     }
     const CHUNK = 4096;
     let out = '';
@@ -1085,7 +1101,12 @@ export function encodePrecompiledRules(table) {
   }
   const flags = (diagnostics !== undefined ? FLAG_HAS_DIAGNOSTICS : 0)
     | (buckets !== undefined ? FLAG_HAS_BUCKETS : 0);
-  const writer = new Writer();
+  // M57: pre-size the growable buffer from the table's rule count so a large
+  // bake pays one allocation instead of repeated doubling copies. The hint
+  // only sizes capacity; emitted bytes are identical either way (the writer
+  // still grows on demand for exotic tables).
+  const hintedCapacity = Math.min(64 * 1024 * 1024, Math.max(256, table.rules.length * 256));
+  const writer = new Writer(hintedCapacity);
   for (const byte of PRECOMPILED_RULES_MAGIC) writer.u8(byte);
   writer.u32(PRECOMPILED_RULES_VERSION);
   writer.u32(flags);
