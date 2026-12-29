@@ -4,10 +4,11 @@
 //! The standalone wasm ABI (`crate::abi`) exposes the 15 `air_style_*`
 //! functions over linear memory. When this crate is linked into `audit-core`
 //! as an rlib, those `#[no_mangle]` symbols are folded into the embedding
-//! cdylib and share its single memory. All mutable state lives in
-//! crate-local thread-local `RefCell` holders (see `abi`), so linking cannot
-//! introduce duplicate or aliasing global symbols; on the single-threaded
-//! `wasm32-unknown-unknown` target the semantics match the prior global state.
+//! cdylib and share its single memory. All mutable state lives in crate-local
+//! thread-local state (the `SESSIONS` `RefCell` and the `audit-arena`
+//! singleton's Style slot; see `abi`), so linking cannot introduce duplicate
+//! or aliasing global symbols; on the single-threaded `wasm32-unknown-unknown`
+//! target the semantics match the prior global state.
 //!
 //! Embedders should call [`init`] once at startup (idempotent). [`force_link`]
 //! keeps every ABI entry point referenced so the linker retains the exported

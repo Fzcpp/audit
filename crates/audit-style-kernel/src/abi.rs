@@ -4,9 +4,14 @@
 //!   air_style_abi_version() -> u32 (1)
 //!   air_style_session_new() -> u32 (1-based handle) / 0 on failure
 //!   air_style_session_free(handle)
-//!   air_style_input_ensure(len: u32) -> u32 (pointer to shared input scratch)
-//!   air_style_input_ptr() -> u32 (current pointer of the shared input scratch;
-//!       re-read `memory.buffer` after any call that may grow memory)
+//!   air_style_input_ensure(len: u32) -> u32 (pointer to shared input scratch;
+//!       backed by the `audit-arena` singleton Style slot, 64-byte aligned;
+//!       resets only the Style slot cursor. Returns 0 fail-closed when `len`
+//!       exceeds the 64 MiB arena cap (`audit_arena::ARENA_MAX_BYTES`) or the
+//!       backing allocation fails, leaving the arena layout, capacities and
+//!       cursors unchanged)
+//!   air_style_input_ptr() -> u32 (current Style slot base pointer without
+//!       resizing; re-read `memory.buffer` after any call that may grow memory)
 //!   air_style_register_rules(handle, ptr, len) -> u32 (0 ok, 1..9 APR1 error,
 //!       10 bad handle, 11 out-of-bounds: for len > 0, ptr+len is
 //!       bounds-checked against the wasm linear memory length; bad handle is
@@ -30,15 +35,19 @@
 //! the `air_layout_*` discipline. JS must rebuild typed views after any call
 //! that may grow memory.
 //!
-//! State: session handles and the shared input scratch live in thread-local
-//! `RefCell` holders (`SESSIONS`, `INPUT`), not mutable static globals, so the
-//! crate can be linked into `crates/audit-core` as an rlib without aliasing or
-//! duplicate-global hazards. `wasm32-unknown-unknown` is single-threaded, so
-//! there the thread-local holder has exactly the previous process-wide
-//! semantics; native threads get isolated state. The safe embedding surface
-//! is in [`crate::core_embed`].
+//! State: session handles live in a thread-local `RefCell` holder
+//! (`SESSIONS`) and the shared input scratch is staged in the `audit-arena`
+//! thread-local singleton's Style slot (`ArenaSlot::Style`, slot 1, 64-byte
+//! alignment, 64 MiB fail-closed total cap), not in mutable static globals, so
+//! the crate can be linked into `crates/audit-core` as an rlib without
+//! aliasing or duplicate-global hazards. `wasm32-unknown-unknown` is
+//! single-threaded, so there the thread-local holders have exactly the
+//! previous process-wide semantics; native threads get isolated state. The
+//! safe embedding surface is in [`crate::core_embed`].
 
 use std::cell::RefCell;
+
+use audit_arena::ArenaSlot;
 
 use crate::side_tables::SIDE_TABLE_COUNT;
 use crate::{
@@ -48,7 +57,6 @@ use crate::{
 
 thread_local! {
     static SESSIONS: RefCell<Vec<Option<KernelSession>>> = const { RefCell::new(Vec::new()) };
-    static INPUT: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -152,28 +160,31 @@ pub(crate) fn set_tree_bytes(handle: u32, bytes: &[u8]) -> u32 {
     }
 }
 
+/// Stage `len` bytes in the shared `audit-arena` singleton's Style slot and
+/// return its 64-byte-aligned slot base pointer.
+///
+/// Returns `0` fail-closed when `len` exceeds the 64 MiB arena cap
+/// (`audit_arena::ARENA_MAX_BYTES`) or the backing allocation fails; the
+/// arena layout, capacities and cursors are unchanged on failure.
 fn input_ensure(len: u32) -> u32 {
-    INPUT.with(|cell| {
-        let mut buf = cell.borrow_mut();
-        let target = len as usize;
-        if buf.len() < target {
-            buf.resize(target, 0);
-        }
-        buf.as_mut_ptr() as u32
-    })
+    match audit_arena::stage_ensure(ArenaSlot::Style, len as usize) {
+        Ok(ptr) => ptr as u32,
+        Err(_) => 0,
+    }
 }
 
+/// Base pointer of the shared `audit-arena` Style slot (the input scratch).
 fn input_ptr() -> u32 {
-    INPUT.with(|cell| cell.borrow_mut().as_mut_ptr() as u32)
+    audit_arena::ptr(ArenaSlot::Style) as u32
 }
 
 pub(crate) fn touch_state() {
     SESSIONS.with(|cell| {
         let _ = cell.borrow();
     });
-    INPUT.with(|cell| {
-        let _ = cell.borrow();
-    });
+    // Materialize the shared audit-arena singleton for this thread; the Style
+    // slot backs the input scratch.
+    let _ = audit_arena::slot_layout();
 }
 
 #[no_mangle]

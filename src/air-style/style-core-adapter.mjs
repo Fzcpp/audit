@@ -1092,6 +1092,12 @@ function makeStyleCoreAdapter(binding) {
   function writeInput(bytes) {
     const length = bytes.length;
     const ptr = invokeU32('air_style_input_ensure', [length]);
+    if (ptr === 0) {
+      throw abiViolation(
+        `air_style_input_ensure(${length}) returned pointer 0 (input staging failed closed: over the 64 MiB arena cap or allocation failure)`,
+        { exportName: 'air_style_input_ensure', ptr, length, reason: 'input-ensure-failed' },
+      );
+    }
     const currentPtr = invokeU32('air_style_input_ptr', []);
     if (ptr !== currentPtr) {
       throw abiViolation(
@@ -1100,10 +1106,9 @@ function makeStyleCoreAdapter(binding) {
       );
     }
     if (length > 0) {
+      // Refresh the memory view after staging: the arena may have grown the
+      // wasm linear memory during input_ensure, detaching any earlier buffer.
       const buffer = bufferNow();
-      if (ptr === 0) {
-        throw abiViolation('air_style_input_ensure returned pointer 0 for non-empty input', { ptr, length });
-      }
       if (!Number.isSafeInteger(ptr + length) || ptr + length > buffer.byteLength) {
         throw abiViolation(
           `input scratch (ptr=${ptr}, len=${length}) exceeds wasm memory (${buffer.byteLength} bytes)`,

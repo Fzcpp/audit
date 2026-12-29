@@ -180,16 +180,22 @@ corpus):
   background-color, border-color) and does not put them in gradient stop /
   shadow color rows.
 
-## ABI (wasm32-unknown-unknown, 0 imports, ~542 KB)
+## ABI (wasm32-unknown-unknown, 0 imports, ~541 KB)
 
 Exports (`air_style_*` namespace):
 
 - `air_style_abi_version() -> 1`
 - `air_style_session_new() -> handle` / `air_style_session_free(handle)`
-- `air_style_input_ensure(len) -> ptr` (shared input scratch; write bytes at
-  `ptr` then pass `(ptr, len)`; always re-read `memory.buffer`)
-- `air_style_input_ptr() -> ptr` (current shared input scratch pointer without
-  resizing; aliases the pointer last returned by `air_style_input_ensure`)
+- `air_style_input_ensure(len) -> ptr` (shared input scratch staged in the
+  `audit-arena` singleton's Style slot, 64-byte aligned; resets only the Style
+  slot cursor, so repeated staging stays at the slot base instead of growing
+  without bound; returns `0` fail-closed when `len` exceeds the 64 MiB arena
+  cap or allocation fails, leaving the arena unchanged; write bytes at `ptr`
+  then pass `(ptr, len)`; always re-read `memory.buffer`)
+- `air_style_input_ptr() -> ptr` (current Style slot base pointer without
+  resizing; equals the pointer returned by a successful
+  `air_style_input_ensure`, including `air_style_input_ensure(0)`; callers must
+  gate writes on a non-zero `air_style_input_ensure` result)
 - `air_style_register_rules(handle, ptr, len) -> status` (0 OK, 1..9 APR1
   error codes matching JS `decodePrecompiledRules` acceptance; 6/7 map to
   `TypeError`, the rest to `RangeError`; 10 bad handle, 11 out-of-bounds;
@@ -216,10 +222,14 @@ cutover where the JS bridge and unified core are updated in the same change.
 
 Pointers are valid until the next mutating call.
 
-All ABI state (session handle table and shared input scratch) lives in
-thread-local `RefCell` holders in `src/abi.rs`; there are no mutable static
-globals. On the single-threaded `wasm32-unknown-unknown` target this matches
-the previous process-wide semantics, while native threads get isolated state.
+All ABI state lives in thread-local state in `src/abi.rs`: session handles in
+a crate-local `RefCell` table and the shared input scratch in the `audit-arena`
+thread-local singleton's Style slot; there are no mutable static globals. On
+the single-threaded `wasm32-unknown-unknown` target this matches the previous
+process-wide semantics, while native threads get isolated state. The Style
+slot is shared with the other namespace crates through `audit-arena` once
+linked into `audit-core`, so `air_style_input_ensure` relocates the slot when
+the shared arena grows.
 
 ### Embedding (`core_embed`, rlib + cdylib)
 
@@ -407,9 +417,12 @@ node --test test/air-style-kernel/*.test.mjs
     parity); mid-emit error
     (`background-repeat: bogus` after a gradient row was interned; error 1,
     JS emitter throws RangeError) rolls back interned side rows (no SST1
-    orphans); ABI out-of-bounds ptr/len returns status 11 (no wasm trap) and
-    `air_style_input_ptr` matches `air_style_input_ensure`; invalid APR1/tree
-    rejected atomically.
+    orphans); ABI out-of-bounds ptr/len returns status 11 (no wasm trap),
+    `air_style_input_ptr` matches `air_style_input_ensure`, repeated input
+    staging stays at the 64-byte-aligned `audit-arena` Style slot base, and an
+    over-cap staging request (`64 MiB + 1`) returns 0 fail-closed without
+    changing the arena layout or wasm memory; invalid APR1/tree rejected
+    atomically.
   - M141 rev1 (in addition to the preceding): `rev1::tests` cover rev0
     reserved-zero rejection for every word 120..127, rev1 field decoding,
     unsupported rev, reserved 126/127, invalid displayOverride/textOverflow/

@@ -422,3 +422,97 @@ fn crate_sources_have_no_mutable_static_globals() {
     let manifest = include_str!("../Cargo.toml");
     assert!(manifest.contains("crate-type = [\"cdylib\", \"rlib\"]"));
 }
+
+#[test]
+fn input_staging_uses_arena_style_slot_and_resets_only_its_cursor() {
+    let style = audit_arena::STYLE_SLOT.index();
+    assert_eq!(audit_arena::slot_layout().used[style], 0);
+
+    // Zero-length staging is accepted at the slot base (capacity 0) and
+    // mirrors input_ptr.
+    let zero = abi::air_style_input_ensure(0);
+    assert_eq!(zero, abi::air_style_input_ptr());
+    assert_eq!(zero, audit_arena::ptr(audit_arena::STYLE_SLOT) as u32);
+
+    let staged = abi::air_style_input_ensure(64);
+    assert_eq!(staged, abi::air_style_input_ptr());
+    assert_eq!(staged, audit_arena::ptr(audit_arena::STYLE_SLOT) as u32);
+    let layout = audit_arena::slot_layout();
+    assert_eq!(layout.used[style], 64);
+    assert!(layout.capacities[style] >= 64);
+    assert_eq!(layout.capacities[style] % audit_arena::SLOT_ALIGN, 0);
+    assert_eq!(layout.offsets[style] % audit_arena::SLOT_ALIGN, 0);
+    assert_eq!(layout.offsets[style], 0, "Style is the first populated slot here");
+    let capacity = layout.capacities[style];
+
+    // Repeat/smaller staging resets only the Style cursor: the slot base and
+    // capacity stay put instead of growing without bound.
+    assert_eq!(abi::air_style_input_ensure(64), staged);
+    assert_eq!(abi::air_style_input_ensure(16), staged);
+    let after_repeat = audit_arena::slot_layout();
+    assert_eq!(after_repeat.used[style], 16);
+    assert_eq!(after_repeat.capacities[style], capacity);
+    assert_eq!(after_repeat.relocation_epoch, layout.relocation_epoch);
+
+    // Growing another slot relocates the shared arena; input_ptr follows the
+    // new Style slot base and the staged Style cursor is preserved.
+    audit_arena::stage_ensure(audit_arena::FONT_SLOT, 1024).unwrap();
+    let relaid = audit_arena::slot_layout();
+    assert_eq!(relaid.used[style], 16);
+    assert_eq!(relaid.capacities[style], capacity);
+    assert_eq!(relaid.offsets[style], 1024);
+    assert_eq!(relaid.used[audit_arena::FONT_SLOT.index()], 1024);
+    let relocated = abi::air_style_input_ptr();
+    assert_eq!(relocated, audit_arena::ptr(audit_arena::STYLE_SLOT) as u32);
+    assert_eq!(abi::air_style_input_ensure(16), relocated);
+
+    // Over-cap staging fails closed: returns 0 and leaves the arena unchanged.
+    let before_over_cap = audit_arena::slot_layout();
+    assert_eq!(
+        abi::air_style_input_ensure((audit_arena::ARENA_MAX_BYTES + 1) as u32),
+        0
+    );
+    assert_eq!(audit_arena::slot_layout(), before_over_cap);
+    assert_eq!(abi::air_style_input_ptr(), relocated);
+    assert_eq!(abi::air_style_input_ensure(16), relocated);
+}
+
+#[test]
+fn input_staging_accepts_exact_64_mib_cap_and_rejects_one_byte_more() {
+    std::thread::spawn(|| {
+        let cap = audit_arena::ARENA_MAX_BYTES;
+        assert_eq!(cap, 64 * 1024 * 1024);
+        assert_eq!(abi::air_style_input_ensure((cap + 1) as u32), 0);
+        assert_eq!(audit_arena::slot_layout().total_bytes, 0);
+
+        let ptr = abi::air_style_input_ensure(cap as u32);
+        assert_eq!(ptr, abi::air_style_input_ptr());
+        assert_eq!(ptr as usize % audit_arena::SLOT_ALIGN, 0);
+        let style = audit_arena::STYLE_SLOT.index();
+        let layout = audit_arena::slot_layout();
+        assert_eq!(layout.capacities[style], cap);
+        assert_eq!(layout.used[style], cap);
+        assert_eq!(layout.total_bytes, cap);
+
+        let staged = audit_arena::ptr(audit_arena::STYLE_SLOT);
+        unsafe {
+            *staged = 0x5a;
+            *staged.add(cap - 1) = 0xa5;
+            assert_eq!(*staged, 0x5a);
+            assert_eq!(*staged.add(cap - 1), 0xa5);
+        }
+
+        // One byte above the cap fails closed without touching the layout.
+        assert_eq!(abi::air_style_input_ensure((cap + 1) as u32), 0);
+        assert_eq!(abi::air_style_input_ptr(), ptr);
+        assert_eq!(audit_arena::slot_layout(), layout);
+        // No other namespace slot can grow once the arena is at the cap.
+        assert_eq!(
+            audit_arena::stage_ensure(audit_arena::FONT_SLOT, 1).unwrap_err(),
+            audit_arena::ArenaError::OutOfMemory
+        );
+        assert_eq!(audit_arena::slot_layout(), layout);
+    })
+    .join()
+    .expect("fresh-thread cap test panicked");
+}
