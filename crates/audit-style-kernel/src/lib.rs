@@ -48,6 +48,12 @@ pub const ABI_VERSION: u32 = 1;
 pub const STATUS_OK: u32 = 0;
 pub const STATUS_BAD_HANDLE: u32 = 10;
 pub const STATUS_OUT_OF_BOUNDS: u32 = 11;
+/// M212 zero-copy input: `ptr` lies inside the shared `audit-arena` Style
+/// slot window but violates the 4-byte input alignment
+/// (`audit_arena::ArenaError::Misaligned`). Pointers outside the window
+/// (null, out-of-slot, stale after relocation, oversized/truncated spans)
+/// keep reporting [`STATUS_OUT_OF_BOUNDS`].
+pub const STATUS_INPUT_MISALIGNED: u32 = 12;
 pub const STATUS_RULES_NOT_SET: u32 = 20;
 pub const STATUS_TREE_NOT_SET: u32 = 21;
 pub const STATUS_SIDE_ENCODE_FAILED: u32 = 30;
