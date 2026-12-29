@@ -89,7 +89,10 @@
  *   three snapshot/replay passes) and restores it once at the end; nested stacks fall back
  *   to the exact push/pop sequence. pop() leaves the parent's content stencil state
  *   applied while parent levels remain active, and restores the exact entry ambient
- *   snapshot once the stack becomes empty.
+ *   snapshot once the stack becomes empty. M37: flattened triangle vertices and
+ *   bounding-box quads are memoized (non-enumerable symbols) on the normalized geometry
+ *   arrays, and a shape carrying `STENCIL_CLIP_PRE_NORMALIZED` (attached by the renderer's
+ *   clip-shape cache) skips re-normalization unless `options.triangulate` overrides it.
  *
  * DI / RENDERING CONTRACT:
  *   The module owns NO shader program, buffer or VAO. `options.drawGeometry(vertices,
@@ -125,6 +128,18 @@ export const STENCIL_CLIP_ERROR_CODES = Object.freeze({
   STACK_UNDERFLOW: 'ERR_STENCIL_CLIP_STACK_UNDERFLOW',
   DEPTH_EXCEEDED: 'ERR_STENCIL_CLIP_DEPTH_EXCEEDED',
 });
+
+// M37: renderer-side clip-shape caches attach an already-normalized geometry
+// under this symbol so repeated clipped runs of the same clip shape skip
+// validation + ear-clip triangulation. Shapes without it normalize exactly as
+// before; a stack with `options.triangulate` always re-normalizes with the
+// override so the cached geometry can never bypass it.
+export const STENCIL_CLIP_PRE_NORMALIZED = Symbol('air-render.stencilClipPreNormalized');
+// M37: flattened triangle vertices / bounding-box quads are pure functions of
+// the (cached) normalized triangles array / bounds array; memoize them on the
+// source array (non-enumerable, so deep comparisons ignore the extra key).
+const FLAT_TRIANGLES_CACHE = Symbol('air-render.flatTriangles');
+const BBOX_QUAD_CACHE = Symbol('air-render.bboxQuad');
 
 const GL_FALLBACK = Object.freeze({
   STENCIL_TEST: 0x0b90,
@@ -280,24 +295,26 @@ function readEnabled(gl, key) {
   return typeof viaParam === 'boolean' ? viaParam : false;
 }
 
+const DEFAULT_GL_STATE = Object.freeze({
+  colorMask: Object.freeze([true, true, true, true]),
+  stencilTest: false,
+  depthTest: false,
+  blend: false,
+  cullFace: false,
+  scissorTest: false,
+  scissorBox: null,
+  stencilWriteMask: 0xff,
+  stencilFunc: DEFAULT_STENCIL_FUNC,
+  stencilOp: DEFAULT_STENCIL_OP,
+  stencilBack: null,
+});
+
 function defaultGlState() {
-  return {
-    colorMask: [true, true, true, true],
-    stencilTest: false,
-    depthTest: false,
-    blend: false,
-    cullFace: false,
-    scissorTest: false,
-    scissorBox: null,
-    stencilWriteMask: 0xff,
-    stencilFunc: { func: DEFAULT_STENCIL_FUNC.func, ref: DEFAULT_STENCIL_FUNC.ref, mask: DEFAULT_STENCIL_FUNC.mask },
-    stencilOp: { sfail: DEFAULT_STENCIL_OP.sfail, dpfail: DEFAULT_STENCIL_OP.dpfail, dppass: DEFAULT_STENCIL_OP.dppass },
-    stencilBack: null,
-  };
+  return DEFAULT_GL_STATE;
 }
 
 function captureGlState(gl) {
-  const defaults = defaultGlState();
+  const defaults = DEFAULT_GL_STATE;
   const stencilFunc = {
     func: readNumericParam(gl, 'STENCIL_FUNC', defaults.stencilFunc.func),
     ref: clampByte(readNumericParam(gl, 'STENCIL_REF', defaults.stencilFunc.ref)),
@@ -1014,6 +1031,10 @@ export function normalizeClipShape(shape, options = {}) {
 }
 
 function flattenTriangles(triangles) {
+  if (triangles && typeof triangles === 'object') {
+    const cached = triangles[FLAT_TRIANGLES_CACHE];
+    if (cached !== undefined) return cached;
+  }
   const out = new Float32Array(triangles.length * 6);
   let o = 0;
   for (const tri of triangles) {
@@ -1023,17 +1044,32 @@ function flattenTriangles(triangles) {
       o += 2;
     }
   }
+  if (triangles && typeof triangles === 'object') {
+    try {
+      Object.defineProperty(triangles, FLAT_TRIANGLES_CACHE, { value: out, enumerable: false, configurable: true });
+    } catch (_e) { /* frozen input: return the fresh array without memoization */ }
+  }
   return out;
 }
 
 function bboxQuadVertices(bounds) {
+  if (bounds && typeof bounds === 'object') {
+    const cached = bounds[BBOX_QUAD_CACHE];
+    if (cached !== undefined) return cached;
+  }
   const [x, y, w, h] = bounds;
   const x1 = x + w;
   const y1 = y + h;
-  return new Float32Array([
+  const out = new Float32Array([
     x, y, x1, y, x1, y1,
     x, y, x1, y1, x, y1,
   ]);
+  if (bounds && typeof bounds === 'object') {
+    try {
+      Object.defineProperty(bounds, BBOX_QUAD_CACHE, { value: out, enumerable: false, configurable: true });
+    } catch (_e) { /* frozen bounds: return the fresh array without memoization */ }
+  }
+  return out;
 }
 
 // ---------------------------------------------------------------------------
@@ -1091,6 +1127,11 @@ export function createStencilClipStack(gl, options = {}) {
   let entryState = null;
 
   function normalizeShapeOrThrow(shape) {
+    if (triangulateOverride === null && shape !== null && typeof shape === 'object') {
+      let pre;
+      try { pre = shape[STENCIL_CLIP_PRE_NORMALIZED]; } catch (_e) { pre = undefined; }
+      if (pre !== undefined && pre !== null && typeof pre === 'object') return pre;
+    }
     return normalizeClipShape(shape, { triangulate: triangulateOverride });
   }
 
@@ -1184,7 +1225,7 @@ export function createStencilClipStack(gl, options = {}) {
       level,
       bit,
       depth,
-      bounds: normalized.bounds.slice(),
+      bounds: normalized.bounds,
       activeMask,
     };
     frames.push(stored);
@@ -1501,7 +1542,10 @@ export function createStencilClipStack(gl, options = {}) {
     }
     const level = 0;
     const bit = 1;
-    const bounds = normalized.bounds.slice();
+    // M37: bounds stays the (possibly cached) normalized bounds array for the
+    // internal clears so the bbox-quad memo hits across runs; the returned
+    // descriptor slices it so callers never alias cached geometry.
+    const bounds = normalized.bounds;
     const before = captureGlState(gl);
     try {
       applyMaskBuildState(gl);
@@ -1542,10 +1586,12 @@ export function createStencilClipStack(gl, options = {}) {
       drawContent(descriptor);
     } finally {
       try {
-        // Restore ambient state first so the pop clear runs under the same
-        // state push's finally left behind, then clear the bit and finish
-        // with one ambient restore (same observable state as push+pop).
-        restoreGlState(gl, before);
+        // M37: applyMaskBuildState + clearBitRegion overwrite every cap,
+        // colorMask and (front/back) stencil field the pop clear depends on,
+        // so the intermediate ambient restore is only observable to a custom
+        // clearStencilBit hook; keep it for that hook and skip it on the
+        // default bounding-box-quad path (one fewer full state replay).
+        if (clearStencilBit) restoreGlState(gl, before);
         applyMaskBuildState(gl);
         clearBitRegion(level, bit, bounds, 'pop');
       } finally {
@@ -1561,7 +1607,7 @@ export function createStencilClipStack(gl, options = {}) {
       level,
       bit,
       activeMask: bit,
-      bounds,
+      bounds: bounds.slice(),
       fillRule: normalized.fillRule,
       triangleCount: normalized.triangles.length,
     };

@@ -122,6 +122,7 @@ import {
   createInstanceBufferUploader,
 } from '../gpu-uploader/index.mjs';
 import { createStencilClipStack, STENCIL_CLIP_ERROR_CODES } from './stencil-clip.mjs';
+import { STENCIL_CLIP_PRE_NORMALIZED, normalizeClipShape } from './stencil-clip.mjs';
 import { RenderContractError } from '../air-contracts/scene-validate.mjs';
 
 export const WEBGL2_REQUIRED_METHODS = Object.freeze([
@@ -1268,6 +1269,16 @@ export class WebGL2InstancedRenderer {
     this._repackBuffer = null;
     this._repackBuilder = new GradientTableBuilder();
     this._repackClipBuilder = new ClipShapeTableBuilder();
+    // M37: stencil clip geometry caches. `_clipStencilVersionCache` maps a
+    // versioned clip table object to its per-slot shape objects (a version
+    // bump from ClipShapeTableBuilder/descriptor invalidates it);
+    // `_clipStencilContentCache` keys the same shapes by clip content so a
+    // per-frame reset/rebuild of identical shapes still hits. Cached shapes
+    // carry a pre-normalized geometry symbol consumed by stencil-clip.mjs,
+    // so polygon validation + ear-clip triangulation run once per unique
+    // clip shape instead of once per clipped run per frame.
+    this._clipStencilVersionCache = new WeakMap();
+    this._clipStencilContentCache = new Map();
 
     this._resetFrameState(0);
   }
@@ -2751,7 +2762,36 @@ export class WebGL2InstancedRenderer {
     return stack;
   }
 
+  _rememberStencilShape(tableKey, tableVersion, slot, shape) {
+    if (!tableKey || tableVersion === undefined) return;
+    let perTable = this._clipStencilVersionCache.get(tableKey);
+    if (!perTable || perTable.version !== tableVersion) {
+      perTable = { version: tableVersion, bySlot: new Map() };
+      this._clipStencilVersionCache.set(tableKey, perTable);
+    }
+    perTable.bySlot.set(slot, shape);
+  }
+
   _stencilShapeForSlot(clipTableRef, slot) {
+    // M37: cache the stencil shape per (versioned table, slot) and by shape
+    // content across table resets/rebuilds. Cached shapes carry a
+    // pre-normalized geometry symbol, so polygon validation + ear-clip
+    // triangulation run once per unique clip shape instead of once per
+    // clipped run per frame. Cache hits return the same object, which is
+    // what makes stencil-clip's flatten/bbox memos hit as well.
+    const tableKey = clipTableRef !== null && typeof clipTableRef === 'object' ? clipTableRef : null;
+    let tableVersion;
+    if (tableKey) {
+      const v = tableKey.version;
+      if (typeof v === 'number' && Number.isFinite(v)) {
+        tableVersion = v;
+        const perTable = this._clipStencilVersionCache.get(tableKey);
+        if (perTable && perTable.version === v) {
+          const cached = perTable.bySlot.get(slot);
+          if (cached !== undefined) return cached;
+        }
+      }
+    }
     let shape = null;
     try {
       shape = readClipShapeFromTable(clipTableRef, slot);
@@ -2761,6 +2801,8 @@ export class WebGL2InstancedRenderer {
     if (!shape) {
       throw this._clipContractError('clip-path', 'missing or invalid clip shape for stencil clip slot', `slot=${slot}`, null);
     }
+    let stencilShape;
+    let contentKey;
     if (shape.type === 'polygon') {
       const points = shape.points;
       if (!points || points.length < 3) {
@@ -2796,53 +2838,86 @@ export class WebGL2InstancedRenderer {
         fanArea += Math.abs((bx - ax) * (cy - ay) - (by - ay) * (cx - ax));
       }
       if (!(fanArea > 0)) return null;
-      return { kind: 'polygon', points, fillRule: shape.fillRule };
-    }
-    if (shape.type === 'inset') {
+      stencilShape = { kind: 'polygon', points, fillRule: shape.fillRule };
+      contentKey = `p|${String(shape.fillRule)}|`;
+      for (let i = 0; i < points.length; i += 1) {
+        contentKey += `${points[i][0]},${points[i][1]};`;
+      }
+    } else if (shape.type === 'inset') {
       // Zero-area inset (clamped rect()/xywh()) is a valid empty clip region.
       if (shape.rect[2] === 0 || shape.rect[3] === 0) return null;
       const h = shape.round.horizontal;
       const v = shape.round.vertical;
-      return {
+      stencilShape = {
         kind: 'inset',
         rect: shape.rect,
         radii: [[h[0], v[0]], [h[1], v[1]], [h[2], v[2]], [h[3], v[3]]],
       };
-    }
-    if (shape.type === 'circle') {
+      contentKey = `i|${shape.rect[0]},${shape.rect[1]},${shape.rect[2]},${shape.rect[3]}|${h[0]},${h[1]},${h[2]},${h[3]}|${v[0]},${v[1]},${v[2]},${v[3]}`;
+    } else if (shape.type === 'circle') {
       // Zero-radius circle (emptyClipShape) is a valid empty clip region.
       if (shape.radius === 0) return null;
-      return { kind: 'circle', cx: shape.center[0], cy: shape.center[1], rx: shape.radius };
-    }
-    if (shape.type === 'ellipse') {
+      stencilShape = { kind: 'circle', cx: shape.center[0], cy: shape.center[1], rx: shape.radius };
+      contentKey = `c|${shape.center[0]},${shape.center[1]}|${shape.radius}`;
+    } else if (shape.type === 'ellipse') {
       if (shape.radiusX === 0 || shape.radiusY === 0) return null;
-      return {
+      stencilShape = {
         kind: 'ellipse',
         cx: shape.center[0],
         cy: shape.center[1],
         rx: shape.radiusX,
         ry: shape.radiusY,
       };
+      contentKey = `e|${shape.center[0]},${shape.center[1]}|${shape.radiusX},${shape.radiusY}`;
+    } else {
+      throw this._clipContractError('clip-path', 'unsupported clip shape type for stencil clip', shape.type, null);
     }
-    throw this._clipContractError('clip-path', 'unsupported clip shape type for stencil clip', shape.type, null);
+    const cachedContent = this._clipStencilContentCache.get(contentKey);
+    if (cachedContent !== undefined) {
+      this._rememberStencilShape(tableKey, tableVersion, slot, cachedContent);
+      return cachedContent;
+    }
+    // Pre-normalize once (best effort): shapes the stack rejects keep the
+    // exact drawClipped error path by passing through without the symbol.
+    let normalized = null;
+    try {
+      normalized = normalizeClipShape(stencilShape);
+    } catch (_e) {
+      normalized = null;
+    }
+    if (normalized) {
+      Object.defineProperty(stencilShape, STENCIL_CLIP_PRE_NORMALIZED, {
+        value: normalized,
+        enumerable: false,
+        configurable: true,
+      });
+    }
+    if (this._clipStencilContentCache.size >= 256) this._clipStencilContentCache.clear();
+    this._clipStencilContentCache.set(contentKey, stencilShape);
+    this._rememberStencilShape(tableKey, tableVersion, slot, stencilShape);
+    return stencilShape;
   }
 
   // Draw a contiguous instance range; ranges carrying CLIP_PATH instances are split into
   // clip-state runs and drawn through the bit-plane stencil clip stack (push -> draw -> pop).
-  _drawInstanceRange(first, n, uploadData, clipTableRef, program) {
+  // `hasClipHint` (M37): when the caller already scanned exactly this range, pass
+  // `scan.hasClipPath` to skip the pre-scan below; `undefined` keeps the internal scan.
+  _drawInstanceRange(first, n, uploadData, clipTableRef, program, hasClipHint) {
     const gl = this.gl;
     const stride = INSTANCE_STRIDE_FLOATS;
     if (n <= 0) return;
-    let hasClip = false;
-    for (let i = 0; i < n; i += 1) {
-      const flags = Math.round(uploadData[(first + i) * stride + PARAMS_OFFSET + 3]);
-      if ((flags & INSTANCE_FLAGS.CLIP_PATH) !== 0) {
-        hasClip = true;
-        break;
+    let hasClip = hasClipHint === true;
+    if (hasClipHint === undefined) {
+      for (let i = 0; i < n; i += 1) {
+        const flags = Math.round(uploadData[(first + i) * stride + PARAMS_OFFSET + 3]);
+        if ((flags & INSTANCE_FLAGS.CLIP_PATH) !== 0) {
+          hasClip = true;
+          break;
+        }
       }
     }
     if (!hasClip) {
-      this._trackInstanceClips(uploadData, first, n);
+      this._trackInstanceClips(uploadData, first, n, false);
       this._bindInstanceAttribOffsets(first);
       gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, n);
       this._recordDrawCall();
@@ -2868,7 +2943,7 @@ export class WebGL2InstancedRenderer {
       }
       const runLen = j - i;
       if (!clipped) {
-        this._trackInstanceClips(uploadData, first + i, runLen);
+        this._trackInstanceClips(uploadData, first + i, runLen, false);
         this._bindInstanceAttribOffsets(first + i);
         gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, runLen);
         this._recordDrawCall();
@@ -2880,7 +2955,7 @@ export class WebGL2InstancedRenderer {
         const shape = this._stencilShapeForSlot(clipTableRef, slot);
         const drawClippedContent = () => {
           this._useProgramTracked(program);
-          this._trackInstanceClips(uploadData, first + i, runLen);
+          this._trackInstanceClips(uploadData, first + i, runLen, true);
           this._bindInstanceAttribOffsets(first + i);
           gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, runLen);
           this._recordDrawCall();
@@ -2943,21 +3018,27 @@ export class WebGL2InstancedRenderer {
     out.backdropPage = -1;
     out.mixedBackdropPages = false;
     out.hasClipPath = false;
-    for (let i = first; i < first + n; i += 1) {
-      const base = i * INSTANCE_STRIDE_FLOATS;
-      const kind = Math.round(instances[base + PARAMS_OFFSET]);
-      if ((Math.round(instances[base + PARAMS_OFFSET + 3]) & INSTANCE_FLAGS.CLIP_PATH) !== 0) out.hasClipPath = true;
+    const stride = INSTANCE_STRIDE_FLOATS;
+    let base = first * stride + PARAMS_OFFSET;
+    for (let i = 0; i < n; i += 1, base += stride) {
+      const kind = Math.round(instances[base]);
+      // M37: read the flags word once per instance (clip + glyph-gradient).
+      const flags = Math.round(instances[base + 3]);
+      if ((flags & INSTANCE_FLAGS.CLIP_PATH) !== 0) out.hasClipPath = true;
       if (kind === RENDER_KIND.BACKDROP_BLUR) {
         out.backdropCount += 1;
-        const backdropPage = Math.round(instances[base + PARAMS_OFFSET + 1]);
+        const backdropPage = Math.round(instances[base + 1]);
         if (out.backdropPage < 0) out.backdropPage = backdropPage;
         else if (out.backdropPage !== backdropPage) out.mixedBackdropPages = true;
       }
-      if (kind === RENDER_KIND.LINEAR_GRAD || kind === RENDER_KIND.RADIAL_GRAD || kind === CONIC_GRAD_KIND) out.needGrad = true; // M900 conic samples uGradTable too
-      if ((Math.round(instances[base + PARAMS_OFFSET + 3]) & INSTANCE_FLAGS.GLYPH_GRADIENT_FILL) !== 0) out.needGrad = true; // M820
+      if (kind === RENDER_KIND.LINEAR_GRAD || kind === RENDER_KIND.RADIAL_GRAD || kind === CONIC_GRAD_KIND
+        || (flags & INSTANCE_FLAGS.GLYPH_GRADIENT_FILL) !== 0) {
+        // M900 conic samples uGradTable too; M820 glyph gradient fills share it.
+        out.needGrad = true;
+      }
       if (isTexturedRenderKind(kind) && kind !== RENDER_KIND.BACKDROP_BLUR) {
         out.hasTextured = true;
-        const page = Math.round(instances[base + PARAMS_OFFSET + 1]);
+        const page = Math.round(instances[base + 1]);
         if (out.texturedPage < 0) out.texturedPage = page;
         else if (out.texturedPage !== page) out.mixedPages = true;
       }
@@ -3002,8 +3083,35 @@ export class WebGL2InstancedRenderer {
     return out;
   }
 
-  _trackInstanceClips(instances, first, n) {
+  _trackInstanceClips(instances, first, n, hasClip) {
     const clip = this._lastClip;
+    if (hasClip === false) {
+      // M37: the caller already proved no CLIP_PATH flag in this range; skip
+      // the per-instance flags read (only clip-rect stats remain).
+      let base = first * INSTANCE_STRIDE_FLOATS + CLIP_OFFSET;
+      for (let i = 0; i < n; i += 1, base += INSTANCE_STRIDE_FLOATS) {
+        const x = instances[base];
+        const y = instances[base + 1];
+        const w = instances[base + 2];
+        const h = instances[base + 3];
+        const disabled = w < 0 || h < 0;
+        const lx = disabled ? 0 : x;
+        const ly = disabled ? 0 : y;
+        const lw = disabled ? -1 : w;
+        const lh = disabled ? 0 : h;
+        if (this._hasLastClip) {
+          if (clip[0] !== lx || clip[1] !== ly || clip[2] !== lw || clip[3] !== lh) {
+            this._stats.clipChanges += 1;
+          }
+        }
+        clip[0] = lx;
+        clip[1] = ly;
+        clip[2] = lw;
+        clip[3] = lh;
+        this._hasLastClip = true;
+      }
+      return;
+    }
     for (let i = 0; i < n; i += 1) {
       const base = (first + i) * INSTANCE_STRIDE_FLOATS + CLIP_OFFSET;
       if ((Math.round(instances[base - CLIP_OFFSET + PARAMS_OFFSET + 3]) & INSTANCE_FLAGS.CLIP_PATH) !== 0) this._stats.clippedInstances += 1;
@@ -3072,9 +3180,13 @@ export class WebGL2InstancedRenderer {
     // expanding writer so plan-level textShadow reaches the screen.
     // M741: BOX items with boxShadow expand the same way (the writer routes
     // through the combined box+text expansion).
+    // M37: keep the counting-pass expansions so each item is expanded once.
+    const expansions = new Array(count);
     let expandedCount = count;
     for (let i = 0; i < count; i += 1) {
-      expandedCount += Math.max(0, expandShadowSpecs(items[i]).length - 1);
+      const expansion = expandShadowSpecs(items[i]);
+      expansions[i] = expansion;
+      expandedCount += Math.max(0, expansion.length - 1);
     }
     const needed = expandedCount * INSTANCE_STRIDE_FLOATS;
     if (!this._repackBuffer || this._repackBuffer.length < needed) {
@@ -3115,10 +3227,18 @@ export class WebGL2InstancedRenderer {
     let writeIndex = 0;
     for (let i = 0; i < count; i += 1) {
       const inherited = inheritedByIndex.get(i);
-      writeIndex = writeInstanceWithTextShadow(
-        this._repackBuffer, writeIndex, inherited ? withInheritedClip(items[i], inherited) : items[i],
-        builder, undefined, clipBuilder,
-      );
+      if (inherited) {
+        writeIndex = writeInstanceWithTextShadow(
+          this._repackBuffer, writeIndex, withInheritedClip(items[i], inherited),
+          builder, undefined, clipBuilder,
+        );
+        continue;
+      }
+      const expansion = expansions[i];
+      for (let k = 0; k < expansion.length; k += 1) {
+        writeRenderInstance(this._repackBuffer, writeIndex, expansion[k], builder, clipBuilder);
+        writeIndex += 1;
+      }
     }
     return {
       data: this._repackBuffer,
@@ -3581,7 +3701,7 @@ export class WebGL2InstancedRenderer {
       this._applyBatchScissor(b.scissor);
       let drewBatch = false;
       if (!skipBackdrop && !splitMixedPages) {
-        this._drawInstanceRange(first, n, uploadData, activeClipRef, program);
+        this._drawInstanceRange(first, n, uploadData, activeClipRef, program, scan.hasClipPath);
         drewBatch = true;
       } else if (splitMixedPages) {
         // G4 split path: contiguous runs keyed by textured page; non-textured
@@ -3645,8 +3765,10 @@ export class WebGL2InstancedRenderer {
           // runScan reports no textured page, so _resolveBatchTexture falls
           // back to the backdrop page. Default-program runs never reach here
           // with a backdrop-only page (skipBackdrop breaks runs instead).
+          let runHasClip;
           if (runPage >= 0) {
             const runScan = this._scanBatchInstances(uploadData, first + i, runLen);
+            runHasClip = runScan.hasClipPath;
             const runInfo = this._resolveBatchTexture(b, runScan, textures, !skipBackdrop && runScan.backdropCount > 0);
             if (runInfo.missing) {
               this._stats.missingTextures += 1;
@@ -3659,7 +3781,7 @@ export class WebGL2InstancedRenderer {
             }
             if (runInfo.handle) this._bindMainTexture(runInfo.handle);
           }
-          this._drawInstanceRange(first + i, runLen, uploadData, activeClipRef, program);
+          this._drawInstanceRange(first + i, runLen, uploadData, activeClipRef, program, runHasClip);
           drewBatch = true;
           i = j;
         }
