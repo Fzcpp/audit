@@ -126,7 +126,7 @@
  */
 import { DIRTY } from '../air-contracts/index.mjs';
 import {
-  validateClassToken, parseClassList, parseClassTokenList, classTokensMatch, datasetKeyToAttrKey, attrKeyToDatasetKey, canonicalAttrName, canonicalSvgTagName,
+  validateClassToken, parseClassList, classTokensMatch, datasetKeyToAttrKey, attrKeyToDatasetKey, canonicalAttrName, canonicalSvgTagName,
   ASCII_WHITESPACE_RE, isAncestorFieldsetDisabled, compareTreeOrder, tagUpperMatches,
 } from './helpers.mjs';
 import { createStyleDeclaration, parseStyleTextToEntries } from './style.mjs';

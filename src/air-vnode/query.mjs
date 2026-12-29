@@ -72,6 +72,20 @@ function readAttr(el, name) {
   if (typeof el.getAttribute === 'function') return el.getAttribute(name);
   return null;
 }
+/**
+ * Shadow-gated `_attrs.has` fast read for external predicates (M82 r3):
+ * returns true when `el` may be answered from `_attrs` directly, i.e. `_attrs`
+ * exposes `has` and `el.hasAttribute` is still the captured prototype method
+ * (no own shadow). False elements keep the public `hasAttribute` path.
+ * Exported so document.mjs links/anchors share the same gate as hasAttr —
+ * an own `hasAttribute` shadow used to be honoured by those getters.
+ */
+export function hasAttrFastOk(el) {
+  const attrs = el && el._attrs;
+  if (!attrs || typeof attrs.has !== 'function') return false;
+  if (ElementProtoHasAttribute === null) attrProtoOf(el);
+  return el.hasAttribute === ElementProtoHasAttribute;
+}
 function hasAttr(el, name) {
   // M82 round 3: same VElement fast read + shadow gate as readAttr.
   const attrs = el && el._attrs;

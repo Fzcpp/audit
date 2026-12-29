@@ -151,6 +151,29 @@ test('M82 doc.links/anchors read _attrs directly but keep tag/attr rules', () =>
   assert.equal(doc.anchors.length, 0);
 });
 
+test('M82 doc.links/anchors honour own hasAttribute shadows (r1 regression)', () => {
+  const doc = createVirtualDocument();
+  doc.body.innerHTML = '<a href="h" name="n1">L</a><area href="h2">';
+  const a = doc.body.children[0];
+  assert.equal(doc.links.length, 2);
+  assert.equal(doc.anchors.length, 1);
+  // Own-shadow hasAttribute returning false must gate the _attrs fast read:
+  // base counted such an element only when hasAttribute reported presence.
+  const origHas = a.hasAttribute;
+  a.hasAttribute = () => false;
+  assert.equal(doc.links.length, 1, 'shadowed <a> drops out of links (area only)');
+  assert.equal(doc.anchors.length, 0, 'shadowed <a> drops out of anchors');
+  assert.equal(doc.links[0]._tagLower, 'area');
+  // A shadow reporting presence still counts (public path honoured verbatim).
+  a.hasAttribute = () => true;
+  assert.equal(doc.links.length, 2);
+  assert.equal(doc.anchors.length, 1);
+  // Restoring the prototype method re-enables the fast read.
+  a.hasAttribute = origHas;
+  assert.equal(doc.links.length, 2);
+  assert.equal(doc.anchors.length, 1);
+});
+
 // ---- structural pseudo tagUpperMatches ----
 test('M82 nth-of-type counts agree with matchesCompound for exotic tags', () => {
   const doc = createVirtualDocument();
