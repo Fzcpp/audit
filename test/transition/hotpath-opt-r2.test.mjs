@@ -133,6 +133,17 @@ test('M64: mixRgba interior opaque premul fast path is bit-identical to pre-roun
     mixRgba(a, b, 0.5, got, false);
     assert.ok(Object.is(got[0], a[0] + (b[0] - a[0]) * 0.5));
   }
+  // Non-finite t with opaque endpoints must still follow the premul branch
+  // (outA becomes NaN -> RGB forced to 0), matching the pre-round2 formula.
+  for (const [a, b] of [[[1, 0, 0, 1], [0, 0, 1, 1]], [[0.2, 0.4, 0.6, 1], [0.9, 0.1, 0.3, 1]]]) {
+    for (const t of [Infinity, -Infinity]) {
+      mixRgba(a, b, t, got, true);
+      refPremul(a, b, t, exp);
+      for (let c = 0; c < 4; c += 1) {
+        assert.ok(Object.is(got[c], exp[c]), `mixRgba premul non-finite t=${t} ch${c}: ${got[c]} vs ${exp[c]}`);
+      }
+    }
+  }
 });
 
 test('M64: interpolateHue scratch fixup is value-identical to the allocating fixup wrapper (incl. method aliases)', () => {
@@ -161,21 +172,109 @@ test('M64: interpolateHue scratch fixup is value-identical to the allocating fix
   assert.throws(() => interpolateHue(0, 120, 0.5, 'bogus'), RangeError);
 });
 
-test('M64: shared EMPTY_SEEN leaves no residue across sequential currentColor interpolations', () => {
+test('M64: shared EMPTY_SEEN leaves no residue across repeated, cross-endpoint, failed, and reentrant currentColor interpolations', () => {
   const out = new Float32Array(4);
   // currentColor resolution through a string context (adds + deletes the key)
   const r1 = interpolateCssColor('currentColor', '#0000ff', 0.5, { currentColor: '#ff0000', out });
-  assert.deepEqual([...r1], [...mixCssColor('#ff0000', '#0000ff', 0.5, new Float32Array(4))]);
-  // object-wrapper context (adds object keys; drains via the same path)
-  const r2 = interpolateCssColor('currentColor', '#00ff00', 0.25, { currentColor: { currentColor: '#0000ff' }, out });
-  assert.deepEqual([...r2], [...mixCssColor('#0000ff', '#00ff00', 0.25, new Float32Array(4))]);
-  // plain colors after resolves: deterministic, no stale seen entries
+  const r1Snap = [...r1];
+  assert.deepEqual(r1Snap, [...mixCssColor('#ff0000', '#0000ff', 0.5, new Float32Array(4))]);
+  // object-wrapper context (adds object keys; must be cleared after the parse)
+  const wrapper = { currentColor: '#00ff00' };
+  const expectWrapper = [...mixCssColor('#00ff00', '#0000ff', 0.25, new Float32Array(4))];
+  for (let i = 0; i < 5; i += 1) {
+    const r2 = interpolateCssColor('currentColor', '#0000ff', 0.25, { currentColor: wrapper, out });
+    assert.deepEqual([...r2], expectWrapper, `reused wrapper call ${i + 1}`);
+  }
+  // Both endpoints currentColor through the same object-wrapper context in ONE
+  // call: the FROM parse leaves the wrapper key behind unless cleared per parse,
+  // so FROM residue must not leak into TO.
+  const both = interpolateCssColor('currentColor', 'currentColor', 0.5, { currentColor: { currentColor: '#336699' }, out });
+  assert.deepEqual([...both], [...mixCssColor('#336699', '#336699', 0.5, new Float32Array(4))]);
+  // Fresh wrapper per call: more calls than CSS_CURRENT_COLOR_MAX_DEPTH (16) must
+  // all succeed (wrapper keys used to accumulate across calls).
+  for (let i = 0; i < 25; i += 1) {
+    const r3 = interpolateCssColor('currentColor', '#0000ff', 0.5, { currentColor: { currentColor: '#ff0000' }, out });
+    assert.deepEqual([...r3], r1Snap, `fresh wrapper call ${i + 1}`);
+  }
+  // Failed string-context parses: repeating the same invalid context keeps the
+  // original invalid-color error (used to flip to a cyclic/unresolved error),
+  // and more distinct invalid contexts than the depth limit must not poison
+  // later valid calls.
+  for (let i = 0; i < 20; i += 1) {
+    assert.throws(
+      () => interpolateCssColor('currentColor', '#0000ff', 0.5, { currentColor: `bogusX${i}`, out }),
+      (err) => err instanceof RangeError && /unsupported or invalid CSS color/.test(err.message) && err.message.includes(`bogusX${i}`),
+      `distinct invalid string context ${i}`,
+    );
+  }
+  for (let i = 0; i < 20; i += 1) {
+    assert.throws(
+      () => interpolateCssColor('currentColor', '#0000ff', 0.5, { currentColor: 'bogusX', out }),
+      (err) => err instanceof RangeError && /unsupported or invalid CSS color "bogusX"/.test(err.message),
+      `repeated invalid string context ${i}`,
+    );
+  }
+  // valid context after failures still resolves normally
   const again = interpolateCssColor('currentColor', '#0000ff', 0.5, { currentColor: '#ff0000', out });
-  assert.deepEqual([...again], [...r1]);
-  // cyclic context still throws RangeError (and the failure does not poison later calls)
+  assert.deepEqual([...again], r1Snap);
+  // TO-endpoint failure after a FROM wrapper success must clear both parses
+  const toFailWrapper = { currentColor: '#00ff00' };
+  assert.throws(
+    () => interpolateCssColor('currentColor', 'currentColor', 0.5, { currentColor: toFailWrapper, toCurrentColor: 'not-a-color', out }),
+    (err) => err instanceof RangeError && /unsupported or invalid CSS color/.test(err.message),
+  );
+  assert.deepEqual([...interpolateCssColor('currentColor', '#0000ff', 0.25, { currentColor: toFailWrapper, out })], expectWrapper);
+  // cyclic context still throws RangeError with the documented message (and the failure does not poison later calls)
   const cyclic = {};
   cyclic.currentColor = cyclic;
-  assert.throws(() => interpolateCssColor('currentColor', '#0000ff', 0.5, { currentColor: cyclic, out }), RangeError);
+  assert.throws(
+    () => interpolateCssColor('currentColor', '#0000ff', 0.5, { currentColor: cyclic, out }),
+    (err) => err instanceof RangeError && /cyclic or unresolved currentColor reference/.test(err.message),
+  );
+  // over-depth context (21 wrappers > 16) still throws the depth error and leaves no residue
+  let deep = { currentColor: '#ff0000' };
+  for (let i = 0; i < 20; i += 1) deep = { currentColor: deep };
+  assert.throws(
+    () => interpolateCssColor('currentColor', '#0000ff', 0.5, { currentColor: deep, out }),
+    (err) => err instanceof RangeError && /currentColor resolution depth exceeded/.test(err.message),
+  );
+  // Reentrant interpolation from a context-wrapper getter: the nested call must
+  // use its own seen set so the outer chain still detects the self-cycle instead
+  // of clearing the outer resolution's bookkeeping mid-walk.
+  let nestedOk = false;
+  let getterCalls = 0;
+  let selfWrapper;
+  selfWrapper = {
+    get currentColor() {
+      getterCalls += 1;
+      if (getterCalls > 6) return '#000000';
+      const nested = interpolateCssColor('currentColor', '#ffffff', 0.5, { currentColor: '#0000ff' });
+      nestedOk = nested.length === 4 && nested[0] === 0.5 && nested[1] === 0.5 && nested[2] === 1 && nested[3] === 1;
+      return selfWrapper;
+    },
+  };
+  assert.throws(
+    () => interpolateCssColor('currentColor', '#0000ff', 0.5, { currentColor: selfWrapper, out }),
+    (err) => err instanceof RangeError && /cyclic or unresolved currentColor reference/.test(err.message),
+    'getter self-cycle detected while outer seen set intact',
+  );
+  assert.ok(getterCalls >= 1, 'context-wrapper getter ran');
+  assert.ok(nestedOk, 'nested reentrant interpolation resolved independently');
+  // a nested interpolation that throws inside a getter is also isolated
+  let nestedThrowCaught = false;
+  const thrower = {
+    get currentColor() {
+      try {
+        interpolateCssColor('currentColor', '#000000', 0.5, { currentColor: 'bogusNested' });
+      } catch (err) {
+        nestedThrowCaught = err instanceof RangeError && /unsupported or invalid CSS color/.test(err.message);
+      }
+      return '#00ff00';
+    },
+  };
+  const afterThrower = interpolateCssColor('currentColor', '#0000ff', 0.5, { currentColor: thrower, out });
+  assert.ok(nestedThrowCaught, 'nested failing interpolation propagated inside getter');
+  assert.deepEqual([...afterThrower], [...mixCssColor('#00ff00', '#0000ff', 0.5, new Float32Array(4))]);
   const ok = interpolateCssColor('#ff0000', '#0000ff', 0.5, { out });
   assert.equal(ok, out);
   assert.ok([...ok].every(Number.isFinite));
@@ -226,6 +325,54 @@ test('M64: scalar advance() single-local fast path matches valueAt across kinds,
   trz.configure(vz, 0, -0, 5, { duration: 100, delay: 0, easingFn: parseEasing('linear'), kind: 'linear' }, 0);
   trz.advance(0);
   assert.equal(trz.advance(0), false, 'identical re-advance reports no change');
+});
+
+test('M64: advance() rejects non-finite/string/null nowMs with RangeError before writing, for every kind', () => {
+  const badTimes = [NaN, Infinity, -Infinity, '50', null, undefined, {}, true];
+  const kinds = ['linear', 'number', 'float', 'discrete', 'enum', 'visibility', 'display', 'integer'];
+  for (const kind of kinds) {
+    for (const easing of ['linear', 'ease-in-out']) {
+      const view = new Float32Array([0]);
+      const tr = new TransitionTrack();
+      tr.configure(view, 0, 2, 12, { duration: 100, delay: 20, easingFn: parseEasing(easing), kind }, 0);
+      // Establish a mid-flight observable state, then snapshot it.
+      tr.advance(70);
+      const snap = {
+        view0: view[0],
+        currentVal: tr.currentVal,
+        reportedValue: tr.reportedValue,
+        finished: tr.finished,
+      };
+      for (const bad of badTimes) {
+        assert.throws(() => tr.advance(bad), RangeError, `kind=${kind} easing=${easing} advance(${String(bad)})`);
+        assert.equal(view[0], snap.view0, `view untouched kind=${kind} easing=${easing} bad=${String(bad)}`);
+        assert.equal(tr.currentVal, snap.currentVal, `currentVal untouched kind=${kind} bad=${String(bad)}`);
+        assert.equal(tr.reportedValue, snap.reportedValue, `reportedValue untouched kind=${kind} bad=${String(bad)}`);
+        assert.equal(tr.finished, snap.finished, `finished untouched kind=${kind} bad=${String(bad)}`);
+      }
+      // After all rejections the track still advances normally.
+      const expected = tr.valueAt(100);
+      const changed = tr.advance(100);
+      assert.equal(typeof changed, 'boolean');
+      assert.ok(Object.is(view[0], Math.fround(expected)) || Object.is(view[0], expected), `post-reject advance kind=${kind} easing=${easing}`);
+      assert.equal(tr.currentVal, expected);
+    }
+  }
+  // duration <= 0 path also rejects before touching the view (used to eagerly
+  // write toVal for +/-Infinity, and fromVal for null/undefined).
+  const vz = new Float32Array([9]);
+  const tz = new TransitionTrack();
+  tz.configure(vz, 0, 1, 5, { duration: 0, delay: 0, easingFn: parseEasing('linear'), kind: 'linear' }, 0);
+  assert.equal(vz[0], 5);
+  for (const bad of badTimes) {
+    assert.throws(() => tz.advance(bad), RangeError, `duration=0 advance(${String(bad)})`);
+    assert.equal(vz[0], 5, `duration=0 view untouched advance(${String(bad)})`);
+  }
+  // The guard fires before any view access: an unconfigured track (null view)
+  // rejects non-finite times with RangeError like the pre-round2 valueAt path.
+  const fresh = new TransitionTrack();
+  assert.throws(() => fresh.advance(NaN), RangeError);
+  assert.throws(() => fresh.advance(Infinity), RangeError);
 });
 
 test('M64: DirtySpanCollector hash-join ranks preserve first-seen merged order for multi-view spans (and single-view fast path)', () => {

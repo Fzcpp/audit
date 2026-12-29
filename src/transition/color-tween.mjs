@@ -49,11 +49,13 @@ export function mixRgba(a, b, t, out4, premul = false) {
   const aA = a[3];
   const bA = b[3];
   const outA = aA + (bA - aA) * t;
-  // Interior opaque fast path (premul with both alpha === 1 === outA): the
-  // premultiplied detour divides by exactly 1 and multiplies by exactly 1,
-  // so straight mixing is bit-identical (a*1 + (b*1 - a*1) * t === a + (b - a) * t
-  // for finite a, b).
-  if (premul && !(aA === 1 && bA === 1)) {
+  // Interior opaque fast path (premul with both alpha === 1 === outA and a
+  // finite t): the premultiplied detour divides by exactly 1 and multiplies
+  // by exactly 1, so straight mixing is bit-identical
+  // (a*1 + (b*1 - a*1) * t === a + (b - a) * t for finite a, b). Non-finite t
+  // keeps the premul detour so outA becomes NaN and RGB is forced to 0,
+  // bit-identical to the pre-round2 formula.
+  if (premul && (aA !== 1 || bA !== 1 || !Number.isFinite(t))) {
     const pR = a[0] * aA + (b[0] * bA - a[0] * aA) * t;
     const pG = a[1] * aA + (b[1] * bA - a[1] * aA) * t;
     const pB = a[2] * aA + (b[2] * bA - a[2] * aA) * t;
@@ -168,11 +170,28 @@ export const NAMED_COLORS = Object.freeze({
 
 const CSS_CURRENT_COLOR_MAX_DEPTH = 16;
 
-// Shared empty "currentColor seen" marker set. parseCssColorInternal adds
-// entries only inside resolveCurrentColor while resolving currentColor
-// chains and deletes string keys afterwards; a successful parse leaves the
-// set empty again. Cyclic/deep chains throw before the next call reuses it.
+// Shared "currentColor seen" marker set for interpolateCssColor endpoint
+// parses. resolveCurrentColor adds object-wrapper keys and string keys (string
+// keys are only deleted after a successful recursive parse) while walking a
+// currentColor chain, so a parse can leave entries both on success (wrappers)
+// and on a thrown parse (string key still present). The set is cleared in
+// `finally` after every endpoint parse and reentrant interpolations get a
+// fresh Set, so idle state is always empty and FROM/TO parses stay isolated
+// (matching the former per-parse `new Set()` while keeping the hot path
+// allocation-free).
 const EMPTY_SEEN = new Set();
+let _emptySeenInUse = false;
+
+function parseCssColorEndpoint(input, currentColor, label) {
+  if (_emptySeenInUse) return parseCssColorInternal(input, currentColor, new Set(), label);
+  _emptySeenInUse = true;
+  try {
+    return parseCssColorInternal(input, currentColor, EMPTY_SEEN, label);
+  } finally {
+    EMPTY_SEEN.clear();
+    _emptySeenInUse = false;
+  }
+}
 
 function clamp01(n) {
   if (!(n > 0)) return 0;
@@ -661,14 +680,11 @@ export function interpolateCssColor(from, to, t, options = undefined) {
   }
 
   const curCtx = opts.currentColor;
-  // Shared EMPTY_SEEN: parseCssColorInternal only mutates `seen` transiently
-  // inside resolveCurrentColor (add, then delete for strings; object-form
-  // wrappers may leave entries, but ONLY for cyclic currentColor chains,
-  // which throw anyway). A non-cyclic parse always drains back to empty,
-  // so reusing the frozen empty set is observationally identical and saves
-  // two Set allocations per call on this hot path.
-  const a = parseCssColorInternal(from, opts.fromCurrentColor !== undefined ? opts.fromCurrentColor : curCtx, EMPTY_SEEN, 'interpolateCssColor(from)');
-  const b = parseCssColorInternal(to, opts.toCurrentColor !== undefined ? opts.toCurrentColor : curCtx, EMPTY_SEEN, 'interpolateCssColor(to)');
+  // Each endpoint parse starts and ends with an empty EMPTY_SEEN (cleared in
+  // finally), so FROM and TO are isolated from each other exactly like the
+  // former per-parse `new Set()`, with zero Set allocations on this hot path.
+  const a = parseCssColorEndpoint(from, opts.fromCurrentColor !== undefined ? opts.fromCurrentColor : curCtx, 'interpolateCssColor(from)');
+  const b = parseCssColorEndpoint(to, opts.toCurrentColor !== undefined ? opts.toCurrentColor : curCtx, 'interpolateCssColor(to)');
 
   if (tc === 0) {
     target[0] = a[0]; target[1] = a[1]; target[2] = a[2]; target[3] = a[3];
@@ -1128,6 +1144,7 @@ export class TransitionTrack {
    * `configure` / interruption never mask a dirty report on the next `step`/`tick`.
    */
   advance(nowMs) {
+    if (!Number.isFinite(nowMs)) throw new RangeError(`nowMs must be finite, got ${nowMs}`);
     // Single-local fast path: compute `local` once, use eager endpoints
     // outside the active window, and the inlined linear evaluator inside.
     const local = nowMs - (this.startTime + this.delay);
