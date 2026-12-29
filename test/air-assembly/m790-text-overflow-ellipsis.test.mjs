@@ -12,9 +12,11 @@
 // air-runtime's render plan still measures/paints the full untruncated run
 // (7 glyphs for `ABCDEFGHIJ` at width 60 with the fixture font), so glyph
 // paint follows up in air-runtime/air-render (see
-// `audit/out/m790-ellipsis/report.md`). Explicit caller hooks/defaults
-// (`layoutOptions.getTextOverflow` / `layoutOptions.textOverflow`) must keep
-// winning over the resolver adapter.
+// `audit/out/m790-ellipsis/report.md`). M167 makes the resolver emit schema
+// rev 1 by default, and M142/M157 give the rev1 `textOverflow` word
+// precedence over legacy `layoutOptions.getTextOverflow` /
+// `layoutOptions.textOverflow` declarations; legacy hooks/defaults still
+// apply when the rev1 word is unset.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
@@ -305,19 +307,38 @@ test('M790 without an ellipsis declaration the text box keeps its full measured 
   }
 });
 
-test('M790 explicit layoutOptions.getTextOverflow / textOverflow win over the resolver declaration', async () => {
-  for (const layoutOptions of [{ getTextOverflow: () => 'clip' }, { textOverflow: 'clip' }]) {
+test('M790 rev1 resolver textOverflow wins over legacy layoutOptions.getTextOverflow / textOverflow', async () => {
+  const elementClipHook = (node) => (node && node.nodeType === 1 ? 'clip' : undefined);
+  for (const [label, layoutOptions] of [
+    ['getTextOverflow hook', { getTextOverflow: elementClipHook }],
+    ['textOverflow default', { textOverflow: 'clip' }],
+  ]) {
     const { handle } = buildAssembly({ cssTexts: [ELLIPSIS_CSS], layoutOptions });
     try {
       assert.equal((await handle.ready).ok, true);
       assert.equal(handle.renderFrame(10).rendered, true);
       const box = handle.runtime.getLayoutBox(textNodeOf(handle));
       assert.ok(box);
-      assert.ok(box.w > 60, `explicit clip keeps the full width (${JSON.stringify(layoutOptions)})`);
-      assert.equal(rawTextBox(handle).ellipsis, undefined);
+      assert.equal(box.w, 60, `rev1 ellipsis clips despite legacy ${label}`);
+      assert.equal(rawTextBox(handle).ellipsis, true, `raw layout keeps rev1 ellipsis despite legacy ${label}`);
     } finally {
       closeHandle(handle);
     }
+  }
+});
+
+test('M790 legacy layoutOptions.getTextOverflow still drives ellipsis when the rev1 word is unset', async () => {
+  const layoutOptions = { getTextOverflow: (node) => (node && node.nodeType === 1 ? 'ellipsis' : undefined) };
+  const { handle } = buildAssembly({ cssTexts: [NO_ELLIPSIS_CSS], layoutOptions });
+  try {
+    assert.equal((await handle.ready).ok, true);
+    assert.equal(handle.renderFrame(10).rendered, true);
+    const box = handle.runtime.getLayoutBox(textNodeOf(handle));
+    assert.ok(box);
+    assert.equal(box.w, 60, 'hook ellipsis clips when rev1 word 121 is unset');
+    assert.equal(rawTextBox(handle).ellipsis, true);
+  } finally {
+    closeHandle(handle);
   }
 });
 

@@ -190,7 +190,10 @@ test('rev1 record agrees with the legacy record: parity normalization and plan',
 test('rev1 zero-overlay record (migrated rev0 payload) is accepted when the transforms row needs no flags', () => {
   const { scene, res } = setup();
   const card = scene.card;
+  // M167 emits schema rev 1 by default, so recover the legacy rev0 payload
+  // by zeroing the rev1 overlay words before migrating it to rev1.
   const rev1 = new Uint32Array(card.styleRecordV2);
+  for (let word = STYLE_V2_REV1_WORD.DISPLAY_OVERRIDE; word < 128; word += 1) rev1[word] = 0;
   rev1[0] = STYLE_RECORD_V2_SCHEMA_REV_V1;
   for (let word = STYLE_V2_REV1_WORD.DISPLAY_OVERRIDE; word < 128; word += 1) assert.equal(rev1[word], 0);
   const style = normalizeStyle(res.styles.get(card), null, null, {
