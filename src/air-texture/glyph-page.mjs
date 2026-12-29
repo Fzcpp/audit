@@ -1,5 +1,13 @@
-// Pure buffer glyph atlas page allocator and blitter (row-band shelf packing).
-// Pure JS, host-agnostic: manages a CPU Uint8Array mirror with no platform calls.
+// Glyph page allocator facade: row-band shelf packing, compact/strided pixel
+// blitting, UV rects and dirty-rect tracking for one CPU page. Pure JS,
+// host-agnostic: manages a CPU Uint8Array mirror with no platform calls.
+//
+// The canonical page surface (shelf allocation, blit, UV rects, dirty-rect
+// tracking, format normalization) is owned by atlas-dirty.mjs
+// (createGlyphPageSurface) and shared with src/air-font/glyph-atlas.mjs,
+// whose atlas pages are backed by the same surface. This module adds the
+// strict single-page facade: validated sizes/options, failure classification
+// counters and the historical getStats()/alloc()/blit() contract.
 //
 // UV / gutter contract (M1036):
 // - alloc() returns the BITMAP origin (x, y): the caller blits glyph pixels at
@@ -17,9 +25,23 @@
 //   (v0 < v1, top-origin) — see uvRect() below. The rect covers the bitmap
 //   only, never the padded slot outer rect.
 
-import { coalesceDirtyRects } from './atlas-dirty.mjs';
+import {
+  GLYPH_PAGE_FORMAT_CHANNELS,
+  createGlyphPageSurface,
+  glyphPageBytesPerPixel,
+  normalizeGlyphPageFormat,
+} from './atlas-dirty.mjs';
 
-const CHANNELS_BY_FORMAT = Object.freeze({
+export {
+  GLYPH_PAGE_FORMAT_CHANNELS,
+  createGlyphPageSurface,
+  glyphPageBytesPerPixel,
+  normalizeGlyphPageFormat,
+};
+
+// The allocator accepts the historical r8/rgba/rgba8 names only ('alpha' is a
+// glyph-atlas alias, kept out of this constructor's validated contract).
+const ALLOCATOR_FORMATS = Object.freeze({
   r8: 1,
   rgba: 4,
   rgba8: 4,
@@ -94,11 +116,11 @@ export function createGlyphPageAllocator(options = {}) {
   const rawFormat = formatOption === undefined || formatOption === null
     ? 'r8'
     : safeLowerString(formatOption);
-  if (!Object.prototype.hasOwnProperty.call(CHANNELS_BY_FORMAT, rawFormat)) {
+  if (!Object.prototype.hasOwnProperty.call(ALLOCATOR_FORMATS, rawFormat)) {
     throw new RangeError(`createGlyphPageAllocator: unsupported format "${describeValue(formatOption)}" (expected r8 or rgba)`);
   }
   const format = rawFormat === 'r8' ? 'r8' : 'rgba';
-  const channels = CHANNELS_BY_FORMAT[rawFormat];
+  const channels = ALLOCATOR_FORMATS[rawFormat];
 
   const paddingOption = readOption(options, 'padding');
   // M1036: the page border and inter-slot gutter are bleeding guards, not
@@ -114,13 +136,10 @@ export function createGlyphPageAllocator(options = {}) {
   const rawGap = gapOption === undefined ? padding : requireNonNegInt(gapOption, 'gap');
   const gap = Math.max(1, rawGap);
 
-  const pixels = new Uint8Array(width * height * channels);
+  const surface = createGlyphPageSurface({ width, height, format, padding, gap });
+  const pixels = surface.getPixels();
   const maxX = width - padding;
   const maxY = height - padding;
-
-  let penX = padding;
-  let penY = padding;
-  let rowHeight = 0;
   let allocatedCount = 0;
   let allocatedPixels = 0;
   let failedAllocs = 0;
@@ -135,8 +154,6 @@ export function createGlyphPageAllocator(options = {}) {
   let lastFailureSize = null;
   let blitCount = 0;
   let blitBytes = 0;
-  let dirtyRects = [];
-  let dirtyFull = false;
 
   function alloc(size = {}) {
     if (!size || typeof size !== 'object') {
@@ -145,17 +162,8 @@ export function createGlyphPageAllocator(options = {}) {
     const w = requirePositiveInt(size.width, 'width');
     const h = requirePositiveInt(size.height, 'height');
 
-    let nextX = penX;
-    let nextY = penY;
-    let nextRowHeight = Math.max(rowHeight, h);
-
-    if (nextX + w > maxX && nextX > padding) {
-      nextX = padding;
-      nextY = penY + rowHeight + gap;
-      nextRowHeight = h;
-    }
-
-    if (nextX + w > maxX || nextY + h > maxY) {
+    const spot = surface.alloc(w, h);
+    if (spot === null) {
       // M934: graceful bounded failure — return null (never throw in the
       // frame path for ordinary sizes), record the reason counter, and
       // leave the shelf cursor + pixel buffer exactly as they were so
@@ -180,13 +188,9 @@ export function createGlyphPageAllocator(options = {}) {
     // stay cumulative) so stats readers see the freshest outcome.
     lastFailureReason = null;
     lastFailureSize = null;
-
-    penX = nextX + w + gap;
-    penY = nextY;
-    rowHeight = nextRowHeight;
     allocatedCount += 1;
     allocatedPixels += w * h;
-    return { x: nextX, y: nextY };
+    return { x: spot.x, y: spot.y };
   }
 
   function blit(rect = {}) {
@@ -224,68 +228,12 @@ export function createGlyphPageAllocator(options = {}) {
       );
     }
 
-    // M1332: re-blitting existing ink with byte-identical compact rows
-    // writes no new glyph: leave the blit counters and the dirty set
-    // untouched (the uploader's shadow dedupe relies on dirty staying
-    // exact). A zero destination (fresh page / gutter) keeps the normal
-    // counted path even for zero source bytes, so first-touch blits are
-    // still accounted and dirtied exactly as before.
-    let identical = true;
-    let regionHasInk = false;
-    // M85 R3: word-at-a-time rows where both row starts are 4-aligned
-    // (rgba rows always are; r8 rows depend on x/stride), bytewise tail
-    // for the remainder and bytewise rows otherwise. The outcomes
-    // (identical / regionHasInk) are exactly the byte loop's: a word
-    // differs iff some byte in it differs, and a word is non-zero iff
-    // some byte in it is non-zero. The early break is preserved.
-    const wordsPerRow = Math.floor(rowBytes / 4);
-    for (let row = 0; row < h; row += 1) {
-      const srcStart = row * srcStrideBytes;
-      const dstStart = ((y + row) * width + x) * channels;
-      let compared = 0;
-      if (wordsPerRow > 0 && src instanceof Uint8Array
-        && (pixels.byteOffset + dstStart) % 4 === 0 && (src.byteOffset + srcStart) % 4 === 0) {
-        const dstWords = new Uint32Array(pixels.buffer, pixels.byteOffset + dstStart, wordsPerRow);
-        const srcWords = new Uint32Array(src.buffer, src.byteOffset + srcStart, wordsPerRow);
-        for (let wi = 0; wi < wordsPerRow; wi += 1) {
-          const dstWord = dstWords[wi];
-          if (dstWord !== 0) regionHasInk = true;
-          if (srcWords[wi] !== dstWord) identical = false;
-        }
-        compared = wordsPerRow * 4;
-      }
-      for (let i = compared; i < rowBytes; i += 1) {
-        const dstByte = pixels[dstStart + i];
-        if (dstByte !== 0) regionHasInk = true;
-        if (src[srcStart + i] !== dstByte) identical = false;
-      }
-      if (!identical && regionHasInk) break;
-    }
-    if (identical && regionHasInk) {
-      return { x, y, width: w, height: h };
-    }
-
-    for (let row = 0; row < h; row += 1) {
-      const srcStart = row * srcStrideBytes;
-      const dstStart = ((y + row) * width + x) * channels;
-      pixels.set(src.subarray(srcStart, srcStart + rowBytes), dstStart);
-    }
-    blitCount += 1;
-    blitBytes += w * h * channels;
-    if (!dirtyFull) {
-      dirtyRects.push({ x, y, w, h });
-      dirtyVersion += 1;
-      if (dirtyRects.length > 64) {
-        dirtyRects = coalesceDirtyRects(dirtyRects, { width, height });
-        dirtyVersion += 1;
-        // M85 R3: the coalesced replacement is already the canonical
-        // snapshot for these rects — prime the getDirtyRects() cache so an
-        // immediately following probe does not re-coalesce byte-identical
-        // input (same identity+version keying as the M53 cache).
-        cachedDirty = dirtyRects;
-        cachedDirtyFor = dirtyRects;
-        cachedDirtyVersion = dirtyVersion;
-      }
+    // M1332/M85 R3: the canonical surface decides identical-ink re-blits
+    // (skipped: no counters, no dirty) and copies with word-at-a-time rows.
+    const result = surface.blitRect(x, y, w, h, src, srcWidth);
+    if (!result.skipped) {
+      blitCount += 1;
+      blitBytes += result.bytes;
     }
     return { x, y, width: w, height: h };
   }
@@ -309,77 +257,23 @@ export function createGlyphPageAllocator(options = {}) {
         `glyph-page.uvRect: rect (${x}, ${y}, ${w}, ${h}) out of page bounds ${width}x${height}`,
       );
     }
-    return {
-      u0: x / width,
-      v0: y / height,
-      u1: (x + w) / width,
-      v1: (y + h) / height,
-      x,
-      y,
-      width: w,
-      height: h,
-      pageWidth: width,
-      pageHeight: height,
-    };
+    return surface.uvRect(x, y, w, h);
   }
 
   function getPixels() {
     return pixels;
   }
 
-  // M53 R2: cached coalesced snapshot for the idle probe. The glyph
-  // uploader's computePendingFlushWork() calls getDirtyRects() on every
-  // frame/draw while rects are pending (it only consumes on flush), and
-  // coalesceDirtyRects is O(n^2) in the fold — re-coalescing identical
-  // pending rects each frame is pure churn. Cache the coalesced result
-  // keyed by the dirtyRects array identity + a mutation counter bumped
-  // on every append/replace/clear; callers still receive fresh clones
-  // (same isolation as before: mutating a returned rect/array cannot
-  // corrupt the cache). dirtyFull short-circuits before the cache.
-  let cachedDirty = null;
-  let cachedDirtyFor = null;
-  let dirtyVersion = 0;
-  let cachedDirtyVersion = -1;
-
   function getDirtyRects() {
-    if (dirtyFull) return [{ x: 0, y: 0, w: width, h: height, width, height }];
-    if (dirtyRects.length === 0) return [];
-    if (cachedDirty !== null && cachedDirtyFor === dirtyRects && cachedDirtyVersion === dirtyVersion) {
-      const out = new Array(cachedDirty.length);
-      for (let i = 0; i < cachedDirty.length; i += 1) {
-        const r = cachedDirty[i];
-        out[i] = { x: r.x, y: r.y, w: r.w, h: r.h, width: r.width, height: r.height };
-      }
-      return out;
-    }
-    const coalesced = coalesceDirtyRects(dirtyRects, { width, height });
-    cachedDirty = coalesced;
-    cachedDirtyFor = dirtyRects;
-    cachedDirtyVersion = dirtyVersion;
-    const out = new Array(coalesced.length);
-    for (let i = 0; i < coalesced.length; i += 1) {
-      const r = coalesced[i];
-      out[i] = { x: r.x, y: r.y, w: r.w, h: r.h, width: r.width, height: r.height };
-    }
-    return out;
+    return surface.getDirtyRects();
   }
 
   function consumeDirtyRects() {
-    const out = getDirtyRects();
-    dirtyRects = [];
-    dirtyFull = false;
-    dirtyVersion += 1;
-    cachedDirty = null;
-    cachedDirtyFor = null;
-    cachedDirtyVersion = -1;
-    return out;
+    return surface.consumeDirtyRects();
   }
 
   function clear() {
-    pixels.fill(0);
-    penX = padding;
-    penY = padding;
-    rowHeight = 0;
+    surface.reset();
     allocatedCount = 0;
     allocatedPixels = 0;
     failedAllocs = 0;
@@ -389,12 +283,6 @@ export function createGlyphPageAllocator(options = {}) {
     lastFailureSize = null;
     blitCount = 0;
     blitBytes = 0;
-    dirtyRects = [];
-    dirtyFull = true;
-    dirtyVersion += 1;
-    cachedDirty = null;
-    cachedDirtyFor = null;
-    cachedDirtyVersion = -1;
   }
 
   // Occupancy snapshot for callers deciding when to retire a page. Allocated
@@ -402,6 +290,7 @@ export function createGlyphPageAllocator(options = {}) {
   // true shelf usage; pen position and failedAllocs show the waste pressure.
   function getStats() {
     const totalPixels = width * height;
+    const shelf = surface.shelf;
     return {
       width,
       height,
@@ -425,9 +314,9 @@ export function createGlyphPageAllocator(options = {}) {
       lastFailureSize: lastFailureSize ? { width: lastFailureSize.width, height: lastFailureSize.height } : null,
       blits: blitCount,
       blitBytes,
-      penX,
-      penY,
-      rowHeight,
+      penX: shelf.cursorX,
+      penY: shelf.cursorY,
+      rowHeight: shelf.shelfHeight,
     };
   }
 

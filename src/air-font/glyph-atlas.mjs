@@ -44,7 +44,21 @@
  *   作为 alpha/coverage，而不是 .a（R8 采样得到 (r, 0, 0, 1)）；format='rgba8' 时采样 .a 或预乘 alpha。
  * - emitGlyphQuads 除契约字段 { x, y, w, h, u0, v0, u1, v1, color, clipRect } 外，附带非破坏性的 pageIndex、codePoint、key，
  *   方便批渲染按页分组与去重；clipRect 未传入时默认 null。
+ * - 页结构（canonical，与 air-texture/glyph-page.mjs 共用同一实现）：
+ *   每个 page 由 air-texture/atlas-dirty.mjs 的 createGlyphPageSurface 支撑，
+ *   shelf 分配（alloc）、像素拷贝（writeSubRect）、UV 公式（uvRect）与脏矩形
+ *   跟踪（getDirtyRects/consumeDirtyRects）均由该 canonical surface 持有；
+ *   page 额外以非枚举方法暴露 getPixels()/getDirtyRects()/consumeDirtyRects()，
+ *   atlas-texture-uploader 对 glyph-atlas 页与 glyph-page 分配器因此走同一
+ *   份页跟踪契约（shelf 对象在 page 生命周期内保持同一引用，clearDynamicPage
+ *   淘汰时换新对象以保留 uploader/atlas-tracker 的 shelf 身份变更检测）。
  */
+
+import {
+  createGlyphPageSurface,
+  glyphPageBytesPerPixel,
+  normalizeGlyphPageFormat,
+} from '../air-texture/atlas-dirty.mjs';
 
 export const ATLAS_FORMAT_BYTES_PER_PIXEL = Object.freeze({
   r8: 1,
@@ -69,9 +83,10 @@ export const ATLAS_DEFAULTS = Object.freeze({
   overflowPolicy: 'fail',
 });
 
-function makePixelBuffer(byteLength) {
-  return new Uint8Array(byteLength);
-}
+// Canonical page surface (air-texture/atlas-dirty.mjs createGlyphPageSurface)
+// attached non-enumerably to each atlas page: it owns the shelf cursor,
+// shelf allocator, pixel blit, UV rects and dirty-rect tracking.
+const PAGE_SURFACE = Symbol('airFontAtlasPageSurface');
 
 // Internal fast-lookup hook attached non-enumerably to atlases created here:
 // emitGlyphQuads can resolve a key straight to the internal record without
@@ -164,17 +179,11 @@ function normalizeIndexableCodePoint(value) {
 }
 
 function bytesPerPixel(format) {
-  const key = safeString(format || 'r8')?.toLowerCase();
-  if (!key) return 1;
-  return ATLAS_FORMAT_BYTES_PER_PIXEL[key] || 1;
+  return glyphPageBytesPerPixel(format === undefined || format === null ? 'r8' : format);
 }
 
 function normalizeFormat(format) {
-  const key = safeString(format || 'r8')?.toLowerCase();
-  if (!key) return null;
-  if (key === 'rgba') return 'rgba8';
-  if (key === 'alpha') return 'r8';
-  return key;
+  return normalizeGlyphPageFormat(format || 'r8');
 }
 
 function toNonNegInt(value, fallback) {
@@ -269,14 +278,6 @@ function normalizeTextStroke(textStroke, fallbackColor) {
   }
   if (color[3] <= 0) return null;
   return { width, color, visible: true };
-}
-
-function createBlankShelfState(pad) {
-  return {
-    cursorX: pad,
-    cursorY: pad,
-    shelfHeight: 0,
-  };
 }
 
 // 与 M519 browser-glyph-rasterizer 的 normalizeFontDescriptor 保持同口径：
@@ -486,29 +487,47 @@ export function createGlyphAtlas(options = {}) {
   // any table change (add/replace/clear/evict/alias) invalidates cached hits.
   let mutationVersion = 0;
 
-  function makePage({ width = maxWidth, height = maxHeight, format: pageFormat = format, data = null, preset = false, source = undefined } = {}) {
-    const w = toNonNegInt(width, maxWidth);
-    const h = toNonNegInt(height, maxHeight);
+  function makePage({
+    width: pageWidth = maxWidth,
+    height: pageHeight = maxHeight,
+    format: pageFormat = format,
+    data = null,
+    preset = false,
+    source = undefined,
+    shelfState = undefined,
+  } = {}) {
+    const w = toNonNegInt(pageWidth, maxWidth);
+    const h = toNonNegInt(pageHeight, maxHeight);
     const fmt = normalizeFormat(pageFormat);
-    const expectedBytes = w * h * bytesPerPixel(fmt);
-    let pageData = data || null;
-    if (pageData && !(pageData instanceof Uint8Array)) {
-      if (pageData instanceof ArrayBuffer) pageData = new Uint8Array(pageData);
-      else if (ArrayBuffer.isView(pageData)) pageData = new Uint8Array(pageData.buffer, pageData.byteOffset, pageData.byteLength);
-      else if (Array.isArray(pageData)) pageData = Uint8Array.from(pageData);
-    }
+    const surface = createGlyphPageSurface({
+      width: w,
+      height: h,
+      format: fmt,
+      padding,
+      gap: padding,
+      data,
+      shelf: shelfState && typeof shelfState === 'object' ? shelfState : undefined,
+    });
     const page = {
       pageIndex: pages.length,
       width: w,
       height: h,
       format: fmt,
-      data: pageData || makePixelBuffer(expectedBytes),
+      data: surface.getPixels(),
       preset: Boolean(preset),
       source,
       glyphCount: 0,
-      shelf: createBlankShelfState(padding),
+      shelf: surface.shelf,
       placements: [],
     };
+    // Non-enumerable canonical surface hooks: the uploader's page tracking
+    // (getPixels/consumeDirtyRects/getDirtyRects) treats glyph-atlas pages and
+    // glyph-page allocators identically without changing the enumerable page
+    // shape (atlas-tracker/page signatures iterate known fields).
+    defineHidden(page, PAGE_SURFACE, surface);
+    defineHidden(page, 'getPixels', () => surface.getPixels());
+    defineHidden(page, 'getDirtyRects', () => surface.getDirtyRects());
+    defineHidden(page, 'consumeDirtyRects', () => surface.consumeDirtyRects());
     pages.push(page);
     return page;
   }
@@ -519,16 +538,17 @@ export function createGlyphAtlas(options = {}) {
   }
 
   function formatLocation(page, x, y, width, height) {
+    const uv = page[PAGE_SURFACE].uvRect(x, y, width, height);
     return {
       pageIndex: page.pageIndex,
-      x,
-      y,
-      u0: x / page.width,
-      v0: y / page.height,
-      u1: (x + width) / page.width,
-      v1: (y + height) / page.height,
-      width,
-      height,
+      x: uv.x,
+      y: uv.y,
+      u0: uv.u0,
+      v0: uv.v0,
+      u1: uv.u1,
+      v1: uv.v1,
+      width: uv.width,
+      height: uv.height,
     };
   }
 
@@ -660,38 +680,13 @@ export function createGlyphAtlas(options = {}) {
     }
     if (!prev || prev.pageIndex !== page.pageIndex) page.glyphCount += 1;
 
-    // 若调用方给了 R8 alpha 字节数组，拷入页缓冲；其它宿主位图源保留在 source 由上传层处理。
+    // 若调用方给了 R8 alpha 字节数组，经 canonical page surface 拷入页缓冲并记录脏矩形；
+    // 其它宿主位图源保留在 source 由上传层处理。
     const rawData = safeGet(entry, 'data');
     if (!isPreset && rawData != null) {
-      try {
-        let src = rawData;
-        if (src instanceof ArrayBuffer) src = new Uint8Array(src);
-        else if (ArrayBuffer.isView(src) && !(src instanceof Uint8Array)) src = new Uint8Array(src.buffer, src.byteOffset, src.byteLength);
-        if (src instanceof Uint8Array || Array.isArray(src)) {
-          writeSubRect(page, x, y, width, height, src);
-        }
-      } catch (_e) {
-        // Hostile pixel sources degrade to metadata-only records.
-      }
+      page[PAGE_SURFACE].writeSubRect(x, y, width, height, rawData);
     }
     return publicGlyphInfo(record);
-  }
-
-  function writeSubRect(page, x, y, w, h, src) {
-    if (w <= 0 || h <= 0) return;
-    try {
-      const bpp = bytesPerPixel(page.format);
-      const expected = w * h * bpp;
-      const length = safeNumber(safeGet(src, 'length'));
-      if (length === null || length < expected) return; // 非裸像素源由上传层直接处理
-      for (let row = 0; row < h; row += 1) {
-        const dstStart = ((y + row) * page.width + x) * bpp;
-        const srcStart = row * w * bpp;
-        for (let k = 0; k < w * bpp; k += 1) page.data[dstStart + k] = src[srcStart + k];
-      }
-    } catch (_e) {
-      // Hostile byte sources degrade to metadata-only records.
-    }
   }
 
   function publicGlyphInfo(rec) {
@@ -721,26 +716,6 @@ export function createGlyphAtlas(options = {}) {
     return out;
   }
 
-  function tryPlaceOnPage(page, width, height) {
-    const pad = padding;
-    const s = page.shelf;
-    if (s.cursorX + width <= page.width - pad && s.cursorY + height <= page.height - pad) {
-      const x = s.cursorX;
-      const y = s.cursorY;
-      s.cursorX += width + pad;
-      s.shelfHeight = Math.max(s.shelfHeight, height);
-      return { x, y };
-    }
-    const nextY = s.cursorY + s.shelfHeight + pad;
-    if (pad + width <= page.width - pad && nextY + height <= page.height - pad) {
-      s.cursorX = pad + width + pad;
-      s.cursorY = nextY;
-      s.shelfHeight = height;
-      return { x: pad, y: nextY };
-    }
-    return null;
-  }
-
   // 页容量上限：字形 + 两侧 padding 是否能放进一张空白页（与当前是否满页 / 是否淘汰无关）。
   function fitsBlankPage(width, height) {
     return padding + width <= maxWidth - padding && padding + height <= maxHeight - padding;
@@ -751,7 +726,7 @@ export function createGlyphAtlas(options = {}) {
     for (let i = pages.length - 1; i >= 0; i -= 1) {
       const p = pages[i];
       if (p.preset) continue;
-      const spot = tryPlaceOnPage(p, width, height);
+      const spot = p[PAGE_SURFACE].alloc(width, height);
       if (spot) return { page: p, spot };
     }
 
@@ -760,7 +735,7 @@ export function createGlyphAtlas(options = {}) {
 
     if (pages.length < maxPages) {
       const page = makePage({});
-      const spot = tryPlaceOnPage(page, width, height);
+      const spot = page[PAGE_SURFACE].alloc(width, height);
       if (spot) return { page, spot };
       pages.pop();
       return null;
@@ -772,7 +747,7 @@ export function createGlyphAtlas(options = {}) {
       const victim = pickEvictionVictim();
       if (victim) {
         clearDynamicPage(victim);
-        const spot = tryPlaceOnPage(victim, width, height);
+        const spot = victim[PAGE_SURFACE].alloc(width, height);
         if (spot) return { page: victim, spot };
       }
     }
@@ -817,9 +792,11 @@ export function createGlyphAtlas(options = {}) {
       if (staleKeys.has(target)) aliases.delete(alias);
     }
     page.glyphCount = 0;
-    page.shelf = createBlankShelfState(padding);
+    // Canonical surface reset: zeroes the page pixels, replaces the shelf with
+    // a fresh blank object (shelf identity change stays observable to the
+    // uploader/atlas-tracker) and marks the whole page dirty.
+    page.shelf = page[PAGE_SURFACE].reset();
     page.placements.length = 0;
-    if (page.data) page.data.fill(0);
   }
 
   function validateGlyphInput(g) {
@@ -968,6 +945,15 @@ export function createGlyphAtlas(options = {}) {
       throw new RangeError(`loadPresetPage width and height must be positive, got ${w}x${h}`);
     }
     const rawFormat = safeGet(input, 'format');
+    const rawShelfState = safeGet(input, 'shelfState');
+    let shelfState;
+    if (rawShelfState && typeof rawShelfState === 'object') {
+      shelfState = {
+        cursorX: toNonNegInt(safeGet(rawShelfState, 'cursorX'), padding),
+        cursorY: toNonNegInt(safeGet(rawShelfState, 'cursorY'), padding),
+        shelfHeight: toNonNegInt(safeGet(rawShelfState, 'shelfHeight'), 0),
+      };
+    }
     const page = makePage({
       width: w,
       height: h,
@@ -975,14 +961,8 @@ export function createGlyphAtlas(options = {}) {
       data: safeGet(input, 'data') || null,
       preset: true,
       source: safeGet(input, 'source') !== undefined ? safeGet(input, 'source') : (safeGet(input, 'image') !== undefined ? safeGet(input, 'image') : undefined),
+      shelfState,
     });
-    const rawShelfState = safeGet(input, 'shelfState');
-    if (rawShelfState && typeof rawShelfState === 'object') {
-      const cursorX = toNonNegInt(safeGet(rawShelfState, 'cursorX'), padding);
-      const cursorY = toNonNegInt(safeGet(rawShelfState, 'cursorY'), padding);
-      const shelfHeight = toNonNegInt(safeGet(rawShelfState, 'shelfHeight'), 0);
-      page.shelf = { cursorX, cursorY, shelfHeight };
-    }
 
     const entries = [];
     const raw = safeGet(input, 'glyphs');
