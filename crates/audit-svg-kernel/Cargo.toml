@@ -1,0 +1,28 @@
+[package]
+name = "audit-svg-kernel"
+version = "0.1.0"
+edition = "2021"
+license = "PolyForm-Noncommercial-1.0.0"
+description = "Audit SVG kernel (core ABI v2 Phase 6, air_svg_* namespace): SVG1 snapshot codec and standalone SVG serializer, byte-parity port of src/air-svg/serialize.mjs serializeSvgNode"
+
+[workspace]
+
+[lib]
+name = "audit_svg_kernel"
+# cdylib: standalone dist/audit_svg_kernel.wasm (air_svg_* namespace);
+# rlib: linked into audit-core when the core adopts core ABI v2.
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = ["wasm-abi", "core-embed"]
+wasm-abi = []
+core-embed = ["wasm-abi"]
+
+[dependencies]
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
