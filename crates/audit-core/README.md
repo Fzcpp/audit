@@ -81,12 +81,16 @@ building.
 
 ## Provenance
 
-- `dist/audit_core.wasm`: 1498628 B, sha256
-  `087db090b399dc4b368be3c86f0be1c3a5ded6f58da604a28a1af5c3355cfd03`,
+- `dist/audit_core.wasm`: 1510458 B, sha256
+  `688341291553b3ba0c4e237476a4679d1273a7249cdf460030260bff1fa7d673`,
   0 imports, 1 memory, 112 exports (`memory`, `__data_end`, `__heap_base` +
   109 function exports), `air_core_abi_version` (-> 1),
-  `air_core_capabilities` (-> 0x7e). Rebuilt by M116 after the linked
-  `audit-style-kernel` switched to SST1 v2 with the four string intern pools;
+  `air_core_capabilities` (-> 0x7e). Rebuilt by M156 from the merged base
+  carrying the M141 `audit-style-kernel` StyleRecord v2 rev1 emit and the
+  M142 `audit-layout-kernel` rev1 consumption (both changed kernel rlibs
+  after the previous M116 build at 1498628 B /
+  `087db090b399dc4b368be3c86f0be1c3a5ded6f58da604a28a1af5c3355cfd03`);
+  exports 112 / imports 0 / capabilities 0x7e are unchanged, and
   `createStyleKernelBridge` resolves SST1 v2 through the unified core
   (`test/air-kernel-core/style-unified-core-sst1.test.mjs`).
 - Size/sha256 are provenance only (no asserted size budget).
