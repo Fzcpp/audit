@@ -12,9 +12,12 @@
 //   after M209 layout zero-copy inputs + M210 render-plan abi-v2
 //   shadows/backgroundLayers, by M224 against the renumbered
 //   audit-ust1 gridTracks mask, by M234 against the M213 font /
-//   M224 ust1 / M231 render-plan kernels, and by M239 against the
-//   M229 layout UST1 side-table consumer kernel — size/sha are provenance in
-//   README/ABI/manifest, not pinned here).
+//   M224 ust1 / M231 render-plan kernels, by M239 against the
+//   M229 layout UST1 side-table consumer kernel, and by M244 against the
+//   M236 style kernel (gridTracks + env() safe-area, 15 `air_style_*`
+//   unchanged) after the tower-approved audit-anim-kernel `grid.rs` path
+//   include fix — size/sha are provenance in README/ABI/manifest, not
+//   pinned here).
 //
 // The static pass proves the byte-level structure (magic/version, zero
 // imports, single memory32, exact 112-export pin, section order / index

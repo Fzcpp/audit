@@ -9,7 +9,8 @@
  * M239 rebuilt both profiles deterministically against the merged kernels
  * (M229 layout UST1 consumer, M224 ust1, M231 render-plan, M213 font); this
  * test pins the end-to-end layout side-table path through the committed core
- * wasm:
+ * wasm (M244 rebuilt both profiles again against the M236 style kernel;
+ * the UST1 layout path pinned here is unchanged):
  *   - a UST1 stream produced by `src/air-contracts/ust1-codec.mjs` is
  *     accepted by `air_layout_set_side_tables` (status 0) in both the v1 and
  *     v2 core profiles, relayout succeeds, and the grid boxes are

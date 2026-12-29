@@ -1,4 +1,4 @@
-// M211/M234/M239: pin test for the committed core ABI v2 artifact
+// M211/M234/M239/M244: pin test for the committed core ABI v2 artifact
 // crates/audit-core/dist-v2/audit_core.wasm (+ deterministic .wasm.br twin +
 // manifest), built with `build-wasm.mjs --abi 2 --deterministic` from the
 // `abi-v2` Cargo feature (M199 §7 dual-artifact compatibility window C1):
@@ -11,10 +11,13 @@
 // 154 -> 156, exports 157 -> 159). M239 rebuilt both profiles against the
 // merged kernels carrying the M229 layout UST1 side-table consumer (layout
 // still 40 functions, no export drift: v2 stays 159 exports / 156
-// functions / ABI 2 / 0xffe). The committed v1 dist/ artifact stays
-// the default profile (112 exports / 109 functions / ABI 1 / caps 0x7e;
-// M227, M224, M234 and M239 rebuilt both profiles together from the same
-// base, v1 export surface unchanged).
+// functions / ABI 2 / 0xffe). M244 rebuilt both profiles again against the
+// M236 style kernel (gridTracks emission + env() safe-area support, style
+// still 15 functions; audit-anim-kernel source build repaired in the same
+// change): no export drift (159 / 156 / ABI 2 / 0xffe). The committed v1
+// dist/ artifact stays the default profile (112 exports / 109 functions /
+// ABI 1 / caps 0x7e; M227, M224, M234, M239 and M244 rebuilt both profiles
+// together from the same base, v1 export surface unchanged).
 //
 // `tools/air-core-gate/core-gate.mjs` and `src/air-kernel-core/core-loader.mjs`
 // pin the same post-M231 159-export v2 surface (M238), so the real-artifact

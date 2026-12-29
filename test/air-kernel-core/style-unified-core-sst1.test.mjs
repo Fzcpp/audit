@@ -15,6 +15,11 @@
  * (style kernel dist + unified core emit the new mask), keeping the same
  * ABI surface; M239 rebuilt both profiles again against the M229 layout
  * UST1 side-table consumer kernel (style payload pins here unchanged);
+ * M244 rebuilt both profiles once more against the M236 style kernel
+ * (gridTracks emission + env() safe-area support, standalone style dist
+ * 674783 B sha256 3e7a69e1…; style payload pins here unchanged, see
+ * `test/air-kernel-core/style-grid-env-core-consumer.test.mjs` for the
+ * M236 core-level acceptance pins);
  * before the M195 rebuild the core still emitted legacy SST1 v2.
  */
 
@@ -138,7 +143,11 @@ test('M116/M195 committed audit_core.wasm exposes the linked style namespace and
     allowNodeErrors: true,
   });
   assert.equal(baseline.status, 0);
-  assert.equal(baseline.ok, false, 'corpus carries fail-closed env() nodes');
+  assert.equal(
+    baseline.ok,
+    true,
+    'M236 corpus resolves cleanly: env() is implemented and unresolvable env() lives in negative/grid-env fixtures',
+  );
   assert.ok(baseline.sideTables.resources.length > 0);
 
   const shapes = [
