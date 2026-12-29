@@ -325,8 +325,11 @@ function near(actual, expected, label, eps = EPS) {
 // unchanged subtree translated to its new offset while the fresh oracle
 // recomputes it there, identical CSS geometry may round to a neighbouring f32
 // value — bounded by the IEEE-754 spacing of the box's coordinate scale (see
-// rust-layout's delta parity note). Use that exact bound for the oracle
-// comparison instead of a flat 1e-6; real layout drift (e.g. 0.01px) still fails.
+// rust-layout's delta parity note). M126 later made relocated subtree cache
+// restoration miss whenever the target origin changes or the relative
+// round-trip is not bit-exact, so current fixtures observe zero drift; the exact
+// coordinate-ulp bound stays the fail-closed oracle comparison instead of a flat
+// 1e-6, and real layout drift (e.g. 0.01px) still fails.
 function f32Ulp(value) {
   const magnitude = Math.abs(Number(value));
   if (!Number.isFinite(magnitude)) return Infinity;
@@ -1385,22 +1388,37 @@ test('M123 relocated dirty subtree boxes stay within exact f32 coordinate ulps a
     let oracle = null;
     try {
       assert.equal(rig.frame(16).rendered, true, `${scenario.name}: mount rendered`);
+      const liveNode = scenario.pick(rig);
+      const livePath = buildPathMaps(rig).nodePath.get(liveNode);
+      const beforeBox = layoutBoxesByPath(rig).get(livePath);
+      assert.ok(liveNode && livePath && beforeBox, `${scenario.name}: relocated subtree box captured before mutation`);
       scenario.mutate(rig);
       assert.equal(rig.frame(48).rendered, true, `${scenario.name}: dirty frame rendered`);
       oracle = await createRig({ html: rig.doc.documentElement.outerHTML, cssTexts: scenario.cssTexts });
       assert.equal(oracle.frame(16).rendered, true, `${scenario.name}: oracle rendered`);
-      const livePath = buildPathMaps(rig).nodePath.get(scenario.pick(rig));
       const oraclePath = buildPathMaps(oracle).nodePath.get(scenario.pick(oracle));
-      assert.ok(livePath && oraclePath, `${scenario.name}: selector path resolved in both layouts`);
+      assert.ok(oraclePath, `${scenario.name}: selector path resolved in oracle layout`);
       const liveBox = layoutBoxesByPath(rig).get(livePath);
       const oracleBox = layoutBoxesByPath(oracle).get(oraclePath);
       assert.ok(liveBox && oracleBox, `${scenario.name}: relocated box captured in both layouts`);
+      assert.ok(
+        Math.abs(liveBox.y - beforeBox.y) > EPS || Math.abs(liveBox.x - beforeBox.x) > EPS,
+        `${scenario.name}: dirty mutation relocated the picked subtree (${beforeBox.x},${beforeBox.y} -> ${liveBox.x},${liveBox.y})`,
+      );
       const drift = Math.abs(liveBox.h - oracleBox.h);
-      assert.ok(drift > EPS, `${scenario.name}: fixture exposes f32 coordinate rounding (drift=${drift})`);
       const tolerance = boxGeometryTolerance(liveBox, oracleBox);
+      // M126 relocated-subtree cache misses on origin change, so the dirty box now
+      // matches the fresh oracle bit-exactly (drift=0) in these fixtures. Keep the
+      // M123 coordinate-ulp contract non-vacuous: the live box stays inside the
+      // exact f32 bound, a real 1-ulp neighbour is tolerated, and 0.01px is rejected.
       assert.ok(drift <= tolerance, `${scenario.name}: drift ${drift} stays within f32 coordinate bound ${tolerance}`);
       assert.ok(tolerance <= 1e-3, `${scenario.name}: f32 coordinate bound stays tight (${tolerance})`);
       assertBoxNear(liveBox, oracleBox, `${scenario.name}: relocated box`, tolerance);
+      const ulpNeighbour = { ...oracleBox, h: Math.fround(oracleBox.h + f32Ulp(oracleBox.h)) };
+      const ulpDrift = Math.abs(ulpNeighbour.h - oracleBox.h);
+      assert.ok(ulpDrift > 0, `${scenario.name}: 1-ulp neighbour actually differs`);
+      assert.ok(ulpDrift <= tolerance, `${scenario.name}: 1-ulp f32 drift ${ulpDrift} stays within coordinate bound ${tolerance}`);
+      assertBoxNear(ulpNeighbour, oracleBox, `${scenario.name}: 1-ulp neighbour`, tolerance);
       assert.throws(
         () => assertBoxNear(liveBox, { ...oracleBox, h: oracleBox.h + 0.01 }, `${scenario.name}: mutated oracle`, tolerance),
         new RegExp(`${scenario.name}: mutated oracle\\.h`),
