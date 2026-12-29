@@ -38,7 +38,7 @@ fn canonical_roundtrip_header_directory_and_all_tables() {
     assert_eq!(get_word(&bytes, 12), 72);
     assert_eq!(get_word(&bytes, 13), 0);
     assert_eq!(get_word(&bytes, 15), 0);
-    assert_eq!(get_word(&bytes, 14), compute_checksum(&bytes));
+    assert_eq!(get_word(&bytes, 14), compute_checksum(&bytes).unwrap());
 
     let decoded = decode_with_header(&bytes).unwrap();
     assert_eq!(decoded.header.magic, UST1_MAGIC);
@@ -135,10 +135,10 @@ fn fnv1a32_known_vectors_and_checksum_zeroing() {
     assert_eq!(fnv1a32(b"hello"), 0x4f9f_2cab);
     let bytes = encode_canonical(&sample_document()).unwrap();
     let declared = get_word(&bytes, 14);
-    assert_eq!(compute_checksum(&bytes), declared);
+    assert_eq!(compute_checksum(&bytes).unwrap(), declared);
     let mut zeroed = bytes.clone();
     set_word(&mut zeroed, 14, 0);
-    assert_eq!(compute_checksum(&zeroed), declared);
+    assert_eq!(compute_checksum(&zeroed).unwrap(), declared);
     let mut updated = bytes.clone();
     set_word(&mut updated, 14, 0);
     assert_eq!(update_checksum(&mut updated).unwrap(), declared);
@@ -146,6 +146,22 @@ fn fnv1a32_known_vectors_and_checksum_zeroing() {
     assert_eq!(
         update_checksum(&mut [0u8; 8]),
         Err(Ust1Error::TruncatedHeader)
+    );
+    // compute_checksum enforces the 16-word header so the zeroed checksum
+    // word is always part of the hashed range.
+    assert_eq!(compute_checksum(&[]), Err(Ust1Error::TruncatedHeader));
+    assert_eq!(
+        compute_checksum(&[0u8; 60]),
+        Err(Ust1Error::TruncatedHeader)
+    );
+    assert_eq!(compute_checksum(&[0u8; 64]).unwrap(), fnv1a32(&[0u8; 64]));
+    let mut header_zeroed = [0u8; 64];
+    header_zeroed[15] = 1;
+    let mut header_expect = header_zeroed;
+    header_expect[56..60].fill(0);
+    assert_eq!(
+        compute_checksum(&header_zeroed).unwrap(),
+        fnv1a32(&header_expect)
     );
 }
 
@@ -315,6 +331,43 @@ fn grid_tracks_extended_fields_and_font_chain_survive_decode() {
     assert_eq!(tx.font_family_id, STR_ARIAL);
     assert!(tx.has_text_stroke);
     assert_eq!(tx.flex_basis_kind, 1);
+
+    let clip = decoded
+        .tables
+        .clip_shapes
+        .iter()
+        .find(|r| r.kind == 2)
+        .unwrap();
+    assert_eq!(
+        clip.radius,
+        Axis {
+            kind: 1,
+            keyword: 0,
+            unit: 1,
+            value: 8.0,
+            px_term: 0.0,
+        }
+    );
+    assert_eq!(
+        clip.radius_x,
+        Axis {
+            kind: 2,
+            keyword: 2,
+            unit: 0,
+            value: 0.0,
+            px_term: 0.0,
+        }
+    );
+    assert_eq!(
+        clip.radius_y,
+        Axis {
+            kind: 1,
+            keyword: 0,
+            unit: 8,
+            value: -2.5,
+            px_term: 1.25,
+        }
+    );
 }
 
 #[test]

@@ -273,35 +273,17 @@ fn check_color(color: &Color, context: &'static str) -> Result<(), Ust1Error> {
     Ok(())
 }
 
-#[derive(Clone, Copy)]
-enum AxisKeywordSet {
-    Position,
-    Radius,
-}
-
-fn axis_keyword_valid(value: u32, set: AxisKeywordSet) -> bool {
-    if value == 0 {
-        return true;
-    }
-    match set {
-        AxisKeywordSet::Position => is_position_keyword(value),
-        AxisKeywordSet::Radius => is_clip_radius_keyword(value),
-    }
-}
-
-fn check_axis(
-    axis: &Axis,
-    set: AxisKeywordSet,
-    non_negative: bool,
-    context: &'static str,
-) -> Result<(), Ust1Error> {
+/// Validate an `Axis` used as a position (`positionX`/`positionY`,
+/// `objectPositionX`/`objectPositionY`): kind `0` unset, `1` keyword, `2`
+/// length, `3` edge keyword + length.
+fn check_position_axis(axis: &Axis, context: &'static str) -> Result<(), Ust1Error> {
     if axis.kind > 3 {
         return Err(Ust1Error::InvalidValue {
             context,
             value: axis.kind,
         });
     }
-    if !axis_keyword_valid(axis.keyword, set) {
+    if !is_position_keyword(axis.keyword) {
         return Err(Ust1Error::InvalidEnum {
             context,
             value: axis.keyword,
@@ -323,12 +305,12 @@ fn check_axis(
     }
     match axis.kind {
         0 => {
-            if axis.keyword != 0 || axis.unit != 0 || axis.value != 0.0 || axis.px_term != 0.0 {
+            if axis.keyword != 0 || axis.unit != 0 || axis.value != 0.0 {
                 return Err(Ust1Error::InvalidValue { context, value: 0 });
             }
         }
         1 => {
-            if axis.keyword == 0 || axis.unit != 0 || axis.value != 0.0 || axis.px_term != 0.0 {
+            if axis.keyword == 0 || axis.unit != 0 || axis.value != 0.0 {
                 return Err(Ust1Error::InvalidValue { context, value: 1 });
             }
         }
@@ -344,11 +326,64 @@ fn check_axis(
         }
         _ => unreachable!(),
     }
-    if non_negative && axis.kind != 1 && axis.unit != 8 && axis.value < 0.0 {
+    Ok(())
+}
+
+/// Validate a clip-shape `radius`/`radiusX`/`radiusY` `Axis` using the ASV2
+/// radius kind mapping: `0` unset, `1` length (`keyword == 0`, `unit 1..=9`,
+/// non-negative `value` unless `unit == 8` linear), `2` keyword (`keyword
+/// 1..=4`, `unit == 0`, `value == 0`). Mirrors `validateRadiusValue` in
+/// `src/air-contracts/style-side-tables-validate.mjs`.
+fn check_radius_axis(axis: &Axis, context: &'static str) -> Result<(), Ust1Error> {
+    if axis.kind > 2 {
+        return Err(Ust1Error::InvalidValue {
+            context,
+            value: axis.kind,
+        });
+    }
+    if !is_clip_radius_keyword(axis.keyword) {
+        return Err(Ust1Error::InvalidEnum {
+            context,
+            value: axis.keyword,
+        });
+    }
+    if axis.unit > 9 {
+        return Err(Ust1Error::InvalidEnum {
+            context,
+            value: axis.unit,
+        });
+    }
+    check_finite(axis.value, context)?;
+    check_finite(axis.px_term, context)?;
+    if axis.unit != 8 && axis.px_term != 0.0 {
+        return Err(Ust1Error::InvalidValue {
+            context,
+            value: axis.px_term.to_bits(),
+        });
+    }
+    if axis.unit != 8 && axis.value < 0.0 {
         return Err(Ust1Error::InvalidValue {
             context,
             value: axis.value.to_bits(),
         });
+    }
+    match axis.kind {
+        0 => {
+            if axis.keyword != 0 || axis.unit != 0 || axis.value != 0.0 {
+                return Err(Ust1Error::InvalidValue { context, value: 0 });
+            }
+        }
+        1 => {
+            if axis.keyword != 0 || axis.unit == 0 {
+                return Err(Ust1Error::InvalidValue { context, value: 1 });
+            }
+        }
+        2 => {
+            if axis.keyword == 0 || axis.unit != 0 || axis.value != 0.0 {
+                return Err(Ust1Error::InvalidValue { context, value: 2 });
+            }
+        }
+        _ => unreachable!(),
     }
     Ok(())
 }
@@ -523,36 +558,11 @@ fn validate_clip_shapes(row: &ClipShapeRow) -> Result<(), Ust1Error> {
             }
         }
     }
-    check_axis(
-        &row.radius,
-        AxisKeywordSet::Radius,
-        true,
-        "clipShapes.radius",
-    )?;
-    check_axis(
-        &row.radius_x,
-        AxisKeywordSet::Radius,
-        true,
-        "clipShapes.radiusX",
-    )?;
-    check_axis(
-        &row.radius_y,
-        AxisKeywordSet::Radius,
-        true,
-        "clipShapes.radiusY",
-    )?;
-    check_axis(
-        &row.position_x,
-        AxisKeywordSet::Position,
-        false,
-        "clipShapes.positionX",
-    )?;
-    check_axis(
-        &row.position_y,
-        AxisKeywordSet::Position,
-        false,
-        "clipShapes.positionY",
-    )?;
+    check_radius_axis(&row.radius, "clipShapes.radius")?;
+    check_radius_axis(&row.radius_x, "clipShapes.radiusX")?;
+    check_radius_axis(&row.radius_y, "clipShapes.radiusY")?;
+    check_position_axis(&row.position_x, "clipShapes.positionX")?;
+    check_position_axis(&row.position_y, "clipShapes.positionY")?;
     check_finite(row.ref_box_x, "clipShapes.refBoxX")?;
     check_finite(row.ref_box_y, "clipShapes.refBoxY")?;
     check_finite(row.ref_box_w, "clipShapes.refBoxW")?;
@@ -704,18 +714,8 @@ fn validate_background_layers(row: &BackgroundLayersRow, ctx: &RefCtx) -> Result
                 value: layer.size_kind,
             });
         }
-        check_axis(
-            &layer.position_x,
-            AxisKeywordSet::Position,
-            false,
-            "backgroundLayers.positionX",
-        )?;
-        check_axis(
-            &layer.position_y,
-            AxisKeywordSet::Position,
-            false,
-            "backgroundLayers.positionY",
-        )?;
+        check_position_axis(&layer.position_x, "backgroundLayers.positionX")?;
+        check_position_axis(&layer.position_y, "backgroundLayers.positionY")?;
         check_enum(layer.repeat_x, is_bg_repeat, "backgroundLayers.repeatX")?;
         check_enum(layer.repeat_y, is_bg_repeat, "backgroundLayers.repeatY")?;
         check_enum(layer.clip, is_bg_clip, "backgroundLayers.clip")?;
@@ -1379,18 +1379,8 @@ fn validate_images(row: &ImagesRow, ctx: &RefCtx) -> Result<(), Ust1Error> {
         });
     }
     check_enum(row.object_fit, is_object_fit, "images.objectFit")?;
-    check_axis(
-        &row.object_position_x,
-        AxisKeywordSet::Position,
-        false,
-        "images.objectPositionX",
-    )?;
-    check_axis(
-        &row.object_position_y,
-        AxisKeywordSet::Position,
-        false,
-        "images.objectPositionY",
-    )?;
+    check_position_axis(&row.object_position_x, "images.objectPositionX")?;
+    check_position_axis(&row.object_position_y, "images.objectPositionY")?;
     Ok(())
 }
 

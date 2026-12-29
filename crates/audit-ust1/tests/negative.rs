@@ -620,7 +620,8 @@ fn semantic_row_negative_matrix() {
         })
     ));
 
-    // clipShapes: polygon needs >=3 points; axis kind/unit consistency
+    // clipShapes: polygon needs >=3 points; radius uses the ASV2 radius
+    // kind mapping (0 unset | 1 length | 2 keyword)
     let mut doc = sample_document();
     doc.tables.clip_shapes[0].points.truncate(2);
     assert!(matches!(
@@ -1222,4 +1223,596 @@ fn grid_tracks_extension_negative_matrix() {
     assert!(validate_document(&doc8).is_ok());
     let bytes8 = encode_canonical(&doc8).unwrap();
     assert!(decode(&bytes8).is_ok());
+}
+
+fn clip_shape_with(field: &str, axis: Axis) -> Ust1Document {
+    let mut doc = sample_document();
+    match field {
+        "radius" => doc.tables.clip_shapes[1].radius = axis,
+        "radiusX" => doc.tables.clip_shapes[1].radius_x = axis,
+        "radiusY" => doc.tables.clip_shapes[1].radius_y = axis,
+        "positionX" => doc.tables.clip_shapes[1].position_x = axis,
+        "positionY" => doc.tables.clip_shapes[1].position_y = axis,
+        other => panic!("unknown field {other}"),
+    }
+    doc
+}
+
+fn clip_axis(doc: &Ust1Document, field: &str) -> Axis {
+    let row = &doc.tables.clip_shapes[1];
+    match field {
+        "radius" => row.radius,
+        "radiusX" => row.radius_x,
+        "radiusY" => row.radius_y,
+        "positionX" => row.position_x,
+        "positionY" => row.position_y,
+        other => panic!("unknown field {other}"),
+    }
+}
+
+#[test]
+fn clip_shape_radius_uses_asv2_kind_mapping() {
+    // ASV2 radius kind mapping: 0 unset | 1 length | 2 keyword; kind > 2 is
+    // rejected. This is distinct from the position-axis kind mapping.
+    let radius_fields = [
+        ("radius", "clipShapes.radius"),
+        ("radiusX", "clipShapes.radiusX"),
+        ("radiusY", "clipShapes.radiusY"),
+    ];
+
+    let invalid_value_cases: Vec<(Axis, u32)> = vec![
+        (
+            Axis {
+                kind: 3,
+                keyword: 1,
+                unit: 1,
+                value: 1.0,
+                px_term: 0.0,
+            },
+            3,
+        ),
+        (
+            Axis {
+                kind: 1,
+                keyword: 2,
+                unit: 1,
+                value: 0.0,
+                px_term: 0.0,
+            },
+            1,
+        ),
+        (
+            Axis {
+                kind: 1,
+                keyword: 0,
+                unit: 0,
+                value: 0.0,
+                px_term: 0.0,
+            },
+            1,
+        ),
+        (
+            Axis {
+                kind: 2,
+                keyword: 0,
+                unit: 0,
+                value: 0.0,
+                px_term: 0.0,
+            },
+            2,
+        ),
+        (
+            Axis {
+                kind: 2,
+                keyword: 1,
+                unit: 1,
+                value: 0.0,
+                px_term: 0.0,
+            },
+            2,
+        ),
+        (
+            Axis {
+                kind: 2,
+                keyword: 1,
+                unit: 0,
+                value: 4.0,
+                px_term: 0.0,
+            },
+            2,
+        ),
+        (
+            Axis {
+                kind: 0,
+                keyword: 1,
+                unit: 0,
+                value: 0.0,
+                px_term: 0.0,
+            },
+            0,
+        ),
+        (
+            Axis {
+                kind: 0,
+                keyword: 0,
+                unit: 1,
+                value: 0.0,
+                px_term: 0.0,
+            },
+            0,
+        ),
+        (
+            Axis {
+                kind: 0,
+                keyword: 0,
+                unit: 0,
+                value: 1.0,
+                px_term: 0.0,
+            },
+            0,
+        ),
+    ];
+    for (field, context) in radius_fields {
+        for (axis, value) in &invalid_value_cases {
+            assert_eq!(
+                validate_document(&clip_shape_with(field, *axis)),
+                Err(Ust1Error::InvalidValue {
+                    context,
+                    value: *value
+                }),
+                "{field}: {axis:?}"
+            );
+        }
+        // Negative lengths are only allowed for linear (unit 8) radii.
+        assert_eq!(
+            validate_document(&clip_shape_with(
+                field,
+                Axis {
+                    kind: 1,
+                    keyword: 0,
+                    unit: 2,
+                    value: -1.0,
+                    px_term: 0.0,
+                }
+            )),
+            Err(Ust1Error::InvalidValue {
+                context,
+                value: (-1.0f32).to_bits()
+            })
+        );
+        assert_eq!(
+            validate_document(&clip_shape_with(
+                field,
+                Axis {
+                    kind: 1,
+                    keyword: 0,
+                    unit: 2,
+                    value: 1.0,
+                    px_term: 0.5,
+                }
+            )),
+            Err(Ust1Error::InvalidValue {
+                context,
+                value: 0.5f32.to_bits()
+            })
+        );
+        assert_eq!(
+            validate_document(&clip_shape_with(
+                field,
+                Axis {
+                    kind: 2,
+                    keyword: 5,
+                    unit: 0,
+                    value: 0.0,
+                    px_term: 0.0,
+                }
+            )),
+            Err(Ust1Error::InvalidEnum { context, value: 5 })
+        );
+        assert_eq!(
+            validate_document(&clip_shape_with(
+                field,
+                Axis {
+                    kind: 1,
+                    keyword: 0,
+                    unit: 10,
+                    value: 0.0,
+                    px_term: 0.0,
+                }
+            )),
+            Err(Ust1Error::InvalidEnum { context, value: 10 })
+        );
+        assert_eq!(
+            validate_document(&clip_shape_with(
+                field,
+                Axis {
+                    kind: 1,
+                    keyword: 0,
+                    unit: 1,
+                    value: f32::NAN,
+                    px_term: 0.0,
+                }
+            )),
+            Err(Ust1Error::NonFiniteF32 { context })
+        );
+        assert_eq!(
+            validate_document(&clip_shape_with(
+                field,
+                Axis {
+                    kind: 1,
+                    keyword: 0,
+                    unit: 8,
+                    value: 0.0,
+                    px_term: f32::INFINITY,
+                }
+            )),
+            Err(Ust1Error::NonFiniteF32 { context })
+        );
+    }
+
+    let valid_radii = [
+        Axis::unset(),
+        Axis {
+            kind: 1,
+            keyword: 0,
+            unit: 1,
+            value: 8.0,
+            px_term: 0.0,
+        },
+        Axis {
+            kind: 1,
+            keyword: 0,
+            unit: 2,
+            value: 40.0,
+            px_term: 0.0,
+        },
+        Axis {
+            kind: 1,
+            keyword: 0,
+            unit: 2,
+            value: 0.0,
+            px_term: 0.0,
+        },
+        Axis {
+            kind: 1,
+            keyword: 0,
+            unit: 8,
+            value: -25.0,
+            px_term: 10.0,
+        },
+        Axis {
+            kind: 2,
+            keyword: 1,
+            unit: 0,
+            value: 0.0,
+            px_term: 0.0,
+        },
+        Axis {
+            kind: 2,
+            keyword: 4,
+            unit: 0,
+            value: 0.0,
+            px_term: 0.0,
+        },
+    ];
+    for (field, _) in radius_fields {
+        for axis in &valid_radii {
+            let doc = clip_shape_with(field, *axis);
+            assert_eq!(validate_document(&doc), Ok(()), "{field}: {axis:?}");
+            let decoded = decode(&encode(&doc).unwrap()).unwrap();
+            assert_eq!(clip_axis(&decoded, field), *axis);
+            let canonical = canonicalize(&doc).unwrap();
+            assert_eq!(decode(&encode_canonical(&doc).unwrap()).unwrap(), canonical);
+        }
+    }
+}
+
+#[test]
+fn clip_shape_position_axis_kind_mapping() {
+    // Position-axis mapping stays 0 unset | 1 keyword | 2 length | 3 edge+offset.
+    for (field, context) in [
+        ("positionX", "clipShapes.positionX"),
+        ("positionY", "clipShapes.positionY"),
+    ] {
+        let valid = [
+            Axis::unset(),
+            Axis {
+                kind: 1,
+                keyword: 5,
+                unit: 0,
+                value: 0.0,
+                px_term: 0.0,
+            },
+            Axis {
+                kind: 2,
+                keyword: 0,
+                unit: 2,
+                value: 25.0,
+                px_term: 0.0,
+            },
+            Axis {
+                kind: 3,
+                keyword: 1,
+                unit: 1,
+                value: 4.0,
+                px_term: 0.0,
+            },
+        ];
+        for axis in valid {
+            let doc = clip_shape_with(field, axis);
+            assert_eq!(validate_document(&doc), Ok(()), "{field}: {axis:?}");
+            let decoded = decode(&encode(&doc).unwrap()).unwrap();
+            assert_eq!(clip_axis(&decoded, field), axis);
+        }
+        let invalid = [
+            Axis {
+                kind: 4,
+                keyword: 1,
+                unit: 1,
+                value: 0.0,
+                px_term: 0.0,
+            },
+            Axis {
+                kind: 1,
+                keyword: 0,
+                unit: 0,
+                value: 0.0,
+                px_term: 0.0,
+            },
+            Axis {
+                kind: 1,
+                keyword: 0,
+                unit: 1,
+                value: 0.0,
+                px_term: 0.0,
+            },
+            Axis {
+                kind: 2,
+                keyword: 1,
+                unit: 1,
+                value: 0.0,
+                px_term: 0.0,
+            },
+            Axis {
+                kind: 2,
+                keyword: 0,
+                unit: 0,
+                value: 0.0,
+                px_term: 0.0,
+            },
+            Axis {
+                kind: 3,
+                keyword: 1,
+                unit: 0,
+                value: 0.0,
+                px_term: 0.0,
+            },
+        ];
+        for axis in invalid {
+            assert!(
+                validate_document(&clip_shape_with(field, axis)).is_err(),
+                "{field}: {axis:?}"
+            );
+        }
+        assert_eq!(
+            validate_document(&clip_shape_with(
+                field,
+                Axis {
+                    kind: 1,
+                    keyword: 6,
+                    unit: 0,
+                    value: 0.0,
+                    px_term: 0.0,
+                }
+            )),
+            Err(Ust1Error::InvalidEnum { context, value: 6 })
+        );
+    }
+}
+
+#[test]
+fn asv2_golden_corpus_clip_shape_rows_validate() {
+    // Exact clipShapes rows decoded with decodeSideTablesV2 from the M144
+    // golden corpus fixtures (test/air-ust1/golden/*.json):
+    // clip-shape-variants.json row 2, rich-all-tables.json row 0,
+    // supplementary-typed-rows.json row 1.
+    let clip_variants_row2 = ClipShapeRow {
+        kind: 4,
+        fill_rule: 0,
+        points: Vec::new(),
+        inset_top: Length::unset(),
+        inset_right: Length::unset(),
+        inset_bottom: Length::unset(),
+        inset_left: Length::unset(),
+        round_horizontal: Vec::new(),
+        round_vertical: Vec::new(),
+        radius: Axis::unset(),
+        radius_x: Axis {
+            kind: 1,
+            keyword: 0,
+            unit: 2,
+            value: 40.0,
+            px_term: 0.0,
+        },
+        radius_y: Axis {
+            kind: 1,
+            keyword: 0,
+            unit: 2,
+            value: 30.0,
+            px_term: 0.0,
+        },
+        position_x: Axis {
+            kind: 1,
+            keyword: 5,
+            unit: 0,
+            value: 0.0,
+            px_term: 0.0,
+        },
+        position_y: Axis {
+            kind: 1,
+            keyword: 5,
+            unit: 0,
+            value: 0.0,
+            px_term: 0.0,
+        },
+        ref_box_x: 0.0,
+        ref_box_y: 0.0,
+        ref_box_w: 1.0,
+        ref_box_h: 1.0,
+    };
+    let rich_all_tables_row = ClipShapeRow {
+        kind: 3,
+        fill_rule: 0,
+        points: Vec::new(),
+        inset_top: Length::unset(),
+        inset_right: Length::unset(),
+        inset_bottom: Length::unset(),
+        inset_left: Length::unset(),
+        round_horizontal: Vec::new(),
+        round_vertical: Vec::new(),
+        radius: Axis {
+            kind: 1,
+            keyword: 0,
+            unit: 2,
+            value: 40.0,
+            px_term: 0.0,
+        },
+        radius_x: Axis::unset(),
+        radius_y: Axis::unset(),
+        position_x: Axis {
+            kind: 2,
+            keyword: 0,
+            unit: 2,
+            value: 25.0,
+            px_term: 0.0,
+        },
+        position_y: Axis {
+            kind: 2,
+            keyword: 0,
+            unit: 2,
+            value: 75.0,
+            px_term: 0.0,
+        },
+        ref_box_x: 0.0,
+        ref_box_y: 0.0,
+        ref_box_w: 1.0,
+        ref_box_h: 1.0,
+    };
+    let supplementary_row = ClipShapeRow {
+        kind: 6,
+        fill_rule: 1,
+        points: Vec::new(),
+        inset_top: Length::new(1, 10.0, 0.0),
+        inset_right: Length::new(1, 100.0, 0.0),
+        inset_bottom: Length::new(1, 20.0, 0.0),
+        inset_left: Length::new(1, 50.0, 0.0),
+        round_horizontal: Vec::new(),
+        round_vertical: Vec::new(),
+        radius: Axis::unset(),
+        radius_x: Axis::unset(),
+        radius_y: Axis::unset(),
+        position_x: Axis {
+            kind: 1,
+            keyword: 1,
+            unit: 0,
+            value: 0.0,
+            px_term: 0.0,
+        },
+        position_y: Axis {
+            kind: 1,
+            keyword: 3,
+            unit: 0,
+            value: 0.0,
+            px_term: 0.0,
+        },
+        ref_box_x: 0.0,
+        ref_box_y: 0.0,
+        ref_box_w: 200.0,
+        ref_box_h: 100.0,
+    };
+    for row in [clip_variants_row2, rich_all_tables_row, supplementary_row] {
+        let doc = Ust1Document {
+            style_count: 0,
+            strings: Vec::new(),
+            tables: SideTables {
+                clip_shapes: vec![row],
+                ..SideTables::default()
+            },
+        };
+        assert_eq!(validate_document(&doc), Ok(()));
+        assert_eq!(decode(&encode(&doc).unwrap()).unwrap(), doc);
+        let canonical = canonicalize(&doc).unwrap();
+        assert_eq!(decode(&encode_canonical(&doc).unwrap()).unwrap(), canonical);
+    }
+}
+
+#[test]
+fn short_table_directory_streams_fail_closed() {
+    // Minimal 16-word stream with a valid header and checksum (review repro).
+    let mut header_only = vec![0u8; UST1_HEADER_WORDS * 4];
+    set_word(&mut header_only, 0, UST1_MAGIC);
+    set_word(&mut header_only, 1, UST1_VERSION);
+    set_word(&mut header_only, 2, UST1_SCHEMA_REV);
+    set_word(&mut header_only, 3, UST1_STYLE_SCHEMA_REV);
+    set_word(&mut header_only, 5, UST1_HEADER_WORDS as u32);
+    set_word(&mut header_only, 7, UST1_TABLE_COUNT as u32);
+    set_word(&mut header_only, 11, 16);
+    set_word(&mut header_only, 12, UST1_TABLE_DIR_WORDS as u32);
+    fix_checksum(&mut header_only);
+    assert_eq!(
+        decode(&header_only),
+        Err(Ust1Error::Truncated {
+            context: "tableDirectory"
+        })
+    );
+    assert_eq!(
+        decode_clearable(&header_only),
+        Err(Ust1Error::Truncated {
+            context: "tableDirectory"
+        })
+    );
+    assert_eq!(
+        validate_bytes(&header_only),
+        Err(Ust1Error::Truncated {
+            context: "tableDirectory"
+        })
+    );
+
+    // Every valid-checksum word length from 16..=87 must return a typed
+    // truncation error instead of panicking while reading the directory.
+    let base = canonical_sample();
+    for words in UST1_HEADER_WORDS..UST1_ROWS_BASE_OFFSET_WORDS {
+        let mut cut = base[..words * 4].to_vec();
+        set_word(&mut cut, 5, words as u32);
+        fix_checksum(&mut cut);
+        assert_eq!(get_word(&cut, 14), compute_checksum(&cut).unwrap());
+        assert_eq!(
+            decode(&cut),
+            Err(Ust1Error::Truncated {
+                context: "tableDirectory"
+            }),
+            "{words}-word stream"
+        );
+        assert_eq!(
+            decode_clearable(&cut),
+            Err(Ust1Error::Truncated {
+                context: "tableDirectory"
+            }),
+            "{words}-word stream"
+        );
+    }
+
+    // At 88 words (header + zero directory) directory validation runs and
+    // still fails closed with a typed error, never a panic.
+    let mut dir_only = header_only.clone();
+    dir_only.resize(UST1_ROWS_BASE_OFFSET_WORDS * 4, 0);
+    set_word(&mut dir_only, 5, UST1_ROWS_BASE_OFFSET_WORDS as u32);
+    fix_checksum(&mut dir_only);
+    assert_eq!(
+        decode(&dir_only),
+        Err(Ust1Error::UnsupportedTableVersion {
+            kind: 0,
+            version: 0
+        })
+    );
 }

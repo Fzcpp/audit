@@ -85,7 +85,7 @@ pub fn decode_with_header(bytes: &[u8]) -> Result<DecodedUst1, Ust1Error> {
         });
     }
     let declared_checksum = words[14];
-    let computed_checksum = checksum::compute_checksum(bytes);
+    let computed_checksum = checksum::compute_checksum(bytes)?;
     if declared_checksum != computed_checksum {
         return Err(Ust1Error::ChecksumMismatch {
             declared: declared_checksum,
@@ -109,6 +109,12 @@ pub fn decode_with_header(bytes: &[u8]) -> Result<DecodedUst1, Ust1Error> {
     if table_dir_words as usize != UST1_TABLE_DIR_WORDS {
         return Err(Ust1Error::BadTableDirWords(table_dir_words));
     }
+    let table_dir_end = table_dir_offset as usize + table_dir_words as usize;
+    if word_len < UST1_ROWS_BASE_OFFSET_WORDS || word_len < table_dir_end {
+        return Err(Ust1Error::Truncated {
+            context: "tableDirectory",
+        });
+    }
 
     let canonical = flags & FLAG_CANONICAL_SORTED_ROWS != 0;
     let has_pool = flags & FLAG_HAS_STRING_POOL != 0;
@@ -123,7 +129,13 @@ pub fn decode_with_header(bytes: &[u8]) -> Result<DecodedUst1, Ust1Error> {
     let mut directory: Vec<TableDirEntry> = Vec::with_capacity(UST1_TABLE_COUNT);
     for index in 0..UST1_TABLE_COUNT {
         let base = UST1_HEADER_WORDS + index * UST1_TABLE_DIR_ENTRY_WORDS;
-        let kind_raw = words[base];
+        let entry =
+            words
+                .get(base..base + UST1_TABLE_DIR_ENTRY_WORDS)
+                .ok_or(Ust1Error::Truncated {
+                    context: "tableDirectory",
+                })?;
+        let kind_raw = entry[0];
         if kind_raw as usize != index {
             return Err(Ust1Error::BadTableKind {
                 index,
@@ -131,15 +143,15 @@ pub fn decode_with_header(bytes: &[u8]) -> Result<DecodedUst1, Ust1Error> {
             });
         }
         let kind = TableKind::from_u32(kind_raw).expect("kind index validated");
-        let table_version = words[base + 1];
+        let table_version = entry[1];
         if table_version != UST1_TABLE_VERSION {
             return Err(Ust1Error::UnsupportedTableVersion {
                 kind: kind_raw,
                 version: table_version,
             });
         }
-        let field_mask_lo = words[base + 2];
-        let field_mask_hi = words[base + 3];
+        let field_mask_lo = entry[2];
+        let field_mask_hi = entry[3];
         if field_mask_hi != 0 || field_mask_lo & !known_field_mask(kind) != 0 {
             return Err(Ust1Error::UnknownFieldMask {
                 kind: kind_raw,
@@ -154,14 +166,14 @@ pub fn decode_with_header(bytes: &[u8]) -> Result<DecodedUst1, Ust1Error> {
                 hi: field_mask_hi,
             });
         }
-        let row_count = words[base + 4];
+        let row_count = entry[4];
         if row_count as usize > UST1_MAX_ROWS_PER_TABLE {
             return Err(Ust1Error::RowCountLimit {
                 kind: kind_raw,
                 count: row_count,
             });
         }
-        let rows_offset_words = words[base + 5];
+        let rows_offset_words = entry[5];
         directory.push(TableDirEntry {
             kind,
             table_version,

@@ -1,14 +1,16 @@
 # audit-ust1 — UST1 unified side-table codec (M112 Stage 0)
 
 Dependency-free, wasm-compatible Rust implementation of the UST1 unified
-side-table binary stream specified by the M112 survey
-(`docs/14-P6-SIDETABLE-METRICS-DESIGN.md`, section 3.3): 12 canonical
-StyleRecord v2 side tables, one validated UTF-8 string pool, versioned
-table directory, FNV-1a checksum, strict fail-closed decode/validate and
-deterministic canonical sort/dedup.
+side-table binary stream (M134 Stage 0, derived from the M112 unified
+side-table design and the M135 JS/Rust wire-format alignment): this README
+is the normative description of the wire layout: 12 canonical StyleRecord
+v2 side tables, one validated UTF-8 string pool, versioned table directory,
+FNV-1a checksum, strict fail-closed decode/validate and deterministic
+canonical sort/dedup.
 
 Stage 0 only: no production wiring, no ABI exports; the crate is an `rlib`
-ready to be linked into `audit-core` and mirrored by the JS UST1 codec.
+ready to be linked into `audit-core` and mirrored by the M135 JS UST1 codec
+(`src/air-contracts/ust1-codec.mjs`).
 
 ## Binary layout (all words are little-endian u32, 4-byte aligned)
 
@@ -77,6 +79,9 @@ the strings are strictly ascending by UTF-8 byte order.
 
 FNV-1a-32 (offset basis `0x811c9dc5`, prime `0x01000193`) over the complete
 byte stream in order, treating header word 14 (bytes 56..60) as zero.
+`compute_checksum` rejects inputs shorter than the 16-word header with
+`TruncatedHeader`, so the zeroed checksum word is always present in the
+hashed range.
 
 ### Numbers
 
@@ -91,7 +96,17 @@ Shared shapes:
 
 - `Length` = `[unit u32, value f32, pxTerm f32]` (3 words)
 - `Color` = `[r f32, g f32, b f32, a f32]` (4 words)
-- `Axis` = `[kind u32, keyword u32, unit u32, value f32, pxTerm f32]` (5 words)
+- `Axis` = `[kind u32, keyword u32, unit u32, value f32, pxTerm f32]` (5 words).
+  Position axes (`positionX`/`positionY` on clipShapes and backgroundLayers,
+  `objectPositionX`/`objectPositionY` on images) use the ASV2 position-axis
+  mapping: `kind 0` unset (all zero), `1` keyword (`keyword 1..=5`, `unit 0`,
+  `value 0`), `2` length (`keyword 0`, `unit 1..=9`), `3` edge + offset
+  (`keyword 1..=5`, `unit 1..=9`). Clip-shape radii (`radius`/`radiusX`/
+  `radiusY`) use the ASV2 radius mapping: `kind 0` unset (all zero), `1`
+  length (`keyword 0`, `unit 1..=9`, `value >= 0` unless `unit == 8` linear),
+  `2` keyword (`keyword 1..=4`, `unit 0`, `value 0`); `kind > 2` is rejected.
+  For both forms `value`/`pxTerm` must be finite and `pxTerm` must be `0`
+  unless `unit == 8` (linear).
 - `StringId` = u32, `0` = none, otherwise 1..=`stringCount`
 - `TableRef` = u32 1-based row id in the referenced table, `0` = none
 
@@ -110,8 +125,8 @@ translatePercentCrossX, translatePercentCrossY, perspective`
 Table 3 `clipShapes`:
 `kind, fillRule, points[count, (x, y)*], insetTop, insetRight, insetBottom,
 insetLeft, roundHorizontal[count, Length*], roundVertical[count, Length*],
-radius(Axis), radiusX, radiusY, positionX, positionY, refBoxX, refBoxY,
-refBoxW, refBoxH`
+radius(Axis, radius mapping), radiusX, radiusY, positionX (position
+mapping), positionY, refBoxX, refBoxY, refBoxW, refBoxH`
 
 Table 4 `filters` / Table 5 `backdropFilters`:
 `steps[count, (kind, value, resourceId(StringId), shadowRef(shadows TableRef),
@@ -179,9 +194,12 @@ canonical masks, strictly ascending rows and strictly ascending strings.
 `decode` rejects empty streams with `EmptyStream` (distinct from a truncated
 non-empty header, `TruncatedHeader`); `decode_clearable` maps an empty byte
 slice to `Ok(None)` (clear semantics) while keeping non-empty malformed
-headers as errors. Every count is checked against limits and remaining words
-before allocation; non-finite f32, invalid bools, unknown enums, invalid
-UTF-8, non-monotonic/out-of-bounds string offsets, non-zero padding, duplicate
-strings/rows, unsorted canonical streams, bad checksum, bad header/directory
-fields, cross-table/StringId refs out of range and semantic row violations
-all fail closed with a typed `Ust1Error`.
+headers as errors. A stream shorter than the full 16-word header plus 72-word
+table directory (word 88) fails with `Truncated { context: "tableDirectory" }`
+even when its header and checksum are valid; every directory entry is read
+through a bounds-checked slice. Every count is checked against limits and
+remaining words before allocation; non-finite f32, invalid bools, unknown
+enums, invalid UTF-8, non-monotonic/out-of-bounds string offsets, non-zero
+padding, duplicate strings/rows, unsorted canonical streams, bad checksum,
+bad header/directory fields, cross-table/StringId refs out of range and
+semantic row violations all fail closed with a typed `Ust1Error`.
