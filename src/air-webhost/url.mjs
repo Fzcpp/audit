@@ -716,6 +716,14 @@ function toParamsString(value) {
 export class VURLSearchParams {
   constructor(init) {
     this._entries = [];
+    // Serialized-query memo (M81): toString() re-encodes every entry on
+    // each call, but the owning VURL calls it after every single params
+    // mutation to rebuild href. Stash the last serialization with the
+    // entries-array identity+version it was built from; mutations bump
+    // the version (and array-replacing setters swap identity), so a
+    // repeat toString() with no intervening mutation is O(1).
+    this._stringCache = null;
+    this._entriesVersion = 0;
     if (init === undefined || init === null) return;
     if (typeof init === 'string') {
       this._parseString(init);
@@ -769,6 +777,7 @@ export class VURLSearchParams {
   get size() { return this._entries.length; }
 
   _notifyChange() {
+    this._entriesVersion += 1;
     if (typeof this._onChange === 'function') this._onChange();
   }
 
@@ -847,15 +856,11 @@ export class VURLSearchParams {
 
   sort() {
     // WHATWG sort is stable by name only (values keep their relative order
-    // within equal names): decorate with the original index.
-    this._entries = this._entries
-      .map((entry, index) => ({ entry, index }))
-      .sort((a, b) => {
-        if (a.entry[0] < b.entry[0]) return -1;
-        if (a.entry[0] > b.entry[0]) return 1;
-        return a.index - b.index;
-      })
-      .map(({ entry }) => entry);
+    // within equal names). Native Array.prototype.sort has been stable
+    // since ES2019, so the in-place name-only sort below keeps equal
+    // names in their original relative order without a decorate/undecorate
+    // pass over every entry.
+    this._entries.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
     this._notifyChange();
   }
 
@@ -886,9 +891,15 @@ export class VURLSearchParams {
   }
 
   toString() {
-    return this._entries
+    const cache = this._stringCache;
+    if (cache && cache.entries === this._entries && cache.version === this._entriesVersion) {
+      return cache.text;
+    }
+    const text = this._entries
       .map(([key, value]) => percentEncodeQueryComponent(key) + '=' + percentEncodeQueryComponent(value))
       .join('&');
+    this._stringCache = { entries: this._entries, version: this._entriesVersion, text };
+    return text;
   }
 }
 

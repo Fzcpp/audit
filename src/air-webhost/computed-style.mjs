@@ -1175,15 +1175,114 @@ for (const kebab of COMPUTED_STYLE_PROPERTIES) {
   KEBAB_BY_CAMEL.set(toCamelStyleProp(kebab), kebab);
 }
 
+// Hot snapshot template (M81): buildSnapshotValues fills every known
+// property (known props via INITIAL_VALUES or the explicit '' fallback,
+// plus 'outline-color', which INITIAL_VALUES carries but the indexable
+// list omits) before the snapshot constructor runs, and the computed
+// custom map is a plain object whose entries are already strings. When
+// the values object carries exactly that full known key set (the common
+// case), the constructor can adopt it verbatim instead of rebuilding two
+// Maps entry-by-entry and re-deriving a camel map that the shared table
+// already answers. The gate is exact: same-key-count is not enough, every
+// template key must be present in values (extra keys fall back to the
+// slow per-entry build, which keeps unknown keys enumerable exactly as
+// before) and every own key of values must be in the template (checked
+// by the dense Object.keys pass, which also yields the insertion order).
+const SNAPSHOT_TEMPLATE_KEYS = Object.freeze([
+  ...COMPUTED_STYLE_PROPERTIES,
+  ...Object.keys(INITIAL_VALUES).filter((key) => !KNOWN_PROP_SET.has(key)),
+]);
+const SNAPSHOT_TEMPLATE_CAMELS = Object.freeze(
+  SNAPSHOT_TEMPLATE_KEYS.map((kebab) => toCamelStyleProp(kebab)),
+);
+const SNAPSHOT_TEMPLATE_SET = new Set(SNAPSHOT_TEMPLATE_KEYS);
+// Legacy camelCase alias: wordWrap reads overflow-wrap, mirroring the
+// normalizePropName rule getPropertyValue already applies. cssFloat /
+// float stay unknown names (the snapshot carries no float values key),
+// exactly as the slow path answered them before this fast path existed.
+const SNAPSHOT_ALIASES = Object.freeze({
+  wordWrap: 'overflow-wrap',
+});
+// Template key -> camel form, plus the (few) template keys the shared
+// camel table does not know. Precomputed once so adoption never
+// re-derives a camel form per snapshot.
+const SNAPSHOT_CAMEL_BY_KEBAB = new Map();
+const SNAPSHOT_TEMPLATE_UNKNOWN = [];
+for (let i = 0; i < SNAPSHOT_TEMPLATE_KEYS.length; i += 1) {
+  const kebab = SNAPSHOT_TEMPLATE_KEYS[i];
+  const camel = SNAPSHOT_TEMPLATE_CAMELS[i];
+  SNAPSHOT_CAMEL_BY_KEBAB.set(kebab, camel);
+  if (!KEBAB_BY_CAMEL.has(kebab)) SNAPSHOT_TEMPLATE_UNKNOWN.push(Object.freeze([camel, kebab]));
+}
+Object.freeze(SNAPSHOT_TEMPLATE_UNKNOWN);
+
 class ComputedStyleSnapshot {
   constructor(data) {
+    // Hot template fast path (M81): buildSnapshotValues always returns a
+    // plain values object holding exactly the full known key set and a
+    // plain custom object of already-string values, so the common case
+    // adopts both without a per-entry Map rebuild. The gate re-checks
+    // the value-object shape exactly: every own key of data.values must
+    // be a template key, and every template key must be present. Any
+    // deviation (extra/unknown keys, sparse values, non-string custom
+    // values, inherited or symbol keys on either object) falls through
+    // to the original per-entry build below, which keeps the exotic
+    // shapes (direct construction, hostile defines) behaving as before.
+    let fastValues = null;
+    let fastCustom = null;
+    let valueKeys = null;
+    if (data && data.values && data.custom
+      && typeof data.values === 'object' && typeof data.custom === 'object'
+      && Object.getPrototypeOf(data.values) === Object.prototype
+      && Object.getPrototypeOf(data.custom) === Object.prototype) {
+      valueKeys = Object.keys(data.values);
+      if (valueKeys.length === SNAPSHOT_TEMPLATE_KEYS.length
+        && Object.getOwnPropertySymbols(data.values).length === 0
+        && Object.getOwnPropertySymbols(data.custom).length === 0) {
+        let templateExact = true;
+        for (let i = 0; i < valueKeys.length; i += 1) {
+          if (!SNAPSHOT_TEMPLATE_SET.has(valueKeys[i])) { templateExact = false; break; }
+        }
+        if (templateExact) {
+          for (let i = 0; i < SNAPSHOT_TEMPLATE_KEYS.length; i += 1) {
+            if (!Object.prototype.hasOwnProperty.call(data.values, SNAPSHOT_TEMPLATE_KEYS[i])) {
+              templateExact = false;
+              break;
+            }
+          }
+        }
+        if (templateExact) {
+          const customKeys = Object.keys(data.custom);
+          let customExact = true;
+          for (let i = 0; i < customKeys.length; i += 1) {
+            if (typeof data.custom[customKeys[i]] !== 'string') { customExact = false; break; }
+          }
+          if (customExact) {
+            fastValues = data.values;
+            fastCustom = data.custom;
+          }
+        }
+      }
+    }
     const values = new Map();
-    for (const [key, value] of Object.entries(data.values)) {
-      values.set(key, value === null || value === undefined ? '' : String(value));
+    if (fastValues) {
+      for (let i = 0; i < SNAPSHOT_TEMPLATE_KEYS.length; i += 1) {
+        const key = SNAPSHOT_TEMPLATE_KEYS[i];
+        const value = fastValues[key];
+        values.set(key, value === null || value === undefined ? '' : typeof value === 'string' ? value : String(value));
+      }
+    } else {
+      for (const [key, value] of Object.entries(data.values)) {
+        values.set(key, value === null || value === undefined ? '' : String(value));
+      }
     }
     const custom = new Map();
-    for (const [key, value] of Object.entries(data.custom)) {
-      custom.set(key, value === null || value === undefined ? '' : String(value));
+    if (fastCustom) {
+      for (const [key, value] of Object.entries(fastCustom)) custom.set(key, value);
+    } else {
+      for (const [key, value] of Object.entries(data.custom)) {
+        custom.set(key, value === null || value === undefined ? '' : String(value));
+      }
     }
     // Camel names resolve through the shared KEBAB_BY_CAMEL table first;
     // only custom properties (and any non-known key) need a per-snapshot
@@ -1196,11 +1295,28 @@ class ComputedStyleSnapshot {
     // every key through toCamelStyleProp again.
     const camelMap = new Map();
     for (const key of custom.keys()) camelMap.set(key, key);
-    for (const key of values.keys()) {
-      if (!KEBAB_BY_CAMEL.has(key)) camelMap.set(toCamelStyleProp(key), key);
+    if (fastValues) {
+      // Template adoption: the only values keys outside the shared camel
+      // table are the precomputed unknowns (outline-color), so the map
+      // stays tiny without re-deriving any camel form.
+      for (let i = 0; i < SNAPSHOT_TEMPLATE_UNKNOWN.length; i += 1) {
+        const [camel, kebab] = SNAPSHOT_TEMPLATE_UNKNOWN[i];
+        camelMap.set(camel, kebab);
+      }
+    } else {
+      for (const key of values.keys()) {
+        if (!KEBAB_BY_CAMEL.has(key)) camelMap.set(toCamelStyleProp(key), key);
+      }
     }
     const ownKeysCache = [];
-    if (custom.size === 0) {
+    if (fastValues) {
+      // Same insertion order the per-entry build produced: values keys
+      // in data.values order (template camels), then custom keys.
+      for (let i = 0; i < valueKeys.length; i += 1) {
+        ownKeysCache.push(SNAPSHOT_CAMEL_BY_KEBAB.get(valueKeys[i]));
+      }
+      for (const key of custom.keys()) ownKeysCache.push(key);
+    } else if (custom.size === 0) {
       let sawUnknownValueKey = false;
       for (const key of values.keys()) {
         if (!KEBAB_BY_CAMEL.has(key)) { sawUnknownValueKey = true; break; }
@@ -1240,6 +1356,8 @@ class ComputedStyleSnapshot {
           return Reflect.get(obj, prop, obj);
         }
         if (prop.startsWith('--')) return obj._store.custom.get(prop);
+        const aliasKebab = SNAPSHOT_ALIASES[prop];
+        if (aliasKebab !== undefined) return obj._store.values.get(aliasKebab);
         const knownKebab = KEBAB_BY_CAMEL.get(prop);
         if (knownKebab !== undefined) return obj._store.values.get(knownKebab);
         const kebab = obj._store.camelMap.get(prop);
@@ -1263,6 +1381,8 @@ class ComputedStyleSnapshot {
         if (prop === 'cssText' || prop === 'length') return true;
         if (isNonNegativeIntegerText(prop)) return Number(prop) < KNOWN_PROP_SET.size;
         if (prop.startsWith('--')) return obj._store.custom.has(prop);
+        const aliasKebab = SNAPSHOT_ALIASES[prop];
+        if (aliasKebab !== undefined) return obj._store.values.has(aliasKebab);
         const knownKebab = KEBAB_BY_CAMEL.get(prop);
         if (knownKebab !== undefined) return obj._store.values.has(knownKebab);
         return obj._store.values.has(prop) || obj._store.camelMap.has(prop) || Reflect.has(obj, prop);
@@ -1280,6 +1400,10 @@ class ComputedStyleSnapshot {
               return { value: obj._store.custom.get(prop), writable: false, enumerable: true, configurable: true };
             }
             return undefined;
+          }
+          const aliasKebab = SNAPSHOT_ALIASES[prop];
+          if (aliasKebab !== undefined) {
+            return { value: obj._store.values.get(aliasKebab), writable: false, enumerable: true, configurable: true };
           }
           const knownKebab = KEBAB_BY_CAMEL.get(prop);
           if (knownKebab !== undefined) {
@@ -2410,8 +2534,14 @@ export function createComputedStyleService(options = {}) {
   // channel (delivering records to the runtime exactly once); a resolver with
   // an attached `__airFlushDirty` hook is used next, then the document's own
   // `flushDirtyBatch({ notify: true })`.
-  function flushPendingDirty() {
-    if (!doc || typeof doc.hasPendingDirty !== 'function' || !doc.hasPendingDirty()) return;
+  // Dirty-probe memo (M81): flushPendingDirty + the freshness gate each
+  // probed hasPendingDirty() per call (three method calls on the clean
+  // path). Probe it once per computeStyleFor and reuse the boolean for
+  // both the flush decision and the invalidate gate. Semantics
+  // unchanged: any pending record still flushes through the same hooks
+  // and still forces the unconditional invalidate below.
+  function flushPendingDirty(pending) {
+    if (!pending) return;
     const resolver = activeResolver();
     let flush = flushStylesIfDirtyFn;
     if (!flush && resolver && typeof resolver.__airFlushDirty === 'function') {
@@ -2441,7 +2571,8 @@ export function createComputedStyleService(options = {}) {
       throw new TypeError('getComputedStyle requires an Element');
     }
     const pseudoName = normalizePseudoArgument(pseudoElement);
-    flushPendingDirty();
+    const pendingDirty = !!doc && typeof doc.hasPendingDirty === 'function' && doc.hasPendingDirty();
+    flushPendingDirty(pendingDirty);
     const resolver = activeResolver();
     const viewport = getViewportFn() || { width: 0, height: 0 };
     const targetNode = element;
@@ -2466,7 +2597,7 @@ export function createComputedStyleService(options = {}) {
     // cache also re-checks nodeMatchesInputs on every hit, so a direct
     // node field poke that bypasses the dirty channel still misses the
     // cache and recomputes.
-    const docClean = !doc || typeof doc.hasPendingDirty !== 'function' || !doc.hasPendingDirty();
+    const docClean = !pendingDirty;
     try {
       if (resolver && typeof resolver.invalidate === 'function' && !docClean) {
         resolver.invalidate(targetNode);

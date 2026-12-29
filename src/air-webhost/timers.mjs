@@ -103,6 +103,12 @@ export function createPlatformTimerQueue(options = {}) {
   let pumpGeneration = 0;
   let pumpFloor = -Infinity;
   const platformFrameHandles = new Map();
+  // Pending count outside the platform frame-handle map (M81): every
+  // record except a platform-backed frame counts. Maintained alongside
+  // `records` so hasQueueRecords() and the pump earliest-scan stay O(1)
+  // instead of walking the whole queue on every add/cancel/frame.
+  let pumpPendingCount = 0;
+  let earliestDue = Infinity;
 
   function currentNow() {
     const raw = now();
@@ -111,11 +117,17 @@ export function createPlatformTimerQueue(options = {}) {
   }
 
   function hasQueueRecords() {
+    return pumpPendingCount > 0;
+  }
+
+  function recomputeEarliestDue() {
+    let earliest = Infinity;
     for (const rec of records.values()) {
       if (rec.kind === 'frame' && platformFrameHandles.has(rec.id)) continue;
-      return true;
+      if (rec.due < earliest) earliest = rec.due;
     }
-    return false;
+    earliestDue = earliest;
+    return earliest;
   }
 
   function requestTick() {
@@ -140,9 +152,12 @@ export function createPlatformTimerQueue(options = {}) {
       nestingLevel,
       due: currentNow() + d,
       seq: sequence,
+      counted: true,
     };
     sequence += 1;
     records.set(id, rec);
+    pumpPendingCount += 1;
+    if (rec.due < earliestDue) earliestDue = rec.due;
     requestTick();
     return id;
   }
@@ -178,13 +193,19 @@ export function createPlatformTimerQueue(options = {}) {
         // Re-arm before invoking: the interval stays in the active map while
         // its callback runs, so clearTimeout/clearInterval(ownId) inside the
         // callback can remove it and it never fires again.
+        const previousDue = rec.due;
         rec.due = time + rec.delay;
+        if (previousDue === earliestDue) recomputeEarliestDue();
+        else if (rec.due < earliestDue) earliestDue = rec.due;
         invokeRecord(rec, time, frameTimestamp);
       } else {
         // One-shot timers leave the active set before the callback runs, so
         // clearTimeout(ownId) inside the callback is a safe no-op and
         // re-scheduling from inside the callback works.
+        const removedDue = rec.due;
         records.delete(rec.id);
+        if (rec.counted) pumpPendingCount -= 1;
+        if (removedDue === earliestDue) recomputeEarliestDue();
         invokeRecord(rec, time, frameTimestamp);
       }
     }
@@ -237,15 +258,13 @@ export function createPlatformTimerQueue(options = {}) {
 
   function ensurePump() {
     if (disposed || !usePump || running) return;
-    if (records.size === 0) {
+    if (pumpPendingCount === 0) {
       cancelPump();
       return;
     }
-    let earliest = Infinity;
-    for (const rec of records.values()) {
-      if (rec.kind === 'frame' && platformFrameHandles.has(rec.id)) continue;
-      if (rec.due < earliest) earliest = rec.due;
-    }
+    // The maintained minimum replaces the per-add full-queue scan; it is
+    // recomputed only when the record holding it leaves or re-arms.
+    const earliest = earliestDue;
     if (earliest === Infinity) {
       cancelPump();
       return;
@@ -307,7 +326,13 @@ export function createPlatformTimerQueue(options = {}) {
   }
 
   function clearTimer(id) {
-    if (!records.delete(id)) return;
+    const rec = records.get(id);
+    if (!rec) return;
+    records.delete(id);
+    if (rec.counted) {
+      pumpPendingCount -= 1;
+      if (rec.due === earliestDue) recomputeEarliestDue();
+    }
     if (running) return;
     if (usePump) ensurePump();
   }
@@ -330,6 +355,7 @@ export function createPlatformTimerQueue(options = {}) {
         nestingLevel: callbackNestingLevel + 1,
         due: Infinity,
         seq: sequence,
+        counted: false,
       });
       sequence += 1;
       let handle;
@@ -387,6 +413,8 @@ export function createPlatformTimerQueue(options = {}) {
     if (disposed) return;
     disposed = true;
     records.clear();
+    pumpPendingCount = 0;
+    earliestDue = Infinity;
     if (platformCancel) {
       for (const handle of platformFrameHandles.values()) {
         try { platformCancel(handle); } catch { /* ignore */ }
