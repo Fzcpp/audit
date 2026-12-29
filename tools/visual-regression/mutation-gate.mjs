@@ -5,6 +5,10 @@
  * 对每款目标游戏在真实 Chrome 里先跑未变异基线（要求目标硬检查为绿，否则判
  * vacuousBaseline，绝不把基线本来就红的项算作抓到变异），再在全新 browser context
  * 注入对应真实缺陷变异（不改 checks.mjs、不放宽任何阈值），要求：
+ * AIR1 专属四项（air1-no-ready/air1-renderedtext-missing/air1-fabricated/air1-blank-canvas）
+ * 只在 kind='air1-webgl2' 页有意义：overlay 基线必然 vacuousBaseline 如实登记，
+ * 不拿 overlay 冒充 AIR1 抓获；AIR1 页跑旧 overlay spec 时 baseline 的 AIR1 门
+ * 以主门同口径判定（collectAuditCase 按 adapterKind 分流，见 CONTRACT.md §6）。
  *   - 变异后目标检查 checks[targetCheck] === false（degraded 特判 checks.degraded===true）；
  *   - 变异后门整体判定 evaluation.pass === false；
  *   - 变异确实已施加（window.__mutationApplied === true，flow 为脚本已注入）。
@@ -63,7 +67,20 @@ import {
   resolveChromeExecutable,
   loadPlaywrightAndPng,
   runGameFlow,
+  runAir1GameFlow,
 } from './main-screen-gate.mjs';
+import {
+  classifyAdapterKind,
+  evaluateAir1Boot,
+  deriveAir1TextEvidence,
+  evaluateAir1Texts,
+  evaluateAir1PixelDiff,
+  collectAir1SnapshotInPage,
+  resolveFlowExpectText,
+  resolveFlowStepText,
+} from './air1.mjs';
+
+export { resolveFlowExpectText, resolveFlowStepText };
 
 export const TOOL_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)));
 export const AUDIT_DIR = path.resolve(TOOL_DIR, '..', '..');
@@ -144,6 +161,39 @@ export const MUTATION_SPECS = Object.freeze([
     title: '全屏透明遮挡层拦截所有真实鼠标点击',
     targetCheck: 'flowPass',
     scope: 'flow',
+  }),
+  // ---- AIR1 专属负例（kind=air1-webgl2 路径；旧 overlay 负例全部保留在上）----
+  // 浏览器 harness 里这四项变异脚本在 AIR1 页仅靠改写 __auditAdapter/dataset/渲染
+  // 即可施加（不依赖 DOM，Harness 与主门同用 collectAir1SnapshotInPage 口径）；
+  // overlay 页跑到 AIR1 spec 时 baseline 必然先红（adapterKind!=='air1'）→ vacuous，
+  // 属预期如实登记（主门在 overlay 页不读 AIR1 门，变异门也不得拿 overlay 基线冒充）。
+  Object.freeze({
+    id: 'air1-no-ready',
+    title: 'AIR1：ready 恒 false/dataset 非 ready → air1BootPass 红',
+    targetCheck: 'air1BootPass',
+    scope: 'case',
+    adapterKind: 'air1',
+  }),
+  Object.freeze({
+    id: 'air1-renderedtext-missing',
+    title: 'AIR1：renderedText 缺失（非数组）→ air1TextPass 红（禁止 DOM 降级）',
+    targetCheck: 'air1TextPass',
+    scope: 'case',
+    adapterKind: 'air1',
+  }),
+  Object.freeze({
+    id: 'air1-fabricated',
+    title: 'AIR1：注入原版不存在的 webgl 文本 → air1TextPass 红（防编造）',
+    targetCheck: 'air1TextPass',
+    scope: 'case',
+    adapterKind: 'air1',
+  }),
+  Object.freeze({
+    id: 'air1-blank-canvas',
+    title: 'AIR1：#air-canvas 白屏/不绘制 → air1PixelPass 红（tol24 整页门）',
+    targetCheck: 'air1PixelPass',
+    scope: 'case',
+    adapterKind: 'air1',
   }),
 ]);
 
@@ -229,7 +279,16 @@ export function assessCaseMutation(spec, baseline, mutated) {
 
   let baselineTargetPass = false;
   let mutatedTargetPass = false;
-  if (targetCheck === 'degraded') {
+  if (spec && spec.adapterKind === 'air1') {
+    // AIR1 专属：基线必须先是 air1 且目标检查为绿，变异后目标检查为红才算抓到；
+    // overlay 基线（无 air1BootPass 等键）一律 vacuousBaseline，如实登记不冒充。
+    baselineTargetPass = baseOk
+      && baseline.metrics && baseline.metrics.adapterKind === 'air1'
+      && baseline.evaluation.checks && baseline.evaluation.checks[targetCheck] === true;
+    mutatedTargetPass = mutOk
+      && mutated.metrics && mutated.metrics.adapterKind === 'air1'
+      && mutated.evaluation.checks && mutated.evaluation.checks[targetCheck] === false;
+  } else if (targetCheck === 'degraded') {
     baselineTargetPass = baseOk
       && baseline.metrics.degradedSnapshot === false
       && baseline.evaluation.checks.recallPass === true;
@@ -380,6 +439,80 @@ function pageMutationMain(mutId) {
       + widthPct + '%;height:' + heightPct + '%;background:rgb(255,0,255);z-index:2147483600;pointer-events:none;';
     (document.body || document.documentElement).appendChild(el);
     return el;
+  }
+
+  // ---- AIR1 变异（零 DOM 依赖：只改 __auditAdapter/dataset/#air-canvas 绘制）----
+  if (mutId === 'air1-no-ready') {
+    var nrEnsure = function () {
+      var ad = window.__auditAdapter;
+      if (!ad || ad.kind !== 'air1-webgl2') return;
+      ad.ready = false;
+      if (document.documentElement && document.documentElement.dataset) {
+        document.documentElement.dataset.auditAdapterState = 'error';
+      }
+      window.__mutationApplied = true;
+    };
+    nrEnsure();
+    setInterval(nrEnsure, 50);
+    return;
+  }
+
+  if (mutId === 'air1-renderedtext-missing') {
+    var rmEnsure = function () {
+      var ad = window.__auditAdapter;
+      if (!ad || ad.kind !== 'air1-webgl2') return;
+      ad.renderedText = null; // 非数组：AIR1 路径无降级通道，必须 fail-closed
+      window.__mutationApplied = true;
+    };
+    rmEnsure();
+    setInterval(rmEnsure, 50);
+    return;
+  }
+
+  if (mutId === 'air1-fabricated') {
+    var afEnsure = function () {
+      var ad = window.__auditAdapter;
+      if (!ad || ad.kind !== 'air1-webgl2' || !Array.isArray(ad.renderedText)) return;
+      var tag = '夔鼍赑屃魑魅AIR1';
+      var found = false;
+      for (var i = 0; i < ad.renderedText.length; i += 1) {
+        if (ad.renderedText[i] && ad.renderedText[i].text === tag) found = true;
+      }
+      if (!found) {
+        ad.renderedText.push({
+          text: tag, rect: [30, 30, 200, 28], source: 'webgl', __mutTag: mutId,
+        });
+      }
+      window.__mutationApplied = true;
+    };
+    afEnsure();
+    setInterval(afEnsure, 100);
+    return;
+  }
+
+  if (mutId === 'air1-blank-canvas') {
+    var abEnsure = function () {
+      var cvs = document.getElementById('air-canvas');
+      if (!cvs) return;
+      try {
+        var ctx2d = cvs.getContext('2d');
+        if (ctx2d) {
+          ctx2d.fillStyle = '#ffffff';
+          ctx2d.fillRect(0, 0, cvs.width || 1280, cvs.height || 800);
+        }
+      } catch (e) { /* getContext 失败不吞：下方标记仍判 applied，像素门会如实红 */ }
+      // WebGL canvas 无法 2d 覆盖时改置底纯色背景层（整页截图必变白，tol24 必红）。
+      if (!document.getElementById('__mut_air1_blank')) {
+        var div = document.createElement('div');
+        div.id = '__mut_air1_blank';
+        div.style.cssText = 'position:fixed;left:0;top:0;width:100vw;height:100vh;background:#fff;z-index:2147483645;pointer-events:none;';
+        (document.body || document.documentElement).appendChild(div);
+      }
+      window.__mutationApplied = true;
+    };
+    abEnsure();
+    setInterval(abEnsure, 100);
+    return;
   }
 
   if (mutId === 'flow-click-blocked') {
@@ -866,6 +999,8 @@ async function collectOriginalForGame(browser, { baseUrl, siteRoot, gameId, PNG 
     await page.goto(originalUrl, { waitUntil: 'load', timeout: 30000 });
     await page.waitForFunction((ms) => performance.now() >= ms, TIMELINE_MS, { timeout: 15000 }).catch(() => {});
     const snapshot = await page.evaluate(collectVisibleTextsInPage);
+    const fullShotBuf = await page.screenshot({ type: 'png' });
+    const fullPng = PNG.sync.read(fullShotBuf);
     const uiShotBuf = await captureUiScreenshot(page);
     const png = PNG.sync.read(uiShotBuf);
     const sourceTexts = (snapshot.texts || [])
@@ -876,6 +1011,8 @@ async function collectOriginalForGame(browser, { baseUrl, siteRoot, gameId, PNG 
       sourceTexts,
       pageInnerText: snapshot.innerText || '',
       origUiImg: { width: png.width, height: png.height, data: png.data },
+      originalFullImg: { width: fullPng.width, height: fullPng.height, data: fullPng.data },
+      originalFullPngBuffer: fullShotBuf,
       originalUiPngBuffer: uiShotBuf,
     };
   } finally {
@@ -886,6 +1023,7 @@ async function collectOriginalForGame(browser, { baseUrl, siteRoot, gameId, PNG 
 async function collectAuditCase(browser, {
   auditUrl,
   origUiImg,
+  originalFullImg,
   sourceTexts,
   pageInnerText,
   thresholds,
@@ -935,12 +1073,20 @@ async function collectAuditCase(browser, {
     await page.waitForFunction((ms) => performance.now() >= ms, TIMELINE_MS, { timeout: 15000 }).catch(() => {});
     await page.waitForTimeout(SETTLE_EXTRA_MS);
 
+    const air1Snapshot = await page.evaluate(collectAir1SnapshotInPage).catch(() => null);
+    const classified = classifyAdapterKind(air1Snapshot || {});
+    const adapterKind = classified.adapterKind;
+    const isAir1 = adapterKind === 'air1';
+    const air1Boot = isAir1 ? evaluateAir1Boot(air1Snapshot, {}) : null;
     const snapshot = await page.evaluate(collectAuditSnapshotInPage);
     const merged = mergeAuditSnapshot(snapshot);
-    const uiShotBuf = await captureUiScreenshot(page);
+    // AIR1 页整页只有 #air-canvas：禁止 captureUiScreenshot 隐藏 canvas；整页截图即审计帧。
+    // overlay 页保持旧 UI 截图口径不变。
+    const fullShotBuf = await page.screenshot({ type: 'png' });
+    const uiShotBuf = isAir1 ? fullShotBuf : await captureUiScreenshot(page);
     const png = PNG.sync.read(uiShotBuf);
     const auditUiImg = { width: png.width, height: png.height, data: png.data };
-    const badgeRect = await page.evaluate(collectAuditBadgeRectInPage).catch(() => null);
+    const badgeRect = isAir1 ? null : await page.evaluate(collectAuditBadgeRectInPage).catch(() => null);
     const badgeClickInfo = await page.evaluate(collectAuditBadgeClickableInPage).catch(() => ({ badgeClickable: false, hitTag: null }));
     const pageFlag = await page.evaluate(() => ({
       mutationApplied: window.__mutationApplied === true,
@@ -969,22 +1115,43 @@ async function collectAuditCase(browser, {
 
     let paint = null;
     let paintError = null;
-    try {
-      paint = computeMaskedPaintDiff(origUiImg, auditUiImg, maskRects, {
-        pixelThreshold: thresholds.pixelAbsDiffThreshold,
-      });
-    } catch (err) {
-      paintError = String(err && err.message ? err.message : err);
+    let air1Pixel = null;
+    let air1Texts = null;
+    if (isAir1) {
+      try {
+        const refFull = originalFullImg || origUiImg;
+        air1Pixel = evaluateAir1PixelDiff(refFull, auditUiImg, thresholds);
+      } catch (err) {
+        paintError = String(err && err.message ? err.message : err);
+      }
+      const evidence = deriveAir1TextEvidence(air1Snapshot || snapshot || {});
+      air1Texts = evaluateAir1Texts(sourceTexts, evidence, pageInnerText || '', thresholds);
+    } else {
+      try {
+        paint = computeMaskedPaintDiff(origUiImg, auditUiImg, maskRects, {
+          pixelThreshold: thresholds.pixelAbsDiffThreshold,
+        });
+      } catch (err) {
+        paintError = String(err && err.message ? err.message : err);
+      }
     }
 
-    const recallResult = computeRecall(sourceTexts, merged.renderedTexts);
-    const fabricated = findFabricatedTexts(merged.webglTexts, sourceTexts, pageInnerText || '');
-    const overlaps = countTextOverlaps(merged.renderedTexts, { overlapRatioMin: thresholds.overlapRatioMin });
-    const flatRegions = findFlatTextRegions(sourceTexts, origUiImg, auditUiImg);
-    const dupRendered = countDuplicateRenderedTexts(merged.renderedTexts);
+    const recallResult = isAir1 && air1Texts
+      ? { recall: air1Texts.recall, total: air1Texts.recallTotal, matched: air1Texts.recallMatched, missingTexts: air1Texts.missingTexts }
+      : computeRecall(sourceTexts, merged.renderedTexts);
+    const fabricated = isAir1 && air1Texts ? air1Texts.fabricatedTexts
+      : findFabricatedTexts(merged.webglTexts, sourceTexts, pageInnerText || '');
+    const overlaps = isAir1 && air1Texts
+      ? { textOverlapCount: air1Texts.textOverlapCount, textOverlaps: air1Texts.textOverlaps }
+      : countTextOverlaps(merged.renderedTexts, { overlapRatioMin: thresholds.overlapRatioMin });
+    const flatRegions = isAir1 ? [] : findFlatTextRegions(sourceTexts, origUiImg, auditUiImg);
+    const dupRendered = isAir1 && air1Texts
+      ? { duplicateCount: air1Texts.duplicateRenderedCount, samples: air1Texts.duplicateRenderedSamples }
+      : countDuplicateRenderedTexts(merged.renderedTexts);
 
     const metrics = {
-      flatTextCount: flatRegions.length,
+      adapterKind,
+      flatTextCount: isAir1 ? null : flatRegions.length,
       flatTextSamples: flatRegions.slice(0, 5),
       duplicateRenderedCount: dupRendered.duplicateCount,
       duplicateRenderedSamples: dupRendered.samples,
@@ -997,18 +1164,40 @@ async function collectAuditCase(browser, {
       fabricatedTexts: fabricated,
       textOverlapCount: overlaps.textOverlapCount,
       textOverlaps: overlaps.textOverlaps,
-      totalPixels: paint ? paint.totalPixels : null,
-      maskedPixels: paint ? paint.maskedPixels : null,
-      comparablePixels: paint ? paint.comparablePixels : null,
-      paintDiffPixels: paint ? paint.paintDiffPixels : null,
-      paintRatio: paint ? paint.paintRatio : null,
-      blobMax: paint ? paint.blobMax : null,
-      comparableRatio: paint ? paint.comparableRatio : null,
-      comparableAreaRatio: paint ? paint.comparableRatio : null,
-      degradedSnapshot: merged.degraded,
+      totalPixels: isAir1 ? (air1Pixel ? air1Pixel.metrics.totalPixels : null) : (paint ? paint.totalPixels : null),
+      maskedPixels: isAir1 ? 0 : (paint ? paint.maskedPixels : null),
+      comparablePixels: isAir1 ? (air1Pixel ? air1Pixel.metrics.countedPixels : null) : (paint ? paint.comparablePixels : null),
+      paintDiffPixels: isAir1 ? (air1Pixel ? air1Pixel.metrics.diffPixels : null) : (paint ? paint.paintDiffPixels : null),
+      paintRatio: isAir1 ? null : (paint ? paint.paintRatio : null),
+      blobMax: isAir1 ? null : (paint ? paint.blobMax : null),
+      comparableRatio: isAir1 ? 1 : (paint ? paint.comparableRatio : null),
+      comparableAreaRatio: isAir1 ? 1 : (paint ? paint.comparableRatio : null),
+      degradedSnapshot: isAir1 && air1Texts ? air1Texts.degradedSnapshot : merged.degraded,
       bootError: bootError || paintError || null,
       pageErrorsAfterClick: 0,
     };
+    if (isAir1) {
+      metrics.emptyRenderedText = air1Texts ? air1Texts.emptyRenderedText : true;
+      metrics.bootPrecheckPass = Boolean(air1Boot && !air1Boot.bootError && !bootError);
+      if (!metrics.bootError && air1Boot && air1Boot.bootError) metrics.bootError = air1Boot.bootError;
+      metrics.auditPageErrors = pageErrors.slice();
+      metrics.auditPageErrorCount = pageErrors.length;
+      metrics.air1PixelDiff = air1Pixel ? {
+        pass: air1Pixel.pass,
+        reasons: air1Pixel.reasons,
+        diffRatio: air1Pixel.metrics.diffRatio,
+        diffPixels: air1Pixel.metrics.diffPixels,
+        totalPixels: air1Pixel.metrics.totalPixels,
+        inkMass: air1Pixel.metrics.inkMass,
+        maxDelta: air1Pixel.metrics.maxDelta,
+        meanAbsDiff: air1Pixel.metrics.meanAbsDiff,
+        tolerance: air1Pixel.metrics.tolerance,
+        thresholds: air1Pixel.thresholds,
+      } : null;
+      metrics.air1FlowPass = null; // case 变异不跑 flow；flow 变异走 flow scope 单独判定
+      metrics.datasetState = air1Snapshot ? air1Snapshot.datasetState : null;
+      metrics.adapterSchema = classified.schema;
+    }
     const evaluation = evaluateCaseGate(metrics, {
       thresholds,
       allowDegradedSnapshot: false,
@@ -1026,10 +1215,12 @@ async function collectAuditCase(browser, {
       mutationWaitError,
       removedCount: pageFlag.removedCount,
       mutAreaMethod: pageFlag.mutAreaMethod,
-      snapshotLevel: merged.level,
-      renderedTextCount: merged.renderedTexts.length,
+      snapshotLevel: isAir1 && air1Texts ? air1Texts.snapshotLevel : merged.level,
+      renderedTextCount: isAir1 && air1Texts ? air1Texts.recallTotal : merged.renderedTexts.length,
+      adapterKind,
       pageErrors: pageErrors.slice(0, 10),
       auditUiPngBuffer: uiShotBuf,
+      auditFullPngBuffer: fullShotBuf,
     };
   } catch (err) {
     out = {
@@ -1046,7 +1237,7 @@ async function collectAuditCase(browser, {
 
 function compactAuditRun(run) {
   if (!run) return null;
-  const { auditUiPngBuffer, ...rest } = run;
+  const { auditUiPngBuffer, auditFullPngBuffer, ...rest } = run;
   return rest;
 }
 
@@ -1117,6 +1308,7 @@ export async function runMutationGate(args, options = {}) {
       const baseline = await collectAuditCase(browser, {
         auditUrl: normalAuditUrl,
         origUiImg: original.origUiImg,
+        originalFullImg: original.originalFullImg,
         sourceTexts: original.sourceTexts,
         pageInnerText: original.pageInnerText,
         thresholds,
@@ -1134,6 +1326,7 @@ export async function runMutationGate(args, options = {}) {
         const mutated = await collectAuditCase(browser, {
           auditUrl: mutUrl,
           origUiImg: original.origUiImg,
+          originalFullImg: original.originalFullImg,
           sourceTexts: original.sourceTexts,
           pageInnerText: original.pageInnerText,
           thresholds,
@@ -1179,16 +1372,22 @@ export async function runMutationGate(args, options = {}) {
           reason: `FLOW_CASES 缺少游戏 ${gameId} 的流程定义（fail-closed）`,
         });
       } else {
-        const baseFlow = await runGameFlow(browser, {
-          auditUrl: normalAuditUrl,
-          waitAdapterReady: true,
-          bootTimeoutMs: 25000,
-        }, flowCase, gameId);
-        const mutFlow = await runGameFlow(browser, {
-          auditUrl: `${normalAuditUrl}?__mut=${encodeURIComponent(flowSpec.id)}`,
-          waitAdapterReady: true,
-          bootTimeoutMs: 25000,
-        }, flowCase, gameId);
+        // flow 分流与主门一致：AIR1 页用 runAir1GameFlow（文案点击），overlay 用 runGameFlow。
+        // baseline 的 adapterKind 已在 collectAuditCase 探得，直接复用不另开探针 context。
+        const flowIsAir1 = baseline && baseline.adapterKind === 'air1';
+        const runFlow = flowIsAir1 ? runAir1GameFlow : runGameFlow;
+        const baseFlowCfg = flowIsAir1
+          ? { auditUrl: normalAuditUrl, bootTimeoutMs: 25000 }
+          : { auditUrl: normalAuditUrl, waitAdapterReady: true, bootTimeoutMs: 25000 };
+        const mutFlowCfg = flowIsAir1
+          ? { auditUrl: `${normalAuditUrl}?__mut=${encodeURIComponent(flowSpec.id)}`, bootTimeoutMs: 25000 }
+          : {
+            auditUrl: `${normalAuditUrl}?__mut=${encodeURIComponent(flowSpec.id)}`,
+            waitAdapterReady: true,
+            bootTimeoutMs: 25000,
+          };
+        const baseFlow = await runFlow(browser, baseFlowCfg, flowCase, gameId);
+        const mutFlow = await runFlow(browser, mutFlowCfg, flowCase, gameId);
         const verdict = assessFlowMutation(flowSpec, baseFlow, mutFlow);
         results.push({
           ...verdict,

@@ -71,6 +71,54 @@ M492 接入第 2 节契约之前，门会自动回退，口径在报告 `limitat
 
 阈值集中在 `checks.mjs` 的 `DEFAULT_GATE_THRESHOLDS`（由 `main-screen-gate.mjs` 重导出；recall ≥ 0.98、paintRatio ≤ 0.08、blobMax ≤ 2500、comparableRatio ≥ 0.5、重叠 = 0、编造文本 = 0），只准收紧，`--strict` 不放宽，收紧方向由单测钉住。
 
+## 6. AIR1 终态适配页契约（kind = `air1-webgl2`，与旧 overlay 并行）
+
+AIR1 浏览器适配页是终态形态：页面只有引擎创建的 `#air-canvas`（**零 DOM UI**），原游戏在虚拟文档中运行、UI+3D 全部画进同一张 canvas。视觉门对它走独立口径（`tools/visual-regression/air1.mjs` + `checks.mjs` 的 AIR1 分支），**旧 overlay 页面（`kind` 缺省/`overlay`）沿用第 1–4 节全部旧口径，行为不变**。门按 `window.__auditAdapter.kind === 'air1-webgl2'` 分流；`kind` 缺失或为其他值一律按 overlay 处理（不猜测升级）。
+
+### 6.1 boot 信号
+
+```js
+window.__auditAdapter = {
+  schema: 'audit-air1-adapter/1',
+  kind: 'air1-webgl2',
+  ready: false,               // 首帧呈现后置 true
+  renderedText: [],           // 见 §6.2
+  error: null,                // 非空字符串 = 启动失败原因（硬 fail）
+};
+document.documentElement.dataset.auditAdapterState = 'ready'; // 失败为 'error'
+```
+
+门等待 `ready === true`（超时 `bootTimeoutMs=25000`，与旧口径同值），等待结束后同时核验 `dataset.auditAdapterState === 'ready'`、`schema === 'audit-air1-adapter/1'`、`__auditAdapter.error` 为空、`renderedText` 为数组。任一不符（包括 dataset 缺失、等待超时、error 非空）→ `bootError` 写进报告并 fail-closed，不再做文本/像素判定（与 §1 同精神，对白屏不算像素）。`snapshotLevel` 在 AIR1 路径为 `renderedText` / `air1-renderedText-missing` / `air1-renderedText-empty`。
+
+### 6.2 renderedText（AIR1 唯一文本证据，禁止 DOM 降级）
+
+- AIR1 页每次快照后覆盖写 `renderedText: [{ text, rect:[x,y,w,h], source:'webgl' }]`（视口 CSS 像素、DPR=1 口径同 §2）；AIR1 契约下每项 `source` 必为 `'webgl'`。
+- 门**只接受** `renderedText`：不读 DOM 文本、不读 `drawnTexts`/`textRuns` 回退（那是 overlay 的降级链，§3 在 AIR1 路径不适用）。`renderedText` 非数组或为空数组 → `degradedSnapshot=true` + `emptyRenderedText=true`，文本三硬门标 `unverified` 不计 pass，空文本恒 fail（零 DOM UI 无第二通道，不给 `--allow-degraded-snapshot` 放行口）。
+- 判定口径与 overlay 一致且不放宽：`recall ≥ 0.98`（文字相同且 rect 相交）、编造文本 = 0（AIR1 全部项以 `source:'webgl'` 纳入编造拦截，包括契约外自报 `source:'dom'` 的项——防借通道名躲拦截）、文字重叠 = 0、同一文字重复渲染 = 0。契约外 `source` 值计入 `unknownSourceCount` 留档。
+- `rect` 非法（非数组/非有限数）的项从 recall 候选剔除并计入 `invalidRectCount`；不静默补造坐标。
+
+### 6.3 像素口径（整页帧对拍，AIR1 路径禁止隐藏 canvas）
+
+旧 overlay 像素口径「截完整图后隐藏原游戏 `<canvas>` 再截 UI 图比对」**在 AIR1 路径完全不执行**：整页只有 `#air-canvas`（UI+3D 同画），隐藏它等于隐藏被测对象本身。AIR1 路径改为整页帧对拍：
+
+- 时序对齐与旧口径相同：同视口/DPR=1、同 `Math.random` 种子（`RANDOM_SEED=20261226`）、两边均等到 `performance.now() >= 3600` 再截图；原版截 `original.png`、AIR1 截 `audit.png`，**两边都不执行 `visibility:hidden` 隐藏 canvas**（原版整页截图本就带其 3D canvas，与 AIR1 同口径对拍）。
+- 指标用已合入的 `tools/air-visual-diff/diff.mjs` 的 `computeVisualDiff`（tol=24），报告写入 `metrics.adapterKind`、`metrics.air1PixelDiff.{diffRatio,diffPixels,totalPixels,inkMass,maxDelta,meanAbsDiff,tolerance,thresholds}`，并落盘 `air1-pixel-diff.json` 证据（整页两图仍留 `original.png`/`audit.png` 供人审与 compare-sheet）。
+- **AIR1 像素门阈值（初始值，见下方来源）**：`tol24 diffRatio ≤ 0.02` 且 `meanAbsDiff ≤ 4`。阈值在 `checks.mjs` 的 `DEFAULT_GATE_THRESHOLDS.air1Tolerance/air1DiffRatioMax/air1MeanAbsMax`，`resolveGateThresholds` 只准收紧（放宽请求被夹回并记 notes）；`air1Tolerance` 是度量口径常量，evaluator 只认 24（传其他值夹回 24 并在 `tolNote` 留痕，防借 tol 放水）。
+
+**阈值来源与局限（如实标注，非实测收敛值）**：tol=24 取 `tools/air-visual-diff/suite-gate.mjs` 的 `TOL24_THRESHOLD`（suite 的 tol24 口径：像素最大信道差 >24 才计数，容忍 WebGL/字体 AA 的低幅漂移）；`diffRatioMax=0.02` 与 suite `DEFAULT_SUITE` 各游戏 boot 屏幕界 `tol24Max=0.02` 同值，`meanAbsMax=4` 同 suite boot 界 `meanAbsMax=4`。这组值能抓住白屏（diffRatio≈1）、整屏错位与严重渲染回归，但**不是 9 款真游戏在 AIR1 页上的实测收敛分布**——首次真机跑完 9 款后应按实测分布收紧（只准向下调）。`maxChannelDiff`（`maxDelta`）只留档不设门（单像素 AA 尖峰不构成整帧回归），整帧口径由 diffRatio+meanAbs 双限把关。旧 overlay 的 `paintRatio ≤ 0.08` / `blobMax ≤ 2500` / `comparableRatio ≥ 0.5` 在 AIR1 路径**不参与判定**（无 UI 掩码截图、无浮标可遮），由 `air1PixelPass` 取代；非 AIR1 路径的旧阈值一字未动。
+
+### 6.4 flow 口径（文案映射真实点击，无法映射如实 fail）
+
+AIR1 页无 DOM UI，旧 flow 的 selector 点击（`page.waitForSelector` + `elementFromPoint`）必然落空。AIR1 flow（`runAir1GameFlow`）改为：
+
+1. 按 `flow-cases.mjs` 每步新增的 `text` 字段在 `__auditAdapter.renderedText` 中找目标文案（去空白精确匹配优先、包含次之，取其 `rect` 中心），缺 `text` 时按 selector 启发式映射（`resolveFlowStepText`：`#tutorial-start`→教程类文案键、`[data-act="play"]`→开始游戏 等），仍无映射 → 该步 `notApplicable`；
+2. 用真实鼠标 `page.mouse.click(center)` 点 canvas（不合成 DOM 事件、不直调游戏函数）；
+3. 点击前后 `renderedText` 文本签名必须变化（签名不变 = 点击未生效，判 fail）；若用例定义了 `expectText`（后续应出现的文案），须在 15s 内出现；点击后新增 `pageerror` 必须为 0。`optional` 步找不到文案时跳过（与旧 DOM optional 口径一致）。
+
+无法映射/未执行到目标一步即整条 flow 判红（`flowPass=false`，`metrics.air1FlowPass=null` 时以 `notApplicable` 记 fail-closed，绝不伪造通过）。**覆盖边界**：overlay flow 验证的是「真实 DOM 元素可达 + 状态断言（visible/notVisible/bodyClasses…）」；AIR1 flow 验证的是「文案 rect 可点击 + renderedText 状态迁移 + 后续文案出现」，**不验证虚拟文档内的 DOM 可见性细节**（那是 AIR1 引擎自身的虚拟 DOM 契约，浏览器适配页层面无真实 DOM 可测）。该边界同时写进 gate 报告的 `limitations`。
+
+`summary.pass` 在 AIR1 case 上额外要求 `checks.air1BootPass && air1TextPass && air1PixelPass && air1FlowPass` 全真（`air1FlowPass=null` 不算真）。mutation-gate 另有 4 个 AIR1 专属负例（无 ready、renderedText 缺失、webgl 编造、白屏不绘制）证明删断言即转红（见 `tools/visual-regression/mutation-gate.mjs` 的 `MUTATION_SPECS` 中 `adapterKind:'air1'` 项）。
+
 ## 5. 与 M492 的对齐清单（给实现者）
 
 - [ ] `window.__auditAdapter.ready` 在首帧呈现后置 true，boot 失败时保持 false 或抛错（门据此判 bootError，不猜）；

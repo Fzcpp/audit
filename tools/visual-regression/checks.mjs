@@ -26,6 +26,11 @@
 
 export const GATE_SCHEMA = 'audit-main-screen-visual-gate/1';
 
+// AIR1 浏览器适配页契约（终态：零 DOM UI，整页只有引擎 #air-canvas，原游戏在虚拟文档中运行）。
+// adapterKind 缺省/overlay = 旧 overlay 路径（保持原口径）；kind==='air1-webgl2' = AIR1 路径（见 CONTRACT.md §6）。
+export const AIR1_ADAPTER_KIND = 'air1-webgl2';
+export const AIR1_ADAPTER_SCHEMA = 'audit-air1-adapter/1';
+
 // 可比像素面积硬下限：任何掩码遮住超过一半视口都判 fail，杜绝全屏 canvas 掩码空门假绿。
 export const MIN_COMPARABLE_AREA_RATIO = 0.5;
 
@@ -44,9 +49,20 @@ export const DEFAULT_GATE_THRESHOLDS = Object.freeze({
   overlapRatioMin: 0.25,
   // Audit 页 __auditAdapter.ready 等待超时（ms）。
   bootTimeoutMs: 25000,
+  // ---- AIR1 整页帧对拍（仅 kind==='air1-webgl2' 路径；旧 overlay 路径完全不读）。
+  // 阈值来源：tol24=24 取 tools/air-visual-diff/suite-gate.mjs TOL24_THRESHOLD（suite 的 tol24 口径：像素
+  // 最大信道差 >24 计数，容忍 WebGL/字体 AA 的低幅抗锯齿漂移；只对真实错位/白屏/整屏色变敏感）。
+  // diffRatioMax=0.02 与 suite-gate DEFAULT_SUITE 各游戏 boot 屏幕界 tol24Max=0.02 同值（初始值，见合同 §6.3）；
+  // meanAbsMax=4 同 suite boot 屏幕界 meanAbsMax=4。阈值只准收紧（resolveGateThresholds min 化）。
+  air1Tolerance: 24,
+  air1DiffRatioMax: 0.02,
+  air1MeanAbsMax: 4,
 });
 
-const STRICT_ONLY_KEYS = new Set(['recallMin', 'paintRatioMax', 'blobMaxPixels', 'comparableAreaMinRatio']);
+const STRICT_ONLY_KEYS = new Set([
+  'recallMin', 'paintRatioMax', 'blobMaxPixels', 'comparableAreaMinRatio',
+  'air1DiffRatioMax', 'air1MeanAbsMax',
+]);
 
 /**
  * 合并调用方覆盖阈值：只准收紧（min），放宽请求被夹回默认值并在 notes 里如实列明。
@@ -64,7 +80,9 @@ export function resolveGateThresholds(overrides = {}) {
       }
       if (STRICT_ONLY_KEYS.has(key)) {
         // 下限型阈值（recallMin/comparableAreaMinRatio）：值越大越严，只能抬高；
-        // 上限型阈值（paintRatioMax/blobMaxPixels）：值越小越严，只能调低。
+        // 上限型阈值（paintRatioMax/blobMaxPixels/air1DiffRatioMax/air1MeanAbsMax）：值越小越严，只能调低。
+        // air1Tolerance 不在 STRICT_ONLY_KEYS：tol 属于度量口径（与 suite-gate TOL24_THRESHOLD 对齐），
+        // 允许解析但 evaluateCaseGate 只认等于默认 24 的度量（见 evaluateAir1PixelDiff），防借 tol 放水。
         if (key === 'recallMin' || key === 'comparableAreaMinRatio') {
           if (value < DEFAULT_GATE_THRESHOLDS[key]) {
             notes.push(`阈值 ${key} 只准收紧：请求 ${value} 小于默认 ${DEFAULT_GATE_THRESHOLDS[key]}（放宽），已夹回默认`);
@@ -544,6 +562,14 @@ export function evaluateCaseGate(metrics, options = {}) {
   if (!metrics || typeof metrics !== 'object') {
     return { pass: false, reasons: ['metrics 缺失，fail-closed'], unverified, checks };
   }
+  // AIR1 路径新增键（仅 adapterKind==='air1' 时填充/参与 pass；旧 overlay 行为不变）。
+  const isAir1 = metrics.adapterKind === 'air1';
+  if (isAir1) {
+    checks.air1BootPass = false;
+    checks.air1TextPass = false;
+    checks.air1PixelPass = false;
+    checks.air1FlowPass = null;
+  }
   if (metrics.bootError) {
     reasons.push(`Audit 页 boot 失败: ${String(metrics.bootError)}`);
   }
@@ -584,10 +610,11 @@ export function evaluateCaseGate(metrics, options = {}) {
     checks.fabricatedPass = false;
     checks.overlapPass = false;
   }
-  // comparable area（硬地板 0.5，防全屏掩码空门）
-  const areaRatio = finite(metrics.comparableRatio)
+  // comparable area（硬地板 0.5，防全屏掩码空门）—— AIR1 路径整页无掩码，旧 area/paint/blob 不参与，
+  // 由下方 air1PixelPass 取代；非 AIR1 路径口径不变（见 CONTRACT.md §6.3）。
+  const areaRatio = isAir1 ? MIN_COMPARABLE_AREA_RATIO : (finite(metrics.comparableRatio)
     ? metrics.comparableRatio
-    : (finite(metrics.comparableAreaRatio) ? metrics.comparableAreaRatio : null);
+    : (finite(metrics.comparableAreaRatio) ? metrics.comparableAreaRatio : null));
   const minAreaRatio = finite(thresholds.comparableAreaMinRatio)
     ? Math.max(MIN_COMPARABLE_AREA_RATIO, thresholds.comparableAreaMinRatio)
     : MIN_COMPARABLE_AREA_RATIO;
@@ -600,23 +627,25 @@ export function evaluateCaseGate(metrics, options = {}) {
   } else {
     checks.areaPass = true;
   }
-  // paint
-  if (!finite(metrics.paintRatio)) {
-    reasons.push('paintRatio 缺失/非有限数，fail-closed');
-  } else if (metrics.paintRatio > thresholds.paintRatioMax) {
-    reasons.push(`paintRatio ${metrics.paintRatio} > ${thresholds.paintRatioMax}（掩码像素差超限）`);
-  } else {
-    checks.paintPass = true;
+  // paint / blob（AIR1 路径跳过：整页 tol24 门取代之）
+  if (!isAir1) {
+    if (!finite(metrics.paintRatio)) {
+      reasons.push('paintRatio 缺失/非有限数，fail-closed');
+    } else if (metrics.paintRatio > thresholds.paintRatioMax) {
+      reasons.push(`paintRatio ${metrics.paintRatio} > ${thresholds.paintRatioMax}（掩码像素差超限）`);
+    } else {
+      checks.paintPass = true;
+    }
+    if (!finite(metrics.blobMax)) {
+      reasons.push('blobMax 缺失/非有限数，fail-closed');
+    } else if (metrics.blobMax > thresholds.blobMaxPixels) {
+      reasons.push(`blobMax ${metrics.blobMax} > ${thresholds.blobMaxPixels}（最大连通差异块超限）`);
+    } else {
+      checks.blobPass = true;
+    }
   }
-  // blob
-  if (!finite(metrics.blobMax)) {
-    reasons.push('blobMax 缺失/非有限数，fail-closed');
-  } else if (metrics.blobMax > thresholds.blobMaxPixels) {
-    reasons.push(`blobMax ${metrics.blobMax} > ${thresholds.blobMaxPixels}（最大连通差异块超限）`);
-  } else {
-    checks.blobPass = true;
-  }
-  checks.textInkPass = (typeof metrics.flatTextCount !== 'number' || metrics.flatTextCount === 0);
+  checks.textInkPass = isAir1 ? true
+    : (typeof metrics.flatTextCount !== 'number' || metrics.flatTextCount === 0);
   if (!checks.textInkPass) {
     const samples = Array.isArray(metrics.flatTextSamples)
       ? metrics.flatTextSamples.slice(0, 3).map((s) => JSON.stringify(s && s.text)).join(', ')
@@ -630,18 +659,76 @@ export function evaluateCaseGate(metrics, options = {}) {
       : '';
     reasons.push(`同一文字被重复渲染/上报 ${metrics.duplicateRenderedCount} 对（同字矩形高度重叠）: ${samples}`);
   }
-  checks.badgePass = (metrics.badgeClickable !== false);
+  checks.badgePass = isAir1 ? true : (metrics.badgeClickable !== false);
   if (!checks.badgePass) {
     reasons.push(`Audit 浮标「切回原版」链接被遮挡不可点击（badgeClickable=false, hit=${String(metrics.badgeClickHitTag || 'null')}）`);
   }
+  // ---- AIR1 专属硬门（仅 adapterKind==='air1'；见 CONTRACT.md §6）----
+  // boot：dataset/ready/schema/error 已由采集层归一为 bootError（非空即 fail），此处再核
+  // adapterKind==='air1' 时 bootError 必须为空、pageErrors（整页报错）必须为 0。
+  // 文本：空 renderedText 恒 fail（emptyRenderedText），degraded 口径之上再加严——
+  //   AIR1 的 degraded 只来自 renderedText 缺失/空，不存在 DOM 降级可用，故不给 allowDegraded 放行口。
+  // 像素：整页 tol24 门（air1PixelDiff 缺失/非有限数 fail-closed）；旧 paint/blob/area 在 AIR1
+  //   路径下不参与（无 UI 掩码截图），由 air1PixelPass 取代；非 AIR1 路径完全不读这些字段。
+  if (isAir1) {
+    const air1PageErrors = Array.isArray(metrics.auditPageErrors) ? metrics.auditPageErrors.length
+      : (typeof metrics.auditPageErrorCount === 'number' ? metrics.auditPageErrorCount : null);
+    if (metrics.bootPrecheckPass === true) {
+      checks.air1BootPass = true;
+    }
+    if (air1PageErrors === null) {
+      reasons.push('AIR1 auditPageErrors 缺失（非数组），fail-closed');
+      checks.air1BootPass = false;
+    } else if (air1PageErrors > 0) {
+      reasons.push(`AIR1 页面报错 ${air1PageErrors} 个（硬门要求 0）: ${(metrics.auditPageErrors || []).slice(0, 3).join(' | ')}`);
+      checks.air1BootPass = false;
+    }
+    if (metrics.emptyRenderedText === true) {
+      reasons.push('AIR1 renderedText 为空（整页零 DOM UI 无降级通道），fail-closed');
+      checks.air1TextPass = false;
+    } else {
+      // 三文本硬门 + 去重在 AIR1 路径下聚合为 air1TextPass（recall/fabricated/overlap 已按上文判定；
+      // degraded=true 时上文已把三项置 false，故此处自然 false；allowDegraded 不放行 AIR1 空文本）。
+      checks.air1TextPass = Boolean(checks.recallPass && checks.fabricatedPass && checks.overlapPass && checks.duplicateTextPass);
+    }
+    const air1Diff = metrics.air1PixelDiff && typeof metrics.air1PixelDiff === 'object' ? metrics.air1PixelDiff : null;
+    if (!air1Diff || !finite(air1Diff.diffRatio)) {
+      reasons.push('AIR1 air1PixelDiff 缺失或 diffRatio 非有限数，fail-closed');
+      checks.air1PixelPass = false;
+    } else if (air1Diff.pass === true) {
+      checks.air1PixelPass = true;
+    } else {
+      checks.air1PixelPass = false;
+      const sub = Array.isArray(air1Diff.reasons) && air1Diff.reasons.length > 0
+        ? air1Diff.reasons.slice(0, 3).join('；')
+        : `AIR1 tol24 diffRatio ${air1Diff.diffRatio} 超限`;
+      reasons.push(sub);
+    }
+    // flow：null = 无法映射（notApplicable），计入 fail 并写明边界；true/false 透传步骤结论。
+    if (metrics.air1FlowPass === null || metrics.air1FlowPass === undefined) {
+      checks.air1FlowPass = null;
+      reasons.push('AIR1 flow 不可映射（notApplicable）：flow 步骤文案/期望后续文案缺失或点击后 renderedText 未变，按合同 §6.4 判 fail-closed，不伪造通过');
+    } else {
+      checks.air1FlowPass = metrics.air1FlowPass === true;
+      if (!checks.air1FlowPass) {
+        reasons.push(`AIR1 flow 未通过（${String(metrics.air1FlowReason || '步骤断言失败')}）`);
+      }
+    }
+  }
   // 交互：点击后新增 pageerror 判 fail（clickChanged 本身只是记录项）
+  // AIR1 路径点击后报错已在 air1BootPass 口径下以整页 auditPageErrors 计；flow 点击的
+  // pageErrorsAfterClick 仍照常 fail-closed（双口径同判，不放水）。
   if (typeof metrics.pageErrorsAfterClick === 'number' && metrics.pageErrorsAfterClick > 0) {
     reasons.push(`点击后新增 pageerror ${metrics.pageErrorsAfterClick} 个`);
   }
   const pass = reasons.length === 0
     && checks.recallPass && checks.fabricatedPass && checks.overlapPass
-    && checks.areaPass && checks.paintPass && checks.blobPass
-    && checks.textInkPass && checks.duplicateTextPass && checks.badgePass
+    && checks.duplicateTextPass
+    && (isAir1
+      ? (checks.air1BootPass === true && checks.air1TextPass === true
+        && checks.air1PixelPass === true && checks.air1FlowPass === true)
+      : (checks.areaPass && checks.paintPass && checks.blobPass
+        && checks.textInkPass && checks.badgePass))
     && !(degraded && !allowDegraded);
   return { pass, reasons, unverified, checks };
 }
