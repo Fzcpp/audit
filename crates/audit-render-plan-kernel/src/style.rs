@@ -3,9 +3,11 @@
 //! Word indices mirror `src/air-contracts/style-record-v2.mjs` and
 //! `crates/audit-layout-kernel/src/style.rs` `typed_style_v2`; paint/font words
 //! 86..107 mirror `STYLE_V2_PAINT_WORD` in
-//! `src/air-style/style-record-v2-emit.mjs`. Words 108..119 are SideRef
-//! words; a non-zero value is reported as an unsupported feature for the
-//! slicing contract (the caller decides when to fail closed).
+//! `src/air-style/style-record-v2-emit.mjs`. Word 108 is the gradient side-ref
+//! id (`0` / `AUX_NONE` = none, otherwise a 1-based gradient row id, decoded
+//! into `gradient_ref`). Words 109..119 are the remaining SideRef words; a
+//! non-zero value is reported as an unsupported feature for the slicing
+//! contract (the caller decides when to fail closed).
 
 use crate::{clamp01, f32_bits_to_f64, finite_or};
 
@@ -30,7 +32,9 @@ pub const WORD_BORDER_COLOR_R: usize = 97;
 pub const WORD_BORDER_RADIUS_TL: usize = 101;
 pub const WORD_LETTER_SPACING: usize = 105;
 pub const WORD_FONT_WEIGHT: usize = 106;
+pub const WORD_GRADIENT_REF: usize = 108;
 pub const WORD_SIDE_REF_FIRST: usize = 108;
+pub const WORD_SIDE_REF_UNSUPPORTED_FIRST: usize = 109;
 pub const WORD_SIDE_REF_LAST: usize = 119;
 pub const WORD_RESERVED_FIRST: usize = 120;
 
@@ -70,15 +74,15 @@ pub struct DecodedStyle {
     pub border_color: [f64; 4],
     /// [tl, tr, br, bl] numeric px radii.
     pub radius: [f64; 4],
-    /// First non-zero SideRef word mapped to a feature code (1..12), if any.
+    /// StyleRecord v2 word 108 raw gradient side-ref id (1-based row id);
+    /// 0 and `GRADIENT_REF_NONE` (`AUX_NONE`) both decode to `None`.
+    pub gradient_ref: Option<u32>,
+    /// First non-zero SideRef word 109..119 mapped to a feature code (2..12),
+    /// if any.
     pub side_ref_feature: Option<u32>,
 }
 
-fn decode_enum(
-    row: &[u32],
-    word: usize,
-    max_code: u32,
-) -> Result<u32, StyleError> {
+fn decode_enum(row: &[u32], word: usize, max_code: u32) -> Result<u32, StyleError> {
     let code = row[word];
     if code > max_code {
         return Err(StyleError::Unsupported(crate::FEATURE_UNKNOWN_ENUM));
@@ -102,8 +106,9 @@ fn overflow_clips(code: u32) -> bool {
 }
 
 /// Decode the full paint subset. `display`/`overflow`/`border width unit`/
-/// `visibility`/`opacity`/`z-index` kinds are validated here; SideRef words
-/// are surfaced through `side_ref_feature` so the caller can prune
+/// `visibility`/`opacity`/`z-index` kinds are validated here; the gradient
+/// ref (word 108) is surfaced through `gradient_ref` and the remaining SideRef
+/// words (109..119) through `side_ref_feature` so the caller can prune
 /// `display:none` subtrees before failing closed.
 pub fn decode_style(row: &[u32]) -> Result<DecodedStyle, StyleError> {
     if row.len() < STYLE_V2_STRIDE_WORDS {
@@ -179,8 +184,13 @@ pub fn decode_style(row: &[u32]) -> Result<DecodedStyle, StyleError> {
         _ => return Err(StyleError::Unsupported(crate::FEATURE_UNKNOWN_ENUM)),
     };
 
+    let gradient_ref = match row[WORD_GRADIENT_REF] {
+        0 | crate::GRADIENT_REF_NONE => None,
+        value => Some(value),
+    };
+
     let mut side_ref_feature = None;
-    for word in WORD_SIDE_REF_FIRST..=WORD_SIDE_REF_LAST {
+    for word in WORD_SIDE_REF_UNSUPPORTED_FIRST..=WORD_SIDE_REF_LAST {
         if row[word] != 0 {
             side_ref_feature = Some((word - WORD_SIDE_REF_FIRST + 1) as u32);
             break;
@@ -200,6 +210,7 @@ pub fn decode_style(row: &[u32]) -> Result<DecodedStyle, StyleError> {
         color,
         border_color,
         radius,
+        gradient_ref,
         side_ref_feature,
     })
 }

@@ -2,9 +2,11 @@
 
 ADR-030 (重 Rust 轻 JS) first-slice prototype: a standalone Rust crate that
 computes a narrow, self-contained part of the render-plan pipeline — paint
-order, overflow clip inheritance, BOX + GLYPH item emission and 44-float
-instance packing — from StyleRecord v2 paint rows, and produces output that
-is byte-identical to the current JS reference on the covered feature set.
+order, overflow clip inheritance, BOX + GLYPH + legacy single-gradient item
+emission, 44-float instance packing, default batch grouping and the
+`uGradTable` stop table — from StyleRecord v2 paint rows plus a gradient
+side-table row input, and produces output byte-identical to the current JS
+reference on the covered feature set.
 
 No runtime wiring: `src/air-runtime/render-plan.mjs`, `src/air-render/batch.mjs`
 and the renderer are untouched. The crate is consumed only by its own Node
@@ -15,23 +17,32 @@ parity/ABI tests under `test/air-render-plan-kernel/`.
 All parity checks compare against the live JS implementation:
 
 - `src/air-runtime/render-plan.mjs`
-  - `visit` (:10213), `visitTextNode` (:9995), `paintBoxSurface` (:9013, combined
-    background+border path only), `emitItem` (:8055)
+  - `visit` (:10213), `visitTextNode` (:9995), `paintBoxSurface` (:9013,
+    combined background+border path and the legacy single `GRAD_REF` gradient
+    path), `emitItem` (:8055)
   - `classifyChildren` (:6934), `contentClipRect` (:6583), `resolveBoxRadii`
     (:1277), `rectIntersectsClip` (:6165), `toScreenRect` (:6177)
+  - `normalizeGradient` (:5736), `resolveGradientStopOffsets` (:5145),
+    `radialGeometryOf` (:5842) with `parseRadialPosition` (:5786), and
+    `createGradientTableBuilder` (:5963, `addStops` / `build`)
   - `renderPlanItemToInstanceFields` (:10486), `packRenderPlan` (:11011)
 - `src/air-contracts/instance-layout.mjs`: `INSTANCE_ATTRIBS` (:41, 44 floats /
-  176 B), `writeInstance` (:73)
+  176 B), `writeInstance` (:73), `RENDER_KIND` (:57)
 - `src/air-render/batch.mjs`: `computeBatchesInto` (:4222), `groupInstances`
   (:4367, default options)
-- `src/air-contracts/style-record-v2.mjs` (layout words) and
+- `src/air-contracts/style-record-v2.mjs` (layout words; SideRef words 108..119
+  are 1-based row ids, 0 = none) and
   `src/air-style/style-record-v2-emit.mjs` `STYLE_V2_PAINT_WORD` (:178)
 
 The parity tests (`test/air-render-plan-kernel/parity.test.mjs`) assert:
 item rows deep-equal to a projection of JS `plan.items` (all numbers f32-rounded
 as the item row stores f32), the instance buffer byte-identical to
-`packRenderPlan(...).buffer`, and batch rows deep-equal to
-`groupInstances(packed.buffer, packed.instanceCount).batches`.
+`packRenderPlan(...).buffer`, batch rows deep-equal to
+`groupInstances(packed.buffer, packed.instanceCount).batches`, and the gradient
+table (`present`, `width`, `stopCount`, `usedTexels`, `version` and the full
+float payload) equal to `plan.gradTable` (`null` when the plan interns no
+stops). The parity harness maps a 0-based JS `sideTables.gradient[i]` handle to
+kernel style word 108 = `i + 1` (the StyleRecord v2 1-based row id).
 
 ## Covered slice (per `build` call, full rebuild)
 
@@ -51,18 +62,67 @@ as the item row stores f32), the instance buffer byte-identical to
    - visibility (word 87 must be 0; hidden/collapse is out of slice),
    - paint colors (words 89..92 background, 93..96 color, 97..100 border),
    - corner radii (words 101..104, numeric px).
-   Words 120..127 must be 0. SideRef words 108..119 non-zero are recorded as
-   `side_ref_feature` and fail closed (status 3, feature 1..12, offending node
-   id) when the node is painted — element rows and text-node own style rows
-   alike. `display:none` defers only the SideRef check for elements; the other
-   paint-row validations (non-px border width unit 13, unknown enum 14,
-   visibility 15) still fail closed during decode before the subtree is
-   pruned.
-3. **Box paint** (`paintBoxSurface` combined path, no shadows / gradients /
-   images / layers / filters):
+   Words 120..127 must be 0. Word 108 is the gradient side-ref id (see item 2b);
+   SideRef words 109..119 non-zero are recorded as `side_ref_feature` and fail
+   closed (status 3, feature 2..12, offending node id) when the node is
+   painted — element rows and text-node own style rows alike. `display:none`
+   defers only the SideRef check for elements; the other paint-row validations
+   (non-px border width unit 13, unknown enum 14, visibility 15) still fail
+   closed during decode before the subtree is pruned.
+2b. **Legacy single gradient** (`GRAD_REF`, style word 108, `paintBoxSurface`
+   legacy `if (!backgroundEmitted)` branch):
+   - word 108 = 0 or `0xffffffff` (`AUX_NONE`) => no gradient. Any other value
+     is a 1-based StyleRecord v2 gradient row id (`id - 1` indexes the staged
+     gradient rows). With zero gradient rows staged the ref fails closed as
+     `STATUS_UNSUPPORTED_FEATURE` feature 1 (`FEATURE_GRADIENT_TABLE`), matching
+     the pre-gradient slice; with rows staged but `id - 1` out of range it is a
+     protocol error `gradient-ref-out-of-range`. A text node's own style row
+     ignores word 108 (JS `visitTextNode` never reads `gradRef`), so text
+     children sharing a gradient parent's row still paint.
+   - The gradient row is decoded and validated when the element is visited
+     (`display:none` prunes first); the normalized gradient follows JS
+     `normalizeGradient` exactly: `<kind 0 linear | 1 radial>`, repeating flag,
+     angle defaulting to 180, explicit radius only when finite > 0, optional
+     `rx/ry/centerX/centerY` (non-finite word = absent), ASCII descriptor
+     (non-ASCII byte => protocol `gradient-descriptor-invalid`, length > 64 =>
+     `gradient-row-invalid`), stops with omitted (`non-finite`) offsets filled
+     by CSS even distribution and clamped non-decreasing into `[0, 1]`
+     (`resolveGradientStopOffsets`), colors clamped 0..1 with invalid color
+     falling back to `[0, 0, 0, 1]`. A row with zero stops normalizes to "no
+     gradient" (JS `normalizeGradient` returns null) and the normal box path
+     runs.
+   - Emission mirrors JS: when the element paints (positive rect, intersects
+     the active clip), a valid gradient emits a `LINEAR_GRAD` (kind 2) or
+     `RADIAL_GRAD` (kind 3) item, role `gradient` (code 4), replacing the
+     background box; a visible border still paints as a border-only BOX item
+     AFTER the gradient. If no gradient resolves, the combined background+border
+     box path is unchanged. The gradient item carries `radius` = resolved box
+     radii, `color` = first stop with alpha `clamp01(a * opacity)`,
+     transparent border / zero border width, `auxHandle = id - 1` (resolver
+     handle), `flags = 8` (`INSTANCE_FLAGS.GRADIENT_REPEAT`) when repeating,
+     `extra = [angle, stopBase, stopCount, 0]` for linear and
+     `[rx, ry, cx, cy]` for radial, `uvRect = [stopBase, stopCount, 0, 0]` for
+     radial and absent for linear, `clipRect` = active clip.
+   - Radial geometry ports `radialGeometryOf` / `parseRadialPosition`:
+     descriptor keywords (`circle`/`ellipse`, `closest-side`/`farthest-side`/
+     `closest-corner`/`farthest-corner`), explicit `px`/`%` sizes, `at
+     <position>` with edge keywords, lengths and percentages; default ellipse
+     farthest-corner at center.
+   - Stops are interned into the `uGradTable` frame in emission order by
+     `createGradientTableBuilder.addStops`: stop colors keep RGB and scale alpha
+     by the element's accumulated opacity (`clamp01(a * opacity)`), identical
+     stop lists dedupe (exact f64 equality after scaling, 64-stop cap per
+     list), capacity grows in powers of two from 16 texels, each stop is 8
+     floats `[r, g, b, a, offset, 0, 0, 0]`. Culled elements (`display:none`,
+     zero rect, clipped away) never intern stops — matching JS, which only
+     calls `addStops` inside `paintBoxSurface`.
+3. **Box paint** (`paintBoxSurface` combined path, no shadows / background
+   layers / images / filters):
    - `borderVisible = borderWidth > 0 && borderStyle != none && borderColor.a > 0`
    - `bgVisible = bgColor.a > 0`; combined BOX item role `background` (or
-     `border` when only the border is visible)
+     `border` when only the border is visible); when a legacy `GRAD_REF`
+     gradient resolves, the gradient item is emitted before a border-only BOX
+     item and the background box is suppressed (see item 2b).
    - color/border alpha multiplied by accumulated opacity, clamped 0..1;
      opacity is `clamp01(parentOpacity * ownOpacity)` per element
    - corner radii normalized with the CSS global overlap factor
@@ -107,15 +167,27 @@ as the item row stores f32), the instance buffer byte-identical to
    44 floats in `INSTANCE_ATTRIBS` order (aPosSize, aMatLoc1, aMatLoc2,
    aRadius, aColor, aParams, aExtra, aBorderColor, aClipRect, aUVRect,
    aRadiusY). Identity matrix `[1,0,0,1,0,0]`, zero origin slots, `auxHandle =
-   -1`, `clipRect` absent => `NO_CLIP [0,0,-1,0]`, UV fallback `[0,0,1,1]`,
-   GLYPH stroke => `flags |= 64`, `aExtra [width, 1.5, 0, 0]`,
-   `aBorderColor = stroke color`. `-0`/NaN normalize to `+0`, matching
-   `Float32Array` store of `Number(v) || 0`.
+   -1` (gradient items carry `id - 1`), `clipRect` absent => `NO_CLIP [0,0,-1,0]`,
+   UV fallback `[0,0,1,1]` (linear gradients keep the default UV; radial
+   gradients put `[stopBase, stopCount, 0, 0]` in `aUVRect`), GLYPH stroke =>
+   `flags |= 64`, `aExtra [width, 1.5, 0, 0]`, `aBorderColor = stroke color`.
+   `-0`/NaN normalize to `+0`, matching `Float32Array` store of
+   `Number(v) || 0`.
 7. **Batch grouping** (`computeBatchesInto` default options): programKey null,
    textureKey = texOrAtlasPage, gradKey default, scissor null => consecutive
    instances merge while `texturePage` matches. `kind` is NOT a merge key;
    mixed runs report `kind = -1` (JS `_mixKind`). `hasGradient` covers kinds
-   2/3/10 and flag bit 256; `hasClipPath` covers flag bit 128.
+   2/3/10 and flag bit 256; gradient items use texture page 0 and therefore
+   merge with page-0 box/glyph runs into a mixed-kind `hasGradient` batch.
+   `hasClipPath` covers flag bit 128.
+8. **Gradient table** (`createGradientTableBuilder` fresh `begin()`/`build()`
+   frame): a successful build with no interned stops yields no table
+   (`present = 0`, `len = 0`); otherwise `width = data.len() / 4` (capacity in
+   texels, powers of two from 16), `height = 1`, `stopCount`, `usedTexels =
+   stopCount * 2`, `version = 1`, `texelsPerStop = 2`, `floatsPerStop = 8`.
+   The float payload is the capacity-sized array with unused slots zero.
+   Every kernel `build` is a full rebuild: the table restarts at stopBase 0 and
+   failed builds clear it.
 
 ## wasm ABI
 
@@ -127,31 +199,41 @@ Handle table is a thread-local `RefCell<Vec<Option<RenderSession>>>`; handle
 
 ### Constants / status codes
 
-- `air_render_abi_version()` = 1
+- `air_render_abi_version()` = 2 (v2 is additive over v1: legacy gradient
+  side-table input, gradient item emission and `uGradTable` outputs)
 - Strides: item 72 f32, instance 44 f32, batch 8 u32, node 12 u32,
-  style 128 u32, run 16 u32, glyph 20 u32.
+  style 128 u32, run 16 u32, glyph 20 u32, gradient 32 u32, gradient stop 8 u32.
 - Statuses: 0 OK, 1 INVALID_HANDLE, 2 PROTOCOL_ERROR, 3 UNSUPPORTED_FEATURE,
   4 INVALID_ARGUMENT.
-- Unsupported feature codes: 1..12 = SideRef words 108..119 (gradient, shadow,
-  transform, clipShape, filter, backdropFilter, bgLayers, gridTracks,
-  animations, textExtras, tableStyle, images), 13 = non-px border width unit,
-  14 = unknown enum/kind, 15 = visibility hidden/collapse.
+- Unsupported feature codes: 1 = gradient ref (word 108) without any staged
+  gradient rows (pre-slice fail-closed behavior), 2..12 = SideRef words
+  109..119 (shadow, transform, clipShape, filter, backdropFilter, bgLayers,
+  gridTracks, animations, textExtras, tableStyle, images), 13 = non-px border
+  width unit, 14 = unknown enum/kind, 15 = visibility hidden/collapse.
+- Protocol error codes added in v2: `gradient-ref-out-of-range`,
+  `gradient-row-invalid`, `gradient-descriptor-invalid`,
+  `gradient-stop-range-out-of-bounds`, `gradient-stop-row-invalid`.
 
-### Export list (29 functions; plus `memory`, `__data_end`, `__heap_base`)
+### Export list (39 functions; plus `memory`, `__data_end`, `__heap_base`)
 
 - Session lifecycle: `air_render_session_new`, `air_render_session_free`
 - Version / strides: `air_render_abi_version`,
   `air_render_item_stride_floats`, `air_render_instance_stride_floats`,
   `air_render_batch_stride_u32`, `air_render_node_stride_u32`,
   `air_render_style_stride_u32`, `air_render_run_stride_u32`,
-  `air_render_glyph_stride_u32`
+  `air_render_glyph_stride_u32`, `air_render_gradient_stride_u32`,
+  `air_render_gradient_stop_stride_u32`
 - Input staging: `air_render_input_ensure_capacity`,
   `air_render_input_capacity_u32`, `air_render_set_viewport`,
-  `air_render_set_tree`, `air_render_set_styles`, `air_render_set_text`
+  `air_render_set_tree`, `air_render_set_styles`, `air_render_set_text`,
+  `air_render_set_gradients`
 - Build and outputs: `air_render_build`, `air_render_item_count`,
   `air_render_items_ptr`, `air_render_instance_count`,
   `air_render_instances_ptr`, `air_render_batch_count`,
-  `air_render_batches_ptr`
+  `air_render_batches_ptr`, `air_render_grad_table_present`,
+  `air_render_grad_table_len`, `air_render_grad_table_ptr`,
+  `air_render_grad_table_width`, `air_render_grad_table_stop_count`,
+  `air_render_grad_table_used_texels`, `air_render_grad_table_version`
 - Status / errors: `air_render_plan_version`, `air_render_last_status`,
   `air_render_unsupported_feature`, `air_render_unsupported_node`,
   `air_render_protocol_error_ptr`, `air_render_protocol_error_len`
@@ -168,8 +250,11 @@ Handle table is a thread-local `RefCell<Vec<Option<RenderSession>>>`; handle
 - `air_render_set_tree(h, nodes_ptr, node_words, children_ptr, child_words) -> u32`
 - `air_render_set_styles(h, rows_ptr, style_words) -> u32`
 - `air_render_set_text(h, runs_ptr, run_words, glyphs_ptr, glyph_words) -> u32`
-- `air_render_build(h) -> u32` (clears outputs on any failure; increments
-  `plan_version` only on success)
+- `air_render_set_gradients(h, rows_ptr, row_words, stops_ptr, stop_words) -> u32`
+  (replaces any previously staged gradient rows/stops; word counts must be
+  aligned to the 32/8-word strides, else `STATUS_INVALID_ARGUMENT`)
+- `air_render_build(h) -> u32` (clears outputs and the gradient table on any
+  failure; increments `plan_version` only on success)
 
 ### Input row layouts (all u32 words; float payloads are IEEE-754 f32 bits)
 
@@ -191,12 +276,34 @@ Glyph row (stride 20): `[rect x,y,w,h, uvs u0,v0,u1,v1, color r,g,b,a,
 flags (bit0 has_color, bit1 has_texture), texture_ref, stroke_width,
 stroke_color r,g,b,a, 0]`.
 
+Gradient row (stride 32): `[kind (0 linear / 1 radial), flags (bit0 repeating;
+other bits must be 0), angle f32, radius f32, rx f32, ry f32, center_x f32,
+center_y f32, stop_start, stop_count, descriptor_len (0..=64), reserved 0,
+descriptor bytes words 12..28, reserved 0 words 28..32]`. Non-finite f32
+(`NaN`/`Inf`) encodes an absent optional number: angle falls back to 180
+(JS `finiteOr(..., 180)`), radius is used only when finite and > 0, and
+`rx/ry/center_x/center_y` are absent. Descriptor bytes are ASCII stored
+little-endian within each u32 word (byte `i` = `word[12 + i/4]` shifted by
+`(i % 4) * 8`); non-ASCII bytes fail closed (`gradient-descriptor-invalid`),
+length > 64 or reserved words non-zero fail closed (`gradient-row-invalid`).
+Adapter contract for stops: encode an omitted/null position as a non-finite
+offset word; string positions (`"50%"`) are adapter-level normalization and
+outside this slice.
+
+Gradient stop row (stride 8): `[offset f32, color r,g,b,a f32, 0,0,0]`.
+Non-finite offset = omitted position (CSS even distribution applies);
+non-finite color channel falls back to `[0, 0, 0, 1]`; reserved words 5..7
+must be 0 (`gradient-stop-row-invalid`). Stop rows are addressed by
+`stop_start`/`stop_count`; out-of-range (including u32 overflow) fails closed
+(`gradient-stop-range-out-of-bounds`).
+
 ### Output tables
 
 - `air_render_item_count(h)`, `air_render_items_ptr(h)` — flat f32 rows, stride
   72; offsets are constants in `src/lib.rs` (`ITEM_OFF_*`) and mirrored in
   `test/air-render-plan-kernel/helpers.mjs`. Fields: kind, role (1 background,
-  2 border, 3 glyph), nodeId, rect(4), radius(4), color(4), borderColor(4),
+  2 border, 3 glyph, 4 gradient), nodeId, rect(4), radius(4), color(4),
+  borderColor(4),
   borderWidth, clip present+rect(4), textureRef (word 67 present flag; raw
   numeric value in word 25), texOrAtlasPage,
   glyphUvs present+4, uvRect present+4, auxHandle, flags, opacity, extra(4),
@@ -211,6 +318,15 @@ stroke_color r,g,b,a, 0]`.
   Under the default batch rules (no meta / texture table) consecutive
   instances merge only when `texOrAtlasPage` is equal, so `texture_page` is
   never `-1`; only `kind` reports `-1` for a mixed-kind run.
+- Gradient table outputs: `air_render_grad_table_present(h)` (0/1),
+  `air_render_grad_table_len(h)` (float count of the payload, 0 when absent),
+  `air_render_grad_table_ptr(h)` (f32 pointer, gated on len — an absent table
+  returns a dangling non-null pointer with len 0), `air_render_grad_table_width(h)`
+  (texel width = len / 4), `air_render_grad_table_stop_count(h)`,
+  `air_render_grad_table_used_texels(h)` (= stopCount * 2),
+  `air_render_grad_table_version(h)` (1 for a fresh non-empty frame, 0 absent).
+  JS `gradTable.height` is always 1, `texelsPerStop` 2, `floatsPerStop` 8; a
+  plan without interned stops has `gradTable: null` (kernel `present = 0`).
 - `air_render_plan_version(h)`, `air_render_last_status(h)`,
   `air_render_unsupported_feature(h)`, `air_render_unsupported_node(h)`,
   `air_render_protocol_error_ptr(h)` / `air_render_protocol_error_len(h)`
@@ -231,20 +347,28 @@ stroke_color r,g,b,a, 0]`.
 These are not implemented and must fail closed or be supplied by a later
 slice; they are listed so no caller mistakes the prototype for full parity:
 
-- **Plan features**: gradients (legacy and background layers), box/text
-  shadows, background images / `TEXTURE_QUAD` / `SVG_QUAD`, object-fit,
-  backdrop blur, element filters, group markers (`mixBlendMode` / `isolation`
-  / opacity group FBO semantics — opacity always multiplies per item),
-  transforms and `transformOrigin` (matrix always identity, origin slots 0),
-  clip-path shapes / clip table / clip ancestry, pseudo elements, selection
+- **Plan features**: multi-layer background gradients (`backgroundLayers`,
+  word 114, feature 7), conic gradients (kernel gradient rows only carry
+  linear/radial), gradient descriptors outside the CSS Images 3 keyword /
+  `px` / `%` grammar (e.g. `em`/`rem`/`calc`), `descriptor` strings that are
+  not ASCII, percent/string stop positions (adapter-level normalization),
+  box/text shadows, background images / `TEXTURE_QUAD` / `SVG_QUAD`,
+  object-fit, backdrop blur, element filters, group markers (`mixBlendMode` /
+  `isolation` / opacity group FBO semantics — opacity always multiplies per
+  item), transforms and `transformOrigin` (matrix always identity, origin
+  slots 0), clip-path shapes / clip table (`ClipShapeTableBuilder`
+  /`packed.clipTable` stays fail-closed via word 111 feature 4; rectangular
+  clips remain per-instance `aClipRect` like JS), pseudo elements, selection
   highlights, text decorations, ellipsis, text fill / background-clip:text,
   text gradients, text-shadow, style-level `-webkit-text-stroke` (only glyph
   row strokes are supported), animations/transitions sampling, ellipsis.
 - **Style inputs**: percent/em/rem/etc. border widths (fail closed with
   feature 13), percentage/raw border radius (numeric px only), `visibility:
-  hidden/collapse` (feature 15), SideRef tables (features 1..12), box extras
-  fields not present in the 128-word v2 record (mix-blend, isolation,
-  clip-path, filter, transform-origin, text-decoration, etc.).
+  hidden/collapse` (feature 15), SideRef tables 109..119 (features 2..12),
+  box extras fields not present in the 128-word v2 record (mix-blend,
+  isolation, clip-path, filter, transform-origin, text-decoration, etc.).
+  Gradient refs: inline gradient objects are adapter-interned rows; the
+  kernel's `auxHandle` is the resolver handle (`word 108 - 1`), not `-1`.
 - **Text**: text-only runs without glyphs emit nothing; `textRuns`,
   `textDecorations`, `selectionHighlights` mirrors are not produced; run text
   string is not carried; inherited style-level text stroke and run-level
@@ -256,24 +380,31 @@ slice; they are listed so no caller mistakes the prototype for full parity:
   selection, ellipsis) remain outside the slice.
 - **Mirrors/metadata**: `boxes`, `textRuns`, `images`, `backdropBlurs`,
   `filters`, `groups`, `backgroundLayers`, `backgroundClipText`,
-  `texturePages`, `gradTable`, `nodeParentIds`, `nodeClipShapes` are not
-  produced.
-- **Instance/batch prep**: no clip table (`clipRect` only), no gradient table,
-  no draw-plan filtering (`createDrawRenderPlan` markers), no shadow/per-side
-  instance expansion, no renderer-side canonicalization/repack, no `meta`
-  program/texture/scissor resolution (batch keys are the default-options
-  subset), no incremental dirty ranges / persistent double-buffer diff (every
-  `build` is a full rebuild; `plan_version` is the only change counter).
+  `texturePages`, `nodeParentIds`, `nodeClipShapes` are not produced; the
+  gradient table IS produced (`air_render_grad_table_*`), while `boxes`
+  mirrors and `plan.gradTable` metadata beyond data/width/stopCount/usedTexels/
+  version (e.g. builder reuse across frames) are not modelled.
+- **Instance/batch prep**: no clip table (`clipRect` only; `packed.clipTable`
+  is produced by JS only for resolved clip-path geometry, which stays fail
+  closed here), no multi-layer gradient table entries, no draw-plan filtering
+  (`createDrawRenderPlan` markers), no shadow/per-side instance expansion, no
+  renderer-side canonicalization/repack, no `meta` program/texture/scissor
+  resolution (batch keys are the default-options subset), no incremental dirty
+  ranges / persistent double-buffer diff (every `build` is a full rebuild;
+  `plan_version` is the only change counter; the gradient table restarts at
+  stopBase 0 on every build).
 - **Host boundary**: style resolution, layout, text shaping/rasterization,
   resource mapping, WebGL2 state and composite passes stay in JS/host. The
   adapter that fills the input rows (from StyleRecord v2 + layout rows +
-  glyph quads) is not part of this slice; tests construct rows directly. The
-  adapter contract: set run flag bit 2 (`has_rect`) only for a finite run
-  rect (an absent/unparsable JS `run.rect` clears the bit so the kernel uses
-  the glyph-bounds fallback), write `[0,0,1,1]` glyph UVs for glyphs without
-  UVs (the kernel reads glyph UVs literally and only falls back on
-  non-finite values), and link a node's runs through run word 12
-  (`0xffffffff` on the last run).
+  glyph quads + gradient side rows) is not part of this slice; tests construct
+  rows directly. The adapter contract: set run flag bit 2 (`has_rect`) only for
+  a finite run rect (an absent/unparsable JS `run.rect` clears the bit so the
+  kernel uses the glyph-bounds fallback), write `[0,0,1,1]` glyph UVs for
+  glyphs without UVs (the kernel reads glyph UVs literally and only falls back
+  on non-finite values), link a node's runs through run word 12
+  (`0xffffffff` on the last run), and map a 0-based resolver gradient handle
+  `g` to style word 108 = `g + 1` with gradient row `g` staged through
+  `air_render_set_gradients` (0 or `0xffffffff` = no gradient).
 - **Performance / cold start / bundle accounting**: not measured here
   【未证实待验】; no engineering size budget is claimed for this prototype
   (the wasm artifact size/sha is provenance only).
@@ -281,10 +412,18 @@ slice; they are listed so no caller mistakes the prototype for full parity:
 ## Build / test
 
 ```bash
-cargo test --offline --manifest-path crates/audit-render-plan-kernel/Cargo.toml
-cargo build --release --target wasm32-unknown-unknown --offline \
+cargo test --offline --locked --manifest-path crates/audit-render-plan-kernel/Cargo.toml
+cargo build --release --target wasm32-unknown-unknown --offline --locked \
   --manifest-path crates/audit-render-plan-kernel/Cargo.toml
 cp crates/audit-render-plan-kernel/target/wasm32-unknown-unknown/release/audit_render_plan_kernel.wasm \
   crates/audit-render-plan-kernel/dist/audit_render_plan_kernel.wasm
 node --test test/air-render-plan-kernel/*.test.mjs
 ```
+
+Provenance (M41, 2026-12-29): committed `dist/audit_render_plan_kernel.wasm`
+is 116,355 B, sha256
+`7f56c7cd614d11a6dc837d3c91a6491171bb22231a38ded0cfab949df3374ddb`, 0 imports,
+39 function exports + `memory` / `__data_end` / `__heap_base`; two fresh
+`CARGO_TARGET_DIR` offline `--locked` release rebuilds were byte-identical
+(sha256 recorded above; size/sha are provenance only — no exact pin is
+asserted by tests).

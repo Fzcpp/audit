@@ -18,6 +18,8 @@ export const NODE_STRIDE_U32 = 12;
 export const STYLE_STRIDE_U32 = 128;
 export const RUN_STRIDE_U32 = 16;
 export const GLYPH_STRIDE_U32 = 20;
+export const GRADIENT_STRIDE_U32 = 32;
+export const GRADIENT_STOP_STRIDE_U32 = 8;
 export const ITEM_STRIDE_FLOATS = 72;
 export const INSTANCE_STRIDE_FLOATS = 44;
 export const BATCH_STRIDE_U32 = 8;
@@ -126,6 +128,7 @@ export function stylePair(spec = {}) {
   };
   if (spec.overflowX !== undefined) jsStyle.overflowX = spec.overflowX;
   if (spec.overflowY !== undefined) jsStyle.overflowY = spec.overflowY;
+  if (spec.gradRef !== undefined) jsStyle.gradRef = spec.gradRef;
 
   const fields = {
     display,
@@ -147,6 +150,9 @@ export function stylePair(spec = {}) {
     row[97 + i] = f32Bits(borderColor[i]);
     row[101 + i] = f32Bits(radius[i]);
   }
+  // StyleRecord v2 side refs are 1-based row ids (0 = none); the JS render-plan
+  // side-table handle is the 0-based row index.
+  if (spec.gradRef !== undefined) row[108] = (spec.gradRef + 1) >>> 0;
   return { jsStyle, row };
 }
 
@@ -163,6 +169,85 @@ export class SceneBuilder {
     this.styleRows = [];
     this.runRows = [];
     this.glyphRows = [];
+    this.gradients = [];
+    this.gradientRows = [];
+    this.gradientStopRows = [];
+  }
+
+  /**
+   * Intern a raw JS gradient side-table record (same object the reference
+   * `buildRenderPlan` receives in `sideTables.gradient[i]`) and encode the
+   * matching kernel gradient + stop rows. Returns the 0-based handle used as
+   * `style.gradRef` (the kernel style row stores handle + 1).
+   */
+  addGradient(gradient) {
+    const handle = this.gradients.length;
+    this.gradients.push(gradient);
+    const row = new Array(GRADIENT_STRIDE_U32).fill(0);
+    const kindRaw = gradient && gradient.kind !== undefined ? gradient.kind : gradient?.type;
+    row[0] = kindRaw === 'radial' ? 1 : 0;
+    row[1] = gradient && gradient.repeating === true ? 1 : 0;
+    const angleRaw = gradient && gradient.angle !== null && gradient.angle !== undefined
+      ? gradient.angle
+      : gradient?.angleDeg;
+    row[2] = f32Bits(typeof angleRaw === 'number' && Number.isFinite(angleRaw) ? angleRaw : NaN);
+    row[3] = f32Bits(typeof gradient?.radius === 'number' && Number.isFinite(gradient.radius) ? gradient.radius : NaN);
+    const optional = (v) => (typeof v === 'number' && Number.isFinite(v) ? v : NaN);
+    row[4] = f32Bits(optional(gradient?.rx));
+    row[5] = f32Bits(optional(gradient?.ry));
+    row[6] = f32Bits(optional(gradient?.centerX !== undefined ? gradient.centerX : gradient?.cx));
+    row[7] = f32Bits(optional(gradient?.centerY !== undefined ? gradient.centerY : gradient?.cy));
+    const stopStart = this.gradientStopRows.length;
+    const stops = Array.isArray(gradient?.stops) ? gradient.stops : [];
+    for (const stop of stops) {
+      const srow = new Array(GRADIENT_STOP_STRIDE_U32).fill(0);
+      let rawOffset = null;
+      let rawColor = null;
+      if (Array.isArray(stop) && stop.length >= 2) {
+        rawOffset = stop[0] === null || stop[0] === undefined ? null : Number(stop[0]);
+        rawColor = stop[1];
+      } else if (stop && typeof stop === 'object') {
+        const raw = stop.offset !== undefined && stop.offset !== null
+          ? stop.offset
+          : (stop.position !== undefined && stop.position !== null
+            ? stop.position
+            : (stop.pos !== undefined && stop.pos !== null ? stop.pos : null));
+        rawOffset = typeof raw === 'number' && Number.isFinite(raw) ? raw : null;
+        rawColor = stop.color;
+      }
+      srow[0] = f32Bits(rawOffset !== null ? rawOffset : NaN);
+      let color = [NaN, NaN, NaN, NaN];
+      if (Array.isArray(rawColor) || ArrayBuffer.isView(rawColor)) {
+        if (rawColor.length >= 3) {
+          color = [Number(rawColor[0]), Number(rawColor[1]), Number(rawColor[2]), rawColor.length >= 4 ? Number(rawColor[3]) : 1];
+        }
+      } else if (rawColor && typeof rawColor === 'object') {
+        const r = rawColor.r !== undefined ? rawColor.r : rawColor.R;
+        const g = rawColor.g !== undefined ? rawColor.g : rawColor.G;
+        const b = rawColor.b !== undefined ? rawColor.b : rawColor.B;
+        const a = rawColor.a !== undefined ? rawColor.a : (rawColor.A !== undefined ? rawColor.A : (rawColor.alpha !== undefined ? rawColor.alpha : 1));
+        color = [r, g, b, a];
+      }
+      for (let k = 0; k < 4; k += 1) {
+        const v = color[k];
+        srow[1 + k] = f32Bits(typeof v === 'number' && Number.isFinite(v) ? v : NaN);
+      }
+      this.gradientStopRows.push(srow);
+    }
+    row[8] = stopStart >>> 0;
+    row[9] = stops.length >>> 0;
+    const descriptor = typeof gradient?.descriptor === 'string' ? gradient.descriptor : '';
+    if (descriptor.length > 0) {
+      const bytes = new TextEncoder().encode(descriptor);
+      if (bytes.length > 64) throw new Error('gradient descriptor exceeds 64 UTF-8 bytes');
+      for (let i = 0; i < bytes.length; i += 1) {
+        if (bytes[i] >= 0x80) throw new Error('gradient descriptor must be ASCII for the kernel slice');
+        row[12 + (i >> 2)] |= bytes[i] << ((i & 3) * 8);
+      }
+      row[10] = bytes.length;
+    }
+    this.gradientRows.push(row);
+    return handle;
   }
 
   addElement({ nodeId, parent = -1, style = {}, rect = null }) {
@@ -319,12 +404,22 @@ export class SceneBuilder {
     for (let i = 0; i < this.glyphRows.length; i += 1) {
       glyphWords.set(this.glyphRows[i], i * GLYPH_STRIDE_U32);
     }
+    const gradientWords = new Uint32Array(this.gradientRows.length * GRADIENT_STRIDE_U32);
+    for (let i = 0; i < this.gradientRows.length; i += 1) {
+      gradientWords.set(this.gradientRows[i], i * GRADIENT_STRIDE_U32);
+    }
+    const gradientStopWords = new Uint32Array(this.gradientStopRows.length * GRADIENT_STOP_STRIDE_U32);
+    for (let i = 0; i < this.gradientStopRows.length; i += 1) {
+      gradientStopWords.set(this.gradientStopRows[i], i * GRADIENT_STOP_STRIDE_U32);
+    }
     return {
       nodes: nodeWords,
       children: Uint32Array.from(children),
       styles: styleWords,
       runs: runWords,
       glyphs: glyphWords,
+      gradients: gradientWords,
+      gradientStops: gradientStopWords,
     };
   }
 
@@ -363,6 +458,7 @@ export class SceneBuilder {
       styleOf: (node) => styleMap.get(node),
       layoutOf: (node) => layoutMap.get(node) ?? null,
       textRunsProvider: (node) => runsMap.get(node) ?? null,
+      sideTables: { gradients: this.gradients },
       tables,
     };
   }
@@ -432,6 +528,16 @@ export function runKernelTables(kernel, viewport, tables) {
     glyphsPtr,
     tables.glyphs.length,
   );
+  const gradRows = tables.gradients ?? new Uint32Array(0);
+  const gradStops = tables.gradientStops ?? new Uint32Array(0);
+  const [gradientsPtr, gradientStopsPtr] = stageTables(kernel, [gradRows, gradStops]);
+  statuses.gradients = e.air_render_set_gradients(
+    handle,
+    gradientsPtr,
+    gradRows.length,
+    gradientStopsPtr,
+    gradStops.length,
+  );
   statuses.build = e.air_render_build(handle);
   const itemCount = e.air_render_item_count(handle);
   const instanceCount = e.air_render_instance_count(handle);
@@ -451,6 +557,21 @@ export function runKernelTables(kernel, viewport, tables) {
     const ptr = e.air_render_batches_ptr(handle);
     batches = new Uint32Array(e.memory.buffer, ptr, batchCount * BATCH_STRIDE_U32).slice();
   }
+  const gradTableLen = e.air_render_grad_table_len(handle);
+  let gradTableData = new Float32Array(0);
+  if (gradTableLen > 0) {
+    const ptr = e.air_render_grad_table_ptr(handle);
+    gradTableData = new Float32Array(e.memory.buffer, ptr, gradTableLen).slice();
+  }
+  const gradTable = {
+    present: e.air_render_grad_table_present(handle) === 1,
+    len: gradTableLen,
+    width: e.air_render_grad_table_width(handle),
+    stopCount: e.air_render_grad_table_stop_count(handle),
+    usedTexels: e.air_render_grad_table_used_texels(handle),
+    version: e.air_render_grad_table_version(handle),
+    data: gradTableData,
+  };
   let protocolError = '';
   const peLen = e.air_render_protocol_error_len(handle);
   if (peLen > 0) {
@@ -468,6 +589,7 @@ export function runKernelTables(kernel, viewport, tables) {
     items,
     instances,
     batches,
+    gradTable,
     planVersion: e.air_render_plan_version(handle),
     lastStatus: e.air_render_last_status(handle),
     unsupportedFeature: e.air_render_unsupported_feature(handle),
@@ -539,7 +661,7 @@ export function decodeBatchRows(batches) {
   return out;
 }
 
-const ROLE_BY_NAME = Object.freeze({ background: 1, border: 2, glyph: 3 });
+const ROLE_BY_NAME = Object.freeze({ background: 1, border: 2, glyph: 3, gradient: 4 });
 
 function roundDeep(value) {
   if (Array.isArray(value)) return value.map(roundDeep);

@@ -8,9 +8,9 @@ use std::cell::RefCell;
 
 use crate::session::RenderSession;
 use crate::{
-    AIR_RENDER_ABI_VERSION, BATCH_STRIDE_U32, GLYPH_STRIDE_U32, INSTANCE_STRIDE_FLOATS,
-    ITEM_STRIDE_FLOATS, NODE_STRIDE_U32, RUN_STRIDE_U32, STATUS_INVALID_ARGUMENT,
-    STATUS_INVALID_HANDLE, STYLE_STRIDE_U32,
+    AIR_RENDER_ABI_VERSION, BATCH_STRIDE_U32, GLYPH_STRIDE_U32, GRADIENT_STOP_STRIDE_U32,
+    GRADIENT_STRIDE_U32, INSTANCE_STRIDE_FLOATS, ITEM_STRIDE_FLOATS, NODE_STRIDE_U32,
+    RUN_STRIDE_U32, STATUS_INVALID_ARGUMENT, STATUS_INVALID_HANDLE, STYLE_STRIDE_U32,
 };
 
 thread_local! {
@@ -73,11 +73,7 @@ fn read_session<R>(handle: u32, f: impl FnOnce(&RenderSession) -> R) -> Option<R
     })
 }
 
-unsafe fn copy_u32_words(
-    ptr: *const u32,
-    count: usize,
-    cap_words: usize,
-) -> Result<Vec<u32>, u32> {
+unsafe fn copy_u32_words(ptr: *const u32, count: usize, cap_words: usize) -> Result<Vec<u32>, u32> {
     if count == 0 {
         return Ok(Vec::new());
     }
@@ -132,6 +128,16 @@ pub extern "C" fn air_render_glyph_stride_u32() -> u32 {
 }
 
 #[no_mangle]
+pub extern "C" fn air_render_gradient_stride_u32() -> u32 {
+    GRADIENT_STRIDE_U32 as u32
+}
+
+#[no_mangle]
+pub extern "C" fn air_render_gradient_stop_stride_u32() -> u32 {
+    GRADIENT_STOP_STRIDE_U32 as u32
+}
+
+#[no_mangle]
 pub extern "C" fn air_render_session_new() -> u32 {
     SESSIONS.with(|cell| {
         let mut table = cell.borrow_mut();
@@ -173,7 +179,9 @@ pub extern "C" fn air_render_set_viewport(
     scroll_x: f32,
     scroll_y: f32,
 ) -> u32 {
-    match with_session(handle, |s| s.set_viewport(width, height, dpr, scroll_x, scroll_y)) {
+    match with_session(handle, |s| {
+        s.set_viewport(width, height, dpr, scroll_x, scroll_y)
+    }) {
         Some(status) => status,
         None => STATUS_INVALID_HANDLE,
     }
@@ -187,11 +195,19 @@ pub unsafe extern "C" fn air_render_set_tree(
     children_ptr: *const u32,
     child_word_count: u32,
 ) -> u32 {
-    let nodes = match copy_u32_words(nodes_ptr, node_word_count as usize, crate::session::MAX_NODES * NODE_STRIDE_U32) {
+    let nodes = match copy_u32_words(
+        nodes_ptr,
+        node_word_count as usize,
+        crate::session::MAX_NODES * NODE_STRIDE_U32,
+    ) {
         Ok(v) => v,
         Err(status) => return status,
     };
-    let children = match copy_u32_words(children_ptr, child_word_count as usize, crate::session::MAX_CHILDREN) {
+    let children = match copy_u32_words(
+        children_ptr,
+        child_word_count as usize,
+        crate::session::MAX_CHILDREN,
+    ) {
         Ok(v) => v,
         Err(status) => return status,
     };
@@ -207,7 +223,11 @@ pub unsafe extern "C" fn air_render_set_styles(
     rows_ptr: *const u32,
     style_word_count: u32,
 ) -> u32 {
-    let rows = match copy_u32_words(rows_ptr, style_word_count as usize, crate::session::MAX_STYLES * STYLE_STRIDE_U32) {
+    let rows = match copy_u32_words(
+        rows_ptr,
+        style_word_count as usize,
+        crate::session::MAX_STYLES * STYLE_STRIDE_U32,
+    ) {
         Ok(v) => v,
         Err(status) => return status,
     };
@@ -225,15 +245,53 @@ pub unsafe extern "C" fn air_render_set_text(
     glyphs_ptr: *const u32,
     glyph_word_count: u32,
 ) -> u32 {
-    let runs = match copy_u32_words(runs_ptr, run_word_count as usize, crate::session::MAX_RUNS * RUN_STRIDE_U32) {
+    let runs = match copy_u32_words(
+        runs_ptr,
+        run_word_count as usize,
+        crate::session::MAX_RUNS * RUN_STRIDE_U32,
+    ) {
         Ok(v) => v,
         Err(status) => return status,
     };
-    let glyphs = match copy_u32_words(glyphs_ptr, glyph_word_count as usize, crate::session::MAX_GLYPHS * GLYPH_STRIDE_U32) {
+    let glyphs = match copy_u32_words(
+        glyphs_ptr,
+        glyph_word_count as usize,
+        crate::session::MAX_GLYPHS * GLYPH_STRIDE_U32,
+    ) {
         Ok(v) => v,
         Err(status) => return status,
     };
     match with_session(handle, |s| s.set_text(&runs, &glyphs)) {
+        Some(status) => status,
+        None => STATUS_INVALID_HANDLE,
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn air_render_set_gradients(
+    handle: u32,
+    rows_ptr: *const u32,
+    row_word_count: u32,
+    stops_ptr: *const u32,
+    stop_word_count: u32,
+) -> u32 {
+    let rows = match copy_u32_words(
+        rows_ptr,
+        row_word_count as usize,
+        crate::session::MAX_GRADIENTS * GRADIENT_STRIDE_U32,
+    ) {
+        Ok(v) => v,
+        Err(status) => return status,
+    };
+    let stops = match copy_u32_words(
+        stops_ptr,
+        stop_word_count as usize,
+        crate::session::MAX_GRADIENT_STOPS * GRADIENT_STOP_STRIDE_U32,
+    ) {
+        Ok(v) => v,
+        Err(status) => return status,
+    };
+    match with_session(handle, |s| s.set_gradients(&rows, &stops)) {
         Some(status) => status,
         None => STATUS_INVALID_HANDLE,
     }
@@ -259,7 +317,10 @@ pub extern "C" fn air_render_items_ptr(handle: u32) -> *const f32 {
         if handle == 0 {
             return std::ptr::null();
         }
-        match table.get((handle - 1) as usize).and_then(|slot| slot.as_ref()) {
+        match table
+            .get((handle - 1) as usize)
+            .and_then(|slot| slot.as_ref())
+        {
             Some(session) => session.items.as_ptr(),
             None => std::ptr::null(),
         }
@@ -278,7 +339,10 @@ pub extern "C" fn air_render_instances_ptr(handle: u32) -> *const f32 {
         if handle == 0 {
             return std::ptr::null();
         }
-        match table.get((handle - 1) as usize).and_then(|slot| slot.as_ref()) {
+        match table
+            .get((handle - 1) as usize)
+            .and_then(|slot| slot.as_ref())
+        {
             Some(session) => session.instances.as_ptr(),
             None => std::ptr::null(),
         }
@@ -297,11 +361,61 @@ pub extern "C" fn air_render_batches_ptr(handle: u32) -> *const u32 {
         if handle == 0 {
             return std::ptr::null();
         }
-        match table.get((handle - 1) as usize).and_then(|slot| slot.as_ref()) {
+        match table
+            .get((handle - 1) as usize)
+            .and_then(|slot| slot.as_ref())
+        {
             Some(session) => session.batches.as_ptr(),
             None => std::ptr::null(),
         }
     })
+}
+
+#[no_mangle]
+pub extern "C" fn air_render_grad_table_present(handle: u32) -> u32 {
+    read_session(handle, |s| if s.grad_table_present { 1 } else { 0 }).unwrap_or(0)
+}
+
+#[no_mangle]
+pub extern "C" fn air_render_grad_table_len(handle: u32) -> u32 {
+    read_session(handle, |s| s.grad_table.len() as u32).unwrap_or(0)
+}
+
+#[no_mangle]
+pub extern "C" fn air_render_grad_table_ptr(handle: u32) -> *const f32 {
+    SESSIONS.with(|cell| {
+        let table = cell.borrow();
+        if handle == 0 {
+            return std::ptr::null();
+        }
+        match table
+            .get((handle - 1) as usize)
+            .and_then(|slot| slot.as_ref())
+        {
+            Some(session) => session.grad_table.as_ptr(),
+            None => std::ptr::null(),
+        }
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn air_render_grad_table_width(handle: u32) -> u32 {
+    read_session(handle, |s| s.grad_table_width).unwrap_or(0)
+}
+
+#[no_mangle]
+pub extern "C" fn air_render_grad_table_stop_count(handle: u32) -> u32 {
+    read_session(handle, |s| s.grad_table_stop_count).unwrap_or(0)
+}
+
+#[no_mangle]
+pub extern "C" fn air_render_grad_table_used_texels(handle: u32) -> u32 {
+    read_session(handle, |s| s.grad_table_used_texels).unwrap_or(0)
+}
+
+#[no_mangle]
+pub extern "C" fn air_render_grad_table_version(handle: u32) -> u32 {
+    read_session(handle, |s| s.grad_table_version).unwrap_or(0)
 }
 
 #[no_mangle]
@@ -331,7 +445,10 @@ pub extern "C" fn air_render_protocol_error_ptr(handle: u32) -> *const u8 {
         if handle == 0 {
             return std::ptr::null();
         }
-        match table.get((handle - 1) as usize).and_then(|slot| slot.as_ref()) {
+        match table
+            .get((handle - 1) as usize)
+            .and_then(|slot| slot.as_ref())
+        {
             Some(session) => session.protocol_error.as_ptr(),
             None => std::ptr::null(),
         }

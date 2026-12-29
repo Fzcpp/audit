@@ -7,22 +7,28 @@
 //! f32-widened inputs, matching JS number math; item row serialization rounds
 //! to f32 once at the output boundary.
 
+use crate::gradient::{
+    decode_gradient, radial_geometry_of, GradientKind, GradientTable, GradientTableBuilder,
+    NormalizedGradient,
+};
 use crate::style::{
-    decode_style, decode_z_index, DecodedStyle, StyleError, BORDER_STYLE_DASHED, BORDER_STYLE_DOTTED,
+    decode_style, decode_z_index, DecodedStyle, StyleError, BORDER_STYLE_DASHED,
+    BORDER_STYLE_DOTTED,
 };
 use crate::{
-    clamp01, f32_bits_to_f64, finite_or, out_f32, DEFAULT_UV, ITEM_OFF_A_EXTRA,
-    ITEM_OFF_A_EXTRA_PRESENT, ITEM_OFF_AUX_HANDLE, ITEM_OFF_BORDER_COLOR, ITEM_OFF_BORDER_STYLE,
-    ITEM_OFF_BORDER_STYLE_PRESENT, ITEM_OFF_BORDER_WIDTH, ITEM_OFF_BORDER_WIDTHS,
-    ITEM_OFF_BORDER_WIDTHS_PRESENT, ITEM_OFF_CLIP_PRESENT, ITEM_OFF_CLIP_RECT, ITEM_OFF_COLOR,
-    ITEM_OFF_EXTRA, ITEM_OFF_FLAGS, ITEM_OFF_GLYPH_UVS, ITEM_OFF_GLYPH_UVS_PRESENT,
-    ITEM_OFF_KIND, ITEM_OFF_NODE_ID, ITEM_OFF_OPACITY, ITEM_OFF_RADIUS, ITEM_OFF_RADIUS_Y,
-    ITEM_OFF_RADIUS_Y_PRESENT, ITEM_OFF_RECT, ITEM_OFF_ROLE, ITEM_OFF_TEX_PAGE,
+    clamp01, f32_bits_to_f64, finite_or, out_f32, DEFAULT_UV, GLYPH_STRIDE_U32,
+    GRADIENT_STOP_STRIDE_U32, GRADIENT_STRIDE_U32, INSTANCE_FLAG_GRADIENT_REPEAT,
+    ITEM_OFF_AUX_HANDLE, ITEM_OFF_A_EXTRA, ITEM_OFF_A_EXTRA_PRESENT, ITEM_OFF_BORDER_COLOR,
+    ITEM_OFF_BORDER_STYLE, ITEM_OFF_BORDER_STYLE_PRESENT, ITEM_OFF_BORDER_WIDTH,
+    ITEM_OFF_BORDER_WIDTHS, ITEM_OFF_BORDER_WIDTHS_PRESENT, ITEM_OFF_CLIP_PRESENT,
+    ITEM_OFF_CLIP_RECT, ITEM_OFF_COLOR, ITEM_OFF_EXTRA, ITEM_OFF_FLAGS, ITEM_OFF_GLYPH_UVS,
+    ITEM_OFF_GLYPH_UVS_PRESENT, ITEM_OFF_KIND, ITEM_OFF_NODE_ID, ITEM_OFF_OPACITY, ITEM_OFF_RADIUS,
+    ITEM_OFF_RADIUS_Y, ITEM_OFF_RADIUS_Y_PRESENT, ITEM_OFF_RECT, ITEM_OFF_ROLE,
     ITEM_OFF_TEXTURE_REF, ITEM_OFF_TEXTURE_REF_PRESENT, ITEM_OFF_TEXT_STROKE_COLOR,
-    ITEM_OFF_TEXT_STROKE_PRESENT,
-    ITEM_OFF_TEXT_STROKE_WIDTH, ITEM_OFF_UV_RECT, ITEM_OFF_UV_RECT_PRESENT, ITEM_STRIDE_FLOATS,
-    KIND_BOX, KIND_GLYPH, NODE_STRIDE_U32, ROLE_CODE_BACKGROUND, ROLE_CODE_BORDER,
-    ROLE_CODE_GLYPH, RUN_STRIDE_U32, GLYPH_STRIDE_U32, STYLE_STRIDE_U32,
+    ITEM_OFF_TEXT_STROKE_PRESENT, ITEM_OFF_TEXT_STROKE_WIDTH, ITEM_OFF_TEX_PAGE, ITEM_OFF_UV_RECT,
+    ITEM_OFF_UV_RECT_PRESENT, ITEM_STRIDE_FLOATS, KIND_BOX, KIND_GLYPH, KIND_LINEAR_GRAD,
+    KIND_RADIAL_GRAD, NODE_STRIDE_U32, ROLE_CODE_BACKGROUND, ROLE_CODE_BORDER, ROLE_CODE_GLYPH,
+    ROLE_CODE_GRADIENT, RUN_STRIDE_U32, STYLE_STRIDE_U32,
 };
 
 const MAX_DEPTH: usize = 512;
@@ -107,6 +113,16 @@ pub struct PlanInput<'a> {
     pub styles: &'a [u32],
     pub runs: &'a [u32],
     pub glyphs: &'a [u32],
+    pub gradients: &'a [u32],
+    pub gradient_stops: &'a [u32],
+}
+
+/// Result of one full build: emitted items plus the `uGradTable` frame built
+/// while emitting legacy `GRAD_REF` gradient items (`None` when no gradient
+/// stops were interned).
+pub struct PlanOutput {
+    pub items: Vec<Item>,
+    pub grad_table: Option<GradientTable>,
 }
 
 #[derive(Debug, Clone)]
@@ -332,6 +348,7 @@ struct Walker<'a> {
     node_count: usize,
     visited: Vec<bool>,
     items: Vec<Item>,
+    grad_table: GradientTableBuilder,
 }
 
 impl<'a> Walker<'a> {
@@ -448,6 +465,31 @@ impl<'a> Walker<'a> {
         }
     }
 
+    fn resolve_gradient(
+        &self,
+        node: &NodeRow,
+        style: &DecodedStyle,
+    ) -> Result<Option<(u32, NormalizedGradient)>, PlanError> {
+        let Some(gref) = style.gradient_ref else {
+            return Ok(None);
+        };
+        let rows = self.input.gradients;
+        let row_count = rows.len() / GRADIENT_STRIDE_U32;
+        if row_count == 0 {
+            return Err(PlanError::Unsupported {
+                feature: crate::FEATURE_GRADIENT_TABLE,
+                node: node.node_id,
+            });
+        }
+        let index = (gref - 1) as usize;
+        if index >= row_count {
+            return Err(PlanError::protocol("gradient-ref-out-of-range"));
+        }
+        let gradient =
+            decode_gradient(rows, self.input.gradient_stops, index).map_err(PlanError::Protocol)?;
+        Ok(gradient.map(|g| (gref, g)))
+    }
+
     fn visit_element(
         &mut self,
         node_index: usize,
@@ -464,6 +506,7 @@ impl<'a> Walker<'a> {
                 node: node.node_id,
             });
         }
+        let gradient = self.resolve_gradient(node, &style)?;
         let node_id = if node.node_id >= 0 { node.node_id } else { -1 };
         let opacity = clamp01(ctx.opacity * style.opacity);
         let rect = node.rect;
@@ -473,7 +516,15 @@ impl<'a> Walker<'a> {
             if rect[2] > 0.0 && rect[3] > 0.0 {
                 let screen = to_screen_rect(&rect, &self.input.viewport);
                 if rect_intersects_clip(&screen, &clip_screen_opt) {
-                    self.paint_box_surface(node_id, &style, &rect, &screen, &clip_screen_opt, opacity);
+                    self.paint_box_surface(
+                        node_id,
+                        &style,
+                        &rect,
+                        &screen,
+                        &clip_screen_opt,
+                        opacity,
+                        gradient.as_ref(),
+                    );
                 }
             }
         }
@@ -505,58 +556,114 @@ impl<'a> Walker<'a> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn paint_box_surface(
+    fn emit_gradient_item(
         &mut self,
         node_id: i32,
-        style: &DecodedStyle,
+        gradient_ref: u32,
+        gradient: &NormalizedGradient,
+        box_radius: &[f64; 4],
         rect: &[f64; 4],
         screen: &[f64; 4],
         clip: &Option<[f64; 4]>,
         opacity: f64,
     ) {
-        let border_visible = style.border_width > 0.0
-            && style.border_style != 0
-            && style.border_color[3] > 0.0;
-        let border_pattern = if border_visible
-            && (style.border_style == BORDER_STYLE_DASHED || style.border_style == BORDER_STYLE_DOTTED)
-        {
-            style.border_style
+        // M516: the shader reads gradient colors only from uGradTable, so the
+        // element's accumulated opacity scales every stop alpha before
+        // interning (`tableStops`).
+        let table_stops: Vec<(f64, [f64; 4])> = gradient
+            .stops
+            .iter()
+            .map(|stop| {
+                (
+                    stop.offset,
+                    [
+                        stop.color[0],
+                        stop.color[1],
+                        stop.color[2],
+                        clamp01(stop.color[3] * opacity),
+                    ],
+                )
+            })
+            .collect();
+        let (stop_base, stop_count) = self.grad_table.add_stops(&table_stops);
+        let mut first_color = gradient
+            .stops
+            .first()
+            .map(|stop| stop.color)
+            .unwrap_or([0.0, 0.0, 0.0, 0.0]);
+        first_color[3] = clamp01(first_color[3] * opacity);
+        let (kind, extra, uv_rect) = match gradient.kind {
+            GradientKind::Radial => {
+                let geom = radial_geometry_of(gradient, rect);
+                (
+                    KIND_RADIAL_GRAD,
+                    [geom[0], geom[1], geom[2], geom[3]],
+                    Some([stop_base as f64, stop_count as f64, 0.0, 0.0]),
+                )
+            }
+            GradientKind::Linear => (
+                KIND_LINEAR_GRAD,
+                [gradient.angle, stop_base as f64, stop_count as f64, 0.0],
+                None,
+            ),
+        };
+        let flags = if gradient.repeating {
+            INSTANCE_FLAG_GRADIENT_REPEAT
         } else {
             0
         };
-        let bg_visible = style.bg_color[3] > 0.0;
-        if !bg_visible && !border_visible {
-            return;
-        }
+        self.items.push(Item {
+            kind,
+            role: ROLE_CODE_GRADIENT,
+            node_id,
+            rect: *screen,
+            radius: *box_radius,
+            radius_y: None,
+            color: first_color,
+            border_color: crate::TRANSPARENT,
+            border_width: 0.0,
+            clip_rect: *clip,
+            texture_ref: None,
+            tex_or_atlas_page: 0.0,
+            glyph_uvs: None,
+            uv_rect,
+            // The v2 ref word is a 1-based row id; the shader aux handle is the
+            // resolver's 0-based row index (`numericHandle(style.gradRef)`).
+            aux_handle: (gradient_ref - 1) as f64,
+            flags,
+            opacity,
+            extra,
+            border_widths: None,
+            a_extra: None,
+            border_style: None,
+            text_stroke: None,
+        });
+    }
 
-        let box_radius = resolve_box_radii(style, rect);
-        let mut fill = if bg_visible {
-            style.bg_color
-        } else {
-            crate::TRANSPARENT
-        };
-        fill[3] = clamp01(fill[3] * opacity);
-        let mut border_color = if border_visible {
-            style.border_color
-        } else {
-            crate::TRANSPARENT
-        };
-        border_color[3] = clamp01(border_color[3] * opacity);
-        let border_width = if border_visible { style.border_width } else { 0.0 };
-        let role = if bg_visible {
-            ROLE_CODE_BACKGROUND
-        } else {
-            ROLE_CODE_BORDER
-        };
-
-        // emitItem: borderWidths attaches only when borderWidth > 0 and the
-        // (opacity-scaled) borderColor alpha > 0, and only when non-uniform.
+    /// Mirrors one `emitItem` BOX-family push (combined background+border or
+    /// border-only): per-side widths attach only for a visible non-uniform
+    /// border, dashed/dotted borders carry `aExtra` and route per-side widths
+    /// through `uvRect`.
+    #[allow(clippy::too_many_arguments)]
+    fn push_box_item(
+        &mut self,
+        node_id: i32,
+        screen: &[f64; 4],
+        box_radius: &[f64; 4],
+        clip: &Option<[f64; 4]>,
+        opacity: f64,
+        fill: [f64; 4],
+        border_color: [f64; 4],
+        border_width: f64,
+        role: f64,
+        border_pattern: u32,
+        style_border_widths: [f64; 4],
+    ) {
         let mut border_widths = if border_width > 0.0 && border_color[3] > 0.0 {
-            non_uniform_border_widths4(style.border_widths)
+            non_uniform_border_widths4(style_border_widths)
         } else {
             None
         };
-
         let mut a_extra = None;
         let mut border_style_field = None;
         let mut uv_rect = None;
@@ -570,13 +677,12 @@ impl<'a> Walker<'a> {
                 uv_rect = Some([0.0; 4]);
             }
         }
-
         self.items.push(Item {
             kind: KIND_BOX,
             role,
             node_id,
             rect: *screen,
-            radius: box_radius,
+            radius: *box_radius,
             radius_y: None,
             color: fill,
             border_color,
@@ -597,6 +703,105 @@ impl<'a> Walker<'a> {
         });
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn paint_box_surface(
+        &mut self,
+        node_id: i32,
+        style: &DecodedStyle,
+        rect: &[f64; 4],
+        screen: &[f64; 4],
+        clip: &Option<[f64; 4]>,
+        opacity: f64,
+        gradient: Option<&(u32, NormalizedGradient)>,
+    ) {
+        let border_visible =
+            style.border_width > 0.0 && style.border_style != 0 && style.border_color[3] > 0.0;
+        let border_pattern = if border_visible
+            && (style.border_style == BORDER_STYLE_DASHED
+                || style.border_style == BORDER_STYLE_DOTTED)
+        {
+            style.border_style
+        } else {
+            0
+        };
+        let bg_visible = style.bg_color[3] > 0.0;
+        let box_radius = resolve_box_radii(style, rect);
+
+        // Legacy single GRAD_REF path: a valid gradient replaces the
+        // background box; a visible border still paints as a border-only BOX
+        // item AFTER the gradient (emitItem order).
+        if let Some((gradient_ref, normalized)) = gradient {
+            self.emit_gradient_item(
+                node_id,
+                *gradient_ref,
+                normalized,
+                &box_radius,
+                rect,
+                screen,
+                clip,
+                opacity,
+            );
+            if border_visible {
+                let mut border_color = style.border_color;
+                border_color[3] = clamp01(border_color[3] * opacity);
+                self.push_box_item(
+                    node_id,
+                    screen,
+                    &box_radius,
+                    clip,
+                    opacity,
+                    crate::TRANSPARENT,
+                    border_color,
+                    style.border_width,
+                    ROLE_CODE_BORDER,
+                    border_pattern,
+                    style.border_widths,
+                );
+            }
+            return;
+        }
+
+        if !bg_visible && !border_visible {
+            return;
+        }
+
+        let mut fill = if bg_visible {
+            style.bg_color
+        } else {
+            crate::TRANSPARENT
+        };
+        fill[3] = clamp01(fill[3] * opacity);
+        let mut border_color = if border_visible {
+            style.border_color
+        } else {
+            crate::TRANSPARENT
+        };
+        border_color[3] = clamp01(border_color[3] * opacity);
+        let border_width = if border_visible {
+            style.border_width
+        } else {
+            0.0
+        };
+        let role = if bg_visible {
+            ROLE_CODE_BACKGROUND
+        } else {
+            ROLE_CODE_BORDER
+        };
+        self.push_box_item(
+            node_id,
+            screen,
+            &box_radius,
+            clip,
+            opacity,
+            fill,
+            border_color,
+            border_width,
+            role,
+            border_pattern,
+            style.border_widths,
+        );
+    }
+
     fn visit_text_node(&mut self, node: &NodeRow, ctx: &WalkCtx) -> Result<(), PlanError> {
         if node.run_row == RUN_ROW_NONE {
             return Ok(());
@@ -608,6 +813,9 @@ impl<'a> Walker<'a> {
                 node: node.node_id,
             });
         }
+        // A gradient ref on a text node's own style row is ignored: JS
+        // `visitTextNode` never reads `gradRef`, and a text node sharing its
+        // gradient-parent's row must still paint its glyphs.
         let distinct_own = ctx.parent_style_row != Some(node.style_row as usize);
         let opacity = clamp01(ctx.opacity * if distinct_own { style.opacity } else { 1.0 });
         let base_style_color = style.color;
@@ -713,13 +921,12 @@ fn emit_run(
         f32_bits_to_f64(run[9]),
         f32_bits_to_f64(run[10]),
     ];
-    let base_color = if (run_flags & RUN_FLAG_HAS_COLOR) != 0
-        && run_color.iter().all(|v| v.is_finite())
-    {
-        clamp_color4(run_color)
-    } else {
-        base_style_color
-    };
+    let base_color =
+        if (run_flags & RUN_FLAG_HAS_COLOR) != 0 && run_color.iter().all(|v| v.is_finite()) {
+            clamp_color4(run_color)
+        } else {
+            base_style_color
+        };
     let run_texture = if (run_flags & RUN_FLAG_HAS_TEXTURE) != 0 {
         Some(f32_bits_to_f64(run[11]))
     } else {
@@ -853,7 +1060,10 @@ fn bounds_of_glyphs(glyphs: &[u32]) -> Option<[f64; 4]> {
         let y = f32_bits_to_f64(glyphs[base + 1]);
         let w = f32_bits_to_f64(glyphs[base + 2]);
         let h = f32_bits_to_f64(glyphs[base + 3]);
-        if !(x.is_finite() && y.is_finite() && w.is_finite() && h.is_finite()) || w <= 0.0 || h <= 0.0 {
+        if !(x.is_finite() && y.is_finite() && w.is_finite() && h.is_finite())
+            || w <= 0.0
+            || h <= 0.0
+        {
             continue;
         }
         any = true;
@@ -876,19 +1086,25 @@ fn bounds_of_glyphs(glyphs: &[u32]) -> Option<[f64; 4]> {
     Some([min_x, min_y, max_x - min_x, max_y - min_y])
 }
 
-/// Build plan items for the input slice. Pure function; no hidden state.
-pub fn build_items(input: &PlanInput<'_>) -> Result<Vec<Item>, PlanError> {
+/// Build plan items plus the gradient table for the input slice. Pure
+/// function; no hidden state.
+pub fn build_plan(input: &PlanInput<'_>) -> Result<PlanOutput, PlanError> {
     if input.nodes.len() % NODE_STRIDE_U32 != 0
         || input.runs.len() % RUN_STRIDE_U32 != 0
         || input.glyphs.len() % GLYPH_STRIDE_U32 != 0
         || input.styles.len() % STYLE_STRIDE_U32 != 0
+        || input.gradients.len() % GRADIENT_STRIDE_U32 != 0
+        || input.gradient_stops.len() % GRADIENT_STOP_STRIDE_U32 != 0
     {
         return Err(PlanError::protocol("table-length-not-aligned"));
     }
     let node_count = input.nodes.len() / NODE_STRIDE_U32;
     let style_count = input.styles.len() / STYLE_STRIDE_U32;
     if node_count == 0 {
-        return Ok(Vec::new());
+        return Ok(PlanOutput {
+            items: Vec::new(),
+            grad_table: None,
+        });
     }
     for i in 0..node_count {
         let row = read_node_row(input, i)?;
@@ -910,7 +1126,9 @@ pub fn build_items(input: &PlanInput<'_>) -> Result<Vec<Item>, PlanError> {
         if row.kind > NODE_KIND_TEXT {
             return Err(PlanError::protocol("unknown-node-kind"));
         }
-        if row.run_row != RUN_ROW_NONE && row.run_row as usize >= (input.runs.len() / RUN_STRIDE_U32) {
+        if row.run_row != RUN_ROW_NONE
+            && row.run_row as usize >= (input.runs.len() / RUN_STRIDE_U32)
+        {
             return Err(PlanError::protocol("run-row-out-of-range"));
         }
         for &child in &input.children[start..end] {
@@ -935,6 +1153,7 @@ pub fn build_items(input: &PlanInput<'_>) -> Result<Vec<Item>, PlanError> {
         node_count,
         visited: vec![false; node_count],
         items: Vec::new(),
+        grad_table: GradientTableBuilder::new(),
     };
     let root_ctx = WalkCtx {
         clip_layout: None,
@@ -944,7 +1163,17 @@ pub fn build_items(input: &PlanInput<'_>) -> Result<Vec<Item>, PlanError> {
         depth: 0,
     };
     walker.visit(0, &root_ctx)?;
-    Ok(walker.items)
+    let grad_table = walker.grad_table.build();
+    Ok(PlanOutput {
+        items: walker.items,
+        grad_table,
+    })
+}
+
+/// Build plan items for the input slice (item rows only; use [`build_plan`]
+/// to also obtain the gradient table).
+pub fn build_items(input: &PlanInput<'_>) -> Result<Vec<Item>, PlanError> {
+    Ok(build_plan(input)?.items)
 }
 
 /// Serialize one item to its flat f32 output row (stride 72).
