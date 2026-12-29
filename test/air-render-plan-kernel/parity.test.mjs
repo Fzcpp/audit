@@ -10,12 +10,15 @@ import {
   INSTANCE_STRIDE_FLOATS,
 } from '../../src/air-contracts/instance-layout.mjs';
 import {
+  ITEM_MATRIX_STRIDE_FLOATS,
   SceneBuilder,
   decodeBatchRows,
+  decodeItemMatrixRows,
   decodeItemRows,
   loadKernel,
   projectJsBatch,
   projectJsItem,
+  projectJsItemMatrix,
   runKernelScene,
 } from './helpers.mjs';
 
@@ -72,6 +75,19 @@ function assertParity(scene, kernel, label) {
     decodeItemRows(kernel.items),
     plan.items.map(projectJsItem),
     `${label}: item row parity`,
+  );
+  assert.equal(
+    kernel.itemMatrices.length,
+    plan.items.length * ITEM_MATRIX_STRIDE_FLOATS,
+    `${label}: item matrix table length`,
+  );
+  assert.deepEqual(
+    decodeItemMatrixRows(kernel.itemMatrices),
+    plan.items.map((item) => {
+      const row = projectJsItemMatrix(item);
+      return { matrix: row.slice(0, 6), origin: row.slice(6, 8) };
+    }),
+    `${label}: item matrix / origin table parity`,
   );
   const expectedInstances = new Uint8Array(
     packed.buffer.buffer,
@@ -906,4 +922,298 @@ test('parity: text child sharing a gradient parent style row still paints; culle
   assert.equal(culledParity.plan.gradTable, null, 'JS reference interns no stops for culled gradients');
   assert.equal(culled.kernel.gradTable.present, false);
   assert.equal(culled.kernel.gradTable.len, 0);
+});
+
+test('parity: element transforms, percent translate, origin resolution and gradient/border items match JS', async () => {
+  const b = new SceneBuilder({ width: 320, height: 240, dpr: 2, scrollX: 5, scrollY: 3 });
+  const root = b.addElement({
+    nodeId: 1,
+    rect: [0, 0, 320, 240],
+    style: { bgColor: [0.1, 0.1, 0.1, 1] },
+  });
+
+  // identity matrix + percent translate: tx = (-50*100 + 0*60)/100 = -50,
+  // ty = (0*100 + 25*60)/100 = 15; origin center = [50, 30].
+  const pctTranslate = b.addTransform({
+    matrix: [1, 0, 0, 1, 0, 0],
+    pctW: [-50, 0],
+    pctH: [0, 25],
+    origin: { x: 'center', y: 'center' },
+  });
+  const pctNode = b.addElement({
+    nodeId: 2,
+    parent: root,
+    rect: [20, 10, 100, 60],
+    style: {
+      bgColor: [1, 0, 0, 0.5],
+      borderColor: [0, 0, 1, 1],
+      borderWidths: [2, 2, 2, 2],
+      borderStyle: 'solid',
+      radius: [8, 8, 8, 8],
+      transformRef: pctTranslate,
+      transformOrigin: { x: 'center', y: 'center' },
+    },
+  });
+
+  // rotation/skew matrix with keyword origin (left / bottom -> [0, 40]).
+  const rotate = b.addTransform({
+    matrix: [0.8, 0.6, -0.6, 0.8, 10, -5],
+    origin: { x: 'left', y: 'bottom' },
+  });
+  b.addElement({
+    nodeId: 3,
+    parent: root,
+    rect: [150, 10, 80, 40],
+    style: {
+      bgColor: [0, 1, 0, 1],
+      transformRef: rotate,
+      transformOrigin: { x: 'left', y: 'bottom' },
+    },
+  });
+
+  // scale matrix with string shorthand origin '10px 20%' -> [10, 6].
+  const scale = b.addTransform({
+    matrix: [1.5, 0, 0, 2, 0, 0],
+    origin: '10px 20%',
+  });
+  b.addElement({
+    nodeId: 4,
+    parent: root,
+    rect: [30, 100, 60, 30],
+    style: {
+      bgColor: [0, 0, 1, 1],
+      transformRef: scale,
+      transformOrigin: '10px 20%',
+    },
+  });
+
+  // legacy gradient + visible border with skew matrix, percent x translate
+  // and right/top origin -> [w, 0].
+  const grad = b.addGradient({
+    type: 'linear',
+    angle: 45,
+    stops: [
+      { color: { r: 1, g: 0, b: 0, a: 1 }, position: 0 },
+      { color: { r: 0, g: 0, b: 1, a: 1 }, position: 1 },
+    ],
+  });
+  const skew = b.addTransform({
+    matrix: [1, 0, 0.25, 1, 0, 0],
+    pctW: [10, 0],
+    origin: { x: 'right', y: 'top' },
+  });
+  b.addElement({
+    nodeId: 5,
+    parent: root,
+    rect: [120, 100, 50, 50],
+    style: {
+      gradRef: grad,
+      borderColor: [1, 1, 1, 1],
+      borderWidths: [3, 3, 3, 3],
+      borderStyle: 'solid',
+      transformRef: skew,
+      transformOrigin: { x: 'right', y: 'top' },
+    },
+  });
+
+  // numeric + unresolved length origin ('2em' resolves to 0 in JS) -> [0, 12].
+  const numeric = b.addTransform({
+    matrix: [1, 0, 0, 1, -4, 6],
+    origin: { x: '2em', y: 12 },
+  });
+  b.addElement({
+    nodeId: 6,
+    parent: root,
+    rect: [200, 100, 40, 30],
+    style: {
+      bgColor: [1, 1, 0, 1],
+      transformRef: numeric,
+      transformOrigin: { x: '2em', y: 12 },
+    },
+  });
+
+  // wrong-axis keywords resolve to 0 on both axes -> [0, 0].
+  const wrongAxis = b.addTransform({
+    matrix: [1, 0, 0, 1, 0, 0],
+    origin: { x: 'bottom', y: 'left' },
+  });
+  b.addElement({
+    nodeId: 7,
+    parent: root,
+    rect: [200, 140, 40, 30],
+    style: {
+      bgColor: [0, 1, 1, 1],
+      transformRef: wrongAxis,
+      transformOrigin: { x: 'bottom', y: 'left' },
+    },
+  });
+
+  // identity matrix row carries an origin-only declaration (center/center).
+  const identityOrigin = b.addTransform({
+    matrix: [1, 0, 0, 1, 0, 0],
+    origin: { x: 'center', y: 'center' },
+  });
+  b.addElement({
+    nodeId: 8,
+    parent: root,
+    rect: [20, 150, 40, 20],
+    style: {
+      bgColor: [0.5, 0.5, 0.5, 1],
+      transformRef: identityOrigin,
+      transformOrigin: { x: 'center', y: 'center' },
+    },
+  });
+
+  // text child sharing the transformed parent's style row: glyph items keep
+  // the identity matrix and zero origin slots (JS emitItem excludes GLYPH).
+  b.addText({
+    nodeId: 9,
+    parent: pctNode,
+    shareParentStyle: true,
+    rect: [40, 30, 60, 16],
+    runs: [
+      {
+        rect: [40, 30, 60, 16],
+        glyphs: [
+          { rect: [40, 30, 8, 12], uvs: [0, 0, 0.5, 1] },
+          { rect: [50, 30, 8, 12], uvs: [0.5, 0, 1, 1] },
+        ],
+      },
+    ],
+  });
+
+  const { scene, kernel } = await runScene(b);
+  const { plan } = assertParity(scene, kernel, 'transforms');
+  const itemOf = (nodeId) => plan.items.filter((it) => it.nodeId === nodeId);
+  assert.deepEqual(itemOf(2)[0].matrix, [1, 0, 0, 1, -50, 15]);
+  assert.deepEqual(itemOf(2)[0].transformOrigin, { x: 'center', y: 'center' });
+  assert.deepEqual(decodeItemMatrixRows(kernel.itemMatrices).filter((_, i) => plan.items[i].nodeId === 2)[0], {
+    matrix: [1, 0, 0, 1, -50, 15],
+    origin: [50, 30],
+  });
+  assert.equal(itemOf(3)[0].matrix[0], Math.fround(0.8));
+  assert.deepEqual(decodeItemMatrixRows(kernel.itemMatrices).filter((_, i) => plan.items[i].nodeId === 3)[0].origin, [0, 40]);
+  assert.deepEqual(decodeItemMatrixRows(kernel.itemMatrices).filter((_, i) => plan.items[i].nodeId === 4)[0].origin, [10, 6]);
+  // gradient item and its border item both carry the skew matrix/origin
+  assert.equal(itemOf(5).length, 2);
+  assert.deepEqual(itemOf(5).map((it) => it.kind), [2, 1]);
+  for (const index of [0, 1]) {
+    const pos = plan.items.findIndex((it) => it.nodeId === 5 && it.kind === (index === 0 ? 2 : 1));
+    assert.deepEqual(decodeItemMatrixRows(kernel.itemMatrices)[pos].origin, [50, 0]);
+  }
+  assert.deepEqual(decodeItemMatrixRows(kernel.itemMatrices).filter((_, i) => plan.items[i].nodeId === 6)[0].origin, [0, 12]);
+  assert.deepEqual(decodeItemMatrixRows(kernel.itemMatrices).filter((_, i) => plan.items[i].nodeId === 7)[0].origin, [0, 0]);
+  assert.deepEqual(decodeItemMatrixRows(kernel.itemMatrices).filter((_, i) => plan.items[i].nodeId === 8)[0], {
+    matrix: [1, 0, 0, 1, 0, 0],
+    origin: [20, 10],
+  });
+  for (const index of plan.items.map((it, i) => (it.nodeId === 9 ? i : -1)).filter((i) => i >= 0)) {
+    assert.deepEqual(decodeItemMatrixRows(kernel.itemMatrices)[index], {
+      matrix: [1, 0, 0, 1, 0, 0],
+      origin: [0, 0],
+    });
+  }
+});
+
+test('parity: M947 layout-baked pure-translation transforms pair resolved matrix with pre-bake paint rect', async () => {
+  const b = new SceneBuilder({ width: 200, height: 150 });
+  const root = b.addElement({
+    nodeId: 1,
+    rect: [0, 0, 200, 150],
+    style: { overflow: 'hidden', bgColor: [0.1, 0.1, 0.1, 1] },
+  });
+
+  // Layout baked a pure-translation percent transform (+50%, +50% of 50x40
+  // = +25, +20) into the node's layout rect: rect [10, 10] -> [35, 30].
+  // The paint rect restores the pre-bake box [10, 10, 50, 40] while the item
+  // matrix carries the resolved translation [1, 0, 0, 1, 25, 20].
+  const bakedPct = b.addTransform({
+    matrix: [1, 0, 0, 1, 0, 0],
+    pctW: [50, 0],
+    pctH: [0, 50],
+    bakedShift: [25, 20],
+  });
+  const bakedNode = b.addElement({
+    nodeId: 2,
+    parent: root,
+    rect: [35, 30, 50, 40],
+    resolvedTransform: [1, 0, 0, 1, 25, 20],
+    style: {
+      bgColor: [1, 0, 0, 1],
+      borderColor: [1, 1, 1, 1],
+      borderWidths: [2, 2, 2, 2],
+      borderStyle: 'solid',
+      overflow: 'hidden',
+      transformRef: bakedPct,
+    },
+  });
+  // Child keeps its own layout rect and is clipped by the post-bake parent
+  // padding box (matching JS, which builds child clips from the original rect).
+  b.addElement({
+    nodeId: 3,
+    parent: bakedNode,
+    rect: [37, 32, 20, 20],
+    style: { bgColor: [0, 1, 0, 1] },
+  });
+
+  // Original rect intersects the clip, painted (pre-bake) rect leaves it:
+  // culling tests the original rect so the item is still emitted.
+  const bigShift = b.addTransform({
+    matrix: [1, 0, 0, 1, 150, 0],
+    bakedShift: [150, 0],
+  });
+  b.addElement({
+    nodeId: 4,
+    parent: root,
+    rect: [10, 10, 30, 30],
+    resolvedTransform: [1, 0, 0, 1, 150, 0],
+    style: {
+      bgColor: [0, 0, 1, 1],
+      transformRef: bigShift,
+    },
+  });
+
+  // Original rect outside the clip is culled even though the pre-bake rect
+  // would fall inside it (layout rect 220 - 100 = 120).
+  const negShift = b.addTransform({
+    matrix: [1, 0, 0, 1, 100, 0],
+    bakedShift: [100, 0],
+  });
+  b.addElement({
+    nodeId: 5,
+    parent: root,
+    rect: [220, 10, 30, 30],
+    resolvedTransform: [1, 0, 0, 1, 100, 0],
+    style: {
+      bgColor: [1, 0, 1, 1],
+      transformRef: negShift,
+    },
+  });
+
+  // Zero baked shift leaves the paint rect untouched (JS skips the shift).
+  const zeroShift = b.addTransform({
+    matrix: [1, 0, 0, 1, 0, 0],
+    bakedShift: [0, 0],
+  });
+  b.addElement({
+    nodeId: 6,
+    parent: root,
+    rect: [10, 80, 30, 30],
+    resolvedTransform: [1, 0, 0, 1, 0, 0],
+    style: {
+      bgColor: [0, 1, 1, 1],
+      transformRef: zeroShift,
+    },
+  });
+
+  const { scene, kernel } = await runScene(b);
+  const { plan } = assertParity(scene, kernel, 'baked-shift');
+  const baked = plan.items.find((it) => it.nodeId === 2);
+  assert.deepEqual(baked.rect, [10, 10, 50, 40]);
+  assert.deepEqual(baked.matrix, [1, 0, 0, 1, 25, 20]);
+  const shifted = plan.items.find((it) => it.nodeId === 4);
+  assert.deepEqual(shifted.rect, [-140, 10, 30, 30]);
+  assert.equal(shifted.clipRect !== null, true);
+  assert.equal(plan.items.some((it) => it.nodeId === 5), false, 'post-bake rect outside clip culls the node');
+  assert.deepEqual(plan.items.find((it) => it.nodeId === 6).rect, [10, 80, 30, 30]);
 });

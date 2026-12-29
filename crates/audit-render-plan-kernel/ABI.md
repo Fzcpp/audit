@@ -3,9 +3,11 @@
 ADR-030 (重 Rust 轻 JS) first-slice prototype: a standalone Rust crate that
 computes a narrow, self-contained part of the render-plan pipeline — paint
 order, overflow clip inheritance, BOX + GLYPH + legacy single-gradient item
-emission, 44-float instance packing, default batch grouping and the
-`uGradTable` stop table — from StyleRecord v2 paint rows plus a gradient
-side-table row input, and produces output byte-identical to the current JS
+emission, element transform matrices / transform-origin resolution (with the
+M947 layout-baked pure-translation shift), 44-float instance packing, default
+batch grouping, the `uGradTable` stop table and the per-item matrix/origin
+output table — from StyleRecord v2 paint rows plus gradient and transform
+side-table row inputs, and produces output byte-identical to the current JS
 reference on the covered feature set.
 
 No runtime wiring: `src/air-runtime/render-plan.mjs`, `src/air-render/batch.mjs`
@@ -25,7 +27,15 @@ All parity checks compare against the live JS implementation:
   - `normalizeGradient` (:5736), `resolveGradientStopOffsets` (:5145),
     `radialGeometryOf` (:5842) with `parseRadialPosition` (:5786), and
     `createGradientTableBuilder` (:5963, `addStops` / `build`)
-  - `renderPlanItemToInstanceFields` (:10486), `packRenderPlan` (:11011)
+  - `renderPlanItemToInstanceFields` (:12025), `packRenderPlan` (:11011)
+  - Element transforms: `normalizeMatrix` (:1348),
+    `resolveStyleTransformSide` (:1625), `elementLocalTransform` (:9287),
+    `layoutBoxResolvedTransform` (:9272), `isPureTranslation` (:9282),
+    `resolveTransformPercentMatrix` + `cleanMatrix`
+    (`src/air-style/resolver.mjs` :1862 / :1968),
+    `normalizeTransformOriginRecord` (:4444), `resolveOriginAxisPx` (:4502),
+    `resolveTransformOriginPx` (:4526), and the `aMatLoc1` / `aMatLoc2`
+    packing slots (`renderPlanItemToInstanceFields` :12025).
 - `src/air-contracts/instance-layout.mjs`: `INSTANCE_ATTRIBS` (:41, 44 floats /
   176 B), `writeInstance` (:73), `RENDER_KIND` (:57)
 - `src/air-render/batch.mjs`: `computeBatchesInto` (:4222), `groupInstances`
@@ -36,13 +46,16 @@ All parity checks compare against the live JS implementation:
 
 The parity tests (`test/air-render-plan-kernel/parity.test.mjs`) assert:
 item rows deep-equal to a projection of JS `plan.items` (all numbers f32-rounded
-as the item row stores f32), the instance buffer byte-identical to
-`packRenderPlan(...).buffer`, batch rows deep-equal to
-`groupInstances(packed.buffer, packed.instanceCount).batches`, and the gradient
-table (`present`, `width`, `stopCount`, `usedTexels`, `version` and the full
-float payload) equal to `plan.gradTable` (`null` when the plan interns no
-stops). The parity harness maps a 0-based JS `sideTables.gradient[i]` handle to
-kernel style word 108 = `i + 1` (the StyleRecord v2 1-based row id).
+as the item row stores f32), the item matrix / origin table deep-equal to
+`[...aMatLoc1, ...aMatLoc2]` of `renderPlanItemToInstanceFields(item)` (f32),
+the instance buffer byte-identical to `packRenderPlan(...).buffer`, batch rows
+deep-equal to `groupInstances(packed.buffer, packed.instanceCount).batches`,
+and the gradient table (`present`, `width`, `stopCount`, `usedTexels`,
+`version` and the full float payload) equal to `plan.gradTable` (`null` when
+the plan interns no stops). The parity harness maps a 0-based JS
+`sideTables.gradient[i]` handle to kernel style word 108 = `i + 1` and a
+0-based JS `sideTables.transforms[i]` handle to kernel style word 110 = `i + 1`
+(the StyleRecord v2 1-based row id).
 
 ## Covered slice (per `build` call, full rebuild)
 
@@ -62,13 +75,15 @@ kernel style word 108 = `i + 1` (the StyleRecord v2 1-based row id).
    - visibility (word 87 must be 0; hidden/collapse is out of slice),
    - paint colors (words 89..92 background, 93..96 color, 97..100 border),
    - corner radii (words 101..104, numeric px).
-   Words 120..127 must be 0. Word 108 is the gradient side-ref id (see item 2b);
-   SideRef words 109..119 non-zero are recorded as `side_ref_feature` and fail
-   closed (status 3, feature 2..12, offending node id) when the node is
-   painted — element rows and text-node own style rows alike. `display:none`
-   defers only the SideRef check for elements; the other paint-row validations
-   (non-px border width unit 13, unknown enum 14, visibility 15) still fail
-   closed during decode before the subtree is pruned.
+   Words 120..127 must be 0. Word 108 is the gradient side-ref id (item 2b)
+   and word 110 the transform side-ref id (item 2c); both use the same 0 /
+   `0xffffffff` (`AUX_NONE`) = none convention. SideRef words 109 and 111..119
+   non-zero are recorded as `side_ref_feature` and fail closed (status 3,
+   feature 2 and 4..12, offending node id) when the node is painted — element
+   rows and text-node own style rows alike. `display:none` defers only the
+   SideRef check for elements; the other paint-row validations (non-px border
+   width unit 13, unknown enum 14, visibility 15) still fail closed during
+   decode before the subtree is pruned.
 2b. **Legacy single gradient** (`GRAD_REF`, style word 108, `paintBoxSurface`
    legacy `if (!backgroundEmitted)` branch):
    - word 108 = 0 or `0xffffffff` (`AUX_NONE`) => no gradient. Any other value
@@ -116,6 +131,69 @@ kernel style word 108 = `i + 1` (the StyleRecord v2 1-based row id).
      floats `[r, g, b, a, offset, 0, 0, 0]`. Culled elements (`display:none`,
      zero rect, clipped away) never intern stops — matching JS, which only
      calls `addStops` inside `paintBoxSurface`.
+2c. **Element transforms** (`elementLocalTransform` / `normalizeMatrix` /
+   `resolveTransformPercentMatrix` / `resolveTransformOriginPx` /
+   `renderPlanItemToInstanceFields`):
+   - Word 110 = 0 or `0xffffffff` (`AUX_NONE`) => no transform (identity
+     matrix, no origin). Any other value is a 1-based transform side-table row
+     id (`id - 1` indexes the staged transform rows, set via
+     `air_render_set_transforms`). With zero transform rows staged the ref
+     fails closed as `STATUS_UNSUPPORTED_FEATURE` feature 3
+     (`FEATURE_TRANSFORM_TABLE`, offending node id), preserving the pre-slice
+     behavior; with rows staged but `id - 1` out of range it is a protocol
+     error `transform-ref-out-of-range`.
+   - Transform row decode (`src/transform.rs`): matrix words 0..6 must be
+     finite f32 (else `transform-row-invalid`); percent words 6..10 decode as
+     `finiteOr(..., 0)`; flags word 10 allows only bit 0
+     (`ORIGIN_PRESENT`) and bit 1 (`BAKED_SHIFT`) — any other bit fails
+     `transform-row-invalid`; reserved words 17..19 must be 0; when a flag is
+     off its payload words (origin 11..14 / baked 15..16) must be 0; origin
+     axis units 11/13 must be `<= 6` else `transform-origin-invalid`; a
+     baked-shift flag requires a pure-translation base matrix
+     (`a = d = 1`, `b = c = 0`) else `transform-baked-shift-not-translation`
+     and finite baked-shift words (else `transform-row-invalid`). A short row
+     (unaligned table) fails as `table-length-not-aligned` /
+     `transform-row-invalid`.
+   - Matrix resolution mirrors `resolveTransformPercentMatrix` +
+     `cleanMatrix`: `tx += (pctW[0] * W + pctH[0] * H) / 100`,
+     `ty += (pctW[1] * W + pctH[1] * H) / 100` with `W`/`H` the node rect
+     width/height (0 when the node has no rect; non-finite box sizes count
+     as 0); a percent word pair with non-finite words decodes through
+     `finiteOr` as 0; then every `|v| < 1e-12` collapses to `+0`. Non-finite
+     matrix entries fail closed instead of falling back to identity the way
+     JS `normalizeMatrix` returns null -> identity.
+   - Transform-origin px resolution mirrors `resolveTransformOriginPx` /
+     `resolveOriginAxisPx` against the element box `(w, h)`
+     (`max(0, finiteOr(w, 0))`): origin axis unit codes are 0 unset (= 50%),
+     1 px (value), 2 percent (`value * base / 100`), 3 `center`
+     (`base * 0.5`), 4 axis start (x `left` / y `top` -> 0), 5 axis end
+     (x `right` / y `bottom` -> base), 6 unresolved length or wrong-axis
+     keyword (-> 0, matching JS `resolveOriginAxisPx` returning null -> 0).
+     Absent origin flag => `None` => legacy `[0, 0]` packing slots; a declared
+     origin (even CSS-default `50% 50%` / `center`) requires setting bit 0.
+     `-0` cleans to `+0`.
+   - Every BOX item (background / border, including the border-only box
+     after a legacy gradient) and every legacy gradient item emitted for the
+     element carries the resolved matrix and (when present) resolved origin
+     px. GLYPH items always carry `IDENTITY_MATRIX` and no origin (JS
+     `visitTextNode` passes `IDENTITY_MATRIX`, and `emitItem` never attaches
+     `transformOrigin` to `GLYPH` kind); a text node's own style row word 110
+     is ignored exactly like word 108 — only element rows consume the
+     transform side ref. An origin-only declaration (`transform-origin`
+     without `transform`) is represented by a transform row with an identity
+     matrix and the origin flag.
+   - M947 baked shift: with flag bit 1 set the layout pass already baked the
+     pure-translation matrix into the node (and descendant) layout rects. The
+     element paints its box at `rect - bakedShift` (only when the shift is
+     non-zero, matching JS `bakedShift[0] !== 0 || bakedShift[1] !== 0`), with
+     the resolved matrix carrying the translation so the shader applies it
+     once; culling and the child clip still use the original layout rect.
+   - Error precedence for a visited element: side-ref unsupported check
+     (words 109 / 111..119) -> gradient row resolution/validation -> transform
+     row resolution/validation -> paint. `display:none` prunes before both
+     row reads; other visited elements (even zero-rect or clipped-away ones)
+     validate their transform row fail-closed, mirroring the gradient row
+     behavior.
 3. **Box paint** (`paintBoxSurface` combined path, no shadows / background
    layers / images / filters):
    - `borderVisible = borderWidth > 0 && borderStyle != none && borderColor.a > 0`
@@ -166,7 +244,10 @@ kernel style word 108 = `i + 1` (the StyleRecord v2 1-based row id).
 6. **Instance packing** (`renderPlanItemToInstanceFields` + `writeInstance`):
    44 floats in `INSTANCE_ATTRIBS` order (aPosSize, aMatLoc1, aMatLoc2,
    aRadius, aColor, aParams, aExtra, aBorderColor, aClipRect, aUVRect,
-   aRadiusY). Identity matrix `[1,0,0,1,0,0]`, zero origin slots, `auxHandle =
+   aRadiusY). `aMatLoc1 = [a, b, c, d]` and `aMatLoc2 = [tx, ty, originX,
+   originY]` come from the item's resolved matrix and origin px (identity
+   `[1,0,0,1,0,0]` + origin `[0,0]` when no transform/origin applies; GLYPH
+   items always use identity + `[0,0]`), `auxHandle =
    -1` (gradient items carry `id - 1`), `clipRect` absent => `NO_CLIP [0,0,-1,0]`,
    UV fallback `[0,0,1,1]` (linear gradients keep the default UV; radial
    gradients put `[stopBase, stopCount, 0, 0]` in `aUVRect`), GLYPH stroke =>
@@ -199,41 +280,52 @@ Handle table is a thread-local `RefCell<Vec<Option<RenderSession>>>`; handle
 
 ### Constants / status codes
 
-- `air_render_abi_version()` = 2 (v2 is additive over v1: legacy gradient
-  side-table input, gradient item emission and `uGradTable` outputs)
-- Strides: item 72 f32, instance 44 f32, batch 8 u32, node 12 u32,
-  style 128 u32, run 16 u32, glyph 20 u32, gradient 32 u32, gradient stop 8 u32.
+- `air_render_abi_version()` = 3 (v3 is additive over v2: transform side-table
+  input, transform matrix/origin resolution, the item matrix/origin output
+  table and `aMatLoc1` / `aMatLoc2` packing; v2 added the legacy gradient
+  side-table input, gradient item emission and `uGradTable` outputs over v1)
+- Strides: item 72 f32, item matrix 8 f32, instance 44 f32, batch 8 u32,
+  node 12 u32, style 128 u32, run 16 u32, glyph 20 u32, gradient 32 u32,
+  gradient stop 8 u32, transform 20 u32.
 - Statuses: 0 OK, 1 INVALID_HANDLE, 2 PROTOCOL_ERROR, 3 UNSUPPORTED_FEATURE,
   4 INVALID_ARGUMENT.
 - Unsupported feature codes: 1 = gradient ref (word 108) without any staged
-  gradient rows (pre-slice fail-closed behavior), 2..12 = SideRef words
-  109..119 (shadow, transform, clipShape, filter, backdropFilter, bgLayers,
-  gridTracks, animations, textExtras, tableStyle, images), 13 = non-px border
-  width unit, 14 = unknown enum/kind, 15 = visibility hidden/collapse.
+  gradient rows (pre-slice fail-closed behavior), 2 = shadow (word 109),
+  3 = transform ref (word 110) without any staged transform rows (pre-slice
+  fail-closed behavior; supported when transform rows are staged),
+  4..12 = SideRef words 111..119 (clipShape, filter, backdropFilter,
+  bgLayers, gridTracks, animations, textExtras, tableStyle, images),
+  13 = non-px border width unit, 14 = unknown enum/kind,
+  15 = visibility hidden/collapse.
 - Protocol error codes added in v2: `gradient-ref-out-of-range`,
   `gradient-row-invalid`, `gradient-descriptor-invalid`,
   `gradient-stop-range-out-of-bounds`, `gradient-stop-row-invalid`.
+- Protocol error codes added in v3: `transform-ref-out-of-range`,
+  `transform-row-invalid`, `transform-origin-invalid`,
+  `transform-baked-shift-not-translation`.
 
-### Export list (39 functions; plus `memory`, `__data_end`, `__heap_base`)
+### Export list (43 functions; plus `memory`, `__data_end`, `__heap_base`)
 
 - Session lifecycle: `air_render_session_new`, `air_render_session_free`
 - Version / strides: `air_render_abi_version`,
-  `air_render_item_stride_floats`, `air_render_instance_stride_floats`,
-  `air_render_batch_stride_u32`, `air_render_node_stride_u32`,
-  `air_render_style_stride_u32`, `air_render_run_stride_u32`,
-  `air_render_glyph_stride_u32`, `air_render_gradient_stride_u32`,
-  `air_render_gradient_stop_stride_u32`
+  `air_render_item_stride_floats`, `air_render_item_matrix_stride_floats`,
+  `air_render_instance_stride_floats`, `air_render_batch_stride_u32`,
+  `air_render_node_stride_u32`, `air_render_style_stride_u32`,
+  `air_render_run_stride_u32`, `air_render_glyph_stride_u32`,
+  `air_render_gradient_stride_u32`, `air_render_gradient_stop_stride_u32`,
+  `air_render_transform_stride_u32`
 - Input staging: `air_render_input_ensure_capacity`,
   `air_render_input_capacity_u32`, `air_render_set_viewport`,
   `air_render_set_tree`, `air_render_set_styles`, `air_render_set_text`,
-  `air_render_set_gradients`
+  `air_render_set_gradients`, `air_render_set_transforms`
 - Build and outputs: `air_render_build`, `air_render_item_count`,
-  `air_render_items_ptr`, `air_render_instance_count`,
-  `air_render_instances_ptr`, `air_render_batch_count`,
-  `air_render_batches_ptr`, `air_render_grad_table_present`,
-  `air_render_grad_table_len`, `air_render_grad_table_ptr`,
-  `air_render_grad_table_width`, `air_render_grad_table_stop_count`,
-  `air_render_grad_table_used_texels`, `air_render_grad_table_version`
+  `air_render_items_ptr`, `air_render_item_matrices_ptr`,
+  `air_render_instance_count`, `air_render_instances_ptr`,
+  `air_render_batch_count`, `air_render_batches_ptr`,
+  `air_render_grad_table_present`, `air_render_grad_table_len`,
+  `air_render_grad_table_ptr`, `air_render_grad_table_width`,
+  `air_render_grad_table_stop_count`, `air_render_grad_table_used_texels`,
+  `air_render_grad_table_version`
 - Status / errors: `air_render_plan_version`, `air_render_last_status`,
   `air_render_unsupported_feature`, `air_render_unsupported_node`,
   `air_render_protocol_error_ptr`, `air_render_protocol_error_len`
@@ -253,8 +345,11 @@ Handle table is a thread-local `RefCell<Vec<Option<RenderSession>>>`; handle
 - `air_render_set_gradients(h, rows_ptr, row_words, stops_ptr, stop_words) -> u32`
   (replaces any previously staged gradient rows/stops; word counts must be
   aligned to the 32/8-word strides, else `STATUS_INVALID_ARGUMENT`)
-- `air_render_build(h) -> u32` (clears outputs and the gradient table on any
-  failure; increments `plan_version` only on success)
+- `air_render_set_transforms(h, rows_ptr, row_words) -> u32` (replaces any
+  previously staged transform rows; the word count must be aligned to the
+  20-word stride, else `STATUS_INVALID_ARGUMENT`)
+- `air_render_build(h) -> u32` (clears outputs, the item matrix table and the
+  gradient table on any failure; increments `plan_version` only on success)
 
 ### Input row layouts (all u32 words; float payloads are IEEE-754 f32 bits)
 
@@ -297,6 +392,27 @@ must be 0 (`gradient-stop-row-invalid`). Stop rows are addressed by
 `stop_start`/`stop_count`; out-of-range (including u32 overflow) fails closed
 (`gradient-stop-range-out-of-bounds`).
 
+Transform row (stride 20): `[matrix a,b,c,d,tx,ty f32, pctW wx,wy f32,
+pctH hx,hy f32, flags, originX_unit, originX_value f32, originY_unit,
+originY_value f32, baked_x f32, baked_y f32, 0, 0, 0]`. Flags: bit 0
+`ORIGIN_PRESENT` (origin words 11..14 valid), bit 1 `BAKED_SHIFT` (layout
+already baked this pure-translation transform into node rects; words 15..16
+are the shift). All other flag bits and reserved words 17..19 must be 0.
+Non-finite pct words decode as 0. Origin axis units: 0 unset (= 50%),
+1 px, 2 percent, 3 `center`, 4 axis start (x `left` / y `top`), 5 axis end
+(x `right` / y `bottom`), 6 unresolved length or wrong-axis keyword (-> 0).
+Adapter contract: pass the same `{ matrix, pctW: [wx, wy], pctH: [hx, hy] }`
+record JS `resolveTransformPercentMatrix` consumes (value order matches
+`resolveTransformPercentMatrix`: `tx += (wx*W + hx*H)/100`,
+`ty += (wy*W + hy*H)/100`); normalize `transform-origin` with
+`normalizeTransformOriginRecord` first and encode each axis token with the
+unit table above; encode an origin-only declaration (no `transform`) as an
+identity-matrix row with `ORIGIN_PRESENT`; for a layout-baked pure translation
+(`layoutBoxResolvedTransform`), either pass the original matrix + percent
+record or the already-resolved pure-translation matrix, and set
+`BAKED_SHIFT` with the resolved `[tx, ty]` from the layout's
+`resolvedTransform`.
+
 ### Output tables
 
 - `air_render_item_count(h)`, `air_render_items_ptr(h)` — flat f32 rows, stride
@@ -309,9 +425,19 @@ must be 0 (`gradient-stop-row-invalid`). Stop rows are addressed by
   glyphUvs present+4, uvRect present+4, auxHandle, flags, opacity, extra(4),
   borderWidths present+4, aExtra present+4, borderStyle present+code,
   textStroke present+width+color(4), radiusY present+4; 68..71 reserved.
-  Matrix is identity in this slice and is not stored.
+  The item transform matrix/origin is stored in the separate item matrix table
+  below (the 72-float item row itself stays unchanged from v2).
+- `air_render_item_matrices_ptr(h)` — per-item transform table, f32, stride
+  `air_render_item_matrix_stride_floats()` = 8: `[m0, m1, m2, m3, m4, m5,
+  originX, originY]` (matrix `[a, b, c, d, tx, ty]` then resolved origin px;
+  absent origin packs `[0, 0]`; GLYPH items always identity + `[0, 0]`). Row
+  count equals `air_render_item_count(h)` (no separate count export; gate on
+  `air_render_item_count`). The table is a direct f32 projection of the
+  `aMatLoc1` / `aMatLoc2` fields `renderPlanItemToInstanceFields` produces,
+  and failed builds clear it.
 - `air_render_instance_count(h)`, `air_render_instances_ptr(h)` — f32, stride
-  44, direct contract layout for renderer upload.
+  44, direct contract layout for renderer upload (`aMatLoc1` = `[m0..m3]`,
+  `aMatLoc2` = `[m4, m5, originX, originY]`).
 - `air_render_batch_count(h)`, `air_render_batches_ptr(h)` — u32, stride 8:
   `[first_instance, instance_count, kind (i32, -1 mixed), texture_page (i32
   >= 0), has_gradient (0/1), has_clip_path (0/1), byte_offset, byte_length]`.
@@ -333,12 +459,15 @@ must be 0 (`gradient-stop-row-invalid`). Stop rows are addressed by
   (static ASCII protocol error code, e.g. `style-record-invalid`,
   `style-row-out-of-range`, `glyph-range-out-of-bounds`,
   `tree-cycle-or-duplicate-child`, `run-rect-non-finite`, `run-chain-cycle`,
-  `run-row-out-of-range`).
+  `run-row-out-of-range`, `gradient-ref-out-of-range`,
+  `transform-ref-out-of-range`, `transform-row-invalid`,
+  `transform-origin-invalid`, `transform-baked-shift-not-translation`,
+  `table-length-not-aligned`).
 - Zero-item builds leave the output `Vec`s empty, whose `as_ptr()` is a
   non-null dangling pointer (observed value 4) with count 0: callers must gate
   every read on `air_render_item_count` / `air_render_instance_count` /
-  `air_render_batch_count` and must never dereference a pointer whose count is
-  0.
+  `air_render_batch_count` (and `air_render_item_count` for the item matrix
+  table) and must never dereference a pointer whose count is 0.
 - Output pointers are valid until the next mutating call on that session
   (including `air_render_build`) or `air_render_session_free`.
 
@@ -355,8 +484,12 @@ slice; they are listed so no caller mistakes the prototype for full parity:
   box/text shadows, background images / `TEXTURE_QUAD` / `SVG_QUAD`,
   object-fit, backdrop blur, element filters, group markers (`mixBlendMode` /
   `isolation` / opacity group FBO semantics — opacity always multiplies per
-  item), transforms and `transformOrigin` (matrix always identity, origin
-  slots 0), clip-path shapes / clip table (`ClipShapeTableBuilder`
+  item), 3D/perspective transforms or matrix decomposition (the transform row
+  carries a 2D affine `[a, b, c, d, tx, ty]` only; percent `translate`
+  coefficients resolve against the box, other percentage units stay
+  adapter-normalized), `transform-origin` supplied without any transform side
+  row (the kernel only reads origins through word 110 rows; see item 2c),
+  clip-path shapes / clip table (`ClipShapeTableBuilder`
   /`packed.clipTable` stays fail-closed via word 111 feature 4; rectangular
   clips remain per-instance `aClipRect` like JS), pseudo elements, selection
   highlights, text decorations, ellipsis, text fill / background-clip:text,
@@ -364,11 +497,14 @@ slice; they are listed so no caller mistakes the prototype for full parity:
   row strokes are supported), animations/transitions sampling, ellipsis.
 - **Style inputs**: percent/em/rem/etc. border widths (fail closed with
   feature 13), percentage/raw border radius (numeric px only), `visibility:
-  hidden/collapse` (feature 15), SideRef tables 109..119 (features 2..12),
-  box extras fields not present in the 128-word v2 record (mix-blend,
-  isolation, clip-path, filter, transform-origin, text-decoration, etc.).
+  hidden/collapse` (feature 15), SideRef tables 109 and 111..119 (features
+  2 and 4..12; word 110 transform is supported as item 2c), box extras fields
+  not present in the 128-word v2 record (mix-blend, isolation, clip-path,
+  filter, transform-origin tokens, text-decoration, etc.).
   Gradient refs: inline gradient objects are adapter-interned rows; the
   kernel's `auxHandle` is the resolver handle (`word 108 - 1`), not `-1`.
+  Transform refs: transform records are adapter-interned transform rows
+  (word 110 = row id + 1); `transform-origin` must be carried in that row.
 - **Text**: text-only runs without glyphs emit nothing; `textRuns`,
   `textDecorations`, `selectionHighlights` mirrors are not produced; run text
   string is not carried; inherited style-level text stroke and run-level
@@ -381,7 +517,9 @@ slice; they are listed so no caller mistakes the prototype for full parity:
 - **Mirrors/metadata**: `boxes`, `textRuns`, `images`, `backdropBlurs`,
   `filters`, `groups`, `backgroundLayers`, `backgroundClipText`,
   `texturePages`, `nodeParentIds`, `nodeClipShapes` are not produced; the
-  gradient table IS produced (`air_render_grad_table_*`), while `boxes`
+  gradient table IS produced (`air_render_grad_table_*`) and the per-item
+  transform matrix/origin table IS produced (`air_render_item_matrices_ptr`,
+  mirroring `aMatLoc1` / `aMatLoc2`), while `boxes`
   mirrors and `plan.gradTable` metadata beyond data/width/stopCount/usedTexels/
   version (e.g. builder reuse across frames) are not modelled.
 - **Instance/batch prep**: no clip table (`clipRect` only; `packed.clipTable`
@@ -396,15 +534,19 @@ slice; they are listed so no caller mistakes the prototype for full parity:
 - **Host boundary**: style resolution, layout, text shaping/rasterization,
   resource mapping, WebGL2 state and composite passes stay in JS/host. The
   adapter that fills the input rows (from StyleRecord v2 + layout rows +
-  glyph quads + gradient side rows) is not part of this slice; tests construct
-  rows directly. The adapter contract: set run flag bit 2 (`has_rect`) only for
+  glyph quads + gradient/transform side rows) is not part of this slice; tests
+  construct rows directly. The adapter contract: set run flag bit 2
+  (`has_rect`) only for
   a finite run rect (an absent/unparsable JS `run.rect` clears the bit so the
   kernel uses the glyph-bounds fallback), write `[0,0,1,1]` glyph UVs for
   glyphs without UVs (the kernel reads glyph UVs literally and only falls back
   on non-finite values), link a node's runs through run word 12
-  (`0xffffffff` on the last run), and map a 0-based resolver gradient handle
+  (`0xffffffff` on the last run), map a 0-based resolver gradient handle
   `g` to style word 108 = `g + 1` with gradient row `g` staged through
-  `air_render_set_gradients` (0 or `0xffffffff` = no gradient).
+  `air_render_set_gradients` (0 or `0xffffffff` = no gradient), and map a
+  0-based transform handle `t` to style word 110 = `t + 1` with transform row
+  `t` staged through `air_render_set_transforms` (0 or `0xffffffff` = no
+  transform).
 - **Performance / cold start / bundle accounting**: not measured here
   【未证实待验】; no engineering size budget is claimed for this prototype
   (the wasm artifact size/sha is provenance only).
@@ -420,10 +562,12 @@ cp crates/audit-render-plan-kernel/target/wasm32-unknown-unknown/release/audit_r
 node --test test/air-render-plan-kernel/*.test.mjs
 ```
 
-Provenance (M41, 2026-12-29): committed `dist/audit_render_plan_kernel.wasm`
-is 116,355 B, sha256
-`7f56c7cd614d11a6dc837d3c91a6491171bb22231a38ded0cfab949df3374ddb`, 0 imports,
-39 function exports + `memory` / `__data_end` / `__heap_base`; two fresh
-`CARGO_TARGET_DIR` offline `--locked` release rebuilds were byte-identical
-(sha256 recorded above; size/sha are provenance only — no exact pin is
-asserted by tests).
+Provenance (M70, 2026-12-29): committed `dist/audit_render_plan_kernel.wasm`
+is 121,888 B, sha256
+`b188023afe81d512bf8b3f1bd879ac9bce8f44083158eb9508f6938f20792e1a`, 0 imports,
+43 function exports + `memory` / `__data_end` / `__heap_base`; two fresh
+`CARGO_TARGET_DIR` offline `--locked` release rebuilds were byte-identical to
+the committed artifact (same sha256; size/sha are provenance only — no exact
+pin is asserted by tests). Prior v2 artifact (M41): 116,355 B, sha256
+`7f56c7cd614d11a6dc837d3c91a6491171bb22231a38ded0cfab949df3374ddb`, 39 function
+exports.

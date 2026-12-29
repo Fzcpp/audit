@@ -9,8 +9,9 @@ use std::cell::RefCell;
 use crate::session::RenderSession;
 use crate::{
     AIR_RENDER_ABI_VERSION, BATCH_STRIDE_U32, GLYPH_STRIDE_U32, GRADIENT_STOP_STRIDE_U32,
-    GRADIENT_STRIDE_U32, INSTANCE_STRIDE_FLOATS, ITEM_STRIDE_FLOATS, NODE_STRIDE_U32,
-    RUN_STRIDE_U32, STATUS_INVALID_ARGUMENT, STATUS_INVALID_HANDLE, STYLE_STRIDE_U32,
+    GRADIENT_STRIDE_U32, INSTANCE_STRIDE_FLOATS, ITEM_MATRIX_STRIDE_FLOATS, ITEM_STRIDE_FLOATS,
+    NODE_STRIDE_U32, RUN_STRIDE_U32, STATUS_INVALID_ARGUMENT, STATUS_INVALID_HANDLE,
+    STYLE_STRIDE_U32, TRANSFORM_STRIDE_U32,
 };
 
 thread_local! {
@@ -135,6 +136,16 @@ pub extern "C" fn air_render_gradient_stride_u32() -> u32 {
 #[no_mangle]
 pub extern "C" fn air_render_gradient_stop_stride_u32() -> u32 {
     GRADIENT_STOP_STRIDE_U32 as u32
+}
+
+#[no_mangle]
+pub extern "C" fn air_render_transform_stride_u32() -> u32 {
+    TRANSFORM_STRIDE_U32 as u32
+}
+
+#[no_mangle]
+pub extern "C" fn air_render_item_matrix_stride_floats() -> u32 {
+    ITEM_MATRIX_STRIDE_FLOATS as u32
 }
 
 #[no_mangle]
@@ -298,6 +309,26 @@ pub unsafe extern "C" fn air_render_set_gradients(
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn air_render_set_transforms(
+    handle: u32,
+    rows_ptr: *const u32,
+    row_word_count: u32,
+) -> u32 {
+    let rows = match copy_u32_words(
+        rows_ptr,
+        row_word_count as usize,
+        crate::session::MAX_TRANSFORMS * TRANSFORM_STRIDE_U32,
+    ) {
+        Ok(v) => v,
+        Err(status) => return status,
+    };
+    match with_session(handle, |s| s.set_transforms(&rows)) {
+        Some(status) => status,
+        None => STATUS_INVALID_HANDLE,
+    }
+}
+
+#[no_mangle]
 pub extern "C" fn air_render_build(handle: u32) -> u32 {
     match with_session(handle, |s| s.build()) {
         Some(status) => status,
@@ -322,6 +353,23 @@ pub extern "C" fn air_render_items_ptr(handle: u32) -> *const f32 {
             .and_then(|slot| slot.as_ref())
         {
             Some(session) => session.items.as_ptr(),
+            None => std::ptr::null(),
+        }
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn air_render_item_matrices_ptr(handle: u32) -> *const f32 {
+    SESSIONS.with(|cell| {
+        let table = cell.borrow();
+        if handle == 0 {
+            return std::ptr::null();
+        }
+        match table
+            .get((handle - 1) as usize)
+            .and_then(|slot| slot.as_ref())
+        {
+            Some(session) => session.item_matrices.as_ptr(),
             None => std::ptr::null(),
         }
     })

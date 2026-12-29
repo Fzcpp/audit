@@ -3,6 +3,10 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { encodeStyleRecordV2 } from '../../src/air-contracts/style-record-v2.mjs';
+import {
+  normalizeTransformOriginRecord,
+  renderPlanItemToInstanceFields,
+} from '../../src/air-runtime/render-plan.mjs';
 
 const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
 export const REPO_ROOT = path.resolve(TEST_DIR, '..', '..');
@@ -20,9 +24,32 @@ export const RUN_STRIDE_U32 = 16;
 export const GLYPH_STRIDE_U32 = 20;
 export const GRADIENT_STRIDE_U32 = 32;
 export const GRADIENT_STOP_STRIDE_U32 = 8;
+export const TRANSFORM_STRIDE_U32 = 20;
 export const ITEM_STRIDE_FLOATS = 72;
+export const ITEM_MATRIX_STRIDE_FLOATS = 8;
 export const INSTANCE_STRIDE_FLOATS = 44;
 export const BATCH_STRIDE_U32 = 8;
+
+export const ITEM_MATRIX_OFF = Object.freeze({
+  MATRIX: 0,
+  ORIGIN: 6,
+});
+
+export const TRANSFORM_OFF = Object.freeze({
+  MATRIX: 0,
+  PCT_W: 6,
+  PCT_H: 8,
+  FLAGS: 10,
+  ORIGIN_X_UNIT: 11,
+  ORIGIN_X_VALUE: 12,
+  ORIGIN_Y_UNIT: 13,
+  ORIGIN_Y_VALUE: 14,
+  BAKED_X: 15,
+  BAKED_Y: 16,
+});
+
+export const TRANSFORM_FLAG_ORIGIN_PRESENT = 1;
+export const TRANSFORM_FLAG_BAKED_SHIFT = 2;
 
 export const ITEM_OFF = Object.freeze({
   KIND: 0,
@@ -129,6 +156,8 @@ export function stylePair(spec = {}) {
   if (spec.overflowX !== undefined) jsStyle.overflowX = spec.overflowX;
   if (spec.overflowY !== undefined) jsStyle.overflowY = spec.overflowY;
   if (spec.gradRef !== undefined) jsStyle.gradRef = spec.gradRef;
+  if (spec.transformRef !== undefined) jsStyle.transformRef = spec.transformRef;
+  if (spec.transformOrigin !== undefined) jsStyle.transformOrigin = spec.transformOrigin;
 
   const fields = {
     display,
@@ -153,7 +182,38 @@ export function stylePair(spec = {}) {
   // StyleRecord v2 side refs are 1-based row ids (0 = none); the JS render-plan
   // side-table handle is the 0-based row index.
   if (spec.gradRef !== undefined) row[108] = (spec.gradRef + 1) >>> 0;
+  if (spec.transformRef !== undefined) row[110] = (spec.transformRef + 1) >>> 0;
   return { jsStyle, row };
+}
+
+const ORIGIN_AXIS_NUMBER_RE = /^([+-]?(?:\d+\.?\d*|\.\d+))(px|%)?$/;
+
+/**
+ * Encode one normalized transform-origin axis token into the kernel's
+ * `(unit, value)` pair. Mirrors `resolveOriginAxisPx` grammar: a wrong-axis
+ * keyword, empty string or unresolvable length becomes the unresolved unit
+ * (resolves to 0 px), matching JS null -> 0.
+ */
+export function encodeOriginAxis(token, axis) {
+  if (typeof token === 'number') {
+    return Number.isFinite(token) ? { unit: 1, value: token } : { unit: 6, value: 0 };
+  }
+  if (typeof token !== 'string') return { unit: 6, value: 0 };
+  const t = token.trim().toLowerCase();
+  if (t === '') return { unit: 6, value: 0 };
+  if (t === 'center') return { unit: 3, value: 0 };
+  if (axis === 'x') {
+    if (t === 'left') return { unit: 4, value: 0 };
+    if (t === 'right') return { unit: 5, value: 0 };
+  } else {
+    if (t === 'top') return { unit: 4, value: 0 };
+    if (t === 'bottom') return { unit: 5, value: 0 };
+  }
+  const m = ORIGIN_AXIS_NUMBER_RE.exec(t);
+  if (!m) return { unit: 6, value: 0 };
+  const v = Number(m[1]);
+  if (!Number.isFinite(v)) return { unit: 6, value: 0 };
+  return { unit: (!m[2] || m[2] === 'px') ? 1 : 2, value: v };
 }
 
 export class SceneBuilder {
@@ -172,6 +232,66 @@ export class SceneBuilder {
     this.gradients = [];
     this.gradientRows = [];
     this.gradientStopRows = [];
+    this.transforms = [];
+    this.transformRows = [];
+  }
+
+  /**
+   * Intern a transform side-table record (`{ matrix, pctW, pctH }`, the shape
+   * `resolveTransformPercentMatrix` consumes) and its kernel transform row
+   * (stride 20). Returns the 0-based handle used as `style.transformRef`
+   * (the kernel style row stores handle + 1).
+   *
+   * `spec.origin` is a transform-origin token (string or `{x, y}`) normalized
+   * through `normalizeTransformOriginRecord`; `spec.bakedShift` is the M947
+   * layout-baked pure-translation `[dx, dy]` (the JS reference gets the same
+   * matrix through the node's layout `resolvedTransform`).
+   */
+  addTransform(spec = {}) {
+    const handle = this.transforms.length;
+    const matrixRaw = Array.isArray(spec.matrix) ? spec.matrix : [1, 0, 0, 1, 0, 0];
+    if (matrixRaw.length !== 6) throw new Error('transform matrix must have 6 entries');
+    const matrix = matrixRaw.map(fround);
+    const pctW = (spec.pctW ?? [0, 0]).map(fround);
+    const pctH = (spec.pctH ?? [0, 0]).map(fround);
+    const originToken = spec.origin === undefined || spec.origin === null
+      ? null
+      : normalizeTransformOriginRecord(spec.origin);
+    if (spec.origin !== undefined && spec.origin !== null && originToken === null) {
+      throw new Error('transform origin must normalize to a token record');
+    }
+    const baked = spec.bakedShift === undefined || spec.bakedShift === null
+      ? null
+      : spec.bakedShift.map(fround);
+    const row = new Array(TRANSFORM_STRIDE_U32).fill(0);
+    for (let i = 0; i < 6; i += 1) row[TRANSFORM_OFF.MATRIX + i] = f32Bits(matrix[i]);
+    row[TRANSFORM_OFF.PCT_W] = f32Bits(pctW[0]);
+    row[TRANSFORM_OFF.PCT_W + 1] = f32Bits(pctW[1]);
+    row[TRANSFORM_OFF.PCT_H] = f32Bits(pctH[0]);
+    row[TRANSFORM_OFF.PCT_H + 1] = f32Bits(pctH[1]);
+    let flags = 0;
+    if (originToken !== null) {
+      flags |= TRANSFORM_FLAG_ORIGIN_PRESENT;
+      const ax = encodeOriginAxis(originToken.x, 'x');
+      const ay = encodeOriginAxis(originToken.y, 'y');
+      row[TRANSFORM_OFF.ORIGIN_X_UNIT] = ax.unit >>> 0;
+      row[TRANSFORM_OFF.ORIGIN_X_VALUE] = f32Bits(ax.value);
+      row[TRANSFORM_OFF.ORIGIN_Y_UNIT] = ay.unit >>> 0;
+      row[TRANSFORM_OFF.ORIGIN_Y_VALUE] = f32Bits(ay.value);
+    }
+    if (baked !== null) {
+      flags |= TRANSFORM_FLAG_BAKED_SHIFT;
+      row[TRANSFORM_OFF.BAKED_X] = f32Bits(baked[0]);
+      row[TRANSFORM_OFF.BAKED_Y] = f32Bits(baked[1]);
+    }
+    row[TRANSFORM_OFF.FLAGS] = flags >>> 0;
+    this.transforms.push({
+      matrix: matrix.slice(),
+      pctW: pctW.slice(),
+      pctH: pctH.slice(),
+    });
+    this.transformRows.push(row);
+    return handle;
   }
 
   /**
@@ -250,7 +370,7 @@ export class SceneBuilder {
     return handle;
   }
 
-  addElement({ nodeId, parent = -1, style = {}, rect = null }) {
+  addElement({ nodeId, parent = -1, style = {}, rect = null, resolvedTransform = null }) {
     const index = this.nodes.length;
     const pair = stylePair(style);
     const styleRow = this.styleRows.length;
@@ -263,6 +383,7 @@ export class SceneBuilder {
       jsStyle: pair.jsStyle,
       runRow: 0xffffffff,
       rect: rect ? rect.map(fround) : null,
+      resolvedTransform: resolvedTransform ? resolvedTransform.map(fround) : null,
       children: [],
       jsRun: null,
       textContent: '',
@@ -412,6 +533,10 @@ export class SceneBuilder {
     for (let i = 0; i < this.gradientStopRows.length; i += 1) {
       gradientStopWords.set(this.gradientStopRows[i], i * GRADIENT_STOP_STRIDE_U32);
     }
+    const transformWords = new Uint32Array(this.transformRows.length * TRANSFORM_STRIDE_U32);
+    for (let i = 0; i < this.transformRows.length; i += 1) {
+      transformWords.set(this.transformRows[i], i * TRANSFORM_STRIDE_U32);
+    }
     return {
       nodes: nodeWords,
       children: Uint32Array.from(children),
@@ -420,6 +545,7 @@ export class SceneBuilder {
       glyphs: glyphWords,
       gradients: gradientWords,
       gradientStops: gradientStopWords,
+      transforms: transformWords,
     };
   }
 
@@ -446,7 +572,13 @@ export class SceneBuilder {
         };
       }
       styleMap.set(object, rec.jsStyle);
-      layoutMap.set(object, rec.rect ? { x: rec.rect[0], y: rec.rect[1], width: rec.rect[2], height: rec.rect[3] } : null);
+      layoutMap.set(object, rec.rect ? {
+        x: rec.rect[0],
+        y: rec.rect[1],
+        width: rec.rect[2],
+        height: rec.rect[3],
+        ...(rec.resolvedTransform ? { resolvedTransform: rec.resolvedTransform.slice() } : {}),
+      } : null);
       if (rec.kind === 1 && rec.jsRun !== null) runsMap.set(object, rec.jsRun);
       return object;
     };
@@ -458,7 +590,7 @@ export class SceneBuilder {
       styleOf: (node) => styleMap.get(node),
       layoutOf: (node) => layoutMap.get(node) ?? null,
       textRunsProvider: (node) => runsMap.get(node) ?? null,
-      sideTables: { gradients: this.gradients },
+      sideTables: { gradients: this.gradients, transforms: this.transforms },
       tables,
     };
   }
@@ -538,6 +670,9 @@ export function runKernelTables(kernel, viewport, tables) {
     gradientStopsPtr,
     gradStops.length,
   );
+  const transformRows = tables.transforms ?? new Uint32Array(0);
+  const [transformsPtr] = stageTables(kernel, [transformRows]);
+  statuses.transforms = e.air_render_set_transforms(handle, transformsPtr, transformRows.length);
   statuses.build = e.air_render_build(handle);
   const itemCount = e.air_render_item_count(handle);
   const instanceCount = e.air_render_instance_count(handle);
@@ -546,6 +681,15 @@ export function runKernelTables(kernel, viewport, tables) {
   if (itemCount > 0) {
     const ptr = e.air_render_items_ptr(handle);
     items = new Float32Array(e.memory.buffer, ptr, itemCount * ITEM_STRIDE_FLOATS).slice();
+  }
+  let itemMatrices = new Float32Array(0);
+  if (itemCount > 0) {
+    const ptr = e.air_render_item_matrices_ptr(handle);
+    itemMatrices = new Float32Array(
+      e.memory.buffer,
+      ptr,
+      itemCount * ITEM_MATRIX_STRIDE_FLOATS,
+    ).slice();
   }
   let instances = new Float32Array(0);
   if (instanceCount > 0) {
@@ -587,6 +731,7 @@ export function runKernelTables(kernel, viewport, tables) {
     instanceCount,
     batchCount,
     items,
+    itemMatrices,
     instances,
     batches,
     gradTable,
@@ -637,6 +782,19 @@ export function decodeItemRows(items) {
       textStroke: row[ITEM_OFF.TEXT_STROKE_PRESENT]
         ? { width: row[ITEM_OFF.TEXT_STROKE_WIDTH], color: sliceAt(row, ITEM_OFF.TEXT_STROKE_COLOR, 4) }
         : null,
+    });
+  }
+  return out;
+}
+
+export function decodeItemMatrixRows(itemMatrices) {
+  const count = itemMatrices.length / ITEM_MATRIX_STRIDE_FLOATS;
+  const out = [];
+  for (let i = 0; i < count; i += 1) {
+    const row = itemMatrices.subarray(i * ITEM_MATRIX_STRIDE_FLOATS, (i + 1) * ITEM_MATRIX_STRIDE_FLOATS);
+    out.push({
+      matrix: sliceAt(row, ITEM_MATRIX_OFF.MATRIX, 6),
+      origin: sliceAt(row, ITEM_MATRIX_OFF.ORIGIN, 2),
     });
   }
   return out;
@@ -702,6 +860,18 @@ export function projectJsItem(item) {
     aExtra: item.aExtra ?? null,
     borderStyle: item.borderStyle ?? null,
     textStroke: item.textStroke ? { width: item.textStroke.width, color: item.textStroke.color } : null,
+  });
+}
+
+/**
+ * Project one JS plan item's transform onto the 8-float kernel item matrix row
+ * (`[...aMatLoc1, ...aMatLoc2]` of `renderPlanItemToInstanceFields`, f32).
+ */
+export function projectJsItemMatrix(item) {
+  const fields = renderPlanItemToInstanceFields(item);
+  return [...fields.aMatLoc1, ...fields.aMatLoc2].map((v) => {
+    const f = Math.fround(v);
+    return f === 0 ? 0 : f;
   });
 }
 

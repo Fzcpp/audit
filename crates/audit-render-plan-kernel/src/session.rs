@@ -6,11 +6,12 @@
 //! until the next mutating call.
 
 use crate::pack::{compute_batches, serialize_batches, write_instance};
-use crate::plan::{build_plan, write_item_row, PlanError, PlanInput, Viewport};
+use crate::plan::{build_plan, write_item_matrix_row, write_item_row, PlanError, PlanInput, Viewport};
 use crate::{
     GLYPH_STRIDE_U32, GRADIENT_STOP_STRIDE_U32, GRADIENT_STRIDE_U32, INSTANCE_STRIDE_FLOATS,
-    ITEM_STRIDE_FLOATS, NODE_STRIDE_U32, RUN_STRIDE_U32, STATUS_INVALID_ARGUMENT, STATUS_OK,
-    STATUS_PROTOCOL_ERROR, STATUS_UNSUPPORTED_FEATURE, STYLE_STRIDE_U32,
+    ITEM_MATRIX_STRIDE_FLOATS, ITEM_STRIDE_FLOATS, NODE_STRIDE_U32, RUN_STRIDE_U32,
+    STATUS_INVALID_ARGUMENT, STATUS_OK, STATUS_PROTOCOL_ERROR, STATUS_UNSUPPORTED_FEATURE,
+    STYLE_STRIDE_U32, TRANSFORM_STRIDE_U32,
 };
 
 pub const MAX_NODES: usize = 1_000_000;
@@ -20,6 +21,7 @@ pub const MAX_RUNS: usize = 1_000_000;
 pub const MAX_GLYPHS: usize = 4_000_000;
 pub const MAX_GRADIENTS: usize = 1_000_000;
 pub const MAX_GRADIENT_STOPS: usize = 4_000_000;
+pub const MAX_TRANSFORMS: usize = 1_000_000;
 
 pub struct RenderSession {
     pub width: f32,
@@ -34,7 +36,9 @@ pub struct RenderSession {
     pub glyphs: Vec<u32>,
     pub gradients: Vec<u32>,
     pub gradient_stops: Vec<u32>,
+    pub transforms: Vec<u32>,
     pub items: Vec<f32>,
+    pub item_matrices: Vec<f32>,
     pub instances: Vec<f32>,
     pub batches: Vec<u32>,
     pub grad_table: Vec<f32>,
@@ -74,7 +78,9 @@ impl RenderSession {
             glyphs: Vec::new(),
             gradients: Vec::new(),
             gradient_stops: Vec::new(),
+            transforms: Vec::new(),
             items: Vec::new(),
+            item_matrices: Vec::new(),
             instances: Vec::new(),
             batches: Vec::new(),
             grad_table: Vec::new(),
@@ -163,6 +169,15 @@ impl RenderSession {
         STATUS_OK
     }
 
+    pub fn set_transforms(&mut self, rows: &[u32]) -> u32 {
+        if rows.len() % TRANSFORM_STRIDE_U32 != 0 || rows.len() / TRANSFORM_STRIDE_U32 > MAX_TRANSFORMS {
+            return STATUS_INVALID_ARGUMENT;
+        }
+        self.transforms.clear();
+        self.transforms.extend_from_slice(rows);
+        STATUS_OK
+    }
+
     fn clear_grad_table(&mut self) {
         self.grad_table.clear();
         self.grad_table_present = false;
@@ -174,6 +189,7 @@ impl RenderSession {
 
     fn fail(&mut self, status: u32, feature: u32, node: i32, protocol_error: &'static str) -> u32 {
         self.items.clear();
+        self.item_matrices.clear();
         self.instances.clear();
         self.batches.clear();
         self.item_count = 0;
@@ -207,6 +223,7 @@ impl RenderSession {
             glyphs: &self.glyphs,
             gradients: &self.gradients,
             gradient_stops: &self.gradient_stops,
+            transforms: &self.transforms,
         };
         let output = match build_plan(&input) {
             Ok(output) => output,
@@ -220,8 +237,11 @@ impl RenderSession {
         let items = output.items;
 
         let mut item_table: Vec<f32> = Vec::with_capacity(items.len() * ITEM_STRIDE_FLOATS);
+        let mut matrix_table: Vec<f32> =
+            Vec::with_capacity(items.len() * ITEM_MATRIX_STRIDE_FLOATS);
         for item in &items {
             write_item_row(item, &mut item_table);
+            write_item_matrix_row(item, &mut matrix_table);
         }
 
         let mut instances: Vec<f32> = vec![0.0; items.len() * INSTANCE_STRIDE_FLOATS];
@@ -234,6 +254,7 @@ impl RenderSession {
         serialize_batches(&batches, &mut batch_table);
 
         self.items = item_table;
+        self.item_matrices = matrix_table;
         self.instances = instances;
         self.batches = batch_table;
         self.item_count = items.len() as u32;

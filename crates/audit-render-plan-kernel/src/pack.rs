@@ -2,7 +2,9 @@
 //!
 //! Mirrors `renderPlanItemToInstanceFields` + `writeInstance` from
 //! `src/air-runtime/render-plan.mjs` / `src/air-contracts/instance-layout.mjs`
-//! for the BOX and GLYPH slice, and `groupInstances` /
+//! for the BOX, GLYPH and gradient slice (including the `aMatLoc1` /
+//! `aMatLoc2` transform matrix + resolved origin slots), and
+//! `groupInstances` /
 //! `computeBatchesInto` from `src/air-render/batch.mjs` for default options
 //! (no meta / programs / textures / gradTables / scissor). All arithmetic is
 //! f64; the 44-float instance buffer stores f32 exactly like JS
@@ -127,6 +129,18 @@ pub fn pack_item_fields(item: &Item) -> [f64; INSTANCE_STRIDE_FLOATS] {
     let kind = finite_or(item.kind, KIND_BOX);
     let tex_page = exact_int(item.tex_or_atlas_page, 0.0).max(0.0);
     let aux = exact_int(item.aux_handle, -1.0);
+    let matrix = [
+        finite_or(item.matrix[0], 0.0),
+        finite_or(item.matrix[1], 0.0),
+        finite_or(item.matrix[2], 0.0),
+        finite_or(item.matrix[3], 0.0),
+        finite_or(item.matrix[4], 0.0),
+        finite_or(item.matrix[5], 0.0),
+    ];
+    let origin = match item.transform_origin {
+        Some(o) => [finite_or(o[0], 0.0), finite_or(o[1], 0.0)],
+        None => [0.0, 0.0],
+    };
     let mut flags: u32 = item.flags;
 
     let mut packed_extra = extra;
@@ -182,16 +196,16 @@ pub fn pack_item_fields(item: &Item) -> [f64; INSTANCE_STRIDE_FLOATS] {
     let mut out = [0.0f64; INSTANCE_STRIDE_FLOATS];
     // aPosSize
     out[0..4].copy_from_slice(&rect);
-    // aMatLoc1: identity matrix [1,0,0,1]
-    out[4] = 1.0;
-    out[5] = 0.0;
-    out[6] = 0.0;
-    out[7] = 1.0;
-    // aMatLoc2: translation + originPx [0,0,0,0]
-    out[8] = 0.0;
-    out[9] = 0.0;
-    out[10] = 0.0;
-    out[11] = 0.0;
+    // aMatLoc1: [a, b, c, d]
+    out[4] = matrix[0];
+    out[5] = matrix[1];
+    out[6] = matrix[2];
+    out[7] = matrix[3];
+    // aMatLoc2: [tx, ty, originX, originY]
+    out[8] = matrix[4];
+    out[9] = matrix[5];
+    out[10] = origin[0];
+    out[11] = origin[1];
     // aRadius
     out[12..16].copy_from_slice(&radius);
     // aColor

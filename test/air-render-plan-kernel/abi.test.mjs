@@ -7,12 +7,18 @@ import {
   GRADIENT_STOP_STRIDE_U32,
   GRADIENT_STRIDE_U32,
   INSTANCE_STRIDE_FLOATS,
+  ITEM_MATRIX_STRIDE_FLOATS,
   ITEM_STRIDE_FLOATS,
   NODE_STRIDE_U32,
   RUN_STRIDE_U32,
   SceneBuilder,
   STYLE_STRIDE_U32,
+  TRANSFORM_FLAG_BAKED_SHIFT,
+  TRANSFORM_FLAG_ORIGIN_PRESENT,
+  TRANSFORM_OFF,
+  TRANSFORM_STRIDE_U32,
   WASM_PATH,
+  decodeItemMatrixRows,
   loadKernel,
   runKernelTables,
 } from './helpers.mjs';
@@ -47,6 +53,8 @@ const EXPECTED_FUNCTION_EXPORTS = [
   'air_render_instance_stride_floats',
   'air_render_instances_ptr',
   'air_render_item_count',
+  'air_render_item_matrices_ptr',
+  'air_render_item_matrix_stride_floats',
   'air_render_item_stride_floats',
   'air_render_items_ptr',
   'air_render_last_status',
@@ -60,9 +68,11 @@ const EXPECTED_FUNCTION_EXPORTS = [
   'air_render_set_gradients',
   'air_render_set_styles',
   'air_render_set_text',
+  'air_render_set_transforms',
   'air_render_set_tree',
   'air_render_set_viewport',
   'air_render_style_stride_u32',
+  'air_render_transform_stride_u32',
   'air_render_unsupported_feature',
   'air_render_unsupported_node',
 ];
@@ -76,6 +86,7 @@ function cloneTables(tables) {
     glyphs: tables.glyphs.slice(),
     gradients: (tables.gradients ?? new Uint32Array(0)).slice(),
     gradientStops: (tables.gradientStops ?? new Uint32Array(0)).slice(),
+    transforms: (tables.transforms ?? new Uint32Array(0)).slice(),
   };
 }
 
@@ -125,8 +136,9 @@ test('wasm module shape: 0 imports, exact export list, small PoC artifact', asyn
 
 test('abi version and stride exports match helper contract constants', async () => {
   const { wasm } = await kernelPromise;
-  assert.equal(wasm.air_render_abi_version(), 2);
+  assert.equal(wasm.air_render_abi_version(), 3);
   assert.equal(wasm.air_render_item_stride_floats(), ITEM_STRIDE_FLOATS);
+  assert.equal(wasm.air_render_item_matrix_stride_floats(), ITEM_MATRIX_STRIDE_FLOATS);
   assert.equal(wasm.air_render_instance_stride_floats(), INSTANCE_STRIDE_FLOATS);
   assert.equal(wasm.air_render_batch_stride_u32(), BATCH_STRIDE_U32);
   assert.equal(wasm.air_render_node_stride_u32(), NODE_STRIDE_U32);
@@ -135,12 +147,15 @@ test('abi version and stride exports match helper contract constants', async () 
   assert.equal(wasm.air_render_glyph_stride_u32(), GLYPH_STRIDE_U32);
   assert.equal(wasm.air_render_gradient_stride_u32(), GRADIENT_STRIDE_U32);
   assert.equal(wasm.air_render_gradient_stop_stride_u32(), GRADIENT_STOP_STRIDE_U32);
+  assert.equal(wasm.air_render_transform_stride_u32(), TRANSFORM_STRIDE_U32);
   assert.equal(ITEM_STRIDE_FLOATS, 72);
+  assert.equal(ITEM_MATRIX_STRIDE_FLOATS, 8);
   assert.equal(INSTANCE_STRIDE_FLOATS, 44);
   assert.equal(NODE_STRIDE_U32, 12);
   assert.equal(STYLE_STRIDE_U32, 128);
   assert.equal(GRADIENT_STRIDE_U32, 32);
   assert.equal(GRADIENT_STOP_STRIDE_U32, 8);
+  assert.equal(TRANSFORM_STRIDE_U32, 20);
 });
 
 test('session lifecycle and invalid handle statuses', async () => {
@@ -156,11 +171,13 @@ test('session lifecycle and invalid handle statuses', async () => {
   assert.equal(wasm.air_render_set_styles(h1, 0, 0), STATUS_INVALID_HANDLE);
   assert.equal(wasm.air_render_set_text(h1, 0, 0, 0, 0), STATUS_INVALID_HANDLE);
   assert.equal(wasm.air_render_set_gradients(h1, 0, 0, 0, 0), STATUS_INVALID_HANDLE);
+  assert.equal(wasm.air_render_set_transforms(h1, 0, 0), STATUS_INVALID_HANDLE);
   assert.equal(wasm.air_render_build(h1), STATUS_INVALID_HANDLE);
   assert.equal(wasm.air_render_item_count(h1), 0);
   assert.equal(wasm.air_render_instance_count(h1), 0);
   assert.equal(wasm.air_render_batch_count(h1), 0);
   assert.equal(wasm.air_render_items_ptr(h1), 0);
+  assert.equal(wasm.air_render_item_matrices_ptr(h1), 0);
   assert.equal(wasm.air_render_instances_ptr(h1), 0);
   assert.equal(wasm.air_render_batches_ptr(h1), 0);
   assert.equal(wasm.air_render_grad_table_present(h1), 0);
@@ -206,6 +223,11 @@ test('input setters reject malformed counts, null and misaligned pointers', asyn
   assert.equal(wasm.air_render_set_gradients(h, ptr, GRADIENT_STRIDE_U32, 0, 0), STATUS_OK);
   assert.equal(wasm.air_render_set_gradients(h, ptr + 1, GRADIENT_STRIDE_U32, 0, 0), STATUS_INVALID_ARGUMENT);
   assert.equal(wasm.air_render_set_gradients(h, ptr, GRADIENT_STRIDE_U32, ptr + 2, GRADIENT_STOP_STRIDE_U32), STATUS_INVALID_ARGUMENT);
+  assert.equal(wasm.air_render_set_transforms(h, 0, TRANSFORM_STRIDE_U32 - 1), STATUS_INVALID_ARGUMENT);
+  assert.equal(wasm.air_render_set_transforms(h, 0, TRANSFORM_STRIDE_U32), STATUS_INVALID_ARGUMENT);
+  assert.equal(wasm.air_render_set_transforms(h, ptr + 1, TRANSFORM_STRIDE_U32), STATUS_INVALID_ARGUMENT);
+  assert.equal(wasm.air_render_set_transforms(h, ptr, TRANSFORM_STRIDE_U32), STATUS_OK);
+  assert.equal(wasm.air_render_set_transforms(h, 0, 0), STATUS_OK);
   // growing the staging buffer keeps it aligned and large enough
   const grown = wasm.air_render_input_ensure_capacity(4096 * 4);
   assert.notEqual(grown, 0);
@@ -739,4 +761,231 @@ test('text-node own style row gradient ref is ignored; other side refs still fai
   assert.equal(r.unsupportedFeature, 2);
   assert.equal(r.unsupportedNode, 2);
   kernel.wasm.air_render_session_free(r.handle);
+});
+
+function transformScene(spec = {}, styleExtra = {}) {
+  const b = new SceneBuilder({ width: 100, height: 80 });
+  const handle = b.addTransform(spec);
+  b.addElement({
+    nodeId: 1,
+    rect: [0, 0, 100, 80],
+    style: { bgColor: [0.2, 0.2, 0.2, 1], transformRef: handle, ...styleExtra },
+  });
+  const viewport = { width: 100, height: 80, dpr: 1, scrollX: 0, scrollY: 0 };
+  return { viewport, tables: b.encode() };
+}
+
+test('transform refs fail closed: missing table, out-of-range and malformed rows', async () => {
+  const kernel = await kernelPromise;
+
+  // word 110 non-zero without any transform rows -> feature 3 (pre-slice behavior)
+  const base = basicScene();
+  let tables = cloneTables(base.tables);
+  tables.styles[styleRowOffset(tables, 0) + 110] = 1;
+  let r = runKernelTables(kernel, base.viewport, tables);
+  assert.equal(r.status, STATUS_UNSUPPORTED_FEATURE);
+  assert.equal(r.unsupportedFeature, 3);
+  assert.equal(r.unsupportedNode, 1);
+  assert.equal(r.itemCount, 0);
+  assert.equal(r.instanceCount, 0);
+  assert.equal(r.batchCount, 0);
+  kernel.wasm.air_render_session_free(r.handle);
+
+  // AUX_NONE sentinel (0xffffffff) behaves like 0: no transform
+  tables = cloneTables(base.tables);
+  tables.styles[styleRowOffset(tables, 0) + 110] = 0xffffffff;
+  r = runKernelTables(kernel, base.viewport, tables);
+  assert.equal(r.status, STATUS_OK);
+  assert.equal(r.itemCount, 2, 'root box + glyph paint; sentinel is not a transform ref');
+  assert.deepEqual(decodeItemMatrixRows(r.itemMatrices), [
+    { matrix: [1, 0, 0, 1, 0, 0], origin: [0, 0] },
+    { matrix: [1, 0, 0, 1, 0, 0], origin: [0, 0] },
+  ]);
+  kernel.wasm.air_render_session_free(r.handle);
+
+  const ok = transformScene({
+    matrix: [2, 0, 0, 3, 5, 6],
+    origin: { x: 'center', y: 'center' },
+  });
+  assert.equal(ok.tables.transforms.length, TRANSFORM_STRIDE_U32);
+  r = runKernelTables(kernel, ok.viewport, ok.tables);
+  assert.equal(r.status, STATUS_OK);
+  assert.equal(r.itemCount, 1);
+  assert.deepEqual(decodeItemMatrixRows(r.itemMatrices), [
+    { matrix: [2, 0, 0, 3, 5, 6], origin: [50, 40] },
+  ]);
+  // packed instance aMatLoc1 / aMatLoc2 mirror the item matrix table
+  assert.deepEqual(Array.from(r.instances.slice(4, 12)), [2, 0, 0, 3, 5, 6, 50, 40]);
+  kernel.wasm.air_render_session_free(r.handle);
+
+  const expectProtocol = (mutated, code) => {
+    const res = runKernelTables(kernel, ok.viewport, mutated);
+    assert.equal(res.status, STATUS_PROTOCOL_ERROR, `expected protocol error ${code}`);
+    assert.equal(res.protocolError, code);
+    assert.equal(res.itemCount, 0);
+    assert.equal(res.instanceCount, 0);
+    assert.equal(res.batchCount, 0);
+    kernel.wasm.air_render_session_free(res.handle);
+  };
+
+  // ref out of range once transform rows are supplied
+  let t = cloneTables(ok.tables);
+  t.styles[styleRowOffset(t, 0) + 110] = 2;
+  expectProtocol(t, 'transform-ref-out-of-range');
+
+  // non-finite matrix entry
+  t = cloneTables(ok.tables);
+  t.transforms[TRANSFORM_OFF.MATRIX] = 0x7fc00000;
+  expectProtocol(t, 'transform-row-invalid');
+
+  // unknown flags bit
+  t = cloneTables(ok.tables);
+  t.transforms[TRANSFORM_OFF.FLAGS] |= 4;
+  expectProtocol(t, 'transform-row-invalid');
+
+  // reserved words 17..19 must be zero
+  t = cloneTables(ok.tables);
+  t.transforms[17] = 1;
+  expectProtocol(t, 'transform-row-invalid');
+
+  // unknown origin axis unit
+  t = cloneTables(ok.tables);
+  t.transforms[TRANSFORM_OFF.ORIGIN_X_UNIT] = 7;
+  expectProtocol(t, 'transform-origin-invalid');
+
+  // origin words must be zero when the origin flag is off
+  t = cloneTables(ok.tables);
+  t.transforms[TRANSFORM_OFF.FLAGS] = 0;
+  t.transforms[TRANSFORM_OFF.ORIGIN_X_UNIT] = 1;
+  expectProtocol(t, 'transform-row-invalid');
+
+  // baked shift words must be zero when the baked-shift flag is off
+  t = cloneTables(ok.tables);
+  t.transforms[TRANSFORM_OFF.FLAGS] &= ~TRANSFORM_FLAG_BAKED_SHIFT;
+  t.transforms[TRANSFORM_OFF.BAKED_X] = 1;
+  expectProtocol(t, 'transform-row-invalid');
+
+  // baked-shift flag on a non-translation matrix is inconsistent
+  t = cloneTables(ok.tables);
+  t.transforms[TRANSFORM_OFF.MATRIX] = 2;
+  t.transforms[TRANSFORM_OFF.FLAGS] |= TRANSFORM_FLAG_BAKED_SHIFT;
+  expectProtocol(t, 'transform-baked-shift-not-translation');
+
+  // non-finite baked shift
+  t = cloneTables(ok.tables);
+  t.transforms[TRANSFORM_OFF.MATRIX] = 1;
+  t.transforms[TRANSFORM_OFF.MATRIX + 1] = 0;
+  t.transforms[TRANSFORM_OFF.MATRIX + 2] = 0;
+  t.transforms[TRANSFORM_OFF.MATRIX + 3] = 1;
+  t.transforms[TRANSFORM_OFF.FLAGS] |= TRANSFORM_FLAG_BAKED_SHIFT;
+  t.transforms[TRANSFORM_OFF.BAKED_X] = 0x7fc00000;
+  expectProtocol(t, 'transform-row-invalid');
+
+  // display:none prunes before transform row validation (malformed row ignored)
+  t = cloneTables(ok.tables);
+  t.styles[styleRowOffset(t, 0) + 1] = 1;
+  t.transforms[TRANSFORM_OFF.MATRIX] = 0x7fc00000;
+  r = runKernelTables(kernel, ok.viewport, t);
+  assert.equal(r.status, STATUS_OK);
+  assert.equal(r.itemCount, 0);
+  kernel.wasm.air_render_session_free(r.handle);
+
+  // another unsupported side ref (word 111) still wins with feature 4
+  t = cloneTables(ok.tables);
+  t.styles[styleRowOffset(t, 0) + 111] = 1;
+  r = runKernelTables(kernel, ok.viewport, t);
+  assert.equal(r.status, STATUS_UNSUPPORTED_FEATURE);
+  assert.equal(r.unsupportedFeature, 4);
+  assert.equal(r.unsupportedNode, 1);
+  kernel.wasm.air_render_session_free(r.handle);
+});
+
+test('text-node own style row transform ref is ignored; glyph matrix stays identity', async () => {
+  const kernel = await kernelPromise;
+  const base = basicScene();
+  const tScene = transformScene({ matrix: [2, 0, 0, 3, 5, 6], origin: { x: 'center', y: 'center' } });
+  const tables = cloneTables(base.tables);
+  tables.transforms = tScene.tables.transforms.slice();
+  tables.styles[styleRowOffset(tables, 1) + 110] = 1;
+  const r = runKernelTables(kernel, base.viewport, tables);
+  assert.equal(r.status, STATUS_OK);
+  assert.equal(r.itemCount, 2, 'root box + glyph; text-node transform ref ignored');
+  assert.deepEqual(decodeItemMatrixRows(r.itemMatrices), [
+    { matrix: [1, 0, 0, 1, 0, 0], origin: [0, 0] },
+    { matrix: [1, 0, 0, 1, 0, 0], origin: [0, 0] },
+  ]);
+  assert.deepEqual(Array.from(r.instances.slice(4, 12)), [1, 0, 0, 1, 0, 0, 0, 0]);
+  assert.deepEqual(Array.from(r.instances.slice(44 + 4, 44 + 12)), [1, 0, 0, 1, 0, 0, 0, 0]);
+  kernel.wasm.air_render_session_free(r.handle);
+});
+
+test('item matrix table lifecycle: failures clear it, rebuilds reflect new transforms deterministically', async () => {
+  const kernel = await kernelPromise;
+  const { wasm } = kernel;
+  const scene = transformScene({ matrix: [2, 0, 0, 3, 5, 6], origin: { x: 'center', y: 'center' } });
+  const h = wasm.air_render_session_new();
+  assert.equal(wasm.air_render_set_viewport(h, 100, 80, 1, 0, 0), STATUS_OK);
+  const { stageTables } = await import('./helpers.mjs');
+  const push = (t) => {
+    const [n, c] = stageTables(kernel, [t.nodes, t.children]);
+    assert.equal(wasm.air_render_set_tree(h, n, t.nodes.length, c, t.children.length), STATUS_OK);
+    const [s] = stageTables(kernel, [t.styles]);
+    assert.equal(wasm.air_render_set_styles(h, s, t.styles.length), STATUS_OK);
+    const [rn, gl] = stageTables(kernel, [t.runs, t.glyphs]);
+    assert.equal(wasm.air_render_set_text(h, rn, t.runs.length, gl, t.glyphs.length), STATUS_OK);
+    const [g, gs] = stageTables(kernel, [t.gradients, t.gradientStops]);
+    assert.equal(wasm.air_render_set_gradients(h, g, t.gradients.length, gs, t.gradientStops.length), STATUS_OK);
+    const [tr] = stageTables(kernel, [t.transforms]);
+    assert.equal(wasm.air_render_set_transforms(h, tr, t.transforms.length), STATUS_OK);
+  };
+  const readMatrices = () => {
+    const count = wasm.air_render_item_count(h);
+    if (count === 0) return [];
+    const ptr = wasm.air_render_item_matrices_ptr(h);
+    return Array.from(new Float32Array(wasm.memory.buffer, ptr, count * ITEM_MATRIX_STRIDE_FLOATS));
+  };
+
+  push(scene.tables);
+  assert.equal(wasm.air_render_build(h), STATUS_OK);
+  assert.equal(wasm.air_render_item_count(h), 1);
+  assert.deepEqual(readMatrices(), [2, 0, 0, 3, 5, 6, 50, 40]);
+  assert.equal(wasm.air_render_plan_version(h), 1);
+
+  // failing build clears item matrices (gate on item_count) and keeps version
+  const bad = cloneTables(scene.tables);
+  bad.transforms[TRANSFORM_OFF.MATRIX] = 0x7fc00000;
+  push(bad);
+  assert.equal(wasm.air_render_build(h), STATUS_PROTOCOL_ERROR);
+  assert.equal(wasm.air_render_item_count(h), 0);
+  assert.equal(readMatrices().length, 0);
+  assert.equal(wasm.air_render_plan_version(h), 1);
+
+  // restore -> rebuilds same matrix table, version increments
+  push(scene.tables);
+  assert.equal(wasm.air_render_build(h), STATUS_OK);
+  assert.deepEqual(readMatrices(), [2, 0, 0, 3, 5, 6, 50, 40]);
+  assert.equal(wasm.air_render_plan_version(h), 2);
+
+  // swapping the transform row rebuilds the table from the new matrix (no stale slots)
+  const scene2 = transformScene({ matrix: [1, 0, 0.5, 1, -3, 3.5], origin: { x: 10, y: '25%' } });
+  push(scene2.tables);
+  assert.equal(wasm.air_render_build(h), STATUS_OK);
+  assert.deepEqual(readMatrices(), [1, 0, 0.5, 1, -3, 3.5, 10, 20]);
+
+  // clearing the transform table makes the ref fail closed again (feature 3)
+  const cleared = cloneTables(scene2.tables);
+  cleared.transforms = new Uint32Array(0);
+  push(cleared);
+  assert.equal(wasm.air_render_build(h), STATUS_UNSUPPORTED_FEATURE);
+  assert.equal(wasm.air_render_unsupported_feature(h), 3);
+  assert.equal(wasm.air_render_item_count(h), 0);
+  wasm.air_render_session_free(h);
+
+  // deterministic across sessions for identical input
+  const run1 = runKernelTables(kernel, scene2.viewport, scene2.tables);
+  const run2 = runKernelTables(kernel, scene2.viewport, scene2.tables);
+  assert.equal(run1.status, STATUS_OK);
+  assert.deepEqual(Array.from(run1.itemMatrices), Array.from(run2.itemMatrices));
+  kernel.wasm.air_render_session_free(run1.handle);
+  kernel.wasm.air_render_session_free(run2.handle);
 });
