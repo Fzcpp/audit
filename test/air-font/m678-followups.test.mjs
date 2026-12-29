@@ -290,20 +290,26 @@ test('M678 AirFontShaper.getMetrics returns resolved face numeric weight & canon
 });
 
 test('M678 long RI runs and long combining-mark runs stay linear (anti-quadratic O(n) guard)', () => {
-  const measureBest = (fn, rounds = 3) => {
+  // Repeat the layout so each timed block is tens of ms: after the hot-path
+  // plan cache a single 4k RI layout is ~1ms, which was below the wall-clock
+  // scheduler noise (and below Windows' 15.6ms cpuUsage tick). The ratio
+  // threshold (< 8x for 4x input) is unchanged.
+  const measureBest = (fn, iters = 40, rounds = 3) => {
     let best = Infinity;
-    for (let i = 0; i < rounds; i += 1) {
+    for (let r = 0; r < rounds; r += 1) {
       const t0 = performance.now();
-      fn();
-      best = Math.min(best, performance.now() - t0);
+      for (let i = 0; i < iters; i += 1) fn();
+      best = Math.min(best, (performance.now() - t0) / iters);
     }
     return best;
   };
+  const riText4k = String.fromCodePoint(0x1f1e6).repeat(4000);
+  const riText16k = String.fromCodePoint(0x1f1e6).repeat(16000);
   // Warmup JIT
-  measureBest(() => layout(String.fromCodePoint(0x1f1e6).repeat(2000), { maxWidth: 1e9 }), 2);
+  measureBest(() => layout(String.fromCodePoint(0x1f1e6).repeat(2000), { maxWidth: 1e9 }), 5, 2);
 
-  const t4k = measureBest(() => layout(String.fromCodePoint(0x1f1e6).repeat(4000), { maxWidth: 1e9 }));
-  const t16k = measureBest(() => layout(String.fromCodePoint(0x1f1e6).repeat(16000), { maxWidth: 1e9 }));
+  const t4k = measureBest(() => layout(riText4k, { maxWidth: 1e9 }));
+  const t16k = measureBest(() => layout(riText16k, { maxWidth: 1e9 }));
   // Legacy canBreakAtBoundary back-scanned k=i..0 over RI runs -> 4x input cost ~16x. Allow generous < 8x ratio.
   const ratio = t16k / Math.max(t4k, 0.5);
   assert.ok(ratio < 8, `RI run scaling ratio 16k/4k must be < 8, got ${ratio.toFixed(2)} (${t4k.toFixed(1)}ms -> ${t16k.toFixed(1)}ms)`);

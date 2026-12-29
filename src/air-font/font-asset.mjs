@@ -548,43 +548,110 @@ export function decodeFontAsset(input) {
   };
 }
 
+// Bounded persistent lookup memos keyed by the decoded asset / table object.
+// advanceForCodePoint / kernForPair / codePointInIntervals are pure functions
+// of the immutable decoded tables, so per-frame text layout re-measuring the
+// same asset reuses them instead of re-running the binary searches. Entries
+// revalidate the table identity and length and reset when either changes.
+const LOOKUP_CACHE_LIMIT = 4096;
+const advanceLookupCaches = new WeakMap();
+const kernLookupCaches = new WeakMap();
+const intervalLookupCaches = new WeakMap();
+
 /** Binary-search the sparse codepoint table. Returns undefined when absent. */
 export function advanceForCodePoint(asset, codePoint) {
   const cps = asset && asset.codePoints;
   if (!cps || !Number.isInteger(codePoint)) return undefined;
+  const advances = asset.advances;
+  let entry = null;
+  if (typeof asset === 'object' || typeof asset === 'function') {
+    entry = advanceLookupCaches.get(asset);
+    if (!entry || entry.cps !== cps || entry.advances !== advances || entry.len !== cps.length) {
+      entry = { cps, advances, len: cps.length, map: new Map() };
+      advanceLookupCaches.set(asset, entry);
+    }
+    const cached = entry.map.get(codePoint);
+    if (cached !== undefined) return cached === null ? undefined : cached;
+  }
+  let result;
   let lo = 0;
   let hi = cps.length - 1;
   while (lo <= hi) {
     const mid = (lo + hi) >>> 1;
-    if (cps[mid] === codePoint) return asset.advances[mid];
+    if (cps[mid] === codePoint) { result = advances[mid]; break; }
     if (cps[mid] < codePoint) lo = mid + 1;
     else hi = mid - 1;
   }
-  return undefined;
+  if (entry) {
+    if (entry.map.size >= LOOKUP_CACHE_LIMIT) entry.map.clear();
+    entry.map.set(codePoint, result === undefined ? null : result);
+  }
+  return result;
 }
 
 /** Binary-search the sorted kern table. Absent pairs kern by 0. */
 export function kernForPair(asset, left, right) {
   const pairs = asset && asset.kernPairs;
   if (!pairs || pairs.length === 0) return 0;
-  const read = (item) => (Array.isArray(item)
-    ? { left: item[0], right: item[1], value: item[2] }
-    : { left: item.left, right: item.right, value: item.value });
+  let entry = null;
+  if (typeof pairs === 'object' && pairs !== null) {
+    entry = kernLookupCaches.get(pairs);
+    if (!entry || entry.len !== pairs.length) {
+      entry = { len: pairs.length, map: new Map() };
+      kernLookupCaches.set(pairs, entry);
+    }
+  }
+  const cacheable = entry !== null && Number.isInteger(left) && Number.isInteger(right)
+    && left >= 0 && left <= 0x10ffff && right >= 0 && right <= 0x10ffff;
+  const cacheKey = cacheable ? left * 0x110000 + right : 0;
+  if (cacheable) {
+    const cached = entry.map.get(cacheKey);
+    if (cached !== undefined) return cached;
+  }
+  let result = 0;
   let lo = 0;
   let hi = pairs.length - 1;
   while (lo <= hi) {
     const mid = (lo + hi) >>> 1;
-    const p = read(pairs[mid]);
-    if (p.left === left && p.right === right) return p.value;
-    if (p.left < left || (p.left === left && p.right < right)) lo = mid + 1;
+    const item = pairs[mid];
+    let pLeft;
+    let pRight;
+    let pValue;
+    if (Array.isArray(item)) {
+      pLeft = item[0];
+      pRight = item[1];
+      pValue = item[2];
+    } else {
+      pLeft = item.left;
+      pRight = item.right;
+      pValue = item.value;
+    }
+    if (pLeft === left && pRight === right) { result = pValue; break; }
+    if (pLeft < left || (pLeft === left && pRight < right)) lo = mid + 1;
     else hi = mid - 1;
   }
-  return 0;
+  if (cacheable) {
+    if (entry.map.size >= LOOKUP_CACHE_LIMIT) entry.map.clear();
+    entry.map.set(cacheKey, result);
+  }
+  return result;
 }
 
 /** Inclusive interval membership (intervals must be sorted/non-overlapping). */
 export function codePointInIntervals(intervals, codePoint) {
   if (!intervals || !Number.isInteger(codePoint)) return false;
+  let entry = null;
+  if (typeof intervals === 'object' && intervals !== null) {
+    const len = intervals.length;
+    entry = intervalLookupCaches.get(intervals);
+    if (!entry || entry.len !== len) {
+      entry = { len, map: new Map() };
+      intervalLookupCaches.set(intervals, entry);
+    }
+    const cached = entry.map.get(codePoint);
+    if (cached !== undefined) return cached;
+  }
+  let result = false;
   let lo = 0;
   let hi = intervals.length - 1;
   while (lo <= hi) {
@@ -594,7 +661,11 @@ export function codePointInIntervals(intervals, codePoint) {
     const end = Array.isArray(iv) ? iv[1] : iv.end;
     if (codePoint < start) hi = mid - 1;
     else if (codePoint > end) lo = mid + 1;
-    else return true;
+    else { result = true; break; }
   }
-  return false;
+  if (entry) {
+    if (entry.map.size >= LOOKUP_CACHE_LIMIT) entry.map.clear();
+    entry.map.set(codePoint, result);
+  }
+  return result;
 }

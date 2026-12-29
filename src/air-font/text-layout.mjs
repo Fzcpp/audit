@@ -364,22 +364,34 @@ const TEXT_TRANSFORM_NAMES = {
   CAPITALIZE: 'capitalize',
 };
 
-function normalizeEnum(value, enumObj, namesMap, fallback) {
+function compileEnumLookup(enumObj, namesMap, fallback) {
+  const byNumber = new Map();
+  for (const [k, v] of Object.entries(enumObj)) byNumber.set(v, namesMap[k] || fallback);
+  const byString = new Map();
+  for (const [k, v] of Object.entries(namesMap)) {
+    byString.set(k.toLowerCase().replace(/_/g, '-'), v);
+    byString.set(v.toLowerCase(), v);
+  }
+  return { byNumber, byString, fallback };
+}
+
+const WHITE_SPACE_LOOKUP = compileEnumLookup(WHITE_SPACE, WHITE_SPACE_NAMES, 'normal');
+const TEXT_ALIGN_LOOKUP = compileEnumLookup(TEXT_ALIGN, TEXT_ALIGN_NAMES, 'left');
+const TEXT_TRANSFORM_LOOKUP = compileEnumLookup(TEXT_TRANSFORM, TEXT_TRANSFORM_NAMES, 'none');
+
+function normalizeEnum(value, lookup) {
   if (typeof value === 'number' && Number.isInteger(value)) {
-    for (const [k, v] of Object.entries(enumObj)) {
-      if (v === value) return namesMap[k] || fallback;
-    }
+    const mapped = lookup.byNumber.get(value);
+    return mapped !== undefined ? mapped : lookup.fallback;
   }
   if (typeof value === 'string') {
     const s = value.trim().toLowerCase();
     if (s === 'pre-wrap' || s === 'prewrap' || s === 'pre_wrap') return 'pre-wrap';
     if (s === 'pre-line' || s === 'preline' || s === 'pre_line') return 'pre-line';
-    for (const [k, v] of Object.entries(namesMap)) {
-      const keyName = k.toLowerCase().replace(/_/g, '-');
-      if (keyName === s || v.toLowerCase() === s) return v;
-    }
+    const mapped = lookup.byString.get(s);
+    return mapped !== undefined ? mapped : lookup.fallback;
   }
-  return fallback;
+  return lookup.fallback;
 }
 
 function parsePxNumber(value, fontSizePx, fallback, allowMultiplier = false, allowNegative = false) {
@@ -419,7 +431,7 @@ function parsePxNumber(value, fontSizePx, fallback, allowMultiplier = false, all
 }
 
 export function applyTextTransform(text, textTransform) {
-  const mode = normalizeEnum(textTransform, TEXT_TRANSFORM, TEXT_TRANSFORM_NAMES, 'none');
+  const mode = normalizeEnum(textTransform, TEXT_TRANSFORM_LOOKUP);
   if (mode === 'uppercase') return text.toUpperCase();
   if (mode === 'lowercase') return text.toLowerCase();
   if (mode === 'capitalize') {
@@ -464,124 +476,279 @@ function normalizeWhiteSpaceText(rawText, mode) {
   return folded.replace(/[\t\n ]+/g, ' ');
 }
 
-/**
- * 把规范化后的文本切成排版 item：
- * - hard-break：硬换行（\n \r \u2028 \u2029），不占字形；VT/FF/NEL（U+000B/000C/0085）仅在 pre/pre-wrap 下为硬换行，
- *   normal/nowrap/pre-line 下按 CSS Text 3 §4.1.1 化简为空格参与折叠（见 normalizeWhiteSpaceText）；
- * - space：U+0020 空格 item（normal/nowrap/pre-line 下是可折叠空格；pre/pre-wrap 下保留空格，但制表符按字符原样保留）；
- * - char：普通字符（pre/pre-wrap 下制表符也是 char；U+00A0 等额外词分隔符也走 char，不裁行尾但叠加 wordSpacing）。
- * 步进统一为 baseAdvance + kern + (spacingAfter ? letterSpacing : 0) + (isWordSeparator ? wordSpacing : 0)；
- * 字素簇用 UAX #29 状态机逐簇推进，clusterJoins[i] 表示 item[i] 与 item[i+1] 同簇（供软折行禁折与簇尾判定共用）。
- * 保留制表符（pre/pre-wrap 的 \t char item）在 tabStops 启用时不取 provider advance：baseAdvance 置
- * undefined 待行内重排，重排按行内 pen 位置展开到下一个制表位（见 resolveTabAdvances）。
- */
-function buildItems(normalizedText, reader, letterSpacing, wordSpacing, kerning, preserveSpaces, tabStops, fontSpec = null, tabularNumeric = false) {
-  const items = [];
+// Persistent, bounded structural line-break plan cache (keyed by the
+// whitespace-normalized text + whether spaces are preserved). Everything the
+// plan holds is a pure function of those two inputs — item kinds/code points,
+// grapheme cluster boundaries (UAX #29), CSS letter-spacing cluster tails,
+// line-break opportunities (canBreakAtBoundary), and the O(1) lookahead tables
+// for line-start/line-end prohibition — so repeated layoutText calls for the
+// same string (per-frame UI labels, counters, HUD text) skip tokenization,
+// both grapheme-tracker passes, and the boundary/table preprocessing while
+// per-call font metrics, kerning, spacing, tab stops and tabular-nums still
+// come from the live reader. Advances are never part of the plan.
+const ITEM_PLAN_CACHE_LIMIT = 64;
+const ITEM_PLAN_MAX_TEXT_LENGTH = 65536;
+const ITEM_PLAN_CACHE_CHAR_BUDGET = 262144;
+const itemPlanCaches = [new Map(), new Map()]; // [0] trim-edge modes, [1] pre/pre-wrap
+const itemPlanCacheChars = [0, 0];
+const SAME_CLUSTER_DESC = { value: undefined, enumerable: false, writable: false, configurable: false };
+
+function computeItemPlan(normalizedText, preserveSpaces) {
   const str = normalizedText;
-  for (let i = 0; i < str.length;) {
+  const maxLen = str.length;
+  const kindTmp = new Uint8Array(maxLen);
+  const cpTmp = new Int32Array(maxLen);
+  const charTmp = new Array(maxLen);
+  const hiddenTmp = new Uint8Array(maxLen);
+  const wordSepTmp = new Uint8Array(maxLen);
+  let n = 0;
+  for (let i = 0; i < maxLen;) {
     const codeUnit = str.charCodeAt(i);
     const cp = codeUnit >= 0xd800 && codeUnit <= 0xdbff ? str.codePointAt(i) : codeUnit;
     const chLen = cp > 0xffff ? 2 : 1;
     const ch = str.slice(i, i + chLen);
     i += chLen;
-    if (isHardBreak(cp) && preserveSpaces) {
-      items.push({ kind: 'hard-break', cp, char: ch, baseAdvance: 0, kern: 0, advancePx: 0, wordSep: false, hidden: false });
-    } else if (isHardBreak(cp) && !isCollapsibleHardBreak(cp)) {
-      // 非保留模式下仅真实段落分隔符（LF/CR/LS/PS）是硬换行；VT/FF/NEL 已在
-      // normalizeWhiteSpaceText 化简为空格段（届时 cp 为 U+0020，不会落入本分支）。
-      items.push({ kind: 'hard-break', cp, char: ch, baseAdvance: 0, kern: 0, advancePx: 0, wordSep: false, hidden: false });
+    if (isHardBreak(cp) && (preserveSpaces || !isCollapsibleHardBreak(cp))) {
+      kindTmp[n] = 2; cpTmp[n] = cp; charTmp[n] = ch; hiddenTmp[n] = 0; wordSepTmp[n] = 0; n += 1;
     } else if (cp === 0x20 || (cp === 0x09 && !preserveSpaces)) {
-      // 非 pre / pre-wrap 时 tab 已在 normalizeWhiteSpaceText 折叠为空格；此分支仅作防御
-      const baseAdvance = reader.getAdvance(0x20);
-      const spaceFontId = reader.getFontId ? reader.getFontId(0x20) : undefined;
-      items.push({ kind: 'space', cp: 0x20, char: ' ', baseAdvance, kern: 0, advancePx: baseAdvance + wordSpacing, wordSep: true, hidden: false, fontId: spaceFontId });
+      kindTmp[n] = 1; cpTmp[n] = 0x20; charTmp[n] = ' '; hiddenTmp[n] = 0; wordSepTmp[n] = 0; n += 1;
     } else if (isZeroWidthFormatGlyph(cp)) {
-      items.push({ kind: 'char', cp, char: ch, baseAdvance: 0, kern: 0, advancePx: 0, wordSep: false, hidden: true });
-    } else if (cp === 0x09 && preserveSpaces && tabStops) {
-      // 制表位模式下不取 provider advance：行内 pen 依赖（展开到下一制表位），待 resolveTabAdvances 赋值。
-      items.push({ kind: 'char', cp, char: ch, baseAdvance: undefined, kern: 0, advancePx: 0, wordSep: false, hidden: false });
+      kindTmp[n] = 0; cpTmp[n] = cp; charTmp[n] = ch; hiddenTmp[n] = 1; wordSepTmp[n] = 0; n += 1;
     } else {
-      const baseAdvance = reader.getAdvance(cp);
-      const wordSep = isWordSeparatorExtra(cp);
-      const advanceFontId = reader.getFontId ? reader.getFontId(cp) : undefined;
-      if (reader.getFontId && advanceFontId === undefined) {
-        throw new TypeError('layoutText: metricsProvider getFontId must return a string or null');
-      }
-      const item = { kind: 'char', cp, char: ch, baseAdvance, kern: 0, advancePx: baseAdvance + (wordSep ? wordSpacing : 0), wordSep, hidden: false };
-      if (advanceFontId !== undefined) item.fontId = advanceFontId;
-      items.push(item);
+      kindTmp[n] = 0; cpTmp[n] = cp; charTmp[n] = ch; hiddenTmp[n] = 0; wordSepTmp[n] = isWordSeparatorExtra(cp) ? 1 : 0; n += 1;
     }
   }
+  const kind = n === maxLen ? kindTmp : kindTmp.subarray(0, n);
+  const cpArr = n === maxLen ? cpTmp : cpTmp.subarray(0, n);
+  const hidden = n === maxLen ? hiddenTmp : hiddenTmp.subarray(0, n);
+  const wordSep = n === maxLen ? wordSepTmp : wordSepTmp.subarray(0, n);
+  charTmp.length = n;
+  const chars = charTmp;
 
   // UAX #29 扩展字素簇分簇 + CSS Text 3 §7.2「letter-spacing 忽略不可见 Cf 格式字符（视同不存在）」：
   // 先在非 Cf 忽略字符序列上跑 tracker 得到簇归属（isClusterTail），则 A\u200B\u0301 与 A\u0301 同为单簇、
   // A\u200BB 与 AB 同为两簇；letterSpacing 加在该簇最后一个可见字符上（即原顺序中簇内最后一个非忽略 item）。
-  const n = items.length;
-  // 两套轻量判定分开计算，逻辑直白、各自严格 O(n)：
-  // (1) 相邻 item 的字素簇内禁折标记 sameCluster[i]（i 与 i+1 同簇）；
-  // (2) 可见 item 序列的 letterSpacing 簇尾标记 spacingAfter。
   const sameCluster = new Uint8Array(n > 0 ? n - 1 : 0);
   const adjTracker = createGraphemeTracker();
   let adjPrevCp = -1;
   let adjSame = false;
   for (let i = 0; i < n; i += 1) {
-    const it = items[i];
-    if (it.kind === 'hard-break') {
+    if (kind[i] === 2) {
       adjPrevCp = -1;
       adjSame = false;
       continue;
     }
-    adjSame = adjTracker(it.cp);
-    if (i > 0) sameCluster[i - 1] = (adjPrevCp >= 0 && adjSame && items[i - 1].kind !== 'hard-break') ? 1 : 0;
-    adjPrevCp = it.cp;
+    const cpi = cpArr[i];
+    adjSame = adjTracker(cpi);
+    if (i > 0) sameCluster[i - 1] = (adjPrevCp >= 0 && adjSame && kind[i - 1] !== 2) ? 1 : 0;
+    adjPrevCp = cpi;
   }
 
   const visTracker = createGraphemeTracker();
-  const visJoin = new Uint8Array(n); // 对每个可见 item i：它与“前一个可见 item”是否同属一个簇
+  const visJoin = new Uint8Array(n);
   let visPrevCp = -1;
   for (let i = 0; i < n; i += 1) {
-    const it = items[i];
-    if (it.kind === 'hard-break') {
+    if (kind[i] === 2) {
       visPrevCp = -1;
       continue;
     }
-    const ignored = it.hidden || isLetterSpacingIgnoredFormat(it.cp);
-    if (ignored) {
-      // 忽略字符不进入可见序列分簇，但若它是 ZWJ/ZWNJ（在 GB9 中并入左簇），不重置状态；
-      // 其他 Cf 按 UAX #14 LB9（CM/Cf 视同组合符）也不应打断 RI 配对？——简单起见 Cf 忽略字符不喂入 visTracker，
-      // 与 CSS「视同不存在」字面一致。
-      continue;
-    }
-    const joined = visTracker(it.cp);
+    const cpi = cpArr[i];
+    if (hidden[i] === 1 || isLetterSpacingIgnoredFormat(cpi)) continue;
+    const joined = visTracker(cpi);
     visJoin[i] = (visPrevCp >= 0 && joined) ? 1 : 0;
-    visPrevCp = it.cp;
+    visPrevCp = cpi;
   }
+  const spacingAfter = new Uint8Array(n);
+  const ignored = new Uint8Array(n);
   let lastVis = -1;
   for (let i = 0; i < n; i += 1) {
-    const it = items[i];
-    it.spacingAfter = false;
-    if (it.kind === 'hard-break') {
-      if (lastVis >= 0) items[lastVis].spacingAfter = true;
+    if (kind[i] === 2) {
+      if (lastVis >= 0) spacingAfter[lastVis] = 1;
       lastVis = -1;
       continue;
     }
-    if (it.hidden || isLetterSpacingIgnoredFormat(it.cp)) continue;
-    if (lastVis >= 0 && !visJoin[i]) items[lastVis].spacingAfter = true;
+    if (hidden[i] === 1 || isLetterSpacingIgnoredFormat(cpArr[i])) {
+      ignored[i] = 1;
+      continue;
+    }
+    if (lastVis >= 0 && !visJoin[i]) spacingAfter[lastVis] = 1;
     lastVis = i;
   }
-  if (lastVis >= 0) items[lastVis].spacingAfter = true;
+  if (lastVis >= 0) spacingAfter[lastVis] = 1;
+
+  // Structural view for boundary/tables (canBreakAtBoundary reads kind/cp/hidden).
+  const struct = new Array(n);
+  for (let i = 0; i < n; i += 1) {
+    struct[i] = {
+      kind: kind[i] === 2 ? 'hard-break' : (kind[i] === 1 ? 'space' : 'char'),
+      cp: cpArr[i],
+      hidden: hidden[i] === 1,
+    };
+  }
+  // 行尾禁则回退的 O(1) 查表（与 start 无关，按硬换行分段重置）：
+  // - safeEndBefore[k]：trim 模式下 [段首, k) 内最后一个非空白非行尾禁则字符之后的索引；
+  // - prevNonSpaceBefore[k] / openingClusterStart[j]：pre-wrap 跳过保留空白后的有效末字符，
+  //   以及由空白分隔的连续开括号簇的首个开括号索引（整簇一起拉到下一行，不在簇内回退到行首重扫）。
+  // 断点候选 i 只在完整字素簇边界产生（canBreakAtBoundary 先过 !sameCluster[i]），
+  // 因此 items[k].cp 已是簇首/簇尾字符（组合记号不会单独落在行尾或成为禁则判断对象）。
+  const safeEndBefore = new Int32Array(n + 1);
+  const prevNonSpaceBefore = new Int32Array(n + 1);
+  const openingClusterStart = new Int32Array(n);
+  {
+    let lastSafe = -1;
+    let lastNonSpace = -1;
+    let lastClusterStart = -1;
+    for (let k = 0; k < n; k += 1) {
+      safeEndBefore[k] = lastSafe + 1;
+      prevNonSpaceBefore[k] = lastNonSpace;
+      const it = struct[k];
+      if (it.kind === 'hard-break') {
+        lastSafe = -1;
+        lastNonSpace = -1;
+        lastClusterStart = -1;
+        continue;
+      }
+      if (isSpaceLikeItem(it)) continue;
+      if (!isProhibitLineEnd(it.cp)) {
+        lastSafe = k;
+        lastNonSpace = k;
+        lastClusterStart = -1;
+        continue;
+      }
+      openingClusterStart[k] = (lastNonSpace >= 0 && isProhibitLineEnd(struct[lastNonSpace].cp) && lastClusterStart >= 0)
+        ? lastClusterStart
+        : k;
+      lastClusterStart = openingClusterStart[k];
+      lastNonSpace = k;
+    }
+    safeEndBefore[n] = lastSafe + 1;
+    prevNonSpaceBefore[n] = lastNonSpace;
+  }
+
+  // 空白断点 O(1) 查表：nextNonSpaceFrom[k] = 从 k 起（含 k）跳过连续 space / 制表符后的首个非空白 item 索引，
+  // 无则 n；硬换行不是空白 item，所以扫描在硬换行处自然停止（与逐候选前向扫描语义一致）。
+  const nextNonSpaceFrom = new Int32Array(n + 1);
+  nextNonSpaceFrom[n] = n;
+  for (let k = n - 1; k >= 0; k -= 1) {
+    nextNonSpaceFrom[k] = isSpaceLikeItem(struct[k]) ? nextNonSpaceFrom[k + 1] : k;
+  }
+
+  // 每个边界 i 的软折行机会：与字体度量无关（只依赖码点/簇/空白模式），可随 plan 复用。
+  const breakTables = { sameCluster, nextNonSpaceFrom, prevNonSpaceBefore };
+  const breakable = new Uint8Array(n > 0 ? n - 1 : 0);
+  for (let i = 0; i < n - 1; i += 1) {
+    breakable[i] = canBreakAtBoundary(struct, i, preserveSpaces, breakTables) ? 1 : 0;
+  }
+
+  return {
+    n,
+    kind,
+    cp: cpArr,
+    char: chars,
+    hidden,
+    wordSep,
+    ignored,
+    spacingAfter,
+    sameCluster,
+    safeEndBefore,
+    prevNonSpaceBefore,
+    openingClusterStart,
+    nextNonSpaceFrom,
+    breakable,
+  };
+}
+
+function getItemPlan(normalizedText, preserveSpaces) {
+  const slot = preserveSpaces ? 1 : 0;
+  const cache = itemPlanCaches[slot];
+  const cached = cache.get(normalizedText);
+  if (cached !== undefined) {
+    cache.delete(normalizedText);
+    cache.set(normalizedText, cached);
+    return cached;
+  }
+  const plan = computeItemPlan(normalizedText, preserveSpaces);
+  const len = normalizedText.length;
+  if (len <= ITEM_PLAN_MAX_TEXT_LENGTH && len <= ITEM_PLAN_CACHE_CHAR_BUDGET) {
+    let chars = itemPlanCacheChars[slot];
+    while (cache.size > 0 && (cache.size >= ITEM_PLAN_CACHE_LIMIT || chars + len > ITEM_PLAN_CACHE_CHAR_BUDGET)) {
+      const oldest = cache.keys().next().value;
+      if (oldest === undefined) break;
+      cache.delete(oldest);
+      chars -= oldest.length;
+    }
+    cache.set(normalizedText, plan);
+    itemPlanCacheChars[slot] = chars + len;
+  }
+  return plan;
+}
+
+/**
+ * 由结构 plan 构建每轮排版的可变 item（advance/kern/fontId 依赖本次 reader）：
+ * - hard-break：硬换行（\n \r \u2028 \u2029），不占字形；VT/FF/NEL（U+000B/000C/0085）仅在 pre/pre-wrap 下为硬换行，
+ *   normal/nowrap/pre-line 下按 CSS Text 3 §4.1.1 化简为空格参与折叠（见 normalizeWhiteSpaceText）；
+ * - space：U+0020 空格 item（normal/nowrap/pre-line 下是可折叠空格；pre/pre-wrap 下保留空格，但制表符按字符原样保留）；
+ * - char：普通字符（pre/pre-wrap 下制表符也是 char；U+00A0 等额外词分隔符也走 char，不裁行尾但叠加 wordSpacing）。
+ * 步进统一为 baseAdvance + kern + (spacingAfter ? letterSpacing : 0) + (isWordSeparator ? wordSpacing : 0)；
+ * 保留制表符（pre/pre-wrap 的 \t char item）在 tabStops 启用时不取 provider advance：baseAdvance 置
+ * undefined 待行内重排，重排按行内 pen 位置展开到下一个制表位（见 resolveTabAdvances）。
+ */
+function buildItems(plan, reader, letterSpacing, wordSpacing, kerning, preserveSpaces, tabStops, tabularNumeric) {
+  const n = plan.n;
+  const kind = plan.kind;
+  const cps = plan.cp;
+  const chars = plan.char;
+  const hidden = plan.hidden;
+  const wordSeps = plan.wordSep;
+  const spacingAfter = plan.spacingAfter;
+  const ignored = plan.ignored;
+  const hasGetFontId = typeof reader.getFontId === 'function';
+  const items = new Array(n);
+  for (let i = 0; i < n; i += 1) {
+    const k = kind[i];
+    const cp = cps[i];
+    const spacing = spacingAfter[i] === 1;
+    if (k === 2) {
+      items[i] = { kind: 'hard-break', cp, char: chars[i], baseAdvance: 0, kern: 0, advancePx: 0, wordSep: false, hidden: false, spacingAfter: false };
+      continue;
+    }
+    if (k === 1) {
+      const baseAdvance = reader.getAdvance(0x20);
+      const spaceFontId = hasGetFontId ? reader.getFontId(0x20) : undefined;
+      items[i] = { kind: 'space', cp: 0x20, char: ' ', baseAdvance, kern: 0, advancePx: baseAdvance + wordSpacing, wordSep: true, hidden: false, spacingAfter: spacing, fontId: spaceFontId };
+      continue;
+    }
+    if (hidden[i] === 1) {
+      items[i] = { kind: 'char', cp, char: chars[i], baseAdvance: 0, kern: 0, advancePx: 0, wordSep: false, hidden: true, spacingAfter: spacing };
+      continue;
+    }
+    if (tabStops && cp === 0x09 && preserveSpaces) {
+      // 制表位模式下不取 provider advance：行内 pen 依赖（展开到下一制表位），待 resolveTabAdvances 赋值。
+      items[i] = { kind: 'char', cp, char: chars[i], baseAdvance: undefined, kern: 0, advancePx: 0, wordSep: false, hidden: false, spacingAfter: spacing };
+      continue;
+    }
+    const baseAdvance = reader.getAdvance(cp);
+    const wordSep = wordSeps[i] === 1;
+    const advanceFontId = hasGetFontId ? reader.getFontId(cp) : undefined;
+    if (hasGetFontId && advanceFontId === undefined) {
+      throw new TypeError('layoutText: metricsProvider getFontId must return a string or null');
+    }
+    const item = { kind: 'char', cp, char: chars[i], baseAdvance, kern: 0, advancePx: baseAdvance + (wordSep ? wordSpacing : 0), wordSep, hidden: false, spacingAfter: spacing };
+    if (advanceFontId !== undefined) item.fontId = advanceFontId;
+    items[i] = item;
+  }
 
   // 跨簇间若有被忽略的零宽格式符（如 A\u200B 组合记号前的 ZWSP），kern 只在相邻可见基字间计算（跳过中间 hidden 项）。
   let lastVisibleCp = -1;
   let prevVisibleItem = null;
   for (let i = 0; i < n; i += 1) {
-    const it = items[i];
-    if (it.kind === 'hard-break') {
+    if (kind[i] === 2) {
       lastVisibleCp = -1;
       prevVisibleItem = null;
       continue;
     }
-    if (it.hidden || isLetterSpacingIgnoredFormat(it.cp)) continue;
+    if (ignored[i] === 1) continue;
+    const it = items[i];
     if (kerning && lastVisibleCp >= 0) {
       // M913: kern only within one selected face (a fontId change zeroes it
       // even when the provider itself returns a cross-face pair value).
@@ -681,7 +848,8 @@ function buildItems(normalizedText, reader, letterSpacing, wordSpacing, kerning,
       + (it.spacingAfter ? letterSpacing : 0)
       + (it.wordSep ? wordSpacing : 0);
   }
-  Object.defineProperty(items, 'sameCluster', { value: sameCluster, enumerable: false });
+  SAME_CLUSTER_DESC.value = plan.sameCluster;
+  Object.defineProperty(items, 'sameCluster', SAME_CLUSTER_DESC);
   return items;
 }
 
@@ -1281,6 +1449,15 @@ export function chLengthToPx(value, chUnitPx) {
   return null;
 }
 
+const FACE_PASSTHROUGH_KEYS = Object.freeze([
+  'fontVariant', 'fontVariantNumeric', 'fontVariantCaps', 'fontVariantLigatures',
+  'fontVariantPosition', 'fontVariantEastAsian', 'fontVariantAlternates',
+  'fontFeatureSettings', 'fontVariationSettings', 'fontSynthesis',
+  'fallbackFamilies', 'fallbacks', 'fallbackFamily',
+  'familyList', 'fontFamilyList', 'familyCss', 'fontFamilyCss', 'familyName',
+  'fontStretch', 'stretch',
+]);
+
 function makeMetricReader(metricsProvider, fontSpec) {
   if (!metricsProvider || typeof metricsProvider.getAdvance !== 'function') {
     throw new TypeError('layoutText requires metricsProvider.getAdvance(face, codePoint)');
@@ -1321,14 +1498,8 @@ function makeMetricReader(metricsProvider, fontSpec) {
     weight,
     style,
   };
-  for (const key of [
-    'fontVariant', 'fontVariantNumeric', 'fontVariantCaps', 'fontVariantLigatures',
-    'fontVariantPosition', 'fontVariantEastAsian', 'fontVariantAlternates',
-    'fontFeatureSettings', 'fontVariationSettings', 'fontSynthesis',
-    'fallbackFamilies', 'fallbacks', 'fallbackFamily',
-    'familyList', 'fontFamilyList', 'familyCss', 'fontFamilyCss', 'familyName',
-    'fontStretch', 'stretch',
-  ]) {
+  for (let i = 0; i < FACE_PASSTHROUGH_KEYS.length; i += 1) {
+    const key = FACE_PASSTHROUGH_KEYS[i];
     if (fontSpec[key] !== undefined) face[key] = fontSpec[key];
   }
 
@@ -1361,7 +1532,8 @@ function makeMetricReader(metricsProvider, fontSpec) {
   const hasResolveForCodePoint = typeof metricsProvider.resolveForCodePoint === 'function';
   const hasGetAdvanceForCodePoint = typeof metricsProvider.getAdvanceForCodePoint === 'function';
   const getAdvance = (cp) => {
-    if (advanceCache.has(cp)) return advanceCache.get(cp);
+    const cached = advanceCache.get(cp);
+    if (cached !== undefined) return cached;
     let raw;
     let resolvedFontId;
     let haveResolvedFontId = false;
@@ -1396,12 +1568,14 @@ function makeMetricReader(metricsProvider, fontSpec) {
     return result;
   };
   const getFontId = (cp) => {
-    if (fontIdCache.has(cp)) return fontIdCache.get(cp);
+    const cachedId = fontIdCache.get(cp);
+    if (cachedId !== undefined) return cachedId;
     // Force the advance measurement first so a getAdvanceForCodePoint /
     // resolveForCodePoint provider caches its fontId alongside the advance;
     // that keeps buildItems' fontId read from double-measuring.
     getAdvance(cp);
-    if (fontIdCache.has(cp)) return fontIdCache.get(cp);
+    const afterAdvance = fontIdCache.get(cp);
+    if (afterAdvance !== undefined) return afterAdvance;
     if (!hasGetFontId) return undefined;
     const rawId = metricsProvider.getFontId(face, cp);
     const value = rawId === null || rawId === undefined ? null : String(rawId);
@@ -1414,8 +1588,9 @@ function makeMetricReader(metricsProvider, fontSpec) {
     const takesFace = probeTakesFace(metricsProvider.getKern, 3);
     const kernCache = new Map();
     kernFn = (a, b) => {
-      const cacheKey = `${a},${b}`;
-      if (kernCache.has(cacheKey)) return kernCache.get(cacheKey);
+      const cacheKey = a * 0x110000 + b;
+      const cached = kernCache.get(cacheKey);
+      if (cached !== undefined) return cached;
       const raw = takesFace ? metricsProvider.getKern(face, a, b) : metricsProvider.getKern(a, b);
       const n = Number(raw);
       const result = Number.isFinite(n) ? n : 0;
@@ -1425,8 +1600,9 @@ function makeMetricReader(metricsProvider, fontSpec) {
   } else if (typeof metricsProvider.kern === 'function') {
     const kernCache = new Map();
     kernFn = (a, b) => {
-      const cacheKey = `${a},${b}`;
-      if (kernCache.has(cacheKey)) return kernCache.get(cacheKey);
+      const cacheKey = a * 0x110000 + b;
+      const cached = kernCache.get(cacheKey);
+      if (cached !== undefined) return cached;
       const result = Number(metricsProvider.kern(a, b)) || 0;
       kernCache.set(cacheKey, result);
       return result;
@@ -1481,9 +1657,9 @@ export function layoutText(options = {}) {
   const fontSizePx = parsePxNumber(font.sizePx !== undefined ? font.sizePx : font.fontSize, 16, 16, false);
   const letterSpacing = parsePxNumber(opts.letterSpacing, fontSizePx, 0, false, true);
   const wordSpacing = parsePxNumber(opts.wordSpacing, fontSizePx, 0, false, true);
-  const whiteSpace = normalizeEnum(opts.whiteSpace, WHITE_SPACE, WHITE_SPACE_NAMES, 'normal');
-  const textAlign = normalizeEnum(opts.textAlign, TEXT_ALIGN, TEXT_ALIGN_NAMES, 'left');
-  const textTransform = normalizeEnum(opts.textTransform, TEXT_TRANSFORM, TEXT_TRANSFORM_NAMES, 'none');
+  const whiteSpace = normalizeEnum(opts.whiteSpace, WHITE_SPACE_LOOKUP);
+  const textAlign = normalizeEnum(opts.textAlign, TEXT_ALIGN_LOOKUP);
+  const textTransform = normalizeEnum(opts.textTransform, TEXT_TRANSFORM_LOOKUP);
   const fontKerningOpt = opts.fontKerning !== undefined ? opts.fontKerning : font.fontKerning;
   const fontKerningDisabled = fontKerningOpt === false
     || (typeof fontKerningOpt === 'string' && fontKerningOpt.trim().toLowerCase() === 'none');
@@ -1529,11 +1705,13 @@ export function layoutText(options = {}) {
   const tabStops = preserveSpaces && tabSizePx > 0;
   // M1001: 有效 tabular-nums 请求（font-feature-settings tnum > fontVariantNumeric >
   // font-variant 简写）时在 buildItems 内等宽化数字 baseAdvance；未请求/非法声明时
-  // 传入 false，排版与既有 provider 度量逐位不变。fontSpec 透传保留（buildItems
-  // 现行未消费，仅作既有签名兼容）。
-  const items = buildItems(normalized, reader, letterSpacing, wordSpacing, includeKerning, preserveSpaces, tabStops, { ...font, sizePx: fontSizePx }, effectiveTabularNumericRequested(font));
-  const sameCluster = items.sameCluster || new Uint8Array(0);
-  const n = items.length;
+  // 传入 false，排版与既有 provider 度量逐位不变。
+  // 结构 plan（item 分类/字素簇/断行机会/禁则查表）按 (normalized, preserveSpaces)
+  // 持久缓存；每次调用仍以当前 reader 重新量取 advance/kern/fontId。
+  const plan = getItemPlan(normalized, preserveSpaces);
+  const items = buildItems(plan, reader, letterSpacing, wordSpacing, includeKerning, preserveSpaces, tabStops, effectiveTabularNumericRequested(font));
+  const sameCluster = plan.sameCluster;
+  const n = plan.n;
 
   const lineStartPos = (start) => {
     let s = start;
@@ -1566,55 +1744,9 @@ export function layoutText(options = {}) {
     }
   }
 
-  // 行尾禁则回退的 O(1) 查表（与 start 无关，按硬换行分段重置）：
-  // - safeEndBefore[k]：trim 模式下 [段首, k) 内最后一个非空白非行尾禁则字符之后的索引；
-  // - prevNonSpaceBefore[k] / openingClusterStart[j]：pre-wrap 跳过保留空白后的有效末字符，
-  //   以及由空白分隔的连续开括号簇的首个开括号索引（整簇一起拉到下一行，不在簇内回退到行首重扫）。
-  // 断点候选 i 只在完整字素簇边界产生（canBreakAtBoundary 先过 !sameCluster[i]），
-  // 因此 items[k].cp 已是簇首/簇尾字符（组合记号不会单独落在行尾或成为禁则判断对象）。
-  const safeEndBefore = new Int32Array(n + 1);
-  const prevNonSpaceBefore = new Int32Array(n + 1);
-  const openingClusterStart = new Int32Array(n);
-  {
-    let lastSafe = -1;
-    let lastNonSpace = -1;
-    let lastClusterStart = -1;
-    for (let k = 0; k < n; k += 1) {
-      safeEndBefore[k] = lastSafe + 1;
-      prevNonSpaceBefore[k] = lastNonSpace;
-      const it = items[k];
-      if (it.kind === 'hard-break') {
-        lastSafe = -1;
-        lastNonSpace = -1;
-        lastClusterStart = -1;
-        continue;
-      }
-      if (isSpaceLikeItem(it)) continue;
-      if (!isProhibitLineEnd(it.cp)) {
-        lastSafe = k;
-        lastNonSpace = k;
-        lastClusterStart = -1;
-        continue;
-      }
-      openingClusterStart[k] = (lastNonSpace >= 0 && isProhibitLineEnd(items[lastNonSpace].cp) && lastClusterStart >= 0)
-        ? lastClusterStart
-        : k;
-      lastClusterStart = openingClusterStart[k];
-      lastNonSpace = k;
-    }
-    safeEndBefore[n] = lastSafe + 1;
-    prevNonSpaceBefore[n] = lastNonSpace;
-  }
-
-  // 空白断点 O(1) 查表：nextNonSpaceFrom[k] = 从 k 起（含 k）跳过连续 space / 制表符后的首个非空白 item 索引，
-  // 无则 n；硬换行不是空白 item，所以扫描在硬换行处自然停止（与逐候选前向扫描语义一致）。
-  // 仅多一趟 O(n) 预处理，替代 pre-wrap 每个空白候选上的重复前向扫描（长空白串曾是 O(n^2)）。
-  const nextNonSpaceFrom = new Int32Array(n + 1);
-  nextNonSpaceFrom[n] = n;
-  for (let k = n - 1; k >= 0; k -= 1) {
-    nextNonSpaceFrom[k] = isSpaceLikeItem(items[k]) ? nextNonSpaceFrom[k + 1] : k;
-  }
-  const breakTables = { sameCluster, nextNonSpaceFrom, prevNonSpaceBefore };
+  // 行尾禁则回退 / 空白断点的 O(1) 查表与每个边界的软折行机会均只依赖文本结构，
+  // 随 plan 缓存复用（计算口径见 computeItemPlan）。
+  const { safeEndBefore, prevNonSpaceBefore, openingClusterStart, nextNonSpaceFrom, breakable } = plan;
 
   const rawLines = [];
   // endKind 记录本行收尾方式供 justify 判定段落末行（CSS Text 3 §7.3）：
@@ -1692,7 +1824,7 @@ export function layoutText(options = {}) {
           prefixWidth[i + 1] += hyphAdv;
         }
         const isLastItem = i === n - 1;
-        if (!isLastItem && !canBreakAtBoundary(items, i, preserveSpaces, breakTables)) continue;
+        if (!isLastItem && breakable[i] !== 1) continue;
         const rawEnd = isLastItem ? n : i + 1;
         const trimmedEnd = lineEndInfo(start, rawEnd, false);
         // 行尾禁则：开括号不能留在上一行行尾——把断点回退到尾部开括号（及其前空白）之前，

@@ -161,6 +161,10 @@ const INCB_CONSONANT_RANGES = new Uint32Array([
 ]);
 
 function inRangeTable(table, cp) {
+  // Sorted [lo, hi] pairs: a code point outside the table bounds can never
+  // match, which skips the binary search for the overwhelmingly common ASCII
+  // / Latin / CJK cases in the large Extend/InCB/Pictographic tables.
+  if (cp < table[0] || cp > table[table.length - 1]) return false;
   let lo = 0;
   let hi = (table.length >>> 1) - 1;
   while (lo <= hi) {
@@ -201,16 +205,86 @@ export function isZeroWidthFormatGlyph(cp) {
   return isLetterSpacingIgnoredFormat(cp) || cp === 0x200c;
 }
 
-function graphemeClass(cp) {
-  if (inRangeTable(GCB_CONTROL_RANGES, cp)) return "C";
-  if ((cp >= 0x1100 && cp <= 0x115f) || (cp >= 0xa960 && cp <= 0xa97c)) return "L";
-  if ((cp >= 0x1160 && cp <= 0x11a7) || (cp >= 0xd7b0 && cp <= 0xd7c6)) return "V";
-  if ((cp >= 0x11a8 && cp <= 0x11ff) || (cp >= 0xd7cb && cp <= 0xd7fb)) return "T";
-  if (cp >= 0xac00 && cp <= 0xd7a3) return ((cp - 0xac00) % 28 === 0) ? "LV" : "LVT";
-  if (inRangeTable(PREPEND_RANGES, cp)) return "P";
-  if (inRangeTable(GRAPHEME_EXTEND_RANGES, cp)) return "E";
-  if (cp >= 0x1f1e6 && cp <= 0x1f1ff) return "R";
-  return "O";
+// Grapheme cluster classes as small integers (hot-path: avoids string compares).
+const G_C = 1;
+const G_L = 2;
+const G_V = 3;
+const G_T = 4;
+const G_LV = 5;
+const G_LVT = 6;
+const G_P = 7;
+const G_E = 8;
+const G_R = 9;
+const G_O = 10;
+
+// Per-code-point classification bits used by createGraphemeTracker:
+// low 4 bits = class (G_*), plus the boolean predicates the UAX #29 state
+// machine needs on every feed. The tables are pure functions of the code
+// point, so a tiny 2-way direct-mapped memo keeps repeated code points
+// (typical text reuses letters, digits, spaces and CJK across calls) off the
+// binary searches entirely.
+const GBIT_CONS = 0x10;
+const GBIT_LINK = 0x20;
+const GBIT_IND_EXT = 0x40;
+const GBIT_EP = 0x80;
+const CLASS_MEMO_BITS = 10;
+const CLASS_MEMO_SIZE = 1 << CLASS_MEMO_BITS;
+const CLASS_MEMO_MASK = CLASS_MEMO_SIZE - 1;
+const classMemoKeyA = new Int32Array(CLASS_MEMO_SIZE).fill(-1);
+const classMemoValA = new Uint16Array(CLASS_MEMO_SIZE);
+const classMemoKeyB = new Int32Array(CLASS_MEMO_SIZE).fill(-1);
+const classMemoValB = new Uint16Array(CLASS_MEMO_SIZE);
+
+function computeClassBits(cp) {
+  let cls;
+  if (cp < 0x300) {
+    // Only GCB_CONTROL entries exist below U+0300 (C0, DEL, C1, SOFT HYPHEN).
+    cls = (cp <= 0x1f || (cp >= 0x7f && cp <= 0x9f) || cp === 0xad) ? G_C : G_O;
+  } else if ((cp >= 0x4e00 && cp <= 0x9fff)
+    || (cp >= 0x3000 && cp <= 0x3029)
+    || (cp >= 0x3030 && cp <= 0x303f)) {
+    // CJK unified ideographs and CJK punctuation: never Control, Hangul,
+    // Prepend, Extend or Regional Indicator.
+    cls = G_O;
+  } else if (inRangeTable(GCB_CONTROL_RANGES, cp)) cls = G_C;
+  else if ((cp >= 0x1100 && cp <= 0x115f) || (cp >= 0xa960 && cp <= 0xa97c)) cls = G_L;
+  else if ((cp >= 0x1160 && cp <= 0x11a7) || (cp >= 0xd7b0 && cp <= 0xd7c6)) cls = G_V;
+  else if ((cp >= 0x11a8 && cp <= 0x11ff) || (cp >= 0xd7cb && cp <= 0xd7fb)) cls = G_T;
+  else if (cp >= 0xac00 && cp <= 0xd7a3) cls = ((cp - 0xac00) % 28 === 0) ? G_LV : G_LVT;
+  else if (inRangeTable(PREPEND_RANGES, cp)) cls = G_P;
+  else if (inRangeTable(GRAPHEME_EXTEND_RANGES, cp)) cls = G_E;
+  else if (cp >= 0x1f1e6 && cp <= 0x1f1ff) cls = G_R;
+  else cls = G_O;
+  let bits = cls;
+  const isLink = cp >= 0x94d && inRangeTable(INCB_LINKER_RANGES, cp);
+  if (cls === G_O && cp >= 0x915 && inRangeTable(INCB_CONSONANT_RANGES, cp)) bits |= GBIT_CONS;
+  if (isLink) bits |= GBIT_LINK;
+  if (cls === G_E && !isLink && cp >= 0x300 && inRangeTable(INCB_EXTEND_RANGES, cp)) bits |= GBIT_IND_EXT;
+  if (inRangeTable(EXT_PICTOGRAPHIC_RANGES, cp)) bits |= GBIT_EP;
+  return bits;
+}
+
+function lookupClassBits(cp) {
+  if (cp < 0) return computeClassBits(cp);
+  const idx = cp & CLASS_MEMO_MASK;
+  if (classMemoKeyA[idx] === cp) return classMemoValA[idx];
+  if (classMemoKeyB[idx] === cp) {
+    const bits = classMemoValB[idx];
+    classMemoValB[idx] = classMemoValA[idx];
+    classMemoKeyB[idx] = classMemoKeyA[idx];
+    classMemoValA[idx] = bits;
+    classMemoKeyA[idx] = cp;
+    return bits;
+  }
+  const bits = computeClassBits(cp);
+  const oldKey = classMemoKeyA[idx];
+  if (oldKey !== -1) {
+    classMemoKeyB[idx] = oldKey;
+    classMemoValB[idx] = classMemoValA[idx];
+  }
+  classMemoKeyA[idx] = cp;
+  classMemoValA[idx] = bits;
+  return bits;
 }
 
 /**
@@ -223,37 +297,39 @@ function graphemeClass(cp) {
  */
 export function createGraphemeTracker() {
   let prevCp = -1;
-  let prevCls = "";
+  let prevCls = 0;
   let epTail = 0; // 0: 无, 1: EP Extend* 尾部, 2: EP Extend* ZWJ（GB11 候选）
   let riRun = 0;  // 当前连续 RI 个数（GB12/13 只计紧邻连续 RI）
   let indState = 0; // GB9c: 0 无, 1 已见 Consonant（其后 Extend* 内）, 2 已见 Consonant (Extend|Linker)* Linker
 
   return function feed(cp) {
-    const c = graphemeClass(cp);
-    const isCons = c === "O" && inRangeTable(INCB_CONSONANT_RANGES, cp);
-    const isLink = inRangeTable(INCB_LINKER_RANGES, cp);
-    const isIndExt = c === "E" && !isLink && inRangeTable(INCB_EXTEND_RANGES, cp);
+    const bits = lookupClassBits(cp);
+    const c = bits & 0xF;
+    const isCons = (bits & GBIT_CONS) !== 0;
+    const isLink = (bits & GBIT_LINK) !== 0;
+    const isIndExt = (bits & GBIT_IND_EXT) !== 0;
+    const isEP = (bits & GBIT_EP) !== 0;
     let join = false;
 
     if (prevCp >= 0) {
       if (prevCp === 0x0d && cp === 0x0a) join = true; // GB3 CR × LF（须先于 GB4/GB5 的 Control 断行）
-      else if (prevCls === "C" || c === "C") join = false; // GB4 / GB5
-      else if (c === "E") join = true; // GB9 / GB9a（SpacingMark / ZWJ 同在 E 类）
-      else if (prevCls === "L" && (c === "L" || c === "V" || c === "LV" || c === "LVT")) join = true; // GB6
-      else if ((prevCls === "LV" || prevCls === "V") && (c === "V" || c === "T")) join = true; // GB7
-      else if ((prevCls === "LVT" || prevCls === "T") && c === "T") join = true; // GB8
-      else if (prevCls === "P") join = true; // GB9b Prepend ×
-      else if (epTail === 2 && inRangeTable(EXT_PICTOGRAPHIC_RANGES, cp)) join = true; // GB11
-      else if (prevCls === "R" && c === "R" && (riRun % 2 === 1)) join = true; // GB12 / GB13
+      else if (prevCls === G_C || c === G_C) join = false; // GB4 / GB5
+      else if (c === G_E) join = true; // GB9 / GB9a（SpacingMark / ZWJ 同在 E 类）
+      else if (prevCls === G_L && (c === G_L || c === G_V || c === G_LV || c === G_LVT)) join = true; // GB6
+      else if ((prevCls === G_LV || prevCls === G_V) && (c === G_V || c === G_T)) join = true; // GB7
+      else if ((prevCls === G_LVT || prevCls === G_T) && c === G_T) join = true; // GB8
+      else if (prevCls === G_P) join = true; // GB9b Prepend ×
+      else if (epTail === 2 && isEP) join = true; // GB11
+      else if (prevCls === G_R && c === G_R && (riRun % 2 === 1)) join = true; // GB12 / GB13
       else if (isCons && indState === 2) join = true; // GB9c Indic 辅音连字簇
     }
 
-    if (inRangeTable(EXT_PICTOGRAPHIC_RANGES, cp)) epTail = 1;
+    if (isEP) epTail = 1;
     else if (cp === 0x200d) epTail = epTail === 1 ? 2 : 0;
     else if (epTail === 1 && inRangeTable(EXTEND_CHAIN_RANGES, cp)) { /* 仍在 GB11 Extend* 链内 */ }
     else epTail = 0;
 
-    if (c !== "R") riRun = 0;
+    if (c !== G_R) riRun = 0;
     else riRun = join ? riRun + 1 : 1;
 
     if (isCons) {
