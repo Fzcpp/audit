@@ -332,7 +332,7 @@ test('M113 layout and unified-core ABI/capability checks fail closed', () => {
       createRustLayout({ layoutExports: { exports: withCore(funcs, () => 3, () => 0x02), memory: real.memory } }),
       'AIR_LAYOUT_CORE_ABI_VERSION',
       (err) => {
-        assert.equal(err.details.expected, 1);
+        assert.equal(err.details.expected, 2);
         assert.equal(err.details.actual, 3);
       },
     );

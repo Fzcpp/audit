@@ -153,7 +153,6 @@ const V2_VERSION = 2;
 // (reserved bit 0 = 0, known bits 1..11 = 0xffe; v1 0x7e handles stay a valid
 // subset). Mirrors src/air-kernel-core/capability-router.mjs.
 const CORE_ABI_VERSIONS = Object.freeze([1, 2]);
-const CORE_ABI_VERSION = 1;
 const CORE_CAP_LAYOUT = 1 << 1;
 const CORE_KNOWN_MASK = 0xffe;
 const CORE_ABI_EXPORT = 'air_core_abi_version';
@@ -874,7 +873,7 @@ function validateUnifiedCoreBinding(exportsObj, wrapperCapabilities) {
       throw new RustLayoutError(
         `rust-layout: unsupported air_core ABI version ${String(coreVersion)} (expected ${CORE_ABI_VERSIONS.join(' or ')})`,
         'AIR_LAYOUT_CORE_ABI_VERSION',
-        { stage: 'init', expected: CORE_ABI_VERSION, supported: CORE_ABI_VERSIONS, actual: coreVersion },
+        { stage: 'init', expected: 2, supported: CORE_ABI_VERSIONS, actual: coreVersion },
       );
     }
     let rawMask;

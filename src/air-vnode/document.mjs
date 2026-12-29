@@ -51,8 +51,9 @@
  * `setHitCoreProvider(core | () => core)` 注入（web boot 按需解析 `boot.core`）；
  * 几何经各节点 `_layoutRect()` / `_layoutProvider` 与样式（StyleRecord v2/v1
  * 或行内 style）由 `hit1-pack.mjs` 打包。未注入核心时 fail-closed：越界/
- * 非有限返回 null/[]，无核心亦返回 null/[] 且不抛错；JS 命中 oracle
- *（`hit-test.mjs`）仅保留为测试用 re-export，生产路径不再导入。
+ * 非有限返回 null/[]，无核心亦返回 null/[] 且不抛错。本模块不导入
+ * `./hit-test.mjs`（JS 命中 oracle 仅作为测试用 re-export 保留，不在生产
+ * 模块图内）；视口尺寸读取使用 `./helpers.mjs` 的 `readViewportSize`。
  */
 import { DIRTY, mergeDirtyMask } from '../air-contracts/index.mjs';
 import { VNode, VElement, VText, VComment, VFragment, VCDataSection, adoptInto, formElementsOf } from './nodes.mjs';
@@ -60,8 +61,7 @@ import { VEvent, EVENT_PHASE, installEventHandlerProperties } from './events.mjs
 import { queryAll, queryOne, collectElements, collectMatchingElements, makeNodeList, hasAttrFastOk } from './query.mjs';
 import { parseHtmlFragment } from './html-parser.mjs';
 import { serializeNode } from './serialize.mjs';
-import { SVG_NS, compareTreeOrder, classTokensMatch, tagUpperMatches } from './helpers.mjs';
-import { readViewportSize } from './hit-test.mjs';
+import { SVG_NS, compareTreeOrder, classTokensMatch, tagUpperMatches, readViewportSize } from './helpers.mjs';
 import { createHitCoreAdapter } from '../air-input/hit-core-adapter.mjs';
 
 /** WebIDL double 转换：Number(v)；抛错的 valueOf/Symbol.toPrimitive 一律降级为 NaN。 */
@@ -367,25 +367,43 @@ export class VirtualDocument extends VNode {
    * document hit queries fail closed (null / []).
    */
   setHitCoreProvider(provider) {
+    this._disposeHitCoreAdapter();
     this._hitCoreProvider = typeof provider === 'function'
       || (provider !== null && typeof provider === 'object')
       ? provider
       : null;
+    return this;
+  }
+  _disposeHitCoreAdapter() {
+    const adapter = this._hitCoreAdapter;
     this._hitCoreAdapter = null;
     this._hitCoreAdapterSource = null;
-    return this;
+    if (adapter && typeof adapter.dispose === 'function') {
+      try { adapter.dispose(); } catch { /* best-effort release */ }
+    }
   }
   _hitCoreAdapterFor() {
     const provider = this._hitCoreProvider;
-    if (!provider) return null;
+    if (!provider) {
+      if (this._hitCoreAdapter !== null || this._hitCoreAdapterSource !== null) this._disposeHitCoreAdapter();
+      return null;
+    }
     let source = provider;
     if (typeof provider === 'function') {
-      try { source = provider(); } catch { return null; }
+      try {
+        source = provider();
+      } catch {
+        this._disposeHitCoreAdapter();
+        return null;
+      }
     }
-    if (!source || typeof source !== 'object') return null;
+    if (!source || typeof source !== 'object') {
+      this._disposeHitCoreAdapter();
+      return null;
+    }
     if (source !== this._hitCoreAdapterSource) {
+      this._disposeHitCoreAdapter();
       this._hitCoreAdapterSource = source;
-      this._hitCoreAdapter = null;
       try {
         this._hitCoreAdapter = createHitCoreAdapter({ core: source });
       } catch {

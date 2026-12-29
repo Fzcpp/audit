@@ -4,6 +4,7 @@ import { readFileSync } from 'node:fs';
 
 import * as canonical from '../../src/air-input/hit-test.mjs';
 import * as vnodeHit from '../../src/air-vnode/hit-test.mjs';
+import * as vnodeHelpers from '../../src/air-vnode/helpers.mjs';
 import { createVirtualDocument } from '../../src/air-vnode/index.mjs';
 import { attachHitCore } from './hit-core-fixture.mjs';
 
@@ -57,10 +58,40 @@ test('M194 collectHitElementsAtPoint honors doc-level transform side tables like
 });
 
 
-test('M233 VirtualDocument routes elementFromPoint through the core hit adapter (no JS oracle import)', () => {
+test('M233 VirtualDocument routes elementFromPoint through the core hit adapter and imports no hit-test oracle module', () => {
   const source = readFileSync(new URL('../../src/air-vnode/document.mjs', import.meta.url), 'utf8');
   assert.match(source, /from '\.\.\/air-input\/hit-core-adapter\.mjs'/);
-  const hitImport = source.match(/import\s*\{([^}]*)\}\s*from\s*'\.\/hit-test\.mjs'/);
-  assert.ok(hitImport, 'document.mjs still imports readViewportSize from ./hit-test.mjs');
-  assert.equal(hitImport[1].includes('collectHitElementsAtPoint'), false, 'document.mjs must not import the JS hit oracle collector');
+  assert.equal(/from\s*'\.\/hit-test\.mjs'/.test(source), false, 'document.mjs must not import ./hit-test.mjs (test-only oracle)');
+  assert.equal(
+    /collectHitElementsAtPoint/.test(source.replace(/adapter\.collectHitElementsAtPoint/g, '')),
+    false,
+    'document.mjs must not reference the JS oracle collector',
+  );
+  assert.match(
+    source,
+    /import\s*\{[^}]*\breadViewportSize\b[^}]*\}\s*from\s*'\.\/helpers\.mjs'/,
+    'viewport reader lives in air-vnode helpers',
+  );
+  const helpers = readFileSync(new URL('../../src/air-vnode/helpers.mjs', import.meta.url), 'utf8');
+  assert.match(helpers, /export function readViewportSize\b/);
+  assert.equal(/from\s*['"][^'"]*hit-test/.test(helpers), false, 'helpers.mjs must not import the hit-test oracle');
+  const oracleReexport = readFileSync(new URL('../../src/air-vnode/hit-test.mjs', import.meta.url), 'utf8');
+  assert.match(oracleReexport, /from '\.\.\/air-input\/hit-test\.mjs'/, 'hit-test.mjs stays a test-only oracle re-export');
+});
+
+test('M233 air-vnode helpers readViewportSize matches the canonical oracle across viewport shapes', () => {
+  const shapes = [
+    null,
+    {},
+    { _viewport: { width: 800, height: 600 } },
+    { viewport: { width: 320, height: 240 } },
+    { defaultView: { innerWidth: 1024, innerHeight: 768 } },
+    { _viewport: { width: '640', height: '480' } },
+    { _viewport: { width: -1, height: 10 }, viewport: { width: 5, height: 6 } },
+    { get _viewport() { throw new Error('boom'); }, viewport: { width: 7, height: 8 } },
+  ];
+  for (let i = 0; i < shapes.length; i += 1) {
+    const doc = shapes[i];
+    assert.deepEqual(vnodeHelpers.readViewportSize(doc), canonical.readViewportSize(doc), `shape ${i}`);
+  }
 });

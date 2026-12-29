@@ -347,3 +347,52 @@ export function isAncestorFieldsetDisabled(el) {
   }
   return false;
 }
+
+function finiteViewportNumber(value) {
+  if (typeof value === 'number') return Number.isFinite(value) ? value : null;
+  if (typeof value === 'string') {
+    const t = value.trim();
+    if (t === '') return null;
+    const n = Number(t);
+    return Number.isFinite(n) ? n : null;
+  }
+  return null;
+}
+
+function safeViewportProp(obj, key) {
+  try {
+    return obj && typeof obj === 'object' ? obj[key] : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * M233: air-vnode-owned viewport reader used by document hit queries. Moved
+ * out of the test-only hit-test oracle re-export so production modules do not
+ * statically import `src/air-input/hit-test.mjs`.
+ *
+ * 读取文档视口尺寸（CSS px）：候选依次为 `_viewport` / `viewport` /
+ * `defaultView`（含 `{width,height}` 与 `{innerWidth,innerHeight}` 形态）。
+ * 任一候选同时给出有限的宽与高时采用；都没有时返回 null（不做视口界限裁剪）。
+ * 敌对 getter 逐候选降级，绝不抛错穿透。
+ * @param {any} doc
+ * @returns {{ width: number, height: number }|null}
+ */
+export function readViewportSize(doc) {
+  if (!doc || typeof doc !== 'object') return null;
+  const candidates = [
+    safeViewportProp(doc, '_viewport'),
+    safeViewportProp(doc, 'viewport'),
+    safeViewportProp(doc, 'defaultView'),
+  ];
+  for (const cand of candidates) {
+    if (!cand || typeof cand !== 'object') continue;
+    let w = finiteViewportNumber(safeViewportProp(cand, 'width'));
+    if (w === null) w = finiteViewportNumber(safeViewportProp(cand, 'innerWidth'));
+    let h = finiteViewportNumber(safeViewportProp(cand, 'height'));
+    if (h === null) h = finiteViewportNumber(safeViewportProp(cand, 'innerHeight'));
+    if (w !== null && h !== null && w >= 0 && h >= 0) return { width: w, height: h };
+  }
+  return null;
+}

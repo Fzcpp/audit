@@ -439,7 +439,7 @@ import { createCompositePipeline } from '../air-composite/composite-pipeline.mjs
 import { collectBackdropBlurItems, isBackdropBlurItem } from '../air-composite/backdrop-blur-pass.mjs';
 import { createAirInputBridge } from '../air-input/bridge.mjs';
 import { createAir1RuntimeAssembly, normalizePrecompiledRulesOption as decodePrecompiledRuleTable } from '../air-assembly/assembly.mjs';
-import { setAnimKernelAdapter, getAnimKernelAdapter } from '../air-runtime/index.mjs';
+import { setAnimKernelAdapter, getAnimKernelAdapter } from '../air-runtime/render-plan.mjs';
 import { normalizeSafeAreaInsetsInput } from '../viewport-env/safe-area.mjs';
 import { normalizeImageDescriptors, IMAGE_PAGE_BASE } from '../air-assembly/image-resources.mjs';
 import { createAudioShim } from '../air-audio/index.mjs';
