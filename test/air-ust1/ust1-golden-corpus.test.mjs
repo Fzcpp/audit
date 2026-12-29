@@ -37,11 +37,13 @@ import {
   CORPUS_CASES,
   CORPUS_VIEWPORT,
   SUPPLEMENTARY_ROWS,
+  asv2TablesOf,
   assertAsv2RoundTrip,
   base64ToBytes,
   corpusDoc,
   corpusEl,
   corpusElements,
+  hasUst1GridExtensions,
   internerPoolsOf,
   resetCorpusNodeIds,
   resolveCorpusCase,
@@ -54,6 +56,7 @@ import {
   SIDE_TABLE_REF_WORD,
   SIDE_TABLES_V2_MAGIC_WORD,
   SIDE_TABLES_V2_VERSION,
+  SIDE_V2_GRID_TRACK_KIND,
   canonicalizeSideTables,
   collectSideTablesErrors,
   decodeSideTablesV2,
@@ -287,14 +290,31 @@ for (const corpusCase of CORPUS_CASES) {
       for (const [value, id] of entries) pool[id] = value;
       stringPools[poolName] = pool;
     }
-    assert.ok(
-      bytesEqual(asv2ToUst1(asv2Bytes, { stringPools }), canonicalPin.bytes),
-      `${corpusCase.id}: non-canonical UST1 pin re-derives from the pinned ASV2 stream`,
-    );
-    assert.ok(
-      bytesEqual(asv2ToUst1(asv2Bytes, { stringPools, canonical: true }), canonicalForm.bytes),
-      `${corpusCase.id}: canonical UST1 pin re-derives from the pinned ASV2 stream`,
-    );
+    if (snapshot.ust1Extensions === true) {
+      // UST1-only gridTracks extension fields are absent from ASV2: the pin
+      // re-derives from the live resolver tables and the ASV2 projection
+      // pins the base-only rows.
+      assert.equal(golden.ust1Extensions, true, `${corpusCase.id}: extension fixture flag`);
+      const { tables } = resolveCorpusCase(corpusCase);
+      assert.ok(
+        bytesEqual(asv2ToUst1(tables, { stringPools }), canonicalPin.bytes),
+        `${corpusCase.id}: non-canonical UST1 pin re-derives from the resolver tables`,
+      );
+      assert.ok(
+        bytesEqual(asv2ToUst1(tables, { stringPools, canonical: true }), canonicalForm.bytes),
+        `${corpusCase.id}: canonical UST1 pin re-derives from the resolver tables`,
+      );
+    } else {
+      assert.equal(golden.ust1Extensions, undefined, `${corpusCase.id}: no extension flag on base fixtures`);
+      assert.ok(
+        bytesEqual(asv2ToUst1(asv2Bytes, { stringPools }), canonicalPin.bytes),
+        `${corpusCase.id}: non-canonical UST1 pin re-derives from the pinned ASV2 stream`,
+      );
+      assert.ok(
+        bytesEqual(asv2ToUst1(asv2Bytes, { stringPools, canonical: true }), canonicalForm.bytes),
+        `${corpusCase.id}: canonical UST1 pin re-derives from the pinned ASV2 stream`,
+      );
+    }
   });
 }
 
@@ -369,7 +389,7 @@ test('ust1 determinism: warm re-resolve reuses cached words and interns no new r
     const { resolver, root, elements, tables } = resolveCorpusCase(corpusCase);
     const wordsBefore = elements.map((node) => resolver.getStyleRecordV2(node));
     const countsBefore = SIDE_TABLE_KIND.map((kind) => tables[kind].length);
-    const bytesBefore = encodeSideTablesV2(tables);
+    const bytesBefore = encodeSideTablesV2(asv2TablesOf(tables));
 
     const again = resolver.resolveTree(root, { viewport: { ...CORPUS_VIEWPORT } });
     assert.equal(again.sideTablesV2, tables, `${corpusCase.id}: same side-tables container`);
@@ -381,7 +401,7 @@ test('ust1 determinism: warm re-resolve reuses cached words and interns no new r
       countsBefore,
       `${corpusCase.id}: warm resolve interns no new rows`,
     );
-    assert.ok(bytesEqual(encodeSideTablesV2(tables), bytesBefore), `${corpusCase.id}: bytes unchanged`);
+    assert.ok(bytesEqual(encodeSideTablesV2(asv2TablesOf(tables)), bytesBefore), `${corpusCase.id}: bytes unchanged`);
   }
 });
 
@@ -472,7 +492,13 @@ test('ust1 invariants: row name references resolve into the interner pools', () 
       for (const nested of track.tracks) visitTrack(nested);
     };
     for (const row of tables.gridTracks) {
-      for (const track of [...row.tracks, ...row.columnTracks, ...row.rowTracks]) visitTrack(track);
+      for (const track of [...row.tracks, ...row.columnTracks, ...row.rowTracks, ...(row.autoColumns || []), ...(row.autoRows || [])]) visitTrack(track);
+      for (const key of ['columnStart', 'columnEnd', 'rowStart', 'rowEnd']) {
+        const name = row[key] && row[key].name;
+        if (name) assert.ok(gridNameIds.has(name), `${corpusCase.id}: grid ${key}.name ${name} in gridLineNames pool`);
+      }
+      if (row.templateAreas) assert.ok(gridNameIds.has(row.templateAreas), `${corpusCase.id}: grid templateAreas ${row.templateAreas} in gridLineNames pool`);
+      if (row.area) assert.ok(gridNameIds.has(row.area), `${corpusCase.id}: grid area ${row.area} in gridLineNames pool`);
     }
     for (const row of [...tables.filters, ...tables.backdropFilters]) {
       for (const step of row.steps) {
@@ -597,8 +623,7 @@ test('ust1 standalone emitter parity: emitStyleRecordV2ForNode resolves the same
   assert.ok(decoded.gradients.length >= 1, 'gradients: standalone emission interns the background gradient');
 });
 
-test('ust1 corpus helper builds fresh deterministic trees (no shared node identity)', () => {
-  resetCorpusNodeIds();
+test('ust1 corpus helper builds fresh deterministic trees (no shared node identity)', () => {  resetCorpusNodeIds();
   const a = corpusDoc([corpusEl('div', { className: 'x' })]);
   const b = corpusDoc([corpusEl('div', { className: 'x' })]);
   assert.notEqual(a, b);
@@ -618,4 +643,78 @@ test('ust1 corpus helper builds fresh deterministic trees (no shared node identi
   resetCorpusNodeIds();
   const second = wordsOf(corpusDoc([corpusEl('div', { className: 'x' })]));
   assert.deepEqual(second, first);
+});
+
+test('ust1 gridTracks extension case: resolver rows, ASV2 projection and mask bits', () => {
+  const corpusCase = CORPUS_CASES.find((c) => c.id === 'grid-extension-fields');
+  const { tables } = resolveCorpusCase(corpusCase);
+  assert.equal(tables.gridTracks.length, 2, 'two grid rows');
+
+  const extRow = tables.gridTracks[0];
+  assert.equal(extRow.autoFlow, 6, 'column dense -> bit1|bit2');
+  assert.deepEqual(extRow.columnStart, { kind: 3, value: 1, name: 1 }, 'named line header -> id 1');
+  assert.deepEqual(extRow.columnEnd, { kind: 4, value: 2, name: 1 }, 'span 2 header');
+  assert.deepEqual(extRow.rowStart, { kind: 1, value: 2, name: 0 }, 'integer line 2');
+  assert.deepEqual(extRow.rowEnd, { kind: 2, value: 3, name: 0 }, 'span 3');
+  assert.equal(extRow.autoColumns.length, 2, '60px 2fr');
+  assert.equal(extRow.autoColumns[0].kind, SIDE_V2_GRID_TRACK_KIND.length);
+  assert.equal(extRow.autoColumns[1].kind, SIDE_V2_GRID_TRACK_KIND.fr);
+  assert.equal(extRow.autoRows.length, 1, 'minmax(40px, auto)');
+  assert.equal(extRow.autoRows[0].kind, SIDE_V2_GRID_TRACK_KIND.minmax);
+  assert.equal(extRow.flags, 1, 'explicit flag set with extension payload');
+  assert.equal(extRow.templateAreas, undefined, 'resolver gridStyle exposes no templateAreas');
+  assert.equal(extRow.area, undefined, 'resolver gridStyle exposes no area');
+
+  const second = tables.gridTracks[1];
+  assert.equal(second.autoFlow, 5, 'row dense -> bit0|bit2');
+  assert.equal(second.rowStart.kind, 3, 'named line line-a');
+  const pools = internerPoolsOf(tables);
+  assert.deepEqual(pools.gridLineNames, [['header', 1], ['line-a', 2]]);
+  assert.equal(second.rowStart.name, 2, 'line-a interned id');
+  assert.equal(second.autoRows.length, 1, '40px auto row');
+
+  // ASV2 projection strips the UST1-only fields and encodes the base rows.
+  const projection = asv2TablesOf(tables);
+  assert.notEqual(projection, tables);
+  for (const row of projection.gridTracks) {
+    assert.deepEqual(Object.keys(row).sort(), ['axis', 'columnTracks', 'rowTracks', 'tracks']);
+  }
+  assert.deepEqual(collectSideTablesErrors(projection), [], 'projected ASV2 rows validate');
+  const golden = readGolden('grid-extension-fields.json');
+  const projectionBytes = encodeSideTablesV2(projection);
+  assert.ok(bytesEqual(projectionBytes, base64ToBytes(golden.asv2Base64)), 'ASV2 pin is the projection encoding');
+  assert.equal(golden.ust1Extensions, true, 'fixture pins the extension flag');
+
+  // Default grid cases keep mask 0x1f and no extension fields.
+  for (const id of ['grid-both-axes', 'grid-rows-only']) {
+    const baseCase = CORPUS_CASES.find((c) => c.id === id);
+    const baseTables = resolveCorpusCase(baseCase).tables;
+    assert.equal(hasUst1GridExtensions(baseTables), false, `${id}: no extension fields emitted for CSS-initial gridStyle`);
+    const baseGolden = readGolden(`${id}.json`);
+    assert.equal(baseGolden.ust1Extensions, undefined, `${id}: no extension flag`);
+    const decoded = decodeUst1(base64ToBytes(baseGolden.ust1.canonical.base64));
+    assert.equal(decoded.directory[7].fieldMaskLo, 0x1f, `${id}: gridTracks canonical mask stays 0x1f`);
+    for (const row of decoded.tables.gridTracks) {
+      assert.equal('autoFlow' in row, false, `${id}: decoded base row has no extension keys`);
+    }
+  }
+
+  // The extension case canonical pin carries mask 0x7f and decoded fields.
+  const decodedExt = decodeUst1(base64ToBytes(golden.ust1.canonical.base64));
+  assert.equal(decodedExt.directory[7].fieldMaskLo, 0x7f, 'both autoColumns and autoRows bits set');
+  assert.deepEqual(decodedExt.strings, ['header', 'line-a']);
+  const rows = decodedExt.tables.gridTracks;
+  const denseColumn = rows.find((row) => row.autoFlow === 6);
+  assert.ok(denseColumn, 'column dense row survives canonical ordering');
+  assert.deepEqual(denseColumn.columnStart, { kind: 3, value: 1, name: 1 });
+  assert.equal(denseColumn.autoColumns.length, 2);
+  assert.equal(denseColumn.autoRows.length, 1);
+  assert.equal(denseColumn.flags, 1);
+  const denseRow = rows.find((row) => row.autoFlow === 5);
+  assert.ok(denseRow, 'row dense row survives canonical ordering');
+  assert.deepEqual(denseRow.rowStart, { kind: 3, value: 1, name: 2 });
+  assert.equal(denseRow.autoRows.length, 1);
+  // Non-canonical pin preserves the resolver insertion order (column dense first).
+  const decodedNc = decodeUst1(base64ToBytes(golden.ust1.nonCanonical.base64));
+  assert.equal(decodedNc.tables.gridTracks[0].autoFlow, 6);
 });

@@ -141,10 +141,10 @@ fn directory_negative_matrix() {
         })
     );
     assert_eq!(
-        mutate_header(&bytes, dir_base(7) + 2, GRID_KNOWN_FIELD_MASK | 0x20),
+        mutate_header(&bytes, dir_base(7) + 2, GRID_KNOWN_FIELD_MASK | 0x80),
         Err(Ust1Error::UnknownFieldMask {
             kind: 7,
-            lo: GRID_KNOWN_FIELD_MASK | 0x20,
+            lo: GRID_KNOWN_FIELD_MASK | 0x80,
             hi: 0
         })
     );
@@ -1223,6 +1223,120 @@ fn grid_tracks_extension_negative_matrix() {
     assert!(validate_document(&doc8).is_ok());
     let bytes8 = encode_canonical(&doc8).unwrap();
     assert!(decode(&bytes8).is_ok());
+}
+
+#[test]
+fn grid_auto_tracks_negative_matrix() {
+    // autoColumns invalid track node
+    let mut doc = sample_document();
+    doc.tables.grid_tracks[0].auto_columns[0] = TrackNode::simple(99);
+    assert!(matches!(
+        validate_document(&doc),
+        Err(Ust1Error::InvalidEnum {
+            context: "gridTracks.autoColumns",
+            value: 99
+        })
+    ));
+
+    // autoRows repeat track with a non-positive integer count
+    let mut doc = sample_document();
+    doc.tables.grid_tracks[1].auto_rows[0] = TrackNode {
+        kind: 8,
+        count_kind: 1,
+        count: 0,
+        ..TrackNode::simple(8)
+    };
+    assert!(matches!(
+        validate_document(&doc),
+        Err(Ust1Error::InvalidValue {
+            context: "gridTracks.autoRows",
+            ..
+        })
+    ));
+
+    // non-empty auto payload without the explicit flag
+    let mut doc = sample_document();
+    doc.tables.grid_tracks[0].grid_flags = GRID_FLAG_TEMPLATE_AREAS_PRESENT;
+    assert!(matches!(
+        validate_document(&doc),
+        Err(Ust1Error::InvalidValue {
+            context: "gridTracks.flags",
+            ..
+        })
+    ));
+
+    // autoRows named track StringId out of range
+    let mut doc = sample_document();
+    doc.tables.grid_tracks[1].auto_rows[0] = TrackNode {
+        kind: 9,
+        name_ids: vec![999],
+        ..TrackNode::simple(9)
+    };
+    assert!(matches!(
+        validate_document(&doc),
+        Err(Ust1Error::InvalidRef {
+            context: "gridTracks.autoRows",
+            ..
+        })
+    ));
+
+    // Payload-derived mask bits must match the table payload in every stream:
+    // an empty gridTracks table with bit5/bit6 set is rejected as
+    // non-canonical (canonical and non-canonical alike).
+    let empty = encode(&Ust1Document::default()).unwrap();
+    let grid_mask_word = dir_base(TableKind::GridTracks.index()) + 2;
+    let bad_nc = mutated_with_checksum(&empty, |b| {
+        set_word(
+            b,
+            grid_mask_word,
+            GRID_CANONICAL_BASE_FIELD_MASK | GRID_EXT_AUTO_COLUMNS,
+        )
+    });
+    assert_eq!(
+        decode(&bad_nc),
+        Err(Ust1Error::NonCanonicalFieldMask {
+            kind: TableKind::GridTracks.as_u32(),
+            lo: GRID_CANONICAL_BASE_FIELD_MASK | GRID_EXT_AUTO_COLUMNS,
+            hi: 0
+        })
+    );
+    let mut canon = empty.clone();
+    set_word(&mut canon, 4, FLAG_CANONICAL_SORTED_ROWS);
+    let bad_canon = mutated_with_checksum(&canon, |b| {
+        set_word(
+            b,
+            grid_mask_word,
+            GRID_CANONICAL_BASE_FIELD_MASK | GRID_EXT_AUTO_ROWS,
+        )
+    });
+    assert_eq!(
+        decode(&bad_canon),
+        Err(Ust1Error::NonCanonicalFieldMask {
+            kind: TableKind::GridTracks.as_u32(),
+            lo: GRID_CANONICAL_BASE_FIELD_MASK | GRID_EXT_AUTO_ROWS,
+            hi: 0
+        })
+    );
+
+    // A canonical gridTracks mask missing base bits is rejected.
+    let mut doc = sample_document();
+    doc.tables.grid_tracks[0].auto_columns.clear();
+    doc.tables.grid_tracks[1].auto_rows.clear();
+    let plain = encode_canonical(&doc).unwrap();
+    let bad_base = mutated_with_checksum(&plain, |b| {
+        set_word(
+            b,
+            grid_mask_word,
+            GRID_CANONICAL_BASE_FIELD_MASK & !GRID_EXT_FLAGS,
+        )
+    });
+    assert!(matches!(
+        decode(&bad_base),
+        Err(Ust1Error::NonCanonicalFieldMask {
+            kind: 7,
+            ..
+        })
+    ));
 }
 
 fn clip_shape_with(field: &str, axis: Axis) -> Ust1Document {

@@ -1,7 +1,7 @@
 //! Deterministic canonicalization: sort/dedup strings and rows, remap all
 //! StringIds and cross-table row references.
 
-use crate::codec::{compare_words_le_bytes, encode_row_words, SideRowRef};
+use crate::codec::{compare_words_le_bytes, encode_row_words, grid_tracks_field_mask, SideRowRef};
 use crate::constants::*;
 use crate::error::Ust1Error;
 use crate::types::*;
@@ -102,11 +102,12 @@ pub fn canonicalize(doc: &Ust1Document) -> Result<Ust1Document, Ust1Error> {
     })?;
     tables.clip_shapes = clip_shapes;
 
+    let grid_mask = grid_tracks_field_mask(&tables.grid_tracks);
     let (grid_tracks, _) = canonicalize_rows(&tables.grid_tracks, |r| {
         encode_row_words(
             TableKind::GridTracks,
             &SideRowRef::GridTracks(r),
-            canonical_field_mask(TableKind::GridTracks),
+            grid_mask,
         )
     })?;
     tables.grid_tracks = grid_tracks;
@@ -267,6 +268,12 @@ fn remap_string_refs(tables: &mut SideTables, map: &[u32]) -> Result<(), Ust1Err
             remap_track_strings(node, map)?;
         }
         for node in &mut row.row_tracks {
+            remap_track_strings(node, map)?;
+        }
+        for node in &mut row.auto_columns {
+            remap_track_strings(node, map)?;
+        }
+        for node in &mut row.auto_rows {
             remap_track_strings(node, map)?;
         }
     }

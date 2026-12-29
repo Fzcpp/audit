@@ -289,6 +289,45 @@ export const CORPUS_CASES = Object.freeze([
     },
   }),
   Object.freeze({
+    id: 'grid-extension-fields',
+    note: 'Non-default grid autoFlow / auto columns / auto rows / placement lines (named + span) emitted into the UST1 gridTracks extension; the ASV2 pin carries the projected base-only gridTracks row.',
+    rules: Object.freeze([
+      Object.freeze({
+        selector: '.grid-ext',
+        declarations: Object.freeze({
+          display: 'grid',
+          'grid-template-columns': '100px 1fr',
+          'grid-template-rows': '50px',
+          'grid-auto-columns': '60px 2fr',
+          'grid-auto-rows': 'minmax(40px, auto)',
+          'grid-auto-flow': 'column dense',
+          'grid-column-start': 'header',
+          'grid-column-end': 'span 2 header',
+          'grid-row-start': '2',
+          'grid-row-end': 'span 3',
+        }),
+      }),
+      Object.freeze({
+        selector: '.grid-ext-rows',
+        declarations: Object.freeze({
+          display: 'grid',
+          'grid-template-columns': '1fr 2fr',
+          'grid-auto-flow': 'row dense',
+          'grid-auto-rows': '40px',
+          'grid-row-start': 'line-a',
+        }),
+      }),
+    ]),
+    expectTables: Object.freeze(['gridTracks']),
+    expectInternerPools: Object.freeze(['gridLineNames']),
+    build() {
+      return corpusDoc([
+        corpusEl('div', { className: 'grid-ext' }),
+        corpusEl('div', { className: 'grid-ext-rows' }),
+      ]);
+    },
+  }),
+  Object.freeze({
     id: 'animations-easing-variants',
     note: 'cubicBezier and steps() easings, reverse/paused animation, multi-property transitions, and an unnamed (none) animation keyframesRef=0.',
     rules: Object.freeze([
@@ -608,6 +647,46 @@ export function serializeUst1Pins(asv2Bytes, stringPools) {
   };
 }
 
+// UST1-only gridTracks extension fields (not part of the ASV2 schema).
+const UST1_GRID_EXT_KEYS = Object.freeze([
+  'autoFlow', 'columnStart', 'columnEnd', 'rowStart', 'rowEnd',
+  'templateAreas', 'area', 'flags', 'autoColumns', 'autoRows',
+]);
+
+/** True when any gridTracks row carries UST1-only extension fields. */
+export function hasUst1GridExtensions(tables) {
+  return tables.gridTracks.some((row) => row !== null && typeof row === 'object'
+    && UST1_GRID_EXT_KEYS.some((key) => Object.prototype.hasOwnProperty.call(row, key)));
+}
+
+/**
+ * ASV2 projection of the resolver side tables: gridTracks rows drop the
+ * UST1-only extension fields so the ASV2 schema validator/encoder keeps
+ * accepting them. Untouched tables are returned as-is.
+ */
+export function asv2TablesOf(tables) {
+  if (!hasUst1GridExtensions(tables)) return tables;
+  return {
+    ...tables,
+    gridTracks: tables.gridTracks.map((row) => {
+      if (row === null || typeof row !== 'object') return row;
+      const out = {};
+      for (const key of Object.keys(row)) {
+        if (!UST1_GRID_EXT_KEYS.includes(key)) out[key] = row[key];
+      }
+      return out;
+    }),
+  };
+}
+
+/** UST1 pins derived from the live resolver tables (extension-aware). */
+export function serializeUst1PinsFromTables(tables, stringPools) {
+  return {
+    nonCanonical: ust1PinOf(asv2ToUst1(tables, { stringPools })),
+    canonical: ust1PinOf(asv2ToUst1(tables, { stringPools, canonical: true })),
+  };
+}
+
 /**
  * Full serialized snapshot of one corpus case: the ASV2 stream plus the
  * style records and interner pools, in the exact JSON shape committed
@@ -617,12 +696,15 @@ export function serializeUst1Pins(asv2Bytes, stringPools) {
  */
 export function serializeCase(corpusCase) {
   const { records, tables } = resolveCorpusCase(corpusCase);
-  const errors = collectSideTablesErrors(tables);
+  const projections = asv2TablesOf(tables);
+  const errors = collectSideTablesErrors(projections);
   if (errors.length > 0) {
     throw new Error(`corpus case ${corpusCase.id}: side tables failed validation: ${errors[0]}`);
   }
-  const asv2 = encodeSideTablesV2(tables);
-  return {
+  const asv2 = encodeSideTablesV2(projections);
+  const stringPools = ust1StringPoolsOf(tables);
+  const extended = hasUst1GridExtensions(tables);
+  const snapshot = {
     id: corpusCase.id,
     note: corpusCase.note,
     viewport: { ...CORPUS_VIEWPORT },
@@ -631,8 +713,12 @@ export function serializeCase(corpusCase) {
     internerPools: internerPoolsOf(tables),
     asv2Base64: bytesToBase64(asv2),
     asv2Bytes: asv2.length,
-    ust1: serializeUst1Pins(asv2, ust1StringPoolsOf(tables)),
+    ust1: extended
+      ? serializeUst1PinsFromTables(tables, stringPools)
+      : serializeUst1Pins(asv2, stringPools),
   };
+  if (extended) snapshot.ust1Extensions = true;
+  return snapshot;
 }
 
 /** Serialized snapshot of the supplementary typed rows (own ASV2 stream). */

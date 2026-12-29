@@ -64,7 +64,12 @@ fn canonical_roundtrip_header_directory_and_all_tables() {
         assert_eq!(entry.kind, *kind);
         assert_eq!(entry.kind.as_u32() as usize, i);
         assert_eq!(entry.table_version, 1);
-        assert_eq!(entry.field_mask_lo, canonical_field_mask(*kind));
+        let expected_mask = if *kind == TableKind::GridTracks {
+            grid_tracks_field_mask(&doc.tables.grid_tracks)
+        } else {
+            canonical_field_mask(*kind)
+        };
+        assert_eq!(entry.field_mask_lo, expected_mask);
         assert_eq!(entry.field_mask_hi, 0);
         assert_eq!(entry.row_count as usize, doc.tables.row_count(*kind));
         assert!(entry.row_count > 0);
@@ -293,6 +298,10 @@ fn grid_tracks_extended_fields_and_font_chain_survive_decode() {
         grid.grid_flags,
         GRID_FLAG_EXPLICIT | GRID_FLAG_TEMPLATE_AREAS_PRESENT
     );
+    assert_eq!(grid.auto_columns.len(), 1);
+    assert_eq!(grid.auto_columns[0].kind, 2);
+    assert_eq!(grid.auto_columns[0].value, 60.0);
+    assert!(grid.auto_rows.is_empty());
 
     let grid_both = decoded
         .tables
@@ -321,6 +330,9 @@ fn grid_tracks_extended_fields_and_font_chain_survive_decode() {
         }
     );
     assert_eq!(grid_both.grid_flags, GRID_FLAG_EXPLICIT);
+    assert!(grid_both.auto_columns.is_empty());
+    assert_eq!(grid_both.auto_rows.len(), 1);
+    assert_eq!(grid_both.auto_rows[0].kind, 1);
 
     let tx = decoded
         .tables
@@ -368,6 +380,111 @@ fn grid_tracks_extended_fields_and_font_chain_survive_decode() {
             px_term: 1.25,
         }
     );
+}
+
+#[test]
+fn grid_auto_tracks_derive_mask_bits_and_keep_base_mask_without_payload() {
+    let make = |auto_columns: Vec<TrackNode>, auto_rows: Vec<TrackNode>| {
+        let explicit = if auto_columns.is_empty() && auto_rows.is_empty() {
+            0
+        } else {
+            GRID_FLAG_EXPLICIT
+        };
+        Ust1Document {
+            style_count: 0,
+            strings: Vec::new(),
+            tables: SideTables {
+                grid_tracks: vec![GridTracksRow {
+                    axis: 1,
+                    tracks: vec![TrackNode::simple(1)],
+                    grid_flags: explicit,
+                    auto_columns,
+                    auto_rows,
+                    ..GridTracksRow::default()
+                }],
+                ..SideTables::default()
+            },
+        }
+    };
+    // No auto payload: mask stays the pre-extension canonical 0x1f.
+    let plain = make(Vec::new(), Vec::new());
+    assert_eq!(grid_tracks_field_mask(&plain.tables.grid_tracks), 0x1f);
+    let plain_bytes = encode(&plain).unwrap();
+    assert_eq!(get_word(&plain_bytes, dir_base(TableKind::GridTracks.index()) + 2), 0x1f);
+
+    // Each payload bit is set iff the table holds a non-empty list.
+    let cols = make(vec![TrackNode::simple(1)], Vec::new());
+    assert_eq!(
+        grid_tracks_field_mask(&cols.tables.grid_tracks),
+        0x1f | GRID_EXT_AUTO_COLUMNS
+    );
+    let rows = make(Vec::new(), vec![TrackNode::simple(1), TrackNode::simple(1)]);
+    assert_eq!(
+        grid_tracks_field_mask(&rows.tables.grid_tracks),
+        0x1f | GRID_EXT_AUTO_ROWS
+    );
+    let both = make(vec![TrackNode::simple(1)], vec![TrackNode::simple(1)]);
+    assert_eq!(
+        grid_tracks_field_mask(&both.tables.grid_tracks),
+        GRID_KNOWN_FIELD_MASK
+    );
+
+    for doc in [plain, cols, rows, both] {
+        assert!(validate_document(&doc).is_ok());
+        let bytes = encode(&doc).unwrap();
+        let mask = grid_tracks_field_mask(&doc.tables.grid_tracks);
+        assert_eq!(
+            get_word(&bytes, dir_base(TableKind::GridTracks.index()) + 2),
+            mask
+        );
+        let decoded = decode(&bytes).unwrap();
+        assert_eq!(decoded, doc);
+        assert_eq!(encode(&decoded).unwrap(), bytes, "non-canonical fixed point");
+        let canon = encode_canonical(&doc).unwrap();
+        assert_eq!(decode(&canon).unwrap(), canonicalize(&doc).unwrap());
+        assert_eq!(
+            get_word(&canon, dir_base(TableKind::GridTracks.index()) + 2),
+            mask
+        );
+    }
+}
+
+#[test]
+fn grid_auto_tracks_absent_and_empty_lists_roundtrip() {
+    // A row with an empty auto list encodes no list words and decodes back to
+    // an empty list; a table with a non-empty auto list marks the bit for all
+    // rows and the empty row round-trips as a zero-count list.
+    let doc = Ust1Document {
+        style_count: 0,
+        strings: Vec::new(),
+        tables: SideTables {
+            grid_tracks: vec![
+                GridTracksRow {
+                    axis: 1,
+                    tracks: vec![TrackNode::simple(1)],
+                    auto_columns: vec![TrackNode::simple(1)],
+                    grid_flags: GRID_FLAG_EXPLICIT,
+                    ..GridTracksRow::default()
+                },
+                GridTracksRow {
+                    axis: 2,
+                    tracks: vec![TrackNode::simple(1)],
+                    auto_columns: Vec::new(),
+                    auto_rows: Vec::new(),
+                    ..GridTracksRow::default()
+                },
+            ],
+            ..SideTables::default()
+        },
+    };
+    let bytes = encode(&doc).unwrap();
+    let mask = grid_tracks_field_mask(&doc.tables.grid_tracks);
+    assert_eq!(mask, 0x1f | GRID_EXT_AUTO_COLUMNS);
+    assert_eq!(decode(&bytes).unwrap(), doc);
+    assert_eq!(encode(&decode(&bytes).unwrap()).unwrap(), bytes);
+    let canon = encode_canonical(&doc).unwrap();
+    let decoded_canon = decode(&canon).unwrap();
+    assert_eq!(decoded_canon, canonicalize(&doc).unwrap());
 }
 
 #[test]

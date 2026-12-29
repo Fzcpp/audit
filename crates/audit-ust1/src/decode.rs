@@ -8,7 +8,7 @@ use crate::codec::{
     compare_words_le_bytes, decode_animations_row, decode_background_layers_row,
     decode_clip_shapes_row, decode_filter_row, decode_gradients_row, decode_grid_tracks_row,
     decode_images_row, decode_shadows_row, decode_table_styles_row, decode_text_extras_row,
-    decode_transforms_row, encode_row_words, visit_kind_rows, WordReader,
+    decode_transforms_row, encode_row_words, grid_tracks_field_mask, visit_kind_rows, WordReader,
 };
 use crate::constants::*;
 use crate::error::Ust1Error;
@@ -155,7 +155,12 @@ pub fn decode_with_header(bytes: &[u8]) -> Result<DecodedUst1, Ust1Error> {
                 hi: field_mask_hi,
             });
         }
-        if canonical && (field_mask_lo != canonical_field_mask(kind) || field_mask_hi != 0) {
+        let canonical_mask_ok = if kind == TableKind::GridTracks {
+            field_mask_lo & GRID_CANONICAL_BASE_FIELD_MASK == GRID_CANONICAL_BASE_FIELD_MASK
+        } else {
+            field_mask_lo == canonical_field_mask(kind)
+        };
+        if canonical && (!canonical_mask_ok || field_mask_hi != 0) {
             return Err(Ust1Error::NonCanonicalFieldMask {
                 kind: kind_raw,
                 lo: field_mask_lo,
@@ -254,6 +259,15 @@ pub fn decode_with_header(bytes: &[u8]) -> Result<DecodedUst1, Ust1Error> {
                     tables
                         .grid_tracks
                         .push(decode_grid_tracks_row(&mut reader, entry.field_mask_lo)?);
+                }
+                let derived =
+                    grid_tracks_field_mask(&tables.grid_tracks) & GRID_PAYLOAD_FIELD_MASK;
+                if entry.field_mask_lo & GRID_PAYLOAD_FIELD_MASK != derived {
+                    return Err(Ust1Error::NonCanonicalFieldMask {
+                        kind: entry.kind.as_u32(),
+                        lo: entry.field_mask_lo,
+                        hi: entry.field_mask_hi,
+                    });
                 }
             }
             TableKind::Animations => {
