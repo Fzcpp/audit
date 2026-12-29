@@ -490,11 +490,42 @@ export function createLayoutEngine(options = {}) {
   const V2_WORDS = 128;
   const V2_REF_FIRST = 108;
   const V2_REF_COUNT = SIDE_TABLE_KIND.length;
+  // Schema rev 1 acceptance mirrors rust-layout readV2Words exactly
+  // (M112/M136 grammar): word 0 rev 0 requires words 120..127 zero; rev 1
+  // requires words 126..127 zero, displayOverride <= 21, textOverflow <= 2,
+  // verticalAlign unit <= 6 with a zero value word at unit 0 and a finite
+  // f32 value otherwise, and transformPctFlags within mask 0xf. fontChainId
+  // (word 124) is an unbounded u32 here. Any other rev is invalid.
+  const V2_F32_SCRATCH = new Float32Array(1);
+  const V2_U32_SCRATCH = new Uint32Array(V2_F32_SCRATCH.buffer);
+  function v2SchemaAcceptable(w) {
+    const rev = w[0] >>> 0;
+    if (rev === 0) {
+      for (let i = 120; i < 128; i++) if ((w[i] >>> 0) !== 0) return false;
+      return true;
+    }
+    if (rev !== 1) return false;
+    if ((w[126] >>> 0) !== 0 || (w[127] >>> 0) !== 0) return false;
+    if ((w[120] >>> 0) > 21) return false;
+    if ((w[121] >>> 0) > 2) return false;
+    const vaUnit = w[122] >>> 0;
+    if (vaUnit > 6) return false;
+    const vaBits = w[123] >>> 0;
+    if (vaUnit === 0) {
+      if (vaBits !== 0) return false;
+    } else {
+      V2_U32_SCRATCH[0] = vaBits;
+      if (!Number.isFinite(V2_F32_SCRATCH[0])) return false;
+    }
+    if (((w[125] >>> 0) & ~0xf) !== 0) return false;
+    return true;
+  }
   function fillV2Words(out, offset, record) {
     // Mirrors rust-layout readV2Words acceptance: Uint32Array / {u32} /
-    // ArrayBuffer / other integer views with word0 === 0 and reserved
-    // words 120..127 === 0. Returns false (zero-filled) otherwise so a
-    // v2-only mutation that flips validity still misses the cache.
+    // ArrayBuffer / other integer views passing the rev 0 / rev 1 schema
+    // grammar above. Returns false (zero-filled with 0xffffffff cells)
+    // otherwise so a v2-only mutation that flips validity still misses
+    // the cache.
     for (let i = 0; i < V2_WORDS; i++) out[offset + i] = 0xffffffff;
     if (!record || typeof record !== 'object') return false;
     try {
@@ -505,8 +536,7 @@ export function createLayoutEngine(options = {}) {
       else if (ArrayBuffer.isView(record) && record.byteLength >= V2_WORDS * 4 && !(record instanceof Float32Array)) {
         w = new Uint32Array(record.buffer, record.byteOffset, V2_WORDS);
       }
-      if (!w || w.length < V2_WORDS || (w[0] >>> 0) !== 0) return false;
-      for (let i = 120; i < 128; i++) if ((w[i] >>> 0) !== 0) return false;
+      if (!w || w.length < V2_WORDS || !v2SchemaAcceptable(w)) return false;
       for (let i = 0; i < V2_WORDS; i++) out[offset + i] = w[i] >>> 0;
       return true;
     } catch (_e) { return false; }
@@ -519,8 +549,9 @@ export function createLayoutEngine(options = {}) {
   function v2RecordFor(node, getter, v1WordsRow, v1Ok, v1Record) {
     // Mirror rust-layout resolveStyleFor precedence exactly:
     // 1) the v1-channel record itself wins when it carries >=128 valid
-    //    v2 words (readV2Words acceptance: word0 === 0, words 120..127
-    //    === 0) — hooked/stamped v2 are never consulted in that case;
+    //    v2 words (readV2Words acceptance: rev 0 with words 120..127 zero,
+    //    or a strictly valid rev 1 record) — hooked/stamped v2 are never
+    //    consulted in that case;
     // 2) else hooked v2 wins; 3) else stamped v2 wins only when the
     //    stamped source (node.styleRecord) is absent/equal to the hooked
     //    v1 record or its v1 words equal the v1 record's; 4) else the
