@@ -49,7 +49,11 @@ export function mixRgba(a, b, t, out4, premul = false) {
   const aA = a[3];
   const bA = b[3];
   const outA = aA + (bA - aA) * t;
-  if (premul) {
+  // Interior opaque fast path (premul with both alpha === 1 === outA): the
+  // premultiplied detour divides by exactly 1 and multiplies by exactly 1,
+  // so straight mixing is bit-identical (a*1 + (b*1 - a*1) * t === a + (b - a) * t
+  // for finite a, b).
+  if (premul && !(aA === 1 && bA === 1)) {
     const pR = a[0] * aA + (b[0] * bA - a[0] * aA) * t;
     const pG = a[1] * aA + (b[1] * bA - a[1] * aA) * t;
     const pB = a[2] * aA + (b[2] * bA - a[2] * aA) * t;
@@ -163,6 +167,12 @@ export const NAMED_COLORS = Object.freeze({
 });
 
 const CSS_CURRENT_COLOR_MAX_DEPTH = 16;
+
+// Shared empty "currentColor seen" marker set. parseCssColorInternal adds
+// entries only inside resolveCurrentColor while resolving currentColor
+// chains and deletes string keys afterwards; a successful parse leaves the
+// set empty again. Cyclic/deep chains throw before the next call reuses it.
+const EMPTY_SEEN = new Set();
 
 function clamp01(n) {
   if (!(n > 0)) return 0;
@@ -419,19 +429,25 @@ const _HSL_SCRATCH = [0, 0, 0];
 const _HSL_A = [0, 0, 0];
 const _HSL_B = [0, 0, 0];
 const _HUE_FIXED = [0, 0];
+const _HUE_PAIR_SCRATCH = [0, 0];
 // Out-param variants: the interpolation hot path fills a caller scratch triple
 // instead of allocating two [h,s,l] arrays plus the [r,g,b] result per call.
 // Arithmetic is identical to the allocating helpers they replace.
 function hslToSrgbUnitInto(hDeg, s, l, out) {
   const hue = normalizeHueDeg(hDeg);
   const a = s * Math.min(l, 1 - l);
-  const f = (n) => {
-    const k = (n + hue / 30) % 12;
-    return l - a * Math.max(-1, Math.min(k - 3, 9 - k, 1));
-  };
-  out[0] = clamp01(f(0));
-  out[1] = clamp01(f(8));
-  out[2] = clamp01(f(4));
+  const h30 = hue / 30;
+  // Inlined f(0/8/4): k = (n + h30) % 12 with n = 0/8/4; arithmetic identical
+  // to the closure form for every finite hDeg (normalizeHueDeg keeps hue in
+  // [0, 360), so h30 in [0, 12) and n + h30 in [0, 16) — the % 12 wraps once).
+  let k = h30;
+  out[0] = clamp01(l - a * Math.max(-1, Math.min(k - 3, 9 - k, 1)));
+  k = 8 + h30;
+  if (k >= 12) k -= 12;
+  out[1] = clamp01(l - a * Math.max(-1, Math.min(k - 3, 9 - k, 1)));
+  k = 4 + h30;
+  if (k >= 12) k -= 12;
+  out[2] = clamp01(l - a * Math.max(-1, Math.min(k - 3, 9 - k, 1)));
   return out;
 }
 
@@ -473,7 +489,9 @@ function fixupHueAnglesInto(theta1, theta2, method, out) {
   }
   let t1 = normalizeHueDeg(theta1);
   let t2 = normalizeHueDeg(theta2);
-  const m = normalizeHueMethod(method);
+  const m = typeof method === 'string' && (method === 'shorter' || method === 'longer' || method === 'increasing' || method === 'decreasing')
+    ? method
+    : normalizeHueMethod(method);
   const d = t2 - t1;
   if (m === 'shorter') {
     if (d > 180) t1 += 360;
@@ -574,7 +592,7 @@ export function interpolateHue(h1, h2, t, method = 'shorter') {
   if (typeof t !== 'number' || Number.isNaN(t)) {
     throw new TypeError(`hue progress must be a non-NaN number (got ${String(t)})`);
   }
-  const pair = fixupHueAngles(h1, h2, method);
+  const pair = fixupHueAnglesInto(h1, h2, method, _HUE_PAIR_SCRATCH);
   return normalizeHueDeg(pair[0] + (pair[1] - pair[0]) * t);
 }
 
@@ -643,8 +661,14 @@ export function interpolateCssColor(from, to, t, options = undefined) {
   }
 
   const curCtx = opts.currentColor;
-  const a = parseCssColorInternal(from, opts.fromCurrentColor !== undefined ? opts.fromCurrentColor : curCtx, new Set(), 'interpolateCssColor(from)');
-  const b = parseCssColorInternal(to, opts.toCurrentColor !== undefined ? opts.toCurrentColor : curCtx, new Set(), 'interpolateCssColor(to)');
+  // Shared EMPTY_SEEN: parseCssColorInternal only mutates `seen` transiently
+  // inside resolveCurrentColor (add, then delete for strings; object-form
+  // wrappers may leave entries, but ONLY for cyclic currentColor chains,
+  // which throw anyway). A non-cyclic parse always drains back to empty,
+  // so reusing the frozen empty set is observationally identical and saves
+  // two Set allocations per call on this hot path.
+  const a = parseCssColorInternal(from, opts.fromCurrentColor !== undefined ? opts.fromCurrentColor : curCtx, EMPTY_SEEN, 'interpolateCssColor(from)');
+  const b = parseCssColorInternal(to, opts.toCurrentColor !== undefined ? opts.toCurrentColor : curCtx, EMPTY_SEEN, 'interpolateCssColor(to)');
 
   if (tc === 0) {
     target[0] = a[0]; target[1] = a[1]; target[2] = a[2]; target[3] = a[3];
@@ -1031,7 +1055,7 @@ function linearIdentity(t) {
   return t;
 }
 
-function computeLinearOrDiscrete(track, p, localMs) {
+function computeLinearOrDiscrete(track, p, _localMs) {
   switch (track.kind) {
     case INTERP_LINEAR:
     case 'number':
@@ -1104,11 +1128,27 @@ export class TransitionTrack {
    * `configure` / interruption never mask a dirty report on the next `step`/`tick`.
    */
   advance(nowMs) {
-    const value = this.valueAt(nowMs);
+    // Single-local fast path: compute `local` once, use eager endpoints
+    // outside the active window, and the inlined linear evaluator inside.
+    const local = nowMs - (this.startTime + this.delay);
+    let value;
+    if (this.duration <= 0) {
+      value = local < 0 ? this.fromVal : this.toVal;
+    } else if (local < 0) {
+      value = this.fromVal;
+    } else if (local >= this.duration) {
+      value = this.toVal;
+    } else if (this.kind === INTERP_LINEAR) {
+      const p = this.easingFn(local / this.duration);
+      if (Number.isNaN(p)) throw new TypeError(`linear progress must not be NaN (got ${String(p)})`);
+      value = this.fromVal + (this.toVal - this.fromVal) * p;
+    } else {
+      value = this.valueAt(nowMs);
+    }
     this.currentVal = value;
-    this.finished = nowMs - (this.startTime + this.delay) >= this.duration;
+    this.finished = local >= this.duration;
     this.view[this.floatIndex] = value;
-    const changed = !sameFloat(this.reportedValue, value);
+    const changed = !(this.reportedValue === value || (this.reportedValue === 0 && value === 0));
     this.reportedValue = value;
     this.dirtyRange[0] = this.byteOffset;
     this.dirtyRange[1] = this.byteOffset + 4;
@@ -1382,17 +1422,31 @@ export class DirtySpanCollector {
       return 0;
     }
     // Compact view-group rank assignment (ranks travel with spans during insertion sort).
+    // Hash-join: first-seen order is preserved (groupCount increments in scan
+    // order), so ranks — and therefore the merged order — match the former
+    // O(n^2) nested-scan exactly. Single-view fast path skips the Map entirely.
     const views = this._views;
     const ranks = this._ranks;
-    let groupCount = 0;
-    for (let i = 0; i < n; i += 1) {
-      const v = views[i];
-      let found = -1;
-      for (let g = 0; g < i; g += 1) {
-        if (views[g] === v) { found = ranks[g]; break; }
+    let singleView = true;
+    const firstView = views[0];
+    for (let i = 1; i < n; i += 1) {
+      if (views[i] !== firstView) { singleView = false; break; }
+    }
+    if (singleView) {
+      ranks.fill(0);
+    } else {
+      const rankOfView = this._viewRankMap || (this._viewRankMap = new Map());
+      rankOfView.clear();
+      let groupCount = 0;
+      for (let i = 0; i < n; i += 1) {
+        const v = views[i];
+        let found = rankOfView.get(v);
+        if (found === undefined) {
+          found = groupCount++;
+          rankOfView.set(v, found);
+        }
+        ranks[i] = found;
       }
-      if (found < 0) found = groupCount++;
-      ranks[i] = found;
     }
     // Insertion sort indices by (rank, start, end) — stable, zero allocation.
     const order = this._order;
@@ -1981,7 +2035,7 @@ export class TransitionManager {
     }
     pending.reset();
 
-    // 2. Advance active tracks (O(1) removal via _activeSlot).
+    // 2. Advance active tracks (O(1) removal via _activeSlot, swap-remove).
     let i = 0;
     while (i < this._activeCount) {
       const track = this._active[i];
