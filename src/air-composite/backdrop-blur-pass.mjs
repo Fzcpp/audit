@@ -1615,15 +1615,24 @@ function computeRegionFromItem(item, context) {
     ? item.radius
     : (item.backdrop && item.backdrop.radius !== undefined ? item.backdrop.radius : 0);
   // M1492: render-plan elliptical pair: item.radius carries the horizontal rx
-  // quad and item.radiusY the vertical ry quad (fallback item.backdrop.radiusY).
-  // Pairing them through parseRadii's { radii, verticalRadii } form normalizes
-  // rx against width and ry against height (M1489 ellipse rules); absent or
-  // uniform vertical radii keep the legacy circular behavior byte-identical.
-  const rawRadiusY = item.radiusY !== undefined && item.radiusY !== null
-    ? item.radiusY
-    : (item.backdrop && item.backdrop.radiusY !== undefined && item.backdrop.radiusY !== null
-      ? item.backdrop.radiusY
-      : null);
+  // quad and item.radiusY the vertical ry quad. Pairing them through
+  // parseRadii's { radii, verticalRadii } form normalizes rx against width
+  // and ry against height (M1489 ellipse rules); absent or uniform vertical
+  // radii keep the circular behavior byte-identical. Vertical radii nested
+  // only under item.backdrop.radiusY (no top-level item.radiusY) are
+  // rejected fail-closed: buildRenderPlan always stamps the top-level pair,
+  // so a backdrop-only radiusY is a legacy/foreign shape.
+  if ((item.radiusY === undefined || item.radiusY === null)
+    && item.backdrop && item.backdrop.radiusY !== undefined && item.backdrop.radiusY !== null) {
+    throw createBackdropBlurPassError(
+      BACKDROP_BLUR_ERROR_CODES.INVALID_ITEM,
+      `${label}: backdrop.radiusY without top-level item.radiusY is not accepted; use the render-plan elliptical pair (item.radius + item.radiusY)`,
+      { item },
+      undefined,
+      TypeError,
+    );
+  }
+  const rawRadiusY = item.radiusY !== undefined && item.radiusY !== null ? item.radiusY : null;
   const parsedRadii = rawRadiusY !== null && rawRadiusY !== undefined
     ? parseRadii({ radii: rawRadius, verticalRadii: rawRadiusY }, radiiRefW, radiiRefH, scale)
     : parseRadii(rawRadius, radiiRefW, radiiRefH, scale);

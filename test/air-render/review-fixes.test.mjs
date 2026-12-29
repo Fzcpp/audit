@@ -395,31 +395,27 @@ test('P1-2 new M520 drawInput shape (instances/count/textures/gradTable + canoni
   assert.ok(gl.callsOf('bindTexture').some(([, tex]) => tex === tex2), 'texture resolved through Map value wrapper handle');
 });
 
-test('P1-2 legacy M520 shadow + gradient items are canonicalized before draw', () => {
-  const { plan, packed, baseRect } = oldShadowGradientPlan();
+test('P1-2 legacy M520 shadow + gradient items fail closed before draw (M153)', () => {
+  // No producer emits the legacy M520 layouts any more (buildRenderPlan
+  // stamps canonical slots); the renderer must reject them with a typed
+  // error instead of silently reinterpret-ing pre-expanded rects / aux
+  // slots. Both direct field construction and the drawPlan repack path
+  // surface the same TypeError.
+  const { plan, packed } = oldShadowGradientPlan();
+  assert.throws(
+    () => createInstanceFields(plan.items[0]),
+    /legacy M520 shadow plan item rejected/,
+  );
+  assert.throws(
+    () => createInstanceFields(plan.items[1], new GradientTableBuilder({ initialTexels: 16 })),
+    /legacy M520 gradient plan item rejected/,
+  );
   const gl = createMockGL2();
   const r = createWebGL2Renderer({ gl, width: 800, height: 600 });
-  const before = gl.state.draws.length;
-  r.beginFrame({ plan, packed, viewport: plan.viewport });
-  const stats = r.drawPlan(plan, packed, { viewport: plan.viewport });
-  assert.equal(gl.state.textureUnits.get(gl.TEXTURE1)[gl.TEXTURE_2D] !== r._defaultGradTexture, true);
-  r.endFrame();
-  assert.equal(stats.drawCalls, 1);
-  assert.equal(stats.instanceCount, 3);
-  assert.equal(stats.textureUploads, 1);
-  const draws = instancedDrawsSince(gl, before);
-  assert.equal(draws.length, 1);
-  const shadow = fetchInstance(gl, draws[0], 0);
-  assert.deepEqual(shadow.aPosSize, baseRect, 'legacy pre-expanded shadow rect restored to element rect');
-  assert.deepEqual(shadow.aExtra, [4, 2, 5, 10]);
-  assert.equal(shadow.aParams[3], INSTANCE_FLAGS.OUTER_SHADOW);
-  const grad = fetchInstance(gl, draws[0], 1);
-  assert.equal(grad.aParams[0], RENDER_KIND.LINEAR_GRAD);
-  assert.deepEqual(grad.aExtra, [90, 0, 2, 0]);
-  const box = fetchInstance(gl, draws[0], 2);
-  assert.equal(box.aParams[0], RENDER_KIND.BOX);
-  assert.equal(box.aParams[3], 0);
-  assert.deepEqual(box.aExtra, [0, 0, 0, 0]);
+  assert.throws(
+    () => r.drawPlan(plan, packed, { viewport: plan.viewport }),
+    /legacy M520 (shadow|gradient) plan item rejected/,
+  );
 });
 
 // ---------------------------------------------------------------------------
@@ -503,7 +499,7 @@ test('P1-3 M113 parseGradient-shaped stops produce correct gradient slots and gr
   ]);
 });
 
-test('P1-3 M520 legacy and canonical plan items map extra/gradient/stops into canonical slots', () => {
+test('P1-3 legacy M520 gradient plan items fail closed; canonical plan items map into canonical slots', () => {
   const legacyLinear = makeOldPlanItem({
     kind: RENDER_KIND.LINEAR_GRAD,
     role: 'gradient',
@@ -518,16 +514,30 @@ test('P1-3 M520 legacy and canonical plan items map extra/gradient/stops into ca
       radius: 0,
     },
   });
-  const builder = new GradientTableBuilder({ initialTexels: 16 });
-  const fields = createInstanceFields(legacyLinear, builder);
-  assert.deepEqual(fields.aExtra, [90, 0, 2, 0]);
-  assert.equal(fields.aParams[0], RENDER_KIND.LINEAR_GRAD);
-  assert.equal(builder.stopCount, 2);
+  assert.throws(
+    () => createInstanceFields(legacyLinear, new GradientTableBuilder({ initialTexels: 16 })),
+    /legacy M520 gradient plan item rejected/,
+  );
+  assert.throws(() => new RenderBatcher().batch([legacyLinear]), /legacy M520 gradient plan item rejected/);
 
-  const b = new RenderBatcher();
-  const res = b.batch([legacyLinear]);
-  assert.deepEqual(Array.from(res.instances.slice(ATTRIB_OFFSET.aExtra, ATTRIB_OFFSET.aExtra + 4)), [90, 0, 2, 0]);
-  assert.equal(res.gradTable.stopCount, 2);
+  // Canonical counterpart (interned stopBase/stopCount on the gradient,
+  // canonical extra slots) still maps normally — the rejection above is
+  // scoped to the legacy layout, not to gradient plan items in general.
+  const builder = new GradientTableBuilder({ initialTexels: 16 });
+  const stops = [{ offset: 0, color: [1, 0, 0, 1] }, { offset: 1, color: [0, 0, 1, 1] }];
+  const stopBase = builder.addStops(stops);
+  const canonicalLinear = makeOldPlanItem({
+    kind: RENDER_KIND.LINEAR_GRAD,
+    role: 'gradient',
+    rect: [0, 0, 100, 20],
+    color: [1, 0, 0, 1],
+    opacity: 1,
+    extra: [90, stopBase, stops.length, 0],
+    gradient: { kind: 'linear', stops, angle: 90, stopBase, stopCount: stops.length },
+  });
+  const fields = createInstanceFields(canonicalLinear, builder);
+  assert.deepEqual(fields.aExtra, [90, stopBase, stops.length, 0]);
+  assert.equal(fields.aParams[0], RENDER_KIND.LINEAR_GRAD);
 
   // Generic positional extra follows the canonical LINEAR slot layout [angle, stopBase, stopCount, borderWidth].
   const generic = createInstanceFields({ kind: RENDER_KIND.LINEAR_GRAD, extra: [45, 5, 2, 3] });
@@ -548,7 +558,7 @@ test('P1-3 groupInstances interns stops into a gradient table and returns gradTa
   assert.equal(g.instances[ATTRIB_OFFSET.aExtra + 2], 2, 'stopCount 2');
 });
 
-test('P1-3 shadow specs map to INSTANCE_FLAGS + aExtra on unexpanded box rect; legacy and canonical items agree', () => {
+test('P1-3 shadow specs map to INSTANCE_FLAGS + aExtra on unexpanded box rect; legacy shadow items fail closed, canonical items agree', () => {
   const enc = resolveShadowEncoding({ blur: 8, spread: 2, offsetX: 3, offsetY: 4 });
   assert.equal(enc.flags, INSTANCE_FLAGS.OUTER_SHADOW);
   assert.deepEqual(enc.aExtra, [8, 2, 3, 4]);
@@ -574,10 +584,11 @@ test('P1-3 shadow specs map to INSTANCE_FLAGS + aExtra on unexpanded box rect; l
     extra: [0, 1, 4, 2],
     shadow,
   });
-  const legacyFields = createInstanceFields(legacyItem);
-  assert.deepEqual(legacyFields.aPosSize, [10, 20, 100, 50], 'legacy pre-expanded rect unexpanded');
-  assert.deepEqual(legacyFields.aExtra, [4, 2, 5, 10]);
-  assert.equal(legacyFields.aParams[3], INSTANCE_FLAGS.OUTER_SHADOW);
+  assert.throws(
+    () => createInstanceFields(legacyItem),
+    /legacy M520 shadow plan item rejected/,
+    'legacy [0, opacity, blur, spread] shadow extra without shadow flags fails closed',
+  );
 
   const canonicalItem = makeOldPlanItem({
     kind: RENDER_KIND.BOX,
@@ -628,7 +639,23 @@ test('P1-3 opacity is not double-applied on M520 plan items; flags are sanitized
     extra: [0, 0.5, 4, 2],
     shadow: { x: 5, y: 10, blur: 4, spread: 2, color: [0, 0, 0, 0.5] },
   });
-  assert.equal(createInstanceFields(oldShadow).aColor[3], 0.25);
+  assert.throws(
+    () => createInstanceFields(oldShadow),
+    /legacy M520 shadow plan item rejected/,
+    'legacy shadow item is rejected before any opacity handling',
+  );
+  // Canonical shadow item: color already carries opacity, never doubled.
+  const canonicalShadow = makeOldPlanItem({
+    kind: RENDER_KIND.BOX,
+    role: 'shadow',
+    rect: [10, 20, 100, 50],
+    color: [0, 0, 0, 0.25],
+    flags: INSTANCE_FLAGS.OUTER_SHADOW,
+    opacity: 0.5,
+    extra: [4, 2, 5, 10],
+    shadow: { x: 5, y: 10, blur: 4, spread: 2, color: [0, 0, 0, 0.5] },
+  });
+  assert.equal(createInstanceFields(canonicalShadow).aColor[3], 0.25);
 
   assert.equal(sanitizeInstanceFlags(INSTANCE_FLAGS.UV_FLIP_Y | 0x800 | 0x1000), INSTANCE_FLAGS.UV_FLIP_Y); // M873: bit10 0x400 now known; unknown bits stay >=2048
   assert.equal(sanitizeInstanceFlags(null), 0);

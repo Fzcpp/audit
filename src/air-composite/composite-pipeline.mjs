@@ -120,7 +120,6 @@ import {
   classifyLayerBlendMode,
   normalizeGroupOpacity,
 } from './group-layer.mjs';
-import { createFboPool } from './fbo-pool.mjs';
 import { snapshotPipelineGLState as snapshotGLState } from './gl-state-tracker.mjs';
 
 const GL_FALLBACK = Object.freeze({
@@ -644,11 +643,11 @@ export function createCompositePipeline(options = {}) {
 
   let handle = null;
   // M1474 group-FBO executor state: one layer compositor (group-layer
-  // beginGroup/endGroup over the shared FBO pool) and an owned fallback pool
-  // when neither options.fboPool nor the backdrop pass pool exists yet.
+  // beginGroup/endGroup over the shared FBO pool). Group execution requires
+  // an explicit caller pool or the backdrop pass pool; no pipeline-owned
+  // fallback pool is allocated.
   let groupCompositor = null;
   let groupCompositorPool = null;
-  let groupOwnedPool = null;
 
   function wrapCollectError(err) {
     const backdropCode = err && typeof err === 'object' && typeof err.code === 'string' ? err.code : undefined;
@@ -1928,10 +1927,14 @@ export function createCompositePipeline(options = {}) {
     if (options.fboPool !== undefined && options.fboPool !== null) return options.fboPool;
     const backdropPool = backdropPass ? backdropPass.fboPool : null;
     if (isValidFboPool(backdropPool)) return backdropPool;
-    if (!groupOwnedPool || groupOwnedPool.disposed === true) {
-      groupOwnedPool = createFboPool({ gl });
-    }
-    return groupOwnedPool;
+    // No caller/backdrop pool available: fail closed instead of silently
+    // allocating a pipeline-owned fallback pool. Group execution requires
+    // an explicit fboPool (or a backdrop pass that already owns one).
+    throw new RenderContractError([{
+      index: null, nodeId: null, field: 'fboPool',
+      reason: 'applyGroups: an fboPool is required (pass options.fboPool or a backdrop pass with an owned pool); pipeline-owned fallback pools are not created',
+      valueSummary: null,
+    }], 1);
   }
 
   function ensureGroupCompositor(viewport) {
@@ -2261,16 +2264,6 @@ export function createCompositePipeline(options = {}) {
         if (firstError === null) firstError = err;
       }
       groupCompositor = null;
-    }
-    if (groupOwnedPool) {
-      try {
-        if (typeof groupOwnedPool.dispose === 'function' && groupOwnedPool.disposed !== true) {
-          groupOwnedPool.dispose();
-        }
-      } catch (err) {
-        if (firstError === null) firstError = err;
-      }
-      groupOwnedPool = null;
     }
     if (firstError !== null) {
       const error = new RenderContractError([{ index: null, nodeId: null, field: 'dispose', reason: `composite pipeline dispose failed: ${firstError && firstError.message ? firstError.message : String(firstError)}`, valueSummary: null }], 1);

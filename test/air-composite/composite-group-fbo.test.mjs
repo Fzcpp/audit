@@ -468,6 +468,37 @@ test('group-fbo: drawGroupContent hook replaces renderer.drawPlan and still comp
   assert.equal(pool2.getStats().inUse, 0);
 });
 
+test('group-fbo: without an explicit/backdrop FBO pool, applyGroups fails closed instead of allocating an owned fallback pool (M153)', () => {
+  // A pipeline built with no fboPool: the internal backdrop pass owns a
+  // lazy pool only after its first resolvePoolForCall. To exercise the
+  // no-pool path deterministically, build the pipeline against a GL that
+  // cannot create pool FBOs yet (createFboPool would fail), so the backdrop
+  // pass exposes no valid pool and applyGroups must fail closed with the
+  // fboPool contract error rather than silently allocating groupOwnedPool.
+  const env = createMockGL({ defaultViewportWidth: VIEWPORT.width, defaultViewportHeight: VIEWPORT.height });
+  const host = makeTarget(env, VIEWPORT.width, VIEWPORT.height);
+  env.gl.bindFramebuffer(env.gl.DRAW_FRAMEBUFFER, host.fb);
+  env.gl.viewport(0, 0, VIEWPORT.width, VIEWPORT.height);
+  // Block pool creation: the backdrop pass canCreatePoolFor gate requires
+  // createTexture/createFramebuffer; removing them makes fboPool null.
+  const realCreateTexture = env.gl.createTexture;
+  const realCreateFramebuffer = env.gl.createFramebuffer;
+  delete env.gl.createTexture;
+  delete env.gl.createFramebuffer;
+  let pipeline;
+  try {
+    pipeline = createCompositePipeline({ gl: env.gl, viewport: { ...VIEWPORT } });
+  } finally {
+    env.gl.createTexture = realCreateTexture;
+    env.gl.createFramebuffer = realCreateFramebuffer;
+  }
+  assert.equal(pipeline.fboPool, null, 'no explicit/backdrop-owned pool is available');
+  const { plan, packed } = groupPlan({ mode: 'multiply' });
+  const { renderer } = makeRecordingRenderer(env);
+  assertContractFailure(() => pipeline.applyGroups(groupCtx(plan, packed, renderer)), 'fboPool');
+  assert.equal(pipeline.getStats().groupFailures, 1);
+});
+
 test('group-fbo: disposed pipeline rejects applyGroups fail-closed', () => {
   const { env, pipeline } = setup();
   void env;

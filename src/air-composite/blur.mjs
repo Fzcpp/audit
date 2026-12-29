@@ -2118,18 +2118,11 @@ function setUniform1i(gl, programs, key, name, v) {
 //      getUniform that returns undefined fails closed by design.
 //   2. Otherwise (partial wrappers, test doubles), fall back to any
 //      recorded uniform state the GL exposes on the program/location
-//      objects — the air-composite mock's `program.uniformValues` Map is
-//      probed first (record missing OR mismatched fails closed), then the
-//      air-assembly mock's flat `state.uniform_<name>` record. The flat
-//      record is recognized only when it demonstrably exists as an own
-//      property (an honest upload recorded it); a wrapper exposing
-//      neither record is accepted — the upload is issued, and if it was
-//      dropped the GLSL-default branch still draws premultiplied, which
-//      is the honest limit of a record-free wrapper (disclosed, not
-//      claimed closed). Demanding a mock-specific Map shape here (the r2
-//      behavior) breaks every honest partial GL that records uploads
-//      differently, e.g. production assembly-path draws through
-//      test/air-assembly/mock-gl.mjs.
+//      objects — the air-composite mock's `program.uniformValues` Map.
+//      A wrapper exposing no such record is accepted — the upload is
+//      issued, and if it was dropped the GLSL-default branch still draws
+//      premultiplied, which is the honest limit of a record-free wrapper
+//      (disclosed, not claimed closed).
 // Diagnostics carry only the expected/observed value, never GL state.
 function setUniform1iRequired(gl, programs, key, name, v) {
   if (!programs) throw new Error(`blur: program '${key}' is unavailable for required uniform ${name}`);
@@ -2159,18 +2152,8 @@ function setUniform1iRequired(gl, programs, key, name, v) {
     }
     return;
   }
-  // Flat-record fallback (air-assembly mock shape): recognized only when an
-  // own `uniform_<name>` property exists on the GL state holder. A wrapper
-  // exposing no record at all accepts the upload — the GLSL default branch
-  // covers a dropped upload (see header).
-  const stateHolder = gl.__backdropState || (loc && loc.state) || null;
-  const flatKey = `uniform_${name}`;
-  if (stateHolder && Object.prototype.hasOwnProperty.call(stateHolder, flatKey)) {
-    const flatValue = stateHolder[flatKey];
-    if (flatValue !== v) {
-      throw new Error(`blur: uniform ${name} upload failed (expected ${v}, read back ${String(flatValue)})`);
-    }
-  }
+  // No proof channel: accept the issued upload. The GLSL-default branch
+  // (premultiplying) covers a dropped upload (see header).
 }
 
 function setUniform1fv(gl, programs, key, name, v) {
