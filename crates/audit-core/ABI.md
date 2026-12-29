@@ -208,8 +208,9 @@ reads). Output pointer rules are in §1.5.
 Source: `crates/audit-style-kernel/src/abi.rs` and
 `crates/audit-style-kernel/README.md`. Status codes: `0` OK, `1..9` APR1
 decode errors, `10` bad handle, `11` out-of-bounds, `20` rules not set,
-`21` tree not set, `101..107` AST1 tree errors (`100 + tree_err` with
-`tree_err` in `1..7`; `100` itself is never returned); per-node errors
+`21` tree not set, `30` side-table UST1 encode failed (atomic: previous
+output and side bytes stay), `101..107` AST1 tree errors (`100 + tree_err`
+with `tree_err` in `1..7`; `100` itself is never returned); per-node errors
 written by `air_style_resolve` are `0` OK, `1` non-representable, `2`
 unsupported feature. Pointers are `u32` linear-memory addresses.
 
@@ -220,13 +221,13 @@ unsupported feature. Pointers are `u32` linear-memory addresses.
 - `air_style_input_ptr() -> u32` — current shared input scratch pointer without resizing.
 - `air_style_register_rules(handle: u32, ptr: u32, len: u32) -> u32` — decode APR1 v1 rules from the input buffer; atomic on error.
 - `air_style_set_tree(handle: u32, ptr: u32, len: u32) -> u32` — decode an AST1 tree from the input buffer; atomic on error.
-- `air_style_resolve(handle: u32) -> u32` — run selector matching, cascade and StyleRecord v2 + SST1 emission; `0` OK.
+- `air_style_resolve(handle: u32) -> u32` — run selector matching, cascade and StyleRecord v2 + non-canonical UST1 v1 side-table emission; `0` OK.
 - `air_style_node_count(handle: u32) -> u32` — node count (`0` for invalid handle).
 - `air_style_styles_ptr(handle: u32) -> u32` — pointer to `node_count` rows of 128 u32 words (StyleRecord v2).
 - `air_style_errors_ptr(handle: u32) -> u32` — pointer to `node_count` u32 per-node row error codes.
 - `air_style_recomputed_count(handle: u32) -> u32` — number of elements successfully emitted.
-- `air_style_side_bytes_ptr(handle: u32) -> u32` — pointer to the SST1 side-table binary dump.
-- `air_style_side_bytes_len(handle: u32) -> u32` — SST1 dump byte length.
+- `air_style_side_bytes_ptr(handle: u32) -> u32` — pointer to the non-canonical UST1 v1 side-table stream (one deduplicated string pool; the JS bridge reconstructs the four category pools; legacy SST1 v2 dumps stay decodable by the bridge for migration).
+- `air_style_side_bytes_len(handle: u32) -> u32` — UST1 stream byte length.
 - `air_style_side_row_count(handle: u32, kind: u32) -> u32` — row count for side-table kind `0..11` (`0` invalid/out of range).
 
 ## 6. Render-plan namespace (43 functions, ABI v3)
@@ -344,28 +345,37 @@ node tools/wasm-pack/pack-wasm-br.mjs --core --in crates/audit-core/dist/audit_c
 
 ## 9. Provenance and limitations
 
-- Committed `dist/audit_core.wasm`: **1523719 B**, sha256
-  `c326576b5fbdb1515fc6cd2c2810edc0246aae941b6876d20d72934b6fc2c843`,
+- Committed `dist/audit_core.wasm`: **1585210 B**, sha256
+  `4a937cbcddf02979a08ec1fcbd49369826b4461d765a7c9da5145448a94bc7a7`,
   0 imports, 1 memory, 112 exports = the 109 function exports above +
   `memory` + `__data_end` + `__heap_base`; `air_core_abi_version() == 1`,
-  `air_core_capabilities() == 0x7e`. The linked style namespace emits SST1
-  version 2 (12 side tables + the four string intern pools); the core was
-  rebuilt for M179 after M175 (`audit-layout-kernel` arena-backed input
-  staging, 898054 B standalone), M176 (`audit-style-kernel` arena-backed
-  input staging, 554018 B standalone) and M177
-  (`audit-render-plan-kernel` arena-backed input staging with 64 MiB cap,
-  124728 B standalone) changed the kernel rlibs, without changing any
-  export name or count (M173 build after M158/M170: 1516513 B /
+  `air_core_capabilities() == 0x7e`. The linked style namespace emits the
+  non-canonical UST1 v1 side-table stream (12 side tables + one merged
+  string pool; the bridge reconstructs the four category pools) and the
+  linked font namespace stages inputs through the `audit-arena` Font slot
+  (`audit-ust1` is linked with `default-features = false`, so the core
+  exports no `ust1_*` symbols). Rebuilt deterministically by M195 (two
+  fresh-target offline `--locked` builds byte-identical) after M180
+  (`audit-font-shaper` Font-slot arena input staging, 192752 B standalone,
+  sha256 `69bf392e8e1dde3a933fab2eac68938f1039e29f2a4777e73fc4fd46f7785cc6`)
+  and M182 (`audit-style-kernel` UST1 payload + feature gate, 615803 B
+  standalone, sha256
+  `bcdc24bacbdecda756e1a162d76074116522672a15ac9ebed69ef8d28a90fd6e`)
+  changed the kernel rlibs, without changing any export name or count
+  (previous M179 build: 1523719 B /
+  `c326576b5fbdb1515fc6cd2c2810edc0246aae941b6876d20d72934b6fc2c843`,
+  itself after M175/M176/M177 arena-backed input staging; M173 build:
+  1516513 B /
   `c977ebad77d6d2db39ef3c4ecac667748f349d1744474b08b735951570dfccf0`;
-  previous build M156: 1510458 B /
+  M156 build: 1510458 B /
   `688341291553b3ba0c4e237476a4679d1273a7249cdf460030260bff1fa7d673`;
-  before that M116: 1498628 B /
+  M116 build: 1498628 B /
   `087db090b399dc4b368be3c86f0be1c3a5ded6f58da604a28a1af5c3355cfd03`).
-- Committed `dist/audit_core.wasm.br`: **418773 B**, sha256
-  `afd42745218b45b3b5833af1e51132178226f5a0c9234fc4970101f3595b4fcf`
-  (brotli quality 11 / lgwin 22 / generic, ratio 0.2748 vs the raw wasm;
-  the twin first committed in M173, refreshed by M179 together with the
-  wasm above),
+- Committed `dist/audit_core.wasm.br`: **433649 B**, sha256
+  `5cc15a7c4d3e3b59a21310f11120b51380beb587fd75260b3e86b3397ce38fe4`
+  (brotli quality 11 / lgwin 22 / generic, ratio 0.2736 vs the raw wasm;
+  the twin first committed in M173, refreshed by M179 and refreshed by
+  M195 together with the wasm above),
   generated deterministically by
   `node tools/wasm-pack/pack-wasm-br.mjs --core --in crates/audit-core/dist/audit_core.wasm --out crates/audit-core/dist`
   (schema `audit-wasm-core-pack/1`; manifest

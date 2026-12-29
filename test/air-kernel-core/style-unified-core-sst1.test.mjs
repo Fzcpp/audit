@@ -1,10 +1,15 @@
 /**
- * M116 end-to-end: the committed unified core wasm
+ * M116/M195 end-to-end: the committed unified core wasm
  * (`crates/audit-core/dist/audit_core.wasm`, linking the four kernels) hosts
- * the SST1 v2 style kernel; `createStyleKernelBridge` accepts the unified core
- * `{ exports, memory }` binding/loader shapes and resolves with SST1 version 2
- * plus all four string pools, byte-identical to the standalone style kernel
- * wasm on the same rules/tree corpus.
+ * the style kernel; `createStyleKernelBridge` accepts the unified core
+ * `{ exports, memory }` binding/loader shapes and resolves the live
+ * non-canonical UST1 v1 side-table payload (M182) plus all four reconstructed
+ * string pools, byte-identical to the standalone style kernel wasm on the
+ * same rules/tree corpus.
+ *
+ * M195 rebuilt the committed unified core after M180 (font arena input
+ * staging) and M182 (style UST1 payload + audit-ust1 feature gate); before
+ * that rebuild the core still emitted legacy SST1 v2.
  */
 
 import test from 'node:test';
@@ -18,10 +23,12 @@ import {
   STYLE_KERNEL_SIDE_TABLE_COUNT,
   STYLE_KERNEL_SST1_STRING_POOL_COUNT,
   STYLE_KERNEL_SST1_STRING_POOLS,
-  STYLE_KERNEL_SST1_VERSION,
+  STYLE_KERNEL_UST1_MAGIC,
+  STYLE_KERNEL_UST1_VERSION,
   createStyleKernelBridge,
   createStyleKernelBridgeAsync,
   decodeSideTables,
+  decodeUst1SideTables,
   encodeTree,
 } from '../../src/air-kernel-bridge/style-kernel-bridge.mjs';
 import {
@@ -70,13 +77,28 @@ function rulesToApr1(rules) {
 const RULES_BYTES = rulesToApr1(CORPUS_RULES);
 const TREE_BYTES = encodeTree(buildCorpus().root, { viewport: VIEWPORT });
 
-function assertSst1V2Pools(out, baseline, label) {
-  assert.equal(STYLE_KERNEL_SST1_VERSION, 2, label);
+function assertUst1V1Pools(out, baseline, label) {
+  assert.equal(STYLE_KERNEL_UST1_MAGIC, 'UST1', label);
+  assert.equal(STYLE_KERNEL_UST1_VERSION, 1, label);
   assert.equal(STYLE_KERNEL_SST1_STRING_POOL_COUNT, 4, label);
+  assert.equal(
+    String.fromCharCode(...out.sideBytes.slice(0, 4)),
+    STYLE_KERNEL_UST1_MAGIC,
+    `${label}: UST1 magic`,
+  );
   const header = new DataView(out.sideBytes.buffer, out.sideBytes.byteOffset, out.sideBytes.byteLength);
-  assert.equal(header.getUint32(4, true), 2, `${label}: SST1 header version`);
-  assert.equal(header.getUint32(8, true), STYLE_KERNEL_SIDE_TABLE_COUNT, `${label}: SST1 table count`);
-  assert.deepEqual(decodeSideTables(out.sideBytes), out.sideTables, `${label}: decoder agrees`);
+  assert.equal(header.getUint32(4, true), STYLE_KERNEL_UST1_VERSION, `${label}: UST1 header version`);
+  assert.equal(header.getUint32(8, true), 1, `${label}: UST1 schemaRev`);
+  assert.equal(header.getUint32(12, true), 1, `${label}: UST1 styleSchemaRev`);
+  const flags = header.getUint32(16, true);
+  assert.equal(flags & 1, 0, `${label}: non-canonical insertion-order rows`);
+  assert.equal(flags & 2, 2, `${label}: string pool flag set`);
+  assert.equal(header.getUint32(24, true), 0, `${label}: styleCount metadata`);
+  assert.equal(header.getUint32(28, true), STYLE_KERNEL_SIDE_TABLE_COUNT, `${label}: UST1 table count`);
+  assert.equal(header.getUint32(44, true), 16, `${label}: table directory offset words`);
+  assert.equal(header.getUint32(48, true), 72, `${label}: table directory words`);
+  assert.deepEqual(decodeUst1SideTables(out.sideBytes), out.sideTables, `${label}: UST1 decoder agrees`);
+  assert.deepEqual(decodeSideTables(out.sideBytes), out.sideTables, `${label}: magic dispatch agrees`);
   assert.deepEqual(out.sideTables, baseline.sideTables, `${label}: pools match standalone wasm`);
   for (const pool of STYLE_KERNEL_SST1_STRING_POOLS) {
     assert.ok(Array.isArray(out.sideTables[pool]), `${label}: pool ${pool} decoded`);
@@ -88,7 +110,7 @@ function assertSst1V2Pools(out, baseline, label) {
   assert.ok(out.sideTables.properties.includes('opacity'), label);
 }
 
-test('M116 committed audit_core.wasm exposes the linked style namespace and resolves SST1 v2 through the bridge', () => {
+test('M116/M195 committed audit_core.wasm exposes the linked style namespace and resolves UST1 v1 through the bridge', () => {
   assert.equal(CORE_WASM_RELATIVE_PATH, 'crates/audit-core/dist/audit_core.wasm');
   const coreBytes = readBytes(CORE_WASM_URL);
   const core = loadCoreWasm({ wasmBytes: coreBytes });
@@ -137,11 +159,11 @@ test('M116 committed audit_core.wasm exposes the linked style namespace and reso
     for (let i = 0; i < out.records.length; i += 1) {
       assert.deepEqual(Array.from(out.records[i]), Array.from(baseline.records[i]), `${label}: record ${i}`);
     }
-    assertSst1V2Pools(out, baseline, label);
+    assertUst1V1Pools(out, baseline, label);
   }
 });
 
-test('M116 committed audit_core.wasm resolves SST1 v2 through async unified-core loader shapes', async () => {
+test('M116/M195 committed audit_core.wasm resolves UST1 v1 through async unified-core loader shapes', async () => {
   const coreBytes = readBytes(CORE_WASM_URL);
   const core = await loadCoreWasmAsync({ wasmBytes: coreBytes });
   const baseline = createStyleKernelBridge({ core }).resolve({
@@ -164,6 +186,6 @@ test('M116 committed audit_core.wasm resolves SST1 v2 through async unified-core
     assert.equal(out.nodeCount, baseline.nodeCount, label);
     assert.deepEqual(Array.from(out.errors), Array.from(baseline.errors), label);
     assert.deepEqual(Array.from(out.sideBytes), Array.from(baseline.sideBytes), label);
-    assertSst1V2Pools(out, baseline, label);
+    assertUst1V1Pools(out, baseline, label);
   }
 });
