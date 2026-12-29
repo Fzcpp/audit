@@ -89,6 +89,11 @@ import {
 /** Reserved page-id base for decoded image textures (glyph atlas pages start at 0). */
 export const IMAGE_PAGE_BASE = 0x10000;
 
+// M88: the <position> edge keywords probed on every object-position token
+// (per image, per axis). Module scope instead of a fresh array literal +
+// linear `.includes()` scan per call; contents identical, read-only.
+const POSITION_KEYWORDS = new Set(['left', 'right', 'top', 'bottom', 'center', 'start', 'end']);
+
 const GRADIENT_FUNCTION_RE = /^(?:-webkit-|-moz-|-o-)?(?:repeating-)?(?:linear-gradient|radial-gradient|conic-gradient)\s*\(/i;
 
 /**
@@ -487,7 +492,7 @@ function keywordPercentForAxis(keyword, axis) {
 function axisSpecFromCanonicalToken(token, axis, freeSpace) {
   const text = String(token).trim();
   const lower = text.toLowerCase();
-  if (['left', 'right', 'top', 'bottom', 'center', 'start', 'end'].includes(lower)) {
+  if (POSITION_KEYWORDS.has(lower)) {
     const pct = keywordPercentForAxis(lower, axis);
     return pct === null ? null : { percent: pct };
   }
@@ -511,9 +516,11 @@ function specsFromCanonicalText(canonical, contentW, contentH, concreteW, concre
   // rejects multi-layer comma lists before delegating), but math functions
   // legitimately carry top-level commas inside parentheses — only a comma
   // between tokens marks a second layer.
-  const rawTokens = splitValueTokens(canonical.trim());
-  if (rawTokens.some((token) => token.endsWith(','))) return null;
+  // M88: one tokenization serves both the multi-layer comma probe and the
+  // axis-token walk below (previously the same canonical text was
+  // trimmed + tokenized twice per call).
   const tokens = splitValueTokens(canonical.trim());
+  if (tokens.some((token) => token.endsWith(','))) return null;
   if (tokens.length === 2) {
     const xSpec = axisSpecFromCanonicalToken(tokens[0], 'x', contentW - concreteW);
     const ySpec = axisSpecFromCanonicalToken(tokens[1], 'y', contentH - concreteH);
@@ -576,7 +583,7 @@ function specForSingleComponent(raw, axis, freeSpace) {
   }
   if (text === '') return null;
   const lower = text.replace(/\s+/g, ' ').toLowerCase();
-  if (['left', 'right', 'top', 'bottom', 'center', 'start', 'end'].includes(lower)) {
+  if (POSITION_KEYWORDS.has(lower)) {
     const pct = keywordPercentForAxis(lower, axis);
     return pct === null ? 'invalid' : { percent: pct };
   }

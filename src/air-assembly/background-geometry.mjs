@@ -127,8 +127,21 @@ function splitList(raw) {
   if (typeof raw !== 'string') return null;
   const text = raw.trim();
   if (!text) return null;
-  const parts = splitTopLevel(text, ',').map((part) => part.trim());
-  return parts.length > 0 && parts.every((part) => part !== '') ? parts : null;
+  // M88: comma-free fast path — a single-entry list is the trimmed text
+  // itself, skipping the top-level scan + per-part trim + allocation.
+  // `indexOf` only short-circuits the no-comma outcome (the same outcome
+  // the scan produces: one part, equal to the trimmed text when every
+  // per-part trim is a no-op); any comma present runs the historical
+  // scan verbatim, so quoted/escaped/nested commas stay protected.
+  if (text.indexOf(',') < 0) return [text];
+  const rawParts = splitTopLevel(text, ',');
+  const parts = new Array(rawParts.length);
+  for (let i = 0; i < rawParts.length; i += 1) {
+    const part = rawParts[i].trim();
+    if (part === '') return null;
+    parts[i] = part;
+  }
+  return parts.length > 0 ? parts : null;
 }
 
 // ---------------------------------------------------------------------------
@@ -189,7 +202,14 @@ function cachedCanonicalPosition(text) {
 // canonical list parsers accept comma lists, but these entry-level exports
 // contractually parse one layer only.
 function isSingleEntryText(text) {
-  return typeof text === 'string' && splitTopLevel(text.trim(), ',').length === 1;
+  // M88: a comma-free text is a single entry; only a present comma needs
+  // the top-level scan to decide whether it separates entries or is
+  // quoted/escaped/nested inside one entry. Probe outcome identical to
+  // the scan's single-part verdict on comma-free input.
+  if (typeof text !== 'string') return false;
+  const trimmed = text.trim();
+  if (trimmed.indexOf(',') < 0) return true;
+  return splitTopLevel(trimmed, ',').length === 1;
 }
 
 // One canonical position token -> axisToken shape. Canonical text only
@@ -307,7 +327,11 @@ export function parseBackgroundPositionEntry(text) {
 // helper because `air-style/values.mjs` exports no standalone repeat parser
 // (its repeat handling is private to the `background` shorthand expander).
 export function parseBackgroundRepeatEntry(text) {
-  const tokens = splitValueTokens(text).map((token) => token.toLowerCase());
+  // M88: lowercase in place instead of allocating a second token array
+  // (the tokenizer output is freshly built per call and never escapes
+  // this function, so in-place folding is unobservable).
+  const tokens = splitValueTokens(text);
+  for (let i = 0; i < tokens.length; i += 1) tokens[i] = tokens[i].toLowerCase();
   if (tokens.length === 1) {
     const token = tokens[0];
     if (token === 'repeat-x') return { x: 'repeat', y: 'no-repeat' };
@@ -327,10 +351,14 @@ export function parseBackgroundRepeatEntry(text) {
 function parseBackgroundBoxList(raw, allowed) {
   const parts = splitList(raw);
   if (!parts) return null;
-  return parts.map((part) => {
-    const keyword = part.trim().toLowerCase();
-    return allowed && allowed.has(keyword) ? keyword : null;
-  });
+  // M88: `splitList` already trimmed every part, so only the lowercase
+  // fold remains (the previous per-part `.trim()` was a redundant scan).
+  const out = new Array(parts.length);
+  for (let i = 0; i < parts.length; i += 1) {
+    const keyword = parts[i].toLowerCase();
+    out[i] = allowed && allowed.has(keyword) ? keyword : null;
+  }
+  return out;
 }
 
 function cycleList(list, count, makeDefault) {

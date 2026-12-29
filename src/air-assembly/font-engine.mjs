@@ -1230,10 +1230,6 @@ export function createAssemblyFontEngine(options = {}) {
     return raw.trim().replace(/^['"]|['"]$/g, '').trim().toLowerCase();
   }
 
-  function isSymbolLikeFace(face) {
-    return SYMBOL_FACE_NAME_RE.test(symbolFaceNameOf(face));
-  }
-
   function preferredSymbolRank(nameKey) {
     const index = PREFERRED_SYMBOL_FAMILIES.indexOf(nameKey);
     return index >= 0 ? index : PREFERRED_SYMBOL_FAMILIES.length;
@@ -1264,6 +1260,11 @@ export function createAssemblyFontEngine(options = {}) {
       const weight = normalizeRequestedFontWeight(safeGet(candidate, 'weight', undefined), 400);
       const candidateStyle = requestedStyleBase(safeGet(candidate, 'style', undefined) ?? 'normal');
       const styleIndex = styleOrder.indexOf(candidateStyle);
+      // M88: one normalized name serves both score components. Previously
+      // `symbolFaceNameOf` ran twice per candidate (rank lookup + the
+      // symbol-like regex test re-read family/fontFamily through safeGet
+      // and re-trimmed/re-lowercased the same string) — the regex verdict
+      // on the already-normalized key is identical.
       const nameKey = symbolFaceNameOf(candidate);
       // Well-known symbol/emoji families first, then other symbol-named faces over incidental
       // coverage; then the CSS style fallback order for the requested style (so a normal-style
@@ -1271,7 +1272,7 @@ export function createAssemblyFontEngine(options = {}) {
       // weight; then declaration order.
       const score = [
         preferredSymbolRank(nameKey),
-        isSymbolLikeFace(candidate) ? 0 : 1,
+        SYMBOL_FACE_NAME_RE.test(nameKey) ? 0 : 1,
         styleIndex >= 0 ? styleIndex : styleOrder.length,
         Math.abs(weight - requestedWeight),
         i,
