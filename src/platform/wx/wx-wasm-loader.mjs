@@ -14,9 +14,10 @@
 //   globalThis.WXWebAssembly → WebAssembly 适配；标准 WebAssembly 或不支持路径
 //   字符串（或路径 instantiate 失败）时走 arrayBuffer + instantiate 兜底
 //   （不使用流式编译，也不隐式发起远程下载）。
-// - 导出名列表校验（37 exports 布局内核 v2-only / 18 exports 字体整形 profile，或调用方
-//   显式 expectedExports 非空列表）；缺导出、类型不符或结果形状畸形一律抛
-//   WxWasmLoaderError，绝不伪造成功。
+// - 导出名列表校验（37 exports 布局内核 v2-only / 18 exports 字体整形 / 112 exports
+//   统一 audit-core profile，或调用方显式 expectedExports 非空列表）；缺导出、
+//   类型不符、结果形状畸形或 audit-core profile 出现额外未声明导出一律抛
+//   WxWasmLoaderError，绝不伪造成功。既有 layout/font profile 的校验语义保持不变。
 
 import { WASM_URL_RE } from './wx-entry.mjs';
 
@@ -31,6 +32,7 @@ export const WX_WASM_ERROR_CODES = Object.freeze({
   INVALID_RESULT: 'WX_WASM_INVALID_RESULT',
   EXPORTS_INVALID: 'WX_WASM_EXPORTS_INVALID',
   MISSING_EXPORTS: 'WX_WASM_MISSING_EXPORTS',
+  UNEXPECTED_EXPORTS: 'WX_WASM_UNEXPECTED_EXPORTS',
   FALLBACK_UNAVAILABLE: 'WX_WASM_FALLBACK_UNAVAILABLE',
   FALLBACK_FAILED: 'WX_WASM_FALLBACK_FAILED',
 });
@@ -42,7 +44,7 @@ export class WxWasmLoaderError extends Error {
     this.code = code || 'WX_WASM_ERROR';
     this.errCode = this.code;
     if (details && typeof details === 'object') {
-      for (const key of ['phase', 'path', 'missing', 'invalid', 'hostKind', 'cause', 'primaryError']) {
+      for (const key of ['phase', 'path', 'missing', 'invalid', 'unexpected', 'hostKind', 'cause', 'primaryError']) {
         if (details[key] !== undefined) this[key] = details[key];
       }
     }
@@ -177,6 +179,138 @@ export const AUDIT_FONT_SHAPER_REQUIRED_EXPORTS = Object.freeze([
   'memory',
 ]);
 
+// 统一 audit-core（P6 persistent core，audit_core.wasm）导出契约：四个命名空间
+// 共 107 个导出（34 air_layout_* + 15 air_style_* + 43 air_render_* + 15 fs_*），
+// 加 air_core_abi_version / air_core_capabilities / memory / __data_end / __heap_base
+// 共 112 个完整导出名；必需列表 110 项不强制 __data_end/__heap_base（与既有
+// layout/font profile 的 ABI 不导出 Global 策略一致）。audit-core profile 额外
+// fail-closed 拒绝任何未声明的额外导出。
+export const AUDIT_CORE_NAMESPACE_EXPORTS = Object.freeze([
+  'air_layout_abi_version',
+  'air_layout_apply_delta',
+  'air_layout_clip_count',
+  'air_layout_clip_ptr',
+  'air_layout_input_capacity',
+  'air_layout_input_ensure_capacity',
+  'air_layout_input_ptr',
+  'air_layout_lines_count',
+  'air_layout_lines_ptr',
+  'air_layout_lines_stride',
+  'air_layout_output_count',
+  'air_layout_output_ptr',
+  'air_layout_output_stride',
+  'air_layout_pseudo_count',
+  'air_layout_pseudo_ptr',
+  'air_layout_register_font_asset',
+  'air_layout_relayout',
+  'air_layout_relayout_viewport',
+  'air_layout_session_free',
+  'air_layout_session_new',
+  'air_layout_set_clip_shapes',
+  'air_layout_set_pseudo_specs',
+  'air_layout_set_side_tables',
+  'air_layout_set_tree',
+  'air_layout_set_tree_flat_styles',
+  'air_layout_stage_text_run',
+  'air_layout_sticky_count',
+  'air_layout_sticky_ptr',
+  'air_layout_touched_count',
+  'air_layout_touched_ptr',
+  'air_layout_touched_range_count',
+  'air_layout_touched_range_stride',
+  'air_layout_touched_ranges_ptr',
+  'air_layout_touched_stride',
+  'air_style_abi_version',
+  'air_style_errors_ptr',
+  'air_style_input_ensure',
+  'air_style_input_ptr',
+  'air_style_node_count',
+  'air_style_recomputed_count',
+  'air_style_register_rules',
+  'air_style_resolve',
+  'air_style_session_free',
+  'air_style_session_new',
+  'air_style_set_tree',
+  'air_style_side_bytes_len',
+  'air_style_side_bytes_ptr',
+  'air_style_side_row_count',
+  'air_style_styles_ptr',
+  'air_render_abi_version',
+  'air_render_batch_count',
+  'air_render_batch_stride_u32',
+  'air_render_batches_ptr',
+  'air_render_build',
+  'air_render_glyph_stride_u32',
+  'air_render_grad_table_len',
+  'air_render_grad_table_present',
+  'air_render_grad_table_ptr',
+  'air_render_grad_table_stop_count',
+  'air_render_grad_table_used_texels',
+  'air_render_grad_table_version',
+  'air_render_grad_table_width',
+  'air_render_gradient_stop_stride_u32',
+  'air_render_gradient_stride_u32',
+  'air_render_input_capacity_u32',
+  'air_render_input_ensure_capacity',
+  'air_render_instance_count',
+  'air_render_instance_stride_floats',
+  'air_render_instances_ptr',
+  'air_render_item_count',
+  'air_render_item_matrices_ptr',
+  'air_render_item_matrix_stride_floats',
+  'air_render_item_stride_floats',
+  'air_render_items_ptr',
+  'air_render_last_status',
+  'air_render_node_stride_u32',
+  'air_render_plan_version',
+  'air_render_protocol_error_len',
+  'air_render_protocol_error_ptr',
+  'air_render_run_stride_u32',
+  'air_render_session_free',
+  'air_render_session_new',
+  'air_render_set_gradients',
+  'air_render_set_styles',
+  'air_render_set_text',
+  'air_render_set_transforms',
+  'air_render_set_tree',
+  'air_render_set_viewport',
+  'air_render_style_stride_u32',
+  'air_render_transform_stride_u32',
+  'air_render_unsupported_feature',
+  'air_render_unsupported_node',
+  'fs_advance_of',
+  'fs_ascender_px',
+  'fs_check_shaping',
+  'fs_descender_px',
+  'fs_fill_advances',
+  'fs_font_hash',
+  'fs_glyph_bbox',
+  'fs_input_capacity',
+  'fs_input_ensure_capacity',
+  'fs_input_ptr',
+  'fs_kern_of',
+  'fs_line_height_px',
+  'fs_output_ptr',
+  'fs_parse_face',
+  'fs_units_per_em',
+]);
+
+export const AUDIT_CORE_EXPORTS = Object.freeze([
+  ...AUDIT_CORE_NAMESPACE_EXPORTS,
+  'air_core_abi_version',
+  'air_core_capabilities',
+  'memory',
+  '__data_end',
+  '__heap_base',
+]);
+
+export const AUDIT_CORE_REQUIRED_EXPORTS = Object.freeze([
+  ...AUDIT_CORE_NAMESPACE_EXPORTS,
+  'air_core_abi_version',
+  'air_core_capabilities',
+  'memory',
+]);
+
 export const WASM_EXPORT_PROFILES = Object.freeze({
   'audit-layout-kernel': Object.freeze({
     profile: 'audit-layout-kernel',
@@ -190,6 +324,13 @@ export const WASM_EXPORT_PROFILES = Object.freeze({
     requiredExports: AUDIT_FONT_SHAPER_REQUIRED_EXPORTS,
     expectedExportCount: AUDIT_FONT_SHAPER_EXPORTS.length,
   }),
+  'audit-core': Object.freeze({
+    profile: 'audit-core',
+    exportNames: AUDIT_CORE_EXPORTS,
+    requiredExports: AUDIT_CORE_REQUIRED_EXPORTS,
+    expectedExportCount: AUDIT_CORE_EXPORTS.length,
+    rejectUnexpectedExports: true,
+  }),
 });
 
 // M58: prebuilt required-export lookup sets, keyed by profile name.
@@ -202,6 +343,17 @@ export const WASM_EXPORT_PROFILES = Object.freeze({
 const WASM_PROFILE_REQUIRED_SETS = Object.freeze(
   Object.fromEntries(
     Object.entries(WASM_EXPORT_PROFILES).map(([name, profile]) => [name, new Set(profile.requiredExports)]),
+  ),
+);
+// M106: strict profiles (audit-core) reject any export outside the full
+// declared export set. The shared Set is read-only; caller-supplied extra
+// expectedExports clone it before adding (copy-on-write), same contract as
+// WASM_PROFILE_REQUIRED_SETS.
+const WASM_PROFILE_ALLOWED_SETS = Object.freeze(
+  Object.fromEntries(
+    Object.entries(WASM_EXPORT_PROFILES)
+      .filter(([, profile]) => profile.rejectUnexpectedExports === true)
+      .map(([name, profile]) => [name, new Set(profile.exportNames)]),
   ),
 );
 
@@ -340,6 +492,7 @@ function normalizeExpectedExportsList(list, label) {
 function resolveExpectedExports(options) {
   let expectedNames = null;
   let expectedSet = null;
+  let allowedSet = null;
   let profileName = null;
   if (options.profile !== undefined) {
     if (typeof options.profile !== 'string' || !Object.prototype.hasOwnProperty.call(WASM_EXPORT_PROFILES, options.profile)) {
@@ -349,8 +502,12 @@ function resolveExpectedExports(options) {
     // Copy-on-write: the frozen profile list and the shared prebuilt set
     // are only read (never copied) when no extra exports are merged
     // (the common boot/prewarm hot path).
+    const profile = WASM_EXPORT_PROFILES[profileName];
     expectedNames = WASM_EXPORT_PROFILES[profileName].requiredExports;
     expectedSet = WASM_PROFILE_REQUIRED_SETS[profileName];
+    if (profile.rejectUnexpectedExports === true) {
+      allowedSet = WASM_PROFILE_ALLOWED_SETS[profileName];
+    }
   }
   if (options.expectedExports !== undefined) {
     const extra = normalizeExpectedExportsList(options.expectedExports, 'options.expectedExports');
@@ -361,20 +518,23 @@ function resolveExpectedExports(options) {
       // process and the missing-export check fails open (M58 review P1).
       const mergedSet = new Set(expectedSet);
       const merged = [...expectedNames];
+      const mergedAllowedSet = allowedSet ? new Set(allowedSet) : null;
       for (const name of extra.names) {
         if (!mergedSet.has(name)) {
           mergedSet.add(name);
           merged.push(name);
         }
+        if (mergedAllowedSet && !mergedAllowedSet.has(name)) mergedAllowedSet.add(name);
       }
       expectedNames = merged;
       expectedSet = mergedSet;
+      if (mergedAllowedSet) allowedSet = mergedAllowedSet;
     } else {
       expectedNames = extra.names;
       expectedSet = extra.seen;
     }
   }
-  return { expectedNames, profileName };
+  return { expectedNames, profileName, allowedSet };
 }
 
 function extractExportsObject(candidate) {
@@ -402,7 +562,7 @@ export function validateWasmExports(candidate, options = {}) {
       { phase: 'exports' },
     );
   }
-  const { expectedNames, profileName } = resolveExpectedExports(options);
+  const { expectedNames, profileName, allowedSet } = resolveExpectedExports(options);
   if (!expectedNames) return exportsObj;
 
   const missing = [];
@@ -445,6 +605,29 @@ export function validateWasmExports(candidate, options = {}) {
       WX_WASM_ERROR_CODES.EXPORTS_INVALID,
       { phase: 'exports', invalid },
     );
+  }
+  if (allowedSet) {
+    let ownNames;
+    try {
+      ownNames = Object.getOwnPropertyNames(exportsObj);
+    } catch (e) {
+      throw new WxWasmLoaderError(
+        `validateWasmExports: unable to enumerate wasm exports for ${label}: ${errorMessage(e)}`,
+        WX_WASM_ERROR_CODES.EXPORTS_INVALID,
+        { phase: 'exports' },
+      );
+    }
+    const unexpected = [];
+    for (const name of ownNames) {
+      if (!allowedSet.has(name)) unexpected.push(name);
+    }
+    if (unexpected.length > 0) {
+      throw new WxWasmLoaderError(
+        `validateWasmExports: unexpected ${unexpected.length} export(s) for ${label}: ${unexpected.join(', ')}`,
+        WX_WASM_ERROR_CODES.UNEXPECTED_EXPORTS,
+        { phase: 'exports', unexpected },
+      );
+    }
   }
   return exportsObj;
 }
@@ -702,7 +885,8 @@ export async function instantiateWxWasm(packagePath, options = {}) {
     if (e instanceof WxWasmLoaderError
       && (e.code === WX_WASM_ERROR_CODES.INVALID_RESULT
         || e.code === WX_WASM_ERROR_CODES.MISSING_EXPORTS
-        || e.code === WX_WASM_ERROR_CODES.EXPORTS_INVALID)) {
+        || e.code === WX_WASM_ERROR_CODES.EXPORTS_INVALID
+        || e.code === WX_WASM_ERROR_CODES.UNEXPECTED_EXPORTS)) {
       // 结果形状/导出 ABI 失败不得用字节兜底掩盖（fail-closed）。
       throw e;
     }
