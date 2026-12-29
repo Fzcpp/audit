@@ -223,7 +223,7 @@
 |---|---|---|
 | 隐藏通道/启发式移除 | M181 `84634f18`（`00d56a7f`）、M189 `ff6ff9ea`（`55f8eec7`） | `mathLengthDecomps` typed side channel 替换 `__airMathLengths`；删 canvas 度量启发式。 |
 | arena 四槽 + JS arena 退役 | M180 `57983682`（`6082970d`）、M190 `cb151e79`、M191 `fc2664a6`、M193 `aad4aedc` | Font 槽接入（四槽齐全）；JS `CoreArenaLayout` 退役；删 test-only transition 旧模块与死 `SharedArena` JS 模块。 |
-| 样式 UST1 / 伪元素 | M182 `beceb501`（`0539a151`+`b813edb4`）、M200 `606f9889`（`088e3efa`） | style kernel 发非规范 UST1 v1 payload（12 表+单池；旧 SST1 v2 dump 迁移期可解）；伪元素规则+AST1 伪节点；style kernel 仍 opt-in（bridge 无生产 importer）。 |
+| 样式 UST1 / 伪元素 | M182 `beceb501`（`0539a151`+`b813edb4`）、M200 `606f9889`（`088f3efa`） | style kernel 发非规范 UST1 v1 payload（12 表+单池；旧 SST1 v2 dump 迁移期可解）；伪元素规则+AST1 伪节点；style kernel 仍 opt-in（bridge 无生产 importer）。 |
 | 统一核心默认与宿主 | M183 `df09b109`、M186 `9389ff76`、M196 `25701e82`、M197 `ef89f1f6`、M198 `2cd3ca3b` | Web boot/assembly、browser-adapter、sample-runner/demo 默认统一 core；wx 单 core 打包/加载 + package-gate 单 core 放置（显式 legacy 二 wasm 路径保留）。 |
 | 核心重编 / 字体权威 / 形状 / hit-test / BoxExtras | M195 `888e0562`（`1c885042`）、M192 `744c7cec`、M184 `db71d944`、M187 `623eb4db`、M194 `547f4546` | v1 core 1,585,210 B + `.br` 433,649 B；布局 text-run authority；BoxExtras Wave B；glyph page 统一；JS hit-test 统一 `air-input`。 |
 | ABI v2 扩面 / 链接 | M204 `fd22d219`、M205 `d68be093`、M206 `2a47d2bf`、M211 `77dc932f`、M210 `f17e16d9` | 双 profile 工具/loader/契约测试；layout abi-v2 40 导出、render abi-v2 50 导出（含 M210 shadows/backgroundLayers）、hit/svg/anim 链接；`dist-v2` 157 exports / ABI 2 / `0xffe`。 |
