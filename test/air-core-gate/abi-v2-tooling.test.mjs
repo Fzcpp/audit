@@ -1,5 +1,9 @@
 // M204/M234 ABI v1/v2 dual-profile tooling tests (pure Node, no Rust toolchain).
 //
+// M239 rebuilt both committed core artifacts against the M229 layout UST1
+// side-table consumer kernel without any export-surface change (v1 112
+// exports / abi 1 / 0x7e; v2 159 exports = 156 functions / abi 2 / 0xffe).
+//
 // Covers the M199 §7-§8 dual-artifact compatibility window (C1):
 //   - verify-wasm.mjs --abi 1|2 expected tables (v1 112 exports / abi 1 /
 //     caps 0x7e; v2 159 exports = 156 functions + memory/__data_end/

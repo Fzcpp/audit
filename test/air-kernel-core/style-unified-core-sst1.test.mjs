@@ -13,8 +13,9 @@
  * inputs and M210 render-plan abi-v2 shadows/backgroundLayers; M224
  * rebuilt both profiles against the renumbered audit-ust1 gridTracks mask
  * (style kernel dist + unified core emit the new mask), keeping the same
- * ABI surface; before the M195 rebuild the core still emitted legacy
- * SST1 v2.
+ * ABI surface; M239 rebuilt both profiles again against the M229 layout
+ * UST1 side-table consumer kernel (style payload pins here unchanged);
+ * before the M195 rebuild the core still emitted legacy SST1 v2.
  */
 
 import test from 'node:test';

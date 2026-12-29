@@ -375,8 +375,8 @@ override is needed).
 
 ## 9. Provenance and limitations
 
-- Committed `dist/audit_core.wasm`: **1596009 B**, sha256
-  `3b1b445d2ba8dfae75f90a23e19f4c54eb02e57c52202f12fe1ebfb2a5405e7e`,
+- Committed `dist/audit_core.wasm`: **1655589 B**, sha256
+  `580754ae50852bc9f305f93571f994ec2081c12c95dc62f6db978db54e7d3715`,
   0 imports, 1 memory, 112 exports = the 109 function exports above +
   `memory` + `__data_end` + `__heap_base`; `air_core_abi_version() == 1`,
   `air_core_capabilities() == 0x7e`. The linked style namespace emits the
@@ -384,16 +384,24 @@ override is needed).
   string pool; the bridge reconstructs the four category pools) and the
   linked font namespace stages inputs through the `audit-arena` Font slot
   (`audit-ust1` is linked with `default-features = false`, so the core
-  exports no `ust1_*` symbols). Rebuilt deterministically by M234 (two
+  exports no `ust1_*` symbols). Rebuilt deterministically by M239 (two
   fresh-target offline `--locked` builds byte-identical) against the
-  current merged kernels (M213 font-shaper arena zero-copy input, M224
+  merged kernels (M229 layout kernel UST1 side-table consumer, M224
   `audit-ust1` gridTracks renumber, M231 render-plan abi-v2 filters /
-  backdrop / text-shadow; the v1 profile links the feature-off 43-export
-  render-plan surface; previous M224 build: 1591946 B /
+  backdrop / text-shadow, M213 font-shaper arena zero-copy input; the v1
+  profile links the feature-off 43-export render-plan surface). The M229
+  merge added the `audit-ust1` path dependency to `audit-layout-kernel`, so
+  `Cargo.lock` gained the `audit-ust1` edge to `audit-layout-kernel` in the
+  same M239 change; exports 112 / imports 0 / capabilities 0x7e are
+  unchanged, and the linked layout namespace now accepts UST1 layout
+  side-table streams (`air_layout_set_side_tables`; the embedded pre-M229
+  kernel rejected them with status 36). Previous M234 build: 1596009 B /
+  `3b1b445d2ba8dfae75f90a23e19f4c54eb02e57c52202f12fe1ebfb2a5405e7e`;
+  previous M224 build: 1591946 B /
   `9a72c3e4bd5e2bec363e1031e1c0154f6cb04da5061390a004497bbeb6428d66`;
   previous M227 build: 1592061 B /
-  `a72a401e2aba483d53f5e1eb87051141e5b9a780bf6ba12f07e01f52347c70e0`),
-  without changing any export name or count. The M224 rebuild carried the
+  `a72a401e2aba483d53f5e1eb87051141e5b9a780bf6ba12f07e01f52347c70e0`.
+  The M224 rebuild carried the
   renumbered `audit-ust1` gridTracks mask and the current merged kernels
   (M209 layout zero-copy inputs, M210 render-plan abi-v2, M212 style
   zero-copy input, M214 svg adapter, M230 arena handoff registry). The M227
@@ -417,12 +425,14 @@ override is needed).
   `688341291553b3ba0c4e237476a4679d1273a7249cdf460030260bff1fa7d673`;
   M116 build: 1498628 B /
   `087db090b399dc4b368be3c86f0be1c3a5ded6f58da604a28a1af5c3355cfd03`).
-- Committed `dist/audit_core.wasm.br`: **436546 B**, sha256
-  `8c45dc8111bd6a7499428c0808a131a24aab4220e18349eaffcc40d74239982b`
-  (brotli quality 11 / lgwin 22 / generic, ratio 0.2735 vs the raw wasm;
+- Committed `dist/audit_core.wasm.br`: **449732 B**, sha256
+  `32deb9e8a402a9b26009e3afc7bc51dd39d88ad0afc1371150a3e849e9d5a67d`
+  (brotli quality 11 / lgwin 22 / generic, ratio 0.2716 vs the raw wasm;
   the twin first committed in M173, refreshed by M179, refreshed by M195,
-  refreshed by M227, refreshed by M224 and refreshed by M234 together with
-  the wasm above; previous M224 twin: 434695 B /
+  refreshed by M227, refreshed by M224, refreshed by M234 and refreshed by
+  M239 together with the wasm above; previous M234 twin: 436546 B /
+  `8c45dc8111bd6a7499428c0808a131a24aab4220e18349eaffcc40d74239982b`;
+  previous M224 twin: 434695 B /
   `bdb9a1411562d80f5e438f5640dbc663028f92adceee96738fca7db9b73d1356`),
   generated deterministically by
   `node tools/wasm-pack/pack-wasm-br.mjs --core --in crates/audit-core/dist/audit_core.wasm --out crates/audit-core/dist`
@@ -435,19 +445,20 @@ override is needed).
   byte-level compressed copy of the wasm above.
 - Size and sha256 are provenance only; no size budget is asserted by tests
   or scripts.
-- **Core ABI v2 artifact (M211, refreshed by M227, refreshed by M224, refreshed by M234), `crates/audit-core/dist-v2/`**:
-  - `dist-v2/audit_core.wasm`: **2177994 B**, sha256
-    `874e370c2d87a3fccccc54b50ff6b6eb801252345355474e87db3df318b9eb3c`,
+- **Core ABI v2 artifact (M211, refreshed by M227, refreshed by M224, refreshed by M234, refreshed by M239), `crates/audit-core/dist-v2/`**:
+  - `dist-v2/audit_core.wasm`: **2197205 B**, sha256
+    `2f8df939a339254f5fb309ff4253beab4ee750ad3246d18d0644b9160824fe20`,
     0 imports, 1 memory, 159 exports = the 156 function exports of §10 +
     `memory` + `__data_end` + `__heap_base`; `air_core_abi_version() == 2`,
-    `air_core_capabilities() == 0xffe`. Rebuilt deterministically by M234 via
+    `air_core_capabilities() == 0xffe`. Rebuilt deterministically by M239 via
     `node crates/audit-core/scripts/build-wasm.mjs --abi 2 --deterministic`
     (two fresh-target offline `--locked` builds byte-identical, both sha256
-    `874e370c2d87a3fccccc54b50ff6b6eb801252345355474e87db3df318b9eb3c`)
-    against the current merged kernels (M213 font / M224 ust1 / M231
-    render-plan; M231 adds the 2 text-shadow output exports: render-plan
-    50 -> 52, functions 154 -> 156, exports 157 -> 159; previous M224
-    build: 2157087 B /
+    `2f8df939a339254f5fb309ff4253beab4ee750ad3246d18d0644b9160824fe20`)
+    against M229 layout (UST1 side-table consumer) / M224 ust1 / M231
+    render-plan / M213 font kernels — export surface unchanged (layout still
+    40 functions; M229 added no exports); previous M234 build: 2177994 B /
+    `874e370c2d87a3fccccc54b50ff6b6eb801252345355474e87db3df318b9eb3c`;
+    previous M224 build: 2157087 B /
     `a11b901e24495affbdab75e2a1acb47a4f32885bd80265cfa2ade51882fccb78`;
     previous M227 build: 2157453 B /
     `71d65b2a9555fec0507220aa78b65cf038c3afce47a03f41bbb27b94f071bed3`;
@@ -456,10 +467,12 @@ override is needed).
     linking `audit-hit-kernel` (`wasm-abi`), `audit-svg-kernel`
     (`wasm-abi` + `core-embed`), `audit-anim-kernel` (`wasm-abi`) and the
     layout / render-plan `abi-v2` features.
-  - `dist-v2/audit_core.wasm.br`: **553761 B**, sha256
-    `2a9759808cf5144560c81c75c091e8ab008d01de9cde7beb744c984f7a8610c5`
-    (brotli quality 11 / lgwin 22 / generic, ratio 0.2543 vs the 2177994 B
-    raw wasm; previous M224 twin: 548527 B /
+  - `dist-v2/audit_core.wasm.br`: **558910 B**, sha256
+    `3ade25dd81cf7f4610e9deb4a9752bfc810af0c5035be776c46e267c6e6ab11b`
+    (brotli quality 11 / lgwin 22 / generic, ratio 0.2544 vs the 2197205 B
+    raw wasm; previous M234 twin: 553761 B /
+    `2a9759808cf5144560c81c75c091e8ab008d01de9cde7beb744c984f7a8610c5`;
+    previous M224 twin: 548527 B /
     `02fdcc86933ad68c0e6d7f246e73098eb93fa043672dd9f5d7fc0bfbace2afe1`),
     generated deterministically by
     `node tools/wasm-pack/pack-wasm-br.mjs --core --in crates/audit-core/dist-v2/audit_core.wasm --out crates/audit-core/dist-v2`
@@ -468,16 +481,16 @@ override is needed).
     `dist-v2/audit_core.wasm`; `test/air-core-gate/core-v2-dist-pin.test.mjs`
     pins presence, round-trip in `auto` and `required` modes, the manifest,
     the live ABI probe and the CLI gates.
-  - The committed v1 artifact `dist/audit_core.wasm` (1596009 B, sha256
-    `3b1b445d2ba8dfae75f90a23e19f4c54eb02e57c52202f12fe1ebfb2a5405e7e`)
-    and its twin `dist/audit_core.wasm.br` (436546 B, sha256
-    `8c45dc8111bd6a7499428c0808a131a24aab4220e18349eaffcc40d74239982b`)
-    were rebuilt together with the v2 artifact by M234 (M224 previously
-    rebuilt both at 1591946 B / `9a72c3e4…` and 2157087 B /
-    `a11b901e…`; M227 at 1592061 B / `a72a401e…` and 2157453 B /
-    `71d65b2a…`); the `abi-v2` Cargo feature stays default off, so the
-    default build still produces 112 exports / ABI 1 / `0x7e` and the v2
-    build 159 exports / ABI 2 / `0xffe`.
+  - The committed v1 artifact `dist/audit_core.wasm` (1655589 B, sha256
+    `580754ae50852bc9f305f93571f994ec2081c12c95dc62f6db978db54e7d3715`)
+    and its twin `dist/audit_core.wasm.br` (449732 B, sha256
+    `32deb9e8a402a9b26009e3afc7bc51dd39d88ad0afc1371150a3e849e9d5a67d`)
+    were rebuilt together with the v2 artifact by M239 (M234 previously at
+    1596009 B / `3b1b445d…` and 2177994 B / `874e370c…`; M224 at 1591946 B /
+    `9a72c3e4…` and 2157087 B / `a11b901e…`; M227 at 1592061 B /
+    `a72a401e…` and 2157453 B / `71d65b2a…`); the `abi-v2` Cargo feature
+    stays default off, so the default build still produces 112 exports /
+    ABI 1 / `0x7e` and the v2 build 159 exports / ABI 2 / `0xffe`.
 - Byte determinism is verified for two fresh `CARGO_TARGET_DIR` offline
   `--locked` rebuilds of the same source tree at the same path. Builds from
   different source paths are not byte-identical (embedded source paths; see
@@ -683,22 +696,24 @@ node tools/wasm-pack/pack-wasm-br.mjs --core --in crates/audit-core/dist-v2/audi
 ```
 
 Committed `dist-v2/audit_core.wasm` (M211, refreshed by M227, refreshed by
-M224, refreshed by M234): **2177994 B**,
-sha256 `874e370c2d87a3fccccc54b50ff6b6eb801252345355474e87db3df318b9eb3c`,
+M224, refreshed by M234, refreshed by M239): **2197205 B**,
+sha256 `2f8df939a339254f5fb309ff4253beab4ee750ad3246d18d0644b9160824fe20`,
 0 imports, 1 memory, 159 exports (156 functions + 3 linker exports),
 `air_core_abi_version() == 2`, `air_core_capabilities() == 0xffe`;
 deterministic two-build rebuild via `build-wasm.mjs --abi 2 --deterministic`
-(both builds byte-identical). `dist-v2/audit_core.wasm.br`: **553761 B**,
-sha256 `2a9759808cf5144560c81c75c091e8ab008d01de9cde7beb744c984f7a8610c5`
-(brotli quality 11 / lgwin 22 / generic, ratio 0.2543), with manifest
+(both builds byte-identical). `dist-v2/audit_core.wasm.br`: **558910 B**,
+sha256 `3ade25dd81cf7f4610e9deb4a9752bfc810af0c5035be776c46e267c6e6ab11b`
+(brotli quality 11 / lgwin 22 / generic, ratio 0.2544), with manifest
 `dist-v2/wasm-core-pack.manifest.json` (schema `audit-wasm-core-pack/1`).
-The committed v1 `dist/audit_core.wasm` (1596009 B, sha256
-`3b1b445d2ba8dfae75f90a23e19f4c54eb02e57c52202f12fe1ebfb2a5405e7e`) and its
-twin (436546 B, sha256
-`8c45dc8111bd6a7499428c0808a131a24aab4220e18349eaffcc40d74239982b`) were
-rebuilt together with the v2 artifact by M234 (previous M224: 1591946 B /
-`9a72c3e4…`, 2157087 B / `a11b901e…`; previous M227: 1592061 B /
-`a72a401e…`, 2157453 B / `71d65b2a…`): the default profile stays
-112 exports / ABI 1 / `0x7e` and the v2 profile 159 exports / ABI 2 /
-`0xffe`. Size and sha256 are provenance only; byte-identical rebuilds hold
-for the same source path (cross-path builds embed source paths, see §9).
+The committed v1 `dist/audit_core.wasm` (1655589 B, sha256
+`580754ae50852bc9f305f93571f994ec2081c12c95dc62f6db978db54e7d3715`) and its
+twin (449732 B, sha256
+`32deb9e8a402a9b26009e3afc7bc51dd39d88ad0afc1371150a3e849e9d5a67d`) were
+rebuilt together with the v2 artifact by M239 (M229 layout UST1 side-table
+consumer; previous M234: 1596009 B / `3b1b445d…`, 2177994 B / `874e370c…`;
+previous M224: 1591946 B / `9a72c3e4…`, 2157087 B / `a11b901e…`; previous
+M227: 1592061 B / `a72a401e…`, 2157453 B / `71d65b2a…`): the default
+profile stays 112 exports / ABI 1 / `0x7e` and the v2 profile 159 exports /
+ABI 2 / `0xffe`. Size and sha256 are provenance only; byte-identical
+rebuilds hold for the same source path (cross-path builds embed source
+paths, see §9).
