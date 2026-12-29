@@ -1914,6 +1914,9 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         // the baseline; bottom-aligned items settle in a second pass against the
         // final line bottom so middle/length/sub items can extend the line.
         let mut line_top = cy;
+        // 用量高度直接从 0 累加（不经 absolute cursor - origin 相减），使几何尺寸与容器
+        // 绝对 y 解耦：缓存相对快照与按新原点 fresh 重排逐 bit 一致。
+        let mut used_height = 0.0f32;
         let mut emitted: Vec<LineBox> = if crate::layout::WASM_BODY2_FAST { Vec::with_capacity(4) } else { Vec::new() };
         let mut emitted_meta: Vec<(Option<usize>, f32, f32)> = Vec::new();
         let mut is_first_line = true;
@@ -2071,11 +2074,14 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             }
             flush(&mut open, &mut emitted, &mut emitted_meta, &flow_owners, line_top + ascent, line_top, line_height);
             line_top = finite_or_zero(line_top) + finite_or_zero(line_height);
+            used_height = finite_or_zero(used_height) + finite_or_zero(line_height);
             is_first_line = false;
         }
         let mut container_lines: Vec<LineBox> = Vec::with_capacity(emitted.len());
         let mut owner_lines: FxHashMap<usize, Vec<LineBox>> = FxHashMap::default();
         let mut owner_bounds: FxHashMap<usize, [f32; 4]> = FxHashMap::default();
+        let mut owner_counts: FxHashMap<usize, usize> = FxHashMap::default();
+        let mut owner_single: FxHashMap<usize, (f32, f32, f32, f32)> = FxHashMap::default();
         if !flow_owners.is_empty() {
             for (line, (owner, top, height)) in emitted.into_iter().zip(emitted_meta.into_iter()) {
                 match owner {
@@ -2088,6 +2094,11 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                         bounds[1] = bounds[1].min(top);
                         bounds[2] = bounds[2].max(right);
                         bounds[3] = bounds[3].max(bottom);
+                        let count = owner_counts.entry(owner).or_insert(0);
+                        *count += 1;
+                        if *count == 1 {
+                            owner_single.insert(owner, (line.x, line.width, top, height));
+                        }
                         owner_lines.entry(owner).or_default().push(line);
                     }
                 }
@@ -2096,14 +2107,23 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             container_lines = emitted;
         }
         // 文本行盒与盒几何：按行内流里的 run 归属回填到各自文本节点行。
+        // 单行 owner 直接取行盒宽高，避免 (top+height)-top 绝对坐标相减引入 1 ulp 漂移。
         for (owner, lines) in owner_lines {
             let bounds = owner_bounds.get(&owner).copied().unwrap_or([0.0; 4]);
-            let rect = [
-                bounds[0],
-                bounds[1],
-                finite_nonneg(bounds[2] - bounds[0]),
-                finite_nonneg(bounds[3] - bounds[1]),
-            ];
+            let rect = if owner_counts.get(&owner).copied() == Some(1) {
+                let (x, width, top, height) = owner_single
+                    .get(&owner)
+                    .copied()
+                    .unwrap_or((bounds[0], 0.0, bounds[1], 0.0));
+                [x, top, finite_nonneg(width), finite_nonneg(height)]
+            } else {
+                [
+                    bounds[0],
+                    bounds[1],
+                    finite_nonneg(bounds[2] - bounds[0]),
+                    finite_nonneg(bounds[3] - bounds[1]),
+                ]
+            };
             self.set_out(owner, Some(BoxRecord { rect, content: rect, lines }));
             self.mark_touched(owner);
         }
@@ -2189,7 +2209,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         } else {
             self.lines_of.insert(index, container_lines);
         }
-        finite_nonneg(finite_or_zero(line_top) - finite_or_zero(cy))
+        finite_nonneg(used_height)
     }
 
     /// 块容器（自身文本/行内子盒与块级子盒混排）里各匿名行内块的最大内容宽：

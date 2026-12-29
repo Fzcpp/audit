@@ -12161,4 +12161,1974 @@ mod tests {
         relayout_now(&mut fresh);
         assert_outputs_bit_exact(&session, &fresh, "pseudo output reuse vs fresh full");
     }
+
+    // -----------------------------------------------------------------
+    // M126: deterministic fuzz / property parity for delta + reuse paths
+    // -----------------------------------------------------------------
+
+    struct M126Rng {
+        state: u64,
+    }
+
+    impl M126Rng {
+        fn new(seed: u64) -> Self {
+            Self {
+                state: (seed ^ 0x9E37_79B9_7F4A_7C15).max(1),
+            }
+        }
+
+        fn next_u64(&mut self) -> u64 {
+            let mut x = self.state;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.state = x;
+            x
+        }
+
+        fn below(&mut self, bound: u32) -> u32 {
+            if bound <= 1 {
+                0
+            } else {
+                (self.next_u64() % u64::from(bound)) as u32
+            }
+        }
+
+        fn chance(&mut self, numerator: u32, denominator: u32) -> bool {
+            self.below(denominator) < numerator
+        }
+    }
+
+    fn m126_text_input(text: &str, advances: &[f32], variant: u32) -> V2AbiTextRunInput {
+        let (ascent, descent, line_height) = match variant % 3 {
+            0 => (12.0f32, 4.0f32, 20.0f32),
+            1 => (18.0, 6.0, 26.0),
+            _ => (9.0, 3.0, 14.0),
+        };
+        V2AbiTextRunInput::utf8(text)
+            .with_advances(advances.to_vec())
+            .with_metrics(V2AbiTextMetrics {
+                ascent,
+                descent,
+                normal_line_height: line_height,
+                line_ascent: Some(ascent),
+                line_box_height: Some(line_height),
+                trim_width: None,
+                x_height: Some(ascent * 0.5),
+            })
+    }
+
+    fn m126_text_style(nowrap: bool) -> Vec<u32> {
+        let mut style = words();
+        set_display(&mut style, "inline-block");
+        set_line_height_px_test(&mut style, 20.0);
+        if nowrap {
+            set_enum_word(
+                &mut style,
+                crate::style::TYPED_STYLE_WORD_WHITE_SPACE,
+                &crate::style::TYPED_STYLE_WHITE_SPACE_KEYWORDS,
+                "nowrap",
+            );
+        }
+        style
+    }
+
+    fn m126_initial_styles() -> Vec<Vec<u32>> {
+        let mut box_style = block(60.0, 20.0);
+        box_style[crate::style::TYPED_STYLE_WORD_CLIP_SHAPE_REF] = 1;
+        let mut row_style = flex_row(180.0, 30.0);
+        row_style[crate::style::TYPED_STYLE_WORD_CLIP_SHAPE_REF] = 2;
+        let mut sticky = block(80.0, 24.0);
+        set_position(&mut sticky, "sticky");
+        set_px(
+            &mut sticky,
+            crate::style::TYPED_STYLE_WORD_TOP_UNIT,
+            crate::style::TYPED_STYLE_WORD_TOP_VALUE,
+            8.0,
+        );
+        set_px(
+            &mut sticky,
+            crate::style::TYPED_STYLE_WORD_LEFT_UNIT,
+            crate::style::TYPED_STYLE_WORD_LEFT_VALUE,
+            5.0,
+        );
+        let mut grid = words();
+        set_display(&mut grid, "grid");
+        set_width(&mut grid, 180.0);
+        let mut grid_item = words();
+        set_display(&mut grid_item, "block");
+        set_height(&mut grid_item, 15.0);
+        vec![
+            flex_column(240.0, 180.0),
+            auto_block(),
+            box_style,
+            row_style,
+            m126_text_style(false),
+            sticky,
+            grid,
+            grid_item,
+            bfc_block(24.0, 24.0),
+            m126_text_style(true),
+        ]
+    }
+
+    fn m126_random_style(rng: &mut M126Rng) -> Vec<u32> {
+        let w = 24.0 + (rng.below(12) as f32) * 11.0;
+        let h = 8.0 + (rng.below(10) as f32) * 4.25;
+        let mut style = match rng.below(8) {
+            0 => block(w, h),
+            1 => auto_block(),
+            2 => flex_row(w, h),
+            3 => flex_column(w, h),
+            4 => bfc_block(w, h),
+            5 => {
+                let mut value = words();
+                set_display(&mut value, "inline-block");
+                set_width(&mut value, w);
+                set_height(&mut value, h);
+                set_line_height_px_test(&mut value, 18.0);
+                value
+            }
+            6 => m126_text_style(rng.chance(1, 2)),
+            _ => {
+                let mut value = block(w, h);
+                set_padding(
+                    &mut value,
+                    (rng.below(4) as f32) * 1.5,
+                    (rng.below(4) as f32) * 1.5,
+                    (rng.below(4) as f32) * 1.5,
+                    (rng.below(4) as f32) * 1.5,
+                );
+                value
+            }
+        };
+        if rng.chance(1, 4) {
+            set_margin(
+                &mut style,
+                (rng.below(3) as f32) * 2.0,
+                (rng.below(3) as f32) * 2.0,
+                (rng.below(3) as f32) * 2.0,
+                (rng.below(3) as f32) * 2.0,
+            );
+        }
+        if rng.chance(1, 3) {
+            set_border(
+                &mut style,
+                rng.below(3) as f32,
+                rng.below(3) as f32,
+                rng.below(3) as f32,
+                rng.below(3) as f32,
+            );
+        }
+        if rng.chance(1, 3) {
+            style[crate::style::TYPED_STYLE_WORD_CLIP_SHAPE_REF] = rng.below(4);
+        }
+        if rng.chance(1, 4) {
+            set_enum_word(
+                &mut style,
+                TYPED_STYLE_WORD_OVERFLOW,
+                &TYPED_STYLE_OVERFLOW_KEYWORDS,
+                "hidden",
+            );
+        }
+        style
+    }
+
+    fn m126_clip_shapes(rng: &mut M126Rng) -> Vec<SymbolicClipShape> {
+        let radius = [8.0f32, 14.5, 22.0, 35.0][rng.below(4) as usize];
+        let inset = [1.5f32, 4.0, 8.25, 12.0][rng.below(4) as usize];
+        vec![
+            SymbolicClipShape::Circle {
+                radius: ShapeRadius::Length(ShapeLength::Px(radius)),
+                position: ShapePosition::center(),
+            },
+            SymbolicClipShape::Inset {
+                top: ShapeLength::Px(inset),
+                right: ShapeLength::Px(inset),
+                bottom: ShapeLength::Px(inset),
+                left: ShapeLength::Px(inset),
+                round: None,
+            },
+            SymbolicClipShape::Inset {
+                top: ShapeLength::Px(inset * 0.5),
+                right: ShapeLength::Px(inset * 1.5),
+                bottom: ShapeLength::Px(inset * 0.25),
+                left: ShapeLength::Px(inset),
+                round: None,
+            },
+        ]
+    }
+
+    fn m126_side_table_words(rng: &mut M126Rng, include_overflow: bool) -> Vec<u32> {
+        use crate::layout::side_tables::{
+            SIDE_FIELD_GRID_TEMPLATE_COLUMNS, SIDE_FIELD_TEXT_OVERFLOW,
+            SIDE_TEXT_OVERFLOW_ELLIPSIS, SIDE_TRACK_KIND_FR, SIDE_TRACK_KIND_LENGTH,
+            SIDE_UNIT_PX,
+        };
+        let first = [35.0f32, 60.0, 90.0, 120.0][rng.below(4) as usize];
+        let mut tracks = vec![2u32];
+        tracks.extend_from_slice(&[SIDE_TRACK_KIND_LENGTH, SIDE_UNIT_PX, first.to_bits()]);
+        tracks.extend_from_slice(&[SIDE_TRACK_KIND_FR, 1.0f32.to_bits()]);
+        let mut records: Vec<(u32, Vec<(u32, Vec<u32>)>)> = vec![(
+            6,
+            vec![(SIDE_FIELD_GRID_TEMPLATE_COLUMNS, tracks)],
+        )];
+        if include_overflow {
+            let advance = [6.0f32, 10.0, 14.0][rng.below(3) as usize];
+            records.push((
+                9,
+                vec![(
+                    SIDE_FIELD_TEXT_OVERFLOW,
+                    vec![SIDE_TEXT_OVERFLOW_ELLIPSIS, advance.to_bits()],
+                )],
+            ));
+        }
+        side_stream_abi(&records)
+    }
+
+    fn m126_initial_specs() -> Vec<ColSpec> {
+        vec![
+            spec(-1, 0, 100),
+            spec(0, 3, 101),
+            spec(1, 2, 102),
+            spec(1, 2, 103),
+            spec(0, 1, 104),
+            text_spec(4, 4, 105),
+            text_spec(4, 4, 106),
+            spec(0, 6, 107),
+            spec(7, 7, 108),
+            spec(7, 7, 109),
+            ColSpec {
+                parent: 0,
+                style_id: 5,
+                external: 110,
+                flags: V2NodeFlags::STICKY,
+            },
+            spec(0, 8, 111),
+            text_spec(11, 9, 112),
+        ]
+    }
+
+    fn m126_initial_session(rng: &mut M126Rng) -> V2AbiSession {
+        let styles = m126_initial_styles();
+        let specs = m126_initial_specs();
+        let mut columns = columns_from(&specs);
+        columns.text_run_id[5] = 0;
+        columns.text_run_id[6] = 1;
+        columns.text_run_id[12] = 1;
+        let mut h = header(specs.len() as u32, styles.len() as u32, 2);
+        h.viewport_w = 300.0;
+        h.viewport_h = 200.0;
+        let mut session = V2AbiSession::new();
+        session.set_tree(&h, columns, styles).unwrap();
+        session
+            .stage_text_run(0, m126_text_input("ab", &[10.0, 20.0], 0))
+            .unwrap();
+        session
+            .stage_text_run(1, m126_text_input("xyz", &[8.0, 9.0, 10.0], 0))
+            .unwrap();
+        session.set_clip_shapes(&m126_clip_shapes(rng)).unwrap();
+        session
+            .set_side_tables_words(&m126_side_table_words(rng, true))
+            .unwrap();
+        session
+    }
+
+    fn m126_random_text(rng: &mut M126Rng) -> (String, Vec<f32>) {
+        const ALPHABET: [char; 8] = ['a', 'b', 'c', 'X', 'Y', 'Z', '0', ' '];
+        let len = 1 + rng.below(6) as usize;
+        let mut text = String::new();
+        let mut advances = Vec::with_capacity(len);
+        for _ in 0..len {
+            text.push(ALPHABET[rng.below(8) as usize]);
+            advances.push(4.0 + (rng.below(13) as f32) * 0.75);
+        }
+        (text, advances)
+    }
+
+    fn m126_random_flags(rng: &mut M126Rng, text_run_count: u32) -> (u32, Option<u32>) {
+        const CHOICES: [u32; 12] = [
+            0,
+            V2NodeFlags::DISPLAY_NONE,
+            V2NodeFlags::FIXED,
+            V2NodeFlags::ABSOLUTE,
+            V2NodeFlags::STICKY,
+            V2NodeFlags::TRANSFORM_CB,
+            V2NodeFlags::HAS_TEXT,
+            V2NodeFlags::HAS_TEXT | V2NodeFlags::TRANSFORM_CB,
+            V2NodeFlags::HAS_TEXT | V2NodeFlags::FIRST_LINE,
+            V2NodeFlags::REPLACED_INTRINSIC,
+            V2NodeFlags::HAS_ORDER,
+            V2NodeFlags::STICKY | V2NodeFlags::FIXED,
+        ];
+        let flags = CHOICES[rng.below(CHOICES.len() as u32) as usize];
+        let run = if flags & V2NodeFlags::HAS_TEXT != 0 {
+            Some(rng.below(text_run_count.max(1)))
+        } else {
+            None
+        };
+        (flags, run)
+    }
+
+    fn m126_pseudo_spec(
+        rng: &mut M126Rng,
+        style_count: u32,
+        text_run_count: u32,
+    ) -> PseudoBoxSpec {
+        PseudoBoxSpec {
+            style_id: rng.below(style_count),
+            text_run_id: if rng.chance(1, 2) {
+                Some(rng.below(text_run_count.max(1)))
+            } else {
+                None
+            },
+            display_none: rng.chance(1, 6),
+            flags_extra: 0,
+            intrinsic_w: (rng.below(4) as f32) * 5.0,
+            intrinsic_h: (rng.below(4) as f32) * 4.0,
+        }
+    }
+
+    fn m126_line_slices(
+        session: &V2AbiSession,
+    ) -> Vec<Vec<[u8; V2_ABI_LINE_STRIDE_BYTES]>> {
+        let lines = session.output_lines();
+        session
+            .output_rows()
+            .iter()
+            .map(|row| {
+                let start = row.line_start as usize;
+                let end = start.saturating_add(row.line_count as usize);
+                lines
+                    .get(start..end)
+                    .map(|slice| slice.iter().map(|line| line.to_le_bytes()).collect())
+                    .unwrap_or_default()
+            })
+            .collect()
+    }
+
+    #[derive(Clone, Debug)]
+    struct M126OutputSnapshot {
+        row_bytes: Vec<[u8; V2_ABI_OUTPUT_STRIDE_BYTES]>,
+        line_slices: Vec<Vec<[u8; V2_ABI_LINE_STRIDE_BYTES]>>,
+        output_gens: Vec<u64>,
+        line_gens: Vec<u64>,
+        output_bytes: Vec<u8>,
+        lines_bytes: Vec<u8>,
+        sticky_bytes: Vec<u8>,
+        pseudo_bytes: Vec<u8>,
+        clip_words: Vec<u32>,
+    }
+
+    impl M126OutputSnapshot {
+        fn capture(session: &V2AbiSession) -> Self {
+            Self {
+                row_bytes: session
+                    .output_rows()
+                    .iter()
+                    .map(|row| row.to_le_bytes())
+                    .collect(),
+                line_slices: m126_line_slices(session),
+                output_gens: session.output_row_gen().to_vec(),
+                line_gens: session.line_gen().to_vec(),
+                output_bytes: session.output_bytes(),
+                lines_bytes: session.lines_bytes(),
+                sticky_bytes: session.sticky_row_bytes().to_vec(),
+                pseudo_bytes: session.pseudo_row_bytes().to_vec(),
+                clip_words: session.clip_table_words().to_vec(),
+            }
+        }
+    }
+
+    fn m126_check_report_and_snapshot(
+        session: &V2AbiSession,
+        report: &V2AbiRelayoutReport,
+        prev: Option<&M126OutputSnapshot>,
+        what: &str,
+    ) {
+        assert!(session.has_output(), "{what}: session has output");
+        let row_count = session.output_rows().len();
+        let changed = session.changed_output_rows();
+        assert_eq!(session.output_row_gen().len(), row_count, "{what}: output_row_gen len");
+        assert_eq!(session.line_gen().len(), row_count, "{what}: line_gen len");
+        assert_eq!(
+            session.output_bytes().len(),
+            32 + row_count * V2_ABI_OUTPUT_STRIDE_BYTES,
+            "{what}: output byte length"
+        );
+        assert_eq!(
+            session.lines_bytes().len(),
+            32 + session.output_lines().len() * V2_ABI_LINE_STRIDE_BYTES,
+            "{what}: line byte length"
+        );
+        assert_eq!(
+            report.output_changed_row_count as usize,
+            changed.len(),
+            "{what}: report changed count"
+        );
+        assert_eq!(
+            report.output_reused_row_count as usize,
+            row_count - changed.len(),
+            "{what}: report reused count"
+        );
+        assert_eq!(report.line_count as usize, session.output_lines().len(), "{what}");
+        assert_eq!(report.node_count as usize, session.node_count(), "{what}");
+        assert_eq!(report.output_generation, session.relayout_count(), "{what}");
+        assert_eq!(report.session_generation, session.session_generation(), "{what}");
+        assert_eq!(
+            report.touched_row_count as usize,
+            session.touched_rows().len(),
+            "{what}: touched count"
+        );
+        assert_eq!(report.bumped_row_count, report.touched_row_count, "{what}: bumped count");
+        for pair in changed.windows(2) {
+            assert!(pair[0] < pair[1], "{what}: changed rows strictly ascending");
+        }
+        assert!(
+            changed.iter().all(|&row| (row as usize) < row_count),
+            "{what}: changed rows in range"
+        );
+        let mut unique_touched = session.touched_rows().to_vec();
+        unique_touched.sort_unstable();
+        unique_touched.dedup();
+        assert_eq!(
+            unique_touched.len(),
+            session.touched_rows().len(),
+            "{what}: touched rows unique"
+        );
+        assert!(
+            session.touched_rows().iter().all(|&row| (row as usize) < session.node_count()),
+            "{what}: touched rows in range"
+        );
+
+        let current_row_bytes: Vec<[u8; V2_ABI_OUTPUT_STRIDE_BYTES]> = session
+            .output_rows()
+            .iter()
+            .map(|row| row.to_le_bytes())
+            .collect();
+        let current_slices = m126_line_slices(session);
+        match prev {
+            None => {
+                assert!(!report.output_reused, "{what}: first output cannot be reused");
+                assert_eq!(changed.len(), row_count, "{what}: first output all rows changed");
+                for row in 0..row_count {
+                    assert_eq!(session.output_row_gen()[row], 1, "{what}: first row gen");
+                    let expected_line_gen =
+                        if session.output_rows()[row].line_count > 0 { 1 } else { 0 };
+                    assert_eq!(
+                        session.line_gen()[row],
+                        expected_line_gen,
+                        "{what}: first line gen"
+                    );
+                }
+            }
+            Some(prev) => {
+                if report.output_reused {
+                    assert!(!report.driver_output_reused, "{what}: reused cannot also be driver");
+                    assert!(changed.is_empty(), "{what}: full reuse reports no changed rows");
+                    assert_eq!(session.output_bytes(), prev.output_bytes, "{what}: reused bytes");
+                    assert_eq!(session.lines_bytes(), prev.lines_bytes, "{what}: reused lines");
+                    assert_eq!(
+                        session.sticky_row_bytes(),
+                        prev.sticky_bytes.as_slice(),
+                        "{what}: reused sticky"
+                    );
+                    assert_eq!(
+                        session.pseudo_row_bytes(),
+                        prev.pseudo_bytes.as_slice(),
+                        "{what}: reused pseudo"
+                    );
+                    assert_eq!(
+                        session.clip_table_words(),
+                        prev.clip_words.as_slice(),
+                        "{what}: reused clip words"
+                    );
+                    assert_eq!(
+                        session.output_row_gen(),
+                        prev.output_gens.as_slice(),
+                        "{what}: reused output gens"
+                    );
+                    assert_eq!(
+                        session.line_gen(),
+                        prev.line_gens.as_slice(),
+                        "{what}: reused line gens"
+                    );
+                }
+                for row in 0..row_count {
+                    let in_changed = changed.binary_search(&(row as u32)).is_ok();
+                    let new_gen = session.output_row_gen()[row];
+                    let old_gen = prev.output_gens.get(row).copied();
+                    let old_row = prev.row_bytes.get(row);
+                    let row_changed = old_row != Some(&current_row_bytes[row]);
+                    let old_slice = prev.line_slices.get(row);
+                    let line_changed = old_slice.map(|s| s.as_slice()) != Some(current_slices[row].as_slice());
+                    match old_gen {
+                        Some(old_gen) => {
+                            if in_changed {
+                                assert_eq!(
+                                    new_gen,
+                                    old_gen + 1,
+                                    "{what}: changed row {row} output gen must bump by 1"
+                                );
+                            } else {
+                                assert_eq!(
+                                    new_gen, old_gen,
+                                    "{what}: unchanged row {row} output gen must stay"
+                                );
+                            }
+                            let old_line_gen = prev.line_gens.get(row).copied().unwrap_or(0);
+                            if line_changed {
+                                assert_eq!(
+                                    session.line_gen()[row],
+                                    old_line_gen + 1,
+                                    "{what}: line-changed row {row} line gen bump"
+                                );
+                            } else {
+                                assert_eq!(
+                                    session.line_gen()[row],
+                                    old_line_gen,
+                                    "{what}: unchanged row {row} line gen stay"
+                                );
+                            }
+                        }
+                        None => {
+                            assert!(in_changed, "{what}: new row {row} must be reported changed");
+                            assert_eq!(new_gen, 1, "{what}: new row {row} output gen");
+                        }
+                    }
+                    if row_changed || line_changed {
+                        assert!(
+                            in_changed,
+                            "{what}: row {row} bytes/lines changed must be in changed_output_rows"
+                        );
+                    }
+                    if !in_changed {
+                        assert_eq!(
+                            new_gen,
+                            old_gen.unwrap_or(0),
+                            "{what}: unreported row {row} output gen"
+                        );
+                        if let Some(old_row) = old_row {
+                            assert_eq!(
+                                *old_row, current_row_bytes[row],
+                                "{what}: unreported row {row} bytes must be identical"
+                            );
+                        }
+                        if let Some(old_slice) = old_slice {
+                            assert_eq!(
+                                old_slice.as_slice(),
+                                current_slices[row].as_slice(),
+                                "{what}: unreported row {row} lines must be identical"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn m126_assert_oracle(session: &mut V2AbiSession, what: &str) {
+        let mut fresh = fresh_oracle_from_state(session);
+        relayout_now(&mut fresh);
+        assert_eq!(
+            session.output_rows().len(),
+            fresh.output_rows().len(),
+            "{what}: oracle row count"
+        );
+        for row in 0..session.output_rows().len() {
+            let left = &session.output_rows()[row];
+            let right = &fresh.output_rows()[row];
+            assert_eq!(
+                left.to_le_bytes(),
+                right.to_le_bytes(),
+                "{what}: row {row} external {}/{} border {:?}/{:?} content {:?}/{:?} baseline {}/{} lines {}/{}",
+                left.external_node_id,
+                right.external_node_id,
+                left.rect_border,
+                right.rect_border,
+                left.rect_content,
+                right.rect_content,
+                left.baseline_y,
+                right.baseline_y,
+                left.line_count,
+                right.line_count
+            );
+        }
+        assert_outputs_bit_exact(session, &fresh, what);
+    }
+
+    #[test]
+    fn m126_fuzz_incremental_delta_sequence_matches_fresh_full_oracle() {
+        const SEEDS: [u64; 4] = [0x1260_0001, 0x1260_0002, 0x1260_00A5, 0x1260_0BEEF];
+        for &seed in &SEEDS {
+            let mut rng = M126Rng::new(seed);
+            let mut session = m126_initial_session(&mut rng);
+            let mut next_external: u32 = 5000;
+            let mut prev: Option<M126OutputSnapshot> = None;
+
+            let mut h = current_header(&session);
+            h.viewport_w = 300.0;
+            h.viewport_h = 200.0;
+            h.scroll_x = 0.0;
+            h.scroll_y = 0.0;
+            h.dpr = 1.0;
+            let first = session.relayout(&h, &[]).expect("initial fuzz relayout");
+            let what = format!("seed {seed:#x} initial");
+            m126_check_report_and_snapshot(&session, &first, prev.as_ref(), &what);
+            m126_assert_oracle(&mut session, &what);
+            prev = Some(M126OutputSnapshot::capture(&session));
+
+            for step in 1..=48u32 {
+                let roll = rng.below(100);
+                let mutation: &'static str;
+                if roll < 18 {
+                    mutation = "relayout-only";
+                } else if roll < 40 {
+                    let n = session.node_count();
+                    let text_run_count = session.text_run_count();
+                    let style_count = session.style_count() as u32;
+                    let patch_count = 1 + rng.below(3) as usize;
+                    let mut patches = Vec::with_capacity(patch_count);
+                    for _ in 0..patch_count {
+                        let row = rng.below(n as u32);
+                        let mut patch = V2NodePatch::at_row(row);
+                        match rng.below(8) {
+                            0 => {
+                                patch = patch.with_style_id(rng.below(style_count));
+                            }
+                            1 => {
+                                let (flags, run) = m126_random_flags(&mut rng, text_run_count);
+                                patch = patch.with_flags(flags);
+                                if let Some(run) = run {
+                                    patch = patch.with_text_run_id(run);
+                                }
+                            }
+                            2 => {
+                                patch = patch.with_text_run_id(rng.below(text_run_count.max(1)));
+                            }
+                            3 => {
+                                let choices = [0.0f32, 5.0, 12.5, 20.0, 33.5, -0.0, 48.0];
+                                let w = choices[rng.below(choices.len() as u32) as usize];
+                                let h = choices[rng.below(choices.len() as u32) as usize];
+                                patch = patch.with_intrinsic(w, h);
+                            }
+                            4 => {
+                                let cs = 1 + rng.below(3) as u16;
+                                let rs = 1 + rng.below(3) as u16;
+                                patch = patch.with_col_span(cs).with_row_span(rs);
+                            }
+                            5 => {
+                                patch = patch.with_external_node_id(next_external);
+                                next_external = next_external.wrapping_add(1).max(5000);
+                            }
+                            6 => {
+                                if row > 0 {
+                                    patch = patch.with_parent_index(rng.below(row) as i32);
+                                } else {
+                                    patch = patch.with_style_id(rng.below(style_count));
+                                }
+                            }
+                            _ => {
+                                let (flags, run) = m126_random_flags(&mut rng, text_run_count);
+                                patch = patch
+                                    .with_style_id(rng.below(style_count))
+                                    .with_flags(flags)
+                                    .with_intrinsic(
+                                        (rng.below(5) as f32) * 4.0,
+                                        (rng.below(5) as f32) * 3.0,
+                                    );
+                                if let Some(run) = run {
+                                    patch = patch.with_text_run_id(run);
+                                }
+                            }
+                        }
+                        patches.push(patch);
+                    }
+                    let delta = V2AbiDelta {
+                        node_patches: patches,
+                        ..Default::default()
+                    };
+                    session.apply_delta(delta).expect("fuzz node patch delta valid");
+                    mutation = "node-patch";
+                } else if roll < 53 {
+                    let style_count = session.style_count() as u32;
+                    let upsert_count = 1 + rng.below(2) as usize;
+                    let mut style_upserts = Vec::with_capacity(upsert_count);
+                    let mut next_new_style = style_count;
+                    for _ in 0..upsert_count {
+                        let id = if rng.chance(1, 4) {
+                            let id = next_new_style;
+                            next_new_style += 1;
+                            id
+                        } else {
+                            rng.below(style_count)
+                        };
+                        style_upserts.push((id, m126_random_style(&mut rng)));
+                    }
+                    let delta = V2AbiDelta {
+                        style_upserts,
+                        ..Default::default()
+                    };
+                    session.apply_delta(delta).expect("fuzz style delta valid");
+                    mutation = "style-upsert";
+                } else if roll < 64 {
+                    let text_run_count = session.text_run_count();
+                    let update_count = 1 + rng.below(2) as usize;
+                    let mut text_run_updates = Vec::with_capacity(update_count);
+                    for _ in 0..update_count {
+                        let run_id = rng.below(text_run_count.max(1));
+                        let (text, advances) = m126_random_text(&mut rng);
+                        let variant = rng.below(3);
+                        text_run_updates
+                            .push((run_id, m126_text_input(&text, &advances, variant)));
+                    }
+                    let grow = rng.chance(1, 4);
+                    let mut text_run_count_update = None;
+                    if grow {
+                        let next_id = text_run_count;
+                        let (text, advances) = m126_random_text(&mut rng);
+                        let variant = rng.below(3);
+                        text_run_updates
+                            .push((next_id, m126_text_input(&text, &advances, variant)));
+                        text_run_count_update = Some(next_id + 1);
+                    }
+                    let delta = V2AbiDelta {
+                        text_run_updates,
+                        text_run_count: text_run_count_update,
+                        ..Default::default()
+                    };
+                    session.apply_delta(delta).expect("fuzz text delta valid");
+                    mutation = "text-update";
+                } else if roll < 72 {
+                    let old_n = session.node_count();
+                    let text_run_count = session.text_run_count();
+                    let style_count = session.style_count() as u32;
+                    let append_count = 1 + rng.below(2) as usize;
+                    let mut append_rows = Vec::with_capacity(append_count);
+                    for i in 0..append_count {
+                        let parent = if i > 0 && rng.chance(1, 3) {
+                            (old_n + i - 1) as i32
+                        } else {
+                            rng.below(old_n as u32) as i32
+                        };
+                        let mut row = V2NewRow::child(parent, next_external)
+                            .with_style_id(rng.below(style_count));
+                        next_external = next_external.wrapping_add(1).max(5000);
+                        let (flags, run) = m126_random_flags(&mut rng, text_run_count);
+                        row = row.with_flags(flags);
+                        if let Some(run) = run {
+                            row = row.with_text_run_id(run);
+                        }
+                        let w = [0.0f32, 8.0, 16.0, 24.0][rng.below(4) as usize];
+                        let h = [0.0f32, 6.0, 12.0, 18.0][rng.below(4) as usize];
+                        row = row.with_intrinsic(w, h);
+                        row = row.with_spans(1 + rng.below(3) as u16, 1 + rng.below(2) as u16);
+                        append_rows.push(row);
+                    }
+                    let delta = V2AbiDelta {
+                        append_rows,
+                        ..Default::default()
+                    };
+                    session.apply_delta(delta).expect("fuzz append delta valid");
+                    mutation = "append-rows";
+                } else if roll < 80 {
+                    let columns = session.session().columns().clone();
+                    let n = columns.parent_index.len();
+                    let mut has_child = vec![false; n];
+                    for &parent in columns.parent_index.iter() {
+                        if parent >= 0 && (parent as usize) < n {
+                            has_child[parent as usize] = true;
+                        }
+                    }
+                    let leaves: Vec<u32> = (1..n as u32)
+                        .filter(|&row| !has_child[row as usize])
+                        .collect();
+                    if leaves.is_empty() {
+                        let id = rng.below(session.style_count() as u32);
+                        let delta = V2AbiDelta {
+                            style_upserts: vec![(id, m126_random_style(&mut rng))],
+                            ..Default::default()
+                        };
+                        session.apply_delta(delta).expect("fuzz fallback style valid");
+                        mutation = "style-upsert";
+                    } else {
+                        let first_leaf = leaves[rng.below(leaves.len() as u32) as usize];
+                        let mut picked = vec![first_leaf];
+                        if leaves.len() > 1 && rng.chance(1, 2) {
+                            let second = leaves[rng.below(leaves.len() as u32) as usize];
+                            if second != first_leaf {
+                                picked.push(second);
+                            }
+                        }
+                        let mut remove_rows = Vec::with_capacity(picked.len());
+                        for &row in &picked {
+                            if rng.chance(1, 2) {
+                                remove_rows.push(V2RowSelector::Row(row));
+                            } else {
+                                remove_rows.push(V2RowSelector::External(
+                                    columns.external_node_id[row as usize],
+                                ));
+                            }
+                        }
+                        let delta = V2AbiDelta {
+                            remove_rows,
+                            ..Default::default()
+                        };
+                        session.apply_delta(delta).expect("fuzz remove delta valid");
+                        mutation = "remove-rows";
+                    }
+                } else if roll < 88 {
+                    let n = session.node_count();
+                    let style_count = session.style_count() as u32;
+                    let text_run_count = session.text_run_count();
+                    if rng.chance(1, 5) {
+                        session.clear_pseudo_specs();
+                        mutation = "pseudo-clear";
+                    } else {
+                        let mut specs = vec![OriginPseudoSpecs::default(); n];
+                        let touch_count = 1 + rng.below(3.min(n as u32).max(1));
+                        for _ in 0..touch_count {
+                            let row = rng.below(n as u32) as usize;
+                            if rng.chance(1, 2) {
+                                specs[row].before =
+                                    Some(m126_pseudo_spec(&mut rng, style_count, text_run_count));
+                            }
+                            if rng.chance(1, 2) {
+                                specs[row].after =
+                                    Some(m126_pseudo_spec(&mut rng, style_count, text_run_count));
+                            }
+                        }
+                        session
+                            .set_pseudo_specs(&specs)
+                            .expect("fuzz pseudo specs valid");
+                        mutation = "pseudo-specs";
+                    }
+                } else if roll < 93 {
+                    if rng.chance(1, 2) {
+                        let shapes = m126_clip_shapes(&mut rng);
+                        session.set_clip_shapes(&shapes).unwrap();
+                        mutation = "clip-shapes";
+                    } else {
+                        let ref_id = 1 + rng.below(3);
+                        let shapes = m126_clip_shapes(&mut rng);
+                        session
+                            .set_clip_shape(ref_id, shapes[(ref_id - 1) as usize].clone())
+                            .unwrap();
+                        mutation = "clip-shape";
+                    }
+                } else if roll < 97 {
+                    let words = if rng.chance(1, 6) {
+                        Vec::new()
+                    } else {
+                        let include_overflow = rng.chance(2, 3);
+                        m126_side_table_words(&mut rng, include_overflow)
+                    };
+                    session.set_side_tables_words(&words).unwrap();
+                    mutation = "side-tables";
+                } else {
+                    let entries = [0usize, 1, 2, 3, 8, 4096][rng.below(6) as usize];
+                    let bytes = [0usize, 64, 200, 400, 1024, 2 * 1024 * 1024]
+                        [rng.below(6) as usize];
+                    session.set_measure_memo_budget(entries, bytes);
+                    mutation = "memo-budget";
+                }
+
+                let prev_header = current_header(&session);
+                let mut h = prev_header;
+                h.node_count = session.node_count() as u32;
+                h.style_count = session.style_count() as u32;
+                h.text_run_count = session.text_run_count();
+                let mode_roll = rng.below(100);
+                let mut dirty_rows: Vec<u32> = Vec::new();
+                let view_mode = if mode_roll < 48 {
+                    "same"
+                } else if mode_roll < 58 {
+                    let n = session.node_count();
+                    if n > 0 {
+                        dirty_rows.push(rng.below(n as u32));
+                        if rng.chance(1, 3) {
+                            dirty_rows.push(rng.below(n as u32));
+                        }
+                    }
+                    "dirty"
+                } else if mode_roll < 74 {
+                    h.scroll_x = ((rng.below(41) as f32) - 20.0) * 0.75;
+                    h.scroll_y = ((rng.below(41) as f32) - 20.0) * 0.75;
+                    "scroll"
+                } else if mode_roll < 81 {
+                    h.dpr = [0.5f32, 1.0, 1.25, 1.5, 2.0][rng.below(5) as usize];
+                    "dpr"
+                } else if mode_roll < 91 {
+                    h.viewport_w =
+                        [180.0f32, 200.0, 240.0, 280.0, 300.0, 320.0][rng.below(6) as usize];
+                    h.viewport_h =
+                        [140.0f32, 160.0, 180.0, 200.0, 220.0][rng.below(5) as usize];
+                    "viewport"
+                } else {
+                    h.viewport_w = [180.0f32, 240.0, 300.0, 320.0][rng.below(4) as usize];
+                    h.viewport_h = [140.0f32, 180.0, 200.0, 220.0][rng.below(4) as usize];
+                    h.scroll_x = ((rng.below(41) as f32) - 20.0) * 0.75;
+                    h.scroll_y = ((rng.below(41) as f32) - 20.0) * 0.75;
+                    h.dpr = [0.5f32, 1.0, 1.5, 2.0][rng.below(4) as usize];
+                    "all"
+                };
+
+                let what = format!(
+                    "seed {seed:#x} step {step} mutation={mutation} view={view_mode}"
+                );
+                let report = session
+                    .relayout(&h, &dirty_rows)
+                    .expect("fuzz relayout valid");
+                if mutation == "relayout-only" {
+                    let viewport_same = h.viewport_w.to_bits()
+                        == prev_header.viewport_w.to_bits()
+                        && h.viewport_h.to_bits() == prev_header.viewport_h.to_bits();
+                    let scroll_same = h.scroll_x.to_bits() == prev_header.scroll_x.to_bits()
+                        && h.scroll_y.to_bits() == prev_header.scroll_y.to_bits();
+                    let dpr_same = h.dpr.to_bits() == prev_header.dpr.to_bits();
+                    if viewport_same && scroll_same && dpr_same {
+                        assert!(report.output_reused, "{what}: identical relayout must full-reuse");
+                        assert!(
+                            !report.driver_output_reused,
+                            "{what}: full reuse must not count driver reuse"
+                        );
+                    } else if viewport_same {
+                        assert!(
+                            !report.output_reused,
+                            "{what}: output-side-only change cannot full-reuse"
+                        );
+                        assert!(
+                            report.driver_output_reused,
+                            "{what}: output-side-only change must reuse driver output"
+                        );
+                    } else {
+                        assert!(!report.output_reused, "{what}: viewport change not reused");
+                        assert!(
+                            !report.driver_output_reused,
+                            "{what}: viewport change must rerun driver"
+                        );
+                    }
+                }
+                m126_check_report_and_snapshot(&session, &report, prev.as_ref(), &what);
+                m126_assert_oracle(&mut session, &what);
+                prev = Some(M126OutputSnapshot::capture(&session));
+            }
+        }
+    }
+
+    #[test]
+    fn m126_inline_height_and_cache_reuse_are_translation_invariant() {
+        let mut text_style = words();
+        set_display(&mut text_style, "inline-block");
+        set_line_height_px_test(&mut text_style, 20.0);
+        let styles = vec![
+            flex_column(200.0, 120.0),
+            block(200.0, 13.7),
+            auto_block(),
+            text_style,
+        ];
+        let specs = [
+            spec(-1, 0, 100),
+            spec(0, 1, 101),
+            spec(0, 2, 102),
+            text_spec(2, 3, 103),
+        ];
+        let mut session = build_session_with(
+            styles,
+            &specs,
+            &[(0, m126_text_input("ab", &[10.0, 20.0], 0))],
+            1,
+            (300.0, 200.0),
+        );
+        relayout_now(&mut session);
+        let y1 = session.output_rows()[2].rect_border[1];
+        assert!(y1.fract() != 0.0, "container y must be fractional: {y1}");
+        let mut fresh1 = fresh_oracle_from_state(&session);
+        relayout_now(&mut fresh1);
+        assert_outputs_bit_exact(&session, &fresh1, "fractional inline rows initial");
+        let height_before = session.output_rows()[3].rect_border[3];
+
+        session
+            .apply_delta(V2AbiDelta {
+                style_upserts: vec![(1, block(200.0, 27.3))],
+                ..Default::default()
+            })
+            .expect("fractional style delta");
+        let report = relayout_now(&mut session);
+        assert!(!report.output_reused);
+        let y2 = session.output_rows()[2].rect_border[1];
+        assert_ne!(y2, y1, "container must move to a new fractional y");
+        assert_eq!(
+            session.output_rows()[3].rect_border[3],
+            height_before,
+            "inline-block height must be translation-invariant"
+        );
+        let mut fresh2 = fresh_oracle_from_state(&session);
+        relayout_now(&mut fresh2);
+        assert_outputs_bit_exact(&session, &fresh2, "fractional inline rows after origin shift");
+        assert_eq!(
+            session.output_rows()[3].to_le_bytes(),
+            fresh2.output_rows()[3].to_le_bytes(),
+            "baseline/height of inline-block text row must match fresh full bit-exact"
+        );
+    }
+
+    // ---- M126: measure memo budgets / LRU ----
+
+    fn m126_assert_memo_invariants(memo: &MeasureMemo, what: &str) {
+        assert_eq!(memo.entries.len(), memo.order.len(), "{what}: entries/order len");
+        let mut total = 0usize;
+        for (key, entry) in &memo.entries {
+            assert_eq!(
+                entry.weight_bytes,
+                measure_memo_weight(&entry.input),
+                "{what}: weight accounting"
+            );
+            assert!(entry.weight_bytes >= MEASURE_MEMO_ENTRY_OVERHEAD_BYTES);
+            total += entry.weight_bytes;
+            assert_eq!(
+                memo.order.get(&entry.tick),
+                Some(key),
+                "{what}: order maps entry tick back to key"
+            );
+        }
+        let ticks: Vec<u64> = memo.order.keys().copied().collect();
+        for pair in ticks.windows(2) {
+            assert!(pair[0] < pair[1], "{what}: order ticks strictly increasing");
+        }
+        assert_eq!(memo.bytes, total, "{what}: byte accounting");
+        assert!(memo.entries.len() <= memo.max_entries, "{what}: entry budget");
+        assert!(memo.bytes <= memo.max_bytes, "{what}: byte budget");
+        if memo.max_entries == 0 || memo.max_bytes == 0 {
+            assert!(memo.entries.is_empty(), "{what}: zero budget empties memo");
+        }
+        if memo.entries.is_empty() {
+            assert_eq!(memo.bytes, 0, "{what}: empty memo has zero bytes");
+        }
+        for (tick, key) in &memo.order {
+            assert_eq!(
+                memo.entries.get(key).map(|entry| entry.tick),
+                Some(*tick),
+                "{what}: order entry tick matches map"
+            );
+        }
+    }
+
+    #[test]
+    fn m126_measure_memo_lru_matches_reference_model() {
+        let key_of = |tag: u32| RowTextCacheKey {
+            run_id: tag,
+            run_gen: 0,
+            style_id: 0,
+            style_gen: 0,
+            font_asset_gen: 0,
+            header_font_asset_id: 0,
+            root_font_size_bits: 0,
+            side_tables_gen: 0,
+        };
+        let input_of = |text_len: usize, advance_len: usize| V2TextInput {
+            text: "x".repeat(text_len),
+            advances: vec![1.0f32; advance_len],
+            ascent: 12.0,
+            descent: 4.0,
+            normal_line_height: 20.0,
+            line_ascent: None,
+            line_box_height: None,
+            trim_width: None,
+            x_height: None,
+        };
+        for &seed in &[0x1261_0001u64, 0x1261_0002, 0x1261_0101, 0x1261_BEEF] {
+            let mut rng = M126Rng::new(seed);
+            let mut max_entries = 4usize;
+            let mut max_bytes = 512usize;
+            let mut memo = MeasureMemo::with_budget(max_entries, max_bytes);
+            let mut model: Vec<(u32, usize)> = Vec::new();
+            let mut model_bytes = 0usize;
+            let mut model_inserts = 0u64;
+            let mut model_evictions = 0u64;
+            for step in 0..400u32 {
+                let op = rng.below(10);
+                if op < 5 {
+                    let tag = rng.below(9);
+                    let input = input_of(rng.below(12) as usize, rng.below(8) as usize);
+                    let weight = measure_memo_weight(&input);
+                    memo.insert(key_of(tag), input, (12.0, 20.0), None);
+                    if !(max_entries == 0 || max_bytes == 0 || weight > max_bytes) {
+                        if let Some(pos) =
+                            model.iter().position(|(existing, _)| *existing == tag)
+                        {
+                            let (_, old_weight) = model.remove(pos);
+                            model_bytes -= old_weight;
+                        }
+                        while !model.is_empty()
+                            && (model.len() + 1 > max_entries
+                                || model_bytes + weight > max_bytes)
+                        {
+                            let (_, old_weight) = model.remove(0);
+                            model_bytes -= old_weight;
+                            model_evictions += 1;
+                        }
+                        if model.len() < max_entries && model_bytes + weight <= max_bytes {
+                            model.push((tag, weight));
+                            model_bytes += weight;
+                            model_inserts += 1;
+                        }
+                    }
+                } else if op < 9 {
+                    let tag = rng.below(9);
+                    let got = memo.get(&key_of(tag));
+                    let expected =
+                        if let Some(pos) = model.iter().position(|(existing, _)| *existing == tag) {
+                            let item = model.remove(pos);
+                            model.push(item);
+                            true
+                        } else {
+                            false
+                        };
+                    assert_eq!(got.is_some(), expected, "seed {seed:#x} step {step}: get {tag}");
+                } else if rng.chance(4, 5) {
+                    let entries = [0usize, 1, 2, 3, 4, 6][rng.below(6) as usize];
+                    let bytes = [0usize, 64, 120, 256, 512, 1024][rng.below(6) as usize];
+                    max_entries = entries;
+                    max_bytes = bytes;
+                    memo.set_budget(entries, bytes);
+                    while !model.is_empty() && (model.len() > max_entries || model_bytes > max_bytes)
+                    {
+                        let (_, old_weight) = model.remove(0);
+                        model_bytes -= old_weight;
+                        model_evictions += 1;
+                    }
+                } else {
+                    memo.clear();
+                    model.clear();
+                    model_bytes = 0;
+                }
+                let what = format!("seed {seed:#x} step {step}");
+                m126_assert_memo_invariants(&memo, &what);
+                assert_eq!(memo.bytes, model_bytes, "{what}: bytes vs model");
+                assert_eq!(memo.inserts, model_inserts, "{what}: inserts vs model");
+                assert_eq!(memo.evictions, model_evictions, "{what}: evictions vs model");
+                let memo_tags: Vec<u32> =
+                    memo.order.values().map(|key| key.run_id).collect();
+                let model_tags: Vec<u32> = model.iter().map(|(tag, _)| *tag).collect();
+                assert_eq!(memo_tags, model_tags, "{what}: LRU order vs model");
+            }
+        }
+    }
+
+    fn m126_memo_session_run(
+        seed: u64,
+    ) -> Vec<(u64, u64, V2AbiMeasureMemoStats, u32, u32, u32, u32)> {
+        let mut rng = M126Rng::new(seed);
+        let mut session = m126_initial_session(&mut rng);
+        let mut h = current_header(&session);
+        h.viewport_w = 300.0;
+        h.viewport_h = 200.0;
+        h.scroll_x = 0.0;
+        h.scroll_y = 0.0;
+        h.dpr = 1.0;
+        session.relayout(&h, &[]).expect("memo initial relayout");
+        let mut transcript = vec![(
+            session.state_hash(),
+            session.output_digest(),
+            session.measure_memo_stats(),
+            0u32,
+            0u32,
+            0u32,
+            0u32,
+        )];
+        for step in 0..64u32 {
+            let what = format!("memo seed {seed:#x} step {step}");
+            let roll = rng.below(100);
+            if roll < 18 {
+                let text_run_count = session.text_run_count();
+                let run_id = rng.below(text_run_count);
+                let (text, advances) = m126_random_text(&mut rng);
+                let variant = rng.below(3);
+                session
+                    .apply_delta(V2AbiDelta {
+                        text_run_updates: vec![(
+                            run_id,
+                            m126_text_input(&text, &advances, variant),
+                        )],
+                        ..Default::default()
+                    })
+                    .expect("memo text delta");
+            } else if roll < 30 {
+                let style_count = session.style_count() as u32;
+                let id = rng.below(style_count);
+                session
+                    .apply_delta(V2AbiDelta {
+                        style_upserts: vec![(id, m126_random_style(&mut rng))],
+                        ..Default::default()
+                    })
+                    .expect("memo style delta");
+            } else if roll < 45 {
+                let next_id = session.text_run_count();
+                let (text, advances) = m126_random_text(&mut rng);
+                let variant = rng.below(3);
+                session
+                    .apply_delta(V2AbiDelta {
+                        text_run_count: Some(next_id + 1),
+                        text_run_updates: vec![(
+                            next_id,
+                            m126_text_input(&text, &advances, variant),
+                        )],
+                        ..Default::default()
+                    })
+                    .expect("memo text grow delta");
+            } else if roll < 70 {
+                let entries = [0usize, 1, 2, 3, 5, 8, 4096][rng.below(7) as usize];
+                let bytes = [0usize, 50, 110, 140, 260, 520, 2 * 1024 * 1024]
+                    [rng.below(7) as usize];
+                let before = session.measure_memo_stats();
+                session.set_measure_memo_budget(entries, bytes);
+                let after = session.measure_memo_stats();
+                assert_eq!(after.max_entries, entries as u32, "{what}: budget entries");
+                assert_eq!(after.max_bytes, bytes as u32, "{what}: budget bytes");
+                assert!(after.entries <= before.entries, "{what}: shrink entries");
+                assert!(after.bytes <= before.bytes, "{what}: shrink bytes");
+                assert_eq!(
+                    after.evictions - before.evictions,
+                    u64::from(before.entries - after.entries),
+                    "{what}: shrink evictions"
+                );
+                assert_eq!(after.hits, before.hits, "{what}: shrink keeps hits");
+                assert_eq!(after.misses, before.misses, "{what}: shrink keeps misses");
+                assert_eq!(after.inserts, before.inserts, "{what}: shrink keeps inserts");
+                let caps = session.capabilities();
+                assert_eq!(caps.measure_memo_max_entries, entries as u32);
+                assert_eq!(caps.measure_memo_max_bytes, bytes as u32);
+            }
+            let mut h = current_header(&session);
+            h.node_count = session.node_count() as u32;
+            h.style_count = session.style_count() as u32;
+            h.text_run_count = session.text_run_count();
+            h.root_font_size = [8.0f32, 12.0, 16.0, 20.0, 24.0, 32.0][rng.below(6) as usize];
+            if rng.chance(1, 2) {
+                h.scroll_x = ((rng.below(21) as f32) - 10.0) * 0.5;
+                h.scroll_y = ((rng.below(21) as f32) - 10.0) * 0.5;
+            }
+            if rng.chance(1, 4) {
+                h.dpr = [0.5f32, 1.0, 1.5, 2.0][rng.below(4) as usize];
+            }
+            let report = session.relayout(&h, &[]).expect("memo relayout valid");
+            let text_rows = session
+                .session()
+                .columns()
+                .flags
+                .iter()
+                .filter(|&&flags| flags & V2NodeFlags::HAS_TEXT != 0)
+                .count() as u32;
+            assert_eq!(
+                report.text_rows_reused
+                    + report.text_rows_memo_hits
+                    + report.text_rows_memo_misses,
+                text_rows,
+                "{what}: row accounting"
+            );
+            assert_eq!(
+                report.text_rows_materialized, report.text_rows_memo_misses,
+                "{what}: misses materialize"
+            );
+            let memo = session.measure_memo_stats();
+            m126_assert_memo_invariants(&session.text_cache.memo, &what);
+            assert_eq!(
+                memo.entries as usize,
+                session.text_cache.memo.entries.len(),
+                "{what}: stats entries"
+            );
+            let cache_stats = session.cache_stats();
+            assert_eq!(cache_stats.text_rows_memo_hits, memo.hits, "{what}: hits");
+            assert_eq!(cache_stats.text_rows_memo_misses, memo.misses, "{what}: misses");
+            assert_eq!(
+                cache_stats.text_rows_materialized, memo.misses,
+                "{what}: materialized"
+            );
+            m126_assert_oracle(&mut session, &what);
+            transcript.push((
+                session.state_hash(),
+                session.output_digest(),
+                memo,
+                report.text_rows_reused,
+                report.text_rows_memo_hits,
+                report.text_rows_memo_misses,
+                report.text_rows_materialized,
+            ));
+        }
+        transcript
+    }
+
+    #[test]
+    fn m126_fuzz_memo_budget_lru_and_output_parity_is_deterministic() {
+        for &seed in &[0x1262_0001u64, 0x1262_0002, 0x1262_BEEF] {
+            let first = m126_memo_session_run(seed);
+            let second = m126_memo_session_run(seed);
+            assert_eq!(first, second, "seed {seed:#x}: deterministic memo transcript");
+        }
+    }
+
+    // ---- M126: atomic failure matrix ----
+
+    #[derive(Clone, Debug, PartialEq)]
+    struct M126AtomicSnapshot {
+        state_hash: u64,
+        output_digest: u64,
+        output_bytes: Vec<u8>,
+        lines_bytes: Vec<u8>,
+        sticky_bytes: Vec<u8>,
+        pseudo_bytes: Vec<u8>,
+        clip_words: Vec<u32>,
+        output_row_gen: Vec<u64>,
+        line_gen: Vec<u64>,
+        changed_output_rows: Vec<u32>,
+        touched_rows: Vec<u32>,
+        has_output: bool,
+        relayout_count: u64,
+        session_generation: u64,
+        font_asset_gen: u64,
+        side_tables_gen: u64,
+        clip_shapes_epoch: u64,
+        pseudo_specs_epoch: u64,
+        cache_stats: V2AbiCacheStats,
+        memo_stats: V2AbiMeasureMemoStats,
+        capabilities: V2AbiCapabilities,
+    }
+
+    fn m126_atomic_snapshot(session: &V2AbiSession) -> M126AtomicSnapshot {
+        M126AtomicSnapshot {
+            state_hash: session.state_hash(),
+            output_digest: session.output_digest(),
+            output_bytes: session.output_bytes(),
+            lines_bytes: session.lines_bytes(),
+            sticky_bytes: session.sticky_row_bytes().to_vec(),
+            pseudo_bytes: session.pseudo_row_bytes().to_vec(),
+            clip_words: session.clip_table_words().to_vec(),
+            output_row_gen: session.output_row_gen().to_vec(),
+            line_gen: session.line_gen().to_vec(),
+            changed_output_rows: session.changed_output_rows().to_vec(),
+            touched_rows: session.touched_rows().to_vec(),
+            has_output: session.has_output(),
+            relayout_count: session.relayout_count(),
+            session_generation: session.session_generation(),
+            font_asset_gen: session.font_asset_gen,
+            side_tables_gen: session.side_tables_gen,
+            clip_shapes_epoch: session.clip_shapes_epoch,
+            pseudo_specs_epoch: session.pseudo_specs_epoch,
+            cache_stats: session.cache_stats(),
+            memo_stats: session.measure_memo_stats(),
+            capabilities: session.capabilities(),
+        }
+    }
+
+    fn m126_assert_rejected_keeps_state<F>(
+        session: &mut V2AbiSession,
+        what: &str,
+        op: F,
+    ) where
+        F: FnOnce(&mut V2AbiSession) -> bool,
+    {
+        let before = m126_atomic_snapshot(session);
+        assert!(op(session), "{what}: expected rejection");
+        let after = m126_atomic_snapshot(session);
+        assert_eq!(
+            after, before,
+            "{what}: rejected operation must leave observable state bit-identical"
+        );
+        relayout_now(session);
+        m126_assert_oracle(session, what);
+    }
+
+    #[test]
+    fn m126_atomic_failure_preserves_observable_state_and_recovers() {
+        let mut rng = M126Rng::new(0x1263_0001);
+        let mut session = m126_initial_session(&mut rng);
+        let mut h = current_header(&session);
+        h.viewport_w = 300.0;
+        h.viewport_h = 200.0;
+        h.scroll_x = 0.0;
+        h.scroll_y = 0.0;
+        h.dpr = 1.0;
+        session.relayout(&h, &[]).expect("atomic baseline relayout");
+        m126_assert_oracle(&mut session, "atomic baseline");
+
+        let n = session.node_count() as u32;
+        let style_count = session.style_count() as u32;
+        let text_run_count = session.text_run_count();
+        let base_h = current_header(&session);
+        let base_columns = session.session().columns().clone();
+        let base_styles: Vec<Vec<u32>> = (0..session.style_count())
+            .map(|id| {
+                session
+                    .session()
+                    .style_raw_words(id as u32)
+                    .expect("style present")
+                    .to_vec()
+            })
+            .collect();
+        let valid_run = m126_text_input("ab", &[7.0, 8.0], 0);
+        let short_advances = m126_text_input("ab", &[7.0], 0);
+        let negative_advances = m126_text_input("ab", &[-1.0, 8.0], 0);
+        let invalid_utf8 = V2AbiTextRunInput {
+            encoding: V2AbiTextEncoding::Utf8,
+            bytes: vec![0xFF, 0xFE],
+            font_asset_id: None,
+            font_size_px: None,
+            apply_kerning: true,
+            advances: None,
+            metrics: None,
+        };
+        let invalid_metrics = V2AbiTextRunInput::utf8("ab")
+            .with_advances(vec![5.0, 5.0])
+            .with_metrics(V2AbiTextMetrics {
+                ascent: f32::NAN,
+                descent: 4.0,
+                normal_line_height: 20.0,
+                line_ascent: None,
+                line_box_height: None,
+                trim_width: None,
+                x_height: None,
+            });
+        let mut bad_style_words = words();
+        bad_style_words[TYPED_STYLE_WORD_DISPLAY] = 9999;
+        let bad_style_words_2 = bad_style_words.clone();
+        let bad_style_words_3 = bad_style_words.clone();
+        let circle_shape = m126_clip_shapes(&mut rng)[0].clone();
+        let circle_shape_2 = circle_shape.clone();
+
+        m126_assert_rejected_keeps_state(&mut session, "style delete", |s| {
+            matches!(
+                s.apply_delta(V2AbiDelta {
+                    style_deletes: vec![0],
+                    ..Default::default()
+                }),
+                Err(V2AbiError::StyleDeleteUnsupported { style_id: 0 })
+            )
+        });
+        m126_assert_rejected_keeps_state(&mut session, "style upsert length", |s| {
+            matches!(
+                s.apply_delta(V2AbiDelta {
+                    style_upserts: vec![(1, vec![0u32; 127])],
+                    ..Default::default()
+                }),
+                Err(V2AbiError::StyleRecordLength { style_id: 1, words: 127, .. })
+            )
+        });
+        m126_assert_rejected_keeps_state(&mut session, "style upsert decode", |s| {
+            matches!(
+                s.apply_delta(V2AbiDelta {
+                    style_upserts: vec![(3, bad_style_words_2.clone())],
+                    ..Default::default()
+                }),
+                Err(V2AbiError::StyleDecode { style_id: 3, .. })
+            )
+        });
+        m126_assert_rejected_keeps_state(&mut session, "style upsert out of range", |s| {
+            matches!(
+                s.apply_delta(V2AbiDelta {
+                    style_upserts: vec![(style_count + 3, block(10.0, 10.0))],
+                    ..Default::default()
+                }),
+                Err(V2AbiError::Session(V2SessionError::StyleUpdateOutOfRange { .. }))
+            )
+        });
+        m126_assert_rejected_keeps_state(&mut session, "patch row out of range", |s| {
+            matches!(
+                s.apply_delta(V2AbiDelta {
+                    node_patches: vec![V2NodePatch::at_row(n)],
+                    ..Default::default()
+                }),
+                Err(V2AbiError::Session(V2SessionError::RowOutOfRange { .. }))
+            )
+        });
+        m126_assert_rejected_keeps_state(&mut session, "patch external unknown", |s| {
+            matches!(
+                s.apply_delta(V2AbiDelta {
+                    node_patches: vec![V2NodePatch::at_external(99_999)],
+                    ..Default::default()
+                }),
+                Err(V2AbiError::Session(V2SessionError::UnknownExternalNodeId { .. }))
+            )
+        });
+        m126_assert_rejected_keeps_state(&mut session, "patch style out of range", |s| {
+            matches!(
+                s.apply_delta(V2AbiDelta {
+                    node_patches: vec![V2NodePatch::at_row(2).with_style_id(style_count)],
+                    ..Default::default()
+                }),
+                Err(V2AbiError::Tree(
+                    V2TreeError::StyleIdOutOfRange { .. }
+                ))
+            )
+        });
+        m126_assert_rejected_keeps_state(&mut session, "patch unknown flags", |s| {
+            matches!(
+                s.apply_delta(V2AbiDelta {
+                    node_patches: vec![V2NodePatch::at_row(2).with_flags(1 << 20)],
+                    ..Default::default()
+                }),
+                Err(V2AbiError::Tree(
+                    V2TreeError::UnknownFlags { .. }
+                ))
+            )
+        });
+        m126_assert_rejected_keeps_state(&mut session, "patch negative intrinsic", |s| {
+            matches!(
+                s.apply_delta(V2AbiDelta {
+                    node_patches: vec![V2NodePatch::at_row(2).with_intrinsic(-1.0, 0.0)],
+                    ..Default::default()
+                }),
+                Err(V2AbiError::Tree(
+                    V2TreeError::NegativeIntrinsic { .. }
+                ))
+            )
+        });
+        m126_assert_rejected_keeps_state(&mut session, "patch NaN intrinsic", |s| {
+            matches!(
+                s.apply_delta(V2AbiDelta {
+                    node_patches: vec![V2NodePatch::at_row(2).with_intrinsic(f32::NAN, 0.0)],
+                    ..Default::default()
+                }),
+                Err(V2AbiError::Tree(
+                    V2TreeError::NonFiniteIntrinsic { .. }
+                ))
+            )
+        });
+        m126_assert_rejected_keeps_state(&mut session, "patch zero span", |s| {
+            matches!(
+                s.apply_delta(V2AbiDelta {
+                    node_patches: vec![V2NodePatch::at_row(2).with_col_span(0)],
+                    ..Default::default()
+                }),
+                Err(V2AbiError::Tree(
+                    V2TreeError::InvalidSpan { .. }
+                ))
+            )
+        });
+        m126_assert_rejected_keeps_state(&mut session, "patch text run out of range", |s| {
+            matches!(
+                s.apply_delta(V2AbiDelta {
+                    node_patches: vec![V2NodePatch::at_row(2).with_text_run_id(text_run_count)],
+                    ..Default::default()
+                }),
+                Err(V2AbiError::Session(V2SessionError::TextRunIdOutOfRange { .. }))
+            )
+        });
+        m126_assert_rejected_keeps_state(&mut session, "patch parent out of range", |s| {
+            matches!(
+                s.apply_delta(V2AbiDelta {
+                    node_patches: vec![V2NodePatch::at_row(2).with_parent_index(9999)],
+                    ..Default::default()
+                }),
+                Err(V2AbiError::Tree(
+                    V2TreeError::ParentOutOfRange { .. }
+                ))
+            )
+        });
+        m126_assert_rejected_keeps_state(&mut session, "patch self cycle", |s| {
+            matches!(
+                s.apply_delta(V2AbiDelta {
+                    node_patches: vec![V2NodePatch::at_row(2)
+                        .with_parent_index(2)],
+                    ..Default::default()
+                }),
+                Err(V2AbiError::Tree(
+                    V2TreeError::CycleDetected { .. }
+                ))
+            )
+        });
+        m126_assert_rejected_keeps_state(&mut session, "append duplicate external", |s| {
+            matches!(
+                s.apply_delta(V2AbiDelta {
+                    append_rows: vec![V2NewRow::child(0, base_columns.external_node_id[0])],
+                    ..Default::default()
+                }),
+                Err(V2AbiError::Tree(
+                    V2TreeError::DuplicateExternalId(_)
+                ))
+            )
+        });
+        m126_assert_rejected_keeps_state(&mut session, "append style out of range", |s| {
+            matches!(
+                s.apply_delta(V2AbiDelta {
+                    append_rows: vec![V2NewRow::child(0, 90_000).with_style_id(style_count)],
+                    ..Default::default()
+                }),
+                Err(V2AbiError::Tree(
+                    V2TreeError::StyleIdOutOfRange { .. }
+                ))
+            )
+        });
+        m126_assert_rejected_keeps_state(&mut session, "append unknown flags", |s| {
+            matches!(
+                s.apply_delta(V2AbiDelta {
+                    append_rows: vec![V2NewRow::child(0, 90_001).with_flags(1 << 20)],
+                    ..Default::default()
+                }),
+                Err(V2AbiError::Tree(
+                    V2TreeError::UnknownFlags { .. }
+                ))
+            )
+        });
+        m126_assert_rejected_keeps_state(&mut session, "append parent out of range", |s| {
+            matches!(
+                s.apply_delta(V2AbiDelta {
+                    append_rows: vec![V2NewRow::child(9999, 90_002)],
+                    ..Default::default()
+                }),
+                Err(V2AbiError::Tree(
+                    V2TreeError::ParentOutOfRange { .. }
+                ))
+            )
+        });
+        m126_assert_rejected_keeps_state(&mut session, "append zero span", |s| {
+            matches!(
+                s.apply_delta(V2AbiDelta {
+                    append_rows: vec![V2NewRow::child(0, 90_003).with_spans(0, 1)],
+                    ..Default::default()
+                }),
+                Err(V2AbiError::Tree(
+                    V2TreeError::InvalidSpan { .. }
+                ))
+            )
+        });
+        m126_assert_rejected_keeps_state(&mut session, "append text run out of range", |s| {
+            matches!(
+                s.apply_delta(V2AbiDelta {
+                    append_rows: vec![V2NewRow::child(0, 90_004)
+                        .with_text_run_id(text_run_count)],
+                    ..Default::default()
+                }),
+                Err(V2AbiError::Session(V2SessionError::TextRunIdOutOfRange { .. }))
+            )
+        });
+        m126_assert_rejected_keeps_state(&mut session, "remove row out of range", |s| {
+            matches!(
+                s.apply_delta(V2AbiDelta {
+                    remove_rows: vec![V2RowSelector::Row(n)],
+                    ..Default::default()
+                }),
+                Err(V2AbiError::Session(V2SessionError::RowOutOfRange { .. }))
+            )
+        });
+        m126_assert_rejected_keeps_state(&mut session, "remove external unknown", |s| {
+            matches!(
+                s.apply_delta(V2AbiDelta {
+                    remove_rows: vec![V2RowSelector::External(99_999)],
+                    ..Default::default()
+                }),
+                Err(V2AbiError::Session(V2SessionError::UnknownExternalNodeId { .. }))
+            )
+        });
+        m126_assert_rejected_keeps_state(&mut session, "remove row with children", |s| {
+            matches!(
+                s.apply_delta(V2AbiDelta {
+                    remove_rows: vec![V2RowSelector::Row(0)],
+                    ..Default::default()
+                }),
+                Err(V2AbiError::Session(V2SessionError::RemoveRowHasChildren { .. }))
+            )
+        });
+        m126_assert_rejected_keeps_state(&mut session, "text advance count", |s| {
+            matches!(
+                s.apply_delta(V2AbiDelta {
+                    text_run_updates: vec![(0, short_advances.clone())],
+                    ..Default::default()
+                }),
+                Err(V2AbiError::TextAdvanceCount { .. })
+            )
+        });
+        m126_assert_rejected_keeps_state(&mut session, "text invalid utf8", |s| {
+            matches!(
+                s.apply_delta(V2AbiDelta {
+                    text_run_updates: vec![(0, invalid_utf8.clone())],
+                    ..Default::default()
+                }),
+                Err(V2AbiError::TextDecode { .. })
+            )
+        });
+        m126_assert_rejected_keeps_state(&mut session, "text negative advance", |s| {
+            matches!(
+                s.apply_delta(V2AbiDelta {
+                    text_run_updates: vec![(0, negative_advances.clone())],
+                    ..Default::default()
+                }),
+                Err(V2AbiError::TextInputInvalid { field: "advances", .. })
+            )
+        });
+        m126_assert_rejected_keeps_state(&mut session, "text NaN metric", |s| {
+            matches!(
+                s.apply_delta(V2AbiDelta {
+                    text_run_updates: vec![(0, invalid_metrics.clone())],
+                    ..Default::default()
+                }),
+                Err(V2AbiError::TextInputInvalid { field: "ascent", .. })
+            )
+        });
+        m126_assert_rejected_keeps_state(&mut session, "text run out of range", |s| {
+            matches!(
+                s.apply_delta(V2AbiDelta {
+                    text_run_updates: vec![(text_run_count, valid_run.clone())],
+                    ..Default::default()
+                }),
+                Err(V2AbiError::TextRunOutOfRange { .. })
+            )
+        });
+        m126_assert_rejected_keeps_state(&mut session, "text run count shrink", |s| {
+            matches!(
+                s.apply_delta(V2AbiDelta {
+                    text_run_count: Some(1),
+                    ..Default::default()
+                }),
+                Err(V2AbiError::Session(V2SessionError::TextRunIdOutOfRange { .. }))
+            )
+        });
+        m126_assert_rejected_keeps_state(&mut session, "multi-op rollback", |s| {
+            matches!(
+                s.apply_delta(V2AbiDelta {
+                    node_patches: vec![V2NodePatch::at_row(2).with_style_id(1)],
+                    append_rows: vec![V2NewRow::child(0, base_columns.external_node_id[0])],
+                    ..Default::default()
+                }),
+                Err(V2AbiError::Tree(
+                    V2TreeError::DuplicateExternalId(_)
+                ))
+            )
+        });
+        {
+            let mut dup_cols = base_columns.clone();
+            dup_cols.external_node_id[1] = dup_cols.external_node_id[0];
+            m126_assert_rejected_keeps_state(&mut session, "replace tree duplicate external", |s| {
+                matches!(
+                    s.apply_delta(V2AbiDelta {
+                        replace_tree: Some(dup_cols.clone()),
+                        ..Default::default()
+                    }),
+                    Err(V2AbiError::Tree(
+                        V2TreeError::DuplicateExternalId(_)
+                    ))
+                )
+            });
+        }
+        {
+            let mut short_cols = base_columns.clone();
+            short_cols.parent_index.pop();
+            m126_assert_rejected_keeps_state(&mut session, "replace tree length mismatch", |s| {
+                matches!(
+                    s.apply_delta(V2AbiDelta {
+                        replace_tree: Some(short_cols.clone()),
+                        ..Default::default()
+                    }),
+                    Err(V2AbiError::Tree(
+                        V2TreeError::LengthMismatch { .. }
+                    ))
+                )
+            });
+        }
+        m126_assert_rejected_keeps_state(&mut session, "set_tree node count mismatch", |s| {
+            let mut bad = base_h;
+            bad.node_count = n + 1;
+            matches!(
+                s.set_tree(&bad, base_columns.clone(), base_styles.clone()),
+                Err(V2AbiError::HeaderCountMismatch { field: "node_count", .. })
+            )
+        });
+        m126_assert_rejected_keeps_state(&mut session, "set_tree style record length", |s| {
+            let mut bad_styles = base_styles.clone();
+            bad_styles[0] = vec![0u32; 127];
+            matches!(
+                s.set_tree(&base_h, base_columns.clone(), bad_styles),
+                Err(V2AbiError::StyleRecordLength { style_id: 0, words: 127, .. })
+            )
+        });
+        m126_assert_rejected_keeps_state(&mut session, "set_tree duplicate external", |s| {
+            let mut bad_cols = base_columns.clone();
+            bad_cols.external_node_id[1] = bad_cols.external_node_id[0];
+            matches!(
+                s.set_tree(&base_h, bad_cols, base_styles.clone()),
+                Err(V2AbiError::Tree(V2TreeError::DuplicateExternalId(_)))
+            )
+        });
+        m126_assert_rejected_keeps_state(&mut session, "set_pseudo_specs too many", |s| {
+            let specs = vec![OriginPseudoSpecs::default(); n as usize + 1];
+            matches!(
+                s.set_pseudo_specs(&specs),
+                Err(V2AbiError::InvalidRecord { what: "pseudo_spec_count", .. })
+            )
+        });
+        m126_assert_rejected_keeps_state(&mut session, "set_pseudo_specs style range", |s| {
+            let mut specs = vec![OriginPseudoSpecs::default(); n as usize];
+            specs[0].before = Some(PseudoBoxSpec {
+                style_id: style_count + 2,
+                text_run_id: None,
+                display_none: false,
+                flags_extra: 0,
+                intrinsic_w: 0.0,
+                intrinsic_h: 0.0,
+            });
+            matches!(
+                s.set_pseudo_specs(&specs),
+                Err(V2AbiError::Pseudo(
+                    crate::layout::pseudo_box::PseudoBoxError::StyleIdOutOfRange { .. }
+                ))
+            )
+        });
+        m126_assert_rejected_keeps_state(&mut session, "set_pseudo_specs sentinel run", |s| {
+            let mut specs = vec![OriginPseudoSpecs::default(); n as usize];
+            specs[0].after = Some(PseudoBoxSpec {
+                style_id: 0,
+                text_run_id: Some(NONE_TEXT_RUN),
+                display_none: false,
+                flags_extra: 0,
+                intrinsic_w: 0.0,
+                intrinsic_h: 0.0,
+            });
+            matches!(
+                s.set_pseudo_specs(&specs),
+                Err(V2AbiError::Pseudo(
+                    crate::layout::pseudo_box::PseudoBoxError::InvalidTextRunId { .. }
+                ))
+            )
+        });
+        m126_assert_rejected_keeps_state(&mut session, "set_side_tables bad stream", |s| {
+            matches!(
+                s.set_side_tables_words(&[1, 2, 3, 4]),
+                Err(V2AbiError::InvalidRecord { what: "side_tables", .. })
+            )
+        });
+        m126_assert_rejected_keeps_state(&mut session, "set_clip_shape zero ref", |s| {
+            matches!(
+                s.set_clip_shape(0, circle_shape.clone()),
+                Err(V2AbiError::InvalidRecord { what: "clip_shape_ref", value: 0 })
+            )
+        });
+        m126_assert_rejected_keeps_state(&mut session, "set_clip_shape max ref", |s| {
+            matches!(
+                s.set_clip_shape(u32::MAX, circle_shape_2.clone()),
+                Err(V2AbiError::InvalidRecord { what: "clip_shape_ref", value: u32::MAX })
+            )
+        });
+        m126_assert_rejected_keeps_state(&mut session, "register font asset bad id", |s| {
+            matches!(
+                s.register_font_asset(u32::MAX, b"junk"),
+                Err(V2AbiError::InvalidFontAssetId { font_asset_id: u32::MAX })
+            )
+        });
+        m126_assert_rejected_keeps_state(&mut session, "register font chain empty", |s| {
+            matches!(
+                s.register_font_chain(7, Vec::<FontAsset>::new()),
+                Err(V2AbiError::EmptyFontChain { font_asset_id: 7 })
+            )
+        });
+        m126_assert_rejected_keeps_state(&mut session, "register font asset decode", |s| {
+            matches!(
+                s.register_font_asset(7, b"not a font asset"),
+                Err(V2AbiError::FontAssetDecode { font_asset_id: 7, .. })
+            )
+        });
+        m126_assert_rejected_keeps_state(&mut session, "relayout abi version", |s| {
+            let mut bad = base_h;
+            bad.abi_version = 1;
+            matches!(s.relayout(&bad, &[]), Err(V2AbiError::InvalidAbiVersion { .. }))
+        });
+        m126_assert_rejected_keeps_state(&mut session, "relayout unknown flags", |s| {
+            let mut bad = base_h;
+            bad.flags |= 1 << 31;
+            matches!(s.relayout(&bad, &[]), Err(V2AbiError::UnknownHeaderFlags { .. }))
+        });
+        m126_assert_rejected_keeps_state(&mut session, "relayout viewport zero", |s| {
+            let mut bad = base_h;
+            bad.viewport_w = 0.0;
+            matches!(s.relayout(&bad, &[]), Err(V2AbiError::InvalidViewport { .. }))
+        });
+        m126_assert_rejected_keeps_state(&mut session, "relayout viewport negative", |s| {
+            let mut bad = base_h;
+            bad.viewport_h = -5.0;
+            matches!(s.relayout(&bad, &[]), Err(V2AbiError::InvalidViewport { .. }))
+        });
+        m126_assert_rejected_keeps_state(&mut session, "relayout viewport NaN", |s| {
+            let mut bad = base_h;
+            bad.viewport_w = f32::NAN;
+            matches!(s.relayout(&bad, &[]), Err(V2AbiError::InvalidViewport { .. }))
+        });
+        m126_assert_rejected_keeps_state(&mut session, "relayout viewport infinite", |s| {
+            let mut bad = base_h;
+            bad.viewport_h = f32::INFINITY;
+            matches!(s.relayout(&bad, &[]), Err(V2AbiError::InvalidViewport { .. }))
+        });
+        m126_assert_rejected_keeps_state(&mut session, "relayout scroll NaN", |s| {
+            let mut bad = base_h;
+            bad.scroll_x = f32::NAN;
+            matches!(s.relayout(&bad, &[]), Err(V2AbiError::InvalidScroll { .. }))
+        });
+        m126_assert_rejected_keeps_state(&mut session, "relayout dpr zero", |s| {
+            let mut bad = base_h;
+            bad.dpr = 0.0;
+            matches!(s.relayout(&bad, &[]), Err(V2AbiError::InvalidDpr { .. }))
+        });
+        m126_assert_rejected_keeps_state(&mut session, "relayout dpr NaN", |s| {
+            let mut bad = base_h;
+            bad.dpr = f32::NAN;
+            matches!(s.relayout(&bad, &[]), Err(V2AbiError::InvalidDpr { .. }))
+        });
+        m126_assert_rejected_keeps_state(&mut session, "relayout root font zero", |s| {
+            let mut bad = base_h;
+            bad.root_font_size = 0.0;
+            matches!(s.relayout(&bad, &[]), Err(V2AbiError::InvalidRootFontSize { .. }))
+        });
+        m126_assert_rejected_keeps_state(&mut session, "relayout root font NaN", |s| {
+            let mut bad = base_h;
+            bad.root_font_size = f32::NAN;
+            matches!(s.relayout(&bad, &[]), Err(V2AbiError::InvalidRootFontSize { .. }))
+        });
+        m126_assert_rejected_keeps_state(&mut session, "relayout node count mismatch", |s| {
+            let mut bad = base_h;
+            bad.node_count = n + 1;
+            matches!(
+                s.relayout(&bad, &[]),
+                Err(V2AbiError::HeaderCountMismatch { field: "node_count", .. })
+            )
+        });
+        m126_assert_rejected_keeps_state(&mut session, "relayout style count mismatch", |s| {
+            let mut bad = base_h;
+            bad.style_count = style_count + 1;
+            matches!(
+                s.relayout(&bad, &[]),
+                Err(V2AbiError::HeaderCountMismatch { field: "style_count", .. })
+            )
+        });
+        m126_assert_rejected_keeps_state(&mut session, "relayout text run count mismatch", |s| {
+            let mut bad = base_h;
+            bad.text_run_count = text_run_count + 1;
+            matches!(
+                s.relayout(&bad, &[]),
+                Err(V2AbiError::HeaderCountMismatch { field: "text_run_count", .. })
+            )
+        });
+        m126_assert_rejected_keeps_state(&mut session, "relayout dirty row out of range", |s| {
+            matches!(
+                s.relayout(&base_h, &[n]),
+                Err(V2AbiError::Tree(V2TreeError::DirtyRowOutOfRange { row, .. })) if row == n
+            )
+        });
+
+        // Relayout error from a missing staged run: capture state *after* the explicit
+        // remove_text_run mutation, then require the failed relayout to leave it unchanged.
+        session.remove_text_run(0);
+        let missing_snapshot = m126_atomic_snapshot(&session);
+        let err = session
+            .relayout(&base_h, &[])
+            .expect_err("missing staged text run must fail relayout");
+        assert!(matches!(err, V2AbiError::TextRunMissing { run_id: 0 }));
+        assert_eq!(
+            m126_atomic_snapshot(&session),
+            missing_snapshot,
+            "failed relayout on missing run must keep state/output unchanged"
+        );
+        session
+            .stage_text_run(0, m126_text_input("ab", &[10.0, 20.0], 0))
+            .unwrap();
+        relayout_now(&mut session);
+        m126_assert_oracle(&mut session, "recovered after missing text run");
+    }
 }

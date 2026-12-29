@@ -1112,6 +1112,7 @@ impl V2Session {
         } else {
             Vec::new()
         };
+        let old_style_len = self.styles.len();
         for (style_id, words) in &delta.style_updates {
             let id = *style_id as usize;
             if id > cand_gen.len() {
@@ -1141,7 +1142,31 @@ impl V2Session {
                 if cand_words[start..start + TYPED_STYLE_STRIDE_WORDS] != *record {
                     cand_words[start..start + TYPED_STYLE_STRIDE_WORDS].copy_from_slice(record);
                     cand_styles[id] = compiled;
-                    cand_gen[id] = cand_gen[id].saturating_add(1);
+                }
+            }
+        }
+        if has_style_updates {
+            // Coalesce per-style generations within one atomic delta: multiple upserts of the
+            // same style compare final committed words only (+1 max), matching set_full_tree.
+            let mut touched: Vec<usize> = delta
+                .style_updates
+                .iter()
+                .map(|(style_id, _)| *style_id as usize)
+                .collect();
+            touched.sort_unstable();
+            touched.dedup();
+            for id in touched {
+                if id < old_style_len {
+                    let start = id * TYPED_STYLE_STRIDE_WORDS;
+                    let old_words = &self.style_raw_words[start..start + TYPED_STYLE_STRIDE_WORDS];
+                    let new_words = &cand_words[start..start + TYPED_STYLE_STRIDE_WORDS];
+                    cand_gen[id] = if old_words != new_words {
+                        self.style_gen[id].saturating_add(1)
+                    } else {
+                        self.style_gen[id]
+                    };
+                } else {
+                    cand_gen[id] = 1;
                 }
             }
         }
@@ -3960,5 +3985,854 @@ mod tests {
         assert_eq!(session.session_generation(), 1);
         assert_eq!(session.serialize_state_hash(), hash);
         assert!(session == before);
+    }
+
+    // -----------------------------------------------------------------
+    // M126: deterministic delta-state fuzz vs set_full_tree oracle
+    // -----------------------------------------------------------------
+
+    struct M126SessionRng {
+        state: u64,
+    }
+
+    impl M126SessionRng {
+        fn new(seed: u64) -> Self {
+            Self {
+                state: (seed ^ 0x9E37_79B9_7F4A_7C15).max(1),
+            }
+        }
+
+        fn next_u64(&mut self) -> u64 {
+            let mut x = self.state;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.state = x;
+            x
+        }
+
+        fn below(&mut self, bound: u32) -> u32 {
+            if bound <= 1 {
+                0
+            } else {
+                (self.next_u64() % u64::from(bound)) as u32
+            }
+        }
+
+        fn chance(&mut self, numerator: u32, denominator: u32) -> bool {
+            self.below(denominator) < numerator
+        }
+    }
+
+    #[derive(Clone)]
+    struct M126SessionShadow {
+        columns: V2OwnedTreeColumns,
+        styles: Vec<Vec<u32>>,
+        text_run_count: u32,
+        next_external: u32,
+    }
+
+    fn m126_shadow_initial() -> M126SessionShadow {
+        M126SessionShadow {
+            columns: sample_columns(),
+            styles: vec![style_words(100.0), style_words(50.0), style_words(10.0)],
+            text_run_count: 4,
+            next_external: 1000,
+        }
+    }
+
+    fn m126_shadow_resolve(columns: &V2OwnedTreeColumns, selector: V2RowSelector) -> usize {
+        match selector {
+            V2RowSelector::Row(row) => row as usize,
+            V2RowSelector::External(external) => columns
+                .external_node_id
+                .iter()
+                .position(|&value| value == external)
+                .expect("shadow external selector present"),
+        }
+    }
+
+    fn m126_shadow_apply_patch(columns: &mut V2OwnedTreeColumns, patch: &V2NodePatch) {
+        let row = m126_shadow_resolve(columns, patch.selector);
+        if let Some(value) = patch.parent_index {
+            columns.parent_index[row] = value;
+        }
+        if let Some(value) = patch.style_id {
+            columns.style_id[row] = value;
+        }
+        if let Some(value) = patch.flags {
+            columns.flags[row] = value;
+        }
+        if let Some(value) = patch.text_run_id {
+            columns.text_run_id[row] = value;
+        }
+        if let Some(value) = patch.intrinsic_w {
+            columns.intrinsic_w[row] = value;
+        }
+        if let Some(value) = patch.intrinsic_h {
+            columns.intrinsic_h[row] = value;
+        }
+        if let Some(value) = patch.col_span {
+            columns.col_span[row] = value;
+        }
+        if let Some(value) = patch.row_span {
+            columns.row_span[row] = value;
+        }
+        if let Some(value) = patch.external_node_id {
+            columns.external_node_id[row] = value;
+        }
+    }
+
+    fn m126_shadow_leaves(columns: &V2OwnedTreeColumns) -> Vec<usize> {
+        let n = columns.parent_index.len();
+        let mut has_child = vec![false; n];
+        for &parent in columns.parent_index.iter() {
+            if parent >= 0 && (parent as usize) < n {
+                has_child[parent as usize] = true;
+            }
+        }
+        (1..n).filter(|&row| !has_child[row]).collect()
+    }
+
+    fn m126_shadow_remove(columns: &mut V2OwnedTreeColumns, rows: &[usize]) {
+        let n = columns.parent_index.len();
+        let mut remove = vec![false; n];
+        for &row in rows {
+            remove[row] = true;
+        }
+        let kept: Vec<usize> = (0..n).filter(|&row| !remove[row]).collect();
+        let mut remap = vec![u32::MAX; n];
+        for (new_row, &old_row) in kept.iter().enumerate() {
+            remap[old_row] = new_row as u32;
+        }
+        let mut out = V2OwnedTreeColumns::initialized(kept.len());
+        for (new_row, &old_row) in kept.iter().enumerate() {
+            let parent = columns.parent_index[old_row];
+            out.parent_index[new_row] = if parent >= 0 {
+                remap[parent as usize] as i32
+            } else {
+                -1
+            };
+            out.style_id[new_row] = columns.style_id[old_row];
+            out.flags[new_row] = columns.flags[old_row];
+            out.text_run_id[new_row] = columns.text_run_id[old_row];
+            out.intrinsic_w[new_row] = columns.intrinsic_w[old_row];
+            out.intrinsic_h[new_row] = columns.intrinsic_h[old_row];
+            out.col_span[new_row] = columns.col_span[old_row];
+            out.row_span[new_row] = columns.row_span[old_row];
+            out.external_node_id[new_row] = columns.external_node_id[old_row];
+        }
+        *columns = out;
+    }
+
+    fn m126_session_flags(rng: &mut M126SessionRng, text_run_count: u32) -> (u32, Option<u32>) {
+        const CHOICES: [u32; 8] = [
+            0,
+            V2NodeFlags::HAS_TEXT,
+            V2NodeFlags::DISPLAY_NONE,
+            V2NodeFlags::FIXED,
+            V2NodeFlags::ABSOLUTE,
+            V2NodeFlags::TRANSFORM_CB,
+            V2NodeFlags::HAS_TEXT | V2NodeFlags::FIXED,
+            V2NodeFlags::STICKY,
+        ];
+        let flags = CHOICES[rng.below(CHOICES.len() as u32) as usize];
+        let run = if flags & V2NodeFlags::HAS_TEXT != 0 {
+            Some(rng.below(text_run_count.max(1)))
+        } else {
+            None
+        };
+        (flags, run)
+    }
+
+    fn m126_valid_basic_patch(
+        shadow: &M126SessionShadow,
+        rng: &mut M126SessionRng,
+    ) -> V2NodePatch {
+        let n = shadow.columns.parent_index.len() as u32;
+        let style_count = shadow.styles.len() as u32;
+        let run_count = shadow.text_run_count;
+        let row = rng.below(n);
+        let patch = if rng.chance(1, 3) {
+            V2NodePatch::at_external(shadow.columns.external_node_id[row as usize])
+        } else {
+            V2NodePatch::at_row(row)
+        };
+        match rng.below(7) {
+            0 => patch.with_style_id(rng.below(style_count)),
+            1 => {
+                let (flags, run) = m126_session_flags(rng, run_count);
+                let mut value = patch.with_flags(flags);
+                if let Some(run) = run {
+                    value = value.with_text_run_id(run);
+                }
+                value
+            }
+            2 => patch.with_text_run_id(if rng.chance(1, 3) {
+                NONE_TEXT_RUN
+            } else {
+                rng.below(run_count)
+            }),
+            3 => {
+                let choices = [0.0f32, 5.0, 12.5, 33.5, -0.0];
+                patch.with_intrinsic(
+                    choices[rng.below(choices.len() as u32) as usize],
+                    choices[rng.below(choices.len() as u32) as usize],
+                )
+            }
+            4 => patch
+                .with_col_span(1 + rng.below(3) as u16)
+                .with_row_span(1 + rng.below(3) as u16),
+            5 => patch.with_flags(
+                [0u32, V2NodeFlags::DISPLAY_NONE, V2NodeFlags::FIXED, V2NodeFlags::TRANSFORM_CB]
+                    [rng.below(4) as usize],
+            ),
+            _ => patch
+                .with_style_id(rng.below(style_count))
+                .with_intrinsic(
+                    (rng.below(4) as f32) * 5.0,
+                    (rng.below(4) as f32) * 4.0,
+                ),
+        }
+    }
+
+    fn m126_append_shadow_row(
+        temp: &mut M126SessionShadow,
+        row: &V2NewRow,
+    ) {
+        temp.columns.parent_index.push(row.parent_index);
+        temp.columns.style_id.push(row.style_id);
+        temp.columns.flags.push(row.flags);
+        temp.columns.text_run_id.push(row.text_run_id);
+        temp.columns.intrinsic_w.push(row.intrinsic_w);
+        temp.columns.intrinsic_h.push(row.intrinsic_h);
+        temp.columns.col_span.push(row.col_span);
+        temp.columns.row_span.push(row.row_span);
+        temp.columns.external_node_id.push(row.external_node_id);
+    }
+
+    fn m126_gen_valid_delta(
+        base: &M126SessionShadow,
+        rng: &mut M126SessionRng,
+    ) -> (V2SessionDelta, M126SessionShadow) {
+        let mut temp = base.clone();
+        let mut delta = V2SessionDelta::default();
+        match rng.below(7) {
+            0 => {
+                let count = 1 + rng.below(3) as usize;
+                for _ in 0..count {
+                    let patch = m126_valid_basic_patch(&temp, rng);
+                    m126_shadow_apply_patch(&mut temp.columns, &patch);
+                    delta.node_patches.push(patch);
+                }
+            }
+            1 => {
+                let row = rng.below(temp.columns.parent_index.len() as u32);
+                let patch = if row > 0 && rng.chance(1, 2) {
+                    V2NodePatch::at_row(row).with_parent_index(rng.below(row) as i32)
+                } else {
+                    let external = temp.next_external;
+                    temp.next_external += 1;
+                    let mut value = V2NodePatch::at_row(row).with_external_node_id(external);
+                    if rng.chance(1, 2) {
+                        value = value.with_style_id(rng.below(temp.styles.len() as u32));
+                    }
+                    value
+                };
+                m126_shadow_apply_patch(&mut temp.columns, &patch);
+                delta.node_patches.push(patch);
+            }
+            2 => {
+                let count = 1 + rng.below(2) as usize;
+                for _ in 0..count {
+                    let id = if rng.chance(1, 3) {
+                        let id = temp.styles.len() as u32;
+                        temp.styles.push(style_words(10.0 + rng.below(10) as f32 * 7.5));
+                        id
+                    } else {
+                        let id = rng.below(temp.styles.len() as u32);
+                        temp.styles[id as usize] = style_words(10.0 + rng.below(10) as f32 * 7.5);
+                        id
+                    };
+                    delta.style_updates.push((id, temp.styles[id as usize].clone()));
+                }
+            }
+            3 => {
+                let count = 1 + rng.below(2) as usize;
+                for _ in 0..count {
+                    let n_before = temp.columns.parent_index.len() as u32;
+                    let parent = rng.below(n_before) as i32;
+                    let style = rng.below(temp.styles.len() as u32);
+                    let (flags, run) = m126_session_flags(rng, temp.text_run_count);
+                    let mut row = V2NewRow::child(parent, temp.next_external)
+                        .with_style_id(style)
+                        .with_flags(flags)
+                        .with_intrinsic((rng.below(4) as f32) * 4.0, (rng.below(4) as f32) * 3.0)
+                        .with_spans(1 + rng.below(3) as u16, 1 + rng.below(2) as u16);
+                    temp.next_external += 1;
+                    if let Some(run) = run {
+                        row = row.with_text_run_id(run);
+                    }
+                    m126_append_shadow_row(&mut temp, &row);
+                    delta.append_rows.push(row);
+                }
+                if rng.chance(1, 3) {
+                    temp.text_run_count += 1;
+                    delta.text_run_count = Some(temp.text_run_count);
+                }
+            }
+            4 => {
+                let leaves = m126_shadow_leaves(&temp.columns);
+                if leaves.is_empty() {
+                    let patch = m126_valid_basic_patch(&temp, rng);
+                    m126_shadow_apply_patch(&mut temp.columns, &patch);
+                    delta.node_patches.push(patch);
+                } else {
+                    let first = leaves[rng.below(leaves.len() as u32) as usize];
+                    let mut picked = vec![first];
+                    if leaves.len() > 1 && rng.chance(1, 2) {
+                        let second = leaves[rng.below(leaves.len() as u32) as usize];
+                        if second != first {
+                            picked.push(second);
+                        }
+                    }
+                    for &row in &picked {
+                        if rng.chance(1, 2) {
+                            delta.remove_rows.push(V2RowSelector::Row(row as u32));
+                        } else {
+                            delta
+                                .remove_rows
+                                .push(V2RowSelector::External(temp.columns.external_node_id[row]));
+                        }
+                    }
+                    m126_shadow_remove(&mut temp.columns, &picked);
+                }
+            }
+            5 => {
+                let patch_count = 1 + rng.below(2) as usize;
+                for _ in 0..patch_count {
+                    let patch = m126_valid_basic_patch(&temp, rng);
+                    m126_shadow_apply_patch(&mut temp.columns, &patch);
+                    delta.node_patches.push(patch);
+                }
+                if rng.chance(1, 2) {
+                    let n_before = temp.columns.parent_index.len() as u32;
+                    let parent = rng.below(n_before) as i32;
+                    let style = rng.below(temp.styles.len() as u32);
+                    let (flags, run) = m126_session_flags(rng, temp.text_run_count);
+                    let mut row = V2NewRow::child(parent, temp.next_external)
+                        .with_style_id(style)
+                        .with_flags(flags);
+                    temp.next_external += 1;
+                    if let Some(run) = run {
+                        row = row.with_text_run_id(run);
+                    }
+                    m126_append_shadow_row(&mut temp, &row);
+                    delta.append_rows.push(row);
+                }
+                let style_id = rng.below(temp.styles.len() as u32);
+                temp.styles[style_id as usize] = style_words(15.0 + rng.below(8) as f32 * 5.0);
+                delta
+                    .style_updates
+                    .push((style_id, temp.styles[style_id as usize].clone()));
+                if rng.chance(1, 3) {
+                    temp.text_run_count += 1;
+                    delta.text_run_count = Some(temp.text_run_count);
+                }
+            }
+            _ => {
+                let mut columns = temp.columns.clone();
+                let row = rng.below(columns.parent_index.len() as u32) as usize;
+                match rng.below(4) {
+                    0 => columns.style_id[row] = rng.below(temp.styles.len() as u32),
+                    1 => {
+                        let (flags, run) = m126_session_flags(rng, temp.text_run_count);
+                        columns.flags[row] = flags;
+                        if let Some(run) = run {
+                            columns.text_run_id[row] = run;
+                        }
+                    }
+                    2 => {
+                        columns.intrinsic_w[row] = (rng.below(4) as f32) * 4.0;
+                        columns.intrinsic_h[row] = (rng.below(4) as f32) * 3.0;
+                    }
+                    _ => {
+                        if row > 0 {
+                            columns.parent_index[row] = rng.below(row as u32) as i32;
+                        } else {
+                            columns.col_span[row] = 1 + rng.below(2) as u16;
+                        }
+                    }
+                }
+                delta.replace_tree = Some(columns.clone());
+                temp.columns = columns;
+            }
+        }
+        (delta, temp)
+    }
+
+    fn m126_gen_invalid_delta(
+        shadow: &M126SessionShadow,
+        rng: &mut M126SessionRng,
+    ) -> (V2SessionDelta, &'static str) {
+        let n = shadow.columns.parent_index.len() as u32;
+        let style_count = shadow.styles.len() as u32;
+        let run_count = shadow.text_run_count;
+        let fresh_external = shadow.next_external;
+        match rng.below(27) {
+            0 => (
+                V2SessionDelta {
+                    node_patches: vec![V2NodePatch::at_row(n)],
+                    ..Default::default()
+                },
+                "patch row out of range",
+            ),
+            1 => (
+                V2SessionDelta {
+                    node_patches: vec![V2NodePatch::at_external(999_999_999)],
+                    ..Default::default()
+                },
+                "patch external unknown",
+            ),
+            2 => (
+                V2SessionDelta {
+                    node_patches: vec![V2NodePatch::at_row(0).with_style_id(style_count)],
+                    ..Default::default()
+                },
+                "patch style out of range",
+            ),
+            3 => (
+                V2SessionDelta {
+                    node_patches: vec![V2NodePatch::at_row(0).with_flags(1 << 20)],
+                    ..Default::default()
+                },
+                "patch unknown flags",
+            ),
+            4 => (
+                V2SessionDelta {
+                    node_patches: vec![V2NodePatch::at_row(0).with_intrinsic(-1.0, 0.0)],
+                    ..Default::default()
+                },
+                "patch negative intrinsic",
+            ),
+            5 => (
+                V2SessionDelta {
+                    node_patches: vec![V2NodePatch::at_row(0)
+                        .with_intrinsic(f32::NAN, 0.0)],
+                    ..Default::default()
+                },
+                "patch NaN intrinsic",
+            ),
+            6 => (
+                V2SessionDelta {
+                    node_patches: vec![V2NodePatch::at_row(0).with_col_span(0)],
+                    ..Default::default()
+                },
+                "patch zero span",
+            ),
+            7 => (
+                V2SessionDelta {
+                    node_patches: vec![V2NodePatch::at_row(0).with_text_run_id(run_count)],
+                    ..Default::default()
+                },
+                "patch text run out of range",
+            ),
+            8 => (
+                V2SessionDelta {
+                    node_patches: vec![V2NodePatch::at_row(0)
+                        .with_parent_index(n as i32 + 5)],
+                    ..Default::default()
+                },
+                "patch parent out of range",
+            ),
+            9 => {
+                let row = if n > 1 { 1u32 } else { 0u32 };
+                (
+                    V2SessionDelta {
+                        node_patches: vec![V2NodePatch::at_row(row)
+                            .with_parent_index(row as i32)],
+                        ..Default::default()
+                    },
+                    "patch self cycle",
+                )
+            }
+            10 => (
+                V2SessionDelta {
+                    append_rows: vec![V2NewRow::child(0, shadow.columns.external_node_id[0])],
+                    ..Default::default()
+                },
+                "append duplicate external",
+            ),
+            11 => (
+                V2SessionDelta {
+                    append_rows: vec![V2NewRow::child(0, fresh_external)
+                        .with_style_id(style_count)],
+                    ..Default::default()
+                },
+                "append style out of range",
+            ),
+            12 => (
+                V2SessionDelta {
+                    append_rows: vec![V2NewRow::child(0, fresh_external).with_flags(1 << 20)],
+                    ..Default::default()
+                },
+                "append unknown flags",
+            ),
+            13 => (
+                V2SessionDelta {
+                    append_rows: vec![V2NewRow::child(9999, fresh_external)],
+                    ..Default::default()
+                },
+                "append parent out of range",
+            ),
+            14 => (
+                V2SessionDelta {
+                    append_rows: vec![V2NewRow::child(0, fresh_external).with_spans(0, 1)],
+                    ..Default::default()
+                },
+                "append zero span",
+            ),
+            15 => (
+                V2SessionDelta {
+                    append_rows: vec![V2NewRow::child(0, fresh_external)
+                        .with_text_run_id(run_count)],
+                    ..Default::default()
+                },
+                "append text run out of range",
+            ),
+            16 => (
+                V2SessionDelta {
+                    remove_rows: vec![V2RowSelector::Row(n)],
+                    ..Default::default()
+                },
+                "remove row out of range",
+            ),
+            17 => (
+                V2SessionDelta {
+                    remove_rows: vec![V2RowSelector::External(999_999_999)],
+                    ..Default::default()
+                },
+                "remove external unknown",
+            ),
+            18 => {
+                let mut internal: Option<u32> = None;
+                for &parent in shadow.columns.parent_index.iter() {
+                    if parent >= 0 && (parent as usize) < n as usize {
+                        internal = Some(parent as u32);
+                        break;
+                    }
+                }
+                let row = internal.unwrap_or(0);
+                (
+                    V2SessionDelta {
+                        remove_rows: vec![V2RowSelector::Row(row)],
+                        ..Default::default()
+                    },
+                    "remove root or non-leaf",
+                )
+            }
+            19 => {
+                let mut bad = style_words(10.0);
+                bad[TYPED_STYLE_WORD_RESERVED_0] = 7;
+                (
+                    V2SessionDelta {
+                        style_updates: vec![(0, bad)],
+                        ..Default::default()
+                    },
+                    "style update invalid word",
+                )
+            }
+            20 => (
+                V2SessionDelta {
+                    style_updates: vec![(style_count + 3, style_words(10.0))],
+                    ..Default::default()
+                },
+                "style update out of range",
+            ),
+            21 => {
+                let mut columns = shadow.columns.clone();
+                columns.parent_index.pop();
+                (
+                    V2SessionDelta {
+                        replace_tree: Some(columns),
+                        ..Default::default()
+                    },
+                    "replace tree length mismatch",
+                )
+            }
+            22 => {
+                if n > 1 {
+                    let mut columns = shadow.columns.clone();
+                    columns.external_node_id[1] = columns.external_node_id[0];
+                    (
+                        V2SessionDelta {
+                            replace_tree: Some(columns),
+                            ..Default::default()
+                        },
+                        "replace tree duplicate external",
+                    )
+                } else {
+                    let mut bad = style_words(10.0);
+                    bad[TYPED_STYLE_WORD_RESERVED_0] = 9;
+                    (
+                        V2SessionDelta {
+                            style_updates: vec![(0, bad)],
+                            ..Default::default()
+                        },
+                        "style update invalid word fallback",
+                    )
+                }
+            }
+            23 => {
+                if shadow
+                    .columns
+                    .text_run_id
+                    .iter()
+                    .any(|&run| run != NONE_TEXT_RUN)
+                {
+                    (
+                        V2SessionDelta {
+                            text_run_count: Some(0),
+                            ..Default::default()
+                        },
+                        "text run count shrink below refs",
+                    )
+                } else {
+                    (
+                        V2SessionDelta {
+                            node_patches: vec![V2NodePatch::at_row(0).with_style_id(style_count)],
+                            ..Default::default()
+                        },
+                        "patch style out of range fallback",
+                    )
+                }
+            }
+            24 => (
+                V2SessionDelta {
+                    node_patches: vec![V2NodePatch::at_row(0).with_style_id(0)],
+                    append_rows: vec![V2NewRow::child(0, shadow.columns.external_node_id[0])],
+                    ..Default::default()
+                },
+                "multi-op valid patch + invalid append",
+            ),
+            25 => (
+                V2SessionDelta {
+                    node_patches: vec![V2NodePatch::at_row(0)
+                        .with_flags(V2NodeFlags::HAS_TEXT)
+                        .with_text_run_id(run_count)],
+                    ..Default::default()
+                },
+                "patch out-of-range text run with HAS_TEXT",
+            ),
+            _ => {
+                // Default branch: append with duplicate style + duplicate external.
+                let mut rows = vec![
+                    V2NewRow::child(0, shadow.columns.external_node_id[0]).with_style_id(style_count),
+                ];
+                rows[0].flags = 1 << 20;
+                (
+                    V2SessionDelta {
+                        append_rows: rows,
+                        ..Default::default()
+                    },
+                    "append duplicate ext/style/flags",
+                )
+            }
+        }
+    }
+
+    fn m126_assert_session_parity(session: &V2Session, oracle: &V2Session, what: &str) {
+        assert_eq!(session.columns(), oracle.columns(), "{what}: columns");
+        assert_eq!(session.node_gen(), oracle.node_gen(), "{what}: node_gen");
+        assert_eq!(session.style_gen(), oracle.style_gen(), "{what}: style_gen");
+        assert_eq!(
+            session.row_output_gen(),
+            oracle.row_output_gen(),
+            "{what}: row_output_gen"
+        );
+        assert_eq!(
+            session.pending_touched(),
+            oracle.pending_touched(),
+            "{what}: pending_touched"
+        );
+        assert_eq!(
+            session.session_generation(),
+            oracle.session_generation(),
+            "{what}: generation"
+        );
+        assert_eq!(
+            session.text_run_count(),
+            oracle.text_run_count(),
+            "{what}: text_run_count"
+        );
+        assert_eq!(
+            session.serialize_state_hash(),
+            oracle.serialize_state_hash(),
+            "{what}: state hash"
+        );
+        assert!(session == oracle, "{what}: full session state");
+    }
+
+    #[test]
+    fn m126_apply_delta_duplicate_style_upserts_coalesce_generation_like_full_oracle() {
+        let mut session = baseline_session();
+        let before = session.clone();
+        let delta = V2SessionDelta {
+            style_updates: vec![(1, style_words(30.0)), (1, style_words(70.0))],
+            ..Default::default()
+        };
+        let generation = session.apply_delta(delta).unwrap();
+        let mut oracle = before.clone();
+        let mut oracle_styles = style_table_of(&before);
+        oracle_styles[1] = style_words(70.0);
+        oracle
+            .set_full_tree(V2SessionInput {
+                columns: before.columns().clone(),
+                styles: oracle_styles,
+                text_run_count: before.text_run_count(),
+            })
+            .unwrap();
+        assert_eq!(session.style_gen(), oracle.style_gen());
+        assert_eq!(session.style_gen()[1], before.style_gen()[1] + 1);
+        assert_eq!(generation, oracle.session_generation());
+        assert_eq!(session.serialize_state_hash(), oracle.serialize_state_hash());
+        assert_eq!(session.columns(), oracle.columns());
+        assert_eq!(session.node_gen(), oracle.node_gen());
+        assert_eq!(session.row_output_gen(), oracle.row_output_gen());
+        assert_eq!(session.pending_touched(), oracle.pending_touched());
+
+        // Final content equal to the committed record (A -> B -> A): no generation bump.
+        let before2 = session.clone();
+        let committed = style_table_of(&before2)[1].clone();
+        let delta2 = V2SessionDelta {
+            style_updates: vec![(1, style_words(30.0)), (1, committed.clone())],
+            ..Default::default()
+        };
+        session.apply_delta(delta2).unwrap();
+        let mut oracle2 = before2.clone();
+        let mut oracle_styles2 = style_table_of(&before2);
+        oracle_styles2[1] = committed;
+        oracle2
+            .set_full_tree(V2SessionInput {
+                columns: before2.columns().clone(),
+                styles: oracle_styles2,
+                text_run_count: before2.text_run_count(),
+            })
+            .unwrap();
+        assert_eq!(session.style_gen(), oracle2.style_gen());
+        assert_eq!(session.style_gen()[1], before2.style_gen()[1]);
+        assert_eq!(session.serialize_state_hash(), oracle2.serialize_state_hash());
+
+        // Appending a style and updating it again in one delta still yields generation 1.
+        let before3 = session.clone();
+        let delta3 = V2SessionDelta {
+            style_updates: vec![(3, style_words(20.0)), (3, style_words(40.0))],
+            ..Default::default()
+        };
+        session.apply_delta(delta3).unwrap();
+        let mut oracle3 = before3.clone();
+        let mut oracle_styles3 = style_table_of(&before3);
+        oracle_styles3.push(style_words(40.0));
+        oracle3
+            .set_full_tree(V2SessionInput {
+                columns: before3.columns().clone(),
+                styles: oracle_styles3,
+                text_run_count: before3.text_run_count(),
+            })
+            .unwrap();
+        assert_eq!(session.style_gen(), oracle3.style_gen());
+        assert_eq!(session.style_gen()[3], 1);
+        assert_eq!(session.serialize_state_hash(), oracle3.serialize_state_hash());
+    }
+
+    #[test]
+    fn m126_fuzz_delta_state_matches_set_full_tree_oracle() {
+        const SEEDS: [u64; 4] = [0x1264_0001, 0x1264_0002, 0x1264_00A5, 0x1264_BEEF];
+        for &seed in &SEEDS {
+            let mut rng = M126SessionRng::new(seed);
+            let mut session = baseline_session();
+            let mut shadow = m126_shadow_initial();
+            let mut last_oracle: Option<V2Session> = None;
+            for step in 0..80u32 {
+                let what = format!("session seed {seed:#x} step {step}");
+                if rng.chance(7, 10) {
+                    let (delta, next_shadow) = m126_gen_valid_delta(&shadow, &mut rng);
+                    let before = session.clone();
+                    let generation = session
+                        .apply_delta(delta)
+                        .unwrap_or_else(|error| panic!("{what}: valid delta rejected: {error:?}"));
+                    assert_eq!(
+                        generation,
+                        before.session_generation() + 1,
+                        "{what}: generation bump"
+                    );
+                    let mut oracle = before.clone();
+                    oracle
+                        .set_full_tree(V2SessionInput {
+                            columns: next_shadow.columns.clone(),
+                            styles: next_shadow.styles.clone(),
+                            text_run_count: next_shadow.text_run_count,
+                        })
+                        .expect("oracle set_full_tree");
+                    shadow = next_shadow;
+                    m126_assert_session_parity(&session, &oracle, &what);
+                    if step % 5 == 0 && session.node_count() > 0 {
+                        let plan = session
+                            .relayout_begin(&[], 800.0, 600.0, 0.0, 0.0)
+                            .expect("session plan");
+                        let oracle_plan = oracle
+                            .relayout_begin(&[], 800.0, 600.0, 0.0, 0.0)
+                            .expect("oracle plan");
+                        assert_eq!(
+                            plan.touched_subtree_ranges, oracle_plan.touched_subtree_ranges,
+                            "{what}: touched ranges"
+                        );
+                        assert_eq!(
+                            plan.touched_rows().collect::<Vec<_>>(),
+                            oracle_plan.touched_rows().collect::<Vec<_>>(),
+                            "{what}: touched rows"
+                        );
+                        assert_eq!(
+                            session.mark_relayout_complete(&plan).unwrap(),
+                            oracle.mark_relayout_complete(&oracle_plan).unwrap(),
+                            "{what}: bumped rows"
+                        );
+                        assert_eq!(
+                            session.row_output_gen(),
+                            oracle.row_output_gen(),
+                            "{what}: row_output_gen after relayout"
+                        );
+                        assert_eq!(
+                            session.pending_touched(),
+                            oracle.pending_touched(),
+                            "{what}: pending_touched after relayout"
+                        );
+                    }
+                    last_oracle = Some(oracle);
+                } else {
+                    let before = session.clone();
+                    let hash = session.serialize_state_hash();
+                    let (delta, label) = m126_gen_invalid_delta(&shadow, &mut rng);
+                    match session.apply_delta(delta) {
+                        Err(_) => {}
+                        Ok(generation) => panic!(
+                            "{what}: invalid op `{label}` unexpectedly succeeded ({generation})"
+                        ),
+                    }
+                    assert!(
+                        session == before,
+                        "{what}: invalid op `{label}` mutated session"
+                    );
+                    assert_eq!(
+                        session.serialize_state_hash(),
+                        hash,
+                        "{what}: invalid op `{label}` changed state hash"
+                    );
+                }
+            }
+            if let Some(oracle) = last_oracle {
+                m126_assert_session_parity(&session, &oracle, &format!("seed {seed:#x} final"));
+            }
+        }
     }
 }

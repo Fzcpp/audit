@@ -52,7 +52,8 @@ fn float_key_bits(floats: &[block::FloatBox]) -> Vec<[u32; 5]> {
 }
 
 /// 子树缓存的精确输入键：layout_box 的上下文参数逐 bit 入键；绝对 border_x/border_y
-/// 不再入键：所有几何按根内容原点存相对值，命中时统一平移恢复（与模板键同源）。
+/// 不入键，但跨帧命中要求目标布局原点与捕获原点逐 bit 相同（原点变化按 miss 重排，
+/// 避免相对坐标往返与绝对坐标舍入产生 1 ulp 偏离 fresh full）。
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct CallKey {
     absolute: bool,
@@ -139,7 +140,7 @@ struct CachedNode {
 }
 
 impl CachedSubtree {
-    /// 本帧内新写入的条目暂存绝对坐标（同原点复用可逐 bit 还原），帧末转回相对坐标供后续帧平移恢复。
+    /// 本帧内新写入的条目暂存绝对坐标（同原点复用可逐 bit 还原），帧末转回相对坐标供后续帧同原点恢复。
     fn convert_fresh_to_relative(&mut self) {
         let ox = self.origin_abs_x;
         let oy = self.origin_abs_y;
@@ -168,7 +169,8 @@ impl CachedSubtree {
 }
 
 /// 一个缓存边界（BFC/flex/grid item/绝对定位盒）的整棵相对坐标快照。
-/// 键不含绝对原点；命中时按 `border + origin_rel` 平移恢复，与全量重排 bit 等价。
+/// 键不含绝对原点；仅当目标布局原点与捕获原点逐 bit 一致时恢复（与 fresh full 逐 bit 等价），
+/// 原点变化按 miss 重排。
 #[derive(Clone)]
 pub struct CachedSubtree {
     key: CallKey,
@@ -799,6 +801,14 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                 if let Some(cache) = self.cache.as_mut() {
                     if crate::layout::WASM_BODY3_FAST { cache.put_variant_back(index, entry); } else { cache.put_variant(index, entry); }
                 }
+            } else if entry.origin_abs_x.to_bits() != target_x.to_bits()
+                || entry.origin_abs_y.to_bits() != target_y.to_bits()
+            {
+                // 跨帧布局原点变化：相对坐标往返可能 1 ulp 偏离按新原点重排，
+                // 按 miss 重新布局保证与 fresh full 逐 bit 一致。
+                if let Some(cache) = self.cache.as_mut() {
+                    if crate::layout::WASM_BODY3_FAST { cache.put_variant_back(index, entry); } else { cache.put_variant(index, entry); }
+                }
             } else {
                 let laid = self.restore_cached_with(&entry, target_x, target_y, true, !same_target);
                 entry.last_target_x = target_x;
@@ -953,17 +963,25 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                 } else {
                     (border_x + entry.origin_rel_x, border_y + entry.origin_rel_y)
                 };
-                let same_target = entry.last_target_x.to_bits() == target_x.to_bits()
-                    && entry.last_target_y.to_bits() == target_y.to_bits();
-                let laid = self.restore_cached_with(&entry, target_x, target_y, true, !same_target);
-                entry.last_target_x = target_x;
-                entry.last_target_y = target_y;
-                if entry.incomplete_out_of_flow && self.measure_depth == 0 {
-                    fast_hit = Some((laid, Some(entry)));
-                } else {
+                if entry.origin_abs_x.to_bits() != target_x.to_bits()
+                    || entry.origin_abs_y.to_bits() != target_y.to_bits()
+                {
+                    // 跨帧布局原点变化：相对坐标往返可能 1 ulp 偏离按新原点重排，
+                    // 按 miss 重新布局保证与 fresh full 逐 bit 一致。
                     list.push(entry);
-                    add_hit = true;
-                    fast_hit = Some((laid, None));
+                } else {
+                    let same_target = entry.last_target_x.to_bits() == target_x.to_bits()
+                        && entry.last_target_y.to_bits() == target_y.to_bits();
+                    let laid = self.restore_cached_with(&entry, target_x, target_y, true, !same_target);
+                    entry.last_target_x = target_x;
+                    entry.last_target_y = target_y;
+                    if entry.incomplete_out_of_flow && self.measure_depth == 0 {
+                        fast_hit = Some((laid, Some(entry)));
+                    } else {
+                        list.push(entry);
+                        add_hit = true;
+                        fast_hit = Some((laid, None));
+                    }
                 }
             }
         }
