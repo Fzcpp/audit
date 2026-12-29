@@ -28,12 +28,27 @@
 //! call (`register_rules`, `set_tree`, `resolve`, `session_free`), matching
 //! the `air_layout_*` discipline. JS must rebuild typed views after any call
 //! that may grow memory.
+//!
+//! State: session handles and the shared input scratch live in thread-local
+//! `RefCell` holders (`SESSIONS`, `INPUT`), not mutable static globals, so the
+//! crate can be linked into `crates/audit-core` as an rlib without aliasing or
+//! duplicate-global hazards. `wasm32-unknown-unknown` is single-threaded, so
+//! there the thread-local holder has exactly the previous process-wide
+//! semantics; native threads get isolated state. The safe embedding surface
+//! is in [`crate::core_embed`].
+
+use std::cell::RefCell;
 
 use crate::side_tables::SIDE_TABLE_COUNT;
-use crate::{KernelSession, STATUS_BAD_HANDLE, STATUS_OK, STATUS_OUT_OF_BOUNDS, TREE_ERROR_BASE};
+use crate::{
+    KernelSession, ABI_VERSION, STATUS_BAD_HANDLE, STATUS_OK, STATUS_OUT_OF_BOUNDS,
+    TREE_ERROR_BASE,
+};
 
-static mut SESSIONS: Vec<Option<KernelSession>> = Vec::new();
-static mut INPUT: Vec<u8> = Vec::new();
+thread_local! {
+    static SESSIONS: RefCell<Vec<Option<KernelSession>>> = const { RefCell::new(Vec::new()) };
+    static INPUT: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
 
 #[cfg(target_arch = "wasm32")]
 fn linear_memory_len() -> usize {
@@ -63,75 +78,134 @@ fn has_session(handle: u32) -> bool {
     if handle == 0 {
         return false;
     }
-    sessions()
-        .get((handle - 1) as usize)
-        .map(|slot| slot.is_some())
-        .unwrap_or(false)
+    SESSIONS.with(|cell| {
+        cell.borrow()
+            .get((handle - 1) as usize)
+            .map(|slot| slot.is_some())
+            .unwrap_or(false)
+    })
 }
 
-fn sessions() -> &'static mut Vec<Option<KernelSession>> {
-    unsafe { &mut *std::ptr::addr_of_mut!(SESSIONS) }
-}
-
-fn input() -> &'static mut Vec<u8> {
-    unsafe { &mut *std::ptr::addr_of_mut!(INPUT) }
-}
-
-fn with_session<R>(handle: u32, f: impl FnOnce(&mut KernelSession) -> R) -> Option<R> {
+pub(crate) fn with_session<R>(
+    handle: u32,
+    f: impl FnOnce(&mut KernelSession) -> R,
+) -> Option<R> {
     if handle == 0 {
         return None;
     }
-    let list = sessions();
-    let idx = (handle - 1) as usize;
-    list.get_mut(idx).and_then(|slot| slot.as_mut().map(f))
+    SESSIONS.with(|cell| {
+        let mut list = cell.borrow_mut();
+        let idx = (handle - 1) as usize;
+        list.get_mut(idx).and_then(|slot| slot.as_mut().map(f))
+    })
 }
 
-fn with_session_ref<R>(handle: u32, f: impl FnOnce(&KernelSession) -> R) -> Option<R> {
+pub(crate) fn with_session_ref<R>(
+    handle: u32,
+    f: impl FnOnce(&KernelSession) -> R,
+) -> Option<R> {
     if handle == 0 {
         return None;
     }
-    let list = sessions();
-    let idx = (handle - 1) as usize;
-    list.get(idx).and_then(|slot| slot.as_ref().map(f))
+    SESSIONS.with(|cell| {
+        let list = cell.borrow();
+        let idx = (handle - 1) as usize;
+        list.get(idx).and_then(|slot| slot.as_ref().map(f))
+    })
+}
+
+fn free_session(handle: u32) -> bool {
+    if handle == 0 {
+        return false;
+    }
+    SESSIONS.with(|cell| {
+        let mut list = cell.borrow_mut();
+        let idx = (handle - 1) as usize;
+        match list.get_mut(idx) {
+            Some(slot) if slot.is_some() => {
+                *slot = None;
+                true
+            }
+            _ => false,
+        }
+    })
+}
+
+pub(crate) fn register_rules_bytes(handle: u32, bytes: &[u8]) -> u32 {
+    match with_session(handle, |session| match session.register_rules(bytes) {
+        Ok(()) => STATUS_OK,
+        Err(err) => err.code(),
+    }) {
+        Some(status) => status,
+        None => STATUS_BAD_HANDLE,
+    }
+}
+
+pub(crate) fn set_tree_bytes(handle: u32, bytes: &[u8]) -> u32 {
+    match with_session(handle, |session| match session.set_tree(bytes) {
+        Ok(()) => STATUS_OK,
+        Err(code) => TREE_ERROR_BASE + code,
+    }) {
+        Some(status) => status,
+        None => STATUS_BAD_HANDLE,
+    }
+}
+
+fn input_ensure(len: u32) -> u32 {
+    INPUT.with(|cell| {
+        let mut buf = cell.borrow_mut();
+        let target = len as usize;
+        if buf.len() < target {
+            buf.resize(target, 0);
+        }
+        buf.as_mut_ptr() as u32
+    })
+}
+
+fn input_ptr() -> u32 {
+    INPUT.with(|cell| cell.borrow_mut().as_mut_ptr() as u32)
+}
+
+pub(crate) fn touch_state() {
+    SESSIONS.with(|cell| {
+        let _ = cell.borrow();
+    });
+    INPUT.with(|cell| {
+        let _ = cell.borrow();
+    });
 }
 
 #[no_mangle]
 pub extern "C" fn air_style_abi_version() -> u32 {
-    1
+    ABI_VERSION
 }
 
 #[no_mangle]
 pub extern "C" fn air_style_session_new() -> u32 {
-    let list = sessions();
-    list.push(Some(KernelSession::default()));
-    list.len() as u32
+    SESSIONS.with(|cell| {
+        let mut list = cell.borrow_mut();
+        list.push(Some(KernelSession::default()));
+        list.len() as u32
+    })
 }
 
 #[no_mangle]
 pub extern "C" fn air_style_session_free(handle: u32) {
-    if handle == 0 {
-        return;
-    }
-    let list = sessions();
-    let idx = (handle - 1) as usize;
-    if let Some(slot) = list.get_mut(idx) {
-        *slot = None;
-    }
+    let _ = free_session(handle);
+}
+
+pub(crate) fn session_free(handle: u32) -> bool {
+    free_session(handle)
 }
 
 #[no_mangle]
 pub extern "C" fn air_style_input_ensure(len: u32) -> u32 {
-    let buf = input();
-    let target = len as usize;
-    if buf.len() < target {
-        buf.resize(target, 0);
-    }
-    buf.as_mut_ptr() as u32
+    input_ensure(len)
 }
 
 #[no_mangle]
 pub extern "C" fn air_style_input_ptr() -> u32 {
-    input().as_mut_ptr() as u32
+    input_ptr()
 }
 
 #[no_mangle]
@@ -143,13 +217,7 @@ pub extern "C" fn air_style_register_rules(handle: u32, ptr: u32, len: u32) -> u
         Some(b) => b,
         None => return STATUS_OUT_OF_BOUNDS,
     };
-    match with_session(handle, |session| match session.register_rules(bytes) {
-        Ok(()) => STATUS_OK,
-        Err(err) => err.code(),
-    }) {
-        Some(status) => status,
-        None => STATUS_BAD_HANDLE,
-    }
+    register_rules_bytes(handle, bytes)
 }
 
 #[no_mangle]
@@ -161,13 +229,7 @@ pub extern "C" fn air_style_set_tree(handle: u32, ptr: u32, len: u32) -> u32 {
         Some(b) => b,
         None => return STATUS_OUT_OF_BOUNDS,
     };
-    match with_session(handle, |session| match session.set_tree(bytes) {
-        Ok(()) => STATUS_OK,
-        Err(code) => TREE_ERROR_BASE + code,
-    }) {
-        Some(status) => status,
-        None => STATUS_BAD_HANDLE,
-    }
+    set_tree_bytes(handle, bytes)
 }
 
 #[no_mangle]

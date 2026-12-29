@@ -149,7 +149,7 @@ corpus):
   background-color, border-color) and does not put them in gradient stop /
   shadow color rows.
 
-## ABI (wasm32-unknown-unknown, 0 imports, ~537 KB)
+## ABI (wasm32-unknown-unknown, 0 imports, ~540 KB)
 
 Exports (`air_style_*` namespace):
 
@@ -178,6 +178,33 @@ Exports (`air_style_*` namespace):
   `air_style_side_row_count(handle, kind 0..11)`
 
 Pointers are valid until the next mutating call.
+
+All ABI state (session handle table and shared input scratch) lives in
+thread-local `RefCell` holders in `src/abi.rs`; there are no mutable static
+globals. On the single-threaded `wasm32-unknown-unknown` target this matches
+the previous process-wide semantics, while native threads get isolated state.
+
+### Embedding (`core_embed`, rlib + cdylib)
+
+`Cargo.toml` builds both `cdylib` (standalone `dist/audit_style_kernel.wasm`)
+and `rlib` (linkable into `crates/audit-core`). `audit_style_kernel::core_embed`
+is the safe embedding surface:
+
+- `init()` — idempotent; touches the thread-local state holder and calls
+  `force_link()`.
+- `force_link()` — references all 15 `air_style_*` exports so the linker keeps
+  them in the embedding cdylib; `ABI_FUNCTION_EXPORTS` lists their names.
+- `abi_version()`, `session_new()`, `session_free(handle)`,
+  `register_rules(handle, bytes)`, `set_tree(handle, bytes)`, `resolve(handle)`,
+  `node_count`, `recomputed_count`, `side_bytes_len`, `side_row_count`, plus
+  owned copies via `records`, `errors` and `side_bytes` — same status codes as
+  the ABI without raw pointers.
+- `KernelSession` is re-exported as the fully session-owned reentrant API for
+  Rust callers (no handle indirection or global state).
+
+Linking adds no `#[no_mangle]` statics and no extra wasm exports: the standalone
+module keeps exactly 18 exports (`memory`, 15 `air_style_*`, `__data_end`,
+`__heap_base`) and 0 imports.
 
 ### AST1 tree snapshot (input, `src/tree.rs` documented)
 
@@ -216,12 +243,17 @@ node --test test/air-style-kernel/*.test.mjs
 
 ## Verification status
 
-- `cargo test --offline --locked`: 28 passed / 0 failed (APR1 decode, values
+- `cargo test --offline --locked`: 28 unit + 7 `core_embed` integration = 35
+  passed / 0 failed (APR1 decode, values
   incl. `grad` angles / prefixed gradients / `background` shorthand expansion
   and affine percentage-calc decomposition, selector incl. per-node
   `:has`/complex state pseudos, cascade incl. fail-closed unsupported value
   families and `env()` in non-custom declarations, emit, side-table
-  interning/serialization/snapshot rollback).
+  interning/serialization/snapshot rollback; integration `tests/core_embed.rs`
+  covers rlib linkage via `core_embed` init/force-link, full handle pipeline
+  statuses, fail-closed atomic rejection, multi-session and cross-thread
+  isolation, session-owned `KernelSession` API, raw-ABI handle/input edges, and
+  a source guard against mutable static globals).
 - `node --test test/air-style-kernel/*.test.mjs`: 15 passed / 0 failed:
   - APR1 decode parity: valid corpus table + truncation/header corruptions +
     every single-byte mutation (accept/reject parity with JS; error kind
@@ -283,11 +315,12 @@ node --test test/air-style-kernel/*.test.mjs
     orphans); ABI out-of-bounds ptr/len returns status 11 (no wasm trap) and
     `air_style_input_ptr` matches `air_style_input_ensure`; invalid APR1/tree
     rejected atomically.
-- wasm artifact: `dist/audit_style_kernel.wasm` (536,591 B, sha256
-  `d1a89d2df3787801515d5ed8a6a4ac91f216501aef7ab517285e9a2733b9926c`),
+- wasm artifact: `dist/audit_style_kernel.wasm` (540,220 B, sha256
+  `9e5fad8021e95b32b76c065e4cb5ea2b1fb86995913154776d0030fc4e1aec0b`),
   0 imports, 18 exports (`memory`, 15 `air_style_*`, `__data_end`,
   `__heap_base`); an offline rebuild in a clean temp `CARGO_TARGET_DIR` is
-  byte-identical.
+  byte-identical. The thread-local state holder adds ~3.6 KB over the former
+  mutable-static build while keeping the export surface unchanged.
 
 ## Review round-2 rework notes (M40 r3)
 

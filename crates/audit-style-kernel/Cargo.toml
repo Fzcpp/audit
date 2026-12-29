@@ -9,6 +9,7 @@ description = "Audit style kernel PoC: native APR1 v1 decode, bucket-indexed sel
 
 [lib]
 name = "audit_style_kernel"
+# cdylib: standalone dist/audit_style_kernel.wasm; rlib: linked into audit-core.
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
