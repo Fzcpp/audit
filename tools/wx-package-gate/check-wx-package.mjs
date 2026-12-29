@@ -12,8 +12,9 @@ export const EXIT_PASS = 0;
 export const EXIT_SIZE_LIMIT_FAIL = 1;
 export const EXIT_STRUCTURAL_ERROR = 2;
 
-const VALUE_FLAGS = new Set(['--dir', '--zip', '--manifest', '--json']);
+const VALUE_FLAGS = new Set(['--dir', '--zip', '--manifest', '--json', '--audit-wasm-mode']);
 const BOOLEAN_FLAGS = new Set(['--require-audit-wasm']);
+const AUDIT_WASM_MODE_VALUES = new Set(['core', 'legacy-two-wasm']);
 
 export function parseCheckWxPackageArgs(argv) {
   if (!Array.isArray(argv)) {
@@ -25,6 +26,7 @@ export function parseCheckWxPackageArgs(argv) {
     manifest: null,
     json: null,
     requireAuditWasm: false,
+    auditWasmMode: null,
     help: false,
   };
   for (let i = 0; i < argv.length; i += 1) {
@@ -61,14 +63,24 @@ export function parseCheckWxPackageArgs(argv) {
     if (typeof value !== 'string' || value.length === 0 || (value.startsWith('--') && value !== '--')) {
       throw new Error(`参数 ${flag} 缺少有效取值`);
     }
-    const valueKey = flag === '--dir' ? 'dir' : flag === '--zip' ? 'zip' : flag === '--manifest' ? 'manifest' : 'json';
+    const valueKey = flag === '--dir' ? 'dir'
+      : flag === '--zip' ? 'zip'
+        : flag === '--manifest' ? 'manifest'
+          : flag === '--json' ? 'json'
+            : 'auditWasmMode';
     if (options[valueKey] !== null) {
       throw new Error(`参数 ${flag} 重复指定，拒绝用最后一个值覆盖前面的值以免误判检查对象`);
+    }
+    if (flag === '--audit-wasm-mode') {
+      if (!AUDIT_WASM_MODE_VALUES.has(value)) {
+        throw new Error(`参数 --audit-wasm-mode 取值非法：${value}（仅支持 core / legacy-two-wasm；legacy-two-wasm 为显式 legacy 双 wasm 模式）`);
+      }
     }
     if (flag === '--dir') options.dir = value;
     else if (flag === '--zip') options.zip = value;
     else if (flag === '--manifest') options.manifest = value;
     else if (flag === '--json') options.json = value;
+    else if (flag === '--audit-wasm-mode') options.auditWasmMode = value;
   }
   return options;
 }
@@ -76,8 +88,8 @@ export function parseCheckWxPackageArgs(argv) {
 export function usageText() {
   return [
     'Usage:',
-    '  node tools/wx-package-gate/check-wx-package.mjs --dir <目录> [--manifest <game.json路径>] [--json <输出json路径>] [--require-audit-wasm]',
-    '  node tools/wx-package-gate/check-wx-package.mjs --zip <zip路径> [--manifest <zip内路径或外部game.json路径>] [--json <输出json路径>] [--require-audit-wasm]',
+    '  node tools/wx-package-gate/check-wx-package.mjs --dir <目录> [--manifest <game.json路径>] [--json <输出json路径>] [--require-audit-wasm] [--audit-wasm-mode core|legacy-two-wasm]',
+    '  node tools/wx-package-gate/check-wx-package.mjs --zip <zip路径> [--manifest <zip内路径或外部game.json路径>] [--json <输出json路径>] [--require-audit-wasm] [--audit-wasm-mode core|legacy-two-wasm]',
     '',
     'Limits (hard fail, never warn-pass):',
     '  main            <= 4,194,304 B (4 MiB, official; advisory warn line 3.8 MiB)',
@@ -85,17 +97,26 @@ export function usageText() {
     '  independent sub <= 4,194,304 B (4 MiB, official)',
     '  normal sub      uncapped (official: no per-package limit; only total 30 MiB binds, ADR-029)',
     '',
-    'Audit wasm placement (M1460, fail-closed when enabled):',
-    '  Auto-enabled when the package or manifest carries audit_layout_kernel.wasm /',
-    '  audit_font_shaper.wasm; --require-audit-wasm forces it for any package.',
-    '  Both wasm files must sit at the canonical audit-wasm subpackage paths,',
-    '  exceed 50,000 B each and match manifest byte sizes when declared; when',
-    '  readable bytes are available (dir/ZIP) the shipped modules must also',
-    '  pass final-form validation (import-free, pinned export surface) and',
-    '  declared sizes must equal the readable content lengths (M92-R2);',
-    '  any .wasm.br twin must brotli-decompress to the same pinned module',
-    '  and stray audit-named .wasm.br files outside the canonical twin',
-    '  paths are rejected; legacy typora layout_kernel.wasm must be absent;',
+    'Audit wasm placement (M1460/M1491/M186/M196, fail-closed when enabled):',
+    '  Auto-enabled when the package or manifest carries an audit wasm entry',
+    '  (audit-wasm/audit_core.wasm, audit-wasm/audit_core.wasm.br, or the',
+    '  explicit legacy audit-wasm/audit_layout_kernel.wasm /',
+    '  audit_font_shaper.wasm); --require-audit-wasm forces it for any package.',
+    '  Default mode is `core` (M186 single-core final form): the unified',
+    '  audit-wasm/audit_core.wasm must exist at the canonical path, exceed',
+    '  50,000 B and match manifest byte sizes when declared; when readable',
+    '  bytes are available (dir/ZIP) it must pass final-form validation against',
+    '  the pinned audit-core 112-export surface (import-free) and declared sizes',
+    '  must equal readable lengths (M92-R2). Any audit-wasm/audit_core.wasm.br',
+    '  twin, when present, must brotli-decompress (budget bounded, floor on',
+    '  decompressed bytes) to the same pinned module and agree byte-for-byte',
+    '  with the shipped plain module.',
+    '  Explicit legacy mode (--audit-wasm-mode legacy-two-wasm, or manifest',
+    '  entries flagged legacyTwoWasm / declaring the legacy canonical paths)',
+    '  validates the legacy pair audit-wasm/audit_layout_kernel.wasm +',
+    '  audit-wasm/audit_font_shaper.wasm (and their .wasm.br twins) instead.',
+    '  In both modes stray audit-named .wasm.br files outside the canonical',
+    '  twin paths are rejected; legacy typora layout_kernel.wasm must be absent;',
     '  .faf1 / *.fontasset FontAsset files must live in subpackages only',
     '  (never the main package).',
     '',
@@ -155,6 +176,7 @@ export function runCli(argv = process.argv.slice(2), streams = {}) {
       zip: opts.zip,
       manifest: opts.manifest,
       requireAuditWasm: opts.requireAuditWasm === true,
+      auditWasmMode: opts.auditWasmMode ?? undefined,
     });
     result.cli = {
       dir: opts.dir,
@@ -162,6 +184,7 @@ export function runCli(argv = process.argv.slice(2), streams = {}) {
       manifest: opts.manifest,
       json: opts.json ? path.resolve(opts.json) : null,
       requireAuditWasm: opts.requireAuditWasm === true,
+      auditWasmMode: opts.auditWasmMode,
     };
 
     stdout.write(`${formatPackageGateReport(result)}\n`);
