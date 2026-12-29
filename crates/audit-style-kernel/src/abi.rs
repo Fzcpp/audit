@@ -26,7 +26,12 @@
 //!       accepted at any pointer, never dereferenced, and decoded as an empty
 //!       (truncated) APR1 blob)
 //!   air_style_set_tree(handle, ptr, len) -> u32 (0 ok, 100 + tree_err with
-//!       tree errors 1..8 = 101..108, 10 bad handle, 11/12 as above)
+//!       tree errors 1..8 = 101..108, 10 bad handle, 11/12 as above; M248
+//!       adds the AST1 header flag bit3 media-context + global pseudo-state
+//!       block: unknown flag bits / invalid media enum words / unknown
+//!       global pseudo-state bits -> 107 (TREE_ERR_BAD_FLAG), non-finite or
+//!       negative aspect ratio -> 104 (TREE_ERR_LIMIT), truncated block ->
+//!       103 (TREE_ERR_TRUNCATED))
 //!   air_style_resolve(handle) -> u32 (0 ok, 10 bad handle, 20 rules not set,
 //!       21 tree not set)
 //!   air_style_node_count(handle) -> u32

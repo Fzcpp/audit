@@ -616,3 +616,7 @@ pub const GRID_LINE_SPAN_NAMED: u32 = 4;
 
 /// AST1 header flag bit2 (safe-area insets follow the header flags).
 pub const TREE_FLAG_SAFE_AREA_INSETS: u32 = 4;
+/// AST1 header flag bit3 (M248: 32-byte media-context block with pointer /
+/// hover / any-pointer / any-hover / prefers-reduced-motion / aspect-ratio and
+/// the global pseudo-state bitmask follows the flags word).
+pub const TREE_FLAG_MEDIA_CONTEXT: u32 = 8;
