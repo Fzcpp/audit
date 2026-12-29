@@ -37,7 +37,6 @@ import {
   normalizeCoreBudgets,
   packCoreBuffer,
   packCoreFile,
-  sha256Of,
   validateCoreManifest,
 } from './core-pack.mjs';
 
@@ -171,7 +170,13 @@ export function parseArgs(argv) {
 
 function isUnderDir(childAbs, dirAbs) {
   const rel = path.relative(dirAbs, childAbs);
-  return rel === '' || (!rel.startsWith('..' + path.sep) && !path.isAbsolute(rel));
+  if (rel === '') return true;
+  if (path.isAbsolute(rel)) return false;
+  // win32 上 NTFS 大小写不敏感：path.win32.relative('...\\reports','...\\REPORTS\\evil')
+  // 返回 '..\\REPORTS\\...' 使大小写敏感的 startsWith('..\\') 误判为「不在目录内」而绕过
+  // reports/ 拒写守卫。统一在 win32 下折叠大小写再比对（与 samePathWindowsSafe 同口径）。
+  const relCmp = process.platform === 'win32' ? rel.toLowerCase() : rel;
+  return !(relCmp === '..' || relCmp.startsWith('..' + path.sep.toLowerCase()));
 }
 
 function samePathWindowsSafe(a, b) {
@@ -182,6 +187,12 @@ function samePathWindowsSafe(a, b) {
 
 function isReportsPath(absPath) {
   const root = path.join(AUDIT_DIR, 'reports');
+  return isUnderDir(absPath, root);
+}
+
+// 供测试注入 AUDIT_DIR 以便覆盖 reports/ 大小写变体守卫（默认取真实 AUDIT_DIR）。
+export function isReportsPathForTest(absPath, auditDir = AUDIT_DIR) {
+  const root = path.join(auditDir, 'reports');
   return isUnderDir(absPath, root);
 }
 
@@ -386,7 +397,6 @@ function runCorePack(opts, params) {
   });
   // 写盘后用真往返复核刚落盘的孪生（dry-run 跳过读回，只做内存往返结论）。
   if (!opts.dryRun) {
-    const brAbs = path.join(outAbs, CORE_BR_FILE_NAME);
     const check = validateCoreManifest(manifest, {
       budgetOverrides,
       readFile: (rel) => fs.readFileSync(path.join(outAbs, ...rel.split('/'))),
@@ -396,7 +406,6 @@ function runCorePack(opts, params) {
       const detail = check.errors.map((e) => `${e.code}: ${e.message}`).join('; ') || 'roundTripVerified=false';
       throw new Error(`核心落盘后复核失败：${detail}`);
     }
-    void brAbs;
   }
   return { manifest, manifestAbs: written };
 }
@@ -529,7 +538,10 @@ export function runCli(argv = process.argv.slice(2), streams = {}) {
 }
 
 // 供测试/调用方复用的核心入口（等价 CLI 子集，不经 process.argv）。
-export { CORE_BUDGETS, CORE_BR_FILE_NAME, CORE_FILE_NAME, CORE_PACK_SCHEMA, normalizeCoreBudgets, packCoreBuffer, packCoreFile, sha256Of, validateCoreManifest };
+// 注：reports/ 拒写守卫只在 CLI 层（runCorePack/packInputs）执行；
+// packCoreFile 作为库函数调用时不做该检查，调用方须自行保证输出不在 reports/ 下
+// （见 core-pack.mjs packCoreFile 文档）。sha256 计算统一走 wasm-pack.mjs 的 sha256Hex。
+export { CORE_BUDGETS, CORE_BR_FILE_NAME, CORE_FILE_NAME, CORE_PACK_SCHEMA, normalizeCoreBudgets, packCoreBuffer, packCoreFile, validateCoreManifest };
 
 function isInvokedAsMainModule() {
   if (!process.argv[1]) return false;

@@ -8,16 +8,19 @@
 // audit-wasm-pack/1）的分工：
 // - 通用路径面向任意 .wasm 集合（多文件、目录递归），清单无预算字段；
 // - 核心路径只认单个 audit_core.wasm，强制 .wasm.br 孪生、双 sha256、
-//   往返结论与三项预算上限（raw/br/single 分包硬限），fail-closed。
+//   往返结论与三项预算上限（raw/br/single，均为 4 MiB 自设保守门，见下），fail-closed。
 //
 // 设计口径（与 M73 一致的确定性/ fail-closed 纪律）：
 // - 确定性：复用 M73 的固定 brotli 参数与 packWasmBuffer/verifyRoundTrip；
 //   清单字段集与键序固定、files 按 output 排序、不含时间戳/绝对路径，
 //   同一输入字节逐字节可复现（清单 JSON 与 .br 内容均如此）。
-// - 预算：CORE_BUDGETS.brotliBytes/rawBytes 取微信官方硬限——主包
-//   4 MiB（4194304 B）与独立分包 4 MiB（4194304 B）；singlePackageBytes
-//   同为 4194304 B。预算只准收紧（validate/pack 收到更小的上限合法、
-//   超过官方值即拒绝），不放宽官方硬限（见 docs/07）。预算字段写入
+// - 预算：三项预算上限（rawBytes/brotliBytes/singlePackageBytes）均取
+//   4194304 B（4 MiB）。官方硬限为总包 30 MiB / 主包 4 MiB / 独立分包
+//   4 MiB，普通分包官方无单包上限——ADR-029 已移除普通分包 4 MiB 自设
+//   预算（见 docs/07）；本模块的 4 MiB 上限是对照主包/独立分包官方硬限
+//   的保守自设门，数值与两条官方 4 MiB 硬限偶合一致、仅能收紧，不得表述
+//   为「官方普通分包上限」。预算只准收紧（validate/pack 收到更小的上限
+//   合法、超过本上限即拒绝），不放宽微信官方硬限（见 docs/07）。预算字段写入
 //   清单 budgets，校验时逐项复核「清单声明值 == 校验器预期值」，
 //   篡改预算值（如把上限改大）即 fail-closed。
 // - 往返验证：每文件压缩后立即 brotliDecompressSync 解压比对长度与
@@ -31,7 +34,6 @@
 // 本模块为 tools/ 离线工具，只在 Node 侧运行，绝不进入运行包（INV-18）；
 // 不修改任何运行时加载器。
 
-import crypto from 'node:crypto';
 import { brotliDecompressSync } from 'node:zlib';
 
 import {
@@ -48,7 +50,7 @@ export const CORE_PACK_SCHEMA = 'audit-wasm-core-pack/1';
 export const CORE_FILE_NAME = 'audit_core.wasm';
 export const CORE_BR_FILE_NAME = 'audit_core.wasm.br';
 
-// wx 官方硬限（字节）：主包 4 MiB、独立分包 4 MiB。只准收紧，不放宽。
+// 包体上限（字节）：本模块三项预算均为 4 MiB（见文件头 ADR-029/官方硬限说明）。只准收紧，不放宽。
 export const CORE_PACKAGE_LIMIT_BYTES = 4 * 1024 * 1024; // 4194304
 
 export const CORE_BUDGETS = Object.freeze({
@@ -205,6 +207,26 @@ const ENTRY_KEYS = [
   'ratio', 'savedPercent', 'sha256', 'compressedSha256', 'brotli',
   'roundTrip', 'budgets', 'budgetPass', 'budgetExceeded',
 ];
+// 清单顶层键集与 buildManifest 产出形状恰一致（含 totals/params/budgetsPass/failures）：
+// 校验器强制精确键集，未知键或缺键（删 totals/params 等）一律 fail-closed，
+// 杜绝「未知顶层键 / 缺 totals 仍 ok=true」的声明冒充。
+const TOP_LEVEL_KEYS = [
+  'schemaVersion', 'evidenceLevel', 'pass', 'dryRun', 'core', 'budgets',
+  'budgetsPass', 'params', 'totals', 'fileCount', 'files', 'failures',
+];
+
+// 由条目 budgetExceeded 派生期望的顶层 failures（与 buildManifest 同口径）。
+// 供校验器复核清单 failures 与预算复算结论的一致性（自报不得盖过复核）。
+function expectedFailures(entry) {
+  if (!Array.isArray(entry.budgetExceeded)) return null;
+  if (entry.budgetPass === true) return [];
+  return entry.budgetExceeded.map((b) => ({
+    input: entry.input,
+    output: entry.output,
+    code: 'budget-exceeded',
+    message: `预算超限 ${b && b.field}: ${b && b.actual} B > ${b && b.limit} B`,
+  }));
+}
 
 function isPlainObject(v) {
   return v !== null && typeof v === 'object' && !Array.isArray(v);
@@ -237,6 +259,14 @@ export function validateCoreManifest(manifest, options = {}) {
     expectedBudgets = normalizeCoreBudgets(opts.budgetOverrides);
   } catch (err) {
     return { ok: false, errors: [{ code: 'budget-invalid', message: err.message }] };
+  }
+
+  // 顶层键集精确（防未知键混入/缺键删除，如删 totals/params 或注入 evil 键）
+  for (const key of Object.keys(manifest)) {
+    if (!TOP_LEVEL_KEYS.includes(key)) fail('top-level-unknown-key', `清单含未知顶层字段：${key}`);
+  }
+  for (const key of TOP_LEVEL_KEYS) {
+    if (!Object.prototype.hasOwnProperty.call(manifest, key)) fail('top-level-missing-key', `清单缺顶层字段：${key}`);
   }
 
   // 结构字段
@@ -295,8 +325,47 @@ export function validateCoreManifest(manifest, options = {}) {
   if (!SHA256_RE.test(String(entry.sha256 ?? ''))) fail('sha256-invalid', 'sha256 必须是 64 位小写十六进制');
   if (!SHA256_RE.test(String(entry.compressedSha256 ?? ''))) fail('compressed-sha256-invalid', 'compressedSha256 必须是 64 位小写十六进制');
   if (entry.roundTrip !== 'ok') fail('roundtrip-not-ok', `roundTrip 必须为 ok，收到：${String(entry.roundTrip)}`);
-  if (manifest.pass !== (entry.budgetPass === true)) {
-    fail('pass-mismatch', `清单 pass=${String(manifest.pass)} 与条目 budgetPass=${String(entry.budgetPass)} 不一致（AND 取值，自报不得盖过复核）`);
+  // pass / budgetsPass 与复算预算结论的 AND 一致性复核（自报不得盖过复核）：
+  // - 条目 budgetPass 必须与以清单 budgets 复算的超限结论一致；
+  // - 顶层 budgetsPass 必须与条目 budgetPass 一致；
+  // - 顶层 pass 必须与复算通过结论一致（即 budgetsPass 与条目通过的 AND；
+  //   单文件核心清单语义下 budgetsPass 与 budgetPass 本应同值，pass 与二者同值）。
+  // 预算复算（computedPass）在此先算一份，预算复核段复用（以 entry.budgets 为
+  // 声明上限复算，与下文以此判超限/exceeded 一致）；budgets 缺失/非法时跳过深比对，
+  // 由 budget-mismatch / entry-budget-mismatch 已 fail-closed。
+  let computedPassForTop = null;
+  if (sizeOk && isPlainObject(entry.budgets)
+    && Number.isInteger(entry.budgets.rawBytes) && Number.isInteger(entry.budgets.brotliBytes)
+    && Number.isInteger(entry.budgets.singlePackageBytes)) {
+    const exceededNow = (entry.originalBytes > entry.budgets.rawBytes ? 1 : 0)
+      + (entry.compressedBytes > entry.budgets.brotliBytes ? 1 : 0)
+      + (entry.compressedBytes > entry.budgets.singlePackageBytes ? 1 : 0);
+    computedPassForTop = exceededNow === 0;
+  }
+  if (computedPassForTop !== null && entry.budgetPass !== computedPassForTop) {
+    fail('budget-pass-mismatch', `budgetPass=${String(entry.budgetPass)} 与复算超限结论（pass=${computedPassForTop}）冲突`);
+  }
+  if (manifest.budgetsPass !== (entry.budgetPass === true)) {
+    fail('budgets-pass-mismatch', `清单 budgetsPass=${String(manifest.budgetsPass)} 与条目 budgetPass=${String(entry.budgetPass)} 不一致（AND 取值，自报不得盖过复核）`);
+  }
+  {
+    const expectedTopPass = computedPassForTop !== null ? computedPassForTop : (entry.budgetPass === true);
+    if (manifest.pass !== (expectedTopPass === true)) {
+      fail('pass-mismatch', `清单 pass=${String(manifest.pass)} 与复算预算结论（pass=${expectedTopPass}）不一致（AND 取值，自报不得盖过复核）`);
+    }
+  }
+  // failures 与预算复算结论一致（唯 budget-exceeded 条目）：清单 failures 必须恰为
+  // 期望的 failures 派生（预算通过时为空数组；超限时恰含对应条目且 code/message 一致）。
+  // 假 failures（如预算通过却注入 fake 条目）或缺失/多余条目即 fail-closed。
+  {
+    const expectedF = expectedFailures(entry);
+    if (expectedF !== null) {
+      if (!Array.isArray(manifest.failures) || !deepEqual(manifest.failures, expectedF)) {
+        fail('failures-mismatch', '清单 failures 与预算复算结论不一致（通过时须为空数组，超限时须恰含 budget-exceeded 条目）');
+      }
+    } else if (manifest.failures !== undefined && !Array.isArray(manifest.failures)) {
+      fail('failures-mismatch', '清单 failures 必须是数组');
+    }
   }
 
   // brotli 参数：必须可归一化且与清单 params 顶层一致。
@@ -305,8 +374,8 @@ export function validateCoreManifest(manifest, options = {}) {
     if (!deepEqual(entry.brotli, normalized)) {
       fail('brotli-params-mismatch', `files[0].brotli 非归一化形状：${JSON.stringify(entry.brotli)}`);
     }
-    if (manifest.params !== undefined && !deepEqual(manifest.params, normalized)) {
-      fail('brotli-params-top-mismatch', '清单 params 与 files[0].brotli 不一致');
+    if (!deepEqual(manifest.params, normalized)) {
+      fail('brotli-params-top-mismatch', '清单 params 与 files[0].brotli 不一致（params 缺失时由顶层键集精确已 fail-closed，此处为值比对）');
     }
   } catch (err) {
     fail('brotli-params-invalid', err.message);
@@ -341,10 +410,12 @@ export function validateCoreManifest(manifest, options = {}) {
     }
   }
 
-  // totals 复核（存在时）
-  if (isPlainObject(manifest.totals) && sizeOk) {
+  // totals 复核（顶层键集精确已要求 totals 存在；此处复核其值与条目一致）
+  if (sizeOk) {
     const t = manifest.totals;
-    if (t.originalBytes !== entry.originalBytes || t.compressedBytes !== entry.compressedBytes
+    if (!isPlainObject(t)) {
+      fail('totals-mismatch', 'totals 必须是对象（单文件核心清单的 totals 为条目尺寸/比例汇总）');
+    } else if (t.originalBytes !== entry.originalBytes || t.compressedBytes !== entry.compressedBytes
       || t.savedBytes !== entry.savedBytes || t.ratio !== entry.ratio || t.savedPercent !== entry.savedPercent) {
       fail('totals-mismatch', 'totals 与 files[0] 尺寸/比例不一致');
     }
@@ -417,6 +488,12 @@ function isUnderDir(childAbs, dirAbs, pathMod) {
 // opts: { inputPath, outDir, manifestPath?, params?, budgetOverrides?, dryRun?, fs, path }
 // fs/path 可注入便于测试；缺省用 node:fs/node:path 动态导入的真实实现
 // （由 CLI 层传入，保持本核心函数不硬依赖 fs 亦可被纯内存测试调用）。
+//
+// 库调用纪律：本函数不做 reports/ 拒写检查——该守卫只在 CLI 层
+// （pack-wasm-br.mjs runCorePack/packInputs）执行；作为库直接调用时
+// 调用方须自行保证 outDir/manifestPath 不在 audit/reports/ 下。
+// 路径覆盖守卫：manifestAbs 与输入 inAbs 相同（大小写不敏感）时在读输入
+// 之前即拒绝（清单不得覆盖源 wasm）；outFile 与输入/清单互指同样拒绝。
 export function packCoreFile(opts = {}) {
   const inputPath = opts.inputPath;
   const outDir = opts.outDir;
@@ -443,6 +520,12 @@ export function packCoreFile(opts = {}) {
   const samePathWin = (a, b) => (pathMod.resolve(a).toLowerCase() === pathMod.resolve(b).toLowerCase());
   if (samePathWin(outFileAbs, inAbs) || samePathWin(outFileAbs, manifestAbs)) {
     throw new Error(`输出路径不得覆盖输入或清单文件：${CORE_BR_FILE_NAME}`);
+  }
+  // 清单不得覆盖输入 wasm（P2-1）：--manifest 若指向输入本身（或任何已存在的输入文件），
+  // 写清单会把源 wasm 洗掉。写盘前（读输入之前）先拒绝；
+  // 同时 outFile 与 manifest 互指时亦由上条 outFile==manifest 先行拦截。
+  if (samePathWin(manifestAbs, inAbs)) {
+    throw new Error(`清单路径不得覆盖输入 wasm 文件：${manifestAbs}（与输入相同：${inAbs}）`);
   }
 
   const original = fsMod.readFileSync(inAbs);
@@ -471,8 +554,4 @@ export function packCoreFile(opts = {}) {
     }
   }
   return { manifest, manifestAbs, outAbs, outFileAbs, packed };
-}
-
-export function sha256Of(bytes) {
-  return crypto.createHash('sha256').update(bytes).digest('hex');
 }

@@ -96,6 +96,31 @@ test('M105 CLI --core --validate: exit 0 honest; tampered manifest exit 1; missi
   });
 });
 
+test('M105 CLI P2-1/P2-3: manifest == input exit 2 and source preserved; REPORTS case-variant out exit 2 (win32)', () => {
+  withTempDir('m105-cli-p2-guards-', (dir) => {
+    const wasmPath = path.join(dir, 'audit_core.wasm');
+    const original = coreFixture(8);
+    fs.writeFileSync(wasmPath, original);
+    const outDir = path.join(dir, 'packed');
+
+    // --manifest 指向输入本身 → exit 2，源 wasm 逐字节保留（不被清单 JSON 覆盖）
+    const r1 = runCli(['--core', '--in', wasmPath, '--out', outDir, '--manifest', wasmPath]);
+    assert.equal(r1.status, 2, `stdout=${r1.stdout} stderr=${r1.stderr}`);
+    assert.deepEqual(fs.readFileSync(wasmPath), original);
+
+    // win32：--out 指向 audit/reports 的大小写变体（REPORTS）→ exit 2 拒写
+    if (process.platform === 'win32') {
+      const reportsCaseOut = path.join(AUDIT_DIR, 'REPORTS', 'm105-p2-probe');
+      const r2 = runCli(['--core', '--in', wasmPath, '--out', reportsCaseOut]);
+      assert.equal(r2.status, 2, `stdout=${r2.stdout} stderr=${r2.stderr}`);
+      assert.match(r2.stderr, /reports/);
+      const m2 = runCli(['--core', '--in', wasmPath, '--out', outDir, '--manifest', path.join(AUDIT_DIR, 'Reports', 'm105-p2-probe.json')]);
+      assert.equal(m2.status, 2, `stdout=${m2.stdout} stderr=${m2.stderr}`);
+      assert.deepEqual(fs.readFileSync(wasmPath), original);
+    }
+  });
+});
+
 test('M105 CLI --core guards: wrong name / budget widening / reports-out all exit 2; tight budget exceeded is exit 1 after pack', () => {
   withTempDir('m105-cli-guards-', (dir) => {
     const outDir = path.join(dir, 'packed');

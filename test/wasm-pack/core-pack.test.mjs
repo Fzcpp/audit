@@ -17,7 +17,8 @@ import {
   packCoreFile,
   validateCoreManifest,
 } from '../../tools/wasm-pack/core-pack.mjs';
-import { parseArgs } from '../../tools/wasm-pack/pack-wasm-br.mjs';
+import { isReportsPathForTest, parseArgs } from '../../tools/wasm-pack/pack-wasm-br.mjs';
+import { sha256Hex } from '../../tools/wasm-pack/wasm-pack.mjs';
 
 function withTempDir(prefix, fn) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -256,6 +257,175 @@ test('M105 validateCoreManifest: corrupt/missing .br readback fails, never fakes
     assert.equal(r3.ok, false);
     assert.ok(r3.errors.some((e) => e.code === 'br-read-failed'));
   });
+});
+
+test('M105 P2-1 packCoreFile: manifest == input wasm path rejected before read/write, source preserved', () => {
+  withTempDir('m105-p21-manifest-input-', (dir) => {
+    const srcDir = path.join(dir, 'src');
+    const outDir = path.join(dir, 'out');
+    fs.mkdirSync(srcDir, { recursive: true });
+    const inputPath = path.join(srcDir, CORE_FILE_NAME);
+    const original = coreFixture(16);
+    fs.writeFileSync(inputPath, original);
+    const before = fs.readFileSync(inputPath);
+
+    // manifest 指向输入本身 → 在读入/写出前拒绝（源文件不得被清单 JSON 覆盖）
+    assert.throws(
+      () => packCoreFile({ inputPath, outDir, manifestPath: inputPath, fs, path }),
+      /清单路径不得覆盖输入/,
+    );
+    assert.deepEqual(fs.readFileSync(inputPath), before, '源 wasm 字节必须原样保留');
+    assert.deepEqual(fs.readFileSync(inputPath), original);
+
+    // 大小写变体（NTFS 大小写不敏感）：AUDIT_CORE.WASM 指向同一文件亦拒
+    if (process.platform === 'win32') {
+      const upper = path.join(srcDir, 'AUDIT_CORE.WASM');
+      assert.throws(
+        () => packCoreFile({ inputPath, outDir, manifestPath: upper, fs, path }),
+        /清单路径不得覆盖输入/,
+      );
+      assert.deepEqual(fs.readFileSync(inputPath), before);
+    }
+
+    // manifest 指向 .br 输出路径 → 同样拒绝（outFile == manifest）
+    assert.throws(
+      () => packCoreFile({
+        inputPath, outDir,
+        manifestPath: path.join(outDir, CORE_BR_FILE_NAME),
+        fs, path,
+      }),
+      /输出路径不得覆盖输入或清单文件/,
+    );
+    assert.deepEqual(fs.readFileSync(inputPath), before);
+  });
+});
+
+test('M105 P2-2 validateCoreManifest: budgetsPass/pass/failures recomputed; exact top keys; totals/params required', () => {
+  withTempDir('m105-p22-validate-top-', (dir) => {
+    const { manifest, outDir, original } = packToManifestDir(dir, {});
+    const readFile = (rel) => fs.readFileSync(path.join(outDir, ...rel.split('/')));
+    const clone = () => JSON.parse(JSON.stringify(manifest));
+    const opts = { readFile, expectedBytes: original };
+
+    // 诚实清单仍通过（新复核不误伤）
+    assert.equal(validateCoreManifest(clone(), opts).ok, true, JSON.stringify(validateCoreManifest(clone(), opts).errors));
+
+    // budgetsPass=false（自报翻转）→ 与条目 budgetPass/复算结论不一致即拒
+    const b1 = clone(); b1.budgetsPass = false;
+    const r1 = validateCoreManifest(b1, opts);
+    assert.equal(r1.ok, false);
+    assert.ok(r1.errors.some((e) => e.code === 'budgets-pass-mismatch'), JSON.stringify(r1.errors));
+
+    // pass=false 自报翻转（预算实际通过）→ pass-mismatch
+    const b2 = clone(); b2.pass = false;
+    const r2 = validateCoreManifest(b2, opts);
+    assert.equal(r2.ok, false);
+    assert.ok(r2.errors.some((e) => e.code === 'pass-mismatch'), JSON.stringify(r2.errors));
+
+    // pass/budgetsPass 非布尔自报（truthy 冒充）→ 同样不一致即拒
+    const b2b = clone(); b2b.budgetsPass = 1; b2b.pass = 'yes';
+    assert.equal(validateCoreManifest(b2b, opts).ok, false);
+
+    // failures 注入假条目（预算通过时应为空数组）→ failures-mismatch
+    const b3 = clone(); b3.failures = [{ input: 'audit_core.wasm', output: 'audit_core.wasm.br', code: 'fake', message: 'x' }];
+    const r3 = validateCoreManifest(b3, opts);
+    assert.equal(r3.ok, false);
+    assert.ok(r3.errors.some((e) => e.code === 'failures-mismatch'), JSON.stringify(r3.errors));
+
+    // 未知顶层键 → top-level-unknown-key
+    const b4 = clone(); b4.evil = 1;
+    const r4 = validateCoreManifest(b4, opts);
+    assert.equal(r4.ok, false);
+    assert.ok(r4.errors.some((e) => e.code === 'top-level-unknown-key'), JSON.stringify(r4.errors));
+
+    // 删除 totals → top-level-missing-key（键集精确要求 totals/params 必存）
+    const b5 = clone(); delete b5.totals;
+    const r5 = validateCoreManifest(b5, opts);
+    assert.equal(r5.ok, false);
+    assert.ok(r5.errors.some((e) => e.code === 'top-level-missing-key' && /totals/.test(e.message)), JSON.stringify(r5.errors));
+
+    // 删除 params → top-level-missing-key
+    const b6 = clone(); delete b6.params;
+    const r6 = validateCoreManifest(b6, opts);
+    assert.equal(r6.ok, false);
+    assert.ok(r6.errors.some((e) => e.code === 'top-level-missing-key' && /params/.test(e.message)), JSON.stringify(r6.errors));
+
+    // dryRun 声明翻转：dryRun 只是打包声明（校验器无外部真值可对），不单独翻红
+    // —— 但与 budgetsPass/failures 等派生字段联动翻转时仍由对应复核拦截（见上）。
+    const b7 = clone(); b7.dryRun = true;
+    const r7 = validateCoreManifest(b7, opts);
+    assert.equal(r7.ok, true, JSON.stringify(r7.errors));
+
+    // 超限诚实清单：pass=false/budgetsPass=false/failures 恰含 budget-exceeded 条目时通过复核
+    const tiny = packCoreBuffer(coreFixture(4), {}, { rawBytes: 10, brotliBytes: 4194304, singlePackageBytes: 4194304 });
+    const tinyManifest = JSON.parse(JSON.stringify({
+      schemaVersion: CORE_PACK_SCHEMA,
+      evidenceLevel: 'L1-static-bytes',
+      pass: false,
+      dryRun: false,
+      core: CORE_FILE_NAME,
+      budgets: tiny.budgets,
+      budgetsPass: false,
+      params: tiny.brotli,
+      totals: {
+        originalBytes: tiny.originalBytes, compressedBytes: tiny.compressedBytes,
+        savedBytes: tiny.savedBytes, ratio: tiny.ratio, savedPercent: tiny.savedPercent,
+      },
+      fileCount: 1,
+      files: [({
+        input: tiny.input, output: tiny.output, originalBytes: tiny.originalBytes,
+        compressedBytes: tiny.compressedBytes, savedBytes: tiny.savedBytes,
+        ratio: tiny.ratio, savedPercent: tiny.savedPercent,
+        sha256: tiny.sha256, compressedSha256: tiny.compressedSha256,
+        brotli: tiny.brotli, roundTrip: tiny.roundTrip, budgets: tiny.budgets,
+        budgetPass: tiny.budgetPass, budgetExceeded: tiny.budgetExceeded,
+      })],
+      failures: tiny.budgetExceeded.map((b) => ({
+        input: tiny.input, output: tiny.output, code: 'budget-exceeded',
+        message: `预算超限 ${b.field}: ${b.actual} B > ${b.limit} B`,
+      })),
+    }));
+    const rTiny = validateCoreManifest(tinyManifest, { budgetOverrides: { rawBytes: 10 } });
+    assert.equal(rTiny.ok, true, JSON.stringify(rTiny.errors));
+
+    // 超限清单把 pass/budgetsPass 伪造成 true → 复核拦下（自报不得盖过复算）
+    const b8 = JSON.parse(JSON.stringify(tinyManifest));
+    b8.pass = true; b8.budgetsPass = true; b8.failures = [];
+    const r8 = validateCoreManifest(b8, { budgetOverrides: { rawBytes: 10 } });
+    assert.equal(r8.ok, false, JSON.stringify(r8.errors));
+    assert.ok(r8.errors.some((e) => ['pass-mismatch', 'budgets-pass-mismatch', 'failures-mismatch'].includes(e.code)));
+  });
+});
+
+test('M105 P2-3 reports/ guard: win32 case-variant (REPORTS) rejected; non-reports allowed', () => {
+  // 直接以临时 audit 根注入校验 reports 判定（函数以 isUnderDir 实现，
+  // win32 下大小写折叠；非 win32 平台大小写敏感，此用例在 win32 上有牙）
+  const fakeAudit = path.join('C:', 'fake-audit-root');
+  const reportsDir = path.join(fakeAudit, 'reports');
+  assert.equal(isReportsPathForTest(reportsDir, fakeAudit), true);
+  assert.equal(isReportsPathForTest(path.join(reportsDir, 'evil.json'), fakeAudit), true);
+  assert.equal(isReportsPathForTest(path.join(fakeAudit, 'out', 'x.json'), fakeAudit), false);
+  if (process.platform === 'win32') {
+    assert.equal(
+      isReportsPathForTest(path.join(fakeAudit, 'REPORTS', 'evil.json'), fakeAudit),
+      true,
+      'REPORTS 大小写变体在 win32 (NTFS) 上必须同判为 reports/ 内',
+    );
+    assert.equal(
+      isReportsPathForTest(path.join(fakeAudit, 'Reports', 'nested', 'evil.json'), fakeAudit),
+      true,
+    );
+  }
+});
+
+test('M105 P2-4 sha helpers consolidated: sha256Of removed, single sha256Hex source', async () => {
+  const corePack = await import('../../tools/wasm-pack/core-pack.mjs');
+  const cliPack = await import('../../tools/wasm-pack/pack-wasm-br.mjs');
+  assert.equal(corePack.sha256Of, undefined, 'core-pack 不再导出重复的 sha256Of');
+  assert.equal(cliPack.sha256Of, undefined, 'pack-wasm-br 不再转发 sha256Of');
+  // 唯一 sha 来源仍正确
+  assert.equal(sha256Hex(Buffer.from('abc')), sha256Hex(Buffer.from('abc')));
+  assert.match(sha256Hex(Buffer.from('abc')), /^[0-9a-f]{64}$/);
 });
 
 test('M105 CLI parseArgs: --core/--validate/budgets wiring + mode exclusivity fail-closed', () => {
