@@ -33,6 +33,15 @@
  *   'clip-depth-exceeded', depth: 8, level: null, bit: 0, ... }` so the pass graph can
  *   route that subtree into an FBO mask layer (recursive within the group per §4.4).
  *   Overflow frames still live on the stack so nested push/pop stay balanced.
+ *   With `options.overflowMode === 'throw'` an overflow push instead fails closed with a
+ *   typed RangeError (`code: ERR_STENCIL_CLIP_DEPTH_EXCEEDED`, plus `depth`/`maxDepth`/
+ *   `activeMask`) before touching GL or the stack. Callers without an FBO mask layer
+ *   route (e.g. the flat instance renderer) use that typed error / the overflow
+ *   descriptor to raise a typed RenderContractError (blueprint §4.5).
+ *   Empty clip regions (`pushEmpty(bounds?)`): a valid-but-empty CSS clip shape covers
+ *   no pixels, so it consumes no stencil bit; while active it forces content draws to
+ *   STENCIL_TEST NEVER (descriptor `mode: 'empty'`, `empty: true`). push/pop stay
+ *   balanced, no mask geometry is issued, and ancestor bits remain intact.
  *
  * FILL RULES / TRIANGULATION:
  *   - `evenodd`: exact parity for ANY closed polygon (concave, clockwise, or
@@ -87,7 +96,8 @@
  *   Optional hooks: `clearStencilBit({ gl, level, bit, bounds, phase })` replaces the
  *   default bounding-box ZERO quad; `setClipScissor(bounds)` is invoked right before the
  *   coverage draw; `triangulate(points)` overrides ear clipping for nonzero polygons;
- *   `maxDepth` (1..7, default 7) allows a smaller stencil depth budget.
+ *   `maxDepth` (1..7, default 7) allows a smaller stencil depth budget;
+ *   `overflowMode` (`'descriptor'` default | `'throw'`) selects the depth>maxDepth contract.
  *
  * Pure browser/WeChat-safe ESM: zero Node built-in imports, zero DOM globals, zero eval, LF.
  */
@@ -109,6 +119,7 @@ export const STENCIL_CLIP_ERROR_CODES = Object.freeze({
   SELF_INTERSECTING_NONZERO: 'ERR_STENCIL_CLIP_SELF_INTERSECTING_NONZERO',
   TRIANGULATION_FAILED: 'ERR_STENCIL_CLIP_TRIANGULATION_FAILED',
   STACK_UNDERFLOW: 'ERR_STENCIL_CLIP_STACK_UNDERFLOW',
+  DEPTH_EXCEEDED: 'ERR_STENCIL_CLIP_DEPTH_EXCEEDED',
 });
 
 const GL_FALLBACK = Object.freeze({
@@ -374,6 +385,14 @@ function applyContentOverlay(gl, activeMask) {
   callIf(gl, 'stencilOp', enumOf(gl, 'KEEP'), enumOf(gl, 'KEEP'), enumOf(gl, 'KEEP'));
 }
 
+// Empty clip region state: every content fragment fails the stencil test, nothing paints.
+function applyEmptyContentOverlay(gl) {
+  callIf(gl, 'enable', enumOf(gl, 'STENCIL_TEST'));
+  callIf(gl, 'stencilMask', 0);
+  callIf(gl, 'stencilFunc', enumOf(gl, 'NEVER'), 0, 0xff);
+  callIf(gl, 'stencilOp', enumOf(gl, 'KEEP'), enumOf(gl, 'KEEP'), enumOf(gl, 'KEEP'));
+}
+
 // ---------------------------------------------------------------------------
 // Geometry helpers
 // ---------------------------------------------------------------------------
@@ -525,6 +544,21 @@ function boundsOfTriangles(triangles) {
     }
   }
   return [minX, minY, maxX, maxY];
+}
+
+function normalizeEmptyClipBounds(inputBounds) {
+  if (inputBounds === undefined || inputBounds === null) return [0, 0, 0, 0];
+  if (!isListLike(inputBounds) || inputBounds.length !== 4) {
+    throw clipRangeError('INVALID_BOUNDS', 'pushEmpty bounds must be [x, y, w, h]');
+  }
+  const bx = readFinite(inputBounds[0], 'pushEmpty.bounds[0]', 'INVALID_BOUNDS');
+  const by = readFinite(inputBounds[1], 'pushEmpty.bounds[1]', 'INVALID_BOUNDS');
+  const bw = readFinite(inputBounds[2], 'pushEmpty.bounds[2]', 'INVALID_BOUNDS');
+  const bh = readFinite(inputBounds[3], 'pushEmpty.bounds[3]', 'INVALID_BOUNDS');
+  if (bw < 0 || bh < 0) {
+    throw clipRangeError('INVALID_BOUNDS', `pushEmpty bounds width/height must be >= 0, got w=${bw} h=${bh}`);
+  }
+  return [bx, by, bw, bh];
 }
 
 function normalizeBounds(inputBounds, geometryBounds, label) {
@@ -1041,21 +1075,33 @@ export function createStencilClipStack(gl, options = {}) {
     }
     maxDepth = options.maxDepth;
   }
+  const overflowMode = options.overflowMode === undefined ? 'descriptor' : options.overflowMode;
+  if (overflowMode !== 'descriptor' && overflowMode !== 'throw') {
+    throw clipRangeError('INVALID_OPTIONS', `options.overflowMode must be 'descriptor' or 'throw', got ${String(overflowMode)}`);
+  }
 
   const frames = [];
   let activeMask = 0;
+  let overflowDepth = 0;
+  let emptyDepth = 0;
   let entryState = null;
 
   function normalizeShapeOrThrow(shape) {
     return normalizeClipShape(shape, { triangulate: triangulateOverride });
   }
 
-  function recomputeActiveMask() {
+  function recomputeCounts() {
     let mask = 0;
+    let overflow = 0;
+    let empty = 0;
     for (const frame of frames) {
       if (frame.mode === 'stencil') mask |= frame.bit;
+      else if (frame.mode === 'fbo-overflow') overflow += 1;
+      else empty += 1;
     }
     activeMask = mask;
+    overflowDepth = overflow;
+    emptyDepth = empty;
     return mask;
   }
 
@@ -1074,23 +1120,38 @@ export function createStencilClipStack(gl, options = {}) {
   }
 
   function pushNormalized(normalized) {
-    const depthIndex = frames.length;
-    if (depthIndex >= maxDepth) {
+    let stencilLevel = 0;
+    for (const frame of frames) {
+      if (frame.mode === 'stencil') stencilLevel += 1;
+    }
+    const depth = frames.length + 1;
+    if (stencilLevel >= maxDepth) {
+      if (overflowMode === 'throw') {
+        const err = clipRangeError(
+          'DEPTH_EXCEEDED',
+          `clip nesting depth ${depth} exceeds the stencil bit budget of ${maxDepth} levels; an FBO mask overflow layer is required for deeper nesting`,
+        );
+        err.depth = depth;
+        err.maxDepth = maxDepth;
+        err.activeMask = activeMask;
+        throw err;
+      }
       // Depth budget exhausted: no GL work; the caller routes the subtree into an FBO
       // mask layer (blueprint §4.4). The overflow frame keeps push/pop balanced.
       const overflowFrame = {
         mode: 'fbo-overflow',
         level: null,
         bit: 0,
-        depth: depthIndex + 1,
+        depth,
         bounds: normalized.bounds.slice(),
         activeMask,
       };
       frames.push(overflowFrame);
+      overflowDepth += 1;
       return {
         mode: 'fbo-overflow',
         reason: 'clip-depth-exceeded',
-        depth: depthIndex + 1,
+        depth,
         level: null,
         bit: 0,
         activeMask,
@@ -1098,7 +1159,7 @@ export function createStencilClipStack(gl, options = {}) {
         maxDepth,
       };
     }
-    const level = depthIndex;
+    const level = stencilLevel;
     const bit = 1 << level;
     const before = captureGlState(gl);
     try {
@@ -1118,14 +1179,14 @@ export function createStencilClipStack(gl, options = {}) {
       mode: 'stencil',
       level,
       bit,
-      depth: depthIndex + 1,
+      depth,
       bounds: normalized.bounds.slice(),
       activeMask,
     };
     frames.push(stored);
     return {
       mode: 'stencil',
-      depth: depthIndex + 1,
+      depth,
       level,
       bit,
       activeMask,
@@ -1139,6 +1200,27 @@ export function createStencilClipStack(gl, options = {}) {
     return pushNormalized(normalizeShapeOrThrow(shape));
   }
 
+  // Push an empty clip region (valid CSS shape with zero coverage). No stencil bit
+  // is consumed and no GL work is issued; content draws under it use STENCIL_TEST
+  // NEVER until pop().
+  function pushEmpty(boundsInput) {
+    const bounds = normalizeEmptyClipBounds(boundsInput);
+    if (frames.length === 0) entryState = captureGlState(gl);
+    const depth = frames.length + 1;
+    frames.push({ mode: 'empty', level: null, bit: 0, depth, bounds, activeMask });
+    emptyDepth += 1;
+    return {
+      mode: 'empty',
+      reason: 'empty-clip',
+      depth,
+      level: null,
+      bit: 0,
+      activeMask,
+      bounds: bounds.slice(),
+      emptyDepth,
+    };
+  }
+
   function pop() {
     if (frames.length === 0) {
       throw clipStateError('STACK_UNDERFLOW', 'pop() called with an empty stencil clip stack');
@@ -1146,9 +1228,32 @@ export function createStencilClipStack(gl, options = {}) {
     const frame = frames[frames.length - 1];
     if (frame.mode === 'fbo-overflow') {
       frames.pop();
+      recomputeCounts();
       return {
         mode: 'fbo-overflow',
         reason: 'clip-depth-exceeded',
+        depth: frame.depth,
+        level: null,
+        bit: 0,
+        activeMask,
+        bounds: frame.bounds.slice(),
+      };
+    }
+    if (frame.mode === 'empty') {
+      frames.pop();
+      recomputeCounts();
+      if (emptyDepth > 0) {
+        applyEmptyContentOverlay(gl);
+      } else if (activeMask !== 0) {
+        applyContentOverlay(gl, activeMask);
+      } else {
+        const restoreTarget = entryState;
+        entryState = null;
+        restoreGlState(gl, restoreTarget || defaultGlState());
+      }
+      return {
+        mode: 'empty',
+        reason: 'empty-clip',
         depth: frame.depth,
         level: null,
         bit: 0,
@@ -1164,8 +1269,10 @@ export function createStencilClipStack(gl, options = {}) {
       restoreGlState(gl, before);
     }
     frames.pop();
-    recomputeActiveMask();
-    if (activeMask !== 0) {
+    recomputeCounts();
+    if (emptyDepth > 0) {
+      applyEmptyContentOverlay(gl);
+    } else if (activeMask !== 0) {
       // Parent levels still active: leave GL in the parent's content stencil state.
       applyContentOverlay(gl, activeMask);
     } else {
@@ -1187,12 +1294,39 @@ export function createStencilClipStack(gl, options = {}) {
   function buildDescriptor() {
     const depth = frames.length;
     const bits = [];
-    let overflowDepth = 0;
+    let overflowCount = 0;
+    let emptyCount = 0;
     for (const frame of frames) {
       if (frame.mode === 'stencil') bits.push(frame.bit);
-      else overflowDepth += 1;
+      else if (frame.mode === 'fbo-overflow') overflowCount += 1;
+      else emptyCount += 1;
     }
     const mask = activeMask;
+    const overflow = overflowCount > 0;
+    if (emptyCount > 0) {
+      const before = captureGlState(gl);
+      applyEmptyContentOverlay(gl);
+      return {
+        stencilTest: true,
+        stencilFunc: enumOf(gl, 'NEVER'),
+        ref: 0,
+        mask: 0xff,
+        stencilMask: 0,
+        stencilOp: [enumOf(gl, 'KEEP'), enumOf(gl, 'KEEP'), enumOf(gl, 'KEEP')],
+        depth,
+        activeStencilDepth: bits.length,
+        overflowDepth: overflowCount,
+        emptyDepth: emptyCount,
+        activeMask: mask,
+        overflow,
+        empty: true,
+        mode: 'empty',
+        bits,
+        restore() {
+          restoreGlState(gl, before);
+        },
+      };
+    }
     if (mask === 0) {
       return {
         stencilTest: false,
@@ -1203,10 +1337,12 @@ export function createStencilClipStack(gl, options = {}) {
         stencilOp: [enumOf(gl, 'KEEP'), enumOf(gl, 'KEEP'), enumOf(gl, 'KEEP')],
         depth,
         activeStencilDepth: 0,
-        overflowDepth,
+        overflowDepth: overflowCount,
+        emptyDepth: 0,
         activeMask: 0,
-        overflow: overflowDepth > 0,
-        mode: overflowDepth > 0 ? 'fbo-overflow' : 'none',
+        overflow,
+        empty: false,
+        mode: overflow ? 'fbo-overflow' : 'none',
         bits: [],
         restore() {},
       };
@@ -1222,10 +1358,12 @@ export function createStencilClipStack(gl, options = {}) {
       stencilOp: [enumOf(gl, 'KEEP'), enumOf(gl, 'KEEP'), enumOf(gl, 'KEEP')],
       depth,
       activeStencilDepth: bits.length,
-      overflowDepth,
+      overflowDepth: overflowCount,
+      emptyDepth: 0,
       activeMask: mask,
-      overflow: overflowDepth > 0,
-      mode: overflowDepth > 0 ? 'fbo-overflow' : 'stencil',
+      overflow,
+      empty: false,
+      mode: overflow ? 'fbo-overflow' : 'stencil',
       bits,
       restore() {
         restoreGlState(gl, before);
@@ -1234,12 +1372,14 @@ export function createStencilClipStack(gl, options = {}) {
   }
 
   /**
-   * Apply the content-draw stencil state (STENCIL_TEST on, stencilFunc(EQUAL,
-   * activeMask, activeMask), stencilMask(0), stencilOp KEEP x3) on top of the current
-   * GL state and return a descriptor `{ stencilTest, stencilFunc, ref, mask,
-   * stencilMask: 0, depth, activeMask, overflow, bits, restore() }`. With an empty
-   * stack no GL state is touched and `stencilTest` is false. Caller draws content
-   * before calling `restore()` (or before `pop()`; pop() restores parent/entry state).
+   * Apply the content-draw stencil state on top of the current GL state and return a
+   * descriptor `{ stencilTest, stencilFunc, ref, mask, stencilMask: 0, depth,
+   * activeStencilDepth, overflowDepth, emptyDepth, activeMask, overflow, empty, mode,
+   * bits, restore() }`. Non-empty shapes use stencilFunc(EQUAL, activeMask, activeMask);
+   * an active pushEmpty() frame uses stencilFunc(NEVER, 0, 0xff) so nothing paints.
+   * With an empty stack no GL state is touched and `stencilTest` is false. Caller draws
+   * content before calling `restore()` (or before `pop()`; pop() restores parent/entry
+   * state).
    */
   function prepareForContentDraw() {
     return buildDescriptor();
@@ -1311,16 +1451,20 @@ export function createStencilClipStack(gl, options = {}) {
       activeMask: frame.activeMask,
     }));
     const bits = [];
-    let overflowDepth = 0;
+    let overflowCount = 0;
+    let emptyCount = 0;
     for (const frame of replay) {
       if (frame.mode === 'stencil') bits.push(frame.bit);
-      else overflowDepth += 1;
+      else if (frame.mode === 'fbo-overflow') overflowCount += 1;
+      else emptyCount += 1;
     }
     return {
       depth: replay.length,
       activeStencilDepth: bits.length,
-      overflowDepth,
-      overflow: overflowDepth > 0,
+      overflowDepth: overflowCount,
+      emptyDepth: emptyCount,
+      overflow: overflowCount > 0,
+      empty: emptyCount > 0,
       activeMask,
       bits,
       maxDepth,
@@ -1330,6 +1474,7 @@ export function createStencilClipStack(gl, options = {}) {
 
   return {
     push,
+    pushEmpty,
     pop,
     withClip,
     prepareForContentDraw,
