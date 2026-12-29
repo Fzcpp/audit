@@ -173,11 +173,11 @@ function canonicalFieldMask(kind) {
 }
 
 /**
- * Canonical field mask for a gridTracks table: base canonical mask 0x1f
- * plus bit5 autoColumns / bit6 autoRows when at least one row carries a
- * non-empty list. Works on normalized rows (`autoColumns`/`autoRows`
- * arrays); tables without auto-track payload keep mask 0x1f so their bytes
- * stay identical to the pre-extension encoding.
+ * Canonical field mask for a gridTracks table: base canonical mask 0x07
+ * (autoFlow bit0, placement lines bit1, flags bit2) plus bit3 autoColumns /
+ * bit4 autoRows when at least one row carries a non-empty list. Works on
+ * normalized rows (`autoColumns`/`autoRows` arrays); rows without auto-track
+ * payload keep the base mask 0x07.
  *
  * @param {object[]} rows gridTracks rows (normalized or public shape)
  * @returns {number}

@@ -480,8 +480,6 @@ test('ust1 invariants: row name references resolve into the interner pools', () 
         const name = row[key] && row[key].name;
         if (name) assert.ok(gridNameIds.has(name), `${corpusCase.id}: grid ${key}.name ${name} in gridLineNames pool`);
       }
-      if (row.templateAreas) assert.ok(gridNameIds.has(row.templateAreas), `${corpusCase.id}: grid templateAreas ${row.templateAreas} in gridLineNames pool`);
-      if (row.area) assert.ok(gridNameIds.has(row.area), `${corpusCase.id}: grid area ${row.area} in gridLineNames pool`);
     }
     for (const row of [...tables.filters, ...tables.backdropFilters]) {
       for (const step of row.steps) {

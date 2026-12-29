@@ -659,14 +659,6 @@ export function hasUst1GridExtensions(tables) {
     && UST1_GRID_EXT_KEYS.some((key) => Object.prototype.hasOwnProperty.call(row, key)));
 }
 
-/** UST1 pins derived from the live resolver tables (extension-aware). */
-export function serializeUst1PinsFromTables(tables, stringPools) {
-  return {
-    nonCanonical: ust1PinOf(asv2ToUst1(tables, { stringPools })),
-    canonical: ust1PinOf(asv2ToUst1(tables, { stringPools, canonical: true })),
-  };
-}
-
 /**
  * Full serialized snapshot of one corpus case: the ASV2 stream plus the
  * style records and interner pools, in the exact JSON shape committed

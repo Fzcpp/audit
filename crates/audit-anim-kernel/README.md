@@ -105,11 +105,13 @@ initializer for future linking into `audit-core` (`CAP_ANIM = 0x400`).
 
 Committed dist provenance: `dist/audit_anim_kernel.wasm` 15 exports
 (12 functions + `memory` / `__data_end` / `__heap_base`), 0 imports,
-438,173 B, sha256
-`f61d8671343d989ac9e5117ec23fa480231e994a95f1a302f3b5aea12f202bb9`
-(M203 rework r1, built in-place from this worktree with two fresh
-`CARGO_TARGET_DIR`s producing identical bytes; see ABI.md for the
-cross-checkout path caveat).
+439,021 B, sha256
+`06ac74b2382396ef203b8dd2a1e96e7469fe5c2c4b1459d973b0ee57eefbce64`
+(M224 rebuild against the renumbered audit-ust1 gridTracks mask, built
+in-place from this worktree with two fresh `CARGO_TARGET_DIR`s producing
+identical bytes; previous M203 rework r1 provenance: 438,173 B, sha256
+`f61d8671343d989ac9e5117ec23fa480231e994a95f1a302f3b5aea12f202bb9`;
+see ABI.md for the cross-checkout path caveat).
 
 ## Known scope limits (as delivered)
 

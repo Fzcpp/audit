@@ -252,7 +252,10 @@ state is thread-local.
   produces the standalone `dist/audit_anim_kernel.wasm` (15 exports / 0
   imports) deterministically for a given checkout path: two fresh
   `CARGO_TARGET_DIR` builds from this worktree are byte-identical.
-  M203 rework r1 provenance: 438,173 B, sha256
+  M224 rebuild provenance (renumbered audit-ust1 gridTracks mask):
+  439,021 B, sha256
+  `06ac74b2382396ef203b8dd2a1e96e7469fe5c2c4b1459d973b0ee57eefbce64`;
+  previous M203 rework r1 provenance: 438,173 B, sha256
   `f61d8671343d989ac9e5117ec23fa480231e994a95f1a302f3b5aea12f202bb9`.
 - Cross-checkout caveat: building the same source from a different absolute
   directory produces a different sha256 because (a) `audit-ust1` panic

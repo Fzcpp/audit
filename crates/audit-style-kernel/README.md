@@ -256,8 +256,9 @@ rebuild. M212 made the raw input ABI zero-copy and fail-closed against the
 shared `audit-arena` Style slot window (status 11 out-of-window/stale/
 oversized, 12 misaligned; `len == 0` unchanged at any pointer); the 15-function
 ABI, 18-export surface, ABI version and valid-input output bytes are
-unchanged, and the committed `audit-core` dist keeps its pre-M212 style
-namespace until the next core rebuild.
+unchanged; the unified `audit-core` dist was rebuilt by M224 against the
+current style/layout/render kernels (including M212 zero-copy input and the
+M224 renumbered audit-ust1 gridTracks mask).
 
 Pointers are valid until the next mutating call.
 
@@ -562,7 +563,10 @@ node --test test/air-style-kernel/*.test.mjs
     pseudo names rejected at tree decode (`treeStatus` 108 =
     `100 + TREE_ERR_BAD_PSEUDO`), and pseudo-free trees keeping the
     pre-existing AST1 byte layout.
-- wasm artifact: `dist/audit_style_kernel.wasm` (M212: 622,688 B, sha256
+- wasm artifact: `dist/audit_style_kernel.wasm` (M224 rebuild against the
+  renumbered audit-ust1 gridTracks mask: 622,398 B, sha256
+  `fbf2a51aad8370811ba52ea9ab1a2dbfd01257b0d2bdeac7c8ab50eb2962d26f`;
+  M212 provenance: 622,688 B, sha256
   `8a281d034cfddd15c8055a1a658f9e8aa2304b158cabcf1a9f6d157032c1b343`;
   M200 provenance: 621,429 B, sha256
   `97cb3e47036dec0b7f7d23223a0209bb2e3b97cdb9a5f4a11fe80a272ed519df`;
@@ -578,7 +582,9 @@ node --test test/air-style-kernel/*.test.mjs
   logic and the opt-in tree flag; M182 switches the side-table payload to
   UST1 v1 while keeping the 15-function ABI and 18-export surface unchanged
   (ABI version stays 1). `audit-ust1`'s standalone default-feature wasm
-  (`crates/audit-ust1/dist/audit_ust1.wasm`, 215,871 B, sha256
+  (`crates/audit-ust1/dist/audit_ust1.wasm`, M224: 216,960 B, sha256
+  `6b6d59ab7876c462625466ba78d96791b2e26d0b877bd74e0f9cbc4917642d7c`;
+  M182 provenance: 215,871 B, sha256
   `d61b4308d20e700081cd23bdb86e6ecb39fceec70f55b4a7ac5ad1ece67d4abb`) keeps
   its 11 `ust1_*` exports for the M168 parity harness; the M182 feature gate
   changed its bytes while preserving size/exports/imports.

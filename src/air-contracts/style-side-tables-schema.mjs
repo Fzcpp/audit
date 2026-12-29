@@ -10,8 +10,15 @@
  * Single schema object for every side table. `fields` lists top-level row
  * fields in binary order; `arrays` lists variable-length child arrays with
  * their bounds and element fields. Field types: u32, i32, f32, bool, enum,
- * color, length, angle, lengthPair, axisPosition, radius, f32[] (fixed or
- * variable by context), length[], trackNode, trackNode[], u32[].
+ * color, length, angle, lengthPair, axisPosition, radius, gridLine, f32[]
+ * (fixed or variable by context), length[], trackNode, trackNode[], u32[].
+ *
+ * M224 ASV2 layout note: gridTracks rows unconditionally encode the UST1
+ * gridTracks extension after the base fields (autoFlow u32, four GridLines
+ * of [kind, value, name], flags u32, autoColumns track list, autoRows track
+ * list). The ASV2 version word stays 2 (no version bump): pre-M224 v2
+ * streams that carry gridTracks rows fail closed on decode, and the
+ * regenerated golden corpus is the only pinned v2 gridTracks byte source.
  */
 const TRACK_NODE_ELEMENT_FIELDS = Object.freeze([
   Object.freeze({ name: 'kind', type: 'enum' }),

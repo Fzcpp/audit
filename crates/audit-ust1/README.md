@@ -103,6 +103,16 @@ Booleans are word `0` or `1`; enums/u32/i32 are raw u32 words.
 
 ## Row field order (canonical, ASV2-compatible with UST1 additions)
 
+M224 ASV2 layout note: the ASV2 binary codec keeps version `2` but
+`gridTracks` rows now unconditionally encode the extension fields in the
+same order as UST1 (autoFlow, four GridLines, flags, autoColumns, autoRows)
+after the base fields; pre-M224 ASV2 v2 streams carrying gridTracks rows
+fail closed on decode (no compatibility reader is kept), and the regenerated
+golden corpus is the only pinned v2 gridTracks byte source. Pre-M224 UST1
+streams with gridTracks rows also fail closed (`0x7f` unknown bits; old
+canonical base `0x1f` now means base `0x07` plus payload-derived bits
+`0x18` without payload -> non-canonical).
+
 Shared shapes:
 
 - `Length` = `[unit u32, value f32, pxTerm f32]` (3 words)

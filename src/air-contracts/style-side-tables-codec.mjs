@@ -11,6 +11,12 @@
  * non-finite f32 payloads, unknown enum codes, invalid row semantics
  * and trailing data.
  *
+ * M224 layout note: gridTracks rows always carry the extension fields
+ * (autoFlow, columnStart/columnEnd/rowStart/rowEnd GridLines, flags,
+ * autoColumns, autoRows) after the base fields while the version word
+ * stays 2; pre-M224 v2 streams with gridTracks rows fail closed (no
+ * compatibility reader is kept).
+ *
  * Pure JS leaf for browser and WeChat mini-game bundles: zero host
  * imports, zero DOM dependency, zero host encoding globals.
  */

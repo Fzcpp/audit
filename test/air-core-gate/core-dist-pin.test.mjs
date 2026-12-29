@@ -8,9 +8,10 @@
 //   plus the committed brotli twin audit_core.wasm.br (M173: present and
 //   round-tripping in both auto and required modes; twin+wasm refreshed
 //   by M179 for the M175/M176/M177 arena-backed kernels, by M195 for
-//   the M180 font arena + M182 style UST1 payload kernels, and by M227
+//   the M180 font arena + M182 style UST1 payload kernels, by M227
 //   after M209 layout zero-copy inputs + M210 render-plan abi-v2
-//   shadows/backgroundLayers — size/sha are provenance in
+//   shadows/backgroundLayers, and by M224 against the renumbered
+//   audit-ust1 gridTracks mask — size/sha are provenance in
 //   README/ABI/manifest, not pinned here).
 //
 // The static pass proves the byte-level structure (magic/version, zero

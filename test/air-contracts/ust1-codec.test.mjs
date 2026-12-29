@@ -1167,7 +1167,7 @@ test('M135 gridTracks extension validation rejects hostile payloads fail-closed'
     tables.gridTracks.push(gridBaseRow(ext));
     expectEncodeError({ tables, strings: ['s'] }, undefined, pattern);
   }
-  // Out-of-range StringId in a named line / templateAreas / area.
+  // Out-of-range StringId in a named grid line.
   {
     const tables = emptyTables();
     tables.gridTracks.push(gridBaseRow({
