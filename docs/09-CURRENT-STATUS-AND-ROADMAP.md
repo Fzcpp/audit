@@ -76,16 +76,16 @@ M1503/M1505 的 JS 语义已由 PR #262 移植进 Rust 主线并经 #268 硬切�
 6. **预烘焙默认收尾：wx 侧已完成（#282 APR1、#288 FontAsset），Web 侧未做（R-5）**；模板默认/直载（T-1/T-2）未做；微信模拟器/真机 L3/L4 验收等用户点名主导（当前 wx 全链仅 L1）【代码实证】。
 7. **Phase G（终态愿景方向，ADR-030：重 Rust 轻 JS）**：终态计算与状态内核收敛 Rust→wasm 持久核心、JS 仅宿主薄壳。近端可启动：① 现有双 wasm 切 `.wasm.br`（实测 raw 790,805→Brotli 231,843 B；176,642→Brotli 62,587 B，共省约 673KB 盘占）并实测 WXWebAssembly 原生解压与浏览器路径；② 真实 Chrome `lastFrame` 分段 CPU profiling（冷挂载/稳定帧）定位 JS 热点；③ 按热点逐个做 Rust 迁移 PoC（候选：style resolver/cascade + StyleRecord v2、render-plan/实例批数据准备），每步跑 parity/像素/性能/冷启动实测，不搞一次性全量重写。详见 ADR-030 与本节 §0.7。
 
-### 0.7 终态路线图 / 愿景 / 预期与当前 Tower 波次（2026-12-29，基线 `88cc3493`，`audit-tower-base`，M29 同步）
+### 0.7 终态路线图 / 愿景 / 预期与当前 Tower 波次（2026-12-29，基线 `ba0c86ee`，`audit-tower-base`，M29 r2 同步）
 
-> 本节是用户口径里的「经常更新的路线/未来工作/愿景/预期」滚动记录入口（2026-12-29 用户要求：频繁更新 docs 记录 route / future work / vision / expectations）。数值硬门不新增、不放宽：以 [`00-VISION-AND-BOUNDARIES.md`](00-VISION-AND-BOUNDARIES.md) §3（H1–H8）与 §4 为准；终态蓝图以 [`ARCHITECTURE-NO-COMPROMISE.md`](ARCHITECTURE-NO-COMPROMISE.md) 为准；拍板理由以 [`DECISIONS.md`](DECISIONS.md) 为准。本节只登记方向、顺序与证据状态，不冒称未验证结果。基线 commit：本 Tower 波次基线 `audit-tower-base = 88cc3493`（`Merge branch 'feat/gl-state-composite-remove-per-frame-full'`，M11 合入；自 `9173dc54` 快照以来又合入 M13 `fe81947b`、M16 `9e29d27b`、M18 `67218936`、M14 `16c49a93`、M10 `5d86fdd7`、M26 `89ffb0d7`、M28 `cc84aa59`、M11 `88cc3493`，M29 同步核对时实查）；`Fzcpp/audit main` wave3 坐标仍为 §0.1b 的 `91e94d153`（本节不回改历史快照）。
+> 本节是用户口径里的「经常更新的路线/未来工作/愿景/预期」滚动记录入口（2026-12-29 用户要求：频繁更新 docs 记录 route / future work / vision / expectations）。数值硬门不新增、不放宽：以 [`00-VISION-AND-BOUNDARIES.md`](00-VISION-AND-BOUNDARIES.md) §3（H1–H8）与 §4 为准；终态蓝图以 [`ARCHITECTURE-NO-COMPROMISE.md`](ARCHITECTURE-NO-COMPROMISE.md) 为准；拍板理由以 [`DECISIONS.md`](DECISIONS.md) 为准。本节只登记方向、顺序与证据状态，不冒称未验证结果。基线 commit：本 Tower 波次基线 `audit-tower-base = ba0c86ee`（M29 r2 返工时点实查；r1 同步基线为 `88cc3493`，其 §0.7.1 在 `88cc3493` 树的实测数字一字未改、仅补时点限定；`88cc3493` 之后至 `ba0c86ee` 又合入 M17 `7b9463e2` 与 M27 `ba0c86ee`；自 `9173dc54` 快照以来先后合入 M13 `fe81947b`、M16 `9e29d27b`、M18 `67218936`、M14 `16c49a93`、M10 `5d86fdd7`、M26 `89ffb0d7`、M28 `cc84aa59`、M11 `88cc3493`、M17 `7b9463e2`、M27 `ba0c86ee`）；`Fzcpp/audit main` wave3 坐标仍为 §0.1b 的 `91e94d153`（本节不回改历史快照）。
 
 #### 0.7.1 终态愿景（一句话与边界）
 
 - **愿景（ADR-030）**：持久 Rust 核心（`vnode/style/layout/render-plan` 常驻 wasm 线性内存）+ 零拷贝 typed-array ABI；JS 只留不可回避的宿主薄壳（WebGL2 `gl.*` 与 GLSL 编译、canvas 文字栅格、`wx.*`/DOM/事件/网络/FS 桥、游戏可见的最小 `VirtualDocument` 对象层）。新增引擎计算默认 Rust crate + wasm，禁止在 JS 重复实现同一计算。
 - **双端同核心（ADR-028）**：微信小游戏合集（普通分包）为最终交付与正式验收平台，以 L4 真机为准；浏览器为同核心一等宿主与日常主工作流（含像素/性能先行门），两端均不用浏览器 DOM 排版显示，像素都画进 `<canvas>` WebGL2。
 - **迁移纪律**：按真实 Chrome profiling 量热点、每步跑 parity/像素/性能/冷启门再切；不承诺 wasm 一定更小（`.wasm.br` + 胶水 vs minified JS + br 须双口径实测）；不做一次性全量重写；每个硬切 PR 同删被替代 JS 实现（蓝图 §1.2「不留双轨开关」），回滚靠 `git revert`。
-- **当前诚实基线**【代码实证，M29 在 `88cc3493` 树实测 `stat`/`sha256sum`/`WebAssembly.Module.exports|imports`】：布局 wasm 本 Tower 基线为 **813,246 B / 37 exports / 0 imports**（sha256 `1ee996836cac9d7929e22200277ddab6708c444b9fd320c72d944d6fb13b1cf5`；`9173dc54` 时点同为 813,246 B，M2 合入后至今未变）（`Fzcpp/audit main` wave3 坐标为 §0.1b 的 790,805 B / 37 exports，#273 后、M2 布局收尾前合入，两坐标均保留不混写）；FontShaper wasm **176,642 B / 18 exports / 0 imports**（sha256 `23aeba487734e827d7b3741db30bed7dd394e7a14243594d8c573cf5d6d0a1a0`，两坐标一致）；wasm Brotli 压缩后布局 237,230 B / FontShaper 62,587 B（本机 `zlib.brotliCompressSync` 实测，仅作 `.wasm.br` 盘占参考，不换算时延）；`crates/` 仅余 `audit-layout-kernel` 与 `audit-font-shaper` 两 crate（M15/M17 的新 crate 尚未合入本树）；引擎 bundle 4,017,320 B / 93 modules（§0.1b 口径，M29 未重跑 bundle 构建，仅官方硬限：主包 4 MiB / 总包 30 MiB / 独立分包 4 MiB，ADR-029）；全量 `node --test` 13,791 tests / 13,776 pass / 15 skipped / 0 fail（§0.1b 口径，M29 未重跑全量）。**没有任何 `windowValid=true` 正式窗证据表明当前引擎比原版 DOM 快；M1/M2 正式硬门未通过。**
+- **当前诚实基线**【代码实证，M29 在 `88cc3493` 树实测 `stat`/`sha256sum`/`WebAssembly.Module.exports|imports`】：布局 wasm 本 Tower 基线为 **813,246 B / 37 exports / 0 imports**（sha256 `1ee996836cac9d7929e22200277ddab6708c444b9fd320c72d944d6fb13b1cf5`；`9173dc54` 时点同为 813,246 B，M2 合入后至今未变）（`Fzcpp/audit main` wave3 坐标为 §0.1b 的 790,805 B / 37 exports，#273 后、M2 布局收尾前合入，两坐标均保留不混写）；FontShaper wasm **176,642 B / 18 exports / 0 imports**（sha256 `23aeba487734e827d7b3741db30bed7dd394e7a14243594d8c573cf5d6d0a1a0`，两坐标一致）；wasm Brotli 压缩后布局 237,230 B / FontShaper 62,587 B（本机 `zlib.brotliCompressSync` 实测，仅作 `.wasm.br` 盘占参考，不换算时延）；在 `88cc3493` 时点 `crates/` 仅余 `audit-layout-kernel` 与 `audit-font-shaper` 两 crate（M15/M17 的新 crate 尚未合入该树）；至当前基线 `ba0c86ee`，M17 已合入新增第三 crate `audit-render-plan-kernel`（wasm **65,108 B / 32 exports / 0 imports**，sha256 `be5e48ac12b8e99c4275265e6e666180ad991f2ad160cda6ca2b777ecb567733`，Brotli 19,091 B，M29 r2 在 `ba0c86ee` 树实测；布局/FontShaper 两 wasm 在 `88cc3493..ba0c86ee` 间 blob 未变，仍为上行数字）；引擎 bundle 4,017,320 B / 93 modules（§0.1b 口径，M29 未重跑 bundle 构建，仅官方硬限：主包 4 MiB / 总包 30 MiB / 独立分包 4 MiB，ADR-029）；全量 `node --test` 13,791 tests / 13,776 pass / 15 skipped / 0 fail（§0.1b 口径，M29 未重跑全量）。**没有任何 `windowValid=true` 正式窗证据表明当前引擎比原版 DOM 快；M1/M2 正式硬门未通过。**
 
 #### 0.7.2 性能路线（顺序即优先级，按热点迁移，不按文件大小）
 
@@ -93,7 +93,7 @@ M1503/M1505 的 JS 语义已由 PR #262 移植进 Rust 主线并经 #268 硬切�
 |---|---|---|---|
 | P0 | 测量地基（先量后改） | 硬件 GPU 干净窗分段计时（`frameMs/layoutMs/planMs/buildMs/glUploadMs/drawMs/backdropMs/wallToSettled`，不可测诚实 `null`）+ flippy-knife 式 10Hz HUD 压力夹具 + ABBA 配对（原版 DOM 臂 × AIR 臂，n≥15）；SwiftShader 参考窗只作参考、不得升格为正式门 | M16 已合入（`9e29d27b`，含 r2 `e83880a9`）；实际 ABBA paired runner 由 M30 在途实现（见 §0.7.4） |
 | P1 | 样式内核（Rust style kernel） | 选择器匹配 + 级联 + `StyleRecord v2` 128 字行 + 12 类 typed side 表进 Rust 持久核心；APR1 原生解码为规则输入；bucket 索引消灭 O(节点×规则) 线性扫 | 设计已结（M8 survey merged）；PoC 分支尖 `a59d8f5a` 任务全勾选、仍 `active` 待评审合入（M15，见 §0.7.4）；过渡期 JS resolver 热路径优化由 M31 在途 |
-| P2 | render-plan 内核（Rust instance-prep → plan-core） | 先 instance-prep 切片（plan 快照 → 44f 实例缓冲 + clip/grad 表 + batch 表 + 脏字节区间，纯数值可逐字节 parity），再 plan-core 子集（树遍历/几何/裁剪/paint-order/字形项发射）；布局既有 `paint_order`/`clip_resolve` 复用不重写 | 设计已结（M9 survey merged）；PoC 已交卷 `completed` 待合入（M17 尖 `85918c24`，r1 修复后任务全勾选）；JS 侧 v2 消费由 M12 在途 |
+| P2 | render-plan 内核（Rust instance-prep → plan-core） | 先 instance-prep 切片（plan 快照 → 44f 实例缓冲 + clip/grad 表 + batch 表 + 脏字节区间，纯数值可逐字节 parity），再 plan-core 子集（树遍历/几何/裁剪/paint-order/字形项发射）；布局既有 `paint_order`/`clip_resolve` 复用不重写 | 设计已结（M9 survey merged）；PoC 已合入（M17 `7b9463e2`，实现 `22ff7493` + r1 `895a1be2`，新 crate `audit-render-plan-kernel` 入基线）；JS 侧 v2 消费由 M12 在途 |
 | P3 | 增量布局与持久会话 | JS 桥消费 `StyleRecord v2` 字 + typed side 表，走持久 Rust 布局会话 + `air_layout_apply_delta` 增量路径，全量 `set_tree` 只作正确性基线回退 | M1 在途（`layout-v2-consumer`，尖 `fc9577a9` 含评审 P2 修复，任务全勾选待复审合入，见 §0.7.4）；M13 已合入（`fe81947b`，engine 缓存指纹含 v2 字 + side 表，缓存键不再对 v2 盲）|
 | P4 | GL 状态与脏区间上传（JS 宿主薄壳内） | 活渲染器接 `gpu-uploader` 脏区间上传（消灭每帧全量 `bufferSubData(0,view)` 与 2 的幂 `bufferData` 重分配）；composite/group 去掉每帧全量 `getParameter` 状态快照，改引擎自持状态跟踪 | M10 已合入（`5d86fdd7`/`76b9b1b2`：instance VBO 接 `gpu-uploader`、删 stencil clip 快照）；M11 已合入（`88cc3493`/`acfc8dc9` + letterbox 代理状态修复 `b4e67d5e`）；后续宿主热路径优化由 M34/M36/M37 细分承接（见 §0.7.4） |
 | P5 | 预烘焙默认化收尾 | Web boot 默认直载预编译 `rules.apr1` + `keyframes.json`（+ FontAsset），默认 fail-closed 跳过运行期 CSS 收集/编译；模板去 `<style>` 注入（T-1）与模板 AIR1 直载（T-2）契约未明前不硬做 | M5 已交卷 `completed` 待合入（`web-prebake-default` 尖 `2e6b3d60`：browser-adapter 烘焙 + air-web-boot 默认 fail-closed，T-1/T-2 未尝试，原因如实登记）；wx 侧 #282/#288 已默认 |
@@ -115,9 +115,9 @@ M1503/M1505 的 JS 语义已由 PR #262 移植进 Rust 主线并经 #268 硬切�
 - **flippy-knife CPU profile 证据口径（本节如实登记，不放大）**：mission 上下文记录 2026-12-29 profiling 脚本（`profile-flippy*.mjs` 等，产物在仓外 `verify-output/`，不入库）测得 JS 侧 `buildMs` 量级 ~17 ms（HUD 更新帧）、解析/布局侧（任务单原文「JS resolver 90 ms layout」）为 JS 层成本主池；M9 survey 本身未跑浏览器，上述 ms 为【报告实测（仓外脚本，转引）】非正式窗，窗口有效性为 `windowValid=false` 参考窗，**不得**写成正式 A/B 或硬门通过。精确分项（`emitItem` 自耗时、transition 采样占比、GL 快照计数）须在 P0 硬件窗基线冻结后才可定量归因【未证实待验，验证入口：M16 harness + 本机硬件 GPU 干净窗】。
 - 设计结论：首切片 instance-prep（计划快照 → 44f 实例缓冲 + clip/grad 表 + batch 表 + 脏区间，纯数值逐字节 parity，独立于 style 内核）；第二切片 plan-core 子集（flippy 菜单/对局：盒面/渐变/纹理 quad/字形项/伪元素，输入 v2 行 + side 表 + layout 富输出行）；不支持特性 fail-closed 计数回退、切完无永久双开关。增量契约：mask 区分 STRUCT/STYLE_PAINT/STYLE_LAYOUT/LAYOUT_BOX/TEXT/TIME_SAMPLE 等，只重建受影响区间，增量输出须与全量逐字节一致（随机脏序 fuzz ≥10k 为门）。GL 状态快照与 batch 每帧重算是独立宿主成本，须与计划迁移分开修（对应本波 M10/M11 均已合入：`5d86fdd7`、`88cc3493`，见 §0.7.4）。
 
-#### 0.7.4 当前 Tower 波次状态（2026-12-29 快照，基线 `88cc3493`，M29 同步）
+#### 0.7.4 当前 Tower 波次状态（2026-12-29 快照，基线 `ba0c86ee`，M29 r2 同步）
 
-状态以 Tower mission 台账为准（`merged` = 已合入 `audit-tower-base`；`completed` = worker 已交卷待评审/待合入；`active` = 在途；`planned` = 已派单未开工），提交尖与状态由 M29 在 `88cc3493` 树用 `git log`/`git rev-parse` 与 `tower.mission` 台账双核对，任务勾选状态以各 mission 文件为准。本表只登记状态，不预写待合入项的收益与测试数字（分支自测数字须注明合入时重跑）。
+状态以 Tower mission 台账为准（`merged` = 已合入 `audit-tower-base`；`completed` = worker 已交卷待评审/待合入；`active` = 在途；`planned` = 已派单未开工），提交尖与状态由 M29 在 `88cc3493` 树（r1）与 `ba0c86ee` 树（r2）用 `git log`/`git rev-parse` 与 `tower.mission` 台账双核对，任务勾选状态以各 mission 文件为准。本表只登记状态，不预写待合入项的收益与测试数字（分支自测数字须注明合入时重跑）。
 
 | Mission | 标题 | 状态 | 一句话口径 |
 |---|---|---|---|
@@ -137,37 +137,37 @@ M1503/M1505 的 JS 语义已由 PR #262 移植进 Rust 主线并经 #268 硬切�
 | M14 | host-shim-hotpath | ✅ merged | `VirtualDocument`/DOM shim 热路径削分配（`textContent`/`classList.toggle`/`style` 写/`innerHTML`），合入 `16c49a93`（`c272dc0f` + 评审 P2 修复 `1f60940c`） |
 | M15 | rust-style-kernel-poc | 🟡 active（r2） | 新 crate `crates/audit-style-kernel`（原型，可后并入 layout crate）：APR1 解码 + bucket 选择器 + 级联 + v2 行切片，Node parity vs JS resolver（M8 §3.2 切片 1）；分支尖 `a59d8f5a`，任务全勾选，仍标 `active` 待评审合入（合入时须核 dist wasm 同提交与重建 sha） |
 | M16 | perf-harness-hardware | ✅ merged | 分段计时落盘（不可测 `null`）+ flippy 式 10Hz HUD 压力夹具 + ABBA plan/reducer，合入 `9e29d27b`（`e7a576bd` + r2 `e83880a9`：保留实测 0ms 阶段、ABBA fail-closed） |
-| M17 | rust-render-plan-poc | 🟢 completed（待合入） | 新 crate `crates/audit-render-plan-kernel`：几何/裁剪/paint-order/实例打包切片，parity vs JS `emitItem`（M9 PoC-1 精神，独立 crate 先行）；分支尖 `85918c24`（r1 修复：text-node SideRef fail-closed 等），任务全勾选 |
+| M17 | rust-render-plan-poc | ✅ merged | 新 crate `crates/audit-render-plan-kernel`：几何/裁剪/paint-order/实例打包切片，parity vs JS `emitItem`（M9 PoC-1 精神，独立 crate 先行）；合入 `7b9463e2`（实现 `22ff7493` + r1 `895a1be2`：text-node SideRef fail-closed 等），`crates/` 自此三 crate（见 §0.7.1） |
 | M18 | docs-roadmap-vision | ✅ merged | 本节初版（`75296d8e` + `81f1cd4f` + `736d16fb`），合入 `67218936`；后续滚动更新由 M29 承接 |
 | M19 | font-host-hotpath | 🟡 active（未开工 commits） | 优化 `air-font` text layout/glyph atlas/grapheme 热路径；分支尖仍为 `67218936`（尚无自有提交【代码实证】），范围 `src/air-font/**`+`test/air-font/**` |
 | M20 | rust-font-shaper-opt | 🟡 active（未开工 commits） | 优化 `audit-font-shaper` 缓存与 ABI（保持 0 imports，须重编 dist wasm）；分支尖仍为 `67218936`（尚无自有提交），范围 `crates/audit-font-shaper/**` |
-| M21 | input-hit-test-opt | 🟢 completed（待合入） | `air-input` hit-test/transform/focus 热路径优化，分支尖 `d6830757`，任务全勾选 |
-| M22 | svg-hotpath-opt | 🟢 completed（待合入） | `air-svg` serialize/raster-cache/registry 热路径优化，分支尖 `4a3aa58f`，任务全勾选 |
-| M23 | texture-atlas-upload-opt | 🟢 completed（待合入） | `air-texture` atlas 上传 churn/脏子矩形优化，分支尖 `791f9a0b`，任务全勾选 |
-| M24 | canvas-host-opt | 🟢 completed（待合入） | `air-canvas-host` backend/presenter 每帧分配优化，分支尖 `efd22a7d`，任务全勾选 |
-| M25 | runtime-frame-opt | 🟡 active（未开工 commits） | 精简 `runtime.mjs` 帧编排与 dirty/plan 复用（与 M12 的 `render-plan.mjs` 分工）；分支尖仍为 `67218936`（尚无自有提交），范围 `src/air-runtime/runtime.mjs`+`test/air-runtime-frame/**` |
+| M21 | input-hit-test-opt | 🟡 active（r2 返工中） | `air-input` hit-test/transform/focus 热路径优化；台账 `active`，r2 分支尖 `2bbb5a81`（评审修复 numeric-display parity，基点已含当前基线 `ba0c86ee`），任务全勾选待复审合入 |
+| M22 | svg-hotpath-opt | 🟢 completed（待合入） | `air-svg` serialize/raster-cache/registry 热路径优化，分支尖 `dfe20e44`（含 r1 P2 清理 dead regex/未用 wrapper），任务全勾选，合入前须 rebase 到当前基线 |
+| M23 | texture-atlas-upload-opt | 🟡 active（r2 返工中） | `air-texture` atlas 上传 churn/脏子矩形优化；台账 `active`，r2 分支尖 `79e7eacf`（评审 P2-1 修复 batcher 快照失效），基点 `67218936`，待复审且合入前须 rebase |
+| M24 | canvas-host-opt | 🟢 completed（待合入） | `air-canvas-host` backend/presenter 每帧分配优化，分支尖 `efd22a7d`，任务全勾选，基点 `67218936` 合入前须 rebase |
+| M25 | runtime-frame-opt | 🟡 active | 精简 `runtime.mjs` 帧编排与 dirty/plan 复用（与 M12 的 `render-plan.mjs` 分工）；分支尖 `69729a2c`（自有提交已落，r1 同步时点尚无——状态已前进），任务全勾选待评审，基点 `67218936` 合入前须 rebase，范围 `src/air-runtime/runtime.mjs`+`test/air-runtime-frame/**` |
 | M26 | wx-build-sync-opt | ✅ merged | 微信 build/loader/boot 与终态变更同步 + boot 预热并行化（ABI profiles 同步），合入 `89ffb0d7`（实现 `04e83c33`） |
-| M27 | visual-gate-audit | 🟢 completed（待合入） | `air-gate`/`air-visual-diff` 门 fail-closed 加固（原型键攻击、recall 交叉校验，阈值不变），分支尖 `fa5c3862`（r2；自报 unit 466/466，以合入时重跑为准），任务全勾选 |
+| M27 | visual-gate-audit | ✅ merged | `air-gate`/`air-visual-diff` 门 fail-closed 加固（原型键攻击、recall 交叉校验，阈值不变），合入 `ba0c86ee`（实现 `bf4f4793` + r2 `68f4cad3`；r1 时点自报 unit 466/466 已随合入，本节不重断言） |
 | M28 | font-stack-opt | ✅ merged | CSS font stack 解析与 face 匹配缓存，合入 `cc84aa59`（实现 `08916a9b`） |
-| M29 | docs-wave-sync | 🟡 active（本节同步） | 本节：同步 M10/M11/M13/M14/M16/M18/M26/M28 合入状态、M1–M28 台账、M30–M38 新波次与实测 wasm |
+| M29 | docs-wave-sync | 🟡 active（本节 r2 同步） | 本节：同步 M10/M11/M13/M14/M16/M18/M26/M28 合入状态、M1–M28 台账、M30–M38 新波次与实测 wasm；r2 补 M17/M27 合入与 M21/M23 返工状态 |
 
-**新波次 M30–M38（2026-12-29 派单，M29 同步时台账状态）**：热路径细分与终态内核续作，按模块单文件域切分避免并行冲突，每项仍须 parity/定向门才可合入，本节只登记派单不预写收益：
+**新波次 M30–M38（2026-12-29 派单，M29 r2 同步时台账状态）**：热路径细分与终态内核续作，按模块单文件域切分避免并行冲突，每项仍须 parity/定向门才可合入，本节只登记派单不预写收益：
 
 | Mission | 标题 | 状态（同步时） | 范围与口径 |
 |---|---|---|---|
 | M30 | perf-abba-runner | 🔵 active | 在 M16 ABBA plan/reducer 之上实现真实 paired runner：双臂（DOM 基线 vs AIR）、n≥15、ABBA 交替、分段指标诚实 `null`、fail-closed 边界与确定性调度；范围 `tools/air-perf/**`、`tools/air-sample-runner/**` 及对应测试 |
 | M31 | style-resolver-hotpath-opt | 🔵 active | 过渡期 JS resolver 热路径优化（匹配/级联/缓存/分配），语义与 v1/v2 StyleRecord 字节不变；范围 `src/air-style/**`（Rust style kernel 落地前的过渡优化） |
-| M32 | vnode-hotpath-opt | 🟡 planned | `air-vnode` 创建/key/children/diff-patch 削分配；范围 `src/air-vnode/**` |
-| M33 | webhost-hotpath-opt | 🟡 planned | `air-webhost` 虚拟文档/事件/属性 shim 热路径；范围 `src/air-webhost/**`（与已合入 M14 分工：M14 已削 per-write 写入面，M33 继续 host 热路径） |
-| M34 | gpu-uploader-opt | 🟡 planned | `gpu-uploader` 合并/复用/状态跟踪（M10 脏区间集成后）；范围 `src/gpu-uploader/**` |
-| M35 | transition-hotpath-opt | 🟡 planned | `transition` 采样/缓动/插值/关键帧查找热路径（保时间语义）；范围 `src/transition/**` |
-| M36 | composite-hotpath-opt | 🟡 planned | `air-composite` 后-M11 每帧分配/clip-mask 状态优化；范围 `src/air-composite/**` |
-| M37 | render-hotpath-opt | 🟡 planned | `air-render` 批构建/实例准备/裁剪/绘制生成优化（M3/M10 后）；范围 `src/air-render/**` |
-| M38 | survey-layout-incremental-kernel | 🟡 planned（只读 survey） | 增量布局内核设计勘测（脏子树重排、度量 memo、样式/文本失效、JS 桥 ABI），零代码；范围 `crates/audit-layout-kernel/**`（只读） |
+| M32 | vnode-hotpath-opt | 🔵 active | `air-vnode` 创建/key/children/diff-patch 削分配；范围 `src/air-vnode/**`（台账已由 `planned` 转 `active`，r2 时点分支尖仍为 `88cc3493`） |
+| M33 | webhost-hotpath-opt | 🔵 active | `air-webhost` 虚拟文档/事件/属性 shim 热路径；范围 `src/air-webhost/**`（与已合入 M14 分工：M14 已削 per-write 写入面，M33 继续 host 热路径；台账已转 `active`，分支尖仍为 `88cc3493`） |
+| M34 | gpu-uploader-opt | 🔵 active | `gpu-uploader` 合并/复用/状态跟踪（M10 脏区间集成后）；范围 `src/gpu-uploader/**`；分支尖 `db079024`（append-tail 脏区间合并 + 可复用重排存储，自有提交已落） |
+| M35 | transition-hotpath-opt | 🔵 active | `transition` 采样/缓动/插值/关键帧查找热路径（保时间语义）；范围 `src/transition/**`（台账已转 `active`，分支尖仍为 `88cc3493`） |
+| M36 | composite-hotpath-opt | 🔵 active | `air-composite` 后-M11 每帧分配/clip-mask 状态优化；范围 `src/air-composite/**`（台账已转 `active`，分支尖仍为 `88cc3493`） |
+| M37 | render-hotpath-opt | 🔵 active | `air-render` 批构建/实例准备/裁剪/绘制生成优化（M3/M10 后）；范围 `src/air-render/**`（台账已转 `active`，分支尖仍为 `88cc3493`） |
+| M38 | survey-layout-incremental-kernel | 🔵 active（只读 survey） | 增量布局内核设计勘测（脏子树重排、度量 memo、样式/文本失效、JS 桥 ABI），零代码；范围 `crates/audit-layout-kernel/**`（只读）（台账已转 `active`，任务未勾选） |
 
-当前合入计数（`88cc3493` 时点，【代码实证】）：M1–M28 中 `merged` 15 项（M2/M3/M4/M6/M7/M8/M9/M10/M11/M13/M14/M16/M18/M26/M28）、`completed` 待合入 7 项（M5/M17/M21/M22/M23/M24/M27）、`active` 在途 6 项（M1/M12/M15/M19/M20/M25）。本 mission M29 同步中；M30/M31 已派单 `active`，M32–M38 `planned`，合计台账 38 项（同步时以 `tower.mission` 台账实查为准，状态会随推进变化）。
+当前合入计数（`ba0c86ee` 时点，【代码实证】；r1 的 `88cc3493` 时点为 merged 15 / completed 7 / active 6，M17/M27 合入与 M21/M23/M25 状态前进后更新如下）：M1–M28 中 `merged` 17 项（M2/M3/M4/M6/M7/M8/M9/M10/M11/M13/M14/M16/M17/M18/M26/M27/M28）、`completed` 待合入 3 项（M5/M22/M24）、`active` 在途 8 项（M1/M12/M15/M19/M20/M21/M23/M25，其中 M21/M23 为 r2 返工、M19/M20 尚无自有提交、M25 自有提交已落）。本 mission M29 r2 同步中；M30–M38 台账均已转 `active`（M34 自有提交已落，其余分支尖仍为 `88cc3493`），合计台账 38 项（同步时以 `tower.mission` 台账实查为准，状态会随推进变化）。
 
-下一批候选收尾（待 P0 基线、M15/M17 parity 门与 M30 ABBA runner 结果决定顺序，不在本节预排工期；M19–M25/M27 的待合入分支合入前须 rebase 到当前基线并重跑各自定向门）：① 消费切换收尾——M1/M12 合入后删 v1 80 字行消费者与残余 `BoxExtras`/side getter（M13 指纹已就位）；② M15 style kernel 第二切片（增量 dirty）与 M17 render-plan plan-core 子集扩面，并决定单 crate vs 多 crate 合流（P6）；③ M38 增量布局设计落地切片（脏子树重排 + 度量 memo）；④ T-1/T-2 模板契约（去 `<style>` 注入、AIR1 直载）与 Web 预烘焙默认收尾确认；⑤ `.wasm.br` 双端加载实测（WXWebAssembly 原生解压 + 浏览器解压路径）与硬件 GPU 正式窗首跑（P0/M30）；⑥ M31–M37 热路径批合入（按模块域串行评审，避免同文件域并行冲突）。
+下一批候选收尾（待 P0 基线、M15 parity 门与 M30 ABBA runner 结果决定顺序，不在本节预排工期；M5/M21/M22/M23/M24/M25 等待合入/返工分支合入前须 rebase 到当前基线并重跑各自定向门，M21 已在当前基线之上返工）：① 消费切换收尾——M1/M12 合入后删 v1 80 字行消费者与残余 `BoxExtras`/side getter（M13 指纹已就位）；② M15 style kernel 第二切片（增量 dirty）与已合入 M17 render-plan crate 的 plan-core 子集扩面，并决定单 crate vs 多 crate 合流（P6，当前基线 `crates/` 共三 crate，见 §0.7.1）；③ M38 增量布局设计落地切片（脏子树重排 + 度量 memo）；④ T-1/T-2 模板契约（去 `<style>` 注入、AIR1 直载）与 Web 预烘焙默认收尾确认；⑤ `.wasm.br` 双端加载实测（WXWebAssembly 原生解压 + 浏览器解压路径）与硬件 GPU 正式窗首跑（P0/M30）；⑥ M31–M37 热路径批合入（按模块域串行评审，避免同文件域并行冲突）。
 
 #### 0.7.5 测量与门禁工作流（渠道口径，2026-12-29）
 
