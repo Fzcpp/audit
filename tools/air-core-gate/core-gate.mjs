@@ -9,25 +9,54 @@
 //      deduplicated, plus air_core_abi_version / air_core_capabilities,
 //      plus the host exports memory / __data_end / __heap_base), compared
 //      by name AND kind; missing / extra / kind-mismatch / duplicates all fail
-//   5. canonical section order (custom sections anywhere; datacount in
-//      its spec slot between element and code), every export index inside
-//      its index space (imported + defined counts per kind; on a clean
-//      parse an absent defining section means defined = 0), and every
-//      function/import type index inside the type index space, so
-//      binaries no engine can instantiate never pass the static gate
+//   5. static structure -- a bounded subset of loader validation, see Scope
+//      below: canonical section order (custom sections anywhere; datacount
+//      in its spec slot between element and code); every export index
+//      inside its index space (imported + defined counts per kind; on a
+//      clean parse an absent defining section means defined = 0); every
+//      function/import type index inside the type space; function-section
+//      count equal to code-section count (an absent section counts as 0);
+//      start-section function index inside the function index space; and
+//      global declarations / init expressions: a declared `(ref [null] ht)`
+//      heap index must fall inside the type space, global.get / ref.func /
+//      ref.null operands must fall inside their spaces (global.get must
+//      name an already-declared immutable global), and the produced value
+//      type must agree with the declared global type for the const forms
+//      the walker accepts (numeric consts, global.get, ref.null with an
+//      abstract or indexed heap type, ref.func, extended-const i32/i64
+//      add/sub/mul, v128.const)
 //   6. optional brotli twin (.wasm.br): existence (mode-dependent), brotli
 //      round-trip byte identity (length + sha256) and size summary
 //   7. optional ABI probe: instantiate with no imports and call
 //      air_core_abi_version() / air_core_capabilities()
 //
+// Scope and limitations (fail-closed; deep validation stays with the
+// platform loader): `pass === true` is a verdict on the checks above plus
+// the byte-level parse, NOT a general instantiation-safety verdict. The
+// following loader checks are deliberately not re-implemented here and are
+// left to WebAssembly.Module / `--probe-abi`:
+//   L1 function body bytecode: the code section is skipped by body size
+//      (only the body count and bounds are checked), so invalid or
+//      ill-typed bodies pass the static gate;
+//   L2 type-section entry contents: only the entry count is read, so
+//      indexed reference types in const expressions are assumed to be
+//      function types and the start target's `() -> ()` signature is not
+//      verified;
+//   L3 element, data and datacount sections are not walked (their contents
+//      and any indices they carry are not validated);
+//   L4 global-init forms outside the list in item 5 fail closed at parse
+//      time as unsupported-global-init rather than desyncing past `end`.
+// `--probe-abi` instantiates the module in Node and therefore surfaces any
+// loader rejection for the checked entry points.
+//
 // The wasm structure is read with a small hand-rolled section parser
 // (LEB128, section bounds, singleton-section uniqueness, section order,
-// export indexes) instead of relying
-// on WebAssembly.Module alone, so truncated/corrupt binaries produce coded,
-// deterministic failures and import/memory counts include imported entries
-// that Module.exports/imports summaries would not fully describe. The test
-// suite cross-checks the parser against WebAssembly.Module on every
-// committed dist wasm.
+// export/index spaces, const-expression operand/type ranges) instead of
+// relying on WebAssembly.Module alone, so truncated/corrupt binaries produce
+// coded, deterministic failures and import/memory counts include imported
+// entries that Module.exports/imports summaries would not fully describe.
+// The test suite cross-checks the parser against WebAssembly.Module on
+// every committed dist wasm.
 //
 // Fail-closed contract: any check that cannot be positively verified
 // (parse error, missing data, decompress error, probe error) is a failure.
@@ -388,9 +417,9 @@ class Reader {
     this.pos += n;
   }
 
-  // Walk one signed LEB128 (<= 10 bytes, s64/input-global operand shape)
-  // without decoding its value; only the byte count matters for the
-  // count-only global-init scan above.
+  // Walk one signed LEB128 operand (<= 10 bytes) without decoding its
+  // value; used for i32/i64.const immediates whose value the gate does
+  // not need.
   slebToEnd(what) {
     for (let i = 0; i < 10; i += 1) {
       const b = this.byte(what);
@@ -399,12 +428,31 @@ class Reader {
     throw new ParseFailure('leb-overflow', `${what}: signed LEB128 超过 10 字节`);
   }
 
-  // Walk one heap-type operand for ref.null (0xd0): a single negative
-  // s33 encodes abstract heap types (func/extern/any/...), while a
-  // non-negative value is a type index. Only the byte count matters for
-  // the count-only global-init scan, so reuse the sLEB walk.
-  heapTypeToEnd(what) {
-    this.slebToEnd(what);
+  // Decode one s33 heap-type operand (ref.null and `(ref [null] ht)`):
+  // an s33 fits in at most 5 bytes; negative values encode abstract heap
+  // types (HEAP_NAME_BY_CODE), non-negative values are type indexes.
+  // |value| <= 2^32, so the returned JS number is exact.
+  heapTypeValue(what) {
+    let value = 0n;
+    let shift = 0n;
+    for (let i = 0; i < 5; i += 1) {
+      const b = this.byte(what);
+      value |= BigInt(b & 0x7f) << shift;
+      shift += 7n;
+      if ((b & 0x80) === 0) {
+        if (i === 4) {
+          // 5th byte carries 4 value bits + the sign bit in bit 4; bits
+          // 5-6 must be sign copies (masked nibble 0x00 or 0x70).
+          const top = b & 0x70;
+          if (top !== 0x00 && top !== 0x70) {
+            throw new ParseFailure('leb-overflow', `${what}: s33 编码第 5 字节溢出`);
+          }
+        }
+        if ((b & 0x40) !== 0) value -= 1n << shift;
+        return Number(value);
+      }
+    }
+    throw new ParseFailure('leb-overflow', `${what}: s33 编码超过 5 字节`);
   }
 }
 
@@ -428,8 +476,26 @@ function parseImportSection(r, out) {
       entry.limits = r.limits(`import[${i}] ${moduleName}.${name}`);
       out.memories.push({ imported: true, module: moduleName, name, ...entry.limits });
     } else if (kind === 'global') {
-      entry.globalType = r.byte(`import[${i}] global type`);
-      entry.mutable = r.byte(`import[${i}] global mutability`);
+      const globalType = readValType(r, `import[${i}] ${moduleName}.${name}`);
+      const mutableByte = r.byte(`import[${i}] global mutability`);
+      if (mutableByte !== 0x00 && mutableByte !== 0x01) {
+        throw new ParseFailure('invalid-global-mutability', `import[${i}] ${moduleName}.${name}: mutability 字节必须是 0x00/0x01，收到 0x${mutableByte.toString(16)}`);
+      }
+      entry.globalType = globalType;
+      entry.mutable = mutableByte === 0x01;
+      // Record the imported global in index-space order so defined-global
+      // inits can range-check and type-check global.get on it. A declared
+      // `(ref [null] ht)` heap index outside the type space is recorded
+      // for the structure check (the type section precedes imports in
+      // canonical order; on a failed parse validation is skipped anyway).
+      const globalIndex = out.globalTypes.length;
+      if (globalType.kind === 'ref' && typeof globalType.heap === 'number') {
+        const typeSpaceSize = out.typeCount ?? 0;
+        if (globalType.heap >= typeSpaceSize) {
+          out.globalTypeErrors.push({ global: globalIndex, heapIndex: globalType.heap, spaceSize: typeSpaceSize });
+        }
+      }
+      out.globalTypes.push({ type: globalType, mutable: entry.mutable, imported: true });
     }
     out.imports.push(entry);
   }
@@ -446,12 +512,13 @@ function parseMemorySection(r, out) {
 }
 
 // Count-only parses of the sections that define the remaining index
-// spaces (function/table/global). Bodies are deliberately NOT walked:
-// only the leading count vector matters for export-index validation, and
-// deep body validation stays with the platform loader. Function type
-// indexes are additionally recorded so they can be range-checked against
-// the type-section count (a function declared with a type index outside
-// the type space is rejected by every engine at compile time).
+// spaces (function/table). Function BODIES are not walked: the function
+// section contributes its count and type indexes, and the code section
+// (parseCodeSection) checks the body count and bounds by size (limitation
+// L1 in the file header). Type indexes are recorded so they can be
+// range-checked against the type-section count, and the combined
+// function-space type list (imported first) feeds the global-init
+// ref.func check.
 function parseFunctionSection(r, out) {
   const count = r.uleb('function count');
   const typeIndexes = [];
@@ -461,6 +528,10 @@ function parseFunctionSection(r, out) {
   r.done('function section');
   out.counts.defined.function = count;
   out.functionTypeIndexes = typeIndexes;
+  out.functionTypes = [
+    ...out.imports.filter((imp) => imp.kind === 'function').map((imp) => imp.typeIndex),
+    ...typeIndexes,
+  ];
 }
 
 function parseTableSection(r, out) {
@@ -476,43 +547,242 @@ function parseTableSection(r, out) {
   out.counts.defined.table = count;
 }
 
+// --- global / const-expression value typing (M111-r3) ---------------------
+//
+// Value-type model used by the global section and its init-expression
+// walker. Deliberately small: it covers exactly the const forms the walker
+// accepts and nothing else.
+//   {kind:'num', name:'i32'|'i64'|'f32'|'f64'|'v128'}
+//   {kind:'ref', nullable, heap}  heap = abstract heap name | type index >= 0
+// Produced ref.null types are always nullable; ref.func produces
+// (ref <funcTypeIndex>) (non-nullable). Indexed heap types are assumed to
+// be function types because the type section entries are not walked
+// (limitation L2 in the file header).
+//
+// Checks performed while walking the global section (surfaced as coded
+// structure failures on a clean parse):
+//   * declared `(ref [null] ht)` heap index must be < type-space size;
+//   * global.get must name an already-declared global (imported or an
+//     earlier defined global) that is immutable;
+//   * ref.func index must be inside the function index space; ref.null
+//     with a non-negative heap type must name an in-range type index and
+//     ref.null with a negative heap type must be a known abstract heap
+//     type;
+//   * the produced value type must be assignable to the declared global
+//     type for every const form the walker accepts.
+// All tables below are pinned against WebAssembly.Module (Node v24) in
+// test/air-core-gate/core-gate-r3.test.mjs.
+
+const NUMERIC_VALUE_TYPE_NAMES = new Map([
+  [0x7f, 'i32'], [0x7e, 'i64'], [0x7d, 'f32'], [0x7c, 'f64'], [0x7b, 'v128'],
+]);
+
+// Negative s33 heap-type encodings -> abstract heap type names.
+const HEAP_NAME_BY_CODE = new Map([
+  [-23, 'exn'], [-22, 'array'], [-21, 'struct'], [-20, 'i31'],
+  [-19, 'eq'], [-18, 'any'], [-17, 'extern'], [-16, 'func'],
+  [-15, 'none'], [-14, 'noextern'], [-13, 'nofunc'], [-12, 'noexn'],
+]);
+
+// Single-byte valtypes that abbreviate the nullable reference type
+// `(ref null ht)`.
+const REF_VALUE_TYPE_ABBREV = new Map([
+  [0x69, { heap: 'exn', nullable: true }],
+  [0x6a, { heap: 'array', nullable: true }],
+  [0x6b, { heap: 'struct', nullable: true }],
+  [0x6c, { heap: 'i31', nullable: true }],
+  [0x6d, { heap: 'eq', nullable: true }],
+  [0x6e, { heap: 'any', nullable: true }],
+  [0x6f, { heap: 'extern', nullable: true }],
+  [0x70, { heap: 'func', nullable: true }],
+  [0x71, { heap: 'none', nullable: true }],
+  [0x72, { heap: 'noextern', nullable: true }],
+  [0x73, { heap: 'nofunc', nullable: true }],
+  [0x74, { heap: 'noexn', nullable: true }],
+]);
+
+// Abstract heap-subtyping relation: produced heap name -> declared heap
+// names it is a subtype of. `none/noextern/nofunc/noexn` are the bottom
+// types of the internal/extern/func/exn hierarchies; `array/struct/i31`
+// sit under `eq` under `any`. The families are mutually disjoint.
+const HEAP_SUPERTYPES = {
+  exn: ['exn'],
+  array: ['array', 'eq', 'any'],
+  struct: ['struct', 'eq', 'any'],
+  i31: ['i31', 'eq', 'any'],
+  eq: ['eq', 'any'],
+  any: ['any'],
+  extern: ['extern'],
+  func: ['func'],
+  none: ['none', 'i31', 'struct', 'array', 'eq', 'any'],
+  noextern: ['noextern', 'extern'],
+  nofunc: ['nofunc', 'func'],
+  noexn: ['noexn', 'exn'],
+};
+
+function heapSubtypeOf(producedHeap, declaredHeap) {
+  if (typeof producedHeap === 'number') {
+    // Concrete heap type: assumed function type (L2).
+    if (declaredHeap === 'func') return true;
+    return typeof declaredHeap === 'number' && declaredHeap === producedHeap;
+  }
+  if (typeof declaredHeap === 'number') return false;
+  const supers = HEAP_SUPERTYPES[producedHeap];
+  return supers !== undefined && supers.includes(declaredHeap);
+}
+
+function valueTypeAssignable(declared, produced) {
+  if (declared === null || declared === undefined) return false;
+  if (produced === null || produced === undefined) return false;
+  if (declared.kind === 'num') {
+    return produced.kind === 'num' && produced.name === declared.name;
+  }
+  if (produced.kind !== 'ref') return false;
+  if (produced.nullable && !declared.nullable) return false;
+  return heapSubtypeOf(produced.heap, declared.heap);
+}
+
+function valueTypeDisplay(t) {
+  if (t === null || t === undefined) return 'invalid';
+  if (t.kind === 'num') return t.name;
+  if (t.kind === 'ref') {
+    const heap = typeof t.heap === 'number' ? `type[${t.heap}]` : t.heap;
+    return t.nullable ? `(ref null ${heap})` : `(ref ${heap})`;
+  }
+  return 'unknown';
+}
+
+// Read one valtype from the stream. Unknown bytes and unknown negative
+// heap-type codes fail closed as a parse error (invalid-global-type); a
+// non-negative heap index is returned as-is and range-checked by the
+// caller against the type-space size.
+function readValType(r, what) {
+  const byte = r.byte(`${what} valtype`);
+  const num = NUMERIC_VALUE_TYPE_NAMES.get(byte);
+  if (num !== undefined) return { kind: 'num', name: num };
+  const abbrev = REF_VALUE_TYPE_ABBREV.get(byte);
+  if (abbrev !== undefined) return { kind: 'ref', nullable: abbrev.nullable, heap: abbrev.heap };
+  if (byte === 0x63 || byte === 0x64) {
+    const heapValue = r.heapTypeValue(`${what} heap type`);
+    if (heapValue < 0) {
+      const heapName = HEAP_NAME_BY_CODE.get(heapValue);
+      if (heapName === undefined) {
+        throw new ParseFailure('invalid-global-type', `${what}: 未知 abstract heap type ${heapValue}`);
+      }
+      return { kind: 'ref', nullable: byte === 0x63, heap: heapName };
+    }
+    return { kind: 'ref', nullable: byte === 0x63, heap: heapValue };
+  }
+  throw new ParseFailure('invalid-global-type', `${what}: 未知 valtype 字节 0x${byte.toString(16)}`);
+}
+
+function currentFunctionTypes(out) {
+  if (out.functionTypes !== null) return out.functionTypes;
+  return out.imports.filter((imp) => imp.kind === 'function').map((imp) => imp.typeIndex);
+}
+
 function parseGlobalSection(r, out) {
   const count = r.uleb('global count');
   for (let i = 0; i < count; i += 1) {
-    r.byte(`global[${i}] type`);
+    const declared = readValType(r, `global[${i}]`);
+    // Declared `(ref [null] ht)` heap index must be inside the type space
+    // (absent type section on a clean parse means 0 types).
+    if (declared.kind === 'ref' && typeof declared.heap === 'number') {
+      const typeSpaceSize = out.typeCount ?? 0;
+      if (declared.heap >= typeSpaceSize) {
+        out.globalTypeErrors.push({ global: i, heapIndex: declared.heap, spaceSize: typeSpaceSize });
+      }
+    }
     const mutability = r.byte(`global[${i}] mutability`);
     if (mutability !== 0x00 && mutability !== 0x01) {
       throw new ParseFailure('invalid-global-mutability', `global[${i}]: mutability 字节必须是 0x00/0x01，收到 0x${mutability.toString(16)}`);
     }
+    // Type stack of the init expression (the platform requires exactly one
+    // result value). Extended-const add/sub/mul pop two operands and push
+    // one, so a real bounded stack tracks underflow and mixed operands.
+    const stack = [];
     // init expression: constant instructions terminated by `end` (0x0b).
     // Covers the single-value const forms (*.const, global.get, ref.null,
-    // ref.func), the extended-const integer arithmetic the platform
-    // accepts in constant expressions (i32/i64 add/sub/mul only -- f32/f64
+    // ref.func), the extended-const integer arithmetic the platform accepts
+    // in constant expressions (i32/i64 add/sub/mul only -- f32/f64
     // arithmetic and all other operators are rejected by the platform in
     // const context, verified against WebAssembly.Module), and v128.const
-    // (0xfd-prefixed: u32 lane-subopcode 12 + 16 payload bytes). A nested
-    // block opcode cannot appear in a constant expression, so a flat scan
-    // to the terminator is a sound count-only walk; any other opcode fails
-    // closed as unsupported-global-init rather than risking a long-skip
-    // desync past `end`.
+    // (0xfd-prefixed: u32 lane-subopcode 12 + 16 payload bytes). Any other
+    // opcode fails closed as unsupported-global-init rather than risking a
+    // long-skip desync past `end` (limitation L4).
     let terminated = false;
     while (r.remaining() > 0) {
       const op = r.byte(`global[${i}] init opcode`);
       if (op === 0x0b) { terminated = true; break; }
-      if (op === 0x41 || op === 0x42) r.slebToEnd(`global[${i}] i32/i64.const operand`);
-      else if (op === 0x43) r.skipBytes(4, `global[${i}] f32.const operand`);
-      else if (op === 0x44) r.skipBytes(8, `global[${i}] f64.const operand`);
-      else if (op === 0x23) r.uleb(`global[${i}] global.get index`);
-      else if (op === 0xd0) r.heapTypeToEnd(`global[${i}] ref.null heap type`);
-      else if (op === 0xd2) r.uleb(`global[${i}] ref.func index`);
-      else if (op === 0x6a || op === 0x6b || op === 0x6c || op === 0x7c || op === 0x7d || op === 0x7e) {
-        // extended-const: i32.add/sub/mul (0x6a/6b/6c), i64.add/sub/mul (0x7c/7d/7e)
+      if (op === 0x41) { r.slebToEnd(`global[${i}] i32.const operand`); stack.push({ kind: 'num', name: 'i32' }); }
+      else if (op === 0x42) { r.slebToEnd(`global[${i}] i64.const operand`); stack.push({ kind: 'num', name: 'i64' }); }
+      else if (op === 0x43) { r.skipBytes(4, `global[${i}] f32.const operand`); stack.push({ kind: 'num', name: 'f32' }); }
+      else if (op === 0x44) { r.skipBytes(8, `global[${i}] f64.const operand`); stack.push({ kind: 'num', name: 'f64' }); }
+      else if (op === 0x23) {
+        const gi = r.uleb(`global[${i}] global.get index`);
+        // Only globals declared before this one (imports first) are in
+        // scope; out.globalTypes holds imports + earlier defined globals.
+        const spaceSize = out.globalTypes.length;
+        if (!(gi >= 0 && gi < spaceSize)) {
+          out.globalInitOperandErrors.push({ global: i, op: 'global.get', index: gi, spaceSize });
+          stack.push(null);
+        } else {
+          const target = out.globalTypes[gi];
+          if (target.mutable) {
+            out.globalInitOperandErrors.push({ global: i, op: 'global.get-mutable', index: gi, spaceSize });
+          }
+          stack.push(target.type);
+        }
+      } else if (op === 0xd0) {
+        const heapValue = r.heapTypeValue(`global[${i}] ref.null heap type`);
+        if (heapValue >= 0) {
+          const typeSpaceSize = out.typeCount ?? 0;
+          if (heapValue >= typeSpaceSize) {
+            out.globalInitOperandErrors.push({ global: i, op: 'ref.null', index: heapValue, spaceSize: typeSpaceSize });
+          }
+          stack.push({ kind: 'ref', nullable: true, heap: heapValue });
+        } else {
+          const heapName = HEAP_NAME_BY_CODE.get(heapValue);
+          if (heapName === undefined) {
+            out.globalInitOperandErrors.push({ global: i, op: 'ref.null', index: heapValue, spaceSize: 0 });
+            stack.push(null);
+          } else {
+            stack.push({ kind: 'ref', nullable: true, heap: heapName });
+          }
+        }
+      } else if (op === 0xd2) {
+        const fi = r.uleb(`global[${i}] ref.func index`);
+        const funcTypes = currentFunctionTypes(out);
+        if (!(fi >= 0 && fi < funcTypes.length)) {
+          out.globalInitOperandErrors.push({ global: i, op: 'ref.func', index: fi, spaceSize: funcTypes.length });
+          stack.push(null);
+        } else {
+          stack.push({ kind: 'ref', nullable: false, heap: funcTypes[fi] });
+        }
+      } else if (op === 0x6a || op === 0x6b || op === 0x6c || op === 0x7c || op === 0x7d || op === 0x7e) {
+        // extended-const: i32.add/sub/mul (0x6a/6b/6c), i64.add/sub/mul
+        // (0x7c/7d/7e). Both operands must be the operator's numeric type;
+        // the result is that type. Underflow or an operand mix records a
+        // mismatch immediately (the platform rejects those inits).
+        const want = op <= 0x6c ? 'i32' : 'i64';
+        const b = stack.pop();
+        const a = stack.pop();
+        const okOperand = (t) => t !== null && t !== undefined && t.kind === 'num' && t.name === want;
+        if (!okOperand(a) || !okOperand(b)) {
+          out.globalInitTypeMismatches.push({
+            global: i,
+            declared: valueTypeDisplay(declared),
+            produced: `${valueTypeDisplay(a)},${valueTypeDisplay(b)}`,
+          });
+        }
+        stack.push({ kind: 'num', name: want });
       } else if (op === 0xfd) {
         const lane = r.uleb(`global[${i}] v128.const lane subopcode`);
         if (lane !== 12) {
           throw new ParseFailure('unsupported-global-init', `global[${i}]: init 表达式含未支持的 0xfd 子操作码 ${lane}（仅 v128.const=12 合法于常量表达式）`);
         }
         r.skipBytes(16, `global[${i}] v128.const payload`);
+        stack.push({ kind: 'num', name: 'v128' });
       } else {
         throw new ParseFailure('unsupported-global-init', `global[${i}]: init 表达式含未支持的操作码 0x${op.toString(16)}`);
       }
@@ -520,9 +790,50 @@ function parseGlobalSection(r, out) {
     if (!terminated) {
       throw new ParseFailure('truncated', `global[${i}]: init 表达式提前结束，未见 end`);
     }
+    // Declared-vs-produced agreement (a wrong result count is a mismatch
+    // too). A null produced value means an operand error was already
+    // recorded above, so it is not double-reported.
+    if (stack.length !== 1) {
+      out.globalInitTypeMismatches.push({
+        global: i,
+        declared: valueTypeDisplay(declared),
+        produced: stack.length === 0 ? 'empty' : stack.map((t) => valueTypeDisplay(t)).join(','),
+      });
+    } else if (stack[0] !== null && !valueTypeAssignable(declared, stack[0])) {
+      out.globalInitTypeMismatches.push({
+        global: i,
+        declared: valueTypeDisplay(declared),
+        produced: valueTypeDisplay(stack[0]),
+      });
+    }
+    out.globalTypes.push({ type: declared, mutable: mutability === 0x01, imported: false });
   }
   r.done('global section');
   out.counts.defined.global = count;
+}
+
+// Code section: body count and bounds only. Body bytecode is skipped by
+// its declared size (limitation L1), so a size-0 body or a body running
+// past the section fails closed here.
+function parseCodeSection(r, out) {
+  const count = r.uleb('code count');
+  for (let i = 0; i < count; i += 1) {
+    const size = r.uleb(`code[${i}] body size`);
+    if (size === 0) {
+      throw new ParseFailure('invalid-code-body', `code[${i}]: 函数体长度不得为 0`);
+    }
+    r.skipBytes(size, `code[${i}] body`);
+  }
+  r.done('code section');
+  out.codeCount = count;
+}
+
+// Start section: the function index is range-checked against the function
+// index space on a clean parse; the target's `() -> ()` signature is not
+// walked (limitation L2).
+function parseStartSection(r, out) {
+  out.startFunctionIndex = r.uleb('start function index');
+  r.done('start section');
 }
 
 function parseExportSection(r, out) {
@@ -570,6 +881,27 @@ export function parseWasm(bytesInput) {
     // parse means typeCount = 0.
     functionTypeIndexes: null,
     typeCount: null,
+    // Combined function-space type indexes (imported first, then defined);
+    // null until a function section parses, in which case
+    // currentFunctionTypes derives the imported-only list.
+    functionTypes: null,
+    // Code-section body count and start-section function index (null while
+    // their sections never parsed; on a clean parse an absent section
+    // means count 0 / no start).
+    codeCount: null,
+    startFunctionIndex: null,
+    // Globals declared so far in index-space order (imports first, then
+    // earlier defined globals): {type, mutable, imported}. Imported globals
+    // are appended by parseImportSection, defined ones by
+    // parseGlobalSection after their init validates.
+    globalTypes: [],
+    // Structure validation results (recorded during/after a clean parse;
+    // empty on well-formed modules).
+    codeCountErrors: [],
+    startIndexErrors: [],
+    globalTypeErrors: [],
+    globalInitOperandErrors: [],
+    globalInitTypeMismatches: [],
     // Import entries whose type index falls outside the type space
     // ({module, name, typeIndex, spaceSize}); only computed on clean parse.
     importTypeIndexErrors: [],
@@ -648,10 +980,10 @@ export function parseWasm(bytesInput) {
       const sr = new Reader(buf, r.pos, sectionEnd);
       if (id === 1) {
         // Count-only type-section read: only the entry count matters for
-        // the function/import type-index range check, so the functypes
-        // themselves are not walked (deep body validation stays with the
-        // platform loader). The section is not required to be consumed
-        // here; `done` is deliberately not enforced for this section.
+        // the function/import type-index and declared-ref-heap-index range
+        // checks, so the functypes themselves are not walked (limitation
+        // L2 in the file header). The section is not required to be
+        // consumed here; `done` is deliberately not enforced.
         out.typeCount = sr.uleb('type count');
       }
       else if (id === 2) parseImportSection(sr, out);
@@ -660,6 +992,8 @@ export function parseWasm(bytesInput) {
       else if (id === 5) parseMemorySection(sr, out);
       else if (id === 6) parseGlobalSection(sr, out);
       else if (id === 7) parseExportSection(sr, out);
+      else if (id === 8) parseStartSection(sr, out);
+      else if (id === 10) parseCodeSection(sr, out);
       pos = sectionEnd;
     }
   } catch (err) {
@@ -672,8 +1006,9 @@ export function parseWasm(bytesInput) {
   // fabricate a spurious out-of-range (the `parse` check fails meanwhile).
   for (const imp of out.imports) out.counts.imported[imp.kind] += 1;
 
-  // Export-index validation (the static gate must never bless a binary
-  // no engine can instantiate). Only computed on a CLEAN parse: then an
+  // Export-index validation: a structural rejection the platform loader
+  // also makes (scope of static checks vs. loader checks is listed in the
+  // file header). Only computed on a CLEAN parse: then an
   // absent defining section provably means defined = 0, so validation
   // runs against imported + 0 for that kind instead of being skipped
   // (P1-A: a 112-export module with no function/global section at all is
@@ -724,6 +1059,20 @@ export function parseWasm(bytesInput) {
           module: imp.module, name: imp.name, typeIndex: imp.typeIndex, spaceSize: typeSpaceSize,
         });
       }
+    }
+    // Function-section count must equal code-section count (an absent
+    // section counts as 0): the loader rejects any mismatch even though
+    // body bytecode itself is not walked (L1).
+    const functionCount = out.counts.defined.function ?? 0;
+    const codeCount = out.codeCount ?? 0;
+    if (functionCount !== codeCount) {
+      out.codeCountErrors.push({ functionCount, codeCount });
+    }
+    // Start-section function index must fall inside the function index
+    // space (imported + defined).
+    if (out.startFunctionIndex !== null &&
+        !(out.startFunctionIndex >= 0 && out.startFunctionIndex < spaces.function)) {
+      out.startIndexErrors.push({ index: out.startFunctionIndex, spaceSize: spaces.function });
     }
   }
   return out;
@@ -986,11 +1335,25 @@ export async function evaluateCoreGate(bytesInput, options = {}) {
     failures.push({ code: 'exports-duplicate', message: `重复导出：${exportCompare.duplicates.join(',')}` });
   }
 
-  // 4b. section order + export indexes (binaries no engine can load must
-  // not pass the default static gate even when the name+kind set matches).
-  const structureOk = parsed.sectionOrderErrors.length === 0 && parsed.exportIndexErrors.length === 0;
+  // 4b. static structure: section order, export/type/start/function-code
+  // counts, and const-expression operand/type checks. Binaries the
+  // platform loader rejects on these structural grounds must not pass the
+  // default static gate even when the name+kind set matches; deeper loader
+  // checks (limitations L1-L4 in the file header) stay with
+  // WebAssembly.Module and --probe-abi.
+  const structureOk =
+    parsed.sectionOrderErrors.length === 0 &&
+    parsed.exportIndexErrors.length === 0 &&
+    parsed.codeCountErrors.length === 0 &&
+    parsed.startIndexErrors.length === 0 &&
+    parsed.globalTypeErrors.length === 0 &&
+    parsed.globalInitOperandErrors.length === 0 &&
+    parsed.globalInitTypeMismatches.length === 0;
   addCheck('structure', structureOk,
-    `sectionOrderErrors=${parsed.sectionOrderErrors.length} exportIndexErrors=${parsed.exportIndexErrors.length}`);
+    `sectionOrderErrors=${parsed.sectionOrderErrors.length} exportIndexErrors=${parsed.exportIndexErrors.length} ` +
+    `codeCountErrors=${parsed.codeCountErrors.length} startIndexErrors=${parsed.startIndexErrors.length} ` +
+    `globalTypeErrors=${parsed.globalTypeErrors.length} globalInitOperandErrors=${parsed.globalInitOperandErrors.length} ` +
+    `globalInitTypeMismatches=${parsed.globalInitTypeMismatches.length}`);
   for (const e of parsed.sectionOrderErrors) {
     failures.push({ code: 'section-order', message: e.message });
   }
@@ -1001,6 +1364,46 @@ export async function evaluateCoreGate(bytesInput, options = {}) {
         .map((e) => (e.name === null
           ? `function[${e.index}] typeIndex=${e.typeIndex} space=${e.spaceSize}`
           : `${e.name}:${e.kind} index=${e.index} space=${e.spaceSize}`))
+        .join('; '),
+    });
+  }
+  if (parsed.codeCountErrors.length > 0) {
+    failures.push({
+      code: 'function-code-count-mismatch',
+      message: parsed.codeCountErrors
+        .map((e) => `function=${e.functionCount} code=${e.codeCount}`)
+        .join('; '),
+    });
+  }
+  if (parsed.startIndexErrors.length > 0) {
+    failures.push({
+      code: 'start-index-out-of-range',
+      message: parsed.startIndexErrors
+        .map((e) => `start=${e.index} space=${e.spaceSize}`)
+        .join('; '),
+    });
+  }
+  if (parsed.globalTypeErrors.length > 0) {
+    failures.push({
+      code: 'global-type-index-out-of-range',
+      message: parsed.globalTypeErrors
+        .map((e) => `global[${e.global}] heapIndex=${e.heapIndex} space=${e.spaceSize}`)
+        .join('; '),
+    });
+  }
+  if (parsed.globalInitOperandErrors.length > 0) {
+    failures.push({
+      code: 'global-init-operand-out-of-range',
+      message: parsed.globalInitOperandErrors
+        .map((e) => `global[${e.global}].${e.op} index=${e.index} space=${e.spaceSize}`)
+        .join('; '),
+    });
+  }
+  if (parsed.globalInitTypeMismatches.length > 0) {
+    failures.push({
+      code: 'global-init-type-mismatch',
+      message: parsed.globalInitTypeMismatches
+        .map((e) => `global[${e.global}] declared=${e.declared} produced=${e.produced}`)
         .join('; '),
     });
   }
@@ -1067,6 +1470,21 @@ export async function evaluateCoreGate(bytesInput, options = {}) {
         })),
       importTypeIndexErrors: parsed.importTypeIndexErrors.map((e) => ({
         module: e.module, name: e.name, typeIndex: e.typeIndex, spaceSize: e.spaceSize,
+      })),
+      codeCountErrors: parsed.codeCountErrors.map((e) => ({
+        functionCount: e.functionCount, codeCount: e.codeCount,
+      })),
+      startIndexErrors: parsed.startIndexErrors.map((e) => ({
+        index: e.index, spaceSize: e.spaceSize,
+      })),
+      globalTypeErrors: parsed.globalTypeErrors.map((e) => ({
+        global: e.global, heapIndex: e.heapIndex, spaceSize: e.spaceSize,
+      })),
+      globalInitOperandErrors: parsed.globalInitOperandErrors.map((e) => ({
+        global: e.global, op: e.op, index: e.index, spaceSize: e.spaceSize,
+      })),
+      globalInitTypeMismatches: parsed.globalInitTypeMismatches.map((e) => ({
+        global: e.global, declared: e.declared, produced: e.produced,
       })),
     },
     brTwin: twin,

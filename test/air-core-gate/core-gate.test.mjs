@@ -19,6 +19,7 @@ import {
 } from '../../tools/air-core-gate/core-gate.mjs';
 import {
   buildWasm,
+  codeSection,
   constReturnBody,
   customSection,
   datacountSection,
@@ -127,7 +128,16 @@ test('M111 synthetic passing module: all checks pass, deterministic report shape
   assert.deepEqual(report.checks.map((c) => `${c.name}=${c.ok}`), [
     'header=true', 'parse=true', 'imports=true', 'memory=true', 'exports=true', 'structure=true', 'brTwin=true',
   ]);
-  assert.deepEqual(report.structure, { sectionOrderErrors: [], exportIndexErrors: [], importTypeIndexErrors: [] });
+  assert.deepEqual(report.structure, {
+    sectionOrderErrors: [],
+    exportIndexErrors: [],
+    importTypeIndexErrors: [],
+    codeCountErrors: [],
+    startIndexErrors: [],
+    globalTypeErrors: [],
+    globalInitOperandErrors: [],
+    globalInitTypeMismatches: [],
+  });
   assert.equal(report.header.magicOk, true);
   assert.equal(report.header.version, 1);
   assert.equal(report.imports.count, 0);
@@ -453,6 +463,7 @@ test('M111-r1 export-before-memory section order fails with section-order', asyn
       { name: 'only_func', kind: 'function', index: 0 },
     ]),
     memorySection([{ min: 1 }]),
+    codeSection([[0x0b]]),
   ]);
   assert.throws(() => new WebAssembly.Module(wasm), /CompileError|invalid exported memory/);
   const report = await evaluateCoreGate(wasm, {

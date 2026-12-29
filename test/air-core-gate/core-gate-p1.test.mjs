@@ -260,12 +260,22 @@ test('M111-r2 P1-B v128.const global is accepted by parser and platform', async 
   assert.equal(parsed.counts.defined.global, 1);
 });
 
-test('M111-r2 P1-B ref.null with multi-byte heap-type index parses cleanly', async () => {
+test('M111-r3 ref.null with multi-byte heap-type index 128 fails closed on range (M111-r2 shape parse stays clean)', async () => {
   const wasm = globalModule([{ type: 0x70, init: [0xd0, 0x80, 0x01] }]);
   assert.throws(() => new WebAssembly.Module(wasm), /Type index 128 is out of bounds/);
   const parsed = parseWasm(wasm);
   assert.deepEqual(parsed.errors, []);
   assert.equal(parsed.counts.defined.global, 1);
+  assert.deepEqual(parsed.globalInitOperandErrors, [
+    { global: 0, op: 'ref.null', index: 128, spaceSize: 2 },
+  ]);
+  const report = await evaluateCoreGate(wasm, { expected: GLOBAL_EXPECTED });
+  assert.equal(report.pass, false, JSON.stringify(report.failures));
+  assert.equal(report.checks.find((c) => c.name === 'structure').ok, false);
+  assert.deepEqual(report.structure.globalInitOperandErrors, [
+    { global: 0, op: 'ref.null', index: 128, spaceSize: 2 },
+  ]);
+  assert.ok(report.failures.some((f) => f.code === 'global-init-operand-out-of-range'));
 });
 
 test('M111-r2 P1-B unsupported global init opcodes fail closed (f32.add, bad 0xfd lane)', async () => {
