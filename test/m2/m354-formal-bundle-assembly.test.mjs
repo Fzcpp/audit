@@ -416,8 +416,8 @@ function makeM343Traces(games) {
   };
   const traces = [];
   for (const gameId of games) {
-    for (const arm of ['native', 'opt-in', 'opt-in-again', 'native-again']) {
-      const isOptIn = arm.startsWith('opt-in');
+    for (const arm of ['native', 'native-again']) {
+      const isOptIn = false;
       traces.push({
         gameId,
         arm,
@@ -428,9 +428,7 @@ function makeM343Traces(games) {
         completedArm: true,
         expectedSteps: 1,
         eventTap: tap,
-        optInReadback: isOptIn
-          ? { installed: true, tierCounts: { l1: 3 }, fallbackEventsByReason: { X: 0 }, stats: {} }
-          : { installed: false, installError: null, tierCounts: null, fallbackEventsByReason: null, stats: null },
+        optInReadback: { installed: false, present: false, installError: null, tierCounts: null, fallbackEventsByReason: null, stats: null },
       });
     }
   }
@@ -443,7 +441,7 @@ function makeM343Report(overrides = {}) {
     games: overrides.games ?? ['clash-royale', 'boxhead'],
     environment: overrides.environment ?? { platform: 'win32-x64', fake: true },
     generatedAt: FIXED_GENERATED_AT,
-    bundleInjection: { status: 'injected', ok: true, sha256: 'a'.repeat(64) },
+    bundleInjection: { status: 'absent', ok: true },
   });
 }
 

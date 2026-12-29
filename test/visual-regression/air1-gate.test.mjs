@@ -30,11 +30,10 @@ import {
 } from '../../tools/visual-regression/air1.mjs';
 import { FLOW_CASES } from '../../tools/visual-regression/flow-cases.mjs';
 import {
-  mergeAuditSnapshot,
-  collectAuditSnapshotInPage,
   runAir1GameFlow,
   renderedTextSignature,
 } from '../../tools/visual-regression/main-screen-gate.mjs';
+import { collectAir1SnapshotInPage } from '../../tools/visual-regression/air1.mjs';
 import { computeVisualDiff } from '../../tools/air-visual-diff/diff.mjs';
 
 function solidImage(width, height, rgb) {
@@ -73,12 +72,14 @@ const air1GoodSources = () => [
   { text: '开始游戏', rect: [520, 640, 240, 56] },
 ];
 
-test('AIR1 A1 classifyAdapterKind：air1-webgl2+schema 判 air1，缺省/overlay 判 overlay 不回归', () => {
+test('AIR1 A1 classifyAdapterKind：air1-webgl2 判 air1，缺省/overlay/未知一律 missing-adapter fail-closed', () => {
   assert.deepEqual(classifyAdapterKind(air1GoodSnap()).adapterKind, 'air1');
   assert.equal(classifyAdapterKind(air1GoodSnap()).schemaOk, true);
-  assert.equal(classifyAdapterKind({}).adapterKind, 'overlay');
-  assert.equal(classifyAdapterKind({ kind: 'overlay' }).adapterKind, 'overlay');
-  assert.equal(classifyAdapterKind(null).adapterKind, 'overlay');
+  assert.equal(classifyAdapterKind({}).adapterKind, 'missing-adapter');
+  assert.equal(classifyAdapterKind({ kind: 'overlay' }).adapterKind, 'missing-adapter');
+  assert.equal(classifyAdapterKind({ kind: 'something-else' }).adapterKind, 'missing-adapter');
+  assert.equal(classifyAdapterKind(null).adapterKind, 'missing-adapter');
+  assert.equal(classifyAdapterKind({}).schemaOk, false);
   assert.equal(AIR1_ADAPTER_KIND, 'air1-webgl2');
   assert.equal(AIR1_ADAPTER_SCHEMA, 'audit-air1-adapter/1');
   assert.equal(AIR1_SCHEMA, 'audit-air1-adapter/1');
@@ -165,7 +166,7 @@ test('AIR1 A7 contractSource=dom 也强制 webgl 纳入编造（防借 dom 名�
   assert.equal(fabricated.length, 1);
 });
 
-test('AIR1 A8 recall 几何口径不放宽：文字对但位置远离 → recall=0（AIR1 与 overlay 同口径）', () => {
+test('AIR1 A8 recall 几何口径不放宽：文字对但位置远离 → recall=0', () => {
   const ev = deriveAir1TextEvidence({
     renderedText: [{ text: '开始游戏', rect: [10, 10, 240, 56], source: 'webgl' }],
   });
@@ -248,6 +249,7 @@ function air1GoodMetrics(overrides = {}) {
     fabricatedTexts: [],
     textOverlapCount: 0,
     duplicateRenderedCount: 0,
+    comparableRatio: 1,
     emptyRenderedText: false,
     degradedSnapshot: false,
     pageErrorsAfterClick: 0,
@@ -299,21 +301,25 @@ test('AIR1 A15 AIR1 负例集：无 ready（bootPrecheck=false）/页面报错/�
   assert.equal(flowFalse.checks.air1FlowPass, false);
 });
 
-test('AIR1 A16 overlay 旧口径零回归：同 metrics 去掉 adapterKind 走旧 paint/blob/area（旧键齐全、AIR1 键缺席）', () => {
-  const old = evaluateCaseGate({
+test('M155 A16 missing-adapter fail-closed：无 adapterKind / overlay 指标一律红，不回退旧口径', () => {
+  const noAdapter = evaluateCaseGate({
     recall: 1, fabricatedTexts: [], textOverlapCount: 0,
     paintRatio: 0.01, blobMax: 10, comparableRatio: 1,
     degradedSnapshot: false, pageErrorsAfterClick: 0,
-    badgeClickable: true,
   });
-  assert.equal(old.pass, true, JSON.stringify(old.reasons));
-  assert.equal('air1BootPass' in old.checks, false, 'overlay checks 不得混入 AIR1 键');
-  assert.equal('air1PixelPass' in old.checks, false);
-  // overlay 缺 paintRatio 仍 fail-closed（证明旧门牙口还在）
-  const oldBad = evaluateCaseGate({
-    recall: 1, fabricatedTexts: [], textOverlapCount: 0, degradedSnapshot: false,
+  assert.equal(noAdapter.pass, false);
+  assert.ok(noAdapter.reasons.some((r) => r.includes('missing-adapter')));
+  assert.equal(noAdapter.checks.air1BootPass, false);
+  assert.equal(noAdapter.checks.air1TextPass, false);
+  assert.equal(noAdapter.checks.air1PixelPass, false);
+  assert.equal(noAdapter.checks.air1FlowPass, null);
+
+  const overlayKind = evaluateCaseGate({
+    adapterKind: 'overlay', recall: 1, fabricatedTexts: [], textOverlapCount: 0,
+    paintRatio: 0.01, blobMax: 10, comparableRatio: 1, degradedSnapshot: false,
   });
-  assert.equal(oldBad.pass, false);
+  assert.equal(overlayKind.pass, false);
+  assert.ok(overlayKind.reasons.some((r) => r.includes('missing-adapter')));
 });
 
 // ---- 阈值只准收紧 ----
@@ -324,9 +330,8 @@ test('AIR1 A17 阈值只准收紧：air1DiffRatioMax/air1MeanAbsMax 放宽被夹
   assert.ok(relaxed.notes.length >= 2);
   const tightened = resolveGateThresholds({ air1DiffRatioMax: 0.005 });
   assert.equal(tightened.thresholds.air1DiffRatioMax, 0.005);
-  assert.equal(DEFAULT_GATE_THRESHOLDS.recallMin, 0.98, '旧阈值不放宽');
-  assert.equal(DEFAULT_GATE_THRESHOLDS.paintRatioMax, 0.08);
-  assert.equal(DEFAULT_GATE_THRESHOLDS.blobMaxPixels, 2500);
+  assert.equal(DEFAULT_GATE_THRESHOLDS.recallMin, 0.98, 'recall 阈值不放宽');
+  assert.equal(DEFAULT_GATE_THRESHOLDS.comparableAreaMinRatio, 1, '整帧对拍下限恒 1');
 });
 
 test('AIR1 A17b air1Tolerance 经 resolve 夹回/透传均不改变 evaluate 口径（恒 24）', () => {
@@ -339,25 +344,24 @@ test('AIR1 A17b air1Tolerance 经 resolve 夹回/透传均不改变 evaluate 口
   assert.equal(px.pass, false);
 });
 
-// ---- mergeAuditSnapshot overlay 不回归 ----
-test('AIR1 A18 mergeAuditSnapshot 旧级序零回归（renderedText>drawnTexts>DOM，与 K4 一致）', () => {
-  const strict = mergeAuditSnapshot({
+// ---- AIR1 文本证据只认 renderedText（旧 merge 级序已退役）----
+test('M155 A18 deriveAir1TextEvidence：只认 renderedText 数组，契约外项强制 webgl', () => {
+  const ev = deriveAir1TextEvidence({
     renderedText: [{ text: '开始游戏', rect: [1, 2, 3, 4], source: 'webgl' }],
-    drawnTexts: [{ text: '不应出现', rect: [0, 0, 1, 1] }],
-    domTexts: [{ text: '不应出现2', rect: [0, 0, 1, 1], source: 'dom' }],
+    domTexts: [{ text: '不应出现', rect: [0, 0, 1, 1], source: 'dom' }],
   });
-  assert.equal(strict.level, 'renderedText');
-  assert.equal(strict.degraded, false);
-  const fallback = mergeAuditSnapshot({
-    renderedText: null, drawnTexts: null,
-    domTexts: [{ text: '皇室战争', rect: [0, 0, 100, 30], source: 'dom' }],
-  });
-  assert.equal(fallback.level, 'dom-fallback');
-  assert.equal(fallback.degraded, true);
+  assert.equal(ev.snapshotLevel, 'renderedText');
+  assert.equal(ev.degraded, false);
+  assert.deepEqual(ev.renderedTexts.map((t) => t.text), ['开始游戏']);
+  assert.equal(ev.webglTexts.length, 1);
+  const missing = deriveAir1TextEvidence({ renderedText: null, domTexts: [{ text: 'x', rect: [0, 0, 1, 1] }] });
+  assert.equal(missing.degraded, true);
+  assert.equal(missing.emptyRenderedText, true);
+  assert.equal(missing.renderedTexts.length, 0, 'DOM 文本不得进入 AIR1 证据');
 });
 
-// ---- collect 快照：新字段不破旧采集器 ----
-test('AIR1 A19 collectAuditSnapshotInPage 旧 refresh 语义不回归（AIR1 字段从 collectAir1SnapshotInPage 读）', async () => {
+// ---- collect 快照：refresh 语义由 collectAir1SnapshotInPage 保持 ----
+test('M155 A19 collectAir1SnapshotInPage refresh 语义：ready 时先 refresh 再重读被替换的 adapter 对象', async () => {
   const savedWindow = globalThis.window;
   const savedDocument = globalThis.document;
   const savedNodeFilter = globalThis.NodeFilter;
@@ -383,16 +387,22 @@ test('AIR1 A19 collectAuditSnapshotInPage 旧 refresh 语义不回归（AIR1 字
     getElementById: () => ({ id: 'air-canvas' }),
   };
   try {
-    const oldSnap = await collectAuditSnapshotInPage();
-    assert.deepEqual(oldSnap.renderedText, [{ text: '开始闯关', rect: [100, 200, 80, 25], source: 'webgl' }],
-      '旧采集器 refresh 后重读语义不变');
-    const { collectAir1SnapshotInPage } = await import('../../tools/visual-regression/air1.mjs');
     const air1Snap = await collectAir1SnapshotInPage();
+    assert.deepEqual(air1Snap.renderedText, [{ text: '开始闯关', rect: [100, 200, 80, 25], source: 'webgl' }],
+      'refresh 后必须重读 window.__auditAdapter 而非旧引用');
     assert.equal(air1Snap.kind, 'air1-webgl2');
     assert.equal(air1Snap.schema, 'audit-air1-adapter/1');
     assert.equal(air1Snap.datasetState, 'ready');
     assert.equal(air1Snap.hasAirCanvas, true);
     assert.equal(air1Snap.error, null);
+
+    globalThis.window.__auditAdapter = {
+      ready: false, kind: 'air1-webgl2', schema: 'audit-air1-adapter/1', error: null,
+      renderedText: [],
+      refresh() { throw new Error('must not call when not ready'); },
+    };
+    const notReady = await collectAir1SnapshotInPage();
+    assert.deepEqual(notReady.renderedText, [], 'ready=false 时不调用 refresh');
   } finally {
     if (savedWindow === undefined) delete globalThis.window; else globalThis.window = savedWindow;
     if (savedDocument === undefined) delete globalThis.document; else globalThis.document = savedDocument;

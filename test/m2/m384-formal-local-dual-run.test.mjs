@@ -67,7 +67,7 @@ const AUDIT_ROOT = path.resolve(HERE, '..', '..');
 const LOCAL_RUN_PATH = path.join(AUDIT_ROOT, 'tools', 'm2', 'local-dual-run.mjs');
 const LOCAL_RUN_SRC = fs.readFileSync(LOCAL_RUN_PATH, 'utf8');
 const BUNDLE = 'globalThis.__auditOptinReadback = () => ({ installed: true, tierCounts: { l1: 1 }, fallbackEventsByReason: { OTHER: 0 } });';
-const SCHEDULE = ['native', 'opt-in', 'opt-in-again', 'native-again'];
+const SCHEDULE = ['native', 'native-again'];
 
 function clone(value) {
   return JSON.parse(JSON.stringify(value));
@@ -333,17 +333,8 @@ function defaultTap() {
   };
 }
 
-function defaultOptInReadback(arm) {
-  if (arm === 'opt-in' || arm === 'opt-in-again') {
-    return {
-      installed: true,
-      installError: null,
-      tierCounts: { l1: 2, l2: 0, l3: 0, kernelSteps: 0 },
-      fallbackEventsByReason: { BRIDGE_REJECT: 0, CIRCUIT_OPEN: 0 },
-      stats: { l1Writes: 2 },
-    };
-  }
-  return { installed: false, installError: null, tierCounts: null, fallbackEventsByReason: null, stats: null };
+function defaultOptInReadback() {
+  return { installed: false, present: false, installError: null, tierCounts: null, fallbackEventsByReason: null, stats: null };
 }
 
 function makeTrace(gameId, arm, overrides = {}) {
@@ -359,14 +350,11 @@ function makeTrace(gameId, arm, overrides = {}) {
     seedReadbackOk: true,
   }));
   if (typeof overrides.mutateSteps === 'function') overrides.mutateSteps(steps);
-  const optIn = arm === 'opt-in' || arm === 'opt-in-again';
-  const verdict = optIn
-    ? { arm, installStatus: 'installed', ok: true, installError: null, tierCounts: { l1: 2, l2: 0, l3: 0, kernelSteps: 0 }, fallbackEventsByReason: { BRIDGE_REJECT: 0, CIRCUIT_OPEN: 0 }, stats: { l1Writes: 2 }, problems: [] }
-    : { arm, installStatus: 'not-applicable', ok: true, installError: null, tierCounts: null, fallbackEventsByReason: null, stats: null, problems: [] };
+  const verdict = { arm, installStatus: 'absent', ok: true, installed: false, present: false, installError: null, tierCounts: null, fallbackEventsByReason: null, stats: null, problems: [] };
   const trace = {
     gameId,
     arm,
-    role: optIn ? 'opt-in' : 'native',
+    role: 'native',
     steps,
     pageErrors: [],
     consoleErrors: [],
@@ -376,7 +364,7 @@ function makeTrace(gameId, arm, overrides = {}) {
     eventTap: defaultTap(),
     optInReadback: defaultOptInReadback(arm),
     optInInstall: verdict,
-    optInStats: optIn ? { tierCounts: verdict.tierCounts, fallbackEventsByReason: verdict.fallbackEventsByReason, stats: verdict.stats } : null,
+    optInStats: null,
     optInArmOk: true,
     installStatus: verdict.installStatus,
     installError: null,
@@ -412,7 +400,7 @@ function makeArms(gameId, overridesByArm = {}) {
     const base = { ...(overridesByArm[arm] || overridesByArm.default || {}) };
     if (gameId === 'clash-royale') {
       if (base.travel === undefined) base.travel = { 'cr-deck-travel-js': { positions: CLASH_JS_SCROLL_PLAN.positions.slice() } };
-      if (base.travelPx === undefined) base.travelPx = { 'cr-deck-travel-touch': arm.startsWith('opt-in') ? 250 : 240 };
+      if (base.travelPx === undefined) base.travelPx = { 'cr-deck-travel-touch': arm === 'native-again' ? 250 : 240 };
     }
     arms[arm] = makeTrace(gameId, arm, base);
   }
@@ -731,12 +719,12 @@ test('M384 evaluateFormalDualGame passes both games on complete synthetic arm tr
     assert.equal(result.evaluationSchemaVersion, M2_FORMAL_EVALUATION_SCHEMA_VERSION);
     assert.equal(Object.isFrozen(result), true);
     assert.equal(Object.isFrozen(result.arms.native.evaluation), true);
-    assert.equal(result.stats.armsEvaluated, 4);
-    assert.equal(result.stats.armsPassed, 4);
+    assert.equal(result.stats.armsEvaluated, 2);
+    assert.equal(result.stats.armsPassed, 2);
     assert.equal(result.stats.armsFailed, 0);
     const declaredTotal = getFormalAssertions(gameId).length + getFormalTravelAssertions(gameId).length;
-    assert.equal(result.stats.totalArmAssertions, declaredTotal * 4);
-    assert.equal(result.stats.passedArmAssertions, declaredTotal * 4);
+    assert.equal(result.stats.totalArmAssertions, declaredTotal * 2);
+    assert.equal(result.stats.passedArmAssertions, declaredTotal * 2);
     assert.equal(result.stats.failedArmAssertions, 0);
     assert.deepEqual(result.stats.failedAssertionIds, []);
     for (const arm of OPTIN_DUAL_ARMS) {
@@ -753,7 +741,7 @@ test('M384 evaluateFormalDualGame passes both games on complete synthetic arm tr
     if (gameId === 'clash-royale') {
       assert.deepEqual(result.travel.jsScrollTop['cr-deck-travel-js'].measuredArms, [...OPTIN_DUAL_ARMS]);
       assert.deepEqual(result.travel.touchPairs['cr-deck-travel-touch'], { nativeTravelPx: 240, auditTravelPx: 250 });
-      assert.deepEqual(result.travel.touchArms['cr-deck-travel-touch'], { native: 240, 'opt-in': 250, 'opt-in-again': 250, 'native-again': 240 });
+      assert.deepEqual(result.travel.touchArms['cr-deck-travel-touch'], { native: 240, 'native-again': 250 });
     } else {
       assert.deepEqual(result.travel.touchArms, {});
       assert.deepEqual(result.travel.jsScrollTop, {});
@@ -777,7 +765,7 @@ test('M384 evaluateFormalDualGame: missing assertions sidecar / failed probe / m
 
   // probe failure on ONE arm fails that arm + game, other arms stay green
   const probeArms = makeArms('clash-royale', {
-    'opt-in': {
+    'native-again': {
       mutateSteps: (steps) => {
         const rec = steps.find((s) => s.name === 'deck-ready');
         rec.snapshot.probes.deckState.collectionCards = 19;
@@ -786,19 +774,17 @@ test('M384 evaluateFormalDualGame: missing assertions sidecar / failed probe / m
   });
   const probe = evaluateFormalDualGame({ gameId: 'clash-royale', sidecarErrors: [], arms: probeArms });
   assert.equal(probe.ok, false);
-  assert.equal(probe.arms['opt-in'].ok, false);
+  assert.equal(probe.arms['native-again'].ok, false);
   assert.equal(probe.arms.native.ok, true);
-  assert.equal(probe.arms['opt-in-again'].ok, true);
-  assert.equal(probe.arms['native-again'].ok, true);
   assert.ok(gameFailures(probe).includes('cr-deck-min-cards'));
-  const failed = probe.arms['opt-in'].evaluation.assertions.find((a) => a.id === 'cr-deck-min-cards');
+  const failed = probe.arms['native-again'].evaluation.assertions.find((a) => a.id === 'cr-deck-min-cards');
   assert.equal(failed.ok, false);
   assert.match(failed.problems.join(';'), /collectionCards=19 fails gte 20/);
-  assert.ok(probe.errors.some((e) => e.startsWith('assertion-failed:opt-in:cr-deck-min-cards')));
+  assert.ok(probe.errors.some((e) => e.startsWith('assertion-failed:native-again:cr-deck-min-cards')));
 
   // missing DOM readback on an asserted step fails evaluator + preflight
   const rbArms = makeArms('boxhead', {
-    'opt-in-again': {
+    'native-again': {
       mutateSteps: (steps) => {
         const rec = steps.find((s) => s.name === 'help-open');
         delete rec.domReadback;
@@ -807,10 +793,10 @@ test('M384 evaluateFormalDualGame: missing assertions sidecar / failed probe / m
   });
   const rb = evaluateFormalDualGame({ gameId: 'boxhead', sidecarErrors: [], arms: rbArms });
   assert.equal(rb.ok, false);
-  assert.equal(rb.arms['opt-in-again'].ok, false);
-  assert.ok(rb.arms['opt-in-again'].preflightErrors.includes('dom-readback-missing:opt-in-again:help-open'));
+  assert.equal(rb.arms['native-again'].ok, false);
+  assert.ok(rb.arms['native-again'].preflightErrors.includes('dom-readback-missing:native-again:help-open'));
   assert.ok(gameFailures(rb).includes('bh-help-modal'));
-  const rbAssessment = rb.arms['opt-in-again'].evaluation.assertions.find((a) => a.id === 'bh-help-modal');
+  const rbAssessment = rb.arms['native-again'].evaluation.assertions.find((a) => a.id === 'bh-help-modal');
   assert.match(rbAssessment.problems.join(';'), /missing domReadback/);
   assert.equal(rb.arms.native.ok, true);
 
@@ -832,7 +818,7 @@ test('M384 evaluateFormalDualGame: missing assertions sidecar / failed probe / m
 
   // bad final seed readback fails seed assertion + preflight
   const seedArms = makeArms('boxhead', {
-    'opt-in': {
+    'native-again': {
       trace: { seedReadback: clone(makeSeedReadbackForSeed(42, 3)), seedReadbackFailedSteps: ['title-again'] },
       mutateSteps: (steps) => {
         const rec = steps[steps.length - 1];
@@ -842,9 +828,9 @@ test('M384 evaluateFormalDualGame: missing assertions sidecar / failed probe / m
   });
   const seed = evaluateFormalDualGame({ gameId: 'boxhead', sidecarErrors: [], arms: seedArms });
   assert.equal(seed.ok, false);
-  assert.equal(seed.arms['opt-in'].evaluation.assertions.find((a) => a.id === 'bh-seed-readback').ok, false);
+  assert.equal(seed.arms['native-again'].evaluation.assertions.find((a) => a.id === 'bh-seed-readback').ok, false);
   assert.ok(gameFailures(seed).includes('bh-seed-readback'));
-  assert.ok(seed.arms['opt-in'].preflightErrors.some((e) => e.startsWith('seed-readback-failed:opt-in:')));
+  assert.ok(seed.arms['native-again'].preflightErrors.some((e) => e.startsWith('seed-readback-failed:native-again:')));
   assert.equal(seed.arms.native.ok, true);
 });
 
@@ -858,12 +844,12 @@ test('M384 evaluateFormalDualGame: travel assertions fail closed when unmeasured
 
   const badTable = CLASH_JS_SCROLL_PLAN.positions.map((p, i) => (i === 10 ? p + 10 : p));
   const tableArms = makeArms('clash-royale', {
-    'opt-in': { travel: { 'cr-deck-travel-js': { positions: badTable } } },
+    'native-again': { travel: { 'cr-deck-travel-js': { positions: badTable } } },
   });
   const table = evaluateFormalDualGame({ gameId: 'clash-royale', sidecarErrors: [], arms: tableArms });
   assert.equal(table.ok, false);
-  assert.equal(table.arms['opt-in'].ok, false);
-  assert.equal(table.arms['opt-in'].evaluation.assertions.find((a) => a.id === 'cr-deck-travel-js').ok, false);
+  assert.equal(table.arms['native-again'].ok, false);
+  assert.equal(table.arms['native-again'].evaluation.assertions.find((a) => a.id === 'cr-deck-travel-js').ok, false);
   assert.ok(gameFailures(table).includes('cr-deck-travel-js'));
   assert.equal(table.arms.native.ok, true);
 
@@ -884,8 +870,7 @@ test('M384 evaluateFormalDualGame: travel assertions fail closed when unmeasured
   // touch ratio outside frozen [0.9, 1.11] fails closed
   const ratioArms = makeArms('clash-royale', {
     default: { travelPx: { 'cr-deck-travel-touch': 240 } },
-    'opt-in': { travelPx: { 'cr-deck-travel-touch': 300 } },
-    'opt-in-again': { travelPx: { 'cr-deck-travel-touch': 300 } },
+    'native-again': { travelPx: { 'cr-deck-travel-touch': 300 } },
   });
   const ratio = evaluateFormalDualGame({ gameId: 'clash-royale', sidecarErrors: [], arms: ratioArms });
   assert.equal(ratio.ok, false);
@@ -901,7 +886,8 @@ test('M384 evaluateFormalDualGame: travel assertions fail closed when unmeasured
   assert.ok(below.errors.some((e) => e.startsWith('touch-travel-below-min:cr-deck-travel-touch:native:150<200')));
   assert.match(below.arms.native.evaluation.assertions.find((a) => a.id === 'cr-deck-travel-touch').problems.join(';'), /< minTravelPxPerArm=200/);
 
-  // primary pair valid but native-again arm below min => game fails closed via arm preflight
+  // native-again below min: the (native, native-again) pair itself is now
+  // invalid (below-min + out-of-ratio), so BOTH arms fail closed (M155 pair).
   const thirdArmArms = makeArms('clash-royale', {
     'native-again': { travelPx: { 'cr-deck-travel-touch': 100 } },
   });
@@ -909,31 +895,32 @@ test('M384 evaluateFormalDualGame: travel assertions fail closed when unmeasured
   assert.equal(third.ok, false);
   assert.ok(third.errors.some((e) => e.startsWith('touch-travel-below-min:cr-deck-travel-touch:native-again:100<200')));
   assert.equal(third.arms['native-again'].ok, false);
-  assert.equal(third.arms.native.ok, true);
+  assert.equal(third.arms.native.ok, false, 'pair (240,100) is out of frozen ratio, so the native arm touch assertion also fails');
+  assert.match(third.arms.native.evaluation.assertions.find((a) => a.id === 'cr-deck-travel-touch').problems.join(';'), /travelRatio=0\.4166666666666667 outside frozen \[0\.9, 1\.11\]/);
 });
 
 test('M384 evaluateFormalDualGame: pageErrors / step failures / snapshot errors / missing arm all fail closed', () => {
   // pageErrors on one arm fails page-errors-zero for that arm and the game
   const peArms = makeArms('boxhead', {
-    'opt-in': { trace: { pageErrors: [{ message: 'boom', name: 'Error' }] } },
+    'native-again': { trace: { pageErrors: [{ message: 'boom', name: 'Error' }] } },
   });
   const pe = evaluateFormalDualGame({ gameId: 'boxhead', sidecarErrors: [], arms: peArms });
   assert.equal(pe.ok, false);
-  assert.equal(pe.arms['opt-in'].ok, false);
+  assert.equal(pe.arms['native-again'].ok, false);
   assert.ok(gameFailures(pe).includes('bh-page-errors-zero'));
-  assert.ok(pe.arms['opt-in'].evaluation.assertions.find((a) => a.id === 'bh-page-errors-zero').problems.join(';').includes('pageErrors has 1 entries'));
+  assert.ok(pe.arms['native-again'].evaluation.assertions.find((a) => a.id === 'bh-page-errors-zero').problems.join(';').includes('pageErrors has 1 entries'));
 
   // missing pageErrors array on an incomplete arm is unknown, never treated as zero
-  const incomplete = makeTrace('boxhead', 'opt-in', {
+  const incomplete = makeTrace('boxhead', 'native-again', {
     trace: { completedArm: false, pageErrors: undefined },
   });
   const incArms = makeArms('boxhead');
-  incArms['opt-in'] = incomplete;
+  incArms['native-again'] = incomplete;
   const inc = evaluateFormalDualGame({ gameId: 'boxhead', sidecarErrors: [], arms: incArms });
   assert.equal(inc.ok, false);
-  assert.equal(inc.arms['opt-in'].ok, false);
-  assert.ok(inc.arms['opt-in'].preflightErrors.includes('incomplete-arm:opt-in'));
-  assert.match(inc.arms['opt-in'].evaluation.assertions.find((a) => a.id === 'bh-page-errors-zero').problems.join(';'), /missing pageErrors array/);
+  assert.equal(inc.arms['native-again'].ok, false);
+  assert.ok(inc.arms['native-again'].preflightErrors.includes('incomplete-arm:native-again'));
+  assert.match(inc.arms['native-again'].evaluation.assertions.find((a) => a.id === 'bh-page-errors-zero').problems.join(';'), /missing pageErrors array/);
 
   // step failure fails preflight and evaluateFormalAssertions step coverage
   const stepArms = makeArms('boxhead', {
@@ -953,7 +940,7 @@ test('M384 evaluateFormalDualGame: pageErrors / step failures / snapshot errors 
 
   // snapshot error fails preflight + probe checks
   const snapArms = makeArms('clash-royale', {
-    'opt-in-again': {
+    'native-again': {
       mutateSteps: (steps) => {
         const rec = steps.find((s) => s.name === 'battle-ready');
         rec.snapshot = { error: 'snapshot died' };
@@ -962,8 +949,8 @@ test('M384 evaluateFormalDualGame: pageErrors / step failures / snapshot errors 
   });
   const snapFail = evaluateFormalDualGame({ gameId: 'clash-royale', sidecarErrors: [], arms: snapArms });
   assert.equal(snapFail.ok, false);
-  assert.equal(snapFail.arms['opt-in-again'].ok, false);
-  assert.ok(snapFail.arms['opt-in-again'].preflightErrors.includes('step-failed:opt-in-again:battle-ready'));
+  assert.equal(snapFail.arms['native-again'].ok, false);
+  assert.ok(snapFail.arms['native-again'].preflightErrors.includes('step-failed:native-again:battle-ready'));
   assert.ok(gameFailures(snapFail).includes('cr-battle-screen'));
   assert.ok(gameFailures(snapFail).includes('cr-battle-hud'));
 
@@ -982,13 +969,13 @@ test('M384 evaluateFormalDualGame: pageErrors / step failures / snapshot errors 
 
   // missing trace arm (crash placeholder) fails that arm closed; others evaluate
   const missingArms = makeArms('boxhead');
-  delete missingArms['opt-in'];
+  delete missingArms['native-again'];
   const missing = evaluateFormalDualGame({ gameId: 'boxhead', sidecarErrors: [], arms: missingArms });
   assert.equal(missing.ok, false);
-  assert.equal(missing.arms['opt-in'].ok, false);
-  assert.deepEqual(missing.arms['opt-in'].preflightErrors, ['missing-trace:opt-in']);
-  assert.equal(missing.arms['opt-in'].evaluation.ok, false);
-  assert.equal(missing.arms['opt-in'].evaluation.assertions.every((a) => a.ok === false), true);
+  assert.equal(missing.arms['native-again'].ok, false);
+  assert.deepEqual(missing.arms['native-again'].preflightErrors, ['missing-trace:native-again']);
+  assert.equal(missing.arms['native-again'].evaluation.ok, false);
+  assert.equal(missing.arms['native-again'].evaluation.assertions.every((a) => a.ok === false), true);
   assert.equal(missing.arms.native.ok, true);
   assert.equal(gameFailures(missing).length, getFormalAssertions('boxhead').length);
 
@@ -1025,9 +1012,9 @@ test('M384 buildFormalEvaluationSection + renderFormalEvaluationMarkdown: aggreg
   assert.deepEqual(section.stats.passedGameIds, ['boxhead']);
   assert.deepEqual(section.stats.failedGameIds, ['clash-royale']);
   assert.equal(section.stats.games, 2);
-  assert.equal(section.stats.armsEvaluated, 8);
-  assert.equal(section.stats.passedArmAssertions, 19 * 4 + 17 * 4);
-  assert.equal(section.stats.failedArmAssertions, 4);
+  assert.equal(section.stats.armsEvaluated, 4);
+  assert.equal(section.stats.passedArmAssertions, 19 * 2 + 17 * 2);
+  assert.equal(section.stats.failedArmAssertions, 2);
   assert.equal(section.stats.allPassed, false);
   assert.equal(section.stats.sidecarErrorGames, 0);
   const md = renderFormalEvaluationMarkdown(section);
@@ -1035,10 +1022,10 @@ test('M384 buildFormalEvaluationSection + renderFormalEvaluationMarkdown: aggreg
   assert.match(md, /\*\*未通过\*\*/);
   assert.match(md, /cr-deck-travel-touch/);
   assert.match(md, /touch 行程 cr-deck-travel-touch：native=未测/);
-  assert.match(md, /JS 滚动轨迹 cr-deck-travel-js：已测臂 native, opt-in, opt-in-again, native-again/);
-  const notEvaluated = renderFormalEvaluationMarkdown({ evaluated: false, reason: 'status=pending-integration' });
+  assert.match(md, /JS 滚动轨迹 cr-deck-travel-js：已测臂 native, native-again/);
+  const notEvaluated = renderFormalEvaluationMarkdown({ evaluated: false, reason: 'status=slot-unavailable' });
   assert.match(notEvaluated, /未评估/);
-  assert.match(notEvaluated, /pending-integration/);
+  assert.match(notEvaluated, /slot-unavailable/);
   const okSection = buildFormalEvaluationSection([passBox], {});
   assert.equal(okSection.ok, true);
   assert.equal(okSection.stats.allPassed, true);
@@ -1296,11 +1283,11 @@ test('M384 e2e formal boxhead: ABBA formal driver injects seed+helper+snapshot, 
   assert.equal(formal.stats.passedGames, 1);
   assert.equal(formal.stats.failedGames, 0);
   assert.deepEqual(formal.stats.passedGameIds, ['boxhead']);
-  assert.equal(formal.stats.armsEvaluated, 4);
-  assert.equal(formal.stats.armsPassed, 4);
+  assert.equal(formal.stats.armsEvaluated, 2);
+  assert.equal(formal.stats.armsPassed, 2);
   assert.equal(formal.stats.armsFailed, 0);
-  assert.equal(formal.stats.totalArmAssertions, getFormalAssertions('boxhead').length * 4);
-  assert.equal(formal.stats.passedArmAssertions, getFormalAssertions('boxhead').length * 4);
+  assert.equal(formal.stats.totalArmAssertions, getFormalAssertions('boxhead').length * 2);
+  assert.equal(formal.stats.passedArmAssertions, getFormalAssertions('boxhead').length * 2);
   assert.equal(formal.stats.failedArmAssertions, 0);
   assert.equal(formal.stats.sidecarErrorGames, 0);
   assert.equal(formal.stats.allPassed, true);
@@ -1322,25 +1309,21 @@ test('M384 e2e formal boxhead: ABBA formal driver injects seed+helper+snapshot, 
   }
 
   // ABBA + fresh contexts closed
-  assert.equal(world.runs.length, 4);
+  assert.equal(world.runs.length, 2);
   assert.deepEqual(world.runs.map((r) => r.arm), SCHEDULE);
-  assert.equal(world.contexts.length, 4);
+  assert.equal(world.contexts.length, 2);
   assert.equal(world.contexts.every((c) => c.closeCalls === 1), true, 'every context closed exactly once');
   assert.equal(world.contexts.every((c) => c.listenerCountAtClose === 0), true, 'collector detached before context.close');
 
   // init scripts: collector init first (M371 attach before any init script),
-  // then formal seed (spec.seedInitScript verbatim) + helper, bundle only on
-  // opt-in arms before the event tap, then snapshot fn.
+  // then formal seed (spec.seedInitScript verbatim) + helper, then the event
+  // tap, then snapshot fn. M155: no bundle is ever injected on any arm.
   const expectedNative = ['installUnhandledRejectionHookInPage', 'formal-seed', 'formal-helper', 'event-tap', 'snapshot'];
-  const expectedOptIn = ['installUnhandledRejectionHookInPage', 'formal-seed', 'formal-helper', 'bundle', 'event-tap', 'snapshot'];
   assert.deepEqual(world.runs[0].page.initScripts, expectedNative);
-  assert.deepEqual(world.runs[3].page.initScripts, expectedNative);
-  assert.deepEqual(world.runs[1].page.initScripts, expectedOptIn);
-  assert.deepEqual(world.runs[2].page.initScripts, expectedOptIn);
+  assert.deepEqual(world.runs[1].page.initScripts, expectedNative);
   assert.equal(world.runs.every((r) => r.page.initScriptSources.includes(adapter.seedInitScript)), true, 'spec.seedInitScript injected verbatim on every arm');
   assert.equal(world.runs.every((r) => r.page.initScriptSources.some((s) => s.includes(FORMAL_DUAL_HELPERS_GLOBAL))), true);
-  assert.equal(world.runs.filter((r) => r.arm.startsWith('opt-in')).every((r) => r.page.initScriptSources.includes(BUNDLE)), true, 'bundle only on opt-in arms');
-  assert.equal(world.runs.filter((r) => r.arm === 'native' || r.arm === 'native-again').every((r) => r.page.initScriptSources.includes(BUNDLE)), false);
+  assert.equal(world.runs.every((r) => r.page.initScriptSources.includes(BUNDLE)), false, 'bundle option is ignored: never injected on any arm');
 
   // per-step readback collection ops on every arm (symmetric)
   for (const r of world.runs) {
@@ -1359,7 +1342,7 @@ test('M384 e2e formal boxhead: ABBA formal driver injects seed+helper+snapshot, 
   const raw = readJson(path.join(outDir, 'raw-traces.json'));
   assert.equal(raw.schemaVersion, 'm2-optin-dual-run-raw/1');
   assert.equal(raw.mission, 'M343');
-  assert.equal(raw.traces.length, 4);
+  assert.equal(raw.traces.length, 2);
   assert.deepEqual(raw.traces.map((tr) => tr.arm), SCHEDULE);
   for (const tr of raw.traces) {
     for (const key of Object.keys(tr)) {
@@ -1439,7 +1422,7 @@ test('M384 e2e clash formal: JS scroll plan runs per arm on hover-card; unmeasur
     assert.deepEqual(game.stats.failedAssertionIds, ['cr-deck-travel-touch']);
     assert.deepEqual(game.travel.jsScrollTop['cr-deck-travel-js'].measuredArms, [...OPTIN_DUAL_ARMS]);
     assert.deepEqual(game.travel.touchPairs, {});
-    assert.deepEqual(game.travel.touchArms['cr-deck-travel-touch'], { native: null, 'opt-in': null, 'opt-in-again': null, 'native-again': null });
+    assert.deepEqual(game.travel.touchArms['cr-deck-travel-touch'], { native: null, 'native-again': null });
     for (const arm of OPTIN_DUAL_ARMS) {
       assert.equal(game.arms[arm].ok, false);
       assert.equal(game.arms[arm].evaluation.total, 18);
@@ -1452,7 +1435,7 @@ test('M384 e2e clash formal: JS scroll plan runs per arm on hover-card; unmeasur
       assert.ok(game.errors.includes(`touch-travel-unmeasured:cr-deck-travel-touch:${arm}`));
     }
     // JS scroll plan executed once per arm at the hover-card anchor with the frozen 64-point plan
-    assert.equal(world.runs.length, 4);
+    assert.equal(world.runs.length, 2);
     for (const r of world.runs) {
       assert.equal(r.page.jsScrollCalls.length, 1, `${r.arm} js scroll call`);
       const arg = r.page.jsScrollCalls[0];
@@ -1478,16 +1461,16 @@ test('M384 e2e clash formal: JS scroll plan runs per arm on hover-card; unmeasur
       trajectorySource: 'formal',
       measureTouchTravel: async (info) => {
         calls.push(`${info.gameId}:${info.arm}:${info.assertionId}:${info.stepName}`);
-        return info.arm.startsWith('opt-in') ? 250 : 240;
+        return info.arm === 'native-again' ? 250 : 240;
       },
     });
     assert.equal(report.ok, true, JSON.stringify(report.formal.games[0].errors));
     assert.equal(report.formal.ok, true);
     assert.equal(report.formal.games[0].ok, true);
-    assert.equal(report.formal.stats.totalArmAssertions, 18 * 4);
-    assert.equal(report.formal.stats.passedArmAssertions, 18 * 4);
+    assert.equal(report.formal.stats.totalArmAssertions, 18 * 2);
+    assert.equal(report.formal.stats.passedArmAssertions, 18 * 2);
     assert.deepEqual(report.formal.games[0].travel.touchPairs, { 'cr-deck-travel-touch': { nativeTravelPx: 240, auditTravelPx: 250 } });
-    assert.deepEqual(report.formal.games[0].travel.touchArms['cr-deck-travel-touch'], { native: 240, 'opt-in': 250, 'opt-in-again': 250, 'native-again': 240 });
+    assert.deepEqual(report.formal.games[0].travel.touchArms['cr-deck-travel-touch'], { native: 240, 'native-again': 250 });
     assert.deepEqual(calls, OPTIN_DUAL_ARMS.map((arm) => `clash-royale:${arm}:cr-deck-travel-touch:hover-card`));
   }
 
@@ -1499,7 +1482,7 @@ test('M384 e2e clash formal: JS scroll plan runs per arm on hover-card; unmeasur
       bundleScript: BUNDLE,
       browser,
       trajectorySource: 'formal',
-      measureTouchTravel: async (info) => (info.arm.startsWith('opt-in') ? 300 : 240),
+      measureTouchTravel: async (info) => (info.arm === 'native-again' ? 300 : 240),
     });
     assert.equal(report.p0.ok, true);
     assert.equal(report.ok, false);
@@ -1518,14 +1501,14 @@ test('M384 e2e clash formal: JS scroll plan runs per arm on hover-card; unmeasur
       trajectorySource: 'formal',
       measureTouchTravel: async (info) => {
         if (info.arm === 'native-again') return 100;
-        return info.arm.startsWith('opt-in') ? 250 : 240;
+        return info.arm === 'native-again' ? 250 : 240;
       },
     });
     assert.equal(report.ok, false);
     assert.equal(report.formal.games[0].ok, false);
     assert.ok(report.formal.games[0].errors.some((e) => e.startsWith('touch-travel-below-min:cr-deck-travel-touch:native-again:100<200')));
     assert.equal(report.formal.games[0].arms['native-again'].ok, false);
-    assert.equal(report.formal.games[0].arms.native.ok, true);
+    assert.equal(report.formal.games[0].arms.native.ok, false, 'pair (240,100) out of frozen ratio fails the native touch assertion too (M155 pair)');
   }
 
   // 5. measureTravel=false disables extended travel drivers -> JS + touch both fail closed
@@ -1610,13 +1593,13 @@ test('M384 e2e injected formal spec (auto-detected, incl. JSON round-trip) + mis
   }
 });
 
-test('M384 e2e failure attribution: opt-in probe failure, seed override/missing seed, and arm crash all fail closed while other arms sweep', async (t) => {
-  // 1. opt-in probe failure (hudVisible=false at in-game-ready) fails bh-in-game-hud on opt-in only
+test('M155 e2e failure attribution: native-again probe failure, seed override/missing seed, and pass crash all fail closed while the other pass sweeps', async (t) => {
+  // 1. native-again probe failure (hudVisible=false at in-game-ready) fails bh-in-game-hud on native-again only
   {
     const { browser } = createFakeBrowser({
       snapshotFor: (runInfo, stepName) => {
         const snap = fixtureSnapshotFor(runInfo.gameId, stepName);
-        if (runInfo.arm === 'opt-in' && stepName === 'in-game-ready') snap.probes.hudState.hudVisible = false;
+        if (runInfo.arm === 'native-again' && stepName === 'in-game-ready') snap.probes.hudState.hudVisible = false;
         return snap;
       },
     });
@@ -1626,12 +1609,10 @@ test('M384 e2e failure attribution: opt-in probe failure, seed override/missing 
     assert.equal(report.formal.ok, false);
     const game = report.formal.games[0];
     assert.deepEqual(game.stats.failedAssertionIds, ['bh-in-game-hud']);
-    assert.equal(game.arms['opt-in'].ok, false);
+    assert.equal(game.arms['native-again'].ok, false);
     assert.equal(game.arms.native.ok, true);
-    assert.equal(game.arms['opt-in-again'].ok, true);
-    assert.equal(game.arms['native-again'].ok, true);
-    assert.ok(game.errors.some((e) => e.startsWith('assertion-failed:opt-in:bh-in-game-hud')));
-    assert.match(game.arms['opt-in'].evaluation.assertions.find((a) => a.id === 'bh-in-game-hud').problems.join(';'), /hudState\.hudVisible=false fails eq true/);
+    assert.ok(game.errors.some((e) => e.startsWith('assertion-failed:native-again:bh-in-game-hud')));
+    assert.match(game.arms['native-again'].evaluation.assertions.find((a) => a.id === 'bh-in-game-hud').problems.join(';'), /hudState\.hudVisible=false fails eq true/);
   }
 
   // 2. explicit seed override 42 -> injected script for 42, readback disagrees with fixed formal seed -> fail closed
@@ -1645,7 +1626,7 @@ test('M384 e2e failure attribution: opt-in probe failure, seed override/missing 
     assert.equal(report.ok, false);
     const game = report.formal.games[0];
     assert.deepEqual(game.stats.failedAssertionIds, ['bh-seed-readback']);
-    assert.ok(game.errors.some((e) => e.startsWith('seed-readback-failed:opt-in:')), 'per-step seed verification fails closed');
+    assert.ok(game.errors.some((e) => e.startsWith('seed-readback-failed:native:')), 'per-step seed verification fails closed');
     assert.match(game.arms.native.evaluation.assertions.find((a) => a.id === 'bh-seed-readback').problems.join(';'), /seed=42 != 1592594996/);
   }
 
@@ -1663,23 +1644,23 @@ test('M384 e2e failure attribution: opt-in probe failure, seed override/missing 
     assert.deepEqual(game.readback.arms.native.seedReadbackFailedSteps.length, getFormalSteps('boxhead').length);
   }
 
-  // 4. arm crash (newContext throws on opt-in): placeholder trace keeps formal fields, collector arm-crashed metadata, other arms swept
+  // 4. pass crash (newContext throws on native-again): placeholder trace keeps formal fields, collector arm-crashed metadata, other pass swept
   {
     const { world, browser } = createFakeBrowser({
       newContextThrowFor: (index) => (index === 1 ? 'context boom (formal arm crash)' : null),
     });
     const outDir = tmpDir(t, 'm384-crash-');
     const report = await runLocalDualRun({ games: ['boxhead'], bundleScript: BUNDLE, browser, trajectorySource: 'formal', outDir });
-    assert.equal(world.contexts.length, 3, 'other arms still swept');
+    assert.equal(world.contexts.length, 1, 'the other pass still swept');
     assert.equal(report.ok, false);
     assert.equal(report.formal.ok, false);
     const game = report.formal.games[0];
-    assert.equal(game.arms['opt-in'].ok, false);
-    assert.ok(game.arms['opt-in'].preflightErrors.includes('incomplete-arm:opt-in'));
-    assert.ok(game.arms['opt-in'].preflightErrors.includes('flow-error:opt-in'));
+    assert.equal(game.arms['native-again'].ok, false);
+    assert.ok(game.arms['native-again'].preflightErrors.includes('incomplete-arm:native-again'));
+    assert.ok(game.arms['native-again'].preflightErrors.includes('flow-error:native-again'));
     assert.equal(game.arms.native.ok, true);
     const raw = readJson(path.join(outDir, 'raw-traces.json'));
-    const crashed = raw.traces.find((tr) => tr.arm === 'opt-in');
+    const crashed = raw.traces.find((tr) => tr.arm === 'native-again');
     assert.ok(crashed);
     assert.match(crashed.flowError, /context boom \(formal arm crash\)/);
     assert.equal(crashed.completedArm, false);
@@ -1697,18 +1678,18 @@ test('M384 e2e failure attribution: opt-in probe failure, seed override/missing 
   // 5. goto flowError inside the formal driver: trace returned with flowError, contexts still closed, other arms green
   {
     const { world, browser } = createFakeBrowser({
-      gotoThrowsFor: (runInfo) => (runInfo.arm === 'opt-in' ? 'goto exploded (formal)' : null),
+      gotoThrowsFor: (runInfo) => (runInfo.arm === 'native-again' ? 'goto exploded (formal)' : null),
     });
     const report = await runLocalDualRun({ games: ['boxhead'], bundleScript: BUNDLE, browser, trajectorySource: 'formal' });
-    assert.equal(world.contexts.length, 4);
+    assert.equal(world.contexts.length, 2);
     assert.equal(world.contexts.every((c) => c.closeCalls === 1), true, 'contexts closed even when goto throws');
     assert.equal(report.ok, false);
     assert.equal(report.formal.ok, false);
     const game = report.formal.games[0];
-    assert.equal(game.arms['opt-in'].ok, false);
-    assert.ok(game.arms['opt-in'].preflightErrors.includes('flow-error:opt-in'));
-    assert.ok(game.arms['opt-in'].preflightErrors.includes('incomplete-arm:opt-in'));
-    assert.equal(game.arms['opt-in'].evaluation.ok, false);
+    assert.equal(game.arms['native-again'].ok, false);
+    assert.ok(game.arms['native-again'].preflightErrors.includes('flow-error:native-again'));
+    assert.ok(game.arms['native-again'].preflightErrors.includes('incomplete-arm:native-again'));
+    assert.equal(game.arms['native-again'].evaluation.ok, false);
     assert.equal(game.arms.native.ok, true);
   }
 });
@@ -1732,7 +1713,7 @@ test('M384 e2e old M310 path unchanged: tiny injected spec keeps runTrajectoryAr
   assert.equal(Object.prototype.hasOwnProperty.call(report.environment, 'formalAssertionsEvaluator'), false);
   // init scripts: legacy randomSeedInitScriptSource (Math.random=function), no formal helper/seed
   assert.deepEqual(world.runs[0].page.initScripts, ['installUnhandledRejectionHookInPage', 'seed', 'event-tap', 'snapshot']);
-  assert.deepEqual(world.runs[1].page.initScripts, ['installUnhandledRejectionHookInPage', 'seed', 'bundle', 'event-tap', 'snapshot']);
+  assert.deepEqual(world.runs[1].page.initScripts, ['installUnhandledRejectionHookInPage', 'seed', 'event-tap', 'snapshot']);
   assert.equal(world.runs.every((r) => r.page.initScripts.includes('formal-seed') || r.page.initScripts.includes('formal-helper')), false);
   assert.equal(world.runs.every((r) => r.page.initScriptSources.some((s) => s.includes('Math.random=function') && !s.includes('__auditM2SeedReadback'))), true);
   // no formal evaluate calls; 5 legacy snapshots per arm
@@ -1754,7 +1735,7 @@ test('M384 e2e old M310 path unchanged: tiny injected spec keeps runTrajectoryAr
   assert.equal(md.includes('M2 正式 P0 断言评估（M384'), false, 'legacy markdown unchanged');
 });
 
-test('M384 CLI + parseArgs: --formal / --trajectory-source / --no-travel parsed; --formal without bundle exits 2 with a fail-closed pending formal section', (t) => {
+test('M155 CLI + parseArgs: --formal parsed; --formal without bundle no longer exits 2 pending (bundle retired, run proceeds and fails at launch)', (t) => {
   const defaults = parseArgs([]);
   assert.equal(defaults.trajectorySource, 'm310');
   assert.equal(defaults.measureTravel, true);
@@ -1768,21 +1749,9 @@ test('M384 CLI + parseArgs: --formal / --trajectory-source / --no-travel parsed;
   assert.match(LOCAL_DUAL_RUN_USAGE, /--no-travel/);
 
   const outDir = tmpDir(t, 'm384-cli-');
-  const cli = spawnSync(process.execPath, [LOCAL_RUN_PATH, '--formal', '--games', 'boxhead', '--out-dir', outDir], { encoding: 'utf8', timeout: 30000 });
-  assert.equal(cli.status, 2, `pending CLI must exit 2: stderr=${cli.stderr}`);
-  const stdout = JSON.parse(cli.stdout);
-  assert.equal(stdout.status, 'pending-integration');
-  assert.equal(stdout.ok, false);
-  assert.deepEqual(stdout.formal, { evaluated: false, ok: false, stats: null });
-  assert.deepEqual(fs.readdirSync(outDir), ['optin-dual-run-results.json']);
-  const written = readJson(path.join(outDir, 'optin-dual-run-results.json'));
-  assert.equal(written.schemaVersion, LOCAL_DUAL_RUN_SCHEMA_VERSION);
-  assert.equal(written.status, 'pending-integration');
-  assert.equal(written.environment.trajectorySource, 'formal');
-  assert.equal(written.formal.evaluated, false);
-  assert.equal(written.formal.ok, false);
-  assert.match(written.formal.errors[0], /status=pending-integration/);
-  assert.equal(written.p0, null);
+  const cli = spawnSync(process.execPath, [LOCAL_RUN_PATH, '--formal', '--games', 'boxhead', '--out-dir', outDir], { encoding: 'utf8', timeout: 60000 });
+  assert.notEqual(cli.status, 2, `no pending-integration exit any more: stderr=${cli.stderr}`);
+  assert.doesNotMatch(cli.stdout + cli.stderr, /pending-integration/);
 
   const help = spawnSync(process.execPath, [LOCAL_RUN_PATH, '--help'], { encoding: 'utf8', timeout: 30000 });
   assert.equal(help.status, 0);

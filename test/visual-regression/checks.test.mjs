@@ -10,8 +10,6 @@ import {
   computeRecall,
   findFabricatedTexts,
   countTextOverlaps,
-  computeMaskedPaintDiff,
-  computeMaxBlob,
   evaluateCaseGate,
   buildGateSummary,
 } from '../../tools/visual-regression/checks.mjs';
@@ -51,7 +49,7 @@ function paintRect(image, x, y, w, h, rgb) {
   return image;
 }
 
-test('M494 C1 好样例：recall=1、无编造、无重叠、低像素差 → pass=true', () => {
+test('M155 C1 好样例：recall=1、无编造、无重叠、AIR1 全绿 → pass=true', () => {
   const recall = computeRecall(goodSourceTexts, goodRendered);
   assert.equal(recall.recall, 1);
   assert.equal(recall.missingTexts.length, 0);
@@ -64,24 +62,19 @@ test('M494 C1 好样例：recall=1、无编造、无重叠、低像素差 → pa
   const overlaps = countTextOverlaps(goodRendered);
   assert.equal(overlaps.textOverlapCount, 0);
 
-  const width = 640;
-  const height = 400;
-  const original = solidImage(width, height, [30, 32, 40]);
-  const auditImg = solidImage(width, height, [30, 32, 40]);
-  paintRect(auditImg, 20, 20, 10, 5, [90, 92, 100]); // 掩码外小差异 50px
-  const paint = computeMaskedPaintDiff(original, auditImg, []);
-  assert.equal(paint.paintDiffPixels, 50);
-  assert.equal(paint.blobMax, 50);
-  assert.ok(paint.paintRatio <= DEFAULT_GATE_THRESHOLDS.paintRatioMax);
-
   const evaluation = evaluateCaseGate({
+    adapterKind: 'air1',
+    bootPrecheckPass: true,
+    auditPageErrors: [],
     recall: recall.recall,
     fabricatedTexts: fabricated,
     textOverlapCount: overlaps.textOverlapCount,
-    paintRatio: paint.paintRatio,
-    blobMax: paint.blobMax,
-    comparableAreaRatio: paint.comparableAreaRatio,
+    duplicateRenderedCount: 0,
+    comparableRatio: 1,
     degradedSnapshot: false,
+    emptyRenderedText: false,
+    air1PixelDiff: { pass: true, reasons: [], diffRatio: 0, meanAbsDiff: 0 },
+    air1FlowPass: true,
     pageErrorsAfterClick: 0,
   });
   assert.equal(evaluation.pass, true, JSON.stringify(evaluation.reasons));
@@ -98,11 +91,13 @@ test('M494 C2 重叠负例：两不同文本框交叠 60% → textOverlapCount>0
   assert.ok(overlaps.textOverlapCount > 0, '必须抓出重叠对');
   assert.ok(overlaps.textOverlaps[0].ratio > 0.25);
   const evaluation = evaluateCaseGate({
+    adapterKind: 'air1', bootPrecheckPass: true, auditPageErrors: [],
     recall: 1,
     fabricatedTexts: [],
     textOverlapCount: overlaps.textOverlapCount,
-    paintRatio: 0.01,
-    blobMax: 10,
+    duplicateRenderedCount: 0, comparableRatio: 1, emptyRenderedText: false,
+    air1PixelDiff: { pass: true, reasons: [], diffRatio: 0, meanAbsDiff: 0 },
+    air1FlowPass: true,
     pageErrorsAfterClick: 0,
   });
   assert.equal(evaluation.pass, false);
@@ -137,11 +132,13 @@ test('M494 C3 编造占位负例：WebGL 画 label/value/cost/name → fabricate
   assert.ok(!texts.includes('开始游戏'), '源文本出现过的 WebGL 文本不算编造');
 
   const evaluation = evaluateCaseGate({
+    adapterKind: 'air1', bootPrecheckPass: true, auditPageErrors: [],
     recall: 1,
     fabricatedTexts: fabricated,
     textOverlapCount: 0,
-    paintRatio: 0.01,
-    blobMax: 10,
+    duplicateRenderedCount: 0, comparableRatio: 1, emptyRenderedText: false,
+    air1PixelDiff: { pass: true, reasons: [], diffRatio: 0, meanAbsDiff: 0 },
+    air1FlowPass: true,
     pageErrorsAfterClick: 0,
   });
   assert.equal(evaluation.pass, false);
@@ -167,11 +164,13 @@ test('M494 C4 缺字负例：源有「开始对战」而 Audit 缺失 → recall
   assert.equal(recall.recall, 0.5);
   assert.deepEqual(recall.missingTexts.map((m) => m.text), ['开始对战']);
   const evaluation = evaluateCaseGate({
+    adapterKind: 'air1', bootPrecheckPass: true, auditPageErrors: [],
     recall: recall.recall,
     fabricatedTexts: [],
     textOverlapCount: 0,
-    paintRatio: 0.01,
-    blobMax: 10,
+    duplicateRenderedCount: 0, comparableRatio: 1, emptyRenderedText: false,
+    air1PixelDiff: { pass: true, reasons: [], diffRatio: 0, meanAbsDiff: 0 },
+    air1FlowPass: true,
     pageErrorsAfterClick: 0,
   });
   assert.equal(evaluation.pass, false);
@@ -191,84 +190,53 @@ test('M494 C4b 单字符装饰符号不强求 recall（长度<2 且非中文）'
   assert.equal(isRequiredSourceText({ text: '战' }), true, '单中文字符含中文 → 计入应覆盖');
 });
 
-test('M494 C5 掩码：canvas 区大面积不同不计入，掩码外差异正常计入；blobMax 连通块正确', () => {
-  const width = 200;
-  const height = 120;
-  const canvasMask = [{ x: 0, y: 0, w: 120, h: 120 }];
-  const original = solidImage(width, height, [10, 10, 10]);
-  const auditImg = solidImage(width, height, [10, 10, 10]);
-  // canvas 区整体变色（3D 背景动画）——应被掩码跳过
-  paintRect(auditImg, 0, 0, 120, 120, [220, 220, 220]);
-  // 掩码外两块：12x10=120 连通块 + 5x5=25 连通块
-  paintRect(auditImg, 150, 10, 12, 10, [200, 0, 0]);
-  paintRect(auditImg, 150, 60, 5, 5, [0, 200, 0]);
-  const paint = computeMaskedPaintDiff(original, auditImg, canvasMask);
-  assert.equal(paint.paintDiffPixels, 120 + 25);
-  assert.equal(paint.blobMax, 120);
-  assert.equal(paint.maskedPixels, 120 * 120);
-  assert.equal(paint.comparedPixels, width * height - 120 * 120);
-
-  // 无掩码时 canvas 差异全计入（对照证明掩码在生效）
-  const unmasked = computeMaskedPaintDiff(original, auditImg, []);
-  assert.ok(unmasked.paintDiffPixels > paint.paintDiffPixels);
-  assert.equal(unmasked.blobMax, 120 * 120);
-});
-
-test('M494 C5b computeMaxBlob 4 邻域连通：对角不连通、L 形连通计全块', () => {
-  const grid = new Uint8Array(4 * 3);
-  // (0,0) 与 (1,1) 对角相邻但不连通（各自孤立）；右下 L 形 (2,2)(3,2)(3,1) 三连通
-  grid[0] = 1;
-  grid[1 * 4 + 1] = 1;
-  grid[2 * 4 + 2] = 1;
-  grid[2 * 4 + 3] = 1;
-  grid[1 * 4 + 3] = 1;
-  assert.equal(computeMaxBlob(grid, 4, 3), 3);
-  assert.equal(computeMaxBlob(new Uint8Array(12), 4, 3), 0);
-});
-
-test('M494 C5c 尺寸不一致 fail-closed 抛错（CLI 判该 case 失败，不伪造比对结果）', () => {
-  assert.throws(
-    () => computeMaskedPaintDiff(solidImage(10, 10, [0, 0, 0]), solidImage(12, 10, [0, 0, 0]), []),
-    /尺寸不一致/,
-  );
-});
-
-test('M494 C6 阈值只准收紧：放宽请求被夹回默认并记 notes；收紧生效', () => {
-  const relaxed = resolveGateThresholds({ paintRatioMax: 0.5, blobMaxPixels: 99999, recallMin: 0.1 });
-  assert.equal(relaxed.thresholds.paintRatioMax, DEFAULT_GATE_THRESHOLDS.paintRatioMax);
-  assert.equal(relaxed.thresholds.blobMaxPixels, DEFAULT_GATE_THRESHOLDS.blobMaxPixels);
+test('M155 C6 阈值只准收紧：air1 上限放宽被夹回、收紧生效；严阈值真判红', () => {
+  const relaxed = resolveGateThresholds({ air1DiffRatioMax: 0.5, air1MeanAbsMax: 99, recallMin: 0.1 });
+  assert.equal(relaxed.thresholds.air1DiffRatioMax, DEFAULT_GATE_THRESHOLDS.air1DiffRatioMax);
+  assert.equal(relaxed.thresholds.air1MeanAbsMax, DEFAULT_GATE_THRESHOLDS.air1MeanAbsMax);
   assert.equal(relaxed.thresholds.recallMin, DEFAULT_GATE_THRESHOLDS.recallMin);
   assert.ok(relaxed.notes.length >= 3);
 
-  const tightened = resolveGateThresholds({ paintRatioMax: 0.02, blobMaxPixels: 500, recallMin: 1 });
-  assert.equal(tightened.thresholds.paintRatioMax, 0.02);
-  assert.equal(tightened.thresholds.blobMaxPixels, 500);
+  const tightened = resolveGateThresholds({ air1DiffRatioMax: 0.005, recallMin: 1 });
+  assert.equal(tightened.thresholds.air1DiffRatioMax, 0.005);
   assert.equal(tightened.thresholds.recallMin, 1);
   assert.equal(tightened.notes.length, 0);
 
-  // 收紧后的阈值真的让中段指标判 fail（方向正确：更严）
-  const mid = { recall: 0.99, fabricatedTexts: [], textOverlapCount: 0, paintRatio: 0.05, blobMax: 1000, comparableAreaRatio: 1 };
+  const relaxedCap = resolveGateThresholds({ comparableAreaMinRatio: 0.15 });
+  assert.equal(relaxedCap.thresholds.comparableAreaMinRatio, 1, '整帧对拍下限恒 1，放宽被夹回');
+
+  const mid = {
+    adapterKind: 'air1', bootPrecheckPass: true, auditPageErrors: [],
+    recall: 0.99, fabricatedTexts: [], textOverlapCount: 0, duplicateRenderedCount: 0,
+    comparableRatio: 1, degradedSnapshot: false, emptyRenderedText: false,
+    air1PixelDiff: { pass: true, reasons: [], diffRatio: 0.01, meanAbsDiff: 1 },
+    air1FlowPass: true, pageErrorsAfterClick: 0,
+  };
   assert.equal(evaluateCaseGate(mid).pass, true);
   assert.equal(evaluateCaseGate(mid, { thresholds: tightened.thresholds }).pass, false);
 });
 
-test('M494 C6b 非法阈值覆盖 fail-closed 回退默认（不静默放宽）', () => {
-  const r = resolveGateThresholds({ paintRatioMax: '松', blobMaxPixels: -1, recallMin: NaN });
-  assert.equal(r.thresholds.paintRatioMax, DEFAULT_GATE_THRESHOLDS.paintRatioMax);
-  assert.equal(r.thresholds.blobMaxPixels, DEFAULT_GATE_THRESHOLDS.blobMaxPixels);
+test('M155 C6b 非法阈值覆盖 fail-closed 回退默认（不静默放宽）', () => {
+  const r = resolveGateThresholds({ air1DiffRatioMax: '松', air1MeanAbsMax: -1, recallMin: NaN });
+  assert.equal(r.thresholds.air1DiffRatioMax, DEFAULT_GATE_THRESHOLDS.air1DiffRatioMax);
+  assert.equal(r.thresholds.air1MeanAbsMax, DEFAULT_GATE_THRESHOLDS.air1MeanAbsMax);
   assert.equal(r.thresholds.recallMin, DEFAULT_GATE_THRESHOLDS.recallMin);
   assert.ok(r.notes.length >= 3);
 });
 
-test('M494 C7 degradedSnapshot 默认判 fail 并标 unverified；显式允许时文本检查放行但像素仍严', () => {
+test('M155 C7 degradedSnapshot 默认判 fail 并标 unverified；显式允许时文本放行但 AIR1 空文本仍恒 fail', () => {
   const metrics = {
+    adapterKind: 'air1', bootPrecheckPass: true, auditPageErrors: [],
     recall: 1,
     fabricatedTexts: [],
     textOverlapCount: 0,
-    paintRatio: 0.01,
-    blobMax: 10,
-    comparableAreaRatio: 1,
+    duplicateRenderedCount: 0,
+    comparableRatio: 1,
     degradedSnapshot: true,
+    emptyRenderedText: false,
+    air1PixelDiff: { pass: true, reasons: [], diffRatio: 0, meanAbsDiff: 0 },
+    air1FlowPass: true,
+    pageErrorsAfterClick: 0,
   };
   const strict = evaluateCaseGate(metrics);
   assert.equal(strict.pass, false);
@@ -279,22 +247,25 @@ test('M494 C7 degradedSnapshot 默认判 fail 并标 unverified；显式允许�
   assert.equal(allowed.pass, true);
   assert.equal(allowed.unverified.length, 0);
 
-  const allowedBadPaint = evaluateCaseGate({ ...metrics, paintRatio: 0.5 }, { allowDegradedSnapshot: true });
-  assert.equal(allowedBadPaint.pass, false, '降级放行不放宽像素硬门');
+  const emptyAllowed = evaluateCaseGate({ ...metrics, emptyRenderedText: true, recall: 0 }, { allowDegradedSnapshot: true });
+  assert.equal(emptyAllowed.pass, false, 'AIR1 空 renderedText 不经 allowDegraded 放行');
 });
 
-test('M494 C7b bootError 直接判 fail；指标缺失 fail-closed 不抛错', () => {
+test('M155 C7b bootError 直接判 fail；metrics 缺失/无 adapterKind fail-closed 不抛错', () => {
   const boot = evaluateCaseGate({
-    recall: 1, fabricatedTexts: [], textOverlapCount: 0, paintRatio: 0, blobMax: 0,
+    adapterKind: 'air1', bootPrecheckPass: false,
+    recall: 1, fabricatedTexts: [], textOverlapCount: 0,
     bootError: '__auditAdapter.ready 超时',
   });
   assert.equal(boot.pass, false);
   assert.ok(boot.reasons.some((r) => r.includes('boot')));
 
-  for (const bad of [null, {}, { recall: NaN }, { recall: 1 }]) {
+  for (const bad of [null, {}, { recall: NaN }, { recall: 1 }, { adapterKind: 'overlay', recall: 1 }]) {
     const r = evaluateCaseGate(bad);
     assert.equal(r.pass, false, `metrics=${JSON.stringify(bad)} 须 fail-closed`);
   }
+  const missingAdapter = evaluateCaseGate({ recall: 1, fabricatedTexts: [], textOverlapCount: 0 });
+  assert.ok(missingAdapter.reasons.some((r) => r.includes('missing-adapter')), '缺失 adapterKind 必须 missing-adapter fail-closed');
 });
 
 test('M494 C8 buildGateSummary：全过 pass=true；含降级默认不 pass；显式允许降级可 pass', () => {

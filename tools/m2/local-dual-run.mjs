@@ -1,15 +1,19 @@
 #!/usr/bin/env node
-// M343: M2 formal opt-in dual-run local Chrome runner (Playwright-shaped,
+// M155 (ex-M343): M2 native-determinism dual-run local Chrome runner (Playwright-shaped,
 // injectable driver; pure-Node tests never launch Chrome).
 //
 // What this runner does
 // ---------------------
 // For each requested game (default M2 preferred: clash-royale + boxhead) it
-// runs the SAME declared trajectory on TWO arms in STRICT ABBA order:
-//     native -> opt-in -> opt-in-again -> native-again
-//   - native / native-again : plain Chromium DOM (Oracle; determinism pass)
-//   - opt-in / opt-in-again : original page + audit bundle injected with
-//     page.addInitScript BEFORE game scripts (never edits game source)
+// runs the SAME declared trajectory on TWO plain-native arms in ABBA
+// order:
+//     native -> native-again
+//   - both arms: plain Chromium DOM (Oracle; determinism pass)
+// The audit opt-in arms (native -> opt-in -> opt-in-again -> native-again
+// with an injected bundle) were retired in M155: src/opt-in was deleted
+// and no browser-usable bundle exists in-tree. Any caller-supplied
+// bundleScript/buildBundle is IGNORED (never evaluated); passing one no
+// longer blocks the run behind 'pending-integration'.
 // M392: default specs use the M372 sweep-safe trajectories (getSweepSteps via
 // buildSweepGameSpec): boxhead waits for any declared adaptive-quality tier
 // width, crossy-road ends on the paused #pause overlay without clicking
@@ -17,28 +21,20 @@
 // for M310 callers; injected gameSpecs and the formal path are untouched.
 // Every arm gets a FRESH browser context (browser.newContext -> newPage ->
 // close), the symmetric event tap + snapshot init scripts and the M301/M310
-// settle-wait / seek-infinite waits from tools/m2/settle-wait.mjs. The only
-// per-arm difference is the bundle injection on the opt-in passes.
+// settle-wait / seek-infinite waits from tools/m2/settle-wait.mjs. There is
+// no per-arm difference any more: both passes are plain native.
 //
-// Audit bundle injection contract
-// -------------------------------
-// There is no browser-usable audit opt-in bundle in-tree yet (M338 D15), so
-// this runner defines the interface and fails closed:
-//   - pass `options.bundleScript` (string) or `options.buildBundle({games})`
-//     returning the self-contained init script;
-//   - contract: install the audit opt-in experiment arm on the unmodified
-//     original page and expose
-//       globalThis.__auditOptinReadback() -> {
-//         installed: true, tierCounts: {...}, fallbackEventsByReason: {...}, stats?: {...}
-//       }
-//     (or globalThis.__auditOptInManager.getStats() +
-//      globalThis.__auditCircuitCoordinator.snapshot()/getStats() /
-//      fallbackEventsByReason); failures must set
-//      globalThis.__auditOptinInstallError;
-//   - without a bundle the run returns status 'pending-integration', ok=false,
-//     records the injection point, writes the out/ report and NEVER launches
-//     a browser (CLI exit code 2).
-//
+// Audit bundle injection contract (retired in M155)
+//   - There is NO audit opt-in bundle and NO opt-in arm any more. The
+//     former bundle contract (globalThis.__auditOptinReadback /
+//     __auditOptInManager / __auditCircuitCoordinator, installed via
+//     page.addInitScript) is now only a STALE-BUNDLE DETECTOR: if such a
+//     bundle is detected in either pass, optinArmVerdict fails closed.
+//   - `options.bundleScript` / `options.buildBundle` are accepted for
+//     backward compatibility but IGNORED (never evaluated, never
+//     injected). Without a bundle the run proceeds natively (it no
+//     longer has a pending-integration state).
+
 // Determinism: Math.random is seeded in BOTH arms with the M2 formal seed
 // 1592594996 (tools/bench-baseline/page-hooks.mjs:19) unless `--seed <n>`
 // overrides it; `seed: null` explicitly disables seeding (both arms alike).
@@ -54,7 +50,7 @@
 // the slot lease (slot.status='skipped-injected-driver') unless `slot` is
 // explicitly configured.
 //
-// M384: opt-in M2 formal P0 trajectory source (`trajectorySource:'formal'`,
+// M384: native M2 formal P0 trajectory source (`trajectorySource:'formal'`,
 // or auto-detected from injected specs carrying the M350 formal sidecars:
 // seedInitScript / domReadbackSpec / assertions / travelAssertions /
 // scrollPlans). The default M310 path (tools/m2/trajectories.mjs +
@@ -178,18 +174,19 @@ export const SCREEN_SELECTORS = Object.freeze({
   'random-dice': Object.freeze(['#ui', '#stage']),
 });
 
-// Recorded honestly in every report when no browser bundle exists yet.
-export const PENDING_BUNDLE_INJECTION = Object.freeze({
-  status: 'pending-integration',
-  ok: false,
-  injectionPoint: 'page.addInitScript(bundleScript) at document-start, registered before the event tap and BEFORE any game script — opt-in passes only; native passes never receive the bundle',
-  contract: 'bundleScript must be a self-contained JS string that installs the audit opt-in experiment arm on the unmodified original game page (no game source edits) and exposes globalThis.__auditOptinReadback() -> { installed: true, tierCounts: {...}, fallbackEventsByReason: {...}, stats?: {...} } (fallback: globalThis.__auditOptInManager.getStats() + globalThis.__auditCircuitCoordinator.snapshot()/getStats() or its fallbackEventsByReason map); install failures must set globalThis.__auditOptinInstallError',
-  requiredReadback: Object.freeze(['installed', 'tierCounts', 'fallbackEventsByReason']),
+// Recorded honestly in every report: no audit bundle is injected on any
+// arm (opt-in arms retired in M155; src/opt-in deleted, no bundle in-tree).
+export const ABSENT_BUNDLE_INJECTION = Object.freeze({
+  status: 'absent',
+  ok: true,
+  injectionPoint: 'none (no bundle is injected on either native pass; caller-supplied bundleScript/buildBundle options are ignored and never evaluated)',
+  contract: 'no audit opt-in arm exists (retired in M155). The former globals (__auditOptinReadback/__auditOptInManager/__auditCircuitCoordinator) are now only a stale-bundle detector: if detected in either pass the arm verdict fails closed.',
+  requiredReadback: Object.freeze([]),
   expectedGlobals: Object.freeze(['__auditOptinReadback', '__auditOptInManager', '__auditCircuitCoordinator', '__auditUnifiedCircuitCoordinator', '__auditOptinInstallError']),
   sourceModules: Object.freeze([]),
-  bundleBuilderHint: 'tools/m2/bundle-modules.mjs bundleModules(auditRoot, entries, globalName) + a tail that installs the opt-in manager and exposes __auditOptinReadback; game-side adapter wiring does not exist in-tree yet (M338 D15)',
+  bundleBuilderHint: 'none (retired; do not build an opt-in bundle)',
   gameSourceModified: false,
-  note: 'No browser-usable audit opt-in bundle exists in-tree yet; until it does this runner records the injection point and fails closed (no opt-in arm is run or claimed).',
+  note: 'No audit opt-in bundle exists in-tree (src/opt-in deleted); both ABBA passes are plain native and this runner never injects a bundle.',
 });
 
 const MIME = Object.freeze({
@@ -917,26 +914,12 @@ export function validateOptInBundleScript(script) {
   };
 }
 
-async function resolveBundleSpec(opts, games) {
-  let script = ownProp(opts, 'bundleScript');
-  let source = 'options.bundleScript';
-  const buildBundle = ownProp(opts, 'buildBundle');
-  if ((script === undefined || script === null) && typeof buildBundle === 'function') {
-    source = 'options.buildBundle()';
-    try {
-      script = await buildBundle({ games: games.slice(), auditRoot: AUDIT_ROOT });
-    } catch (err) {
-      return { ok: false, reason: `buildBundle threw: ${clipText(err, 300)}`, source };
-    }
-  }
-  if (script === undefined || script === null || script === '') {
-    return { ok: false, reason: 'no audit bundle supplied', source: null };
-  }
-  const validation = validateOptInBundleScript(script);
-  if (!validation.ok) {
-    return { ok: false, reason: `invalid bundle script: ${validation.reason}`, source };
-  }
-  return { ok: true, script, source, sha256: validation.sha256, bytes: validation.bytes };
+// M155: bundle resolution is vacuous — no bundle is ever resolved or
+// injected. Caller-supplied bundleScript/buildBundle options are ignored
+// (buildBundle is never invoked). validateOptInBundleScript is retained
+// above only as a pure helper for legacy callers/tests.
+async function resolveBundleSpec() {
+  return { ok: true, script: null, source: 'absent (opt-in bundle retired in M155)', sha256: null, bytes: null };
 }
 
 // ---------------------------------------------------------------------------
@@ -1344,20 +1327,13 @@ export async function runFormalTrajectoryArm(options = {}) {
       log(`collector attach FAIL game=${game.id} arm=${arm} stage=${attachedCollector.error.stage} code=${attachedCollector.error.code} msg=${clipText(attachedCollector.error.message, 160)}`);
     }
     // Formal seed init script (M350 seedInitScriptSource readback global),
-    // then the readback helper registration, then opt-in bundle (opt-in arms
-    // only) BEFORE the event tap, then snapshot fn (same relative order as
-    // runTrajectoryArm: seed -> [bundle] -> event-tap -> snapshot).
+    // then the readback helper registration, then the event tap, then
+    // snapshot fn (same relative order as runTrajectoryArm). M155: no
+    // bundle is ever injected on any arm.
     const seedScript = ownProp(payload, 'formalSeedScript');
     if (typeof seedScript === 'string' && seedScript) await page.addInitScript(seedScript);
     const helperScript = ownProp(payload, 'formalHelperScript');
     if (typeof helperScript === 'string' && helperScript) await page.addInitScript(helperScript);
-    if (profile.injectOptInBundle) {
-      const bundleScript = ownProp(payload, 'bundleScript');
-      if (typeof bundleScript !== 'string' || bundleScript.trim() === '') {
-        throw new Error('opt-in arm requires payload.bundleScript (audit bundle injection point)');
-      }
-      await page.addInitScript(bundleScript);
-    }
     const eventTapOpt = ownProp(payload, 'eventTapScript');
     const eventTapScript = typeof eventTapOpt === 'string' && eventTapOpt
       ? eventTapOpt
@@ -1601,7 +1577,7 @@ export async function runFormalTrajectoryArm(options = {}) {
       try {
         optInRaw = await withStepTimeout(page.evaluate(readOptinReadbackInPage), 15000, `readOptIn(${game.id}/${arm})`);
       } catch (err) {
-        optInRaw = { installed: false, installError: clipText(err, 400), tierCounts: null, fallbackEventsByReason: null, stats: null };
+        optInRaw = { installed: false, present: false, installError: clipText(err, 400), tierCounts: null, fallbackEventsByReason: null, stats: null };
       }
       if (collector) {
         try {
@@ -1624,7 +1600,7 @@ export async function runFormalTrajectoryArm(options = {}) {
       }
     } else {
       eventTapRaw = { installed: false, version: null, order: 0, dropped: 0, events: [], error: 'no page created' };
-      optInRaw = { installed: false, installError: 'no page created', tierCounts: null, fallbackEventsByReason: null, stats: null };
+      optInRaw = { installed: false, present: false, installError: 'no page created', tierCounts: null, fallbackEventsByReason: null, stats: null };
     }
     if (!collectorOutcome) collectorOutcome = buildOptinUnavailableCollectorOutcome('not-attached', null, 'legacy');
     try { await context.close(); } catch { /* ignore */ }
@@ -1645,7 +1621,7 @@ export async function runFormalTrajectoryArm(options = {}) {
     }
   }
   const eventTap = snapshotData(eventTapRaw) || { installed: false, version: null, order: 0, dropped: 0, events: [], error: 'event tap readback missing' };
-  const optInReadback = snapshotData(optInRaw) || { installed: false, installError: 'opt-in readback missing', tierCounts: null, fallbackEventsByReason: null, stats: null };
+  const optInReadback = snapshotData(optInRaw) || { installed: false, present: false, installError: 'stale-bundle detector readback missing', tierCounts: null, fallbackEventsByReason: null, stats: null };
   const verdict = optinArmVerdict(arm, optInReadback);
   const completedArm = flowError == null && steps.length === game.steps.length;
   const collectorResult = collectorOutcome || buildOptinUnavailableCollectorOutcome('not-attached', null, 'legacy');
@@ -1662,7 +1638,7 @@ export async function runFormalTrajectoryArm(options = {}) {
     eventTap,
     optInReadback,
     optInInstall: verdict,
-    optInStats: verdict.ok && verdict.installStatus === 'installed'
+    optInStats: verdict.present === true
       ? { tierCounts: verdict.tierCounts, fallbackEventsByReason: verdict.fallbackEventsByReason, stats: verdict.stats }
       : null,
     optInArmOk: verdict.ok,
@@ -1844,6 +1820,9 @@ export function evaluateFormalDualGame(input = {}) {
     touchArmValues[taId] = perArm;
     const nativePx = perArm[OPTIN_DUAL_ARMS[0]];
     const auditPx = perArm[OPTIN_DUAL_ARMS[1]];
+    // Field names nativeTravelPx/auditTravelPx are the M350 travel-assertion
+    // contract (formal-trajectories.mjs); auditTravelPx now carries the
+    // native-again determinism pass value (no audit arm exists any more).
     if (nativePx !== null && auditPx !== null) {
       touchPairs[taId] = { nativeTravelPx: nativePx, auditTravelPx: auditPx };
     }
@@ -2086,16 +2065,16 @@ export function renderFormalEvaluationMarkdown(formal) {
 // Report builders for fail-closed non-run states
 // ---------------------------------------------------------------------------
 
-function bundleInjectionFor(bundle, status) {
+function bundleInjectionFor() {
   return {
-    status,
-    ok: status === 'injected',
-    source: bundle && bundle.source ? bundle.source : null,
-    sha256: bundle && bundle.sha256 ? bundle.sha256 : null,
-    bytes: bundle && bundle.bytes ? bundle.bytes : null,
-    injectionPoint: PENDING_BUNDLE_INJECTION.injectionPoint,
-    contract: PENDING_BUNDLE_INJECTION.contract,
-    requiredReadback: PENDING_BUNDLE_INJECTION.requiredReadback.slice(),
+    status: 'absent',
+    ok: true,
+    source: null,
+    sha256: null,
+    bytes: null,
+    injectionPoint: ABSENT_BUNDLE_INJECTION.injectionPoint,
+    contract: ABSENT_BUNDLE_INJECTION.contract,
+    requiredReadback: [],
     gameSourceModified: false,
   };
 }
@@ -2116,30 +2095,6 @@ function formalNotEvaluatedSection(reason) {
   };
 }
 
-function buildPendingReport({ games, generatedAt, environment, bundle, formalRequested = false }) {
-  const reason = bundle && bundle.reason ? bundle.reason : 'no audit bundle supplied';
-  return deepFreeze({
-    schemaVersion: LOCAL_DUAL_RUN_SCHEMA_VERSION,
-    mission: 'M343',
-    generatedAt,
-    status: 'pending-integration',
-    ok: false,
-    reason,
-    games: games.slice(),
-    bundleInjection: {
-      ...bundleInjectionFor(null, 'pending-integration'),
-      reason,
-      pendingIntegrationPoint: snapshotData(PENDING_BUNDLE_INJECTION),
-    },
-    slot: { status: 'not-acquired', chromeLockHeld: false, reason: 'browser not launched (audit bundle injection pending)' },
-    abbaOrder: OPTIN_DUAL_ARMS.slice(),
-    freshContextPerArm: true,
-    p0: null,
-    ...(formalRequested ? { formal: formalNotEvaluatedSection(`not evaluated: status=pending-integration (${reason})`) } : {}),
-    environment: snapshotData(environment),
-  });
-}
-
 function buildSlotUnavailableReport({ games, generatedAt, environment, bundle, slotHandle, formalRequested = false }) {
   const reason = slotHandle && slotHandle.reason ? slotHandle.reason : 'browser slot unavailable';
   return deepFreeze({
@@ -2150,7 +2105,7 @@ function buildSlotUnavailableReport({ games, generatedAt, environment, bundle, s
     ok: false,
     reason,
     games: games.slice(),
-    bundleInjection: bundleInjectionFor(bundle, 'injected'),
+    bundleInjection: bundleInjectionFor(),
     slot: summarizeSlotHandle(slotHandle),
     abbaOrder: OPTIN_DUAL_ARMS.slice(),
     freshContextPerArm: true,
@@ -2194,11 +2149,6 @@ export async function runLocalDualRun(options = {}) {
     baseEnv.measureTravel = ownProp(opts, 'measureTravel') !== false;
   }
   const bundle = await resolveBundleSpec(opts, games);
-  if (!bundle.ok) {
-    const report = buildPendingReport({ games, generatedAt, environment: baseEnv, bundle, formalRequested: requestedFormal });
-    if (outDir) writeLocalDualOutputs(outDir, report, null);
-    return report;
-  }
   const specs = resolveGameSpecs(opts, games);
   const seedOptionRaw = ownProp(opts, 'seed');
   const measureTravelOpt = ownProp(opts, 'measureTravel') !== false;
@@ -2238,7 +2188,7 @@ export async function runLocalDualRun(options = {}) {
   let runtimeEnv = { ...baseEnv };
   const rawTraces = [];
   const formalGameResults = [];
-  const bundleInjection = bundleInjectionFor(bundle, 'injected');
+  const bundleInjection = bundleInjectionFor();
   try {
     if (!hasInjectedBrowser) {
       const teamDir = ownProp(opts, 'teamDir') || resolveMainCheckoutRoot(ownProp(opts, 'cwd') || process.cwd());
@@ -2346,7 +2296,7 @@ export async function runLocalDualRun(options = {}) {
       const gameTraces = [];
       for (const arm of OPTIN_DUAL_ARMS) {
         const profile = armProfile(arm);
-        const payload = { ...payloadBase, bundleScript: profile.injectOptInBundle ? bundle.script : null };
+        const payload = { ...payloadBase, bundleScript: null };
         if (formalInfo) {
           payload.formalSeedScript = formalInfo.seedInfo.script;
           payload.formalSeedScriptSource = formalInfo.seedInfo.source;
@@ -2391,7 +2341,7 @@ export async function runLocalDualRun(options = {}) {
             completedArm: false,
             expectedSteps: spec.steps.length,
             eventTap: { installed: false, version: null, order: 0, dropped: 0, events: [], error: 'arm crashed before event tap readback' },
-            optInReadback: { installed: false, installError: message, tierCounts: null, fallbackEventsByReason: null, stats: null },
+            optInReadback: { installed: false, present: false, installError: message, tierCounts: null, fallbackEventsByReason: null, stats: null },
             optInInstall: verdict,
             optInStats: null,
             optInArmOk: verdict.ok,
@@ -2571,18 +2521,12 @@ if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToP
     console.log(LOCAL_DUAL_RUN_USAGE);
     process.exit(0);
   }
-  let bundleScript;
-  if (opts.bundleScriptPath) {
-    try {
-      bundleScript = fs.readFileSync(path.resolve(opts.bundleScriptPath), 'utf8');
-    } catch (err) {
-      console.error(`failed to read --bundle-script: ${clipText(err, 300)}`);
-      process.exit(2);
-    }
-  }
+  // --bundle-script retained for CLI compatibility but IGNORED in M155
+  // (opt-in bundle retired; the file is never read or evaluated).
+  const bundleScript = undefined;
   (async () => {
     try {
-      const gamesRoot = bundleScript ? resolveGamesRoot(opts.gamesRoot) : undefined;
+      const gamesRoot = resolveGamesRoot(opts.gamesRoot);
       const report = await runLocalDualRun({
         games: opts.games,
         gamesRoot,
@@ -2613,7 +2557,6 @@ if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToP
         ...(formalSummary ? { formal: formalSummary } : {}),
         reason: report.reason || null,
       }, null, 2));
-      if (report.status === 'pending-integration') process.exit(2);
       process.exit(report.ok ? 0 : 1);
     } catch (err) {
       console.error(err && err.stack ? err.stack : String(err));
