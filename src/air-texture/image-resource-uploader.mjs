@@ -280,6 +280,9 @@ function resolveEntrySampling(decoded) {
   };
 }
 
+const PREMULTIPLY_HINT_NAMES = Object.freeze(['premultiply', 'premultiplyAlpha', 'premultipliedAlpha']);
+const FLIP_Y_HINT_NAMES = Object.freeze(['flipY', 'flipYWebGL']);
+
 // M1054: read a boolean transform hint (`premultiply`/`premultiplyAlpha`/
 // `premultipliedAlpha` or `flipY`/`flipYWebGL`, the air-assembly
 // texture-pipeline vocabulary) off a decoded entry. Guarded like the
@@ -681,8 +684,8 @@ function normalizeDecoded(src, decoded) {
   // none (the uploader default applies). Applied state is resolved in
   // uploadEntry: pixel-data entries transform in-process; native sources
   // never transform (the manager pins the GL unpack flags off).
-  const premultiplyHint = resolveBoolHint(decoded, ['premultiply', 'premultiplyAlpha', 'premultipliedAlpha']);
-  const flipYHint = resolveBoolHint(decoded, ['flipY', 'flipYWebGL']);
+  const premultiplyHint = resolveBoolHint(decoded, PREMULTIPLY_HINT_NAMES);
+  const flipYHint = resolveBoolHint(decoded, FLIP_Y_HINT_NAMES);
   return {
     image,
     data,
@@ -798,7 +801,7 @@ export function createImageResourceUploader(options = {}) {
   const flipYOption = readOption(options, 'flipY');
   const flipYDefault = flipYOption === UNREADABLE_OPTION || flipYOption === undefined || flipYOption === null
     ? false
-    : (resolveBoolHint({ flipY: flipYOption }, ['flipY']) === true);
+    : (resolveBoolHint({ flipY: flipYOption }, FLIP_Y_HINT_NAMES) === true);
 
   const textureManagerOption = readOption(options, 'textureManager');
   let textureManager = textureManagerOption !== undefined && textureManagerOption !== null && textureManagerOption !== UNREADABLE_OPTION

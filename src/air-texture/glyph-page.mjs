@@ -301,6 +301,7 @@ export function createGlyphPageAllocator(options = {}) {
 
   function getDirtyRects() {
     if (dirtyFull) return [{ x: 0, y: 0, w: width, h: height, width, height }];
+    if (dirtyRects.length === 0) return [];
     return coalesceDirtyRects(dirtyRects, { width, height });
   }
 
