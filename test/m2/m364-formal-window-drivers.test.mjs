@@ -989,28 +989,29 @@ test('m364: runPageErrorSweep honors injected arms/drivePage, validates shape an
   assert.equal(two.traces.length, NINE.length * 2);
   assert.equal(worldTwo.state.newContextCalls.length, NINE.length * 2);
   assert.equal(buildM2PageErrorSection(two).section.allZero, true);
-  assert.deepEqual([...M2_PAGEERROR_ALLOWED_ARMS].includes('bridge-guard'), true);
+  assert.deepEqual([...M2_PAGEERROR_ALLOWED_ARMS].includes('bridge-guard'), false, 'F-5b: bridge-guard arm removed');
 
   // With injected drivePage a caller-selected allowed arm label is forwarded
-  // (the caller owns the arm implementation); verify that path explicitly.
+  // (the caller owns the arm implementation); verify that path explicitly
+  // with the remaining opt-in label (F-5b removed the bridge-guard arm).
   const bgWorld = createFakePageErrorWorld();
   const bg = await createM2FormalWindowDrivers({
-    pageErrorSweep: { browser: bgWorld.browser, drivePage: async () => makeCleanDriveResult(), arms: ['bridge-guard'] },
+    pageErrorSweep: { browser: bgWorld.browser, drivePage: async () => makeCleanDriveResult(), arms: ['opt-in'] },
   }).runPageErrorSweep({});
   assert.equal(bg.traces.length, NINE.length);
-  assert.equal(bg.traces.every((tr) => tr.gameId && tr.arm === 'bridge-guard'), true);
+  assert.equal(bg.traces.every((tr) => tr.gameId && tr.arm === 'opt-in'), true);
   assert.equal(buildM2PageErrorSection(bg).section.allZero, true);
 
   // Without drivePage, non-native arms are rejected before any context is created.
   const noDriveWorld = createFakePageErrorWorld();
   const armErr = await expectDriverError(
     () => createM2FormalWindowDrivers({
-      pageErrorSweep: { browser: noDriveWorld.browser, arms: ['native', 'bridge-guard'], serverUrl: 'http://127.0.0.1:1' },
+      pageErrorSweep: { browser: noDriveWorld.browser, arms: ['native', 'opt-in'], serverUrl: 'http://127.0.0.1:1' },
     }).runPageErrorSweep({}),
     'pageerror-sweep-arm-unsupported-by-default',
     'runPageErrorSweep',
   );
-  assert.match(armErr.message, /bridge-guard/);
+  assert.match(armErr.message, /opt-in/);
   assert.equal(noDriveWorld.state.newContextCalls.length, 0);
 
   // pageerror event -> M349 sees non-zero -> structured not-green error

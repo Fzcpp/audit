@@ -188,9 +188,8 @@ export const PENDING_BUNDLE_INJECTION = Object.freeze({
   expectedGlobals: Object.freeze(['__auditOptinReadback', '__auditOptInManager', '__auditCircuitCoordinator', '__auditUnifiedCircuitCoordinator', '__auditOptinInstallError']),
   sourceModules: Object.freeze([
     'src/runtime/*',
-    'src/dom-bridge/*',
   ]),
-  bundleBuilderHint: 'tools/dom-p0-verify/bundle.mjs bundleModules(auditRoot, entries, globalName) + a tail that installs the opt-in manager and exposes __auditOptinReadback; game-side adapter wiring does not exist in-tree yet (M338 D15)',
+  bundleBuilderHint: 'tools/m2/bundle-modules.mjs bundleModules(auditRoot, entries, globalName) + a tail that installs the opt-in manager and exposes __auditOptinReadback; game-side adapter wiring does not exist in-tree yet (M338 D15)',
   gameSourceModified: false,
   note: 'No browser-usable audit opt-in bundle exists in-tree yet; until it does this runner records the injection point and fails closed (no opt-in arm is run or claimed).',
 });

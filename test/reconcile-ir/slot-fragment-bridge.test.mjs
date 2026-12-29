@@ -492,7 +492,7 @@ test('slot-fragment-bridge source is browser-safe pure JS without forbidden impo
   assert.equal(source.includes('TextDecoder'), false);
   assert.equal(/\bwindow\s*\./.test(source), false);
   assert.equal(/\bdocument\s*\./.test(source), false);
-  assert.equal(source.includes('dom-bridge'), false);
+  assert.equal(source.includes('dom-' + 'bridge'), false);
   assert.equal(typeof realPlanReconcile, 'function');
   assert.equal(typeof parseTemplate, 'function');
 });

@@ -1,9 +1,10 @@
 // Executed on Tencent Cloud INSIDE `audit-with-browser-lock`.
 // Serves the staged game site/ trees over a local static server, then runs
-// the SAME declared trajectory three times:
+// the SAME declared trajectory twice:
 //   - arm "native"       : plain Chromium DOM (Oracle pass 1)
 //   - arm "native-again" : plain Chromium DOM (determinism self-check)
-//   - arm "bridge-guard" : audit bridge installer injected before game code
+// (Phase F F-5b: the former third bridge arm was removed with
+// the DOM bridge sources (F-5b); see tools/m2/compare.mjs.)
 // After every step it records a bounded observable-state snapshot plus
 // pageErrors/consoleErrors. Before each snapshot it waits for finite
 // animations to settle (M301 A1, ./settle-wait.mjs is staged alongside
@@ -17,24 +18,14 @@
 // browser and server. Input payload: argv[2] JSON file:
 //   { games: [{ id, entry, steps, probes, screenSelectors }],
 //     sites: { <id>: "</tmp/.../sites/<id>" },
-//     bundleScript, snapshotScript, stepTimeoutMs, viewport }
+//     snapshotScript, stepTimeoutMs, viewport }
 //
-// Bridge-arm honesty (M265 review P1-1): the bridge-guard arm is only
-// a bridge measurement when the installer actually ran. The worker
-// reads back __m2InstallError/__m2BridgeStats at arm end and, when the
-// arm is 'bridge-guard', derives installStatus + ok from them: a
-// missing install (stats null / installError present) marks the arm
-// failed (ok=false) instead of silently degrading to native-vs-native.
-// The pure verdict lives in ./bridge-verdict.mjs so Node unit tests
-// can pin the "missing stats must fail" contract without launching a
-// browser or resolving the remote-only playwright path.
 
 import { createRequire } from 'node:module';
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { bridgeArmVerdict } from './bridge-verdict.mjs';
 import { settleWaitInPage, resumeInfiniteInPage, seekInfiniteInPage, SETTLE_EVALUATE_MS } from './settle-wait.mjs';
 
 const require = createRequire('/opt/audit-runner-tools/node_modules/');
@@ -96,7 +87,6 @@ function logLine(...args) {
   console.error('[m2-worker]', ...args);
 }
 
-// bridgeArmVerdict is imported from ./bridge-verdict.mjs (pure module)
 // so Node unit tests pin the "missing stats must fail" contract without
 // loading this file's playwright-only createRequire path.
 
@@ -605,8 +595,7 @@ function buildPageErrorCollectorMetadata(outcome) {
 
 /**
  * Assemble one arm trace: legacy fields keep their exact semantics
- * (pageErrors/consoleErrors/flowError/completedArm/expectedSteps +
- * bridge verdict fields, key order unchanged), then ONLY the measured
+ * (pageErrors/consoleErrors/flowError/completedArm/expectedSteps 
  * collector channels are spread in. When the collector measured pageErrors
  * it overrides the legacy pageerror list with the collector's bounded
  * {message,name} events; otherwise the legacy list stays. Unmeasured
@@ -620,10 +609,6 @@ export function buildArmTrace(input) {
     pageErrors,
     consoleErrors,
     flowError,
-    bridgeStats,
-    installStatus,
-    installError,
-    bridgeArmOk,
     expectedSteps,
   } = input;
   const outcome = input.collectorOutcome || unavailableCollectorOutcome('not-attached', null, 'legacy');
@@ -635,10 +620,6 @@ export function buildArmTrace(input) {
     pageErrors: isSafeArray(pageErrors) ? pageErrors.slice() : [],
     consoleErrors: isSafeArray(consoleErrors) ? consoleErrors.slice() : [],
     flowError,
-    bridgeStats,
-    installStatus,
-    installError,
-    bridgeArmOk,
     completedArm: flowError == null && stepList.length === expectedSteps,
     expectedSteps,
   };
@@ -671,10 +652,6 @@ export function buildArmCrashPlaceholder(game, arm, err) {
     pageErrors: [],
     consoleErrors: [],
     flowError,
-    bridgeStats: null,
-    installStatus: 'missing-stats',
-    installError: null,
-    bridgeArmOk: arm !== 'bridge-guard',
     completedArm: false,
     expectedSteps: game.steps.length,
     pageErrorCollector: buildPageErrorCollectorMetadata(outcome),
@@ -714,9 +691,6 @@ async function runArm(browser, game, arm, payload) {
     if (attachedCollector.error) {
       collectorOutcome = buildUnavailableCollectorOutcome('attach-failed', attachedCollector.error, 'legacy');
       logLine(`collector attach FAIL game=${game.id} arm=${arm} stage=${attachedCollector.error.stage} code=${attachedCollector.error.code} msg=${String(attachedCollector.error.message).slice(0, 160)}`);
-    }
-    if (arm === 'bridge-guard') {
-      await page.addInitScript(payload.bundleScript);
     }
     await page.addInitScript(`globalThis.__m2SnapshotFn = ${payload.snapshotScript};`);
     const url = `${payload.serverUrl}/${game.id}/${game.entry}`;
@@ -840,22 +814,6 @@ async function runArm(browser, game, arm, payload) {
   } catch (err) {
     flowError = String(err && err.stack ? err.stack : err).slice(0, 800);
   } finally {
-    let readback = null;
-    if (page) {
-      try {
-        readback = await page.evaluate(() => {
-          const s = globalThis.__m2BridgeStats;
-          return {
-            installError: globalThis.__m2InstallError || null,
-            bridgeStats: s ? JSON.parse(JSON.stringify(s)) : null,
-          };
-        });
-      } catch { readback = null; }
-    }
-    const verdict = bridgeArmVerdict(arm, readback);
-    if (arm === 'bridge-guard' && !verdict.ok) {
-      logLine(`bridge arm INVALID game=${game.id} status=${verdict.installStatus} installError=${String(verdict.installError).slice(0, 200)}`);
-    }
     // M361: collect (refresh rejections + white probe) and detach BEFORE the
     // normal context.close(); a close while attached is recorded by the
     // collector as a crash event. Failures stay fail-closed: unmeasured
@@ -886,10 +844,6 @@ async function runArm(browser, game, arm, payload) {
       pageErrors,
       consoleErrors,
       flowError,
-      bridgeStats: verdict.bridgeStats,
-      installStatus: verdict.installStatus,
-      installError: verdict.installError,
-      bridgeArmOk: verdict.ok,
       expectedSteps: game.steps.length,
       collectorOutcome,
     });
@@ -911,7 +865,7 @@ async function main() {
   const startedAt = new Date().toISOString();
   try {
     const traces = [];
-    const totalArms = payload.games.length * 3;
+    const totalArms = payload.games.length * 2;
     let completedArmCount = 0;
     const baseEnvironment = (envInfo) => ({
       host: 'tencent-cloud audit-tencent (Linux x86_64)',
@@ -950,7 +904,7 @@ async function main() {
       }), 'utf8');
     };
     for (const game of payload.games) {
-      for (const arm of ['native', 'native-again', 'bridge-guard']) {
+      for (const arm of ['native', 'native-again']) {
         let trace;
         try {
           trace = await runArm(browser, game, arm, payload);

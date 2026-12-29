@@ -3,7 +3,6 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import vm from 'node:vm';
 import { fileURLToPath } from 'node:url';
 
 import {
@@ -18,7 +17,6 @@ import {
 import { getGameSteps, getGameProbes, assertValidSteps, M2_GAMES } from '../../tools/m2/trajectories.mjs';
 import { buildDualRunReport, renderMarkdownReport, compareGameTraces } from '../../tools/m2/compare.mjs';
 import { parseArgs, buildRemotePayload, resolveGamesRoot, mergeArmFiles } from '../../tools/m2/run-m2-dual.mjs';
-import { buildM2InitScript, buildM2RunnerSource, assertBundleSelfContained } from '../../tools/m2/bundle.mjs';
 import { snapshotInPage } from '../../tools/m2/snapshot.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -99,41 +97,34 @@ test('trajectories valid for both games with probes', () => {
   assert.throws(() => assertValidSteps('clash-royale', [{ name: 'x', action: 'click' }]));
 });
 
-test('compareGameTraces distinguishes determinism from bridge agreement', () => {
-  // Bridge traces carry real installer stats: agreement requires the
-  // installer to have run (M265 P1-1 gate), so fixtures model that.
-  const STUB_STATS = { setAttribute: { calls: 1, changed: 1, sameValue: 0 } };
+test('compareGameTraces distinguishes determinism from agreement', () => {
   const mk = (arm, cls) => ({
     gameId: 'clash-royale', arm, steps: [{ index: 0, name: 's0', action: 'waitMs', ok: true, snapshot: { root: { node: 'element', tag: 'div', id: '', attrs: { class: cls }, children: [{ node: 'text', text: 'hi' }] }, screens: {} } }], pageErrors: [],
-    bridgeStats: arm === 'bridge-guard' ? STUB_STATS : null,
   });
   const native = mk('native', 'a');
   const nativeAgain = mk('native-again', 'a');
-  const bridgeBad = mk('bridge-guard', 'b');
-  const r1 = compareGameTraces({ gameId: 'clash-royale', native, nativeAgain, bridge: bridgeBad });
-  assert.equal(r1.nativeDeterministic, true);
-  assert.equal(r1.bridgeMatchesNative, false);
-  assert.equal(r1.firstDivergentStep.stepIndex, 0);
-  const bridgeOk = mk('bridge-guard', 'a');
-  const r2 = compareGameTraces({ gameId: 'clash-royale', native, nativeAgain, bridge: bridgeOk });
-  assert.equal(r2.bridgeMatchesNative, true);
-  assert.equal(r2.firstDivergentStep, null);
+  const againBad = mk('native-again', 'b');
+  const r1 = compareGameTraces({ gameId: 'clash-royale', native, nativeAgain: againBad });
+  assert.equal(r1.nativeDeterministic, false);
+  assert.equal(r1.firstNativeDivergentStep.stepIndex, 0);
+  const r2 = compareGameTraces({ gameId: 'clash-royale', native, nativeAgain });
+  assert.equal(r2.nativeDeterministic, true);
+  assert.equal(r2.firstNativeDivergentStep, null);
 });
 
 test('buildDualRunReport + markdown render honest stats', () => {
   const mk = (gameId, arm, cls) => ({
-    gameId, arm, steps: [{ index: 0, name: 's0', action: 'waitMs', ok: true, snapshot: { root: { node: 'element', tag: 'div', id: '', attrs: { class: cls }, children: [{ node: 'text', text: 'x' }] }, screens: {} } }], pageErrors: arm === 'bridge-guard' && gameId === 'clash-royale' ? [{ message: 'boom' }] : [],
-    bridgeStats: arm === 'bridge-guard' ? { setAttribute: { calls: 1, changed: 1, sameValue: 0 } } : null,
+    gameId, arm, steps: [{ index: 0, name: 's0', action: 'waitMs', ok: true, snapshot: { root: { node: 'element', tag: 'div', id: '', attrs: { class: cls }, children: [{ node: 'text', text: 'x' }] }, screens: {} } }], pageErrors: arm === 'native-again' && gameId === 'clash-royale' ? [{ message: 'boom' }] : [],
   });
   const raw = [
-    mk('clash-royale', 'native', 'a'), mk('clash-royale', 'native-again', 'a'), mk('clash-royale', 'bridge-guard', 'a'),
-    mk('boxhead', 'native', 'a'), mk('boxhead', 'native-again', 'a'), mk('boxhead', 'bridge-guard', 'b'),
+    mk('clash-royale', 'native', 'a'), mk('clash-royale', 'native-again', 'a'),
+    mk('boxhead', 'native', 'a'), mk('boxhead', 'native-again', 'b'),
   ];
   const report = buildDualRunReport({ rawTraces: raw, games: ['clash-royale', 'boxhead'], environment: { fake: true } });
   assert.equal(report.stats.games, 2);
-  assert.equal(report.stats.bridgeMatchedGames, 1);
-  assert.equal(report.stats.allBridgeMatched, false);
-  assert.equal(report.stats.bridgePageErrorsTotal, 1);
+  assert.equal(report.stats.nativeDeterministicGames, 1);
+  assert.equal(report.stats.allNativeDeterministic, false);
+  assert.equal(report.stats.totalPageErrors, 1);
   const md = renderMarkdownReport(report);
   assert.ok(md.includes('M2 真游戏 Chrome 双跑'));
   assert.ok(md.includes('clash-royale'));
@@ -144,7 +135,7 @@ test('buildDualRunReport + markdown render honest stats', () => {
 test('parseArgs defaults and validation', () => {
   const d = parseArgs([]);
   assert.deepEqual(d.games, ['clash-royale', 'boxhead', 'metro-dash', 'fruit-ninja', 'brick-breaker', 'crossy-road', 'flippy-knife', 'sheep-sheep', 'random-dice']);
-  assert.ok(d.outDir.endsWith('m265-m2-dom-p0'));
+  assert.ok(d.outDir.endsWith('m265-m2-dual-run'));
   const c = parseArgs(['--games=boxhead', '--ignore-rects']);
   assert.deepEqual(c.games, ['boxhead']);
   assert.equal(c.ignoreRects, true);
@@ -156,7 +147,6 @@ test('buildRemotePayload is JSON data only (no functions)', () => {
   const p = buildRemotePayload({
     games: ['clash-royale'],
     sitesRemote: { 'clash-royale': '/tmp/x/sites/clash-royale' },
-    bundleScript: 'BUNDLE',
     snapshotScriptFnSource: 'function snapshotInPage(){}',
     stepTimeoutMs: 1234,
   });
@@ -164,17 +154,6 @@ test('buildRemotePayload is JSON data only (no functions)', () => {
   assert.equal(round.games[0].id, 'clash-royale');
   assert.equal(round.games[0].steps.length, getGameSteps('clash-royale').length);
   assert.ok(round.games[0].steps.every((s) => typeof s === 'object'));
-});
-
-test('bundle builds, is self-contained, and loads installer in VM', () => {
-  const src = buildM2RunnerSource(AUDIT_ROOT);
-  assert.ok(src.length > 50000, `bundle too small: ${src.length}`);
-  assertBundleSelfContained(buildM2InitScript(AUDIT_ROOT));
-  const ctx = vm.createContext({ console, Promise, setTimeout, clearTimeout });
-  vm.runInContext(src, ctx);
-  assert.equal(typeof ctx.__M2Modules.__load('tools/m2/bridge-install.mjs').installBridgeGuard, 'function');
-  const init = buildM2InitScript(AUDIT_ROOT);
-  assert.ok(init.includes('__m2InstallBridge'));
 });
 
 test('snapshotInPage is a plain function with bounded output keys', () => {
@@ -189,14 +168,13 @@ test('orchestrator source enforces remote-only + lock + cleanup + no reports wri
   assert.ok(src.includes('mktemp -d /tmp/m2-dual-'));
   assert.ok(src.includes("rm -rf"));
   // Every module the remote worker imports must be staged to the
-  // remote temp dir (bridge-verdict.mjs was missed in run2 -> ESM
+  // remote temp dir (settle-wait.mjs was missed in run2 -> ESM
   // not-found inside the lock window).
-  assert.ok(src.includes("'bridge-verdict.mjs'"), 'orchestrator must stage bridge-verdict.mjs alongside remote-worker.mjs');
-  // M361: remote-worker still imports ./bridge-verdict.mjs flat; its
-  // pageerror-collect dependency tree is staged separately by
+  assert.ok(src.includes("'settle-wait.mjs'"), 'orchestrator must stage settle-wait.mjs alongside remote-worker.mjs');
+  // M361: the pageerror-collect dependency tree is staged separately by
   // M2_PAGEERROR_COLLECTOR_STAGING_FILES (see m361-*.test.mjs).
   assert.ok(!src.includes("reports', 'dom-p0'"), 'must not write shared reports');
-  assert.ok(src.includes('m265-m2-dom-p0'));
+  assert.ok(src.includes('m265-m2-dual-run'));
   // token env var names must never be referenced
   assert.ok(!new RegExp('GITHUB' + '_TOKEN|GH' + '_TOKEN').test(src));
 });
@@ -204,24 +182,22 @@ test('orchestrator source enforces remote-only + lock + cleanup + no reports wri
 test('M281-R3 teeth: mergeArmFiles merges per-arm files in sweep order, skips unreadable (P2-2)', () => {
   const t = (gameId, arm, completedArm = true) => ({ gameId, arm, steps: [{ index: 0, name: 's0', ok: true }], completedArm });
   const entries = [
-    { filename: 'boxhead__bridge-guard.json', trace: t('boxhead', 'bridge-guard') },
     { filename: 'clash-royale__native.json', trace: t('clash-royale', 'native') },
     { filename: 'boxhead__native-again.json', trace: t('boxhead', 'native-again') },
     { filename: 'boxhead__native.json.tmp', trace: null },
-    { filename: 'clash-royale__bridge-guard.json', trace: t('clash-royale', 'bridge-guard', false) },
+    { filename: 'clash-royale__native-again.json', trace: t('clash-royale', 'native-again', false) },
     { filename: 'garbage.json', trace: { nope: true } },
     { filename: 'other__native.json', trace: t('not-a-game', 'native') },
   ];
   const merged = mergeArmFiles(entries, { games: ['clash-royale', 'boxhead'] });
   assert.deepEqual(merged.traces.map((x) => `${x.gameId}::${x.arm}`), [
     'clash-royale::native',
-    'clash-royale::bridge-guard',
+    'clash-royale::native-again',
     'boxhead::native-again',
-    'boxhead::bridge-guard',
   ]);
-  // partial derivation the report relies on: completed < total (3 x 2).
+  // partial derivation the report relies on: completed < total (2 x 2).
   const completed = merged.traces.filter((x) => x.completedArm === true).length;
-  assert.ok(completed < 2 * 3, 'hard-kill partial must stay partial');
+  assert.ok(completed < 2 * 2, 'hard-kill partial must stay partial');
   assert.deepEqual(mergeArmFiles([], { games: ['boxhead'] }), { traces: [] });
   assert.deepEqual(mergeArmFiles(null), { traces: [] });
 });

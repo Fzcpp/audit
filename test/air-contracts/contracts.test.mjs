@@ -596,7 +596,7 @@ test('validateDiagnosticsSnapshot rejects self-reported occluded field on any re
 });
 
 test('validateDiagnosticsSnapshot rejects malformed renderedRuns and engine tag mismatch', () => {
-  assert.equal(validateDiagnosticsSnapshot({ ...makeValidSnapshot(), engine: 'dom-bridge' }).ok, false);
+  assert.equal(validateDiagnosticsSnapshot({ ...makeValidSnapshot(), engine: 'legacy-bridge' }).ok, false);
   assert.equal(validateDiagnosticsSnapshot({ ...makeValidSnapshot(), ready: 1 }).ok, false);
 
   const badKind = makeValidSnapshot();

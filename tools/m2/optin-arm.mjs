@@ -1065,7 +1065,7 @@ function normalizeCountMap(value) {
   return { ok: problems.length === 0, problems, value: problems.length === 0 ? out : null };
 }
 
-// Pure install verdict, mirroring tools/m2/bridge-verdict.mjs semantics:
+// Pure install verdict, mirroring the former tools/m2/bridge-verdict.mjs semantics
 //   - native arms                     -> not-applicable, ok=true
 //   - opt-in + install error          -> install-error,  ok=false
 //   - opt-in + missing/false install  -> missing-stats,  ok=false
@@ -1946,11 +1946,11 @@ function traceOptInVerdict(trace, armName) {
 }
 
 // firstStepDiff is reused from compare.mjs (its return shape names the
-// compared arm's ok flag `bridgeOk`). Tag an arm-specific alias so the
+// compared arm's ok flag `otherOk`). Tag an arm-specific alias so the
 // opt-in report reads honestly without changing the shared comparator.
 function tagStepDiff(diff, aliasKey) {
   if (!diff) return null;
-  return { ...diff, [aliasKey]: diff.bridgeOk };
+  return { ...diff, [aliasKey]: diff.otherOk };
 }
 
 function summarizeTrace(trace, liveProbeFields) {
@@ -3124,7 +3124,7 @@ function mdCell(value) {
 
 function renderFirstDiff(lines, label, diff) {
   if (!diff) return;
-  const armOk = diff.optInOk !== undefined ? diff.optInOk : diff.nativeAgainOk !== undefined ? diff.nativeAgainOk : diff.bridgeOk;
+  const armOk = diff.optInOk !== undefined ? diff.optInOk : diff.nativeAgainOk !== undefined ? diff.nativeAgainOk : diff.otherOk;
   lines.push(`- ${label}：#${diff.stepIndex} ${mdCell(diff.stepName)}（native ok=${diff.nativeOk}, 对比臂 ok=${armOk}）`);
   for (const item of (diff.diffs || []).slice(0, 8)) {
     lines.push(`  - ${mdCell(item.path)}: ${mdCell(JSON.stringify(item.expected))} != ${mdCell(JSON.stringify(item.actual))}`);

@@ -287,7 +287,7 @@ function makePageErrorsSection() {
 function makePageErrorTraces() {
   const traces = [];
   for (const gameId of NINE) {
-    for (const arm of ['native', 'bridge-guard']) {
+    for (const arm of ['native', 'native-again']) {
       traces.push({
         gameId,
         arm,

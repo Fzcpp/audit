@@ -326,5 +326,5 @@ test('commit-coalescer source is pure browser-safe JS with LF line endings', () 
   assert.equal(source.includes('new Function'), false);
   assert.equal(source.includes('TextEncoder'), false);
   assert.equal(source.includes('TextDecoder'), false);
-  assert.equal(source.includes('dom-bridge'), false);
+  assert.equal(source.includes('dom-' + 'bridge'), false);
 });

@@ -59,7 +59,7 @@ function makeTrace(gameId, arm, overrides = {}) {
 function makeTraces(mutator) {
   const traces = [];
   for (const gameId of NINE) {
-    for (const arm of ['native', 'bridge-guard']) {
+    for (const arm of ['native', 'native-again']) {
       traces.push(makeTrace(gameId, arm));
     }
   }
@@ -325,7 +325,7 @@ test('M349 constants: 9 M2 games, five per-game fields, five total fields, five 
   );
   assert.deepEqual(
     [...M2_PAGEERROR_ALLOWED_ARMS],
-    ['native', 'native-again', 'bridge-guard', 'opt-in', 'opt-in-again'],
+    ['native', 'native-again', 'opt-in', 'opt-in-again'],
   );
   for (const arm of ['native', 'native-again', 'opt-in', 'opt-in-again']) {
     assert.ok(M2_PAGEERROR_ALLOWED_ARMS.includes(arm), `M343 OPTIN_DUAL_ARMS 臂 ${arm} 必须被允许`);
@@ -417,8 +417,8 @@ test('aggregation: sums event arrays/ints/booleans across arms and games into pe
     clashNative.unhandledRejections = ['Unhandled promise rejection'];
     clashNative.whiteScreens = true;
     clashNative.crashes = [{ reason: 'page crashed' }];
-    const clashBridge = list.find((t) => t.gameId === 'clash-royale' && t.arm === 'bridge-guard');
-    clashBridge.pageErrors = ['bridge pageerror'];
+    const clashBridge = list.find((t) => t.gameId === 'clash-royale' && t.arm === 'native-again');
+    clashBridge.pageErrors = ['second-pass pageerror'];
     clashBridge.unhandledRejections = 2;
     clashBridge.whiteScreens = 1;
     const boxNative = list.find((t) => t.gameId === 'boxhead' && t.arm === 'native');
@@ -504,7 +504,7 @@ test('语义等价对拍 base: pageErrors totals & missing semantics match compa
     const gameResults = [];
     for (const gameId of NINE) {
       const byArm = {};
-      for (const arm of ['native', 'native-again', 'bridge-guard']) {
+      for (const arm of ['native', 'native-again']) {
         const trace = makeTrace(gameId, arm);
         const messages = (errorsByGame[gameId] && errorsByGame[gameId][arm]) || [];
         trace.pageErrors = messages.map((message) => ({ message }));
@@ -522,17 +522,14 @@ test('语义等价对拍 base: pageErrors totals & missing semantics match compa
         pageErrors: {
           native: byArm.native.pageErrors.length,
           nativeAgain: byArm['native-again'].pageErrors.length,
-          bridge: byArm['bridge-guard'].pageErrors.length,
         },
         summaries: {
           native: { steps: byArm.native.steps.length },
           nativeAgain: { steps: byArm['native-again'].steps.length },
-          bridge: { steps: byArm['bridge-guard'].steps.length },
         },
         flowErrors: {
           native: byArm.native.flowError,
           nativeAgain: byArm['native-again'].flowError,
-          bridge: byArm['bridge-guard'].flowError,
         },
       });
     }
@@ -557,10 +554,10 @@ test('语义等价对拍 base: pageErrors totals & missing semantics match compa
   // Nonzero pageErrors + one crashed arm (unknown, never 0).
   {
     const errorsByGame = {
-      boxhead: { native: ['e1', 'e2'], 'bridge-guard': ['e3'] },
+      boxhead: { native: ['e1', 'e2'], 'native-again': ['e3'] },
       'metro-dash': { 'native-again': ['e4'] },
     };
-    const missingArm = { gameId: 'sheep-sheep', arm: 'bridge-guard' };
+    const missingArm = { gameId: 'sheep-sheep', arm: 'native-again' };
     const { traces, gameResults } = buildBoth(errorsByGame, missingArm);
     const base = summarizePageErrors(gameResults);
     const section = assertAccepted(buildM2PageErrorSection(traces));
@@ -784,7 +781,7 @@ test('missing semantics: one complete arm + one crashed arm -> game missing; M31
   // M310 raw-traces only recorded pageErrors/flowError/completedArm/expectedSteps.
   const m310Shape = [];
   for (const gameId of NINE) {
-    for (const arm of ['native', 'native-again', 'bridge-guard']) {
+    for (const arm of ['native', 'native-again']) {
       m310Shape.push({
         gameId,
         arm,
@@ -792,10 +789,6 @@ test('missing semantics: one complete arm + one crashed arm -> game missing; M31
         pageErrors: [],
         consoleErrors: [],
         flowError: null,
-        bridgeStats: arm === 'bridge-guard' ? { installed: true } : null,
-        installStatus: arm === 'bridge-guard' ? 'installed' : 'not-applicable',
-        installError: null,
-        bridgeArmOk: arm !== 'bridge-guard' ? true : true,
         completedArm: true,
         expectedSteps: 1,
       });
@@ -821,7 +814,7 @@ test('missing semantics: one complete arm + one crashed arm -> game missing; M31
 
   // One crashed arm alongside a complete arm still leaves the game unknown.
   const crashedBridge = makeTraces((list) => {
-    const t = list.find((x) => x.gameId === 'flippy-knife' && x.arm === 'bridge-guard');
+    const t = list.find((x) => x.gameId === 'flippy-knife' && x.arm === 'native-again');
     Object.assign(t, { steps: [], flowError: 'browser crash', completedArm: false, pageErrors: [] });
   });
   const crashedSection = assertAccepted(buildM2PageErrorSection(crashedBridge));
@@ -886,7 +879,7 @@ test('9-game completeness: missing game / unknown game / duplicate arm / unknown
 });
 
 test('arm set: all allowed arms (incl. M343 opt-in-again) are accepted and summed; a single arm per game is enough', () => {
-  assert.equal(M2_PAGEERROR_ALLOWED_ARMS.length, 5);
+  assert.equal(M2_PAGEERROR_ALLOWED_ARMS.length, 4);
   const traces = [];
   for (const gameId of NINE) {
     for (const arm of M2_PAGEERROR_ALLOWED_ARMS) traces.push(makeTrace(gameId, arm));
@@ -1051,18 +1044,18 @@ test('malformed envelope: invalid types, missing traces, unsupported schemaVersi
 
   // M310 dual-run report shape is not raw traces input.
   const dualReport = {
-    schemaVersion: 'm2-dom-p0/1',
+    schemaVersion: 'm2-dual-run/1',
     gameResults: NINE.map((gameId) => ({
       gameId,
-      pageErrors: { native: 0, nativeAgain: 0, bridge: 0 },
-      summaries: { native: { steps: 1 }, nativeAgain: { steps: 1 }, bridge: { steps: 1 } },
-      flowErrors: { native: null, nativeAgain: null, bridge: null },
+      pageErrors: { native: 0, nativeAgain: 0 },
+      summaries: { native: { steps: 1 }, nativeAgain: { steps: 1 } },
+      flowErrors: { native: null, nativeAgain: null },
     })),
     pageErrorSummary: { allZero: true, perGame: [] },
   };
   const dualResult = buildM2PageErrorSection(dualReport);
   assertRejected(dualResult, 'unsupported-schema-version', '$.schemaVersion');
-  assert.ok(dualResult.errors[0].message.includes('m2-dom-p0/1'));
+  assert.ok(dualResult.errors[0].message.includes('m2-dual-run/1'));
 
   // Other schemaVersion shapes rejected.
   assertRejected(buildM2PageErrorSection({ schemaVersion: 'm2-pageerror-sweep/2', traces: makeTraces() }), 'unsupported-schema-version', '$.schemaVersion');

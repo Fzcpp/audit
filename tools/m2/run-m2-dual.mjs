@@ -6,13 +6,13 @@
 //    inside `audit-with-browser-lock` (AUDIT_BROWSER_LOCK_TIMEOUT_SEC=1800).
 //  - Remote work happens in a `mktemp -d` directory removed in `finally`.
 //  - No token is ever printed or persisted; ssh uses BatchMode alias only.
-//  - Outputs are gitignored reference artifacts under out/m265-m2-dom-p0/
+//  - Outputs are gitignored reference artifacts under out/m265-m2-dual-run/
 //    (JSON + Markdown). This tool NEVER writes reports/.
 //  - Game site/ trees are read-only inputs copied into the remote temp dir.
 //
 // Usage:
 //   node tools/m2/run-m2-dual.mjs [--games clash-royale,boxhead]
-//     [--out-dir out/m265-m2-dom-p0] [--games-root <dir>]
+//     [--out-dir out/m265-m2-dual-run] [--games-root <dir>]
 //     [--ignore-rects] [--step-timeout-ms 20000]
 
 import fs from 'node:fs';
@@ -21,7 +21,6 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
-import { buildM2InitScript, assertBundleSelfContained } from './bundle.mjs';
 import { snapshotInPage } from './snapshot.mjs';
 import { M2_GAMES, M2_VIEWPORT, GAME_ENTRY, GAME_GENERIC_SELECTORS, getGameSteps, getGameProbes, assertValidSteps } from './trajectories.mjs';
 import { buildDualRunReport, renderMarkdownReport } from './compare.mjs';
@@ -31,8 +30,8 @@ export const AUDIT_ROOT = path.resolve(HERE, '..', '..');
 
 // M361: the M356 page-error collector (imported dynamically by
 // remote-worker.mjs) pulls this transitive dependency closure. The remote
-// worker stays flat at the temp-dir root (./bridge-verdict.mjs and
-// ./settle-wait.mjs remain flat imports) while the collector tree is staged
+// worker stays flat at the temp-dir root (./settle-wait.mjs remains a flat
+// import) while the collector tree is staged
 // under tools/ and src/ so its relative imports (`./pageerror-formal.mjs`,
 // `../m1/formal-gate-schema.mjs`, `../../src/perf-gate/evaluator.mjs`) resolve
 // unchanged. remote-worker tries ./pageerror-collect.mjs first (repo layout)
@@ -89,7 +88,7 @@ export function parseArgs(argv = process.argv.slice(2)) {
   const opts = {
     games: M2_GAMES.slice(),
     gamesRoot: undefined,
-    outDir: path.join(AUDIT_ROOT, 'out', 'm265-m2-dom-p0'),
+    outDir: path.join(AUDIT_ROOT, 'out', 'm265-m2-dual-run'),
     ignoreRects: false,
     stepTimeoutMs: 20000,
     help: false,
@@ -176,7 +175,7 @@ function shellQuote(p) {
 // (<raw>.arms/<game>__<arm>.json, atomic tmp+rename) into the raw.json
 // shape { traces } when the worker was hard-killed before its single
 // end-of-run write. Ordering is the sweep order (games as declared x
-// native/native-again/bridge-guard) so a partial fetch compares
+// native/native-again) so a partial fetch compares
 // exactly like a completed one; environment.partial is still derived
 // downstream from completedArmCount < totalArms. Pure: inputs are
 // { filename, trace } pairs in any order, unreadable entries skipped.
@@ -189,7 +188,7 @@ export function mergeArmFiles(entries, { games = M2_GAMES } = {}) {
   }
   const traces = [];
   for (const gameId of games) {
-    for (const arm of ['native', 'native-again', 'bridge-guard']) {
+    for (const arm of ['native', 'native-again']) {
       const t = byKey.get(`${gameId}::${arm}`);
       if (t) traces.push(t);
     }
@@ -197,7 +196,7 @@ export function mergeArmFiles(entries, { games = M2_GAMES } = {}) {
   return { traces };
 }
 
-export function buildRemotePayload({ games, sitesRemote, bundleScript, snapshotScriptFnSource, stepTimeoutMs, serverUrl = '' }) {
+export function buildRemotePayload({ games, sitesRemote, snapshotScriptFnSource, stepTimeoutMs, serverUrl = '' }) {
   return {
     games: games.map((id) => ({
       id,
@@ -209,7 +208,6 @@ export function buildRemotePayload({ games, sitesRemote, bundleScript, snapshotS
       genericSelectors: GAME_GENERIC_SELECTORS[id] || [],
     })),
     sites: sitesRemote,
-    bundleScript,
     snapshotScript: snapshotScriptFnSource,
     stepTimeoutMs,
     viewport: M2_VIEWPORT,
@@ -219,8 +217,6 @@ export function buildRemotePayload({ games, sitesRemote, bundleScript, snapshotS
 }
 
 export function runRemoteDualRun({ outDir, gamesRoot, games, ignoreRects, stepTimeoutMs, onLog = console.error }) {
-  const bundleScript = buildM2InitScript(AUDIT_ROOT);
-  assertBundleSelfContained(bundleScript);
   const snapshotScriptFnSource = String(snapshotInPage);
   for (const id of games) assertValidSteps(id, getGameSteps(id));
 
@@ -256,16 +252,14 @@ export function runRemoteDualRun({ outDir, gamesRoot, games, ignoreRects, stepTi
     const payload = buildRemotePayload({
       games,
       sitesRemote,
-      bundleScript,
       snapshotScriptFnSource,
       stepTimeoutMs,
     });
     fs.writeFileSync(path.join(tmpRoot, 'input.json'), JSON.stringify(payload), 'utf8');
     fs.copyFileSync(path.join(HERE, 'remote-worker.mjs'), path.join(tmpRoot, 'remote-worker.mjs'));
-    fs.copyFileSync(path.join(HERE, 'bridge-verdict.mjs'), path.join(tmpRoot, 'bridge-verdict.mjs'));
     // M301 A1: remote-worker imports ./settle-wait.mjs (settle +
     // infinite-pause helpers), so it must be staged next to the worker
-    // exactly like bridge-verdict.mjs (the run2 ESM-not-found lesson).
+    // (the run2 ESM-not-found lesson).
     fs.copyFileSync(path.join(HERE, 'settle-wait.mjs'), path.join(tmpRoot, 'settle-wait.mjs'));
     // M361: stage the pageerror collector dependency tree (preserving the
     // tools/ and src/ relative layout) as a tarball so the worker can
@@ -275,7 +269,7 @@ export function runRemoteDualRun({ outDir, gamesRoot, games, ignoreRects, stepTi
     const collectorTarCmd = `tar -czf ${shellQuote(toMsysPath(collectorStageTgz))} -C ${shellQuote(toMsysPath(tmpRoot))} ${M2_PAGEERROR_COLLECTOR_STAGING_FILES.map((rel) => shellQuote(rel)).join(' ')}`;
     execFileSync('bash', ['-c', collectorTarCmd], { timeout: 60000 });
 
-    const scpArgs = ['-q', '-o', 'BatchMode=yes', path.join(tmpRoot, 'input.json'), path.join(tmpRoot, 'remote-worker.mjs'), path.join(tmpRoot, 'bridge-verdict.mjs'), path.join(tmpRoot, 'settle-wait.mjs'), collectorStageTgz];
+    const scpArgs = ['-q', '-o', 'BatchMode=yes', path.join(tmpRoot, 'input.json'), path.join(tmpRoot, 'remote-worker.mjs'), path.join(tmpRoot, 'settle-wait.mjs'), collectorStageTgz];
     for (const id of games) {
       const localSite = path.join(tmpRoot, 'sites', id);
       // stage via tar-over-ssh to keep file modes and avoid per-file scp churn
@@ -373,11 +367,11 @@ export function runRemoteDualRun({ outDir, gamesRoot, games, ignoreRects, stepTi
       // only; see trajectories.mjs GAME_LIVE_FIELDS).
     });
     fs.mkdirSync(outDir, { recursive: true });
-    fs.writeFileSync(path.join(outDir, 'm2-dom-p0-results.json'), JSON.stringify(report, null, 2) + '\n', 'utf8');
+    fs.writeFileSync(path.join(outDir, 'm2-dual-run-results.json'), JSON.stringify(report, null, 2) + '\n', 'utf8');
     fs.writeFileSync(path.join(outDir, 'raw-traces.json'), JSON.stringify(raw, null, 2) + '\n', 'utf8');
     fs.writeFileSync(path.join(outDir, 'M2-DUAL-RUN-REPORT.md'), renderMarkdownReport(report), 'utf8');
     onLog(`[m2-dual] reports written to ${outDir}`);
-    onLog(`[m2-dual] bridgeMatched=${report.stats.bridgeMatchedGames}/${report.stats.games} nativeDeterministic=${report.stats.nativeDeterministicGames}/${report.stats.games} bridgePageErrors=${report.stats.bridgePageErrorsTotal}`);
+    onLog(`[m2-dual] nativeDeterministic=${report.stats.nativeDeterministicGames}/${report.stats.games} pageErrorsTotal=${report.stats.totalPageErrors}`);
     return report;
   } finally {
     if (remoteTmpDir) {
@@ -401,7 +395,7 @@ if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToP
     process.exit(2);
   }
   if (opts.help) {
-    console.log('Usage: node tools/m2/run-m2-dual.mjs [--games clash-royale,boxhead,...] [--out-dir out/m265-m2-dom-p0] [--games-root <dir>] [--ignore-rects] [--step-timeout-ms 20000]');
+    console.log('Usage: node tools/m2/run-m2-dual.mjs [--games clash-royale,boxhead,...] [--out-dir out/m265-m2-dual-run] [--games-root <dir>] [--ignore-rects] [--step-timeout-ms 20000]');
     process.exit(0);
   }
   try {

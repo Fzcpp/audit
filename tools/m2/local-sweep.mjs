@@ -25,7 +25,7 @@
 // and feeds it to buildM2PageErrorSection() (tools/m2/pageerror-formal.mjs)
 // to produce the formal `pageErrors` node. The `arm` is fixed to `native`:
 // this runner loads the unmodified original page and never injects the audit
-// bridge/opt-in bundle, so bridge-guard/opt-in arm names would be mislabels.
+// opt-in bundle, so the opt-in arm name would be a mislabel.
 //
 // Fail-closed rules (no fabricated zeros, no false green)
 // -------------------------------------------------------
@@ -450,7 +450,7 @@ export function normalizeSweepOptions(raw) {
   const armField = readOptionField(raw, 'arm', 'options');
   const arm = armField.present ? armField.value : DEFAULT_SWEEP_ARM;
   if (typeof arm !== 'string' || !LOCAL_SWEEP_ALLOWED_ARMS.includes(arm)) {
-    throw sweepError('invalid-option', `options.arm 只接受 ${LOCAL_SWEEP_ALLOWED_ARMS.join(', ')}（本 runner 只加载原版页面；收到 ${describeValue(arm)}；M349 允许臂 ${M2_PAGEERROR_ALLOWED_ARMS.join(', ')} 中的 bridge/opt-in 需注入 bundle，不在本 runner 范围）`);
+    throw sweepError('invalid-option', `options.arm 只接受 ${LOCAL_SWEEP_ALLOWED_ARMS.join(', ')}（本 runner 只加载原版页面；收到 ${describeValue(arm)}；M349 允许臂 ${M2_PAGEERROR_ALLOWED_ARMS.join(', ')} 中的 opt-in 需注入 bundle，不在本 runner 范围）`);
   }
   opts.arm = arm;
 
