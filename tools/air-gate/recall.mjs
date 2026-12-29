@@ -175,6 +175,65 @@ export function strictRecallPass(recallResult, thresholds = {}) {
     reasons.push('recall result missing[] must contain only strings');
   }
 
+  // Cross-field consistency (M27 r2): recall must agree with the accounting
+  // counts whenever they are supplied, so a fabricated recall of 1 beside a
+  // large missingCount (or a wrong expectedTotal/matched pair) fails closed
+  // instead of passing the strict default threshold. computeRecall emits
+  // expectedTotal/matched/missingCount/missing together; strictRecallPass
+  // still accepts a bare {recall, missingCount} shape (no counts supplied,
+  // nothing extra to contradict) for backward compatibility.
+  {
+    const hasExpectedTotal = recallResult.expectedTotal !== undefined;
+    const hasMatched = recallResult.matched !== undefined;
+    let expectedTotal = null;
+    let matched = null;
+    if (hasExpectedTotal) {
+      if (!Number.isInteger(recallResult.expectedTotal) || recallResult.expectedTotal < 0) {
+        reasons.push(`recall result expectedTotal must be an integer >= 0, got ${describeValue(recallResult.expectedTotal)}`);
+      } else {
+        expectedTotal = recallResult.expectedTotal;
+      }
+    }
+    if (hasMatched) {
+      if (!Number.isInteger(recallResult.matched) || recallResult.matched < 0) {
+        reasons.push(`recall result matched must be an integer >= 0, got ${describeValue(recallResult.matched)}`);
+      } else {
+        matched = recallResult.matched;
+      }
+    }
+    if (expectedTotal !== null && matched !== null && matched > expectedTotal) {
+      reasons.push(`recall result matched ${matched} exceeds expectedTotal ${expectedTotal}`);
+    }
+    if (expectedTotal !== null && missingCount !== null && matched !== null && hasMatched) {
+      const derivedMissing = expectedTotal - matched;
+      if (missingCount !== derivedMissing) {
+        reasons.push(`recall result missingCount ${missingCount} is inconsistent with expectedTotal - matched (${expectedTotal} - ${matched} = ${derivedMissing})`);
+      }
+    }
+    if (expectedTotal !== null && recallValid) {
+      const expectedRecall = expectedTotal === 0 ? 1 : (matched !== null ? matched / expectedTotal : null);
+      if (expectedRecall !== null && Math.abs(recall - expectedRecall) > 1e-9) {
+        reasons.push(`recall result recall ${recall} is inconsistent with matched/expectedTotal (${expectedRecall})`);
+      }
+    }
+    if (expectedTotal !== null && matched === null && recallValid && missingCount !== null) {
+      // No matched count, but expectedTotal/missingCount/recall are all
+      // present: the implied recall (expectedTotal - missingCount) /
+      // expectedTotal must still agree with the claimed recall.
+      const derivedMatched = expectedTotal - missingCount;
+      if (derivedMatched < 0) {
+        reasons.push(`recall result missingCount ${missingCount} exceeds expectedTotal ${expectedTotal}`);
+      } else if (expectedTotal > 0) {
+        const expectedRecall = derivedMatched / expectedTotal;
+        if (Math.abs(recall - expectedRecall) > 1e-9) {
+          reasons.push(`recall result recall ${recall} is inconsistent with (expectedTotal - missingCount)/expectedTotal (${expectedRecall})`);
+        }
+      } else if (expectedTotal === 0 && recall !== 1) {
+        reasons.push(`recall result recall ${recall} is inconsistent with expectedTotal 0 (expected 1)`);
+      }
+    }
+  }
+
   const threshold = opts.threshold !== undefined ? opts.threshold : opts.minRecall;
   const effectiveThreshold = threshold === undefined ? DEFAULT_STRICT_THRESHOLD : threshold;
   if (typeof effectiveThreshold !== 'number' || !Number.isFinite(effectiveThreshold) || effectiveThreshold < 0 || effectiveThreshold > 1) {

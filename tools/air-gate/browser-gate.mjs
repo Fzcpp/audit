@@ -741,7 +741,11 @@ function extractPixelOptions(config) {
     thresholdErrors.push('pixelThresholds must be a plain object');
   } else {
     for (const [key, value] of Object.entries(rawThresholds)) {
-      if (!(key in DEFAULT_PIXEL_THRESHOLDS)) {
+      // Own-property check only: `in` would also match prototype names
+      // (`constructor`, `toString`, `__proto__`), letting an unknown
+      // prototype-named key from a caller JSON config slip through
+      // instead of failing closed.
+      if (!Object.hasOwn(DEFAULT_PIXEL_THRESHOLDS, key)) {
         thresholdErrors.push(`unknown pixel threshold key: ${key}`);
       } else if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) {
         thresholdErrors.push(`pixel threshold ${key} must be a finite number >= 0`);

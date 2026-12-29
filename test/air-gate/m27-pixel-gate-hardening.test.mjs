@@ -84,6 +84,25 @@ test('M27 pixel gate: malformed thresholds fail closed instead of being ignored'
   assert.equal(evaluatePixelGate(stats, LOOSE).pass, true);
 });
 
+test('M27 pixel gate: prototype-named unknown threshold keys fail closed (constructor/toString/__proto__)', () => {
+  const stats = { diffPixels: 0, diffRatio: 0, maxChannelDiff: 0, inkMass: 0, meanAbsDiff: 0, totalPixels: 100, tolerance: 0 };
+  // `in` would match these via Object.prototype; an own-property check must
+  // still classify them as unknown keys and fail closed.
+  for (const key of ['constructor', 'toString', '__proto__']) {
+    const thresholds = JSON.parse(JSON.stringify({ ...LOOSE, [key]: 1 }));
+    // Object literal spread keeps `__proto__` as an own key in JS; the JSON
+    // round-trip above also proves the caller-config (JSON) shape fails.
+    const verdict = evaluatePixelGate(stats, thresholds);
+    assert.equal(verdict.pass, false, `${key} must fail closed`);
+    assert.ok(
+      verdict.reasons.some((r) => r.includes('unknown threshold key') && r.includes(key)),
+      `${key}: ${verdict.reasons.join('; ')}`,
+    );
+  }
+  // The four genuine limit keys pass the unknown-key check (no tightening).
+  assert.equal(evaluatePixelGate(stats, LOOSE).pass, true);
+});
+
 test('M27 pixel gate: invalid stats.tolerance fails closed', () => {
   const stats = { diffPixels: 0, diffRatio: 0, maxChannelDiff: 0, inkMass: 0, meanAbsDiff: 0, totalPixels: 100, tolerance: 300 };
   const verdict = evaluatePixelGate(stats, LOOSE);

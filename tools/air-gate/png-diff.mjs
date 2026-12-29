@@ -377,7 +377,11 @@ export function evaluatePixelGate(stats, thresholds = {}) {
     maxInkMass: { integerOnly: false, min: 0, max: 1 },
   });
   for (const key of Object.keys(thresholds)) {
-    if (!(key in PIXEL_THRESHOLD_LIMITS)) {
+    // Own-property check only: `key in PIXEL_THRESHOLD_LIMITS` would also
+    // match prototype names (`constructor`, `toString`, `__proto__`), so an
+    // unknown prototype-named key from a caller JSON config would silently
+    // pass instead of failing closed.
+    if (!Object.hasOwn(PIXEL_THRESHOLD_LIMITS, key)) {
       reasons.push(`unknown threshold key: ${key}`);
     }
   }

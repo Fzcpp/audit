@@ -871,6 +871,25 @@ test('browser-gate: unknown pixel threshold keys fail closed instead of being si
   assert.equal(gateById(report, 'pixel').pass, false);
 });
 
+test('browser-gate: prototype-named unknown pixel threshold keys fail closed (constructor/toString/__proto__)', async () => {
+  // `in` would match these via Object.prototype; an own-property check must
+  // still classify them as unknown keys. The JSON round-trip proves the
+  // caller-config (JSON) shape fails closed.
+  for (const key of ['constructor', 'toString', '__proto__']) {
+    const pixelThresholds = JSON.parse(JSON.stringify({ maxDiffPixels: 999, [key]: 1 }));
+    const report = await runBrowserGate({
+      driver: createFakeDriver().driver,
+      config: fullConfig({ pixelThresholds }),
+    });
+    assert.equal(report.ok, false, `${key} must fail closed`);
+    assert.equal(gateById(report, 'pixel').pass, false, `${key} must fail closed`);
+    assert.ok(
+      gateById(report, 'pixel').reasons.some((r) => r.includes('unknown pixel threshold key') && r.includes(key)),
+      `${key}: ${gateById(report, 'pixel').reasons.join('; ')}`,
+    );
+  }
+});
+
 // ---- recall gate ----
 
 test('browser-gate: recall miss fails recall gate with strict threshold 1 and missing list', async () => {
