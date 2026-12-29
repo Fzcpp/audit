@@ -9,11 +9,13 @@
 //! `dist/audit_render_plan_kernel.wasm`.
 //!
 //! This module defines no `#[no_mangle]` / `#[export_name]` symbols and no
-//! `static mut`; all mutable state lives in the `const`-initialized
-//! thread-local `RefCell` tables in `wasm_abi`, so linking several kernels
-//! into one core cannot collide on render-plan symbols or globals. Export
-//! names use only the `air_render_` prefix, disjoint from `air_layout_*`,
-//! `air_style_*`, `fs_*` and `air_core_*`.
+//! `static mut`; session state lives in the `const`-initialized thread-local
+//! `RefCell` session table in `wasm_abi` and input staging lives in the shared
+//! `audit-arena` thread-local singleton Render slot, so linking several
+//! kernels into one core cannot collide on render-plan symbols or globals and
+//! the kernels share one arena per thread. Export names use only the
+//! `air_render_` prefix, disjoint from `air_layout_*`, `air_style_*`, `fs_*`
+//! and `air_core_*`.
 
 use crate::wasm_abi;
 
@@ -270,10 +272,11 @@ pub fn export_symbols() -> [ExportSymbol; EXPORT_FUNCTION_COUNT] {
 ///
 /// Call at least once from the embedding crate: an unreferenced Cargo
 /// dependency is not linked and exports nothing. Touches this thread's
-/// session/staging thread-locals without allocating or clearing existing
-/// sessions, and observes the export table so all 43 `air_render_*` symbols
-/// stay live through LTO and wasm section GC. Returns `STATUS_OK` (0) and
-/// defines no wasm export itself.
+/// session thread-local without allocating or clearing existing sessions
+/// (the shared `audit-arena` singleton backing input staging is initialized
+/// lazily on the first staging call), and observes the export table so all 43
+/// `air_render_*` symbols stay live through LTO and wasm section GC. Returns
+/// `STATUS_OK` (0) and defines no wasm export itself.
 pub fn init() -> u32 {
     wasm_abi::ensure_thread_local_state();
     let symbols = export_symbols();

@@ -5,7 +5,9 @@
  *
  * The adapter drives the wasm exports only through the documented ABI:
  *   - session lifecycle: `air_render_session_new` / `air_render_session_free`
- *   - input staging: `air_render_input_ensure_capacity` + `air_render_set_viewport`
+ *   - input staging: `air_render_input_ensure_capacity` (shared `audit-arena`
+ *     Render slot, 64-byte aligned, canonical 64 MiB cap fail-closed) +
+ *     `air_render_set_viewport`
  *     / `air_render_set_tree` / `air_render_set_styles` / `air_render_set_text`
  *     / `air_render_set_gradients` / `air_render_set_transforms`
  *   - build: `air_render_build` (full rebuild; the kernel clears outputs, the
@@ -83,6 +85,8 @@ import { encodeStyleRecordV2 } from '../air-contracts/style-record-v2.mjs';
 
 export const RENDER_PLAN_WASM_RELATIVE_PATH = 'crates/audit-render-plan-kernel/dist/audit_render_plan_kernel.wasm';
 export const RENDER_PLAN_BRIDGE_ABI_VERSION = 3;
+/** Canonical 64 MiB `audit-arena` total cap for the shared Render input slot. */
+export const RENDER_PLAN_STAGING_MAX_BYTES = 64 * 1024 * 1024;
 
 export const RENDER_PLAN_BRIDGE_CORE_ABI_VERSION = 1;
 export const RENDER_PLAN_BRIDGE_CORE_CAPABILITY = Object.freeze({
@@ -1581,12 +1585,34 @@ export class RenderPlanBridge {
       return pointers;
     }
     const bytes = totalWords * 4;
+    if (!Number.isSafeInteger(bytes) || bytes > RENDER_PLAN_STAGING_MAX_BYTES) {
+      throw new RenderPlanBridgeError(
+        `render-plan input tables need ${bytes} staging bytes, above the ${RENDER_PLAN_STAGING_MAX_BYTES}-byte staging cap`,
+        RENDER_PLAN_BRIDGE_ERROR.STAGING_CAPACITY_EXCEEDED,
+        { bytes, capBytes: RENDER_PLAN_STAGING_MAX_BYTES },
+      );
+    }
     const basePtr = e.air_render_input_ensure_capacity(bytes) >>> 0;
     if (basePtr === 0) {
       throw new RenderPlanBridgeError(
         `air_render_input_ensure_capacity returned null for ${bytes} bytes`,
         RENDER_PLAN_BRIDGE_ERROR.STAGING_CAPACITY_EXCEEDED,
-        { bytes },
+        { bytes, capBytes: RENDER_PLAN_STAGING_MAX_BYTES },
+      );
+    }
+    if (basePtr % 4 !== 0) {
+      throw new RenderPlanBridgeError(
+        `air_render_input_ensure_capacity returned misaligned pointer ${basePtr}`,
+        RENDER_PLAN_BRIDGE_ERROR.STAGING_CAPACITY_EXCEEDED,
+        { bytes, pointer: basePtr },
+      );
+    }
+    const capacityBytes = (e.air_render_input_capacity_u32() >>> 0) * 4;
+    if (capacityBytes < bytes) {
+      throw new RenderPlanBridgeError(
+        `air_render_input_capacity_u32 reported ${capacityBytes} bytes, below the ${bytes} staged bytes`,
+        RENDER_PLAN_BRIDGE_ERROR.STAGING_CAPACITY_EXCEEDED,
+        { bytes, capacityBytes, capBytes: RENDER_PLAN_STAGING_MAX_BYTES },
       );
     }
     // Fresh view after ensure_capacity (memory may have grown).

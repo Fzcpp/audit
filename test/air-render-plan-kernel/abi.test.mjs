@@ -11,6 +11,7 @@ import {
   ITEM_STRIDE_FLOATS,
   NODE_STRIDE_U32,
   RUN_STRIDE_U32,
+  STAGING_MAX_BYTES,
   SceneBuilder,
   STYLE_STRIDE_U32,
   TRANSFORM_FLAG_BAKED_SHIFT,
@@ -212,8 +213,9 @@ test('input setters reject malformed counts, null and misaligned pointers', asyn
   assert.equal(wasm.air_render_set_styles(h, 0, 1), STATUS_INVALID_ARGUMENT);
   const ptr = wasm.air_render_input_ensure_capacity(128 * 4);
   assert.notEqual(ptr, 0);
-  assert.equal(ptr % 4, 0);
+  assert.equal(ptr % 64, 0);
   assert.ok(wasm.air_render_input_capacity_u32() >= 128);
+  assert.equal(wasm.air_render_input_capacity_u32() % 16, 0, 'slot capacity is 64-byte aligned in u32 words');
   assert.equal(wasm.air_render_set_styles(h, ptr + 1, STYLE_STRIDE_U32), STATUS_INVALID_ARGUMENT);
   assert.equal(wasm.air_render_set_text(h, 0, 15, 0, 0), STATUS_INVALID_ARGUMENT);
   assert.equal(wasm.air_render_set_text(h, 0, 0, 0, 19), STATUS_INVALID_ARGUMENT);
@@ -231,8 +233,9 @@ test('input setters reject malformed counts, null and misaligned pointers', asyn
   // growing the staging buffer keeps it aligned and large enough
   const grown = wasm.air_render_input_ensure_capacity(4096 * 4);
   assert.notEqual(grown, 0);
-  assert.equal(grown % 4, 0);
+  assert.equal(grown % 64, 0);
   assert.ok(wasm.air_render_input_capacity_u32() >= 4096);
+  assert.equal(wasm.air_render_input_capacity_u32() % 16, 0);
   wasm.air_render_session_free(h);
 });
 
@@ -504,13 +507,30 @@ test('run chain and run rect protocol errors fail closed', async () => {
   kernel.wasm.air_render_session_free(r.handle);
 });
 
-test('input ensure_capacity returns null for byte counts above the staging cap', async () => {
+test('input ensure_capacity returns null for byte counts above the 64 MiB staging cap', async () => {
   const { wasm } = await kernelPromise;
+  const capBefore = wasm.air_render_input_capacity_u32();
   assert.equal(wasm.air_render_input_ensure_capacity(0xffffffff), 0);
-  assert.equal(wasm.air_render_input_ensure_capacity((1 << 30) + 4), 0);
+  assert.equal(wasm.air_render_input_ensure_capacity(STAGING_MAX_BYTES + 4), 0);
+  assert.equal(wasm.air_render_input_ensure_capacity(STAGING_MAX_BYTES + 1), 0);
+  // The previous 1 GiB boundary is now well above the canonical 64 MiB cap.
+  assert.equal(wasm.air_render_input_ensure_capacity(1 << 30), 0);
+  assert.equal(wasm.air_render_input_capacity_u32(), capBefore, 'over-cap requests leave slot capacity unchanged');
   const ok = wasm.air_render_input_ensure_capacity(4096);
   assert.notEqual(ok, 0);
-  assert.equal(ok % 4, 0);
+  assert.equal(ok % 64, 0);
+  const capAfterSmall = wasm.air_render_input_capacity_u32();
+  assert.ok(capAfterSmall >= 1024);
+  assert.equal(capAfterSmall % 16, 0);
+  // The canonical 64 MiB cap itself is accepted and reported in u32 words.
+  const capPtr = wasm.air_render_input_ensure_capacity(STAGING_MAX_BYTES);
+  assert.notEqual(capPtr, 0);
+  assert.equal(capPtr % 64, 0);
+  assert.equal(wasm.air_render_input_capacity_u32(), STAGING_MAX_BYTES / 4);
+  // One byte above the cap returns null and keeps the full slot capacity.
+  assert.equal(wasm.air_render_input_ensure_capacity(STAGING_MAX_BYTES + 1), 0);
+  assert.equal(wasm.air_render_input_ensure_capacity(0xffffffff), 0);
+  assert.equal(wasm.air_render_input_capacity_u32(), STAGING_MAX_BYTES / 4);
 });
 
 function gradientScene(gradient, styleExtra = {}) {

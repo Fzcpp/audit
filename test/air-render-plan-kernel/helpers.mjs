@@ -33,6 +33,8 @@ export const ITEM_STRIDE_FLOATS = 72;
 export const ITEM_MATRIX_STRIDE_FLOATS = 8;
 export const INSTANCE_STRIDE_FLOATS = 44;
 export const BATCH_STRIDE_U32 = 8;
+/** Canonical 64 MiB `audit-arena` cap for the shared Render input slot. */
+export const STAGING_MAX_BYTES = 64 * 1024 * 1024;
 
 export const ITEM_MATRIX_OFF = Object.freeze({
   MATRIX: 0,
@@ -616,7 +618,11 @@ export async function loadKernel() {
 function stageTables(kernel, tables) {
   const totalWords = tables.reduce((sum, words) => sum + words.length, 0);
   if (totalWords === 0) return tables.map(() => 0);
-  const basePtr = kernel.wasm.air_render_input_ensure_capacity(totalWords * 4);
+  const bytes = totalWords * 4;
+  if (bytes > STAGING_MAX_BYTES) {
+    throw new Error(`staged tables need ${bytes} bytes, above the ${STAGING_MAX_BYTES}-byte staging cap`);
+  }
+  const basePtr = kernel.wasm.air_render_input_ensure_capacity(bytes);
   if (!basePtr) throw new Error('air_render_input_ensure_capacity returned null');
   const view = new Uint32Array(kernel.wasm.memory.buffer, basePtr, totalWords);
   const pointers = [];

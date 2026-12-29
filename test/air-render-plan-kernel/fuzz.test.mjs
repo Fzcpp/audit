@@ -11,6 +11,7 @@ import {
   ITEM_STRIDE_FLOATS,
   NODE_STRIDE_U32,
   RUN_STRIDE_U32,
+  STAGING_MAX_BYTES,
   SceneBuilder,
   STYLE_STRIDE_U32,
   TRANSFORM_STRIDE_U32,
@@ -1028,16 +1029,20 @@ test('fuzz: ABI invalid handles and staging capacity edges fail closed', async (
     assert.equal(e.air_render_protocol_error_ptr(bad), 0);
     assert.equal(e.air_render_protocol_error_len(bad), 0);
   }
-  // Staging capacity: monotonic growth, 0 is allowed, > 1 GiB returns null.
+  // Staging capacity: monotonic growth, 0 is allowed, > 64 MiB returns null.
   const capBefore = e.air_render_input_capacity_u32();
   const ptrZero = e.air_render_input_ensure_capacity(0);
   assert.notEqual(ptrZero, 0);
   assert.ok(e.air_render_input_capacity_u32() >= capBefore);
   const ptrSmall = e.air_render_input_ensure_capacity(1024);
   assert.notEqual(ptrSmall, 0);
+  assert.equal(ptrSmall % 64, 0);
   assert.ok(e.air_render_input_capacity_u32() >= 256);
   const capAfterSmall = e.air_render_input_capacity_u32();
-  assert.equal(e.air_render_input_ensure_capacity((1 << 30) + 1), 0);
+  assert.equal(capAfterSmall % 16, 0, 'slot capacity is 64-byte aligned in u32 words');
+  assert.equal(e.air_render_input_ensure_capacity(STAGING_MAX_BYTES + 1), 0);
+  assert.equal(e.air_render_input_ensure_capacity(STAGING_MAX_BYTES + 4), 0);
+  assert.equal(e.air_render_input_ensure_capacity(1 << 30), 0);
   assert.equal(e.air_render_input_ensure_capacity(0xffffffff), 0);
   assert.equal(e.air_render_input_capacity_u32(), capAfterSmall, 'over-cap request leaves staging capacity unchanged');
   // Zero-byte request returns a non-null pointer.

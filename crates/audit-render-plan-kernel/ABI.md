@@ -332,12 +332,21 @@ Handle table is a thread-local `RefCell<Vec<Option<RenderSession>>>`; handle
 
 ### Input staging
 
-- `air_render_input_ensure_capacity(bytes) -> ptr`: grows a persistent u32
-  staging buffer capped at 1 GiB, returns a 4-byte-aligned pointer in wasm
-  memory, or null (0) when `bytes` exceeds the cap (u64 word math, no wasm32
-  wrap) or when the allocation cannot be reserved. The host must re-create
-  views on `memory.buffer` after every call that can grow memory.
-- `air_render_input_capacity_u32() -> u32`
+- Input staging lives in the shared `audit-arena` thread-local singleton
+  Render slot (slot 3, 64-byte aligned, `ARENA_MAX_BYTES` = 64 MiB total arena
+  cap fail-closed). `air_render_input_ensure_capacity(bytes) -> ptr` calls
+  `stage_ensure(RENDER_SLOT, bytes)`: it resets only the Render slot cursor
+  (every call stages a fresh region at the slot base; the other three slots
+  keep their cursors and staged bytes), grows the Render slot capacity under
+  the 64 MiB total arena cap, and returns the 64-byte-aligned slot base
+  pointer in wasm memory. It returns null (0) when `bytes` exceeds the 64 MiB
+  canonical cap (`MAX_STAGE_BYTES` = `ARENA_MAX_BYTES`), when the total arena
+  cap or the allocation fails, leaving layout, capacities and cursors
+  unchanged. The host must re-create views on `memory.buffer` after every call
+  that can grow memory.
+- `air_render_input_capacity_u32() -> u32` reports the Render slot capacity in
+  u32 words (64-byte-aligned slot capacity / 4, so a multiple of 16 words);
+  an over-cap null return leaves it unchanged.
 - Input table pointers passed to the `set_*` exports must be non-null and
   4-byte aligned when their word count is non-zero, and the whole
   `[ptr, ptr + count * 4)` range must lie inside the wasm linear memory;
@@ -575,10 +584,12 @@ this crate as a path/rlib dependency and calls
   `air_render_*` functions plus the single linker-emitted `memory`,
   `__data_end` and `__heap_base`. The rlib defines no memory, no
   `#[export_name]`, no `static mut`, and `core_embed` adds no `#[no_mangle]`
-  symbols of its own; all kernel state lives in the const-initialized
-  `thread_local` `RefCell` tables in `wasm_abi.rs`. Linking multiple kernels
-  into one cdylib therefore yields one shared memory and disjoint export
-  namespaces (`air_render_*` / `air_layout_*` / `air_style_*` / `fs_*`).
+  symbols of its own; session state lives in the const-initialized
+  `thread_local` `RefCell` session table in `wasm_abi.rs` and input staging
+  lives in the shared `audit-arena` thread-local singleton Render slot.
+  Linking multiple kernels into one cdylib therefore yields one shared memory,
+  one shared arena per thread and disjoint export namespaces (`air_render_*` /
+  `air_layout_*` / `air_style_*` / `fs_*`).
 - `core_embed` API: `NAMESPACE_PREFIX = "air_render_"`, `ABI_VERSION = 3`,
   `EXPORT_FUNCTION_COUNT = 43`, `WASM_EXPORT_COUNT = 46`,
   `WASM_IMPORT_COUNT = 0`, `NON_FUNCTION_EXPORT_NAMES`, sorted
@@ -624,8 +635,11 @@ wasm32 and turn the `children-range-out-of-bounds` protocol error into an
 out-of-range slice trap); the `set_*` staging copy validates that the pointer
 range lies inside wasm linear memory before slicing (out-of-memory aligned
 pointers return `STATUS_INVALID_ARGUMENT` instead of trapping); staging growth
-uses `Vec::try_reserve` so an allocation failure returns null instead of
-aborting.
+originally used `Vec::try_reserve` so an allocation failure returns null
+instead of aborting. M177 replaced that staging `Vec` with the shared
+`audit-arena` singleton Render slot (`stage_ensure`, which reserves backing
+storage with `try_reserve_exact`); the fail-closed null return and the
+canonical 64 MiB arena cap are preserved.
 
 Provenance (M127, 2026-12-29): committed `dist/audit_render_plan_kernel.wasm`
 is 122,163 B, sha256
@@ -642,3 +656,17 @@ so its blob differs from the M70 artifact (121,888 B, sha256
 artifact (M41): 116,355 B, sha256
 `7f56c7cd614d11a6dc837d3c91a6491171bb22231a38ded0cfab949df3374ddb`, 39 function
 exports.
+
+Input staging moved onto the shared `audit-arena` singleton (M177, 2026-12-30):
+`air_render_input_ensure_capacity(bytes)` calls `stage_ensure(RENDER_SLOT,
+bytes)` and `air_render_input_capacity_u32()` reports the Render slot capacity
+in u32 words (`capacity / 4`, 64-byte aligned so a multiple of 16 words);
+`MAX_STAGE_BYTES` is the canonical `ARENA_MAX_BYTES` (64 MiB) and over-cap
+requests return null with layout, capacities and cursors unchanged. Export
+count stays 46 (43 functions + `memory` / `__data_end` / `__heap_base`) with 0
+imports and unchanged signatures. Committed
+`dist/audit_render_plan_kernel.wasm` is 124,728 B, sha256
+`ff173f4164172ad580859698455bbfb63486b8e39fe85ef6b2f034a4cae7a31d`; two fresh
+`CARGO_TARGET_DIR` offline `--locked` release rebuilds were byte-identical
+(same sha256; size/sha are provenance only — no exact pin is asserted by
+tests).

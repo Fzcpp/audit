@@ -3,8 +3,11 @@
 //! All exports are `extern "C"` with u32/f32/pointers only; no imports, no
 //! panics across FFI (inputs are validated before slicing). Handle table is a
 //! thread-local `RefCell<Vec<Option<RenderSession>>>`; handle 0 is invalid.
+//! Input staging uses the shared `audit-arena` singleton Render slot.
 
 use std::cell::RefCell;
+
+use audit_arena::{capacity, stage_ensure, ARENA_MAX_BYTES, RENDER_SLOT};
 
 use crate::session::RenderSession;
 use crate::{
@@ -16,50 +19,45 @@ use crate::{
 
 thread_local! {
     static SESSIONS: RefCell<Vec<Option<RenderSession>>> = const { RefCell::new(Vec::new()) };
-    static INPUT_STAGE: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
 }
 
-/// Upper bound for the shared input staging buffer (1 GiB). Requests above
-/// the cap return null instead of attempting an unbounded allocation.
-pub const MAX_STAGE_BYTES: u64 = 1 << 30;
+/// Upper bound for the shared input staging buffer: the canonical
+/// `audit-arena` 64 MiB total arena cap (`ARENA_MAX_BYTES`). Requests above the
+/// cap return null instead of attempting an unbounded allocation and leave the
+/// Render slot layout, capacities and cursors unchanged.
+pub const MAX_STAGE_BYTES: u64 = ARENA_MAX_BYTES as u64;
 
-/// Touch the thread-local session and staging tables so an embedding
-/// `core_embed::init` call initializes them on the current thread without
-/// allocating or clearing live sessions.
+/// Touch the thread-local session table so an embedding `core_embed::init`
+/// call initializes it on the current thread without allocating or clearing
+/// live sessions. The shared `audit-arena` singleton backing input staging is
+/// initialized lazily on the first staging/capacity call on the thread.
 pub(crate) fn ensure_thread_local_state() {
     SESSIONS.with(|_| {});
-    INPUT_STAGE.with(|_| {});
 }
 
-/// Grow the shared u32-aligned input staging buffer to at least `bytes`
-/// bytes and return its pointer in wasm linear memory. The host copies one
-/// input table here and immediately hands the pointer to the matching
-/// `air_render_set_*` export (which copies it into the session). Returns null
-/// for byte counts above `MAX_STAGE_BYTES` or when the allocation cannot be
-/// reserved; u64 arithmetic keeps the word count exact on wasm32.
+/// Stage `bytes` in the shared `audit-arena` singleton Render slot (slot 3,
+/// 64-byte aligned) and return the slot base pointer in wasm linear memory.
+/// `stage_ensure` resets only the Render slot cursor, grows the slot capacity
+/// under the 64 MiB total arena cap fail-closed, and returns the slot base
+/// pointer. The host copies one input table here and immediately hands the
+/// pointer to the matching `air_render_set_*` export (which copies it into the
+/// session). Returns null for byte counts above `MAX_STAGE_BYTES` or when the
+/// arena cap/allocation fails; layout, capacities and cursors are then
+/// unchanged.
 #[no_mangle]
 pub extern "C" fn air_render_input_ensure_capacity(bytes: u32) -> *mut u8 {
-    let total_bytes = bytes as u64;
-    if total_bytes > MAX_STAGE_BYTES {
+    if bytes as u64 > MAX_STAGE_BYTES {
         return std::ptr::null_mut();
     }
-    let words = ((total_bytes + 3) / 4) as usize;
-    INPUT_STAGE.with(|cell| {
-        let mut stage = cell.borrow_mut();
-        if stage.len() < words {
-            let additional = words - stage.len();
-            if stage.try_reserve(additional).is_err() {
-                return std::ptr::null_mut();
-            }
-            stage.resize(words, 0);
-        }
-        stage.as_mut_ptr() as *mut u8
-    })
+    match stage_ensure(RENDER_SLOT, bytes as usize) {
+        Ok(ptr) => ptr,
+        Err(_) => std::ptr::null_mut(),
+    }
 }
 
 #[no_mangle]
 pub extern "C" fn air_render_input_capacity_u32() -> u32 {
-    INPUT_STAGE.with(|cell| cell.borrow().len() as u32)
+    (capacity(RENDER_SLOT) / core::mem::size_of::<u32>()) as u32
 }
 
 fn with_session<R>(handle: u32, f: impl FnOnce(&mut RenderSession) -> R) -> Option<R> {
