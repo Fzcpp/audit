@@ -61,8 +61,9 @@ const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
 const AUDIT_ROOT = path.resolve(TEST_DIR, '..', '..');
 const LAYOUT_WASM_PATH = path.join(AUDIT_ROOT, 'crates', 'audit-layout-kernel', 'dist', 'audit_layout_kernel.wasm');
 const FONT_WASM_PATH = path.join(AUDIT_ROOT, 'crates', 'audit-font-shaper', 'dist', 'audit_font_shaper.wasm');
-const CORE_WASM_PATH = path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist', 'audit_core.wasm');
-const CORE_BR_WASM_PATH = path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist', 'audit_core.wasm.br');
+const CORE_WASM_PATH = path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist-v2', 'audit_core.wasm');
+const CORE_BR_WASM_PATH = path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist-v2', 'audit_core.wasm.br');
+const CORE_WASM_EXPORT_COUNT = WebAssembly.Module.exports(new WebAssembly.Module(fs.readFileSync(CORE_WASM_PATH))).length;
 const WX_ENTRY_SRC_PATH = path.join(AUDIT_ROOT, 'src', 'platform', 'wx', 'wx-entry.mjs');
 
 const FIXTURE_HTML = [
@@ -903,7 +904,7 @@ test('M1491 (a) canonical subpackage layout: tiny main launcher, audit-engine + 
     assert.equal(built.buildInfo.wasmFiles.length, 2);
     assert.equal(built.buildInfo.auditWasm.stagingMode, 'core');
     assert.equal(built.buildInfo.auditCore.validated, true);
-    assert.equal(built.buildInfo.auditCore.exports, 112);
+    assert.equal(built.buildInfo.auditCore.exports, 157);
     assert.equal(built.buildInfo.auditCore.imports, 0);
     assert.equal(built.buildInfo.auditCore.br.matchesPlain, true);
     for (const [logicalName, distPath, canonical] of [
@@ -1130,14 +1131,14 @@ test('M1491 (b) engine bundle + createWxEntry().bootGame() renders AIR1 frames i
       assert.equal(controller.platform.getScreenCanvas(), env.state.screenCanvas);
 
       // Unified core loaded once from the audit-wasm subpackage path; the same
-      // exports feed font (audit-core 112 exports) and layout.
+      // exports feed font (audit-core ABI v2 157 exports) and layout.
       assert.ok(env.state.wasmCalls.includes(WX_ENTRY_AUDIT_CORE_WASM_PATHS.core), `core must load from ${WX_ENTRY_AUDIT_CORE_WASM_PATHS.core}: ${env.state.wasmCalls.join(',')}`);
       assert.equal(controller.coreWasm.path, WX_ENTRY_AUDIT_CORE_WASM_PATHS.core);
       assert.equal(controller.coreWasm.profile, 'audit-core');
-      assert.equal(controller.coreWasm.exportCount, 112);
+      assert.equal(controller.coreWasm.exportCount, CORE_WASM_EXPORT_COUNT);
       assert.equal(controller.fontWasm.path, WX_ENTRY_AUDIT_CORE_WASM_PATHS.core);
       assert.equal(controller.fontWasm.profile, 'audit-core');
-      assert.equal(controller.fontWasm.exportCount, 112);
+      assert.equal(controller.fontWasm.exportCount, CORE_WASM_EXPORT_COUNT);
       // Final form: metrics come from baked games/<id>/font.faf1 (FontAsset);
       // the legacy .ttf fontPath path is gone so no raw shaper face is opened.
       assert.equal(controller.fontWasm.openedFaces.length, 0);

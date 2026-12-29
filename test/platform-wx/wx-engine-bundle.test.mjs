@@ -161,8 +161,8 @@ function makeCorePair(tmp) {
   fs.mkdirSync(dir, { recursive: true });
   const core = path.join(dir, 'audit_core.wasm');
   const coreBr = path.join(dir, 'audit_core.wasm.br');
-  const coreBytes = fs.readFileSync(path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist', 'audit_core.wasm'));
-  const coreBrBytes = fs.readFileSync(path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist', 'audit_core.wasm.br'));
+  const coreBytes = fs.readFileSync(path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist-v2', 'audit_core.wasm'));
+  const coreBrBytes = fs.readFileSync(path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist-v2', 'audit_core.wasm.br'));
   fs.writeFileSync(core, coreBytes);
   fs.writeFileSync(coreBr, coreBrBytes);
   return { core, coreBr, coreBytes: coreBytes.length, coreBrBytes: coreBrBytes.length };
@@ -481,7 +481,7 @@ test('M1491 bundle: attachGlobalKey exposes the export namespace on globalThis/G
   });
 });
 
-test('M1491 real engine bundle: AIR1 export surface, 94-module pruned closure, size bounds, ES2018 + scan clean, locked-vm load', () => {
+test('M1491/M232 real engine bundle: AIR1 export surface, 102-module pruned closure (105 loaded), size bounds, ES2018 + scan clean, locked-vm load', () => {
   const bundle = getRealEngineBundle();
   assert.equal(bundle.schemaVersion, ENGINE_BUNDLE_SCHEMA_VERSION);
   assert.equal(bundle.targetEcmaVersion, 2018);
@@ -496,13 +496,14 @@ test('M1491 real engine bundle: AIR1 export surface, 94-module pruned closure, s
   // Phase E closure with Phase B runtime v2 emission (resolver statically
   // reaches style-record-v2-emit + style-record-v2 + style-side-tables-core;
   // the validating/codec/schema side-table modules stay out of the graph):
-  // 98 loaded modules, 3 pure-barrel-only modules pruned, 95 bundled
+  // M232: 105 loaded modules (M226 hit1-pack/hit-core-adapter + air-kernel-core
+  // core-loader/capability-router), 3 pure-barrel-only modules pruned, 102 bundled
   // (+1 loaded/bundled during M171: src/air-font/font-core-adapter.mjs is the
   // single canonical fs_* adapter now imported by font-shaper.mjs and
   // wx-air-font.mjs; re-pinned after re-measuring this tree).
-  assert.equal(bundle.loadedModuleCount, 98);
+  assert.equal(bundle.loadedModuleCount, 105);
   assert.equal(bundle.prunedModuleCount, 3);
-  assert.equal(bundle.moduleCount, 95, `real engine closure must be 95 modules, got ${bundle.moduleCount}`);
+  assert.equal(bundle.moduleCount, 102, `real engine closure must be 102 modules, got ${bundle.moduleCount}`);
   assert.equal(bundle.attachGlobalKey, ENGINE_BUNDLE_GLOBAL_KEY);
 
   // Budget: engine bundle is the audit-engine normal subpackage root game.js.
@@ -532,6 +533,10 @@ test('M1491 real engine bundle: AIR1 export surface, 94-module pruned closure, s
     'src/air-runtime/runtime.mjs',
     'src/air-vnode/html-builder.mjs',
     'src/air-input/bridge.mjs',
+    'src/air-input/hit1-pack.mjs',
+    'src/air-input/hit-core-adapter.mjs',
+    'src/air-kernel-core/core-loader.mjs',
+    'src/air-kernel-core/capability-router.mjs',
     'src/air-font/font-shaper.mjs',
     'src/air-font/font-core-adapter.mjs',
     // Phase B runtime emission: resolver -> emitter -> core (validate/codec/schema excluded below).
@@ -708,7 +713,7 @@ test('M1491/M186 build: engine bundle lands at audit-engine/game.js, unified cor
     assert.equal(WX_ENTRY_AUDIT_CORE_WASM_PATHS.coreBr, 'audit-wasm/audit_core.wasm.br');
     assert.equal(built.buildInfo.auditWasm.stagingMode, 'core');
     assert.equal(built.buildInfo.auditCore.validated, true);
-    assert.equal(built.buildInfo.auditCore.exports, 112);
+    assert.equal(built.buildInfo.auditCore.exports, WebAssembly.Module.exports(new WebAssembly.Module(fs.readFileSync(path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist-v2', 'audit_core.wasm')))).length);
     assert.equal(built.buildInfo.auditCore.imports, 0);
     assert.equal(built.buildInfo.auditCore.br.matchesPlain, true);
     assert.equal(fs.existsSync(path.join(outDir, 'audit-wasm', 'audit_layout_kernel.wasm')), false, 'retired layout kernel must not be staged');
@@ -1015,8 +1020,8 @@ test('M1491 --force/marker: engine subpackages respect unmarked-dir guard, prese
     assert.ok(fs.existsSync(path.join(outAbs, WX_BUILD_MARKER_FILE)));
     assert.ok(fs.existsSync(path.join(outAbs, 'audit-engine', 'game.js')));
     // Engine bundle intent auto-stages the unified audit core (+ .wasm.br twin) into audit-wasm (M186 policy).
-    const coreDist = path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist', 'audit_core.wasm');
-    const coreBrDist = path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist', 'audit_core.wasm.br');
+    const coreDist = path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist-v2', 'audit_core.wasm');
+    const coreBrDist = path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist-v2', 'audit_core.wasm.br');
     assert.deepEqual(fs.readFileSync(path.join(outAbs, 'audit-wasm', 'audit_core.wasm')), fs.readFileSync(coreDist));
     assert.deepEqual(fs.readFileSync(path.join(outAbs, 'audit-wasm', 'audit_core.wasm.br')), fs.readFileSync(coreBrDist));
     assert.equal(fs.existsSync(path.join(outAbs, 'audit-wasm', 'audit_layout_kernel.wasm')), false, 'legacy layout kernel must not be staged by default');
@@ -1069,8 +1074,8 @@ test('ADR-029: a >4 MiB engine bundle passes (normal subpackage uncapped); offic
 
 test('budget scope after ADR-029: real probe package keeps main tiny, audit-engine normal subpackage uncapped, official limits unchanged', () => {
   withTempDir('audit-wx-budget-probe-', (tmp) => {
-    const coreWasm = path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist', 'audit_core.wasm');
-    const coreBrWasm = path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist', 'audit_core.wasm.br');
+    const coreWasm = path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist-v2', 'audit_core.wasm');
+    const coreBrWasm = path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist-v2', 'audit_core.wasm.br');
     const probeFont = path.join(tmp, 'arial.ttf');
     fs.writeFileSync(probeFont, Buffer.alloc(1045956));
     const outDir = path.join(tmp, 'out', 'budget-probe');

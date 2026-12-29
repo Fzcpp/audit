@@ -1,5 +1,5 @@
 // M424: wx wasm loader 单测（L1-static-host-shim 口径）。
-// 覆盖：112 导出统一 audit-core profile（107 命名空间 + 2 core ABI + memory + 2 globals）与 committed core dist 对拍、包路径守卫负例矩阵、
+// 覆盖：统一 audit-core ABI v2 profile（152 命名空间 + 2 可选附加 render 导出 + 2 core ABI + memory + 2 globals = 159 allowed / 155 required）与 committed dist-v2 core 对拍、包路径守卫负例矩阵、
 // 假 WXWebAssembly 的 {instance}/直接 instance 两种返回形态（同步与 Promise）、
 // arrayBuffer + instantiate 字节兜底（非标准 wx fetch 只认 arrayBuffer()）、
 // 导出缺失/类型不符 fail-closed、明确错误码与 default host 适配。
@@ -31,7 +31,8 @@ import * as indexExports from '../../src/platform/wx/index.mjs';
 
 const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
 const AUDIT_ROOT = path.resolve(TEST_DIR, '..', '..');
-const CORE_WASM_PATH = path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist', 'audit_core.wasm');
+const CORE_WASM_PATH = path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist-v2', 'audit_core.wasm');
+const CORE_WASM_EXPORT_COUNT = WebAssembly.Module.exports(new WebAssembly.Module(fs.readFileSync(CORE_WASM_PATH))).length;
 
 function makeFakeExports(names) {
   const out = {};
@@ -58,16 +59,16 @@ function makeHost(impl) {
 
 const isLoaderError = (code) => (e) => e instanceof WxWasmLoaderError && e.code === code && e.errCode === code;
 
-test('export profiles: only the 112-export audit-core profile exists and it matches committed core dist export names', () => {
+test('export profiles: only the audit-core profile exists (159 allowed / 155 required) and it matches committed dist-v2 core export names', () => {
   assert.equal(WX_WASM_LOADER_SCHEMA_VERSION, 'audit-wx-wasm-loader/1');
   assert.equal(WX_WASM_LOADER_EVIDENCE_LAYER, 'L1-static-host-shim');
 
   assert.ok(Array.isArray(AUDIT_CORE_EXPORTS));
   assert.ok(Array.isArray(AUDIT_CORE_REQUIRED_EXPORTS));
-  assert.equal(AUDIT_CORE_EXPORTS.length, 112, 'unified core exports 112 names (109 functions + memory + 2 globals)');
-  assert.equal(AUDIT_CORE_REQUIRED_EXPORTS.length, 110, '110 required (109 functions + memory)');
-  assert.equal(new Set(AUDIT_CORE_EXPORTS).size, 112);
-  assert.equal(new Set(AUDIT_CORE_REQUIRED_EXPORTS).size, 110);
+  assert.equal(AUDIT_CORE_EXPORTS.length, 159, 'unified core allowed surface: 152 namespace + 2 optional additive render + 2 core ABI + memory + 2 globals');
+  assert.equal(AUDIT_CORE_REQUIRED_EXPORTS.length, 155, '155 required (152 namespace + 2 core ABI + memory)');
+  assert.equal(new Set(AUDIT_CORE_EXPORTS).size, 159);
+  assert.equal(new Set(AUDIT_CORE_REQUIRED_EXPORTS).size, 155);
   for (const name of AUDIT_CORE_REQUIRED_EXPORTS) {
     assert.ok(AUDIT_CORE_EXPORTS.includes(name), `required export ${name} must be in full list`);
   }
@@ -80,14 +81,17 @@ test('export profiles: only the 112-export audit-core profile exists and it matc
   assert.ok(Object.isFrozen(WASM_EXPORT_PROFILES));
   assert.equal(coreProfile.exportNames, AUDIT_CORE_EXPORTS);
   assert.equal(coreProfile.requiredExports, AUDIT_CORE_REQUIRED_EXPORTS);
-  assert.equal(coreProfile.expectedExportCount, 112);
+  assert.equal(coreProfile.expectedExportCount, 159);
   assert.equal(coreProfile.rejectUnexpectedExports, true);
   assert.equal(WASM_EXPORT_PROFILES['audit-layout-kernel'], undefined);
   assert.equal(WASM_EXPORT_PROFILES['audit-font-shaper'], undefined);
 
   const mod = new WebAssembly.Module(fs.readFileSync(CORE_WASM_PATH));
   const actual = WebAssembly.Module.exports(mod).map((e) => e.name).sort();
-  assert.deepEqual(actual, [...AUDIT_CORE_EXPORTS].sort(), 'audit-core profile must match committed core dist exports exactly');
+  assert.equal(new Set(actual).size, actual.length, 'committed dist-v2 exports are unique');
+  assert.ok(CORE_WASM_EXPORT_COUNT === 157 || CORE_WASM_EXPORT_COUNT === 159, `committed dist-v2 export count ${CORE_WASM_EXPORT_COUNT}`);
+  for (const name of AUDIT_CORE_REQUIRED_EXPORTS) assert.ok(actual.includes(name), 'committed dist-v2 carries required export ' + name);
+  for (const name of actual) assert.ok(AUDIT_CORE_EXPORTS.includes(name), 'committed dist-v2 export ' + name + ' is inside the pinned allowed surface');
 });
 
 test('path guard accepts only clean relative .wasm/.wasm.br package paths (fail-closed rejects)', async () => {
@@ -182,8 +186,8 @@ test('fake WXWebAssembly: {instance} and direct instance shapes (sync + Promise)
   assert.equal(res1.module, fakeModule);
   assert.equal(res1.validatedExports, true);
   assert.equal(res1.profile, 'audit-core');
-  assert.equal(res1.expectedExports.length, 110);
-  assert.equal(res1.exportCount, 110);
+  assert.equal(res1.expectedExports.length, 155);
+  assert.equal(res1.exportCount, 155);
   assert.deepEqual([...res1.exportNames].sort(), [...AUDIT_CORE_REQUIRED_EXPORTS].sort());
   assert.equal(res1.hostKind, 'injected');
   assert.equal(res1.hostSource, 'options.host');
@@ -210,7 +214,7 @@ test('fake WXWebAssembly: {instance} and direct instance shapes (sync + Promise)
   assert.equal(res4.instance, inner);
   assert.equal(asyncWrap.calls[0][1], imports);
 
-  // 112 导出完整列表（107 命名空间 + 2 core ABI + memory + 2 个内部 global）也要能作为 expectedExports 通过
+  // 159 allowed 完整列表（152 命名空间 + 2 可选附加 render + 2 core ABI + memory + 2 个内部 global）也要能作为 expectedExports 通过
   const fullExports = makeFakeExports(AUDIT_CORE_EXPORTS);
   const fullHost = makeHost(() => ({ instance: { exports: fullExports } }));
   const res5 = await instantiateWxWasm('audit_layout_kernel.wasm', {
@@ -218,10 +222,10 @@ test('fake WXWebAssembly: {instance} and direct instance shapes (sync + Promise)
     profile: 'audit-core',
     expectedExports: AUDIT_CORE_EXPORTS,
   });
-  assert.equal(res5.exportCount, 112);
+  assert.equal(res5.exportCount, 159);
   assert.ok(res5.exportNames.includes('__data_end'));
   assert.ok(res5.exportNames.includes('__heap_base'));
-  assert.equal(res5.expectedExports.length, 112);
+  assert.equal(res5.expectedExports.length, 159);
 });
 
 test('default host adaptation prefers WXWebAssembly and uses WebAssembly byte mode when only standard host exists', async () => {
@@ -263,7 +267,7 @@ test('default host adaptation prefers WXWebAssembly and uses WebAssembly byte mo
   assert.equal(res.mode, 'bytes');
   assert.equal(res.usedByteFallback, false);
   assert.equal(res.validatedExports, true);
-  assert.equal(res.exportCount, 112);
+  assert.equal(res.exportCount, CORE_WASM_EXPORT_COUNT);
   assert.equal(typeof res.exports.air_layout_relayout, 'function');
   assert.ok(res.exports.memory.buffer.byteLength > 0);
 
@@ -380,7 +384,7 @@ test('byte fallback: path failure falls back to arrayBuffer+instantiate via fetc
   assert.equal(res3.usedByteFallback, true);
   assert.equal(res3.hostSource, 'WebAssembly');
   assert.equal(res3.hostKind, 'webassembly');
-  assert.equal(res3.exportCount, 112);
+  assert.equal(res3.exportCount, CORE_WASM_EXPORT_COUNT);
   assert.equal(typeof res3.exports.fs_parse_face, 'function');
   assert.equal(res3.validatedExports, true);
 

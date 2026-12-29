@@ -23,7 +23,7 @@ import {
 } from '../../tools/wx-build/build-wx.mjs';
 import { WX_ENTRY_AUDIT_CORE_WASM_PATHS } from '../../src/platform/wx/wx-entry.mjs';
 import * as wxEntryModule from '../../src/platform/wx/wx-entry.mjs';
-import { cleanPackageWasmPath } from '../../src/platform/wx/wx-wasm-loader.mjs';
+import { AUDIT_CORE_EXPORTS, cleanPackageWasmPath } from '../../src/platform/wx/wx-wasm-loader.mjs';
 import {
   AUDIT_CORE_WASM_PACKAGE_PATHS,
   evaluateWxPackageSizes,
@@ -35,8 +35,9 @@ import * as gateModule from '../../tools/wx-package-gate/package-gate.mjs';
 
 const AUDIT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 const FONT_DIST = path.join(AUDIT_ROOT, 'crates', 'audit-font-shaper', 'dist', 'audit_font_shaper.wasm');
-const CORE_DIST = path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist', 'audit_core.wasm');
-const CORE_BR_DIST = path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist', 'audit_core.wasm.br');
+const CORE_DIST = path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist-v2', 'audit_core.wasm');
+const CORE_BR_DIST = path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist-v2', 'audit_core.wasm.br');
+const CORE_DIST_EXPORT_COUNT = WebAssembly.Module.exports(new WebAssembly.Module(fs.readFileSync(CORE_DIST))).length;
 const MiB = 1024 * 1024;
 
 function sha256Hex(bytes) {
@@ -88,11 +89,11 @@ test('M186 default staging stages ONLY the unified audit_core.wasm + .wasm.br tw
     assert.ok(buildInfo.auditCore, 'buildInfo.auditCore must record the validated core pair');
     assert.equal(buildInfo.auditCore.validated, true);
     assert.equal(buildInfo.auditCore.profile, 'audit-core');
-    assert.equal(buildInfo.auditCore.exports, 112);
-    assert.equal(buildInfo.auditCore.expectedExports, 112);
+    assert.equal(buildInfo.auditCore.exports, CORE_DIST_EXPORT_COUNT);
+    assert.equal(buildInfo.auditCore.expectedExports, AUDIT_CORE_EXPORTS.length);
     assert.equal(buildInfo.auditCore.imports, 0);
-    assert.equal(buildInfo.auditCore.abiVersion, 1);
-    assert.equal(buildInfo.auditCore.capabilities, 0x7e);
+    assert.equal(buildInfo.auditCore.abiVersion, 2);
+    assert.equal(buildInfo.auditCore.capabilities, 0xffe);
     assert.equal(buildInfo.auditCore.br.matchesPlain, true);
 
     const coreSrc = fs.readFileSync(CORE_DIST);
@@ -488,11 +489,11 @@ test('M186 validateAuditCoreArtifact: real committed pair passes; fake wasm / ba
   const br = fs.readFileSync(CORE_BR_DIST);
   const ok = validateAuditCoreArtifact(core, br);
   assert.equal(ok.profile, 'audit-core');
-  assert.equal(ok.exportCount, 112);
-  assert.equal(ok.expectedExportCount, 112);
+  assert.equal(ok.exportCount, CORE_DIST_EXPORT_COUNT);
+  assert.equal(ok.expectedExportCount, AUDIT_CORE_EXPORTS.length);
   assert.equal(ok.importCount, 0);
-  assert.equal(ok.abiVersion, 1);
-  assert.equal(ok.capabilities, 0x7e);
+  assert.equal(ok.abiVersion, 2);
+  assert.equal(ok.capabilities, 0xffe);
   assert.equal(ok.decompressedBytes, core.byteLength);
 
   const isCode = (code) => (e) => e instanceof WxBuildError && e.code === code;
@@ -511,7 +512,7 @@ test('M186 validateAuditCoreArtifact: real committed pair passes; fake wasm / ba
     () => validateAuditCoreArtifact(core, Buffer.from('definitely-not-brotli', 'utf8')),
     isCode('WX_BUILD_AUDIT_CORE_BR_INVALID'),
   );
-  // Valid standalone font shaper wasm (18 exports, not 112) fails the core export contract.
+  // Valid standalone font shaper wasm (18 exports, not 157) fails the core export contract.
   const font = fs.readFileSync(FONT_DIST);
   assert.throws(
     () => validateAuditCoreArtifact(font, brotliCompressSync(font)),
@@ -538,7 +539,7 @@ test('M186 core override without a matching br twin fails plan fail-closed befor
         auditWasmOverrides: { core: fakeCore, coreBr: fakeBr },
       }),
       (e) => e instanceof WxBuildError && (e.code === 'WX_BUILD_AUDIT_CORE_EXPORTS' || e.code === 'WX_BUILD_AUDIT_CORE_INVALID'),
-      'stub core override must fail the build-time 112-export validation',
+      'stub core override must fail the build-time audit-core export validation',
     );
     assert.equal(fs.existsSync(path.join(tmp, 'out')), false, 'failed plan must not create output');
   });

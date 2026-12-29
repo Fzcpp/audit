@@ -39,8 +39,8 @@ import {
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const AUDIT_ROOT = path.resolve(HERE, '..', '..');
-const CORE_DIST = path.join(AUDIT_ROOT, 'crates/audit-core/dist/audit_core.wasm');
-const CORE_BR_DIST = path.join(AUDIT_ROOT, 'crates/audit-core/dist/audit_core.wasm.br');
+const CORE_DIST = path.join(AUDIT_ROOT, 'crates/audit-core/dist-v2/audit_core.wasm');
+const CORE_BR_DIST = path.join(AUDIT_ROOT, 'crates/audit-core/dist-v2/audit_core.wasm.br');
 
 const MANIFEST = {
   subpackages: [
@@ -50,6 +50,7 @@ const MANIFEST = {
 };
 const CORE_PATH = AUDIT_CORE_WASM_PACKAGE_PATHS.core;
 const CORE_BR_PATH = AUDIT_CORE_WASM_BR_PACKAGE_PATHS['core-br'];
+const COMMITTED_CORE_EXPORT_COUNT = WebAssembly.Module.exports(new WebAssembly.Module(fs.readFileSync(CORE_DIST))).length;
 
 function loadPrimaryWasm() {
   return {
@@ -190,7 +191,7 @@ test('M92 validateWasmModuleFinalForm: real core dist passes; stubs/corrupt/impo
   const coreVerdict = validateWasmModuleFinalForm(core, AUDIT_WASM_FINAL_FORM.core);
   assert.equal(coreVerdict.pass, true, coreVerdict.message);
   assert.equal(coreVerdict.importCount, 0);
-  assert.equal(coreVerdict.exportCount, AUDIT_CORE_EXPORTS.length);
+  assert.equal(coreVerdict.exportCount, COMMITTED_CORE_EXPORT_COUNT);
 
   // Zero-filled stub (the classic "renamed placeholder" trap).
   const stub = validateWasmModuleFinalForm(Buffer.alloc(60000, 0), AUDIT_WASM_FINAL_FORM.core);

@@ -12,7 +12,7 @@
 //   - wx-air-host / wx-air-font / wx-wasm-loader 的运行时工具与常量
 //   - AIR1 版引擎级零模板 boot 预热 bootWxAuditEngine / createWxAuditEngineBoot
 //     （M186：经 wx-wasm-loader 的 audit-core profile 单次实例化统一
-//     audit_core.wasm[.wasm.br]，112 exports；不再默认装载两份独立
+//     audit_core.wasm[.wasm.br]，ABI v2 155 必需导出；不再默认装载两份独立
 //     layout/font wasm；不触碰模板/IR，也不依赖旧 kernel 会话或旧字体封装）
 //
 // 注意：wx-entry.mjs 本身不 import wx-air-boot（避免与 wx-wasm-loader ->
@@ -48,10 +48,17 @@ import {
 } from '../../src/platform/wx/wx-air-font.mjs';
 import {
   AUDIT_CORE_EXPORTS,
+  AUDIT_CORE_HIT_EXPORTS,
+  AUDIT_CORE_LAYOUT_EXPORTS,
+  AUDIT_CORE_FONT_EXPORTS,
   AUDIT_CORE_NAMESPACE_EXPORTS,
   AUDIT_CORE_REQUIRED_EXPORTS,
   WASM_EXPORT_PROFILES,
+  WX_WASM_CORE_ABI_VERSION,
+  WX_WASM_CORE_CAPABILITY_BITS,
+  WX_WASM_CORE_CAPABILITY_MASK,
   WX_WASM_CORE_PROFILE,
+  WX_WASM_CORE_REQUIRED_CAPABILITY_MASK,
   WX_WASM_ERROR_CODES,
   WX_WASM_LOADER_EVIDENCE_LAYER,
   WX_WASM_LOADER_SCHEMA_VERSION,
@@ -59,6 +66,7 @@ import {
   cleanPackageWasmPath,
   instantiateWxWasm,
   loadWxCoreWasm,
+  selectCoreNamespaceExports,
   validateWasmExports,
   verifyCoreWasmAbi,
 } from '../../src/platform/wx/wx-wasm-loader.mjs';
@@ -122,10 +130,17 @@ export {
 
 export {
   AUDIT_CORE_EXPORTS,
+  AUDIT_CORE_FONT_EXPORTS,
+  AUDIT_CORE_HIT_EXPORTS,
+  AUDIT_CORE_LAYOUT_EXPORTS,
   AUDIT_CORE_NAMESPACE_EXPORTS,
   AUDIT_CORE_REQUIRED_EXPORTS,
   WASM_EXPORT_PROFILES,
+  WX_WASM_CORE_ABI_VERSION,
+  WX_WASM_CORE_CAPABILITY_BITS,
+  WX_WASM_CORE_CAPABILITY_MASK,
   WX_WASM_CORE_PROFILE,
+  WX_WASM_CORE_REQUIRED_CAPABILITY_MASK,
   WX_WASM_ERROR_CODES,
   WX_WASM_LOADER_EVIDENCE_LAYER,
   WX_WASM_LOADER_SCHEMA_VERSION,
@@ -133,6 +148,7 @@ export {
   cleanPackageWasmPath,
   instantiateWxWasm,
   loadWxCoreWasm,
+  selectCoreNamespaceExports,
   validateWasmExports,
   verifyCoreWasmAbi,
 };
@@ -424,7 +440,7 @@ export function createWxAuditEngineBoot(options = {}) {
   const clock = resolveClock(options.clock);
   validatePrewarmOptions(options);
   // Default loader: single unified core via loadWxCoreWasm (plain .wasm first,
-  // `.wasm.br` twin fallback, strict audit-core 112-export + ABI probe). An
+  // `.wasm.br` twin fallback, strict audit-core ABI v2 profile (155 required) + ABI probe). An
   // injected options.instantiate keeps the (packagePath, loaderOptions) shape.
   const defaultInstantiate = (packagePath, loaderOptions) => loadWxCoreWasm({ ...loaderOptions, packagePath });
   const instantiate = options.instantiate === undefined ? defaultInstantiate : options.instantiate;
@@ -488,7 +504,7 @@ export function createWxAuditEngineBoot(options = {}) {
         throw new BootFailure(BOOT_PREWARM_STAGES.WASM_CORE, WX_ENGINE_BOOT_ERROR_CODES.WASM_CORE_FAILED, null, `prewarm instantiate returned no exports object (${pkgPath})`);
       }
       // Fail-closed re-validation even for injected instantiate functions:
-      // strict 112-export audit-core profile + ABI version/capability probe.
+      // strict ABI v2 audit-core profile + ABI version/capability probe.
       try {
         exportsObj = validateWasmExports(exportsObj, { profile: WX_WASM_CORE_PROFILE });
         verifyCoreWasmAbi(exportsObj, pkgPath);

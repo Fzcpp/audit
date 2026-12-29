@@ -21,7 +21,7 @@ import {
 import { WX_ENTRY_AUDIT_CORE_WASM_PATHS } from '../../src/platform/wx/wx-entry.mjs';
 
 const AUDIT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
-const CORE_DIST = path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist', 'audit_core.wasm');
+const CORE_DIST = path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist-v2', 'audit_core.wasm');
 const LOADER_SRC = fs.readFileSync(path.join(AUDIT_ROOT, 'src', 'platform', 'wx', 'wx-wasm-loader.mjs'), 'utf8');
 const BOOT_SRC = fs.readFileSync(path.join(AUDIT_ROOT, 'src', 'platform', 'wx', 'wx-air-boot.mjs'), 'utf8');
 const ENGINE_ENTRY_SRC = fs.readFileSync(path.join(AUDIT_ROOT, 'tools', 'wx-build', 'engine-entry.mjs'), 'utf8');
@@ -35,14 +35,14 @@ function fakeExports(names) {
   for (const n of names) {
     if (n === 'memory') out.memory = { buffer: new ArrayBuffer(64) };
     else if (n.startsWith('__')) out[n] = 0;
-    else if (n === 'air_core_abi_version') out[n] = () => 1;
-    else if (n === 'air_core_capabilities') out[n] = () => 0x7e;
+    else if (n === 'air_core_abi_version') out[n] = () => 2;
+    else if (n === 'air_core_capabilities') out[n] = () => 0xffe;
     else out[n] = () => 0;
   }
   return out;
 }
 
-test('M26/M223: the audit-core profile exactly matches the committed core dist (112 exports, single profile)', () => {
+test('M26/M223/M232: the audit-core profile matches the committed dist-v2 core (ABI v2, single profile)', () => {
   const coreBytes = fs.readFileSync(CORE_DIST);
   assert.ok(coreBytes.length > 0, 'core dist must exist and be non-empty');
   assert.deepEqual(
@@ -55,20 +55,26 @@ test('M26/M223: the audit-core profile exactly matches the committed core dist (
     [],
     'core dist must stay import-free (0 imports)',
   );
-  assert.deepEqual(distExports(CORE_DIST).sort(), [...AUDIT_CORE_EXPORTS].sort());
+  const distNames = distExports(CORE_DIST);
+  for (const name of AUDIT_CORE_REQUIRED_EXPORTS) assert.ok(distNames.includes(name), 'committed dist-v2 carries required export ' + name);
+  for (const name of distNames) assert.ok(AUDIT_CORE_EXPORTS.includes(name), 'committed dist-v2 export ' + name + ' is inside the pinned allowed surface');
   assert.deepEqual(Object.keys(WASM_EXPORT_PROFILES), ['audit-core']);
-  assert.equal(WASM_EXPORT_PROFILES['audit-core'].expectedExportCount, 112);
+  assert.equal(WASM_EXPORT_PROFILES['audit-core'].expectedExportCount, AUDIT_CORE_EXPORTS.length);
+  assert.equal(WASM_EXPORT_PROFILES['audit-core'].expectedExportCount, 159);
   assert.equal(WASM_EXPORT_PROFILES['audit-core'].requiredExports, AUDIT_CORE_REQUIRED_EXPORTS);
-  assert.equal(AUDIT_CORE_REQUIRED_EXPORTS.length, 110);
+  assert.equal(AUDIT_CORE_REQUIRED_EXPORTS.length, 155);
   assert.ok(AUDIT_CORE_REQUIRED_EXPORTS.includes('air_layout_set_tree_flat_styles'));
   assert.ok(AUDIT_CORE_REQUIRED_EXPORTS.includes('air_layout_register_font_asset'));
   assert.ok(AUDIT_CORE_REQUIRED_EXPORTS.includes('air_core_abi_version'));
   assert.ok(AUDIT_CORE_REQUIRED_EXPORTS.includes('air_core_capabilities'));
+  assert.ok(AUDIT_CORE_REQUIRED_EXPORTS.includes('air_hit_test'));
+  assert.ok(AUDIT_CORE_REQUIRED_EXPORTS.includes('air_anim_sample'));
+  assert.ok(AUDIT_CORE_REQUIRED_EXPORTS.includes('air_svg_serialize'));
 });
 
-test('M186/M223: wx-air-boot pins the unified 112-export audit-core profile and retired the standalone two-wasm mode', () => {
+test('M186/M223/M232: wx-air-boot pins the unified ABI v2 audit-core profile (155 required exports) and retired the standalone two-wasm mode', () => {
   assert.equal(BOOT_SRC.includes('(59 exports)'), false);
-  assert.ok(BOOT_SRC.includes('112-export'));
+  assert.ok(BOOT_SRC.includes('ABI v2'));
   assert.ok(BOOT_SRC.includes('audit-core'));
   assert.equal(BOOT_SRC.includes('WX_AIR_LAYOUT_KERNEL_PACKAGE_PATH'), false);
   assert.equal(BOOT_SRC.includes('LAYOUT_WASM_FAILED'), false);
@@ -124,7 +130,7 @@ test('M186: prewarm instantiates the single unified core through the audit-core 
   assert.ok(result.bootPrewarmMs >= result.wasmCoreMs);
   assert.equal(result.core.path, WX_ENTRY_AUDIT_CORE_WASM_PATHS.core);
   assert.equal(result.core.profile, 'audit-core');
-  assert.equal(result.core.exportCount, 112);
+  assert.equal(result.core.exportCount, AUDIT_CORE_EXPORTS.length);
   assert.equal(result.core.expectedExportCount, WASM_EXPORT_PROFILES['audit-core'].expectedExportCount);
   assert.equal(result.core.usedBrFallback, false);
   assert.equal(Object.prototype.hasOwnProperty.call(result, 'wasmLayoutMs'), false);
