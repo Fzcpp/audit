@@ -350,30 +350,47 @@ function clipRectToCanvas(raw, cw, ch) {
   return { x: x0, y: y0, width: x1 - x0, height: y1 - y0 };
 }
 
-function unionDirtyRect(acc, next, cw, ch) {
-  if (acc === FULL_DIRTY || next === FULL_DIRTY) return FULL_DIRTY;
-  if (next === null || next === undefined) return acc;
-  if (acc === null || acc === undefined) return next;
-  // `acc` is the record-owned cumulative box (never leaked: peek/consume
-  // return detached clipped copies), so fold in place instead of allocating
-  // a fresh rect for every painting call.
-  const x0 = acc.x < next.x ? acc.x : next.x;
-  const y0 = acc.y < next.y ? acc.y : next.y;
-  const x1 = acc.x + acc.width > next.x + next.width ? acc.x + acc.width : next.x + next.width;
-  const y1 = acc.y + acc.height > next.y + next.height ? acc.y + acc.height : next.y + next.height;
-  acc.x = x0;
-  acc.y = y0;
-  acc.width = x1 - x0;
-  acc.height = y1 - y0;
-  const W = Number.isFinite(cw) && cw > 0 ? cw : 0;
-  const H = Number.isFinite(ch) && ch > 0 ? ch : 0;
-  if (W > 0 && H > 0 && acc.width * acc.height > 0.5 * W * H) return FULL_DIRTY;
+// M80 round-3: scalar half of clipRectToCanvas for the dirty-accumulator
+// path. Clip `raw` into [0,W]x[0,H] (W/H already floored canvas extents)
+// and fold it into `acc` in place — zero allocations on the per-paint hot
+// path. Returns 'empty' (nothing inside), 'full' (> 50% area faults), or
+// `acc` (the folded box, whose identity the caller then owns as
+// rec.dirtyRect). The arithmetic mirrors clipping into the canvas + the
+// union fold exactly.
+function foldClippedRect(acc, raw, W, H) {
+  const x0 = Math.max(0, Math.floor(raw.x));
+  const y0 = Math.max(0, Math.floor(raw.y));
+  const x1 = Math.min(W, Math.ceil(raw.x + raw.width));
+  const y1 = Math.min(H, Math.ceil(raw.y + raw.height));
+  if (!(x1 > x0) || !(y1 > y0)) return 'empty';
+  if (W > 0 && H > 0 && (x1 - x0) * (y1 - y0) > 0.5 * W * H) return 'full';
+  if (acc === null || acc === undefined) {
+    acc = { x: x0, y: y0, width: x1 - x0, height: y1 - y0 };
+  } else {
+    const ox = acc.x;
+    const oy = acc.y;
+    const bx = ox + acc.width;
+    const by = oy + acc.height;
+    acc.x = x0 < ox ? x0 : ox;
+    acc.y = y0 < oy ? y0 : oy;
+    acc.width = (x1 > bx ? x1 : bx) - acc.x;
+    acc.height = (y1 > by ? y1 : by) - acc.y;
+  }
+  if (W > 0 && H > 0 && acc.width * acc.height > 0.5 * W * H) return 'full';
   return acc;
 }
 
 // Expand a local-space rect by the affine AABB of its four corners. A
 // non-finite transform faulted 'full'. Runs on every transformed paint op,
 // so the corner math is scalar: no temporary arrays/spreads per call.
+function isIdentityMatrixValues(a, b, c, d, e, f) {
+  return a === 1 && b === 0 && c === 0 && d === 1 && e === 0 && f === 0;
+}
+
+function isIdentityMatrix(m) {
+  return isIdentityMatrixValues(m[0], m[1], m[2], m[3], m[4], m[5]);
+}
+
 function transformRectAABB(rect, matrix) {
   if (!rect || typeof rect !== 'object') return rect;
   const a = matrix[0];
@@ -384,10 +401,28 @@ function transformRectAABB(rect, matrix) {
   const f = matrix[5];
   if (!Number.isFinite(a) || !Number.isFinite(b) || !Number.isFinite(c)
     || !Number.isFinite(d) || !Number.isFinite(e) || !Number.isFinite(f)) return FULL_DIRTY;
+  // M80 round-3: identity is the overwhelmingly common no-transform paint
+  // state; the rect already IS the device-space AABB, so hand it back
+  // untouched (the accumulator path copies only what survives clipping).
+  if (isIdentityMatrixValues(a, b, c, d, e, f)) return rect;
   const x0 = rect.x;
   const y0 = rect.y;
   const x1 = x0 + rect.width;
   const y1 = y0 + rect.height;
+  // M80 round-3: axis-aligned structures (|b|,|c| <= 1e-9) take the flat
+  // mapping — no four-corner fan-out, no Math.min/max quartets. The
+  // tolerance matches the cos(PI/2) fuzz the rotation pins already allow.
+  if (Math.abs(b) <= 1e-9 && Math.abs(c) <= 1e-9) {
+    const mx0 = a * x0 + e;
+    const mx1 = a * x1 + e;
+    const my0 = d * y0 + f;
+    const my1 = d * y1 + f;
+    const minX = mx0 < mx1 ? mx0 : mx1;
+    const maxX = mx0 < mx1 ? mx1 : mx0;
+    const minY = my0 < my1 ? my0 : my1;
+    const maxY = my0 < my1 ? my1 : my0;
+    return { x: minX, y: minY, width: maxX - minX, height: maxY - minY };
+  }
   const ax0 = a * x0 + c * y0 + e;
   const ay0 = b * x0 + d * y0 + f;
   const ax1 = a * x1 + c * y0 + e;
@@ -746,14 +781,8 @@ function registerWrappedOwner(context, owner) {
         return;
       }
       let nums = null;
-      if (args.length >= 6) {
-        const cand = args.slice(0, 6).map(safeNum);
-        if (cand.every((n) => Number.isFinite(n))) nums = cand;
-      } else if (args.length === 1 && args[0] && typeof args[0] === 'object') {
-        const o = args[0];
-        const cand = ['a', 'b', 'c', 'd', 'e', 'f'].map((k) => safePropNum(o, k));
-        if (cand.every((n) => Number.isFinite(n))) nums = cand;
-      }
+      if (args.length >= 6) nums = matrix6FromArgs(args);
+      else if (args.length === 1 && args[0] && typeof args[0] === 'object') nums = matrix6FromObject(args[0]);
       if (nums) {
         state.dirtyMatrix = nums;
         state.dirtyTransformUnknown = false;
@@ -775,10 +804,7 @@ function registerWrappedOwner(context, owner) {
       } else if (name === 'rotate') {
         const a = safeNum(args[0]);
         if (Number.isFinite(a)) local = [Math.cos(a), Math.sin(a), -Math.sin(a), Math.cos(a), 0, 0];
-      } else if (args.length >= 6) {
-        const cand = args.slice(0, 6).map(safeNum);
-        if (cand.every((n) => Number.isFinite(n))) local = cand;
-      }
+      } else if (args.length >= 6) local = matrix6FromArgs(args);
       if (local) state.dirtyMatrix = matrixMultiply(state.dirtyMatrix, local);
       else state.dirtyTransformUnknown = true;
     }
@@ -886,16 +912,10 @@ function registerWrappedOwner(context, owner) {
     if (name === 'setTransform') {
       return (...args) => {
         let m = null;
-        if (args.length >= 6) {
-          const nums = args.slice(0, 6).map(safeNum);
-          if (nums.every((n) => Number.isFinite(n))) m = nums;
-        } else if (args.length === 1 && args[0] && typeof args[0] === 'object') {
-          const o = args[0];
-          // P2-1: each property read is guarded; a throwing getter degrades
-          // to NaN so the whole setTransform is ignored, never thrown.
-          const nums = ['a', 'b', 'c', 'd', 'e', 'f'].map((k) => safePropNum(o, k));
-          if (nums.every((n) => Number.isFinite(n))) m = nums;
-        }
+        if (args.length >= 6) m = matrix6FromArgs(args);
+        // P2-1: each property read is guarded; a throwing getter degrades
+        // to NaN so the whole setTransform is ignored, never thrown.
+        else if (args.length === 1 && args[0] && typeof args[0] === 'object') m = matrix6FromObject(args[0]);
         if (m) state.matrix = m;
         return callEnhanced(name, args);
       };
@@ -996,10 +1016,8 @@ function registerWrappedOwner(context, owner) {
     if (name === 'transform') {
       return (...args) => {
         if (args.length >= 6) {
-          const nums = args.slice(0, 6).map(safeNum);
-          if (nums.every((n) => Number.isFinite(n))) {
-            state.matrix = matrixMultiply(state.matrix, nums);
-          }
+          const nums = matrix6FromArgs(args);
+          if (nums) state.matrix = matrixMultiply(state.matrix, nums);
         }
         return callEnhanced(name, args);
       };
@@ -1048,10 +1066,12 @@ function registerWrappedOwner(context, owner) {
       if (prop === '__raw') return target;
       if (prop === '__unwrappedContext') return target;
       if (prop === '__isAirCanvasContextWrapper') return true;
-      // Hot memo: bound method wrappers never change for a given mode (the
-      // host method set is fixed), so a cached closure answers without the
-      // guarded host property read on every paint/state call. State-prop names
-      // are never cached here, so the tracked-prop logic below is unaffected.
+      // Hot memo: bound method wrappers delegate through the CURRENT
+      // `target[prop]` function on every call (see the closure below),
+      // so a host method reassignment after the memo primes is still
+      // honored — the closure is stable, the delegate is live. State-prop
+      // names are never cached here, so the tracked-prop logic below is
+      // unaffected. (M80 r3: pin live-delegate semantics with tests.)
       if (state.enhance) {
         const cachedEnhanced = enhancedBound.get(prop);
         if (cachedEnhanced !== undefined) return cachedEnhanced;
@@ -1268,6 +1288,39 @@ function safeIndexNum(input, index) {
   }
 }
 
+// M80 round-3: scalar 6-component matrix reads shared by every
+// setTransform/transform/dirty-matrix site. The previous
+// `args.slice(0, 6).map(safeNum)` + `.every(Number.isFinite)` (and the
+// `['a'..'f'].map(safePropNum)` object form) allocated two throwaway
+// arrays per transform call; these read the six components directly and
+// return one fresh array, or null when any component is non-finite
+// (callers keep their exact ignore/fault-'full' handling).
+function matrix6FromArgs(args) {
+  const a = safeNum(args[0]);
+  const b = safeNum(args[1]);
+  const c = safeNum(args[2]);
+  const d = safeNum(args[3]);
+  const e = safeNum(args[4]);
+  const f = safeNum(args[5]);
+  return Number.isFinite(a) && Number.isFinite(b) && Number.isFinite(c)
+    && Number.isFinite(d) && Number.isFinite(e) && Number.isFinite(f)
+    ? [a, b, c, d, e, f]
+    : null;
+}
+
+function matrix6FromObject(o) {
+  const a = safePropNum(o, 'a');
+  const b = safePropNum(o, 'b');
+  const c = safePropNum(o, 'c');
+  const d = safePropNum(o, 'd');
+  const e = safePropNum(o, 'e');
+  const f = safePropNum(o, 'f');
+  return Number.isFinite(a) && Number.isFinite(b) && Number.isFinite(c)
+    && Number.isFinite(d) && Number.isFinite(e) && Number.isFinite(f)
+    ? [a, b, c, d, e, f]
+    : null;
+}
+
 // Seed tracked enhanced state from the host context (P2-4 upgrade and
 // first enhanced wrap). All reads guarded; invalid host values fall back
 // to spec defaults. Matrix and dash cannot be read back from a plain host,
@@ -1313,8 +1366,8 @@ function seedEnhancedStateFromHost(state, context) {
     if (typeof fn === 'function') {
       const t = fn.call(context);
       if (t && typeof t === 'object') {
-        const nums = ['a', 'b', 'c', 'd', 'e', 'f'].map((k) => safePropNum(t, k));
-        if (nums.every((n) => Number.isFinite(n))) state.matrix = nums;
+        const nums = matrix6FromObject(t);
+        if (nums) state.matrix = nums;
       }
     }
   } catch { /* keep identity */ }
@@ -1425,12 +1478,11 @@ function writeTrackedStateToHost(context, state) {
   }
   const setTransformFn = readStateProp(context, 'setTransform');
   if (typeof setTransformFn === 'function' && Array.isArray(state.matrix) && state.matrix.length >= 6) {
-    try { Reflect.apply(setTransformFn, context, state.matrix.slice(0, 6)); } catch { /* tracked matrix still answers */ }
+    try {
+      const mm = state.matrix;
+      Reflect.apply(setTransformFn, context, [mm[0], mm[1], mm[2], mm[3], mm[4], mm[5]]);
+    } catch { /* tracked matrix still answers */ }
   }
-}
-
-function isIdentityMatrix(m) {
-  return m[0] === 1 && m[1] === 0 && m[2] === 0 && m[3] === 1 && m[4] === 0 && m[5] === 0;
 }
 
 function matrixMultiply(m1, m2) {
@@ -1457,18 +1509,12 @@ function readStateProp(target, prop) {
 // Parse a multiply() argument: DOMMatrix-like object ({a..f}) or 6 numbers.
 // Returns a fresh [a,b,c,d,e,f] copy, or null when the shape is unusable.
 function matrixArgToArray(arg) {
-  if (arg && typeof arg === 'object') {
-    const nums = ['a', 'b', 'c', 'd', 'e', 'f'].map((k) => safePropNum(arg, k));
-    return nums.every((n) => Number.isFinite(n)) ? nums : null;
-  }
+  if (arg && typeof arg === 'object') return matrix6FromObject(arg);
   return null;
 }
 
 function matrixArgsToArray(args) {
-  if (args.length >= 6) {
-    const nums = args.slice(0, 6).map(safeNum);
-    return nums.every((n) => Number.isFinite(n)) ? nums : null;
-  }
+  if (args.length >= 6) return matrix6FromArgs(args);
   if (args.length === 1) return matrixArgToArray(args[0]);
   return null;
 }
@@ -2167,16 +2213,19 @@ export function createCanvasBackend(options = {}) {
       rec.dirtyFull = true;
       return;
     }
-    if (rec.dirtyRect !== null && rec.dirtyRect !== undefined) {
-      const next = clipRectToCanvas(fault, cw, ch);
-      if (next === null) return;
-      rec.dirtyRect = unionDirtyRect(rec.dirtyRect, next, cw, ch);
-      rec.dirtyFull = rec.dirtyRect === FULL_DIRTY;
+    // M80 round-3: fold the fault into the accumulator scalarly (no
+    // detached clipped rect per paint). Semantics: an out-of-canvas
+    // fault is a no-op; a null accumulator adopts the clipped rect (or
+    // stays null); a > 50% box faults 'full'.
+    const folded = foldClippedRect(rec.dirtyRect, fault, cw, ch);
+    if (folded === 'empty') return;
+    if (folded === 'full') {
+      rec.dirtyRect = FULL_DIRTY;
+      rec.dirtyFull = true;
       return;
     }
-    const clipped = clipRectToCanvas(fault, cw, ch);
-    rec.dirtyRect = clipped === null ? null : (clipped.width * clipped.height > 0.5 * cw * ch ? FULL_DIRTY : clipped);
-    rec.dirtyFull = rec.dirtyRect === FULL_DIRTY;
+    rec.dirtyRect = folded;
+    rec.dirtyFull = false;
   }
 
   function peekRecordDirtyRect(rec) {
@@ -2657,8 +2706,12 @@ export function createCanvasBackend(options = {}) {
       rec.encodeCanvas = minted;
     }
 
-    if (readBackingDimension(encodeCanvas, 'width') !== width
-      || readBackingDimension(encodeCanvas, 'height') !== height) {
+    // M80 round-3: cache each backing read once (the width/height readbacks
+    // are property getters on real hosts; re-reading the second dimension
+    // after the first compare duplicated work per encode).
+    const encW = readBackingDimension(encodeCanvas, 'width');
+    const encH = readBackingDimension(encodeCanvas, 'height');
+    if (encW !== width || encH !== height) {
       try {
         encodeCanvas.width = width;
         encodeCanvas.height = height;
