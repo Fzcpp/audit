@@ -216,99 +216,109 @@ const FLOW_CASES_RAW = {
   'metro-dash': {
     label: '主菜单→点击开始奔跑→进入奔跑态',
     steps: [
-      { selector: '#start-btn', waitSelector: '#start-btn', enabled: true },
+      { selector: '#start-btn', waitSelector: '#start-btn', enabled: true, text: '开始奔跑' },
     ],
     expect: {
       notVisible: ['#start-overlay'],
       bodyClasses: ['state-running'],
     },
+    expectText: '暂停',
   },
   'fruit-ninja': {
     label: '主菜单→点击开始切水果→HUD 显示并进入 is-playing',
     steps: [
-      { selector: '#start-btn', waitSelector: '#start-btn' },
+      { selector: '#start-btn', waitSelector: '#start-btn', text: '开始游戏' },
     ],
     expect: {
       notVisible: ['#screen-start'],
       visible: ['#hud'],
       bodyClasses: ['is-playing'],
     },
+    expectText: '暂停',
   },
   'flippy-knife': {
     label: '主菜单→点击开始→菜单隐藏且 HUD 可见',
     steps: [
-      { selector: '#start-btn', waitSelector: '#screen-start' },
+      { selector: '#start-btn', waitSelector: '#screen-start', text: '开始游戏' },
     ],
     expect: {
       notVisible: ['#screen-start'],
       visible: ['#hud'],
     },
+    expectText: '暂停',
   },
   'crossy-road': {
     label: '首访教程→点击教程开始→进入过马路 playing 态',
     steps: [
-      { selector: '#tutorial-start', waitSelector: '#tutorial-start' },
+      { selector: '#tutorial-start', waitSelector: '#tutorial-start', text: '开始过马路' },
     ],
     expect: {
       notVisible: ['#tutorial', '#menu'],
       bodyClasses: ['state-playing'],
     },
+    expectText: '开始过马路',
+    _air1Note: '教程开始按钮文案以运行时为准；expectText 与点击文案相同不可区分新旧屏——AIR1 flow 判定额外要求点击后 renderedText 集合变化（见 runAir1GameFlow），文案探针仅作辅助证据',
   },
   'sheep-sheep': {
     label: '主菜单→点击开始→可选教程确认→进入牌局 HUD',
     steps: [
-      { selector: '#start-btn', waitSelector: '#start-btn' },
-      { selector: '#tutorial-start', waitSelector: '#tutorial-start', optional: true },
+      { selector: '#start-btn', waitSelector: '#start-btn', text: '开始游戏' },
+      { selector: '#tutorial-start', waitSelector: '#tutorial-start', optional: true, text: '教程开始' },
     ],
     expect: {
       notVisible: ['#menu', '#tutorial'],
       anyVisible: ['#hud', '#play-ui'],
     },
+    expectText: '暂停',
   },
   'boxhead': {
     label: '主菜单→Play→Play 子页开始按钮→进入战斗 HUD',
     steps: [
-      { selector: '#scr-title [data-act="play"]', waitSelector: '#scr-title [data-act="play"]' },
-      { selector: '#scr-play #start-btn', waitSelector: '#scr-play #start-btn' },
+      { selector: '#scr-title [data-act="play"]', waitSelector: '#scr-title [data-act="play"]', text: '开始游戏' },
+      { selector: '#scr-play #start-btn', waitSelector: '#scr-play #start-btn', text: '开始游戏' },
     ],
     expect: {
       notVisible: ['#menu'],
       visible: ['#hud'],
       htmlClasses: ['in-game'],
     },
+    expectText: '暂停',
   },
   'brick-breaker': {
     label: '标题页→战役模式→第一关卡片→进入关卡 HUD',
     steps: [
-      { selector: '#btn-campaign', waitSelector: '#btn-campaign' },
-      { selector: '#level-grid .level-card:nth-child(1)', waitSelector: '#level-grid .level-card:nth-child(1)' },
+      { selector: '#btn-campaign', waitSelector: '#btn-campaign', text: '战役模式' },
+      { selector: '#level-grid .level-card:nth-child(1)', waitSelector: '#level-grid .level-card:nth-child(1)', text: '第一关' },
     ],
     expect: {
       notVisible: ['#screen-title'],
       visible: ['#hud'],
     },
+    expectText: '暂停',
   },
   'clash-royale': {
     label: '标题页→对战入口→开始战斗→进入战斗场景',
     steps: [
-      { selector: '#screen-title [data-action="play"]', waitSelector: '#screen-title' },
-      { selector: '#start-battle', waitSelector: '#start-battle' },
+      { selector: '#screen-title [data-action="play"]', waitSelector: '#screen-title', text: '开始游戏' },
+      { selector: '#start-battle', waitSelector: '#start-battle', text: '开始战斗' },
     ],
     expect: {
       visible: ['#screen-battle'],
       notVisible: ['#screen-title'],
     },
+    expectText: '开始战斗',
   },
   'random-dice': {
     label: '主菜单→开始对战→普通难度→进入对局 HUD',
     steps: [
-      { selector: '.screen.menu .menu-nav button.btn.primary.big', waitSelector: '.screen.menu .menu-nav button.btn.primary.big' },
-      { selector: '.diff-card.normal button.btn.primary', waitSelector: '.diff-card.normal button.btn.primary' },
+      { selector: '.screen.menu .menu-nav button.btn.primary.big', waitSelector: '.screen.menu .menu-nav button.btn.primary.big', text: '开始对战' },
+      { selector: '.diff-card.normal button.btn.primary', waitSelector: '.diff-card.normal button.btn.primary', text: '普通' },
     ],
     expect: {
       notVisible: ['.screen.menu', '.screen.difficulty'],
       visible: ['.hud'],
     },
+    expectText: '暂停',
   },
 };
 

@@ -50,6 +50,12 @@
  * renderedText=[{text, rect:[x,y,w,h], source:'webgl'|'dom'}]，详见 CONTRACT.md。
  * 未暴露 renderedText 时自动回退（drawnTexts/textRuns → DOM 可见文字合并），
  * 并标记 degradedSnapshot=true 记入 limitations。
+ *
+ * AIR1 终态适配页（kind==='air1-webgl2'）：整页只有 #air-canvas（零 DOM UI），
+ * 本门走独立口径——boot 核 dataset.auditAdapterState/schema/error、文本只认
+ * renderedText（禁止 DOM 降级）、像素用整页帧对拍（tol24，禁止隐藏 canvas）、
+ * flow 按 renderedText 文案映射真实点击；详见 CONTRACT.md §6 与 air1.mjs。
+ * 旧 overlay 页面（kind 缺省/overlay）沿用上文全部旧口径，行为不变。
  */
 
 import fs from 'node:fs';
@@ -76,6 +82,31 @@ import {
 } from './checks.mjs';
 import { FLOW_CASES, FLOW_GAME_IDS, expectInBrowser } from './flow-cases.mjs';
 import { MIN_COMPARABLE_AREA_RATIO } from './checks.mjs';
+import {
+  classifyAdapterKind,
+  evaluateAir1Boot,
+  deriveAir1TextEvidence,
+  evaluateAir1Texts,
+  evaluateAir1PixelDiff,
+  resolveFlowStepText,
+  resolveFlowExpectText,
+  findAir1ClickPointInPage,
+  air1ExpectTextInPage,
+  collectAir1SnapshotInPage,
+} from './air1.mjs';
+
+export {
+  classifyAdapterKind,
+  evaluateAir1Boot,
+  deriveAir1TextEvidence,
+  evaluateAir1Texts,
+  evaluateAir1PixelDiff,
+  resolveFlowStepText,
+  resolveFlowExpectText,
+  findAir1ClickPointInPage,
+  air1ExpectTextInPage,
+  collectAir1SnapshotInPage,
+} from './air1.mjs';
 
 export const TOOL_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)));
 export const AUDIT_DIR = path.resolve(TOOL_DIR, '..', '..');
@@ -101,6 +132,8 @@ export const RANDOM_SEED_NOTE = '测试固定 Math.random 种子（20261226）�
 export const FLOATER_EXCLUDE_SELECTOR = '#floaters, .floater';
 export const FLOATER_EXCLUDE_NOTE = '与 3D canvas 背景一致，采样排除 #floaters/.floater 瞬时动画飘字';
 export const PIXEL_SOURCE_NOTE = 'original-ui.png vs audit-ui.png (原游戏 canvas 与飘字临时 visibility:hidden 后恢复, 仅遮浮标)';
+export const AIR1_PIXEL_SOURCE_NOTE =
+  'original.png vs audit.png 整页帧对拍 (tol24; AIR1 页仅 #air-canvas 故禁止隐藏 canvas, 原版亦不隐藏其 canvas)';
 
 export function isFloaterAncestor(parent) {
   return Boolean(parent && typeof parent.closest === 'function' && parent.closest('#floaters, .floater'));
@@ -1058,6 +1091,9 @@ async function collectOriginal(browser, cfg, viewport, caseDir) {
     await waitForScreenshotTimeline(page);
     const snapshot = await page.evaluate(collectVisibleTextsInPage);
     const shot = await page.screenshot({ type: 'png' });
+    // 原版侧口径与 Audit 侧 adapterKind 无关：overlay 路径的像素差需要 UI 截图，
+    // AIR1 路径整页对拍需要原版整页 (已在上方 shot)。两侧 uiScreenshot 在 runGate 按需消费，
+    // 原版不因 Audit 是 AIR1 而被改口径（整页截图两边都不隐藏 canvas，见 CONTRACT §6.3）。
     const uiShot = await captureUiScreenshot(page);
     fs.mkdirSync(caseDir, { recursive: true });
     fs.writeFileSync(path.join(caseDir, 'original.png'), shot);
@@ -1089,6 +1125,7 @@ async function collectAudit(browser, cfg, viewport, caseDir) {
     detach = collected.detach;
     await page.goto(cfg.auditUrl, { waitUntil: 'load', timeout: NAV_TIMEOUT_MS });
     let bootError = null;
+    let bootTimedOut = false;
     try {
       await page.waitForFunction(
         () => Boolean(window.__auditAdapter) && window.__auditAdapter.ready === true,
@@ -1096,26 +1133,50 @@ async function collectAudit(browser, cfg, viewport, caseDir) {
         { timeout: cfg.bootTimeoutMs },
       );
     } catch {
+      bootTimedOut = true;
       bootError = `等待 window.__auditAdapter.ready 超时 ${cfg.bootTimeoutMs}ms（页面未暴露 ready 或 ready 恒非 true）`;
     }
     await waitForScreenshotTimeline(page);
+    // AIR1 终态页：kind/schema/dataset/error 与 renderedText 一并采集（零 DOM UI，
+    // 不查 DOM 文本）；旧 overlay 页该探针只多读几个字段，.snapshot 仍走旧采集器。
+    const air1Snapshot = await page.evaluate(collectAir1SnapshotInPage).catch(() => null);
+    const classified = classifyAdapterKind(air1Snapshot || {});
+    const isAir1 = classified.adapterKind === 'air1';
+    if (isAir1 && !bootError) {
+      const bootCheck = evaluateAir1Boot(air1Snapshot, { timedOut: bootTimedOut });
+      if (bootCheck.bootError) bootError = bootCheck.bootError;
+    }
     const snapshot = await page.evaluate(collectAuditSnapshotInPage);
+    // 旧路径口径以 snapshot 为准（K4 级序/drawnTexts 回退不变）。AIR1 路径下 snapshot.renderedText
+    // 与 air1Snapshot.renderedText 同源（同一 __auditAdapter），但文本判定走 deriveAir1TextEvidence
+    // 只认 renderedText，绝不读 snapshot.domTexts。
     const shot = await page.screenshot({ type: 'png' });
-    const uiShot = await captureUiScreenshot(page);
-    const badgeRect = await page.evaluate(collectAuditBadgeRectInPage).catch(() => null);
-    const badgeClickInfo = await page.evaluate(collectAuditBadgeClickableInPage).catch(() => ({ badgeClickable: false, hitTag: null }));
+    let uiShot = null;
+    if (!isAir1) {
+      // 旧 overlay：隐藏原游戏 canvas 后的 UI 截图（AIR1 页整页只有 #air-canvas，禁止此步）。
+      uiShot = await captureUiScreenshot(page);
+    }
+    const badgeRect = isAir1 ? null : await page.evaluate(collectAuditBadgeRectInPage).catch(() => null);
+    const badgeClickInfo = isAir1
+      ? { badgeClickable: false, hitTag: null }
+      : await page.evaluate(collectAuditBadgeClickableInPage).catch(() => ({ badgeClickable: false, hitTag: null }));
     fs.mkdirSync(caseDir, { recursive: true });
     fs.writeFileSync(path.join(caseDir, 'audit.png'), shot);
-    fs.writeFileSync(path.join(caseDir, 'audit-ui.png'), uiShot);
+    if (uiShot) fs.writeFileSync(path.join(caseDir, 'audit-ui.png'), uiShot);
     detach();
     return {
       snapshot,
+      air1Snapshot,
+      adapterKind: classified.adapterKind,
+      adapterKindRaw: classified.kind,
+      adapterSchema: classified.schema,
       screenshot: shot,
       uiScreenshot: uiShot,
       badgeRect,
       badgeClickable: badgeClickInfo ? badgeClickInfo.badgeClickable !== false : false,
       badgeClickHitTag: badgeClickInfo ? (badgeClickInfo.hitTag || null) : null,
       bootError,
+      bootTimedOut,
       pageErrors: collected.errors.slice(),
     };
   } finally {
@@ -1229,6 +1290,160 @@ function elementEnabledInPage(sel) {
     return Boolean(el) && !el.disabled && !(typeof el.closest === 'function' && el.closest('[inert]'));
   } catch {
     return false;
+  }
+}
+
+export function renderedTextSignature(renderedText) {
+  const list = Array.isArray(renderedText) ? renderedText : [];
+  return list
+    .map((it) => (it && typeof it.text === 'string' ? it.text.replace(/\s+/g, '') : ''))
+    .filter(Boolean)
+    .sort()
+    .join('|');
+}
+
+/**
+ * AIR1 flow：零 DOM UI 页无法用 selector 点击。方案（合同 §6.4）：
+ * 按 flow-cases 每步的 text（或 selector 启发式，见 resolveFlowStepText）在
+ * __auditAdapter.renderedText 中找目标文案 rect 中心，用 page.mouse.click 真实点击 canvas；
+ * 点击前后 renderedText 签名必须变化，且（若 flowCase/expectText 有后续文案）后续文案须出现，
+ * 且点击后新增 pageerror=0。任一步无法映射 → notApplicable 并写入 reason，flowPass=false，
+ * 绝不伪造通过。optional 步找不到文案时跳过（与旧 DOM optional 口径一致）。
+ * 不调用 waitSelector/enabled/expectInBrowser 的 DOM 查询（零 DOM UI 页必然查不到）。
+ */
+export async function runAir1GameFlow(browser, cfg, flowCase, gameId, pageSetup = null) {
+  const targetUrl = cfg.url || cfg.auditUrl || cfg.originalUrl || null;
+  const result = {
+    flowPass: false,
+    stepsRun: 0,
+    stepsTotal: flowCase && Array.isArray(flowCase.steps) ? flowCase.steps.length : 0,
+    reason: null,
+    failed: [],
+    pageErrorsAfterClick: 0,
+    adapterKind: 'air1',
+    notApplicable: false,
+    steps: [],
+  };
+  if (!flowCase || !Array.isArray(flowCase.steps) || !flowCase.expect) {
+    result.reason = `游戏 ${gameId} 缺少 FLOW_CASES 用例定义（fail-closed）`;
+    result.failed.push('flow-case-missing');
+    result.notApplicable = true;
+    return result;
+  }
+  if (!targetUrl) {
+    result.reason = `游戏 ${gameId} flow 目标 URL 为空`;
+    result.failed.push('target-url-missing');
+    result.notApplicable = true;
+    return result;
+  }
+  const context = await browser.newContext({
+    viewport: { width: FLOW_VIEWPORT.width, height: FLOW_VIEWPORT.height },
+    deviceScaleFactor: 1,
+  });
+  await installDeterministicRandom(context);
+  if (pageSetup && typeof pageSetup === 'function') {
+    try { await pageSetup(context); } catch { /* 注入失败由后续 boot 判定如实 fail */ }
+  }
+  let page = null;
+  let detach = () => {};
+  let collected = { errors: [], detach: () => {} };
+  let errorsBefore = 0;
+  try {
+    page = await context.newPage();
+    collected = attachPageErrorCollector(page);
+    detach = collected.detach;
+    await page.goto(targetUrl, { waitUntil: 'load', timeout: NAV_TIMEOUT_MS });
+    await page.waitForFunction(
+      () => Boolean(window.__auditAdapter) && window.__auditAdapter.ready === true,
+      null,
+      { timeout: cfg.bootTimeoutMs || 25000 },
+    );
+    await page.waitForTimeout(500);
+    errorsBefore = collected.errors.length;
+
+    const expectText = resolveFlowExpectText(flowCase);
+    result.expectText = expectText;
+    for (let index = 0; index < flowCase.steps.length; index += 1) {
+      const step = flowCase.steps[index];
+      const targetText = resolveFlowStepText(step);
+      const stepRecord = { step: index + 1, selector: step.selector || null, text: targetText, clicked: false };
+      result.steps.push(stepRecord);
+      if (!targetText) {
+        if (step.optional) { stepRecord.skipped = true; continue; }
+        result.notApplicable = true;
+        result.failed.push(`step${index + 1}-unmapped`);
+        throw new Error(`第 ${index + 1} 步无法映射 AIR1 文案（selector=${step.selector} 无 text 字段且无启发式命中），notApplicable`);
+      }
+      const beforeSnap = await page.evaluate(collectAir1SnapshotInPage).catch(() => null);
+      const beforeSig = renderedTextSignature(beforeSnap && beforeSnap.renderedText);
+      const hit = await page.evaluate(findAir1ClickPointInPage, targetText).catch(() => null);
+      if (!hit || !Number.isFinite(hit.x) || !Number.isFinite(hit.y)) {
+        if (step.optional) { stepRecord.skipped = true; continue; }
+        throw new Error(`第 ${index + 1} 步文案「${targetText}」未在 renderedText 中找到可点击 rect，未执行点击`);
+      }
+      stepRecord.clicked = true;
+      stepRecord.click = { x: hit.x, y: hit.y, text: hit.text };
+      await page.mouse.click(hit.x, hit.y);
+      result.stepsRun += 1;
+      await page.waitForTimeout(350);
+      // 点击后 renderedText 必须变化（签名不同）；签名相同 = 点击未生效。
+      let afterSig = beforeSig;
+      try {
+        const afterSnap = await page.evaluate(collectAir1SnapshotInPage);
+        afterSig = renderedTextSignature(afterSnap && afterSnap.renderedText);
+      } catch { /* 读不到后续快照按签名未变判 fail */ }
+      stepRecord.changed = afterSig !== beforeSig;
+      if (!stepRecord.changed && !step.optional) {
+        throw new Error(`第 ${index + 1} 步点击「${targetText}」后 renderedText 签名未变化（点击未生效或页面未响应）`);
+      }
+    }
+
+    result.pageErrorsAfterClick = collected.errors.length - errorsBefore;
+    if (expectText) {
+      let saw = false;
+      try {
+        await page.waitForFunction(
+          air1ExpectTextInPage,
+          { text: expectText, forWait: true },
+          { timeout: 15000 },
+        );
+        saw = true;
+      } catch {
+        saw = false;
+      }
+      if (!saw) {
+        const probe = await page.evaluate(air1ExpectTextInPage, { text: expectText }).catch(() => ({ ok: false }));
+        saw = Boolean(probe && probe.ok === true);
+      }
+      result.expectTextSeen = saw;
+      if (!saw) result.failed.push(`expectText:${expectText}`);
+    } else {
+      result.expectTextSeen = null;
+    }
+    result.pageErrorsAfterClick = collected.errors.length - errorsBefore;
+    result.flowPass = result.failed.length === 0 && result.pageErrorsAfterClick === 0 && !result.notApplicable;
+    if (!result.flowPass) {
+      const parts = [];
+      if (result.failed.length > 0) parts.push(`AIR1 flow 断言未满足: ${result.failed.join(', ')}`);
+      if (result.pageErrorsAfterClick > 0) parts.push(`点击后新增 pageerror ${result.pageErrorsAfterClick} 个: ${collected.errors.slice(errorsBefore, errorsBefore + 3).join(' | ')}`);
+      result.reason = parts.join('；') || 'AIR1 flow 未通过';
+    } else {
+      result.reason = null;
+    }
+    detach();
+    return result;
+  } catch (err) {
+    result.flowPass = false;
+    const msg = String(err && err.message ? err.message : err);
+    result.reason = result.reason ? `${result.reason}；${msg}` : msg;
+    result.pageErrorsAfterClick = Math.max(0, collected.errors.length - errorsBefore);
+    if (result.pageErrorsAfterClick > 0) {
+      result.reason += `；点击后新增 pageerror ${result.pageErrorsAfterClick} 个: ${collected.errors.slice(errorsBefore, errorsBefore + 3).join(' | ')}`;
+    }
+    return result;
+  } finally {
+    detach();
+    await context.close().catch(() => {});
   }
 }
 
@@ -1473,6 +1688,7 @@ export async function runGate(options) {
     FLOATER_EXCLUDE_NOTE + '（#floaters 容器或 .floater 元素内由 rAF 推进、存活约 780ms 的瞬时伤害数字不参与 sourceTexts 与降级 DOM 文本采样；recallMin 等阈值不变）。',
     '交互门已替换为 FLOW_CASES 逐款已核实点击流程（M496 实测选择器 + 状态断言，fail-closed）：每款在 1280x800 独立 context 跑一次 Audit flow，点击前用 elementFromPoint 在几何中心与内缩 12% 的 3x3 网格候选点中选首个命中目标/子孙的未遮挡点（全遮挡不点击并写明遮挡元素），可见性沿祖先链检查 hidden/display/visibility，summary.pass 额外要求 flowsPassed === flowsTotal。',
     'renderedText 项带 occluded:true 表示中心被无关不透明覆盖层遮挡，仅豁免文字重叠几何假阳性（recall 仍照常要求其出现，阈值不放宽）。',
+    'AIR1 终态适配页（kind=air1-webgl2）走独立口径：boot 核 dataset.auditAdapterState=ready/schema=audit-air1-adapter/1/__auditAdapter.error，文本只认 renderedText（全部纳入编造拦截，空 renderedText fail-closed，禁止 DOM 降级），像素用整页帧对拍 tol24（禁止隐藏 canvas，原版整页亦不隐藏其 canvas；阈值 diffRatioMax=0.02/meanAbsMax=4/tol=24 来源 suite-gate TOL24_THRESHOLD 与 DEFAULT_SUITE boot 界，初始值），flow 按 renderedText 文案映射真实点击（无法映射记 notApplicable 并判 fail，不伪造通过）。旧 overlay 路径（kind 缺省/overlay）沿用上文全部旧口径不变。',
     ...thresholdsPack.notes,
   ];
 
@@ -1569,12 +1785,40 @@ export async function runGate(options) {
       const auditRel = resolveAuditEntryRel(gameId);
       const gameInfo = gamesJson.get(gameId) || {};
       const auditConfigured = Boolean(gameInfo.auditUrl) || isFile(path.join(siteRoot, auditRel));
-      const flow = await runGameFlow(
-        browser,
-        { auditUrl: `${server.url}/${auditRel}`, waitAdapterReady: true, bootTimeoutMs: 25000 },
-        FLOW_CASES[gameId] || null,
-        gameId,
-      );
+      // flow 分流：先探测适配页 kind（轻量 goto+ready 探针在独立 context 内由
+      // runGameFlow/runAir1GameFlow 自己完成，这里仅决定用哪个 runner；探针失败按
+      // overlay 走旧路径并在 case 层由 boot 硬门判 fail，不在此吞错放水）。
+      let flowAdapterKind = 'overlay';
+      try {
+        const probeCtx = await browser.newContext({
+          viewport: { width: FLOW_VIEWPORT.width, height: FLOW_VIEWPORT.height },
+          deviceScaleFactor: 1,
+        });
+        await installDeterministicRandom(probeCtx);
+        const probePage = await probeCtx.newPage();
+        await probePage.goto(`${server.url}/${auditRel}`, { waitUntil: 'load', timeout: NAV_TIMEOUT_MS }).catch(() => {});
+        await probePage.waitForFunction(
+          () => Boolean(window.__auditAdapter) && window.__auditAdapter.ready === true,
+          null,
+          { timeout: 25000 },
+        ).catch(() => {});
+        const probeSnap = await probePage.evaluate(collectAir1SnapshotInPage).catch(() => null);
+        flowAdapterKind = classifyAdapterKind(probeSnap || {}).adapterKind;
+        await probeCtx.close().catch(() => {});
+      } catch { /* 探针异常按 overlay，case/boot 门会判 fail */ }
+      const flow = flowAdapterKind === 'air1'
+        ? await runAir1GameFlow(
+          browser,
+          { auditUrl: `${server.url}/${auditRel}`, bootTimeoutMs: 25000 },
+          FLOW_CASES[gameId] || null,
+          gameId,
+        )
+        : await runGameFlow(
+          browser,
+          { auditUrl: `${server.url}/${auditRel}`, waitAdapterReady: true, bootTimeoutMs: 25000 },
+          FLOW_CASES[gameId] || null,
+          gameId,
+        );
       flowResults.push({ game: gameId, ...flow });
       for (const viewport of viewportList) {
         const caseId = `${gameId}@${viewport.label}`;
@@ -1627,89 +1871,196 @@ export async function runGate(options) {
           const pageInnerText = sourceSnapshot.innerText || '';
 
           const audit = await collectAudit(browser, { auditUrl: baseCase.auditUrl, bootTimeoutMs: thresholds.bootTimeoutMs }, viewport, caseDir);
+          const adapterKind = audit.adapterKind || 'overlay';
+          const isAir1 = adapterKind === 'air1';
+          baseCase.adapterKind = adapterKind;
+          baseCase.adapterSchema = audit.adapterSchema || null;
+          baseCase.datasetState = audit.air1Snapshot && typeof audit.air1Snapshot.datasetState !== 'undefined'
+            ? audit.air1Snapshot.datasetState : null;
           const merged = mergeAuditSnapshot(audit.snapshot || {});
-          baseCase.renderedTexts = merged.renderedTexts;
-          baseCase.snapshotLevel = merged.level;
 
-          const maskRects = buildUiPixelMaskRects(audit.badgeRect, viewport.width, viewport.height);
+          let textMetrics = null;
+          let air1Boot = null;
+          if (isAir1) {
+            const evidence = deriveAir1TextEvidence(audit.air1Snapshot || audit.snapshot || {});
+            air1Boot = evaluateAir1Boot(audit.air1Snapshot || {}, { timedOut: audit.bootTimedOut === true });
+            textMetrics = evaluateAir1Texts(sourceTexts, evidence, pageInnerText, thresholds);
+            baseCase.renderedTexts = evidence.renderedTexts;
+            baseCase.snapshotLevel = evidence.snapshotLevel;
+          } else {
+            const rec = computeRecall(sourceTexts, merged.renderedTexts);
+            const ov = countTextOverlaps(merged.renderedTexts, { overlapRatioMin: thresholds.overlapRatioMin });
+            const dupOld = countDuplicateRenderedTexts(merged.renderedTexts);
+            textMetrics = {
+              recall: rec.recall,
+              recallTotal: rec.total,
+              recallMatched: rec.matched,
+              missingTexts: rec.missingTexts,
+              fabricatedTexts: findFabricatedTexts(merged.webglTexts, sourceTexts, pageInnerText),
+              textOverlapCount: ov.textOverlapCount,
+              totalOverlapPairs: ov.totalOverlapPairs,
+              textOverlaps: ov.textOverlaps,
+              duplicateRenderedCount: dupOld.duplicateCount,
+              duplicateRenderedSamples: dupOld.samples,
+              degradedSnapshot: merged.degraded,
+              snapshotLevel: merged.level,
+              emptyRenderedText: false,
+              invalidRectCount: 0,
+              unknownSourceCount: merged.unknownSourceCount,
+            };
+            baseCase.renderedTexts = merged.renderedTexts;
+            baseCase.snapshotLevel = merged.level;
+          }
+          const recallResult = { recall: textMetrics.recall, total: textMetrics.recallTotal, matched: textMetrics.recallMatched, missingTexts: textMetrics.missingTexts };
+
+          const maskRects = isAir1 ? [] : buildUiPixelMaskRects(audit.badgeRect, viewport.width, viewport.height);
           baseCase.pixelMaskRects = maskRects;
+          baseCase.pixelSource = isAir1 ? AIR1_PIXEL_SOURCE_NOTE : PIXEL_SOURCE_NOTE;
           const canvasArea = (baseCase.canvasMaskRects || []).reduce((sum, r) => sum + Math.max(0, r.w) * Math.max(0, r.h), 0);
           const canvasAreaRatio = (viewport.width * viewport.height) > 0 ? canvasArea / (viewport.width * viewport.height) : 0;
 
           let paint = null;
           let paintError = null;
           let flatTextRegions = null;
-          try {
-            const origUiPng = PNG.sync.read(fs.readFileSync(path.join(caseDir, 'original-ui.png')));
-            const auditUiPng = PNG.sync.read(fs.readFileSync(path.join(caseDir, 'audit-ui.png')));
-            flatTextRegions = findFlatTextRegions(
-              sourceTexts,
-              { width: origUiPng.width, height: origUiPng.height, data: origUiPng.data },
-              { width: auditUiPng.width, height: auditUiPng.height, data: auditUiPng.data },
-            );
-            paint = computeMaskedPaintDiff(
-              { width: origUiPng.width, height: origUiPng.height, data: origUiPng.data },
-              { width: auditUiPng.width, height: auditUiPng.height, data: auditUiPng.data },
-              maskRects,
-              { pixelThreshold: thresholds.pixelAbsDiffThreshold },
-            );
-            const diffPng = buildDiffMaskPng(PNG, origUiPng, auditUiPng, paint);
-            fs.writeFileSync(path.join(caseDir, 'diff-mask.png'), diffPng);
-            const origFullPng = PNG.sync.read(fs.readFileSync(path.join(caseDir, 'original.png')));
-            const auditFullPng = PNG.sync.read(fs.readFileSync(path.join(caseDir, 'audit.png')));
-            if (!compareSheets.has(viewport.label)) compareSheets.set(viewport.label, []);
-            compareSheets.get(viewport.label).push({ left: origFullPng, right: auditFullPng, game: gameId });
-          } catch (err) {
-            paintError = String(err && err.message ? err.message : err);
+          let air1Pixel = null;
+          if (isAir1) {
+            // AIR1 整页帧对拍：original.png vs audit.png（两边都不隐藏 canvas；原版在
+            // collectOriginal 已截整页，Audit 侧禁止 captureUiScreenshot 隐藏 #air-canvas）。
+            try {
+              const origFullPng = PNG.sync.read(fs.readFileSync(path.join(caseDir, 'original.png')));
+              const auditFullPng = PNG.sync.read(fs.readFileSync(path.join(caseDir, 'audit.png')));
+              air1Pixel = evaluateAir1PixelDiff(
+                { width: origFullPng.width, height: origFullPng.height, data: origFullPng.data },
+                { width: auditFullPng.width, height: auditFullPng.height, data: auditFullPng.data },
+                thresholds,
+              );
+              const air1Metrics = {
+                viewport: viewport.label,
+                adapterKind,
+                schema: audit.adapterSchema || null,
+                datasetState: baseCase.datasetState,
+                pixelSource: AIR1_PIXEL_SOURCE_NOTE,
+                tolerance: air1Pixel.metrics.tolerance,
+                diffRatio: air1Pixel.metrics.diffRatio,
+                diffPixels: air1Pixel.metrics.diffPixels,
+                totalPixels: air1Pixel.metrics.totalPixels,
+                inkMass: air1Pixel.metrics.inkMass,
+                maxDelta: air1Pixel.metrics.maxDelta,
+                meanAbsDiff: air1Pixel.metrics.meanAbsDiff,
+                thresholds: air1Pixel.thresholds,
+                pass: air1Pixel.pass,
+                reasons: air1Pixel.reasons,
+              };
+              fs.writeFileSync(path.join(caseDir, 'air1-pixel-diff.json'), JSON.stringify(air1Metrics, null, 2) + '\n');
+              if (!compareSheets.has(viewport.label)) compareSheets.set(viewport.label, []);
+              compareSheets.get(viewport.label).push({ left: origFullPng, right: auditFullPng, game: gameId });
+            } catch (err) {
+              paintError = String(err && err.message ? err.message : err);
+            }
+          } else {
+            try {
+              const origUiPng = PNG.sync.read(fs.readFileSync(path.join(caseDir, 'original-ui.png')));
+              const auditUiPng = PNG.sync.read(fs.readFileSync(path.join(caseDir, 'audit-ui.png')));
+              flatTextRegions = findFlatTextRegions(
+                sourceTexts,
+                { width: origUiPng.width, height: origUiPng.height, data: origUiPng.data },
+                { width: auditUiPng.width, height: auditUiPng.height, data: auditUiPng.data },
+              );
+              paint = computeMaskedPaintDiff(
+                { width: origUiPng.width, height: origUiPng.height, data: origUiPng.data },
+                { width: auditUiPng.width, height: auditUiPng.height, data: auditUiPng.data },
+                maskRects,
+                { pixelThreshold: thresholds.pixelAbsDiffThreshold },
+              );
+              const diffPng = buildDiffMaskPng(PNG, origUiPng, auditUiPng, paint);
+              fs.writeFileSync(path.join(caseDir, 'diff-mask.png'), diffPng);
+              const origFullPng = PNG.sync.read(fs.readFileSync(path.join(caseDir, 'original.png')));
+              const auditFullPng = PNG.sync.read(fs.readFileSync(path.join(caseDir, 'audit.png')));
+              if (!compareSheets.has(viewport.label)) compareSheets.set(viewport.label, []);
+              compareSheets.get(viewport.label).push({ left: origFullPng, right: auditFullPng, game: gameId });
+            } catch (err) {
+              paintError = String(err && err.message ? err.message : err);
+            }
           }
-
-          const recallResult = computeRecall(sourceTexts, merged.renderedTexts);
-          const fabricated = findFabricatedTexts(merged.webglTexts, sourceTexts, pageInnerText);
-          const overlaps = countTextOverlaps(merged.renderedTexts, { overlapRatioMin: thresholds.overlapRatioMin });
-          const dupRendered = countDuplicateRenderedTexts(merged.renderedTexts);
 
           const flowClickErrors = viewport.label === FLOW_VIEWPORT.label ? flow.pageErrorsAfterClick : 0;
 
           const metrics = {
-            recall: recallResult.recall,
-            recallTotal: recallResult.total,
-            recallMatched: recallResult.matched,
-            missingTexts: recallResult.missingTexts,
-            fabricatedTexts: fabricated,
-            textOverlapCount: overlaps.textOverlapCount,
-            totalOverlapPairs: overlaps.totalOverlapPairs,
-            textOverlaps: overlaps.textOverlaps,
-            pixelSource: PIXEL_SOURCE_NOTE,
-            totalPixels: paint ? paint.totalPixels : null,
-            maskedPixels: paint ? paint.maskedPixels : null,
-            comparablePixels: paint ? paint.comparablePixels : null,
-            paintDiffPixels: paint ? paint.paintDiffPixels : null,
-            paintRatio: paint ? paint.paintRatio : null,
-            blobMax: paint ? paint.blobMax : null,
-            comparableRatio: paint ? paint.comparableRatio : null,
-            comparableAreaRatio: paint ? paint.comparableAreaRatio : null,
+            recall: textMetrics.recall,
+            recallTotal: textMetrics.recallTotal,
+            recallMatched: textMetrics.recallMatched,
+            missingTexts: textMetrics.missingTexts,
+            fabricatedTexts: textMetrics.fabricatedTexts,
+            textOverlapCount: textMetrics.textOverlapCount,
+            totalOverlapPairs: textMetrics.totalOverlapPairs,
+            textOverlaps: textMetrics.textOverlaps,
+            pixelSource: isAir1 ? AIR1_PIXEL_SOURCE_NOTE : PIXEL_SOURCE_NOTE,
+            totalPixels: isAir1 ? (air1Pixel ? air1Pixel.metrics.totalPixels : null) : (paint ? paint.totalPixels : null),
+            maskedPixels: isAir1 ? 0 : (paint ? paint.maskedPixels : null),
+            comparablePixels: isAir1 ? (air1Pixel ? air1Pixel.metrics.countedPixels : null) : (paint ? paint.comparablePixels : null),
+            paintDiffPixels: isAir1 ? (air1Pixel ? air1Pixel.metrics.diffPixels : null) : (paint ? paint.paintDiffPixels : null),
+            paintRatio: isAir1 ? null : (paint ? paint.paintRatio : null),
+            blobMax: isAir1 ? null : (paint ? paint.blobMax : null),
+            comparableRatio: isAir1 ? 1 : (paint ? paint.comparableRatio : null),
+            comparableAreaRatio: isAir1 ? 1 : (paint ? paint.comparableAreaRatio : null),
             comparableAreaMinRatio: thresholds.comparableAreaMinRatio,
             canvasMaskAreaRatio: canvasAreaRatio,
-            degradedSnapshot: merged.degraded,
-            snapshotLevel: merged.level,
-            unknownSourceCount: merged.unknownSourceCount,
+            degradedSnapshot: textMetrics.degradedSnapshot,
+            snapshotLevel: textMetrics.snapshotLevel,
+            unknownSourceCount: textMetrics.unknownSourceCount,
             bootError: audit.bootError || null,
             originalPageErrors: original.pageErrors || [],
             auditPageErrors: audit.pageErrors || [],
             flow: viewport.label === FLOW_VIEWPORT.label ? baseCase.flow : undefined,
             pageErrorsAfterClick: flowClickErrors,
             paintError: paintError || undefined,
-            flatTextCount: flatTextRegions ? flatTextRegions.length : null,
+            flatTextCount: isAir1 ? null : (flatTextRegions ? flatTextRegions.length : null),
             flatTextSamples: flatTextRegions ? flatTextRegions.slice(0, 5) : [],
-            duplicateRenderedCount: dupRendered.duplicateCount,
-            duplicateRenderedSamples: dupRendered.samples,
+            duplicateRenderedCount: textMetrics.duplicateRenderedCount,
+            duplicateRenderedSamples: textMetrics.duplicateRenderedSamples,
             badgeClickable: audit.badgeClickable !== false,
             badgeClickHitTag: audit.badgeClickHitTag || null,
+            adapterKind,
+            adapterSchema: audit.adapterSchema || null,
+            datasetState: baseCase.datasetState,
           };
+          if (isAir1) {
+            metrics.emptyRenderedText = textMetrics.emptyRenderedText;
+            metrics.invalidRectCount = textMetrics.invalidRectCount;
+            metrics.bootPrecheckPass = Boolean(air1Boot && !air1Boot.bootError && !audit.bootTimedOut);
+            metrics.air1PixelDiff = air1Pixel ? {
+              pass: air1Pixel.pass,
+              reasons: air1Pixel.reasons,
+              diffRatio: air1Pixel.metrics.diffRatio,
+              diffPixels: air1Pixel.metrics.diffPixels,
+              totalPixels: air1Pixel.metrics.totalPixels,
+              inkMass: air1Pixel.metrics.inkMass,
+              maxDelta: air1Pixel.metrics.maxDelta,
+              meanAbsDiff: air1Pixel.metrics.meanAbsDiff,
+              tolerance: air1Pixel.metrics.tolerance,
+              thresholds: air1Pixel.thresholds,
+              tolNote: air1Pixel.tolNote,
+              diffBoundingBox: air1Pixel.diffBoundingBox,
+              topRegions: air1Pixel.topRegions,
+            } : null;
+            metrics.air1FlowPass = viewport.label === FLOW_VIEWPORT.label
+              ? (flow.adapterKind === 'air1'
+                ? (flow.notApplicable === true ? null : flow.flowPass === true)
+                : null)
+              : null;
+            metrics.air1FlowReason = flow.reason || null;
+            if (paintError) {
+              metrics.bootError = metrics.bootError || `AIR1 整页像素比对失败（fail-closed）: ${paintError}`;
+            }
+          }
           if (paint && paint.comparableRatio < 0.9) {
             metrics.warnings = [`掩码后剩余可比对面积为 ${(paint.comparableRatio * 100).toFixed(1)}%（硬门下限 ${(MIN_COMPARABLE_AREA_RATIO * 100).toFixed(0)}%）`];
           }
-          if (paintError) metrics.bootError = metrics.bootError || `像素比对失败（fail-closed）: ${paintError}`;
+          if (paintError && !isAir1) metrics.bootError = metrics.bootError || `像素比对失败（fail-closed）: ${paintError}`;
+
+          if (isAir1 && air1Boot && air1Boot.bootError && !metrics.bootError) {
+            metrics.bootError = air1Boot.bootError;
+          }
 
           const evaluation = evaluateCaseGate(metrics, {
             thresholds,

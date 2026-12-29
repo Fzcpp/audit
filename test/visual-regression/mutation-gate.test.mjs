@@ -67,16 +67,17 @@ function httpGet(url) {
 
 test('M501-01 schema 常量与 MUTATION_SPECS 数量、冻结、唯一 id', () => {
   assert.equal(MUTATION_GATE_SCHEMA, 'audit-main-screen-mutation-gate/1');
-  assert.equal(MUTATION_SPECS.length, 11);
+  assert.equal(MUTATION_SPECS.length, 15);
   assert.equal(Object.isFrozen(MUTATION_SPECS), true);
   const expectedIds = [
     'missing-texts', 'fabricated-label', 'overlap-pair', 'large-color-blob',
     'localized-blob', 'area-mask-gaming', 'degraded-snapshot',
     'flat-box-over-text', 'duplicate-rendered-item', 'badge-occluded-by-layer',
     'flow-click-blocked',
+    'air1-no-ready', 'air1-renderedtext-missing', 'air1-fabricated', 'air1-blank-canvas',
   ];
   assert.deepEqual(MUTATION_SPECS.map((s) => s.id), expectedIds);
-  assert.equal(new Set(MUTATION_SPECS.map((s) => s.id)).size, 11);
+  assert.equal(new Set(MUTATION_SPECS.map((s) => s.id)).size, 15);
   for (const s of MUTATION_SPECS) {
     assert.equal(Object.isFrozen(s), true);
     assert.equal(typeof s.title, 'string');
@@ -86,24 +87,33 @@ test('M501-01 schema 常量与 MUTATION_SPECS 数量、冻结、唯一 id', () =
 
 test('M501-02 每个 case 变异 targetCheck 都是真实判官 checks 键名或 degraded 特判，flow 仅 1 个', () => {
   const judgeKeys = Object.keys(goodEval().checks);
-  const caseAllowed = new Set(['recallPass', 'fabricatedPass', 'overlapPass', 'areaPass', 'paintPass', 'blobPass', 'degraded', 'textInkPass', 'duplicateTextPass', 'badgePass']);
+  const caseAllowed = new Set([
+    'recallPass', 'fabricatedPass', 'overlapPass', 'areaPass', 'paintPass', 'blobPass', 'degraded',
+    'textInkPass', 'duplicateTextPass', 'badgePass',
+    'air1BootPass', 'air1TextPass', 'air1PixelPass',
+  ]);
   const caseTargets = [];
   const flowSpecs = [];
   for (const s of MUTATION_SPECS) {
     assert.ok(s.scope === 'case' || s.scope === 'flow');
     if (s.scope === 'case') {
       assert.ok(caseAllowed.has(s.targetCheck), `非法 targetCheck: ${s.targetCheck}`);
-      assert.ok(s.targetCheck === 'degraded' || judgeKeys.includes(s.targetCheck));
+      const isAir1Spec = s.adapterKind === 'air1';
+      assert.ok(
+        s.targetCheck === 'degraded' || judgeKeys.includes(s.targetCheck) || isAir1Spec,
+        `targetCheck ${s.targetCheck} 须是判官键名、degraded 特判或 AIR1 专属键`,
+      );
       caseTargets.push(s.targetCheck);
     } else {
       flowSpecs.push(s);
       assert.equal(s.targetCheck, 'flowPass');
     }
   }
-  assert.equal(caseTargets.length, 10);
+  // 旧 overlay 10 个 targetCheck 各 1 + AIR1 3 个新键（air1TextPass 被 missing/fabricated 共用 2 次）
+  assert.equal(caseTargets.length, 14);
   assert.equal(flowSpecs.length, 1);
   assert.equal(flowSpecs[0].id, 'flow-click-blocked');
-  assert.equal(new Set(caseTargets).size, 10);
+  assert.equal(new Set(caseTargets).size, 13);
 });
 
 test('M501-03 parseArgs 默认参数：默认 games、--chrome 兜底、--playwright-from 默认', () => {
@@ -379,7 +389,7 @@ test('M501-21 动态 import 无副作用：干净无 node_modules 临时目录�
       timeout: 15000,
     });
     assert.equal(r.status, 0, `子进程应自行退出 exit 0，实得 status=${r.status} stderr=${r.stderr}`);
-    assert.ok(String(r.stdout).includes('LOADED 11'), String(r.stdout));
+    assert.ok(String(r.stdout).includes('LOADED 15'), String(r.stdout));
     assert.deepEqual(fs.readdirSync(tmp), []);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
@@ -461,7 +471,8 @@ test('M492 CP3-01 新增 3 个 case 变异 spec 合法且 targetCheck 各不相�
   const defaultGamesRunCount = ['boxhead', 'random-dice']
     .reduce((acc, g) => acc + MUTATION_SPECS.filter((s) => s.scope === 'case').length, 0)
     + MUTATION_SPECS.filter((s) => s.scope === 'flow').length * 2;
-  assert.equal(defaultGamesRunCount, 22);
+  // 14 个 case spec × 2 款 + 1 个 flow spec × 2 款 = 30（AIR1 4 spec 含 2 个共用 air1TextPass）
+  assert.equal(defaultGamesRunCount, 30);
 });
 
 test('M492 CP3-02 textInkPass 变异非空洞：flatTextCount 0→1 使 textInkPass true→false 且 pass true→false，assessCaseMutation 判 caught', () => {
@@ -496,6 +507,103 @@ test('M492 CP3-03 duplicateTextPass 变异非空洞：duplicateRenderedCount 0�
   assert.equal(verdict.caught, true);
   assert.equal(verdict.vacuousBaseline, false);
   assert.equal(assessCaseMutation(spec, runEvalWithNewMetrics({ duplicateRenderedCount: 1 }), mut).caught, false);
+});
+
+test('AIR1-MUT-01 AIR1 spec 合法性：4 个新 spec 冻结、adapterKind=air1、可注入', () => {
+  const expected = [
+    ['air1-no-ready', 'air1BootPass'],
+    ['air1-renderedtext-missing', 'air1TextPass'],
+    ['air1-fabricated', 'air1TextPass'],
+    ['air1-blank-canvas', 'air1PixelPass'],
+  ];
+  for (const [id, target] of expected) {
+    const s = MUTATION_SPECS.find((x) => x.id === id);
+    assert.ok(s, `缺少 ${id}`);
+    assert.equal(s.scope, 'case');
+    assert.equal(s.targetCheck, target);
+    assert.equal(s.adapterKind, 'air1');
+    assert.equal(Object.isFrozen(s), true);
+    assert.ok(s.title.length > 0);
+    const inj = injectMutationIntoHtml('<html><body></body></html>', id);
+    assert.ok(inj.includes(id) && inj.includes('<script>'), `${id} 须可注入`);
+  }
+  // 旧 overlay spec 不带 adapterKind（零回归）
+  for (const s of MUTATION_SPECS) {
+    if (!s.id.startsWith('air1-')) assert.equal(s.adapterKind, undefined, `${s.id} 不得带 adapterKind`);
+  }
+});
+
+test('AIR1-MUT-02 assessCaseMutation AIR1 非空洞：air1 基线绿+变异红才 caught，overlay 基线 vacuous', () => {
+  const spec = MUTATION_SPECS.find((s) => s.id === 'air1-no-ready');
+  const air1Checks = (overrides = {}) => ({
+    ...goodEval().checks,
+    air1BootPass: true, air1TextPass: true, air1PixelPass: true, air1FlowPass: true,
+    ...overrides,
+  });
+  const base = {
+    metrics: { adapterKind: 'air1', degradedSnapshot: false },
+    evaluation: { pass: true, checks: air1Checks(), reasons: [] },
+    mutationApplied: true,
+  };
+  const mut = {
+    metrics: { adapterKind: 'air1', degradedSnapshot: false, bootError: 'dataset 非 ready' },
+    evaluation: { pass: false, checks: air1Checks({ air1BootPass: false }), reasons: ['boot'] },
+    mutationApplied: true,
+  };
+  const ok = assessCaseMutation(spec, base, mut);
+  assert.equal(ok.caught, true);
+  assert.equal(ok.vacuousBaseline, false);
+
+  // overlay 基线（无 air1 键）→ vacuous，不冒充抓到
+  const overlayBase = {
+    metrics: { degradedSnapshot: false },
+    evaluation: { pass: true, checks: goodEval().checks, reasons: [] },
+    mutationApplied: true,
+  };
+  const vac = assessCaseMutation(spec, overlayBase, mut);
+  assert.equal(vac.caught, false);
+  assert.equal(vac.vacuousBaseline, true);
+
+  // 变异后仍绿 → 不算 caught
+  const stillGreen = {
+    metrics: { adapterKind: 'air1', degradedSnapshot: false },
+    evaluation: { pass: true, checks: air1Checks(), reasons: [] },
+    mutationApplied: true,
+  };
+  assert.equal(assessCaseMutation(spec, base, stillGreen).caught, false);
+});
+
+test('AIR1-MUT-03 真实判官联动：evaluateCaseGate AIR1 三门（boot/text/pixel）删断言即转红', () => {
+  const specBoot = MUTATION_SPECS.find((s) => s.id === 'air1-no-ready');
+  const specText = MUTATION_SPECS.find((s) => s.id === 'air1-renderedtext-missing');
+  const specFab = MUTATION_SPECS.find((s) => s.id === 'air1-fabricated');
+  const specPix = MUTATION_SPECS.find((s) => s.id === 'air1-blank-canvas');
+  const good = () => ({
+    adapterKind: 'air1', bootPrecheckPass: true, bootError: null, auditPageErrors: [],
+    recall: 1, fabricatedTexts: [], textOverlapCount: 0, duplicateRenderedCount: 0,
+    emptyRenderedText: false, degradedSnapshot: false, pageErrorsAfterClick: 0,
+    air1PixelDiff: { pass: true, reasons: [], diffRatio: 0.001 }, air1FlowPass: true,
+  });
+  const wrap = (m) => ({ metrics: m, evaluation: evaluateCaseGate(m), mutationApplied: true });
+  const base = wrap(good());
+  assert.equal(base.evaluation.pass, true);
+
+  const mutBoot = wrap({ ...good(), bootPrecheckPass: false, bootError: 'dataset 非 ready' });
+  assert.equal(assessCaseMutation(specBoot, base, mutBoot).caught, true);
+
+  const mutText = wrap({ ...good(), emptyRenderedText: true, degradedSnapshot: true, recall: 0 });
+  assert.equal(assessCaseMutation(specText, base, mutText).caught, true);
+
+  const mutFab = wrap({ ...good(), fabricatedTexts: [{ text: '夔鼍赑屃魑魅AIR1' }] });
+  assert.equal(mutFab.evaluation.checks.air1TextPass, false);
+  assert.equal(assessCaseMutation(specFab, base, mutFab).caught, true);
+
+  const mutPix = wrap({ ...good(), air1PixelDiff: null });
+  assert.equal(assessCaseMutation(specPix, base, mutPix).caught, true);
+
+  // 基线本身红 → vacuous（门有牙但基线空洞不算抓到）
+  const redBase = wrap({ ...good(), bootPrecheckPass: false });
+  assert.equal(assessCaseMutation(specBoot, redBase, mutBoot).vacuousBaseline, true);
 });
 
 test('M492 CP3-04 badgePass 变异非空洞：badgeClickable true→false 使 badgePass true→false', () => {
