@@ -25,8 +25,12 @@
  *   `max(bytes, 2 * oldCapacity)`, aligned up. Repeated `ensure` calls with
  *   a sufficient capacity never move the slot or the cursor.
  * - Per-slot requests are capped at `maxBytes` (default 64 MiB, the layout
- *   ABI cap from `abi-codec.mjs`); exceeding it fails before the arena is
- *   touched.
+ *   ABI cap from `abi-codec.mjs`): both the requested `byteLength` and the
+ *   aligned capacity actually allocated (fresh slots included —
+ *   `alignUp(max(bytes, minSlotCapacity), effectiveAlign)` and the doubling
+ *   relocation capacity) must fit under the cap, failing before the arena
+ *   is touched. The one exemption is a zero-length fresh slot, which
+ *   allocates no bytes.
  *
  * Relocation after memory growth (ABI.md §1.5):
  * - Growing the underlying memory (by this layer's `ensure` or by any other
@@ -39,6 +43,11 @@
  * - `sync()` reports the relocation (`relocated: true`) exactly once per
  *   detected epoch change, and also detects an external arena
  *   `reset`/`rewind` generation change, which invalidates every slot.
+ * - `reset()` probes the arena operationally (`mark()`) before claiming
+ *   success: on a detached/shrunk buffer it throws `DETACHED_BUFFER`
+ *   without clearing slots or bumping the generation. A detached arena
+ *   can never be recovered by reset; the layout stays unusable and every
+ *   operation keeps failing closed with `DETACHED_BUFFER`.
  *
  * Fail-closed contract: unknown slots, invalid sizes/alignments, bounds
  * violations, foreign or stale descriptors/views, exhausted capacity and
@@ -47,8 +56,13 @@
  * write, and never replace a slot record (allocation happens before any
  * layout state changes). The layout is the sole allocator over its arena
  * between resets; interleaved direct arena reservations by other owners
- * are the caller's responsibility (generation/epoch sync still detects
- * resets and growth).
+ * are the caller's responsibility by default (generation/epoch sync still
+ * detects resets and growth). With the opt-in `strictCursor: true`
+ * constructor option, `sync()` additionally fails closed with
+ * `CURSOR_MOVED` when the arena cursor moved without a layout operation
+ * (externally reserved bytes ahead of the layout's own high-water mark);
+ * only the layout's own allocations, `reset()` and external resets/rewinds
+ * may move the cursor under strict mode.
  */
 
 import {
@@ -118,6 +132,7 @@ export const CORE_ARENA_LAYOUT_ERROR = Object.freeze({
   DETACHED_BUFFER: 'DETACHED_BUFFER',
   GROW_UNSUPPORTED: 'GROW_UNSUPPORTED',
   GROW_FAILED: 'GROW_FAILED',
+  CURSOR_MOVED: 'CURSOR_MOVED',
 });
 
 /** Short alias for `CORE_ARENA_LAYOUT_ERROR`. */
@@ -216,6 +231,8 @@ export class CoreArenaLayout {
   #minSlotCapacity = CORE_ARENA_DEFAULT_MIN_SLOT_CAPACITY;
   #maxBytes = CORE_ARENA_MAX_BYTES;
   #growDefault = true;
+  #strictCursor = false;
+  #expectedCursor = null;
 
   /**
    * @param {SharedArena|object|ArrayBuffer} arenaOrSource - a `SharedArena`
@@ -226,8 +243,12 @@ export class CoreArenaLayout {
    * @param {number} [options.slotAlign=4096] - power of two in [1, 65536].
    * @param {number} [options.minSlotCapacity=4096] - minimum capacity of a
    *   fresh non-empty slot (before alignment).
-   * @param {number} [options.maxBytes=67108864] - per-slot request cap.
+   * @param {number} [options.maxBytes=67108864] - per-slot request cap
+   *   (applies to the requested length and the aligned capacity allocated).
    * @param {boolean} [options.grow=true] - default for `ensure` growth.
+   * @param {boolean} [options.strictCursor=false] - when true, `sync()`
+   *   fails closed with `CURSOR_MOVED` if the arena cursor moved without a
+   *   layout operation (interleaved foreign reservation).
    * @param {object} [options.arenaOptions] - forwarded to `SharedArena` when
    *   wrapping a raw source; rejected when a `SharedArena` is passed in.
    */
@@ -258,6 +279,13 @@ export class CoreArenaLayout {
         this.#growDefault = opts.grow;
       }
 
+      if (opts.strictCursor !== undefined) {
+        if (typeof opts.strictCursor !== 'boolean') {
+          fail(E.INVALID_OPTIONS, `strictCursor option must be a boolean, got ${String(opts.strictCursor)}`);
+        }
+        this.#strictCursor = opts.strictCursor;
+      }
+
       if (arenaOrSource instanceof SharedArena) {
         if (opts.arenaOptions !== undefined) {
           fail(E.INVALID_OPTIONS, 'arenaOptions is only valid when wrapping a raw memory source');
@@ -283,6 +311,7 @@ export class CoreArenaLayout {
     }
     this.#arena = arena;
     this.#baselineArenaGeneration = arena.generation;
+    if (this.#strictCursor) this.#expectedCursor = arena.offset;
     this.#syncInternal();
   }
 
@@ -296,8 +325,9 @@ export class CoreArenaLayout {
     return this.#arena;
   }
 
-  /** Layout generation; increments on `reset()` and on external arena resets. */
+  /** Layout generation (syncs first, like `bufferEpoch`); increments on `reset()` and external arena resets. */
   get generation() {
+    this.#syncInternal();
     return this.#generation;
   }
 
@@ -319,6 +349,11 @@ export class CoreArenaLayout {
     return this.#maxBytes;
   }
 
+  /** Whether strict cursor checking is enabled. */
+  get strictCursor() {
+    return this.#strictCursor;
+  }
+
   #syncInternal() {
     let epoch;
     let arenaGeneration;
@@ -337,6 +372,13 @@ export class CoreArenaLayout {
       this.#generation += 1;
       this.#baselineArenaGeneration = arenaGeneration;
       resetDetected = true;
+      if (this.#strictCursor) this.#expectedCursor = this.#arena.offset;
+    } else if (this.#strictCursor && this.#arena.offset !== this.#expectedCursor) {
+      fail(
+        E.CURSOR_MOVED,
+        `arena cursor moved to ${this.#arena.offset} without a layout operation (expected ${this.#expectedCursor}); interleaved foreign reservations are forbidden in strictCursor mode`,
+        { expectedCursor: this.#expectedCursor, actualCursor: this.#arena.offset },
+      );
     }
     this.#lastEpoch = epoch;
     return { bufferEpoch: epoch, relocated, resetDetected };
@@ -347,7 +389,9 @@ export class CoreArenaLayout {
    * reset, detach damage). Returns a frozen
    * `{ generation, bufferEpoch, relocated, resetDetected }` report;
    * `relocated` is true exactly once per epoch change, after which every
-   * previously issued view/descriptor must be re-fetched.
+   * previously issued view/descriptor must be re-fetched. In strict-cursor
+   * mode a cursor moved by a foreign reservation throws `CURSOR_MOVED`
+   * instead of returning a report.
    */
   sync() {
     const result = this.#syncInternal();
@@ -424,17 +468,14 @@ export class CoreArenaLayout {
       fail(E.INVALID_ARGUMENT, 'ensure capacity overflows the safe integer range');
     }
     if (newCapacity > this.#maxBytes && byteLength > 0) {
-      // Doubling a slot already at the cap must fail closed, not allocate
-      // past the cap; a request that itself fits is handled above.
-      if (existing) {
-        fail(
-          E.BOUNDS,
-          `reallocating slot ${slot} to ${newCapacity} bytes exceeds maxBytes cap ${this.#maxBytes}`,
-        );
-      }
-    }
-    if (byteLength > this.#maxBytes) {
-      fail(E.BOUNDS, `ensure of ${byteLength} bytes exceeds maxBytes cap ${this.#maxBytes}`);
+      // The cap bounds the capacity actually allocated: fresh slots whose
+      // minSlotCapacity/alignment rounding exceeds maxBytes, and doubling
+      // relocations past the cap, both fail closed. A zero-length fresh
+      // slot (newCapacity 0) is exempt: it allocates no bytes.
+      fail(
+        E.BOUNDS,
+        `allocating slot ${slot} with aligned capacity ${newCapacity} bytes exceeds maxBytes cap ${this.#maxBytes}`,
+      );
     }
 
     let reservation;
@@ -444,7 +485,10 @@ export class CoreArenaLayout {
       throw wrapArenaError(error, `core-arena ensure(${slot})`);
     }
     // The reservation may have grown memory (new buffer/epoch); re-sync so
-    // the copy below and the descriptor use the current buffer.
+    // the copy below and the descriptor use the current buffer. In
+    // strict-cursor mode the arena cursor now legitimately moved by our own
+    // reservation, so refresh the expected cursor before syncing.
+    if (this.#strictCursor) this.#expectedCursor = this.#arena.offset;
     this.#syncInternal();
 
     if (existing && Math.min(existing.capacity, newCapacity) > 0) {
@@ -896,22 +940,29 @@ export class CoreArenaLayout {
   /**
    * Reset every slot and start a new layout generation (delegates to the
    * arena reset; contents are not zeroed). All prior descriptors and views
-   * go stale. Returns the new generation.
+   * go stale. Returns the new generation. The arena is probed operationally
+   * (`mark()`) BEFORE anything changes: on a detached/shrunk buffer this
+   * throws `DETACHED_BUFFER` without claiming success, clearing slots, or
+   * bumping the generation — a detached arena can never be recovered, so
+   * the layout stays consistently unusable instead of bricking behind a
+   * false success.
    */
   reset() {
     try {
+      this.#arena.mark();
+    } catch (error) {
+      throw wrapArenaError(error, 'core-arena-layout reset');
+    }
+    try {
       this.#arena.reset();
+      this.#lastEpoch = this.#arena.sync();
     } catch (error) {
       throw wrapArenaError(error, 'core-arena-layout reset');
     }
     this.#slots.clear();
     this.#generation += 1;
     this.#baselineArenaGeneration = this.#arena.generation;
-    try {
-      this.#lastEpoch = this.#arena.sync();
-    } catch (error) {
-      throw wrapArenaError(error, 'core-arena-layout reset sync');
-    }
+    if (this.#strictCursor) this.#expectedCursor = this.#arena.offset;
     return this.#generation;
   }
 }

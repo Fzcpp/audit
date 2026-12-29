@@ -670,6 +670,123 @@ test('stats() snapshot: fields, canonical order, frozen', () => {
   assert.ok(Object.isFrozen(stats.slots[0]));
 });
 
+test('P1-1 regression: reset() on a shrunk/detached arena fails closed without claiming success', () => {
+  const { layout, mem } = smallLayout();
+  const font = layout.ensure('font', 64);
+  const genBefore = layout.generation;
+
+  mem._shrinkTo(8);
+  // reset() must probe operationally (mark()) and throw without bumping the
+  // generation, clearing slots, or returning a fake-success new generation.
+  assert.throws(() => layout.reset(), (err) => {
+    assert.ok(err instanceof CoreArenaLayoutError, `expected CoreArenaLayoutError, got ${String(err)}`);
+    assert.equal(err.code, CORE_ARENA_LAYOUT_ERROR.DETACHED_BUFFER);
+    return true;
+  });
+
+  // Documented unrecoverable state: every follow-up fails closed consistently
+  // (the generation getter syncs, so it throws too rather than reporting the
+  // unbumped generation; isCurrent predicates report false).
+  assertCode(() => layout.sync(), CORE_ARENA_LAYOUT_ERROR.DETACHED_BUFFER);
+  assertCode(() => layout.ensure('style', 64), CORE_ARENA_LAYOUT_ERROR.DETACHED_BUFFER);
+  assertCode(() => layout.stats(), CORE_ARENA_LAYOUT_ERROR.DETACHED_BUFFER);
+  assertCode(() => layout.capacity('font'), CORE_ARENA_LAYOUT_ERROR.DETACHED_BUFFER);
+  assertCode(() => layout.generation, CORE_ARENA_LAYOUT_ERROR.DETACHED_BUFFER);
+  assert.equal(layout.isCurrent(font), false);
+  // A second reset attempt also fails closed; nothing is ever claimed.
+  assertCode(() => layout.reset(), CORE_ARENA_LAYOUT_ERROR.DETACHED_BUFFER);
+  assert.ok(genBefore >= 0);
+});
+
+test('P2-1 regression: maxBytes also caps fresh-slot aligned capacity', () => {
+  // byteLength (100) fits maxBytes (1024), but alignUp(max(100, 4096), 4096)
+  // = 4096 > 1024: the fresh allocation must fail closed before touching
+  // the arena, instead of silently allocating past the cap.
+  const mem = makeMock(1);
+  const layout = new CoreArenaLayout(mem, { slotAlign: 4096, minSlotCapacity: 4096, maxBytes: 1024 });
+  assertCode(() => layout.ensure('font', 100), CORE_ARENA_LAYOUT_ERROR.BOUNDS);
+  assert.equal(layout.capacity('font'), 0);
+  assert.equal(layout.arena.offset, 0, 'failed fresh ensure must not move the arena cursor');
+  assertCode(() => layout.ptr('font'), CORE_ARENA_LAYOUT_ERROR.NOT_ALLOCATED);
+
+  // A fresh slot whose aligned capacity fits the cap still allocates.
+  const ok = new CoreArenaLayout(makeMock(1), { slotAlign: 256, minSlotCapacity: 256, maxBytes: 1024 });
+  assert.equal(ok.ensure('font', 100).capacity, 256);
+
+  // Per-call alignment rounding is capped the same way.
+  const { layout: raise } = smallLayout({ maxBytes: 1024 });
+  assertCode(() => raise.ensure('font', 100, { align: 4096 }), CORE_ARENA_LAYOUT_ERROR.BOUNDS);
+  assert.equal(raise.capacity('font'), 0);
+
+  // The zero-length fresh slot stays exempt: it allocates no bytes at all.
+  const zero = new CoreArenaLayout(makeMock(1), { slotAlign: 4096, minSlotCapacity: 4096, maxBytes: 1024 });
+  assert.equal(zero.ensure('font', 0).capacity, 0);
+});
+
+test('P2-2 regression: generation getter syncs after an external arena reset', () => {
+  const { layout } = smallLayout();
+  layout.ensure('font', 64);
+  assert.equal(layout.generation, 0);
+
+  layout.arena.reset();
+  // The getter syncs (like bufferEpoch): the new generation is visible
+  // immediately, without an intervening sync()/ptr()/ensure().
+  assert.equal(layout.generation, 1);
+  assert.equal(layout.sync().generation, 1);
+  assert.equal(layout.capacity('font'), 0);
+});
+
+test('P2-3 strictCursor: foreign reservation fails closed; default mode unchanged', () => {
+  // Default (non-strict): an interleaved foreign reservation is the caller's
+  // responsibility and the layout simply allocates after it (documented).
+  const { layout: lax, arena: laxArena } = smallLayout();
+  lax.ensure('font', 64);
+  laxArena.reserve(128);
+  const laxStyle = lax.ensure('style', 64);
+  assert.equal(laxStyle.offset, 192);
+
+  // Strict mode: the same interleaving throws CURSOR_MOVED and allocates
+  // nothing. (capacity() cannot be asserted here: it syncs first, so it
+  // throws CURSOR_MOVED too.)
+  const { layout, arena } = smallLayout({ strictCursor: true });
+  assert.equal(layout.strictCursor, true);
+  layout.ensure('font', 64);
+  arena.reserve(128);
+  assertCode(() => layout.sync(), CORE_ARENA_LAYOUT_ERROR.CURSOR_MOVED);
+  assertCode(() => layout.ensure('style', 64), CORE_ARENA_LAYOUT_ERROR.CURSOR_MOVED);
+  assertCode(() => layout.capacity('font'), CORE_ARENA_LAYOUT_ERROR.CURSOR_MOVED);
+
+  // Strict validation: non-boolean option fails closed.
+  assertCode(
+    () => new CoreArenaLayout(makeMock(1), { strictCursor: 'yes' }),
+    CORE_ARENA_LAYOUT_ERROR.INVALID_OPTIONS,
+  );
+});
+
+test('P2-3 strictCursor: own allocations, growth, rewind and reset stay consistent', () => {
+  const mem = makeMock(1);
+  const layout = new CoreArenaLayout(mem, { slotAlign: 64, minSlotCapacity: 64, strictCursor: true });
+  layout.ensure('font', 60000);
+  layout.ensure('style', 60000); // grows the backing memory; cursor refresh keeps strict sync happy
+  assert.equal(layout.sync().relocated, false);
+  const relocated = layout.ensure('font', 70000); // our own relocation
+  // Doubling: 2 * alignUp(60000, 64) = 2 * 60032 = 120064.
+  assert.equal(relocated.capacity, 120064);
+  assert.equal(layout.capacity('font'), 120064);
+
+  // External rewind starts a new arena generation: strict mode re-bases.
+  const mark = layout.arena.mark();
+  layout.arena.rewind(mark);
+  assert.equal(layout.sync().resetDetected, true);
+  layout.ensure('render', 64);
+  assert.equal(layout.capacity('render'), 64);
+
+  // Our own reset re-bases the expected cursor too.
+  assert.equal(layout.reset(), 2);
+  layout.ensure('font', 64);
+  assert.equal(layout.capacity('font'), 64);
+});
+
 test('source hygiene: no node: imports, no eval/Function, LF only', () => {
   const src = readFileSync(
     fileURLToPath(new URL('../../src/air-kernel-core/core-arena-layout.mjs', import.meta.url)),
