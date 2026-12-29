@@ -11,9 +11,12 @@
  * byte-identical. Phase B completeness cases (combined shadows, both-axis
  * grid, flex-basis content/ch/linear, linear percentage calc, edge+offset
  * clip, unnamed animation, transition steps, table display degradation)
- * must emit; only box-dependent remainders (non-linear percentage calc,
- * percentage edge+offset in background position) degrade to
- * `styleRecordV2 === null` + a recorded error without failing v1.
+ * must emit; only box-dependent remainders (genuinely piecewise percentage
+ * calc such as min(10%, 20px)) degrade to `styleRecordV2 === null` + a
+ * recorded error without failing v1. Percentage edge+offset background
+ * positions, affine-in-percent min/max/clamp and the four legacy paint enum
+ * words (border-style/visibility/pointer-events/text-transform) emit, pinned
+ * in style-record-v2-representability.test.mjs.
  */
 
 import test from 'node:test';
@@ -475,12 +478,14 @@ test('box-dependent remainders degrade to null v2 + recorded error, v1 unaffecte
   resolver.setRules([
     { selector: '.ok', declarations: { width: '10px' } },
     { selector: '.nonlinearclip', declarations: { 'clip-path': 'inset(min(10%, 20px))', width: '10px' } },
-    { selector: '.bgedgepct', declarations: { 'background-image': 'url(a.png)', 'background-position': 'right 10% bottom', width: '10px' } },
+    { selector: '.nonlinearclamp', declarations: { 'clip-path': 'inset(clamp(10%, 20px, 80%))', width: '10px' } },
+    { selector: '.nonlinearbg', declarations: { 'background-image': 'url(a.png)', 'background-size': 'max(50%, 200px)', width: '10px' } },
   ]);
   const ok = el('div', { className: 'ok' });
   const nonlinear = el('div', { className: 'nonlinearclip' });
-  const bgEdgePct = el('div', { className: 'bgedgepct' });
-  const root = doc([ok, nonlinear, bgEdgePct]);
+  const nonlinearClamp = el('div', { className: 'nonlinearclamp' });
+  const nonlinearBg = el('div', { className: 'nonlinearbg' });
+  const root = doc([ok, nonlinear, nonlinearClamp, nonlinearBg]);
   const res = resolver.resolveTree(root, { viewport: VP });
 
   assert.ok(resolver.getStyleRecordV2(ok) instanceof Uint32Array);
@@ -490,8 +495,11 @@ test('box-dependent remainders degrade to null v2 + recorded error, v1 unaffecte
     [nonlinear, 'percentage calc()', () => {
       assert.ok(resolver.getBoxExtras(nonlinear).clipPath, 'v1 clip-path stays symbolic and available');
     }],
-    [bgEdgePct, 'needs a reference box', () => {
-      assert.ok(resolver.getBackgroundLayers(bgEdgePct), 'v1 background layers stay available');
+    [nonlinearClamp, 'percentage calc()', () => {
+      assert.ok(resolver.getBoxExtras(nonlinearClamp).clipPath, 'v1 clamps stay symbolic and available');
+    }],
+    [nonlinearBg, 'percentage calc()', () => {
+      assert.ok(resolver.getBackgroundLayers(nonlinearBg), 'v1 background layers stay available');
     }],
   ];
   for (const [node, needle, checkV1] of cases) {
