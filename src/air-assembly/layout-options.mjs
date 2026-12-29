@@ -450,6 +450,48 @@ export function createResolverLayoutHooks(resolver, options = {}) {
   const gridCache = new WeakMap();
   const resolveViewport = (viewport) => (isPlainObject(viewport) ? viewport : fallbackViewport);
 
+  // Element-shaped nodes only: `resolver.resolveNode` re-validates the whole
+  // ancestor chain per call, so hooks must never trigger it for text nodes or
+  // nodes that already have a cached resolver side entry.
+  function isElementishNode(node) {
+    if (!node || typeof node !== 'object') return false;
+    try {
+      const nt = node.nodeType;
+      if (typeof nt === 'number') return nt === 1;
+      const tag = node.tagName !== undefined ? node.tagName
+        : (node.tag !== undefined ? node.tag
+          : (node._tagLower !== undefined ? node._tagLower : node.nodeName));
+      return typeof tag === 'string' && tag.length > 0 && tag[0] !== '#';
+    } catch (_elementishError) {
+      return false;
+    }
+  }
+
+  // Returns the cached resolver side entry (undefined when the resolver cannot
+  // expose entries, null when absent). Never triggers a resolve.
+  function sideEntryOf(node, pseudoElement) {
+    if (!hasResolver || typeof resolver._lookupSideEntry !== 'function') return undefined;
+    try {
+      return resolver._lookupSideEntry(node, pseudoElement);
+    } catch (_lookupError) {
+      return null;
+    }
+  }
+
+  // True only for the resolver's own prototype accessor (no own-property
+  // override / wrapper). Only then may the hook read the cached side entry
+  // directly; overridden or throwing accessors keep their runtime contract.
+  function isStockResolverMethod(name) {
+    if (!hasResolver || typeof resolver._lookupSideEntry !== 'function') return false;
+    try {
+      if (Object.prototype.hasOwnProperty.call(resolver, name)) return false;
+      const proto = Object.getPrototypeOf(resolver);
+      return Boolean(proto && typeof proto[name] === 'function');
+    } catch (_stockError) {
+      return false;
+    }
+  }
+
   function loadStructured(node, viewport) {
     if (!hasResolver || typeof resolver.getGridStyle !== 'function') return null;
     let structured;
@@ -459,18 +501,21 @@ export function createResolverLayoutHooks(resolver, options = {}) {
       structured = null;
     }
     if (structured === null || structured === undefined) {
-      // Resolver records are only available after resolution; resolve lazily so direct
-      // layoutEngine.layoutTree calls (and layout during a dirty pass) still see grid styles.
-      if (typeof resolver.resolveNode === 'function') {
-        try {
-          resolver.resolveNode(node, { viewport });
-        } catch (_resolveError) {
-          // Unresolvable node: no grid side record.
-        }
-        try {
-          structured = resolver.getGridStyle(node);
-        } catch (_gridErrorAfterResolve) {
-          structured = null;
+      const cached = sideEntryOf(node);
+      // A cached side entry with null gridStyle is authoritative (no grid
+      // declarations on this node); only genuinely unresolved elements resolve.
+      if (isElementishNode(node) && (cached === undefined || cached === null)) {
+        if (typeof resolver.resolveNode === 'function') {
+          try {
+            resolver.resolveNode(node, { viewport });
+          } catch (_resolveError) {
+            // Unresolvable node: no grid side record.
+          }
+          try {
+            structured = resolver.getGridStyle(node);
+          } catch (_gridErrorAfterResolve) {
+            structured = null;
+          }
         }
       }
     }
@@ -479,7 +524,10 @@ export function createResolverLayoutHooks(resolver, options = {}) {
 
   function calcContextForNode(node, viewport) {
     let fontSize = 16;
-    if (hasResolver && typeof resolver.resolveNode === 'function') {
+    const entry = sideEntryOf(node);
+    if (entry && Number.isFinite(entry.fontSize) && entry.fontSize >= 0) {
+      fontSize = entry.fontSize;
+    } else if (hasResolver && (entry === null || entry === undefined) && isElementishNode(node) && typeof resolver.resolveNode === 'function') {
       try {
         const record = resolver.resolveNode(node, { viewport });
         if (record) {
@@ -491,12 +539,16 @@ export function createResolverLayoutHooks(resolver, options = {}) {
       }
     }
     let rootFontSize = 16;
-    if (hasResolver && typeof resolver.getRootFontSize === 'function') {
-      try {
-        const resolvedRoot = Number(resolver.getRootFontSize(node, { viewport }));
-        if (Number.isFinite(resolvedRoot) && resolvedRoot > 0) rootFontSize = resolvedRoot;
-      } catch (_rootFontError) {
-        // Default root font size.
+    if (entry && Number.isFinite(entry.rootFontSizeForChildren) && entry.rootFontSizeForChildren > 0) {
+      rootFontSize = entry.rootFontSizeForChildren;
+    } else if (hasResolver && typeof resolver.getRootFontSize === 'function' && (entry === undefined || entry === null)) {
+      if (isElementishNode(node) || entry === undefined) {
+        try {
+          const resolvedRoot = Number(resolver.getRootFontSize(node, { viewport }));
+          if (Number.isFinite(resolvedRoot) && resolvedRoot > 0) rootFontSize = resolvedRoot;
+        } catch (_rootFontError) {
+          // Default root font size.
+        }
       }
     }
     return { parentFontSize: fontSize, rootFontSize, ...(isPlainObject(viewport) ? { viewport } : {}) };
@@ -520,6 +572,13 @@ export function createResolverLayoutHooks(resolver, options = {}) {
           value = resolver.getMarginAuto(origin, pseudoName);
         }
         return value === null || value === undefined ? undefined : value;
+      }
+      if (isStockResolverMethod('getMarginAuto')) {
+        const entry = sideEntryOf(node);
+        if (entry) return entry.marginAuto === null || entry.marginAuto === undefined ? undefined : entry.marginAuto;
+        // Unresolved non-elements have no auto margins of their own; cached
+        // entries above skip the per-node resolveNode chain revalidation.
+        if (entry === null && !isElementishNode(node)) return undefined;
       }
       return vp ? resolver.getMarginAuto(node, { viewport: vp }) : resolver.getMarginAuto(node);
     } catch (_marginAutoError) {
@@ -706,7 +765,7 @@ export function createResolverLayoutHooks(resolver, options = {}) {
         } catch (_lookupError) {
           entry = null;
         }
-        if (!entry && vp && typeof resolver.resolveNode === 'function') {
+        if (!entry && isElementishNode(node) && vp && typeof resolver.resolveNode === 'function') {
           try {
             resolver.resolveNode(node, { viewport: vp });
           } catch (_resolveError) {
@@ -824,7 +883,7 @@ export function createResolverLayoutHooks(resolver, options = {}) {
         } catch (_lookupError) {
           entry = null;
         }
-        if (!entry && vp && typeof resolver.resolveNode === 'function') {
+        if (!entry && isElementishNode(node) && vp && typeof resolver.resolveNode === 'function') {
           try {
             resolver.resolveNode(node, { viewport: vp });
           } catch (_resolveError) {
@@ -972,7 +1031,7 @@ export function createResolverLayoutHooks(resolver, options = {}) {
         } catch (_lookupError) {
           entry = null;
         }
-        if (!entry && vp && typeof resolver.resolveNode === 'function') {
+        if (!entry && isElementishNode(node) && vp && typeof resolver.resolveNode === 'function') {
           try {
             resolver.resolveNode(node, { viewport: vp });
           } catch (_resolveError) {
@@ -2362,8 +2421,16 @@ export function createResolverLayoutHooks(resolver, options = {}) {
       return adapted;
     },
     getRootFontSize(node, viewport) {
-      if (!hasResolver || typeof resolver.getRootFontSize !== 'function') return undefined;
+      if (!hasResolver) return undefined;
       try {
+        if (isStockResolverMethod('getRootFontSize')) {
+          const entry = sideEntryOf(node);
+          if (entry && Number.isFinite(entry.rootFontSizeForChildren) && entry.rootFontSizeForChildren > 0) {
+            return entry.rootFontSizeForChildren;
+          }
+          if (entry === null && !isElementishNode(node)) return undefined;
+        }
+        if (typeof resolver.getRootFontSize !== 'function') return undefined;
         const value = Number(resolver.getRootFontSize(node, { viewport: resolveViewport(viewport) }));
         return Number.isFinite(value) && value > 0 ? value : undefined;
       } catch (_rootFontError) {
@@ -2371,8 +2438,14 @@ export function createResolverLayoutHooks(resolver, options = {}) {
       }
     },
     getFlexBasis(node, viewport) {
-      if (!hasResolver || typeof resolver.getFlexBasis !== 'function') return undefined;
+      if (!hasResolver) return undefined;
       try {
+        if (isStockResolverMethod('getFlexBasis')) {
+          const entry = sideEntryOf(node);
+          if (entry) return entry.flexBasis;
+          if (entry === null && !isElementishNode(node)) return undefined;
+        }
+        if (typeof resolver.getFlexBasis !== 'function') return undefined;
         return resolver.getFlexBasis(node, { viewport: resolveViewport(viewport) });
       } catch (_flexBasisError) {
         return undefined;
@@ -2390,6 +2463,15 @@ export function createResolverLayoutHooks(resolver, options = {}) {
       try {
         return resolver.getStyleRecordV2(node, pseudoElement === undefined ? null : pseudoElement);
       } catch (_styleRecordV2Error) {
+        return null;
+      }
+    };
+  }
+  if (hasResolver && typeof resolver.getStyleRecordV2SideTables === 'function') {
+    hooks.getStyleRecordV2SideTables = () => {
+      try {
+        return resolver.getStyleRecordV2SideTables();
+      } catch (_styleRecordV2TablesError) {
         return null;
       }
     };
@@ -2494,6 +2576,13 @@ export function buildLayoutCallContext(callOptions, hooks, userLayoutOptions = {
     && typeof user.getStyleRecordV2 !== 'function'
   ) {
     call.getStyleRecordV2 = (node, pseudoElement) => hooks.getStyleRecordV2(node, pseudoElement);
+  }
+  if (
+    typeof hooks.getStyleRecordV2SideTables === 'function'
+    && typeof call.getStyleRecordV2SideTables !== 'function'
+    && typeof user.getStyleRecordV2SideTables !== 'function'
+  ) {
+    call.getStyleRecordV2SideTables = () => hooks.getStyleRecordV2SideTables();
   }
   if (
     typeof hooks.getTextOverflow === 'function'

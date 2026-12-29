@@ -8,6 +8,8 @@
  *   - `air_layout_stage_text_run` (UTF-8 text bytes + per-char advances + metrics)
  *   - `air_layout_set_tree` / `air_layout_set_tree_flat_styles` (9 node SoA columns +
  *     flat 128-word StyleRecord v2 table)
+ *   - `air_layout_apply_delta` (incremental node / style / text-run updates over
+ *     the persistent session; full `set_tree` stays the fallback baseline)
  *   - `air_layout_set_pseudo_specs` (before/after synthesized pseudo rows)
  *   - `air_layout_relayout` / `air_layout_relayout_viewport`
  *   - `air_layout_output_ptr/count` (136 B rows), `air_layout_lines_ptr/count` (40 B),
@@ -20,11 +22,19 @@
  * ABI input mapping (documented gaps, never silent):
  *   - Styles: a node's resolver-emitted 128-word StyleRecord v2
  *     (`node.styleRecordV2` or the `getStyleRecordV2(node, pseudo)` hook) is
- *     used verbatim. Nodes without a v2 record (raw v1 records in tests/tools,
- *     or text nodes inheriting a parent v1 record) are converted field by field
- *     from the 80-word StyleRecord v1 plus the same side-channel hooks the JS
- *     engine consumed (margin-auto / vertical-align / aspect-ratio / flex-basis /
- *     align-self / align-content / order). Every node gets its own style_id row.
+ *     the canonical input; cells the record cannot carry yet (vertical-align /
+ *     aspect-ratio / order / flex align) consult the side-channel hooks only
+ *     while the corresponding word is unset. Typed StyleRecord v2 side tables
+ *     are consumed where layout needs them (tableStyles ref word 118, and the
+ *     transforms ref word 110 when no legacy transform table is supplied).
+ *     Text nodes inherit the parent element's resolved v2 words directly. Nodes
+ *     without a v2 record (raw v1 records in tests/tools) are converted field
+ *     by field from the 80-word StyleRecord v1 plus the same side-channel hooks
+ *     the JS engine consumed. Every node gets its own style_id row.
+ *   - Persistent session: repeated passes over an unchanged row topology reuse
+ *     the session and submit only changed node columns / styles / text runs via
+ *     `air_layout_apply_delta`; topology changes or delta ABI failures fall back
+ *     to the full `air_layout_set_tree` path.
  *   - Text: each text node gets a staged text run built from the host
  *     `measureTextRun({ text, style, record })` hook: total width/height from
  *     the full run, per-code-point advances from single-char sentinel probes
@@ -57,6 +67,13 @@ import {
 import { resolveTransformPercentMatrix } from '../air-style/resolver.mjs';
 import { evaluateCalc } from '../air-style/values.mjs';
 import {
+  SIDE_V2_BORDER_COLLAPSE,
+  SIDE_V2_CAPTION_SIDE,
+  SIDE_V2_EMPTY_CELLS,
+  SIDE_V2_TABLE_LAYOUT,
+  SIDE_V2_UNIT as V2_SIDE_UNIT,
+} from '../air-contracts/style-side-tables-core.mjs';
+import {
   AUX_NONE,
   BOX_SIZING,
   DISPLAY,
@@ -78,7 +95,25 @@ export const RUST_LAYOUT_ENGINE_NAME = 'air-layout';
 
 const V2_VERSION = 2;
 const HEADER_FULL = 1;
+const HEADER_INCREMENTAL = 2;
 const HEADER_BYTES = 48;
+// STYLE_V2_SIDE_REF ref words (see air-contracts/style-record-v2.mjs /
+// style-side-tables-core.mjs SIDE_TABLE_REF_WORD): transforms 110, tableStyles 118.
+const V2_TRANSFORM_REF_WORD = 110;
+const V2_TABLE_STYLE_REF_WORD = 118;
+const PATCH_DESC_BYTES = 52;
+const DELTA_DESC_BYTES = 116;
+// air-layout `air_layout_apply_delta` node patch field masks
+// (crates/audit-layout-kernel/src/v2_abi.rs V2_ABI_PATCH_*).
+const PATCH_PARENT_INDEX = 1 << 0;
+const PATCH_STYLE_ID = 1 << 1;
+const PATCH_FLAGS = 1 << 2;
+const PATCH_TEXT_RUN_ID = 1 << 3;
+const PATCH_INTRINSIC_W = 1 << 4;
+const PATCH_INTRINSIC_H = 1 << 5;
+const PATCH_COL_SPAN = 1 << 6;
+const PATCH_ROW_SPAN = 1 << 7;
+const PATCH_EXTERNAL_NODE_ID = 1 << 8;
 const STYLE_WORDS = 128;
 const STYLE_BYTES = 512;
 const OUTPUT_STRIDE = 136;
@@ -1309,12 +1344,17 @@ function readI32FromWords(v1, slot) {
   return v1[slot] | 0;
 }
 
-function applySideChannelOverrides(words, node, env, pseudoDescriptor, record) {
+function applySideChannelOverrides(words, node, env, pseudoDescriptor, record, flags = null) {
   if (!words) return;
+  // `onlyMissing` is the StyleRecord v2 consumer mode: the 128-word record is
+  // authoritative for every field it can carry, so only fields that are still
+  // unset in the record consult the legacy side-channel hooks.
+  const onlyMissing = !!(flags && flags.onlyMissing);
   const synthetic = pseudoDescriptor ? (pseudoDescriptor.syntheticPseudoNode || null) : null;
   const marginSides = { top: false, right: false, bottom: false, left: false };
   let marginAuthoritative = false;
-  if (pseudoDescriptor) {
+  const applyMargins = true;
+  if (applyMargins && pseudoDescriptor) {
     if (pseudoDescriptor.marginAuto !== undefined) {
       mergeMarginAutoSides(marginSides, marginAutoSidesFromValue(pseudoDescriptor.marginAuto));
       marginAuthoritative = pseudoDescriptor.marginAuto !== null && pseudoDescriptor.marginAuto !== undefined;
@@ -1332,12 +1372,12 @@ function applySideChannelOverrides(words, node, env, pseudoDescriptor, record) {
         mergeMarginAutoSides(marginSides, marginAutoSidesFromValue(safeGet(synthetic, 'pseudoMarginAuto')));
       }
     }
-  } else if (typeof env.getMarginAuto === 'function') {
+  } else if (applyMargins && typeof env.getMarginAuto === 'function') {
     let ma;
     try { ma = env.getMarginAuto(node, null); } catch (_mErr) { ma = null; }
     mergeMarginAutoSides(marginSides, marginAutoSidesFromValue(ma));
     marginAuthoritative = true;
-  } else {
+  } else if (applyMargins) {
     if (record) readMarginAutoFromStyleFields(record, marginSides);
     if (node && typeof node === 'object') {
       const styleRecordField = safeGet(node, 'styleRecord');
@@ -1355,25 +1395,28 @@ function applySideChannelOverrides(words, node, env, pseudoDescriptor, record) {
       }
     }
   }
-  if (marginAuthoritative) {
-    const marginSlots = [
-      ['top', V2W.MARGIN_TOP_UNIT, V2W.MARGIN_TOP_VALUE],
-      ['right', V2W.MARGIN_RIGHT_UNIT, V2W.MARGIN_RIGHT_VALUE],
-      ['bottom', V2W.MARGIN_BOTTOM_UNIT, V2W.MARGIN_BOTTOM_VALUE],
-      ['left', V2W.MARGIN_LEFT_UNIT, V2W.MARGIN_LEFT_VALUE],
-    ];
-    for (const [side, unitWord, valueWord] of marginSlots) {
-      if (marginSides[side]) {
-        writeAutoKeyword(words, unitWord, valueWord);
-      } else if ((words[unitWord] >>> 0) === V2U.autoKeyword) {
-        words[unitWord] = V2U.px;
-        words[valueWord] = f32Bits(0);
+  if (applyMargins) {
+    if (marginAuthoritative) {
+      const marginSlots = [
+        ['top', V2W.MARGIN_TOP_UNIT, V2W.MARGIN_TOP_VALUE],
+        ['right', V2W.MARGIN_RIGHT_UNIT, V2W.MARGIN_RIGHT_VALUE],
+        ['bottom', V2W.MARGIN_BOTTOM_UNIT, V2W.MARGIN_BOTTOM_VALUE],
+        ['left', V2W.MARGIN_LEFT_UNIT, V2W.MARGIN_LEFT_VALUE],
+      ];
+      for (const [side, unitWord, valueWord] of marginSlots) {
+        if (marginSides[side]) {
+          writeAutoKeyword(words, unitWord, valueWord);
+        } else if ((words[unitWord] >>> 0) === V2U.autoKeyword) {
+          words[unitWord] = V2U.px;
+          words[valueWord] = f32Bits(0);
+        }
       }
+    } else {
+      applyMarginAuto(words, marginSides);
     }
-  } else {
-    applyMarginAuto(words, marginSides);
   }
 
+  const needVerticalAlign = !onlyMissing || (words[V2W.VERTICAL_ALIGN] >>> 0) === 0;
   let verticalAlign = null;
   const considerVa = (src) => {
     if (verticalAlign !== null || src == null) return;
@@ -1383,7 +1426,7 @@ function applySideChannelOverrides(words, node, env, pseudoDescriptor, record) {
   if (pseudoDescriptor && pseudoDescriptor.verticalAlign !== undefined) {
     verticalAlign = pseudoDescriptor.verticalAlign;
   }
-  if (verticalAlign === null) {
+  if (needVerticalAlign && verticalAlign === null) {
     considerVa(record);
     if (pseudoDescriptor && pseudoDescriptor.style) considerVa(pseudoDescriptor.style);
     if (node && typeof node === 'object') {
@@ -1411,76 +1454,85 @@ function applySideChannelOverrides(words, node, env, pseudoDescriptor, record) {
       } catch (_vErr) { /* ignore */ }
     }
   }
-  if (verticalAlign !== null) {
+  if (needVerticalAlign && verticalAlign !== null) {
     const normalizedVa = normalizeVerticalAlignValue(verticalAlign);
     if (normalizedVa !== null) applyVerticalAlign(words, normalizedVa);
   }
 
-  let aspectRatio = null;
-  const considerAr = (src) => {
-    if (aspectRatio !== null || src == null) return;
-    const v = aspectRatioDeclFromStyleFields(src);
-    if (v !== null && v !== undefined && v !== '') aspectRatio = v;
-  };
-  considerAr(record);
-  if (pseudoDescriptor && pseudoDescriptor.style) considerAr(pseudoDescriptor.style);
-  if (node && typeof node === 'object') {
-    considerAr(safeGet(node, 'style'));
-    const styleRecordField = safeGet(node, 'styleRecord');
-    if (styleRecordField && styleRecordField !== record) considerAr(styleRecordField);
-    if (aspectRatio === null) {
-      const pa = safeGet(node, 'pseudoAspectRatio');
-      if (pa !== undefined && pa !== null && pa !== '') aspectRatio = pa;
+  const needAspectRatio = !onlyMissing || (words[V2W.ASPECT_RATIO_KIND] >>> 0) === 0;
+  if (needAspectRatio) {
+    let aspectRatio = null;
+    const considerAr = (src) => {
+      if (aspectRatio !== null || src == null) return;
+      const v = aspectRatioDeclFromStyleFields(src);
+      if (v !== null && v !== undefined && v !== '') aspectRatio = v;
+    };
+    considerAr(record);
+    if (pseudoDescriptor && pseudoDescriptor.style) considerAr(pseudoDescriptor.style);
+    if (node && typeof node === 'object') {
+      considerAr(safeGet(node, 'style'));
+      const styleRecordField = safeGet(node, 'styleRecord');
+      if (styleRecordField && styleRecordField !== record) considerAr(styleRecordField);
+      if (aspectRatio === null) {
+        const pa = safeGet(node, 'pseudoAspectRatio');
+        if (pa !== undefined && pa !== null && pa !== '') aspectRatio = pa;
+      }
+      if (aspectRatio === null) {
+        const direct = safeGet(node, 'aspectRatio');
+        if (direct !== undefined && direct !== null && direct !== '') aspectRatio = direct;
+      }
     }
-    if (aspectRatio === null) {
-      const direct = safeGet(node, 'aspectRatio');
-      if (direct !== undefined && direct !== null && direct !== '') aspectRatio = direct;
+    if (aspectRatio === null && pseudoDescriptor && pseudoDescriptor.aspectRatio !== undefined) {
+      aspectRatio = pseudoDescriptor.aspectRatio;
     }
+    if (aspectRatio === null && typeof env.getAspectRatio === 'function') {
+      const hookNode = pseudoDescriptor ? synthetic : node;
+      try {
+        const hooked = env.getAspectRatio(hookNode, null);
+        if (hooked !== undefined && hooked !== null && hooked !== '') aspectRatio = hooked;
+      } catch (_aErr) { /* ignore */ }
+    }
+    if (aspectRatio !== null) applyAspectRatio(words, aspectRatio);
   }
-  if (aspectRatio === null && pseudoDescriptor && pseudoDescriptor.aspectRatio !== undefined) {
-    aspectRatio = pseudoDescriptor.aspectRatio;
-  }
-  if (aspectRatio === null && typeof env.getAspectRatio === 'function') {
-    const hookNode = pseudoDescriptor ? synthetic : node;
-    try {
-      const hooked = env.getAspectRatio(hookNode, null);
-      if (hooked !== undefined && hooked !== null && hooked !== '') aspectRatio = hooked;
-    } catch (_aErr) { /* ignore */ }
-  }
-  if (aspectRatio !== null) applyAspectRatio(words, aspectRatio);
 
-  if (typeof env.getFlexBasis === 'function') {
+  const needFlexBasis = !onlyMissing || (words[V2W.FLEX_BASIS_UNIT] >>> 0) === 0;
+  if (needFlexBasis && typeof env.getFlexBasis === 'function') {
     let basis;
     try { basis = env.getFlexBasis(node, null); } catch (_bErr) { basis = undefined; }
     if (basis !== undefined && basis !== null && words[V2W.FLEX_BASIS_UNIT] === 0) applyFlexBasis(words, basis);
   }
 
-  let flexStyle = null;
-  if (typeof env.getFlexStyle === 'function') {
-    try { flexStyle = env.getFlexStyle(node, null); } catch (_fErr) { flexStyle = null; }
+  const needAlignSelf = !onlyMissing || (words[V2W.ALIGN_SELF] >>> 0) === 0;
+  const needAlignContent = !onlyMissing || (words[V2W.ALIGN_CONTENT] >>> 0) === 0;
+  const needOrder = !onlyMissing || (words[V2W.ORDER_KIND] >>> 0) === 0;
+  if (needAlignSelf || needAlignContent || needOrder) {
+    let flexStyle = null;
+    if (typeof env.getFlexStyle === 'function') {
+      try { flexStyle = env.getFlexStyle(node, null); } catch (_fErr) { flexStyle = null; }
+    }
+    let alignSelf = flexStyle && typeof flexStyle === 'object' ? safeGet(flexStyle, 'alignSelf') : undefined;
+    let alignContent = flexStyle && typeof flexStyle === 'object' ? safeGet(flexStyle, 'alignContent') : undefined;
+    let order = flexStyle && typeof flexStyle === 'object' ? safeGet(flexStyle, 'order') : undefined;
+    if (alignSelf === undefined && needAlignSelf && typeof env.getAlignSelf === 'function') {
+      try { alignSelf = env.getAlignSelf(node, null); } catch (_sErr) { alignSelf = undefined; }
+    }
+    if (alignContent === undefined && needAlignContent && typeof env.getAlignContent === 'function') {
+      try { alignContent = env.getAlignContent(node, null); } catch (_cErr) { alignContent = undefined; }
+    }
+    if (order === undefined && needOrder && typeof env.getFlexOrder === 'function') {
+      try { order = env.getFlexOrder(node, null); } catch (_oErr) { order = undefined; }
+    }
+    if (alignSelf === undefined && needAlignSelf && node && typeof node === 'object') {
+      alignSelf = safeGet(node, 'alignSelf') !== undefined ? safeGet(node, 'alignSelf') : safeGet(node, 'align-self');
+    }
+    if (alignContent === undefined && needAlignContent && node && typeof node === 'object') {
+      alignContent = safeGet(node, 'alignContent') !== undefined ? safeGet(node, 'alignContent') : safeGet(node, 'align-content');
+    }
+    if (order === undefined && needOrder && node && typeof node === 'object') order = safeGet(node, 'order');
+    if (needAlignSelf && alignSelf !== undefined) applyAlignmentHook(words, V2W.ALIGN_SELF, alignSelf);
+    if (needAlignContent && alignContent !== undefined) applyAlignmentHook(words, V2W.ALIGN_CONTENT, alignContent);
+    if (needOrder && order !== undefined) applyOrder(words, order);
   }
-  let alignSelf = flexStyle && typeof flexStyle === 'object' ? safeGet(flexStyle, 'alignSelf') : undefined;
-  let alignContent = flexStyle && typeof flexStyle === 'object' ? safeGet(flexStyle, 'alignContent') : undefined;
-  let order = flexStyle && typeof flexStyle === 'object' ? safeGet(flexStyle, 'order') : undefined;
-  if (alignSelf === undefined && typeof env.getAlignSelf === 'function') {
-    try { alignSelf = env.getAlignSelf(node, null); } catch (_sErr) { alignSelf = undefined; }
-  }
-  if (alignContent === undefined && typeof env.getAlignContent === 'function') {
-    try { alignContent = env.getAlignContent(node, null); } catch (_cErr) { alignContent = undefined; }
-  }
-  if (order === undefined && typeof env.getFlexOrder === 'function') {
-    try { order = env.getFlexOrder(node, null); } catch (_oErr) { order = undefined; }
-  }
-  if (alignSelf === undefined && node && typeof node === 'object') {
-    alignSelf = safeGet(node, 'alignSelf') !== undefined ? safeGet(node, 'alignSelf') : safeGet(node, 'align-self');
-  }
-  if (alignContent === undefined && node && typeof node === 'object') {
-    alignContent = safeGet(node, 'alignContent') !== undefined ? safeGet(node, 'alignContent') : safeGet(node, 'align-content');
-  }
-  if (order === undefined && node && typeof node === 'object') order = safeGet(node, 'order');
-  if (alignSelf !== undefined) applyAlignmentHook(words, V2W.ALIGN_SELF, alignSelf);
-  if (alignContent !== undefined) applyAlignmentHook(words, V2W.ALIGN_CONTENT, alignContent);
-  if (order !== undefined) applyOrder(words, order);
 }
 
 // ---------------------------------------------------------------------------
@@ -2588,6 +2640,44 @@ function collectSideTableStyle(node, record, env, ctx) {
   return fields;
 }
 
+function v2SideLengthPx(len, ctx) {
+  if (!len || typeof len !== 'object') return null;
+  const unit = len.unit >>> 0;
+  const value = Number(len.value);
+  if (!Number.isFinite(value) || value < 0) return null;
+  let px = null;
+  if (unit === V2_SIDE_UNIT.px) px = value;
+  else if (unit === V2_SIDE_UNIT.em) px = value * (Number.isFinite(ctx.fontSize) && ctx.fontSize > 0 ? ctx.fontSize : 16);
+  else if (unit === V2_SIDE_UNIT.rem) px = value * (Number.isFinite(ctx.rootFontSize) && ctx.rootFontSize > 0 ? ctx.rootFontSize : 16);
+  else if (unit === V2_SIDE_UNIT.vw && ctx.viewport) px = (value * ctx.viewport.width) / 100;
+  else if (unit === V2_SIDE_UNIT.vh && ctx.viewport) px = (value * ctx.viewport.height) / 100;
+  return px !== null && Number.isFinite(px) && px >= 0 ? px : null;
+}
+
+// Decode a resolver-emitted StyleRecord v2 `tableStyles` side-table row
+// (word 118 ref, 1-based) into the AIRS side-table fields the Rust kernel
+// consumes (`air_layout_set_side_tables` fields 13..17).
+function tableFieldsFromV2Row(row, ctx) {
+  const fields = [];
+  if (!row || typeof row !== 'object') return fields;
+  if ((row.tableLayout >>> 0) === SIDE_V2_TABLE_LAYOUT.auto) fields.push([SIDE_FIELD.TABLE_LAYOUT, [1]]);
+  else if ((row.tableLayout >>> 0) === SIDE_V2_TABLE_LAYOUT.fixed) fields.push([SIDE_FIELD.TABLE_LAYOUT, [2]]);
+  if ((row.borderCollapse >>> 0) === SIDE_V2_BORDER_COLLAPSE.separate) fields.push([SIDE_FIELD.BORDER_COLLAPSE, [1]]);
+  else if ((row.borderCollapse >>> 0) === SIDE_V2_BORDER_COLLAPSE.collapse) fields.push([SIDE_FIELD.BORDER_COLLAPSE, [2]]);
+  const x = v2SideLengthPx(row.borderSpacingX, ctx);
+  let y = v2SideLengthPx(row.borderSpacingY, ctx);
+  if (x !== null) {
+    if (y === null) y = x;
+    if (Math.abs(x - y) < 1e-9) fields.push([SIDE_FIELD.BORDER_SPACING, [1, 1, f32Bits(x)]]);
+    else fields.push([SIDE_FIELD.BORDER_SPACING, [2, 1, f32Bits(x), 1, f32Bits(y)]]);
+  }
+  if ((row.captionSide >>> 0) === SIDE_V2_CAPTION_SIDE.top) fields.push([SIDE_FIELD.CAPTION_SIDE, [1]]);
+  else if ((row.captionSide >>> 0) === SIDE_V2_CAPTION_SIDE.bottom) fields.push([SIDE_FIELD.CAPTION_SIDE, [2]]);
+  if ((row.emptyCells >>> 0) === SIDE_V2_EMPTY_CELLS.show) fields.push([SIDE_FIELD.EMPTY_CELLS, [1]]);
+  else if ((row.emptyCells >>> 0) === SIDE_V2_EMPTY_CELLS.hide) fields.push([SIDE_FIELD.EMPTY_CELLS, [2]]);
+  return fields;
+}
+
 function encodeSideTableStream(records) {
   if (!records || records.length === 0) return [];
   const words = [SIDE_TABLE_MAGIC, SIDE_TABLE_VERSION, records.length >>> 0];
@@ -2609,6 +2699,7 @@ export function createRustLayout(options = {}) {
   const opts = options && typeof options === 'object' ? options : {};
   let wasm = resolveWasmExports(opts);
   let sessionHandle = 0;
+  let lastSubmission = null;
   let disposed = false;
   const stats = { nodeCount: 0, measuredTextNodes: 0, layoutPasses: 0 };
 
@@ -2653,6 +2744,275 @@ export function createRustLayout(options = {}) {
       try { wasm.air_layout_session_free(sessionHandle); } catch (_freeError) { /* best-effort */ }
     }
     sessionHandle = 0;
+    lastSubmission = null;
+  }
+
+  // ---- persistent session delta support -----------------------------------
+
+  function f32Same(a, b) {
+    if (a === b) return true;
+    const x = Math.fround(a);
+    const y = Math.fround(b);
+    return x === y || (Number.isNaN(x) && Number.isNaN(y));
+  }
+
+  function words128Same(a, b) {
+    if (a === b) return true;
+    if (!a || !b) return false;
+    for (let i = 0; i < STYLE_WORDS; i += 1) {
+      if ((a[i] >>> 0) !== (b[i] >>> 0)) return false;
+    }
+    return true;
+  }
+
+  function u32ArraySame(a, b) {
+    if (a === b) return true;
+    if (!a || !b || a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i += 1) if ((a[i] >>> 0) !== (b[i] >>> 0)) return false;
+    return true;
+  }
+
+  function advancesSame(a, b) {
+    if (a === b) return true;
+    if (!a || !b || a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i += 1) if (!f32Same(a[i], b[i])) return false;
+    return true;
+  }
+
+  function runSame(a, b) {
+    if (a === b) return true;
+    if (!a || !b) return false;
+    return a.text === b.text
+      && f32Same(a.fontSize, b.fontSize)
+      && f32Same(a.ascent, b.ascent)
+      && f32Same(a.descent, b.descent)
+      && f32Same(a.normalLineHeight, b.normalLineHeight)
+      && f32Same(a.lineAscent, b.lineAscent)
+      && f32Same(a.lineBoxHeight, b.lineBoxHeight)
+      && f32Same(a.xHeight, b.xHeight)
+      && advancesSame(a.advances, b.advances);
+  }
+
+  function pseudoSpecsSignature(pseudoSpecs) {
+    let sig = '';
+    for (let i = 0; i < pseudoSpecs.length; i += 1) {
+      const spec = pseudoSpecs[i];
+      sig += `${spec.originRow}:${spec.kind}:${spec.textRunId >>> 0}:${spec.displayNone ? 1 : 0}|`;
+    }
+    return sig;
+  }
+
+  function buildSubmissionState(layout) {
+    const styles = new Array(layout.styleCount);
+    for (let i = 0; i < layout.n; i += 1) styles[i] = layout.meta[i].words;
+    for (let i = 0; i < layout.pseudoSpecs.length; i += 1) styles[layout.n + i] = layout.pseudoSpecs[i].words;
+    const textRunIds = new Uint32Array(layout.n);
+    for (let row = 0; row < layout.n; row += 1) {
+      const runId = layout.rowRunId[row];
+      textRunIds[row] = runId >= 0 ? (runId >>> 0) : NONE_TEXT_RUN;
+    }
+    return {
+      nodeCount: layout.n,
+      styleCount: layout.styleCount,
+      textRunCount: layout.runs.length,
+      pseudoCount: layout.pseudoSpecs.length,
+      pseudoSig: pseudoSpecsSignature(layout.pseudoSpecs),
+      parents: layout.parentRows,
+      flags: layout.flagsCol,
+      intrinsicW: layout.intrinsicWCol,
+      intrinsicH: layout.intrinsicHCol,
+      colSpan: layout.colSpanCol,
+      rowSpan: layout.rowSpanCol,
+      textRunIds,
+      styles,
+      runs: layout.runs,
+      sideTableWords: Uint32Array.from(layout.sideTableWords),
+    };
+  }
+
+  // Incremental submission through the persistent Rust session
+  // (`air_layout_apply_delta`). Returns true when the delta described the
+  // pass and was relayouted; false when the caller must fall back to the full
+  // `air_layout_set_tree` baseline path. Throws on ABI failures so the caller
+  // can discard the session and rebuild it from scratch.
+  function tryApplyIncrementalDelta(api, state, header) {
+    const last = lastSubmission;
+    const handle = sessionHandle;
+    if (!last || !handle) return false;
+    if (state.nodeCount !== last.nodeCount
+      || state.styleCount !== last.styleCount
+      || state.textRunCount !== last.textRunCount) return false;
+    if (state.pseudoSig !== last.pseudoSig) return false;
+    const n = state.nodeCount;
+    for (let row = 0; row < n; row += 1) {
+      if (state.parents[row] !== last.parents[row]) return false;
+    }
+
+    const patches = [];
+    for (let row = 0; row < n; row += 1) {
+      let mask = 0;
+      if (state.flags[row] !== last.flags[row]) mask |= PATCH_FLAGS;
+      if (state.textRunIds[row] !== last.textRunIds[row]) mask |= PATCH_TEXT_RUN_ID;
+      if (!f32Same(state.intrinsicW[row], last.intrinsicW[row])) mask |= PATCH_INTRINSIC_W;
+      if (!f32Same(state.intrinsicH[row], last.intrinsicH[row])) mask |= PATCH_INTRINSIC_H;
+      if (state.colSpan[row] !== last.colSpan[row]) mask |= PATCH_COL_SPAN;
+      if (state.rowSpan[row] !== last.rowSpan[row]) mask |= PATCH_ROW_SPAN;
+      if (mask !== 0) patches.push({ row, mask });
+    }
+    const styleUpserts = [];
+    for (let s = 0; s < state.styleCount; s += 1) {
+      if (!words128Same(state.styles[s], last.styles[s])) styleUpserts.push(s);
+    }
+    const runUpdates = [];
+    for (let r = 0; r < state.textRunCount; r += 1) {
+      if (!runSame(state.runs[r], last.runs[r])) runUpdates.push(r);
+    }
+    const sideChanged = !u32ArraySame(state.sideTableWords, last.sideTableWords);
+
+    let cursor = 0;
+    const reserve = (bytes, align) => {
+      const a = align || 4;
+      cursor = (cursor + a - 1) & ~(a - 1);
+      const p = cursor;
+      cursor += bytes;
+      return p;
+    };
+    const headerOff = reserve(HEADER_BYTES, 4);
+    const patchOff = patches.length > 0 ? reserve(patches.length * PATCH_DESC_BYTES, 4) : 0;
+    const styleIdsOff = styleUpserts.length > 0 ? reserve(styleUpserts.length * 4, 4) : 0;
+    const styleWordsOff = styleUpserts.length > 0 ? reserve(styleUpserts.length * STYLE_BYTES, 4) : 0;
+    const runDescBaseOff = runUpdates.length > 0 ? reserve(runUpdates.length * TEXT_DESC_BYTES, 4) : 0;
+    const runBytesOffs = new Array(runUpdates.length);
+    const runAdvOffs = new Array(runUpdates.length);
+    for (let i = 0; i < runUpdates.length; i += 1) {
+      const run = state.runs[runUpdates[i]];
+      runBytesOffs[i] = reserve(Math.max(1, run.fontBytes), 1);
+      runAdvOffs[i] = reserve(Math.max(4, run.advances.length * 4), 4);
+    }
+    const sideOff = sideChanged && state.sideTableWords.length > 0
+      ? reserve(state.sideTableWords.length * 4, 4)
+      : 0;
+    // Recompute every row after the delta: the incremental driver path can
+    // differ from a fresh full layout in the last f32 bit, and the bridge's
+    // contract keeps incremental and full results bit-identical.
+    const dirtyOff = reserve(Math.max(4, n * 4), 4);
+    const deltaOff = reserve(DELTA_DESC_BYTES, 4);
+    const totalBytes = cursor;
+    const basePtr = api.air_layout_input_ensure_capacity(totalBytes + 64) >>> 0;
+    if (!basePtr) {
+      throw new RustLayoutError('rust-layout: air_layout_input_ensure_capacity failed', 'AIR_LAYOUT_INPUT_CAPACITY', { stage: 'arena' });
+    }
+    const memory = api.memory.buffer;
+    const dv = new DataView(memory);
+    const rawBytes = new Uint8Array(memory);
+    const abs = (off) => (basePtr + off) >>> 0;
+
+    const headerPtr = abs(headerOff);
+    dv.setUint32(headerPtr, V2_VERSION, true);
+    dv.setUint32(headerPtr + 4, HEADER_INCREMENTAL, true);
+    dv.setFloat32(headerPtr + 8, header.width, true);
+    dv.setFloat32(headerPtr + 12, header.height, true);
+    dv.setFloat32(headerPtr + 16, header.rootFontSize, true);
+    dv.setUint32(headerPtr + 20, state.nodeCount, true);
+    dv.setUint32(headerPtr + 24, state.styleCount, true);
+    dv.setUint32(headerPtr + 28, state.textRunCount, true);
+    dv.setUint32(headerPtr + 32, FONT_ASSET_NONE, true);
+    dv.setFloat32(headerPtr + 36, header.scrollX, true);
+    dv.setFloat32(headerPtr + 40, header.scrollY, true);
+    dv.setFloat32(headerPtr + 44, header.dpr, true);
+
+    for (let i = 0; i < patches.length; i += 1) {
+      const p = abs(patchOff) + i * PATCH_DESC_BYTES;
+      const { row, mask } = patches[i];
+      dv.setUint32(p + 0, 0, true);
+      dv.setUint32(p + 4, row, true);
+      dv.setUint32(p + 8, mask >>> 0, true);
+      dv.setInt32(p + 12, state.parents[row], true);
+      dv.setUint32(p + 16, row, true);
+      dv.setUint32(p + 20, state.flags[row] >>> 0, true);
+      dv.setUint32(p + 24, state.textRunIds[row] >>> 0, true);
+      dv.setFloat32(p + 28, state.intrinsicW[row], true);
+      dv.setFloat32(p + 32, state.intrinsicH[row], true);
+      dv.setUint32(p + 36, state.colSpan[row], true);
+      dv.setUint32(p + 40, state.rowSpan[row], true);
+      dv.setUint32(p + 44, row, true);
+      dv.setUint32(p + 48, 0, true);
+    }
+    for (let i = 0; i < styleUpserts.length; i += 1) {
+      const id = styleUpserts[i];
+      dv.setUint32(abs(styleIdsOff) + i * 4, id, true);
+      const words = state.styles[id];
+      const p = abs(styleWordsOff) + i * STYLE_BYTES;
+      for (let w = 0; w < STYLE_WORDS; w += 1) dv.setUint32(p + w * 4, words[w] >>> 0, true);
+    }
+    for (let i = 0; i < runUpdates.length; i += 1) {
+      const run = state.runs[runUpdates[i]];
+      const desc = abs(runDescBaseOff) + i * TEXT_DESC_BYTES;
+      const bytesPtr = abs(runBytesOffs[i]);
+      const advPtr = abs(runAdvOffs[i]);
+      dv.setUint32(desc + 0, runUpdates[i] >>> 0, true);
+      dv.setUint32(desc + 4, 0, true);
+      dv.setUint32(desc + 8, bytesPtr, true);
+      dv.setUint32(desc + 12, run.fontBytes, true);
+      dv.setUint32(desc + 16, FONT_ASSET_NONE, true);
+      dv.setUint32(desc + 20, f32Bits(run.fontSize), true);
+      dv.setUint32(desc + 24, 1, true);
+      dv.setUint32(desc + 28, advPtr, true);
+      dv.setUint32(desc + 32, run.advances.length, true);
+      dv.setUint32(desc + 36, 1, true);
+      dv.setFloat32(desc + 40, run.ascent, true);
+      dv.setFloat32(desc + 44, run.descent, true);
+      dv.setFloat32(desc + 48, run.normalLineHeight, true);
+      dv.setFloat32(desc + 52, run.lineAscent, true);
+      dv.setFloat32(desc + 56, run.lineBoxHeight, true);
+      dv.setUint32(desc + 60, F32_NAN_BITS, true);
+      dv.setFloat32(desc + 64, run.xHeight, true);
+      dv.setUint32(desc + 68, 0, true);
+      writeUtf8(rawBytes, bytesPtr, run.text);
+      for (let j = 0; j < run.advances.length; j += 1) dv.setFloat32(advPtr + j * 4, run.advances[j], true);
+    }
+    if (sideOff) {
+      const sidePtr = abs(sideOff);
+      for (let i = 0; i < state.sideTableWords.length; i += 1) {
+        dv.setUint32(sidePtr + i * 4, state.sideTableWords[i] >>> 0, true);
+      }
+    }
+    {
+      const dirtyPtr = abs(dirtyOff);
+      for (let i = 0; i < n; i += 1) dv.setUint32(dirtyPtr + i * 4, i >>> 0, true);
+    }
+    const deltaPtr = abs(deltaOff);
+    for (let off = 0; off < DELTA_DESC_BYTES; off += 4) dv.setUint32(deltaPtr + off, 0, true);
+    const patchPtr = patches.length > 0 ? abs(patchOff) : 0;
+    dv.setUint32(deltaPtr + 36, patchPtr, true);
+    dv.setUint32(deltaPtr + 48, styleUpserts.length > 0 ? abs(styleIdsOff) : 0, true);
+    dv.setUint32(deltaPtr + 52, styleUpserts.length > 0 ? abs(styleWordsOff) : 0, true);
+    dv.setUint32(deltaPtr + 60, runUpdates.length > 0 ? abs(runDescBaseOff) : 0, true);
+    dv.setUint32(deltaPtr + 76, patches.length >>> 0, true);
+    dv.setUint32(deltaPtr + 88, styleUpserts.length >>> 0, true);
+    dv.setUint32(deltaPtr + 104, runUpdates.length >>> 0, true);
+
+    if (patches.length > 0 || styleUpserts.length > 0 || runUpdates.length > 0) {
+      const applyStatus = api.air_layout_apply_delta(handle, deltaPtr) >>> 0;
+      expectOk(applyStatus, 'apply_delta', 'air_layout_apply_delta');
+    }
+    if (sideChanged) {
+      const sideStatus = api.air_layout_set_side_tables(
+        handle,
+        state.sideTableWords.length > 0 ? abs(sideOff) : 0,
+        state.sideTableWords.length,
+      ) >>> 0;
+      expectOk(sideStatus, 'side_tables', 'air_layout_set_side_tables');
+    }
+    const relayoutStatus = api.air_layout_relayout(
+      handle,
+      headerPtr,
+      abs(dirtyOff),
+      n,
+    ) >>> 0;
+    expectOk(relayoutStatus, 'relayout', 'air_layout_relayout');
+    lastSubmission = state;
+    return true;
   }
 
   function dispose() {
@@ -2674,6 +3034,10 @@ export function createRustLayout(options = {}) {
       co,
       getStyleRecord: hook(co, 'getStyleRecord') || hook(co, 'styleOf'),
       getStyleRecordV2: hook(co, 'getStyleRecordV2'),
+      getStyleRecordV2SideTables: hook(co, 'getStyleRecordV2SideTables'),
+      styleRecordV2SideTables: safeGet(co, 'styleRecordV2SideTables') !== undefined
+        ? safeGet(co, 'styleRecordV2SideTables')
+        : safeGet(opts, 'styleRecordV2SideTables'),
       measureTextRun: hook(co, 'measureTextRun'),
       getMarginAuto: hook(co, 'getMarginAuto'),
       getVerticalAlign: hook(co, 'getVerticalAlign'),
@@ -2762,6 +3126,22 @@ export function createRustLayout(options = {}) {
     return null;
   }
 
+  function resolveV2SideTables(env) {
+    let tables = null;
+    if (env && typeof env.getStyleRecordV2SideTables === 'function') {
+      try { tables = env.getStyleRecordV2SideTables(); } catch (_tablesErr) { tables = null; }
+    }
+    if ((!tables || typeof tables !== 'object') && env && env.styleRecordV2SideTables) {
+      const raw = env.styleRecordV2SideTables;
+      if (typeof raw === 'function') {
+        try { tables = raw(); } catch (_tablesFnErr) { tables = null; }
+      } else {
+        tables = raw;
+      }
+    }
+    return tables && typeof tables === 'object' ? tables : null;
+  }
+
   function wordsEqualV1(a, b) {
     if (!a || !b) return false;
     for (let i = 0; i < 80; i += 1) if (a[i] !== b[i]) return false;
@@ -2808,6 +3188,15 @@ export function createRustLayout(options = {}) {
     return true;
   }
 
+  function hasOwnStyleSource(node) {
+    if (!node || typeof node !== 'object') return false;
+    if (readV2Words(safeGet(node, 'styleRecordV2'))) return true;
+    for (const key of ['styleRecord', 'record', 'style']) {
+      if (isStyleRecordLike(safeGet(node, key))) return true;
+    }
+    return false;
+  }
+
   function resolveStyleFor(node, env, pseudoName, pseudoSpec) {
     let record = null;
     if (!pseudoName) {
@@ -2822,28 +3211,46 @@ export function createRustLayout(options = {}) {
     const recordV1 = recordV2 ? null : readV1Words(record);
     let v1 = recordV1;
     let v2 = recordV2;
+    let fromV2Record = v2 !== null;
 
     if (!pseudoName && v2 === null) {
       let hookedV2 = null;
       if (env.getStyleRecordV2) {
         try { hookedV2 = readV2Words(env.getStyleRecordV2(node, null)); } catch (_v2Err) { hookedV2 = null; }
       }
-      if (hookedV2) v2 = hookedV2;
-      else {
+      if (hookedV2) {
+        v2 = hookedV2;
+        fromV2Record = true;
+      } else {
         const stamped = readV2Words(safeGet(node, 'styleRecordV2'));
         if (stamped) {
           const stampedSource = safeGet(node, 'styleRecord');
-          if (!record || !stampedSource || stampedSource === record) v2 = stamped;
-          else {
+          if (!record || !stampedSource || stampedSource === record) {
+            v2 = stamped;
+            fromV2Record = true;
+          } else {
             const a = readV1Words(stampedSource);
             const b = readV1Words(record);
-            if (a && b && wordsEqualV1(a, b)) v2 = stamped;
+            if (a && b && wordsEqualV1(a, b)) {
+              v2 = stamped;
+              fromV2Record = true;
+            }
           }
         }
       }
     }
 
-    if (!v2 && v1) {
+    if (fromV2Record) {
+      // Consumer copy: the resolver caches and reuses the emitted record, while
+      // the layout pass folds rem/vw/grid/math overrides into its row words.
+      // The 128-word StyleRecord v2 (and its typed side tables) is the
+      // authoritative input; only fields the record cannot carry yet consult
+      // the legacy side-channel hooks.
+      v2 = new Uint32Array(v2);
+      applySideChannelOverrides(v2, pseudoName ? null : node, env, pseudoSpec || null, record, {
+        onlyMissing: true,
+      });
+    } else if (!v2 && v1) {
       v2 = v1WordsToV2(v1, pseudoSpec ? null : node, pseudoSpec ? null : env, pseudoSpec ? null : record);
       if (pseudoSpec) {
         const synthetic = pseudoSpec.syntheticPseudoNode || null;
@@ -2859,8 +3266,6 @@ export function createRustLayout(options = {}) {
         }
         if (pseudoSpec.verticalAlign !== undefined) applyVerticalAlign(v2, pseudoSpec.verticalAlign);
       }
-    } else if (v2) {
-      applySideChannelOverrides(v2, pseudoName ? null : node, env, pseudoSpec || null, record);
     }
     if (!v1 && record && !recordV2) v1 = readV1Words(record);
     const words = v2 || buildDefaultWords();
@@ -2869,10 +3274,14 @@ export function createRustLayout(options = {}) {
       const v1Again = readV1Words(record);
       if (v1Again) {
         const snap2 = styleSnapshotFromV1(v1Again);
-        return finishStyleMeta(node, env, words, v1Again, snap2, record, pseudoSpec);
+        const outAgain = finishStyleMeta(node, env, words, v1Again, snap2, record, pseudoSpec);
+        outAgain.fromV2 = fromV2Record;
+        return outAgain;
       }
     }
-    return finishStyleMeta(node, env, words, v1, snapshot, record, pseudoSpec);
+    const out = finishStyleMeta(node, env, words, v1, snapshot, record, pseudoSpec);
+    out.fromV2 = fromV2Record;
+    return out;
   }
 
   function finishStyleMeta(node, env, words, v1, snapshot, record, pseudoSpec) {
@@ -2895,7 +3304,7 @@ export function createRustLayout(options = {}) {
     const borderTop = pxOrZero(V2W.BORDER_TOP_WIDTH_UNIT, V2W.BORDER_TOP_WIDTH_VALUE);
     const borderRight = pxOrZero(V2W.BORDER_RIGHT_WIDTH_UNIT, V2W.BORDER_RIGHT_WIDTH_VALUE);
     const borderBottom = pxOrZero(V2W.BORDER_BOTTOM_WIDTH_UNIT, V2W.BORDER_BOTTOM_WIDTH_VALUE);
-    const transformRef = words[V2W.TRANSFORM_REF] >>> 0;
+    const transformRef = words[V2_TRANSFORM_REF_WORD] >>> 0;
     const hasOrder = (words[V2W.ORDER_KIND] >>> 0) === STYLE_V2_KIND.order.integer;
     const v1TransformRef = v1 ? (v1[STYLE_U32.TRANSFORM_REF] >>> 0) : 0;
     const transformCb = transformRef !== 0 || (v1TransformRef !== 0 && v1TransformRef !== AUX_NONE);
@@ -3188,6 +3597,7 @@ export function createRustLayout(options = {}) {
     const api = ensureWasm();
     const vp = resolveViewport(callOptions);
     const env = buildEnv(callOptions);
+    env.styleRecordV2SideTables = resolveV2SideTables(env);
 
     // 1. Collect nodes in DFS preorder (same traversal + guards as the prior engine).
     const nodes = [];
@@ -3225,7 +3635,31 @@ export function createRustLayout(options = {}) {
     // 2. Style resolution + per-row metadata.
     const meta = new Array(n);
     for (let row = 0; row < n; row += 1) {
-      meta[row] = resolveStyleFor(nodes[row], env, null, null);
+      const parentOfRow = parentRows[row];
+      // Text nodes inherit their parent element's computed StyleRecord v2
+      // directly (no per-node style lookup / v1 conversion / hook fan-out).
+      // Nodes carrying their own style source (legacy fixtures) resolve normally.
+      if (
+        isTextRows[row]
+        && parentOfRow >= 0
+        && meta[parentOfRow]
+        && !hasOwnStyleSource(nodes[row])
+        && (typeof env.getStyleRecordV2 === 'function' || meta[parentOfRow].fromV2)
+      ) {
+        const parentInfo = meta[parentOfRow];
+        const words = new Uint32Array(parentInfo.words);
+        // `vertical-align` is not inherited by a text node's own line box;
+        // keep the historical default (`top`) applied below.
+        words[V2W.VERTICAL_ALIGN] = 0;
+        meta[row] = {
+          ...parentInfo,
+          node: nodes[row],
+          words,
+          pseudoSpec: null,
+        };
+      } else {
+        meta[row] = resolveStyleFor(nodes[row], env, null, null);
+      }
       if (isTextRows[row] && meta[row].words[V2W.DISPLAY] !== enumCodeOf(STYLE_V2_ENUM.display, 'none')) {
         // Text nodes are anonymous inline text runs: keep only the inherited
         // text-ish style fields; box-model / positioning properties from the
@@ -3580,11 +4014,19 @@ export function createRustLayout(options = {}) {
           || v2Display === inlineTableDisplayCode
           || v2Display === tableCellDisplayCode;
         if (isTableish) {
-          const tableFields = collectSideTableStyle(node, info.record, env, {
+          const tableCtx = {
             fontSize: info.snapshot && Number.isFinite(info.snapshot.fontSize) ? info.snapshot.fontSize : 16,
             rootFontSize,
             viewport: tableCtxViewport,
-          });
+          };
+          let tableFields = null;
+          const v2TableRef = info.words[V2_TABLE_STYLE_REF_WORD] >>> 0;
+          const v2Tables = env.styleRecordV2SideTables;
+          if (v2TableRef > 0 && v2Tables && Array.isArray(v2Tables.tableStyles)) {
+            const v2Row = v2Tables.tableStyles[v2TableRef - 1];
+            if (v2Row && typeof v2Row === 'object') tableFields = tableFieldsFromV2Row(v2Row, tableCtx);
+          }
+          if (!tableFields) tableFields = collectSideTableStyle(node, info.record, env, tableCtx);
           for (const f of tableFields) fields.push(f);
         }
         if (fields.length > 0) sideTableRecords.push([row, fields]);
@@ -3718,6 +4160,112 @@ export function createRustLayout(options = {}) {
       flagsCol[row] = flags >>> 0;
     }
 
+    // 5a. Fold rem / viewport-unit slots to px against the authoritative root
+    // font size and viewport before any StyleTable upload (the Rust kernel
+    // resolves rem against a fixed 16px base and only feeds root_font_size to
+    // text metrics).
+    {
+      const REM_SLOTS = [
+        [V2W.WIDTH_UNIT, V2W.WIDTH_VALUE], [V2W.HEIGHT_UNIT, V2W.HEIGHT_VALUE],
+        [V2W.MIN_WIDTH_UNIT, V2W.MIN_WIDTH_VALUE], [V2W.MAX_WIDTH_UNIT, V2W.MAX_WIDTH_VALUE],
+        [V2W.MIN_HEIGHT_UNIT, V2W.MIN_HEIGHT_VALUE], [V2W.MAX_HEIGHT_UNIT, V2W.MAX_HEIGHT_VALUE],
+        [V2W.MARGIN_TOP_UNIT, V2W.MARGIN_TOP_VALUE], [V2W.MARGIN_RIGHT_UNIT, V2W.MARGIN_RIGHT_VALUE],
+        [V2W.MARGIN_BOTTOM_UNIT, V2W.MARGIN_BOTTOM_VALUE], [V2W.MARGIN_LEFT_UNIT, V2W.MARGIN_LEFT_VALUE],
+        [V2W.PADDING_TOP_UNIT, V2W.PADDING_TOP_VALUE], [V2W.PADDING_RIGHT_UNIT, V2W.PADDING_RIGHT_VALUE],
+        [V2W.PADDING_BOTTOM_UNIT, V2W.PADDING_BOTTOM_VALUE], [V2W.PADDING_LEFT_UNIT, V2W.PADDING_LEFT_VALUE],
+        [V2W.BORDER_TOP_WIDTH_UNIT, V2W.BORDER_TOP_WIDTH_VALUE], [V2W.BORDER_RIGHT_WIDTH_UNIT, V2W.BORDER_RIGHT_WIDTH_VALUE],
+        [V2W.BORDER_BOTTOM_WIDTH_UNIT, V2W.BORDER_BOTTOM_WIDTH_VALUE], [V2W.BORDER_LEFT_WIDTH_UNIT, V2W.BORDER_LEFT_WIDTH_VALUE],
+        [V2W.TOP_UNIT, V2W.TOP_VALUE], [V2W.RIGHT_UNIT, V2W.RIGHT_VALUE],
+        [V2W.BOTTOM_UNIT, V2W.BOTTOM_VALUE], [V2W.LEFT_UNIT, V2W.LEFT_VALUE],
+        [V2W.ROW_GAP_UNIT, V2W.ROW_GAP_VALUE], [V2W.COLUMN_GAP_UNIT, V2W.COLUMN_GAP_VALUE],
+        [V2W.GAP_UNIT, V2W.GAP_VALUE], [V2W.FLEX_BASIS_UNIT, V2W.FLEX_BASIS_VALUE],
+      ];
+      const foldRem = (words) => {
+        let copy = null;
+        for (let i = 0; i < REM_SLOTS.length; i += 1) {
+          const [unitWord, valueWord] = REM_SLOTS[i];
+          if ((words[unitWord] >>> 0) !== V2U.rem) continue;
+          if (!copy) copy = words.slice(0, STYLE_WORDS);
+          const v = bitsF32(words[valueWord] >>> 0);
+          if (Number.isFinite(v)) {
+            copy[unitWord] = V2U.px;
+            copy[valueWord] = f32Bits(v * rootFontSize);
+          } else {
+            copy[unitWord] = 0;
+            copy[valueWord] = 0;
+          }
+        }
+        return copy || words;
+      };
+      if (n > 0 && !isTextRows[0] && Number.isFinite(rootFontSize) && rootFontSize > 0) {
+        const rootWords = meta[0].words.slice(0, STYLE_WORDS);
+        rootWords[V2W.FONT_SIZE_KIND] = STYLE_V2_KIND.scalar.value;
+        rootWords[V2W.FONT_SIZE_VALUE] = f32Bits(rootFontSize);
+        meta[0].words = rootWords;
+      }
+      const foldViewportUnits = (words) => {
+        let copy = null;
+        for (let i = 0; i < REM_SLOTS.length; i += 1) {
+          const [unitWord, valueWord] = REM_SLOTS[i];
+          const tag = words[unitWord] >>> 0;
+          if (tag !== V2U.vw && tag !== V2U.vh) continue;
+          if (!copy) copy = words.slice(0, STYLE_WORDS);
+          const v = bitsF32(words[valueWord] >>> 0);
+          if (Number.isFinite(v)) {
+            const base = tag === V2U.vw ? vp.width : vp.height;
+            copy[unitWord] = V2U.px;
+            copy[valueWord] = f32Bits((v * base) / 100);
+          } else {
+            copy[unitWord] = 0;
+            copy[valueWord] = 0;
+          }
+        }
+        return copy || words;
+      };
+      for (let row = 0; row < n; row += 1) meta[row].words = foldViewportUnits(foldRem(meta[row].words));
+      for (let i = 0; i < pseudoSpecs.length; i += 1) pseudoSpecs[i].words = foldViewportUnits(foldRem(pseudoSpecs[i].words));
+    }
+
+    // 5b. Incremental submission over the persistent Rust session: when the
+    // previous pass left a comparable row layout, send only changed columns /
+    // styles / text runs through `air_layout_apply_delta`. Topology changes or
+    // any delta ABI failure fall back to the full `set_tree` baseline below.
+    const submission = buildSubmissionState({
+      n,
+      styleCount,
+      parentRows,
+      flagsCol,
+      intrinsicWCol,
+      intrinsicHCol,
+      colSpanCol,
+      rowSpanCol,
+      rowRunId,
+      meta,
+      pseudoSpecs,
+      runs,
+      sideTableWords,
+    });
+    let handle = 0;
+    let deltaApplied = false;
+    if (lastSubmission && n > 0) {
+      try {
+        deltaApplied = tryApplyIncrementalDelta(api, submission, {
+          width: vp.width,
+          height: vp.height,
+          scrollX: vp.scrollX,
+          scrollY: vp.scrollY,
+          dpr: vp.dpr,
+          rootFontSize,
+        });
+        if (deltaApplied) handle = sessionHandle;
+      } catch (_deltaError) {
+        deltaApplied = false;
+        handle = 0;
+        releaseSession();
+      }
+    }
+    if (!deltaApplied) {
+
     // 6. Scratch arena plan.
     const allocList = [];
     let cursor = 0;
@@ -3791,71 +4339,6 @@ export function createRustLayout(options = {}) {
       dv.setUint32(abs(dirtyRowsOff) + row * 4, row, true);
     }
 
-    // The Rust kernel resolves rem box lengths against a fixed 16px base
-    // (root_font_size only feeds text metrics), so fold rem slots to px against
-    // the authoritative resolved root font size before uploading the table.
-    {
-      const REM_SLOTS = [
-        [V2W.WIDTH_UNIT, V2W.WIDTH_VALUE], [V2W.HEIGHT_UNIT, V2W.HEIGHT_VALUE],
-        [V2W.MIN_WIDTH_UNIT, V2W.MIN_WIDTH_VALUE], [V2W.MAX_WIDTH_UNIT, V2W.MAX_WIDTH_VALUE],
-        [V2W.MIN_HEIGHT_UNIT, V2W.MIN_HEIGHT_VALUE], [V2W.MAX_HEIGHT_UNIT, V2W.MAX_HEIGHT_VALUE],
-        [V2W.MARGIN_TOP_UNIT, V2W.MARGIN_TOP_VALUE], [V2W.MARGIN_RIGHT_UNIT, V2W.MARGIN_RIGHT_VALUE],
-        [V2W.MARGIN_BOTTOM_UNIT, V2W.MARGIN_BOTTOM_VALUE], [V2W.MARGIN_LEFT_UNIT, V2W.MARGIN_LEFT_VALUE],
-        [V2W.PADDING_TOP_UNIT, V2W.PADDING_TOP_VALUE], [V2W.PADDING_RIGHT_UNIT, V2W.PADDING_RIGHT_VALUE],
-        [V2W.PADDING_BOTTOM_UNIT, V2W.PADDING_BOTTOM_VALUE], [V2W.PADDING_LEFT_UNIT, V2W.PADDING_LEFT_VALUE],
-        [V2W.BORDER_TOP_WIDTH_UNIT, V2W.BORDER_TOP_WIDTH_VALUE], [V2W.BORDER_RIGHT_WIDTH_UNIT, V2W.BORDER_RIGHT_WIDTH_VALUE],
-        [V2W.BORDER_BOTTOM_WIDTH_UNIT, V2W.BORDER_BOTTOM_WIDTH_VALUE], [V2W.BORDER_LEFT_WIDTH_UNIT, V2W.BORDER_LEFT_WIDTH_VALUE],
-        [V2W.TOP_UNIT, V2W.TOP_VALUE], [V2W.RIGHT_UNIT, V2W.RIGHT_VALUE],
-        [V2W.BOTTOM_UNIT, V2W.BOTTOM_VALUE], [V2W.LEFT_UNIT, V2W.LEFT_VALUE],
-        [V2W.ROW_GAP_UNIT, V2W.ROW_GAP_VALUE], [V2W.COLUMN_GAP_UNIT, V2W.COLUMN_GAP_VALUE],
-        [V2W.GAP_UNIT, V2W.GAP_VALUE], [V2W.FLEX_BASIS_UNIT, V2W.FLEX_BASIS_VALUE],
-      ];
-      const foldRem = (words) => {
-        let copy = null;
-        for (let i = 0; i < REM_SLOTS.length; i += 1) {
-          const [unitWord, valueWord] = REM_SLOTS[i];
-          if ((words[unitWord] >>> 0) !== V2U.rem) continue;
-          if (!copy) copy = words.slice(0, STYLE_WORDS);
-          const v = bitsF32(words[valueWord] >>> 0);
-          if (Number.isFinite(v)) {
-            copy[unitWord] = V2U.px;
-            copy[valueWord] = f32Bits(v * rootFontSize);
-          } else {
-            copy[unitWord] = 0;
-            copy[valueWord] = 0;
-          }
-        }
-        return copy || words;
-      };
-      if (n > 0 && !isTextRows[0] && Number.isFinite(rootFontSize) && rootFontSize > 0) {
-        const rootWords = meta[0].words.slice(0, STYLE_WORDS);
-        rootWords[V2W.FONT_SIZE_KIND] = STYLE_V2_KIND.scalar.value;
-        rootWords[V2W.FONT_SIZE_VALUE] = f32Bits(rootFontSize);
-        meta[0].words = rootWords;
-      }
-      const foldViewportUnits = (words) => {
-        let copy = null;
-        for (let i = 0; i < REM_SLOTS.length; i += 1) {
-          const [unitWord, valueWord] = REM_SLOTS[i];
-          const tag = words[unitWord] >>> 0;
-          if (tag !== V2U.vw && tag !== V2U.vh) continue;
-          if (!copy) copy = words.slice(0, STYLE_WORDS);
-          const v = bitsF32(words[valueWord] >>> 0);
-          if (Number.isFinite(v)) {
-            const base = tag === V2U.vw ? vp.width : vp.height;
-            copy[unitWord] = V2U.px;
-            copy[valueWord] = f32Bits((v * base) / 100);
-          } else {
-            copy[unitWord] = 0;
-            copy[valueWord] = 0;
-          }
-        }
-        return copy || words;
-      };
-      for (let row = 0; row < n; row += 1) meta[row].words = foldViewportUnits(foldRem(meta[row].words));
-      for (let i = 0; i < pseudoSpecs.length; i += 1) pseudoSpecs[i].words = foldViewportUnits(foldRem(pseudoSpecs[i].words));
-    }
-
     // 9. Write flat StyleTable (128 u32 words per row).
     const writeStyleRow = (styleIndex, words) => {
       const p = abs(styleTableOff) + styleIndex * STYLE_BYTES;
@@ -3918,8 +4401,9 @@ export function createRustLayout(options = {}) {
       dv.setFloat32(p + 28, 0, true);
     }
 
-    // 12. Drive the ABI v2 session.
-    const handle = ensureSession(api);
+    // 12. Drive the ABI v2 session (full `set_tree` baseline path).
+    handle = ensureSession(api);
+    const hadPseudoSpecs = lastSubmission ? lastSubmission.pseudoCount : 0;
     try {
       const setStatus = api.air_layout_set_tree(
         handle,
@@ -3949,14 +4433,18 @@ export function createRustLayout(options = {}) {
       if (pseudoSpecs.length > 0) {
         const pseudoStatus = api.air_layout_set_pseudo_specs(handle, abs(pseudoDescOff), pseudoSpecs.length) >>> 0;
         expectOk(pseudoStatus, 'set_pseudo_specs', 'air_layout_set_pseudo_specs');
+      } else if (hadPseudoSpecs) {
+        const clearStatus = api.air_layout_set_pseudo_specs(handle, 0, 0) >>> 0;
+        expectOk(clearStatus, 'set_pseudo_specs', 'air_layout_set_pseudo_specs');
       }
-      // Recompute every row: a full relayout per pass keeps incremental and
-      // fresh-engine results bit-identical (no cached subtree drift).
+      // Full baseline recomputes every row from the submitted tree.
       const relayoutStatus = api.air_layout_relayout(handle, headerPtr, abs(dirtyRowsOff), n) >>> 0;
       expectOk(relayoutStatus, 'relayout', 'air_layout_relayout');
+      lastSubmission = submission;
     } catch (err) {
       releaseSession();
       throw err;
+    }
     }
 
     // 13. Read output tables.
@@ -4072,7 +4560,12 @@ export function createRustLayout(options = {}) {
 
     // 13b. Percent-bearing transform records: publish resolvedTransform and shift
     // pure-translation subtrees (M922 / M947 parity with the previous engine).
+    // The resolver's typed StyleRecord v2 `transforms` side table (ref word 110)
+    // is consumed first; legacy v1 `tables.transforms` stays the fallback.
     {
+      const v2Transforms = env.styleRecordV2SideTables && Array.isArray(env.styleRecordV2SideTables.transforms)
+        ? env.styleRecordV2SideTables.transforms
+        : null;
       let transformTable = null;
       let tables = null;
       if (typeof env.getSideTables === 'function') {
@@ -4083,14 +4576,32 @@ export function createRustLayout(options = {}) {
       if (tables && typeof tables === 'object') {
         transformTable = tables.transforms !== undefined ? tables.transforms : tables.transform;
       }
-      if (transformTable && typeof transformTable === 'object') {
+      const hasV1Table = transformTable && typeof transformTable === 'object';
+      if (v2Transforms || hasV1Table) {
         const entryAt = (ref) => {
+          if (!hasV1Table) return undefined;
           try {
             if (Array.isArray(transformTable) || ArrayBuffer.isView(transformTable)) return transformTable[ref];
             if (typeof transformTable.get === 'function') return transformTable.get(ref);
             if (Object.prototype.hasOwnProperty.call(transformTable, ref)) return transformTable[ref];
           } catch (_entryErr) { return undefined; }
           return undefined;
+        };
+        const entryFromV2Row = (rowObj) => {
+          if (!rowObj || typeof rowObj !== 'object') return null;
+          const matrix = Array.isArray(rowObj.matrix) ? rowObj.matrix : null;
+          if (!matrix || matrix.length !== 6) return null;
+          const tx = Number(rowObj.translatePercentX) || 0;
+          const ty = Number(rowObj.translatePercentY) || 0;
+          const cx = Number(rowObj.translatePercentCrossX) || 0;
+          const cy = Number(rowObj.translatePercentCrossY) || 0;
+          return {
+            matrix,
+            // v2 rows split the percent coefficients by axis; resolveTransformPercentMatrix
+            // reads the v1 pair form pctW=[wx, wy], pctH=[hx, hy].
+            pctW: [tx, cy],
+            pctH: [cx, ty],
+          };
         };
         const subtreeEnd = new Int32Array(n);
         for (let row = 0; row < n; row += 1) subtreeEnd[row] = row + 1;
@@ -4110,10 +4621,16 @@ export function createRustLayout(options = {}) {
         for (let row = 0; row < n; row += 1) {
           const box = boxByRow[row];
           const info = meta[row];
-          if (!box || !info || !info.v1) continue;
-          const ref = info.v1[STYLE_U32.TRANSFORM_REF] >>> 0;
-          if (ref === AUX_NONE) continue;
-          const entry = entryAt(ref);
+          if (!box || !info) continue;
+          let entry = null;
+          if (info.v1 && hasV1Table) {
+            const ref = info.v1[STYLE_U32.TRANSFORM_REF] >>> 0;
+            if (ref !== AUX_NONE) entry = entryAt(ref);
+          }
+          if (!entry && v2Transforms) {
+            const v2Ref = info.words[V2_TRANSFORM_REF_WORD] >>> 0;
+            if (v2Ref > 0) entry = entryFromV2Row(v2Transforms[v2Ref - 1]);
+          }
           if (!entry || typeof entry !== 'object') continue;
           let hasPct = false;
           try {
