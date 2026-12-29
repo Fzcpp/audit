@@ -1,30 +1,37 @@
 //! Audit render-plan PoC kernel (ADR-030 first slice).
 //!
 //! A narrow, self-contained Rust slice of the JS render-plan pipeline:
-//! boxes + text glyphs from StyleRecord v2 paint rows. It covers
+//! boxes + text glyphs + legacy single gradients from StyleRecord v2 paint
+//! rows. It covers
 //! - tree traversal in CSS paint order (z-index sibling ordering),
 //! - overflow clip inheritance (with the M710 root/body degenerate-clip rescue),
-//! - BOX (background / border, solid / dashed / dotted, per-side widths) and
-//!   GLYPH item emission matching `src/air-runtime/render-plan.mjs` `emitItem`,
+//! - BOX (background / border, solid / dashed / dotted, per-side widths),
+//!   legacy single `GRAD_REF` gradient (linear / radial, stop normalization,
+//!   radial descriptor geometry, `uGradTable` interning) and GLYPH item
+//!   emission matching `src/air-runtime/render-plan.mjs` `emitItem`,
 //! - instance packing to the 44-float `INSTANCE_ATTRIBS` contract matching
 //!   `renderPlanItemToInstanceFields` + `writeInstance`,
 //! - default-options batch grouping matching `groupInstances` /
 //!   `computeBatchesInto`.
 //!
-//! Everything outside that slice (gradients, shadows, images, filters,
-//! backdrop, groups, transforms, clip-path shapes, pseudo elements, selection,
-//! decorations, ellipsis, animation/transition sampling) is intentionally out
-//! of scope; input rows carrying SideRef words fail closed with status
+//! Everything outside that slice (shadows, multi-layer background gradients,
+//! images, filters, backdrop, groups, transforms, clip-path shapes / clip
+//! table, pseudo elements, selection, decorations, ellipsis,
+//! animation/transition sampling) is intentionally out of scope; input rows
+//! carrying the remaining SideRef words 109..119 fail closed with status
 //! `STATUS_UNSUPPORTED_FEATURE`. See `ABI.md` for the full input/output
 //! layout and the gap list.
 
+pub mod gradient;
 pub mod pack;
 pub mod plan;
 pub mod session;
 pub mod style;
 pub mod wasm_abi;
 
-pub const AIR_RENDER_ABI_VERSION: u32 = 1;
+/// ABI v2: additive legacy single-gradient (`GRAD_REF`) slice on top of v1
+/// (boxes + glyphs + instance packing + default batch grouping).
+pub const AIR_RENDER_ABI_VERSION: u32 = 2;
 
 /// Flat output item row stride in f32 words (288 B).
 pub const ITEM_STRIDE_FLOATS: usize = 72;
@@ -42,6 +49,18 @@ pub const STYLE_STRIDE_U32: usize = 128;
 pub const RUN_STRIDE_U32: usize = 16;
 /// Glyph row stride in u32 words (80 B).
 pub const GLYPH_STRIDE_U32: usize = 20;
+/// Gradient side-table row stride in u32 words (128 B).
+pub const GRADIENT_STRIDE_U32: usize = 32;
+/// Gradient stop row stride in u32 words (32 B).
+pub const GRADIENT_STOP_STRIDE_U32: usize = 8;
+
+/// `uGradTable` layout: 2 texels (8 floats) per stop, colors unpremultiplied.
+pub const GRADIENT_TABLE_TEXELS_PER_STOP: usize = 2;
+pub const GRADIENT_TABLE_FLOATS_PER_STOP: usize = 8;
+pub const GRADIENT_TABLE_MAX_STOPS: usize = 64;
+pub const GRADIENT_TABLE_INITIAL_TEXELS: usize = 16;
+/// StyleRecord v2 word 108 sentinel (`AUX_NONE`) — same as word 0: no gradient.
+pub const GRADIENT_REF_NONE: u32 = u32::MAX;
 
 // Status codes returned by the wasm ABI.
 pub const STATUS_OK: u32 = 0;
@@ -106,10 +125,15 @@ pub const ITEM_OFF_TEXTURE_REF_PRESENT: usize = 67;
 pub const ROLE_CODE_BACKGROUND: f64 = 1.0;
 pub const ROLE_CODE_BORDER: f64 = 2.0;
 pub const ROLE_CODE_GLYPH: f64 = 3.0;
+pub const ROLE_CODE_GRADIENT: f64 = 4.0;
 
 pub const KIND_BOX: f64 = 1.0;
+pub const KIND_LINEAR_GRAD: f64 = 2.0;
+pub const KIND_RADIAL_GRAD: f64 = 3.0;
 pub const KIND_GLYPH: f64 = 5.0;
 
+/// `INSTANCE_FLAGS.GRADIENT_REPEAT` from `src/air-runtime/render-plan.mjs`.
+pub const INSTANCE_FLAG_GRADIENT_REPEAT: u32 = 8;
 /// `INSTANCE_FLAGS.GLYPH_STROKE` from `src/air-render/shaders.mjs`.
 pub const INSTANCE_FLAG_GLYPH_STROKE: u32 = 64;
 /// `INSTANCE_FLAGS.CLIP_PATH`.

@@ -6,11 +6,11 @@
 //! until the next mutating call.
 
 use crate::pack::{compute_batches, serialize_batches, write_instance};
-use crate::plan::{build_items, write_item_row, PlanError, PlanInput, Viewport};
+use crate::plan::{build_plan, write_item_row, PlanError, PlanInput, Viewport};
 use crate::{
-    GLYPH_STRIDE_U32, INSTANCE_STRIDE_FLOATS, ITEM_STRIDE_FLOATS, NODE_STRIDE_U32,
-    RUN_STRIDE_U32, STATUS_INVALID_ARGUMENT, STATUS_OK, STATUS_PROTOCOL_ERROR,
-    STATUS_UNSUPPORTED_FEATURE, STYLE_STRIDE_U32,
+    GLYPH_STRIDE_U32, GRADIENT_STOP_STRIDE_U32, GRADIENT_STRIDE_U32, INSTANCE_STRIDE_FLOATS,
+    ITEM_STRIDE_FLOATS, NODE_STRIDE_U32, RUN_STRIDE_U32, STATUS_INVALID_ARGUMENT, STATUS_OK,
+    STATUS_PROTOCOL_ERROR, STATUS_UNSUPPORTED_FEATURE, STYLE_STRIDE_U32,
 };
 
 pub const MAX_NODES: usize = 1_000_000;
@@ -18,6 +18,8 @@ pub const MAX_CHILDREN: usize = 4_000_000;
 pub const MAX_STYLES: usize = 1_000_000;
 pub const MAX_RUNS: usize = 1_000_000;
 pub const MAX_GLYPHS: usize = 4_000_000;
+pub const MAX_GRADIENTS: usize = 1_000_000;
+pub const MAX_GRADIENT_STOPS: usize = 4_000_000;
 
 pub struct RenderSession {
     pub width: f32,
@@ -30,9 +32,17 @@ pub struct RenderSession {
     pub styles: Vec<u32>,
     pub runs: Vec<u32>,
     pub glyphs: Vec<u32>,
+    pub gradients: Vec<u32>,
+    pub gradient_stops: Vec<u32>,
     pub items: Vec<f32>,
     pub instances: Vec<f32>,
     pub batches: Vec<u32>,
+    pub grad_table: Vec<f32>,
+    pub grad_table_present: bool,
+    pub grad_table_width: u32,
+    pub grad_table_stop_count: u32,
+    pub grad_table_used_texels: u32,
+    pub grad_table_version: u32,
     pub item_count: u32,
     pub instance_count: u32,
     pub batch_count: u32,
@@ -62,9 +72,17 @@ impl RenderSession {
             styles: Vec::new(),
             runs: Vec::new(),
             glyphs: Vec::new(),
+            gradients: Vec::new(),
+            gradient_stops: Vec::new(),
             items: Vec::new(),
             instances: Vec::new(),
             batches: Vec::new(),
+            grad_table: Vec::new(),
+            grad_table_present: false,
+            grad_table_width: 0,
+            grad_table_stop_count: 0,
+            grad_table_used_texels: 0,
+            grad_table_version: 0,
             item_count: 0,
             instance_count: 0,
             batch_count: 0,
@@ -76,7 +94,14 @@ impl RenderSession {
         }
     }
 
-    pub fn set_viewport(&mut self, width: f32, height: f32, dpr: f32, scroll_x: f32, scroll_y: f32) -> u32 {
+    pub fn set_viewport(
+        &mut self,
+        width: f32,
+        height: f32,
+        dpr: f32,
+        scroll_x: f32,
+        scroll_y: f32,
+    ) -> u32 {
         self.width = width;
         self.height = height;
         self.dpr = dpr;
@@ -123,6 +148,30 @@ impl RenderSession {
         STATUS_OK
     }
 
+    pub fn set_gradients(&mut self, rows: &[u32], stops: &[u32]) -> u32 {
+        if rows.len() % GRADIENT_STRIDE_U32 != 0
+            || stops.len() % GRADIENT_STOP_STRIDE_U32 != 0
+            || rows.len() / GRADIENT_STRIDE_U32 > MAX_GRADIENTS
+            || stops.len() / GRADIENT_STOP_STRIDE_U32 > MAX_GRADIENT_STOPS
+        {
+            return STATUS_INVALID_ARGUMENT;
+        }
+        self.gradients.clear();
+        self.gradients.extend_from_slice(rows);
+        self.gradient_stops.clear();
+        self.gradient_stops.extend_from_slice(stops);
+        STATUS_OK
+    }
+
+    fn clear_grad_table(&mut self) {
+        self.grad_table.clear();
+        self.grad_table_present = false;
+        self.grad_table_width = 0;
+        self.grad_table_stop_count = 0;
+        self.grad_table_used_texels = 0;
+        self.grad_table_version = 0;
+    }
+
     fn fail(&mut self, status: u32, feature: u32, node: i32, protocol_error: &'static str) -> u32 {
         self.items.clear();
         self.instances.clear();
@@ -130,6 +179,7 @@ impl RenderSession {
         self.item_count = 0;
         self.instance_count = 0;
         self.batch_count = 0;
+        self.clear_grad_table();
         self.last_status = status;
         self.unsupported_feature = feature;
         self.unsupported_node = node;
@@ -155,9 +205,11 @@ impl RenderSession {
             styles: &self.styles,
             runs: &self.runs,
             glyphs: &self.glyphs,
+            gradients: &self.gradients,
+            gradient_stops: &self.gradient_stops,
         };
-        let items = match build_items(&input) {
-            Ok(items) => items,
+        let output = match build_plan(&input) {
+            Ok(output) => output,
             Err(PlanError::Protocol(msg)) => {
                 return self.fail(STATUS_PROTOCOL_ERROR, 0, -1, msg);
             }
@@ -165,6 +217,7 @@ impl RenderSession {
                 return self.fail(STATUS_UNSUPPORTED_FEATURE, feature, node, "");
             }
         };
+        let items = output.items;
 
         let mut item_table: Vec<f32> = Vec::with_capacity(items.len() * ITEM_STRIDE_FLOATS);
         for item in &items {
@@ -186,6 +239,17 @@ impl RenderSession {
         self.item_count = items.len() as u32;
         self.instance_count = items.len() as u32;
         self.batch_count = batches.len() as u32;
+        match output.grad_table {
+            Some(table) => {
+                self.grad_table = table.data;
+                self.grad_table_present = true;
+                self.grad_table_width = table.width;
+                self.grad_table_stop_count = table.stop_count;
+                self.grad_table_used_texels = table.used_texels;
+                self.grad_table_version = table.version;
+            }
+            None => self.clear_grad_table(),
+        }
         self.plan_version = self.plan_version.wrapping_add(1);
         self.last_status = STATUS_OK;
         self.unsupported_feature = 0;

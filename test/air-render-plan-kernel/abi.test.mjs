@@ -4,6 +4,8 @@ import assert from 'node:assert/strict';
 import {
   BATCH_STRIDE_U32,
   GLYPH_STRIDE_U32,
+  GRADIENT_STOP_STRIDE_U32,
+  GRADIENT_STRIDE_U32,
   INSTANCE_STRIDE_FLOATS,
   ITEM_STRIDE_FLOATS,
   NODE_STRIDE_U32,
@@ -30,6 +32,15 @@ const EXPECTED_FUNCTION_EXPORTS = [
   'air_render_batches_ptr',
   'air_render_build',
   'air_render_glyph_stride_u32',
+  'air_render_grad_table_len',
+  'air_render_grad_table_present',
+  'air_render_grad_table_ptr',
+  'air_render_grad_table_stop_count',
+  'air_render_grad_table_used_texels',
+  'air_render_grad_table_version',
+  'air_render_grad_table_width',
+  'air_render_gradient_stop_stride_u32',
+  'air_render_gradient_stride_u32',
   'air_render_input_capacity_u32',
   'air_render_input_ensure_capacity',
   'air_render_instance_count',
@@ -46,6 +57,7 @@ const EXPECTED_FUNCTION_EXPORTS = [
   'air_render_run_stride_u32',
   'air_render_session_free',
   'air_render_session_new',
+  'air_render_set_gradients',
   'air_render_set_styles',
   'air_render_set_text',
   'air_render_set_tree',
@@ -62,6 +74,8 @@ function cloneTables(tables) {
     styles: tables.styles.slice(),
     runs: tables.runs.slice(),
     glyphs: tables.glyphs.slice(),
+    gradients: (tables.gradients ?? new Uint32Array(0)).slice(),
+    gradientStops: (tables.gradientStops ?? new Uint32Array(0)).slice(),
   };
 }
 
@@ -111,7 +125,7 @@ test('wasm module shape: 0 imports, exact export list, small PoC artifact', asyn
 
 test('abi version and stride exports match helper contract constants', async () => {
   const { wasm } = await kernelPromise;
-  assert.equal(wasm.air_render_abi_version(), 1);
+  assert.equal(wasm.air_render_abi_version(), 2);
   assert.equal(wasm.air_render_item_stride_floats(), ITEM_STRIDE_FLOATS);
   assert.equal(wasm.air_render_instance_stride_floats(), INSTANCE_STRIDE_FLOATS);
   assert.equal(wasm.air_render_batch_stride_u32(), BATCH_STRIDE_U32);
@@ -119,10 +133,14 @@ test('abi version and stride exports match helper contract constants', async () 
   assert.equal(wasm.air_render_style_stride_u32(), STYLE_STRIDE_U32);
   assert.equal(wasm.air_render_run_stride_u32(), RUN_STRIDE_U32);
   assert.equal(wasm.air_render_glyph_stride_u32(), GLYPH_STRIDE_U32);
+  assert.equal(wasm.air_render_gradient_stride_u32(), GRADIENT_STRIDE_U32);
+  assert.equal(wasm.air_render_gradient_stop_stride_u32(), GRADIENT_STOP_STRIDE_U32);
   assert.equal(ITEM_STRIDE_FLOATS, 72);
   assert.equal(INSTANCE_STRIDE_FLOATS, 44);
   assert.equal(NODE_STRIDE_U32, 12);
   assert.equal(STYLE_STRIDE_U32, 128);
+  assert.equal(GRADIENT_STRIDE_U32, 32);
+  assert.equal(GRADIENT_STOP_STRIDE_U32, 8);
 });
 
 test('session lifecycle and invalid handle statuses', async () => {
@@ -137,6 +155,7 @@ test('session lifecycle and invalid handle statuses', async () => {
   assert.equal(wasm.air_render_set_tree(h1, 0, 0, 0, 0), STATUS_INVALID_HANDLE);
   assert.equal(wasm.air_render_set_styles(h1, 0, 0), STATUS_INVALID_HANDLE);
   assert.equal(wasm.air_render_set_text(h1, 0, 0, 0, 0), STATUS_INVALID_HANDLE);
+  assert.equal(wasm.air_render_set_gradients(h1, 0, 0, 0, 0), STATUS_INVALID_HANDLE);
   assert.equal(wasm.air_render_build(h1), STATUS_INVALID_HANDLE);
   assert.equal(wasm.air_render_item_count(h1), 0);
   assert.equal(wasm.air_render_instance_count(h1), 0);
@@ -144,6 +163,13 @@ test('session lifecycle and invalid handle statuses', async () => {
   assert.equal(wasm.air_render_items_ptr(h1), 0);
   assert.equal(wasm.air_render_instances_ptr(h1), 0);
   assert.equal(wasm.air_render_batches_ptr(h1), 0);
+  assert.equal(wasm.air_render_grad_table_present(h1), 0);
+  assert.equal(wasm.air_render_grad_table_len(h1), 0);
+  assert.equal(wasm.air_render_grad_table_ptr(h1), 0);
+  assert.equal(wasm.air_render_grad_table_width(h1), 0);
+  assert.equal(wasm.air_render_grad_table_stop_count(h1), 0);
+  assert.equal(wasm.air_render_grad_table_used_texels(h1), 0);
+  assert.equal(wasm.air_render_grad_table_version(h1), 0);
   assert.equal(wasm.air_render_plan_version(h1), 0);
   assert.equal(wasm.air_render_last_status(h1), STATUS_INVALID_HANDLE);
   assert.equal(wasm.air_render_protocol_error_len(h1), 0);
@@ -174,6 +200,12 @@ test('input setters reject malformed counts, null and misaligned pointers', asyn
   assert.equal(wasm.air_render_set_styles(h, ptr + 1, STYLE_STRIDE_U32), STATUS_INVALID_ARGUMENT);
   assert.equal(wasm.air_render_set_text(h, 0, 15, 0, 0), STATUS_INVALID_ARGUMENT);
   assert.equal(wasm.air_render_set_text(h, 0, 0, 0, 19), STATUS_INVALID_ARGUMENT);
+  assert.equal(wasm.air_render_set_gradients(h, 0, GRADIENT_STRIDE_U32 - 1, 0, 0), STATUS_INVALID_ARGUMENT);
+  assert.equal(wasm.air_render_set_gradients(h, 0, 0, 0, GRADIENT_STOP_STRIDE_U32 - 1), STATUS_INVALID_ARGUMENT);
+  assert.equal(wasm.air_render_set_gradients(h, 0, GRADIENT_STRIDE_U32, 0, 0), STATUS_INVALID_ARGUMENT);
+  assert.equal(wasm.air_render_set_gradients(h, ptr, GRADIENT_STRIDE_U32, 0, 0), STATUS_OK);
+  assert.equal(wasm.air_render_set_gradients(h, ptr + 1, GRADIENT_STRIDE_U32, 0, 0), STATUS_INVALID_ARGUMENT);
+  assert.equal(wasm.air_render_set_gradients(h, ptr, GRADIENT_STRIDE_U32, ptr + 2, GRADIENT_STOP_STRIDE_U32), STATUS_INVALID_ARGUMENT);
   // growing the staging buffer keeps it aligned and large enough
   const grown = wasm.air_render_input_ensure_capacity(4096 * 4);
   assert.notEqual(grown, 0);
@@ -457,4 +489,254 @@ test('input ensure_capacity returns null for byte counts above the staging cap',
   const ok = wasm.air_render_input_ensure_capacity(4096);
   assert.notEqual(ok, 0);
   assert.equal(ok % 4, 0);
+});
+
+function gradientScene(gradient, styleExtra = {}) {
+  const b = new SceneBuilder({ width: 100, height: 80 });
+  const handle = b.addGradient(gradient);
+  b.addElement({
+    nodeId: 1,
+    rect: [0, 0, 100, 80],
+    style: { gradRef: handle, ...styleExtra },
+  });
+  const viewport = { width: 100, height: 80, dpr: 1, scrollX: 0, scrollY: 0 };
+  return { viewport, tables: b.encode() };
+}
+
+const RED_BLUE_LINEAR = {
+  type: 'linear',
+  angle: 90,
+  stops: [
+    { color: { r: 1, g: 0, b: 0, a: 1 }, position: 0 },
+    { color: { r: 0, g: 0, b: 1, a: 1 }, position: 1 },
+  ],
+};
+
+test('gradient refs fail closed: missing table, out-of-range and malformed rows/stops', async () => {
+  const kernel = await kernelPromise;
+
+  // word 108 non-zero without any gradient rows -> feature 1 (back-compat)
+  const base = basicScene();
+  let tables = cloneTables(base.tables);
+  tables.styles[styleRowOffset(tables, 0) + 108] = 1;
+  let r = runKernelTables(kernel, base.viewport, tables);
+  assert.equal(r.status, STATUS_UNSUPPORTED_FEATURE);
+  assert.equal(r.unsupportedFeature, 1);
+  assert.equal(r.unsupportedNode, 1);
+  assert.equal(r.itemCount, 0);
+  assert.equal(r.gradTable.present, false);
+  kernel.wasm.air_render_session_free(r.handle);
+
+  // AUX_NONE sentinel (0xffffffff) behaves like 0: no gradient
+  tables = cloneTables(base.tables);
+  tables.styles[styleRowOffset(tables, 0) + 108] = 0xffffffff;
+  r = runKernelTables(kernel, base.viewport, tables);
+  assert.equal(r.status, STATUS_OK);
+  assert.equal(r.itemCount, 2, 'root box + glyph paint; sentinel is not a gradient ref');
+  assert.equal(r.gradTable.present, false);
+  kernel.wasm.air_render_session_free(r.handle);
+
+  const ok = gradientScene(RED_BLUE_LINEAR, { bgColor: [0.2, 0.2, 0.2, 1] });
+  assert.equal(ok.tables.gradients.length, GRADIENT_STRIDE_U32);
+  assert.equal(ok.tables.gradientStops.length, 2 * GRADIENT_STOP_STRIDE_U32);
+
+  const expectProtocol = (mutated, code) => {
+    const res = runKernelTables(kernel, ok.viewport, mutated);
+    assert.equal(res.status, STATUS_PROTOCOL_ERROR, `expected protocol error ${code}`);
+    assert.equal(res.protocolError, code);
+    assert.equal(res.itemCount, 0);
+    assert.equal(res.instanceCount, 0);
+    assert.equal(res.batchCount, 0);
+    assert.equal(res.gradTable.present, false);
+    assert.equal(res.gradTable.len, 0);
+    kernel.wasm.air_render_session_free(res.handle);
+  };
+
+  // ref out of range once a gradient table is supplied
+  let t = cloneTables(ok.tables);
+  t.styles[styleRowOffset(t, 0) + 108] = 2;
+  expectProtocol(t, 'gradient-ref-out-of-range');
+
+  // unknown kind
+  t = cloneTables(ok.tables);
+  t.gradients[0] = 2;
+  expectProtocol(t, 'gradient-row-invalid');
+
+  // unknown flags bits
+  t = cloneTables(ok.tables);
+  t.gradients[1] = 3;
+  expectProtocol(t, 'gradient-row-invalid');
+
+  // reserved words 11 and 28..31 must be zero
+  t = cloneTables(ok.tables);
+  t.gradients[11] = 1;
+  expectProtocol(t, 'gradient-row-invalid');
+  t = cloneTables(ok.tables);
+  t.gradients[28] = 1;
+  expectProtocol(t, 'gradient-row-invalid');
+
+  // descriptor length above 64 bytes (inline field words 12..28)
+  t = cloneTables(ok.tables);
+  t.gradients[10] = 65;
+  expectProtocol(t, 'gradient-row-invalid');
+
+  // non-ASCII descriptor byte fails closed
+  t = cloneTables(ok.tables);
+  t.gradients[10] = 1;
+  t.gradients[12] = 0x80;
+  expectProtocol(t, 'gradient-descriptor-invalid');
+
+  // stop range out of bounds (including u32 overflow start)
+  t = cloneTables(ok.tables);
+  t.gradients[8] = 1;
+  t.gradients[9] = 2;
+  expectProtocol(t, 'gradient-stop-range-out-of-bounds');
+  t = cloneTables(ok.tables);
+  t.gradients[8] = 0xffffffff;
+  t.gradients[9] = 1;
+  expectProtocol(t, 'gradient-stop-range-out-of-bounds');
+
+  // stop row reserved word non-zero
+  t = cloneTables(ok.tables);
+  t.gradientStops[5] = 1;
+  expectProtocol(t, 'gradient-stop-row-invalid');
+
+  // zero stops: JS normalizeGradient returns null -> normal box path, no grad table
+  t = cloneTables(ok.tables);
+  t.gradients[9] = 0;
+  r = runKernelTables(kernel, ok.viewport, t);
+  assert.equal(r.status, STATUS_OK);
+  assert.equal(r.itemCount, 1, 'background box paints instead of a gradient');
+  assert.equal(r.gradTable.present, false);
+  kernel.wasm.air_render_session_free(r.handle);
+
+  // display:none prunes before gradient row validation (malformed row ignored)
+  t = cloneTables(ok.tables);
+  t.styles[styleRowOffset(t, 0) + 1] = 1;
+  t.gradients[0] = 9;
+  r = runKernelTables(kernel, ok.viewport, t);
+  assert.equal(r.status, STATUS_OK);
+  assert.equal(r.itemCount, 0);
+  assert.equal(r.gradTable.present, false);
+  kernel.wasm.air_render_session_free(r.handle);
+
+  // shadow side ref (word 109) takes precedence over the gradient ref
+  t = cloneTables(ok.tables);
+  t.styles[styleRowOffset(t, 0) + 109] = 1;
+  r = runKernelTables(kernel, ok.viewport, t);
+  assert.equal(r.status, STATUS_UNSUPPORTED_FEATURE);
+  assert.equal(r.unsupportedFeature, 2);
+  assert.equal(r.unsupportedNode, 1);
+  kernel.wasm.air_render_session_free(r.handle);
+});
+
+test('gradient table output lifecycle: failures clear it, rebuilds restart at stopBase 0', async () => {
+  const kernel = await kernelPromise;
+  const { wasm } = kernel;
+  const scene = gradientScene(RED_BLUE_LINEAR, { bgColor: [0.2, 0.2, 0.2, 1] });
+  const h = wasm.air_render_session_new();
+  assert.equal(wasm.air_render_set_viewport(h, 100, 80, 1, 0, 0), STATUS_OK);
+  const { stageTables } = await import('./helpers.mjs');
+  const push = (t, gradientRows, gradientStops) => {
+    const [n, c] = stageTables(kernel, [t.nodes, t.children]);
+    assert.equal(wasm.air_render_set_tree(h, n, t.nodes.length, c, t.children.length), STATUS_OK);
+    const [s] = stageTables(kernel, [t.styles]);
+    assert.equal(wasm.air_render_set_styles(h, s, t.styles.length), STATUS_OK);
+    const [rn, gl] = stageTables(kernel, [t.runs, t.glyphs]);
+    assert.equal(wasm.air_render_set_text(h, rn, t.runs.length, gl, t.glyphs.length), STATUS_OK);
+    const [g, gs] = stageTables(kernel, [gradientRows, gradientStops]);
+    assert.equal(wasm.air_render_set_gradients(h, g, gradientRows.length, gs, gradientStops.length), STATUS_OK);
+  };
+  push(scene.tables, scene.tables.gradients, scene.tables.gradientStops);
+  assert.equal(wasm.air_render_build(h), STATUS_OK);
+  assert.equal(wasm.air_render_item_count(h), 1, 'gradient replaces the background box');
+  assert.equal(wasm.air_render_grad_table_present(h), 1);
+  assert.equal(wasm.air_render_grad_table_width(h), 16);
+  assert.equal(wasm.air_render_grad_table_stop_count(h), 2);
+  assert.equal(wasm.air_render_grad_table_used_texels(h), 4);
+  assert.equal(wasm.air_render_grad_table_version(h), 1);
+  assert.equal(wasm.air_render_grad_table_len(h), 64);
+  assert.equal(wasm.air_render_plan_version(h), 1);
+  const firstData = new Float32Array(wasm.memory.buffer, wasm.air_render_grad_table_ptr(h), 64).slice();
+  assert.deepEqual(Array.from(firstData.slice(0, 16)), [
+    1, 0, 0, 1, 0, 0, 0, 0,
+    0, 0, 1, 1, 1, 0, 0, 0,
+  ]);
+
+  // failing build clears the gradient table and keeps plan_version
+  const bad = cloneTables(scene.tables);
+  bad.styles[styleRowOffset(bad, 0) + 120] = 1;
+  push(bad, scene.tables.gradients, scene.tables.gradientStops);
+  assert.equal(wasm.air_render_build(h), STATUS_PROTOCOL_ERROR);
+  assert.equal(wasm.air_render_grad_table_present(h), 0);
+  assert.equal(wasm.air_render_grad_table_len(h), 0);
+  assert.equal(wasm.air_render_grad_table_width(h), 0);
+  assert.equal(wasm.air_render_grad_table_stop_count(h), 0);
+  assert.equal(wasm.air_render_grad_table_used_texels(h), 0);
+  assert.equal(wasm.air_render_grad_table_version(h), 0);
+  assert.equal(wasm.air_render_plan_version(h), 1);
+
+  // restore: table re-interns from stopBase 0, version increments
+  push(scene.tables, scene.tables.gradients, scene.tables.gradientStops);
+  assert.equal(wasm.air_render_build(h), STATUS_OK);
+  assert.equal(wasm.air_render_grad_table_version(h), 1);
+  assert.equal(wasm.air_render_plan_version(h), 2);
+  const restored = new Float32Array(wasm.memory.buffer, wasm.air_render_grad_table_ptr(h), 64).slice();
+  assert.deepEqual(Array.from(restored), Array.from(firstData));
+
+  // swapping the gradient rows rebuilds the table from zero (no stale stops)
+  const b2 = new SceneBuilder({ width: 100, height: 80 });
+  const h2 = b2.addGradient({
+    type: 'linear',
+    angle: 45,
+    stops: [
+      { color: { r: 0.25, g: 0.5, b: 0.75, a: 1 }, position: 0 },
+      { color: { r: 1, g: 1, b: 1, a: 1 }, position: 0.5 },
+      { color: { r: 0, g: 0, b: 0, a: 1 }, position: 1 },
+    ],
+  });
+  b2.addElement({ nodeId: 9, rect: [0, 0, 100, 80], style: { gradRef: h2 } });
+  const scene2 = b2.encode();
+  push(scene2, scene2.gradients, scene2.gradientStops);
+  assert.equal(wasm.air_render_build(h), STATUS_OK);
+  assert.equal(wasm.air_render_grad_table_stop_count(h), 3);
+  assert.equal(wasm.air_render_grad_table_used_texels(h), 6);
+  const swapped = new Float32Array(wasm.memory.buffer, wasm.air_render_grad_table_ptr(h), 64).slice();
+  assert.deepEqual(Array.from(swapped.slice(0, 8)), [0.25, 0.5, 0.75, 1, 0, 0, 0, 0]);
+  assert.deepEqual(Array.from(swapped.slice(24, 64)), new Array(40).fill(0), 'old 2-stop payload is gone');
+
+  // clearing the gradient table makes the ref fail closed again
+  push(scene.tables, new Uint32Array(0), new Uint32Array(0));
+  assert.equal(wasm.air_render_build(h), STATUS_UNSUPPORTED_FEATURE);
+  assert.equal(wasm.air_render_unsupported_feature(h), 1);
+  assert.equal(wasm.air_render_grad_table_present(h), 0);
+  wasm.air_render_session_free(h);
+});
+
+test('text-node own style row gradient ref is ignored; other side refs still fail closed', async () => {
+  const kernel = await kernelPromise;
+  const base = basicScene();
+  const gradScene = gradientScene(RED_BLUE_LINEAR);
+  const gradRows = gradScene.tables.gradients;
+  const gradStops = gradScene.tables.gradientStops;
+
+  // text node own style row carries word 108 -> glyphs still paint, no grad table
+  let tables = cloneTables(base.tables);
+  tables.gradients = gradRows.slice();
+  tables.gradientStops = gradStops.slice();
+  tables.styles[styleRowOffset(tables, 1) + 108] = 1;
+  let r = runKernelTables(kernel, base.viewport, tables);
+  assert.equal(r.status, STATUS_OK);
+  assert.equal(r.itemCount, 2, 'root box + glyph');
+  assert.equal(r.gradTable.present, false);
+  kernel.wasm.air_render_session_free(r.handle);
+
+  // control: word 109 on the text node still fails closed with feature 2
+  tables = cloneTables(base.tables);
+  tables.styles[styleRowOffset(tables, 1) + 109] = 1;
+  r = runKernelTables(kernel, base.viewport, tables);
+  assert.equal(r.status, STATUS_UNSUPPORTED_FEATURE);
+  assert.equal(r.unsupportedFeature, 2);
+  assert.equal(r.unsupportedNode, 2);
+  kernel.wasm.air_render_session_free(r.handle);
 });

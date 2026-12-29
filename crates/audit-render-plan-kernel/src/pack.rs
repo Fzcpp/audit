@@ -9,7 +9,11 @@
 //! Float32Array writes.
 
 use crate::plan::{Item, Stroke};
-use crate::{clamp01, finite_or, write_f32, INSTANCE_FLAG_CLIP_PATH, INSTANCE_FLAG_GLYPH_GRADIENT_FILL, INSTANCE_FLAG_GLYPH_STROKE, INSTANCE_STRIDE_BYTES, INSTANCE_STRIDE_FLOATS, KIND_BOX, KIND_GLYPH, DEFAULT_UV, NO_CLIP};
+use crate::{
+    clamp01, finite_or, write_f32, DEFAULT_UV, INSTANCE_FLAG_CLIP_PATH,
+    INSTANCE_FLAG_GLYPH_GRADIENT_FILL, INSTANCE_FLAG_GLYPH_STROKE, INSTANCE_STRIDE_BYTES,
+    INSTANCE_STRIDE_FLOATS, KIND_BOX, KIND_GLYPH, NO_CLIP,
+};
 
 pub const CONIC_GRAD_KIND: i32 = 10;
 pub const KIND_LINEAR_GRAD: i32 = 2;
@@ -147,7 +151,9 @@ pub fn pack_item_fields(item: &Item) -> [f64; INSTANCE_STRIDE_FLOATS] {
     }
     if is_box {
         let packed_pattern = js_round(finite_or(packed_extra[1], 0.0));
-        if packed_pattern == BORDER_STYLE_DASHED as f64 || packed_pattern == BORDER_STYLE_DOTTED as f64 {
+        if packed_pattern == BORDER_STYLE_DASHED as f64
+            || packed_pattern == BORDER_STYLE_DOTTED as f64
+        {
             if let Some(widths) = &item.border_widths {
                 let w4 = [
                     finite_or(widths[0], 0.0).max(0.0),
