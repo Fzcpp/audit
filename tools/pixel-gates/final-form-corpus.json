@@ -1,0 +1,141 @@
+{
+  "schema": "pixel-gates-final-form-corpus/1",
+  "version": 1,
+  "description": "Final-form pixel gate target corpus: 9 registered games x [menu, gameplay] screens x 2 viewports x DPR 1/2 = 72 cells. Golden PNGs are original-Chrome captures, local-only, never self-generated; thresholds mirror docs/00 H2-H4 and docs/06 §2.1 without relaxation.",
+  "golden": {
+    "goldenKind": "official-golden",
+    "goldenProvenance": "official-chrome",
+    "goldenLocalOnly": true,
+    "requireNonEmptyTextRects": true,
+    "requireTextMismatchesZero": true
+  },
+  "pipeline": {
+    "modePrefix": "webgl2",
+    "forbiddenModes": [
+      "canvas2d",
+      "overlay",
+      "dom"
+    ],
+    "requireZeroDomUi": true
+  },
+  "requiredDprs": [
+    1,
+    2
+  ],
+  "viewports": [
+    {
+      "id": "390x844",
+      "width": 390,
+      "height": 844
+    },
+    {
+      "id": "1280x800",
+      "width": 1280,
+      "height": 800
+    }
+  ],
+  "games": [
+    {
+      "gameId": "boxhead",
+      "screens": [
+        "menu",
+        "gameplay"
+      ]
+    },
+    {
+      "gameId": "metro-dash",
+      "screens": [
+        "menu",
+        "gameplay"
+      ]
+    },
+    {
+      "gameId": "clash-royale",
+      "screens": [
+        "menu",
+        "gameplay"
+      ]
+    },
+    {
+      "gameId": "crossy-road",
+      "screens": [
+        "menu",
+        "gameplay"
+      ]
+    },
+    {
+      "gameId": "fruit-ninja",
+      "screens": [
+        "menu",
+        "gameplay"
+      ]
+    },
+    {
+      "gameId": "random-dice",
+      "screens": [
+        "menu",
+        "gameplay"
+      ]
+    },
+    {
+      "gameId": "sheep-sheep",
+      "screens": [
+        "menu",
+        "gameplay"
+      ]
+    },
+    {
+      "gameId": "flippy-knife",
+      "screens": [
+        "menu",
+        "gameplay"
+      ]
+    },
+    {
+      "gameId": "brick-breaker",
+      "screens": [
+        "menu",
+        "gameplay"
+      ]
+    }
+  ],
+  "arms": {
+    "required": [
+      "irAlignedTemplate"
+    ],
+    "reference": [
+      "oldPipeline"
+    ]
+  },
+  "negativeControls": [
+    "slotShift2px",
+    "colorInvert",
+    "boxPlus1px",
+    "restoredCleanAfterNegativeControls"
+  ],
+  "thresholds": {
+    "paintMax": 0.005,
+    "blobMax": 16,
+    "blobDelta": 32,
+    "inkMax": 0.5,
+    "inkMassMax": 0.15,
+    "boxMaxDelta": 0.5,
+    "pixelmatchThreshold": 0.12,
+    "edgeGradientThreshold": 8
+  },
+  "irVsOldThresholds": {
+    "deltaGt4Max": 0,
+    "maxDeltaMax": 2,
+    "deltaThreshold": 4
+  },
+  "cellIdFormat": "{gameId}|{screen}|{width}x{height}@dpr{dpr}",
+  "notes": [
+    "Target corpus only; no cell is claimed as measured by this file. windowValid=false and perfClaim=false always apply to pixel gates.",
+    "All 9 registered games (site/games.json and tools/air-visual-diff/suite-gate.mjs DEFAULT_SUITE, metro-dash included) must appear. The transitional cases/phase0-golden/suite.json covers 8 games and DPR 1 only and is not a final-form corpus.",
+    "Each game declares at least 2 screens including menu (menu + gameplay key screens per docs/ARCHITECTURE-NO-COMPROMISE.md §5.2).",
+    "Goldens are original-Chrome captures and stay local-only (goldenLocalOnly=true); dom-mirror, synthetic, IR or audit self-references fail closed.",
+    "Text/ink gate is mandatory (textEnabled=true, non-empty textRects, textMismatches=0, ink<=0.5, inkMass<=0.15); M47 non-text fixture ink=notApplicable is not final-form evidence.",
+    "Candidate arms in arms.required gate pass/fail; arms.reference entries (e.g. oldPipeline) are context-only and never gate candidate pass/fail.",
+    "Thresholds are frozen copies of tools/pixel-gates/metrics.mjs OFFICIAL_GATE_THRESHOLDS and IR_VS_OLD_THRESHOLDS; any mismatch or loosening fails validation."
+  ]
+}
