@@ -9,6 +9,7 @@ import { createFontShaper } from '../../src/air-font/font-shaper.mjs';
 import { buildLineBreakProhibitIntervals } from '../../src/air-font/text-layout.mjs';
 import {
   bakeFontAsset,
+  bakeFontAssetSync,
   writeFontAsset,
   parseCodePointsSpec,
   selectKernPool,
@@ -196,6 +197,29 @@ test('M1451 baker is byte-identical across repeated bakes (synthetic TTF)', asyn
   const second = await bakeFontAsset(opts);
   assert.equal(first.bytes.byteLength, second.bytes.byteLength);
   assert.deepEqual(Array.from(first.bytes), Array.from(second.bytes));
+});
+
+test('Phase F F-4: bakeFontAssetSync is the synchronous implementation behind bakeFontAsset (same bytes, sync throw)', async () => {
+  const fontBytes = buildTestTtf({ unitsPerEm: 2048 });
+  const opts = {
+    fontBytes,
+    wasmBytes: readWasmBytes(),
+    fontSizePx: 16,
+    codePoints: [0x20, 0x41, 0x56, 0x4e2d, 0x6587],
+    kernScope: 'ascii+common',
+    kernTopN: 512,
+  };
+  const syncFirst = bakeFontAssetSync(opts);
+  const syncSecond = bakeFontAssetSync(opts);
+  assert.deepEqual(Array.from(syncFirst.bytes), Array.from(syncSecond.bytes), 'sync bake must be deterministic');
+  const asyncResult = await bakeFontAsset(opts);
+  assert.deepEqual(Array.from(syncFirst.bytes), Array.from(asyncResult.bytes), 'sync and async APIs return identical bytes');
+  assert.deepEqual(syncFirst.meta, asyncResult.meta);
+  assert.throws(
+    () => bakeFontAssetSync({ fontBytes: new Uint8Array([1, 2, 3]), wasmBytes: readWasmBytes() }),
+    RangeError,
+    'sync bake throws synchronously (no unhandled rejected promise)',
+  );
 });
 
 test('M1451 baker refuses unparseable font bytes at build time (no guessing)', async () => {

@@ -164,6 +164,10 @@ const ASSEMBLY_OPTION_KEYS = Object.freeze([
   'passThroughUnknownFamily',
   'fontFamilies',
   'fontFamily',
+  'fontAsset',
+  'fontAssets',
+  'fontAssetFamily',
+  'strictFontAsset',
   'defaultFontSizePx',
   'defaultFontWeight',
   'defaultFontStyle',
@@ -430,7 +434,9 @@ export async function createWxAirBoot(options = {}) {
   const faceLabel = options.fontFaces !== undefined ? 'options.fontFaces' : 'options.faces';
   const normalizedFaces = normalizeFontFaces(faceSource, faceLabel);
   const hasFaceConfig = normalizedFaces.length > 0 || options.fontBytes !== undefined;
-  if (explicitMetricsProvider === null && !hasFaceConfig) {
+  const fontAssetOptionActive = (options.fontAsset !== undefined && options.fontAsset !== null)
+    || (options.fontAssets !== undefined && options.fontAssets !== null);
+  if (explicitMetricsProvider === null && !hasFaceConfig && !fontAssetOptionActive) {
     throw new WxAirBootError(
       'createWxAirBoot: font faces (options.fontFaces / options.faces / options.fontBytes) or options.fontMetricsProvider are required; guessed size-based font metrics are forbidden',
       WX_AIR_BOOT_ERROR_CODES.FONT_REQUIRED,
@@ -499,9 +505,12 @@ export async function createWxAirBoot(options = {}) {
       );
     }
     const shaper = fontResult.shaper;
+    // FontAsset mode: never hand the shaper-backed provider to the assembly (it
+    // would shadow the FontAsset provider as an explicit override); the
+    // assembly builds its FontAsset metrics provider from the forwarded options.
     const effectiveMetricsProvider = explicitMetricsProvider !== null
       ? explicitMetricsProvider
-      : fontResult.fontMetricsProvider;
+      : (fontAssetOptionActive ? null : fontResult.fontMetricsProvider);
 
     // 4b. Layout kernel wasm (ABI v2). Prefer caller-supplied/prewarmed
     // exports (same instance avoids a second instantiation); otherwise load
@@ -554,8 +563,8 @@ export async function createWxAirBoot(options = {}) {
       platform: host,
       cssTexts,
       shaper,
-      metricsProvider: effectiveMetricsProvider,
     };
+    if (effectiveMetricsProvider !== null) assemblyOptions.metricsProvider = effectiveMetricsProvider;
     if (resolvedLayoutExports) assemblyOptions.layoutExports = resolvedLayoutExports;
     for (const key of ASSEMBLY_OPTION_KEYS) {
       if (options[key] !== undefined) assemblyOptions[key] = options[key];
@@ -792,7 +801,8 @@ export async function createWxAirBoot(options = {}) {
       platform: host,
       host,
       shaper,
-      fontMetricsProvider: effectiveMetricsProvider,
+      fontMetricsProvider: (assembly && assembly.fontEngine && assembly.fontEngine.metricsProvider)
+        || effectiveMetricsProvider,
       fontWasm: {
         profile: fontResult.profile,
         path: fontResult.path,

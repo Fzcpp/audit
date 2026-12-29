@@ -49,6 +49,7 @@ export const WX_ENTRY_DEFAULT_FONT_WASM_PATH = WX_ENTRY_AUDIT_WASM_PATHS.font;
 export const WX_ENTRY_DEFAULT_TEMPLATE_PATH = 'template.html';
 export const WX_ENTRY_DEFAULT_RULES_PATH = 'rules.apr1';
 export const WX_ENTRY_DEFAULT_KEYFRAMES_PATH = 'keyframes.json';
+export const WX_ENTRY_DEFAULT_FONT_ASSET_PATH = 'font.faf1';
 export const WX_ENTRY_KEYFRAMES_FORMAT = 'audit-wx-keyframes/1';
 export const WX_ENTRY_DEFAULT_FONT_FAMILY = 'audit-wx-font';
 
@@ -160,6 +161,19 @@ function readU16LE(bytes, offset) {
 
 function readU32LE(bytes, offset) {
   return (bytes[offset] | (bytes[offset + 1] << 8) | (bytes[offset + 2] << 16) | (bytes[offset + 3] << 24)) >>> 0;
+}
+
+function isValidFaf1(bytes) {
+  if (!(bytes instanceof Uint8Array) || bytes.byteLength < 128
+    || bytes[0] !== 0x46 || bytes[1] !== 0x41 || bytes[2] !== 0x46 || bytes[3] !== 0x31
+    || readU32LE(bytes, 4) !== 1 || readU32LE(bytes, 12) !== 128
+    || readU32LE(bytes, 16) !== bytes.byteLength) return false;
+  let hash = 0x811c9dc5;
+  for (let i = 128; i < bytes.byteLength; i += 1) {
+    hash ^= bytes[i];
+    hash = Math.imul(hash, 0x01000193);
+  }
+  return (hash >>> 0) === readU32LE(bytes, 104);
 }
 
 // Minimal read-only AIR1 container reader (28B fixed header + 20B directory
@@ -586,6 +600,45 @@ export function createWxEntry(options = {}) {
     let fontFaces = bootOptions.fontFaces !== undefined ? bootOptions.fontFaces : bootOptions.faces;
     const hasExplicitFaces = fontFaces !== undefined && fontFaces !== null
       && !(Array.isArray(fontFaces) && fontFaces.length === 0);
+    // Phase F F-3: packaged FontAsset (default font.faf1) is the default metrics
+    // source. Explicit fontAsset/fontAssets/fontAssetPath and the legacy .ttf
+    // path/faces/bytes path are mutually exclusive; an explicit legacy source
+    // wins over auto-discovery of font.faf1.
+    const explicitFontAsset = (bootOptions.fontAsset !== undefined && bootOptions.fontAsset !== null)
+      || (bootOptions.fontAssets !== undefined && bootOptions.fontAssets !== null);
+    const explicitFontAssetPath = bootOptions.fontAssetPath !== undefined && bootOptions.fontAssetPath !== null;
+    const legacyFontSource = hasExplicitFaces || bootOptions.fontBytes !== undefined
+      || (bootOptions.fontPath !== undefined && bootOptions.fontPath !== null);
+    if ((explicitFontAsset || explicitFontAssetPath) && legacyFontSource) {
+      throw new WxEntryError(`bootGame(${subName}): explicit FontAsset and legacy .ttf font options cannot be combined`, 'WX_ENTRY_FONT_SOURCE_CONFLICT');
+    }
+    if (explicitFontAsset && explicitFontAssetPath) {
+      throw new WxEntryError(`bootGame(${subName}): fontAsset/fontAssets and fontAssetPath cannot be combined`, 'WX_ENTRY_FONT_SOURCE_CONFLICT');
+    }
+    let packagedFontAsset;
+    if (!explicitFontAsset && !legacyFontSource) {
+      const rawFontAssetPath = explicitFontAssetPath ? bootOptions.fontAssetPath : WX_ENTRY_DEFAULT_FONT_ASSET_PATH;
+      const fontAssetPath = normalizePackageRelativePath(rawFontAssetPath);
+      if (!fontAssetPath) {
+        throw new WxEntryError(`bootGame(${subName}): invalid fontAssetPath "${String(rawFontAssetPath)}"`, 'WX_ENTRY_INVALID_PATH');
+      }
+      let fontAssetBytes = null;
+      try {
+        fontAssetBytes = readPackageFile(subName, fontAssetPath);
+      } catch (e) {
+        if (explicitFontAssetPath) {
+          const err = new WxEntryError(`bootGame(${subName}): FontAsset "${fontAssetPath}" is missing from the subpackage package (${e && e.message ? e.message : String(e)})`, 'WX_ENTRY_FONT_ASSET_REQUIRED');
+          err.cause = e;
+          throw err;
+        }
+      }
+      if (fontAssetBytes !== null) {
+        if (!isValidFaf1(fontAssetBytes)) {
+          throw new WxEntryError(`bootGame(${subName}): FontAsset "${fontAssetPath}" is not valid FAF1 (magic/version/header/checksum)`, 'WX_ENTRY_FONT_ASSET_INVALID');
+        }
+        packagedFontAsset = fontAssetBytes;
+      }
+    }
     if (!hasExplicitFaces && bootOptions.fontBytes === undefined && bootOptions.fontPath !== undefined && bootOptions.fontPath !== null) {
       const fontPath = normalizePackageRelativePath(bootOptions.fontPath);
       if (!fontPath) {
@@ -601,7 +654,7 @@ export function createWxEntry(options = {}) {
     const internalKeys = new Set([
       'token', 'createAirBoot', 'templatePath', 'fontPath', 'html', 'fontFaces', 'faces',
       'fontFamily', 'fontWasmPackagePath', 'subpackage', 'subpackageName',
-      'precompiledRulesPath', 'rulesPath', 'keyframesPath', 'allowCssTextCompile',
+      'precompiledRulesPath', 'rulesPath', 'keyframesPath', 'allowCssTextCompile', 'fontAssetPath',
     ]);
     const airOptions = {};
     for (const key of Object.keys(bootOptions)) {
@@ -609,6 +662,13 @@ export function createWxEntry(options = {}) {
     }
     if (precompiledRules !== undefined) airOptions.precompiledRules = precompiledRules;
     if (keyframesSidecar !== undefined) airOptions.keyframes = keyframesSidecar;
+    if (packagedFontAsset !== undefined) {
+      airOptions.fontAsset = packagedFontAsset;
+      airOptions.fontAssetFamily = bootOptions.fontAssetFamily !== undefined && bootOptions.fontAssetFamily !== null
+        ? bootOptions.fontAssetFamily
+        : fontFamily;
+      airOptions.strictFontAsset = bootOptions.strictFontAsset === undefined ? true : Boolean(bootOptions.strictFontAsset);
+    }
     airOptions.wx = wx;
     airOptions.html = html;
     airOptions.fontFamily = fontFamily;

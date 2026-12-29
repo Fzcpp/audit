@@ -21,6 +21,8 @@ import { buildDocumentFromHtml } from '../../src/air-vnode/html-builder.mjs';
 import { validatePlatform } from '../../src/air-contracts/platform-contract.mjs';
 import { sampleAnimatedStyle } from '../../src/air-runtime/render-plan.mjs';
 import { bakeCssTextsToPrecompiledTable } from '../../tools/air-compiler/bake-rules.mjs';
+import { bakeFontAsset } from '../../tools/font-asset-bake/bake-font-asset.mjs';
+import { createWxEntry } from '../../src/platform/wx/wx-entry.mjs';
 
 const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
 const AUDIT_ROOT = path.resolve(TEST_DIR, '..', '..');
@@ -1600,4 +1602,110 @@ test('Phase F keyframes: options.keyframes alias drives an explicit assembly key
     (err) => err instanceof WxAirBootError && err.code === WX_AIR_BOOT_ERROR_CODES.INVALID_OPTIONS,
   );
   assert.equal(liveTouchListeners(badMock.state), 0);
+});
+
+
+// Phase F F-3: FontAsset options forwarded through ASSEMBLY_OPTION_KEYS reach
+// the assembly FontAsset provider (no shaper-backed metricsProvider shadowing
+// it); strict mode stays the default and missing coverage fails closed.
+test('Phase F F-3 FontAsset: options.fontAsset/fontAssetFamily/strictFontAsset activate the FontAsset metrics provider through createWxAirBoot', async () => {
+  const baked = await bakeFontAsset({
+    fontBytes: TTF,
+    wasmBytes: WASM,
+    codePoints: [65, 86, 0x4e00],
+    kernScope: 'all',
+  });
+  const mock = createMockWx();
+  const boot = await createWxAirBoot({
+    wx: mock.wx,
+    screenCanvas: mock.state.screenCanvas,
+    html: UI_HTML,
+    fontAsset: baked.bytes,
+    fontAssetFamily: 'TestSans',
+    fontFamily: 'TestSans',
+  });
+  try {
+    assert.equal(boot.assembly.fontEngine.fontAssetBacked, true);
+    assert.equal(boot.assembly.fontEngine.metricsProvider.fontAssetBacked, true);
+    assert.equal(boot.fontMetricsProvider, boot.assembly.fontEngine.metricsProvider);
+    const fontStats = boot.assembly.getStats().font;
+    assert.equal(fontStats.metricsSource, 'font-asset');
+    assert.equal(fontStats.fontAssetCount, 1);
+    assert.deepEqual(fontStats.fontAssetFamilies, ['TestSans']);
+    assert.deepEqual(boot.fontWasm.openedFaces, [], 'FontAsset mode opens no raw shaper face');
+    const advA = boot.fontMetricsProvider.getAdvance({ family: 'TestSans', sizePx: 16 }, 65);
+    assert.ok(Math.abs(advA - 9.6) < 1e-6, `baked A advance at 16px = 9.6, got ${advA}`);
+    assert.throws(
+      () => boot.fontMetricsProvider.getAdvance({ family: 'TestSans', sizePx: 16 }, 66),
+      (err) => err && err.code === 'AIR_FONT_ASSET_MISSING_ADVANCE',
+      'strictFontAsset default throws for uncovered code points',
+    );
+    const frame = boot.renderFrame(16);
+    assert.equal(frame.rendered, true);
+    assert.ok(frame.drawCalls >= 1);
+    assert.ok(frame.drawnGlyphs >= 2);
+  } finally {
+    boot.dispose();
+  }
+
+  // strictFontAsset:false is forwarded (still fails closed without a shaper face).
+  const relaxedMock = createMockWx();
+  const relaxed = await createWxAirBoot({
+    wx: relaxedMock.wx,
+    screenCanvas: relaxedMock.state.screenCanvas,
+    html: UI_HTML,
+    fontAsset: baked.bytes,
+    fontAssetFamily: 'TestSans',
+    fontFamily: 'TestSans',
+    strictFontAsset: false,
+  });
+  try {
+    assert.equal(relaxed.assembly.fontEngine.fontAssetBacked, true);
+    assert.throws(
+      () => relaxed.fontMetricsProvider.getAdvance({ family: 'TestSans', sizePx: 16 }, 66),
+      (err) => err && err.code === 'AIR_FONT_ASSET_MISSING_ADVANCE',
+    );
+  } finally {
+    relaxed.dispose();
+  }
+});
+
+test('Phase F F-3: bootGame injects packaged font.faf1 and the real assembly reports fontAssetBacked=true / metricsSource=font-asset', async () => {
+  const baked = await bakeFontAsset({
+    fontBytes: TTF,
+    wasmBytes: WASM,
+    codePoints: [65, 86, 0x4e00],
+    kernScope: 'all',
+  });
+  const mock = createMockWx();
+  mock.wx.loadSubpackage = (request) => {
+    if (request && typeof request.success === 'function') request.success({});
+  };
+  mock.state.files.set('games/audit-smoke/template.html', new Uint8Array(Buffer.from(UI_HTML, 'utf8')));
+  mock.state.files.set('games/audit-smoke/font.faf1', new Uint8Array(baked.bytes));
+  const entry = createWxEntry({
+    wx: mock.wx,
+    subpackages: [{ name: 'audit-smoke', root: 'games/audit-smoke' }],
+    createAirBoot: createWxAirBoot,
+  });
+  await entry.loadSubpackage('audit-smoke');
+  const controller = await entry.bootGame('audit-smoke', {
+    screenCanvas: mock.state.screenCanvas,
+    allowCssTextCompile: true,
+    fontWasmPackagePath: WX_AIR_FONT_PACKAGE_PATH,
+    fontFamily: 'TestSans',
+  });
+  try {
+    assert.equal(controller.assembly.fontEngine.fontAssetBacked, true);
+    assert.equal(controller.assembly.fontEngine.metricsProvider.fontAssetBacked, true);
+    const fontStats = controller.assembly.getStats().font;
+    assert.equal(fontStats.metricsSource, 'font-asset');
+    assert.equal(fontStats.fontAssetCount, 1);
+    assert.deepEqual(fontStats.fontAssetFamilies, ['TestSans']);
+    const frame = controller.renderFrame(0);
+    assert.equal(frame.rendered, true, JSON.stringify(frame));
+    assert.ok(frame.drawCalls >= 1);
+  } finally {
+    controller.dispose();
+  }
 });
