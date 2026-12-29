@@ -7,15 +7,19 @@
  * combination, forced modes (global + per-namespace), table routing with
  * missing tables, and fail-closed construction errors.
  *
- * Pure Node: imports only the router under test (no wasm instantiation, no
- * filesystem). Dist export counts are asserted against the committed
- * artifacts' documented prefixes via a lightweight in-test fixture table
- * rather than by loading wasm: prefix correctness itself is pinned by
- * test/air-kernel-core/abi-matrix.test.mjs (M107).
+ * Pure Node: imports only the router under test (no wasm instantiation).
+ * The four namespace prefixes are pinned against the export sections of
+ * the committed dist artifacts (`crates/<crate>/dist/*.wasm`) in the
+ * "prefixes match committed dist exports" test below. The cross-kernel
+ * ABI matrix pin (test/air-kernel-core/abi-matrix.test.mjs) lands later
+ * with M107; until then the dist pin here is this diff's prefix evidence.
  */
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import { dirname, join } from 'node:path';
 
 import {
   CAPABILITY_ROUTER_ERROR,
@@ -69,6 +73,21 @@ function assertRouterError(fn, code) {
   });
 }
 
+function throwingGetterObject(entries) {
+  const obj = {};
+  for (const [key, value] of Object.entries(entries)) {
+    Object.defineProperty(obj, key, {
+      enumerable: true,
+      configurable: true,
+      get() {
+        throw new Error(`hostile getter ${key}`);
+      },
+    });
+    void value;
+  }
+  return obj;
+}
+
 // ---------------------------------------------------------------------------
 // Capability bits
 // ---------------------------------------------------------------------------
@@ -98,6 +117,41 @@ test('bits: namespace bits, prefix table and known mask are consistent', () => {
   assert.equal(new Set(bits).size, bits.length);
   assert.equal(CORE_KNOWN_MASK & CORE_CAP.RESERVED, 0);
   assert.equal(CORE_KNOWN_MASK, 0b1111110);
+});
+
+test('prefixes: CORE_NAMESPACE_PREFIX matches committed dist export names', () => {
+  const here = dirname(fileURLToPath(import.meta.url));
+  const distByNamespace = {
+    layout: 'crates/audit-layout-kernel/dist/audit_layout_kernel.wasm',
+    style: 'crates/audit-style-kernel/dist/audit_style_kernel.wasm',
+    render: 'crates/audit-render-plan-kernel/dist/audit_render_plan_kernel.wasm',
+    font: 'crates/audit-font-shaper/dist/audit_font_shaper.wasm',
+  };
+  // Export counts are the wave3 provenance counts for the committed
+  // artifacts (memory + __data_end/__heap_base included); the teeth are
+  // (a) every export name outside that shared footer carries the router's
+  // prefix for its namespace and (b) the per-namespace prefixed count
+  // never drops below the floor. A wrong prefix string in the router
+  // turns this test red even before M107's abi-matrix pin lands.
+  const expectedPrefixedFloor = { layout: 34, style: 15, render: 43, font: 15 };
+  for (const ns of CORE_NAMESPACES) {
+    const file = join(here, '..', '..', distByNamespace[ns]);
+    const module = new WebAssembly.Module(readFileSync(file));
+    const prefix = CORE_NAMESPACE_PREFIX[ns];
+    const names = WebAssembly.Module.exports(module).map((entry) => entry.name);
+    const prefixed = names.filter((name) => name.startsWith(prefix));
+    assert.ok(
+      prefixed.length >= expectedPrefixedFloor[ns],
+      `${ns}: expected at least ${expectedPrefixedFloor[ns]} ${prefix}* exports in ${distByNamespace[ns]}, got ${prefixed.length}`,
+    );
+    for (const name of names) {
+      assert.ok(
+        name === 'memory' || name === '__data_end' || name === '__heap_base' || name.startsWith(prefix),
+        `${ns}: export ${JSON.stringify(name)} does not carry the ${prefix} prefix`,
+      );
+    }
+    assert.equal(WebAssembly.Module.imports(module).length, 0, `${ns}: dist artifact must have 0 imports`);
+  }
 });
 
 test('bits: capabilityForNamespace throws on unknown namespaces', () => {
@@ -274,6 +328,96 @@ test('router: missing or invalid capabilities fail construction', () => {
   assertRouterError(() => createCapabilityRouter({ exports: {} }), CAPABILITY_ROUTER_ERROR.CAPABILITIES_UNAVAILABLE);
   assertRouterError(() => createCapabilityRouter(null), CAPABILITY_ROUTER_ERROR.INVALID_OPTIONS);
   assertRouterError(() => createCapabilityRouter('mask'), CAPABILITY_ROUTER_ERROR.INVALID_OPTIONS);
+});
+
+test('hostile getters: resolveCapabilities wraps throwing getters (o1)', () => {
+  // Throwing air_core_capabilities probe (mirrors readCapabilitiesFromExports).
+  assertRouterError(
+    () => resolveCapabilities(throwingGetterObject({ air_core_capabilities: true })),
+    CAPABILITY_ROUTER_ERROR.CAPABILITIES_UNAVAILABLE,
+  );
+  // Throwing capabilities wrapper getter.
+  assertRouterError(
+    () => resolveCapabilities(throwingGetterObject({ capabilities: true })),
+    CAPABILITY_ROUTER_ERROR.INVALID_CAPABILITIES,
+  );
+  // Throwing airCoreCapabilities wrapper getter.
+  assertRouterError(
+    () => resolveCapabilities(throwingGetterObject({ airCoreCapabilities: true })),
+    CAPABILITY_ROUTER_ERROR.INVALID_CAPABILITIES,
+  );
+  // canUseCore goes through resolveCapabilities, so it inherits the wrap.
+  assertRouterError(
+    () => canUseCore(throwingGetterObject({ capabilities: true }), 'layout'),
+    CAPABILITY_ROUTER_ERROR.INVALID_CAPABILITIES,
+  );
+});
+
+test('hostile getters: createCapabilityRouter wraps options-mode getter (o2)', () => {
+  const options = { capabilities: FULL_MASK };
+  Object.defineProperty(options, 'mode', {
+    enumerable: true,
+    get() { throw new Error('hostile mode'); },
+  });
+  assertRouterError(() => createCapabilityRouter(options), CAPABILITY_ROUTER_ERROR.INVALID_MODE);
+
+  // The constructor also wraps its capabilities / exports / mask getters.
+  assertRouterError(
+    () => createCapabilityRouter(throwingGetterObject({ capabilities: true })),
+    CAPABILITY_ROUTER_ERROR.INVALID_CAPABILITIES,
+  );
+  assertRouterError(
+    () => createCapabilityRouter(throwingGetterObject({ exports: true })),
+    CAPABILITY_ROUTER_ERROR.INVALID_CAPABILITIES,
+  );
+  assertRouterError(
+    () => createCapabilityRouter(throwingGetterObject({ mask: true })),
+    CAPABILITY_ROUTER_ERROR.INVALID_CAPABILITIES,
+  );
+});
+
+test('hostile getters: createCapabilityRouter wraps table-value getters (o3)', () => {
+  assertRouterError(
+    () => createCapabilityRouter({
+      capabilities: FULL_MASK,
+      coreTables: throwingGetterObject({ layout: true }),
+    }),
+    CAPABILITY_ROUTER_ERROR.INVALID_TABLES,
+  );
+  assertRouterError(
+    () => createCapabilityRouter({
+      capabilities: FULL_MASK,
+      legacyTables: throwingGetterObject({ style: true }),
+    }),
+    CAPABILITY_ROUTER_ERROR.INVALID_TABLES,
+  );
+});
+
+test('hostile getters: createCapabilityRouter wraps force-value getters (o4)', () => {
+  assertRouterError(
+    () => createCapabilityRouter({
+      capabilities: FULL_MASK,
+      force: throwingGetterObject({ layout: true }),
+    }),
+    CAPABILITY_ROUTER_ERROR.INVALID_MODE,
+  );
+});
+
+test('decideRoute: non-plain-object options reject INVALID_OPTIONS (o5)', () => {
+  for (const bad of ['x', 42, true, [], null, () => {}, new Date(0)]) {
+    assertRouterError(() => decideRoute(FULL_MASK, 'layout', bad), CAPABILITY_ROUTER_ERROR.INVALID_OPTIONS);
+  }
+  // Omitted / plain-object options still work.
+  assert.equal(decideRoute(FULL_MASK, 'layout').route, 'core');
+  assert.equal(decideRoute(FULL_MASK, 'layout', {}).route, 'core');
+  assert.equal(decideRoute(FULL_MASK, 'layout', Object.create(null)).route, 'core');
+  // A throwing mode getter inside a plain options object is wrapped too.
+  const hostile = {};
+  Object.defineProperty(hostile, 'mode', {
+    enumerable: true,
+    get() { throw new Error('hostile decideRoute mode'); },
+  });
+  assertRouterError(() => decideRoute(FULL_MASK, 'layout', hostile), CAPABILITY_ROUTER_ERROR.INVALID_MODE);
 });
 
 test('router: invalid mode and force options fail construction', () => {

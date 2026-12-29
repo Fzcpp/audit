@@ -27,6 +27,10 @@
  *     mask. Unknown bits are rejected rather than masked off, so a forged or
  *     future-version mask can never silently widen routing.
  *   - bit 0 is reserved and must be 0 in a valid mask (see `CORE_CAP`).
+ *   - Hostile property reads (throwing getters on caller-supplied
+ *     capabilities/exports/options/tables objects) are wrapped into
+ *     `CapabilityRouterError` with the original error preserved as `cause`;
+ *     no raw getter error escapes this module's entry points.
  *   - Forced modes are validated at construction; `forced: 'core'` still
  *     requires the namespace bit to be set ("force" means "trust the
  *     capability probe, never fall back to legacy probing heuristics" for
@@ -128,6 +132,48 @@ function describeValue(value) {
   return typeof value;
 }
 
+function errorMessage(err) {
+  return err && err.message ? err.message : String(err);
+}
+
+/**
+ * Read one property without letting a hostile getter's raw error escape:
+ * any throw becomes a `CapabilityRouterError` (original kept as `cause`).
+ */
+function readProperty(obj, key, label, code) {
+  try {
+    return obj[key];
+  } catch (err) {
+    throw new CapabilityRouterError(
+      `${label}: reading property ${JSON.stringify(key)} threw: ${errorMessage(err)}`,
+      code,
+      { cause: err },
+    );
+  }
+}
+
+function isPlainObject(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+function assertPlainOptions(value, label) {
+  if (value === undefined) return {};
+  if (!isPlainObject(value)) {
+    throw new CapabilityRouterError(
+      `${label} must be a plain options object, got ${describeValue(value)}`,
+      CAPABILITY_ROUTER_ERROR.INVALID_OPTIONS,
+      {},
+    );
+  }
+  return value;
+}
+
+function readOwnProperty(obj, key, label, code) {
+  return OWN.call(obj, key) ? readProperty(obj, key, label, code) : undefined;
+}
+
 /**
  * Validate a raw `air_core_capabilities` value.
  *
@@ -190,16 +236,12 @@ export function readCapabilitiesFromExports(exportsObj) {
       {},
     );
   }
-  let fn;
-  try {
-    fn = exportsObj.air_core_capabilities;
-  } catch (err) {
-    throw new CapabilityRouterError(
-      `cannot read air_core_capabilities export: ${err && err.message ? err.message : String(err)}`,
-      CAPABILITY_ROUTER_ERROR.CAPABILITIES_UNAVAILABLE,
-      { cause: err },
-    );
-  }
+  const fn = readProperty(
+    exportsObj,
+    'air_core_capabilities',
+    'cannot read air_core_capabilities export',
+    CAPABILITY_ROUTER_ERROR.CAPABILITIES_UNAVAILABLE,
+  );
   if (typeof fn !== 'function') {
     throw new CapabilityRouterError(
       'cannot read air_core_capabilities: export is missing (legacy artifact?)',
@@ -212,7 +254,7 @@ export function readCapabilitiesFromExports(exportsObj) {
     raw = fn.call(exportsObj);
   } catch (err) {
     throw new CapabilityRouterError(
-      `air_core_capabilities() threw: ${err && err.message ? err.message : String(err)}`,
+      `air_core_capabilities() threw: ${errorMessage(err)}`,
       CAPABILITY_ROUTER_ERROR.CAPABILITIES_UNAVAILABLE,
       { cause: err },
     );
@@ -228,11 +270,29 @@ export function readCapabilitiesFromExports(exportsObj) {
 export function resolveCapabilities(input) {
   if (typeof input === 'number') return validateCapabilities(input);
   if (input && typeof input === 'object') {
-    if (typeof input.air_core_capabilities === 'function') {
+    const probe = readProperty(
+      input,
+      'air_core_capabilities',
+      'cannot read air_core_capabilities export',
+      CAPABILITY_ROUTER_ERROR.CAPABILITIES_UNAVAILABLE,
+    );
+    if (typeof probe === 'function') {
       return readCapabilitiesFromExports(input);
     }
-    if (OWN.call(input, 'capabilities')) return resolveCapabilities(input.capabilities);
-    if (OWN.call(input, 'airCoreCapabilities')) return resolveCapabilities(input.airCoreCapabilities);
+    const capabilities = readOwnProperty(
+      input,
+      'capabilities',
+      'cannot read capabilities wrapper',
+      CAPABILITY_ROUTER_ERROR.INVALID_CAPABILITIES,
+    );
+    if (capabilities !== undefined) return resolveCapabilities(capabilities);
+    const airCoreCapabilities = readOwnProperty(
+      input,
+      'airCoreCapabilities',
+      'cannot read capabilities wrapper',
+      CAPABILITY_ROUTER_ERROR.INVALID_CAPABILITIES,
+    );
+    if (airCoreCapabilities !== undefined) return resolveCapabilities(airCoreCapabilities);
   }
   throw new CapabilityRouterError(
     `capabilities must be a uint32 mask or an exports object with air_core_capabilities(), got ${describeValue(input)}`,
@@ -324,8 +384,18 @@ function normalizeTables(value, label) {
       {},
     );
   }
+  let keys;
+  try {
+    keys = Object.keys(value);
+  } catch (err) {
+    throw new CapabilityRouterError(
+      `${label}: enumerating namespaces threw: ${errorMessage(err)}`,
+      CAPABILITY_ROUTER_ERROR.INVALID_TABLES,
+      { cause: err },
+    );
+  }
   const out = {};
-  for (const key of Object.keys(value)) {
+  for (const key of keys) {
     if (!isKnownNamespace(key)) {
       throw new CapabilityRouterError(
         `${label} contains unknown namespace ${JSON.stringify(key)} (expected one of: ${CORE_NAMESPACES.join(', ')})`,
@@ -333,7 +403,7 @@ function normalizeTables(value, label) {
         { namespace: key },
       );
     }
-    out[key] = value[key];
+    out[key] = readProperty(value, key, `${label} table`, CAPABILITY_ROUTER_ERROR.INVALID_TABLES);
   }
   return Object.freeze(out);
 }
@@ -359,21 +429,33 @@ function normalizeTables(value, label) {
  *   still requires the namespace bit (fail-closed); `false`/`'legacy'`
  *   always routes legacy. Unknown namespaces are rejected at construction.
  */
-export function createCapabilityRouter(options = {}) {
-  if (!options || typeof options !== 'object' || Array.isArray(options)) {
-    throw new CapabilityRouterError(
-      'createCapabilityRouter expects an options object',
-      CAPABILITY_ROUTER_ERROR.INVALID_OPTIONS,
-      {},
-    );
-  }
+export function createCapabilityRouter(optionsInput) {
+  const options = assertPlainOptions(optionsInput, 'createCapabilityRouter options');
+  const capabilitiesInput = readProperty(
+    options,
+    'capabilities',
+    'cannot read router capabilities',
+    CAPABILITY_ROUTER_ERROR.INVALID_CAPABILITIES,
+  );
+  const exportsInput = readProperty(
+    options,
+    'exports',
+    'cannot read router exports',
+    CAPABILITY_ROUTER_ERROR.INVALID_CAPABILITIES,
+  );
+  const maskAliasInput = readProperty(
+    options,
+    'mask',
+    'cannot read router capabilities',
+    CAPABILITY_ROUTER_ERROR.INVALID_CAPABILITIES,
+  );
   let mask;
-  if (options.capabilities !== undefined) {
-    mask = resolveCapabilities(options.capabilities);
-  } else if (options.exports !== undefined) {
-    mask = readCapabilitiesFromExports(options.exports);
-  } else if (options.mask !== undefined) {
-    mask = resolveCapabilities(options.mask);
+  if (capabilitiesInput !== undefined) {
+    mask = resolveCapabilities(capabilitiesInput);
+  } else if (exportsInput !== undefined) {
+    mask = readCapabilitiesFromExports(exportsInput);
+  } else if (maskAliasInput !== undefined) {
+    mask = resolveCapabilities(maskAliasInput);
   } else {
     throw new CapabilityRouterError(
       'createCapabilityRouter requires options.capabilities (uint32 mask or exports object) or options.exports',
@@ -382,20 +464,45 @@ export function createCapabilityRouter(options = {}) {
     );
   }
 
-  const mode = normalizeMode(options.mode, 'options.mode');
-  const coreTables = normalizeTables(options.coreTables, 'options.coreTables');
-  const legacyTables = normalizeTables(options.legacyTables, 'options.legacyTables');
+  const mode = normalizeMode(
+    readProperty(options, 'mode', 'cannot read router mode', CAPABILITY_ROUTER_ERROR.INVALID_MODE),
+    'options.mode',
+  );
+  const coreTables = normalizeTables(
+    readProperty(options, 'coreTables', 'cannot read core tables', CAPABILITY_ROUTER_ERROR.INVALID_TABLES),
+    'options.coreTables',
+  );
+  const legacyTables = normalizeTables(
+    readProperty(options, 'legacyTables', 'cannot read legacy tables', CAPABILITY_ROUTER_ERROR.INVALID_TABLES),
+    'options.legacyTables',
+  );
 
   const forced = new Map();
-  if (options.force !== undefined && options.force !== null) {
-    if (typeof options.force !== 'object' || Array.isArray(options.force)) {
+  const forceInput = readProperty(
+    options,
+    'force',
+    'cannot read forced modes',
+    CAPABILITY_ROUTER_ERROR.INVALID_OPTIONS,
+  );
+  if (forceInput !== undefined && forceInput !== null) {
+    if (typeof forceInput !== 'object' || Array.isArray(forceInput)) {
       throw new CapabilityRouterError(
         'options.force must be an object mapping namespace -> core|legacy|true|false',
         CAPABILITY_ROUTER_ERROR.INVALID_OPTIONS,
         {},
       );
     }
-    for (const key of Object.keys(options.force)) {
+    let forceKeys;
+    try {
+      forceKeys = Object.keys(forceInput);
+    } catch (err) {
+      throw new CapabilityRouterError(
+        `options.force: enumerating namespaces threw: ${errorMessage(err)}`,
+        CAPABILITY_ROUTER_ERROR.INVALID_OPTIONS,
+        { cause: err },
+      );
+    }
+    for (const key of forceKeys) {
       if (!isKnownNamespace(key)) {
         throw new CapabilityRouterError(
           `options.force contains unknown namespace ${JSON.stringify(key)} (expected one of: ${CORE_NAMESPACES.join(', ')})`,
@@ -403,7 +510,12 @@ export function createCapabilityRouter(options = {}) {
           { namespace: key },
         );
       }
-      const raw = options.force[key];
+      const raw = readProperty(
+        forceInput,
+        key,
+        `options.force.${key}`,
+        CAPABILITY_ROUTER_ERROR.INVALID_MODE,
+      );
       if (raw === true || raw === CORE_ROUTE.CORE) forced.set(key, CORE_ROUTE.CORE);
       else if (raw === false || raw === CORE_ROUTE.LEGACY) forced.set(key, CORE_ROUTE.LEGACY);
       else {
@@ -509,11 +621,12 @@ export function createCapabilityRouter(options = {}) {
  * One-shot routing helper: build a throwaway router from `capabilities`
  * (+ optional `mode`/`force`, no tables) and return its decision record.
  */
-export function decideRoute(capabilities, namespace, options = {}) {
+export function decideRoute(capabilities, namespace, optionsInput) {
+  const options = assertPlainOptions(optionsInput, 'decideRoute options');
   const router = createCapabilityRouter({
     capabilities,
-    mode: options && typeof options === 'object' ? options.mode : undefined,
-    force: options && typeof options === 'object' ? options.force : undefined,
+    mode: readProperty(options, 'mode', 'cannot read router mode', CAPABILITY_ROUTER_ERROR.INVALID_MODE),
+    force: readProperty(options, 'force', 'cannot read forced modes', CAPABILITY_ROUTER_ERROR.INVALID_OPTIONS),
   });
   return router.decide(namespace);
 }
