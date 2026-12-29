@@ -73,6 +73,22 @@ buffers are not moved by arena relocation.
   kind, expected_len, align)`, `ptr(id)`, `release(id)` (single-use),
   `invalidate_owner(slot, handle)`, `invalidate_all(slot)`, `count()`,
   `epoch()`, `reset_thread_for_test()`.
+- `publish_batch(&[SegmentSpec]) -> Result<Vec<u32>, SegmentError>` (M241)
+  publishes several segments atomically for multi-kind owner replace (style
+  two kinds, layout seven kinds). `SegmentSpec` carries the same fields as
+  `publish` (`slot, owner_ns, owner_handle, owner_generation, kind, ptr, len,
+  align`; `SegmentSpec::new(...)` mirrors the positional order). All specs are
+  validated statically first with `publish`'s rules and error order; specs of
+  one owner `(slot, owner_ns, owner_handle)` must share one generation (mixed
+  generations -> `STALE_GENERATION`) and may not repeat a kind
+  (`INVALID_ARGUMENT`); a batch generation older than a live segment of the
+  same owner fails with `STALE_GENERATION`. Capacity is checked with every
+  prior live segment of the batch's owners counted as reclaimed
+  (`TABLE_FULL_OR_OOM` when post-batch live count exceeds 64). On success all
+  prior live segments of those owners are retired (`STALE_GENERATION`, unless
+  their slot is recycled), new segments commit in spec order with consecutive
+  monotonic ids, and the epoch bumps once; any error leaves entries, ids and
+  epoch untouched. An empty batch is a no-op returning `Ok(vec![])`.
 - Ownership: owner identity is `(slot, owner_ns, owner_handle)`;
   `owner_handle == 0` is accepted only for the font global engine (`Font`
   slot + `OWNER_NS_FONT`). A newer `owner_generation` invalidates the owner's
