@@ -194,3 +194,114 @@ test('M90 r2: exact query decisions on the hot path match compile-then-evaluate'
   assert.equal(evaluateMediaQuery('(orientation: portrait)', env), true);
   assert.equal(evaluateMediaQuery('(prefers-color-scheme: dark)', env), true);
 });
+
+test('M90 r2: getTemplate stays exact after backing-field poke and direct EnvState mutation', () => {
+  const env = createEnvState({ width: 800, height: 600, colorScheme: 'light' });
+  const reg = new EnvDependencyRegistry(env);
+  const rec = reg.registerTemplate('t', {
+    mediaQueries: ['(min-width: 1000px)', '(prefers-color-scheme: dark)'],
+  });
+  assert.deepEqual(rec.mediaQueryMatches, [false, false]);
+  assert.deepEqual(reg.getTemplate('t').mediaQueryMatches, [false, false]);
+
+  // M46 contract: direct backing-field pokes stay visible to registry queries.
+  env._width = 1200;
+  assert.equal(env.snapshot().width, 1200);
+  const poked = reg.getTemplate('t');
+  assert.deepEqual(poked.mediaQueryMatches, [true, false]);
+  assert.equal(poked.matchMedia[0].matches, true);
+  assert.equal(poked.mediaQueryMatches[0], evaluateMediaQuery('(min-width: 1000px)', env));
+  // Fresh evaluation re-stamps the tracked state: later reads stay exact.
+  for (let i = 0; i < 5; i += 1) {
+    assert.deepEqual(reg.getTemplate('t').mediaQueryMatches, [true, false]);
+  }
+
+  // Legal public mutation on the shared EnvState, bypassing the registry.
+  env.setViewport({ width: 300 });
+  env.setFeature('prefers-color-scheme', 'dark');
+  const bypassed = reg.getTemplate('t');
+  assert.deepEqual(bypassed.mediaQueryMatches, [false, true]);
+  assert.equal(bypassed.mediaQueryMatches[0], evaluateMediaQuery('(min-width: 1000px)', env));
+  assert.equal(bypassed.mediaQueryMatches[1], evaluateMediaQuery('(prefers-color-scheme: dark)', env));
+  assert.deepEqual(bypassed.matchMedia.map((m) => m.matches), [false, true]);
+});
+
+test('M90 r2: poke between register and applyEnvChange produces no spurious flip', () => {
+  const env = createEnvState({ width: 800, height: 600 });
+  const reg = new EnvDependencyRegistry(env);
+  reg.registerTemplate('t', { mediaQueries: ['(min-width: 600px)'] });
+  assert.deepEqual(reg.getTemplate('t').mediaQueryMatches, [true]);
+
+  // Out-of-band poke flips the live prev match to false; the next state (400)
+  // is also false, so there is no flip to report.
+  env._width = 300;
+  assert.equal(env.snapshot().width, 300);
+  const res = reg.applyEnvChange({ width: 400 });
+  assert.deepEqual(res.mediaFlips, [], 'live prev false -> next false is not a flip');
+  assert.deepEqual(res.affectedTemplateIds, []);
+  assert.deepEqual(reg.getTemplate('t').mediaQueryMatches, [false]);
+  assert.equal(reg.getTemplate('t').mediaQueryMatches[0], evaluateMediaQuery('(min-width: 600px)', env));
+});
+
+test('M90 r2: poke between register and applyEnvChange does not swallow a true flip', () => {
+  const env = createEnvState({ width: 800, height: 600 });
+  const reg = new EnvDependencyRegistry(env);
+  reg.registerTemplate('t', { mediaQueries: ['(min-width: 600px)'] });
+  assert.deepEqual(reg.getTemplate('t').mediaQueryMatches, [true]);
+
+  // Out-of-band poke flips the live prev match to false; the next state (1000)
+  // is true, so prev must be evaluated against the poked snapshot.
+  env._width = 300;
+  const res = reg.applyEnvChange({ width: 1000 });
+  assert.deepEqual(res.mediaFlips, [
+    { templateId: 't', query: '(min-width: 600px)', from: false, to: true },
+  ]);
+  assert.deepEqual(res.affectedTemplateIds, ['t']);
+  assert.deepEqual(reg.getTemplate('t').mediaQueryMatches, [true]);
+});
+
+test('M90 r2: snapshot-identity freshness keeps getTemplate evaluate-free while env is unchanged', () => {
+  const env = createEnvState({ width: 390, height: 844 });
+  const reg = new EnvDependencyRegistry(env);
+  reg.registerTemplate('t', { mediaQueries: ['(min-width: 600px)', '(orientation: landscape)'] });
+  const before = env.snapshot();
+  reg.resetStats();
+  for (let i = 0; i < 50; i += 1) {
+    assert.deepEqual(reg.getTemplate('t').mediaQueryMatches, [false, false]);
+  }
+  assert.equal(env.snapshot(), before, 'getTemplate does not churn the env snapshot');
+  assert.equal(reg.getStats().evaluateCalls, 0, 'stamped matches are reused while snapshot identity is unchanged');
+});
+
+test('M90 r2: identical re-register refreshes the stored record only after out-of-band env mutation', () => {
+  const env = createEnvState({ width: 800, height: 600 });
+  const reg = new EnvDependencyRegistry(env);
+  const first = reg.registerTemplate('t', { mediaQueries: ['(min-width: 900px)'] });
+  assert.deepEqual(first.mediaQueryMatches, [false]);
+  assert.equal(
+    reg.registerTemplate('t', { mediaQueries: ['(min-width: 900px)'] }),
+    first,
+    'idempotent re-register keeps record identity while the snapshot is unchanged',
+  );
+
+  env._width = 1000;
+  const refreshed = reg.registerTemplate('t', { mediaQueries: ['(min-width: 900px)'] });
+  assert.deepEqual(refreshed.mediaQueryMatches, [true], 'stale tracked state is not returned by re-register');
+  assert.equal(refreshed.mediaQueryMatches[0], evaluateMediaQuery('(min-width: 900px)', env));
+  assert.equal(reg.getTemplate('t').mediaQueryMatches[0], true);
+
+  // Registry-owned flips keep in-place record updates and identity.
+  const kept = reg.registerTemplate('t', { mediaQueries: ['(min-width: 900px)'] });
+  assert.equal(kept, refreshed);
+  const res = reg.applyEnvChange({ width: 300 });
+  assert.deepEqual(res.mediaFlips, [
+    { templateId: 't', query: '(min-width: 900px)', from: true, to: false },
+  ]);
+  assert.equal(kept.mediaQueryMatches[0], false, 'stored record matches updated on registry flips');
+  assert.equal(kept.matchMedia[0].matches, false);
+  assert.equal(
+    reg.registerTemplate('t', { mediaQueries: ['(min-width: 900px)'] }),
+    kept,
+    'no out-of-band change: record identity kept',
+  );
+});
