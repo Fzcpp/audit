@@ -1405,3 +1405,151 @@ test('mock: public FontShaperAuthority constructor accepts a binding and rejects
   expectError(() => new FontShaperAuthority({}), FONT_AUTHORITY_ERROR.INVALID_SOURCE);
   expectError(() => new FontShaperAuthority(undefined), FONT_AUTHORITY_ERROR.INVALID_OPTIONS);
 });
+
+// ---------------------------------------------------------------------------
+// Shared engine coordination and memory-aliased caller buffers
+// ---------------------------------------------------------------------------
+
+test('shared engine: authorities on one injected memory fail closed instead of cross-reading', () => {
+  const real = freshExports();
+  const a = createFontShaperAuthority(real);
+  const b = createFontShaperAuthority(real);
+
+  const ma = a.parseFace(MINIMAL_TTF, { fontSizePx: 20 });
+  assert.equal(ma.ascenderPx, 16);
+  assert.equal(a.getMetrics().ascenderPx, 16);
+  const mb = b.parseFace(MINIMAL_TTF, { fontSizePx: 40 });
+  assert.equal(mb.ascenderPx, 32);
+
+  // A still believes it parsed 20px while the shared native engine holds B's 40px face.
+  expectError(() => a.getMetrics(), FONT_AUTHORITY_ERROR.ENGINE_STATE_CONFLICT, (error) => {
+    assert.equal(error.operation, 'getMetrics');
+    assert.equal(error.reason, 'shared-engine-owner-changed');
+    assert.equal(error.fontSizePx, 20);
+    assert.equal(error.faceIndex, 0);
+  });
+  assert.equal(a.hasFace, false);
+  expectError(() => a.getAdvance(65), FONT_AUTHORITY_ERROR.NO_FACE);
+
+  // The current owner still reads its own 40px metrics.
+  assert.equal(b.getMetrics().ascenderPx, 32);
+  assert.equal(b.getAdvance(65), 24);
+
+  // Re-parsing hands ownership back; the previous owner then fails closed.
+  const ma2 = a.parseFace(MINIMAL_TTF, { fontSizePx: 20 });
+  assert.equal(ma2.ascenderPx, 16);
+  assert.equal(a.getAdvance(65), 12);
+  expectError(() => b.ascenderPx(), FONT_AUTHORITY_ERROR.ENGINE_STATE_CONFLICT, (error) => {
+    assert.equal(error.operation, 'ascenderPx');
+    assert.equal(error.reason, 'shared-engine-owner-changed');
+    assert.equal(error.fontSizePx, 40);
+  });
+  assert.equal(b.hasFace, false);
+
+  // A failed parse by another authority also invalidates the prior owner.
+  const c = createFontShaperAuthority(real);
+  const d = createFontShaperAuthority(real);
+  c.parseFace(MINIMAL_TTF, { fontSizePx: 20 });
+  expectError(() => d.parseFace(new Uint8Array([1, 2, 3, 4]), { fontSizePx: 20 }), FONT_AUTHORITY_ERROR.FACE_PARSE_FAILED);
+  expectError(() => c.unitsPerEm(), FONT_AUTHORITY_ERROR.ENGINE_STATE_CONFLICT, (error) => {
+    assert.equal(error.operation, 'unitsPerEm');
+    assert.equal(error.reason, 'shared-engine-owner-changed');
+  });
+  assert.equal(c.hasFace, false);
+});
+
+test('shared engine: raw fs_parse_face and legacy AirFontShaper switches fail closed', () => {
+  const real = freshExports();
+  const authority = createFontShaperAuthority(real);
+  authority.parseFace(MINIMAL_TTF, { fontSizePx: 20 });
+
+  const legacy = createFontShaper({ exports: real });
+  legacy.openFace(MINIMAL_TTF, { fontSizePx: 40 });
+  expectError(() => authority.getMetrics(), FONT_AUTHORITY_ERROR.ENGINE_STATE_CONFLICT, (error) => {
+    assert.equal(error.operation, 'getMetrics');
+    assert.equal(error.reason, 'native-state-changed');
+    assert.equal(error.expected.fontHash, error.actual.fontHash);
+    assert.equal(error.expected.ascenderRaw, 16);
+    assert.equal(error.actual.ascenderRaw, 32);
+  });
+  assert.equal(authority.hasFace, false);
+  const recovered = authority.parseFace(MINIMAL_TTF, { fontSizePx: 20 });
+  assert.equal(recovered.ascenderPx, 16);
+
+  // Raw direct fs_parse_face of a different font changes the native hash.
+  const otherTtf = buildCustomTtf({ unitsPerEm: 2048, ascender: 1600, descender: -400, charAdvances: { A: 600 } });
+  const real2 = freshExports();
+  const a2 = createFontShaperAuthority(real2);
+  a2.parseFace(MINIMAL_TTF, { fontSizePx: 20 });
+  const ptr = real2.fs_input_ensure_capacity(otherTtf.byteLength);
+  new Uint8Array(real2.memory.buffer, ptr, otherTtf.byteLength).set(otherTtf);
+  assert.equal(real2.fs_parse_face(0, 20), 0);
+  expectError(() => a2.getAdvance(65), FONT_AUTHORITY_ERROR.ENGINE_STATE_CONFLICT, (error) => {
+    assert.equal(error.operation, 'getAdvance');
+    assert.equal(error.reason, 'native-state-changed');
+    assert.notEqual(error.expected.fontHash, error.actual.fontHash);
+  });
+  assert.equal(a2.hasFace, false);
+});
+
+test('memory aliasing: font bytes view into shared memory survives ensure_capacity growth', () => {
+  const mock = createMockCore({ growOnEnsure: true });
+  const authority = createFontShaperAuthority(mock.exports);
+  const initialBytes = mock.memory.buffer.byteLength;
+  const source = Uint8Array.from([1, 2, 3, 4, 5, 6, 7, 8]);
+  const aliased = new Uint8Array(mock.memory.buffer, 4096, source.length);
+  aliased.set(source);
+
+  const m = authority.parseFace(aliased, { fontSizePx: 20 });
+  assert.ok(mock.memory.buffer.byteLength > initialBytes);
+  assert.equal(aliased.length, 0, 'source view detached by memory.grow');
+  assert.deepEqual(Array.from(mock.state.parsed.bytes), Array.from(source));
+  assert.equal(m.unitsPerEm, 1000);
+  assert.equal(m.fontSizePx, 20);
+  assert.equal(authority.getAdvance(65), 9.5);
+
+  // Detached sources fail with a typed error instead of a raw TypeError.
+  const buffer = new ArrayBuffer(16);
+  const view = new Uint8Array(buffer);
+  view.set([1, 2, 3]);
+  buffer.transfer();
+  expectError(() => authority.parseFace(view, { fontSizePx: 20 }), FONT_AUTHORITY_ERROR.INVALID_FONT_BYTES, (error) => {
+    assert.equal(error.reason, 'unreadable-buffer');
+  });
+  expectError(() => authority.parseFace(buffer, { fontSizePx: 20 }), FONT_AUTHORITY_ERROR.INVALID_FONT_BYTES, (error) => {
+    assert.equal(error.reason, 'unreadable-buffer');
+  });
+});
+
+test('memory aliasing: getAdvances rejects memory-aliased output and wraps write failures', () => {
+  const mock = createMockCore({ growOnEnsure: true });
+  const authority = createFontShaperAuthority(mock.exports);
+  authority.parseFace(Uint8Array.from([1, 2, 3]), { fontSizePx: 20 });
+
+  const aliasedOut = new Float32Array(mock.memory.buffer, 4096, 2);
+  expectError(() => authority.getAdvances([65, 86], aliasedOut), FONT_AUTHORITY_ERROR.INVALID_OUTPUT, (error) => {
+    assert.equal(error.reason, 'memory-aliased-output');
+    assert.equal(error.length, 2);
+    assert.equal(error.byteOffset, 4096);
+  });
+
+  const out = new Float32Array(2);
+  assert.equal(authority.getAdvances([65, 86], out), out);
+  assert.deepEqual(Array.from(out), [9.5, 10.25]);
+
+  const target = new Float32Array(2);
+  const hostile = createMockCore({
+    overrides: {
+      fs_fill_advances: (count) => {
+        target.buffer.transfer();
+        return count;
+      },
+    },
+  });
+  const hostileAuthority = createFontShaperAuthority(hostile.exports);
+  hostileAuthority.parseFace(Uint8Array.from([1]), { fontSizePx: 20 });
+  expectError(() => hostileAuthority.getAdvances([65, 86], target), FONT_AUTHORITY_ERROR.INVALID_OUTPUT, (error) => {
+    assert.equal(error.reason, 'output-write-failed');
+    assert.ok(error.cause instanceof Error);
+  });
+});

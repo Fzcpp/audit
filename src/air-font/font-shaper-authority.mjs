@@ -47,7 +47,29 @@
  *     memory buffer and validated finite; non-integer/non-number native
  *     returns and unexpected glyph status codes fail closed,
  *   - queries require a successfully parsed face (`NO_FACE`); a failed
- *     `parseFace` clears the face state.
+ *     `parseFace` clears the face state,
+ *   - the font namespace is one process-global engine with no session handle:
+ *     `fs_parse_face` replaces the active face and size for every wrapper
+ *     sharing the injected memory. Authorities on one memory are coordinated
+ *     through a module-level ledger keyed by that memory: each `parseFace`
+ *     advances the engine epoch, and another authority's later parse
+ *     invalidates prior owners, whose next query fails closed with
+ *     `ENGINE_STATE_CONFLICT` (local face invalidated; re-run `parseFace` to
+ *     take ownership) instead of mixing one authority's `fontSizePx` with
+ *     another face's native px metrics. Every query also probes the native
+ *     engine fingerprint (`fs_font_hash()`, `fs_units_per_em()`,
+ *     `fs_ascender_px()`, `fs_descender_px()`, `fs_line_height_px()`) against
+ *     the parsed snapshot, so a raw `fs_parse_face` caller or legacy
+ *     `AirFontShaper` replacing the shared face/size is detected and fails
+ *     closed the same way. One injected engine has one active authority owner
+ *     at a time; re-parse after any handoff,
+ *   - caller font bytes are copied before any native call, so a source view
+ *     aliasing the injected memory buffer cannot detach during
+ *     `fs_input_ensure_capacity` growth; detached/unreadable byte sources fail
+ *     with `INVALID_FONT_BYTES`. `getAdvances` rejects an output `Float32Array`
+ *     backed by the injected memory buffer (`INVALID_OUTPUT`,
+ *     `reason: 'memory-aliased-output'`) and wraps write failures as typed
+ *     `INVALID_OUTPUT` errors.
  *
  * Query surface (ABI -> authority): `fs_parse_face` -> `parseFace`,
  * `fs_units_per_em` -> `unitsPerEm`, `fs_ascender_px` -> `ascenderPx` /
@@ -163,6 +185,7 @@ export const FONT_AUTHORITY_ERROR = Object.freeze({
   INVALID_FONT_SIZE: 'INVALID_FONT_SIZE',
   FACE_PARSE_FAILED: 'FACE_PARSE_FAILED',
   NO_FACE: 'NO_FACE',
+  ENGINE_STATE_CONFLICT: 'ENGINE_STATE_CONFLICT',
   INVALID_CODE_POINT: 'INVALID_CODE_POINT',
   INPUT_CAPACITY: 'INPUT_CAPACITY',
   INPUT_OUT_OF_RANGE: 'INPUT_OUT_OF_RANGE',
@@ -894,18 +917,36 @@ function collectCodePoints(input, label) {
 }
 
 function toByteView(value, label) {
-  if (value instanceof Uint8Array) return new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
-  if (value instanceof ArrayBuffer || (typeof SharedArrayBuffer !== 'undefined' && value instanceof SharedArrayBuffer)) {
-    return new Uint8Array(value);
+  const isBytes = value instanceof Uint8Array
+    || value instanceof ArrayBuffer
+    || (typeof SharedArrayBuffer !== 'undefined' && value instanceof SharedArrayBuffer)
+    || (ArrayBuffer.isView(value) && !(value instanceof DataView));
+  if (!isBytes) {
+    throw authorityError(
+      `font-shaper authority ${label} must be a Uint8Array, ArrayBuffer, or ArrayBufferView`,
+      FONT_AUTHORITY_ERROR.INVALID_FONT_BYTES,
+      { label, type: typeof value },
+    );
   }
-  if (ArrayBuffer.isView(value) && !(value instanceof DataView)) {
-    return new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+  // Snapshot before any native call: the source may alias the injected shared
+  // memory buffer, which fs_input_ensure_capacity may grow (detaching views).
+  try {
+    let view;
+    if (value instanceof ArrayBuffer || (typeof SharedArrayBuffer !== 'undefined' && value instanceof SharedArrayBuffer)) {
+      view = new Uint8Array(value);
+    } else {
+      view = new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+    }
+    const copy = new Uint8Array(view.byteLength);
+    copy.set(view);
+    return copy;
+  } catch (error) {
+    throw authorityError(
+      `font-shaper authority ${label} could not be copied (detached or unreadable buffer): ${errorText(error)}`,
+      FONT_AUTHORITY_ERROR.INVALID_FONT_BYTES,
+      { label, reason: 'unreadable-buffer', cause: error },
+    );
   }
-  throw authorityError(
-    `font-shaper authority ${label} must be a Uint8Array, ArrayBuffer, or ArrayBufferView`,
-    FONT_AUTHORITY_ERROR.INVALID_FONT_BYTES,
-    { label, type: typeof value },
-  );
 }
 
 function shapingReasonForCode(code) {
@@ -921,6 +962,37 @@ function parseReasonForCode(code) {
 
 const AUTHORITIES = new WeakSet();
 
+// The font namespace has no session handle: fs_parse_face replaces the single
+// process-global engine state for every wrapper around one memory. Coordinate
+// authority instances through a ledger keyed by the injected memory so another
+// authority's parse invalidates prior owners instead of silently mixing one
+// authority's fontSizePx with another face's native px metrics.
+const ENGINE_LEDGERS = new WeakMap();
+
+function engineLedgerFor(memory) {
+  let ledger = ENGINE_LEDGERS.get(memory);
+  if (!ledger) {
+    ledger = {
+      epoch: 0,
+      owner: null,
+      faceReady: false,
+      faceIndex: null,
+      fontSizePx: null,
+      fontHash: null,
+    };
+    ENGINE_LEDGERS.set(memory, ledger);
+  }
+  return ledger;
+}
+
+function nativeMetricsMatch(expected, actual) {
+  return expected.fontHash === actual.fontHash
+    && expected.unitsPerEm === actual.unitsPerEm
+    && expected.ascenderRaw === actual.ascenderRaw
+    && expected.descenderRaw === actual.descenderRaw
+    && expected.lineHeightPx === actual.lineHeightPx;
+}
+
 export class FontShaperAuthority {
   constructor(optionsOrSpec) {
     let spec;
@@ -932,12 +1004,15 @@ export class FontShaperAuthority {
     this._fns = spec.fns;
     this._exports = spec.exportsObj;
     this._memory = spec.memory;
+    this._ledger = engineLedgerFor(spec.memory);
     this._mode = spec.mode;
     this._coreAbiVersion = spec.coreAbiVersion;
     this._capabilities = spec.capabilities;
     this._hasFace = false;
     this._faceIndex = null;
     this._fontSizePx = null;
+    this._engineEpoch = null;
+    this._nativeSnapshot = null;
     this._disposed = false;
     AUTHORITIES.add(this);
   }
@@ -975,12 +1050,91 @@ export class FontShaperAuthority {
         { operation },
       );
     }
+    const ledger = this._ledger;
+    if (ledger.owner !== this || ledger.epoch !== this._engineEpoch || ledger.faceReady !== true) {
+      const ownFaceIndex = this._faceIndex;
+      const ownFontSizePx = this._fontSizePx;
+      const expectedEpoch = this._engineEpoch;
+      const actualEpoch = ledger.epoch;
+      const ownerChanged = ledger.owner !== this;
+      this._invalidateFace();
+      throw authorityError(
+        `font-shaper authority shared font engine state was replaced before ${operation}; call parseFace(fontBytes, options) to take ownership again`,
+        FONT_AUTHORITY_ERROR.ENGINE_STATE_CONFLICT,
+        {
+          operation,
+          reason: ownerChanged ? 'shared-engine-owner-changed' : 'shared-engine-claim-lost',
+          expectedEpoch,
+          actualEpoch,
+          faceIndex: ownFaceIndex,
+          fontSizePx: ownFontSizePx,
+        },
+      );
+    }
+    let actual;
+    try {
+      actual = this._readNativeMetrics(false);
+    } catch (error) {
+      this._invalidateFace();
+      throw error;
+    }
+    const snapshot = this._nativeSnapshot;
+    if (!snapshot || !nativeMetricsMatch(snapshot, actual)) {
+      const ownFaceIndex = this._faceIndex;
+      const ownFontSizePx = this._fontSizePx;
+      this._invalidateFace();
+      throw authorityError(
+        `font-shaper authority native font engine state no longer matches the parsed face before ${operation}; call parseFace(fontBytes, options) again`,
+        FONT_AUTHORITY_ERROR.ENGINE_STATE_CONFLICT,
+        {
+          operation,
+          reason: 'native-state-changed',
+          faceIndex: ownFaceIndex,
+          fontSizePx: ownFontSizePx,
+          expected: snapshot ? { ...snapshot } : null,
+          actual: { ...actual },
+        },
+      );
+    }
+    return actual;
   }
 
   _clearFace() {
     this._hasFace = false;
     this._faceIndex = null;
     this._fontSizePx = null;
+    this._engineEpoch = null;
+    this._nativeSnapshot = null;
+  }
+
+  _claimEngine(faceIndex, fontSizePx) {
+    const ledger = this._ledger;
+    ledger.epoch += 1;
+    ledger.owner = this;
+    ledger.faceReady = false;
+    ledger.faceIndex = faceIndex;
+    ledger.fontSizePx = fontSizePx;
+    ledger.fontHash = null;
+    this._engineEpoch = ledger.epoch;
+    return ledger;
+  }
+
+  _releaseEngineClaim() {
+    const ledger = this._ledger;
+    if (!ledger) return;
+    if (ledger.owner === this && ledger.epoch === this._engineEpoch) {
+      ledger.epoch += 1;
+      ledger.owner = null;
+      ledger.faceReady = false;
+      ledger.faceIndex = null;
+      ledger.fontSizePx = null;
+      ledger.fontHash = null;
+    }
+  }
+
+  _invalidateFace() {
+    this._releaseEngineClaim();
+    this._clearFace();
   }
 
   _call(exportName, ...args) {
@@ -1034,6 +1188,22 @@ export class FontShaperAuthority {
       );
     }
     return value;
+  }
+
+  _readNativeMetrics(requireFace = true) {
+    const unitsPerEm = this._u32Result(this._call('fs_units_per_em'), 'fs_units_per_em');
+    if (requireFace && unitsPerEm === 0) {
+      throw authorityError(
+        'font-shaper authority fs_units_per_em() returned 0 for a parsed face',
+        FONT_AUTHORITY_ERROR.INVALID_NATIVE_RETURN,
+        { exportName: 'fs_units_per_em', actual: 0, reason: 'zero-units-per-em' },
+      );
+    }
+    const fontHash = this._u32Result(this._call('fs_font_hash'), 'fs_font_hash', { signed: true });
+    const ascenderRaw = this._f32Result(this._call('fs_ascender_px'), 'fs_ascender_px');
+    const descenderRaw = this._f32Result(this._call('fs_descender_px'), 'fs_descender_px');
+    const lineHeightPx = this._f32Result(this._call('fs_line_height_px'), 'fs_line_height_px');
+    return { unitsPerEm, fontHash, ascenderRaw, descenderRaw, lineHeightPx };
   }
 
   _readMemoryBuffer() {
@@ -1231,68 +1401,61 @@ export class FontShaperAuthority {
       );
     }
     this._clearFace();
-    this._stageBytes(bytes);
-    const rc = this._i32Result(this._call('fs_parse_face', faceIndex >>> 0, fontSizePx), 'fs_parse_face');
-    if (rc !== 0) {
-      throw authorityError(
-        `font-shaper authority fs_parse_face failed with native error code ${rc} (${parseReasonForCode(rc)})`,
-        FONT_AUTHORITY_ERROR.FACE_PARSE_FAILED,
-        {
-          nativeCode: rc,
-          parseErrorCode: rc,
-          reason: parseReasonForCode(rc),
-          faceIndex: faceIndex >>> 0,
-          fontSizePx,
-        },
-      );
-    }
-    this._hasFace = true;
-    this._faceIndex = faceIndex >>> 0;
-    this._fontSizePx = fontSizePx;
+    const ledger = this._claimEngine(faceIndex >>> 0, fontSizePx);
     try {
-      return this.getMetrics();
+      this._stageBytes(bytes);
+      const rc = this._i32Result(this._call('fs_parse_face', faceIndex >>> 0, fontSizePx), 'fs_parse_face');
+      if (rc !== 0) {
+        throw authorityError(
+          `font-shaper authority fs_parse_face failed with native error code ${rc} (${parseReasonForCode(rc)})`,
+          FONT_AUTHORITY_ERROR.FACE_PARSE_FAILED,
+          {
+            nativeCode: rc,
+            parseErrorCode: rc,
+            reason: parseReasonForCode(rc),
+            faceIndex: faceIndex >>> 0,
+            fontSizePx,
+          },
+        );
+      }
+      const native = this._readNativeMetrics();
+      this._nativeSnapshot = Object.freeze({ ...native });
+      this._hasFace = true;
+      this._faceIndex = faceIndex >>> 0;
+      this._fontSizePx = fontSizePx;
+      ledger.faceReady = true;
+      ledger.faceIndex = faceIndex >>> 0;
+      ledger.fontSizePx = fontSizePx;
+      ledger.fontHash = native.fontHash;
+      return this._metricsFromNative(native);
     } catch (error) {
-      this._clearFace();
+      this._invalidateFace();
       throw error;
     }
   }
 
   unitsPerEm() {
-    this._assertFace('unitsPerEm');
-    const units = this._u32Result(this._call('fs_units_per_em'), 'fs_units_per_em');
-    if (units === 0) {
-      throw authorityError(
-        'font-shaper authority fs_units_per_em() returned 0 for a parsed face',
-        FONT_AUTHORITY_ERROR.INVALID_NATIVE_RETURN,
-        { exportName: 'fs_units_per_em', actual: 0, reason: 'zero-units-per-em' },
-      );
-    }
-    return units;
+    return this._assertFace('unitsPerEm').unitsPerEm;
   }
 
   fontHash() {
-    this._assertFace('fontHash');
-    return this._u32Result(this._call('fs_font_hash'), 'fs_font_hash', { signed: true });
+    return this._assertFace('fontHash').fontHash;
   }
 
   ascenderPx() {
-    this._assertFace('ascenderPx');
-    return Math.abs(this._f32Result(this._call('fs_ascender_px'), 'fs_ascender_px'));
+    return Math.abs(this._assertFace('ascenderPx').ascenderRaw);
   }
 
   descenderPx() {
-    this._assertFace('descenderPx');
-    return Math.abs(this._f32Result(this._call('fs_descender_px'), 'fs_descender_px'));
+    return Math.abs(this._assertFace('descenderPx').descenderRaw);
   }
 
   descenderPxSigned() {
-    this._assertFace('descenderPxSigned');
-    return this._f32Result(this._call('fs_descender_px'), 'fs_descender_px');
+    return this._assertFace('descenderPxSigned').descenderRaw;
   }
 
   lineHeightPx() {
-    this._assertFace('lineHeightPx');
-    return this._f32Result(this._call('fs_line_height_px'), 'fs_line_height_px');
+    return this._assertFace('lineHeightPx').lineHeightPx;
   }
 
   ascender() {
@@ -1354,6 +1517,16 @@ export class FontShaperAuthority {
         { expected: count, actual: maybeOut.length },
       );
     }
+    if (maybeOut instanceof Float32Array) {
+      const memoryBuffer = this._readMemoryBuffer();
+      if (maybeOut.buffer === memoryBuffer) {
+        throw authorityError(
+          'font-shaper authority getAdvances output buffer must not alias the injected shared memory buffer; copy advances after the call instead',
+          FONT_AUTHORITY_ERROR.INVALID_OUTPUT,
+          { reason: 'memory-aliased-output', byteOffset: maybeOut.byteOffset, length: maybeOut.length },
+        );
+      }
+    }
     if (count > 0) this._stageCodePoints(cps);
     const written = this._u32Result(this._call('fs_fill_advances', count >>> 0), 'fs_fill_advances');
     if (written !== count) {
@@ -1365,7 +1538,17 @@ export class FontShaperAuthority {
     }
     const values = this._readOutputFloats(count, 'fs_fill_advances');
     if (maybeOut instanceof Float32Array) {
-      if (count > 0) maybeOut.set(values, 0);
+      if (count > 0) {
+        try {
+          maybeOut.set(values, 0);
+        } catch (error) {
+          throw authorityError(
+            `font-shaper authority getAdvances could not write into the supplied output buffer: ${errorText(error)}`,
+            FONT_AUTHORITY_ERROR.INVALID_OUTPUT,
+            { reason: 'output-write-failed', expected: count, cause: error },
+          );
+        }
+      }
       return maybeOut;
     }
     return values;
@@ -1380,7 +1563,7 @@ export class FontShaperAuthority {
     const cp = requireCodePoint(codePoint, 'glyphBBox');
     const status = this._i32Result(this._call('fs_glyph_bbox', cp >>> 0), 'fs_glyph_bbox');
     if (status !== FONT_AUTHORITY_GLYPH_BBOX_STATUS.OK) {
-      if (status === FONT_AUTHORITY_GLYPH_BBOX_STATUS.NO_FACE) this._clearFace();
+      if (status === FONT_AUTHORITY_GLYPH_BBOX_STATUS.NO_FACE) this._invalidateFace();
       if (status === FONT_AUTHORITY_GLYPH_BBOX_STATUS.NO_FACE
         || status === FONT_AUTHORITY_GLYPH_BBOX_STATUS.NO_GLYPH
         || status === FONT_AUTHORITY_GLYPH_BBOX_STATUS.NO_OUTLINE) {
@@ -1434,24 +1617,18 @@ export class FontShaperAuthority {
   }
 
   getMetrics() {
-    this._assertFace('getMetrics');
-    const metrics = this._collectMetrics();
-    return metrics;
+    const native = this._assertFace('getMetrics');
+    return this._metricsFromNative(native);
   }
 
-  _collectMetrics() {
-    const unitsPerEm = this._u32Result(this._call('fs_units_per_em'), 'fs_units_per_em');
-    if (unitsPerEm === 0) {
-      throw authorityError(
-        'font-shaper authority fs_units_per_em() returned 0 for a parsed face',
-        FONT_AUTHORITY_ERROR.INVALID_NATIVE_RETURN,
-        { exportName: 'fs_units_per_em', actual: 0, reason: 'zero-units-per-em' },
-      );
-    }
-    const fontHash = this._u32Result(this._call('fs_font_hash'), 'fs_font_hash', { signed: true });
-    const ascenderRaw = this._f32Result(this._call('fs_ascender_px'), 'fs_ascender_px');
-    const descenderSigned = this._f32Result(this._call('fs_descender_px'), 'fs_descender_px');
-    const lineHeightPxValue = this._f32Result(this._call('fs_line_height_px'), 'fs_line_height_px');
+  _metricsFromNative(native) {
+    const {
+      unitsPerEm,
+      fontHash,
+      ascenderRaw,
+      descenderRaw: descenderSigned,
+      lineHeightPx: lineHeightPxValue,
+    } = native;
     const ascent = Math.abs(ascenderRaw);
     const descent = Math.abs(descenderSigned);
     const lineGap = lineHeightPxValue - (ascent + descent);
@@ -1488,8 +1665,8 @@ export class FontShaperAuthority {
   }
 
   toFontAssetMetrics() {
-    this._assertFace('toFontAssetMetrics');
-    const m = this._collectMetrics();
+    const native = this._assertFace('toFontAssetMetrics');
+    const m = this._metricsFromNative(native);
     return {
       // FAF1 FontAsset header semantics (src/air-font/font-asset.mjs)
       unitsPerEm: m.unitsPerEm,
@@ -1600,7 +1777,7 @@ export class FontShaperAuthority {
   dispose() {
     if (this._disposed) return false;
     this._disposed = true;
-    this._clearFace();
+    this._invalidateFace();
     return true;
   }
 }
