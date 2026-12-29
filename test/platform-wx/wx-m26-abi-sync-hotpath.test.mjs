@@ -42,11 +42,30 @@ function fakeExports(names) {
 }
 
 test('M26: wx export profiles exactly match current committed dist after M2 (37 layout / 18 font)', () => {
-  // Re-pinned during M122: the M69/M95 rebuilds moved the committed layout
-  // dist to 882768 B (37 exports / 0 imports unchanged — the export-profile
-  // assertions below are the real gate; the size is provenance only and
-  // follows M429 budget-only policy).
-  assert.equal(fs.statSync(LAYOUT_DIST).size, 882768, 'layout dist size provenance (M95 rebuild; export profiles below are the gate)');
+  // M429 budget-only policy: no exact-byte pin — dist size is provenance only
+  // (current committed layout dist is 888573 B; it legitimately drifts on
+  // every Rust rebuild). The real gate is the export-profile + 0-import
+  // structural assertions below; size only has to stay a valid wasm module
+  // comfortably inside the official 4 MiB independent-subpackage limit
+  // (src/perf-gate/core-artifact-report-validator.mjs
+  // CORE_ARTIFACT_PACKAGE_LIMIT_BYTES), the same budget-only shape as
+  // test/air-style-kernel/hygiene.test.mjs (< 2 MiB PoC budget there).
+  const layoutBytes = fs.readFileSync(LAYOUT_DIST);
+  assert.ok(layoutBytes.length > 0, 'layout dist must exist and be non-empty');
+  assert.deepEqual(
+    Array.from(layoutBytes.slice(0, 8)),
+    [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00],
+    'layout dist must be a valid wasm module (magic + version 1)',
+  );
+  assert.ok(
+    layoutBytes.length < 4 * 1024 * 1024,
+    `layout dist size budget (actual ${layoutBytes.length} B; official independent-subpackage limit 4 MiB)`,
+  );
+  assert.deepEqual(
+    WebAssembly.Module.imports(new WebAssembly.Module(layoutBytes)),
+    [],
+    'layout dist must stay import-free (0 imports)',
+  );
   assert.deepEqual(distExports(LAYOUT_DIST).sort(), [...AUDIT_LAYOUT_KERNEL_EXPORTS].sort());
   assert.deepEqual(distExports(FONT_DIST).sort(), [...AUDIT_FONT_SHAPER_EXPORTS].sort());
   assert.equal(WASM_EXPORT_PROFILES['audit-layout-kernel'].expectedExportCount, 37);
