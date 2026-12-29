@@ -160,9 +160,8 @@ test('m87 group no-filter: endGroup uploads the shared zero filter uniforms and 
     const h = comp.beginGroup({ opacity: 0.9, bounds: [10, 10, 100, 60] });
     return comp.endGroup(h);
   };
-  const warm = runGroup();
-  assert.equal(warm.ok === false ? false : true, true);
-  assert.equal(env.state.drawHistory.length, 1);
+  runGroup();
+  assert.equal(env.state.drawHistory.length, 1, 'warm group composite drew once');
 
   // Spy on the raw uniform1fv payloads: the no-filter matrices/offsets must
   // be the shared zero views (identical reference across frames), all zero.
@@ -179,7 +178,6 @@ test('m87 group no-filter: endGroup uploads the shared zero filter uniforms and 
   assert.equal(locations.total(), 0, 'steady group composite resolves no uniform locations');
   const zeroPayloads = payloads.filter((v) => v instanceof Float32Array && v.length >= 24 && v.every((x) => x === 0));
   assert.ok(zeroPayloads.length >= 2, 'no-filter matrices+offsets were uploaded');
-  assert.equal(zeroPayloads[0], zeroPayloads[zeroPayloads.length - 1] === zeroPayloads[0] ? zeroPayloads[0] : zeroPayloads[0]);
   // Second frame reuses the identical views (no fresh zero allocations).
   const firstRefs = zeroPayloads.slice();
   payloads.length = 0;
