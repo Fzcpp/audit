@@ -13,6 +13,12 @@ default = []
 # LayoutGlyphRow, FCH1 font chain container). Off by default so the v1
 # artifact and its 34 `air_layout_*` exports stay unchanged.
 abi-v2 = []
+# M242: core ABI v3 handoff consumer slice S5-2a (STYLE_ROWS / STYLE_UST1
+# segment consumers, +2 exports, error base 44). Implies abi-v2. Default off;
+# the v1/v2 standalone artifacts stay unchanged. S5-2b (producer) later adds
+# `air_layout_publish_segments` + `air_layout_segment_id` to reach the full
+# v3 layout surface of 44 exports.
+abi-v3 = ["abi-v2"]
 
 [lib]
 name = "audit_layout_kernel"

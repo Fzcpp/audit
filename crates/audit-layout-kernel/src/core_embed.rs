@@ -6,7 +6,12 @@
 //! `__data_end` and `__heap_base` exports (37 total, 0 imports). With
 //! `--features abi-v2` six additive CAP_TEXT exports are enabled (40 functions,
 //! 43 exports total): `air_layout_set_text_options`, `air_layout_glyphs_*` and
-//! `air_layout_text_out_*`.
+//! `air_layout_text_out_*`. With `--features abi-v3` (implies `abi-v2`) two
+//! Stage 5 handoff consumer exports are added (M242 S5-2a: 42 functions, 45
+//! exports total): `air_layout_set_tree_from_segments` and
+//! `air_layout_set_side_tables_ust1_from_segment`. The full core ABI v3 layout
+//! surface reaches 44 functions after S5-2b adds `air_layout_publish_segments`
+//! and `air_layout_segment_id`.
 //!
 //! When linked into a host `cdylib`:
 //!
@@ -35,12 +40,18 @@ pub const EXPORT_PREFIX: &str = "air_layout_";
 /// Number of `air_layout_*` C ABI functions exported by the standalone `cdylib`.
 ///
 /// 34 with the default feature set; 40 when the additive `abi-v2` text-output
-/// feature is enabled (CAP_TEXT: `set_text_options`, glyph rows, text_out).
+/// feature is enabled (CAP_TEXT: `set_text_options`, glyph rows, text_out);
+/// 42 under `abi-v3` (M242 S5-2a handoff consumers; S5-2b extends to 44).
 #[cfg(not(feature = "abi-v2"))]
 pub const EXPORT_COUNT: usize = 34;
-/// Number of `air_layout_*` C ABI functions exported with `--features abi-v2`.
-#[cfg(feature = "abi-v2")]
+/// Number of `air_layout_*` C ABI functions exported with `--features abi-v2`
+/// (and not `abi-v3`).
+#[cfg(all(feature = "abi-v2", not(feature = "abi-v3")))]
 pub const EXPORT_COUNT: usize = 40;
+/// Number of `air_layout_*` C ABI functions exported with `--features abi-v3`
+/// (implies `abi-v2`): the 40 v2 functions + 2 handoff consumer exports.
+#[cfg(feature = "abi-v3")]
+pub const EXPORT_COUNT: usize = 42;
 
 /// Total exports of the standalone `cdylib`: [`EXPORT_COUNT`] functions +
 /// `memory`, `__data_end` and `__heap_base` (linker-synthesized, not owned by
@@ -89,7 +100,7 @@ pub const EXPORTS: [&str; EXPORT_COUNT] = [
 
 /// Sorted names of the 40 `air_layout_*` C ABI exports (v1 34 + 6 additive
 /// CAP_TEXT text-output exports) enabled by `--features abi-v2`.
-#[cfg(feature = "abi-v2")]
+#[cfg(all(feature = "abi-v2", not(feature = "abi-v3")))]
 pub const EXPORTS: [&str; EXPORT_COUNT] = [
     "air_layout_abi_version",
     "air_layout_apply_delta",
@@ -120,6 +131,56 @@ pub const EXPORTS: [&str; EXPORT_COUNT] = [
     "air_layout_set_text_options",
     "air_layout_set_tree",
     "air_layout_set_tree_flat_styles",
+    "air_layout_stage_text_run",
+    "air_layout_sticky_count",
+    "air_layout_sticky_ptr",
+    "air_layout_text_out_len",
+    "air_layout_text_out_ptr",
+    "air_layout_touched_count",
+    "air_layout_touched_ptr",
+    "air_layout_touched_range_count",
+    "air_layout_touched_range_stride",
+    "air_layout_touched_ranges_ptr",
+    "air_layout_touched_stride",
+];
+
+/// Sorted names of the 42 `air_layout_*` C ABI exports under `--features
+/// abi-v3` (implies `abi-v2`): the 40 v2 exports plus the 2 M242 S5-2a
+/// handoff consumer exports. S5-2b adds `air_layout_publish_segments` and
+/// `air_layout_segment_id` to reach 44.
+#[cfg(feature = "abi-v3")]
+pub const EXPORTS: [&str; EXPORT_COUNT] = [
+    "air_layout_abi_version",
+    "air_layout_apply_delta",
+    "air_layout_clip_count",
+    "air_layout_clip_ptr",
+    "air_layout_glyphs_count",
+    "air_layout_glyphs_ptr",
+    "air_layout_glyphs_stride",
+    "air_layout_input_capacity",
+    "air_layout_input_ensure_capacity",
+    "air_layout_input_ptr",
+    "air_layout_lines_count",
+    "air_layout_lines_ptr",
+    "air_layout_lines_stride",
+    "air_layout_output_count",
+    "air_layout_output_ptr",
+    "air_layout_output_stride",
+    "air_layout_pseudo_count",
+    "air_layout_pseudo_ptr",
+    "air_layout_register_font_asset",
+    "air_layout_relayout",
+    "air_layout_relayout_viewport",
+    "air_layout_session_free",
+    "air_layout_session_new",
+    "air_layout_set_clip_shapes",
+    "air_layout_set_pseudo_specs",
+    "air_layout_set_side_tables",
+    "air_layout_set_side_tables_ust1_from_segment",
+    "air_layout_set_text_options",
+    "air_layout_set_tree",
+    "air_layout_set_tree_flat_styles",
+    "air_layout_set_tree_from_segments",
     "air_layout_stage_text_run",
     "air_layout_sticky_count",
     "air_layout_sticky_ptr",
@@ -173,7 +234,7 @@ fn export_symbol_table() -> [*const (); EXPORT_COUNT] {
     ]
 }
 
-#[cfg(feature = "abi-v2")]
+#[cfg(all(feature = "abi-v2", not(feature = "abi-v3")))]
 fn export_symbol_table() -> [*const (); EXPORT_COUNT] {
     [
         crate::v2_abi::air_layout_abi_version as *const (),
@@ -205,6 +266,54 @@ fn export_symbol_table() -> [*const (); EXPORT_COUNT] {
         crate::v2_abi::air_layout_set_text_options as *const (),
         crate::v2_abi::air_layout_set_tree as *const (),
         crate::v2_abi::air_layout_set_tree_flat_styles as *const (),
+        crate::v2_abi::air_layout_stage_text_run as *const (),
+        crate::v2_abi::air_layout_sticky_count as *const (),
+        crate::v2_abi::air_layout_sticky_ptr as *const (),
+        crate::v2_abi::air_layout_text_out_len as *const (),
+        crate::v2_abi::air_layout_text_out_ptr as *const (),
+        crate::v2_abi::air_layout_touched_count as *const (),
+        crate::v2_abi::air_layout_touched_ptr as *const (),
+        crate::v2_abi::air_layout_touched_range_count as *const (),
+        crate::v2_abi::air_layout_touched_range_stride as *const (),
+        crate::v2_abi::air_layout_touched_ranges_ptr as *const (),
+        crate::v2_abi::air_layout_touched_stride as *const (),
+    ]
+}
+
+#[cfg(feature = "abi-v3")]
+fn export_symbol_table() -> [*const (); EXPORT_COUNT] {
+    [
+        crate::v2_abi::air_layout_abi_version as *const (),
+        crate::v2_abi::air_layout_apply_delta as *const (),
+        crate::v2_abi::air_layout_clip_count as *const (),
+        crate::v2_abi::air_layout_clip_ptr as *const (),
+        crate::v2_abi::air_layout_glyphs_count as *const (),
+        crate::v2_abi::air_layout_glyphs_ptr as *const (),
+        crate::v2_abi::air_layout_glyphs_stride as *const (),
+        crate::v2_abi::air_layout_input_capacity as *const (),
+        crate::v2_abi::air_layout_input_ensure_capacity as *const (),
+        crate::v2_abi::air_layout_input_ptr as *const (),
+        crate::v2_abi::air_layout_lines_count as *const (),
+        crate::v2_abi::air_layout_lines_ptr as *const (),
+        crate::v2_abi::air_layout_lines_stride as *const (),
+        crate::v2_abi::air_layout_output_count as *const (),
+        crate::v2_abi::air_layout_output_ptr as *const (),
+        crate::v2_abi::air_layout_output_stride as *const (),
+        crate::v2_abi::air_layout_pseudo_count as *const (),
+        crate::v2_abi::air_layout_pseudo_ptr as *const (),
+        crate::v2_abi::air_layout_register_font_asset as *const (),
+        crate::v2_abi::air_layout_relayout as *const (),
+        crate::v2_abi::air_layout_relayout_viewport as *const (),
+        crate::v2_abi::air_layout_session_free as *const (),
+        crate::v2_abi::air_layout_session_new as *const (),
+        crate::v2_abi::air_layout_set_clip_shapes as *const (),
+        crate::v2_abi::air_layout_set_pseudo_specs as *const (),
+        crate::v2_abi::air_layout_set_side_tables as *const (),
+        crate::v2_abi::air_layout_set_side_tables_ust1_from_segment as *const (),
+        crate::v2_abi::air_layout_set_text_options as *const (),
+        crate::v2_abi::air_layout_set_tree as *const (),
+        crate::v2_abi::air_layout_set_tree_flat_styles as *const (),
+        crate::v2_abi::air_layout_set_tree_from_segments as *const (),
         crate::v2_abi::air_layout_stage_text_run as *const (),
         crate::v2_abi::air_layout_sticky_count as *const (),
         crate::v2_abi::air_layout_sticky_ptr as *const (),

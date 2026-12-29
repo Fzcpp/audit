@@ -72,8 +72,15 @@ test('M205 abi-v2 source gates the +6 exports, LayoutGlyphRow 64B and FCH1 const
   for (let offset = 0; offset <= 60; offset += 4) {
     assert.ok(v2Abi.includes(`= ${offset};`), `glyph offset ${offset} must be declared`);
   }
-  assert.match(coreEmbed, /#\[cfg\(feature = "abi-v2"\)\]\npub const EXPORT_COUNT: usize = 40;/);
-  const abiV2Table = coreEmbed.slice(coreEmbed.indexOf('#[cfg(feature = "abi-v2")]\npub const EXPORTS'));
+  // M242 cfg split: the 40-function v2 table is compiled only for
+  // all(abi-v2, not(abi-v3)); abi-v3 (implies abi-v2) has its own table.
+  assert.match(
+    coreEmbed,
+    /#\[cfg\(all\(feature = "abi-v2", not\(feature = "abi-v3"\)\)\)\]\npub const EXPORT_COUNT: usize = 40;/,
+  );
+  const abiV2Table = coreEmbed.slice(
+    coreEmbed.indexOf('#[cfg(all(feature = "abi-v2", not(feature = "abi-v3")))]\npub const EXPORTS'),
+  );
   for (const name of ADDITIVE_EXPORTS) {
     assert.ok(abiV2Table.includes(`"${name}"`), `${name} must be in the abi-v2 EXPORTS table`);
   }

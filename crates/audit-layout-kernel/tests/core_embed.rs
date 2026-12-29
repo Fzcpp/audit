@@ -83,8 +83,10 @@ fn standalone_wasm_keeps_37_exports_and_zero_imports() {
     assert_eq!(parsed.imports, 0, "standalone wasm must have 0 imports");
     #[cfg(not(feature = "abi-v2"))]
     assert_eq!(core_embed::STANDALONE_WASM_EXPORT_COUNT, 37);
-    #[cfg(feature = "abi-v2")]
+    #[cfg(all(feature = "abi-v2", not(feature = "abi-v3")))]
     assert_eq!(core_embed::STANDALONE_WASM_EXPORT_COUNT, 43);
+    #[cfg(feature = "abi-v3")]
+    assert_eq!(core_embed::STANDALONE_WASM_EXPORT_COUNT, 45);
     // The committed dist artifact is the v1 profile and stays byte-stable
     // across both feature settings (M205 keeps v1 artifact unchanged).
     assert_eq!(
@@ -112,7 +114,7 @@ fn standalone_wasm_keeps_37_exports_and_zero_imports() {
     assert_eq!(functions.len(), 34, "v1 dist artifact keeps 34 functions");
     #[cfg(not(feature = "abi-v2"))]
     assert_eq!(functions, core_embed::EXPORTS.to_vec());
-    #[cfg(feature = "abi-v2")]
+    #[cfg(all(feature = "abi-v2", not(feature = "abi-v3")))]
     {
         assert_eq!(core_embed::EXPORTS.len(), 40);
         assert_eq!(core_embed::EXPORT_COUNT, 40);
@@ -120,6 +122,26 @@ fn standalone_wasm_keeps_37_exports_and_zero_imports() {
             assert!(
                 core_embed::EXPORTS.contains(name),
                 "v1 export {name} must stay in the abi-v2 export table"
+            );
+        }
+    }
+    #[cfg(feature = "abi-v3")]
+    {
+        assert_eq!(core_embed::EXPORTS.len(), 42);
+        assert_eq!(core_embed::EXPORT_COUNT, 42);
+        for name in &functions {
+            assert!(
+                core_embed::EXPORTS.contains(name),
+                "v1 export {name} must stay in the abi-v3 export table"
+            );
+        }
+        for name in [
+            "air_layout_set_tree_from_segments",
+            "air_layout_set_side_tables_ust1_from_segment",
+        ] {
+            assert!(
+                core_embed::EXPORTS.contains(&name),
+                "M242 abi-v3 export {name} must be listed"
             );
         }
     }
@@ -150,8 +172,10 @@ fn core_embed_init_and_force_link_retain_all_exports() {
     assert_eq!(core_embed::EXPORT_PREFIX, "air_layout_");
     #[cfg(not(feature = "abi-v2"))]
     assert_eq!(core_embed::EXPORT_COUNT, 34);
-    #[cfg(feature = "abi-v2")]
+    #[cfg(all(feature = "abi-v2", not(feature = "abi-v3")))]
     assert_eq!(core_embed::EXPORT_COUNT, 40);
+    #[cfg(feature = "abi-v3")]
+    assert_eq!(core_embed::EXPORT_COUNT, 42);
     assert_eq!(core_embed::EXPORTS.len(), core_embed::EXPORT_COUNT);
     assert_eq!(core_embed::export_names(), &core_embed::EXPORTS[..]);
 
@@ -318,9 +342,10 @@ fn crate_source_owns_no_memory_or_global_symbols() {
                 "{label}:{} unexpected exported symbol `{name}`",
                 line_no + 1
             );
-            // `abi-v2` additive exports are cfg-gated in source; when the
-            // feature is off they are not part of the compiled export surface.
+            // `abi-v2` / `abi-v3` additive exports are cfg-gated in source; when
+            // the feature is off they are not part of the compiled export surface.
             let mut feature_gated_abi_v2 = false;
+            let mut feature_gated_abi_v3 = false;
             let mut back = line_no;
             while back > 0 {
                 let prev = lines[back - 1].trim();
@@ -332,12 +357,18 @@ fn crate_source_owns_no_memory_or_global_symbols() {
                     if prev == "#[cfg(feature = \"abi-v2\")]" {
                         feature_gated_abi_v2 = true;
                     }
+                    if prev == "#[cfg(feature = \"abi-v3\")]" {
+                        feature_gated_abi_v3 = true;
+                    }
                     back -= 1;
                     continue;
                 }
                 break;
             }
             if feature_gated_abi_v2 && !cfg!(feature = "abi-v2") {
+                continue;
+            }
+            if feature_gated_abi_v3 && !cfg!(feature = "abi-v3") {
                 continue;
             }
             exported_fns.push(name);

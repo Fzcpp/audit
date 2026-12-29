@@ -54,6 +54,24 @@
 //! 文本选项跨 `relayout` / `apply_delta` 保持，仅随会话 new/free 清除；flags = 0 时
 //! `output_bytes` / `lines_bytes` 与 v1 逐字节一致，glyph/text 计数恒 0。
 //!
+//! # M242 `abi-v3` handoff consumers（Cargo feature `abi-v3` = `["abi-v2"]`，默认关闭）
+//!
+//! Feature `abi-v3`（默认 off；隐含 `abi-v2`，v1/v2 产物与行为保持不变）开启 Stage 5
+//! 跨内核 handoff 消费者切片 S5-2a 的 2 个导出（+2 → 42 个 `air_layout_*`）：
+//!
+//! - [`air_layout_set_tree_from_segments`]：Header 与 9 列节点输入仍从共享 `audit-arena`
+//!   Layout 槽借用；扁平 typed StyleTable 改为解析 `audit_arena::handoff::resolve` 的
+//!   `STYLE_ROWS`（kind 1，`len == header.style_count * 512`，align 4）segment 并直接借用
+//!   `&[u32]`（无中间 `Vec`），会话提交时一次性拷入 `style_raw_words`。
+//! - [`air_layout_set_side_tables_ust1_from_segment`]：解析 `STYLE_UST1`（kind 2）segment，
+//!   只接受非规范（non-canonical）UST1 流并喂给 M229 UST1 侧表解析器
+//!   （[`V2AbiSession::set_side_tables_words`]）；合法 UST1/AIRS 判定在消费边界收紧
+//!   （AIRS 与 canonical UST1 → [`V2_ABI_ERR_INVALID_RECORD`] = 36）。
+//!
+//! Handoff segment 错误统一映射 `status = 44 + SegmentError::code()`
+//! （[`V2_ABI_ERR_HANDOFF_BASE`] = 44，codes `0..=10` → `44..=54`，
+//! [`V2AbiError::Handoff`]）。任何失败会话逐位不变（原子 keep-old）。
+//!
 //! C 导出面的其余 Rust 侧能力（供内部接线与测试消费）：
 //!
 //! - [`V2AbiHeader`]：ABI v2 Header 校验（`abi_version == 2`、`flags` 已知位、`viewport_w/h`
@@ -475,6 +493,15 @@ pub const V2_ABI_ERR_FONT_CHAIN_DECODE: u32 = 42;
 /// 截断或扩容重定位后的陈旧指针）；`V2AbiError::ArenaPointer` 携带底层
 /// [`audit_arena::ArenaError`]。
 pub const V2_ABI_ERR_ARENA_POINTER: u32 = 43;
+/// M242 `abi-v3`：handoff segment 错误基址（after M209 `ARENA_POINTER` = 43）。
+/// `status = V2_ABI_ERR_HANDOFF_BASE + audit_arena::handoff::SegmentError::code()`，
+/// 覆盖 codes `0..=10` → `44..=54`（[`V2AbiError::Handoff`]；`45..=54` 为实践中
+/// 可返回的 `InvalidId..=Unsupported`，`44` 对应 `Ok` 保留不返回）。
+#[cfg(feature = "abi-v3")]
+pub const V2_ABI_ERR_HANDOFF_BASE: u32 = 44;
+/// M242 `abi-v3`：handoff segment 错误码上界（`44 + Unsupported(10)` = 54）。
+#[cfg(feature = "abi-v3")]
+pub const V2_ABI_ERR_HANDOFF_MAX: u32 = V2_ABI_ERR_HANDOFF_BASE + 10;
 
 /// `flags_out` 附加位：`::before` 合成伪盒（与 `FLAG_PSEUDO` 同时置位）。
 pub const V2_ABI_FLAG_PSEUDO_BEFORE: u32 = 1 << 10;
@@ -955,6 +982,10 @@ pub enum V2AbiError {
     /// M205 `abi-v2`: malformed FCH1 font chain container.
     #[cfg(feature = "abi-v2")]
     FontChainDecode { font_asset_id: u32, detail: &'static str },
+    /// M242 `abi-v3`: handoff segment resolution/validation failure
+    /// (`44 + SegmentError::code()`, `44..=54`).
+    #[cfg(feature = "abi-v3")]
+    Handoff(audit_arena::handoff::SegmentError),
 }
 
 impl V2AbiError {
@@ -1006,6 +1037,8 @@ impl V2AbiError {
             V2AbiError::InvalidTextOptions { .. } => V2_ABI_ERR_INVALID_TEXT_OPTIONS,
             #[cfg(feature = "abi-v2")]
             V2AbiError::FontChainDecode { .. } => V2_ABI_ERR_FONT_CHAIN_DECODE,
+            #[cfg(feature = "abi-v3")]
+            V2AbiError::Handoff(error) => V2_ABI_ERR_HANDOFF_BASE + error.code(),
         }
     }
 }
@@ -1149,6 +1182,10 @@ impl fmt::Display for V2AbiError {
                 f,
                 "font asset {font_asset_id} FCH1 chain container decode failed: {detail}"
             ),
+            #[cfg(feature = "abi-v3")]
+            V2AbiError::Handoff(error) => {
+                write!(f, "handoff segment error: {error}")
+            }
         }
     }
 }
@@ -7713,6 +7750,146 @@ pub extern "C" fn air_layout_stage_text_run(handle: u32, desc_ptr: *const V2AbiT
     })
 }
 
+/// M242 `abi-v3`: style-row source for the shared full-tree commit path.
+enum SetTreeStyleRows {
+    /// Staged flat typed StyleTable inside the shared Layout slot window.
+    Arena(*const u32),
+    /// Handoff `STYLE_ROWS` segment borrowed from the producer buffer.
+    #[cfg(feature = "abi-v3")]
+    Segment(u32),
+}
+
+/// M242 `abi-v3`: resolve a handoff segment to borrowed `u32` words.
+///
+/// Validation order matches `audit_arena::handoff::resolve` (id/staleness →
+/// kind → expected length → alignment); `Err` maps to
+/// [`V2AbiError::Handoff`] (`44 + SegmentError::code()`). Zero-length
+/// segments resolve to `&[]` without touching `ptr`.
+#[cfg(feature = "abi-v3")]
+fn borrow_handoff_words<'a>(
+    segment_id: u32,
+    kind: u32,
+    expected_len: u32,
+    align: u32,
+) -> Result<&'a [u32], V2AbiError> {
+    let bytes = audit_arena::handoff::resolve(segment_id, kind, expected_len, align)
+        .map_err(V2AbiError::Handoff)?;
+    if bytes.is_empty() {
+        return Ok(&[]);
+    }
+    if bytes.len() % 4 != 0 {
+        return Err(V2AbiError::Handoff(
+            audit_arena::handoff::SegmentError::LenMismatch,
+        ));
+    }
+    if bytes.as_ptr() as usize % 4 != 0 {
+        return Err(V2AbiError::Handoff(
+            audit_arena::handoff::SegmentError::Misaligned,
+        ));
+    }
+    // SAFETY: `resolve` validated a live segment with a non-null pointer
+    // aligned to at least 4 bytes and exactly `expected_len` bytes; the length
+    // is a multiple of 4 and the returned slice is borrowed only for the
+    // duration of the consuming call (the session copies once into its own
+    // storage before returning).
+    Ok(unsafe { std::slice::from_raw_parts(bytes.as_ptr() as *const u32, bytes.len() / 4) })
+}
+
+/// M242 `abi-v3`: borrow the flat typed StyleTable from a `STYLE_ROWS`
+/// segment (`len == header.style_count * 512`, align 4).
+#[cfg(feature = "abi-v3")]
+fn borrow_style_rows_segment<'a>(
+    style_count: u32,
+    segment_id: u32,
+) -> Result<&'a [u32], V2AbiError> {
+    let count = style_count as usize;
+    if count > V2_ABI_MAX_STYLES {
+        return Err(V2AbiError::CapacityExceeded {
+            what: "header.style_count",
+            requested: count,
+            limit: V2_ABI_MAX_STYLES,
+        });
+    }
+    let expected_bytes = count
+        .checked_mul(TYPED_STYLE_STRIDE_WORDS)
+        .and_then(|words| words.checked_mul(4))
+        .ok_or(V2AbiError::CapacityExceeded {
+            what: "style_table",
+            requested: usize::MAX,
+            limit: V2_ABI_MAX_BYTES,
+        })?;
+    if expected_bytes > V2_ABI_MAX_BYTES {
+        return Err(V2AbiError::CapacityExceeded {
+            what: "style_table",
+            requested: expected_bytes,
+            limit: V2_ABI_MAX_BYTES,
+        });
+    }
+    let expected_len = u32::try_from(expected_bytes).map_err(|_| V2AbiError::CapacityExceeded {
+        what: "style_table",
+        requested: expected_bytes,
+        limit: V2_ABI_MAX_BYTES,
+    })?;
+    borrow_handoff_words(
+        segment_id,
+        audit_arena::handoff::KIND_STYLE_ROWS,
+        expected_len,
+        4,
+    )
+}
+
+/// M242 `abi-v3`: borrow and pre-validate an `STYLE_UST1` segment.
+///
+/// Returns `&[]` for an empty segment (clears side tables). Non-empty streams
+/// must be non-canonical UST1 (`"UST1"` magic, header flag bit0 clear); legacy
+/// AIRS streams, canonical UST1 streams and truncated headers are rejected
+/// with [`V2_ABI_ERR_INVALID_RECORD`] (36) before the M229 parser runs.
+#[cfg(feature = "abi-v3")]
+fn borrow_ust1_side_tables_segment<'a>(segment_id: u32) -> Result<&'a [u32], V2AbiError> {
+    let desc = audit_arena::handoff::desc(segment_id).map_err(V2AbiError::Handoff)?;
+    if desc.kind != audit_arena::handoff::KIND_STYLE_UST1 {
+        return Err(V2AbiError::Handoff(
+            audit_arena::handoff::SegmentError::KindMismatch,
+        ));
+    }
+    if desc.len % 4 != 0 {
+        return Err(V2AbiError::Handoff(
+            audit_arena::handoff::SegmentError::LenMismatch,
+        ));
+    }
+    let words = borrow_handoff_words(
+        segment_id,
+        audit_arena::handoff::KIND_STYLE_UST1,
+        desc.len,
+        4,
+    )?;
+    if words.is_empty() {
+        return Ok(words);
+    }
+    if words[0] != audit_ust1::UST1_MAGIC {
+        // 2 = SideTableError::BadMagic (rejects legacy AIRS magic here).
+        return Err(V2AbiError::InvalidRecord {
+            what: "side_tables",
+            value: 2,
+        });
+    }
+    if words.len() < audit_ust1::UST1_HEADER_WORDS {
+        // 17 = SideTableError::Ust1Truncated.
+        return Err(V2AbiError::InvalidRecord {
+            what: "side_tables",
+            value: 17,
+        });
+    }
+    if words[4] & audit_ust1::FLAG_CANONICAL_SORTED_ROWS != 0 {
+        // 18 = SideTableError::Ust1Invalid (canonical UST1 rejected, I3).
+        return Err(V2AbiError::InvalidRecord {
+            what: "side_tables",
+            value: 18,
+        });
+    }
+    Ok(words)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn set_tree_export_impl(
     handle: u32,
@@ -7726,7 +7903,7 @@ fn set_tree_export_impl(
     col_span: *const u16,
     row_span: *const u16,
     external_node_id: *const u32,
-    style_table: *const u32,
+    style_rows: SetTreeStyleRows,
 ) -> u32 {
     ffi_status(|| {
         with_wasm_session(handle, |slot| {
@@ -7748,8 +7925,18 @@ fn set_tree_export_impl(
                     external_node_id,
                 )?
             };
-            // SAFETY: 同上；借用扁平 StyleTable 直接解析，不复制成中间 Vec。
-            let flat_styles = unsafe { borrow_flat_style_table(style_table, header.style_count)? };
+            let flat_styles: &[u32] = match style_rows {
+                // SAFETY: 同上；借用扁平 StyleTable 直接解析，不复制成中间 Vec。
+                SetTreeStyleRows::Arena(style_table) => unsafe {
+                    borrow_flat_style_table(style_table, header.style_count)?
+                },
+                // M242 `abi-v3`: handoff 借用的 `&[u32]` 行直接传给会话，
+                // 提交时一次性拷入 `style_raw_words`（无中间 Vec）。
+                #[cfg(feature = "abi-v3")]
+                SetTreeStyleRows::Segment(segment_id) => {
+                    borrow_style_rows_segment(header.style_count, segment_id)?
+                }
+            };
             slot.session
                 .set_tree_flat_styles_borrowed(header, columns, flat_styles)?;
             slot.touched_ranges_pairs.clear();
@@ -7793,7 +7980,7 @@ pub extern "C" fn air_layout_set_tree(
         col_span,
         row_span,
         external_node_id,
-        style_table,
+        SetTreeStyleRows::Arena(style_table),
     )
 }
 
@@ -7826,7 +8013,51 @@ pub extern "C" fn air_layout_set_tree_flat_styles(
         col_span,
         row_span,
         external_node_id,
-        style_table,
+        SetTreeStyleRows::Arena(style_table),
+    )
+}
+
+/// M242 `abi-v3`: full tree commit with the flat typed StyleTable borrowed from
+/// an `audit_arena::handoff` `STYLE_ROWS` segment instead of the Layout slot.
+///
+/// `header_ptr` and the 9 node column pointers are validated/borrowed from the
+/// shared Layout slot window exactly like [`air_layout_set_tree`]. The style
+/// rows are resolved with `handoff::resolve(style_segment_id, KIND_STYLE_ROWS,
+/// header.style_count * 512, 4)` and passed to the session as a borrowed
+/// `&[u32]` slice (no intermediate `Vec`; the session copies once into its own
+/// `style_raw_words`). Segment errors return
+/// `44 + SegmentError::code()` (`45..=54`, [`V2_ABI_ERR_HANDOFF_BASE`] = 44).
+/// Any failure leaves the session bit-identical.
+#[cfg(feature = "abi-v3")]
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn air_layout_set_tree_from_segments(
+    handle: u32,
+    header_ptr: *const V2AbiHeader,
+    parent_index: *const i32,
+    style_id: *const u32,
+    flags: *const u32,
+    text_run_id: *const u32,
+    intrinsic_w: *const f32,
+    intrinsic_h: *const f32,
+    col_span: *const u16,
+    row_span: *const u16,
+    external_node_id: *const u32,
+    style_segment_id: u32,
+) -> u32 {
+    set_tree_export_impl(
+        handle,
+        header_ptr,
+        parent_index,
+        style_id,
+        flags,
+        text_run_id,
+        intrinsic_w,
+        intrinsic_h,
+        col_span,
+        row_span,
+        external_node_id,
+        SetTreeStyleRows::Segment(style_segment_id),
     )
 }
 
@@ -8204,6 +8435,32 @@ pub extern "C" fn air_layout_set_side_tables(
             // （word_count 个 u32），侧表解析直接借用切片。
             let words: &[u32] =
                 unsafe { borrow_arena_slice(words_ptr, word_count, "side_tables")? };
+            slot.session.set_side_tables_words(words)
+        })
+    })
+}
+
+/// M242 `abi-v3`: resolve a live handoff `STYLE_UST1` segment (kind 2) and feed
+/// its borrowed u32 words to the M229 UST1 side-table parser
+/// ([`V2AbiSession::set_side_tables_words`]).
+///
+/// Validation order: id/staleness → kind (`KIND_STYLE_UST1`) → byte length
+/// multiple of 4 (`LenMismatch`) → alignment 4 (`Misaligned`); errors map to
+/// `44 + SegmentError::code()` (`45..=54`). An empty segment clears the side
+/// tables (mirrors `air_layout_set_side_tables(handle, NULL, 0)`). A non-empty
+/// stream must be non-canonical UST1 (`"UST1"` magic, header flag bit0 clear);
+/// legacy AIRS streams, canonical UST1 streams and malformed/truncated UST1
+/// streams return [`V2_ABI_ERR_INVALID_RECORD`] (36) and leave the session
+/// bit-identical (atomic keep-old).
+#[cfg(feature = "abi-v3")]
+#[no_mangle]
+pub extern "C" fn air_layout_set_side_tables_ust1_from_segment(
+    handle: u32,
+    segment_id: u32,
+) -> u32 {
+    ffi_status(|| {
+        with_wasm_session(handle, |slot| {
+            let words = borrow_ust1_side_tables_segment(segment_id)?;
             slot.session.set_side_tables_words(words)
         })
     })
@@ -17187,6 +17444,282 @@ mod tests {
             relayout_now(&mut session);
             assert_eq!(session.glyph_row_count(), 0);
             assert_ne!(session.output_digest(), digest_with_glyphs);
+        }
+    }
+
+    #[cfg(feature = "abi-v3")]
+    mod abi_v3_handoff_tests {
+        use super::*;
+
+        fn ust1_words(column_px: f32, canonical: bool) -> Vec<u32> {
+            let mut track = audit_ust1::TrackNode::simple(2);
+            track.unit = 1;
+            track.value = column_px;
+            let grid_row = audit_ust1::GridTracksRow {
+                axis: 1,
+                tracks: vec![track],
+                auto_flow: 2,
+                grid_flags: 1,
+                ..audit_ust1::GridTracksRow::default()
+            };
+            let table_row = audit_ust1::TableStylesRow {
+                table_layout: 2,
+                border_collapse: 2,
+                border_spacing_x: audit_ust1::Length::new(1, 5.0, 0.0),
+                border_spacing_y: audit_ust1::Length::new(1, 3.0, 0.0),
+                border_spacing_count: 2,
+                caption_side: 2,
+                empty_cells: 2,
+            };
+            let transform_row = audit_ust1::TransformRow {
+                matrix: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+                translate_percent_x: 10.0,
+                ..audit_ust1::TransformRow::default()
+            };
+            let doc = audit_ust1::Ust1Document {
+                style_count: 0,
+                strings: Vec::new(),
+                tables: audit_ust1::SideTables {
+                    grid_tracks: vec![grid_row],
+                    table_styles: vec![table_row],
+                    transforms: vec![transform_row],
+                    ..audit_ust1::SideTables::default()
+                },
+            };
+            let bytes = if canonical {
+                audit_ust1::encode_canonical(&doc).expect("canonical encode")
+            } else {
+                audit_ust1::encode(&doc).expect("encode")
+            };
+            assert_eq!(bytes.len() % 4, 0);
+            bytes
+                .chunks_exact(4)
+                .map(|chunk| u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
+                .collect()
+        }
+
+        fn session_hashes(handle: u32) -> (u64, u64) {
+            with_wasm_session_ref(handle, |slot| {
+                (slot.session.state_hash(), slot.session.output_digest())
+            })
+            .expect("session handle alive")
+        }
+
+        fn ffi_set_tree_from_segments_arena(
+            handle: u32,
+            hdr: &V2AbiHeader,
+            cols: &V2OwnedTreeColumns,
+            segment_id: u32,
+        ) -> u32 {
+            let mut arena = TestArena::new();
+            let header = arena.put(*hdr) as *const V2AbiHeader;
+            let parent_index = arena.put_slice(&cols.parent_index);
+            let style_id = arena.put_slice(&cols.style_id);
+            let flags = arena.put_slice(&cols.flags);
+            let text_run_id = arena.put_slice(&cols.text_run_id);
+            let intrinsic_w = arena.put_slice(&cols.intrinsic_w);
+            let intrinsic_h = arena.put_slice(&cols.intrinsic_h);
+            let col_span = arena.put_slice(&cols.col_span);
+            let row_span = arena.put_slice(&cols.row_span);
+            let external_node_id = arena.put_slice(&cols.external_node_id);
+            air_layout_set_tree_from_segments(
+                handle,
+                header,
+                parent_index,
+                style_id,
+                flags,
+                text_run_id,
+                intrinsic_w,
+                intrinsic_h,
+                col_span,
+                row_span,
+                external_node_id,
+                segment_id,
+            )
+        }
+
+        fn publish_rows(words: &[u32], owner: u32, generation: u32, align: u32) -> u32 {
+            audit_arena::handoff::publish(
+                audit_arena::ArenaSlot::Style,
+                audit_arena::handoff::OWNER_NS_STYLE,
+                owner,
+                generation,
+                audit_arena::handoff::KIND_STYLE_ROWS,
+                words.as_ptr() as *const u8,
+                (words.len() * 4) as u32,
+                align,
+            )
+            .expect("publish STYLE_ROWS")
+        }
+
+        fn publish_ust1(words: &[u32], owner: u32, generation: u32) -> u32 {
+            audit_arena::handoff::publish(
+                audit_arena::ArenaSlot::Style,
+                audit_arena::handoff::OWNER_NS_STYLE,
+                owner,
+                generation,
+                audit_arena::handoff::KIND_STYLE_UST1,
+                words.as_ptr() as *const u8,
+                (words.len() * 4) as u32,
+                4,
+            )
+            .expect("publish STYLE_UST1")
+        }
+
+        #[test]
+        fn m242_handoff_failures_leave_session_state_and_output_digest_bit_identical() {
+            audit_arena::handoff::reset_thread_for_test();
+            let handle = air_layout_session_new();
+            assert_ne!(handle, 0);
+            let hdr = header(1, 1, 0);
+            let cols = columns_from(&[spec(-1, 0, 7)]);
+            let styles = vec![block(120.0, 40.0)];
+            let flat: Vec<u32> = styles.iter().flat_map(|row| row.iter().copied()).collect();
+            assert_eq!(ffi_set_tree_arena(handle, &hdr, &cols, &flat), V2_ABI_ERR_OK);
+            assert_eq!(ffi_relayout_arena(handle, &hdr, &[]), V2_ABI_ERR_OK);
+            let baseline = session_hashes(handle);
+
+            let ust1 = ust1_words(100.0, false);
+            let canonical = ust1_words(100.0, true);
+            let airs = vec![0x4149_5253u32, 1, 0];
+            let ust1_seg = publish_ust1(&ust1, 71, 1);
+            let canonical_seg = publish_ust1(&canonical, 72, 1);
+            let airs_seg = publish_ust1(&airs, 73, 1);
+            let short_seg = audit_arena::handoff::publish(
+                audit_arena::ArenaSlot::Style,
+                audit_arena::handoff::OWNER_NS_STYLE,
+                74,
+                1,
+                audit_arena::handoff::KIND_STYLE_ROWS,
+                flat.as_ptr() as *const u8,
+                (flat.len() * 4 - 4) as u32,
+                4,
+            )
+            .expect("publish short STYLE_ROWS");
+            let misaligned_seg = publish_rows(&flat, 75, 1, 2);
+            let stale_seg = publish_rows(&flat, 76, 1, 4);
+            let _fresh_seg = publish_rows(&flat, 76, 2, 4);
+
+            let failures: [(&str, u32, u32); 8] = [
+                (
+                    "set_tree invalid id",
+                    ffi_set_tree_from_segments_arena(handle, &hdr, &cols, 0),
+                    45,
+                ),
+                (
+                    "set_tree wrong kind",
+                    ffi_set_tree_from_segments_arena(handle, &hdr, &cols, ust1_seg),
+                    46,
+                ),
+                (
+                    "set_tree len mismatch",
+                    ffi_set_tree_from_segments_arena(handle, &hdr, &cols, short_seg),
+                    47,
+                ),
+                (
+                    "set_tree misaligned",
+                    ffi_set_tree_from_segments_arena(handle, &hdr, &cols, misaligned_seg),
+                    48,
+                ),
+                (
+                    "set_tree stale generation",
+                    ffi_set_tree_from_segments_arena(handle, &hdr, &cols, stale_seg),
+                    49,
+                ),
+                (
+                    "side tables canonical",
+                    air_layout_set_side_tables_ust1_from_segment(handle, canonical_seg),
+                    V2_ABI_ERR_INVALID_RECORD,
+                ),
+                (
+                    "side tables AIRS",
+                    air_layout_set_side_tables_ust1_from_segment(handle, airs_seg),
+                    V2_ABI_ERR_INVALID_RECORD,
+                ),
+                (
+                    "set_tree bad header",
+                    {
+                        let mut bad = hdr;
+                        bad.abi_version = 1;
+                        ffi_set_tree_from_segments_arena(handle, &bad, &cols, ust1_seg)
+                    },
+                    V2_ABI_ERR_INVALID_ABI_VERSION,
+                ),
+            ];
+            for (label, status, expected) in failures {
+                assert_eq!(status, expected, "{label}");
+                assert_eq!(session_hashes(handle), baseline, "{label}: state unchanged");
+            }
+
+            // Wrong-kind STYLE_ROWS segment for the UST1 consumer (live owner 77):
+            // maps KindMismatch (46) atomically.
+            let rows_for_ust1 = publish_rows(&flat, 77, 1, 4);
+            assert_eq!(
+                air_layout_set_side_tables_ust1_from_segment(handle, rows_for_ust1),
+                46
+            );
+            assert_eq!(session_hashes(handle), baseline, "side tables wrong kind");
+
+            // Valid non-canonical UST1 segment commits and changes the state hash.
+            assert_eq!(
+                air_layout_set_side_tables_ust1_from_segment(handle, ust1_seg),
+                V2_ABI_ERR_OK
+            );
+            let after_side_tables = session_hashes(handle);
+            assert_ne!(
+                after_side_tables.0, baseline.0,
+                "side tables change state hash"
+            );
+            assert_eq!(
+                after_side_tables.1, baseline.1,
+                "side tables keep output digest"
+            );
+
+            // A subsequent failure keeps the new state bit-identical.
+            assert_eq!(
+                air_layout_set_side_tables_ust1_from_segment(handle, canonical_seg),
+                V2_ABI_ERR_INVALID_RECORD
+            );
+            assert_eq!(
+                session_hashes(handle),
+                after_side_tables,
+                "canonical keeps state"
+            );
+
+            // Valid STYLE_ROWS segment commits a new tree and clears outputs.
+            let new_cols = columns_from(&[spec(-1, 0, 8)]);
+            let new_styles = vec![block(80.0, 30.0)];
+            let new_flat: Vec<u32> = new_styles
+                .iter()
+                .flat_map(|row| row.iter().copied())
+                .collect();
+            let rows_seg = publish_rows(&new_flat, 78, 1, 4);
+            assert_eq!(
+                ffi_set_tree_from_segments_arena(handle, &hdr, &new_cols, rows_seg),
+                V2_ABI_ERR_OK
+            );
+            let after_commit = session_hashes(handle);
+            assert_ne!(
+                after_commit.0, after_side_tables.0,
+                "tree commit changes state hash"
+            );
+            assert_ne!(
+                after_commit.1, after_side_tables.1,
+                "tree commit clears output"
+            );
+
+            // Failed commit after the successful one leaves state + output digest intact.
+            assert_eq!(
+                ffi_set_tree_from_segments_arena(handle, &hdr, &new_cols, misaligned_seg),
+                48
+            );
+            assert_eq!(
+                session_hashes(handle),
+                after_commit,
+                "failed commit keeps state"
+            );
+
+            air_layout_session_free(handle);
         }
     }
 }
