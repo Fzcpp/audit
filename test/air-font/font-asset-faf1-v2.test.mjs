@@ -1,11 +1,14 @@
 /**
  * M140: FAF1 v2 JS codec (units-based metrics, metricAlgoVersion, shapingFlags,
  * coverageSource, explicit xHeight sentinel, whole-buffer checksum) plus
- * read-only v1 decode compatibility and unchanged default v1 encode.
+ * read-only v1 decode compatibility. M159 flipped the encode default to v2
+ * (M149 N2/D): the default output is now v2, while v1 remains available by
+ * explicit opt-in (options.version === 1 or asset.version === 1). The pinned
+ * v1 fixture is still reproduced byte-for-byte through that explicit path.
  *
- * v2 is opt-in through the existing 15-export surface so existing callers and
- * the pinned v1 fixture remain byte-identical:
- *   encodeFontAsset(asset)                  -> v1 (asset.version === 2 opts in)
+ * Version routing through the existing 15-export surface:
+ *   encodeFontAsset(asset)                  -> v2 (default since M159)
+ *   encodeFontAsset(asset, { version: 1 })  -> v1 (legacy px layout)
  *   encodeFontAsset(asset, { version: 2 })  -> v2
  *   decodeFontAsset(bytes)                  -> auto-detects v1 / v2
  */
@@ -216,12 +219,12 @@ const RICH_OFFSETS = Object.freeze({
   total: 312,
 });
 
-test('M140 v1 decode stays read-only compatible and default encode stays v1 byte-identical', () => {
+test('M159 v1 decode stays read-only compatible; default encode is v2 and v1 fixture stays byte-identical via explicit version 1', () => {
   const fixture = new Uint8Array(readFileSync(V1_FIXTURE_URL));
   const decodedV1 = decodeFontAsset(fixture);
 
   assert.equal(decodedV1.version, 1);
-  assert.equal(FONT_ASSET_VERSION, 1);
+  assert.equal(FONT_ASSET_VERSION, 2);
   // v1 decode returns exactly the legacy shape: no v2 units/metadata keys leak in.
   for (const key of [
     'ascenderUnits', 'descenderUnits', 'lineGapUnits', 'xHeightUnits',
@@ -232,17 +235,37 @@ test('M140 v1 decode stays read-only compatible and default encode stays v1 byte
     assert.equal(Object.prototype.hasOwnProperty.call(decodedV1, key), false, `v1 decode must not expose ${key}`);
   }
 
-  // Default encode (no options), explicit { version: 1 }, and an explicit
-  // asset.version === 1 all reproduce the committed v1 fixture byte-for-byte.
-  assert.equal(toHex(encodeFontAsset(decodedV1)), toHex(fixture));
+  // Explicit { version: 1 } and an explicit asset.version === 1 still
+  // reproduce the committed v1 fixture byte-for-byte (migration-window path).
   assert.equal(toHex(encodeFontAsset(decodedV1, { version: 1 })), toHex(fixture));
   assert.equal(toHex(encodeFontAsset({ ...decodedV1, version: 1 })), toHex(fixture));
+  // decodedV1 carries version: 1 itself, so a bare default encode of it also
+  // stays on the v1 path and reproduces the fixture exactly.
+  assert.equal(toHex(encodeFontAsset(decodedV1)), toHex(fixture));
 
-  // Decoding v2 bytes through the same entry point auto-detects v2.
+  // Default encode (no version anywhere) now emits v2: the rich v2 asset
+  // without its version field encodes to the same pinned v2 golden bytes.
   const v2Bytes = encodeFontAsset(richV2Asset());
   assert.equal(decodeFontAsset(v2Bytes).version, 2);
-  // Plain v2 objects without a version field need explicit opt-in.
-  assert.equal(toHex(encodeFontAsset({ ...richV2Asset(), version: undefined }, { version: 2 })), toHex(v2Bytes));
+  assert.equal(toDataView(v2Bytes).getUint32(OFF.version, true), 2);
+  assert.equal(toHex(encodeFontAsset({ ...richV2Asset(), version: undefined })), toHex(v2Bytes));
+  assert.equal(toHex(encodeFontAsset(richV2Asset())), RICH_V2_GOLDEN_HEX);
+
+  // Fail-closed flip: a legacy v1 px-shaped asset (advances/ascent, no units
+  // fields and no version) can no longer ride the default path into v1; the
+  // default v2 encoder demands the units-based shape and rejects it. Callers
+  // that still hold v1 input must opt in explicitly.
+  const v1ShapedDefault = {
+    unitsPerEm: 2048,
+    fontSizePx: 16,
+    ascent: 12.75,
+    descent: 3.5,
+    lineGap: 0.5,
+    xHeight: null,
+    codePoints: [0x41],
+    advances: [10],
+  };
+  assertEncodeRejects(v1ShapedDefault, undefined, 'v1 px-shaped asset on the new v2 default', /advancesUnits/);
 
   // Unsupported versions fail closed.
   assertRejects(setU32(fixture, OFF.version, 3), 'version 3 (v1 payload)', /unsupported FAF1 version/);
@@ -863,11 +886,13 @@ test('M140 v2 encoder rejects malformed units input and validates options/versio
   assertEncodeRejects(v2, 'v2', 'non-object options', /plain object/);
   assertEncodeRejects(v2, [2], 'array options', /plain object/);
 
-  // Existing v1 default behavior is unaffected by the options plumbing.
-  const v1Bytes = encodeFontAsset(v1Shaped);
+  // v1 encode is now explicit-only (M159): the px-shaped asset needs
+  // { version: 1 } (or asset.version === 1) and the bare default path
+  // rejects it fail-closed instead of silently emitting v1.
+  const v1Bytes = encodeFontAsset(v1Shaped, { version: 1 });
   assert.equal(toDataView(v1Bytes).getUint32(OFF.version, true), 1);
-  assert.equal(toHex(encodeFontAsset(v1Shaped, undefined)), toHex(v1Bytes));
-  assert.equal(toHex(encodeFontAsset(v1Shaped, { version: 1 })), toHex(v1Bytes));
+  assert.equal(toHex(encodeFontAsset({ ...v1Shaped, version: 1 })), toHex(v1Bytes));
+  assertEncodeRejects(v1Shaped, undefined, 'v1 px-shaped asset on the v2 default', /advancesUnits/);
   assertEncodeRejects(v1Shaped, { version: 3 }, 'v1 asset with options version 3');
   assertEncodeRejects({ ...v1Shaped, version: 2 }, undefined, 'asset.version 2 without units');
 });

@@ -14,8 +14,10 @@
  *   3. the src module works standalone when imported as a data: URL
  *      (zero-import module, no loader hooks, no Node globals needed);
  *   4. src and tools encoders produce byte-identical output for a rich
- *      sample asset, both match the committed Rust fixture bytes, and
- *      decode round-trips deep-equal across all three paths;
+ *      sample asset (legacy px-shaped sample pinned to explicit version 1
+ *      since M159 flipped the encode default to v2), both match the
+ *      committed Rust fixture bytes, and decode round-trips deep-equal
+ *      across all three paths;
  *   5. the tools wrapper forwards to src (contains the relative src path
  *      and no implementation body of its own).
  */
@@ -62,9 +64,14 @@ function toBuffer(bytes) {
 
 // Rich sample asset: ASCII + CJK + astral code points, kern pairs (incl. an
 // object-form entry), coverage + prohibit intervals, non-binary-exact
-// advances to pin f32 rounding, and a real xHeight.
+// advances to pin f32 rounding, and a real xHeight. This is the legacy
+// v1 px-shaped input; since M159 the bare encode default is v2 (which
+// requires units-based fields and would reject this shape), so the sample
+// pins version: 1 explicitly to keep exercising the v1 path and the
+// committed Rust fixture parity below.
 function richSampleAsset() {
   return {
+    version: 1,
     unitsPerEm: 2048,
     fontSizePx: 16,
     ascent: 1638 / 128,
@@ -148,7 +155,7 @@ test('M1481 src and tools namespaces have identical export sets with strict === 
   }
   // Constant values pinned independently of the parity check above.
   assert.equal(srcNs.FONT_ASSET_MAGIC, 'FAF1');
-  assert.equal(srcNs.FONT_ASSET_VERSION, 1);
+  assert.equal(srcNs.FONT_ASSET_VERSION, 2);
   assert.equal(srcNs.FONT_ASSET_HEADER_BYTES, 128);
   assert.equal(srcNs.FONT_ASSET_FLAG_HAS_XHEIGHT, 1);
   assert.equal(srcNs.FONT_ASSET_FLAG_HAS_KERN, 2);
@@ -221,11 +228,15 @@ const EXPECTED_URL = new URL(
   import.meta.url,
 );
 
-test('M1481 committed Rust fixture bytes still match the relocated src encoder byte-for-byte', () => {
+test('M1481+M159 committed Rust v1 fixture bytes still decode and match the src encoder via explicit version 1', () => {
   // Tie the src encoder to the committed M1470 binary without importing the
   // sync suite (which would re-register its tests): decode the committed
   // fixture, check it against the committed expected JSON, then re-encode
   // the decoded asset via both import paths and require byte identity.
+  // Since M159 a bare encodeFontAsset(decodedV1) still routes to v1 because
+  // the decoded object carries version: 1 itself; slide the version field
+  // away and the same object must fail closed on the v2 default (v1 px
+  // tables without units fields), never silently emit v1 bytes.
   const committed = new Uint8Array(readFileSync(FIXTURE_URL));
   const expected = JSON.parse(readFileSync(EXPECTED_URL, 'utf8'));
 
@@ -245,5 +256,25 @@ test('M1481 committed Rust fixture bytes still match the relocated src encoder b
     Buffer.compare(toBuffer(reencodedTools), toBuffer(committed)),
     0,
     'tools wrapper encoder must reproduce committed font_asset_v1.faf1 byte-for-byte',
+  );
+
+  // v1 decode compatibility (D-3 migration window) stays read-only: the
+  // legacy fixture decodes to version 1 above, while the bare default
+  // encode path is v2 and rejects the version-less v1 px shape fail-closed.
+  const versionlessV1 = { ...decodedSrc };
+  delete versionlessV1.version;
+  assert.throws(
+    () => srcNs.encodeFontAsset(versionlessV1),
+    (err) => {
+      assert.ok(err instanceof RangeError || err instanceof TypeError, `expected RangeError/TypeError, got ${err && err.name}`);
+      assert.match(err.message, /advancesUnits/);
+      return true;
+    },
+    'version-less v1 px asset must fail closed on the v2 default encode',
+  );
+  assert.throws(
+    () => toolsNs.encodeFontAsset(versionlessV1),
+    /advancesUnits/,
+    'tools wrapper must fail closed identically on the v2 default encode',
   );
 });

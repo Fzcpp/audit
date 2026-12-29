@@ -87,12 +87,16 @@
  * corruption (bad magic/version, truncated or over-long buffers, broken
  * checksum, unsorted/overlapping tables, non-finite metrics).
  *
- * FAF1 v2 (M140, opt-in): same magic, 128B header size and section order, but
- * metrics and tables are stored in font units with an explicit bake size and
- * provenance metadata. Existing callers stay on v1 byte-for-byte by default:
- *   encodeFontAsset(asset)                  -> v1 (asset.version === 2 opts in)
+ * FAF1 v2 (M140 codec; default since M159): same magic, 128B header size and
+ * section order, but metrics and tables are stored in font units with an
+ * explicit bake size and provenance metadata. Encoding routes by version:
+ *   encodeFontAsset(asset)                  -> v2 (default; units-based input,
+ *                                             see encodeFontAssetV2 requirements)
+ *   encodeFontAsset(asset, { version: 1 })  -> v1 (legacy px layout, explicit)
  *   encodeFontAsset(asset, { version: 2 })  -> v2
- *   decodeFontAsset(bytes)                  -> accepts both v1 and v2
+ *   decodeFontAsset(bytes)                  -> accepts both v1 and v2 (D-3:
+ *                                             v1 decode kept read-only compat
+ *                                             for the migration window)
  * v2 header word map (little-endian; offsets 0..104 mirror v1):
  *   0 magic "FAF1"; 4 version u32 (=2); 8 flags u32 (same HAS_XHEIGHT/KERN/
  *     COVERAGE bits 1/2/4); 12 headerBytes u32 (=128); 16 totalBytes u32;
@@ -124,8 +128,10 @@
  */
 
 export const FONT_ASSET_MAGIC = 'FAF1';
-// Default encode version (v1) kept for existing callers; v2 is opt-in.
-export const FONT_ASSET_VERSION = 1;
+// Default encode version. Flipped from 1 to 2 in M159 (M149 N2/D): v2 is the
+// default encode output; v1 remains reachable by explicit version: 1 (or
+// asset.version === 1) and decodeFontAsset still accepts both v1 and v2.
+export const FONT_ASSET_VERSION = 2;
 export const FONT_ASSET_HEADER_BYTES = 128;
 export const FONT_ASSET_FLAG_HAS_XHEIGHT = 1 << 0;
 export const FONT_ASSET_FLAG_HAS_KERN = 1 << 1;
@@ -343,7 +349,7 @@ function resolveEncodeVersion(asset, options) {
     throw new RangeError(`encodeFontAsset version conflict: options.version ${optionVersion} != asset.version ${assetVersion}`);
   }
   if (optionVersion !== undefined) return optionVersion;
-  return assetVersion !== undefined ? assetVersion : FONT_ASSET_V1_VERSION;
+  return assetVersion !== undefined ? assetVersion : FONT_ASSET_VERSION;
 }
 
 export function encodeFontAsset(asset, options) {
@@ -394,7 +400,7 @@ function encodeFontAssetV1(asset) {
   const out = new Uint8Array(totalBytes);
   const dv = new DataView(out.buffer, out.byteOffset, out.byteLength);
   out.set(MAGIC_BYTES, 0);
-  dv.setUint32(4, FONT_ASSET_VERSION, true);
+  dv.setUint32(4, FONT_ASSET_V1_VERSION, true);
   dv.setUint32(8, flags, true);
   dv.setUint32(12, FONT_ASSET_HEADER_BYTES, true);
   dv.setUint32(16, totalBytes, true);
