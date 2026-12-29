@@ -796,11 +796,29 @@ export function buildSuiteReport(entryVerdicts = []) {
       const meanAbsVal = numOrNull(sSrc.meanAbs);
       const tol24MaxVal = numOrNull(sSrc.tol24Max);
       const meanAbsMaxVal = numOrNull(sSrc.meanAbsMax);
+      if (sSrc.tol24 !== undefined && sSrc.tol24 !== null && tol24Val === null) {
+        sReasons.push('tol24 must be a finite number (fail-closed)');
+      }
+      if (sSrc.meanAbs !== undefined && sSrc.meanAbs !== null && meanAbsVal === null) {
+        sReasons.push('meanAbs must be a finite number (fail-closed)');
+      }
       if (tol24Val !== null && (tol24Val < 0 || tol24Val > 1)) {
         sReasons.push(`tol24 ${tol24Val} outside [0, 1] (fail-closed)`);
       }
       if (meanAbsVal !== null && meanAbsVal < 0) {
         sReasons.push(`meanAbs ${meanAbsVal} must be >= 0 (fail-closed)`);
+      }
+      if (sSrc.tol24Max !== undefined && sSrc.tol24Max !== null && tol24MaxVal === null) {
+        sReasons.push('tol24Max must be a finite number (fail-closed)');
+      }
+      if (tol24MaxVal !== null && (tol24MaxVal < 0 || tol24MaxVal > 1)) {
+        sReasons.push(`tol24Max ${tol24MaxVal} must be in [0, 1] (fail-closed)`);
+      }
+      if (sSrc.meanAbsMax !== undefined && sSrc.meanAbsMax !== null && meanAbsMaxVal === null) {
+        sReasons.push('meanAbsMax must be a finite number (fail-closed)');
+      }
+      if (meanAbsMaxVal !== null && meanAbsMaxVal < 0) {
+        sReasons.push(`meanAbsMax ${meanAbsMaxVal} must be >= 0 (fail-closed)`);
       }
       if (tol24MaxVal !== null && tol24Val !== null && tol24Val > tol24MaxVal) {
         sReasons.push(`tol24 ${tol24Val} exceeds tol24Max ${tol24MaxVal} (fail-closed)`);

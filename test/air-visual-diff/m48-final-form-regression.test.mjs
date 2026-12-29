@@ -123,6 +123,40 @@ test('M48 suite-gate: buildSuiteReport refuses forged screen greens over budget 
     screens: [{ name: 's', pass: true, reasons: [], tol24: 0.01, tol24Max: 0.02, meanAbs: 1, meanAbsMax: 4 }],
   }]);
   assert.equal(clean.pass, true);
+
+  // R2 P2: tol24Max / meanAbsMax bounds and numeric type symmetry with evaluateScreen.
+  for (const badScreen of [
+    { name: 's', pass: true, reasons: [], tol24: 0, tol24Max: 999, meanAbs: 0, meanAbsMax: 4 },
+    { name: 's', pass: true, reasons: [], tol24: 0, tol24Max: -0.01, meanAbs: 0, meanAbsMax: 4 },
+    { name: 's', pass: true, reasons: [], tol24: 0, tol24Max: 0.02, meanAbs: 0, meanAbsMax: -1 },
+    { name: 's', pass: true, reasons: [], tol24: 0, tol24Max: NaN, meanAbs: 0, meanAbsMax: 4 },
+    { name: 's', pass: true, reasons: [], tol24: 0, tol24Max: Infinity, meanAbs: 0, meanAbsMax: 4 },
+    { name: 's', pass: true, reasons: [], tol24: 0, tol24Max: '0.02', meanAbs: 0, meanAbsMax: 4 },
+    { name: 's', pass: true, reasons: [], tol24: 0, tol24Max: 0.02, meanAbs: 0, meanAbsMax: '4' },
+    { name: 's', pass: true, reasons: [], tol24: 0, tol24Max: 'bad', meanAbs: 0, meanAbsMax: 4 },
+    { name: 's', pass: true, reasons: [], tol24: 'bad', tol24Max: 0.02, meanAbs: 0, meanAbsMax: 4 },
+  ]) {
+    const r = buildSuiteReport([{
+      id: 'x', gameId: 'g', pass: true, reasons: [], screens: [badScreen],
+    }]);
+    assert.equal(r.pass, false, JSON.stringify(badScreen));
+    assert.equal(r.ok, false);
+    assert.equal(r.entries[0].pass, false);
+    assert.equal(r.entries[0].screens[0].pass, false);
+    assert.ok(r.entries[0].screens[0].reasons.length > 0);
+  }
+
+  // Boundary values tol24Max=0 and tol24Max=1 are valid (not tightened).
+  for (const edge of [
+    { tol24: 0, tol24Max: 0, meanAbs: 0, meanAbsMax: 0 },
+    { tol24: 1, tol24Max: 1, meanAbs: 255, meanAbsMax: 255 },
+  ]) {
+    const r = buildSuiteReport([{
+      id: 'x', gameId: 'g', pass: true, reasons: [],
+      screens: [{ name: 's', pass: true, reasons: [], ...edge }],
+    }]);
+    assert.equal(r.pass, true, JSON.stringify(edge));
+  }
 });
 
 test('M48 suite-gate: runSuiteGate config refusals and parseSampleGateArgs boolean =value fail closed', async () => {

@@ -24,10 +24,31 @@
  * from bytes — a caller-supplied `pixelVerdict`/`visualDiff` never substitutes
  * for byte-derived evidence, and supplying conflicting summary fields fails
  * closed. Default pixel thresholds are the strict zeros from
- * `DEFAULT_SAMPLE_GATE_THRESHOLDS` (tolerance 0). Callers may pass explicit
- * `thresholds` / `pixelThresholds` (e.g. AA budgets for cross-engine font AA),
- * which are validated by `evaluatePixelGate` (unknown keys and out-of-range
- * limits fail closed; thresholds are never tightened or relaxed silently).
+ * `DEFAULT_SAMPLE_GATE_THRESHOLDS` (tolerance 0, maxHotspotTiles 0).
+ * `maxHotspotTiles` IS enforced via `computeVisualDiff` hotspot tile counts.
+ * Callers may pass explicit `thresholds` / `pixelThresholds` (e.g. AA budgets
+ * for cross-engine font AA), which are validated (unknown keys and
+ * out-of-range limits fail closed; thresholds are never silently changed).
+ *
+ * Cross-source evidence consistency: multiple supplied diagnostics snapshots
+ * (`input.diagnostics`, `probe.diagnostics`, full-snapshot
+ * `sampleReport.diagnostics`, `browserGateReport.evidence.diagnostics`) are
+ * compared by canonical JSON serialization and any disagreement fails
+ * `diagnostics` closed. Shared zero-DOM fields across `probe`,
+ * `sampleReport.zeroDom.probe` (and `input.zeroDom`) are cross-checked and
+ * disagreements (or `zeroDom.pass: true` over contradicting probe fields) fail
+ * `zero-dom`. `expectedRuns` / `renderedRuns` / `browserGateReport.metrics.recall`
+ * conflicts fail `recall` closed. When `browserGateReport` is supplied, EVERY
+ * canonical browser gate must be present exactly once and `pass === true`;
+ * pixel, recall and all core gates must be `status` `'evaluated'` (or omitted —
+ * never `'skipped'`) with an empty `reasons` array (`frame-budget` is the only
+ * gate allowed to report `'skipped'` since perf budgets are outside this
+ * non-perf visual gate).
+ *
+ * `browserGateConfig` is accepted ONLY by `runFinalFormGate(options)` (where
+ * it is merged into the `runBrowserGate` config under forced strict flags);
+ * `evaluateFinalFormGate` rejects `browserGateConfig` on `config` so callers
+ * pass explicit final-form options instead of assuming overrides apply.
  *
  * Pipeline mode policy: the final-form web pipeline reports
  * `diagnostics.mode === 'webgl2'` (or `report.mode === 'webgl2'`), and the
@@ -39,6 +60,7 @@
  */
 
 import { computeDiffStats, evaluatePixelGate } from './png-diff.mjs';
+import { computeVisualDiff, countHotspotTiles } from '../air-visual-diff/diff.mjs';
 import { evaluateRecallGate, strictRecallPass } from './recall.mjs';
 import { checkDiagnosticsSnapshot } from './diagnostics-check.mjs';
 import { evaluateRenderRunGate, assertNoDomUiEvidence } from './render-run-check.mjs';
@@ -89,6 +111,7 @@ const INPUT_KEYS = Object.freeze([
   'pixelThresholds',
   'thresholds',
   'tolerance',
+  'tileSize',
   'modeExpect',
   'canvasId',
   'expectedRuns',
@@ -103,6 +126,7 @@ const OPTION_KEYS = Object.freeze([
   'pixelThresholds',
   'thresholds',
   'tolerance',
+  'tileSize',
   'modeExpect',
   'canvasId',
   'expectedRuns',
@@ -113,7 +137,6 @@ const OPTION_KEYS = Object.freeze([
   'requireReady',
   'minFrameCount',
   'allowCanvasToDataUrl',
-  'browserGateConfig',
   'probe',
 ]);
 
@@ -151,6 +174,83 @@ function errorMessage(err) {
 
 function numOrNull(v) {
   return typeof v === 'number' && Number.isFinite(v) ? v : null;
+}
+
+function canonicalJsonValue(value, ancestors = new WeakSet(), depth = 0) {
+  if (depth > 64) throw new TypeError('evidence exceeds max canonical depth 64');
+  if (value === null) return 'null';
+  const t = typeof value;
+  if (t === 'string') return JSON.stringify(value);
+  if (t === 'boolean') return value ? 'true' : 'false';
+  if (t === 'number') {
+    if (!Number.isFinite(value)) throw new TypeError('non-finite number in evidence');
+    return JSON.stringify(value);
+  }
+  if (t !== 'object') throw new TypeError(`non-JSON value type ${t} in evidence`);
+  if (ancestors.has(value)) throw new TypeError('circular reference in evidence');
+  ancestors.add(value);
+  try {
+    if (Array.isArray(value)) {
+      const items = [];
+      for (let i = 0; i < value.length; i++) items.push(canonicalJsonValue(value[i], ancestors, depth + 1));
+      return `[${items.join(',')}]`;
+    }
+    if (!isPlainObject(value)) throw new TypeError('non-plain object in evidence');
+    const keys = Object.keys(value).sort();
+    const parts = [];
+    for (const key of keys) {
+      if (value[key] === undefined) continue;
+      parts.push(`${JSON.stringify(key)}:${canonicalJsonValue(value[key], ancestors, depth + 1)}`);
+    }
+    return `{${parts.join(',')}}`;
+  } finally {
+    ancestors.delete(value);
+  }
+}
+
+function canonicalSnapshot(value) {
+  try {
+    return { ok: true, text: canonicalJsonValue(value) };
+  } catch (err) {
+    return { ok: false, text: null, error: errorMessage(err) };
+  }
+}
+
+const ZERO_DOM_FIELDS = Object.freeze([
+  'canvasCount', 'visibleCanvasCount', 'canvasId', 'canvasVisible',
+  'visibleNonCanvasCount', 'visibleNonCanvas', 'queryLog',
+]);
+
+function readZeroDomFields(obj) {
+  const out = {};
+  if (!isPlainObject(obj)) return out;
+  for (const f of ZERO_DOM_FIELDS) {
+    if (own(obj, f) && obj[f] !== undefined && obj[f] !== null) out[f] = obj[f];
+  }
+  return out;
+}
+
+function crossCheckSharedFields(sources, fieldNames, formatConflict) {
+  const reasons = [];
+  const fieldList = fieldNames || ZERO_DOM_FIELDS;
+  for (const f of fieldList) {
+    const present = [];
+    for (const s of sources) {
+      if (s.fields && own(s.fields, f)) present.push([s.label, s.fields[f]]);
+    }
+    if (present.length < 2) continue;
+    const [baseLabel, baseValue] = present[0];
+    const baseCanon = canonicalSnapshot(baseValue);
+    for (let i = 1; i < present.length; i++) {
+      const [otherLabel, otherValue] = present[i];
+      const otherCanon = canonicalSnapshot(otherValue);
+      const equal = baseCanon.ok && otherCanon.ok
+        ? baseCanon.text === otherCanon.text
+        : baseValue === otherValue;
+      if (!equal) reasons.push(formatConflict(f, baseLabel, otherLabel));
+    }
+  }
+  return reasons;
 }
 
 function toBytes(input) {
@@ -207,6 +307,9 @@ function resolvePixelThresholds(src, opts, reasons) {
   }
   if (!Number.isInteger(merged.maxDiffPixels)) {
     reasons.push(`pixel threshold maxDiffPixels must be an integer >= 0, got ${describeValue(merged.maxDiffPixels)}`);
+  }
+  if (!Number.isInteger(merged.maxHotspotTiles) || merged.maxHotspotTiles < 0) {
+    reasons.push(`pixel threshold maxHotspotTiles must be an integer >= 0, got ${describeValue(merged.maxHotspotTiles)}`);
   }
   if (typeof merged.maxDiffRatio === 'number' && merged.maxDiffRatio > 1) {
     reasons.push(`pixel threshold maxDiffRatio must be <= 1, got ${describeValue(merged.maxDiffRatio)}`);
@@ -269,32 +372,183 @@ function makeCheck(id, pass, reasons, extra = {}) {
   return { id, pass: Boolean(pass), status: 'evaluated', reasons: [...reasons], ...extra };
 }
 
-function extractEvidence(src, report, probe) {
-  const reportSample = isPlainObject(src.sampleReport) ? src.sampleReport : (isPlainObject(src.report) ? src.report : null);
-  const r = report || reportSample;
-  const zeroDomBlock = isPlainObject(src.zeroDom) ? src.zeroDom : (r && isPlainObject(r.zeroDom) ? r.zeroDom : null);
-  const zeroDomProbe = zeroDomBlock && isPlainObject(zeroDomBlock.probe) ? zeroDomBlock.probe : null;
-  const z = {};
-  const fields = [
-    'canvasCount', 'visibleCanvasCount', 'canvasId', 'canvasVisible',
-    'visibleNonCanvasCount', 'visibleNonCanvas', 'queryLog',
-  ];
-  for (const f of fields) {
-    if (probe && own(probe, f) && probe[f] !== undefined) z[f] = probe[f];
-    else if (zeroDomProbe && own(zeroDomProbe, f) && zeroDomProbe[f] !== undefined) z[f] = zeroDomProbe[f];
-  }
-  const diagnostics = isPlainObject(src.diagnostics) ? src.diagnostics
-    : (probe && isPlainObject(probe.diagnostics) ? probe.diagnostics : null);
-  const screenshot = isPlainObject(src.screenshot) ? src.screenshot
-    : (r && isPlainObject(r.screenshot) ? r.screenshot : null);
-  return { zeroDom: z, zeroDomBlock, diagnostics, screenshot, report: r };
+function isFullDiagnosticsSnapshot(obj) {
+  return isPlainObject(obj) && (own(obj, 'renderedRuns') || own(obj, 'engine') || own(obj, 'drawnBoxes'));
 }
 
-function evaluateZeroDom(z, canvasId, zeroDomBlock) {
-  const reasons = [];
-  if (zeroDomBlock && own(zeroDomBlock, 'pass') && zeroDomBlock.pass !== true) {
-    reasons.push(`sample report zeroDom.pass must be true, got ${describeValue(zeroDomBlock.pass)}`);
+function collectDiagnosticsSources(src, report, probe, browserGateReport) {
+  const sources = [];
+  if (src.diagnostics !== undefined && src.diagnostics !== null) {
+    sources.push({ label: 'input.diagnostics', value: src.diagnostics, full: isFullDiagnosticsSnapshot(src.diagnostics) });
   }
+  if (probe && probe.diagnostics !== undefined && probe.diagnostics !== null) {
+    sources.push({ label: 'probe.diagnostics', value: probe.diagnostics, full: isFullDiagnosticsSnapshot(probe.diagnostics) });
+  }
+  if (report && report.diagnostics !== undefined && report.diagnostics !== null) {
+    sources.push({ label: 'sampleReport.diagnostics', value: report.diagnostics, full: isFullDiagnosticsSnapshot(report.diagnostics) });
+  }
+  if (browserGateReport && isPlainObject(browserGateReport.evidence)
+    && browserGateReport.evidence.diagnostics !== undefined && browserGateReport.evidence.diagnostics !== null) {
+    const evDiag = browserGateReport.evidence.diagnostics;
+    sources.push({ label: 'browserGateReport.evidence.diagnostics', value: evDiag, full: isFullDiagnosticsSnapshot(evDiag) });
+  }
+  return sources;
+}
+
+function crossCheckDiagnosticsSources(sources) {
+  const reasons = [];
+  const fullSources = sources.filter((s) => s.full);
+  if (fullSources.length >= 2) {
+    const [base, ...rest] = fullSources;
+    const baseSnap = canonicalSnapshot(base.value);
+    if (!baseSnap.ok) {
+      reasons.push(`${base.label} is not canonical JSON-serializable: ${baseSnap.error} (fail-closed)`);
+    }
+    for (const other of rest) {
+      const otherSnap = canonicalSnapshot(other.value);
+      if (!otherSnap.ok) {
+        reasons.push(`${other.label} is not canonical JSON-serializable: ${otherSnap.error} (fail-closed)`);
+      } else if (baseSnap.ok && baseSnap.text !== otherSnap.text) {
+        reasons.push(`diagnostics snapshot conflict between ${base.label} and ${other.label} (fail-closed)`);
+      }
+    }
+  }
+  // Partial/summary diagnostics sources (e.g. sample-runner's shaped boot
+  // summary or evidence snapshots that omit `renderedRuns`) must agree with
+  // every full snapshot on every shared key they both carry.
+  const summaries = sources.filter((s) => !s.full || fullSources.length < 2);
+  for (const summary of summaries) {
+    if (!isPlainObject(summary.value)) {
+      reasons.push(`${summary.label} must be a plain object (fail-closed)`);
+      continue;
+    }
+    for (const full of fullSources) {
+      if (summary.label === full.label) continue;
+      if (!isPlainObject(full.value)) continue;
+      for (const key of Object.keys(summary.value)) {
+        if (summary.value[key] === undefined || !own(full.value, key)) continue;
+        if (key === 'mode' || key === 'present') continue;
+        const a = canonicalSnapshot(full.value[key]);
+        const b = canonicalSnapshot(summary.value[key]);
+        if (!a.ok || !b.ok || a.text !== b.text) {
+          reasons.push(`diagnostics field ${key} conflict between ${full.label} and ${summary.label} (fail-closed)`);
+        }
+      }
+    }
+  }
+  return [...new Set(reasons)];
+}
+
+function extractEvidence(src, report, probe, browserGateReport) {
+  const zeroDomCandidates = [];
+  if (src.zeroDom !== undefined && src.zeroDom !== null) {
+    zeroDomCandidates.push({ label: 'input.zeroDom', block: src.zeroDom });
+  }
+  if (report && report.zeroDom !== undefined && report.zeroDom !== null) {
+    zeroDomCandidates.push({ label: 'sampleReport.zeroDom', block: report.zeroDom });
+  }
+
+  const z = {};
+  for (const f of ZERO_DOM_FIELDS) {
+    if (probe && own(probe, f) && probe[f] !== undefined) z[f] = probe[f];
+  }
+  for (const cand of zeroDomCandidates) {
+    if (!isPlainObject(cand.block)) continue;
+    const zp = isPlainObject(cand.block.probe) ? cand.block.probe : null;
+    for (const f of ZERO_DOM_FIELDS) {
+      if (!(f in z) && zp && own(zp, f) && zp[f] !== undefined) z[f] = zp[f];
+      if (!(f in z) && own(cand.block, f) && cand.block[f] !== undefined) z[f] = cand.block[f];
+    }
+  }
+
+  const fullDiagSources = collectDiagnosticsSources(src, report, probe, browserGateReport).filter((s) => s.full && isPlainObject(s.value));
+  const diagnostics = (src.diagnostics !== undefined && src.diagnostics !== null && isPlainObject(src.diagnostics) ? src.diagnostics : null)
+    || (probe && isPlainObject(probe.diagnostics) ? probe.diagnostics : null)
+    || (fullDiagSources.length > 0 ? fullDiagSources[0].value : null);
+
+  const screenshot = isPlainObject(src.screenshot) ? src.screenshot
+    : (report && isPlainObject(report.screenshot) ? report.screenshot : null);
+  return { zeroDom: z, zeroDomCandidates, diagnostics, screenshot };
+}
+
+function evaluateZeroDom(z, canvasId, zeroDomCandidates, probe, browserGateReport) {
+  const reasons = [];
+  for (const cand of zeroDomCandidates) {
+    if (!isPlainObject(cand.block)) {
+      reasons.push(`${cand.label} must be a plain object when supplied, got ${describeValue(cand.block)}`);
+      continue;
+    }
+    if (own(cand.block, 'pass') && cand.block.pass !== true) {
+      reasons.push(`${cand.label}.pass must be true, got ${describeValue(cand.block.pass)}`);
+    }
+  }
+
+  const fieldSources = [{ label: 'probe', fields: readZeroDomFields(probe) }];
+  if (probe && isPlainObject(probe.zeroDom)) {
+    fieldSources.push({ label: 'probe.zeroDom', fields: readZeroDomFields(probe.zeroDom) });
+  }
+  for (const cand of zeroDomCandidates) {
+    if (!isPlainObject(cand.block)) continue;
+    if (isPlainObject(cand.block.probe)) {
+      fieldSources.push({ label: `${cand.label}.probe`, fields: readZeroDomFields(cand.block.probe) });
+    }
+    fieldSources.push({ label: cand.label, fields: readZeroDomFields(cand.block) });
+  }
+  if (browserGateReport && isPlainObject(browserGateReport.evidence) && isPlainObject(browserGateReport.evidence.zeroDom)) {
+    fieldSources.push({ label: 'browserGateReport.evidence.zeroDom', fields: readZeroDomFields(browserGateReport.evidence.zeroDom) });
+  }
+  if (browserGateReport && isPlainObject(browserGateReport.metrics)) {
+    const m = browserGateReport.metrics;
+    fieldSources.push({
+      label: 'browserGateReport.metrics',
+      fields: readZeroDomFields({
+        canvasCount: m.canvasCount,
+        visibleCanvasCount: m.visibleCanvasCount,
+        canvasId: m.canvasId,
+        visibleNonCanvasCount: m.visibleNonCanvasCount,
+      }),
+    });
+  }
+
+  reasons.push(...crossCheckSharedFields(
+    fieldSources,
+    ZERO_DOM_FIELDS,
+    (f, a, b) => `zero-DOM field ${f} conflict between ${a} and ${b} (fail-closed)`,
+  ));
+
+  // When a zeroDom block claims pass === true, its own embedded probe fields
+  // (or top-level fields) must themselves be consistent with zero-DOM truth
+  // and never contradict the resolved evidence.
+  for (const cand of zeroDomCandidates) {
+    if (!isPlainObject(cand.block) || cand.block.pass !== true) continue;
+    const ownFields = isPlainObject(cand.block.probe) ? readZeroDomFields(cand.block.probe) : {};
+    for (const f of Object.keys(readZeroDomFields(cand.block))) {
+      if (!own(ownFields, f)) ownFields[f] = cand.block[f];
+    }
+    if (Object.keys(ownFields).length === 0) {
+      reasons.push(`${cand.label}.pass is true but carries no zero-DOM probe evidence (fail-closed)`);
+      continue;
+    }
+    if (own(ownFields, 'canvasCount') && ownFields.canvasCount !== 1) {
+      reasons.push(`${cand.label} claims pass:true with canvasCount ${describeValue(ownFields.canvasCount)} (expected 1)`);
+    }
+    if (own(ownFields, 'visibleCanvasCount') && ownFields.visibleCanvasCount !== 1) {
+      reasons.push(`${cand.label} claims pass:true with visibleCanvasCount ${describeValue(ownFields.visibleCanvasCount)} (expected 1)`);
+    }
+    if (own(ownFields, 'canvasId') && ownFields.canvasId !== canvasId) {
+      reasons.push(`${cand.label} claims pass:true with canvasId ${describeValue(ownFields.canvasId)} (expected ${JSON.stringify(canvasId)})`);
+    }
+    if (own(ownFields, 'canvasVisible') && ownFields.canvasVisible !== true) {
+      reasons.push(`${cand.label} claims pass:true with canvasVisible ${describeValue(ownFields.canvasVisible)} (expected true)`);
+    }
+    if (own(ownFields, 'visibleNonCanvasCount') && ownFields.visibleNonCanvasCount !== 0) {
+      reasons.push(`${cand.label} claims pass:true with visibleNonCanvasCount ${describeValue(ownFields.visibleNonCanvasCount)} (expected 0)`);
+    }
+    if (own(ownFields, 'visibleNonCanvas') && (!Array.isArray(ownFields.visibleNonCanvas) || ownFields.visibleNonCanvas.length !== 0)) {
+      reasons.push(`${cand.label} claims pass:true with non-empty/non-array visibleNonCanvas`);
+    }
+  }
+
   const probeEvidence = {
     canvasCount: own(z, 'canvasCount') ? z.canvasCount : undefined,
     visibleNonCanvas: own(z, 'visibleNonCanvas') ? z.visibleNonCanvas
@@ -379,17 +633,9 @@ function evaluateFinalFormGateInner(input, options) {
   if (!optionsShapeOk) configReasons.push(`options must be a plain object, got ${describeValue(options)}`);
   checkUnknownKeys(src, INPUT_KEYS, 'input', configReasons);
   checkUnknownKeys(opts, OPTION_KEYS, 'options', configReasons);
-  if (src.browserGateConfig !== undefined || opts.browserGateConfig !== undefined) {
-    const cfg = src.browserGateConfig !== undefined ? src.browserGateConfig : opts.browserGateConfig;
-    if (!isPlainObject(cfg)) {
-      configReasons.push('browserGateConfig must be a plain object when supplied');
-    } else {
-      for (const key of Object.keys(cfg)) {
-        if (!BROWSER_GATE_CONFIG_KEYS.includes(key)) {
-          configReasons.push(`unknown browserGateConfig option: ${key}`);
-        }
-      }
-    }
+  if (src.browserGateConfig !== undefined || opts.browserGateConfig !== undefined
+    || own(src, 'browserGateConfig') || own(opts, 'browserGateConfig')) {
+    configReasons.push('browserGateConfig is only supported by runFinalFormGate; pass explicit options (pixelThresholds, expectedRuns, recallThresholds, requireReady, requireRenderedRuns, minFrameCount, canvasId) to evaluateFinalFormGate');
   }
   if (src.allowCanvasToDataUrl !== undefined && opts.allowCanvasToDataUrl !== undefined
     && src.allowCanvasToDataUrl !== opts.allowCanvasToDataUrl) {
@@ -413,6 +659,9 @@ function evaluateFinalFormGateInner(input, options) {
 
   const { pixelThresholds, tolerance, resolved: resolvedThresholds } = resolvePixelThresholds(src, opts, configReasons);
   const recallThresholdInfo = resolveRecallThresholds(src, opts, configReasons);
+  for (let i = configReasons.length - 1; i >= 0; i--) {
+    if (configReasons.indexOf(configReasons[i]) !== i) configReasons.splice(i, 1);
+  }
   const pixelConfigOk = configReasons.length === 0;
 
   const canvasIdRaw = src.canvasId !== undefined ? src.canvasId : opts.canvasId;
@@ -429,7 +678,8 @@ function evaluateFinalFormGateInner(input, options) {
   const reportInput = own(src, 'sampleReport') ? src.sampleReport : (own(src, 'report') ? src.report : undefined);
   const report = isPlainObject(reportInput) ? reportInput : null;
   const probe = isPlainObject(src.probe) ? src.probe : null;
-  const { zeroDom: z, zeroDomBlock, diagnostics, screenshot } = extractEvidence(src, report, probe);
+  const browserGateReportEarly = isPlainObject(src.browserGateReport) ? src.browserGateReport : null;
+  const { zeroDom: z, zeroDomCandidates, diagnostics, screenshot } = extractEvidence(src, report, probe, browserGateReportEarly);
   const engineName = diagnostics && typeof diagnostics.engine === 'string' ? diagnostics.engine : null;
 
   const modeValues = [];
@@ -479,14 +729,51 @@ function evaluateFinalFormGateInner(input, options) {
       sampleReasons.push('browserGateReport.gates must be an array (fail-closed)');
     } else {
       for (const id of BROWSER_GATE_IDS) {
-        const g = browserGateReport.gates.find((entry) => entry && entry.id === id);
-        if (!g || g.pass !== true) sampleReasons.push(`browserGateReport gate ${id} missing or not passing`);
+        const matches = browserGateReport.gates.filter((entry) => entry && entry.id === id);
+        const g = matches.length === 1 ? matches[0] : null;
+        if (matches.length !== 1) {
+          sampleReasons.push(`browserGateReport gate ${id} ${matches.length === 0 ? 'missing' : 'duplicated'} (fail-closed)`);
+          continue;
+        }
+        if (g.pass !== true) {
+          sampleReasons.push(`browserGateReport gate ${id} not passing (pass=${describeValue(g.pass)})`);
+        }
+        // Every core gate — and pixel/recall in particular — must have actually
+        // executed (status !== 'skipped') with zero reasons. `frame-budget` is a
+        // perf-only budget outside visual final-form (perfClaim: false), so it
+        // may be 'evaluated' or 'skipped' as long as pass === true and exitCode
+        // cross-check above succeeded.
+        if (id !== 'frame-budget') {
+          if (g.status === 'skipped') {
+            sampleReasons.push(`browserGateReport gate ${id} status is 'skipped'; final-form requires strict execution (status !== skipped)`);
+          } else if (g.status !== undefined && g.status !== 'evaluated') {
+            sampleReasons.push(`browserGateReport gate ${id} has unexpected status ${describeValue(g.status)}`);
+          }
+          if (!Array.isArray(g.reasons)) {
+            sampleReasons.push(`browserGateReport gate ${id} reasons must be an array`);
+          } else if (g.reasons.length > 0) {
+            sampleReasons.push(`browserGateReport gate ${id} carries non-empty reasons (${g.reasons.length})`);
+          }
+        } else {
+          if (g.status !== undefined && g.status !== 'evaluated' && g.status !== 'skipped') {
+            sampleReasons.push(`browserGateReport gate ${id} has unexpected status ${describeValue(g.status)}`);
+          }
+          if (!Array.isArray(g.reasons)) sampleReasons.push(`browserGateReport gate ${id} reasons must be an array`);
+          else if (g.status !== 'skipped' && g.reasons.length > 0) {
+            sampleReasons.push(`browserGateReport gate ${id} carries non-empty reasons (${g.reasons.length})`);
+          }
+        }
+      }
+      for (const g of browserGateReport.gates) {
+        if (!g || !BROWSER_GATE_IDS.includes(g.id)) {
+          sampleReasons.push(`browserGateReport contains unknown or malformed gate ${describeValue(g && g.id)}`);
+        }
       }
     }
   }
 
   // ---- zero-dom check ----
-  const zeroDomReasons = evaluateZeroDom(z, canvasId, zeroDomBlock);
+  const zeroDomReasons = evaluateZeroDom(z, canvasId, zeroDomCandidates, probe, browserGateReport);
 
   // ---- mode check ----
   const modeReasons = [];
@@ -568,6 +855,9 @@ function evaluateFinalFormGateInner(input, options) {
     && diagnostics.frameCount !== sampleDiag.frameCount) {
     diagnosticsReasons.push(`diagnostics.frameCount ${describeValue(diagnostics.frameCount)} conflicts with sample report frameCount ${sampleDiag.frameCount}`);
   }
+  diagnosticsReasons.push(...crossCheckDiagnosticsSources(
+    collectDiagnosticsSources(src, report, probe, browserGateReport),
+  ));
 
   // ---- render-runs check ----
   const renderRunReasons = [];
@@ -601,12 +891,56 @@ function evaluateFinalFormGateInner(input, options) {
   // ---- recall check ----
   const recallReasons = [];
   let recallMetrics = null;
-  const expectedRuns = src.expectedRuns !== undefined ? src.expectedRuns
-    : (src.expected !== undefined ? src.expected
-      : (opts.expectedRuns !== undefined ? opts.expectedRuns : opts.expected));
-  const renderedRuns = diagnostics && Array.isArray(diagnostics.renderedRuns)
-    ? diagnostics.renderedRuns
-    : (probe && Array.isArray(probe.renderedRuns) ? probe.renderedRuns : null);
+  const expectedSources = [
+    ['input.expectedRuns', src.expectedRuns],
+    ['input.expected', src.expected],
+    ['options.expectedRuns', opts.expectedRuns],
+    ['options.expected', opts.expected],
+  ].filter(([, v]) => v !== undefined && v !== null);
+  for (let i = 1; i < expectedSources.length; i++) {
+    const a = canonicalSnapshot(expectedSources[0][1]);
+    const b = canonicalSnapshot(expectedSources[i][1]);
+    if (!a.ok || !b.ok || a.text !== b.text) {
+      recallReasons.push(`expectedRuns conflict between ${expectedSources[0][0]} and ${expectedSources[i][0]} (fail-closed)`);
+    }
+  }
+  const expectedRuns = expectedSources.length > 0 ? expectedSources[0][1] : undefined;
+
+  const renderedSources = [];
+  if (diagnostics && own(diagnostics, 'renderedRuns') && diagnostics.renderedRuns !== undefined) {
+    renderedSources.push(['diagnostics.renderedRuns', diagnostics.renderedRuns]);
+  }
+  if (probe && own(probe, 'renderedRuns') && probe.renderedRuns !== undefined) {
+    renderedSources.push(['probe.renderedRuns', probe.renderedRuns]);
+  }
+  for (const s of collectDiagnosticsSources(src, report, probe, browserGateReport)) {
+    if (isPlainObject(s.value) && own(s.value, 'renderedRuns') && s.value.renderedRuns !== undefined) {
+      const lbl = `${s.label}.renderedRuns`;
+      if (!renderedSources.some(([existing]) => existing === lbl)) renderedSources.push([lbl, s.value.renderedRuns]);
+    }
+  }
+  if (report) {
+    for (const key of ['renderedRuns', 'textRuns', 'renderedText']) {
+      if (own(report, key) && report[key] !== undefined && report[key] !== null) {
+        renderedSources.push([`sampleReport.${key}`, report[key]]);
+      }
+    }
+  }
+  for (let i = 1; i < renderedSources.length; i++) {
+    const a = canonicalSnapshot(renderedSources[0][1]);
+    const b = canonicalSnapshot(renderedSources[i][1]);
+    if (!a.ok || !b.ok || a.text !== b.text) {
+      recallReasons.push(`rendered text evidence conflict between ${renderedSources[0][0]} and ${renderedSources[i][0]} (fail-closed)`);
+      sampleReasons.push(`renderedRuns/text evidence conflict between ${renderedSources[0][0]} and ${renderedSources[i][0]} (fail-closed)`);
+    }
+  }
+  const renderedRuns = renderedSources.length > 0 && Array.isArray(renderedSources[0][1])
+    ? renderedSources[0][1]
+    : null;
+  if (renderedSources.length > 0 && !renderedRuns) {
+    recallReasons.push('renderedRuns evidence is not an array (fail-closed)');
+  }
+
   if (expectedRuns === undefined || expectedRuns === null) {
     recallReasons.push('final-form strict recall requires expectedRuns (non-empty list of expected text runs) (fail-closed)');
   } else if (!renderedRuns) {
@@ -624,6 +958,46 @@ function evaluateFinalFormGateInner(input, options) {
       missingCount: verdict.missingCount,
       falseExtraCount: verdict.falseExtraCount,
     };
+  }
+
+  if (browserGateReport && isPlainObject(browserGateReport.metrics)) {
+    const bm = browserGateReport.metrics;
+    const expectedTotalFromExpected = Array.isArray(expectedRuns)
+      ? expectedRuns.filter((item) => {
+        const t = typeof item === 'string' ? item : (isPlainObject(item) && typeof item.text === 'string' ? item.text : (isPlainObject(item) && typeof item.textContent === 'string' ? item.textContent : null));
+        return typeof t === 'string' && t.length > 0;
+      }).length
+      : null;
+    if (bm.recall !== null && bm.recall !== undefined) {
+      if (!isPlainObject(bm.recall)) {
+        recallReasons.push('browserGateReport.metrics.recall must be a plain object when present (fail-closed)');
+      } else {
+        const mr = bm.recall;
+        if (recallMetrics) {
+          for (const k of ['expectedTotal', 'renderedTotal', 'matched', 'recall', 'missingCount', 'falseExtraCount']) {
+            if (own(mr, k) && mr[k] !== null && mr[k] !== recallMetrics[k]) {
+              recallReasons.push(`browserGateReport.metrics.recall.${k} (${describeValue(mr[k])}) conflicts with recomputed recall ${describeValue(recallMetrics[k])} (fail-closed)`);
+            }
+          }
+          if (own(mr, 'missing') && Array.isArray(mr.missing)) {
+            const a = canonicalSnapshot([...mr.missing].sort());
+            const b = canonicalSnapshot([...recallMetrics.missing].sort());
+            if (!a.ok || !b.ok || a.text !== b.text) {
+              recallReasons.push('browserGateReport.metrics.recall.missing conflicts with recomputed missing list (fail-closed)');
+            }
+          }
+        }
+        if (expectedTotalFromExpected !== null && own(mr, 'expectedTotal') && mr.expectedTotal !== null
+          && mr.expectedTotal !== expectedTotalFromExpected) {
+          recallReasons.push(`browserGateReport.metrics.recall.expectedTotal (${describeValue(mr.expectedTotal)}) conflicts with expectedRuns count ${expectedTotalFromExpected} (fail-closed)`);
+        }
+      }
+    }
+    if (own(bm, 'renderedRunCount') && bm.renderedRunCount !== null && renderedRuns) {
+      if (bm.renderedRunCount !== renderedRuns.length) {
+        recallReasons.push(`browserGateReport.metrics.renderedRunCount (${describeValue(bm.renderedRunCount)}) conflicts with renderedRuns length ${renderedRuns.length} (fail-closed)`);
+      }
+    }
   }
 
   // ---- pixel check (recomputed from bytes only) ----
@@ -662,6 +1036,19 @@ function evaluateFinalFormGateInner(input, options) {
         for (const k of PIXEL_THRESHOLD_KEYS) gateThresholds[k] = pixelThresholds[k];
         const verdict = evaluatePixelGate(gateStats, gateThresholds);
         pixelReasons.push(...verdict.reasons);
+        const tileSizeRaw = src.tileSize !== undefined ? src.tileSize : opts.tileSize;
+        const tileSize = Number.isInteger(tileSizeRaw) && tileSizeRaw > 0 ? tileSizeRaw : 128;
+        if (tileSizeRaw !== undefined && (!Number.isInteger(tileSizeRaw) || tileSizeRaw <= 0)) {
+          pixelReasons.push(`tileSize must be a positive integer, got ${describeValue(tileSizeRaw)}`);
+        }
+        const visualDiff = computeVisualDiff(originalBytes, airBytes, { tolerance, tileSize });
+        const hotspotTiles = countHotspotTiles(visualDiff);
+        if (visualDiff.diffPixels !== stats.diffPixels || visualDiff.maxChannelDiff !== stats.maxChannelDiff) {
+          pixelReasons.push('internal pixel diff consistency mismatch between computeDiffStats and computeVisualDiff (fail-closed)');
+        }
+        if (Number.isInteger(resolvedThresholds.maxHotspotTiles) && hotspotTiles > resolvedThresholds.maxHotspotTiles) {
+          pixelReasons.push(`hotspot tiles ${hotspotTiles} exceeds maxHotspotTiles ${resolvedThresholds.maxHotspotTiles}`);
+        }
         pixelStats = {
           width: stats.width,
           height: stats.height,
@@ -673,7 +1060,20 @@ function evaluateFinalFormGateInner(input, options) {
           meanAbsDiff: stats.meanAbsDiff,
           inkMass: stats.inkMass,
           diffBoundingBox: stats.diffBoundingBox,
+          tileSize,
+          hotspotTiles,
         };
+        if (browserGateReport && isPlainObject(browserGateReport.metrics)
+          && browserGateReport.metrics.pixel !== null && browserGateReport.metrics.pixel !== undefined) {
+          const bpm = browserGateReport.metrics.pixel;
+          if (isPlainObject(bpm)) {
+            for (const k of ['diffPixels', 'diffRatio', 'maxChannelDiff', 'meanAbsDiff', 'inkMass', 'width', 'height']) {
+              if (own(bpm, k) && bpm[k] !== null && bpm[k] !== pixelStats[k]) {
+                pixelReasons.push(`browserGateReport.metrics.pixel.${k} (${describeValue(bpm[k])}) disagrees with recomputed pixel diff (${describeValue(pixelStats[k])})`);
+              }
+            }
+          }
+        }
         // Cross-check dimensions against screenshot evidence when supplied.
         if (screenshot && typeof screenshot.width === 'number' && screenshot.width !== stats.width) {
           pixelReasons.push(`screenshot.width ${screenshot.width} disagrees with decoded AIR PNG width ${stats.width}`);
@@ -746,7 +1146,8 @@ function evaluateFinalFormGateInner(input, options) {
  * Exit code helper for `air-final-form-gate/1`: 0 only when schema matches,
  * `pass === true && ok === true`, `failedChecks` is an empty array,
  * `reasons` is an empty array and every canonical check is present,
- * `pass === true` with an empty `reasons` array (no extra/unknown checks).
+ * `pass === true` with `status` `'evaluated'` (or omitted, never `'skipped'`)
+ * and an empty `reasons` array (no extra/unknown checks).
  */
 export function exitCodeForFinalFormGateReport(report) {
   if (!isPlainObject(report)) return 1;
@@ -778,21 +1179,63 @@ export function exitCodeForFinalFormGateReport(report) {
  * expectedRuns, recallThresholds, pixelThresholds, thresholds, tolerance,
  * modeExpect, canvasId, sampleReport, runBrowserGateArgs }`.
  */
+const RUN_FINAL_FORM_OPTION_KEYS = Object.freeze([
+  'driver', 'browserGateConfig', 'goldenPng', 'originalBytes', 'airBytes',
+  'expectedRuns', 'expected', 'recallThresholds', 'pixelThresholds', 'thresholds',
+  'tolerance', 'tileSize', 'modeExpect', 'canvasId', 'sampleReport', 'probe',
+  'gameId', 'runBrowserGateArgs',
+]);
+
 export async function runFinalFormGate(options = {}, deps = {}) {
   try {
     const opts = isPlainObject(options) ? options : {};
     const d = isPlainObject(deps) ? deps : {};
-    const runBrowserGateFn = typeof d.runBrowserGateFn === 'function' ? d.runBrowserGateFn : defaultRunBrowserGate;
+    const preReasons = [];
+    if (!isPlainObject(options)) preReasons.push(`options must be a plain object, got ${describeValue(options)}`);
+    if (!isPlainObject(deps) && deps !== undefined) preReasons.push('deps must be a plain object');
+    checkUnknownKeys(opts, RUN_FINAL_FORM_OPTION_KEYS, 'runFinalFormGate options', preReasons);
+    if (opts.browserGateConfig !== undefined && opts.browserGateConfig !== null && !isPlainObject(opts.browserGateConfig)) {
+      preReasons.push(`browserGateConfig must be a plain object, got ${describeValue(opts.browserGateConfig)}`);
+    }
     const baseConfig = isPlainObject(opts.browserGateConfig) ? opts.browserGateConfig : {};
-    const goldenInput = opts.goldenPng !== undefined ? opts.goldenPng : opts.originalBytes;
-    const rawPixelThresholds = opts.pixelThresholds !== undefined ? opts.pixelThresholds
-      : (isPlainObject(opts.thresholds) ? opts.thresholds : undefined);
+    if (isPlainObject(opts.browserGateConfig)) {
+      for (const key of Object.keys(baseConfig)) {
+        if (!BROWSER_GATE_CONFIG_KEYS.includes(key)) preReasons.push(`unknown browserGateConfig option: ${key}`);
+      }
+    }
+    const goldenInput = opts.goldenPng !== undefined ? opts.goldenPng
+      : (opts.originalBytes !== undefined ? opts.originalBytes : (baseConfig.goldenPng ?? baseConfig.golden));
+    const thresholdSources = [
+      isPlainObject(baseConfig.thresholds)
+        ? Object.fromEntries(Object.entries(baseConfig.thresholds).filter(([k]) => PIXEL_THRESHOLD_KEYS.includes(k)))
+        : baseConfig.thresholds,
+      baseConfig.pixelThresholds,
+      opts.thresholds,
+      opts.pixelThresholds,
+    ];
+    let rawPixelThresholds;
+    for (const src of thresholdSources) {
+      if (src === undefined || src === null) continue;
+      if (!isPlainObject(src)) {
+        rawPixelThresholds = src;
+        break;
+      }
+      rawPixelThresholds = { ...(isPlainObject(rawPixelThresholds) ? rawPixelThresholds : {}), ...src };
+    }
     const pixelThresholds = isPlainObject(rawPixelThresholds)
       ? Object.fromEntries(Object.entries(rawPixelThresholds).filter(([k]) => PIXEL_THRESHOLD_KEYS.includes(k)))
       : rawPixelThresholds;
+    const toleranceResolved = opts.tolerance !== undefined ? opts.tolerance
+      : (isPlainObject(rawPixelThresholds) && rawPixelThresholds.tolerance !== undefined
+        ? rawPixelThresholds.tolerance : baseConfig.pixelTolerance);
+    const expectedInput = opts.expectedRuns !== undefined ? opts.expectedRuns
+      : (opts.expected !== undefined ? opts.expected : (baseConfig.expectedRuns !== undefined ? baseConfig.expectedRuns : baseConfig.expected));
     const recallThresholds = opts.recallThresholds !== undefined
       ? opts.recallThresholds
-      : { threshold: 1, maxMissing: 0, requireNoMissing: true };
+      : (baseConfig.recallThresholds !== undefined ? baseConfig.recallThresholds
+        : { threshold: 1, maxMissing: 0, requireNoMissing: true });
+    const resolvedCanvasId = opts.canvasId !== undefined ? opts.canvasId : (baseConfig.canvasId || FINAL_FORM_SCREEN_CANVAS_ID);
+
     const config = {
       ...baseConfig,
       strictConfig: true,
@@ -803,14 +1246,19 @@ export async function runFinalFormGate(options = {}, deps = {}) {
       requireZeroConsoleErrors: true,
       ...(goldenInput !== undefined ? { goldenPng: goldenInput } : {}),
       ...(pixelThresholds !== undefined ? { pixelThresholds } : {}),
-      ...(opts.tolerance !== undefined ? { pixelTolerance: opts.tolerance } : {}),
+      ...(toleranceResolved !== undefined ? { pixelTolerance: toleranceResolved } : {}),
       recallThresholds,
-      expectedRuns: opts.expectedRuns !== undefined ? opts.expectedRuns : opts.expected,
-      ...(opts.canvasId !== undefined ? { canvasId: opts.canvasId } : {}),
+      ...(expectedInput !== undefined ? { expectedRuns: expectedInput } : {}),
+      canvasId: resolvedCanvasId,
     };
+    delete config.thresholds;
+    const runBrowserGateFn = typeof d.runBrowserGateFn === 'function' ? d.runBrowserGateFn : defaultRunBrowserGate;
+    if (preReasons.length > 0) return failClosedReport(preReasons.join('; '));
     const browserReport = await runBrowserGateFn({
       driver: opts.driver,
       config,
+      ...(expectedInput !== undefined ? { expectedRuns: expectedInput } : {}),
+      ...(goldenInput !== undefined ? { goldenPng: goldenInput } : {}),
     });
     const screenshotBytes = typeof d.screenshotBytesFn === 'function'
       ? await d.screenshotBytesFn()
@@ -820,7 +1268,7 @@ export async function runFinalFormGate(options = {}, deps = {}) {
     if (!fullProbe && isPlainObject(opts.driver) && typeof opts.driver.evaluate === 'function') {
       try {
         const rawProbe = await opts.driver.evaluate(buildBrowserProbeScript({
-          canvasId: opts.canvasId || FINAL_FORM_SCREEN_CANVAS_ID,
+          canvasId: typeof resolvedCanvasId === 'string' && resolvedCanvasId ? resolvedCanvasId : FINAL_FORM_SCREEN_CANVAS_ID,
         }));
         fullProbe = typeof rawProbe === 'string' ? JSON.parse(rawProbe) : rawProbe;
         if (!isPlainObject(fullProbe)) fullProbe = null;
@@ -842,24 +1290,25 @@ export async function runFinalFormGate(options = {}, deps = {}) {
         queryLog: zd ? zd.queryLog : undefined,
         diagnostics: browserReport && isPlainObject(browserReport.evidence) ? browserReport.evidence.diagnostics : undefined,
       };
-    return evaluateFinalFormGate({
+    const report = evaluateFinalFormGate({
       gameId: opts.gameId,
       probe: composedProbe,
       sampleReport: opts.sampleReport,
       browserGateReport: browserReport,
       goldenPng: goldenInput,
       screenshotBytes,
-      pixelThresholds: opts.pixelThresholds,
-      thresholds: opts.thresholds,
-      tolerance: opts.tolerance,
+      pixelThresholds: rawPixelThresholds,
+      tolerance: toleranceResolved,
       modeExpect: opts.modeExpect,
-      canvasId: opts.canvasId,
-      expectedRuns: opts.expectedRuns !== undefined ? opts.expectedRuns : opts.expected,
-      recallThresholds: opts.recallThresholds,
+      canvasId: opts.canvasId !== undefined ? opts.canvasId : baseConfig.canvasId,
+      expectedRuns: expectedInput,
+      recallThresholds,
+      tileSize: opts.tileSize,
       extraReasons: browserReport && browserReport.ok === false
         ? [`browser-gate failed: ${(browserReport.gates || []).filter((g) => !g || g.pass !== true).map((g) => (g && g.id) || '?').join(', ')}`]
         : [],
     });
+    return report;
   } catch (err) {
     return failClosedReport(errorMessage(err));
   }
