@@ -565,3 +565,127 @@ test('M117 table: hook table styles synthesize a UST1 tableStyles row addressed 
   assert.equal(styleRows[0][118], 1, 'style row ref word 118 addresses tableStyles row 1');
   assert.ok(Math.abs(res.nodes.get(cell).w - 80) < 1e-3);
 });
+
+// ---------------------------------------------------------------------------
+// Hook precedence / dangling stamped refs (P1-3 regressions)
+// ---------------------------------------------------------------------------
+
+test('M117 grid: explicit getGridStyle hook wins over a resolver gridTracks row', () => {
+  const words = encodeStyleRecordV2({ display: 'grid', width: 300, height: 100 });
+  words[115] = 1; // stamped resolver gridTracks ref
+  const kidA = { tag: 'DIV', nodeType: 1, childNodes: [], children: [], styleRecordV2: encodeStyleRecordV2({ display: 'block', width: 20, height: 10 }) };
+  const kidB = { tag: 'DIV', nodeType: 1, childNodes: [], children: [], styleRecordV2: encodeStyleRecordV2({ display: 'block', width: 20, height: 10 }) };
+  const root = { tag: 'DIV', nodeType: 1, childNodes: [kidA, kidB], children: [kidA, kidB], styleRecordV2: words };
+  const resolverRow = {
+    axis: 1,
+    tracks: [{ kind: 1, unit: 0, value: 0, countKind: 0, count: 0, min: null, max: null, fitValue: null, tracks: [], nameIds: [] }],
+    columnTracks: [],
+    rowTracks: [],
+  };
+  const { res, ust1, styleRows } = captureLayout(root, {
+    getStyleRecord: undefined,
+    getStyleRecordV2: (n) => n.styleRecordV2 || null,
+    styleRecordV2SideTables: { gridTracks: [resolverRow] },
+    getGridStyle: (n) => (n === root ? { gridTemplateColumns: '40px 40px', gridTemplateRows: '20px' } : null),
+  });
+  assert.equal(ust1.tables.gridTracks.length, 2, 'resolver row forwarded + hook row appended');
+  assert.equal(styleRows[0][115], 2, 'consumer ref word 115 points at the hook-synthesized row');
+  assert.ok(Math.abs(res.nodes.get(kidA).x) < 1e-3);
+  assert.ok(Math.abs(res.nodes.get(kidB).x - 40) < 1e-3, 'hook 40px column wins over resolver 100px defaults');
+});
+
+test('M117 grid: resolver gridTracks row is used when the hook yields no grid data', () => {
+  const words = encodeStyleRecordV2({ display: 'grid', width: 300, height: 100 });
+  words[115] = 1;
+  const kidA = { tag: 'DIV', nodeType: 1, childNodes: [], children: [], styleRecordV2: encodeStyleRecordV2({ display: 'block', width: 20, height: 10 }) };
+  const kidB = { tag: 'DIV', nodeType: 1, childNodes: [], children: [], styleRecordV2: encodeStyleRecordV2({ display: 'block', width: 20, height: 10 }) };
+  const root = { tag: 'DIV', nodeType: 1, childNodes: [kidA, kidB], children: [kidA, kidB], styleRecordV2: words };
+  const resolverRow = {
+    axis: 1,
+    tracks: [
+      { kind: 2, unit: 1, value: 100, countKind: 0, count: 0, min: null, max: null, fitValue: null, tracks: [], nameIds: [] },
+      { kind: 3, value: 1, unit: 0, countKind: 0, count: 0, min: null, max: null, fitValue: null, tracks: [], nameIds: [] },
+    ],
+    columnTracks: [],
+    rowTracks: [],
+  };
+  const { res, ust1, styleRows } = captureLayout(root, {
+    getStyleRecord: undefined,
+    getStyleRecordV2: (n) => n.styleRecordV2 || null,
+    styleRecordV2SideTables: { gridTracks: [resolverRow] },
+    getGridStyle: () => null,
+  });
+  assert.equal(ust1.tables.gridTracks.length, 1, 'no hook row synthesized; resolver row reused');
+  assert.equal(styleRows[0][115], 1);
+  assert.ok(Math.abs(res.nodes.get(kidA).x) < 1e-3);
+  assert.ok(Math.abs(res.nodes.get(kidB).x - 100) < 1e-3, 'resolver 100px column applied');
+});
+
+test('M117 mixed page: dangling stamped refs are neutralized instead of failing the UST1 stream', () => {
+  const rootWords = encodeStyleRecordV2({ display: 'grid', width: 300, height: 100 });
+  rootWords[115] = 1; // dangling resolver gridTracks ref (no resolver tables supplied)
+  const kidAWords = encodeStyleRecordV2({ display: 'block', width: 20, height: 10 });
+  kidAWords[110] = 1; // dangling transforms ref
+  kidAWords[114] = 1; // dangling backgroundLayers ref
+  const kidBWords = encodeStyleRecordV2({ display: 'block', width: 20, height: 10 });
+  kidBWords[118] = 1; // dangling tableStyles ref
+  kidBWords[117] = 1; // dangling textExtras ref
+  const kidA = { tag: 'DIV', nodeType: 1, childNodes: [], children: [], styleRecordV2: kidAWords };
+  const kidB = { tag: 'DIV', nodeType: 1, childNodes: [], children: [], styleRecordV2: kidBWords };
+  const root = { tag: 'DIV', nodeType: 1, childNodes: [kidA, kidB], children: [kidA, kidB], styleRecordV2: rootWords };
+  const { res, ust1, styleRows } = captureLayout(root, {
+    getStyleRecord: undefined,
+    getStyleRecordV2: (n) => n.styleRecordV2 || null,
+    getGridStyle: (n) => (n === root ? { gridTemplateColumns: '100px 1fr' } : null),
+  });
+  assert.ok(ust1, 'UST1 stream emitted for the hook-synthesized grid row');
+  assert.equal(ust1.tables.gridTracks.length, 1, 'dangling refs do not synthesize phantom rows');
+  assert.equal(styleRows[0][115], 1, 'hook grid row takes ref word 115');
+  assert.equal(styleRows[1][110], 0, 'dangling transforms ref cleared');
+  assert.equal(styleRows[1][114], 0, 'dangling backgroundLayers ref cleared');
+  assert.equal(styleRows[2][118], 0, 'dangling tableStyles ref cleared');
+  assert.equal(styleRows[2][117], 0, 'dangling textExtras ref cleared');
+  assert.ok(Math.abs(res.nodes.get(kidA).x) < 1e-3);
+  assert.ok(Math.abs(res.nodes.get(kidB).x - 100) < 1e-3, 'hook-synthesized 100px column applied');
+});
+
+test('M117 table: dangling stamped tableStyles ref falls back to hook synthesis; available resolver row wins', () => {
+  // Table row with dangling ref 118=1 and no resolver tables: hook row synthesized.
+  const tableWords = encodeStyleRecordV2({ display: 'table', width: 200 });
+  tableWords[118] = 1;
+  const cellWords = encodeStyleRecordV2({ display: 'table-cell', width: 80, height: 10 });
+  const cell = { tag: 'TD', nodeType: 1, childNodes: [], children: [], styleRecordV2: cellWords };
+  const rowWords = encodeStyleRecordV2({ display: 'block' });
+  rowWords[0] = 1; // rev1 table-row override
+  rowWords[120] = 14;
+  const rowEl = { tag: 'TR', nodeType: 1, childNodes: [cell], children: [cell], styleRecordV2: rowWords };
+  const table = { tag: 'TABLE', nodeType: 1, childNodes: [rowEl], children: [rowEl], styleRecordV2: tableWords };
+  const { res, ust1, styleRows } = captureLayout(table, {
+    getStyleRecord: undefined,
+    getStyleRecordV2: (n) => n.styleRecordV2 || null,
+    getTableStyle: (n) => (n === table ? { tableLayout: 'fixed', borderSpacing: '11px 0px' } : null),
+  });
+  assert.equal(ust1.tables.tableStyles.length, 1, 'hook tableStyles row synthesized for dangling ref');
+  assert.equal(styleRows[0][118], 1);
+  assert.ok(Math.abs(res.nodes.get(cell).x - 11) < 1e-3, 'hook border-spacing 11px applies');
+
+  // With a provided resolver tableStyles row the stamped ref is kept (base precedence).
+  const resolverTableRow = {
+    tableLayout: 2,
+    borderCollapse: 1,
+    borderSpacingX: { unit: 1, value: 5 },
+    borderSpacingY: { unit: 0, value: 0 },
+    borderSpacingCount: 1,
+    captionSide: 1,
+    emptyCells: 1,
+  };
+  const second = captureLayout(table, {
+    getStyleRecord: undefined,
+    getStyleRecordV2: (n) => n.styleRecordV2 || null,
+    styleRecordV2SideTables: { tableStyles: [resolverTableRow] },
+    getTableStyle: (n) => (n === table ? { tableLayout: 'auto', borderSpacing: '11px 0px' } : null),
+  });
+  assert.equal(second.ust1.tables.tableStyles.length, 1, 'resolver tableStyles row forwarded, no hook row');
+  assert.equal(second.styleRows[0][118], 1, 'stamped ref kept');
+  assert.ok(Math.abs(second.res.nodes.get(cell).x - 5) < 1e-3, 'resolver 5px spacing wins over hook (base precedence)');
+});

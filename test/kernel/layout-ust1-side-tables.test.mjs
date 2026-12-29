@@ -698,3 +698,153 @@ test('UST1 clear semantics: empty word slice clears the side table', async () =>
   assert.equal(relayout(api, session), ERR_OK, 'empty slice clears the UST1 side table (legacy clear semantics)');
   api.air_layout_session_free(session.handle);
 });
+
+// ---------------------------------------------------------------------------
+// UST1 length units: linear % calc resolves; ch fails closed per field
+// ---------------------------------------------------------------------------
+
+function lengthUnitTables() {
+  const tables = emptyTables();
+  tables.gridTracks = [
+    {
+      axis: 1,
+      tracks: [{ ...trackNode(T_LENGTH, { unit: 8, value: 50 }), pxTerm: 10 }],
+      columnTracks: [],
+      rowTracks: [],
+    },
+    {
+      axis: 3,
+      tracks: [trackNode(T_LENGTH, { unit: 9, value: 10 })],
+      columnTracks: [trackNode(T_LENGTH, { unit: 9, value: 10 })],
+      rowTracks: [trackNode(T_LENGTH, { unit: 1, value: 20 })],
+    },
+  ];
+  tables.tableStyles = [{
+    tableLayout: 2,
+    borderCollapse: 1,
+    borderSpacingX: { unit: 9, value: 2 },
+    borderSpacingY: { unit: 0, value: 0 },
+    borderSpacingCount: 1,
+    captionSide: 1,
+    emptyCells: 1,
+  }];
+  return tables;
+}
+
+test('UST1 length units: linear percentage calc tracks resolve (no px coercion)', async () => {
+  const api = await instantiateKernel();
+  const arena = makeArena(api);
+  arena.reserve(16384);
+  const words = ust1Words(lengthUnitTables(), [], false);
+  const styles = [
+    (a, p) => {
+      styleBase(a, p);
+      a.u32(p + W_DISPLAY * 4, DISPLAY_GRID);
+      a.u32(p + W_WIDTH_UNIT * 4, UNIT_PX);
+      a.f32(p + W_WIDTH_VALUE * 4, 300);
+      a.u32(p + W_HEIGHT_UNIT * 4, UNIT_PX);
+      a.f32(p + W_HEIGHT_VALUE * 4, 100);
+      styleWord(a, p, W_GRID_TRACKS_REF, 1);
+    },
+    (a, p) => styleBlock(a, p, null, 10),
+  ];
+  const nodes = [
+    { parent: -1, style: 0, external: 50 },
+    { parent: 0, style: 1, external: 51 },
+  ];
+  const session = writeSession(api, arena, { styles, nodes });
+  const ptr = writeSideWords(arena, words);
+  assert.equal(api.air_layout_set_side_tables(session.handle, ptr, words.length), ERR_OK);
+  assert.equal(relayout(api, session), ERR_OK);
+  const boxes = readBoxes(api, session.handle, 2);
+  // calc(50% + 10px) of the 300px grid available width = 160px.
+  assertRect(boxes.get(51), [0, 0, 160, 10], 'linear calc track column');
+  api.air_layout_session_free(session.handle);
+});
+
+test('UST1 length units: ch grid tracks fail closed per field and keep row tracks', async () => {
+  const api = await instantiateKernel();
+  const arena = makeArena(api);
+  arena.reserve(16384);
+  const words = ust1Words(lengthUnitTables(), [], false);
+  const styles = [
+    (a, p) => {
+      styleBase(a, p);
+      a.u32(p + W_DISPLAY * 4, DISPLAY_GRID);
+      a.u32(p + W_WIDTH_UNIT * 4, UNIT_PX);
+      a.f32(p + W_WIDTH_VALUE * 4, 300);
+      a.u32(p + W_HEIGHT_UNIT * 4, UNIT_PX);
+      a.f32(p + W_HEIGHT_VALUE * 4, 100);
+      styleWord(a, p, W_GRID_TRACKS_REF, 2);
+    },
+    (a, p) => styleBlock(a, p, null, 10),
+  ];
+  const nodes = [
+    { parent: -1, style: 0, external: 60 },
+    { parent: 0, style: 1, external: 61 },
+    { parent: 0, style: 1, external: 62 },
+  ];
+  const session = writeSession(api, arena, { styles, nodes });
+  const ptr = writeSideWords(arena, words);
+  assert.equal(api.air_layout_set_side_tables(session.handle, ptr, words.length), ERR_OK);
+  assert.equal(relayout(api, session), ERR_OK);
+  const boxes = readBoxes(api, session.handle, 3);
+  const first = boxes.get(61);
+  const second = boxes.get(62);
+  assert.ok(first[2] > 100, `ch column track must not coerce to a 10px fixed track (got width ${first[2]})`);
+  assertRect(first, [0, 0, 300, 10], 'ch columns dropped, auto column stretches');
+  assertRect(second, [0, 20, 300, 10], 'template rows 20px still applied');
+  api.air_layout_session_free(session.handle);
+});
+
+test('UST1 length units: ch table border-spacing fails closed per field, table styles still apply', async () => {
+  const api = await instantiateKernel();
+  const arena = makeArena(api);
+  arena.reserve(16384);
+  const words = ust1Words(lengthUnitTables(), [], false);
+  const styles = [
+    (a, p) => {
+      styleBase(a, p);
+      a.u32(p + W_DISPLAY * 4, DISPLAY_TABLE);
+      a.u32(p + W_WIDTH_UNIT * 4, UNIT_PX);
+      a.f32(p + W_WIDTH_VALUE * 4, 200);
+      styleWord(a, p, W_TABLE_STYLES_REF, 1);
+    },
+    (a, p) => {
+      styleDisplay(a, p, DISPLAY_BLOCK);
+      a.u32(p, 1); // rev1
+      styleWord(a, p, W_DISPLAY_OVERRIDE, DISPLAY_TABLE_ROW_CODE);
+    },
+    (a, p) => {
+      styleBase(a, p);
+      a.u32(p + W_DISPLAY * 4, DISPLAY_TABLE_CELL);
+      a.u32(p + W_WIDTH_UNIT * 4, UNIT_PX);
+      a.f32(p + W_WIDTH_VALUE * 4, 100);
+      a.u32(p + W_HEIGHT_UNIT * 4, UNIT_PX);
+      a.f32(p + W_HEIGHT_VALUE * 4, 10);
+    },
+    (a, p) => {
+      styleBase(a, p);
+      a.u32(p + W_DISPLAY * 4, DISPLAY_TABLE_CELL);
+      a.u32(p + W_WIDTH_UNIT * 4, UNIT_PX);
+      a.f32(p + W_WIDTH_VALUE * 4, 80);
+      a.u32(p + W_HEIGHT_UNIT * 4, UNIT_PX);
+      a.f32(p + W_HEIGHT_VALUE * 4, 10);
+    },
+  ];
+  const nodes = [
+    { parent: -1, style: 0, external: 70 },
+    { parent: 0, style: 1, external: 71 },
+    { parent: 1, style: 2, external: 72 },
+    { parent: 1, style: 3, external: 73 },
+  ];
+  const session = writeSession(api, arena, { styles, nodes });
+  const ptr = writeSideWords(arena, words);
+  assert.equal(api.air_layout_set_side_tables(session.handle, ptr, words.length), ERR_OK);
+  assert.equal(relayout(api, session), ERR_OK);
+  const boxes = readBoxes(api, session.handle, 4);
+  // ch border-spacing dropped (no spacing) while fixed table layout still applies.
+  assertRect(boxes.get(72), [0, 0, 100, 10], 'cell1 fixed layout, ch spacing dropped');
+  assertRect(boxes.get(73), [100, 0, 80, 10], 'cell2 fixed layout, ch spacing dropped');
+  api.air_layout_session_free(session.handle);
+});

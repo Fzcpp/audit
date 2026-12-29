@@ -3892,8 +3892,7 @@ impl V2AbiSession {
 
     // ---- Layout side tables (grid/table/display overrides) ----
 
-    /// 设置布局侧表（解析并校验 `air_layout_set_side_tables` word 流；空 slice 清空）。
-    /// 接受 UST1（magic `"UST1"`，按 StyleRecord v2 ref words 解析行）与 legacy AIRS
+    /// 设置布局侧表（解析并校验 `air_layout_set_side_tables` word 流；空 slice 清空）。    /// 接受 UST1（magic `"UST1"`，按 StyleRecord v2 ref words 解析行）与 legacy AIRS
     /// （magic `"AIRS"`，按 style_id 键控）。UST1 流同时校验当前 StyleTable 的 128-word
     /// 步长与全部侧表 ref words 范围（越界即拒绝）。失败时保留原侧表不变（原子提交）。
     pub fn set_side_tables_words(&mut self, words: &[u32]) -> Result<(), V2AbiError> {
@@ -3923,12 +3922,13 @@ impl V2AbiSession {
     }
 
     pub fn clear_side_tables(&mut self) {
-        if self.side_tables.len() > 0 {
+        if !self.side_tables.is_empty() {
             self.side_tables = V2SideTables::default();
             self.side_tables_gen = self.side_tables_gen.saturating_add(1);
         }
     }
 
+    /// 当前侧表条目计数（legacy AIRS：style 记录数；UST1：12 张规范表行数之和）。
     pub fn side_table_count(&self) -> usize {
         self.side_tables.len()
     }

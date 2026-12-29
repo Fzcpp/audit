@@ -5478,6 +5478,7 @@ export function createRustLayout(options = {}) {
     let layoutLegacyTransformTable = null;
     let layoutV2Transforms = null;
     let sideTableWords = new Uint32Array(0);
+    let sideTableRowCounts = null;
     {
       const gridDisplayCode = enumCodeOf(STYLE_V2_ENUM.display, 'grid');
       const inlineGridDisplayCode = enumCodeOf(STYLE_V2_ENUM.display, 'inline-grid');
@@ -5538,6 +5539,14 @@ export function createRustLayout(options = {}) {
       };
 
       // UST1 document: resolver rows first (1:1 row ids), synthesized rows appended.
+      // Resolver row counts (before synthesis) decide whether a stamped ref word is
+      // backed by forwarded resolver tables or is dangling (tables not supplied).
+      const resolverRowCounts = {};
+      for (const kind of UST1_SIDE_TABLES) {
+        resolverRowCounts[kind] = resolvedSideTables && Array.isArray(resolvedSideTables[kind])
+          ? resolvedSideTables[kind].length
+          : 0;
+      }
       const ust1 = createUst1TableBuilder();
       appendResolverUst1Tables(ust1, resolvedSideTables);
 
@@ -5657,7 +5666,12 @@ export function createRustLayout(options = {}) {
           try { gs = env.getGridStyle(node); } catch (_gridHookErr) { gs = null; }
           if (gs && typeof gs === 'object' && !Array.isArray(gs)) {
             const gridInfo = buildGridHookRow(gs, isContainer, ust1);
-            if (gridInfo.gridRow !== null && (words[V2_REF_WORD.GRID_TRACKS] >>> 0) === 0) {
+            // Explicit/hook grid data wins over a resolver side-table row (base
+            // precedence: grid side styles historically came from getGridStyle).
+            // When the hook yields nothing the stamped ref word 115 is kept (it
+            // resolves against the forwarded resolver gridTracks table, or is
+            // neutralized later if the row is unavailable).
+            if (gridInfo.gridRow !== null) {
               mutableWords()[V2_REF_WORD.GRID_TRACKS] = ust1PushRow(ust1, "gridTracks", gridInfo.gridRow);
             }
             if (isContainer) {
@@ -5723,15 +5737,22 @@ export function createRustLayout(options = {}) {
           || v2Display === tableDisplayCode
           || v2Display === inlineTableDisplayCode
           || v2Display === tableCellDisplayCode;
-        if (isTableish && (words[V2_REF_WORD.TABLE_STYLES] >>> 0) === 0) {
-          const tableCtx = {
-            fontSize: info.snapshot && Number.isFinite(info.snapshot.fontSize) ? info.snapshot.fontSize : 16,
-            rootFontSize,
-            viewport: tableCtxViewport,
-          };
-          const tableRow = collectUst1TableHookRow(node, info.record, env, tableCtx);
-          if (tableRow !== null) {
-            mutableWords()[V2_REF_WORD.TABLE_STYLES] = ust1PushRow(ust1, "tableStyles", tableRow);
+        if (isTableish) {
+          const tableRef = words[V2_REF_WORD.TABLE_STYLES] >>> 0;
+          // Base precedence: a resolver tableStyles row referenced by word 118 wins
+          // when its table was forwarded; otherwise (ref 0 or dangling ref whose
+          // table was not supplied) synthesize from the legacy hook/style channels.
+          const resolverHasTableRow = tableRef !== 0 && tableRef <= resolverRowCounts.tableStyles;
+          if (!resolverHasTableRow) {
+            const tableCtx = {
+              fontSize: info.snapshot && Number.isFinite(info.snapshot.fontSize) ? info.snapshot.fontSize : 16,
+              rootFontSize,
+              viewport: tableCtxViewport,
+            };
+            const tableRow = collectUst1TableHookRow(node, info.record, env, tableCtx);
+            if (tableRow !== null) {
+              mutableWords()[V2_REF_WORD.TABLE_STYLES] = ust1PushRow(ust1, "tableStyles", tableRow);
+            }
           }
         }
         let declaredOverflow = rev1TextOverflowMode(words);
@@ -5770,6 +5791,7 @@ export function createRustLayout(options = {}) {
         if (patched) info.words = words;
       }
       sideTableWords = encodeUst1SideTableWords(ust1);
+      sideTableRowCounts = UST1_SIDE_TABLES.map((kind) => ust1.tables[kind].length);
     }
 
     // 3. Text runs (real text nodes first, then pseudo content texts).
@@ -5978,6 +6000,29 @@ export function createRustLayout(options = {}) {
       };
       for (let row = 0; row < n; row += 1) meta[row].words = foldViewportUnits(foldRem(meta[row].words));
       for (let i = 0; i < pseudoSpecs.length; i += 1) pseudoSpecs[i].words = foldViewportUnits(foldRem(pseudoSpecs[i].words));
+    }
+
+    // 5a-bis. Neutralize dangling side-table ref words. Stamped StyleRecord v2 rows
+    // may reference resolver side-table rows that were not forwarded into this
+    // call's UST1 stream (resolver tables absent/partial, e.g. records resolved via
+    // resolveTree with only hook layout options). The kernel validates every ref
+    // word 108..119 against the decoded tables fail-closed, so a single dangling
+    // ref would otherwise reject the whole side-table stream.
+    if (sideTableRowCounts) {
+      const sanitizeSideRefs = (words) => {
+        let copy = null;
+        for (let i = 0; i < UST1_SIDE_TABLES.length; i += 1) {
+          const refWord = 108 + i;
+          const ref = words[refWord] >>> 0;
+          if (ref !== 0 && ref > sideTableRowCounts[i]) {
+            if (!copy) copy = words.slice(0, STYLE_WORDS);
+            copy[refWord] = 0;
+          }
+        }
+        return copy || words;
+      };
+      for (let row = 0; row < n; row += 1) meta[row].words = sanitizeSideRefs(meta[row].words);
+      for (let i = 0; i < pseudoSpecs.length; i += 1) pseudoSpecs[i].words = sanitizeSideRefs(pseudoSpecs[i].words);
     }
 
     // 5b. Incremental submission over the persistent Rust session: when the

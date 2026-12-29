@@ -219,6 +219,12 @@ pub(crate) const SIDE_UNIT_EM: u32 = 3;
 pub(crate) const SIDE_UNIT_REM: u32 = 4;
 pub(crate) const SIDE_UNIT_VW: u32 = 5;
 pub(crate) const SIDE_UNIT_VH: u32 = 6;
+/// UST1/ASV2 length unit 8: linear percentage calc (`value` = percentage
+/// coefficient, `px_term` = constant px; CSS `calc(value% + pxTerm px)`).
+const SIDE_UNIT_LINEAR: u32 = 8;
+/// UST1/ASV2 length unit 9: `ch` (needs a `ch` glyph advance the grid track
+/// parser does not receive; fail closed per field instead of coercing).
+const SIDE_UNIT_CH: u32 = 9;
 
 pub(crate) const SIDE_REPEAT_INTEGER: u32 = 1;
 pub(crate) const SIDE_REPEAT_AUTO_FILL: u32 = 2;
@@ -254,6 +260,8 @@ pub(crate) enum SideTableError {
     /// UST1 stream rejected by the strict fail-closed codec (bad magic/checksum/
     /// directory/refs/rows/strings/canonical rules).
     Ust1Invalid,
+    /// UST1 stream exceeds the codec's 64 MiB word-count cap.
+    Ust1TooLarge,
     /// Style table word length is not a multiple of the layout stride (128 words).
     LayoutStrideMismatch,
     /// A StyleRecord v2 side-table ref word points past the UST1 table row count
@@ -285,6 +293,7 @@ impl SideTableError {
             SideTableError::Ust1Invalid => 18,
             SideTableError::LayoutStrideMismatch => 19,
             SideTableError::RefOutOfRange(_) => 20,
+            SideTableError::Ust1TooLarge => 21,
         }
     }
 }
@@ -386,6 +395,8 @@ impl V2SideTables {
         matches!(self, V2SideTables::Ust1(_))
     }
 
+    /// Number of side-table entries (legacy AIRS: style-record count; UST1: total
+    /// row count across all 12 canonical tables).
     pub(crate) fn len(&self) -> usize {
         match self {
             V2SideTables::Airs(styles) => styles.len(),
@@ -406,6 +417,16 @@ impl V2SideTables {
                 hash
             }
             V2SideTables::Ust1(side) => side.state_hash,
+        }
+    }
+
+    /// Whether the side table carries no rows/records (used by `clear_side_tables`
+    /// to avoid a needless generation bump).
+    pub(crate) fn is_empty(&self) -> bool {        match self {
+            V2SideTables::Airs(styles) => styles.is_empty(),
+            V2SideTables::Ust1(side) => {
+                side.document.tables.is_empty() && side.document.strings.is_empty()
+            }
         }
     }
 
@@ -500,7 +521,7 @@ impl V2SideTables {
     ) -> Option<V2SideStyle> {
         match self {
             V2SideTables::Airs(styles) => styles.get(&style_id).cloned(),
-            V2SideTables::Ust1(side) => ust1_side_style(&side.document, words),
+            V2SideTables::Ust1(side) => Some(ust1_side_style(&side.document, words)),
         }
     }
 
@@ -592,10 +613,10 @@ fn map_ust1_error(error: audit_ust1::Ust1Error) -> SideTableError {
         | Ust1Error::TruncatedTableDirectory
         | Ust1Error::Truncated { .. }
         | Ust1Error::TotalWordsMismatch { .. }
-        | Ust1Error::WordCountOverflow { .. }
         | Ust1Error::RowCountOverflow { .. }
         | Ust1Error::StringPoolSizeMismatch { .. }
         | Ust1Error::StringCountMismatch { .. } => SideTableError::Ust1Truncated,
+        Ust1Error::WordCountOverflow { .. } => SideTableError::Ust1TooLarge,
         _ => SideTableError::Ust1Invalid,
     }
 }
@@ -611,7 +632,7 @@ fn hash_raw_words(words: &[u32]) -> u64 {
 
 fn decode_ust1_words(words: &[u32]) -> Result<V2SideTables, SideTableError> {
     if words.len() > audit_ust1::UST1_MAX_WORDS {
-        return Err(SideTableError::Ust1Truncated);
+        return Err(SideTableError::Ust1TooLarge);
     }
     let mut bytes = Vec::with_capacity(words.len() * 4);
     for &word in words {
@@ -696,6 +717,37 @@ fn push_ust1_f32(out: &mut String, value: f32) {
     let _ = write!(out, "{}", normalized);
 }
 
+/// Render a UST1 linear length (`unit == 8`: `value` = percentage coefficient,
+/// `px_term` = constant px) as a CSS expression the grid track parser resolves
+/// through `style::resolved` (`eval_math` with the grid available width).
+fn write_ust1_linear_calc(out: &mut String, value: f32, px_term: f32) -> bool {
+    if !value.is_finite() || !px_term.is_finite() {
+        return false;
+    }
+    if px_term == 0.0 {
+        push_ust1_f32(out, value);
+        out.push('%');
+        return true;
+    }
+    if value == 0.0 {
+        push_ust1_f32(out, px_term);
+        out.push_str("px");
+        return true;
+    }
+    out.push_str("calc(");
+    push_ust1_f32(out, value);
+    out.push('%');
+    if px_term >= 0.0 {
+        out.push_str(" + ");
+        push_ust1_f32(out, px_term);
+    } else {
+        out.push_str(" - ");
+        push_ust1_f32(out, -px_term);
+    }
+    out.push_str("px)");
+    true
+}
+
 /// Render a UST1 `TrackNode` as the same canonical track text the AIRS decoder
 /// produces, so the layout engine sees identical raw CSS strings on both paths.
 fn write_ust1_track_node(
@@ -717,8 +769,26 @@ fn write_ust1_track_node(
             if !node.value.is_finite() {
                 return false;
             }
-            push_ust1_f32(out, node.value);
-            out.push_str(ust1_unit_suffix(node.unit).unwrap_or("px"));
+            if node.unit == SIDE_UNIT_LINEAR {
+                // Linear percentage calc: resolve via calc(pct% + px) instead of
+                // coercing to px.
+                if !write_ust1_linear_calc(out, node.value, node.px_term) {
+                    return false;
+                }
+            } else if node.unit == SIDE_UNIT_CH
+                || node.unit == SIDE_UNIT_VW
+                || node.unit == SIDE_UNIT_VH
+            {
+                // ch (no glyph advance) and viewport units (grid parser receives the
+                // container width, not the viewport) cannot be resolved exactly by the
+                // grid track parser; fail closed for this field instead of yielding 0px.
+                return false;
+            } else if let Some(suffix) = ust1_unit_suffix(node.unit) {
+                push_ust1_f32(out, node.value);
+                out.push_str(suffix);
+            } else {
+                return false;
+            }
         }
         SIDE_TRACK_KIND_FR => {
             if !node.value.is_finite() {
@@ -855,25 +925,27 @@ fn ust1_auto_flow_text(bits: u32) -> Option<String> {
     Some(out)
 }
 
-fn ust1_grid_side(doc: &Ust1Document, row: &Ust1GridTracksRow) -> Option<V2GridSide> {
+/// Component-wise track list rendering: an unresolvable track list (e.g. a `ch`
+/// unit) drops only that grid field instead of the whole side style.
+fn ust1_grid_side(doc: &Ust1Document, row: &Ust1GridTracksRow) -> V2GridSide {
+    let mut grid = V2GridSide::default();
     let (columns, rows): (&[Ust1TrackNode], &[Ust1TrackNode]) = match row.axis {
         UST1_GRID_AXIS_COLUMNS => (&row.tracks, &[]),
         UST1_GRID_AXIS_ROWS => (&[], &row.tracks),
         UST1_GRID_AXIS_BOTH => (&row.column_tracks, &row.row_tracks),
-        _ => return None,
+        _ => return grid,
     };
-    let mut grid = V2GridSide::default();
     if !columns.is_empty() {
-        grid.template_columns = Some(ust1_track_list_text(doc, columns)?);
+        grid.template_columns = ust1_track_list_text(doc, columns);
     }
     if !rows.is_empty() {
-        grid.template_rows = Some(ust1_track_list_text(doc, rows)?);
+        grid.template_rows = ust1_track_list_text(doc, rows);
     }
     if !row.auto_columns.is_empty() {
-        grid.auto_columns = Some(ust1_track_list_text(doc, &row.auto_columns)?);
+        grid.auto_columns = ust1_track_list_text(doc, &row.auto_columns);
     }
     if !row.auto_rows.is_empty() {
-        grid.auto_rows = Some(ust1_track_list_text(doc, &row.auto_rows)?);
+        grid.auto_rows = ust1_track_list_text(doc, &row.auto_rows);
     }
     if let Some(flow) = ust1_auto_flow_text(row.auto_flow) {
         grid.auto_flow = Some(flow);
@@ -882,44 +954,55 @@ fn ust1_grid_side(doc: &Ust1Document, row: &Ust1GridTracksRow) -> Option<V2GridS
     grid.column_end = ust1_grid_line_text(doc, &row.column_end);
     grid.row_start = ust1_grid_line_text(doc, &row.row_start);
     grid.row_end = ust1_grid_line_text(doc, &row.row_end);
-    Some(grid)
+    grid
 }
 
-fn ust1_length_text(len: &Ust1Length) -> Option<String> {
+/// Render one border-spacing component only for units the table spacing resolver
+/// resolves exactly from its `(cw, font, ch)` inputs: px and em. Other units
+/// (rem ignores a non-16 root font, vw/vh have no viewport, ch has no glyph
+/// advance) fail closed for the border-spacing field instead of miscomputing.
+fn ust1_border_spacing_length_text(len: &Ust1Length) -> Option<String> {
     if len.unit == 0 || !len.value.is_finite() || len.value < 0.0 {
         return None;
     }
+    let suffix = match len.unit {
+        SIDE_UNIT_PX => "px",
+        SIDE_UNIT_EM => "em",
+        _ => return None,
+    };
     let mut out = String::new();
     push_ust1_f32(&mut out, len.value);
-    out.push_str(ust1_unit_suffix(len.unit)?);
+    out.push_str(suffix);
     Some(out)
 }
 
-fn ust1_border_spacing_text(row: &Ust1TableStylesRow) -> Result<Option<String>, ()> {
+fn ust1_border_spacing_text(row: &Ust1TableStylesRow) -> Option<String> {
     if row.border_spacing_count == 0 || row.border_spacing_x.unit == 0 {
-        return Ok(None);
+        return None;
     }
-    let x = ust1_length_text(&row.border_spacing_x).ok_or(())?;
+    let x = ust1_border_spacing_length_text(&row.border_spacing_x)?;
     if row.border_spacing_count >= 2 && row.border_spacing_y.unit != 0 {
-        let y = ust1_length_text(&row.border_spacing_y).ok_or(())?;
-        Ok(Some(format!("{x} {y}")))
+        let y = ust1_border_spacing_length_text(&row.border_spacing_y)?;
+        Some(format!("{x} {y}"))
     } else {
-        Ok(Some(x))
+        Some(x)
     }
 }
 
-fn ust1_table_side(row: &Ust1TableStylesRow) -> Option<V2TableSide> {
+/// Table side conversion is field-wise fail-closed: an unknown enum / unsupported
+/// border-spacing unit omits only that field; other table fields still apply.
+fn ust1_table_side(row: &Ust1TableStylesRow) -> V2TableSide {
     let table_layout = match row.table_layout {
         0 => None,
         1 => Some("auto"),
         2 => Some("fixed"),
-        _ => return None,
+        _ => None,
     };
     let border_collapse = match row.border_collapse {
         0 => None,
         1 => Some("separate"),
         2 => Some("collapse"),
-        _ => return None,
+        _ => None,
     };
     let caption_side = match row.caption_side {
         0 => None,
@@ -927,34 +1010,33 @@ fn ust1_table_side(row: &Ust1TableStylesRow) -> Option<V2TableSide> {
         2 => Some("bottom"),
         3 => Some("left"),
         4 => Some("right"),
-        _ => return None,
+        _ => None,
     };
     let empty_cells = match row.empty_cells {
         0 => None,
         1 => Some("show"),
         2 => Some("hide"),
-        _ => return None,
+        _ => None,
     };
-    let border_spacing = ust1_border_spacing_text(row).ok()?;
-    Some(V2TableSide {
+    V2TableSide {
         table_layout,
         border_collapse,
-        border_spacing,
+        border_spacing: ust1_border_spacing_text(row),
         caption_side,
         empty_cells,
-    })
+    }
 }
 
-fn ust1_side_style(doc: &Ust1Document, words: &[u32]) -> Option<V2SideStyle> {
+fn ust1_side_style(doc: &Ust1Document, words: &[u32]) -> V2SideStyle {
     let mut style = V2SideStyle::default();
     if let Some(row) = ust1_transform_row(doc, words) {
         style.transform_pct_flags = ust1_transform_pct_flags(row);
     }
     if let Some(row) = ust1_grid_row(doc, words) {
-        style.grid = ust1_grid_side(doc, row)?;
+        style.grid = ust1_grid_side(doc, row);
     }
     if let Some(row) = ust1_table_styles_row(doc, words) {
-        style.table = ust1_table_side(row)?;
+        style.table = ust1_table_side(row);
     }
     #[cfg(feature = "abi-v2")]
     if let Some(row) = ust1_text_extras_row(doc, words) {
@@ -962,7 +1044,7 @@ fn ust1_side_style(doc: &Ust1Document, words: &[u32]) -> Option<V2SideStyle> {
             style.font_variant_numeric_mask = Some(row.font_variant_numeric_mask);
         }
     }
-    Some(style)
+    style
 }
 
 const SIDE_HASH_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
@@ -2157,6 +2239,141 @@ mod tests {
         );
         // AIRS side tables are keyed by style_id and impose no ref validation.
         assert!(V2SideTables::default().validate_ust1_refs(&odd).is_ok());
+    }
+
+    #[test]
+    fn ust1_length_units_linear_resolve_and_ch_rem_fail_closed_per_field() {
+        use audit_ust1::SideTables as Ust1SideTables;
+        fn track_len(unit: u32, value: f32, px_term: f32) -> Ust1TrackNode {
+            Ust1TrackNode {
+                kind: 2,
+                unit,
+                value,
+                px_term,
+                ..Ust1TrackNode::simple(2)
+            }
+        }
+        let linear_pos = track_len(SIDE_UNIT_LINEAR, 50.0, 10.0);
+        let linear_neg = track_len(SIDE_UNIT_LINEAR, 25.0, -5.0);
+        let linear_px = track_len(SIDE_UNIT_LINEAR, 0.0, 10.0);
+        let linear_pct = track_len(SIDE_UNIT_LINEAR, 50.0, 0.0);
+        let ch = track_len(SIDE_UNIT_CH, 10.0, 0.0);
+        let grid_tracks = vec![
+            Ust1GridTracksRow {
+                axis: 1,
+                tracks: vec![linear_pos],
+                ..Ust1GridTracksRow::default()
+            },
+            Ust1GridTracksRow {
+                axis: 1,
+                tracks: vec![linear_neg],
+                ..Ust1GridTracksRow::default()
+            },
+            Ust1GridTracksRow {
+                axis: 1,
+                tracks: vec![linear_px],
+                ..Ust1GridTracksRow::default()
+            },
+            Ust1GridTracksRow {
+                axis: 1,
+                tracks: vec![linear_pct],
+                ..Ust1GridTracksRow::default()
+            },
+            Ust1GridTracksRow {
+                // columns use ch (unsupported for the grid parser), rows stay px:
+                // only the template_columns field is dropped.
+                axis: 3,
+                tracks: vec![ch.clone()],
+                column_tracks: vec![ch.clone()],
+                row_tracks: vec![ust1_track_len(SIDE_UNIT_PX, 20.0)],
+                ..Ust1GridTracksRow::default()
+            },
+            Ust1GridTracksRow {
+                axis: 1,
+                tracks: vec![ch.clone(), ust1_track_len(SIDE_UNIT_PX, 40.0)],
+                auto_flow: 2,
+                grid_flags: 1,
+                ..Ust1GridTracksRow::default()
+            },
+        ];
+        let table_styles = vec![
+            Ust1TableStylesRow {
+                table_layout: 2,
+                border_collapse: 2,
+                border_spacing_x: Ust1Length::new(SIDE_UNIT_CH, 2.0, 0.0),
+                border_spacing_y: Ust1Length::new(SIDE_UNIT_CH, 3.0, 0.0),
+                border_spacing_count: 2,
+                caption_side: 2,
+                empty_cells: 1,
+            },
+            Ust1TableStylesRow {
+                table_layout: 1,
+                border_collapse: 1,
+                border_spacing_x: Ust1Length::new(SIDE_UNIT_EM, 2.0, 0.0),
+                border_spacing_y: Ust1Length::new(0, 0.0, 0.0),
+                border_spacing_count: 1,
+                caption_side: 1,
+                empty_cells: 2,
+            },
+            Ust1TableStylesRow {
+                table_layout: 2,
+                border_collapse: 1,
+                border_spacing_x: Ust1Length::new(SIDE_UNIT_REM, 1.0, 0.0),
+                border_spacing_y: Ust1Length::new(0, 0.0, 0.0),
+                border_spacing_count: 1,
+                caption_side: 1,
+                empty_cells: 1,
+            },
+        ];
+        let doc = Ust1Document {
+            style_count: 0,
+            strings: vec![],
+            tables: Ust1SideTables {
+                grid_tracks,
+                table_styles,
+                ..Ust1SideTables::default()
+            },
+        };
+        let tables = parse_side_tables_words(&ust1_words_from_doc(&doc, false)).expect("UST1 decodes");
+
+        let grid_of = |grid_ref: u32| tables
+            .side_style_for_words(0, &style_words_with_refs(0, grid_ref, 0))
+            .expect("ust1 resolves")
+            .grid;
+        assert_eq!(grid_of(1).template_columns.as_deref(), Some("calc(50% + 10px)"));
+        assert_eq!(grid_of(2).template_columns.as_deref(), Some("calc(25% - 5px)"));
+        assert_eq!(grid_of(3).template_columns.as_deref(), Some("10px"));
+        assert_eq!(grid_of(4).template_columns.as_deref(), Some("50%"));
+        let mixed = grid_of(5);
+        assert_eq!(mixed.template_columns, None, "ch column track fails closed for template_columns only");
+        assert_eq!(mixed.template_rows.as_deref(), Some("20px"), "row tracks still render");
+        let ch_list = grid_of(6);
+        assert_eq!(ch_list.template_columns, None, "a ch track drops the whole track list field");
+        assert_eq!(ch_list.auto_flow.as_deref(), Some("column"), "other grid fields still apply");
+
+        let table_of = |table_ref: u32| tables
+            .side_style_for_words(0, &style_words_with_refs(0, 0, table_ref))
+            .expect("ust1 resolves")
+            .table;
+        let ch_table = table_of(1);
+        assert_eq!(ch_table.table_layout, Some("fixed"));
+        assert_eq!(ch_table.border_collapse, Some("collapse"));
+        assert_eq!(ch_table.caption_side, Some("bottom"));
+        assert_eq!(ch_table.empty_cells, Some("show"));
+        assert_eq!(ch_table.border_spacing, None, "ch border-spacing fails closed per field");
+        assert_eq!(table_of(2).border_spacing.as_deref(), Some("2em"));
+        let rem_table = table_of(3);
+        assert_eq!(rem_table.border_spacing, None, "rem border-spacing fails closed per field");
+        assert_eq!(rem_table.table_layout, Some("fixed"), "other table fields survive unsupported unit");
+
+        // Grid and table rows on the same style: an unsupported ch track / spacing
+        // must not drop the other side family.
+        let both = tables
+            .side_style_for_words(0, &style_words_with_refs(0, 5, 1))
+            .expect("ust1 resolves");
+        assert_eq!(both.grid.template_rows.as_deref(), Some("20px"));
+        assert_eq!(both.table.table_layout, Some("fixed"));
+        assert_eq!(both.table.border_spacing, None);
     }
 }
 
