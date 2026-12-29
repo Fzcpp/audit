@@ -481,6 +481,18 @@ fn style_decode_edge_cases_fail_closed() {
             assert_eq!(decoded.side_ref_feature, None, "word 111");
             continue;
         }
+        #[cfg(feature = "abi-v2")]
+        if w == 109 {
+            assert_eq!(decoded.shadow_ref, Some(7), "word 109 is the shadow ref");
+            assert_eq!(decoded.side_ref_feature, None, "word 109");
+            continue;
+        }
+        #[cfg(feature = "abi-v2")]
+        if w == 114 {
+            assert_eq!(decoded.background_layers_ref, Some(7), "word 114 is the backgroundLayers ref");
+            assert_eq!(decoded.side_ref_feature, None, "word 114");
+            continue;
+        }
         assert_eq!(decoded.side_ref_feature, Some((w - 108 + 1) as u32), "word {w}");
     }
     let mut row = valid_style_row();
@@ -493,11 +505,20 @@ fn style_decode_edge_cases_fail_closed() {
         row[108] = sentinel;
         row[110] = sentinel;
         row[111] = sentinel;
+        #[cfg(feature = "abi-v2")]
+        {
+            row[109] = sentinel;
+            row[114] = sentinel;
+        }
         let decoded = decode_style(&row).unwrap();
         assert_eq!(decoded.gradient_ref, None);
         assert_eq!(decoded.transform_ref, None);
         #[cfg(feature = "abi-v2")]
         assert_eq!(decoded.clip_shape_ref, None);
+        #[cfg(feature = "abi-v2")]
+        assert_eq!(decoded.shadow_ref, None);
+        #[cfg(feature = "abi-v2")]
+        assert_eq!(decoded.background_layers_ref, None);
         #[cfg(not(feature = "abi-v2"))]
         assert_eq!(decoded.side_ref_feature, if sentinel == 0 { None } else { Some(4) });
     }

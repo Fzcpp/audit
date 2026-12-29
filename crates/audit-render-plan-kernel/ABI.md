@@ -195,7 +195,9 @@ the plan interns no stops). The parity harness maps a 0-based JS
      validate their transform row fail-closed, mirroring the gradient row
      behavior.
 3. **Box paint** (`paintBoxSurface` combined path, no shadows / background
-   layers / images / filters):
+   layers / images / filters in the v1 slice; shadows and gradient
+   backgroundLayers are enabled under Cargo feature `abi-v2`, see "ABI v2"
+   below):
    - `borderVisible = borderWidth > 0 && borderStyle != none && borderColor.a > 0`
    - `bgVisible = bgColor.a > 0`; combined BOX item role `background` (or
      `border` when only the border is visible); when a legacy `GRAD_REF`
@@ -290,13 +292,17 @@ Handle table is a thread-local `RefCell<Vec<Option<RenderSession>>>`; handle
 - Statuses: 0 OK, 1 INVALID_HANDLE, 2 PROTOCOL_ERROR, 3 UNSUPPORTED_FEATURE,
   4 INVALID_ARGUMENT.
 - Unsupported feature codes: 1 = gradient ref (word 108) without any staged
-  gradient rows (pre-slice fail-closed behavior), 2 = shadow (word 109),
-  3 = transform ref (word 110) without any staged transform rows (pre-slice
-  fail-closed behavior; supported when transform rows are staged),
-  4..12 = SideRef words 111..119 (clipShape, filter, backdropFilter,
-  bgLayers, gridTracks, animations, textExtras, tableStyle, images),
-  13 = non-px border width unit, 14 = unknown enum/kind,
-  15 = visibility hidden/collapse.
+  gradient rows (pre-slice fail-closed behavior), 2 = shadow (word 109) with
+  no staged shadow rows or with text-shadow layers (box layers are supported
+  under `abi-v2` when shadow rows are staged), 3 = transform ref (word 110)
+  without any staged transform rows (pre-slice fail-closed behavior; supported
+  when transform rows are staged), 4 = clipShapes ref (word 111) with no
+  staged rows / unsupported clip kind, 5 = filter ref (word 112), 6 =
+  backdropFilter ref (word 113), 7 = backgroundLayers ref (word 114) with no
+  staged rows or an unsupported layer kind/gradient (gradient layers are
+  supported under `abi-v2`), 8..12 = SideRef words 115..119 (gridTracks,
+  animations, textExtras, tableStyle, images), 13 = non-px border width unit,
+  14 = unknown enum/kind, 15 = visibility hidden/collapse.
 - Protocol error codes added in v2: `gradient-ref-out-of-range`,
   `gradient-row-invalid`, `gradient-descriptor-invalid`,
   `gradient-stop-range-out-of-bounds`, `gradient-stop-row-invalid`.
@@ -491,35 +497,44 @@ record or the already-resolved pure-translation matrix, and set
 These are not implemented and must fail closed or be supplied by a later
 slice; they are listed so no caller mistakes the prototype for full parity:
 
-- **Plan features**: multi-layer background gradients (`backgroundLayers`,
-  word 114, feature 7), conic gradients (kernel gradient rows only carry
-  linear/radial), gradient descriptors outside the CSS Images 3 keyword /
-  `px` / `%` grammar (e.g. `em`/`rem`/`calc`), `descriptor` strings that are
-  not ASCII, percent/string stop positions (adapter-level normalization),
-  box/text shadows, background images / `TEXTURE_QUAD` / `SVG_QUAD`,
-  object-fit, backdrop blur, element filters, group markers (`mixBlendMode` /
-  `isolation` / opacity group FBO semantics — opacity always multiplies per
-  item), 3D/perspective transforms or matrix decomposition (the transform row
-  carries a 2D affine `[a, b, c, d, tx, ty]` only; percent `translate`
-  coefficients resolve against the box, other percentage units stay
-  adapter-normalized), `transform-origin` supplied without any transform side
-  row (the kernel only reads origins through word 110 rows; see item 2c),
-  clip-path shapes / clip table (`ClipShapeTableBuilder`
-  /`packed.clipTable` stays fail-closed via word 111 feature 4; rectangular
-  clips remain per-instance `aClipRect` like JS), pseudo elements, selection
-  highlights, text decorations, ellipsis, text fill / background-clip:text,
-  text gradients, text-shadow, style-level `-webkit-text-stroke` (only glyph
-  row strokes are supported), animations/transitions sampling, ellipsis.
+- **Plan features**: text shadows (`text-shadow` layers in shadow rows target
+  text/combined fail closed feature 2; glyph items carry no `textShadow`
+  metadata), repeating background-layer gradients and url/image background
+  layers (`backgroundLayers` kinds 3/4, image layers; feature 7), conic
+  gradients (kernel gradient rows only carry linear/radial), gradient
+  descriptors outside the CSS Images 3 keyword / `px` / `%` grammar (e.g.
+  `em`/`rem`/`calc`), `descriptor` strings that are not ASCII, percent/string
+  stop positions (adapter-level normalization), background images /
+  `TEXTURE_QUAD` / `SVG_QUAD`, object-fit, backdrop blur, element filters,
+  group markers (`mixBlendMode` / `isolation` / opacity group FBO semantics —
+  opacity always multiplies per item), 3D/perspective transforms or matrix
+  decomposition (the transform row carries a 2D affine
+  `[a, b, c, d, tx, ty]` only; percent `translate` coefficients resolve
+  against the box, other percentage units stay adapter-normalized),
+  `transform-origin` supplied without any transform side row (the kernel only
+  reads origins through word 110 rows; see item 2c), clip-path shapes / clip
+  table (`ClipShapeTableBuilder` /`packed.clipTable` stays fail-closed via
+  word 111 feature 4; rectangular clips remain per-instance `aClipRect` like
+  JS), pseudo elements, selection highlights, text decorations, ellipsis, text
+  fill / background-clip:text, text gradients, style-level
+  `-webkit-text-stroke` (only glyph row strokes are supported),
+  animations/transitions sampling, ellipsis.
 - **Style inputs**: percent/em/rem/etc. border widths (fail closed with
   feature 13), percentage/raw border radius (numeric px only), `visibility:
-  hidden/collapse` (feature 15), SideRef tables 109 and 111..119 (features
-  2 and 4..12; word 110 transform is supported as item 2c), box extras fields
+  hidden/collapse` (feature 15), SideRef tables 112/113 and 115..119 (features
+  5/6 and 8..12; under `abi-v2` words 108 gradient, 109 shadow, 110 transform,
+  111 clipShapes and 114 backgroundLayers are consumed), box extras fields
   not present in the 128-word v2 record (mix-blend, isolation, clip-path,
   filter, transform-origin tokens, text-decoration, etc.).
   Gradient refs: inline gradient objects are adapter-interned rows; the
   kernel's `auxHandle` is the resolver handle (`word 108 - 1`), not `-1`.
   Transform refs: transform records are adapter-interned transform rows
   (word 110 = row id + 1); `transform-origin` must be carried in that row.
+  Shadow refs: box-shadow rows are adapter-interned UST1 shadow rows (word 109
+  = row id + 1); text-shadow layers are outside the slice (feature 2).
+  Background layer refs: UST1 backgroundLayers rows (word 114 = row id + 1)
+  support non-repeating gradient layers only; url/image/color/text layers
+  fail closed feature 7.
 - **Text**: text-only runs without glyphs emit nothing; `textRuns`,
   `textDecorations`, `selectionHighlights` mirrors are not produced; run text
   string is not carried; inherited style-level text stroke and run-level
@@ -539,8 +554,10 @@ slice; they are listed so no caller mistakes the prototype for full parity:
   version (e.g. builder reuse across frames) are not modelled.
 - **Instance/batch prep**: no clip table (`clipRect` only; `packed.clipTable`
   is produced by JS only for resolved clip-path geometry, which stays fail
-  closed here), no multi-layer gradient table entries, no draw-plan filtering
-  (`createDrawRenderPlan` markers), no shadow/per-side instance expansion, no
+  closed here), no draw-plan filtering
+  (`createDrawRenderPlan` markers; shadow and backgroundLayers gradient items
+  are ordinary drawable items in the identity draw map), no per-side instance
+  expansion, no
   renderer-side canonicalization/repack, no `meta` program/texture/scissor
   resolution (batch keys are the default-options subset), no incremental dirty
   ranges / persistent double-buffer diff (every `build` is a full rebuild;
@@ -667,15 +684,21 @@ count stays 46 (43 functions + `memory` / `__data_end` / `__heap_base`) with 0
 imports and unchanged signatures.
 
 M206 (Phase 4 render ABI v2, 2026-12-30) adds the additive exports behind
-Cargo feature `abi-v2` (default off) — see "ABI v2" below. The committed
-feature-off `dist/audit_render_plan_kernel.wasm` is 124,747 B, sha256
-`c8d210f6f178ab2f5e0efefd20d9f65367e39e214db219dffd029b8eb18e2663`, 0 imports,
-46 exports (43 functions + `memory` / `__data_end` / `__heap_base`); a fresh
-`CARGO_TARGET_DIR` offline `--locked` release rebuild is byte-identical
-(size/sha are provenance only — no exact pin is asserted by tests). The
+Cargo feature `abi-v2` (default off) — see "ABI v2" below. M210 (Phase 4b,
+2026-12-30) extends the `abi-v2` side-table consumption to shadows (word 109)
+and backgroundLayers (word 114) without changing the export surface. The
+committed feature-off `dist/audit_render_plan_kernel.wasm` was rebuilt by M210
+from the current tree: 124,754 B, sha256
+`a40fdd62fb5624661356ab73309a6daae3cfff2ad4e3a0be7ca2f041936dd8d7`, 0 imports,
+46 exports (43 functions + `memory` / `__data_end` / `__heap_base`);
+deterministic across fresh `CARGO_TARGET_DIR` offline `--locked` release
+rebuilds (size/sha are provenance only — no exact pin is asserted by tests).
+The pre-M210 M206 feature-off artifact was 124,747 B, sha256
+`c8d210f6f178ab2f5e0efefd20d9f65367e39e214db219dffd029b8eb18e2663` (same 46
+exports; byte difference is toolchain provenance, not a behavior change). The
 feature-on parity artifact (not committed; built for
-`test/air-render-plan-kernel/abi-v2.test.mjs`) is 238,054 B, sha256
-`8f191b9b6ff6405a7506a0418dd2c71a2fcece08d3952506cd37514d5747de7a`, 0 imports,
+`test/air-render-plan-kernel/abi-v2*.test.mjs`) is 244,120 B, sha256
+`17c11740983fec776369393e697169f0b198d506f50249c714644b337dda3836`, 0 imports,
 53 exports (50 functions), also deterministic across fresh target dirs.
 
 ## ABI v2 — Phase 4 render side tables, clip table, draw map (Cargo feature `abi-v2`)
@@ -761,12 +784,52 @@ namespace keeps `air_render_abi_version() == 3` and adds 7 exports
   unused columns zero. The owning items get `auxHandle = slot` (overwriting
   the gradient row handle like `packRenderPlan`) and `INSTANCE_FLAGS.CLIP_PATH`
   (bit 7 = 128), so instance `aParams.z/w` and batch `has_clip_path` follow.
-- **Unported families fail closed with existing codes**: shadows (word 109 ->
-  feature 2), filters/backdropFilters (112/113 -> 5/6), backgroundLayers
-  (114 -> 7), gridTracks (115 -> 8), animations (116 -> 9), textExtras
-  (117 -> 10), tableStyles (118 -> 11), images (119 -> 12), with the offending
-  node id in `unsupported_node`. Text-node own style rows ignore word 111 like
-  word 108 (JS `visitTextNode` never reads either).
+- **Unported families fail closed with existing codes**: filters/backdropFilters
+  (words 112/113 -> features 5/6), gridTracks (115 -> 8), animations (116 -> 9),
+  textExtras (117 -> 10), tableStyles (118 -> 11), images (119 -> 12), with the
+  offending node id in `unsupported_node`. Word 109 (shadows) and word 114
+  (backgroundLayers) are consumed under `abi-v2` (see the two bullets above)
+  and keep their pre-slice fail-closed codes (2 / 7) when the referenced UST1
+  table is empty or no side tables are staged. Text-node own style rows ignore
+  word 114 (like word 111 and word 108, JS `visitTextNode` never reads them);
+  a distinct own style row with word 109 validates the shadow row (box layers
+  are ignored for glyphs; text-shadow layers fail closed feature 2).
+- **Shadows (table 1, word 109)**: a 1-based shadow row id resolves through
+  `resolve_ust1_shadow` mirroring `v2ShadowLayerSplit` + `normalizeShadowLayers`:
+  target 1 (`box`) uses every layer, target 2 (`text`) and target 3 (`combined`)
+  carry text layers and fail closed as `STATUS_UNSUPPORTED_FEATURE` feature 2
+  (text-shadow glyph metadata is outside the 72-float item row); an inconsistent
+  combined row (`boxLayers`/`textLayers` counts) is a protocol error
+  `shadow-row-invalid`. Each box layer decodes `offsetX`/`offsetY`/`blur`
+  (clamped `>= 0`)/`spread`/`color` (clamped 0..1, fallback `[0,0,0,0.5]` on
+  non-finite)/`inset`. Emission mirrors JS `paintBoxSurface`:
+  outer shadows (flags `1` = `OUTER_SHADOW`) emit before the background/border;
+  inset shadows (flags `2` = `INSET_SHADOW`) emit above the background/border
+  (the legacy single-gradient path keeps its historical pre-gradient inset
+  slot). Each shadow item is `kind = BOX` (1), role `5` (`ROLE_CODE_SHADOW`,
+  JS `role: 'shadow'`), rect = element screen rect, radius = resolved box
+  radii, color alpha `clamp01(color.a * opacity)`, transparent border / zero
+  border width, `auxHandle = row id - 1`, `extra = [blur, spread, x, y]`, and
+  is culled with the JS reach rect (`max(blur,0) + |spread| + hypot(x,y) + 1`)
+  against the active clip. Out-of-range refs are `shadow-ref-out-of-range`.
+- **Background layers (table 6, word 114)**: a 1-based backgroundLayers row id
+  resolves through `resolve_ust1_background_layers` mirroring
+  `legacyBackgroundLayersFromV2Row` + `normalizeLayerGradient`. Only kind 2
+  (`gradient`) layers whose `gradientRef` resolves to a supported
+  non-repeating linear / default-geometry radial gradient are in slice;
+  image/url layers (need the host resource map + texture pages), color/text
+  layer kinds (not decoded by the JS v2 row decoder), repeating layer
+  gradients, conic gradients and non-default radial geometry fail closed as
+  `STATUS_UNSUPPORTED_FEATURE` feature 7. A gradient ref outside the gradients
+  table is `background-layers-ref-out-of-range`. Emission mirrors JS:
+  background color box first (`extra = [0,0,0,0]`, `auxHandle = -1`), then
+  gradient layers bottom-to-top (last listed layer first; each item's
+  `auxHandle` is `-1` for multi-layer rows and `numericHandle(style.gradRef)`
+  for single-layer rows, `flags = 0` for non-repeating layers), then the
+  border-only box when a border is visible, then inset shadows. Stops are
+  interned into the `uGradTable` in emission order (alpha scaled by opacity).
+  Out-of-range refs are `background-layers-ref-out-of-range`; `box`/`text`
+  layer kinds and url/image layers are unsupported subcases (feature 7).
 - **Legacy compatibility**: `air_render_set_gradients` / `set_transforms`
   remain supported; each replaces its own slice when called after
   `set_side_tables` (a zero-row call overrides that slice to empty), while
@@ -795,7 +858,9 @@ Protocol error codes added under `abi-v2`: `ust1-empty-stream`,
 `ust1-rows-not-sorted`, `ust1-checksum-mismatch`, `ust1-trailing-words`,
 `ust1-canonical-stream`, `transform-origin-invalid`,
 `transform-ref-out-of-range`, `gradient-ref-out-of-range`,
-`clip-shape-ref-out-of-range`, `clip-shape-invalid`.
+`clip-shape-ref-out-of-range`, `clip-shape-invalid`,
+`shadow-ref-out-of-range`, `shadow-row-invalid`,
+`background-layers-ref-out-of-range`.
 
 Build / verify commands:
 
@@ -804,5 +869,24 @@ cargo test --offline --locked --manifest-path crates/audit-render-plan-kernel/Ca
 cargo test --offline --locked --features abi-v2 --manifest-path crates/audit-render-plan-kernel/Cargo.toml
 cargo build --offline --locked --release --target wasm32-unknown-unknown --features abi-v2 --manifest-path crates/audit-render-plan-kernel/Cargo.toml
 cp crates/audit-render-plan-kernel/target/wasm32-unknown-unknown/release/audit_render_plan_kernel.wasm out/abi-v2/
-node --test test/air-render-plan-kernel/abi-v2.test.mjs
+node --test test/air-render-plan-kernel/abi-v2.test.mjs test/air-render-plan-kernel/abi-v2-shadows-bg.test.mjs
 ```
+
+M210 (Phase 4b, 2026-12-30) coverage: `tests/abi_v2.rs` adds
+`shadow_ust1_rows_expand_outer_and_inset_items`,
+`legacy_gradient_keeps_inset_shadow_before_gradient_item`,
+`shadow_rows_negative_matrix_fail_closed`,
+`background_layers_ust1_rows_expand_layers_and_match_order`,
+`background_layers_single_layer_uses_gradient_ref_aux_handle`,
+`background_layers_negative_matrix_fail_closed`,
+`text_node_own_style_rows_ignore_bg_layers_and_validate_shadow_rows` and
+`filters_and_backdrop_filters_stay_fail_closed_with_rows_staged`;
+`test/air-render-plan-kernel/abi-v2-shadows-bg.test.mjs` adds 12 tests
+(7 JS-oracle parity scenes for shadow layers / legacy-gradient inset slot /
+shared-style text child / multi-layer backgroundLayers / single-layer
+backgroundLayers aux handle / dashed-border layers / instance packing + 5
+negative-matrix and text-node tests). Run results at commit time: Rust
+feature-off 7 + 12 + 21 passed (abi_v2 target only compiles with the feature),
+Rust feature-on 23 + 7 + 12 + 21 passed, `node --test
+test/air-render-plan-kernel/*.test.mjs` 59 passed / 0 failed (12 new + 47
+existing, including the abi-v2 UST1/clip-table parity suite).

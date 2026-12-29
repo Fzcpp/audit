@@ -14,12 +14,12 @@ use kernel::transform::{
     TRANSFORM_OFF_PCT_W,
 };
 use kernel::{
-    FEATURE_BORDER_WIDTH_UNIT, FEATURE_GRADIENT_TABLE, FEATURE_SHADOW_TABLE,
-    FEATURE_TRANSFORM_TABLE, FEATURE_UNKNOWN_ENUM, FEATURE_VISIBILITY, GLYPH_STRIDE_U32,
-    GRADIENT_STRIDE_U32, INSTANCE_FLAG_GLYPH_STROKE, INSTANCE_FLAG_GRADIENT_REPEAT,
-    INSTANCE_STRIDE_FLOATS, ITEM_MATRIX_OFF_MATRIX, ITEM_MATRIX_OFF_ORIGIN,
-    ITEM_MATRIX_STRIDE_FLOATS, ITEM_STRIDE_FLOATS, NODE_STRIDE_U32, ROLE_CODE_GRADIENT,
-    RUN_STRIDE_U32, STYLE_STRIDE_U32, TRANSFORM_STRIDE_U32,
+    FEATURE_BACKGROUND_LAYERS, FEATURE_BORDER_WIDTH_UNIT, FEATURE_GRADIENT_TABLE,
+    FEATURE_SHADOW_TABLE, FEATURE_TRANSFORM_TABLE, FEATURE_UNKNOWN_ENUM, FEATURE_VISIBILITY,
+    GLYPH_STRIDE_U32, GRADIENT_STRIDE_U32, INSTANCE_FLAG_GLYPH_STROKE,
+    INSTANCE_FLAG_GRADIENT_REPEAT, INSTANCE_STRIDE_FLOATS, ITEM_MATRIX_OFF_MATRIX,
+    ITEM_MATRIX_OFF_ORIGIN, ITEM_MATRIX_STRIDE_FLOATS, ITEM_STRIDE_FLOATS, NODE_STRIDE_U32,
+    ROLE_CODE_GRADIENT, RUN_STRIDE_U32, STYLE_STRIDE_U32, TRANSFORM_STRIDE_U32,
 };
 
 fn f32w(v: f32) -> u32 {
@@ -295,10 +295,30 @@ fn style_decode_defaults_and_paint_words() {
     );
     let mut row = with_border(style_row(), [1.0; 4], 1, [1.0; 4]);
     row[109] = 1;
+    #[cfg(not(feature = "abi-v2"))]
     assert_eq!(
         decode_style(&row).unwrap().side_ref_feature,
         Some(FEATURE_SHADOW_TABLE)
     );
+    #[cfg(feature = "abi-v2")]
+    {
+        let decoded = decode_style(&row).unwrap();
+        assert_eq!(decoded.shadow_ref, Some(1));
+        assert_eq!(decoded.side_ref_feature, None);
+    }
+    let mut row = style_row();
+    row[114] = 2;
+    #[cfg(not(feature = "abi-v2"))]
+    assert_eq!(
+        decode_style(&row).unwrap().side_ref_feature,
+        Some(FEATURE_BACKGROUND_LAYERS)
+    );
+    #[cfg(feature = "abi-v2")]
+    {
+        let decoded = decode_style(&row).unwrap();
+        assert_eq!(decoded.background_layers_ref, Some(2));
+        assert_eq!(decoded.side_ref_feature, None);
+    }
 
     // word 110 is the transform ref (supported side table); 0 and 0xffffffff
     // both decode to None and do not raise side_ref_feature.

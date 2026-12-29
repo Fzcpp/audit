@@ -164,6 +164,8 @@ export function stylePair(spec = {}) {
   if (spec.gradRef !== undefined) jsStyle.gradRef = spec.gradRef;
   if (spec.transformRef !== undefined) jsStyle.transformRef = spec.transformRef;
   if (spec.transformOrigin !== undefined) jsStyle.transformOrigin = spec.transformOrigin;
+  if (spec.shadowRef !== undefined) jsStyle.shadowRef = spec.shadowRef;
+  if (spec.backgroundLayers !== undefined) jsStyle.backgroundLayers = spec.backgroundLayers;
 
   const fields = {
     display,
@@ -188,7 +190,9 @@ export function stylePair(spec = {}) {
   // StyleRecord v2 side refs are 1-based row ids (0 = none); the JS render-plan
   // side-table handle is the 0-based row index.
   if (spec.gradRef !== undefined) row[108] = (spec.gradRef + 1) >>> 0;
+  if (spec.shadowRef !== undefined) row[109] = (spec.shadowRef + 1) >>> 0;
   if (spec.transformRef !== undefined) row[110] = (spec.transformRef + 1) >>> 0;
+  if (spec.bgLayersRef !== undefined) row[114] = (spec.bgLayersRef + 1) >>> 0;
   return { jsStyle, row };
 }
 
@@ -240,6 +244,25 @@ export class SceneBuilder {
     this.gradientStopRows = [];
     this.transforms = [];
     this.transformRows = [];
+    this.shadows = [];
+  }
+
+  /**
+   * Intern a JS shadow side-table record (the layer array shape
+   * `resolveSideRef(sideTables, 'shadow', ref)` returns) and return the 0-based
+   * handle used as `style.shadowRef` (kernel style word 109 = handle + 1).
+   */
+  addShadow(layers) {
+    const handle = this.shadows.length;
+    this.shadows.push(layers.map((layer) => ({
+      x: fround(layer.x ?? 0),
+      y: fround(layer.y ?? 0),
+      blur: Math.max(0, fround(layer.blur ?? 0)),
+      spread: fround(layer.spread ?? 0),
+      color: (layer.color ?? [0, 0, 0, 0.5]).map(fround),
+      ...(layer.inset === true ? { inset: true } : {}),
+    })));
+    return handle;
   }
 
   /**
@@ -596,7 +619,11 @@ export class SceneBuilder {
       styleOf: (node) => styleMap.get(node),
       layoutOf: (node) => layoutMap.get(node) ?? null,
       textRunsProvider: (node) => runsMap.get(node) ?? null,
-      sideTables: { gradients: this.gradients, transforms: this.transforms },
+      sideTables: {
+        gradients: this.gradients,
+        transforms: this.transforms,
+        shadows: this.shadows,
+      },
       tables,
     };
   }
@@ -639,7 +666,7 @@ function stageTables(kernel, tables) {
   return pointers;
 }
 
-export function runKernelTables(kernel, viewport, tables) {
+export function runKernelTables(kernel, viewport, tables, options = {}) {
   const e = kernel.wasm;
   const handle = e.air_render_session_new();
   if (!handle) throw new Error('session_new failed');
@@ -683,6 +710,13 @@ export function runKernelTables(kernel, viewport, tables) {
   const transformRows = tables.transforms ?? new Uint32Array(0);
   const [transformsPtr] = stageTables(kernel, [transformRows]);
   statuses.transforms = e.air_render_set_transforms(handle, transformsPtr, transformRows.length);
+  if (options.ust1Words) {
+    if (typeof e.air_render_set_side_tables !== 'function') {
+      throw new Error('kernel wasm does not export air_render_set_side_tables (abi-v2 feature off)');
+    }
+    const [ust1Ptr] = stageTables(kernel, [options.ust1Words]);
+    statuses.sideTables = e.air_render_set_side_tables(handle, ust1Ptr, options.ust1Words.length);
+  }
   statuses.build = e.air_render_build(handle);
   const itemCount = e.air_render_item_count(handle);
   const instanceCount = e.air_render_instance_count(handle);
@@ -829,7 +863,7 @@ export function decodeBatchRows(batches) {
   return out;
 }
 
-const ROLE_BY_NAME = Object.freeze({ background: 1, border: 2, glyph: 3, gradient: 4 });
+const ROLE_BY_NAME = Object.freeze({ background: 1, border: 2, glyph: 3, gradient: 4, shadow: 5 });
 
 function roundDeep(value) {
   if (Array.isArray(value)) return value.map(roundDeep);

@@ -11,17 +11,29 @@
 //!   repeating-linear, default-geometry radial / repeating-radial; conic and
 //!   non-default radial geometry fail closed as unsupported),
 //! - clipShapes (table 3) -> concrete resolved clip geometry and the
-//!   `ClipShapeTableBuilder` payload (`width * height * 4` f32 texels).
+//!   `ClipShapeTableBuilder` payload (`width * height * 4` f32 texels),
+//! - shadows (table 1, word 109) -> box-shadow layer lists mirroring
+//!   `v2ShadowLayerSplit` + `normalizeShadowLayers` (outer/inset, x/y/blur/
+//!   spread/color); text-shadow layers are glyph metadata outside this item
+//!   slice and fail closed as unsupported feature 2,
+//! - backgroundLayers (table 6, word 114) -> multi-layer gradient lists
+//!   mirroring `legacyBackgroundLayersFromV2Row` + `normalizeLayerGradient`
+//!   (non-repeating linear / default radial gradient layers); image/url
+//!   layers, color/text layers, repeating layers and conic gradients fail
+//!   closed as unsupported feature 7.
 //!
-//! Every other side-table family (shadows, filters, backdropFilters,
-//! backgroundLayers, gridTracks, animations, textExtras, tableStyles, images)
-//! stays fail-closed through the existing `FEATURE_*` codes in `plan.rs`.
+//! Every other side-table family (filters, backdropFilters, gridTracks,
+//! animations, textExtras, tableStyles, images) stays fail-closed through the
+//! existing `FEATURE_*` codes in `plan.rs`.
 //!
 //! Canonical UST1 streams (header flag bit0 set) are rejected: canonical
 //! ordering renumbers rows and would break the StyleRecord v2 ref-word
 //! alignment (`words 108..119` = 1-based row ids in insertion order).
 
-use audit_ust1::{Axis, ClipShapeRow, GradientRow, Length, TransformRow as UstTransformRow, Ust1Error};
+use audit_ust1::{
+    Axis, BackgroundLayersRow, ClipShapeRow, GradientRow, Length, ShadowsRow, TransformRow as UstTransformRow,
+    Ust1Error,
+};
 
 use crate::gradient::{
     resolve_gradient_stop_offsets, GradientKind, NormalizedGradient,
@@ -266,6 +278,127 @@ pub fn resolve_ust1_gradient(row: &GradientRow) -> Result<NormalizedGradient, Ro
         center_y: None,
         repeating,
     })
+}
+
+/// Concrete resolved box-shadow layer mirroring `normalizeShadowLayer`: blur
+/// is clamped `>= 0`, color is clamped 0..1 (non-finite color falls back to
+/// `[0, 0, 0, 0.5]`), `inset` selects the INSET_SHADOW flag.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResolvedShadowLayer {
+    pub x: f64,
+    pub y: f64,
+    pub blur: f64,
+    pub spread: f64,
+    pub color: [f64; 4],
+    pub inset: bool,
+}
+
+fn shadow_color(raw: [f32; 4]) -> [f64; 4] {
+    let values = [
+        raw[0] as f64,
+        raw[1] as f64,
+        raw[2] as f64,
+        raw[3] as f64,
+    ];
+    if values.iter().all(|v| v.is_finite()) {
+        [
+            clamp01(values[0]),
+            clamp01(values[1]),
+            clamp01(values[2]),
+            clamp01(values[3]),
+        ]
+    } else {
+        [0.0, 0.0, 0.0, 0.5]
+    }
+}
+
+/// Resolve a UST1 shadows row (table 1) into the box-shadow layer list,
+/// mirroring `v2ShadowLayerSplit` + `normalizeShadowLayers`.
+///
+/// Split rules: target 1 (`box`) uses every layer; target 2 (`text`) carries
+/// no box layers; target 3 (`combined`) takes the first `boxLayers` entries as
+/// box layers and the next `textLayers` entries as text layers. Text-shadow
+/// layers are glyph paint metadata outside this item slice, so any row that
+/// carries text layers (target 2, or target 3) fails closed as unsupported
+/// feature 2; an unknown target or inconsistent `combined` counts is a
+/// protocol error.
+pub fn resolve_ust1_shadow(row: &ShadowsRow) -> Result<Vec<ResolvedShadowLayer>, RowResolveError> {
+    let (box_count, text_count) = match row.target {
+        1 => (row.layers.len(), 0usize),
+        2 => (0usize, row.layers.len()),
+        3 => {
+            let box_count = row.box_layers as usize;
+            let text_count = row.text_layers as usize;
+            if box_count == 0
+                || text_count == 0
+                || (box_count as u64) + (text_count as u64) != row.layers.len() as u64
+            {
+                return Err(RowResolveError::Protocol("shadow-row-invalid"));
+            }
+            (box_count, text_count)
+        }
+        _ => return Err(RowResolveError::Protocol("shadow-row-invalid")),
+    };
+    if text_count > 0 {
+        return Err(RowResolveError::Unsupported);
+    }
+    let mut out = Vec::with_capacity(box_count);
+    for layer in &row.layers[..box_count] {
+        let blur = (layer.blur as f64).max(0.0);
+        out.push(ResolvedShadowLayer {
+            x: layer.offset_x as f64,
+            y: layer.offset_y as f64,
+            blur,
+            spread: layer.spread as f64,
+            color: shadow_color(layer.color),
+            inset: layer.inset,
+        });
+    }
+    Ok(out)
+}
+
+/// Resolve a UST1 backgroundLayers row (table 6) into its gradient layer list
+/// in CSS layer order (index 0 = topmost, painted last), mirroring
+/// `legacyBackgroundLayersFromV2Row` + `normalizeLayerGradient`.
+///
+/// Only kind 2 (`gradient`) layers whose `gradientRef` resolves to a supported
+/// non-repeating linear / default-radial gradient are in slice. Image/url
+/// layers (need the host resource map + texture pages), color/text layer kinds
+/// (not decoded by the JS v2 row decoder) and repeating / conic / non-default
+/// radial gradients fail closed as unsupported feature 7. A gradient ref that
+/// points outside the gradients table is a protocol error; an empty layer list
+/// resolves to `None` (no layers path).
+pub fn resolve_ust1_background_layers(
+    row: &BackgroundLayersRow,
+    gradients: &[GradientRow],
+) -> Result<Option<Vec<NormalizedGradient>>, RowResolveError> {
+    if row.layers.is_empty() {
+        return Ok(None);
+    }
+    let mut out = Vec::with_capacity(row.layers.len());
+    for layer in &row.layers {
+        match layer.kind {
+            2 => {
+                let id = layer.gradient_ref;
+                if id == 0 {
+                    return Err(RowResolveError::Unsupported);
+                }
+                let index = (id - 1) as usize;
+                let Some(gradient_row) = gradients.get(index) else {
+                    return Err(RowResolveError::Protocol("background-layers-ref-out-of-range"));
+                };
+                match resolve_ust1_gradient(gradient_row) {
+                    Ok(gradient) if !gradient.repeating => out.push(gradient),
+                    Ok(_) => return Err(RowResolveError::Unsupported),
+                    Err(RowResolveError::Unsupported) => return Err(RowResolveError::Unsupported),
+                    Err(RowResolveError::Protocol(msg)) => return Err(RowResolveError::Protocol(msg)),
+                }
+            }
+            1 | 3 | 4 => return Err(RowResolveError::Unsupported),
+            _ => return Err(RowResolveError::Unsupported),
+        }
+    }
+    Ok(Some(out))
 }
 
 /// Concrete resolved clip geometry (absolute layout px), the input contract of
