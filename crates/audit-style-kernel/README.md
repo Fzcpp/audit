@@ -220,7 +220,7 @@ corpus):
   background-color, border-color) and does not put them in gradient stop /
   shadow color rows.
 
-## ABI (wasm32-unknown-unknown, 0 imports, ~622 KB)
+## ABI (wasm32-unknown-unknown, 0 imports, ~675 KB default / ~682 KB abi-v3)
 
 Exports (`air_style_*` namespace):
 
@@ -271,6 +271,82 @@ Exports (`air_style_*` namespace):
   through `decode_side_tables` and the JS bridge for migration),
   `air_style_side_row_count(handle, kind 0..11)`
 
+### Handoff producer exports (`abi-v3` feature, default off, M245)
+
+Cargo feature `abi-v3 = []` (default features stay empty) adds two
+`#[cfg(feature = "abi-v3")]` exports: the standalone `abi-v3` dist has **17
+`air_style_*` functions / 20 module exports** (`memory`, `__data_end`,
+`__heap_base` + 17), while the default dist stays **15 / 18** and the core
+`abi-v2` profile (156 functions / 159 exports) is untouched. `ABI_VERSION`
+stays `1` in both profiles. ABI status vocabulary is extended with `22`
+([`STATUS_OUTPUT_NOT_RESOLVED`]), `23`
+([`STATUS_OUTPUT_GENERATION_OVERFLOW`]) and the handoff error base `31`
+([`STATUS_HANDOFF_ERROR_BASE`]).
+
+- `air_style_publish_segments(handle) -> u32`: publishes the session-owned
+  outputs into the thread-local `audit_arena::handoff` registry as
+  `STYLE_ROWS` (kind 1, the `records` slice: `node_count * 512` bytes, rows
+  capped at 131 072, align 4) and `STYLE_UST1` (kind 2, the non-canonical UST1
+  side stream: `len % 4 == 0`, align 4), owned by `(slot = ArenaSlot::Style,
+  owner_ns = OWNER_NS_STYLE (1), owner_handle = handle, owner_generation =
+  KernelSession::output_generation)`. Status: `0` ok; `10` bad handle; `22`
+  output not resolved (`resolve` never succeeded); `31 + SegmentError::code()`
+  (`31..=41`) for a handoff rejection. `STYLE_ROWS` is published first, then
+  `STYLE_UST1`; empty buffers publish a null pointer with length `0` (the
+  handoff registry rejects a non-null pointer with length 0). Publishing again
+  at the same `output_generation` replaces the prior segment of the same kind
+  (fresh monotonic id, prior id stale with `STALE_GENERATION`); a new
+  `resolve` bumps `output_generation` and stales every prior live segment of
+  the owner. `KernelSession::side_bytes` is now a 4-byte-aligned `Vec<u32>`
+  word backing (`air_style_side_bytes_ptr/len` still expose the identical
+  byte sequence, `len = words * 4`; `resolve` fails closed with status 30 if
+  the encoder ever produced a non-multiple-of-4 length).
+- `air_style_segment_id(handle, kind) -> u32`: current live segment id for
+  kind `1` (`STYLE_ROWS`) or `2` (`STYLE_UST1`); `0` when nothing was
+  published, the stored id is stale (invalidated / superseded / freed) or
+  released, the kind is unknown, or the handle is invalid. Ids come from the
+  shared handoff registry (1-based, strictly monotonic, never reused) and are
+  unique within the calling thread's registry.
+- Generation: `KernelSession::output_generation` starts at `0`, increments by
+  one per successful `resolve` via `checked_add(1)`, and fails closed with
+  status `23` when it would wrap `u32` (previous output, side bytes and
+  generation stay untouched). Failed resolves keep the previous generation and
+  output.
+- Invalidation hooks: `register_rules`, `set_tree`, `resolve` and
+  `session_free` invalidate every live segment of the owner at entry
+  (`audit_arena::handoff::invalidate_owner(ArenaSlot::Style, handle)`) and
+  clear the cached ids, **including when the mutation then fails** (a failed
+  decode/resolve leaves the output unchanged but the old segments stale,
+  fail-closed). Invalidation is scoped to the owner handle; other sessions'
+  segments stay live. Read-only exports (`styles_ptr`, `side_bytes_ptr`,
+  `node_count`, `segment_id`, ...) never invalidate.
+- Atomicity: this base has `handoff::publish` + `invalidate_owner` only (M241
+  `publish_batch` was in flight when this slice landed; do not depend on it
+  here). If the first publish (`STYLE_ROWS`) fails, the registry is unchanged
+  (handoff `publish` is all-or-nothing) and the old segments stay live. If the
+  second publish (`STYLE_UST1`) fails, the producer clears the cached ids and
+  calls `invalidate_owner(ArenaSlot::Style, handle)` before returning the
+  error, so the already-published rows segment is stale too — no partially
+  published pair is ever observable as live. Once rebased onto the base that
+  includes M241, a follow-up can switch to `publish_batch` for batch
+  atomicity without changing the observable contract.
+
+Handoff error mapping (`status = 31 + code`):
+
+| `SegmentError` | code | status |
+| --- | --- | --- |
+| `Ok` (never returned as `Err`) | 0 | 31 |
+| `InvalidId` | 1 | 32 |
+| `KindMismatch` | 2 | 33 |
+| `LenMismatch` | 3 | 34 |
+| `Misaligned` | 4 | 35 |
+| `StaleGeneration` | 5 | 36 |
+| `StaleEpoch` | 6 | 37 |
+| `TableFullOrOom` | 7 | 38 |
+| `InvalidOwner` | 8 | 39 |
+| `InvalidArgument` (also rows > 131 072 or length overflow) | 9 | 40 |
+| `Unsupported` | 10 | 41 |
+
 The ABI version stays `1`: rev1 emission is opt-in through the AST1 tree
 flag and the default rev0 record output plus the 18-export surface are
 unchanged, so no ABI bump is needed for this slice. M236 (gridTracks +
@@ -278,7 +354,10 @@ env()) adds no export either: gridTracks rows ride the existing side-table
 stream and `W_GRID_TRACKS_REF`, env() reads the existing tree input plus the
 opt-in header flag bit2, so the unconditional export surface stays exactly
 15 `air_style_*` functions / 18 wasm exports (survey M237 constraint) and
-core v2 pins / wx allowed-export lists are untouched. The unified
+core v2 pins / wx allowed-export lists are untouched. M245 keeps that default
+surface unchanged as well and gates its two handoff-producer exports behind
+the default-off `abi-v3` feature (17 functions / 20 exports only in the
+`dist-v3` artifact). The unified
 `audit-core` dist still embeds the pre-M236 style kernel and needs its next
 rebuild to pick up gridTracks rows and env() resolution (out of scope here). M182 switched the
 `air_style_side_bytes_ptr/len` payload from the prototype SST1 v2 dump to the
@@ -293,7 +372,13 @@ unchanged; the unified `audit-core` dist was rebuilt by M224 against the
 current style/layout/render kernels (including M212 zero-copy input and the
 M224 renumbered audit-ust1 gridTracks mask).
 
-Pointers are valid until the next mutating call.
+Pointers are valid until the next mutating call. Published handoff segments
+borrow the session's `records` (`Vec<[u32; 128]>`, align 4) and `side_bytes`
+(`Vec<u32>`, align 4) buffers zero-copy; they stay live only until the next
+`register_rules` / `set_tree` / `resolve` / `session_free` on the same owner,
+which invalidates them at entry. Consumers must copy the borrowed slice once
+inside their call (handoff borrow contract) and never retain it across
+producer mutation.
 
 All ABI state lives in thread-local state in `src/abi.rs`: session handles in
 a crate-local `RefCell` table and the shared input scratch in the `audit-arena`
@@ -312,14 +397,23 @@ is the safe embedding surface:
 
 - `init()` — idempotent; touches the thread-local state holder and calls
   `force_link()`.
-- `force_link()` — references all 15 `air_style_*` exports so the linker keeps
-  them in the embedding cdylib; `ABI_FUNCTION_EXPORTS` lists their names.
+- `force_link()` — references all `air_style_*` exports so the linker keeps
+  them in the embedding cdylib: 15 functions in the default profile, 17 with
+  `abi-v3` (adding `air_style_publish_segments`, `air_style_segment_id`);
+  `ABI_FUNCTION_EXPORTS` lists their names (`[&str; 15]` / `[&str; 17]` via
+  `cfg(feature = "abi-v3")`).
 - `abi_version()`, `session_new()`, `session_free(handle)`,
   `register_rules(handle, bytes)`, `set_tree(handle, bytes)`, `resolve(handle)`,
   `node_count`, `recomputed_count`, `side_bytes_len`, `side_row_count`, plus
   owned copies via `records`, `errors` and `side_bytes` — same status codes as
   the ABI without raw pointers. Both slice setters decode the borrowed slice
-  in place (no owned `Vec<u8>` input copy).
+  in place (no owned `Vec<u8>` input copy). `side_bytes` copies the byte
+  sequence out of the aligned `Vec<u32>` word backing. Under `abi-v3`,
+  `publish_segments(handle)` and `segment_id(handle, kind)` mirror the two
+  handoff-producer exports; status constants
+  `STATUS_OUTPUT_NOT_RESOLVED` (22),
+  `STATUS_OUTPUT_GENERATION_OVERFLOW` (23) and `STATUS_HANDOFF_ERROR_BASE`
+  (31) are re-exported from `core_embed`.
 - M212 typed zero-copy raw-pointer entries live in `crate::abi`:
   `register_rules_arena(handle, ptr, len)` / `set_tree_arena(handle, ptr, len)`
   validate `[ptr, ptr + len)` against the shared `audit-arena` Style slot
@@ -331,9 +425,11 @@ is the safe embedding surface:
 - `KernelSession` is re-exported as the fully session-owned reentrant API for
   Rust callers (no handle indirection or global state).
 
-Linking adds no `#[no_mangle]` statics and no extra wasm exports: the standalone
-module keeps exactly 18 exports (`memory`, 15 `air_style_*`, `__data_end`,
-`__heap_base`) and 0 imports.
+Linking adds no `#[no_mangle]` statics and no extra wasm exports: the
+standalone default module keeps exactly 18 exports (`memory`, 15
+`air_style_*`, `__data_end`, `__heap_base`) and 0 imports; the `abi-v3`
+standalone build keeps 0 imports and 20 exports (`memory`, 17
+`air_style_*`, `__data_end`, `__heap_base`).
 
 ### AST1 tree snapshot (input, `src/tree.rs` documented)
 
@@ -433,9 +529,12 @@ closed with typed errors. The ABI export surface is unchanged (15
 
 ```bash
 cd crates/audit-style-kernel
-CARGO_TARGET_DIR=target cargo test --offline --locked            # Rust unit tests
+CARGO_TARGET_DIR=target cargo test --offline --locked            # Rust unit tests (default)
+CARGO_TARGET_DIR=target cargo test --offline --locked --features abi-v3   # + handoff producer
 CARGO_TARGET_DIR=target cargo build --release --offline --locked --target wasm32-unknown-unknown
 cp target/wasm32-unknown-unknown/release/audit_style_kernel.wasm dist/audit_style_kernel.wasm
+CARGO_TARGET_DIR=target cargo build --release --offline --locked --features abi-v3 --target wasm32-unknown-unknown
+cp target/wasm32-unknown-unknown/release/audit_style_kernel.wasm dist-v3/audit_style_kernel.wasm
 cd ../..
 node --test test/air-style-kernel/*.test.mjs
 ```
@@ -479,7 +578,26 @@ node --test test/air-style-kernel/*.test.mjs
   fail-closed atomic rejection, multi-session and cross-thread
   isolation, session-owned `KernelSession` API, raw-ABI handle/input edges, and
   a source guard against mutable static globals).
-- `node --test test/air-style-kernel/*.test.mjs`: 53 passed / 0 failed:
+- `cargo test --offline --locked --features abi-v3`: 63 unit (62 + the
+  `abi::abi_v3_tests::publish_with_fully_empty_output_uses_null_pointer_zero_length`
+  unit) + 9 `abi_v3_handoff` integration + 7 `arena_input_zero_copy` + 9
+  `core_embed` = 88 passed / 0 failed. `tests/abi_v3_handoff.rs` (M245)
+  covers publish-after-resolve (STYLE_ROWS len `node_count*512`, STYLE_UST1
+  len = side byte length, align 4, owner `(Style, OWNER_NS_STYLE, handle,
+  generation)`, byte-identical `handoff::resolve` round-trip), id semantics
+  and monotonicity, unknown kinds/bad handles, publish-before-resolve (22),
+  invalidation at entry of `register_rules` / `set_tree` / `resolve` /
+  `session_free` including failed decodes, owner scoping, same-generation
+  replacement, generation bump on resolve (owner_generation 1 -> 2),
+  `handoff::validate` kind/length/alignment rejections and `31 + code`
+  mapping (`31..=41`), misaligned publish rejected without state change,
+  64-entry table-full (38) and partial-failure fail-closed (STYLE_ROWS
+  succeeds, STYLE_UST1 hits the limit -> owner segments invalidated, status
+  38, prior owners intact, cached ids cleared), zero-node tree null/0
+  STYLE_ROWS publish, and `resolve` generation wrap fail-closed (status 23,
+  output/side bytes/generation unchanged; `u32::MAX - 1` lands on
+  `u32::MAX`).
+- `node --test test/air-style-kernel/*.test.mjs`: 60 passed / 0 failed:
   - M212 `arena-zero-copy-input.test.mjs`: arena-borrowed rules/tree resolve
     byte-identically to `runKernel` and stay independent of later slot writes;
     out-of-slot pointers (heap records/errors, null, below slot base, beyond
@@ -663,8 +781,23 @@ node --test test/air-style-kernel/*.test.mjs
     `test/air-style-kernel/tree-encode.mjs` supports it today); `audit-core`
     dist rebuilds (v1/v2) embed the pre-M236 style kernel and need their next
     rebuild to pick up gridTracks rows and env() resolution.
-- wasm artifact: `dist/audit_style_kernel.wasm` (M236 rebuild with
-  gridTracks emission + env() resolution: 674,783 B, sha256
+  - M245 `abi-v3-handoff.test.mjs` (7 tests): `dist-v3` artifact is 0
+    imports / 17 `air_style_*` functions / 20 exports, `Cargo.toml` declares
+    default-off `abi-v3 = []`; publish-before-resolve returns 22 and bad
+    handle 10; publish returns 0 with monotonic kind-scoped ids (1
+    STYLE_ROWS, 2 STYLE_UST1; unknown kinds / bad handles / freed session
+    return 0); same-generation publish replaces ids and `resolve` stales them;
+    valid and failed `register_rules` / `set_tree` invalidate at entry;
+    invalidation is scoped to the owner session; zero-node tree publishes
+    empty STYLE_ROWS (null ptr / len 0; the handoff registry rejects a
+    non-null pointer with len 0, so status 0 proves null was passed); 32
+    sessions x 2 kinds fill the 64-entry table, the 33rd publish returns
+    38 without evicting live entries, and freeing one session lets the retry
+    reclaim the two stale tombstones with fresh ids.
+- wasm artifact: `dist/audit_style_kernel.wasm` (M245 rebuild from the
+  aligned `Vec<u32>` `side_bytes` + `output_generation` source; valid-input
+  records/side bytes unchanged: 675,245 B, sha256
+  `d2666cc364a6dbd6d882a25b5d664a680be6fe2e5742f477f5f38d54c3620eb1`; M236 provenance: 674,783 B, sha256
   `3e7a69e13b07dd4a8e346c2e25d90458b58723e54d1459020debf335cb8fc2ec`;
   M224 provenance: 622,398 B, sha256
   `fbf2a51aad8370811ba52ea9ab1a2dbfd01257b0d2bdeac7c8ab50eb2962d26f`;
@@ -677,9 +810,19 @@ node --test test/air-style-kernel/*.test.mjs
   0 imports, 18 exports (`memory`, 15 `air_style_*`, `__data_end`,
   `__heap_base`, no `ust1_*` exports because `audit-ust1` is linked with
   `default-features = false`); an offline rebuild in two clean temp
-  `CARGO_TARGET_DIR`s is byte-identical (re-verified for M236: two clean
-  temp target dirs produced the identical 674,783 B artifact / sha256
-  `3e7a69e13b07dd4a8e346c2e25d90458b58723e54d1459020debf335cb8fc2ec`).
+  `CARGO_TARGET_DIR`s is byte-identical (re-verified for M245: two clean
+  temp target dirs produced the identical 675,245 B artifact / sha256
+  `d2666cc364a6dbd6d882a25b5d664a680be6fe2e5742f477f5f38d54c3620eb1`).
+- `abi-v3` wasm artifact: `dist-v3/audit_style_kernel.wasm` (M245 feature
+  build, `--features abi-v3`): 681,776 B, sha256
+  `a16a51ca427535221b780b791f62b068a35d22d8d8562ad6e537d1b948f81207`, 0
+  imports, 20 exports (`memory`, 17 `air_style_*`, `__data_end`,
+  `__heap_base`); two clean temp `CARGO_TARGET_DIR` rebuilds are
+  byte-identical (681,776 B / sha256
+  `a16a51ca427535221b780b791f62b068a35d22d8d8562ad6e537d1b948f81207`). The
+  default dist and core `abi-v2` export counts are unchanged (15 / 18
+  standalone; core v2 stays 156 functions / 159 exports because
+  `audit-style-kernel/abi-v3` is not enabled by core `abi-v2`).
   M212 adds the Style-slot window/alignment validation and typed
   `StyleInputError` borrow path (+1,259 B) with the export surface and
   valid-input bytes unchanged; M141 added the rev1 words/validator

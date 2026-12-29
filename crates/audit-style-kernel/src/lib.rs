@@ -40,7 +40,20 @@ pub struct KernelSession {
     pub rules: Option<apr1::RuleTable>,
     pub tree: Option<Tree>,
     pub output: Option<ResolveOutput>,
-    pub side_bytes: Vec<u8>,
+    /// Non-canonical UST1 v1 side-table stream stored as little-endian `u32`
+    /// words so the backing allocation is 4-byte aligned for the `STYLE_UST1`
+    /// handoff segment (`air_style_side_bytes_ptr/len` still expose
+    /// `words.len() * 4` bytes with the identical byte sequence).
+    pub side_bytes: Vec<u32>,
+    /// Monotonic output generation, incremented on every successful
+    /// [`KernelSession::resolve`] (checked add; wrapping fails closed with
+    /// [`STATUS_OUTPUT_GENERATION_OVERFLOW`]). Published handoff segments
+    /// carry this value as `SegmentDesc::owner_generation`.
+    pub output_generation: u32,
+    /// Published handoff segment ids for `[STYLE_ROWS, STYLE_UST1]` (`0` when
+    /// none); only present with the default-off `abi-v3` feature.
+    #[cfg(feature = "abi-v3")]
+    pub segment_ids: [u32; 2],
 }
 
 /// Value returned by `air_style_abi_version()` and `core_embed::abi_version()`.
@@ -57,8 +70,30 @@ pub const STATUS_OUT_OF_BOUNDS: u32 = 11;
 pub const STATUS_INPUT_MISALIGNED: u32 = 12;
 pub const STATUS_RULES_NOT_SET: u32 = 20;
 pub const STATUS_TREE_NOT_SET: u32 = 21;
+/// M245 (`abi-v3`): `air_style_publish_segments` called before a successful
+/// `resolve` produced an output.
+pub const STATUS_OUTPUT_NOT_RESOLVED: u32 = 22;
+/// M245: `resolve` failed closed because `output_generation` would wrap
+/// `u32` (`checked_add`); previous output and generation stay untouched.
+pub const STATUS_OUTPUT_GENERATION_OVERFLOW: u32 = 23;
 pub const STATUS_SIDE_ENCODE_FAILED: u32 = 30;
+/// M245 (`abi-v3`): base for handoff errors `31 + SegmentError::code()`
+/// (`31..=41`; see `audit_arena::handoff::SegmentError`).
+pub const STATUS_HANDOFF_ERROR_BASE: u32 = 31;
 pub const TREE_ERROR_BASE: u32 = 100;
+
+/// Split a little-endian byte stream into 4-byte-aligned `u32` words; returns
+/// `None` fail-closed when the length is not a multiple of 4.
+fn words_from_le_bytes(bytes: &[u8]) -> Option<Vec<u32>> {
+    if bytes.len() % 4 != 0 {
+        return None;
+    }
+    let mut words = Vec::with_capacity(bytes.len() / 4);
+    for chunk in bytes.chunks_exact(4) {
+        words.push(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+    }
+    Some(words)
+}
 
 impl KernelSession {
     pub fn register_rules(&mut self, bytes: &[u8]) -> Result<(), Apr1Error> {
@@ -87,9 +122,28 @@ impl KernelSession {
             Ok(bytes) => bytes,
             Err(_) => return STATUS_SIDE_ENCODE_FAILED,
         };
-        self.side_bytes = side_bytes;
+        let side_words = match words_from_le_bytes(&side_bytes) {
+            Some(words) => words,
+            None => return STATUS_SIDE_ENCODE_FAILED,
+        };
+        let next_generation = match self.output_generation.checked_add(1) {
+            Some(next) => next,
+            None => return STATUS_OUTPUT_GENERATION_OVERFLOW,
+        };
+        self.side_bytes = side_words;
         self.output = Some(out);
+        self.output_generation = next_generation;
         STATUS_OK
+    }
+
+    /// Copy of the UST1 side-table stream as bytes (little-endian words);
+    /// identical to the `air_style_side_bytes_ptr/len` payload.
+    pub fn side_bytes_le(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.side_bytes.len() * 4);
+        for word in &self.side_bytes {
+            out.extend_from_slice(&word.to_le_bytes());
+        }
+        out
     }
 
     pub fn records(&self) -> &[[u32; 128]] {

@@ -7,6 +7,14 @@ description = "Audit style kernel PoC: native APR1 v1 decode, bucket-indexed sel
 
 [workspace]
 
+[features]
+default = []
+# M245 / core ABI v3: adds the `air_style_publish_segments` and
+# `air_style_segment_id` handoff-producer exports (17 `air_style_*` functions,
+# 20 wasm exports). Off by default so the standalone default dist keeps
+# 15 functions / 18 exports and core abi-v2 stays 156/159.
+abi-v3 = []
+
 [lib]
 name = "audit_style_kernel"
 # cdylib: standalone dist/audit_style_kernel.wasm; rlib: linked into audit-core.

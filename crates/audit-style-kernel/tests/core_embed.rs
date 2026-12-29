@@ -113,6 +113,7 @@ fn green() -> Vec<u8> {
 
 #[test]
 fn init_is_idempotent_and_preserves_abi_contract() {
+    #[cfg(not(feature = "abi-v3"))]
     let expected = [
         "air_style_abi_version",
         "air_style_session_new",
@@ -129,6 +130,26 @@ fn init_is_idempotent_and_preserves_abi_contract() {
         "air_style_side_bytes_ptr",
         "air_style_side_bytes_len",
         "air_style_side_row_count",
+    ];
+    #[cfg(feature = "abi-v3")]
+    let expected = [
+        "air_style_abi_version",
+        "air_style_session_new",
+        "air_style_session_free",
+        "air_style_input_ensure",
+        "air_style_input_ptr",
+        "air_style_register_rules",
+        "air_style_set_tree",
+        "air_style_resolve",
+        "air_style_node_count",
+        "air_style_styles_ptr",
+        "air_style_errors_ptr",
+        "air_style_recomputed_count",
+        "air_style_side_bytes_ptr",
+        "air_style_side_bytes_len",
+        "air_style_side_row_count",
+        "air_style_publish_segments",
+        "air_style_segment_id",
     ];
     assert_eq!(ABI_FUNCTION_EXPORTS, expected);
 

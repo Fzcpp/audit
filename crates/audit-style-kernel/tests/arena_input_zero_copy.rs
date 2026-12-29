@@ -217,7 +217,7 @@ fn arena_borrowed_inputs_match_slice_api_and_leave_arena_untouched() {
         );
         assert_eq!(
             core_embed::side_bytes(h).expect("side bytes"),
-            direct.side_bytes.clone()
+            direct.side_bytes_le()
         );
         assert_eq!(records[1][W_COLOR_R], 1.0f32.to_bits());
         assert_eq!(records[1][W_COLOR_G], 0);

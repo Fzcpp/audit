@@ -35,9 +35,35 @@
 //!   air_style_recomputed_count(handle) -> u32 (elements successfully emitted)
 //!   air_style_side_bytes_ptr(handle) -> u32 (non-canonical UST1 v1 binary
 //!       side-table stream, including the merged string pool; legacy SST1 v2
-//!       dumps remain decodable by the JS bridge for migration)
+//!       dumps remain decodable by the JS bridge for migration. Backed by
+//!       4-byte-aligned `u32` words; bytes length = words * 4)
 //!   air_style_side_bytes_len(handle) -> u32
 //!   air_style_side_row_count(handle, kind: u32) -> u32 (kind 0..11)
+//!
+//! `abi-v3` feature (default off, M245) adds the handoff producer exports:
+//!   air_style_publish_segments(handle) -> u32 (0 ok; 10 bad handle; 22 output
+//!       not resolved; 31 + SegmentError code (31..=41) fail-closed). Publishes
+//!       the session-owned outputs into the `audit-arena` handoff registry as
+//!       STYLE_ROWS (kind 1, `records` slice, len node_count * 512, align 4)
+//!       and STYLE_UST1 (kind 2, side stream, len % 4 == 0, align 4), owned by
+//!       `(slot=Style, owner_ns=OWNER_NS_STYLE, owner_handle=handle,
+//!       owner_generation=output_generation)`. Empty buffers are published
+//!       with a null pointer and length 0. Publishing again at the same
+//!       generation replaces the prior segment of the same kind; a new
+//!       `resolve` bumps `output_generation` and stales all prior segments.
+//!       Handoff has no atomic multi-kind batch on this base, so if the
+//!       second publish fails the owner's live segments (including the
+//!       already-published rows segment) are invalidated before returning the
+//!       error (fail-closed).
+//!   air_style_segment_id(handle, kind) -> u32 (current live segment id for
+//!       kind 1 STYLE_ROWS / 2 STYLE_UST1; 0 when none, invalid handle,
+//!       unknown kind, or the stored segment is stale/released)
+//!
+//! Invalidation hooks (`abi-v3`): `register_rules`, `set_tree`, `resolve`
+//! and `session_free` invalidate the owner's live style segments at entry
+//! (`audit_arena::handoff::invalidate_owner(ArenaSlot::Style, handle)`) and
+//! clear the stored ids, including when the mutation later fails, so stale
+//! segments can never be consumed.
 //!
 //! Pointer lifetime: all returned pointers are valid until the next mutating
 //! call (`register_rules`, `set_tree`, `resolve`, `session_free`), matching
@@ -58,11 +84,63 @@ use std::cell::RefCell;
 
 use audit_arena::{ArenaError, ArenaSlot};
 
+#[cfg(feature = "abi-v3")]
+use audit_arena::handoff::{
+    self, SegmentError, KIND_STYLE_ROWS, KIND_STYLE_UST1, OWNER_NS_STYLE,
+};
+
 use crate::side_tables::SIDE_TABLE_COUNT;
 use crate::{
     KernelSession, ABI_VERSION, STATUS_BAD_HANDLE, STATUS_INPUT_MISALIGNED, STATUS_OK,
     STATUS_OUT_OF_BOUNDS, TREE_ERROR_BASE,
 };
+
+/// Byte alignment declared for style handoff segments (`STYLE_ROWS` and
+/// `STYLE_UST1`); both backing vectors are `Vec<u32>` (4-byte aligned).
+#[cfg(feature = "abi-v3")]
+pub const STYLE_SEGMENT_ALIGN: u32 = 4;
+
+/// Maximum `STYLE_ROWS` row count (matches the layout kernel's
+/// `V2_ABI_MAX_STYLES` consumer cap; 131072 * 512 B = 64 MiB).
+#[cfg(feature = "abi-v3")]
+pub const STYLE_SEGMENT_MAX_ROWS: usize = 131_072;
+
+/// `KernelSession::segment_ids` slots, indexed by kind minus one.
+#[cfg(feature = "abi-v3")]
+const SEGMENT_SLOT_ROWS: usize = 0;
+#[cfg(feature = "abi-v3")]
+const SEGMENT_SLOT_UST1: usize = 1;
+
+/// Map a handoff [`SegmentError`] to the style ABI status `31 + code`
+/// (`31..=41`).
+#[cfg(feature = "abi-v3")]
+pub fn handoff_status(err: SegmentError) -> u32 {
+    crate::STATUS_HANDOFF_ERROR_BASE + err.code()
+}
+
+/// Byte length of a `STYLE_ROWS` segment (`node_count * 512`), fail-closed
+/// with [`SegmentError::InvalidArgument`] above [`STYLE_SEGMENT_MAX_ROWS`]
+/// or when the length does not fit `u32`.
+#[cfg(feature = "abi-v3")]
+pub fn style_rows_len(node_count: usize) -> Result<u32, SegmentError> {
+    if node_count > STYLE_SEGMENT_MAX_ROWS {
+        return Err(SegmentError::InvalidArgument);
+    }
+    node_count
+        .checked_mul(512)
+        .and_then(|len| u32::try_from(len).ok())
+        .ok_or(SegmentError::InvalidArgument)
+}
+
+/// Byte length of a `STYLE_UST1` segment (`words * 4`), fail-closed with
+/// [`SegmentError::InvalidArgument`] when it does not fit `u32`.
+#[cfg(feature = "abi-v3")]
+pub fn side_words_len(words: usize) -> Result<u32, SegmentError> {
+    words
+        .checked_mul(4)
+        .and_then(|len| u32::try_from(len).ok())
+        .ok_or(SegmentError::InvalidArgument)
+}
 
 thread_local! {
     static SESSIONS: RefCell<Vec<Option<KernelSession>>> = const { RefCell::new(Vec::new()) };
@@ -232,6 +310,15 @@ pub(crate) fn with_session_ref<R>(
     })
 }
 
+/// Invalidate every live handoff segment of the style owner `handle` and
+/// drop the session's cached segment ids (fail-closed at entry of every
+/// mutating handle entry point; M245 `abi-v3`).
+#[cfg(feature = "abi-v3")]
+fn invalidate_session_segments(handle: u32, session: &mut KernelSession) {
+    let _ = handoff::invalidate_owner(ArenaSlot::Style, handle);
+    session.segment_ids = [0, 0];
+}
+
 fn free_session(handle: u32) -> bool {
     if handle == 0 {
         return false;
@@ -241,6 +328,10 @@ fn free_session(handle: u32) -> bool {
         let idx = (handle - 1) as usize;
         match list.get_mut(idx) {
             Some(slot) if slot.is_some() => {
+                #[cfg(feature = "abi-v3")]
+                if let Some(session) = slot.as_mut() {
+                    invalidate_session_segments(handle, session);
+                }
                 *slot = None;
                 true
             }
@@ -250,9 +341,13 @@ fn free_session(handle: u32) -> bool {
 }
 
 pub(crate) fn register_rules_bytes(handle: u32, bytes: &[u8]) -> u32 {
-    match with_session(handle, |session| match session.register_rules(bytes) {
-        Ok(()) => STATUS_OK,
-        Err(err) => err.code(),
+    match with_session(handle, |session| {
+        #[cfg(feature = "abi-v3")]
+        invalidate_session_segments(handle, session);
+        match session.register_rules(bytes) {
+            Ok(()) => STATUS_OK,
+            Err(err) => err.code(),
+        }
     }) {
         Some(status) => status,
         None => STATUS_BAD_HANDLE,
@@ -260,9 +355,13 @@ pub(crate) fn register_rules_bytes(handle: u32, bytes: &[u8]) -> u32 {
 }
 
 pub(crate) fn set_tree_bytes(handle: u32, bytes: &[u8]) -> u32 {
-    match with_session(handle, |session| match session.set_tree(bytes) {
-        Ok(()) => STATUS_OK,
-        Err(code) => TREE_ERROR_BASE + code,
+    match with_session(handle, |session| {
+        #[cfg(feature = "abi-v3")]
+        invalidate_session_segments(handle, session);
+        match session.set_tree(bytes) {
+            Ok(()) => STATUS_OK,
+            Err(code) => TREE_ERROR_BASE + code,
+        }
     }) {
         Some(status) => status,
         None => STATUS_BAD_HANDLE,
@@ -380,7 +479,11 @@ pub extern "C" fn air_style_set_tree(handle: u32, ptr: u32, len: u32) -> u32 {
 
 #[no_mangle]
 pub extern "C" fn air_style_resolve(handle: u32) -> u32 {
-    match with_session(handle, |session| session.resolve()) {
+    match with_session(handle, |session| {
+        #[cfg(feature = "abi-v3")]
+        invalidate_session_segments(handle, session);
+        session.resolve()
+    }) {
         Some(status) => status,
         None => STATUS_BAD_HANDLE,
     }
@@ -443,7 +546,7 @@ pub extern "C" fn air_style_side_bytes_ptr(handle: u32) -> u32 {
 
 #[no_mangle]
 pub extern "C" fn air_style_side_bytes_len(handle: u32) -> u32 {
-    with_session_ref(handle, |session| session.side_bytes.len() as u32).unwrap_or(0)
+    with_session_ref(handle, |session| (session.side_bytes.len() * 4) as u32).unwrap_or(0)
 }
 
 #[no_mangle]
@@ -451,6 +554,120 @@ pub extern "C" fn air_style_side_row_count(handle: u32, kind: u32) -> u32 {
     with_session_ref(handle, |session| match session.side_tables() {
         Some(tables) if (kind as usize) < SIDE_TABLE_COUNT => tables.row_counts()[kind as usize] as u32,
         _ => 0,
+    })
+    .unwrap_or(0)
+}
+
+/// Publish the session's style outputs as `STYLE_ROWS` (kind 1) and
+/// `STYLE_UST1` (kind 2) handoff segments owned by `(Style, handle,
+/// output_generation)` (`abi-v3`, M245).
+///
+/// Status: `0` ok; `10` bad handle; `22` output not resolved; `31 + code`
+/// (`31..=41`) for a handoff [`SegmentError`]. Empty buffers publish a null
+/// pointer with length 0. If the second publish fails, every live segment of
+/// this owner is invalidated and the stored ids are cleared (fail-closed: the
+/// partially published rows segment is stale).
+#[cfg(feature = "abi-v3")]
+fn publish_session_segments(handle: u32, session: &mut KernelSession) -> u32 {
+    let out = match session.output.as_ref() {
+        Some(out) => out,
+        None => return crate::STATUS_OUTPUT_NOT_RESOLVED,
+    };
+    let rows_count = out.records.len();
+    let rows_len = match style_rows_len(rows_count) {
+        Ok(len) => len,
+        Err(err) => return handoff_status(err),
+    };
+    let rows_ptr = if rows_count == 0 {
+        std::ptr::null()
+    } else {
+        out.records.as_ptr() as *const u8
+    };
+    let side_len = match side_words_len(session.side_bytes.len()) {
+        Ok(len) => len,
+        Err(err) => return handoff_status(err),
+    };
+    let side_ptr = if session.side_bytes.is_empty() {
+        std::ptr::null()
+    } else {
+        session.side_bytes.as_ptr() as *const u8
+    };
+    let generation = session.output_generation;
+    let rows_id = match handoff::publish(
+        ArenaSlot::Style,
+        OWNER_NS_STYLE,
+        handle,
+        generation,
+        KIND_STYLE_ROWS,
+        rows_ptr,
+        rows_len,
+        STYLE_SEGMENT_ALIGN,
+    ) {
+        Ok(id) => id,
+        Err(err) => return handoff_status(err),
+    };
+    let ust1_id = match handoff::publish(
+        ArenaSlot::Style,
+        OWNER_NS_STYLE,
+        handle,
+        generation,
+        KIND_STYLE_UST1,
+        side_ptr,
+        side_len,
+        STYLE_SEGMENT_ALIGN,
+    ) {
+        Ok(id) => id,
+        Err(err) => {
+            // `audit_arena::handoff` has no atomic multi-kind publish on this
+            // base (M241 adds `publish_batch`; not depended on here). Fail
+            // closed: stale every live segment of this owner so the
+            // partially published rows segment cannot be consumed, and drop
+            // the stored ids.
+            let _ = handoff::invalidate_owner(ArenaSlot::Style, handle);
+            session.segment_ids = [0, 0];
+            return handoff_status(err);
+        }
+    };
+    session.segment_ids = [rows_id, ust1_id];
+    STATUS_OK
+}
+
+/// Publish the style session outputs as handoff segments (`abi-v3`, M245).
+#[cfg(feature = "abi-v3")]
+#[no_mangle]
+pub extern "C" fn air_style_publish_segments(handle: u32) -> u32 {
+    match with_session(handle, |session| publish_session_segments(handle, session)) {
+        Some(status) => status,
+        None => STATUS_BAD_HANDLE,
+    }
+}
+
+/// Current live handoff segment id for `handle` and `kind` (`1` STYLE_ROWS,
+/// `2` STYLE_UST1); `0` when none was published, the stored segment is stale
+/// or released, or the handle/kind is invalid (`abi-v3`, M245).
+#[cfg(feature = "abi-v3")]
+#[no_mangle]
+pub extern "C" fn air_style_segment_id(handle: u32, kind: u32) -> u32 {
+    let slot = match kind {
+        KIND_STYLE_ROWS => SEGMENT_SLOT_ROWS,
+        KIND_STYLE_UST1 => SEGMENT_SLOT_UST1,
+        _ => return 0,
+    };
+    with_session_ref(handle, |session| {
+        let id = session.segment_ids[slot];
+        if id == 0 {
+            return 0;
+        }
+        match handoff::desc(id) {
+            Ok(desc)
+                if desc.kind == kind
+                    && desc.owner_handle == handle
+                    && desc.slot == ArenaSlot::Style.index() as u32 =>
+            {
+                id
+            }
+            _ => 0,
+        }
     })
     .unwrap_or(0)
 }
@@ -591,6 +808,77 @@ mod tests {
             assert_eq!(air_style_register_rules(0, 0, 8), STATUS_BAD_HANDLE);
             assert_eq!(air_style_set_tree(0, u32::MAX, 8), STATUS_BAD_HANDLE);
             air_style_session_free(h);
+        });
+    }
+}
+
+#[cfg(all(test, feature = "abi-v3"))]
+mod abi_v3_tests {
+    use super::*;
+    use crate::cascade::ResolveOutput;
+    use crate::side_tables::SideTables;
+    use crate::STATUS_OUTPUT_NOT_RESOLVED;
+
+    fn in_fresh_thread(f: impl FnOnce() + Send + 'static) {
+        std::thread::spawn(f)
+            .join()
+            .expect("style abi-v3 unit test thread panicked");
+    }
+
+    #[test]
+    fn publish_with_fully_empty_output_uses_null_pointer_zero_length() {
+        in_fresh_thread(|| {
+            let mut session = KernelSession::default();
+            session.output = Some(ResolveOutput {
+                records: Vec::new(),
+                errors: Vec::new(),
+                side_tables: SideTables::default(),
+                resolved_nodes: 0,
+            });
+            session.output_generation = 5;
+            session.side_bytes = Vec::new();
+            let handle = SESSIONS.with(|cell| {
+                let mut list = cell.borrow_mut();
+                list.push(Some(session));
+                list.len() as u32
+            });
+            assert_eq!(air_style_publish_segments(handle), STATUS_OK);
+            let rows_id = air_style_segment_id(handle, KIND_STYLE_ROWS);
+            let ust1_id = air_style_segment_id(handle, KIND_STYLE_UST1);
+            assert_ne!(rows_id, 0);
+            assert_ne!(ust1_id, 0);
+            assert!(ust1_id > rows_id);
+
+            let rows_desc = handoff::desc(rows_id).expect("rows desc");
+            assert_eq!(rows_desc.kind, KIND_STYLE_ROWS);
+            assert_eq!(rows_desc.len, 0);
+            assert_eq!(rows_desc.ptr, 0);
+            assert_eq!(rows_desc.align, STYLE_SEGMENT_ALIGN);
+            assert_eq!(rows_desc.owner_generation, 5);
+            let ust1_desc = handoff::desc(ust1_id).expect("ust1 desc");
+            assert_eq!(ust1_desc.kind, KIND_STYLE_UST1);
+            assert_eq!(ust1_desc.len, 0);
+            assert_eq!(ust1_desc.ptr, 0);
+            assert_eq!(ust1_desc.align, STYLE_SEGMENT_ALIGN);
+            assert_eq!(ust1_desc.owner_generation, 5);
+            assert!(handoff::ptr(rows_id).expect("rows ptr").is_null());
+            assert!(handoff::ptr(ust1_id).expect("ust1 ptr").is_null());
+            assert_eq!(handoff::resolve(rows_id, KIND_STYLE_ROWS, 0, 4), Ok(&[][..]));
+            assert_eq!(handoff::resolve(ust1_id, KIND_STYLE_UST1, 0, 4), Ok(&[][..]));
+            assert_eq!(air_style_side_bytes_ptr(handle), 0);
+            assert_eq!(air_style_side_bytes_len(handle), 0);
+
+            // A session without output reports not-resolved (22).
+            let unresolved = air_style_session_new();
+            assert_eq!(air_style_publish_segments(unresolved), STATUS_OUTPUT_NOT_RESOLVED);
+            assert_eq!(air_style_segment_id(unresolved, KIND_STYLE_ROWS), 0);
+            assert_eq!(air_style_segment_id(unresolved, KIND_STYLE_UST1), 0);
+            air_style_session_free(unresolved);
+
+            assert!(free_session(handle));
+            assert_eq!(handoff::desc(rows_id), Err(SegmentError::StaleGeneration));
+            assert_eq!(handoff::desc(ust1_id), Err(SegmentError::StaleGeneration));
+            assert_eq!(handoff::count(), 0);
         });
     }
 }
