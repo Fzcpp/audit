@@ -7,7 +7,12 @@
 //!   [`STYLE_SLOT`], [`LAYOUT_SLOT`] and [`RENDER_SLOT`].
 //! - Deterministic aligned layout: each slot capacity is rounded up to
 //!   [`SLOT_ALIGN`] bytes and slots are packed in that order. Every slot base
-//!   offset and slot base pointer is [`SLOT_ALIGN`]-aligned.
+//!   offset and slot base pointer is [`SLOT_ALIGN`]-aligned. `SLOT_ALIGN`
+//!   (64 B) is the maximum guaranteed alignment: `align > SLOT_ALIGN` is
+//!   rejected with [`ArenaError::InvalidAlignment`] by every alignment API
+//!   and validator (`reserve_*`, `alloc_*`, `validate_span`,
+//!   `validate_pointer`), because backing storage carries only 64-byte
+//!   base alignment.
 //! - Hard logical capacity cap of [`ARENA_MAX_BYTES`] (64 MiB).
 //! - `ensure` grows a slot capacity; any capacity change reallocates the
 //!   backing buffer, copies every slot's used bytes to its new location and
@@ -39,8 +44,18 @@ use std::sync::atomic::{AtomicU64, Ordering};
 pub const ARENA_MAX_BYTES: usize = 64 * 1024 * 1024;
 
 /// Largest alignment accepted by `reserve` / `alloc` / span validation.
-/// Matches the M104 SharedArena `ARENA_MAX_ALIGN`.
-pub const ARENA_MAX_ALIGN: usize = 65_536;
+///
+/// This is fail-closed at [`SLOT_ALIGN`] (64 B): backing storage guarantees
+/// `SLOT_ALIGN` base-pointer alignment only, so any `align > SLOT_ALIGN`
+/// would be accepted by `reserve_aligned`/`alloc_aligned` (which align the
+/// slot-relative cursor) yet rejected by `validate_span`/`validate_pointer`
+/// (which check absolute logical offsets / raw addresses), depending on
+/// heap address and non-zero slot offsets. Rejecting `align > 64` as
+/// [`ArenaError::InvalidAlignment`] keeps the three validators consistent.
+/// Unlike the M104 SharedArena's `ARENA_MAX_ALIGN = 65536` (a different
+/// layer), this native `CoreArena` caps alignment at `SLOT_ALIGN` until a
+/// wiring task over-aligns the backing base.
+pub const ARENA_MAX_ALIGN: usize = SLOT_ALIGN;
 
 /// Deterministic slot alignment in bytes. Every slot base offset, slot
 /// capacity and slot base pointer is a multiple of this value.
@@ -117,7 +132,8 @@ pub const RENDER_SLOT: ArenaSlot = ArenaSlot::Render;
 /// codes where the two layers share a concept.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ArenaError {
-    /// Alignment is not a power of two in `[1, ARENA_MAX_ALIGN]`.
+    /// Alignment is not a power of two in `[1, ARENA_MAX_ALIGN]` (i.e.
+    /// `SLOT_ALIGN` = 64 bytes, the maximum guaranteed alignment).
     InvalidAlignment,
     /// An offset, length or pointer does not satisfy the requested alignment.
     Misaligned,
@@ -679,7 +695,10 @@ impl CoreArena {
 
     /// Reserve `byte_len` bytes in `slot` aligned up to `align`.
     ///
-    /// `align` must be a power of two in `[1, ARENA_MAX_ALIGN]`. The cursor
+    /// `align` must be a power of two in `[1, ARENA_MAX_ALIGN]`
+    /// (`ARENA_MAX_ALIGN == SLOT_ALIGN == 64`; larger alignments are
+    /// rejected fail-closed because the backing store guarantees only
+    /// 64-byte alignment). The cursor
     /// advances over any alignment padding; on any error the cursor and
     /// layout are unchanged. Zero-length reservations are allowed and only
     /// advance the cursor to the aligned position.
@@ -724,7 +743,8 @@ impl CoreArena {
         self.alloc_aligned(slot, kind, count, kind.byte_size())
     }
 
-    /// Allocate `count` elements of `kind` aligned up to `align`.
+    /// Allocate `count` elements of `kind` aligned up to `align`
+    /// (fail-closed `align <= ARENA_MAX_ALIGN == SLOT_ALIGN == 64`).
     ///
     /// The resulting reservation offset and byte length are both multiples of
     /// the element size; otherwise the call fails with
@@ -1009,7 +1029,7 @@ impl CoreArena {
     }
 
     /// Validate an absolute logical span inside `slot` and its `align`-byte
-    /// offset alignment.
+    /// offset alignment (fail-closed `align <= ARENA_MAX_ALIGN`).
     pub fn validate_span(
         &self,
         slot: ArenaSlot,
@@ -1025,7 +1045,9 @@ impl CoreArena {
     }
 
     /// Validate that `[ptr, ptr + len)` lies inside `slot` and that `ptr` is
-    /// `align`-byte aligned. Returns the absolute logical offset from the
+    /// `align`-byte aligned (fail-closed `align <= ARENA_MAX_ALIGN`;
+    /// [`CoreArena::slot_ptr`] guarantees only `SLOT_ALIGN` = 64-byte
+    /// alignment). Returns the absolute logical offset from the
     /// arena base. Rejects stale pointers from before a relocation because
     /// they no longer fall inside the current slot window.
     pub fn validate_pointer(

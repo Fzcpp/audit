@@ -255,9 +255,13 @@ fn reserve_alloc_bounds_alignment_and_cap_validation() {
     assert_eq!(arena.read_u8(&zero, 0).unwrap_err(), ArenaError::Bounds);
     assert_eq!(arena.write_u8(&zero, 0, 1).unwrap_err(), ArenaError::Bounds);
 
-    // Invalid alignments are rejected without moving the cursor.
+    // Invalid alignments are rejected without moving the cursor. Alignment
+    // above SLOT_ALIGN (64) is fail-closed InvalidAlignment (P2-1); the M104
+    // SharedArena cap of 65536 does not apply to this native arena.
+    assert_eq!(ARENA_MAX_ALIGN, SLOT_ALIGN);
+    assert_eq!(ARENA_MAX_ALIGN, 64);
     let used = arena.slot_used(FONT_SLOT);
-    for bad in [0usize, 3, 5, 24, ARENA_MAX_ALIGN * 2] {
+    for bad in [0usize, 3, 5, 24, 128, 256, 65_536, ARENA_MAX_ALIGN * 2] {
         assert_eq!(
             arena.reserve_aligned(FONT_SLOT, 1, bad).unwrap_err(),
             ArenaError::InvalidAlignment
@@ -304,19 +308,32 @@ fn reserve_alloc_bounds_alignment_and_cap_validation() {
     assert_eq!(aligned_f64.offset(), 8);
     assert_eq!(aligned_f64.len(), 8);
 
-    // Max alignment accepted at offset zero.
+    // Maximum accepted alignment is SLOT_ALIGN (64). At a non-zero slot
+    // offset the slot-relative cursor alignment still yields an absolute
+    // offset that is 64-aligned (slot offsets are 64-multiples), so
+    // validate_span / validate_pointer agree — covered exhaustively in
+    // max_align_is_slot_align_and_validators_agree_on_non_zero_offsets.
+    // Anything above 64 is InvalidAlignment, even at slot offset 0.
     let mut max_align = CoreArena::new();
-    max_align.ensure(FONT_SLOT, ARENA_MAX_ALIGN).unwrap();
+    max_align.ensure(FONT_SLOT, 128).unwrap();
     let r = max_align
         .reserve_aligned(FONT_SLOT, 1, ARENA_MAX_ALIGN)
         .unwrap();
     assert_eq!(r.offset(), 0);
+    let used_after_max = max_align.slot_used(FONT_SLOT);
     assert_eq!(
         max_align
-            .reserve_aligned(FONT_SLOT, 1, ARENA_MAX_ALIGN)
+            .reserve_aligned(FONT_SLOT, 1, ARENA_MAX_ALIGN + 1) // 65: not power of two
             .unwrap_err(),
-        ArenaError::OutOfMemory
+        ArenaError::InvalidAlignment
     );
+    assert_eq!(
+        max_align
+            .reserve_aligned(FONT_SLOT, 1, SLOT_ALIGN * 2) // 128: power of two, above cap
+            .unwrap_err(),
+        ArenaError::InvalidAlignment
+    );
+    assert_eq!(max_align.slot_used(FONT_SLOT), used_after_max);
 }
 
 #[test]
@@ -878,7 +895,7 @@ fn pointer_and_span_validation_checks_bounds_alignment_and_staleness() {
             .unwrap_err(),
         ArenaError::Bounds
     );
-    for bad in [0usize, 3, 6, ARENA_MAX_ALIGN * 2] {
+    for bad in [0usize, 3, 6, 128, 65_536, ARENA_MAX_ALIGN * 2] {
         assert_eq!(
             arena
                 .validate_pointer(FONT_SLOT, font_ptr, 1, bad)
@@ -941,6 +958,14 @@ fn pointer_and_span_validation_checks_bounds_alignment_and_staleness() {
         ArenaError::InvalidAlignment
     );
     assert_eq!(
+        arena.validate_span(FONT_SLOT, 0, 1, 128).unwrap_err(),
+        ArenaError::InvalidAlignment
+    );
+    assert_eq!(
+        arena.validate_span(FONT_SLOT, 0, 1, 65_536).unwrap_err(),
+        ArenaError::InvalidAlignment
+    );
+    assert_eq!(
         arena.validate_span(STYLE_SLOT, 0, 1, 1).unwrap_err(),
         ArenaError::Bounds
     );
@@ -957,6 +982,100 @@ fn pointer_and_span_validation_checks_bounds_alignment_and_staleness() {
         ArenaError::Bounds
     );
     assert_eq!(arena.validate_pointer(FONT_SLOT, after, 4, 4).unwrap(), 0);
+}
+
+#[test]
+fn max_align_is_slot_align_and_validators_agree_on_non_zero_offsets() {
+    // P2-1 regression: for align > SLOT_ALIGN the reserve path aligned the
+    // slot-relative cursor while validate_span checked the absolute logical
+    // offset and validate_pointer checked the raw address (only 64-byte
+    // aligned backing), so a successful reservation could fail its own
+    // validators. Alignments above 64 are now rejected fail-closed by every
+    // API; at align <= 64 all three agree on non-zero slot offsets too.
+    assert_eq!(ARENA_MAX_ALIGN, SLOT_ALIGN);
+    assert_eq!(ARENA_MAX_ALIGN, 64);
+
+    let mut arena = CoreArena::new();
+    arena.ensure(FONT_SLOT, 128).unwrap();
+    arena.ensure(STYLE_SLOT, 128).unwrap();
+    // Review repro shape: STYLE sits at non-zero offset 128.
+    assert_eq!(arena.slot_offset(STYLE_SLOT), 128);
+
+    // Every alignment above SLOT_ALIGN is InvalidAlignment everywhere and
+    // leaves the cursor / layout untouched.
+    for bad_align in [128usize, 256, 1024, 65_536] {
+        let before = arena.layout();
+        assert_eq!(
+            arena.reserve_aligned(STYLE_SLOT, 8, bad_align).unwrap_err(),
+            ArenaError::InvalidAlignment,
+            "reserve_aligned align={bad_align}"
+        );
+        assert_eq!(
+            arena
+                .alloc_aligned(STYLE_SLOT, ElemKind::U32, 2, bad_align)
+                .unwrap_err(),
+            ArenaError::InvalidAlignment,
+            "alloc_aligned align={bad_align}"
+        );
+        assert_eq!(
+            arena
+                .validate_span(STYLE_SLOT, arena.slot_offset(STYLE_SLOT), 8, bad_align)
+                .unwrap_err(),
+            ArenaError::InvalidAlignment,
+            "validate_span align={bad_align}"
+        );
+        assert_eq!(
+            arena
+                .validate_pointer(STYLE_SLOT, arena.slot_ptr(STYLE_SLOT), 8, bad_align)
+                .unwrap_err(),
+            ArenaError::InvalidAlignment,
+            "validate_pointer align={bad_align}"
+        );
+        assert_eq!(
+            arena.layout(),
+            before,
+            "layout changed for align={bad_align}"
+        );
+    }
+
+    // FONT at offset 0: the old 65536 case (offset 0 passed validate_span
+    // but failed validate_pointer) is now uniformly InvalidAlignment.
+    assert_eq!(
+        arena.reserve_aligned(FONT_SLOT, 8, 65_536).unwrap_err(),
+        ArenaError::InvalidAlignment
+    );
+    assert_eq!(
+        arena.validate_span(FONT_SLOT, 0, 8, 65_536).unwrap_err(),
+        ArenaError::InvalidAlignment
+    );
+    assert_eq!(
+        arena
+            .validate_pointer(FONT_SLOT, arena.slot_ptr(FONT_SLOT), 8, 65_536)
+            .unwrap_err(),
+        ArenaError::InvalidAlignment
+    );
+
+    // align == SLOT_ALIGN is accepted and consistent across all three
+    // validators on the non-zero STYLE slot: the reservation offset is
+    // 64-aligned absolutely, passes validate_span with the same align, and
+    // the corresponding raw pointer passes validate_pointer.
+    let res = arena.reserve_aligned(STYLE_SLOT, 8, 64).unwrap();
+    assert_eq!(res.offset(), 128);
+    assert_eq!(res.offset() % 64, 0);
+    assert!(arena.validate_span(STYLE_SLOT, res.offset(), 8, 64).is_ok());
+    assert_eq!(
+        arena
+            .validate_pointer(STYLE_SLOT, arena.slot_ptr(STYLE_SLOT), 8, 64)
+            .unwrap(),
+        res.offset()
+    );
+    // align == 64 also rejects a genuinely misaligned absolute offset with
+    // Misaligned (not InvalidAlignment), identically in span validation.
+    assert_eq!(
+        arena.validate_span(STYLE_SLOT, 128 + 1, 8, 64).unwrap_err(),
+        ArenaError::Misaligned
+    );
+    assert_eq!(arena.read_bytes(&res).unwrap().len(), 8);
 }
 
 #[test]
