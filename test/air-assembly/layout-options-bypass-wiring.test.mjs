@@ -248,7 +248,7 @@ test('M926 vertical-align baseline reaches js-layout: inline-block aligns its bo
   assert.equal(box.y, 10, 'explicit baseline: y = lineHeight(20) - boxHeight(10)');
 });
 
-test('M926 vertical-align length declaration reaches js-layout as baseline (review r1 P2)', () => {
+test('M926 vertical-align length declaration reaches js-layout as an AIRS numeric side slot (M117 review r1 P2)', () => {
   const { doc, resolver, hooks } = setup('<div class="wrap">hi<span class="ib"></span></div>', [
     decls({ selector: '.wrap', declarations: [['width', '800px']] }),
     decls({
@@ -262,7 +262,12 @@ test('M926 vertical-align length declaration reaches js-layout as baseline (revi
   const box = res.nodes.get(ib);
   assert.ok(box, 'inline-block box exists');
   assert.equal(box.h, 10);
-  assert.equal(box.y, 10, 'engine maps the declared length to baseline: y = lineHeight(20) - boxHeight(10), not the undeclared y=0');
+  // M117: numeric vertical-align now rides AIRS field 20 and the kernel
+  // resolves the CSS raise instead of mapping lengths to the baseline keyword:
+  // 2em at the default 16px font-size raises 32px from the true baseline
+  // position (y = 4.8), i.e. y = 4.8 - 32 = -27.2.
+  assert.ok(Math.abs(box.y - (-27.2)) < 1e-3,
+    `2em vertical-align applies the CSS raise, got ${box.y}`);
 });
 
 // ---------------------------------------------------------------------------
