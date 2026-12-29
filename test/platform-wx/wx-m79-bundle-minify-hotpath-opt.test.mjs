@@ -147,6 +147,35 @@ const BRACE_CASES = [
   ['object-ternary-continuation', "const o = { a: 1 }\n__probeValue = o ? o.a : 0;", 1, false],
   ['object-logical-continuation', "const o = { a: 1 }\n__probeValue = o && o.a;", 1, false],
   ['restricted-return-kept', 'function f(g) { return\ng; }\n__probeValue = typeof f;', 'function', false],
+  // M79-P2-1 (review round 1): named generator / async-generator function
+  // expressions. Pre-fix, collectExpressionBraceEnds checked only the token
+  // immediately before `(` (`q`) and two back (`qq`); for `function* name(`
+  // (and the `async` variant) `q` is the name and `qq` is `*`, so the
+  // `function` keyword was never seen, the body brace was classified as a
+  // statement block, the required break was dropped, and minify failed
+  // closed with WHITESPACE_MINIFY_PARSE_FAILED. These rows pin the fixed
+  // search-back classification: expression values keep their break at top
+  // level and immediately before an outer `}`; declarations drop it.
+  ['named-generator-expr-keeps-break', 'const f = function* g() { yield 1 }\n__probeValue = f().next().value;', 1, false],
+  ['named-async-generator-expr-keeps-break', 'const f = async function* g() { yield 1 }\n__probeValue = typeof f;', 'function', false],
+  ['named-generator-expr-before-outer-brace', '(function () { const f = function* g() { yield 1 }\n__probeValue = f().next().value; })();', 1, false],
+  ['named-async-generator-before-outer-brace', '{ const f = async function* g() { yield 1 }\n__probeValue = typeof f; }', 'function', false],
+  ['named-generator-decl-then-fn-drops', 'function* g() { yield 1 }\nfunction h() { return g().next().value }\n__probeValue = h();', 1, true],
+  ['named-async-generator-decl-then-fn-drops', 'async function* g() { yield 1 }\nfunction h() { return typeof g }\n__probeValue = h();', 'function', true],
+  ['anon-generator-expr-keeps-break', 'const f = function* () { yield 1 }\n__probeValue = f().next().value;', 1, false],
+  ['anon-async-generator-expr-keeps-break', 'const f = async function* () { yield 1 }\n__probeValue = typeof f;', 'function', false],
+  ['async-function-expr-keeps-break', 'const f = async function g() { return 1 }\n__probeValue = typeof f;', 'function', false],
+  // Method / getter / setter / generator / async members (object + class):
+  // member-body `}` followed by `,` or the next member name must lex and
+  // parse identically with the break dropped or kept; token-stream + AST
+  // parity is asserted for every row.
+  ['object-method-getter-setter', 'const o = { m() { return 1 },\nget x() { return 2 },\nset x(v) { this._x = v } };\n__probeValue = o.m() + o.x;', 3, true],
+  ['object-generator-async-methods', 'const o = { *m() { yield 1 },\nasync *n() { yield 2 },\nasync p() { return 3 } };\n__probeValue = String(o.m().next().value) + typeof o.p;', '1function', true],
+  ['class-method-getter-generator', 'class A { m() { return 1 }\nget x() { return 2 }\n*g() { yield 3 }\nasync p() { return 4 } }\nfunction h() { return new A().m() + new A().x + new A().g().next().value }\n__probeValue = h();', 6, true],
+  // Template-substitution objects: `${ {a:1} }` — the substitution brace is
+  // an expression value and the object literal inside it keeps its meaning.
+  ['template-substitution-object', 'const s = `x${ {a: 1}.a }y`;\n__probeValue = s;', 'x1y', true],
+  ['template-substitution-object-nested', 'const o = { a: `x${ {b: 2}.b }y` };\n__probeValue = o.a;', 'x2y', true],
 ];
 
 test('M79: conservative profile drops breaks after statement-block braces only; expression braces and continuations keep them', () => {

@@ -291,8 +291,20 @@ function collectExpressionBraceEnds(tokens) {
         if (q && q.keyword === 'function') {
           expr = !isStatementStartPrev(beforeFunction(openIdx - 1));
         } else if (q && qq && qq.keyword === 'function' && (q.text === '*' || q.type === tokTypes.name)) {
-          // `function name() {}` / `function* () {}`
+          // `function name() {}` / `function* () {}`: `function` is at openIdx-2.
           expr = !isStatementStartPrev(beforeFunction(openIdx - 2));
+        } else if (q && q.type === tokTypes.name) {
+          // `function* name() {}` (incl. `async function* name() {}`): the
+          // token before `(` is the name, before that `*`, before that the
+          // `function` keyword — so neither `q` nor `qq` is `function`
+          // (M79-P2-1). Search back for the keyword instead of fixed offsets:
+          // fixed openIdx arithmetic here misclassified named generator
+          // expressions as statement blocks, dropped their required break,
+          // and minify then failed closed on the glued output.
+          const qqq = openIdx !== undefined && openIdx > 2 ? tokens[openIdx - 3] : null;
+          expr = qqq && qqq.keyword === 'function'
+            ? !isStatementStartPrev(beforeFunction(openIdx - 3))
+            : true;
         } else {
           // if/for/while/switch/with/catch heads and method bodies: the
           // closing brace is followed by ',', '}', a member name or a
