@@ -135,7 +135,11 @@ function samePathWindowsSafe(a, b) {
 }
 
 function isReportsPath(absPath) {
-  return isUnderDir(absPath, path.join(AUDIT_DIR, 'reports'));
+  // path.relative preserves the caller's casing, so on win32 (case-
+  // insensitive NTFS) REPORTS/ variants would evade a case-sensitive
+  // prefix check while still resolving to the same directory (M370).
+  const folded = process.platform === 'win32' ? (p) => path.resolve(p).toLowerCase() : (p) => path.resolve(p);
+  return isUnderDir(folded(absPath), folded(path.join(AUDIT_DIR, 'reports')));
 }
 
 function shortLabel(absPath) {

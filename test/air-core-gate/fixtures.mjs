@@ -98,6 +98,29 @@ export function exportSection(entries) {
   return section(7, Buffer.concat(parts));
 }
 
+// Raw generic section constructor, exported so tests can assemble
+// modules out of canonical order (e.g. export before memory) or inject
+// sections in legal-but-unusual positions (datacount, custom).
+export function rawSection(id, payload) {
+  return section(id, payload);
+}
+
+export function nameSectionEntry(s) {
+  return nameBytes(s);
+}
+
+export function headerBytes(magicBytes, version) {
+  return header(magicBytes, version);
+}
+
+export function datacountSection(count) {
+  return section(12, uleb(count));
+}
+
+export function customSection(name, payloadBytes = Buffer.alloc(0)) {
+  return section(0, Buffer.concat([nameBytes(name), payloadBytes]));
+}
+
 export function codeSection(bodies) {
   // bodies: array of instruction-byte arrays (without the body size prefix)
   const parts = [uleb(bodies.length)];

@@ -9,13 +9,18 @@
 //      deduplicated, plus air_core_abi_version / air_core_capabilities,
 //      plus the host exports memory / __data_end / __heap_base), compared
 //      by name AND kind; missing / extra / kind-mismatch / duplicates all fail
-//   5. optional brotli twin (.wasm.br): existence (mode-dependent), brotli
+//   5. canonical section order (custom sections anywhere; datacount in
+//      its spec slot between element and code) and every export index
+//      inside its index space (imported + defined counts per kind), so
+//      binaries no engine can instantiate never pass the static gate
+//   6. optional brotli twin (.wasm.br): existence (mode-dependent), brotli
 //      round-trip byte identity (length + sha256) and size summary
-//   6. optional ABI probe: instantiate with no imports and call
+//   7. optional ABI probe: instantiate with no imports and call
 //      air_core_abi_version() / air_core_capabilities()
 //
 // The wasm structure is read with a small hand-rolled section parser
-// (LEB128, section bounds, singleton-section uniqueness) instead of relying
+// (LEB128, section bounds, singleton-section uniqueness, section order,
+// export indexes) instead of relying
 // on WebAssembly.Module alone, so truncated/corrupt binaries produce coded,
 // deterministic failures and import/memory counts include imported entries
 // that Module.exports/imports summaries would not fully describe. The test
@@ -373,6 +378,24 @@ class Reader {
       throw new ParseFailure('section-trailing-bytes', `${what}: 节内剩余 ${this.remaining()} 字节未消费`);
     }
   }
+
+  skipBytes(n, what) {
+    if (n > this.remaining()) {
+      throw new ParseFailure('truncated', `${what}: 需要 ${n} 字节，剩余仅 ${this.remaining()}`);
+    }
+    this.pos += n;
+  }
+
+  // Walk one signed LEB128 (<= 10 bytes, s64/input-global operand shape)
+  // without decoding its value; only the byte count matters for the
+  // count-only global-init scan above.
+  slebToEnd(what) {
+    for (let i = 0; i < 10; i += 1) {
+      const b = this.byte(what);
+      if ((b & 0x80) === 0) return;
+    }
+    throw new ParseFailure('leb-overflow', `${what}: signed LEB128 超过 10 字节`);
+  }
 }
 
 function parseImportSection(r, out) {
@@ -409,6 +432,67 @@ function parseMemorySection(r, out) {
     out.memories.push({ imported: false, ...r.limits(`memory[${i}]`) });
   }
   r.done('memory section');
+  out.counts.defined.memory = count;
+}
+
+// Count-only parses of the sections that define the remaining index
+// spaces (function/table/global). Bodies are deliberately NOT walked:
+// only the leading count vector matters for export-index validation, and
+// deep body validation stays with the platform loader.
+function parseFunctionSection(r, out) {
+  const count = r.uleb('function count');
+  for (let i = 0; i < count; i += 1) {
+    r.uleb(`function[${i}] type index`);
+  }
+  r.done('function section');
+  out.counts.defined.function = count;
+}
+
+function parseTableSection(r, out) {
+  const count = r.uleb('table count');
+  for (let i = 0; i < count; i += 1) {
+    const elemByte = r.byte(`table[${i}] element type`);
+    if (elemByte !== 0x70 && elemByte !== 0x6f) {
+      throw new ParseFailure('invalid-table-elemtype', `table[${i}]: 未知元素类型字节 0x${elemByte.toString(16)}`);
+    }
+    r.limits(`table[${i}]`);
+  }
+  r.done('table section');
+  out.counts.defined.table = count;
+}
+
+function parseGlobalSection(r, out) {
+  const count = r.uleb('global count');
+  for (let i = 0; i < count; i += 1) {
+    r.byte(`global[${i}] type`);
+    const mutability = r.byte(`global[${i}] mutability`);
+    if (mutability !== 0x00 && mutability !== 0x01) {
+      throw new ParseFailure('invalid-global-mutability', `global[${i}]: mutability 字节必须是 0x00/0x01，收到 0x${mutability.toString(16)}`);
+    }
+    // init expression: constant instructions terminated by `end` (0x0b),
+    // as in every const / global.get initializer the dist kernels emit.
+    // A nested block opcode cannot appear in a constant expression, so a
+    // flat scan to the terminator is a sound count-only walk.
+    let terminated = false;
+    while (r.remaining() > 0) {
+      const op = r.byte(`global[${i}] init opcode`);
+      if (op === 0x0b) { terminated = true; break; }
+      if (op === 0x41 || op === 0x42) r.slebToEnd(`global[${i}] i32/i64.const operand`);
+      else if (op === 0x43) r.skipBytes(4, `global[${i}] f32.const operand`);
+      else if (op === 0x44) r.skipBytes(8, `global[${i}] f64.const operand`);
+      else if (op === 0x23) r.uleb(`global[${i}] global.get index`);
+      else if (op === 0xd0) r.byte(`global[${i}] ref.null` + ' heap type');
+      else if (op === 0xd2) r.uleb(`global[${i}] ref.func index`);
+      else {
+        throw new ParseFailure('unsupported-global-init', `global[${i}]: init 表达式含未支持的操作码 0x${op.toString(16)}`);
+      }
+    }
+    if (!terminated) {
+      throw new ParseFailure('truncated', `global[${i}]: init 表达式提前结束，未见 end`);
+    }
+  }
+  r.done('global section');
+  out.counts.defined.global = count;
 }
 
 function parseExportSection(r, out) {
@@ -438,6 +522,21 @@ export function parseWasm(bytesInput) {
     memories: [],
     exports: [],
     errors: [],
+    // Index-space totals actually measured by the parser:
+    //   defined counts come from the count vectors of sections
+    //   3/4/5/6 (null when that section never parsed -- validation is
+    //   then skipped, and the `parse` check already fails closed);
+    //   imported counts come from the fully decoded import entries.
+    counts: {
+      imported: { function: 0, table: 0, memory: 0, global: 0 },
+      defined: { function: null, table: null, memory: null, global: null },
+    },
+    // Canonical section-order violations (empty on well-formed input).
+    sectionOrderErrors: [],
+    // Export entries whose index falls outside its index space
+    // ({name, kind, index, spaceSize}); only computed when the relevant
+    // index space is fully measured AND parsing otherwise succeeded.
+    exportIndexErrors: [],
   };
   const fail = (code, message) => { out.errors.push({ code, message }); };
 
@@ -455,6 +554,28 @@ export function parseWasm(bytesInput) {
   if (!out.header.magicOk || !out.header.versionOk) return out;
 
   const seenSingleton = new Set();
+  // Canonical rank: datacount (12) sits between element (9) and code (10)
+  // in the spec grammar, so raw-id monotonicity would false-positive on
+  // legal 9,12,10,11 modules. Custom sections (0) may appear anywhere.
+  const SECTION_RANK = new Map([
+    [1, 1], [2, 2], [3, 3], [4, 4], [5, 5], [6, 6],
+    [7, 7], [8, 8], [9, 9], [12, 10], [10, 11], [11, 12],
+  ]);
+  let lastRank = 0;
+  let lastSectionLabel = 'header';
+  const sectionOrder = (id) => {
+    if (id === 0) return;
+    const rank = SECTION_RANK.get(id);
+    if (rank <= lastRank) {
+      out.sectionOrderErrors.push({
+        code: 'section-order',
+        message: `section ${id} (${SECTION_NAMES.get(id)}) 出现在 ${lastSectionLabel} 之后，违反规范节序（非 custom 节必须按 type/import/function/table/memory/global/export/start/element/datacount/code/data 顺序）`,
+      });
+      return;
+    }
+    lastRank = rank;
+    lastSectionLabel = `section ${id} (${SECTION_NAMES.get(id)})`;
+  };
   let pos = 8;
   try {
     while (pos < buf.length) {
@@ -472,23 +593,58 @@ export function parseWasm(bytesInput) {
       }
       const sectionEnd = r.pos + size;
       out.sections.push({ id, name: SECTION_NAMES.get(id), size });
+      sectionOrder(id);
       if (id !== 0) {
         if (seenSingleton.has(id)) {
           throw new ParseFailure('duplicate-section', `section ${id} (${SECTION_NAMES.get(id)}) 重复出现`);
         }
         seenSingleton.add(id);
       }
-      if (id === 2 || id === 5 || id === 7) {
-        const sr = new Reader(buf, r.pos, sectionEnd);
-        if (id === 2) parseImportSection(sr, out);
-        else if (id === 5) parseMemorySection(sr, out);
-        else parseExportSection(sr, out);
-      }
+      const sr = new Reader(buf, r.pos, sectionEnd);
+      if (id === 2) parseImportSection(sr, out);
+      else if (id === 3) parseFunctionSection(sr, out);
+      else if (id === 4) parseTableSection(sr, out);
+      else if (id === 5) parseMemorySection(sr, out);
+      else if (id === 6) parseGlobalSection(sr, out);
+      else if (id === 7) parseExportSection(sr, out);
       pos = sectionEnd;
     }
   } catch (err) {
     if (err instanceof ParseFailure) fail(err.code, err.message);
     else throw err;
+  }
+
+  // Imported index-space sizes: only the fully decoded import entries
+  // count, so a truncated import section can never shrink the space and
+  // fabricate a spurious out-of-range (the `parse` check fails meanwhile).
+  for (const imp of out.imports) out.counts.imported[imp.kind] += 1;
+
+  // Export-index validation (the static gate must never bless a binary
+  // no engine can instantiate). Requires a clean parse and a measured
+  // defined count for the entry's kind; note datacount (12) is legal
+  // both before element (9) and after code (10), and its position
+  // relative to those does not affect any index space -- section-order
+  // is intentionally not a hard parse error, it is a gate failure.
+  if (out.errors.length === 0) {
+    const spaces = {
+      function: out.counts.imported.function + (out.counts.defined.function ?? 0),
+      table: out.counts.imported.table + (out.counts.defined.table ?? 0),
+      memory: out.counts.imported.memory + (out.counts.defined.memory ?? 0),
+      global: out.counts.imported.global + (out.counts.defined.global ?? 0),
+    };
+    const measured = {
+      function: out.counts.defined.function !== null,
+      table: out.counts.defined.table !== null,
+      memory: out.counts.defined.memory !== null,
+      global: out.counts.defined.global !== null,
+    };
+    for (const e of out.exports) {
+      if (!measured[e.kind]) continue;
+      const spaceSize = spaces[e.kind];
+      if (!(e.index >= 0 && e.index < spaceSize)) {
+        out.exportIndexErrors.push({ name: e.name, kind: e.kind, index: e.index, spaceSize });
+      }
+    }
   }
   return out;
 }
@@ -750,6 +906,23 @@ export async function evaluateCoreGate(bytesInput, options = {}) {
     failures.push({ code: 'exports-duplicate', message: `重复导出：${exportCompare.duplicates.join(',')}` });
   }
 
+  // 4b. section order + export indexes (binaries no engine can load must
+  // not pass the default static gate even when the name+kind set matches).
+  const structureOk = parsed.sectionOrderErrors.length === 0 && parsed.exportIndexErrors.length === 0;
+  addCheck('structure', structureOk,
+    `sectionOrderErrors=${parsed.sectionOrderErrors.length} exportIndexErrors=${parsed.exportIndexErrors.length}`);
+  for (const e of parsed.sectionOrderErrors) {
+    failures.push({ code: 'section-order', message: e.message });
+  }
+  if (parsed.exportIndexErrors.length > 0) {
+    failures.push({
+      code: 'export-index-out-of-range',
+      message: parsed.exportIndexErrors
+        .map((e) => `${e.name}:${e.kind} index=${e.index} space=${e.spaceSize}`)
+        .join('; '),
+    });
+  }
+
   // 5. brotli twin
   const { twin, ok: twinOk, failures: twinFailures } = evaluateBrTwin({
     mode: brMode,
@@ -801,6 +974,12 @@ export async function evaluateCoreGate(bytesInput, options = {}) {
       })),
     },
     exports: exportCompare,
+    structure: {
+      sectionOrderErrors: parsed.sectionOrderErrors.map((e) => ({ code: e.code, message: e.message })),
+      exportIndexErrors: parsed.exportIndexErrors.map((e) => ({
+        name: e.name, kind: e.kind, index: e.index, spaceSize: e.spaceSize,
+      })),
+    },
     brTwin: twin,
     abiProbe,
     checks,

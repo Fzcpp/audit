@@ -132,6 +132,33 @@ test('M111 CLI refuses reports/ output without --allow-reports-write; json-out =
   });
 });
 
+test('M111-r1 CLI refuses REPORTS/ uppercase variant on win32 (case-insensitive reports guard)', () => {
+  if (process.platform !== 'win32') return; // NTFS path casing is the vector under test
+  withTempDir('m111-cli-reports-case-', (dir) => {
+    const wasmPath = path.join(dir, 'core.wasm');
+    fs.writeFileSync(wasmPath, passingWasm());
+    const reportsJson = path.join(AUDIT_DIR, 'REPORTS', 'm111-should-not-exist-case.json');
+    try {
+      const r = runCli([wasmPath, '--json-out', reportsJson]);
+      assert.equal(r.status, 2, `${r.stdout}\n${r.stderr}`);
+      assert.equal(fs.existsSync(reportsJson), false);
+      // Mixed-case spelling of the audit dir itself must be refused too.
+      const mixedJson = path.join(AUDIT_DIR, 'reports', 'm111-should-not-exist-mixed.json');
+      const upperAuditDir = AUDIT_DIR.toUpperCase();
+      const mixedPath = path.join(upperAuditDir, 'REPORTS', 'm111-should-not-exist-mixed.json');
+      try {
+        const rMixed = runCli([wasmPath, '--json-out', mixedPath]);
+        assert.equal(rMixed.status, 2, `${rMixed.stdout}\n${rMixed.stderr}`);
+        assert.equal(fs.existsSync(mixedJson), false);
+      } finally {
+        try { fs.rmSync(mixedJson, { force: true }); } catch { /* ignore */ }
+      }
+    } finally {
+      try { fs.rmSync(reportsJson, { force: true }); } catch { /* ignore */ }
+    }
+  });
+});
+
 test('M111 CLI --expect-file overrides the pinned list; malformed expect file exits 2', () => {
   withTempDir('m111-cli-expect-', (dir) => {
     const wasmPath = path.join(dir, 'small.wasm');

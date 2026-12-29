@@ -17,7 +17,18 @@ import {
   parseWasm,
   sha256Hex,
 } from '../../tools/air-core-gate/core-gate.mjs';
-import { buildWasm, constReturnBody } from './fixtures.mjs';
+import {
+  buildWasm,
+  constReturnBody,
+  customSection,
+  datacountSection,
+  exportSection,
+  functionSection,
+  headerBytes,
+  memorySection,
+  rawSection,
+  typeSection,
+} from './fixtures.mjs';
 
 const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
 const AUDIT_DIR = path.resolve(TEST_DIR, '..', '..');
@@ -114,8 +125,9 @@ test('M111 synthetic passing module: all checks pass, deterministic report shape
   assert.equal(report.pass, true, JSON.stringify(report.failures));
   assert.deepEqual(report.failures, []);
   assert.deepEqual(report.checks.map((c) => `${c.name}=${c.ok}`), [
-    'header=true', 'parse=true', 'imports=true', 'memory=true', 'exports=true', 'brTwin=true',
+    'header=true', 'parse=true', 'imports=true', 'memory=true', 'exports=true', 'structure=true', 'brTwin=true',
   ]);
+  assert.deepEqual(report.structure, { sectionOrderErrors: [], exportIndexErrors: [] });
   assert.equal(report.header.magicOk, true);
   assert.equal(report.header.version, 1);
   assert.equal(report.imports.count, 0);
@@ -390,4 +402,114 @@ test('M111 API misuse throws (bad brMode, malformed expected) instead of passing
     () => evaluateCoreGate(passingWasm(), { expected: ['x', 'x'] }),
     /重复/,
   );
+});
+
+// --- M111-r1 P1-1 regression: section order + export index spaces --------
+
+function structureFailure(report) {
+  return report.failures.find((f) => f.code === 'export-index-out-of-range' || f.code === 'section-order');
+}
+
+test('M111-r1 export function index 999 (only 109 defined) fails closed', async () => {
+  const exports = passingExports().map((e) =>
+    (e.name === 'air_core_abi_version' ? { ...e, index: 999 } : e));
+  const wasm = passingWasm({ exports });
+  // The platform loader must reject this binary -- the gate may not pass it.
+  assert.throws(() => new WebAssembly.Module(wasm), /out of bounds/);
+  const report = await evaluateCoreGate(wasm);
+  assert.equal(report.pass, false, JSON.stringify(report.failures));
+  assert.equal(report.checks.find((c) => c.name === 'structure').ok, false);
+  assert.ok(report.failures.some((f) => f.code === 'export-index-out-of-range'));
+  assert.deepEqual(report.structure.exportIndexErrors, [
+    { name: 'air_core_abi_version', kind: 'function', index: 999, spaceSize: 109 },
+  ]);
+  assert.deepEqual(report.structure.sectionOrderErrors, []);
+});
+
+test('M111-r1 export memory index 7 (only 1 memory) fails closed', async () => {
+  const exports = passingExports().map((e) =>
+    (e.name === 'memory' ? { ...e, index: 7 } : e));
+  const wasm = passingWasm({ exports });
+  assert.throws(() => new WebAssembly.Module(wasm), /invalid exported memory index 7/);
+  const report = await evaluateCoreGate(wasm);
+  assert.equal(report.pass, false, JSON.stringify(report.failures));
+  assert.equal(report.checks.find((c) => c.name === 'structure').ok, false);
+  assert.ok(report.failures.some((f) => f.code === 'export-index-out-of-range'));
+  assert.deepEqual(report.structure.exportIndexErrors, [
+    { name: 'memory', kind: 'memory', index: 7, spaceSize: 1 },
+  ]);
+});
+
+test('M111-r1 export-before-memory section order fails with section-order', async () => {
+  // Hand-assembled out-of-order module: export (7) before memory (5).
+  // A custom expect list keeps every other check green so section-order
+  // is the sole reason for failure; the platform loader rejects it too.
+  const wasm = Buffer.concat([
+    headerBytes(),
+    typeSection(),
+    functionSection([0]),
+    exportSection([
+      { name: 'memory', kind: 'memory', index: 0 },
+      { name: 'only_func', kind: 'function', index: 0 },
+    ]),
+    memorySection([{ min: 1 }]),
+  ]);
+  assert.throws(() => new WebAssembly.Module(wasm), /CompileError|invalid exported memory/);
+  const report = await evaluateCoreGate(wasm, {
+    expected: normalizeExpectedList(['memory:memory', 'only_func:function']),
+  });
+  assert.equal(report.pass, false, JSON.stringify(report.failures));
+  assert.equal(report.checks.find((c) => c.name === 'structure').ok, false);
+  assert.ok(report.failures.some((f) => f.code === 'section-order'));
+  assert.equal(report.structure.sectionOrderErrors.length, 1);
+  assert.match(report.structure.sectionOrderErrors[0].message, /memory/);
+});
+
+test('M111-r1 datacount in its legal slot (after element, before code) passes structure', async () => {
+  const wasm = Buffer.concat([
+    headerBytes(),
+    typeSection(),
+    customSection('name', Buffer.from([0x00])),
+    functionSection([0]),
+    memorySection([{ min: 1 }]),
+    exportSection([
+      { name: 'memory', kind: 'memory', index: 0 },
+      { name: 'only_func', kind: 'function', index: 0 },
+    ]),
+    datacountSection(0),
+    // code section (id 10) with one empty body: count 1, body size 2 (0 locals + end)
+    rawSection(10, Buffer.from([0x01, 0x02, 0x00, 0x0b])),
+  ]);
+  assert.ok(new WebAssembly.Module(wasm) instanceof WebAssembly.Module);
+  const report = await evaluateCoreGate(wasm, {
+    expected: normalizeExpectedList(['memory:memory', 'only_func:function']),
+  });
+  assert.equal(report.pass, true, JSON.stringify(report.failures));
+  assert.equal(report.checks.find((c) => c.name === 'structure').ok, true);
+});
+
+test('M111-r1 global/table export indexes are validated against measured spaces', async () => {
+  // __heap_base at global index 5 with only 2 defined globals.
+  const badGlobal = passingExports().map((e) =>
+    (e.name === '__heap_base' ? { ...e, index: 5 } : e));
+  const wasmBadGlobal = passingWasm({ exports: badGlobal });
+  assert.throws(() => new WebAssembly.Module(wasmBadGlobal), /out of bounds/);
+  const rBad = await evaluateCoreGate(wasmBadGlobal);
+  assert.equal(rBad.pass, false);
+  assert.deepEqual(rBad.structure.exportIndexErrors, [
+    { name: '__heap_base', kind: 'global', index: 5, spaceSize: 2 },
+  ]);
+
+  // Table space: 1 defined table; exporting index 3 must fail, index 0 passes.
+  const base = passingExports();
+  const rBadTable = await evaluateCoreGate(buildWasm({
+    exports: [...base, { name: 'tbl', kind: 'table', index: 3 }],
+    tables: [{ min: 0 }],
+    globals: 2,
+    valueReturningExports: ['air_core_abi_version', 'air_core_capabilities'],
+  }));
+  assert.equal(rBadTable.pass, false);
+  assert.deepEqual(rBadTable.structure.exportIndexErrors, [
+    { name: 'tbl', kind: 'table', index: 3, spaceSize: 1 },
+  ]);
 });
