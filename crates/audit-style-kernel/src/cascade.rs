@@ -1430,7 +1430,7 @@ pub fn resolve_all(table: &RuleTable, tree: &Tree) -> ResolveOutput {
             .and_then(|p| entries[p as usize].as_ref());
         let entry = resolve_node(table, tree, &index, &env, node_index as u32, parent_entry);
         let side_snapshot = out.side_tables.snapshot();
-        match emit_node(&entry, &mut out.side_tables, tree.viewport_w, tree.viewport_h) {
+        match emit_node(&entry, &mut out.side_tables, tree.viewport_w, tree.viewport_h, tree.schema_rev) {
             Ok(words) => {
                 out.records[node_index] = words;
                 out.errors[node_index] = NODE_ERR_NONE;
@@ -2536,7 +2536,13 @@ fn is_integer_token(s: &str) -> bool {
 mod tests {
     use super::*;
     use crate::apr1::{decode_apr1, RuleTable};
-    use crate::tree::{decode_tree, encode_tree_for_test, KIND_DOCUMENT, KIND_ELEMENT};
+    use crate::rev1::{
+        expected_transform_pct_flags, validate_style_record, ValidateOptions,
+    };
+    use crate::tree::{
+        decode_tree, encode_tree_for_test, encode_tree_with_flags_for_test, KIND_DOCUMENT,
+        KIND_ELEMENT, TREE_FLAG_SCHEMA_REV1, TREE_FLAG_UA_DEFAULTS,
+    };
 
     fn enc_str(w: &mut Vec<u8>, s: &str) {
         let units: Vec<u16> = s.encode_utf16().collect();
@@ -2631,6 +2637,129 @@ mod tests {
         for w in 120..128 {
             assert_eq!(words[w], 0, "reserved word {w}");
         }
+    }
+
+    #[test]
+    fn rev1_tree_emits_rev1_words_and_keeps_layout_words() {
+        let rules = table(&[
+            class_rule(
+                "row",
+                &[
+                    ("display", "table-row"),
+                    ("text-overflow", "ellipsis"),
+                    ("vertical-align", "10%"),
+                    ("transform", "translate(50%, 0)"),
+                ],
+                0.0,
+            ),
+            class_rule(
+                "cell",
+                &[
+                    ("display", "table-cell"),
+                    ("text-overflow", "clip"),
+                    ("vertical-align", "0.5em"),
+                ],
+                1.0,
+            ),
+            class_rule(
+                "plain",
+                &[
+                    ("color", "#00ff00"),
+                    ("vertical-align", "middle"),
+                    ("text-overflow", "bogus"),
+                ],
+                2.0,
+            ),
+            class_rule("zero", &[("vertical-align", "0")], 3.0),
+            class_rule("ch", &[("vertical-align", "2ch")], 4.0),
+            class_rule("neg", &[("vertical-align", "-2px"), ("text-overflow", "clip")], 5.0),
+        ]);
+        let nodes = [
+            (-1, KIND_DOCUMENT, 0, 0, "#DOCUMENT", "", "", vec![], vec![]),
+            (0, KIND_ELEMENT, 0, 0, "DIV", "", "row", vec![], vec![]),
+            (0, KIND_ELEMENT, 0, 0, "DIV", "", "cell", vec![], vec![]),
+            (0, KIND_ELEMENT, 0, 0, "DIV", "", "plain", vec![], vec![]),
+            (0, KIND_ELEMENT, 0, 0, "DIV", "", "zero", vec![], vec![]),
+            (0, KIND_ELEMENT, 0, 0, "DIV", "", "ch", vec![], vec![]),
+            (0, KIND_ELEMENT, 0, 0, "DIV", "", "neg", vec![], vec![]),
+        ];
+        let rev0_tree = decode_tree(&encode_tree_for_test(1000.0, 800.0, 16.0, &nodes)).unwrap();
+        let rev1_tree = decode_tree(&encode_tree_with_flags_for_test(
+            1000.0,
+            800.0,
+            16.0,
+            TREE_FLAG_UA_DEFAULTS | TREE_FLAG_SCHEMA_REV1,
+            &nodes,
+        ))
+        .unwrap();
+        assert_eq!(rev0_tree.schema_rev, 0);
+        assert_eq!(rev1_tree.schema_rev, 1);
+        let rev0 = resolve_all(&rules, &rev0_tree);
+        let rev1 = resolve_all(&rules, &rev1_tree);
+        assert_eq!(rev0.errors, rev1.errors);
+        assert!(rev0.errors.iter().all(|&e| e == NODE_ERR_NONE));
+
+        // Non-element rows (node 0 is the document root) stay all-zero in
+        // both modes; resolved element rows carry the requested schema rev.
+        assert!(rev0.records[0].iter().all(|&w| w == 0));
+        assert!(rev1.records[0].iter().all(|&w| w == 0));
+        for node in 1..rev0.records.len() {
+            let a = &rev0.records[node];
+            let b = &rev1.records[node];
+            assert_eq!(a[W_SCHEMA_REV], STYLE_SCHEMA_REV_0, "rev0 schema word node {node}");
+            for word in 120..128 {
+                assert_eq!(a[word], 0, "rev0 reserved word {word} node {node}");
+            }
+            assert_eq!(b[W_SCHEMA_REV], STYLE_SCHEMA_REV_1, "rev1 schema word node {node}");
+            for word in 1..120 {
+                assert_eq!(b[word], a[word], "layout word {word} node {node}");
+            }
+            assert_eq!(b[W_RESERVED_126], 0);
+            assert_eq!(b[W_RESERVED_127], 0);
+            assert_eq!(b[W_FONT_CHAIN_ID], 0, "fontChainId placeholder node {node}");
+            assert!(validate_style_record(a, &ValidateOptions::default()).is_ok());
+            let expected = expected_transform_pct_flags(b, &rev1.side_tables.transforms);
+            let opts = ValidateOptions {
+                font_chain_registry_size: Some(0),
+                expected_transform_pct_flags: expected,
+            };
+            let out = validate_style_record(b, &opts).expect("emitted rev1 record must validate");
+            assert_eq!(out.schema_rev, 1);
+        }
+
+        let row = &rev1.records[1];
+        assert_eq!(row[W_DISPLAY], 2, "table-row degrades to block layout word");
+        assert_eq!(row[W_DISPLAY_OVERRIDE], SIDE_DISPLAY_TABLE_ROW);
+        assert_eq!(row[W_TEXT_OVERFLOW], TEXT_OVERFLOW_ELLIPSIS);
+        assert_eq!(row[W_VERTICAL_ALIGN_UNIT], VA_UNIT_PERCENT);
+        assert_eq!(row[W_VERTICAL_ALIGN_VALUE], 10.0f32.to_bits());
+        assert_eq!(row[W_TRANSFORM_PCT_FLAGS], TRANSFORM_PCT_TRANSLATE_X);
+
+        let cell = &rev1.records[2];
+        assert_eq!(cell[W_DISPLAY_OVERRIDE], SIDE_DISPLAY_TABLE_CELL);
+        assert_eq!(cell[W_DISPLAY], 13, "table-cell keeps V2 table-cell code");
+        assert_eq!(cell[W_TEXT_OVERFLOW], TEXT_OVERFLOW_CLIP);
+        assert_eq!(cell[W_VERTICAL_ALIGN_UNIT], VA_UNIT_EM);
+        assert_eq!(cell[W_VERTICAL_ALIGN_VALUE], 0.5f32.to_bits());
+        assert_eq!(cell[W_TRANSFORM_PCT_FLAGS], 0);
+
+        let plain = &rev1.records[3];
+        assert_eq!(plain[W_DISPLAY_OVERRIDE], SIDE_DISPLAY_BLOCK);
+        assert_eq!(plain[W_TEXT_OVERFLOW], TEXT_OVERFLOW_UNSET);
+        assert_eq!(plain[W_VERTICAL_ALIGN_UNIT], VA_UNIT_NONE);
+        assert_eq!(plain[W_VERTICAL_ALIGN_VALUE], 0);
+
+        let zero = &rev1.records[4];
+        assert_eq!(zero[W_VERTICAL_ALIGN_UNIT], VA_UNIT_PX);
+        assert_eq!(zero[W_VERTICAL_ALIGN_VALUE], 0);
+        let ch = &rev1.records[5];
+        assert_eq!(ch[W_VERTICAL_ALIGN_UNIT], VA_UNIT_NONE, "ch unit is out of rev1 grammar");
+        assert_eq!(ch[W_VERTICAL_ALIGN_VALUE], 0);
+        let neg = &rev1.records[6];
+        assert_eq!(neg[W_VERTICAL_ALIGN_UNIT], VA_UNIT_PX);
+        assert_eq!(neg[W_VERTICAL_ALIGN_VALUE], (-2.0f32).to_bits());
+        assert_eq!(neg[W_TEXT_OVERFLOW], TEXT_OVERFLOW_CLIP);
+        assert_eq!(neg[W_TRANSFORM_PCT_FLAGS], 0);
     }
 
     #[test]

@@ -78,17 +78,27 @@ function isElement(node) {
   return typeof node.tagName === 'string' && node.tagName.length > 0 && node.tagName[0] !== '#';
 }
 
+export const TREE_FLAG_UA_DEFAULTS = 1 << 0;
+export const TREE_FLAG_SCHEMA_REV1 = 1 << 1;
+
 /**
  * Encode a resolver virtual tree (`doc()` / `el()` / `textNode()` from
  * test/air-style/helpers.mjs) into AST1 bytes.
  * @param {object} root
- * @param {{viewport:{width:number,height:number}, defaultFontSize?:number, uaDefaults?:boolean}} options
+ * @param {{viewport?:{width:number,height:number}, defaultFontSize?:number, uaDefaults?:boolean, schemaRev?:0|1}} options
+ *   `schemaRev: 1` sets `TREE_FLAG_SCHEMA_REV1` so the style kernel emits
+ *   StyleRecord v2 rev1 words 120-125; default (0 / omitted) keeps rev0.
  * @returns {Uint8Array}
  */
 export function encodeTree(root, options) {
   const vp = options.viewport || { width: 0, height: 0 };
   const defaultFontSize = options.defaultFontSize === undefined ? 16 : options.defaultFontSize;
-  const flags = options.uaDefaults === false ? 0 : 1;
+  const schemaRev = options.schemaRev === undefined ? 0 : options.schemaRev;
+  if (schemaRev !== 0 && schemaRev !== 1) {
+    throw new RangeError(`encodeTree: schemaRev must be 0 or 1, got ${String(options.schemaRev)}`);
+  }
+  const flags = (options.uaDefaults === false ? 0 : TREE_FLAG_UA_DEFAULTS)
+    | (schemaRev === 1 ? TREE_FLAG_SCHEMA_REV1 : 0);
   const entries = collectNodes(root);
   const w = new Writer();
   w.ascii(TREE_MAGIC);

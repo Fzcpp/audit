@@ -127,6 +127,63 @@ pub const W_TEXT_EXTRAS_REF: usize = 117;
 pub const W_TABLE_STYLE_REF: usize = 118;
 pub const W_IMAGE_REF: usize = 119;
 
+// Schema rev marker (word 0) + rev1 extension words 120..127 (M112).
+pub const STYLE_SCHEMA_REV_0: u32 = 0;
+pub const STYLE_SCHEMA_REV_1: u32 = 1;
+pub const W_DISPLAY_OVERRIDE: usize = 120;
+pub const W_TEXT_OVERFLOW: usize = 121;
+pub const W_VERTICAL_ALIGN_UNIT: usize = 122;
+pub const W_VERTICAL_ALIGN_VALUE: usize = 123;
+pub const W_FONT_CHAIN_ID: usize = 124;
+pub const W_TRANSFORM_PCT_FLAGS: usize = 125;
+pub const W_RESERVED_126: usize = 126;
+pub const W_RESERVED_127: usize = 127;
+
+// Rev1 word 120 displayOverride codes (mirror layout SIDE_DISPLAY_*).
+pub const SIDE_DISPLAY_UNSET: u32 = 0;
+pub const SIDE_DISPLAY_NONE: u32 = 1;
+pub const SIDE_DISPLAY_BLOCK: u32 = 2;
+pub const SIDE_DISPLAY_INLINE: u32 = 3;
+pub const SIDE_DISPLAY_INLINE_BLOCK: u32 = 4;
+pub const SIDE_DISPLAY_FLEX: u32 = 5;
+pub const SIDE_DISPLAY_INLINE_FLEX: u32 = 6;
+pub const SIDE_DISPLAY_GRID: u32 = 7;
+pub const SIDE_DISPLAY_INLINE_GRID: u32 = 8;
+pub const SIDE_DISPLAY_TABLE: u32 = 9;
+pub const SIDE_DISPLAY_INLINE_TABLE: u32 = 10;
+pub const SIDE_DISPLAY_LIST_ITEM: u32 = 11;
+pub const SIDE_DISPLAY_CONTENTS: u32 = 12;
+pub const SIDE_DISPLAY_FLOW_ROOT: u32 = 13;
+pub const SIDE_DISPLAY_TABLE_ROW: u32 = 14;
+pub const SIDE_DISPLAY_TABLE_ROW_GROUP: u32 = 15;
+pub const SIDE_DISPLAY_TABLE_HEADER_GROUP: u32 = 16;
+pub const SIDE_DISPLAY_TABLE_FOOTER_GROUP: u32 = 17;
+pub const SIDE_DISPLAY_TABLE_CAPTION: u32 = 18;
+pub const SIDE_DISPLAY_TABLE_COLUMN: u32 = 19;
+pub const SIDE_DISPLAY_TABLE_COLUMN_GROUP: u32 = 20;
+pub const SIDE_DISPLAY_TABLE_CELL: u32 = 21;
+
+// Rev1 word 121 textOverflow codes.
+pub const TEXT_OVERFLOW_UNSET: u32 = 0;
+pub const TEXT_OVERFLOW_CLIP: u32 = 1;
+pub const TEXT_OVERFLOW_ELLIPSIS: u32 = 2;
+
+// Rev1 words 122/123 vertical-align numeric unit tags.
+pub const VA_UNIT_NONE: u32 = 0;
+pub const VA_UNIT_PX: u32 = 1;
+pub const VA_UNIT_PERCENT: u32 = 2;
+pub const VA_UNIT_EM: u32 = 3;
+pub const VA_UNIT_REM: u32 = 4;
+pub const VA_UNIT_VW: u32 = 5;
+pub const VA_UNIT_VH: u32 = 6;
+
+// Rev1 word 125 transformPctFlags bits (mirror TRANSFORM_PCT_* in layout).
+pub const TRANSFORM_PCT_TRANSLATE_X: u32 = 1;
+pub const TRANSFORM_PCT_TRANSLATE_Y: u32 = 2;
+pub const TRANSFORM_PCT_SCALE_X: u32 = 4;
+pub const TRANSFORM_PCT_SCALE_Y: u32 = 8;
+pub const TRANSFORM_PCT_MASK: u32 = 15;
+
 // StyleRecord v2 unit tags (STYLE_V2_UNIT).
 pub const U2_NONE: u32 = 0;
 pub const U2_PX: u32 = 1;
