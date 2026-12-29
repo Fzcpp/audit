@@ -30,6 +30,8 @@ const RUN_ROW_NONE: u32 = u32::MAX;
 
 const RUN_FLAG_HAS_COLOR: u32 = 1;
 const RUN_FLAG_HAS_TEXTURE: u32 = 2;
+const RUN_FLAG_HAS_RECT: u32 = 4;
+const RUN_NEXT_OFFSET: usize = 12;
 const GLYPH_FLAG_HAS_COLOR: u32 = 1;
 const GLYPH_FLAG_HAS_TEXTURE: u32 = 2;
 
@@ -599,189 +601,243 @@ impl<'a> Walker<'a> {
         if node.run_row == RUN_ROW_NONE {
             return Ok(());
         }
-        let run_count = self.input.runs.len() / RUN_STRIDE_U32;
-        let run_index = node.run_row as usize;
-        if run_index >= run_count {
-            return Err(PlanError::protocol("run-row-out-of-range"));
-        }
         let style = self.decode_node_style(node)?;
+        if let Some(feature) = style.side_ref_feature {
+            return Err(PlanError::Unsupported {
+                feature,
+                node: node.node_id,
+            });
+        }
         let distinct_own = ctx.parent_style_row != Some(node.style_row as usize);
         let opacity = clamp01(ctx.opacity * if distinct_own { style.opacity } else { 1.0 });
         let base_style_color = style.color;
+        let input: &'a PlanInput<'a> = self.input;
+        let runs = input.runs;
+        let glyphs = input.glyphs;
+        let run_count = runs.len() / RUN_STRIDE_U32;
+        let glyph_total = glyphs.len() / GLYPH_STRIDE_U32;
+        let clip_screen_opt = clip_screen(&ctx.clip_layout, &input.viewport);
+        let node_id = if node.node_id >= 0 { node.node_id } else { -1 };
+        let mut cursor = node.run_row as usize;
+        let mut steps = 0usize;
+        loop {
+            if cursor >= run_count {
+                return Err(PlanError::protocol("run-row-out-of-range"));
+            }
+            steps += 1;
+            if steps > run_count {
+                return Err(PlanError::protocol("run-chain-cycle"));
+            }
+            let run_base = cursor * RUN_STRIDE_U32;
+            let run = &runs[run_base..run_base + RUN_STRIDE_U32];
+            let glyph_start = run[4] as usize;
+            let glyph_count = run[5] as usize;
+            let glyph_end = glyph_start as u64 + glyph_count as u64;
+            if glyph_end > glyph_total as u64 {
+                return Err(PlanError::protocol("glyph-range-out-of-bounds"));
+            }
+            let glyphs_slice =
+                &glyphs[glyph_start * GLYPH_STRIDE_U32..(glyph_end as usize) * GLYPH_STRIDE_U32];
+            emit_run(
+                &mut self.items,
+                input,
+                node,
+                ctx,
+                run,
+                glyphs_slice,
+                opacity,
+                base_style_color,
+                node_id,
+                &clip_screen_opt,
+            )?;
+            let next = run[RUN_NEXT_OFFSET];
+            if next == RUN_ROW_NONE {
+                break;
+            }
+            cursor = next as usize;
+        }
+        Ok(())
+    }
+}
 
-        let run_base = run_index * RUN_STRIDE_U32;
-        let run = &self.input.runs[run_base..run_base + RUN_STRIDE_U32];
-        let run_rect_raw = [
-            f32_bits_to_f64(run[0]),
-            f32_bits_to_f64(run[1]),
-            f32_bits_to_f64(run[2]),
-            f32_bits_to_f64(run[3]),
+/// Emit glyph items for one run row (mirrors one iteration of the JS
+/// `visitTextNode` runs loop). Run rect resolution follows JS
+/// `normalizeTextRuns`: an explicit rect (flag bit 2) is authoritative and a
+/// non-positive explicit rect drops the run; glyph bounds and the node/parent
+/// rect are fallbacks only when no explicit rect was supplied.
+#[allow(clippy::too_many_arguments)]
+fn emit_run(
+    items: &mut Vec<Item>,
+    input: &PlanInput<'_>,
+    node: &NodeRow,
+    ctx: &WalkCtx,
+    run: &[u32],
+    glyphs_slice: &[u32],
+    opacity: f64,
+    base_style_color: [f64; 4],
+    node_id: i32,
+    clip_screen_opt: &Option<[f64; 4]>,
+) -> Result<(), PlanError> {
+    let run_rect_raw = [
+        f32_bits_to_f64(run[0]),
+        f32_bits_to_f64(run[1]),
+        f32_bits_to_f64(run[2]),
+        f32_bits_to_f64(run[3]),
+    ];
+    let run_flags = run[6];
+    let has_rect = (run_flags & RUN_FLAG_HAS_RECT) != 0;
+    let run_rect = if has_rect {
+        if !run_rect_raw.iter().all(|v| v.is_finite()) {
+            return Err(PlanError::protocol("run-rect-non-finite"));
+        }
+        Some(run_rect_raw)
+    } else if let Some(bounds) = bounds_of_glyphs(glyphs_slice) {
+        Some(bounds)
+    } else {
+        node.rect.or(ctx.parent_rect)
+    };
+    let Some(run_rect) = run_rect else {
+        return Ok(());
+    };
+    if !(run_rect[2] > 0.0) || !(run_rect[3] > 0.0) {
+        return Ok(());
+    }
+    let run_screen = to_screen_rect(&run_rect, &input.viewport);
+    if !rect_intersects_clip(&run_screen, clip_screen_opt) {
+        return Ok(());
+    }
+
+    let run_color = [
+        f32_bits_to_f64(run[7]),
+        f32_bits_to_f64(run[8]),
+        f32_bits_to_f64(run[9]),
+        f32_bits_to_f64(run[10]),
+    ];
+    let base_color = if (run_flags & RUN_FLAG_HAS_COLOR) != 0
+        && run_color.iter().all(|v| v.is_finite())
+    {
+        clamp_color4(run_color)
+    } else {
+        base_style_color
+    };
+    let run_texture = if (run_flags & RUN_FLAG_HAS_TEXTURE) != 0 {
+        Some(f32_bits_to_f64(run[11]))
+    } else {
+        None
+    };
+
+    let valid_rect = |r: &[f64; 4]| r.iter().all(|v| v.is_finite()) && r[2] > 0.0 && r[3] > 0.0;
+    let glyph_count = glyphs_slice.len() / GLYPH_STRIDE_U32;
+    for g in 0..glyph_count {
+        let gbase = g * GLYPH_STRIDE_U32;
+        let grow = &glyphs_slice[gbase..gbase + GLYPH_STRIDE_U32];
+        let glyph_rect = [
+            f32_bits_to_f64(grow[0]),
+            f32_bits_to_f64(grow[1]),
+            f32_bits_to_f64(grow[2]),
+            f32_bits_to_f64(grow[3]),
         ];
-        let glyph_start = run[4] as usize;
-        let glyph_count = run[5] as usize;
-        let run_flags = run[6];
-        let glyph_total = self.input.glyphs.len() / GLYPH_STRIDE_U32;
-        if glyph_start + glyph_count > glyph_total {
-            return Err(PlanError::protocol("glyph-range-out-of-bounds"));
+        if !valid_rect(&glyph_rect) {
+            continue;
         }
-        if glyph_count == 0 {
-            // Text-only runs (no glyph quads) are outside this slice.
-            return Ok(());
+        let glyph_screen = to_screen_rect(&glyph_rect, &input.viewport);
+        if !rect_intersects_clip(&glyph_screen, clip_screen_opt) {
+            continue;
         }
-
-        let glyphs_slice = &self.input.glyphs
-            [glyph_start * GLYPH_STRIDE_U32..(glyph_start + glyph_count) * GLYPH_STRIDE_U32];
-
-        let valid_rect = |r: &[f64; 4]| r.iter().all(|v| v.is_finite()) && r[2] > 0.0 && r[3] > 0.0;
-        let run_rect = if valid_rect(&run_rect_raw) {
-            run_rect_raw
-        } else if let Some(bounds) = bounds_of_glyphs(glyphs_slice) {
-            bounds
-        } else if let Some(fallback) = node.rect.or(ctx.parent_rect) {
-            fallback
-        } else {
-            return Ok(());
-        };
-        if !(run_rect[2] > 0.0) || !(run_rect[3] > 0.0) {
-            return Ok(());
-        }
-        let run_screen = to_screen_rect(&run_rect, &self.input.viewport);
-        let clip_screen_opt = clip_screen(&ctx.clip_layout, &self.input.viewport);
-        if !rect_intersects_clip(&run_screen, &clip_screen_opt) {
-            return Ok(());
-        }
-
-        let run_color = [
-            f32_bits_to_f64(run[7]),
-            f32_bits_to_f64(run[8]),
-            f32_bits_to_f64(run[9]),
-            f32_bits_to_f64(run[10]),
+        let glyph_flags = grow[12];
+        let glyph_color_raw = [
+            f32_bits_to_f64(grow[8]),
+            f32_bits_to_f64(grow[9]),
+            f32_bits_to_f64(grow[10]),
+            f32_bits_to_f64(grow[11]),
         ];
-        let base_color = if (run_flags & RUN_FLAG_HAS_COLOR) != 0
-            && run_color.iter().all(|v| v.is_finite())
+        let base = if (glyph_flags & GLYPH_FLAG_HAS_COLOR) != 0
+            && glyph_color_raw.iter().all(|v| v.is_finite())
         {
-            clamp_color4(run_color)
+            clamp_color4(glyph_color_raw)
         } else {
-            base_style_color
+            base_color
         };
-        let run_texture = if (run_flags & RUN_FLAG_HAS_TEXTURE) != 0 {
-            Some(f32_bits_to_f64(run[11]))
+        let mut color = base;
+        color[3] = clamp01(color[3] * opacity);
+
+        let texture_ref = if (glyph_flags & GLYPH_FLAG_HAS_TEXTURE) != 0 {
+            f32_bits_to_f64(grow[13])
+        } else if let Some(t) = run_texture {
+            t
+        } else {
+            0.0
+        };
+        let tex_page = exact_int(texture_ref, 0.0).max(0.0);
+
+        let uvs_raw = [
+            f32_bits_to_f64(grow[4]),
+            f32_bits_to_f64(grow[5]),
+            f32_bits_to_f64(grow[6]),
+            f32_bits_to_f64(grow[7]),
+        ];
+        let uvs = if uvs_raw.iter().all(|v| v.is_finite()) {
+            uvs_raw
+        } else {
+            DEFAULT_UV
+        };
+
+        let stroke_width = f32_bits_to_f64(grow[14]);
+        let stroke_color_raw = [
+            f32_bits_to_f64(grow[15]),
+            f32_bits_to_f64(grow[16]),
+            f32_bits_to_f64(grow[17]),
+            f32_bits_to_f64(grow[18]),
+        ];
+        let text_stroke = if stroke_width.is_finite()
+            && stroke_width > 0.0
+            && stroke_color_raw.iter().all(|v| v.is_finite())
+        {
+            let mut sc = [
+                clamp01(stroke_color_raw[0]),
+                clamp01(stroke_color_raw[1]),
+                clamp01(stroke_color_raw[2]),
+                clamp01(stroke_color_raw[3]),
+            ];
+            sc[3] = clamp01(sc[3] * opacity);
+            if sc[3] > 0.0 {
+                Some(Stroke {
+                    width: stroke_width,
+                    color: sc,
+                })
+            } else {
+                None
+            }
         } else {
             None
         };
 
-        let node_id = if node.node_id >= 0 { node.node_id } else { -1 };
-        for g in 0..glyph_count {
-            let gbase = g * GLYPH_STRIDE_U32;
-            let grow = &glyphs_slice[gbase..gbase + GLYPH_STRIDE_U32];
-            let glyph_rect = [
-                f32_bits_to_f64(grow[0]),
-                f32_bits_to_f64(grow[1]),
-                f32_bits_to_f64(grow[2]),
-                f32_bits_to_f64(grow[3]),
-            ];
-            if !valid_rect(&glyph_rect) {
-                continue;
-            }
-            let glyph_screen = to_screen_rect(&glyph_rect, &self.input.viewport);
-            if !rect_intersects_clip(&glyph_screen, &clip_screen_opt) {
-                continue;
-            }
-            let glyph_flags = grow[12];
-            let glyph_color_raw = [
-                f32_bits_to_f64(grow[8]),
-                f32_bits_to_f64(grow[9]),
-                f32_bits_to_f64(grow[10]),
-                f32_bits_to_f64(grow[11]),
-            ];
-            let base = if (glyph_flags & GLYPH_FLAG_HAS_COLOR) != 0
-                && glyph_color_raw.iter().all(|v| v.is_finite())
-            {
-                clamp_color4(glyph_color_raw)
-            } else {
-                base_color
-            };
-            let mut color = base;
-            color[3] = clamp01(color[3] * opacity);
-
-            let texture_ref = if (glyph_flags & GLYPH_FLAG_HAS_TEXTURE) != 0 {
-                f32_bits_to_f64(grow[13])
-            } else if let Some(t) = run_texture {
-                t
-            } else {
-                0.0
-            };
-            let tex_page = exact_int(texture_ref, 0.0).max(0.0);
-
-            let uvs_raw = [
-                f32_bits_to_f64(grow[4]),
-                f32_bits_to_f64(grow[5]),
-                f32_bits_to_f64(grow[6]),
-                f32_bits_to_f64(grow[7]),
-            ];
-            let uvs = if uvs_raw.iter().all(|v| v.is_finite()) {
-                uvs_raw
-            } else {
-                DEFAULT_UV
-            };
-
-            let stroke_width = f32_bits_to_f64(grow[14]);
-            let stroke_color_raw = [
-                f32_bits_to_f64(grow[15]),
-                f32_bits_to_f64(grow[16]),
-                f32_bits_to_f64(grow[17]),
-                f32_bits_to_f64(grow[18]),
-            ];
-            let text_stroke = if stroke_width.is_finite()
-                && stroke_width > 0.0
-                && stroke_color_raw.iter().all(|v| v.is_finite())
-            {
-                let mut sc = [
-                    clamp01(stroke_color_raw[0]),
-                    clamp01(stroke_color_raw[1]),
-                    clamp01(stroke_color_raw[2]),
-                    clamp01(stroke_color_raw[3]),
-                ];
-                sc[3] = clamp01(sc[3] * opacity);
-                if sc[3] > 0.0 {
-                    Some(Stroke {
-                        width: stroke_width,
-                        color: sc,
-                    })
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
-
-            self.items.push(Item {
-                kind: KIND_GLYPH,
-                role: ROLE_CODE_GLYPH,
-                node_id,
-                rect: glyph_screen,
-                radius: [0.0; 4],
-                radius_y: None,
-                color,
-                border_color: crate::TRANSPARENT,
-                border_width: 0.0,
-                clip_rect: clip_screen_opt,
-                texture_ref: Some(texture_ref),
-                tex_or_atlas_page: tex_page,
-                glyph_uvs: Some(uvs),
-                uv_rect: None,
-                aux_handle: -1.0,
-                flags: 0,
-                opacity,
-                extra: [0.0; 4],
-                border_widths: None,
-                a_extra: None,
-                border_style: None,
-                text_stroke,
-            });
-        }
-        Ok(())
+        items.push(Item {
+            kind: KIND_GLYPH,
+            role: ROLE_CODE_GLYPH,
+            node_id,
+            rect: glyph_screen,
+            radius: [0.0; 4],
+            radius_y: None,
+            color,
+            border_color: crate::TRANSPARENT,
+            border_width: 0.0,
+            clip_rect: *clip_screen_opt,
+            texture_ref: Some(texture_ref),
+            tex_or_atlas_page: tex_page,
+            glyph_uvs: Some(uvs),
+            uv_rect: None,
+            aux_handle: -1.0,
+            flags: 0,
+            opacity,
+            extra: [0.0; 4],
+            border_widths: None,
+            a_extra: None,
+            border_style: None,
+            text_stroke,
+        });
     }
+    Ok(())
 }
 
 fn bounds_of_glyphs(glyphs: &[u32]) -> Option<[f64; 4]> {

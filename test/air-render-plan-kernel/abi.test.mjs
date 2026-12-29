@@ -385,3 +385,76 @@ test('text run with zero glyphs emits no items and builds cleanly', async () => 
   assert.equal(r.batchCount, 0);
   kernel.wasm.air_render_session_free(r.handle);
 });
+
+test('text-node own style SideRef fails closed with feature + node id', async () => {
+  const kernel = await kernelPromise;
+  const base = basicScene();
+
+  // shadow word 109 -> feature 2 on the text node's own style row (node index 1)
+  let tables = cloneTables(base.tables);
+  tables.styles[styleRowOffset(tables, 1) + 109] = 1;
+  let r = runKernelTables(kernel, base.viewport, tables);
+  assert.equal(r.status, STATUS_UNSUPPORTED_FEATURE);
+  assert.equal(r.unsupportedFeature, 2);
+  assert.equal(r.unsupportedNode, 2);
+  assert.equal(r.itemCount, 0);
+  assert.equal(r.instanceCount, 0);
+  assert.equal(r.batchCount, 0);
+  assert.equal(r.lastStatus, STATUS_UNSUPPORTED_FEATURE);
+  kernel.wasm.air_render_session_free(r.handle);
+
+  // textExtras word 118 -> feature 11
+  tables = cloneTables(base.tables);
+  tables.styles[styleRowOffset(tables, 1) + 118] = 1;
+  r = runKernelTables(kernel, base.viewport, tables);
+  assert.equal(r.status, STATUS_UNSUPPORTED_FEATURE);
+  assert.equal(r.unsupportedFeature, 11);
+  assert.equal(r.unsupportedNode, 2);
+  assert.equal(r.itemCount, 0);
+  kernel.wasm.air_render_session_free(r.handle);
+
+  // clean text style row still emits the glyph (control)
+  r = runKernelTables(kernel, base.viewport, base.tables);
+  assert.equal(r.status, STATUS_OK);
+  assert.equal(r.itemCount, 2);
+  kernel.wasm.air_render_session_free(r.handle);
+});
+
+test('run chain and run rect protocol errors fail closed', async () => {
+  const kernel = await kernelPromise;
+  const base = basicScene();
+
+  // flagged non-finite run rect -> run-rect-non-finite
+  let tables = cloneTables(base.tables);
+  tables.runs[2] = 0x7fc00000; // NaN bits in run 0 rect w
+  let r = runKernelTables(kernel, base.viewport, tables);
+  assert.equal(r.status, STATUS_PROTOCOL_ERROR);
+  assert.equal(r.protocolError, 'run-rect-non-finite');
+  assert.equal(r.itemCount, 0);
+  kernel.wasm.air_render_session_free(r.handle);
+
+  // self-referential run chain -> run-chain-cycle
+  tables = cloneTables(base.tables);
+  tables.runs[12] = 0;
+  r = runKernelTables(kernel, base.viewport, tables);
+  assert.equal(r.status, STATUS_PROTOCOL_ERROR);
+  assert.equal(r.protocolError, 'run-chain-cycle');
+  kernel.wasm.air_render_session_free(r.handle);
+
+  // next link out of range -> run-row-out-of-range
+  tables = cloneTables(base.tables);
+  tables.runs[12] = 9;
+  r = runKernelTables(kernel, base.viewport, tables);
+  assert.equal(r.status, STATUS_PROTOCOL_ERROR);
+  assert.equal(r.protocolError, 'run-row-out-of-range');
+  kernel.wasm.air_render_session_free(r.handle);
+});
+
+test('input ensure_capacity returns null for byte counts above the staging cap', async () => {
+  const { wasm } = await kernelPromise;
+  assert.equal(wasm.air_render_input_ensure_capacity(0xffffffff), 0);
+  assert.equal(wasm.air_render_input_ensure_capacity((1 << 30) + 4), 0);
+  const ok = wasm.air_render_input_ensure_capacity(4096);
+  assert.notEqual(ok, 0);
+  assert.equal(ok % 4, 0);
+});

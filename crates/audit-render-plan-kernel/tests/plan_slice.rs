@@ -353,7 +353,8 @@ fn glyph_item_stroke_inheritance_and_culling() {
         node(0, 0, 0, 2, 0, 0, 1, Some([10.0, 10.0, 80.0, 20.0])),
         node(0, 0, 0, 3, 1, 1, 1, Some([10.0, 40.0, 80.0, 20.0])),
     ];
-    // run 0: rect + run color (flag bit0) + run texture (bit1) + 2 glyphs
+    // run 0: rect + run color (flag bit0) + run texture (bit1) + has_rect (bit2),
+    // 2 glyphs, terminal run of the chain
     let mut runs = vec![0u32; 2 * RUN_STRIDE_U32];
     let run0 = &mut runs[0..RUN_STRIDE_U32];
     for (i, v) in [10.0f32, 10.0, 80.0, 20.0].iter().enumerate() {
@@ -361,18 +362,20 @@ fn glyph_item_stroke_inheritance_and_culling() {
     }
     run0[4] = 0; // glyph_start
     run0[5] = 2; // glyph_count
-    run0[6] = 1 | 2; // run color + run texture
+    run0[6] = 1 | 2 | 4; // run color + run texture + explicit rect
     for (i, v) in [0.5f32, 0.5, 0.5, 0.75].iter().enumerate() {
         run0[7 + i] = f32w(*v);
     }
     run0[11] = f32w(2.0);
+    run0[12] = u32::MAX;
     let run1 = &mut runs[RUN_STRIDE_U32..2 * RUN_STRIDE_U32];
     for (i, v) in [10.0f32, 40.0, 80.0, 20.0].iter().enumerate() {
         run1[i] = f32w(*v);
     }
     run1[4] = 2;
     run1[5] = 1;
-    run1[6] = 0;
+    run1[6] = 4;
+    run1[12] = u32::MAX;
 
     let mut glyphs = vec![0u32; 3 * GLYPH_STRIDE_U32];
     let g = |glyphs: &mut [u32], idx: usize, rect: [f32; 4], uvs: [f32; 4]| {
@@ -457,6 +460,8 @@ fn instance_packing_layout_and_flags() {
     }
     runs[4] = 0;
     runs[5] = 1;
+    runs[6] = 4; // explicit run rect
+    runs[12] = u32::MAX;
     let mut glyphs = vec![0u32; GLYPH_STRIDE_U32];
     for (i, v) in [10.0f32, 12.0, 8.0, 10.0].iter().enumerate() {
         glyphs[i] = f32w(*v);
@@ -592,4 +597,237 @@ fn unsupported_side_ref_and_protocol_errors_fail_closed() {
     assert_eq!(rows.len(), ITEM_STRIDE_FLOATS);
     assert_eq!(rows[kernel::ITEM_OFF_KIND], 1.0);
     assert_eq!(rows[kernel::ITEM_OFF_NODE_ID], 7.0);
+}
+
+fn run_row(
+    rect: [f32; 4],
+    glyph_start: u32,
+    glyph_count: u32,
+    flags: u32,
+    next: u32,
+) -> [u32; RUN_STRIDE_U32] {
+    let mut row = [0u32; RUN_STRIDE_U32];
+    for (i, v) in rect.iter().enumerate() {
+        row[i] = f32w(*v);
+    }
+    row[4] = glyph_start;
+    row[5] = glyph_count;
+    row[6] = flags;
+    row[12] = next;
+    row
+}
+
+fn glyph_row(rect: [f32; 4], uvs: [f32; 4]) -> [u32; GLYPH_STRIDE_U32] {
+    let mut row = [0u32; GLYPH_STRIDE_U32];
+    for i in 0..4 {
+        row[i] = f32w(rect[i]);
+        row[4 + i] = f32w(uvs[i]);
+    }
+    row
+}
+
+fn flatten_rows<const N: usize>(rows: &[[u32; N]]) -> Vec<u32> {
+    rows.iter().flat_map(|r| r.iter().copied()).collect()
+}
+
+fn text_node_fixture(style_row_index: u32) -> (Vec<Vec<u32>>, [[u32; NODE_STRIDE_U32]; 2], [u32; 1]) {
+    let styles = vec![style_row(), style_row()];
+    let nodes = [
+        node(-1, 0, 1, 1, 0, u32::MAX, 0, Some([0.0, 0.0, 100.0, 100.0])),
+        node(
+            0,
+            0,
+            0,
+            2,
+            style_row_index,
+            0,
+            1,
+            Some([10.0, 10.0, 20.0, 10.0]),
+        ),
+    ];
+    (styles, nodes, [1u32])
+}
+
+#[test]
+fn text_node_side_ref_fails_closed() {
+    let glyphs = flatten_rows(&[glyph_row([10.0, 10.0, 6.0, 8.0], [0.0, 0.0, 1.0, 1.0])]);
+
+    // shadow word 109 -> feature 2, attributed to the text node id
+    let (styles, nodes, children) = text_node_fixture(1);
+    let mut style = style_row();
+    style[109] = 1;
+    let runs = flatten_rows(&[run_row([10.0, 10.0, 20.0, 10.0], 0, 1, 4, u32::MAX)]);
+    let err = build(
+        &nodes,
+        &children,
+        &[styles[0].clone(), style.clone()],
+        &runs,
+        &glyphs,
+    )
+    .unwrap_err();
+    assert_eq!(err, PlanError::Unsupported { feature: 2, node: 2 });
+
+    // textExtras word 118 -> feature 11
+    let mut style = style_row();
+    style[118] = 1;
+    let err = build(
+        &nodes,
+        &children,
+        &[styles[0].clone(), style],
+        &runs,
+        &glyphs,
+    )
+    .unwrap_err();
+    assert_eq!(err, PlanError::Unsupported { feature: 11, node: 2 });
+
+    // a clean text style row still paints one glyph (control)
+    let items = build(
+        &nodes,
+        &children,
+        &[styles[0].clone(), style_row()],
+        &runs,
+        &glyphs,
+    )
+    .unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].node_id, 2);
+}
+
+#[test]
+fn run_chain_emits_every_run() {
+    let styles = vec![
+        with_color(with_opacity(style_row(), 0.5), [1.0, 1.0, 1.0, 1.0]),
+        with_color(style_row(), [0.2, 0.4, 0.6, 1.0]),
+    ];
+    let nodes = [
+        node(-1, 0, 1, 1, 0, u32::MAX, 0, Some([0.0, 0.0, 100.0, 100.0])),
+        node(0, 0, 0, 2, 1, 0, 1, Some([0.0, 0.0, 100.0, 100.0])),
+    ];
+    // run 0: red, 1 glyph -> run 1; run 1: inherited style color + texture 3,
+    // 1 glyph -> run 2; run 2: explicit zero rect (dropped, 1 glyph) -> end
+    let mut r0 = run_row([10.0, 10.0, 80.0, 20.0], 0, 1, 1 | 4, 1);
+    for (i, v) in [1.0f32, 0.0, 0.0, 1.0].iter().enumerate() {
+        r0[7 + i] = f32w(*v);
+    }
+    let mut r1 = run_row([10.0, 40.0, 80.0, 20.0], 1, 1, 2 | 4, 2);
+    r1[11] = f32w(3.0);
+    let r2 = run_row([0.0, 0.0, 0.0, 0.0], 2, 1, 4, u32::MAX);
+    let runs = flatten_rows(&[r0, r1, r2]);
+    let glyphs = flatten_rows(&[
+        glyph_row([10.0, 10.0, 8.0, 12.0], [0.0, 0.0, 0.5, 1.0]),
+        glyph_row([20.0, 40.0, 8.0, 12.0], [0.5, 0.0, 1.0, 1.0]),
+        glyph_row([30.0, 60.0, 8.0, 12.0], [0.25, 0.25, 0.75, 0.75]),
+    ]);
+    let items = build(&nodes, &[1], &styles, &runs, &glyphs).unwrap();
+    assert_eq!(items.len(), 2, "third run dropped by explicit zero rect");
+    assert_eq!(items[0].rect, [10.0, 10.0, 8.0, 12.0]);
+    assert_eq!(items[0].color, [1.0, 0.0, 0.0, 0.5]);
+    assert_eq!(items[0].texture_ref, Some(0.0));
+    assert_eq!(items[1].rect, [20.0, 40.0, 8.0, 12.0]);
+    assert_eq!(
+        items[1].color,
+        [0.2f32 as f64, 0.4f32 as f64, 0.6f32 as f64, 0.5]
+    );
+    assert_eq!(items[1].texture_ref, Some(3.0));
+}
+
+#[test]
+fn run_rect_flag_semantics_and_non_finite_fail_closed() {
+    let clipped_root = with_overflow_hidden(with_bg(style_row(), [0.1, 0.1, 0.1, 1.0]));
+    let text_style = style_row();
+
+    // glyph at [40,50,6,10] sits inside the root clip; text node rect is far
+    // outside it, so a glyph-bounds fallback (not the node rect) must decide
+    // whether the run survives culling.
+    let nodes = [
+        node(-1, 0, 1, 1, 0, u32::MAX, 0, Some([0.0, 0.0, 100.0, 100.0])),
+        node(0, 0, 0, 2, 1, 0, 1, Some([500.0, 500.0, 20.0, 20.0])),
+    ];
+
+    // absent run rect (flags clear): glyph-bounds fallback keeps the glyph
+    let runs = flatten_rows(&[run_row([0.0, 0.0, 0.0, 0.0], 0, 1, 0, u32::MAX)]);
+    let glyphs = flatten_rows(&[glyph_row([40.0, 50.0, 6.0, 10.0], [0.0, 0.0, 1.0, 1.0])]);
+    let items = build(
+        &nodes,
+        &[1],
+        &[clipped_root.clone(), text_style.clone()],
+        &runs,
+        &glyphs,
+    )
+    .unwrap();
+    assert_eq!(items.len(), 2, "root box + glyph");
+    assert_eq!(items[1].rect, [40.0, 50.0, 6.0, 10.0]);
+
+    // explicit zero rect (has_rect bit) drops the run even with a positive glyph
+    let runs = flatten_rows(&[run_row([0.0, 0.0, 0.0, 0.0], 0, 1, 4, u32::MAX)]);
+    let items = build(
+        &nodes,
+        &[1],
+        &[clipped_root.clone(), text_style.clone()],
+        &runs,
+        &glyphs,
+    )
+    .unwrap();
+    assert_eq!(items.len(), 1, "only the root box paints");
+
+    // explicit negative rect also drops the run
+    let runs = flatten_rows(&[run_row([40.0, 50.0, -6.0, 10.0], 0, 1, 4, u32::MAX)]);
+    let items = build(
+        &nodes,
+        &[1],
+        &[clipped_root.clone(), text_style.clone()],
+        &runs,
+        &glyphs,
+    )
+    .unwrap();
+    assert_eq!(items.len(), 1);
+
+    // explicit rect outside the clip culls the run even though the glyph is inside
+    let runs = flatten_rows(&[run_row([500.0, 500.0, 20.0, 20.0], 0, 1, 4, u32::MAX)]);
+    let items = build(
+        &nodes,
+        &[1],
+        &[clipped_root.clone(), text_style.clone()],
+        &runs,
+        &glyphs,
+    )
+    .unwrap();
+    assert_eq!(items.len(), 1);
+
+    // flagged non-finite rect fails closed
+    let mut bad_run = run_row([40.0, 50.0, 0.0, 10.0], 0, 1, 4, u32::MAX);
+    bad_run[2] = f32::NAN.to_bits();
+    let runs = flatten_rows(&[bad_run]);
+    let err = build(
+        &nodes,
+        &[1],
+        &[clipped_root, text_style],
+        &runs,
+        &glyphs,
+    )
+    .unwrap_err();
+    assert_eq!(err, PlanError::Protocol("run-rect-non-finite"));
+}
+
+#[test]
+fn run_chain_cycle_and_out_of_range_fail_closed() {
+    let styles = vec![style_row(), style_row()];
+    let nodes = [
+        node(-1, 0, 1, 1, 0, u32::MAX, 0, Some([0.0, 0.0, 100.0, 100.0])),
+        node(0, 0, 0, 2, 1, 0, 1, Some([10.0, 10.0, 20.0, 10.0])),
+    ];
+    let glyphs = flatten_rows(&[glyph_row([10.0, 10.0, 6.0, 8.0], [0.0, 0.0, 1.0, 1.0])]);
+
+    // run0 -> run1 -> run0 cycle
+    let runs = flatten_rows(&[
+        run_row([10.0, 10.0, 20.0, 10.0], 0, 1, 4, 1),
+        run_row([10.0, 10.0, 20.0, 10.0], 0, 1, 4, 0),
+    ]);
+    let err = build(&nodes, &[1], &styles, &runs, &glyphs).unwrap_err();
+    assert_eq!(err, PlanError::Protocol("run-chain-cycle"));
+
+    // next link out of range
+    let runs = flatten_rows(&[run_row([10.0, 10.0, 20.0, 10.0], 0, 1, 4, 5)]);
+    let err = build(&nodes, &[1], &styles, &runs, &glyphs).unwrap_err();
+    assert_eq!(err, PlanError::Protocol("run-row-out-of-range"));
 }

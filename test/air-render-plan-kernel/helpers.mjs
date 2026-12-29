@@ -212,12 +212,15 @@ export class SceneBuilder {
     let jsRun = null;
     if (runs.length > 0) {
       runRow = this.runRows.length;
-      const glyphStart = this.glyphRows.length;
-      let glyphCount = 0;
-      const jsRuns = runs.map((run) => {
-        const runRect = run.rect.map(fround);
+      const baseRunRow = runRow;
+      const jsRuns = runs.map((run, runIndex) => {
+        const runRectRaw = run.rect === undefined || run.rect === null
+          ? null
+          : run.rect.map(fround);
+        const hasRect = runRectRaw !== null && runRectRaw.every((v) => Number.isFinite(v));
         const runColor = run.color ? run.color.map(fround) : null;
         const runTexture = run.textureRef !== undefined ? fround(run.textureRef) : null;
+        const glyphStart = this.glyphRows.length;
         const jsGlyphs = run.glyphs.map((glyph) => {
           const gRect = glyph.rect.map(fround);
           const gUvs = (glyph.uvs ?? [0, 0, 1, 1]).map(fround);
@@ -237,7 +240,6 @@ export class SceneBuilder {
           grow[13] = f32Bits(gTexture ?? 0);
           grow[14] = f32Bits(gStroke ? gStroke.width : 0);
           this.glyphRows.push(grow);
-          glyphCount += 1;
           return {
             rect: gRect,
             uvs: gUvs,
@@ -246,17 +248,21 @@ export class SceneBuilder {
             ...(gStroke ? { textStroke: { width: gStroke.width, color: gStroke.color } } : {}),
           };
         });
+        const glyphCount = this.glyphRows.length - glyphStart;
         const rrow = new Array(RUN_STRIDE_U32).fill(0);
-        for (let i = 0; i < 4; i += 1) rrow[i] = f32Bits(runRect[i]);
-        rrow[4] = this.glyphRows.length - glyphCount;
+        if (hasRect) {
+          for (let i = 0; i < 4; i += 1) rrow[i] = f32Bits(runRectRaw[i]);
+        }
+        rrow[4] = glyphStart;
         rrow[5] = glyphCount;
-        rrow[6] = (runColor ? 1 : 0) | (runTexture !== null ? 2 : 0);
+        rrow[6] = (runColor ? 1 : 0) | (runTexture !== null ? 2 : 0) | (hasRect ? 4 : 0);
         for (let i = 0; i < 4; i += 1) rrow[7 + i] = f32Bits(runColor ? runColor[i] : 0);
         rrow[11] = f32Bits(runTexture ?? 0);
+        rrow[12] = runIndex < runs.length - 1 ? (baseRunRow + runIndex + 1) >>> 0 : 0xffffffff;
         this.runRows.push(rrow);
         return {
           text: run.text ?? 'A',
-          rect: runRect,
+          ...(hasRect ? { rect: runRectRaw } : {}),
           ...(runColor ? { color: runColor } : {}),
           ...(runTexture !== null ? { textureRef: runTexture } : {}),
           glyphs: jsGlyphs,

@@ -52,7 +52,12 @@ as the item row stores f32), the instance buffer byte-identical to
    - paint colors (words 89..92 background, 93..96 color, 97..100 border),
    - corner radii (words 101..104, numeric px).
    Words 120..127 must be 0. SideRef words 108..119 non-zero are recorded as
-   `side_ref_feature` and fail closed when the element is painted.
+   `side_ref_feature` and fail closed (status 3, feature 1..12, offending node
+   id) when the node is painted — element rows and text-node own style rows
+   alike. `display:none` defers only the SideRef check for elements; the other
+   paint-row validations (non-px border width unit 13, unknown enum 14,
+   visibility 15) still fail closed during decode before the subtree is
+   pruned.
 3. **Box paint** (`paintBoxSurface` combined path, no shadows / gradients /
    images / layers / filters):
    - `borderVisible = borderWidth > 0 && borderStyle != none && borderColor.a > 0`
@@ -72,9 +77,23 @@ as the item row stores f32), the instance buffer byte-identical to
    (depth <= 1) degenerate clip rescue unions descendant extents (M710);
    `rectIntersectsClip` collapse/cull rules reproduced exactly.
 5. **Text glyphs** (`visitTextNode` subset, no ellipsis/selection/decorations):
+   - a text node's `run_row` is the head of a singly linked run chain (`run
+     row word 12 = next_run`, `0xffffffff` terminates); every run in the chain
+     is painted in order, matching JS `normalizeTextRuns` + the `visitTextNode`
+     runs loop. A chain cycle or out-of-range link fails closed
+     (`run-chain-cycle` / `run-row-out-of-range`)
+   - run rect: when run flags bit 2 (`has_rect`) is set, the row's `rect` is
+     authoritative — a finite rect with `w <= 0` or `h <= 0` drops the whole
+     run (matching JS `normalizeTextRuns`), and a flagged non-finite rect
+     fails closed (`run-rect-non-finite`); the adapter sets the bit only for a
+     finite rect. Without the bit the run rect falls back to `boundsOfGlyphs`
+     of the run's glyphs, then the node rect, then the parent rect, and the
+     resolved rect must have `w > 0` and `h > 0`
    - run rect, optional run color, optional run texture ref; glyph rect, glyph
-     UVs (fallback `[0,0,1,1]`), optional glyph color, optional glyph texture
-     ref, optional glyph `textStroke { width, color }`
+     UVs (taken literally from the glyph row; only non-finite values fall back
+     to `[0,0,1,1]`, so the adapter must write `[0,0,1,1]` for absent UVs),
+     optional glyph color, optional glyph texture ref, optional glyph
+     `textStroke { width, color }`
    - run cull by run rect, per-glyph cull by glyph rect against the active clip
    - glyph color alpha = `clamp01(baseAlpha * accumulatedOpacity)`; RGB from
      glyph color > run color > effective style color
@@ -83,6 +102,7 @@ as the item row stores f32), the instance buffer byte-identical to
    - a text node whose `style_row` equals its element parent's row is treated
      as inherited (`distinctOwn = false`): its own opacity is not applied a
      second time. A different style row is an own style (opacity multiplies).
+     Text-node own style rows carrying SideRef words fail closed like elements.
 6. **Instance packing** (`renderPlanItemToInstanceFields` + `writeInstance`):
    44 floats in `INSTANCE_ATTRIBS` order (aPosSize, aMatLoc1, aMatLoc2,
    aRadius, aColor, aParams, aExtra, aBorderColor, aClipRect, aUVRect,
@@ -117,11 +137,32 @@ Handle table is a thread-local `RefCell<Vec<Option<RenderSession>>>`; handle
   animations, textExtras, tableStyle, images), 13 = non-px border width unit,
   14 = unknown enum/kind, 15 = visibility hidden/collapse.
 
+### Export list (29 functions; plus `memory`, `__data_end`, `__heap_base`)
+
+- Session lifecycle: `air_render_session_new`, `air_render_session_free`
+- Version / strides: `air_render_abi_version`,
+  `air_render_item_stride_floats`, `air_render_instance_stride_floats`,
+  `air_render_batch_stride_u32`, `air_render_node_stride_u32`,
+  `air_render_style_stride_u32`, `air_render_run_stride_u32`,
+  `air_render_glyph_stride_u32`
+- Input staging: `air_render_input_ensure_capacity`,
+  `air_render_input_capacity_u32`, `air_render_set_viewport`,
+  `air_render_set_tree`, `air_render_set_styles`, `air_render_set_text`
+- Build and outputs: `air_render_build`, `air_render_item_count`,
+  `air_render_items_ptr`, `air_render_instance_count`,
+  `air_render_instances_ptr`, `air_render_batch_count`,
+  `air_render_batches_ptr`
+- Status / errors: `air_render_plan_version`, `air_render_last_status`,
+  `air_render_unsupported_feature`, `air_render_unsupported_node`,
+  `air_render_protocol_error_ptr`, `air_render_protocol_error_len`
+
 ### Input staging
 
 - `air_render_input_ensure_capacity(bytes) -> ptr`: grows a persistent u32
-  staging buffer, returns 4-byte-aligned pointer in wasm memory (host must
-  re-create views on `memory.buffer` after every call that can grow memory).
+  staging buffer capped at 1 GiB, returns a 4-byte-aligned pointer in wasm
+  memory, or null (0) when `bytes` exceeds the cap (u64 word math, no wasm32
+  wrap). The host must re-create views on `memory.buffer` after every call
+  that can grow memory.
 - `air_render_input_capacity_u32() -> u32`
 - `air_render_set_viewport(h, width, height, dpr, scroll_x, scroll_y) -> u32`
 - `air_render_set_tree(h, nodes_ptr, node_words, children_ptr, child_words) -> u32`
@@ -141,7 +182,10 @@ Style row (stride 128): StyleRecord v2 as in `src/air-contracts/style-record-v2.
 plus paint words 86..106.
 
 Run row (stride 16): `[rect x,y,w,h, glyph_start, glyph_count,
-flags (bit0 has_color, bit1 has_texture), color r,g,b,a, texture_ref, 0,0,0,0]`.
+flags (bit0 has_color, bit1 has_texture, bit2 has_rect), color r,g,b,a,
+texture_ref, next_run (u32; 0xffffffff = last run of the node), 0,0,0]`.
+Run rows of one text node are linked through `next_run` starting at the
+node's `run_row`.
 
 Glyph row (stride 20): `[rect x,y,w,h, uvs u0,v0,u1,v1, color r,g,b,a,
 flags (bit0 has_color, bit1 has_texture), texture_ref, stroke_width,
@@ -162,14 +206,23 @@ stroke_color r,g,b,a, 0]`.
 - `air_render_instance_count(h)`, `air_render_instances_ptr(h)` — f32, stride
   44, direct contract layout for renderer upload.
 - `air_render_batch_count(h)`, `air_render_batches_ptr(h)` — u32, stride 8:
-  `[first_instance, instance_count, kind (i32, -1 mixed), texture_page (i32,
-  -1 mixed), has_gradient (0/1), has_clip_path (0/1), byte_offset, byte_length]`.
+  `[first_instance, instance_count, kind (i32, -1 mixed), texture_page (i32
+  >= 0), has_gradient (0/1), has_clip_path (0/1), byte_offset, byte_length]`.
+  Under the default batch rules (no meta / texture table) consecutive
+  instances merge only when `texOrAtlasPage` is equal, so `texture_page` is
+  never `-1`; only `kind` reports `-1` for a mixed-kind run.
 - `air_render_plan_version(h)`, `air_render_last_status(h)`,
   `air_render_unsupported_feature(h)`, `air_render_unsupported_node(h)`,
   `air_render_protocol_error_ptr(h)` / `air_render_protocol_error_len(h)`
   (static ASCII protocol error code, e.g. `style-record-invalid`,
   `style-row-out-of-range`, `glyph-range-out-of-bounds`,
-  `tree-cycle-or-duplicate-child`).
+  `tree-cycle-or-duplicate-child`, `run-rect-non-finite`, `run-chain-cycle`,
+  `run-row-out-of-range`).
+- Zero-item builds leave the output `Vec`s empty, whose `as_ptr()` is a
+  non-null dangling pointer (observed value 4) with count 0: callers must gate
+  every read on `air_render_item_count` / `air_render_instance_count` /
+  `air_render_batch_count` and must never dereference a pointer whose count is
+  0.
 - Output pointers are valid until the next mutating call on that session
   (including `air_render_build`) or `air_render_session_free`.
 
@@ -195,7 +248,12 @@ slice; they are listed so no caller mistakes the prototype for full parity:
 - **Text**: text-only runs without glyphs emit nothing; `textRuns`,
   `textDecorations`, `selectionHighlights` mirrors are not produced; run text
   string is not carried; inherited style-level text stroke and run-level
-  stroke are not modelled (only per-glyph stroke row field).
+  stroke are not modelled (only per-glyph stroke row field); a text node's own
+  style row with `display:none` does not prune the text (JS `visitTextNode`
+  never checks display on text nodes — pruning happens on the element
+  ancestor). Multi-run text nodes are carried as a `next_run` chain of run
+  rows; fields with no row slot (run text, run textStroke, run decorations,
+  selection, ellipsis) remain outside the slice.
 - **Mirrors/metadata**: `boxes`, `textRuns`, `images`, `backdropBlurs`,
   `filters`, `groups`, `backgroundLayers`, `backgroundClipText`,
   `texturePages`, `gradTable`, `nodeParentIds`, `nodeClipShapes` are not
@@ -209,7 +267,13 @@ slice; they are listed so no caller mistakes the prototype for full parity:
 - **Host boundary**: style resolution, layout, text shaping/rasterization,
   resource mapping, WebGL2 state and composite passes stay in JS/host. The
   adapter that fills the input rows (from StyleRecord v2 + layout rows +
-  glyph quads) is not part of this slice; tests construct rows directly.
+  glyph quads) is not part of this slice; tests construct rows directly. The
+  adapter contract: set run flag bit 2 (`has_rect`) only for a finite run
+  rect (an absent/unparsable JS `run.rect` clears the bit so the kernel uses
+  the glyph-bounds fallback), write `[0,0,1,1]` glyph UVs for glyphs without
+  UVs (the kernel reads glyph UVs literally and only falls back on
+  non-finite values), and link a node's runs through run word 12
+  (`0xffffffff` on the last run).
 - **Performance / cold start / bundle accounting**: not measured here
   【未证实待验】; no engineering size budget is claimed for this prototype
   (the wasm artifact size/sha is provenance only).

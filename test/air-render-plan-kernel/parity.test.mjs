@@ -417,3 +417,102 @@ test('parity: solid border-only non-uniform widths and dashed non-uniform uv enc
   const { scene, kernel } = await runScene(b);
   assertParity(scene, kernel, 'border-encodings');
 });
+
+test('parity: multi-run text node paints every chained run in order', async () => {
+  const b = new SceneBuilder({ width: 200, height: 120 });
+  const root = b.addElement({
+    nodeId: 1,
+    rect: [0, 0, 200, 120],
+    style: { bgColor: [1, 1, 1, 1] },
+  });
+  b.addText({
+    nodeId: 2,
+    parent: root,
+    style: { color: [1, 1, 1, 1] },
+    rect: [10, 10, 150, 60],
+    runs: [
+      {
+        rect: [10, 10, 150, 20],
+        color: [1, 0, 0, 1],
+        textureRef: 1,
+        glyphs: [
+          { rect: [10, 10, 8, 12], uvs: [0, 0, 0.5, 1] },
+          { rect: [20, 10, 8, 12], uvs: [0.5, 0, 1, 1] },
+        ],
+      },
+      {
+        rect: [10, 30, 150, 20],
+        color: [0, 0, 1, 0.5],
+        glyphs: [
+          { rect: [10, 30, 8, 12], uvs: [0, 0, 0.25, 0.5], color: [0, 1, 0, 1] },
+          { rect: [22, 30, 8, 12], uvs: [0.25, 0, 0.5, 0.5], textureRef: 2 },
+        ],
+      },
+      {
+        // no explicit rect: glyph-bounds fallback must resolve the run rect
+        color: [0.2, 0.2, 0.2, 1],
+        glyphs: [
+          { rect: [40, 50, 6, 10], uvs: [0, 0, 1, 1] },
+          { rect: [48, 52, 6, 10], uvs: [0, 0, 1, 1] },
+        ],
+      },
+    ],
+  });
+  const { scene, kernel } = await runScene(b);
+  const { plan } = assertParity(scene, kernel, 'multi-run');
+  assert.equal(plan.items.filter((it) => it.nodeId === 2).length, 6);
+  assert.deepEqual(
+    plan.items.filter((it) => it.nodeId === 2).map((it) => it.rect[1]),
+    [10, 10, 30, 30, 50, 52],
+  );
+});
+
+test('parity: explicit non-positive run rect drops the run; absent rect uses glyph bounds', async () => {
+  const b = new SceneBuilder({ width: 120, height: 80 });
+  const root = b.addElement({
+    nodeId: 1,
+    rect: [0, 0, 120, 80],
+    style: { bgColor: [0.5, 0.5, 0.5, 1] },
+  });
+  b.addText({
+    nodeId: 2,
+    parent: root,
+    style: { color: [1, 1, 1, 1] },
+    rect: [0, 0, 120, 80],
+    runs: [
+      // explicit zero width: dropped even though the glyph is positive
+      { rect: [10, 10, 0, 12], glyphs: [{ rect: [10, 10, 8, 12], uvs: [0, 0, 1, 1] }] },
+      // explicit negative height: dropped
+      { rect: [10, 30, 10, -4], glyphs: [{ rect: [10, 30, 8, 12], uvs: [0, 0, 1, 1] }] },
+      // explicit positive rect: painted
+      { rect: [10, 50, 20, 12], glyphs: [{ rect: [10, 50, 8, 12], uvs: [0, 0, 1, 1] }] },
+      // no rect: glyph-bounds fallback keeps the run
+      { glyphs: [{ rect: [40, 60, 6, 10], uvs: [0, 0, 1, 1] }] },
+    ],
+  });
+  const { scene, kernel } = await runScene(b);
+  const { plan } = assertParity(scene, kernel, 'run-rect-drop');
+  assert.equal(plan.items.filter((it) => it.nodeId === 2).length, 2);
+});
+
+test('parity: run with zero glyphs emits nothing and later chained runs still paint', async () => {
+  const b = new SceneBuilder({ width: 120, height: 80 });
+  const root = b.addElement({
+    nodeId: 1,
+    rect: [0, 0, 120, 80],
+    style: {},
+  });
+  b.addText({
+    nodeId: 2,
+    parent: root,
+    style: { color: [1, 1, 1, 1] },
+    rect: [0, 0, 120, 80],
+    runs: [
+      { rect: [10, 10, 50, 12], glyphs: [] },
+      { rect: [10, 30, 50, 12], glyphs: [{ rect: [10, 30, 8, 12], uvs: [0, 0, 1, 1] }] },
+    ],
+  });
+  const { scene, kernel } = await runScene(b);
+  const { plan } = assertParity(scene, kernel, 'empty-run-chain');
+  assert.equal(plan.items.length, 1);
+});

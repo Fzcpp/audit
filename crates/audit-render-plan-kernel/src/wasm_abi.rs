@@ -18,13 +18,23 @@ thread_local! {
     static INPUT_STAGE: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
 }
 
+/// Upper bound for the shared input staging buffer (1 GiB). Requests above
+/// the cap return null instead of attempting an unbounded allocation.
+pub const MAX_STAGE_BYTES: u64 = 1 << 30;
+
 /// Grow the shared u32-aligned input staging buffer to at least `bytes`
 /// bytes and return its pointer in wasm linear memory. The host copies one
 /// input table here and immediately hands the pointer to the matching
-/// `air_render_set_*` export (which copies it into the session).
+/// `air_render_set_*` export (which copies it into the session). Returns null
+/// for byte counts above `MAX_STAGE_BYTES`; u64 arithmetic keeps the word
+/// count exact on wasm32.
 #[no_mangle]
 pub extern "C" fn air_render_input_ensure_capacity(bytes: u32) -> *mut u8 {
-    let words = ((bytes as usize) + 3) / 4;
+    let total_bytes = bytes as u64;
+    if total_bytes > MAX_STAGE_BYTES {
+        return std::ptr::null_mut();
+    }
+    let words = ((total_bytes + 3) / 4) as usize;
     INPUT_STAGE.with(|cell| {
         let mut stage = cell.borrow_mut();
         if stage.len() < words {
