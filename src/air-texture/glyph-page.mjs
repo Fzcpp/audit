@@ -255,8 +255,10 @@ export function createGlyphPageAllocator(options = {}) {
     blitBytes += w * h * channels;
     if (!dirtyFull) {
       dirtyRects.push({ x, y, w, h });
+      dirtyVersion += 1;
       if (dirtyRects.length > 64) {
         dirtyRects = coalesceDirtyRects(dirtyRects, { width, height });
+        dirtyVersion += 1;
       }
     }
     return { x, y, width: w, height: h };
@@ -299,16 +301,51 @@ export function createGlyphPageAllocator(options = {}) {
     return pixels;
   }
 
+  // M53 R2: cached coalesced snapshot for the idle probe. The glyph
+  // uploader's computePendingFlushWork() calls getDirtyRects() on every
+  // frame/draw while rects are pending (it only consumes on flush), and
+  // coalesceDirtyRects is O(n^2) in the fold — re-coalescing identical
+  // pending rects each frame is pure churn. Cache the coalesced result
+  // keyed by the dirtyRects array identity + a mutation counter bumped
+  // on every append/replace/clear; callers still receive fresh clones
+  // (same isolation as before: mutating a returned rect/array cannot
+  // corrupt the cache). dirtyFull short-circuits before the cache.
+  let cachedDirty = null;
+  let cachedDirtyFor = null;
+  let dirtyVersion = 0;
+  let cachedDirtyVersion = -1;
+
   function getDirtyRects() {
     if (dirtyFull) return [{ x: 0, y: 0, w: width, h: height, width, height }];
     if (dirtyRects.length === 0) return [];
-    return coalesceDirtyRects(dirtyRects, { width, height });
+    if (cachedDirty !== null && cachedDirtyFor === dirtyRects && cachedDirtyVersion === dirtyVersion) {
+      const out = new Array(cachedDirty.length);
+      for (let i = 0; i < cachedDirty.length; i += 1) {
+        const r = cachedDirty[i];
+        out[i] = { x: r.x, y: r.y, w: r.w, h: r.h, width: r.width, height: r.height };
+      }
+      return out;
+    }
+    const coalesced = coalesceDirtyRects(dirtyRects, { width, height });
+    cachedDirty = coalesced;
+    cachedDirtyFor = dirtyRects;
+    cachedDirtyVersion = dirtyVersion;
+    const out = new Array(coalesced.length);
+    for (let i = 0; i < coalesced.length; i += 1) {
+      const r = coalesced[i];
+      out[i] = { x: r.x, y: r.y, w: r.w, h: r.h, width: r.width, height: r.height };
+    }
+    return out;
   }
 
   function consumeDirtyRects() {
     const out = getDirtyRects();
     dirtyRects = [];
     dirtyFull = false;
+    dirtyVersion += 1;
+    cachedDirty = null;
+    cachedDirtyFor = null;
+    cachedDirtyVersion = -1;
     return out;
   }
 
@@ -328,6 +365,10 @@ export function createGlyphPageAllocator(options = {}) {
     blitBytes = 0;
     dirtyRects = [];
     dirtyFull = true;
+    dirtyVersion += 1;
+    cachedDirty = null;
+    cachedDirtyFor = null;
+    cachedDirtyVersion = -1;
   }
 
   // Occupancy snapshot for callers deciding when to retire a page. Allocated
