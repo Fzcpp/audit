@@ -6,11 +6,35 @@
  * Gate evaluators fail closed on malformed evidence: recall metrics must be
  * finite numbers in [0, 1], missing counts must be integer and consistent
  * with the missing[] array, and omitted thresholds fall back to the strict
- * default threshold of 1 (100% recall).
+ * default threshold of 1 (100% recall). Threshold objects accept only
+ * RECALL_THRESHOLD_KEYS (unknown/prototype keys, alias conflicts and explicit
+ * undefined values fail closed), `requireNoMissing`/`allowEmptyExpected` must
+ * be booleans, `renderedRuns` carrying a self-reported `occluded` field are
+ * rejected, and an empty expected set never matches unexpected extra runs.
  */
 
 // Strict default: every expected text run must be recalled.
 const DEFAULT_STRICT_THRESHOLD = 1;
+
+export const RECALL_THRESHOLD_KEYS = Object.freeze([
+  'threshold',
+  'minRecall',
+  'maxMissing',
+  'maxMissingCount',
+  'requireNoMissing',
+  'allowEmptyExpected',
+]);
+const RECALL_THRESHOLD_KEY_SET = new Set(RECALL_THRESHOLD_KEYS);
+
+function isPlainThresholdObject(value) {
+  try {
+    if (value === null || typeof value !== 'object' || Array.isArray(value)) return false;
+    const proto = Object.getPrototypeOf(value);
+    return proto === Object.prototype || proto === null;
+  } catch {
+    return false;
+  }
+}
 
 function describeValue(value) {
   if (typeof value === 'string') return JSON.stringify(value);
@@ -85,6 +109,9 @@ function validateRenderedRunsInput(renderedRunsInput) {
     if (run.kind === 'text' && run.text !== undefined && typeof run.text !== 'string') {
       reasons.push(`renderedRuns[${i}].text must be a string when present`);
     }
+    if ('occluded' in run) {
+      reasons.push(`renderedRuns[${i}] must not carry self-reported 'occluded' (gates compute occlusion independently)`);
+    }
   }
   return reasons;
 }
@@ -146,6 +173,42 @@ export function strictRecallPass(recallResult, thresholds = {}) {
   if (opts === undefined || opts === null) opts = {};
   if (typeof opts !== 'object' || Array.isArray(opts)) {
     return { pass: false, reasons: ['recall thresholds must be an object'] };
+  }
+  if (!isPlainThresholdObject(opts)) {
+    return { pass: false, reasons: ['recall thresholds must be a plain object'] };
+  }
+
+  let thresholdKeys = [];
+  try {
+    thresholdKeys = Object.keys(opts);
+  } catch {
+    return { pass: false, reasons: ['recall thresholds keys could not be read'] };
+  }
+  for (const key of thresholdKeys) {
+    if (!RECALL_THRESHOLD_KEY_SET.has(key)) {
+      reasons.push(`unknown recall threshold key: ${key}`);
+    }
+  }
+  for (const key of ['threshold', 'minRecall', 'maxMissing', 'maxMissingCount', 'requireNoMissing', 'allowEmptyExpected']) {
+    if (Object.prototype.hasOwnProperty.call(opts, key) && opts[key] === undefined) {
+      reasons.push(`recall threshold ${key} must not be explicitly undefined`);
+    }
+  }
+  const hasThreshold = opts.threshold !== undefined;
+  const hasMinRecall = opts.minRecall !== undefined;
+  if (hasThreshold && hasMinRecall && opts.threshold !== opts.minRecall) {
+    reasons.push(`conflicting recall thresholds: threshold ${describeValue(opts.threshold)} vs minRecall ${describeValue(opts.minRecall)}`);
+  }
+  const hasMaxMissing = opts.maxMissing !== undefined;
+  const hasMaxMissingCount = opts.maxMissingCount !== undefined;
+  if (hasMaxMissing && hasMaxMissingCount && opts.maxMissing !== opts.maxMissingCount) {
+    reasons.push(`conflicting recall thresholds: maxMissing ${describeValue(opts.maxMissing)} vs maxMissingCount ${describeValue(opts.maxMissingCount)}`);
+  }
+  if (opts.requireNoMissing !== undefined && typeof opts.requireNoMissing !== 'boolean') {
+    reasons.push(`requireNoMissing must be a boolean when present, got ${describeValue(opts.requireNoMissing)}`);
+  }
+  if (opts.allowEmptyExpected !== undefined && typeof opts.allowEmptyExpected !== 'boolean') {
+    reasons.push(`allowEmptyExpected must be a boolean when present, got ${describeValue(opts.allowEmptyExpected)}`);
   }
 
   const recall = recallResult.recall;
@@ -274,14 +337,18 @@ function emptyAccounting() {
 
 export function evaluateRecallGate(expectedInput, renderedRunsInput, thresholds = {}) {
   const opts = thresholds === undefined || thresholds === null ? {} : thresholds;
-  if (typeof opts !== 'object' || Array.isArray(opts)) {
+  if (!isPlainThresholdObject(opts)) {
     return {
       pass: false,
-      reasons: ['recall thresholds must be an object'],
+      reasons: ['recall thresholds must be a plain object'],
       ...emptyAccounting(),
     };
   }
   const reasons = [...validateExpectedInput(expectedInput), ...validateRenderedRunsInput(renderedRunsInput)];
+  const thresholdProbe = strictRecallPass({ recall: 1, missing: [], missingCount: 0, expectedTotal: 0, matched: 0 }, opts);
+  for (const reason of thresholdProbe.reasons) {
+    if (!reasons.includes(reason)) reasons.push(reason);
+  }
   if (reasons.length === 0 && expectedInput.length === 0 && opts.allowEmptyExpected !== true) {
     reasons.push('expectedInput is empty; strict recall gates fail closed unless thresholds.allowEmptyExpected is true');
   }
@@ -290,5 +357,9 @@ export function evaluateRecallGate(expectedInput, renderedRunsInput, thresholds 
   }
   const recall = computeRecall(expectedInput, renderedRunsInput);
   const verdict = strictRecallPass(recall, opts);
-  return { pass: verdict.pass, reasons: verdict.reasons, ...recall };
+  const finalReasons = [...verdict.reasons];
+  if (recall.expectedTotal === 0 && recall.falseExtraCount > 0) {
+    finalReasons.push(`expectedInput is empty but rendered text runs contain ${recall.falseExtraCount} unexpected text run(s) (falseExtra)`);
+  }
+  return { pass: finalReasons.length === 0, reasons: finalReasons, ...recall };
 }

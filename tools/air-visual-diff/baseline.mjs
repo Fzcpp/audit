@@ -273,8 +273,20 @@ export function compareToBaseline(current, baseline) {
     });
     reasons.push(...cellReasons);
   }
-  // Cells present in the baseline but absent from current input are drift
-  // only when the caller inspected this game/viewport at all; an empty
-  // current set inspects nothing and stays failing through `missing`.
+  // Cells present in the baseline but absent from current input: an empty
+  // current set inspects nothing and stays failing (`cells.length > 0` is
+  // false). When the caller did inspect a non-empty current set, any baseline
+  // entry omitted from current is missing coverage and fails closed (M48),
+  // so a caller cannot pass a baseline gate by dropping the failing cells.
+  const baseKeys = Object.keys(base.entries || {});
+  if (cells.length > 0 && baseKeys.length > 0) {
+    for (const key of baseKeys.sort()) {
+      if (!Object.prototype.hasOwnProperty.call(built.entries, key)) {
+        const reason = `baseline cell ${key} missing from current results (coverage dropped, fail-closed)`;
+        cells.push({ key, status: 'missing', reasons: [reason] });
+        reasons.push(reason);
+      }
+    }
+  }
   return { pass: cells.length > 0 && reasons.length === 0, reasons, cells };
 }

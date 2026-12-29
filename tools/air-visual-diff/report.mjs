@@ -275,16 +275,50 @@ export function resolveVisualDiffThresholds(raw) {
  * `evaluatePixelGate` so gate numbers match the sample gate exactly.
  */
 export function evaluateVisualDiffThresholds(diff, thresholds, hotspotTilesOverride) {
-  if (!thresholds) return null;
-  const hotspotTiles = typeof hotspotTilesOverride === 'number' && Number.isInteger(hotspotTilesOverride) && hotspotTilesOverride >= 0
-    ? hotspotTilesOverride
-    : countHotspotTiles(diff);
-  const reasons = [];
+  if (thresholds === undefined || thresholds === null) return null;
+  const resolved = resolveVisualDiffThresholds(thresholds);
+  const reasons = [...resolved.problems];
+  const effective = resolved.thresholds || { ...DEFAULT_VISUAL_DIFF_THRESHOLDS };
   const source = isObjectLike(diff) ? diff : {};
   const diffTolerance = numOrNull(source.tolerance);
-  if (diffTolerance !== null && typeof thresholds.tolerance === 'number' && diffTolerance !== thresholds.tolerance) {
-    reasons.push(`visualDiff.tolerance ${diffTolerance} disagrees with threshold tolerance ${thresholds.tolerance} (fail-closed)`);
+  if (diffTolerance !== null && typeof effective.tolerance === 'number' && diffTolerance !== effective.tolerance) {
+    reasons.push(`visualDiff.tolerance ${diffTolerance} disagrees with threshold tolerance ${effective.tolerance} (fail-closed)`);
   }
+  // Tile/hotspot integrity (M48): when tiles are supplied, hotspotTilesOverride
+  // (or derived count) must agree with the tile array and per-tile diffPixels
+  // must sum to overall diffPixels (fail-closed on forged summaries).
+  let hotspotTiles = 0;
+  if (source.tiles !== undefined) {
+    if (!Array.isArray(source.tiles)) {
+      reasons.push('visualDiff.tiles must be an array when present (fail-closed)');
+    } else {
+      let tileSum = 0;
+      let badTile = false;
+      for (let i = 0; i < source.tiles.length; i++) {
+        const t = source.tiles[i];
+        if (!isPlainObjectLike(t) || typeof t.diffPixels !== 'number' || !Number.isInteger(t.diffPixels) || t.diffPixels < 0) {
+          reasons.push(`visualDiff.tiles[${i}].diffPixels must be a non-negative integer (fail-closed)`);
+          badTile = true;
+          continue;
+        }
+        tileSum += t.diffPixels;
+      }
+      hotspotTiles = countHotspotTiles(source);
+      if (!badTile && typeof source.diffPixels === 'number' && Number.isInteger(source.diffPixels)
+        && tileSum !== source.diffPixels) {
+        reasons.push(`visualDiff.tiles diffPixels sum ${tileSum} disagrees with diffPixels ${source.diffPixels} (fail-closed)`);
+      }
+      if (hotspotTilesOverride !== undefined && hotspotTilesOverride !== null
+        && hotspotTilesOverride !== hotspotTiles) {
+        reasons.push(`hotspotTilesOverride ${hotspotTilesOverride} disagrees with tiles hotspot count ${hotspotTiles} (fail-closed)`);
+      }
+    }
+  } else {
+    hotspotTiles = typeof hotspotTilesOverride === 'number' && Number.isInteger(hotspotTilesOverride) && hotspotTilesOverride >= 0
+      ? hotspotTilesOverride
+      : countHotspotTiles(source);
+  }
+
   const gateStats = {
     totalPixels: numOrNull(source.countedPixels) ?? numOrNull(source.totalPixels),
     diffPixels: numOrNull(source.diffPixels),
@@ -297,26 +331,26 @@ export function evaluateVisualDiffThresholds(diff, thresholds, hotspotTilesOverr
     // with tolerance 0, forged magnitudes beside diffPixels 0). A
     // diff/threshold disagreement already failed closed above.
     tolerance: diffTolerance
-      ?? (typeof thresholds.tolerance === 'number' && Number.isFinite(thresholds.tolerance) ? thresholds.tolerance : 0),
+      ?? (typeof effective.tolerance === 'number' && Number.isFinite(effective.tolerance) ? effective.tolerance : 0),
   };
   const statsUsable = Object.values(gateStats).every((v) => v !== null);
   if (!statsUsable) {
     reasons.push('pixel gate: missing diff stats (fail-closed)');
   } else {
     const pixelThresholds = {};
-    for (const key of VISUAL_DIFF_PIXEL_THRESHOLD_KEYS) pixelThresholds[key] = thresholds[key];
+    for (const key of VISUAL_DIFF_PIXEL_THRESHOLD_KEYS) pixelThresholds[key] = effective[key];
     const verdict = evaluatePixelGate(gateStats, pixelThresholds);
     for (const reason of verdict.reasons) reasons.push(`pixel gate: ${reason}`);
   }
-  if (Number.isInteger(thresholds.maxHotspotTiles) && hotspotTiles > thresholds.maxHotspotTiles) {
-    reasons.push(`hotspot tiles ${hotspotTiles} exceeds maxHotspotTiles ${thresholds.maxHotspotTiles}`);
+  if (Number.isInteger(effective.maxHotspotTiles) && hotspotTiles > effective.maxHotspotTiles) {
+    reasons.push(`hotspot tiles ${hotspotTiles} exceeds maxHotspotTiles ${effective.maxHotspotTiles}`);
   }
   return {
     pass: reasons.length === 0,
-    reasons,
-    thresholds: { ...thresholds },
+    reasons: [...new Set(reasons)],
+    thresholds: { ...effective },
     hotspotTiles,
-    maxHotspotTiles: typeof thresholds.maxHotspotTiles === 'number' && Number.isFinite(thresholds.maxHotspotTiles) ? thresholds.maxHotspotTiles : null,
+    maxHotspotTiles: typeof effective.maxHotspotTiles === 'number' && Number.isFinite(effective.maxHotspotTiles) ? effective.maxHotspotTiles : null,
   };
 }
 

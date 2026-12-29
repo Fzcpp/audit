@@ -1513,6 +1513,8 @@ export function exitCodeForSampleGateReport(report) {
     const value = report.thresholds[key];
     if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) return 1;
   }
+  if (report.thresholds.maxDiffRatio > 1 || report.thresholds.maxInkMass > 1) return 1;
+  if (report.thresholds.maxChannelDiff > 255) return 1;
   if (report.thresholds.tolerance > 255) return 1;
   if (!Number.isInteger(report.thresholds.maxHotspotTiles)) return 1;
   if (!isPlainObjectLike(report.checks)) return 1;
@@ -1890,6 +1892,12 @@ export function parseSampleGateArgs(argv = process.argv.slice(2)) {
     const eqIndex = rawArg.indexOf('=');
     const arg = eqIndex === -1 ? rawArg : rawArg.slice(0, eqIndex);
     const inline = eqIndex === -1 ? undefined : rawArg.slice(eqIndex + 1);
+    const BOOLEAN_FLAGS = new Set([
+      '--require-visual', '--keep-profile', '--ignore-browser-locks', '--system-fonts', '--help', '-h',
+    ]);
+    if (BOOLEAN_FLAGS.has(arg) && inline !== undefined) {
+      throw new Error(`${arg} is a boolean flag and does not take a value`);
+    }
     const consume = () => {
       if (inline !== undefined && inline !== '') return inline;
       i += 1;
