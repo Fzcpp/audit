@@ -1,0 +1,3 @@
+# Offline build artifacts for this crate are never committed; only the
+# deterministic wasm in dist/ is tracked.
+/target

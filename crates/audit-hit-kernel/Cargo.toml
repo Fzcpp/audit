@@ -1,0 +1,31 @@
+[package]
+name = "audit-hit-kernel"
+version = "0.1.0"
+edition = "2021"
+license = "PolyForm-Noncommercial-1.0.0"
+description = "Audit core ABI v2 Phase 5 hit-test kernel slice: HIT1 scene blob decode/validate and hit-test traversal matching the M194 unified JS hit-test oracle"
+
+[workspace]
+
+[lib]
+name = "audit_hit_kernel"
+# cdylib: standalone dist/audit_hit_kernel.wasm for cross-language parity;
+# rlib: linked into audit-core later with default-features = false so the
+# eleven air_hit_* exports stay out of the core v1 module.
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = ["wasm-abi"]
+# Gates the `#[no_mangle]` air_hit_* C ABI module. Linking this crate into a
+# core cdylib with `default-features = false` keeps the namespace's exports
+# out of the module until the core ABI v2 cutover enables it.
+wasm-abi = []
+
+[dependencies]
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
