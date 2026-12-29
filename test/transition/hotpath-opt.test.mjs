@@ -37,7 +37,7 @@ function referenceBezier(x1, y1, x2, y2, x) {
   return polyY((lo + hi) / 2);
 }
 
-test('M35: relaxed cubic-bezier bracket tolerance keeps <=1e-6 accuracy vs bisection oracle', () => {
+test('M35: cubic-bezier (unchanged bracket tolerance) keeps <=1e-6 accuracy vs bisection oracle', () => {
   const curves = [
     [0.25, 0.1, 0.25, 1],
     [0.42, 0, 1, 1],
@@ -84,11 +84,30 @@ test('M35: steep-y bezier keeps finite interior values and tangent extensions wi
   assert.throws(() => cubicBezier(0.5, 0, 0.5, 1)(NaN), TypeError);
 });
 
-test('M35: HSL color interpolation is allocation-free and bit-identical across repeated calls', () => {
+function assertHslPinned(from, to, t, expected, options = {}) {
+  // Spec values are pinned on the plain-Array path at 1e-12 (m1059); the
+  // Float32Array out-param adds one f32 rounding step (~1e-8..1e-7), so pin
+  // the rounded values at 1e-6 AND require plain==Float32 after rounding.
+  const plain = interpolateCssColor(from, to, t, { space: 'hsl', ...options });
+  for (let i = 0; i < 4; i += 1) {
+    assert.ok(Math.abs(plain[i] - expected[i]) <= 1e-12, `${from} -> ${to} @${t} plain channel ${i}: got ${plain[i]}, expected ${expected[i]}`);
+  }
+  const out = new Float32Array(4);
+  const result = interpolateCssColor(from, to, t, { space: 'hsl', out, ...options });
+  assert.equal(result, out);
+  for (let i = 0; i < 4; i += 1) {
+    assert.equal(out[i], Math.fround(plain[i]), `${from} -> ${to} @${t} channel ${i} must equal fround(plain)`);
+  }
+}
+
+test('M35: HSL color interpolation is allocation-free and pinned to exact polar values', () => {
   const out = new Float32Array(4);
   const first = interpolateCssColor('#ff8040', '#4080ff', 0.37, { space: 'hsl', out });
   const snapshot = [...out];
   assert.equal(first, out);
+  // Exact pin (bit-identical Float32 values) so scratch aliasing or a small
+  // channel drift in the HSL branch fails, not just nondeterminism.
+  assert.deepEqual(snapshot, [1, 0.250980406999588, 0.7400000095367432, 1]);
   for (let i = 0; i < 50; i += 1) {
     interpolateCssColor('#ff8040', '#4080ff', 0.37, { space: 'hsl', out });
     assert.deepEqual([...out], snapshot, `call ${i} must be deterministic`);
@@ -107,10 +126,15 @@ test('M35: HSL color interpolation is allocation-free and bit-identical across r
   const tz = new Float32Array(4);
   interpolateCssColor('transparent', 'transparent', 0.5, { space: 'hsl', out: tz });
   assert.deepEqual([...tz], [0, 0, 0, 0]);
-  // Gray -> saturated powerless-hue fill still resolves.
-  const g = new Float32Array(4);
-  interpolateCssColor('#808080', '#ff0000', 0.5, { space: 'hsl', out: g });
-  assert.ok([...g].every(Number.isFinite));
+  // Pinned polar/premultiplied/powerless values from color-tween-spec-m1059,
+  // exercised through the out-param scratch path (1e-12 tolerance).
+  assertHslPinned('hsl(30 100% 50%)', 'hsl(90 100% 50%)', 0.5, [1, 1, 0, 1]);
+  assertHslPinned('hsl(350 100% 50%)', 'hsl(10 100% 50%)', 0.25, [1, 0, 1 / 12, 1], { premul: false });
+  assertHslPinned('hsl(240 100% 50% / 0)', 'hsl(120 50% 50% / 1)', 0.5, [0.25, 0.75, 0.75, 0.5], { premul: true });
+  assertHslPinned('#808080', '#ff0000', 0.5, [0.7504901960784314, 0.2514705882352941, 0.2514705882352941, 1]);
+  assertHslPinned('hsl(0 0% 50%)', 'hsl(120 100% 50%)', 0.5, [0.25, 0.75, 0.25, 1], { premul: false });
+  // Reverse powerless direction (hb[1] === 0): saturated hue must fill the gray endpoint too.
+  assertHslPinned('hsl(120 100% 50%)', 'hsl(0 0% 50%)', 0.5, [0.25, 0.75, 0.25, 1], { premul: false });
 });
 
 test('M35: fixupHueAngles allocating wrapper still returns fresh independent pairs', () => {
