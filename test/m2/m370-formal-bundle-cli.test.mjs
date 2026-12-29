@@ -39,11 +39,6 @@ import {
 } from '../../tools/m2/formal-gate-evaluator.mjs';
 import { buildColdDeckTimingReport, expectedColdDeckOrder } from '../../tools/m2/cold-deck-timing.mjs';
 import { buildM2PageErrorSection } from '../../tools/m2/pageerror-formal.mjs';
-import {
-  runNodeCircuitDrill,
-  runWindowResetDrill,
-  buildCircuitDrillSection,
-} from '../../tools/m2/circuit-drill.mjs';
 
 const AUDIT_DIR = fileURLToPath(new URL('../..', import.meta.url));
 const ASSEMBLE_CLI = path.join(AUDIT_DIR, 'tools', 'm2', 'assemble-formal-bundle.mjs');
@@ -317,8 +312,6 @@ const BASE_PAGE_ERRORS_RESULT = buildM2PageErrorSection({
 });
 if (BASE_PAGE_ERRORS_RESULT.ok !== true) throw new Error('m370 pageErrors fixture invalid');
 
-const BASE_CIRCUIT_SECTION = buildCircuitDrillSection(runNodeCircuitDrill(), runWindowResetDrill(), undefined);
-if (BASE_CIRCUIT_SECTION.summary.ok !== true) throw new Error('m370 circuit fixture invalid');
 
 function makeFlatCircuitDrill(overrides = {}) {
   return {
@@ -1015,7 +1008,7 @@ test('m370: CLI 默认单文件装配 stdout bundle exit 0 且零落盘；--out 
 // 6. CLI: separate real arm files + --report -> exit 0, M346 shape parity
 // ---------------------------------------------------------------------------
 
-test('m370: CLI 分离臂（真实 M344/M349/M340 产物）+ --report 产出报告/裁决 exit 0，与 M346 producer CLI 逐字段一致', (t) => {
+test('m370: CLI 分离臂（真实 M344/M349 产物 + 扁平 circuitDrill 节）+ --report 产出报告/裁决 exit 0，与 M346 producer CLI 逐字段一致', (t) => {
   withTempDir(t, (dir) => {
     const outerMeta = makeValidOuterMeta();
     const coldDeck = cloneJson(BASE_COLD_DECK_REPORT);
@@ -1023,9 +1016,8 @@ test('m370: CLI 分离臂（真实 M344/M349/M340 产物）+ --report 产出报�
     assert.equal(coldDeck.accepted, true);
     const pageErrors = cloneJson(BASE_PAGE_ERRORS_RESULT);
     assert.equal(pageErrors.ok, true);
-    const circuitDrill = cloneJson(BASE_CIRCUIT_SECTION);
-    assert.equal(circuitDrill.schemaVersion, 'circuit-drill/1');
-    assert.equal(circuitDrill.summary.ok, true);
+    const circuitDrill = makeFlatCircuitDrill();
+    assert.equal('schemaVersion' in circuitDrill, false, 'F-6b: flat node only');
     const p0 = makeP0Section();
     const environment = makeEnvironment();
     const evidenceLayers = makeEvidenceLayers();

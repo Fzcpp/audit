@@ -275,12 +275,7 @@ const SECTION_ALLOWED_KEYS = Object.freeze({
     'stepTimeoutMs', 'readyWaitMs', 'gotoTimeoutMs', 'readySelectorTimeoutMs', 'maxEvents',
     'whiteScreen', 'evaluate', 'log',
   ]),
-  circuitDrill: Object.freeze([
-    'browserDriver', 'drivePage', 'drillOptions', 'browser', 'chromium', 'launchBrowser',
-    'loadChromium', 'realBrowser', 'slot', 'teamDir', 'slotOwner', 'slotTask', 'slotPid',
-    'typoraRoot', 'env', 'cwd', 'auditRoot', 'viewport', 'timeoutMs', 'log', 'now', 'chromePath',
-    'headless',
-  ]),
+  circuitDrill: Object.freeze(['runner']),
 });
 
 // ---------------------------------------------------------------------------

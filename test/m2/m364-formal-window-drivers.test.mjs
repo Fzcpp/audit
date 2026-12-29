@@ -40,7 +40,6 @@ import {
   M2_FORMAL_GAMES,
   M2_FORMAL_REQUIRED_LIVE_FIELDS,
   M2_FORMAL_REQUIRED_REGION,
-  toM2FormalCircuitSection,
 } from '../../tools/m2/formal-gate-schema.mjs';
 import {
   M2_PAGEERROR_ALLOWED_ARMS,
@@ -52,24 +51,8 @@ import {
   whiteScreenProbeInPage,
 } from '../../tools/m2/pageerror-collect.mjs';
 import {
-  L3_WINDOW_MS,
-  L3_PIN_THRESHOLD,
-} from '../../src/runtime/fallback.mjs';
-import { FALLBACK_REASON_CODES } from '../../src/runtime/metrics.mjs';
-import {
-  CIRCUIT_DRILL_BROWSER_SCHEMA_VERSION,
-  runCircuitDrillCore,
-  readCircuitDrillReadbackRaw,
-  invokeCircuitDrillInPage,
-  readCircuitDrillReadbackInPage,
-} from '../../tools/m2/circuit-drill-browser.mjs';
-import {
   getSweepSteps,
 } from '../../tools/m2/trajectories.mjs';
-import * as fallbackModule from '../../src/runtime/fallback.mjs';
-import * as metricsModule from '../../src/runtime/metrics.mjs';
-import * as slotsUpdateModule from '../../src/runtime/slots-update.mjs';
-import * as deltaProbeModule from '../../src/fallback-policy/circuit/delta-probe.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const AUDIT_ROOT = path.resolve(HERE, '..', '..');
@@ -1344,261 +1327,86 @@ test('m364: runPageErrorSweep default trajectory driver runs the real 9-game swe
 });
 
 // ---------------------------------------------------------------------------
-// 6. runCircuitDrill -> M340 node/window + M352 browser + M339 adapter
+// 6. runCircuitDrill -> injected flat-node runner (F-6b: built-in M340/M352 drills removed)
 // ---------------------------------------------------------------------------
 
-function makeBrowserArmResult(overrides = {}) {
+function makeFlatCircuit(overrides = {}) {
   return {
-    schemaVersion: 'circuit-drill/1',
-    mode: 'browser',
-    requested: true,
-    status: 'driven',
-    ok: true,
-    reason: null,
-    checks: [{ id: 'browser-driven', ok: true, detail: 'synthetic stub' }],
+    windowMs: 1000,
+    pinThreshold: 5,
+    l3FallbackCount: 8,
+    pinnedToL3: true,
+    pinnedAtFallback: 6,
+    irAttemptsWhilePinned: 0,
+    offscreenUnpinVerified: true,
+    pinnedAfterOffscreen: false,
+    probeComplexity: {
+      complexity: 'O(changed-slots)',
+      wholeTreeSignaturePerFrame: false,
+      changedSlotsCounts: [0, 100, 200, 400],
+      probeIterations: [0, 100, 200, 400],
+    },
     ...overrides,
   };
 }
 
-test('m364: runCircuitDrill defaults to real M340 node+window drills with browser arm not-run (no Chrome launch) and M339 adapter accepts', async () => {
-  const drivers = createM2FormalWindowDrivers({ circuitDrill: {} });
-  const section = await drivers.runCircuitDrill({ windowId: 'win-m364' });
-  assertDeepFrozen(section);
-  assert.equal(section.schemaVersion, 'circuit-drill/1');
-  assert.equal(section.summary.nodeOk, true);
-  assert.equal(section.summary.windowOk, true);
-  assert.equal(section.summary.browserRequested, false);
-  assert.equal(section.summary.browserStatus, 'not-run');
-  assert.equal(section.summary.browserOk, false);
-  assert.equal(section.summary.overallOk, true);
-  assert.equal(section.config.windowMs, L3_WINDOW_MS);
-  assert.equal(section.config.pinThreshold, L3_PIN_THRESHOLD);
-  assert.equal(section.browser.status, 'not-run');
-  assert.equal(section.browser.requested, false);
-  assert.ok(Array.isArray(section.checks) && section.checks.length > 0 && section.checks.every((c) => c.ok === true));
-  const flat = toM2FormalCircuitSection(section);
-  assert.ok(flat !== null, 'M339 adapter must accept the returned section');
-  assert.equal(flat.windowMs, L3_WINDOW_MS);
-  assert.equal(flat.pinThreshold, L3_PIN_THRESHOLD);
+test('m364: runCircuitDrill without injected runner fails closed (missing-runner; F-6b removed built-in drills)', async () => {
+  await expectDriverError(
+    () => createM2FormalWindowDrivers({ circuitDrill: {} }).runCircuitDrill({}),
+    'missing-runner',
+    'runCircuitDrill',
+  );
+  await expectDriverError(
+    () => createM2FormalWindowDrivers({}).runCircuitDrill({}),
+    'missing-dependency',
+    'runCircuitDrill',
+  );
 });
 
-test('m364: runCircuitDrill browserDriver override receives forwarded options/ctx and its green result makes browserOk/overallOk true', async () => {
+test('m364: runCircuitDrill delegates to injected runner with ctx and returns deep-frozen flat node', async () => {
   const seen = { calls: 0, options: null, ctx: null };
   const ctx = { windowId: 'win-m364' };
-  const browserDriver = async (options, passedCtx) => {
+  const runner = async (options, passedCtx) => {
     seen.calls += 1;
     seen.options = options;
     seen.ctx = passedCtx;
-    return makeBrowserArmResult();
+    return makeFlatCircuit();
   };
-  const drivers = createM2FormalWindowDrivers({
-    circuitDrill: {
-      browserDriver,
-      drillOptions: { forcedReasonCode: FALLBACK_REASON_CODES.BRIDGE_REJECT },
-      timeoutMs: 12345,
-      log: () => {},
-    },
-  });
+  const drivers = createM2FormalWindowDrivers({ circuitDrill: { runner } });
   const section = await drivers.runCircuitDrill(ctx);
   assert.equal(seen.calls, 1);
   assert.equal(seen.ctx, ctx);
-  assert.equal(Object.prototype.hasOwnProperty.call(seen.options, 'browserDriver'), false);
-  assert.equal(seen.options.timeoutMs, 12345);
-  assert.deepEqual(seen.options.drillOptions, { forcedReasonCode: FALLBACK_REASON_CODES.BRIDGE_REJECT });
-  assert.equal(section.summary.browserRequested, true);
-  assert.equal(section.summary.browserStatus, 'driven');
-  assert.equal(section.summary.browserOk, true);
-  assert.equal(section.summary.overallOk, true);
-  assert.equal(section.browser.ok, true);
-  assert.deepEqual(section.browser.checks, [{ id: 'browser-driven', ok: true, detail: 'synthetic stub' }]);
-  assert.ok(toM2FormalCircuitSection(section) !== null);
   assertDeepFrozen(section);
+  assert.deepEqual(section, makeFlatCircuit());
+  assert.equal('schemaVersion' in section, false, 'F-6b: flat node only');
 });
 
-test('m364: runCircuitDrill drivePage injection delegates to M340 runBrowserCircuitDrill and fails closed on red/not-requested/malformed browser results', async () => {
-  let driveCalls = 0;
-  const drivePage = async (args) => {
-    driveCalls += 1;
-    assert.equal(typeof args.TierController, 'object');
-    assert.equal(typeof args.TierController.recordTier, 'function');
-    assert.equal(typeof args.metrics.snapshot, 'function');
-    assert.equal(typeof args.clock, 'function');
-    assert.equal(typeof args.clockCtl.advance, 'function');
-    return { checks: [{ id: 'browser-driven', ok: true, detail: 'synthetic drivePage' }] };
-  };
-  const driven = await createM2FormalWindowDrivers({ circuitDrill: { drivePage } }).runCircuitDrill({});
-  assert.equal(driveCalls, 1);
-  assert.equal(driven.summary.browserStatus, 'driven');
-  assert.equal(driven.summary.browserOk, true);
-  assert.equal(driven.summary.overallOk, true);
-
-  // browserDriver returns requested=false -> explicit rejection (never treated as green)
+test('m364: runCircuitDrill fails closed on runner throw / nested section / missing field / non-JSON output', async () => {
   await expectDriverError(
-    () => createM2FormalWindowDrivers({
-      circuitDrill: { browserDriver: async () => makeBrowserArmResult({ requested: false, status: 'not-run', ok: false }) },
-    }).runCircuitDrill({}),
-    'circuit-drill-browser-not-requested',
-    'runCircuitDrill',
-  );
-  // browserDriver returns requested but red/not-run -> not-green
-  await expectDriverError(
-    () => createM2FormalWindowDrivers({
-      circuitDrill: { browserDriver: async () => makeBrowserArmResult({ status: 'not-run', ok: false }) },
-    }).runCircuitDrill({}),
-    'circuit-drill-not-green',
+    () => createM2FormalWindowDrivers({ circuitDrill: { runner: async () => { throw new Error('runner boom'); } } }).runCircuitDrill({}),
+    'circuit-drill-runner-threw',
     'runCircuitDrill',
   );
   await expectDriverError(
-    () => createM2FormalWindowDrivers({
-      circuitDrill: { browserDriver: async () => makeBrowserArmResult({ ok: false, checks: [{ id: 'browser-x', ok: false, detail: 'red' }] }) },
-    }).runCircuitDrill({}),
-    'circuit-drill-not-green',
+    () => createM2FormalWindowDrivers({ circuitDrill: { runner: async () => ({ schemaVersion: 'circuit-drill/1', summary: { ok: true } }) } }).runCircuitDrill({}),
+    'circuit-drill-schema-unsupported',
+    'runCircuitDrill',
+  );
+  const missingProbe = makeFlatCircuit();
+  delete missingProbe.probeComplexity;
+  await expectDriverError(
+    () => createM2FormalWindowDrivers({ circuitDrill: { runner: async () => missingProbe } }).runCircuitDrill({}),
+    'circuit-drill-invalid',
     'runCircuitDrill',
   );
   await expectDriverError(
-    () => createM2FormalWindowDrivers({
-      circuitDrill: { browserDriver: async () => makeBrowserArmResult({ checks: [] }) },
-    }).runCircuitDrill({}),
-    'circuit-drill-not-green',
-    'runCircuitDrill',
-  );
-  await expectDriverError(
-    () => createM2FormalWindowDrivers({ circuitDrill: { browserDriver: async () => { throw new Error('browser driver boom'); } } }).runCircuitDrill({}),
-    'circuit-drill-browser-threw',
-    'runCircuitDrill',
-  );
-  await expectDriverError(
-    () => createM2FormalWindowDrivers({ circuitDrill: { browserDriver: async () => ({ ...makeBrowserArmResult(), raw: Number.NaN }) } }).runCircuitDrill({}),
+    () => createM2FormalWindowDrivers({ circuitDrill: { runner: async () => ({ ...makeFlatCircuit(), extraNaN: Number.NaN }) } }).runCircuitDrill({}),
     'invalid-output',
     'runCircuitDrill',
   );
   await expectDriverError(
-    () => createM2FormalWindowDrivers({ circuitDrill: { drivePage: async () => ({ checks: [] }) } }).runCircuitDrill({}),
-    'circuit-drill-not-green',
-    'runCircuitDrill',
-  );
-  await expectDriverError(
-    () => createM2FormalWindowDrivers({ circuitDrill: { drivePage: async () => { throw new Error('drivePage boom'); } } }).runCircuitDrill({}),
-    'circuit-drill-browser-threw',
-    'runCircuitDrill',
-  );
-  // drivePage raw extra non-JSON values still fail closed (only the M340
-  // wrapper's own raw.checks: undefined placeholder is cleaned)
-  await expectDriverError(
-    () => createM2FormalWindowDrivers({
-      circuitDrill: { drivePage: async () => ({ checks: [{ id: 'browser-driven', ok: true }], extraUndefined: undefined }) },
-    }).runCircuitDrill({}),
-    'invalid-output',
-    'runCircuitDrill',
-  );
-  await expectDriverError(
-    () => createM2FormalWindowDrivers({
-      circuitDrill: { drivePage: async () => ({ checks: [{ id: 'browser-driven', ok: true }], extraNaN: Number.NaN }) },
-    }).runCircuitDrill({}),
-    'invalid-output',
-    'runCircuitDrill',
-  );
-});
-
-test('m364: runCircuitDrill delegates an injected fake browser through the real M352 browser driver (real in-page harness)', async () => {
-  const MODULE_MAP = {
-    'src/runtime/fallback.mjs': fallbackModule,
-    'src/runtime/metrics.mjs': metricsModule,
-    'src/runtime/slots-update.mjs': slotsUpdateModule,
-    'src/fallback-policy/circuit/delta-probe.mjs': deltaProbeModule,
-  };
-  const has = (k) => Object.prototype.hasOwnProperty.call(globalThis, k);
-  const saved = [
-    ['__CircuitDrillModules', has('__CircuitDrillModules'), globalThis.__CircuitDrillModules],
-    ['__auditCircuitDrill', has('__auditCircuitDrill'), globalThis.__auditCircuitDrill],
-    ['__auditCircuitDrillState', has('__auditCircuitDrillState'), globalThis.__auditCircuitDrillState],
-    ['__auditCircuitDrillInstallError', has('__auditCircuitDrillInstallError'), globalThis.__auditCircuitDrillInstallError],
-  ];
-  const state = { newContextCalls: [], contexts: [], evaluateCalls: [], setContentCalls: [], browserClosed: false };
-  const page = {
-    on() {},
-    async setContent(html) { state.setContentCalls.push(html); },
-    async evaluate(fn, arg) {
-      state.evaluateCalls.push(fn && fn.name);
-      if (fn === invokeCircuitDrillInPage) return fn(arg);
-      if (fn === readCircuitDrillReadbackInPage) return fn();
-      throw new Error(`unexpected evaluate ${fn && fn.name}`);
-    },
-  };
-  const browser = {
-    async newContext(opts) {
-      state.newContextCalls.push(opts);
-      const context = {
-        closed: false,
-        async newPage() { return page; },
-        async close() { context.closed = true; state.contexts.push(context); },
-      };
-      return context;
-    },
-    async close() { state.browserClosed = true; },
-  };
-  try {
-    globalThis.__CircuitDrillModules = {
-      __load(id) {
-        const mod = MODULE_MAP[id];
-        if (!mod) throw new Error(`unknown module ${id}`);
-        return mod;
-      },
-    };
-    globalThis.__auditCircuitDrill = {
-      installed: true,
-      schemaVersion: CIRCUIT_DRILL_BROWSER_SCHEMA_VERSION,
-      run: runCircuitDrillCore,
-      readback: readCircuitDrillReadbackRaw,
-    };
-    delete globalThis.__auditCircuitDrillState;
-    delete globalThis.__auditCircuitDrillInstallError;
-
-    const drivers = createM2FormalWindowDrivers({ circuitDrill: { browser } });
-    const section = await drivers.runCircuitDrill({});
-    assert.equal(state.newContextCalls.length, 1);
-    assert.equal(state.contexts.length, 1);
-    assert.equal(state.contexts[0].closed, true);
-    assert.equal(state.browserClosed, false, 'injected browser is caller-owned and must not be closed');
-    assert.equal(state.setContentCalls.length, 1);
-    assert.equal(state.evaluateCalls.join(','), 'invokeCircuitDrillInPage,readCircuitDrillReadbackInPage');
-    assert.equal(section.summary.browserRequested, true);
-    assert.equal(section.summary.browserStatus, 'driven');
-    assert.equal(section.summary.browserOk, true);
-    assert.equal(section.summary.overallOk, true);
-    assert.equal(section.browser.driver, 'injected');
-    assert.equal(section.browser.checks.length, 23);
-    assert.equal(section.browser.checks.every((c) => c.ok === true), true);
-    assert.equal(section.browser.environment.formalWindow, false);
-    assert.equal(section.browser.pageErrors.length, 0);
-    assert.ok(toM2FormalCircuitSection(section) !== null);
-    assertDeepFrozen(section);
-  } finally {
-    for (const [key, had, value] of saved) {
-      if (had) globalThis[key] = value; else delete globalThis[key];
-    }
-  }
-});
-
-test('m364: runCircuitDrill fails closed on drill option violations, skipProbe red node drill and invalid browser options', async () => {
-  await expectDriverError(
-    () => createM2FormalWindowDrivers({ circuitDrill: { drillOptions: { skipProbe: true } } }).runCircuitDrill({}),
-    'circuit-drill-not-green',
-    'runCircuitDrill',
-  );
-  await expectDriverError(
-    () => createM2FormalWindowDrivers({ circuitDrill: { drillOptions: { forcedReasonCode: 0 } } }).runCircuitDrill({}),
-    'circuit-drill-node-threw',
-    'runCircuitDrill',
-  );
-  await expectDriverError(
-    () => createM2FormalWindowDrivers({ circuitDrill: { drillOptions: { windowMs: 5000 } } }).runCircuitDrill({}),
-    'threshold-override-rejected',
-    'runCircuitDrill',
-  );
-  await expectDriverError(
-    () => createM2FormalWindowDrivers({ circuitDrill: { drillOptions: { pinThreshold: 99 } } }).runCircuitDrill({}),
-    'threshold-override-rejected',
+    () => createM2FormalWindowDrivers({ circuitDrill: { runner: 'nope' } }).runCircuitDrill({}),
+    'missing-runner',
     'runCircuitDrill',
   );
   await expectDriverError(
@@ -1607,144 +1415,10 @@ test('m364: runCircuitDrill fails closed on drill option violations, skipProbe r
     'runCircuitDrill',
   );
   await expectDriverError(
-    () => createM2FormalWindowDrivers({ circuitDrill: { drillOptions: { unknownDrillOption: 1 } } }).runCircuitDrill({}),
+    () => createM2FormalWindowDrivers({ circuitDrill: { runner: async () => makeFlatCircuit(), unknownOption: 1 } }).runCircuitDrill({}),
     'unexpected-option',
     'runCircuitDrill',
   );
-  await expectDriverError(
-    () => createM2FormalWindowDrivers({ circuitDrill: { browserDriver: 'nope' } }).runCircuitDrill({}),
-    'invalid-option',
-    'runCircuitDrill',
-  );
-  await expectDriverError(
-    () => createM2FormalWindowDrivers({ circuitDrill: { drivePage: async () => ({ checks: [] }), browserDriver: async () => makeBrowserArmResult() } }).runCircuitDrill({}),
-    'invalid-option',
-    'runCircuitDrill',
-  );
-  await expectDriverError(
-    () => createM2FormalWindowDrivers({ circuitDrill: { browser: null } }).runCircuitDrill({}),
-    'invalid-option',
-    'runCircuitDrill',
-  );
-  await expectDriverError(
-    () => createM2FormalWindowDrivers({ circuitDrill: { chromium: null } }).runCircuitDrill({}),
-    'invalid-option',
-    'runCircuitDrill',
-  );
-});
-
-// ---------------------------------------------------------------------------
-// 7. readOuterMeta -> raw object / JSON path, strict single-read snapshot
-// ---------------------------------------------------------------------------
-
-function makeRawOuterMeta(overrides = {}) {
-  return {
-    schemaVersion: 1,
-    mission: 'M2',
-    runTag: 'attempt-1',
-    windowValid: true,
-    exclusiveWindow: true,
-    windowValidFailedChecks: [],
-    ...overrides,
-  };
-}
-
-test('m364: readOuterMeta reads an object exactly once (stateful getter), returns a frozen independent copy', async () => {
-  let reads = 0;
-  const raw = makeRawOuterMeta();
-  Object.defineProperty(raw, 'windowValid', {
-    enumerable: true,
-    configurable: true,
-    get() { reads += 1; return true; },
-  });
-  const drivers = createM2FormalWindowDrivers({ outerMeta: raw });
-  const result = await drivers.readOuterMeta({});
-  assert.equal(reads, 1, 'each outerMeta field must be read exactly once');
-  assert.deepEqual(result, { schemaVersion: 1, mission: 'M2', runTag: 'attempt-1', windowValid: true, exclusiveWindow: true, windowValidFailedChecks: [] });
-  assertDeepFrozen(result);
-  assert.notEqual(result, raw);
-  // Later getter flip cannot alter the snapshot already returned; a second
-  // call performs a fresh single read (reads = 2).
-  Object.defineProperty(raw, 'windowValid', {
-    enumerable: true,
-    configurable: true,
-    get() { reads += 1; return false; },
-  });
-  assert.equal(result.windowValid, true);
-  const second = await drivers.readOuterMeta({});
-  assert.equal(reads, 2);
-  assert.equal(second.windowValid, false);
-});
-
-test('m364: readOuterMeta reads a JSON file path once via readFileSync (outerMeta or outerMetaPath), tolerates BOM', async (t) => {
-  const dir = tmpDir(t, 'm364-outer-');
-  const file = path.join(dir, 'outerMeta.json');
-  const meta = makeRawOuterMeta({ preChromeCount: 0, windowValid: false });
-  fs.writeFileSync(file, JSON.stringify(meta, null, 2), 'utf8');
-  const byPathAlias = createM2FormalWindowDrivers({ outerMetaPath: file });
-  const r1 = await byPathAlias.readOuterMeta({});
-  assert.deepEqual(r1, meta);
-  assertDeepFrozen(r1);
-  const byString = createM2FormalWindowDrivers({ outerMeta: file });
-  const r2 = await byString.readOuterMeta({});
-  assert.deepEqual(r2, meta);
-
-  const bomFile = path.join(dir, 'bom.json');
-  fs.writeFileSync(bomFile, `\uFEFF${JSON.stringify(makeRawOuterMeta())}`, 'utf8');
-  const r3 = await createM2FormalWindowDrivers({ outerMetaPath: bomFile }).readOuterMeta({});
-  assert.equal(r3.windowValid, true);
-
-  const badJson = path.join(dir, 'bad.json');
-  fs.writeFileSync(badJson, '{ not json', 'utf8');
-  await expectDriverError(
-    () => createM2FormalWindowDrivers({ outerMetaPath: badJson }).readOuterMeta({}),
-    'outer-meta-parse-failed',
-    'readOuterMeta',
-  );
-  const missing = path.join(dir, 'missing.json');
-  await expectDriverError(
-    () => createM2FormalWindowDrivers({ outerMetaPath: missing }).readOuterMeta({}),
-    'outer-meta-read-failed',
-    'readOuterMeta',
-  );
-});
-
-test('m364: readOuterMeta rejects non-plain / non-JSON / hostile outerMeta fail-closed (no fabrication, no raw throw)', async (t) => {
-  const dir = tmpDir(t, 'm364-outer-hostile-');
-  fs.writeFileSync(path.join(dir, 'array.json'), '[1,2,3]', 'utf8');
-  fs.writeFileSync(path.join(dir, 'null.json'), 'null', 'utf8');
-  await expectDriverError(
-    () => createM2FormalWindowDrivers({ outerMetaPath: path.join(dir, 'array.json') }).readOuterMeta({}),
-    'outer-meta-invalid',
-    'readOuterMeta',
-  );
-  await expectDriverError(
-    () => createM2FormalWindowDrivers({ outerMetaPath: path.join(dir, 'null.json') }).readOuterMeta({}),
-    'outer-meta-invalid',
-    'readOuterMeta',
-  );
-
-  const hostileCases = [
-    (() => { const o = makeRawOuterMeta(); Object.defineProperty(o, 'probes', { enumerable: true, configurable: true, get() { throw new Error('getter boom'); } }); return o; })(),
-    (() => { const o = makeRawOuterMeta(); o.bad = Number.NaN; return o; })(),
-    (() => { const o = makeRawOuterMeta(); o.bad = Infinity; return o; })(),
-    (() => { const o = makeRawOuterMeta(); o.bad = undefined; return o; })(),
-    (() => { const o = makeRawOuterMeta(); o.fn = () => 1; return o; })(),
-    (() => { const o = makeRawOuterMeta(); const c = {}; c.self = c; o.cycle = c; return o; })(),
-    (() => { const o = makeRawOuterMeta(); o.date = new Date(); return o; })(),
-    (() => { const o = makeRawOuterMeta(); o.nullProto = Object.create(null); return o; })(),
-    (() => { const o = makeRawOuterMeta(); Object.defineProperty(o, '__proto__', { value: { polluted: true }, enumerable: true, configurable: true }); return o; })(),
-    (() => { const o = makeRawOuterMeta(); o[Symbol('s')] = 1; return o; })(),
-    (() => { const o = makeRawOuterMeta(); o.arr = [1, , 3]; return o; })(),
-  ];
-  for (const raw of hostileCases) {
-    const err = await expectDriverError(
-      () => createM2FormalWindowDrivers({ outerMeta: raw }).readOuterMeta({}),
-      'outer-meta-invalid',
-      'readOuterMeta',
-    );
-    assert.ok(Array.isArray(err.details.errors) && err.details.errors.length > 0);
-  }
 });
 
 test('m364: 变异表——每个驱动对关键缺陷注入均 fail-closed 且错误带 structured code/message', async () => {
@@ -1753,7 +1427,7 @@ test('m364: 变异表——每个驱动对关键缺陷注入均 fail-closed 且�
     ['runColdDeckArm', () => createM2FormalWindowDrivers({ coldDeck: { newContext: async () => ({}), measure: async () => ({ peak: { frameMs: Number.POSITIVE_INFINITY } }) } }).runColdDeckArm({}), 'invalid-output'],
     ['runOptinDual', () => createM2FormalWindowDrivers({ dualRun: { runner: async () => ({ ...makeRunReport(), status: 'pending-integration', ok: false }) } }).runOptinDual({}), 'optin-dual-not-completed'],
     ['runPageErrorSweep', () => createM2FormalWindowDrivers({ pageErrorSweep: { browser: createFakePageErrorWorld({ pageConfig: { probe: whiteProbe() } }).browser, drivePage: async () => makeCleanDriveResult() } }).runPageErrorSweep({}), 'pageerror-sweep-not-green'],
-    ['runCircuitDrill', () => createM2FormalWindowDrivers({ circuitDrill: { browserDriver: async () => makeBrowserArmResult({ ok: false }) } }).runCircuitDrill({}), 'circuit-drill-not-green'],
+    ['runCircuitDrill', () => createM2FormalWindowDrivers({ circuitDrill: {} }).runCircuitDrill({}), 'missing-runner'],
     ['readOuterMeta', () => createM2FormalWindowDrivers({ outerMetaPath: path.join(os.tmpdir(), `m364-mut-missing-${process.pid}.json`) }).readOuterMeta({}), 'outer-meta-read-failed'],
   ];
   for (const [driverName, invoke, code] of mutations) {

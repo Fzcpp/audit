@@ -610,7 +610,22 @@ function makeGreenDrivers() {
       games: ['clash-royale', 'boxhead'],
     },
     pageErrorSweep: { browser: pe.browser, drivePage: pe.drivePage },
-    circuitDrill: {},
+    circuitDrill: { runner: async () => ({
+      windowMs: 1000,
+      pinThreshold: 5,
+      l3FallbackCount: 8,
+      pinnedToL3: true,
+      pinnedAtFallback: 6,
+      irAttemptsWhilePinned: 0,
+      offscreenUnpinVerified: true,
+      pinnedAfterOffscreen: false,
+      probeComplexity: {
+        complexity: 'O(changed-slots)',
+        wholeTreeSignaturePerFrame: false,
+        changedSlotsCounts: [0, 100, 200, 400],
+        probeIterations: [0, 100, 200, 400],
+      },
+    }) },
   };
   return { driversRaw: createM2FormalWindowDrivers(deps), deps };
 }

@@ -34,11 +34,6 @@ import { buildOptInP0Section } from '../../tools/m2/optin-arm.mjs';
 import { expectedColdDeckOrder, buildColdDeckTimingReport } from '../../tools/m2/cold-deck-timing.mjs';
 import { buildM2PageErrorSection } from '../../tools/m2/pageerror-formal.mjs';
 import {
-  buildCircuitDrillSection,
-  runNodeCircuitDrill,
-  runWindowResetDrill,
-} from '../../tools/m2/circuit-drill.mjs';
-import {
   M2_FORMAL_GAMES,
   M2_FORMAL_PREFERRED_GAMES,
   M2_THRESHOLDS,
@@ -221,13 +216,8 @@ function makePageErrorTraces(mutate) {
   return traces;
 }
 
-const BASE_CIRCUIT_SECTION = buildCircuitDrillSection(runNodeCircuitDrill(), runWindowResetDrill(), undefined);
-if (BASE_CIRCUIT_SECTION.summary.ok !== true || BASE_CIRCUIT_SECTION.summary.overallOk !== true) {
-  throw new Error('m360 synthetic circuit fixture invalid');
-}
-
 function makeCircuitSection() {
-  return cloneJson(BASE_CIRCUIT_SECTION);
+  return makeFlatCircuitDrill();
 }
 
 function makeFlatCircuitDrill(overrides = {}) {
@@ -940,7 +930,7 @@ test('m360: 全绿计划路径（合成夹具，非实测）产出 bundle 通过
   assert.equal(result.artifacts.pageErrors.ok, true);
   assert.equal(result.artifacts.pageErrors.section.allZero, true);
   assert.equal(result.artifacts.pageErrors.section.missingGames.length, 0);
-  assert.equal(result.artifacts.circuitDrill.schemaVersion, 'circuit-drill/1');
+  assert.equal('schemaVersion' in result.artifacts.circuitDrill, false, 'F-6b: flat node only');
   assert.equal(result.artifacts.prep.environment.chrome.version, '159.0.8154.113');
 
   assert.equal(result.bundle.schemaVersion, 'audit-m2-measurement-bundle/1');
@@ -1434,40 +1424,13 @@ test('m360: pageErrors sweep rejects missing games, incomplete traces, non-zero 
   }
 });
 
-test('m360: circuit drill rejects red/tampered/skipped/browser-not-run sections and incompatible schemas', async () => {
+test('m360: circuit drill rejects nested sections and incompatible schemas (flat node only, F-6b)', async () => {
   {
-    const red = makeCircuitSection();
-    red.summary.ok = false;
-    const { drivers } = makeFakeDrivers({ runCircuitDrill: async () => red });
+    const nested = { schemaVersion: 'circuit-drill/1', summary: { ok: true, overallOk: true } };
+    const { drivers } = makeFakeDrivers({ runCircuitDrill: async () => nested });
     const result = await runWithDrivers(drivers);
-    assertFailClosed(result, 'circuit red summary', 'circuit-drill-not-green');
+    assertFailClosed(result, 'circuit nested section', 'circuit-drill-schema-unsupported');
     assert.equal(result.errors[0].phase, 'circuit-drill');
-  }
-  {
-    const tampered = makeCircuitSection();
-    tampered.checks[0].ok = false;
-    const { drivers } = makeFakeDrivers({ runCircuitDrill: async () => tampered });
-    const result = await runWithDrivers(drivers);
-    assertFailClosed(result, 'circuit failed check', 'circuit-drill-not-green');
-  }
-  {
-    const skipped = buildCircuitDrillSection(runNodeCircuitDrill({ skipProbe: true }), runWindowResetDrill(), undefined);
-    assert.equal(skipped.summary.ok, false);
-    const { drivers } = makeFakeDrivers({ runCircuitDrill: async () => cloneJson(skipped) });
-    const result = await runWithDrivers(drivers);
-    assertFailClosed(result, 'circuit skipped probe', 'circuit-drill-not-green');
-  }
-  {
-    const notRun = buildCircuitDrillSection(runNodeCircuitDrill(), runWindowResetDrill(), {
-      status: 'not-run',
-      ok: false,
-      requested: true,
-      reason: 'browser not available',
-    });
-    assert.equal(notRun.summary.overallOk, false);
-    const { drivers } = makeFakeDrivers({ runCircuitDrill: async () => cloneJson(notRun) });
-    const result = await runWithDrivers(drivers);
-    assertFailClosed(result, 'circuit browser requested not-run', 'circuit-drill-not-green');
   }
   {
     const badSchema = makeCircuitSection();
@@ -1794,15 +1757,11 @@ test('m360: 变异表——对全绿假驱动逐项注入缺陷，全部 fail-cl
       expected: 'pageerror-sweep-not-green',
     },
     {
-      label: 'circuit: summary.ok=false',
+      label: 'circuit: nested circuit-drill/1 section',
       override: {
-        runCircuitDrill: async () => {
-          const red = makeCircuitSection();
-          red.summary.ok = false;
-          return red;
-        },
+        runCircuitDrill: async () => ({ schemaVersion: 'circuit-drill/1', summary: { ok: true } }),
       },
-      expected: 'circuit-drill-not-green',
+      expected: 'circuit-drill-schema-unsupported',
     },
     {
       label: 'outerMeta: preChromeCount=2',
@@ -1868,11 +1827,11 @@ test('m360: driver-returned fixtures are snapshotted (never mutated or frozen); 
 
   // Post-run mutations of the driver fixtures must not leak into the frozen result.
   outerMeta.preChromeCount = 9;
-  circuit.summary.ok = false;
+  circuit.pinnedToL3 = false;
   prep.disclosure.ignoreRects = true;
   coldDeck.samples.length = 0;
   assert.equal(result.report.outerMeta.preChromeCount, 0);
-  assert.equal(result.artifacts.circuitDrill.summary.ok, true);
+  assert.equal(result.artifacts.circuitDrill.pinnedToL3, true);
   assert.equal(result.bundle.disclosure.ignoreRects, false);
   assert.equal(result.artifacts.coldDeckReport.keptSamples, 16);
   assert.equal(result.state.overallPass, true);
@@ -1882,7 +1841,7 @@ test('m360: driver-returned fixtures are snapshotted (never mutated or frozen); 
 // 12. Sanity: the fixtures themselves are what makes the green path green
 // ---------------------------------------------------------------------------
 
-test('m360: 夹具自检——M344 buildColdDeckTimingReport / M349 buildM2PageErrorSection / M340 section 对绿色合成夹具自洽', () => {
+test('m360: 夹具自检——M344 buildColdDeckTimingReport / M349 buildM2PageErrorSection / 扁平 circuitDrill 对绿色合成夹具自洽', () => {
   const coldDeck = buildColdDeckTimingReport({
     samples: makeColdDeckSamples(8),
     outerMeta: makeValidOuterMeta(),
@@ -1897,9 +1856,9 @@ test('m360: 夹具自检——M344 buildColdDeckTimingReport / M349 buildM2PageE
   assert.equal(pageErrors.section.allZero, true);
   assert.deepEqual(pageErrors.section.missingGames, []);
 
-  assert.equal(BASE_CIRCUIT_SECTION.summary.ok, true);
-  assert.equal(BASE_CIRCUIT_SECTION.summary.overallOk, true);
-  assert.equal(BASE_CIRCUIT_SECTION.summary.browserStatus, 'not-run');
+  const circuitFlat = makeCircuitSection();
+  assert.equal(circuitFlat.pinnedToL3, true);
+  assert.equal('schemaVersion' in circuitFlat, false, 'F-6b: flat node only');
 
   const p0 = makeM343FormalCompliantReport();
   assert.equal(p0.ok, true);

@@ -19,7 +19,6 @@ import {
   M2_ASSEMBLY_REQUIRED_ROOT_KEYS,
   M2_COLD_DECK_ARM_SCHEMA_VERSION,
   M2_OPTIN_P0_SCHEMA_VERSION,
-  M2_CIRCUIT_DRILL_SOURCE_SCHEMA_VERSION,
 } from '../../tools/m2/formal-bundle-assembly.mjs';
 import {
   M2_MEASUREMENT_BUNDLE_SCHEMA_VERSION,
@@ -36,11 +35,6 @@ import { evaluateM2FormalGateReport, M2_FORMAL_REQUIRED_GATE_COUNT } from '../..
 import { buildColdDeckTimingReport, expectedColdDeckOrder } from '../../tools/m2/cold-deck-timing.mjs';
 import { buildM2PageErrorSection } from '../../tools/m2/pageerror-formal.mjs';
 import { buildOptInP0Section } from '../../tools/m2/optin-arm.mjs';
-import {
-  runNodeCircuitDrill,
-  runWindowResetDrill,
-  buildCircuitDrillSection,
-} from '../../tools/m2/circuit-drill.mjs';
 
 const AUDIT_DIR = fileURLToPath(new URL('../..', import.meta.url));
 const FIXED_GENERATED_AT = '2026-12-26T00:00:00.000Z';
@@ -253,12 +247,6 @@ const BASE_PAGE_ERRORS_RESULT = buildM2PageErrorSection({
 });
 if (BASE_PAGE_ERRORS_RESULT.ok !== true) throw new Error('m354 pageErrors fixture invalid');
 
-function makeCircuitSectionFixture() {
-  return buildCircuitDrillSection(runNodeCircuitDrill(), runWindowResetDrill(), undefined);
-}
-
-const BASE_CIRCUIT_SECTION = makeCircuitSectionFixture();
-if (BASE_CIRCUIT_SECTION.summary.ok !== true) throw new Error('m354 circuit fixture invalid');
 
 function makeFlatCircuitDrill(overrides = {}) {
   return {
@@ -334,7 +322,7 @@ function makeBaseInput(mutator, options = {}) {
     coldDeck: cloneJson(BASE_COLD_DECK_REPORT),
     p0: makeP0Section(),
     pageErrors: cloneJson(BASE_PAGE_ERRORS_RESULT),
-    circuitDrill: cloneJson(BASE_CIRCUIT_SECTION),
+    circuitDrill: makeFlatCircuitDrill({ probeComplexity: { complexity: 'O(changed-slots)', wholeTreeSignaturePerFrame: false, changedSlotsCounts: [0, 100, 1000], probeIterations: [0, 100, 1000] } }),
     environment: makeEnvironment(),
     evidenceLayers: makeEvidenceLayers(),
     disclosure: makeDisclosure(),
@@ -486,7 +474,7 @@ test('m354: module is pure JS (no node:* imports, no disk/browser/lock access), 
   assert.equal(M2_BUNDLE_ASSEMBLY_KIND, 'audit-m2-bundle-assembly');
   assert.equal(M2_COLD_DECK_ARM_SCHEMA_VERSION, 'audit-m2-cold-deck-timing/1');
   assert.equal(M2_OPTIN_P0_SCHEMA_VERSION, 'm2-dom-p0-optin/1');
-  assert.equal(M2_CIRCUIT_DRILL_SOURCE_SCHEMA_VERSION, 'circuit-drill/1');
+  assert.equal(M2_BUNDLE_ASSEMBLY.circuitDrillSourceSchemaVersion, null, 'F-6b: nested circuit-drill/1 source removed');
   assert.deepEqual(M2_ASSEMBLY_SECTION_NAMES, ['coldDeck', 'p0', 'pageErrors', 'circuitDrill']);
   assert.deepEqual(M2_ASSEMBLY_COMPANION_INPUT_NAMES, ['environment', 'evidenceLayers', 'disclosure']);
   assert.ok(M2_ASSEMBLY_ROOT_KEYS.includes('outerMeta'));
@@ -504,7 +492,7 @@ test('m354: module is pure JS (no node:* imports, no disk/browser/lock access), 
 // 2. Happy path: arms -> bundle -> producer -> evaluator 15/15
 // ---------------------------------------------------------------------------
 
-test('m354: 正常装配（M344 报告 + M340 section + M349 结果 + 正式 p0 节）产出 canonical bundle 并通过 producer/schema/evaluator 15/15', () => {
+test('m354: 正常装配（M344 报告 + 扁平 circuitDrill + M349 结果 + 正式 p0 节）产出 canonical bundle 并通过 producer/schema/evaluator 15/15', () => {
   const input = makeBaseInput();
   const snapshot = JSON.stringify(input);
   deepFreeze(input);
@@ -562,10 +550,10 @@ test('m354: 正常装配（M344 报告 + M340 section + M349 结果 + 正式 p0 
   assert.equal(evaluateM2FormalGateReport(produced.report).formalPass, true);
 });
 
-test('m354: 真 arm 输出集成（M344 buildColdDeckTimingReport + M349 buildM2PageErrorSection + M340 buildCircuitDrillSection）', () => {
+test('m354: 真 arm 输出集成（M344 buildColdDeckTimingReport + M349 buildM2PageErrorSection + 扁平 circuitDrill 节）', () => {
   const input = makeBaseInput();
   assert.equal(input.coldDeck.schemaVersion, 'audit-m2-cold-deck-timing/1');
-  assert.equal(input.circuitDrill.schemaVersion, 'circuit-drill/1');
+  assert.equal('schemaVersion' in input.circuitDrill, false, 'F-6b: flat node only');
   assert.equal(input.pageErrors.ok, true);
   const result = assembleM2FormalMeasurementBundle(input);
   assert.equal(result.ok, true, rejectionSummary(result));
@@ -1258,85 +1246,41 @@ test('m354: pageErrors 畸形/缺失/跨臂游戏集/汇总篡改/未知数据�
 // 10. circuitDrill section & flat node rejections
 // ---------------------------------------------------------------------------
 
-test('m354: M340 段红项/跳过探针/浏览器臂篡改/内部矛盾拒绝；驱动浏览器臂全绿可接受', () => {
-  rejectWithMutation('skipProbe 段', (inp) => {
-    inp.circuitDrill = cloneJson(buildCircuitDrillSection(runNodeCircuitDrill({ skipProbe: true }), runWindowResetDrill(), undefined));
-  }, { code: 'circuit-drill-not-green', path: 'circuitDrill' });
+test('m354: 嵌套 circuit-drill/1 段（F-6b 已移除适配链）一律 fail-closed 拒绝；扁平节锁定值篡改拒绝', () => {
+  rejectWithMutation('嵌套段携带 schemaVersion', (inp) => {
+    inp.circuitDrill = { schemaVersion: 'circuit-drill/1', summary: { ok: true } };
+  }, { code: 'unexpected-field', path: 'circuitDrill.schemaVersion' });
 
-  rejectWithMutation('check ok=false 但 summary.ok=true', (inp) => {
-    inp.circuitDrill.checks[0].ok = false;
-  }, { code: 'circuit-drill-not-green', path: 'circuitDrill' });
+  {
+    const inp = makeBaseInput((x) => { x.circuitDrill.pinnedAtFallback = 5; });
+    const r = assembleM2FormalMeasurementBundle(inp);
+    assert.equal(r.ok, true, rejectionSummary(r));
+    const prod = produceM2FormalGateReport({ outerMeta: r.outerMeta, bundle: r.bundle, generatedAt: FIXED_GENERATED_AT });
+    assert.equal(prod.verdict.formalPass, false);
+    assert.ok(prod.verdict.rejectedReasons.some((x) => x.code === 'circuit-drill-failed'), JSON.stringify(prod.verdict.rejectedReasons));
+  }
 
-  rejectWithMutation('summary.ok=false', (inp) => {
-    inp.circuitDrill.summary.ok = false;
-  }, { code: 'circuit-drill-not-green', path: 'circuitDrill' });
+  {
+    const inp = makeBaseInput((x) => { x.circuitDrill.irAttemptsWhilePinned = 1; });
+    const r = assembleM2FormalMeasurementBundle(inp);
+    assert.equal(r.ok, true, rejectionSummary(r));
+    const prod = produceM2FormalGateReport({ outerMeta: r.outerMeta, bundle: r.bundle, generatedAt: FIXED_GENERATED_AT });
+    assert.equal(prod.verdict.formalPass, false);
+    assert.ok(prod.verdict.rejectedReasons.some((x) => x.code === 'circuit-drill-failed'), JSON.stringify(prod.verdict.rejectedReasons));
+  }
 
-  rejectWithMutation('summary.failedChecks 非空', (inp) => {
-    inp.circuitDrill.summary.failedChecks = ['pin-at-sixth'];
-  }, { code: 'circuit-drill-not-green', path: 'circuitDrill' });
-
-  rejectWithMutation('browser not-run 却 ok=true', (inp) => {
-    inp.circuitDrill.browser.ok = true;
-  }, { code: 'circuit-drill-not-green', path: 'circuitDrill' });
-
-  rejectWithMutation('browser driven ok=false', (inp) => {
-    inp.circuitDrill = cloneJson(buildCircuitDrillSection(runNodeCircuitDrill(), runWindowResetDrill(), {
-      status: 'driven', ok: false, checks: [{ id: 'browser-pin', ok: true, detail: 'ok' }],
-    }));
-  }, { code: 'circuit-drill-not-green', path: 'circuitDrill' });
-
-  rejectWithMutation('browser driven 有 check ok=false', (inp) => {
-    inp.circuitDrill = cloneJson(buildCircuitDrillSection(runNodeCircuitDrill(), runWindowResetDrill(), {
-      status: 'driven', ok: true, checks: [{ id: 'browser-pin', ok: false, detail: 'bad' }],
-    }));
-  }, { code: 'circuit-drill-not-green', path: 'circuitDrill' });
-
-  rejectWithMutation('schemaVersion 不支持', (inp) => {
-    inp.circuitDrill.schemaVersion = 'circuit-drill/2';
-  }, { code: 'circuit-drill-schema-unsupported', path: 'circuitDrill.schemaVersion' });
-
-  rejectWithMutation('config.skipProbe=true', (inp) => {
-    inp.circuitDrill.config.skipProbe = true;
-  }, { code: 'circuit-drill-not-green', path: 'circuitDrill' });
-
-  rejectWithMutation('probe.skipped=true', (inp) => {
-    inp.circuitDrill.probe.skipped = true;
-  }, { code: 'circuit-drill-not-green', path: 'circuitDrill' });
-
-  rejectWithMutation('firstPinnedIndex 篡改 5（与 check pin-at-sixth 矛盾）', (inp) => {
-    inp.circuitDrill.drill.firstPinnedIndex = 5;
-  }, { code: 'circuit-drill-inconsistent', path: 'circuitDrill.pinnedAtFallback' });
-
-  rejectWithMutation('pinnedPhase.irAttemptsDelta 篡改 1', (inp) => {
-    inp.circuitDrill.drill.pinnedPhase.irAttemptsDelta = 1;
-  }, { code: 'circuit-drill-inconsistent', path: 'circuitDrill.irAttemptsWhilePinned' });
-
-  rejectWithMutation('probe row strideVisits 篡改 0', (inp) => {
-    inp.circuitDrill.probe.rows[1].strideVisitsPerCall = 0;
-  }, { code: 'circuit-drill-inconsistent', path: 'circuitDrill.probeComplexity.probeIterations[1]' });
-
-  rejectWithMutation('forcedL3Events 被删至 5 条', (inp) => {
-    inp.circuitDrill.drill.forcedL3Events = inp.circuitDrill.drill.forcedL3Events.slice(0, 5);
-  }, { code: 'circuit-drill-inconsistent', path: 'circuitDrill.drill.forcedL3Events' });
-
-  rejectWithMutation('第 1 条事件 pinnedL3 篡改 true', (inp) => {
-    inp.circuitDrill.drill.forcedL3Events[0].pinnedL3 = true;
-  }, { code: 'circuit-drill-inconsistent', path: 'circuitDrill.drill.forcedL3Events[0].pinnedL3' });
+  {
+    const inp = makeBaseInput((x) => { x.circuitDrill.probeComplexity.probeIterations = [0, 100, 150]; });
+    const r = assembleM2FormalMeasurementBundle(inp);
+    assert.equal(r.ok, true, rejectionSummary(r));
+    const prod = produceM2FormalGateReport({ outerMeta: r.outerMeta, bundle: r.bundle, generatedAt: FIXED_GENERATED_AT });
+    assert.equal(prod.verdict.formalPass, false);
+    assert.ok(prod.verdict.rejectedReasons.some((x) => x.code === 'circuit-drill-failed'), JSON.stringify(prod.verdict.rejectedReasons));
+  }
 
   rejectWithMutation('circuitDrill 顶层 snake window_ms', (inp) => {
     inp.circuitDrill.window_ms = 1000;
   }, { code: 'snake-case-alias', path: 'circuitDrill.window_ms' });
-
-  // Genuinely driven, all-green browser arm (M352 shape) is accepted.
-  const driven = makeBaseInput((inp) => {
-    inp.circuitDrill = cloneJson(buildCircuitDrillSection(runNodeCircuitDrill(), runWindowResetDrill(), {
-      status: 'driven', ok: true, checks: [{ id: 'browser-pin', ok: true, detail: 'ok' }],
-    }));
-  });
-  const drivenRes = assembleM2FormalMeasurementBundle(driven);
-  assert.equal(drivenRes.ok, true, rejectionSummary(drivenRes));
-  const drivenProd = produceM2FormalGateReport({ outerMeta: drivenRes.outerMeta, bundle: drivenRes.bundle, generatedAt: FIXED_GENERATED_AT });
-  assert.equal(drivenProd.verdict.formalPass, true, JSON.stringify(drivenProd.verdict.rejectedReasons));
 });
 
 test('m354: 扁平 circuitDrill 节畸形/锁定常量篡改/snake 拒绝', () => {
@@ -1427,51 +1371,11 @@ test('m354: environment 正式规则/类型/snake_case/缺失全部拒绝；允�
   }
 });
 
-test('m354: 臂环境声明与正式 environment 冲突拒绝（平台/Chrome 版本/UA/GPU/raw）；一致臂环境通过', () => {
-  const withBrowserEnv = (env) => makeBaseInput((inp) => {
-    inp.circuitDrill.browser.environment = env;
-  });
-  const conflictCases = [
-    ['platform linux-x64', { platform: 'linux-x64' }, 'environment-conflict', 'circuitDrill.browser.environment.platform'],
-    ['platform 非字符串', { platform: 64 }, 'invalid-type', 'circuitDrill.browser.environment.platform'],
-    ['chromeVersion 140', { platform: 'win32-x64', chromeVersion: '140.0.7339.16' }, 'environment-conflict', 'circuitDrill.browser.environment.chromeVersion'],
-    ['chrome.version 140', { platform: 'win32-x64', chrome: { version: '140.0.7339.16' } }, 'environment-conflict', 'circuitDrill.browser.environment.chrome.version'],
-    ['userAgent Chrome/140', { platform: 'win32-x64', userAgent: 'Mozilla/5.0 Chrome/140.0.7339.16 Safari/537.36' }, 'environment-conflict', 'circuitDrill.browser.environment.userAgent'],
-    ['gpu SwiftShader', { platform: 'win32-x64', gpu: { unmaskedRenderer: 'ANGLE (Google, Vulkan 1.3.0 (SwiftShader Device))' } }, 'environment-conflict', 'circuitDrill.browser.environment.gpu'],
-    ['gpu unmaskedRenderer 不同', { platform: 'win32-x64', gpu: { unmaskedRenderer: 'ANGLE (AMD, Other D3D11)' } }, 'environment-conflict', 'circuitDrill.browser.environment.gpu.unmaskedRenderer'],
-    ['os.platform linux', { os: { platform: 'linux' } }, 'environment-conflict', 'circuitDrill.browser.environment.os.platform'],
-  ];
-  for (const [label, env, code, path] of conflictCases) {
-    const res = assembleM2FormalMeasurementBundle(withBrowserEnv(env));
-    assert.equal(res.ok, false, `${label}: 必须拒绝`);
-    assert.ok(hasError(res, code, path), `${label}: ${rejectionSummary(res)}`);
-  }
-
-  rejectWithMutation('臂环境非对象', (inp) => { inp.circuitDrill.browser.environment = 'linux'; }, {
-    code: 'invalid-type',
-    path: 'circuitDrill.browser.environment',
-  });
-
-  rejectWithMutation('browser.raw.environment UA 冲突', (inp) => {
-    inp.circuitDrill.browser.raw = { environment: { userAgent: 'Mozilla/5.0 HeadlessChrome/140.0.7339.16 Safari/537.36' } };
-  }, { code: 'environment-conflict', path: 'circuitDrill.browser.raw.environment.userAgent' });
-
-  const matching = makeBaseInput((inp) => {
-    inp.circuitDrill.browser.environment = {
-      platform: 'win32-x64',
-      userAgent: 'Mozilla/5.0 HeadlessChrome/159.0.8154.113 Safari/537.36',
-      chrome: { version: '159.0.8154.113' },
-      gpu: { unmaskedRenderer: makeEnvironment().gpu.unmaskedRenderer },
-    };
-    inp.circuitDrill.browser.raw = { environment: { userAgent: 'Mozilla/5.0 HeadlessChrome/159.0.8154.113 Safari/537.36' } };
-  });
-  const matchRes = assembleM2FormalMeasurementBundle(matching);
-  assert.equal(matchRes.ok, true, rejectionSummary(matchRes));
+test('m354: nested-section browser arm env surface removed in F-6b (flat node carrying browser is rejected)', () => {
+  rejectWithMutation('flat node carrying browser.environment', (inp) => {
+    inp.circuitDrill.browser = { environment: { platform: 'linux-x64' } };
+  }, { code: 'unexpected-field', path: 'circuitDrill.browser' });
 });
-
-// ---------------------------------------------------------------------------
-// 12. outerMeta pass-through / self-report conflicts / no windowValid recompute
-// ---------------------------------------------------------------------------
 
 test('m354: outerMeta 缺失/自报冲突/类型错误/致命错误/snake_case 拒绝', () => {
   rejectWithMutation('缺 outerMeta', (inp) => { delete inp.outerMeta; }, { code: 'missing-input', path: 'outerMeta' });
@@ -1908,7 +1812,7 @@ test('m354: 变异表——对绿色基线逐项注入缺陷，全部 fail-close
     ['p0 ignoreRects=true', (inp) => { inp.p0.snapshot.ignoreRects = true; }, { code: 'p0-ignore-rects-conflict', path: 'p0.snapshot.ignoreRects' }],
     ['pageErrors 缺游戏', (inp) => { inp.pageErrors.section.perGame[0].gameId = 'switch-lab'; }, { code: 'invalid-value', path: 'pageErrors.section.perGame[0].gameId' }],
     ['pageErrors 汇总错', (inp) => { inp.pageErrors.section.crashCount = 1; }, { code: 'page-errors-total-mismatch', path: 'pageErrors.section.crashCount' }],
-    ['circuitDrill summary 与 check 矛盾', (inp) => { inp.circuitDrill.checks[0].ok = false; }, { code: 'circuit-drill-not-green', path: 'circuitDrill' }],
+    ['circuitDrill pinnedToL3 string', (inp) => { inp.circuitDrill.pinnedToL3 = 'true'; }, { code: 'invalid-type', path: 'circuitDrill.pinnedToL3' }],
     ['environment 非正式 OS', (inp) => { inp.environment.os.platform = 'linux'; }, { code: 'env-rule-mismatch', path: 'environment.os.platform' }],
     ['environment 非正式 Chrome', (inp) => { inp.environment.chrome.version = '140.0.7339.16'; }, { code: 'env-rule-mismatch', path: 'environment.chrome.version' }],
     ['environment 参考 GPU', (inp) => { inp.environment.gpu.unmaskedRenderer = 'SwiftShader'; }, { code: 'env-rule-mismatch', path: 'environment.gpu' }],
