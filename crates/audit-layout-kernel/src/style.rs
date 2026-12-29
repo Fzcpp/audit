@@ -517,7 +517,7 @@ pub mod typed_style_v2 {
 ///
 /// | word | 常量 | 类型 | 含义 |
 /// | ---: | --- | --- | --- |
-/// | 0 | `TYPED_STYLE_WORD_SCHEMA_REV` | u32 | 记录 schema 版本，rev 0 必须为 0 |
+/// | 0 | `TYPED_STYLE_WORD_SCHEMA_REV` | u32 | 记录 schema 版本：rev 0 = 0 / rev 1 = 1 |
 /// | 1 | `TYPED_STYLE_WORD_DISPLAY` | enum | display → `TYPED_STYLE_DISPLAY_KEYWORDS` |
 /// | 2 | `TYPED_STYLE_WORD_POSITION` | enum | position → `TYPED_STYLE_POSITION_KEYWORDS` |
 /// | 3 | `TYPED_STYLE_WORD_BOX_SIZING` | enum | box-sizing → `TYPED_STYLE_BOX_SIZING_KEYWORDS` |
@@ -602,7 +602,7 @@ pub mod typed_style_v2 {
 /// | 82 | `TYPED_STYLE_WORD_Z_INDEX_VALUE` | i32 | z-index 整数（补码） |
 /// | 83 | `TYPED_STYLE_WORD_OPACITY_KIND` | kind | opacity：0 未设置 / 1 数值 |
 /// | 84 | `TYPED_STYLE_WORD_OPACITY_VALUE` | f32 | opacity 数值 |
-/// | 85 | `TYPED_STYLE_WORD_VERTICAL_ALIGN` | enum | vertical-align → `TYPED_STYLE_VERTICAL_ALIGN_KEYWORDS` |
+/// | 85 | `TYPED_STYLE_WORD_VERTICAL_ALIGN` | enum | vertical-align 枚举 → `TYPED_STYLE_VERTICAL_ALIGN_KEYWORDS`（rev 1 数值走 word 122/123） |
 /// | 86 | `TYPED_STYLE_WORD_BORDER_STYLE` | enum | 绘制区（本解码器忽略）：border-style |
 /// | 87 | `TYPED_STYLE_WORD_VISIBILITY` | enum | 绘制区（忽略）：visibility |
 /// | 88 | `TYPED_STYLE_WORD_POINTER_EVENTS` | enum | 绘制区（忽略）：pointer-events |
@@ -679,7 +679,7 @@ pub const TYPED_STYLE_TEXT_OVERFLOW_ELLIPSIS: u32 = 2;
 /// 布局解码区 word 数（word 0..86 被 `style_from_typed_words` 消费；86..120 绘制/ref，120..128 rev 0 保留 / rev 1 扩展）。
 pub const TYPED_STYLE_LAYOUT_WORDS: usize = 86;
 
-/// word 0: 记录 schema 版本（必须等于 [`TYPED_STYLE_SCHEMA_REV`]）。
+/// word 0: 记录 schema 版本（须为 [`TYPED_STYLE_SCHEMA_REV`]（0）或 [`TYPED_STYLE_SCHEMA_REV_V1`]（1））。
 pub const TYPED_STYLE_WORD_SCHEMA_REV: usize = 0;
 /// word 1: display 枚举（`TYPED_STYLE_DISPLAY_KEYWORDS` 下标）。
 pub const TYPED_STYLE_WORD_DISPLAY: usize = 1;
@@ -1015,8 +1015,9 @@ pub const TYPED_STYLE_WHITE_SPACE_KEYWORDS: [&str; 7] = [
     "", "normal", "nowrap", "pre", "pre-wrap", "pre-line", "break-spaces",
 ];
 /// vertical-align 枚举表（word 85）：下标 = code，0 为未设置哨兵。
-/// 数值（`<length>` / `<percentage>`）无 word 槽位（120..127 为 rev 0 保留零），
-/// 经 side table 字段 20（`SIDE_FIELD_VERTICAL_ALIGN`）以规范原文覆盖本字段。
+/// 数值（`<length>` / `<percentage>`）在 rev 0 无 word 槽位（120..127 为 rev 0 保留零），
+/// 经 side table 字段 20（`SIDE_FIELD_VERTICAL_ALIGN`）以规范原文覆盖本字段；
+/// rev 1 则由 word 122/123（unit + f32）携带数值 vertical-align，side 字段 20 留作回退路径。
 pub const TYPED_STYLE_VERTICAL_ALIGN_KEYWORDS: [&str; 9] = [
     "", "baseline", "middle", "top", "bottom", "text-top", "text-bottom", "sub", "super",
 ];
@@ -1026,7 +1027,7 @@ pub const TYPED_STYLE_VERTICAL_ALIGN_KEYWORDS: [&str; 9] = [
 pub enum TypedStyleError {
     /// 输入 slice 不足固定步长 128 word。
     TooShort { len: usize, required: usize },
-    /// word 0 schema 版本与 [`TYPED_STYLE_SCHEMA_REV`] 不符。
+    /// word 0 schema 版本既非 [`TYPED_STYLE_SCHEMA_REV`]（0）也非 [`TYPED_STYLE_SCHEMA_REV_V1`]（1）。
     UnsupportedSchemaRev { found: u32, expected: u32 },
     /// 布局区 f32 载荷为 NaN 或 ±Inf。
     NonFiniteF32 { word: usize, slot: &'static str },
@@ -1052,8 +1053,8 @@ impl std::fmt::Display for TypedStyleError {
             TypedStyleError::TooShort { len, required } => {
                 write!(f, "typed style record too short: {len} words, need {required}")
             }
-            TypedStyleError::UnsupportedSchemaRev { found, expected } => {
-                write!(f, "unsupported typed style schema rev {found}, expected {expected}")
+            TypedStyleError::UnsupportedSchemaRev { found, .. } => {
+                write!(f, "unsupported typed style schema rev {found} (supported: 0, 1)")
             }
             TypedStyleError::NonFiniteF32 { word, slot } => {
                 write!(f, "non-finite f32 in typed style slot {slot} (word {word})")
@@ -1310,7 +1311,7 @@ pub(crate) fn typed_style_rev1_fields(words: &[u32]) -> Result<Option<TypedStyle
         TYPED_STYLE_SCHEMA_REV_V1 => validate_rev1_fields(record).map(Some),
         other => Err(TypedStyleError::UnsupportedSchemaRev {
             found: other,
-            expected: TYPED_STYLE_SCHEMA_REV_V1,
+            expected: TYPED_STYLE_SCHEMA_REV,
         }),
     }
 }
@@ -1673,7 +1674,7 @@ fn typed_style_builder(words: &[u32]) -> Result<TypedStyleBuilder<'_>, TypedStyl
         other => {
             return Err(TypedStyleError::UnsupportedSchemaRev {
                 found: other,
-                expected: TYPED_STYLE_SCHEMA_REV_V1,
+                expected: TYPED_STYLE_SCHEMA_REV,
             });
         }
     };
@@ -2688,7 +2689,7 @@ mod tests {
         let mut w = zero_words();
         w[TYPED_STYLE_WORD_SCHEMA_REV] = 2;
         assert_eq!(decode_err(&w), TypedStyleError::UnsupportedSchemaRev {
-            found: 2, expected: TYPED_STYLE_SCHEMA_REV_V1
+            found: 2, expected: TYPED_STYLE_SCHEMA_REV
         });
         // NaN / +Inf / -Inf payloads rejected with the offending word + slot
         let mut w = zero_words();
@@ -2999,7 +3000,7 @@ mod tests {
         let mut w = zero_words();
         w[TYPED_STYLE_WORD_SCHEMA_REV] = 2;
         assert_eq!(decode_err(&w), TypedStyleError::UnsupportedSchemaRev {
-            found: 2, expected: TYPED_STYLE_SCHEMA_REV_V1,
+            found: 2, expected: TYPED_STYLE_SCHEMA_REV,
         });
 
         // Non-zero fontChainId is accepted structurally (registry binding is a later stage).

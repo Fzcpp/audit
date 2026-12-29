@@ -2430,7 +2430,7 @@ mod tests {
                     style_id: 1,
                     source: TypedStyleError::UnsupportedSchemaRev {
                         found: 2,
-                        expected: 1
+                        expected: 0
                     }
                 }
             )
