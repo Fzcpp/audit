@@ -22,7 +22,9 @@ function stripCommentsAndStrings(text) {
 
 test('air-input source has the expected module set, non-empty, LF-only line endings', () => {
   const files = srcFiles();
-  assert.deepEqual(files, ['bridge.mjs', 'focus.mjs', 'geometry.mjs', 'hit-test.mjs', 'index.mjs', 'transform.mjs']);
+  assert.deepEqual(files, [
+    'bridge.mjs', 'focus.mjs', 'geometry.mjs', 'hit-core-adapter.mjs', 'hit-test.mjs', 'hit1-pack.mjs', 'index.mjs', 'transform.mjs',
+  ]);
   for (const file of files) {
     const raw = readFileSync(join(srcDir, file), 'utf8');
     assert.ok(raw.length > 0, `${file} must not be empty`);
@@ -46,6 +48,7 @@ test('air-input source has zero node: imports, zero bare imports, no eval/new Fu
       const spec = m[1];
       const allowed = spec.startsWith('./')
         || spec.startsWith('../air-contracts/')
+        || spec.startsWith('../air-kernel-core/')
         || spec.startsWith('../air-vnode/');
       assert.ok(allowed, `${file}: disallowed import specifier ${spec}`);
     }
@@ -78,11 +81,12 @@ test('air-input index exports the documented surface without side effects', asyn
   const mod = await import('../../src/air-input/index.mjs');
   const expectedFunctions = [
     'createAirInputBridge',
-    'hitTestDocument',
-    'readStyleInfo',
-    'defaultStyleOfNode',
-    'defaultGetLayoutOf',
-    'queryLayoutProvider',
+    'createHitCoreAdapter',
+    'validateHitCore',
+    'packHit1',
+    'defaultHitStyleOfNode',
+    'defaultHitLayoutOf',
+    'readHitStyleExclusion',
     'normalizeRect',
     'normalizeLayoutBox',
     'rectContainsPoint',

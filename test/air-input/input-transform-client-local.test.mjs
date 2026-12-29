@@ -5,7 +5,6 @@ import {
   clientToDocumentPoint,
   documentToClientPoint,
   documentToLocalPoint,
-  hitTestDocument,
   inverseTransform,
   inverseTransformPoint,
   localToDocumentPoint,
@@ -17,6 +16,7 @@ import {
   screenToLocalPoint,
   transformPoint,
 } from '../../src/air-input/index.mjs';
+import { hitTestDocument } from '../../src/air-input/hit-test.mjs';
 import { getHitRect, normalizeTransformMatrix, readStyleTransform } from '../../src/air-input/transform.mjs';
 import { createVirtualDocument } from '../../src/air-vnode/index.mjs';
 import { parseTransform, resolveTransformPercentMatrix, StyleResolver } from '../../src/air-style/resolver.mjs';

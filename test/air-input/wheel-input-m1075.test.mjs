@@ -1,8 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createVirtualDocument } from '../../src/air-vnode/index.mjs';
-import { createAirInputBridge, BRIDGE_INPUT_TYPES } from '../../src/air-input/index.mjs';
+import { createAirInputBridge as createAirInputBridgeCore, BRIDGE_INPUT_TYPES } from '../../src/air-input/index.mjs';
 import { makeHarness, addEl, rect } from './helpers.mjs';
+import { getHitCore } from './helpers.mjs';
+const createAirInputBridge = (options = {}) => createAirInputBridgeCore({ core: getHitCore(), ...options });
 
 function wheelInput(x, y, extra = {}) {
   return { type: 'wheel', x, y, deltaX: 0, deltaY: 0, deltaMode: 0, timeStamp: 1000, ...extra };

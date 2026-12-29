@@ -1,21 +1,15 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import {
-  collectTabOrder,
-  createAirInputBridge,
-  hitTestDocument,
-  isActivatableElement,
-  isFocusableElement,
-  nextTabTarget,
-  normalizeWheelDeltas,
-  readStyleInfo,
-} from '../../src/air-input/index.mjs';
+import { collectTabOrder, createAirInputBridge as createAirInputBridgeCore, isActivatableElement, isFocusableElement, nextTabTarget, normalizeWheelDeltas } from '../../src/air-input/index.mjs';
+import { hitTestDocument, readStyleInfo } from '../../src/air-input/hit-test.mjs';
 import {
   DISPLAY, STYLE_U32, createStyleRecord, writeStyleU32,
 } from '../../src/air-contracts/style-contract.mjs';
 import { createVirtualDocument } from '../../src/air-vnode/index.mjs';
 import { ev, makeHarness, rect } from './helpers.mjs';
+import { getHitCore } from './helpers.mjs';
+const createAirInputBridge = (options = {}) => createAirInputBridgeCore({ core: getHitCore(), ...options });
 
 function hitScene() {
   const d = createVirtualDocument();

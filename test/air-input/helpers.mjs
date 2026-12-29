@@ -1,5 +1,26 @@
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import { dirname, join } from 'node:path';
 import { createVirtualDocument } from '../../src/air-vnode/index.mjs';
 import { createAirInputBridge } from '../../src/air-input/index.mjs';
+import { loadCoreWasm } from '../../src/air-kernel-core/core-loader.mjs';
+
+const HERE = dirname(fileURLToPath(import.meta.url));
+let cachedHitCore = null;
+
+/** Shared unified core handle (ABI v2, CAP_HIT_TEST) loaded from dist-v2. */
+export function getHitCore() {
+  if (cachedHitCore) return cachedHitCore;
+  const bytes = readFileSync(join(HERE, '..', '..', 'crates', 'audit-core', 'dist-v2', 'audit_core.wasm'));
+  cachedHitCore = loadCoreWasm({ bytes, abi: 2 });
+  return cachedHitCore;
+}
+
+/** Inject the shared hit-test core into bridge options unless already set. */
+export function withHitCore(options = {}) {
+  if (options && typeof options === 'object' && options.core !== undefined) return options;
+  return { ...(options && typeof options === 'object' ? options : {}), core: getHitCore() };
+}
 
 export function createFakePlatform(options = {}) {
   const clock = { t: options.startTime ?? 1000 };
@@ -108,6 +129,7 @@ export function makeHarness(options = {}) {
     platform: platform || undefined,
     ...(options.bridge || {}),
   };
+  if (bridgeOptions.core === undefined) bridgeOptions.core = getHitCore();
   if (options.useDocProvider) {
     doc._layoutProvider = typeof options.useDocProvider === 'function'
       ? options.useDocProvider

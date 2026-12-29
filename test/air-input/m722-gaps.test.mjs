@@ -17,7 +17,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createVirtualDocument } from '../../src/air-vnode/index.mjs';
-import { createAirInputBridge } from '../../src/air-input/index.mjs';
+import { createAirInputBridge as createAirInputBridgeCore } from '../../src/air-input/index.mjs';
+import { getHitCore } from './helpers.mjs';
+const createAirInputBridge = (options = {}) => createAirInputBridgeCore({ core: getHitCore(), ...options });
 
 function scene(html) {
   const d = createVirtualDocument(null);

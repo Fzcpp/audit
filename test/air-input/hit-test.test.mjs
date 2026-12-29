@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { hitTestDocument } from '../../src/air-input/index.mjs';
+import { hitTestDocument } from '../../src/air-input/hit-test.mjs';
 import { createVirtualDocument } from '../../src/air-vnode/index.mjs';
 import {
   DISPLAY, STYLE_U32, createStyleRecord, writeStyleI32, writeStyleU32,

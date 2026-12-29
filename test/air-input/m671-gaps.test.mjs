@@ -9,7 +9,7 @@ import assert from 'node:assert/strict';
 import {
   collectRadioGroupMembers,
   collectTabOrder,
-  createAirInputBridge,
+  createAirInputBridge as createAirInputBridgeCore,
   isActivatableElement,
   isDisabledForInteraction,
   isLabelableElement,
@@ -18,6 +18,8 @@ import { createVirtualDocument } from '../../src/air-vnode/index.mjs';
 import {
   OVERFLOW, STYLE_U32, createStyleRecord, writeStyleU32,
 } from '../../src/air-contracts/style-contract.mjs';
+import { getHitCore } from './helpers.mjs';
+const createAirInputBridge = (options = {}) => createAirInputBridgeCore({ core: getHitCore(), ...options });
 
 function pseudos(el) { return el && el._pseudo ? [...el._pseudo].sort() : []; }
 
