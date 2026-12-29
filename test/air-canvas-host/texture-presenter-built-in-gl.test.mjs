@@ -916,6 +916,7 @@ test('built-in draw with textureManager and non-zero defaultUnit invalidates man
   const cacheInvalidations = [];
   const manager = {
     createTexture() { return 7; },
+    updateSubTexture() { return 0; },
     getTextureHandle(id) { return id === 7 ? managerTex : null; },
     release() { return true; },
     has(id) { return id === 7; },

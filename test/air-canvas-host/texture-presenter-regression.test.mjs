@@ -158,6 +158,7 @@ test('P2-3 atomic resize direct GL: texStorage2D or texSubImage2D failure keeps 
     const presenter = createCanvasTexturePresenter({ gl });
     presenter.upload(hostCanvas, { frameId: 1 });
     const h1 = presenter.getTextureHandle();
+    const id1 = presenter.getTextureId();
 
     hostCanvas.width = 200;
     hostCanvas.height = 120;
@@ -176,7 +177,7 @@ test('P2-3 atomic resize direct GL: texStorage2D or texSubImage2D failure keeps 
 
     assert.equal(h1.deleted, false, `${failureKind}: old texture NOT pre-destroyed`);
     assert.equal(presenter.getTextureHandle(), h1, `${failureKind}: getTextureHandle returns live old handle`);
-    assert.equal(presenter.getTextureId(), h1, `${failureKind}: getTextureId matches old handle`);
+    assert.equal(presenter.getTextureId(), id1, `${failureKind}: getTextureId stays the old manager texId`);
     assert.equal(presenter.getTextureInfo().width, 100);
     assert.equal(presenter.getTextureInfo().height, 80);
     assert.equal(presenter.drawReady(), true, `${failureKind}: last good frame still drawable`);
@@ -420,15 +421,64 @@ test('end-to-end M530 VirtualDocument -> canvasBackend -> presenter -> draw with
 function createContractFakeManager(gl) {
   const map = new Map();
   let nextId = 1;
+  function activeNow() {
+    try {
+      const a = gl.getParameter(gl.ACTIVE_TEXTURE);
+      return typeof a === 'number' && a >= gl.TEXTURE0 ? a : gl.TEXTURE0;
+    } catch {
+      return gl.TEXTURE0;
+    }
+  }
   return {
     createTexture(opts) {
       const id = nextId++;
       const handle = gl.createTexture();
-      gl.activeTexture(gl.TEXTURE0);
-      gl.bindTexture(gl.TEXTURE_2D, handle);
-      gl.texStorage2D(gl.TEXTURE_2D, 1, opts.format === 'r8' ? gl.R8 : gl.RGBA8, opts.width, opts.height);
+      const prevActive = activeNow();
+      try {
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, handle);
+        gl.texStorage2D(gl.TEXTURE_2D, 1, opts.format === 'r8' ? gl.R8 : gl.RGBA8, opts.width, opts.height);
+        if (opts.source) gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, gl.RGBA, gl.UNSIGNED_BYTE, opts.source);
+      } finally {
+        gl.activeTexture(prevActive);
+      }
       map.set(id, { handle });
       return id;
+    },
+    updateSubTexture(id, update) {
+      const rec = map.get(id);
+      if (!rec) throw new Error('contract fake manager: unknown texture');
+      const prevActive = activeNow();
+      try {
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, rec.handle);
+        if (update.source) {
+          gl.texSubImage2D(gl.TEXTURE_2D, 0, update.x, update.y, update.width, update.height, gl.RGBA, gl.UNSIGNED_BYTE, update.source);
+        }
+      } finally {
+        gl.activeTexture(prevActive);
+      }
+      return 0;
+    },
+    savePrimaryBinding() {
+      const prevActive = activeNow();
+      let bound = null;
+      try {
+        gl.activeTexture(gl.TEXTURE0);
+        bound = gl.getParameter(gl.TEXTURE_BINDING_2D) || null;
+      } finally {
+        gl.activeTexture(prevActive);
+      }
+      return { known: true, handle: bound };
+    },
+    restorePrimaryBinding(saved) {
+      const prevActive = activeNow();
+      try {
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, saved && saved.handle ? saved.handle : null);
+      } finally {
+        gl.activeTexture(prevActive);
+      }
     },
     release(id) {
       const rec = map.get(id);

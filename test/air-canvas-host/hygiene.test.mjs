@@ -74,6 +74,7 @@ test('air-canvas-host src modules have zero node: imports, bare DOM globals, eva
       const allowed =
         spec.startsWith('./') ||
         spec.startsWith('../air-contracts/') ||
+        spec.startsWith('../air-texture/') ||
         spec === '../air-style/values.mjs';
       assert.ok(allowed, `${file} has disallowed import "${spec}"`);
     }
