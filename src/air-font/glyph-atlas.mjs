@@ -73,7 +73,20 @@ function makePixelBuffer(byteLength) {
   return new Uint8Array(byteLength);
 }
 
+// Internal fast-lookup hook attached non-enumerably to atlases created here:
+// emitGlyphQuads can resolve a key straight to the internal record without
+// allocating a public contract object (and its hidden field descriptors) for
+// every glyph on every frame. Foreign atlas mocks keep the getGlyph path.
+const ATLAS_FAST = Symbol('airFontAtlasFastLookup');
+const HIDDEN_DESC = { value: undefined, enumerable: false, writable: true, configurable: true };
+function defineHidden(obj, key, value) {
+  HIDDEN_DESC.value = value;
+  Object.defineProperty(obj, key, HIDDEN_DESC);
+  return obj;
+}
+
 function safeNumber(value) {
+  if (typeof value === 'number') return Number.isFinite(value) ? value : null;
   if (value === null || value === undefined) return null;
   if (typeof value === 'bigint') {
     const n = Number(value);
@@ -89,6 +102,7 @@ function safeNumber(value) {
 }
 
 function safeString(value) {
+  if (typeof value === 'string') return value;
   if (value === null || value === undefined) return null;
   if (typeof value === 'symbol') return null;
   if (typeof value === 'bigint') return String(value);
@@ -131,9 +145,19 @@ function firstDefined(readers) {
 function normalizeIndexableCodePoint(value) {
   if (value === null || value === undefined) return null;
   if (typeof value === 'string') {
-    const codePoints = Array.from(value);
-    if (codePoints.length !== 1) return null;
-    return codePoints[0].codePointAt(0) ?? null;
+    const len = value.length;
+    if (len === 1) {
+      const cp = value.charCodeAt(0);
+      return cp === 0 ? 0 : cp;
+    }
+    if (len === 2) {
+      const hi = value.charCodeAt(0);
+      if (hi >= 0xd800 && hi <= 0xdbff) {
+        const lo = value.charCodeAt(1);
+        if (lo >= 0xdc00 && lo <= 0xdfff) return ((hi - 0xd800) << 10) + (lo - 0xdc00) + 0x10000;
+      }
+    }
+    return null;
   }
   if (typeof value !== 'number' || !Number.isInteger(value) || value < 0 || value > 0x10ffff) return null;
   return value === 0 ? 0 : value;
@@ -169,14 +193,6 @@ function lookupCodePoint(key) {
 function codePointKey(cp) {
   const n = lookupCodePoint(cp);
   return n === null ? null : `cp:${n}`;
-}
-
-function makeContractObject(enumerableFields, extraFields) {
-  const obj = { ...enumerableFields };
-  for (const [k, v] of Object.entries(extraFields)) {
-    Object.defineProperty(obj, k, { value: v, enumerable: false, writable: true, configurable: true });
-  }
-  return obj;
 }
 
 // Normalizes the optional `-webkit-text-stroke` side-channel for emitGlyphQuads.
@@ -333,27 +349,29 @@ function platformKeyFor(font, cp) {
   return `${family}|${weight}|${style}|${sizePx}|${cp}`;
 }
 
-function fontKeyCandidates(font, cp) {
+// Precompiled key prefixes for a fixed font descriptor (emitGlyphQuads resolves
+// thousands of glyphs against the same font; re-running fontFields + string
+// formatting per glyph dominated the per-quad cost). Candidate order matches
+// the historical fontKeyCandidates(): font.keyPrefix (| then :), font.cacheKey
+// (| then :), then `${family}|${weight}|${style}|${sizePx}|` and its colon
+// variant; four-phase mode appends `|p${phase}` to each candidate.
+function compileFontKeyPlan(font) {
+  if (!font || typeof font !== 'object') return null;
   const { family, weight, style, sizePx } = fontFields(font);
-  const cands = [];
+  const prefixes = [];
   const keyPrefix = safeString(safeGet(font, 'keyPrefix'));
-  if (keyPrefix !== null) cands.push(`${keyPrefix}|${cp}`, `${keyPrefix}:${cp}`);
+  if (keyPrefix !== null) {
+    prefixes.push(`${keyPrefix}|`);
+    prefixes.push(`${keyPrefix}:`);
+  }
   const cacheKey = safeString(safeGet(font, 'cacheKey'));
-  if (cacheKey !== null) cands.push(`${cacheKey}|${cp}`, `${cacheKey}:${cp}`);
-  cands.push(`${family}|${weight}|${style}|${sizePx}|${cp}`);
-  cands.push(`${family}:${weight}:${style}:${sizePx}:${cp}`);
-  return cands;
-}
-
-// Four-phase (1/4px) subpixel candidates, mirroring the bake key format
-// `${prefix}|${cp}|p${phase}` (tools/air-font-bake/atlas-plan.mjs). Only
-// generated when emitGlyphQuads runs with phases:4, so default lookups stay
-// byte-identical to the phase-less candidates above.
-function fontKeyCandidatesForPhase(font, cp, phase) {
-  const base = fontKeyCandidates(font, cp);
-  const out = [];
-  for (const b of base) out.push(`${b}|p${phase}`);
-  return out;
+  if (cacheKey !== null) {
+    prefixes.push(`${cacheKey}|`);
+    prefixes.push(`${cacheKey}:`);
+  }
+  prefixes.push(`${family}|${weight}|${style}|${sizePx}|`);
+  prefixes.push(`${family}:${weight}:${style}:${sizePx}:`);
+  return prefixes;
 }
 
 // Skia-style 1/4px quantization (same formula as atlas-plan selectPhase):
@@ -444,6 +462,9 @@ export function createGlyphAtlas(options = {}) {
   const placements = [];
   let clock = 0;
   let lastError = null;
+  // Monotonic mutation counter exposed to emitGlyphQuads' per-call lookup memo:
+  // any table change (add/replace/clear/evict/alias) invalidates cached hits.
+  let mutationVersion = 0;
 
   function makePage({ width = maxWidth, height = maxHeight, format: pageFormat = format, data = null, preset = false, source = undefined } = {}) {
     const w = toNonNegInt(width, maxWidth);
@@ -514,6 +535,7 @@ export function createGlyphAtlas(options = {}) {
   }
 
   function recordGlyph(rawEntry, page, x, y, isPreset, resolved) {
+    mutationVersion += 1;
     const entry = rawEntry && typeof rawEntry === 'object' ? rawEntry : {};
     // addGlyph hands over the already-validated key/width/height (single read) so
     // the packed slot and the recorded rect always use identical dimensions.
@@ -650,32 +672,29 @@ export function createGlyphAtlas(options = {}) {
 
   function publicGlyphInfo(rec) {
     if (!rec) return null;
-    return makeContractObject(
-      {
-        pageIndex: rec.pageIndex,
-        x: rec.x,
-        y: rec.y,
-        u0: rec.u0,
-        v0: rec.v0,
-        u1: rec.u1,
-        v1: rec.v1,
-        width: rec.width,
-        height: rec.height,
-      },
-      {
-        key: rec.key,
-        bearingX: rec.bearingX,
-        anchorX: rec.anchorX,
-        anchorY: rec.anchorY,
-        penOffsetX: rec.penOffsetX,
-        baselineY: rec.baselineY,
-        advancePx: rec.advancePx,
-        advanceSource: rec.advanceSource,
-        codePoint: rec.codePoint,
-        char: rec.char,
-        preset: rec.preset,
-      },
-    );
+    const out = {
+      pageIndex: rec.pageIndex,
+      x: rec.x,
+      y: rec.y,
+      u0: rec.u0,
+      v0: rec.v0,
+      u1: rec.u1,
+      v1: rec.v1,
+      width: rec.width,
+      height: rec.height,
+    };
+    defineHidden(out, 'key', rec.key);
+    defineHidden(out, 'bearingX', rec.bearingX);
+    defineHidden(out, 'anchorX', rec.anchorX);
+    defineHidden(out, 'anchorY', rec.anchorY);
+    defineHidden(out, 'penOffsetX', rec.penOffsetX);
+    defineHidden(out, 'baselineY', rec.baselineY);
+    defineHidden(out, 'advancePx', rec.advancePx);
+    defineHidden(out, 'advanceSource', rec.advanceSource);
+    defineHidden(out, 'codePoint', rec.codePoint);
+    defineHidden(out, 'char', rec.char);
+    defineHidden(out, 'preset', rec.preset);
+    return out;
   }
 
   function tryPlaceOnPage(page, width, height) {
@@ -758,6 +777,7 @@ export function createGlyphAtlas(options = {}) {
   }
 
   function clearDynamicPage(page) {
+    mutationVersion += 1;
     const staleKeys = new Set();
     for (const [k, rec] of glyphs.entries()) {
       if (rec.pageIndex === page.pageIndex) staleKeys.add(k);
@@ -1044,6 +1064,7 @@ export function createGlyphAtlas(options = {}) {
   }
 
   function clear() {
+    mutationVersion += 1;
     pages.length = 0;
     glyphs.clear();
     aliases.clear();
@@ -1054,7 +1075,7 @@ export function createGlyphAtlas(options = {}) {
     lastError = null;
   }
 
-  return {
+  const atlasApi = {
     maxWidth,
     maxHeight,
     padding,
@@ -1213,7 +1234,10 @@ export function createGlyphAtlas(options = {}) {
       if (!hadExisting) {
         stored.source = safeGet(raster, 'source') || safeGet(raster, 'bitmap') || safeGet(raster, 'image') || null;
       }
-      if (canonicalKey !== provisionalKey) aliases.set(provisionalKey, canonicalKey);
+      if (canonicalKey !== provisionalKey) {
+        aliases.set(provisionalKey, canonicalKey);
+        mutationVersion += 1;
+      }
       return publicGlyphInfo(stored);
     },
     getSource: (key) => {
@@ -1223,6 +1247,24 @@ export function createGlyphAtlas(options = {}) {
     /** 将图集页数据按契约暴露给上传层（page 对象引用保持稳定，便于脏矩形跟踪）。 */
     _pagesRef: pages,
   };
+  Object.defineProperty(atlasApi, ATLAS_FAST, {
+    value: {
+      getRecord(key) {
+        const rec = lookupRecord(key);
+        if (!rec) return null;
+        rec.lastUsed = ++clock;
+        return rec;
+      },
+      touch(rec) {
+        rec.lastUsed = ++clock;
+      },
+      version() {
+        return mutationVersion;
+      },
+    },
+    enumerable: false,
+  });
+  return atlasApi;
 }
 
 /**
@@ -1293,6 +1335,8 @@ export function emitGlyphQuads(options = {}) {
 
   const quads = [];
   if (!atlas || typeof safeGet(atlas, 'getGlyph') !== 'function' || !Array.isArray(lines)) return quads;
+  const lookup = makeAtlasLookup(atlas, safeGet(atlas, ATLAS_FAST));
+  if (!lookup) return quads;
 
   let defaultColor = color;
   try {
@@ -1310,6 +1354,27 @@ export function emitGlyphQuads(options = {}) {
   const linesLength = safeNumber(safeGet(lines, 'length'));
   if (linesLength === null) return quads;
   const fallbackList = Array.isArray(fallbackFonts) ? fallbackFonts.slice() : [];
+  const fallbackCount = fallbackList.length;
+  const fontIsObject = Boolean(font) && typeof font === 'object';
+  // Key prefixes and fallback descriptors depend only on the fixed font/fonts
+  // of this call, so compile them once instead of per glyph.
+  const primaryPrefixes = fontIsObject ? compileFontKeyPlan(font) : null;
+  const fallbackEntries = [];
+  for (let fi = 0; fi < fallbackCount; fi += 1) {
+    const fbFont = normalizeFallbackFont(fallbackList[fi]);
+    if (!fbFont || fbFont === font) continue;
+    fallbackEntries.push({ font: fbFont, prefixes: compileFontKeyPlan(fbFont) });
+  }
+  const runStroke = textStroke !== undefined && textStroke !== null
+    ? normalizeTextStroke(textStroke, defaultColor)
+    : null;
+  // Per-call lookup memo (own atlases only, invalidated by the atlas mutation
+  // counter): repeated glyphs in a run skip the candidate-key string building
+  // and getGlyph lookups, while LRU touches keep the same clock order.
+  const canMemo = lookup.fast;
+  const keyMemo = canMemo ? new Map() : null;
+  const cpMemo = canMemo ? new Map() : null;
+  let memoVersion = canMemo ? lookup.version() : 0;
 
   for (let li = 0; li < linesLength; li += 1) {
     let line;
@@ -1323,14 +1388,6 @@ export function emitGlyphQuads(options = {}) {
     if (!Array.isArray(glyphsRaw)) continue;
     const glyphsLength = safeNumber(safeGet(glyphsRaw, 'length'));
     if (glyphsLength === null) continue;
-    const glyphsSnapshot = [];
-    for (let gi = 0; gi < glyphsLength; gi += 1) {
-      try {
-        glyphsSnapshot.push(glyphsRaw[gi]);
-      } catch (_e) {
-        glyphsSnapshot.push(null);
-      }
-    }
 
     // layoutText 的 baselineY 定义为相对整个 text block 顶部的 y（lineTop + halfLeading + ascentPx）。
     // 若调用方给的是「行内 baselineY」可用 line.baselineFromTop / options.baselineMode 指定。
@@ -1350,8 +1407,13 @@ export function emitGlyphQuads(options = {}) {
 
     const rawLineX = safeGet(line, 'x');
     const lineLeft = rawLineX !== undefined ? finiteOrZero(rawLineX) : 0;
-    for (let gi = 0; gi < glyphsSnapshot.length; gi += 1) {
-      const g = glyphsSnapshot[gi];
+    for (let gi = 0; gi < glyphsLength; gi += 1) {
+      let g;
+      try {
+        g = glyphsRaw[gi];
+      } catch (_e) {
+        continue;
+      }
       if (!g || typeof g !== 'object') continue;
       if (safeGet(g, 'hidden') === true || safeGet(g, 'collapsed') === true) continue;
 
@@ -1369,13 +1431,32 @@ export function emitGlyphQuads(options = {}) {
       const xProbe = tryGet(g, 'x');
       const penXProbe = tryGet(g, 'penX');
       if (!xProbe.ok || !penXProbe.ok) continue;
+      if (canMemo) {
+        const versionNow = lookup.version();
+        if (versionNow !== memoVersion) {
+          keyMemo.clear();
+          cpMemo.clear();
+          memoVersion = versionNow;
+        }
+      }
       let resolvedKey;
       let info = null;
       const rawGlyphKey = safeGet(g, 'key');
       if (rawGlyphKey !== undefined && rawGlyphKey !== null) {
         // 显式 key：严格命中；未命中即 missing，绝不按 codePoint 回退到其它字形
         resolvedKey = rawGlyphKey;
-        info = safeGetGlyph(atlas, resolvedKey);
+        if (keyMemo !== null) {
+          const cached = keyMemo.get(rawGlyphKey);
+          if (cached !== undefined) {
+            info = cached;
+            if (info) lookup.touch(info);
+          } else {
+            info = lookup.getRecord(resolvedKey);
+            keyMemo.set(rawGlyphKey, info || null);
+          }
+        } else {
+          info = lookup.getRecord(resolvedKey);
+        }
       } else if (typeof keyResolver === 'function') {
         try {
           resolvedKey = keyResolver(g, line, font);
@@ -1383,7 +1464,7 @@ export function emitGlyphQuads(options = {}) {
           resolvedKey = undefined;
           info = null;
         }
-        info = resolvedKey !== undefined && resolvedKey !== null ? safeGetGlyph(atlas, resolvedKey) : null;
+        info = resolvedKey !== undefined && resolvedKey !== null ? lookup.getRecord(resolvedKey) : null;
       } else {
         // phases:4 selects the subpixel variant by the glyph pen position
         // (glyph.x block-relative, or glyph.penX when present); x is quantized
@@ -1391,27 +1472,28 @@ export function emitGlyphQuads(options = {}) {
         // unchanged: the baked phase cell already carries its pen offset.
         let glyphPhase;
         if (fourPhase) {
-          const rawPenX = safeGet(g, 'penX');
-          const penNum = safeNumber(rawPenX);
-          const penForPhase = penNum !== null ? penNum : finiteOrZero(safeGet(g, 'x'));
+          const penNum = safeNumber(penXProbe.value);
+          const penForPhase = penNum !== null ? penNum : finiteOrZero(xProbe.value);
           glyphPhase = phaseForPenX(penForPhase);
         }
-        // Phase mode with fallbackFonts but no primary font: the bare-codepoint
-        // lookup would return an arbitrary phase variant, so go straight to the
-        // exact-phase fallback chain instead.
-        info = (glyphPhase !== undefined && !font && fallbackList.length > 0)
-          ? null
-          : findGlyphForCodePoint(atlas, g, cp, font, glyphPhase);
-        // 加法式回退：主 font 未命中时依次尝试 fallbackFonts（精确 key 命中优先，仍不回退裸 codePoint）
-        if (!info && fallbackList.length > 0) {
-          for (const rawFb of fallbackList) {
-            const fbFont = normalizeFallbackFont(rawFb);
-            if (!fbFont || fbFont === font) continue;
-            info = findGlyphForCodePoint(atlas, g, cp, fbFont, glyphPhase);
-            if (info) break;
+        const phaseSuffix = glyphPhase === undefined ? '' : `|p${glyphPhase}`;
+        const memoEligible = cp !== null && (fontIsObject
+          || rawChar === undefined || rawChar === null
+          || charMatchesCodePoint(rawChar, cp));
+        if (canMemo && memoEligible) {
+          const memoKey = cp * 5 + (glyphPhase === undefined ? 0 : glyphPhase + 1);
+          const cached = cpMemo.get(memoKey);
+          if (cached !== undefined) {
+            info = cached;
+            if (info) lookup.touch(info);
+          } else {
+            info = resolveCodePointGlyph(lookup, rawChar, cp, font, primaryPrefixes, fallbackEntries, fallbackCount, glyphPhase, phaseSuffix);
+            cpMemo.set(memoKey, info || null);
           }
+        } else {
+          info = resolveCodePointGlyph(lookup, rawChar, cp, font, primaryPrefixes, fallbackEntries, fallbackCount, glyphPhase, phaseSuffix);
         }
-        resolvedKey = info ? safeGet(info, 'key') : undefined;
+        resolvedKey = info ? (lookup.fast ? info.key : safeGet(info, 'key')) : undefined;
       }
 
       if (!info) {
@@ -1433,39 +1515,65 @@ export function emitGlyphQuads(options = {}) {
 
       // layoutText 的 glyph.x 是文本块内相对 x（已包含行对齐偏移），所以屏幕 x = originX + glyph.x；
       // 若调用方显式给了相对行左缘的 glyph.localX（且未标 blockRelative=false）则退回 lineLeft + localX 分支。
-      const rawGlyphX = safeGet(g, 'x');
+      const rawGlyphX = xProbe.value;
       const localX = rawGlyphX !== undefined ? finiteOrZero(rawGlyphX) : 0;
-      const rawPenX = safeGet(g, 'penX');
-      const penXNum = safeNumber(rawPenX);
-      const penScreenX = rawPenX !== undefined && penXNum !== null
+      const penXNum = safeNumber(penXProbe.value);
+      const penScreenX = penXProbe.value !== undefined && penXNum !== null
         ? baseLeft + penXNum
         : (safeGet(g, 'blockRelative') === false ? baseLeft + lineLeft + localX : baseLeft + localX);
 
-      const rawInfoPenOffset = safeGet(info, 'penOffsetX');
-      const infoPenOffsetNum = safeNumber(rawInfoPenOffset);
-      const penOffset = rawInfoPenOffset !== undefined && infoPenOffsetNum !== null
-        ? infoPenOffsetNum
-        : finiteOrZero(safeGet(info, 'bearingX'));
-      const quadLeft = penScreenX + penOffset;
-      const quadTop = baselineScreenY - finiteOrZero(safeGet(info, 'baselineY'));
+      let infoPenOffset;
+      let infoBaselineY;
+      let emitW;
+      let emitH;
+      let emitU0;
+      let emitV0;
+      let emitU1;
+      let emitV1;
+      let infoPageIndex;
+      let infoKey;
+      if (lookup.fast) {
+        infoPenOffset = info.penOffsetX;
+        infoBaselineY = info.baselineY;
+        emitW = info.width;
+        emitH = info.height;
+        emitU0 = info.u0;
+        emitV0 = info.v0;
+        emitU1 = info.u1;
+        emitV1 = info.v1;
+        infoPageIndex = info.pageIndex;
+        infoKey = info.key;
+      } else {
+        const rawInfoPenOffset = safeGet(info, 'penOffsetX');
+        const infoPenOffsetNum = safeNumber(rawInfoPenOffset);
+        infoPenOffset = rawInfoPenOffset !== undefined && infoPenOffsetNum !== null
+          ? infoPenOffsetNum
+          : finiteOrZero(safeGet(info, 'bearingX'));
+        infoBaselineY = finiteOrZero(safeGet(info, 'baselineY'));
+        emitW = safeGet(info, 'width');
+        emitH = safeGet(info, 'height');
+        emitU0 = safeGet(info, 'u0');
+        emitV0 = safeGet(info, 'v0');
+        emitU1 = safeGet(info, 'u1');
+        emitV1 = safeGet(info, 'v1');
+        infoPageIndex = safeGet(info, 'pageIndex');
+        infoKey = safeGet(info, 'key');
+      }
+      const quadLeft = penScreenX + infoPenOffset;
+      const quadTop = baselineScreenY - infoBaselineY;
 
       // Per-glyph textStroke wins over the run-level option; missing glyphs
       // never reach here, so stroke quads always pair with a real glyph cell.
       let stroke = null;
       const rawGlyphStroke = safeGet(g, 'textStroke');
-      const rawStroke = rawGlyphStroke !== undefined && rawGlyphStroke !== null ? rawGlyphStroke : textStroke;
-      if (rawStroke !== undefined && rawStroke !== null) {
-        stroke = normalizeTextStroke(rawStroke, defaultColor);
+      if (rawGlyphStroke !== undefined && rawGlyphStroke !== null) {
+        stroke = normalizeTextStroke(rawGlyphStroke, defaultColor);
+      } else {
+        stroke = runStroke;
       }
 
       let emitX = quadLeft;
       let emitY = quadTop;
-      let emitW = safeGet(info, 'width');
-      let emitH = safeGet(info, 'height');
-      let emitU0 = safeGet(info, 'u0');
-      let emitV0 = safeGet(info, 'v0');
-      let emitU1 = safeGet(info, 'u1');
-      let emitV1 = safeGet(info, 'v1');
       if (stroke && emitW > 0 && emitH > 0) {
         // Expand the quad by width on every side so the renderer's SDF
         // stroke branch has pixels to color; shift UVs by the same ratio so
@@ -1485,47 +1593,124 @@ export function emitGlyphQuads(options = {}) {
       } else {
         stroke = null;
       }
-      const strokeExtra = stroke
-        ? {
-          pageIndex: safeGet(info, 'pageIndex'),
-          key: safeGet(info, 'key'),
-          codePoint: cp,
-          textStroke: { width: stroke.width, color: stroke.color.slice() },
-          strokeVisible: true,
-        }
-        : {
-          pageIndex: safeGet(info, 'pageIndex'),
-          key: safeGet(info, 'key'),
-          codePoint: cp,
-        };
-      quads.push(makeContractObject(
-        {
-          x: emitX,
-          y: emitY,
-          w: emitW,
-          h: emitH,
-          u0: emitU0,
-          v0: emitV0,
-          u1: emitU1,
-          v1: emitV1,
-          color: Array.isArray(defaultColor) ? defaultColor.slice() : defaultColor,
-          clipRect: cloneClipRect(),
-        },
-        strokeExtra,
-      ));
+      const out = {
+        x: emitX,
+        y: emitY,
+        w: emitW,
+        h: emitH,
+        u0: emitU0,
+        v0: emitV0,
+        u1: emitU1,
+        v1: emitV1,
+        color: Array.isArray(defaultColor) ? defaultColor.slice() : defaultColor,
+        clipRect: cloneClipRect(),
+      };
+      defineHidden(out, 'pageIndex', infoPageIndex);
+      defineHidden(out, 'key', infoKey);
+      defineHidden(out, 'codePoint', cp);
+      if (stroke) {
+        defineHidden(out, 'textStroke', { width: stroke.width, color: stroke.color.slice() });
+        defineHidden(out, 'strokeVisible', true);
+      }
+      quads.push(out);
     }
   }
   return quads;
 }
 
-function safeGetGlyph(atlas, key) {
+function makeAtlasLookup(atlas, fastApi) {
+  if (fastApi && typeof fastApi.getRecord === 'function') {
+    return {
+      fast: true,
+      atlas,
+      getRecord: (key) => fastApi.getRecord(key),
+      touch: (rec) => fastApi.touch(rec),
+      version: () => fastApi.version(),
+    };
+  }
   const getGlyphFn = safeGet(atlas, 'getGlyph');
   if (typeof getGlyphFn !== 'function') return null;
-  try {
-    return getGlyphFn.call(atlas, key);
-  } catch (_e) {
-    return null;
+  return {
+    fast: false,
+    atlas,
+    getRecord(key) {
+      try {
+        return getGlyphFn.call(atlas, key);
+      } catch (_e) {
+        return null;
+      }
+    },
+    touch() {},
+    version: () => 0,
+  };
+}
+
+function charMatchesCodePoint(rawChar, cp) {
+  if (typeof rawChar !== 'string') return false;
+  if (rawChar.length === 1) return rawChar.charCodeAt(0) === cp;
+  if (rawChar.length === 2 && cp > 0xffff) {
+    const hi = rawChar.charCodeAt(0);
+    const lo = rawChar.charCodeAt(1);
+    return hi >= 0xd800 && hi <= 0xdbff && lo >= 0xdc00 && lo <= 0xdfff
+      && (((hi - 0xd800) << 10) + (lo - 0xdc00) + 0x10000) === cp;
   }
+  return false;
+}
+
+function lookupFontCandidates(lookup, prefixes, cp, phaseSuffix) {
+  for (let i = 0; i < prefixes.length; i += 1) {
+    const info = lookup.getRecord(prefixes[i] + cp + phaseSuffix);
+    if (info) return info;
+  }
+  return null;
+}
+
+// Resolution for one glyph with no explicit key / keyResolver: primary font
+// (exact key candidates only, never a bare code point) then the normalized
+// fallback chain, or the bare code point / char / `cp:` chain when no font.
+// Mirrors findGlyphForCodePoint's candidate order byte for byte.
+function resolveCodePointGlyph(lookup, rawChar, normalizedCp, font, primaryPrefixes, fallbackEntries, fallbackCount, glyphPhase, phaseSuffix) {
+  const fontIsObject = Boolean(font) && typeof font === 'object';
+  let info = null;
+  const skipPrimary = glyphPhase !== undefined && !fontIsObject && fallbackCount > 0;
+  if (!skipPrimary) {
+    if (fontIsObject) {
+      if (normalizedCp !== null) info = lookupFontCandidates(lookup, primaryPrefixes, normalizedCp, phaseSuffix);
+    } else if (normalizedCp === null) {
+      if (rawChar !== undefined && rawChar !== null) info = lookup.getRecord(rawChar);
+    } else {
+      if (rawChar !== undefined && rawChar !== null) {
+        info = lookup.getRecord(rawChar);
+      }
+      if (!info) info = lookup.getRecord(String.fromCodePoint(normalizedCp));
+      if (!info) info = lookup.getRecord(normalizedCp);
+      if (!info) info = lookup.getRecord(`cp:${normalizedCp}`);
+      if (!info && !lookup.fast) {
+        const keyForCodePointFn = safeGet(lookup.atlas, 'keyForCodePoint');
+        if (typeof keyForCodePointFn === 'function') {
+          let cpKey = null;
+          try {
+            cpKey = keyForCodePointFn.call(lookup.atlas, normalizedCp);
+          } catch (_e) {
+            cpKey = null;
+          }
+          if (cpKey !== null && cpKey !== undefined) info = lookup.getRecord(cpKey);
+        }
+      }
+    }
+  }
+  if (!info && fallbackEntries.length > 0) {
+    if (normalizedCp !== null) {
+      for (let i = 0; i < fallbackEntries.length; i += 1) {
+        const hit = lookupFontCandidates(lookup, fallbackEntries[i].prefixes, normalizedCp, phaseSuffix);
+        if (hit) {
+          info = hit;
+          break;
+        }
+      }
+    }
+  }
+  return info;
 }
 
 function cloneClipRectValue(clipRect) {
@@ -1563,51 +1748,6 @@ function normalizeFallbackFont(fb) {
   } catch (_e) {
     return null;
   }
-}
-
-function findGlyphForCodePoint(atlas, g, cp, font, phase) {
-  const normalizedCp = normalizeIndexableCodePoint(cp);
-  if (font && typeof font === 'object') {
-    if (normalizedCp === null) return null;
-    const candidates = phase === undefined || phase === null
-      ? fontKeyCandidates(font, normalizedCp)
-      : fontKeyCandidatesForPhase(font, normalizedCp, phase);
-    for (const k of candidates) {
-      const info = safeGetGlyph(atlas, k);
-      if (info) return info;
-    }
-    // 显式指定 font 但图集里没有该 font/size 的字形：返回 null 交由 skipMissing 处理，
-    // 绝不按裸 codePoint 回退到其它字号或字体的字形；相位模式下同样不回退其它相位。
-    return null;
-  }
-  const rawChar = safeGet(g, 'char');
-  if (normalizedCp === null) {
-    if (rawChar !== undefined && rawChar !== null) return safeGetGlyph(atlas, rawChar);
-    return null;
-  }
-  const cands = [];
-  if (rawChar !== undefined && rawChar !== null) cands.push(rawChar);
-  cands.push(String.fromCodePoint(normalizedCp));
-  cands.push(normalizedCp);
-  cands.push(`cp:${normalizedCp}`);
-  for (const k of cands) {
-    const info = safeGetGlyph(atlas, k);
-    if (info) return info;
-  }
-  const keyForCodePointFn = safeGet(atlas, 'keyForCodePoint');
-  if (typeof keyForCodePointFn === 'function') {
-    let cpKey = null;
-    try {
-      cpKey = keyForCodePointFn.call(atlas, normalizedCp);
-    } catch (_e) {
-      cpKey = null;
-    }
-    if (cpKey !== null && cpKey !== undefined) {
-      const info = safeGetGlyph(atlas, cpKey);
-      if (info) return info;
-    }
-  }
-  return null;
 }
 
 export default createGlyphAtlas;
