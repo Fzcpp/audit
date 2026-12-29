@@ -63,7 +63,7 @@
 - 决策记录：[`docs/DECISIONS.md`](docs/DECISIONS.md)（ADR-001～ADR-028；当前拓扑与宿主定位重点看 **ADR-026、ADR-027、ADR-028**）。
 - 根入口：[`AGENTS.md`](AGENTS.md)（执行纪律、scope、Rust §2C、Chrome 锁与 §5A 腾讯云规范）、[`README.md`](README.md)。
 
-14 篇统一编号文档导航：
+15 篇统一编号文档导航：
 
 - [`docs/00-VISION-AND-BOUNDARIES.md`](docs/00-VISION-AND-BOUNDARIES.md) — 愿景、不可让渡边界 H1–H8、统一硬门数字与基线账本
 - [`docs/01-ARCHITECTURE-OVERVIEW.md`](docs/01-ARCHITECTURE-OVERVIEW.md) — 架构演进、模块目录与不变量（顶部含新旧架构口径分界说明）
