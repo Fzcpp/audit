@@ -277,3 +277,56 @@ test('invalid rev1 / rev0 records fail closed to the legacy record', () => {
   });
   assert.equal(hasV2Meta(pctStyle), true, 'matching transforms-row flags keep rev1 accepted');
 });
+
+test('rev1 textOverflow cross-check normalizes extras shapes like the consumer (P2-4)', () => {
+  const { scene, res } = setup();
+  const card = scene.card;
+  const record = res.styles.get(card);
+  const rev1 = rev1WordsFor(card, res, {
+    [STYLE_V2_REV1_WORD.TEXT_OVERFLOW]: STYLE_V2_REV1_TEXT_OVERFLOW.ellipsis,
+  });
+  const acceptedExtras = [
+    ['bare keyword', { textOverflow: 'ellipsis' }],
+    ['!important keyword', { textOverflow: 'ELLIPSIS !important' }],
+    ['cssText string', { textOverflow: 'text-overflow: ellipsis;' }],
+    ['object shape', { textOverflow: { textOverflow: 'ellipsis' } }],
+    ['nested cssText object', { textOverflow: { cssText: 'text-overflow: ELLIPSIS !important;' } }],
+    ['extras cssText field', { cssText: 'text-overflow: ellipsis;' }],
+  ];
+  for (const [label, extras] of acceptedExtras) {
+    const style = normalizeStyle(record, null, extras, {
+      styleRecordV2: rev1,
+      sideTablesV2: res.sideTablesV2,
+    });
+    assert.equal(hasV2Meta(style), true, `${label}: valid rev1 record keeps v2 meta`);
+    assert.equal(style.textOverflow, 'ellipsis', `${label}: consumer parses textOverflow`);
+    assert.deepEqual(style, normalizeStyle(record, null, extras, null), `${label}: rev1 normalization equals legacy`);
+  }
+
+  // Plan-level: with validated extras the rev1 record still consumes the v2 shadows row.
+  const plan = planWithV2(scene, res, (node) => res.styles.get(node) || null, {
+    sideTables: null,
+    boxExtrasOf: (node) => (node === card ? { textOverflow: 'ELLIPSIS !important' } : null),
+    styleRecordV2Of: (node, pseudo) => (node === card && !pseudo ? rev1 : null),
+    styleRecordV2SideTables: res.sideTablesV2,
+  });
+  const shadows = shadowItems(plan);
+  assert.equal(shadows.length, 1, '!important extras keep the rev1 record on the v2 path');
+  assert.equal(shadows[0].extra[0], 4);
+
+  const rejectedExtras = [
+    ['bare clip', { textOverflow: 'clip' }],
+    ['!important clip', { textOverflow: 'CLIP !important' }],
+    ['cssText clip', { textOverflow: 'text-overflow: clip;' }],
+    ['object clip', { textOverflow: { textOverflow: 'clip' } }],
+    ['extras cssText clip', { cssText: 'text-overflow: clip;' }],
+  ];
+  for (const [label, extras] of rejectedExtras) {
+    const style = normalizeStyle(record, null, extras, {
+      styleRecordV2: rev1,
+      sideTablesV2: res.sideTablesV2,
+    });
+    assert.equal(hasV2Meta(style), false, `${label}: contradictory textOverflow rejects the rev1 record`);
+    assert.deepEqual(style, normalizeStyle(record, null, extras, null), `${label}: legacy normalization wins`);
+  }
+});

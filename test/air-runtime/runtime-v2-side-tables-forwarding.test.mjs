@@ -90,7 +90,14 @@ function makeRuntime(options = {}) {
       return lastResult;
     },
   };
-  if (options.resolverExtras) Object.assign(styleResolver, options.resolverExtras);
+  if (options.resolverExtras) {
+    Object.assign(
+      styleResolver,
+      typeof options.resolverExtras === 'function'
+        ? options.resolverExtras(baseResolver, scene)
+        : options.resolverExtras,
+    );
+  }
   const layoutEngine = {
     layoutTree() {
       return { layoutOf: (node) => boxes.get(node) || null };
@@ -272,4 +279,127 @@ test('render-only plan reuse rebuilds when the v2 side-table source changes', ()
     [9, 9],
     'swap v2 side-table sources invalidate the clean render-only plan cache',
   );
+});
+
+test('resolver getStyleRecordV2 null is authoritative and blocks stale node stamps (P2-1)', () => {
+  const v1Only = (result) => ({
+    styles: result.styles,
+    sideTables: { ...result.sideTables, shadows: [] },
+  });
+  // Control: no getStyleRecordV2 hook -> the node stamps (left by the base
+  // resolver) are still used, so the v2 shadow row paints.
+  const control = makeRuntime({
+    stripStamps: false,
+    resolverExtras: (baseResolver) => ({
+      getStyleRecordV2SideTables: () => baseResolver.getStyleRecordV2SideTables(),
+    }),
+    wrapResult: (via, result) => v1Only(result),
+  });
+  assert.equal(control.runtime.init({ root: control.scene.root }).mounted, true);
+  assert.equal(control.runtime.renderFrame(16).rendered, true);
+  assert.ok(control.scene.card1.styleRecordV2 instanceof Uint32Array, 'stale node stamp is present');
+  assert.equal(shadowItems(lastPlan(control.log)).length, 2, 'control: stamp fallback paints v2 shadows');
+
+  // With a resolver hook, null/undefined means "no v2 record for this node":
+  // the stale stamp must not leak through and the plan stays on legacy reads.
+  const hooked = makeRuntime({
+    stripStamps: false,
+    resolverExtras: (baseResolver) => ({
+      getStyleRecordV2: () => null,
+      getStyleRecordV2SideTables: () => baseResolver.getStyleRecordV2SideTables(),
+    }),
+    wrapResult: (via, result) => v1Only(result),
+  });
+  assert.equal(hooked.runtime.init({ root: hooked.scene.root }).mounted, true);
+  const frame = hooked.runtime.renderFrame(16);
+  assert.equal(frame.rendered, true, frame.error || 'frame rendered');
+  assert.ok(hooked.scene.card1.styleRecordV2 instanceof Uint32Array, 'stale node stamp is still present');
+  assert.equal(shadowItems(lastPlan(hooked.log)).length, 0, 'null resolver hook blocks the stale stamp');
+});
+
+test('render-only plan reuse rebuilds after in-place v2 side-table row mutation (P2-2)', () => {
+  const holder = { tables: null };
+  const h = makeRuntime({
+    stripStamps: false,
+    deps: () => ({ sideTablesV2: () => holder.tables }),
+    wrapResult: (via, result) => {
+      holder.tables = result.sideTablesV2;
+      return {
+        styles: result.styles,
+        sideTables: { ...result.sideTables, shadows: [] },
+      };
+    },
+  });
+  assert.equal(h.runtime.init({ root: h.scene.root }).mounted, true);
+  assert.equal(h.runtime.renderFrame(16).rendered, true);
+  assert.deepEqual(shadowItems(lastPlan(h.log)).map((item) => item.extra[0]), [4, 4]);
+  const containerBefore = holder.tables;
+  const plansBefore = h.log.plans.length;
+
+  // In-place row mutation: container identity and row identity stay the same.
+  for (const row of containerBefore.shadows) {
+    for (const layer of row.layers) layer.blur = 9;
+  }
+  assert.equal(holder.tables, containerBefore, 'v2 table container identity unchanged');
+  assert.equal(containerBefore.shadows.length, 1, 'v2 shadow row identity unchanged');
+
+  h.runtime.markRenderOnlyDirty('v2-side-tables-in-place');
+  const frame = h.runtime.renderFrame(32);
+  assert.equal(frame.rendered, true, frame.error || 'frame rendered');
+  assert.equal(h.log.plans.length, plansBefore + 1, 'render-only frame rendered a plan');
+  assert.deepEqual(
+    shadowItems(lastPlan(h.log)).map((item) => item.extra[0]),
+    [9, 9],
+    'in-place v2 table mutation invalidates the clean render-only plan cache',
+  );
+});
+
+test('adopted sideTablesV2 merges with a resolver hook result instead of being dropped (P2-3)', () => {
+  const h = makeRuntime({
+    resolverExtras: { getStyleRecordV2SideTables: () => ({}) },
+    wrapResult: (via, result) => ({
+      styles: result.styles,
+      sideTables: { ...result.sideTables, shadows: [] },
+      stylesV2: result.stylesV2,
+      sideTablesV2: result.sideTablesV2,
+    }),
+  });
+  assert.equal(h.runtime.init({ root: h.scene.root }).mounted, true);
+  const frame = h.runtime.renderFrame(16);
+  assert.equal(frame.rendered, true, frame.error || 'frame rendered');
+  const shadows = shadowItems(lastPlan(h.log));
+  assert.equal(shadows.length, 2, 'adopted sideTablesV2 survives a {} resolver hook');
+  for (const item of shadows) assert.equal(item.extra[0], 4);
+});
+
+test('full resolve omitting sideTablesV2 clears the previously adopted v2 side tables (P2-3)', () => {
+  let phase = 0;
+  const h = makeRuntime({
+    wrapResult: (via, result) => {
+      if (via === 'resolveTree') phase += 1;
+      const base = {
+        styles: result.styles,
+        sideTables: { ...result.sideTables, shadows: [] },
+        stylesV2: result.stylesV2,
+      };
+      // Phase 1 and 3 carry sideTablesV2; phase 2 omits it (full resolve).
+      if (phase !== 2) base.sideTablesV2 = result.sideTablesV2;
+      return base;
+    },
+  });
+  assert.equal(h.runtime.init({ root: h.scene.root }).mounted, true);
+  assert.equal(h.runtime.renderFrame(16).rendered, true);
+  assert.equal(shadowItems(lastPlan(h.log)).length, 2, 'phase 1 adopts stylesV2 + sideTablesV2');
+
+  h.runtime.stop();
+  assert.equal(h.runtime.init({ root: h.scene.root }).mounted, true);
+  const second = h.runtime.renderFrame(32);
+  assert.equal(second.rendered, true, second.error || 'phase 2 frame rendered');
+  assert.equal(shadowItems(lastPlan(h.log)).length, 0, 'phase 2 full resolve without sideTablesV2 clears the stale container');
+
+  h.runtime.stop();
+  assert.equal(h.runtime.init({ root: h.scene.root }).mounted, true);
+  const third = h.runtime.renderFrame(48);
+  assert.equal(third.rendered, true, third.error || 'phase 3 frame rendered');
+  assert.equal(shadowItems(lastPlan(h.log)).length, 2, 'phase 3 adopting sideTablesV2 again restores v2 shadows');
 });

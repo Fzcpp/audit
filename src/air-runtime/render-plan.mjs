@@ -2283,8 +2283,10 @@ function v2NormalizePositionText(value) {
 // unit/value bits are checked by decodeStyleRecordV2Strict, transformPctFlags
 // must match the transforms side row (when present), and non-zero
 // displayOverride / textOverflow words must not contradict the legacy display
-// slot / extras text-overflow. Rev 0 records keep words 120..127 zero. Any
-// failure rejects the v2 ctx and the caller falls back to the legacy record.
+// slot / extras text-overflow (resolved through textOverflowFromStyleFields, the
+// same parser the consumer uses, so `!important` / cssText / object extras shapes
+// agree with it). Rev 0 records keep words 120..127 zero. Any failure rejects
+// the v2 ctx and the caller falls back to the legacy record.
 function v2Rev1TransformPctFlagsFromRow(row) {
   if (!row || typeof row !== 'object' || Array.isArray(row)) return null;
   const matrix = row.matrix;
@@ -2330,12 +2332,15 @@ function v2WordsConsistentWithRecord(words, record, sideTables, extras, tables) 
         }
       }
       if (rev1.textOverflow !== 0 && extras && typeof extras === 'object' && !Array.isArray(extras)) {
-        const rawTextOverflow = extras.textOverflow !== undefined ? extras.textOverflow : extras['text-overflow'];
-        if (typeof rawTextOverflow === 'string' && rawTextOverflow.trim() !== '') {
-          const keyword = rawTextOverflow.trim().toLowerCase();
-          const expectedTextOverflow = keyword === 'clip'
+        // Mirror the consumer: resolve the legacy text-overflow keyword with the
+        // same parser textOverflowFromStyleFields uses (bare keyword with
+        // !important, cssText declaration, or object shape); only an unresolvable
+        // extras value (null) skips the cross-check.
+        const expectedKeyword = textOverflowFromStyleFields(extras);
+        if (expectedKeyword !== null) {
+          const expectedTextOverflow = expectedKeyword === 'clip'
             ? STYLE_V2_REV1_TEXT_OVERFLOW.clip
-            : (keyword === 'ellipsis' ? STYLE_V2_REV1_TEXT_OVERFLOW.ellipsis : 0);
+            : STYLE_V2_REV1_TEXT_OVERFLOW.ellipsis;
           if (rev1.textOverflow !== expectedTextOverflow) return false;
         }
       }
