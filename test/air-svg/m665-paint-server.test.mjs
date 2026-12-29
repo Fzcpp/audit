@@ -1,7 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { StyleResolver } from '../../src/air-style/index.mjs';
-import { serializeSvgNode, resolvedStyleSignature } from '../../src/air-svg/index.mjs';
+import { resolvedStyleSignature } from '../../src/air-svg/index.mjs';
+import { serializeSvgNode } from '../../src/air-svg/serialize.mjs';
 import { parseSvg, makeDoc } from './helpers.mjs';
 
 test('M665: stylesheet stop-color reaches standalone gradient stops (resolver paint set)', () => {

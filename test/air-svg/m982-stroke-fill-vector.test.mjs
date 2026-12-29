@@ -1,12 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { StyleResolver } from '../../src/air-style/index.mjs';
-import {
-  serializeSvgNode,
-  svgToDataUrl,
-  svgViewportTransform,
-  createSvgRasterCache,
-} from '../../src/air-svg/index.mjs';
+import { svgToDataUrl, svgViewportTransform, createSvgRasterCache } from '../../src/air-svg/index.mjs';
+import { serializeSvgNode } from '../../src/air-svg/serialize.mjs';
 import { parseSvg, makeDoc, fakeDecoder } from './helpers.mjs';
 
 // M982: line icons (`fill="none" stroke="currentColor" stroke-width="2"

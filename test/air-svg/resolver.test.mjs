@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { StyleResolver } from '../../src/air-style/index.mjs';
-import { serializeSvgNode } from '../../src/air-svg/index.mjs';
+import { serializeSvgNode } from '../../src/air-svg/serialize.mjs';
 import { parseSvg, makeDoc } from './helpers.mjs';
 
 test('real StyleResolver bakes computed color and opacity into every element', () => {

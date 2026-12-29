@@ -42,7 +42,9 @@
  * Pure JS: no host builtin imports, no host globals, no DOM access.
  */
 
-import { serializeSvgNode, svgToDataUrl, svgCssWidthPxOf } from './serialize.mjs';
+import { svgToDataUrl, svgCssWidthPxOf } from './svg-query.mjs';
+import { serializeSvgNode } from './svg-serialize.mjs';
+import { extractSvgCoreOptions } from './svg-core-adapter.mjs';
 
 const DEFAULT_DPR = 1;
 const DEFAULT_MAX_ENTRIES = 512;
@@ -296,6 +298,7 @@ export function createSvgRasterCache(options = {}) {
   }
   const maxEntries = normalizeCacheMaxEntries(maxEntriesRaw);
   const bounded = maxEntries !== INFINITE_SENTINEL;
+  const coreOptions = extractSvgCoreOptions(options);
 
   const entries = new Map();
   const byNode = new Map();
@@ -495,6 +498,7 @@ export function createSvgRasterCache(options = {}) {
         overrideColor,
         customProps,
         resolveStyle,
+        ...(coreOptions || {}),
       });
     } catch (err) {
       if (err instanceof SvgRasterError) throw err;

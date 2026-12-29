@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { makeDoc, parseSvg } from './helpers.mjs';
-import { serializeSvgNode } from '../../src/air-svg/index.mjs';
+import { serializeSvgNode } from '../../src/air-svg/serialize.mjs';
 
 function styleOut(css) {
   const doc = makeDoc();

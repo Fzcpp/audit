@@ -1,12 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {
-  serializeSvgNode,
-  rootEffectiveColor,
-  createSvgRasterCache,
-  SvgRasterError,
-  createSvgResourceRegistry,
-} from '../../src/air-svg/index.mjs';
+import { rootEffectiveColor, createSvgRasterCache, SvgRasterError, createSvgResourceRegistry } from '../../src/air-svg/index.mjs';
+import { serializeSvgNode } from '../../src/air-svg/serialize.mjs';
 import { StyleResolver } from '../../src/air-style/index.mjs';
 import { parseSvg, makeDoc, fakeDecoder } from './helpers.mjs';
 

@@ -146,7 +146,8 @@ import {
   rootEffectiveColorAndFill, resolvedStyleSignature,
   mergeCustomPropsIntoScope, buildCustomScopeFor, resolveVarTokenValue,
   svgIntrinsicSizeOf, svgAspectRatioOf, svgCssWidthPxOf,
-} from './serialize.mjs';
+} from './svg-query.mjs';
+import { extractSvgCoreOptions } from './svg-core-adapter.mjs';
 import { SVG_NS } from '../air-vnode/helpers.mjs';
 
 const DEFAULT_MAX_ENTRIES = 256;
@@ -686,7 +687,10 @@ export function createSvgResourceRegistry(options = {}) {
   const defaultDpr = normalizeDpr(opts.dpr, 'createSvgResourceRegistry: dpr');
   const defaultRootFontSize = normalizeRootFontSize(opts.rootFontSize);
 
-  const rasterCache = createSvgRasterCache({ decodeImage: opts.decodeImage });
+  const rasterCache = createSvgRasterCache({
+    decodeImage: opts.decodeImage,
+    ...(extractSvgCoreOptions(opts) || {}),
+  });
 
   let disposed = false;
   let currentDoc = initialDoc;

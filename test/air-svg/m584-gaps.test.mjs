@@ -1,10 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {
-  serializeSvgNode,
-  createSvgRasterCache,
-  createSvgResourceRegistry,
-} from '../../src/air-svg/index.mjs';
+import { createSvgRasterCache, createSvgResourceRegistry } from '../../src/air-svg/index.mjs';
+import { serializeSvgNode } from '../../src/air-svg/serialize.mjs';
 import { parseSvg, makeDoc, deferred, fakeDecoder } from './helpers.mjs';
 
 test('M584: data:image CSS url() survives in inline style, paint attr and style element', () => {

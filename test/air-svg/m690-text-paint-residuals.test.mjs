@@ -1,11 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { StyleResolver } from '../../src/air-style/index.mjs';
-import {
-  serializeSvgNode,
-  resolvedStyleSignature,
-  createSvgResourceRegistry,
-} from '../../src/air-svg/index.mjs';
+import { resolvedStyleSignature, createSvgResourceRegistry } from '../../src/air-svg/index.mjs';
+import { serializeSvgNode } from '../../src/air-svg/serialize.mjs';
 import { parseSvg, makeDoc, fakeDecoder } from './helpers.mjs';
 
 test('M690: resolved font/text properties bake onto <text> from a Map (kebab keys)', () => {

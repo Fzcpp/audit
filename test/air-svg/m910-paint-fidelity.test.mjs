@@ -1,10 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { makeDoc, parseSvg } from './helpers.mjs';
-import {
-  serializeSvgNode, svgViewportTransform, svgNestedViewportSize,
-  svgIntrinsicSizeOf, svgAspectRatioOf, svgCssWidthPxOf,
-} from '../../src/air-svg/index.mjs';
+import { svgViewportTransform, svgNestedViewportSize, svgIntrinsicSizeOf, svgAspectRatioOf, svgCssWidthPxOf } from '../../src/air-svg/index.mjs';
+import { serializeSvgNode } from '../../src/air-svg/serialize.mjs';
 import { StyleResolver } from '../../src/air-style/index.mjs';
 
 function duckEl(tag, attrs, kids = [], extra = {}) {

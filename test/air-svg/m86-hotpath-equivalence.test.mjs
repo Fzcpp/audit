@@ -3,10 +3,8 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import {
-  serializeSvgNode,
-  createSvgResourceRegistry,
-} from '../../src/air-svg/index.mjs';
+import { createSvgResourceRegistry } from '../../src/air-svg/index.mjs';
+import { serializeSvgNode } from '../../src/air-svg/serialize.mjs';
 import { StyleResolver } from '../../src/air-style/index.mjs';
 import { parseSvg, makeDoc, fakeDecoder } from './helpers.mjs';
 
@@ -333,30 +331,32 @@ test('M86 source invariants hold (fused scan, shared clean, entries guard)', () 
   const here = dirname(fileURLToPath(import.meta.url));
   const srcDir = join(here, '../../src/air-svg');
   const serialize = readFileSync(join(srcDir, 'serialize.mjs'), 'utf8');
+  const query = readFileSync(join(srcDir, 'svg-query.mjs'), 'utf8');
   const registry = readFileSync(join(srcDir, 'registry.mjs'), 'utf8');
   assert.equal(/from\s*['"]node:/.test(serialize), false);
+  assert.equal(/from\s*['"]node:/.test(query), false);
   assert.equal(/from\s*['"]node:/.test(registry), false);
   // The fused scan throws inside xmlSafeText itself now; the pre-pass must
   // not return as a second walk ahead of the rebuild.
-  assert.equal(/if \(hasUnpairedSurrogate\(raw\)\)/.test(serialize), false);
-  assert.equal((serialize.match(/function xmlSafeText\(/g) || []).length, 1);
+  assert.equal(/if \(hasUnpairedSurrogate\(raw\)\)/.test(query), false);
+  assert.equal((query.match(/function xmlSafeText\(/g) || []).length, 1);
   // buildAttrMap must not clean twice: it calls the Clean variant, and the
   // old wrapper remains only as the single cleaning entry point.
-  assert.equal((serialize.match(/isSafeAttrValueClean\(lower, value\)/g) || []).length, 1);
-  assert.equal((serialize.match(/function isSafeAttrValueClean\(/g) || []).length, 1);
+  assert.equal((query.match(/isSafeAttrValueClean\(lower, value\)/g) || []).length, 1);
+  assert.equal((query.match(/function isSafeAttrValueClean\(/g) || []).length, 1);
   // The entries fast path is corroborated: length + item + getPropertyValue
   // + cssText presence must all be checked before trusting `_entries`.
-  assert.match(serialize, /style\.getPropertyValue !== 'function'/);
-  assert.match(serialize, /typeof style\.item !== 'function'/);
+  assert.match(query, /style\.getPropertyValue !== 'function'/);
+  assert.match(query, /typeof style\.item !== 'function'/);
   // r1: the fast path defers background shorthand synthesis, cssFloat and
   // lowercase-vendor prop names back to the cssText channel, and the
   // sanitizeStyleDecls verbatim path excludes paint props + XML-invalid
   // code units so paint values keep clean-then-validate semantics.
-  assert.match(serialize, /backgroundShorthandWouldSynth\(entries\)/);
-  assert.match(serialize, /e\[0\] === 'cssFloat'/);
-  assert.match(serialize, /LOWER_VENDOR_STYLE_RE\.test\(e\[0\]\)/);
-  assert.match(serialize, /!isPaintServerProp\(prop\)\s*\n\s*&& typeof raw === 'string'/);
-  assert.match(serialize, /!hasXmlInvalidChar\(raw\)/);
+  assert.match(query, /backgroundShorthandWouldSynth\(entries\)/);
+  assert.match(query, /e\[0\] === 'cssFloat'/);
+  assert.match(query, /LOWER_VENDOR_STYLE_RE\.test\(e\[0\]\)/);
+  assert.match(query, /!isPaintServerProp\(prop\)\s*\n\s*&& typeof raw === 'string'/);
+  assert.match(query, /!hasXmlInvalidChar\(raw\)/);
   // Registry Map channels return the live iterator, never a spread copy.
   assert.equal(/\[\.\.\.node\._attrs\.entries\(\)\]/.test(registry), false);
   assert.equal(/node\._attrs\.entries\(\)/.test(registry), true);

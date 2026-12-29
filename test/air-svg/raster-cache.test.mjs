@@ -1,10 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {
-  serializeSvgNode,
-  createSvgRasterCache,
-  SvgRasterError,
-} from '../../src/air-svg/index.mjs';
+import { createSvgRasterCache, SvgRasterError } from '../../src/air-svg/index.mjs';
+import { serializeSvgNode } from '../../src/air-svg/serialize.mjs';
 import { StyleResolver } from '../../src/air-style/index.mjs';
 import { parseSvg, makeDoc, deferred, fakeDecoder } from './helpers.mjs';
 
