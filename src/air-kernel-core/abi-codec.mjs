@@ -209,12 +209,19 @@ function i32Field(obj, key, what) {
   return value;
 }
 
+/**
+ * Largest finite f32 (FLT_MAX). A finite JS double can still overflow f32
+ * (e.g. 1e300 rounds to Infinity), so encode-side checks must verify the
+ * f32-rounded value too; otherwise encode succeeds and decode rejects.
+ */
+const F32_MAX = 3.4028234663852886e38;
+
 function f32Field(obj, key, what, { allowNaN = false } = {}) {
   const value = readNumberField(obj, key, what);
   if (Number.isNaN(value)) {
     if (!allowNaN) invalidRecord(`${what}.${key} must be finite, got NaN`);
-  } else if (!Number.isFinite(value)) {
-    invalidRecord(`${what}.${key} must be finite, got ${String(value)}`);
+  } else if (!Number.isFinite(value) || !Number.isFinite(Math.fround(value))) {
+    invalidRecord(`${what}.${key} must be finite within f32 range (|value| <= ${F32_MAX}), got ${String(value)}`);
   }
   return value;
 }
@@ -590,23 +597,24 @@ export function validateHeader(header, options = {}) {
   out.viewportH = viewportH;
 
   const rootFontSize = readNumberField(h, 'rootFontSize', 'header', 'INVALID_ROOT_FONT_SIZE', ABI_ERROR.INVALID_ROOT_FONT_SIZE);
-  if (!Number.isFinite(rootFontSize) || rootFontSize <= 0) {
+  if (!Number.isFinite(rootFontSize) || !Number.isFinite(Math.fround(rootFontSize)) || rootFontSize <= 0) {
     fail('INVALID_ROOT_FONT_SIZE', ABI_ERROR.INVALID_ROOT_FONT_SIZE,
-      `invalid rootFontSize ${String(rootFontSize)} (finite, > 0)`);
+      `invalid rootFontSize ${String(rootFontSize)} (finite within f32 range, > 0)`);
   }
   out.rootFontSize = rootFontSize;
 
   const dpr = readNumberField(h, 'dpr', 'header', 'INVALID_DPR', ABI_ERROR.INVALID_DPR);
-  if (!Number.isFinite(dpr) || dpr <= 0) {
-    fail('INVALID_DPR', ABI_ERROR.INVALID_DPR, `invalid dpr ${String(dpr)} (finite, > 0)`);
+  if (!Number.isFinite(dpr) || !Number.isFinite(Math.fround(dpr)) || dpr <= 0) {
+    fail('INVALID_DPR', ABI_ERROR.INVALID_DPR, `invalid dpr ${String(dpr)} (finite within f32 range, > 0)`);
   }
   out.dpr = dpr;
 
   const scrollX = readNumberField(h, 'scrollX', 'header', 'INVALID_SCROLL', ABI_ERROR.INVALID_SCROLL);
   const scrollY = readNumberField(h, 'scrollY', 'header', 'INVALID_SCROLL', ABI_ERROR.INVALID_SCROLL);
-  if (!Number.isFinite(scrollX) || !Number.isFinite(scrollY)) {
+  if (!Number.isFinite(scrollX) || !Number.isFinite(scrollY) ||
+      !Number.isFinite(Math.fround(scrollX)) || !Number.isFinite(Math.fround(scrollY))) {
     fail('INVALID_SCROLL', ABI_ERROR.INVALID_SCROLL,
-      `invalid scroll ${String(scrollX)}, ${String(scrollY)} (finite)`);
+      `invalid scroll ${String(scrollX)}, ${String(scrollY)} (finite within f32 range)`);
   }
   out.scrollX = scrollX;
   out.scrollY = scrollY;
@@ -722,10 +730,28 @@ export function validateNodePatchDesc(desc) {
   out.styleId = u32Field(d, 'styleId', 'node patch descriptor');
   out.flags = u32Field(d, 'flags', 'node patch descriptor');
   out.textRunId = u32Field(d, 'textRunId', 'node patch descriptor');
-  out.intrinsicW = f32Field(d, 'intrinsicW', 'node patch descriptor');
-  out.intrinsicH = f32Field(d, 'intrinsicH', 'node patch descriptor');
-  out.colSpan = assertSpan(u32Field(d, 'colSpan', 'node patch descriptor'), 'node patch descriptor.colSpan');
-  out.rowSpan = assertSpan(u32Field(d, 'rowSpan', 'node patch descriptor'), 'node patch descriptor.rowSpan');
+  // Rust `node_patch_from_desc` validates intrinsics/spans only when the
+  // matching fieldMask bit is set and ignores masked-out values entirely.
+  // Mirror that: always type-check (number / uint32) but apply the
+  // finiteness/f32-range and span<=0xFFFF rules only to active fields.
+  if ((out.fieldMask & PATCH_INTRINSIC_W) !== 0) {
+    out.intrinsicW = f32Field(d, 'intrinsicW', 'node patch descriptor');
+  } else {
+    out.intrinsicW = readNumberField(d, 'intrinsicW', 'node patch descriptor');
+  }
+  if ((out.fieldMask & PATCH_INTRINSIC_H) !== 0) {
+    out.intrinsicH = f32Field(d, 'intrinsicH', 'node patch descriptor');
+  } else {
+    out.intrinsicH = readNumberField(d, 'intrinsicH', 'node patch descriptor');
+  }
+  out.colSpan = u32Field(d, 'colSpan', 'node patch descriptor');
+  if ((out.fieldMask & PATCH_COL_SPAN) !== 0) {
+    assertSpan(out.colSpan, 'node patch descriptor.colSpan');
+  }
+  out.rowSpan = u32Field(d, 'rowSpan', 'node patch descriptor');
+  if ((out.fieldMask & PATCH_ROW_SPAN) !== 0) {
+    assertSpan(out.rowSpan, 'node patch descriptor.rowSpan');
+  }
   out.externalNodeId = u32Field(d, 'externalNodeId', 'node patch descriptor');
   return out;
 }
@@ -997,6 +1023,12 @@ export function validateDeltaDesc(desc, options = {}) {
   checkTableRange(out.removesPtr, out.removeCount, ROW_SELECTOR_DESC_BYTES, 4, MAX_NODES,
     'delta descriptor.removes', arenaByteLength);
 
+  // P2-3: hoist the styleUpsertCount cap above the count>0 branch (the old
+  // `else if (count > MAX_STYLES)` was unreachable since checkTableRange
+  // already caps any positive over-large count).
+  if (out.styleUpsertCount > MAX_STYLES) {
+    capacityExceeded(`delta descriptor.styleUpsertCount ${out.styleUpsertCount} exceeds limit ${MAX_STYLES}`);
+  }
   if (out.styleUpsertCount > 0) {
     checkTableRange(out.styleUpsertIdsPtr, out.styleUpsertCount, 4, 4, MAX_STYLES,
       'delta descriptor.styleUpsertIds', arenaByteLength);
@@ -1004,8 +1036,6 @@ export function validateDeltaDesc(desc, options = {}) {
       'delta descriptor.styleUpsertWords');
     validatePointerRange(out.styleUpsertWordsPtr, wordsBytes,
       { alignment: 4, arenaByteLength, what: 'delta descriptor.styleUpsertWords' });
-  } else if (out.styleUpsertCount > MAX_STYLES) {
-    capacityExceeded(`delta descriptor.styleUpsertCount ${out.styleUpsertCount} exceeds limit ${MAX_STYLES}`);
   }
 
   checkTableRange(out.styleDeletesPtr, out.styleDeleteCount, 4, 4, MAX_STYLES,

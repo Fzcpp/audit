@@ -446,14 +446,25 @@ test('header validation fails closed on every invalid field', () => {
   assertCodecError(() => encodeHeader(validHeader({ viewportH: -1 })), 'INVALID_VIEWPORT');
   assertCodecError(() => encodeHeader(validHeader({ viewportW: NaN })), 'INVALID_VIEWPORT');
   assertCodecError(() => encodeHeader(validHeader({ viewportH: Infinity })), 'INVALID_VIEWPORT');
+  // P2-1: any double whose f32 rounding is non-finite is rejected at encode.
+  assertCodecError(() => encodeHeader(validHeader({ viewportW: 1e300 })), 'INVALID_VIEWPORT');
+  assertCodecError(() => encodeHeader(validHeader({ viewportH: 1e300 })), 'INVALID_VIEWPORT');
   assertCodecError(() => encodeHeader(validHeader({ viewportW: MAX_VIEWPORT_DIMENSION + 1 })), 'INVALID_VIEWPORT');
   assert.equal(encodeHeader(validHeader({ viewportW: MAX_VIEWPORT_DIMENSION })).length, 64);
   assertCodecError(() => encodeHeader(validHeader({ rootFontSize: 0 })), 'INVALID_ROOT_FONT_SIZE', ABI_ERROR.INVALID_ROOT_FONT_SIZE);
   assertCodecError(() => encodeHeader(validHeader({ rootFontSize: Infinity })), 'INVALID_ROOT_FONT_SIZE');
+  // P2-1: finite doubles that overflow f32 (Math.fround -> Infinity) must be
+  // rejected at encode time so encode output always decodes.
+  assertCodecError(() => encodeHeader(validHeader({ rootFontSize: 1e300 })), 'INVALID_ROOT_FONT_SIZE', ABI_ERROR.INVALID_ROOT_FONT_SIZE);
+  assertCodecError(() => encodeHeader(validHeader({ rootFontSize: -1e300 })), 'INVALID_ROOT_FONT_SIZE');
+  assertCodecError(() => encodeHeader(validHeader({ rootFontSize: 3.5e38 })), 'INVALID_ROOT_FONT_SIZE');
   assertCodecError(() => encodeHeader(validHeader({ dpr: 0 })), 'INVALID_DPR', ABI_ERROR.INVALID_DPR);
   assertCodecError(() => encodeHeader(validHeader({ dpr: NaN })), 'INVALID_DPR');
+  assertCodecError(() => encodeHeader(validHeader({ dpr: 1e300 })), 'INVALID_DPR', ABI_ERROR.INVALID_DPR);
   assertCodecError(() => encodeHeader(validHeader({ scrollX: NaN })), 'INVALID_SCROLL', ABI_ERROR.INVALID_SCROLL);
   assertCodecError(() => encodeHeader(validHeader({ scrollY: Infinity })), 'INVALID_SCROLL');
+  assertCodecError(() => encodeHeader(validHeader({ scrollX: 1e300 })), 'INVALID_SCROLL');
+  assertCodecError(() => encodeHeader(validHeader({ scrollY: -1e300 })), 'INVALID_SCROLL');
   assertCodecError(() => encodeHeader(validHeader({ nodeCount: MAX_NODES + 1 })), 'CAPACITY_EXCEEDED', ABI_ERROR.CAPACITY_EXCEEDED);
   assertCodecError(() => encodeHeader(validHeader({ styleCount: MAX_STYLES + 1 })), 'CAPACITY_EXCEEDED');
   assertCodecError(() => encodeHeader(validHeader({ textRunCount: MAX_TEXT_RUNS + 1 })), 'CAPACITY_EXCEEDED');
@@ -551,12 +562,63 @@ test('node patch descriptor validation fails closed', () => {
   assertCodecError(() => encodeNodePatchDesc(validPatch({ parentIndex: 2147483648 })), 'INVALID_RECORD');
   assertCodecError(() => encodeNodePatchDesc(validPatch({ intrinsicW: Infinity })), 'INVALID_RECORD');
   assertCodecError(() => encodeNodePatchDesc(validPatch({ intrinsicH: NaN })), 'INVALID_RECORD');
+  // P2-1: finite doubles overflowing f32 are rejected at encode (validPatch
+  // sets all mask bits, so intrinsic/span checks are active here).
+  assertCodecError(() => encodeNodePatchDesc(validPatch({ intrinsicW: 1e300 })), 'INVALID_RECORD');
+  assertCodecError(() => encodeNodePatchDesc(validPatch({ intrinsicH: -1e300 })), 'INVALID_RECORD');
+  assertCodecError(() => encodeNewRowDesc(validNewRow({ intrinsicW: 1e300 })), 'INVALID_RECORD');
+  assertCodecError(() => encodeTextRunDesc(validTextRun({ ascent: 1e300 })), 'INVALID_RECORD');
+  assertCodecError(() => encodeTextRunDesc(validTextRun({ descent: -1e300 })), 'INVALID_RECORD');
+  assertCodecError(() => encodeTextRunDesc(validTextRun({ normalLineHeight: 1e300 })), 'INVALID_RECORD');
+  assertCodecError(() => encodeTextRunDesc(validTextRun({ fontSizePx: 1e300 })), 'INVALID_RECORD');
+  assertCodecError(() => encodeTextRunDesc(validTextRun({ lineAscent: 1e300 })), 'INVALID_RECORD');
   assertCodecError(() => encodeNodePatchDesc(validPatch({ styleId: -1 })), 'INVALID_RECORD');
   assertCodecError(() => decodeNodePatchDesc(new Uint8Array(51)), 'TRUNCATED');
   const carrier = new Uint8Array(128);
   carrier.set(encodeNodePatchDesc(validPatch()), 8);
   assert.equal(decodeNodePatchDesc(carrier, 8).selectorValue, 7);
   assertCodecError(() => decodeNodePatchDesc(carrier, 9), 'MISALIGNED_POINTER');
+});
+
+test('node patch: masked-out fields ignore finiteness/span rules like Rust (P2-2)', () => {
+  const garbage = validPatch({
+    fieldMask: 0,
+    intrinsicW: NaN,
+    intrinsicH: Infinity,
+    colSpan: 0x10000,
+    rowSpan: 0xffffffff,
+  });
+  assert.equal(encodeNodePatchDesc(garbage).length, PATCH_DESC_BYTES);
+  // Decode: the NaN/Infinity/garbage words round-trip through DataView f32
+  // reads and remain accepted while masked out.
+  const decoded = decodeNodePatchDesc(encodeNodePatchDesc(garbage));
+  assert.ok(Number.isNaN(decoded.intrinsicW));
+  assert.equal(decoded.intrinsicH, Infinity);
+  assert.equal(decoded.colSpan, 0x10000);
+  assert.equal(decoded.rowSpan, 0xffffffff);
+  // Masking each field back in re-enables its check.
+  assertCodecError(
+    () => encodeNodePatchDesc(validPatch({ fieldMask: PATCH_INTRINSIC_W, intrinsicW: NaN })),
+    'INVALID_RECORD');
+  assertCodecError(
+    () => encodeNodePatchDesc(validPatch({ fieldMask: PATCH_INTRINSIC_H, intrinsicH: Infinity })),
+    'INVALID_RECORD');
+  assertCodecError(
+    () => encodeNodePatchDesc(validPatch({ fieldMask: PATCH_INTRINSIC_W, intrinsicW: 1e300 })),
+    'INVALID_RECORD');
+  assertCodecError(
+    () => encodeNodePatchDesc(validPatch({ fieldMask: PATCH_COL_SPAN, colSpan: MAX_SPAN + 1 })),
+    'INVALID_RECORD');
+  assertCodecError(
+    () => encodeNodePatchDesc(validPatch({ fieldMask: PATCH_ROW_SPAN, rowSpan: 0x10000 })),
+    'INVALID_RECORD');
+  // u32/i32 type/range checks stay active even when masked out.
+  assertCodecError(
+    () => encodeNodePatchDesc(validPatch({ fieldMask: 0, colSpan: -1 })),
+    'INVALID_RECORD');
+  assertCodecError(
+    () => encodeNodePatchDesc(validPatch({ fieldMask: 0, intrinsicW: '1' })),
+    'INVALID_RECORD');
 });
 
 test('new row and row selector descriptors round-trip and validate', () => {
@@ -696,6 +758,14 @@ test('delta descriptor validation fails closed on flags, counts, pointers', () =
   assertCodecError(() => encodeDeltaDesc(emptyDelta({ appendCount: 1, appendsPtr: 0 })), 'NULL_POINTER');
   assertCodecError(() => encodeDeltaDesc(emptyDelta({ removeCount: 1, removesPtr: 0 })), 'NULL_POINTER');
   assertCodecError(() => encodeDeltaDesc(emptyDelta({ styleDeleteCount: MAX_STYLES + 1, styleDeletesPtr: 1024 })), 'CAPACITY_EXCEEDED');
+  // P2-3: over-limit styleUpsertCount by count alone (dead-branch path made
+  // explicit) and textRunCount over-limit with hasTextRunCount=0.
+  assertCodecError(
+    () => encodeDeltaDesc(emptyDelta({ styleUpsertCount: MAX_STYLES + 1, styleUpsertIdsPtr: 1024, styleUpsertWordsPtr: 2048 })),
+    'CAPACITY_EXCEEDED', ABI_ERROR.CAPACITY_EXCEEDED);
+  assertCodecError(
+    () => encodeDeltaDesc(emptyDelta({ hasTextRunCount: 0, textRunCount: MAX_TEXT_RUNS + 1 })),
+    'INVALID_RECORD', ABI_ERROR.INVALID_RECORD);
   assertCodecError(() => encodeDeltaDesc(emptyDelta({ styleUpsertCount: 1, styleUpsertIdsPtr: 1024, styleUpsertWordsPtr: 0 })), 'NULL_POINTER');
   assertCodecError(() => encodeDeltaDesc(emptyDelta({ textRunUpdateCount: 1, textRunUpdatesPtr: 0 })), 'NULL_POINTER');
   assertCodecError(() => encodeDeltaDesc(emptyDelta({ textRunRemovalCount: 1, textRunRemovalsPtr: 0 })), 'NULL_POINTER');
