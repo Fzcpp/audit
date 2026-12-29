@@ -548,6 +548,20 @@ export function createInstanceBufferUploader(gl, options = {}) {
 
   let dirtyFlat = new Int32Array(512);
   let dirtyCount = 0;
+  // Append fast-path tail for pushDirtyPair: the tail pair [tailStart,
+  // tailEnd) is already queued at dirty index tailIndex (or is absent when
+  // tailIndex < 0) and a new pair that overlaps/touches it within the merge
+  // gap extends that pair in place instead of appending a doomed duplicate.
+  // The tail is only ever the last pair appended through pushDirtyPair:
+  // flushes, re-queues, clears and growth clears invalidate it, and the merge
+  // step re-sorts + coalesces everything anyway, so merged output and uploaded
+  // bytes are unchanged - only the pending pair count shrinks.
+  let dirtyTailIndex = -1;
+  let dirtyTailStart = 0;
+  let dirtyTailEnd = 0;
+  // Reusable failure re-queue storage (grown only when a larger tail is
+  // re-queued) so the flush-failure retry path copies no fresh Int32Array.
+  let requeueFlat = null;
   let mergeScratch = new Int32Array(512);
   const mergeScratchSpares = [];
   let lastFlushFlat = new Int32Array(512);
@@ -609,8 +623,46 @@ export function createInstanceBufferUploader(gl, options = {}) {
     else dst.set(src.subarray(0, length), dstOffset);
   }
 
+  function invalidateDirtyTail() {
+    dirtyTailIndex = -1;
+  }
+
   function pushDirtyPair(start, end) {
     if (end <= start) return;
+    // Coalesce against the append tail: a pair that overlaps or touches the
+    // previous queued pair within the merge gap extends that pair in place.
+    // Order-independent merges at flush time make this byte-identical to
+    // appending a separate pair, but it stops per-field writes to one instance
+    // from queueing one pending pair per field. The gap test uses the same
+    // condition as mergeFlatPairsInPlace (s - lastEnd <= gap), so a pair that
+    // would NOT merge at flush time (gap > mergeGapBytes) is never folded.
+    if (dirtyTailIndex >= 0 && dirtyTailIndex < dirtyCount
+      && start - dirtyTailEnd <= mergeGapBytes && dirtyTailStart - end <= mergeGapBytes) {
+      if (start < dirtyTailStart) {
+        dirtyTailStart = start;
+        dirtyFlat[dirtyTailIndex * 2] = start;
+      }
+      if (end > dirtyTailEnd) {
+        dirtyTailEnd = end;
+        dirtyFlat[dirtyTailIndex * 2 + 1] = end;
+      }
+      return;
+    }
+    const neededInts = (dirtyCount + 1) * 2;
+    if (neededInts > dirtyFlat.length) {
+      const grown = new Int32Array(Math.max(neededInts, dirtyFlat.length * 2));
+      grown.set(dirtyFlat);
+      dirtyFlat = grown;
+    }
+    dirtyFlat[dirtyCount * 2] = start;
+    dirtyFlat[dirtyCount * 2 + 1] = end;
+    dirtyTailIndex = dirtyCount;
+    dirtyTailStart = start;
+    dirtyTailEnd = end;
+    dirtyCount += 1;
+  }
+
+  function appendDirtyPairRaw(start, end) {
     const neededInts = (dirtyCount + 1) * 2;
     if (neededInts > dirtyFlat.length) {
       const grown = new Int32Array(Math.max(neededInts, dirtyFlat.length * 2));
@@ -749,6 +801,7 @@ export function createInstanceBufferUploader(gl, options = {}) {
     strideBytes = stride;
     initialized = true;
     dirtyCount = 0;
+    invalidateDirtyTail();
     lastFlushCount = 0;
     if (isGrowth) {
       growthEvents += 1;
@@ -899,6 +952,7 @@ export function createInstanceBufferUploader(gl, options = {}) {
       }
       allocateInstanceBuffer(cap, stride, false);
       dirtyCount = 0;
+      invalidateDirtyTail();
       return uploader.snapshot();
     },
 
@@ -1075,6 +1129,7 @@ export function createInstanceBufferUploader(gl, options = {}) {
         scratch,
       );
       dirtyCount = 0;
+      invalidateDirtyTail();
       if (mergedCount === 0) {
         if (outermost) lastFlushCount = 0;
         return { calls: 0, bytesUploaded: 0, fullUploads: 0 };
@@ -1096,7 +1151,10 @@ export function createInstanceBufferUploader(gl, options = {}) {
           // A nested upload (this uploader or another sharing the state
           // cache) may have rebound the raw GL target; re-assert the owner buffer.
           if (bindingMark !== bindingEpochOf(stateCache)) bindingMark = bindOwnerForUpload(target, buffer);
-          gl.bufferSubData(target, start, staging.subarray(start, end));
+          // Constructor view over the staging ArrayBuffer (staging is always
+          // allocated at byteOffset 0) instead of TypedArray.subarray: same
+          // one-view-per-range geometry, no species/subarray dispatch.
+          gl.bufferSubData(target, start, new Uint8Array(staging.buffer, staging.byteOffset + start, end - start));
           calls += 1;
           bytesUploaded += end - start;
         }
@@ -1105,10 +1163,16 @@ export function createInstanceBufferUploader(gl, options = {}) {
         // Flush may have added dirty pairs via reentrancy; only re-queue uploaded-but-unwritten ranges.
         const notYetUploaded = mergedCount - calls;
         if (notYetUploaded > 0) {
-          const requeued = new Int32Array(notYetUploaded * 2);
+          // Re-queue through reusable storage instead of allocating a fresh
+          // Int32Array on every failed flush. The re-queued ranges are
+          // appended raw (never tail-coalesced): they are already merged
+          // ranges and must stay distinct pending pairs for the retry.
+          if (!requeueFlat || requeueFlat.length < notYetUploaded * 2) {
+            requeueFlat = new Int32Array(Math.max(notYetUploaded * 2, 512));
+          }
           for (let i = 0; i < notYetUploaded; i += 1) {
-            requeued[i * 2] = scratch[(calls + i) * 2];
-            requeued[i * 2 + 1] = scratch[(calls + i) * 2 + 1];
+            requeueFlat[i * 2] = scratch[(calls + i) * 2];
+            requeueFlat[i * 2 + 1] = scratch[(calls + i) * 2 + 1];
           }
           const neededInts = (notYetUploaded + dirtyCount) * 2;
           if (neededInts > dirtyFlat.length) {
@@ -1116,8 +1180,10 @@ export function createInstanceBufferUploader(gl, options = {}) {
             grown.set(dirtyFlat);
             dirtyFlat = grown;
           }
-          dirtyFlat.set(requeued, dirtyCount * 2);
-          dirtyCount += notYetUploaded;
+          for (let i = 0; i < notYetUploaded; i += 1) {
+            appendDirtyPairRaw(requeueFlat[i * 2], requeueFlat[i * 2 + 1]);
+          }
+          invalidateDirtyTail();
         }
         totalBufferSubDataCalls += calls;
         totalBufferSubDataBytes += bytesUploaded;
@@ -1136,6 +1202,7 @@ export function createInstanceBufferUploader(gl, options = {}) {
 
     clearDirty() {
       dirtyCount = 0;
+      invalidateDirtyTail();
     },
 
     getDirtyRanges() {
@@ -1406,6 +1473,7 @@ export function createInstanceBufferUploader(gl, options = {}) {
         instanceBufferDataCalls += 1;
       }
       dirtyCount = 0;
+      invalidateDirtyTail();
       lastFlushCount = 0;
 
       if (orderInitialized && orderBytes.byteLength > 0) {
