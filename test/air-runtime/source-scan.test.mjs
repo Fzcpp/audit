@@ -19,7 +19,7 @@ function stripComments(text) {
 
 test('air-runtime source has the expected module files and keeps LF line endings', () => {
   const files = readdirSync(SRC_DIR).filter((f) => f.endsWith('.mjs')).sort();
-  assert.deepEqual(files, ['diagnostics.mjs', 'index.mjs', 'render-anomaly-probe.mjs', 'render-plan-kernel.mjs', 'render-plan.mjs', 'runtime.mjs', 'scheduler.mjs']);
+  assert.deepEqual(files, ['anim-kernel-adapter.mjs', 'diagnostics.mjs', 'index.mjs', 'render-anomaly-probe.mjs', 'render-plan-kernel.mjs', 'render-plan.mjs', 'runtime.mjs', 'scheduler.mjs']);
   for (const file of files) {
     const raw = readSource(file);
     assert.equal(raw.includes('\r'), false, `${file} must use LF line endings`);
@@ -105,6 +105,27 @@ test('runtime.mjs stays decoupled from the render-plan kernel adapter and bridge
   assert.match(kernel, /export function resolveRuntimeRenderPlanKernel/);
 });
 
+test('render-plan production sampling routes through the anim kernel adapter; JS sampler stays test-oracle only', () => {
+  const renderPlan = readSource('render-plan.mjs');
+  const adapter = readSource('anim-kernel-adapter.mjs');
+  assert.match(renderPlan, /from '\.\/anim-kernel-adapter\.mjs'/);
+  assert.match(renderPlan, /\bsampleAnimatedStyleViaCore\b/);
+  assert.match(renderPlan, /\bcreateAnimTransitionRegistry\b/);
+  assert.match(renderPlan, /\bsetAnimKernelAdapter\b/);
+  // The pure-JS sampler is defined/exported for the test oracle only: no
+  // production call site (`sampleAnimatedStyle(`) remains in render-plan.mjs.
+  const jsCalls = renderPlan.match(/\bsampleAnimatedStyle\s*\(/g) || [];
+  assert.equal(jsCalls.length, 1, 'only the JS oracle definition remains (no production call sites)');
+  assert.match(renderPlan, /export function createTransitionRegistryOracle\b/);
+  assert.match(renderPlan, /export function createTransitionRegistry\b/);
+  assert.match(adapter, /from '\.\.\/air-kernel-core\/capability-router\.mjs'/);
+  assert.match(adapter, /from '\.\.\/air-kernel-core\/core-loader\.mjs'/);
+  assert.match(adapter, /ANIM_KERNEL_CAPABILITY/);
+  assert.match(adapter, /CAPABILITY_MISSING/);
+  assert.match(adapter, /\bcanUseCore\b/);
+  assert.doesNotMatch(adapter, /from '\.\.\/air-runtime\/render-plan\.mjs'/, 'adapter must not import render-plan (cycle)');
+});
+
 test('air-runtime test files are pure Node with no third-party imports', () => {
   const files = readdirSync(TEST_DIR).filter((f) => f.endsWith('.test.mjs'));
   assert.ok(files.length >= 4, `expected 4+ test files, saw ${files.length}`);
@@ -115,6 +136,7 @@ test('air-runtime test files are pure Node with no third-party imports', () => {
     for (const spec of imports) {
       const ok = spec.startsWith('node:')
         || spec.startsWith('../../src/air-contracts/')
+        || spec.startsWith('../../src/air-kernel-core/')
         || spec.startsWith('../../src/air-runtime/')
         || spec.startsWith('../../src/air-style/')
         || spec.startsWith('../../src/air-assembly/');

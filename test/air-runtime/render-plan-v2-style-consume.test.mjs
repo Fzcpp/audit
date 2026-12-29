@@ -21,7 +21,7 @@ import {
 } from '../../src/air-contracts/style-side-tables-core.mjs';
 import {
   buildRenderPlan,
-  createTransitionRegistry,
+  createTransitionRegistryOracle as createTransitionRegistry,
   normalizeStyle,
   preparePseudoElements,
   sampleAnimatedStyle,

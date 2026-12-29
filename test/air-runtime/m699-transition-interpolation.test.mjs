@@ -6,7 +6,7 @@ import {
   AIR_PLAN_TRANSITION_META,
   INSTANCE_FLAGS,
   buildRenderPlan,
-  createTransitionRegistry,
+  createTransitionRegistryOracle as createTransitionRegistry,
   normalizeStyle,
   sampleAnimatedStyle,
 } from '../../src/air-runtime/render-plan.mjs';
