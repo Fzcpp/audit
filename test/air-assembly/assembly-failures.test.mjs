@@ -409,7 +409,8 @@ test('test files stay pure Node with no third-party imports', () => {
     assert.equal(raw.includes('\r'), false, `${file} must use LF line endings`);
     const imports = [...raw.matchAll(/^import[\s\S]*?from\s+['"]([^'"]+)['"]/gm)].map((m) => m[1]);
     for (const spec of imports) {
-      const ok = spec.startsWith('node:') || spec.startsWith('../../src/air-') || spec.startsWith('./');
+      const ok = spec.startsWith('node:') || spec.startsWith('../../src/air-') || spec.startsWith('./')
+        || spec === '../../src/platform/wx/wx-air-boot.mjs';
       assert.ok(ok, `${file} imports disallowed module ${spec}`);
     }
   }

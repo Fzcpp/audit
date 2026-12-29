@@ -96,6 +96,27 @@
  *     `getMarginAuto(origin, pseudo)`), and pseudo-element boxes lay out from
  *     `StyleResolver#resolvePseudo` + `StyleResolver#getPseudoContent` (M567/M568). Explicit
  *     caller hooks always win.
+ *   - M132: layout wasm injection accepts the air-layout M113 unified-core surface at the
+ *     top level or inside `layoutOptions`: a binding `{ exports, memory }` (an exports table,
+ *     a wasm instance, or wrapper) under `unifiedCore` / `layoutCore` / `core`, plus
+ *     `layoutExports` / `layoutInstance` / ... and shared-memory aliases
+ *     (`layoutMemory` / `memory` / `sharedMemory` / `wasmMemory` / `coreMemory`). Aliases
+ *     that normalize to the same exports table and memory are one binding (wx-air-boot
+ *     forwards `layoutExports` alongside its instance); conflicting bindings, memories,
+ *     capability masks or same-key `layoutWasmBytes`/module/source values across `options`
+ *     and `layoutOptions` throw `AirAssemblyError` (`LAYOUT_CORE_BINDING_CONFLICT` /
+ *     `LAYOUT_CORE_BINDING_INVALID`). Injected bindings and explicit wasm sources skip the
+ *     standalone auto-loader; the legacy default loader path is unchanged when absent.
+ *   - M132 unified-core end-to-end: a binding whose capability mask advertises the FONT
+ *     namespace (`1 << 4`) supplies the font shaper (`createFontShaper({ exports })` over
+ *     the same shared exports/memory) when `shaper` / `shaperWasmBytes` are absent — explicit
+ *     shaper inputs still win and FontAsset mode stays unchanged. A binding advertising the
+ *     RENDER namespace (`1 << 3`) is forwarded to runtime deps (`deps.unifiedCore`) when the
+ *     host supplies `options.renderPlanKernelResolver` (runtime.mjs requires a resolver for
+ *     raw sources because the adapter stays out of the wx engine bundle); pre-resolved
+ *     `options.renderPlanKernel` / `renderPlanBridge` / `renderPlanCore` pass through
+ *     directly and take precedence over the raw binding forwarding (`null` counts as absent),
+ *     and raw bindings without a resolver keep the default pure-JS render plan.
  *
  * Pseudo-elements (M573):
  *   - when the resolver supports `resolvePseudo` + `getPseudoContent` and captured pseudo rules
@@ -226,7 +247,14 @@ import { createPlatformView, normalizeViewportLoose, resolveViewportOption } fro
 import { BASE_HIDE_RULES, collectStyleTexts, compileCssTextsToRules } from './css-text.mjs';
 import { createAssemblyFontEngine } from './font-engine.mjs';
 import { createAssemblyTexturePipeline } from './texture-pipeline.mjs';
-import { buildLayoutCallContext, createResolverLayoutHooks } from './layout-options.mjs';
+import {
+  LAYOUT_CORE_CAP_FONT,
+  LAYOUT_CORE_CAP_RENDER,
+  bindLayoutExportsMemory,
+  buildLayoutCallContext,
+  createResolverLayoutHooks,
+  resolveAssemblyLayoutCoreOptions,
+} from './layout-options.mjs';
 import { adaptBackgroundLayersForPaint, adaptBoxExtrasForPaint } from './background-layers-adapter.mjs';
 import {
   applyBackgroundGeometryToPlan,
@@ -2319,15 +2347,11 @@ export function createAir1RuntimeAssembly(options = {}) {
 
     layoutHooks = createResolverLayoutHooks(styleResolver, { viewport: initialViewport });
     const userLayoutOptions = isPlainObject(options.layoutOptions) ? options.layoutOptions : {};
-    const layoutEngineOptions = { ...userLayoutOptions };
-    for (const wasmKey of [
-      'layoutWasmBytes', 'layoutWasmExports', 'layoutExports', 'layoutInstance',
-      'layoutWasmInstance', 'layoutWasmModule', 'wasmBytes', 'wasmModule', 'WebAssemblyModule',
-    ]) {
-      if (options[wasmKey] !== undefined && layoutEngineOptions[wasmKey] === undefined) {
-        layoutEngineOptions[wasmKey] = options[wasmKey];
-      }
-    }
+    // M132: forward an injected unified-core layout binding (M113 aliases:
+    // unifiedCore/layoutCore/core, layoutExports/layoutInstance, layoutMemory/...)
+    // from top-level options or layoutOptions with fail-closed conflict checks.
+    const layoutCoreResolution = resolveAssemblyLayoutCoreOptions(options, userLayoutOptions);
+    const layoutEngineOptions = layoutCoreResolution.layoutEngineOptions;
     // Margin-auto may stay an engine-level default (it has no per-call suppression semantics);
     // pseudo hooks must not (see the note at createLayoutEngine below).
     if (typeof layoutEngineOptions.getMarginAuto !== 'function' && typeof layoutHooks.getMarginAuto === 'function') {
@@ -2417,9 +2441,23 @@ export function createAir1RuntimeAssembly(options = {}) {
       layoutEngine.layoutPseudos = wrappedLayoutPseudos;
     }
 
+    // M132: when no explicit shaper/shaperWasmBytes is supplied, a unified-core
+    // binding advertising the FONT namespace feeds createFontShaper({ exports })
+    // in the font engine (same shared-core exports + memory). Explicit shaper
+    // inputs always win (handled inside createAssemblyFontEngine).
+    const layoutCoreBinding = layoutCoreResolution.binding;
+    const layoutCoreCapabilities = layoutCoreBinding && typeof layoutCoreBinding.capabilities === 'number'
+      ? layoutCoreBinding.capabilities
+      : null;
+    const fontCoreExports = layoutCoreBinding !== null
+      && layoutCoreCapabilities !== null
+      && (layoutCoreCapabilities & LAYOUT_CORE_CAP_FONT) !== 0
+      ? bindLayoutExportsMemory(layoutCoreBinding.exports, layoutCoreBinding.memory)
+      : null;
     fontEngine = createAssemblyFontEngine({
       shaperWasmBytes: options.shaperWasmBytes,
       shaper: options.shaper,
+      shaperExports: fontCoreExports,
       fontBytes: options.fontBytes,
       fontFaces: options.fontFaces,
       fontFamilies: options.fontFamilies,
@@ -2697,10 +2735,7 @@ export function createAir1RuntimeAssembly(options = {}) {
       ? options.cancelFrame
       : (handle) => effectivePlatform.cancelFrame(handle);
     const needsAutoLayoutWasm = !hasDefaultLayoutWasmSource()
-      && !['layoutWasmBytes', 'layoutWasmExports', 'layoutExports', 'layoutInstance',
-        'layoutWasmInstance', 'layoutWasmModule', 'wasmBytes', 'wasmModule'].some(
-        (k) => layoutEngineOptions[k] !== undefined && layoutEngineOptions[k] !== null,
-      );
+      && !layoutCoreResolution.hasExplicitLayoutSource;
     let fontGatePending = fontState === 'pending';
     let imageGatePending = imagesState === 'pending';
     let svgGatePending = svgState === 'pending';
@@ -2813,6 +2848,32 @@ export function createAir1RuntimeAssembly(options = {}) {
       packOptions: options.packOptions,
       metricsProvider: fontEngine.metricsProvider,
     };
+    // M132: render-plan kernel injection pass-through (M114 runtime deps).
+    // Runtime intentionally does not import the render-plan kernel adapter; raw
+    // unified-core sources therefore require a host resolver, so the raw
+    // unifiedCore binding is handed to runtime only with an injected resolver
+    // and when the core advertises the RENDER namespace. Pre-resolved kernel /
+    // bridge handles pass through directly and leave the default pure-JS frame
+    // path unchanged.
+    if (options.renderPlanKernel !== undefined) deps.renderPlanKernel = options.renderPlanKernel;
+    if (options.renderPlanBridge !== undefined) deps.renderPlanBridge = options.renderPlanBridge;
+    if (options.renderPlanCore !== undefined) deps.renderPlanCore = options.renderPlanCore;
+    if (options.renderPlanKernelResolver !== undefined) deps.renderPlanKernelResolver = options.renderPlanKernelResolver;
+    // A host-supplied pre-resolved kernel / bridge / core is itself a runtime
+    // kernel source (null is treated as absent, matching runtime's dep read);
+    // it wins over forwarding the raw unifiedCore binding, which would
+    // otherwise combine two sources and fail runtime deps validation.
+    const hasPreResolvedRenderPlanKernel = (options.renderPlanKernel !== undefined && options.renderPlanKernel !== null)
+      || (options.renderPlanBridge !== undefined && options.renderPlanBridge !== null)
+      || (options.renderPlanCore !== undefined && options.renderPlanCore !== null);
+    if (layoutCoreBinding !== null
+      && layoutCoreCapabilities !== null
+      && (layoutCoreCapabilities & LAYOUT_CORE_CAP_RENDER) !== 0
+      && options.renderPlanKernelResolver !== undefined
+      && options.renderPlanKernelResolver !== null
+      && !hasPreResolvedRenderPlanKernel) {
+      deps.unifiedCore = layoutCoreBinding.sourceValue;
+    }
     if (typeof styleResolver.getBoxExtras === 'function') {
       // M724: box extras can carry a backgroundLayers list that the render
       // plan consumes ahead of the getBackgroundLayers provider, so run the
