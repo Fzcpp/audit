@@ -230,6 +230,21 @@ export const PRESENTER_ORIENTATION = Object.freeze({
   description: 'UNPACK_FLIP_Y_WEBGL=false stores canvas row 0 (top) at GL texture v=0; top-left y-down texture memory. UI TEXTURE_QUAD with flags=0 samples upright; fullscreen passes mapping clip-top to v=1 use uvRect [0,1,1,0] or v=1-vUv.',
 });
 
+// getUvTransform() is polled per pass/draw; these results are immutable, so
+// share one frozen object per orientation instead of allocating fresh arrays.
+const UV_TRANSFORM_FLIP = Object.freeze({
+  uvRect: Object.freeze([0, 0, 1, 1]),
+  uv: Object.freeze([0, 0, 1, 1]),
+  flipYInShader: false,
+  flags: 16,
+});
+const UV_TRANSFORM_NO_FLIP = Object.freeze({
+  uvRect: Object.freeze([0, 1, 1, 0]),
+  uv: Object.freeze([0, 1, 1, 0]),
+  flipYInShader: true,
+  flags: 0,
+});
+
 function isObjectLike(value) {
   return value !== null && (typeof value === 'object' || typeof value === 'function');
 }
@@ -359,6 +374,10 @@ export function createCanvasTexturePresenter(options = {}) {
   let subRectUploads = 0;
   let builtInDrawCalls = 0;
   const builtInDrawer = createTextureQuadDrawer();
+  // GL method presence is fixed per context object; a context that passed the
+  // built-in quad validation once skips the per-draw method scan. Failures are
+  // never cached, so a repaired/patched gl is still diagnosed.
+  const validatedBuiltInGl = new WeakSet();
   let lastError = null;
   const errors = [];
 
@@ -1117,10 +1136,20 @@ export function createCanvasTexturePresenter(options = {}) {
     return result;
   }
 
+  let glMaxSizeCache = null;
+
+  // MAX_TEXTURE_SIZE is a context-lifetime constant: query it once instead of
+  // issuing a synchronous gl.getParameter on every upload and getStats() read.
+  // A throwing/absent getParameter keeps the documented 16384 fallback and is
+  // retried on the next call.
   function resolveEffectiveMaxSize() {
     if (explicitMaxSize !== null) return Math.floor(explicitMaxSize);
-    const fromGl = Number(queryParam(MAX_TEXTURE_SIZE, 0));
-    return Number.isFinite(fromGl) && fromGl > 0 ? fromGl : 16384;
+    if (glMaxSizeCache === null) {
+      const fromGl = Number(queryParam(MAX_TEXTURE_SIZE, 0));
+      if (Number.isFinite(fromGl) && fromGl > 0) glMaxSizeCache = fromGl;
+      else return 16384;
+    }
+    return glMaxSizeCache;
   }
 
   function findOrCreateEntry(resolved, canvas, opts) {
@@ -1624,9 +1653,7 @@ export function createCanvasTexturePresenter(options = {}) {
   function getUvTransform() {
     // With flipY:false texture memory is top-left y-down; passes where v=1 is screen top
     // sample uvRect [0,1,1,0] (v0=1 at top, v1=0 at bottom).
-    return flipY
-      ? { uvRect: [0, 0, 1, 1], uv: [0, 0, 1, 1], flipYInShader: false, flags: 16 }
-      : { uvRect: [0, 1, 1, 0], uv: [0, 1, 1, 0], flipYInShader: true, flags: 0 };
+    return flipY ? UV_TRANSFORM_FLIP : UV_TRANSFORM_NO_FLIP;
   }
 
   function buildQuadInstance(targetOrOptions = {}, rectArg, extraOptions) {
@@ -1782,6 +1809,7 @@ export function createCanvasTexturePresenter(options = {}) {
     if (!isObjectLike(targetGl)) {
       throw createCanvasHostError(TypeError, CODES.GL_REQUIRED, 'createCanvasTexturePresenter.draw: WebGL2 context is required for built-in quad draw (pass options.gl or opts.gl)', { field: 'gl' });
     }
+    if (validatedBuiltInGl.has(targetGl)) return;
     const missing = getMissingTextureQuadMethods(targetGl);
     if (missing.length > 0) {
       throw createCanvasHostError(
@@ -1791,6 +1819,7 @@ export function createCanvasTexturePresenter(options = {}) {
         { missing },
       );
     }
+    validatedBuiltInGl.add(targetGl);
   }
 
   function safeParam(targetGl, pname) {
