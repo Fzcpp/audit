@@ -38,6 +38,20 @@ C ABI exports survive LTO and wasm section GC.
   namespace modules re-exporting the linked kernel's `core_embed`, pinning
   the export-name lists (34 / 15 / 43 / 15) and capability bits, and calling
   the kernel's `init` / `force_link`.
+- `src/arena.rs` — `CoreArena` shared linear-memory byte arena for the four
+  fixed namespace slots (`FONT`/`STYLE`/`LAYOUT`/`RENDER`): deterministic
+  aligned slot layout, 64 MiB cap, `ensure`/`reserve`/`alloc` with
+  bounds/alignment validation, relocation on growth, generation/epoch
+  tracking and atomic frame staging/commit/rollback. Maximum guaranteed
+  alignment is `SLOT_ALIGN` (64 B): `align > 64` is rejected fail-closed as
+  `InvalidAlignment` by every alignment API and validator, because backing
+  storage guarantees only 64-byte base alignment (the M104 SharedArena's
+  65536 cap is a different layer). Rust API only; not yet wired to wasm
+  exports (the 112-export contract is unchanged).
+- `tests/arena.rs` — unit tests for deterministic slot layout, growth
+  relocation and stale pointer/token rejection, multi-slot isolation,
+  bounds/alignment validation, the 64 MiB cap, frame commit/rollback and
+  generation/checkpoint handling.
 - `tests/abi_contract.rs` — unit tests for core ABI version/capabilities,
   capability bits, export counts (109 unique names, prefixes), namespace
   linkage to the embedded `core_embed` tables, init/force-link idempotence,

@@ -15,6 +15,7 @@
 //! `fs_*`, plus the linker-generated `memory` / `__data_end` / `__heap_base`).
 //! Names are preserved verbatim from the four standalone crates.
 
+pub mod arena;
 pub mod font;
 pub mod layout;
 pub mod render_plan;
