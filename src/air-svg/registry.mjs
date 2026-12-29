@@ -195,11 +195,16 @@ function childrenOf(node) {
 }
 
 function attrEntriesOf(node) {
+  // M86 round-3: the Map channels return the live entries iterator instead
+  // of materializing a pair array. The signature walk iterates it once and
+  // never mutates the source map mid-walk, so the `parts.sort()` verdict is
+  // unchanged; an entries() throw still degrades to the next channel
+  // exactly like the spread did.
   try {
-    if (node._attrs instanceof Map) return [...node._attrs.entries()];
+    if (node._attrs instanceof Map) return node._attrs.entries();
   } catch { /* fall through */ }
   try {
-    if (node.attributes instanceof Map) return [...node.attributes.entries()];
+    if (node.attributes instanceof Map) return node.attributes.entries();
   } catch { /* fall through */ }
   try {
     if (typeof node.getAttributeNames === 'function') {

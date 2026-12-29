@@ -468,20 +468,46 @@ function hasXmlInvalidChar(value) {
 
 function xmlSafeText(value) {
   const raw = String(value ?? '');
-  if (hasUnpairedSurrogate(raw)) {
-    throw new TypeError('serializeSvgNode: text or attribute contains an unpaired UTF-16 surrogate');
-  }
-  let out = '';
+  // M86 round-3: one fused scan. Surrogate pairing (including the throw)
+  // and the invalid-char drops are decided per code unit in the same pass
+  // the output is built from, so a fully safe string costs a single walk
+  // and no intermediate concatenation when nothing is dropped. Verdicts
+  // are identical to the former hasUnpairedSurrogate pre-pass + rebuild:
+  // an unpaired surrogate throws wherever it appears (even after a
+  // droppable char), noncharacters (BMP FDD0-FDEF / FFFE-FFFF and the
+  // astral planes' FFFE/FFFF low halves) are dropped, and every other
+  // unsafe BMP code is dropped.
+  let out = null;
+  let last = 0;
   for (let i = 0; i < raw.length; i += 1) {
     const code = raw.charCodeAt(i);
     if (code >= 0xd800 && code <= 0xdbff) {
-      const cp = 0x10000 + ((code - 0xd800) << 10) + (raw.charCodeAt(i + 1) - 0xdc00);
-      if (!isXmlNoncharacter(cp)) out += raw[i] + raw[i + 1];
-      i += 1;
+      const next = i + 1 < raw.length ? raw.charCodeAt(i + 1) : 0;
+      if (!(next >= 0xdc00 && next <= 0xdfff)) {
+        throw new TypeError('serializeSvgNode: text or attribute contains an unpaired UTF-16 surrogate');
+      }
+      const cp = 0x10000 + ((code - 0xd800) << 10) + (next - 0xdc00);
+      if (isXmlNoncharacter(cp)) {
+        if (out === null) out = '';
+        out += raw.slice(last, i);
+        i += 1;
+        last = i + 1;
+      } else {
+        i += 1;
+      }
       continue;
     }
-    if (isXmlSafeBmpCode(code)) out += raw[i];
+    if (code >= 0xdc00 && code <= 0xdfff) {
+      throw new TypeError('serializeSvgNode: text or attribute contains an unpaired UTF-16 surrogate');
+    }
+    if (!isXmlSafeBmpCode(code)) {
+      if (out === null) out = '';
+      out += raw.slice(last, i);
+      last = i + 1;
+    }
   }
+  if (out === null) return raw;
+  out += raw.slice(last);
   return out;
 }
 
@@ -2024,7 +2050,15 @@ function rewriteStylePaintFallbacks(text) {
 }
 
 function isSafeAttrValue(nameLower, rawValue) {
-  const value = xmlSafeText(rawValue == null ? '' : rawValue);
+  return isSafeAttrValueClean(nameLower, xmlSafeText(rawValue == null ? '' : rawValue));
+}
+
+// M86 round-3: `value` is already xmlSafeText-cleaned (buildAttrMap cleans
+// every attribute value once before the paint-fallback recovery). The
+// verdicts below read the same cleaned string the wrapper used to derive
+// internally, so sharing the cleaned value is byte-identical — it only
+// drops the second full walk of every attribute value.
+function isSafeAttrValueClean(nameLower, value) {
   if (nameLower === 'xml:base') return false;
   if (URL_ATTRS.has(nameLower)) return isSafeUrlAttrValue(value);
   if (CSS_PRESENTATION_ATTRS.has(nameLower)) {
@@ -2089,7 +2123,7 @@ function buildAttrMap(node, ctx) {
       const recovered = recoverPaintServerFallback(value);
       if (recovered !== null) value = recovered;
     }
-    if (!isSafeAttrValue(lower, value)) continue;
+    if (!isSafeAttrValueClean(lower, value)) continue;
     if (map.has(lower)) continue;
     if (lower === 'xlink:href') ctx.usesXlink = true;
     map.set(lower, { name, value });
@@ -2167,9 +2201,50 @@ function parseStyleDecls(text) {
   return out;
 }
 
+// M86 round-3: direct `_entries` read for air-vnode's VStyleDeclaration.
+// Its cssText getter serializes exactly the stored longhand triples
+// `[camelName, value, priority]`, and collectInlineDecls used to pay that
+// serialization plus a full parseStyleDecls re-parse (xmlSafeText +
+// comment strip + chunk scan) for every element. The triples are only
+// trusted when the object corroborates the VStyleDeclaration shape
+// (length/item/getPropertyValue/cssText presence) AND every entry is a
+// clean triple whose value survives the cssText round trip byte-for-byte
+// (trimmed, no top-level `;` that parseStyleDecls would split on, prop
+// name in the sanitizer's domain). Any deviation returns null and the
+// caller keeps the pre-existing cssText/plain-object channels verbatim.
+function entriesStyleDecls(style) {
+  try {
+    const entries = style ? style._entries : null;
+    if (!Array.isArray(entries)) return null;
+    if (style.length !== entries.length) return null;
+    if (typeof style.getPropertyValue !== 'function') return null;
+    if (typeof style.item !== 'function') return null;
+    if (!('cssText' in style)) return null;
+    const out = [];
+    for (let ei = 0; ei < entries.length; ei += 1) {
+      const e = entries[ei];
+      if (!Array.isArray(e) || e.length < 3
+        || typeof e[0] !== 'string' || typeof e[1] !== 'string' || typeof e[2] !== 'string') {
+        return null;
+      }
+      if (e[0] === 'cssText' || e[0] === 'length') return null;
+      const value = e[1];
+      if (!value || value !== value.trim() || value.includes(';')) return null;
+      const prop = normalizeStyleProp(e[0]);
+      if (!CSS_PROP_NAME_RE.test(prop.toLowerCase())) return null;
+      out.push({ prop, value, important: e[2] === 'important' });
+    }
+    return out;
+  } catch {
+    return null;
+  }
+}
+
 function plainStyleObjectDecls(style) {
   // M910: a hostile style object (throwing getter, proxy trap) degrades
   // per-key instead of aborting the whole element serialization.
+  const fast = entriesStyleDecls(style);
+  if (fast !== null) return fast;
   const out = [];
   let keys = [];
   try { keys = Object.keys(style); } catch { return out; }
@@ -2202,6 +2277,13 @@ function collectInlineDecls(node) {
   try { style = node ? node.style : undefined; } catch { style = undefined; }
   if (typeof style === 'string' && style) return parseStyleDecls(style);
   if (style && typeof style === 'object') {
+    // M86 round-3: a corroborated VStyleDeclaration `_entries` list is read
+    // directly (see entriesStyleDecls); only shapes it rejects pay the
+    // cssText serialize + re-parse. An empty fast-path result is final —
+    // it must not fall through to the style-attribute channel, exactly
+    // like a non-empty cssText result.
+    const fast = entriesStyleDecls(style);
+    if (fast !== null) return fast;
     let cssText = undefined;
     try { cssText = style.cssText; } catch { cssText = undefined; }
     if (typeof cssText === 'string' && cssText) return parseStyleDecls(cssText);
@@ -2233,9 +2315,23 @@ function sanitizeStyleDecls(decls) {
     const prop = d.prop.toLowerCase();
     if (!CSS_PROP_NAME_RE.test(prop)) continue;
     if (prop === 'behavior' || prop === '-moz-binding' || prop === 'binding') continue;
-    const value = isPaintServerProp(prop)
-      ? sanitizePaintServerValue(d.value, sanitizeCssDeclarationValue)
-      : sanitizeCssDeclarationValue(d.value);
+    // M86 round-3: declarations arriving from the `_entries` fast path
+    // (and parseStyleDecls) already carry trimmed, xml-cleaned values; the
+    // sanitizer re-read below only copies them. A value that cannot enter
+    // the fast path verbatim (surrogate, control char, comment, escape,
+    // quote, url()/resource token, `;{}`) still runs the full scan via
+    // sanitizeCssDeclarationValue, so the emitted declaration and the
+    // drop verdict are unchanged.
+    const raw = d.value;
+    let value = null;
+    if (typeof raw === 'string' && raw && raw === raw.trim()
+      && CSS_DECL_SAFE_NOSCAN_RE.test(raw) && !UNSAFE_ATTR_TOKEN_RE.test(raw)) {
+      value = raw;
+    } else {
+      value = isPaintServerProp(prop)
+        ? sanitizePaintServerValue(d.value, sanitizeCssDeclarationValue)
+        : sanitizeCssDeclarationValue(d.value);
+    }
     if (value === null) continue;
     out.push({ prop: d.prop, value, important: d.important === true });
   }
