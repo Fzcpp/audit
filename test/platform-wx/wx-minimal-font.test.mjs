@@ -373,9 +373,9 @@ test('M478/M1491 CLI --probe-font minimal: synthetic dual-wasm engine-bundle pac
     const gameSub = gate.actual.allSubpackages.find((s) => s.root === 'games/audit-smoke');
     for (const sub of [engineSub, wasmSub, gameSub]) {
       assert.ok(sub, 'missing subpackage in gate accounting');
-      assert.equal(sub.pass, true, `subpackage ${sub.root} must fit its budget (${sub.bytes}/${sub.limitBytes})`);
-      assert.equal(sub.limitBytes, 4 * 1024 * 1024, 'subpackage limit must stay 4 MiB (never relaxed)');
-      assert.ok(sub.bytes <= sub.limitBytes);
+      assert.equal(sub.pass, true, `normal subpackage ${sub.root} is uncapped and must pass (${sub.bytes})`);
+      assert.equal(sub.limitBytes, null, 'normal subpackage has no per-package cap after ADR-029');
+      assert.equal(sub.overBy, 0);
     }
     assert.equal(engineSub.bytes, fs.statSync(path.join(outAbs, 'audit-engine', 'game.js')).size);
     assert.ok(wasmSub.bytes >= layoutBytes.byteLength + fontBytes.byteLength);

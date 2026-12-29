@@ -58,7 +58,6 @@ const AUDIT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '.
 const WASM_MAGIC = Uint8Array.from([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]);
 const ENGINE_ENTRY_REL = 'tools/wx-build/engine-entry.mjs';
 const MiB = 1024 * 1024;
-const SUBPACKAGE_LIMIT_BYTES = 4 * MiB;
 const MAIN_PACKAGE_HARD_LIMIT_BYTES = 4 * MiB;
 const MAIN_PACKAGE_WARNING_BYTES = Math.floor(3.8 * MiB);
 
@@ -488,11 +487,9 @@ test('M1491 real engine bundle: AIR1 export surface, 92-module pruned closure, s
   assert.equal(bundle.moduleCount, 93, `real engine closure must be 93 modules, got ${bundle.moduleCount}`);
   assert.equal(bundle.attachGlobalKey, ENGINE_BUNDLE_GLOBAL_KEY);
 
-  // Budget: engine bundle is the audit-engine subpackage root game.js, so it
-  // must fit under the 4 MiB subpackage hard limit while staying clearly above
-  // a stub (real AIR1 graph). No self-imposed comfort target: the uploaded
-  // package is compressed, so the hard limit is the gate.
-  assert.ok(bundle.bytes < SUBPACKAGE_LIMIT_BYTES);
+  // Budget: engine bundle is the audit-engine normal subpackage root game.js.
+  // Normal subpackages have no official per-package cap (ADR-029); only the
+  // official 30 MiB total cap binds. Keep the non-empty real AIR1 graph sanity.
   assert.ok(bundle.bytes > 2_000_000, 'engine bundle must carry the real AIR1 stack');
 
   // Down-level counts stay in the expected range.
@@ -994,7 +991,7 @@ test('M1491 --force/marker: engine subpackages respect unmarked-dir guard, prese
   });
 });
 
-test('M1491 package gate: an oversized engine bundle fails the audit-engine subpackage budget with a non-zero exit code', () => {
+test('ADR-029: a >4 MiB engine bundle passes (normal subpackage uncapped); official total remains the cap', () => {
   withTempDir('audit-wx-build-engine-big-', (tmp) => {
     const huge = `export const pad = "${'a'.repeat(4 * 1024 * 1024 + 8192)}";\n`;
     writeFiles(tmp, { 'engine/huge.mjs': huge });
@@ -1008,14 +1005,15 @@ test('M1491 package gate: an oversized engine bundle fails the audit-engine subp
       },
     );
     const output = chunks.join('');
-    assert.equal(code, 1, output);
-    assert.match(output, /package gate: FAIL/);
-    assert.match(output, /SUBPACKAGE_BUDGET_OVER_LIMIT/);
-    assert.ok(fs.existsSync(path.join(tmp, 'out', 'big-engine', 'audit-engine', 'game.js')), 'gate runs after writing the bundle');
+    assert.equal(code, 0, output);
+    assert.match(output, /package gate: PASS/);
+    assert.equal(output.includes('SUBPACKAGE_BUDGET_OVER_LIMIT'), false);
+    const bigEngineSize = fs.statSync(path.join(tmp, 'out', 'big-engine', 'audit-engine', 'game.js')).size;
+    assert.ok(bigEngineSize > 4 * 1024 * 1024, `engine bundle ${bigEngineSize} B must exceed the retired 4 MiB budget`);
   });
 });
 
-test('M1491 budget scope: real probe package keeps main tiny + audit-engine under 4 MiB target, budgets unchanged', () => {
+test('budget scope after ADR-029: real probe package keeps main tiny, audit-engine normal subpackage uncapped, official limits unchanged', () => {
   withTempDir('audit-wx-budget-probe-', (tmp) => {
     const layoutWasm = path.join(AUDIT_ROOT, 'crates', 'audit-layout-kernel', 'dist', 'audit_layout_kernel.wasm');
     const fontWasm = path.join(AUDIT_ROOT, 'crates', 'audit-font-shaper', 'dist', 'audit_font_shaper.wasm');
@@ -1034,6 +1032,7 @@ test('M1491 budget scope: real probe package keeps main tiny + audit-engine unde
     assert.equal(built.gate.pass, true, `probe package gate must pass: ${JSON.stringify(built.gate.failures)}`);
     assert.equal(built.gate.exitCode, 0);
     assert.equal(built.gate.limits.mainBytes, MAIN_PACKAGE_HARD_LIMIT_BYTES, 'package-gate 4 MiB hard limit must stay unchanged');
+    assert.equal(Object.hasOwn(built.gate.limits, 'subpackageBytes'), false, 'normal-subpackage audit budget key must be removed (ADR-029)');
     assert.equal(built.gate.warningThresholds.mainHeadroomWarningBytes, MAIN_PACKAGE_WARNING_BYTES, 'package-gate 3.8 MiB warning line must stay unchanged');
     assert.deepEqual(built.gate.warnings, [], 'probe main package must not trip the 3.8 MiB headroom warning');
     const mainBytes = built.gate.actual.mainBytes;
@@ -1052,7 +1051,7 @@ test('M1491 budget scope: real probe package keeps main tiny + audit-engine unde
     assert.equal(built.buildInfo.engineBundle.sha256, realBundle.sha256);
     const engineSub = built.gate.actual.allSubpackages.find((s) => s.root === 'audit-engine');
     const wasmSub = built.gate.actual.allSubpackages.find((s) => s.root === 'audit-wasm');
-    assert.equal(engineSub.limitBytes, SUBPACKAGE_LIMIT_BYTES);
+    assert.equal(engineSub.limitBytes, null, 'normal subpackage has no per-package cap (ADR-029)');
     assert.equal(engineSub.pass, true);
     assert.equal(engineSub.bytes, engineFileBytes);
     assert.equal(wasmSub.pass, true);

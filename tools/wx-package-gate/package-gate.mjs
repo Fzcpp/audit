@@ -10,17 +10,16 @@ const MiB = 1024 * 1024;
 
 export const PACKAGE_GATE_SCHEMA_VERSION = 'wx-package-gate/1';
 
-// 阈值依据（见 docs/07-WEIXIN-PLATFORM-CONSTRAINTS.md 行号与 docs/06-QUALITY-GATES-AND-MILESTONES.md:349）：
-// - docs/07:48  官方主包 ≤4MB 按 4 * 1024 * 1024 = 4,194,304 B (4 MiB) 判定；自检警戒线 ≤3.8 MiB 仅提示余量、非 fail。
-// - docs/07:49  官方主包+分包总和 ≤30MB 按 30 * 1024 * 1024 = 31,457,280 B (30 MiB) 判定。
-// - docs/07:26,50,551  官方现行规则「单个普通分包不限制大小」（2018 旧说法/小程序规则不采用）；
-//   但 docs/07:50 与 :542 规定 audit 自加严工程预算：单普通分包 > 4 MiB (4,194,304 B) 默认 fail，
-//   豁免须事先由 Chief/用户在 docs/DECISIONS.md 记录 ADR，不允许 CLI 参数随手绕过。
-// - docs/07:51  官方独立分包 (independent: true) ≤4 MiB = 4,194,304 B。
+// 阈值依据（见 docs/07-WEIXIN-PLATFORM-CONSTRAINTS.md 与 docs/DECISIONS.md ADR-029）：
+// - 官方主包 ≤4MB 按 4 * 1024 * 1024 = 4,194,304 B (4 MiB) 判定；自检警戒线 3.8 MiB 仅提示余量、非 fail。
+// - 官方主包+分包总和 ≤30MB 按 30 * 1024 * 1024 = 31,457,280 B (30 MiB) 判定。
+// - 官方现行规则「单个普通分包不限制大小」：audit 自设的 3.85 MiB 舒适目标（PR #291）与
+//   4 MiB 普通分包工程预算（PR #293 / ADR-029）均已按 Chief 决策移除；普通分包只受官方
+//   30 MiB 总包上限约束，不再设单包上限。
+// - 官方独立分包 (independent: true) ≤4 MiB = 4,194,304 B。
 export const DEFAULT_LIMITS = Object.freeze({
   mainBytes: 4 * MiB,
   totalBytes: 30 * MiB,
-  subpackageBytes: 4 * MiB,
   independentSubpackageBytes: 4 * MiB,
 });
 
@@ -905,7 +904,7 @@ export function normalizeLimits(overrides) {
       }
       if (val > DEFAULT_LIMITS[key]) {
         throw new PackageGateError(
-          `limits.${key}=${val} 试图放宽包体硬门/工程预算上界 ${DEFAULT_LIMITS[key]} B；包体阈值只允许收紧、不允许放宽（docs/07:48-51,542）`,
+          `limits.${key}=${val} 试图放宽包体硬门上界 ${DEFAULT_LIMITS[key]} B；包体阈值只允许收紧、不允许放宽（docs/07:48-51）`,
           'LIMITS_RELAXATION_FORBIDDEN',
         );
       }
@@ -1439,9 +1438,12 @@ export function evaluateWxPackageSizes(input, options = {}) {
   }
 
   const allSubResults = stats.subpackages.map((sub) => {
-    const limit = sub.independent ? limits.independentSubpackageBytes : limits.subpackageBytes;
-    const pass = sub.bytes <= limit;
-    const overBy = Math.max(0, sub.bytes - limit);
+    // ADR-029: official WeChat rules impose no per-package cap on normal
+    // subpackages (only the official 30 MiB total cap binds them). Keep the
+    // official 4 MiB hard limit for independent subpackages only.
+    const limit = sub.independent ? limits.independentSubpackageBytes : null;
+    const pass = limit === null ? true : sub.bytes <= limit;
+    const overBy = limit === null ? 0 : Math.max(0, sub.bytes - limit);
     const result = {
       root: sub.root,
       name: sub.name,
@@ -1451,22 +1453,20 @@ export function evaluateWxPackageSizes(input, options = {}) {
       limitBytes: limit,
       pass,
       overBy,
-      ruleKind: sub.independent ? 'independent-subpackage-official-limit' : 'normal-subpackage-audit-engineering-budget',
+      ruleKind: sub.independent ? 'independent-subpackage-official-limit' : 'normal-subpackage-uncapped',
     };
     if (!pass) {
       failures.push({
-        kind: sub.independent ? 'independent-subpackage' : 'subpackage',
-        code: sub.independent ? 'INDEPENDENT_SUBPACKAGE_OVER_LIMIT' : 'SUBPACKAGE_BUDGET_OVER_LIMIT',
+        kind: 'independent-subpackage',
+        code: 'INDEPENDENT_SUBPACKAGE_OVER_LIMIT',
         root: sub.root,
         name: sub.name,
-        message: sub.independent
-          ? `独立分包 '${sub.name}' (${sub.root}) 超出 4 MiB 平台硬限：实际 ${sub.bytes} B，超出 ${overBy} B`
-          : `普通分包 '${sub.name}' (${sub.root}) 超出 audit 自加严工程预算（默认 ≤4 MiB/个）：实际 ${sub.bytes} B，超出 ${overBy} B（官方虽不限单普通分包大小，docs/07:50,542 规定默认 fail；豁免须事先由 Chief/用户记入 docs/DECISIONS.md ADR）`,
+        message: `独立分包 '${sub.name}' (${sub.root}) 超出 4 MiB 平台硬限：实际 ${sub.bytes} B，超出 ${overBy} B`,
         bytes: sub.bytes,
         limitBytes: limit,
         overBy,
         severity: 'fail',
-        ruleSource: sub.independent ? 'official-platform-limit (docs/07:51)' : 'audit-engineering-budget (docs/07:50, docs/07:542)',
+        ruleSource: 'official-platform-limit (docs/07:51, ADR-029)',
       });
     }
     return result;
@@ -1879,11 +1879,11 @@ export function formatPackageGateReport(result) {
     lines.push(`  evidence layer: ${result.evidenceLayer} (artifactKind=${result.artifactKind || 'unknown'}; realDeviceVerified=${result.realDeviceVerified === true}; simulatorVerified=${result.simulatorVerified === true})`);
     if (result.attributionNote) lines.push(`  attribution: ${result.attributionNote}`);
   }
-  lines.push('  rules (docs/07:48-51,542; docs/06:349):');
+  lines.push('  rules (docs/07:48-51; docs/DECISIONS.md ADR-029):');
   lines.push(`    main limit        : ${formatBytes(result.limits.mainBytes)} (official, 4 MiB)`);
   lines.push(`    total limit       : ${formatBytes(result.limits.totalBytes)} (official, 30 MiB)`);
   lines.push(`    indep sub limit   : ${formatBytes(result.limits.independentSubpackageBytes)} (official, 4 MiB)`);
-  lines.push(`    normal sub budget : ${formatBytes(result.limits.subpackageBytes)} (audit engineering budget, official cap = none; default fail, no CLI bypass)`);
+  lines.push('    normal sub limit  : uncapped (official: no per-package limit; only total 30 MiB binds)');
   lines.push(`    main warn line    : ${formatBytes(result.warningThresholds.mainHeadroomWarningBytes)} (advisory only)`);
   lines.push('  packages:');
   const m = result.actual.main;

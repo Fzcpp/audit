@@ -56,7 +56,8 @@ test('M215 硬门阈值不可经编程 API limits 放宽（仅允许收紧；4Mi
   );
   assert.throws(
     () => normalizeLimits({ subpackageBytes: 5 * MiB }),
-    (err) => err && (err.code === 'LIMITS_RELAXATION_FORBIDDEN' || err.code === 'INVALID_LIMITS'),
+    (err) => err && err.code === 'INVALID_LIMITS',
+    'normal subpackage cap key was removed (ADR-029); overrides are rejected as unknown keys',
   );
   assert.throws(() => normalizeLimits({ mainbyte: 1 }), /未知|INVALID_LIMITS|limits/i);
 
@@ -207,7 +208,6 @@ test('M215 分包 root Windows 尾随空格/点与纯空白 name 拒绝；阈值
   assert.deepEqual(DEFAULT_LIMITS, {
     mainBytes: 4194304,
     totalBytes: 31457280,
-    subpackageBytes: 4194304,
     independentSubpackageBytes: 4194304,
   });
 });

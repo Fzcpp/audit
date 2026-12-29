@@ -187,7 +187,7 @@ export function renderMarkdownReport(matrix) {
   lines.push('');
   lines.push(`- Generated: ${matrix.generatedAt} by \`tools/wx-package-gate/run-matrix.mjs\` (all numbers script-computed; do not hand-edit).`);
   lines.push(`- Games root scanned (read-only): \`${matrix.gamesRoot || '(unresolved)'}\``);
-  lines.push(`- Limits: main ≤ ${L.mainBytes} B (4 MiB), total ≤ ${L.totalBytes} B (30 MiB), independent sub ≤ ${L.independentSubpackageBytes} B, normal-sub audit budget ≤ ${L.subpackageBytes} B.`);
+  lines.push(`- Limits: main ≤ ${L.mainBytes} B (4 MiB), total ≤ ${L.totalBytes} B (30 MiB), independent sub ≤ ${L.independentSubpackageBytes} B, normal-sub uncapped (official no per-package limit; only total binds).`);
   lines.push(`- 证据层级: \`${matrix.evidenceLayer || 'L1-static-web-site-trial'}\`（L1 静态字节试算；L3 模拟器 = 未执行，L4 真机 = 未执行，realDeviceVerified=false, simulatorVerified=false）。`);
   lines.push('- 本矩阵的逐行结论都是 **9 款游戏 Web site 试算**（`kind=web-site-trial`，层级 `L1-static-web-site-trial`）；**真微信合集（minigame-1）静态包门**分开记录在 `reports/wx-evidence-prep/wx-evidence-checklist.json` 的 `realCollectionStaticGate` 字段（层级 `L1-static-bytes`），由 `check-wx-evidence.mjs --real-collection-dir` 实测生成。两者不得互相冒充，也不得冒充 L3/L4 分包通过。');
   lines.push('');

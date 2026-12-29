@@ -130,7 +130,6 @@ test('④ CLI --dir passing package exits 0 and writes complete JSON report', ()
     assert.deepEqual(json.limits, {
       mainBytes: 4194304,
       totalBytes: 31457280,
-      subpackageBytes: 4194304,
       independentSubpackageBytes: 4194304,
     });
     const manifestBytes = fs.statSync(path.join(pkgDir, 'game.json')).size;
@@ -216,19 +215,25 @@ test('④ CLI independent subpackage over 4 MiB exits 1 while main and total sta
   });
 });
 
-test('④ CLI normal subpackage over 4 MiB audit budget exits 1 and has NO CLI bypass flag', () => {
-  withTempDir('m85-cli-normal-budget-', (dir) => {
+test('④ CLI normal subpackage is uncapped (>4 MiB passes); total >30 MiB exits 1 with NO CLI bypass flag (ADR-029)', () => {
+  withTempDir('m85-cli-normal-uncapped-', (dir) => {
     const pkgDir = path.join(dir, 'pkg');
     writeJson(path.join(pkgDir, 'game.json'), { subpackages: [{ root: 'games/big', name: 'big' }] });
     writeSizedFile(path.join(pkgDir, 'game.js'), 1024);
     writeSizedFile(path.join(pkgDir, 'games', 'big', 'data.air1'), 5 * MiB);
 
+    // 普通分包无单包上限：5 MiB 普通分包（总包 <30 MiB）通过
+    const ok = runCli(['--dir', pkgDir]);
+    assert.equal(ok.status, 0, ok.stdout + ok.stderr);
+    assert.match(ok.stdout, /verdict=PASS/);
+
+    // 总包超过官方 30 MiB 硬限：fail
+    writeSizedFile(path.join(pkgDir, 'games', 'big', 'extra.air1'), 26 * MiB);
     const res = runCli(['--dir', pkgDir]);
     assert.equal(res.status, 1, res.stdout + res.stderr);
-    assert.match(res.stdout, /SUBPACKAGE_BUDGET_OVER_LIMIT/);
-    assert.match(res.stdout, /audit 自加严工程预算/);
+    assert.match(res.stdout, /TOTAL_PACKAGE_OVER_LIMIT/);
 
-    // 尝试用 CLI 参数绕过预算或放宽限制必须被拒绝（exit 2）
+    // 尝试用 CLI 参数绕过限制必须被拒绝（exit 2）
     for (const bypass of ['--allow-subpackage-over-budget', '--limits', '--force', '--warn-only']) {
       const b = runCli(['--dir', pkgDir, bypass]);
       assert.equal(b.status, 2, `bypass flag ${bypass} must be rejected, got ${b.status}`);

@@ -68,7 +68,7 @@ function writeJson(filePath, value) {
 test('docs thresholds are exact binary MiB values', () => {
   assert.equal(DEFAULT_LIMITS.mainBytes, 4194304);
   assert.equal(DEFAULT_LIMITS.totalBytes, 31457280);
-  assert.equal(DEFAULT_LIMITS.subpackageBytes, 4194304);
+  assert.equal(Object.hasOwn(DEFAULT_LIMITS, 'subpackageBytes'), false);
   assert.equal(DEFAULT_LIMITS.independentSubpackageBytes, 4194304);
 });
 
@@ -113,7 +113,7 @@ test('① exact boundary: total 31,457,280 B passes and 31,457,281 B fails on re
         { root: 'games/g', name: 'g' },
       ],
     });
-    // 7 个普通分包 × 4 MiB = 28 MiB（每个不超 4 MiB 工程预算），主包 ≈2 MiB，总包精确凑到 30 MiB = 31,457,280 B
+    // 7 个普通分包 × 4 MiB = 28 MiB（普通分包无单包上限），主包 ≈2 MiB，总包精确凑到 30 MiB = 31,457,280 B
     const manifestStat = fs.statSync(path.join(dir, 'game.json')).size;
     const roots = ['a', 'b', 'c', 'd', 'e', 'f', 'g'];
     for (const r of roots) {
@@ -218,36 +218,40 @@ test('② normal vs independent subpackage separation (mission scenario A, B, C)
     assert.equal(r.pass, false);
     assert.equal(r.failures.some((f) => f.code === 'INDEPENDENT_SUBPACKAGE_OVER_LIMIT'), true);
 
-    // Scenario C: 普通分包加到 27.5 MiB → 使主包+普通分包超 30MB → total fail（同时触发普通分包 4MiB 工程预算 fail）
+    // Scenario C: 普通分包加到 27.5 MiB → 主包+分包超 30 MiB → 仅官方 TOTAL_PACKAGE_OVER_LIMIT fail（普通分包本身无单包上限）
     writeSizedFile(path.join(dir, 'pkgNormal', 'game.air1'), 27.5 * MiB);
     r = evaluateWxPackageSizes(inspectWxPackageDir(dir));
     assert.equal(r.actual.totalBytes > 30 * MiB, true);
     assert.equal(r.actual.total.pass, false);
     assert.equal(r.pass, false);
     assert.equal(r.failures.some((f) => f.code === 'TOTAL_PACKAGE_OVER_LIMIT'), true);
-    assert.equal(r.failures.some((f) => f.code === 'SUBPACKAGE_BUDGET_OVER_LIMIT'), true);
+    assert.equal(r.failures.some((f) => f.code === 'SUBPACKAGE_BUDGET_OVER_LIMIT'), false);
+    assert.equal(r.actual.subpackages.find((s) => s.root === 'pkgNormal').pass, true);
   });
 });
 
-test('② normal subpackage official uncapped vs audit 4 MiB engineering budget (docs/07:50,542)', () => {
-  // 单普通分包 4 MiB 整：通过（其他包体均很小）
+test('② normal subpackage has no per-package cap (official uncapped; ADR-029)', () => {
+  // 单普通分包 4 MiB 整：通过
   let r = evaluateWxPackageSizes(inspectWxPackageFiles([
     { path: 'game.js', bytes: 1024 },
     { path: 'games/boxhead/game.air1', bytes: 4194304 },
   ], { manifest: { subpackages: [{ root: 'games/boxhead', name: 'boxhead' }] } }));
   assert.equal(r.pass, true);
   assert.equal(r.actual.subpackages[0].pass, true);
+  assert.equal(r.actual.subpackages[0].limitBytes, null);
+  assert.equal(r.actual.subpackages[0].overBy, 0);
 
-  // 单普通分包 4 MiB + 1 B：官方单包不限，但 audit 工程预算默认 fail，即使总包远小于 30 MiB
+  // 单普通分包 12 MiB：仍通过（总包 <30 MiB），4 MiB 工程预算已按 ADR-029 移除
   r = evaluateWxPackageSizes(inspectWxPackageFiles([
     { path: 'game.js', bytes: 1024 },
-    { path: 'games/boxhead/game.air1', bytes: 4194305 },
+    { path: 'games/boxhead/game.air1', bytes: 12 * 1024 * 1024 },
   ], { manifest: { subpackages: [{ root: 'games/boxhead', name: 'boxhead' }] } }));
-  assert.equal(r.pass, false);
+  assert.equal(r.pass, true);
   assert.equal(r.actual.total.pass, true);
-  assert.equal(r.failures.length, 1);
-  assert.equal(r.failures[0].code, 'SUBPACKAGE_BUDGET_OVER_LIMIT');
-  assert.match(r.failures[0].ruleSource, /docs\/07:50/);
+  assert.equal(r.failures.length, 0);
+  assert.equal(r.actual.subpackages[0].pass, true);
+  assert.equal(r.actual.subpackages[0].limitBytes, null);
+  assert.equal(r.actual.subpackages[0].ruleKind, 'normal-subpackage-uncapped');
 });
 
 test('③ directory boundary pitfalls: root without slash, trailing slash, prefix sibling not captured', () => {
