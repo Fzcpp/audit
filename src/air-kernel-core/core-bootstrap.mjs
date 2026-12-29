@@ -55,15 +55,20 @@
 
 import {
   CORE_NAMESPACES,
+  CORE_NAMESPACES_V2,
   CORE_NAMESPACE_CAP,
+  CORE_NAMESPACE_CAP_V2,
   CORE_NAMESPACE_PREFIX,
+  CORE_NAMESPACE_PREFIX_V2,
   describeCapabilities,
   isKnownNamespace,
   validateCapabilities,
 } from './capability-router.mjs';
 import {
   CORE_ABI_VERSION,
+  CORE_ABI_VERSION_V2,
   CORE_NAMESPACE_EXPORTS,
+  CORE_NAMESPACE_EXPORTS_V2,
 } from './core-loader.mjs';
 import { createSessionLifecycle } from './session-lifecycle.mjs';
 import {
@@ -115,6 +120,94 @@ export const CORE_NAMESPACE_SESSION = Object.freeze({
   }),
   font: null,
 });
+
+// ---------------------------------------------------------------------------
+// Core ABI v2 bootstrap profile (M199 §7-§8, dual-artifact window). v1
+// constants above stay the default until cutover; callers opt into v2 with
+// `options.abi = 2`. v2 keeps the v1 namespace ABI versions unchanged
+// (layout 2 / style 1 / render 3) and adds the three new namespaces hit /
+// svg / anim at namespace ABI version 1.
+// ---------------------------------------------------------------------------
+export const CORE_BOOTSTRAP_NAMESPACES_V2 = CORE_NAMESPACES_V2;
+
+export const CORE_NAMESPACE_ABI_VERSION_V2 = Object.freeze({
+  layout: 2,
+  style: 1,
+  render: 3,
+  font: null,
+  hit: 1,
+  svg: 1,
+  anim: 1,
+});
+
+export const CORE_NAMESPACE_ABI_EXPORT_V2 = Object.freeze({
+  layout: 'air_layout_abi_version',
+  style: 'air_style_abi_version',
+  render: 'air_render_abi_version',
+  font: null,
+  hit: 'air_hit_abi_version',
+  svg: 'air_svg_abi_version',
+  anim: 'air_anim_abi_version',
+});
+
+export const CORE_NAMESPACE_SESSION_V2 = Object.freeze({
+  layout: CORE_NAMESPACE_SESSION.layout,
+  style: CORE_NAMESPACE_SESSION.style,
+  render: CORE_NAMESPACE_SESSION.render,
+  font: null,
+  hit: Object.freeze({
+    namespace: 'air_hit',
+    newExport: 'air_hit_session_new',
+    freeExport: 'air_hit_session_free',
+  }),
+  svg: Object.freeze({
+    namespace: 'air_svg',
+    newExport: 'air_svg_session_new',
+    freeExport: 'air_svg_session_free',
+  }),
+  anim: Object.freeze({
+    namespace: 'air_anim',
+    newExport: 'air_anim_session_new',
+    freeExport: 'air_anim_session_free',
+  }),
+});
+
+export const CORE_BOOTSTRAP_ABI_PROFILES = Object.freeze({
+  1: Object.freeze({
+    abi: 1,
+    abiVersion: CORE_ABI_VERSION,
+    namespaces: CORE_NAMESPACES,
+    namespaceCap: CORE_NAMESPACE_CAP,
+    namespacePrefix: CORE_NAMESPACE_PREFIX,
+    namespaceExports: CORE_NAMESPACE_EXPORTS,
+    namespaceAbiVersion: CORE_NAMESPACE_ABI_VERSION,
+    namespaceAbiExport: CORE_NAMESPACE_ABI_EXPORT,
+    namespaceSession: CORE_NAMESPACE_SESSION,
+  }),
+  2: Object.freeze({
+    abi: 2,
+    abiVersion: CORE_ABI_VERSION_V2,
+    namespaces: CORE_NAMESPACES_V2,
+    namespaceCap: CORE_NAMESPACE_CAP_V2,
+    namespacePrefix: CORE_NAMESPACE_PREFIX_V2,
+    namespaceExports: CORE_NAMESPACE_EXPORTS_V2,
+    namespaceAbiVersion: CORE_NAMESPACE_ABI_VERSION_V2,
+    namespaceAbiExport: CORE_NAMESPACE_ABI_EXPORT_V2,
+    namespaceSession: CORE_NAMESPACE_SESSION_V2,
+  }),
+});
+
+export function resolveBootstrapAbiProfile(abi) {
+  const key = abi === undefined || abi === null ? 1 : abi;
+  if (key !== 1 && key !== 2) {
+    fail(
+      CORE_BOOTSTRAP_ERROR.INVALID_OPTIONS,
+      `core-bootstrap: unsupported core ABI profile ${describeValue(abi)} (expected 1 or 2)`,
+      { key: 'abi' },
+    );
+  }
+  return CORE_BOOTSTRAP_ABI_PROFILES[key];
+}
 
 export const CORE_BOOTSTRAP_ERROR = Object.freeze({
   INVALID_OPTIONS: 'CORE_BOOTSTRAP_INVALID_OPTIONS',
@@ -345,7 +438,7 @@ function requireCoreFunction(exportsObj, name) {
   return result.value;
 }
 
-function probeCoreContract(exportsObj, providedMask) {
+function probeCoreContract(exportsObj, providedMask, profile) {
   const abiFn = requireCoreFunction(exportsObj, 'air_core_abi_version');
   const capsFn = requireCoreFunction(exportsObj, 'air_core_capabilities');
   let abiVersion;
@@ -358,14 +451,14 @@ function probeCoreContract(exportsObj, providedMask) {
       { exportName: 'air_core_abi_version', scope: 'core', cause: error },
     );
   }
-  if (typeof abiVersion !== 'number' || !Number.isInteger(abiVersion) || abiVersion !== CORE_ABI_VERSION) {
+  if (typeof abiVersion !== 'number' || !Number.isInteger(abiVersion) || abiVersion !== profile.abiVersion) {
     fail(
       CORE_BOOTSTRAP_ERROR.ABI_VERSION_MISMATCH,
-      `core-bootstrap: unsupported unified core ABI version ${describeValue(abiVersion)} (expected ${CORE_ABI_VERSION})`,
+      `core-bootstrap: unsupported unified core ABI version ${describeValue(abiVersion)} (expected ${profile.abiVersion})`,
       {
         scope: 'core',
         exportName: 'air_core_abi_version',
-        expected: CORE_ABI_VERSION,
+        expected: profile.abiVersion,
         actual: abiVersion,
       },
     );
@@ -382,7 +475,7 @@ function probeCoreContract(exportsObj, providedMask) {
   }
   let probeMask;
   try {
-    probeMask = validateCapabilities(rawMask);
+    probeMask = validateCapabilities(rawMask, { abi: profile.abi });
   } catch (error) {
     fail(
       CORE_BOOTSTRAP_ERROR.CAPABILITIES_INVALID,
@@ -400,7 +493,7 @@ function probeCoreContract(exportsObj, providedMask) {
   return Object.freeze({ abiFn, capsFn });
 }
 
-function validateCoreInternal(core) {
+function validateCoreInternal(core, profile) {
   if (core === null || typeof core !== 'object' || Array.isArray(core)) {
     fail(
       CORE_BOOTSTRAP_ERROR.INVALID_CORE,
@@ -442,7 +535,7 @@ function validateCoreInternal(core) {
   const rawCapabilities = readCoreField(core, 'capabilities');
   let capabilities;
   try {
-    capabilities = validateCapabilities(rawCapabilities);
+    capabilities = validateCapabilities(rawCapabilities, { abi: profile.abi });
   } catch (error) {
     fail(
       CORE_BOOTSTRAP_ERROR.CAPABILITIES_INVALID,
@@ -451,11 +544,11 @@ function validateCoreInternal(core) {
     );
   }
 
-  const coreProbes = probeCoreContract(exportsValue, capabilities);
+  const coreProbes = probeCoreContract(exportsValue, capabilities, profile);
   return { exports: exportsValue, memory: memoryValue, capabilities, coreProbes };
 }
 
-function normalizeRequireList(value) {
+function normalizeRequireList(value, profile) {
   if (value === undefined || value === null) return Object.freeze([]);
   let raw;
   if (typeof value === 'string') raw = [value];
@@ -469,10 +562,10 @@ function normalizeRequireList(value) {
   }
   const out = [];
   for (const item of raw) {
-    if (typeof item !== 'string' || !isKnownNamespace(item)) {
+    if (typeof item !== 'string' || !isKnownNamespace(item, { abi: profile.abi })) {
       fail(
         CORE_BOOTSTRAP_ERROR.UNKNOWN_NAMESPACE,
-        `core-bootstrap: options.require contains unknown namespace ${describeValue(item)} (expected one of: ${CORE_NAMESPACES.join(', ')})`,
+        `core-bootstrap: options.require contains unknown namespace ${describeValue(item)} (expected one of: ${profile.namespaces.join(', ')})`,
         { namespace: item },
       );
     }
@@ -483,7 +576,7 @@ function normalizeRequireList(value) {
 
 function normalizeOptions(optionsInput) {
   if (optionsInput === undefined || optionsInput === null) {
-    return Object.freeze({ require: Object.freeze([]) });
+    return Object.freeze({ require: Object.freeze([]), abi: 1 });
   }
   if (typeof optionsInput !== 'object' || Array.isArray(optionsInput)) {
     fail(
@@ -503,14 +596,23 @@ function normalizeOptions(optionsInput) {
     );
   }
   for (const key of keys) {
-    if (key !== 'require') {
+    if (key !== 'require' && key !== 'abi') {
       fail(
         CORE_BOOTSTRAP_ERROR.INVALID_OPTIONS,
-        `core-bootstrap: unknown option ${JSON.stringify(key)} (supported: require)`,
+        `core-bootstrap: unknown option ${JSON.stringify(key)} (supported: require, abi)`,
         { key },
       );
     }
   }
+  const abiRes = readProp(optionsInput, 'abi');
+  if (!abiRes.ok) {
+    fail(
+      CORE_BOOTSTRAP_ERROR.INVALID_OPTIONS,
+      `core-bootstrap: reading options.abi threw: ${errorMessage(abiRes.error)}`,
+      { key: 'abi', cause: abiRes.error },
+    );
+  }
+  const profile = resolveBootstrapAbiProfile(abiRes.value);
   const requireRes = readProp(optionsInput, 'require');
   if (!requireRes.ok) {
     fail(
@@ -519,20 +621,20 @@ function normalizeOptions(optionsInput) {
       { key: 'require', cause: requireRes.error },
     );
   }
-  return Object.freeze({ require: normalizeRequireList(requireRes.value) });
+  return Object.freeze({ require: normalizeRequireList(requireRes.value, profile), abi: profile.abi });
 }
 
-function buildNamespaceView(namespace, values, coreProbes, memory) {
+function buildNamespaceView(namespace, values, coreProbes, memory, profile) {
   const view = {};
-  for (const name of CORE_NAMESPACE_EXPORTS[namespace]) view[name] = values[name];
+  for (const name of profile.namespaceExports[namespace]) view[name] = values[name];
   view.air_core_abi_version = coreProbes.abiFn;
   view.air_core_capabilities = coreProbes.capsFn;
   view.memory = memory;
   return Object.freeze(view);
 }
 
-function validateClaimedNamespace(namespace, exportsObj, coreProbes, memory) {
-  const names = CORE_NAMESPACE_EXPORTS[namespace];
+function validateClaimedNamespace(namespace, exportsObj, coreProbes, memory, profile) {
+  const names = profile.namespaceExports[namespace];
   const values = {};
   const missing = [];
   for (const name of names) {
@@ -550,12 +652,12 @@ function validateClaimedNamespace(namespace, exportsObj, coreProbes, memory) {
   if (missing.length > 0) {
     fail(
       CORE_BOOTSTRAP_ERROR.NAMESPACE_EXPORTS_MISSING,
-      `core-bootstrap: namespace ${namespace} capability bit ${CORE_NAMESPACE_CAP[namespace]} is set but required exports are missing or not callable: ${missing.join(', ')}`,
-      { namespace, capabilityBit: CORE_NAMESPACE_CAP[namespace], missing },
+      `core-bootstrap: namespace ${namespace} capability bit ${profile.namespaceCap[namespace]} is set but required exports are missing or not callable: ${missing.join(', ')}`,
+      { namespace, capabilityBit: profile.namespaceCap[namespace], missing },
     );
   }
 
-  const abiVersionExport = CORE_NAMESPACE_ABI_EXPORT[namespace];
+  const abiVersionExport = profile.namespaceAbiExport[namespace];
   let abiVersionActual = null;
   if (abiVersionExport !== null) {
     let rawVersion;
@@ -568,7 +670,7 @@ function validateClaimedNamespace(namespace, exportsObj, coreProbes, memory) {
         { namespace, exportName: abiVersionExport, cause: error },
       );
     }
-    const expected = CORE_NAMESPACE_ABI_VERSION[namespace];
+    const expected = profile.namespaceAbiVersion[namespace];
     if (typeof rawVersion !== 'number' || !Number.isInteger(rawVersion) || rawVersion !== expected) {
       fail(
         CORE_BOOTSTRAP_ERROR.NAMESPACE_ABI_VERSION_MISMATCH,
@@ -579,7 +681,7 @@ function validateClaimedNamespace(namespace, exportsObj, coreProbes, memory) {
     abiVersionActual = rawVersion;
   }
 
-  const sessionSpec = CORE_NAMESPACE_SESSION[namespace];
+  const sessionSpec = profile.namespaceSession[namespace];
   let sessions = null;
   if (sessionSpec) {
     try {
@@ -601,22 +703,22 @@ function validateClaimedNamespace(namespace, exportsObj, coreProbes, memory) {
   return {
     abiVersionActual,
     sessions,
-    view: buildNamespaceView(namespace, values, coreProbes, memory),
+    view: buildNamespaceView(namespace, values, coreProbes, memory, profile),
   };
 }
 
-function unavailableDescriptor(namespace) {
-  const sessionSpec = CORE_NAMESPACE_SESSION[namespace];
+function unavailableDescriptor(namespace, profile) {
+  const sessionSpec = profile.namespaceSession[namespace];
   return Object.freeze({
     namespace,
-    prefix: CORE_NAMESPACE_PREFIX[namespace],
-    capabilityBit: CORE_NAMESPACE_CAP[namespace],
-    requiredExports: CORE_NAMESPACE_EXPORTS[namespace],
+    prefix: profile.namespacePrefix[namespace],
+    capabilityBit: profile.namespaceCap[namespace],
+    requiredExports: profile.namespaceExports[namespace],
     claimed: false,
     available: false,
     reason: 'capability-bit-not-set',
-    abiVersion: CORE_NAMESPACE_ABI_VERSION[namespace],
-    abiVersionExport: CORE_NAMESPACE_ABI_EXPORT[namespace],
+    abiVersion: profile.namespaceAbiVersion[namespace],
+    abiVersionExport: profile.namespaceAbiExport[namespace],
     abiVersionActual: null,
     sessionNamespace: sessionSpec ? sessionSpec.namespace : null,
     sessions: null,
@@ -630,9 +732,12 @@ function unavailableDescriptor(namespace) {
  * the core-level contract (ABI version probe, capability mask self-consistency
  * with `air_core_capabilities()`, shared memory identity). Returns a frozen
  * `{ exports, memory, capabilities }`; throws `CoreBootstrapError`.
+ * Options: `{ abi: 1|2 }` (default 1: abi 1 / caps 0x7e; 2: abi 2 / 0xffe).
  */
-export function validateBootstrapCore(core) {
-  const validated = validateCoreInternal(core);
+export function validateBootstrapCore(core, options) {
+  const opts = normalizeOptions(options);
+  const profile = resolveBootstrapAbiProfile(opts.abi);
+  const validated = validateCoreInternal(core, profile);
   return Object.freeze({
     exports: validated.exports,
     memory: validated.memory,
@@ -644,21 +749,22 @@ export function validateBootstrapCore(core) {
  * Bootstrap binding payloads for a loaded unified core.
  *
  * @param {{ exports: object, memory: object, capabilities: number }} core
- * @param {{ require?: string | string[] }} [options]
+ * @param {{ require?: string | string[], abi?: 1|2 }} [options]
  * @returns {Readonly<object>} bootstrap object with per-namespace descriptors
  *   and M113/M114 injection bindings.
  */
 export function bootstrapCore(core, options) {
   const opts = normalizeOptions(options);
-  const validated = validateCoreInternal(core);
+  const profile = resolveBootstrapAbiProfile(opts.abi);
+  const validated = validateCoreInternal(core, profile);
   const exportsObj = validated.exports;
   const memory = validated.memory;
   const mask = validated.capabilities;
 
   const parts = {};
-  for (const namespace of CORE_NAMESPACES) {
-    if ((mask & CORE_NAMESPACE_CAP[namespace]) !== 0) {
-      parts[namespace] = validateClaimedNamespace(namespace, exportsObj, validated.coreProbes, memory);
+  for (const namespace of profile.namespaces) {
+    if ((mask & profile.namespaceCap[namespace]) !== 0) {
+      parts[namespace] = validateClaimedNamespace(namespace, exportsObj, validated.coreProbes, memory, profile);
     }
   }
 
@@ -670,7 +776,7 @@ export function bootstrapCore(core, options) {
       exports: parts.style.view,
       memory,
       capabilities: mask,
-      sessionNamespace: CORE_NAMESPACE_SESSION.style.namespace,
+      sessionNamespace: profile.namespaceSession.style.namespace,
       sessions: parts.style.sessions,
     })
     : null;
@@ -686,44 +792,68 @@ export function bootstrapCore(core, options) {
       sessions: null,
     })
     : null;
+  const extraBindings = {};
+  for (const namespace of profile.namespaces) {
+    if (namespace === 'layout' || namespace === 'style' || namespace === 'render' || namespace === 'font') continue;
+    const part = parts[namespace];
+    extraBindings[namespace] = part
+      ? Object.freeze({
+        namespace,
+        exports: part.view,
+        memory,
+        capabilities: mask,
+        sessionNamespace: profile.namespaceSession[namespace]
+          ? profile.namespaceSession[namespace].namespace
+          : null,
+        sessions: part.sessions,
+      })
+      : null;
+  }
 
   const descriptors = {};
-  for (const namespace of CORE_NAMESPACES) {
+  for (const namespace of profile.namespaces) {
     const part = parts[namespace];
     if (!part) {
-      descriptors[namespace] = unavailableDescriptor(namespace);
+      descriptors[namespace] = unavailableDescriptor(namespace, profile);
       continue;
     }
     let binding = null;
     if (namespace === 'layout') binding = layoutBinding;
     else if (namespace === 'style') binding = styleBinding;
     else if (namespace === 'render') binding = renderBinding;
-    else binding = fontBinding;
+    else if (namespace === 'font') binding = fontBinding;
+    else binding = extraBindings[namespace] ?? null;
     descriptors[namespace] = Object.freeze({
       namespace,
-      prefix: CORE_NAMESPACE_PREFIX[namespace],
-      capabilityBit: CORE_NAMESPACE_CAP[namespace],
-      requiredExports: CORE_NAMESPACE_EXPORTS[namespace],
+      prefix: profile.namespacePrefix[namespace],
+      capabilityBit: profile.namespaceCap[namespace],
+      requiredExports: profile.namespaceExports[namespace],
       claimed: true,
       available: true,
       reason: null,
-      abiVersion: CORE_NAMESPACE_ABI_VERSION[namespace],
-      abiVersionExport: CORE_NAMESPACE_ABI_EXPORT[namespace],
+      abiVersion: profile.namespaceAbiVersion[namespace],
+      abiVersionExport: profile.namespaceAbiExport[namespace],
       abiVersionActual: part.abiVersionActual,
-      sessionNamespace: CORE_NAMESPACE_SESSION[namespace] ? CORE_NAMESPACE_SESSION[namespace].namespace : null,
+      sessionNamespace: profile.namespaceSession[namespace]
+        ? profile.namespaceSession[namespace].namespace
+        : null,
       sessions: part.sessions,
       exports: part.view,
       binding,
     });
   }
   const namespaces = Object.freeze(descriptors);
-  const bindings = Object.freeze({
+  const bindings = {
     layout: layoutBinding,
     style: styleBinding,
     renderPlan: renderBinding,
     runtime: runtimeBinding,
     font: fontBinding,
-  });
+  };
+  if (profile.abi === 2) {
+    for (const namespace of Object.keys(extraBindings)) bindings[namespace] = extraBindings[namespace];
+  }
+  Object.freeze(bindings);
 
   for (const namespace of opts.require) {
     const descriptor = namespaces[namespace];
@@ -742,12 +872,12 @@ export function bootstrapCore(core, options) {
   const rustOwnedArena = buildRustOwnedArenaMetadata(memory);
   const arena = rustOwnedArena;
 
-  const capabilitiesInfo = describeCapabilities(mask);
-  const namespaceKeys = CORE_NAMESPACES.slice();
+  const capabilitiesInfo = describeCapabilities(mask, { abi: profile.abi });
+  const namespaceKeys = profile.namespaces.slice();
 
   const bootstrap = {
     schema: CORE_BOOTSTRAP_SCHEMA,
-    abiVersion: CORE_ABI_VERSION,
+    abiVersion: profile.abiVersion,
     exports: exportsObj,
     memory,
     capabilities: mask,
@@ -757,15 +887,15 @@ export function bootstrapCore(core, options) {
     namespaces,
     bindings,
     canUse(namespace) {
-      return typeof namespace === 'string' && OWN.call(CORE_NAMESPACE_CAP, namespace)
-        && (mask & CORE_NAMESPACE_CAP[namespace]) !== 0;
+      return typeof namespace === 'string' && OWN.call(profile.namespaceCap, namespace)
+        && (mask & profile.namespaceCap[namespace]) !== 0;
     },
     isAvailable(namespace) {
-      return typeof namespace === 'string' && OWN.call(CORE_NAMESPACE_CAP, namespace)
+      return typeof namespace === 'string' && OWN.call(profile.namespaceCap, namespace)
         && namespaces[namespace].available;
     },
     requireBinding(namespace) {
-      if (typeof namespace !== 'string' || !OWN.call(CORE_NAMESPACE_CAP, namespace)) {
+      if (typeof namespace !== 'string' || !OWN.call(profile.namespaceCap, namespace)) {
         fail(
           CORE_BOOTSTRAP_ERROR.UNKNOWN_NAMESPACE,
           `core-bootstrap: unknown namespace ${describeValue(namespace)} (expected one of: ${namespaceKeys.join(', ')})`,
@@ -795,19 +925,25 @@ export function bootstrapCore(core, options) {
           sessionNamespace: descriptor.sessionNamespace,
         });
       }
+      const describedBindings = {
+        layout: Boolean(layoutBinding),
+        style: Boolean(styleBinding),
+        renderPlan: Boolean(renderBinding),
+        runtime: Boolean(runtimeBinding),
+        font: Boolean(fontBinding),
+      };
+      if (profile.abi === 2) {
+        for (const namespace of Object.keys(extraBindings)) {
+          describedBindings[namespace] = Boolean(extraBindings[namespace]);
+        }
+      }
       return Object.freeze({
         schema: CORE_BOOTSTRAP_SCHEMA,
-        abiVersion: CORE_ABI_VERSION,
+        abiVersion: profile.abiVersion,
         capabilities: mask,
         capabilitiesInfo,
         namespaces: Object.freeze(summary),
-        bindings: Object.freeze({
-          layout: Boolean(layoutBinding),
-          style: Boolean(styleBinding),
-          renderPlan: Boolean(renderBinding),
-          runtime: Boolean(runtimeBinding),
-          font: Boolean(fontBinding),
-        }),
+        bindings: Object.freeze(describedBindings),
       });
     },
   };

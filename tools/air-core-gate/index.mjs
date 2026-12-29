@@ -3,13 +3,22 @@
 // over shelling out to check-core.mjs.
 
 export {
+  ABI_PROFILES,
+  CAP_ANIM,
+  CAP_HIT_TEST,
+  CAP_RENDER_EXT,
+  CAP_SVG,
+  CAP_TEXT,
   EVIDENCE_LEVEL,
   EXIT_GATE_FAIL,
   EXIT_PASS,
   EXIT_STRUCTURAL_ERROR,
   EXPECTED_EXPORTS,
+  EXPECTED_EXPORTS_V2,
   EXPECTED_EXPORT_COUNT,
+  EXPECTED_EXPORT_COUNT_V2,
   GATE_SCHEMA,
+  KNOWN_CAPABILITIES_V2,
   WASM_MAGIC,
   WASM_VERSION,
   evaluateCoreGate,
@@ -18,6 +27,7 @@ export {
   normalizeExpectedList,
   parseExpectFileDocument,
   parseWasm,
+  resolveAbiProfile,
   sha256Hex,
   summarizeBytes,
 } from './core-gate.mjs';

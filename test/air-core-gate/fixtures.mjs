@@ -201,3 +201,24 @@ export const instr = {
 export function constReturnBody(value) {
   return [0x41, ...uleb(value), 0x0b];
 }
+
+// Signed-LEB i32.const body: correct for every positive value up to 2^31-1
+// (constReturnBody's unsigned uleb encoding turns 0x7e into -2 because bit 6
+// is the signed LEB sign bit).
+export function signedConstReturnBody(value) {
+  let v = value | 0;
+  const bytes = [];
+  for (;;) {
+    const byte = v & 0x7f;
+    v >>= 7;
+    const done = (v === 0 && (byte & 0x40) === 0) || (v === -1 && (byte & 0x40) !== 0);
+    bytes.push(done ? byte : byte | 0x80);
+    if (done) break;
+  }
+  return [0x41, ...bytes, 0x0b];
+}
+
+// Convenience slice of EXPORTED names for synthetic modules.
+export function exportName(entry) {
+  return entry.name;
+}

@@ -20,7 +20,6 @@ import {
 import {
   buildWasm,
   codeSection,
-  constReturnBody,
   customSection,
   datacountSection,
   exportSection,
@@ -28,6 +27,7 @@ import {
   headerBytes,
   memorySection,
   rawSection,
+  signedConstReturnBody,
   typeSection,
 } from './fixtures.mjs';
 
@@ -52,8 +52,8 @@ function passingWasm(overrides = {}) {
     globals: 2,
     valueReturningExports: ['air_core_abi_version', 'air_core_capabilities'],
     functionBodies: funcs.map((e) => {
-      if (e.name === 'air_core_abi_version') return constReturnBody(3);
-      if (e.name === 'air_core_capabilities') return constReturnBody(42);
+      if (e.name === 'air_core_abi_version') return signedConstReturnBody(1);
+      if (e.name === 'air_core_capabilities') return signedConstReturnBody(0x7e);
       return [0x0b]; // () -> (): bare end
     }),
     ...overrides,
@@ -303,11 +303,11 @@ test('M111 brotli twin: absent-auto passes, absent-required fails, corrupt fails
   assert.ok(corrupt.failures.some((f) => f.code === 'br-decompress-failed'));
 });
 
-test('M111 ABI probe: calls air_core_* on the synthetic module; bad returns fail', async () => {
+test('M111 ABI probe: calls air_core_* on the synthetic module; profile mismatch and bad returns fail', async () => {
   const funcs = passingExports().filter((e) => e.kind === 'function');
   const bodies = funcs.map((e) => {
-    if (e.name === 'air_core_abi_version') return constReturnBody(3);
-    if (e.name === 'air_core_capabilities') return constReturnBody(42);
+    if (e.name === 'air_core_abi_version') return signedConstReturnBody(1);
+    if (e.name === 'air_core_capabilities') return signedConstReturnBody(0x7e);
     return [0x0b];
   });
   const wasm = buildWasm({
@@ -318,11 +318,31 @@ test('M111 ABI probe: calls air_core_* on the synthetic module; bad returns fail
   });
   const ok = await evaluateCoreGate(wasm, { probeAbi: true });
   assert.equal(ok.pass, true, JSON.stringify(ok.failures));
-  assert.deepEqual(ok.abiProbe, { status: 'ok', abiVersion: 3, capabilities: 42, error: null });
+  assert.deepEqual(ok.abiProbe, { status: 'ok', abiVersion: 1, capabilities: 0x7e, error: null });
 
   const noProbe = await evaluateCoreGate(wasm, { probeAbi: false });
   assert.equal(noProbe.abiProbe, null);
   assert.equal(noProbe.checks.some((c) => c.name === 'abiProbe'), false);
+
+  // Probe values that disagree with the ABI v1 profile fail closed (abi/caps
+  // assertion); the static export set still matches so only the probe fails.
+  const mismatchBodies = funcs.map((e) => {
+    if (e.name === 'air_core_abi_version') return signedConstReturnBody(3);
+    if (e.name === 'air_core_capabilities') return signedConstReturnBody(42);
+    return [0x0b];
+  });
+  const mismatchWasm = buildWasm({
+    exports: passingExports(),
+    globals: 2,
+    valueReturningExports: ['air_core_abi_version', 'air_core_capabilities'],
+    functionBodies: mismatchBodies,
+  });
+  const mismatch = await evaluateCoreGate(mismatchWasm, { probeAbi: true });
+  assert.equal(mismatch.pass, false);
+  assert.equal(mismatch.abiProbe.status, 'abi-mismatch');
+  assert.equal(mismatch.abiProbe.abiVersion, 3);
+  assert.equal(mismatch.abiProbe.capabilities, 42);
+  assert.ok(mismatch.failures.some((f) => f.code === 'abi-probe:abi-mismatch'));
 
   // air_core_* missing -> probe reports missing-export and fails closed.
   const missing = passingExports().filter((e) => e.name !== 'air_core_abi_version');

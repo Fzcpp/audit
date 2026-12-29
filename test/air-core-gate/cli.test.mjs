@@ -9,7 +9,7 @@ import { brotliCompressSync } from 'node:zlib';
 
 import { EXPECTED_EXPORTS } from '../../tools/air-core-gate/core-gate.mjs';
 import { parseArgs } from '../../tools/air-core-gate/check-core.mjs';
-import { buildWasm, constReturnBody } from './fixtures.mjs';
+import { buildWasm, signedConstReturnBody } from './fixtures.mjs';
 
 const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
 const AUDIT_DIR = path.resolve(TEST_DIR, '..', '..');
@@ -27,8 +27,8 @@ function passingWasm() {
     globals: 2,
     valueReturningExports: ['air_core_abi_version', 'air_core_capabilities'],
     functionBodies: funcs.map((e) => {
-      if (e.name === 'air_core_abi_version') return constReturnBody(1);
-      if (e.name === 'air_core_capabilities') return constReturnBody(7);
+      if (e.name === 'air_core_abi_version') return signedConstReturnBody(1);
+      if (e.name === 'air_core_capabilities') return signedConstReturnBody(0x7e);
       return [0x0b];
     }),
   });
@@ -54,13 +54,13 @@ test('M111 CLI happy path: exit 0, JSON report matches stdout summary, probe val
     assert.equal(r.status, 0, `${r.stdout}\n${r.stderr}`);
     assert.match(r.stdout, /\[air-core-gate\] schema=air-core-gate-report\/1/);
     assert.match(r.stdout, /pass=true/);
-    assert.match(r.stdout, /abiProbe status=ok abiVersion=1 capabilities=7/);
+    assert.match(r.stdout, /abiProbe status=ok abiVersion=1 capabilities=126/);
 
     const report = JSON.parse(fs.readFileSync(jsonOut, 'utf8'));
     assert.equal(report.pass, true);
     assert.equal(report.input.bytes, wasm.length);
     assert.equal(report.brTwin.status, 'ok');
-    assert.deepEqual(report.abiProbe, { status: 'ok', abiVersion: 1, capabilities: 7, error: null });
+    assert.deepEqual(report.abiProbe, { status: 'ok', abiVersion: 1, capabilities: 0x7e, error: null });
     // No absolute paths / timestamps leak into the deterministic report.
     const raw = fs.readFileSync(jsonOut, 'utf8');
     assert.equal(raw.includes(dir), false);
