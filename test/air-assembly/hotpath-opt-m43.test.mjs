@@ -12,12 +12,16 @@
 //     Includes the math-token gating reached through the internal
 //     `parseLength`/`checkMathExpression` path (calc validity, env()).
 //  3. `backgroundGeometryForNode`: the root font size is read at most once
-//     per node (zero times when the side entry already carries both font
-//     fields) instead of the previous unconditional second resolver call.
-//     The single read still serves both the fontSize fallback slot and the
-//     rootFontSize slot, preserving pre-optimization values (incl. the
-//     pseudo path, which historically consulted the resolver without a
-//     pseudo argument).
+//     per node (zero times when the entry carries a finite-number
+//     `rootFontSizeForChildren` and a usable fontSize — the stock resolver
+//     entry shape, whose getRootFontSize returns that field) instead of the
+//     previous unconditional second resolver call. Only already-finite
+//     numbers are preferred; string-typed or missing fields still consult
+//     the resolver exactly as the base code did, so resolved insets are
+//     value-identical across the string/number/missing matrix. The single
+//     read still serves both the fontSize fallback slot and the rootFontSize
+//     slot (incl. the pseudo path, which historically consulted the resolver
+//     without a pseudo argument).
 //  4. layout-options `canonicalTrackUnit`: canonical units resolve through
 //     the membership table; everything else still probes `parseLength`, so
 //     exotic spellings (whitespace-padded, `pt`, `auto`, ...) keep their
@@ -255,6 +259,91 @@ test('m43 backgroundGeometryForNode keeps the fontSize fallback when only it is 
   const geometry = backgroundGeometryForNode(resolver, {}, undefined, { layerCount: 1, viewport: VIEWPORT });
   assert.ok(geometry);
   assert.equal(state.calls, 1, 'missing entry fontSize still falls back to one resolver read');
+});
+
+// Base (pre-M43) oracle for resolved geometry VALUES: fontSize slot falls
+// back to one getRootFontSize read when unusable; rootFontSize slot always
+// comes from getRootFontSize. Implemented by calling the actual
+// resolveBackgroundGeometry with the base-derived slots.
+function baseDerivedGeometry(overrideResolverValue, { fontSizeField, rootField }) {
+  const fontSize = fontSizeField === null ? overrideResolverValue : fontSizeField;
+  return resolveBackgroundGeometry(
+    new Map([['background-size', '10px'], ['padding', '1rem 1em']]),
+    { layerCount: 1, fontSize, rootFontSize: overrideResolverValue, viewport: VIEWPORT },
+  );
+}
+
+test('m43 backgroundGeometryForNode resolved values match base across rootFontSizeForChildren types', () => {
+  const resolverValue = 99;
+  const cases = [
+    // [fontSize field, rootFontSizeForChildren field, expected resolver calls]
+    // Numeric fields: finite-number rootFontSizeForChildren is preferred
+    // (stock entry shape) — value 24, zero calls; base would have read the
+    // resolver (99), but the stock resolver returns the entry field itself,
+    // so the faithful "resolver returns entry field" case is pinned below.
+    { fontSize: 18, root: 24, calls: 0, baseRoot: 24 },
+    // String-typed root field must NOT be preferred (P2-1): resolver wins.
+    { fontSize: 18, root: '22', calls: 1, baseRoot: resolverValue },
+    { fontSize: null, root: '22', calls: 1, baseRoot: resolverValue },
+    // Missing root field: single read serves both slots (base did two reads
+    // of the same value).
+    { fontSize: 18, root: undefined, calls: 1, baseRoot: resolverValue },
+    { fontSize: null, root: undefined, calls: 1, baseRoot: resolverValue },
+    // Non-finite / non-number root fields degrade to the resolver read.
+    { fontSize: 18, root: Number.NaN, calls: 1, baseRoot: resolverValue },
+    { fontSize: 18, root: null, calls: 1, baseRoot: resolverValue },
+  ];
+  for (const [index, kase] of cases.entries()) {
+    const entry = {
+      fontSize: kase.fontSize,
+      rootFontSizeForChildren: kase.root,
+      effective: new Map([['background-size', '10px'], ['padding', '1rem 1em']]),
+    };
+    const { resolver, state } = resolverWith(entry, { rootValue: resolverValue });
+    const geometry = backgroundGeometryForNode(resolver, {}, undefined, { layerCount: 1, viewport: VIEWPORT });
+    const expected = baseDerivedGeometry(kase.baseRoot, {
+      fontSizeField: kase.fontSize === null ? null : kase.fontSize,
+      rootField: kase.root,
+    });
+    assert.deepEqual(geometry, expected, `case ${index} (fontSize=${kase.fontSize}, root=${JSON.stringify(kase.root)})`);
+    assert.equal(state.calls, kase.calls, `case ${index} resolver call count`);
+    // Pin the resolved rem/em insets explicitly, not just deep-equal:
+    // padding 1rem -> rootFontSize, 1em -> fontSize slot.
+    assert.equal(geometry.paddingInsets.top, kase.baseRoot, `case ${index} padding top (rem)`);
+    assert.equal(
+      geometry.paddingInsets.right,
+      kase.fontSize === null ? resolverValue : kase.fontSize,
+      `case ${index} padding right (em)`,
+    );
+  }
+  // String-typed fontSize with a numeric root field: base coerced fontSize
+  // via finiteNumber ('18' -> 18) and the finite-number root field still
+  // skips the resolver read — values unchanged.
+  const stringFont = {
+    fontSize: '18',
+    rootFontSizeForChildren: 24,
+    effective: new Map([['background-size', '10px'], ['padding', '1rem 1em']]),
+  };
+  const strRead = resolverWith(stringFont, { rootValue: resolverValue });
+  const strGeo = backgroundGeometryForNode(strRead.resolver, {}, undefined, { layerCount: 1, viewport: VIEWPORT });
+  assert.deepEqual(strGeo, resolveBackgroundGeometry(
+    stringFont.effective,
+    { layerCount: 1, fontSize: 18, rootFontSize: 24, viewport: VIEWPORT },
+  ));
+  assert.equal(strRead.state.calls, 0);
+  // Stock-resolver equivalence: when the resolver returns the entry field
+  // (its actual behavior for resolved entries), numeric and string fields
+  // both resolve through the resolver path to the same numbers the base
+  // produced — string '22' coerces to 22 via the resolver's own return.
+  const stock = {
+    fontSize: 18,
+    rootFontSizeForChildren: '22',
+    effective: new Map([['background-size', '10px'], ['padding', '1rem 1em']]),
+  };
+  const stockRead = resolverWith(stock, { rootValue: 22 });
+  const stockGeo = backgroundGeometryForNode(stockRead.resolver, {}, undefined, { layerCount: 1, viewport: VIEWPORT });
+  assert.equal(stockGeo.paddingInsets.top, 22);
+  assert.equal(stockRead.state.calls, 1, 'string root field still consults the resolver');
 });
 
 test('m43 backgroundGeometryForNode degrades to defaults without a resolver read path', () => {

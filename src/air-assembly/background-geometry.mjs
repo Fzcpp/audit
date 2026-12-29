@@ -487,10 +487,16 @@ export function backgroundGeometryForNode(resolver, node, pseudoElement, ctx = {
     // per frame (once as the fontSize fallback, once unconditionally for
     // rootFontSize). The stock resolver re-resolves the node on each call;
     // a single read is byte-identical because both slots received the same
-    // value when the fallback fired, and the entry-field read below covers
-    // the non-fallback case without a resolver call.
+    // value when the fallback fired. When the entry carries an already
+    // finite-number `rootFontSizeForChildren` (the stock entry shape), that
+    // field stands in for the unconditional root read — the stock resolver's
+    // `getRootFontSize` returns exactly `entry.rootFontSizeForChildren` for
+    // an already-resolved (side) entry, so skipping the call preserves the
+    // value. Non-number fields (incl. numeric strings) are NOT preferred:
+    // they fall through to the resolver read below, exactly as the base code.
     let fontSize = finiteNumber(safeGet(entry, 'fontSize').value);
-    let rootFontSize = finiteNumber(safeGet(entry, 'rootFontSizeForChildren').value);
+    const rootField = safeGet(entry, 'rootFontSizeForChildren').value;
+    let rootFontSize = (typeof rootField === 'number' && Number.isFinite(rootField)) ? rootField : null;
     if (rootFontSize === null && typeof resolver.getRootFontSize === 'function') {
       const root = safeCall(resolver.getRootFontSize, resolver, [node, { viewport: ctx.viewport }]);
       rootFontSize = root.ok ? finiteNumber(root.value) : null;
