@@ -942,3 +942,133 @@ test('M315 pseudo input shapes: resolver function pre-pass visits elements once,
     ]);
   });
 });
+
+test('M315 pseudo background-clip:text: non-transparent background color fails closed; gradient sources fail feature 27 regardless of fill (P1-1)', () => {
+  const makeRules = (pseudoDecls) => [
+    { selector: '.card', declarations: { 'background-color': 'rgb(10, 20, 30)', width: '100px', height: '40px' } },
+    { selector: '.card::before', declarations: { content: '"x"', ...pseudoDecls } },
+  ];
+  const layout = { pseudoBoxes: { '2:::before': { x: 12, y: 22, width: 40, height: 20 } }, contents: { '2:::before': '"x"' } };
+  withAdapters(({ v3 }) => {
+    // JS suppresses every background paint under clip:text (background color
+    // becomes a transparent border box, gradient layers are metadata-only);
+    // the kernel box path cannot reproduce JS's transparent border box, so a
+    // non-transparent background color fails closed (solid fill and no fill).
+    for (const decls of [
+      { 'background-color': 'rgb(255, 0, 0)', 'background-clip': 'text', '-webkit-text-fill-color': 'rgb(1, 2, 3)' },
+      { 'background-color': 'rgb(255, 0, 0)', 'background-clip': 'text' },
+    ]) {
+      const fixture = makeFixture(makeRules(decls), layout);
+      const jsPlan = buildRenderPlan(fixture.input);
+      const jsPseudo = jsPlan.items.filter((item) => item.pseudo);
+      assert.ok(jsPseudo.filter((item) => item.role !== 'pseudo-content')
+        .every((item) => item.role !== 'background' && item.role !== 'gradient' && item.color[3] === 0 && item.borderWidth === 0),
+      'JS emits no visible pseudo background under clip:text');
+      assert.ok(jsPseudo.some((item) => item.role === 'pseudo-content'), 'JS placeholder present');
+      expectCoreError(
+        () => v3.buildPlan(fixture.input),
+        RENDER_PLAN_CORE_ERROR.STAGING_UNSUPPORTED_TEXT,
+        (err) => err.reason === 'background-clip-text-background-color' && err.nodeId === 2 && err.pseudo === '::before',
+      );
+    }
+    // Any gradient source under clip:text sets pseudo bit 7 (feature 27)
+    // regardless of a solid or transparent text fill.
+    for (const decls of [
+      {
+        'background-image': 'linear-gradient(90deg, rgb(255, 0, 0), rgb(0, 0, 255))',
+        'background-clip': 'text',
+        '-webkit-text-fill-color': 'rgb(1, 2, 3)',
+      },
+      {
+        'background-image': 'linear-gradient(90deg, rgb(255, 0, 0), rgb(0, 0, 255))',
+        'background-clip': 'text',
+        '-webkit-text-fill-color': 'transparent',
+      },
+    ]) {
+      const fixture = makeFixture(makeRules(decls), layout);
+      const jsPlan = buildRenderPlan(fixture.input);
+      assert.ok(jsPlan.items.filter((item) => item.pseudo)
+        .every((item) => item.role !== 'gradient' && item.role !== 'background'),
+      'JS emits no pseudo gradient/background item under clip:text');
+      expectCoreError(
+        () => v3.buildPlan(fixture.input),
+        RENDER_PLAN_CORE_ERROR.KERNEL_UNSUPPORTED_FEATURE,
+        (err) => err.feature === RENDER_PLAN_CORE_FEATURE.PSEUDO_TEXT_GRADIENT
+          && err.featureName === 'pseudo-text-gradient'
+          && err.nodeId === 2,
+      );
+    }
+    // Transparent background color + clip:text + solid fill stays representable.
+    const transparentBg = makeFixture(makeRules({
+      'background-color': 'transparent',
+      'background-clip': 'text',
+      '-webkit-text-fill-color': 'rgb(1, 2, 3)',
+    }), layout);
+    const transparentResult = assertCoreParity(v3, transparentBg.input, 'pseudo clip:text transparent bg');
+    assert.equal(transparentResult.out.items.filter((item) => item.role === 'background' && item.pseudo).length, 0);
+  });
+});
+
+test('M315 pseudo display:none rows skip pre-scan, providers, run staging and reattachment meta (P2-1)', () => {
+  const providerCalls = [];
+  const extrasCalls = [];
+  const fixture = makeFixture([
+    { selector: '.card', declarations: { 'background-color': 'rgb(10, 20, 30)', width: '100px', height: '40px' } },
+    {
+      selector: '.card::before',
+      declarations: {
+        content: '"x"',
+        display: 'none',
+        'background-image': 'url(https://example.com/a.png)',
+        animation: 'spin 1s linear infinite',
+      },
+    },
+  ], {
+    pseudoBoxes: { '2:::before': { x: 12, y: 22, width: 40, height: 20 } },
+    contents: { '2:::before': '"x"' },
+    provider: (node) => {
+      providerCalls.push(node.pseudo);
+      return null;
+    },
+    pseudoExtras: (node, pseudo) => {
+      if (node.nodeId === 2 && pseudo === '::before') {
+        extrasCalls.push(pseudo);
+        return { outline: '1px solid rgb(255, 0, 0)' };
+      }
+      return undefined;
+    },
+  });
+  assert.notEqual(fixture.resolver.getStyleRecordV2(fixture.card, '::before')[116], 0, 'hidden pseudo row carries word 116');
+  withAdapters(({ v3, v2 }) => {
+    for (const adapter of [v3, v2]) {
+      const input = { ...fixture.input, keyframesOf: () => null, animationTimeMs: 100 };
+      providerCalls.length = 0;
+      extrasCalls.length = 0;
+      const out = adapter.buildPlan(input);
+      assert.deepEqual(providerCalls, [], 'hidden pseudo text provider not called');
+      assert.deepEqual(extrasCalls, [], 'hidden pseudo box-extras provider not called');
+      const jsPlan = buildRenderPlan(input);
+      assert.equal(out.items.filter((item) => item.pseudo).length, 0, 'hidden pseudo stages no items');
+      assert.equal(jsPlan.items.filter((item) => item.pseudo).length, 0, 'JS skips display:none pseudo');
+      assert.equal(out.itemCount, jsPlan.items.length, 'element-only item parity');
+      assert.equal(out.stats.pseudoNodes, 1, 'hidden pseudo node row still staged for kernel style decode');
+    }
+  });
+});
+
+test('M315 pseudo duplicate same-origin+pseudo descriptors keep per-descriptor placeholder text (P2-2)', () => {
+  const fixture = makeFixture([
+    { selector: '.card', declarations: { 'background-color': 'rgb(10, 20, 30)', width: '100px', height: '40px' } },
+    { selector: '.card::before', declarations: { content: '"none"', 'background-color': 'rgb(255, 0, 0)' } },
+  ], { pseudoBoxes: {} });
+  const record = fixture.resolver.resolvePseudo(fixture.card, '::before', { viewport: VP });
+  const descriptors = [
+    { originNode: fixture.card, pseudo: '::before', style: record, layoutBox: { x: 12, y: 22, width: 20, height: 10 }, content: '"first"', order: 0 },
+    { originNode: fixture.card, pseudo: '::before', style: record, layoutBox: { x: 12, y: 22, width: 20, height: 10 }, content: '"second"', order: 1 },
+  ];
+  withAdapters(({ v3 }) => {
+    const { out } = assertCoreParity(v3, { ...fixture.input, pseudoElements: descriptors }, 'pseudo duplicate meta');
+    assert.deepEqual(out.items.filter((item) => item.role === 'pseudo-content').map((item) => item.text), ['first', 'second']);
+    assert.deepEqual(out.plan.boxes.filter((box) => box.role === 'pseudo-content').map((box) => box.text), ['first', 'second']);
+  });
+});

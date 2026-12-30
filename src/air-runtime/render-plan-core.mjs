@@ -75,15 +75,27 @@
  *     the text provider called with the synthetic text node and the pseudo
  *     content box (border box inset by border + padding widths); run rect
  *     fallback is the content box and run/glyph row meta words stay zero
- *     (kernel `allow_run_meta = false`). A pseudo style textExtras row (word
- *     117) whose fill would be applied by the kernel while the JS pseudo path
- *     ignores it (no `background-clip: text`) is masked: fill-only rows drop
- *     the staged ref word, stroke+fill rows fail closed
- *     (`STAGING_UNSUPPORTED_TEXT` `pseudo-text-fill-stroke`). Pseudo items
- *     decode with JS-compatible `pseudo` (`'::before'`/`'::after'`),
+ *     (kernel `allow_run_meta = false`). `background-clip: text` pseudo rows:
+ *     any gradient source (textGradient, legacy gradRef, gradient background
+ *     layers) sets bit 7 (feature 27) regardless of a solid fill; non-gradient
+ *     background layers and a non-transparent background color fail closed in
+ *     pre-scan (`background-clip-text-layers` /
+ *     `background-clip-text-background-color`) because JS suppresses
+ *     background paint under clip:text while the kernel box path cannot
+ *     reproduce JS's transparent border box. A `display: none` pseudo row is
+ *     staged for kernel style decode only and skips pre-scan, providers,
+ *     flags, content runs and reattachment meta after normalization. A pseudo
+ *     style textExtras row (word 117) whose fill would be applied by the
+ *     kernel while the JS pseudo path ignores it (no `background-clip: text`)
+ *     is masked: fill-only rows drop the staged ref word, stroke+fill rows
+ *     fail closed (`STAGING_UNSUPPORTED_TEXT` `pseudo-text-fill-stroke`).
+ *     Pseudo items decode with JS-compatible `pseudo` (`'::before'`/`'::after'`),
  *     `placeholder: true`, reattached placeholder text / fontSize /
- *     letterSpacing, `pseudo-content` box/textRuns/selection mirrors and
- *     pseudo-keyed text-shadow meta.
+ *     letterSpacing (duplicate same-origin+pseudo descriptors consume a
+ *     per-content-rect FIFO list), `pseudo-content` box/textRuns/selection
+ *     mirrors and pseudo-keyed text-shadow meta (keyed by opacity; conflicting
+ *     duplicate descriptor layers mark the key ambiguous and fall back to the
+ *     kernel text-shadow table row).
  *   - M268 S2c text metadata: text decoration / selection / ellipsis /
  *     background-clip:text gradient fill are staged as descriptor rows
  *     appended to the styles input table (magic 0x53430000 | kind 1..5;
@@ -2948,22 +2960,6 @@ function collectResolverPseudoEntriesAdapter(rootRec, resolverFn, bucketsByNode,
     if (origin && typeof origin === 'object') return nodeIdOf(origin);
     return -1;
   };
-  function registerSeen(origin, mask) {
-    let seenMap;
-    let key;
-    if (origin && typeof origin === 'object') {
-      const id = nodeIdOfOrigin(origin);
-      if (id >= 0) { seenMap = seenById; key = id; }
-      else { seenMap = seenByObject; key = origin; }
-    } else {
-      seenMap = seenById;
-      key = origin;
-    }
-    const seenMask = seenMap.get(key) || 0;
-    if (seenMask & mask) return false;
-    seenMap.set(key, seenMask | mask);
-    return true;
-  }
   function considerDescriptor(raw, visitNode, queriedId, fallbackOrigin, forcedPseudo) {
     let origin = raw.originNode === undefined && raw.origin === undefined
       ? fallbackOrigin
@@ -3117,8 +3113,23 @@ function layerListHasGradientAdapter(layers) {
   return false;
 }
 
-function pseudoItemMetaKey(nodeId, pseudoCode, rect) {
-  return `${nodeId}:${pseudoCode}:${f32Bits(rect[0])}:${f32Bits(rect[1])}:${f32Bits(rect[2])}:${f32Bits(rect[3])}`;
+function pseudoItemMetaKey(nodeId, pseudoCode, opacity, rect) {
+  return `${nodeId}:${pseudoCode}:${f32Bits(opacity)}:${f32Bits(rect[0])}:${f32Bits(rect[1])}:${f32Bits(rect[2])}:${f32Bits(rect[3])}`;
+}
+
+function textShadowLayersEqual(a, b) {
+  if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    const la = a[i];
+    const lb = b[i];
+    if (!la || !lb) return false;
+    if (la.x !== lb.x || la.y !== lb.y || la.blur !== lb.blur) return false;
+    if (!Array.isArray(la.color) || !Array.isArray(lb.color) || la.color.length !== lb.color.length) return false;
+    for (let k = 0; k < la.color.length; k += 1) {
+      if (la.color[k] !== lb.color[k]) return false;
+    }
+  }
+  return true;
 }
 
 function hasAnimationSamplingInput(input) {
@@ -3763,6 +3774,25 @@ export function preparePlanInput(input, env = {}) {
     return lists.slice().sort((a, b) => (a.order - b.order) || (a.sequence - b.sequence));
   }
 
+  function setPseudoTextShadowMeta(metaKey, meta) {
+    if (!pseudoTextShadowMeta.has(metaKey)) {
+      pseudoTextShadowMeta.set(metaKey, meta);
+      return;
+    }
+    const existing = pseudoTextShadowMeta.get(metaKey);
+    if (existing === null) return;
+    // Duplicate same-origin+pseudo descriptors with conflicting shadow meta
+    // cannot be disambiguated per item row; mark ambiguous so decode falls
+    // back to the kernel table row instead of reattaching the wrong layers.
+    if (existing.opacity === meta.opacity && textShadowLayersEqual(existing.layers, meta.layers)) return;
+    pseudoTextShadowMeta.set(metaKey, null);
+  }
+  function appendPseudoItemMeta(metaKey, meta) {
+    const list = pseudoItemMeta.get(metaKey);
+    if (list) list.push(meta);
+    else pseudoItemMeta.set(metaKey, [meta]);
+  }
+
   function stagePseudo(originRec, entry) {
     const pseudo = entry.pseudo;
     const pseudoCode = pseudo === PSEUDO_BEFORE ? 1 : 2;
@@ -3781,6 +3811,39 @@ export function preparePlanInput(input, env = {}) {
       row: styleInfoRaw.row,
       originalRow: styleInfoRaw.original,
     };
+    const v2Ctx = styleInfo.originalRow ? { words: styleInfo.originalRow, tables: tablesV2 } : undefined;
+    // P2-1: display:none pseudo rows mirror JS visitPseudo / kernel
+    // visit_pseudo — only the decoded style row matters; skip the fail-closed
+    // pre-scan, extras/background providers, provider/run staging and
+    // reattachment meta after normalization (checked without extras).
+    const normalizedNoExtras = safeNormalize(entry.rawStyle, null, v2Ctx);
+    if (normalizedNoExtras.display === DISPLAY_NONE) {
+      const pseudoIndex = nodes.length;
+      const rec = {
+        index: pseudoIndex,
+        node: null,
+        nodeId: originNodeId,
+        kind: 2,
+        parentIndex: originRec.index,
+        styleRowIndex: styleInfo.index,
+        stagedRow: styleInfo.row,
+        originalRow: styleInfo.originalRow,
+        runRow: 0xffffffff,
+        rect: entry.layoutBox,
+        hasRect: entry.layoutBox !== null,
+        extraClip: entry.clipRect,
+        pseudoCode,
+        pseudo,
+        pseudoFlags: 0,
+        hasContent: false,
+        children: [],
+        normalized: normalizedNoExtras,
+        accumulatedOpacity: clamp01(originRec.accumulatedOpacity * normalizedNoExtras.opacity),
+      };
+      nodes.push(rec);
+      stats.pseudoNodes += 1;
+      return rec;
+    }
     if (animationSamplingActive && (styleInfo.originalRow[116] >>> 0) !== 0) {
       failPreScan(
         `render-plan core staging requires host-sampled styles; pseudo ${pseudo} of node ${originNodeId} carries animation/transition side rows (word 116) with active sampling inputs`,
@@ -3791,7 +3854,6 @@ export function preparePlanInput(input, env = {}) {
     const extras = entry.boxExtras !== undefined && entry.boxExtras !== null
       ? entry.boxExtras
       : readPseudoBoxExtras(originNode, pseudo);
-    const v2Ctx = styleInfo.originalRow ? { words: styleInfo.originalRow, tables: tablesV2 } : undefined;
     const normalizedBase = safeNormalize(entry.rawStyle, extras, v2Ctx);
     const normalizedStyle = Array.isArray(entry.backgroundLayers)
       ? { ...normalizedBase, backgroundLayers: entry.backgroundLayers }
@@ -3833,7 +3895,29 @@ export function preparePlanInput(input, env = {}) {
       || layerListHasGradientAdapter(entry.backgroundLayers)
       || layerListHasGradientAdapter(providerPseudoLayers),
     );
-    if (clipText && !fillDeclared && gradientSource) pseudoFlags |= 128;
+    // P1-1: JS suppresses all background paint under background-clip:text
+    // (background color, gradient layers, legacy gradient ref). Pseudo
+    // contract 5/6: any gradient source fails closed via bit 7 / feature 27
+    // regardless of a solid text fill; non-gradient background layers and a
+    // non-transparent background color cannot be reproduced by the kernel
+    // box path (JS emits a transparent border box) and fail closed here,
+    // mirroring the element `background-clip-text-layers` decision.
+    if (clipText) {
+      if (gradientSource) {
+        pseudoFlags |= 128;
+      } else {
+        const hasLayers = (Array.isArray(normalizedStyle.backgroundLayers) && normalizedStyle.backgroundLayers.length > 0)
+          || (Array.isArray(entry.backgroundLayers) && entry.backgroundLayers.length > 0)
+          || (Array.isArray(providerPseudoLayers) && providerPseudoLayers.length > 0);
+        if (hasLayers) {
+          failText(originNodeId, 'background-clip-text-layers', { pseudo });
+        }
+        const bgColor = Array.isArray(normalizedStyle.bgColor) ? normalizedStyle.bgColor : null;
+        if (bgColor && bgColor[3] > 0) {
+          failText(originNodeId, 'background-clip-text-background-color', { pseudo });
+        }
+      }
+    }
     const baseRect = entry.layoutBox !== null ? entry.layoutBox : originRec.rect;
     const rectValid = Boolean(baseRect && baseRect.w > 0 && baseRect.h > 0);
     const content = entry.content;
@@ -3935,15 +4019,15 @@ export function preparePlanInput(input, env = {}) {
         contentRect.w,
         contentRect.h,
       ];
-      pseudoItemMeta.set(pseudoItemMetaKey(originNodeId, pseudoCode, screen), {
+      appendPseudoItemMeta(pseudoItemMetaKey(originNodeId, pseudoCode, accumulatedOpacity, screen), {
         text: content,
         fontSize: normalizedStyle.fontSize,
         letterSpacing: normalizedStyle.letterSpacing,
       });
     }
     if (Array.isArray(normalizedStyle.textShadowRef) && normalizedStyle.textShadowRef.length > 0) {
-      const metaKey = `${originNodeId}:${pseudoCode}`;
-      pseudoTextShadowMeta.set(metaKey, {
+      const metaKey = `${originNodeId}:${pseudoCode}:${f32Bits(accumulatedOpacity)}`;
+      setPseudoTextShadowMeta(metaKey, {
         opacity: accumulatedOpacity,
         layers: normalizedStyle.textShadowRef,
       });
@@ -4385,7 +4469,7 @@ function decodeKernelOutputs(out) {
     let layers = null;
     const pcode = pseudoCodeOfItem(item);
     const meta = pcode !== 0
-      ? (pseudoTextShadowMeta ? pseudoTextShadowMeta.get(`${item.nodeId}:${pcode}`) : null)
+      ? (pseudoTextShadowMeta ? pseudoTextShadowMeta.get(`${item.nodeId}:${pcode}:${f32Bits(item.opacity)}`) : null)
       : (textShadowMeta ? textShadowMeta.get(item.nodeId) : null);
     if (meta && Array.isArray(meta.layers) && meta.layers.length > 0) {
       const rebuilt = [];
@@ -4527,14 +4611,22 @@ function decodeKernelOutputs(out) {
   }
   // Pseudo placeholder items carry the resolved content string (the 72-float
   // row has no string slot); reattach text / fontSize / letterSpacing so the
-  // decoded item and box mirror match the JS plan shape.
+  // decoded item and box mirror match the JS plan shape. Duplicate same-origin
+  // + pseudo descriptors with the same content-box rect consume their staged
+  // descriptors in emission order (per-key cursor).
+  const pseudoItemMetaCursor = new Map();
   for (let i = 0; i < items.length; i += 1) {
     const item = items[i];
     if (item.kind !== RENDER_KIND.BOX || item.role !== 'pseudo-content') continue;
     item.placeholder = true;
-    const meta = pseudoItemMeta
-      ? pseudoItemMeta.get(pseudoItemMetaKey(item.nodeId, pseudoCodeOfItem(item), item.rect))
-      : null;
+    const key = pseudoItemMeta ? pseudoItemMetaKey(item.nodeId, pseudoCodeOfItem(item), item.opacity, item.rect) : null;
+    const metaList = pseudoItemMeta ? pseudoItemMeta.get(key) : null;
+    let meta = null;
+    if (Array.isArray(metaList) && metaList.length > 0) {
+      const cursor = pseudoItemMetaCursor.get(key) || 0;
+      meta = metaList[Math.min(cursor, metaList.length - 1)];
+      pseudoItemMetaCursor.set(key, cursor + 1);
+    }
     if (meta) {
       item.text = meta.text;
       item.fontSize = meta.fontSize;
