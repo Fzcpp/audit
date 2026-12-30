@@ -279,6 +279,7 @@ function makeScene({ align, letterSpacing = 0, containerX, containerW, blockY = 
   const fontEngine = createFontEngine(atlas, log);
   const frames = [];
   const runtime = createAirRuntime({
+    renderPlanMode: 'js',
     styleResolver: {
       resolveTree: () => ({ styles, sideTables: { fontFamilies: ['Arial'] } }),
       resolveNode: (node) => (node.nodeType === 3 ? (styles.get(node.parentNode) || styles.get(node) || null) : styles.get(node) || null),

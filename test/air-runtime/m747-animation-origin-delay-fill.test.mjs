@@ -148,6 +148,7 @@ function makeRuntimeHarness(initialStyle) {
     getKeyframes: (name) => resolver.getKeyframes(name),
   };
   const runtime = createAirRuntime({
+    renderPlanMode: 'js',
     styleResolver,
     layoutEngine: { layoutTree: () => ({ layoutOf: (n) => boxes.get(n) || null }) },
     renderer: {

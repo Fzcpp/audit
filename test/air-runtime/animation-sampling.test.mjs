@@ -404,6 +404,7 @@ test('M639 runtime: frame timestamp advances the sampled value end to end', () =
   setAnimKernelAdapter(realAdapter());
   try {
     const runtime = createAirRuntime({
+      renderPlanMode: 'js',
       styleResolver: resolver,
       layoutEngine: { layoutTree: () => ({ layoutOf: (node) => boxes.get(node) || null }) },
       keyframesOf: FRAMES_BY_NAME,
@@ -450,6 +451,7 @@ test('M639 runtime: resolver getKeyframes registry feeds sampling when deps stay
   setAnimKernelAdapter(realAdapter());
   try {
     const runtime = createAirRuntime({
+      renderPlanMode: 'js',
       styleResolver: resolver,
       layoutEngine: { layoutTree: () => ({ layoutOf: (node) => boxes.get(node) || null }) },
       renderer: {
@@ -483,6 +485,7 @@ test('M639 runtime without keyframes provider keeps static opacity (teeth: remov
   ]);
   let drawnPlan = null;
   const runtime = createAirRuntime({
+    renderPlanMode: 'js',
     styleResolver: { styleOf: (node) => styles.get(node) || null },
     layoutEngine: { layoutTree: () => ({ layoutOf: (node) => boxes.get(node) || null }) },
     renderer: {

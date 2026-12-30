@@ -202,6 +202,7 @@ function buildSettledScene({ align = 'center', includeLineText = true } = {}) {
   const log = { layoutCalls: [], frames: [] };
   const fontEngine = createFontEngine(atlas, log);
   const runtime = createAirRuntime({
+    renderPlanMode: 'js',
     styleResolver: {
       resolveTree: () => ({ styles, sideTables: { fontFamilies: ['F'] } }),
       resolveNode: (node) => (node.nodeType === 3 ? (styles.get(node.parentNode) || null) : styles.get(node) || null),
@@ -555,6 +556,7 @@ test('M1441 real assembly sheep .tagline paints tail glyphs on two rows at settl
   const gl = createMockGL2();
   const platform = createFakePlatform({ gl, viewport: { width: 1000, height: 900, dpr: 1 } });
   const handle = createAir1RuntimeAssembly({
+    renderPlanMode: 'js',
     platform,
     html: SHEEP_HTML,
     precompiledRules: SHEEP_RULES,
@@ -646,6 +648,7 @@ test('M1441 real assembly keeps single-line sibling runs at their settled positi
   const gl = createMockGL2();
   const platform = createFakePlatform({ gl, viewport: { width: 1000, height: 900, dpr: 1 } });
   const handle = createAir1RuntimeAssembly({
+    renderPlanMode: 'js',
     platform,
     html: SHEEP_HTML,
     precompiledRules: SHEEP_RULES,

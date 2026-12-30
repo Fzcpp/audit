@@ -37,6 +37,7 @@ function makePlainRuntime({ composite }) {
   const styles = new Map([[root, { bgColor: [0.1, 0.1, 0.1, 1] }]]);
   const boxes = new Map([[root, { x: 0, y: 0, width: 100, height: 80 }]]);
   const runtime = createAirRuntime({
+    renderPlanMode: 'js',
     styleResolver: { styleOf: (n) => styles.get(n) || null, resolveTree() { return true; }, resolveDirty() { return true; } },
     layoutEngine: { layoutTree: () => ({ layoutOf: (n) => boxes.get(n) || null }) },
     composite,
@@ -155,6 +156,7 @@ function makeBackdropRuntime(events, presentImpl) {
     [overlayText, { x: 20, y: 20, width: 60, height: 16 }],
   ]);
   const runtime = createAirRuntime({
+    renderPlanMode: 'js',
     styleResolver: { styleOf: (n) => styles.get(n) || null, resolveTree() { return true; }, resolveDirty() { return true; } },
     layoutEngine: { layoutTree: () => ({ layoutOf: (n) => boxes.get(n) || null }) },
     fontEngine: {

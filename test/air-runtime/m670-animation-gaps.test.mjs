@@ -370,6 +370,7 @@ function createKfRuntime(styleGetter, frames, extraDeps = {}) {
     getKeyframes: (name) => resolver.getKeyframes(name),
   };
   const runtime = createAirRuntime({
+    renderPlanMode: 'js',
     styleResolver,
     layoutEngine: { layoutTree: () => ({ layoutOf: (n) => boxes.get(n) || null }) },
     keyframesOf: (name) => resolver.getKeyframes(name),
@@ -469,6 +470,7 @@ test('M670 dynamic setKeyframes: paused animation updates via invalidateKeyframe
   resolver.resolveTree(root, { viewport: { width: 800, height: 600 } });
   let drawn = null;
   const runtime = createAirRuntime({
+    renderPlanMode: 'js',
     styleResolver: resolver,
     layoutEngine: { layoutTree: () => ({ layoutOf: () => ({ x: 0, y: 0, width: 40, height: 20 }) }) },
     renderer: { drawPlan(plan) { drawn = plan; return { drawCalls: 1, textureUploads: 0 }; } },
@@ -496,6 +498,7 @@ test('M670 dynamic setKeyframes: paused animation updates via invalidateKeyframe
   resolver.setKeyframes(parseKeyframes('@keyframes pulse { from { opacity: 0 } to { opacity: 0.4 } }'));
   resolver.resolveTree(root, { viewport: { width: 800, height: 600 } });
   const r2 = createAirRuntime({
+    renderPlanMode: 'js',
     styleResolver: resolver,
     layoutEngine: { layoutTree: () => ({ layoutOf: () => ({ x: 0, y: 0, width: 40, height: 20 }) }) },
     renderer: { drawPlan(plan) { drawn = plan; return { drawCalls: 1, textureUploads: 0 }; } },

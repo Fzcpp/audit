@@ -167,6 +167,7 @@ function createHudRig(options = {}) {
   };
 
   const deps = {
+    renderPlanMode: 'js',
     styleResolver,
     layoutEngine,
     fontEngine,

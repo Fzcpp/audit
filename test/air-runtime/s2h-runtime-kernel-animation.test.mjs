@@ -168,7 +168,9 @@ function makeRig(options = {}) {
     viewport: VP,
     now: () => 1000,
   };
-  if (options.mode !== undefined) deps.renderPlanMode = options.mode;
+  // M425: makeRig defaults to the explicit JS oracle mode; kernel-path rigs
+  // pass mode: 'kernel' plus a renderPlanCore adapter.
+  deps.renderPlanMode = options.mode === undefined ? 'js' : options.mode;
   if (options.providerVersion !== undefined) {
     deps.getRenderPlanProviderVersion = () => options.providerVersion;
   }

@@ -981,6 +981,7 @@ test('runtime auto-wires styleResolver.getBackgroundLayers and forwards repeat o
   const layerCalls = [];
   const frames = [];
   const runtime = createAirRuntime({
+    renderPlanMode: 'js',
     styleResolver: {
       resolveTree: () => ({ styles, sideTables: {} }),
       styleOf: (node) => styles.get(node) || null,

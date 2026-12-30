@@ -106,6 +106,7 @@ function createRig() {
   const composite = { composite() {} };
   let clock = 1000;
   const runtime = createAirRuntime({
+    renderPlanMode: 'js',
     styleResolver,
     layoutEngine,
     fontEngine,

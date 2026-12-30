@@ -395,6 +395,7 @@ function buildAssembly(options = {}) {
   const html = options.html === undefined ? '' : options.html;
   const cssTexts = Array.isArray(options.cssTexts) ? options.cssTexts : [];
   const handle = createAir1RuntimeAssembly({
+    renderPlanMode: 'js',
     platform,
     html,
     precompiledRules: bakeCssTextsToPrecompiledTable(cssTexts).table,
@@ -479,6 +480,7 @@ function createProviderRig(options = {}) {
     },
   };
   const deps = {
+    renderPlanMode: 'js',
     styleResolver,
     layoutEngine,
     renderer,

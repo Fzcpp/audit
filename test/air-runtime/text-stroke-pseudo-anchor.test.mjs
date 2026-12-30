@@ -238,6 +238,7 @@ test('M625 runtime forwards style textStroke into real emitGlyphQuads (expanded 
   ]);
   const frames = [];
   const runtime = createAirRuntime({
+    renderPlanMode: 'js',
     styleResolver: {
       resolveTree: () => ({ styles: new Map([[root, null], [card, cardRec]]), sideTables: {} }),
       styleOf: () => null,

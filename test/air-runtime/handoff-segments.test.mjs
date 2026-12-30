@@ -93,6 +93,7 @@ function expectBridgeCode(fn, code, check) {
 
 function makeRuntime(extra = {}) {
   return createAirRuntime({
+    renderPlanMode: 'js',
     styleResolver: { styleOf: () => null },
     layoutEngine: { layoutTree: () => ({ nodes: new Map(), pseudos: new Map(), sticky: new Map() }) },
     viewport: { width: 100, height: 100, dpr: 1 },

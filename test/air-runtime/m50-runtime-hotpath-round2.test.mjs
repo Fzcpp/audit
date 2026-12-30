@@ -114,6 +114,7 @@ function createRig() {
   };
 
   const runtime = createAirRuntime({
+    renderPlanMode: 'js',
     styleResolver,
     layoutEngine,
     fontEngine,

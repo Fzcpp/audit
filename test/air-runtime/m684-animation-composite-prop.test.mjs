@@ -329,6 +329,7 @@ test('M684 clean-frame: zero-duration infinite animation re-renders on explicit 
       },
     ], frames);
     const runtime = createAirRuntime({
+      renderPlanMode: 'js',
       styleResolver: resolver,
       layoutEngine: { layoutTree: () => ({ layoutOf: (n) => boxes.get(n) || null }) },
       keyframesOf: (name) => resolver.getKeyframes(name),
@@ -366,6 +367,7 @@ test('M684 clean-frame: zero-duration infinite animation re-renders on explicit 
       },
     ], frames);
     const rt2 = createAirRuntime({
+      renderPlanMode: 'js',
       styleResolver: finiteResolver,
       layoutEngine: { layoutTree: () => ({ layoutOf: (n) => boxes.get(n) || null }) },
       keyframesOf: (name) => finiteResolver.getKeyframes(name),

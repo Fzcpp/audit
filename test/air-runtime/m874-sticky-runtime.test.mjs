@@ -148,6 +148,7 @@ function makeRuntime(scene, extraDeps = {}) {
   const styleOf = (node) => records.get(node) || null;
   const { frames, renderer } = makeFrames();
   const runtime = createAirRuntime({
+    renderPlanMode: 'js',
     styleResolver: { styleOf, resolveNode: styleOf },
     layoutEngine: fakeLayoutEngine(scene.boxes, scene.stickyMap),
     renderer,
@@ -526,6 +527,7 @@ test('M874: malformed sticky meta / throwing feeds fail soft (frame still render
   const boxes = new Map([[root, { x: 0, y: 0, w: 200, h: 100 }], [kid, { x: 0, y: 0, w: 200, h: 20 }]]);
   const frames = [];
   const runtime = createAirRuntime({
+    renderPlanMode: 'js',
     styleResolver: { styleOf: () => ({}) },
     layoutEngine: {
       layoutTree() {

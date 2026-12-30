@@ -778,6 +778,7 @@ function makeRuntimeDeps(extra = {}) {
   const boxes = new Map([[root, { x: 0, y: 0, width: 100, height: 40 }]]);
   const drawn = [];
   const deps = {
+    renderPlanMode: 'js',
     styleResolver: { styleOf: (node) => styles.get(node) || null },
     layoutEngine: { layoutTree: () => ({ layoutOf: (node) => boxes.get(node) || null }) },
     renderer: {

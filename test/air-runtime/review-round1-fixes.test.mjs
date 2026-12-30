@@ -143,6 +143,7 @@ test('runtime sends renderer a draw view without BACKDROP_BLUR while composite r
   const frames = [];
   const composites = [];
   const runtime = createAirRuntime({
+    renderPlanMode: 'js',
     styleResolver: {
       resolveTree: () => ({ styles: null, sideTables: { fontFamilies: [] } }),
       styleOf: () => ({ bgColor: [1, 0, 0, 1], backdropBlur: 4 }),
@@ -201,6 +202,7 @@ test('runtime with packOptions.target keeps composite full packed intact while d
   const beginFrames = [];
   const target = new Float32Array(40 * INSTANCE_STRIDE_FLOATS);
   const runtime = createAirRuntime({
+    renderPlanMode: 'js',
     styleResolver: {
       resolveTree: () => ({ styles: null, sideTables: { fontFamilies: [] } }),
       styleOf: (node) => {
@@ -257,6 +259,7 @@ test('runtime renders a backdrop-only plan with an empty draw batch and still ha
   const frames = [];
   const composites = [];
   const runtime = createAirRuntime({
+    renderPlanMode: 'js',
     styleResolver: {
       resolveTree: () => ({ styles: null, sideTables: { fontFamilies: [] } }),
       styleOf: () => ({ backdropBlur: 5 }),
@@ -339,6 +342,7 @@ test('runtime layout font descriptor keeps the full list from a pre-normalized p
   ]);
   const layoutCalls = [];
   const runtime = createAirRuntime({
+    renderPlanMode: 'js',
     styleResolver: { resolveTree: () => ({ styles: null, sideTables: {} }), styleOf: () => pre },
     layoutEngine: { layoutTree: () => ({ nodes: boxes }) },
     fontEngine: {

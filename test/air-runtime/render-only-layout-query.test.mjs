@@ -157,6 +157,7 @@ function createRig(options = {}) {
   const host = options.manual ? null : createFakeHost();
 
   const deps = {
+    renderPlanMode: 'js',
     styleResolver,
     layoutEngine,
     fontEngine,
@@ -906,6 +907,7 @@ test('render-only frame without renderer or composite still updates diagnostics 
   let layoutCalls = 0;
   let layoutResult = { nodes: boxes };
   const runtime = createAirRuntime({
+    renderPlanMode: 'js',
     styleResolver: {
       styleOf: (node) => styles.get(node) || null,
       resolveTree: () => {

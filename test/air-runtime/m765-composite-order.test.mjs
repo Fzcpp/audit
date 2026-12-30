@@ -163,6 +163,7 @@ function makeRuntime({ withSnapshot = true, withComposite = true } = {}) {
     ...(withSnapshot ? { snapshot(ctx) { events.push({ t: 'snapshot', phase: ctx.phase, hover: ctx.backdropHover, items: (ctx.backdropItems || []).length, blurs: (ctx.backdropBlurs || []).length }); } } : {}),
   } : undefined;
   const runtime = createAirRuntime({
+    renderPlanMode: 'js',
     styleResolver,
     layoutEngine,
     fontEngine,
@@ -251,6 +252,7 @@ test('clear-faithful renderer: one begin/end per segmented frame, segment 0 surv
     endFrame() { ends += 1; },
   };
   const runtime = createAirRuntime({
+    renderPlanMode: 'js',
     styleResolver: { styleOf: (n) => styles.get(n) || null, resolveTree() { return true; }, resolveDirty() { return true; } },
     layoutEngine: { layoutTree() { return { layoutOf: (n) => boxesMap.get(n) || null }; } },
     fontEngine: {
@@ -317,6 +319,7 @@ test('integrates with createCompositePipeline via pre-draw snapshot split (P1-1)
     env.gl.copyTexSubImage2D = function (...args) { order.push('gl-copy'); return origCopy.apply(this, args); };
   }
   const runtime = createAirRuntime({
+    renderPlanMode: 'js',
     styleResolver: { styleOf: (n) => styles.get(n) || null, resolveTree() { return true; }, resolveDirty() { return true; } },
     layoutEngine: { layoutTree() { return { layoutOf: (n) => boxesMap.get(n) || null }; } },
     fontEngine: {
@@ -429,6 +432,7 @@ test('m851 r2: frame with backdrop-filter + element filter renders segmented wit
   const drawnRoles = [];
   const snapshots = [];
   const runtime = createAirRuntime({
+    renderPlanMode: 'js',
     styleResolver: { styleOf: (n) => styles.get(n) || null, resolveTree() { return true; }, resolveDirty() { return true; } },
     layoutEngine: { layoutTree() { return { layoutOf: (n) => boxesMap.get(n) || null }; } },
     fontEngine: {
