@@ -1219,3 +1219,52 @@ pub extern "C" fn air_render_bg_layer_info_ptr(handle: u32) -> *const f32 {
 pub extern "C" fn air_render_bg_layer_info_stride_floats() -> u32 {
     crate::s2f::BG_LAYER_INFO_STRIDE_FLOATS as u32
 }
+
+// ---- Render ABI v7 S2i Stage B instance-range table (M381) ----
+//
+// Compiled only under Cargo feature `abi-v7 = ["abi-v6"]` (default off): the
+// v1 (43/46), abi-v2 (52/55), abi-v3 (55/58), abi-v4 (68/71), abi-v5 (73/76)
+// and abi-v6 (77/80) artifacts stay unchanged; abi-v7 adds 3 exports (80
+// functions / 83 exports).
+
+/// Per-item instance-range row count (= `air_render_item_count` on a
+/// successful build; 0 when no items or after a failed build). Each row is
+/// `ITEM_INSTANCE_RANGE_STRIDE_U32` = 2 u32 words `[instanceStart,
+/// instanceCount]`; ranges are contiguous (`start[0] = 0`, `start[i+1] =
+/// start[i] + count[i]`) and `sum(count) == air_render_instance_count`.
+#[cfg(feature = "abi-v7")]
+#[no_mangle]
+pub extern "C" fn air_render_item_instance_range_count(handle: u32) -> u32 {
+    read_session(handle, |s| {
+        (s.item_instance_ranges.len() / crate::s2i::ITEM_INSTANCE_RANGE_STRIDE_U32) as u32
+    })
+    .unwrap_or(0)
+}
+
+/// Per-item instance-range table pointer (u32; gate on
+/// `air_render_item_instance_range_count`; valid until the next mutating call
+/// on the session).
+#[cfg(feature = "abi-v7")]
+#[no_mangle]
+pub extern "C" fn air_render_item_instance_range_ptr(handle: u32) -> *const u32 {
+    SESSIONS.with(|cell| {
+        let table = cell.borrow();
+        if handle == 0 {
+            return std::ptr::null();
+        }
+        match table
+            .get((handle - 1) as usize)
+            .and_then(|slot| slot.as_ref())
+        {
+            Some(session) => session.item_instance_ranges.as_ptr(),
+            None => std::ptr::null(),
+        }
+    })
+}
+
+/// Per-item instance-range table row stride in u32 words (2).
+#[cfg(feature = "abi-v7")]
+#[no_mangle]
+pub extern "C" fn air_render_item_instance_range_stride_u32() -> u32 {
+    crate::s2i::ITEM_INSTANCE_RANGE_STRIDE_U32 as u32
+}

@@ -295,7 +295,7 @@ fn metadata_describes_46_export_abi_contract() {
             assert!(core_embed::EXPORT_FUNCTION_NAMES.contains(&name));
         }
     }
-    #[cfg(feature = "abi-v6")]
+    #[cfg(all(feature = "abi-v6", not(feature = "abi-v7")))]
     {
         assert_eq!(core_embed::EXPORT_FUNCTION_COUNT, 77);
         assert_eq!(core_embed::WASM_EXPORT_COUNT, 80);
@@ -309,6 +309,29 @@ fn metadata_describes_46_export_abi_contract() {
             assert!(
                 core_embed::EXPORT_FUNCTION_NAMES.contains(&added),
                 "missing abi-v6 export {added}"
+            );
+            assert!(
+                !core_embed::V1_EXPORT_FUNCTION_NAMES.contains(&added),
+                "{added} must not be part of the v1 export list"
+            );
+        }
+        for name in core_embed::V1_EXPORT_FUNCTION_NAMES {
+            assert!(core_embed::EXPORT_FUNCTION_NAMES.contains(&name));
+        }
+    }
+    #[cfg(feature = "abi-v7")]
+    {
+        assert_eq!(core_embed::EXPORT_FUNCTION_COUNT, 80);
+        assert_eq!(core_embed::WASM_EXPORT_COUNT, 83);
+        assert_eq!(core_embed::V1_EXPORT_FUNCTION_NAMES.len(), 43);
+        for added in [
+            "air_render_item_instance_range_count",
+            "air_render_item_instance_range_ptr",
+            "air_render_item_instance_range_stride_u32",
+        ] {
+            assert!(
+                core_embed::EXPORT_FUNCTION_NAMES.contains(&added),
+                "missing abi-v7 export {added}"
             );
             assert!(
                 !core_embed::V1_EXPORT_FUNCTION_NAMES.contains(&added),
@@ -451,19 +474,22 @@ fn source_has_no_extra_no_mangle_exports() {
     }
     // Source text always declares the 43 v1 exports plus the 9 `abi-v2`
     // gated exports plus the 3 `abi-v3` gated exports plus the 13 `abi-v4`
-    // gated exports plus the 5 `abi-v5` gated S2d exports; only the active
-    // build compiles the gated ones in.
+    // gated exports plus the 5 `abi-v5` gated S2d exports plus the 4 `abi-v6`
+    // S2f exports plus the 3 `abi-v7` S2i exports; only the active build
+    // compiles the gated ones in.
     #[cfg(not(feature = "abi-v2"))]
-    assert_eq!(total_no_mangle, core_embed::EXPORT_FUNCTION_COUNT + 9 + 3 + 13 + 5 + 4);
+    assert_eq!(total_no_mangle, core_embed::EXPORT_FUNCTION_COUNT + 9 + 3 + 13 + 5 + 4 + 3);
     #[cfg(all(feature = "abi-v2", not(feature = "abi-v3")))]
-    assert_eq!(total_no_mangle, core_embed::EXPORT_FUNCTION_COUNT + 3 + 13 + 5 + 4);
+    assert_eq!(total_no_mangle, core_embed::EXPORT_FUNCTION_COUNT + 3 + 13 + 5 + 4 + 3);
     #[cfg(all(feature = "abi-v3", not(feature = "abi-v4")))]
-    assert_eq!(total_no_mangle, core_embed::EXPORT_FUNCTION_COUNT + 13 + 5 + 4);
+    assert_eq!(total_no_mangle, core_embed::EXPORT_FUNCTION_COUNT + 13 + 5 + 4 + 3);
     #[cfg(all(feature = "abi-v4", not(feature = "abi-v5")))]
-    assert_eq!(total_no_mangle, core_embed::EXPORT_FUNCTION_COUNT + 5 + 4);
+    assert_eq!(total_no_mangle, core_embed::EXPORT_FUNCTION_COUNT + 5 + 4 + 3);
     #[cfg(all(feature = "abi-v5", not(feature = "abi-v6")))]
-    assert_eq!(total_no_mangle, core_embed::EXPORT_FUNCTION_COUNT + 4);
-    #[cfg(feature = "abi-v6")]
+    assert_eq!(total_no_mangle, core_embed::EXPORT_FUNCTION_COUNT + 4 + 3);
+    #[cfg(all(feature = "abi-v6", not(feature = "abi-v7")))]
+    assert_eq!(total_no_mangle, core_embed::EXPORT_FUNCTION_COUNT + 3);
+    #[cfg(feature = "abi-v7")]
     assert_eq!(total_no_mangle, core_embed::EXPORT_FUNCTION_COUNT);
 }
 

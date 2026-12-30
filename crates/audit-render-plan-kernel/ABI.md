@@ -89,6 +89,16 @@ plus the element font size / viewport, and the background-layer info table
 (`air_render_bg_layer_info_*`, stride 12 f32) reports per-item mirror
 metadata — see "ABI v6" at the end of this document.
 
+M381 (2026-12-30) adds the default-off Cargo feature `abi-v7 = ["abi-v6"]`
+with the S2i Stage B kernel-side instance expansion and per-item
+instance-range output table on top of the `abi-v6` line (80 functions / 83
+exports with `abi-v7` on; the 43/46, 52/55, 55/58, 68/71, 73/76 and 77/80
+lower-profile surfaces stay unchanged). The kernel expands the live
+kernel-mode families itself (glyph text-shadow halo taps, glyph stroke split,
+per-side solid border strips, glyph text-gradient fill with gradient-table
+stop append) and exposes `air_render_item_instance_range_count` / `_ptr` /
+`_stride_u32` — see "ABI v7" at the end of this document.
+
 ## Reference JS parity targets
 
 All parity checks compare against the live JS implementation:
@@ -3159,3 +3169,190 @@ added): **377,829 B**, 0 imports, 80 exports (77 functions), sha256
 `ddaaf0685ee5701fc06e51fe05cd48798ec67514421cd181b6a4b56a40284e9a`, built with
 `--offline --locked --release --target wasm32-unknown-unknown --features
 abi-v6` from this tree.
+
+## ABI v7 — S2i Stage B instance expansion + per-item instance-range table (Cargo feature `abi-v7`, M381)
+
+M381 (2026-12-30) adds the default-off Cargo feature `abi-v7 = ["abi-v6"]`
+on top of the `abi-v6` S2f line: kernel-side instance expansion mirroring the
+JS renderer canonical repack (`_repackLegacyPlanItems` -> `expandShadowSpecs`
+-> `writeRenderInstance` -> `createInstanceFields`) plus an explicit per-item
+instance-range output table. Lower-profile surfaces and behavior stay
+unchanged: 43/46 (default), 52/55 (`abi-v2`), 55/58 (`abi-v3`), 68/71
+(`abi-v4`), 73/76 (`abi-v5`), 77/80 (`abi-v6`); `air_render_abi_version()`
+stays 3. With `abi-v7` on the namespace adds 3 exports (80 functions / 83
+exports). Item row stride stays 72 f32; item words 70/71 stay untouched;
+`air_render_item_count`, item rows, item matrices, the draw map, the clip
+table and the text-shadow table stay per-item / 1:1 and unchanged.
+
+### New exports (3)
+
+- `air_render_item_instance_range_count(handle: u32) -> u32` — number of
+  range rows (= `air_render_item_count` on a successful build; 0 when no
+  items or after a failed build, where ranges are cleared with the other
+  outputs).
+- `air_render_item_instance_range_ptr(handle: u32) -> *const u32` — pointer
+  to the range table (u32; gate on `_count`; valid until the next mutating
+  call on the session).
+- `air_render_item_instance_range_stride_u32() -> u32` — row stride in u32
+  words (= 2).
+
+### Instance-range table (u32 stride 2)
+
+Row `i` = `[instanceStart, instanceCount]` for item row `i` (one row per
+item row, `range_count == item_count`). Invariants: `count >= 1`;
+`start[0] = 0`; `start[i+1] = start[i] + count[i]`; `sum(count) ==
+air_render_instance_count`. Ranges are cleared on a failed build (with
+`items`, `instances`, `batches`, gradient table, clip table and the other
+output tables). Identity items (plain boxes, glyphs, gradients, images,
+markers, etc.) get `[i, 1]`; composite/group markers count 1 and the draw
+map is unchanged (item indices).
+
+### Expanded instance stream (44-float contract)
+
+`air_render_instances_ptr` / `air_render_instance_count` carry the expanded
+stream (may exceed `air_render_item_count`); `air_render_batches_*` is
+computed over the expanded stream with the same default-options grouping as
+before (texPage merge, mixed kind -1, hasGradient / hasClipPath). Expansion
+is `cfg(feature = "abi-v7")`; every lower profile stays byte-identical.
+Live families (only those with a kernel style carrier, M304 §2):
+
+1. **Glyph text-shadow halo taps** (`expandGlyphTextShadowSpecs`): each
+   glyph item with text-shadow layers expands to the halo copies followed by
+   the fill (fill last). Layers emit in reverse authored order. Per layer:
+   `textShadowGaussianTaps(blur, layerAlpha * haloFactor)` — 24-tap normalized
+   Gaussian splat (sigma = blur / 2, blur clamped 256, per-tap alpha
+   `1 - (1 - a)^w`), blur < 0.5 or alpha <= 0 collapses to one sharp tap;
+   `haloFactor = fillAlpha > 0 ? fillAlpha : 1` (hollow fill + paintable
+   stroke keeps full layer alpha, M923). Copy: rect shifted by
+   `(layer.x + dx, layer.y + dy)` at the same w/h and UV, color
+   `[r, g, b, clamp01(alphaFactor)]`, flags with GLYPH_STROKE /
+   GLYPH_GRADIENT_FILL / GRADIENT_REPEAT cleared, `aExtra` / `aBorderColor` /
+   radius zeroed, no text stroke / gradient. A hollow fill (alpha 0) without
+   paintable stroke stays identity (M700 carve-out). Layer alpha is computed
+   in f64 (`clamp01(rawAlpha * opacity)`) from the staged shadow row.
+2. **Glyph stroke split** (`expandGlyphStrokeSpecs` / `buildHollowStrokeCopy`):
+   with no halo layers, a GLYPH item with a paintable `textStroke` (width > 0,
+   color alpha > 0) and a visible fill (color alpha > 0) expands to
+   `[hollow copy, fill]`: the hollow copy has color `[0, 0, 0, 0]`, gradient
+   bits cleared, no text gradient, and the stroke payload (`width` clamped to
+   1024, color) kept; the fill keeps its color / gradient / stroke. Partial
+   fills split; hollow fills (alpha 0) and stroke-free items stay identity.
+   Packing follows `createInstanceFields` semantics: `aExtra = [min(width,
+   1024), 1.0, 0, 0]` (`sdfRadius` default 1.0, not the legacy 1.5),
+   `aBorderColor = stroke color`, flags |= GLYPH_STROKE (M660 reconcile
+   clears the bit without a complete payload).
+3. **Per-side solid border strips** (`expandPerSideBorderSpecs` /
+   `stripPerSideBorders`): a BOX item with non-uniform `borderWidths`, visible
+   border color and no shadow/outline/form-control encoding expands to
+   `[fill, top?, bottom?, left?, right?]` (emitted order: fill, top, bottom,
+   left, right). Fill: border declaration cleared (`borderWidth = 0`,
+   `extra[0] = 0`, `borderWidths` dropped), rect / radius / color / matrix /
+   clip untouched. Strips: clamped disjoint bands (`topBand = min(top, h)`,
+   `bottomBand = min(bottom, h - topBand)`, side height between them,
+   `leftBand = min(left, w)`, `rightBand = min(right, w - leftBand)`), radii
+   split (`top [TL,TR,0,0]`, `bottom [0,0,BR,BL]`, sides square; radiusY
+   likewise), `color = borderColor`, `aExtra = 0`, `aBorderColor = 0`,
+   `aMatLoc1` / `aMatLoc2` copied from the box, `aPosSize.xy = boxPos +
+   aMatLoc1 * (dx, dy)` and `aPosSize.zw = strip size`. Uniform widths,
+   dashed / dotted, invisible borders and shadow-flagged items stay identity.
+4. **Glyph text-gradient fill** (`createInstanceFields` M820): a GLYPH item
+   with `TEXT_META_TEXT_GRADIENT` and a normalized gradient payload packs one
+   instance with `GLYPH_GRADIENT_FILL` (+ `GRADIENT_REPEAT` when repeating):
+   `aColor = geom.color` (linear `[cx, cy, angle, len]` with
+   `len = |w sin| + |h cos|`; radial `[cx + offX, cy + offY, rx, ry]` with
+   farthest-corner defaults), `aRadius = [stopBase, stopCount, mode, 0]`
+   (mode 0 linear / 1 radial), `aRadiusY = 0`. Geometry frame is the glyph
+   rect `posSize` (the JS plan item carries no `textGradientFrame`). Shadow
+   bits suppress the fill; gradient stops append to the gradient table after
+   the plan stops (see below). Stroke + gradient compose (`aExtra` /
+   `aBorderColor` stay the stroke encoding).
+   **Dormant / unchanged families (M304 §2 / R13-R14)**: outline and
+   form-control have no kernel style carrier (adapter pre-scan only; not
+   ported to Rust); conic gradients (kind 10) are 1:1 geometry items packed
+   by `abi-v6` (no count expansion); box-shadow role-5 items, composite /
+   group markers, images / SVG / texture quads are 1:1.
+
+### Gradient table append semantics (M970 / M304 R6)
+
+The expanded gradient table starts from the plan table (seeded prefix copied
+byte-for-byte at indices `[0..P)`); glyph-gradient stops append in item order
+starting at `stopBase = P` with an EMPTY dedupe map: a duplicate of a plan
+stop appends at the tail (never aliases into the prefix) and multi-stop
+dedupe only applies among appended lists. Stop positions are normalized as JS
+`normalizeStops` (explicit finite offsets, first/last default 0/1, interior
+even distribution, clamp01 + non-decreasing, never reordered), truncated to
+64 stops. The table keeps the kernel metadata contract (power-of-two
+capacity from 16 texels, version 1, `used_texels = stop_count * 2`);
+parity compares data bytes, `stop_count`, `used_texels` and stopBase
+references, not builder width/version. No plan stops and no glyph-gradient
+stops leaves the table absent.
+
+### Export surface / embedding under `abi-v7`
+
+`core_embed::EXPORT_FUNCTION_COUNT` = 80, `WASM_EXPORT_COUNT` = 83,
+`EXPORT_FUNCTION_NAMES` / `export_symbols()` include the 3 new names sorted;
+cfg splits are 43/46 (default), 52/55 (`abi-v2` only), 55/58 (`abi-v3`
+without `abi-v4`), 68/71 (`abi-v4` without `abi-v5`), 73/76 (`abi-v5`
+without `abi-v6`), 77/80 (`abi-v6` without `abi-v7`), 80/83 (`abi-v7`).
+`crates/audit-core` is NOT touched by M381; enabling
+`audit-render-plan-kernel/abi-v7` in a core profile and updating the pinned
+core export tables is a follow-up rebuild.
+
+### Build / test (M381)
+
+```bash
+cargo test --offline --locked --manifest-path crates/audit-render-plan-kernel/Cargo.toml
+cargo test --offline --locked --features abi-v2 --manifest-path crates/audit-render-plan-kernel/Cargo.toml
+cargo test --offline --locked --features abi-v3 --manifest-path crates/audit-render-plan-kernel/Cargo.toml
+cargo test --offline --locked --features abi-v4 --manifest-path crates/audit-render-plan-kernel/Cargo.toml
+cargo test --offline --locked --features abi-v5 --manifest-path crates/audit-render-plan-kernel/Cargo.toml
+cargo test --offline --locked --features abi-v6 --manifest-path crates/audit-render-plan-kernel/Cargo.toml
+cargo test --offline --locked --features abi-v7 --manifest-path crates/audit-render-plan-kernel/Cargo.toml
+cargo build --offline --locked --release --target wasm32-unknown-unknown --features abi-v7 \
+  --manifest-path crates/audit-render-plan-kernel/Cargo.toml
+mkdir -p out/abi-v7 && cp crates/audit-render-plan-kernel/target/wasm32-unknown-unknown/release/audit_render_plan_kernel.wasm out/abi-v7/
+node --test test/air-render-plan-kernel/*.test.mjs
+```
+
+M381 coverage: Rust `tests/abi_v7.rs` (11 tests): export surface / stride
+probes; identity ranges `[i, 1]` and instance parity; halo taps / ranges /
+hollow-fill+stroke alpha / layer reversal; transparent layer drop + blur
+clamp 256 + sub-0.5 sharp tap; glyph stroke split (visible / partial /
+hollow / alpha-0 / width clamp 1024, sdfRadius 1.0); per-side strips
+(4-side, zero sides, oversized bands, radii split, rotate+origin, uniform /
+dashed / invisible identity); glyph text-gradient linear / radial /
+repeating / stroke compose and grad-table append (plan stops seeded,
+duplicate plan stop appended at tail); mixed-scene range invariants and
+batches over the expanded stream; failed build clears ranges / instances /
+items / batches. JS `test/air-render-plan-kernel/abi-v7-s2i.test.mjs` (9
+tests, skips unless `out/abi-v7/audit_render_plan_kernel.wasm` is built):
+83/80 export surface + stride 2 + 0 imports; identity byte parity; halo
+byte parity (blur 0/0.5/2/12/300, f32-authored layers); stroke split parity;
+per-side parity (7 cases); text-gradient parity (linear/radial/repeating/
+3-stop); plan-stop duplicate append (stopBase 2 / stopCount 4); gradient +
+stroke + halo; mixed scene + fail-closed clearing — all compared byte-exact
+against the JS repack oracle (`expandShadowSpecs` -> `writeRenderInstance`
+with seeded `GradientTableBuilder`), including expanded instance bytes,
+ranges, gradient table prefix, batches via `groupInstances` and draw map.
+`helpers.mjs` gains abi-v7 range-table decoding (`itemInstanceRangeCount`,
+`itemInstanceRanges`, `itemInstanceRangeStride`) in `runKernelTables`.
+
+### Provenance (M381, 2026-12-30)
+
+Committed feature-off `dist/audit_render_plan_kernel.wasm` rebuilt from this
+tree: **165,900 B**, sha256
+`b85dbaa23978dc95286642cee26b04381ff39ae88cef74edba9f77df2bf32a85`, 0
+imports, 46 exports (43 functions + `memory` / `__data_end` / `__heap_base`);
+two fresh empty `CARGO_TARGET_DIR` offline `--locked` release rebuilds were
+byte-identical (same sha256). The pre-M381 committed artifact was 165,900 B,
+sha256 `f3288340069da56c3cf8c1ce2a16b12103742c9a63634f29ffebfd63ba32bd1d`
+(same size / exports; a clean `4875c41a` rebuild in this environment also
+differs, `7e2b7e1359894acac4234cbbeb311b80cb1127af1d2705b123b4c520abc53e9e`,
+so the byte difference is toolchain / environment provenance, not a behavior
+change). Size / sha are provenance only — no exact pin is asserted by tests
+(M429 policy). The `abi-v7` feature-on artifact built for the JS suite (not
+committed, no new wasm dist added): **404,238 B**, 0 imports, 83 exports
+(80 functions), sha256
+`91007aaad79b33d2a77d1583b7e801b7698c7ee8ad6ec432b3774f012309f7ae`, built
+with `--offline --locked --release --target wasm32-unknown-unknown --features
+abi-v7` from this tree.

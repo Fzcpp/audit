@@ -135,6 +135,23 @@
 //! background-layer info table (`air_render_bg_layer_info_*`, stride 12 f32)
 //! reports per-item mirror metadata. Item row stride stays 72 f32 and words
 //! 70/71 stay untouched. `air_render_abi_version` stays 3.
+//!
+//! Cargo feature `abi-v7 = ["abi-v6"]` (default off, M381) adds the S2i
+//! Stage B kernel-side instance expansion + per-item instance-range output
+//! table (80 functions / 83 exports with `abi-v7` on; the 43/46, 52/55,
+//! 55/58, 68/71, 73/76 and 77/80 lower-profile surfaces stay unchanged):
+//! `air_render_item_instance_range_count` / `_ptr` / `_stride_u32` (u32
+//! stride 2 rows `[instanceStart, instanceCount]`, one row per item row,
+//! contiguous, `sum(count) == air_render_instance_count`, cleared on a
+//! failed build). The kernel expands the live kernel-mode families itself —
+//! glyph text-shadow halo taps (24-tap Gaussian splat), glyph stroke split
+//! (`[hollow, fill]`), per-side solid border strips (`[fill, top, bottom,
+//! left, right]`) and glyph text-gradient fill with gradient-table stop
+//! append — so `air_render_instance_count` can exceed `air_render_item_count`
+//! and batches are computed over the expanded stream; `air_render_item_count`,
+//! item rows, item matrices, the draw map and every non-expanded profile stay
+//! byte-identical. Item row stride stays 72 f32 and words 70/71 stay
+//! untouched. `air_render_abi_version` stays 3.
 
 pub mod core_embed;
 pub mod gradient;
@@ -150,6 +167,8 @@ pub mod side_tables;
 pub mod s2d;
 #[cfg(feature = "abi-v6")]
 pub mod s2f;
+#[cfg(feature = "abi-v7")]
+pub mod s2i;
 #[cfg(feature = "abi-v2")]
 pub use side_tables::{
     FILTER_KIND_BLUR, FILTER_KIND_BRIGHTNESS, FILTER_KIND_CONTRAST, FILTER_KIND_DROP_SHADOW,
@@ -169,6 +188,10 @@ pub const INSTANCE_STRIDE_FLOATS: usize = 44;
 pub const INSTANCE_STRIDE_BYTES: u32 = 176;
 /// Batch output row stride in u32 words (32 B).
 pub const BATCH_STRIDE_U32: usize = 8;
+/// Per-item instance-range output row stride in u32 words (`[instanceStart,
+/// instanceCount]`; feature `abi-v7`).
+#[cfg(feature = "abi-v7")]
+pub const ITEM_INSTANCE_RANGE_STRIDE_U32: usize = crate::s2i::ITEM_INSTANCE_RANGE_STRIDE_U32;
 
 /// Input node row stride in u32 words (48 B).
 pub const NODE_STRIDE_U32: usize = 12;

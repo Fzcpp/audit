@@ -1426,8 +1426,25 @@ export function runKernelTables(kernel, viewport, tables, options = {}) {
       imageItems = new Float32Array(e.memory.buffer, p, imageItemCount * imageItemStride).slice();
     }
   }
+  // M381 abi-v7 S2i Stage B per-item instance-range table (present only under abi-v7).
+  let itemInstanceRangeCount = 0;
+  let itemInstanceRanges = new Uint32Array(0);
+  let itemInstanceRangeStride = 0;
+  if (typeof e.air_render_item_instance_range_count === 'function') {
+    itemInstanceRangeCount = e.air_render_item_instance_range_count(handle);
+    itemInstanceRangeStride = e.air_render_item_instance_range_stride_u32();
+    if (itemInstanceRangeCount > 0) {
+      const p = e.air_render_item_instance_range_ptr(handle);
+      itemInstanceRanges = new Uint32Array(
+        e.memory.buffer, p, itemInstanceRangeCount * itemInstanceRangeStride,
+      ).slice();
+    }
+  }
   return {
     handle,
+    itemInstanceRangeCount,
+    itemInstanceRanges,
+    itemInstanceRangeStride,
     statuses,
     protocolError,
     status: statuses.build,

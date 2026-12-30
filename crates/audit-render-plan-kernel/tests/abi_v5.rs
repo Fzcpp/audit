@@ -374,10 +374,15 @@ fn export_surface_and_stride_probes() {
         assert_eq!(kernel::core_embed::EXPORT_FUNCTION_COUNT, 73);
         assert_eq!(kernel::core_embed::WASM_EXPORT_COUNT, 76);
     }
-    #[cfg(feature = "abi-v6")]
+    #[cfg(all(feature = "abi-v6", not(feature = "abi-v7")))]
     {
         assert_eq!(kernel::core_embed::EXPORT_FUNCTION_COUNT, 77);
         assert_eq!(kernel::core_embed::WASM_EXPORT_COUNT, 80);
+    }
+    #[cfg(feature = "abi-v7")]
+    {
+        assert_eq!(kernel::core_embed::EXPORT_FUNCTION_COUNT, 80);
+        assert_eq!(kernel::core_embed::WASM_EXPORT_COUNT, 83);
     }
     for name in [
         "air_render_set_resources",

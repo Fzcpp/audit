@@ -327,8 +327,16 @@ fn export_surface_and_stride_probes() {
         s2f::BG_LAYER_INFO_STRIDE_FLOATS
     );
     assert_eq!(s2f::BG_LAYER_INFO_STRIDE_FLOATS, 12);
-    assert_eq!(kernel::core_embed::EXPORT_FUNCTION_COUNT, 77);
-    assert_eq!(kernel::core_embed::WASM_EXPORT_COUNT, 80);
+    #[cfg(not(feature = "abi-v7"))]
+    {
+        assert_eq!(kernel::core_embed::EXPORT_FUNCTION_COUNT, 77);
+        assert_eq!(kernel::core_embed::WASM_EXPORT_COUNT, 80);
+    }
+    #[cfg(feature = "abi-v7")]
+    {
+        assert_eq!(kernel::core_embed::EXPORT_FUNCTION_COUNT, 80);
+        assert_eq!(kernel::core_embed::WASM_EXPORT_COUNT, 83);
+    }
     for name in [
         "air_render_set_context",
         "air_render_bg_layer_info_count",
