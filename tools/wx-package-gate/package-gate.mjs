@@ -37,8 +37,8 @@ export const DEFAULT_TOP_FILES_LIMIT = 20;
 // pin both sides to these literals.
 export const AUDIT_WASM_SUBPACKAGE_ROOT = 'audit-wasm';
 
-// M186/M196/M223/M232/M256: canonical single unified persistent core package paths.
-// wx-build stages/loads ONLY the ABI v3 core `audit-wasm/audit_core.wasm` + its
+// M186/M196/M223/M232/M256/M386: canonical single unified persistent core package paths.
+// wx-build stages/loads ONLY the ABI v4 core `audit-wasm/audit_core.wasm` + its
 // brotli twin `audit-wasm/audit_core.wasm.br` (logical names `core` /
 // `core-br`; mirrors wx-entry WX_ENTRY_AUDIT_CORE_WASM_PATHS / engine-entry
 // BOOT_PREWARM_WASM_PATHS).
@@ -77,13 +77,15 @@ export function isNonCanonicalWasmPath(relPath) {
 // the canonical rule above is the only contract and reports this fixed marker.
 export const AUDIT_WASM_PLACEMENT_MODE = 'core';
 
-// M92/M196/M223/M232/M256/M289/M349/M367/M375: pinned final-form export
+// M92/M196/M223/M232/M256/M289/M349/M367/M375/M386: pinned final-form export
 // surface for the single unified core (ABI v4, 194 required / 196 allowed:
 // 191 namespace functions + 2 core ABI exports + memory required;
 // __data_end/__heap_base allowed but optional; the 3 style content-info
 // exports air_style_content_count / _len / _ptr are required namespace
 // exports; ABI v4 aggregates the 18 additive S2e/S2d render exports over v3,
 // render namespace 73 = 55 v3 + 13 filters/groups + 5 resources/image-item).
+// M386 S3a flip: the final form is pinned to ABI 4 only (dist-v4); ABI v3
+// cores fail closed on the air_core_abi_version() probe.
 // Mirrors src/platform/wx/wx-wasm-loader.mjs
 // (AUDIT_CORE_*_EXPORTS) but stays a
 // self-contained literal: tools/ must not import src/ (the wx-build manifest
@@ -287,50 +289,15 @@ const AUDIT_CORE_NAMESPACE_EXPORT_NAMES = Object.freeze([
   'fs_units_per_em',
 ]);
 
-// M375/M380 R2: dual-ABI final-form pins until S3a flips the wx build to
-// dist-v4. The default wx build (tools/wx-build/build-wx.mjs) stages the
-// committed ABI v3 core; the gate accepts both ABI 3 and ABI 4 cores by
-// probing air_core_abi_version() (see AUDIT_WASM_FINAL_FORM_CORE_PROFILES).
-// The 18 additive render exports folded into ABI v4; the v3 namespace
-// surface is the v4 list minus those 18 names (173 functions).
-const AUDIT_CORE_V4_RENDER_ADDITIVE_EXPORTS = Object.freeze([
-  'air_render_filter_function_count',
-  'air_render_filter_function_ptr',
-  'air_render_filter_function_stride_floats',
-  'air_render_filter_state_count',
-  'air_render_filter_state_ptr',
-  'air_render_filter_state_stride_floats',
-  'air_render_filter_step_count',
-  'air_render_filter_step_ptr',
-  'air_render_filter_step_stride_floats',
-  'air_render_group_count',
-  'air_render_group_ptr',
-  'air_render_group_stride_floats',
-  'air_render_image_item_count',
-  'air_render_image_item_ptr',
-  'air_render_image_item_stride_floats',
-  'air_render_resource_stride_u32',
-  'air_render_set_blend',
-  'air_render_set_resources',
-]);
-
-const AUDIT_CORE_NAMESPACE_EXPORT_NAMES_V3 = Object.freeze(
-  AUDIT_CORE_NAMESPACE_EXPORT_NAMES.filter((name) => !AUDIT_CORE_V4_RENDER_ADDITIVE_EXPORTS.includes(name)),
-);
-
-export const AUDIT_CORE_FINAL_FORM_ABI_VERSION_V3 = 3;
-export const AUDIT_CORE_FINAL_FORM_CAPABILITY_MASK_V3 = 0x1ffe;
-export const AUDIT_CORE_FINAL_FORM_REQUIRED_CAPABILITIES_V3 = 0x111e;
-
-// M232/M256/M367/M375: unified core ABI v4 contract pinned at gate level
+// M232/M256/M367/M375/M386: unified core ABI v4 contract pinned at gate level
 // (mirrors wx-wasm-loader WX_WASM_CORE_ABI_VERSION /
 // WX_WASM_CORE_CAPABILITY_MASK / WX_WASM_CORE_REQUIRED_CAPABILITY_MASK;
 // self-contained literal). Known mask 0x7ffe (bits 1..14 incl.
 // CAP_ARENA_HANDOFF 0x1000, CAP_RENDER_FILTERS_GROUPS 0x2000 and
 // CAP_RENDER_RESOURCES 0x4000); the required mask 0x711e covers
 // layout/style/render-plan/font/hit-test/arena-handoff plus the two ABI v4
-// render feature bits. The ABI v3 pins (176 required / 178 allowed, known
-// 0x1ffe, required 0x111e) are kept alongside for the dual-ABI window.
+// render feature bits. M386: ABI v4 is the only pinned profile (the former
+// ABI v3 dual profile is retired; dist-v3 cores fail closed).
 export const AUDIT_CORE_FINAL_FORM_ABI_VERSION = 4;
 export const AUDIT_CORE_FINAL_FORM_CAPABILITY_MASK = 0x7ffe;
 export const AUDIT_CORE_FINAL_FORM_REQUIRED_CAPABILITIES = 0x711e;
@@ -354,16 +321,6 @@ function pinnedExports(allNames, requiredNames, abiPin = null) {
   });
 }
 
-const AUDIT_CORE_FINAL_FORM_CORE_V3 = pinnedExports(
-  [...AUDIT_CORE_NAMESPACE_EXPORT_NAMES_V3, 'air_core_abi_version', 'air_core_capabilities', 'memory', '__data_end', '__heap_base'],
-  [...AUDIT_CORE_NAMESPACE_EXPORT_NAMES_V3, 'air_core_abi_version', 'air_core_capabilities', 'memory'],
-  {
-    abiVersion: AUDIT_CORE_FINAL_FORM_ABI_VERSION_V3,
-    capabilities: AUDIT_CORE_FINAL_FORM_CAPABILITY_MASK_V3,
-    requiredCapabilitiesMask: AUDIT_CORE_FINAL_FORM_REQUIRED_CAPABILITIES_V3,
-  },
-);
-
 const AUDIT_CORE_FINAL_FORM_CORE_V4 = pinnedExports(
   [...AUDIT_CORE_NAMESPACE_EXPORT_NAMES, 'air_core_abi_version', 'air_core_capabilities', 'memory', '__data_end', '__heap_base'],
   [...AUDIT_CORE_NAMESPACE_EXPORT_NAMES, 'air_core_abi_version', 'air_core_capabilities', 'memory'],
@@ -374,15 +331,17 @@ const AUDIT_CORE_FINAL_FORM_CORE_V4 = pinnedExports(
   },
 );
 
+// M386: single ABI v4 final-form profile (the probe-selected map keeps only
+// ABI 4; an ABI 3/v2/v1 core fails closed with
+// AUDIT_WASM_FINAL_FORM_ABI_VERSION_MISMATCH).
 export const AUDIT_WASM_FINAL_FORM_CORE_PROFILES = Object.freeze({
-  [AUDIT_CORE_FINAL_FORM_ABI_VERSION_V3]: AUDIT_CORE_FINAL_FORM_CORE_V3,
   [AUDIT_CORE_FINAL_FORM_ABI_VERSION]: AUDIT_CORE_FINAL_FORM_CORE_V4,
 });
 
 export const AUDIT_WASM_FINAL_FORM = Object.freeze({
-  // Dual-ABI expectation: top-level fields are the v4 pins (back-compat) and
-  // `abiProfiles` carries the exact per-ABI profiles selected by the
-  // air_core_abi_version() probe inside validateWasmModuleFinalForm.
+  // ABI v4 final-form pin: top-level fields are the v4 pins and `abiProfiles`
+  // carries the single ABI 4 profile selected by the air_core_abi_version()
+  // probe inside validateWasmModuleFinalForm.
   core: Object.freeze({
     ...AUDIT_CORE_FINAL_FORM_CORE_V4,
     abiProfiles: AUDIT_WASM_FINAL_FORM_CORE_PROFILES,
@@ -490,8 +449,8 @@ export function resolveWasmFinalFormExpectation(logicalName, overrides) {
     });
   };
   if (pinned.abiProfiles && typeof pinned.abiProfiles === 'object' && !Array.isArray(pinned.abiProfiles)) {
-    // M375/M380 R2 dual-ABI: tighten every per-ABI profile with the same
-    // override (the probe inside validateWasmModuleFinalForm selects one).
+    // M375/M386: tighten the per-ABI profile(s) with the same override (the
+    // probe inside validateWasmModuleFinalForm selects the pinned ABI 4 entry).
     const abiProfiles = {};
     for (const abi of Object.keys(pinned.abiProfiles)) {
       abiProfiles[abi] = applyOverrides(pinned.abiProfiles[abi]);
@@ -604,11 +563,12 @@ export function validateWasmModuleFinalForm(bytes, expected = {}) {
     return fail('AUDIT_WASM_FINAL_FORM_INVALID_EXPECTATION', 'expected must be an object { requiredExports?, allowedExports? } when provided');
   }
   const rawExpectation = expected || {};
-  // M375/M380 R2 dual-ABI final form: when the expectation carries
-  // `abiProfiles` (map of core ABI version -> pinned profile), the module is
-  // instantiated once and its air_core_abi_version() probe selects the exact
-  // profile (ABI v3 176/178/0x1ffe/0x111e or ABI v4 194/196/0x7ffe/0x711e).
-  // Any other ABI version fails closed.
+  // M375/M386 ABI v4 final form: when the expectation carries `abiProfiles`
+  // (map of core ABI version -> pinned profile), the module is instantiated
+  // once and its air_core_abi_version() probe selects the exact profile.
+  // After the M386 S3a flip the map holds only ABI v4
+  // (194 required / 196 allowed / caps 0x7ffe / required 0x711e); any other
+  // ABI version (v3/v2/v1) fails closed.
   const abiProfiles = rawExpectation.abiProfiles !== undefined && rawExpectation.abiProfiles !== null
     ? rawExpectation.abiProfiles
     : null;
@@ -643,7 +603,7 @@ export function validateWasmModuleFinalForm(bytes, expected = {}) {
         const expectedVersions = Object.keys(abiProfiles).join(' or ');
         return fail(
           'AUDIT_WASM_FINAL_FORM_ABI_VERSION_MISMATCH',
-          `air_core_abi_version() returned ${String(probedAbi)} (expected ${expectedVersions}; ABI v3/v4 unified core required)`,
+          `air_core_abi_version() returned ${String(probedAbi)} (expected ${expectedVersions}; ABI v4 unified core required)`,
           { abiVersion: probedAbi, expectedAbiVersion: Object.keys(abiProfiles).map(Number) },
         );
       }
@@ -713,7 +673,7 @@ export function validateWasmModuleFinalForm(bytes, expected = {}) {
       if (abiVersion !== expectation.abiVersion) {
         return fail(
           'AUDIT_WASM_FINAL_FORM_ABI_VERSION_MISMATCH',
-          `air_core_abi_version() returned ${String(abiVersion)} (expected ${expectation.abiVersion}; ABI v3/v4 unified core required)`,
+          `air_core_abi_version() returned ${String(abiVersion)} (expected ${expectation.abiVersion}; ABI v4 unified core required)`,
           { abiVersion, expectedAbiVersion: expectation.abiVersion },
         );
       }

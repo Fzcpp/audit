@@ -14,27 +14,24 @@
 //   WXWebAssembly 适配（微信小游戏最终宿主）。不保留环境性
 //   宿主字节兜底：WXWebAssembly.instantiate 只接受代码包内相对路径
 //   字符串，字节实例化只存在于测试侧注入宿主 helper（test/platform-wx/**）。
-// - 导出名列表校验（统一 audit-core 双 ABI profile，M375/M380 R2）：按核心
-//   air_core_abi_version() 探针选择 ABI v3 或 ABI v4 精确表面——
-//   v3: 176 必需导出 = 173 命名空间 + 2 core ABI + memory，允许面 178 含
-//       __data_end/__heap_base，caps 已知 0x1ffe / 必需 0x111e；
-//   v4: 194 必需导出 = 191 命名空间（含 18 个 ABI v4 render 导出）+ 2 core ABI
-//       + memory，允许面 196 含 __data_end/__heap_base，caps 已知 0x7ffe / 必需
-//       0x711e。3 个 content-info 导出在 v3/v4 均为必需命名空间导出；
-//   缺导出、类型不符、结果形状畸形或 audit-core profile 出现额外未声明导出
-//   一律抛 WxWasmLoaderError，绝不伪造成功。
-// - M186/M223/M232/M256/M375 单核加载面：loadWxCoreWasm 以 audit-core profile
+// - 导出名列表校验（统一 audit-core ABI v4 profile，M375/M386）：M386 S3a 翻默认
+//   后唯一接受 ABI v4 精确表面——194 必需导出 = 191 命名空间（含 18 个 ABI v4
+//   render 导出）+ 2 core ABI + memory，允许面 196 含 __data_end/__heap_base，
+//   caps 已知 0x7ffe / 必需 0x711e；3 个 content-info 导出为必需命名空间导出。
+//   ABI v3 核心（dist-v3）与旧 v1/v2 核心在导出面与 ABI 探针两处 fail-closed
+//   拒绝。缺导出、类型不符、结果形状畸形或 audit-core profile 出现额外未声明
+//   导出一律抛 WxWasmLoaderError，绝不伪造成功。
+// - M186/M223/M232/M256/M375/M386 单核加载面：loadWxCoreWasm 以 audit-core profile
 //   优先加载统一核心 audit_core.wasm（plain），宿主无法实例化时回退 .wasm.br
-//   孪生一次；导出/ABI（air_core_abi_version 为 3 或 4、air_core_capabilities
-//   携带对应版本已知掩码 0x1ffe/0x7ffe 与必需 CAP 位 0x111e/0x711e）校验失败
-//   绝不重试掩盖，双缺失抛 WX_WASM_CORE_UNAVAILABLE。默认核心产物仍是 ABI v3
-//   dist-v3（tools/wx-build/build-wx.mjs 继续 stage dist-v3），ABI v4 dist-v4
-//   核心按探针接受，直到 S3a 翻默认。M329 规范包路径规则：只有规范统一核心
-//   audit-wasm/audit_core.wasm[.br] 可加载，显式 packagePath/brPackagePath 亦须
-//   归一化落在这两个规范路径内，其余任意 wasm 路径在触碰宿主前 fail-closed
-//   拒绝（不再维护按旧独立布局/字体 shaper 文件名枚举的拒绝清单）。旧独立
-//   布局/字体 shaper profile 已随 M223 删除（唯一核心只有 audit-core；旧 v2/v1
-//   核心在导出面与 ABI 探针两处 fail-closed 拒绝）。
+//   孪生一次；导出/ABI（air_core_abi_version 为 4、air_core_capabilities 携带
+//   已知掩码 0x7ffe 与必需 CAP 位 0x711e）校验失败绝不重试掩盖，双缺失抛
+//   WX_WASM_CORE_UNAVAILABLE。默认核心产物为 ABI v4 dist-v4
+//   （tools/wx-build/build-wx.mjs stage dist-v4；web boot 默认同源）。M329 规范
+//   包路径规则：只有规范统一核心 audit-wasm/audit_core.wasm[.br] 可加载，显式
+//   packagePath/brPackagePath 亦须归一化落在这两个规范路径内，其余任意 wasm
+//   路径在触碰宿主前 fail-closed 拒绝（不再维护按旧独立布局/字体 shaper 文件名
+//   枚举的拒绝清单）。旧独立布局/字体 shaper profile 已随 M223 删除（唯一核心
+//   只有 audit-core；旧 v3/v2/v1 核心在导出面与 ABI 探针两处 fail-closed 拒绝）。
 
 import { WASM_URL_RE, WX_ENTRY_AUDIT_CORE_WASM_PATHS } from './wx-entry.mjs';
 
@@ -56,19 +53,17 @@ export const WX_WASM_ERROR_CODES = Object.freeze({
 });
 
 export const WX_WASM_CORE_PROFILE = 'audit-core';
-// M256/M367/M375: unified core dual-ABI profile until the S3a flip.
+// M256/M367/M375/M386: unified core ABI v4 is the ONLY accepted profile after
+// the S3a default flip (crates/audit-core/dist-v4/audit_core.wasm).
 // The default wx build (tools/wx-build/build-wx.mjs) stages the committed ABI
-// v3 core (crates/audit-core/dist-v3/audit_core.wasm) and imports the
-// v3-compatible exported constants below; the loader additionally accepts the
-// aggregated ABI v4 core (crates/audit-core/dist-v4/audit_core.wasm) by
-// probing the core's air_core_abi_version() (see WASM_CORE_ABI_PROFILES).
-// v3: 176 required exports (173 namespace functions + 2 core ABI + memory),
-// 178 allowed names; caps known 0x1ffe, required 0x111e.
+// v4 core and imports the ABI v4 exported constants below; the web boot
+// default (src/air-web-boot/resources.mjs CORE_WASM_REL) points at dist-v4 too.
 // v4: 194 required exports (191 namespace functions + 2 core ABI + memory),
-// 196 allowed names (18 additive S2e/S2d render exports); caps known 0x7ffe,
-// required 0x711e.
-export const WX_WASM_CORE_ABI_VERSION = 3;
-export const WX_WASM_CORE_CAPABILITY_MASK = 0x1ffe;
+// 196 allowed names (191 namespace + 2 core ABI + memory + __data_end/__heap_base);
+// caps known mask 0x7ffe, required 0x711e. ABI v3/v2/v1 cores fail closed on
+// both the strict export surface and the air_core_abi_version() probe.
+export const WX_WASM_CORE_ABI_VERSION = 4;
+export const WX_WASM_CORE_CAPABILITY_MASK = 0x7ffe;
 export const WX_WASM_CORE_CAPABILITY_BITS = Object.freeze({
   LAYOUT: 0x2,
   STYLE: 0x4,
@@ -82,42 +77,32 @@ export const WX_WASM_CORE_CAPABILITY_BITS = Object.freeze({
   ANIM: 0x400,
   RENDER_EXT: 0x800,
   ARENA_HANDOFF: 0x1000,
+  RENDER_FILTERS_GROUPS: 0x2000,
+  RENDER_RESOURCES: 0x4000,
 });
-// Capability bits the wx boot stack relies on (ABI v3): layout + style +
-// render-plan + font namespaces plus CAP_HIT_TEST and CAP_ARENA_HANDOFF
-// (0x1000) carrying the 7 air_arena_* registry exports + 9 kernel handoff
-// segment exports (layout/style/render publish/consume paths). Missing any of
-// them fails closed (see verifyCoreWasmAbi); bit 0 reserved and bits 13..31
-// unknown fail closed under ABI v3.
+// Capability bits the wx boot stack relies on (ABI v4): layout + style +
+// render-plan + font namespaces plus CAP_HIT_TEST, CAP_ARENA_HANDOFF (0x1000)
+// carrying the 7 air_arena_* registry exports + 9 kernel handoff segment
+// exports, and the two ABI v4 render feature bits CAP_RENDER_FILTERS_GROUPS
+// (0x2000) + CAP_RENDER_RESOURCES (0x4000). Missing any of them fails closed
+// (see verifyCoreWasmAbi); bit 0 reserved and bits 15..31 unknown fail closed.
 export const WX_WASM_CORE_REQUIRED_CAPABILITY_MASK = WX_WASM_CORE_CAPABILITY_BITS.LAYOUT
   | WX_WASM_CORE_CAPABILITY_BITS.STYLE
   | WX_WASM_CORE_CAPABILITY_BITS.RENDER_PLAN
   | WX_WASM_CORE_CAPABILITY_BITS.FONT
   | WX_WASM_CORE_CAPABILITY_BITS.HIT_TEST
-  | WX_WASM_CORE_CAPABILITY_BITS.ARENA_HANDOFF;
+  | WX_WASM_CORE_CAPABILITY_BITS.ARENA_HANDOFF
+  | WX_WASM_CORE_CAPABILITY_BITS.RENDER_FILTERS_GROUPS
+  | WX_WASM_CORE_CAPABILITY_BITS.RENDER_RESOURCES;
 
-// ABI v4 constants (M367/M375). The loader accepts both ABI 3 and ABI 4 cores
-// (selected by the air_core_abi_version() probe); these are the v4 pins, kept
-// separate from the v3-compatible defaults above until S3a flips the wx build
-// to dist-v4.
-export const WX_WASM_CORE_ABI_VERSION_V4 = 4;
-export const WX_WASM_CORE_CAPABILITY_MASK_V4 = 0x7ffe;
-export const WX_WASM_CORE_CAPABILITY_BITS_V4 = Object.freeze({
-  ...WX_WASM_CORE_CAPABILITY_BITS,
-  RENDER_FILTERS_GROUPS: 0x2000,
-  RENDER_RESOURCES: 0x4000,
-});
-export const WX_WASM_CORE_REQUIRED_CAPABILITY_MASK_V4 = WX_WASM_CORE_CAPABILITY_BITS_V4.LAYOUT
-  | WX_WASM_CORE_CAPABILITY_BITS_V4.STYLE
-  | WX_WASM_CORE_CAPABILITY_BITS_V4.RENDER_PLAN
-  | WX_WASM_CORE_CAPABILITY_BITS_V4.FONT
-  | WX_WASM_CORE_CAPABILITY_BITS_V4.HIT_TEST
-  | WX_WASM_CORE_CAPABILITY_BITS_V4.ARENA_HANDOFF
-  | WX_WASM_CORE_CAPABILITY_BITS_V4.RENDER_FILTERS_GROUPS
-  | WX_WASM_CORE_CAPABILITY_BITS_V4.RENDER_RESOURCES;
+// M375 back-compat aliases: the V4 pins are the defaults above (same values
+// and same object identities). No ABI v3 profile exists after M386.
+export const WX_WASM_CORE_ABI_VERSION_V4 = WX_WASM_CORE_ABI_VERSION;
+export const WX_WASM_CORE_CAPABILITY_MASK_V4 = WX_WASM_CORE_CAPABILITY_MASK;
+export const WX_WASM_CORE_CAPABILITY_BITS_V4 = WX_WASM_CORE_CAPABILITY_BITS;
+export const WX_WASM_CORE_REQUIRED_CAPABILITY_MASK_V4 = WX_WASM_CORE_REQUIRED_CAPABILITY_MASK;
 export const WX_WASM_CORE_SUPPORTED_ABI_VERSIONS = Object.freeze([
   WX_WASM_CORE_ABI_VERSION,
-  WX_WASM_CORE_ABI_VERSION_V4,
 ]);
 export const WX_WASM_CORE_PACKAGE_PATHS = WX_ENTRY_AUDIT_CORE_WASM_PATHS;
 
@@ -150,20 +135,18 @@ export class WxWasmLoaderError extends Error {
   }
 }
 
-// 统一 audit-core ABI v3（P6 persistent core，crates/audit-core/dist-v3/audit_core.wasm）
-// 导出契约：八个命名空间共 173 个必需函数导出（44 air_layout_* + 20 air_style_* +
-// 55 air_render_* + 15 fs_* + 11 air_hit_* + 9 air_svg_* + 12 air_anim_* +
-// 7 air_arena_*），加 air_core_abi_version / air_core_capabilities / memory /
-// __data_end / __heap_base 共 178 个导出名；必需列表 176 项（173 命名空间函数
-// + 2 core ABI + memory）不强制 __data_end/__heap_base。ABI v3 严格加性于 v2：
-// 新增 7 arena handoff registry 导出 + 4 layout + 5 style（2 handoff + 3
-// content-info）+ 3 render 导出；v2 的 2 个附加 render 导出
-// （air_render_text_shadow_count/_ptr）在 v3 已并入必需命名空间集合。M289：
-// audit-core 的 `abi-v3` feature 启用 style `content-info`，额外导出 3 个
-// content-info 函数（air_style_content_count / _len / _ptr，SCT1 表访问器）；
-// M349 起该三导出为必需 v3 style 命名空间导出（不再有可选组，缺失即
-// MISSING_EXPORTS）。其余任何未声明的额外导出仍然 fail-closed 拒绝。
-export const AUDIT_CORE_NAMESPACE_EXPORTS = Object.freeze([
+// 统一 audit-core ABI v4（P6 persistent core，crates/audit-core/dist-v4/audit_core.wasm）
+// 导出契约（M386 起唯一接受）：八个命名空间共 191 个必需函数导出（44
+// air_layout_* + 20 air_style_* + 73 air_render_*（55 v3 + 13 S2e filters/groups
+// + 5 S2d resources/image-item）+ 15 fs_* + 11 air_hit_* + 9 air_svg_* +
+// 12 air_anim_* + 7 air_arena_*），加 air_core_abi_version / air_core_capabilities
+// / memory / __data_end / __heap_base 共 196 个导出名；必需列表 194 项（191
+// 命名空间函数 + 2 core ABI + memory）不强制 __data_end/__heap_base。ABI v4 严格
+// 加性于 v3：18 个 additive render 导出（13 S2e filters/groups + 5 S2d
+// resources/image-item）；3 个 style content-info 导出（air_style_content_count /
+// _len / _ptr，SCT1 表访问器）自 M349 起为必需命名空间导出。ABI v3（dist-v3）
+// 及旧 v2/v1 核心一律 fail-closed 拒绝（缺 18 个 v4 render 导出 + ABI 探针不符）。
+const AUDIT_CORE_NAMESPACE_BASE_EXPORTS = Object.freeze([
   'air_anim_abi_version',
   'air_anim_input_ensure',
   'air_anim_last_status',
@@ -338,34 +321,8 @@ export const AUDIT_CORE_NAMESPACE_EXPORTS = Object.freeze([
   'fs_parse_face',
   'fs_units_per_em',
 ]);
-export const AUDIT_CORE_LAYOUT_EXPORTS = Object.freeze(AUDIT_CORE_NAMESPACE_EXPORTS.filter((name) => name.startsWith('air_layout_')));
-export const AUDIT_CORE_FONT_EXPORTS = Object.freeze(AUDIT_CORE_NAMESPACE_EXPORTS.filter((name) => name.startsWith('fs_')));
-export const AUDIT_CORE_HIT_EXPORTS = Object.freeze(AUDIT_CORE_NAMESPACE_EXPORTS.filter((name) => name.startsWith('air_hit_')));
-// M256: under core ABI v3 the two former optional additive render exports
-// (air_render_text_shadow_count / _ptr) are part of the required 55-function
-// render namespace. M349: the 3 style content-info exports (enabled by the
-// core `abi-v3` feature, M289) are required v3 namespace exports; there are
-// no optional exports left in the audit-core profile (173 namespace + 2 core
-// ABI + memory = 176 required; __data_end/__heap_base allowed but optional).
-export const AUDIT_CORE_EXPORTS = Object.freeze([
-  ...AUDIT_CORE_NAMESPACE_EXPORTS,
-  'air_core_abi_version',
-  'air_core_capabilities',
-  'memory',
-  '__data_end',
-  '__heap_base',
-]);
-
-export const AUDIT_CORE_REQUIRED_EXPORTS = Object.freeze([
-  ...AUDIT_CORE_NAMESPACE_EXPORTS,
-  'air_core_abi_version',
-  'air_core_capabilities',
-  'memory',
-]);
-
 // M367/M375: the 18 additive render exports folded into core ABI v4 (13 S2e
-// filters/groups + 5 S2d resources/image-item) and the resulting exact v4
-// surface: 191 namespace functions / 194 required exports / 196 allowed.
+// filters/groups + 5 S2d resources/image-item) over the v3 base namespace list.
 export const AUDIT_CORE_V4_RENDER_ADDITIVE_EXPORTS = Object.freeze([
   'air_render_filter_function_count',
   'air_render_filter_function_ptr',
@@ -387,26 +344,39 @@ export const AUDIT_CORE_V4_RENDER_ADDITIVE_EXPORTS = Object.freeze([
   'air_render_set_resources',
 ]);
 
-export const AUDIT_CORE_V4_NAMESPACE_EXPORTS = Object.freeze([
-  ...AUDIT_CORE_NAMESPACE_EXPORTS,
+// M386: the audit-core namespace surface is the ABI v4 list (191 sorted names).
+export const AUDIT_CORE_NAMESPACE_EXPORTS = Object.freeze([
+  ...AUDIT_CORE_NAMESPACE_BASE_EXPORTS,
   ...AUDIT_CORE_V4_RENDER_ADDITIVE_EXPORTS,
 ].sort());
+export const AUDIT_CORE_V4_NAMESPACE_EXPORTS = AUDIT_CORE_NAMESPACE_EXPORTS;
 
-export const AUDIT_CORE_V4_EXPORTS = Object.freeze([
-  ...AUDIT_CORE_V4_NAMESPACE_EXPORTS,
+export const AUDIT_CORE_LAYOUT_EXPORTS = Object.freeze(AUDIT_CORE_NAMESPACE_EXPORTS.filter((name) => name.startsWith('air_layout_')));
+export const AUDIT_CORE_FONT_EXPORTS = Object.freeze(AUDIT_CORE_NAMESPACE_EXPORTS.filter((name) => name.startsWith('fs_')));
+export const AUDIT_CORE_HIT_EXPORTS = Object.freeze(AUDIT_CORE_NAMESPACE_EXPORTS.filter((name) => name.startsWith('air_hit_')));
+// M256: under core ABI v4 the two former optional additive render exports
+// (air_render_text_shadow_count / _ptr) are part of the required 73-function
+// render namespace. M349: the 3 style content-info exports are required
+// namespace exports; there are no optional exports left in the audit-core
+// profile (191 namespace + 2 core ABI + memory = 194 required;
+// __data_end/__heap_base allowed but optional).
+export const AUDIT_CORE_EXPORTS = Object.freeze([
+  ...AUDIT_CORE_NAMESPACE_EXPORTS,
   'air_core_abi_version',
   'air_core_capabilities',
   'memory',
   '__data_end',
   '__heap_base',
 ]);
+export const AUDIT_CORE_V4_EXPORTS = AUDIT_CORE_EXPORTS;
 
-export const AUDIT_CORE_V4_REQUIRED_EXPORTS = Object.freeze([
-  ...AUDIT_CORE_V4_NAMESPACE_EXPORTS,
+export const AUDIT_CORE_REQUIRED_EXPORTS = Object.freeze([
+  ...AUDIT_CORE_NAMESPACE_EXPORTS,
   'air_core_abi_version',
   'air_core_capabilities',
   'memory',
 ]);
+export const AUDIT_CORE_V4_REQUIRED_EXPORTS = AUDIT_CORE_REQUIRED_EXPORTS;
 
 export const WASM_EXPORT_PROFILES = Object.freeze({
   'audit-core': Object.freeze({
@@ -419,21 +389,11 @@ export const WASM_EXPORT_PROFILES = Object.freeze({
   }),
 });
 
-// M375/M380 R2: per-ABI exact surfaces for the dual-ABI audit-core profile.
-// ABI 3 stays the default (WASM_EXPORT_PROFILES['audit-core']); ABI 4 is
-// selected when the loaded exports' air_core_abi_version() probe returns 4.
-const AUDIT_CORE_V4_PROFILE = Object.freeze({
-  profile: 'audit-core',
-  exportNames: AUDIT_CORE_V4_EXPORTS,
-  requiredExports: AUDIT_CORE_V4_REQUIRED_EXPORTS,
-  expectedExportCount: AUDIT_CORE_V4_EXPORTS.length,
-  requiredExportCount: AUDIT_CORE_V4_REQUIRED_EXPORTS.length,
-  rejectUnexpectedExports: true,
-});
-
+// M386: ABI v4 is the single accepted audit-core profile (WASM_EXPORT_PROFILES
+// ['audit-core'] = 194 required / 196 allowed, caps 0x7ffe / required 0x711e);
+// the per-ABI profile map keeps only the ABI v4 entry.
 export const WASM_CORE_ABI_PROFILES = Object.freeze({
   [WX_WASM_CORE_ABI_VERSION]: WASM_EXPORT_PROFILES['audit-core'],
-  [WX_WASM_CORE_ABI_VERSION_V4]: AUDIT_CORE_V4_PROFILE,
 });
 
 // ES2018-safe Object.fromEntries equivalent: plain data properties on a
@@ -473,42 +433,6 @@ const WASM_PROFILE_ALLOWED_SETS = Object.freeze(buildProfileSets(
   WASM_EXPORT_PROFILES,
   (profile) => (profile.rejectUnexpectedExports === true ? new Set(profile.exportNames) : null),
 ));
-
-// M375/M380 R2: prebuilt lookup sets for the ABI v4 audit-core surface (the
-// shared read-only sets above cover the v3 default profile). Same
-// copy-on-write contract: callers never mutate these sets.
-const WASM_CORE_V4_REQUIRED_SET = new Set(AUDIT_CORE_V4_REQUIRED_EXPORTS);
-const WASM_CORE_V4_ALLOWED_SET = new Set(AUDIT_CORE_V4_EXPORTS);
-
-// Probe air_core_abi_version() on a wasm exports object without trusting it:
-// non-function / throwing / non-integer probes yield null (callers fall back
-// to the v3 default profile so the strict export check reports the drift).
-function probeCoreAbiVersion(exportsObj) {
-  if (!exportsObj || typeof exportsObj !== 'object') return null;
-  let fn;
-  try {
-    fn = exportsObj.air_core_abi_version;
-  } catch {
-    return null;
-  }
-  if (typeof fn !== 'function') return null;
-  let value;
-  try {
-    value = fn.call(exportsObj);
-  } catch {
-    return null;
-  }
-  return typeof value === 'number' && Number.isInteger(value) ? value : null;
-}
-
-// M375/M380 R2: dual-ABI audit-core profile selection. ABI 4 is selected only
-// when the probe reports 4; every other value (3, legacy 1/2, unknown) uses
-// the v3 default profile so legacy cores fail on the strict export surface.
-function selectCoreAbiProfile(exportsObj) {
-  return probeCoreAbiVersion(exportsObj) === WX_WASM_CORE_ABI_VERSION_V4
-    ? WASM_CORE_ABI_PROFILES[WX_WASM_CORE_ABI_VERSION_V4]
-    : WASM_CORE_ABI_PROFILES[WX_WASM_CORE_ABI_VERSION];
-}
 
 const HOST_KINDS = Object.freeze(['wxwebassembly', 'webassembly', 'injected']);
 const HOST_KIND_SET = new Set(HOST_KINDS);
@@ -634,7 +558,7 @@ function normalizeExpectedExportsList(list, label) {
   return { names: out, seen };
 }
 
-function resolveExpectedExports(options, exportsObj = null) {
+function resolveExpectedExports(options) {
   let expectedNames = null;
   let expectedSet = null;
   let allowedSet = null;
@@ -648,18 +572,10 @@ function resolveExpectedExports(options, exportsObj = null) {
     // are only read (never copied) when no extra exports are merged
     // (the common boot/prewarm hot path).
     const profile = WASM_EXPORT_PROFILES[profileName];
-    if (profileName === WX_WASM_CORE_PROFILE && selectCoreAbiProfile(exportsObj) === WASM_CORE_ABI_PROFILES[WX_WASM_CORE_ABI_VERSION_V4]) {
-      // M375/M380 R2 dual-ABI: the probe reported ABI 4 — validate against the
-      // exact v4 surface (194 required / 196 allowed).
-      expectedNames = AUDIT_CORE_V4_PROFILE.requiredExports;
-      expectedSet = WASM_CORE_V4_REQUIRED_SET;
-      allowedSet = WASM_CORE_V4_ALLOWED_SET;
-    } else {
-      expectedNames = WASM_EXPORT_PROFILES[profileName].requiredExports;
-      expectedSet = WASM_PROFILE_REQUIRED_SETS[profileName];
-      if (profile.rejectUnexpectedExports === true) {
-        allowedSet = WASM_PROFILE_ALLOWED_SETS[profileName];
-      }
+    expectedNames = WASM_EXPORT_PROFILES[profileName].requiredExports;
+    expectedSet = WASM_PROFILE_REQUIRED_SETS[profileName];
+    if (profile.rejectUnexpectedExports === true) {
+      allowedSet = WASM_PROFILE_ALLOWED_SETS[profileName];
     }
   }
   if (options.expectedExports !== undefined) {
@@ -715,7 +631,7 @@ export function validateWasmExports(candidate, options = {}) {
       { phase: 'exports' },
     );
   }
-  const { expectedNames, profileName, allowedSet } = resolveExpectedExports(options, exportsObj);
+  const { expectedNames, profileName, allowedSet } = resolveExpectedExports(options);
   if (!expectedNames) return exportsObj;
 
   const missing = [];
@@ -900,7 +816,7 @@ export async function instantiateWxWasm(packagePath, options = {}) {
   }
   // Early option validation (invalid profile / expectedExports shape fails
   // before touching the host). The effective expectation is resolved again
-  // from the instantiated exports once the ABI probe is available.
+  // from the validated exports for the result metadata.
   resolveExpectedExports(options);
   const imports = options.imports === undefined ? {} : options.imports;
   const hostInfo = resolveHost(options);
@@ -917,13 +833,14 @@ export async function instantiateWxWasm(packagePath, options = {}) {
     );
   }
   const norm = validateLoadedExports(normalizeInstantiateResult(raw, cleanPath, 'wx-path'), options, cleanPath);
-  const expected = resolveExpectedExports(options, norm.exports);
+  const expected = resolveExpectedExports(options);
   return buildResult({ cleanPath, hostInfo, norm, expected });
 }
 
-// M186/M223/M232/M256: single unified-core load path (audit_core.wasm / audit_core.wasm.br,
-// ABI v3 `audit-core` profile: 176 required exports = 173 namespace functions +
-// 2 core ABI + memory, incl. the M349-required content-info trio). Plain
+// M186/M223/M232/M256/M386: single unified-core load path (audit_core.wasm /
+// audit_core.wasm.br, ABI v4 `audit-core` profile: 194 required exports = 191
+// namespace functions + 2 core ABI + memory, incl. the M349-required
+// content-info trio and the 18 ABI v4 additive render exports). Plain
 // `.wasm` is attempted first; when the
 // host cannot instantiate it (missing file / compile failure in path mode) the
 // brotli twin `.wasm.br` is attempted once. Export/ABI validation failures are
@@ -945,15 +862,15 @@ export function coreWasmBrPath(cleanPath) {
   return `${cleanPath}.br`;
 }
 
-// Validate the unified core ABI probes fail-closed (M375/M380 R2 dual ABI):
-// `air_core_abi_version()` must return 3 or 4 and `air_core_capabilities()` a
-// known bitmask for that version — ABI v3: reserved bit 0 clear, no bits
-// outside 0x1ffe, required bits 0x111e (layout/style/render-plan/font/hit-test/
-// arena-handoff); ABI v4: no bits outside 0x7ffe, required bits 0x711e (the v3
-// bits plus CAP_RENDER_FILTERS_GROUPS 0x2000 and CAP_RENDER_RESOURCES 0x4000).
+// Validate the unified core ABI probes fail-closed (M386 ABI v4 only):
+// `air_core_abi_version()` must return 4 and `air_core_capabilities()` a known
+// bitmask: reserved bit 0 clear, no bits outside 0x7ffe, required bits 0x711e
+// (layout/style/render-plan/font/hit-test/arena-handoff plus
+// CAP_RENDER_FILTERS_GROUPS 0x2000 and CAP_RENDER_RESOURCES 0x4000).
 // Callers that need an extra namespace bit such as SVG/ANIM still gate on the
-// returned mask. M232/M256: v1 cores (abi 1 / 0x7e) and v2 cores (abi 2 /
-// 0xffe) fail closed with CORE_ABI_INVALID on the ABI version probe.
+// returned mask. M232/M256/M386: v1 cores (abi 1 / 0x7e), v2 cores (abi 2 /
+// 0xffe) and the retired v3 core (abi 3 / 0x1ffe) fail closed with
+// CORE_ABI_INVALID on the ABI version probe.
 export function verifyCoreWasmAbi(exportsObj, label = 'audit-core') {
   const fail = (why, details = {}) => new WxWasmLoaderError(
     `verifyCoreWasmAbi(${label}): ${why}`,
@@ -972,15 +889,11 @@ export function verifyCoreWasmAbi(exportsObj, label = 'audit-core') {
   } catch (e) {
     throw fail(`air_core_abi_version() threw: ${errorMessage(e)}`, { cause: e });
   }
-  if (version !== WX_WASM_CORE_ABI_VERSION && version !== WX_WASM_CORE_ABI_VERSION_V4) {
-    throw fail(`air_core_abi_version() returned ${describeValue(version)} (expected ${WX_WASM_CORE_ABI_VERSION} or ${WX_WASM_CORE_ABI_VERSION_V4})`);
+  if (version !== WX_WASM_CORE_ABI_VERSION) {
+    throw fail(`air_core_abi_version() returned ${describeValue(version)} (expected ${WX_WASM_CORE_ABI_VERSION})`);
   }
-  const knownCapabilityMask = version === WX_WASM_CORE_ABI_VERSION_V4
-    ? WX_WASM_CORE_CAPABILITY_MASK_V4
-    : WX_WASM_CORE_CAPABILITY_MASK;
-  const requiredCapabilityMask = version === WX_WASM_CORE_ABI_VERSION_V4
-    ? WX_WASM_CORE_REQUIRED_CAPABILITY_MASK_V4
-    : WX_WASM_CORE_REQUIRED_CAPABILITY_MASK;
+  const knownCapabilityMask = WX_WASM_CORE_CAPABILITY_MASK;
+  const requiredCapabilityMask = WX_WASM_CORE_REQUIRED_CAPABILITY_MASK;
   let capabilities;
   try {
     capabilities = exportsObj.air_core_capabilities();
@@ -998,16 +911,15 @@ export function verifyCoreWasmAbi(exportsObj, label = 'audit-core') {
     throw fail(`air_core_capabilities() carries unknown bits (mask ${mask}; known mask 0x${knownCapabilityMask.toString(16)})`);
   }
   if ((mask & requiredCapabilityMask) !== requiredCapabilityMask) {
-    throw fail(`air_core_capabilities() mask ${mask} lacks required capability bits (need 0x${requiredCapabilityMask.toString(16)}: layout/style/render-plan/font/hit-test/arena-handoff)`);
+    throw fail(`air_core_capabilities() mask ${mask} lacks required capability bits (need 0x${requiredCapabilityMask.toString(16)}: layout/style/render-plan/font/hit-test/arena-handoff/render-filters-groups/render-resources)`);
   }
   return { abiVersion: version, capabilities: mask };
 }
 
 // Load the unified persistent core through the wx wasm loader's `audit-core`
-// dual-ABI profile: ABI v3 (176 required / 178 allowed, caps 0x1ffe) or
-// ABI v4 (194 required / 196 allowed, caps 0x7ffe), selected by the core's
-// air_core_abi_version() probe; strict unexpected-export rejection and ABI
-// probe.
+// ABI v4 profile: 194 required / 196 allowed, caps 0x7ffe / required 0x711e;
+// strict unexpected-export rejection and ABI probe. ABI v3/v2/v1 cores fail
+// closed (export surface and ABI probe).
 // Options:
 //   - options.packagePath (default WX_ENTRY_AUDIT_CORE_WASM_PATHS.core; only
 //     canonical audit-wasm/audit_core.wasm[.br] paths are accepted)
@@ -1021,13 +933,13 @@ export function verifyCoreWasmAbi(exportsObj, label = 'audit-core') {
 // Every non-canonical package path fails closed with
 // WX_WASM_NON_CANONICAL_CORE_PATH before any instantiate attempt.
 // `options.expectedExports` is rejected: the unified core is pinned to the
-// strict audit-core ABI v3/v4 profiles (no widening).
+// strict audit-core ABI v4 profile (no widening).
 // Success result: instantiateWxWasm result plus `corePath`, `coreBrFallback`,
 // `attemptedPaths`, `coreAbiVersion`, `capabilities`.
 export async function loadWxCoreWasm(options = {}) {
   if (!isPlainObject(options)) throw new TypeError('loadWxCoreWasm: options must be a plain object');
   if (options.expectedExports !== undefined) {
-    throw optionError('options.expectedExports is not supported by loadWxCoreWasm: the unified core is pinned to the strict audit-core ABI v3/v4 profiles');
+    throw optionError('options.expectedExports is not supported by loadWxCoreWasm: the unified core is pinned to the strict audit-core ABI v4 profile');
   }
   const nonCanonicalPathError = (badPath) => new WxWasmLoaderError(
     `loadWxCoreWasm(${badPath}): only the canonical unified core package paths ${CANONICAL_CORE_WASM_PACKAGE_PATHS.join(' / ')} are loadable (single unified core inside the audit-wasm/ subpackage); explicit packagePath must normalize to one of them`,
@@ -1083,7 +995,7 @@ export async function loadWxCoreWasm(options = {}) {
         { phase: 'core-load', path: candidatePath },
       );
     }
-    // Idempotent re-validation: injected loaders get the same strict ABI v3
+    // Idempotent re-validation: injected loaders get the same strict ABI v4
     // check as instantiateWxWasm(path, { profile: 'audit-core' }).
     const validated = validateWasmExports(exportsObj, { profile: WX_WASM_CORE_PROFILE });
     const abi = verifyCoreWasmAbi(validated, candidatePath);

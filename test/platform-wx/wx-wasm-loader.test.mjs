@@ -1,5 +1,5 @@
 // M424/M256/M336: wx wasm loader 单测（L1-static-host-shim 口径）。
-// 覆盖：统一 audit-core 双 ABI profile（M375/M380 R2，按 air_core_abi_version() 探针选择）：ABI v3（173 命名空间 + 2 core ABI + memory + 2 globals = 178 allowed / 176 required）与 ABI v4（191 命名空间（含 content-info 三导出与 18 个 ABI v4 render 导出）+ 2 core ABI + memory + 2 globals = 196 allowed / 194 required）分别与 committed dist-v3 / dist-v4 core 对拍、包路径守卫负例矩阵、
+// 覆盖：统一 audit-core ABI v4 唯一 profile（M386 S3a 翻默认后只接受 ABI v4：191 命名空间（含 content-info 三导出与 18 个 ABI v4 render 导出）+ 2 core ABI + memory + 2 globals = 196 allowed / 194 required）与 committed dist-v4 core 对拍、dist-v3（ABI v3）fail-closed 拒绝、包路径守卫负例矩阵、
 // 假 WXWebAssembly 的 {instance}/直接 instance 两种返回形态（同步与 Promise）、
 // 注入宿主 path instantiate（测试侧 helper 负责用 Node WebAssembly + 读取 committed wasm 字节）、
 // 导出缺失/类型不符 fail-closed、明确错误码与 default host 适配。
@@ -73,30 +73,30 @@ function makeHost(impl) {
 
 const isLoaderError = (code) => (e) => e instanceof WxWasmLoaderError && e.code === code && e.errCode === code;
 
-test('export profiles: only the audit-core profile exists (dual ABI v3 178/176 + v4 196/194) and it matches committed dist-v3 / dist-v4 core export names', () => {
+test('export profiles: only the audit-core profile exists (ABI v4 196/194, ABI v3 retired) and it matches the committed dist-v4 core export names', () => {
   assert.equal(WX_WASM_LOADER_SCHEMA_VERSION, 'audit-wx-wasm-loader/1');
   assert.equal(WX_WASM_LOADER_EVIDENCE_LAYER, 'L1-static-host-shim');
 
-  // ABI v3 stays the default/compat profile (build-wx imports these constants).
-  assert.equal(WX_WASM_CORE_ABI_VERSION, 3);
-  assert.equal(WX_WASM_CORE_CAPABILITY_MASK, 0x1ffe);
-  assert.equal(WX_WASM_CORE_REQUIRED_CAPABILITY_MASK, 0x111e);
+  // M386: ABI v4 is the only accepted profile (build-wx imports these constants).
+  assert.equal(WX_WASM_CORE_ABI_VERSION, 4);
+  assert.equal(WX_WASM_CORE_CAPABILITY_MASK, 0x7ffe);
+  assert.equal(WX_WASM_CORE_REQUIRED_CAPABILITY_MASK, 0x711e);
   assert.equal(WX_WASM_CORE_ABI_VERSION_V4, 4);
   assert.equal(WX_WASM_CORE_CAPABILITY_MASK_V4, 0x7ffe);
   assert.equal(WX_WASM_CORE_REQUIRED_CAPABILITY_MASK_V4, 0x711e);
 
   assert.ok(Array.isArray(AUDIT_CORE_EXPORTS));
   assert.ok(Array.isArray(AUDIT_CORE_REQUIRED_EXPORTS));
-  assert.equal(AUDIT_CORE_EXPORTS.length, 178, 'v3 allowed: 173 namespace (incl. content-info trio) + 2 core ABI + memory + 2 globals');
-  assert.equal(AUDIT_CORE_REQUIRED_EXPORTS.length, 176, 'v3 required: 173 namespace + 2 core ABI + memory');
-  assert.equal(new Set(AUDIT_CORE_EXPORTS).size, 178);
-  assert.equal(new Set(AUDIT_CORE_REQUIRED_EXPORTS).size, 176);
+  assert.equal(AUDIT_CORE_EXPORTS.length, 196, 'v4 allowed: 191 namespace (incl. content-info trio + 18 ABI v4 render exports) + 2 core ABI + memory + 2 globals');
+  assert.equal(AUDIT_CORE_REQUIRED_EXPORTS.length, 194, 'v4 required: 191 namespace + 2 core ABI + memory');
+  assert.equal(new Set(AUDIT_CORE_EXPORTS).size, 196);
+  assert.equal(new Set(AUDIT_CORE_REQUIRED_EXPORTS).size, 194);
   assert.equal(AUDIT_CORE_V4_EXPORTS.length, 196, 'v4 allowed: 191 namespace (incl. content-info trio + 18 ABI v4 render exports) + 2 core ABI + memory + 2 globals');
   assert.equal(AUDIT_CORE_V4_REQUIRED_EXPORTS.length, 194, 'v4 required: 191 namespace + 2 core ABI + memory');
   assert.equal(new Set(AUDIT_CORE_V4_EXPORTS).size, 196);
   assert.equal(new Set(AUDIT_CORE_V4_REQUIRED_EXPORTS).size, 194);
   for (const name of ['air_style_content_count', 'air_style_content_len', 'air_style_content_ptr']) {
-    assert.ok(AUDIT_CORE_REQUIRED_EXPORTS.includes(name), `M349: ${name} is a required v3 audit-core export`);
+    assert.ok(AUDIT_CORE_REQUIRED_EXPORTS.includes(name), `M349: ${name} is a required audit-core export`);
     assert.ok(AUDIT_CORE_V4_REQUIRED_EXPORTS.includes(name), `M349: ${name} is a required v4 audit-core export`);
   }
   for (const name of AUDIT_CORE_REQUIRED_EXPORTS) {
@@ -114,15 +114,15 @@ test('export profiles: only the audit-core profile exists (dual ABI v3 178/176 +
   assert.ok(Object.isFrozen(WASM_EXPORT_PROFILES));
   assert.equal(coreProfile.exportNames, AUDIT_CORE_EXPORTS);
   assert.equal(coreProfile.requiredExports, AUDIT_CORE_REQUIRED_EXPORTS);
-  assert.equal(coreProfile.expectedExportCount, 178);
-  assert.equal(coreProfile.requiredExportCount, 176);
+  assert.equal(coreProfile.expectedExportCount, 196);
+  assert.equal(coreProfile.requiredExportCount, 194);
   assert.equal(Object.prototype.hasOwnProperty.call(coreProfile, 'optionalExports'), false);
   assert.equal(coreProfile.rejectUnexpectedExports, true);
   assert.equal(WASM_EXPORT_PROFILES['audit-layout-kernel'], undefined);
   assert.equal(WASM_EXPORT_PROFILES['audit-font-shaper'], undefined);
 
-  // M375/M380 R2 dual-ABI: ABI v4 profile is selected by the air_core_abi_version() probe.
-  assert.deepEqual(Object.keys(WASM_CORE_ABI_PROFILES).sort(), ['3', '4']);
+  // M386: ABI v4 is the single accepted profile (no v3 profile remains).
+  assert.deepEqual(Object.keys(WASM_CORE_ABI_PROFILES), ['4']);
   const v4Profile = WASM_CORE_ABI_PROFILES[4];
   assert.equal(v4Profile.exportNames, AUDIT_CORE_V4_EXPORTS);
   assert.equal(v4Profile.requiredExports, AUDIT_CORE_V4_REQUIRED_EXPORTS);
@@ -130,14 +130,7 @@ test('export profiles: only the audit-core profile exists (dual ABI v3 178/176 +
   assert.equal(v4Profile.requiredExportCount, 194);
   assert.equal(v4Profile.rejectUnexpectedExports, true);
 
-  const modV3 = new WebAssembly.Module(fs.readFileSync(CORE_WASM_PATH));
-  const actualV3 = WebAssembly.Module.exports(modV3).map((e) => e.name).sort();
-  assert.equal(new Set(actualV3).size, actualV3.length, 'committed dist-v3 exports are unique');
-  assert.equal(CORE_WASM_EXPORT_COUNT, 178, `committed dist-v3 export count ${CORE_WASM_EXPORT_COUNT}`);
-  assert.equal(CORE_WASM_EXPORT_COUNT, AUDIT_CORE_EXPORTS.length, 'committed dist-v3 surface equals the pinned v3 allowed surface');
-  for (const name of AUDIT_CORE_REQUIRED_EXPORTS) assert.ok(actualV3.includes(name), 'committed dist-v3 carries required export ' + name);
-  for (const name of actualV3) assert.ok(AUDIT_CORE_EXPORTS.includes(name), 'committed dist-v3 export ' + name + ' is inside the pinned v3 allowed surface');
-
+  // Committed dist-v4 matches the pinned ABI v4 surface.
   const modV4 = new WebAssembly.Module(fs.readFileSync(CORE_WASM_PATH_V4));
   const actualV4 = WebAssembly.Module.exports(modV4).map((e) => e.name).sort();
   assert.equal(new Set(actualV4).size, actualV4.length, 'committed dist-v4 exports are unique');
@@ -145,6 +138,17 @@ test('export profiles: only the audit-core profile exists (dual ABI v3 178/176 +
   assert.equal(CORE_WASM_EXPORT_COUNT_V4, AUDIT_CORE_V4_EXPORTS.length, 'committed dist-v4 surface equals the pinned v4 allowed surface');
   for (const name of AUDIT_CORE_V4_REQUIRED_EXPORTS) assert.ok(actualV4.includes(name), 'committed dist-v4 carries required export ' + name);
   for (const name of actualV4) assert.ok(AUDIT_CORE_V4_EXPORTS.includes(name), 'committed dist-v4 export ' + name + ' is inside the pinned v4 allowed surface');
+
+  // M386: the retired ABI v3 dist-v3 core fails the ABI v4 profile closed.
+  const modV3 = new WebAssembly.Module(fs.readFileSync(CORE_WASM_PATH));
+  const actualV3 = WebAssembly.Module.exports(modV3).map((e) => e.name).sort();
+  assert.equal(new Set(actualV3).size, actualV3.length, 'committed dist-v3 exports are unique');
+  assert.equal(CORE_WASM_EXPORT_COUNT, 178, `committed dist-v3 export count ${CORE_WASM_EXPORT_COUNT}`);
+  assert.throws(
+    () => validateWasmExports(makeFakeExports(actualV3), { profile: 'audit-core' }),
+    (e) => e instanceof WxWasmLoaderError && e.code === WX_WASM_ERROR_CODES.MISSING_EXPORTS && e.missing.length === 18,
+    'retired ABI v3 dist-v3 core must fail the ABI v4 profile closed (18 missing render exports)',
+  );
 });
 
 test('path guard accepts only clean relative .wasm/.wasm.br package paths (fail-closed rejects)', async () => {
@@ -237,8 +241,8 @@ test('fake WXWebAssembly: {instance} and direct instance shapes (sync + Promise)
   assert.equal(res1.module, fakeModule);
   assert.equal(res1.validatedExports, true);
   assert.equal(res1.profile, 'audit-core');
-  assert.equal(res1.expectedExports.length, 176);
-  assert.equal(res1.exportCount, 176);
+  assert.equal(res1.expectedExports.length, 194);
+  assert.equal(res1.exportCount, 194);
   assert.deepEqual([...res1.exportNames].sort(), [...AUDIT_CORE_REQUIRED_EXPORTS].sort());
   assert.equal(res1.hostKind, 'injected');
   assert.equal(res1.hostSource, 'options.host');
@@ -266,7 +270,7 @@ test('fake WXWebAssembly: {instance} and direct instance shapes (sync + Promise)
   assert.equal(res4.instance, inner);
   assert.equal(asyncWrap.calls[0][1], imports);
 
-  // 178 allowed 完整 v3 列表（173 命名空间（含 content-info 三导出）+ 2 core ABI + memory + 2 个内部 global）也要能作为 expectedExports 通过
+  // 196 allowed 完整 v4 列表（191 命名空间（含 content-info 三导出 + 18 个 ABI v4 render 导出）+ 2 core ABI + memory + 2 个内部 global）也要能作为 expectedExports 通过
   const fullExports = makeFakeExports(AUDIT_CORE_EXPORTS);
   const fullHost = makeHost(() => ({ instance: { exports: fullExports } }));
   const res5 = await instantiateWxWasm('audit_layout_kernel.wasm', {
@@ -274,13 +278,13 @@ test('fake WXWebAssembly: {instance} and direct instance shapes (sync + Promise)
     profile: 'audit-core',
     expectedExports: AUDIT_CORE_EXPORTS,
   });
-  assert.equal(res5.exportCount, 178);
+  assert.equal(res5.exportCount, 196);
   assert.ok(res5.exportNames.includes('__data_end'));
   assert.ok(res5.exportNames.includes('__heap_base'));
-  assert.equal(res5.expectedExports.length, 178);
+  assert.equal(res5.expectedExports.length, 196);
 
-  // M375/M380 R2 dual-ABI: an ABI v4 core (probe returns 4) validates against the
-  // exact v4 surface (194 required / 196 allowed).
+  // M386: an ABI v4 core (probe returns 4) validates against the exact v4
+  // surface (194 required / 196 allowed).
   const v4FullExports = makeFakeExports(AUDIT_CORE_V4_EXPORTS);
   v4FullExports.air_core_abi_version = () => 4;
   v4FullExports.air_core_capabilities = () => 0x7ffe;
@@ -350,8 +354,8 @@ test('default host adaptation binds WXWebAssembly only; no ambient WebAssembly h
   }
 });
 
-test('injected host path instantiate (test helper) runs the committed dist-v3 and dist-v4 core wasm through Node WebAssembly', async () => {
-  for (const [corePath, expectedCount] of [[CORE_WASM_PATH, CORE_WASM_EXPORT_COUNT], [CORE_WASM_PATH_V4, CORE_WASM_EXPORT_COUNT_V4]]) {
+test('injected host path instantiate (test helper) runs the committed dist-v4 core wasm through Node WebAssembly', async () => {
+  for (const [corePath, expectedCount] of [[CORE_WASM_PATH_V4, CORE_WASM_EXPORT_COUNT_V4]]) {
     const calls = [];
     const byteHost = {
       async instantiate(packagePath, imports) {

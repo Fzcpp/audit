@@ -135,25 +135,18 @@ function wasmWithMemoryNamed(name) {
   return Buffer.from(parts);
 }
 
-test('M92/M223 pinned final-form surface mirrors the wx-wasm-loader audit-core dual profile exactly (v3 176/178 + v4 194/196)', () => {
+test('M92/M223/M386 pinned final-form surface mirrors the wx-wasm-loader audit-core ABI v4 profile exactly (194/196)', () => {
   assert.deepEqual(Object.keys(AUDIT_WASM_FINAL_FORM), ['core']);
-  // ABI v3 pinned profile.
+  // M386: the single pinned profile is ABI v4 (the former ABI v3 profile is retired).
   const profiles = AUDIT_WASM_FINAL_FORM_CORE_PROFILES;
-  assert.deepEqual(Object.keys(profiles).sort(), ['3', '4']);
-  assert.equal(profiles[3].abiVersion, 3);
-  assert.equal(profiles[3].capabilities, 0x1ffe);
-  assert.equal(profiles[3].requiredCapabilitiesMask, 0x111e);
-  assert.equal(profiles[3].allowedExports.length, 178);
-  assert.equal(profiles[3].requiredNames.length, 176);
-  assert.deepEqual([...profiles[3].allNames], [...AUDIT_CORE_EXPORTS]);
-  assert.deepEqual([...profiles[3].requiredNames], [...AUDIT_CORE_REQUIRED_EXPORTS]);
-  assert.equal(AUDIT_CORE_REQUIRED_EXPORTS.length, 176);
-  assert.equal(AUDIT_CORE_EXPORTS.length, 178);
-  // ABI v4 pinned profile (top-level AUDIT_WASM_FINAL_FORM.core fields are v4).
+  assert.deepEqual(Object.keys(profiles), ['4']);
+  assert.equal(profiles[3], undefined);
+  assert.equal(AUDIT_CORE_REQUIRED_EXPORTS.length, 194);
+  assert.equal(AUDIT_CORE_EXPORTS.length, 196);
   assert.equal(AUDIT_CORE_V4_REQUIRED_EXPORTS.length, 194);
   assert.equal(AUDIT_WASM_FINAL_FORM.core.allowedExports.length, 196);
-  assert.deepEqual([...AUDIT_WASM_FINAL_FORM.core.allNames], [...AUDIT_CORE_V4_EXPORTS]);
-  assert.deepEqual([...AUDIT_WASM_FINAL_FORM.core.requiredNames], [...AUDIT_CORE_V4_REQUIRED_EXPORTS]);
+  assert.deepEqual([...AUDIT_WASM_FINAL_FORM.core.allNames], [...AUDIT_CORE_EXPORTS]);
+  assert.deepEqual([...AUDIT_WASM_FINAL_FORM.core.requiredNames], [...AUDIT_CORE_REQUIRED_EXPORTS]);
   assert.deepEqual([...profiles[4].allNames], [...AUDIT_CORE_V4_EXPORTS]);
   assert.deepEqual([...profiles[4].requiredNames], [...AUDIT_CORE_V4_REQUIRED_EXPORTS]);
   assert.equal(AUDIT_WASM_FINAL_FORM.core.abiVersion, 4);
@@ -162,7 +155,6 @@ test('M92/M223 pinned final-form surface mirrors the wx-wasm-loader audit-core d
   assert.equal(Object.prototype.hasOwnProperty.call(AUDIT_WASM_FINAL_FORM.core, 'optionalExports'), false);
   for (const name of ['air_style_content_count', 'air_style_content_len', 'air_style_content_ptr']) {
     assert.equal(AUDIT_WASM_FINAL_FORM.core.requiredNames.includes(name), true, `M349: ${name} is required (v4)`);
-    assert.equal(profiles[3].requiredNames.includes(name), true, `M349: ${name} is required (v3)`);
   }
   assert.deepEqual({ ...AUDIT_CORE_WASM_BR_PACKAGE_PATHS }, {
     'core-br': 'audit-wasm/audit_core.wasm.br',
@@ -199,7 +191,7 @@ test('M92/M223 pinned final-form surface mirrors the wx-wasm-loader audit-core d
   // Dropping a pinned required export from the override list is ignored:
   // the pin still applies (relaxation impossible).
   const pinned = resolveWasmFinalFormExpectation('core', { requiredExports: [] });
-  assert.deepEqual([...pinned.requiredNames].sort(), [...AUDIT_CORE_V4_REQUIRED_EXPORTS].sort());
+  assert.deepEqual([...pinned.requiredNames].sort(), [...AUDIT_CORE_REQUIRED_EXPORTS].sort());
 
   // M92-R2: re-listing a pinned required export with its pinned kind (or
   // no kind) is accepted; a contradictory kind throws INVALID_ARGUMENTS
