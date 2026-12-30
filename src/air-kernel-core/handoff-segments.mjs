@@ -1,8 +1,9 @@
 /**
- * JS helpers for the Core ABI v3 handoff registry (`CAP_ARENA_HANDOFF`,
- * M254; contract in `crates/audit-core/ABI.md` §11).
+ * JS helpers for the Core ABI v3/v4 handoff registry (`CAP_ARENA_HANDOFF`,
+ * M254/M375; contract in `crates/audit-core/ABI.md` §11).
  *
- * The unified core v3 module (`crates/audit-core/dist-v3/audit_core.wasm`)
+ * The unified core module (ABI v3 `crates/audit-core/dist-v3/audit_core.wasm`
+ * or ABI v4 `crates/audit-core/dist-v4/audit_core.wasm`)
  * links a thread-local segment registry (`crates/audit-arena/src/handoff.rs`)
  * exposed through seven `air_arena_*` exports. Producers (style / layout)
  * publish segment descriptors and ids; consumers (layout / render) borrow the
@@ -10,14 +11,15 @@
  * JS-side client for that registry:
  *
  *   - `createCoreHandoffBinding(core, options)` validates a core binding
- *     fail-closed: `air_core_abi_version() === 3`, a valid `0x1ffe` capability
- *     mask with `CAP_ARENA_HANDOFF` (0x1000) set, all seven `air_arena_*`
- *     exports callable, `air_arena_handoff_abi_version() === 1`, and one
- *     shared memory. ABI v1/v2 cores and any missing export/capability are
- *     rejected with a typed `CoreHandoffError`; there is no silent downgrade.
- *   - `loadCoreHandoff(options)` / `loadCoreHandoffAsync(options)` load the
- *     committed dist-v3 artifact (or an injected core binding) through the
- *     ABI v3 core-loader profile and wrap it in the same binding.
+ *     fail-closed: `air_core_abi_version() === 3` or `4`, a valid capability
+ *     mask for that ABI (v3 `0x1ffe` / v4 `0x7ffe`) with `CAP_ARENA_HANDOFF`
+ *     (0x1000) set, all seven `air_arena_*` exports callable,
+ *     `air_arena_handoff_abi_version() === 1`, and one shared memory. ABI
+ *     v1/v2 cores and any missing export/capability are rejected with a typed
+ *     `CoreHandoffError`; there is no silent downgrade.
+ *   - `loadCoreHandoff(options)` / `loadCoreHandoffAsync(options)` load a
+ *     committed ABI v3/v4 core artifact (or an injected core binding) through
+ *     the dual-ABI core-loader profile and wrap it in the same binding.
  *   - Segment helpers: `segmentCount()`, `epoch()`, `ptr(id)`,
  *     `validate(id, kind, expectedLen, align)`, `release(id)`,
  *     `desc(id, scratch)`, `tryDesc(id, scratch)` and `bytes(id, scratch)`
@@ -46,6 +48,7 @@
 
 import {
   CORE_ABI_VERSION_V3,
+  CORE_ABI_VERSION_V4,
   CORE_ARENA_EXPORTS,
   CORE_LAYOUT_EXPORTS_V3,
   CORE_RENDER_EXPORTS_V3,
@@ -53,13 +56,18 @@ import {
   loadCoreWasm,
   loadCoreWasmAsync,
 } from './core-loader.mjs';
-import { CORE_CAP_V3, CORE_KNOWN_MASK_V3 } from './capability-router.mjs';
+import { CORE_CAP_V3, CORE_KNOWN_MASK_V3, CORE_KNOWN_MASK_V4 } from './capability-router.mjs';
 
 export const CORE_HANDOFF_ABI_VERSION = 1;
 export const CORE_HANDOFF_DESC_WORDS = 8;
 export const CORE_HANDOFF_DESC_BYTES = CORE_HANDOFF_DESC_WORDS * 4;
 export const CORE_HANDOFF_CAPABILITY = CORE_CAP_V3.ARENA_HANDOFF;
 export const CORE_HANDOFF_KNOWN_CAPABILITIES = CORE_KNOWN_MASK_V3;
+// Core ABI v4 adds CAP_RENDER_FILTERS_GROUPS 0x2000 and CAP_RENDER_RESOURCES
+// 0x4000 on top of the v3 known mask (0x7ffe); the handoff registry itself
+// (CAP_ARENA_HANDOFF 0x1000, handoff ABI 1, seven air_arena_* exports) is
+// unchanged and is served identically by v3 and v4 cores.
+export const CORE_HANDOFF_KNOWN_CAPABILITIES_V4 = CORE_KNOWN_MASK_V4;
 export const CORE_HANDOFF_REQUIRED_EXPORTS = CORE_ARENA_EXPORTS;
 
 /** Additive kernel handoff exports per namespace (ABI §11.2). */
@@ -369,7 +377,7 @@ function isMemoryLike(value) {
     && typeof value.buffer.byteLength === 'number';
 }
 
-function checkHandoffCapabilities(rawMask) {
+function checkHandoffCapabilities(rawMask, abiVersion = CORE_ABI_VERSION_V3) {
   if (typeof rawMask !== 'number' || !Number.isInteger(rawMask) || rawMask < 0 || rawMask > 0xffffffff) {
     throw new CoreHandoffError(
       `handoff: air_core_capabilities() returned an invalid mask: ${String(rawMask)}`,
@@ -385,7 +393,10 @@ function checkHandoffCapabilities(rawMask) {
       { reason: 'reserved-bit-set', capabilities: mask },
     );
   }
-  const unknownBits = (mask & ~CORE_HANDOFF_KNOWN_CAPABILITIES) >>> 0;
+  const knownCapabilities = abiVersion === CORE_ABI_VERSION_V4
+    ? CORE_HANDOFF_KNOWN_CAPABILITIES_V4
+    : CORE_HANDOFF_KNOWN_CAPABILITIES;
+  const unknownBits = (mask & ~knownCapabilities) >>> 0;
   if (unknownBits !== 0) {
     throw new CoreHandoffError(
       `handoff: air_core_capabilities() set unknown bits ${unknownBits} (mask ${mask})`,
@@ -456,8 +467,8 @@ function checkScratchBounds(memory, pointer, bytes) {
 }
 
 /**
- * Validate and bind a unified core ABI v3 handoff registry. Fail-closed:
- * rejects non-v3 cores, capability masks without `CAP_ARENA_HANDOFF`, missing
+ * Validate and bind a unified core ABI v3/v4 handoff registry. Fail-closed:
+ * rejects non-v3/v4 cores, capability masks without `CAP_ARENA_HANDOFF`, missing
  * `air_arena_*` exports, a wrong handoff ABI version and missing/invalid
  * memory with typed `CoreHandoffError`s.
  *
@@ -478,11 +489,12 @@ function checkScratchBounds(memory, pointer, bytes) {
  */
 export function createCoreHandoffBinding(core, options = {}) {
   const opts = isObjectLike(options) ? options : {};
-  if (opts.abi !== undefined && opts.abi !== null && opts.abi !== CORE_ABI_VERSION_V3) {
+  if (opts.abi !== undefined && opts.abi !== null
+    && opts.abi !== CORE_ABI_VERSION_V3 && opts.abi !== CORE_ABI_VERSION_V4) {
     throw new CoreHandoffError(
-      `handoff: core ABI ${String(opts.abi)} cannot serve the handoff registry (expected ${CORE_ABI_VERSION_V3})`,
+      `handoff: core ABI ${String(opts.abi)} cannot serve the handoff registry (expected ${CORE_ABI_VERSION_V3} or ${CORE_ABI_VERSION_V4})`,
       CORE_HANDOFF_ERROR.ABI_VERSION_UNSUPPORTED,
-      { expected: CORE_ABI_VERSION_V3, actual: opts.abi },
+      { expected: CORE_ABI_VERSION_V3, supported: [CORE_ABI_VERSION_V3, CORE_ABI_VERSION_V4], actual: opts.abi },
     );
   }
   const { exportsObj, wrapperMemory } = extractCoreBinding(core, 'core');
@@ -517,11 +529,11 @@ export function createCoreHandoffBinding(core, options = {}) {
       { cause: err },
     );
   }
-  if (abiVersion !== CORE_ABI_VERSION_V3) {
+  if (abiVersion !== CORE_ABI_VERSION_V3 && abiVersion !== CORE_ABI_VERSION_V4) {
     throw new CoreHandoffError(
-      `handoff: core ABI version ${String(abiVersion)} is unsupported (expected ${CORE_ABI_VERSION_V3})`,
+      `handoff: core ABI version ${String(abiVersion)} is unsupported (expected ${CORE_ABI_VERSION_V3} or ${CORE_ABI_VERSION_V4})`,
       CORE_HANDOFF_ERROR.ABI_VERSION_UNSUPPORTED,
-      { expected: CORE_ABI_VERSION_V3, actual: abiVersion },
+      { expected: CORE_ABI_VERSION_V3, supported: [CORE_ABI_VERSION_V3, CORE_ABI_VERSION_V4], actual: abiVersion },
     );
   }
   let rawMask;
@@ -534,7 +546,7 @@ export function createCoreHandoffBinding(core, options = {}) {
       { cause: err },
     );
   }
-  const capabilities = checkHandoffCapabilities(rawMask);
+  const capabilities = checkHandoffCapabilities(rawMask, abiVersion);
 
   const missingArena = [];
   for (const name of CORE_HANDOFF_REQUIRED_EXPORTS) {
@@ -604,7 +616,7 @@ export function createCoreHandoffBinding(core, options = {}) {
     _descScratch: opts.descScratch !== undefined ? opts.descScratch : opts.descScratchPtr,
     exports: e,
     memory,
-    abiVersion: CORE_ABI_VERSION_V3,
+    abiVersion,
     capabilities,
     handoffAbiVersion: CORE_HANDOFF_ABI_VERSION,
     segmentCount() {
@@ -718,18 +730,26 @@ export function createCoreHandoffBinding(core, options = {}) {
 }
 
 function assertHandoffAbiOption(opts) {
-  if (opts.abi !== undefined && opts.abi !== null && opts.abi !== CORE_ABI_VERSION_V3) {
+  if (opts.abi !== undefined && opts.abi !== null
+    && opts.abi !== CORE_ABI_VERSION_V3 && opts.abi !== CORE_ABI_VERSION_V4) {
     throw new CoreHandoffError(
-      `handoff: core ABI profile ${String(opts.abi)} cannot load the handoff registry (expected ${CORE_ABI_VERSION_V3})`,
+      `handoff: core ABI profile ${String(opts.abi)} cannot load the handoff registry (expected ${CORE_ABI_VERSION_V3} or ${CORE_ABI_VERSION_V4})`,
       CORE_HANDOFF_ERROR.ABI_VERSION_UNSUPPORTED,
-      { expected: CORE_ABI_VERSION_V3, actual: opts.abi },
+      { expected: CORE_ABI_VERSION_V3, supported: [CORE_ABI_VERSION_V3, CORE_ABI_VERSION_V4], actual: opts.abi },
     );
   }
 }
 
+function handoffLoadAbiOption(opts) {
+  if (opts.abi === undefined || opts.abi === null) {
+    return [CORE_ABI_VERSION_V3, CORE_ABI_VERSION_V4];
+  }
+  return opts.abi;
+}
+
 /**
- * Load a dist-v3 core (from `wasmBytes` / `wasmModule` through the ABI v3
- * core-loader profile) or bind an injected exports/instance/`{ exports, memory }`
+ * Load an ABI v3 or v4 core (from `wasmBytes` / `wasmModule` through the
+ * dual-ABI core-loader profile) or bind an injected exports/instance/`{ exports, memory }`
  * core, and return the validated handoff binding.
  */
 export function loadCoreHandoff(options = {}) {
@@ -744,7 +764,7 @@ export function loadCoreHandoff(options = {}) {
   else if (options.exports !== undefined) coreInput = { exports: options.exports, memory: options.memory };
   else if (options.wasmBytes !== undefined || options.wasmModule !== undefined) {
     assertHandoffAbiOption(options);
-    coreInput = loadCoreWasm({ ...options, abi: CORE_ABI_VERSION_V3 });
+    coreInput = loadCoreWasm({ ...options, abi: handoffLoadAbiOption(options) });
   } else {
     throw new CoreHandoffError(
       'handoff: loadCoreHandoff requires wasmBytes, wasmModule, core, or exports',
@@ -769,7 +789,7 @@ export async function loadCoreHandoffAsync(options = {}) {
     coreInput = { exports: await options.exports, memory: options.memory };
   } else if (options.wasmBytes !== undefined || options.wasmModule !== undefined || options.loadBytes !== undefined) {
     assertHandoffAbiOption(options);
-    coreInput = await loadCoreWasmAsync({ ...options, abi: CORE_ABI_VERSION_V3 });
+    coreInput = await loadCoreWasmAsync({ ...options, abi: handoffLoadAbiOption(options) });
   } else {
     throw new CoreHandoffError(
       'handoff: loadCoreHandoffAsync requires wasmBytes, wasmModule, loadBytes, core, or exports',

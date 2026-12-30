@@ -171,8 +171,9 @@ test('M204 v1 defaults stay unchanged while v2 tables add 47 functions / caps 0x
   assert.equal(CORE_ABI_PROFILES[2].abiVersion, 2);
   assert.equal(resolveCoreAbiProfile(2), CORE_ABI_PROFILES[2]);
   assert.equal(resolveCoreAbiProfile(3), CORE_ABI_PROFILES[3]);
+  assert.equal(resolveCoreAbiProfile(4), CORE_ABI_PROFILES[4]);
   assert.throws(
-    () => resolveCoreAbiProfile(4),
+    () => resolveCoreAbiProfile(5),
     (err) => err instanceof CoreLoaderError && err.code === CORE_LOADER_ERROR.INVALID_OPTIONS,
   );
 
@@ -199,8 +200,9 @@ test('M204 v1 defaults stay unchanged while v2 tables add 47 functions / caps 0x
   assert.equal(CORE_NAMESPACE_CAP.hit, undefined);
   assert.equal(resolveCapabilityProfile(2), CORE_CAPABILITY_PROFILES[2]);
   assert.equal(resolveCapabilityProfile(3), CORE_CAPABILITY_PROFILES[3]);
+  assert.equal(resolveCapabilityProfile(4), CORE_CAPABILITY_PROFILES[4]);
   assert.throws(
-    () => resolveCapabilityProfile(4),
+    () => resolveCapabilityProfile(5),
     (err) => err instanceof CapabilityRouterError && err.code === CAPABILITY_ROUTER_ERROR.INVALID_OPTIONS,
   );
 
@@ -225,8 +227,9 @@ test('M204 v1 defaults stay unchanged while v2 tables add 47 functions / caps 0x
   assert.equal(CORE_BOOTSTRAP_ABI_PROFILES[2].abiVersion, 2);
   assert.equal(resolveBootstrapAbiProfile(2), CORE_BOOTSTRAP_ABI_PROFILES[2]);
   assert.equal(resolveBootstrapAbiProfile(3), CORE_BOOTSTRAP_ABI_PROFILES[3]);
+  assert.equal(resolveBootstrapAbiProfile(4), CORE_BOOTSTRAP_ABI_PROFILES[4]);
   assert.throws(
-    () => resolveBootstrapAbiProfile(4),
+    () => resolveBootstrapAbiProfile(5),
     (err) => err instanceof CoreBootstrapError && err.code === 'CORE_BOOTSTRAP_INVALID_OPTIONS',
   );
 });
@@ -262,8 +265,13 @@ test('M204 core-loader: v1 capability validation stays strict; abi 2 accepts 0xf
     () => validateCoreCapabilities(0xfff, { abi: 2 }),
     (err) => err instanceof CoreLoaderError && err.reservedBit === true,
   );
+  assert.equal(validateCoreCapabilities(0xffe, { abi: 4 }), 0xffe);
   assert.throws(
-    () => validateCoreCapabilities(0xffe, { abi: 4 }),
+    () => validateCoreCapabilities(0x8000, { abi: 4 }),
+    (err) => err instanceof CoreLoaderError && err.unknownBits === 0x8000,
+  );
+  assert.throws(
+    () => validateCoreCapabilities(0xffe, { abi: 5 }),
     (err) => err instanceof CoreLoaderError && err.code === CORE_LOADER_ERROR.INVALID_OPTIONS,
   );
   // abi 3 accepts 0x1ffe (bit 12) and still rejects bit 13.
@@ -327,6 +335,10 @@ test('M204 core-loader: v2 export validation and loadCoreWasm(abi: 2) while defa
   );
   assert.throws(
     () => loadCoreWasm({ exports: coreV2.exports, abi: 4 }),
+    (err) => err.code === CORE_LOADER_ERROR.MISSING_EXPORT && err.missing.length === 37,
+  );
+  assert.throws(
+    () => loadCoreWasm({ exports: coreV2.exports, abi: 5 }),
     (err) => err.code === CORE_LOADER_ERROR.INVALID_OPTIONS,
   );
 
@@ -371,8 +383,13 @@ test('M204 capability-router: abi 2 accepts 0xffe and routes hit/svg/anim; v1 de
     () => validateCapabilities(1, { abi: 2 }),
     (err) => err.details.reservedBit === true,
   );
+  assert.equal(validateCapabilities(0xffe, { abi: 4 }), 0xffe);
   assert.throws(
-    () => validateCapabilities(0xffe, { abi: 4 }),
+    () => validateCapabilities(0x8000, { abi: 4 }),
+    (err) => err instanceof CapabilityRouterError && err.details.unknownBits === 0x8000,
+  );
+  assert.throws(
+    () => validateCapabilities(0xffe, { abi: 5 }),
     (err) => err instanceof CapabilityRouterError && err.code === CAPABILITY_ROUTER_ERROR.INVALID_OPTIONS,
   );
   // abi 3 accepts bit 12 (0x1ffe) and rejects bit 13.
@@ -389,6 +406,7 @@ test('M204 capability-router: abi 2 accepts 0xffe and routes hit/svg/anim; v1 de
   });
   assert.deepEqual({ ...full.features }, {
     text: true, hitTest: true, svg: true, anim: true, renderExt: true, arenaHandoff: false,
+    renderFiltersGroups: false, renderResources: false,
   });
   const v1BitsOnly = describeCapabilities(0x7e, { abi: 2 });
   assert.equal(v1BitsOnly.namespaces.hit, false);
@@ -399,6 +417,7 @@ test('M204 capability-router: abi 2 accepts 0xffe and routes hit/svg/anim; v1 de
   assert.deepEqual({ ...v1Full.namespaces }, { layout: true, style: true, render: true, font: true });
   assert.deepEqual({ ...v1Full.features }, {
     text: false, hitTest: false, svg: false, anim: false, renderExt: false, arenaHandoff: false,
+    renderFiltersGroups: false, renderResources: false,
   });
 
   assert.equal(isKnownNamespace('hit', { abi: 2 }), true);
@@ -498,6 +517,12 @@ test('M204 core-bootstrap: v2 profile binds 7 namespaces with hit/svg/anim sessi
   );
   assert.throws(
     () => bootstrapCore(coreV2, { abi: 4 }),
+    (err) => err.code === 'CORE_BOOTSTRAP_ABI_VERSION_MISMATCH'
+      && err.expected === 4
+      && err.actual === 2,
+  );
+  assert.throws(
+    () => bootstrapCore(coreV2, { abi: 5 }),
     (err) => err.code === 'CORE_BOOTSTRAP_INVALID_OPTIONS' && err.key === 'abi',
   );
 
@@ -776,6 +801,10 @@ test('M251 core-loader abi 3: accepts 0x1ffe, rejects bit 12 under abi 2, loads 
   );
   assert.throws(
     () => loadCoreWasm({ exports: coreV3.exports, abi: 4 }),
+    (err) => err.code === CORE_LOADER_ERROR.MISSING_EXPORT && err.missing.length === 18,
+  );
+  assert.throws(
+    () => loadCoreWasm({ exports: coreV3.exports, abi: 5 }),
     (err) => err.code === CORE_LOADER_ERROR.INVALID_OPTIONS,
   );
 });
@@ -804,6 +833,7 @@ test('M251 capability-router abi 3: 0x1ffe routes arena via bit 12; v1/v2 reject
   });
   assert.deepEqual({ ...full.features }, {
     text: true, hitTest: true, svg: true, anim: true, renderExt: true, arenaHandoff: true,
+    renderFiltersGroups: false, renderResources: false,
   });
   const v2Bits = describeCapabilities(0xffe, { abi: 3 });
   assert.equal(v2Bits.namespaces.arena, false);

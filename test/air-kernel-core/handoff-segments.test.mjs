@@ -337,9 +337,12 @@ test('M254 loadCoreHandoff fails closed on dist-v1/v2, non-v3 ABIs, bad masks an
     (err) => err.details.reason === 'not-u32',
   );
   expectHandoffError(
-    () => createCoreHandoffBinding(withExports({ air_core_abi_version: () => 4 })),
+    () => createCoreHandoffBinding(withExports({ air_core_abi_version: () => 5 })),
     CORE_HANDOFF_ERROR.ABI_VERSION_UNSUPPORTED,
   );
+  // ABI v4 is accepted by the handoff binding (same arena registry surface).
+  const abi4 = createCoreHandoffBinding(withExports({ air_core_abi_version: () => 4 }));
+  assert.equal(abi4.abiVersion, 4);
   expectHandoffError(
     () => createCoreHandoffBinding(withExports({ air_core_abi_version: () => { throw new Error('boom'); } })),
     CORE_HANDOFF_ERROR.ABI_PROBE_FAILED,

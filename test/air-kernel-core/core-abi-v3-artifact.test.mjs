@@ -54,7 +54,6 @@ import {
 import {
   CORE_BOOTSTRAP_ABI_PROFILES,
   CORE_BOOTSTRAP_NAMESPACES_V3,
-  CORE_BOOTSTRAP_OPTIONAL_NAMESPACE_EXPORTS_V3,
   CORE_NAMESPACE_ABI_EXPORT_V3,
   bootstrapCore,
   validateBootstrapCore,
@@ -103,7 +102,7 @@ test('M251 core-loader: committed dist-v3 wasm loads under abi: 3 and is rejecte
   assert.equal(CORE_ABI_PROFILES[3].functionExportCount, 175);
   assert.equal(CORE_ABI_PROFILES[3].functionExportCountWithOptional, 175);
   assert.deepEqual(CORE_ABI_PROFILES[3].functionExportsWithOptional, CORE_FUNCTION_EXPORTS_V3);
-  assert.deepEqual(CORE_BOOTSTRAP_OPTIONAL_NAMESPACE_EXPORTS_V3.style, CORE_STYLE_CONTENT_INFO_EXPORTS);
+  assert.equal(Object.prototype.hasOwnProperty.call(CORE_BOOTSTRAP_ABI_PROFILES[3], 'optionalNamespaceExports'), false, 'M349: no optional namespace export table in the v3 bootstrap profile');
   for (const name of CORE_ARENA_EXPORTS) {
     assert.equal(typeof core.exports[name], 'function', `dist-v3 must export ${name}`);
   }
@@ -163,6 +162,12 @@ test('M251 core-bootstrap: real dist-v3 bootstraps all eight namespaces with liv
   );
   assert.throws(
     () => bootstrapCore(core, { abi: 4 }),
+    (err) => err.code === 'CORE_BOOTSTRAP_ABI_VERSION_MISMATCH'
+      && err.expected === 4
+      && err.actual === 3,
+  );
+  assert.throws(
+    () => bootstrapCore(core, { abi: 5 }),
     (err) => err.code === 'CORE_BOOTSTRAP_INVALID_OPTIONS' && err.key === 'abi',
   );
 
@@ -312,6 +317,7 @@ test('M251 router: committed dist-v3 capabilities route the arena namespace via 
   });
   assert.deepEqual({ ...described.features }, {
     text: true, hitTest: true, svg: true, anim: true, renderExt: true, arenaHandoff: true,
+    renderFiltersGroups: false, renderResources: false,
   });
 });
 

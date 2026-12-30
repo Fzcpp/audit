@@ -458,6 +458,101 @@ export const CORE_NAMESPACE_CAPABILITY_V3 = Object.freeze({
   arena: CORE_CAPABILITY_BITS_V3.ARENA_HANDOFF,
 });
 
+// ---------------------------------------------------------------------------
+// Core ABI v4 export tables (M367, M375, M348 survey). ONE aggregated profile:
+// v4 is strictly additive over v3 and folds in the render kernel's `abi-v4`
+// (13 S2e filters/groups exports, M297) and `abi-v5` (5 S2d resources /
+// image-item exports, M335) as one exact surface:
+//   193 required function exports = core 2 + arena 7 + layout 44 + style 20
+//   (content-info trio required) + render 73 (55 v3 + 18) + font 15 + hit 11
+//   + svg 9 + anim 12; plus the single `memory` export = 194 required;
+//   with the two linker globals (__data_end / __heap_base) = 196 exports.
+//   Capability mask 0x7ffe (bits 1..14): bit 13 CAP_RENDER_FILTERS_GROUPS
+//   0x2000, bit 14 CAP_RENDER_RESOURCES 0x4000 (feature bits, not namespace
+//   bits). No optional group remains.
+// ---------------------------------------------------------------------------
+export const CORE_WASM_RELATIVE_PATH_V4 = 'crates/audit-core/dist-v4/audit_core.wasm';
+export const CORE_ABI_VERSION_V4 = 4;
+
+// 18 additive render exports over the 55-function v3 render namespace.
+export const CORE_RENDER_ADDITIVE_EXPORTS_V4 = Object.freeze([
+  // 13 S2e filters/groups exports (render abi-v4, M297).
+  'air_render_filter_function_count',
+  'air_render_filter_function_ptr',
+  'air_render_filter_function_stride_floats',
+  'air_render_filter_state_count',
+  'air_render_filter_state_ptr',
+  'air_render_filter_state_stride_floats',
+  'air_render_filter_step_count',
+  'air_render_filter_step_ptr',
+  'air_render_filter_step_stride_floats',
+  'air_render_group_count',
+  'air_render_group_ptr',
+  'air_render_group_stride_floats',
+  'air_render_set_blend',
+  // 5 S2d resources/image-item exports (render abi-v5, M335).
+  'air_render_image_item_count',
+  'air_render_image_item_ptr',
+  'air_render_image_item_stride_floats',
+  'air_render_resource_stride_u32',
+  'air_render_set_resources',
+]);
+
+export const CORE_RENDER_EXPORTS_V4 = Object.freeze([
+  ...CORE_RENDER_EXPORTS_V3,
+  ...CORE_RENDER_ADDITIVE_EXPORTS_V4,
+].sort());
+
+export const CORE_NAMESPACE_EXPORTS_V4 = Object.freeze({
+  layout: CORE_LAYOUT_EXPORTS_V3,
+  style: CORE_STYLE_EXPORTS_V3,
+  render: CORE_RENDER_EXPORTS_V4,
+  font: CORE_FONT_EXPORTS,
+  hit: CORE_HIT_EXPORTS,
+  svg: CORE_SVG_EXPORTS,
+  anim: CORE_ANIM_EXPORTS,
+  arena: CORE_ARENA_EXPORTS,
+});
+
+/** All 193 required v4 function exports. */
+export const CORE_FUNCTION_EXPORTS_V4 = Object.freeze([
+  ...CORE_CORE_EXPORTS,
+  ...CORE_ARENA_EXPORTS,
+  ...CORE_LAYOUT_EXPORTS_V3,
+  ...CORE_STYLE_EXPORTS_V3,
+  ...CORE_RENDER_EXPORTS_V4,
+  ...CORE_FONT_EXPORTS,
+  ...CORE_HIT_EXPORTS,
+  ...CORE_SVG_EXPORTS,
+  ...CORE_ANIM_EXPORTS,
+]);
+
+export const CORE_FUNCTION_EXPORT_COUNT_V4 = 193;
+
+/** The 193 v4 function exports plus the single required `memory` export (194). */
+export const CORE_REQUIRED_EXPORTS_V4 = Object.freeze([
+  ...CORE_FUNCTION_EXPORTS_V4,
+  CORE_MEMORY_EXPORT,
+]);
+
+export const CORE_CAPABILITY_BITS_V4 = Object.freeze({
+  ...CORE_CAPABILITY_BITS_V3,
+  RENDER_FILTERS_GROUPS: 0x2000,
+  RENDER_RESOURCES: 0x4000,
+  KNOWN_MASK: 0x7ffe,
+});
+
+export const CORE_NAMESPACE_CAPABILITY_V4 = Object.freeze({
+  layout: CORE_CAPABILITY_BITS_V4.LAYOUT,
+  style: CORE_CAPABILITY_BITS_V4.STYLE,
+  render: CORE_CAPABILITY_BITS_V4.RENDER,
+  font: CORE_CAPABILITY_BITS_V4.FONT,
+  hit: CORE_CAPABILITY_BITS_V4.HIT_TEST,
+  svg: CORE_CAPABILITY_BITS_V4.SVG,
+  anim: CORE_CAPABILITY_BITS_V4.ANIM,
+  arena: CORE_CAPABILITY_BITS_V4.ARENA_HANDOFF,
+});
+
 export const CORE_LOADER_ERROR = Object.freeze({
   INVALID_OPTIONS: 'CORE_LOADER_INVALID_OPTIONS',
   INVALID_WASM_SOURCE: 'CORE_LOADER_INVALID_WASM_SOURCE',
@@ -521,17 +616,74 @@ export const CORE_ABI_PROFILES = Object.freeze({
     namespaceExports: CORE_NAMESPACE_EXPORTS_V3,
     wasmRelativePath: CORE_WASM_RELATIVE_PATH_V3,
   }),
+  4: Object.freeze({
+    abi: 4,
+    abiVersion: CORE_ABI_VERSION_V4,
+    functionExports: CORE_FUNCTION_EXPORTS_V4,
+    functionExportCount: CORE_FUNCTION_EXPORT_COUNT_V4,
+    requiredExports: CORE_REQUIRED_EXPORTS_V4,
+    optionalFunctionExports: Object.freeze([]),
+    optionalFunctionExportCount: 0,
+    functionExportsWithOptional: CORE_FUNCTION_EXPORTS_V4,
+    functionExportCountWithOptional: CORE_FUNCTION_EXPORT_COUNT_V4,
+    capabilityBits: CORE_CAPABILITY_BITS_V4,
+    namespaceExports: CORE_NAMESPACE_EXPORTS_V4,
+    wasmRelativePath: CORE_WASM_RELATIVE_PATH_V4,
+  }),
 });
 
 export function resolveCoreAbiProfile(abi) {
   const key = abi === undefined || abi === null ? 1 : abi;
-  if (key !== 1 && key !== 2 && key !== 3) {
+  if (key !== 1 && key !== 2 && key !== 3 && key !== 4) {
     fail(
       CORE_LOADER_ERROR.INVALID_OPTIONS,
-      `core-loader: unsupported core ABI profile ${describeValue(abi)} (expected 1, 2 or 3)`,
+      `core-loader: unsupported core ABI profile ${describeValue(abi)} (expected 1, 2, 3 or 4)`,
     );
   }
   return CORE_ABI_PROFILES[key];
+}
+
+/**
+ * Resolve `options.abi` to one or more candidate profiles. Accepts a single
+ * ABI number (1..4, default 1) or a non-empty array of ABI numbers (for
+ * example `[3, 4]`: accept an ABI v3 or v4 core, selecting the profile whose
+ * `air_core_abi_version()` matches the loaded exports). Unknown entries fail
+ * closed with `CORE_LOADER_INVALID_OPTIONS`.
+ */
+export function resolveCoreAbiProfiles(abi) {
+  if (abi === undefined || abi === null) return Object.freeze([CORE_ABI_PROFILES[1]]);
+  if (Array.isArray(abi)) {
+    if (abi.length === 0) {
+      fail(
+        CORE_LOADER_ERROR.INVALID_OPTIONS,
+        'core-loader: options.abi profile array must not be empty',
+      );
+    }
+    const out = [];
+    const seen = new Set();
+    for (const item of abi) {
+      if (item !== 1 && item !== 2 && item !== 3 && item !== 4) {
+        fail(
+          CORE_LOADER_ERROR.INVALID_OPTIONS,
+          `core-loader: unsupported core ABI profile ${describeValue(item)} in options.abi (expected 1, 2, 3 or 4)`,
+        );
+      }
+      if (!seen.has(item)) {
+        seen.add(item);
+        out.push(CORE_ABI_PROFILES[item]);
+      }
+    }
+    return Object.freeze(out);
+  }
+  return Object.freeze([resolveCoreAbiProfile(abi)]);
+}
+
+function lowestAbiProfile(profiles) {
+  let lowest = profiles[0];
+  for (const profile of profiles) {
+    if (profile.abiVersion < lowest.abiVersion) lowest = profile;
+  }
+  return lowest;
 }
 
 const FLATTENED_DETAIL_KEYS = Object.freeze([
@@ -627,11 +779,28 @@ function assertOptions(options) {
       `core-loader: options.instantiate must be a function, got ${describeValue(options.instantiate)}`,
     );
   }
-  if (options.abi !== undefined && options.abi !== 1 && options.abi !== 2 && options.abi !== 3) {
-    fail(
-      CORE_LOADER_ERROR.INVALID_OPTIONS,
-      `core-loader: options.abi must be 1, 2 or 3, got ${describeValue(options.abi)}`,
-    );
+  if (options.abi !== undefined) {
+    if (Array.isArray(options.abi)) {
+      if (options.abi.length === 0) {
+        fail(
+          CORE_LOADER_ERROR.INVALID_OPTIONS,
+          'core-loader: options.abi profile array must not be empty',
+        );
+      }
+      for (const item of options.abi) {
+        if (item !== 1 && item !== 2 && item !== 3 && item !== 4) {
+          fail(
+            CORE_LOADER_ERROR.INVALID_OPTIONS,
+            `core-loader: options.abi entries must be 1, 2, 3 or 4, got ${describeValue(item)}`,
+          );
+        }
+      }
+    } else if (options.abi !== 1 && options.abi !== 2 && options.abi !== 3 && options.abi !== 4) {
+      fail(
+        CORE_LOADER_ERROR.INVALID_OPTIONS,
+        `core-loader: options.abi must be 1, 2, 3 or 4 (or an array of them), got ${describeValue(options.abi)}`,
+      );
+    }
   }
   return options;
 }
@@ -1117,14 +1286,18 @@ function validateModuleMetadataInternal(module, WA, profile = CORE_ABI_PROFILES[
  * instantiation and `validateCoreExports`.
  *
  * Options: `abi` selects the profile (1 default: 109 functions; 2: 156
- * functions; 3: 175 required functions incl. the content-info trio).
+ * functions; 3: 175 required functions incl. the content-info trio; 4: 193
+ * required functions incl. the 18 additive render exports; an array of ABI
+ * numbers selects the lowest-abi candidate for this metadata pre-check and
+ * defers exact profile selection to `validateCoreExports`).
  * Returns the validated module for chaining;
  * throws `CoreLoaderError` (`MISSING_EXPORT`, `INVALID_EXPORT_TYPE`,
  * `MISSING_MEMORY`, `MULTIPLE_MEMORIES`, `INVALID_MODULE`).
  */
 export function validateCoreModule(module, options = {}) {
   const opts = assertOptions(options);
-  const profile = resolveCoreAbiProfile(opts.abi);
+  const profiles = resolveCoreAbiProfiles(opts.abi);
+  const profile = profiles.length === 1 ? profiles[0] : lowestAbiProfile(profiles);
   const WA = resolveWebAssembly(opts);
   if (!isWasmModuleLike(module, WA)) {
     fail(
@@ -1171,12 +1344,26 @@ function isMemoryLike(value) {
  * Validate an `air_core_capabilities()` u32 bitmask. Mirrors the capability
  * router contract: must be a uint32 integer, bit 0 (reserved) must be 0 and
  * no bits outside the profile's known mask may be set. `options.abi`
- * selects the profile (1 default: 0x7e; 2: 0xffe; 3: 0x1ffe). Returns the
+ * selects the profile (1 default: 0x7e; 2: 0xffe; 3: 0x1ffe; 4: 0x7ffe; an
+ * array accepts the mask when any candidate profile accepts it). Returns the
  * normalized unsigned mask.
  */
 export function validateCoreCapabilities(value, options = {}) {
   const opts = assertOptions(options);
-  const profile = resolveCoreAbiProfile(opts.abi);
+  const profiles = resolveCoreAbiProfiles(opts.abi);
+  if (profiles.length === 1) return validateCoreCapabilitiesWithProfile(value, profiles[0]);
+  let firstError = null;
+  for (const profile of profiles) {
+    try {
+      return validateCoreCapabilitiesWithProfile(value, profile);
+    } catch (err) {
+      if (firstError === null) firstError = err;
+    }
+  }
+  throw firstError;
+}
+
+function validateCoreCapabilitiesWithProfile(value, profile) {
   const bits = profile.capabilityBits;
   if (typeof value !== 'number' || !Number.isInteger(value) || value < 0 || value > 0xffffffff) {
     fail(
@@ -1243,20 +1430,44 @@ function callCoreExport(exportsObj, name) {
  *
  * Options: `abi` selects the profile (1 default: 109 functions / abi 1 /
  * caps 0x7e; 2: 156 functions / abi 2 / caps 0xffe; 3: 175 required
- * functions incl. the content-info trio / abi 3 / caps 0x1ffe).
+ * functions incl. the content-info trio / abi 3 / caps 0x1ffe; 4: 193
+ * required functions incl. the 18 additive render exports / abi 4 / caps
+ * 0x7ffe). An array of ABI numbers (for example `[3, 4]`) accepts a core
+ * matching any listed profile: the profile is selected from the core's own
+ * `air_core_abi_version()` probe (fail-closed when it matches none).
  *
  * Returns `{ exports, memory, capabilities }`; throws `CoreLoaderError`.
  */
 export function validateCoreExports(exportsObj, options = {}) {
   const opts = assertOptions(options);
-  const profile = resolveCoreAbiProfile(opts.abi);
+  const profiles = resolveCoreAbiProfiles(opts.abi);
   if (!isPlainRecord(exportsObj) || isByteSource(exportsObj) || isWasmModuleLike(exportsObj, null)) {
     fail(
       CORE_LOADER_ERROR.INVALID_EXPORTS,
       `core-loader: validateCoreExports requires a wasm exports object, got ${describeValue(exportsObj)}`,
     );
   }
+  const profile = profiles.length === 1 ? profiles[0] : selectProfileForExports(exportsObj, profiles);
+  return validateCoreExportsWithProfile(exportsObj, profile);
+}
 
+function selectProfileForExports(exportsObj, profiles) {
+  let probed;
+  try {
+    const fn = exportsObj.air_core_abi_version;
+    if (typeof fn === 'function') probed = fn.call(exportsObj);
+  } catch {
+    probed = undefined;
+  }
+  for (const profile of profiles) {
+    if (profile.abiVersion === probed) return profile;
+  }
+  // Unknown/absent probe: validate against the first candidate so the
+  // caller gets the precise missing-export or ABI-mismatch error.
+  return profiles[0];
+}
+
+function validateCoreExportsWithProfile(exportsObj, profile) {
   const missing = [];
   const invalid = [];
   for (const name of profile.functionExports) {
@@ -1527,14 +1738,20 @@ async function instantiateCoreAsync(source, WA, opts, profile = CORE_ABI_PROFILE
  *   - `instantiate`: injected sync `(input, imports) => instance | exports |
  *     { instance }`; a Promise result throws `ASYNC_LOAD_REQUIRED`.
  *   - `imports`: wasm import object (default `{}`).
- *   - `abi`: core ABI profile, 1 (default: 109 functions / abi 1 / caps
- *     0x7e) or 2 (156 functions / abi 2 / caps 0xffe).
+ *   - `abi`: core ABI profile: 1 (default: 109 functions / abi 1 / caps
+ *     0x7e), 2 (156 functions / abi 2 / caps 0xffe), 3 (175 required
+ *     functions / abi 3 / caps 0x1ffe) or 4 (193 required functions / abi 4 /
+ *     caps 0x7ffe), or a non-empty array of those numbers (for example
+ *     `[3, 4]`): the metadata pre-check uses the lowest listed profile and
+ *     the final validation selects the profile matching the core's
+ *     `air_core_abi_version()` probe.
  *
  * Returns `{ exports, memory, capabilities }`; throws `CoreLoaderError`.
  */
 export function loadCoreWasm(options = {}) {
   const opts = assertOptions(options);
-  const profile = resolveCoreAbiProfile(opts.abi);
+  const profiles = resolveCoreAbiProfiles(opts.abi);
+  const metadataProfile = profiles.length === 1 ? profiles[0] : lowestAbiProfile(profiles);
   const direct = pickDirectExports(opts);
   if (direct) return validateCoreExports(direct, opts);
 
@@ -1543,7 +1760,7 @@ export function loadCoreWasm(options = {}) {
   const WA = resolveWebAssembly(opts);
   const source = resolved.loose ? classifyLooseSource(resolved, WA) : classifyExplicitSource(resolved, WA);
   if (source.kind === 'exports') return validateCoreExports(source.exports, opts);
-  return validateCoreExports(instantiateCoreSync(source, WA, opts, profile), opts);
+  return validateCoreExports(instantiateCoreSync(source, WA, opts, metadataProfile), opts);
 }
 
 /**
@@ -1553,7 +1770,8 @@ export function loadCoreWasm(options = {}) {
  */
 export async function loadCoreWasmAsync(options = {}) {
   const opts = assertOptions(options);
-  const profile = resolveCoreAbiProfile(opts.abi);
+  const profiles = resolveCoreAbiProfiles(opts.abi);
+  const metadataProfile = profiles.length === 1 ? profiles[0] : lowestAbiProfile(profiles);
   const direct = pickDirectExports(opts);
   if (direct) return validateCoreExports(direct, opts);
 
@@ -1562,5 +1780,5 @@ export async function loadCoreWasmAsync(options = {}) {
   const WA = resolveWebAssembly(opts);
   const source = resolved.loose ? classifyLooseSource(resolved, WA) : classifyExplicitSource(resolved, WA);
   if (source.kind === 'exports') return validateCoreExports(source.exports, opts);
-  return validateCoreExports(await instantiateCoreAsync(source, WA, opts, profile), opts);
+  return validateCoreExports(await instantiateCoreAsync(source, WA, opts, metadataProfile), opts);
 }
