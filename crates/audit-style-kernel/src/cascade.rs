@@ -326,6 +326,9 @@ pub(crate) struct ComputedEntry {
     /// True when this row is a `::selection` pseudo style (rev2 word 126
     /// selectionStyle bit; kept native outside rev2 by the fail-closed gate).
     pub is_selection_pseudo: bool,
+    /// M479: z-index kind word 81 (`Z_KIND_AUTO` for unset/auto declarations,
+    /// `Z_KIND_INTEGER` only for explicit integer declarations, including 0).
+    pub z_index_kind: u32,
 }
 
 /// Rev2 extras-only slot payload (mirrors JS `packStyleRecordV2Rev2Extras`).
@@ -375,6 +378,7 @@ impl Default for ComputedEntry {
             error: None,
             extras_rev2: ExtrasRev2::default(),
             is_selection_pseudo: false,
+            z_index_kind: Z_KIND_AUTO,
         }
     }
 }
@@ -1862,6 +1866,143 @@ fn collect_rule_declarations(
     }
 }
 
+/// M479: returns whether a `border` / `border-<side>` shorthand value carries
+/// an explicit width token (`thin`/`medium`/`thick` or a non-auto/none length).
+/// Mirrors `values::expand_border`'s token grammar; `None` means the shorthand
+/// is invalid and `build_longhand_map` drops it (so the prior explicit state
+/// must be kept).
+fn border_shorthand_width_explicit(value: &str) -> Option<bool> {
+    let tokens = split_value_tokens(value);
+    if tokens.is_empty() || tokens.len() > 3 {
+        return None;
+    }
+    let mut has_width = false;
+    let mut has_style = false;
+    let mut has_color = false;
+    for tok in &tokens {
+        let low = tok.to_lowercase();
+        if matches!(
+            low.as_str(),
+            "none" | "hidden" | "solid" | "dashed" | "dotted" | "double" | "groove" | "ridge" | "inset" | "outset"
+        ) {
+            if has_style {
+                return None;
+            }
+            has_style = true;
+            continue;
+        }
+        if matches!(low.as_str(), "thin" | "medium" | "thick") {
+            if has_width {
+                return None;
+            }
+            has_width = true;
+            continue;
+        }
+        if let Some(l) = parse_length(tok) {
+            if l.unit != LenUnit::Auto && l.unit != LenUnit::None {
+                if has_width {
+                    return None;
+                }
+                has_width = true;
+                continue;
+            }
+        }
+        if low == "currentcolor" || parse_color(tok, None).is_some() {
+            if has_color {
+                return None;
+            }
+            has_color = true;
+            continue;
+        }
+        return None;
+    }
+    Some(has_width)
+}
+
+/// M479: CSS 2.1 computed border-width needs to know whether a side's width was
+/// explicitly declared (longhand, `border-width`, or a `border`/`border-<side>`
+/// shorthand with an explicit width token) vs merely defaulted to `medium` by
+/// the shorthand expansion. Walks `sorted_winners` in cascade order exactly
+/// like `build_longhand_map` (later wins). Index order: top, right, bottom,
+/// left.
+fn explicit_border_width_sides(
+    sorted_winners: &[Decl],
+    lookup: &dyn Fn(&str) -> Option<String>,
+) -> [bool; 4] {
+    let mut explicit = [false; 4];
+    for d in sorted_winners {
+        let value = match resolve_vars(&d.value, lookup) {
+            Some(v) => v,
+            None => continue,
+        };
+        let value = trim_ws(&value).to_string();
+        if value.is_empty() {
+            continue;
+        }
+        let mut lower = value.to_lowercase();
+        if matches!(lower.as_str(), "unset" | "revert" | "revert-layer") {
+            lower = if is_inherited_prop(&d.prop) {
+                "inherit".to_string()
+            } else {
+                "initial".to_string()
+            };
+        }
+        let sides: &[usize] = match d.prop.as_str() {
+            "border-top-width" | "border-top" => &[0],
+            "border-right-width" | "border-right" => &[1],
+            "border-bottom-width" | "border-bottom" => &[2],
+            "border-left-width" | "border-left" => &[3],
+            "border-width" | "border" => &[0, 1, 2, 3],
+            _ => continue,
+        };
+        if lower == "initial" {
+            for &s in sides {
+                explicit[s] = false;
+            }
+            continue;
+        }
+        if lower == "inherit" {
+            for &s in sides {
+                explicit[s] = true;
+            }
+            continue;
+        }
+        let flag = if is_known_shorthand(&d.prop) {
+            if expand_shorthand(&d.prop, &value, None).is_none() {
+                continue;
+            }
+            if d.prop == "border-width" {
+                true
+            } else {
+                match border_shorthand_width_explicit(&value) {
+                    Some(f) => f,
+                    None => continue,
+                }
+            }
+        } else {
+            true
+        };
+        for &s in sides {
+            explicit[s] = flag;
+        }
+    }
+    explicit
+}
+
+/// M479: effective style keyword for one border side (`border-<side>-style`
+/// falls back to the `border-style` shorthand; an absent declaration keeps the
+/// CSS initial `none`).
+fn border_side_style(effective: &BTreeMap<String, String>, side: &str) -> String {
+    let prop = format!("border-{side}-style");
+    if let Some(raw) = effective.get(&prop) {
+        return trim_ws(raw).to_lowercase();
+    }
+    if let Some(raw) = effective.get("border-style") {
+        return trim_ws(raw).to_lowercase();
+    }
+    "none".to_string()
+}
+
 fn resolve_node(input: ResolveNodeInput<'_, '_>) -> Option<ComputedEntry> {
     let ResolveNodeInput { table, tree, index, env, node_index, parent, source } = input;
     let viewport_w = tree.viewport_w;
@@ -2066,6 +2207,7 @@ fn resolve_node(input: ResolveNodeInput<'_, '_>) -> Option<ComputedEntry> {
         }
     }
 
+    let explicit_border_width = explicit_border_width_sides(&sorted_winners, &lookup);
     let mut entry = ComputedEntry {
         font_size,
         root_font_size_for_children,
@@ -2429,12 +2571,26 @@ fn resolve_node(input: ResolveNodeInput<'_, '_>) -> Option<ComputedEntry> {
             None => continue,
         };
         let px = if prop.starts_with("border-") && prop.ends_with("-width") {
-            let low = trim_ws(raw).to_lowercase();
-            if let Some((_, v)) = BORDER_WIDTH_KEYWORDS.iter().find(|(k, _)| *k == low) {
-                Some(*v)
+            let (side_name, side_index) = match *prop {
+                "border-top-width" => ("top", 0usize),
+                "border-right-width" => ("right", 1usize),
+                "border-bottom-width" => ("bottom", 2usize),
+                _ => ("left", 3usize),
+            };
+            let style = border_side_style(&effective, side_name);
+            if (style == "none" || style == "hidden") && !explicit_border_width[side_index] {
+                // M479 CSS 2.1 computed border-width: a none/hidden side whose
+                // width was only defaulted by the shorthand expansion computes
+                // to 0; an explicitly declared width is kept.
+                Some(0.0)
             } else {
-                let ctx = LengthCtx::new(parent_font_size, rem_base, viewport_w, viewport_h).with_safe_area(tree.safe_area);
-                resolve_px_value(raw, &ctx)
+                let low = trim_ws(raw).to_lowercase();
+                if let Some((_, v)) = BORDER_WIDTH_KEYWORDS.iter().find(|(k, _)| *k == low) {
+                    Some(*v)
+                } else {
+                    let ctx = LengthCtx::new(parent_font_size, rem_base, viewport_w, viewport_h).with_safe_area(tree.safe_area);
+                    resolve_px_value(raw, &ctx)
+                }
             }
         } else {
             let ctx = LengthCtx::new(parent_font_size, rem_base, viewport_w, viewport_h).with_safe_area(tree.safe_area);
@@ -2488,17 +2644,22 @@ fn resolve_node(input: ResolveNodeInput<'_, '_>) -> Option<ComputedEntry> {
             rec.write_f32(L_OPACITY, v.min(1.0).max(0.0));
         }
     }
-    // z-index
+    // z-index (M479: only an explicit integer declaration is INTEGER kind;
+    // unset/auto/initial keep Z_KIND_AUTO so computed-style can distinguish
+    // `z-index: 0` from `auto`).
+    let mut z_index_kind = Z_KIND_AUTO;
     if let Some(raw) = effective.get("z-index") {
         let s = trim_ws(raw).to_lowercase();
-        if s == "auto" {
-            rec.write_i32(L_Z_INDEX, 0);
-        } else if is_integer_token(&s) {
+        if is_integer_token(&s) {
             if let Ok(v) = s.parse::<i64>() {
                 rec.write_i32(L_Z_INDEX, v as i32);
+                z_index_kind = Z_KIND_INTEGER;
             }
+        } else if s == "auto" {
+            rec.write_i32(L_Z_INDEX, 0);
         }
     }
+    entry.z_index_kind = z_index_kind;
     // flex-grow / flex-shrink
     for (prop, slot) in [("flex-grow", L_FLEX_GROW), ("flex-shrink", L_FLEX_SHRINK)] {
         let raw = match effective.get(prop) {
@@ -4016,5 +4177,105 @@ mod tests {
         assert_eq!(out.side_tables.images.len(), 4, "four paint-relevant images rows interned");
         let cover_row = &out.side_tables.images[(out.records[3][W_IMAGE_REF] - 1) as usize];
         assert_eq!(cover_row.object_fit, OBJECT_FIT_COVER, "object-fit: cover row uses cover code");
+    }
+
+    #[test]
+    fn m479_z_index_kind_auto_for_unset_and_auto_integer_for_explicit() {
+        let rules = table(&[
+            class_rule("plain", &[("color", "red")], 0.0),
+            class_rule("auto", &[("z-index", "auto")], 1.0),
+            class_rule("zero", &[("z-index", "0")], 2.0),
+            class_rule("pos", &[("z-index", "7")], 3.0),
+            class_rule("neg", &[("z-index", "-3")], 4.0),
+        ]);
+        let nodes = [
+            (-1, KIND_DOCUMENT, 0, 0, "#DOCUMENT", "", "", vec![], vec![]),
+            (0, KIND_ELEMENT, 0, 0, "DIV", "", "plain", vec![], vec![]),
+            (0, KIND_ELEMENT, 0, 0, "DIV", "", "auto", vec![], vec![]),
+            (0, KIND_ELEMENT, 0, 0, "DIV", "", "zero", vec![], vec![]),
+            (0, KIND_ELEMENT, 0, 0, "DIV", "", "pos", vec![], vec![]),
+            (0, KIND_ELEMENT, 0, 0, "DIV", "", "neg", vec![], vec![]),
+        ];
+        let tree = decode_tree(&encode_tree_for_test(1000.0, 800.0, 16.0, &nodes)).unwrap();
+        let out = resolve_all(&rules, &tree);
+        assert!(out.errors.iter().all(|&e| e == NODE_ERR_NONE), "errors: {:?}", out.errors);
+        assert_eq!(out.records[1][W_Z_INDEX_KIND], Z_KIND_AUTO, "unset z-index kind auto");
+        assert_eq!(out.records[1][W_Z_INDEX_VALUE], 0);
+        assert_eq!(out.records[2][W_Z_INDEX_KIND], Z_KIND_AUTO, "z-index:auto kind auto");
+        assert_eq!(out.records[2][W_Z_INDEX_VALUE], 0);
+        assert_eq!(out.records[3][W_Z_INDEX_KIND], Z_KIND_INTEGER, "explicit z-index:0 kind integer");
+        assert_eq!(out.records[3][W_Z_INDEX_VALUE], 0);
+        assert_eq!(out.records[4][W_Z_INDEX_KIND], Z_KIND_INTEGER, "z-index:7 kind integer");
+        assert_eq!(out.records[4][W_Z_INDEX_VALUE], 7);
+        assert_eq!(out.records[5][W_Z_INDEX_KIND], Z_KIND_INTEGER, "z-index:-3 kind integer");
+        assert_eq!(out.records[5][W_Z_INDEX_VALUE], (-3i32) as u32);
+    }
+
+    #[test]
+    fn m479_border_none_width_zero_and_explicit_width_kept() {
+        let rules = table(&[
+            class_rule("none", &[("border", "none")], 0.0),
+            class_rule("none-width", &[("border", "none"), ("border-width", "2px")], 1.0),
+            class_rule("solid", &[("border", "solid")], 2.0),
+            class_rule("left-width-only", &[("border-left-width", "2px")], 3.0),
+            class_rule("top-none", &[("border", "none"), ("border-top", "solid")], 4.0),
+            class_rule("style-none", &[("border-style", "none"), ("border-width", "2px")], 5.0),
+        ]);
+        let nodes = [
+            (-1, KIND_DOCUMENT, 0, 0, "#DOCUMENT", "", "", vec![], vec![]),
+            (0, KIND_ELEMENT, 0, 0, "DIV", "", "none", vec![], vec![]),
+            (0, KIND_ELEMENT, 0, 0, "DIV", "", "none-width", vec![], vec![]),
+            (0, KIND_ELEMENT, 0, 0, "DIV", "", "solid", vec![], vec![]),
+            (0, KIND_ELEMENT, 0, 0, "DIV", "", "left-width-only", vec![], vec![]),
+            (0, KIND_ELEMENT, 0, 0, "DIV", "", "top-none", vec![], vec![]),
+            (0, KIND_ELEMENT, 0, 0, "DIV", "", "style-none", vec![], vec![]),
+        ];
+        let tree = decode_tree(&encode_tree_for_test(1000.0, 800.0, 16.0, &nodes)).unwrap();
+        let out = resolve_all(&rules, &tree);
+        assert!(out.errors.iter().all(|&e| e == NODE_ERR_NONE), "errors: {:?}", out.errors);
+        for word in [
+            W_BORDER_TOP_WIDTH_VALUE,
+            W_BORDER_RIGHT_WIDTH_VALUE,
+            W_BORDER_BOTTOM_WIDTH_VALUE,
+            W_BORDER_LEFT_WIDTH_VALUE,
+        ] {
+            assert_eq!(out.records[1][word], 0, "border: none width word {word} is 0");
+        }
+        assert_eq!(out.records[1][W_BORDER_TOP_WIDTH_UNIT], U2_PX, "border: none keeps px unit");
+        assert_eq!(
+            out.records[2][W_BORDER_TOP_WIDTH_VALUE],
+            2.0f32.to_bits(),
+            "border: none; border-width: 2px keeps the explicit width"
+        );
+        assert_eq!(
+            out.records[3][W_BORDER_TOP_WIDTH_VALUE],
+            3.0f32.to_bits(),
+            "border: solid keeps the medium 3px width"
+        );
+        assert_eq!(
+            out.records[4][W_BORDER_LEFT_WIDTH_VALUE],
+            2.0f32.to_bits(),
+            "border-left-width alone keeps the explicit width"
+        );
+        assert_eq!(
+            out.records[4][W_BORDER_TOP_WIDTH_VALUE],
+            0,
+            "undeclared sides stay 0"
+        );
+        assert_eq!(
+            out.records[5][W_BORDER_TOP_WIDTH_VALUE],
+            3.0f32.to_bits(),
+            "border: none; border-top: solid keeps top medium 3px"
+        );
+        assert_eq!(
+            out.records[5][W_BORDER_BOTTOM_WIDTH_VALUE],
+            0,
+            "border: none; border-top: solid zeroes the other none sides"
+        );
+        assert_eq!(
+            out.records[6][W_BORDER_TOP_WIDTH_VALUE],
+            2.0f32.to_bits(),
+            "border-style: none; border-width: 2px keeps the explicit width"
+        );
     }
 }
