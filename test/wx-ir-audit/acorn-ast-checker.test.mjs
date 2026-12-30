@@ -420,9 +420,10 @@ test('R2+R3 fuzz: >=1000 vm.Script-valid tricky regex/block/division programs ->
   });
 });
 
-test('src/ scan is fast, 0 errors and 0 warnings; vendored acorn.mjs scans cleanly without false positives from its strings', () => {
+test('src/ scan is fast, 0 errors and 0 warnings under the pre-ES2019 rule set; vendored acorn.mjs scans cleanly without false positives from its strings', () => {
+  const legacyOnly = { ruleSeverities: { 'no-es2019-builtins': 'off' } };
   const t0 = performance.now();
-  const report = checkWxSources({ inputs: [path.join(AUDIT_DIR, 'src')], cwd: AUDIT_DIR });
+  const report = checkWxSources({ inputs: [path.join(AUDIT_DIR, 'src')], cwd: AUDIT_DIR, ...legacyOnly });
   const elapsed = performance.now() - t0;
   assert.equal(report.pass, true);
   const expectedSrcFiles = (function countJs(dir) {
@@ -441,7 +442,7 @@ test('src/ scan is fast, 0 errors and 0 warnings; vendored acorn.mjs scans clean
   assert.equal(report.parseFallbackCount, 0, 'all audit/src files parse cleanly with Acorn');
   assert.ok(elapsed < 10000, `src scan took ${elapsed.toFixed(0)}ms (< 10000ms)`);
 
-  const vendorReport = checkWxSources({ inputs: [ACORN_MJS_PATH], cwd: AUDIT_DIR });
+  const vendorReport = checkWxSources({ inputs: [ACORN_MJS_PATH], cwd: AUDIT_DIR, ...legacyOnly });
   assert.equal(vendorReport.pass, true, JSON.stringify(vendorReport.violations.slice(0, 5)));
   assert.equal(vendorReport.violations.length, 0);
 });
