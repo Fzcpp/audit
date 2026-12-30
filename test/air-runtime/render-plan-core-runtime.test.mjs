@@ -1,7 +1,8 @@
-// M259 runtime renderPlanMode tests (deps.renderPlanMode 'js' default,
-// 'kernel' opt-in; deps.renderPlanFallback 'js' migration-only escape hatch).
+// M259/M387 runtime renderPlanMode tests (deps.renderPlanMode 'kernel' default
+// since M387, explicit 'js' legacy oracle; deps.renderPlanFallback 'js'
+// migration-only escape hatch, default null).
 //
-// Covers: default js mode unchanged; kernel mode via dist-v3/dist-v2 raw core
+// Covers: default kernel mode without a core failing closed; explicit js mode unchanged; kernel mode via dist-v3/dist-v2 raw core
 // bindings with frame parity vs the JS oracle (draw input/packed/diagnostics);
 // render-only plan cache reuse; backdrop composite draw view; fail-closed
 // errors (no core, unsupported feature without fallback, disposed adapter)
@@ -181,8 +182,29 @@ function renderRig(rig, ts = 1000) {
   return rig.runtime.renderFrame(ts);
 }
 
-test('M259 runtime: default renderPlanMode is js and kernel counter stays 0', () => {
-  const jsRig = makeRig({});
+test('M387 runtime: default renderPlanMode is kernel (no core fails closed), explicit js stays the oracle', () => {
+  // Unset / null renderPlanMode default to kernel; no core adapter resolves.
+  const defaultRig = makeRig({});
+  assert.equal(defaultRig.runtime.renderPlanMode, 'kernel');
+  assert.equal(defaultRig.runtime.renderPlanFallback, null);
+  assert.equal(defaultRig.runtime.renderPlanCore, null);
+  const defaultRes = renderRig(defaultRig);
+  assert.equal(defaultRes.rendered, false);
+  assert.equal(defaultRes.code, RENDER_PLAN_KERNEL_ERROR.KERNEL_UNAVAILABLE);
+  assert.match(String(defaultRes.error), /render-plan core adapter/);
+  assert.equal(defaultRig.runtime.getStats().kernelPlanBuilds, 0);
+  assert.equal(defaultRig.runtime.getStats().kernelFallbacks, 0);
+  assert.equal(defaultRig.runtime.getStats().failedFrames, 1);
+  assert.equal(defaultRig.drawn.length, 0, 'no renderer draw on failed frame');
+  defaultRig.runtime.stop();
+
+  const nullRig = makeRig({ mode: null, fallback: null });
+  assert.equal(nullRig.runtime.renderPlanMode, 'kernel');
+  assert.equal(nullRig.runtime.renderPlanFallback, null);
+  nullRig.runtime.stop();
+
+  // Explicit 'js' keeps the pure-JS oracle path byte-identical.
+  const jsRig = makeRig({ mode: 'js' });
   assert.equal(jsRig.runtime.renderPlanMode, 'js');
   assert.equal(jsRig.runtime.renderPlanFallback, null);
   assert.equal(jsRig.runtime.renderPlanCore, null);
@@ -213,7 +235,7 @@ test('M259 runtime: renderPlanMode / renderPlanFallback option validation', () =
 });
 
 test('M259 runtime: kernel mode (Core ABI 3 dist-v3 raw binding) frame parity vs JS oracle + cache reuse + text', () => {
-  const jsRig = makeRig({ text: true });
+  const jsRig = makeRig({ mode: 'js', text: true });
   const jsRes = renderRig(jsRig);
   const kernelRig = makeRig({ mode: 'kernel', text: true, deps: { renderPlanCore: { exports: V3_CORE.exports, memory: V3_CORE.memory } } });
   assert.equal(kernelRig.runtime.renderPlanMode, 'kernel');
@@ -270,7 +292,7 @@ test('M259 runtime: kernel mode (Core ABI 3 dist-v3 raw binding) frame parity vs
 });
 
 test('M259 runtime: kernel mode Core ABI 2 dist-v2 binding (rev1 -> rev0 downgrade) frame parity', () => {
-  const jsRig = makeRig({});
+  const jsRig = makeRig({ mode: 'js' });
   renderRig(jsRig);
   const kernelRig = makeRig({ mode: 'kernel', deps: { unifiedCore: { exports: V2_CORE.exports, memory: V2_CORE.memory } } });
   const res = renderRig(kernelRig);
@@ -286,7 +308,7 @@ test('M259 runtime: backdrop blur kernel plan draw view excludes composite marke
     selector: '.card',
     declarations: { 'background-color': 'rgb(9, 9, 9)', 'backdrop-filter': 'blur(3px)' },
   }];
-  const jsRig = makeRig({ rules });
+  const jsRig = makeRig({ mode: 'js', rules });
   renderRig(jsRig);
   const kernelRig = makeRig({ rules, mode: 'kernel', deps: { renderPlanCore: { exports: V3_CORE.exports, memory: V3_CORE.memory } } });
   const res = renderRig(kernelRig);
@@ -386,7 +408,7 @@ test('M259 runtime: deps.renderPlanFallback=js is migration-only A/B (default of
     selector: '.card',
     declarations: { 'background-color': 'rgb(9, 9, 9)', filter: 'drop-shadow(1px 2px 3px rgb(10, 20, 30))' },
   }];
-  const jsRig = makeRig({ rules });
+  const jsRig = makeRig({ mode: 'js', rules });
   renderRig(jsRig);
   const fallbackRig = makeRig({
     rules,
@@ -539,7 +561,7 @@ test('M259 P2: throwing deps.renderPlanMode / renderPlanFallback getters fail cl
 });
 
 test('M259 P2: typed corrupt-core INVALID_OUTPUT_POINTER fails closed and is routable through renderPlanFallback=js', () => {
-  const jsRig = makeRig({});
+  const jsRig = makeRig({ mode: 'js' });
   renderRig(jsRig);
   const corruptCore = {
     exports: { ...V3_CORE.exports, air_render_item_count: () => 0x100000 },
@@ -612,7 +634,7 @@ test('M315 runtime: kernel mode stages pseudo elements (before/after) with frame
     ];
   };
   const deps = { pseudoElements, textRunsProvider: pseudoProvider };
-  const jsRig = makeRig({ rules, deps });
+  const jsRig = makeRig({ mode: 'js', rules, deps });
   state.rig = jsRig;
   const jsRes = renderRig(jsRig);
   assert.equal(jsRes.rendered, true, `js pseudo frame: ${jsRes.error}`);

@@ -428,12 +428,12 @@
  * the layout auto-loader exemption); `options.renderPlanKernelResolver` and
  * pre-resolved `options.renderPlanKernel` / `renderPlanBridge` /
  * `renderPlanCore` are forwarded verbatim to the assembly so the runtime
- * render-plan kernel can resolve from the core. M266: `options.renderPlanMode`
- * (`'js'` default | `'kernel'` opt-in) and `options.renderPlanFallback`
+ * render-plan kernel can resolve from the core. M266/M387: `options.renderPlanMode`
+ * (`'kernel'` default since M387 | `'js'` explicit legacy oracle) and `options.renderPlanFallback`
  * (`'js'` migration-only escape hatch | null default off) are validated at
  * factory time (invalid values fail closed `AIR_WEB_BOOT_INVALID_OPTIONS`) and
  * forwarded verbatim to the assembly options (unset keys stay absent, so the
- * default assembly/runtime path is unchanged). M275: `options.styleKernelMode`
+ * assembly's default kernel mode applies). M275: `options.styleKernelMode`
  * (`'js'` default | `'kernel'` M260 assembly opt-in) is validated at factory
  * time the same way (invalid values fail closed `AIR_WEB_BOOT_INVALID_OPTIONS`)
  * and forwarded verbatim to the assembly options (unset keys stay absent); the
@@ -8742,14 +8742,15 @@ export function createAirGameBoot(input = {}) {
       && (activeHandle.styleKernelMode === 'js' || activeHandle.styleKernelMode === 'kernel')
       ? activeHandle.styleKernelMode
       : (cfg.styleKernelMode === 'kernel' ? 'kernel' : 'js');
-    // M320: effective render-plan mode and fail-closed telemetry aggregate.
+    // M320/M387: effective render-plan mode and fail-closed telemetry aggregate.
     // Mirrors styleKernelMode; the aggregate comes from assembly getStats
     // (runtime renderStats.renderPlan spread through the assembly) and is null
-    // when the active handle does not expose it (stub factories).
+    // when the active handle does not expose it (stub factories). The validated
+    // option default is 'kernel' (M387); explicit 'js' stays the JS oracle.
     const renderPlanMode = activeHandle
       && (activeHandle.renderPlanMode === 'js' || activeHandle.renderPlanMode === 'kernel')
       ? activeHandle.renderPlanMode
-      : (options.renderPlanMode === 'kernel' ? 'kernel' : 'js');
+      : (options.renderPlanMode === 'js' ? 'js' : 'kernel');
     const activeAssemblyStats = activeHandle && typeof activeHandle.getStats === 'function'
       ? enrichAssemblyBlock(safeCall(() => activeHandle.getStats(), null))
       : null;

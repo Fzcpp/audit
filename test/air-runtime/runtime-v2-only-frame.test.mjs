@@ -4,7 +4,8 @@
 // returns `styles: null` with `stylesV2` / `sideTablesV2`, and `resolveNode`
 // with non-empty frame options re-runs a full-tree resolve. These tests run a
 // kernel-shaped v2-only resolver through the runtime's JS render-plan path
-// (renderPlanMode default) with the real Rust layout engine and assert:
+// (explicit renderPlanMode:'js'; the default flipped to 'kernel' in M387) with
+// the real Rust layout engine and assert:
 //   - O(1) kernel resolves per frame (no per-node resolveNode calls, one
 //     resolveTree, kernelRecomputedCount unchanged on clean frames);
 //   - layoutOptions always carry getStyleRecordV2 / getStyleRecordV2SideTables
@@ -15,8 +16,8 @@
 //     container insets and flex-parent width.
 //
 // Deferred end-to-end check (out of this 3-file scope): a real
-// styleKernelMode:'kernel' frame is still gated in air-assembly (S3) and
-// renderPlanMode:'kernel' v2-only staging is S5; v2-only normalize also
+// styleKernelMode:'kernel' frame is still gated in air-assembly (S3); v2-only
+// renderPlanMode:'kernel' staging (S5) and v2-only normalize also
 // ignores the extras channel (S1), so attachClipResolution's resolvedClipPath
 // has no v2-only plan consumer yet — the fontSize word reads are pinned
 // directly through readStyleRecordV2Metrics.
@@ -232,6 +233,7 @@ function makeV1FrameRuntime(scene) {
   const draws = [];
   const runtime = createAirRuntime({
     styleResolver: resolver,
+    renderPlanMode: 'js',
     layoutEngine: engine,
     renderer: {
       drawPlan(input, packed) {
@@ -262,6 +264,7 @@ function makeV2FrameRuntime(scene) {
   const draws = [];
   const runtime = createAirRuntime({
     styleResolver: resolver,
+    renderPlanMode: 'js',
     layoutEngine,
     renderer: {
       drawPlan(input, packed) {
@@ -383,6 +386,7 @@ function runTextLayoutCapture(parentFields) {
   };
   const runtime = createAirRuntime({
     styleResolver: resolver,
+    renderPlanMode: 'js',
     layoutEngine: makeMockLayoutEngine(boxes),
     fontEngine,
     renderer: { drawPlan() { return { drawCalls: 0, instanceCount: 0, textureUploads: 0 }; } },
@@ -463,6 +467,7 @@ function runStickyFixture(scrollerFields) {
   }]]);
   const runtime = createAirRuntime({
     styleResolver: resolver,
+    renderPlanMode: 'js',
     layoutEngine: makeMockLayoutEngine(boxes, stickyMap),
     renderer: { drawPlan() { return { drawCalls: 0, instanceCount: 0, textureUploads: 0 }; } },
     viewport: { width: 300, height: 200, dpr: 1 },
