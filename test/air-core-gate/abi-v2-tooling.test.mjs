@@ -128,9 +128,8 @@ import {
   CORE_FUNCTION_EXPORTS,
   CORE_FUNCTION_EXPORTS_V2,
   CORE_FUNCTION_EXPORTS_V3,
-  CORE_FUNCTION_EXPORTS_V3_WITH_OPTIONAL,
   CORE_NAMESPACE_EXPORTS_V3,
-  CORE_OPTIONAL_FUNCTION_EXPORTS_V3,
+  CORE_STYLE_CONTENT_INFO_EXPORTS,
   CORE_STYLE_EXPORTS_V3,
   CORE_REQUIRED_EXPORTS_V2,
   CORE_REQUIRED_EXPORTS_V3,
@@ -334,8 +333,9 @@ test('M204/M234 v2 expected tables: core-gate 156+3=159, verify-wasm 156+3=159, 
   assert.equal(resolveAbiProfile(1), ABI_PROFILES[1]);
   assert.equal(resolveAbiProfile(2), ABI_PROFILES[2]);
   assert.equal(resolveAbiProfile(3), ABI_PROFILES[3]);
+  assert.equal(resolveAbiProfile(4), ABI_PROFILES[4]);
   assert.equal(resolveAbiProfile(undefined), ABI_PROFILES[1]);
-  assert.throws(() => resolveAbiProfile(4), /abi/);
+  assert.throws(() => resolveAbiProfile(5), /abi/);
 
   // verify-wasm tables
   assert.equal(EXPECTED_ABI_VERSION, 1);
@@ -539,7 +539,7 @@ test('M204 verify-wasm CLI --abi selects v1/v2 profile', () => {
     const v3OnV1 = runNode(VERIFY_CLI, ['--abi', '3', V1_CORE_DIST]);
     assert.equal(v3OnV1.status, 1);
     assert.match(v3OnV1.stderr, /function export mismatch/);
-    const badAbi = runNode(VERIFY_CLI, ['--abi', '4', V1_CORE_DIST]);
+    const badAbi = runNode(VERIFY_CLI, ['--abi', '5', V1_CORE_DIST]);
     assert.equal(badAbi.status, 1);
     assert.match(badAbi.stderr, /--abi/);
     assert.ok(v1Dist.length > 0);
@@ -577,11 +577,11 @@ test('M204 build-wasm args: --abi 2 selects dist-v2, --features abi-v2 and defau
   assert.ok(featureIdx >= 0);
   assert.equal(v2Args[featureIdx + 1], 'abi-v2');
 
-  assert.throws(() => parseBuildArgs(['--abi', '4']), /--abi/);
+  assert.throws(() => parseBuildArgs(['--abi', '5']), /--abi/);
   assert.throws(() => parseBuildArgs(['--deterministic', '--verify-only']), /mutually exclusive/);
   assert.throws(() => parseBuildArgs(['--out-dir']), /--out-dir/);
   assert.throws(() => parseBuildArgs(['--bogus']), /未知/);
-  assert.throws(() => buildCargoArgs({ abi: 4 }), /ABI profile/);
+  assert.throws(() => buildCargoArgs({ abi: 5 }), /core ABI profile/);
 });
 
 test('M204 build-wasm CLI --verify-only --abi/--out-dir verifies the right profile without cargo', () => {
@@ -724,7 +724,7 @@ test('M204 check-core CLI --abi 2: exit codes, report profile and parseArgs', ()
     assert.match(wrong.stdout, /FAIL exports-missing/);
 
     // Invalid --abi is a structural error (exit 2).
-    const bad = runNode(CHECK_CORE_CLI, [v2Path, '--abi', '4']);
+    const bad = runNode(CHECK_CORE_CLI, [v2Path, '--abi', '5']);
     assert.equal(bad.status, 2, bad.stderr);
   });
 
@@ -733,7 +733,9 @@ test('M204 check-core CLI --abi 2: exit codes, report profile and parseArgs', ()
   assert.equal(parseGateArgs(['--abi=2', 'x.wasm']).abi, 2);
   assert.equal(parseGateArgs(['x.wasm', '--abi', '3']).abi, 3);
   assert.equal(parseGateArgs(['--abi=3', 'x.wasm']).abi, 3);
-  assert.throws(() => parseGateArgs(['x.wasm', '--abi', '4']), /--abi/);
+  assert.equal(parseGateArgs(['x.wasm', '--abi', '4']).abi, 4);
+  assert.equal(parseGateArgs(['--abi=4', 'x.wasm']).abi, 4);
+  assert.throws(() => parseGateArgs(['x.wasm', '--abi', '5']), /--abi/);
   assert.throws(() => parseGateArgs(['x.wasm', '--abi', '2', '--abi', '1']), /重复/);
 });
 
@@ -820,7 +822,8 @@ test('M251 v3 expected tables: core-gate 172+3=175, verify-wasm 172+3=175, caps 
   assert.equal(VERIFY_ABI_PROFILES[3].abiVersion, 3);
   assert.equal(VERIFY_ABI_PROFILES[3].capabilities, 0x1ffe);
   assert.equal(resolveVerifyProfile(3).abiVersion, 3);
-  assert.throws(() => resolveVerifyProfile(4), /ABI profile/);
+  assert.equal(resolveVerifyProfile(4).abiVersion, 4);
+  assert.throws(() => resolveVerifyProfile(5), /ABI profile/);
 
   // v3 is strictly additive over v2: 16 added names (7 arena + 4 layout +
   // 2 style + 3 render), all prefix-classified.
@@ -870,17 +873,24 @@ test('M251 v3 expected tables: core-gate 172+3=175, verify-wasm 172+3=175, caps 
   ]);
 });
 
-test('M251 cross-tool v3 expected tables agree (verify-wasm = core-gate = core-loader = router, 175-export v3 surface)', () => {
+test('M251/M349 cross-tool v3 expected tables agree (verify-wasm = core-gate = core-loader = router, 175-function v3 surface)', () => {
   const sorted = (list) => [...list].sort();
   const gateFn = (exports) => sorted(exports.filter((e) => e.kind === 'function').map((e) => e.name));
   const gateHost = (exports) => sorted(exports.filter((e) => e.namespace === 'host').map((e) => e.name));
 
-  assert.deepEqual(gateFn(EXPECTED_EXPORTS_V3), sorted(CORE_FUNCTION_EXPORTS_V3));
-  assert.deepEqual(gateHost(EXPECTED_EXPORTS_V3), ['__data_end', '__heap_base', 'memory']);
-  assert.equal(CORE_FUNCTION_EXPORTS_V3.length, 172);
-  assert.equal(CORE_REQUIRED_EXPORTS_V3.length, 173);
-  assert.equal(CORE_REQUIRED_EXPORTS_V3[172], 'memory');
-  assert.deepEqual(sorted(EXPECTED_FUNCTION_EXPORTS_V3), sorted(CORE_FUNCTION_EXPORTS_V3));
+  // M349: core-loader made the 3 style content-info exports REQUIRED in v3
+  // (175 required functions = the core-gate v3 table with the optional group
+  // present). The core-gate v3 profile still models them as an all-or-nothing
+  // optional group (base 172 functions / 175 exports, +3 -> 178).
+  assert.deepEqual(gateFn(EXPECTED_EXPORTS_V3_WITH_OPTIONAL), sorted(CORE_FUNCTION_EXPORTS_V3));
+  assert.deepEqual(gateHost(EXPECTED_EXPORTS_V3_WITH_OPTIONAL), ['__data_end', '__heap_base', 'memory']);
+  assert.equal(CORE_FUNCTION_EXPORTS_V3.length, 175);
+  assert.equal(CORE_REQUIRED_EXPORTS_V3.length, 176);
+  assert.equal(CORE_REQUIRED_EXPORTS_V3[175], 'memory');
+  assert.deepEqual(sorted(EXPECTED_FUNCTION_EXPORTS_V3_WITH_CONTENT), sorted(CORE_FUNCTION_EXPORTS_V3));
+  assert.deepEqual(sorted(EXPECTED_FUNCTION_EXPORTS_V3), sorted(CORE_FUNCTION_EXPORTS_V3.filter(
+    (name) => !CORE_STYLE_CONTENT_INFO_EXPORTS.includes(name),
+  )));
 
   for (const [ns, list] of Object.entries(CORE_NAMESPACE_EXPORTS_V3)) {
     for (const name of list) assert.equal(namespaceOf(name), ns, `${name} namespace`);
@@ -891,7 +901,7 @@ test('M251 cross-tool v3 expected tables agree (verify-wasm = core-gate = core-l
   }
   assert.deepEqual(loaderNamespaceCounts, {
     layout: 44,
-    style: 17,
+    style: 20,
     render: 55,
     font: 15,
     hit: 11,
@@ -899,20 +909,20 @@ test('M251 cross-tool v3 expected tables agree (verify-wasm = core-gate = core-l
     anim: 12,
     arena: 7,
   });
-  assert.equal(LOADER_ABI_PROFILES[3].functionExportCount, 172);
+  assert.equal(LOADER_ABI_PROFILES[3].functionExportCount, 175);
   assert.equal(LOADER_ABI_PROFILES[3].abiVersion, 3);
-  assert.equal(CORE_OPTIONAL_FUNCTION_EXPORTS_V3.length, 3);
-  assert.equal(CORE_FUNCTION_EXPORTS_V3_WITH_OPTIONAL.length, 175);
-  assert.equal(LOADER_ABI_PROFILES[3].optionalFunctionExports, CORE_OPTIONAL_FUNCTION_EXPORTS_V3);
-  assert.equal(LOADER_ABI_PROFILES[3].optionalFunctionExportCount, 3);
+  assert.equal(CORE_STYLE_CONTENT_INFO_EXPORTS.length, 3);
+  assert.equal(LOADER_ABI_PROFILES[3].optionalFunctionExports.length, 0);
+  assert.equal(LOADER_ABI_PROFILES[3].optionalFunctionExportCount, 0);
   assert.equal(LOADER_ABI_PROFILES[3].functionExportCountWithOptional, 175);
-  assert.equal(LOADER_ABI_PROFILES[3].functionExportsWithOptional, CORE_FUNCTION_EXPORTS_V3_WITH_OPTIONAL);
-  assert.deepEqual([...CORE_OPTIONAL_FUNCTION_EXPORTS_V3].sort(), [...V3_OPTIONAL_EXPORT_GROUP_NAMES].sort());
-  assert.deepEqual([...CORE_OPTIONAL_FUNCTION_EXPORTS_V3].sort(), [...STYLE_CONTENT_INFO_FUNCTION_EXPORTS].sort());
-  assert.deepEqual([...CORE_OPTIONAL_FUNCTION_EXPORTS_V3].sort(), [...CORE_OPTIONAL_NAMESPACE_EXPORTS_V3.style].sort());
+  assert.equal(LOADER_ABI_PROFILES[3].functionExportsWithOptional, CORE_FUNCTION_EXPORTS_V3);
+  assert.deepEqual([...CORE_STYLE_CONTENT_INFO_EXPORTS].sort(), [...V3_OPTIONAL_EXPORT_GROUP_NAMES].sort());
+  assert.deepEqual([...CORE_STYLE_CONTENT_INFO_EXPORTS].sort(), [...STYLE_CONTENT_INFO_FUNCTION_EXPORTS].sort());
+  assert.deepEqual([...CORE_STYLE_CONTENT_INFO_EXPORTS].sort(), [...CORE_OPTIONAL_NAMESPACE_EXPORTS_V3.style].sort());
   assert.equal(CORE_OPTIONAL_NAMESPACE_EXPORTS_V3.style.length, 3);
   assert.equal(CORE_OPTIONAL_NAMESPACE_EXPORTS_V3.layout, undefined);
   assert.deepEqual(CORE_NAMESPACE_EXPORTS_V3.style, CORE_STYLE_EXPORTS_V3);
+  assert.equal(CORE_STYLE_EXPORTS_V3.length, 20);
   assert.equal(resolveCoreAbiProfile(3), LOADER_ABI_PROFILES[3]);
 
   // Capability constants agree across loader, router and verify-wasm.
@@ -1026,7 +1036,7 @@ test('M251 verify-wasm CLI --abi 3 selects the v3 profile', () => {
     const wrongV3OnV1 = runNode(VERIFY_CLI, ['--abi', '3', V1_CORE_DIST]);
     assert.equal(wrongV3OnV1.status, 1);
     assert.match(wrongV3OnV1.stderr, /function export mismatch/);
-    const badAbi = runNode(VERIFY_CLI, ['--abi', '4', v3Path]);
+    const badAbi = runNode(VERIFY_CLI, ['--abi', '5', v3Path]);
     assert.equal(badAbi.status, 1);
     assert.match(badAbi.stderr, /--abi/);
   });
@@ -1272,7 +1282,7 @@ test('M251 check-core CLI --abi 3: exit codes, report profile and 175-export pin
     assert.match(v3AsV2.stdout, /FAIL exports-extra/);
 
     // Invalid --abi is a structural error (exit 2).
-    const bad = runNode(CHECK_CORE_CLI, [v3Path, '--abi', '4']);
+    const bad = runNode(CHECK_CORE_CLI, [v3Path, '--abi', '5']);
     assert.equal(bad.status, 2, bad.stderr);
   });
 });

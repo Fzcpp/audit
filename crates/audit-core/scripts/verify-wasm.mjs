@@ -321,6 +321,68 @@ export const EXPECTED_FUNCTION_EXPORTS_V3_WITH_CONTENT = Object.freeze([
   ...STYLE_CONTENT_INFO_FUNCTION_EXPORTS,
 ].sort());
 
+// ---------------------------------------------------------------------------
+// Core ABI v4 expected surface (M367, M348 survey). One aggregated profile
+// enabling the render kernel's `abi-v4` (13 S2e filters/groups exports, M297)
+// and `abi-v5` (5 S2d resources/image-item exports, M335) on top of v3:
+//   render 73 = 55 v3 + 18 (13 + 5); style 20 (content-info REQUIRED in the
+//   exact v4 surface, no optional group); 193 function exports = core 2 +
+//   arena 7 + layout 44 + style 20 + render 73 + font 15 + hit 11 + svg 9 +
+//   anim 12; plus memory / __data_end / __heap_base = 196 exports.
+// Capability mask 0x7ffe (bits 1..14): bit 13 CAP_RENDER_FILTERS_GROUPS
+// 0x2000, bit 14 CAP_RENDER_RESOURCES 0x4000. NAMESPACE_CAPABILITIES stays
+// 0x71e (both are feature bits, not namespace bits). air_render_abi_version
+// stays 3.
+// ---------------------------------------------------------------------------
+export const CAP_RENDER_FILTERS_GROUPS = 0x2000;
+export const CAP_RENDER_RESOURCES = 0x4000;
+export const KNOWN_CAPABILITIES_V4 = 0x7ffe;
+export const EXPECTED_CAPABILITIES_V4 = KNOWN_CAPABILITIES_V4;
+export const EXPECTED_ABI_VERSION_V4 = 4;
+
+// 18 additive render-plan exports: 13 S2e (render abi-v4) + 5 S2d (render
+// abi-v5).
+export const RENDER_FUNCTION_EXPORTS_V4 = Object.freeze([
+  ...RENDER_FUNCTION_EXPORTS_V3,
+  'air_render_filter_function_count',
+  'air_render_filter_function_ptr',
+  'air_render_filter_function_stride_floats',
+  'air_render_filter_state_count',
+  'air_render_filter_state_ptr',
+  'air_render_filter_state_stride_floats',
+  'air_render_filter_step_count',
+  'air_render_filter_step_ptr',
+  'air_render_filter_step_stride_floats',
+  'air_render_group_count',
+  'air_render_group_ptr',
+  'air_render_group_stride_floats',
+  'air_render_image_item_count',
+  'air_render_image_item_ptr',
+  'air_render_image_item_stride_floats',
+  'air_render_resource_stride_u32',
+  'air_render_set_blend',
+  'air_render_set_resources',
+].sort());
+
+// Style surface under v4: the 17 v3 handoff exports plus the 3 content-info
+// exports (required, not optional, in the exact v4 surface).
+export const STYLE_FUNCTION_EXPORTS_V4 = Object.freeze([
+  ...STYLE_FUNCTION_EXPORTS_V3,
+  ...STYLE_CONTENT_INFO_FUNCTION_EXPORTS,
+].sort());
+
+export const EXPECTED_FUNCTION_EXPORTS_V4 = Object.freeze([
+  ...CORE_FUNCTION_EXPORTS,
+  ...ARENA_FUNCTION_EXPORTS,
+  ...LAYOUT_FUNCTION_EXPORTS_V3,
+  ...STYLE_FUNCTION_EXPORTS_V4,
+  ...RENDER_FUNCTION_EXPORTS_V4,
+  ...FONT_FUNCTION_EXPORTS,
+  ...HIT_FUNCTION_EXPORTS,
+  ...SVG_FUNCTION_EXPORTS,
+  ...ANIM_FUNCTION_EXPORTS,
+]);
+
 export const ABI_PROFILES = Object.freeze({
   1: Object.freeze({
     abi: 1,
@@ -358,12 +420,24 @@ export const ABI_PROFILES = Object.freeze({
     functionCountWithOptional: EXPECTED_FUNCTION_EXPORTS_V3_WITH_CONTENT.length,
     exportCountWithOptional: EXPECTED_FUNCTION_EXPORTS_V3_WITH_CONTENT.length + REQUIRED_LINKER_EXPORTS.length,
   }),
+  4: Object.freeze({
+    abi: 4,
+    abiVersion: EXPECTED_ABI_VERSION_V4,
+    capabilities: EXPECTED_CAPABILITIES_V4,
+    knownCapabilities: KNOWN_CAPABILITIES_V4,
+    functionExports: EXPECTED_FUNCTION_EXPORTS_V4,
+    functionCount: EXPECTED_FUNCTION_EXPORTS_V4.length,
+    exportCount: EXPECTED_FUNCTION_EXPORTS_V4.length + REQUIRED_LINKER_EXPORTS.length,
+    optionalFunctionExports: Object.freeze([]),
+    functionCountWithOptional: EXPECTED_FUNCTION_EXPORTS_V4.length,
+    exportCountWithOptional: EXPECTED_FUNCTION_EXPORTS_V4.length + REQUIRED_LINKER_EXPORTS.length,
+  }),
 });
 
 export function resolveAbiProfile(abi) {
   const key = abi === undefined || abi === null ? 1 : abi;
-  if (key !== 1 && key !== 2 && key !== 3) {
-    throw new Error(`unsupported core ABI profile ${String(abi)} (expected 1, 2 or 3)`);
+  if (key !== 1 && key !== 2 && key !== 3 && key !== 4) {
+    throw new Error(`unsupported core ABI profile ${String(abi)} (expected 1, 2, 3 or 4)`);
   }
   return ABI_PROFILES[key];
 }
@@ -604,6 +678,7 @@ const HERE = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_DIST_V1 = path.resolve(HERE, '..', 'dist', 'audit_core.wasm');
 const DEFAULT_DIST_V2 = path.resolve(HERE, '..', 'dist-v2', 'audit_core.wasm');
 const DEFAULT_DIST_V3 = path.resolve(HERE, '..', 'dist-v3', 'audit_core.wasm');
+const DEFAULT_DIST_V4 = path.resolve(HERE, '..', 'dist-v4', 'audit_core.wasm');
 export const DEFAULT_DIST = DEFAULT_DIST_V1;
 
 export function parseVerifyArgs(argv) {
@@ -616,8 +691,8 @@ export function parseVerifyArgs(argv) {
       if (abiExplicit) throw new Error('--abi 重复指定');
       abiExplicit = true;
       const value = arg === '--abi' ? argv[++i] : arg.slice('--abi='.length);
-      if (value !== '1' && value !== '2' && value !== '3') {
-        throw new Error(`--abi 必须是 1、2 或 3，收到：${String(value)}`);
+      if (value !== '1' && value !== '2' && value !== '3' && value !== '4') {
+        throw new Error(`--abi 必须是 1、2、3 或 4，收到：${String(value)}`);
       }
       args.abi = Number(value);
       continue;
@@ -627,7 +702,13 @@ export function parseVerifyArgs(argv) {
     args.input = arg;
   }
   if (args.input === null) {
-    args.input = args.abi === 3 ? DEFAULT_DIST_V3 : args.abi === 2 ? DEFAULT_DIST_V2 : DEFAULT_DIST_V1;
+    args.input = args.abi === 4
+      ? DEFAULT_DIST_V4
+      : args.abi === 3
+        ? DEFAULT_DIST_V3
+        : args.abi === 2
+          ? DEFAULT_DIST_V2
+          : DEFAULT_DIST_V1;
   }
   return args;
 }
@@ -636,7 +717,7 @@ if (process.argv[1] && pathToFileURL(path.resolve(process.argv[1])).href === imp
   try {
     const args = parseVerifyArgs(process.argv.slice(2));
     if (args.help) {
-      console.log('Usage: node crates/audit-core/scripts/verify-wasm.mjs [--abi 1|2|3] [<core.wasm>]');
+      console.log('Usage: node crates/audit-core/scripts/verify-wasm.mjs [--abi 1|2|3|4] [<core.wasm>]');
     } else {
       const target = path.resolve(args.input);
       const summary = verifyCoreWasm(readFileSync(target), { abi: args.abi });

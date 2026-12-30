@@ -1,7 +1,8 @@
 //! Style namespace (`air_style_*`, 15 exports by default and under
-//! `abi-v2`; 20 under Cargo feature `abi-v3`, which also enables the style
-//! kernel's `content-info` feature: 17 abi-v3 + 3 `air_style_content_*`
-//! exports) linked from `audit-style-kernel` as an `rlib` dependency.
+//! `abi-v2`; 20 under Cargo feature `abi-v3` and `abi-v4`, which also enables
+//! the style kernel's `content-info` feature: 17 abi-v3 + 3
+//! `air_style_content_*` exports) linked from `audit-style-kernel` as an
+//! `rlib` dependency.
 //!
 //! Export contract source: `crates/audit-style-kernel/src/abi.rs` (standalone
 //! ABI v1, 0 imports, 15 function exports + `memory` / `__data_end` /
@@ -42,12 +43,13 @@ pub const EXPORT_NAMES: &[&str] = &[
     "air_style_styles_ptr",
 ];
 
-/// The 20 `air_style_*` exports under core ABI v3: the 15 v1 exports plus
-/// the M245 handoff-producer exports `air_style_publish_segments` /
+/// The 20 `air_style_*` exports under core ABI v3 and v4: the 15 v1 exports
+/// plus the M245 handoff-producer exports `air_style_publish_segments` /
 /// `air_style_segment_id` and the M252/M289 content-info exports
 /// `air_style_content_count` / `air_style_content_len` /
 /// `air_style_content_ptr` (SCT1 table accessors; the trio is a tolerated
-/// optional additive group in the strict gates, see ABI.md §11.12).
+/// optional additive group in the v3 strict gates, see ABI.md §11.12, and
+/// required in the exact v4 surface).
 #[cfg(feature = "abi-v3")]
 pub const EXPORT_NAMES: &[&str] = &[
     "air_style_abi_version",
