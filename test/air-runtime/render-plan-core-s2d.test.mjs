@@ -26,7 +26,7 @@
 //
 // The parity suite binds the committed unified core `dist-v5` (M446 default
 // flip; `crates/audit-core/dist-v5/audit_core.wasm`: Core ABI 5 / caps
-// 0xfffffe, 233 exports) end-to-end; that core profile aggregates the render abi-v5
+// 0x3fffffe, 242 exports) end-to-end; that core profile aggregates the render abi-v5
 // surface (S2d 5 exports + S2e 13), so the adapter detects `s2dAvailable`
 // from the real `air_core_abi_version` / `air_core_capabilities` probes.
 // When dist-v5 is absent the suite falls back to the optional standalone
@@ -462,7 +462,7 @@ test('M397/M446 S2d binding: committed dist-v5 core binds end-to-end with real p
   const adapter = createRenderPlanCoreAdapter(v5);
   try {
     assert.equal(adapter.coreAbiVersion, 5);
-    assert.equal(adapter.capabilities, 0xfffffe);
+    assert.equal(adapter.capabilities, 0x3fffffe);
     assert.equal(adapter.abiVersion, 3);
     assert.equal(adapter.requiredExports.length, 55);
     assert.equal(adapter.handoffAvailable, true);
@@ -475,7 +475,7 @@ test('M397/M446 S2d binding: committed dist-v5 core binds end-to-end with real p
       namespace: 'render',
       abiVersion: 3,
       coreAbiVersion: 5,
-      capabilities: 0xfffffe,
+      capabilities: 0x3fffffe,
       handoffAvailable: true,
       s2dAvailable: true,
       s2eAvailable: true,

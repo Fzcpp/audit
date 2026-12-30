@@ -1,6 +1,6 @@
 // M445: real-core feature parity on the committed Core ABI v5 artifact
-// (crates/audit-core/dist-v5/audit_core.wasm: 233 exports, 0 imports,
-// air_core_abi_version() == 5, air_core_capabilities() == 0xfffffe).
+// (crates/audit-core/dist-v5/audit_core.wasm: 242 exports, 0 imports,
+// air_core_abi_version() == 5, air_core_capabilities() == 0x3fffffe).
 //
 // Every feature slice aggregated by the v5 core is exercised through the real
 // wasm exports and compared against the JS oracle:
@@ -85,6 +85,10 @@ const V5_ADDITIVE_EXPORTS = Object.freeze([
   'air_layout_text_break_opportunities',
   'air_layout_text_kinsoku_intervals',
   'air_layout_text_measure',
+  'air_layout_sticky_set_scroll',
+  'air_layout_sticky_disp_count',
+  'air_layout_sticky_disp_ptr',
+  'air_layout_sticky_disp_stride_u32',
   'air_style_selector_abi_version',
   'air_style_selector_parse',
   'air_style_selector_program_ptr',
@@ -93,6 +97,11 @@ const V5_ADDITIVE_EXPORTS = Object.freeze([
   'air_style_selector_error_position',
   'air_style_selector_error_message_ptr',
   'air_style_selector_error_message_len',
+  'air_style_selector_query_abi_version',
+  'air_style_selector_query_program_ensure',
+  'air_style_selector_query',
+  'air_style_selector_query_result_count',
+  'air_style_selector_query_result_ptr',
   'air_render_set_context',
   'air_render_bg_layer_info_count',
   'air_render_bg_layer_info_ptr',
@@ -434,17 +443,17 @@ function assertExpandedParity(adapter, input, label) {
 // 1. dist-v5 real-core surface
 // ---------------------------------------------------------------------------
 
-test('M445 dist-v5 real-core surface: 233 exports / 0 imports / abi 5 / caps 0xfffffe and all 37 v5 additive exports', () => {
+test('M445 dist-v5 real-core surface: 242 exports / 0 imports / abi 5 / caps 0x3fffffe and all 46 v5 additive exports', () => {
   assert.deepEqual(WebAssembly.Module.imports(V5_MODULE), [], 'dist-v5 must have 0 imports');
   const names = WebAssembly.Module.exports(V5_MODULE).map((entry) => entry.name);
-  assert.equal(names.length, 233, '233 exports = 230 functions + memory + __data_end + __heap_base');
+  assert.equal(names.length, 242, '242 exports = 239 functions + memory + __data_end + __heap_base');
   assert.equal(V5.air_core_abi_version(), 5);
-  assert.equal(V5.air_core_capabilities(), 0xfffffe);
+  assert.equal(V5.air_core_capabilities(), 0x3fffffe);
   const count = (prefix) => names.filter((name) => name.startsWith(prefix)).length;
   assert.equal(count('air_core_'), 2);
   assert.equal(count('air_arena_'), 7);
-  assert.equal(count('air_layout_'), 49);
-  assert.equal(count('air_style_'), 28);
+  assert.equal(count('air_layout_'), 53);
+  assert.equal(count('air_style_'), 33);
   assert.equal(count('air_render_'), 88);
   assert.equal(count('fs_'), 18);
   assert.equal(count('air_hit_'), 11);
@@ -471,7 +480,7 @@ test('M445 dist-v5 real-core surface: 233 exports / 0 imports / abi 5 / caps 0xf
   for (const name of V5_ADDITIVE_EXPORTS) {
     assert.equal(typeof V5[name], 'function', `dist-v5 must export ${name}`);
   }
-  // dist-v4 stays frozen: none of the 37 v5 additive exports are present.
+  // dist-v4 stays frozen: none of the 46 v5 additive exports are present.
   for (const name of V5_ADDITIVE_EXPORTS) {
     assert.equal(V4[name], undefined, `dist-v4 must not export ${name}`);
   }
@@ -481,11 +490,11 @@ test('M445 dist-v5 real-core surface: 233 exports / 0 imports / abi 5 / caps 0xf
 // 2. render-plan-core adapter feature detection on the real dist-v5 core
 // ---------------------------------------------------------------------------
 
-test('M445 render-plan-core adapter on real dist-v5: Core ABI 5 / caps 0xfffffe, s2f/s2i/s2e/filterMatrix all detected', () => {
+test('M445 render-plan-core adapter on real dist-v5: Core ABI 5 / caps 0x3fffffe, s2f/s2i/s2e/filterMatrix all detected', () => {
   const adapter = createRenderPlanCoreAdapter({ exports: V5, memory: V5.memory });
   try {
     assert.equal(adapter.coreAbiVersion, 5);
-    assert.equal(adapter.capabilities, 0xfffffe);
+    assert.equal(adapter.capabilities, 0x3fffffe);
     assert.equal(adapter.s2fAvailable, true, 'S2f (render abi-v6) exports detected');
     assert.equal(adapter.s2iAvailable, true, 'S2i Stage B (render abi-v7) exports detected');
     assert.equal(adapter.s2eAvailable, true, 'S2e (render abi-v4) exports detected');

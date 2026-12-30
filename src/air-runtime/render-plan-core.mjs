@@ -20,14 +20,16 @@
  *     version 3. Core ABI 4 (M377) accepts the v4 known mask `0x7ffe` (bits
  *     13/14 `CAP_RENDER_FILTERS_GROUPS` 0x2000 / `CAP_RENDER_RESOURCES`
  *     0x4000 validated locally because the router profile list predates v4);
- *     Core ABI 5 (M417) accepts the v5 known mask `0xfffffe` (the v4 bits plus
+ *     Core ABI 5 (M417) accepts the v5 known mask `0x3fffffe` (the v4 bits plus
  *     additive feature bits 15..23: `CAP_RENDER_S2F_CONTEXT` 0x8000,
  *     `CAP_RENDER_S2I_INSTANCE_RANGE` 0x10000, `CAP_RENDER_GEOM_CLIP` 0x20000,
  *     `CAP_LAYOUT_TEXT` 0x40000, `CAP_STYLE_SELECTOR_PARSE` 0x80000,
  *     `CAP_SVG_QUERY` 0x100000, `CAP_FONT_ATLAS_PLAN` 0x200000,
  *     `CAP_RENDER_FILTER_MATRIX` 0x400000 and `CAP_RENDER_BG_GEOMETRY`
- *     0x800000, the last two added by M439 / M444; the router profile list
- *     predates v5 as well, so the mask is validated locally);
+ *     0x800000, the last two added by M439 / M444, plus bit 24
+ *     `CAP_LAYOUT_STICKY_V1` 0x1000000 and bit 25 `CAP_STYLE_SELECTOR_QUERY`
+ *     0x2000000 added by M456; the router profile list predates v5 as well, so
+ *     the mask is validated locally);
  *   - required render exports per profile: 43 v1 exports
  *     (`CORE_RENDER_EXPORTS`), 52 under Core ABI 2 (`CORE_RENDER_EXPORTS_V2`,
  *     includes `air_render_set_side_tables`, text-shadow, clip-table and draw
@@ -466,12 +468,14 @@ export const RENDER_PLAN_CORE_CAPABILITY_V4 = Object.freeze({
   KNOWN_MASK: 0x7ffe,
 });
 // Core ABI v5 capability bits (M396 / crates/audit-core ABI.md §13.3, M439
-// 0xfffffe): the v4 bits 1..14 plus additive feature bits 15..21 and bits 22
-// CAP_RENDER_FILTER_MATRIX 0x400000 (abi-v9 COMP-1 aggregated into dist-v5)
-// and 23 CAP_RENDER_BG_GEOMETRY 0x800000 (abi-v10 GEOM-2 aggregated into
-// dist-v5). capability-router.mjs predates v5 as well, so the v5 mask is
-// validated locally against this known mask until the router profile accepts
-// abi 5.
+// 0xfffffe, M456 0x3fffffe): the v4 bits 1..14 plus additive feature bits
+// 15..21 and bits 22 CAP_RENDER_FILTER_MATRIX 0x400000 (abi-v9 COMP-1
+// aggregated into dist-v5), 23 CAP_RENDER_BG_GEOMETRY 0x800000 (abi-v10
+// GEOM-2 aggregated into dist-v5), 24 CAP_LAYOUT_STICKY_V1 0x1000000 (layout
+// sticky-v1 linked into dist-v5) and 25 CAP_STYLE_SELECTOR_QUERY 0x2000000
+// (style selector-query linked into dist-v5). capability-router.mjs predates
+// v5 as well, so the v5 mask is validated locally against this known mask
+// until the router profile accepts abi 5.
 export const RENDER_PLAN_CORE_CAPABILITY_V5 = Object.freeze({
   RENDER_S2F_CONTEXT: 0x8000,
   RENDER_S2I_INSTANCE_RANGE: 0x10000,
@@ -482,7 +486,9 @@ export const RENDER_PLAN_CORE_CAPABILITY_V5 = Object.freeze({
   FONT_ATLAS_PLAN: 0x200000,
   RENDER_FILTER_MATRIX: 0x400000,
   RENDER_BG_GEOMETRY: 0x800000,
-  KNOWN_MASK: 0xfffffe,
+  LAYOUT_STICKY_V1: 0x1000000,
+  STYLE_SELECTOR_QUERY: 0x2000000,
+  KNOWN_MASK: 0x3fffffe,
 });
 export const RENDER_PLAN_CORE_REQUIRED_CAPABILITIES = Object.freeze(
   CORE_CAP_V2.RENDER | CORE_CAP_V2.RENDER_EXT,

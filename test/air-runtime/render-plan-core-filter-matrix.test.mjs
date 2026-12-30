@@ -502,12 +502,12 @@ test('M431 COMP-1 lower cores: dist-v4 / dist-v3 / dist-v2 stay filterMatrixAvai
   }
 
   // M444: committed dist-v5 carries the abi-v9 exports (M439 aggregation) and
-  // binds as Core ABI 5 / caps 0xfffffe with filterMatrixAvailable true.
+  // binds as Core ABI 5 / caps 0x3fffffe with filterMatrixAvailable true.
   {
     const adapter = createRenderPlanCoreAdapter({ exports: V5_CORE.exports, memory: V5_CORE.memory });
     try {
       assert.equal(adapter.coreAbiVersion, 5);
-      assert.equal(adapter.capabilities, 0xfffffe);
+      assert.equal(adapter.capabilities, 0x3fffffe);
       assert.equal(adapter.filterMatrixAvailable, true, 'dist-v5: filterMatrixAvailable true');
       assert.equal(adapter.describe().filterMatrixAvailable, true, 'dist-v5: describe filterMatrixAvailable true');
       assert.equal(adapter.s2eAvailable, true, 'dist-v5: s2e export presence');

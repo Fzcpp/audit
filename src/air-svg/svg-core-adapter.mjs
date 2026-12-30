@@ -31,10 +31,10 @@
  *   - every binding source is normalized to one exports table + one shared
  *     memory; conflicting bindings / memories throw typed errors;
  *   - the unified-core probes are required: `air_core_abi_version()` is a
- *     supported core ABI version (1, 2, 3 or 4; current 3),
+ *     supported core ABI version (1, 2, 3, 4 or 5; current 3),
  *     `air_core_capabilities()` a valid mask for that ABI profile (bit 0
  *     reserved clear, no bits outside the per-ABI known mask: v1 0x7e /
- *     v2 0xffe / v3 0x1ffe / v4 0x7ffe) carrying `CAP_SVG` (0x200); a wrapper-declared
+ *     v2 0xffe / v3 0x1ffe / v4 0x7ffe / v5 0x3fffffe) carrying `CAP_SVG` (0x200); a wrapper-declared
  *     capability mask must agree; a core lacking `CAP_SVG` fails closed with
  *     `SVG_CORE_ADAPTER_CAPABILITY_MISSING` before any SVG export is called;
  *   - all 9 `air_svg_*` exports must be callable and
@@ -112,16 +112,18 @@ export const SVG_CORE_CAPABILITY = Object.freeze({
 // bit 13 CAP_RENDER_FILTERS_GROUPS 0x2000 and bit 14 CAP_RENDER_RESOURCES
 // 0x4000 -> known mask 0x7ffe. M444: core ABI v5 adds bits 15..21 plus bit 22
 // CAP_RENDER_FILTER_MATRIX 0x400000 and bit 23 CAP_RENDER_BG_GEOMETRY
-// 0x800000 -> known mask 0xfffffe.
+// 0x800000. M456: dist-v5 links layout sticky-v1 and style selector-query,
+// adding bit 24 CAP_LAYOUT_STICKY_V1 0x1000000 and bit 25
+// CAP_STYLE_SELECTOR_QUERY 0x2000000 -> known mask 0x3fffffe.
 export const SVG_CORE_KNOWN_CAPABILITIES = 0x1ffe;
 export const SVG_CORE_KNOWN_CAPABILITIES_V4 = 0x7ffe;
-export const SVG_CORE_KNOWN_CAPABILITIES_V5 = 0xfffffe;
+export const SVG_CORE_KNOWN_CAPABILITIES_V5 = 0x3fffffe;
 const SVG_CORE_KNOWN_CAPABILITIES_BY_ABI = Object.freeze({
   1: 0x7e,
   2: 0xffe,
   3: 0x1ffe,
   4: 0x7ffe,
-  5: 0xfffffe,
+  5: 0x3fffffe,
 });
 
 function knownCapabilitiesForAbi(abiVersion) {

@@ -208,7 +208,7 @@ test('M131 exports the font-shaper namespace contract constants', () => {
   assert.equal(FONT_CORE_CAPABILITY.RENDER_BG_GEOMETRY, 0x800000);
   assert.equal(FONT_CORE_KNOWN_CAPABILITIES, 0x1ffe);
   assert.equal(FONT_CORE_KNOWN_CAPABILITIES_V4, 0x7ffe);
-  assert.equal(FONT_CORE_KNOWN_CAPABILITIES_V5, 0xfffffe);
+  assert.equal(FONT_CORE_KNOWN_CAPABILITIES_V5, 0x3fffffe);
   assert.deepEqual([...FONT_CORE_SUPPORTED_ABI_VERSIONS], [1, 2, 3, 4, 5]);
   assert.equal(FONT_CORE_REQUIRED_FUNCTIONS.length, 15);
   assert.equal(FONT_CORE_REQUIRED_EXPORTS.length, 16);
@@ -1480,17 +1480,18 @@ test('M131 real audit_font_shaper.wasm glyphBBox outlines and unified-core wrapp
     (err) => err.reason === 'unknown-bits' && err.unknownBits === 0x8000,
   );
 
-  // M444: core ABI v5 handles with the 0xfffffe known mask (bits 1..23 incl.
-  // CAP_RENDER_FILTER_MATRIX 0x400000 and CAP_RENDER_BG_GEOMETRY 0x800000)
+  // M444/M456: core ABI v5 handles with the 0x3fffffe known mask (bits 1..25
+  // incl. CAP_RENDER_FILTER_MATRIX 0x400000, CAP_RENDER_BG_GEOMETRY 0x800000,
+  // CAP_LAYOUT_STICKY_V1 0x1000000 and CAP_STYLE_SELECTOR_QUERY 0x2000000)
   // are accepted; v4 still rejects bits above 0x7ffe.
   const wrappedV5 = withCoreProbes(funcsOnly(instance.exports), {
     abi: () => 5,
-    caps: () => 0xfffffe,
+    caps: () => 0x3fffffe,
   });
   const adapterV5 = createFontCoreAdapter({ exports: wrappedV5, memory: instance.exports.memory });
   assert.equal(adapterV5.mode, 'unified-core');
   assert.equal(adapterV5.coreAbiVersion, 5);
-  assert.equal(adapterV5.capabilities, 0xfffffe);
+  assert.equal(adapterV5.capabilities, 0x3fffffe);
   expectError(
     () => createFontCoreAdapter({
       exports: withCoreProbes(funcsOnly(instance.exports), { abi: () => 4, caps: () => 0xfffffe }),
@@ -1501,11 +1502,11 @@ test('M131 real audit_font_shaper.wasm glyphBBox outlines and unified-core wrapp
   );
   expectError(
     () => createFontCoreAdapter({
-      exports: withCoreProbes(funcsOnly(instance.exports), { abi: () => 5, caps: () => 0x1fffffe }),
+      exports: withCoreProbes(funcsOnly(instance.exports), { abi: () => 5, caps: () => 0x7fffffe }),
       memory: instance.exports.memory,
     }),
     FONT_CORE_ERROR.CAPABILITIES_INVALID,
-    (err) => err.reason === 'unknown-bits' && err.unknownBits === 0x1000000,
+    (err) => err.reason === 'unknown-bits' && err.unknownBits === 0x4000000,
   );
 
   const font = buildCustomTtf({

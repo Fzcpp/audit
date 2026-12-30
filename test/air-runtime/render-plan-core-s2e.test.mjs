@@ -348,7 +348,7 @@ test('M377 S2e binding: ABI 4 capability mask validation, missing exports, ABI 5
   );
   // M417: Core ABI 5 is accepted on the 55-export abi-v3 base surface (the v4
   // core exports satisfy it and its 0x7ffe capability mask is inside the v5
-  // known mask 0xfffffe); ABI 6 remains unsupported.
+  // known mask 0x3fffffe); ABI 6 remains unsupported.
   const abi5 = createRenderPlanCoreAdapter({
     exports: { ...v4.exports, air_core_abi_version: () => 5 },
     memory: v4.memory,

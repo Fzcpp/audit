@@ -44,11 +44,12 @@
  *     memory buffer is re-read after every call that may grow it;
  *   - a unified-core surface (explicit core wrapper, `air_core_*` probes,
  *     wrapper capabilities, or other namespace exports) must expose both
- *     `air_core_abi_version` (supported: 1, 2, 3 or 4; current 3) and
+ *     `air_core_abi_version` (supported: 1, 2, 3, 4 or 5; current 3) and
  *     `air_core_capabilities` with reserved bit 0 clear, no unknown bits
  *     (per-ABI known mask: v1 0x7e / v2 0xffe / v3 0x1ffe incl.
  *     CAP_ARENA_HANDOFF 0x1000 / v4 0x7ffe incl. CAP_RENDER_FILTERS_GROUPS
- *     0x2000 and CAP_RENDER_RESOURCES 0x4000), and the STYLE bit (bit 2) set;
+ *     0x2000 and CAP_RENDER_RESOURCES 0x4000 / v5 0x3fffffe incl. bits 15..25),
+ *     and the STYLE bit (bit 2) set;
  *   - ABI statuses map to typed errors: APR1 1..9, AST1 100+, 10 bad handle,
  *     11 out-of-bounds, 20 rules not set, 21 tree not set.
  *
@@ -83,7 +84,7 @@ export const STYLE_CORE_DEFAULT_RESOLVER = 'js';
 export const STYLE_CORE_ABI_VERSION = 3;
 /** Core ABI version v4 (M376): aggregated render profile, caps 0x7ffe. */
 export const STYLE_CORE_ABI_VERSION_V4 = 4;
-/** Core ABI version v5 (M444): adds bits 22/23, caps 0xfffffe. */
+/** Core ABI version v5 (M444): adds bits 22/23; M456 adds bits 24/25, caps 0x3fffffe. */
 export const STYLE_CORE_ABI_VERSION_V5 = 5;
 /** Core ABI versions this adapter accepts: v1, v2, v3, v4 and v5 (M256/M376/M444). */
 export const STYLE_CORE_SUPPORTED_ABI_VERSIONS = Object.freeze([1, 2, 3, 4, 5]);
@@ -114,6 +115,8 @@ export const STYLE_CORE_CAPABILITY = Object.freeze({
   RENDER_RESOURCES: 0x4000,
   RENDER_FILTER_MATRIX: 0x400000,
   RENDER_BG_GEOMETRY: 0x800000,
+  LAYOUT_STICKY_V1: 0x1000000,
+  STYLE_SELECTOR_QUERY: 0x2000000,
 });
 
 // M256: core ABI v3 known mask (bits 1..12 incl. CAP_ARENA_HANDOFF 0x1000);
@@ -122,16 +125,18 @@ export const STYLE_CORE_CAPABILITY = Object.freeze({
 // bit 13 CAP_RENDER_FILTERS_GROUPS 0x2000 and bit 14 CAP_RENDER_RESOURCES
 // 0x4000 -> known mask 0x7ffe. M444: core ABI v5 adds bits 15..21 plus bit 22
 // CAP_RENDER_FILTER_MATRIX 0x400000 and bit 23 CAP_RENDER_BG_GEOMETRY
-// 0x800000 -> known mask 0xfffffe.
+// 0x800000. M456: dist-v5 links layout sticky-v1 and style selector-query,
+// adding bit 24 CAP_LAYOUT_STICKY_V1 0x1000000 and bit 25
+// CAP_STYLE_SELECTOR_QUERY 0x2000000 -> known mask 0x3fffffe.
 export const STYLE_CORE_KNOWN_CAPABILITIES = 0x1ffe;
 export const STYLE_CORE_KNOWN_CAPABILITIES_V4 = 0x7ffe;
-export const STYLE_CORE_KNOWN_CAPABILITIES_V5 = 0xfffffe;
+export const STYLE_CORE_KNOWN_CAPABILITIES_V5 = 0x3fffffe;
 const STYLE_CORE_KNOWN_CAPABILITIES_BY_ABI = Object.freeze({
   1: 0x7e,
   2: 0xffe,
   3: 0x1ffe,
   4: 0x7ffe,
-  5: 0xfffffe,
+  5: 0x3fffffe,
 });
 
 function knownCapabilitiesForAbi(abiVersion) {
