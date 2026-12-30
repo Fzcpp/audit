@@ -304,29 +304,34 @@ export const AUDIT_CORE_FINAL_FORM_REQUIRED_CAPABILITIES = 0x711e;
 // M396/M418/M442: core ABI v5 final-form contract (mirrors wx-wasm-loader
 // WX_WASM_CORE_ABI_VERSION_V5 / WX_WASM_CORE_CAPABILITY_MASK_V5 /
 // WX_WASM_CORE_REQUIRED_CAPABILITY_MASK_V5; self-contained literal). ABI 5 is
-// strictly additive over v4: 228 namespace exports (the 191 v4 names + the 37
-// additive v5 slice exports) + 2 core ABI + memory = 231 required / 233
-// allowed; caps known/required 0xfffffe (every linked v5 bit). The final form
+// strictly additive over v4: 237 namespace exports (the 191 v4 names + the 46
+// additive v5 slice exports) + 2 core ABI + memory = 240 required / 242
+// allowed; caps known/required 0x3fffffe (every linked v5 bit). The final form
 // now accepts ABI 4 OR ABI 5 cores selected by the air_core_abi_version()
 // probe; the default staged artifact stays dist-v4 (ABI 4), and ABI v3/v2/v1
 // cores still fail closed with AUDIT_WASM_FINAL_FORM_ABI_VERSION_MISMATCH.
 export const AUDIT_CORE_FINAL_FORM_ABI_VERSION_V5 = 5;
-export const AUDIT_CORE_FINAL_FORM_CAPABILITY_MASK_V5 = 0xfffffe;
-export const AUDIT_CORE_FINAL_FORM_REQUIRED_CAPABILITIES_V5 = 0xfffffe;
+export const AUDIT_CORE_FINAL_FORM_CAPABILITY_MASK_V5 = 0x3fffffe;
+export const AUDIT_CORE_FINAL_FORM_REQUIRED_CAPABILITIES_V5 = 0x3fffffe;
 
 // M256/M375: under ABI v4 the render namespace is 73 functions (55 v3 + 18
 // additive S2e/S2d exports). The 3 style content-info accessors are required
 // namespace exports (no optional export group remains).
 
-// M418/M442: the 37 additive core ABI v5 slice exports (5 layout
-// text-layout-v1, 8 style selector-parse, 15 render
-// S2f/S2i/GEOM-1/COMP-1/GEOM-2, 6 SVG svg-query, 3 font-shaper atlas-plan).
+// M418/M442/M456: the 46 additive core ABI v5 slice exports (5 layout
+// text-layout-v1 + 4 layout sticky-v1, 8 style selector-parse + 5 style
+// selector-query, 15 render S2f/S2i/GEOM-1/COMP-1/GEOM-2, 6 SVG svg-query,
+// 3 font-shaper atlas-plan).
 const AUDIT_CORE_V5_ADDITIVE_EXPORT_NAMES = Object.freeze([
   'air_layout_text_abi_version',
   'air_layout_text_break_opportunities',
   'air_layout_text_cluster_boundaries',
   'air_layout_text_kinsoku_intervals',
   'air_layout_text_measure',
+  'air_layout_sticky_disp_count',
+  'air_layout_sticky_disp_ptr',
+  'air_layout_sticky_disp_stride_u32',
+  'air_layout_sticky_set_scroll',
   'air_style_selector_abi_version',
   'air_style_selector_error_code',
   'air_style_selector_error_message_len',
@@ -335,6 +340,11 @@ const AUDIT_CORE_V5_ADDITIVE_EXPORT_NAMES = Object.freeze([
   'air_style_selector_parse',
   'air_style_selector_program_len',
   'air_style_selector_program_ptr',
+  'air_style_selector_query',
+  'air_style_selector_query_abi_version',
+  'air_style_selector_query_program_ensure',
+  'air_style_selector_query_result_count',
+  'air_style_selector_query_result_ptr',
   'air_render_bg_geometry_count',
   'air_render_bg_geometry_ptr',
   'air_render_bg_geometry_stride_floats',
@@ -391,8 +401,8 @@ const AUDIT_CORE_FINAL_FORM_CORE_V4 = pinnedExports(
   },
 );
 
-// M418/M442: ABI v5 final-form profile (228 namespace exports + 2 core ABI +
-// memory = 231 required / 233 allowed; caps known+required 0xfffffe).
+// M418/M442/M456: ABI v5 final-form profile (237 namespace exports + 2 core
+// ABI + memory = 240 required / 242 allowed; caps known+required 0x3fffffe).
 const AUDIT_CORE_FINAL_FORM_CORE_V5 = pinnedExports(
   [...AUDIT_CORE_V5_NAMESPACE_EXPORT_NAMES, 'air_core_abi_version', 'air_core_capabilities', 'memory', '__data_end', '__heap_base'],
   [...AUDIT_CORE_V5_NAMESPACE_EXPORT_NAMES, 'air_core_abi_version', 'air_core_capabilities', 'memory'],
@@ -640,8 +650,8 @@ export function validateWasmModuleFinalForm(bytes, expected = {}) {
   // `abiProfiles` (map of core ABI version -> pinned profile), the module is
   // instantiated once and its air_core_abi_version() probe selects the exact
   // profile. The map holds ABI 4 (194 required / 196 allowed / caps 0x7ffe /
-  // required 0x711e, the default dist-v4 artifact) and ABI 5 (231 required /
-  // 233 allowed / caps known+required 0xfffffe, dist-v5); any other ABI
+  // required 0x711e, the default dist-v4 artifact) and ABI 5 (240 required /
+  // 242 allowed / caps known+required 0x3fffffe, dist-v5); any other ABI
   // version (v3/v2/v1) fails closed.
   const abiProfiles = rawExpectation.abiProfiles !== undefined && rawExpectation.abiProfiles !== null
     ? rawExpectation.abiProfiles

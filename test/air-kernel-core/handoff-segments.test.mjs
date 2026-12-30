@@ -345,9 +345,9 @@ test('M254 loadCoreHandoff fails closed on dist-v1/v2, non-v3 ABIs, bad masks an
   // ABI v4 and v5 are accepted by the handoff binding (same arena registry surface).
   const abi4 = createCoreHandoffBinding(withExports({ air_core_abi_version: () => 4 }));
   assert.equal(abi4.abiVersion, 4);
-  const abi5 = createCoreHandoffBinding(withExports({ air_core_abi_version: () => 5, air_core_capabilities: () => 0xfffffe }));
+  const abi5 = createCoreHandoffBinding(withExports({ air_core_abi_version: () => 5, air_core_capabilities: () => 0x3fffffe }));
   assert.equal(abi5.abiVersion, 5);
-  assert.equal(abi5.capabilities, 0xfffffe);
+  assert.equal(abi5.capabilities, 0x3fffffe);
   expectHandoffError(
     () => createCoreHandoffBinding(withExports({ air_core_abi_version: () => { throw new Error('boom'); } })),
     CORE_HANDOFF_ERROR.ABI_PROBE_FAILED,

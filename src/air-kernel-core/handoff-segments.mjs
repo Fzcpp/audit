@@ -13,7 +13,7 @@
  *
  *   - `createCoreHandoffBinding(core, options)` validates a core binding
  *     fail-closed: `air_core_abi_version()` is `3`, `4` or `5`, a valid
- *     capability mask for that ABI (v3 `0x1ffe` / v4 `0x7ffe` / v5 `0xfffffe`)
+ *     capability mask for that ABI (v3 `0x1ffe` / v4 `0x7ffe` / v5 `0x3fffffe`)
  *     with `CAP_ARENA_HANDOFF`
  *     (0x1000) set, all seven `air_arena_*` exports callable,
  *     `air_arena_handoff_abi_version() === 1`, and one shared memory. ABI
@@ -77,10 +77,10 @@ export const CORE_HANDOFF_KNOWN_CAPABILITIES = CORE_KNOWN_MASK_V3;
 // (CAP_ARENA_HANDOFF 0x1000, handoff ABI 1, seven air_arena_* exports) is
 // unchanged and is served identically by v3 and v4 cores.
 export const CORE_HANDOFF_KNOWN_CAPABILITIES_V4 = CORE_KNOWN_MASK_V4;
-// Core ABI v5 adds the nine default-off kernel slice feature bits
-// 0x8000..0x800000 on top of the v4 known mask (0xfffffe); the handoff
-// registry itself (CAP_ARENA_HANDOFF 0x1000, handoff ABI 1, seven air_arena_*
-// exports) is unchanged and is served identically by v3, v4 and v5 cores.
+// Core ABI v5 adds the eleven kernel slice feature bits 0x8000..0x2000000 on
+// top of the v4 known mask (0x3fffffe); the handoff registry itself
+// (CAP_ARENA_HANDOFF 0x1000, handoff ABI 1, seven air_arena_* exports) is
+// unchanged and is served identically by v3, v4 and v5 cores.
 export const CORE_HANDOFF_KNOWN_CAPABILITIES_V5 = CORE_KNOWN_MASK_V5;
 /** Core ABI versions that can serve the handoff registry (v3, v4, v5). */
 export const CORE_HANDOFF_SUPPORTED_ABI_VERSIONS = Object.freeze([

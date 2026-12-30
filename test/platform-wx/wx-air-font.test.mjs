@@ -156,7 +156,7 @@ const isLoaderError = (code) => (e) => e instanceof WxWasmLoaderError && e.code 
 test('happy path: preloaded committed dist-v5 coreExports yields genuine AirFontShaper from the unified core namespace', async () => {
   assert.equal(WX_AIR_FONT_SCHEMA_VERSION, 'audit-wx-air-font/1');
   // M186/M223/M232/M256/M386/M446: the unified audit-core family profile (ABI 4 =
-  // 194 required / 196 allowed, ABI 5 = 231 required / 233 allowed; probe-selected)
+  // 194 required / 196 allowed, ABI 5 = 240 required / 242 allowed; probe-selected)
   // is the only font wasm profile.
   assert.equal(WX_AIR_FONT_CORE_PROFILE, 'audit-core');
   assert.equal(WX_AIR_FONT_CORE_PACKAGE_PATH, 'audit-wasm/audit_core.wasm');
@@ -193,11 +193,11 @@ test('happy path: preloaded committed dist-v5 coreExports yields genuine AirFont
   assert.equal(typeof result.shaper.getMetrics, 'function');
   assert.equal(result.shaper.adapter.mode, 'unified-core', 'canonical adapter consumes the full validated ABI v5 core exports directly');
   assert.equal(result.shaper.adapter.coreAbiVersion, 5);
-  assert.equal(result.shaper.adapter.capabilities, 0xfffffe);
+  assert.equal(result.shaper.adapter.capabilities, 0x3fffffe);
   assert.equal(result.shaper.exports, result.wasmExports);
   assert.equal(result.shaper.adapter.exports, result.wasmExports);
   assert.equal(result.wasmExports.air_core_abi_version(), 5);
-  assert.equal(result.wasmExports.air_core_capabilities(), 0xfffffe);
+  assert.equal(result.wasmExports.air_core_capabilities(), 0x3fffffe);
 
   const provider = result.fontMetricsProvider;
   assert.ok(provider && typeof provider === 'object');

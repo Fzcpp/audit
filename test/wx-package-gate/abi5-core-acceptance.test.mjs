@@ -1,6 +1,6 @@
 // M418/M442: wx package gate accepts the committed core ABI v5 artifact (dist-v5:
-// 233 exports = 228 namespace functions + 2 core ABI + memory + 2 linker
-// globals, caps known+required 0xfffffe) through the probe-selected ABI 4/5
+// 242 exports = 237 namespace functions + 2 core ABI + memory + 2 linker
+// globals, caps known+required 0x3fffffe) through the probe-selected ABI 4/5
 // final-form profiles, while the default pinned artifact stays dist-v4.
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -29,15 +29,15 @@ test('M418/M442 package-gate final-form profiles cover ABI 4 (default) and ABI 5
   assert.equal(AUDIT_CORE_FINAL_FORM_ABI_VERSION, 4);
   assert.equal(AUDIT_CORE_FINAL_FORM_ABI_VERSION_V5, 5);
   assert.equal(AUDIT_CORE_FINAL_FORM_CAPABILITY_MASK, 0x7ffe);
-  assert.equal(AUDIT_CORE_FINAL_FORM_CAPABILITY_MASK_V5, 0xfffffe);
-  assert.equal(AUDIT_CORE_FINAL_FORM_REQUIRED_CAPABILITIES_V5, 0xfffffe);
+  assert.equal(AUDIT_CORE_FINAL_FORM_CAPABILITY_MASK_V5, 0x3fffffe);
+  assert.equal(AUDIT_CORE_FINAL_FORM_REQUIRED_CAPABILITIES_V5, 0x3fffffe);
   assert.deepEqual(Object.keys(AUDIT_WASM_FINAL_FORM_CORE_PROFILES), ['4', '5']);
   assert.equal(AUDIT_WASM_FINAL_FORM_CORE_PROFILES[4].requiredNames.length, 194);
   assert.equal(AUDIT_WASM_FINAL_FORM_CORE_PROFILES[4].allowedExports.length, 196);
-  assert.equal(AUDIT_WASM_FINAL_FORM_CORE_PROFILES[5].requiredNames.length, 231);
-  assert.equal(AUDIT_WASM_FINAL_FORM_CORE_PROFILES[5].allowedExports.length, 233);
+  assert.equal(AUDIT_WASM_FINAL_FORM_CORE_PROFILES[5].requiredNames.length, 240);
+  assert.equal(AUDIT_WASM_FINAL_FORM_CORE_PROFILES[5].allowedExports.length, 242);
   assert.equal(AUDIT_WASM_FINAL_FORM_CORE_PROFILES[5].abiVersion, 5);
-  assert.equal(AUDIT_WASM_FINAL_FORM_CORE_PROFILES[5].capabilities, 0xfffffe);
+  assert.equal(AUDIT_WASM_FINAL_FORM_CORE_PROFILES[5].capabilities, 0x3fffffe);
   // Top-level default pin remains the ABI v4 surface.
   assert.equal(AUDIT_WASM_FINAL_FORM.core.allowedExports.length, 196);
 });
@@ -49,7 +49,7 @@ test('M418/M442 package-gate accepts the committed dist-v4 and dist-v5 cores, re
   assert.equal(v4.exportCount, 196);
   const v5 = validateWasmModuleFinalForm(fs.readFileSync(DIST_V5), expectation);
   assert.equal(v5.pass, true, v5.message);
-  assert.equal(v5.exportCount, 233);
+  assert.equal(v5.exportCount, 242);
   const v3 = validateWasmModuleFinalForm(fs.readFileSync(DIST_V3), expectation);
   assert.equal(v3.pass, false);
   assert.equal(v3.code, 'AUDIT_WASM_FINAL_FORM_ABI_VERSION_MISMATCH');

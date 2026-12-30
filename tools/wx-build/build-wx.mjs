@@ -26,8 +26,8 @@
 //   crates/audit-core/dist-v5 或显式核心覆盖（auditWasmOverrides / coreWasmPath /
 //   coreBrWasmPath）；--wasm 仅可指向 audit_core.wasm[.br] 且 --wasm-out 必须匹配
 //   规范路径，任何其他 wasm source/dest/wasmUrl 一律 fail-closed 拒绝
-//   （WX_BUILD_INVALID_WASM_URL）。plan 阶段校验探针 ABI exports（ABI 5 默认 231 必需
-//   / 233 允许；ABI 4 194 必需 / 196 允许）/ 0 imports / core ABI / br 孪生逐字节一致。
+//   （WX_BUILD_INVALID_WASM_URL）。plan 阶段校验探针 ABI exports（ABI 5 默认 240 必需
+//   / 242 允许；ABI 4 194 必需 / 196 允许）/ 0 imports / core ABI / br 孪生逐字节一致。
 // - 默认（唯一真实构建，M341）：始终打包引擎 bundle（默认入口
 //   tools/wx-build/engine-entry.mjs；也可 --engine-entry/--engine-bundle 指定）
 //   并强制 stage 规范统一核心对；不允许无 wasm 的真实构建。探针-only 构建
@@ -170,8 +170,8 @@ const AUDIT_CORE_DIST = Object.freeze({
   packagePath: WX_ENTRY_AUDIT_CORE_WASM_PATHS.core,
   packageBrPath: WX_ENTRY_AUDIT_CORE_WASM_PATHS.coreBr,
   // M446: the default unified core is the ABI v5 artifact built from
-  // crates/audit-core with feature `abi-v5` (abi 5, caps 0xfffffe; 231 required
-  // exports, 233 allowed names including __data_end/__heap_base; 230 functions
+  // crates/audit-core with feature `abi-v5` (abi 5, caps 0x3fffffe; 240 required
+  // exports, 242 allowed names including __data_end/__heap_base; 239 functions
   // + memory; flipped from dist-v4 by M446).
   distRel: ['crates', 'audit-core', 'dist-v5', 'audit_core.wasm'],
   distBrRel: ['crates', 'audit-core', 'dist-v5', 'audit_core.wasm.br'],
@@ -239,8 +239,8 @@ const CANONICAL_AUDIT_WASM_SOURCE_MAP = new Map([
 const AUDIT_CORE_ALLOWED_EXPORTS = new Set(AUDIT_CORE_EXPORTS);
 
 // M418/M442/M446: per-ABI audit-core build contracts. ABI 5 (dist-v5, default
-// since the M446 flip) = 231 required / 233 allowed / caps known+required
-// 0xfffffe; ABI 4 (dist-v4, still accepted) = 194 required / 196 allowed /
+// since the M446 flip) = 240 required / 242 allowed / caps known+required
+// 0x3fffffe; ABI 4 (dist-v4, still accepted) = 194 required / 196 allowed /
 // caps 0x7ffe (required 0x711e). The contract
 // is selected from the core's own air_core_abi_version() probe; a core that
 // does not probe a supported version falls back to the v4 contract so the
@@ -2071,9 +2071,9 @@ function resolveCoreWasmOverride(options, key) {
 // probe; the default staged artifact is dist-v5):
 //   - plain wasm compiles, 0 imports, audit-core profile surface for the
 //     probed ABI: ABI 4 = 194 required / 196 allowed (191 namespace exports,
-//     caps 0x7ffe / required 0x711e); ABI 5 = 231 required / 233 allowed
-//     (228 namespace exports incl. the 37 additive v5 slice exports, caps
-//     known+required 0xfffffe);
+//     caps 0x7ffe / required 0x711e); ABI 5 = 240 required / 242 allowed
+//     (237 namespace exports incl. the 46 additive v5 slice exports, caps
+//     known+required 0x3fffffe);
 //   - ABI probe: air_core_abi_version() is 4 or 5 and air_core_capabilities()
 //     satisfies that ABI's known/required capability contract;
 //   - the committed .wasm.br twin brotli-decompresses to the exact plain bytes.
