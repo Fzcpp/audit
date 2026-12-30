@@ -120,11 +120,18 @@
  *   （含 authority 的 FontShaperAuthorityError）原样向外传播。
  * - M273：metricsOracle（0.8em/0.2em 合成 em 比例）已删除，缺失 ascent/descent 一律
  *   fail-closed 抛 METRICS_UNAVAILABLE。
+ * - M401：`text-layout-v1` kernel 适配层（模块末尾）：`hasTextLayoutKernelExports` /
+ *   `detectTextLayoutKernel` / `createTextLayoutKernel` 特性探测并封装布局内核的 5 个
+ *   `air_layout_text_*` 加法导出（默认关闭 Cargo feature，不在 core_embed）；`clusterBoundaries`
+ *   / `breakOpportunities` / `buildLineBreakProhibitIntervals` / `measureTextRun` 在注入
+ *   kernel facade（或 `setDefaultTextLayoutKernel`）时走内核路径，否则保持本文既有纯 JS
+ *   oracle 路径逐位不变（`layoutText` 本身仍是完整 JS 排版路径）。
  */
 
 import { WHITE_SPACE, TEXT_ALIGN, TEXT_TRANSFORM } from '../air-contracts/style-contract.mjs';
 import {
   createGraphemeTracker,
+  graphemeClusterBoundaries,
   isGraphemeExtend,
   isPrependCodePoint,
   isLetterSpacingIgnoredFormat,
@@ -136,6 +143,7 @@ export const TEXT_LAYOUT_ERROR = Object.freeze({
   METRICS_UNAVAILABLE: 'METRICS_UNAVAILABLE',
   METRICS_SOURCE_CONFLICT: 'METRICS_SOURCE_CONFLICT',
   INVALID_FONT_AUTHORITY: 'INVALID_FONT_AUTHORITY',
+  INVALID_ARGUMENT: 'INVALID_ARGUMENT',
 });
 
 export class TextLayoutError extends Error {
@@ -223,8 +231,23 @@ function freezeIntervals(intervals) {
  * { start: [{start,end}...], end: [{start,end}...] } arrays (safe for the
  * caller to mutate) with inclusive code-point ranges. Membership in
  * `start`/`end` is exactly isProhibitLineStart/isProhibitLineEnd.
+ *
+ * M401: pass `{ textLayoutKernel }` (a facade from `createTextLayoutKernel`)
+ * to read the primary face's baked FAF1 tables through the kernel's
+ * `air_layout_text_kinsoku_intervals` export instead; without a kernel the
+ * canonical JS strings above stay authoritative.
  */
-export function buildLineBreakProhibitIntervals() {
+export function buildLineBreakProhibitIntervals(options = {}) {
+  const opts = options && typeof options === 'object' ? options : {};
+  const kernel = resolveTextLayoutKernelOption(
+    opts.textLayoutKernel !== undefined ? opts.textLayoutKernel : opts.kernel,
+  );
+  if (kernel) {
+    return {
+      start: kernel.kinsokuIntervals('start'),
+      end: kernel.kinsokuIntervals('end'),
+    };
+  }
   return {
     start: intervalsFromProhibitString(LINE_BREAK_PROHIBIT_START),
     end: intervalsFromProhibitString(LINE_BREAK_PROHIBIT_END),
@@ -1837,6 +1860,19 @@ export function breakOpportunities(text, options = {}) {
   const preserveSpaces = whiteSpace === 'pre' || whiteSpace === 'pre-wrap';
   const source = text == null ? '' : String(text);
   const normalized = normalizeWhiteSpaceText(applyTextTransform(source, textTransform), whiteSpace);
+  // M401: feature-detected kernel path (text-layout-v1 `air_layout_text_break_opportunities`
+  // over a registered FontChain); without a kernel facade the structural JS plan below
+  // stays authoritative and unchanged.
+  const kernel = resolveTextLayoutKernelOption(
+    opts.textLayoutKernel !== undefined ? opts.textLayoutKernel : opts.kernel,
+  );
+  if (kernel) {
+    return {
+      text: normalized,
+      preserveSpaces,
+      opportunities: kernel.breakOpportunities(normalized, { preserveSpaces }),
+    };
+  }
   const plan = getItemPlan(normalized, preserveSpaces);
   const opportunities = [];
   for (let i = 0; i < plan.n - 1; i += 1) {
@@ -2302,6 +2338,1324 @@ function buildRawLine(items, start, contentEnd, letterSpacing, wordSpacing, read
     pen += advancePx;
   }
   return { text: textOut, width: pen, glyphs, endKind };
+}
+
+// ---------------------------------------------------------------------------
+// M401 TEXT-1 kernel adapter: `text-layout-v1` (crates/audit-layout-kernel/
+// src/text_layout.rs, default-off Cargo feature `text-layout-v1 = ["abi-v2"]`,
+// 5 additive `air_layout_text_*` exports, 0 imports, standalone-only — not in
+// core_embed). The JS implementation above stays the oracle and the default
+// path; the kernel path is feature-detected and only used when a host injects
+// a facade created by `createTextLayoutKernel(...)` (or registers a default
+// via `setDefaultTextLayoutKernel`). A wasm build without the additive surface
+// (e.g. the committed 34-export dist) is detected as unavailable and every
+// entry point keeps its pure-JS behavior.
+//
+// ABI contract (crates/audit-layout-kernel/README.md §M389):
+//   - `air_layout_text_abi_version()` -> 1;
+//   - `air_layout_text_cluster_boundaries(text_ptr, text_len, out_ptr, out_cap, out_count_ptr)`;
+//   - `air_layout_text_break_opportunities(handle, font_asset_id, text_ptr, text_len, preserve_spaces, out_ptr, out_cap, out_count_ptr)`;
+//   - `air_layout_text_kinsoku_intervals(handle, font_asset_id, kind, out_ptr, out_cap, out_count_ptr)`;
+//   - `air_layout_text_measure(handle, font_asset_id, text_ptr, text_len, options_ptr, out_advances_ptr, out_advances_cap, out_count_ptr, out_metrics_ptr)`.
+//
+// All pointers are validated by the kernel against the shared `audit-arena`
+// Layout slot span (null -> 29, misaligned -> 30, out-of-range/stale -> 43);
+// the adapter stages every call through `air_layout_input_ensure_capacity`
+// (one reset per call, fresh views from the live `memory.buffer`) and treats
+// non-zero status as fail-closed `TextLayoutKernelError`. Pure JS +
+// WebAssembly only: no Node built-ins, no TextEncoder/TextDecoder, no host
+// globals, LF endings.
+// ---------------------------------------------------------------------------
+
+export const TEXT_LAYOUT_KERNEL_ABI = Object.freeze({
+  FEATURE: 'text-layout-v1',
+  ABI_VERSION: 1,
+  FUNCTIONS: Object.freeze([
+    'air_layout_text_abi_version',
+    'air_layout_text_cluster_boundaries',
+    'air_layout_text_break_opportunities',
+    'air_layout_text_kinsoku_intervals',
+    'air_layout_text_measure',
+  ]),
+  SESSION_FUNCTIONS: Object.freeze([
+    'air_layout_session_new',
+    'air_layout_session_free',
+    'air_layout_register_font_asset',
+    'air_layout_input_ensure_capacity',
+    'air_layout_input_capacity',
+  ]),
+  OPTIONS_BYTES: 32,
+  METRICS_BYTES: 32,
+  DEFAULT_TAB_SIZE: 8,
+  FLAG_APPLY_KERNING: 1 << 0,
+  FLAG_CLUSTER_LETTER_SPACING: 1 << 1,
+  FLAG_TABULAR_NUMERIC: 1 << 2,
+  FLAG_KNOWN_MASK: (1 << 0) | (1 << 1) | (1 << 2),
+  // typed StyleRecord v2 word 80 WHITE_SPACE enum codes (0 = unset sentinel
+  // -> Normal, then 1..6; `break-spaces` (6) maps to the kernel PreWrap mode).
+  WHITE_SPACE_CODES: Object.freeze({
+    normal: 1,
+    nowrap: 2,
+    pre: 3,
+    'pre-wrap': 4,
+    'pre-line': 5,
+    'break-spaces': 6,
+  }),
+  KINSOKU_KINDS: Object.freeze({ 'prohibit-start': 0, 'prohibit-end': 1 }),
+  STATUS: Object.freeze({
+    OK: 0,
+    INVALID_FONT_ASSET_ID: 22,
+    FONT_ASSET_MISSING: 23,
+    FONT_ASSET_DECODE: 24,
+    FONT_ADVANCE: 25,
+    EMPTY_FONT_CHAIN: 26,
+    NULL_POINTER: 29,
+    MISALIGNED_POINTER: 30,
+    CAPACITY_EXCEEDED: 31,
+    INVALID_HANDLE: 32,
+    SESSION_NOT_READY: 33,
+    INVALID_RECORD: 36,
+    FONT_RUN: 39,
+    ARENA_POINTER: 43,
+  }),
+  STATUS_NAMES: Object.freeze({
+    0: 'OK',
+    22: 'INVALID_FONT_ASSET_ID',
+    23: 'FONT_ASSET_MISSING',
+    24: 'FONT_ASSET_DECODE',
+    25: 'FONT_ADVANCE',
+    26: 'EMPTY_FONT_CHAIN',
+    29: 'NULL_POINTER',
+    30: 'MISALIGNED_POINTER',
+    31: 'CAPACITY_EXCEEDED',
+    32: 'INVALID_HANDLE',
+    33: 'SESSION_NOT_READY',
+    36: 'INVALID_RECORD',
+    39: 'FONT_RUN',
+    43: 'ARENA_POINTER',
+  }),
+});
+
+export const TEXT_LAYOUT_KERNEL_ERROR = Object.freeze({
+  INVALID_SOURCE: 'TEXT_LAYOUT_KERNEL_INVALID_SOURCE',
+  MISSING_EXPORTS: 'TEXT_LAYOUT_KERNEL_MISSING_EXPORTS',
+  ABI_VERSION_MISMATCH: 'TEXT_LAYOUT_KERNEL_ABI_VERSION',
+  MEMORY_INVALID: 'TEXT_LAYOUT_KERNEL_MEMORY_INVALID',
+  SESSION_FAILED: 'TEXT_LAYOUT_KERNEL_SESSION_FAILED',
+  FONT_REGISTER_FAILED: 'TEXT_LAYOUT_KERNEL_FONT_REGISTER_FAILED',
+  INVALID_ARGUMENT: 'TEXT_LAYOUT_KERNEL_INVALID_ARGUMENT',
+  INPUT_STAGE_FAILED: 'TEXT_LAYOUT_KERNEL_INPUT_STAGE_FAILED',
+  EXPORT_CALL_FAILED: 'TEXT_LAYOUT_KERNEL_EXPORT_CALL_FAILED',
+  KERNEL_STATUS: 'TEXT_LAYOUT_KERNEL_STATUS',
+  INVALID_RESULT: 'TEXT_LAYOUT_KERNEL_INVALID_RESULT',
+  DISPOSED: 'TEXT_LAYOUT_KERNEL_DISPOSED',
+});
+
+export class TextLayoutKernelError extends Error {
+  constructor(message, code, details = undefined) {
+    super(message);
+    this.name = 'TextLayoutKernelError';
+    this.code = code;
+    this.errorCode = code;
+    if (details && typeof details === 'object') {
+      for (const key of Object.keys(details)) {
+        if (key !== 'name' && key !== 'message' && details[key] !== undefined) this[key] = details[key];
+      }
+      this.details = Object.freeze({ ...details });
+    }
+  }
+}
+
+function textLayoutKernelError(message, code, details = undefined) {
+  return new TextLayoutKernelError(message, code, details);
+}
+
+function isKernelObjectLike(value) {
+  return Boolean(value) && (typeof value === 'object' || typeof value === 'function');
+}
+
+function safeReadKernelProperty(target, key) {
+  try {
+    return { ok: true, value: target[key] };
+  } catch (_error) {
+    return { ok: false, value: undefined };
+  }
+}
+
+function readKernelFunction(exportsTable, name) {
+  if (!isKernelObjectLike(exportsTable)) return null;
+  const probe = safeReadKernelProperty(exportsTable, name);
+  return probe.ok && typeof probe.value === 'function' ? probe.value : null;
+}
+
+function readKernelMemory(candidate) {
+  if (!isKernelObjectLike(candidate)) return null;
+  const bufferProbe = safeReadKernelProperty(candidate, 'buffer');
+  if (!bufferProbe.ok || !isKernelObjectLike(bufferProbe.value)) return null;
+  const lengthProbe = safeReadKernelProperty(bufferProbe.value, 'byteLength');
+  if (!lengthProbe.ok || typeof lengthProbe.value !== 'number'
+    || !Number.isFinite(lengthProbe.value) || lengthProbe.value <= 0) {
+    return null;
+  }
+  return candidate;
+}
+
+const TEXT_LAYOUT_KERNEL_INJECTION_KEYS = Object.freeze([
+  'textLayoutExports', 'layoutExports', 'wasmExports', 'layoutWasmExports', 'exports', 'coreExports',
+  'textLayoutCore', 'layoutCore', 'core', 'unifiedCore',
+  'layoutInstance', 'wasmInstance', 'layoutWasmInstance', 'instance',
+]);
+const TEXT_LAYOUT_KERNEL_MEMORY_KEYS = Object.freeze([
+  'memory', 'sharedMemory', 'wasmMemory', 'layoutMemory', 'coreMemory',
+]);
+
+// A raw layout wasm exports table (even the committed default 34-export dist
+// without the additive text-layout surface) carries base `air_layout_*`
+// functions; an injection options bag / wrapper does not.
+function looksLikeRawLayoutExportsTable(value) {
+  if (!isKernelObjectLike(value)) return false;
+  const nested = safeReadKernelProperty(value, 'exports');
+  if (nested.ok && isKernelObjectLike(nested.value)) return false;
+  const instance = safeReadKernelProperty(value, 'instance');
+  if (instance.ok && isKernelObjectLike(instance.value)) return false;
+  let keys = [];
+  try {
+    keys = Object.keys(value);
+  } catch (_error) {
+    keys = [];
+  }
+  for (let i = 0; i < keys.length; i += 1) {
+    const key = keys[i];
+    if (key.startsWith('air_layout_') && typeof safeReadKernelProperty(value, key).value === 'function') {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isKernelOptionsBag(value) {
+  return isKernelObjectLike(value) && !looksLikeRawLayoutExportsTable(value);
+}
+
+// Normalize a wasm exports table / `{ exports, memory }` wrapper / wasm Instance
+// / injection options bag to `{ exportsTable, memory }`. Never throws.
+function unwrapTextLayoutKernelSource(value, depth = 0) {
+  if (!isKernelObjectLike(value) || depth > 4) return null;
+  const direct = safeReadKernelProperty(value, 'air_layout_text_abi_version');
+  if (direct.ok && typeof direct.value === 'function') {
+    return {
+      exportsTable: value,
+      memory: readKernelMemory(safeReadKernelProperty(value, 'memory').value),
+    };
+  }
+  const nested = safeReadKernelProperty(value, 'exports');
+  if (nested.ok && isKernelObjectLike(nested.value)) {
+    const wrapperMemory = safeReadKernelProperty(value, 'memory');
+    const memoryCandidate = wrapperMemory.ok && wrapperMemory.value !== undefined
+      ? wrapperMemory.value
+      : safeReadKernelProperty(nested.value, 'memory').value;
+    return { exportsTable: nested.value, memory: readKernelMemory(memoryCandidate) };
+  }
+  const instance = safeReadKernelProperty(value, 'instance');
+  if (instance.ok && isKernelObjectLike(instance.value)) {
+    const instanceExports = safeReadKernelProperty(instance.value, 'exports');
+    if (instanceExports.ok && isKernelObjectLike(instanceExports.value)) {
+      const wrapperMemory = safeReadKernelProperty(value, 'memory');
+      const memoryCandidate = wrapperMemory.ok && wrapperMemory.value !== undefined
+        ? wrapperMemory.value
+        : safeReadKernelProperty(instanceExports.value, 'memory').value;
+      return { exportsTable: instanceExports.value, memory: readKernelMemory(memoryCandidate) };
+    }
+  }
+  for (let i = 0; i < TEXT_LAYOUT_KERNEL_INJECTION_KEYS.length; i += 1) {
+    const key = TEXT_LAYOUT_KERNEL_INJECTION_KEYS[i];
+    const probe = safeReadKernelProperty(value, key);
+    if (!probe.ok || !isKernelObjectLike(probe.value) || probe.value === value) continue;
+    const inner = unwrapTextLayoutKernelSource(probe.value, depth + 1);
+    if (!inner) continue;
+    let memory = inner.memory;
+    if (!memory) {
+      for (let m = 0; m < TEXT_LAYOUT_KERNEL_MEMORY_KEYS.length; m += 1) {
+        const memProbe = safeReadKernelProperty(value, TEXT_LAYOUT_KERNEL_MEMORY_KEYS[m]);
+        if (memProbe.ok && readKernelMemory(memProbe.value)) {
+          memory = memProbe.value;
+          break;
+        }
+      }
+    }
+    return { exportsTable: inner.exportsTable, memory };
+  }
+  if (looksLikeRawLayoutExportsTable(value)) {
+    return {
+      exportsTable: value,
+      memory: readKernelMemory(safeReadKernelProperty(value, 'memory').value),
+    };
+  }
+  return null;
+}
+
+/**
+ * Feature-detect the layout kernel `text-layout-v1` additive surface: true iff
+ * the given wasm binding (exports table, `{ exports, memory }` wrapper, wasm
+ * Instance or injection options bag) exposes all 5 `air_layout_text_*` exports.
+ * Pure presence check — never calls into wasm and never throws; the committed
+ * default `audit_layout_kernel.wasm` (34 air_layout_* exports) returns false.
+ */
+export function hasTextLayoutKernelExports(source) {
+  const resolved = unwrapTextLayoutKernelSource(source);
+  if (!resolved) return false;
+  for (let i = 0; i < TEXT_LAYOUT_KERNEL_ABI.FUNCTIONS.length; i += 1) {
+    if (readKernelFunction(resolved.exportsTable, TEXT_LAYOUT_KERNEL_ABI.FUNCTIONS[i]) === null) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Non-throwing feature-detection probe for the `text-layout-v1` kernel
+ * surface. Returns a frozen `{ available, abiVersion, missing,
+ * missingSessionExports, reason }`:
+ * - `reason: 'missing-exports'` when any `air_layout_text_*` export is absent
+ *   (the committed default dist);
+ * - `reason: 'abi-version-mismatch'` when `air_layout_text_abi_version()`
+ *   returns anything other than 1;
+ * - `reason: 'memory-invalid'` when no non-empty wasm memory is attached;
+ * - `available: true` with `missing: []` when the full surface is present.
+ */
+export function detectTextLayoutKernel(source) {
+  const resolved = unwrapTextLayoutKernelSource(source);
+  if (!resolved) {
+    return Object.freeze({
+      available: false,
+      abiVersion: null,
+      missing: TEXT_LAYOUT_KERNEL_ABI.FUNCTIONS.slice(),
+      missingSessionExports: TEXT_LAYOUT_KERNEL_ABI.SESSION_FUNCTIONS.slice(),
+      reason: 'invalid-source',
+    });
+  }
+  const missing = [];
+  for (let i = 0; i < TEXT_LAYOUT_KERNEL_ABI.FUNCTIONS.length; i += 1) {
+    const name = TEXT_LAYOUT_KERNEL_ABI.FUNCTIONS[i];
+    if (readKernelFunction(resolved.exportsTable, name) === null) missing.push(name);
+  }
+  const missingSessionExports = TEXT_LAYOUT_KERNEL_ABI.SESSION_FUNCTIONS.filter(
+    (name) => readKernelFunction(resolved.exportsTable, name) === null,
+  );
+  if (missing.length > 0) {
+    return Object.freeze({
+      available: false,
+      abiVersion: null,
+      missing,
+      missingSessionExports,
+      reason: 'missing-exports',
+    });
+  }
+  let abiVersion = null;
+  try {
+    const raw = resolved.exportsTable.air_layout_text_abi_version();
+    abiVersion = typeof raw === 'number' && Number.isInteger(raw) ? raw : null;
+  } catch (_error) {
+    return Object.freeze({
+      available: false,
+      abiVersion: null,
+      missing: [],
+      missingSessionExports,
+      reason: 'abi-version-threw',
+    });
+  }
+  if (abiVersion !== TEXT_LAYOUT_KERNEL_ABI.ABI_VERSION) {
+    return Object.freeze({
+      available: false,
+      abiVersion,
+      missing: [],
+      missingSessionExports,
+      reason: 'abi-version-mismatch',
+    });
+  }
+  const memory = resolved.memory
+    || readKernelMemory(safeReadKernelProperty(resolved.exportsTable, 'memory').value);
+  if (!memory) {
+    return Object.freeze({
+      available: false,
+      abiVersion,
+      missing: [],
+      missingSessionExports,
+      reason: 'memory-invalid',
+    });
+  }
+  return Object.freeze({
+    available: true,
+    abiVersion,
+    missing: [],
+    missingSessionExports,
+    reason: null,
+  });
+}
+
+function normalizeKernelFontAssetBytes(value) {
+  if (value === undefined || value === null) return null;
+  if (value instanceof ArrayBuffer) {
+    return value.byteLength > 0 ? new Uint8Array(value) : null;
+  }
+  if (ArrayBuffer.isView(value)) {
+    const view = new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+    return view.byteLength > 0 ? view : null;
+  }
+  return null;
+}
+
+function normalizeKernelKinsokuKind(kind) {
+  if (kind === 0 || kind === 1) return kind;
+  if (typeof kind === 'string') {
+    const key = kind.trim().toLowerCase();
+    if (key === 'start' || key === 'prohibit-start' || key === 'prohibit_start') return 0;
+    if (key === 'end' || key === 'prohibit-end' || key === 'prohibit_end') return 1;
+  }
+  return null;
+}
+
+// keyword string / typed StyleRecord v2 word 80 code -> kernel white_space code
+// (0 unset sentinel -> Normal, 1 normal, 2 nowrap, 3 pre, 4 pre-wrap,
+// 5 pre-line, 6 break-spaces -> PreWrap); unknown -> null.
+function normalizeKernelWhiteSpaceCode(whiteSpace) {
+  if (whiteSpace === undefined || whiteSpace === null) {
+    return TEXT_LAYOUT_KERNEL_ABI.WHITE_SPACE_CODES.normal;
+  }
+  if (typeof whiteSpace === 'number' && Number.isInteger(whiteSpace)) {
+    return whiteSpace >= 0 && whiteSpace <= 6 ? whiteSpace : null;
+  }
+  if (typeof whiteSpace === 'string') {
+    const key = whiteSpace.trim().toLowerCase();
+    if (Object.prototype.hasOwnProperty.call(TEXT_LAYOUT_KERNEL_ABI.WHITE_SPACE_CODES, key)) {
+      return TEXT_LAYOUT_KERNEL_ABI.WHITE_SPACE_CODES[key];
+    }
+    if (key === 'prewrap' || key === 'pre_wrap') return TEXT_LAYOUT_KERNEL_ABI.WHITE_SPACE_CODES['pre-wrap'];
+    if (key === 'preline' || key === 'pre_line') return TEXT_LAYOUT_KERNEL_ABI.WHITE_SPACE_CODES['pre-line'];
+    if (key === 'breakspaces' || key === 'break_spaces') return TEXT_LAYOUT_KERNEL_ABI.WHITE_SPACE_CODES['break-spaces'];
+  }
+  return null;
+}
+
+function kernelScalarCount(text) {
+  let count = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff && i + 1 < text.length) {
+      const low = text.charCodeAt(i + 1);
+      if (low >= 0xdc00 && low <= 0xdfff) i += 1;
+    }
+    count += 1;
+  }
+  return count;
+}
+
+// Strict UTF-8 encoding without TextEncoder (lone surrogates -> U+FFFD, the
+// same convention as the kernel-side surrogate handling).
+function encodeKernelUtf8(text) {
+  const bytes = [];
+  for (let i = 0; i < text.length; i += 1) {
+    let cp = text.charCodeAt(i);
+    if (cp >= 0xd800 && cp <= 0xdbff) {
+      if (i + 1 < text.length) {
+        const low = text.charCodeAt(i + 1);
+        if (low >= 0xdc00 && low <= 0xdfff) {
+          cp = 0x10000 + ((cp - 0xd800) << 10) + (low - 0xdc00);
+          i += 1;
+        } else {
+          cp = 0xfffd;
+        }
+      } else {
+        cp = 0xfffd;
+      }
+    } else if (cp >= 0xdc00 && cp <= 0xdfff) {
+      cp = 0xfffd;
+    }
+    if (cp < 0x80) {
+      bytes.push(cp);
+    } else if (cp < 0x800) {
+      bytes.push(0xc0 | (cp >> 6), 0x80 | (cp & 0x3f));
+    } else if (cp < 0x10000) {
+      bytes.push(0xe0 | (cp >> 12), 0x80 | ((cp >> 6) & 0x3f), 0x80 | (cp & 0x3f));
+    } else {
+      bytes.push(
+        0xf0 | (cp >> 18),
+        0x80 | ((cp >> 12) & 0x3f),
+        0x80 | ((cp >> 6) & 0x3f),
+        0x80 | (cp & 0x3f),
+      );
+    }
+  }
+  return Uint8Array.from(bytes);
+}
+
+function kernelStatusError(exportName, status, context = undefined) {
+  const code = status >>> 0;
+  const statusName = TEXT_LAYOUT_KERNEL_ABI.STATUS_NAMES[code] || 'UNKNOWN_STATUS';
+  return textLayoutKernelError(
+    `text-layout kernel ${exportName} failed with status ${code} (${statusName})`,
+    TEXT_LAYOUT_KERNEL_ERROR.KERNEL_STATUS,
+    { exportName, status: code, statusName, ...(context && typeof context === 'object' ? context : {}) },
+  );
+}
+
+/**
+ * Build a `text-layout-v1` kernel facade over an injected wasm binding.
+ *
+ * `source` accepts a raw exports table, a `{ exports, memory }` wrapper, a
+ * wasm Instance, or an injection options bag (`textLayoutExports` /
+ * `layoutExports` / `exports` / `layoutCore` / ...). `options` accepts:
+ * - `fontAssetBytes` (Uint8Array | ArrayBuffer; FAF1 FontAsset bytes, also
+ *   accepted as `faf1Bytes` / `fontAsset` / `fontBytes`) registered through
+ *   `air_layout_register_font_asset` under `fontAssetId` (default 1);
+ * - `fontAssetId` to reuse an asset already registered in the session;
+ * - `sessionHandle` / `handle` to reuse an existing layout session (the facade
+ *   then does not free it on `dispose()`).
+ *
+ * Missing exports / wrong `air_layout_text_abi_version()` / invalid memory /
+ * missing session or arena exports fail closed with `TextLayoutKernelError`.
+ * The returned facade exposes `{ available, abiVersion, disposed, handle,
+ * fontAssetId, exports, memory, clusterBoundaries(text),
+ * breakOpportunities(text, { preserveSpaces | whiteSpace }),
+ * kinsokuIntervals(kind), measure(text, options), dispose() }`.
+ *
+ * `breakOpportunities` / `kinsokuIntervals` / `measure` require a registered
+ * font asset; `clusterBoundaries` is pure text and needs none.
+ */
+export function createTextLayoutKernel(source, options = {}) {
+  const opts = isKernelObjectLike(options) ? options : {};
+  const bag = isKernelOptionsBag(source) ? source : null;
+  const readOption = (...keys) => {
+    for (let i = 0; i < keys.length; i += 1) {
+      if (opts[keys[i]] !== undefined) return opts[keys[i]];
+    }
+    if (bag) {
+      for (let i = 0; i < keys.length; i += 1) {
+        const probe = safeReadKernelProperty(bag, keys[i]);
+        if (probe.ok && probe.value !== undefined) return probe.value;
+      }
+    }
+    return undefined;
+  };
+  const resolved = unwrapTextLayoutKernelSource(source) || unwrapTextLayoutKernelSource(opts);
+  if (!resolved) {
+    throw textLayoutKernelError(
+      'text-layout kernel requires a wasm exports table, a { exports, memory } wrapper, a wasm Instance or an injection options bag',
+      TEXT_LAYOUT_KERNEL_ERROR.INVALID_SOURCE,
+    );
+  }
+  const exportsTable = resolved.exportsTable;
+  const missing = [];
+  for (let i = 0; i < TEXT_LAYOUT_KERNEL_ABI.FUNCTIONS.length; i += 1) {
+    const name = TEXT_LAYOUT_KERNEL_ABI.FUNCTIONS[i];
+    if (readKernelFunction(exportsTable, name) === null) missing.push(name);
+  }
+  if (missing.length > 0) {
+    throw textLayoutKernelError(
+      `text-layout kernel is missing text-layout-v1 exports: ${missing.join(', ')} (build crates/audit-layout-kernel with --features text-layout-v1)`,
+      TEXT_LAYOUT_KERNEL_ERROR.MISSING_EXPORTS,
+      { missing },
+    );
+  }
+  const fns = {};
+  for (let i = 0; i < TEXT_LAYOUT_KERNEL_ABI.FUNCTIONS.length; i += 1) {
+    const name = TEXT_LAYOUT_KERNEL_ABI.FUNCTIONS[i];
+    fns[name] = readKernelFunction(exportsTable, name);
+  }
+  const memoryCandidates = [];
+  const pushMemory = (candidate) => {
+    const mem = readKernelMemory(candidate);
+    if (mem && !memoryCandidates.includes(mem)) memoryCandidates.push(mem);
+  };
+  pushMemory(resolved.memory);
+  pushMemory(safeReadKernelProperty(exportsTable, 'memory').value);
+  for (let i = 0; i < TEXT_LAYOUT_KERNEL_MEMORY_KEYS.length; i += 1) {
+    pushMemory(safeReadKernelProperty(opts, TEXT_LAYOUT_KERNEL_MEMORY_KEYS[i]).value);
+  }
+  if (bag) {
+    for (let i = 0; i < TEXT_LAYOUT_KERNEL_MEMORY_KEYS.length; i += 1) {
+      pushMemory(safeReadKernelProperty(bag, TEXT_LAYOUT_KERNEL_MEMORY_KEYS[i]).value);
+    }
+  }
+  if (memoryCandidates.length === 0) {
+    throw textLayoutKernelError(
+      'text-layout kernel requires a non-empty ArrayBuffer-backed wasm memory',
+      TEXT_LAYOUT_KERNEL_ERROR.MEMORY_INVALID,
+    );
+  }
+  if (memoryCandidates.length > 1) {
+    throw textLayoutKernelError(
+      'text-layout kernel received conflicting wasm memories',
+      TEXT_LAYOUT_KERNEL_ERROR.MEMORY_INVALID,
+      { count: memoryCandidates.length },
+    );
+  }
+  const memory = memoryCandidates[0];
+
+  let abiVersion;
+  try {
+    abiVersion = fns.air_layout_text_abi_version();
+  } catch (error) {
+    throw textLayoutKernelError(
+      `air_layout_text_abi_version threw: ${error && error.message ? error.message : String(error)}`,
+      TEXT_LAYOUT_KERNEL_ERROR.EXPORT_CALL_FAILED,
+      { exportName: 'air_layout_text_abi_version' },
+    );
+  }
+  if (typeof abiVersion !== 'number' || !Number.isInteger(abiVersion)
+    || abiVersion !== TEXT_LAYOUT_KERNEL_ABI.ABI_VERSION) {
+    throw textLayoutKernelError(
+      `unsupported text-layout-v1 ABI version ${String(abiVersion)} (expected ${TEXT_LAYOUT_KERNEL_ABI.ABI_VERSION})`,
+      TEXT_LAYOUT_KERNEL_ERROR.ABI_VERSION_MISMATCH,
+      { expected: TEXT_LAYOUT_KERNEL_ABI.ABI_VERSION, actual: abiVersion },
+    );
+  }
+
+  // Every data export stages inputs/outputs through the shared Layout slot.
+  const fnEnsureCapacity = readKernelFunction(exportsTable, 'air_layout_input_ensure_capacity');
+  const fnInputCapacity = readKernelFunction(exportsTable, 'air_layout_input_capacity');
+  if (!fnEnsureCapacity || !fnInputCapacity) {
+    const missingArena = [];
+    if (!fnEnsureCapacity) missingArena.push('air_layout_input_ensure_capacity');
+    if (!fnInputCapacity) missingArena.push('air_layout_input_capacity');
+    throw textLayoutKernelError(
+      `text-layout kernel is missing arena staging exports: ${missingArena.join(', ')}`,
+      TEXT_LAYOUT_KERNEL_ERROR.MISSING_EXPORTS,
+      { missing: missingArena },
+    );
+  }
+
+  // Session: reuse an injected handle or create one owned by this facade.
+  const injectedHandleRaw = readOption('sessionHandle', 'handle');
+  let handle = 0;
+  let ownsSession = false;
+  if (injectedHandleRaw !== undefined && injectedHandleRaw !== null) {
+    if (typeof injectedHandleRaw !== 'number' || !Number.isInteger(injectedHandleRaw)
+      || injectedHandleRaw <= 0 || injectedHandleRaw > 0xffffffff) {
+      throw textLayoutKernelError(
+        'text-layout kernel sessionHandle must be a non-zero u32 handle',
+        TEXT_LAYOUT_KERNEL_ERROR.INVALID_ARGUMENT,
+        { sessionHandle: injectedHandleRaw },
+      );
+    }
+    handle = injectedHandleRaw >>> 0;
+  } else {
+    const fnSessionNew = readKernelFunction(exportsTable, 'air_layout_session_new');
+    if (!fnSessionNew) {
+      throw textLayoutKernelError(
+        'text-layout kernel requires air_layout_session_new (or an injected sessionHandle)',
+        TEXT_LAYOUT_KERNEL_ERROR.MISSING_EXPORTS,
+        { missing: ['air_layout_session_new'] },
+      );
+    }
+    let created;
+    try {
+      created = fnSessionNew();
+    } catch (error) {
+      throw textLayoutKernelError(
+        `air_layout_session_new threw: ${error && error.message ? error.message : String(error)}`,
+        TEXT_LAYOUT_KERNEL_ERROR.EXPORT_CALL_FAILED,
+        { exportName: 'air_layout_session_new' },
+      );
+    }
+    if (typeof created !== 'number' || !Number.isInteger(created)) {
+      throw textLayoutKernelError(
+        `air_layout_session_new returned a non-integer handle ${String(created)}`,
+        TEXT_LAYOUT_KERNEL_ERROR.INVALID_RESULT,
+        { exportName: 'air_layout_session_new' },
+      );
+    }
+    handle = created >>> 0;
+    if (handle === 0) {
+      throw textLayoutKernelError(
+        'air_layout_session_new returned 0',
+        TEXT_LAYOUT_KERNEL_ERROR.SESSION_FAILED,
+      );
+    }
+    ownsSession = true;
+  }
+  const fnSessionFree = readKernelFunction(exportsTable, 'air_layout_session_free');
+
+  let disposed = false;
+  function assertActive() {
+    if (disposed) {
+      throw textLayoutKernelError(
+        'text-layout kernel facade has been disposed',
+        TEXT_LAYOUT_KERNEL_ERROR.DISPOSED,
+      );
+    }
+  }
+
+  function callKernelExport(name, fn, args) {
+    let raw;
+    try {
+      raw = fn(...args);
+    } catch (error) {
+      throw textLayoutKernelError(
+        `text-layout kernel ${name} threw: ${error && error.message ? error.message : String(error)}`,
+        TEXT_LAYOUT_KERNEL_ERROR.EXPORT_CALL_FAILED,
+        { exportName: name },
+      );
+    }
+    if (typeof raw !== 'number' || !Number.isInteger(raw)) {
+      throw textLayoutKernelError(
+        `text-layout kernel ${name} returned a non-integer result ${String(raw)}`,
+        TEXT_LAYOUT_KERNEL_ERROR.INVALID_RESULT,
+        { exportName: name },
+      );
+    }
+    return raw >>> 0;
+  }
+
+  // One `air_layout_input_ensure_capacity` reset per kernel call: the slot
+  // must not relocate between staging the inputs and the call.
+  function stageKernelArena(totalBytes) {
+    const requested = Math.max(1, Math.ceil(totalBytes));
+    let rawBase;
+    try {
+      rawBase = fnEnsureCapacity(requested);
+    } catch (error) {
+      throw textLayoutKernelError(
+        `air_layout_input_ensure_capacity threw: ${error && error.message ? error.message : String(error)}`,
+        TEXT_LAYOUT_KERNEL_ERROR.EXPORT_CALL_FAILED,
+        { exportName: 'air_layout_input_ensure_capacity', requested },
+      );
+    }
+    if (typeof rawBase !== 'number' || !Number.isInteger(rawBase)) {
+      throw textLayoutKernelError(
+        `air_layout_input_ensure_capacity returned a non-integer pointer ${String(rawBase)}`,
+        TEXT_LAYOUT_KERNEL_ERROR.INVALID_RESULT,
+        { exportName: 'air_layout_input_ensure_capacity' },
+      );
+    }
+    const base = rawBase >>> 0;
+    if (base === 0) {
+      throw textLayoutKernelError(
+        `air_layout_input_ensure_capacity(${requested}) refused to stage the arena slot`,
+        TEXT_LAYOUT_KERNEL_ERROR.INPUT_STAGE_FAILED,
+        { requested },
+      );
+    }
+    let capacity;
+    try {
+      capacity = fnInputCapacity();
+    } catch (error) {
+      throw textLayoutKernelError(
+        `air_layout_input_capacity threw: ${error && error.message ? error.message : String(error)}`,
+        TEXT_LAYOUT_KERNEL_ERROR.EXPORT_CALL_FAILED,
+        { exportName: 'air_layout_input_capacity', requested },
+      );
+    }
+    if (typeof capacity !== 'number' || !Number.isInteger(capacity)) {
+      throw textLayoutKernelError(
+        `air_layout_input_capacity returned a non-integer capacity ${String(capacity)}`,
+        TEXT_LAYOUT_KERNEL_ERROR.INVALID_RESULT,
+        { exportName: 'air_layout_input_capacity' },
+      );
+    }
+    const capacityU32 = capacity >>> 0;
+    if (capacityU32 < requested) {
+      throw textLayoutKernelError(
+        `layout arena capacity ${capacityU32} is below the requested ${requested} bytes`,
+        TEXT_LAYOUT_KERNEL_ERROR.INPUT_STAGE_FAILED,
+        { requested, capacity: capacityU32 },
+      );
+    }
+    return { base, capacity: capacityU32, cursor: 0 };
+  }
+
+  function allocSlot(slot, bytes, align = 4) {
+    const alignment = Math.max(1, align);
+    slot.cursor = Math.ceil(slot.cursor / alignment) * alignment;
+    const ptr = slot.base + slot.cursor;
+    if (slot.cursor + bytes > slot.capacity) {
+      throw textLayoutKernelError(
+        'layout arena slot overflow while staging a text-layout kernel call',
+        TEXT_LAYOUT_KERNEL_ERROR.INPUT_STAGE_FAILED,
+        { cursor: slot.cursor, bytes, capacity: slot.capacity },
+      );
+    }
+    slot.cursor += Math.max(bytes, 1);
+    return ptr;
+  }
+
+  function writeSlotBytes(ptr, bytes) {
+    new Uint8Array(memory.buffer, ptr, bytes.byteLength).set(bytes);
+  }
+
+  function writeSlotU32(ptr, value) {
+    new DataView(memory.buffer).setUint32(ptr, value >>> 0, true);
+  }
+
+  function writeSlotF32(ptr, value) {
+    new DataView(memory.buffer).setFloat32(ptr, value, true);
+  }
+
+  function readSlotU32(ptr) {
+    return new DataView(memory.buffer).getUint32(ptr, true);
+  }
+
+  function readSlotU32List(ptr, count) {
+    const view = new DataView(memory.buffer);
+    const out = new Array(count);
+    for (let i = 0; i < count; i += 1) out[i] = view.getUint32(ptr + i * 4, true);
+    return out;
+  }
+
+  function requireFontAsset(operation) {
+    if (fontAssetId === null) {
+      throw textLayoutKernelError(
+        `text-layout kernel ${operation} requires a registered font asset (pass fontAssetBytes or fontAssetId)`,
+        TEXT_LAYOUT_KERNEL_ERROR.INVALID_ARGUMENT,
+        { missing: 'fontAssetId' },
+      );
+    }
+    return fontAssetId;
+  }
+
+  // ---- Font asset registration ---------------------------------------------
+  let fontAssetId = null;
+  const fontAssetInput = readOption('fontAssetBytes', 'faf1Bytes', 'fontAsset', 'fontBytes');
+  const fontAssetBytes = normalizeKernelFontAssetBytes(fontAssetInput);
+  if (fontAssetInput !== undefined && fontAssetInput !== null && fontAssetBytes === null) {
+    throw textLayoutKernelError(
+      'text-layout kernel fontAssetBytes must be a non-empty Uint8Array / ArrayBuffer of FAF1 FontAsset bytes',
+      TEXT_LAYOUT_KERNEL_ERROR.INVALID_ARGUMENT,
+    );
+  }
+  const explicitFontIdRaw = readOption('fontAssetId', 'fontAssetID');
+  if (fontAssetBytes) {
+    const idRaw = explicitFontIdRaw !== undefined ? explicitFontIdRaw : 1;
+    if (typeof idRaw !== 'number' || !Number.isInteger(idRaw) || idRaw <= 0 || idRaw >= 0xffffffff) {
+      throw textLayoutKernelError(
+        'text-layout kernel fontAssetId must be a positive u32 below 0xffffffff',
+        TEXT_LAYOUT_KERNEL_ERROR.INVALID_ARGUMENT,
+        { fontAssetId: idRaw },
+      );
+    }
+    fontAssetId = idRaw >>> 0;
+    const fnRegister = readKernelFunction(exportsTable, 'air_layout_register_font_asset');
+    if (!fnRegister) {
+      throw textLayoutKernelError(
+        'text-layout kernel requires air_layout_register_font_asset to register fontAssetBytes',
+        TEXT_LAYOUT_KERNEL_ERROR.MISSING_EXPORTS,
+        { missing: ['air_layout_register_font_asset'] },
+      );
+    }
+    const slot = stageKernelArena(fontAssetBytes.byteLength);
+    writeSlotBytes(slot.base, fontAssetBytes);
+    const status = callKernelExport(
+      'air_layout_register_font_asset',
+      fnRegister,
+      [handle, fontAssetId, slot.base, fontAssetBytes.byteLength],
+    );
+    if (status !== TEXT_LAYOUT_KERNEL_ABI.STATUS.OK) {
+      throw kernelStatusError('air_layout_register_font_asset', status, { fontAssetId });
+    }
+  } else if (explicitFontIdRaw !== undefined && explicitFontIdRaw !== null) {
+    if (typeof explicitFontIdRaw !== 'number' || !Number.isInteger(explicitFontIdRaw)
+      || explicitFontIdRaw <= 0 || explicitFontIdRaw >= 0xffffffff) {
+      throw textLayoutKernelError(
+        'text-layout kernel fontAssetId must be a positive u32 below 0xffffffff',
+        TEXT_LAYOUT_KERNEL_ERROR.INVALID_ARGUMENT,
+        { fontAssetId: explicitFontIdRaw },
+      );
+    }
+    fontAssetId = explicitFontIdRaw >>> 0;
+  }
+
+  // ---- Kernel-backed operations --------------------------------------------
+
+  function kernelClusterBoundaries(text) {
+    assertActive();
+    const str = text == null ? '' : String(text);
+    const bytes = encodeKernelUtf8(str);
+    let outCap = Math.max(1, kernelScalarCount(str) + 1);
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const slot = stageKernelArena(bytes.byteLength + outCap * 4 + 4 + 16);
+      const textPtr = bytes.byteLength > 0 ? allocSlot(slot, bytes.byteLength, 1) : 0;
+      const outPtr = allocSlot(slot, outCap * 4, 4);
+      const countPtr = allocSlot(slot, 4, 4);
+      if (bytes.byteLength > 0) writeSlotBytes(textPtr, bytes);
+      const status = callKernelExport(
+        'air_layout_text_cluster_boundaries',
+        fns.air_layout_text_cluster_boundaries,
+        [textPtr, bytes.byteLength, outPtr, outCap, countPtr],
+      );
+      if (status !== TEXT_LAYOUT_KERNEL_ABI.STATUS.OK) {
+        throw kernelStatusError('air_layout_text_cluster_boundaries', status);
+      }
+      const reported = readSlotU32(countPtr);
+      if (reported <= outCap) return readSlotU32List(outPtr, reported);
+      outCap = reported;
+    }
+    throw textLayoutKernelError(
+      'air_layout_text_cluster_boundaries reported more boundaries than its output buffer could hold',
+      TEXT_LAYOUT_KERNEL_ERROR.INVALID_RESULT,
+    );
+  }
+
+  function kernelBreakOpportunities(text, options = {}) {
+    assertActive();
+    const assetId = requireFontAsset('breakOpportunities');
+    const callOpts = isKernelObjectLike(options) ? options : {};
+    let preserveSpaces;
+    if (callOpts.preserveSpaces !== undefined) {
+      preserveSpaces = Boolean(callOpts.preserveSpaces);
+    } else if (callOpts.whiteSpace !== undefined) {
+      const code = normalizeKernelWhiteSpaceCode(callOpts.whiteSpace);
+      if (code === null) {
+        throw textLayoutKernelError(
+          `unknown whiteSpace ${String(callOpts.whiteSpace)}`,
+          TEXT_LAYOUT_KERNEL_ERROR.INVALID_ARGUMENT,
+          { whiteSpace: callOpts.whiteSpace },
+        );
+      }
+      preserveSpaces = code === 3 || code === 4 || code === 6;
+    } else {
+      preserveSpaces = false;
+    }
+    const str = text == null ? '' : String(text);
+    const bytes = encodeKernelUtf8(str);
+    let outCap = Math.max(1, kernelScalarCount(str));
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const slot = stageKernelArena(bytes.byteLength + outCap * 4 + 4 + 16);
+      const textPtr = bytes.byteLength > 0 ? allocSlot(slot, bytes.byteLength, 1) : 0;
+      const outPtr = allocSlot(slot, outCap * 4, 4);
+      const countPtr = allocSlot(slot, 4, 4);
+      if (bytes.byteLength > 0) writeSlotBytes(textPtr, bytes);
+      const status = callKernelExport(
+        'air_layout_text_break_opportunities',
+        fns.air_layout_text_break_opportunities,
+        [handle, assetId, textPtr, bytes.byteLength, preserveSpaces ? 1 : 0, outPtr, outCap, countPtr],
+      );
+      if (status !== TEXT_LAYOUT_KERNEL_ABI.STATUS.OK) {
+        throw kernelStatusError('air_layout_text_break_opportunities', status, { fontAssetId: assetId });
+      }
+      const reported = readSlotU32(countPtr);
+      if (reported <= outCap) return readSlotU32List(outPtr, reported);
+      outCap = reported;
+    }
+    throw textLayoutKernelError(
+      'air_layout_text_break_opportunities reported more opportunities than its output buffer could hold',
+      TEXT_LAYOUT_KERNEL_ERROR.INVALID_RESULT,
+    );
+  }
+
+  function kernelKinsokuIntervals(kind) {
+    assertActive();
+    const assetId = requireFontAsset('kinsokuIntervals');
+    const code = normalizeKernelKinsokuKind(kind);
+    if (code === null) {
+      throw textLayoutKernelError(
+        `unknown kinsoku kind ${String(kind)} (expected 0/"start" or 1/"end")`,
+        TEXT_LAYOUT_KERNEL_ERROR.INVALID_ARGUMENT,
+        { kind },
+      );
+    }
+    let count = 0;
+    {
+      const slot = stageKernelArena(16);
+      const countPtr = allocSlot(slot, 4, 4);
+      const status = callKernelExport(
+        'air_layout_text_kinsoku_intervals',
+        fns.air_layout_text_kinsoku_intervals,
+        [handle, assetId, code, 0, 0, countPtr],
+      );
+      if (status !== TEXT_LAYOUT_KERNEL_ABI.STATUS.OK) {
+        throw kernelStatusError('air_layout_text_kinsoku_intervals', status, { fontAssetId: assetId, kind: code });
+      }
+      count = readSlotU32(countPtr);
+    }
+    if (count === 0) return [];
+    const words = count * 2;
+    const slot = stageKernelArena(words * 4 + 16);
+    const outPtr = allocSlot(slot, words * 4, 4);
+    const countPtr = allocSlot(slot, 4, 4);
+    const status = callKernelExport(
+      'air_layout_text_kinsoku_intervals',
+      fns.air_layout_text_kinsoku_intervals,
+      [handle, assetId, code, outPtr, words, countPtr],
+    );
+    if (status !== TEXT_LAYOUT_KERNEL_ABI.STATUS.OK) {
+      throw kernelStatusError('air_layout_text_kinsoku_intervals', status, { fontAssetId: assetId, kind: code });
+    }
+    const reported = readSlotU32(countPtr);
+    const pairCount = Math.min(reported, count);
+    const flat = readSlotU32List(outPtr, pairCount * 2);
+    const intervals = new Array(pairCount);
+    for (let i = 0; i < pairCount; i += 1) {
+      intervals[i] = { start: flat[i * 2], end: flat[i * 2 + 1] };
+    }
+    return intervals;
+  }
+
+  function kernelMeasure(text, options = {}) {
+    assertActive();
+    const assetId = requireFontAsset('measure');
+    const callOpts = isKernelObjectLike(options) ? options : {};
+    const fontSizeRaw = callOpts.fontSizePx !== undefined ? callOpts.fontSizePx : callOpts.fontSize;
+    const fontSizePx = typeof fontSizeRaw === 'number' ? fontSizeRaw : NaN;
+    if (!Number.isFinite(fontSizePx) || fontSizePx <= 0) {
+      throw textLayoutKernelError(
+        `measure requires a finite positive fontSizePx (got ${String(fontSizeRaw)})`,
+        TEXT_LAYOUT_KERNEL_ERROR.INVALID_ARGUMENT,
+        { fontSizePx: fontSizeRaw },
+      );
+    }
+    const letterSpacing = callOpts.letterSpacing === undefined ? 0 : Number(callOpts.letterSpacing);
+    if (!Number.isFinite(letterSpacing)) {
+      throw textLayoutKernelError(
+        `measure letterSpacing must be finite (got ${String(callOpts.letterSpacing)})`,
+        TEXT_LAYOUT_KERNEL_ERROR.INVALID_ARGUMENT,
+        { letterSpacing: callOpts.letterSpacing },
+      );
+    }
+    const wordSpacing = callOpts.wordSpacing === undefined ? 0 : Number(callOpts.wordSpacing);
+    if (!Number.isFinite(wordSpacing)) {
+      throw textLayoutKernelError(
+        `measure wordSpacing must be finite (got ${String(callOpts.wordSpacing)})`,
+        TEXT_LAYOUT_KERNEL_ERROR.INVALID_ARGUMENT,
+        { wordSpacing: callOpts.wordSpacing },
+      );
+    }
+    let lineHeightPx = NaN;
+    const lineHeightRaw = callOpts.lineHeightPx;
+    if (lineHeightRaw !== undefined && lineHeightRaw !== null) {
+      const parsed = Number(lineHeightRaw);
+      if (Number.isNaN(parsed)) {
+        lineHeightPx = NaN;
+      } else if (!Number.isFinite(parsed)) {
+        throw textLayoutKernelError(
+          `measure lineHeightPx must be finite or NaN (got ${String(lineHeightRaw)})`,
+          TEXT_LAYOUT_KERNEL_ERROR.INVALID_ARGUMENT,
+          { lineHeightPx: lineHeightRaw },
+        );
+      } else {
+        lineHeightPx = parsed;
+      }
+    }
+    const whiteSpaceCode = normalizeKernelWhiteSpaceCode(callOpts.whiteSpace);
+    if (whiteSpaceCode === null) {
+      throw textLayoutKernelError(
+        `unknown whiteSpace ${String(callOpts.whiteSpace)}`,
+        TEXT_LAYOUT_KERNEL_ERROR.INVALID_ARGUMENT,
+        { whiteSpace: callOpts.whiteSpace },
+      );
+    }
+    const textTransform = callOpts.textTransform === undefined ? 0 : callOpts.textTransform;
+    if (textTransform !== 0 && !(typeof textTransform === 'string' && textTransform.trim().toLowerCase() === 'none')) {
+      throw textLayoutKernelError(
+        'text-layout-v1 measure only supports textTransform none (apply the transform in JS first)',
+        TEXT_LAYOUT_KERNEL_ERROR.INVALID_ARGUMENT,
+        { textTransform: callOpts.textTransform },
+      );
+    }
+    const tabSizeRaw = callOpts.tabSize === undefined
+      ? TEXT_LAYOUT_KERNEL_ABI.DEFAULT_TAB_SIZE
+      : callOpts.tabSize;
+    if (typeof tabSizeRaw !== 'number' || !Number.isInteger(tabSizeRaw) || tabSizeRaw < 1) {
+      throw textLayoutKernelError(
+        `measure tabSize must be an integer >= 1 (got ${String(tabSizeRaw)})`,
+        TEXT_LAYOUT_KERNEL_ERROR.INVALID_ARGUMENT,
+        { tabSize: tabSizeRaw },
+      );
+    }
+    const applyKerning = callOpts.applyKerning === undefined ? true : Boolean(callOpts.applyKerning);
+    const clusterLetterSpacing = callOpts.clusterLetterSpacing === undefined
+      ? true
+      : Boolean(callOpts.clusterLetterSpacing);
+    const tabularNumeric = callOpts.tabularNumeric === undefined ? false : Boolean(callOpts.tabularNumeric);
+    let flags = 0;
+    if (applyKerning) flags |= TEXT_LAYOUT_KERNEL_ABI.FLAG_APPLY_KERNING;
+    if (clusterLetterSpacing) flags |= TEXT_LAYOUT_KERNEL_ABI.FLAG_CLUSTER_LETTER_SPACING;
+    if (tabularNumeric) flags |= TEXT_LAYOUT_KERNEL_ABI.FLAG_TABULAR_NUMERIC;
+
+    const str = text == null ? '' : String(text);
+    const bytes = encodeKernelUtf8(str);
+    let advancesCap = Math.max(1, kernelScalarCount(str) + 8);
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const slot = stageKernelArena(bytes.byteLength + 32 + advancesCap * 4 + 4 + 32 + 64);
+      const textPtr = bytes.byteLength > 0 ? allocSlot(slot, bytes.byteLength, 1) : 0;
+      const optionsPtr = allocSlot(slot, TEXT_LAYOUT_KERNEL_ABI.OPTIONS_BYTES, 4);
+      const advancesPtr = allocSlot(slot, advancesCap * 4, 4);
+      const countPtr = allocSlot(slot, 4, 4);
+      const metricsPtr = allocSlot(slot, TEXT_LAYOUT_KERNEL_ABI.METRICS_BYTES, 4);
+      if (bytes.byteLength > 0) writeSlotBytes(textPtr, bytes);
+      writeSlotF32(optionsPtr + 0, fontSizePx);
+      writeSlotF32(optionsPtr + 4, letterSpacing);
+      writeSlotF32(optionsPtr + 8, wordSpacing);
+      writeSlotF32(optionsPtr + 12, lineHeightPx);
+      writeSlotU32(optionsPtr + 16, whiteSpaceCode);
+      writeSlotU32(optionsPtr + 20, 0);
+      writeSlotU32(optionsPtr + 24, tabSizeRaw);
+      writeSlotU32(optionsPtr + 28, flags);
+      const status = callKernelExport(
+        'air_layout_text_measure',
+        fns.air_layout_text_measure,
+        [handle, assetId, textPtr, bytes.byteLength, optionsPtr, advancesPtr, advancesCap, countPtr, metricsPtr],
+      );
+      if (status !== TEXT_LAYOUT_KERNEL_ABI.STATUS.OK) {
+        throw kernelStatusError('air_layout_text_measure', status, { fontAssetId: assetId });
+      }
+      const reported = readSlotU32(countPtr);
+      if (reported > advancesCap) {
+        advancesCap = reported;
+        continue;
+      }
+      const view = new DataView(memory.buffer);
+      const advances = new Array(reported);
+      for (let i = 0; i < reported; i += 1) advances[i] = view.getFloat32(advancesPtr + i * 4, true);
+      const ascent = view.getFloat32(metricsPtr + 0, true);
+      const descent = view.getFloat32(metricsPtr + 4, true);
+      const normalLineHeight = view.getFloat32(metricsPtr + 8, true);
+      const rawLineAscent = view.getFloat32(metricsPtr + 12, true);
+      const rawLineBoxHeight = view.getFloat32(metricsPtr + 16, true);
+      const rawXHeight = view.getFloat32(metricsPtr + 20, true);
+      return {
+        advances,
+        ascent,
+        descent,
+        normalLineHeight,
+        lineAscent: Number.isNaN(rawLineAscent) ? null : rawLineAscent,
+        lineBoxHeight: Number.isNaN(rawLineBoxHeight) ? null : rawLineBoxHeight,
+        xHeight: Number.isNaN(rawXHeight) ? null : rawXHeight,
+      };
+    }
+    throw textLayoutKernelError(
+      'air_layout_text_measure reported more advances than its output buffer could hold',
+      TEXT_LAYOUT_KERNEL_ERROR.INVALID_RESULT,
+    );
+  }
+
+  function dispose() {
+    if (disposed) return;
+    disposed = true;
+    if (ownsSession && handle && fnSessionFree) {
+      try {
+        fnSessionFree(handle);
+      } catch (_freeError) {
+        // best-effort session release
+      }
+    }
+    handle = 0;
+  }
+
+  return {
+    get available() { return !disposed; },
+    get abiVersion() { return TEXT_LAYOUT_KERNEL_ABI.ABI_VERSION; },
+    get disposed() { return disposed; },
+    get handle() { return handle; },
+    get fontAssetId() { return fontAssetId; },
+    exports: exportsTable,
+    memory,
+    clusterBoundaries: kernelClusterBoundaries,
+    breakOpportunities: kernelBreakOpportunities,
+    kinsokuIntervals: kernelKinsokuIntervals,
+    measure: kernelMeasure,
+    dispose,
+  };
+}
+
+function isTextLayoutKernelFacade(value) {
+  if (!isKernelObjectLike(value)) return false;
+  return typeof safeReadKernelProperty(value, 'clusterBoundaries').value === 'function'
+    && typeof safeReadKernelProperty(value, 'breakOpportunities').value === 'function'
+    && typeof safeReadKernelProperty(value, 'kinsokuIntervals').value === 'function'
+    && typeof safeReadKernelProperty(value, 'measure').value === 'function';
+}
+
+let defaultTextLayoutKernel = null;
+
+/**
+ * Register (or clear with null) a process-wide default text-layout kernel
+ * facade used by `breakOpportunities` / `buildLineBreakProhibitIntervals` /
+ * `clusterBoundaries` / `measureTextRun` when a call does not pass an explicit
+ * `textLayoutKernel` option. Passing `null` restores the pure-JS path.
+ */
+export function setDefaultTextLayoutKernel(kernel) {
+  if (kernel === null || kernel === undefined) {
+    defaultTextLayoutKernel = null;
+    return null;
+  }
+  if (!isTextLayoutKernelFacade(kernel)) {
+    throw textLayoutKernelError(
+      'setDefaultTextLayoutKernel requires a facade from createTextLayoutKernel(...) or null',
+      TEXT_LAYOUT_KERNEL_ERROR.INVALID_SOURCE,
+    );
+  }
+  defaultTextLayoutKernel = kernel;
+  return kernel;
+}
+
+export function getDefaultTextLayoutKernel() {
+  return defaultTextLayoutKernel;
+}
+
+export function clearDefaultTextLayoutKernel() {
+  defaultTextLayoutKernel = null;
+}
+
+// Resolve a `textLayoutKernel` option (facade / detection result / undefined)
+// to a usable kernel facade or null (pure-JS fallback). A detection result
+// with `available: false` selects the fallback; an unrecognized non-null value
+// fails closed so wiring mistakes are not hidden.
+function resolveTextLayoutKernelOption(candidate) {
+  const value = candidate !== undefined ? candidate : defaultTextLayoutKernel;
+  if (value === null || value === undefined || value === false) return null;
+  if (isTextLayoutKernelFacade(value)) {
+    if (safeReadKernelProperty(value, 'disposed').value === true) {
+      throw textLayoutKernelError(
+        'text-layout kernel facade has been disposed',
+        TEXT_LAYOUT_KERNEL_ERROR.DISPOSED,
+      );
+    }
+    return value;
+  }
+  if (isKernelObjectLike(value) && safeReadKernelProperty(value, 'available').value === false) {
+    return null;
+  }
+  throw textLayoutKernelError(
+    'textLayoutKernel must be a facade from createTextLayoutKernel(...) or a detection result with available:false',
+    TEXT_LAYOUT_KERNEL_ERROR.INVALID_SOURCE,
+  );
+}
+
+function jsClusterBoundaries(text) {
+  if (text === '') return [];
+  const offsets = graphemeClusterBoundaries(text);
+  const map = new Map([[0, 0]]);
+  let scalar = 0;
+  let offset = 0;
+  for (const ch of text) {
+    offset += ch.length;
+    scalar += 1;
+    map.set(offset, scalar);
+  }
+  return offsets.map((value) => {
+    const mapped = map.get(value);
+    if (mapped === undefined) {
+      throw new RangeError(`unmapped UTF-16 grapheme boundary ${value}`);
+    }
+    return mapped;
+  });
+}
+
+/**
+ * UAX #29 extended grapheme-cluster boundaries of `text` as scalar indices
+ * (includes 0 and the scalar count; empty string -> []). With
+ * `{ textLayoutKernel }` (or a default kernel) this calls the kernel's
+ * `air_layout_text_cluster_boundaries`; otherwise the JS grapheme tracker
+ * (`graphemeClusterBoundaries`, UTF-16 offsets mapped to scalar indices) is
+ * the fallback.
+ */
+export function clusterBoundaries(text, options = {}) {
+  const opts = options && typeof options === 'object' ? options : {};
+  const kernel = resolveTextLayoutKernelOption(
+    opts.textLayoutKernel !== undefined ? opts.textLayoutKernel : opts.kernel,
+  );
+  const str = text == null ? '' : String(text);
+  if (kernel) return kernel.clusterBoundaries(str);
+  return jsClusterBoundaries(str);
+}
+
+/**
+ * Single-run text measurement for the `text-layout-v1` parity surface: the
+ * normalized text's per-scalar advances (same-face kern + cluster-tail
+ * letter-spacing + word-spacing + tabular-nums equalization) and line-box
+ * metrics `{ text, advances, ascent, descent, normalLineHeight, lineAscent,
+ * lineBoxHeight, xHeight }`.
+ *
+ * With `{ textLayoutKernel }` (or a default kernel) the kernel's
+ * `air_layout_text_measure` export is the authority (text-transform is applied
+ * in JS first; `tabSize` is in space-advance multiples, the kernel `tab_size`
+ * unit). Without a kernel the JS oracle path (`layoutText`, unwrapped single
+ * run, flattened glyph advances) is the fallback; the JS metrics reader has no
+ * x-height, so `xHeight` is null on that path.
+ */
+export function measureTextRun(options = {}) {
+  const opts = options && typeof options === 'object' ? options : {};
+  const kernel = resolveTextLayoutKernelOption(
+    opts.textLayoutKernel !== undefined ? opts.textLayoutKernel : opts.kernel,
+  );
+  const font = opts.font && typeof opts.font === 'object' ? opts.font : {};
+  const rawText = opts.text == null ? '' : String(opts.text);
+  const rawFontSize = font.sizePx !== undefined ? font.sizePx
+    : (font.fontSize !== undefined ? font.fontSize : opts.fontSizePx);
+  const fontSizePx = parsePxNumber(rawFontSize, 16, 16, false);
+  const letterSpacing = parsePxNumber(opts.letterSpacing, fontSizePx, 0, false, true);
+  const wordSpacing = parsePxNumber(opts.wordSpacing, fontSizePx, 0, false, true);
+  const whiteSpace = normalizeEnum(opts.whiteSpace, WHITE_SPACE_LOOKUP);
+  const textTransform = normalizeEnum(opts.textTransform, TEXT_TRANSFORM_LOOKUP);
+  const fontKerningOpt = opts.fontKerning !== undefined ? opts.fontKerning : font.fontKerning;
+  const fontKerningDisabled = fontKerningOpt === false
+    || (typeof fontKerningOpt === 'string' && fontKerningOpt.trim().toLowerCase() === 'none');
+  const applyKerning = !fontKerningDisabled && opts.includeKerning !== false && opts.kerning !== false;
+  const tabSize = opts.tabSize === undefined ? TEXT_LAYOUT_KERNEL_ABI.DEFAULT_TAB_SIZE : opts.tabSize;
+  if (typeof tabSize !== 'number' || !Number.isInteger(tabSize) || tabSize < 1) {
+    throw layoutError(
+      `measureTextRun: tabSize must be a positive integer number of space advances (got ${String(tabSize)})`,
+      TEXT_LAYOUT_ERROR.INVALID_ARGUMENT,
+      { field: 'tabSize', value: tabSize },
+    );
+  }
+  const tabularExplicit = opts.tabularNumeric !== undefined ? Boolean(opts.tabularNumeric) : null;
+  const tabularNumeric = tabularExplicit !== null ? tabularExplicit : effectiveTabularNumericRequested(font);
+  let lineHeightPx = NaN;
+  if (opts.lineHeightPx !== undefined) {
+    lineHeightPx = parsePxNumber(opts.lineHeightPx, fontSizePx, NaN, false);
+  } else if (opts.lineHeight !== undefined) {
+    lineHeightPx = parsePxNumber(opts.lineHeight, fontSizePx, NaN, true);
+  }
+
+  if (kernel) {
+    const visual = applyTextTransform(rawText, textTransform);
+    const normalized = normalizeWhiteSpaceText(visual, whiteSpace);
+    const measured = kernel.measure(normalized, {
+      fontSizePx,
+      letterSpacing,
+      wordSpacing,
+      lineHeightPx: Number.isNaN(lineHeightPx) ? NaN : lineHeightPx,
+      whiteSpace,
+      textTransform: 'none',
+      tabSize,
+      applyKerning,
+      clusterLetterSpacing: true,
+      tabularNumeric,
+    });
+    return { text: normalized, ...measured };
+  }
+
+  const reader = makeMetricReader(resolveLayoutMetricsProvider(opts), { ...font, sizePx: fontSizePx });
+  let fallbackFont = font;
+  if (tabularExplicit === true && !effectiveTabularNumericRequested(font)) {
+    fallbackFont = { ...font, fontVariantNumeric: 'tabular-nums' };
+  }
+  const layoutOptions = { ...opts, font: fallbackFont };
+  delete layoutOptions.textLayoutKernel;
+  delete layoutOptions.kernel;
+  // Tab stops only apply to pre / pre-wrap (preserved tabs); keep the default
+  // space-advance probe out of the other modes, like layoutText does.
+  if (whiteSpace === 'pre' || whiteSpace === 'pre-wrap') {
+    const spaceAdvance = Math.max(0, Number(reader.getAdvance(0x20)) || 0);
+    layoutOptions.tabSize = tabSize * spaceAdvance;
+  }
+  const result = layoutText(layoutOptions);
+  const glyphs = [];
+  for (let i = 0; i < result.lines.length; i += 1) {
+    const lineGlyphs = result.lines[i].glyphs;
+    for (let g = 0; g < lineGlyphs.length; g += 1) glyphs.push(lineGlyphs[g]);
+  }
+  return {
+    text: glyphs.map((glyph) => glyph.char).join(''),
+    advances: glyphs.map((glyph) => glyph.advancePx),
+    ascent: result.ascentPx,
+    descent: result.descentPx,
+    normalLineHeight: reader.naturalLineHeightPx,
+    lineAscent: result.lines.length > 0 ? result.lines[0].baselineY : null,
+    lineBoxHeight: result.lineHeightPx,
+    xHeight: null,
+  };
 }
 
 export default layoutText;
