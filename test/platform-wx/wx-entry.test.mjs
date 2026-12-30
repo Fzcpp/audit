@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 
 import {
   WX_ENTRY_AUDIT_CORE_WASM_PATHS,
+  WX_ENTRY_BOOT_OPTION_KEYS,
   WX_ENTRY_DEFAULT_CORE_WASM_PATH,
   WX_ENTRY_DEFAULT_FONT_ASSET_PATH,
   WX_ENTRY_DEFAULT_FONT_FAMILY,
@@ -263,54 +264,52 @@ test('bootGame boots the injected createWxAirBoot with decoded template.html, pa
   assert.ok(state.disposed >= 1);
   assert.equal(entry.currentController, null);
 
-  // Legacy .ttf font source options are removed fail-closed (no silent ignore).
-  for (const legacy of [
+  // M323: strict bootGame option allowlist — retired/unknown options fail
+  // closed with WX_ENTRY_INVALID_OPTIONS and never reach createWxAirBoot.
+  const retiredOptions = [
     { fontPath: 'fonts/ui.ttf' },
     { fontFaces: [{ family: 'X', bytes: new Uint8Array([1, 2, 3]) }] },
+    { faces: [{ family: 'X', bytes: new Uint8Array([1, 2, 3]) }] },
     { fontBytes: new Uint8Array([1, 2, 3]) },
-  ]) {
-    await assert.rejects(
-      entry.bootGame('audit-smoke', legacy),
-      (e) => e instanceof WxEntryError && e.code === 'WX_ENTRY_LEGACY_FONT_UNSUPPORTED',
-      JSON.stringify(Object.keys(legacy)),
-    );
-  }
-  // CSS text compile fallback switch is removed fail-closed.
-  for (const allow of [true, false]) {
-    await assert.rejects(
-      entry.bootGame('audit-smoke', { allowCssTextCompile: allow }),
-      (e) => e instanceof WxEntryError && e.code === 'WX_ENTRY_CSS_TEXT_COMPILE_UNSUPPORTED',
-      String(allow),
-    );
-  }
-  // M273 retired strictFontAsset switch fails closed and is never forwarded.
-  for (const strictFontAsset of [true, false]) {
-    await assert.rejects(
-      entry.bootGame('audit-smoke', { strictFontAsset }),
-      (e) => e instanceof WxEntryError && e.code === 'WX_ENTRY_STRICT_FONT_ASSET_UNSUPPORTED',
-      String(strictFontAsset),
-    );
-  }
-  assert.equal(calls.length, 2, 'legacy options must never call createWxAirBoot');
-
-  // M223: legacy standalone two-wasm options are rejected fail-closed and
-  // never reach createWxAirBoot (no silent ignore, no silent precedence).
-  for (const legacyOpts of [
+    { allowCssTextCompile: true },
+    { allowCssTextCompile: false },
+    { strictFontAsset: true },
+    { strictFontAsset: false },
     { fontWasmPackagePath: 'audit-wasm/audit_font_shaper.wasm' },
     { layoutWasmPackagePath: 'audit-wasm/audit_layout_kernel.wasm' },
     { legacyTwoWasm: true },
     { fontWasmBytes: new Uint8Array([0, 97, 115, 109]) },
     { wasmBytes: new Uint8Array([0, 97, 115, 109]) },
     { packagePath: 'audit-wasm/audit_font_shaper.wasm' },
-    { coreWasmPackagePath: 'alt/audit_core.wasm', fontWasmPackagePath: 'audit-wasm/audit_font_shaper.wasm' },
-  ]) {
+    { layoutWasmBytes: new Uint8Array([0, 97, 115, 109]) },
+    { coreWasmBytes: new Uint8Array([0, 97, 115, 109]) },
+    { coreExports: {} },
+    { host: {} },
+    { cssTexts: ['#t { width: 1px; }'] },
+    { fontMetricsProvider: {} },
+    { metricsProvider: {} },
+    { subpackage: 'audit-smoke' },
+    { subpackageName: 'audit-smoke' },
+    { totallyUnknownKey: true },
+  ];
+  for (const legacy of retiredOptions) {
+    const key = Object.keys(legacy)[0];
     await assert.rejects(
-      entry.bootGame('audit-smoke', legacyOpts),
-      (e) => e instanceof WxEntryError && e.code === 'WX_ENTRY_LEGACY_WASM_UNSUPPORTED',
-      JSON.stringify(Object.keys(legacyOpts)),
+      entry.bootGame('audit-smoke', legacy),
+      (e) => e instanceof WxEntryError
+        && e.code === 'WX_ENTRY_INVALID_OPTIONS'
+        && e.message.includes(`unknown option "${key}"`),
+      key,
     );
   }
-  assert.equal(calls.length, 2, 'legacy wasm options must never call createWxAirBoot');
+  // Multiple unknown keys are reported together (sorted) and still never call createWxAirBoot.
+  await assert.rejects(
+    entry.bootGame('audit-smoke', { zzzUnknown: 1, aaaUnknown: 2 }),
+    (e) => e instanceof WxEntryError
+      && e.code === 'WX_ENTRY_INVALID_OPTIONS'
+      && e.message.includes('"aaaUnknown", "zzzUnknown"'),
+  );
+  assert.equal(calls.length, 2, 'unknown/retired options must never call createWxAirBoot');
 
   // Explicit core path alone keeps the single-core default wiring.
   await entry.bootGame('audit-smoke', { coreWasmPackagePath: 'alt/audit_core.wasm' });
@@ -432,12 +431,14 @@ test('bootGame Phase F: missing/corrupt rules.apr1 fails closed (never silently 
   );
   assert.equal(calls.length, 0, 'missing rules must never call createWxAirBoot');
 
-  // The removed CSS-text fallback switch is rejected fail-closed.
+  // The retired CSS-text fallback switch fails closed as an unknown option.
   await assert.rejects(
     entry.bootGame('audit-smoke', { allowCssTextCompile: true }),
-    (e) => e instanceof WxEntryError && e.code === 'WX_ENTRY_CSS_TEXT_COMPILE_UNSUPPORTED',
+    (e) => e instanceof WxEntryError
+      && e.code === 'WX_ENTRY_INVALID_OPTIONS'
+      && e.message.includes('allowCssTextCompile'),
   );
-  assert.equal(calls.length, 0, 'removed allowCssTextCompile must never call createWxAirBoot');
+  assert.equal(calls.length, 0, 'retired allowCssTextCompile must never call createWxAirBoot');
 
   // Corrupt rules bytes fail closed before the boot factory is invoked.
   wx.getFileSystemManager = () => ({
@@ -616,4 +617,171 @@ test('M269 bootGame: invalid kernel-mode options fail closed before package asse
     (e) => e instanceof WxEntryError && e.code === 'WX_ENTRY_INVALID_OPTIONS',
   );
   assert.equal(calls.length, 0);
+});
+
+// ---------------------------------------------------------------------------
+// M323: strict bootGame option allowlist + FAF1 v2-only FontAsset gate
+// ---------------------------------------------------------------------------
+test('M323 bootGame option allowlist is explicit, frozen and rejects unknown keys before package asset reads', async () => {
+  assert.equal(Object.isFrozen(WX_ENTRY_BOOT_OPTION_KEYS), true, 'allowlist must be frozen');
+  assert.equal(new Set(WX_ENTRY_BOOT_OPTION_KEYS).size, WX_ENTRY_BOOT_OPTION_KEYS.length, 'allowlist must not contain duplicates');
+  for (const key of [
+    // entry-consumed keys
+    'token', 'createAirBoot', 'templatePath', 'precompiledRulesPath', 'rulesPath',
+    'keyframesPath', 'fontAssetPath', 'coreWasmPackagePath', 'html', 'fontFamily', 'wx',
+    // forwarded airOptions keys
+    'precompiledRules', 'keyframes', 'keyframesOf', 'getKeyframes',
+    'fontAsset', 'fontAssets', 'fontAssetFamily',
+    'styleKernelMode', 'renderPlanMode', 'renderPlanFallback',
+    'screenCanvas', 'connectInput', 'viewport', 'doc', 'runGameScripts', 'window',
+    'resourceMap', 'images', 'rendererOptions', 'env', 'defaultScroll',
+  ]) {
+    assert.ok(WX_ENTRY_BOOT_OPTION_KEYS.includes(key), `allowlist must include ${key}`);
+  }
+  for (const retired of [
+    'allowCssTextCompile', 'strictFontAsset', 'fontPath', 'fontFaces', 'faces', 'fontBytes',
+    'fontWasmPackagePath', 'layoutWasmPackagePath', 'legacyTwoWasm', 'fontWasmBytes', 'wasmBytes',
+    'packagePath', 'cssTexts', 'fontMetricsProvider', 'metricsProvider', 'subpackage',
+    'subpackageName', 'coreExports', 'coreWasmBytes', 'host',
+  ]) {
+    assert.equal(WX_ENTRY_BOOT_OPTION_KEYS.includes(retired), false, `retired option ${retired} must not be allowlisted`);
+  }
+
+  // Unknown option fails closed before any package asset read (no rules/font
+  // files exist here, so PRECOMPILED_RULES_REQUIRED would otherwise fire).
+  const air1 = buildMinimalAir1BytesForTest();
+  const { wx } = createWxEnv({
+    subpackages: [{ name: 'audit-smoke', root: 'games/audit-smoke' }],
+    files: { 'games/audit-smoke/package.bin': air1 },
+  });
+  const calls = [];
+  const entry = createWxEntry({
+    wx,
+    subpackages: [{ name: 'audit-smoke', root: 'games/audit-smoke' }],
+    createAirBoot: async (options) => { calls.push(options); return makeFakeController().controller; },
+  });
+  await entry.loadSubpackage('audit-smoke');
+  await assert.rejects(
+    entry.bootGame('audit-smoke', { bogusOption: true }),
+    (e) => e instanceof WxEntryError
+      && e.code === 'WX_ENTRY_INVALID_OPTIONS'
+      && e.errCode === 'WX_ENTRY_INVALID_OPTIONS'
+      && e.message.includes('"bogusOption"')
+      && !/rules\.apr1/.test(e.message),
+  );
+  assert.equal(calls.length, 0);
+});
+
+test('M323 bootGame allowlist still forwards airOptions keys verbatim (keyframes providers, kernel modes, wx host binding)', async () => {
+  const calls = [];
+  const { wx } = makeBootEnv();
+  const entry = createWxEntry({
+    wx,
+    subpackages: [{ name: 'audit-smoke', root: 'games/audit-smoke' }],
+    createAirBoot: async (options) => { calls.push(options); return makeFakeController().controller; },
+  });
+  await entry.loadSubpackage('audit-smoke');
+  const provider = () => [];
+  const canvas = { marker: 'canvas' };
+  await entry.bootGame('audit-smoke', {
+    wx: { marker: 'factory-wx' },
+    getKeyframes: provider,
+    styleKernelMode: 'kernel',
+    renderPlanMode: 'kernel',
+    renderPlanFallback: 'js',
+    screenCanvas: canvas,
+    connectInput: false,
+    fontAssetFamily: 'BoundFamily',
+  });
+  assert.equal(calls.length, 1);
+  const opts = calls[0];
+  assert.equal(opts.wx, wx, 'entry binds airOptions.wx to its own host (factory-passed wx is consumed, not forwarded)');
+  assert.equal(opts.getKeyframes, provider);
+  assert.equal(opts.styleKernelMode, 'kernel');
+  assert.equal(opts.renderPlanMode, 'kernel');
+  assert.equal(opts.renderPlanFallback, 'js');
+  assert.equal(opts.screenCanvas, canvas);
+  assert.equal(opts.connectInput, false);
+  assert.equal(opts.fontAssetFamily, 'BoundFamily');
+  for (const entryOnly of ['token', 'createAirBoot', 'templatePath', 'precompiledRulesPath', 'rulesPath', 'keyframesPath', 'fontAssetPath']) {
+    assert.equal(Object.prototype.hasOwnProperty.call(opts, entryOnly), false, `entry-only option ${entryOnly} must not leak into createWxAirBoot`);
+  }
+});
+
+test('M323 bootGame FontAsset gate: FAF1 v2 accepted, retired FAF1 v1 rejected fail-closed', async () => {
+  const shared = {
+    unitsPerEm: 1000,
+    fontSizePx: 16,
+    faceIndex: 0,
+    fontHash: 0x5eedfa11,
+    codePoints: [0x41, 0x56],
+  };
+  const v1 = encodeFontAsset({
+    ...shared,
+    version: 1,
+    ascent: 12.8,
+    descent: 3.2,
+    lineGap: 0,
+    xHeight: null,
+    advances: [8, 16],
+    kernPairs: [[0x41, 0x56, -2]],
+  });
+  const v2 = encodeFontAsset({
+    ...shared,
+    ascenderUnits: 800,
+    descenderUnits: 200,
+    lineGapUnits: 0,
+    advancesUnits: [500, 1000],
+    kernPairsUnits: [[0x41, 0x56, -125]],
+  });
+  const versionOf = (bytes) => new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getUint32(4, true);
+  assert.equal(versionOf(v1), 1, 'pinned v1 asset carries version 1');
+  assert.equal(versionOf(v2), 2, 'default encode output carries version 2');
+
+  const calls = [];
+  const makeEntryWithFont = (bytes) => {
+    const { wx } = makeBootEnv({ [`games/audit-smoke/${WX_ENTRY_DEFAULT_FONT_ASSET_PATH}`]: bytes });
+    return createWxEntry({
+      wx,
+      subpackages: [{ name: 'audit-smoke', root: 'games/audit-smoke' }],
+      createAirBoot: async (options) => { calls.push(options); return makeFakeController().controller; },
+    });
+  };
+
+  // v2 is accepted and forwarded unchanged.
+  const v2Entry = makeEntryWithFont(v2);
+  await v2Entry.loadSubpackage('audit-smoke');
+  await v2Entry.bootGame('audit-smoke', {});
+  assert.equal(calls.length, 1);
+  assert.deepEqual(new Uint8Array(calls[0].fontAsset), v2);
+
+  // v1 is retired: rejected fail-closed at the entry gate before createAirBoot.
+  const v1Entry = makeEntryWithFont(v1);
+  await v1Entry.loadSubpackage('audit-smoke');
+  await assert.rejects(
+    v1Entry.bootGame('audit-smoke', {}),
+    (e) => e instanceof WxEntryError
+      && e.code === 'WX_ENTRY_FONT_ASSET_INVALID'
+      && /FAF1 v2/.test(e.message),
+  );
+
+  // Unknown version and checksum corruption still fail closed.
+  const unknownVersion = new Uint8Array(v2);
+  new DataView(unknownVersion.buffer, unknownVersion.byteOffset, unknownVersion.byteLength).setUint32(4, 3, true);
+  const checksumFlip = new Uint8Array(v2);
+  checksumFlip[checksumFlip.length - 1] ^= 0xff;
+  for (const [label, bytes] of [
+    ['v1', v1],
+    ['unknown version 3', unknownVersion],
+    ['v2 checksum flip', checksumFlip],
+  ]) {
+    const entry = makeEntryWithFont(bytes);
+    await entry.loadSubpackage('audit-smoke');
+    await assert.rejects(
+      entry.bootGame('audit-smoke', {}),
+      (e) => e instanceof WxEntryError && e.code === 'WX_ENTRY_FONT_ASSET_INVALID',
+      label,
+    );
+  }
+  assert.equal(calls.length, 1, 'rejected FontAsset bytes must never call createWxAirBoot');
 });

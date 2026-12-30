@@ -14,17 +14,18 @@
 //    直接解码；不依赖任何旧模板加载/池包装运行时。
 // 4) AIR1 启动路径 bootGame(subpackageName, options)：读取分包烘焙的 UTF-8
 //    HTML 模板（默认 template.html；与 Web 同一构建产物文档格式）、Phase F
-//    预烘焙规则表（默认 rules.apr1，缺产物 fail-closed；CSS 文本编译回退与
-//    allowCssTextCompile 已移除）与 @keyframes 旁路（默认 keyframes.json，
-//    避免切换后静默丢动画），以及预烘焙 FontAsset（默认 font.faf1，FAF1，
-//    缺产物/损坏 fail-closed；legacy .ttf fontPath/fontFaces/fontBytes 路径
-//    已移除），经注入的 createWxAirBoot（M1480：VirtualDocument +
-//    AirHostPlatform + canonical FontShaper wasm）在**同一 VirtualDocument**
-//    上启动真实运行时；与 Web 共用同一 AIR1 文档树契约与布局栈。
+//    预烘焙规则表（默认 rules.apr1，缺产物 fail-closed；CSS 文本编译回退已移除）
+//    与 @keyframes 旁路（默认 keyframes.json，避免切换后静默丢动画），以及
+//    预烘焙 FontAsset（默认 font.faf1，FAF1 v2，缺产物/损坏/旧版本 fail-closed；
+//    legacy .ttf 字体源与旧版双 wasm 路径已移除），经注入的 createWxAirBoot
+//    （M1480：VirtualDocument + AirHostPlatform + canonical FontShaper wasm）
+//    在**同一 VirtualDocument** 上启动真实运行时；与 Web 共用同一 AIR1 文档树
+//    契约与布局栈。
+//    M323：bootGame 选项采用严格白名单（WX_ENTRY_BOOT_OPTION_KEYS）——entry
+//    自有键被消费后不透传，其余白名单键原样转发给 createWxAirBoot；任何
+//    未知/已退役键在任何分包资产读取前以 WX_ENTRY_INVALID_OPTIONS 失败。
 //    M269：styleKernelMode / renderPlanMode（'js'|'kernel'）与
-//    renderPlanFallback（'js'|null）在读取分包资产前 fail-closed 校验
-//    （WX_ENTRY_INVALID_OPTIONS），合法值经 airOptions 原样转发给
-//    createWxAirBoot（未设置时键不出现，默认值不变）。
+//    renderPlanFallback（'js'|null）在白名单校验后继续做取值 fail-closed 校验。
 // 5) 最小 L3 探针 runL3Probe：AIR1 容器/池校验 + 尽力触达 wasm/loadFont/canvas2d；
 //    无包内资产（wasmUrl/fontPath 未显式给出）时对应项 skipped，不凭空调用。
 //
@@ -56,14 +57,151 @@ export const WX_ENTRY_AUDIT_CORE_WASM_PATHS = Object.freeze({
   coreBr: 'audit-wasm/audit_core.wasm.br',
 });
 export const WX_ENTRY_DEFAULT_CORE_WASM_PATH = WX_ENTRY_AUDIT_CORE_WASM_PATHS.core;
-// M223: the retired standalone layout/font shaper package paths and the
-// explicit two-wasm options are gone; bootGame rejects them fail-closed.
+// M223/M323: the retired standalone layout/font shaper package paths and the
+// explicit two-wasm options are gone; bootGame's strict option allowlist
+// rejects them (and any other unknown key) fail-closed.
 export const WX_ENTRY_DEFAULT_TEMPLATE_PATH = 'template.html';
 export const WX_ENTRY_DEFAULT_RULES_PATH = 'rules.apr1';
 export const WX_ENTRY_DEFAULT_KEYFRAMES_PATH = 'keyframes.json';
 export const WX_ENTRY_DEFAULT_FONT_ASSET_PATH = 'font.faf1';
 export const WX_ENTRY_KEYFRAMES_FORMAT = 'audit-wx-keyframes/1';
 export const WX_ENTRY_DEFAULT_FONT_FAMILY = 'audit-wx-font';
+
+// M323 strict bootGame option allowlist (final form): every accepted option key
+// is declared below; any key outside WX_ENTRY_BOOT_OPTION_KEYS fails closed
+// with WX_ENTRY_INVALID_OPTIONS before any package asset read. There are no
+// per-legacy-name rejection lists: retired option names are simply absent.
+// - BOOT_ENTRY_OPTION_KEYS: consumed by wx-entry and never forwarded verbatim
+//   (`wx` is accepted because the generated subpackage factory passes it; the
+//   entry always binds airOptions.wx to its own host object).
+// - BOOT_FORWARD_OPTION_KEYS: copied verbatim into the createWxAirBoot options
+//   (`airOptions`) so kernel-mode plumbing, keyframes/rules/fontAsset overrides
+//   and the documented wx-air-boot option surface keep working; the air-boot
+//   layer validates their values. Retired names (cssTexts, strictFontAsset,
+//   fontMetricsProvider, metricsProvider, legacy two-wasm paths, raw .ttf
+//   font source keys) and test-only core/loader injection plumbing are
+//   intentionally not part of the production bootGame contract.
+const BOOT_ENTRY_OPTION_KEYS = Object.freeze([
+  'token',
+  'createAirBoot',
+  'templatePath',
+  'precompiledRulesPath',
+  'rulesPath',
+  'keyframesPath',
+  'fontAssetPath',
+  'coreWasmPackagePath',
+  'html',
+  'fontFamily',
+  'wx',
+]);
+
+const BOOT_FORWARD_OPTION_KEYS = Object.freeze([
+  // M269 kernel-mode plumbing.
+  'styleKernelMode',
+  'renderPlanMode',
+  'renderPlanFallback',
+  // Explicit package-asset overrides and @keyframes providers.
+  'precompiledRules',
+  'keyframes',
+  'keyframesOf',
+  'getKeyframes',
+  'fontAsset',
+  'fontAssets',
+  'fontAssetFamily',
+  // wx-air-boot host / document / viewport / input wiring.
+  'screenCanvas',
+  'canvas',
+  'glAttributes',
+  'now',
+  'fetchImpl',
+  'glyphCanvasFactory',
+  'createDocumentShim',
+  'registeredFamily',
+  'fontRegistry',
+  'userDataPath',
+  'padding',
+  'color',
+  'metrics',
+  'includeAlphaData',
+  'reuseCanvas',
+  'doc',
+  'runGameScripts',
+  'window',
+  'viewport',
+  'connectInput',
+  // Font shaper defaults / face selection.
+  'defaultFontSizePx',
+  'fontSizePx',
+  'fontDefaults',
+  'defaultFontWeight',
+  'defaultFontStyle',
+  'faceIndex',
+  'weight',
+  'style',
+  'fontFamilies',
+  // wx-air-boot assembly forward keys.
+  'baseUrl',
+  'layoutOptions',
+  'resolverOptions',
+  'composite',
+  'compositeOptions',
+  'transitionRegistry',
+  'transitions',
+  'transitionStartMs',
+  'transitionStyleOf',
+  'getTransitionStyle',
+  'animationStyleOf',
+  'getAnimationStyle',
+  'animationStartMs',
+  'animationAutoPlay',
+  'resourceMap',
+  'images',
+  'svg',
+  'svgResources',
+  'svgResourceOf',
+  'getSvgResource',
+  'svgRegistry',
+  'decodeImage',
+  'externalTextures',
+  'maxTextureBytes',
+  'rendererOptions',
+  'env',
+  'publishDiagnostics',
+  'loadFont',
+  'rasterizeGlyph',
+  'rasterizeMissingGlyphs',
+  'fetchBytes',
+  'requestFrame',
+  'cancelFrame',
+  'scheduler',
+  'packOptions',
+  'bootPrewarmMs',
+  'atlas',
+  'atlasOptions',
+  'passThroughUnknownFamily',
+  // wx-air-boot input bridge forward keys.
+  'clickThresholdPx',
+  'clickIntervalMs',
+  'compatMouse',
+  'viewportToDocument',
+  'getStyleOf',
+  'getSideTables',
+  'sideTables',
+  'boxExtrasOf',
+  'getBoxExtras',
+  'defaultScroll',
+  'onDefaultScroll',
+  'defaultScrollHook',
+  'touchScroll',
+  'preventScroll',
+]);
+
+export const WX_ENTRY_BOOT_OPTION_KEYS = Object.freeze([
+  ...BOOT_ENTRY_OPTION_KEYS,
+  ...BOOT_FORWARD_OPTION_KEYS,
+]);
+
+const BOOT_OPTION_ALLOWLIST = new Set(WX_ENTRY_BOOT_OPTION_KEYS);
 
 // L3 探针日志前缀与生成启动器（tools/wx-build 的 launcherGameJs）共用同一
 // 格式契约：每行形如 `[audit-wx-build] ...`，其中 AIR1 行固定
@@ -101,10 +239,20 @@ function describeKernelModeBootValue(value) {
   }
 }
 
-// M269: style/render-plan kernel-mode boot options are validated fail-closed
-// before any package read; valid values are forwarded verbatim to
-// createWxAirBoot through the generic airOptions copy (unset keys stay absent).
-function validateKernelModeBootOptions(subName, bootOptions) {
+// M323: strict bootGame option gate (replaces the per-legacy-name rejection
+// lists). Unknown/retired option keys fail closed with WX_ENTRY_INVALID_OPTIONS
+// before any package asset read; M269 kernel-mode values are then validated
+// fail-closed and forwarded verbatim through the explicit forward allowlist.
+function validateBootGameOptions(subName, bootOptions) {
+  const unknownKeys = Object.keys(bootOptions)
+    .filter((key) => !BOOT_OPTION_ALLOWLIST.has(key))
+    .sort();
+  if (unknownKeys.length > 0) {
+    throw new WxEntryError(
+      `bootGame(${subName}): unknown option${unknownKeys.length === 1 ? '' : 's'} ${unknownKeys.map((key) => JSON.stringify(key)).join(', ')} (bootGame options are strictly allowlisted in WX_ENTRY_BOOT_OPTION_KEYS)`,
+      'WX_ENTRY_INVALID_OPTIONS',
+    );
+  }
   const checkMode = (key) => {
     const value = bootOptions[key];
     if (value === undefined || value === null) return;
@@ -209,27 +357,20 @@ function readU32LE(bytes, offset) {
 }
 
 function isValidFaf1(bytes) {
+  // M323: FAF1 v2 only. FAF1 v1 (px-layout legacy format) is retired at the
+  // wx entry gate fail-closed; bakers emit v2 since M160 and decodeFontAsset/
+  // the layout kernel remain the only places that still read v1.
   if (!(bytes instanceof Uint8Array) || bytes.byteLength < 128
     || bytes[0] !== 0x46 || bytes[1] !== 0x41 || bytes[2] !== 0x46 || bytes[3] !== 0x31
+    || readU32LE(bytes, 4) !== 2
     || readU32LE(bytes, 12) !== 128
     || readU32LE(bytes, 16) !== bytes.byteLength) return false;
-  const version = readU32LE(bytes, 4);
+  // v2 checksum: FNV-1a32 over the whole buffer [0, totalBytes) with the
+  // four checksum bytes 104..107 fed as zero (see font-asset codec).
   let hash = 0x811c9dc5;
-  if (version === 1) {
-    // v1 checksum: FNV-1a32 over the payload bytes [128, totalBytes).
-    for (let i = 128; i < bytes.byteLength; i += 1) {
-      hash ^= bytes[i];
-      hash = Math.imul(hash, 0x01000193);
-    }
-  } else if (version === 2) {
-    // v2 checksum: FNV-1a32 over the whole buffer [0, totalBytes) with the
-    // four checksum bytes 104..107 fed as zero (see font-asset codec).
-    for (let i = 0; i < bytes.byteLength; i += 1) {
-      hash ^= (i >= 104 && i < 108) ? 0 : bytes[i];
-      hash = Math.imul(hash, 0x01000193);
-    }
-  } else {
-    return false;
+  for (let i = 0; i < bytes.byteLength; i += 1) {
+    hash ^= (i >= 104 && i < 108) ? 0 : bytes[i];
+    hash = Math.imul(hash, 0x01000193);
   }
   return (hash >>> 0) === readU32LE(bytes, 104);
 }
@@ -522,7 +663,7 @@ export function createWxEntry(options = {}) {
     if (!loaded.has(subName)) {
       throw new WxEntryError(`bootGame: subpackage "${subName}" is not loaded yet (call loadSubpackage first)`, 'WX_ENTRY_SUBPACKAGE_NOT_LOADED');
     }
-    validateKernelModeBootOptions(subName, bootOptions);
+    validateBootGameOptions(subName, bootOptions);
     const createAirBoot = bootOptions.createAirBoot !== undefined && bootOptions.createAirBoot !== null
       ? bootOptions.createAirBoot
       : defaultCreateAirBoot;
@@ -536,22 +677,9 @@ export function createWxEntry(options = {}) {
     // Phase F precompiled rules (fail-closed, no CSS text fallback): the
     // subpackage ships a baked APR1 table (games/<id>/rules.apr1) consumed
     // directly by the assembly. A missing artifact throws instead of silently
-    // falling back to CSS text compilation; the legacy allowCssTextCompile
-    // switch is removed and rejected fail-closed.
-    if (bootOptions.allowCssTextCompile !== undefined) {
-      throw new WxEntryError(
-        `bootGame(${subName}): allowCssTextCompile is no longer supported (CSS text compilation fallback removed; bake games/<id>/${WX_ENTRY_DEFAULT_RULES_PATH} at build time)`,
-        'WX_ENTRY_CSS_TEXT_COMPILE_UNSUPPORTED',
-      );
-    }
-    // M273: strictFontAsset is deleted (uncovered glyphs always fail closed);
-    // reject it fail-closed and never inject or forward the removed switch.
-    if (bootOptions.strictFontAsset !== undefined) {
-      throw new WxEntryError(
-        `bootGame(${subName}): strictFontAsset is no longer supported (retired M273: uncovered glyphs always fail closed against the FontAsset authority)`,
-        'WX_ENTRY_STRICT_FONT_ASSET_UNSUPPORTED',
-      );
-    }
+    // falling back to CSS text compilation; the retired CSS-text switches and
+    // strictFontAsset (M273) fail closed as unknown options in
+    // validateBootGameOptions above.
     const explicitPrecompiledRules = bootOptions.precompiledRules !== undefined && bootOptions.precompiledRules !== null;
     let precompiledRules;
     let rulesFromPackage = false;
@@ -669,19 +797,11 @@ export function createWxEntry(options = {}) {
     const fontFamily = typeof bootOptions.fontFamily === 'string' && bootOptions.fontFamily.trim().length > 0
       ? bootOptions.fontFamily.trim()
       : WX_ENTRY_DEFAULT_FONT_FAMILY;
-    // Phase F F-3 final form: the packaged FontAsset (default font.faf1, FAF1)
-    // is the only metrics source and is required fail-closed. The legacy .ttf
-    // font source path (fontPath/fontFaces/faces/fontBytes) is removed and
-    // rejected below; explicit fontAsset/fontAssets or fontAssetPath select
-    // the FontAsset source.
-    const legacyFontKeys = ['fontPath', 'fontFaces', 'faces', 'fontBytes'];
-    const passedLegacyFontKeys = legacyFontKeys.filter((key) => bootOptions[key] !== undefined);
-    if (passedLegacyFontKeys.length > 0) {
-      throw new WxEntryError(
-        `bootGame(${subName}): legacy .ttf font source options (${passedLegacyFontKeys.join(', ')}) are no longer supported; bake games/<id>/${WX_ENTRY_DEFAULT_FONT_ASSET_PATH} (FAF1) at build time`,
-        'WX_ENTRY_LEGACY_FONT_UNSUPPORTED',
-      );
-    }
+    // Phase F F-3 final form: the packaged FontAsset (default font.faf1, FAF1
+    // v2 only) is the only metrics source and is required fail-closed. The
+    // legacy .ttf font source keys (fontPath/fontFaces/faces/fontBytes) are
+    // retired and fail closed as unknown options in validateBootGameOptions;
+    // explicit fontAsset/fontAssets or fontAssetPath select the FontAsset source.
     const explicitFontAsset = (bootOptions.fontAsset !== undefined && bootOptions.fontAsset !== null)
       || (bootOptions.fontAssets !== undefined && bootOptions.fontAssets !== null);
     const explicitFontAssetPath = bootOptions.fontAssetPath !== undefined && bootOptions.fontAssetPath !== null;
@@ -707,27 +827,16 @@ export function createWxEntry(options = {}) {
         throw err;
       }
       if (!isValidFaf1(fontAssetBytes)) {
-        throw new WxEntryError(`bootGame(${subName}): FontAsset "${fontAssetPath}" is not valid FAF1 (magic/version/header/checksum)`, 'WX_ENTRY_FONT_ASSET_INVALID');
+        throw new WxEntryError(`bootGame(${subName}): FontAsset "${fontAssetPath}" is not valid FAF1 v2 (version 2 required; magic/version/header/checksum)`, 'WX_ENTRY_FONT_ASSET_INVALID');
       }
       packagedFontAsset = fontAssetBytes;
     }
-    const legacyWasmKeys = ['fontWasmPackagePath', 'layoutWasmPackagePath', 'legacyTwoWasm', 'fontWasmBytes', 'wasmBytes', 'packagePath'];
-    const passedLegacyWasmKeys = legacyWasmKeys.filter((key) => bootOptions[key] !== undefined);
-    if (passedLegacyWasmKeys.length > 0) {
-      throw new WxEntryError(
-        `bootGame(${subName}): legacy standalone two-wasm options (${passedLegacyWasmKeys.join(', ')}) were retired (M223); the single unified core audit_core.wasm is the only wasm source`,
-        'WX_ENTRY_LEGACY_WASM_UNSUPPORTED',
-      );
-    }
-    const internalKeys = new Set([
-      'token', 'createAirBoot', 'templatePath', 'fontPath', 'html', 'fontFaces', 'faces', 'fontBytes',
-      'fontFamily', 'coreWasmPackagePath',
-      'subpackage', 'subpackageName',
-      'precompiledRulesPath', 'rulesPath', 'keyframesPath', 'allowCssTextCompile', 'fontAssetPath',
-    ]);
+    // M323: explicit forward allowlist — only declared bootGame forward keys
+    // are copied verbatim into createWxAirBoot options (entry-only keys stay
+    // internal; unknown keys were rejected by validateBootGameOptions above).
     const airOptions = {};
-    for (const key of Object.keys(bootOptions)) {
-      if (!internalKeys.has(key)) airOptions[key] = bootOptions[key];
+    for (const key of BOOT_FORWARD_OPTION_KEYS) {
+      if (Object.prototype.hasOwnProperty.call(bootOptions, key)) airOptions[key] = bootOptions[key];
     }
     if (precompiledRules !== undefined) airOptions.precompiledRules = precompiledRules;
     if (keyframesSidecar !== undefined) airOptions.keyframes = keyframesSidecar;
@@ -740,8 +849,9 @@ export function createWxEntry(options = {}) {
     airOptions.wx = wx;
     airOptions.html = html;
     airOptions.fontFamily = fontFamily;
-    // M186/M223: the single unified core is the only wasm boot source;
-    // standalone layout/font wasm options were retired and are rejected above.
+    // M186/M223/M323: the single unified core is the only wasm boot source;
+    // standalone layout/font wasm options were retired and fail closed as
+    // unknown options in validateBootGameOptions above.
     const explicitCoreWasmPath = bootOptions.coreWasmPackagePath !== undefined && bootOptions.coreWasmPackagePath !== null;
     airOptions.coreWasmPackagePath = explicitCoreWasmPath ? bootOptions.coreWasmPackagePath : WX_ENTRY_DEFAULT_CORE_WASM_PATH;
     let controller;
