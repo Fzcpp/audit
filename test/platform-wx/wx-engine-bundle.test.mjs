@@ -22,6 +22,7 @@ import {
   ENGINE_BUNDLE_PACKAGE_PATH,
   ENGINE_BUNDLE_SCHEMA_VERSION,
   ENGINE_BUNDLE_SUBPACKAGE_ROOT,
+  EngineBundleError,
   bundleEngine,
 } from '../../tools/wx-build/engine-bundle.mjs';
 import {
@@ -54,7 +55,6 @@ import {
 import { buildMinimalAir1BytesForTest } from './helpers.mjs';
 
 const AUDIT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
-const WASM_MAGIC = Uint8Array.from([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]);
 const ENGINE_ENTRY_REL = 'tools/wx-build/engine-entry.mjs';
 const MiB = 1024 * 1024;
 const MAIN_PACKAGE_HARD_LIMIT_BYTES = 4 * MiB;
@@ -245,15 +245,13 @@ function writeSemanticFixture(root) {
       'export const arrowExpr = (x) => x?.v ?? 9;',
       "export function scopeTempParam(x = (null ?? 'param-default')) { return x; }",
       'export function optionalCatch() { let hit = false; try { throw new Error("boom"); } catch { hit = true; } return hit; }',
-      'export const bigNeg = -9223372036854775808n;',
-      'export const bigPos = 9223372036854775807n;',
       "export default { name: 'default-main' };",
       '',
     ].join('\n'),
   });
 }
 
-test('M425 bundle: synthetic module graph downgrades ??/?./catch/bigint, is deterministic, ES2018-clean and semantically equivalent in a vm sandbox', () => {
+test('M425 bundle: synthetic module graph downgrades ??/?./catch, is deterministic, ES2018-clean and semantically equivalent in a vm sandbox', () => {
   withTempDir('audit-wx-engine-bundle-', (tmp) => {
     writeSemanticFixture(tmp);
     const first = bundleEngine({ cwd: tmp, entry: 'engine/main.mjs' });
@@ -282,7 +280,9 @@ test('M425 bundle: synthetic module graph downgrades ??/?./catch/bigint, is dete
     assert.ok(first.downgrades.nullishCoalescing > 0);
     assert.ok(first.downgrades.optionalChaining > 0);
     assert.ok(first.downgrades.optionalCatchBinding > 0);
-    assert.equal(first.downgrades.bigintLiteral, 2);
+    // M359: BigInt literals are rejected fail-closed (no BigInt(...) lowering is
+    // ever emitted); a BigInt-free fixture must report zero bigint downgrades.
+    assert.equal(first.downgrades.bigintLiteral, 0);
     assert.ok(first.modules.some((m) => m.downgrades.nullishCoalescing > 0));
     assert.ok(first.modules.some((m) => m.downgrades.optionalChaining > 0));
 
@@ -337,11 +337,8 @@ test('M425 bundle: synthetic module graph downgrades ??/?./catch/bigint, is dete
     assert.equal(ex.arrowExpr(null), 9);
     assert.equal(ex.arrowExpr({ v: 3 }), 3);
 
-    // ES2019 optional catch binding / ES2020 BigInt literal 语法降级（语义保留）。
+    // ES2019 optional catch binding 语法降级（语义保留）；BigInt 字面量按 M359 fail-closed 拒绝。
     assert.equal(ex.optionalCatch(), true);
-    assert.equal(typeof ex.bigNeg, 'bigint');
-    assert.equal(String(ex.bigNeg), '-9223372036854775808');
-    assert.equal(String(ex.bigPos), '9223372036854775807');
 
     // ESM 语义：默认/命名/命名空间导入、export * / export * as / re-export、循环依赖、重复依赖共享单实例。
     assert.equal(ex.def, 'default-value');
@@ -358,6 +355,22 @@ test('M425 bundle: synthetic module graph downgrades ??/?./catch/bigint, is dete
     assert.equal(ex.bump(), 1);
     assert.equal(ex.callCount(), 1, 'repeated imports must share one module instance');
     assert.equal(ex.method(), 'good-this');
+  });
+});
+
+test('M359 bundle: BigInt literals fail closed with WX_BUILD_ENGINE_UNSUPPORTED_SYNTAX (no BigInt(...) lowering is emitted)', () => {
+  withTempDir('audit-wx-engine-bigint-', (tmp) => {
+    writeFiles(tmp, {
+      'engine/main.mjs': 'export const bigNeg = -9223372036854775808n;\nexport const bigPos = 9223372036854775807n;\n',
+    });
+    assert.throws(
+      () => bundleEngine({ cwd: tmp, entry: 'engine/main.mjs' }),
+      (e) => e instanceof EngineBundleError
+        && e.code === 'WX_BUILD_ENGINE_UNSUPPORTED_SYNTAX'
+        && e.file === 'engine/main.mjs'
+        && /BigInt literal is not supported/.test(e.message),
+      'BigInt literal must fail closed with WX_BUILD_ENGINE_UNSUPPORTED_SYNTAX on engine/main.mjs',
+    );
   });
 });
 
@@ -452,7 +465,7 @@ test('M1491 bundle: cyclic ESM imports use late bindings (no TDZ snapshot at fac
   });
 });
 
-test('M1491 bundle: attachGlobalKey exposes the export namespace on globalThis/GameGlobal; default output stays byte-identical', () => {
+test('M1491/M359 bundle: attachGlobalKey exposes the export namespace on GameGlobal (no globalThis fallback); default output stays byte-identical', () => {
   withTempDir('audit-wx-engine-global-', (tmp) => {
     writeSimpleEngine(tmp);
     const plain = bundleEngine({ cwd: tmp, entry: 'engine/main.mjs' });
@@ -465,23 +478,36 @@ test('M1491 bundle: attachGlobalKey exposes the export namespace on globalThis/G
     assert.equal(attached.attachGlobalKey, ENGINE_BUNDLE_GLOBAL_KEY);
     assert.equal(plain.code.includes(ENGINE_BUNDLE_GLOBAL_KEY), false);
     assert.equal(attached.code.includes(ENGINE_BUNDLE_GLOBAL_KEY), true);
+    // M359: the attach shim targets GameGlobal only; it must not reference globalThis.
+    assert.equal(attached.code.includes('globalThis'), false, 'attach shim must not reference globalThis');
     assert.notEqual(attached.sha256, plain.sha256);
     assert.throws(() => bundleEngine({ cwd: tmp, entry: 'engine/main.mjs', attachGlobalKey: 'bad key' }), TypeError);
     assert.throws(() => bundleEngine({ cwd: tmp, entry: 'engine/main.mjs', attachGlobalKey: 42 }), TypeError);
     assert.throws(() => bundleEngine({ cwd: tmp, entry: 'engine/main.mjs', pruneBarrelExports: 'yes' }), TypeError);
 
-    const { sandbox, exports: ex } = loadBundleInLockedVm(attached.code);
-    assert.equal(ex.label, 'fallback');
-    assert.equal(sandbox[ENGINE_BUNDLE_GLOBAL_KEY], ex, 'global slot must reference the module export namespace');
-
-    // GameGlobal slot wins when present (WeChat game context).
+    // M359: the attach shim writes only GameGlobal (no globalThis fallback).
     const gameGlobal = {};
-    const withGG = loadBundleInLockedVm(attached.code, { GameGlobal: gameGlobal });
-    assert.equal(gameGlobal[ENGINE_BUNDLE_GLOBAL_KEY], withGG.exports);
+    const { sandbox, exports: ex } = loadBundleInLockedVm(attached.code, { GameGlobal: gameGlobal });
+    assert.equal(ex.label, 'fallback');
+    assert.equal(gameGlobal[ENGINE_BUNDLE_GLOBAL_KEY], ex, 'GameGlobal slot must reference the module export namespace');
+    assert.equal(
+      Object.prototype.hasOwnProperty.call(sandbox, ENGINE_BUNDLE_GLOBAL_KEY),
+      false,
+      'bundle must not attach to the vm global when GameGlobal is the target',
+    );
+
+    // Without GameGlobal (non-wx host) the bundle still executes and only exposes module.exports.
+    const noGameGlobal = loadBundleInLockedVm(attached.code);
+    assert.equal(noGameGlobal.exports.label, 'fallback');
+    assert.equal(
+      Object.prototype.hasOwnProperty.call(noGameGlobal.sandbox, ENGINE_BUNDLE_GLOBAL_KEY),
+      false,
+      'no globalThis fallback attach may exist',
+    );
   });
 });
 
-test('M1491/M232/M256 real engine bundle: AIR1 export surface, 104-module pruned closure (107 loaded), size bounds, ES2018 + scan clean, locked-vm load', () => {
+test('M1491/M232/M256/M355 real engine bundle: AIR1 export surface, 113-module pruned closure (116 loaded), size bounds, ES2018 + scan clean, locked-vm load', () => {
   const bundle = getRealEngineBundle();
   assert.equal(bundle.schemaVersion, ENGINE_BUNDLE_SCHEMA_VERSION);
   assert.equal(bundle.targetEcmaVersion, 2018);
@@ -495,14 +521,15 @@ test('M1491/M232/M256 real engine bundle: AIR1 export surface, 104-module pruned
   assert.ok(bundle.bytes < bundle.unminifiedBytes);
   // Phase E closure with Phase B runtime v2 emission (resolver statically
   // reaches style-record-v2-emit + style-record-v2 + style-side-tables-core;
-  // the validating/codec/schema side-table modules stay out of the graph):
-  // M256 re-pin: 107 loaded modules / 3 pure-barrel-only pruned / 104 bundled
-  // (closure growth from the M250 style resolver facade + M247-M251 kernel
-  // bridge modules already present on the base tree; verified identical on
-  // base 7ebb348 and this branch — not caused by the ABI v3 cutover).
-  assert.equal(bundle.loadedModuleCount, 107);
+  // rust-layout reaches ust1-codec, which in turn pulls the side-table
+  // validate + codec modules into the graph; the facade + schema modules stay
+  // out of the graph):
+  // M355 re-pin against the current M326/M341 build output: 116 loaded modules
+  // / 3 pure-barrel-only pruned / 113 bundled (M256 was 107/3/104; the graph
+  // growth comes from later src/** modules on this base, not from these tests).
+  assert.equal(bundle.loadedModuleCount, 116);
   assert.equal(bundle.prunedModuleCount, 3);
-  assert.equal(bundle.moduleCount, 104, `real engine closure must be 104 modules, got ${bundle.moduleCount}`);
+  assert.equal(bundle.moduleCount, 113, `real engine closure must be 113 modules, got ${bundle.moduleCount}`);
   assert.equal(bundle.attachGlobalKey, ENGINE_BUNDLE_GLOBAL_KEY);
 
   // Budget: engine bundle is the audit-engine normal subpackage root game.js.
@@ -538,10 +565,15 @@ test('M1491/M232/M256 real engine bundle: AIR1 export surface, 104-module pruned
     'src/air-kernel-core/capability-router.mjs',
     'src/air-font/font-shaper.mjs',
     'src/air-font/font-core-adapter.mjs',
-    // Phase B runtime emission: resolver -> emitter -> core (validate/codec/schema excluded below).
+    // Phase B runtime emission: resolver -> emitter -> core; rust-layout ->
+    // ust1-codec -> side-table validate + codec (all reachable from the AIR1
+    // runtime graph). The facade + schema modules stay out (below).
     'src/air-style/style-record-v2-emit.mjs',
     'src/air-contracts/style-record-v2.mjs',
     'src/air-contracts/style-side-tables-core.mjs',
+    'src/air-contracts/ust1-codec.mjs',
+    'src/air-contracts/style-side-tables-validate.mjs',
+    'src/air-contracts/style-side-tables-codec.mjs',
   ]) {
     assert.ok(byPath.has(rel), `real engine closure must include ${rel}`);
   }
@@ -566,11 +598,10 @@ test('M1491/M232/M256 real engine bundle: AIR1 export surface, 104-module pruned
     'src/air-contracts/validate.mjs',
     'src/air-contracts/side-records.mjs',
     'src/gpu-uploader/renderer-stats.mjs',
-    // Phase B split: validation/codec/schema stay out of the runtime graph
-    // (emitter reaches only style-side-tables-core; facade/codec/validate/schema are tools/tests only).
+    // Phase B split: the style-side-tables facade + declarative schema stay out
+    // of the runtime graph (the facade/schema are tools/tests only; the runtime
+    // reaches style-side-tables-core, plus validate + codec via ust1-codec).
     'src/air-contracts/style-side-tables.mjs',
-    'src/air-contracts/style-side-tables-validate.mjs',
-    'src/air-contracts/style-side-tables-codec.mjs',
     'src/air-contracts/style-side-tables-schema.mjs',
   ]) {
     assert.equal(byPath.has(rel), false, `M1491 engine closure must not include ${rel}`);
@@ -585,8 +616,15 @@ test('M1491/M232/M256 real engine bundle: AIR1 export surface, 104-module pruned
   assert.equal(/new\s+Function\s*\(/.test(bundle.code), false);
   assert.equal(bundle.code.includes('require("node:'), false);
 
-  const { sandbox, exports: ex } = loadBundleInLockedVm(bundle.code);
-  assert.equal(sandbox[ENGINE_BUNDLE_GLOBAL_KEY], ex);
+  // M359: the attach shim targets GameGlobal only (no globalThis fallback).
+  const gameGlobal = {};
+  const { sandbox, exports: ex } = loadBundleInLockedVm(bundle.code, { GameGlobal: gameGlobal });
+  assert.equal(gameGlobal[ENGINE_BUNDLE_GLOBAL_KEY], ex, 'GameGlobal slot must reference the module export namespace');
+  assert.equal(
+    Object.prototype.hasOwnProperty.call(sandbox, ENGINE_BUNDLE_GLOBAL_KEY),
+    false,
+    'real engine bundle must not attach to the vm global when GameGlobal is the target',
+  );
   for (const name of [
     'createWxEntry',
     'createWxAirBoot',
@@ -802,8 +840,12 @@ test('M1491 CLI/parse: --engine-entry/--engine-bundle aliases, --template-html, 
     const templateHost = path.join(tmp, 'game.html');
     fs.writeFileSync(templateHost, '<html><body><div id="x">CLI</div></body></html>');
     const single = parseBuildWxArgs(['--synthetic', '--wasm', 'h.wasm', '--wasm-out', 'k.wasm.br']);
-    assert.equal(single.wasmSource, 'h.wasm', 'M288 single --wasm fields stay strings');
-    assert.equal(single.wasmUrl, 'k.wasm.br');
+    // M341: the M288 single-value wasmSource/wasmUrl compat aliases are retired;
+    // parseBuildWxArgs exposes only the repeatable array fields.
+    assert.deepEqual(single.wasmSources, ['h.wasm']);
+    assert.deepEqual(single.wasmUrls, ['k.wasm.br']);
+    assert.equal(Object.prototype.hasOwnProperty.call(single, 'wasmSource'), false, 'retired single wasmSource alias must not be exposed');
+    assert.equal(Object.prototype.hasOwnProperty.call(single, 'wasmUrl'), false, 'retired single wasmUrl alias must not be exposed');
     const dual = parseBuildWxArgs([
       '--synthetic',
       '--wasm', layout,
@@ -828,7 +870,10 @@ test('M1491 CLI/parse: --engine-entry/--engine-bundle aliases, --template-html, 
     const usage = usageText();
     assert.equal(usage.includes('shared/audit-engine.js'), false, 'usage must not document the retired shared/audit-engine.js path');
     assert.ok(usage.includes('--wasm may be REPEATED'), 'usage must document repeatable --wasm');
-    assert.ok(usage.includes('single --wasm keeps the M288 semantics'));
+    // M341 retired the M288 single-value wasmSource/wasmUrl aliases and made the
+    // engine-bundle + canonical core build the default; --probe-only is explicit.
+    assert.ok(usage.includes('the single-value wasmSource/wasmUrl M288 compat'), 'usage must document the retired single-value wasm aliases');
+    assert.ok(usage.includes('--probe-only'), 'usage must document the explicit probe-only build flag');
     assert.ok(usage.includes('audit-engine/game.js'));
     assert.equal(usage.includes('audit-wasm/audit_layout_kernel.wasm'), false, 'usage must not document the retired legacy pair');
     assert.ok(usage.includes('audit-wasm/audit_core.wasm'));
@@ -948,21 +993,19 @@ test('M1491 guards/fail-closed: reserved subpackage paths, wasm/font collisions,
       'templates/good.html': '<html><body><p>ok</p></body></html>',
     });
 
-    const dupDir = path.join(tmp, 'assets2');
-    fs.mkdirSync(dupDir, { recursive: true });
-    const dupLayout = path.join(dupDir, 'probe_layout.wasm');
-    fs.writeFileSync(dupLayout, Uint8Array.from([...WASM_MAGIC, 0x02]));
+    const coreDist = path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist-v3', 'audit_core.wasm');
 
     const cases = [
       [{ wasmSources: [layout], wasmUrls: ['shared/kernel.wasm'] }, 'WX_BUILD_INVALID_WASM_URL'],
       [{ wasmSources: [layout], wasmUrls: ['audit-engine/game.js'] }, 'WX_BUILD_INVALID_WASM_URL'],
-      [{ wasmUrl: 'shared/kernel.wasm' }, 'WX_BUILD_INVALID_WASM_URL'],
       [{ fontSource: font, fontPath: 'shared/audit-engine.js' }, 'WX_BUILD_INVALID_FONT_PATH'],
       [{ fontPath: 'shared/ui.ttf' }, 'WX_BUILD_INVALID_FONT_PATH'],
       [{ wasmSources: [layout, font], wasmUrls: ['only-one.wasm'] }, 'WX_BUILD_INVALID_WASM_URL'],
-      [{ wasmSources: [layout, dupLayout] }, 'WX_BUILD_INVALID_ASSET_DEST'],
-      [{ wasmSources: [layout], wasmUrls: ['asset.wasm'], fontSource: font, fontPath: 'asset.wasm' }, 'WX_BUILD_INVALID_ASSET_DEST'],
-      [{ wasmSources: [path.join(tmp, 'assets', 'missing.wasm')] }, 'WX_BUILD_ASSET_NOT_FOUND'],
+      // M326 canonical allowlist: only the canonical core pair may be staged, so
+      // destination collisions are exercised through the canonical core + fontAssets.
+      [{ wasmSources: [coreDist, coreDist] }, 'WX_BUILD_INVALID_ASSET_DEST'],
+      [{ fontAssets: [{ bytes: Uint8Array.from([1, 2]), fileName: 'dup.faf1' }, { bytes: Uint8Array.from([3, 4]), fileName: 'dup.faf1' }] }, 'WX_BUILD_INVALID_ASSET_DEST'],
+      [{ wasmSources: [path.join(tmp, 'assets', 'audit_core.wasm')] }, 'WX_BUILD_ASSET_NOT_FOUND'],
       [{ engineEntry: 'engine/nope.mjs' }, 'WX_BUILD_ENGINE_ENTRY_NOT_FOUND'],
       [{ engineEntry: 'bad/missing-import.mjs' }, 'WX_BUILD_ENGINE_MODULE_NOT_FOUND'],
       [{ engineEntry: 'bad/bare-import.mjs' }, 'WX_BUILD_ENGINE_UNSUPPORTED_IMPORT'],
@@ -983,6 +1026,19 @@ test('M1491 guards/fail-closed: reserved subpackage paths, wasm/font collisions,
         `expected ${code} for ${JSON.stringify(extra)}`,
       );
       assertUnchanged(code);
+    }
+
+    // M341: retired single-value M288 wasm options fail closed as unknown wasm options.
+    for (const legacyOpts of [
+      { wasmUrl: 'shared/kernel.wasm' },
+      { wasmSource: layout },
+    ]) {
+      assert.throws(
+        () => buildWxPackage({ cwd: tmp, synthetic: true, gameId: 'audit-smoke', outDir: outRel, ...legacyOpts }),
+        isCode('WX_BUILD_INVALID_AUDIT_WASM'),
+        `expected WX_BUILD_INVALID_AUDIT_WASM for ${JSON.stringify(legacyOpts)}`,
+      );
+      assertUnchanged('legacy-wasm-option');
     }
 
     // Fresh directory failures leave no partial output.
@@ -1029,11 +1085,17 @@ test('M1491 --force/marker: engine subpackages respect unmarked-dir guard, prese
     const firstEngine = fs.readFileSync(path.join(outAbs, 'audit-engine', 'game.js'), 'utf8');
     const marker = fs.readFileSync(path.join(outAbs, WX_BUILD_MARKER_FILE), 'utf8');
 
-    // Marked rebuild without engine bundle: stale audit-engine dir is cleared, unknown files kept.
-    const noEngine = buildWxPackage({ cwd: tmp, synthetic: true, gameId: 'second-game', outDir: outRel });
+    // M341: a rebuild without an engine bundle is the explicit probe-only build
+    // (options.probeOnly / --probe-only); stale audit-engine + audit-wasm dirs
+    // are cleared, unknown files kept.
+    const noEngine = buildWxPackage({ cwd: tmp, synthetic: true, gameId: 'second-game', outDir: outRel, probeOnly: true });
     assert.equal(noEngine.gate.pass, true);
+    assert.equal(noEngine.buildInfo.buildMode, 'probe-only');
+    assert.equal(noEngine.buildInfo.probeOnly, true);
+    assert.equal(noEngine.buildInfo.auditWasm.stagingMode, 'none');
     assert.equal(fs.existsSync(path.join(outAbs, 'games', 'audit-smoke')), false);
     assert.equal(fs.existsSync(path.join(outAbs, 'audit-engine')), false, 'stale audit-engine subpackage must be cleared on rebuild');
+    assert.equal(fs.existsSync(path.join(outAbs, 'audit-wasm')), false, 'stale audit-wasm subpackage must be cleared on probe-only rebuild');
     assert.equal(noEngine.buildInfo.engineBundle, undefined);
     assert.equal(fs.readFileSync(path.join(outAbs, 'user-data.txt'), 'utf8'), 'do-not-delete');
     assert.equal(fs.readFileSync(path.join(outAbs, WX_BUILD_MARKER_FILE), 'utf8'), marker);
