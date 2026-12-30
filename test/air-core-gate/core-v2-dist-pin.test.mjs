@@ -24,10 +24,14 @@
 // pseudo-element slice (node kind 2 ::before/::after, item words 68/69,
 // role 8, feature codes 25..28; render stays 52 `air_render_*`): no export
 // drift (159 / 156 / ABI 2 / 0xffe).
+// M267 rebuilt all three profiles against the M262 render-plan S2a kernel
+// (mirror reattach contract, halo semantics and feature-gated cfg(abi-v2)
+// clip-shape attachment to pseudo/text/descendant items; render stays 52
+// `air_render_*`): no export drift (159 / 156 / ABI 2 / 0xffe).
 // The committed v1
 // dist/ artifact stays the default profile (112 exports / 109 functions /
-// ABI 1 / caps 0x7e; M227, M224, M234, M239, M244, M251, M257 and M261
-// rebuilt both profiles together from the same base, v1 export surface
+// ABI 1 / caps 0x7e; M227, M224, M234, M239, M244, M251, M257, M261 and
+// M267 rebuilt both profiles together from the same base, v1 export surface
 // unchanged).
 //
 // `tools/air-core-gate/core-gate.mjs` and `src/air-kernel-core/core-loader.mjs`

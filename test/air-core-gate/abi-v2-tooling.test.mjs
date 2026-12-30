@@ -16,6 +16,11 @@
 // three profiles against the M258 render-plan pseudo-element slice (node
 // kind 2 ::before/::after, item words 68/69, role 8, feature codes 25..28):
 // export surfaces again unchanged (render-plan 43 / 52 / 55 under v1/v2/v3).
+// M267 rebuilt all three profiles against the M262 render-plan S2a kernel
+// (mirror reattach contract, halo semantics and feature-gated cfg(abi-v2)
+// clip-shape attachment to pseudo/text/descendant items via
+// WalkCtx.inherited_clip_shape): export surfaces again unchanged
+// (render-plan 43 / 52 / 55 under v1/v2/v3).
 //
 // Covers the M199 §7-§8 dual-artifact compatibility window (C1):
 //   - verify-wasm.mjs --abi 1|2 expected tables (v1 112 exports / abi 1 /
