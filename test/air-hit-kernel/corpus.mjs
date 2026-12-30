@@ -210,6 +210,173 @@ export const NAMED_SCENES = Object.freeze([
   },
 ]);
 
+export function boxEdgeProbes(specNodes) {
+  const probes = [];
+  for (const n of specNodes) {
+    for (const b of (n.boxes ?? [])) {
+      const x = Math.fround(b.x);
+      const y = Math.fround(b.y);
+      const w = Math.fround(b.w);
+      const h = Math.fround(b.h);
+      probes.push(
+        [x + w / 2, y + h / 2],
+        [x + w * 0.25, y + h * 0.25],
+        [x + w * 0.75, y + h * 0.75],
+        [x - 5, y + h / 2],
+        [x - w * 0.75, y + h / 2],
+        [x + w + 5, y + h / 2],
+        [x + w * 1.75, y + h / 2],
+        [x + w / 2, y - 5],
+        [x + w / 2, y - h * 0.25],
+        [x + w / 2, y + h + 5],
+        [x + w / 2, y + h * 1.75],
+        [x + w - 0.5, y + h / 2],
+        [x + w - 0.5, y + h - 0.5],
+        [x + 0.5, y + 0.5],
+      );
+    }
+  }
+  return probes;
+}
+
+/**
+ * M277 parity gap scenes: kernel-vs-oracle edge semantics closed in the
+ * audit-hit-kernel (unresolved transform-origin fallback, sub-1e-12 transform
+ * values, StyleRecord word-110 TRANSFORM_REF context, layout localMatrix
+ * precedence, f32-rounded wire values, negative/mixed radius longhands).
+ * Kept separate from NAMED_SCENES so the production adapter parity suite
+ * (which runs against the committed core artifact until the next core rebuild)
+ * keeps its frozen corpus.
+ */
+export const GAP_SCENES = Object.freeze([
+  {
+    name: 'gap-origins',
+    title: 'unresolved/invalid transform-origin tokens fall back to center; exponent/percent precision',
+    nodes: [
+      { id: 'under', parent: null, style: {}, boxes: [box(0, 0, 900, 400)] },
+      { id: 'calc', parent: 'under', style: { transform: { matrix: [2, 0, 0, 2, 0, 0], origin: 'calc(10px)' } }, boxes: [box(0, 0, 40, 20)] },
+      { id: 'em', parent: 'under', style: { transform: { matrix: [2, 0, 0, 2, 0, 0], origin: '10em 50%' } }, boxes: [box(100, 0, 40, 20)] },
+      { id: 'bogus', parent: 'under', style: { transform: { matrix: [2, 0, 0, 2, 0, 0], origin: 'bogus bogus' } }, boxes: [box(200, 0, 40, 20)] },
+      { id: 'wrongAxis', parent: 'under', style: { transform: { matrix: [2, 0, 0, 2, 0, 0], origin: ['top', 'left'] } }, boxes: [box(300, 0, 40, 20)] },
+      { id: 'empty', parent: 'under', style: { transform: { matrix: [2, 0, 0, 2, 0, 0], origin: ['', ''] } }, boxes: [box(400, 0, 40, 20)] },
+      { id: 'nullAxis', parent: 'under', style: { transform: { matrix: [2, 0, 0, 2, 0, 0], origin: [null, 'center'] } }, boxes: [box(500, 0, 40, 20)] },
+      { id: 'nanAxis', parent: 'under', style: { transform: { matrix: [2, 0, 0, 2, 0, 0], origin: [NaN, 5] } }, boxes: [box(600, 0, 40, 20)] },
+      { id: 'infAxis', parent: 'under', style: { transform: { matrix: [2, 0, 0, 2, 0, 0], origin: [Infinity, 0] } }, boxes: [box(700, 0, 40, 20)] },
+      { id: 'expPx', parent: 'under', style: { transform: { matrix: [2, 0, 0, 2, 0, 0], origin: ['1e2px', '50%'] } }, boxes: [box(0, 100, 40, 20)] },
+      { id: 'expPct', parent: 'under', style: { transform: { matrix: [2, 0, 0, 2, 0, 0], origin: ['1e2%', '50%'] } }, boxes: [box(100, 100, 40, 20)] },
+      { id: 'pctPrec', parent: 'under', style: { transform: { matrix: [2, 0, 0, 2, 0, 0], origin: '33.3% 66.6%' } }, boxes: [box(200, 100, 40, 20)] },
+      { id: 'fracPx', parent: 'under', style: { transform: { matrix: [1, 0.5, 0.25, 1, 0, 0], origin: [0.1, 19.9] } }, boxes: [box(300, 100, 40, 20)] },
+      { id: 'topSingle', parent: 'under', style: { transform: { matrix: [2, 0, 0, 2, 0, 0], origin: 'top' } }, boxes: [box(400, 100, 40, 20)] },
+      { id: 'negPx', parent: 'under', style: { transform: { matrix: [2, 0, 0, 2, 0, 0], origin: [-5, '100%'] } }, boxes: [box(500, 100, 40, 20)] },
+      { id: 'topLeft', parent: 'under', style: { transform: { matrix: [2, 0, 0, 2, 0, 0], origin: '0 0' } }, boxes: [box(600, 100, 40, 20)] },
+      { id: 'bottomRight', parent: 'under', style: { transform: { matrix: [2, 0, 0, 2, 0, 0], origin: 'right bottom' } }, boxes: [box(700, 100, 40, 20)] },
+    ],
+  },
+  {
+    name: 'gap-tiny-values',
+    title: 'sub-1e-12 transform values are preserved (no epsilon zeroing)',
+    nodes: [
+      { id: 'under', parent: null, style: {}, boxes: [box(0, 0, 500, 300)] },
+      { id: 'tinyTx', parent: 'under', style: { transform: { matrix: [1, 0, 0, 1, 1e-13, 0] } }, boxes: [box(0, 0, 100, 100)] },
+      { id: 'tinyPct', parent: 'under', style: { transform: { matrix: [1, 0, 0, 1, 0, 0], pctW: [1e-13, 0] } }, boxes: [box(120, 0, 100, 100)] },
+      { id: 'identity', parent: 'under', style: { transform: { matrix: [1, 0, 0, 1, 0, 0] } }, boxes: [box(240, 0, 100, 100)] },
+    ],
+    probes: [
+      [100, 50], [0, 50], [99.5, 50], [220, 50], [120, 50], [219.5, 50],
+      [340, 50], [240, 50], [339.5, 50], [350, 50], [130, 50], [250, 50],
+    ],
+  },
+  {
+    name: 'gap-radius-negative-mixed',
+    title: 'per-corner radius longhands clamp negative corners; f32 radii; overlap scaling',
+    nodes: [
+      { id: 'under', parent: null, style: {}, boxes: [box(0, 0, 500, 300)] },
+      { id: 'mixed', parent: 'under', style: { radius: [-30, 20, 0, 0] }, boxes: [box(0, 0, 100, 100)] },
+      { id: 'negAll', parent: 'under', style: { radius: -30 }, boxes: [box(120, 0, 100, 100)] },
+      { id: 'frac', parent: 'under', style: { radius: 33.333333333333336 }, boxes: [box(240, 0, 100, 100)] },
+      { id: 'overlap', parent: 'under', style: { radius: [80, 80, 80, 80] }, boxes: [box(0, 120, 100, 50)] },
+      { id: 'corners', parent: 'under', style: { radius: [10, 20, 30, 40] }, boxes: [box(120, 120, 100, 100)] },
+    ],
+    probes: [
+      [98, 3], [95, 2], [98, 10], [50, 50], [2, 98], [98, 98], [2, 2], [1, 1],
+      [217, 3], [215, 2], [218, 98], [120, 0], [219, 0], [120, 100],
+      [339, 3], [341, 10], [340, 50], [290, 50],
+      [50, 121], [50, 124], [52, 126], [0, 120], [100, 170], [50, 169],
+      [123, 122], [128, 128], [129, 125], [123, 216], [128, 214], [216, 216], [214, 214], [218, 121], [120, 219],
+    ],
+  },
+  {
+    name: 'gap-transform-ref-context',
+    title: 'StyleRecord word 110 TRANSFORM_REF present forms a stacking context; 0/AUX_NONE does not',
+    nodes: [
+      { id: 'body', parent: null, style: {}, boxes: [box(0, 0, 200, 200)] },
+      { id: 'ctxA', parent: 'body', style: { position: 'relative', transformRef: 1 }, boxes: [box(0, 0, 100, 100)] },
+      { id: 'kidA', parent: 'ctxA', style: { position: 'relative', zIndex: 10 }, boxes: [box(0, 0, 100, 100)] },
+      { id: 'sibA', parent: 'body', style: { position: 'relative', zIndex: 5 }, boxes: [box(0, 0, 100, 100)] },
+      { id: 'ctxB', parent: 'body', style: { position: 'relative', transformRef: 0 }, boxes: [box(0, 100, 100, 100)] },
+      { id: 'kidB', parent: 'ctxB', style: { position: 'relative', zIndex: 10 }, boxes: [box(0, 100, 100, 100)] },
+      { id: 'sibB', parent: 'body', style: { position: 'relative', zIndex: 5 }, boxes: [box(0, 100, 100, 100)] },
+      { id: 'ctxC', parent: 'body', style: { position: 'relative', transformRef: 0xffffffff }, boxes: [box(100, 100, 100, 100)] },
+      { id: 'kidC', parent: 'ctxC', style: { position: 'relative', zIndex: 10 }, boxes: [box(100, 100, 100, 100)] },
+      { id: 'sibC', parent: 'body', style: { position: 'relative', zIndex: 5 }, boxes: [box(100, 100, 100, 100)] },
+    ],
+    probes: [[10, 10], [10, 110], [110, 110], [50, 50], [50, 150], [150, 150]],
+  },
+  {
+    name: 'gap-local-matrix-precedence',
+    title: 'layout localMatrix wins over style transform (oracle nodeOwnTransform precedence)',
+    nodes: [
+      { id: 'under', parent: null, style: {}, boxes: [box(0, 0, 500, 200)] },
+      { id: 'both', parent: 'under', style: { transform: { matrix: [3, 0, 0, 3, 0, 0] } }, localMatrix: { matrix: [1, 0, 0, 1, 20, 10] }, boxes: [box(0, 0, 100, 100)] },
+      { id: 'styleOnly', parent: 'under', style: { transform: { matrix: [2, 0, 0, 2, 0, 0] } }, boxes: [box(150, 0, 50, 50)] },
+      { id: 'localOnly', parent: 'under', style: {}, localMatrix: { matrix: [1, 0, 0, 1, -20, 10] }, boxes: [box(280, 0, 50, 50)] },
+    ],
+    probes: [
+      [30, 20], [5, 5], [150, 50], [115, 5], [110, 5], [20, 10], [120, 110], [10, 10],
+      [130, 10], [180, 10], [120, 10], [225, 50], [230, 10], [240, 30], [250, 60], [269, 10],
+    ],
+  },
+  {
+    name: 'gap-opacity-f32',
+    title: 'opacity wire f32 rounding decides stacking-context formation (oracle mirror)',
+    nodes: [
+      { id: 'body', parent: null, style: {}, boxes: [box(0, 0, 200, 200)] },
+      { id: 'ctxA', parent: 'body', style: { opacity: 0.9999999999 }, boxes: [box(0, 0, 100, 100)] },
+      { id: 'kidA', parent: 'ctxA', style: { position: 'relative', zIndex: 10 }, boxes: [box(0, 0, 100, 100)] },
+      { id: 'sibA', parent: 'body', style: { position: 'relative', zIndex: 5 }, boxes: [box(0, 0, 100, 100)] },
+      { id: 'ctxB', parent: 'body', style: { opacity: 0.999 }, boxes: [box(0, 100, 100, 100)] },
+      { id: 'kidB', parent: 'ctxB', style: { position: 'relative', zIndex: 10 }, boxes: [box(0, 100, 100, 100)] },
+      { id: 'sibB', parent: 'body', style: { position: 'relative', zIndex: 5 }, boxes: [box(0, 100, 100, 100)] },
+    ],
+    probes: [[10, 10], [10, 110], [50, 50], [50, 150]],
+  },
+  {
+    name: 'gap-misc',
+    title: 'transformed root, contents root, zero-size clips, multi-box clip adoption, text root',
+    nodes: [
+      { id: 'troot', parent: null, style: { transform: { matrix: [2, 0, 0, 2, 0, 0] } }, boxes: [box(0, 0, 50, 50)] },
+      { id: 'clipper', parent: null, style: {}, boxes: [box(100, 0, 100, 100, [150, 25, 50, 50])] },
+      { id: 'zeroW', parent: 'clipper', style: {}, boxes: [box(100, 0, 100, 100, [120, 20, 0, 80])] },
+      { id: 'zeroH', parent: 'clipper', style: {}, boxes: [box(100, 0, 100, 100, [120, 20, 80, 0])] },
+      { id: 'multiBox', parent: null, style: {}, boxes: [box(250, 0, 50, 50), box(320, 0, 50, 50, [320, 0, 50, 50])] },
+      { id: 'emptyBox', parent: null, style: {}, boxes: [box(250, 100, 0, 0)] },
+      { id: 'contentsRoot', parent: null, style: { display: 'contents' }, boxes: [box(0, 100, 100, 100)] },
+      { id: 'contentsKid', parent: 'contentsRoot', style: {}, boxes: [box(10, 110, 40, 40)] },
+      { id: 'textRoot', parent: null, kind: 'text', boxes: [box(10, 200, 40, 40)] },
+      { id: 'commentRoot', parent: null, kind: 'comment' },
+    ],
+    probes: [
+      [25, 25], [5, 5], [49.5, 49.5], [60, 25], [99, 99], [0, 0],
+      [160, 25], [175, 50], [199, 74], [149, 25], [150, 25], [200, 75],
+      [275, 25], [345, 25], [319, 25], [320, 25], [369, 49], [270, 25],
+      [250, 100], [30, 130], [5, 105], [80, 160], [30, 220], [60, 220],
+    ],
+  },
+].map((scene) => ({
+  ...scene,
+  probes: scene.probes && scene.probes.length > 0 ? scene.probes : boxEdgeProbes(scene.nodes),
+})));
+
 export function makeRng(seed) {
   let s = seed >>> 0;
   return () => {

@@ -14,7 +14,9 @@
 //!   is composed with the resolved transform-origin anchor
 //!   `D = T(box.x + origin.x, box.y + origin.y) * M * T(-(...))`, matching
 //!   `composeCssTransformMatrix` in `src/air-contracts/transform-parse.mjs`.
-//!   Unset origin units resolve like `center` (50% 50%, CSS default).
+//!   Unset origin units resolve like `center` (50% 50%, CSS default);
+//!   unresolved tokens (unit 6) fall back to the box center too, matching the
+//!   hit oracle's `parseCssTransformOrigin` fallback.
 //! - `ORIGIN_PRESENT` clear: the row is a scene-graph `localMatrix` chain
 //!   (`composesChildren = true`): the raw matrix (percent translate resolved
 //!   against the primary box) applies without origin composition and
@@ -25,7 +27,7 @@
 //!   render's M947 paint-rect contract.
 
 use crate::geometry::Rect;
-use crate::{canon_zero, clean_epsilon, f32_word_to_f64, STATUS_HIT1_BAD_ROW, STATUS_HIT1_NON_FINITE_GEOMETRY};
+use crate::{canon_zero, f32_word_to_f64, STATUS_HIT1_BAD_ROW, STATUS_HIT1_NON_FINITE_GEOMETRY};
 
 pub const TRANSFORM_STRIDE_U32: usize = 20;
 
@@ -181,10 +183,11 @@ pub fn decode_transform(row: &[u32]) -> Result<HitTransformRow, u32> {
     })
 }
 
-/// Clean a resolved matrix: values with `|v| < 1e-12` become 0, `-0` -> `+0`.
+/// Canonicalize `-0` to `+0` across a resolved matrix (`matrixFromSix` /
+/// `applyCssTransformPercent` contract: no epsilon zeroing).
 fn clean_matrix(mut m: Matrix6) -> Matrix6 {
     for v in m.iter_mut() {
-        *v = clean_epsilon(*v);
+        *v = canon_zero(*v);
     }
     m
 }
@@ -194,8 +197,9 @@ fn is_finite_matrix(m: &Matrix6) -> bool {
 }
 
 /// Resolve percentage translation against the primary box: render's
-/// `resolve_matrix` contract (`tx += (wx*W + hx*H)/100`, same for `ty`) plus
-/// epsilon cleaning matching JS `cleanEpsilon`.
+/// `resolve_matrix` contract (`tx += (wx*W + hx*H)/100`, same for `ty`) with
+/// `-0` canonicalized to `+0` and no epsilon zeroing, matching the hit
+/// oracle's record path (`applyCssTransformPercent` / `matrixFromSix`).
 pub fn resolve_row_matrix(row: &HitTransformRow, box_w: f64, box_h: f64) -> Option<Matrix6> {
     let w = if box_w.is_finite() { box_w } else { 0.0 };
     let h = if box_h.is_finite() { box_h } else { 0.0 };
@@ -211,12 +215,14 @@ pub fn resolve_row_matrix(row: &HitTransformRow, box_w: f64, box_h: f64) -> Opti
 }
 
 /// Resolve one origin axis token to px relative to the box top-left
-/// (render `resolveOriginAxisPx` grammar: 0 unset = 50%, 1 px, 2 percent,
-/// 3 center, 4 start, 5 end, 6 unresolved -> 0).
+/// (render row grammar: 0 unset = 50%, 1 px, 2 percent, 3 center,
+/// 4 start, 5 end, 6 unresolved length / wrong-axis keyword -> 50% center,
+/// matching the hit oracle's `parseCssTransformOrigin` fallback to the box
+/// center rather than top-left).
 pub fn origin_axis_px(axis: &OriginAxis, base: f64) -> f64 {
     let base = crate::finite_or(base, 0.0).max(0.0);
     let v = match axis.unit {
-        ORIGIN_UNIT_UNSET | ORIGIN_UNIT_CENTER => base * 0.5,
+        ORIGIN_UNIT_UNSET | ORIGIN_UNIT_CENTER | ORIGIN_UNIT_UNRESOLVED => base * 0.5,
         ORIGIN_UNIT_PX => {
             if axis.value.is_finite() {
                 axis.value
@@ -233,7 +239,7 @@ pub fn origin_axis_px(axis: &OriginAxis, base: f64) -> f64 {
         }
         ORIGIN_UNIT_START => 0.0,
         ORIGIN_UNIT_END => base,
-        _ => 0.0,
+        _ => base * 0.5,
     };
     canon_zero(v)
 }

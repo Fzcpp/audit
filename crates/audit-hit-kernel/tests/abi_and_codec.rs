@@ -637,6 +637,12 @@ fn transform_row_negative_matrix() {
     w[base.transform_word(0, 11)] = 7;
     expect_err(&w, STATUS_HIT1_BAD_ROW, "origin unit 7");
 
+    // Origin unit 6 (unresolved token -> box center) is a valid unit code.
+    let mut w = base.words.clone();
+    w[base.transform_word(0, 11)] = 6;
+    w[base.transform_word(0, 13)] = 6;
+    assert!(decode_scene(&w).is_ok(), "origin unit 6 accepted");
+
     let mut w = base.words.clone();
     w[base.transform_word(0, 12)] = f32::NAN.to_bits();
     expect_err(&w, STATUS_HIT1_NON_FINITE_GEOMETRY, "origin value NaN");

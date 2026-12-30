@@ -11,6 +11,20 @@
  * and an equivalent explicit plain-object JS style; a node without `style`
  * gets no style row and `styleOf(node) === null`, so both sides inherit
  * ancestor pointer-events/visibility exactly like the oracle.
+ *
+ * M277 wire mirroring rules (the JS mirror must see the same values the kernel
+ * decodes from HIT1):
+ *   - f32-rounded wire values: boxes, clip, transform matrix/pct, baked shift,
+ *     numeric/px/% origin tokens, opacity, radius (per-corner longhands);
+ *   - probe points are f32-rounded (the wasm `air_hit_test(x, y)` ABI);
+ *   - StyleRecord word 110 TRANSFORM_REF presence is modelled as an identity
+ *     transform object on the plain-object style (stacking context without
+ *     geometry, matching `readRecordStyleInfo` hasTransform);
+ *   - layout `localMatrix` wins over `style.transform` in both the HIT1 row
+ *     selection and the JS mirror (oracle `nodeOwnTransform` precedence);
+ *   - unresolved origin tokens (em/rem/vw/vh/calc/wrong-axis/empty/non-finite)
+ *     encode the kernel's unresolved unit 6, which resolves to the box center
+ *     exactly like the oracle's `parseCssTransformOrigin` fallback.
  */
 
 import { encodeStyleRecordV2 } from '../../src/air-contracts/style-record-v2.mjs';
@@ -120,10 +134,30 @@ const VISIBILITY_CODE = Object.freeze({ visible: 0, hidden: 1, collapse: 2 });
 const POINTER_EVENTS_CODE = Object.freeze({ auto: 0, none: 1 });
 const REV1_TEXT_OVERFLOW_CODE = Object.freeze({ clip: 1, ellipsis: 2 });
 
-const ORIGIN_AXIS_NUMBER_RE = /^([+-]?(?:\d+\.?\d*|\.\d+))(px|%)?$/;
+const ORIGIN_AXIS_NUMBER_RE = /^([+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)(px|em|rem|vw|vh|%)?$/i;
+
+function froundOriginToken(token) {
+  if (typeof token === 'number') return Math.fround(token);
+  if (typeof token !== 'string') return token;
+  const t = token.trim().toLowerCase();
+  const m = ORIGIN_AXIS_NUMBER_RE.exec(t);
+  if (!m) return token;
+  const unit = m[2] ? m[2].toLowerCase() : 'px';
+  if (unit !== 'px' && unit !== '%') return token;
+  const v = Number(m[1]);
+  if (!Number.isFinite(v)) return token;
+  const fv = Math.fround(v);
+  if (!Number.isFinite(fv)) return token;
+  return unit === '%' ? `${String(fv)}%` : String(fv);
+}
 
 /** Normalize a transform-origin token to `{ x, y }` (string/number values). */
 export function normalizeOriginToken(raw) {
+  const out = normalizeOriginTokenRaw(raw);
+  return { x: froundOriginToken(out.x), y: froundOriginToken(out.y) };
+}
+
+function normalizeOriginTokenRaw(raw) {
   if (raw === null || raw === undefined) return { x: '50%', y: '50%' };
   if (typeof raw === 'string') {
     const tokens = raw.trim().split(/[\s,]+/).filter((t) => t !== '');
@@ -177,7 +211,12 @@ export function encodeOriginAxis(token, axis) {
   if (!m) return { unit: 6, value: 0 };
   const v = Number(m[1]);
   if (!Number.isFinite(v)) return { unit: 6, value: 0 };
-  return { unit: (!m[2] || m[2] === 'px') ? 1 : 2, value: v };
+  const unitText = m[2] ? m[2].toLowerCase() : 'px';
+  if (unitText === 'px') return { unit: 1, value: v };
+  if (unitText === '%') return { unit: 2, value: v };
+  // em/rem/vw/vh: the hit oracle's parseCssTransformOrigin does not resolve
+  // these tokens (null -> box center), so encode the unresolved unit.
+  return { unit: 6, value: 0 };
 }
 
 function radiusWords(radius) {
@@ -284,15 +323,31 @@ function buildJsStyle(spec) {
     visibility,
     pointerEvents,
     zIndex: spec.zIndex ?? 0,
-    opacity: spec.opacity ?? 1,
+    // Mirror the HIT1 f32 wire word (encodeStyleRecordV2 rounds to f32).
+    opacity: Math.fround(spec.opacity ?? 1),
   };
   if (spec.overflowX !== undefined) js.overflowX = spec.overflowX;
   if (spec.overflowY !== undefined) js.overflowY = spec.overflowY;
   if (spec.radius !== undefined && spec.radius !== null) {
-    js.borderRadius = Array.isArray(spec.radius) ? spec.radius.slice() : spec.radius;
+    // Per-corner longhands with f32-rounded px values mirror the HIT1 row
+    // words 101..104 (the oracle prefers the shorthand only when present).
+    const radii = radiusWords(spec.radius).map((v) => Math.fround(v));
+    js.borderTopLeftRadius = radii[0];
+    js.borderTopRightRadius = radii[1];
+    js.borderBottomRightRadius = radii[2];
+    js.borderBottomLeftRadius = radii[3];
   }
   if (spec.isolation === true) js.isolation = 'isolate';
   if (spec.transformRef !== undefined) js.transformRef = spec.transformRef;
+  // StyleRecord word 110 TRANSFORM_REF marker: a present ref forms a stacking
+  // context (readRecordStyleInfo hasTransform). A plain-object oracle models
+  // that with an identity transform object: context without geometry.
+  if (!spec.transform) {
+    const ref = (spec.transformRef >>> 0);
+    if (spec.transformRef !== undefined && ref !== 0 && ref !== 0xffffffff) {
+      js.transform = { matrix: [1, 0, 0, 1, 0, 0] };
+    }
+  }
   return js;
 }
 
@@ -314,18 +369,27 @@ function boxToJsRect(box, shift) {
   return out;
 }
 
+function transformSourceOf(spec) {
+  // Mirror the JS oracle nodeOwnTransform precedence and the production
+  // hit1-pack: a layout-provided localMatrix wins over the style transform.
+  if (spec.localMatrix) return { kind: 'localMatrix', spec: spec.localMatrix };
+  if (spec.style && spec.style.transform) return { kind: 'style', spec: spec.style.transform };
+  return null;
+}
+
 function buildJsLayoutRaw(node) {
   const boxes = node.boxes ?? [];
   if (boxes.length === 0) return null;
-  const styleTransform = node.style && node.style.transform;
+  const src = transformSourceOf(node);
+  const styleTransform = src && src.kind === 'style' ? src.spec : null;
   const shift = styleTransform && styleTransform.bakedShift
     ? styleTransform.bakedShift.map(Math.fround)
     : null;
-  const lm = node.localMatrix
+  const lm = src && src.kind === 'localMatrix'
     ? {
-      matrix: (node.localMatrix.matrix ?? [1, 0, 0, 1, 0, 0]).map(Math.fround),
-      pctW: (node.localMatrix.pctW ?? [0, 0]).map(Math.fround),
-      pctH: (node.localMatrix.pctH ?? [0, 0]).map(Math.fround),
+      matrix: (src.spec.matrix ?? [1, 0, 0, 1, 0, 0]).map(Math.fround),
+      pctW: (src.spec.pctW ?? [0, 0]).map(Math.fround),
+      pctH: (src.spec.pctH ?? [0, 0]).map(Math.fround),
     }
     : null;
   if (boxes.length === 1) {
@@ -495,13 +559,18 @@ export function buildHit1(specNodes) {
   const transformIndexByNode = [];
   for (let i = 0; i < specNodes.length; i += 1) {
     const spec = specNodes[i];
-    const styleTransform = spec.style && spec.style.transform;
-    if (styleTransform) {
+    const src = transformSourceOf(spec);
+    if (src && src.kind === 'localMatrix') {
       transformIndexByNode.push(transformRows.length);
-      transformRows.push(encodeTransformRow({ ...styleTransform, localMatrix: false }));
-    } else if (spec.localMatrix) {
+      transformRows.push(encodeTransformRow({
+        matrix: src.spec.matrix,
+        pctW: src.spec.pctW,
+        pctH: src.spec.pctH,
+        localMatrix: true,
+      }));
+    } else if (src && src.kind === 'style') {
       transformIndexByNode.push(transformRows.length);
-      transformRows.push(encodeTransformRow({ ...spec.localMatrix, localMatrix: true }));
+      transformRows.push(encodeTransformRow({ ...src.spec, localMatrix: false }));
     } else {
       transformIndexByNode.push(-1);
     }
@@ -617,10 +686,13 @@ export function buildHit1(specNodes) {
 /** Run the canonical JS oracle at (x, y): single hit + path and collect list. */
 export function oracleAt(jsScene, x, y) {
   const { doc, nodeIndexOf } = jsScene;
+  // Mirror the wasm f32 point ABI so the oracle evaluates the same point.
+  const px = Math.fround(x);
+  const py = Math.fround(y);
   const single = hitTestDocument({
     doc,
-    x,
-    y,
+    x: px,
+    y: py,
     getLayoutOf: jsScene.getLayoutOf,
     styleOf: jsScene.styleOf,
   });
@@ -630,7 +702,7 @@ export function oracleAt(jsScene, x, y) {
       path: single.path.map((n) => nodeIndexOf.get(n)),
     }
     : null;
-  const collected = collectHitElementsAtPoint(doc, x, y).map((n) => nodeIndexOf.get(n));
+  const collected = collectHitElementsAtPoint(doc, px, py).map((n) => nodeIndexOf.get(n));
   return { single: singleResult, collect: collected };
 }
 

@@ -5,11 +5,16 @@ namespace designed in M199 §4, with the hit-test traversal ported from the
 unique M194 canonical JS oracle (`src/air-input/hit-test.mjs`, re-exported
 through `src/air-vnode/hit-test.mjs`).
 
-Status: standalone crate. It is **not linked into `crates/audit-core`** yet;
-the core v1 module stays at 112 exports. Linking with
-`default-features = false` compiles the crate without the `wasm-abi` feature
-so zero `air_hit_*` exports leak into a v1 embedding; the core ABI v2
-cutover enables `wasm-abi` and calls `core_embed::init()`.
+Status: standalone crate with a cdylib artifact (`dist/audit_hit_kernel.wasm`)
+for cross-language parity, also linked as an rlib into `crates/audit-core`
+under Cargo feature `abi-v2` (core ABI v2/v3 artifacts carry the eleven
+`air_hit_*` exports with `CAP_HIT_TEST = 0x100`). The core v1 module stays at
+112 exports: linking with `default-features = false` compiles the crate
+without the `wasm-abi` feature so zero `air_hit_*` exports leak into a v1
+embedding; the core ABI v2 cutover enables `wasm-abi` and calls
+`core_embed::init()`. Note: the committed `crates/audit-core/dist-v2|dist-v3`
+artifacts are rebuilt in core missions — re-run the core build after kernel
+semantic changes to publish them.
 
 License: PolyForm Noncommercial 1.0.0 (same as `lowpoly-game`).
 
@@ -17,8 +22,9 @@ License: PolyForm Noncommercial 1.0.0 (same as `lowpoly-game`).
 
 - `dist/audit_hit_kernel.wasm` — standalone cdylib build, **0 imports**,
   **14 exports** (11 `air_hit_*` functions + `memory`, `__data_end`,
-  `__heap_base`), 62,473 B,
-  sha256 `be0c2118a29de06bae5c5f5d9f4619f2bf97c1cf79c1f8fc13c4eec41730f11d`.
+  `__heap_base`), 62,450 B,
+  sha256 `1de9a1ce32860f90774ef90dcc4b2045e82d38107e0ac3f28876a0d017e1b38b`
+  (M277 rebuild: unresolved-origin fallback + no epsilon zeroing).
   Rebuild (byte-identical on a second clean `CARGO_TARGET_DIR`):
 
   ```
@@ -193,7 +199,11 @@ kernel, extended for rev1:
   - words 101..104 `border-radius` TL/TR/BR/BL numeric px radii (finite f32;
     negative clamped to 0; zero = plain rectangle contract). Unlike the
     legacy JS StyleRecord path that ignored numeric radius slots, HIT1
-    applies rounded-rect containment from these four words.
+    applies rounded-rect containment from these four words. The four words
+    carry square px corners only: elliptical (`rx != ry`) and percentage
+    radii are not representable in StyleRecord v2 rev0/rev1 and are the
+    adapter's responsibility (resolve or drop; the hit oracle's plain-object
+    semantics accept the same f32-rounded numeric px channel).
   - word 110 `transform-ref`: values other than `0` / `0xffffffff` are a
     stacking-context marker only (the transform geometry comes from
     `HitNodeRow.transform_row`).
@@ -215,19 +225,29 @@ baked_y f32, 0, 0, 0]` — identical layout to
   reserved words 17..19 must be 0.
 - Origin axes (when `ORIGIN_PRESENT`): units 0 unset (= 50%),
   1 px, 2 percent, 3 center, 4 axis start (`left`/`top`), 5 axis end
-  (`right`/`bottom`), 6 unresolved length/other-axis keyword (-> 0); values
-  must be finite. Without the flag, origin words 11..14 must be 0.
+  (`right`/`bottom`), 6 unresolved length/other-axis keyword (-> 50%
+  center, matching the hit oracle's `parseCssTransformOrigin` fallback to
+  the box center); values must be finite. Without the flag, origin words
+  11..14 must be 0. Origin tokens other than px/percent/keywords (`em`,
+  `rem`, `vw`, `vh`, `calc`, `linear()`, wrong-axis) are not representable
+  in the single `(unit, value)` pair: adapters resolve them to px first or
+  leave the unresolved unit (center, same as the oracle's string parser).
 - `BAKED_SHIFT` requires a pure-translation base matrix (`a==1,b==0,c==0,d==1`)
   and finite `baked_x/y`; without the flag, baked words 15..16 must be 0.
 - Hit-test interpretation:
   - `ORIGIN_PRESENT` set: the row is a per-node transform (JS style / box /
     node / extras transform branch, `composesChildren = false`). The base
     matrix resolves percent translate against the primary box
-    (`tx += (pctW[0]*W + pctH[0]*H)/100`, same for `ty`, then values with
-    `|v| < 1e-12` clean to 0), is rejected as a no-op when exactly identity
-    `[1,0,0,1,0,0]`, and is composed with the resolved origin anchor
+    (`tx += (pctW[0]*W + pctH[0]*H)/100`, same for `ty`, with `-0`
+    canonicalized to `+0` and no epsilon zeroing — matching the JS oracle's
+    record path `applyCssTransformPercent` / `matrixFromSix`), is rejected
+    as a no-op when exactly identity `[1,0,0,1,0,0]`, and is composed with
+    the resolved origin anchor
     `D = T(box.x + origin.x, box.y + origin.y) * M * T(-(...))` matching
     `composeCssTransformMatrix`. Only this node's boxes and clipRect use D.
+    Sub-1e-12 matrix or percent-folded values are preserved (not zeroed);
+    the JS oracle keeps them too, and exact half-open edge tests can flip
+    when they are zeroed.
   - `ORIGIN_PRESENT` clear: the row is a scene-graph `localMatrix` chain step
     (`composesChildren = true`): the raw matrix (percent resolved against the
     primary box, identity rejected as a no-op) applies without origin
@@ -314,38 +334,59 @@ Rules implemented in the same shape as `src/air-input/hit-test.mjs`:
 
 ## Tests
 
-- Rust (`cargo test --offline --locked`): 20 tests.
+- Rust (`cargo test --offline --locked`): 22 tests.
   - `tests/abi_and_codec.rs` (9): export surface/core_embed constants, session
     lifecycle + argument validation + staging + multi-session isolation +
     handle reuse, HIT1 header/node/tree/box/style/transform negative status
-    matrix, atomic failed `set_scene`, 3,000-iteration mutation fuzz +
-    every-prefix truncation.
-  - `tests/semantics.rs` (11): overlapping siblings/path, z-index/contexts
+    matrix (incl. origin unit 6 accepted / unit 7 rejected), atomic failed
+    `set_scene`, 3,000-iteration mutation fuzz + every-prefix truncation.
+  - `tests/semantics.rs` (13): overlapping siblings/path, z-index/contexts
     (opacity/isolation/transform/word110), display none/contents/hidden
     attr/hidden input, pointer-events/visibility inheritance, clipRect +
     multi-rect clip adoption, overflow containing-block/fixed escape/axis
     clipping, transforms (translate/scale/origin/rotate/percent/singular/
-    identity/localMatrix chain/baked shift), rounded radii/overlap/transform/
-    multi-rect, text targets/dedup/styles/transform frames, collectAll order,
-    rev1 display override, depth limit/roots/comments.
+    identity/localMatrix chain/baked shift), unresolved origin unit 6 ->
+    center and sub-1e-12 transform values preserved (M277), rounded
+    radii/overlap/transform/multi-rect, text targets/dedup/styles/transform
+    frames, shared vs distinct text style rows (own transform skipped only
+    when the row matches the parent's), collectAll order, rev1 display
+    override, depth limit/roots/comments.
 - Node (`test/air-hit-kernel/`):
-  - `hit-kernel-abi.test.mjs` (5): wasm shape (0 imports / 14 exact exports /
+  - `hit-kernel-abi.test.mjs` (6): wasm shape (0 imports / 14 exact exports /
     abi 1), staging alignment/cap/readback, session/arg/pointer lifecycle,
-    typed status matrix + atomic failed `set_scene` through wasm, 400-
-    iteration wasm mutation fuzz.
-  - `parity.test.mjs` (10): wasm kernel vs `hitTestDocument` +
+    typed status matrix + atomic failed `set_scene` through wasm, transform-
+    row/style-row validation matrix (origin units, baked shift, radius NaN,
+    rev1 enums/reserved + positive controls), 400-iteration wasm mutation
+    fuzz.
+  - `parity.test.mjs` (12): wasm kernel vs `hitTestDocument` +
     `collectHitElementsAtPoint` on named corpora (overlap, stacking,
     display/rev1, pointer/visibility, clip/overflow escape, transforms,
     rounded, overrides/roots, StyleRecord word110 marker with an 80-word
-    record oracle + side tables) and a deterministic random corpus of 150
+    record oracle + side tables), M277 gap scenes (`GAP_SCENES`: unresolved
+    origin fallback, tiny transform values, transform-ref context, layout
+    localMatrix precedence, f32 wire opacity, mixed-negative radius
+    longhands, transformed root / contents root / zero-size clips / multi-box
+    clip adoption / text root), a 260-node deep-chain depth-limit and
+    multi-root ordering scene, and a deterministic random corpus of 150
     scenes × 16 probes (single target, path, collectAll list, topmost path).
   - `pack.mjs` builds both HIT1 blobs and the mirrored fake JS DOM from one
-    declarative spec; `kernel.mjs` loads the committed wasm artifact.
+    declarative spec; `kernel.mjs` loads the committed wasm artifact. The
+    mirror rounds wire values to f32 (boxes, clip, matrix/pct, baked shift,
+    origin tokens, opacity, radius), rounds probe points to f32 (the wasm
+    point ABI), models StyleRecord word-110 `TRANSFORM_REF` as an identity
+    transform object (context without geometry), and mirrors the oracle's
+    layout `localMatrix` > style `transform` precedence.
+  - `production-adapter-parity.test.mjs` (12): production `hit1-pack` /
+    `hit-core-adapter` / bridge parity against the committed core ABI v2
+    artifact (runs against the linked core; the standalone kernel fixes here
+    reach it on the next core rebuild).
 
 ## Out of scope / host responsibilities
 
-- Not linked into `crates/audit-core`; the core ABI v2 cutover
-  (`air_core_abi_version` 1->2, `CAP_HIT_TEST = 0x100`) is a later mission.
+- The committed `crates/audit-core/dist-v2|dist-v3` artifacts link this crate
+  (feature `abi-v2`) and are rebuilt in core missions; this crate's own
+  `dist/audit_hit_kernel.wasm` is rebuilt in the same commit as its Rust
+  sources.
 - No tag strings in HIT1: the host adapter maps `template` and
   never-rendered tags (`script`, `style`, `head`, `meta`, `link`, `title`,
   `base`) to absent nodes or node flag bit 1 (`display: none` override).
@@ -358,3 +399,12 @@ Rules implemented in the same shape as `src/air-input/hit-test.mjs`:
   `test/air-hit-kernel/pack.mjs` documents the adapter contract.
 - `BAKED_SHIFT` clipRect coordinates are taken as supplied (post-bake boxes
   are shifted for point tests/origin/overflow AABB only).
+- CSS features modeled by neither the JS hit oracle nor HIT1: `clip-path` /
+  clipShapes side table (style word 111), 3D transforms / perspective (the
+  20-word row carries a 2D affine matrix only), SVG-only `pointer-events`
+  keywords (style word 88 is auto/none), percentage or elliptical
+  border-radius (style words 101..104 are square px), and per-element
+  `scrollTop` displacement (layout providers emit viewport-space boxes).
+  Adapters must resolve or reject these before packing; malformed encodings
+  (non-finite / out-of-range values, unknown enum or unit codes) fail closed
+  with the typed status codes above.

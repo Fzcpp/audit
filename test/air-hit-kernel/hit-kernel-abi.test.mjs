@@ -21,6 +21,7 @@ import {
   STATUS_NON_FINITE_POINT,
   STATUS_OK,
   buildHit1,
+  f32Bits,
 } from './pack.mjs';
 import { EXPECTED_FUNCTION_EXPORTS, EXPECTED_NON_FUNCTION_EXPORTS, loadKernel, makeKernelHandle } from './kernel.mjs';
 
@@ -212,6 +213,78 @@ test('typed status matrix through the wasm ABI + atomic failed set_scene', async
   assert.equal(ex.air_hit_last_status(handle), STATUS_OK);
   assert.equal(ex.air_hit_hit_count(handle), 0);
   assert.equal(ex.air_hit_path_count(handle), 0);
+  assert.equal(ex.air_hit_session_free(handle), STATUS_OK);
+});
+
+test('negative: transform-row and style-row validation matrix through wasm', async () => {
+  const loaded = await kernelPromise;
+  const kernel = makeKernelHandle(loaded.exports);
+  const ex = loaded.exports;
+  const handle = ex.air_hit_session_new();
+  assert.notEqual(handle, 0);
+
+  const built = buildHit1([
+    {
+      id: 'el',
+      parent: null,
+      style: { transform: { matrix: [2, 0, 0, 2, 0, 0], origin: '10px 20px' } },
+      boxes: [{ x: 0, y: 0, w: 100, h: 100 }],
+    },
+  ]);
+  const base = Array.from(built.words);
+  const trBase = built.transformOffset;
+  const stBase = built.styleOffset;
+  const mutate = (fn) => {
+    const copy = base.slice();
+    fn(copy);
+    return Uint32Array.from(copy);
+  };
+  const cases = [
+    ['origin unit 7', STATUS_HIT1_BAD_ROW, mutate((w) => { w[trBase + 11] = 7; })],
+    ['origin y unit 7', STATUS_HIT1_BAD_ROW, mutate((w) => { w[trBase + 13] = 7; })],
+    ['origin value NaN', STATUS_HIT1_NON_FINITE_GEOMETRY, mutate((w) => { w[trBase + 12] = 0x7fc00000; })],
+    ['matrix NaN', STATUS_HIT1_NON_FINITE_GEOMETRY, mutate((w) => { w[trBase + 0] = 0x7fc00000; })],
+    ['pct Inf', STATUS_HIT1_NON_FINITE_GEOMETRY, mutate((w) => { w[trBase + 6] = 0x7f800000; })],
+    ['baked non-translation', STATUS_HIT1_BAD_ROW, mutate((w) => { w[trBase + 10] = 3; w[trBase + 15] = f32Bits(1); })],
+    ['baked NaN with translation', STATUS_HIT1_NON_FINITE_GEOMETRY, mutate((w) => {
+      w[trBase + 0] = f32Bits(1); w[trBase + 3] = f32Bits(1);
+      w[trBase + 10] = 3; w[trBase + 15] = f32Bits(1); w[trBase + 16] = 0x7fc00000;
+    })],
+    ['baked words without flag', STATUS_HIT1_BAD_ROW, mutate((w) => { w[trBase + 15] = f32Bits(1); })],
+    ['radius NaN', STATUS_HIT1_NON_FINITE_GEOMETRY, mutate((w) => { w[stBase + 101] = 0x7fc00000; })],
+    ['display code 15', STATUS_HIT1_BAD_ROW, mutate((w) => { w[stBase + 1] = 15; })],
+    ['rev1 displayOverride 22', STATUS_HIT1_BAD_ROW, mutate((w) => { w[stBase + 0] = 1; w[stBase + 120] = 22; })],
+    ['rev1 vertical align unit 7', STATUS_HIT1_BAD_ROW, mutate((w) => { w[stBase + 0] = 1; w[stBase + 122] = 7; })],
+    ['rev1 unit 0 with value', STATUS_HIT1_BAD_ROW, mutate((w) => { w[stBase + 0] = 1; w[stBase + 123] = 1; })],
+    ['rev1 transformPctFlags 16', STATUS_HIT1_BAD_ROW, mutate((w) => { w[stBase + 0] = 1; w[stBase + 125] = 16; })],
+    ['rev1 reserved 126', STATUS_HIT1_BAD_ROW, mutate((w) => { w[stBase + 0] = 1; w[stBase + 126] = 1; })],
+  ];
+  for (const [label, expected, words] of cases) {
+    const status = kernel.setScene(handle, words);
+    assert.equal(status, expected, `${label}: set_scene status`);
+    assert.equal(ex.air_hit_last_status(handle), expected, `${label}: last_status`);
+  }
+
+  // Positive controls: origin unit 6 (unresolved -> center) and valid rev1
+  // records decode cleanly through the wasm ABI.
+  assert.equal(kernel.setScene(handle, mutate((w) => {
+    w[trBase + 11] = 6; w[trBase + 12] = f32Bits(123); w[trBase + 13] = 6;
+  })), STATUS_OK, 'origin unit 6 accepted');
+  assert.equal(kernel.setScene(handle, mutate((w) => {
+    w[stBase + 0] = 1;
+    w[stBase + 120] = 12; w[stBase + 121] = 2; w[stBase + 122] = 2;
+    w[stBase + 123] = f32Bits(1.5); w[stBase + 125] = 0x0f;
+  })), STATUS_OK, 'valid rev1 accepted');
+
+  // Per-node box cap: 65 boxes fails closed with OUT_OF_RANGE.
+  const tooMany = buildHit1([{
+    id: 'el',
+    parent: null,
+    style: {},
+    boxes: Array.from({ length: 65 }, (_, k) => ({ x: k, y: 0, w: 10, h: 10 })),
+  }]);
+  assert.equal(kernel.setScene(handle, tooMany.words), STATUS_HIT1_OUT_OF_RANGE, 'box_count above 64');
+  assert.equal(ex.air_hit_last_status(handle), STATUS_HIT1_OUT_OF_RANGE);
   assert.equal(ex.air_hit_session_free(handle), STATUS_OK);
 });
 

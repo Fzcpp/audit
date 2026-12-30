@@ -17,7 +17,7 @@ import {
   oracleAt,
 } from './pack.mjs';
 import { EXPECTED_FUNCTION_EXPORTS, EXPECTED_NON_FUNCTION_EXPORTS, loadKernel, makeKernelHandle } from './kernel.mjs';
-import { NAMED_SCENES, box, makeRng, randomScene } from './corpus.mjs';
+import { GAP_SCENES, NAMED_SCENES, box, makeRng, randomScene } from './corpus.mjs';
 import {
   createStyleRecord,
   STYLE_U32,
@@ -173,6 +173,36 @@ test('parity: StyleRecord word110 TRANSFORM_REF presence is a stacking-context m
     assert.equal(expected.target, withRef ? 3 : 2, 'record oracle expectation sanity');
     assert.equal(ex.air_hit_session_free(handle), STATUS_OK);
   }
+});
+
+test('parity: gap scenes (unresolved origin fallback, tiny transform values, transform-ref context, localMatrix precedence, f32 wire values, radius longhands)', async () => {
+  const ex = await kernelPromise;
+  const kernel = makeKernelHandle(ex);
+  for (const scene of GAP_SCENES) {
+    runParity(kernel, scene.nodes, scene.probes, scene.name);
+  }
+});
+
+test('parity: deep chain depth limit and multi-root order', async () => {
+  const ex = await kernelPromise;
+  const kernel = makeKernelHandle(ex);
+  const deep = [];
+  for (let i = 0; i < 260; i += 1) {
+    deep.push({
+      id: `d${i}`,
+      parent: i === 0 ? null : `d${i - 1}`,
+      style: {},
+      boxes: [box(0, 0, 50, 50)],
+    });
+  }
+  runParity(kernel, deep, [[10, 10], [60, 10], [0, 0]], 'deep-chain');
+  const multi = [
+    { id: 'r0', parent: null, style: {}, boxes: [box(0, 0, 100, 100)] },
+    { id: 'r1', parent: null, style: {}, boxes: [box(50, 50, 100, 100)] },
+    { id: 'r2', parent: null, kind: 'text', boxes: [box(10, 10, 20, 20)] },
+    { id: 'r3', parent: null, kind: 'comment' },
+  ];
+  runParity(kernel, multi, [[10, 10], [60, 60], [120, 120], [70, 20]], 'multi-root');
 });
 
 test('parity: deterministic random corpus (150 scenes x 16 probes)', async () => {
