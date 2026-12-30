@@ -6,6 +6,12 @@
 
 import { createRustLayout, RUST_LAYOUT_SOURCE } from './rust-layout.mjs';
 import { AUX_NONE, STYLE_U32, readStyleF32, readStyleU32 } from '../air-contracts/style-contract.mjs';
+import {
+  STYLE_V2_REV2_BLEND_MAX,
+  STYLE_V2_REV2_FLAG,
+  STYLE_V2_REV2_ISOLATION_MAX,
+  STYLE_V2_REV2_OUTLINE_STYLE_MAX,
+} from '../air-contracts/style-record-v2.mjs';
 import { SIDE_TABLE_KIND } from '../air-contracts/style-side-tables-core.mjs';
 
 export const LAYOUT_ENGINE_SOURCE = RUST_LAYOUT_SOURCE;
@@ -490,22 +496,18 @@ export function createLayoutEngine(options = {}) {
   const V2_WORDS = 128;
   const V2_REF_FIRST = 108;
   const V2_REF_COUNT = SIDE_TABLE_KIND.length;
-  // Schema rev 1 acceptance mirrors rust-layout readV2Words exactly
-  // (M112/M136 grammar): word 0 rev 0 requires words 120..127 zero; rev 1
+  // Schema rev 1/2 acceptance mirrors rust-layout readV2Words exactly
+  // (M112/M136/M369 grammar): word 0 rev 0 requires words 120..127 zero; rev 1
   // requires words 126..127 zero, displayOverride <= 21, textOverflow <= 2,
   // verticalAlign unit <= 6 with a zero value word at unit 0 and a finite
-  // f32 value otherwise, and transformPctFlags within mask 0xf. fontChainId
-  // (word 124) is an unbounded u32 here. Any other rev is invalid.
+  // f32 value otherwise, and transformPctFlags within mask 0xf. Rev 2 keeps
+  // the rev 1 payload and validates the word 126/127 extras pack against the
+  // canonical STYLE_V2_REV2_FLAG layout (bits 20..31 reserved zero, blend /
+  // isolation / outlineStyle ranges, textGradient presence bit == word 127 != 0).
+  // fontChainId (word 124) is an unbounded u32 here. Any other rev is invalid.
   const V2_F32_SCRATCH = new Float32Array(1);
   const V2_U32_SCRATCH = new Uint32Array(V2_F32_SCRATCH.buffer);
-  function v2SchemaAcceptable(w) {
-    const rev = w[0] >>> 0;
-    if (rev === 0) {
-      for (let i = 120; i < 128; i++) if ((w[i] >>> 0) !== 0) return false;
-      return true;
-    }
-    if (rev !== 1) return false;
-    if ((w[126] >>> 0) !== 0 || (w[127] >>> 0) !== 0) return false;
+  function v2Rev1PayloadAcceptable(w) {
     if ((w[120] >>> 0) > 21) return false;
     if ((w[121] >>> 0) > 2) return false;
     const vaUnit = w[122] >>> 0;
@@ -520,9 +522,37 @@ export function createLayoutEngine(options = {}) {
     if (((w[125] >>> 0) & ~0xf) !== 0) return false;
     return true;
   }
+  function v2Rev2ExtrasAcceptable(w) {
+    const flags = w[126] >>> 0;
+    if ((flags & ~STYLE_V2_REV2_FLAG.KNOWN_MASK) !== 0) return false;
+    const mixBlend = (flags >>> STYLE_V2_REV2_FLAG.MIX_BLEND_SHIFT) & STYLE_V2_REV2_FLAG.MIX_BLEND_MASK;
+    if (mixBlend > STYLE_V2_REV2_BLEND_MAX) return false;
+    const isolation = (flags >>> STYLE_V2_REV2_FLAG.ISOLATION_SHIFT) & STYLE_V2_REV2_FLAG.ISOLATION_MASK;
+    if (isolation > STYLE_V2_REV2_ISOLATION_MAX) return false;
+    const outlineStyle = (flags >>> STYLE_V2_REV2_FLAG.OUTLINE_STYLE_SHIFT) & STYLE_V2_REV2_FLAG.OUTLINE_STYLE_MASK;
+    if (outlineStyle > STYLE_V2_REV2_OUTLINE_STYLE_MAX) return false;
+    const gradientPresent = (flags & STYLE_V2_REV2_FLAG.TEXT_GRADIENT_BIT) !== 0;
+    if (gradientPresent !== ((w[127] >>> 0) !== 0)) return false;
+    return true;
+  }
+  function v2SchemaAcceptable(w) {
+    const rev = w[0] >>> 0;
+    if (rev === 0) {
+      for (let i = 120; i < 128; i++) if ((w[i] >>> 0) !== 0) return false;
+      return true;
+    }
+    if (rev === 1) {
+      if ((w[126] >>> 0) !== 0 || (w[127] >>> 0) !== 0) return false;
+      return v2Rev1PayloadAcceptable(w);
+    }
+    if (rev === 2) {
+      return v2Rev1PayloadAcceptable(w) && v2Rev2ExtrasAcceptable(w);
+    }
+    return false;
+  }
   function fillV2Words(out, offset, record) {
     // Mirrors rust-layout readV2Words acceptance: Uint32Array / {u32} /
-    // ArrayBuffer / other integer views passing the rev 0 / rev 1 schema
+    // ArrayBuffer / other integer views passing the rev 0 / 1 / 2 schema
     // grammar above. Returns false (zero-filled with 0xffffffff cells)
     // otherwise so a v2-only mutation that flips validity still misses
     // the cache.
