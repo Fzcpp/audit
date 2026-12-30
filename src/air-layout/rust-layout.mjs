@@ -77,6 +77,13 @@
  *   - Sticky: the ABI sticky table (static border box, margins, insets, CB rect)
  *     is mapped back to the M845 side-band meta shape consumed by
  *     `air-web-boot/layout.mjs` / `air-runtime/runtime.mjs`.
+ *     M448 `sticky-v1` (default-off kernel feature): `getStickyCapabilities()`
+ *     feature-detects the 4 additive `air_layout_sticky_*` exports and
+ *     `solveStickyDisplacements(rows)` re-solves the per-output-row displacement
+ *     table `[node_row u32, dx f32, dy f32, flags u32]` (composed ancestor-or-self
+ *     totals) without reflowing; a solver facade is attached to each result's
+ *     `sticky` Map under `Symbol.for('air-layout.sticky-v1-solver')` so the
+ *     runtime can prefer the kernel over the JS oracle.
  *   - Output columns not produced by ABI v2 are reconstructed or omitted:
  *     `clipRect` is recomputed from the ABI border boxes + overflow/border widths
  *     (same ancestor clipping semantics as the previous engine), `scrollWidth`
@@ -405,6 +412,24 @@ const STICKY_OFF_INSET_BOTTOM = 44;
 const STICKY_OFF_INSET_LEFT = 48;
 const STICKY_OFF_FLAGS = 52;
 const STICKY_OFF_SUBTREE_END = 56;
+
+// M423/M448: `sticky-v1` additive layout kernel slice (default-off feature).
+// `air_layout_sticky_set_scroll` re-solves per-row sticky displacements
+// without reflowing; the displacement table rows are
+// `[node_row u32, dx f32, dy f32, flags u32]` (4 u32 words / 16 B).
+const STICKY_V1_EXPORTS = Object.freeze([
+  'air_layout_sticky_set_scroll',
+  'air_layout_sticky_disp_count',
+  'air_layout_sticky_disp_ptr',
+  'air_layout_sticky_disp_stride_u32',
+]);
+const STICKY_SCROLL_STRIDE_WORDS = 8;
+const STICKY_DISP_STRIDE_WORDS = 4;
+// Shared with src/air-runtime/runtime.mjs via Symbol.for: the solver facade is
+// attached as a non-enumerable property on each layout result's `sticky` Map
+// so wrapped layout engines (engine.mjs forwards the same Map reference) keep
+// carrying it to the runtime.
+const STICKY_SOLVER_SYMBOL = Symbol.for('air-layout.sticky-v1-solver');
 
 const REQUIRED_EXPORTS = Object.freeze([
   'memory',
@@ -781,6 +806,32 @@ function missingExports(exportsObj) {
     if (typeof safeGet(exportsObj, REQUIRED_FUNCTIONS[i]) !== 'function') missing.push(REQUIRED_FUNCTIONS[i]);
   }
   return missing;
+}
+
+// M448: `sticky-v1` additive exports (default-off layout kernel feature).
+function missingStickyV1Exports(api) {
+  if (!isObjectLike(api)) return STICKY_V1_EXPORTS.slice();
+  const missing = [];
+  for (let i = 0; i < STICKY_V1_EXPORTS.length; i += 1) {
+    if (typeof safeGet(api, STICKY_V1_EXPORTS[i]) !== 'function') missing.push(STICKY_V1_EXPORTS[i]);
+  }
+  return missing;
+}
+
+// M448: normalize one per-row scroll/viewport entry. Missing fields default to
+// zero; explicit non-finite / negative-viewport values are passed through so
+// the kernel rejects them (status 36, atomic keep-old) instead of guessing.
+function stickyScrollEntryOf(raw) {
+  const src = raw && typeof raw === 'object' ? raw : {};
+  const num = (value) => (value === undefined || value === null ? 0 : Number(value));
+  return {
+    scrollX: num(src.scrollX !== undefined ? src.scrollX : src.scrollLeft),
+    scrollY: num(src.scrollY !== undefined ? src.scrollY : src.scrollTop),
+    viewX: num(src.viewX),
+    viewY: num(src.viewY),
+    viewW: num(src.viewW !== undefined ? src.viewW : src.viewWidth),
+    viewH: num(src.viewH !== undefined ? src.viewH : src.viewHeight),
+  };
 }
 
 // Stage the layout input scratch arena through the shared `audit-arena`
@@ -3944,6 +3995,12 @@ export function createRustLayout(options = {}) {
   let sessionHandle = 0;
   let lastSubmission = null;
   let lastOutputSnapshot = null;
+  // M448: last successful layout pass row map for the `sticky-v1` solver:
+  // input row -> node, output row -> input row, and the staged header
+  // scroll/viewport used as the per-row default when a row is not overridden.
+  let lastLayoutRows = null;
+  let lastOutputOriginRows = null;
+  let lastLayoutHeader = null;
   let disposed = false;
   let activeFontAssetAttempt = false;
   const stats = { nodeCount: 0, measuredTextNodes: 0, layoutPasses: 0 };
@@ -4022,6 +4079,9 @@ export function createRustLayout(options = {}) {
     sessionHandle = 0;
     lastSubmission = null;
     lastOutputSnapshot = null;
+    lastLayoutRows = null;
+    lastOutputOriginRows = null;
+    lastLayoutHeader = null;
     sessionFontAssetSig = '';
     sessionFontAssetIds.clear();
     sessionFontAssetAssets = null;
@@ -4076,6 +4136,178 @@ export function createRustLayout(options = {}) {
   function createTextLayoutKernel(kernelOptions = {}) {
     const api = ensureWasm();
     return createTextLayoutKernelAdapter({ exports: api, memory: api.memory }, kernelOptions);
+  }
+
+  // ---- M448: STICKY-1 `sticky-v1` kernel capability (default-off feature) ----
+  // Feature-detect the 4 additive `air_layout_sticky_*` exports on the resolved
+  // layout wasm binding (standalone-only; not in core_embed). The committed
+  // default dist (34 air_layout_* exports) reports `available: false` with the
+  // 4 missing export names, so the runtime keeps its pure-JS sticky oracle.
+  function getStickyCapabilities() {
+    let binding = wasmBinding;
+    let error = wasmError;
+    if (!binding && !error) {
+      const refreshed = resolveWasmBinding(opts);
+      binding = refreshed.binding;
+      error = refreshed.error;
+    }
+    if (!error && binding && binding.api) {
+      error = binding === wasmBinding ? ensureValidatedBinding() : validateWasmBinding(binding);
+    }
+    const api = binding ? binding.api : null;
+    if (!api || error) {
+      return Object.freeze({
+        available: false,
+        strideU32: null,
+        missing: STICKY_V1_EXPORTS.slice(),
+        reason: error ? 'layout-binding-unavailable' : 'wasm-unavailable',
+        error: error ? { code: error.code || 'RUST_LAYOUT_ERROR', message: error.message } : null,
+      });
+    }
+    const missing = missingStickyV1Exports(api);
+    if (missing.length > 0) {
+      return Object.freeze({
+        available: false,
+        strideU32: null,
+        missing,
+        reason: 'missing-exports',
+        layoutBindingAvailable: true,
+      });
+    }
+    let strideU32 = null;
+    try {
+      strideU32 = api.air_layout_sticky_disp_stride_u32() >>> 0;
+    } catch (_stickyStrideError) {
+      strideU32 = null;
+    }
+    if (strideU32 !== STICKY_DISP_STRIDE_WORDS) {
+      return Object.freeze({
+        available: false,
+        strideU32,
+        missing: [],
+        reason: 'unexpected-stride',
+        layoutBindingAvailable: true,
+      });
+    }
+    return Object.freeze({
+      available: true,
+      strideU32,
+      missing: [],
+      reason: null,
+      layoutBindingAvailable: true,
+    });
+  }
+
+  /**
+   * Solve the `sticky-v1` displacement table over the last successful layout
+   * pass without reflowing (no layout output / `relayout_count` / generation
+   * change). `rows` is either a `Map` keyed by node object or an array indexed
+   * by input row; entries are `{ scrollX, scrollY, viewX?, viewY?, viewW,
+   * viewH }` (rows without an entry use the last layout header scroll and
+   * viewport). Returns `null` when the loaded wasm lacks the `sticky-v1`
+   * exports or no layout output exists; throws `RustLayoutError` on kernel
+   * rejection (status 36 invalid row / 40 sticky solver error, atomic
+   * keep-old). The decoded result is `{ strideU32, rows: [{ nodeRow,
+   * originRow, node, dx, dy, flags }], byNode: Map<node, { dx, dy, flags,
+   * nodeRow }> }`, where `dx`/`dy` are the kernel's composed ancestor-or-self
+   * totals and `flags` are the row's own `STICKY_FLAG_*` bits.
+   */
+  function solveStickyDisplacements(rows) {
+    if (disposed) {
+      throw new RustLayoutError('rust-layout: layout engine has been disposed', 'AIR_LAYOUT_DISPOSED', { stage: 'sticky' });
+    }
+    let api = null;
+    try {
+      api = ensureWasm();
+    } catch (_stickyWasmError) {
+      return null;
+    }
+    if (missingStickyV1Exports(api).length > 0) return null;
+    if (!sessionHandle || !lastLayoutRows || !lastOutputOriginRows || lastOutputOriginRows.length === 0) return null;
+    const outRows = lastOutputOriginRows.length;
+    const hasOverrideInput = rows !== undefined && rows !== null;
+    const byNodeInput = hasOverrideInput && rows instanceof Map ? rows : null;
+    const listInput = hasOverrideInput && !byNodeInput && (Array.isArray(rows) || ArrayBuffer.isView(rows)) ? rows : null;
+    if (hasOverrideInput && !byNodeInput && !listInput) {
+      throw new RustLayoutError(
+        'rust-layout: solveStickyDisplacements rows must be a Map keyed by node or an array indexed by input row',
+        'AIR_LAYOUT_STICKY_ROWS_INVALID',
+        { stage: 'sticky' },
+      );
+    }
+    if (!hasOverrideInput) {
+      // row_count == 0 clears per-row overrides and re-solves from the header
+      // scroll/viewport (same output rows; atomic keep-old on failure).
+      const clearStatus = api.air_layout_sticky_set_scroll(sessionHandle, 0, 0) >>> 0;
+      if (clearStatus !== 0) throw abiError('sticky', 'air_layout_sticky_set_scroll', clearStatus);
+    } else {
+      const header = lastLayoutHeader || { width: 0, height: 0, scrollX: 0, scrollY: 0 };
+      const defaultEntry = {
+        scrollX: header.scrollX,
+        scrollY: header.scrollY,
+        viewX: 0,
+        viewY: 0,
+        viewW: header.width,
+        viewH: header.height,
+      };
+      const rowBytes = STICKY_SCROLL_STRIDE_WORDS * 4;
+      const basePtr = stageInputArena(api, outRows * rowBytes + 64);
+      const view = new DataView(api.memory.buffer);
+      for (let outRow = 0; outRow < outRows; outRow += 1) {
+        const originRow = lastOutputOriginRows[outRow];
+        let rawEntry;
+        if (byNodeInput) {
+          const node = originRow >= 0 && originRow < lastLayoutRows.length ? lastLayoutRows[originRow] : null;
+          rawEntry = node ? byNodeInput.get(node) : undefined;
+        } else {
+          rawEntry = originRow >= 0 && originRow < listInput.length ? listInput[originRow] : undefined;
+        }
+        const entry = rawEntry === undefined || rawEntry === null ? defaultEntry : stickyScrollEntryOf(rawEntry);
+        const p = basePtr + outRow * rowBytes;
+        view.setUint32(p + 0, outRow, true);
+        view.setFloat32(p + 4, entry.scrollX, true);
+        view.setFloat32(p + 8, entry.scrollY, true);
+        view.setFloat32(p + 12, entry.viewX, true);
+        view.setFloat32(p + 16, entry.viewY, true);
+        view.setFloat32(p + 20, entry.viewW, true);
+        view.setFloat32(p + 24, entry.viewH, true);
+        view.setUint32(p + 28, 0, true);
+      }
+      const status = api.air_layout_sticky_set_scroll(sessionHandle, basePtr, outRows) >>> 0;
+      if (status !== 0) throw abiError('sticky', 'air_layout_sticky_set_scroll', status);
+    }
+    const strideU32 = api.air_layout_sticky_disp_stride_u32() >>> 0;
+    const strideBytes = strideU32 * 4;
+    const count = api.air_layout_sticky_disp_count(sessionHandle) >>> 0;
+    const ptr = api.air_layout_sticky_disp_ptr(sessionHandle) >>> 0;
+    const decoded = [];
+    const byNode = new Map();
+    if (count > 0 && ptr !== 0) {
+      const out = new DataView(api.memory.buffer);
+      for (let i = 0; i < count; i += 1) {
+        const base = ptr + i * strideBytes;
+        const nodeRow = out.getUint32(base + 0, true);
+        const dx = out.getFloat32(base + 4, true);
+        const dy = out.getFloat32(base + 8, true);
+        const flags = out.getUint32(base + 12, true);
+        const originRow = i < lastOutputOriginRows.length ? lastOutputOriginRows[i] : -1;
+        const node = originRow >= 0 && originRow < lastLayoutRows.length ? lastLayoutRows[originRow] : null;
+        decoded.push({ nodeRow, originRow, node, dx, dy, flags });
+        if (node) byNode.set(node, { dx, dy, flags, nodeRow });
+      }
+    }
+    return Object.freeze({ strideU32, rows: decoded, byNode });
+  }
+
+  // M448: solver facade attached to each layout result's `sticky` Map when the
+  // resolved wasm carries the `sticky-v1` exports; `null` otherwise.
+  function stickySolverFacade(api) {
+    if (missingStickyV1Exports(api).length > 0) return null;
+    return Object.freeze({
+      available: true,
+      strideU32: STICKY_DISP_STRIDE_WORDS,
+      solve: (rows) => solveStickyDisplacements(rows),
+    });
   }
 
   /**
@@ -6785,19 +7017,26 @@ export function createRustLayout(options = {}) {
       };
     };
 
+    const outputOriginRows = new Array(outCount);
     for (let i = 0; i < outCount; i += 1) {
       const rowOffset = outPtr + i * outStride;
       const flagsOut = outView.getUint32(rowOffset + OUT_OFF_FLAGS_OUT, true);
+      const extId = outView.getUint32(rowOffset + OUT_OFF_EXTERNAL_NODE_ID, true);
       let kind = 0;
       let originRow = -1;
       if (hasPseudoTable) {
         const pb = pseudoPtr + i * PSEUDO_STRIDE;
         originRow = outView.getUint32(pb + PSEUDO_OFF_ORIGIN_ROW, true);
         kind = outView.getUint32(pb + PSEUDO_OFF_KIND, true);
-      } else {
-        const extId = outView.getUint32(rowOffset + OUT_OFF_EXTERNAL_NODE_ID, true);
-        if (extId !== NONE_EXTERNAL && extId < n) originRow = extId;
+      } else if (extId !== NONE_EXTERNAL && extId < n) {
+        originRow = extId;
       }
+      // M448: output row -> input row (external id column; pseudo rows fall
+      // back to the pseudo table's origin row). Feeds the sticky-v1 solver's
+      // per-output-row scroll overrides and node mapping.
+      if (extId !== NONE_EXTERNAL && extId < n) outputOriginRows[i] = extId;
+      else if (originRow >= 0 && originRow < n) outputOriginRows[i] = originRow;
+      else outputOriginRows[i] = i;
       if (originRow < 0 || originRow >= n) continue;
       if (hidden[originRow]) continue;
       if ((flagsOut & OUT_DISPLAY_NONE) !== 0) continue;
@@ -7161,6 +7400,22 @@ export function createRustLayout(options = {}) {
     stats.nodeCount = nodesMap.size;
     stats.measuredTextNodes = measuredTextNodes;
     stats.layoutPasses += 1;
+    // M448: retain the row map + staged header for the `sticky-v1` solver
+    // (scroll-only re-solve over the last output rows without reflowing).
+    lastLayoutRows = nodes;
+    lastOutputOriginRows = outputOriginRows;
+    lastLayoutHeader = { width: vp.width, height: vp.height, scrollX: vp.scrollX, scrollY: vp.scrollY };
+    const stickySolver = stickySolverFacade(api);
+    if (stickySolver) {
+      try {
+        Object.defineProperty(stickyMap, STICKY_SOLVER_SYMBOL, {
+          value: stickySolver,
+          enumerable: false,
+          configurable: true,
+          writable: false,
+        });
+      } catch (_stickySolverAttachError) { /* non-fatal: runtime keeps the JS oracle */ }
+    }
     const result = {
       nodes: nodesMap,
       pseudos: pseudosMap,
@@ -7224,6 +7479,8 @@ export function createRustLayout(options = {}) {
     getHandoffCapabilities,
     getTextLayoutCapabilities,
     createTextLayoutKernel,
+    getStickyCapabilities,
+    solveStickyDisplacements,
     publishSegments,
     segmentId,
     getCapabilities() {

@@ -249,6 +249,17 @@
  * writes); until then sticky boxes paint at their static flow position times
  * the frame-viewport scroll only.
  *
+ * M448 sticky-v1 kernel path: when the layout result's `sticky` Map carries the
+ * `Symbol.for('air-layout.sticky-v1-solver')` facade (feature-on layout wasm
+ * with the 4 additive `air_layout_sticky_*` exports), `computeStickyDisplacements`
+ * builds per-node scroll/viewport rows from the same `resolveStickyScroll` /
+ * `resolveStickyViewportSize` feeds and calls the kernel's scroll-only solve
+ * (no reflow, no layout output change). The kernel table carries composed
+ * ancestor-or-self totals, so `stickyPaintLayoutOf` applies them directly
+ * instead of summing ancestors; the JS oracle above remains the fallback when
+ * the exports are absent, the table does not cover every sticky node, or the
+ * solve fails.
+ *
  * Frame flow: viewport -> style resolve (full/incremental) -> layoutTree -> text layout -> buildRenderPlan ->
  * createDrawRenderPlan/packRenderPlan -> texture upload -> renderer beginFrame/drawPlan/endFrame -> composite
  * -> diagnostics. M765: with a `snapshot`-capable composite hook and backdrop-blur items, the draw runs in
@@ -312,6 +323,41 @@ import {
 // wires them into the render pass without mutating base layout boxes.
 function stickyFinite(value) {
   return typeof value === 'number' && Number.isFinite(value) ? value : null;
+}
+
+// M448: kernel sticky-v1 solver channel. `rust-layout.mjs` attaches a solver
+// facade to each layout result's `sticky` Map under this shared symbol
+// (non-enumerable, so wrapped engines and Map deep-equality are unaffected).
+// When present, `computeStickyDisplacements` feeds it per-node scroll/viewport
+// rows and paints the composed ancestor-or-self totals it returns; otherwise
+// the pure-JS oracle below stays in charge. Maps returned by the kernel path
+// carry `STICKY_COMPOSED_TOTALS` so `stickyPaintLayoutOf` applies totals
+// directly instead of summing ancestors again.
+const STICKY_SOLVER_SYMBOL = Symbol.for('air-layout.sticky-v1-solver');
+const STICKY_COMPOSED_TOTALS = Symbol.for('air-runtime.sticky-composed-totals');
+
+function stickySolverOf(result) {
+  if (!result || typeof result !== 'object') return null;
+  const sideBand = result.sticky;
+  if (!sideBand || typeof sideBand !== 'object') return null;
+  let solver = null;
+  try {
+    solver = sideBand[STICKY_SOLVER_SYMBOL];
+  } catch (_stickySolverReadError) {
+    solver = null;
+  }
+  if (solver && solver.available === true && typeof solver.solve === 'function') return solver;
+  return null;
+}
+
+function markStickyComposedTotals(map) {
+  if (!map || typeof map !== 'object') return map;
+  Object.defineProperty(map, STICKY_COMPOSED_TOTALS, {
+    value: true,
+    enumerable: false,
+    configurable: true,
+  });
+  return map;
 }
 
 // M1474: compact value summary for RenderContractError entries raised when a
@@ -3020,6 +3066,9 @@ export function createAirRuntime(deps) {
   // dropped (normalizeStickyMeta -> null); a Map-shaped side band is the M845
   // contract, plain objects keyed by nodeId are tolerated for fake hosts.
   function adoptStickyMeta(result) {
+    // M448: pick up the kernel sticky-v1 solver carried by this layout result's
+    // sticky Map (null when the wasm is feature-off / the engine is a fake).
+    stickyKernelSolver = stickySolverOf(result);
     let rawMap = null;
     if (result && typeof result === 'object' && result.sticky instanceof Map) rawMap = result.sticky;
     else if (typeof deps.stickyOf === 'function' || typeof deps.getSticky === 'function') {
@@ -3194,6 +3243,9 @@ export function createAirRuntime(deps) {
   // to its static position, then any displaced ancestor's offset is added so
   // nested sticky subtrees ride together. Returns null when nothing sticks
   // (legacy byte-identical frames).
+  // M448: when the adopted layout result carries a kernel `sticky-v1` solver,
+  // the table instead holds the kernel's composed ancestor-or-self totals
+  // (marked with STICKY_COMPOSED_TOTALS) and covers every shifted row.
   function computeStickyDisplacements(viewport) {
     // M25: nothing adopted in the layout side band and no provider configured —
     // return before allocating the discovery map every frame.
@@ -3225,6 +3277,14 @@ export function createAirRuntime(deps) {
       }
     }
     if (discovered.size === 0) return null;
+    // M448: prefer the layout kernel's `sticky-v1` solver when the last layout
+    // result carried one (feature-on wasm). It re-solves the composed
+    // ancestor-or-self totals from the same per-node scroll/viewport feeds the
+    // JS oracle reads; any failure falls back to the JS oracle below.
+    if (stickyKernelSolver) {
+      const viaKernel = computeStickyDisplacementsViaKernel(discovered, viewport);
+      if (viaKernel) return viaKernel;
+    }
     const displacements = new Map();
     for (const [node, meta] of discovered) {
       try {
@@ -3246,11 +3306,76 @@ export function createAirRuntime(deps) {
     return displacements.size > 0 ? displacements : null;
   }
 
+  // M448: kernel sticky-v1 path. Builds one scroll/viewport row per
+  // discovered sticky node (from the same `resolveStickyScroll` /
+  // `resolveStickyViewportSize` feeds the JS oracle uses), calls the layout
+  // kernel's scroll-only solve, and returns the composed ancestor-or-self
+  // totals the kernel table carries. Returns null when the kernel table does
+  // not cover every discovered node or the solve fails, so the caller falls
+  // back to the JS oracle.
+  function computeStickyDisplacementsViaKernel(discovered, viewport) {
+    const vp = viewport && typeof viewport === 'object' ? viewport : {};
+    const frameScrollX = stickyFinite(Number(vp.scrollX)) ?? 0;
+    const frameScrollY = stickyFinite(Number(vp.scrollY)) ?? 0;
+    const rows = new Map();
+    for (const [node, meta] of discovered) {
+      let scroll = null;
+      let vpSize = null;
+      try {
+        scroll = resolveStickyScroll(node, vp, meta);
+        vpSize = resolveStickyViewportSize(node, vp, meta);
+      } catch (_stickyRowError) {
+        return null;
+      }
+      const scrollX = scroll ? stickyFinite(Number(scroll.scrollX)) : null;
+      const scrollY = scroll ? stickyFinite(Number(scroll.scrollY)) : null;
+      const wRaw = vpSize ? Number(vpSize.w !== undefined ? vpSize.w : vpSize.width) : NaN;
+      const hRaw = vpSize ? Number(vpSize.h !== undefined ? vpSize.h : vpSize.height) : NaN;
+      rows.set(node, {
+        scrollX: scrollX !== null ? scrollX : frameScrollX,
+        scrollY: scrollY !== null ? scrollY : frameScrollY,
+        viewX: 0,
+        viewY: 0,
+        viewW: Number.isFinite(wRaw) && wRaw >= 0 ? wRaw : 0,
+        viewH: Number.isFinite(hRaw) && hRaw >= 0 ? hRaw : 0,
+      });
+    }
+    let solved = null;
+    try {
+      solved = stickyKernelSolver.solve(rows);
+    } catch (_stickySolveError) {
+      return null;
+    }
+    if (!solved || typeof solved !== 'object' || !Array.isArray(solved.rows)) return null;
+    if (!solved.byNode || typeof solved.byNode.has !== 'function') return null;
+    for (const node of discovered.keys()) {
+      if (!solved.byNode.has(node)) return null;
+    }
+    const out = new Map();
+    for (let i = 0; i < solved.rows.length; i += 1) {
+      const row = solved.rows[i];
+      if (!row || typeof row !== 'object') continue;
+      const node = row.node;
+      if (!node || typeof node !== 'object') continue;
+      const dxRaw = Number(row.dx);
+      const dyRaw = Number(row.dy);
+      const dx = stickyNormZero(Number.isFinite(dxRaw) ? dxRaw : 0);
+      const dy = stickyNormZero(Number.isFinite(dyRaw) ? dyRaw : 0);
+      if (dx !== 0 || dy !== 0) out.set(node, { dx, dy });
+    }
+    if (out.size === 0) return null;
+    return markStickyComposedTotals(out);
+  }
+
   // Paint-time `layoutOf`: shifted copies for sticky subtrees, base boxes
   // everywhere else. Never mutates the adopted layout result.
   function stickyPaintLayoutOf(displacements) {
     if (!displacements || typeof layoutOfFn !== 'function') return layoutOfFn;
     const baseLayoutOf = layoutOfFn;
+    // M448: kernel-solved tables already carry the composed ancestor-or-self
+    // total per row, so they apply directly; the JS oracle table stores own
+    // displacements and keeps the ancestor-chain accumulation below.
+    const composedTotals = displacements[STICKY_COMPOSED_TOTALS] === true;
     return function paintLayoutOf(node) {
       let raw;
       try {
@@ -3259,20 +3384,28 @@ export function createAirRuntime(deps) {
         return null;
       }
       if (!node || typeof node !== 'object') return raw === undefined ? null : raw;
-      // Accumulate every sticky ancestor (including self): the node's paint
-      // box = base box + sum of displacements of sticky ancestors-or-self.
       let dx = 0;
       let dy = 0;
-      let cur = node;
-      let hops = 0;
-      while (cur && typeof cur === 'object' && hops <= 200000) {
-        hops += 1;
-        const disp = displacements.get(cur);
+      if (composedTotals) {
+        const disp = displacements.get(node);
         if (disp) {
-          dx += disp.dx;
-          dy += disp.dy;
+          dx = disp.dx;
+          dy = disp.dy;
         }
-        cur = cur.parentNode && typeof cur.parentNode === 'object' ? cur.parentNode : null;
+      } else {
+        // Accumulate every sticky ancestor (including self): the node's paint
+        // box = base box + sum of displacements of sticky ancestors-or-self.
+        let cur = node;
+        let hops = 0;
+        while (cur && typeof cur === 'object' && hops <= 200000) {
+          hops += 1;
+          const disp = displacements.get(cur);
+          if (disp) {
+            dx += disp.dx;
+            dy += disp.dy;
+          }
+          cur = cur.parentNode && typeof cur.parentNode === 'object' ? cur.parentNode : null;
+        }
       }
       if (dx === 0 && dy === 0) return raw === undefined ? null : raw;
       const normalized = normalizeLayoutBox(raw);
@@ -3337,7 +3470,11 @@ export function createAirRuntime(deps) {
     if (!stickyModelSnapshot) return null;
     const out = new Map();
     for (const [node, disp] of stickyModelSnapshot) out.set(node, { ...disp });
-    return out.size > 0 ? out : null;
+    if (out.size === 0) return null;
+    // M448: keep the composed-total marker on the copy so callers can tell
+    // kernel totals from JS-oracle own displacements.
+    if (stickyModelSnapshot[STICKY_COMPOSED_TOTALS] === true) markStickyComposedTotals(out);
+    return out;
   }
 
   // Public normalized lookup backed by the same `layoutOf` source the render plan reads; fresh copy per call.
@@ -4374,6 +4511,7 @@ export function createAirRuntime(deps) {
   // last `setScrollOffsets` payload (global or per-node); `stickyModelSnapshot`
   // caches the last frame's per-node displacements for stats/diagnostics.
   let stickyMetaMap = null;
+  let stickyKernelSolver = null;
   let stickyScrollFeed = null;
   let stickyModelSnapshot = null;
   let stickyScrollRequests = 0;
@@ -6239,6 +6377,7 @@ export function createAirRuntime(deps) {
     // M874: clear sticky side-band / scroll feed on unmount so a re-init
     // starts from a clean static paint.
     stickyMetaMap = null;
+    stickyKernelSolver = null;
     stickyScrollFeed = null;
     stickyModelSnapshot = null;
     return true;
