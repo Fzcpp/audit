@@ -13,11 +13,15 @@
 //   shadows/backgroundLayers, by M224 against the renumbered
 //   audit-ust1 gridTracks mask, by M234 against the M213 font /
 //   M224 ust1 / M231 render-plan kernels, by M239 against the
-//   M229 layout UST1 side-table consumer kernel, and by M244 against the
+//   M229 layout UST1 side-table consumer kernel, by M244 against the
 //   M236 style kernel (gridTracks + env() safe-area, 15 `air_style_*`
 //   unchanged) after the tower-approved audit-anim-kernel `grid.rs` path
-//   include fix — size/sha are provenance in README/ABI/manifest, not
-//   pinned here).
+//   include fix, by M251 for the additive core ABI v3 handoff profile
+//   (v1 stays 112 exports / abi 1 / 0x7e), and by M257 against the
+//   M252 style kernel (content/counter resolution + always-on validation;
+//   the default-off `content-info` feature adds no exports to the core,
+//   style still 15 `air_style_*` — size/sha are provenance in
+//   README/ABI/manifest, not pinned here).
 //
 // The static pass proves the byte-level structure (magic/version, zero
 // imports, single memory32, exact 112-export pin, section order / index

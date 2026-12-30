@@ -7,6 +7,12 @@
 // emission + env() safe-area support) after fixing the audit-anim-kernel
 // source build (style `grid.rs` path include); export surfaces are again
 // unchanged (style still 15 `air_style_*` functions in both profiles).
+// M251 added the additive core ABI v3 profile (175 exports / 172 functions
+// / ABI 3 / 0x1ffe) and rebuilt all three profiles; M257 rebuilt all three
+// profiles against the M252 style kernel (content/counter resolution +
+// always-on validation; default-off `content-info` feature not enabled in
+// the core): export surfaces unchanged (v1 112 / abi 1 / 0x7e; v2 159 /
+// 156 / abi 2 / 0xffe; v3 175 / 172 / abi 3 / 0x1ffe).
 //
 // Covers the M199 §7-§8 dual-artifact compatibility window (C1):
 //   - verify-wasm.mjs --abi 1|2 expected tables (v1 112 exports / abi 1 /

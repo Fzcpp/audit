@@ -14,10 +14,16 @@
 // functions / ABI 2 / 0xffe). M244 rebuilt both profiles again against the
 // M236 style kernel (gridTracks emission + env() safe-area support, style
 // still 15 functions; audit-anim-kernel source build repaired in the same
-// change): no export drift (159 / 156 / ABI 2 / 0xffe). The committed v1
+// change): no export drift (159 / 156 / ABI 2 / 0xffe). M251 added the
+// additive core ABI v3 profile (v2 stays 159 / 156 / ABI 2 / 0xffe) and
+// rebuilt all three profiles; M257 rebuilt all three profiles against the
+// M252 style kernel (content/counter resolution + always-on validation; the
+// default-off `content-info` feature is not enabled in the core, so style
+// still 15 `air_style_*`): no export drift (159 / 156 / ABI 2 / 0xffe).
+// The committed v1
 // dist/ artifact stays the default profile (112 exports / 109 functions /
-// ABI 1 / caps 0x7e; M227, M224, M234, M239 and M244 rebuilt both profiles
-// together from the same base, v1 export surface unchanged).
+// ABI 1 / caps 0x7e; M227, M224, M234, M239, M244, M251 and M257 rebuilt
+// both profiles together from the same base, v1 export surface unchanged).
 //
 // `tools/air-core-gate/core-gate.mjs` and `src/air-kernel-core/core-loader.mjs`
 // pin the same post-M231 159-export v2 surface (M238), so the real-artifact

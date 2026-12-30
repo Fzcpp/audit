@@ -15,7 +15,10 @@ pub use audit_style_kernel::core_embed;
 pub const CAPABILITY_BIT: u32 = crate::CAP_STYLE;
 
 /// The 15 `air_style_*` exports that the unified core preserves verbatim
-/// under core ABI v1 and v2.
+/// under core ABI v1 and v2. The style kernel's default-off `content-info`
+/// feature (M252) adds 3 content-info exports to the standalone crate but
+/// is not enabled by any audit-core profile, so the linked core style
+/// surface stays 15 (17 under `abi-v3`) `air_style_*` functions.
 #[cfg(not(feature = "abi-v3"))]
 pub const EXPORT_NAMES: &[&str] = &[
     "air_style_abi_version",
