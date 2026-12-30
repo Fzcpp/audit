@@ -2,12 +2,14 @@
  * M270 acceptance: `anim-kernel-adapter.mjs` accepts the unified core ABI v3
  * (`crates/audit-core/dist-v3/audit_core.wasm`, caps 0x1ffe incl. CAP_ANIM
  * 0x400) while keeping ABI v2 (`crates/audit-core/dist-v2/audit_core.wasm`,
- * caps 0xffe) handles working. Covers:
- *   - real dist-v3 core binding through core handle, wasmBytes, wasmModule,
+ * caps 0xffe) handles working. M376/M384: core ABI v4
+ * (`crates/audit-core/dist-v4/audit_core.wasm`, caps 0x7ffe) is accepted as
+ * v3-or-better. Covers:
+ *   - real dist-v3/dist-v4 core binding through core handle, wasmBytes, wasmModule,
  *     exports+memory and bootstrap;
  *   - fail-closed negatives: unsupported core ABI versions, per-ABI known
- *     capability masks (v2 0xffe / v3 0x1ffe), reserved/unknown bits, missing
- *     CAP_ANIM, wrapper/probe mask disagreement, export gaps and memory
+ *     capability masks (v2 0xffe / v3 0x1ffe / v4 0x7ffe), reserved/unknown bits,
+ *     missing CAP_ANIM, wrapper/probe mask disagreement, export gaps and memory
  *     conflicts;
  *   - parity: v3 adapter sampling and transition registry output equals the
  *     v2 adapter and the JS oracle on the same corpus fixtures.
@@ -24,8 +26,10 @@ import {
   ANIM_KERNEL_ABI_VERSION,
   ANIM_KERNEL_CAPABILITY,
   ANIM_KERNEL_CORE_ABI_VERSION,
+  ANIM_KERNEL_CORE_ABI_VERSION_V4,
   ANIM_KERNEL_ERROR,
   ANIM_KERNEL_KNOWN_CAPABILITIES,
+  ANIM_KERNEL_KNOWN_CAPABILITIES_V4,
   ANIM_KERNEL_KNOWN_CAPABILITIES_BY_ABI,
   ANIM_KERNEL_REQUIRED_EXPORTS,
   ANIM_KERNEL_SUPPORTED_CORE_ABI_VERSIONS,
@@ -67,9 +71,13 @@ const CORE_V2_WASM_PATH = fileURLToPath(
 const CORE_V3_WASM_PATH = fileURLToPath(
   new URL('../../crates/audit-core/dist-v3/audit_core.wasm', import.meta.url),
 );
+const CORE_V4_WASM_PATH = fileURLToPath(
+  new URL('../../crates/audit-core/dist-v4/audit_core.wasm', import.meta.url),
+);
 
 let cachedV2Core = null;
 let cachedV3Core = null;
+let cachedV4Core = null;
 
 function loadV2Core() {
   if (cachedV2Core === null) {
@@ -83,6 +91,13 @@ function loadV3Core() {
     cachedV3Core = loadCoreWasm({ wasmBytes: readFileSync(CORE_V3_WASM_PATH), abi: 3 });
   }
   return cachedV3Core;
+}
+
+function loadV4Core() {
+  if (cachedV4Core === null) {
+    cachedV4Core = loadCoreWasm({ wasmBytes: readFileSync(CORE_V4_WASM_PATH), abi: 4 });
+  }
+  return cachedV4Core;
 }
 
 function v2Adapter() {
@@ -122,6 +137,10 @@ function fakeV3(options = {}) {
 
 function fakeV2(options = {}) {
   return fakeCore(loadV2Core(), options);
+}
+
+function fakeV4(options = {}) {
+  return fakeCore(loadV4Core(), options);
 }
 
 function expectError(fn, code, label, check) {
@@ -184,13 +203,15 @@ function applyRegistryOverridesToStaticFields(staticFields, overrides) {
 // Exported contract
 // ---------------------------------------------------------------------------
 
-test('exported contract: v3 is current core ABI, supported [2,3], per-ABI known caps 0xffe/0x1ffe', () => {
+test('exported contract: v3 is current core ABI, supported [2,3,4], per-ABI known caps 0xffe/0x1ffe/0x7ffe', () => {
   assert.equal(ANIM_KERNEL_ABI_VERSION, 1);
   assert.equal(ANIM_KERNEL_CORE_ABI_VERSION, 3);
-  assert.deepEqual([...ANIM_KERNEL_SUPPORTED_CORE_ABI_VERSIONS], [2, 3]);
+  assert.equal(ANIM_KERNEL_CORE_ABI_VERSION_V4, 4);
+  assert.deepEqual([...ANIM_KERNEL_SUPPORTED_CORE_ABI_VERSIONS], [2, 3, 4]);
   assert.equal(ANIM_KERNEL_CAPABILITY, 0x400);
   assert.equal(ANIM_KERNEL_KNOWN_CAPABILITIES, 0x1ffe);
-  assert.deepEqual({ ...ANIM_KERNEL_KNOWN_CAPABILITIES_BY_ABI }, { 2: 0xffe, 3: 0x1ffe });
+  assert.equal(ANIM_KERNEL_KNOWN_CAPABILITIES_V4, 0x7ffe);
+  assert.deepEqual({ ...ANIM_KERNEL_KNOWN_CAPABILITIES_BY_ABI }, { 2: 0xffe, 3: 0x1ffe, 4: 0x7ffe });
   assert.equal(ANIM_KERNEL_REQUIRED_EXPORTS.length, 12);
 });
 
@@ -268,12 +289,78 @@ test('ABI v2 handles stay accepted alongside v3 (0xffe known mask)', () => {
   assert.equal(minimal.coreAbiVersion, 2);
 });
 
+test('accepts the real dist-v4 unified core (abi 4, caps 0x7ffe) and keeps per-ABI masks', () => {
+  const core = loadV4Core();
+  assert.equal(core.exports.air_core_abi_version(), 4);
+  assert.equal(core.exports.air_anim_abi_version(), 1);
+  assert.equal(core.capabilities, 0x7ffe);
+  assert.equal(core.exports.air_core_capabilities(), core.capabilities);
+
+  const adapter = createAnimKernelAdapter({ core });
+  assert.equal(isAnimKernelAdapter(adapter), true);
+  assert.equal(adapter.schema, 'anim-kernel-adapter/1');
+  assert.equal(adapter.namespace, 'anim');
+  assert.equal(adapter.abiVersion, 1);
+  assert.equal(adapter.coreAbiVersion, 4);
+  assert.equal(adapter.capabilities, 0x7ffe);
+  assert.equal(adapter.capabilities & ANIM_KERNEL_CAPABILITY, ANIM_KERNEL_CAPABILITY);
+  assert.equal(adapter.capabilityBit, 0x400);
+  assert.equal(adapter.hasCapability(), true);
+  const report = adapter.report();
+  assert.equal(report.coreAbiVersion, 4);
+  assert.equal(report.capabilities, 0x7ffe);
+  assert.equal(report.abiVersion, 1);
+  assert.ok(report.memoryByteLength > 0);
+
+  // Raw wasm bytes go through the dual-ABI core loader (v4 profile first).
+  const v4Bytes = readFileSync(CORE_V4_WASM_PATH);
+  assert.equal(createAnimKernelAdapter({ wasmBytes: v4Bytes }).coreAbiVersion, 4);
+  assert.equal(createAnimKernelAdapter({ wasmModule: new WebAssembly.Module(v4Bytes) }).coreAbiVersion, 4);
+  assert.equal(resolveAnimKernelAdapter(new Uint8Array(v4Bytes)).coreAbiVersion, 4);
+
+  // Bootstrap result (abi 4) carrying the anim namespace binding.
+  const boot = bootstrapCore(core, { abi: 4, require: ['anim'] });
+  const viaBoot = createAnimKernelAdapter({ bootstrap: boot });
+  assert.equal(viaBoot.coreAbiVersion, 4);
+  assert.equal(viaBoot.capabilities, 0x7ffe);
+
+  // v4 minimal mask carrying only CAP_ANIM is accepted; full 0x7ffe accepted.
+  const minimal = createAnimKernelAdapter({ core: fakeV4({ coreCaps: 0x400 }) });
+  assert.equal(minimal.coreAbiVersion, 4);
+  assert.equal(minimal.capabilities, 0x400);
+  const full = createAnimKernelAdapter({ core: fakeV4({ coreCaps: 0x7ffe }) });
+  assert.equal(full.coreAbiVersion, 4);
+  assert.equal(full.capabilities, 0x7ffe);
+
+  // v3 stays on its 0x1ffe known mask: v4-only bits are unknown on v3.
+  expectError(
+    () => createAnimKernelAdapter({ core: fakeV3({ coreCaps: 0x7ffe }) }),
+    ANIM_KERNEL_ERROR.CAPABILITIES_INVALID,
+    'v3 rejects 0x7ffe',
+  );
+  // v4 rejects bits above 0x7ffe and masks lacking CAP_ANIM.
+  expectError(
+    () => createAnimKernelAdapter({ core: fakeV4({ coreCaps: 0xfffe }) }),
+    ANIM_KERNEL_ERROR.CAPABILITIES_INVALID,
+    'v4 unknown bits',
+  );
+  expectError(
+    () => createAnimKernelAdapter({ core: fakeV4({ coreCaps: 0x7bfe }) }),
+    ANIM_KERNEL_ERROR.CAPABILITY_MISSING,
+    'v4 missing CAP_ANIM',
+    (error) => {
+      assert.equal(error.capabilityBit, 0x400);
+      assert.equal(error.capabilities, 0x7bfe);
+    },
+  );
+});
+
 // ---------------------------------------------------------------------------
 // Fail-closed negatives
 // ---------------------------------------------------------------------------
 
 test('fail-closed: unsupported core ABI versions are rejected with the supported list', () => {
-  for (const abi of [0, 1, 4, 7]) {
+  for (const abi of [0, 1, 5, 7]) {
     expectError(
       () => createAnimKernelAdapter({ core: fakeV3({ coreAbi: abi, coreCaps: 0x1ffe }) }),
       ANIM_KERNEL_ERROR.CORE_ABI_VERSION_MISMATCH,
@@ -281,7 +368,7 @@ test('fail-closed: unsupported core ABI versions are rejected with the supported
       (error) => {
         assert.equal(error.actual, abi);
         assert.equal(error.expected, 3);
-        assert.deepEqual([...error.supported], [2, 3]);
+        assert.deepEqual([...error.supported], [2, 3, 4]);
         assert.equal(error.namespace, 'anim');
       },
     );

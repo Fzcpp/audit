@@ -29,8 +29,10 @@ import {
   ANIM_KERNEL_ABI_VERSION,
   ANIM_KERNEL_CAPABILITY,
   ANIM_KERNEL_CORE_ABI_VERSION,
+  ANIM_KERNEL_CORE_ABI_VERSION_V4,
   ANIM_KERNEL_ERROR,
   ANIM_KERNEL_KNOWN_CAPABILITIES,
+  ANIM_KERNEL_KNOWN_CAPABILITIES_V4,
   ANIM_KERNEL_KNOWN_CAPABILITIES_BY_ABI,
   ANIM_KERNEL_REQUIRED_EXPORTS,
   ANIM_KERNEL_SUPPORTED_CORE_ABI_VERSIONS,
@@ -155,15 +157,34 @@ test('adapter validates the real unified core and reports CAP_ANIM v2 binding', 
   assert.equal(adapter.capabilityBit, ANIM_KERNEL_CAPABILITY);
   assert.equal(ANIM_KERNEL_CAPABILITY, 0x400);
   assert.equal(ANIM_KERNEL_CORE_ABI_VERSION, 3);
-  assert.deepEqual([...ANIM_KERNEL_SUPPORTED_CORE_ABI_VERSIONS], [2, 3]);
+  assert.equal(ANIM_KERNEL_CORE_ABI_VERSION_V4, 4);
+  assert.deepEqual([...ANIM_KERNEL_SUPPORTED_CORE_ABI_VERSIONS], [2, 3, 4]);
   assert.equal(ANIM_KERNEL_KNOWN_CAPABILITIES, 0x1ffe);
-  assert.deepEqual({ ...ANIM_KERNEL_KNOWN_CAPABILITIES_BY_ABI }, { 2: 0xffe, 3: 0x1ffe });
+  assert.equal(ANIM_KERNEL_KNOWN_CAPABILITIES_V4, 0x7ffe);
+  assert.deepEqual({ ...ANIM_KERNEL_KNOWN_CAPABILITIES_BY_ABI }, { 2: 0xffe, 3: 0x1ffe, 4: 0x7ffe });
   assert.equal(ANIM_KERNEL_REQUIRED_EXPORTS.length, 12);
   const report = adapter.report();
   assert.equal(report.capabilities & ANIM_KERNEL_CAPABILITY, ANIM_KERNEL_CAPABILITY);
   assert.ok(report.memoryByteLength > 0);
   assert.equal(adapter.hasCapability(), true);
   assert.equal(adapter.report().capabilities, loadRealCore().capabilities);
+});
+
+test('core ABI v4 (caps 0x7ffe) is accepted alongside v2/v3', () => {
+  const adapter = createAnimKernelAdapter({ core: fakeCore({ coreAbi: 4, coreCaps: 0x7ffe }) });
+  assert.equal(adapter.coreAbiVersion, 4);
+  assert.equal(adapter.capabilities, 0x7ffe);
+  assert.equal(adapter.hasCapability(), true);
+  const minimal = createAnimKernelAdapter({ core: fakeCore({ coreAbi: 4, coreCaps: 0x400 }) });
+  assert.equal(minimal.coreAbiVersion, 4);
+  assert.equal(minimal.capabilities, 0x400);
+  expectError(() => createAnimKernelAdapter({ core: fakeCore({ coreAbi: 4, coreCaps: 0xfffe }) }),
+    ANIM_KERNEL_ERROR.CAPABILITIES_INVALID, 'v4 unknown bits');
+  expectError(() => createAnimKernelAdapter({ core: fakeCore({ coreAbi: 4, coreCaps: 0x7bfe }) }),
+    ANIM_KERNEL_ERROR.CAPABILITY_MISSING, 'v4 missing CAP_ANIM');
+  // v3 stays on its 0x1ffe known mask: v4-only bits are unknown on v3.
+  expectError(() => createAnimKernelAdapter({ core: fakeCore({ coreAbi: 3, coreCaps: 0x7ffe }) }),
+    ANIM_KERNEL_ERROR.CAPABILITIES_INVALID, 'v3 rejects 0x7ffe');
 });
 
 test('adapter source resolution: core, unifiedCore, exports+memory, bootstrap, wasmBytes, adapter passthrough', () => {

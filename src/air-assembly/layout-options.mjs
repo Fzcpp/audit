@@ -193,8 +193,11 @@
  *     `core`, `layoutExports` / instance keys, shared-memory keys) from top-level options and
  *     `options.layoutOptions` into the engine option object, fails closed on conflicting/invalid
  *     bindings, validates injected capability masks with the M113 rules (reserved bit 0 clear,
- *     bits inside `0x1ffe` — core ABI v3 known mask incl. CAP_ARENA_HANDOFF 0x1000; v1 `0x7e`
- *     and v2 `0xffe` handles stay valid subsets; LAYOUT bit required) and cross-checks
+ *     bits inside the per-ABI known mask — core ABI v4 `0x7ffe` incl.
+ *     CAP_RENDER_FILTERS_GROUPS 0x2000 / CAP_RENDER_RESOURCES 0x4000 when the core probes
+ *     `air_core_abi_version() === 4`; v1-v3 cores keep the `0x1ffe` union mask incl.
+ *     CAP_ARENA_HANDOFF 0x1000, with v1 `0x7e` and v2 `0xffe` handles valid subsets; LAYOUT
+ *     bit required) and cross-checks
  *     wrapper masks against
  *     `exports.air_core_capabilities()` when callable, and reports injected capability bits
  *     (`LAYOUT_CORE_CAP_*`) plus whether an
@@ -3406,17 +3409,24 @@ export const LAYOUT_FORWARD_KEYS = Object.freeze([
   ...LAYOUT_WASM_HOST_KEYS,
 ]);
 
-// Unified-core capability bits (crates/audit-core ABI AST1 / ABI v3 §11;
+// Unified-core capability bits (crates/audit-core ABI AST1 / ABI v4 §12;
 // mirrors src/air-kernel-core/capability-router.mjs, reserved bit 0 = 0).
 export const LAYOUT_CORE_CAP_LAYOUT = 1 << 1;
 export const LAYOUT_CORE_CAP_RENDER = 1 << 3;
 export const LAYOUT_CORE_CAP_FONT = 1 << 4;
 export const LAYOUT_CORE_CAP_ARENA_HANDOFF = 0x1000;
-// Every capability bit this revision understands under core ABI v3 (bit 0
-// reserved): bits 1..12 = 0x1ffe incl. CAP_ARENA_HANDOFF 0x1000 (v1 0x7e and
-// v2 0xffe handles are valid subsets). Mirrors
-// src/air-kernel-core/core-loader.mjs CORE_CAPABILITY_BITS_V3.KNOWN_MASK.
-export const LAYOUT_CORE_KNOWN_CAP_MASK = 0x1ffe;
+export const LAYOUT_CORE_CAP_RENDER_FILTERS_GROUPS = 0x2000;
+export const LAYOUT_CORE_CAP_RENDER_RESOURCES = 0x4000;
+export const LAYOUT_CORE_ABI_VERSION_V4 = 4;
+// Every capability bit this revision understands under core ABI v4 (bit 0
+// reserved): bits 1..14 = 0x7ffe (v1 0x7e, v2 0xffe and v3 0x1ffe handles are
+// valid subsets). Mirrors
+// src/air-kernel-core/core-loader.mjs CORE_CAPABILITY_BITS_V4.KNOWN_MASK.
+export const LAYOUT_CORE_KNOWN_CAP_MASK = 0x7ffe;
+// v1-v3 cores keep the pre-v4 union mask (bits 1..12 = 0x1ffe incl.
+// CAP_ARENA_HANDOFF 0x1000). The v4-only bits 13/14 are accepted only when the
+// injected core probes `air_core_abi_version() === 4`.
+export const LAYOUT_CORE_KNOWN_CAP_MASK_V3 = 0x1ffe;
 
 const INJECTION_GROUPS = Object.freeze([
   Object.freeze({ group: 'core', keys: LAYOUT_CORE_BINDING_KEYS }),
@@ -3496,7 +3506,21 @@ function extractInjectedBinding(value) {
   return { exports: value, wrapperMemory: undefined, capabilities: undefined, wrapper: false };
 }
 
-function readCapabilityMask(raw) {
+function coreAbiKnownCapMask(exportsObj) {
+  const abiProbe = safeGet(exportsObj, 'air_core_abi_version');
+  if (typeof abiProbe !== 'function') return LAYOUT_CORE_KNOWN_CAP_MASK_V3;
+  let abi;
+  try {
+    abi = abiProbe.call(exportsObj);
+  } catch (_abiError) {
+    return LAYOUT_CORE_KNOWN_CAP_MASK_V3;
+  }
+  return abi === LAYOUT_CORE_ABI_VERSION_V4
+    ? LAYOUT_CORE_KNOWN_CAP_MASK
+    : LAYOUT_CORE_KNOWN_CAP_MASK_V3;
+}
+
+function readCapabilityMask(raw, knownMask) {
   let value = raw;
   if (isObjectLike(value)) {
     const mask = safeGet(value, 'mask');
@@ -3509,7 +3533,7 @@ function readCapabilityMask(raw) {
   }
   const mask = value >>> 0;
   if ((mask & 1) !== 0) return { valid: false, mask: null, reason: 'reserved-bit-set' };
-  const unknown = (mask & ~LAYOUT_CORE_KNOWN_CAP_MASK) >>> 0;
+  const unknown = (mask & ~knownMask) >>> 0;
   if (unknown !== 0) {
     return { valid: false, mask: null, reason: 'unknown-bits', unknownBits: unknown };
   }
@@ -3529,7 +3553,7 @@ function chooseBindingValue(entries) {
   return entries[0].value;
 }
 
-function probeExportsCapabilityMask(exportsObj) {
+function probeExportsCapabilityMask(exportsObj, knownMask) {
   const fn = safeGet(exportsObj, 'air_core_capabilities');
   if (typeof fn !== 'function') {
     return { present: false, valid: true, mask: null, raw: undefined, reason: null };
@@ -3540,7 +3564,7 @@ function probeExportsCapabilityMask(exportsObj) {
   } catch (err) {
     return { present: true, valid: false, mask: null, raw: undefined, reason: 'threw', cause: err };
   }
-  const parsed = readCapabilityMask(raw);
+  const parsed = readCapabilityMask(raw, knownMask);
   return {
     present: true,
     valid: parsed.valid,
@@ -3652,7 +3676,10 @@ export function resolveAssemblyLayoutCoreOptions(options, userLayoutOptions) {
     const capabilityEntries = [];
     for (const entry of bindingEntries) {
       if (!present(entry.candidate.capabilities)) continue;
-      const parsed = readCapabilityMask(entry.candidate.capabilities);
+      const parsed = readCapabilityMask(
+        entry.candidate.capabilities,
+        coreAbiKnownCapMask(entry.candidate.exports),
+      );
       if (!parsed.valid) {
         throw bindingInvalid(
           `createAir1RuntimeAssembly: ${entry.source} capabilities mask is invalid (${parsed.reason})`,
@@ -3681,7 +3708,10 @@ export function resolveAssemblyLayoutCoreOptions(options, userLayoutOptions) {
         );
       }
     }
-    const exportsProbe = probeExportsCapabilityMask(primary.candidate.exports);
+    const exportsProbe = probeExportsCapabilityMask(
+      primary.candidate.exports,
+      coreAbiKnownCapMask(primary.candidate.exports),
+    );
     if (exportsProbe.present && !exportsProbe.valid) {
       throw bindingInvalid(
         `createAir1RuntimeAssembly: ${primary.source}.exports.air_core_capabilities() did not return a valid capability mask (${exportsProbe.reason})`,
