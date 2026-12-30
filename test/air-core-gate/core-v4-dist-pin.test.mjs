@@ -596,8 +596,8 @@ test('M367 core ABI v4 tooling: profile tables agree across core-gate and verify
   assert.equal(ABI_PROFILES[4].functionCountWithOptional, 193);
   assert.deepEqual(ABI_PROFILES[4].exportsWithOptional, EXPECTED_EXPORTS_V4);
   assert.equal(resolveAbiProfile(4), ABI_PROFILES[4]);
-  // M439: core ABI v5 profile exists (233 exports / 230 functions / 0xfffffe);
-  // 6+ still fails closed.
+  // M439/M456: core ABI v5 profile exists (242 exports / 239 functions /
+  // 0x3fffffe); 6+ still fails closed.
   assert.equal(resolveAbiProfile(5), ABI_PROFILES[5]);
   assert.throws(() => resolveAbiProfile(6), /abi/);
 

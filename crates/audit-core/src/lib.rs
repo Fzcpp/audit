@@ -46,24 +46,27 @@
 //!   content-info exports are required (style 20). Committed artifact:
 //!   `dist-v4/audit_core.wasm` (+ `.wasm.br` twin + manifest).
 //! - **`abi-v5` on (implies `abi-v4`): core ABI version 5 (M396; M439
-//!   aggregates render `abi-v10`).** 233 combined exports (230 functions:
-//!   the 193 v4 functions + 4 S2f `air_render_*` context/bg-layer exports
-//!   (render `abi-v6`) + 3 S2i Stage B `air_render_*` instance-range exports
-//!   (render `abi-v7`) + 2 GEOM-1 `air_render_*` clip-refbox exports (render
-//!   `abi-v8`) + 3 COMP-1 `air_render_*` filter-matrix exports (render
-//!   `abi-v9`) + 3 GEOM-2 `air_render_*` bg-geometry exports (render
-//!   `abi-v10`) = 88 render functions + 5 `air_layout_text_*` text-layout
-//!   exports = 49 layout functions + 8 `air_style_selector_*` selector-parse
-//!   exports = 28 style functions + 6 `air_svg_query_*` query exports = 15
-//!   SVG functions + 3 `fs_atlas_plan*` atlas-plan exports = 18 font
-//!   functions, plus the three linker exports); capabilities `0xfffffe`
-//!   (bits 1..23: the v4 bits plus bit 15 `CAP_RENDER_S2F_CONTEXT` 0x8000,
-//!   bit 16 `CAP_RENDER_S2I_INSTANCE_RANGE` 0x10000, bit 17
-//!   `CAP_RENDER_GEOM_CLIP` 0x20000, bit 18 `CAP_LAYOUT_TEXT` 0x40000, bit 19
-//!   `CAP_STYLE_SELECTOR_PARSE` 0x80000, bit 20 `CAP_SVG_QUERY` 0x100000,
-//!   bit 21 `CAP_FONT_ATLAS_PLAN` 0x200000, bit 22
-//!   `CAP_RENDER_FILTER_MATRIX` 0x400000 and bit 23
-//!   `CAP_RENDER_BG_GEOMETRY` 0x800000). Exact single surface. Committed
+//!   aggregates render `abi-v10`; M456 adds layout `sticky-v1` and style
+//!   `selector-query`).** 242 combined exports (239 functions: the 193 v4
+//!   functions + 4 S2f `air_render_*` context/bg-layer exports (render
+//!   `abi-v6`) + 3 S2i Stage B `air_render_*` instance-range exports (render
+//!   `abi-v7`) + 2 GEOM-1 `air_render_*` clip-refbox exports (render `abi-v8`)
+//!   + 3 COMP-1 `air_render_*` filter-matrix exports (render `abi-v9`) + 3
+//!   GEOM-2 `air_render_*` bg-geometry exports (render `abi-v10`) = 88 render
+//!   functions + 5 `air_layout_text_*` text-layout exports + 4
+//!   `air_layout_sticky_*` sticky-v1 exports = 53 layout functions + 8
+//!   `air_style_selector_*` selector-parse exports + 5
+//!   `air_style_selector_query_*` selector-query exports = 33 style functions
+//!   + 6 `air_svg_query_*` query exports = 15 SVG functions + 3 `fs_atlas_plan*`
+//!   atlas-plan exports = 18 font functions, plus the three linker exports);
+//!   capabilities `0x3fffffe` (bits 1..25: the v4 bits plus bit 15
+//!   `CAP_RENDER_S2F_CONTEXT` 0x8000, bit 16 `CAP_RENDER_S2I_INSTANCE_RANGE`
+//!   0x10000, bit 17 `CAP_RENDER_GEOM_CLIP` 0x20000, bit 18 `CAP_LAYOUT_TEXT`
+//!   0x40000, bit 19 `CAP_STYLE_SELECTOR_PARSE` 0x80000, bit 20
+//!   `CAP_SVG_QUERY` 0x100000, bit 21 `CAP_FONT_ATLAS_PLAN` 0x200000, bit 22
+//!   `CAP_RENDER_FILTER_MATRIX` 0x400000, bit 23 `CAP_RENDER_BG_GEOMETRY`
+//!   0x800000, bit 24 `CAP_LAYOUT_STICKY_V1` 0x1000000 and bit 25
+//!   `CAP_STYLE_SELECTOR_QUERY` 0x2000000). Exact single surface. Committed
 //!   artifact: `dist-v5/audit_core.wasm` (+ `.wasm.br` twin + manifest).
 //!
 //! `ABI.md` is the union contract for all five profiles. Names are
@@ -225,6 +228,20 @@ pub const CAP_RENDER_FILTER_MATRIX: u32 = 1 << 22;
 /// `air_render_bg_geometry_stride_floats`) are linked.
 #[cfg(feature = "abi-v5")]
 pub const CAP_RENDER_BG_GEOMETRY: u32 = 1 << 23;
+/// Core ABI v5 only (bit 24, `0x1000000`): the 4 additive layout `sticky-v1`
+/// sticky displacement exports (M423: `air_layout_sticky_set_scroll`,
+/// `air_layout_sticky_disp_count`, `air_layout_sticky_disp_ptr`,
+/// `air_layout_sticky_disp_stride_u32`) are linked.
+#[cfg(feature = "abi-v5")]
+pub const CAP_LAYOUT_STICKY_V1: u32 = 1 << 24;
+/// Core ABI v5 only (bit 25, `0x2000000`): the 5 additive style
+/// `selector-query` VNODE-1b exports (M432:
+/// `air_style_selector_query_abi_version`,
+/// `air_style_selector_query_program_ensure`, `air_style_selector_query`,
+/// `air_style_selector_query_result_count`,
+/// `air_style_selector_query_result_ptr`) are linked.
+#[cfg(feature = "abi-v5")]
+pub const CAP_STYLE_SELECTOR_QUERY: u32 = 1 << 25;
 
 /// All capability bits defined by core ABI version 1 (0x7e: bits 1..6;
 /// bit 0 reserved, bits 7..31 reserved).
@@ -242,10 +259,10 @@ pub const KNOWN_CAPABILITIES: u32 = 0x1ffe;
 /// bit 0 reserved, bits 15..31 reserved).
 #[cfg(all(feature = "abi-v4", not(feature = "abi-v5")))]
 pub const KNOWN_CAPABILITIES: u32 = 0x7ffe;
-/// All capability bits defined by core ABI version 5 (0xfffffe: bits 1..23;
-/// bit 0 reserved, bits 24..31 reserved).
+/// All capability bits defined by core ABI version 5 (0x3fffffe: bits 1..25;
+/// bit 0 reserved, bits 26..31 reserved).
 #[cfg(feature = "abi-v5")]
-pub const KNOWN_CAPABILITIES: u32 = 0xfffffe;
+pub const KNOWN_CAPABILITIES: u32 = 0x3fffffe;
 
 /// Mask of the four namespace capability bits under core ABI version 1
 /// (0x1e: layout, style, render-plan, font).
@@ -255,7 +272,7 @@ pub const NAMESPACE_CAPABILITIES: u32 =
 /// Mask of the seven namespace capability bits under core ABI versions 2, 3,
 /// 4 and 5 (0x71e: layout, style, render-plan, font, hit-test, SVG,
 /// animation). `CAP_ARENA_HANDOFF`, `CAP_RENDER_FILTERS_GROUPS`,
-/// `CAP_RENDER_RESOURCES` and the nine v5 bits are feature bits, not
+/// `CAP_RENDER_RESOURCES` and the eleven v5 bits are feature bits, not
 /// namespace bits, so the mask stays `0x71e` under v3, v4 and v5.
 #[cfg(feature = "abi-v2")]
 pub const NAMESPACE_CAPABILITIES: u32 = CAP_LAYOUT
@@ -328,12 +345,13 @@ pub const LINKED_CAPABILITIES: u32 = CAP_LAYOUT
     | CAP_RENDER_RESOURCES;
 
 /// Capability bits linked into this build under core ABI version 5: every v4
-/// bit plus the 9 v5 feature bits (`CAP_RENDER_S2F_CONTEXT` bit 15,
+/// bit plus the 11 v5 feature bits (`CAP_RENDER_S2F_CONTEXT` bit 15,
 /// `CAP_RENDER_S2I_INSTANCE_RANGE` bit 16, `CAP_RENDER_GEOM_CLIP` bit 17,
 /// `CAP_LAYOUT_TEXT` bit 18, `CAP_STYLE_SELECTOR_PARSE` bit 19,
 /// `CAP_SVG_QUERY` bit 20, `CAP_FONT_ATLAS_PLAN` bit 21,
-/// `CAP_RENDER_FILTER_MATRIX` bit 22, `CAP_RENDER_BG_GEOMETRY` bit 23) =
-/// `0xfffffe`.
+/// `CAP_RENDER_FILTER_MATRIX` bit 22, `CAP_RENDER_BG_GEOMETRY` bit 23,
+/// `CAP_LAYOUT_STICKY_V1` bit 24, `CAP_STYLE_SELECTOR_QUERY` bit 25) =
+/// `0x3fffffe`.
 #[cfg(feature = "abi-v5")]
 pub const LINKED_CAPABILITIES: u32 = CAP_LAYOUT
     | CAP_STYLE
@@ -357,7 +375,9 @@ pub const LINKED_CAPABILITIES: u32 = CAP_LAYOUT
     | CAP_SVG_QUERY
     | CAP_FONT_ATLAS_PLAN
     | CAP_RENDER_FILTER_MATRIX
-    | CAP_RENDER_BG_GEOMETRY;
+    | CAP_RENDER_BG_GEOMETRY
+    | CAP_LAYOUT_STICKY_V1
+    | CAP_STYLE_SELECTOR_QUERY;
 
 const _: () = assert!(LINKED_CAPABILITIES == KNOWN_CAPABILITIES);
 const _: () = assert!(LINKED_CAPABILITIES & CAP_RESERVED_BIT0 == 0);
@@ -403,7 +423,9 @@ pub fn init_linked_namespaces() {
 /// `air_arena_handoff_abi_version` is 1. The v5 additive kernel slices keep
 /// their own slice version exports: `air_layout_text_abi_version` is 1
 /// (`text-layout-v1`), `air_style_selector_abi_version` is 1
-/// (`selector-parse`) and `air_svg_query_abi_version` is 1 (`svg-query`).
+/// (`selector-parse`), `air_style_selector_query_abi_version` is 1
+/// (`selector-query`) and `air_svg_query_abi_version` is 1 (`svg-query`);
+/// the `sticky-v1` slice has no version export.
 #[no_mangle]
 pub extern "C" fn air_core_abi_version() -> u32 {
     init_linked_namespaces();
@@ -419,10 +441,11 @@ pub extern "C" fn air_core_abi_version() -> u32 {
 /// bits [`CAP_RENDER_S2F_CONTEXT`], [`CAP_RENDER_S2I_INSTANCE_RANGE`],
 /// [`CAP_RENDER_GEOM_CLIP`], [`CAP_LAYOUT_TEXT`],
 /// [`CAP_STYLE_SELECTOR_PARSE`], [`CAP_SVG_QUERY`], [`CAP_FONT_ATLAS_PLAN`],
-/// [`CAP_RENDER_FILTER_MATRIX`], [`CAP_RENDER_BG_GEOMETRY`];
+/// [`CAP_RENDER_FILTER_MATRIX`], [`CAP_RENDER_BG_GEOMETRY`],
+/// [`CAP_LAYOUT_STICKY_V1`], [`CAP_STYLE_SELECTOR_QUERY`];
 /// bit 0 is reserved and higher bits are reserved). Returns `0x7e` under core
 /// ABI v1, `0xffe` under core ABI v2, `0x1ffe` under core ABI v3, `0x7ffe`
-/// under core ABI v4 and `0xfffffe` under core ABI v5.
+/// under core ABI v4 and `0x3fffffe` under core ABI v5.
 #[no_mangle]
 pub extern "C" fn air_core_capabilities() -> u32 {
     init_linked_namespaces();

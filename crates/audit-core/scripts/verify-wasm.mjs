@@ -384,9 +384,9 @@ export const EXPECTED_FUNCTION_EXPORTS_V4 = Object.freeze([
 ]);
 
 // ---------------------------------------------------------------------------
-// Core ABI v5 expected surface (M396; M439 aggregates render abi-v10). One
-// aggregated profile enabling every default-off kernel feature slice on top
-// of v4:
+// Core ABI v5 expected surface (M396; M439 aggregates render abi-v10; M456
+// adds layout sticky-v1 and style selector-query). One aggregated profile
+// enabling every default-off kernel feature slice on top of v4:
 //   render 88 = 73 v4 + 4 S2f abi-v6 (air_render_set_context +
 //     air_render_bg_layer_info_count/_ptr/_stride_floats) + 3 S2i Stage B
 //     abi-v7 (air_render_item_instance_range_count/_ptr/_stride_u32) + 2
@@ -394,24 +394,29 @@ export const EXPECTED_FUNCTION_EXPORTS_V4 = Object.freeze([
 //     air_render_set_clip_refbox) + 3 COMP-1 filter-matrix abi-v9
 //     (air_render_filter_matrix_count/_ptr/_stride_floats) + 3 GEOM-2
 //     bg-geometry abi-v10 (air_render_bg_geometry_count/_ptr/_stride_floats);
-//   layout 49 = 44 v3 + 5 text-layout-v1 (air_layout_text_*);
-//   style 28 = 20 v4 + 8 selector-parse (air_style_selector_*);
+//   layout 53 = 44 v3 + 5 text-layout-v1 (air_layout_text_*) + 4 sticky-v1
+//     (air_layout_sticky_set_scroll / _disp_count / _disp_ptr /
+//     _disp_stride_u32);
+//   style 33 = 20 v4 + 8 selector-parse (air_style_selector_*) + 5
+//     selector-query (air_style_selector_query_*);
 //   svg 15 = 9 + 6 svg-query (air_svg_query_*);
 //   font 18 = 15 + 3 atlas-plan (fs_atlas_plan*).
-// Exact single surface (no optional group): 230 function exports = core 2 +
-// arena 7 + layout 49 + style 28 + render 88 + font 18 + hit 11 + svg 15 +
-// anim 12; plus memory / __data_end / __heap_base = 233 exports.
-// Capability mask 0xfffffe (bits 1..23): bit 15 CAP_RENDER_S2F_CONTEXT
+// Exact single surface (no optional group): 239 function exports = core 2 +
+// arena 7 + layout 53 + style 33 + render 88 + font 18 + hit 11 + svg 15 +
+// anim 12; plus memory / __data_end / __heap_base = 242 exports.
+// Capability mask 0x3fffffe (bits 1..25): bit 15 CAP_RENDER_S2F_CONTEXT
 // 0x8000, bit 16 CAP_RENDER_S2I_INSTANCE_RANGE 0x10000, bit 17
 // CAP_RENDER_GEOM_CLIP 0x20000, bit 18 CAP_LAYOUT_TEXT 0x40000, bit 19
 // CAP_STYLE_SELECTOR_PARSE 0x80000, bit 20 CAP_SVG_QUERY 0x100000, bit 21
 // CAP_FONT_ATLAS_PLAN 0x200000, bit 22 CAP_RENDER_FILTER_MATRIX 0x400000,
-// bit 23 CAP_RENDER_BG_GEOMETRY 0x800000. NAMESPACE_CAPABILITIES stays 0x71e
-// (all nine new bits are feature bits, not namespace bits). Namespace ABI
-// versions stay layout 2, style 1, render 3, hit/svg/anim 1, arena handoff 1;
-// the additive v5 slices carry their own slice version exports
-// (air_layout_text_abi_version / air_style_selector_abi_version /
-// air_svg_query_abi_version = 1).
+// bit 23 CAP_RENDER_BG_GEOMETRY 0x800000, bit 24 CAP_LAYOUT_STICKY_V1
+// 0x1000000, bit 25 CAP_STYLE_SELECTOR_QUERY 0x2000000.
+// NAMESPACE_CAPABILITIES stays 0x71e (all eleven new bits are feature bits,
+// not namespace bits). Namespace ABI versions stay layout 2, style 1, render
+// 3, hit/svg/anim 1, arena handoff 1; the additive v5 slices carry their own
+// slice version exports (air_layout_text_abi_version /
+// air_style_selector_abi_version / air_style_selector_query_abi_version /
+// air_svg_query_abi_version = 1; sticky-v1 has no version export).
 // ---------------------------------------------------------------------------
 export const CAP_RENDER_S2F_CONTEXT = 0x8000;
 export const CAP_RENDER_S2I_INSTANCE_RANGE = 0x10000;
@@ -422,13 +427,19 @@ export const CAP_SVG_QUERY = 0x100000;
 export const CAP_FONT_ATLAS_PLAN = 0x200000;
 export const CAP_RENDER_FILTER_MATRIX = 0x400000;
 export const CAP_RENDER_BG_GEOMETRY = 0x800000;
-export const KNOWN_CAPABILITIES_V5 = 0xfffffe;
+export const CAP_LAYOUT_STICKY_V1 = 0x1000000;
+export const CAP_STYLE_SELECTOR_QUERY = 0x2000000;
+export const KNOWN_CAPABILITIES_V5 = 0x3fffffe;
 export const EXPECTED_CAPABILITIES_V5 = KNOWN_CAPABILITIES_V5;
 export const EXPECTED_ABI_VERSION_V5 = 5;
 
-// 5 additive layout text-layout exports (layout `text-layout-v1`, M389).
+// 9 additive layout v5 exports: 5 text-layout-v1 (M389) + 4 sticky-v1 (M423).
 export const LAYOUT_FUNCTION_EXPORTS_V5 = Object.freeze([
   ...LAYOUT_FUNCTION_EXPORTS_V3,
+  'air_layout_sticky_disp_count',
+  'air_layout_sticky_disp_ptr',
+  'air_layout_sticky_disp_stride_u32',
+  'air_layout_sticky_set_scroll',
   'air_layout_text_abi_version',
   'air_layout_text_break_opportunities',
   'air_layout_text_cluster_boundaries',
@@ -436,7 +447,8 @@ export const LAYOUT_FUNCTION_EXPORTS_V5 = Object.freeze([
   'air_layout_text_measure',
 ].sort());
 
-// 8 additive style selector-parse exports (style `selector-parse`, M392).
+// 13 additive style v5 exports: 8 selector-parse (M392) + 5 selector-query
+// (M432).
 export const STYLE_FUNCTION_EXPORTS_V5 = Object.freeze([
   ...STYLE_FUNCTION_EXPORTS_V4,
   'air_style_selector_abi_version',
@@ -447,6 +459,11 @@ export const STYLE_FUNCTION_EXPORTS_V5 = Object.freeze([
   'air_style_selector_parse',
   'air_style_selector_program_len',
   'air_style_selector_program_ptr',
+  'air_style_selector_query',
+  'air_style_selector_query_abi_version',
+  'air_style_selector_query_program_ensure',
+  'air_style_selector_query_result_count',
+  'air_style_selector_query_result_ptr',
 ].sort());
 
 // 15 additive render exports: 4 S2f abi-v6 + 3 S2i Stage B abi-v7 + 2 GEOM-1

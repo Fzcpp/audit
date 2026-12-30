@@ -1,12 +1,14 @@
 //! Layout namespace (`air_layout_*`, 34 exports by default; 40 under Cargo
-//! feature `abi-v2`; 44 under Cargo feature `abi-v3` and `abi-v4`; 49 under
+//! feature `abi-v2`; 44 under Cargo feature `abi-v3` and `abi-v4`; 53 under
 //! Cargo feature `abi-v5`, which also enables the layout kernel's
-//! `text-layout-v1` feature: 44 + 5 `air_layout_text_*` exports) linked
-//! from `audit-layout-kernel` as an `rlib` dependency.
+//! `text-layout-v1` and `sticky-v1` features: 44 + 5 `air_layout_text_*` +
+//! 4 `air_layout_sticky_*` displacement exports) linked from
+//! `audit-layout-kernel` as an `rlib` dependency.
 //!
 //! Export contract source: `crates/audit-layout-kernel/src/v2_abi.rs`
 //! (standalone ABI v2, 0 imports, 34 default function exports + 6 additive
-//! `abi-v2` CAP_TEXT exports + 4 `abi-v3` handoff segment exports + `memory`
+//! `abi-v2` CAP_TEXT exports + 4 `abi-v3` handoff segment exports + 5
+//! `text-layout-v1` exports + 4 `sticky-v1` exports + `memory`
 //! / `__data_end` / `__heap_base`). The kernel's `core_embed` module is
 //! re-exported here; [`init`] and [`force_link`] retain every active C ABI
 //! export through LTO and wasm section GC.
@@ -155,11 +157,13 @@ pub const EXPORT_NAMES: &[&str] = &[
     "air_layout_touched_stride",
 ];
 
-/// The 49 `air_layout_*` exports under core ABI v5: the 44 v3 exports plus
+/// The 53 `air_layout_*` exports under core ABI v5: the 44 v3 exports plus
 /// the 5 M389 `text-layout-v1` text-layout exports
 /// (`air_layout_text_abi_version`, `air_layout_text_cluster_boundaries`,
 /// `air_layout_text_break_opportunities`, `air_layout_text_kinsoku_intervals`,
-/// `air_layout_text_measure`).
+/// `air_layout_text_measure`) and the 4 M423 `sticky-v1` sticky displacement
+/// exports (`air_layout_sticky_set_scroll`, `air_layout_sticky_disp_count`,
+/// `air_layout_sticky_disp_ptr`, `air_layout_sticky_disp_stride_u32`).
 #[cfg(feature = "abi-v5")]
 pub const EXPORT_NAMES: &[&str] = &[
     "air_layout_abi_version",
@@ -197,7 +201,11 @@ pub const EXPORT_NAMES: &[&str] = &[
     "air_layout_set_tree_from_segments",
     "air_layout_stage_text_run",
     "air_layout_sticky_count",
+    "air_layout_sticky_disp_count",
+    "air_layout_sticky_disp_ptr",
+    "air_layout_sticky_disp_stride_u32",
     "air_layout_sticky_ptr",
+    "air_layout_sticky_set_scroll",
     "air_layout_text_abi_version",
     "air_layout_text_break_opportunities",
     "air_layout_text_cluster_boundaries",
@@ -218,12 +226,17 @@ pub const EXPORT_NAMES: &[&str] = &[
 #[cfg(feature = "abi-v5")]
 pub const TEXT_CAPABILITY_BIT: u32 = crate::CAP_LAYOUT_TEXT;
 
+/// Core ABI v5 feature capability bit for the 4 additive `air_layout_sticky_*`
+/// sticky-v1 displacement exports (bit 24, `CAP_LAYOUT_STICKY_V1` 0x1000000).
+#[cfg(feature = "abi-v5")]
+pub const STICKY_V1_CAPABILITY_BIT: u32 = crate::CAP_LAYOUT_STICKY_V1;
+
 /// Retain every active `air_layout_*` C ABI export in the unified core
 /// artifact.
 ///
 /// Delegates to [`core_embed::force_link`]; returns the number of non-null
 /// retained symbols (`34` by default, `40` under feature `abi-v2`, `44` under
-/// feature `abi-v3`, `49` under feature `abi-v5`).
+/// feature `abi-v3`, `53` under feature `abi-v5`).
 pub fn force_link() -> usize {
     core_embed::force_link()
 }

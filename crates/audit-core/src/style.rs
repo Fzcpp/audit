@@ -1,20 +1,22 @@
 //! Style namespace (`air_style_*`, 15 exports by default and under
 //! `abi-v2`; 20 under Cargo feature `abi-v3` and `abi-v4`, which also enables
 //! the style kernel's `content-info` feature: 17 abi-v3 + 3
-//! `air_style_content_*` exports; 28 under Cargo feature `abi-v5`, which also
-//! enables the style kernel's `selector-parse` feature: 20 + 8
-//! `air_style_selector_*` exports) linked from `audit-style-kernel` as an
-//! `rlib` dependency.
+//! `air_style_content_*` exports; 33 under Cargo feature `abi-v5`, which also
+//! enables the style kernel's `selector-parse` and `selector-query` features:
+//! 20 + 8 `air_style_selector_*` + 5 `air_style_selector_query_*` exports)
+//! linked from `audit-style-kernel` as an `rlib` dependency.
 //!
 //! Export contract source: `crates/audit-style-kernel/src/abi.rs` (standalone
 //! ABI v1, 0 imports, 15 function exports + `memory` / `__data_end` /
 //! `__heap_base`; Cargo feature `abi-v3` adds the 2 handoff-producer exports
-//! `air_style_publish_segments` / `air_style_segment_id`, and the
+//! `air_style_publish_segments` / `air_style_segment_id`, the
 //! `content-info` feature adds the 3 M252 content-info exports
 //! `air_style_content_count` / `air_style_content_ptr` /
-//! `air_style_content_len`). The kernel's `core_embed` module is re-exported
-//! here; [`init`] and [`force_link`] retain every active C ABI export through
-//! LTO and wasm section GC.
+//! `air_style_content_len`, `selector-parse` adds the 8 `air_style_selector_*`
+//! exports and `selector-query` (implies `selector-parse`) adds the 5
+//! `air_style_selector_query_*` exports). The kernel's `core_embed` module is
+//! re-exported here; [`init`] and [`force_link`] retain every active C ABI
+//! export through LTO and wasm section GC.
 
 pub use audit_style_kernel::core_embed;
 
@@ -76,11 +78,16 @@ pub const EXPORT_NAMES: &[&str] = &[
     "air_style_styles_ptr",
 ];
 
-/// The 28 `air_style_*` exports under core ABI v5: the 20 v4 exports plus
+/// The 33 `air_style_*` exports under core ABI v5: the 20 v4 exports plus
 /// the 8 M392 `selector-parse` VNODE-1a parser exports
 /// (`air_style_selector_abi_version`, `air_style_selector_parse`,
 /// `air_style_selector_program_ptr` / `_len`, `air_style_selector_error_code`
-/// / `_position` / `_message_ptr` / `_message_len`).
+/// / `_position` / `_message_ptr` / `_message_len`) and the 5 M432
+/// `selector-query` VNODE-1b exports
+/// (`air_style_selector_query_abi_version`,
+/// `air_style_selector_query_program_ensure`, `air_style_selector_query`,
+/// `air_style_selector_query_result_count`,
+/// `air_style_selector_query_result_ptr`).
 #[cfg(feature = "abi-v5")]
 pub const EXPORT_NAMES: &[&str] = &[
     "air_style_abi_version",
@@ -104,6 +111,11 @@ pub const EXPORT_NAMES: &[&str] = &[
     "air_style_selector_parse",
     "air_style_selector_program_len",
     "air_style_selector_program_ptr",
+    "air_style_selector_query",
+    "air_style_selector_query_abi_version",
+    "air_style_selector_query_program_ensure",
+    "air_style_selector_query_result_count",
+    "air_style_selector_query_result_ptr",
     "air_style_session_free",
     "air_style_session_new",
     "air_style_set_tree",
@@ -117,6 +129,12 @@ pub const EXPORT_NAMES: &[&str] = &[
 /// exports (bit 19, `CAP_STYLE_SELECTOR_PARSE` 0x80000).
 #[cfg(feature = "abi-v5")]
 pub const SELECTOR_PARSE_CAPABILITY_BIT: u32 = crate::CAP_STYLE_SELECTOR_PARSE;
+
+/// Core ABI v5 feature capability bit for the 5 additive
+/// `air_style_selector_query_*` exports (bit 25, `CAP_STYLE_SELECTOR_QUERY`
+/// 0x2000000).
+#[cfg(feature = "abi-v5")]
+pub const SELECTOR_QUERY_CAPABILITY_BIT: u32 = crate::CAP_STYLE_SELECTOR_QUERY;
 
 /// Retain every `air_style_*` C ABI export in the unified core artifact.
 ///
