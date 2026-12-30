@@ -197,8 +197,8 @@ test('m711: boxhead icon + logo shapes rasterize end-to-end when Blob bitmaps ar
     },
   });
   const svgCore = loadCoreWasm({
-    wasmBytes: new Uint8Array(readFileSync(new URL('../../crates/audit-core/dist-v2/audit_core.wasm', import.meta.url))),
-    abi: 2,
+    wasmBytes: new Uint8Array(readFileSync(new URL('../../crates/audit-core/dist-v3/audit_core.wasm', import.meta.url))),
+    abi: 3,
   });
   const cache = createSvgRasterCache({ decodeImage: decoder, svgCore });
   const doc = makeDoc();

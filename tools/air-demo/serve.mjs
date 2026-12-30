@@ -6,7 +6,7 @@
  *   `/boot.mjs`, `/styles.css` -> audit/demo/air1-static/...
  *   `/demo/air1-static/*`      -> audit/demo/air1-static/...
  *   `/src/*`                   -> audit/src/* (relative module imports in air-assembly resolve here)
- *   `/crates/*`                -> audit/crates/* (unified ABI v2 `audit-core/dist-v2/audit_core.wasm` + `.wasm.br`)
+ *   `/crates/*`                -> audit/crates/* (unified ABI v3 `audit-core/dist-v3/audit_core.wasm` + `.wasm.br`)
  *   `/__fonts/<name>.ttf`      -> optional read-only system font candidates (never committed fonts)
  *
  * Security / robustness:

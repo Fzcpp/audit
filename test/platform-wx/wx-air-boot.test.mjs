@@ -34,7 +34,7 @@ const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
 const AUDIT_ROOT = path.resolve(TEST_DIR, '..', '..');
 const SRC_PATH = path.join(AUDIT_ROOT, 'src', 'platform', 'wx', 'wx-air-boot.mjs');
 const WASM_PATH = path.join(AUDIT_ROOT, 'crates', 'audit-font-shaper', 'dist', 'audit_font_shaper.wasm');
-const CORE_WASM_PATH = path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist-v2', 'audit_core.wasm');
+const CORE_WASM_PATH = path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist-v3', 'audit_core.wasm');
 const CORE_WASM_EXPORT_COUNT = WebAssembly.Module.exports(new WebAssembly.Module(fs.readFileSync(CORE_WASM_PATH))).length;
 
 function readWasmBytes() {
@@ -870,8 +870,8 @@ test('options.html boots on one VirtualDocument with real AirFontShaper/provider
     assert.equal(boot.coreWasm.path, WX_AIR_CORE_WASM_PACKAGE_PATH);
     assert.equal(boot.coreWasm.exportCount, CORE_WASM_EXPORT_COUNT);
     assert.equal(boot.coreWasm.expectedExportCount, AUDIT_CORE_EXPORTS.length);
-    assert.equal(boot.coreWasm.abiVersion, 2);
-    assert.equal(boot.coreWasm.capabilities, 0xffe);
+    assert.equal(boot.coreWasm.abiVersion, 3);
+    assert.equal(boot.coreWasm.capabilities, 0x1ffe);
     assert.equal(boot.coreWasm.usedBrFallback, false);
     assert.deepEqual(boot.coreWasm.attemptedPaths, [WX_AIR_CORE_WASM_PACKAGE_PATH]);
     assert.equal(boot.fontWasm.profile, 'audit-core');
@@ -1846,11 +1846,13 @@ test('Phase F F-3: bootGame injects packaged font.faf1 and the real assembly rep
   }
 });
 
-test('M232 injected core fails closed on retired v1 exports, wrong ABI version, or missing CAP_HIT_TEST', async () => {
-  const v2Bytes = readCoreWasmBytes();
-  const v2Exports = (await WebAssembly.instantiate(v2Bytes, {})).instance.exports;
+test('M232/M256 injected core fails closed on retired v1/v2 exports, wrong ABI version, or missing required CAP bits', async () => {
+  const v3Bytes = readCoreWasmBytes();
+  const v3Exports = (await WebAssembly.instantiate(v3Bytes, {})).instance.exports;
   const v1DistPath = path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist', 'audit_core.wasm');
   const v1Exports = (await WebAssembly.instantiate(fs.readFileSync(v1DistPath), {})).instance.exports;
+  const v2DistPath = path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist-v2', 'audit_core.wasm');
+  const v2Exports = (await WebAssembly.instantiate(fs.readFileSync(v2DistPath), {})).instance.exports;
 
   const baseOpts = {
     screenCanvas: createMockWx({ noWasmHost: true }).state.screenCanvas,
@@ -1859,7 +1861,7 @@ test('M232 injected core fails closed on retired v1 exports, wrong ABI version, 
     fontFamily: 'TestSans',
   };
 
-  // Retired v1 core exports (112 names) fail the strict ABI v2 export profile.
+  // Retired v1 core exports (112 names) fail the strict ABI v3 export profile.
   {
     const mock = createMockWx({ noWasmHost: true });
     await assert.rejects(
@@ -1870,10 +1872,22 @@ test('M232 injected core fails closed on retired v1 exports, wrong ABI version, 
     );
   }
 
-  // A v2-shaped core reporting ABI 1 is rejected by verifyCoreWasmAbi.
+  // Retired v2 core exports (159 names, missing the 16 additive v3 exports)
+  // fail the strict ABI v3 export profile.
   {
     const mock = createMockWx({ noWasmHost: true });
-    const wrongAbi = { ...v2Exports, air_core_abi_version: () => 1 };
+    await assert.rejects(
+      () => createWxAirBoot({ ...baseOpts, wx: mock.wx, screenCanvas: mock.state.screenCanvas, coreExports: v2Exports }),
+      (e) => e instanceof WxAirBootError
+        && e.code === WX_AIR_BOOT_ERROR_CODES.CORE_WASM_FAILED
+        && e.cause && e.cause.code === 'WX_WASM_MISSING_EXPORTS',
+    );
+  }
+
+  // A v3-shaped core reporting ABI 1 or ABI 2 is rejected by verifyCoreWasmAbi.
+  for (const wrongVersion of [1, 2]) {
+    const mock = createMockWx({ noWasmHost: true });
+    const wrongAbi = { ...v3Exports, air_core_abi_version: () => wrongVersion };
     await assert.rejects(
       () => createWxAirBoot({ ...baseOpts, wx: mock.wx, screenCanvas: mock.state.screenCanvas, coreExports: wrongAbi }),
       (e) => e instanceof WxAirBootError
@@ -1882,12 +1896,24 @@ test('M232 injected core fails closed on retired v1 exports, wrong ABI version, 
     );
   }
 
-  // A v2 core without CAP_HIT_TEST (0x100) fails the required-capability check.
+  // A v3 core without CAP_HIT_TEST (0x100) fails the required-capability check.
   {
     const mock = createMockWx({ noWasmHost: true });
-    const noHit = { ...v2Exports, air_core_capabilities: () => 0xffe & ~0x100 };
+    const noHit = { ...v3Exports, air_core_capabilities: () => 0x1ffe & ~0x100 };
     await assert.rejects(
       () => createWxAirBoot({ ...baseOpts, wx: mock.wx, screenCanvas: mock.state.screenCanvas, coreExports: noHit }),
+      (e) => e instanceof WxAirBootError
+        && e.code === WX_AIR_BOOT_ERROR_CODES.CORE_WASM_FAILED
+        && e.cause && e.cause.code === 'WX_WASM_CORE_ABI_INVALID',
+    );
+  }
+
+  // A v3 core without CAP_ARENA_HANDOFF (0x1000) fails the required-capability check.
+  {
+    const mock = createMockWx({ noWasmHost: true });
+    const noArena = { ...v3Exports, air_core_capabilities: () => 0x1ffe & ~0x1000 };
+    await assert.rejects(
+      () => createWxAirBoot({ ...baseOpts, wx: mock.wx, screenCanvas: mock.state.screenCanvas, coreExports: noArena }),
       (e) => e instanceof WxAirBootError
         && e.code === WX_AIR_BOOT_ERROR_CODES.CORE_WASM_FAILED
         && e.cause && e.cause.code === 'WX_WASM_CORE_ABI_INVALID',

@@ -374,7 +374,7 @@ function coreFuncs(mock) {
 test('M130 module contract: constants align with contracts, core-loader and ABI surface', () => {
   assert.equal(STYLE_CORE_ADAPTER_NAME, 'style-core-adapter');
   assert.equal(STYLE_CORE_DEFAULT_RESOLVER, 'js');
-  assert.equal(STYLE_CORE_ABI_VERSION, 1);
+  assert.equal(STYLE_CORE_ABI_VERSION, 3);
   assert.equal(STYLE_KERNEL_ABI_VERSION, 1);
   assert.equal(STYLE_CORE_RECORD_WORDS, 128);
   assert.equal(STYLE_CORE_RECORD_WORDS, STYLE_RECORD_V2_STRIDE_WORDS);
@@ -390,8 +390,14 @@ test('M130 module contract: constants align with contracts, core-loader and ABI 
     FONT: 16,
     SHARED_MEMORY: 32,
     ZERO_COPY_ARENA: 64,
+    TEXT: 0x80,
+    HIT_TEST: 0x100,
+    SVG: 0x200,
+    ANIM: 0x400,
+    RENDER_EXT: 0x800,
+    ARENA_HANDOFF: 0x1000,
   }));
-  assert.equal(STYLE_CORE_KNOWN_CAPABILITIES, 0b1111110);
+  assert.equal(STYLE_CORE_KNOWN_CAPABILITIES, 0x1ffe);
 
   assert.equal(STYLE_CORE_FUNCTION_EXPORTS.length, 15);
   assert.equal(new Set(STYLE_CORE_FUNCTION_EXPORTS).size, 15);
@@ -782,7 +788,7 @@ test('M130 standalone style injection (no unified-core probes) and unified-surfa
     STYLE_CORE_KNOWN_CAPABILITIES,
   ]) {
     const adapter = createStyleCoreAdapter({
-      exports: withCore(sfuncs, () => 1, () => mask),
+      exports: withCore(sfuncs, () => 3, () => mask),
       memory: styleOnlyMock.memory,
     });
     assert.equal(adapter.capabilities, mask);
@@ -843,11 +849,31 @@ test('M130 unified-core ABI/capability checks fail closed', () => {
   const funcs = styleOnly(mock.exports);
   const mem = mock.memory;
 
-  for (const abi of [2, 0, 1.5, '1', null]) {
+  for (const abi of [4, 0, 1.5, '1', null]) {
     expectAdapterError(
       () => createStyleCoreAdapter({ exports: withCore(funcs, () => abi, () => DEFAULT_CAPS), memory: mem }),
       STYLE_CORE_ADAPTER_ERROR.CORE_ABI_VERSION_MISMATCH,
-      (err) => err.expected === 1 && err.abiVersion === abi,
+      (err) => err.expected === 3 && err.abiVersion === abi && Array.isArray(err.supported),
+    );
+  }
+  // M256: ABI 1/2/3 handles with their per-ABI known masks are all accepted;
+  // v3 unlocks CAP_ARENA_HANDOFF (0x1000); v2 keeps rejecting it as unknown.
+  for (const [abi, mask] of [[1, 0x7e], [2, 0xffe], [3, 0x1ffe], [3, 0x1000 | STYLE_CORE_CAPABILITY.STYLE]]) {
+    const adapter = createStyleCoreAdapter({
+      exports: withCore(funcs, () => abi, () => mask),
+      memory: mem,
+    });
+    assert.equal(adapter.mode, 'unified-core');
+    assert.equal(adapter.coreAbiVersion, abi);
+    assert.equal(adapter.capabilities, mask);
+    assert.equal(adapter.hasCapability(STYLE_CORE_CAPABILITY.STYLE), true);
+    assert.equal(adapter.dispose(), true);
+  }
+  for (const [abi, mask] of [[1, 0xffe], [2, 0x1ffe]]) {
+    expectAdapterError(
+      () => createStyleCoreAdapter({ exports: withCore(funcs, () => abi, () => mask), memory: mem }),
+      STYLE_CORE_ADAPTER_ERROR.CAPABILITIES_INVALID,
+      (err) => err.reason === 'unknown-bits' && err.unknownBits !== 0,
     );
   }
   expectAdapterError(
@@ -882,7 +908,7 @@ test('M130 unified-core ABI/capability checks fail closed', () => {
       (err) => err.reason === 'reserved-bit-set' && err.capabilities === (mask >>> 0),
     );
   }
-  for (const mask of [0x80, 0x80 | DEFAULT_CAPS, 0x80000004, 0x1000004, 0x7e | (1 << 7)]) {
+  for (const mask of [0x2000, 0x2000 | DEFAULT_CAPS, 0x80000004, 0x1000004, 0x1ffe | 0x2000]) {
     expectAdapterError(
       () => createStyleCoreAdapter({ exports: withCore(funcs, () => 1, () => mask), memory: mem }),
       STYLE_CORE_ADAPTER_ERROR.CAPABILITIES_INVALID,

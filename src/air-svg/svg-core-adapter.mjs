@@ -1,10 +1,10 @@
 /**
  * Production adapter for the unified core SVG namespace (`air_svg_*`,
- * core ABI v2 `CAP_SVG 0x200`).
+ * core ABI v3 `CAP_SVG 0x200`; core ABI v1/v2 handles stay accepted).
  *
  * The host loads the unified persistent core through the existing
- * `src/air-kernel-core/core-loader.mjs` (`loadCoreWasm({ abi: 2 })`) or
- * `core-bootstrap.mjs` (`bootstrapCore(core, { abi: 2 })`) and injects the
+ * `src/air-kernel-core/core-loader.mjs` (`loadCoreWasm({ abi: 3 })`) or
+ * `core-bootstrap.mjs` (`bootstrapCore(core, { abi: 3 })`) and injects the
  * resulting handle / namespace binding here; this module never loads or
  * instantiates wasm itself (no parallel standalone wasm loader). Accepted
  * binding shapes mirror the other namespace adapters (`style-core-adapter`,
@@ -30,9 +30,11 @@
  * Fail-closed validation:
  *   - every binding source is normalized to one exports table + one shared
  *     memory; conflicting bindings / memories throw typed errors;
- *   - the unified-core probes are required: `air_core_abi_version() === 2`,
- *     `air_core_capabilities()` a valid mask (bit 0 reserved clear, no bits
- *     outside `0xffe`) carrying `CAP_SVG` (0x200); a wrapper-declared
+ *   - the unified-core probes are required: `air_core_abi_version()` is a
+ *     supported core ABI version (1, 2 or 3; current 3),
+ *     `air_core_capabilities()` a valid mask for that ABI profile (bit 0
+ *     reserved clear, no bits outside the per-ABI known mask: v1 0x7e /
+ *     v2 0xffe / v3 0x1ffe) carrying `CAP_SVG` (0x200); a wrapper-declared
  *     capability mask must agree; a core lacking `CAP_SVG` fails closed with
  *     `SVG_CORE_ADAPTER_CAPABILITY_MISSING` before any SVG export is called;
  *   - all 9 `air_svg_*` exports must be callable and
@@ -62,7 +64,8 @@ export const SVG_CORE_ADAPTER_NAME = 'svg-core-adapter';
 export const SVG_CORE_NAMESPACE = 'svg';
 export const SVG_CORE_BACKEND = 'unified-core';
 export const SVG_CORE_ABI_VERSION = 1;
-export const SVG_CORE_CORE_ABI_VERSION = 2;
+export const SVG_CORE_CORE_ABI_VERSION = 3;
+export const SVG_CORE_CORE_SUPPORTED_ABI_VERSIONS = Object.freeze([1, 2, 3]);
 export const SVG_CORE_CAP_SVG = 0x200;
 export const SVG_CORE_CAPABILITY = Object.freeze({
   RESERVED: 1 << 0,
@@ -77,8 +80,24 @@ export const SVG_CORE_CAPABILITY = Object.freeze({
   SVG: 0x200,
   ANIM: 0x400,
   RENDER_EXT: 0x800,
+  ARENA_HANDOFF: 0x1000,
 });
-export const SVG_CORE_KNOWN_CAPABILITIES = 0xffe;
+// M256: core ABI v3 known mask (bits 1..12 incl. CAP_ARENA_HANDOFF 0x1000);
+// ABI 1 (0x7e) / ABI 2 (0xffe) handles stay accepted with their per-ABI known
+// masks (see SVG_CORE_KNOWN_CAPABILITIES_BY_ABI).
+export const SVG_CORE_KNOWN_CAPABILITIES = 0x1ffe;
+const SVG_CORE_KNOWN_CAPABILITIES_BY_ABI = Object.freeze({
+  1: 0x7e,
+  2: 0xffe,
+  3: 0x1ffe,
+});
+
+function knownCapabilitiesForAbi(abiVersion) {
+  if (typeof abiVersion === 'number' && SVG_CORE_KNOWN_CAPABILITIES_BY_ABI[abiVersion] !== undefined) {
+    return SVG_CORE_KNOWN_CAPABILITIES_BY_ABI[abiVersion];
+  }
+  return SVG_CORE_KNOWN_CAPABILITIES;
+}
 export const SVG_CORE_MAX_INPUT_BYTES = 64 * 1024 * 1024;
 export const SVG_CORE_MAX_INPUT_WORDS = SVG_CORE_MAX_INPUT_BYTES / 4;
 
@@ -335,7 +354,7 @@ function validateMemoryShape(memory, source) {
   return memory;
 }
 
-function readCapabilityMask(raw, source) {
+function readCapabilityMask(raw, source, abiVersion = null) {
   let value = raw;
   if (isObjectLike(value)) {
     const maskRes = safeRead(value, 'mask');
@@ -363,7 +382,7 @@ function readCapabilityMask(raw, source) {
       { source, reason: 'reserved-bit', capabilities: mask },
     );
   }
-  const unknownBits = (mask & ~SVG_CORE_KNOWN_CAPABILITIES) >>> 0;
+  const unknownBits = (mask & ~knownCapabilitiesForAbi(abiVersion)) >>> 0;
   if (unknownBits !== 0) {
     fail(
       `svg-core-adapter: ${source} set unknown capability bits (mask ${mask}, unknown ${unknownBits})`,
@@ -525,6 +544,30 @@ function probeCapabilities(exportsObj, wrapperMaskInput) {
       { missing, namespace: 'svg' },
     );
   }
+  let abiVersion;
+  try {
+    abiVersion = abiRes.value.call(exportsObj);
+  } catch (error) {
+    fail(
+      `svg-core-adapter: air_core_abi_version() threw: ${errorText(error)}`,
+      SVG_CORE_ERROR.CORE_PROBE_FAILED,
+      { exportName: 'air_core_abi_version', cause: error },
+    );
+  }
+  if (typeof abiVersion !== 'number' || !Number.isInteger(abiVersion)
+    || SVG_CORE_CORE_SUPPORTED_ABI_VERSIONS.indexOf(abiVersion) === -1) {
+    fail(
+      `svg-core-adapter: unsupported unified core ABI version ${describeValue(abiVersion)} (expected ${SVG_CORE_CORE_SUPPORTED_ABI_VERSIONS.join(', ')})`,
+      SVG_CORE_ERROR.CORE_ABI_VERSION_MISMATCH,
+      {
+        exportName: 'air_core_abi_version',
+        expected: SVG_CORE_CORE_ABI_VERSION,
+        supported: SVG_CORE_CORE_SUPPORTED_ABI_VERSIONS,
+        actual: abiVersion,
+        abiVersion,
+      },
+    );
+  }
   let rawMask;
   try {
     rawMask = capsRes.value.call(exportsObj);
@@ -535,7 +578,7 @@ function probeCapabilities(exportsObj, wrapperMaskInput) {
       { exportName: 'air_core_capabilities', cause: error },
     );
   }
-  const probeMask = readCapabilityMask(rawMask, 'air_core_capabilities');
+  const probeMask = readCapabilityMask(rawMask, 'air_core_capabilities', abiVersion);
   const wrapperMask = wrapperMaskInput;
   if (wrapperMask !== null && wrapperMask !== probeMask) {
     fail(
@@ -550,8 +593,7 @@ function probeCapabilities(exportsObj, wrapperMaskInput) {
     );
   }
   const mask = wrapperMask === null ? probeMask : wrapperMask;
-  // Capability gating runs before the ABI-version probe: a legacy ABI v1
-  // core (or any core without CAP_SVG) fails closed as CAPABILITY_MISSING.
+  // A core without CAP_SVG fails closed as CAPABILITY_MISSING.
   if ((mask & SVG_CORE_CAP_SVG) === 0) {
     fail(
       `svg-core-adapter: unified core capabilities ${mask} do not advertise the SVG namespace capability (CAP_SVG ${SVG_CORE_CAP_SVG})`,
@@ -564,30 +606,7 @@ function probeCapabilities(exportsObj, wrapperMaskInput) {
       },
     );
   }
-  let abiVersion;
-  try {
-    abiVersion = abiRes.value.call(exportsObj);
-  } catch (error) {
-    fail(
-      `svg-core-adapter: air_core_abi_version() threw: ${errorText(error)}`,
-      SVG_CORE_ERROR.CORE_PROBE_FAILED,
-      { exportName: 'air_core_abi_version', cause: error },
-    );
-  }
-  if (typeof abiVersion !== 'number' || !Number.isInteger(abiVersion)
-    || abiVersion !== SVG_CORE_CORE_ABI_VERSION) {
-    fail(
-      `svg-core-adapter: unsupported unified core ABI version ${describeValue(abiVersion)} (expected ${SVG_CORE_CORE_ABI_VERSION})`,
-      SVG_CORE_ERROR.CORE_ABI_VERSION_MISMATCH,
-      {
-        exportName: 'air_core_abi_version',
-        expected: SVG_CORE_CORE_ABI_VERSION,
-        actual: abiVersion,
-        abiVersion,
-      },
-    );
-  }
-  return mask;
+  return { capabilities: mask, coreAbiVersion: abiVersion };
 }
 
 function probeSvgExports(exportsObj) {
@@ -783,7 +802,7 @@ export function isSvgCoreAdapter(value) {
   return Boolean(value) && typeof value === 'object' && value[ADAPTER_BRAND] === true;
 }
 
-function createAdapter(exportsObj, memory, capabilities) {
+function createAdapter(exportsObj, memory, capabilities, coreAbiVersion) {
   let disposed = false;
   const callExport = (name, args) => {
     const res = safeRead(exportsObj, name);
@@ -999,7 +1018,7 @@ function createAdapter(exportsObj, memory, capabilities) {
     namespace: SVG_CORE_NAMESPACE,
     backend: SVG_CORE_BACKEND,
     abiVersion: SVG_CORE_ABI_VERSION,
-    coreAbiVersion: SVG_CORE_CORE_ABI_VERSION,
+    coreAbiVersion,
     capabilities,
     exports: exportsObj,
     memory,
@@ -1020,7 +1039,7 @@ function createAdapter(exportsObj, memory, capabilities) {
         namespace: SVG_CORE_NAMESPACE,
         backend: SVG_CORE_BACKEND,
         abiVersion: SVG_CORE_ABI_VERSION,
-        coreAbiVersion: SVG_CORE_CORE_ABI_VERSION,
+        coreAbiVersion,
         capabilities,
         requiredBit: SVG_CORE_CAP_SVG,
         exports: SVG_CORE_REQUIRED_FUNCTIONS.length,
@@ -1107,10 +1126,10 @@ export function createSvgCoreAdapter(options) {
     }
     wrapperCapabilities = parsedMask;
   }
-  const capabilities = probeCapabilities(exportsObj, wrapperCapabilities);
+  const probe = probeCapabilities(exportsObj, wrapperCapabilities);
   probeSvgExports(exportsObj);
   const memory = selectMemory(exportsObj, candidates, memoryEntries);
-  return createAdapter(exportsObj, memory, capabilities);
+  return createAdapter(exportsObj, memory, probe.capabilities, probe.coreAbiVersion);
 }
 
 function extractCoreOptionValues(options) {
@@ -1172,7 +1191,7 @@ export function resolveSvgCoreAdapter(options) {
   }
   if (configuredAdapter !== null) return configuredAdapter;
   fail(
-    'svg-core-adapter: no unified core bound; load the ABI v2 core via src/air-kernel-core core-loader and pass svgCore/unifiedCore or call configureSvgCore(core)',
+    'svg-core-adapter: no unified core bound; load the ABI v3 core via src/air-kernel-core core-loader and pass svgCore/unifiedCore or call configureSvgCore(core)',
     SVG_CORE_ERROR.CORE_REQUIRED,
     { namespace: 'svg', requiredBit: SVG_CORE_CAP_SVG },
   );

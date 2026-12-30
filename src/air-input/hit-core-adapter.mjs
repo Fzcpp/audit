@@ -1,16 +1,18 @@
 /**
  * Production adapter for the unified core `air_hit_*` hit-test namespace
- * (core ABI v2, `CAP_HIT_TEST = 0x100`, `crates/audit-hit-kernel` linked into
- * `crates/audit-core/dist-v2/audit_core.wasm`).
+ * (core ABI v3, `CAP_HIT_TEST = 0x100`, `crates/audit-hit-kernel` linked into
+ * `crates/audit-core/dist-v3/audit_core.wasm`).
  *
  * The adapter consumes an injected unified core handle `{ exports, memory,
  * capabilities }` (or the core exports object) validated through the existing
  * `src/air-kernel-core` loader/capability contract:
  *
- *   - `air_core_abi_version() === 2` (CORE_ABI_VERSION_V2);
- *   - `air_core_capabilities()` is a valid ABI v2 mask (validateCapabilities
- *     with `{ abi: 2 }`: reserved bit 0 clear, no unknown bits) and agrees
- *     with the supplied `capabilities` when both are present;
+ *   - `air_core_abi_version()` is a supported core ABI version (2 or 3;
+ *     current `HIT_CORE_ABI_VERSION = 3`, CORE_ABI_VERSION_V3);
+ *   - `air_core_capabilities()` is a valid mask for that ABI profile
+ *     (validateCapabilities with `{ abi: abiVersion }`: reserved bit 0 clear,
+ *     no unknown bits — v1 0x7e / v2 0xffe / v3 0x1ffe) and agrees with the
+ *     supplied `capabilities` when both are present;
  *   - the HIT_TEST capability bit (`0x100`) must be set — a core without it
  *     fails closed with `HIT_CORE_ADAPTER_CAPABILITY_MISSING`;
  *   - all 11 `air_hit_*` exports (CORE_HIT_EXPORTS) must be callable and
@@ -43,7 +45,8 @@
 
 import {
   CORE_ABI_VERSION_V2,
-  CORE_CAPABILITY_BITS_V2,
+  CORE_ABI_VERSION_V3,
+  CORE_CAPABILITY_BITS_V3,
   CORE_HIT_EXPORTS,
 } from '../air-kernel-core/core-loader.mjs';
 import { validateCapabilities } from '../air-kernel-core/capability-router.mjs';
@@ -51,9 +54,17 @@ import { packHit1 } from './hit1-pack.mjs';
 
 export const HIT_CORE_ADAPTER_NAME = 'hit-core-adapter';
 export const HIT_CORE_NAMESPACE = 'hit';
-export const HIT_CORE_ABI_VERSION = CORE_ABI_VERSION_V2;
+// M256: core ABI v3 is the current unified core; ABI v2 handles stay accepted
+// exactly as before (per-ABI known capability masks enforced via the
+// capability router: v2 0xffe / v3 0x1ffe; v1 cores never carried the hit
+// namespace and stay rejected as CORE_ABI_VERSION_MISMATCH).
+export const HIT_CORE_ABI_VERSION = CORE_ABI_VERSION_V3;
+export const HIT_CORE_SUPPORTED_ABI_VERSIONS = Object.freeze([
+  CORE_ABI_VERSION_V2,
+  CORE_ABI_VERSION_V3,
+]);
 export const HIT_KERNEL_ABI_VERSION = 1;
-export const HIT_CORE_CAPABILITY_HIT_TEST = CORE_CAPABILITY_BITS_V2.HIT_TEST;
+export const HIT_CORE_CAPABILITY_HIT_TEST = CORE_CAPABILITY_BITS_V3.HIT_TEST;
 export const HIT_CORE_FUNCTION_EXPORTS = CORE_HIT_EXPORTS;
 export const HIT_CORE_REQUIRED_EXPORTS = Object.freeze([
   'memory',
@@ -290,11 +301,16 @@ function normalizeCoreBinding(options) {
   } catch (error) {
     fail(HIT_CORE_ADAPTER_ERROR.ABI_PROBE_FAILED, `hit-core-adapter: air_core_abi_version() threw: ${errorMessage(error)}`, { exportName: 'air_core_abi_version', cause: error });
   }
-  if (abiVersion !== HIT_CORE_ABI_VERSION) {
+  if (HIT_CORE_SUPPORTED_ABI_VERSIONS.indexOf(abiVersion) === -1) {
     fail(
       HIT_CORE_ADAPTER_ERROR.CORE_ABI_VERSION_MISMATCH,
-      `hit-core-adapter: unified core ABI version ${String(abiVersion)} is unsupported (expected ${HIT_CORE_ABI_VERSION})`,
-      { exportName: 'air_core_abi_version', expected: HIT_CORE_ABI_VERSION, actual: abiVersion },
+      `hit-core-adapter: unified core ABI version ${String(abiVersion)} is unsupported (expected ${HIT_CORE_SUPPORTED_ABI_VERSIONS.join(', ')})`,
+      {
+        exportName: 'air_core_abi_version',
+        expected: HIT_CORE_ABI_VERSION,
+        supported: HIT_CORE_SUPPORTED_ABI_VERSIONS,
+        actual: abiVersion,
+      },
     );
   }
 
@@ -314,18 +330,18 @@ function normalizeCoreBinding(options) {
   }
   let probeMask;
   try {
-    probeMask = validateCapabilities(rawCaps, { abi: 2 });
+    probeMask = validateCapabilities(rawCaps, { abi: abiVersion });
   } catch (error) {
     fail(
       HIT_CORE_ADAPTER_ERROR.CAPABILITIES_INVALID,
-      `hit-core-adapter: air_core_capabilities() returned an invalid ABI v2 mask: ${errorMessage(error)}`,
+      `hit-core-adapter: air_core_capabilities() returned an invalid ABI v${abiVersion} mask: ${errorMessage(error)}`,
       { capabilities: rawCaps, cause: error },
     );
   }
   if (providedCapabilities !== undefined && providedCapabilities !== null) {
     let suppliedMask;
     try {
-      suppliedMask = validateCapabilities(providedCapabilities, { abi: 2 });
+      suppliedMask = validateCapabilities(providedCapabilities, { abi: abiVersion });
     } catch (error) {
       fail(
         HIT_CORE_ADAPTER_ERROR.CAPABILITIES_INVALID,
@@ -388,6 +404,7 @@ function normalizeCoreBinding(options) {
     exports: exportsObj,
     memory,
     capabilities: probeMask,
+    abiVersion,
     fns,
   });
 }
@@ -422,7 +439,7 @@ function validateWordArray(words) {
  */
 export function createHitCoreAdapter(options) {
   const binding = normalizeCoreBinding(options);
-  const { exports: ex, memory, capabilities, fns } = binding;
+  const { exports: ex, memory, capabilities, abiVersion, fns } = binding;
 
   const newHandle = callExport(fns, ex, 'air_hit_session_new', []);
   if (typeof newHandle !== 'number' || !Number.isInteger(newHandle) || newHandle <= 0) {
@@ -778,7 +795,7 @@ export function createHitCoreAdapter(options) {
     return Object.freeze({
       name: HIT_CORE_ADAPTER_NAME,
       namespace: HIT_CORE_NAMESPACE,
-      abiVersion: HIT_CORE_ABI_VERSION,
+      abiVersion,
       kernelAbiVersion: HIT_KERNEL_ABI_VERSION,
       capabilities,
       hasHitTest: true,
@@ -805,7 +822,7 @@ export function createHitCoreAdapter(options) {
   return Object.freeze({
     name: HIT_CORE_ADAPTER_NAME,
     namespace: HIT_CORE_NAMESPACE,
-    abiVersion: HIT_CORE_ABI_VERSION,
+    abiVersion,
     kernelAbiVersion: HIT_KERNEL_ABI_VERSION,
     capabilities,
     handle,
@@ -825,7 +842,7 @@ export function createHitCoreAdapter(options) {
 export function validateHitCore(options) {
   const binding = normalizeCoreBinding(options);
   return Object.freeze({
-    abiVersion: HIT_CORE_ABI_VERSION,
+    abiVersion: binding.abiVersion,
     kernelAbiVersion: HIT_KERNEL_ABI_VERSION,
     capabilities: binding.capabilities,
     hasHitTest: true,

@@ -37,8 +37,8 @@ export const DEFAULT_TOP_FILES_LIMIT = 20;
 // pin both sides to these literals.
 export const AUDIT_WASM_SUBPACKAGE_ROOT = 'audit-wasm';
 
-// M186/M196/M223/M232: canonical single unified persistent core package paths.
-// wx-build stages/loads ONLY the ABI v2 core `audit-wasm/audit_core.wasm` + its
+// M186/M196/M223/M232/M256: canonical single unified persistent core package paths.
+// wx-build stages/loads ONLY the ABI v3 core `audit-wasm/audit_core.wasm` + its
 // brotli twin `audit-wasm/audit_core.wasm.br` (logical names `core` /
 // `core-br`; mirrors wx-entry WX_ENTRY_AUDIT_CORE_WASM_PATHS / engine-entry
 // BOOT_PREWARM_WASM_PATHS).
@@ -73,9 +73,8 @@ export function isStandaloneKernelWasmPath(relPath) {
 
 export const LEGACY_TYPORA_WASM_BASENAME = 'layout_kernel.wasm';
 
-// M92/M196/M223/M232: pinned final-form export surface for the single unified
-// core (ABI v2, 155 required / 159 allowed: 152 namespace functions + 2 optional
-// additive render exports + 2 core
+// M92/M196/M223/M232/M256: pinned final-form export surface for the single unified
+// core (ABI v3, 173 required / 175 allowed: 170 namespace functions + 2 core
 // ABI exports + memory; __data_end/__heap_base optional). Mirrors
 // src/platform/wx/wx-wasm-loader.mjs (AUDIT_CORE_*_EXPORTS) but stays a
 // self-contained literal: tools/ must not import src/ (the wx-build manifest
@@ -98,6 +97,13 @@ const AUDIT_CORE_NAMESPACE_EXPORT_NAMES = Object.freeze([
   'air_anim_side_tables_word_count',
   'air_anim_styles_count',
   'air_anim_styles_ptr',
+  'air_arena_handoff_abi_version',
+  'air_arena_segment_count',
+  'air_arena_segment_desc',
+  'air_arena_segment_epoch',
+  'air_arena_segment_ptr',
+  'air_arena_segment_release',
+  'air_arena_segment_validate',
   'air_hit_abi_version',
   'air_hit_hit_count',
   'air_hit_hits_ptr',
@@ -127,17 +133,21 @@ const AUDIT_CORE_NAMESPACE_EXPORT_NAMES = Object.freeze([
   'air_layout_output_stride',
   'air_layout_pseudo_count',
   'air_layout_pseudo_ptr',
+  'air_layout_publish_segments',
   'air_layout_register_font_asset',
   'air_layout_relayout',
   'air_layout_relayout_viewport',
+  'air_layout_segment_id',
   'air_layout_session_free',
   'air_layout_session_new',
   'air_layout_set_clip_shapes',
   'air_layout_set_pseudo_specs',
   'air_layout_set_side_tables',
+  'air_layout_set_side_tables_ust1_from_segment',
   'air_layout_set_text_options',
   'air_layout_set_tree',
   'air_layout_set_tree_flat_styles',
+  'air_layout_set_tree_from_segments',
   'air_layout_stage_text_run',
   'air_layout_sticky_count',
   'air_layout_sticky_ptr',
@@ -190,12 +200,17 @@ const AUDIT_CORE_NAMESPACE_EXPORT_NAMES = Object.freeze([
   'air_render_session_new',
   'air_render_set_gradients',
   'air_render_set_side_tables',
+  'air_render_set_side_tables_from_segment',
   'air_render_set_styles',
+  'air_render_set_styles_from_segment',
   'air_render_set_text',
   'air_render_set_transforms',
   'air_render_set_tree',
+  'air_render_set_tree_from_segments',
   'air_render_set_viewport',
   'air_render_style_stride_u32',
+  'air_render_text_shadow_count',
+  'air_render_text_shadow_ptr',
   'air_render_transform_stride_u32',
   'air_render_unsupported_feature',
   'air_render_unsupported_node',
@@ -204,9 +219,11 @@ const AUDIT_CORE_NAMESPACE_EXPORT_NAMES = Object.freeze([
   'air_style_input_ensure',
   'air_style_input_ptr',
   'air_style_node_count',
+  'air_style_publish_segments',
   'air_style_recomputed_count',
   'air_style_register_rules',
   'air_style_resolve',
+  'air_style_segment_id',
   'air_style_session_free',
   'air_style_session_new',
   'air_style_set_tree',
@@ -240,17 +257,19 @@ const AUDIT_CORE_NAMESPACE_EXPORT_NAMES = Object.freeze([
   'fs_units_per_em',
 ]);
 
-// M232: unified core ABI v2 contract pinned at gate level (mirrors
+// M232/M256: unified core ABI v3 contract pinned at gate level (mirrors
 // wx-wasm-loader WX_WASM_CORE_ABI_VERSION / WX_WASM_CORE_CAPABILITY_MASK /
-// WX_WASM_CORE_REQUIRED_CAPABILITY_MASK; self-contained literal).
-export const AUDIT_CORE_FINAL_FORM_ABI_VERSION = 2;
-export const AUDIT_CORE_FINAL_FORM_CAPABILITY_MASK = 0xffe;
-export const AUDIT_CORE_FINAL_FORM_REQUIRED_CAPABILITIES = 0x11e;
+// WX_WASM_CORE_REQUIRED_CAPABILITY_MASK; self-contained literal). Known mask
+// 0x1ffe (bits 1..12 incl. CAP_ARENA_HANDOFF 0x1000); the required mask
+// 0x111e covers layout/style/render-plan/font/hit-test/arena-handoff.
+export const AUDIT_CORE_FINAL_FORM_ABI_VERSION = 3;
+export const AUDIT_CORE_FINAL_FORM_CAPABILITY_MASK = 0x1ffe;
+export const AUDIT_CORE_FINAL_FORM_REQUIRED_CAPABILITIES = 0x111e;
 
-const AUDIT_CORE_OPTIONAL_EXPORT_NAMES = Object.freeze([
-  'air_render_text_shadow_count',
-  'air_render_text_shadow_ptr',
-]);
+// M256: under ABI v3 the two former optional additive render exports
+// (air_render_text_shadow_count / _ptr) are part of the required render
+// namespace, so the optional surface is empty.
+const AUDIT_CORE_OPTIONAL_EXPORT_NAMES = Object.freeze([]);
 
 function pinnedExports(allNames, requiredNames, abiPin = null) {
   const required = new Set(requiredNames);
@@ -540,7 +559,7 @@ export function validateWasmModuleFinalForm(bytes, expected = {}) {
       if (abiVersion !== expectation.abiVersion) {
         return fail(
           'AUDIT_WASM_FINAL_FORM_ABI_VERSION_MISMATCH',
-          `air_core_abi_version() returned ${String(abiVersion)} (expected ${expectation.abiVersion}; ABI v2 unified core required)`,
+          `air_core_abi_version() returned ${String(abiVersion)} (expected ${expectation.abiVersion}; ABI v3 unified core required)`,
           { abiVersion, expectedAbiVersion: expectation.abiVersion },
         );
       }

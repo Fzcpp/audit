@@ -193,8 +193,9 @@
  *     `core`, `layoutExports` / instance keys, shared-memory keys) from top-level options and
  *     `options.layoutOptions` into the engine option object, fails closed on conflicting/invalid
  *     bindings, validates injected capability masks with the M113 rules (reserved bit 0 clear,
- *     bits inside `0xffe` — core ABI v2 known mask; v1 `0x7e` handles stay a valid subset;
- *     LAYOUT bit required) and cross-checks wrapper masks against
+ *     bits inside `0x1ffe` — core ABI v3 known mask incl. CAP_ARENA_HANDOFF 0x1000; v1 `0x7e`
+ *     and v2 `0xffe` handles stay valid subsets; LAYOUT bit required) and cross-checks
+ *     wrapper masks against
  *     `exports.air_core_capabilities()` when callable, and reports injected capability bits
  *     (`LAYOUT_CORE_CAP_*`) plus whether an
  *     explicit layout source was supplied (the assembly skips its standalone wasm auto-loader).
@@ -3355,15 +3356,17 @@ export const LAYOUT_FORWARD_KEYS = Object.freeze([
   ...LAYOUT_WASM_HOST_KEYS,
 ]);
 
-// Unified-core capability bits (crates/audit-core ABI AST1 / ABI v2 §10;
+// Unified-core capability bits (crates/audit-core ABI AST1 / ABI v3 §11;
 // mirrors src/air-kernel-core/capability-router.mjs, reserved bit 0 = 0).
 export const LAYOUT_CORE_CAP_LAYOUT = 1 << 1;
 export const LAYOUT_CORE_CAP_RENDER = 1 << 3;
 export const LAYOUT_CORE_CAP_FONT = 1 << 4;
-// Every capability bit this revision understands under core ABI v2 (bit 0
-// reserved): bits 1..11 = 0xffe (v1 0x7e handles are a valid subset). Mirrors
-// src/air-kernel-core/core-loader.mjs CORE_CAPABILITY_BITS_V2.KNOWN_MASK.
-export const LAYOUT_CORE_KNOWN_CAP_MASK = 0xffe;
+export const LAYOUT_CORE_CAP_ARENA_HANDOFF = 0x1000;
+// Every capability bit this revision understands under core ABI v3 (bit 0
+// reserved): bits 1..12 = 0x1ffe incl. CAP_ARENA_HANDOFF 0x1000 (v1 0x7e and
+// v2 0xffe handles are valid subsets). Mirrors
+// src/air-kernel-core/core-loader.mjs CORE_CAPABILITY_BITS_V3.KNOWN_MASK.
+export const LAYOUT_CORE_KNOWN_CAP_MASK = 0x1ffe;
 
 const INJECTION_GROUPS = Object.freeze([
   Object.freeze({ group: 'core', keys: LAYOUT_CORE_BINDING_KEYS }),

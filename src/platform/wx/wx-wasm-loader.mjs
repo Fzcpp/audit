@@ -14,17 +14,18 @@
 //   globalThis.WXWebAssembly → WebAssembly 适配；标准 WebAssembly 或不支持路径
 //   字符串（或路径 instantiate 失败）时走 arrayBuffer + instantiate 兜底
 //   （不使用流式编译，也不隐式发起远程下载）。
-// - 导出名列表校验（统一 audit-core ABI v2 profile：155 必需导出 = 152 命名空间
-//   函数 + 2 core ABI + memory，另允许 2 个可选附加 render 导出与 __data_end/
-//   __heap_base（共 159 allowed），或调用方显式 expectedExports 非空列表）；
+// - 导出名列表校验（统一 audit-core ABI v3 profile：173 必需导出 = 170 命名空间
+//   函数 + 2 core ABI + memory，另允许 __data_end/__heap_base（共 175 allowed），
+//   或调用方显式 expectedExports 非空列表）；
 //   缺导出、类型不符、结果形状畸形或 audit-core profile 出现额外未声明导出
 //   一律抛 WxWasmLoaderError，绝不伪造成功。
-// - M186/M223/M232 单核加载面：loadWxCoreWasm 以 audit-core profile 优先加载
-//   ABI v2 统一核心 audit_core.wasm（plain），宿主无法实例化时回退 .wasm.br
-//   孪生一次；导出/ABI（air_core_abi_version===2、air_core_capabilities 已知掩码
-//   0xffe 且携带必需 CAP 位）校验失败绝不重试掩盖，双缺失抛
-//   WX_WASM_CORE_UNAVAILABLE。旧独立布局/字体 shaper profile 已随 M223 删除
-//   （唯一核心只有 audit-core；M232 起统一为 ABI v2 产物 dist-v2）。
+// - M186/M223/M232/M256 单核加载面：loadWxCoreWasm 以 audit-core profile 优先加载
+//   ABI v3 统一核心 audit_core.wasm（plain），宿主无法实例化时回退 .wasm.br
+//   孪生一次；导出/ABI（air_core_abi_version===3、air_core_capabilities 已知掩码
+//   0x1ffe 且携带必需 CAP 位 0x111e 含 CAP_ARENA_HANDOFF）校验失败绝不重试掩盖，
+//   双缺失抛 WX_WASM_CORE_UNAVAILABLE。旧独立布局/字体 shaper profile 已随 M223 删除
+//   （唯一核心只有 audit-core；M256 起统一为 ABI v3 产物 dist-v3，旧 v2/v1 核心
+//   在导出面与 ABI 探针两处 fail-closed 拒绝）。
 
 import { WASM_URL_RE, WX_ENTRY_AUDIT_CORE_WASM_PATHS } from './wx-entry.mjs';
 
@@ -48,11 +49,12 @@ export const WX_WASM_ERROR_CODES = Object.freeze({
 });
 
 export const WX_WASM_CORE_PROFILE = 'audit-core';
-// M232: unified core ABI v2 (crates/audit-core/dist-v2/audit_core.wasm):
-// abi 2, 155 required exports (152 namespace functions + 2 core ABI + memory)
-// plus 2 optional additive render exports, 159 allowed names; caps 0xffe.
-export const WX_WASM_CORE_ABI_VERSION = 2;
-export const WX_WASM_CORE_CAPABILITY_MASK = 0xffe;
+// M256: unified core ABI v3 (crates/audit-core/dist-v3/audit_core.wasm):
+// abi 3, 173 required exports (170 namespace functions + 2 core ABI + memory),
+// 175 allowed names incl. __data_end/__heap_base; caps known mask 0x1ffe
+// (bits 1..12 incl. CAP_ARENA_HANDOFF 0x1000).
+export const WX_WASM_CORE_ABI_VERSION = 3;
+export const WX_WASM_CORE_CAPABILITY_MASK = 0x1ffe;
 export const WX_WASM_CORE_CAPABILITY_BITS = Object.freeze({
   LAYOUT: 0x2,
   STYLE: 0x4,
@@ -65,15 +67,20 @@ export const WX_WASM_CORE_CAPABILITY_BITS = Object.freeze({
   SVG: 0x200,
   ANIM: 0x400,
   RENDER_EXT: 0x800,
+  ARENA_HANDOFF: 0x1000,
 });
 // Capability bits the wx boot stack relies on: layout + style + render-plan +
 // font namespaces plus the CAP_HIT_TEST bit consumed by the input bridge's
-// air_hit_* adapter. Missing any of them fails closed (see verifyCoreWasmAbi).
+// air_hit_* adapter and CAP_ARENA_HANDOFF (0x1000) carrying the 7 air_arena_*
+// registry exports + 9 kernel handoff segment exports (layout/style/render
+// publish/consume paths). Missing any of them fails closed (see
+// verifyCoreWasmAbi); bit 0 reserved and bits 13..31 unknown fail closed.
 export const WX_WASM_CORE_REQUIRED_CAPABILITY_MASK = WX_WASM_CORE_CAPABILITY_BITS.LAYOUT
   | WX_WASM_CORE_CAPABILITY_BITS.STYLE
   | WX_WASM_CORE_CAPABILITY_BITS.RENDER_PLAN
   | WX_WASM_CORE_CAPABILITY_BITS.FONT
-  | WX_WASM_CORE_CAPABILITY_BITS.HIT_TEST;
+  | WX_WASM_CORE_CAPABILITY_BITS.HIT_TEST
+  | WX_WASM_CORE_CAPABILITY_BITS.ARENA_HANDOFF;
 export const WX_WASM_CORE_PACKAGE_PATHS = WX_ENTRY_AUDIT_CORE_WASM_PATHS;
 
 // M223: the retired standalone layout/font shaper artifacts. The single
@@ -106,15 +113,15 @@ export class WxWasmLoaderError extends Error {
   }
 }
 
-// 统一 audit-core ABI v2（P6 persistent core，crates/audit-core/dist-v2/audit_core.wasm）
-// 导出契约：七个命名空间共 152 个函数导出（40 air_layout_* + 15 air_style_* +
-// 50 air_render_* + 15 fs_* + 11 air_hit_* + 9 air_svg_* + 12 air_anim_*），加
-// air_core_abi_version / air_core_capabilities / memory / __data_end /
-// __heap_base 共 157 个基线导出名；必需列表 155 项不强制 __data_end/__heap_base
-// （与既有 ABI 不导出 Global 策略一致）。M234 预告的 v2 附加 render 导出
-// （air_render_text_shadow_count/_ptr）列入 AUDIT_CORE_OPTIONAL_EXPORTS：允许
-// 但非必需，157 与 159 导出构建均通过；其余任何未声明的额外导出仍然
-// fail-closed 拒绝。
+// 统一 audit-core ABI v3（P6 persistent core，crates/audit-core/dist-v3/audit_core.wasm）
+// 导出契约：八个命名空间共 170 个函数导出（44 air_layout_* + 17 air_style_* +
+// 55 air_render_* + 15 fs_* + 11 air_hit_* + 9 air_svg_* + 12 air_anim_* +
+// 7 air_arena_*），加 air_core_abi_version / air_core_capabilities / memory /
+// __data_end / __heap_base 共 175 个导出名；必需列表 173 项（170 命名空间函数
+// + 2 core ABI + memory）不强制 __data_end/__heap_base。ABI v3 严格加性于 v2：
+// 新增 7 arena handoff registry 导出 + 4 layout + 2 style + 3 render handoff
+// 导出；v2 的 2 个附加 render 导出（air_render_text_shadow_count/_ptr）在 v3
+// 已并入必需命名空间集合。其余任何未声明的额外导出仍然 fail-closed 拒绝。
 export const AUDIT_CORE_NAMESPACE_EXPORTS = Object.freeze([
   'air_anim_abi_version',
   'air_anim_input_ensure',
@@ -128,6 +135,13 @@ export const AUDIT_CORE_NAMESPACE_EXPORTS = Object.freeze([
   'air_anim_side_tables_word_count',
   'air_anim_styles_count',
   'air_anim_styles_ptr',
+  'air_arena_handoff_abi_version',
+  'air_arena_segment_count',
+  'air_arena_segment_desc',
+  'air_arena_segment_epoch',
+  'air_arena_segment_ptr',
+  'air_arena_segment_release',
+  'air_arena_segment_validate',
   'air_hit_abi_version',
   'air_hit_hit_count',
   'air_hit_hits_ptr',
@@ -157,17 +171,21 @@ export const AUDIT_CORE_NAMESPACE_EXPORTS = Object.freeze([
   'air_layout_output_stride',
   'air_layout_pseudo_count',
   'air_layout_pseudo_ptr',
+  'air_layout_publish_segments',
   'air_layout_register_font_asset',
   'air_layout_relayout',
   'air_layout_relayout_viewport',
+  'air_layout_segment_id',
   'air_layout_session_free',
   'air_layout_session_new',
   'air_layout_set_clip_shapes',
   'air_layout_set_pseudo_specs',
   'air_layout_set_side_tables',
+  'air_layout_set_side_tables_ust1_from_segment',
   'air_layout_set_text_options',
   'air_layout_set_tree',
   'air_layout_set_tree_flat_styles',
+  'air_layout_set_tree_from_segments',
   'air_layout_stage_text_run',
   'air_layout_sticky_count',
   'air_layout_sticky_ptr',
@@ -220,12 +238,17 @@ export const AUDIT_CORE_NAMESPACE_EXPORTS = Object.freeze([
   'air_render_session_new',
   'air_render_set_gradients',
   'air_render_set_side_tables',
+  'air_render_set_side_tables_from_segment',
   'air_render_set_styles',
+  'air_render_set_styles_from_segment',
   'air_render_set_text',
   'air_render_set_transforms',
   'air_render_set_tree',
+  'air_render_set_tree_from_segments',
   'air_render_set_viewport',
   'air_render_style_stride_u32',
+  'air_render_text_shadow_count',
+  'air_render_text_shadow_ptr',
   'air_render_transform_stride_u32',
   'air_render_unsupported_feature',
   'air_render_unsupported_node',
@@ -234,9 +257,11 @@ export const AUDIT_CORE_NAMESPACE_EXPORTS = Object.freeze([
   'air_style_input_ensure',
   'air_style_input_ptr',
   'air_style_node_count',
+  'air_style_publish_segments',
   'air_style_recomputed_count',
   'air_style_register_rules',
   'air_style_resolve',
+  'air_style_segment_id',
   'air_style_session_free',
   'air_style_session_new',
   'air_style_set_tree',
@@ -272,15 +297,12 @@ export const AUDIT_CORE_NAMESPACE_EXPORTS = Object.freeze([
 export const AUDIT_CORE_LAYOUT_EXPORTS = Object.freeze(AUDIT_CORE_NAMESPACE_EXPORTS.filter((name) => name.startsWith('air_layout_')));
 export const AUDIT_CORE_FONT_EXPORTS = Object.freeze(AUDIT_CORE_NAMESPACE_EXPORTS.filter((name) => name.startsWith('fs_')));
 export const AUDIT_CORE_HIT_EXPORTS = Object.freeze(AUDIT_CORE_NAMESPACE_EXPORTS.filter((name) => name.startsWith('air_hit_')));
-// Additive ABI v2 render exports declared by the M231/M234 render-plan contract
-// (air_render_text_shadow_count / _ptr). They are allowed (not required) by
-// the strict audit-core profile so both the current 157-export core and the
-// upcoming 159-export core rebuild pass without weakening unknown-export
-// rejection.
-export const AUDIT_CORE_OPTIONAL_EXPORTS = Object.freeze([
-  'air_render_text_shadow_count',
-  'air_render_text_shadow_ptr',
-]);
+// M256: under core ABI v3 the two former optional additive render exports
+// (air_render_text_shadow_count / _ptr) are part of the required 55-function
+// render namespace, so there are no optional namespace exports left. The
+// constant stays exported (empty) so existing consumers of the loader surface
+// keep a stable shape.
+export const AUDIT_CORE_OPTIONAL_EXPORTS = Object.freeze([]);
 
 export const AUDIT_CORE_EXPORTS = Object.freeze([
   ...AUDIT_CORE_NAMESPACE_EXPORTS,
@@ -924,8 +946,9 @@ export async function instantiateWxWasm(packagePath, options = {}) {
   });
 }
 
-// M186/M223/M232: single unified-core load path (audit_core.wasm / audit_core.wasm.br,
-// ABI v2 `audit-core` profile: 155 required exports). Plain `.wasm` is attempted first; when the
+// M186/M223/M232/M256: single unified-core load path (audit_core.wasm / audit_core.wasm.br,
+// ABI v3 `audit-core` profile: 173 required exports = 170 namespace functions +
+// 2 core ABI + memory). Plain `.wasm` is attempted first; when the
 // host cannot instantiate it (missing file / compile failure in path mode) the
 // brotli twin `.wasm.br` is attempted once. Export/ABI validation failures are
 // never masked by the `.br` retry, and when both candidates fail the loader
@@ -949,12 +972,14 @@ export function coreWasmBrPath(cleanPath) {
 }
 
 // Validate the unified core ABI probes fail-closed: `air_core_abi_version()`
-// must return 2 and `air_core_capabilities()` a known ABI v2 bitmask (reserved
-// bit 0 clear, no bits outside 0xffe) carrying every capability bit the wx
-// boot stack relies on (layout 0x2, style 0x4, render-plan 0x8, font 0x10 and
-// hit-test 0x100 — see WX_WASM_CORE_REQUIRED_CAPABILITY_MASK; callers that
-// need an extra namespace bit such as SVG/ANIM still gate on the returned
-// mask). M232: v1 cores (abi 1 / 0x7e) fail closed with CORE_ABI_INVALID.
+// must return 3 and `air_core_capabilities()` a known ABI v3 bitmask (reserved
+// bit 0 clear, no bits outside 0x1ffe) carrying every capability bit the wx
+// boot stack relies on (layout 0x2, style 0x4, render-plan 0x8, font 0x10,
+// hit-test 0x100 and arena handoff 0x1000 — see
+// WX_WASM_CORE_REQUIRED_CAPABILITY_MASK = 0x111e; callers that need an extra
+// namespace bit such as SVG/ANIM still gate on the returned mask). M232/M256:
+// v1 cores (abi 1 / 0x7e) and v2 cores (abi 2 / 0xffe) fail closed with
+// CORE_ABI_INVALID on the ABI version probe.
 export function verifyCoreWasmAbi(exportsObj, label = 'audit-core') {
   const fail = (why, details = {}) => new WxWasmLoaderError(
     `verifyCoreWasmAbi(${label}): ${why}`,
@@ -993,7 +1018,7 @@ export function verifyCoreWasmAbi(exportsObj, label = 'audit-core') {
     throw fail(`air_core_capabilities() carries unknown bits (mask ${mask}; known mask 0x${WX_WASM_CORE_CAPABILITY_MASK.toString(16)})`);
   }
   if ((mask & WX_WASM_CORE_REQUIRED_CAPABILITY_MASK) !== WX_WASM_CORE_REQUIRED_CAPABILITY_MASK) {
-    throw fail(`air_core_capabilities() mask ${mask} lacks required capability bits (need 0x${WX_WASM_CORE_REQUIRED_CAPABILITY_MASK.toString(16)}: layout/style/render-plan/font/hit-test)`);
+    throw fail(`air_core_capabilities() mask ${mask} lacks required capability bits (need 0x${WX_WASM_CORE_REQUIRED_CAPABILITY_MASK.toString(16)}: layout/style/render-plan/font/hit-test/arena-handoff)`);
   }
   return { abiVersion: version, capabilities: mask };
 }
@@ -1063,7 +1088,7 @@ export function selectCoreNamespaceExports(exportsObj, names, label = 'audit-cor
 }
 
 // Load the unified persistent core through the wx wasm loader's `audit-core`
-// profile (155 required exports / 159 allowed, abi 2, caps 0xffe, strict
+// profile (173 required exports / 175 allowed, abi 3, caps 0x1ffe, strict
 // unexpected-export rejection, ABI probe).
 // Signature mirrors instantiateWxWasm's options object plus:
 //   - options.packagePath (default WX_ENTRY_AUDIT_CORE_WASM_PATHS.core)
@@ -1073,13 +1098,13 @@ export function selectCoreNamespaceExports(exportsObj, names, label = 'audit-cor
 //     receives both candidate paths)
 //   - options.instantiateWxWasmFn (test/integration injection)
 // `options.expectedExports` is rejected: the unified core is pinned to the
-// strict audit-core ABI v2 profile (no widening).
+// strict audit-core ABI v3 profile (no widening).
 // Success result: instantiateWxWasm result plus `corePath`, `coreBrFallback`,
 // `attemptedPaths`, `coreAbiVersion`, `capabilities`.
 export async function loadWxCoreWasm(options = {}) {
   if (!isPlainObject(options)) throw new TypeError('loadWxCoreWasm: options must be a plain object');
   if (options.expectedExports !== undefined) {
-    throw optionError('options.expectedExports is not supported by loadWxCoreWasm: the unified core is pinned to the strict audit-core ABI v2 profile');
+    throw optionError('options.expectedExports is not supported by loadWxCoreWasm: the unified core is pinned to the strict audit-core ABI v3 profile');
   }
   const rawPath = options.packagePath !== undefined ? options.packagePath : WX_ENTRY_AUDIT_CORE_WASM_PATHS.core;
   const cleanPath = cleanPackageWasmPath(rawPath);
@@ -1137,7 +1162,7 @@ export async function loadWxCoreWasm(options = {}) {
         { phase: 'core-load', path: candidatePath },
       );
     }
-    // Idempotent re-validation: injected loaders get the same strict ABI v2
+    // Idempotent re-validation: injected loaders get the same strict ABI v3
     // check as instantiateWxWasm(path, { profile: 'audit-core' }).
     const validated = validateWasmExports(exportsObj, { profile: WX_WASM_CORE_PROFILE });
     const abi = verifyCoreWasmAbi(validated, candidatePath);

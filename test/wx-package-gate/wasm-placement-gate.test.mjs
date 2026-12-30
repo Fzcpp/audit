@@ -343,8 +343,8 @@ test('M1491/M223 dir-level end-to-end via evaluate on a temp package dir (unifie
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'm1460-gate-dir-'));
   try {
     const auditRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
-    const coreBytes = fs.readFileSync(path.join(auditRoot, 'crates/audit-core/dist-v2/audit_core.wasm'));
-    const coreBrBytes = fs.readFileSync(path.join(auditRoot, 'crates/audit-core/dist-v2/audit_core.wasm.br'));
+    const coreBytes = fs.readFileSync(path.join(auditRoot, 'crates/audit-core/dist-v3/audit_core.wasm'));
+    const coreBrBytes = fs.readFileSync(path.join(auditRoot, 'crates/audit-core/dist-v3/audit_core.wasm.br'));
     fs.writeFileSync(path.join(tmp, 'game.json'), JSON.stringify(MANIFEST));
     fs.mkdirSync(path.join(tmp, 'games', 'audit-smoke'), { recursive: true });
     fs.mkdirSync(path.join(tmp, 'audit-wasm'), { recursive: true });

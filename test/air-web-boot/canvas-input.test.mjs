@@ -67,7 +67,7 @@ function buildBoot(options = {}) {
       mode: options.mode,
       evaluator: options.evaluator,
       getLayoutOf: options.getLayoutOf,
-      // M233: custom-assembly boots skip the implicit core; inject the ABI v2
+      // M233/M256: custom-assembly boots skip the implicit core; inject the ABI v3
       // core explicitly so input-bridge hit testing runs in-core (CAP_HIT_TEST).
       coreWasm: options.coreWasm === undefined ? readCoreWasm() : options.coreWasm,
       deps,

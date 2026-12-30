@@ -147,7 +147,18 @@ test('M132 resolveAssemblyLayoutCoreOptions normalizes unified-core wrapper and 
   assert.equal(probed.binding.capabilities, 0x7e);
   assert.deepEqual(probed.binding.capabilitySources, ['options.layoutExports.exports.air_core_capabilities']);
 
-  // No injection leaves legacy defaults untouched.
+  // M256: v3 known mask 0x1ffe (incl. CAP_ARENA_HANDOFF 0x1000) is accepted;
+  // v1 0x7e / v2 0xffe remain valid subsets. The v3-only bit is rejected as
+  // unknown on a v2 probe only through the core-loader/router; the assembly
+  // resolver accepts the union 0x1ffe mask.
+  for (const capabilities of [0x7e, 0xffe, 0x1002, 0x1ffe]) {
+    const resolved = resolveAssemblyLayoutCoreOptions({
+      unifiedCore: { exports: funcs, memory: real.memory, capabilities },
+    }, {});
+    assert.equal(resolved.binding.capabilities, capabilities, `v3 known mask accepts ${capabilities.toString(16)}`);
+  }
+
+  // No injection leaves legacy defaults untouched (mask validation still pin
   const none = resolveAssemblyLayoutCoreOptions({ html: '<div></div>' }, {});
   assert.equal(none.injected, false);
   assert.equal(none.hasExplicitLayoutSource, false);
@@ -519,10 +530,10 @@ test('M132 resolver enforces M113 capability mask rules and cross-checks exports
   const { real, funcs } = freshLayout();
   const base = { platform: createFakePlatform({}), shaperWasmBytes: FONT_WASM, html: '<div></div>', precompiledRules: EMPTY_RULES };
 
-  // Invalid wrapper masks: reserved bit 0, unknown bits outside 0x7e, missing LAYOUT bit.
+  // Invalid wrapper masks: reserved bit 0, unknown bits outside 0x1ffe, missing LAYOUT bit.
   const invalidMasks = [
     [0x03, 'reserved-bit-set'],
-    [0x1002, 'unknown-bits'],
+    [0x2002, 'unknown-bits'],
     [0x10, 'missing-layout-bit'],
     [{ mask: 0x04 }, 'missing-layout-bit'],
   ];
@@ -550,7 +561,7 @@ test('M132 resolver enforces M113 capability mask rules and cross-checks exports
   // Invalid masks returned by exports.air_core_capabilities() fail closed as well.
   const invalidExportCaps = [
     [() => 0x03, 'reserved-bit-set'],
-    [() => 0x1002, 'unknown-bits'],
+    [() => 0x2002, 'unknown-bits'],
     [() => 0x10, 'missing-layout-bit'],
   ];
   for (const [airCoreCapabilities, reason] of invalidExportCaps) {

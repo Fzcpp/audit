@@ -131,7 +131,7 @@ test('m566 r1 P2-1: createSvgResolverBridge resolves the same-tree node through 
   assert.equal(cached.effective.get('fill'), '#00ff00');
   assert.equal(bridge._rules.length, 0, 'normal cascade rules are filtered out of the reset scan (no reset keywords)');
 
-  const svgCore = loadCoreWasm({ wasmBytes: readCoreWasm(), abi: 2 });
+  const svgCore = loadCoreWasm({ wasmBytes: readCoreWasm(), abi: 3 });
   const markup = serializeSvgNode(svg, { resolveStyle: bridge, svgCore });
   assert.match(markup, /<svg[^>]*color="rgb\(10, 20, 30\)"/);
   assert.match(markup, /<path[^>]*fill="#00ff00"/);
