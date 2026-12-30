@@ -48,6 +48,11 @@
 // (W3.5 S4b StyleRecord v2 rev2 extras slots): export surface unchanged
 // (178 = 175 functions / style 20 / ABI 3 / 0x1ffe); the v1 `dist/` artifact
 // stays untouched.
+// M382 rebuilt `dist-v2`/`dist-v3`/`dist-v4` deterministically against the
+// merged M378 render-plan S2f conic/repeating/unit-context slice (render
+// abi-v6 default-off in the core, render dist 165900 B / sha256 `f3288340…`):
+// export surface unchanged (178 = 175 functions / style 20 / ABI 3 /
+// 0x1ffe); the v1 `dist/` artifact stays untouched.
 //
 // `tools/air-core-gate/core-gate.mjs` and `src/air-kernel-core/core-loader.mjs`
 // pin the same 175-export v3 surface, so the real-artifact gate evaluations

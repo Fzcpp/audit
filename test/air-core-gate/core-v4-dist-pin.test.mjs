@@ -20,6 +20,11 @@
 // (W3.5 S4b StyleRecord v2 rev2 extras slots): export surface unchanged
 // (196 exports / 193 functions / render 73 / style 20 / ABI 4 / 0x7ffe);
 // the v1 `dist/` artifact stays untouched.
+// M382 rebuilt `dist-v2`/`dist-v3`/`dist-v4` deterministically against the
+// merged M378 render-plan S2f conic/repeating/unit-context slice (render
+// abi-v6 default-off in the core, render dist 165900 B / sha256 `f3288340…`):
+// export surface unchanged (196 exports / 193 functions / render 73 /
+// style 20 / ABI 4 / 0x7ffe); the v1 `dist/` artifact stays untouched.
 //
 // `tools/air-core-gate/core-gate.mjs` and
 // `crates/audit-core/scripts/verify-wasm.mjs` pin the same 196-export v4
