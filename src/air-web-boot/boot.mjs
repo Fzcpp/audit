@@ -421,7 +421,11 @@
  * (`'js'` migration-only escape hatch | null default off) are validated at
  * factory time (invalid values fail closed `AIR_WEB_BOOT_INVALID_OPTIONS`) and
  * forwarded verbatim to the assembly options (unset keys stay absent, so the
- * default assembly/runtime path is unchanged). Explicit legacy layout wasm
+ * default assembly/runtime path is unchanged). M275: `options.styleKernelMode`
+ * (`'js'` default | `'kernel'` M260 assembly opt-in) is validated at factory
+ * time the same way (invalid values fail closed `AIR_WEB_BOOT_INVALID_OPTIONS`)
+ * and forwarded verbatim to the assembly options (unset keys stay absent); the
+ * effective mode is reported in diagnostics `styleKernelMode`. Explicit legacy layout wasm
  * inputs keep the standalone path (boot fetches standalone
  * `audit_layout_kernel.wasm` only for an explicit `layoutWasmUrl`; explicit
  * bytes always win over the core inside the assembly). The `deps.loadCoreWasm` seam
@@ -948,7 +952,8 @@ function validateFactoryInput(input) {
   // M266: render-plan mode/fallback (M259 runtime deps) validated fail-closed
   // here and forwarded verbatim to the assembly, which forwards them to the
   // runtime (defaults: mode 'js', fallback off/null; unset keys stay absent).
-  const describeRenderPlanValue = (value) => {
+  // M275: style kernel mode (M260 assembly opt-in) follows the same contract.
+  const describeOptionValue = (value) => {
     try {
       const json = JSON.stringify(value);
       return json === undefined ? String(value) : json;
@@ -960,14 +965,21 @@ function validateFactoryInput(input) {
     && options.renderPlanMode !== 'js' && options.renderPlanMode !== 'kernel') {
     throw airWebBootError(
       CODES.INVALID_OPTIONS,
-      `createAirGameBoot: options.renderPlanMode must be 'js' or 'kernel' (received ${describeRenderPlanValue(options.renderPlanMode)})`,
+      `createAirGameBoot: options.renderPlanMode must be 'js' or 'kernel' (received ${describeOptionValue(options.renderPlanMode)})`,
     );
   }
   if (options.renderPlanFallback !== undefined && options.renderPlanFallback !== null
     && options.renderPlanFallback !== 'js') {
     throw airWebBootError(
       CODES.INVALID_OPTIONS,
-      `createAirGameBoot: options.renderPlanFallback only accepts 'js' (migration-only A/B escape hatch) or null (received ${describeRenderPlanValue(options.renderPlanFallback)})`,
+      `createAirGameBoot: options.renderPlanFallback only accepts 'js' (migration-only A/B escape hatch) or null (received ${describeOptionValue(options.renderPlanFallback)})`,
+    );
+  }
+  if (options.styleKernelMode !== undefined && options.styleKernelMode !== null
+    && options.styleKernelMode !== 'js' && options.styleKernelMode !== 'kernel') {
+    throw airWebBootError(
+      CODES.INVALID_OPTIONS,
+      `createAirGameBoot: options.styleKernelMode must be 'js' or 'kernel' (received ${describeOptionValue(options.styleKernelMode)})`,
     );
   }
   // M897: keyframes providers accept the shapes air-runtime's lookup accepts
@@ -1496,6 +1508,7 @@ function validateFactoryInput(input) {
     getKeyframes: options.getKeyframes !== undefined && options.getKeyframes !== null ? options.getKeyframes : (deps.getKeyframes !== undefined && deps.getKeyframes !== null ? deps.getKeyframes : null),
     safeAreaOption: options.safeArea !== undefined && options.safeArea !== null ? options.safeArea : null,
     safeAreaInsetsOption: options.safeAreaInsets !== undefined && options.safeAreaInsets !== null ? options.safeAreaInsets : null,
+    styleKernelMode: options.styleKernelMode !== undefined && options.styleKernelMode !== null ? options.styleKernelMode : null,
   };
 }
 
@@ -8080,8 +8093,11 @@ export function createAirGameBoot(input = {}) {
       // pre-resolved kernel/bridge/core wins over raw forwarding).
       // M266: render-plan mode / fallback ride the same path (validated at
       // factory time; unset keys are not forwarded).
+      // M275: style kernel mode rides the same path (validated at factory
+      // time; unset keys are not forwarded).
       'renderPlanKernel', 'renderPlanBridge', 'renderPlanCore', 'renderPlanKernelResolver',
       'renderPlanMode', 'renderPlanFallback',
+      'styleKernelMode',
     ]) {
       if (options[key] !== undefined) assemblyOptions[key] = options[key];
     }
@@ -8629,12 +8645,20 @@ export function createAirGameBoot(input = {}) {
     const activeBridge = boot.inputBridge;
     const activeLayout = boot.layout;
     const activeQueue = boot.frameQueue;
+    // M275: effective style resolver mode. The real assembly handle reports
+    // its normalized mode; before the handle exists (or with a stub factory)
+    // fall back to the validated option ('js' default).
+    const styleKernelMode = activeHandle
+      && (activeHandle.styleKernelMode === 'js' || activeHandle.styleKernelMode === 'kernel')
+      ? activeHandle.styleKernelMode
+      : (cfg.styleKernelMode === 'kernel' ? 'kernel' : 'js');
     return {
       version: AIR_WEB_BOOT_VERSION,
       state,
       started,
       disposed,
       mode: boot.mode || null,
+      styleKernelMode,
       detectedMode: PIPELINE_MODE,
       noClearMode: boot.noClearMode === true,
       clearColor: boot.clearColor ? boot.clearColor.slice() : null,
