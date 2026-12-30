@@ -324,16 +324,21 @@ test('M272 gap words are identical in rev0/rev1 trees; invalid/non-representable
   expectZero('va-ch', [STYLE_V2_WORD.VERTICAL_ALIGN, STYLE_V2_REV1_WORD.VERTICAL_ALIGN_UNIT, STYLE_V2_REV1_WORD.VERTICAL_ALIGN_VALUE]);
   expectZero('va-calc', [STYLE_V2_WORD.VERTICAL_ALIGN, STYLE_V2_REV1_WORD.VERTICAL_ALIGN_UNIT, STYLE_V2_REV1_WORD.VERTICAL_ALIGN_VALUE]);
 
-  // Grid alignment keywords outside the V2 enum are skipped like JS
-  // optionalEnumKeyword (error 0) while align-content still maps.
+  // Grid alignment keywords outside the V2 enum are non-representable and
+  // fail closed with row error 1 (matching the JS emitter RangeError),
+  // while a representable grid alignment still maps its words.
   const gridRules = rulesToApr1([
     { selector: '.grid-baseline', declarations: { display: 'grid', 'justify-items': 'first baseline', 'align-self': 'last baseline', 'align-content': 'flex-end' } },
+    { selector: '.grid-valid', declarations: { display: 'grid', 'justify-items': 'center', 'align-self': 'end', 'justify-self': 'start', 'align-content': 'flex-end' } },
+    { selector: '.block-baseline', declarations: { 'align-self': 'last baseline' } },
     { selector: '.over-ratio', declarations: { 'aspect-ratio': '1e39' } },
     { selector: '.over-order', declarations: { order: '99999999999999999999' } },
     { selector: '.exp-order', declarations: { order: '1e2' } },
   ]);
   const gridRoot = doc([
     el('div', { className: 'grid-baseline' }),
+    el('div', { className: 'grid-valid' }),
+    el('div', { className: 'block-baseline' }),
     el('div', { className: 'over-ratio' }),
     el('div', { className: 'over-order' }),
     el('div', { className: 'exp-order' }),
@@ -341,11 +346,22 @@ test('M272 gap words are identical in rev0/rev1 trees; invalid/non-representable
   const gridRun = await runKernel(gridRules, encodeTree(gridRoot, { viewport: VIEWPORT, schemaRev: 1 }));
   assert.equal(gridRun.status, 0);
   const gridIdx = indexByClass(gridRoot);
-  const baselineRow = gridRun.records[gridIdx.get('grid-baseline')];
-  assert.equal(gridRun.errors[gridIdx.get('grid-baseline')], 0, 'first/last baseline grid alignment does not fail the row');
-  assert.equal(baselineRow[STYLE_V2_WORD.JUSTIFY_ITEMS] >>> 0, 0, 'first baseline skipped');
-  assert.equal(baselineRow[STYLE_V2_WORD.ALIGN_SELF] >>> 0, 0, 'last baseline skipped');
-  assert.equal(baselineRow[STYLE_V2_WORD.ALIGN_CONTENT] >>> 0, STYLE_V2_ENUM.alignment['flex-end']);
+  assert.equal(gridRun.errors[gridIdx.get('grid-baseline')], 1, 'first/last baseline grid alignment fails closed');
+  assert.ok(
+    gridRun.records[gridIdx.get('grid-baseline')].every((w) => w === 0),
+    'errored grid alignment row stays zeroed',
+  );
+  assert.equal(gridRun.errors[gridIdx.get('block-baseline')], 1, 'block align-self: last baseline also fails closed');
+  assert.ok(
+    gridRun.records[gridIdx.get('block-baseline')].every((w) => w === 0),
+    'errored block alignment row stays zeroed',
+  );
+  const validGridRow = gridRun.records[gridIdx.get('grid-valid')];
+  assert.equal(gridRun.errors[gridIdx.get('grid-valid')], 0, 'representable grid alignment resolves');
+  assert.equal(validGridRow[STYLE_V2_WORD.JUSTIFY_ITEMS] >>> 0, STYLE_V2_ENUM.alignment.center, 'justify-items center');
+  assert.equal(validGridRow[STYLE_V2_WORD.ALIGN_SELF] >>> 0, STYLE_V2_ENUM.alignment.end, 'align-self end');
+  assert.equal(validGridRow[STYLE_V2_WORD.JUSTIFY_SELF] >>> 0, STYLE_V2_ENUM.alignment.start, 'justify-self start');
+  assert.equal(validGridRow[STYLE_V2_WORD.ALIGN_CONTENT] >>> 0, STYLE_V2_ENUM.alignment['flex-end'], 'align-content flex-end');
   // A ratio that overflows f32 is non-representable in the existing record.
   assert.equal(gridRun.errors[gridIdx.get('over-ratio')], 1, 'f32-overflowing aspect ratio fails closed');
   assert.ok(gridRun.records[gridIdx.get('over-ratio')].every((w) => w === 0), 'errored row stays zeroed');

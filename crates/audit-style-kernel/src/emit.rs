@@ -216,19 +216,13 @@ fn write_layout_fields(words: &mut [u32; 128], entry: &ComputedEntry) -> Result<
     words[W_ALIGN_ITEMS] = enum_keyword(V2_ALIGNMENT, ai)?;
     let jc = legacy_enum_name(LEGACY_JUSTIFY, rec.read_u32(L_JUSTIFY), "justify-content")?;
     words[W_JUSTIFY_CONTENT] = enum_keyword(V2_ALIGNMENT, jc)?;
-    // gridStyle alignment words (optional enum: keywords the V2 table does
-    // not carry, e.g. `first baseline`, are skipped like JS
-    // `optionalEnumKeyword` instead of failing the row).
+    // gridStyle alignment words (fail-closed: keywords outside V2_ALIGNMENT
+    // such as `first baseline` / `last baseline` are non-representable and
+    // report row error 1, matching the JS emitter's RangeError).
     if let Some(gs) = &entry.grid_style {
-        if let Some(code) = lookup(V2_ALIGNMENT, &gs.align_self.to_lowercase()) {
-            words[W_ALIGN_SELF] = code;
-        }
-        if let Some(code) = lookup(V2_ALIGNMENT, &gs.justify_items.to_lowercase()) {
-            words[W_JUSTIFY_ITEMS] = code;
-        }
-        if let Some(code) = lookup(V2_ALIGNMENT, &gs.justify_self.to_lowercase()) {
-            words[W_JUSTIFY_SELF] = code;
-        }
+        words[W_ALIGN_SELF] = enum_keyword(V2_ALIGNMENT, &gs.align_self.to_lowercase())?;
+        words[W_JUSTIFY_ITEMS] = enum_keyword(V2_ALIGNMENT, &gs.justify_items.to_lowercase())?;
+        words[W_JUSTIFY_SELF] = enum_keyword(V2_ALIGNMENT, &gs.justify_self.to_lowercase())?;
     }
     // M272 kernel-side gap words: existing StyleRecord v2 contract slots the
     // JS emitter leaves unset (layout falls back to side hooks there).

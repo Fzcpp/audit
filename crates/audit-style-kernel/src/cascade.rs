@@ -3382,17 +3382,7 @@ mod tests {
             class_rule("ratio-and", &[("aspect-ratio", "auto && 3 / 4")], 2.0),
             class_rule("ratio-zero", &[("aspect-ratio", "16 / 0")], 3.0),
             class_rule("va-sub", &[("vertical-align", "sub")], 4.0),
-            class_rule(
-                "grid-baseline",
-                &[
-                    ("display", "grid"),
-                    ("justify-items", "first baseline"),
-                    ("align-self", "last baseline"),
-                    ("align-content", "flex-end"),
-                ],
-                5.0,
-            ),
-            class_rule("order-float", &[("order", "2.9")], 6.0),
+            class_rule("order-float", &[("order", "2.9")], 5.0),
         ]);
         let nodes = [
             (-1, KIND_DOCUMENT, 0, 0, "#DOCUMENT", "", "", vec![], vec![]),
@@ -3401,7 +3391,6 @@ mod tests {
             (0, KIND_ELEMENT, 0, 0, "DIV", "", "ratio-and", vec![], vec![]),
             (0, KIND_ELEMENT, 0, 0, "DIV", "", "ratio-zero", vec![], vec![]),
             (0, KIND_ELEMENT, 0, 0, "DIV", "", "va-sub", vec![], vec![]),
-            (0, KIND_ELEMENT, 0, 0, "DIV", "", "grid-baseline", vec![], vec![]),
             (0, KIND_ELEMENT, 0, 0, "DIV", "", "order-float", vec![], vec![]),
         ];
         let tree = decode_tree(&encode_tree_with_flags_for_test(
@@ -3446,15 +3435,61 @@ mod tests {
         assert_eq!(ratio_zero[W_ASPECT_RATIO_KIND], 0);
         assert_eq!(ratio_zero[W_ASPECT_RATIO_VALUE], 0);
         assert_eq!(out.records[5][W_VERTICAL_ALIGN], 7, "sub keyword code");
+        assert_eq!(out.records[6][W_ORDER_VALUE], 2, "fractional order truncates toward zero");
+    }
 
-        // Grid alignment keywords outside the V2 table are skipped like JS
-        // optionalEnumKeyword (no row error), while align-content still maps.
-        let grid = out.records[6];
-        assert_eq!(out.errors[6], 0, "first/last baseline grid alignment must not fail the row");
-        assert_eq!(grid[W_JUSTIFY_ITEMS], 0, "first baseline skipped");
-        assert_eq!(grid[W_ALIGN_SELF], 0, "last baseline skipped");
-        assert_eq!(grid[W_ALIGN_CONTENT], lookup(V2_ALIGNMENT, "flex-end").unwrap());
-        assert_eq!(out.records[7][W_ORDER_VALUE], 2, "fractional order truncates toward zero");
+    #[test]
+    fn grid_style_alignment_keywords_outside_v2_alignment_fail_closed() {
+        let rules = table(&[
+            class_rule(
+                "grid-baseline",
+                &[
+                    ("display", "grid"),
+                    ("justify-items", "first baseline"),
+                    ("align-self", "last baseline"),
+                    ("align-content", "flex-end"),
+                ],
+                0.0,
+            ),
+            class_rule("block-baseline", &[("align-self", "last baseline")], 1.0),
+            class_rule(
+                "grid-valid",
+                &[
+                    ("display", "grid"),
+                    ("justify-items", "center"),
+                    ("align-self", "end"),
+                    ("justify-self", "start"),
+                ],
+                2.0,
+            ),
+        ]);
+        let nodes = [
+            (-1, KIND_DOCUMENT, 0, 0, "#DOCUMENT", "", "", vec![], vec![]),
+            (0, KIND_ELEMENT, 0, 0, "DIV", "", "grid-baseline", vec![], vec![]),
+            (0, KIND_ELEMENT, 0, 0, "DIV", "", "block-baseline", vec![], vec![]),
+            (0, KIND_ELEMENT, 0, 0, "DIV", "", "grid-valid", vec![], vec![]),
+        ];
+        let tree = decode_tree(&encode_tree_with_flags_for_test(
+            1000.0,
+            800.0,
+            16.0,
+            TREE_FLAG_UA_DEFAULTS | TREE_FLAG_SCHEMA_REV1,
+            &nodes,
+        ))
+        .unwrap();
+        let out = resolve_all(&rules, &tree);
+        assert_eq!(
+            out.errors,
+            vec![NODE_ERR_NONE, NODE_ERR_NON_REPRESENTABLE, NODE_ERR_NON_REPRESENTABLE, NODE_ERR_NONE],
+            "first/last baseline grid alignment fails closed like the JS emitter RangeError"
+        );
+        assert!(out.records[1].iter().all(|&w| w == 0), "grid baseline row zeroed");
+        assert!(out.records[2].iter().all(|&w| w == 0), "block align-self baseline row zeroed");
+        let valid = out.records[3];
+        assert_eq!(valid[W_JUSTIFY_ITEMS], lookup(V2_ALIGNMENT, "center").unwrap());
+        assert_eq!(valid[W_ALIGN_SELF], lookup(V2_ALIGNMENT, "end").unwrap());
+        assert_eq!(valid[W_JUSTIFY_SELF], lookup(V2_ALIGNMENT, "start").unwrap());
+        assert_eq!(valid[W_ALIGN_CONTENT], 0, "align-content not declared");
     }
 
     #[test]

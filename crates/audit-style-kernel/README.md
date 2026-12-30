@@ -115,8 +115,8 @@ Standalone Rust prototype for the ADR-030 / M8-survey style kernel slice:
     unit/value words 122/123 and leaves word 85 unset (keywords leave rev1
     122/123 zero, matching M117);
   - gridStyle alignment keywords outside `V2_ALIGNMENT` (e.g.
-    `first baseline`, `last baseline`) are now skipped like JS
-    `optionalEnumKeyword` instead of failing the row with error 1.
+    `first baseline`, `last baseline`) keep the fail-closed row error 1,
+    matching the JS emitter's `RangeError` (restored in M272 r1).
   Auto-margin flags were already representable: margin unit words
   19/21/23/25 carry `U2_AUTO` and now have an explicit JS `getMarginAuto`
   parity matrix (shorthand, inherit, initial, var(), !important, invalid and
@@ -297,10 +297,10 @@ corpus):
   unset with error `0`: `order` with exponent syntax or outside the i32
   range, `align-content` outside the layout-options keyword set, `aspect-ratio`
   `auto`/`a / 0`/negative/bogus, `vertical-align` `ch`/`calc()`/bogus (keyword
-  `vertical-align` maps to word 85; numeric stays on rev1 words 122/123);
-  `justify-items: first baseline` / `align-self: last baseline` skip the
-  `V2_ALIGNMENT` word like JS `optionalEnumKeyword` instead of failing the
-  row;
+  `vertical-align` maps to word 85; numeric stays on rev1 words 122/123).
+  GridStyle alignment keywords outside `V2_ALIGNMENT` (`first baseline`,
+  `last baseline`) are non-representable and fail closed with row error `1`,
+  matching the JS emitter's `RangeError`;
 - invalid grid track/line/auto-flow values that JS drops (`subgrid`,
   `grid-template-columns: bogus`, `grid-auto-flow: bogus`,
   `grid-column-start: 0`, auto-only `repeat(...)`/`[name]` in
@@ -347,10 +347,11 @@ follow-ups):
 - `getTableSpan` is host DOM data; `getSideTables` is the retired v1 table
   surface; `setRules` is construction-time (create a new resolver); keyframes
   remain a host sidecar.
-- alignment keywords outside the `V2_ALIGNMENT` enum (`first baseline`,
-  `last baseline`) are skipped on words 69/71/72/85-style slots like the JS
-  emitter. The JS layout-options vertical-align bypass also omits `sub` /
-  `super` while kernel word 85 carries all 8 layout keywords.
+- gridStyle alignment keywords outside the `V2_ALIGNMENT` enum (`first
+  baseline`, `last baseline`) are non-representable and fail closed with row
+  error 1 (matching the JS emitter's `RangeError`). The JS layout-options
+  vertical-align bypass also omits `sub` / `super` while kernel word 85
+  carries all 8 layout keywords.
 - JS consumer follow-ups (out of scope for M272): `src/air-style/
   style-record-v2-emit.mjs` still leaves words 65/66/70/73/74/85 unset, and
   `src/air-style/kernel-resolver.mjs` still lists getMarginAuto /
@@ -377,7 +378,6 @@ follow-ups):
   shadow color rows.
 
 ## ABI (wasm32-unknown-unknown, 0 imports, ~693 KB default / ~700 KB abi-v3 / ~719 KB content-info / ~725 KB abi-v3+content-info)
-
 Exports (`air_style_*` namespace):
 
 - `air_style_abi_version() -> 1`
@@ -839,10 +839,10 @@ node --test test/air-style-kernel/*.test.mjs
 
 ## Verification status
 
-- `cargo test --offline --locked`: 77 unit (66 + 8 M252 content parser /
-  counter-list / counter-formatting / SCT1 unit tests + 3 M272 gap-value
-  parser / word-emission / images-policy tests) + 7
-  `arena_input_zero_copy` integration + 9 `core_embed` integration = 93
+- `cargo test --offline --locked`: 78 unit (66 + 8 M252 content parser /
+  counter-list / counter-formatting / SCT1 unit tests + 4 M272 gap-value
+  parser / word-emission / grid-alignment fail-closed / images-policy tests)
+  + 7 `arena_input_zero_copy` integration + 9 `core_embed` integration = 94
   passed / 0 failed (APR1 decode, values
   incl. `grad` angles / prefixed gradients / `background` shorthand expansion
   and affine percentage-calc decomposition, selector incl. per-node
@@ -879,10 +879,10 @@ node --test test/air-style-kernel/*.test.mjs
   fail-closed atomic rejection, multi-session and cross-thread
   isolation, session-owned `KernelSession` API, raw-ABI handle/input edges, and
   a source guard against mutable static globals).
-- `cargo test --offline --locked --features abi-v3`: 78 unit (77 + the M245
+- `cargo test --offline --locked --features abi-v3`: 79 unit (78 + the M245
   `abi::abi_v3_tests::publish_with_fully_empty_output_uses_null_pointer_zero_length`
   unit) + 9 `abi_v3_handoff` integration + 7 `arena_input_zero_copy` + 9
-  `core_embed` = 103 passed / 0 failed. `tests/abi_v3_handoff.rs` (M245)
+  `core_embed` = 104 passed / 0 failed. `tests/abi_v3_handoff.rs` (M245)
   covers publish-after-resolve (STYLE_ROWS len `node_count*512`, STYLE_UST1
   len = side byte length, align 4, owner `(Style, OWNER_NS_STYLE, handle,
   generation)`, byte-identical `handoff::resolve` round-trip), id semantics
@@ -898,9 +898,9 @@ node --test test/air-style-kernel/*.test.mjs
   STYLE_ROWS publish, and `resolve` generation wrap fail-closed (status 23,
   output/side bytes/generation unchanged; `u32::MAX - 1` lands on
   `u32::MAX`).
-- `cargo test --offline --locked --features content-info`: 77 unit + 10
+- `cargo test --offline --locked --features content-info`: 78 unit + 10
   `content_info` integration + 7 `arena_input_zero_copy` + 9 `core_embed` =
-  103 passed / 0 failed. `tests/content_info.rs` (M252) covers sibling
+  104 passed / 0 failed. `tests/content_info.rs` (M252) covers sibling
   increment + reset resolution (`1,2,3`), reset value / decimal-leading-zero
   style / mixed string (`[06]`/`[07]`), counter-set + negative increments
   (`7`/`4`), nested `counters()` instances (`1`, `1.1`, `1.2`), previous
@@ -913,15 +913,17 @@ node --test test/air-style-kernel/*.test.mjs
   pre-resolve, failed `set_tree` keeps previous bytes, re-resolve replaces,
   zero-node 24-byte header, freed session), and the 18/20-function export
   array per feature combination.
-- `cargo test --offline --locked --features abi-v3,content-info`: 78 unit + 9
+- `cargo test --offline --locked --features abi-v3,content-info`: 79 unit + 9
   `abi_v3_handoff` + 10 `content_info` + 7 `arena_input_zero_copy` + 9
-  `core_embed` = 113 passed / 0 failed.
+  `core_embed` = 114 passed / 0 failed.
 - `node --test test/air-style-kernel/*.test.mjs`: 77 tests / 77 passed / 0
-  failed on the M272 rebuild (72 prior tests incl. M272 reconciliation of the
-  stale `ust1-payload` gridTracks rejection expectation + 5 new: 4 in
+  failed on the M272 r1 rebuild (72 prior tests incl. M272 reconciliation of
+  the stale `ust1-payload` gridTracks rejection expectation + 5 new: 4 in
   `facade-gap-closure.test.mjs`, 1 M272 contract cross-check in
-  `hygiene.test.mjs`); the M255 images-policy catch-up also restored the 7
-  base parity failures (M15/M141/M236/M200) to green:
+  `hygiene.test.mjs`); the M255 images-policy catch-up plus the reconciled
+  stale expectation restored all 8 base failures (6 M255 word-119/images
+  parity across M15/M141/M236/M200, 1 M182 live kernel/bridge images row,
+  1 stale gridTracks rejection expectation):
   - M272 `facade-gap-closure.test.mjs` (4 tests): gap words (order 65/66,
     align-content 70, aspect-ratio 73/74, vertical-align keyword 85) matched
     against the JS layout-bridge oracle + full-record JS-emitter parity with
@@ -929,7 +931,7 @@ node --test test/air-style-kernel/*.test.mjs
     flexOrder / aspectRatio / verticalAlign reconstruction); rev0/rev1
     identity and invalid/non-representable fail-closed matrix (f32-overflow
     aspect ratio error 1, out-of-i32 order unset, first/last baseline grid
-    alignment skipped error 0); auto-margin parity vs JS `getMarginAuto`
+    alignment error 1); auto-margin parity vs JS `getMarginAuto`
     across shorthand/inherit/initial/var()/!important/invalid + pseudo
     inheritance; structured getter reconstruction from existing side rows
     (shadows, animations, background layers, text style, grid style,
@@ -1189,10 +1191,12 @@ node --test test/air-style-kernel/*.test.mjs
     `pseudo-elements.mjs` can switch `pseudoContentFor` to kernel rows once
     exposed; `audit-core` dist rebuilds pick up the always-on content/counter
     validation (and optionally the default-off `content-info` feature).
-- wasm artifact: `dist/audit_style_kernel.wasm` (M272 rebuild: M272 gap
+- wasm artifact: `dist/audit_style_kernel.wasm` (M272 r1 rebuild: M272 gap
   words order 65/66, align-content 70, aspect-ratio 73/74, vertical-align
-  keyword 85, optional gridStyle alignment enum and M255 word-119/images
-  policy: 693,035 B, sha256
+  keyword 85, fail-closed gridStyle alignment error 1 and M255
+  word-119/images policy: 693,110 B, sha256
+  `3e63d10fa40db1029d865f968ca5d8700ee7cd51dc6b15172cbc2a3b54a506f7`;
+  M272 r0 provenance: 693,035 B, sha256
   `246008b5dc7959aabdbf293159e3d7acaec5aa30686fe4a030fbc2be32261f6e`;
   M252 provenance: 687,690 B, sha256
   `bfe4e4102267efd3e7a33eebe7244ba0b26f50ddb90c02c1bb3fda98efb28487`;
@@ -1212,14 +1216,16 @@ node --test test/air-style-kernel/*.test.mjs
   0 imports, 18 exports (`memory`, 15 `air_style_*`, `__data_end`,
   `__heap_base`, no `ust1_*` exports because `audit-ust1` is linked with
   `default-features = false`); an offline rebuild in two clean temp
-  `CARGO_TARGET_DIR`s is byte-identical (re-verified for M272: two clean
-  temp target dirs produced the identical 693,035 B artifact / sha256
-  `246008b5dc7959aabdbf293159e3d7acaec5aa30686fe4a030fbc2be32261f6e`).
-- `abi-v3` wasm artifact: `dist-v3/audit_style_kernel.wasm` (M272 feature
-  build, `--features abi-v3`): 699,646 B, sha256
-  `686c66723ab9d0816993d3ab27362d7e41862a8a471aab8a2033b6d36fa30657`, 0
+  `CARGO_TARGET_DIR`s is byte-identical (re-verified for M272 r1: two clean
+  temp target dirs produced the identical 693,110 B artifact / sha256
+  `3e63d10fa40db1029d865f968ca5d8700ee7cd51dc6b15172cbc2a3b54a506f7`).
+- `abi-v3` wasm artifact: `dist-v3/audit_style_kernel.wasm` (M272 r1 feature
+  build, `--features abi-v3`): 699,721 B, sha256
+  `3d14d96582e6aa860ad20186826b4b16efe75e219501f2ae3a06e9c15a116859`, 0
   imports, 20 exports (`memory`, 17 `air_style_*`, `__data_end`,
   `__heap_base`); a clean temp `CARGO_TARGET_DIR` rebuild is byte-identical;
+  M272 r0 provenance: 699,646 B / sha256
+  `686c66723ab9d0816993d3ab27362d7e41862a8a471aab8a2033b6d36fa30657`;
   M252 provenance: 694,301 B / sha256
   `e65693b5a661f7ae7a817be96b7a433a869ebf88dd8b1aabb668748cf3274979`;
   M248 provenance: 684,583 B / sha256
@@ -1230,19 +1236,23 @@ node --test test/air-style-kernel/*.test.mjs
   standalone; core v2 stays 156 functions / 159 exports because
   `audit-style-kernel/abi-v3` is not enabled by core `abi-v2`).
 - `content-info` wasm artifact: `dist-content/audit_style_kernel.wasm`
-  (`--features content-info`, M272): 718,539 B, sha256
-  `29999e5303cd28c3399b7629e548694b31d4f1e9a72282b67d8ce9c327400e6c`, 0
+  (`--features content-info`, M272 r1): 718,614 B, sha256
+  `893e471ca8625f191596c0208705fac0db49032b0f60ab0106981fb47023c7c0`, 0
   imports, 21 exports (`memory`, 18 `air_style_*` = 15 default +
   `air_style_content_count` / `air_style_content_ptr` /
   `air_style_content_len`, `__data_end`, `__heap_base`); a clean temp
-  `CARGO_TARGET_DIR` rebuild is byte-identical; M252 provenance: 713,194 B /
+  `CARGO_TARGET_DIR` rebuild is byte-identical; M272 r0 provenance: 718,539 B
+  / sha256 `29999e5303cd28c3399b7629e548694b31d4f1e9a72282b67d8ce9c327400e6c`;
+  M252 provenance: 713,194 B /
   sha256 `4f94d1a4344e50e5379ee93b525394c907d99e9c1397b2f29b72c4389f539ce8`.
 - `abi-v3 + content-info` wasm artifact:
   `dist-content-v3/audit_style_kernel.wasm` (`--features abi-v3,content-info`,
-  M272): 725,140 B, sha256
-  `22591c0d7563ebbdee1fe1c7d745d4f7deda5a8a5d58f3f0191d1f449e78b876`, 0
+  M272 r1): 725,215 B, sha256
+  `795438c738ee48acf5a99908aa47d6d905c5e72cfbace941ab36a5b648d8e65a`, 0
   imports, 23 exports (`memory`, 20 `air_style_*`, `__data_end`,
   `__heap_base`); a clean temp `CARGO_TARGET_DIR` rebuild is byte-identical;
+  M272 r0 provenance: 725,140 B / sha256
+  `22591c0d7563ebbdee1fe1c7d745d4f7deda5a8a5d58f3f0191d1f449e78b876`;
   M252 provenance: 719,794 B / sha256
   `0df5a40cfb87d698cf19111edd88e984840bc53edb39e7a5413fc2f723b1a797`.
   M272 provenance notes: gap-word emission changes record words 65/66, 70,
@@ -1277,10 +1287,13 @@ node --test test/air-style-kernel/*.test.mjs
   rebuilt in M182 (out of scope) and the committed dist remains decodable
   through the legacy SST1 path.
 - M272 out-of-scope parity impact (reported, unchanged files): the standalone
-  kernel now emits the gap words, so tests comparing standalone records
-  against the un-updated JS emitter or the pre-M272 unified core turn red:
+  kernel now emits the gap words and fails closed on unsupported gridStyle
+  alignment keywords (restored in M272 r1), so tests comparing standalone
+  records against the un-updated JS emitter or the pre-M272 unified core
+  diverge:
   `test/air-kernel-bridge/style-kernel-bridge.test.mjs` 3 M67 parity tests
-  (word 85 on `<div.rv1-valign-keyword>`), `test/air-style/
+  (already red at base on the M255 word-119 images row; now the first
+  mismatch is word 85 on `<div.rv1-valign-keyword>`), `test/air-style/
   kernel-resolver.test.mjs` 2 tests (same word + old keyword-undefined gap
   assertion), and `test/air-kernel-core/style-unified-core-sst1.test.mjs` 1
   test (embedded `audit-core` dist predates M272; resolved by the next core
