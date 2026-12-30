@@ -19,7 +19,7 @@ function stripComments(text) {
 
 test('air-runtime source has the expected module files and keeps LF line endings', () => {
   const files = readdirSync(SRC_DIR).filter((f) => f.endsWith('.mjs')).sort();
-  assert.deepEqual(files, ['anim-kernel-adapter.mjs', 'diagnostics.mjs', 'host-animation-sampler.mjs', 'index.mjs', 'render-anomaly-probe.mjs', 'render-plan-core.mjs', 'render-plan.mjs', 'runtime.mjs', 'scheduler.mjs', 'style-record-v2-normalize.mjs']);
+  assert.deepEqual(files, ['anim-kernel-adapter.mjs', 'diagnostics.mjs', 'host-animation-sampler.mjs', 'index.mjs', 'render-anomaly-probe.mjs', 'render-plan-anim-records.mjs', 'render-plan-base.mjs', 'render-plan-core.mjs', 'render-plan-pack.mjs', 'render-plan-pseudo.mjs', 'render-plan-style.mjs', 'render-plan-view.mjs', 'render-plan.mjs', 'runtime.mjs', 'scheduler.mjs', 'style-record-v2-normalize.mjs']);
   for (const file of files) {
     const raw = readSource(file);
     assert.equal(raw.includes('\r'), false, `${file} must use LF line endings`);
@@ -52,18 +52,22 @@ test('air-runtime source is portable: zero node: imports, zero eval/new Function
 
 test('air-runtime source reuses air-contracts constants/helpers instead of redefining layout offsets', () => {
   const renderPlan = readSource('render-plan.mjs');
+  const renderPlanPack = readSource('render-plan-pack.mjs');
   const runtime = readSource('runtime.mjs');
   const diagnostics = readSource('diagnostics.mjs');
   const scheduler = readSource('scheduler.mjs');
   const index = readSource('index.mjs');
 
-  assert.match(renderPlan, /from '\.\.\/air-contracts\/instance-layout\.mjs'/);
   assert.match(renderPlan, /from '\.\.\/air-contracts\/style-contract\.mjs'/);
   assert.match(renderPlan, /from '\.\.\/air-contracts\/abi\.mjs'/);
-  assert.match(renderPlan, /\bwriteInstance\b/);
-  assert.match(renderPlan, /\bINSTANCE_STRIDE_FLOATS\b/);
   assert.doesNotMatch(renderPlan, /of\s+40\b|\[40\]|:\s*40\s*;/, 'must not hardcode the 40-float stride literal');
   assert.doesNotMatch(renderPlan, /offsetFloats\s*:\s*\d+/, 'must not redefine instance attribute offsets');
+
+  assert.match(renderPlanPack, /from '\.\.\/air-contracts\/instance-layout\.mjs'/);
+  assert.match(renderPlanPack, /\bwriteInstance\b/);
+  assert.match(renderPlanPack, /\bINSTANCE_STRIDE_FLOATS\b/);
+  assert.doesNotMatch(renderPlanPack, /of\s+40\b|\[40\]|:\s*40\s*;/, 'must not hardcode the 40-float stride literal');
+  assert.doesNotMatch(renderPlanPack, /offsetFloats\s*:\s*\d+/, 'must not redefine instance attribute offsets');
 
   assert.match(runtime, /from '\.\.\/air-contracts\/instance-layout\.mjs'/);
   assert.match(runtime, /\bRENDER_KIND\.GLYPH\b/);
@@ -74,6 +78,12 @@ test('air-runtime source reuses air-contracts constants/helpers instead of redef
   assert.doesNotMatch(stripComments(diagnostics), /air-native/, 'engine tag must come from the contract constant');
   assert.match(scheduler, /export function createFrameScheduler/);
   assert.match(index, /export \* from '\.\/render-plan\.mjs'/);
+  assert.match(index, /export \* from '\.\/render-plan-base\.mjs'/);
+  assert.match(index, /export \* from '\.\/render-plan-style\.mjs'/);
+  assert.match(index, /export \* from '\.\/render-plan-pack\.mjs'/);
+  assert.match(index, /export \* from '\.\/render-plan-pseudo\.mjs'/);
+  assert.match(index, /export \* from '\.\/render-plan-view\.mjs'/);
+  assert.match(index, /export \* from '\.\/render-plan-anim-records\.mjs'/);
   assert.doesNotMatch(index, /render-plan-kernel\.mjs/);
   assert.match(index, /export \* from '\.\/render-plan-core\.mjs'/);
   assert.match(index, /export \* from '\.\/diagnostics\.mjs'/);
@@ -121,23 +131,29 @@ test('runtime.mjs render-plan kernel-mode graph: core adapter import contract (n
 
 test('render-plan production sampling routes through the anim kernel adapter; JS sampler stays test-oracle only', () => {
   const renderPlan = readSource('render-plan.mjs');
+  const animRecords = readSource('render-plan-anim-records.mjs');
   const adapter = readSource('anim-kernel-adapter.mjs');
   assert.match(renderPlan, /from '\.\/anim-kernel-adapter\.mjs'/);
   assert.match(renderPlan, /\bsampleAnimatedStyleViaCore\b/);
-  assert.match(renderPlan, /\bcreateAnimTransitionRegistry\b/);
-  assert.match(renderPlan, /\bsetAnimKernelAdapter\b/);
-  // The pure-JS sampler is defined/exported for the test oracle only: no
-  // production call site (`sampleAnimatedStyle(`) remains in render-plan.mjs.
-  const jsCalls = renderPlan.match(/\bsampleAnimatedStyle\s*\(/g) || [];
+  assert.match(animRecords, /from '\.\/anim-kernel-adapter\.mjs'/);
+  assert.match(animRecords, /\bcreateAnimTransitionRegistry\b/);
+  assert.match(animRecords, /\bsetAnimKernelAdapter\b/);
+  // The pure-JS sampler is defined/exported for the test oracle only: the
+  // single definition lives in the anim-records leaf and no production call
+  // site (`sampleAnimatedStyle(`) remains in render-plan.mjs.
+  const jsCalls = animRecords.match(/\bsampleAnimatedStyle\s*\(/g) || [];
   assert.equal(jsCalls.length, 1, 'only the JS oracle definition remains (no production call sites)');
-  assert.match(renderPlan, /export function createTransitionRegistryOracle\b/);
-  assert.match(renderPlan, /export function createTransitionRegistry\b/);
+  assert.doesNotMatch(renderPlan, /\bsampleAnimatedStyle\s*\(/);
+  assert.match(animRecords, /export function createTransitionRegistryOracle\b/);
+  assert.match(animRecords, /export function createTransitionRegistry\b/);
+  assert.match(renderPlan, /export \{[^}]*\bcreateTransitionRegistry\b[^}]*\}/);
   assert.match(adapter, /from '\.\.\/air-kernel-core\/capability-router\.mjs'/);
   assert.match(adapter, /from '\.\.\/air-kernel-core\/core-loader\.mjs'/);
   assert.match(adapter, /ANIM_KERNEL_CAPABILITY/);
   assert.match(adapter, /CAPABILITY_MISSING/);
   assert.match(adapter, /\bcanUseCore\b/);
   assert.doesNotMatch(adapter, /from '\.\.\/air-runtime\/render-plan\.mjs'/, 'adapter must not import render-plan (cycle)');
+  assert.doesNotMatch(animRecords, /from '\.\/render-plan\.mjs'/, 'anim-records leaf must not import render-plan (cycle)');
 });
 
 test('air-runtime test files are pure Node with no third-party imports', () => {
