@@ -28,6 +28,10 @@
 //   登录过期/状态未知/版本失配、命令非零退出、spawn 错误、JSON 解析失败、结果 success!==true、
 //   console error 行非空、截图未落盘/为空/越界、负向探针信号（probe wasm unavailable/error/
 //   instantiate failed、probe loadFont unavailable/error/family=null、mount failed）出现。
+// - M341 构建前提（probe-only 退役为生产默认）：被探工程须由 tools/wx-build/build-wx.mjs
+//   的默认真实构建（engine bundle + canonical core，同时输出 [audit-wx-build] 探针行与
+//   [audit-wx-engine] boot prewarm 行）产出；显式 --probe-only 证据探针构建没有
+//   audit-wx-engine/boot prewarm 行，无法满足正向证据门。本脚本只做模拟器取证，不构建工程。
 // - 仅写调用方指定的 out 目录；拒绝 out 落在 audit/reports 下（大小写不敏感）、拒绝 out 等于或
 //   位于 project 目录内；不写 reports JSON、不改任何跟踪文件、不触碰 project 目录。
 //
@@ -281,6 +285,7 @@ export function formatUsage() {
     '固定参数：-c dsh（client 名固定；不提供覆盖开关）。',
     'console 命令只用字面量 substring + 独立 -n / -i（真实 CLI 不支持 -E / -iE / -in / | / 多 -e）。',
     '正向证据门（fail-closed，无跳过开关）：ok=true 要求 audit-wx-build、audit-wx-engine、probe wasm instantiate ok、probe loadFont family、boot prewarm ok 齐全；缺失记 no-positive-evidence / positive-evidence-incomplete。',
+    '构建前提（M341，probe-only 已退役为生产默认）：--project 须由 tools/wx-build/build-wx.mjs 的默认真实构建（engine bundle + canonical core）产出；--probe-only 证据探针构建缺 audit-wx-engine/boot prewarm 正向行，无法通过正向证据门。本脚本不构建工程。',
     `证据层级：${EVIDENCE_TAG}（${LAYER_TAG}）；模拟器数字不作性能门，不声称真机结论。`,
     '退出码：0=采集完成、正向证据齐全、console error 为空且无负向探针信号；1=命令失败/结果异常/console error/负向探针信号/截图落盘失败/正向证据缺失（fail-closed）；2=参数或环境错误。',
   ].join('\n');

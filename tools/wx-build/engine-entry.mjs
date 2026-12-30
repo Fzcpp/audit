@@ -363,7 +363,7 @@ function resolvePrewarmHost(options) {
   }
   const wxHost = options.wx !== undefined && options.wx !== null
     ? options.wx
-    : (typeof globalThis !== 'undefined' && globalThis && globalThis.wx ? globalThis.wx : null);
+    : (typeof wx !== 'undefined' && wx ? wx : null);
   if (wxHost && typeof wxHost === 'object') {
     if (wxHost.WXWebAssembly && typeof wxHost.WXWebAssembly.instantiate === 'function') return wxHost.WXWebAssembly;
     if (wxHost.WebAssembly && typeof wxHost.WebAssembly.instantiate === 'function') return wxHost.WebAssembly;

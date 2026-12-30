@@ -84,16 +84,18 @@ test('M1491/M326 canonical audit wasm paths match the AIR1 runtime loader consta
     );
   }
 });
-test('M186 default staging stages ONLY the unified audit_core.wasm + .wasm.br twin at the audit-core loader paths', () => {
+test('M186/M341 default staging: default real build stages ONLY the unified audit_core.wasm + .wasm.br twin at the audit-core loader paths', () => {
   withTempDir('m186-wasm-default-', (tmp) => {
     const { buildInfo, gate, outDir } = buildWxPackage({
       cwd: tmp,
       synthetic: true,
       gameId: 'audit-smoke',
       outDir: 'out/wx',
-      stageAuditWasm: true,
     });
     assert.equal(gate.pass, true, JSON.stringify(gate.failures));
+    assert.equal(buildInfo.buildMode, 'engine-bundle');
+    assert.equal(buildInfo.probeOnly, false);
+    assert.equal(buildInfo.engineBundle.dest, 'audit-engine/game.js');
     // M223: the gate audit-placement check is enabled and validates the single
     // unified core pair (core / core-br) fail-closed.
     assert.equal(gate.auditWasmPlacement.enabled, true);
@@ -188,13 +190,15 @@ test('M1460 manifest schema for old keys unchanged (additive fields only)', () =
       synthetic: true,
       gameId: 'audit-smoke',
       outDir: 'out/schema',
-      stageAuditWasm: false,
+      probeOnly: true,
     });
-    for (const key of ['schemaVersion', 'evidenceLayer', 'outDir', 'appId', 'subpackages', 'air1', 'assets', 'files', 'markerFile']) {
+    for (const key of ['schemaVersion', 'evidenceLayer', 'outDir', 'appId', 'subpackages', 'air1', 'assets', 'files', 'markerFile', 'buildMode', 'probeOnly']) {
       assert.ok(Object.prototype.hasOwnProperty.call(buildInfo, key), `buildInfo.${key} must remain`);
     }
+    assert.equal(buildInfo.buildMode, 'probe-only');
+    assert.equal(buildInfo.probeOnly, true);
     assert.deepEqual(buildInfo.subpackages, [{ name: 'audit-smoke', root: 'games/audit-smoke' }]);
-    assert.deepEqual(buildInfo.wasmFiles, [], 'opt-out stages no wasm but still reports the additive field');
+    assert.deepEqual(buildInfo.wasmFiles, [], 'probe-only build stages no wasm but still reports the additive field');
     assert.deepEqual(buildInfo.fontAssets, []);
     assert.equal(buildInfo.auditWasm.stageAuditWasm, false);
   });
@@ -211,6 +215,7 @@ test('M326 explicit wasmSources must be the canonical core artifacts; missing co
         synthetic: true,
         gameId: 'audit-smoke',
         outDir: 'out/fill-bad',
+        probeOnly: true,
         stageAuditWasm: true,
         wasmSources: [custom],
       }),
@@ -224,6 +229,7 @@ test('M326 explicit wasmSources must be the canonical core artifacts; missing co
       synthetic: true,
       gameId: 'audit-smoke',
       outDir: 'out/fill',
+      probeOnly: true,
       stageAuditWasm: true,
       wasmSources: [CORE_DIST],
     });
@@ -290,20 +296,31 @@ test('M326 strict canonical wasm allowlist rejects non-canonical wasm sources/de
       () => planWxBuild({ cwd: tmp, synthetic: true, gameId: 'audit-smoke', wasmUrls: ['sub/layout_kernel.wasm'] }),
       isInvalidWasmUrl,
     );
-    // Non-canonical sources / destinations / wasmUrls outside the core pair.
+    // Non-canonical array sources / destinations / wasmUrls outside the core pair.
     for (const extra of [
       { wasmSources: [path.join(tmp, 'custom.wasm')] },
       { wasmSources: [path.join(tmp, 'audit_layout_kernel.wasm')] },
       { wasmSources: [CORE_DIST], wasmUrls: ['native/kernel.wasm.br'] },
       { wasmSources: [CORE_DIST], wasmUrls: [WX_BUILD_AUDIT_CORE_WASM_PATHS.coreBr] },
-      { wasmUrl: 'kernel.wasm.br' },
-      { wasmUrl: WX_BUILD_AUDIT_CORE_WASM_PATHS.core },
+      { wasmUrls: ['kernel.wasm.br'] },
+      { wasmUrls: [WX_BUILD_AUDIT_CORE_WASM_PATHS.core] },
       { wasmUrls: [WX_BUILD_AUDIT_CORE_WASM_PATHS.coreBr] },
     ]) {
       assert.throws(
         () => planWxBuild({ cwd: tmp, synthetic: true, gameId: 'audit-smoke', ...extra }),
         isInvalidWasmUrl,
         JSON.stringify(extra),
+      );
+    }
+    // M341: retired single-value M288 compat fields fail closed as unknown wasm options.
+    for (const legacyOpts of [
+      { wasmSource: 'host/audit_core.wasm' },
+      { wasmUrl: WX_BUILD_AUDIT_CORE_WASM_PATHS.core },
+    ]) {
+      assert.throws(
+        () => planWxBuild({ cwd: tmp, synthetic: true, gameId: 'audit-smoke', ...legacyOpts }),
+        (e) => e instanceof WxBuildError && e.code === 'WX_BUILD_INVALID_AUDIT_WASM',
+        JSON.stringify(legacyOpts),
       );
     }
     assert.equal(fs.existsSync(path.join(tmp, 'out')), false, 'failed plan must not create output');
@@ -320,6 +337,7 @@ test('M1460 FontAsset .faf1 lands ONLY inside the target subpackage, never main'
       synthetic: true,
       gameId: 'audit-smoke',
       outDir: 'out/fontasset',
+      probeOnly: true,
       fontAssets: [{ filePath: hostFont, fileName: 'ui.faf1' }],
     });
     assert.equal(gate.pass, true, JSON.stringify(gate.failures));
@@ -347,7 +365,7 @@ test('M1460 FontAsset bytes-form + explicit subpackage + relDir staging', () => 
     // containers through buildWxPackage synthetic is single-game, so derive
     // two AIR1 files from the builder's own helper is unavailable here;
     // instead use --templates style by copying a synthetic package.bin.
-    const seed = buildWxPackage({ cwd: tmp, synthetic: true, gameId: 'seed-game', outDir: 'out/seed', stageAuditWasm: false });
+    const seed = buildWxPackage({ cwd: tmp, synthetic: true, gameId: 'seed-game', outDir: 'out/seed', probeOnly: true });
     const air1 = fs.readFileSync(path.join(seed.outDir, 'games', 'seed-game', 'package.bin'));
     fs.writeFileSync(a, air1);
     fs.writeFileSync(b, air1);
@@ -356,6 +374,7 @@ test('M1460 FontAsset bytes-form + explicit subpackage + relDir staging', () => 
       ir: [a, b],
       gameId: undefined,
       outDir: 'out/multi',
+      probeOnly: true,
       fontAssets: [
         { bytes: new Uint8Array([1, 2, 3, 4, 5]), fileName: 'main.faf1', subpackage: 'b' },
         { bytes: Buffer.from('nested-fontasset'), fileName: 'nested.fontasset', subpackage: 'a', relDir: 'fonts' },
@@ -376,21 +395,21 @@ test('M1460 FontAsset validation: unknown subpackage / bad name / main-package e
     const isFontAssetErr = (e) => e instanceof WxBuildError && e.code === 'WX_BUILD_INVALID_FONT_ASSET';
     assert.throws(
       () => buildWxPackage({
-        cwd: tmp, synthetic: true, gameId: 'audit-smoke', outDir: 'out/bad1',
+        cwd: tmp, synthetic: true, gameId: 'audit-smoke', outDir: 'out/bad1', probeOnly: true,
         fontAssets: [{ bytes: new Uint8Array([1]), fileName: 'x.faf1', subpackage: 'nope' }],
       }),
       isFontAssetErr,
     );
     assert.throws(
       () => buildWxPackage({
-        cwd: tmp, synthetic: true, gameId: 'audit-smoke', outDir: 'out/bad2',
+        cwd: tmp, synthetic: true, gameId: 'audit-smoke', outDir: 'out/bad2', probeOnly: true,
         fontAssets: [{ bytes: new Uint8Array([1]), fileName: 'x.ttf' }],
       }),
       isFontAssetErr,
     );
     assert.throws(
       () => buildWxPackage({
-        cwd: tmp, synthetic: true, gameId: 'audit-smoke', outDir: 'out/bad3',
+        cwd: tmp, synthetic: true, gameId: 'audit-smoke', outDir: 'out/bad3', probeOnly: true,
         fontAssets: [{ bytes: new Uint8Array([1]), fileName: '../x.faf1' }],
       }),
       isFontAssetErr,
@@ -406,6 +425,7 @@ test('M1460 oversize main package fails the gate (padded fixture, budget still e
       synthetic: true,
       gameId: 'audit-smoke',
       outDir: 'out/bigmain',
+      probeOnly: true,
       stageAuditWasm: true,
     });
     fs.writeFileSync(path.join(outDir, 'pad.bin'), Buffer.alloc(4 * MiB, 0x62));
@@ -438,38 +458,57 @@ test('M1460 FontAsset hand-placed in main package fails gate when audit check en
   });
 });
 
-test('M1460 probe-only build without engine bundle stages no audit wasm (historical default)', () => {
-  withTempDir('m1460-probe-default-', (tmp) => {
+test('M341 probe-only mode is explicit only: probe-only build stages no audit wasm; default real build stages the canonical core', () => {
+  withTempDir('m341-probe-explicit-', (tmp) => {
     const { buildInfo, gate } = buildWxPackage({
       cwd: tmp,
       synthetic: true,
       gameId: 'audit-smoke',
-      outDir: 'out/probe-default',
+      outDir: 'out/probe-explicit',
+      probeOnly: true,
     });
     assert.equal(gate.pass, true);
+    assert.equal(buildInfo.buildMode, 'probe-only');
+    assert.equal(buildInfo.probeOnly, true);
+    assert.equal(buildInfo.engineBundle, undefined);
     assert.equal(buildInfo.auditWasm.stageAuditWasm, false);
-    assert.deepEqual(buildInfo.wasmFiles, [], 'probe-only builds stay wasm-free by default');
+    assert.equal(buildInfo.auditWasm.stagingMode, 'none');
+    assert.deepEqual(buildInfo.wasmFiles, [], 'explicit probe-only builds stay wasm-free by default');
+    assert.equal(fs.existsSync(path.join(buildInfo.outDir, 'audit-wasm')), false);
     assert.equal(fs.existsSync(path.join(buildInfo.outDir, 'audit_layout_kernel.wasm')), false);
   });
 });
 
-test('M1460 stageAuditWasm=false opt-out keeps declared-only semantics and gate disabled', () => {
-  withTempDir('m1460-optout-', (tmp) => {
+test('M341 stageAuditWasm=false is rejected in real builds; probe-only builds stay wasm-free', () => {
+  withTempDir('m341-optout-', (tmp) => {
+    assert.throws(
+      () => buildWxPackage({
+        cwd: tmp,
+        synthetic: true,
+        gameId: 'audit-smoke',
+        outDir: 'out/optout',
+        stageAuditWasm: false,
+      }),
+      (e) => e instanceof WxBuildError && e.code === 'WX_BUILD_INVALID_AUDIT_WASM',
+    );
+    assert.equal(fs.existsSync(path.join(tmp, 'out', 'optout')), false, 'rejected real-build opt-out must not create output');
     const { buildInfo, gate } = buildWxPackage({
       cwd: tmp,
       synthetic: true,
       gameId: 'audit-smoke',
-      outDir: 'out/optout',
-      stageAuditWasm: false,
+      outDir: 'out/probe',
+      probeOnly: true,
     });
     assert.equal(gate.pass, true);
-    assert.equal(gate.auditWasmPlacement.enabled, false, 'opt-out must not force audit placement');
+    assert.equal(buildInfo.buildMode, 'probe-only');
+    assert.equal(gate.auditWasmPlacement.enabled, false, 'probe-only build must not force audit placement');
     assert.deepEqual(buildInfo.wasmFiles, []);
     assert.deepEqual(buildInfo.assets, []);
   });
 });
 
-test('M326 audit-wasm staging mode policy: canonical core default; non-canonical wasm inputs and retired wasm options rejected', () => {
+test('M326/M341 audit-wasm staging mode policy: default real build always core; probe-only explicit and wasm-free unless core requested', () => {
+  assert.equal(auditWasmStagingMode({}), 'core');
   assert.equal(auditWasmStagingMode({ engineBundle: true }), 'core');
   assert.equal(auditWasmStagingMode({ engineEntry: 'engine/main.mjs' }), 'core');
   assert.equal(auditWasmStagingMode({ stageAuditWasm: true }), 'core');
@@ -479,12 +518,35 @@ test('M326 audit-wasm staging mode policy: canonical core default; non-canonical
   assert.equal(auditWasmStagingMode({ wasmSources: ['host/audit_core.wasm.br'] }), 'core');
   assert.equal(auditWasmStagingMode({ auditWasmOverrides: { core: 'x.wasm' } }), 'core');
   assert.equal(auditWasmStagingMode({ auditWasmOverrides: { coreBr: 'x.wasm.br' } }), 'core');
-  // Probe-only / opt-out builds stay wasm-free.
-  assert.equal(auditWasmStagingMode({}), 'none');
-  assert.equal(auditWasmStagingMode({ stageAuditWasm: false, engineBundle: true }), 'none');
-  assert.equal(auditWasmStagingMode({ stageAuditWasm: 'never', engineBundle: true }), 'none');
-  // Retired/unknown wasm option keys and invalid stage values fail closed.
+  // Probe-only evidence/test builds stay wasm-free unless the canonical core is explicitly requested.
+  assert.equal(auditWasmStagingMode({ probeOnly: true }), 'none');
+  assert.equal(auditWasmStagingMode({ probeOnly: true, stageAuditWasm: false }), 'none');
+  assert.equal(auditWasmStagingMode({ probeOnly: true, stageAuditWasm: 'never' }), 'none');
+  assert.equal(auditWasmStagingMode({ probeOnly: true, stageAuditWasm: true }), 'core');
+  assert.equal(auditWasmStagingMode({ probeOnly: true, wasmSources: ['host/audit_core.wasm'] }), 'core');
+  assert.equal(auditWasmStagingMode({ probeOnly: true, auditWasmOverrides: { core: 'x.wasm' } }), 'core');
+  // Real builds reject the wasm-free opt-out: the canonical core is mandatory.
   const isInvalidWasm = (e) => e instanceof WxBuildError && e.code === 'WX_BUILD_INVALID_AUDIT_WASM';
+  for (const opts of [
+    { stageAuditWasm: false },
+    { stageAuditWasm: 'never' },
+    { stageAuditWasm: false, engineBundle: true },
+    { stageAuditWasm: 'never', engineEntry: 'engine/main.mjs' },
+  ]) {
+    assert.throws(() => auditWasmStagingMode(opts), isInvalidWasm, JSON.stringify(opts));
+  }
+  // Build-mode conflicts and invalid probeOnly values fail closed.
+  const isInvalidMode = (e) => e instanceof WxBuildError && e.code === 'WX_BUILD_INVALID_BUILD_MODE';
+  for (const opts of [
+    { probeOnly: true, engineBundle: true },
+    { probeOnly: true, engineEntry: 'engine/main.mjs' },
+    { engineBundle: false },
+    { probeOnly: 'yes' },
+    { probeOnly: 1 },
+  ]) {
+    assert.throws(() => auditWasmStagingMode(opts), isInvalidMode, JSON.stringify(opts));
+  }
+  // Retired/unknown wasm option keys and invalid stage values fail closed.
   for (const opts of [
     { stageAuditWasm: 'legacy-two-wasm' },
     { stageAuditWasm: 'legacy' },
@@ -492,6 +554,8 @@ test('M326 audit-wasm staging mode policy: canonical core default; non-canonical
     { stageLegacyAuditWasm: false },
     { layoutWasmPath: 'x.wasm' },
     { fontWasmPath: 'x.wasm' },
+    { wasmSource: 'host/custom.wasm' },
+    { wasmUrl: 'kernel.wasm.br' },
     { auditWasmOverrides: { layout: 'x.wasm' } },
     { auditWasmOverrides: { font: 'x.wasm' }, engineBundle: true },
   ]) {
@@ -503,11 +567,10 @@ test('M326 audit-wasm staging mode policy: canonical core default; non-canonical
     { wasmSources: ['host/audit_layout_kernel.wasm'] },
     { wasmSources: ['host/audit_layout_kernel.wasm', 'host/audit_font_shaper.wasm'], engineBundle: true },
     { wasmSources: ['host/custom.wasm'] },
-    { wasmSource: 'host/custom.wasm' },
-    { wasmSource: 'host/audit_core.wasm', wasmUrl: 'native/kernel.wasm.br' },
-    { wasmUrl: 'kernel.wasm.br' },
+    { wasmSources: ['host/audit_core.wasm'], wasmUrls: ['native/kernel.wasm.br'] },
+    { wasmUrls: ['kernel.wasm.br'] },
     { wasmUrls: ['audit-wasm/other.wasm'] },
-    { wasmUrl: 'audit-wasm/audit_core.wasm' },
+    { wasmUrls: ['audit-wasm/audit_core.wasm'] },
   ]) {
     assert.throws(() => auditWasmStagingMode(opts), isInvalidWasmUrl, JSON.stringify(opts));
   }
