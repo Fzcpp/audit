@@ -2029,6 +2029,14 @@ const ROLE_NAME_BY_CODE = Object.freeze({
 const ROLE_GROUP_OPEN_CODE = 11;
 const ROLE_GROUP_CLOSE_CODE = 12;
 const DISPLAY_NONE = DISPLAY.NONE;
+// StyleRecord v2 paint word 87 = computed `visibility` enum (0 visible,
+// 1 hidden, 2 collapse). The kernel hides any non-zero code (M346 KG-vis);
+// the adapter pre-scan / staging mirrors that so hidden nodes skip their own
+// paint-only features while children keep walking (AD-vis parity).
+const VISIBILITY_WORD = 87;
+function rowIsHidden(row) {
+  return Boolean(row) && typeof row.length === 'number' && (row[VISIBILITY_WORD] >>> 0) !== 0;
+}
 
 function isTextNodeNode(node) {
   if (!node || typeof node !== 'object') return false;
@@ -2725,12 +2733,17 @@ function decodeBgLayerInfoRows(bgLayerInfo) {
   return out;
 }
 
-function checkStyleSupport({ nodeId, normalized, rawStyle, extras, row, rawLayout, providerLayers, providerPseudoLayers, pseudo = null, descriptorLayers = null, allowResources = false, allowBlend = false }) {
+function checkStyleSupport({ nodeId, normalized, rawStyle, extras, row, rawLayout, providerLayers, providerPseudoLayers, pseudo = null, descriptorLayers = null, allowResources = false, allowBlend = false, hidden = false }) {
   // M268 S2c: `background-clip: text` supports only an explicit `textGradient`
   // object source; layer-list and legacy gradient-ref sources fail closed.
   // M315 S2b: pseudo elements fail closed through kernel feature 27 (pseudo
   // flag bit 7) instead of the element descriptor-row path.
-  if (!pseudo && normalized.backgroundClip === 'text') {
+  // AD-vis (M346 parity): a visibility-hidden node skips its own paint in both
+  // the JS walker and the kernel (`visible = !visibility_hidden`), so the
+  // paint-only pre-scan checks below are skipped for hidden nodes. Inherited
+  // context channels (shadow word 109 / clipShapes 111 / textExtras 117) stay
+  // fail-closed because the kernel resolves them regardless of visibility.
+  if (!hidden && !pseudo && normalized.backgroundClip === 'text') {
     if (Array.isArray(normalized.backgroundLayers) && normalized.backgroundLayers.length > 0) {
       failText(nodeId, 'background-clip-text-layers');
     }
@@ -2742,9 +2755,11 @@ function checkStyleSupport({ nodeId, normalized, rawStyle, extras, row, rawLayou
   // M377 S2e: on cores with the abi-v4 blend-row export surface the
   // mix-blend-mode / isolation keywords are validated and staged as blend
   // rows instead (see resolveBlendPairForStaging); without it they keep
-  // failing closed here.
+  // failing closed here. A hidden element forms no group (JS `groupEmitted`
+  // and kernel `group_emitted` both require `visible`), so the legacy blend /
+  // isolation representability checks are inert for hidden nodes.
   const legacyExtra = pseudo ? { pseudo } : {};
-  if (!allowBlend) {
+  if (!allowBlend && !hidden) {
     if (isNonNormalBlendValue(normalized.mixBlendMode)) failLegacyExtras(nodeId, 'mix-blend-mode', normalized.mixBlendMode, legacyExtra);
     const extrasMix = readExtraField(extras, MIX_BLEND_STYLE_KEYS);
     if (isNonNormalBlendValue(extrasMix)) failLegacyExtras(nodeId, 'mix-blend-mode', extrasMix, legacyExtra);
@@ -2764,48 +2779,57 @@ function checkStyleSupport({ nodeId, normalized, rawStyle, extras, row, rawLayou
   // are staged as text metadata descriptors (see the staging contract in the
   // module header); only residual legacy paint fields without any kernel slot
   // (outline, native form-control declarations) keep failing closed here.
-  if (hasOutlineDeclaration(rawStyle) || hasOutlineDeclaration(extras)) {
-    failLegacyExtras(nodeId, 'outline', 'outline', legacyExtra);
-  }
-  // M296 S2i-0: native form-control primitives (M873) have no row channel or
-  // production style carrier; any staged declaration fails closed instead of
-  // being silently dropped.
-  if (hasFormControlDeclaration(rawStyle) || hasFormControlDeclaration(extras)) {
-    failLegacyExtras(nodeId, 'formControl', 'formControl', legacyExtra);
+  if (!hidden) {
+    if (hasOutlineDeclaration(rawStyle) || hasOutlineDeclaration(extras)) {
+      failLegacyExtras(nodeId, 'outline', 'outline', legacyExtra);
+    }
+    // M296 S2i-0: native form-control primitives (M873) have no row channel or
+    // production style carrier; any staged declaration fails closed instead of
+    // being silently dropped.
+    if (hasFormControlDeclaration(rawStyle) || hasFormControlDeclaration(extras)) {
+      failLegacyExtras(nodeId, 'formControl', 'formControl', legacyExtra);
+    }
   }
 
   // 2. Legacy paint channels present in the JS-oracle normalized style but
   //    absent from the staged row would be silently dropped by the kernel.
+  //    Paint-only channels (transform 110 / gradient 108 / backgroundLayers
+  //    114 / filters 112 / backdrop 113) are skipped for hidden nodes: the
+  //    kernel resolves none of them when hidden (`if visible`), and the JS
+  //    walker skips `paintBoxSurface`. Shadow (109) and textExtras (117) stay
+  //    fail-closed because they inherit into children regardless.
   const rowRef = (word) => (row && typeof row.length === 'number' ? row[word] >>> 0 : 0);
-  const transformDeclared = normalized.transformRef !== null
-    || normalized.transformOrigin !== null
-    || (normalized.transform !== null && normalized.transform !== undefined);
-  if (transformDeclared && rowRef(110) === 0) failStyle(nodeId, 'transform-not-in-row', pseudo ? { pseudo } : undefined);
-  if (normalized.gradRef !== null && rowRef(108) === 0) failStyle(nodeId, 'gradient-not-in-row', pseudo ? { pseudo } : undefined);
-  if (pseudo && Array.isArray(providerPseudoLayers) && providerPseudoLayers.length > 0 && rowRef(114) === 0) {
-    failStyle(nodeId, 'background-layers-not-in-row', { source: 'pseudo-provider', pseudo, layerCount: providerPseudoLayers.length });
-  }
-  if (pseudo && Array.isArray(descriptorLayers) && descriptorLayers.length > 0 && rowRef(114) === 0) {
-    failStyle(nodeId, 'background-layers-not-in-row', { source: 'pseudo-descriptor', pseudo, layerCount: descriptorLayers.length });
-  }
-  if (normalized.backgroundLayers !== null && normalized.backgroundLayers !== undefined && rowRef(114) === 0) {
-    failStyle(nodeId, 'background-layers-not-in-row', pseudo ? { pseudo } : undefined);
-  }
-  if (Array.isArray(providerLayers) && providerLayers.length > 0 && rowRef(114) === 0) {
-    failStyle(nodeId, 'background-layers-not-in-row', { source: 'provider', layerCount: providerLayers.length });
+  if (!hidden) {
+    const transformDeclared = normalized.transformRef !== null
+      || normalized.transformOrigin !== null
+      || (normalized.transform !== null && normalized.transform !== undefined);
+    if (transformDeclared && rowRef(110) === 0) failStyle(nodeId, 'transform-not-in-row', pseudo ? { pseudo } : undefined);
+    if (normalized.gradRef !== null && rowRef(108) === 0) failStyle(nodeId, 'gradient-not-in-row', pseudo ? { pseudo } : undefined);
+    if (pseudo && Array.isArray(providerPseudoLayers) && providerPseudoLayers.length > 0 && rowRef(114) === 0) {
+      failStyle(nodeId, 'background-layers-not-in-row', { source: 'pseudo-provider', pseudo, layerCount: providerPseudoLayers.length });
+    }
+    if (pseudo && Array.isArray(descriptorLayers) && descriptorLayers.length > 0 && rowRef(114) === 0) {
+      failStyle(nodeId, 'background-layers-not-in-row', { source: 'pseudo-descriptor', pseudo, layerCount: descriptorLayers.length });
+    }
+    if (normalized.backgroundLayers !== null && normalized.backgroundLayers !== undefined && rowRef(114) === 0) {
+      failStyle(nodeId, 'background-layers-not-in-row', pseudo ? { pseudo } : undefined);
+    }
+    if (Array.isArray(providerLayers) && providerLayers.length > 0 && rowRef(114) === 0) {
+      failStyle(nodeId, 'background-layers-not-in-row', { source: 'provider', layerCount: providerLayers.length });
+    }
+    if (Array.isArray(normalized.filter) && normalized.filter.length > 0 && rowRef(112) === 0) {
+      failStyle(nodeId, 'filter-not-in-row', pseudo ? { pseudo } : undefined);
+    }
+    if (Array.isArray(normalized.backdropFilter) && normalized.backdropFilter.length > 0 && rowRef(113) === 0) {
+      failStyle(nodeId, 'backdrop-filter-not-in-row', pseudo ? { pseudo } : undefined);
+    }
+    if (finiteOr(normalized.backdropBlur, 0) > 0 && rowRef(113) === 0) {
+      failStyle(nodeId, 'backdrop-blur-not-in-row', pseudo ? { pseudo } : undefined);
+    }
   }
   const shadowDeclared = normalized.shadowRef !== null
     || (Array.isArray(normalized.textShadowRef) && normalized.textShadowRef.length > 0);
   if (shadowDeclared && rowRef(109) === 0) failStyle(nodeId, 'shadow-not-in-row', pseudo ? { pseudo } : undefined);
-  if (Array.isArray(normalized.filter) && normalized.filter.length > 0 && rowRef(112) === 0) {
-    failStyle(nodeId, 'filter-not-in-row', pseudo ? { pseudo } : undefined);
-  }
-  if (Array.isArray(normalized.backdropFilter) && normalized.backdropFilter.length > 0 && rowRef(113) === 0) {
-    failStyle(nodeId, 'backdrop-filter-not-in-row', pseudo ? { pseudo } : undefined);
-  }
-  if (finiteOr(normalized.backdropBlur, 0) > 0 && rowRef(113) === 0) {
-    failStyle(nodeId, 'backdrop-blur-not-in-row', pseudo ? { pseudo } : undefined);
-  }
   const textExtrasDeclared = (normalized.textStroke !== null && normalized.textStroke !== undefined)
     || (normalized.textFillColor !== null && normalized.textFillColor !== undefined);
   if (pseudo) {
@@ -2824,17 +2848,18 @@ function checkStyleSupport({ nodeId, normalized, rawStyle, extras, row, rawLayou
     }
   } else if (textExtrasDeclared && rowRef(117) === 0) failStyle(nodeId, 'text-extras-not-in-row', pseudo ? { pseudo } : undefined);
   if (!allowResources) {
-    if (normalized.bgImageResId !== null && normalized.bgImageResId !== undefined) {
+    if (!hidden && normalized.bgImageResId !== null && normalized.bgImageResId !== undefined) {
       failResource(nodeId, 'background-image');
     }
   } else {
     // abi-v5 cores consume the word-119 `images` row only; a residual legacy
     // record-slot image ref with no row would be silently dropped by the
     // kernel while the JS oracle still resolves it through `sideTables`.
+    // Hidden nodes resolve no images row in the kernel (`if visible`).
     const bgImageRef = normalized.bgImageResId;
     const legacyImageRef = bgImageRef !== null && bgImageRef !== undefined
       && !(typeof bgImageRef === 'number' && Number.isFinite(bgImageRef) && (bgImageRef >>> 0) === 0);
-    if (legacyImageRef && rowRef(119) === 0) {
+    if (!hidden && legacyImageRef && rowRef(119) === 0) {
       failStyle(nodeId, 'background-image-not-in-row', pseudo ? { pseudo } : undefined);
     }
   }
@@ -4963,11 +4988,16 @@ export function preparePlanInput(input, env = {}) {
     const extras = readExtras(node);
     const rawLayout = readLayout(node);
     const rect = normalizeRect(rawLayout);
-    if (!s2dEnabled) checkNodeResources(node, nodeId, svgResolver);
     if (!isTextNodeNode(node)) {
       const rawRow = readRow(node);
       if (rawRow === null || rawRow === undefined) failStyle(nodeId, 'missing-style-record-v2');
       const styleInfo = normalizeRow(rawRow, nodeId, node);
+      // AD-vis (M346 parity): word 87 computed visibility from the staged row
+      // (host-sampled rows included; the kernel decodes the staged row).
+      // Hidden elements skip their own paint (JS `visible` gate / kernel
+      // `visibility_hidden`) but still walk children, so pre-scan is gated per
+      // node and the walk continues below.
+      const hidden = rowIsHidden(styleInfo.row);
       const resolvedTransform = readResolvedTransform(rawLayout);
       if (animationSamplingActive && (styleInfo.originalRow[116] >>> 0) !== 0) {
         failPreScan(
@@ -4978,7 +5008,13 @@ export function preparePlanInput(input, env = {}) {
       }
       const normalized = safeNormalize(rawStyle, extras, { words: styleInfo.originalRow, tables: tablesV2 }, nodeId);
       if (usesV2OnlyNormalization(rawStyle)) stats.v2OnlyRows += 1;
-      const providerLayers = readProviderBackgroundLayers(node);
+      // A display:none or visibility-hidden node paints nothing; the JS walk
+      // and the kernel both skip paint-only pre-scan/staging for it.
+      const paintSkipped = hidden || normalized.display === DISPLAY_NONE;
+      if (!paintSkipped && !s2dEnabled) checkNodeResources(node, nodeId, svgResolver);
+      // Nodes that paint nothing never consult the backgroundLayers provider
+      // (JS resolves it inside paintBoxSurface).
+      const providerLayers = paintSkipped ? null : readProviderBackgroundLayers(node);
       checkStyleSupport({
         nodeId,
         normalized,
@@ -4989,17 +5025,24 @@ export function preparePlanInput(input, env = {}) {
         providerLayers,
         allowResources: s2dEnabled,
         allowBlend: s2eEnabled,
+        hidden: paintSkipped,
       });
       // M377 S2e: stage the per-node blend / isolation pair from the normalized
       // style (display:none elements skip validation like the JS walker, which
-      // returns before resolveBlendIsolationForStyle).
+      // returns before resolveBlendIsolationForStyle). Hidden elements still
+      // validate the keyword pair like JS `resolveBlendIsolationForStyle`
+      // (called before the visibility early-return); the kernel emits no group
+      // boundary for them (`group_emitted` requires `visible`).
       const blend = s2eEnabled && normalized.display !== DISPLAY_NONE
         ? resolveBlendPairForStaging({ nodeId, normalized, rawStyle, extras })
         : null;
       // AD-baked: a painted layout `resolvedTransform` needs a staged transform
       // row ref (word 110) so the adapter can append the resolved-matrix row.
+      // Hidden elements ignore their transform like display:none (the JS walk
+      // only consumes the matrix for own paint / group, both skipped).
       if (resolvedTransform !== null
         && normalized.display !== DISPLAY_NONE
+        && !hidden
         && (styleInfo.row[110] >>> 0) === 0) {
         failStyle(nodeId, 'resolved-transform-without-row');
       }
@@ -5012,8 +5055,12 @@ export function preparePlanInput(input, env = {}) {
       const inheritedDecoration = ownDecoration || (parentRec ? parentRec.inheritedDecoration : null);
       const ownSelection = normalized.selectionStyle ? cloneSelectionRecord(normalized.selectionStyle) : null;
       const inheritedSelection = ownSelection || (parentRec ? parentRec.inheritedSelection : null);
+      // AD-vis: the JS walker publishes `activeTextGradient` only inside
+      // `if (visible && rect ...)`, so a hidden element must not publish its
+      // clipped-text gradient frame to descendants; children keep inheriting
+      // the nearest visible ancestor's frame.
       let clipTextGradient = null;
-      if (normalized.backgroundClip === 'text') {
+      if (!paintSkipped && normalized.backgroundClip === 'text') {
         const layerList = Array.isArray(normalized.backgroundLayers) && normalized.backgroundLayers.length > 0;
         const row114 = styleInfo.originalRow ? (styleInfo.originalRow[114] >>> 0) : 0;
         if (layerList || row114 !== 0) failText(nodeId, 'background-clip-text-layers');
@@ -5067,13 +5114,13 @@ export function preparePlanInput(input, env = {}) {
         inheritedTextShadow,
         s2dProviderLayers: providerLayers,
         blend,
+        hidden,
       };
       nodes.push(rec);
       recordNodeTextShadowMeta(rec);
-      if (s2dEnabled && normalized.display !== DISPLAY_NONE) {
+      if (s2dEnabled && normalized.display !== DISPLAY_NONE && !hidden) {
         collectS2dNodeBinding(node, nodeId, rect, normalized);
-      }
-      if (normalized.display === DISPLAY_NONE) return rec;
+      }      if (normalized.display === DISPLAY_NONE) return rec;
       const kids = childrenOf(node);
       if (kids.length > 0) {
         const nextAncestors = ancestors.concat(rec);
@@ -5104,6 +5151,13 @@ export function preparePlanInput(input, env = {}) {
       }
     }
     if (styleInfo === null) failStyle(nodeId, 'missing-style-record-v2');
+    // AD-vis (M346 parity): word 87 computed visibility. The JS walker
+    // (`visitTextNode`) returns on a hidden text node before calling the text
+    // provider; the kernel `visit_text_node` returns right after style decode
+    // (and before side refs / run emission). Stage a bare text node with no
+    // runs (`runRow` NONE) so neither provider nor pre-scan runs.
+    const hidden = rowIsHidden(styleInfo.row);
+    if (!hidden && !s2dEnabled) checkNodeResources(node, nodeId, svgResolver);
     const v2Ctx = styleInfo.originalRow ? { words: styleInfo.originalRow, tables: tablesV2 } : undefined;
     const ownNormalized = safeNormalize(rawStyle, extras, v2Ctx, nodeId);
     if (usesV2OnlyNormalization(rawStyle) && v2Ctx) stats.v2OnlyRows += 1;
@@ -5119,6 +5173,32 @@ export function preparePlanInput(input, env = {}) {
       : (sharesParentRow && parentStyle
         ? parentStyle
         : (ownNormalized || parentStyle || safeNormalize(null, extras, undefined, nodeId)));
+    if (hidden) {
+      const rec = {
+        index: nodes.length,
+        node,
+        nodeId,
+        kind: 1,
+        parentIndex: parentRec ? parentRec.index : -1,
+        styleRowIndex: styleInfo.index,
+        stagedRow: styleInfo.row,
+        originalRow: styleInfo.originalRow,
+        runRow: 0xffffffff,
+        rect,
+        hasRect: rect !== null,
+        children: [],
+        normalized: effectiveStyle,
+        rawStyle,
+        sharedRow: shared,
+        paintsText: false,
+        textPaintRef: 0,
+        accumulatedOpacity: clamp01(parentRec ? parentRec.accumulatedOpacity : 1),
+        inheritedTextShadow: parentRec ? parentRec.inheritedTextShadow : null,
+        hidden: true,
+      };
+      nodes.push(rec);
+      return rec;
+    }
     checkStyleSupport({
       nodeId,
       normalized: effectiveStyle,
@@ -5354,9 +5434,17 @@ export function preparePlanInput(input, env = {}) {
       const idx = stack.pop();
       const descendant = nodes[idx];
       if (!descendant) continue;
-      const paints = descendant.kind === 1
-        ? descendant.paintsText === true
-        : (stylePaintsItems(descendant.normalized) || rowPaintsItems(descendant.originalRow));
+      // AD-vis (M346 parity): a hidden descendant (word 87 != 0) emits no
+      // paint items of its own in either the JS walker or the kernel, so it
+      // does not trip the clip-path descendant gate. The DFS still descends
+      // into its children: an explicit `visibility: visible` grandchild
+      // inherits the clip-path and would emit items.
+      const descendantHidden = rowIsHidden(descendant.stagedRow || descendant.originalRow);
+      const paints = descendantHidden
+        ? false
+        : (descendant.kind === 1
+          ? descendant.paintsText === true
+          : (stylePaintsItems(descendant.normalized) || rowPaintsItems(descendant.originalRow)));
       if (paints) {
         failStyle(clipped.nodeId, 'clip-path-descendants', {
           clippedNodeId: clipped.nodeId,
@@ -5452,6 +5540,40 @@ export function preparePlanInput(input, env = {}) {
         RENDER_PLAN_CORE_ERROR.STAGING_UNSUPPORTED_ANIMATION,
         { nodeId: originNodeId, pseudo, feature: 'animations' },
       );
+    }
+    // AD-vis (M346 parity): a visibility-hidden pseudo row returns in JS
+    // `visitPseudo` (`if (!visible) return`) and in kernel `visit_pseudo`
+    // (`if style.visibility_hidden { return Ok(()) }`) before pseudo subcase
+    // flags, side refs, content runs and reattachment meta. Stage the bare
+    // pseudo node row for kernel style decode only, mirroring the display:none
+    // pseudo path above (P2-1).
+    if (rowIsHidden(styleInfo.row)) {
+      const pseudoIndex = nodes.length;
+      const rec = {
+        index: pseudoIndex,
+        node: null,
+        nodeId: originNodeId,
+        kind: 2,
+        parentIndex: originRec.index,
+        styleRowIndex: styleInfo.index,
+        stagedRow: styleInfo.row,
+        originalRow: styleInfo.originalRow,
+        runRow: 0xffffffff,
+        rect: entry.layoutBox,
+        hasRect: entry.layoutBox !== null,
+        extraClip: entry.clipRect,
+        pseudoCode,
+        pseudo,
+        pseudoFlags: 0,
+        hasContent: false,
+        children: [],
+        normalized: normalizedNoExtras,
+        accumulatedOpacity: clamp01(originRec.accumulatedOpacity * normalizedNoExtras.opacity),
+        hidden: true,
+      };
+      nodes.push(rec);
+      stats.pseudoNodes += 1;
+      return rec;
     }
     const extras = entry.boxExtras !== undefined && entry.boxExtras !== null
       ? entry.boxExtras
@@ -5835,6 +5957,10 @@ export function preparePlanInput(input, env = {}) {
     const rec = nodes[i];
     if (rec.kind !== 0 || !rec.resolvedTransform) continue;
     if (rec.normalized && rec.normalized.display === DISPLAY_NONE) continue;
+    // AD-vis (M346 parity): a hidden element skips its own transform in the
+    // kernel (`transform = if visible`) and in the JS walk (matrix only feeds
+    // own paint / group, both skipped), so it is never baked.
+    if (rowIsHidden(rec.stagedRow || rec.originalRow)) continue;
     bakedElements.push(rec);
   }
   let legacyTransformsWords = null;
