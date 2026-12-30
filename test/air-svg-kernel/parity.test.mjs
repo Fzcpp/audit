@@ -54,6 +54,27 @@ function assertParity(name, rootOrFactory, options = {}) {
   return rust.text;
 }
 
+// Standalone-kernel parity for fixes landed after the unified-core dist-v2/v3
+// snapshots were built (attribute canonical casing, ECMAScript
+// Number#toString edge formatting): asserts the committed
+// `dist/audit_svg_kernel.wasm` against the JS oracle; the adapter assertion
+// catches up when audit-core rebuilds its embedded snapshot.
+function assertRustParity(name, rootOrFactory, options = {}) {
+  const root = typeof rootOrFactory === 'function' ? rootOrFactory() : rootOrFactory;
+  chain(root);
+  const words = packSvg1(root, options);
+  const rust = runRust(words);
+  assert.equal(rust.setStatus, STATUS_OK, `${name}: set_input status`);
+  assert.equal(rust.serializeStatus, STATUS_OK, `${name}: serialize status`);
+  const expected = oracleSerialize(root, options);
+  assert.deepEqual(
+    Array.from(rust.bytes),
+    Array.from(encoder.encode(expected)),
+    `${name}: byte parity\nRUST: ${rust.text}\nJS:   ${expected}`,
+  );
+  return rust.text;
+}
+
 // ---------- basic structure ----------
 
 test('basic svg: xmlns, viewBox derived size, nested elements, comments dropped', () => {
@@ -515,4 +536,83 @@ test('root color attribute emission interactions with option color', () => {
     color: '#123456',
     resolveStyle: new Map([[root3, { color: '#888' }]]),
   });
+});
+
+// ---------- attribute canonical casing + ancestor scope ----------
+
+test('requiredExtensions attribute canonicalization parity', () => {
+  const out = assertRustParity('requiredExtensions casing', el('svg', { viewBox: '0 0 10 10' }, [
+    el('g', { requiredextensions: 'x' }),
+    el('g', { requiredExtensions: 'y' }),
+    el('g', { REQUIREDEXTENSIONS: 'z' }),
+    el('g', { requiredfeatures: 'w' }),
+  ]));
+  assert.match(out, /<g requiredExtensions="x"\/>/);
+  assert.match(out, /<g requiredExtensions="y"\/>/);
+  assert.match(out, /<g requiredExtensions="z"\/>/);
+  assert.match(out, /<g requiredFeatures="w"\/>/);
+  assert.doesNotMatch(out, /requireExtensions/);
+});
+
+test('ancestor inline custom props join the boot scope for option color var()', () => {
+  const make = () => {
+    const parent = el('div', { style: '--brand: #654321; --ink: #111' });
+    const root = el('svg', { viewBox: '0 0 10 10' }, [
+      el('path', { fill: 'currentColor' }),
+      el('path', { fill: 'var(--brand)', stroke: 'var(--ink)' }),
+    ]);
+    root.parentNode = parent;
+    return root;
+  };
+  const out = assertParity('ancestor custom scope', make(), { color: 'var(--brand)' });
+  assert.match(out, /color="#654321"/);
+  assert.match(out, /fill="var\(--brand\)"|fill="#654321"/);
+  const out2 = assertParity('ancestor custom scope + customProps', make(), {
+    color: 'var(--brand)',
+    customProps: { '--brand': '#abcdef' },
+  });
+  assert.match(out2, /color="#abcdef"/);
+});
+
+// ---------- ECMAScript Number#toString parity ----------
+
+test('number formatting parity around 2^52, integer digits and half-even ties', () => {
+  const out = assertRustParity('large fractional viewBox dims', el('svg', {
+    viewBox: '0 0 486399567867.1669 890441916552.8015',
+  }));
+  assert.match(out, /width="486399567867\.1669" height="890441916552\.8015"/);
+  const bigInt = assertRustParity('integers above 2^53 use shortest round-trip digits', el('svg', {
+    viewBox: '0 0 815923816990107264 407961908495053504',
+  }));
+  assert.match(bigInt, /width="815923816990107300" height="407961908495053500"/);
+  const tie = assertRustParity('half-even shortest-digit ties', el('svg', {
+    viewBox: '0 0 1344264530367879.25 1344264530367880.25',
+  }));
+  assert.match(tie, /width="1344264530367879\.2" height="1344264530367880\.2"/);
+  const exponent = assertRustParity('exponent boundary viewBox dims', el('svg', {
+    viewBox: '0 0 1e21 1e20',
+  }));
+  assert.match(exponent, /width="1e\+21" height="100000000000000000000"/);
+  const matrix = assertRustParity('nested viewport matrix scale formatting', el('svg', {
+    viewBox: '0 0 100 100',
+  }, [
+    el('svg', {
+      width: '5449278080.426991',
+      height: '5449278080.426991',
+      viewBox: '0 0 1 1',
+      preserveAspectRatio: 'none',
+    }, [el('rect', { width: '1' })]),
+  ]));
+  assert.match(matrix, /matrix\(5449278080\.426991 0 0 5449278080\.426991 0 0\)/);
+  const matrixTie = assertRustParity('nested viewport half-even tie matrix', el('svg', {
+    viewBox: '0 0 100 100',
+  }, [
+    el('svg', {
+      width: '1344264530367879.25',
+      height: '1344264530367880.25',
+      viewBox: '0 0 1 1',
+      preserveAspectRatio: 'none',
+    }, [el('rect')]),
+  ]));
+  assert.match(matrixTie, /matrix\(1344264530367879\.2 0 0 1344264530367880\.2 0 0\)/);
 });

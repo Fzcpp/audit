@@ -412,7 +412,7 @@ fn svg_attr_case_map(lower: &str) -> Option<&'static str> {
         "keypoints" => "keyPoints",
         "systemlanguage" => "systemLanguage",
         "requiredfeatures" => "requiredFeatures",
-        "requiredextensions" => "requireExtensions",
+        "requiredextensions" => "requiredExtensions",
         "pointsatx" => "pointsAtX",
         "pointsaty" => "pointsAtY",
         "pointsatz" => "pointsAtZ",
@@ -1339,7 +1339,7 @@ fn resolve_nested_viewport(
     (filter(w), filter(h))
 }
 
-fn fmt_matrix_num(n: f64) -> String {
+pub fn fmt_matrix_num(n: f64) -> String {
     if !n.is_finite() {
         return "0".to_string();
     }

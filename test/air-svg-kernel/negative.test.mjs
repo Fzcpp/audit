@@ -178,6 +178,27 @@ test('input staging: ensure cap (64 MiB fail-closed), null ptr, out-of-bounds pt
   }
 });
 
+test('set_input rejects word counts over the 64 MiB cap with typed 123 before reading', () => {
+  const h = newSession();
+  try {
+    const words = minimalSvg1Words();
+    const ptr = stageWords(words);
+    const overCap = 16 * 1024 * 1024 + 1;
+    assert.equal(wasmExports.air_svg_set_input(h, ptr, overCap), SVG1_ERROR.INPUT_TOO_LARGE);
+    assert.equal(wasmExports.air_svg_last_status(h), SVG1_ERROR.INPUT_TOO_LARGE);
+    assert.equal(wasmExports.air_svg_set_input(h, ptr, 0xffffffff), SVG1_ERROR.INPUT_TOO_LARGE);
+    // the session stays usable for a valid snapshot afterwards
+    assert.equal(wasmExports.air_svg_set_input(h, ptr, words.length), STATUS_OK);
+    assert.equal(wasmExports.air_svg_serialize(h), STATUS_OK);
+    assert.equal(
+      new TextDecoder().decode(readOutput(h).bytes),
+      '<svg xmlns="http://www.w3.org/2000/svg"/>',
+    );
+  } finally {
+    freeSession(h);
+  }
+});
+
 test('set_input is atomic: a failed snapshot keeps the previous input and output', () => {
   const h = newSession();
   try {

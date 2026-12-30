@@ -16,6 +16,7 @@
  */
 
 import { serializeSvgNode } from '../../src/air-svg/serialize.mjs';
+import { customScopeFor } from '../../src/air-svg/svg-query.mjs';
 
 export const SVG1_MAGIC = 0x31475653; // "SVG1" LE
 export const SVG1_VERSION = 1;
@@ -376,7 +377,22 @@ export function packSvg1(root, options = {}) {
     }
   }
 
-  // root customProps folded into the root node's CustomRow list
+  // root customProps folded into the root node's CustomRow list (after the
+  // ancestor inline custom scope, mirroring the production packer and
+  // serializeSvgNode's bootScope -> customProps merge order).
+  const ancestorCustoms = [];
+  try {
+    const parent = root && typeof root === 'object' ? root.parentNode : null;
+    if (parent && typeof parent === 'object') {
+      for (const [k, v] of customScopeFor(parent, null)) {
+        if (typeof k === 'string' && CUSTOM_PROP_NAME_RE.test(k) && typeof v === 'string') {
+          ancestorCustoms.push([k, v]);
+        }
+      }
+    }
+  } catch {
+    ancestorCustoms.length = 0;
+  }
   const rootCustomProps = [];
   if (opts.customProps !== null && opts.customProps !== undefined) {
     const cp = opts.customProps;
@@ -447,6 +463,7 @@ export function packSvg1(root, options = {}) {
       styleStart = styleRows.length;
       customStart = customRows.length;
       if (i === 0) {
+        for (const [k, v] of ancestorCustoms) customRows.push([sid(k), sid(v)]);
         for (const [k, v] of rootCustomProps) customRows.push([sid(k), sid(v)]);
       }
       if (resolved) {

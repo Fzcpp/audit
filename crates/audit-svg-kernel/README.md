@@ -31,7 +31,7 @@ exports for linking into `audit-core` as an `rlib`.
 | `air_svg_session_new` | `() -> u32` | 1-based handle, `0` on allocation failure |
 | `air_svg_session_free` | `(handle: u32) -> u32` | `0` ok, `1` bad handle (0 / already freed) |
 | `air_svg_input_ensure` | `(bytes: u32) -> *mut u8` | per-namespace thread-local staging `Vec<u8>`; grows to `bytes` (zero-filled); null above the 64 MiB cap (`SVG1_MAX_INPUT_BYTES`) or on allocation failure |
-| `air_svg_set_input` | `(handle: u32, ptr: *const u32, word_count: u32) -> u32` | atomic SVG1 snapshot decode/validate; `0` ok, `1` bad handle, `2` null ptr with words / length overflow, `3` ptr+len outside linear memory, `100..=123` SVG1 decode errors, `200..=203` option errors; a failed call keeps the previous snapshot and records the code in `last_status` |
+| `air_svg_set_input` | `(handle: u32, ptr: *const u32, word_count: u32) -> u32` | atomic SVG1 snapshot decode/validate; `0` ok, `1` bad handle, `2` null ptr with words, `3` ptr+len outside linear memory, `123` `INPUT_TOO_LARGE` for word counts over 16,777,216 words (64 MiB, checked before any pointer read or allocation), `100..=122` SVG1 decode errors, `200..=203` option errors; a failed call keeps the previous snapshot and records the code in `last_status` |
 | `air_svg_serialize` | `(handle: u32) -> u32` | run the serializer over the stored snapshot; `0` ok, `1` bad handle, `4` no input; output UTF-8 markup replaces the session output buffer (cleared on error) |
 | `air_svg_output_ptr` | `(handle: u32) -> *const u8` | pointer to the last output (null when empty / bad handle); valid until the next mutating call (`set_input`, `serialize`, `session_free`) or `memory.grow` |
 | `air_svg_output_len` | `(handle: u32) -> u32` | output byte length; gate `output_ptr` on this (`0` when empty / bad handle) |
@@ -69,6 +69,12 @@ Decode/validation (`air_svg_set_input`, `100..=123`):
 Option validation (`air_svg_set_input`, `200..=203`): `200`
 `INVALID_WIDTH_OPTION`, `201` `INVALID_HEIGHT_OPTION`, `202`
 `INVALID_COLOR_OPTION`, `203` `INVALID_OVERRIDE_COLOR_OPTION`.
+
+`air_svg_set_input` bounds `word_count` against the 64 MiB input cap before
+allocating the word vector or dereferencing `ptr` (`123` `INPUT_TOO_LARGE`,
+the same code `decode_svg1` returns for an oversized slice), so a hostile
+count can neither force an allocation sized by the raw argument nor reach a
+native out-of-bounds read.
 
 ## SVG1 snapshot blob (all words little-endian `u32`)
 
@@ -207,14 +213,52 @@ input model:
   viewBox-derived sizes, root `color` attribute, `xmlns` / `xmlns:xlink`.
 - Number formatting mirrors JS `Math.round` + `Number#toString` for the
   rounded grids used by `fmtNum` (4 decimals), `fmtDim` and `fmtMatrixNum`
-  (6 decimals).
+  (6 decimals). `js_round` uses `floor` plus a fractional test so values at
+  or above 2^52 keep the JS integer result (`Math.round(8904419165528015)`
+  is not rounded up by an `x + 0.5` double add), and `js_number_to_string`
+  implements the ECMAScript `Number::toString` shortest round-trip digit
+  selection with round-half-even ties (V8 prints the double
+  `1344264530367879.25` as `1344264530367879.2`, Rust `Display` prints
+  `…879.3`), decimal for `1e-6 <= |n| < 1e21` and scientific outside.
+- Canonical SVG attribute casing includes `requiredExtensions` (from
+  `requiredextensions` / any case variant); `requiredFeatures`,
+  `preserveAspectRatio`, `viewBox` and the remaining SVG case table entries
+  match `src/air-vnode/helpers.mjs` (`SVG_ATTR_CASE_MAP`) exactly.
 
 Out of parity scope (documented limitations, not representable in SVG1):
 `StyleRecord`-valued `resolveStyle` and `StyleResolver` objects (their
 `RECORD_NORMALIZED` / `RESOLVED_RESETS` / `RESOLVED_DIRECT_CASCADES` flags
-are not carried), fragment nodes (nodeType 9/11), and unpaired UTF-16
-surrogates (rejected by the UTF-8 pool). `options.width`/`height` numbers are
-normalized to `fmtDim` strings host-side.
+are not carried), fragment nodes (nodeType 9/11), unpaired UTF-16
+surrogates (rejected by the UTF-8 pool), and node `_tagCanonical` overrides
+(SVG1 tags are lowercased and canonicalized from the frozen tag table).
+`options.width`/`height` numbers are normalized to `fmtDim` strings
+host-side.
+
+### SVG1 boundary limitations (host packer contract)
+
+Two host-boundary ambiguities cannot be distinguished inside the SVG1 blob;
+the kernel resolves them in the fail-closed / documented direction:
+
+- **Root CustomRows are both the boot scope and the root element scope.**
+  `options.color` / `options.overrideColor` `var(...)` resolution reads the
+  root node's CustomRows, which the production packer fills with ancestor
+  inline customs, `options.customProps`, then the root's materialized
+  resolved custom props. A root resolved custom property therefore resolves
+  an option-color token (and overrides a same-name `options.customProps`
+  entry) where the JS oracle's `resolveOptionColor` boot scope (ancestor
+  inline customs + `options.customProps` only) would throw or use the
+  customProps value. SVG1 custom rows carry no provenance flag; hosts that
+  need the oracle's exact throw contract must keep option colors
+  independent of root resolved custom props.
+- **`options.width` / `options.height` arrive as normalized strings.**
+  `normalizeDimOption` number inputs are formatted host-side with `fmtDim`;
+  a number whose `fmtDim` spelling leaves the SVG1 dimension grammar
+  (for example `>= 1e21` → `"1e+21"`, or a string authored as `"1e+21"`)
+  is rejected typed `200`/`201`. The JS oracle accepts the number form, so
+  the kernel stays fail-closed on the ambiguous string spelling.
+- `encode_svg1` is a raw stream builder used to construct negative fixtures;
+  it does not validate rows/options, so callers needing a guaranteed
+  decodable snapshot must round-trip through `decode_svg1`.
 
 ## Build
 
@@ -227,17 +271,23 @@ node --test ../../test/air-svg-kernel
 ```
 
 The committed `dist/audit_svg_kernel.wasm` is the deterministic output of the
-release build (0 imports, 12 exports, 272,233 B, sha256
-`fceb64edc045916ef68dc40a5308c1f0402d07e44bfcdc736a2de1c37176a376`); a clean
+release build (0 imports, 12 exports, 274,299 B, sha256
+`f071474046bd13a323f6698a14a062cb18c62bcf47c07435a7ac74839f5c8a74`); a clean
 `CARGO_TARGET_DIR` rebuild reproduces it byte-for-byte. `Cargo.lock` has no
 external dependencies.
 
-Verification suites: `cargo test --offline --locked` (22 tests: codec
+Verification suites: `cargo test --offline --locked` (24 tests: codec
 round-trip, typed decode error matrix incl. u32::MAX range overflow and
-bounded `stringCount`, serializer, sanitizer/CSS units, native session/wasm-ABI
-smoke, core_embed surface) and `node --test test/air-svg-kernel` (54 tests:
-parity corpus vs `serializeSvgNode`, negative matrix/ABI lifecycle incl.
-wasm32 0xFFFFFFFF row count overflow → typed 116/118, header `stringCount`
-extremes → typed 110 with instance survival and bounded linear-memory growth,
-single-word mutation sweep with no traps, deterministic sanitizer fuzz with 400
-hostile trees + targeted paint/URL corpora + attribute sweep).
+bounded `stringCount`, serializer incl. `requiredExtensions` canonical
+casing and large-number/round-half-even formatting parity, sanitizer/CSS
+units, oversized `air_svg_set_input` word-count fail-closed, native
+session/wasm-ABI smoke, core_embed surface) and `node --test
+test/air-svg-kernel` (67 tests: parity corpus vs `serializeSvgNode` incl.
+`requiredExtensions` casing, ancestor custom-scope option colors,
+Number#toString large-integer/half-even-tie matrices and nested viewports,
+negative matrix/ABI lifecycle incl. wasm32 0xFFFFFFFF row count overflow →
+typed 116/118, header `stringCount` extremes → typed 110 with instance
+survival and bounded linear-memory growth, oversized word-count typed 123
+before reading, single-word mutation sweep with no traps, deterministic
+sanitizer fuzz with 400 hostile trees + targeted paint/URL corpora +
+attribute sweep + character-level CSS/attribute soup parity).

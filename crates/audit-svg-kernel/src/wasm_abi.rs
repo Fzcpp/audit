@@ -24,8 +24,8 @@
 use std::cell::RefCell;
 
 use crate::{
-    create_session, free_session, with_session, SvgSession, ABI_VERSION, SVG1_MAX_INPUT_BYTES,
-    STATUS_BAD_HANDLE, STATUS_BAD_POINTER, STATUS_INVALID_ARGUMENT, STATUS_OK,
+    create_session, free_session, with_session, Svg1Error, SvgSession, ABI_VERSION,
+    SVG1_MAX_INPUT_BYTES, STATUS_BAD_HANDLE, STATUS_BAD_POINTER, STATUS_INVALID_ARGUMENT, STATUS_OK,
 };
 
 thread_local! {
@@ -113,6 +113,13 @@ pub extern "C" fn air_svg_set_input(handle: u32, ptr: *const u32, word_count: u3
     } else {
         if ptr.is_null() {
             return fail_with(handle, STATUS_INVALID_ARGUMENT);
+        }
+        // Bound the word count before allocating: `decode_svg1` rejects the
+        // same limit with typed 123 `INPUT_TOO_LARGE`, and a hostile caller
+        // must not be able to force an allocation sized by the raw pointer
+        // argument (or make the native test path read out of bounds).
+        if word_count > (SVG1_MAX_INPUT_BYTES / 4) as u32 {
+            return fail_with(handle, Svg1Error::InputTooLarge(0).code());
         }
         let byte_len = match (word_count as usize).checked_mul(4) {
             Some(n) => n,
