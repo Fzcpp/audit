@@ -525,3 +525,87 @@ test('bootGame Phase F: missing/invalid keyframes sidecar fails closed when rule
     keyframesOf: blocks,
   });
 });
+
+// ---------------------------------------------------------------------------
+// M269: kernel-mode boot options (styleKernelMode / renderPlanMode / renderPlanFallback)
+// ---------------------------------------------------------------------------
+test('M269 bootGame: kernel-mode options are validated fail-closed and forwarded verbatim to createWxAirBoot (defaults stay absent)', async () => {
+  const calls = [];
+  const { wx } = makeBootEnv();
+  const entry = createWxEntry({
+    wx,
+    subpackages: [{ name: 'audit-smoke', root: 'games/audit-smoke' }],
+    createAirBoot: async (options) => { calls.push(options); return makeFakeController().controller; },
+  });
+  await entry.loadSubpackage('audit-smoke');
+
+  // Defaults: none of the kernel-mode keys appear in the boot factory options.
+  await entry.bootGame('audit-smoke', {});
+  assert.equal(calls.length, 1);
+  for (const key of ['styleKernelMode', 'renderPlanMode', 'renderPlanFallback']) {
+    assert.equal(Object.prototype.hasOwnProperty.call(calls[0], key), false, `unset ${key} must not be forwarded`);
+  }
+
+  // Explicit valid values forward verbatim (kernel + migration fallback).
+  await entry.bootGame('audit-smoke', {
+    styleKernelMode: 'kernel',
+    renderPlanMode: 'kernel',
+    renderPlanFallback: 'js',
+  });
+  assert.equal(calls.length, 2);
+  assert.equal(calls[1].styleKernelMode, 'kernel');
+  assert.equal(calls[1].renderPlanMode, 'kernel');
+  assert.equal(calls[1].renderPlanFallback, 'js');
+
+  // Explicit default-compatible values and null forward verbatim; the
+  // assembly normalizes null back to the default js/null behavior.
+  await entry.bootGame('audit-smoke', {
+    styleKernelMode: 'js',
+    renderPlanMode: null,
+    renderPlanFallback: null,
+  });
+  assert.equal(calls.length, 3);
+  assert.equal(calls[2].styleKernelMode, 'js');
+  assert.equal(calls[2].renderPlanMode, null);
+  assert.equal(calls[2].renderPlanFallback, null);
+
+  // Invalid values fail closed before the boot factory is called.
+  for (const [key, values] of [
+    ['styleKernelMode', ['wasm', 'JS', '', 1, 0, true, false, {}, []]],
+    ['renderPlanMode', ['wasm', 'JS', '', 1, 0, true, false, {}, []]],
+    ['renderPlanFallback', ['kernel', 'JS', '', 1, 0, true, false, {}, []]],
+  ]) {
+    for (const value of values) {
+      await assert.rejects(
+        entry.bootGame('audit-smoke', { [key]: value }),
+        (e) => e instanceof WxEntryError
+          && e.code === 'WX_ENTRY_INVALID_OPTIONS'
+          && e.message.includes(`options.${key}`),
+        `${key}=${JSON.stringify(value)}`,
+      );
+    }
+  }
+  assert.equal(calls.length, 3, 'invalid kernel-mode options must never reach createWxAirBoot');
+});
+
+test('M269 bootGame: invalid kernel-mode options fail closed before package asset reads', async () => {
+  // No rules/font files at all: option validation must run before the
+  // rules.apr1 / font.faf1 package reads (no PRECOMPILED_RULES_REQUIRED).
+  const air1 = buildMinimalAir1BytesForTest();
+  const { wx } = createWxEnv({
+    subpackages: [{ name: 'audit-smoke', root: 'games/audit-smoke' }],
+    files: { 'games/audit-smoke/package.bin': air1 },
+  });
+  const calls = [];
+  const entry = createWxEntry({
+    wx,
+    subpackages: [{ name: 'audit-smoke', root: 'games/audit-smoke' }],
+    createAirBoot: async (options) => { calls.push(options); return makeFakeController().controller; },
+  });
+  await entry.loadSubpackage('audit-smoke');
+  await assert.rejects(
+    entry.bootGame('audit-smoke', { renderPlanMode: 'bogus' }),
+    (e) => e instanceof WxEntryError && e.code === 'WX_ENTRY_INVALID_OPTIONS',
+  );
+  assert.equal(calls.length, 0);
+});
