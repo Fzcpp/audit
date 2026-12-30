@@ -30,6 +30,14 @@ function instantiate(bytes) {
 
 const V3_CORE = instantiate(V3_WASM);
 const V3_CORE_BINDING = { exports: V3_CORE.exports, memory: V3_CORE.memory };
+// M363 S2h-4: kernel mode host-samples animations when the core exposes the
+// air_anim_* namespace. A core without it leaves the legacy pre-scan gate in
+// charge so the STAGING_UNSUPPORTED_ANIMATION telemetry path stays reachable.
+const NO_ANIM_CORE_EXPORTS = {};
+for (const key of Object.keys(V3_CORE.exports)) {
+  if (!key.startsWith('air_anim_')) NO_ANIM_CORE_EXPORTS[key] = V3_CORE.exports[key];
+}
+const NO_ANIM_CORE_BINDING = { exports: NO_ANIM_CORE_EXPORTS, memory: V3_CORE.memory };
 
 const BASE_RULES = [
   { selector: '.root', declarations: { 'background-color': 'rgb(10, 20, 30)' } },
@@ -118,7 +126,7 @@ function makeRig(options = {}) {
 }
 
 test('M320 runtime: js mode exposes a zeroed renderPlan aggregate and keeps top-level kernel counters', () => {
-  const rig = makeRig({});
+  const rig = makeRig({ mode: 'js' });
   const res = rig.runtime.renderFrame(1000);
   assert.equal(res.rendered, true);
   const stats = rig.runtime.getStats();
@@ -238,7 +246,7 @@ test('M320 runtime: pre-scan failure fields (feature/reason/stage/nodeId) and co
   const animRig = makeRig({
     mode: 'kernel',
     rules: ANIMATION_RULES,
-    deps: { renderPlanCore: V3_CORE_BINDING, keyframesOf: () => null },
+    deps: { renderPlanCore: NO_ANIM_CORE_BINDING, keyframesOf: () => null },
   });
   const animRes = animRig.runtime.renderFrame(1000);
   assert.equal(animRes.rendered, false);
