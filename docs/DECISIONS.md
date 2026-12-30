@@ -925,6 +925,7 @@
   - P2：迁移 font shaper 及后续计算内核与离线工具，JS 仅保留宿主/WebGL2/事件薄壳。
   - 分叉判定：wasm-gc 真机可用 → 优先 wasm-gc；仅线性 wasm 可用 → 与 Rust 实测对比后决定是否切换；不达标 → 维持 ADR-030 的 Rust 主线，不引入 MoonBit。
 - **参考链接**：见上；另见 ADR-030、ADR-028、ADR-029、`docs/ARCHITECTURE-NO-COMPROMISE.md` §9 R-11。
+- **2026-12-30 补充（wave5 文档同步记录）**：按微信 WXWebAssembly 官方文档（未声明 wasm-gc 支持、不提供 `WebAssembly.Module`/`compile`）与当前小游戏运行环境，**WASM-GC 当前不可用**；MoonBit 只能使用线性 wasm 后端（引用计数），相对现有 Rust 主线（0 imports、ABI v1/v2/v3、112/159/178 exports、完整 parity/像素/性能门）没有已证实优势，迁移成本、工具链/生态与非 OSI 许可风险不变。**结论：现阶段维持 ADR-030 的 Rust 主线，不启动 MoonBit 迁移**；保留上述权衡记录与 P0–P2 复评路径，仅当微信真机确认支持 wasm-gc 且真实 kernel 对照实测显著优于 Rust 时再评估。
 
 ---
 
