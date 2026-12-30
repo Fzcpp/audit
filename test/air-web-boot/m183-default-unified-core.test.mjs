@@ -209,7 +209,6 @@ test('M183 explicit legacy layout bytes skip the default core when FontAsset met
         precompiledRules: EMPTY_RULES,
         keyframes: [],
         fontAsset: m183FontAssetBytes(),
-        strictFontAsset: false,
       },
     });
     await boot.init();

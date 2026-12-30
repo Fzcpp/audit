@@ -39,15 +39,18 @@
  *     Multi-face `handle.ready` additionally carries `faces` / `families` (legacy `ready` keeps
  *     `{ ok, loaded, family, face, error }`). Host `loadFont` has no weight/style parameters and
  *     shaping is not GSUB-complete (limits in font-faces.mjs).
- *   - FontAsset mode (`options.fontAsset` / `options.fontAssets` / `options.fontAssetFamily` /
- *     `options.strictFontAsset`, forwarded verbatim to `createAssemblyFontEngine`): supplied
- *     baked FAF1 assets become the metrics truth source (provider precedence: explicit
- *     `options.metricsProvider` > FontAsset > shaper > legacy fallback), no shaper wasm is
- *     required while no raw face bytes are opened, and uncovered code points throw in strict
- *     mode (the font-engine default) instead of the legacy `0.5em` guess. Invalid assets fail
+ *   - FontAsset mode (`options.fontAsset` / `options.fontAssets` / `options.fontAssetFamily`,
+ *     forwarded verbatim to `createAssemblyFontEngine`): the baked FAF1 FontAsset is the sole
+ *     metric authority (Rust FontAsset; the JS legacy/synthetic-shaper/`0.5em` fallbacks are
+ *     deleted, M273). No shaper wasm is required while no raw face bytes are opened; uncovered
+ *     code points always throw `FontAssetMissingAdvanceError` (there is no relaxed mode), and
+ *     an engine with neither a FontAsset nor explicit shaper face metrics fails closed
+ *     (`FONT_ASSET_REQUIRED`) on every metric query. The removed `options.metricsProvider` and
+ *     `options.strictFontAsset` fail closed with `AirAssemblyError(INVALID_OPTIONS)` (`reason`
+ *     `METRICS_PROVIDER_UNSUPPORTED` / `STRICT_FONT_ASSET_UNSUPPORTED`). Invalid assets fail
  *     closed with `AirAssemblyError(INVALID_OPTIONS)`; `handle.fontEngine.fontAssetBacked` and
- *     `handle.getStats().font` expose the mode (`metricsSource: 'font-asset'`, `fontAssetCount`,
- *     `fontAssetFamilies`).
+ *     `handle.getStats().font` expose the mode (`metricsSource: 'font-asset' | 'shaper' |
+ *     'missing-font-asset'`, `fontAssetCount`, `fontAssetFamilies`).
  *
  * Box extras (M539 `StyleResolver#getBoxExtras`):
  *   - the runtime receives `boxExtrasOf(node) -> resolver.getBoxExtras(node)` plus a live read-only
@@ -2153,17 +2156,19 @@ function withResolverTransformTable(callerTables, resolver) {
  *   object, or a `{ family?, asset|fontAsset|bytes }` descriptor. Forwarded verbatim to
  *   `createAssemblyFontEngine` (normalization/validation lives there; invalid assets fail closed
  *   with `AirAssemblyError(INVALID_OPTIONS)`). FontAsset mode needs no shaper wasm when no raw
- *   face bytes are opened, and baked advances/kerns/metrics become the metrics truth source.
+ *   face bytes are opened, and baked advances/kerns/metrics are the sole metric authority
+ *   (M273; there is no JS metric fallback).
  * @param {object|Array|Map} [options.fontAssets] additional baked FontAssets for family lookup
  *   and the missing-glyph fallback chain: `{ family: assetOrBytes }` map, Map, ordered array, a
  *   single asset, or descriptors. Forwarded verbatim to `createAssemblyFontEngine`.
  * @param {string} [options.fontAssetFamily] explicit family binding for `options.fontAsset`
  *   (forwarded verbatim to `createAssemblyFontEngine`)
- * @param {boolean} [options.strictFontAsset=true] when true (default whenever a FontAsset is
- *   supplied) code points covered by no supplied asset throw `FontAssetMissingAdvanceError`
- *   instead of guessing; false delegates uncovered glyphs to shaper-backed real metrics when a
- *   shaper face is open (never the legacy 0.5em guess). Forwarded verbatim to
- *   `createAssemblyFontEngine`.
+ * @param {boolean} [options.strictFontAsset] removed (M273): uncovered code points always
+ *   throw `FontAssetMissingAdvanceError` (no relaxed mode). Any non-null value fails closed
+ *   with `AirAssemblyError(INVALID_OPTIONS)` (`reason: 'STRICT_FONT_ASSET_UNSUPPORTED'`).
+ * @param {object} [options.metricsProvider] removed (M273): explicit JS metrics providers fail
+ *   closed with `AirAssemblyError(INVALID_OPTIONS)` (`reason: 'METRICS_PROVIDER_UNSUPPORTED'`);
+ *   supply `options.fontAsset` / `options.fontAssets`.
  * @param {function} [options.loadFont] override for `platform.loadFont(family, bytes)`
  * @param {boolean} [options.rasterizeMissingGlyphs] default true
  * @param {object} [options.composite] optional composite hook object
@@ -2222,6 +2227,23 @@ export function createAir1RuntimeAssembly(options = {}) {
       AIR_ASSEMBLY_ERROR.PLATFORM_INVALID,
       `createAir1RuntimeAssembly: platform missing required method(s): ${platformCheck.missing.join(', ')}`,
       { missing: platformCheck.missing },
+    );
+  }
+  // M273: the Rust FontAsset authority is the only metric path. The removed
+  // explicit JS metrics provider and `strictFontAsset` escape hatch fail closed
+  // at the assembly factory instead of being forwarded to the font engine.
+  if (options.metricsProvider !== undefined && options.metricsProvider !== null) {
+    throw airAssemblyError(
+      AIR_ASSEMBLY_ERROR.INVALID_OPTIONS,
+      'createAir1RuntimeAssembly: options.metricsProvider is no longer supported; the Rust FontAsset authority is the only metric path (supply options.fontAsset/options.fontAssets)',
+      { reason: 'METRICS_PROVIDER_UNSUPPORTED' },
+    );
+  }
+  if (options.strictFontAsset !== undefined && options.strictFontAsset !== null) {
+    throw airAssemblyError(
+      AIR_ASSEMBLY_ERROR.INVALID_OPTIONS,
+      'createAir1RuntimeAssembly: options.strictFontAsset is no longer supported; uncovered code points always throw FontAssetMissingAdvanceError (no relaxed mode)',
+      { reason: 'STRICT_FONT_ASSET_UNSUPPORTED' },
     );
   }
   const renderPlanMode = normalizeRenderPlanModeOption(options.renderPlanMode);
@@ -2807,11 +2829,9 @@ export function createAir1RuntimeAssembly(options = {}) {
       defaultFontWeight: options.defaultFontWeight,
       defaultFontStyle: options.defaultFontStyle,
       faceIndex: options.faceIndex,
-      metricsProvider: options.metricsProvider,
       fontAsset: options.fontAsset,
       fontAssets: options.fontAssets,
       fontAssetFamily: options.fontAssetFamily,
-      strictFontAsset: options.strictFontAsset,
       atlasOptions: options.atlasOptions,
       atlas: options.atlas,
       passThroughUnknownFamily: options.passThroughUnknownFamily === true,
