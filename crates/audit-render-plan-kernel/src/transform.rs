@@ -189,6 +189,17 @@ impl TransformRow {
     }
 }
 
+/// Resolve a decoded origin axis pair against a box `(width, height)` into px
+/// (mirrors `resolveTransformOriginPx` / `resolveOriginAxisPx`). Used for the
+/// pseudo placeholder item whose rect is the content box
+/// (`renderPlanItemToInstanceFields` resolves the origin token against the
+/// item rect).
+pub fn resolve_origin_axes_px(origin: &[OriginAxis; 2], width: f64, height: f64) -> [f64; 2] {
+    let w = finite_or(width, 0.0).max(0.0);
+    let h = finite_or(height, 0.0).max(0.0);
+    [axis_px(&origin[0], w), axis_px(&origin[1], h)]
+}
+
 fn axis_px(axis: &OriginAxis, base: f64) -> f64 {
     let v = match axis.unit {
         ORIGIN_UNIT_UNSET | ORIGIN_UNIT_CENTER => base * 0.5,

@@ -20,12 +20,25 @@
 //!   `computeBatchesInto`.
 //!
 //! Everything outside that slice (shadows, multi-layer background gradients,
-//! images, filters, backdrop, groups, clip-path shapes / clip table, pseudo
-//! elements, selection, decorations, ellipsis, animation/transition
-//! sampling) is intentionally out of scope; input rows carrying the remaining
-//! SideRef words 109..119 (110 is the transform ref) fail closed with status
+//! images, filters, backdrop, groups, clip-path shapes / clip table,
+//! selection, decorations, ellipsis, animation/transition sampling) is
+//! intentionally out of scope; input rows carrying the remaining SideRef
+//! words 109..119 (110 is the transform ref) fail closed with status
 //! `STATUS_UNSUPPORTED_FEATURE`. See `ABI.md` for the full input/output
 //! layout and the gap list.
+//!
+//! M258 adds pseudo-element support for tree node kind 2 (`::before` /
+//! `::after`): pseudo nodes join their origin element's children CSR (so the
+//! existing z-index / document-order sort matches JS `orderPaintEntries`),
+//! carry the pseudo box rect or fall back to the origin layout rect, reuse the
+//! element box paint path (background / border / gradient / shadow / clip
+//! shape / filters / backdrop / backgroundLayers) with the pseudo style row,
+//! emit pseudo content glyph runs through the existing run/glyph rows (with
+//! the pseudo local matrix) or the `pseudo-content` placeholder BOX item
+//! (role code 8) when no glyph paints, and expose pseudo code / placeholder
+//! markers in item row words 68 / 69. Unsupported pseudo subcases
+//! (decoration, selection, background-clip:text text gradients, non-px
+//! padding for the content box) fail closed with feature codes 25..28.
 //!
 //! Cargo feature `abi-v2` (default off, M199 §3 Phase 4) adds 7 exports
 //! without changing the v1 43-export surface: `air_render_set_side_tables`
@@ -191,6 +204,42 @@ pub const FEATURE_BG_LAYER_REPEATING_CLIPPED: u32 = 23;
 /// trigger (CSS group-boundary semantics; group markers are outside the
 /// slice). Feature `abi-v2`.
 pub const FEATURE_GROUP_ISOLATION: u32 = 24;
+/// Pseudo content text-decoration requested (pseudo node rect_flags bit 5):
+/// the decoration record (lines / style / thickness / offset) has no slot in
+/// the 128-word StyleRecord v2 row or the item row.
+pub const FEATURE_PSEUDO_DECORATION: u32 = 25;
+/// Pseudo content selection highlight requested (pseudo node rect_flags bit
+/// 6): `selectionStyle` / selection ranges have no slot in the input rows.
+pub const FEATURE_PSEUDO_SELECTION: u32 = 26;
+/// Pseudo content `background-clip: text` gradient fill requested (pseudo
+/// node rect_flags bit 7): the text gradient source / geometry has no slot in
+/// the input rows.
+pub const FEATURE_PSEUDO_TEXT_GRADIENT: u32 = 27;
+/// Pseudo content box computation encountered a non-px padding unit in style
+/// words 27..34 (`contentBoxRect` needs resolved px padding).
+pub const FEATURE_PSEUDO_CONTENT_BOX_UNIT: u32 = 28;
+
+/// Tree node kinds (node row word 6).
+pub const NODE_KIND_ELEMENT: u32 = 0;
+pub const NODE_KIND_TEXT: u32 = 1;
+pub const NODE_KIND_PSEUDO: u32 = 2;
+
+/// Pseudo node `rect_flags` (node row word 7) fields beyond bit 0
+/// (`has_rect`): bits 1..2 pseudo code, bit 3 content non-empty, bit 4 extra
+/// descriptor clip rect stored in the children CSR (4 f32-bit words at
+/// `child_start`, `child_count` = 4), bit 5 decoration requested (feature
+/// 25), bit 6 selection requested (feature 26), bit 7 text gradient
+/// requested (feature 27). Bits 8..31 must be zero.
+pub const PSEUDO_FLAG_CODE_SHIFT: u32 = 1;
+pub const PSEUDO_FLAG_CODE_MASK: u32 = 0b11 << PSEUDO_FLAG_CODE_SHIFT;
+pub const PSEUDO_FLAG_CONTENT: u32 = 1 << 3;
+pub const PSEUDO_FLAG_EXTRA_CLIP: u32 = 1 << 4;
+pub const PSEUDO_FLAG_DECORATION: u32 = 1 << 5;
+pub const PSEUDO_FLAG_SELECTION: u32 = 1 << 6;
+pub const PSEUDO_FLAG_TEXT_GRADIENT: u32 = 1 << 7;
+pub const PSEUDO_FLAGS_KNOWN: u32 = 0xFF;
+pub const PSEUDO_CODE_BEFORE: u32 = 1;
+pub const PSEUDO_CODE_AFTER: u32 = 2;
 
 // Item output row field offsets (f32 words).
 pub const ITEM_OFF_KIND: usize = 0;
@@ -225,8 +274,12 @@ pub const ITEM_OFF_TEXT_STROKE_COLOR: usize = 58;
 pub const ITEM_OFF_RADIUS_Y_PRESENT: usize = 62;
 pub const ITEM_OFF_RADIUS_Y: usize = 63;
 /// Reserved word 67 carries the textureRef presence flag (1 = numeric ref at
-/// `ITEM_OFF_TEXTURE_REF`, 0 = null); words 68..71 stay reserved.
+/// `ITEM_OFF_TEXTURE_REF`, 0 = null); word 68 carries the pseudo code (0 =
+/// non-pseudo item, 1 = `::before`, 2 = `::after`), word 69 the pseudo-content
+/// placeholder marker (1 = placeholder BOX role 8), words 70..71 stay zero.
 pub const ITEM_OFF_TEXTURE_REF_PRESENT: usize = 67;
+pub const ITEM_OFF_PSEUDO: usize = 68;
+pub const ITEM_OFF_PLACEHOLDER: usize = 69;
 
 pub const ROLE_CODE_BACKGROUND: f64 = 1.0;
 pub const ROLE_CODE_BORDER: f64 = 2.0;
@@ -238,6 +291,8 @@ pub const ROLE_CODE_SHADOW: f64 = 5.0;
 pub const ROLE_CODE_BACKDROP_BLUR: f64 = 6.0;
 /// Element filter composite item role (JS `role: 'filter'`).
 pub const ROLE_CODE_FILTER: f64 = 7.0;
+/// Pseudo content placeholder BOX item role (JS `role: 'pseudo-content'`).
+pub const ROLE_CODE_PSEUDO_CONTENT: f64 = 8.0;
 
 pub const KIND_BOX: f64 = 1.0;
 pub const KIND_LINEAR_GRAD: f64 = 2.0;

@@ -32,6 +32,7 @@ function buildReference(scene) {
     textRunsProvider: scene.textRunsProvider,
     sideTables: scene.sideTables,
     viewport: scene.viewport,
+    ...(scene.pseudoElements ? { pseudoElements: scene.pseudoElements } : {}),
   });
   const packed = packRenderPlan(plan);
   const grouped = groupInstances(packed.buffer, packed.instanceCount);

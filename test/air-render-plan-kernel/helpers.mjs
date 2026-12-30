@@ -90,6 +90,8 @@ export const ITEM_OFF = Object.freeze({
   RADIUS_Y_PRESENT: 62,
   RADIUS_Y: 63,
   TEXTURE_REF_PRESENT: 67,
+  PSEUDO: 68,
+  PLACEHOLDER: 69,
 });
 
 export const BATCH_OFF = Object.freeze({
@@ -146,6 +148,9 @@ export function stylePair(spec = {}) {
   const overflow = spec.overflow ?? 'visible';
   const zIndex = spec.zIndex ?? 0;
   const opacity = fround(spec.opacity ?? 1);
+  const paddingWidths = spec.paddingWidths !== undefined
+    ? spec.paddingWidths.map(fround)
+    : null;
 
   const jsStyle = {
     display,
@@ -159,6 +164,7 @@ export function stylePair(spec = {}) {
     zIndex,
     opacity,
   };
+  if (paddingWidths !== null) jsStyle.paddingWidths = paddingWidths;
   if (spec.overflowX !== undefined) jsStyle.overflowX = spec.overflowX;
   if (spec.overflowY !== undefined) jsStyle.overflowY = spec.overflowY;
   if (spec.gradRef !== undefined) jsStyle.gradRef = spec.gradRef;
@@ -186,6 +192,12 @@ export function stylePair(spec = {}) {
   };
   if (spec.overflowX !== undefined) fields.overflowX = spec.overflowX;
   if (spec.overflowY !== undefined) fields.overflowY = spec.overflowY;
+  if (paddingWidths !== null) {
+    fields.paddingTop = paddingWidths[0];
+    fields.paddingRight = paddingWidths[1];
+    fields.paddingBottom = paddingWidths[2];
+    fields.paddingLeft = paddingWidths[3];
+  }
   const row = encodeStyleRecordV2(fields);
   row[86] = BORDER_STYLE_CODE[borderStyleName] ?? 0;
   for (let i = 0; i < 4; i += 1) {
@@ -234,6 +246,30 @@ export function encodeOriginAxis(token, axis) {
   const v = Number(m[1]);
   if (!Number.isFinite(v)) return { unit: 6, value: 0 };
   return { unit: (!m[2] || m[2] === 'px') ? 1 : 2, value: v };
+}
+
+function pseudoContentIsEmpty(content) {
+  if (typeof content !== 'string') return true;
+  const trimmed = content.trim();
+  if (!trimmed) return true;
+  if (['none', 'normal', 'open-quote', 'close-quote', 'no-open-quote', 'no-close-quote'].includes(trimmed.toLowerCase())) return true;
+  let outside = '';
+  for (let i = 0; i < trimmed.length; i += 1) {
+    const ch = trimmed[i];
+    if (ch === '"' || ch === "'") {
+      const quote = ch;
+      i += 1;
+      while (i < trimmed.length && trimmed[i] !== quote) {
+        if (trimmed[i] === '\\') i += 1;
+        i += 1;
+      }
+      outside += ' ';
+      continue;
+    }
+    outside += ch;
+  }
+  if (/\b(?:attr|counters?|url)\s*\(/i.test(outside)) return true;
+  return false;
 }
 
 export class SceneBuilder {
@@ -428,8 +464,70 @@ export class SceneBuilder {
       textContent: '',
     };
     this.nodes.push(record);
-    if (parent >= 0) this.nodes[parent].children.push(index);
+    if (parent >= 0) this._insertRealChild(parent, index);
     return index;
+  }
+
+  _encodeRuns(runs) {
+    if (!runs || runs.length === 0) return { runRow: 0xffffffff, jsRun: null };
+    const runRow = this.runRows.length;
+    const baseRunRow = runRow;
+    const jsRuns = runs.map((run, runIndex) => {
+      const runRectRaw = run.rect === undefined || run.rect === null
+        ? null
+        : run.rect.map(fround);
+      const hasRect = runRectRaw !== null && runRectRaw.every((v) => Number.isFinite(v));
+      const runColor = run.color ? run.color.map(fround) : null;
+      const runTexture = run.textureRef !== undefined ? fround(run.textureRef) : null;
+      const glyphStart = this.glyphRows.length;
+      const jsGlyphs = run.glyphs.map((glyph) => {
+        const gRect = glyph.rect.map(fround);
+        const gUvs = (glyph.uvs ?? [0, 0, 1, 1]).map(fround);
+        const gColor = glyph.color ? glyph.color.map(fround) : null;
+        const gTexture = glyph.textureRef !== undefined ? fround(glyph.textureRef) : null;
+        const gStroke = glyph.stroke
+          ? { width: fround(glyph.stroke.width), color: glyph.stroke.color.map(fround) }
+          : null;
+        const grow = new Array(GLYPH_STRIDE_U32).fill(0);
+        for (let i = 0; i < 4; i += 1) {
+          grow[i] = f32Bits(gRect[i]);
+          grow[4 + i] = f32Bits(gUvs[i]);
+          grow[8 + i] = f32Bits(gColor ? gColor[i] : 0);
+          grow[15 + i] = f32Bits(gStroke ? gStroke.color[i] : 0);
+        }
+        grow[12] = (gColor ? 1 : 0) | (gTexture !== null ? 2 : 0);
+        grow[13] = f32Bits(gTexture ?? 0);
+        grow[14] = f32Bits(gStroke ? gStroke.width : 0);
+        this.glyphRows.push(grow);
+        return {
+          rect: gRect,
+          uvs: gUvs,
+          ...(gColor ? { color: gColor } : {}),
+          ...(gTexture !== null ? { textureRef: gTexture } : {}),
+          ...(gStroke ? { textStroke: { width: gStroke.width, color: gStroke.color } } : {}),
+        };
+      });
+      const glyphCount = this.glyphRows.length - glyphStart;
+      const rrow = new Array(RUN_STRIDE_U32).fill(0);
+      if (hasRect) {
+        for (let i = 0; i < 4; i += 1) rrow[i] = f32Bits(runRectRaw[i]);
+      }
+      rrow[4] = glyphStart;
+      rrow[5] = glyphCount;
+      rrow[6] = (runColor ? 1 : 0) | (runTexture !== null ? 2 : 0) | (hasRect ? 4 : 0);
+      for (let i = 0; i < 4; i += 1) rrow[7 + i] = f32Bits(runColor ? runColor[i] : 0);
+      rrow[11] = f32Bits(runTexture ?? 0);
+      rrow[12] = runIndex < runs.length - 1 ? (baseRunRow + runIndex + 1) >>> 0 : 0xffffffff;
+      this.runRows.push(rrow);
+      return {
+        text: run.text ?? 'A',
+        ...(hasRect ? { rect: runRectRaw } : {}),
+        ...(runColor ? { color: runColor } : {}),
+        ...(runTexture !== null ? { textureRef: runTexture } : {}),
+        glyphs: jsGlyphs,
+      };
+    });
+    return { runRow, jsRun: { runs: jsRuns } };
   }
 
   addText({
@@ -453,68 +551,7 @@ export class SceneBuilder {
       this.styleRows.push(pair.row);
       jsStyle = pair.jsStyle;
     }
-    let runRow = 0xffffffff;
-    let jsRun = null;
-    if (runs.length > 0) {
-      runRow = this.runRows.length;
-      const baseRunRow = runRow;
-      const jsRuns = runs.map((run, runIndex) => {
-        const runRectRaw = run.rect === undefined || run.rect === null
-          ? null
-          : run.rect.map(fround);
-        const hasRect = runRectRaw !== null && runRectRaw.every((v) => Number.isFinite(v));
-        const runColor = run.color ? run.color.map(fround) : null;
-        const runTexture = run.textureRef !== undefined ? fround(run.textureRef) : null;
-        const glyphStart = this.glyphRows.length;
-        const jsGlyphs = run.glyphs.map((glyph) => {
-          const gRect = glyph.rect.map(fround);
-          const gUvs = (glyph.uvs ?? [0, 0, 1, 1]).map(fround);
-          const gColor = glyph.color ? glyph.color.map(fround) : null;
-          const gTexture = glyph.textureRef !== undefined ? fround(glyph.textureRef) : null;
-          const gStroke = glyph.stroke
-            ? { width: fround(glyph.stroke.width), color: glyph.stroke.color.map(fround) }
-            : null;
-          const grow = new Array(GLYPH_STRIDE_U32).fill(0);
-          for (let i = 0; i < 4; i += 1) {
-            grow[i] = f32Bits(gRect[i]);
-            grow[4 + i] = f32Bits(gUvs[i]);
-            grow[8 + i] = f32Bits(gColor ? gColor[i] : 0);
-            grow[15 + i] = f32Bits(gStroke ? gStroke.color[i] : 0);
-          }
-          grow[12] = (gColor ? 1 : 0) | (gTexture !== null ? 2 : 0);
-          grow[13] = f32Bits(gTexture ?? 0);
-          grow[14] = f32Bits(gStroke ? gStroke.width : 0);
-          this.glyphRows.push(grow);
-          return {
-            rect: gRect,
-            uvs: gUvs,
-            ...(gColor ? { color: gColor } : {}),
-            ...(gTexture !== null ? { textureRef: gTexture } : {}),
-            ...(gStroke ? { textStroke: { width: gStroke.width, color: gStroke.color } } : {}),
-          };
-        });
-        const glyphCount = this.glyphRows.length - glyphStart;
-        const rrow = new Array(RUN_STRIDE_U32).fill(0);
-        if (hasRect) {
-          for (let i = 0; i < 4; i += 1) rrow[i] = f32Bits(runRectRaw[i]);
-        }
-        rrow[4] = glyphStart;
-        rrow[5] = glyphCount;
-        rrow[6] = (runColor ? 1 : 0) | (runTexture !== null ? 2 : 0) | (hasRect ? 4 : 0);
-        for (let i = 0; i < 4; i += 1) rrow[7 + i] = f32Bits(runColor ? runColor[i] : 0);
-        rrow[11] = f32Bits(runTexture ?? 0);
-        rrow[12] = runIndex < runs.length - 1 ? (baseRunRow + runIndex + 1) >>> 0 : 0xffffffff;
-        this.runRows.push(rrow);
-        return {
-          text: run.text ?? 'A',
-          ...(hasRect ? { rect: runRectRaw } : {}),
-          ...(runColor ? { color: runColor } : {}),
-          ...(runTexture !== null ? { textureRef: runTexture } : {}),
-          glyphs: jsGlyphs,
-        };
-      });
-      jsRun = { runs: jsRuns };
-    }
+    const { runRow, jsRun } = this._encodeRuns(runs);
     const record = {
       parent,
       nodeId,
@@ -528,26 +565,144 @@ export class SceneBuilder {
       textContent,
     };
     this.nodes.push(record);
-    if (parent >= 0) this.nodes[parent].children.push(index);
+    if (parent >= 0) this._insertRealChild(parent, index);
+    return index;
+  }
+
+  _insertRealChild(parent, index) {
+    const siblings = this.nodes[parent].children;
+    let insertAt = siblings.length;
+    for (let i = 0; i < siblings.length; i += 1) {
+      const child = this.nodes[siblings[i]];
+      if (child.kind === 2 && child.pseudo === '::after') {
+        insertAt = i;
+        break;
+      }
+    }
+    siblings.splice(insertAt, 0, index);
+  }
+
+  /**
+   * Add a pseudo-element node (kernel kind 2) as a generated child of
+   * `parent` (the origin element). `flags` carries the extra kernel pseudo
+   * flags (decoration 32 / selection 64 / text-gradient 128);
+   * `extraClip` = [x, y, w, h] encodes the descriptor `clipRect` in the
+   * children CSR; `runs` shares the text-run row encoding.
+   */
+  addPseudo({
+    nodeId,
+    parent,
+    pseudo,
+    style = {},
+    rect = null,
+    content = '',
+    runs = [],
+    flags = 0,
+    extraClip = null,
+    order = undefined,
+  }) {
+    const normalized = pseudo === '::after' || pseudo === 'after' ? '::after' : '::before';
+    const pair = stylePair(style);
+    const styleRow = this.styleRows.length;
+    this.styleRows.push(pair.row);
+    const { runRow, jsRun } = this._encodeRuns(runs);
+    const index = this.nodes.length;
+    if (!this._pseudoOrders) this._pseudoOrders = new Map();
+    const key = `${parent}:${normalized}`;
+    const seen = this._pseudoOrders.get(key) ?? 0;
+    this._pseudoOrders.set(key, seen + 1);
+    const pseudoOrder = typeof order === 'number' && Number.isFinite(order) ? fround(order) : seen;
+    const hasContent = pseudoContentIsEmpty(content) === false;
+    const record = {
+      parent,
+      nodeId,
+      kind: 2,
+      styleRow,
+      jsStyle: pair.jsStyle,
+      runRow,
+      rect: rect ? rect.map(fround) : null,
+      children: [],
+      jsRun,
+      textContent: content,
+      pseudo: normalized,
+      pseudoOrder,
+      pseudoFlags: flags >>> 0,
+      hasContent,
+      extraClip: extraClip ? extraClip.map(fround) : null,
+    };
+    this.nodes.push(record);
+    if (parent >= 0) {
+      const siblings = this.nodes[parent].children;
+      const code = normalized === '::before' ? 1 : 2;
+      let insertAt = siblings.length;
+      if (code === 1) {
+        insertAt = 0;
+        for (let i = 0; i < siblings.length; i += 1) {
+          const child = this.nodes[siblings[i]];
+          if (child.kind === 2 && child.pseudo === '::before' && child.pseudoOrder <= pseudoOrder) {
+            insertAt = i + 1;
+            continue;
+          }
+          insertAt = i;
+          break;
+        }
+      } else {
+        for (let i = 0; i < siblings.length; i += 1) {
+          const child = this.nodes[siblings[i]];
+          if (child.kind === 2 && child.pseudo === '::after' && child.pseudoOrder > pseudoOrder) {
+            insertAt = i;
+            break;
+          }
+        }
+      }
+      siblings.splice(insertAt, 0, index);
+    }
     return index;
   }
 
   encode() {
-    const nodeWords = new Uint32Array(this.nodes.length * NODE_STRIDE_U32);
     const children = [];
+    const childStart = new Array(this.nodes.length).fill(0);
+    for (let i = 0; i < this.nodes.length; i += 1) {
+      const rec = this.nodes[i];
+      childStart[i] = children.length;
+      if (rec.kind !== 2) {
+        for (const child of rec.children) children.push(child);
+      }
+    }
+    // Pseudo extra clip rects (4 f32-bit words each) live after the child CSR.
+    const clipStart = new Map();
+    for (let i = 0; i < this.nodes.length; i += 1) {
+      const rec = this.nodes[i];
+      if (rec.kind === 2 && rec.extraClip) {
+        clipStart.set(i, children.length);
+        for (let k = 0; k < 4; k += 1) children.push(f32Bits(rec.extraClip[k]));
+      }
+    }
+    const nodeWords = new Uint32Array(this.nodes.length * NODE_STRIDE_U32);
     for (let i = 0; i < this.nodes.length; i += 1) {
       const rec = this.nodes[i];
       const base = i * NODE_STRIDE_U32;
-      const childStart = children.length;
-      for (const child of rec.children) children.push(child);
       nodeWords[base + 0] = rec.parent < 0 ? 0xffffffff : rec.parent >>> 0;
-      nodeWords[base + 1] = childStart >>> 0;
-      nodeWords[base + 2] = rec.children.length >>> 0;
+      if (rec.kind === 2) {
+        const code = rec.pseudo === '::before' ? 1 : 2;
+        const flags = (rec.rect ? 1 : 0)
+          | (code << 1)
+          | (rec.hasContent ? 8 : 0)
+          | (rec.extraClip ? 16 : 0)
+          | (rec.pseudoFlags >>> 0);
+        nodeWords[base + 1] = rec.extraClip ? clipStart.get(i) >>> 0 : 0;
+        nodeWords[base + 2] = rec.extraClip ? 4 : 0;
+        nodeWords[base + 7] = flags >>> 0;
+      } else {
+        nodeWords[base + 1] = childStart[i] >>> 0;
+        nodeWords[base + 2] = rec.children.length >>> 0;
+        nodeWords[base + 7] = rec.rect ? 1 : 0;
+      }
       nodeWords[base + 3] = rec.nodeId === undefined ? 0xffffffff : (rec.nodeId | 0) >>> 0;
       nodeWords[base + 4] = rec.styleRow >>> 0;
       nodeWords[base + 5] = rec.runRow >>> 0;
       nodeWords[base + 6] = rec.kind >>> 0;
-      nodeWords[base + 7] = rec.rect ? 1 : 0;
       for (let k = 0; k < 4; k += 1) {
         nodeWords[base + 8 + k] = rec.rect ? f32Bits(rec.rect[k]) : 0;
       }
@@ -592,6 +747,7 @@ export class SceneBuilder {
     const styleMap = new Map();
     const layoutMap = new Map();
     const runsMap = new Map();
+    const objects = new Array(this.nodes.length).fill(null);
     const makeNode = (index) => {
       const rec = this.nodes[index];
       let object;
@@ -607,9 +763,10 @@ export class SceneBuilder {
         object = {
           nodeId: rec.nodeId,
           tagName: 'DIV',
-          childNodes: rec.children.map(makeNode),
+          childNodes: rec.children.filter((c) => this.nodes[c].kind !== 2).map(makeNode),
         };
       }
+      objects[index] = object;
       styleMap.set(object, rec.jsStyle);
       layoutMap.set(object, rec.rect ? {
         x: rec.rect[0],
@@ -622,6 +779,25 @@ export class SceneBuilder {
       return object;
     };
     const root = makeNode(0);
+    const pseudoElements = [];
+    for (let i = 0; i < this.nodes.length; i += 1) {
+      const rec = this.nodes[i];
+      if (rec.kind !== 2) continue;
+      pseudoElements.push({
+        originNode: objects[rec.parent],
+        pseudo: rec.pseudo,
+        style: rec.jsStyle,
+        layoutBox: rec.rect
+          ? { x: rec.rect[0], y: rec.rect[1], w: rec.rect[2], h: rec.rect[3] }
+          : null,
+        content: rec.textContent,
+        order: rec.pseudoOrder,
+        ...(rec.extraClip ? {
+          clipRect: { x: rec.extraClip[0], y: rec.extraClip[1], w: rec.extraClip[2], h: rec.extraClip[3] },
+        } : {}),
+        ...(rec.jsRun ? { runs: rec.jsRun.runs } : {}),
+      });
+    }
     const tables = this.encode();
     return {
       root,
@@ -634,9 +810,11 @@ export class SceneBuilder {
         transforms: this.transforms,
         shadows: this.shadows,
       },
+      ...(pseudoElements.length > 0 ? { pseudoElements } : {}),
       tables,
     };
   }
+
 }
 
 export async function loadKernel() {
@@ -858,6 +1036,8 @@ export function decodeItemRows(items) {
       textStroke: row[ITEM_OFF.TEXT_STROKE_PRESENT]
         ? { width: row[ITEM_OFF.TEXT_STROKE_WIDTH], color: sliceAt(row, ITEM_OFF.TEXT_STROKE_COLOR, 4) }
         : null,
+      pseudo: row[ITEM_OFF.PSEUDO],
+      placeholder: row[ITEM_OFF.PLACEHOLDER],
     });
   }
   return out;
@@ -895,7 +1075,7 @@ export function decodeBatchRows(batches) {
   return out;
 }
 
-const ROLE_BY_NAME = Object.freeze({ background: 1, border: 2, glyph: 3, gradient: 4, shadow: 5, 'backdrop-blur': 6, filter: 7 });
+const ROLE_BY_NAME = Object.freeze({ background: 1, border: 2, glyph: 3, gradient: 4, shadow: 5, 'backdrop-blur': 6, filter: 7, 'pseudo-content': 8 });
 
 function roundDeep(value) {
   if (Array.isArray(value)) return value.map(roundDeep);
@@ -936,6 +1116,8 @@ export function projectJsItem(item) {
     aExtra: item.aExtra ?? null,
     borderStyle: item.borderStyle ?? null,
     textStroke: item.textStroke ? { width: item.textStroke.width, color: item.textStroke.color } : null,
+    pseudo: item.pseudo === '::before' ? 1 : (item.pseudo === '::after' ? 2 : 0),
+    placeholder: item.placeholder === true ? 1 : 0,
   });
 }
 
@@ -974,6 +1156,7 @@ export function buildReference(scene) {
     textRunsProvider: scene.textRunsProvider,
     sideTables: scene.sideTables,
     viewport: scene.viewport,
+    ...(scene.pseudoElements ? { pseudoElements: scene.pseudoElements } : {}),
   });
   const packed = packRenderPlan(plan);
   const grouped = groupInstances(packed.buffer, packed.instanceCount);

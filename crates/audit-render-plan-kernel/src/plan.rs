@@ -15,7 +15,9 @@ use crate::style::{
     decode_style, decode_z_index, DecodedStyle, StyleError, BORDER_STYLE_DASHED,
     BORDER_STYLE_DOTTED,
 };
-use crate::transform::{decode_transform, Matrix6};
+use crate::transform::{
+    decode_transform, resolve_origin_axes_px, Matrix6, OriginAxis,
+};
 #[cfg(feature = "abi-v2")]
 use crate::side_tables::{
     resolve_ust1_background_layers, resolve_ust1_backdrop_filter, resolve_ust1_clip_shape,
@@ -32,12 +34,16 @@ use crate::{
     ITEM_OFF_BORDER_STYLE_PRESENT, ITEM_OFF_BORDER_WIDTH, ITEM_OFF_BORDER_WIDTHS,
     ITEM_OFF_BORDER_WIDTHS_PRESENT, ITEM_OFF_CLIP_PRESENT, ITEM_OFF_CLIP_RECT, ITEM_OFF_COLOR,
     ITEM_OFF_EXTRA, ITEM_OFF_FLAGS, ITEM_OFF_GLYPH_UVS, ITEM_OFF_GLYPH_UVS_PRESENT, ITEM_OFF_KIND,
-    ITEM_OFF_NODE_ID, ITEM_OFF_OPACITY, ITEM_OFF_RADIUS, ITEM_OFF_RADIUS_Y,
-    ITEM_OFF_RADIUS_Y_PRESENT, ITEM_OFF_RECT, ITEM_OFF_ROLE, ITEM_OFF_TEXTURE_REF,
-    ITEM_OFF_TEXTURE_REF_PRESENT, ITEM_OFF_TEXT_STROKE_COLOR, ITEM_OFF_TEXT_STROKE_PRESENT,
-    ITEM_OFF_TEXT_STROKE_WIDTH, ITEM_OFF_TEX_PAGE, ITEM_OFF_UV_RECT, ITEM_OFF_UV_RECT_PRESENT,
-    ITEM_STRIDE_FLOATS, KIND_BOX, KIND_GLYPH, KIND_LINEAR_GRAD, KIND_RADIAL_GRAD, NODE_STRIDE_U32,
-    ROLE_CODE_BACKGROUND, ROLE_CODE_BORDER, ROLE_CODE_GLYPH, ROLE_CODE_GRADIENT, RUN_STRIDE_U32,
+    ITEM_OFF_NODE_ID, ITEM_OFF_OPACITY, ITEM_OFF_PLACEHOLDER, ITEM_OFF_PSEUDO, ITEM_OFF_RADIUS,
+    ITEM_OFF_RADIUS_Y, ITEM_OFF_RADIUS_Y_PRESENT, ITEM_OFF_RECT, ITEM_OFF_ROLE,
+    ITEM_OFF_TEXTURE_REF, ITEM_OFF_TEXTURE_REF_PRESENT, ITEM_OFF_TEXT_STROKE_COLOR,
+    ITEM_OFF_TEXT_STROKE_PRESENT, ITEM_OFF_TEXT_STROKE_WIDTH, ITEM_OFF_TEX_PAGE, ITEM_OFF_UV_RECT,
+    ITEM_OFF_UV_RECT_PRESENT, ITEM_STRIDE_FLOATS, KIND_BOX, KIND_GLYPH, KIND_LINEAR_GRAD,
+    KIND_RADIAL_GRAD, NODE_KIND_ELEMENT, NODE_KIND_PSEUDO, NODE_KIND_TEXT, NODE_STRIDE_U32,
+    PSEUDO_CODE_AFTER, PSEUDO_CODE_BEFORE, PSEUDO_FLAG_CODE_MASK, PSEUDO_FLAG_CODE_SHIFT,
+    PSEUDO_FLAG_CONTENT, PSEUDO_FLAG_DECORATION, PSEUDO_FLAG_EXTRA_CLIP, PSEUDO_FLAG_SELECTION,
+    PSEUDO_FLAG_TEXT_GRADIENT, PSEUDO_FLAGS_KNOWN, ROLE_CODE_BACKGROUND, ROLE_CODE_BORDER,
+    ROLE_CODE_GLYPH, ROLE_CODE_GRADIENT, ROLE_CODE_PSEUDO_CONTENT, RUN_STRIDE_U32,
     STYLE_STRIDE_U32, TRANSFORM_STRIDE_U32,
 };
 
@@ -51,7 +57,6 @@ const RUN_NEXT_OFFSET: usize = 12;
 const GLYPH_FLAG_HAS_COLOR: u32 = 1;
 const GLYPH_FLAG_HAS_TEXTURE: u32 = 2;
 
-const NODE_KIND_TEXT: u32 = 1;
 const NODE_RECT_FLAG_HAS_RECT: u32 = 1;
 
 #[derive(Debug, Clone, Copy)]
@@ -104,6 +109,12 @@ pub struct Item {
     /// interning in `build_plan_with_side` (never serialized in item rows).
     #[cfg(feature = "abi-v2")]
     pub clip_shape: Option<ResolvedClipShape>,
+    /// Pseudo code marker (0 = non-pseudo item, 1 = `::before`, 2 = `::after`),
+    /// serialized in item row word 68.
+    pub pseudo: u32,
+    /// True for the pseudo content placeholder BOX item (role 8), serialized
+    /// as 1 in item row word 69.
+    pub placeholder: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -205,7 +216,9 @@ struct NodeRow {
     style_row: u32,
     run_row: u32,
     kind: u32,
+    rect_flags: u32,
     rect: Option<[f64; 4]>,
+    extra_clip: Option<[f64; 4]>,
 }
 
 #[derive(Debug, Clone)]
@@ -223,19 +236,25 @@ struct WalkCtx {
     inherited_text_shadow: Vec<ResolvedTextShadowLayer>,
 }
 
-/// Resolved element transform: the f64 matrix, the optional origin px (against
-/// the element box) and the M947 layout-baked pure-translation shift.
+/// Resolved element transform: the f64 matrix, the optional origin axes / px
+/// (against the element box) and the M947 layout-baked pure-translation shift.
 #[derive(Debug, Clone, Copy)]
 struct ResolvedTransform {
     matrix: Matrix6,
+    origin_axes: Option<[OriginAxis; 2]>,
     origin_px: Option<[f64; 2]>,
     baked_shift: Option<[f64; 2]>,
+}
+
+fn pseudo_code_of(flags: u32) -> u32 {
+    (flags & PSEUDO_FLAG_CODE_MASK) >> PSEUDO_FLAG_CODE_SHIFT
 }
 
 fn read_node_row(input: &PlanInput, index: usize) -> Result<NodeRow, PlanError> {
     let base = index * NODE_STRIDE_U32;
     let row = &input.nodes[base..base + NODE_STRIDE_U32];
-    let has_rect = (row[7] & NODE_RECT_FLAG_HAS_RECT) != 0;
+    let rect_flags = row[7];
+    let has_rect = (rect_flags & NODE_RECT_FLAG_HAS_RECT) != 0;
     let rect = if has_rect {
         let r = [
             f32_bits_to_f64(row[8]),
@@ -250,6 +269,30 @@ fn read_node_row(input: &PlanInput, index: usize) -> Result<NodeRow, PlanError> 
     } else {
         None
     };
+    let kind = row[6];
+    let extra_clip = if kind == NODE_KIND_PSEUDO && (rect_flags & PSEUDO_FLAG_EXTRA_CLIP) != 0 {
+        if row[2] != 4 {
+            return Err(PlanError::protocol("pseudo-clip-out-of-bounds"));
+        }
+        let start = row[1] as u64;
+        let end = start + 4;
+        if end > input.children.len() as u64 {
+            return Err(PlanError::protocol("pseudo-clip-out-of-bounds"));
+        }
+        let s = start as usize;
+        let clip = [
+            f32_bits_to_f64(input.children[s]),
+            f32_bits_to_f64(input.children[s + 1]),
+            f32_bits_to_f64(input.children[s + 2]),
+            f32_bits_to_f64(input.children[s + 3]),
+        ];
+        if !clip.iter().all(|v| v.is_finite()) {
+            return Err(PlanError::protocol("pseudo-clip-non-finite"));
+        }
+        Some(clip)
+    } else {
+        None
+    };
     Ok(NodeRow {
         parent: row[0] as i32,
         child_start: row[1],
@@ -257,8 +300,10 @@ fn read_node_row(input: &PlanInput, index: usize) -> Result<NodeRow, PlanError> 
         node_id: row[3] as i32,
         style_row: row[4],
         run_row: row[5],
-        kind: row[6],
+        kind,
+        rect_flags,
         rect,
+        extra_clip,
     })
 }
 
@@ -509,6 +554,13 @@ impl<'a> Walker<'a> {
                 break;
             }
             let node = read_node_row(self.input, cur)?;
+            // Pseudo nodes are generated children (`::before` / `::after`), not
+            // DOM children: JS `subtreeExtentRect` skips them, so the M710
+            // rescue extent does not include pseudo boxes and never walks
+            // their (absent / extra-clip) child words.
+            if node.kind == NODE_KIND_PSEUDO {
+                continue;
+            }
             if let Some(r) = node.rect {
                 if r[2] > 0.0 && r[3] > 0.0 {
                     if r[0] < min_x {
@@ -541,12 +593,37 @@ impl<'a> Walker<'a> {
         let mut negative: Vec<(i64, usize, usize)> = Vec::new();
         let mut zero: Vec<usize> = Vec::new();
         let mut positive: Vec<(i64, usize, usize)> = Vec::new();
+        // Pseudo nodes join the sibling paint order as generated children: all
+        // `::before` entries precede real children and all `::after` entries
+        // follow them (adapter contract matching JS `orderPaintEntries`, where
+        // `::before` gets order `i - beforeCount` and `::after` gets
+        // `children.length + i`; with the CSR in that order the stable
+        // (z, order) sort below matches JS tie-breaking exactly).
+        let mut seen_non_pseudo = false;
+        let mut seen_after = false;
         for (order, &child_u32) in children.iter().enumerate() {
             let child_index = child_u32 as usize;
             if child_index >= self.node_count {
                 return Err(PlanError::protocol("child-index-out-of-range"));
             }
             let child = read_node_row(self.input, child_index)?;
+            if child.kind == NODE_KIND_PSEUDO {
+                let code = pseudo_code_of(child.rect_flags);
+                if code == PSEUDO_CODE_BEFORE {
+                    if seen_non_pseudo || seen_after {
+                        return Err(PlanError::protocol("pseudo-child-order-invalid"));
+                    }
+                } else if code == PSEUDO_CODE_AFTER {
+                    seen_after = true;
+                } else {
+                    return Err(PlanError::protocol("pseudo-code-invalid"));
+                }
+            } else {
+                if seen_after {
+                    return Err(PlanError::protocol("pseudo-child-order-invalid"));
+                }
+                seen_non_pseudo = true;
+            }
             let row = style_row(self.input, child.style_row as usize)?;
             let z = decode_z_index(row).map_err(|e| map_style_error(e, child.node_id))? as i64;
             if z < 0 {
@@ -584,8 +661,9 @@ impl<'a> Walker<'a> {
 
         let node = self.node_row(node_index)?;
         match node.kind {
-            0 => self.visit_element(node_index, &node, ctx),
+            NODE_KIND_ELEMENT => self.visit_element(node_index, &node, ctx),
             NODE_KIND_TEXT => self.visit_text_node(&node, ctx),
+            NODE_KIND_PSEUDO => self.visit_pseudo(&node, ctx),
             _ => Err(PlanError::protocol("unknown-node-kind")),
         }
     }
@@ -647,15 +725,17 @@ impl<'a> Walker<'a> {
     /// `resolveTransformOriginPx` (origin px). Under feature `abi-v2` the
     /// transform slice comes from the UST1 transforms table unless a legacy
     /// `set_transforms` call overrode it after `set_side_tables`.
-    fn resolve_transform(
+    fn resolve_transform_box(
         &self,
         node: &NodeRow,
         style: &DecodedStyle,
+        box_rect: Option<[f64; 4]>,
+        ignore_baked: bool,
     ) -> Result<Option<ResolvedTransform>, PlanError> {
         let Some(tref) = style.transform_ref else {
             return Ok(None);
         };
-        let (w, h) = match node.rect {
+        let (w, h) = match box_rect {
             Some(rect) => (rect[2], rect[3]),
             None => (0.0, 0.0),
         };
@@ -676,8 +756,9 @@ impl<'a> Walker<'a> {
                 return match resolve_ust1_transform(row) {
                     Ok(decoded) => Ok(Some(ResolvedTransform {
                         matrix: decoded.resolve_matrix(w, h),
+                        origin_axes: decoded.origin,
                         origin_px: decoded.resolve_origin_px(w, h),
-                        baked_shift: decoded.baked_shift,
+                        baked_shift: if ignore_baked { None } else { decoded.baked_shift },
                     })),
                     Err(RowResolveError::Unsupported)
                     | Err(RowResolveError::UnsupportedCode(_)) => Err(PlanError::Unsupported {
@@ -705,8 +786,9 @@ impl<'a> Walker<'a> {
             decode_transform(&rows[base..base + TRANSFORM_STRIDE_U32]).map_err(PlanError::protocol)?;
         Ok(Some(ResolvedTransform {
             matrix: decoded.resolve_matrix(w, h),
+            origin_axes: decoded.origin,
             origin_px: decoded.resolve_origin_px(w, h),
-            baked_shift: decoded.baked_shift,
+            baked_shift: if ignore_baked { None } else { decoded.baked_shift },
         }))
     }
 
@@ -1004,7 +1086,7 @@ impl<'a> Walker<'a> {
             let Ok(node) = read_node_row(self.input, index) else {
                 continue;
             };
-            if node.kind == 0 {
+            if node.kind == NODE_KIND_ELEMENT || node.kind == NODE_KIND_PSEUDO {
                 if let Ok(row) = style_row(self.input, node.style_row as usize) {
                     for word in [crate::WORD_FILTER_REF, crate::WORD_BACKDROP_FILTER_REF] {
                         let value = row[word];
@@ -1017,6 +1099,11 @@ impl<'a> Walker<'a> {
             }
             if triggered {
                 break;
+            }
+            // Pseudo nodes have no children (their child words may hold the
+            // extra descriptor clip rect); never walk them as child indices.
+            if node.kind == NODE_KIND_PSEUDO {
+                continue;
             }
             if let Ok(children) = self.node_children(&node) {
                 stack.extend(children.iter().map(|&c| c as usize));
@@ -1043,7 +1130,7 @@ impl<'a> Walker<'a> {
             });
         }
         let gradient = self.resolve_gradient(node, &style)?;
-        let transform = self.resolve_transform(node, &style)?;
+        let transform = self.resolve_transform_box(node, &style, node.rect, false)?;
         #[cfg(feature = "abi-v2")]
         let clip_shape = self.resolve_clip_shape(node, &style)?;
         #[cfg(feature = "abi-v2")]
@@ -1179,6 +1266,329 @@ impl<'a> Walker<'a> {
         Ok(())
     }
 
+    /// Pseudo-element visit (`::before` / `::after` tree node kind 2),
+    /// mirroring JS `visitPseudo` + `emitPseudoContent`: the pseudo style row
+    /// drives the element box paint path (background / border / gradient /
+    /// shadow / clip shape / backgroundLayers / filters / backdrop), then the
+    /// pseudo content run chain emits GLYPH items with the pseudo local matrix
+    /// or, when no glyph paints and the content is non-empty, one placeholder
+    /// BOX item (role 8). All items emitted for the pseudo carry its pseudo
+    /// code in item row word 68; the placeholder also sets word 69.
+    fn visit_pseudo(&mut self, node: &NodeRow, ctx: &WalkCtx) -> Result<(), PlanError> {
+        let style = self.decode_node_style(node)?;
+        if style.display_none {
+            return Ok(());
+        }
+        let flags = node.rect_flags;
+        if flags & PSEUDO_FLAG_DECORATION != 0 {
+            return Err(PlanError::Unsupported {
+                feature: crate::FEATURE_PSEUDO_DECORATION,
+                node: node.node_id,
+            });
+        }
+        if flags & PSEUDO_FLAG_SELECTION != 0 {
+            return Err(PlanError::Unsupported {
+                feature: crate::FEATURE_PSEUDO_SELECTION,
+                node: node.node_id,
+            });
+        }
+        if flags & PSEUDO_FLAG_TEXT_GRADIENT != 0 {
+            return Err(PlanError::Unsupported {
+                feature: crate::FEATURE_PSEUDO_TEXT_GRADIENT,
+                node: node.node_id,
+            });
+        }
+        if let Some(feature) = style.side_ref_feature {
+            return Err(PlanError::Unsupported {
+                feature,
+                node: node.node_id,
+            });
+        }
+        let gradient = self.resolve_gradient(node, &style)?;
+        let origin_index = node.parent as usize;
+        let origin = self.node_row(origin_index)?;
+        // JS `entry.layoutBox !== null ? entry.layoutBox : originRect`: a
+        // pseudo node without its own rect falls back to the origin layout rect.
+        let rect_opt = node.rect.or(origin.rect);
+        // JS `elementLocalTransform(originNode, style, rect, true)`: percent
+        // translate resolves against the pseudo rect and the layout-baked
+        // transform shift is never applied to pseudo-elements.
+        let transform = self.resolve_transform_box(node, &style, rect_opt, true)?;
+        #[cfg(feature = "abi-v2")]
+        let clip_shape = self.resolve_clip_shape(node, &style)?;
+        #[cfg(feature = "abi-v2")]
+        let shadow = self.resolve_shadow(node, &style)?;
+        #[cfg(feature = "abi-v2")]
+        let background_layers = self.resolve_background_layers(node, &style)?;
+        #[cfg(feature = "abi-v2")]
+        let filter_blur = self.resolve_filters(node, &style)?;
+        #[cfg(feature = "abi-v2")]
+        let backdrop_blur = self.resolve_backdrop_filters(node, &style)?;
+        #[cfg(feature = "abi-v2")]
+        let text_extras = self.resolve_text_extras(node, &style)?;
+        #[cfg(feature = "abi-v2")]
+        if style.opacity < 1.0 && (filter_blur.is_some() || backdrop_blur.is_some()) {
+            if matches!(rect_opt, Some(r) if r[2] > 0.0 && r[3] > 0.0) {
+                return Err(PlanError::Unsupported {
+                    feature: crate::FEATURE_GROUP_ISOLATION,
+                    node: node.node_id,
+                });
+            }
+        }
+        let Some(rect) = rect_opt else {
+            return Ok(());
+        };
+        if !(rect[2] > 0.0) || !(rect[3] > 0.0) {
+            return Ok(());
+        }
+        let node_id = if node.node_id >= 0 { node.node_id } else { -1 };
+        let code = pseudo_code_of(flags);
+        let opacity = clamp01(ctx.opacity * style.opacity);
+        let (matrix, transform_origin, origin_axes) = match transform.as_ref() {
+            Some(t) => (t.matrix, t.origin_px, t.origin_axes),
+            None => (IDENTITY_MATRIX, None, None),
+        };
+        let mut clip_screen_opt = clip_screen(&ctx.clip_layout, &self.input.viewport);
+        if let Some(extra) = node.extra_clip {
+            let extra_screen = to_screen_rect(&extra, &self.input.viewport);
+            clip_screen_opt = Some(match clip_screen_opt {
+                Some(c) => intersect_rect(c, extra_screen),
+                None => extra_screen,
+            });
+        }
+        let screen = to_screen_rect(&rect, &self.input.viewport);
+        let item_start = self.items.len();
+        if rect_intersects_clip(&screen, &clip_screen_opt) {
+            #[cfg(feature = "abi-v2")]
+            let paint_item_start = self.items.len();
+            #[cfg(feature = "abi-v2")]
+            let extras = PaintExtras {
+                shadows: shadow.as_ref().map(|(sref, row)| {
+                    (row.box_layers.as_slice(), (*sref - 1) as f64)
+                }),
+                bg_layers: background_layers.as_ref().map(|(_, layers)| layers.as_slice()),
+                backdrop_blur,
+                filter_blur,
+            };
+            #[cfg(not(feature = "abi-v2"))]
+            let extras = PaintExtras {
+                _marker: core::marker::PhantomData,
+            };
+            self.paint_box_surface(
+                node_id,
+                &style,
+                &rect,
+                &screen,
+                &clip_screen_opt,
+                opacity,
+                gradient.as_ref(),
+                &matrix,
+                transform_origin,
+                &extras,
+            );
+            #[cfg(feature = "abi-v2")]
+            if let Some(shape) = clip_shape.as_ref() {
+                for item in &mut self.items[paint_item_start..] {
+                    item.clip_shape = Some(shape.clone());
+                }
+            }
+        }
+        let has_content = (flags & PSEUDO_FLAG_CONTENT) != 0;
+        let has_runs = node.run_row != RUN_ROW_NONE;
+        if has_content || has_runs {
+            #[cfg(feature = "abi-v2")]
+            let run_extras = EmitRunExtras {
+                text_stroke: text_extras
+                    .as_ref()
+                    .and_then(|extras| extras.text_stroke.map(|(width, color)| Stroke { width, color })),
+                text_fill: text_extras.as_ref().and_then(|extras| extras.text_fill_color),
+                text_shadow: shadow
+                    .as_ref()
+                    .map(|(_, row)| row.text_layers.as_slice())
+                    .unwrap_or(&[]),
+            };
+            #[cfg(not(feature = "abi-v2"))]
+            let run_extras = EmitRunExtras {
+                text_stroke: None,
+                text_fill: None,
+                _marker: core::marker::PhantomData,
+            };
+            self.emit_pseudo_content(
+                node,
+                &style,
+                &rect,
+                &clip_screen_opt,
+                opacity,
+                &matrix,
+                origin_axes,
+                node_id,
+                &run_extras,
+                has_content,
+            )?;
+        }
+        for item in &mut self.items[item_start..] {
+            item.pseudo = code;
+        }
+        Ok(())
+    }
+
+    /// Pseudo content emission (JS `emitPseudoContent`): the pseudo content
+    /// box (`contentBoxRect`: border box inset by border + padding widths)
+    /// anchors the content runs. When the run chain carries at least one
+    /// paintable glyph the GLYPH items are emitted (run/glyph culling, run and
+    /// glyph colors, stroke / text-shadow fallbacks from the pseudo style
+    /// row, pseudo local matrix); otherwise a non-empty content emits one
+    /// placeholder BOX item (role 8, `placeholder` marker) using the pseudo
+    /// border-box radii and the style color (or text-fill override) scaled by
+    /// opacity.
+    #[allow(clippy::too_many_arguments)]
+    fn emit_pseudo_content(
+        &mut self,
+        node: &NodeRow,
+        style: &DecodedStyle,
+        rect: &[f64; 4],
+        clip_screen_opt: &Option<[f64; 4]>,
+        opacity: f64,
+        matrix: &Matrix6,
+        origin_axes: Option<[OriginAxis; 2]>,
+        node_id: i32,
+        run_extras: &EmitRunExtras<'_>,
+        content_present: bool,
+    ) -> Result<(), PlanError> {
+        if style.padding_non_px {
+            return Err(PlanError::Unsupported {
+                feature: crate::FEATURE_PSEUDO_CONTENT_BOX_UNIT,
+                node: node_id,
+            });
+        }
+        let content_rect = content_box_rect(rect, style);
+        let input = self.input;
+        let runs = input.runs;
+        let glyphs = input.glyphs;
+        let run_count = runs.len() / RUN_STRIDE_U32;
+        let glyph_total = glyphs.len() / GLYPH_STRIDE_U32;
+        if node.run_row != RUN_ROW_NONE {
+            let mut total_glyphs = 0usize;
+            let mut cursor = node.run_row as usize;
+            let mut steps = 0usize;
+            loop {
+                if cursor >= run_count {
+                    return Err(PlanError::protocol("run-row-out-of-range"));
+                }
+                steps += 1;
+                if steps > run_count {
+                    return Err(PlanError::protocol("run-chain-cycle"));
+                }
+                let run_base = cursor * RUN_STRIDE_U32;
+                let run = &runs[run_base..run_base + RUN_STRIDE_U32];
+                let glyph_start = run[4] as usize;
+                let glyph_count = run[5] as usize;
+                let glyph_end = glyph_start as u64 + glyph_count as u64;
+                if glyph_end > glyph_total as u64 {
+                    return Err(PlanError::protocol("glyph-range-out-of-bounds"));
+                }
+                let glyphs_slice = &glyphs
+                    [glyph_start * GLYPH_STRIDE_U32..(glyph_end as usize) * GLYPH_STRIDE_U32];
+                if resolve_run_rect(run, glyphs_slice, Some(content_rect))?.is_some() {
+                    total_glyphs += count_paintable_glyphs(glyphs_slice);
+                }
+                let next = run[RUN_NEXT_OFFSET];
+                if next == RUN_ROW_NONE {
+                    break;
+                }
+                cursor = next as usize;
+            }
+            if total_glyphs > 0 {
+                let base_style_color = style.color;
+                let mut cursor = node.run_row as usize;
+                let mut steps = 0usize;
+                loop {
+                    if cursor >= run_count {
+                        return Err(PlanError::protocol("run-row-out-of-range"));
+                    }
+                    steps += 1;
+                    if steps > run_count {
+                        return Err(PlanError::protocol("run-chain-cycle"));
+                    }
+                    let run_base = cursor * RUN_STRIDE_U32;
+                    let run = &runs[run_base..run_base + RUN_STRIDE_U32];
+                    let glyph_start = run[4] as usize;
+                    let glyph_count = run[5] as usize;
+                    let glyph_end = glyph_start as u64 + glyph_count as u64;
+                    if glyph_end > glyph_total as u64 {
+                        return Err(PlanError::protocol("glyph-range-out-of-bounds"));
+                    }
+                    let glyphs_slice = &glyphs
+                        [glyph_start * GLYPH_STRIDE_U32..(glyph_end as usize) * GLYPH_STRIDE_U32];
+                    emit_run(
+                        &mut self.items,
+                        input,
+                        Some(content_rect),
+                        run,
+                        glyphs_slice,
+                        opacity,
+                        base_style_color,
+                        node_id,
+                        clip_screen_opt,
+                        run_extras,
+                        matrix,
+                        #[cfg(feature = "abi-v2")]
+                        &mut self.text_shadows,
+                    )?;
+                    let next = run[RUN_NEXT_OFFSET];
+                    if next == RUN_ROW_NONE {
+                        break;
+                    }
+                    cursor = next as usize;
+                }
+                return Ok(());
+            }
+        }
+        if !content_present {
+            return Ok(());
+        }
+        let screen = to_screen_rect(&content_rect, &input.viewport);
+        if !rect_intersects_clip(&screen, clip_screen_opt) {
+            return Ok(());
+        }
+        let box_radius = resolve_box_radii(style, rect);
+        let mut fill = run_extras.text_fill.unwrap_or(style.color);
+        fill[3] = clamp01(fill[3] * opacity);
+        let placeholder_origin = origin_axes
+            .map(|axes| resolve_origin_axes_px(&axes, content_rect[2], content_rect[3]));
+        self.items.push(Item {
+            kind: KIND_BOX,
+            role: ROLE_CODE_PSEUDO_CONTENT,
+            node_id,
+            rect: screen,
+            matrix: *matrix,
+            transform_origin: placeholder_origin,
+            radius: box_radius,
+            radius_y: None,
+            color: fill,
+            border_color: crate::TRANSPARENT,
+            border_width: 0.0,
+            clip_rect: *clip_screen_opt,
+            texture_ref: None,
+            tex_or_atlas_page: 0.0,
+            glyph_uvs: None,
+            uv_rect: None,
+            aux_handle: -1.0,
+            flags: 0,
+            opacity,
+            extra: [0.0; 4],
+            border_widths: None,
+            a_extra: None,
+            border_style: None,
+            text_stroke: None,
+            #[cfg(feature = "abi-v2")]
+            clip_shape: None,
+            pseudo: 0,
+            placeholder: true,
+        });
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn emit_gradient_item(
         &mut self,
@@ -1269,6 +1679,8 @@ impl<'a> Walker<'a> {
             text_stroke: None,
             #[cfg(feature = "abi-v2")]
             clip_shape: None,
+            pseudo: 0,
+            placeholder: false,
         });
     }
 
@@ -1338,6 +1750,8 @@ impl<'a> Walker<'a> {
             text_stroke: None,
             #[cfg(feature = "abi-v2")]
             clip_shape: None,
+            pseudo: 0,
+            placeholder: false,
         });
     }
 
@@ -1434,6 +1848,8 @@ impl<'a> Walker<'a> {
             border_style: None,
             text_stroke: None,
             clip_shape: None,
+            pseudo: 0,
+            placeholder: false,
         });
     }
 
@@ -1482,6 +1898,8 @@ impl<'a> Walker<'a> {
             border_style: None,
             text_stroke: None,
             clip_shape: None,
+            pseudo: 0,
+            placeholder: false,
         });
     }
 
@@ -1896,8 +2314,7 @@ impl<'a> Walker<'a> {
             emit_run(
                 &mut self.items,
                 input,
-                node,
-                ctx,
+                node.rect.or(ctx.parent_rect),
                 run,
                 glyphs_slice,
                 opacity,
@@ -1905,6 +2322,7 @@ impl<'a> Walker<'a> {
                 node_id,
                 &clip_screen_opt,
                 &run_extras,
+                &IDENTITY_MATRIX,
                 #[cfg(feature = "abi-v2")]
                 &mut self.text_shadows,
             )?;
@@ -1918,26 +2336,35 @@ impl<'a> Walker<'a> {
     }
 }
 
-/// Emit glyph items for one run row (mirrors one iteration of the JS
-/// `visitTextNode` runs loop). Run rect resolution follows JS
-/// `normalizeTextRuns`: an explicit rect (flag bit 2) is authoritative and a
-/// non-positive explicit rect drops the run; glyph bounds and the node/parent
-/// rect are fallbacks only when no explicit rect was supplied.
-#[allow(clippy::too_many_arguments)]
-fn emit_run(
-    items: &mut Vec<Item>,
-    input: &PlanInput<'_>,
-    node: &NodeRow,
-    ctx: &WalkCtx,
+/// `contentBoxRect` (M625): a border-box rect inset by the element's border
+/// and padding widths; falls back to the border box when the insets would
+/// invert it (or when there are no insets).
+fn content_box_rect(rect: &[f64; 4], style: &DecodedStyle) -> [f64; 4] {
+    let [border_top, border_right, border_bottom, border_left] = style.border_widths;
+    let [pad_top, pad_right, pad_bottom, pad_left] = style.padding_widths;
+    let inset_x = border_left + pad_left;
+    let inset_y = border_top + pad_top;
+    let w = rect[2] - inset_x - (border_right + pad_right);
+    let h = rect[3] - inset_y - (border_bottom + pad_bottom);
+    if w <= 0.0 || h <= 0.0 {
+        return *rect;
+    }
+    if inset_x == 0.0 && inset_y == 0.0 {
+        return *rect;
+    }
+    [rect[0] + inset_x, rect[1] + inset_y, w, h]
+}
+
+/// Shared run rect resolution for `emit_run` / the pseudo content glyph
+/// pre-count: an explicit rect (flag bit 2) is authoritative (non-finite
+/// fails closed; non-positive drops the run); glyph bounds and `fallback` are
+/// used only without the flag. `None` means the run is dropped (JS
+/// `normalizeTextRuns` continues).
+fn resolve_run_rect(
     run: &[u32],
     glyphs_slice: &[u32],
-    opacity: f64,
-    base_style_color: [f64; 4],
-    node_id: i32,
-    clip_screen_opt: &Option<[f64; 4]>,
-    extras: &EmitRunExtras<'_>,
-    #[cfg(feature = "abi-v2")] text_shadow_rows: &mut Vec<f32>,
-) -> Result<(), PlanError> {
+    fallback: Option<[f64; 4]>,
+) -> Result<Option<[f64; 4]>, PlanError> {
     let run_rect_raw = [
         f32_bits_to_f64(run[0]),
         f32_bits_to_f64(run[1]),
@@ -1954,14 +2381,60 @@ fn emit_run(
     } else if let Some(bounds) = bounds_of_glyphs(glyphs_slice) {
         Some(bounds)
     } else {
-        node.rect.or(ctx.parent_rect)
+        fallback
     };
-    let Some(run_rect) = run_rect else {
-        return Ok(());
-    };
-    if !(run_rect[2] > 0.0) || !(run_rect[3] > 0.0) {
-        return Ok(());
+    match run_rect {
+        Some(r) if r[2] > 0.0 && r[3] > 0.0 => Ok(Some(r)),
+        _ => Ok(None),
     }
+}
+
+/// Count glyphs JS `normalizeGlyph` would keep in a run (finite rect with
+/// positive size); feeds the pseudo content `totalGlyphs` branch choice.
+fn count_paintable_glyphs(glyphs_slice: &[u32]) -> usize {
+    let count = glyphs_slice.len() / GLYPH_STRIDE_U32;
+    let mut paintable = 0usize;
+    for g in 0..count {
+        let base = g * GLYPH_STRIDE_U32;
+        let rect = [
+            f32_bits_to_f64(glyphs_slice[base]),
+            f32_bits_to_f64(glyphs_slice[base + 1]),
+            f32_bits_to_f64(glyphs_slice[base + 2]),
+            f32_bits_to_f64(glyphs_slice[base + 3]),
+        ];
+        if rect.iter().all(|v| v.is_finite()) && rect[2] > 0.0 && rect[3] > 0.0 {
+            paintable += 1;
+        }
+    }
+    paintable
+}
+
+/// Emit glyph items for one run row (mirrors one iteration of the JS
+/// `visitTextNode` / `emitPseudoContent` runs loop). Run rect resolution
+/// follows JS `normalizeTextRuns`: an explicit rect (flag bit 2) is
+/// authoritative and a non-positive explicit rect drops the run; glyph bounds
+/// and the supplied fallback rect are fallbacks only when no explicit rect was
+/// supplied. `matrix` is the item matrix (`IDENTITY_MATRIX` for text nodes,
+/// the pseudo local matrix for pseudo content).
+#[allow(clippy::too_many_arguments)]
+fn emit_run(
+    items: &mut Vec<Item>,
+    input: &PlanInput<'_>,
+    fallback_rect: Option<[f64; 4]>,
+    run: &[u32],
+    glyphs_slice: &[u32],
+    opacity: f64,
+    base_style_color: [f64; 4],
+    node_id: i32,
+    clip_screen_opt: &Option<[f64; 4]>,
+    extras: &EmitRunExtras<'_>,
+    matrix: &Matrix6,
+    #[cfg(feature = "abi-v2")] text_shadow_rows: &mut Vec<f32>,
+) -> Result<(), PlanError> {
+    let run_flags = run[6];
+    let Some(run_rect) = resolve_run_rect(run, glyphs_slice, fallback_rect)? else {
+        return Ok(());
+    };
     let run_screen = to_screen_rect(&run_rect, &input.viewport);
     if !rect_intersects_clip(&run_screen, clip_screen_opt) {
         return Ok(());
@@ -2101,8 +2574,9 @@ fn emit_run(
             node_id,
             rect: glyph_screen,
             // JS `visitTextNode` emits glyph items with IDENTITY_MATRIX and
-            // `emitItem` never attaches a transformOrigin token to GLYPH kind.
-            matrix: IDENTITY_MATRIX,
+            // `emitItem` never attaches a transformOrigin token to GLYPH kind;
+            // pseudo content passes the pseudo local matrix here instead.
+            matrix: *matrix,
             transform_origin: None,
             radius: [0.0; 4],
             radius_y: None,
@@ -2124,6 +2598,8 @@ fn emit_run(
             text_stroke,
             #[cfg(feature = "abi-v2")]
             clip_shape: None,
+            pseudo: 0,
+            placeholder: false,
         });
         #[cfg(feature = "abi-v2")]
         if !extras.text_shadow.is_empty() {
@@ -2245,6 +2721,10 @@ fn build_plan_inner<'a>(
             text_shadows: Vec::new(),
         });
     }
+    // Pass 1: per-row structural validation (node kind, ranges, pseudo flag
+    // encoding). Pseudo nodes carry no children CSR range; with the extra clip
+    // flag their child words address 4 f32-bit clip words in the children
+    // array instead.
     for i in 0..node_count {
         let row = read_node_row(input, i)?;
         if i == 0 {
@@ -2257,14 +2737,7 @@ fn build_plan_inner<'a>(
         if row.style_row as usize >= style_count {
             return Err(PlanError::protocol("style-row-out-of-range"));
         }
-        let start = row.child_start as u64;
-        let end = start + row.child_count as u64;
-        if end > input.children.len() as u64 {
-            return Err(PlanError::protocol("children-range-out-of-bounds"));
-        }
-        let start = start as usize;
-        let end = end as usize;
-        if row.kind > NODE_KIND_TEXT {
+        if row.kind > NODE_KIND_PSEUDO {
             return Err(PlanError::protocol("unknown-node-kind"));
         }
         if row.run_row != RUN_ROW_NONE
@@ -2272,10 +2745,60 @@ fn build_plan_inner<'a>(
         {
             return Err(PlanError::protocol("run-row-out-of-range"));
         }
+        if row.kind == NODE_KIND_PSEUDO {
+            let flags = row.rect_flags;
+            if flags & !PSEUDO_FLAGS_KNOWN != 0 {
+                return Err(PlanError::protocol("pseudo-flags-invalid"));
+            }
+            let code = pseudo_code_of(flags);
+            if code != PSEUDO_CODE_BEFORE && code != PSEUDO_CODE_AFTER {
+                return Err(PlanError::protocol("pseudo-code-invalid"));
+            }
+            if flags & PSEUDO_FLAG_EXTRA_CLIP != 0 {
+                if row.child_count != 4 {
+                    return Err(PlanError::protocol("pseudo-clip-out-of-bounds"));
+                }
+            } else if row.child_start != 0 || row.child_count != 0 {
+                return Err(PlanError::protocol("pseudo-node-has-children"));
+            }
+            continue;
+        }
+        let start = row.child_start as u64;
+        let end = start + row.child_count as u64;
+        if end > input.children.len() as u64 {
+            return Err(PlanError::protocol("children-range-out-of-bounds"));
+        }
+        let start = start as usize;
+        let end = end as usize;
         for &child in &input.children[start..end] {
             if child as usize >= node_count {
                 return Err(PlanError::protocol("child-index-out-of-range"));
             }
+        }
+    }
+    // Pass 2: pseudo origin constraints. A pseudo node's parent is its origin
+    // element; the origin must be an element with the same node id and list
+    // the pseudo in its children CSR (paint order is carried by that list).
+    for i in 0..node_count {
+        let row = read_node_row(input, i)?;
+        if row.kind != NODE_KIND_PSEUDO {
+            continue;
+        }
+        if row.parent < 0 {
+            return Err(PlanError::protocol("pseudo-origin-invalid"));
+        }
+        let parent = read_node_row(input, row.parent as usize)?;
+        if parent.kind != NODE_KIND_ELEMENT {
+            return Err(PlanError::protocol("pseudo-origin-invalid"));
+        }
+        if row.node_id != parent.node_id {
+            return Err(PlanError::protocol("pseudo-origin-node-id-mismatch"));
+        }
+        let start = parent.child_start as u64;
+        let end = start + parent.child_count as u64;
+        let listed = (start..end).any(|k| input.children[k as usize] as usize == i);
+        if !listed {
+            return Err(PlanError::protocol("pseudo-not-in-origin-children"));
         }
     }
 
@@ -2479,6 +3002,8 @@ pub fn write_item_row(item: &Item, out: &mut Vec<f32>) {
         }
         None => set(ITEM_OFF_RADIUS_Y_PRESENT, 0.0),
     }
+    set(ITEM_OFF_PSEUDO, item.pseudo as f64);
+    set(ITEM_OFF_PLACEHOLDER, if item.placeholder { 1.0 } else { 0.0 });
 }
 
 /// Serialize one item's transform row into the per-item matrix output table

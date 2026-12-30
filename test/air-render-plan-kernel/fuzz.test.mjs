@@ -60,6 +60,15 @@ const KNOWN_PROTOCOL_ERRORS = new Set([
   'run-chain-cycle',
   'glyph-range-out-of-bounds',
   'run-rect-non-finite',
+  'pseudo-code-invalid',
+  'pseudo-flags-invalid',
+  'pseudo-origin-invalid',
+  'pseudo-origin-node-id-mismatch',
+  'pseudo-node-has-children',
+  'pseudo-not-in-origin-children',
+  'pseudo-child-order-invalid',
+  'pseudo-clip-out-of-bounds',
+  'pseudo-clip-non-finite',
 ]);
 
 function makeRng(seed) {
@@ -474,7 +483,7 @@ function assertFailClosed(result, label) {
     );
   } else if (result.status === STATUS_UNSUPPORTED_FEATURE) {
     assert.ok(
-      result.unsupportedFeature >= 1 && result.unsupportedFeature <= 15,
+      result.unsupportedFeature >= 1 && result.unsupportedFeature <= 28,
       `${label}: unsupported feature code ${result.unsupportedFeature}`,
     );
     assert.equal(result.protocolError, '', `${label}: unsupported feature carries no protocol error`);
