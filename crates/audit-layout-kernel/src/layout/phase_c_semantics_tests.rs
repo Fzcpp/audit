@@ -128,6 +128,7 @@ fn text_node_with_advances(
         text: Some(text.to_string()),
         text_offset: Some(0),
         advances: Some(advances.to_vec()),
+        soft_hyphen_advance: None,
         line_ascent: ascent,
         line_box_height: line_h,
         advance_only: false,

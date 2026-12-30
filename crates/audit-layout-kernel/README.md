@@ -116,9 +116,32 @@ node --test test/kernel/*.test.mjs test/air-layout/*.test.mjs
 
 Provenance (size/SHA-256 are informational, not pinned in tests):
 
-- Default `dist/audit_layout_kernel.wasm` (M247 rebuild after aligned
-  sticky/pseudo word buffers): `1,015,696 B`, SHA-256
-  `343763df1c6984a38f7738ba41cbd3dd30e9e5702877a58b3dfb75d8f7260324`,
+- Default `dist/audit_layout_kernel.wasm` (M271 rebuild after the text-gap
+  work: soft-hyphen line-end replacement, text-align justify expansion,
+  ellipsis provider-glyph contract): `1,021,470 B`, SHA-256
+  `11f74d413e8fed3760e4dbf5d0554d0996733563e798148a43f2c77084994566`,
+  0 imports, 34 `air_layout_*` functions / 37 exports (deterministic rebuild
+  verified byte-identical from a clean target directory).
+- M247 rebuild after aligned sticky/pseudo word buffers: `1,015,696 B`,
+  SHA-256 `343763df1c6984a38f7738ba41cbd3dd30e9e5702877a58b3dfb75d8f7260324`,
   0 imports, 34 `air_layout_*` functions / 37 exports.
 - M242 baseline (`abi-v3` 42-function S5-2a stage): `1,015,999 B`, SHA-256
   `8e437afc...2eb9f7`.
+
+## M271 text gaps (export surfaces stay frozen 34/40/44)
+
+All three gaps are encoded through existing inputs/outputs — no new wasm
+export, no stride change; the 64 B `LayoutGlyphRow` keeps its layout
+(`reserved0` at offset 56 is now the defined `justify_extra` f32 bits,
+`V2_ABI_GLYPH_OFF_JUSTIFY_EXTRA`).
+
+| Gap | Input / authority | Output encoding |
+| --- | --- | --- |
+| Soft hyphen U+00AD line-end replacement | UAX #14 BA break after U+00AD (`text.rs`/`inline.rs`); provider FontChain U+002D advance (`V2TextInput::soft_hyphen_advance`, internal; FontChain only, no guessed em) | `LINE_FLAG_SOFT_HYPHEN` (1<<4) on the soft-wrapped line; line `w` includes the hyphen advance; glyph row for the trailing U+00AD slot: `code_point = U+002D`, `V2_ABI_GLYPH_FLAG_SOFT_HYPHEN` (1<<7), `advance` = hyphen advance, `face_slot` resolved for U+002D, source U+00AD `char_start/end` + byte range. Fail-safe: no provider metric → hidden zero-width, no flag; `content + hyphen > limit` (JS M748) rejects the breakpoint and keeps the segment on one line; paragraph-end/hard-break soft hyphens never render. |
+| `text-align: justify` | CSS Text 3 §7.3; typed style `textAlign` enum `justify` (align kind 3); expandable points are U+0020 space units only | `LINE_FLAG_JUSTIFY` (1<<3) on each soft-wrapped non-last line; line `w` = justified box width; glyph rows keep base `advance`, put `justify_extra` f32 bits in `reserved0` (offset 56) and expand `x` (`x[i+1] = x[i] + advance[i] + justify_extra[i]`; JS `glyph.justifyExtra` parity). Last line, hard-break lines and space-less lines are not stretched. |
+| Ellipsis flag / metric authority (M253 S2c) | layout flag authority + provider ellipsis glyph authority: provider FontChain U+2026 advance & face (or legacy AIRS field 18 hint) | `FLAG_ELLIPSIS` (flags_out bit4) + `LINE_FLAG_ELLIPSIS` (1<<2) + reserved virtual slot `end_char - 1`; `EMIT_GLYPHS` virtual glyph slot: `code_point = U+2026`, `V2_ABI_GLYPH_FLAG_ELLIPSIS` (1<<1), `advance` = provider U+2026 advance, `face_slot` resolved for U+2026, empty byte range at the kept prefix end. No provider ellipsis glyph → fail-safe: no truncation, no flags. |
+
+Note: the JS wrapper (`src/air-layout/rust-layout.mjs`, out of this crate's
+scope) consumes `LINE_FLAG_ELLIPSIS` only; it does not yet read
+`LINE_FLAG_JUSTIFY` / `LINE_FLAG_SOFT_HYPHEN` or glyph `justify_extra` (line
+geometry already flows through `LineBox` width/x).

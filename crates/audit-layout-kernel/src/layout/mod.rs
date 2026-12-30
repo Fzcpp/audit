@@ -1093,7 +1093,7 @@ mod tests {
             touched: Vec::new(),
             count: 0,
         };
-        lines.insert(1, vec![LineBox { start: 0, end: 1, x: 0.0, width: 1.0, baseline: 2.0 }]);
+        lines.insert(1, vec![LineBox { start: 0, end: 1, x: 0.0, width: 1.0, baseline: 2.0, ..LineBox::default() }]);
         lines.append(2, Vec::new());
         lines.insert(1, Vec::new());
         lines.append(2, vec![LineBox::default()]);

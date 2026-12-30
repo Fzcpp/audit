@@ -23,10 +23,23 @@ pub(super) const NO_BREAK_AFTER: &str = "（［｛〈《「『【〔〖〘〚｢
 pub(super) fn can_break_between(prev: char, cur: char) -> bool {
     if prev.is_whitespace() || cur.is_whitespace() { return true; }
     if NO_BREAK_BEFORE.contains(cur) || NO_BREAK_AFTER.contains(prev) { return false; }
+    // UAX #14 BA：软连字符 U+00AD 之后可断（行内保持隐藏零宽，软折行行尾替换为
+    // 可见连字符 U+002D）。之前断行只在 CJK 前一并放开（与 JS canBreakAtBoundary
+    // 的 isCjkBreakCodePoint(left) 一致）。
+    if prev == '\u{ad}' { return true; }
     if prev == '-' || prev == '/' { return true; }
     is_cjk(prev) || is_cjk(cur)
 }
+/// M271: 单元附加语义（justify 展开点 / 软连字符行尾替换）。
+#[derive(Clone, Copy, Default)]
+pub(super) struct UnitTail {
+    pub(super) justify_space: bool,
+    pub(super) soft_hyphen: bool,
+    pub(super) soft_hyphen_advance: Option<f32>,
+}
+
 /// 把一段字符区间做成一个行内单元。
+#[allow(clippy::too_many_arguments)]
 pub(super) fn push_unit(
     items: &mut Vec<InlineItem>,
     template: &InlineItem,
@@ -38,6 +51,7 @@ pub(super) fn push_unit(
     first_width: f32,
     space: bool,
     strut: f32,
+    tail: UnitTail,
 ) {
     let mut unit = template.clone();
     unit.run = Some(run);
@@ -49,6 +63,9 @@ pub(super) fn push_unit(
     }
     unit.space = space;
     unit.is_space = space;
+    unit.justify_space = tail.justify_space;
+    unit.soft_hyphen = tail.soft_hyphen;
+    unit.soft_hyphen_advance = tail.soft_hyphen_advance;
     // 纯空白段没有墨迹，但它的行内盒照样参与行盒增长：按 line-height（strut）算。
     // 按字身 content area 算的话，font-size:96px / line-height:.84 的标题行盒会从
     // 80.64 涨到 108.3——真实页面里 h1 与 span 之间的换行缩进就是一个纯空白段。
@@ -343,6 +360,18 @@ mod tests {
         // ‘“ 在旧表缺项时曾可断行（prev 非 CJK、cur CJK 即放行）；现显式禁止。
         assert!(!can_break_between('‘', '汉'));
         assert!(!can_break_between('“', '汉'));
+    }
+
+    #[test]
+    fn soft_hyphen_is_a_break_after_opportunity() {
+        // UAX #14 BA: break after U+00AD (the hyphen stays hidden unless it ends a soft wrap).
+        assert!(can_break_between('\u{ad}', 'b'));
+        assert!(can_break_between('\u{ad}', '中'));
+        // Never a break before U+00AD after a Latin letter; CJK before it is a normal CJK break.
+        assert!(!can_break_between('a', '\u{ad}'));
+        assert!(can_break_between('中', '\u{ad}'));
+        // Prohibit-line-start still wins over the break-after rule.
+        assert!(!can_break_between('\u{ad}', '。'));
     }
 
     #[test]

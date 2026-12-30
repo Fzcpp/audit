@@ -62,6 +62,10 @@ where
     }
 }
 
+fn is_zero_f32(value: &f32) -> bool {
+    *value == 0.0
+}
+
 fn de_finite_vec_f32<'de, D>(d: D) -> Result<Option<Vec<f32>>, D::Error>
 where
     D: Deserializer<'de>,
@@ -183,6 +187,11 @@ pub enum InlineEntry {
         /// 逐字符步进（按字符边界切，与 Array.from(text) 对齐）：断行只用它，内核不碰字体。
         #[serde(default, deserialize_with = "de_finite_vec_f32")]
         advances: Option<Vec<f32>>,
+        /// Provider-measured hyphen advance (px, U+002D metric at the run's font
+        /// size) used for the U+00AD soft-hyphen line-end replacement. `None`
+        /// fails safe: U+00AD stays a hidden zero-width placeholder on every line.
+        #[serde(default, deserialize_with = "de_finite_opt_f32", rename = "softHyphenAdvance")]
+        soft_hyphen_advance: Option<f32>,
         /// 按实际 line-height 量的行盒上沿与盒高（有它就直用，不再拟合半行距）。
         #[serde(default, deserialize_with = "de_finite_f32", rename = "lineAscent")]
         line_ascent: f32,
@@ -321,6 +330,17 @@ pub struct LineBox {
     pub x: f32,
     pub width: f32,
     pub baseline: f32,
+    /// Soft-hyphen (U+00AD) line-end hyphen advance (px) when this line ended at
+    /// a soft wrap whose last non-space unit is a soft hyphen and the provider
+    /// measured U+002D. `width` already includes this advance. `None` = no
+    /// rendered hyphen (soft hyphen stays hidden zero-width).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub soft_hyphen: Option<f32>,
+    /// CSS Text 3 §7.3 `text-align: justify` per-space expansion distributed on
+    /// this line (0 = not justified). `width` already includes
+    /// `justify_count * justify_extra`.
+    #[serde(default, skip_serializing_if = "is_zero_f32")]
+    pub justify_extra: f32,
 }
 
 #[derive(Debug, Clone, Serialize)]

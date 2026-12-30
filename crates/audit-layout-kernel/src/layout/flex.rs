@@ -1478,6 +1478,8 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                                     x: bx + align_offset(width),
                                     width,
                                     baseline: by + anon.base_ascent,
+                                    soft_hyphen: None,
+                                    justify_extra: 0.0,
                                 });
                             }
                         } else {
@@ -1492,6 +1494,8 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                                     x: bx + align_offset(width),
                                     width,
                                     baseline: by + line_index as f32 * anon.line_height + anon.base_ascent,
+                                    soft_hyphen: None,
+                                    justify_extra: 0.0,
                                 });
                             }
                         }

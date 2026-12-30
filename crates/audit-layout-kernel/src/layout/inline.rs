@@ -2,7 +2,7 @@
 use super::*;
 
 use super::block::{float_line_insets, FloatBox};
-use super::text::{can_break_between, push_unit};
+use super::text::{can_break_between, push_unit, UnitTail};
 
 /// M1223：非有限浮点（NaN/±Inf）归零、有限值不变；字距/advance/度量等未信任输入
 /// 经此归一后布局算术只见有限数（与 flex.rs 同口径，本文件私有副本）。
@@ -101,6 +101,8 @@ pub(super) fn can_break_between_fast(prev: char, cur: char) -> bool {
     }
     if char_is_whitespace_fast(prev) || char_is_whitespace_fast(cur) { return true; }
     if no_break_before_fast(cur) || no_break_after_fast(prev) { return false; }
+    // UAX #14 BA：软连字符 U+00AD 之后可断（与 text.rs can_break_between 同口径）。
+    if prev == '\u{ad}' { return true; }
     if prev == '-' || prev == '/' { return true; }
     is_cjk_fast(prev) || is_cjk_fast(cur)
 }
@@ -232,6 +234,12 @@ pub(super) struct InlineItem {
     pub(super) index: Option<usize>,
     /// 纯空白（折叠空格）：行首行尾要裁掉。
     pub(super) is_space: bool,
+    /// M271: 单个 U+0020 空格单元（CSS Text 3 §7.3 justify 展开点；制表符/定宽空格不是）。
+    pub(super) justify_space: bool,
+    /// M271: 单元以 U+00AD 软连字符结尾（软折行行尾可替换为可见连字符 U+002D）。
+    pub(super) soft_hyphen: bool,
+    /// M271: provider 实测的连字符 advance（px，U+002D 度量）；`None` 时 fail-safe 不替换。
+    pub(super) soft_hyphen_advance: Option<f32>,
     pub(super) width: f32,
     /// 定位用：盒顶到基线的距离（含边框/内边距，行内元素的外溢也算）。
     pub(super) ascent: f32,
@@ -309,6 +317,57 @@ fn note_vertical_cold(item: &InlineItem, item_ascent: f32, item_descent: f32, _x
     }
 }
 
+/// M271: 行收尾种类（justify 段落末行判定 / 软连字符行尾显形判定）。
+/// 0 = 段尾/文本末尾收尾，1 = 软折行（CSS Text 3 §7.3 可拉伸；行尾 U+00AD 显形连字符），
+/// 2 = 硬换行（`<br>` / pre 换行符）前收尾（段落末行，不拉伸不显形）。
+const LINE_END_PARAGRAPH: u8 = 0;
+const LINE_END_SOFT_WRAP: u8 = 1;
+const LINE_END_HARD_BREAK: u8 = 2;
+
+/// M271: 软折行候选的软连字符信息 `(hyphen_advance, trailing_space_width)`。
+/// 仅当 `current` 的最后一个非空白单元以 U+00AD 结尾且 provider 实测了 U+002D
+/// advance（`soft_hyphen_advance`）时返回 Some；`trailing_space_width` 是行尾空白
+/// 单元已计入 `used` 的宽度（preserve 模式），wrap 判定要与 JS M748 一样把显形连字符
+/// advance 计入折行宽度探针（content + hyphen > limit 时禁用该断点、整段续排）。
+#[inline]
+fn trailing_soft_hyphen(
+    current: &[usize],
+    items: &[InlineItem],
+    preserve: bool,
+    on_first: bool,
+) -> Option<(f32, f32)> {
+    let mut trailing_used = 0.0f32;
+    let mut last_content: Option<&InlineItem> = None;
+    for &slot in current.iter().rev() {
+        let Some(item) = items.get(slot) else { continue; };
+        if item.space {
+            if preserve {
+                let width = if on_first {
+                    item.first.as_ref().map(|first| first.width).unwrap_or(item.width)
+                } else {
+                    item.width
+                };
+                trailing_used = finite_or_zero(trailing_used)
+                    + finite_or_zero(item.margin_left)
+                    + finite_nonneg(width)
+                    + finite_or_zero(item.margin_right);
+            }
+            continue;
+        }
+        last_content = Some(item);
+        break;
+    }
+    let item = last_content?;
+    if !item.soft_hyphen {
+        return None;
+    }
+    let advance = item.soft_hyphen_advance?;
+    if !advance.is_finite() || advance < 0.0 {
+        return None;
+    }
+    Some((advance, trailing_used))
+}
+
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn pack_force_break(
@@ -316,6 +375,7 @@ fn pack_force_break(
     slot: usize,
     current: &mut Vec<usize>,
     lines: &mut Vec<Vec<usize>>,
+    line_kinds: &mut Vec<u8>,
     group_line_top: &mut f32,
     group_ascent: &mut f32,
     group_descent: &mut f32,
@@ -330,6 +390,7 @@ fn pack_force_break(
     }
     if !current.is_empty() {
         lines.push(std::mem::take(current));
+        line_kinds.push(LINE_END_HARD_BREAK);
         *group_line_top = finite_or_zero(*group_line_top) + finite_nonneg(*group_ascent) + finite_nonneg(*group_descent);
     }
     *group_ascent = finite_nonneg(strut_ascent);
@@ -378,6 +439,7 @@ fn pack_wrap_line(
     current: &mut Vec<usize>,
     items: &[InlineItem],
     lines: &mut Vec<Vec<usize>>,
+    line_kinds: &mut Vec<u8>,
     group_line_top: &mut f32,
     group_ascent: &mut f32,
     group_descent: &mut f32,
@@ -397,6 +459,7 @@ fn pack_wrap_line(
     }
     if !current.is_empty() {
         lines.push(std::mem::take(current));
+        line_kinds.push(LINE_END_SOFT_WRAP);
     }
     *group_line_top = finite_or_zero(*group_line_top) + finite_nonneg(*group_ascent) + finite_nonneg(*group_descent);
     *group_ascent = finite_nonneg(strut_ascent);
@@ -440,18 +503,20 @@ fn emit_space_item(
     item: &InlineItem,
     run_index: usize,
     selected_width: f32,
-    open: &Option<(usize, usize, usize, f32, f32)>,
+    justify_extra: f32,
+    open: &Option<(usize, usize, usize, f32, f32, Option<f32>)>,
     spanned: &mut Option<(usize, f32)>,
     cursor: f32,
 ) -> f32 {
-    if let Some((run_now, _, end, _, width)) = *open {
+    let justify_extra = finite_nonneg(justify_extra);
+    if let Some((run_now, _, end, _, width, _)) = *open {
         if run_now == run_index {
             let (base_end, base_width) = spanned.unwrap_or((end, width));
             // M1223：end<start 的倒序区间按 0 跨度（旧式减法在 debug 下溢 panic）；宽度非有限归零。
-            *spanned = Some((base_end.saturating_add(item.end.saturating_sub(item.start)), finite_nonneg(base_width) + finite_nonneg(selected_width)));
+            *spanned = Some((base_end.saturating_add(item.end.saturating_sub(item.start)), finite_nonneg(base_width) + finite_nonneg(selected_width) + justify_extra));
         }
     }
-    finite_or_zero(cursor) + finite_nonneg(selected_width) + finite_or_zero(item.margin_right)
+    finite_or_zero(cursor) + finite_nonneg(selected_width) + justify_extra + finite_or_zero(item.margin_right)
 }
 
 #[inline(never)]
@@ -471,7 +536,7 @@ fn push_forced_break_unit(
     strut: f32,
 ) {
     if *open && index > *start_original {
-        push_unit(items, template, run, offset, *start_original, index, finite_nonneg(*width), finite_nonneg(*first_width), *unit_space, strut);
+        push_unit(items, template, run, offset, *start_original, index, finite_nonneg(*width), finite_nonneg(*first_width), *unit_space, strut, UnitTail::default());
     }
     let mut forced = template.clone();
     forced.run = Some(run);
@@ -506,6 +571,7 @@ fn push_text_units_ascii_first_line(
     let first_advances = first_line.and_then(|first| first.advances.as_deref());
     let mut start_original = 0usize;
     let mut unit_space = false;
+    let mut unit_justify_space = false;
     let mut width = 0.0f32;
     let mut first_width = 0.0f32;
     let mut open = false;
@@ -531,22 +597,26 @@ fn push_text_units_ascii_first_line(
         });
         if ch == b'\n' && preserve {
             push_forced_break_unit(items, template, run, offset, index, &mut open, &mut width, &mut first_width, &mut start_original, &mut unit_space, &mut prev, strut);
+            unit_justify_space = false;
             continue;
         }
         let space = raw_space;
+        let justify_space = ch == b' ';
         let breakable = match prev {
             Some(previous) => ascii_can_break_between_fast(previous, ch),
             None => false,
         };
         if open && breakable {
-            push_unit(items, template, run, offset, start_original, index, width, first_width, unit_space, strut);
+            push_unit(items, template, run, offset, start_original, index, width, first_width, unit_space, strut, UnitTail { justify_space: unit_justify_space, ..UnitTail::default() });
             start_original = index;
             unit_space = space;
+            unit_justify_space = justify_space;
             width = 0.0;
             first_width = 0.0;
         } else if !open {
             start_original = index;
             unit_space = space;
+            unit_justify_space = justify_space;
             width = 0.0;
             first_width = 0.0;
         }
@@ -556,7 +626,7 @@ fn push_text_units_ascii_first_line(
         prev = Some(ch);
     }
     if open {
-        push_unit(items, template, run, offset, start_original, total, finite_nonneg(width), finite_nonneg(first_width), unit_space, strut);
+        push_unit(items, template, run, offset, start_original, total, finite_nonneg(width), finite_nonneg(first_width), unit_space, strut, UnitTail { justify_space: unit_justify_space, ..UnitTail::default() });
     }
 }
 
@@ -645,6 +715,9 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             first: None,
             index: None,
             is_space: false,
+            justify_space: false,
+            soft_hyphen: false,
+            soft_hyphen_advance: None,
             width,
             ascent: finite_or_zero(half + base_ascent),
             descent: finite_or_zero(half + (natural - base_ascent).max(0.0)),
@@ -849,6 +922,9 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             first: None,
             index: Some(kid),
             is_space: false,
+            justify_space: false,
+            soft_hyphen: false,
+            soft_hyphen_advance: None,
             width: finite_nonneg(content_w + finite_nonneg(kid_padding.horizontal()) + finite_nonneg(kid_border.horizontal())),
             ascent: finite_or_zero(finite_or_zero(margin_top) + finite_or_zero(border_ascent)),
             descent: finite_nonneg(finite_nonneg(border_box_h) - finite_or_zero(border_ascent)) + finite_nonneg(margin_bottom),
@@ -906,6 +982,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         preserve: bool,
         line_ascent: f32,
         line_box_height: f32,
+        soft_hyphen_advance: Option<f32>,
     ) {
         let mut template = self.inline_text_item(0.0, ascent, descent, strut, normal, strut_ascent);
         if line_ascent > 0.0 && line_ascent.is_finite() {
@@ -927,6 +1004,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             let bytes = text.as_bytes();
             let mut start_original = 0usize;
             let mut unit_space = false;
+            let mut unit_justify_space = false;
             let mut width = 0.0f32;
             let mut first_width = 0.0f32;
             let mut open = false;
@@ -948,21 +1026,25 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                 let advance = finite_nonneg(advances.get(index).copied().unwrap_or(0.0));
                 if ch == b'\n' && preserve {
                     push_forced_break_unit(items, &template, run, offset, index, &mut open, &mut width, &mut first_width, &mut start_original, &mut unit_space, &mut prev, strut);
+                    unit_justify_space = false;
                     continue;
                 }
                 let space = raw_space;
+                let justify_space = ch == b' ';
                 let breakable = match prev {
                     Some(previous) => ascii_can_break_between_fast(previous, ch),
                     None => false,
                 };
                 if open && breakable {
-                    push_unit(items, &template, run, offset, start_original, index, finite_nonneg(width), 0.0, unit_space, strut);
+                    push_unit(items, &template, run, offset, start_original, index, finite_nonneg(width), 0.0, unit_space, strut, UnitTail { justify_space: unit_justify_space, ..UnitTail::default() });
                     start_original = index;
                     unit_space = space;
+                    unit_justify_space = justify_space;
                     width = 0.0;
                 } else if !open {
                     start_original = index;
                     unit_space = space;
+                    unit_justify_space = justify_space;
                     width = 0.0;
                 }
                 open = true;
@@ -970,11 +1052,11 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                 prev = Some(ch);
             }
             if open {
-                push_unit(items, &template, run, offset, start_original, total, finite_nonneg(width), 0.0, unit_space, strut);
+                push_unit(items, &template, run, offset, start_original, total, finite_nonneg(width), 0.0, unit_space, strut, UnitTail { justify_space: unit_justify_space, ..UnitTail::default() });
             }
             return;
         }
-            self.push_text_units_non_ascii(items, &template, run, text, advances, first_line, offset, preserve, strut);
+            self.push_text_units_non_ascii(items, &template, run, text, advances, first_line, offset, preserve, strut, soft_hyphen_advance);
             return;
         }
         let first_advances = first_line.and_then(|first| first.advances.as_deref());
@@ -998,6 +1080,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         }
         let mut start_original = chars.first().map(|entry| entry.3).unwrap_or(0);
         let mut unit_space = chars.first().map(|entry| entry.0.is_whitespace()).unwrap_or(false);
+        let mut unit_justify_space = chars.first().map(|entry| entry.0 == ' ').unwrap_or(false);
         let mut width = 0.0f32;
         let mut first_width = 0.0f32;
         let mut open = false;
@@ -1005,7 +1088,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         for (ch, advance, first_advance, original) in &chars {
             if *ch == '\n' && preserve {
                 if open && *original > start_original {
-                    push_unit(items, &template, run, offset, start_original, *original, finite_nonneg(width), finite_nonneg(first_width), unit_space, strut);
+                    push_unit(items, &template, run, offset, start_original, *original, finite_nonneg(width), finite_nonneg(first_width), unit_space, strut, UnitTail { justify_space: unit_justify_space, soft_hyphen: prev == Some('\u{ad}'), soft_hyphen_advance });
                 }
                 let mut forced = template.clone();
                 forced.run = Some(run);
@@ -1021,22 +1104,26 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                 prev = None;
                 start_original = original + 1;
                 unit_space = false;
+                unit_justify_space = false;
                 continue;
             }
             let space = ch.is_whitespace();
+            let justify_space = *ch == ' ';
             let breakable = match prev {
                 Some(previous) => can_break_between(previous, *ch),
                 None => false,
             };
             if open && breakable {
-                push_unit(items, &template, run, offset, start_original, *original, finite_nonneg(width), finite_nonneg(first_width), unit_space, strut);
+                push_unit(items, &template, run, offset, start_original, *original, finite_nonneg(width), finite_nonneg(first_width), unit_space, strut, UnitTail { justify_space: unit_justify_space, soft_hyphen: prev == Some('\u{ad}'), soft_hyphen_advance });
                 start_original = *original;
                 unit_space = space;
+                unit_justify_space = justify_space;
                 width = 0.0;
                 first_width = 0.0;
             } else if !open {
                 start_original = *original;
                 unit_space = space;
+                unit_justify_space = justify_space;
                 width = 0.0;
                 first_width = 0.0;
             }
@@ -1046,7 +1133,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             prev = Some(*ch);
         }
         if open {
-            push_unit(items, &template, run, offset, start_original, total, finite_nonneg(width), finite_nonneg(first_width), unit_space, strut);
+            push_unit(items, &template, run, offset, start_original, total, finite_nonneg(width), finite_nonneg(first_width), unit_space, strut, UnitTail { justify_space: unit_justify_space, soft_hyphen: prev == Some('\u{ad}'), soft_hyphen_advance });
         }
     }
 
@@ -1076,11 +1163,13 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         offset: usize,
         preserve: bool,
         strut: f32,
+        soft_hyphen_advance: Option<f32>,
     ) {
         let has_first = template.first.is_some();
         let first_advances = if has_first { first_line.and_then(|first| first.advances.as_deref()) } else { None };
         let mut start_original = 0usize;
         let mut unit_space = false;
+        let mut unit_justify_space = false;
         let mut width = 0.0f32;
         let mut first_width = 0.0f32;
         let mut open = false;
@@ -1110,7 +1199,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             };
             if ch == '\n' && preserve {
                 if open && index > start_original {
-                    push_unit(items, template, run, offset, start_original, index, finite_nonneg(width), finite_nonneg(first_width), unit_space, strut);
+                    push_unit(items, template, run, offset, start_original, index, finite_nonneg(width), finite_nonneg(first_width), unit_space, strut, UnitTail { justify_space: unit_justify_space, soft_hyphen: prev == Some('\u{ad}'), soft_hyphen_advance });
                 }
                 let mut forced = template.clone();
                 forced.run = Some(run);
@@ -1126,22 +1215,28 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                 prev = None;
                 start_original = index + 1;
                 unit_space = false;
+                unit_justify_space = false;
                 continue;
             }
             let space = raw_space;
+            // M271: U+0020（含折叠为 ' ' 的可折叠空白）是 justify 展开点；NBSP/定宽空格/U+3000 不是。
+            let justify_space = ch == ' '
+                && matches!(raw_ch, ' ' | '\t' | '\n' | '\r' | '\u{b}' | '\u{c}' | '\u{85}');
             let breakable = match prev {
                 Some(previous) => if crate::layout::WASM_BODY3_FAST { can_break_between_fast(previous, ch) } else { can_break_between(previous, ch) },
                 None => false,
             };
             if open && breakable {
-                push_unit(items, template, run, offset, start_original, index, finite_nonneg(width), finite_nonneg(first_width), unit_space, strut);
+                push_unit(items, template, run, offset, start_original, index, finite_nonneg(width), finite_nonneg(first_width), unit_space, strut, UnitTail { justify_space: unit_justify_space, soft_hyphen: prev == Some('\u{ad}'), soft_hyphen_advance });
                 start_original = index;
                 unit_space = space;
+                unit_justify_space = justify_space;
                 width = 0.0;
                 first_width = 0.0;
             } else if !open {
                 start_original = index;
                 unit_space = space;
+                unit_justify_space = justify_space;
                 width = 0.0;
                 first_width = 0.0;
             }
@@ -1151,7 +1246,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             prev = Some(ch);
         }
         if open {
-            push_unit(items, template, run, offset, start_original, total, finite_nonneg(width), finite_nonneg(first_width), unit_space, strut);
+            push_unit(items, template, run, offset, start_original, total, finite_nonneg(width), finite_nonneg(first_width), unit_space, strut, UnitTail { justify_space: unit_justify_space, soft_hyphen: prev == Some('\u{ad}'), soft_hyphen_advance });
         }
     }
 
@@ -1546,6 +1641,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                         text,
                         text_offset,
                         advances,
+                        soft_hyphen_advance,
                         line_ascent,
                         line_box_height,
                         advance_only,
@@ -1568,7 +1664,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                             self.push_text_units(
                                 items, run_index, value, list, None, first_strut_line, offset,
                                 *ascent, *descent, natural, strut, *entry_strut_ascent,
-                                run_preserve, *line_ascent, *line_box_height,
+                                run_preserve, *line_ascent, *line_box_height, *soft_hyphen_advance,
                             );
                         }
                         _ => {
@@ -1758,7 +1854,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             let range_start = range_start.min(range_end);
             for entry in &entries[range_start..range_end] {
                 match entry {
-                    InlineEntry::Text { width, ascent, descent, normal_line_height, trim_width, strut_ascent, text, text_offset, advances, natural_line_height, line_ascent, line_box_height, advance_only, first_line: first_line_opt } => {
+                    InlineEntry::Text { width, ascent, descent, normal_line_height, trim_width, strut_ascent, text, text_offset, advances, soft_hyphen_advance, natural_line_height, line_ascent, line_box_height, advance_only, first_line: first_line_opt } => {
                         let offset = (*text_offset).unwrap_or(0);
                         // 字身自然高：按这段真实文本量出来的那个（缺口就退回 normal 行高）。
                         let natural = natural_line_height.or(*normal_line_height);
@@ -1773,7 +1869,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                         let units = advances.as_ref().filter(|list| !list.is_empty());
                         match (text.as_deref(), units) {
                             (Some(value), Some(list)) if !value.is_empty() => {
-                                self.push_text_units(&mut items, run, value, list, first_line_opt.as_ref(), first_strut_line, offset, *ascent, *descent, natural, strut, *strut_ascent, preserve, *line_ascent, *line_box_height);
+                                self.push_text_units(&mut items, run, value, list, first_line_opt.as_ref(), first_strut_line, offset, *ascent, *descent, natural, strut, *strut_ascent, preserve, *line_ascent, *line_box_height, *soft_hyphen_advance);
                             }
                             _ => {
                                 // 没有逐字符步进：整段当原子项（断点由外面保证）。
@@ -1824,6 +1920,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             (finite_or_zero(a), finite_or_zero(d))
         };
         let mut lines: Vec<Vec<usize>> = if crate::layout::WASM_BODY2_FAST { Vec::with_capacity(2) } else { Vec::new() };
+        let mut line_kinds: Vec<u8> = if crate::layout::WASM_BODY2_FAST { Vec::with_capacity(2) } else { Vec::new() };
         let mut current: Vec<usize> = if crate::layout::WASM_BODY2_FAST && !items.is_empty() { Vec::with_capacity(items.len()) } else { Vec::new() };
         let mut used = 0.0f32;
         let mut pending_gap = 0.0f32;
@@ -1862,7 +1959,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                 // <br> 自己的盒子落在**本行行尾**（宽 0、高为字体盒）：先把它挂进本行再封行，
                 // 否则它的 rect 停在 (0,0,0,0)，盒对拍恒差一个。
                 pack_force_break(
-                    item.index.is_some(), slot, &mut current, &mut lines, &mut group_line_top,
+                    item.index.is_some(), slot, &mut current, &mut lines, &mut line_kinds, &mut group_line_top,
                     &mut group_ascent, &mut group_descent, strut_ascent, strut_descent, &mut used,
                     &mut pending_gap, &mut first_line,
                 );
@@ -1890,12 +1987,29 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             // 容差 0.25px：逐字符步进是 2 位小数的量，累加后会比强制宽度多出零点几像素，
             // 不放这点余量，一个 fit-content 的 inline 元素自己会「多换一行」。
             if !nowrap && !current.is_empty() && need > limit + 0.25 {
-                // 行尾的空白不带进下一行，也不计入这一行的宽度。
-                pack_wrap_line(
-                    &mut current, &items, &mut lines, &mut group_line_top, &mut group_ascent,
-                    &mut group_descent, strut_ascent, strut_descent, &mut used, &mut pending_gap,
-                    &mut first_line, base_extra,
-                );
+                // M271（JS M748 同口径）：本断点若使软连字符在软折行行尾显形，折行宽度探针
+                // 必须含连字符 advance；content + hyphen 超限时禁用该断点（不换行，继续排，
+                // 由后续断点或整段溢出兜底），绝不让显形连字符行超宽。
+                let mut allow_wrap = true;
+                if let Some((hyphen, trailing_used)) =
+                    trailing_soft_hyphen(&current, &items, preserve, first_line)
+                {
+                    let content = finite_or_zero(finite_nonneg(used) - finite_nonneg(trailing_used));
+                    if content + hyphen > limit + 0.25 {
+                        allow_wrap = false;
+                    }
+                }
+                if allow_wrap {
+                    // 行尾的空白不带进下一行，也不计入这一行的宽度。
+                    pack_wrap_line(
+                        &mut current, &items, &mut lines, &mut line_kinds, &mut group_line_top,
+                        &mut group_ascent, &mut group_descent, strut_ascent, strut_descent, &mut used,
+                        &mut pending_gap, &mut first_line, base_extra,
+                    );
+                } else {
+                    used = finite_nonneg(need);
+                    pending_gap = 0.0;
+                }
             } else {
                 used = finite_nonneg(need);
                 pending_gap = 0.0;
@@ -1906,6 +2020,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         }
         if !current.is_empty() {
             lines.push(current);
+            line_kinds.push(LINE_END_PARAGRAPH);
         }
 
         // M1505 (CSS 2.1 §10.8.1): resolve every line from the shared line baseline
@@ -1920,7 +2035,8 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         let mut emitted: Vec<LineBox> = if crate::layout::WASM_BODY2_FAST { Vec::with_capacity(4) } else { Vec::new() };
         let mut emitted_meta: Vec<(Option<usize>, f32, f32)> = Vec::new();
         let mut is_first_line = true;
-        for line in &lines {
+        for (line_index, line) in lines.iter().enumerate() {
+            let line_kind = line_kinds.get(line_index).copied().unwrap_or(LINE_END_PARAGRAPH);
             let mut shared_ascent = finite_or_zero(if is_first_line { first_ascent } else { strut_ascent });
             let mut shared_descent = finite_or_zero(if is_first_line { first_descent } else { strut_descent });
             let mut max_outer = 0.0f32;
@@ -2013,6 +2129,61 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                     }
                 }
             }
+            // M271: 软连字符行尾显形（软折行行尾且最后非空白单元以 U+00AD 结尾 + provider
+            // 实测了 U+002D advance）。行宽/对齐量度与游标均计入该连字符 advance。
+            let mut last_content_pos: Option<usize> = None;
+            for (pos, slot) in line.iter().enumerate().rev() {
+                if items.get(*slot).map(|it| !it.space).unwrap_or(false) {
+                    last_content_pos = Some(pos);
+                    break;
+                }
+            }
+            let soft_hyphen: Option<(usize, f32)> = match (line_kind, last_content_pos) {
+                (LINE_END_SOFT_WRAP, Some(pos)) => {
+                    let slot = line[pos];
+                    items
+                        .get(slot)
+                        .filter(|item| item.soft_hyphen)
+                        .and_then(|item| item.soft_hyphen_advance)
+                        .filter(|advance| advance.is_finite() && *advance >= 0.0)
+                        .map(|advance| (slot, advance))
+                }
+                _ => None,
+            };
+            if let Some((_, advance)) = soft_hyphen {
+                visible = finite_nonneg(visible) + finite_nonneg(advance);
+            }
+            // M271: CSS Text 3 §7.3 text-align: justify —— 仅软折行收尾的非段落末行参与拉伸；
+            // 展开点只有 U+0020 空格单元（item.justify_space），行尾连续空格不作展开点；
+            // 每空格等额分摊 (line_limit - visible) / count，字形 advance 不变、分摊量记在
+            // justify_extra 上（glyph x / LineBox 宽按 pen + advance + justify_extra 连续）。
+            let mut justify_extra = 0.0f32;
+            if align_kind == 3 && line_kind == LINE_END_SOFT_WRAP {
+                let mut last_eligible: Option<usize> = None;
+                for (pos, slot) in line.iter().enumerate() {
+                    if let Some(item) = items.get(*slot) {
+                        if !item.justify_space {
+                            last_eligible = Some(pos);
+                        }
+                    }
+                }
+                if let Some(last) = last_eligible {
+                    let mut count = 0usize;
+                    for pos in 0..=last {
+                        if let Some(item) = line.get(pos).and_then(|slot| items.get(*slot)) {
+                            if item.justify_space {
+                                count += 1;
+                            }
+                        }
+                    }
+                    if count > 0 && line_limit > visible {
+                        justify_extra = (line_limit - visible) / count as f32;
+                        if !justify_extra.is_finite() || justify_extra < 0.0 {
+                            justify_extra = 0.0;
+                        }
+                    }
+                }
+            }
             let aligned = match align_kind {
                 2 => finite_nonneg((finite_nonneg(line_limit) - finite_nonneg(visible)) / 2.0),
                 1 => finite_nonneg(finite_nonneg(line_limit) - finite_nonneg(visible)),
@@ -2020,20 +2191,29 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             };
             let mut cursor = finite_or_zero(cx + inset_left + if is_first_line { indent } else { 0.0 } + aligned);
             // 同一文本段在同一行里的连续单元合并成一个行盒（Chrome 也是按文本节点报）。
-            let mut open: Option<(usize, usize, usize, f32, f32)> = None;
+            // 6 元组末位：本行盒尾部的软连字符显形 advance（None = 无）。
+            let mut open: Option<(usize, usize, usize, f32, f32, Option<f32>)> = None;
             let mut spanned: Option<(usize, f32)> = None;
-            let flush = |open: &mut Option<(usize, usize, usize, f32, f32)>,
+            let flush = |open: &mut Option<(usize, usize, usize, f32, f32, Option<f32>)>,
                          emitted: &mut Vec<LineBox>,
                          emitted_meta: &mut Vec<(Option<usize>, f32, f32)>,
                          owners: &[Option<usize>],
                          baseline: f32,
                          line_top: f32,
                          line_height: f32| {
-                if let Some((run_index, start, end, x, width)) = open.take() {
+                if let Some((run_index, start, end, x, width, soft_hyphen_end)) = open.take() {
                     let width = finite_nonneg(width);
                     if end > start && width > 0.0 {
                         let owner = owners.get(run_index).copied().flatten();
-                        emitted.push(LineBox { start, end, x: finite_or_zero(x), width, baseline: finite_or_zero(baseline) });
+                        emitted.push(LineBox {
+                            start,
+                            end,
+                            x: finite_or_zero(x),
+                            width,
+                            baseline: finite_or_zero(baseline),
+                            soft_hyphen: soft_hyphen_end,
+                            justify_extra,
+                        });
                         emitted_meta.push((owner, finite_or_zero(line_top), finite_nonneg(line_height)));
                     }
                 }
@@ -2049,28 +2229,49 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                     continue;
                 }
                 let selected_width = width_for(item, is_first_line);
+                let justify_item = if justify_extra > 0.0 && item.justify_space { justify_extra } else { 0.0 };
+                let hyphen_item = match soft_hyphen {
+                    Some((hyphen_slot, advance)) if *slot == hyphen_slot => advance,
+                    _ => 0.0,
+                };
+                let item_extra = finite_nonneg(justify_item) + finite_nonneg(hyphen_item);
                 let Some(run_index) = item.run else {
-                    cursor = finite_or_zero(cursor) + selected_width + finite_or_zero(item.margin_right);
+                    cursor = finite_or_zero(cursor) + selected_width + item_extra + finite_or_zero(item.margin_right);
                     continue;
                 };
                 if item.space {
                     // 行内空白：先记成「待提交」，同一段后面还有字才算进这一行。
-                    cursor = emit_space_item(item, run_index, selected_width, &open, &mut spanned, cursor);
+                    cursor = emit_space_item(item, run_index, selected_width, justify_item, &open, &mut spanned, cursor);
                     continue;
                 }
+                let span_soft = if hyphen_item > 0.0 { Some(hyphen_item) } else { None };
                 match open {
-                    Some((run_now, start, end, x, width)) if run_now == run_index => {
+                    Some((run_now, start, end, x, width, soft_end)) if run_now == run_index => {
                         let (end, width) = spanned.take().unwrap_or((end, width));
                         // M1223：倒序区间 (end<start) 按 0 跨度（旧减法 debug 下溢 panic）。
-                        open = Some((run_now, start, end.saturating_add(item.end.saturating_sub(item.start)), x, finite_nonneg(width) + selected_width));
+                        open = Some((
+                            run_now,
+                            start,
+                            end.saturating_add(item.end.saturating_sub(item.start)),
+                            x,
+                            finite_nonneg(width) + selected_width + item_extra,
+                            span_soft.or(soft_end),
+                        ));
                     }
                     _ => {
                         flush(&mut open, &mut emitted, &mut emitted_meta, &flow_owners, line_top + ascent, line_top, line_height);
                         spanned = None;
-                        open = Some((run_index, item.start, item.end.max(item.start), cursor, selected_width));
+                        open = Some((
+                            run_index,
+                            item.start,
+                            item.end.max(item.start),
+                            cursor,
+                            selected_width + item_extra,
+                            span_soft,
+                        ));
                     }
                 }
-                cursor = finite_or_zero(cursor) + selected_width + finite_or_zero(item.margin_right);
+                cursor = finite_or_zero(cursor) + selected_width + item_extra + finite_or_zero(item.margin_right);
             }
             flush(&mut open, &mut emitted, &mut emitted_meta, &flow_owners, line_top + ascent, line_top, line_height);
             line_top = finite_or_zero(line_top) + finite_or_zero(line_height);

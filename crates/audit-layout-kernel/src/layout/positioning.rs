@@ -1098,7 +1098,7 @@ mod audit_inv_tests {
         BoxRecord {
             rect: [x, 0.0, 10.0, 10.0],
             content: [x, 0.0, 10.0, 10.0],
-            lines: vec![LineBox { start: 0, end: 1, x, width: 5.0, baseline: 8.0 }],
+            lines: vec![LineBox { start: 0, end: 1, x, width: 5.0, baseline: 8.0, ..LineBox::default() }],
         }
     }
 
