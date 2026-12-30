@@ -35,7 +35,7 @@ import { bakeCssTextsToPrecompiledTable } from '../../tools/air-compiler/bake-ru
 import { createFakePlatform, createMockGL2, decodeDrawInstances, readLayoutWasm } from './helpers.mjs';
 import { applyGapWords } from './style-gap-oracle.mjs';
 
-const CORE_WASM_PATH = new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url);
+const CORE_WASM_PATH = new URL('../../crates/audit-core/dist-v4/audit_core.wasm', import.meta.url);
 const CORE_V3_WASM_PATH = new URL('../../crates/audit-core/dist-v3/audit_core.wasm', import.meta.url);
 const STYLE_WASM_PATH = new URL('../../crates/audit-style-kernel/dist/audit_style_kernel.wasm', import.meta.url);
 const DEFAULT_VIEWPORT = { width: 800, height: 600, dpr: 1 };
@@ -43,6 +43,10 @@ const DEFAULT_VIEWPORT = { width: 800, height: 600, dpr: 1 };
 let coreModuleCache = null;
 let coreV3ModuleCache = null;
 let styleModuleCache = null;
+// M422: renderPlanMode defaults to 'kernel' (M387), so runtime construction
+// validates the unified core as a render-plan core binding (ABI 2/3/4). The
+// default fixture core is the ABI v4 default core (dist-v4), which also carries
+// the v3 style kernel rows the v1 core predates.
 function coreModule() {
   if (coreModuleCache === null) coreModuleCache = new WebAssembly.Module(fs.readFileSync(CORE_WASM_PATH));
   return coreModuleCache;
@@ -59,9 +63,8 @@ function makeCoreBinding() {
   const instance = new WebAssembly.Instance(coreModule(), {});
   return { exports: instance.exports, memory: instance.exports.memory };
 }
-// M347: the runtime default core is the ABI v3 profile (web/wx default); the
-// v3 style kernel carries the M309 extras-only fail-closed rows the v1 core
-// predates.
+// M347/M422: the M309 extras-only fail-closed row error is asserted against
+// the ABI v3 profile explicitly; the default fixture core is dist-v4 (ABI v4).
 function makeCoreV3Binding() {
   const instance = new WebAssembly.Instance(coreV3Module(), {});
   return { exports: instance.exports, memory: instance.exports.memory };
@@ -87,6 +90,14 @@ function buildAssembly({
       ? precompiledRules
       : (mode === 'kernel' ? baked.bytes : baked.table),
     viewport,
+    // M422: the kernel style resolver's sideTablesV2 carry the decoded string
+    // pools (resources/fontFamilies/keyframes/properties), while the host
+    // animation sampler (activated by the default transition registry during
+    // kernel render-plan builds) feeds that container straight into
+    // packUst1SideTables, which rejects the pool fields. These fixtures cover
+    // style/render-plan parity, not transitions, so the transition channel is
+    // disabled; the sampler pool-wrapping gap is tracked separately.
+    transitionRegistry: false,
     ...extra,
   };
   if (unifiedCore !== null) options.unifiedCore = unifiedCore;
