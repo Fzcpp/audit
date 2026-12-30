@@ -19,9 +19,9 @@
  *     that contract.
  *   - Fonts: M186/M223/M232/M256 loads the single unified persistent core (`audit_core.wasm`
  *     + `.wasm.br` twin, `audit-core` ABI v3 profile, 173 required exports) once through
- *     `loadWxCoreWasm`; the same exports feed the font namespace (shared
+ *     `loadWxCoreWasm`; the same exports feed the font adapter (shared
  *     `coreExports` -> `createWxFontShaper`, canonical font-core adapter) and
- *     the layout namespace (assembly `layoutExports`). The retired standalone
+ *     the layout engine (assembly `layoutExports` = full validated core exports). The retired standalone
  *     two-wasm options (`fontWasmPackagePath` / `fontWasmBytes` / `packagePath` /
  *     `wasmBytes` / `legacyTwoWasm`) and standalone layout wasm options
  *     (`layoutWasmPackagePath` / `layoutWasmBytes` / `layoutWasmModule` /
@@ -55,10 +55,8 @@
 import { createWxAirHost } from './wx-air-host.mjs';
 import { WX_AIR_FONT_CORE_PROFILE, createWxFontShaper } from './wx-air-font.mjs';
 import {
-  AUDIT_CORE_LAYOUT_EXPORTS,
   WASM_EXPORT_PROFILES,
   loadWxCoreWasm,
-  selectCoreNamespaceExports,
   validateWasmExports,
   verifyCoreWasmAbi,
 } from './wx-wasm-loader.mjs';
@@ -526,9 +524,9 @@ export async function createWxAirBoot(options = {}) {
 
     // 4. Wasm source (M186/M223/M232/M256): the single unified persistent core.
     //    One audit_core.wasm (.wasm.br twin fallback) instantiation via the
-    //    strict ABI v3 `audit-core` profile (173 required exports) feeds the font namespace
-    //    (createWxFontShaper({ coreExports })), the layout namespace (assembly
-    //    layoutExports = layout namespace projection) and the input bridge
+    //    strict ABI v3 `audit-core` profile (173 required exports) feeds the font
+    //    adapter (createWxFontShaper({ coreExports })), the layout engine
+    //    (assembly layoutExports = the full validated core exports) and the input bridge
     //    (core handle -> air_hit_* in-core hit tests).
     let coreExports = null;
     let coreCapabilities = null;
@@ -666,20 +664,11 @@ export async function createWxAirBoot(options = {}) {
       ? explicitMetricsProvider
       : (fontAssetOptionActive ? null : fontResult.fontMetricsProvider);
 
-    // 4b. Layout kernel exports (layout ABI v2) come from the same unified core
-    // instantiation. M232/M256: hand the layout namespace projection (44
-    // air_layout_* functions + shared memory) to the assembly; the core-level
-    // ABI v3 / caps 0x1ffe contract is enforced once by verifyCoreWasmAbi.
-    let resolvedLayoutExports;
-    try {
-      resolvedLayoutExports = selectCoreNamespaceExports(coreExports, AUDIT_CORE_LAYOUT_EXPORTS, 'wx-layout-namespace');
-    } catch (err) {
-      throw new WxAirBootError(
-        `createWxAirBoot: unified core layout namespace projection failed: ${errorMessage(err)}`,
-        WX_AIR_BOOT_ERROR_CODES.CORE_WASM_FAILED,
-        err,
-      );
-    }
+    // 4b. Layout kernel exports come from the same unified core instantiation:
+    // the full validated ABI v3 core exports table is handed to the assembly.
+    // resolveAssemblyLayoutCoreOptions + the air-layout engine validate the
+    // binding fail-closed themselves (air_core_abi_version 3, caps 0x1ffe
+    // known mask, LAYOUT capability bit, required air_layout_* ABI v2 exports).
 
     // 5. Runtime assembly on the single tree.
     const assemblyOptions = {
@@ -689,7 +678,7 @@ export async function createWxAirBoot(options = {}) {
       shaper,
     };
     if (effectiveMetricsProvider !== null) assemblyOptions.metricsProvider = effectiveMetricsProvider;
-    if (resolvedLayoutExports) assemblyOptions.layoutExports = resolvedLayoutExports;
+    assemblyOptions.layoutExports = coreExports;
     for (const key of ASSEMBLY_OPTION_KEYS) {
       if (options[key] !== undefined) assemblyOptions[key] = options[key];
     }

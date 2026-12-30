@@ -1025,9 +1025,9 @@ export function verifyCoreWasmAbi(exportsObj, label = 'audit-core') {
 
 // M232: build a namespace-scoped exports view from a validated core exports
 // table (only the named namespace functions plus the shared `memory` export).
-// The wx loader owns the core-level ABI/capability contract (verifyCoreWasmAbi);
-// namespace adapters whose core-probe surface still pins v1 consume their
-// namespace projection instead of re-validating the whole core.
+// The canonical adapters accept the full ABI v3 core exports table directly, so
+// wx boot/font no longer project namespaces; the helper stays on the loader
+// surface for explicit namespace-view callers and bundle re-exports.
 export function selectCoreNamespaceExports(exportsObj, names, label = 'audit-core') {
   if (!exportsObj || typeof exportsObj !== 'object') {
     throw new WxWasmLoaderError(
