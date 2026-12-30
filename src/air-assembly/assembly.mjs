@@ -124,6 +124,12 @@
  *     mode (the runtime resolves the core adapter from it directly); pre-resolved
  *     `options.renderPlanCore` / `options.renderPlanKernel` pass through directly and take
  *     precedence over the raw binding forwarding (`null` counts as absent).
+ *   - M450 GEOM-1 clip kernel: when the unified-core binding exposes the render abi-v8 clip
+ *     exports (`air_render_set_clip_refbox` / `air_render_clip_refbox_stride_u32` +
+ *     `air_render_abi_version() === 3`, e.g. dist-v5 `CAP_RENDER_GEOM_CLIP`), the assembly
+ *     installs the clip-path kernel adapter via `configureClipPathKernel`; cores without
+ *     the abi-v8 surface keep the JS oracle path. `handle.clipPathKernel` exposes the
+ *     installed adapter and `dispose()` clears it.
  *
  * Render-plan mode (M266/M387, M259 runtime deps forwarding):
  *   - `options.renderPlanMode: 'kernel'` (default since M387) selects the M259 production staging
@@ -359,7 +365,7 @@ import {
   normalizeSvgOptions,
 } from './svg-resources.mjs';
 import { createPseudoElementsFromLayout } from './pseudo-elements.mjs';
-import { parseBasicClipPath } from './clip-path.mjs';
+import { parseBasicClipPath, configureClipPathKernel, clearClipPathKernel, getClipPathKernel } from './clip-path.mjs';
 import { readStyleF32, STYLE_U32 } from '../air-contracts/style-contract.mjs';
 
 export const AIR1_ASSEMBLY_VERSION = 'air-assembly/1';
@@ -2331,6 +2337,7 @@ export function createAir1RuntimeAssembly(options = {}) {
   let pseudoDescriptorEpoch = 0;
   let styleResolver = null;
   let kernelStyleFacade = null;
+  let installedClipPathKernel = null;
   let layoutEngine = null;
   let layoutHooks = null;
   let originalLayoutTree = null;
@@ -2809,6 +2816,24 @@ export function createAir1RuntimeAssembly(options = {}) {
     const layoutCoreCapabilities = layoutCoreBinding && typeof layoutCoreBinding.capabilities === 'number'
       ? layoutCoreBinding.capabilities
       : null;
+    // M450 GEOM-1: the unified core's render abi-v8 clip-path slice (dist-v5
+    // CAP_RENDER_GEOM_CLIP: air_render_set_clip_refbox +
+    // air_render_clip_refbox_stride_u32, air_render_abi_version() === 3) feeds
+    // the clip-path kernel adapter installed by clip-path.mjs. Feature
+    // detection lives in configureClipPathKernel: cores without the abi-v8
+    // exports (e.g. the committed ABI 4 dist-v4) return null and every clip
+    // resolution stays on the JS oracle path.
+    if (layoutCoreBinding !== null) {
+      try {
+        const clipKernelAdapter = configureClipPathKernel({
+          exports: layoutCoreBinding.exports,
+          memory: layoutCoreBinding.memory,
+        });
+        if (clipKernelAdapter !== null) installedClipPathKernel = clipKernelAdapter;
+      } catch (_clipKernelError) {
+        installedClipPathKernel = null;
+      }
+    }
     const fontCoreExports = layoutCoreBinding !== null
       && layoutCoreCapabilities !== null
       && (layoutCoreCapabilities & LAYOUT_CORE_CAP_FONT) !== 0
@@ -4108,6 +4133,13 @@ export function createAir1RuntimeAssembly(options = {}) {
         kernelStyleFacade = null;
         try { toDispose.dispose(); } catch (_styleKernelDisposeError) { /* best-effort teardown */ }
       }
+      if (installedClipPathKernel !== null) {
+        const ownedClipKernel = installedClipPathKernel;
+        installedClipPathKernel = null;
+        try {
+          if (getClipPathKernel() === ownedClipKernel) clearClipPathKernel();
+        } catch (_clipKernelDisposeError) { /* best-effort teardown */ }
+      }
       return { disposed: true, alreadyDisposed: false };
     }
 
@@ -4119,6 +4151,9 @@ export function createAir1RuntimeAssembly(options = {}) {
       styleResolver,
       styleKernelMode,
       styleKernelFacade: kernelStyleFacade,
+      get clipPathKernel() {
+        return installedClipPathKernel;
+      },
       get renderPlanMode() {
         return runtime.renderPlanMode;
       },
@@ -4250,6 +4285,13 @@ export function createAir1RuntimeAssembly(options = {}) {
       const toDispose = kernelStyleFacade;
       kernelStyleFacade = null;
       try { toDispose.dispose(); } catch (_styleKernelDisposeError) { /* best-effort rollback */ }
+    }
+    if (installedClipPathKernel !== null) {
+      const ownedClipKernel = installedClipPathKernel;
+      installedClipPathKernel = null;
+      try {
+        if (getClipPathKernel() === ownedClipKernel) clearClipPathKernel();
+      } catch (_clipKernelRollbackError) { /* best-effort rollback */ }
     }
     if (err instanceof AirAssemblyError) throw err;
     if (err && err.name === 'AirAssemblyError' && typeof err.code === 'string') throw err;
