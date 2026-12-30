@@ -6,7 +6,9 @@
 //! feature, which adds `air_style_publish_segments` and
 //! `air_style_segment_id`; 18 with the default-off `content-info` feature,
 //! which adds `air_style_content_count`, `air_style_content_ptr` and
-//! `air_style_content_len`; 20 with both). When this crate is linked into `audit-core`
+//! `air_style_content_len`; 23 with the default-off `selector-parse` feature,
+//! which adds the 8 `air_style_selector_*` VNODE-1a parser exports; see
+//! [`ABI_FUNCTION_EXPORTS`] for the exact per-feature list). When this crate is linked into `audit-core`
 //! as an rlib, those `#[no_mangle]` symbols are folded into the embedding
 //! cdylib and share its single memory. All mutable state lives in crate-local
 //! thread-local state (the `SESSIONS` `RefCell` and the `audit-arena`
@@ -30,109 +32,101 @@ pub use crate::{
 
 use crate::abi;
 
+/// Number of `air_style_*` functions exported by the standalone wasm module
+/// for the active Cargo feature set (default 15; `content-info` +3;
+/// `abi-v3` +2; `selector-parse` +8). The other 3 module exports (`memory`,
+/// `__data_end`, `__heap_base`) are emitted by the wasm linker.
+pub const ABI_FUNCTION_EXPORT_COUNT: usize = 15
+    + if cfg!(feature = "content-info") { 3 } else { 0 }
+    + if cfg!(feature = "abi-v3") { 2 } else { 0 }
+    + if cfg!(feature = "selector-parse") { 8 } else { 0 };
+
+const fn build_abi_function_exports<const N: usize>() -> [&'static str; N] {
+    const BASE: [&'static str; 15] = [
+        "air_style_abi_version",
+        "air_style_session_new",
+        "air_style_session_free",
+        "air_style_input_ensure",
+        "air_style_input_ptr",
+        "air_style_register_rules",
+        "air_style_set_tree",
+        "air_style_resolve",
+        "air_style_node_count",
+        "air_style_styles_ptr",
+        "air_style_errors_ptr",
+        "air_style_recomputed_count",
+        "air_style_side_bytes_ptr",
+        "air_style_side_bytes_len",
+        "air_style_side_row_count",
+    ];
+    const CONTENT: [&'static str; 3] = [
+        "air_style_content_count",
+        "air_style_content_ptr",
+        "air_style_content_len",
+    ];
+    const HANDOFF: [&'static str; 2] = ["air_style_publish_segments", "air_style_segment_id"];
+    const SELECTOR: [&'static str; 8] = [
+        "air_style_selector_abi_version",
+        "air_style_selector_parse",
+        "air_style_selector_program_ptr",
+        "air_style_selector_program_len",
+        "air_style_selector_error_code",
+        "air_style_selector_error_position",
+        "air_style_selector_error_message_ptr",
+        "air_style_selector_error_message_len",
+    ];
+    let mut out = [""; N];
+    let mut n = 0usize;
+    let mut i = 0usize;
+    while i < BASE.len() {
+        out[n] = BASE[i];
+        n += 1;
+        i += 1;
+    }
+    if cfg!(feature = "content-info") {
+        let mut i = 0usize;
+        while i < CONTENT.len() {
+            out[n] = CONTENT[i];
+            n += 1;
+            i += 1;
+        }
+    }
+    if cfg!(feature = "abi-v3") {
+        let mut i = 0usize;
+        while i < HANDOFF.len() {
+            out[n] = HANDOFF[i];
+            n += 1;
+            i += 1;
+        }
+    }
+    if cfg!(feature = "selector-parse") {
+        let mut i = 0usize;
+        while i < SELECTOR.len() {
+            out[n] = SELECTOR[i];
+            n += 1;
+            i += 1;
+        }
+    }
+    out
+}
+
 /// Names of the `air_style_*` functions exported by the standalone wasm
-/// module.
+/// module for the active feature set.
 ///
 /// Default features: 15 functions (the other 3 of the 18 module exports —
 /// `memory`, `__data_end`, `__heap_base` — are emitted by the wasm linker).
-/// With the default-off `abi-v3` feature: 17 functions (20 module exports),
-/// adding `air_style_publish_segments` and `air_style_segment_id`. With the
-/// default-off `content-info` feature (M252): 18 functions (21 module
-/// exports), adding `air_style_content_count`, `air_style_content_ptr` and
-/// `air_style_content_len`; with both features: 20 functions (23 module
-/// exports).
-#[cfg(all(not(feature = "abi-v3"), not(feature = "content-info")))]
-pub const ABI_FUNCTION_EXPORTS: [&str; 15] = [
-    "air_style_abi_version",
-    "air_style_session_new",
-    "air_style_session_free",
-    "air_style_input_ensure",
-    "air_style_input_ptr",
-    "air_style_register_rules",
-    "air_style_set_tree",
-    "air_style_resolve",
-    "air_style_node_count",
-    "air_style_styles_ptr",
-    "air_style_errors_ptr",
-    "air_style_recomputed_count",
-    "air_style_side_bytes_ptr",
-    "air_style_side_bytes_len",
-    "air_style_side_row_count",
-];
-
-/// Names of the 17 `air_style_*` functions exported with `abi-v3` (20 wasm
-/// module exports including `memory`, `__data_end` and `__heap_base`).
-#[cfg(all(feature = "abi-v3", not(feature = "content-info")))]
-pub const ABI_FUNCTION_EXPORTS: [&str; 17] = [
-    "air_style_abi_version",
-    "air_style_session_new",
-    "air_style_session_free",
-    "air_style_input_ensure",
-    "air_style_input_ptr",
-    "air_style_register_rules",
-    "air_style_set_tree",
-    "air_style_resolve",
-    "air_style_node_count",
-    "air_style_styles_ptr",
-    "air_style_errors_ptr",
-    "air_style_recomputed_count",
-    "air_style_side_bytes_ptr",
-    "air_style_side_bytes_len",
-    "air_style_side_row_count",
-    "air_style_publish_segments",
-    "air_style_segment_id",
-];
-
-/// Names of the 18 `air_style_*` functions exported with `content-info`
-/// (21 wasm module exports including `memory`, `__data_end`, `__heap_base`).
-#[cfg(all(not(feature = "abi-v3"), feature = "content-info"))]
-pub const ABI_FUNCTION_EXPORTS: [&str; 18] = [
-    "air_style_abi_version",
-    "air_style_session_new",
-    "air_style_session_free",
-    "air_style_input_ensure",
-    "air_style_input_ptr",
-    "air_style_register_rules",
-    "air_style_set_tree",
-    "air_style_resolve",
-    "air_style_node_count",
-    "air_style_styles_ptr",
-    "air_style_errors_ptr",
-    "air_style_recomputed_count",
-    "air_style_side_bytes_ptr",
-    "air_style_side_bytes_len",
-    "air_style_side_row_count",
-    "air_style_content_count",
-    "air_style_content_ptr",
-    "air_style_content_len",
-];
-
-/// Names of the 20 `air_style_*` functions exported with `abi-v3` +
-/// `content-info` (23 wasm module exports including `memory`, `__data_end`,
-/// `__heap_base`).
-#[cfg(all(feature = "abi-v3", feature = "content-info"))]
-pub const ABI_FUNCTION_EXPORTS: [&str; 20] = [
-    "air_style_abi_version",
-    "air_style_session_new",
-    "air_style_session_free",
-    "air_style_input_ensure",
-    "air_style_input_ptr",
-    "air_style_register_rules",
-    "air_style_set_tree",
-    "air_style_resolve",
-    "air_style_node_count",
-    "air_style_styles_ptr",
-    "air_style_errors_ptr",
-    "air_style_recomputed_count",
-    "air_style_side_bytes_ptr",
-    "air_style_side_bytes_len",
-    "air_style_side_row_count",
-    "air_style_content_count",
-    "air_style_content_ptr",
-    "air_style_content_len",
-    "air_style_publish_segments",
-    "air_style_segment_id",
-];
+/// With the default-off `content-info` feature (M252): +3
+/// (`air_style_content_count`, `air_style_content_ptr`,
+/// `air_style_content_len`). With the default-off `abi-v3` feature (M245):
+/// +2 (`air_style_publish_segments`, `air_style_segment_id`). With the
+/// default-off `selector-parse` feature (M392): +8
+/// (`air_style_selector_abi_version`, `air_style_selector_parse`,
+/// `air_style_selector_program_ptr`, `air_style_selector_program_len`,
+/// `air_style_selector_error_code`, `air_style_selector_error_position`,
+/// `air_style_selector_error_message_ptr`,
+/// `air_style_selector_error_message_len`).
+pub const ABI_FUNCTION_EXPORTS: [&'static str; ABI_FUNCTION_EXPORT_COUNT] =
+    build_abi_function_exports::<ABI_FUNCTION_EXPORT_COUNT>();
 
 /// Idempotent initialization hook for embedders.
 ///
@@ -180,6 +174,20 @@ pub fn force_link() {
             abi::air_style_content_count as *const () as usize,
             abi::air_style_content_ptr as *const () as usize,
             abi::air_style_content_len as *const () as usize,
+        ];
+        let _ = core::hint::black_box(extra);
+    }
+    #[cfg(feature = "selector-parse")]
+    {
+        let extra: [usize; 8] = [
+            abi::air_style_selector_abi_version as *const () as usize,
+            abi::air_style_selector_parse as *const () as usize,
+            abi::air_style_selector_program_ptr as *const () as usize,
+            abi::air_style_selector_program_len as *const () as usize,
+            abi::air_style_selector_error_code as *const () as usize,
+            abi::air_style_selector_error_position as *const () as usize,
+            abi::air_style_selector_error_message_ptr as *const () as usize,
+            abi::air_style_selector_error_message_len as *const () as usize,
         ];
         let _ = core::hint::black_box(extra);
     }

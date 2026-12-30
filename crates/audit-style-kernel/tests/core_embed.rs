@@ -113,8 +113,7 @@ fn green() -> Vec<u8> {
 
 #[test]
 fn init_is_idempotent_and_preserves_abi_contract() {
-    #[cfg(all(not(feature = "abi-v3"), not(feature = "content-info")))]
-    let expected = [
+    let mut expected: Vec<&str> = vec![
         "air_style_abi_version",
         "air_style_session_new",
         "air_style_session_free",
@@ -131,74 +130,33 @@ fn init_is_idempotent_and_preserves_abi_contract() {
         "air_style_side_bytes_len",
         "air_style_side_row_count",
     ];
-    #[cfg(all(feature = "abi-v3", not(feature = "content-info")))]
-    let expected = [
-        "air_style_abi_version",
-        "air_style_session_new",
-        "air_style_session_free",
-        "air_style_input_ensure",
-        "air_style_input_ptr",
-        "air_style_register_rules",
-        "air_style_set_tree",
-        "air_style_resolve",
-        "air_style_node_count",
-        "air_style_styles_ptr",
-        "air_style_errors_ptr",
-        "air_style_recomputed_count",
-        "air_style_side_bytes_ptr",
-        "air_style_side_bytes_len",
-        "air_style_side_row_count",
-        "air_style_publish_segments",
-        "air_style_segment_id",
-    ];
-    #[cfg(all(not(feature = "abi-v3"), feature = "content-info"))]
-    let expected = [
-        "air_style_abi_version",
-        "air_style_session_new",
-        "air_style_session_free",
-        "air_style_input_ensure",
-        "air_style_input_ptr",
-        "air_style_register_rules",
-        "air_style_set_tree",
-        "air_style_resolve",
-        "air_style_node_count",
-        "air_style_styles_ptr",
-        "air_style_errors_ptr",
-        "air_style_recomputed_count",
-        "air_style_side_bytes_ptr",
-        "air_style_side_bytes_len",
-        "air_style_side_row_count",
-        "air_style_content_count",
-        "air_style_content_ptr",
-        "air_style_content_len",
-    ];
-    #[cfg(all(feature = "abi-v3", feature = "content-info"))]
-    let expected = [
-        "air_style_abi_version",
-        "air_style_session_new",
-        "air_style_session_free",
-        "air_style_input_ensure",
-        "air_style_input_ptr",
-        "air_style_register_rules",
-        "air_style_set_tree",
-        "air_style_resolve",
-        "air_style_node_count",
-        "air_style_styles_ptr",
-        "air_style_errors_ptr",
-        "air_style_recomputed_count",
-        "air_style_side_bytes_ptr",
-        "air_style_side_bytes_len",
-        "air_style_side_row_count",
-        "air_style_content_count",
-        "air_style_content_ptr",
-        "air_style_content_len",
-        "air_style_publish_segments",
-        "air_style_segment_id",
-    ];
-    assert_eq!(ABI_FUNCTION_EXPORTS, expected);
+    if cfg!(feature = "content-info") {
+        expected.extend([
+            "air_style_content_count",
+            "air_style_content_ptr",
+            "air_style_content_len",
+        ]);
+    }
+    if cfg!(feature = "abi-v3") {
+        expected.extend(["air_style_publish_segments", "air_style_segment_id"]);
+    }
+    if cfg!(feature = "selector-parse") {
+        expected.extend([
+            "air_style_selector_abi_version",
+            "air_style_selector_parse",
+            "air_style_selector_program_ptr",
+            "air_style_selector_program_len",
+            "air_style_selector_error_code",
+            "air_style_selector_error_position",
+            "air_style_selector_error_message_ptr",
+            "air_style_selector_error_message_len",
+        ]);
+    }
+    assert_eq!(ABI_FUNCTION_EXPORTS.as_slice(), expected.as_slice());
     assert_eq!(ABI_FUNCTION_EXPORTS.len(), 15
         + if cfg!(feature = "abi-v3") { 2 } else { 0 }
-        + if cfg!(feature = "content-info") { 3 } else { 0 });
+        + if cfg!(feature = "content-info") { 3 } else { 0 }
+        + if cfg!(feature = "selector-parse") { 8 } else { 0 });
 
     for _ in 0..3 {
         core_embed::init();
@@ -481,6 +439,7 @@ fn crate_sources_have_no_mutable_static_globals() {
         ("emit.rs", include_str!("../src/emit.rs")),
         ("lib.rs", include_str!("../src/lib.rs")),
         ("selector.rs", include_str!("../src/selector.rs")),
+        ("selector_parse.rs", include_str!("../src/selector_parse.rs")),
         ("side_tables.rs", include_str!("../src/side_tables.rs")),
         ("tree.rs", include_str!("../src/tree.rs")),
         ("values.rs", include_str!("../src/values.rs")),

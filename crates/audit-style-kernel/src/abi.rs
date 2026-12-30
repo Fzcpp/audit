@@ -76,6 +76,29 @@
 //!       kind 1 STYLE_ROWS / 2 STYLE_UST1; 0 when none, invalid handle,
 //!       unknown kind, or the stored segment is stale/released)
 //!
+//! `selector-parse` feature (default off, M392) adds the VNODE-1a selector
+//! parser exports (stateless, thread-local last-program/last-error slot; the
+//! input selector text is borrowed from the shared `audit-arena` Style slot
+//! window exactly like `air_style_register_rules`, `len == 0` accepted at any
+//! pointer, status 11 out-of-bounds / 12 misaligned on bad spans):
+//!   air_style_selector_abi_version() -> u32 (1)
+//!   air_style_selector_parse(ptr, len, dialect) -> u32 (0 ok; 1..=9 parse
+//!       error categories — see `crate::selector_parse::ERR_*`; 9 also for
+//!       invalid UTF-8 / unknown dialect; 11/12 pointer validation). On
+//!       success the CSP1 program replaces the thread-local program buffer
+//!       and the error slot is cleared; on failure the program buffer is
+//!       cleared fail-closed and the error slot stores code / position /
+//!       message.
+//!   air_style_selector_program_ptr() -> u32 (CSP1 program bytes; 0 when no
+//!       successful parse is stored; valid until the next selector parse)
+//!   air_style_selector_program_len() -> u32
+//!   air_style_selector_error_code() -> u32 (0 after a successful parse)
+//!   air_style_selector_error_position() -> u32 (UTF-16 code-unit offset;
+//!       0xffffffff when the JS error carries no position)
+//!   air_style_selector_error_message_ptr() -> u32 (UTF-16LE message text; 0
+//!       when the message is empty)
+//!   air_style_selector_error_message_len() -> u32 (byte length; units * 2)
+//!
 //! Invalidation hooks (`abi-v3`): `register_rules`, `set_tree`, `resolve`
 //! and `session_free` invalidate the owner's live style segments at entry
 //! (`audit_arena::handoff::invalidate_owner(ArenaSlot::Style, handle)`) and
@@ -274,7 +297,7 @@ pub fn validate_style_input_span(
 /// out-of-window addresses, is accepted) and returns an empty slice, matching
 /// the pre-M212 contract where empty APR1/AST1 blobs fail with their typed
 /// decode errors (1 / 103).
-fn borrow_style_input<'a>(ptr: *const u8, len: usize) -> Result<&'a [u8], StyleInputError> {
+pub(crate) fn borrow_style_input<'a>(ptr: *const u8, len: usize) -> Result<&'a [u8], StyleInputError> {
     if len == 0 {
         return Ok(&[]);
     }
@@ -449,6 +472,8 @@ pub(crate) fn touch_state() {
     // Materialize the shared audit-arena singleton for this thread; the Style
     // slot backs the input scratch.
     let _ = audit_arena::slot_layout();
+    #[cfg(feature = "selector-parse")]
+    crate::selector_parse::abi_state::touch_state();
 }
 
 #[no_mangle]
@@ -728,6 +753,102 @@ pub extern "C" fn air_style_segment_id(handle: u32, kind: u32) -> u32 {
         }
     })
     .unwrap_or(0)
+}
+
+#[cfg(feature = "selector-parse")]
+#[no_mangle]
+pub extern "C" fn air_style_selector_abi_version() -> u32 {
+    crate::selector_parse::SELECTOR_ABI_VERSION
+}
+
+/// Parse selector text borrowed from the shared `audit-arena` Style slot
+/// window (`ptr`, `len`) in `dialect` (`0` style, `1` query) and store the
+/// deterministic CSP1 program in the thread-local selector slot
+/// (`selector-parse` feature, M392).
+///
+/// Status: `0` ok; `1..=9` parse error categories (see
+/// `crate::selector_parse::ERR_*`, `9` also for invalid UTF-8 / unknown
+/// dialect); `11` out-of-bounds span; `12` misaligned pointer. On failure the
+/// previous program is cleared fail-closed and the error getters describe the
+/// failure. The pointer/usize analogue of [`air_style_selector_parse`] used by
+/// Rust callers and tests.
+#[cfg(feature = "selector-parse")]
+pub fn selector_parse_arena(ptr: *const u8, len: usize, dialect: u32) -> u32 {
+    use crate::selector_parse::{abi_state, parse_to_program};
+    let bytes: &[u8] = match borrow_style_input(ptr, len) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            let status = err.status();
+            abi_state::set_err(status, crate::selector_parse::NO_POSITION, Vec::new());
+            return status;
+        }
+    };
+    match parse_to_program(bytes, dialect) {
+        Ok(program) => {
+            abi_state::set_ok(program);
+            crate::selector_parse::ERR_OK
+        }
+        Err(parse_err) => {
+            abi_state::set_err(parse_err.code, parse_err.position, parse_err.message);
+            parse_err.code
+        }
+    }
+}
+
+/// Parse selector text staged in the shared Style-slot input window (`ptr`,
+/// `len`) in `dialect` (`0` style, `1` query) and store the deterministic
+/// CSP1 program in the thread-local selector slot (`selector-parse` feature,
+/// M392).
+#[cfg(feature = "selector-parse")]
+#[no_mangle]
+pub extern "C" fn air_style_selector_parse(ptr: u32, len: u32, dialect: u32) -> u32 {
+    selector_parse_arena(ptr as usize as *const u8, len as usize, dialect)
+}
+
+/// Pointer to the thread-local CSP1 program bytes from the last successful
+/// `air_style_selector_parse` (`0` when none; valid until the next selector
+/// parse call).
+#[cfg(feature = "selector-parse")]
+#[no_mangle]
+pub extern "C" fn air_style_selector_program_ptr() -> u32 {
+    crate::selector_parse::abi_state::program_ptr()
+}
+
+/// Byte length of the thread-local CSP1 program (`0` when none).
+#[cfg(feature = "selector-parse")]
+#[no_mangle]
+pub extern "C" fn air_style_selector_program_len() -> u32 {
+    crate::selector_parse::abi_state::program_len()
+}
+
+/// Status code of the last selector parse (`0` after success).
+#[cfg(feature = "selector-parse")]
+#[no_mangle]
+pub extern "C" fn air_style_selector_error_code() -> u32 {
+    crate::selector_parse::abi_state::error_code()
+}
+
+/// UTF-16 code-unit offset of the last selector parse error (`0xffffffff`
+/// when the JS error carries no position or the last parse succeeded).
+#[cfg(feature = "selector-parse")]
+#[no_mangle]
+pub extern "C" fn air_style_selector_error_position() -> u32 {
+    crate::selector_parse::abi_state::error_position()
+}
+
+/// Pointer to the UTF-16LE error message of the last selector parse error
+/// (`0` when empty).
+#[cfg(feature = "selector-parse")]
+#[no_mangle]
+pub extern "C" fn air_style_selector_error_message_ptr() -> u32 {
+    crate::selector_parse::abi_state::error_message_ptr()
+}
+
+/// Byte length of the UTF-16LE error message (`units * 2`; `0` when empty).
+#[cfg(feature = "selector-parse")]
+#[no_mangle]
+pub extern "C" fn air_style_selector_error_message_len() -> u32 {
+    crate::selector_parse::abi_state::error_message_len()
 }
 
 #[cfg(test)]
