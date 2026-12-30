@@ -558,6 +558,12 @@ fn style_decode_edge_cases_fail_closed() {
             assert_eq!(decoded.side_ref_feature, None, "word 117");
             continue;
         }
+        #[cfg(feature = "abi-v5")]
+        if w == 119 {
+            assert_eq!(decoded.images_ref, Some(7), "word 119 is the images ref");
+            assert_eq!(decoded.side_ref_feature, None, "word 119");
+            continue;
+        }
         assert_eq!(decoded.side_ref_feature, Some((w - 108 + 1) as u32), "word {w}");
     }
     let mut row = valid_style_row();
@@ -578,6 +584,10 @@ fn style_decode_edge_cases_fail_closed() {
             row[113] = sentinel;
             row[117] = sentinel;
         }
+        #[cfg(feature = "abi-v5")]
+        {
+            row[119] = sentinel;
+        }
         let decoded = decode_style(&row).unwrap();
         assert_eq!(decoded.gradient_ref, None);
         assert_eq!(decoded.transform_ref, None);
@@ -593,6 +603,8 @@ fn style_decode_edge_cases_fail_closed() {
         assert_eq!(decoded.backdrop_filter_ref, None);
         #[cfg(feature = "abi-v2")]
         assert_eq!(decoded.text_extras_ref, None);
+        #[cfg(feature = "abi-v5")]
+        assert_eq!(decoded.images_ref, None);
         #[cfg(not(feature = "abi-v2"))]
         assert_eq!(decoded.side_ref_feature, if sentinel == 0 { None } else { Some(4) });
     }

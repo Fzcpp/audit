@@ -2394,6 +2394,7 @@ fn background_layers_single_layer_uses_gradient_ref_aux_handle() {
     wasm_abi::air_render_session_free(handle);
 }
 
+#[cfg(not(feature = "abi-v5"))]
 #[test]
 fn background_layers_negative_matrix_fail_closed() {
     let nodes = node(-1, 0, 0, 86, 0, u32::MAX, 0, Some([0.0, 0.0, 40.0, 40.0]));

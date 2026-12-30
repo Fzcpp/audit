@@ -18,13 +18,21 @@ use crate::style::{
 use crate::transform::{
     decode_transform, resolve_origin_axes_px, Matrix6, OriginAxis,
 };
+#[cfg(all(feature = "abi-v2", not(feature = "abi-v5")))]
+use crate::side_tables::{resolve_ust1_background_layers, BackgroundGradientLayer};
 #[cfg(feature = "abi-v2")]
 use crate::side_tables::{
-    resolve_ust1_background_layers, resolve_ust1_clip_shape, resolve_ust1_gradient,
+    resolve_ust1_clip_shape, resolve_ust1_gradient,
     resolve_ust1_shadow, resolve_ust1_text_extras, resolve_ust1_transform,
-    BackgroundGradientLayer, ClipTable, ClipTableBuilder, ResolvedClipShape, ResolvedShadowLayer,
+    ClipTable, ClipTableBuilder, ResolvedClipShape, ResolvedShadowLayer,
     ResolvedShadowRow, ResolvedTextExtras, ResolvedTextShadowLayer, RowResolveError, SideTableSet,
 };
+#[cfg(feature = "abi-v5")]
+use crate::side_tables::{
+    resolve_ust1_background_layers_v5, BackgroundLayerPlan,
+};
+#[cfg(feature = "abi-v5")]
+use crate::s2d::{self, DecodedImagesRow, ImageItemRecord, ResolvedResource};
 #[cfg(all(feature = "abi-v2", not(feature = "abi-v4")))]
 use crate::side_tables::{resolve_ust1_backdrop_filter, resolve_ust1_filter};
 #[cfg(feature = "abi-v4")]
@@ -205,6 +213,19 @@ pub struct PlanOutput {
     /// (feature `abi-v4`).
     #[cfg(feature = "abi-v4")]
     pub filter_functions: Vec<f32>,
+    /// Image-item descriptor table rows (stride
+    /// `s2d::IMAGE_ITEM_STRIDE_FLOATS` = 12), item-ordered (feature `abi-v5`).
+    #[cfg(feature = "abi-v5")]
+    pub image_items: Vec<f32>,
+}
+
+/// `abi-v5` build inputs beyond the shared tables: raw S2d resource rows
+/// staged through `air_render_set_resources` (stride
+/// `s2d::RESOURCE_STRIDE_U32` = 16 u32 words).
+#[cfg(feature = "abi-v5")]
+#[derive(Clone, Copy)]
+pub struct V5Input<'a> {
+    pub resources: &'a [u32],
 }
 
 /// `abi-v4` build inputs beyond the shared tables: per-node-row
@@ -232,6 +253,8 @@ struct SideCtx<'a> {
     view: Option<&'a SideTableView<'a>>,
     #[cfg(feature = "abi-v4")]
     v4: Option<&'a V4Input<'a>>,
+    #[cfg(feature = "abi-v5")]
+    v5: Option<&'a V5Input<'a>>,
     #[cfg(not(feature = "abi-v2"))]
     _marker: core::marker::PhantomData<&'a ()>,
 }
@@ -249,9 +272,23 @@ impl<'a> SideCtx<'a> {
         SideCtx { view }
     }
 
-    #[cfg(feature = "abi-v4")]
+    #[cfg(all(feature = "abi-v4", not(feature = "abi-v5")))]
     fn with_v4(view: Option<&'a SideTableView<'a>>, v4: Option<&'a V4Input<'a>>) -> Self {
         SideCtx { view, v4 }
+    }
+
+    #[cfg(feature = "abi-v5")]
+    fn with_v4(view: Option<&'a SideTableView<'a>>, v4: Option<&'a V4Input<'a>>) -> Self {
+        SideCtx { view, v4, v5: None }
+    }
+
+    #[cfg(feature = "abi-v5")]
+    fn with_v5(
+        view: Option<&'a SideTableView<'a>>,
+        v4: Option<&'a V4Input<'a>>,
+        v5: Option<&'a V5Input<'a>>,
+    ) -> Self {
+        SideCtx { view, v4, v5 }
     }
 }
 
@@ -971,14 +1008,29 @@ fn clamp_color4(raw: [f64; 4]) -> [f64; 4] {
 struct PaintExtras<'a> {
     #[cfg(feature = "abi-v2")]
     shadows: Option<(&'a [ResolvedShadowLayer], f64)>,
-    #[cfg(feature = "abi-v2")]
+    #[cfg(all(feature = "abi-v2", not(feature = "abi-v5")))]
     bg_layers: Option<&'a [BackgroundGradientLayer]>,
+    #[cfg(feature = "abi-v5")]
+    bg_layers: Option<&'a [BackgroundLayerPlan]>,
     #[cfg(feature = "abi-v2")]
     backdrop_blur: Option<f64>,
     #[cfg(all(feature = "abi-v2", not(feature = "abi-v4")))]
     filter_blur: Option<f64>,
     #[cfg(feature = "abi-v4")]
     filter_state: Option<&'a ResolvedFilterState>,
+    /// StyleRecord v2 word 119 `ImagesRow` decode (feature `abi-v5`).
+    #[cfg(feature = "abi-v5")]
+    images: Option<&'a DecodedImagesRow>,
+    /// Legacy background-image resource (style word 119 `images.resource_id`
+    /// resolved against the staged resource rows, or the page-0 placeholder).
+    #[cfg(feature = "abi-v5")]
+    legacy_bg_image: Option<ResolvedResource>,
+    /// Node-bound IMG resource (`quad_kind = 1`) (feature `abi-v5`).
+    #[cfg(feature = "abi-v5")]
+    img_resource: Option<ResolvedResource>,
+    /// Node-bound SVG resource (`quad_kind = 2`) (feature `abi-v5`).
+    #[cfg(feature = "abi-v5")]
+    svg_resource: Option<ResolvedResource>,
     #[cfg(not(feature = "abi-v2"))]
     _marker: core::marker::PhantomData<&'a ()>,
 }
@@ -1021,6 +1073,13 @@ struct Walker<'a> {
     filter_steps: Vec<f32>,
     #[cfg(feature = "abi-v4")]
     filter_functions: Vec<f32>,
+    /// S2d resource table parsed from the staged `V5Input` rows (feature
+    /// `abi-v5`).
+    #[cfg(feature = "abi-v5")]
+    resources: Option<s2d::ResourceTable>,
+    /// Emitted `TEXTURE_QUAD` item descriptor records (feature `abi-v5`).
+    #[cfg(feature = "abi-v5")]
+    image_items: Vec<ImageItemRecord>,
 }
 
 /// Emitted group boundary record (feature `abi-v4`), serialized to the group
@@ -1413,7 +1472,7 @@ impl<'a> Walker<'a> {
     /// Gradient stop offsets resolve with `normalizeLayerGradient` layer
     /// semantics against the node's layout rect (px length stops scale by the
     /// gradient line length / radial rx).
-    #[cfg(feature = "abi-v2")]
+    #[cfg(all(feature = "abi-v2", not(feature = "abi-v5")))]
     fn resolve_background_layers(
         &self,
         node: &NodeRow,
@@ -1461,6 +1520,118 @@ impl<'a> Walker<'a> {
             }),
             Err(RowResolveError::Protocol(msg)) => Err(PlanError::protocol(msg)),
         }
+    }
+
+    /// `abi-v5` backgroundLayers resolver: gradient layers resolve exactly
+    /// like the `abi-v2` slice; image (url, kind 3) layers resolve
+    /// `image_ref` -> UST1 images row -> `resource_id` and are emitted as
+    /// `TEXTURE_QUAD` role 13 items (reverse layer order). An unresolved
+    /// `resource_id` skips the layer (no item); `image_ref == 0` keeps
+    /// feature 20; an out-of-range ref is protocol error
+    /// `background-layers-ref-out-of-range`.
+    #[cfg(feature = "abi-v5")]
+    fn resolve_background_layers(
+        &self,
+        node: &NodeRow,
+        style: &DecodedStyle,
+    ) -> Result<Option<(u32, Vec<BackgroundLayerPlan>)>, PlanError> {
+        let Some(bref) = style.background_layers_ref else {
+            return Ok(None);
+        };
+        let Some(view) = self.side.view else {
+            return Err(PlanError::Unsupported {
+                feature: crate::FEATURE_BACKGROUND_LAYERS,
+                node: node.node_id,
+            });
+        };
+        let rows = &view.ust1.document.tables.background_layers;
+        if rows.is_empty() {
+            return Err(PlanError::Unsupported {
+                feature: crate::FEATURE_BACKGROUND_LAYERS,
+                node: node.node_id,
+            });
+        }
+        let index = (bref - 1) as usize;
+        let Some(row) = rows.get(index) else {
+            return Err(PlanError::protocol("background-layers-ref-out-of-range"));
+        };
+        let rect = node.rect.unwrap_or([0.0, 0.0, 0.0, 0.0]);
+        let rounded_corners = resolve_box_radii(style, &rect)
+            .iter()
+            .any(|value| *value > 0.0);
+        match resolve_ust1_background_layers_v5(
+            row,
+            &view.ust1.document.tables.gradients,
+            &view.ust1.document.tables.images,
+            &rect,
+            rounded_corners,
+        ) {
+            Ok(Some(layers)) => Ok(Some((bref, layers))),
+            Ok(None) => Ok(None),
+            Err(RowResolveError::Unsupported) => Err(PlanError::Unsupported {
+                feature: crate::FEATURE_BACKGROUND_LAYERS,
+                node: node.node_id,
+            }),
+            Err(RowResolveError::UnsupportedCode(code)) => Err(PlanError::Unsupported {
+                feature: code,
+                node: node.node_id,
+            }),
+            Err(RowResolveError::Protocol(msg)) => Err(PlanError::protocol(msg)),
+        }
+    }
+
+    /// Resolve the StyleRecord v2 word 119 `images` side-row under feature
+    /// `abi-v5`. Without UST1 side tables or with an empty images table the
+    /// ref keeps the pre-slice fail-closed behavior (feature 12); an
+    /// out-of-range ref is protocol error `images-ref-out-of-range`; a
+    /// malformed axial decode is `images-row-invalid`.
+    #[cfg(feature = "abi-v5")]
+    fn resolve_images_row(
+        &self,
+        node: &NodeRow,
+        style: &DecodedStyle,
+    ) -> Result<Option<DecodedImagesRow>, PlanError> {
+        let Some(iref) = style.images_ref else {
+            return Ok(None);
+        };
+        let Some(view) = self.side.view else {
+            return Err(PlanError::Unsupported {
+                feature: crate::FEATURE_IMAGES,
+                node: node.node_id,
+            });
+        };
+        let rows = &view.ust1.document.tables.images;
+        if rows.is_empty() {
+            return Err(PlanError::Unsupported {
+                feature: crate::FEATURE_IMAGES,
+                node: node.node_id,
+            });
+        }
+        let index = (iref - 1) as usize;
+        let Some(row) = rows.get(index) else {
+            return Err(PlanError::protocol("images-ref-out-of-range"));
+        };
+        match s2d::decode_images_row(row) {
+            Ok(decoded) => Ok(Some(decoded)),
+            Err(code) => Err(PlanError::protocol(code)),
+        }
+    }
+
+    /// Resource row lookup by UST1 `resource_id` (feature `abi-v5`).
+    #[cfg(feature = "abi-v5")]
+    fn resource_by_id(&self, resource_id: u32) -> Option<ResolvedResource> {
+        self.resources
+            .as_ref()
+            .and_then(|table| table.by_resource_id(resource_id))
+    }
+
+    /// Node-bound resource row lookup by `(node_id, quad_kind)` (feature
+    /// `abi-v5`).
+    #[cfg(feature = "abi-v5")]
+    fn resource_by_node(&self, node_id: i32, quad_kind: u32) -> Option<ResolvedResource> {
+        self.resources
+            .as_ref()
+            .and_then(|table| table.by_node(node_id, quad_kind))
     }
 
     /// Resolve the element's filters side row (word 112) under feature
@@ -1837,6 +2008,23 @@ impl<'a> Walker<'a> {
             });
         }
         let gradient = self.resolve_gradient(node, &style)?;
+        #[cfg(feature = "abi-v5")]
+        let images_row = self.resolve_images_row(node, &style)?;
+        #[cfg(feature = "abi-v5")]
+        let legacy_bg_image = images_row.as_ref().and_then(|images| {
+            if images.resource_id == 0 {
+                None
+            } else {
+                Some(
+                    self.resource_by_id(images.resource_id)
+                        .unwrap_or_else(|| ResolvedResource::placeholder(images.resource_id)),
+                )
+            }
+        });
+        #[cfg(feature = "abi-v5")]
+        let img_resource = self.resource_by_node(node.node_id, s2d::QUAD_KIND_IMG);
+        #[cfg(feature = "abi-v5")]
+        let svg_resource = self.resource_by_node(node.node_id, s2d::QUAD_KIND_SVG);
         let transform = self.resolve_transform_box(node, &style, node.rect, false)?;
         #[cfg(feature = "abi-v2")]
         let clip_shape = self.resolve_clip_shape(node, &style)?;
@@ -1958,6 +2146,14 @@ impl<'a> Walker<'a> {
                         bg_layers: background_layers.as_ref().map(|(_, layers)| layers.as_slice()),
                         backdrop_blur,
                         filter_state: filter_state.as_ref(),
+                        #[cfg(feature = "abi-v5")]
+                        images: images_row.as_ref(),
+                        #[cfg(feature = "abi-v5")]
+                        legacy_bg_image,
+                        #[cfg(feature = "abi-v5")]
+                        img_resource,
+                        #[cfg(feature = "abi-v5")]
+                        svg_resource,
                     };
                     #[cfg(all(feature = "abi-v2", not(feature = "abi-v4")))]
                     let extras = PaintExtras {
@@ -2006,7 +2202,16 @@ impl<'a> Walker<'a> {
             None => ctx.clip_layout,
         };
 
-        let ordered = self.ordered_children(node)?;
+        #[cfg(feature = "abi-v5")]
+        let skip_subtree = svg_resource.is_some()
+            && matches!(rect, Some(r) if r[2] > 0.0 && r[3] > 0.0);
+        #[cfg(not(feature = "abi-v5"))]
+        let skip_subtree = false;
+        let ordered = if skip_subtree {
+            Vec::new()
+        } else {
+            self.ordered_children(node)?
+        };
         #[cfg(feature = "abi-v2")]
         let inherited_text_stroke = text_extras
             .as_ref()
@@ -2109,6 +2314,19 @@ impl<'a> Walker<'a> {
             });
         }
         let gradient = self.resolve_gradient(node, &style)?;
+        #[cfg(feature = "abi-v5")]
+        let images_row = self.resolve_images_row(node, &style)?;
+        #[cfg(feature = "abi-v5")]
+        let legacy_bg_image = images_row.as_ref().and_then(|images| {
+            if images.resource_id == 0 {
+                None
+            } else {
+                Some(
+                    self.resource_by_id(images.resource_id)
+                        .unwrap_or_else(|| ResolvedResource::placeholder(images.resource_id)),
+                )
+            }
+        });
         let origin_index = node.parent as usize;
         let origin = self.node_row(origin_index)?;
         // JS `entry.layoutBox !== null ? entry.layoutBox : originRect`: a
@@ -2221,6 +2439,14 @@ impl<'a> Walker<'a> {
                 bg_layers: background_layers.as_ref().map(|(_, layers)| layers.as_slice()),
                 backdrop_blur,
                 filter_state: filter_state.as_ref(),
+                #[cfg(feature = "abi-v5")]
+                images: images_row.as_ref(),
+                #[cfg(feature = "abi-v5")]
+                legacy_bg_image,
+                #[cfg(feature = "abi-v5")]
+                img_resource: None,
+                #[cfg(feature = "abi-v5")]
+                svg_resource: None,
             };
             #[cfg(all(feature = "abi-v2", not(feature = "abi-v4")))]
             let extras = PaintExtras {
@@ -2314,6 +2540,16 @@ impl<'a> Walker<'a> {
         );
         for item in &mut self.items[item_start..] {
             item.pseudo = code;
+        }
+        #[cfg(feature = "abi-v5")]
+        {
+            let item_end = self.items.len();
+            for record in &mut self.image_items {
+                let index = record.item_index as usize;
+                if index >= item_start && index < item_end {
+                    record.pseudo = code;
+                }
+            }
         }
         Ok(())
     }
@@ -3004,6 +3240,220 @@ impl<'a> Walker<'a> {
         }
     }
 
+    /// Push one S2d `TEXTURE_QUAD` (kind 4) item and its image-item
+    /// descriptor record (feature `abi-v5`).
+    #[cfg(feature = "abi-v5")]
+    #[allow(clippy::too_many_arguments)]
+    fn emit_texture_quad_item(
+        &mut self,
+        node_id: i32,
+        role: f64,
+        screen: &[f64; 4],
+        box_radius: &[f64; 4],
+        clip: &Option<[f64; 4]>,
+        opacity: f64,
+        matrix: &Matrix6,
+        transform_origin: Option<[f64; 2]>,
+        resource: &ResolvedResource,
+        uv: [f64; 4],
+        meta_flags: u32,
+        object_fit: u32,
+        layer_index: u32,
+        layer_count: u32,
+    ) {
+        let item_index = self.items.len() as u32;
+        self.items.push(Item {
+            kind: s2d::KIND_TEXTURE_QUAD,
+            role,
+            node_id,
+            rect: *screen,
+            matrix: *matrix,
+            transform_origin,
+            radius: *box_radius,
+            radius_y: None,
+            color: [1.0, 1.0, 1.0, opacity],
+            border_color: crate::TRANSPARENT,
+            border_width: 0.0,
+            clip_rect: *clip,
+            texture_ref: Some(resource.texture_ref),
+            tex_or_atlas_page: resource.page,
+            glyph_uvs: None,
+            uv_rect: Some(uv),
+            aux_handle: -1.0,
+            flags: 0,
+            opacity,
+            extra: [0.0; 4],
+            border_widths: None,
+            a_extra: None,
+            border_style: None,
+            text_stroke: None,
+            clip_shape: None,
+            pseudo: 0,
+            placeholder: false,
+            text_meta: 0,
+        });
+        self.image_items.push(ImageItemRecord {
+            item_index,
+            node_id,
+            role: role as u32,
+            resource_row: resource.row_id,
+            resource_id: resource.resource_id,
+            layer_index,
+            layer_count,
+            object_fit,
+            flags: meta_flags,
+            pseudo: 0,
+        });
+    }
+
+    /// Emit the node-bound SVG / IMG `TEXTURE_QUAD` items after the box /
+    /// inset-shadow paint (before the filter item), mirroring JS
+    /// `paintBoxSurface` order (feature `abi-v5`). SVG wins when both
+    /// bindings exist; IMG computes `object-fit` geometry from the decoded
+    /// word-119 images row and the resource natural size, falling back to the
+    /// legacy full-image quad.
+    #[cfg(feature = "abi-v5")]
+    #[allow(clippy::too_many_arguments)]
+    fn emit_s2d_node_quads(
+        &mut self,
+        node_id: i32,
+        style: &DecodedStyle,
+        rect: &[f64; 4],
+        screen: &[f64; 4],
+        clip: &Option<[f64; 4]>,
+        opacity: f64,
+        matrix: &Matrix6,
+        transform_origin: Option<[f64; 2]>,
+        box_radius: &[f64; 4],
+        images: Option<&DecodedImagesRow>,
+        img_resource: Option<ResolvedResource>,
+        svg_resource: Option<ResolvedResource>,
+    ) {
+        if let Some(res) = svg_resource {
+            let uv = res.uv_or_default();
+            self.emit_texture_quad_item(
+                node_id,
+                s2d::ROLE_CODE_SVG,
+                screen,
+                box_radius,
+                clip,
+                opacity,
+                matrix,
+                transform_origin,
+                &res,
+                uv,
+                s2d::IMAGE_ITEM_FLAG_SVG,
+                0,
+                0,
+                0,
+            );
+            return;
+        }
+        let Some(res) = img_resource else {
+            return;
+        };
+        let mut geometry: Option<s2d::ObjectFitGeometry> = None;
+        let mut fit_used = 0u32;
+        if let Some(images) = images {
+            let fit = images.object_fit;
+            let declares = (fit != s2d::OBJECT_FIT_UNSET && fit != s2d::OBJECT_FIT_FILL)
+                || images.position_declares;
+            if declares && fit != s2d::OBJECT_FIT_UNSET {
+                if let Some(natural) = res.natural {
+                    let bw = style.border_widths;
+                    let content_rect = [
+                        rect[0] + bw[3],
+                        rect[1] + bw[0],
+                        (rect[2] - bw[3] - bw[1]).max(0.0),
+                        (rect[3] - bw[0] - bw[2]).max(0.0),
+                    ];
+                    if let Some(g) = s2d::resolve_object_fit_geometry(
+                        fit,
+                        images.position_tokens.as_deref(),
+                        content_rect,
+                        natural,
+                        res.uv_or_default(),
+                    ) {
+                        geometry = Some(g);
+                        fit_used = fit;
+                    }
+                }
+            }
+        }
+        if let Some(g) = geometry {
+            let image_rect = to_screen_rect(&g.rect, &self.input.viewport);
+            let content_screen = to_screen_rect(&g.content_rect, &self.input.viewport);
+            let image_clip = match clip {
+                Some(c) => Some(intersect_rect(*c, content_screen)),
+                None => Some(content_screen),
+            };
+            self.emit_texture_quad_item(
+                node_id,
+                s2d::ROLE_CODE_IMAGE,
+                &image_rect,
+                box_radius,
+                &image_clip,
+                opacity,
+                matrix,
+                transform_origin,
+                &res,
+                g.uv,
+                s2d::IMAGE_ITEM_FLAG_OBJECT_FIT_GEOMETRY,
+                fit_used,
+                0,
+                0,
+            );
+        } else {
+            let uv = res.uv_or_default();
+            self.emit_texture_quad_item(
+                node_id,
+                s2d::ROLE_CODE_IMAGE,
+                screen,
+                box_radius,
+                clip,
+                opacity,
+                matrix,
+                transform_origin,
+                &res,
+                uv,
+                0,
+                0,
+                0,
+                0,
+            );
+        }
+    }
+
+    /// `abi-v5` backgroundLayers path predicate: mirrors JS `layerPrepared`
+    /// (`gradientReady || (paintableUrl && (prepared.length > 1 ||
+    /// !hasLegacyImageRef))`). Gradient layers are paintable when resolved; a
+    /// url layer is paintable when its `resource_id` matches a staged resource
+    /// row; `hasLegacyImageRef` is a non-zero images-row `resource_id`.
+    #[cfg(feature = "abi-v5")]
+    fn s2d_take_layer_path(
+        &self,
+        layers: &[BackgroundLayerPlan],
+        extras: &PaintExtras<'_>,
+    ) -> bool {
+        let mut gradient_ready = false;
+        let mut paintable_url = false;
+        for layer in layers {
+            match layer {
+                BackgroundLayerPlan::Gradient(_) => gradient_ready = true,
+                BackgroundLayerPlan::Image { resource_id } => {
+                    if self.resource_by_id(*resource_id).is_some() {
+                        paintable_url = true;
+                    }
+                }
+            }
+        }
+        let has_legacy_image_ref = extras
+            .images
+            .as_ref()
+            .map_or(false, |images| images.resource_id != 0);
+        gradient_ready || (paintable_url && (layers.len() > 1 || !has_legacy_image_ref))
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn paint_box_surface(
         &mut self,
@@ -3146,7 +3596,7 @@ impl<'a> Walker<'a> {
         // Multi-layer backgroundLayers path (feature abi-v2): background
         // color box first, then gradient layers bottom-to-top (last listed
         // layer first), then the border-only box, then inset shadows.
-        #[cfg(feature = "abi-v2")]
+        #[cfg(all(feature = "abi-v2", not(feature = "abi-v5")))]
         if let Some(layers) = extras.bg_layers {
             if !layers.is_empty() {
                 if bg_visible {
@@ -3224,6 +3674,129 @@ impl<'a> Walker<'a> {
             }
         }
 
+        // abi-v5 backgroundLayers path: gradient layers mirror the abi-v2
+        // branch; image (url) layers emit TEXTURE_QUAD role 13 items in
+        // reverse layer order (unresolved resources skipped). The path is
+        // taken only under the JS `layerPrepared` predicate; otherwise the
+        // legacy gradient / background-image / box path runs.
+        #[cfg(feature = "abi-v5")]
+        if let Some(layers) = extras.bg_layers {
+            if !layers.is_empty() && self.s2d_take_layer_path(layers, extras) {
+                if bg_visible {
+                    let mut fill = style.bg_color;
+                    fill[3] = clamp01(fill[3] * opacity);
+                    self.push_box_item(
+                        node_id,
+                        screen,
+                        &box_radius,
+                        clip,
+                        opacity,
+                        fill,
+                        crate::TRANSPARENT,
+                        0.0,
+                        ROLE_CODE_BACKGROUND,
+                        0,
+                        style.border_widths,
+                        matrix,
+                        transform_origin,
+                    );
+                }
+                let multi_layer = layers.len() > 1;
+                let single_aux = if multi_layer {
+                    -1.0
+                } else {
+                    style
+                        .gradient_ref
+                        .map(|r| (r - 1) as f64)
+                        .unwrap_or(-1.0)
+                };
+                let layer_count = layers.len() as u32;
+                for (index, layer) in layers.iter().enumerate().rev() {
+                    match layer {
+                        BackgroundLayerPlan::Gradient(layer) => {
+                            self.emit_gradient_item(
+                                node_id,
+                                single_aux,
+                                &layer.gradient,
+                                &box_radius,
+                                rect,
+                                screen,
+                                clip,
+                                opacity,
+                                matrix,
+                                transform_origin,
+                                Some(layer.flags),
+                                layer.geometry,
+                            );
+                        }
+                        BackgroundLayerPlan::Image { resource_id } => {
+                            if let Some(res) = self.resource_by_id(*resource_id) {
+                                let uv = res.uv_or_default();
+                                self.emit_texture_quad_item(
+                                    node_id,
+                                    s2d::ROLE_CODE_BACKGROUND_IMAGE,
+                                    screen,
+                                    &box_radius,
+                                    clip,
+                                    opacity,
+                                    matrix,
+                                    transform_origin,
+                                    &res,
+                                    uv,
+                                    s2d::IMAGE_ITEM_FLAG_LAYER,
+                                    0,
+                                    index as u32,
+                                    layer_count,
+                                );
+                            }
+                        }
+                    }
+                }
+                if border_visible {
+                    self.emit_border_only_box(
+                        node_id,
+                        style,
+                        screen,
+                        &box_radius,
+                        clip,
+                        opacity,
+                        border_pattern,
+                        matrix,
+                        transform_origin,
+                    );
+                }
+                for shadow in shadow_layers.iter().filter(|s| s.inset) {
+                    self.emit_shadow_item(
+                        node_id,
+                        shadow,
+                        shadow_aux,
+                        rect,
+                        screen,
+                        clip,
+                        &box_radius,
+                        opacity,
+                        matrix,
+                        transform_origin,
+                    );
+                }
+                self.emit_s2d_node_quads(
+                    node_id,
+                    style,
+                    rect,
+                    screen,
+                    clip,
+                    opacity,
+                    matrix,
+                    transform_origin,
+                    &box_radius,
+                    extras.images,
+                    extras.img_resource,
+                    extras.svg_resource,
+                );
+                return;
+            }
+        }
+
         // Legacy single GRAD_REF path: a valid gradient replaces the
         // background box; a visible border still paints as a border-only BOX
         // item AFTER the gradient (emitItem order). Inset shadows keep their
@@ -3271,6 +3844,95 @@ impl<'a> Walker<'a> {
                     transform_origin,
                 );
             }
+            #[cfg(feature = "abi-v5")]
+            self.emit_s2d_node_quads(
+                node_id,
+                style,
+                rect,
+                screen,
+                clip,
+                opacity,
+                matrix,
+                transform_origin,
+                &box_radius,
+                extras.images,
+                extras.img_resource,
+                extras.svg_resource,
+            );
+            return;
+        }
+
+        // abi-v5 legacy single background image (StyleRecord v2 word 119
+        // images row `resource_id != 0`): gradient wins over image (the
+        // gradient branch above returns first); a resolved resource row
+        // supplies texture_ref / page / uv, an unresolved resource_id emits
+        // the JS page-0 placeholder quad. Item order mirrors JS: image item,
+        // border-only box, inset shadows, node SVG/IMG quads.
+        #[cfg(feature = "abi-v5")]
+        if let Some(res) = extras.legacy_bg_image {
+            let uv = res.uv_or_default();
+            let meta_flags = if res.row_id == 0 {
+                s2d::IMAGE_ITEM_FLAG_PLACEHOLDER
+            } else {
+                0
+            };
+            self.emit_texture_quad_item(
+                node_id,
+                s2d::ROLE_CODE_BACKGROUND_IMAGE,
+                screen,
+                &box_radius,
+                clip,
+                opacity,
+                matrix,
+                transform_origin,
+                &res,
+                uv,
+                meta_flags,
+                0,
+                0,
+                0,
+            );
+            if border_visible {
+                self.emit_border_only_box(
+                    node_id,
+                    style,
+                    screen,
+                    &box_radius,
+                    clip,
+                    opacity,
+                    border_pattern,
+                    matrix,
+                    transform_origin,
+                );
+            }
+            for shadow in shadow_layers.iter().filter(|s| s.inset) {
+                self.emit_shadow_item(
+                    node_id,
+                    shadow,
+                    shadow_aux,
+                    rect,
+                    screen,
+                    clip,
+                    &box_radius,
+                    opacity,
+                    matrix,
+                    transform_origin,
+                );
+            }
+            self.emit_s2d_node_quads(
+                node_id,
+                style,
+                rect,
+                screen,
+                clip,
+                opacity,
+                matrix,
+                transform_origin,
+                &box_radius,
+                extras.images,
+                extras.img_resource,
+                extras.svg_resource,
+            );
             return;
         }
 
@@ -3290,6 +3952,21 @@ impl<'a> Walker<'a> {
                     transform_origin,
                 );
             }
+            #[cfg(feature = "abi-v5")]
+            self.emit_s2d_node_quads(
+                node_id,
+                style,
+                rect,
+                screen,
+                clip,
+                opacity,
+                matrix,
+                transform_origin,
+                &box_radius,
+                extras.images,
+                extras.img_resource,
+                extras.svg_resource,
+            );
             return;
         }
 
@@ -3345,6 +4022,21 @@ impl<'a> Walker<'a> {
                 transform_origin,
             );
         }
+        #[cfg(feature = "abi-v5")]
+        self.emit_s2d_node_quads(
+            node_id,
+            style,
+            rect,
+            screen,
+            clip,
+            opacity,
+            matrix,
+            transform_origin,
+            &box_radius,
+            extras.images,
+            extras.img_resource,
+            extras.svg_resource,
+        );
     }
 
     fn visit_text_node(&mut self, node: &NodeRow, ctx: &WalkCtx) -> Result<(), PlanError> {
@@ -3358,6 +4050,8 @@ impl<'a> Walker<'a> {
                 node: node.node_id,
             });
         }
+        #[cfg(feature = "abi-v5")]
+        let _ = self.resolve_images_row(node, &style)?;
         // A gradient ref on a text node's own style row is ignored: JS
         // `visitTextNode` never reads `gradRef`, and a text node sharing its
         // gradient-parent's row must still paint its glyphs. The same holds
@@ -4409,6 +5103,20 @@ pub fn build_plan_v4<'a>(
     build_plan_inner(input, SideCtx::with_v4(side, v4))
 }
 
+/// Build plan items under feature `abi-v5` with the S2d resource input
+/// (`V5Input`). A `None` `v5` behaves like [`build_plan_v4`] (no staged
+/// resource rows: node-bound IMG/SVG bindings resolve nothing and style-word
+/// 119 legacy background images emit the page-0 placeholder).
+#[cfg(feature = "abi-v5")]
+pub fn build_plan_v5<'a>(
+    input: &'a PlanInput<'a>,
+    side: Option<&'a SideTableView<'a>>,
+    v4: Option<&'a V4Input<'a>>,
+    v5: Option<&'a V5Input<'a>>,
+) -> Result<PlanOutput, PlanError> {
+    build_plan_inner(input, SideCtx::with_v5(side, v4, v5))
+}
+
 fn build_plan_inner<'a>(
     input: &'a PlanInput<'a>,
     side: SideCtx<'a>,
@@ -4449,6 +5157,28 @@ fn build_plan_inner<'a>(
             }
         }
     }
+    #[cfg(feature = "abi-v5")]
+    let resource_table: Option<s2d::ResourceTable> = match side.v5 {
+        Some(v5) => match s2d::parse_resources(v5.resources) {
+            Ok(table) => Some(table),
+            Err(code) => return Err(PlanError::protocol(code)),
+        },
+        None => None,
+    };
+    #[cfg(feature = "abi-v5")]
+    if let Some(table) = &resource_table {
+        for row in &table.rows {
+            if row.resource_id != 0 {
+                let string_count = side
+                    .view
+                    .map(|view| view.ust1.document.strings.len())
+                    .unwrap_or(0);
+                if row.resource_id as usize > string_count {
+                    return Err(PlanError::protocol(s2d::ERR_RESOURCE_STRING_REF));
+                }
+            }
+        }
+    }
     if node_count == 0 {
         return Ok(PlanOutput {
             items: Vec::new(),
@@ -4467,6 +5197,8 @@ fn build_plan_inner<'a>(
             filter_steps: Vec::new(),
             #[cfg(feature = "abi-v4")]
             filter_functions: Vec::new(),
+            #[cfg(feature = "abi-v5")]
+            image_items: Vec::new(),
         });
     }
     // Pass 1: per-row structural validation (node kind, ranges, pseudo flag
@@ -4594,6 +5326,10 @@ fn build_plan_inner<'a>(
         filter_steps: Vec::new(),
         #[cfg(feature = "abi-v4")]
         filter_functions: Vec::new(),
+        #[cfg(feature = "abi-v5")]
+        resources: resource_table,
+        #[cfg(feature = "abi-v5")]
+        image_items: Vec::new(),
     };
     let root_ctx = WalkCtx {
         clip_layout: None,
@@ -4639,6 +5375,15 @@ fn build_plan_inner<'a>(
     let filter_steps = walker.filter_steps;
     #[cfg(feature = "abi-v4")]
     let filter_functions = walker.filter_functions;
+    #[cfg(feature = "abi-v5")]
+    let image_items = {
+        let mut table =
+            Vec::with_capacity(walker.image_items.len() * s2d::IMAGE_ITEM_STRIDE_FLOATS);
+        for record in &walker.image_items {
+            record.write_row(&mut table);
+        }
+        table
+    };
     #[cfg(feature = "abi-v2")]
     let mut items = walker.items;
     #[cfg(feature = "abi-v2")]
@@ -4688,6 +5433,8 @@ fn build_plan_inner<'a>(
         filter_steps,
         #[cfg(feature = "abi-v4")]
         filter_functions,
+        #[cfg(feature = "abi-v5")]
+        image_items,
     })
 }
 

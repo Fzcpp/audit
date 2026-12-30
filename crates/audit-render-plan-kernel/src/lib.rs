@@ -91,6 +91,21 @@
 //! `air_render_filter_function_*`) and draw-map exclusion of the markers.
 //! Item row stride stays 72 f32; words 70/71 stay untouched. `air_render_abi_version`
 //! stays 3 (abi-v4 is an additive, feature-gated export surface).
+//!
+//! Cargo feature `abi-v5 = ["abi-v4"]` (default off, M335) adds the S2d
+//! images / inline-SVG / `object-fit` / background `url()` layer slice on top
+//! of the `abi-v4` surface (73 functions / 76 exports with `abi-v5` on; the
+//! 43/46, 52/55, 55/58 and 68/71 lower-profile surfaces stay unchanged):
+//! `air_render_set_resources` + `air_render_resource_stride_u32` (16-u32-word
+//! resource input table keyed by UST1 `StringId` and `(node_id, quad_kind)`),
+//! StyleRecord v2 word 119 `ImagesRow` decode (object-fit / object-position),
+//! `TEXTURE_QUAD` (kind 4) emission for legacy background images (role 13),
+//! IMG nodes (role 14) and inline SVG nodes (role 15, subtree suppressed),
+//! backgroundLayers url layers in reverse layer order, and the image-item
+//! descriptor table (`air_render_image_item_*`, stride 12 f32). Item row
+//! stride stays 72 f32 and words 70/71 stay as defined above; role codes
+//! 13/14/15 append to the M268 / M297 roles 9..12. `air_render_abi_version`
+//! stays 3.
 
 pub mod core_embed;
 pub mod gradient;
@@ -102,6 +117,8 @@ pub mod transform;
 pub mod wasm_abi;
 #[cfg(feature = "abi-v2")]
 pub mod side_tables;
+#[cfg(feature = "abi-v5")]
+pub mod s2d;
 #[cfg(feature = "abi-v2")]
 pub use side_tables::{
     FILTER_KIND_BLUR, FILTER_KIND_BRIGHTNESS, FILTER_KIND_CONTRAST, FILTER_KIND_DROP_SHADOW,
@@ -184,6 +201,11 @@ pub const WORD_BACKDROP_FILTER_REF: usize = 113;
 /// the UST1 textExtras table) consumed under Cargo feature `abi-v2`.
 #[cfg(feature = "abi-v2")]
 pub const WORD_TEXT_EXTRAS_REF: usize = 117;
+/// StyleRecord v2 word 119: `images` side-table ref (1-based row id into the
+/// UST1 images table) consumed under Cargo feature `abi-v5`. With `abi-v5` off
+/// word 119 keeps the pre-slice fail-closed behavior (feature 12).
+#[cfg(feature = "abi-v5")]
+pub const WORD_IMAGES_REF: usize = 119;
 
 // Unsupported feature codes (SideRef word 108..119 map to 1..12).
 pub const FEATURE_GRADIENT_TABLE: u32 = 1;

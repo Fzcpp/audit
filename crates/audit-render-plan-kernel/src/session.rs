@@ -10,8 +10,10 @@ use crate::pack::{compute_batches, serialize_batches, write_instance};
 use crate::plan::{build_plan, write_item_matrix_row, write_item_row, PlanError, PlanInput, Viewport};
 #[cfg(all(feature = "abi-v2", not(feature = "abi-v4")))]
 use crate::plan::{build_plan_with_side, write_item_matrix_row, write_item_row, PlanError, PlanInput, SideTableView, Viewport};
-#[cfg(feature = "abi-v4")]
+#[cfg(all(feature = "abi-v4", not(feature = "abi-v5")))]
 use crate::plan::{build_plan_v4, write_item_matrix_row, write_item_row, PlanError, PlanInput, SideTableView, V4Input, Viewport};
+#[cfg(feature = "abi-v5")]
+use crate::plan::{build_plan_v5, write_item_matrix_row, write_item_row, PlanError, PlanInput, SideTableView, V4Input, V5Input, Viewport};
 #[cfg(feature = "abi-v2")]
 use crate::side_tables::{decode_side_tables, SideTableSet};
 use crate::{
@@ -109,6 +111,15 @@ pub struct RenderSession {
     /// `abi-v4`).
     #[cfg(feature = "abi-v4")]
     pub filter_functions: Vec<f32>,
+    /// Staged S2d resource rows (stride `s2d::RESOURCE_STRIDE_U32` = 16 u32
+    /// words) as passed to `air_render_set_resources` (feature `abi-v5`);
+    /// validated on staging and re-validated at build.
+    #[cfg(feature = "abi-v5")]
+    pub resources: Vec<u32>,
+    /// Image-item descriptor rows (stride `s2d::IMAGE_ITEM_STRIDE_FLOATS` =
+    /// 12 f32 words) of the last successful build (feature `abi-v5`).
+    #[cfg(feature = "abi-v5")]
+    pub image_items: Vec<f32>,
 }
 
 impl Default for RenderSession {
@@ -177,6 +188,10 @@ impl RenderSession {
             filter_steps: Vec::new(),
             #[cfg(feature = "abi-v4")]
             filter_functions: Vec::new(),
+            #[cfg(feature = "abi-v5")]
+            resources: Vec::new(),
+            #[cfg(feature = "abi-v5")]
+            image_items: Vec::new(),
         }
     }
 
@@ -335,6 +350,24 @@ impl RenderSession {
         STATUS_OK
     }
 
+    /// Stage S2d resource rows (stride `s2d::RESOURCE_STRIDE_U32` = 16 u32
+    /// words; feature `abi-v5`). Replaces the staged rows atomically on
+    /// success; malformed rows (`resource-row-invalid` / `resource-duplicate`)
+    /// or more than `s2d::MAX_RESOURCES` rows (`resource-limit-exceeded`) fail
+    /// closed with `STATUS_PROTOCOL_ERROR` and leave the previous rows
+    /// untouched.
+    #[cfg(feature = "abi-v5")]
+    pub fn set_resources(&mut self, rows: &[u32]) -> u32 {
+        if let Err(code) = crate::s2d::validate_resources(rows) {
+            self.protocol_error = code;
+            return STATUS_PROTOCOL_ERROR;
+        }
+        self.resources.clear();
+        self.resources.extend_from_slice(rows);
+        self.protocol_error = "";
+        STATUS_OK
+    }
+
     fn clear_grad_table(&mut self) {
         self.grad_table.clear();
         self.grad_table_present = false;
@@ -368,6 +401,10 @@ impl RenderSession {
             self.filter_steps.clear();
             self.filter_functions.clear();
         }
+        #[cfg(feature = "abi-v5")]
+        {
+            self.image_items.clear();
+        }
         self.last_status = status;
         self.unsupported_feature = feature;
         self.unsupported_node = node;
@@ -397,7 +434,7 @@ impl RenderSession {
             gradient_stops: &self.gradient_stops,
             transforms: &self.transforms,
         };
-        #[cfg(feature = "abi-v4")]
+        #[cfg(all(feature = "abi-v4", not(feature = "abi-v5")))]
         let build_result = {
             let side_view = self.side_tables.as_ref().map(|tables| SideTableView {
                 ust1: tables,
@@ -408,6 +445,21 @@ impl RenderSession {
                 blend_rows: &self.blend_rows,
             };
             build_plan_v4(&input, side_view.as_ref(), Some(&v4))
+        };
+        #[cfg(feature = "abi-v5")]
+        let build_result = {
+            let side_view = self.side_tables.as_ref().map(|tables| SideTableView {
+                ust1: tables,
+                use_ust1_gradients: !self.legacy_gradients_set,
+                use_ust1_transforms: !self.legacy_transforms_set,
+            });
+            let v4 = V4Input {
+                blend_rows: &self.blend_rows,
+            };
+            let v5 = V5Input {
+                resources: &self.resources,
+            };
+            build_plan_v5(&input, side_view.as_ref(), Some(&v4), Some(&v5))
         };
         #[cfg(all(feature = "abi-v2", not(feature = "abi-v4")))]
         let build_result = {
@@ -443,6 +495,8 @@ impl RenderSession {
         let filter_steps = output.filter_steps;
         #[cfg(feature = "abi-v4")]
         let filter_functions = output.filter_functions;
+        #[cfg(feature = "abi-v5")]
+        let image_items = output.image_items;
         let items = output.items;
 
         let mut item_table: Vec<f32> = Vec::with_capacity(items.len() * ITEM_STRIDE_FLOATS);
@@ -503,6 +557,10 @@ impl RenderSession {
             self.filter_states = filter_states;
             self.filter_steps = filter_steps;
             self.filter_functions = filter_functions;
+        }
+        #[cfg(feature = "abi-v5")]
+        {
+            self.image_items = image_items;
         }
         self.plan_version = self.plan_version.wrapping_add(1);
         self.last_status = STATUS_OK;

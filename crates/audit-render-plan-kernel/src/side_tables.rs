@@ -1540,6 +1540,73 @@ pub fn resolve_ust1_background_layers(
     Ok(Some(out))
 }
 
+/// One backgroundLayers layer under Cargo feature `abi-v5`: the existing
+/// gradient layer plan or an image (url) layer carrying its UST1
+/// `images.resource_id` (1-based string id; 0 = no resource). The layer
+/// index in the row is the vector position (`resolve_ust1_background_layers_v5`
+/// pushes one entry per row layer, so unsupported cases still fail closed and
+/// unresolved resources are resolved/skipped by the caller).
+#[cfg(feature = "abi-v5")]
+#[derive(Debug, Clone, PartialEq)]
+pub enum BackgroundLayerPlan {
+    Gradient(BackgroundGradientLayer),
+    Image { resource_id: u32 },
+}
+
+/// `abi-v5` backgroundLayers resolver: gradient layers resolve exactly like
+/// [`resolve_ust1_background_layers`]; image (kind 3) layers resolve
+/// `image_ref` -> UST1 images row -> `resource_id` (`image_ref == 0` fails
+/// closed with `FEATURE_BG_LAYER_IMAGE` / feature 20, an out-of-range ref is
+/// the protocol error `background-layers-ref-out-of-range`). Whether a
+/// resource row exists for `resource_id` is decided by the caller (unresolved
+/// -> layer skipped).
+#[cfg(feature = "abi-v5")]
+pub fn resolve_ust1_background_layers_v5(
+    row: &BackgroundLayersRow,
+    gradients: &[GradientRow],
+    images: &[audit_ust1::ImagesRow],
+    rect: &[f64; 4],
+    rounded_corners: bool,
+) -> Result<Option<Vec<BackgroundLayerPlan>>, RowResolveError> {
+    if row.layers.is_empty() {
+        return Ok(None);
+    }
+    let mut out = Vec::with_capacity(row.layers.len());
+    for layer in &row.layers {
+        match layer.kind {
+            2 => {
+                let id = layer.gradient_ref;
+                if id == 0 {
+                    return Err(RowResolveError::Unsupported);
+                }
+                let index = (id - 1) as usize;
+                let Some(gradient_row) = gradients.get(index) else {
+                    return Err(RowResolveError::Protocol("background-layers-ref-out-of-range"));
+                };
+                out.push(BackgroundLayerPlan::Gradient(
+                    background_gradient_layer_from_row(gradient_row, rect, rounded_corners)?,
+                ));
+            }
+            1 | 4 => return Err(RowResolveError::UnsupportedCode(crate::FEATURE_BG_LAYER_COLOR)),
+            3 => {
+                let id = layer.image_ref;
+                if id == 0 {
+                    return Err(RowResolveError::UnsupportedCode(crate::FEATURE_BG_LAYER_IMAGE));
+                }
+                let index = (id - 1) as usize;
+                let Some(image_row) = images.get(index) else {
+                    return Err(RowResolveError::Protocol("background-layers-ref-out-of-range"));
+                };
+                out.push(BackgroundLayerPlan::Image {
+                    resource_id: image_row.resource_id,
+                });
+            }
+            _ => return Err(RowResolveError::Unsupported),
+        }
+    }
+    Ok(Some(out))
+}
+
 /// Concrete resolved clip geometry (absolute layout px), the input contract of
 /// `normalizeResolvedClipShape` / `ClipShapeTableBuilder.addShape`.
 #[derive(Debug, Clone, PartialEq)]

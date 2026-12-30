@@ -196,7 +196,7 @@ fn metadata_describes_46_export_abi_contract() {
             assert!(core_embed::EXPORT_FUNCTION_NAMES.contains(&name));
         }
     }
-    #[cfg(feature = "abi-v4")]
+    #[cfg(all(feature = "abi-v4", not(feature = "abi-v5")))]
     {
         assert_eq!(core_embed::EXPORT_FUNCTION_COUNT, 68);
         assert_eq!(core_embed::WASM_EXPORT_COUNT, 71);
@@ -239,6 +239,58 @@ fn metadata_describes_46_export_abi_contract() {
             );
         }
         // Every v1 export stays present in the v4 list.
+        for name in core_embed::V1_EXPORT_FUNCTION_NAMES {
+            assert!(core_embed::EXPORT_FUNCTION_NAMES.contains(&name));
+        }
+    }
+    #[cfg(feature = "abi-v5")]
+    {
+        assert_eq!(core_embed::EXPORT_FUNCTION_COUNT, 73);
+        assert_eq!(core_embed::WASM_EXPORT_COUNT, 76);
+        assert_eq!(core_embed::V1_EXPORT_FUNCTION_NAMES.len(), 43);
+        // The 12 abi-v2/v3 + 13 abi-v4 exports plus the 5 M335 S2d exports.
+        for added in [
+            "air_render_set_side_tables",
+            "air_render_clip_table_len",
+            "air_render_clip_table_ptr",
+            "air_render_clip_table_width",
+            "air_render_clip_table_height",
+            "air_render_draw_item_count",
+            "air_render_draw_items_ptr",
+            "air_render_text_shadow_count",
+            "air_render_text_shadow_ptr",
+            "air_render_set_side_tables_from_segment",
+            "air_render_set_styles_from_segment",
+            "air_render_set_tree_from_segments",
+            "air_render_set_blend",
+            "air_render_group_count",
+            "air_render_group_ptr",
+            "air_render_group_stride_floats",
+            "air_render_filter_state_count",
+            "air_render_filter_state_ptr",
+            "air_render_filter_state_stride_floats",
+            "air_render_filter_step_count",
+            "air_render_filter_step_ptr",
+            "air_render_filter_step_stride_floats",
+            "air_render_filter_function_count",
+            "air_render_filter_function_ptr",
+            "air_render_filter_function_stride_floats",
+            "air_render_set_resources",
+            "air_render_resource_stride_u32",
+            "air_render_image_item_count",
+            "air_render_image_item_ptr",
+            "air_render_image_item_stride_floats",
+        ] {
+            assert!(
+                core_embed::EXPORT_FUNCTION_NAMES.contains(&added),
+                "missing abi-v5 export {added}"
+            );
+            assert!(
+                !core_embed::V1_EXPORT_FUNCTION_NAMES.contains(&added),
+                "{added} must not be part of the v1 export list"
+            );
+        }
+        // Every v1 export stays present in the v5 list.
         for name in core_embed::V1_EXPORT_FUNCTION_NAMES {
             assert!(core_embed::EXPORT_FUNCTION_NAMES.contains(&name));
         }
@@ -354,6 +406,7 @@ fn source_has_no_extra_no_mangle_exports() {
         ("plan.rs", include_str!("../src/plan.rs")),
         ("session.rs", include_str!("../src/session.rs")),
         ("side_tables.rs", include_str!("../src/side_tables.rs")),
+        ("s2d.rs", include_str!("../src/s2d.rs")),
         ("style.rs", include_str!("../src/style.rs")),
         ("transform.rs", include_str!("../src/transform.rs")),
         ("wasm_abi.rs", include_str!("../src/wasm_abi.rs")),
@@ -374,14 +427,17 @@ fn source_has_no_extra_no_mangle_exports() {
     }
     // Source text always declares the 43 v1 exports plus the 9 `abi-v2`
     // gated exports plus the 3 `abi-v3` gated exports plus the 13 `abi-v4`
-    // gated exports; only the active build compiles the gated ones in.
+    // gated exports plus the 5 `abi-v5` gated S2d exports; only the active
+    // build compiles the gated ones in.
     #[cfg(not(feature = "abi-v2"))]
-    assert_eq!(total_no_mangle, core_embed::EXPORT_FUNCTION_COUNT + 9 + 3 + 13);
+    assert_eq!(total_no_mangle, core_embed::EXPORT_FUNCTION_COUNT + 9 + 3 + 13 + 5);
     #[cfg(all(feature = "abi-v2", not(feature = "abi-v3")))]
-    assert_eq!(total_no_mangle, core_embed::EXPORT_FUNCTION_COUNT + 3 + 13);
+    assert_eq!(total_no_mangle, core_embed::EXPORT_FUNCTION_COUNT + 3 + 13 + 5);
     #[cfg(all(feature = "abi-v3", not(feature = "abi-v4")))]
-    assert_eq!(total_no_mangle, core_embed::EXPORT_FUNCTION_COUNT + 13);
-    #[cfg(feature = "abi-v4")]
+    assert_eq!(total_no_mangle, core_embed::EXPORT_FUNCTION_COUNT + 13 + 5);
+    #[cfg(all(feature = "abi-v4", not(feature = "abi-v5")))]
+    assert_eq!(total_no_mangle, core_embed::EXPORT_FUNCTION_COUNT + 5);
+    #[cfg(feature = "abi-v5")]
     assert_eq!(total_no_mangle, core_embed::EXPORT_FUNCTION_COUNT);
 }
 

@@ -49,6 +49,21 @@ alpha fold, backdrop RSS ignoring non-blur steps), group boundary markers
 group descriptor table and the filter-state / step / function descriptor
 tables — see "ABI v4" at the end of this document.
 
+M335 (2026-12-30) adds the default-off Cargo feature `abi-v5 = ["abi-v4"]`
+with the S2d images / inline-SVG / `object-fit` / background `url()` layer
+slice on top of the `abi-v4` line (73 functions / 76 exports with `abi-v5`
+on; the 43/46, 52/55, 55/58 and 68/71 lower-profile surfaces and the committed
+feature-off `dist/` artifact stay unchanged): `air_render_set_resources` +
+`air_render_resource_stride_u32` (16-u32 resource input table), StyleRecord v2
+word 119 `ImagesRow` decode (object-fit / object-position), `TEXTURE_QUAD`
+(kind 4) emission for legacy background images (role 13), IMG nodes (role 14)
+and inline SVG nodes (role 15, subtree suppressed), backgroundLayers url
+layers in reverse order, and the image-item descriptor table
+(`air_render_image_item_*`, stride 12 f32). Item row stride stays 72 f32 and
+item words 70/71 stay as defined (word 70 = M268 text metadata bitfield, word
+71 reserved 0); roles 13/14/15 append to the M268 / M297 roles 9..12 — see
+"ABI v5" at the end of this document.
+
 ## Reference JS parity targets
 
 All parity checks compare against the live JS implementation:
@@ -406,6 +421,10 @@ Handle table is a thread-local `RefCell<Vec<Option<RenderSession>>>`; handle
   `air_render_unsupported_feature`, `air_render_unsupported_node`,
   `air_render_protocol_error_ptr`, `air_render_protocol_error_len`
 
+Under Cargo feature `abi-v2` 9 additive exports compile in (52 functions),
+under `abi-v3` 3 handoff segment consumers (55), under `abi-v4` 13 S2e
+exports (68), and under `abi-v5` 5 S2d exports (73; see "ABI v5").
+
 ### Input staging
 
 - Input staging lives in the shared `audit-arena` thread-local singleton
@@ -552,7 +571,11 @@ record or the already-resolved pure-translation matrix, and set
   metadata bitfield (M268; see "S2c" below; 0 for non-S2c items), word 71
   reserved 0. Role codes: 1 background, 2 border, 3 glyph, 4 gradient, 5
   shadow, 6 backdrop-blur, 7 filter, 8 pseudo-content, 9 text-decoration, 10
-  selection.
+  selection, 11 group-open, 12 group-close, 13 background-image (M335
+  `abi-v5`), 14 image (`abi-v5`), 15 svg (`abi-v5`). Under `abi-v5` the
+  `TEXTURE_QUAD` (kind 4) items carry their S2d per-item metadata in the
+  separate image-item descriptor table (`air_render_image_item_*`), not in
+  item words 70/71 (see "ABI v5").
   The item transform matrix/origin is stored in the separate item matrix table
   below (the 72-float item row itself stays unchanged from v2).
 - `air_render_item_matrices_ptr(h)` — per-item transform table, f32, stride
@@ -614,11 +637,13 @@ slice; they are listed so no caller mistakes the prototype for full parity:
   color / text layers (explicit feature codes 19..23), gradient descriptors
   outside the CSS Images 3 keyword / `px` / `%` grammar (e.g.
   `em`/`rem`/`calc`), `descriptor` strings that are not ASCII,
-  percent/string stop positions (adapter-level normalization), background
-  images / `TEXTURE_QUAD` / `SVG_QUAD`, object-fit, group markers
-  (`mixBlendMode` / `isolation` / opacity group FBO semantics — opacity
-  always multiplies per item, and opacity < 1 with filter/backdrop triggers
-  fails closed feature 24), 3D/perspective transforms or matrix
+  percent/string stop positions (adapter-level normalization),
+  background images / `TEXTURE_QUAD` / `SVG_QUAD` / object-fit — supported
+  under `abi-v5` for the S2d slice below (legacy word-119 background image,
+  node-bound IMG with object-fit/object-position geometry, inline SVG quad
+  with subtree suppression, backgroundLayers url layers; SVG emits kind 4
+  `TEXTURE_QUAD` for JS parity, `SVG_QUAD` kind 7 stays unused),
+  group markers covered by M297 `abi-v4` below, 3D/perspective transforms or matrix
   decomposition (the transform row carries a 2D affine
   `[a, b, c, d, tx, ty]` only; percent `translate` coefficients resolve
   against the box, other percentage units stay adapter-normalized),
@@ -637,10 +662,12 @@ slice; they are listed so no caller mistakes the prototype for full parity:
   level overrides of those channels remain adapter-pre-scan or fail-closed.
 - **Style inputs**: percent/em/rem/etc. border widths (fail closed with
   feature 13), percentage/raw border radius (numeric px only), `visibility:
-  hidden/collapse` (feature 15), SideRef tables 115, 116, 118, 119 (features
-  8, 9, 11, 12; under `abi-v2` words 108 gradient, 109 shadow, 110 transform,
-  111 clipShapes, 112 filters, 113 backdropFilters, 114 backgroundLayers and
-  117 textExtras are consumed), box extras fields not present in the 128-word
+  hidden/collapse` (feature 15), SideRef tables 115, 116, 118 (features
+  8, 9, 11); word 119 keeps feature 12 outside `abi-v5` and is consumed as
+  the UST1 images row under `abi-v5` (under `abi-v2` words 108 gradient, 109
+  shadow, 110 transform, 111 clipShapes, 112 filters, 113 backdropFilters,
+  114 backgroundLayers and 117 textExtras are consumed), box extras fields
+  not present in the 128-word
   v2 record (mix-blend, isolation, clip-path, filter, transform-origin tokens,
   text-decoration, etc.).
   Gradient refs: inline gradient objects are adapter-interned rows; the
@@ -652,7 +679,10 @@ slice; they are listed so no caller mistakes the prototype for full parity:
   text-shadow layers surface through the text-shadow output table.
   Background layer refs: UST1 backgroundLayers rows (word 114 = row id + 1)
   support gradient layers (non-repeating and the repeating single-item
-  branches); url/image/color/text layers fail closed feature 20/21.
+  branches); url/image/color/text layers fail closed feature 20/21 outside
+  `abi-v5` (under `abi-v5` url/image kind 3 layers resolve `image_ref` ->
+  images row -> resource row and emit `TEXTURE_QUAD` role 13 items, see
+  "ABI v5"; feature 20 stays for the malformed `image_ref == 0` case).
   Filter refs: UST1 filters rows (word 112 = row id + 1) support blur + exact
   identity steps; backdropFilters rows (word 113 = row id + 1) derive the
   backdrop blur RSS. textExtras rows (word 117 = row id + 1) supply the
@@ -680,7 +710,9 @@ slice; they are listed so no caller mistakes the prototype for full parity:
   `backgroundClipText`, `textDecorations`, `selectionHighlights`,
   `nodeParentIds`, `nodeClipShapes` are not produced (their features fail
   closed or stay adapter-pre-scan; clip ancestry is already stamped on items
-  by the kernel). The gradient table IS produced (`air_render_grad_table_*`),
+  by the kernel; under `abi-v5` the image-item descriptor table carries the
+  S2d per-item metadata the adapter needs to reconstruct `plan.images` and
+  `plan.backgroundLayers`). The gradient table IS produced (`air_render_grad_table_*`),
   the per-item transform matrix/origin table IS produced
   (`air_render_item_matrices_ptr`, mirroring `aMatLoc1` / `aMatLoc2`), and the
   text-shadow layer table IS produced (`air_render_text_shadow_count` / `_ptr`,
@@ -745,7 +777,8 @@ this crate as a path/rlib dependency and calls
 - `core_embed` API: `NAMESPACE_PREFIX = "air_render_"`, `ABI_VERSION = 3`,
   `EXPORT_FUNCTION_COUNT` / `WASM_EXPORT_COUNT` = 43/46 (feature off), 52/55
   (`abi-v2` only), 55/58 (`abi-v3`, M243 adds the 3 handoff segment consumer
-  exports), 68/71 (`abi-v4`, M297 adds the 13 S2e exports),
+  exports), 68/71 (`abi-v4`, M297 adds the 13 S2e exports), 73/76 (`abi-v5`,
+  M335 adds the 5 S2d resource / image-item exports),
   `WASM_IMPORT_COUNT = 0`, `NON_FUNCTION_EXPORT_NAMES`, sorted
   `EXPORT_FUNCTION_NAMES`, `export_symbols() -> [ExportSymbol; EXPORT_FUNCTION_COUNT]`,
   and `init() -> u32` (idempotent, allocation-free, returns `STATUS_OK`, does
@@ -758,7 +791,8 @@ this crate as a path/rlib dependency and calls
   `__data_end` / `__heap_base`); the committed standalone artifact stays the
   feature-off v1 build under all feature profiles, while the active
   `EXPORT_FUNCTION_NAMES` / `export_symbols()` table follows the enabled
-  feature (52/55 under `abi-v2`, 55/58 under `abi-v3`, 68/71 under `abi-v4`).
+  feature (52/55 under `abi-v2`, 55/58 under `abi-v3`, 68/71 under `abi-v4`,
+  73/76 under `abi-v5`).
 
 ## Build / test
 
@@ -2428,3 +2462,265 @@ artifact additionally embeds its original checkout path
 panic `Location` data; rebuilding at another path (e.g. `wt-297`) changes that
 path string even for untouched HEAD source — wasm bytes are path / toolchain
 provenance, not behavior (same caveat as M243 above).
+
+## ABI v5 — S2d images / SVG / object-fit / background url layers (Cargo feature `abi-v5`, M335)
+
+M335 (2026-12-30) adds Cargo feature `abi-v5 = ["abi-v4"]` (default off) on
+top of the merged `abi-v4` line: the S2d kernel slice (resource input table,
+StyleRecord v2 word 119 `ImagesRow` decode, `TEXTURE_QUAD` emission for
+legacy background images / IMG nodes / inline SVG nodes / backgroundLayers url
+layers, object-fit / object-position geometry, and the image-item descriptor
+table). The feature-off v1 surface (43 functions / 46 exports), `abi-v2`
+(52/55), `abi-v3` (55/58) and `abi-v4` (68/71) are unchanged;
+`air_render_abi_version()` stays 3. With `abi-v5` on the namespace adds 5
+exports, 73 functions / 76 exports total:
+
+- `air_render_resource_stride_u32() -> 16` — S2d resource input row stride.
+- `air_render_set_resources(handle, ptr, row_count) -> u32` — resource input
+  row staging.
+- Image-item descriptor table: `air_render_image_item_count(handle)`,
+  `air_render_image_item_ptr(handle)`,
+  `air_render_image_item_stride_floats()` (12).
+
+### Re-verification against the current base (M268 / M297)
+
+The M290 survey proposed role codes 9/10/11 and item words 70/71 for S2d;
+at the M335 base those are already occupied: M268 S2c uses roles 9
+(`text-decoration`) / 10 (`selection`) and item word 70 (text metadata
+bitfield); M297 `abi-v4` uses roles 11 (`group-open`) / 12 (`group-close`) and
+keeps word 71 reserved 0. The slice therefore appends role codes **13**
+(`background-image`), **14** (`image`) and **15** (`svg`), keeps the 72-float
+item row stride and words 70/71 untouched, and moves the S2d per-item
+metadata into the new image-item descriptor table. SVG inline quads emit
+kind 4 (`TEXTURE_QUAD`) exactly like the JS oracle (SVG_QUAD kind 7 stays
+unused). No new Cargo capability bit is added; presence is observed through
+the 5 new exports.
+
+### Resource input table (`air_render_set_resources`)
+
+`air_render_set_resources(handle, ptr, row_count) -> u32` stages `row_count`
+rows, stride `s2d::RESOURCE_STRIDE_U32` = 16 u32 words (64 B), replacing the
+staged table atomically; `row_count = 0` clears it. Row layout:
+
+| word | field |
+| --- | --- |
+| 0 | `resource_id` (UST1 StringId, 1-based; 0 = none) |
+| 1 | `node_id` (i32; -1 = unbound; node-bound quads: IMG/SVG) |
+| 2 | `quad_kind`: 0 style-keyed only, 1 IMG, 2 SVG (3.. reserved) |
+| 3 | `texture_ref` (raw numeric item `textureRef`) |
+| 4 | `page` (item `texOrAtlasPage`) |
+| 5..8 | `uv_rect[4]` f32 bits (u0, v0, u1, v1; flags bit 0 = present, else default `[0,0,1,1]`) |
+| 9..10 | `natural_w`, `natural_h` f32 bits (both > 0 = known natural size, else unknown) |
+| 11 | `flags`: bit 0 `uv_present`; bits 1..31 reserved zero |
+| 12..15 | reserved zero |
+
+Validation is fail-closed (`STATUS_PROTOCOL_ERROR`, stable protocol error
+codes, previous rows untouched): malformed row / unknown flag bit / reserved
+word non-zero / `quad_kind > 2` / `quad_kind` 1 or 2 with `node_id < 0` /
+`quad_kind` 0 with `node_id != -1` / non-finite uv or natural floats ->
+`resource-row-invalid`; duplicate non-zero `resource_id` or duplicate
+`(node_id, quad_kind)` binding (quad_kind 1/2) -> `resource-duplicate`; more
+than `MAX_RESOURCES` (262,144) rows -> `resource-limit-exceeded`.
+Pointer/alignment/memory-range violations return `STATUS_INVALID_ARGUMENT`
+and an invalid handle `STATUS_INVALID_HANDLE` (consistent with the other
+staging exports, the pointer is validated before the handle). At build,
+every non-zero `resource_id` must be `<= staged UST1 string count` (0 when no
+UST1 side tables are staged) or the build fails with protocol error
+`resource-string-ref-out-of-range`; resource rows are re-parsed/validated at
+build so `build_plan_v5` is pure and fail-closed on direct callers.
+Lookups: `by_resource_id` (any quad kind) and `by_node((node_id, quad_kind))`
+(quad_kind 1/2).
+
+### StyleRecord v2 word 119 (`images` row)
+
+Under `abi-v5` style word 119 is consumed as the 1-based UST1 `images` side
+row ref (`s2d::decode_images_row`): `object_fit` codes 0 unset / 1 fill / 2
+contain / 3 cover / 4 none / 5 scale-down; `object_position_x` /
+`object_position_y` axes convert to CSS `<position>` tokens (keyword, px /
+percent length, edge keyword + offset; em/rem/vw/vh/ch become an `unknown`
+token that invalidates the value -> centered fallback, matching JS
+`classifyObjectPositionToken`). Both axes unset -> default centered position;
+exactly one axis set or an undecodable unit (7 autoKeyword / 8 linear) ->
+protocol error `images-row-invalid`; `object_position` declares when the
+decoded axis pair string differs from the JS default `"50% 50%"` (percent 50
+on both axes). A word-119 ref with no UST1 side tables / empty images table
+keeps the pre-slice `STATUS_UNSUPPORTED_FEATURE` feature code 12; an
+out-of-range ref is protocol error `images-ref-out-of-range`. Text nodes
+validate a word-119 ref on their own style row (fail-closed) but never emit
+image items. `s2d.rs` is the pure Rust module (resource parse/lookup maps,
+images decode, object-position token grammar, `resolve_object_fit_geometry`
+port, `ImageItemRecord`).
+
+### Emission semantics (JS oracle parity)
+
+- **Legacy background image** (role 13, kind 4): the word-119 images row with
+  `resource_id != 0` looks up the resource row by `resource_id`; a resolved
+  row supplies `texture_ref` / `page` / `uv` (`DEFAULT_UV` when the uv flag is
+  clear), an unresolved `resource_id` emits the JS page-0 placeholder quad
+  (`texture_ref = 0`, `page = 0`, `uv = [0,0,1,1]`, image-item flag
+  `PLACEHOLDER`). Gradient (word 108) wins over the image. Item order: image
+  item -> border-only box -> inset shadows -> node SVG/IMG quads -> filter
+  item. A row with `resource_id == 0` emits no legacy image.
+- **IMG node** (role 14, kind 4): resource row with `quad_kind = 1` and
+  `node_id == node.node_id`; no matching row emits nothing. `object-fit`
+  geometry is computed when the images row declares (`fit` not unset/fill, or
+  non-default position) and `fit != unset` and the resource row has a positive
+  natural size: `contentRect` = element box inset by the style border widths;
+  the Rust port of JS `resolveObjectFitGeometry` + `objectPositionOffsets`
+  yields the visible rect / UV mapped inside the resource UV; item
+  `clip_rect` = parent clip ∩ content screen (content screen when unclipped)
+  and image-item flag `OBJECT_FIT_GEOMETRY` + `object_fit` code are set.
+  Otherwise the legacy full-image quad paints (element screen rect, resource
+  uv, inherited clip). Item opacity / radius / matrix / clip-shape stamping
+  follow the other box-family items.
+- **Inline SVG node** (role 15, kind 4): resource row with `quad_kind = 2` and
+  `node_id == node.node_id` emits one kind-4 role-15 quad over the element
+  screen rect with the resource uv (default when absent) and suppresses the
+  subtree walk when the element rect is positive (JS `visit` returns before
+  children; group close / pseudo handling still runs). Without a binding row
+  the normal element walk runs. SVG and IMG bindings on the same node are
+  mutually exclusive in practice; SVG wins when both exist.
+- **backgroundLayers url layers** (role 13, kind 4): `resolve_ust1_background_layers_v5`
+  resolves gradient layers exactly like the `abi-v2` slice and image (kind 3)
+  layers via `image_ref` -> UST1 images row -> `resource_id` (`image_ref == 0`
+  keeps feature 20 for malformed rows; out-of-range `image_ref` is protocol
+  error `background-layers-ref-out-of-range`). The layer path is taken under
+  the JS `layerPrepared` predicate (`gradientReady || (paintableUrl &&
+  (layerCount > 1 || !hasLegacyImageRef))`, where `hasLegacyImageRef` is a
+  non-zero images-row `resource_id`); the background color box, layers in
+  reverse order (last listed layer first), border-only box and inset shadows
+  paint as before, and node SVG/IMG quads follow. Resolved url layers emit
+  kind 4 role 13 items with image-item flag `LAYER`, `layer_index` (0-based
+  row position) and `layer_count` (row layer count, unresolved layers
+  included); unresolved `resource_id`s are skipped (adapter reconstructs the
+  JS metadata-only mirror). When the predicate is false the legacy gradient /
+  background-image / box path runs (e.g. the emitter's single-url shape with
+  both word 114 and word 119 takes the legacy image path).
+- **Item row contract**: kind 4, role 13/14/15, nodeId, rect, box radius,
+  color `[1,1,1,opacity]`, transparent border, `borderWidth = 0`, local
+  matrix, clip rect, `texture_ref` (word 67 present flag 1, raw in word 25),
+  `texOrAtlasPage`, `uv_rect` present + 4, `auxHandle = -1`, `flags = 0`,
+  `opacity`, `extra = [0,0,0,0]`, word 68 pseudo code, word 69 = 0, words
+  70/71 remain 0. Pseudo elements get style-keyed legacy background images
+  and url layer quads (pseudo code stamped on item word 68 and on the
+  image-item record) but never IMG/SVG node bindings.
+- **Draw map / batches / packing**: kind 4 items are ordinary drawable items
+  (never excluded from `air_render_draw_items_ptr`); packing writes
+  `aParams = [4, texPage, -1, 0]` and `aUVRect` from the item uv, batches merge
+  by texture page.
+
+### Image-item descriptor table (`air_render_image_item_*`)
+
+One row (stride `IMAGE_ITEM_STRIDE_FLOATS` = 12 f32) per emitted
+`TEXTURE_QUAD` item, item-ordered:
+
+| word | field |
+| --- | --- |
+| 0 | `itemIndex` (row index into the item table) |
+| 1 | `nodeId` |
+| 2 | `role` (13 background-image, 14 image, 15 svg) |
+| 3 | `resourceRow` (1-based resource row id; 0 = legacy placeholder) |
+| 4 | `resourceId` (UST1 StringId the item resolved from; 0 = none) |
+| 5 | `layerIndex` (0-based backgroundLayers index; 0 when not a layer item) |
+| 6 | `layerCount` (backgroundLayers layer count; 0 when not a layer item) |
+| 7 | `objectFit` (IMG geometry fit code when flag bit 0 set; 0 otherwise) |
+| 8 | `flags` (bitmask below) |
+| 9 | `pseudo` (0 non-pseudo, 1 `::before`, 2 `::after`) |
+| 10..11 | reserved 0 |
+
+Flags: bit 0 `OBJECT_FIT_GEOMETRY` (IMG geometry applied), bit 1
+`PLACEHOLDER` (legacy background-image placeholder, no resource row), bit 2
+`SVG`, bit 3 `LAYER` (backgroundLayers url layer item). The table is cleared
+on failed builds; the adapter maps `resourceId` through the UST1 string pool
+to the JS `resourceId`/`src` strings and uses `itemIndex` / `layerIndex` /
+`layerCount` for the `plan.images` / `plan.backgroundLayers` mirrors.
+
+### Export surface / embedding under `abi-v5`
+
+`core_embed::EXPORT_FUNCTION_COUNT` = 73, `WASM_EXPORT_COUNT` = 76,
+`EXPORT_FUNCTION_NAMES` / `export_symbols()` include the 5 new names sorted;
+cfg splits are 43/46 (default), 52/55 (`abi-v2` only), 55/58 (`abi-v3`
+without `abi-v4`), 68/71 (`abi-v4` without `abi-v5`), 73/76 (`abi-v5`). The
+committed standalone `dist/audit_render_plan_kernel.wasm` remains the
+feature-off artifact (43 functions / 46 exports, 0 imports) and is NOT
+modified by M335; no abi-v5 wasm dist artifact is committed. Core profile
+wiring (`crates/audit-core`) and the adapter staging slice (S2d-3) are
+separate missions.
+
+### Behavior notes for the default / abi-v2 / abi-v3 / abi-v4 profiles
+
+`abi-v2` / `abi-v3` / `abi-v4` builds keep their behavior: word 119 keeps
+feature 12, backgroundLayers kind 3 keeps feature 20, no role 13/14/15 items
+or image-item table exist, and the v2/v4 entry points keep their semantics.
+Under `--features abi-v5` session builds use `build_plan_v5` with the staged
+resource rows; `build_plan_v4` / `build_plan_with_side` under an `abi-v5`
+build keep v5 emission semantics with no staged resource rows (word 119
+legacy images emit the page-0 placeholder; node bindings resolve nothing).
+
+### Build / test (M335)
+
+```bash
+cargo test --offline --locked --manifest-path crates/audit-render-plan-kernel/Cargo.toml
+cargo test --offline --locked --features abi-v2 --manifest-path crates/audit-render-plan-kernel/Cargo.toml
+cargo test --offline --locked --features abi-v3 --manifest-path crates/audit-render-plan-kernel/Cargo.toml
+cargo test --offline --locked --features abi-v4 --manifest-path crates/audit-render-plan-kernel/Cargo.toml
+cargo test --offline --locked --features abi-v5 --manifest-path crates/audit-render-plan-kernel/Cargo.toml
+cargo build --offline --locked --release --target wasm32-unknown-unknown --features abi-v5 \
+  --manifest-path crates/audit-render-plan-kernel/Cargo.toml
+mkdir -p out/abi-v5 && cp crates/audit-render-plan-kernel/target/wasm32-unknown-unknown/release/audit_render_plan_kernel.wasm out/abi-v5/
+node --test test/air-render-plan-kernel/*.test.mjs
+```
+
+M335 coverage: Rust `tests/abi_v5.rs` (15 tests): export surface / stride
+probes; resource staging validation matrix (flags/reserved/quad_kind/node
+binding/non-finite uv+natural/duplicate resource_id/duplicate node binding/row
+cap/null pointer/invalid handle/clear) plus build-time
+`resource-string-ref-out-of-range`; word-119 decode and negatives (no UST1 /
+empty table -> feature 12, out-of-range ref, one-axis position, linear unit,
+fit codes 0..5); legacy background image placeholder + resolved resource,
+gradient-wins precedence, border order; IMG object-fit geometry matrix
+(contain / cover crop / none at 0px / scale-down / fill + 4-value edge
+offsets), legacy quad (no word 119, fit unset + non-default position, unknown
+natural), unresolved binding; SVG binding + subtree suppression and
+no-binding / zero-rect fallbacks; backgroundLayers mixed
+url+gradient+unresolved reverse order with layer metadata, single-url +
+word-119 legacy path, layer path without word 119, all-unresolved fallback,
+resolver negative codes (20/21/Unsupported/protocol); pseudo background image
++ item words 70/71 contract; draw map / instance `aParams` / batch grouping;
+object-position token grammar vectors (1/2/4-value, 3-value and invalid
+fallbacks, edge offsets, unknown unit, duplicate axis, none) and direct
+`s2d` unit vectors (resource parse, images decode, geometry atlas UV).
+Existing suites: the `abi_v2.rs` background-layer negative matrix is gated
+`cfg(not(feature = "abi-v5"))` (kind 3 no longer fails feature 20 under
+abi-v5), the fuzz style-decode word-119 loop asserts `images_ref`, and the
+core_embed surface/source-scan assertions include the abi-v5 split. JS
+`test/air-render-plan-kernel/abi-v5-images.test.mjs` (8 tests, skips unless
+`out/abi-v5/audit_render_plan_kernel.wasm` is built) covers the 73/76 export
+surface + stride probes, resource staging negatives, build-time string-ref
+rejection, legacy background image parity (resolved, placeholder, gradient
+precedence, border order), IMG object-fit geometry matrix parity vs JS
+`buildRenderPlan` + `packRenderPlan` + `groupInstances` (7 cases), inline SVG
+parity with subtree suppression / fallback, backgroundLayers url layer parity
+(mixed gradient+url, multi-url unresolved skip, single-url legacy path,
+all-unresolved box fallback), and word-119 negatives. `helpers.mjs` gains
+`setStrings` / `addResource` / `encodeResources` / `buildResourceMap`,
+`tagName` / `attributes` / `svgKey` element options, `resourcesWords`
+staging, image-item table decoding and roles 13/14/15.
+
+Run results at M335 commit time: default `cargo test` all suites pass; `abi-v2`
+/ `abi-v3` / `abi-v4` / `abi-v5` pass all suites except the pre-existing stale
+`abi_v2.rs` `js_encoded_ust1_fixture_decodes_and_resolves` pin (documented at
+M243/M297); `node --test test/air-render-plan-kernel/*.test.mjs` with the
+abi-v5 artifact built passes all tests except the pre-existing stale
+`abi-v2.test.mjs` UST1 fixture pin (also fails at base).
+
+### Provenance (M335, 2026-12-30)
+
+The committed feature-off `dist/audit_render_plan_kernel.wasm` is NOT modified
+by M335 (sha256
+`1c47c53e096ee535a9f9b9ee36140e03e84c39b9a1468a67e6c255a51dfb7ef2`, 165,656 B,
+46 exports). The `abi-v5` feature-on artifact built for the JS suite (not
+committed, no new wasm dist added): 354,910 B, 0 imports, 76 exports (73
+functions), built with `--offline --locked --release
+--target wasm32-unknown-unknown --features abi-v5` from this tree. wasm bytes
+are path / toolchain provenance, not behavior (same caveat as M243/M297).
