@@ -155,7 +155,9 @@ const isLoaderError = (code) => (e) => e instanceof WxWasmLoaderError && e.code 
 
 test('happy path: preloaded committed dist-v5 coreExports yields genuine AirFontShaper from the unified core namespace', async () => {
   assert.equal(WX_AIR_FONT_SCHEMA_VERSION, 'audit-wx-air-font/1');
-  // M186/M223/M232/M256/M386: the unified core ABI v4 (191 namespace / 194 required exports) is the only font wasm profile.
+  // M186/M223/M232/M256/M386/M446: the unified audit-core family profile (ABI 4 =
+  // 194 required / 196 allowed, ABI 5 = 231 required / 233 allowed; probe-selected)
+  // is the only font wasm profile.
   assert.equal(WX_AIR_FONT_CORE_PROFILE, 'audit-core');
   assert.equal(WX_AIR_FONT_CORE_PACKAGE_PATH, 'audit-wasm/audit_core.wasm');
   assert.equal(WASM_EXPORT_PROFILES[WX_AIR_FONT_CORE_PROFILE].expectedExportCount, AUDIT_CORE_EXPORTS.length);
@@ -503,14 +505,14 @@ test('module hygiene: zero node imports, no eval/Function, no second font pipeli
   assert.ok(raw.includes("'audit-core'"), 'must pin the unified audit-core profile');
   assert.equal(raw.includes('audit-font-shaper'), false, 'retired legacy profile name must be gone (C1)');
   assert.ok(raw.includes('validateWasmExports'), 'must validate preloaded wasm exports');
-  assert.ok(raw.includes('verifyCoreWasmAbi'), 'must enforce the core ABI v3 contract');
+  assert.ok(raw.includes('verifyCoreWasmAbi'), 'must enforce the core ABI 4/5 contract');
   assert.equal(raw.includes('loadWxCoreWasm'), false, 'must not self-load wasm; coreExports are preloaded by the caller (C2)');
   assert.equal(raw.includes('cleanPackageWasmPath'), false, 'must not carry loader path handling (C2)');
   assert.equal(raw.includes('extractWasmExports'), false, 'must consume coreExports directly without shape tolerance (C4)');
   assert.equal(raw.includes('LOADER_PASSTHROUGH_KEYS'), false, 'loader passthrough list is retired (C3)');
   assert.equal(raw.includes('createWxFontMetricsProvider'), false, 'retired convenience provider must be gone (C2)');
   assert.equal(raw.includes('instantiateWxWasmFn'), false, 'self-load injection seam is retired (C2)');
-  assert.equal(raw.includes('selectCoreNamespaceExports'), false, 'must not project the fs_* namespace; the canonical adapter consumes the full v4 core exports');
+  assert.equal(raw.includes('selectCoreNamespaceExports'), false, 'must not project the fs_* namespace; the canonical adapter consumes the full validated core exports');
   assert.equal(raw.includes('fontNamespaceExports'), false, 'no projected font namespace surface');
 });
 

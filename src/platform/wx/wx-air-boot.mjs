@@ -17,8 +17,10 @@
  *     resize / font loading / image decoding / package reads all stay behind
  *     that contract.
  *   - Fonts: M186/M223/M232/M256 loads the single unified persistent core (`audit_core.wasm`
- *     + `.wasm.br` twin, `audit-core` ABI v3 profile, 173 required exports) once through
- *     `loadWxCoreWasm`; the same exports feed the font adapter (shared
+ *     + `.wasm.br` twin, `audit-core` family profile: ABI 5 default = 231 required /
+ *     233 allowed exports, ABI 4 = 194 required / 196 allowed, selected by the core's
+ *     own `air_core_abi_version()` probe) once through `loadWxCoreWasm`; the same
+ *     exports feed the font adapter (shared
  *     `coreExports` -> `createWxFontShaper`, canonical font-core adapter) and
  *     the layout engine (assembly `layoutExports` = full validated core exports).
  *     The core is loaded path-only through an injected host (`options.host` for
@@ -63,12 +65,13 @@
  *     transitions static (silent no-op). A core lacking CAP_ANIM fails closed
  *     with `WX_AIR_BOOT_ANIM_ADAPTER_FAILED`; dispose (and failed-boot
  *     cleanup) clears the binding when this boot still owns it.
- *   - Kernel modes (M269): `options.styleKernelMode` accepts `'js'` (default) or
- *     `'kernel'` (opt-in); `options.renderPlanMode` accepts `'kernel'` (default
- *     since M387) or `'js'` (explicit legacy oracle). Invalid values fail closed
- *     with `WX_AIR_BOOT_INVALID_OPTIONS` before any host/wasm work; valid values
- *     are forwarded verbatim to the assembly via `ASSEMBLY_OPTION_KEYS`, and
- *     unset keys stay absent so the default assembly/runtime path is unchanged.
+ *   - Kernel modes (M269): `options.styleKernelMode` accepts `'js'` (explicit
+ *     legacy oracle) or `'kernel'` (default since M453); `options.renderPlanMode`
+ *     accepts `'kernel'` (default since M387) or `'js'` (explicit legacy oracle).
+ *     Invalid values fail closed with `WX_AIR_BOOT_INVALID_OPTIONS` before any
+ *     host/wasm work; valid values are forwarded verbatim to the assembly via
+ *     `ASSEMBLY_OPTION_KEYS`, and unset keys stay absent so the assembly
+ *     defaults (styleKernelMode 'kernel', renderPlanMode 'kernel') apply.
  *     M320: `getStats()` reports
  *     `renderedFrames`, `failedFrames` and `lastFailure` (frameIndex, code,
  *     error, phase + structured feature/featureName/nodeId/reason/stage) for the
@@ -96,9 +99,11 @@ import { createLayoutFeedback } from '../../air-web-boot/layout.mjs';
 
 export const WX_AIR_BOOT_SCHEMA_VERSION = 'audit-wx-air-boot/1';
 export const WX_AIR_BOOT_EVIDENCE_LAYER = 'L1-static-host-shim';
-// M186/M223/M232/M256: the only wasm source is the single unified persistent core
-// (`audit-wasm/audit_core.wasm` + `.wasm.br` twin, ABI v3 `audit-core` profile:
-// 173 required exports = 170 namespace functions + 2 core ABI + memory).
+// M186/M223/M232/M256/M446: the only wasm source is the single unified persistent
+// core (`audit-wasm/audit_core.wasm` + `.wasm.br` twin, `audit-core` family
+// profile: ABI 5 default = 231 required / 233 allowed exports; ABI 4 = 194
+// required / 196 allowed; selected by the core's own air_core_abi_version() probe;
+// retired ABI v3/v2/v1 cores fail closed on the export surface and ABI probe).
 // Standalone layout/font shaper loading was retired.
 export const WX_AIR_CORE_WASM_PACKAGE_PATH = WX_ENTRY_AUDIT_CORE_WASM_PATHS.core;
 // Only live loader options are forwarded to loadWxCoreWasm. `host` is resolved
@@ -348,8 +353,9 @@ function describeKernelModeOptionValue(value) {
 }
 
 // M269: style/render-plan kernel-mode plumbing (mirrors the assembly option
-// contract). Defaults stay unchanged: undefined/null leave the assembly keys
-// absent; only explicit valid values are forwarded.
+// contract). undefined/null leave the assembly keys absent so the assembly
+// defaults apply (styleKernelMode 'kernel' since M453, renderPlanMode 'kernel'
+// since M387); only explicit valid values are forwarded.
 function validateKernelModeOptions(options) {
   if (options.styleKernelMode !== undefined && options.styleKernelMode !== null
     && options.styleKernelMode !== 'js' && options.styleKernelMode !== 'kernel') {
@@ -612,7 +618,8 @@ export async function createWxAirBoot(options = {}) {
 
     // 4. Wasm source (M186/M223/M232/M256): the single unified persistent core.
     //    One audit_core.wasm (.wasm.br twin fallback) instantiation via the
-    //    strict ABI v3 `audit-core` profile (173 required exports) feeds the font
+    //    strict ABI 4/5 `audit-core` family profile (ABI 5: 231 required / 233
+    //    allowed; ABI 4: 194 required / 196 allowed) feeds the font
     //    adapter (createWxFontShaper({ coreExports })), the layout engine
     //    (assembly layoutExports = the full validated core exports) and the input bridge
     //    (core handle -> air_hit_* in-core hit tests).
@@ -784,10 +791,12 @@ export async function createWxAirBoot(options = {}) {
     // FontAsset was required above, and explicit provider injection fails closed).
 
     // 4c. Layout kernel exports come from the same unified core instantiation:
-    // the full validated ABI v3 core exports table is handed to the assembly.
+    // the full validated core exports table (ABI 4 or ABI 5, selected by the
+    // core's air_core_abi_version() probe) is handed to the assembly.
     // resolveAssemblyLayoutCoreOptions + the air-layout engine validate the
-    // binding fail-closed themselves (air_core_abi_version 3, caps 0x1ffe
-    // known mask, LAYOUT capability bit, required air_layout_* ABI v2 exports).
+    // binding fail-closed themselves (per-ABI known caps mask: ABI 4 0x7ffe /
+    // ABI 5 0xfffffe, legacy v1-v3 union 0x1ffe; LAYOUT capability bit;
+    // required air_layout_* exports).
 
     // 5. Runtime assembly on the single tree.
     const assemblyOptions = {

@@ -1,14 +1,17 @@
 // audit 微信 canonical 字体整形桥（纯 JS，零宿主专属导入，Node/微信双运行）。
 //
-// 证据层级声明：L1-static-host-shim——Node 单测注入真实 committed dist-v3
-// audit_core.wasm 的已校验导出表，只证明契约自洽；微信开发者工具模拟器（L3）与
-// 真机 JSVM（L4）结论不在本模块口径内（docs/07 §8.2 分层铁律）。
+// 证据层级声明：L1-static-host-shim——Node 单测注入真实 committed dist-v5
+// audit_core.wasm 的已校验导出表（M446 默认核心，ABI v5），只证明契约自洽；
+// 微信开发者工具模拟器（L3）与真机 JSVM（L4）结论不在本模块口径内
+// （docs/07 §8.2 分层铁律）。
 //
 // 设计红线：
 // - 字体管线唯一（ARCHITECTURE-NO-COMPROMISE §3.5 / Phase E）：微信侧与 Web 共用
 //   同一份 canonical fs_* 适配器 air-font/font-core-adapter.mjs、canonical JS 封装
-//   air-font/font-shaper.mjs；M186/M223/M232/M256 起唯一来源是统一持久核心 ABI v3
-//   audit_core.wasm (dist-v3) 的 `audit-core` ABI v3 命名空间（fs_* 子集，173 必需导出）。
+//   air-font/font-shaper.mjs；M186/M223/M232/M256 起唯一来源是统一持久核心
+//   audit_core.wasm 的 `audit-core` family profile（fs_* 子集；M446 默认 ABI v5
+//   dist-v5 = 231 必需 / 233 允许导出，ABI 4 dist-v4 = 194 必需 / 196 允许导出，
+//   由核心自身 air_core_abi_version() 探针选择）。
 //   核心由调用方（wx-air-boot）单次加载并以 options.coreExports 预注入；本模块
 //   不自行实例化 wasm、不保留 loader 双轨，缺 coreExports 或导出契约不符一律以
 //   WxAirFontError / WxWasmLoaderError fail-closed，绝不回退到第二套字体封装、
@@ -37,9 +40,10 @@ import {
 
 export const WX_AIR_FONT_SCHEMA_VERSION = 'audit-wx-air-font/1';
 export const WX_AIR_FONT_EVIDENCE_LAYER = 'L1-static-host-shim';
-// M186/M223/M232/M256: the font namespace comes only from the unified persistent
-// core (`audit_core.wasm` ABI v3, 173-required-export `audit-core` profile), preloaded
-// and passed in by the caller as `options.coreExports`.
+// M186/M223/M232/M256/M446: the font namespace comes only from the unified
+// persistent core (`audit_core.wasm`, `audit-core` family profile: ABI 5 default
+// = 231 required / 233 allowed exports, ABI 4 = 194 required / 196 allowed),
+// preloaded and passed in by the caller as `options.coreExports`.
 export const WX_AIR_FONT_CORE_PROFILE = 'audit-core';
 export const WX_AIR_FONT_CORE_PACKAGE_PATH = WX_ENTRY_AUDIT_CORE_WASM_PATHS.core;
 
@@ -341,10 +345,11 @@ export async function createWxFontShaper(options = {}) {
   verifyCoreWasmAbi(wasmExports, 'wx-air-font-core');
 
   let shaper;
-  // The canonical font-core adapter consumes the full validated ABI v3 core
-  // exports table directly: it re-probes air_core_abi_version /
-  // air_core_capabilities itself (abi 3, caps 0x1ffe, font namespace bit) and
-  // reads the fs_* namespace + shared memory from the same exports table.
+  // The canonical font-core adapter consumes the full validated core exports
+  // table directly: it re-probes air_core_abi_version / air_core_capabilities
+  // itself (ABI 4 known mask 0x7ffe / ABI 5 known mask 0xfffffe, font namespace
+  // bit 0x10) and reads the fs_* namespace + shared memory from the same
+  // exports table.
   try {
     const adapter = createFontCoreAdapter({ fontExports: wasmExports });
     shaper = createFontShaper({ ...fontShaperOptions, adapter });
