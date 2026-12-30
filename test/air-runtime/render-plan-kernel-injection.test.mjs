@@ -370,9 +370,9 @@ test('M114 unified-core capability checks fail closed on missing, invalid or non
 
   // Core ABI version mismatch and probe throws.
   expectKernelError(
-    () => createRenderPlanKernel({ exports: unifiedExports(split, { abi: 3 }), memory: split.memory }),
+    () => createRenderPlanKernel({ exports: unifiedExports(split, { abi: 4 }), memory: split.memory }),
     RENDER_PLAN_KERNEL_ERROR.CORE_ABI_VERSION_MISMATCH,
-    (err) => err.abiVersion === 3 && err.expected === 2,
+    (err) => err.abiVersion === 4 && err.expected === 2,
   );
   expectKernelError(
     () => createRenderPlanKernel({

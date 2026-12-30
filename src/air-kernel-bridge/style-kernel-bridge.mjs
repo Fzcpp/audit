@@ -49,14 +49,47 @@
  * numeric `status` where applicable); no error is collapsed into a silent
  * default. Row errors 1/2 keep the kernel's zeroed record and are reported in
  * `result.nodeErrors`; `resolve()` throws unless `allowNodeErrors: true`.
+ *
+ * M254 handoff: when the injected core is ABI v3 with `CAP_ARENA_HANDOFF` and
+ * `air_style_publish_segments` / `air_style_segment_id`,
+ * `session.publishSegments()` / `session.segmentId(kind)` and
+ * `bridge.resolveToSegments()` publish the resolved output as `STYLE_ROWS`
+ * (kind 1) / `STYLE_UST1` (kind 2) handoff segments and return ids without
+ * slicing rows or decoding UST1 to JS; v1/v2/standalone bindings fail closed
+ * with `HANDOFF_UNAVAILABLE`. `resolve()` / `readOutputs()` stay the JS-output
+ * path.
  */
 
 import { SIDE_TABLE_KIND } from '../air-contracts/style-side-tables-core.mjs';
 import { STYLE_RECORD_V2_STRIDE_WORDS } from '../air-contracts/style-record-v2.mjs';
 import { UST1_FLAG_CANONICAL_SORTED_ROWS, decodeUst1 } from '../air-contracts/ust1-codec.mjs';
+import {
+  CORE_HANDOFF_CAPABILITY,
+  CORE_HANDOFF_KNOWN_CAPABILITIES,
+  SEGMENT_KIND,
+  styleStatusToSegmentError,
+} from '../air-kernel-core/handoff-segments.mjs';
 
 export const STYLE_KERNEL_WASM_RELATIVE_PATH = 'crates/audit-style-kernel/dist/audit_style_kernel.wasm';
 export const STYLE_KERNEL_ABI_VERSION = 1;
+export const STYLE_KERNEL_HANDOFF_EXPORTS = Object.freeze([
+  'air_style_publish_segments',
+  'air_style_segment_id',
+]);
+export const STYLE_KERNEL_HANDOFF_STATUS = Object.freeze({
+  OK: 0,
+  BAD_HANDLE: 10,
+  OUTPUT_NOT_RESOLVED: 22,
+  ERROR_BASE: 31,
+  ERROR_MAX: 41,
+});
+export const STYLE_KERNEL_HANDOFF_SEGMENT_KIND = Object.freeze({
+  STYLE_ROWS: SEGMENT_KIND.STYLE_ROWS,
+  STYLE_UST1: SEGMENT_KIND.STYLE_UST1,
+});
+export const STYLE_KERNEL_CORE_CAP_STYLE = 1 << 2;
+export const STYLE_KERNEL_CORE_KNOWN_MASK_V2 = 0xffe;
+export const STYLE_KERNEL_CORE_KNOWN_MASK_V3 = CORE_HANDOFF_KNOWN_CAPABILITIES;
 export const STYLE_KERNEL_RECORD_WORDS = STYLE_RECORD_V2_STRIDE_WORDS;
 export const STYLE_KERNEL_SIDE_TABLE_COUNT = SIDE_TABLE_KIND.length;
 export const STYLE_KERNEL_SST1_VERSION = 2;
@@ -158,6 +191,8 @@ export const STYLE_KERNEL_ERROR = Object.freeze({
   INJECTION_CONFLICT: 'STYLE_KERNEL_INJECTION_CONFLICT',
   MEMORY_INVALID: 'STYLE_KERNEL_MEMORY_INVALID',
   MEMORY_CONFLICT: 'STYLE_KERNEL_MEMORY_CONFLICT',
+  HANDOFF_UNAVAILABLE: 'STYLE_KERNEL_HANDOFF_UNAVAILABLE',
+  HANDOFF_REJECTED: 'STYLE_KERNEL_HANDOFF_REJECTED',
 });
 
 function invertCodeMap(map) {
@@ -855,7 +890,130 @@ function validateStyleKernelExports(exportsObj) {
       { operation: 'validate', expected: STYLE_KERNEL_ABI_VERSION, actual: version },
     );
   }
+  inspectStyleKernelCoreContract(exportsObj);
   return exportsObj;
+}
+
+/**
+ * Inspect the optional unified-core probes and ABI v3 handoff exports on a
+ * style kernel exports table. Standalone v1/v2 artifacts carry neither and
+ * stay on the staged JS output path; a unified core abi 3 must advertise
+ * `CAP_ARENA_HANDOFF` and both handoff exports (fail-closed), and any other
+ * core ABI version has handoff segments unavailable (no silent downgrade).
+ */
+function inspectStyleKernelCoreContract(exportsObj) {
+  const publishValue = exportsObj.air_style_publish_segments;
+  const idValue = exportsObj.air_style_segment_id;
+  const hasPublish = typeof publishValue === 'function';
+  const hasId = typeof idValue === 'function';
+  if (hasPublish !== hasId) {
+    const missing = hasPublish ? 'air_style_segment_id' : 'air_style_publish_segments';
+    throw new StyleKernelError(
+      `style kernel handoff exports are incomplete (missing ${missing})`,
+      STYLE_KERNEL_ERROR.MISSING_EXPORT,
+      { operation: 'validate', missing: [missing] },
+    );
+  }
+  const abiRaw = exportsObj.air_core_abi_version;
+  const capsRaw = exportsObj.air_core_capabilities;
+  if (abiRaw === undefined && capsRaw === undefined) {
+    return Object.freeze({
+      core: false,
+      abiVersion: null,
+      capabilities: null,
+      handoffAvailable: hasPublish && hasId,
+    });
+  }
+  const missingProbes = [];
+  if (typeof abiRaw !== 'function') missingProbes.push('air_core_abi_version');
+  if (typeof capsRaw !== 'function') missingProbes.push('air_core_capabilities');
+  if (missingProbes.length > 0) {
+    throw new StyleKernelError(
+      `style kernel unified core exports are missing ${missingProbes.join(', ')}`,
+      STYLE_KERNEL_ERROR.MISSING_EXPORT,
+      { operation: 'validate', missing: missingProbes },
+    );
+  }
+  let abiVersion;
+  try {
+    abiVersion = abiRaw.call(exportsObj);
+  } catch (err) {
+    throw new StyleKernelError(
+      `style kernel air_core_abi_version() threw: ${errorMessage(err)}`,
+      STYLE_KERNEL_ERROR.ABI_VIOLATION,
+      { operation: 'validate', cause: err },
+    );
+  }
+  if (!Number.isInteger(abiVersion) || abiVersion < 1 || abiVersion > 3) {
+    throw new StyleKernelError(
+      `style kernel unified core ABI version ${String(abiVersion)} is unsupported (expected 1, 2 or 3)`,
+      STYLE_KERNEL_ERROR.ABI_VERSION_MISMATCH,
+      { operation: 'validate', abiVersion },
+    );
+  }
+  let rawMask;
+  try {
+    rawMask = capsRaw.call(exportsObj);
+  } catch (err) {
+    throw new StyleKernelError(
+      `style kernel air_core_capabilities() threw: ${errorMessage(err)}`,
+      STYLE_KERNEL_ERROR.ABI_VIOLATION,
+      { operation: 'validate', cause: err },
+    );
+  }
+  if (typeof rawMask !== 'number' || !Number.isInteger(rawMask) || rawMask < 0 || rawMask > 0xffffffff) {
+    throw new StyleKernelError(
+      `style kernel air_core_capabilities() returned an invalid mask: ${String(rawMask)}`,
+      STYLE_KERNEL_ERROR.ABI_VIOLATION,
+      { operation: 'validate', capabilities: rawMask, reason: 'not-u32' },
+    );
+  }
+  const mask = rawMask >>> 0;
+  if ((mask & 1) !== 0) {
+    throw new StyleKernelError(
+      `style kernel air_core_capabilities() set reserved bit 0 (mask ${mask})`,
+      STYLE_KERNEL_ERROR.ABI_VIOLATION,
+      { operation: 'validate', capabilities: mask, reason: 'reserved-bit-set' },
+    );
+  }
+  const knownMask = abiVersion === 3 ? STYLE_KERNEL_CORE_KNOWN_MASK_V3 : STYLE_KERNEL_CORE_KNOWN_MASK_V2;
+  const unknownBits = (mask & ~knownMask) >>> 0;
+  if (unknownBits !== 0) {
+    throw new StyleKernelError(
+      `style kernel air_core_capabilities() set unknown bits ${unknownBits} (mask ${mask})`,
+      STYLE_KERNEL_ERROR.ABI_VIOLATION,
+      { operation: 'validate', capabilities: mask, reason: 'unknown-bits', unknownBits },
+    );
+  }
+  if ((mask & STYLE_KERNEL_CORE_CAP_STYLE) === 0) {
+    throw new StyleKernelError(
+      `style kernel capability mask ${mask} lacks the style namespace bit (${STYLE_KERNEL_CORE_CAP_STYLE})`,
+      STYLE_KERNEL_ERROR.ABI_VIOLATION,
+      { operation: 'validate', capabilities: mask, reason: 'style-capability-missing' },
+    );
+  }
+  if (abiVersion === 3) {
+    if ((mask & CORE_HANDOFF_CAPABILITY) === 0) {
+      throw new StyleKernelError(
+        `style kernel core ABI 3 capability mask ${mask} lacks CAP_ARENA_HANDOFF (${CORE_HANDOFF_CAPABILITY})`,
+        STYLE_KERNEL_ERROR.HANDOFF_UNAVAILABLE,
+        { operation: 'validate', capabilities: mask, requiredBit: CORE_HANDOFF_CAPABILITY },
+      );
+    }
+    if (!hasPublish || !hasId) {
+      throw new StyleKernelError(
+        'style kernel core ABI 3 exports are missing air_style_publish_segments / air_style_segment_id',
+        STYLE_KERNEL_ERROR.MISSING_EXPORT,
+        { operation: 'validate', missing: ['air_style_publish_segments', 'air_style_segment_id'] },
+      );
+    }
+  }
+  return Object.freeze({
+    core: true,
+    abiVersion,
+    capabilities: mask,
+    handoffAvailable: abiVersion === 3 && hasPublish && hasId && (mask & CORE_HANDOFF_CAPABILITY) !== 0,
+  });
 }
 
 function statusError(operation, status) {
@@ -2199,6 +2357,42 @@ function readSessionOutputs(exportsObj, handle) {
   };
 }
 
+function readNodeErrorsOnly(exportsObj, handle) {
+  const nodeCount = exportsObj.air_style_node_count(handle) >>> 0;
+  if (nodeCount === 0) return [];
+  const errorsPtr = exportsObj.air_style_errors_ptr(handle) >>> 0;
+  const buffer = exportsObj.memory.buffer;
+  if (errorsPtr === 0) {
+    throw abiViolation('air_style_errors_ptr returned 0 with a non-empty node count', { nodeCount });
+  }
+  if (errorsPtr % 4 !== 0) {
+    throw abiViolation(`air_style_errors_ptr ${errorsPtr} is not 4-byte aligned`, { errorsPtr, nodeCount });
+  }
+  if (errorsPtr + nodeCount * 4 > buffer.byteLength) {
+    throw abiViolation('node error rows exceed wasm memory', {
+      errorsPtr,
+      nodeCount,
+      errorBytes: nodeCount * 4,
+      memoryBytes: buffer.byteLength,
+    });
+  }
+  const view = new Uint32Array(buffer, errorsPtr, nodeCount);
+  const nodeErrors = [];
+  for (let i = 0; i < nodeCount; i += 1) {
+    const rowCode = view[i] >>> 0;
+    if (rowCode === 0) continue;
+    const info = describeStyleKernelNodeError(rowCode);
+    nodeErrors.push(Object.freeze({
+      nodeIndex: i,
+      code: rowCode,
+      name: info.name,
+      errorCode: info.errorCode,
+      message: info.message,
+    }));
+  }
+  return nodeErrors;
+}
+
 function nodeErrorsError(result) {
   const first = result.nodeErrors[0];
   let code = STYLE_KERNEL_ERROR.NODE_ERROR;
@@ -2219,11 +2413,12 @@ function nodeErrorsError(result) {
 }
 
 export class StyleKernelSession {
-  constructor(exportsObj, handle) {
+  constructor(exportsObj, handle, coreContract = null) {
     this._exports = exportsObj;
     this._handle = handle >>> 0;
     this._disposed = false;
     this._resolved = false;
+    this._coreContract = coreContract;
   }
 
   get handle() {
@@ -2236,6 +2431,41 @@ export class StyleKernelSession {
 
   get resolved() {
     return this._resolved && !this._disposed;
+  }
+
+  _contract() {
+    if (!this._coreContract) this._coreContract = inspectStyleKernelCoreContract(this._exports);
+    return this._coreContract;
+  }
+
+  get coreAbiVersion() {
+    return this._contract().abiVersion;
+  }
+
+  get capabilities() {
+    return this._contract().capabilities;
+  }
+
+  get handoffAvailable() {
+    return this._contract().handoffAvailable;
+  }
+
+  _requireHandoff(operation) {
+    const contract = this._contract();
+    if (!contract.handoffAvailable
+      || typeof this._exports.air_style_publish_segments !== 'function'
+      || typeof this._exports.air_style_segment_id !== 'function') {
+      throw new StyleKernelError(
+        `style kernel handoff segments are unavailable (core ABI ${String(contract.abiVersion)}, capabilities ${String(contract.capabilities)}; need ABI 3 + CAP_ARENA_HANDOFF and publish/segment_id exports)`,
+        STYLE_KERNEL_ERROR.HANDOFF_UNAVAILABLE,
+        {
+          operation,
+          coreAbiVersion: contract.abiVersion,
+          capabilities: contract.capabilities,
+          requiredBit: CORE_HANDOFF_CAPABILITY,
+        },
+      );
+    }
   }
 
   _assertActive(operation) {
@@ -2288,6 +2518,89 @@ export class StyleKernelSession {
     return readSessionOutputs(this._exports, this._handle);
   }
 
+  /**
+   * Publish the resolved node rows (`STYLE_ROWS` kind 1) and UST1 side-table
+   * stream (`STYLE_UST1` kind 2) to the ABI v3 handoff registry and return
+   * their live segment ids (ABI §11.8). Kernel-to-kernel consumers read the
+   * segments directly; this path never slices rows or decodes UST1 to JS.
+   * The session must stay alive until consumers copy the segments.
+   */
+  publishSegments() {
+    this._assertActive('publishSegments');
+    this._requireHandoff('publishSegments');
+    if (!this._resolved) {
+      throw new StyleKernelError(
+        'style kernel session has no resolved output; call resolve() first',
+        STYLE_KERNEL_ERROR.NOT_RESOLVED,
+        { operation: 'publishSegments' },
+      );
+    }
+    const status = this._exports.air_style_publish_segments(this._handle) >>> 0;
+    if (status !== 0) {
+      if (status === STYLE_KERNEL_HANDOFF_STATUS.OUTPUT_NOT_RESOLVED) {
+        throw new StyleKernelError(
+          'style kernel publish_segments rejected: output not resolved (status 22)',
+          STYLE_KERNEL_ERROR.NOT_RESOLVED,
+          { operation: 'publishSegments', status },
+        );
+      }
+      if (status === STYLE_KERNEL_HANDOFF_STATUS.BAD_HANDLE) {
+        throw new StyleKernelError(
+          'style kernel publish_segments rejected: bad handle (status 10)',
+          STYLE_KERNEL_ERROR.BAD_HANDLE,
+          { operation: 'publishSegments', status },
+        );
+      }
+      const segment = styleStatusToSegmentError(status);
+      if (segment) {
+        throw new StyleKernelError(
+          `style kernel publish_segments rejected: ${segment.name} (status ${status})`,
+          STYLE_KERNEL_ERROR.HANDOFF_REJECTED,
+          {
+            operation: 'publishSegments',
+            status,
+            segmentError: segment.code,
+            segmentErrorName: segment.name,
+          },
+        );
+      }
+      throw statusError('publish_segments', status);
+    }
+    const rowsId = this._exports.air_style_segment_id(this._handle, STYLE_KERNEL_HANDOFF_SEGMENT_KIND.STYLE_ROWS) >>> 0;
+    const ust1Id = this._exports.air_style_segment_id(this._handle, STYLE_KERNEL_HANDOFF_SEGMENT_KIND.STYLE_UST1) >>> 0;
+    if (rowsId === 0 || ust1Id === 0) {
+      throw abiViolation(
+        `air_style_publish_segments succeeded but segment ids are incomplete (rows=${rowsId}, ust1=${ust1Id})`,
+        { rowsId, ust1Id },
+      );
+    }
+    return Object.freeze({ rowsId, ust1Id, rowsSegmentId: rowsId, ust1SegmentId: ust1Id });
+  }
+
+  /** Live segment id for `kind` 1 (`STYLE_ROWS`) or 2 (`STYLE_UST1`); 0 when none. */
+  segmentId(kind) {
+    this._assertActive('segmentId');
+    this._requireHandoff('segmentId');
+    let numeric;
+    if (typeof kind === 'string') {
+      const upper = kind.toUpperCase();
+      numeric = upper === 'STYLE_ROWS' || upper === 'ROWS' ? SEGMENT_KIND.STYLE_ROWS
+        : (upper === 'STYLE_UST1' || upper === 'UST1' ? SEGMENT_KIND.STYLE_UST1 : null);
+    } else if (kind === SEGMENT_KIND.STYLE_ROWS || kind === SEGMENT_KIND.STYLE_UST1) {
+      numeric = kind;
+    } else {
+      numeric = null;
+    }
+    if (numeric === null) {
+      throw new StyleKernelError(
+        `style kernel segmentId expects STYLE_ROWS (1) or STYLE_UST1 (2), got ${String(kind)}`,
+        STYLE_KERNEL_ERROR.INVALID_OPTIONS,
+        { operation: 'segmentId', kind },
+      );
+    }
+    return this._exports.air_style_segment_id(this._handle, numeric) >>> 0;
+  }
+
   dispose() {
     if (this._disposed) return;
     const handle = this._handle;
@@ -2298,6 +2611,63 @@ export class StyleKernelSession {
       this._resolved = false;
       this._handle = 0;
     }
+  }
+}
+
+/**
+ * Live kernel-to-kernel handle returned by `StyleKernelBridge.resolveToSegments`:
+ * owns the style session (segments stay live until `dispose()`) and the
+ * published `STYLE_ROWS` / `STYLE_UST1` segment ids. No JS row slice and no
+ * UST1 decode happens on this path.
+ */
+export class StyleKernelSegmentHandle {
+  constructor(session, ids) {
+    this._session = session;
+    this._rowsId = ids.rowsId;
+    this._ust1Id = ids.ust1Id;
+  }
+
+  get handle() {
+    return this._session.handle;
+  }
+
+  get rowsId() {
+    return this._session.disposed ? 0 : this._rowsId;
+  }
+
+  get ust1Id() {
+    return this._session.disposed ? 0 : this._ust1Id;
+  }
+
+  get rowsSegmentId() {
+    return this.rowsId;
+  }
+
+  get ust1SegmentId() {
+    return this.ust1Id;
+  }
+
+  get nodeCount() {
+    return this._session.disposed ? 0 : (this._session._exports.air_style_node_count(this._session._handle) >>> 0);
+  }
+
+  get disposed() {
+    return this._session.disposed;
+  }
+
+  segmentId(kind) {
+    return this._session.segmentId(kind);
+  }
+
+  publishSegments() {
+    const ids = this._session.publishSegments();
+    this._rowsId = ids.rowsId;
+    this._ust1Id = ids.ust1Id;
+    return ids;
+  }
+
+  dispose() {
+    this._session.dispose();
   }
 }
 
@@ -2328,6 +2698,19 @@ export class StyleKernelBridge {
       ? opts[INTERNAL_EXPORTS]
       : loadStyleKernelExportsSync(opts);
     this._exports = validateStyleKernelExports(exportsObj);
+    this._coreContract = inspectStyleKernelCoreContract(this._exports);
+    if (opts.handoffRequired === true && !this._coreContract.handoffAvailable) {
+      throw new StyleKernelError(
+        `style kernel handoff segments are required but unavailable (core ABI ${String(this._coreContract.abiVersion)}, capabilities ${String(this._coreContract.capabilities)})`,
+        STYLE_KERNEL_ERROR.HANDOFF_UNAVAILABLE,
+        {
+          operation: 'load',
+          coreAbiVersion: this._coreContract.abiVersion,
+          capabilities: this._coreContract.capabilities,
+          requiredBit: CORE_HANDOFF_CAPABILITY,
+        },
+      );
+    }
   }
 
   static async load(options = {}) {
@@ -2342,12 +2725,24 @@ export class StyleKernelBridge {
     return STYLE_KERNEL_WASM_RELATIVE_PATH;
   }
 
+  get coreAbiVersion() {
+    return this._coreContract.abiVersion;
+  }
+
+  get capabilities() {
+    return this._coreContract.capabilities;
+  }
+
+  get handoffAvailable() {
+    return this._coreContract.handoffAvailable;
+  }
+
   createSession() {
     const handle = this._exports.air_style_session_new() >>> 0;
     if (handle === 0) {
       throw abiViolation('air_style_session_new returned handle 0');
     }
-    return new StyleKernelSession(this._exports, handle);
+    return new StyleKernelSession(this._exports, handle, this._coreContract);
   }
 
   resolve(input, maybeTree, maybeOptions) {
@@ -2378,6 +2773,45 @@ export class StyleKernelBridge {
     }
     return result;
   }
+
+  /**
+   * Kernel-to-kernel handoff entry: resolve `{ rules, tree }` and publish the
+   * output as `STYLE_ROWS` (kind 1) / `STYLE_UST1` (kind 2) handoff segments,
+   * returning a live `StyleKernelSegmentHandle` with the segment ids and owning
+   * session. No style row slice and no UST1 decode-to-JS happens on this path.
+   * Fail-closed: throws `HANDOFF_UNAVAILABLE` when the core is not ABI v3 with
+   * `CAP_ARENA_HANDOFF`; there is no fallback to the staged JS output path.
+   * Per-node error rows are still rejected unless `allowNodeErrors: true`.
+   */
+  resolveToSegments(input, maybeTree, maybeOptions) {
+    const { rules, tree, options } = parseResolveArgs(input, maybeTree, maybeOptions);
+    const missing = [];
+    if (rules === undefined || rules === null) missing.push('rules');
+    if (tree === undefined || tree === null) missing.push('tree');
+    if (missing.length > 0) {
+      throw new StyleKernelError(
+        `style kernel resolveToSegments requires ${missing.join(' and ')} bytes`,
+        STYLE_KERNEL_ERROR.INVALID_OPTIONS,
+        { operation: 'resolveToSegments', missing },
+      );
+    }
+    const allowNodeErrors = options.allowNodeErrors === true;
+    const session = this.createSession();
+    try {
+      session.registerRules(rules);
+      session.setTree(tree);
+      session.resolve();
+      const nodeErrors = readNodeErrorsOnly(this._exports, session.handle);
+      if (nodeErrors.length > 0 && !allowNodeErrors) {
+        throw nodeErrorsError({ nodeErrors, nodeCount: session._exports.air_style_node_count(session._handle) >>> 0 });
+      }
+      const ids = session.publishSegments();
+      return new StyleKernelSegmentHandle(session, ids);
+    } catch (err) {
+      session.dispose();
+      throw err;
+    }
+  }
 }
 
 export function createStyleKernelBridge(options = {}) {
@@ -2387,7 +2821,7 @@ export function createStyleKernelBridge(options = {}) {
 export async function createStyleKernelBridgeAsync(options = {}) {
   const opts = normalizeBridgeOptions(options, 'createStyleKernelBridgeAsync');
   const exportsObj = await loadStyleKernelExportsAsync(opts);
-  return new StyleKernelBridge({ [INTERNAL_EXPORTS]: exportsObj });
+  return new StyleKernelBridge({ [INTERNAL_EXPORTS]: exportsObj, handoffRequired: opts.handoffRequired === true });
 }
 
 export default createStyleKernelBridge;
