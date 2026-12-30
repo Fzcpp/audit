@@ -1,0 +1,530 @@
+/**
+ * M250 style-kernel resolver facade negatives: missing/broken kernel bindings,
+ * malformed rules/rows/side tables, unsupported resolver methods, content /
+ * counter gap (delegate vs fail-closed), lifecycle and invalid options.
+ */
+
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+
+import {
+  createStyleKernelResolver,
+  createStyleKernelResolverAsync,
+  isStyleKernelResolver,
+} from '../../src/air-style/kernel-resolver.mjs';
+import {
+  STYLE_KERNEL_RESOLVER_ERROR,
+  StyleKernelResolverError,
+} from '../../src/air-style/kernel-common.mjs';
+import { parseSelectorList } from '../../src/air-style/selector.mjs';
+import { encodePrecompiledRules } from '../../tools/air-compiler/precompiled-rules.mjs';
+import { doc, el } from './helpers.mjs';
+
+const WASM_PATH = fileURLToPath(new URL('../../crates/audit-style-kernel/dist/audit_style_kernel.wasm', import.meta.url));
+let cachedWasmBytes = null;
+function wasmBytes() {
+  if (cachedWasmBytes === null) cachedWasmBytes = new Uint8Array(readFileSync(WASM_PATH));
+  return cachedWasmBytes;
+}
+
+function apr1FromRules(rules) {
+  return encodePrecompiledRules({
+    version: 1,
+    rules: rules.map((rule, index) => {
+      const ast = parseSelectorList(rule.selector);
+      return {
+        selector: ast,
+        declarations: Object.entries(rule.declarations).map(([prop, value]) => ({
+          prop,
+          value: String(value),
+          important: false,
+        })),
+        media: rule.media === undefined ? null : rule.media,
+        specificity: ast.specificity,
+        order: index,
+      };
+    }),
+  });
+}
+
+function makeFacade(rules, options = {}) {
+  return createStyleKernelResolver({
+    wasmBytes: wasmBytes(),
+    precompiledRules: apr1FromRules(rules),
+    ...options,
+  });
+}
+
+function expectError(fn, code, label) {
+  assert.throws(
+    fn,
+    (err) => err instanceof StyleKernelResolverError && err.code === code,
+    label,
+  );
+}
+
+function emptySideTables() {
+  const tables = {};
+  for (const kind of [
+    'gradients', 'shadows', 'transforms', 'clipShapes', 'filters', 'backdropFilters',
+    'backgroundLayers', 'gridTracks', 'animations', 'textExtras', 'tableStyles', 'images',
+  ]) tables[kind] = [];
+  tables.resources = [];
+  tables.fontFamilies = [];
+  tables.keyframes = [];
+  tables.properties = [];
+  return tables;
+}
+
+function fakeBridge(overrides = {}) {
+  const calls = { setTree: 0, resolve: 0, registerRules: 0, dispose: 0 };
+  const bridge = {
+    abiVersion: 1,
+    resolve() {},
+    createSession() {
+      let disposed = false;
+      return {
+        registerRules() { calls.registerRules += 1; },
+        setTree() {
+          calls.setTree += 1;
+          if (overrides.failProbe && calls.setTree === 1) {
+            throw Object.assign(new Error('probe rejected'), { code: 'STYLE_KERNEL_TREE_REJECTED', status: 105 });
+          }
+          if (overrides.failSetTree && calls.setTree > 1) {
+            throw Object.assign(new Error('setTree rejected'), { code: 'STYLE_KERNEL_TREE_REJECTED', status: 106 });
+          }
+        },
+        resolve() { calls.resolve += 1; },
+        readOutputs() {
+          if (overrides.readOutputs) return overrides.readOutputs();
+          return {
+            status: 0,
+            rulesStatus: 0,
+            treeStatus: 0,
+            abiVersion: 1,
+            nodeCount: 2,
+            recomputedCount: 1,
+            records: [new Uint32Array(128), new Uint32Array(128)],
+            errors: [0, 0],
+            nodeErrors: [],
+            errorCount: 0,
+            ok: true,
+            sideBytes: new Uint8Array(0),
+            sideTables: emptySideTables(),
+            sideRowCounts: new Array(12).fill(0),
+          };
+        },
+        dispose() { calls.dispose += 1; disposed = true; },
+        get disposed() { return disposed; },
+      };
+    },
+  };
+  return { bridge, calls };
+}
+
+test('M250 missing/invalid kernel bindings fail closed with typed errors', () => {
+  const rules = apr1FromRules([{ selector: '.a', declarations: { color: '#000000' } }]);
+  expectError(
+    () => createStyleKernelResolver({ precompiledRules: rules }),
+    STYLE_KERNEL_RESOLVER_ERROR.KERNEL_REQUIRED,
+    'no kernel binding',
+  );
+  expectError(
+    () => createStyleKernelResolver({
+      wasmBytes: wasmBytes(),
+      core: { exports: {}, memory: {} },
+      precompiledRules: rules,
+    }),
+    STYLE_KERNEL_RESOLVER_ERROR.INVALID_OPTIONS,
+    'mixed wasm source + binding',
+  );
+  expectError(
+    () => createStyleKernelResolver(null),
+    STYLE_KERNEL_RESOLVER_ERROR.INVALID_OPTIONS,
+    'non-object options',
+  );
+  expectError(
+    () => createStyleKernelResolver({
+      exports: { air_style_abi_version: () => 1 },
+      precompiledRules: rules,
+    }),
+    STYLE_KERNEL_RESOLVER_ERROR.KERNEL_REQUIRED,
+    'missing air_style_* exports',
+  );
+  // ABI version mismatch on a fake exports table.
+  const fakeExports = {};
+  for (const name of [
+    'air_style_session_new', 'air_style_session_free', 'air_style_input_ensure', 'air_style_input_ptr',
+    'air_style_register_rules', 'air_style_set_tree', 'air_style_resolve', 'air_style_node_count',
+    'air_style_styles_ptr', 'air_style_errors_ptr', 'air_style_recomputed_count',
+    'air_style_side_bytes_ptr', 'air_style_side_bytes_len', 'air_style_side_row_count',
+  ]) fakeExports[name] = () => 0;
+  fakeExports.memory = { buffer: new ArrayBuffer(16) };
+  fakeExports.air_style_abi_version = () => 2;
+  expectError(
+    () => createStyleKernelResolver({ exports: fakeExports, memory: fakeExports.memory, precompiledRules: rules }),
+    STYLE_KERNEL_RESOLVER_ERROR.KERNEL_REQUIRED,
+    'style ABI version mismatch',
+  );
+});
+
+test('M250 invalid precompiledRules / option shapes fail closed', () => {
+  const bytes = apr1FromRules([{ selector: '.a', declarations: { color: '#000000' } }]);
+  expectError(
+    () => createStyleKernelResolver({ wasmBytes: wasmBytes() }),
+    STYLE_KERNEL_RESOLVER_ERROR.RULES_REQUIRED,
+    'missing rules',
+  );
+  expectError(
+    () => createStyleKernelResolver({
+      wasmBytes: wasmBytes(),
+      precompiledRules: { version: 1, rules: [] },
+    }),
+    STYLE_KERNEL_RESOLVER_ERROR.RULES_INVALID,
+    'decoded rule table has no runtime encoder',
+  );
+  const badBytes = bytes.slice();
+  badBytes[0] = 0x58;
+  expectError(
+    () => createStyleKernelResolver({ wasmBytes: wasmBytes(), precompiledRules: badBytes }),
+    STYLE_KERNEL_RESOLVER_ERROR.RULES_INVALID,
+    'malformed APR1 magic',
+  );
+  expectError(
+    () => createStyleKernelResolver({ wasmBytes: wasmBytes(), precompiledRules: bytes, includeBaseHideRules: 'yes' }),
+    STYLE_KERNEL_RESOLVER_ERROR.INVALID_OPTIONS,
+    'non-boolean includeBaseHideRules',
+  );
+  expectError(
+    () => createStyleKernelResolver({ wasmBytes: wasmBytes(), precompiledRules: bytes, defaultFontSize: 0 }),
+    STYLE_KERNEL_RESOLVER_ERROR.INVALID_OPTIONS,
+    'invalid defaultFontSize',
+  );
+  expectError(
+    () => createStyleKernelResolver({ wasmBytes: wasmBytes(), precompiledRules: bytes, uaDefaults: 1 }),
+    STYLE_KERNEL_RESOLVER_ERROR.INVALID_OPTIONS,
+    'invalid uaDefaults',
+  );
+  expectError(
+    () => createStyleKernelResolver({ wasmBytes: wasmBytes(), precompiledRules: bytes, contentDelegate: 42 }),
+    STYLE_KERNEL_RESOLVER_ERROR.INVALID_OPTIONS,
+    'invalid contentDelegate',
+  );
+  expectError(
+    () => createStyleKernelResolver({ wasmBytes: wasmBytes(), precompiledRules: bytes, pseudoElements: ['not a pseudo'] }),
+    STYLE_KERNEL_RESOLVER_ERROR.INVALID_OPTIONS,
+    'invalid pseudoElements override',
+  );
+  // A stale kernel that rejects the AST1 v2 probe fails closed.
+  const stale = fakeBridge({ failProbe: true });
+  expectError(
+    () => createStyleKernelResolver({ bridge: stale.bridge, precompiledRules: bytes }),
+    STYLE_KERNEL_RESOLVER_ERROR.KERNEL_ABI_UNSUPPORTED,
+    'stale kernel probe failure',
+  );
+  assert.equal(stale.calls.dispose, 1, 'probe failure disposes the session');
+});
+
+test('M250 row errors fail closed by default and surface through getStyleRecordV2Error with allowNodeErrors', () => {
+  const rules = [
+    { selector: '.ok', declarations: { color: '#112233' } },
+    { selector: '.bad-nonrep', declarations: { 'background-image': 'linear-gradient(red, blue)', 'background-repeat': 'bogus' } },
+    { selector: '.bad-unsupported', declarations: { 'padding-left': 'env(no-such-var)' } },
+    { selector: '.pseudo-host::before', declarations: { 'padding-left': 'env(no-such-var)' } },
+  ];
+  const facade = makeFacade(rules);
+  const ok = el('div', { className: 'ok' });
+  const nonRep = el('div', { className: 'bad-nonrep' });
+  const unsupported = el('div', { className: 'bad-unsupported' });
+  const root = doc([ok, nonRep, unsupported]);
+  const viewport = { width: 1000, height: 800 };
+
+  // Default: any typed row error throws the matching typed resolver error.
+  let thrown = null;
+  try {
+    facade.resolveTree(root, { viewport });
+  } catch (err) {
+    thrown = err;
+  }
+  assert.ok(thrown instanceof StyleKernelResolverError);
+  assert.ok(
+    thrown.code === STYLE_KERNEL_RESOLVER_ERROR.NODE_NON_REPRESENTABLE
+      || thrown.code === STYLE_KERNEL_RESOLVER_ERROR.NODE_UNSUPPORTED,
+    `expected node error code, got ${thrown.code}`,
+  );
+  assert.ok(Array.isArray(thrown.details.nodeErrors) && thrown.details.nodeErrors.length === 2);
+
+  // Collect both error kinds in tree order: .bad-nonrep (code 1), .bad-unsupported (code 2).
+  const soft = facade.resolveTree(root, { viewport, allowNodeErrors: true });
+  assert.equal(soft.nodeErrors.length, 2);
+  assert.equal(soft.nodeErrors[0].code, 1);
+  assert.equal(soft.nodeErrors[0].node, nonRep);
+  assert.equal(soft.nodeErrors[1].code, 2);
+  assert.equal(soft.nodeErrors[1].node, unsupported);
+  assert.equal(soft.stylesV2.get(ok) instanceof Uint32Array, true);
+  assert.equal(soft.stylesV2.get(nonRep), null, 'errored node maps to null');
+  assert.equal(facade.getStyleRecordV2(nonRep), null);
+  const nonRepErr = facade.getStyleRecordV2Error(nonRep);
+  assert.ok(nonRepErr);
+  assert.equal(nonRepErr.code, 1);
+  assert.equal(nonRepErr.name, 'NON_REPRESENTABLE');
+  assert.equal(nonRepErr.errorCode, STYLE_KERNEL_RESOLVER_ERROR.NODE_NON_REPRESENTABLE);
+  assert.equal(nonRepErr.kind, 'element');
+  assert.equal(typeof nonRepErr.nodeIndex, 'number');
+  const unsupportedErr = facade.getStyleRecordV2Error(unsupported);
+  assert.equal(unsupportedErr.code, 2);
+  assert.equal(unsupportedErr.errorCode, STYLE_KERNEL_RESOLVER_ERROR.NODE_UNSUPPORTED);
+  assert.equal(facade.getStyleRecordV2Error(ok), null);
+  // resolveNode honors allowNodeErrors: errored element returns null.
+  assert.equal(facade.resolveNode(nonRep, { viewport, allowNodeErrors: true }), null);
+  expectError(
+    () => facade.resolveTree(root, { viewport }),
+    STYLE_KERNEL_RESOLVER_ERROR.NODE_NON_REPRESENTABLE,
+    'non-representable error is first in tree order',
+  );
+  expectError(
+    () => facade.resolveTree(doc([unsupported]), { viewport }),
+    STYLE_KERNEL_RESOLVER_ERROR.NODE_UNSUPPORTED,
+    'unsupported env error',
+  );
+  // Pseudo row error surfaces on the pseudo node and through getStyleRecordV2Error.
+  const pseudoRoot = doc([el('div', { className: 'pseudo-host' })]);
+  expectError(
+    () => facade.resolveTree(pseudoRoot, { viewport }),
+    STYLE_KERNEL_RESOLVER_ERROR.NODE_UNSUPPORTED,
+    'pseudo env error throws by default',
+  );
+  const softPseudo = facade.resolveTree(pseudoRoot, { viewport, allowNodeErrors: true });
+  const div = pseudoRoot.childNodes[0];
+  assert.equal(softPseudo.nodeErrors.length, 1);
+  assert.equal(softPseudo.nodeErrors[0].kind, 'pseudo');
+  assert.equal(softPseudo.nodeErrors[0].pseudo, '::before');
+  const pseudoErr = facade.getStyleRecordV2Error(div, '::before');
+  assert.equal(pseudoErr.kind, 'pseudo');
+  assert.equal(pseudoErr.pseudo, '::before');
+  assert.equal(pseudoErr.code, 2);
+  assert.equal(facade.resolvePseudo(div, '::before', { viewport, allowNodeErrors: true }), null);
+});
+
+test('M250 unsupported resolver methods fail closed with UNSUPPORTED_METHOD', () => {
+  const facade = makeFacade([{ selector: '.a', declarations: { color: '#000000' } }]);
+  facade.resolveTree(doc([el('div', { className: 'a' })]), { viewport: { width: 100, height: 100 } });
+  const unsupported = [
+    'getComputedBox', 'getBoxExtras', 'getMarginAuto', 'getGridStyle', 'getBackgroundLayers',
+    'getStyleShadows', 'getAnimationStyle', 'getTableSpan', 'getTextStyle', 'getFlexStyle',
+    'getAlignSelf', 'getAlignContent', 'getFlexOrder', 'getAspectRatio', 'getCalcLengths',
+    'getMathLengthDecomps', 'getSideTables', 'setRules',
+  ];
+  for (const method of unsupported) {
+    assert.equal(typeof facade[method], 'function', `${method} present`);
+    assert.throws(
+      () => facade[method](),
+      (err) => err instanceof StyleKernelResolverError
+        && err.code === STYLE_KERNEL_RESOLVER_ERROR.UNSUPPORTED_METHOD
+        && err.details.method === method,
+      method,
+    );
+  }
+  // v1 record / side table producers are intentionally absent, not faked.
+  assert.equal('setKeyframes' in facade, false);
+  assert.equal('getKeyframes' in facade, false);
+  // Trailing small methods still work.
+  assert.equal(isStyleKernelResolver(facade), true);
+  assert.equal(isStyleKernelResolver({}), false);
+});
+
+test('M250 content/counter gap: JS contentDelegate delegation vs fail-closed', () => {
+  const rules = [{ selector: 'div::before', declarations: { content: 'counter(x)', color: '#ff0000' } }];
+  const node = el('div');
+  const root = doc([node]);
+  const bytes = apr1FromRules(rules);
+  const viewport = { width: 1000, height: 800 };
+
+  const noDelegate = createStyleKernelResolver({ wasmBytes: wasmBytes(), precompiledRules: bytes });
+  assert.equal(noDelegate.hasContentDelegate, false);
+  assert.equal(typeof noDelegate.getPseudoContent, 'function');
+  noDelegate.resolveTree(root, { viewport });
+  assert.throws(
+    () => noDelegate.getPseudoContent(node, '::before'),
+    (err) => err instanceof StyleKernelResolverError
+      && err.code === STYLE_KERNEL_RESOLVER_ERROR.CONTENT_UNSUPPORTED,
+    'content without a delegate fails closed',
+  );
+
+  const calls = [];
+  const fnDelegate = createStyleKernelResolver({
+    wasmBytes: wasmBytes(),
+    precompiledRules: bytes,
+    contentDelegate: (n, pseudo, options) => {
+      calls.push([n, pseudo, options]);
+      return { kind: 'string', raw: 'counter(x)', text: '1', unsupported: [] };
+    },
+  });
+  assert.equal(fnDelegate.hasContentDelegate, true);
+  const delegated = fnDelegate.getPseudoContent(node, '::before', { viewport });
+  assert.deepEqual(delegated, { kind: 'string', raw: 'counter(x)', text: '1', unsupported: [] });
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0][0], node);
+  assert.equal(calls[0][1], '::before');
+  assert.deepEqual(calls[0][2], { viewport });
+
+  const resolverLike = {
+    getPseudoContent: (n, pseudo) => ({ kind: 'none', raw: 'none', text: '', unsupported: [], from: pseudo }),
+  };
+  const objDelegate = createStyleKernelResolver({
+    wasmBytes: wasmBytes(),
+    precompiledRules: bytes,
+    getPseudoContent: resolverLike,
+  });
+  assert.deepEqual(objDelegate.getPseudoContent(node, '::before'), {
+    kind: 'none',
+    raw: 'none',
+    text: '',
+    unsupported: [],
+    from: '::before',
+  });
+});
+
+test('M250 malformed kernel outputs (side-table counts / node count) fail closed', () => {
+  const bytes = apr1FromRules([{ selector: '.a', declarations: { color: '#000000' } }]);
+  const root = doc([el('div', { className: 'a' })]);
+
+  const badSide = fakeBridge({
+    readOutputs: () => ({
+      status: 0,
+      rulesStatus: 0,
+      treeStatus: 0,
+      abiVersion: 1,
+      nodeCount: 2,
+      recomputedCount: 1,
+      records: [new Uint32Array(128), new Uint32Array(128)],
+      errors: [0, 0],
+      nodeErrors: [],
+      errorCount: 0,
+      ok: true,
+      sideBytes: new Uint8Array(0),
+      sideTables: emptySideTables(),
+      sideRowCounts: [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    }),
+  });
+  const facadeSide = createStyleKernelResolver({ bridge: badSide.bridge, precompiledRules: bytes });
+  expectError(
+    () => facadeSide.resolveTree(root, { viewport: { width: 100, height: 100 } }),
+    STYLE_KERNEL_RESOLVER_ERROR.SIDE_TABLES_INVALID,
+    'side-table row count mismatch',
+  );
+
+  const badCount = fakeBridge({
+    readOutputs: () => ({
+      status: 0,
+      rulesStatus: 0,
+      treeStatus: 0,
+      abiVersion: 1,
+      nodeCount: 99,
+      recomputedCount: 1,
+      records: [new Uint32Array(128)],
+      errors: [0],
+      nodeErrors: [],
+      errorCount: 0,
+      ok: true,
+      sideBytes: new Uint8Array(0),
+      sideTables: emptySideTables(),
+      sideRowCounts: new Array(12).fill(0),
+    }),
+  });
+  const facadeCount = createStyleKernelResolver({ bridge: badCount.bridge, precompiledRules: bytes });
+  expectError(
+    () => facadeCount.resolveTree(root, { viewport: { width: 100, height: 100 } }),
+    STYLE_KERNEL_RESOLVER_ERROR.RESOLVE_FAILED,
+    'kernel node count mismatch',
+  );
+
+  const badRow = fakeBridge({
+    readOutputs: () => ({
+      status: 0,
+      rulesStatus: 0,
+      treeStatus: 0,
+      abiVersion: 1,
+      nodeCount: 2,
+      recomputedCount: 1,
+      records: [new Uint32Array(64), new Uint32Array(128)],
+      errors: [0, 0],
+      nodeErrors: [],
+      errorCount: 0,
+      ok: true,
+      sideBytes: new Uint8Array(0),
+      sideTables: emptySideTables(),
+      sideRowCounts: new Array(12).fill(0),
+    }),
+  });
+  const facadeRow = createStyleKernelResolver({ bridge: badRow.bridge, precompiledRules: bytes });
+  expectError(
+    () => facadeRow.resolveTree(root, { viewport: { width: 100, height: 100 } }),
+    STYLE_KERNEL_RESOLVER_ERROR.RESOLVE_FAILED,
+    'malformed 128-word record row',
+  );
+
+  const badTree = fakeBridge({ failSetTree: true });
+  const facadeTree = createStyleKernelResolver({ bridge: badTree.bridge, precompiledRules: bytes });
+  expectError(
+    () => facadeTree.resolveTree(root, { viewport: { width: 100, height: 100 } }),
+    STYLE_KERNEL_RESOLVER_ERROR.RESOLVE_FAILED,
+    'kernel set_tree rejection',
+  );
+});
+
+test('M250 lifecycle/options negatives: disposed resolver, bad resolve roots, unresolved state', () => {
+  const bytes = apr1FromRules([{ selector: '.a', declarations: { color: '#000000' } }]);
+  const facade = createStyleKernelResolver({ wasmBytes: wasmBytes(), precompiledRules: bytes });
+  const root = doc([el('div', { className: 'a' })]);
+  const viewport = { width: 100, height: 100 };
+
+  // Before any resolve: no rows, empty side tables, explicit typed errors.
+  assert.equal(facade.getStyleRecordV2(root.childNodes[0]), null);
+  assert.deepEqual(facade.getStyleRecordV2SideTables().gradients, []);
+  expectError(
+    () => facade.resolveDirty([], {}),
+    STYLE_KERNEL_RESOLVER_ERROR.INVALID_OPTIONS,
+    'resolveDirty without a resolved tree or dirty node',
+  );
+  expectError(
+    () => facade.resolveTree(null, { viewport }),
+    STYLE_KERNEL_RESOLVER_ERROR.INVALID_OPTIONS,
+    'resolveTree null root',
+  );
+  expectError(
+    () => facade.resolveTree(root, { viewport, pseudoStates: ['bogus-state'] }),
+    STYLE_KERNEL_RESOLVER_ERROR.TREE_INVALID,
+    'unknown global pseudo state fails closed at AST1 encode',
+  );
+
+  // Dirty resolve can bootstrap from a dirty node's parent chain.
+  const fresh = createStyleKernelResolver({ wasmBytes: wasmBytes(), precompiledRules: bytes });
+  const dirtyResult = fresh.resolveDirty([{ node: root.childNodes[0], mask: 1 }], { viewport });
+  assert.equal(dirtyResult.stylesV2.get(root.childNodes[0]) instanceof Uint32Array, true);
+
+  // Disposal is fail-closed for resolve entry points and idempotent.
+  facade.resolveTree(root, { viewport });
+  assert.equal(facade.dispose(), true);
+  assert.equal(facade.dispose(), false);
+  assert.equal(facade.disposed, true);
+  expectError(() => facade.resolveTree(root, { viewport }), STYLE_KERNEL_RESOLVER_ERROR.DISPOSED, 'resolveTree after dispose');
+  expectError(() => facade.resolveDirty([{ node: root.childNodes[0], mask: 1 }], { viewport }), STYLE_KERNEL_RESOLVER_ERROR.DISPOSED, 'resolveDirty after dispose');
+  expectError(() => facade.resolveNode(root.childNodes[0], { viewport }), STYLE_KERNEL_RESOLVER_ERROR.DISPOSED, 'resolveNode after dispose');
+  expectError(() => facade.resolvePseudo(root.childNodes[0], '::before', { viewport }), STYLE_KERNEL_RESOLVER_ERROR.DISPOSED, 'resolvePseudo after dispose');
+  expectError(() => facade.expandDirty([]), STYLE_KERNEL_RESOLVER_ERROR.DISPOSED, 'expandDirty after dispose');
+  assert.equal(facade.getStyleRecordV2(root.childNodes[0]), null);
+
+  // Async entry point wraps loader failures as typed kernel errors.
+  return assert.rejects(
+    () => createStyleKernelResolverAsync({
+      loadBytes: async () => { throw new Error('boom'); },
+      precompiledRules: bytes,
+    }),
+    (err) => err instanceof StyleKernelResolverError
+      && err.code === STYLE_KERNEL_RESOLVER_ERROR.KERNEL_REQUIRED
+      && /boom/.test(err.message),
+  );
+});
