@@ -260,9 +260,9 @@ test('M903: attachStyleResolver late-binds the single borrowed resolver on the s
   assert.equal(s.transitionDuration, '0.4s');
   assert.equal(liveEl.styleRecord, resolver._cache.get(liveEl).record, 'record stamped on the live node');
 
-  // Backward-compatible setNodeMapper is accepted as a no-op: the single
-  // tree resolves the queried node directly.
-  host.computedStyleService.setNodeMapper(() => liveEl);
+  // Single-tree service: no node-mapper surface exists and resolution stays
+  // on the live node resolver.
+  assert.equal('setNodeMapper' in host.computedStyleService, false);
   const remapped = host.window.getComputedStyle(liveEl);
   assert.equal(remapped.transitionProperty, 'width', 'resolution stays on the same node resolver');
 
@@ -294,10 +294,13 @@ test('M903: service-direct API resolves through the borrowed resolver and snapsh
   assert.match(first.cssText, /animation-name: one/);
   assert.deepEqual(Object.keys(first).includes('animationName'), true);
 
-  // Backward-compatible rule-list mutators are no-ops: the owner resolver
-  // keeps its rule set; the service never builds a second cascade.
-  service.setCssTexts(['#x { animation-name: two; transition-property: opacity; }']);
-  assert.equal(service.getComputedStyle(el).animationName, 'one', 'setCssTexts does not replace the borrowed rules');
+  // Retired rule-list mutators are removed: the owner resolver is the only
+  // rule source and the service never builds a second cascade.
+  assert.equal('setCssTexts' in service, false);
+  assert.equal('setLinkedStylesheets' in service, false);
+  assert.equal('refresh' in service, false);
+  assert.equal('owned' in service, false);
+  assert.equal(service.getComputedStyle(el).animationName, 'one');
   assert.equal(resolver._rules, rulesBefore, 'borrowed rule array identity unchanged');
   assert.equal(service.getResolver(), resolver);
 

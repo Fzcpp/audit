@@ -147,6 +147,41 @@ test('host-owned resolver: CSS text compilation is removed (no precompiledRules 
   }
 });
 
+test('host-owned resolver: enabled stylesheet link sheet text fails closed without precompiledRules; disabled and non-stylesheet links are ignored', () => {
+  {
+    const doc = buildDocumentFromHtml(
+      '<html><head><link rel="stylesheet" href="./game.css"></head><body><div id="x"></div></body></html>',
+    );
+    doc.querySelectorAll('link')[0].sheet = { cssText: '#x { color: rgb(1, 2, 3); }' };
+    const host = createAirWebHost({ doc, viewport: VIEWPORT });
+    try {
+      assert.throws(
+        () => host.window.getComputedStyle(doc.getElementById('x')),
+        /precompiledRules.*CSS text compilation is removed/s,
+      );
+    } finally {
+      host.dispose();
+    }
+  }
+  {
+    const doc = buildDocumentFromHtml(
+      '<html><head>'
+      + '<link rel="stylesheet" href="./off.css" disabled>'
+      + '<link rel="preload" href="./other.css">'
+      + '</head><body><div id="x"></div></body></html>',
+    );
+    for (const link of doc.querySelectorAll('link')) {
+      link.sheet = { cssText: '#x { color: rgb(1, 2, 3); }' };
+    }
+    const host = createAirWebHost({ doc, viewport: VIEWPORT });
+    try {
+      assert.equal(host.window.getComputedStyle(doc.getElementById('x')).display, 'block');
+    } finally {
+      host.dispose();
+    }
+  }
+});
+
 test('host-owned resolver: borrowed getComputedStyleResolver wins when present and null falls back to the host resolver', () => {
   const doc = buildDocumentFromHtml(
     '<html><head><style>#x { display: block; color: rgb(10, 20, 30); }</style></head><body><div id="x"></div></body></html>',

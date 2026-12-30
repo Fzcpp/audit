@@ -72,6 +72,48 @@ test('m947 getComputedStyle bare host (no layout) returns matrix string without 
   }
 });
 
+test('m287: transform fallback path parses a declared transform into matrix() without side-table matrices', () => {
+  // Inline-only document with no resolver: buildSnapshotValues falls through
+  // to parseTransform(transformRaw, { parentFontSize, rootFontSize, viewport }).
+  // A missing parentFontSize binding used to throw ReferenceError inside the
+  // try/catch and silently return the raw transform text.
+  {
+    const doc = buildDocumentFromHtml('<html><body><div id="x" style="transform: translateX(10px)"></div></body></html>');
+    const svc = createComputedStyleService({
+      doc,
+      getViewport: () => VP,
+    });
+    const value = svc.getComputedStyle(doc.getElementById('x')).transform;
+    assert.equal(value, 'matrix(1, 0, 0, 1, 10, 0)');
+    svc.dispose();
+  }
+  // Resolver entry with no record/side tables and an effective transform
+  // declaration takes the same fallback branch.
+  {
+    const doc = buildDocumentFromHtml('<html><body><div id="y"></div></body></html>');
+    const el = doc.getElementById('y');
+    const svc = createComputedStyleService({
+      doc,
+      getViewport: () => VP,
+      resolver: {
+        _resolveNodeEntry: () => ({
+          node: el,
+          record: null,
+          effective: new Map([['transform', 'translateX(10px)']]),
+          rawCustom: new Map(),
+          fontSize: 16,
+          rootFontSizeForChildren: 16,
+          color: { r: 0, g: 0, b: 0, a: 1 },
+        }),
+        _prepareContext: () => ({ viewport: VP, pseudoStates: null, contextKey: 'test' }),
+        resolveNode: () => null,
+      },
+    });
+    assert.equal(svc.getComputedStyle(el).transform, 'matrix(1, 0, 0, 1, 10, 0)');
+    svc.dispose();
+  }
+});
+
 test('m947 getComputedStyle handles plain matrix arrays, non-array side tables and hostile records fail-soft', () => {
   const doc = buildDocumentFromHtml('<div id="x"></div>');
   const el = doc.getElementById('x');

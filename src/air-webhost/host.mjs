@@ -379,32 +379,10 @@ function hostLinkedSheetText(el) {
   return '';
 }
 
-function hostSheetMedia(el) {
-  const media = hostAttr(el, 'media');
-  return media !== null && media.trim() !== '' ? media.trim() : null;
-}
-
 function hostIsStylesheetLink(el) {
   const rel = hostAttr(el, 'rel');
   if (rel === null) return false;
   return rel.toLowerCase().split(/\s+/).filter(Boolean).includes('stylesheet');
-}
-
-function hostWrapMedia(text, media) {
-  if (typeof text !== 'string' || !text.trim()) return text;
-  const query = typeof media === 'string' ? media.trim() : '';
-  if (!query) return text;
-  return `@media ${query} {\n${text}\n}`;
-}
-
-function hostLinkedEntryText(entry) {
-  if (typeof entry === 'string') return entry.trim() ? entry : '';
-  if (!entry || typeof entry !== 'object') return '';
-  const raw = typeof entry.text === 'string' && entry.text.trim()
-    ? entry.text
-    : (typeof entry.cssText === 'string' ? entry.cssText : '');
-  if (!raw.trim()) return '';
-  return hostWrapMedia(raw, entry.media);
 }
 
 function hostWalkElements(doc, visit) {
@@ -447,65 +425,28 @@ function hostWalkElements(doc, visit) {
   }
 }
 
-// Document-order stylesheet texts for the host-owned single-document resolver
-// guard (detects stylesheet text when no precompiled rules were supplied):
-// `<style>` element texts and fetched `<link rel="stylesheet">` texts
-// interleaved in document order, then injected entries with no matching link.
-// Mirrors the previous owned collection contract so cascade order, media
-// attributes and injected cssTexts records behave identically.
-function collectHostStylesheetTexts(doc, injectedEntries) {
-  const out = [];
-  if (!doc || typeof doc !== 'object') return out;
-  const injected = Array.isArray(injectedEntries) ? injectedEntries : [];
-  const injectedByKey = new Map();
-  for (const entry of injected) {
-    if (!entry || typeof entry !== 'object') continue;
-    const raw = typeof entry.text === 'string' && entry.text.trim()
-      ? entry.text
-      : (typeof entry.cssText === 'string' ? entry.cssText : '');
-    if (!raw.trim()) continue;
-    for (const key of [entry.href, entry.url]) {
-      if (typeof key === 'string' && key.trim() !== '' && !injectedByKey.has(key)) {
-        injectedByKey.set(key, { text: raw, media: entry.media });
-      }
-    }
-  }
-  const docHrefs = new Set();
+// Guard for the host-owned single-document resolver: detects whether the
+// document carries stylesheet text (`<style>` element text or fetched/enabled
+// `<link rel="stylesheet">` sheet text) so resolution can fail closed when no
+// precompiled rules were supplied instead of compiling CSS text at runtime.
+function hostHasStylesheetText(doc) {
+  if (!doc || typeof doc !== 'object') return false;
+  let found = false;
   hostWalkElements(doc, (el) => {
+    if (found) return;
     const tag = el && typeof el.tagName === 'string' ? el.tagName.toLowerCase() : '';
     if (tag === 'style') {
-      const text = typeof el.textContent === 'string' ? el.textContent : '';
-      if (text.trim()) out.push(hostWrapMedia(text, hostSheetMedia(el)));
+      if (typeof el.textContent === 'string' && el.textContent.trim()) found = true;
       return;
     }
     if (tag !== 'link' || !hostIsStylesheetLink(el)) return;
     if (hostAttr(el, 'disabled') !== null) return;
-    const href = hostAttr(el, 'href');
-    if (href !== null) docHrefs.add(href);
-    const ownText = hostLinkedSheetText(el);
-    if (ownText.trim()) {
-      out.push(hostWrapMedia(ownText, hostSheetMedia(el)));
-      return;
-    }
-    if (href !== null && injectedByKey.has(href)) {
-      const hit = injectedByKey.get(href);
-      out.push(hostWrapMedia(hit.text, hostSheetMedia(el) || hit.media));
-    }
+    if (hostLinkedSheetText(el).trim()) found = true;
   });
-  for (const entry of injected) {
-    const text = hostLinkedEntryText(entry);
-    if (!text) continue;
-    if (typeof entry === 'string') {
-      out.push(text);
-      continue;
-    }
-    const href = typeof entry.href === 'string' ? entry.href : null;
-    const url = typeof entry.url === 'string' ? entry.url : null;
-    if ((href && docHrefs.has(href)) || (url && docHrefs.has(url))) continue;
-    out.push(text);
-  }
-  return out;
+  return found;
 }
+
+const HOST_PRECOMPILED_REQUIRED_MESSAGE = 'AirWebHost: host-owned getComputedStyle requires options.precompiledRules (or a borrowed styleResolver); runtime CSS text compilation is removed (bake rules.apr1 with tools/air-compiler/bake-rules.mjs)';
 
 function normalizeHostPrecompiledRulesOption(value) {
   if (value === undefined || value === null) return null;
@@ -728,11 +669,6 @@ export function createAirWebHost(options = {}) {
   const borrowedStyleResolver = options.styleResolver && typeof options.styleResolver === 'object'
     ? options.styleResolver
     : (env.styleResolver && typeof env.styleResolver === 'object' ? env.styleResolver : null);
-  const borrowedNodeMapper = typeof options.mapComputedNode === 'function'
-    ? options.mapComputedNode
-    : (env.mapComputedNode && typeof env.mapComputedNode === 'function'
-      ? env.mapComputedNode
-      : null);
   // Host-owned computed-style rules (Phase F W3.2 final form): runtime CSS text
   // compilation is removed. A caller may hand the host the decoded rule table
   // (`options.precompiledRules` / `env.precompiledRules`, e.g. baked rules.apr1
@@ -777,11 +713,8 @@ export function createAirWebHost(options = {}) {
   let hostDocumentResolver = null;
   function getHostDocumentResolver() {
     if (!hostDocumentResolver) {
-      if (hostPrecompiledRules === null) {
-        const texts = collectHostStylesheetTexts(doc, []);
-        if (texts.length > 0) {
-          throw new Error('AirWebHost: host-owned getComputedStyle requires options.precompiledRules (or a borrowed styleResolver); runtime CSS text compilation is removed (bake rules.apr1 with tools/air-compiler/bake-rules.mjs)');
-        }
+      if (hostPrecompiledRules === null && hostHasStylesheetText(doc)) {
+        throw new Error(HOST_PRECOMPILED_REQUIRED_MESSAGE);
       }
       hostDocumentResolver = new StyleResolver({ uaDefaults: options.uaDefaults !== false });
       if (hostPrecompiledRules !== null) {
@@ -791,52 +724,40 @@ export function createAirWebHost(options = {}) {
     }
     return hostDocumentResolver;
   }
-  let getResolverForService = null;
-  if (borrowedStyleResolver) {
+  // Single resolver supplier for the computed-style service: a lazily
+  // supplied assembly resolver wins, then a caller-injected borrowed resolver,
+  // then the host-owned resolver fed from the decoded precompiled rule table.
+  // The service swallows supplier failures while polling (keeping the last
+  // resolver), so hostGetComputedStyle re-checks and fails closed there.
+  const getResolverForService = () => {
     if (lazyComputedResolver) {
-      getResolverForService = () => {
-        let supplied = null;
-        try {
-          supplied = lazyComputedResolver();
-        } catch {
-          supplied = null;
-        }
-        return supplied && typeof supplied === 'object' ? supplied : borrowedStyleResolver;
-      };
-    }
-  } else {
-    getResolverForService = () => {
-      if (lazyComputedResolver) {
-        let supplied = null;
-        try {
-          supplied = lazyComputedResolver();
-        } catch {
-          supplied = null;
-        }
-        if (supplied && typeof supplied === 'object') return supplied;
+      let supplied = null;
+      try {
+        supplied = lazyComputedResolver();
+      } catch {
+        supplied = null;
       }
-      return getHostDocumentResolver();
-    };
-  }
+      if (supplied && typeof supplied === 'object') return supplied;
+    }
+    if (borrowedStyleResolver) return borrowedStyleResolver;
+    return getHostDocumentResolver();
+  };
   const computedStyleService = createComputedStyleService({
     doc,
     getViewport: getViewportCopy,
     resolver: borrowedStyleResolver,
-    mapNode: borrowedNodeMapper,
     getResolver: getResolverForService,
-    uaDefaults: options.uaDefaults,
   });
   function hostGetComputedStyle(element, pseudoElement) {
     if (injectedComputedHook) return injectedComputedHook(element, pseudoElement);
-    // Fail closed before the computed-style service swallows a supplier error:
-    // with no borrowed/attached resolver and no decoded precompiledRules, a
-    // document carrying stylesheet text cannot be resolved without compiling
-    // CSS text at runtime (removed).
-    if (hostPrecompiledRules === null && computedStyleService.getResolver() === null) {
-      const texts = collectHostStylesheetTexts(doc, []);
-      if (texts.length > 0) {
-        throw new Error('AirWebHost: host-owned getComputedStyle requires options.precompiledRules (or a borrowed styleResolver); runtime CSS text compilation is removed (bake rules.apr1 with tools/air-compiler/bake-rules.mjs)');
-      }
+    // The service swallows resolver-supplier failures while polling (keeping
+    // the last resolver), so fail closed here: with no borrowed/attached
+    // resolver and no decoded precompiledRules, a document carrying
+    // stylesheet text cannot be resolved without compiling CSS text at
+    // runtime (removed).
+    if (hostPrecompiledRules === null && computedStyleService.getResolver() === null
+      && hostHasStylesheetText(doc)) {
+      throw new Error(HOST_PRECOMPILED_REQUIRED_MESSAGE);
     }
     return computedStyleService.getComputedStyle(element, pseudoElement);
   }
@@ -1537,7 +1458,7 @@ export function createAirWebHost(options = {}) {
     matchMedia: matchMediaFn,
     getComputedStyle: hostGetComputedStyle,
     computedStyleService,
-    attachStyleResolver: (resolver, mapper) => computedStyleService.attachResolver(resolver, mapper),
+    attachStyleResolver: (resolver) => computedStyleService.attachResolver(resolver),
     detachStyleResolver: () => computedStyleService.detachResolver(),
     setTimeout: timerService.setTimeout,
     clearTimeout: timerService.clearTimeout,

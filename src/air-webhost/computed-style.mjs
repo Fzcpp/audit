@@ -128,7 +128,7 @@ import {
   readStyleF32,
   readStyleU32,
 } from '../air-contracts/style-contract.mjs';
-import { toCamelStyleProp, toKebabStyleProp } from '../air-vnode/helpers.mjs';
+import { toCamelStyleProp } from '../air-vnode/helpers.mjs';
 
 function reverseEnum(enumObject, overrides = {}) {
   const out = {};
@@ -1450,8 +1450,6 @@ function buildSnapshotValues(input) {
     parentEntry,
     pseudoName,
     viewport,
-    allStyleTexts,
-    ownedResolver,
     targetElement,
     layoutOfFn,
   } = input;
@@ -2430,10 +2428,6 @@ function buildSnapshotValues(input) {
     }
   }
 
-  void allStyleTexts;
-  void ownedResolver;
-  void parentFontSize;
-
   return { values, custom };
 }
 
@@ -2450,21 +2444,15 @@ function buildSnapshotValues(input) {
  * - `getResolver()`: optional lazy borrowed-resolver supplier, consulted
  *   when no resolver was injected at construction (boot passes the assembly
  *   handle's `styleResolver` once the assembly exists).
- * - `flushStylesIfDirty()`: optional pending-dirty flush callback (boot wires
- *   its single-tree dirty flush; falls back to `resolver.__airFlushDirty` or
- *   `doc.flushDirtyBatch({ notify: true })`).
- * - `mapNode` / `cssTexts` / `linkedStylesheets` / `getCssTexts` /
- *   `uaDefaults`: accepted as no-ops for backward compatibility — a single
- *   tree resolves nodes directly and the owner resolver owns the rule set.
+ * - `flushStylesIfDirty()`: optional pending-dirty flush callback; falls back
+ *   to `resolver.__airFlushDirty` or `doc.flushDirtyBatch({ notify: true })`.
+ * - `layoutOf()` / `getLayoutBox()`: optional layout box supplier for
+ *   transform percentage resolution.
  *
  * Returned service API (the host getter hook contract):
  * - `getComputedStyle(element, pseudoElement?)` -> snapshot declaration.
  *   Throws TypeError for non-element input and for malformed pseudo names.
- * - `setCssTexts(texts)` / `setLinkedStylesheets(entries)` / `refresh()`:
- *   no-ops (owner resolver rules are authoritative).
- * - `attachResolver(resolver, mapper?)` -> late-bind a borrowed resolver
- *   (mapper accepted for compatibility and ignored: nodes are the same tree).
- * - `setNodeMapper(fn)` -> no-op.
+ * - `attachResolver(resolver)` -> late-bind a borrowed resolver.
  * - `detachResolver()` -> restore the pre-attach borrowed resolver.
  * - `getResolver()` -> the active borrowed resolver (or null).
  * - `dispose()` -> clears detach state.
@@ -2518,10 +2506,9 @@ export function createComputedStyleService(options = {}) {
 
   // Flush pending document dirty records before resolving so inline style,
   // class and attribute mutations between frames are reflected immediately.
-  // Boot injects a flush hook that routes through its single-tree dirty
-  // channel (delivering records to the runtime exactly once); a resolver with
-  // an attached `__airFlushDirty` hook is used next, then the document's own
-  // `flushDirtyBatch({ notify: true })`.
+  // The optional flushStylesIfDirty hook wins, then a resolver with an
+  // attached `__airFlushDirty` hook (boot wires its single-tree dirty flush
+  // there), then the document's own `flushDirtyBatch({ notify: true })`.
   // Dirty-probe memo (M81): the clean path probes hasPendingDirty() once
   // instead of twice. A pending document still flushes and is re-probed
   // after the flush for the invalidate gate, so the gate always judges
@@ -2715,8 +2702,6 @@ export function createComputedStyleService(options = {}) {
       pseudoName,
       contentInfo: pseudoName ? readPseudoContentInfo(resolver, targetNode, pseudoName, resolveOptions, entryView) : null,
       viewport,
-      allStyleTexts: null,
-      ownedResolver: null,
       targetElement: element,
       layoutOfFn,
     });
@@ -2916,19 +2901,7 @@ export function createComputedStyleService(options = {}) {
     return out;
   }
 
-  // Backward-compatible option keys / methods: the single-tree service has
-  // no second rule set, so rule-list mutators are accepted as no-ops. The
-  // owner resolver's rules are authoritative.
-  function setCssTexts(texts) {
-    void texts;
-  }
-
-  function setLinkedStylesheets(entries) {
-    void entries;
-  }
-
-  function attachResolver(resolver, mapper) {
-    void mapper;
+  function attachResolver(resolver) {
     if (!resolver || typeof resolver !== 'object') return false;
     preAttachResolver = borrowedResolver;
     hasDetached = true;
@@ -2950,10 +2923,6 @@ export function createComputedStyleService(options = {}) {
     hasDetached = false;
   }
 
-  function setNodeMapper(mapper) {
-    void mapper;
-  }
-
   function dispose() {
     manualResolver = null;
     preAttachResolver = null;
@@ -2962,14 +2931,9 @@ export function createComputedStyleService(options = {}) {
 
   return {
     getComputedStyle: computeStyleFor,
-    setCssTexts,
-    setLinkedStylesheets,
-    refresh: () => {},
     attachResolver,
     detachResolver,
-    setNodeMapper,
     getResolver: () => activeResolver(),
-    get owned() { return borrowedResolver === null; },
     dispose,
   };
 }
