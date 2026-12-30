@@ -795,7 +795,7 @@ export async function createWxAirBoot(options = {}) {
     // core's air_core_abi_version() probe) is handed to the assembly.
     // resolveAssemblyLayoutCoreOptions + the air-layout engine validate the
     // binding fail-closed themselves (per-ABI known caps mask: ABI 4 0x7ffe /
-    // ABI 5 0xfffffe, legacy v1-v3 union 0x1ffe; LAYOUT capability bit;
+    // ABI 5 0x3fffffe, legacy v1-v3 union 0x1ffe; LAYOUT capability bit;
     // required air_layout_* exports).
 
     // 5. Runtime assembly on the single tree.

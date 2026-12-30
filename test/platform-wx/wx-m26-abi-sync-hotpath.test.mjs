@@ -66,9 +66,9 @@ test('M26/M223/M232/M256/M386/M446: the audit-core profiles match the committed 
   assert.equal(WASM_EXPORT_PROFILES['audit-core'].requiredExports, AUDIT_CORE_REQUIRED_EXPORTS);
   assert.equal(AUDIT_CORE_REQUIRED_EXPORTS.length, 194);
   assert.equal(WASM_EXPORT_PROFILES['audit-core-v5'].expectedExportCount, AUDIT_CORE_V5_EXPORTS.length);
-  assert.equal(WASM_EXPORT_PROFILES['audit-core-v5'].expectedExportCount, 233);
+  assert.equal(WASM_EXPORT_PROFILES['audit-core-v5'].expectedExportCount, 242);
   assert.equal(WASM_EXPORT_PROFILES['audit-core-v5'].requiredExports, AUDIT_CORE_V5_REQUIRED_EXPORTS);
-  assert.equal(AUDIT_CORE_V5_REQUIRED_EXPORTS.length, 231);
+  assert.equal(AUDIT_CORE_V5_REQUIRED_EXPORTS.length, 240);
   assert.ok(AUDIT_CORE_REQUIRED_EXPORTS.includes('air_layout_set_tree_flat_styles'));
   assert.ok(AUDIT_CORE_REQUIRED_EXPORTS.includes('air_layout_register_font_asset'));
   assert.ok(AUDIT_CORE_REQUIRED_EXPORTS.includes('air_core_abi_version'));

@@ -109,7 +109,7 @@ test('M186/M341 default staging: default real build stages ONLY the unified audi
     assert.equal(buildInfo.auditCore.expectedExports, AUDIT_CORE_V5_EXPORTS.length);
     assert.equal(buildInfo.auditCore.imports, 0);
     assert.equal(buildInfo.auditCore.abiVersion, 5);
-    assert.equal(buildInfo.auditCore.capabilities, 0xfffffe);
+    assert.equal(buildInfo.auditCore.capabilities, 0x3fffffe);
     assert.equal(buildInfo.auditCore.br.matchesPlain, true);
 
     const coreSrc = fs.readFileSync(CORE_DIST);
@@ -660,7 +660,7 @@ test('M186 validateAuditCoreArtifact: real committed pair passes; fake wasm / ba
   assert.equal(ok.expectedExportCount, AUDIT_CORE_V5_EXPORTS.length);
   assert.equal(ok.importCount, 0);
   assert.equal(ok.abiVersion, 5);
-  assert.equal(ok.capabilities, 0xfffffe);
+  assert.equal(ok.capabilities, 0x3fffffe);
   assert.equal(ok.decompressedBytes, core.byteLength);
 
   const isCode = (code) => (e) => e instanceof WxBuildError && e.code === code;

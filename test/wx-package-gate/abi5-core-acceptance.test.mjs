@@ -1,6 +1,6 @@
 // M418/M442: wx package gate accepts the committed core ABI v5 artifact (dist-v5:
-// 233 exports = 228 namespace functions + 2 core ABI + memory + 2 linker
-// globals, caps known+required 0xfffffe) through the probe-selected ABI 4/5
+// 242 exports = 237 namespace functions + 2 core ABI + memory + 2 linker
+// globals, caps known+required 0x3fffffe) through the probe-selected ABI 4/5
 // final-form profiles, while the default pinned artifact stays dist-v4.
 import test from 'node:test';
 import assert from 'node:assert/strict';

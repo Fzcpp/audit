@@ -3428,10 +3428,10 @@ export const LAYOUT_CORE_CAP_ARENA_HANDOFF = 0x1000;
 export const LAYOUT_CORE_CAP_RENDER_FILTERS_GROUPS = 0x2000;
 export const LAYOUT_CORE_CAP_RENDER_RESOURCES = 0x4000;
 export const LAYOUT_CORE_ABI_VERSION_V4 = 4;
-// Core ABI v5 (M396, M418, M439) adds the nine default-off kernel slice
+// Core ABI v5 (M396, M418, M439, M456) adds the default-off kernel slice
 // feature bits 0x8000..0x800000 (render S2f/S2i/GEOM-1/COMP-1/GEOM-2, layout
-// text-layout-v1, style selector-parse, SVG svg-query, font-shaper
-// atlas-plan); known mask 0xfffffe.
+// text-layout-v1 + sticky-v1, style selector-parse + selector-query, SVG
+// svg-query, font-shaper atlas-plan); known mask 0x3fffffe (bits 1..25).
 export const LAYOUT_CORE_ABI_VERSION_V5 = 5;
 // Every capability bit this revision understands under core ABI v4 (bit 0
 // reserved): bits 1..14 = 0x7ffe (v1 0x7e, v2 0xffe and v3 0x1ffe handles are

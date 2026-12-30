@@ -347,7 +347,7 @@ export async function createWxFontShaper(options = {}) {
   let shaper;
   // The canonical font-core adapter consumes the full validated core exports
   // table directly: it re-probes air_core_abi_version / air_core_capabilities
-  // itself (ABI 4 known mask 0x7ffe / ABI 5 known mask 0xfffffe, font namespace
+  // itself (ABI 4 known mask 0x7ffe / ABI 5 known mask 0x3fffffe, font namespace
   // bit 0x10) and reads the fs_* namespace + shared memory from the same
   // exports table.
   try {

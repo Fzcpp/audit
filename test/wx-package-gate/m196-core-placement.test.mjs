@@ -232,7 +232,7 @@ test('M196/M223/M232/M256/M289/M349/M375/M386 core constants, ABI v4 final-form 
   assert.ok(AUDIT_WASM_FINAL_FORM.core.allNames.includes('air_render_text_shadow_ptr'));
   assert.equal(AUDIT_WASM_FINAL_FORM.core.requiredNames.includes('air_render_text_shadow_count'), true, 'M256: promoted to required in ABI v3');
   assert.equal(AUDIT_WASM_FINAL_FORM.core.requiredNames.includes('air_arena_handoff_abi_version'), true, 'M256: arena handoff registry required');
-  assert.equal(COMMITTED_CORE_EXPORT_COUNT, 233, "committed dist-v5 core carries 233 exports (230 functions + memory + 2 linker globals), got " + COMMITTED_CORE_EXPORT_COUNT);
+  assert.equal(COMMITTED_CORE_EXPORT_COUNT, 242, "committed dist-v5 core carries 242 exports (239 functions + memory + 2 linker globals), got " + COMMITTED_CORE_EXPORT_COUNT);
   assert.equal(COMMITTED_CORE_EXPORT_COUNT, AUDIT_CORE_V5_EXPORTS.length);
   assert.equal(COMMITTED_CORE_EXPORT_COUNT_V3, 178, "committed dist-v3 core carries 178 exports (175 functions + memory + 2 linker globals)");
   assert.equal(AUDIT_WASM_FINAL_FORM.core.abiVersion, 4);
@@ -254,10 +254,10 @@ test('M196/M223/M232/M256/M289/M349/M375/M386 core constants, ABI v4 final-form 
   assert.equal(profiles[4].allowedExports.length, 196);
   assert.equal(profiles[4].requiredNames.length, 194);
   assert.equal(profiles[5].abiVersion, 5);
-  assert.equal(profiles[5].capabilities, 0xfffffe);
-  assert.equal(profiles[5].requiredCapabilitiesMask, 0xfffffe);
-  assert.equal(profiles[5].allowedExports.length, 233);
-  assert.equal(profiles[5].requiredNames.length, 231);
+  assert.equal(profiles[5].capabilities, 0x3fffffe);
+  assert.equal(profiles[5].requiredCapabilitiesMask, 0x3fffffe);
+  assert.equal(profiles[5].allowedExports.length, 242);
+  assert.equal(profiles[5].requiredNames.length, 240);
   assert.deepEqual([...profiles[4].allNames], [...AUDIT_CORE_V4_EXPORTS]);
   assert.deepEqual([...profiles[4].requiredNames], [...AUDIT_CORE_V4_REQUIRED_EXPORTS]);
   assert.equal(AUDIT_WASM_FINAL_FORM.core.abiProfiles, profiles);

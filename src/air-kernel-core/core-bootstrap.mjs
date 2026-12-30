@@ -269,10 +269,11 @@ export const CORE_NAMESPACE_SESSION_V4 = Object.freeze({
 // ---------------------------------------------------------------------------
 // Core ABI v5 bootstrap profile (M396, M418, M439). Additive over v4: keeps
 // every v4 namespace ABI version and the eight namespaces (including arena);
-// the 37 additive v5 slice exports (5 layout text-layout-v1, 8 style
-// selector-parse, 15 render S2f/S2i/GEOM-1/COMP-1/GEOM-2, 6 SVG svg-query,
-// 3 font-shaper atlas-plan) ride on the same namespaces behind the nine v5
-// feature bits 0x8000..0x800000. No new namespace is added.
+// the additive v5 slice exports (layout text-layout-v1 + sticky-v1, style
+// selector-parse + selector-query, render S2f/S2i/GEOM-1/COMP-1/GEOM-2,
+// SVG svg-query, font-shaper atlas-plan) ride on the same namespaces behind
+// the v5 feature bits 0x8000..0x2000000 (known mask 0x3fffffe). No new
+// namespace is added.
 // ---------------------------------------------------------------------------
 export const CORE_BOOTSTRAP_NAMESPACES_V5 = CORE_NAMESPACES_V5;
 
