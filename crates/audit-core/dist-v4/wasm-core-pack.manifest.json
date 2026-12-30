@@ -1,0 +1,53 @@
+{
+  "schemaVersion": "audit-wasm-core-pack/1",
+  "evidenceLevel": "L1-static-bytes",
+  "pass": true,
+  "dryRun": false,
+  "core": "audit_core.wasm",
+  "budgets": {
+    "rawBytes": 4194304,
+    "brotliBytes": 4194304,
+    "singlePackageBytes": 4194304
+  },
+  "budgetsPass": true,
+  "params": {
+    "quality": 11,
+    "lgwin": 22,
+    "mode": 0
+  },
+  "totals": {
+    "originalBytes": 2433006,
+    "compressedBytes": 611149,
+    "savedBytes": 1821857,
+    "ratio": 0.2512,
+    "savedPercent": 74.88
+  },
+  "fileCount": 1,
+  "files": [
+    {
+      "input": "audit_core.wasm",
+      "output": "audit_core.wasm.br",
+      "originalBytes": 2433006,
+      "compressedBytes": 611149,
+      "savedBytes": 1821857,
+      "ratio": 0.2512,
+      "savedPercent": 74.88,
+      "sha256": "862eb0e4628ef5640c84f192cfc9c5c793cca8788fd83a4f66ec62aebd0f5d67",
+      "compressedSha256": "e76bc8d4a22b77b14d17a10beff418b770d52f99f4e31af70dedfaa78155d4b2",
+      "brotli": {
+        "quality": 11,
+        "lgwin": 22,
+        "mode": 0
+      },
+      "roundTrip": "ok",
+      "budgets": {
+        "rawBytes": 4194304,
+        "brotliBytes": 4194304,
+        "singlePackageBytes": 4194304
+      },
+      "budgetPass": true,
+      "budgetExceeded": []
+    }
+  ],
+  "failures": []
+}

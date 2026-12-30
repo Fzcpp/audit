@@ -43,6 +43,19 @@ abi-v3 = [
   "audit-style-kernel/abi-v3",
   "audit-style-kernel/content-info",
 ]
+# M367: core ABI v4 aggregated render profile (M348 survey). Implies abi-v3
+# and enables `audit-render-plan-kernel/abi-v5` (which implies render abi-v4
+# -> abi-v3 -> abi-v2), aggregating the 13 S2e filters/groups exports (M297
+# render abi-v4) and the 5 S2d resources/image-item exports (M335 render
+# abi-v5) into one exact core surface: 193 functions / 196 exports, caps
+# 0x7ffe (bit 13 CAP_RENDER_FILTERS_GROUPS 0x2000, bit 14
+# CAP_RENDER_RESOURCES 0x4000), style content-info required (20 style
+# functions). Off by default so the v1 (112 / 0x7e), v2 (159 / 0xffe) and
+# v3 (178 / 0x1ffe) artifacts keep their surfaces unchanged.
+abi-v4 = [
+  "abi-v3",
+  "audit-render-plan-kernel/abi-v5",
+]
 
 [lib]
 name = "audit_core"

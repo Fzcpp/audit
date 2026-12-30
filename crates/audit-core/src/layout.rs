@@ -1,6 +1,6 @@
 //! Layout namespace (`air_layout_*`, 34 exports by default; 40 under Cargo
-//! feature `abi-v2`; 44 under Cargo feature `abi-v3`) linked from
-//! `audit-layout-kernel` as an `rlib` dependency.
+//! feature `abi-v2`; 44 under Cargo feature `abi-v3` and `abi-v4`) linked
+//! from `audit-layout-kernel` as an `rlib` dependency.
 //!
 //! Export contract source: `crates/audit-layout-kernel/src/v2_abi.rs`
 //! (standalone ABI v2, 0 imports, 34 default function exports + 6 additive
@@ -100,8 +100,8 @@ pub const EXPORT_NAMES: &[&str] = &[
     "air_layout_touched_stride",
 ];
 
-/// The 44 `air_layout_*` exports under core ABI v3: the 40 v2 exports plus
-/// the 4 handoff segment exports (M242 consumers
+/// The 44 `air_layout_*` exports under core ABI v3 and v4: the 40 v2 exports
+/// plus the 4 handoff segment exports (M242 consumers
 /// `air_layout_set_tree_from_segments` /
 /// `air_layout_set_side_tables_ust1_from_segment` and M247 producers
 /// `air_layout_publish_segments` / `air_layout_segment_id`).

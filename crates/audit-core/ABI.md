@@ -1,4 +1,4 @@
-# audit-core — unified persistent core ABI contract (versions 1 and 2, linked)
+# audit-core — unified persistent core ABI contract (versions 1–4, linked)
 
 Status: **linked**. The default build is core ABI version 1:
 `air_core_abi_version()` returns `1`. All four v1 namespaces (layout, style,
@@ -34,6 +34,19 @@ exports or the full trio (175 functions / 178 exports) is accepted, while a
 partial trio fails closed. §11 specifies the additive v3 surface and its
 committed artifact `dist-v3/audit_core.wasm`; the v1 and v2 artifacts and
 contracts stay unchanged.
+
+Core ABI version 4 (M367, M348 survey) is an opt-in Cargo feature `abi-v4`
+(default off; implies `abi-v3`): it aggregates the render-plan kernel's
+`abi-v4` (13 S2e filters/groups exports, M297) and `abi-v5` (5 S2d
+resources/image-item exports, M335) into one exact profile, producing **193
+function exports + 3 linker exports = 196 exports**, `air_core_abi_version()
+== 4` and `air_core_capabilities() == 0x7ffe` (bits 1..14: the v3 bits plus
+bit 13 `CAP_RENDER_FILTERS_GROUPS` `0x2000` and bit 14
+`CAP_RENDER_RESOURCES` `0x4000`). The 3 style content-info exports are
+required in this exact surface (style 20) and there is no optional export
+group; the render namespace exports 73 `air_render_*` functions. §12 specifies
+the additive v4 surface and its committed artifact `dist-v4/audit_core.wasm`;
+the v1, v2 and v3 artifacts and contracts stay byte-identical.
 
 ## 1. Module-level contract
 
@@ -1254,3 +1267,172 @@ before a successful resolve the count and length are `0` and the pointer is
   `session_free`).
 - `air_style_content_len(handle: u32) -> u32` — byte length of the `SCT1`
   table; `0` before resolve or for a bad handle.
+
+## 12. Core ABI v4 (Cargo feature `abi-v4`, default off; M367, M348 survey)
+
+Core ABI version 4 is a strictly additive profile selected at compile time
+by Cargo feature `abi-v4` (default off; `default = []`; `abi-v4` implies
+`abi-v3`). It is ONE aggregated profile that enables the render-plan kernel's
+`abi-v5` feature (which implies render `abi-v4` -> `abi-v3` -> `abi-v2`),
+bringing the 13 S2e filters/groups exports (M297) and the 5 S2d
+resources/image-item exports (M335) into the unified core. `ABI_VERSION` is
+`4`, `air_core_abi_version()` returns `4`, and `air_core_capabilities()`
+returns `0x7ffe`. The v1 (§1–§9), v2 (§10) and v3 (§11) contracts stay
+authoritative for their profiles and their committed artifacts stay
+byte-identical.
+
+### 12.1 Cargo feature wiring
+
+`crates/audit-core/Cargo.toml`:
+
+```toml
+abi-v4 = [
+  "abi-v3",
+  "audit-render-plan-kernel/abi-v5",
+]
+```
+
+`abi-v4` implies `abi-v3`, so the 7 `air_arena_*` handoff registry exports,
+the kernel handoff segment exports, the 3 style content-info exports and the
+v2 namespaces (hit-test, SVG, animation with the `anim-v2` extension flags)
+are linked as well. The render kernel's `abi-v5 = ["abi-v4"]` /
+`abi-v4 = ["abi-v3"]` chain enables the 18 aggregated render exports on top
+of the 55 v3 `air_render_*` functions (73 total). `air_render_abi_version()`
+stays `3`; the render kernel's `abi-v4`/`abi-v5` features are additive
+exports under render ABI 3 and add no new render namespace ABI version.
+
+### 12.2 Union export count under `abi-v4` (193 functions)
+
+| Namespace | Prefix | Functions | Capability | Source |
+| --- | --- | --- | --- | --- |
+| Core | `air_core_` | 2 | — | `src/lib.rs` |
+| Arena handoff registry | `air_arena_` | 7 | `0x1000` (`CAP_ARENA_HANDOFF`) | `src/arena_handoff.rs` |
+| Layout | `air_layout_` | 44 | `0x02` + `0x80` (`CAP_TEXT`) | `crates/audit-layout-kernel/src/v2_abi.rs` (`abi-v3`) |
+| Style | `air_style_` | 20 | `0x04` | `crates/audit-style-kernel/src/abi.rs` (`abi-v3` + `content-info`, required) |
+| Render-plan | `air_render_` | 73 | `0x08` + `0x800` (`CAP_RENDER_EXT`) + `0x2000` (`CAP_RENDER_FILTERS_GROUPS`) + `0x4000` (`CAP_RENDER_RESOURCES`) | `crates/audit-render-plan-kernel/src/wasm_abi.rs` (`abi-v5`) |
+| Font-shaper | `fs_` | 15 | `0x10` | `crates/audit-font-shaper/src/lib.rs` |
+| Hit-test | `air_hit_` | 11 | `0x100` (`CAP_HIT_TEST`) | `crates/audit-hit-kernel/src/wasm_abi.rs` |
+| SVG | `air_svg_` | 9 | `0x200` (`CAP_SVG`) | `crates/audit-svg-kernel/src/wasm_abi.rs` |
+| Animation | `air_anim_` | 12 | `0x400` (`CAP_ANIM`) | `crates/audit-anim-kernel/src/wasm_abi.rs` |
+| **Total** | | **193** | | 2 + 7 + 44 + 20 + 73 + 15 + 11 + 9 + 12 |
+
+196 combined exports in the integrated v4 module = 193 functions +
+`memory` + `__data_end` + `__heap_base`. This is an exact single surface:
+the 3 style content-info exports (`air_style_content_count`,
+`air_style_content_len`, `air_style_content_ptr`) are required (no optional
+group), and the 18 additive render exports are:
+
+- S2e filters/groups (13, render `abi-v4`, M297): `air_render_set_blend`,
+  the group table trio `air_render_group_count`, `air_render_group_ptr`,
+  `air_render_group_stride_floats`, and the 9 filter-state descriptor table
+  exports `air_render_filter_state_count`, `air_render_filter_state_ptr`,
+  `air_render_filter_state_stride_floats`, `air_render_filter_step_count`,
+  `air_render_filter_step_ptr`, `air_render_filter_step_stride_floats`,
+  `air_render_filter_function_count`, `air_render_filter_function_ptr`,
+  `air_render_filter_function_stride_floats`;
+- S2d resources/image-item (5, render `abi-v5`, M335):
+  `air_render_resource_stride_u32`, `air_render_set_resources`,
+  `air_render_image_item_count`, `air_render_image_item_ptr`,
+  `air_render_image_item_stride_floats`.
+
+### 12.3 Capability bitmask under `abi-v4` (`air_core_capabilities`)
+
+| Bit | Mask | Constant | Meaning |
+| --- | --- | --- | --- |
+| 0 | `0x01` | reserved | RESERVED under core ABI version 4; must always be `0` |
+| 1..12 | `0x02`..`0x1000` | v2/v3 bits | same as §10.3 and §11.3 (layout, style, render-plan, font, shared memory, zero-copy arena, `CAP_TEXT`, `CAP_HIT_TEST`, `CAP_SVG`, `CAP_ANIM`, `CAP_RENDER_EXT`, `CAP_ARENA_HANDOFF`) |
+| 13 | `0x2000` | `CAP_RENDER_FILTERS_GROUPS` | 13 S2e render filters/groups exports are linked |
+| 14 | `0x4000` | `CAP_RENDER_RESOURCES` | 5 S2d render resources/image-item exports are linked |
+| 15..31 | — | reserved | Must be `0` under core ABI version 4 |
+
+- Known mask (`KNOWN_CAPABILITIES`): `0x7ffe` (bits 1..14). Bit 0 is
+  reserved; bits 15..31 are reserved and must be `0`.
+- This build: `LINKED_CAPABILITIES == KNOWN_CAPABILITIES == 0x7ffe`.
+- `NAMESPACE_CAPABILITIES` stays `0x71e` (layout, style, render-plan, font,
+  hit-test, SVG, animation): `CAP_ARENA_HANDOFF`,
+  `CAP_RENDER_FILTERS_GROUPS` and `CAP_RENDER_RESOURCES` are feature bits,
+  not namespace bits.
+
+### 12.4 Namespace ABI versions under `abi-v4`
+
+| Namespace | Version export | Value |
+| --- | --- | --- |
+| Core | `air_core_abi_version()` | `4` |
+| Layout | `air_layout_abi_version()` | `2` |
+| Style | `air_style_abi_version()` | `1` |
+| Render-plan | `air_render_abi_version()` | `3` |
+| Font-shaper | none | no version export among the 15 `fs_*` functions |
+| Hit-test | `air_hit_abi_version()` | `1` |
+| SVG | `air_svg_abi_version()` | `1` |
+| Animation | `air_anim_abi_version()` | `1` |
+| Arena handoff registry | `air_arena_handoff_abi_version()` | `1` |
+
+### 12.5 Additive render-plan exports under `abi-v4` (18)
+
+Source: `crates/audit-render-plan-kernel/src/wasm_abi.rs` (`--features
+abi-v5`, which implies `abi-v4`); the full S2e / S2d contracts (input row
+layouts, protocol error codes, role codes 11/12 and 13/14/15, item row stride
+72 f32, word 119 images row) are documented in
+`crates/audit-render-plan-kernel/ABI.md` ("ABI v4 — S2e filters / groups"
+and "ABI v5 — S2d images / SVG / object-fit / background url layers"). The
+18 exports below are additive over the 55 v3 `air_render_*` functions; the
+render namespace ABI version stays `3`.
+
+- `air_render_set_blend(handle: u32, ptr: *const u32, row_count: u32) -> u32` — stage per-node-row `[blendCode, isolationCode]` blend rows (stride 2 u32 words); `row_count` must be 0 or the current tree node row count; out-of-range codes fail closed.
+- `air_render_group_count(handle: u32) -> u32` — group table row count (`0` when no group boundary was emitted).
+- `air_render_group_ptr(handle: u32) -> *const f32` — group table payload pointer (gate on `air_render_group_count`; null when empty/invalid).
+- `air_render_group_stride_floats() -> u32` — group table row stride in f32 words (`12`).
+- `air_render_filter_state_count(handle: u32) -> u32` — filter-state descriptor table row count (`8` f32 words per row).
+- `air_render_filter_state_ptr(handle: u32) -> *const f32` — filter-state descriptor table payload pointer (gate on `air_render_filter_state_count`).
+- `air_render_filter_state_stride_floats() -> u32` — filter-state descriptor row stride in f32 words (`8`).
+- `air_render_filter_step_count(handle: u32) -> u32` — filter step table row count (`4` f32 words per row `[itemIndex, stepIndex, kind, value]`).
+- `air_render_filter_step_ptr(handle: u32) -> *const f32` — filter step table payload pointer (gate on `air_render_filter_step_count`).
+- `air_render_filter_step_stride_floats() -> u32` — filter step row stride in f32 words (`4`).
+- `air_render_filter_function_count(handle: u32) -> u32` — filter function table row count (`12` f32 words per row).
+- `air_render_filter_function_ptr(handle: u32) -> *const f32` — filter function table payload pointer (gate on `air_render_filter_function_count`).
+- `air_render_filter_function_stride_floats() -> u32` — filter function row stride in f32 words (`12`).
+- `air_render_resource_stride_u32() -> u32` — S2d resource input row stride in u32 words (`16`).
+- `air_render_set_resources(handle: u32, ptr: *const u32, row_count: u32) -> u32` — stage S2d resource rows (16 u32 words each); `row_count = 0` clears; malformed rows fail closed with `STATUS_PROTOCOL_ERROR`.
+- `air_render_image_item_count(handle: u32) -> u32` — image-item descriptor table row count (`12` f32 words per row).
+- `air_render_image_item_ptr(handle: u32) -> *const f32` — image-item descriptor table payload pointer (gate on `air_render_image_item_count`).
+- `air_render_image_item_stride_floats() -> u32` — image-item descriptor row stride in f32 words (`12`).
+
+### 12.6 Shared-memory, lifetime and fail-closed rules
+
+All v4 namespaces share the single `memory` export and follow §1.5, §1.7,
+§10.10 and §11.10. The render v4/v5 tables follow the same pointer/count
+lifetime rules as the existing render outputs: gate every read on the matching
+count getter, recreate typed-array views after any call that can grow memory,
+and treat invalid handles as returning `0` / null without trapping.
+
+### 12.7 Build, verification and committed v4 artifact
+
+```bash
+cargo test --offline --locked --features abi-v4 --manifest-path crates/audit-core/Cargo.toml
+node crates/audit-core/scripts/build-wasm.mjs --abi 4 --deterministic
+node crates/audit-core/scripts/verify-wasm.mjs --abi 4 crates/audit-core/dist-v4/audit_core.wasm
+node crates/audit-core/scripts/build-wasm.mjs --verify-only --abi 4
+node tools/air-core-gate/check-core.mjs crates/audit-core/dist-v4/audit_core.wasm --abi 4 --br-required --probe-abi
+node tools/wasm-pack/pack-wasm-br.mjs --core --in crates/audit-core/dist-v4/audit_core.wasm --out crates/audit-core/dist-v4
+```
+
+Committed `dist-v4/audit_core.wasm` (M367): **2433006 B**, sha256
+`862eb0e4628ef5640c84f192cfc9c5c793cca8788fd83a4f66ec62aebd0f5d67`, 0
+imports, 1 memory, 196 exports (193 functions + 3 linker exports),
+`air_core_abi_version() == 4`, `air_core_capabilities() == 0x7ffe`;
+deterministic two-build rebuild via `build-wasm.mjs --abi 4
+--deterministic` (both fresh-target offline `--locked` builds byte-identical,
+both sha256
+`862eb0e4628ef5640c84f192cfc9c5c793cca8788fd83a4f66ec62aebd0f5d67`) against
+the current merged kernels (including the M346 render-plan KG-vis visibility
+slice; render 73 functions = 55 v3 + 13 S2e + 5 S2d; style 20 incl. the
+required content-info trio). `dist-v4/audit_core.wasm.br`: **611149 B**,
+sha256
+`e76bc8d4a22b77b14d17a10beff418b770d52f99f4e31af70dedfaa78155d4b2`
+(brotli quality 11 / lgwin 22 / generic, ratio 0.2512), with manifest
+`dist-v4/wasm-core-pack.manifest.json` (schema `audit-wasm-core-pack/1`).
+The committed v1 (`dist/`, 112 exports / ABI 1 / `0x7e`), v2 (`dist-v2/`,
+159 exports / ABI 2 / `0xffe`) and v3 (`dist-v3/`, 178 exports / ABI 3 /
+`0x1ffe`) artifacts are unchanged by M367. Size and sha256 are provenance
+only; tests gate the export surface, ABI probe, brotli round-trip and
+manifest.

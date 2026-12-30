@@ -6,8 +6,10 @@
 //   3. exactly one memory in total (imported + defined), memory32, not shared
 //   4. expected export set: the selected core ABI profile's pinned names in
 //      EXPECTED_EXPORTS (v1: 112 entries / abi 1 / caps 0x7e),
-//      EXPECTED_EXPORTS_V2 (v2: 159 entries / abi 2 / caps 0xffe) or
-//      EXPECTED_EXPORTS_V3 (v3: 175 base entries / abi 3 / caps 0x1ffe),
+//      EXPECTED_EXPORTS_V2 (v2: 159 entries / abi 2 / caps 0xffe),
+//      EXPECTED_EXPORTS_V3 (v3: 175 base entries / abi 3 / caps 0x1ffe) or
+//      EXPECTED_EXPORTS_V4 (v4: 196 entries = 193 functions + 3 linker / abi 4
+//      / caps 0x7ffe; exact single surface, no optional group),
 //      compared by name AND kind; missing / extra / kind-mismatch /
 //      duplicates all fail. M289: under v3 the 3 content-info exports
 //      (`V3_OPTIONAL_EXPORT_GROUP`: air_style_content_count / _len / _ptr)
@@ -416,6 +418,58 @@ export const EXPECTED_EXPORTS_V3_WITH_OPTIONAL = Object.freeze([
 
 export const EXPECTED_EXPORT_COUNT_V3_WITH_OPTIONAL = EXPECTED_EXPORTS_V3_WITH_OPTIONAL.length; // 178
 
+// ---------------------------------------------------------------------------
+// Core ABI v4 profile (M367, M348 survey). One aggregated profile enabling
+// the render kernel's `abi-v4` (13 S2e filters/groups exports, M297) and
+// `abi-v5` (5 S2d resources/image-item exports, M335) on top of v3. Exact
+// single surface (no optional group; the 3 style content-info exports are
+// REQUIRED): 193 functions = core 2 + arena 7 + layout 44 + style 20 +
+// render 73 + font 15 + hit 11 + svg 9 + anim 12; + memory / __data_end /
+// __heap_base = 196 exports. Capability mask 0x7ffe (bits 1..14): bit 13
+// CAP_RENDER_FILTERS_GROUPS 0x2000, bit 14 CAP_RENDER_RESOURCES 0x4000. Both
+// are feature bits, not namespace bits (NAMESPACE_CAPABILITIES stays 0x71e).
+// ---------------------------------------------------------------------------
+export const CAP_RENDER_FILTERS_GROUPS = 0x2000;
+export const CAP_RENDER_RESOURCES = 0x4000;
+export const KNOWN_CAPABILITIES_V4 = 0x7ffe;
+
+const V4_ADDED_FUNCTION_EXPORTS = Object.freeze([
+  // 13 S2e filters/groups exports (render abi-v4, M297).
+  'air_render_filter_function_count',
+  'air_render_filter_function_ptr',
+  'air_render_filter_function_stride_floats',
+  'air_render_filter_state_count',
+  'air_render_filter_state_ptr',
+  'air_render_filter_state_stride_floats',
+  'air_render_filter_step_count',
+  'air_render_filter_step_ptr',
+  'air_render_filter_step_stride_floats',
+  'air_render_group_count',
+  'air_render_group_ptr',
+  'air_render_group_stride_floats',
+  'air_render_set_blend',
+  // 5 S2d resources/image-item exports (render abi-v5, M335).
+  'air_render_image_item_count',
+  'air_render_image_item_ptr',
+  'air_render_image_item_stride_floats',
+  'air_render_resource_stride_u32',
+  'air_render_set_resources',
+]);
+
+export const EXPECTED_EXPORTS_V4 = Object.freeze([
+  ...EXPECTED_EXPORTS_V3.filter((entry) => entry.kind === 'function').map((entry) => ({
+    name: entry.name,
+    kind: 'function',
+  })),
+  ...V3_OPTIONAL_EXPORT_GROUP.map((entry) => ({ name: entry.name, kind: entry.kind })),
+  ...fnEntries(V4_ADDED_FUNCTION_EXPORTS),
+  Object.freeze({ name: 'memory', kind: 'memory' }),
+  Object.freeze({ name: '__data_end', kind: 'global' }),
+  Object.freeze({ name: '__heap_base', kind: 'global' }),
+].map((e) => Object.freeze({ name: e.name, kind: e.kind, namespace: namespaceOf(e.name) })));
+
+export const EXPECTED_EXPORT_COUNT_V4 = EXPECTED_EXPORTS_V4.length; // 196
+
 export const ABI_PROFILES = Object.freeze({
   1: Object.freeze({
     abi: 1,
@@ -460,12 +514,27 @@ export const ABI_PROFILES = Object.freeze({
     functionCountWithOptional: EXPECTED_EXPORTS_V3_WITH_OPTIONAL
       .filter((entry) => entry.kind === 'function').length,
   }),
+  4: Object.freeze({
+    abi: 4,
+    abiVersion: 4,
+    capabilities: KNOWN_CAPABILITIES_V4,
+    knownCapabilities: KNOWN_CAPABILITIES_V4,
+    exports: EXPECTED_EXPORTS_V4,
+    exportCount: EXPECTED_EXPORT_COUNT_V4,
+    functionCount: EXPECTED_EXPORTS_V4.filter((entry) => entry.kind === 'function').length,
+    optionalExports: Object.freeze([]),
+    optionalExportCount: 0,
+    exportsWithOptional: EXPECTED_EXPORTS_V4,
+    exportCountWithOptional: EXPECTED_EXPORT_COUNT_V4,
+    functionCountWithOptional: EXPECTED_EXPORTS_V4
+      .filter((entry) => entry.kind === 'function').length,
+  }),
 });
 
 export function resolveAbiProfile(abi) {
   const key = abi === undefined || abi === null ? 1 : abi;
-  if (key !== 1 && key !== 2 && key !== 3) {
-    throw new TypeError(`abi 必须是 1、2 或 3，收到：${String(abi)}`);
+  if (key !== 1 && key !== 2 && key !== 3 && key !== 4) {
+    throw new TypeError(`abi 必须是 1、2、3 或 4，收到：${String(abi)}`);
   }
   return ABI_PROFILES[key];
 }
@@ -1460,10 +1529,12 @@ async function runAbiProbe(bytes, parsedExports, profile) {
 
 // Evaluate the full gate. Options:
 //   abi        core ABI profile: 1 (default, 112 exports / abi 1 / caps 0x7e),
-//              2 (159 exports / abi 2 / caps 0xffe) or 3 (base 175 exports /
+//              2 (159 exports / abi 2 / caps 0xffe), 3 (base 175 exports /
 //              172 functions, optional content-info group +3 -> 178 exports
-//              allowed, abi 3 / caps 0x1ffe); selects the default expected
-//              export table and the ABI probe expectations
+//              allowed, abi 3 / caps 0x1ffe) or 4 (196 exports = 193
+//              functions + 3 linker, exact single surface, abi 4 / caps
+//              0x7ffe); selects the default expected export table and the ABI
+//              probe expectations
 //   expected   normalized expected list (default: profile's pinned table)
 //   inputLabel short label stored in the report (default 'input.wasm')
 //   brMode     'auto' | 'required' | 'off' (default 'auto')

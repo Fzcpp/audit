@@ -12,6 +12,8 @@ use audit_core::{
 };
 #[cfg(feature = "abi-v3")]
 use audit_core::{arena_handoff, CAP_ARENA_HANDOFF};
+#[cfg(feature = "abi-v4")]
+use audit_core::{CAP_RENDER_FILTERS_GROUPS, CAP_RENDER_RESOURCES};
 
 const ABI_MD: &str = include_str!("../ABI.md");
 const README_MD: &str = include_str!("../README.md");
@@ -41,6 +43,8 @@ fn all_contract_exports() -> Vec<&'static str> {
             && !ABI_V3_ADDED_RENDER_EXPORTS.contains(name)
             && !ABI_V3_ADDED_ARENA_EXPORTS.contains(name)
     });
+    #[cfg(feature = "abi-v4")]
+    names.retain(|name| !ABI_V4_ADDED_RENDER_EXPORTS.contains(name));
     names
 }
 
@@ -267,7 +271,7 @@ fn abi_md_documents_every_contract_export() {
 
 #[test]
 fn abi_md_mentions_only_known_export_identifiers() {
-    let known: BTreeSet<&str> = abi_v3_function_exports().into_iter().collect();
+    let known: BTreeSet<&str> = abi_v4_function_exports().into_iter().collect();
     let prefixes = [
         "air_core_",
         "air_arena_",
@@ -287,7 +291,7 @@ fn abi_md_mentions_only_known_export_identifiers() {
             if token.starts_with(prefix) && token.len() > prefix.len() {
                 assert!(
                     known.contains(token),
-                    "ABI.md mentions export-like identifier `{token}` outside the 175-function v1+v2+v3 contract"
+                    "ABI.md mentions export-like identifier `{token}` outside the 193-function v1+v2+v3+v4 contract"
                 );
                 break;
             }
@@ -1097,7 +1101,7 @@ fn abi_md_and_readme_document_v3_profile() {
 // Core ABI v3 live linkage (Cargo feature `abi-v3`, implies `abi-v2`).
 // ---------------------------------------------------------------------------
 
-#[cfg(feature = "abi-v3")]
+#[cfg(all(feature = "abi-v3", not(feature = "abi-v4")))]
 mod abi_v3_linked {
     use super::*;
 
@@ -1419,5 +1423,447 @@ mod abi_v3_linked {
         assert_eq!(arena_handoff::air_arena_segment_release(id3), 0);
         assert_eq!(arena_handoff::air_arena_segment_count(), 0);
         assert_eq!(arena_handoff::air_arena_segment_epoch(), 5);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Core ABI v4 expected tables (M367, M348 survey): one aggregated profile
+// enabling the render kernel's `abi-v4` (13 S2e filters/groups exports, M297)
+// and `abi-v5` (5 S2d resources/image-item exports, M335) on top of v3.
+// Exact single surface (no optional group; the 3 style content-info exports
+// are REQUIRED):
+//   193 function exports = core 2 + arena 7 + layout 44 + style 20 +
+//   render 73 + font 15 + hit 11 + svg 9 + anim 12; + memory / __data_end /
+//   __heap_base = 196 exports.
+//   caps 0x7ffe (bits 1..14): bit 13 CAP_RENDER_FILTERS_GROUPS 0x2000,
+//   bit 14 CAP_RENDER_RESOURCES 0x4000.
+// ---------------------------------------------------------------------------
+
+const ABI_V4_ADDED_RENDER_EXPORTS: [&str; 18] = [
+    "air_render_filter_function_count",
+    "air_render_filter_function_ptr",
+    "air_render_filter_function_stride_floats",
+    "air_render_filter_state_count",
+    "air_render_filter_state_ptr",
+    "air_render_filter_state_stride_floats",
+    "air_render_filter_step_count",
+    "air_render_filter_step_ptr",
+    "air_render_filter_step_stride_floats",
+    "air_render_group_count",
+    "air_render_group_ptr",
+    "air_render_group_stride_floats",
+    "air_render_image_item_count",
+    "air_render_image_item_ptr",
+    "air_render_image_item_stride_floats",
+    "air_render_resource_stride_u32",
+    "air_render_set_blend",
+    "air_render_set_resources",
+];
+
+const ABI_V4_CAP_RENDER_FILTERS_GROUPS: u32 = 0x2000;
+const ABI_V4_CAP_RENDER_RESOURCES: u32 = 0x4000;
+const ABI_V4_KNOWN_CAPABILITIES: u32 = 0x7ffe;
+const ABI_V4_EXPECTED_FUNCTION_EXPORTS: usize = 193;
+const ABI_V4_EXPECTED_EXPORTS: usize = 196;
+
+fn abi_v4_function_exports() -> Vec<&'static str> {
+    let mut names = abi_v3_function_exports();
+    names.extend_from_slice(&ABI_V4_ADDED_RENDER_EXPORTS);
+    names
+}
+
+#[test]
+fn abi_v4_expected_tables_are_additive_and_counts_match_survey() {
+    let v3 = abi_v3_function_exports();
+    let v4 = abi_v4_function_exports();
+    assert_eq!(v3.len(), ABI_V3_EXPECTED_FUNCTION_EXPORTS);
+    assert_eq!(v4.len(), ABI_V4_EXPECTED_FUNCTION_EXPORTS);
+    assert_eq!(
+        ABI_V4_EXPECTED_EXPORTS,
+        ABI_V4_EXPECTED_FUNCTION_EXPORTS + 3,
+        "193 functions + memory/__data_end/__heap_base = 196 exports"
+    );
+    assert_eq!(
+        v4.len() - v3.len(),
+        18,
+        "v4 adds 13 S2e render abi-v4 + 5 S2d render abi-v5 exports"
+    );
+
+    let unique: BTreeSet<&str> = v4.iter().copied().collect();
+    assert_eq!(unique.len(), ABI_V4_EXPECTED_FUNCTION_EXPORTS, "duplicate v4 export name");
+    for name in &v3 {
+        assert!(unique.contains(name), "v4 must keep v3 export `{name}` verbatim");
+    }
+
+    let count = |prefix: &str| v4.iter().filter(|name| name.starts_with(prefix)).count();
+    assert_eq!(count("air_core_"), 2);
+    assert_eq!(count("air_arena_"), 7);
+    assert_eq!(count("air_layout_"), 44);
+    assert_eq!(count("air_style_"), 20);
+    assert_eq!(count("air_render_"), 73);
+    assert_eq!(count("fs_"), 15);
+    assert_eq!(count("air_hit_"), 11);
+    assert_eq!(count("air_svg_"), 9);
+    assert_eq!(count("air_anim_"), 12);
+    assert_eq!(
+        count("air_core_")
+            + count("air_arena_")
+            + count("air_layout_")
+            + count("air_style_")
+            + count("air_render_")
+            + count("fs_")
+            + count("air_hit_")
+            + count("air_svg_")
+            + count("air_anim_"),
+        ABI_V4_EXPECTED_FUNCTION_EXPORTS
+    );
+
+    assert_eq!(ABI_V4_ADDED_RENDER_EXPORTS.len(), 18);
+    for name in ABI_V4_ADDED_RENDER_EXPORTS {
+        assert!(name.starts_with("air_render_"), "v4 render export `{name}` prefix");
+    }
+}
+
+#[test]
+fn abi_v4_capability_mask_is_bits_one_through_fourteen() {
+    let v3_mask = ABI_V3_KNOWN_CAPABILITIES;
+    assert_eq!(v3_mask, 0x1ffe);
+    assert_eq!(ABI_V4_CAP_RENDER_FILTERS_GROUPS, 0x2000);
+    assert_eq!(ABI_V4_CAP_RENDER_RESOURCES, 0x4000);
+    assert_eq!(ABI_V4_CAP_RENDER_FILTERS_GROUPS.count_ones(), 1);
+    assert_eq!(ABI_V4_CAP_RENDER_RESOURCES.count_ones(), 1);
+    assert_eq!(ABI_V4_CAP_RENDER_FILTERS_GROUPS, 1 << 13);
+    assert_eq!(ABI_V4_CAP_RENDER_RESOURCES, 1 << 14);
+    assert_eq!(ABI_V4_KNOWN_CAPABILITIES, 0x7ffe);
+    assert_eq!(ABI_V4_KNOWN_CAPABILITIES.count_ones(), 14);
+    assert_eq!(ABI_V4_KNOWN_CAPABILITIES & CAP_RESERVED_BIT0, 0, "bit 0 stays reserved");
+    assert_eq!(ABI_V4_KNOWN_CAPABILITIES & !0x7ffe, 0, "bits 15..31 stay reserved");
+    assert_eq!(v3_mask & !ABI_V4_KNOWN_CAPABILITIES, 0, "v3 mask is a subset of v4");
+    assert_eq!(
+        v3_mask | ABI_V4_CAP_RENDER_FILTERS_GROUPS | ABI_V4_CAP_RENDER_RESOURCES,
+        ABI_V4_KNOWN_CAPABILITIES
+    );
+    assert_eq!(
+        ABI_V4_CAP_RENDER_FILTERS_GROUPS & ABI_V4_CAP_RENDER_RESOURCES,
+        0,
+        "v4 feature bits must be distinct"
+    );
+    assert_eq!(
+        ABI_V4_CAP_RENDER_FILTERS_GROUPS & v3_mask,
+        0,
+        "v4 feature bits must not overlap v3 bits"
+    );
+
+    // Both v4 bits are feature bits, not namespace bits: the seven namespace
+    // bits stay 0x71e.
+    let v4_namespace_bits = CAP_LAYOUT
+        | CAP_STYLE
+        | CAP_RENDER_PLAN
+        | CAP_FONT
+        | ABI_V2_CAP_HIT_TEST
+        | ABI_V2_CAP_SVG
+        | ABI_V2_CAP_ANIM;
+    assert_eq!(v4_namespace_bits, 0x71e);
+    assert_eq!(v4_namespace_bits & ABI_V4_CAP_RENDER_FILTERS_GROUPS, 0);
+    assert_eq!(v4_namespace_bits & ABI_V4_CAP_RENDER_RESOURCES, 0);
+}
+
+#[test]
+fn cargo_feature_abi_v4_is_default_off_implies_abi_v3_and_wires_render_abi_v5() {
+    assert!(CARGO_TOML.contains("default = []"), "abi-v4 must stay default off");
+    assert!(CARGO_TOML.contains("abi-v4 = ["), "abi-v4 feature must be declared");
+    for needle in [
+        "\"abi-v3\"",
+        "\"audit-render-plan-kernel/abi-v5\"",
+    ] {
+        assert!(
+            CARGO_TOML.contains(needle),
+            "Cargo.toml abi-v4 feature must enable {needle}"
+        );
+    }
+    // The render kernel's abi-v5 feature implies abi-v4 -> abi-v3 -> abi-v2,
+    // so one core feature aggregates the whole 18-export S2e + S2d surface.
+    let render_toml = include_str!("../../audit-render-plan-kernel/Cargo.toml");
+    assert!(render_toml.contains("abi-v4 = [\"abi-v3\"]"));
+    assert!(render_toml.contains("abi-v5 = [\"abi-v4\"]"));
+}
+
+#[test]
+fn abi_md_and_readme_document_v4_profile() {
+    for name in abi_v4_function_exports() {
+        let call = format!("{name}(");
+        assert!(
+            ABI_MD.contains(&call),
+            "ABI.md must document v4 export `{name}` with its signature"
+        );
+    }
+    for needle in [
+        "193",
+        "196",
+        "0x7ffe",
+        "0x2000",
+        "0x4000",
+        "CAP_RENDER_FILTERS_GROUPS",
+        "CAP_RENDER_RESOURCES",
+        "KNOWN_CAPABILITIES",
+        "abi-v4",
+        "dist-v4",
+        "air_render_set_blend",
+        "air_render_set_resources",
+        "air_render_group_count",
+        "air_render_filter_state_count",
+        "air_render_filter_step_count",
+        "air_render_filter_function_count",
+        "air_render_image_item_count",
+        "air_render_resource_stride_u32",
+    ] {
+        assert!(ABI_MD.contains(needle), "ABI.md must document v4 token {needle}");
+    }
+    for needle in ["abi-v4", "dist-v4", "193", "196", "0x7ffe"] {
+        assert!(README_MD.contains(needle), "README.md must mention v4 token {needle}");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Core ABI v4 live linkage (Cargo feature `abi-v4`, implies `abi-v3`).
+// ---------------------------------------------------------------------------
+
+#[cfg(feature = "abi-v4")]
+mod abi_v4_linked {
+    use super::*;
+
+    #[test]
+    fn abi_v4_core_exports_report_version_four_and_capabilities_0x7ffe() {
+        assert_eq!(ABI_VERSION, 4);
+        assert_eq!(air_core_abi_version(), 4);
+        assert_eq!(air_core_capabilities(), 0x7ffe);
+        assert_eq!(LINKED_CAPABILITIES, 0x7ffe);
+        assert_eq!(KNOWN_CAPABILITIES, 0x7ffe);
+        assert_eq!(LINKED_CAPABILITIES, KNOWN_CAPABILITIES);
+        assert_eq!(LINKED_CAPABILITIES, ABI_V4_KNOWN_CAPABILITIES);
+        assert_eq!(LINKED_CAPABILITIES & CAP_RESERVED_BIT0, 0, "bit 0 is reserved");
+        assert_eq!(LINKED_CAPABILITIES & !KNOWN_CAPABILITIES, 0);
+        assert_eq!(KNOWN_CAPABILITIES.count_ones(), 14);
+        assert_eq!(CAP_RENDER_FILTERS_GROUPS, ABI_V4_CAP_RENDER_FILTERS_GROUPS);
+        assert_eq!(CAP_RENDER_RESOURCES, ABI_V4_CAP_RENDER_RESOURCES);
+        assert_eq!(CAP_RENDER_FILTERS_GROUPS, 0x2000);
+        assert_eq!(CAP_RENDER_RESOURCES, 0x4000);
+        assert_eq!(CAP_ARENA_HANDOFF, ABI_V3_CAP_ARENA_HANDOFF);
+        assert_eq!(CAP_TEXT, ABI_V2_CAP_TEXT);
+        assert_eq!(CAP_HIT_TEST, ABI_V2_CAP_HIT_TEST);
+        assert_eq!(CAP_SVG, ABI_V2_CAP_SVG);
+        assert_eq!(CAP_ANIM, ABI_V2_CAP_ANIM);
+        assert_eq!(CAP_RENDER_EXT, ABI_V2_CAP_RENDER_EXT);
+        assert_eq!(
+            NAMESPACE_CAPABILITIES,
+            CAP_LAYOUT | CAP_STYLE | CAP_RENDER_PLAN | CAP_FONT | CAP_HIT_TEST | CAP_SVG | CAP_ANIM
+        );
+        assert_eq!(NAMESPACE_CAPABILITIES, 0x71e);
+        assert_eq!(NAMESPACE_CAPABILITIES.count_ones(), 7);
+        assert_eq!(
+            NAMESPACE_CAPABILITIES
+                & (CAP_ARENA_HANDOFF | CAP_RENDER_FILTERS_GROUPS | CAP_RENDER_RESOURCES),
+            0,
+            "arena handoff and render v4 bits are feature bits, not namespace bits"
+        );
+        assert_eq!(
+            LINKED_CAPABILITIES,
+            CAP_LAYOUT
+                | CAP_STYLE
+                | CAP_RENDER_PLAN
+                | CAP_FONT
+                | CAP_SHARED_MEMORY
+                | CAP_ZERO_COPY_ARENA
+                | CAP_TEXT
+                | CAP_HIT_TEST
+                | CAP_SVG
+                | CAP_ANIM
+                | CAP_RENDER_EXT
+                | CAP_ARENA_HANDOFF
+                | CAP_RENDER_FILTERS_GROUPS
+                | CAP_RENDER_RESOURCES
+        );
+    }
+
+    #[test]
+    fn abi_v4_namespace_tables_match_linked_kernels_and_union_is_193() {
+        let set = |names: &[&'static str]| names.iter().copied().collect::<BTreeSet<_>>();
+        assert_eq!(set(layout::EXPORT_NAMES), set(&layout::core_embed::EXPORTS));
+        assert_eq!(
+            set(style::EXPORT_NAMES),
+            set(&style::core_embed::ABI_FUNCTION_EXPORTS)
+        );
+        assert_eq!(
+            set(render_plan::EXPORT_NAMES),
+            set(&render_plan::core_embed::EXPORT_FUNCTION_NAMES)
+        );
+        assert_eq!(set(font::EXPORT_NAMES), set(&font::core_embed::EXPORTS));
+        assert_eq!(
+            set(hit::EXPORT_NAMES),
+            set(&hit::core_embed::EXPORT_FUNCTION_NAMES)
+        );
+        assert_eq!(
+            set(svg::EXPORT_NAMES),
+            set(&svg::core_embed::EXPORT_FUNCTION_NAMES)
+        );
+        assert_eq!(
+            set(anim::EXPORT_NAMES),
+            set(&anim::core_embed::EXPORT_FUNCTION_NAMES)
+        );
+        assert_eq!(set(&arena_handoff::EXPORT_NAMES), set(&ABI_V3_ADDED_ARENA_EXPORTS));
+
+        assert_eq!(layout::EXPORT_NAMES.len(), 44);
+        assert_eq!(style::EXPORT_NAMES.len(), 20);
+        assert_eq!(render_plan::EXPORT_NAMES.len(), 73);
+        assert_eq!(font::EXPORT_NAMES.len(), 15);
+        assert_eq!(hit::EXPORT_NAMES.len(), 11);
+        assert_eq!(svg::EXPORT_NAMES.len(), 9);
+        assert_eq!(anim::EXPORT_NAMES.len(), 12);
+        assert_eq!(arena_handoff::EXPORT_NAMES.len(), 7);
+        assert_eq!(layout::core_embed::EXPORTS.len(), 44);
+        assert_eq!(style::core_embed::ABI_FUNCTION_EXPORTS.len(), 20);
+        assert_eq!(render_plan::core_embed::EXPORT_FUNCTION_NAMES.len(), 73);
+        assert_eq!(font::core_embed::EXPORTS.len(), 15);
+        assert_eq!(hit::core_embed::EXPORT_FUNCTION_NAMES.len(), 11);
+        assert_eq!(svg::core_embed::EXPORT_FUNCTION_NAMES.len(), 9);
+        assert_eq!(anim::core_embed::EXPORT_FUNCTION_NAMES.len(), 12);
+
+        // The 18 v4 render names are a strict subset of the 73-name table.
+        let render_names = set(render_plan::EXPORT_NAMES);
+        for name in ABI_V4_ADDED_RENDER_EXPORTS {
+            assert!(render_names.contains(name), "render table must include v4 export {name}");
+        }
+
+        let mut union: Vec<&'static str> = Vec::with_capacity(ABI_V4_EXPECTED_FUNCTION_EXPORTS);
+        union.extend_from_slice(&CORE_EXPORT_NAMES);
+        union.extend_from_slice(layout::EXPORT_NAMES);
+        union.extend_from_slice(style::EXPORT_NAMES);
+        union.extend_from_slice(render_plan::EXPORT_NAMES);
+        union.extend_from_slice(font::EXPORT_NAMES);
+        union.extend_from_slice(hit::EXPORT_NAMES);
+        union.extend_from_slice(svg::EXPORT_NAMES);
+        union.extend_from_slice(anim::EXPORT_NAMES);
+        union.extend_from_slice(&arena_handoff::EXPORT_NAMES);
+        assert_eq!(union.len(), ABI_V4_EXPECTED_FUNCTION_EXPORTS);
+        let unique: BTreeSet<&str> = union.iter().copied().collect();
+        assert_eq!(unique.len(), ABI_V4_EXPECTED_FUNCTION_EXPORTS);
+        assert_eq!(set(&union), set(&abi_v4_function_exports()));
+    }
+
+    #[test]
+    fn abi_v4_namespace_init_force_link_and_live_exports() {
+        assert_eq!(layout::force_link(), 44);
+        style::force_link();
+        style::force_link();
+        assert_eq!(style::core_embed::ABI_FUNCTION_EXPORTS.len(), 20);
+        assert_eq!(render_plan::init(), 0);
+        assert_eq!(render_plan::init(), 0);
+        let render_symbols = render_plan::core_embed::export_symbols();
+        assert_eq!(render_symbols.len(), 73);
+        let render_addresses: BTreeSet<usize> =
+            render_symbols.iter().map(|s| s.address).collect();
+        assert_eq!(render_addresses.len(), 73, "render exports must be distinct");
+        assert!(render_addresses.iter().all(|&address| address != 0));
+        assert_eq!(
+            render_plan::core_embed::EXPORT_FUNCTION_COUNT,
+            73,
+            "core abi-v4 links the render kernel abi-v5 surface"
+        );
+
+        font::init();
+        hit::init();
+        svg::init();
+        anim::init();
+        arena_handoff::init();
+        assert_eq!(hit::core_embed::export_symbols().len(), 11);
+        assert_eq!(anim::core_embed::export_symbols().len(), 12);
+        assert_eq!(arena_handoff::force_link(), 7);
+
+        assert_eq!(air_core_abi_version(), 4);
+        assert_eq!(air_core_capabilities(), 0x7ffe);
+
+        // Namespace ABI versions are independent of the core ABI version.
+        assert_eq!(layout::core_embed::abi_version(), 2);
+        assert_eq!(style::core_embed::abi_version(), 1);
+        assert_eq!(render_plan::core_embed::ABI_VERSION, 3);
+        assert_eq!(audit_hit_kernel::wasm_abi::air_hit_abi_version(), 1);
+        assert_eq!(audit_svg_kernel::wasm_abi::air_svg_abi_version(), 1);
+        assert_eq!(audit_anim_kernel::wasm_abi::air_anim_abi_version(), 1);
+        assert_eq!(arena_handoff::air_arena_handoff_abi_version(), 1);
+
+        // The 18 aggregated render abi-v4 + abi-v5 exports are live.
+        assert_eq!(
+            audit_render_plan_kernel::wasm_abi::air_render_group_stride_floats(),
+            12
+        );
+        assert_eq!(
+            audit_render_plan_kernel::wasm_abi::air_render_filter_state_stride_floats(),
+            8
+        );
+        assert_eq!(
+            audit_render_plan_kernel::wasm_abi::air_render_filter_step_stride_floats(),
+            4
+        );
+        assert_eq!(
+            audit_render_plan_kernel::wasm_abi::air_render_filter_function_stride_floats(),
+            12
+        );
+        assert_eq!(
+            audit_render_plan_kernel::wasm_abi::air_render_resource_stride_u32(),
+            16
+        );
+        assert_eq!(
+            audit_render_plan_kernel::wasm_abi::air_render_image_item_stride_floats(),
+            12
+        );
+
+        let render_handle = audit_render_plan_kernel::wasm_abi::air_render_session_new();
+        assert_ne!(render_handle, 0);
+        assert_eq!(
+            audit_render_plan_kernel::wasm_abi::air_render_group_count(render_handle),
+            0
+        );
+        assert_eq!(
+            audit_render_plan_kernel::wasm_abi::air_render_filter_state_count(render_handle),
+            0
+        );
+        assert_eq!(
+            audit_render_plan_kernel::wasm_abi::air_render_filter_step_count(render_handle),
+            0
+        );
+        assert_eq!(
+            audit_render_plan_kernel::wasm_abi::air_render_filter_function_count(render_handle),
+            0
+        );
+        assert_eq!(
+            audit_render_plan_kernel::wasm_abi::air_render_image_item_count(render_handle),
+            0
+        );
+        // Empty staging calls clear with STATUS_OK (0) and never dereference
+        // the null pointer.
+        assert_eq!(
+            unsafe {
+                audit_render_plan_kernel::wasm_abi::air_render_set_blend(
+                    render_handle,
+                    std::ptr::null(),
+                    0,
+                )
+            },
+            0
+        );
+        assert_eq!(
+            unsafe {
+                audit_render_plan_kernel::wasm_abi::air_render_set_resources(
+                    render_handle,
+                    std::ptr::null(),
+                    0,
+                )
+            },
+            0
+        );
+        assert_eq!(
+            audit_render_plan_kernel::wasm_abi::air_render_session_free(render_handle),
+            1
+        );
     }
 }
