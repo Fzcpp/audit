@@ -1,9 +1,13 @@
-// 构建期内联 AIR1 容器最小实现（tools/wx-build 专用，纯 Node，不进 wx bundle）。
+// 构建期 AIR1 容器工具（tools/wx-build 专用，纯 Node，不进 wx bundle）。
 // 原构建链复用已退役 IR 包的容器实现与区段常量；
 // F-7 把 build-wx 与相关测试所需的最小常量/函数内联在此，
 // 保持 AIR1 package.bin 的生成字节与内联前逐字节一致（28B 固定头 + 20B 目录项、
 // 4 字节对齐、LE 编码、SEC_ENV_BIND=0x0001 / SEC_STRINGS=0x0002）。
 // 运行时 src/ 与 wx bundle 不得引用本模块。
+// 读取侧（28B 头 + 20B 目录项 + 边界/对齐/stride/重叠校验）以
+// src/platform/wx/wx-entry.mjs openAir1Container 为唯一事实源，本模块的
+// openContainer 只把它包装为 IrContainer，不再维护第二份头/目录解析器。
+import { openAir1Container } from '../../src/platform/wx/wx-entry.mjs';
 
 export const SEC_ENV_BIND = 0x0001;
 export const SEC_STRINGS = 0x0002;
@@ -50,20 +54,6 @@ function assertU32(value, label = 'u32') {
   assertInt(value, 0, 0xffffffff, label);
 }
 
-function readFixedAscii(source, byteOffset = 0, fixedLength) {
-  const bytes = asUint8Array(source);
-  if (fixedLength === undefined) throw new TypeError('readFixedAscii: fixedLength is required');
-  assertInt(fixedLength, 0, 0x7fffffff, 'readFixedAscii length');
-  checkRange(bytes, byteOffset, fixedLength, 'readFixedAscii');
-  let out = '';
-  for (let i = 0; i < fixedLength; i += 1) {
-    const b = bytes[byteOffset + i];
-    if (b > 0x7f) throw new RangeError(`readFixedAscii: non-ASCII byte ${b} at offset ${byteOffset + i}`);
-    out += String.fromCharCode(b);
-  }
-  return out;
-}
-
 function writeFixedAscii(target, byteOffset, str, fixedLength) {
   if (typeof str !== 'string') throw new TypeError('writeFixedAscii: expected string value');
   assertInt(fixedLength, 0, 0x7fffffff, 'writeFixedAscii length');
@@ -85,35 +75,6 @@ function encodeUtf16Units(str) {
   const out = new Uint16Array(str.length);
   for (let i = 0; i < str.length; i += 1) out[i] = str.charCodeAt(i);
   return out;
-}
-
-class ByteReader {
-  constructor(source, byteOffset = 0, byteLength) {
-    const bytes = asUint8Array(source);
-    const length = byteLength === undefined ? bytes.byteLength - byteOffset : byteLength;
-    checkRange(bytes, byteOffset, length, 'ByteReader');
-    this._bytes = byteOffset === 0 && length === bytes.byteLength ? bytes : bytes.subarray(byteOffset, byteOffset + length);
-    this.view = new DataView(this._bytes.buffer, this._bytes.byteOffset, this._bytes.byteLength);
-    this.offset = 0;
-  }
-
-  _check(size) {
-    checkRange(this._bytes, this.offset, size, 'ByteReader');
-  }
-
-  u16() {
-    this._check(2);
-    const value = this.view.getUint16(this.offset, true);
-    this.offset += 2;
-    return value;
-  }
-
-  u32() {
-    this._check(4);
-    const value = this.view.getUint32(this.offset, true);
-    this.offset += 4;
-    return value;
-  }
 }
 
 class ByteWriter {
@@ -413,84 +374,8 @@ export class IrContainer {
 
 export function openContainer(arrayBuffer, options = {}) {
   const bytes = asUint8Array(arrayBuffer);
-  if (bytes.byteLength < FIXED_HEADER_SIZE) {
-    throw new RangeError(`openContainer: file too small for header (${bytes.byteLength} < ${FIXED_HEADER_SIZE})`);
-  }
-  const magic = readFixedAscii(bytes, 0, 4);
-  if (magic !== MAGIC) throw new Error(`openContainer: bad magic '${magic}' (expected '${MAGIC}')`);
-
-  const r = new ByteReader(bytes, 4, FIXED_HEADER_SIZE - 4);
-  const formatVersion = r.u16();
-  const expectedVersion = options.expectedVersion === undefined ? FORMAT_VERSION : options.expectedVersion;
-  if (formatVersion !== expectedVersion) {
-    throw new Error(`openContainer: unsupported formatVersion ${formatVersion} (expected ${expectedVersion})`);
-  }
-  const headerSize = r.u16();
-  const flags = r.u32();
-  const schemaHash = r.u32();
-  const engineHash = r.u32();
-  const fontProfileHash = r.u32();
-  const sectionCount = r.u16();
-  const reserved = r.u16();
-  if (reserved !== 0) throw new Error(`openContainer: reserved header field at offset 26 must be 0, got ${reserved}`);
-
-  if (headerSize % 4 !== 0) throw new Error(`openContainer: headerSize ${headerSize} is not 4-byte aligned`);
-  if (headerSize < FIXED_HEADER_SIZE) throw new Error(`openContainer: headerSize ${headerSize} smaller than fixed header`);
-  if (headerSize > bytes.byteLength) throw new Error(`openContainer: headerSize ${headerSize} exceeds byteLength ${bytes.byteLength}`);
-  const neededDirBytes = FIXED_HEADER_SIZE + sectionCount * DIRECTORY_ENTRY_SIZE;
-  if (neededDirBytes > headerSize) {
-    throw new Error(`openContainer: sectionCount ${sectionCount} directory exceeds headerSize ${headerSize}`);
-  }
-
-  const dirReader = new ByteReader(bytes, FIXED_HEADER_SIZE, headerSize - FIXED_HEADER_SIZE);
-  const sections = [];
-  for (let i = 0; i < sectionCount; i += 1) {
-    const sectionType = dirReader.u16();
-    const sFlags = dirReader.u16();
-    const elementStride = dirReader.u32();
-    const elementCount = dirReader.u32();
-    const byteOffset = dirReader.u32();
-    const byteLength = dirReader.u32();
-
-    if (byteOffset % 4 !== 0) throw new Error(`openContainer: section[${i}] byteOffset ${byteOffset} is not 4-byte aligned`);
-    if (byteOffset < headerSize) throw new Error(`openContainer: section[${i}] byteOffset ${byteOffset} overlaps header/directory`);
-    if (byteOffset > bytes.byteLength || byteLength > bytes.byteLength - byteOffset) {
-      throw new Error(`openContainer: section[${i}] range [${byteOffset}, ${byteOffset + byteLength}) exceeds byteLength ${bytes.byteLength}`);
-    }
-    const deferToDeeperLayer =
-      sectionType === SEC_STRINGS ? elementStride !== 0 : sectionType >= 0x0011 && sectionType <= 0x0013;
-    if (
-      elementStride > 0 &&
-      elementCount * elementStride !== byteLength &&
-      !deferToDeeperLayer &&
-      options.allowInconsistentStrideCount !== true &&
-      options.validateStrideCount !== false
-    ) {
-      throw new Error(
-        `openContainer: section[${i}] elementStride (${elementStride}) * elementCount (${elementCount}) = ${elementCount * elementStride} does not match byteLength ${byteLength} (expected elementCount * elementStride == byteLength)`,
-      );
-    }
-    sections.push({
-      index: i,
-      sectionType,
-      flags: sFlags,
-      elementStride,
-      elementCount,
-      byteOffset,
-      byteLength,
-    });
-  }
-
-  const nonEmpty = sections.filter((s) => s.byteLength > 0).slice().sort((a, b) => a.byteOffset - b.byteOffset);
-  for (let i = 1; i < nonEmpty.length; i += 1) {
-    const prev = nonEmpty[i - 1];
-    const cur = nonEmpty[i];
-    if (prev.byteOffset + prev.byteLength > cur.byteOffset) {
-      throw new Error(`openContainer: overlapping sections at byteOffset ${cur.byteOffset} (previous section ends at ${prev.byteOffset + prev.byteLength})`);
-    }
-  }
-
-  return new IrContainer(bytes, { formatVersion, headerSize, flags, schemaHash, engineHash, fontProfileHash }, sections);
+  const parsed = openAir1Container(bytes, options);
+  return new IrContainer(parsed.bytes, parsed, parsed.sections);
 }
 
 export function buildStringPool(strings) {
