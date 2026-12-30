@@ -65,17 +65,18 @@ function makeFacade() {
 }
 
 const EXPECTED_UNSUPPORTED = [
-  'getComputedBox', 'getBoxExtras', 'getMarginAuto', 'getGridStyle',
-  'getBackgroundLayers', 'getStyleShadows', 'getAnimationStyle', 'getTableSpan',
-  'getTextStyle', 'getFlexStyle', 'getAlignSelf', 'getAlignContent', 'getFlexOrder',
-  'getAspectRatio', 'getCalcLengths', 'getMathLengthDecomps', 'getSideTables', 'setRules',
+  'getBoxExtras', 'getTableSpan', 'getCalcLengths', 'getMathLengthDecomps',
+  'getSideTables', 'setRules',
 ];
 const EXPECTED_SUPPORTED_FUNCTIONS = [
   'resolveTree', 'resolveDirty', 'expandDirty', 'resolveNode', 'resolvePseudo',
   'getStyleRecordV2', 'getStyleRecordV2Error', 'getStyleRecordV2SideTables',
   'getRootFontSize', 'getTextOverflow', 'getVerticalAlign', 'getFlexBasis',
-  'getTableStyle', 'getPseudoRules', 'getPseudoContent', 'invalidate',
-  'invalidateAll', 'invalidatePseudoState', 'resetStats', 'report', 'dispose',
+  'getTableStyle', 'getPseudoRules', 'getPseudoContent',
+  'getMarginAuto', 'getGridStyle', 'getBackgroundLayers', 'getStyleShadows',
+  'getAnimationStyle', 'getFlexStyle', 'getAlignSelf', 'getAlignContent',
+  'getFlexOrder', 'getAspectRatio', 'getTextStyle', 'getComputedBox',
+  'invalidate', 'invalidateAll', 'invalidatePseudoState', 'resetStats', 'report', 'dispose',
 ];
 
 test('M260 unsupported method list mirrors the facade fail-closed stubs', () => {

@@ -36,16 +36,30 @@
  *   fallback), invalidate, invalidateAll, invalidatePseudoState,
  *   resetStats, dispose.
  *
+ * M309 facade getters over existing M272 kernel outputs (no wire/schema
+ * change; all derived from record words + decoded UST1 rows):
+ *   getMarginAuto (margin unit words `U2_AUTO` 19/21/23/25),
+ *   getGridStyle (gridTracks row + record words),
+ *   getBackgroundLayers (backgroundLayers row + gradients/images/resources),
+ *   getStyleShadows (shadows row), getAnimationStyle (animations row),
+ *   getFlexStyle / getAlignSelf / getAlignContent / getFlexOrder (words
+ *   65-70), getAspectRatio (words 73/74), getTextStyle (record/paint words +
+ *   textExtras row; `wordSpacing` is a documented residual with no slot),
+ *   getComputedBox (representable subset from record words + side rows;
+ *   `animation` / `transition` / `backgroundClip` have no existing slot and
+ *   are omitted). Extras-only residual fields fail closed at the kernel with
+ *   row error 2 (`NODE_ERR_UNSUPPORTED`): non-default `mix-blend-mode`,
+ *   `isolation: isolate`, non-`none` `text-decoration`, `outline*`,
+ *   `::selection` pseudo rows, `background-clip: text` / `text-gradient`,
+ *   percentage `border-radius`.
+ *
  * Unsupported (fail-closed `StyleKernelResolverError` UNSUPPORTED_METHOD):
  *   v1 80-word records (`resolveTree().styles` is null), v1 side tables
- *   (`getSideTables`), `getComputedBox`, `getBoxExtras`, `getMarginAuto`,
- *   `getGridStyle` (structured), `getBackgroundLayers`, `getStyleShadows`,
- *   `getAnimationStyle`, `getTableSpan`, `getTextStyle`, `getFlexStyle`,
- *   `getAlignSelf`, `getAlignContent`, `getFlexOrder`, `getAspectRatio`,
- *   `getCalcLengths`, `getMathLengthDecomps`, `setRules` (construct a new
- *   resolver instead). `setKeyframes` / `getKeyframes` are intentionally
- *   absent: the kernel has no keyframe frame data, so the host sidecar
- *   (`options.keyframesOf` / `getKeyframes`) stays authoritative.
+ *   (`getSideTables`), `getBoxExtras`, `getTableSpan`, `getCalcLengths`,
+ *   `getMathLengthDecomps`, `setRules` (construct a new resolver instead).
+ *   `setKeyframes` / `getKeyframes` are intentionally absent: the kernel has
+ *   no keyframe frame data, so the host sidecar (`options.keyframesOf` /
+ *   `getKeyframes`) stays authoritative.
  *
  * Content / counters (M264 status): the content rows come from the kernel's
  * per-node `SCT1` v1 content table (`air_style_content_count` /
@@ -108,13 +122,40 @@ import { normalizePseudoElement } from './selector.mjs';
 import {
   SIDE_TABLE_KIND,
   SIDE_TABLE_REF_WORD,
-  SIDE_V2_FLEX_BASIS_KIND,
-  SIDE_V2_TABLE_LAYOUT,
+  SIDE_V2_ANIMATION_ENTRY_KIND,
+  SIDE_V2_ANIMATION_DIRECTION,
+  SIDE_V2_ANGLE_UNIT,
+  SIDE_V2_AXIS_KIND,
+  SIDE_V2_BG_LAYER_KIND,
   SIDE_V2_BORDER_COLLAPSE,
   SIDE_V2_CAPTION_SIDE,
+  SIDE_V2_CLIP_KIND,
+  SIDE_V2_CLIP_RADIUS_KEYWORD,
+  SIDE_V2_EASING_KIND,
+  SIDE_V2_EASING_KEYWORD,
   SIDE_V2_EMPTY_CELLS,
+  SIDE_V2_FILL_MODE,
+  SIDE_V2_FILL_RULE,
+  SIDE_V2_FILTER_KIND,
+  SIDE_V2_FLEX_BASIS_KIND,
+  SIDE_V2_FONT_VARIANT_NUMERIC_BITS,
+  SIDE_V2_GRADIENT_KIND,
+  SIDE_V2_GRADIENT_SHAPE,
+  SIDE_V2_GRADIENT_SIZE,
+  SIDE_V2_GRID_AXIS,
+  SIDE_V2_GRID_AUTO_FLOW,
+  SIDE_V2_GRID_TRACK_KIND,
+  SIDE_V2_OBJECT_FIT,
+  SIDE_V2_PLAY_STATE,
+  SIDE_V2_POSITION_KEYWORD,
+  SIDE_V2_SHADOW_TARGET,
+  SIDE_V2_STEPS_POSITION,
+  SIDE_V2_TABLE_LAYOUT,
+  SIDE_V2_UNIT,
 } from '../air-contracts/style-side-tables-core.mjs';
 import {
+  STYLE_V2_ENUM,
+  STYLE_V2_KIND,
   STYLE_V2_REV1_TEXT_OVERFLOW,
   STYLE_V2_REV1_VERTICAL_ALIGN_UNIT,
   STYLE_V2_REV1_WORD,
@@ -228,25 +269,773 @@ const TEXT_OVERFLOW_KEYWORD = Object.freeze({
 });
 
 const UNSUPPORTED_METHOD_REASONS = Object.freeze({
-  getComputedBox: 'kernel emits no computedBox channel (BoxExtras Wave C residual)',
   getBoxExtras: 'kernel emits no BoxExtras record; read getStyleRecordV2SideTables() rows instead',
-  getMarginAuto: 'kernel emits no auto-margin flag channel',
-  getGridStyle: 'kernel emits gridTracks side rows, not the structured getGridStyle record; read getStyleRecordV2SideTables().gridTracks',
-  getBackgroundLayers: 'kernel emits backgroundLayers side rows, not the parsed JS layer array; read getStyleRecordV2SideTables().backgroundLayers',
-  getStyleShadows: 'kernel emits shadows side rows, not the JS shadow layer getter shape; read getStyleRecordV2SideTables().shadows',
-  getAnimationStyle: 'kernel emits animations side rows, not the structured JS animation record; read getStyleRecordV2SideTables().animations',
   getTableSpan: 'table span is host DOM data (colspan/rowspan), not a kernel style output',
-  getTextStyle: 'kernel emits the textExtras side row, not the composed getTextStyle layout record',
-  getFlexStyle: 'kernel emits no composed flex style record',
-  getAlignSelf: 'kernel emits the alignment enum word, not the getAlignSelf accessor shape',
-  getAlignContent: 'kernel emits the alignment enum word, not the getAlignContent accessor shape',
-  getFlexOrder: 'kernel emits the order record word, not the getFlexOrder accessor shape',
-  getAspectRatio: 'kernel emits the aspectRatio record word, not the raw declaration string',
   getCalcLengths: 'kernel emits no calc-length decomposition channel',
   getMathLengthDecomps: 'kernel emits no math-length decomposition channel',
   getSideTables: 'kernel emits v2 side tables only; use getStyleRecordV2SideTables()',
   setRules: 'rules are fixed at construction; create a new resolver with the new APR1 bytes',
 });
+
+// Mirrors STYLE_V2_PAINT_WORD in style-record-v2-emit.mjs (words 86..107).
+const V2_PAINT_LETTER_SPACING = 105;
+const V2_PAINT_FONT_WEIGHT = 106;
+
+function reverseKeywordTable(table) {
+  const out = {};
+  for (const key of Object.keys(table)) {
+    const code = table[key];
+    if (code !== 0 && out[code] === undefined) out[code] = key;
+  }
+  return Object.freeze(out);
+}
+
+const ALIGNMENT_KEYWORD_BY_CODE = reverseKeywordTable(STYLE_V2_ENUM.alignment);
+const TEXT_ALIGN_KEYWORD_BY_CODE = reverseKeywordTable(STYLE_V2_ENUM.textAlign);
+const WHITE_SPACE_KEYWORD_BY_CODE = reverseKeywordTable(STYLE_V2_ENUM.whiteSpace);
+
+const SIDE_LENGTH_UNIT_NAME = Object.freeze({
+  [SIDE_V2_UNIT.px]: 'px',
+  [SIDE_V2_UNIT.percent]: '%',
+  [SIDE_V2_UNIT.em]: 'em',
+  [SIDE_V2_UNIT.rem]: 'rem',
+  [SIDE_V2_UNIT.vw]: 'vw',
+  [SIDE_V2_UNIT.vh]: 'vh',
+  [SIDE_V2_UNIT.ch]: 'ch',
+});
+
+const GRADIENT_TYPE_BY_KIND = Object.freeze({
+  [SIDE_V2_GRADIENT_KIND.linear]: 'linear',
+  [SIDE_V2_GRADIENT_KIND.radial]: 'radial',
+  [SIDE_V2_GRADIENT_KIND.conic]: 'conic',
+  [SIDE_V2_GRADIENT_KIND.repeatingLinear]: 'linear',
+  [SIDE_V2_GRADIENT_KIND.repeatingRadial]: 'radial',
+  [SIDE_V2_GRADIENT_KIND.repeatingConic]: 'conic',
+});
+const GRADIENT_SIZE_KEYWORD_BY_CODE = Object.freeze({
+  [SIDE_V2_GRADIENT_SIZE.closestSide]: 'closest-side',
+  [SIDE_V2_GRADIENT_SIZE.farthestSide]: 'farthest-side',
+  [SIDE_V2_GRADIENT_SIZE.closestCorner]: 'closest-corner',
+  [SIDE_V2_GRADIENT_SIZE.farthestCorner]: 'farthest-corner',
+});
+const POSITION_KEYWORD_BY_CODE = Object.freeze({
+  [SIDE_V2_POSITION_KEYWORD.left]: 'left',
+  [SIDE_V2_POSITION_KEYWORD.right]: 'right',
+  [SIDE_V2_POSITION_KEYWORD.top]: 'top',
+  [SIDE_V2_POSITION_KEYWORD.bottom]: 'bottom',
+  [SIDE_V2_POSITION_KEYWORD.center]: 'center',
+});
+const CLIP_RADIUS_KEYWORD_BY_CODE = Object.freeze({
+  [SIDE_V2_CLIP_RADIUS_KEYWORD.closestSide]: 'closest-side',
+  [SIDE_V2_CLIP_RADIUS_KEYWORD.farthestSide]: 'farthest-side',
+  [SIDE_V2_CLIP_RADIUS_KEYWORD.closestCorner]: 'closest-corner',
+  [SIDE_V2_CLIP_RADIUS_KEYWORD.farthestCorner]: 'farthest-corner',
+});
+const EASING_KEYWORD_BY_CODE = Object.freeze({
+  [SIDE_V2_EASING_KEYWORD.linear]: 'linear',
+  [SIDE_V2_EASING_KEYWORD.ease]: 'ease',
+  [SIDE_V2_EASING_KEYWORD.easeIn]: 'ease-in',
+  [SIDE_V2_EASING_KEYWORD.easeOut]: 'ease-out',
+  [SIDE_V2_EASING_KEYWORD.easeInOut]: 'ease-in-out',
+  [SIDE_V2_EASING_KEYWORD.stepStart]: 'step-start',
+  [SIDE_V2_EASING_KEYWORD.stepEnd]: 'step-end',
+});
+const STEPS_POSITION_BY_CODE = Object.freeze({
+  [SIDE_V2_STEPS_POSITION.jumpStart]: 'jump-start',
+  [SIDE_V2_STEPS_POSITION.jumpEnd]: 'jump-end',
+  [SIDE_V2_STEPS_POSITION.jumpNone]: 'jump-none',
+  [SIDE_V2_STEPS_POSITION.jumpBoth]: 'jump-both',
+  [SIDE_V2_STEPS_POSITION.start]: 'start',
+  [SIDE_V2_STEPS_POSITION.end]: 'end',
+});
+const ANIMATION_DIRECTION_BY_CODE = Object.freeze({
+  [SIDE_V2_ANIMATION_DIRECTION.normal]: 'normal',
+  [SIDE_V2_ANIMATION_DIRECTION.reverse]: 'reverse',
+  [SIDE_V2_ANIMATION_DIRECTION.alternate]: 'alternate',
+  [SIDE_V2_ANIMATION_DIRECTION.alternateReverse]: 'alternate-reverse',
+});
+const FILL_MODE_BY_CODE = Object.freeze({
+  [SIDE_V2_FILL_MODE.none]: 'none',
+  [SIDE_V2_FILL_MODE.forwards]: 'forwards',
+  [SIDE_V2_FILL_MODE.backwards]: 'backwards',
+  [SIDE_V2_FILL_MODE.both]: 'both',
+});
+const PLAY_STATE_BY_CODE = Object.freeze({
+  [SIDE_V2_PLAY_STATE.running]: 'running',
+  [SIDE_V2_PLAY_STATE.paused]: 'paused',
+});
+const FONT_STYLE_BY_CODE = Object.freeze({ 1: 'normal', 2: 'italic', 3: 'oblique' });
+const WORD_BREAK_BY_CODE = Object.freeze({ 1: 'normal', 2: 'break-all', 3: 'keep-all', 4: 'break-word' });
+const OVERFLOW_WRAP_BY_CODE = Object.freeze({ 1: 'normal', 2: 'break-word', 3: 'anywhere' });
+const OBJECT_FIT_BY_CODE = Object.freeze({
+  [SIDE_V2_OBJECT_FIT.fill]: 'fill',
+  [SIDE_V2_OBJECT_FIT.contain]: 'contain',
+  [SIDE_V2_OBJECT_FIT.cover]: 'cover',
+  [SIDE_V2_OBJECT_FIT.none]: 'none',
+  [SIDE_V2_OBJECT_FIT.scaleDown]: 'scale-down',
+});
+const CLIP_TYPE_BY_KIND = Object.freeze({
+  [SIDE_V2_CLIP_KIND.polygon]: 'polygon',
+  [SIDE_V2_CLIP_KIND.inset]: 'inset',
+  [SIDE_V2_CLIP_KIND.circle]: 'circle',
+  [SIDE_V2_CLIP_KIND.ellipse]: 'ellipse',
+});
+const CLIP_FILL_RULE_BY_CODE = Object.freeze({
+  0: 'nonzero',
+  [SIDE_V2_FILL_RULE.nonzero]: 'nonzero',
+  [SIDE_V2_FILL_RULE.evenodd]: 'evenodd',
+});
+const FILTER_TYPE_BY_KIND = Object.freeze({
+  [SIDE_V2_FILTER_KIND.blur]: 'blur',
+  [SIDE_V2_FILTER_KIND.brightness]: 'brightness',
+  [SIDE_V2_FILTER_KIND.contrast]: 'contrast',
+  [SIDE_V2_FILTER_KIND.grayscale]: 'grayscale',
+  [SIDE_V2_FILTER_KIND.invert]: 'invert',
+  [SIDE_V2_FILTER_KIND.opacity]: 'opacity',
+  [SIDE_V2_FILTER_KIND.saturate]: 'saturate',
+  [SIDE_V2_FILTER_KIND.sepia]: 'sepia',
+  [SIDE_V2_FILTER_KIND.hueRotate]: 'hue-rotate',
+  [SIDE_V2_FILTER_KIND.url]: 'url',
+  [SIDE_V2_FILTER_KIND.dropShadow]: 'drop-shadow',
+});
+const FONT_VARIANT_BITS = Object.freeze([
+  [SIDE_V2_FONT_VARIANT_NUMERIC_BITS.normal, 'normal'],
+  [SIDE_V2_FONT_VARIANT_NUMERIC_BITS.liningNums, 'lining-nums'],
+  [SIDE_V2_FONT_VARIANT_NUMERIC_BITS.oldstyleNums, 'oldstyle-nums'],
+  [SIDE_V2_FONT_VARIANT_NUMERIC_BITS.proportionalNums, 'proportional-nums'],
+  [SIDE_V2_FONT_VARIANT_NUMERIC_BITS.tabularNums, 'tabular-nums'],
+  [SIDE_V2_FONT_VARIANT_NUMERIC_BITS.diagonalFractions, 'diagonal-fractions'],
+  [SIDE_V2_FONT_VARIANT_NUMERIC_BITS.stackedFractions, 'stacked-fractions'],
+  [SIDE_V2_FONT_VARIANT_NUMERIC_BITS.ordinal, 'ordinal'],
+  [SIDE_V2_FONT_VARIANT_NUMERIC_BITS.slashedZero, 'slashed-zero'],
+]);
+const GRID_REPEAT_KIND = Object.freeze({ 1: 'integer', 2: 'auto-fill', 3: 'auto-fit' });
+const GRID_LINE_KIND = Object.freeze({ 0: 'auto', 1: 'integer', 2: 'span', 3: 'named', 4: 'spanNamed' });
+const GRID_AUTO_FLOW_COLUMN = SIDE_V2_GRID_AUTO_FLOW.column;
+const GRID_AUTO_FLOW_DENSE = SIDE_V2_GRID_AUTO_FLOW.dense;
+
+function sideLengthCss(length) {
+  if (!length || typeof length !== 'object') return null;
+  const unit = length.unit >>> 0;
+  const name = SIDE_LENGTH_UNIT_NAME[unit];
+  if (name === undefined) return null;
+  return `${formatNumber(length.value)}${name}`;
+}
+
+function axisPositionToCss(axis) {
+  if (!axis || typeof axis !== 'object') return null;
+  const kind = axis.kind >>> 0;
+  if (kind === SIDE_V2_AXIS_KIND.keyword) return POSITION_KEYWORD_BY_CODE[axis.keyword >>> 0];
+  if (kind === SIDE_V2_AXIS_KIND.length) return sideLengthCss(axis);
+  if (kind === SIDE_V2_AXIS_KIND.edgeOffset) {
+    const keyword = POSITION_KEYWORD_BY_CODE[axis.keyword >>> 0];
+    const length = sideLengthCss(axis);
+    return keyword === undefined || length === null ? null : `${keyword} ${length}`;
+  }
+  return null;
+}
+
+function clipLengthToken(length) {
+  if (!length || typeof length !== 'object') return null;
+  const unit = length.unit >>> 0;
+  const name = SIDE_LENGTH_UNIT_NAME[unit];
+  if (name === undefined) return null;
+  const value = length.value;
+  return { type: 'length', value: value === 0 ? 0 : value, unit: name };
+}
+
+function clipRadiusFromRow(radius) {
+  if (!radius || typeof radius !== 'object') return { type: 'keyword', value: 'closest-side' };
+  const kind = radius.kind >>> 0;
+  if (kind === 1) {
+    const token = clipLengthToken(radius);
+    if (token !== null) return token;
+  }
+  if (kind === 2) {
+    const keyword = CLIP_RADIUS_KEYWORD_BY_CODE[radius.keyword >>> 0];
+    if (keyword !== undefined) return { type: 'keyword', value: keyword };
+  }
+  return { type: 'keyword', value: 'closest-side' };
+}
+
+function clipPositionFromAxis(axis) {
+  if (!axis || typeof axis !== 'object') return { type: 'keyword', value: 'center' };
+  const kind = axis.kind >>> 0;
+  if (kind === SIDE_V2_AXIS_KIND.keyword) {
+    const keyword = POSITION_KEYWORD_BY_CODE[axis.keyword >>> 0];
+    if (keyword !== undefined) return { type: 'keyword', value: keyword };
+  }
+  if (kind === SIDE_V2_AXIS_KIND.length) {
+    const token = clipLengthToken(axis);
+    if (token !== null) return token;
+  }
+  if (kind === SIDE_V2_AXIS_KIND.edgeOffset) {
+    const keyword = POSITION_KEYWORD_BY_CODE[axis.keyword >>> 0];
+    const offset = clipLengthToken(axis);
+    if (keyword !== undefined && offset !== null) return { type: 'offset', keyword, offset };
+  }
+  return { type: 'keyword', value: 'center' };
+}
+
+function gradientStopFromRow(stop) {
+  const color = stop.color;
+  const out = {
+    color: { r: color[0], g: color[1], b: color[2], a: color[3] },
+  };
+  const offset = stop.offset || { value: 0, unit: 0 };
+  const unit = offset.unit >>> 0;
+  if (unit === SIDE_V2_UNIT.percent) {
+    out.position = offset.value / 100;
+  } else if (unit === SIDE_V2_UNIT.unset) {
+    out.position = null;
+  } else if (unit === SIDE_V2_UNIT.linear) {
+    out.position = null;
+    const pct = formatNumber(offset.value);
+    const pxTerm = offset.pxTerm === undefined ? 0 : offset.pxTerm;
+    const inner = pxTerm === 0
+      ? `${pct}%`
+      : (pxTerm > 0 ? `${pct}% + ${formatNumber(pxTerm)}px` : `${pct}% - ${formatNumber(-pxTerm)}px`);
+    out.length = { value: 0, unit: 'calc', expression: `calc(${inner})` };
+  } else {
+    out.position = null;
+    const name = SIDE_LENGTH_UNIT_NAME[unit];
+    if (name !== undefined) out.length = { value: offset.value, unit: name };
+  }
+  return out;
+}
+
+function gradientAngleDegrees(angle) {
+  if (!angle || typeof angle !== 'object') return null;
+  const unit = angle.unit >>> 0;
+  if (unit === SIDE_V2_ANGLE_UNIT.unset) return null;
+  const value = angle.value;
+  if (!Number.isFinite(value)) return null;
+  if (unit === SIDE_V2_ANGLE_UNIT.deg) return value;
+  if (unit === SIDE_V2_ANGLE_UNIT.rad) return (value * 180) / Math.PI;
+  if (unit === SIDE_V2_ANGLE_UNIT.grad) return value * 0.9;
+  if (unit === SIDE_V2_ANGLE_UNIT.turn) return value * 360;
+  return null;
+}
+
+function gradientCenterIsDefault(center) {
+  if (!center || typeof center !== 'object') return true;
+  const isDefaultAxis = (len) => {
+    if (!len || typeof len !== 'object') return true;
+    const unit = len.unit >>> 0;
+    if (unit === SIDE_V2_UNIT.unset) return true;
+    return unit === SIDE_V2_UNIT.percent && len.value === 50;
+  };
+  return isDefaultAxis(center.x) && isDefaultAxis(center.y);
+}
+
+// Gradient rows carry parsed geometry (shape/size/center), not the authored
+// descriptor text: the descriptor below is a canonical reconstruction and may
+// differ verbatim from the JS parser's raw lowercased descriptor.
+function gradientDescriptorFromRow(row, type) {
+  const center = row.center || null;
+  const at = gradientCenterIsDefault(center)
+    ? null
+    : `at ${sideLengthCss(center.x)} ${sideLengthCss(center.y)}`;
+  if (type === 'conic') return at;
+  const shape = row.shape >>> 0;
+  const sizeKind = row.sizeKind >>> 0;
+  const defaultRadial = shape === SIDE_V2_GRADIENT_SHAPE.ellipse
+    && sizeKind === SIDE_V2_GRADIENT_SIZE.farthestCorner
+    && at === null;
+  if (defaultRadial) return null;
+  const tokens = [];
+  if (shape === SIDE_V2_GRADIENT_SHAPE.circle) tokens.push('circle');
+  else if (shape === SIDE_V2_GRADIENT_SHAPE.ellipse) tokens.push('ellipse');
+  if (sizeKind === SIDE_V2_GRADIENT_SIZE.explicit) {
+    const sizeX = sideLengthCss(row.sizeX);
+    const sizeY = sideLengthCss(row.sizeY);
+    if (sizeX !== null) tokens.push(sizeX);
+    if (sizeY !== null) tokens.push(sizeY);
+  } else if (sizeKind !== SIDE_V2_GRADIENT_SIZE.unset
+    && sizeKind !== SIDE_V2_GRADIENT_SIZE.farthestCorner) {
+    const keyword = GRADIENT_SIZE_KEYWORD_BY_CODE[sizeKind];
+    if (keyword !== undefined) tokens.push(keyword);
+  }
+  if (at !== null) tokens.push(at);
+  return tokens.length === 0 ? null : tokens.join(' ');
+}
+
+function reconstructGradient(row) {
+  if (!row || typeof row !== 'object') return null;
+  const kind = row.kind >>> 0;
+  const type = GRADIENT_TYPE_BY_KIND[kind];
+  if (type === undefined) return null;
+  const repeating = kind === SIDE_V2_GRADIENT_KIND.repeatingLinear
+    || kind === SIDE_V2_GRADIENT_KIND.repeatingRadial
+    || kind === SIDE_V2_GRADIENT_KIND.repeatingConic;
+  const stops = Array.isArray(row.stops) ? row.stops.map(gradientStopFromRow) : [];
+  const out = { type };
+  if (repeating) out.repeating = true;
+  if (type === 'linear') {
+    out.angle = gradientAngleDegrees(row.angle);
+    out.stops = stops;
+    return out;
+  }
+  if (type === 'conic') {
+    out.angle = gradientAngleDegrees(row.angle);
+    out.descriptor = gradientDescriptorFromRow(row, type);
+    out.stops = stops;
+    return out;
+  }
+  out.descriptor = gradientDescriptorFromRow(row, type);
+  out.stops = stops;
+  return out;
+}
+
+function reconstructBackgroundLayers(row, sideTables) {
+  const ref = row[SIDE_TABLE_REF_WORD.backgroundLayers] >>> 0;
+  if (ref === 0) return null;
+  const table = sideTables ? sideTables.backgroundLayers : null;
+  const layersRow = Array.isArray(table) ? table[ref - 1] : null;
+  if (!layersRow || !Array.isArray(layersRow.layers)) return null;
+  const gradients = sideTables.gradients || [];
+  const images = sideTables.images || [];
+  const resources = sideTables.resources || [];
+  return layersRow.layers.map((layer) => {
+    const kind = layer.kind >>> 0;
+    if (kind === SIDE_V2_BG_LAYER_KIND.gradient) {
+      const gradientRow = gradients[layer.gradientRef - 1];
+      return { type: 'gradient', gradient: reconstructGradient(gradientRow) };
+    }
+    if (kind === SIDE_V2_BG_LAYER_KIND.image) {
+      const imageRow = images[layer.imageRef - 1];
+      const url = imageRow && (imageRow.resourceId >>> 0) !== 0
+        ? resources[(imageRow.resourceId >>> 0) - 1]
+        : '';
+      return { type: 'url', url: url === undefined ? '' : url };
+    }
+    return { type: 'unknown', kind };
+  });
+}
+
+function reconstructShadowLayers(shadowRow) {
+  return (shadowRow.layers || []).map((layer) => ({
+    offsetX: layer.offsetX,
+    offsetY: layer.offsetY,
+    blur: layer.blur,
+    spread: layer.spread,
+    color: { r: layer.color[0], g: layer.color[1], b: layer.color[2], a: layer.color[3] },
+    inset: layer.inset === true,
+  }));
+}
+
+function reconstructShadows(row, sideTables) {
+  const ref = row[SIDE_TABLE_REF_WORD.shadows] >>> 0;
+  if (ref === 0) return { boxShadow: [], textShadow: [], shadowRef: 0xffffffff };
+  const table = sideTables ? sideTables.shadows : null;
+  const shadowRow = Array.isArray(table) ? table[ref - 1] : null;
+  if (!shadowRow) return { boxShadow: [], textShadow: [], shadowRef: 0xffffffff };
+  const all = reconstructShadowLayers(shadowRow);
+  const target = shadowRow.target >>> 0;
+  let boxShadow = [];
+  let textShadow = [];
+  if (target === SIDE_V2_SHADOW_TARGET.box) boxShadow = all;
+  else if (target === SIDE_V2_SHADOW_TARGET.text) textShadow = all;
+  else if (target === SIDE_V2_SHADOW_TARGET.combined) {
+    const boxCount = shadowRow.boxLayers >>> 0;
+    boxShadow = all.slice(0, boxCount);
+    textShadow = all.slice(boxCount);
+  }
+  return { boxShadow, textShadow, shadowRef: ref };
+}
+
+function easingTimingString(entry) {
+  const kind = entry.easingKind >>> 0;
+  if (kind === SIDE_V2_EASING_KIND.keyword) {
+    return EASING_KEYWORD_BY_CODE[entry.easingKeyword >>> 0] || 'ease';
+  }
+  if (kind === SIDE_V2_EASING_KIND.cubicBezier) {
+    return `cubic-bezier(${formatNumber(entry.bezierX1)}, ${formatNumber(entry.bezierY1)}, ${formatNumber(entry.bezierX2)}, ${formatNumber(entry.bezierY2)})`;
+  }
+  if (kind === SIDE_V2_EASING_KIND.steps) {
+    const position = STEPS_POSITION_BY_CODE[entry.stepsPosition >>> 0] || 'end';
+    return `steps(${entry.stepsCount >>> 0}, ${position})`;
+  }
+  if (kind === SIDE_V2_EASING_KIND.linearStops) {
+    const stops = Array.isArray(entry.easingStops) ? entry.easingStops : [];
+    return `linear(${stops.map((value) => formatNumber(value)).join(', ')})`;
+  }
+  return 'ease';
+}
+
+function reconstructAnimationStyle(row, sideTables) {
+  const ref = row[SIDE_TABLE_REF_WORD.animations] >>> 0;
+  if (ref === 0) return null;
+  const table = sideTables ? sideTables.animations : null;
+  const animRow = Array.isArray(table) ? table[ref - 1] : null;
+  if (!animRow || !Array.isArray(animRow.entries)) return null;
+  const keyframes = sideTables.keyframes || [];
+  const properties = sideTables.properties || [];
+  const animations = [];
+  const transitions = [];
+  for (const entry of animRow.entries) {
+    const kind = entry.entryKind >>> 0;
+    const timingFunction = easingTimingString(entry);
+    if (kind === SIDE_V2_ANIMATION_ENTRY_KIND.animation) {
+      const nameRef = entry.keyframesRef >>> 0;
+      animations.push({
+        name: nameRef === 0 ? null : (keyframes[nameRef - 1] === undefined ? null : keyframes[nameRef - 1]),
+        duration: entry.duration,
+        delay: entry.delay,
+        timingFunction,
+        iterationCount: (entry.iterationKind >>> 0) === 2 ? 'infinite' : entry.iterationCount,
+        direction: ANIMATION_DIRECTION_BY_CODE[entry.direction >>> 0],
+        fillMode: FILL_MODE_BY_CODE[entry.fillMode >>> 0],
+        playState: PLAY_STATE_BY_CODE[entry.playState >>> 0],
+      });
+    } else if (kind === SIDE_V2_ANIMATION_ENTRY_KIND.transition) {
+      const propertyRef = entry.propertyId >>> 0;
+      transitions.push({
+        property: propertyRef === 0 ? null : (properties[propertyRef - 1] === undefined ? null : properties[propertyRef - 1]),
+        duration: entry.duration,
+        delay: entry.delay,
+        timingFunction,
+      });
+    }
+  }
+  const animationsOut = animations.length === 0 ? null : (animations.length === 1 ? animations[0] : animations);
+  const transitionsOut = transitions.length === 0 ? null : (transitions.length === 1 ? transitions[0] : transitions);
+  if (animationsOut === null && transitionsOut === null) return null;
+  return { animations: animationsOut, transitions: transitionsOut };
+}
+
+function trackFromRow(node, gridLineNames) {
+  const kind = node.kind >>> 0;
+  switch (kind) {
+    case SIDE_V2_GRID_TRACK_KIND.auto:
+      return { type: 'auto' };
+    case SIDE_V2_GRID_TRACK_KIND.length: {
+      const unit = node.unit >>> 0;
+      if (unit === SIDE_V2_UNIT.linear) {
+        const pct = formatNumber(node.value);
+        const pxTerm = node.pxTerm === undefined ? 0 : node.pxTerm;
+        const inner = pxTerm === 0
+          ? `${pct}%`
+          : (pxTerm > 0 ? `${pct}% + ${formatNumber(pxTerm)}px` : `${pct}% - ${formatNumber(-pxTerm)}px`);
+        return { type: 'length', unit: 'calc', value: 0, expression: `calc(${inner})` };
+      }
+      const unitName = SIDE_LENGTH_UNIT_NAME[unit];
+      if (unitName === undefined) return { type: 'length', unit: 'px', value: node.value };
+      return { type: 'length', unit: unitName, value: node.value };
+    }
+    case SIDE_V2_GRID_TRACK_KIND.fr:
+      return { type: 'fr', value: node.value };
+    case SIDE_V2_GRID_TRACK_KIND.minContent:
+      return { type: 'min-content' };
+    case SIDE_V2_GRID_TRACK_KIND.maxContent:
+      return { type: 'max-content' };
+    case SIDE_V2_GRID_TRACK_KIND.minmax:
+      return {
+        type: 'minmax',
+        min: trackFromRow(node.min, gridLineNames),
+        max: trackFromRow(node.max, gridLineNames),
+      };
+    case SIDE_V2_GRID_TRACK_KIND.fitContent:
+      return { type: 'fit-content', value: trackFromRow(node.fitValue, gridLineNames) };
+    case SIDE_V2_GRID_TRACK_KIND.repeat: {
+      const repeatKind = node.countKind >>> 0;
+      let count;
+      if (repeatKind === 2) count = 'auto-fill';
+      else if (repeatKind === 3) count = 'auto-fit';
+      else count = node.count >>> 0;
+      return {
+        type: 'repeat',
+        count,
+        tracks: (node.tracks || []).map((child) => trackFromRow(child, gridLineNames)),
+      };
+    }
+    case SIDE_V2_GRID_TRACK_KIND.lineNames: {
+      const names = [];
+      for (const id of node.nameIds || []) {
+        const value = gridLineNames[(id >>> 0) - 1];
+        if (typeof value === 'string') names.push(value);
+      }
+      return { type: 'line-names', names };
+    }
+    default:
+      return { type: 'auto' };
+  }
+}
+
+function gridLineFromRow(line, gridLineNames) {
+  if (!line || typeof line !== 'object') return 'auto';
+  const kind = line.kind >>> 0;
+  if (kind === 0) return 'auto';
+  if (kind === 1) return String(line.value | 0);
+  if (kind === 2) return `span ${line.value >>> 0}`;
+  const name = gridLineNames[(line.name >>> 0) - 1];
+  const nth = line.value | 0;
+  if (kind === 3) {
+    if (typeof name !== 'string') return 'auto';
+    return nth === 1 ? name : `${name} ${nth}`;
+  }
+  if (kind === 4) {
+    if (typeof name !== 'string') return 'auto';
+    return nth === 1 ? `span ${name}` : `span ${nth} ${name}`;
+  }
+  return 'auto';
+}
+
+function reconstructGridStyle(gridRow, row, sideTables) {
+  const gridLineNames = sideTables && Array.isArray(sideTables.gridLineNames)
+    ? sideTables.gridLineNames
+    : [];
+  const axis = gridRow.axis >>> 0;
+  const toTracks = (list) => (Array.isArray(list) ? list.map((node) => trackFromRow(node, gridLineNames)) : []);
+  const templateColumns = axis === SIDE_V2_GRID_AXIS.rows
+    ? []
+    : toTracks(axis === SIDE_V2_GRID_AXIS.both ? gridRow.columnTracks : gridRow.tracks);
+  const templateRows = axis === SIDE_V2_GRID_AXIS.columns
+    ? []
+    : toTracks(axis === SIDE_V2_GRID_AXIS.both ? gridRow.rowTracks : gridRow.tracks);
+  const autoFlowBits = gridRow.autoFlow === undefined ? 0 : gridRow.autoFlow >>> 0;
+  let autoFlow = 'row';
+  if (autoFlowBits !== 0) {
+    const parts = [];
+    parts.push((autoFlowBits & GRID_AUTO_FLOW_COLUMN) !== 0 ? 'column' : 'row');
+    if ((autoFlowBits & GRID_AUTO_FLOW_DENSE) !== 0) parts.push('dense');
+    autoFlow = parts.join(' ');
+  }
+  const autoColumns = Array.isArray(gridRow.autoColumns) && gridRow.autoColumns.length > 0
+    ? toTracks(gridRow.autoColumns)
+    : [{ type: 'auto' }];
+  const autoRows = Array.isArray(gridRow.autoRows) && gridRow.autoRows.length > 0
+    ? toTracks(gridRow.autoRows)
+    : [{ type: 'auto' }];
+  const rowGap = (row[STYLE_V2_WORD.ROW_GAP_UNIT] >>> 0) === STYLE_V2_UNIT.px
+    ? f32FromBits(row[STYLE_V2_WORD.ROW_GAP_VALUE])
+    : 0;
+  const columnGap = (row[STYLE_V2_WORD.COLUMN_GAP_UNIT] >>> 0) === STYLE_V2_UNIT.px
+    ? f32FromBits(row[STYLE_V2_WORD.COLUMN_GAP_VALUE])
+    : 0;
+  return {
+    templateColumns,
+    templateRows,
+    autoRows,
+    autoColumns,
+    autoFlow,
+    columnGap,
+    rowGap,
+    justifyItems: ALIGNMENT_KEYWORD_BY_CODE[row[STYLE_V2_WORD.JUSTIFY_ITEMS] >>> 0],
+    alignItems: ALIGNMENT_KEYWORD_BY_CODE[row[STYLE_V2_WORD.ALIGN_ITEMS] >>> 0],
+    alignSelf: ALIGNMENT_KEYWORD_BY_CODE[row[STYLE_V2_WORD.ALIGN_SELF] >>> 0],
+    justifySelf: ALIGNMENT_KEYWORD_BY_CODE[row[STYLE_V2_WORD.JUSTIFY_SELF] >>> 0],
+    columnStart: gridLineFromRow(gridRow.columnStart, gridLineNames),
+    columnEnd: gridLineFromRow(gridRow.columnEnd, gridLineNames),
+    rowStart: gridLineFromRow(gridRow.rowStart, gridLineNames),
+    rowEnd: gridLineFromRow(gridRow.rowEnd, gridLineNames),
+  };
+}
+
+function reconstructClipPath(clipRow) {
+  if (!clipRow) return null;
+  const kind = clipRow.kind >>> 0;
+  const type = CLIP_TYPE_BY_KIND[kind];
+  if (type === undefined) return null;
+  const out = { type, fillRule: CLIP_FILL_RULE_BY_CODE[clipRow.fillRule >>> 0] || 'nonzero' };
+  if (kind === SIDE_V2_CLIP_KIND.polygon) {
+    out.points = (clipRow.points || []).map((point) => ({
+      x: clipLengthToken(point.x),
+      y: clipLengthToken(point.y),
+    }));
+    return out;
+  }
+  if (kind === SIDE_V2_CLIP_KIND.inset) {
+    out.top = clipLengthToken(clipRow.insetTop);
+    out.right = clipLengthToken(clipRow.insetRight);
+    out.bottom = clipLengthToken(clipRow.insetBottom);
+    out.left = clipLengthToken(clipRow.insetLeft);
+    const horizontal = Array.isArray(clipRow.roundHorizontal) ? clipRow.roundHorizontal : [];
+    const vertical = Array.isArray(clipRow.roundVertical) ? clipRow.roundVertical : [];
+    out.round = horizontal.length === 0
+      ? null
+      : {
+        horizontal: horizontal.map((len) => clipLengthToken(len)),
+        vertical: vertical.length === 0 ? null : vertical.map((len) => clipLengthToken(len)),
+      };
+    return out;
+  }
+  const position = {
+    x: clipPositionFromAxis(clipRow.positionX),
+    y: clipPositionFromAxis(clipRow.positionY),
+  };
+  if (kind === SIDE_V2_CLIP_KIND.circle) {
+    out.radius = clipRadiusFromRow(clipRow.radius);
+    out.position = position;
+    return out;
+  }
+  out.radiusX = clipRadiusFromRow(clipRow.radiusX);
+  out.radiusY = clipRadiusFromRow(clipRow.radiusY);
+  out.position = position;
+  return out;
+}
+
+function reconstructFilterSteps(filterRow, sideTables) {
+  if (!filterRow || !Array.isArray(filterRow.steps)) return [];
+  const resources = sideTables && Array.isArray(sideTables.resources) ? sideTables.resources : [];
+  const steps = [];
+  for (const step of filterRow.steps) {
+    const kind = step.kind >>> 0;
+    const type = FILTER_TYPE_BY_KIND[kind];
+    if (type === undefined) continue;
+    if (kind === SIDE_V2_FILTER_KIND.url) {
+      const id = step.resourceId >>> 0;
+      steps.push({ type: 'url', url: id === 0 ? '' : (resources[id - 1] || '') });
+      continue;
+    }
+    if (kind === SIDE_V2_FILTER_KIND.dropShadow) {
+      const color = step.color;
+      steps.push({
+        type: 'drop-shadow',
+        offsetX: step.offsetX,
+        offsetY: step.offsetY,
+        blur: step.blur,
+        color: { r: color[0], g: color[1], b: color[2], a: color[3] },
+      });
+      continue;
+    }
+    steps.push({ type, value: step.value });
+  }
+  return steps;
+}
+
+function reconstructTransformOrigin(transformRow) {
+  if (!transformRow) return null;
+  const x = sideLengthCss(transformRow.originX);
+  const y = sideLengthCss(transformRow.originY);
+  const z = sideLengthCss(transformRow.originZ);
+  if (x === null && y === null) return null;
+  return { x, y, z };
+}
+
+function reconstructComputedBox(row, sideTables) {
+  const imageRef = row[SIDE_TABLE_REF_WORD.images] >>> 0;
+  let objectFit = 'fill';
+  let objectPosition = '50% 50%';
+  if (imageRef !== 0 && sideTables && Array.isArray(sideTables.images)) {
+    const imageRow = sideTables.images[imageRef - 1];
+    if (imageRow) {
+      objectFit = OBJECT_FIT_BY_CODE[imageRow.objectFit >>> 0] || 'fill';
+      const x = axisPositionToCss(imageRow.objectPositionX);
+      const y = axisPositionToCss(imageRow.objectPositionY);
+      objectPosition = x === null || y === null ? '50% 50%' : `${x} ${y}`;
+    }
+  }
+  const clipRef = row[SIDE_TABLE_REF_WORD.clipShapes] >>> 0;
+  const clipPath = clipRef === 0 || !sideTables || !Array.isArray(sideTables.clipShapes)
+    ? null
+    : reconstructClipPath(sideTables.clipShapes[clipRef - 1]);
+  const filterRef = row[SIDE_TABLE_REF_WORD.filters] >>> 0;
+  const filter = filterRef === 0 || !sideTables || !Array.isArray(sideTables.filters)
+    ? []
+    : reconstructFilterSteps(sideTables.filters[filterRef - 1], sideTables);
+  const backdropRef = row[SIDE_TABLE_REF_WORD.backdropFilters] >>> 0;
+  const backdropFilter = backdropRef === 0 || !sideTables || !Array.isArray(sideTables.backdropFilters)
+    ? []
+    : reconstructFilterSteps(sideTables.backdropFilters[backdropRef - 1], sideTables);
+  const transformRef = row[SIDE_TABLE_REF_WORD.transforms] >>> 0;
+  const transformOrigin = transformRef === 0 || !sideTables || !Array.isArray(sideTables.transforms)
+    ? null
+    : reconstructTransformOrigin(sideTables.transforms[transformRef - 1]);
+  const extrasRef = row[SIDE_TABLE_REF_WORD.textExtras] >>> 0;
+  let fontVariantNumeric = ['normal'];
+  let fontStyle = 'normal';
+  let whiteSpace = WHITE_SPACE_KEYWORD_BY_CODE[row[STYLE_V2_WORD.WHITE_SPACE] >>> 0] || 'normal';
+  let wordBreak = 'normal';
+  let overflowWrap = 'normal';
+  let textStroke = null;
+  let textFillColor = null;
+  if (extrasRef !== 0 && sideTables && Array.isArray(sideTables.textExtras)) {
+    const extras = sideTables.textExtras[extrasRef - 1];
+    if (extras) {
+      const mask = extras.fontVariantNumericMask >>> 0;
+      fontVariantNumeric = [];
+      for (const [bit, keyword] of FONT_VARIANT_BITS) {
+        if ((mask & bit) !== 0) fontVariantNumeric.push(keyword);
+      }
+      if (fontVariantNumeric.length === 0) fontVariantNumeric = ['normal'];
+      fontStyle = FONT_STYLE_BY_CODE[extras.fontStyle >>> 0] || 'normal';
+      const ws = WHITE_SPACE_KEYWORD_BY_CODE[extras.whiteSpace >>> 0];
+      if (ws !== undefined) whiteSpace = ws;
+      wordBreak = WORD_BREAK_BY_CODE[extras.wordBreak >>> 0] || 'normal';
+      overflowWrap = OVERFLOW_WRAP_BY_CODE[extras.overflowWrap >>> 0] || 'normal';
+      textStroke = extras.hasTextStroke === true
+        ? {
+          width: extras.textStrokeWidth,
+          color: {
+            r: extras.textStrokeColor[0],
+            g: extras.textStrokeColor[1],
+            b: extras.textStrokeColor[2],
+            a: extras.textStrokeColor[3],
+          },
+        }
+        : null;
+      textFillColor = extras.hasTextFillColor === true
+        ? [extras.textFillColor[0], extras.textFillColor[1], extras.textFillColor[2], extras.textFillColor[3]]
+        : null;
+    }
+  }
+  const shadows = reconstructShadows(row, sideTables);
+  const backgroundLayers = reconstructBackgroundLayers(row, sideTables);
+  const relevant = clipPath !== null
+    || filter.length > 0
+    || backdropFilter.length > 0
+    || transformOrigin !== null
+    || textStroke !== null
+    || textFillColor !== null
+    || shadows.boxShadow.length > 0
+    || shadows.textShadow.length > 0
+    || backgroundLayers !== null
+    || objectFit !== 'fill'
+    || objectPosition !== '50% 50%'
+    || fontStyle !== 'normal'
+    || whiteSpace !== 'normal'
+    || wordBreak !== 'normal'
+    || overflowWrap !== 'normal'
+    || !(fontVariantNumeric.length === 1 && fontVariantNumeric[0] === 'normal');
+  return {
+    relevant,
+    objectFit,
+    objectPosition,
+    clipPath,
+    filter,
+    backdropFilter,
+    fontVariantNumeric,
+    fontStyle,
+    whiteSpace,
+    wordBreak,
+    overflowWrap,
+    transformOrigin,
+    textStroke,
+    textFillColor,
+    boxShadow: shadows.boxShadow,
+    textShadow: shadows.textShadow,
+    backgroundLayers,
+  };
+}
+
+function flexFieldsFromRow(row) {
+  const out = {};
+  const alignSelfCode = row[STYLE_V2_WORD.ALIGN_SELF] >>> 0;
+  if (alignSelfCode !== 0 && alignSelfCode !== STYLE_V2_ENUM.alignment.auto) {
+    const keyword = ALIGNMENT_KEYWORD_BY_CODE[alignSelfCode];
+    if (keyword !== undefined) out.alignSelf = keyword;
+  }
+  const alignContentCode = row[STYLE_V2_WORD.ALIGN_CONTENT] >>> 0;
+  if (alignContentCode !== 0) {
+    const keyword = ALIGNMENT_KEYWORD_BY_CODE[alignContentCode];
+    if (keyword !== undefined) out.alignContent = keyword;
+  }
+  if ((row[STYLE_V2_WORD.ORDER_KIND] >>> 0) === STYLE_V2_KIND.order.integer) {
+    out.order = row[STYLE_V2_WORD.ORDER_VALUE] | 0;
+  }
+  return out;
+}
 
 function resolverError(message, code, details = {}) {
   return new StyleKernelResolverError(message, code, details);
@@ -1022,6 +1811,10 @@ function buildFacade(options, binding) {
     return contentDelegate(node, pseudoElement, options);
   }
 
+  function currentSideTables() {
+    return state.snapshot ? state.snapshot.sideTables : state.sideTables;
+  }
+
   function kernelPseudoContentResult(snap, node, wanted, pseudoElement, options) {
     const info = lookupPseudoInfo(node, wanted);
     if (!info) return null;
@@ -1435,20 +2228,121 @@ function buildFacade(options, binding) {
       return delegateContent(node, pseudoElement, options);
     },
 
-    getComputedBox() { throw unsupported('getComputedBox'); },
+    getMarginAuto(node, pseudoOrOptions) {
+      const row = rowForNodeOrPseudo(node, pseudoOrOptions);
+      if (!row) return null;
+      const auto = STYLE_V2_UNIT.autoKeyword;
+      return {
+        top: (row[STYLE_V2_WORD.MARGIN_TOP_UNIT] >>> 0) === auto,
+        right: (row[STYLE_V2_WORD.MARGIN_RIGHT_UNIT] >>> 0) === auto,
+        bottom: (row[STYLE_V2_WORD.MARGIN_BOTTOM_UNIT] >>> 0) === auto,
+        left: (row[STYLE_V2_WORD.MARGIN_LEFT_UNIT] >>> 0) === auto,
+      };
+    },
+
+    getGridStyle(node, pseudoElement) {
+      const row = rowForNodeOrPseudo(node, pseudoElement);
+      if (!row) return null;
+      const gridRow = sideRowFor(row, 'gridTracks');
+      if (!gridRow) return null;
+      return reconstructGridStyle(gridRow, row, currentSideTables());
+    },
+
+    getBackgroundLayers(node, pseudoElement) {
+      const row = rowForNodeOrPseudo(node, pseudoElement);
+      if (!row) return null;
+      return reconstructBackgroundLayers(row, currentSideTables());
+    },
+
+    getStyleShadows(node, pseudoOrOptions) {
+      const row = rowForNodeOrPseudo(node, pseudoOrOptions);
+      if (!row) return null;
+      return reconstructShadows(row, currentSideTables());
+    },
+
+    getAnimationStyle(node, pseudoElement) {
+      const row = rowForNodeOrPseudo(node, pseudoElement);
+      if (!row) return null;
+      return reconstructAnimationStyle(row, currentSideTables());
+    },
+
+    getFlexStyle(node, pseudoOrOptions) {
+      const row = rowForNodeOrPseudo(node, pseudoOrOptions);
+      if (!row) return undefined;
+      const fields = flexFieldsFromRow(row);
+      return Object.keys(fields).length > 0 ? fields : undefined;
+    },
+
+    getAlignSelf(node, pseudoOrOptions) {
+      const row = rowForNodeOrPseudo(node, pseudoOrOptions);
+      if (!row) return undefined;
+      return flexFieldsFromRow(row).alignSelf;
+    },
+
+    getAlignContent(node, pseudoOrOptions) {
+      const row = rowForNodeOrPseudo(node, pseudoOrOptions);
+      if (!row) return undefined;
+      return flexFieldsFromRow(row).alignContent;
+    },
+
+    getFlexOrder(node, pseudoOrOptions) {
+      const row = rowForNodeOrPseudo(node, pseudoOrOptions);
+      if (!row) return undefined;
+      return flexFieldsFromRow(row).order;
+    },
+
+    getAspectRatio(node, pseudoOrOptions) {
+      const row = rowForNodeOrPseudo(node, pseudoOrOptions);
+      if (!row) return undefined;
+      if ((row[STYLE_V2_WORD.ASPECT_RATIO_KIND] >>> 0) !== STYLE_V2_KIND.aspectRatio.ratio) return undefined;
+      const value = f32FromBits(row[STYLE_V2_WORD.ASPECT_RATIO_VALUE]);
+      if (!Number.isFinite(value) || value <= 0) return undefined;
+      return String(value);
+    },
+
+    getTextStyle(node, pseudoOrOptions) {
+      const row = rowForNodeOrPseudo(node, pseudoOrOptions);
+      if (!row) return undefined;
+      const out = {};
+      const fontSize = f32FromBits(row[STYLE_V2_WORD.FONT_SIZE_VALUE]);
+      if (Number.isFinite(fontSize) && fontSize >= 0) out.fontSize = fontSize;
+      const lineHeight = f32FromBits(row[STYLE_V2_WORD.LINE_HEIGHT_VALUE]);
+      if (Number.isFinite(lineHeight) && lineHeight >= 0) {
+        out.lineHeight = lineHeight;
+        out.lineHeightPx = lineHeight;
+      }
+      const letterSpacing = f32FromBits(row[V2_PAINT_LETTER_SPACING]);
+      if (Number.isFinite(letterSpacing)) out.letterSpacing = letterSpacing;
+      const fontWeight = f32FromBits(row[V2_PAINT_FONT_WEIGHT]);
+      if (Number.isFinite(fontWeight)) out.fontWeight = fontWeight;
+      const textAlign = TEXT_ALIGN_KEYWORD_BY_CODE[row[STYLE_V2_WORD.TEXT_ALIGN] >>> 0];
+      if (textAlign !== undefined) out.textAlign = textAlign;
+      const whiteSpace = WHITE_SPACE_KEYWORD_BY_CODE[row[STYLE_V2_WORD.WHITE_SPACE] >>> 0];
+      if (whiteSpace !== undefined) out.whiteSpace = whiteSpace;
+      out.wordBreak = 'normal';
+      out.overflowWrap = 'normal';
+      const extras = sideRowFor(row, 'textExtras');
+      if (extras) {
+        const fontStyle = FONT_STYLE_BY_CODE[extras.fontStyle >>> 0];
+        if (fontStyle !== undefined) out.fontStyle = fontStyle;
+        const ws = WHITE_SPACE_KEYWORD_BY_CODE[extras.whiteSpace >>> 0];
+        if (ws !== undefined) out.whiteSpace = ws;
+        const wordBreak = WORD_BREAK_BY_CODE[extras.wordBreak >>> 0];
+        if (wordBreak !== undefined) out.wordBreak = wordBreak;
+        const overflowWrap = OVERFLOW_WRAP_BY_CODE[extras.overflowWrap >>> 0];
+        if (overflowWrap !== undefined) out.overflowWrap = overflowWrap;
+      }
+      return Object.keys(out).length > 0 ? out : undefined;
+    },
+
+    getComputedBox(node, pseudoElement) {
+      const row = rowForNodeOrPseudo(node, pseudoElement);
+      if (!row) return null;
+      return reconstructComputedBox(row, currentSideTables());
+    },
+
     getBoxExtras() { throw unsupported('getBoxExtras'); },
-    getMarginAuto() { throw unsupported('getMarginAuto'); },
-    getGridStyle() { throw unsupported('getGridStyle'); },
-    getBackgroundLayers() { throw unsupported('getBackgroundLayers'); },
-    getStyleShadows() { throw unsupported('getStyleShadows'); },
-    getAnimationStyle() { throw unsupported('getAnimationStyle'); },
     getTableSpan() { throw unsupported('getTableSpan'); },
-    getTextStyle() { throw unsupported('getTextStyle'); },
-    getFlexStyle() { throw unsupported('getFlexStyle'); },
-    getAlignSelf() { throw unsupported('getAlignSelf'); },
-    getAlignContent() { throw unsupported('getAlignContent'); },
-    getFlexOrder() { throw unsupported('getFlexOrder'); },
-    getAspectRatio() { throw unsupported('getAspectRatio'); },
     getCalcLengths() { throw unsupported('getCalcLengths'); },
     getMathLengthDecomps() { throw unsupported('getMathLengthDecomps'); },
     getSideTables() { throw unsupported('getSideTables'); },

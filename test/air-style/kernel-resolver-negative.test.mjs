@@ -312,10 +312,8 @@ test('M250 unsupported resolver methods fail closed with UNSUPPORTED_METHOD', ()
   const facade = makeFacade([{ selector: '.a', declarations: { color: '#000000' } }]);
   facade.resolveTree(doc([el('div', { className: 'a' })]), { viewport: { width: 100, height: 100 } });
   const unsupported = [
-    'getComputedBox', 'getBoxExtras', 'getMarginAuto', 'getGridStyle', 'getBackgroundLayers',
-    'getStyleShadows', 'getAnimationStyle', 'getTableSpan', 'getTextStyle', 'getFlexStyle',
-    'getAlignSelf', 'getAlignContent', 'getFlexOrder', 'getAspectRatio', 'getCalcLengths',
-    'getMathLengthDecomps', 'getSideTables', 'setRules',
+    'getBoxExtras', 'getTableSpan', 'getCalcLengths', 'getMathLengthDecomps',
+    'getSideTables', 'setRules',
   ];
   for (const method of unsupported) {
     assert.equal(typeof facade[method], 'function', `${method} present`);
@@ -527,4 +525,68 @@ test('M250 lifecycle/options negatives: disposed resolver, bad resolve roots, un
       && err.code === STYLE_KERNEL_RESOLVER_ERROR.KERNEL_REQUIRED
       && /boom/.test(err.message),
   );
+});
+
+test('M309 extras-only props map to typed NODE_UNSUPPORTED row errors', () => {
+  const rules = [
+    {
+      selector: '.ok',
+      declarations: {
+        'mix-blend-mode': 'normal',
+        isolation: 'auto',
+        'text-decoration': 'none',
+        outline: 'none',
+        'border-radius': '4px',
+        'background-clip': 'content-box',
+      },
+    },
+    { selector: '.blend', declarations: { 'mix-blend-mode': 'multiply' } },
+    { selector: '.iso', declarations: { isolation: 'isolate' } },
+    { selector: '.deco', declarations: { 'text-decoration': 'underline' } },
+    { selector: '.outline', declarations: { outline: '2px solid red' } },
+    { selector: '.radius', declarations: { 'border-radius': '50%' } },
+    { selector: '.bgclip', declarations: { 'background-clip': 'text' } },
+    { selector: '.sel::selection', declarations: { color: '#ff0000' } },
+  ];
+  const facade = makeFacade(rules);
+  const ok = el('div', { className: 'ok' });
+  const badClasses = ['blend', 'iso', 'deco', 'outline', 'radius', 'bgclip'];
+  const bads = badClasses.map((className) => el('div', { className }));
+  const sel = el('div', { className: 'sel' });
+  sel.__pseudoElements = ['::selection'];
+  const root = doc([ok, ...bads, sel]);
+  const viewport = { width: 1000, height: 800 };
+
+  expectError(
+    () => facade.resolveTree(root, { viewport }),
+    STYLE_KERNEL_RESOLVER_ERROR.NODE_UNSUPPORTED,
+    'extras-only row error throws NODE_UNSUPPORTED by default',
+  );
+  const soft = facade.resolveTree(root, { viewport, allowNodeErrors: true });
+  assert.equal(soft.stylesV2.get(ok) instanceof Uint32Array, true, 'supported sibling resolves');
+  for (const node of bads) {
+    assert.equal(soft.stylesV2.get(node), null, `${node.className} maps to null row`);
+    const error = facade.getStyleRecordV2Error(node);
+    assert.ok(error, `${node.className} exposes typed row error`);
+    assert.equal(error.code, 2);
+    assert.equal(error.name, 'UNSUPPORTED');
+    assert.equal(error.errorCode, STYLE_KERNEL_RESOLVER_ERROR.NODE_UNSUPPORTED);
+    assert.equal(error.kind, 'element');
+    assert.equal(facade.getStyleRecordV2(node), null);
+    assert.equal(facade.resolveNode(node, { viewport, allowNodeErrors: true }), null);
+  }
+  assert.equal(soft.nodeErrors.length, badClasses.length + 1, 'element + pseudo row errors collected');
+  const pseudoError = facade.getStyleRecordV2Error(sel, '::selection');
+  assert.ok(pseudoError);
+  assert.equal(pseudoError.code, 2);
+  assert.equal(pseudoError.kind, 'pseudo');
+  assert.equal(pseudoError.pseudo, '::selection');
+  assert.equal(pseudoError.errorCode, STYLE_KERNEL_RESOLVER_ERROR.NODE_UNSUPPORTED);
+
+  // Defaults / no-op values resolve normally and expose getters.
+  const okOnly = makeFacade(rules);
+  const okRoot = doc([ok]);
+  okOnly.resolveTree(okRoot, { viewport });
+  assert.equal(okOnly.getStyleRecordV2(ok) instanceof Uint32Array, true);
+  assert.deepEqual(okOnly.getMarginAuto(ok), { top: false, right: false, bottom: false, left: false });
 });
