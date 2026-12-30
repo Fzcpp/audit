@@ -17,59 +17,38 @@ import {
   readStyleF32,
 } from '../air-contracts/style-contract.mjs';
 import {
-  STYLE_RECORD_V2_SCHEMA_REV_V1,
-  STYLE_RECORD_V2_SCHEMA_REV_V2,
-  STYLE_RECORD_V2_SCHEMA_REV_V3,
   STYLE_RECORD_V2_STRIDE_WORDS,
-  STYLE_V2_KIND,
-  STYLE_V2_REV0_RESERVED_WORDS,
-  STYLE_V2_REV1_DISPLAY_OVERRIDE,
-  STYLE_V2_REV1_TEXT_OVERFLOW,
-  STYLE_V2_UNIT,
-  STYLE_V2_WORD,
-  decodeStyleRecordV2Strict,
 } from '../air-contracts/style-record-v2.mjs';
-import { SIDE_TABLE_REF_WORD } from '../air-contracts/style-side-tables-core.mjs';
-import { STYLE_V2_PAINT_WORD } from '../air-style/style-record-v2-emit.mjs';
+
 import {
   OVERFLOW_WRAP_KEYWORDS,
   WHITE_SPACE_KEYWORDS,
   WORD_BREAK_KEYWORDS,
-  parseAnimationShorthand,
   parseColor,
   parseFontStyle,
   parseLength,
   parseShadowList,
-  parseTransitionShorthand,
   resolveLength,
-  serializeAnimationShorthand,
-  serializeTransitionShorthand,
   splitTopLevel,
   splitValueTokens,
 } from '../air-style/values.mjs';
-import { buildFilterState } from '../air-composite/filters.mjs';
-import { classifyLayerBlendMode, LINEAR_BLEND_MODES } from '../air-composite/group-layer.mjs';
-import { RenderContractError } from '../air-contracts/scene-validate.mjs';
 import {
-  LEGACY_DISPLAY_NAME_BY_CODE,
-  LEGACY_OVERFLOW_NAME_BY_CODE,
-  LEGACY_TEXT_ALIGN_CODE_BY_NAME,
-  LEGACY_WHITE_SPACE_CODE_BY_NAME,
+  buildFilterState,
+} from '../air-composite/filters.mjs';
+import {
+  classifyLayerBlendMode,
+  LINEAR_BLEND_MODES,
+} from '../air-composite/group-layer.mjs';
+import {
+  RenderContractError,
+} from '../air-contracts/scene-validate.mjs';
+import {
   OBJECT_FIT,
-  V2_DISPLAY_KEYWORD_SET,
-  V2_DISPLAY_NAME,
-  V2_OVERFLOW_NAME,
-  V2_TEXT_ALIGN_NAME,
-  V2_WHITE_SPACE_NAME,
   StyleRecordV2NormalizeError,
-  attachStyleV2Meta,
   backdropBlurFromFilterChain,
   clamp01,
-  clipPathFromV2Row,
   finiteOr,
   formatFontFamilyList,
-  legacyBackgroundLayersFromV2Row,
-  legacyGradientFromV2Row,
   meaningfulFontVariantNumeric,
   normalizeColor4,
   normalizeFontWeight,
@@ -78,22 +57,6 @@ import {
   normalizeStyleV2Context,
   parseFontFamilyList,
   parseFontFamilyName,
-  readV2F32,
-  v2AnimationStyleFromRow,
-  v2ClipPathsAgree,
-  v2FilterChainFromRow,
-  v2ImagesRowDecoded,
-  v2InternerValue,
-  v2NumberClose,
-  v2Rev1TransformPctFlagsFromRow,
-  v2Rev2ExtrasStyleFields,
-  v2RowState,
-  v2ShadowLayerSplit,
-  v2TextExtrasRowDecoded,
-  v2TransformCanonical,
-  v2TransformIsIdentity,
-  v2TransformOriginFromRow,
-  v2TransformRecordFromRow,
 } from './style-record-v2-normalize.mjs';
 
 import {
@@ -117,10 +80,11 @@ import {
   normalizeSides4,
   resolveSideRef,
 } from './render-plan-base.mjs';
-import { createGlyphsUnavailableError } from './render-plan-view.mjs';
+import {
+  createGlyphsUnavailableError,
+} from './render-plan-view.mjs';
 
 export { OBJECT_FIT, backdropBlurFromFilterChain, formatFontFamilyList, normalizeColor4, parseFontFamilyList, parseFontFamilyName } from './style-record-v2-normalize.mjs';
-
 
 // M1474: CSS `mix-blend-mode` / `isolation` group isolation. The accepted
 // keyword set is the 15 CSS Compositing and Blending Level 1 blend keywords
@@ -130,11 +94,9 @@ export { OBJECT_FIT, backdropBlurFromFilterChain, formatFontFamilyList, normaliz
 // (blueprint §4.5) instead of silently degrading to `normal`.
 const MIX_BLEND_GROUP_KEYWORDS = new Set(['normal', ...LINEAR_BLEND_MODES, 'plus-lighter']);
 
-
 const MIX_BLEND_STYLE_KEYS = Object.freeze(['mixBlendMode', 'mix-blend-mode', 'mix_blend_mode']);
 
 const ISOLATION_STYLE_KEYS = Object.freeze(['isolation']);
-
 
 function readKeyedPaintField(source, keys) {
   if (!source || typeof source !== 'object') return undefined;
@@ -147,7 +109,6 @@ function readKeyedPaintField(source, keys) {
   return undefined;
 }
 
-
 function normalizeMixBlendModePaint(raw) {
   if (raw === undefined || raw === null) return 'normal';
   if (typeof raw !== 'string') return raw;
@@ -155,14 +116,12 @@ function normalizeMixBlendModePaint(raw) {
   return token === '' ? 'normal' : token;
 }
 
-
 function normalizeIsolationPaint(raw) {
   if (raw === undefined || raw === null) return 'auto';
   if (typeof raw !== 'string') return raw;
   const token = raw.trim().toLowerCase();
   return token === '' ? 'auto' : token;
 }
-
 
 /**
  * Pure (M1474): whether a `mix-blend-mode` keyword is supported by the group
@@ -181,7 +140,6 @@ export function isSupportedMixBlendModeKeyword(keyword) {
   }
 }
 
-
 function describeContractValue(value) {
   try {
     if (typeof value === 'string') {
@@ -195,7 +153,6 @@ function describeContractValue(value) {
   }
 }
 
-
 function blendIsolationContractError(nodeId, field, value, reason) {
   return new RenderContractError([{
     index: null,
@@ -205,7 +162,6 @@ function blendIsolationContractError(nodeId, field, value, reason) {
     valueSummary: describeContractValue(value),
   }], 0);
 }
-
 
 export function resolveBlendIsolationForStyle(style, nodeId) {
   const rawMix = style && style.mixBlendMode !== undefined ? style.mixBlendMode : 'normal';
@@ -228,7 +184,6 @@ export function resolveBlendIsolationForStyle(style, nodeId) {
   return { mixBlendMode, isolation };
 }
 
-
 // M1461: adapt one canonical air-style `parseShadowList` layer record
 // (`{ offsetX, offsetY, blur, spread, color: { r, g, b, a }, inset }`) to the
 // runtime shadow layer shape (`{ x, y, blur, spread, color: [r, g, b, a],
@@ -250,7 +205,6 @@ export function canonicalShadowLayerToRuntimeLayer(layer) {
     inset: !!(layer && layer.inset === true),
   };
 }
-
 
 // CSS `text-shadow` declaration strings (`0 0 36px rgba(255, 203, 99, .18)`,
 // `0 0 28px rgba(...), 0 4px 0 rgba(...)`, `none`) normalize through
@@ -284,7 +238,6 @@ function parseTextShadowCssString(raw) {
   }
   return out;
 }
-
 
 // M700 (M684 F6): normalize one static `text-shadow` layer list into the
 // runtime form `[{ x, y, blur, color: [r,g,b,a] }]` (spread/inset dropped:
@@ -363,20 +316,17 @@ export function normalizeTextShadowLayers(raw) {
   return out;
 }
 
-
 const WHITE_SPACE_KEYWORD_SET = new Set(WHITE_SPACE_KEYWORDS);
 
 const WORD_BREAK_KEYWORD_SET = new Set(WORD_BREAK_KEYWORDS);
 
 const OVERFLOW_WRAP_KEYWORD_SET = new Set(OVERFLOW_WRAP_KEYWORDS);
 
-
 function normalizeBoxKeyword(value, allowed) {
   if (typeof value !== 'string') return null;
   const low = value.trim().toLowerCase();
   return allowed.has(low) ? low : null;
 }
-
 
 function normalizeBoxFontStyle(value) {
   if (typeof value !== 'string') return null;
@@ -385,7 +335,6 @@ function normalizeBoxFontStyle(value) {
   const parsed = parseFontStyle(value);
   return parsed === 'normal' || parsed === 'italic' || parsed === 'oblique' ? parsed : null;
 }
-
 
 // M184: the typography keywords stay off the normalized BoxExtras record
 // (M775/M819 contract: normalizeBoxExtras drops fontStyle/whiteSpace/
@@ -406,7 +355,6 @@ function normalizeBoxTypographyFields(raw) {
   };
 }
 
-
 function parseLineHeightValue(value, fontSize) {
   if (typeof value === 'number' && Number.isFinite(value) && value > 0) return value;
   if (typeof value === 'string') {
@@ -423,14 +371,12 @@ function parseLineHeightValue(value, fontSize) {
   return 0;
 }
 
-
 function firstDefinedValue(values) {
   for (const value of values) {
     if (value !== undefined && value !== null) return value;
   }
   return null;
 }
-
 
 function normalizeUv(raw) {
   if (!raw) return null;
@@ -451,7 +397,6 @@ function normalizeUv(raw) {
   }
   return out;
 }
-
 
 // M992: box-relative border-radius resolution. The packed StyleRecord stores
 // radius slots as plain px floats (the air-style resolver resolves `%` against
@@ -477,7 +422,6 @@ function expandRadiusQuad(tokens) {
   return tokens.slice();
 }
 
-
 function parseRadiusLengthToken(token, percentBase, lengthCtx) {
   const t = String(token).trim().toLowerCase();
   if (t === '') return null;
@@ -500,7 +444,6 @@ function parseRadiusLengthToken(token, percentBase, lengthCtx) {
   }
   return px !== null && Number.isFinite(px) ? Math.max(0, px) : null;
 }
-
 
 // Returns [[rx, ry] x TL, TR, BR, BL] in px, or null when the raw value is
 // absent/malformed (callers then fall back to the numeric radius slots).
@@ -576,7 +519,6 @@ function parseBorderRadiusRaw(raw, boxWidth, boxHeight, lengthCtx) {
   return pairs;
 }
 
-
 // Raw border-radius declaration carried by a plain style / box-extras record:
 // an explicit `radiusRaw`, else a string `borderRadius` / `border-radius` /
 // string `radius`, else the four per-corner longhands as `{ corners }`. An
@@ -599,7 +541,6 @@ function radiusRawFromStyleFields(fields) {
   if (corners.some((value) => value !== undefined && value !== null)) return { corners };
   return null;
 }
-
 
 function effectiveRadiiPair(pairs, boxWidth, boxHeight) {
   const w = Math.max(0, finiteOr(boxWidth, 0));
@@ -625,12 +566,10 @@ function effectiveRadiiPair(pairs, boxWidth, boxHeight) {
   };
 }
 
-
 export function sameRadii4(a, b) {
   return Array.isArray(a) && Array.isArray(b)
     && a[0] === b[0] && a[1] === b[1] && a[2] === b[2] && a[3] === b[3];
 }
-
 
 // M1492: full elliptical corner radii for one painted box (horizontal radius
 // + vertical radiusY). A raw declaration wins (resolved against this box),
@@ -646,7 +585,6 @@ export function resolveBoxRadii(style, rect, lengthCtx) {
   return effectiveRadiiPair(base.map((v) => [v, v]), w, h);
 }
 
-
 export function resolveStyleBackgroundImage(style, meta, resourceMap, sideTables) {
   if (meta && meta.image && meta.image.available) {
     const url = meta.image.url;
@@ -658,13 +596,11 @@ export function resolveStyleBackgroundImage(style, meta, resourceMap, sideTables
   return resolveBackgroundImage(style ? style.bgImageResId : null, resourceMap, sideTables);
 }
 
-
 function refValue(value) {
   if (value === undefined || value === null) return null;
   if (typeof value === 'number' && (!Number.isFinite(value) || value < 0 || value === AUX_NONE)) return null;
   return value;
 }
-
 
 export function defaultNormalizedStyle() {
   return {
@@ -743,9 +679,6 @@ export function defaultNormalizedStyle() {
   };
 }
 
-
-
-
 function lookupFontFamilyValue(sideTables, ref) {
   if (!sideTables || typeof sideTables !== 'object') return undefined;
   for (const key of ['fontFamilies', 'fontFamily', 'families']) {
@@ -761,7 +694,6 @@ function lookupFontFamilyValue(sideTables, ref) {
   return undefined;
 }
 
-
 // Resolves an M513 `FONT_FAMILY_STR_ID` handle through `sideTables.fontFamilies` (array/Map/get/function/object).
 export function resolveFontFamilyName(sideTables, ref) {
   if (ref === undefined || ref === null) return null;
@@ -771,7 +703,6 @@ export function resolveFontFamilyName(sideTables, ref) {
   if (value === undefined) return null;
   return parseFontFamilyName(value);
 }
-
 
 /**
  * Resolves an M513 `FONT_FAMILY_STR_ID` handle (or raw CSS string/name array) into the complete family
@@ -787,7 +718,6 @@ export function resolveFontFamilyList(sideTables, ref) {
   return parseFontFamilyList(typeof value === 'string' ? value : String(value));
 }
 
-
 /**
  * Resolves an M513 `FONT_FAMILY_STR_ID` handle (or raw CSS string/name array) into the canonical complete
  * CSS family list string (e.g. `Arial, sans-serif`). Null when unresolved/empty.
@@ -796,7 +726,6 @@ export function resolveFontFamilyCss(sideTables, ref) {
   const names = resolveFontFamilyList(sideTables, ref);
   return names && names.length > 0 ? formatFontFamilyList(names) : null;
 }
-
 
 function resolveFontFamilyInfo(sideTables, ref) {
   const empty = { name: null, list: null, css: null };
@@ -820,11 +749,9 @@ function resolveFontFamilyInfo(sideTables, ref) {
   };
 }
 
-
 function positiveFinite(value) {
   return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : null;
 }
-
 
 // Natural size for object-fit math: resource entry fields first, then the IMG host readback (`naturalWidth`).
 export function naturalSizeOf(resource, node) {
@@ -843,7 +770,6 @@ export function naturalSizeOf(resource, node) {
   return { width, height };
 }
 
-
 // One axis of CSS `object-position`: a percentage resolves against (content - concrete) so 50% centers and
 // 100% aligns the far edge; a px length offsets from the content-box start. Keywords map to 0%/50%/100%.
 function parseObjectPositionToken(token, axis) {
@@ -861,7 +787,6 @@ function parseObjectPositionToken(token, axis) {
   return match[2] === '%' || match[2] === undefined ? { percent: value / 100 } : { px: value };
 }
 
-
 function classifyObjectPositionToken(token) {
   if (token === 'left' || token === 'right') return 'x';
   if (token === 'top' || token === 'bottom') return 'y';
@@ -870,13 +795,11 @@ function classifyObjectPositionToken(token) {
   return 'unknown';
 }
 
-
 function specToOffset(spec, free) {
   const percent = spec && spec.percent !== undefined && spec.percent !== null ? spec.percent : 0;
   const px = spec && spec.px !== undefined && spec.px !== null ? spec.px : 0;
   return percent * free + px;
 }
-
 
 function offsetsFromPositionSpecs(xSpec, ySpec, contentW, contentH, concreteW, concreteH) {
   return {
@@ -884,7 +807,6 @@ function offsetsFromPositionSpecs(xSpec, ySpec, contentW, contentH, concreteW, c
     y: ySpec ? specToOffset(ySpec, contentH - concreteH) : (contentH - concreteH) / 2,
   };
 }
-
 
 // `<keyword> <offset>` group of the 3/4-value forms: the offset moves inward from the keyword edge,
 // so `right 10px` leaves a 10px gap at the right edge and `right 10%` sits 10% of the free space from it.
@@ -896,7 +818,6 @@ function keywordOffsetSpec(keyword, axis, offsetToken) {
   if (offset.percent !== undefined) return { percent: fromEnd ? 1 - offset.percent : offset.percent };
   return fromEnd ? { percent: 1, px: -offset.px } : { px: offset.px };
 }
-
 
 // CSS Values 4 §8.3 `<position-two>`: with no length/percentage both values are keywords and
 // `left`/`right` claim X while `top`/`bottom` claim Y in either order (`center left` is
@@ -928,7 +849,6 @@ function positionTwoValueSpecs(tokens) {
   if (classes[0] === 'y' || classes[1] === 'x') return null;
   return { xSpec: parseObjectPositionToken(tokens[0], 'x'), ySpec: parseObjectPositionToken(tokens[1], 'y') };
 }
-
 
 // CSS Values 4 §8.3 `<position-four>`: two `<edge keyword> <offset>` groups, one for each axis,
 // in either order; the offset moves inward from its keyword edge. `center` takes no offset and
@@ -971,7 +891,6 @@ function positionFourValueSpecs(tokens) {
   return { xSpec, ySpec };
 }
 
-
 // CSS Values 4 §8.3 `<position>` token grammar (1/2/4 values only; CSS Images 3 gives
 // `object-position` the `<position>` type, not `<bg-position>`). An unknown token anywhere
 // invalidates the whole value, as do a duplicated explicit axis and a three-value form;
@@ -988,7 +907,6 @@ function positionTokenSequenceSpecs(tokens) {
   if (tokens.length === 4) return positionFourValueSpecs(tokens);
   return null;
 }
-
 
 function objectPositionOffsets(raw, contentW, contentH, concreteW, concreteH) {
   const fallback = { x: (contentW - concreteW) / 2, y: (contentH - concreteH) / 2 };
@@ -1019,7 +937,6 @@ function objectPositionOffsets(raw, contentW, contentH, concreteW, concreteH) {
   const specs = positionTokenSequenceSpecs(tokens);
   return specs ? offsetsFromPositionSpecs(specs.xSpec, specs.ySpec, contentW, contentH, concreteW, concreteH) : fallback;
 }
-
 
 /**
  * Pure: resolve an IMG element's concrete object size, content-box offset and cropped UV for an
@@ -1088,7 +1005,6 @@ export function resolveObjectFitGeometry(input = {}) {
   };
 }
 
-
 export function normalizeFilterChain(raw) {
   // M851 r2 (P2-B): cloneExtraValue walks own keys, so a throwing accessor or a
   // Proxy entry would propagate out of normalizeStyle/emitItem and abort the
@@ -1113,7 +1029,6 @@ export function normalizeFilterChain(raw) {
   }
   return out;
 }
-
 
 const ELLIPSIS_CHAR = '…';
 
@@ -1166,7 +1081,6 @@ export function normalizeTextOverflow(raw) {
   return null;
 }
 
-
 function textOverflowFromStyleFields(source) {
   if (source === null || source === undefined || typeof source !== 'object') return null;
   try {
@@ -1191,7 +1105,6 @@ function textOverflowFromStyleFields(source) {
   return null;
 }
 
-
 function parseDecorationColorToken(token, currentColor) {
   if (typeof token !== 'string') return undefined;
   const t = token.trim();
@@ -1213,14 +1126,11 @@ function parseDecorationColorToken(token, currentColor) {
   return direct || undefined;
 }
 
-
 const DECORATION_META = Symbol('textDecorationMeta');
-
 
 function stripImportantSuffix(text) {
   return typeof text === 'string' ? text.trim().replace(/\s*!important\s*$/i, '').trim() : '';
 }
-
 
 function parseDecorationLengthToken(token, fontSize, rootFontSize, options = {}) {
   const allowNegative = options && options.allowNegative === true;
@@ -1243,7 +1153,6 @@ function parseDecorationLengthToken(token, fontSize, rootFontSize, options = {})
   return value;
 }
 
-
 function parseDecorationThicknessValue(value, fontSize, rootFontSize) {
   if (typeof value === 'string') {
     const t = stripImportantSuffix(value).toLowerCase();
@@ -1253,7 +1162,6 @@ function parseDecorationThicknessValue(value, fontSize, rootFontSize) {
   const px = parseDecorationLengthToken(value, fontSize, rootFontSize, { allowNegative: false });
   return px === null ? null : px;
 }
-
 
 function withDecorationMeta(record, meta) {
   if (!record || typeof record !== 'object') return record;
@@ -1270,7 +1178,6 @@ function withDecorationMeta(record, meta) {
   return record;
 }
 
-
 export function decorationMetaOf(record) {
   if (!record || typeof record !== 'object') return null;
   try {
@@ -1279,7 +1186,6 @@ export function decorationMetaOf(record) {
     return null;
   }
 }
-
 
 function applyDeclarationText(text, onProperty) {
   if (typeof text !== 'string' || typeof onProperty !== 'function') return;
@@ -1310,7 +1216,6 @@ function applyDeclarationText(text, onProperty) {
     onProperty(prop, stripImportantSuffix(part.slice(colon + 1)));
   }
 }
-
 
 /**
  * Pure: normalize a `text-decoration` declaration set into the runtime record
@@ -1566,7 +1471,6 @@ export function normalizeTextDecoration(raw, options = {}) {
   }
 }
 
-
 // M850: resolve the effective text-decoration record for one style-ish source set.
 // Priority order: a pre-shaped record (`source.textDecoration` object with lines) beats the
 // shorthand/longhand fields on the same source; longhands override shorthand components.
@@ -1588,7 +1492,6 @@ function textDecorationFromFields(source, fontSize, rootFontSize, baseColor) {
   }
 }
 
-
 export function cloneTextDecoration(record) {
   if (!record || typeof record !== 'object' || !Array.isArray(record.lines)) return null;
   const thickness = record.thickness === 'from-font'
@@ -1605,7 +1508,6 @@ export function cloneTextDecoration(record) {
   return withDecorationMeta(cloned, meta ? { ...meta } : null);
 }
 
-
 // M871: `::selection` style record `{ backgroundColor, color }` (either channel
 // may be null = undeclared). Platform defaults paint a semi-opaque highlight
 // behind selected glyphs; a declared `color` also recolors the glyph fill.
@@ -1613,7 +1515,6 @@ export const DEFAULT_SELECTION_STYLE = Object.freeze({
   backgroundColor: Object.freeze([0.2, 0.45, 0.85, 0.45]),
   color: null,
 });
-
 
 function selectionColorValue(value, currentColor) {
   try {
@@ -1628,7 +1529,6 @@ function selectionColorValue(value, currentColor) {
   }
 }
 
-
 export function cloneSelectionStyle(record) {
   if (!record || typeof record !== 'object' || Array.isArray(record) || ArrayBuffer.isView(record)) return null;
   try {
@@ -1642,7 +1542,6 @@ export function cloneSelectionStyle(record) {
     return null;
   }
 }
-
 
 /**
  * Pure (M871): normalize a `::selection` declaration into
@@ -1706,7 +1605,6 @@ export function normalizeSelectionStyle(raw, options = {}) {
   }
 }
 
-
 // M871: explicit selection channels on a style/extras source. Plain
 // `backgroundColor`/`color` fields are the element's own paint and never count
 // as a `::selection` declaration here; only `selectionStyle` / `'::selection'`
@@ -1731,7 +1629,6 @@ function selectionStyleFromFields(source, currentColor) {
     return null;
   }
 }
-
 
 // M871: resolve which of `raw`'s glyphs are selected. `raw.selection` carries
 // two different meanings, split first: a range array/object (`selectionRangeFromValue`
@@ -1779,11 +1676,9 @@ function selectionInfoOf(raw) {
   }
 }
 
-
 function selectionFlagValue(raw) {
   return selectionInfoOf(raw).flag;
 }
-
 
 function selectionRangeEndpoint(value) {
   if (typeof value === 'number') return Number.isFinite(value) ? Math.trunc(value) : null;
@@ -1798,7 +1693,6 @@ function selectionRangeEndpoint(value) {
   }
   return null;
 }
-
 
 // M871: normalize a host selection range (`[start, end]`, `{ start, end }`,
 // `{ startOffset, endOffset }`, `{ from, to }`, …) into `{ start, end }`
@@ -1828,7 +1722,6 @@ function selectionRangeFromValue(value) {
     return null;
   }
 }
-
 
 // M871: resolve which of a run's glyphs are selected. Explicit per-glyph flags
 // (from `normalizeGlyph`'s `selection` stamp when present) win outright
@@ -1880,7 +1773,6 @@ export function selectionFlagsForRun(run, node) {
   return glyphs.map((_, i) => i >= range.start && i < range.end);
 }
 
-
 // M871: merge consecutive selected glyphs into layout-space highlight segments
 // (same baseline row only), mirroring the decoration bar segmentation.
 export function selectionSegmentsForRun(run, flags) {
@@ -1907,7 +1799,6 @@ export function selectionSegmentsForRun(run, flags) {
   return segments;
 }
 
-
 // M850: allow soft wrapping per CSS Text 3 §5.2 (ellipsis only applies to nowrap
 // single-line text). Mirrors air-layout `allowsSoftWrap` on the normalized keyword.
 export function allowsSoftWrapKeyword(whiteSpace) {
@@ -1915,7 +1806,6 @@ export function allowsSoftWrapKeyword(whiteSpace) {
   return whiteSpace === 'normal' || whiteSpace === 'pre-wrap' || whiteSpace === 'prewrap'
     || whiteSpace === 'pre-line' || whiteSpace === 'preline' || whiteSpace === 'break-spaces';
 }
-
 
 // M851: air-style chains carry `{ type, value }` entries while air-composite
 // `buildFilterState` consumes CSS strings or `{ functions: [{ name, value }] }`
@@ -1943,7 +1833,6 @@ function filterChainEntryToCompositeFunction(entry) {
   return { name: type, value: raw };
 }
 
-
 function isIdentityFilterStep(step) {
   if (!step || typeof step !== 'object') return true;
   const matrix = step.matrix;
@@ -1956,7 +1845,6 @@ function isIdentityFilterStep(step) {
     || offset.every((v) => Number(v) === 0);
   return identity && zeroOffset;
 }
-
 
 // M851: decide whether a normalized `style.filter` chain carries paint work the
 // composite pass must apply. Identity-only and unsupported-only (`url(...)`)
@@ -1991,7 +1879,6 @@ function filterChainHasPaintWork(chain) {
   return false;
 }
 
-
 export function cloneFilterState(state) {
   if (!state || typeof state !== 'object') return null;
   const copy = { ...state };
@@ -2014,7 +1901,6 @@ export function cloneFilterState(state) {
   if (Array.isArray(state.colorOffset)) copy.colorOffset = state.colorOffset.slice();
   return copy;
 }
-
 
 /**
  * Pure (M851): build the air-composite filter state for one normalized element
@@ -2077,7 +1963,6 @@ export function buildElementFilterState(chain) {
   return cloneFilterState({ ...state, blurPx });
 }
 
-
 /**
  * Pure: normalize a `-webkit-text-stroke` side record into the runtime form
  * `{ width, color: [r,g,b,a] }` (M613/M625). Accepts the air-style resolver shape
@@ -2106,7 +1991,6 @@ export function normalizeTextStrokeRecord(raw) {
   if (color[3] <= 0) return null;
   return { width, color };
 }
-
 
 /**
  * Pure: validate + clone one transform-origin token in any producer form it reaches the plan
@@ -2170,7 +2054,6 @@ export function normalizeTransformOriginRecord(raw) {
   return out;
 }
 
-
 // True when a box-shadow / text-shadow value carries a percentage in a length
 // position (a bare `10%` token or a `calc()/clamp()/min()/max()` length
 // containing `%`). Kept (M1461) as a spec guard around air-style
@@ -2191,7 +2074,6 @@ export function shadowHasPercentageLength(text) {
   return false;
 }
 
-
 /**
  * Pure: normalize one `resolver.getBoxExtras(node)` side record into cloned, defaulted BoxExtras fields
  * (`{ objectFit, objectPosition, clipPath, filter, backdropFilter, fontVariantNumeric, animation, transition, textStroke, transformOrigin }`).
@@ -2201,13 +2083,11 @@ export function shadowHasPercentageLength(text) {
  */
 const BACKGROUND_CLIP_KEYWORDS = new Set(['border-box', 'padding-box', 'content-box', 'text']);
 
-
 export function normalizeBackgroundClip(value) {
   if (typeof value !== 'string') return null;
   const low = value.trim().toLowerCase();
   return BACKGROUND_CLIP_KEYWORDS.has(low) ? low : null;
 }
-
 
 export function normalizeTextFillColor(value) {
   if (value === null || value === undefined) return null;
@@ -2215,7 +2095,6 @@ export function normalizeTextFillColor(value) {
   if (!color) return null;
   return color.slice();
 }
-
 
 export function normalizeBoxExtras(raw, options) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
@@ -2285,11 +2164,9 @@ export function normalizeBoxExtras(raw, options) {
   };
 }
 
-
 const DEFAULT_OBJECT_FIT = 'fill';
 
 const DEFAULT_OBJECT_POSITION = '50% 50%';
-
 
 // `getBoxExtras` returns a record whenever any of the eight box-extras longhands applies and always reports
 // the resolver default `objectFit: 'fill'` / `objectPosition: '50% 50%'`. Adopt extras object-fit geometry
@@ -2300,7 +2177,6 @@ function extrasDeclaresObjectFit(box) {
   if (box.objectFit !== null && box.objectFit !== DEFAULT_OBJECT_FIT) return true;
   return box.objectPosition !== null && box.objectPosition !== DEFAULT_OBJECT_POSITION;
 }
-
 
 function mergeBoxExtrasFields(explicit, extras, options) {
   const skip = options && options.skipV2OwnedFields && typeof options.skipV2OwnedFields === 'object'
@@ -2483,7 +2359,6 @@ function mergeBoxExtrasFields(explicit, extras, options) {
   };
 }
 
-
 function explicitBoxFieldsFromStyle(s) {
   const objectPositionRaw = s.objectPosition !== undefined ? s.objectPosition : s.object_position;
   const fontVariantRaw = s.fontVariantNumeric !== undefined ? s.fontVariantNumeric : s.font_variant_numeric;
@@ -2549,7 +2424,6 @@ function explicitBoxFieldsFromStyle(s) {
   };
 }
 
-
 function v2RecordWordsEqual(a, b) {
   if (a === b) return true;
   if (!(a instanceof Uint32Array) || !(b instanceof Uint32Array) || a.length !== b.length) return false;
@@ -2558,7 +2432,6 @@ function v2RecordWordsEqual(a, b) {
   }
   return true;
 }
-
 
 // S6-4a / M240: v2-only normalization has no clip-geometry slot; the computed
 // resolvedClipPath/clipBox pair still rides on the raw extras channel and is
@@ -2593,7 +2466,6 @@ function mergeV2ClipGeometry(style, extras) {
   return style;
 }
 
-
 // M308 (W3.5 S1): a 128-word StyleRecord v2 row passed as `raw` (kernel-mode
 // styleOf returns the v2 row directly) normalizes through the v2-only path
 // with record=null. An explicit v2 context may only contribute its tables; if
@@ -2609,7 +2481,6 @@ function normalizeStyleV2RowRaw(rawRow, v2) {
   }
   return normalizeStyleRecordV2Only({ words: rawRow, tables: v2ctx ? v2ctx.tables : null });
 }
-
 
 export function normalizeStyle(raw, sideTables, extras, v2) {
   if (raw instanceof Uint32Array && raw.length >= STYLE_RECORD_V2_STRIDE_WORDS) {
@@ -2842,7 +2713,6 @@ export function normalizeStyle(raw, sideTables, extras, v2) {
   };
 }
 
-
 /** Pure: normalize a viewport descriptor; scroll offsets default to 0 and are subtracted from layout coords. */
 export function normalizeViewport(raw) {
   const v = raw && typeof raw === 'object' ? raw : {};
@@ -2854,7 +2724,6 @@ export function normalizeViewport(raw) {
     dpr: finiteOr(v.dpr, 1),
   };
 }
-
 
 function normalizeShadowLayer(raw) {
   if (!raw || typeof raw !== 'object') return null;
@@ -2880,7 +2749,6 @@ function normalizeShadowLayer(raw) {
   return out;
 }
 
-
 function normalizeShadowLayers(list) {
   const out = [];
   if (!Array.isArray(list)) return out;
@@ -2890,7 +2758,6 @@ function normalizeShadowLayers(list) {
   }
   return out;
 }
-
 
 /**
  * Normalize a shadow side-table entry into a list of layers. Accepts:
@@ -2902,7 +2769,6 @@ function normalizeShadowLayers(list) {
 function normalizeShadows(raw) {
   return normalizeBoxShadows(raw);
 }
-
 
 // M992: box-shadow layers only. A grouped side-table entry
 // (`{ boxShadow, textShadow }` — the resolver interns both lists under ONE
@@ -2936,7 +2802,6 @@ export function normalizeBoxShadows(raw) {
   return single ? [single] : [];
 }
 
-
 // M992: text-shadow layers only (the mirror of normalizeBoxShadows): a
 // grouped entry yields its `textShadow` half; box layers never leak in.
 function normalizeTextShadowsGrouped(raw) {
@@ -2949,7 +2814,6 @@ function normalizeTextShadowsGrouped(raw) {
   }
   return normalizeTextShadowLayers(raw);
 }
-
 
 function resolveBackgroundImage(ref, resourceMap, sideTables) {
   if (ref === null || ref === undefined) return null;
@@ -2972,7 +2836,6 @@ function resolveBackgroundImage(ref, resourceMap, sideTables) {
   }
   return null;
 }
-
 
 function normalizeResource(raw, key) {
   if (typeof raw === 'number' && Number.isFinite(raw)) {
@@ -3000,7 +2863,6 @@ function normalizeResource(raw, key) {
   };
 }
 
-
 export function resolveResource(resourceMap, key) {
   if (!resourceMap || key === null || key === undefined) return null;
   if (key && typeof key === 'object') {
@@ -3023,9 +2885,7 @@ export function resolveResource(resourceMap, key) {
   return normalizeResource(raw, key);
 }
 
-
 const TEXT_PAINT_EPS = 0.01;
-
 
 // M850/M1439: cut one normalized run's glyphs at a layout-space right edge (the ellipsized layout
 // line's content right edge), mirroring M740's fit rule: the painted text is the longest prefix whose
@@ -3213,7 +3073,6 @@ export function truncateRunGlyphs(run, rightEdge, resolveEllipsis, ellipsisText)
   };
 }
 
-
 // M850: decoration geometry for one run. Returns layout-space bars
 // `{ rect: {x,y,w,h}, line, style, thickness }` (blink paints nothing; wavy
 // paints a basic zigzag band of alternating half-wavelength bars offset by
@@ -3294,12 +3153,10 @@ export function textDecorationBars(record, glyphs, fontSize) {
   return bars;
 }
 
-
 // M850: resolve the decoration record for one paint level. An explicitly carried raw value
 // (glyph/run) wins outright (normalizing to null = declared none, no fallback); otherwise
 // the style's normalized record, otherwise the inherited ancestor record.
 const NONE_DECORATION = Object.freeze({ lines: Object.freeze([]) });
-
 
 export function resolveDecorationForPaint(rawValue, styleRecord, fontSize, rootFontSize, fallbackColor, inheritedRecord) {
   try {
@@ -3320,7 +3177,6 @@ export function resolveDecorationForPaint(rawValue, styleRecord, fontSize, rootF
   return cloneTextDecoration(inheritedRecord);
 }
 
-
 function codePointLength(text) {
   let count = 0;
   for (let i = 0; i < text.length; i++) {
@@ -3333,7 +3189,6 @@ function codePointLength(text) {
   }
   return count;
 }
-
 
 // M850: raw `text-decoration` declaration value carried by a glyph/run record (shorthand
 // string, pre-shaped record, or longhand fields ride along on the record itself).
@@ -3357,7 +3212,6 @@ function textDecorationSourceValue(raw) {
   return undefined;
 }
 
-
 function selectionFlagOf(raw) {
   // M871: carry the declared selected flag onto the normalized glyph so the
   // text paint can split runs into highlight segments; undefined = undeclared.
@@ -3365,7 +3219,6 @@ function selectionFlagOf(raw) {
   // is applied as a run/node range, never as a per-glyph truth.
   return selectionFlagValue(raw);
 }
-
 
 function normalizeGlyph(raw) {
   if (!raw || typeof raw !== 'object') return null;
@@ -3411,7 +3264,6 @@ function normalizeGlyph(raw) {
   };
 }
 
-
 function boundsOfGlyphs(glyphs) {
   let minX = Infinity;
   let minY = Infinity;
@@ -3427,7 +3279,6 @@ function boundsOfGlyphs(glyphs) {
   return { x: minX, y: minY, w: maxX - minX, h: maxY - minY };
 }
 
-
 function looksLikeGlyphEntry(value) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
   if (value.text !== undefined || value.glyphs !== undefined || value.runs !== undefined) return false;
@@ -3435,7 +3286,6 @@ function looksLikeGlyphEntry(value) {
   return value.rect !== undefined || value.x !== undefined || value.uvs !== undefined || value.glyphUvs !== undefined
     || value.uv !== undefined || value.u0 !== undefined || value.page !== undefined || value.pageIndex !== undefined;
 }
-
 
 // Converts an M514 `layoutText(options)` result (`{ lines: [{ y, height, glyphs: [{ x, advancePx }] }], rect }`)
 // into normalized runs positioned relative to the layout box origin. Only glyphs carrying explicit atlas UVs
@@ -3446,11 +3296,9 @@ export function glyphCodePointOf(g) {
   return undefined;
 }
 
-
 function isWhitespaceCodePoint(cp) {
   return cp === 9 || cp === 10 || cp === 13 || cp === 32 || cp === 0xa0;
 }
-
 
 function textRunsFromLayoutLines(node, raw, fallbackRect) {
   const lines = raw.lines;
@@ -3556,7 +3404,6 @@ function textRunsFromLayoutLines(node, raw, fallbackRect) {
   }];
 }
 
-
 // M871: the run-level selection declaration for one raw run record, in the
 // normalized shape paint resolves: the parsed range when one is declared
 // (via `selectionRange` / `selectedRange` / a range-valued `selection`), else
@@ -3569,7 +3416,6 @@ function runSelectionFields(raw) {
     ...(info.flag !== undefined ? { selection: info.flag } : null),
   };
 }
-
 
 export function normalizeTextRuns(node, raw, fallbackRect) {
   if (raw === null || raw === undefined) return [];

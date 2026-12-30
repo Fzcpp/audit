@@ -1311,3 +1311,53 @@ test('M369 v2-only rev2: schema rev 2 rows are accepted and emitted rev2 extras 
     sideTablesV2: context.tables,
   }));
 });
+
+
+test('S6-4a buildRenderPlan consumes raw v2 rows from styleOf without styleRecordV2SideTables and fails closed on invalid rows', () => {
+  const node = el('div', { className: 'solidred' });
+  const root = doc([node]);
+  const resolver = new StyleResolver();
+  resolver.setRules([{ selector: '.solidred', declarations: { width: '40px', height: '30px', 'background-color': 'rgb(255, 0, 0)' } }]);
+  resolver.resolveTree(root, { viewport: VP });
+  const words = resolver.getStyleRecordV2(node);
+  assert.ok(isStyleRecordV2Row(words), 'resolver produced a 128-word v2 row');
+  const layoutOf = () => ({ x: 0, y: 0, width: 40, height: 30 });
+
+  const plan = buildRenderPlan({
+    root: node,
+    styleOf: () => words,
+    layoutOf,
+    viewport: VP,
+  });
+  const bg = plan.items.find((i) => i.nodeId === node.nodeId && i.role === 'background');
+  assert.ok(bg, 'raw v2 row from styleOf paints its background without styleRecordV2SideTables');
+  assert.deepEqual(bg.color.map((c) => Math.round(c * 1000) / 1000), [1, 0, 0, 1]);
+
+  const invalid = new Uint32Array(words);
+  invalid[0] = 4;
+  assert.throws(
+    () => buildRenderPlan({
+      root: node,
+      styleOf: () => invalid,
+      layoutOf,
+      viewport: VP,
+    }),
+    (err) => Boolean(err && err.code === 'INVALID_STYLE_RECORD_V2'),
+    'invalid raw v2 row from styleOf fails closed typed instead of silently painting defaults',
+  );
+
+  const pseudoPlan = buildRenderPlan({
+    root: node,
+    styleOf: () => null,
+    layoutOf,
+    viewport: VP,
+    pseudoElements: [{
+      originNode: node,
+      pseudo: '::before',
+      content: 'x',
+      style: words,
+      layoutBox: { x: 0, y: 0, w: 20, h: 10 },
+    }],
+  });
+  assert.ok(Array.isArray(pseudoPlan.items), 'pseudo raw v2 style without v2 side tables normalizes without throwing');
+});

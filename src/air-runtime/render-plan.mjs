@@ -557,7 +557,6 @@ import {
   OVERFLOW,
   VISIBILITY,
 } from '../air-contracts/style-contract.mjs';
-import { STYLE_RECORD_V2_STRIDE_WORDS } from '../air-contracts/style-record-v2.mjs';
 import {
   decodeRowOverrides,
   encodeKey1Keyframes,
@@ -2401,7 +2400,7 @@ export function buildRenderPlan(input = {}) {
         v2 = { words: raw, tables: planV2Tables };
       }
       const normalized = (raw && typeof raw === 'object') || v2 !== null
-        ? normalizeStyle(v2 !== null || isStyleRecord(raw) ? null : raw, sideTables, extras, v2)
+        ? normalizeStyle(isStyleRecordV2Row(raw) ? raw : (v2 !== null || isStyleRecord(raw) ? null : raw), sideTables, extras, v2)
         : null;
       styleCache.set(node, normalized);
       return normalized;
@@ -2413,7 +2412,7 @@ export function buildRenderPlan(input = {}) {
       v2 = { words: raw, tables: planV2Tables };
     }
     return (raw && typeof raw === 'object') || v2 !== null
-      ? normalizeStyle(v2 !== null || isStyleRecord(raw) ? null : raw, sideTables, extras, v2)
+      ? normalizeStyle(isStyleRecordV2Row(raw) ? raw : (v2 !== null || isStyleRecord(raw) ? null : raw), sideTables, extras, v2)
       : null;
   }
 
@@ -3474,7 +3473,7 @@ export function buildRenderPlan(input = {}) {
     if (v2Pseudo === null && planV2Tables && isStyleRecordV2Row(entry.rawStyle)) {
       v2Pseudo = { words: entry.rawStyle, tables: planV2Tables };
     }
-    entry.normalizedStyle = normalizeStyle(v2Pseudo !== null || isStyleRecord(entry.rawStyle) ? null : entry.rawStyle, sideTables, extras, v2Pseudo);
+    entry.normalizedStyle = normalizeStyle(isStyleRecordV2Row(entry.rawStyle) ? entry.rawStyle : (v2Pseudo !== null || isStyleRecord(entry.rawStyle) ? null : entry.rawStyle), sideTables, extras, v2Pseudo);
     if (Array.isArray(entry.backgroundLayers)) {
       const nextStyle = copyStyleV2Meta(entry.normalizedStyle, { ...entry.normalizedStyle, backgroundLayers: entry.backgroundLayers });
       const meta = styleV2MetaOf(nextStyle);
