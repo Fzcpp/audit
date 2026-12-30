@@ -9055,7 +9055,10 @@ export function buildRenderPlan(input = {}) {
         // side tables + KEY1 keyframes and has no viewport/rootFontSize or
         // per-record pause-elapsed parameters; `recordElapsedMs` /
         // `__pauseElapsedOverride` stay runtime-side pause bookkeeping only
-        // (documented migration gap, no JS fallback sampler here).
+        // (documented migration gap, no JS fallback sampler here). The
+        // kernel-mode host sampler (`host-animation-sampler.mjs`) carries
+        // `recordElapsedMs` as ANC1 pause entries; the runtime still encodes
+        // per-element creation origins as animation-delay for this JS path.
         let v2SampleContext = styleRecordV2ForNode(originNode, pseudo);
         if (v2SampleContext === null && planV2Tables && originNode && typeof originNode === 'object') {
           let sampleRaw = null;

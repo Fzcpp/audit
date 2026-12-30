@@ -128,6 +128,11 @@ import {
 import {
   createSideTables,
   SIDE_TABLE_KIND,
+  SIDE_V2_ANIMATION_DIRECTION,
+  SIDE_V2_ANIMATION_ENTRY_KIND,
+  SIDE_V2_FILL_MODE,
+  SIDE_V2_ITERATION_KIND,
+  SIDE_V2_PLAY_STATE,
 } from '../air-contracts/style-side-tables-core.mjs';
 import {
   STYLE_RECORD_V2_STRIDE_WORDS,
@@ -2978,6 +2983,148 @@ function parseTransitionEasing(timing) {
   return linearEasingFields();
 }
 
+const ANIMATION_DIRECTION_CODES = Object.freeze({
+  normal: SIDE_V2_ANIMATION_DIRECTION.normal,
+  reverse: SIDE_V2_ANIMATION_DIRECTION.reverse,
+  alternate: SIDE_V2_ANIMATION_DIRECTION.alternate,
+  'alternate-reverse': SIDE_V2_ANIMATION_DIRECTION.alternateReverse,
+});
+
+const ANIMATION_FILL_MODE_CODES = Object.freeze({
+  none: SIDE_V2_FILL_MODE.none,
+  forwards: SIDE_V2_FILL_MODE.forwards,
+  backwards: SIDE_V2_FILL_MODE.backwards,
+  both: SIDE_V2_FILL_MODE.both,
+});
+
+const ANIMATION_PLAY_STATE_CODES = Object.freeze({
+  running: SIDE_V2_PLAY_STATE.running,
+  paused: SIDE_V2_PLAY_STATE.paused,
+});
+
+function keywordCode(raw, table) {
+  if (raw === undefined || raw === null) return undefined;
+  if (typeof raw !== 'string') return undefined;
+  return table[raw.trim().toLowerCase()];
+}
+
+function animationRecordEntry(record, internString) {
+  if (!isObjectLike(record) || Array.isArray(record)) return null;
+  const nameRaw = readProp(record, 'name').value;
+  let keyframesRef = 0;
+  if (typeof nameRaw === 'string') {
+    const trimmed = nameRaw.trim();
+    if (trimmed !== '' && trimmed.toLowerCase() !== 'none') keyframesRef = internString(trimmed);
+  } else if (nameRaw !== undefined && nameRaw !== null) {
+    return null;
+  }
+  const durationRaw = Number(readProp(record, 'duration').value === undefined ? 0 : readProp(record, 'duration').value);
+  const delayRaw = Number(readProp(record, 'delay').value === undefined ? 0 : readProp(record, 'delay').value);
+  if (!Number.isFinite(durationRaw) || durationRaw < 0 || !Number.isFinite(delayRaw)) return null;
+  const iterationRaw = readProp(record, 'iterationCount').value;
+  let iterationKind = SIDE_V2_ITERATION_KIND.finite;
+  let iterationCount = 1;
+  if (typeof iterationRaw === 'string' && iterationRaw.trim().toLowerCase() === 'infinite') {
+    iterationKind = SIDE_V2_ITERATION_KIND.infinite;
+    iterationCount = 0;
+  } else if (iterationRaw === undefined || iterationRaw === null) {
+    iterationCount = 1;
+  } else {
+    const n = Number(iterationRaw);
+    if (!Number.isFinite(n) || !(n > 0)) return null;
+    iterationCount = Math.fround(n);
+  }
+  const direction = keywordCode(readProp(record, 'direction').value, ANIMATION_DIRECTION_CODES)
+    ?? SIDE_V2_ANIMATION_DIRECTION.normal;
+  const fillMode = keywordCode(readProp(record, 'fillMode').value, ANIMATION_FILL_MODE_CODES)
+    ?? SIDE_V2_FILL_MODE.none;
+  const playState = keywordCode(readProp(record, 'playState').value, ANIMATION_PLAY_STATE_CODES)
+    ?? SIDE_V2_PLAY_STATE.running;
+  const timingRaw = readProp(record, 'timingFunction').value;
+  const timing = typeof timingRaw === 'string' && timingRaw.trim() ? timingRaw.trim() : 'ease';
+  return {
+    entryKind: SIDE_V2_ANIMATION_ENTRY_KIND.animation,
+    keyframesRef,
+    propertyId: 0,
+    duration: Math.fround(durationRaw),
+    delay: Math.fround(delayRaw),
+    ...parseTransitionEasing(timing),
+    iterationKind,
+    iterationCount,
+    direction,
+    fillMode,
+    playState,
+    easingStops: [],
+  };
+}
+
+function transitionRecordEntry(record, internString) {
+  if (!isObjectLike(record) || Array.isArray(record)) return null;
+  const rawProperty = readProp(record, 'property').value;
+  const propertyRaw = rawProperty === undefined || rawProperty === null ? 'all' : rawProperty;
+  if (typeof propertyRaw !== 'string') return null;
+  const property = propertyRaw.trim();
+  if (property === '') return null;
+  const propertyKey = property.toLowerCase();
+  if (propertyKey === 'none') return null;
+  const durationRaw = Number(readProp(record, 'duration').value === undefined ? 0 : readProp(record, 'duration').value);
+  const delayRaw = Number(readProp(record, 'delay').value === undefined ? 0 : readProp(record, 'delay').value);
+  if (!Number.isFinite(durationRaw) || durationRaw < 0 || !Number.isFinite(delayRaw)) return null;
+  const timingRaw = readProp(record, 'timingFunction').value;
+  const timing = typeof timingRaw === 'string' && timingRaw.trim() ? timingRaw.trim() : 'ease';
+  return {
+    entryKind: SIDE_V2_ANIMATION_ENTRY_KIND.transition,
+    keyframesRef: 0,
+    propertyId: internString(propertyKey),
+    duration: Math.fround(durationRaw > 0 ? durationRaw : 0),
+    delay: Math.fround(delayRaw),
+    ...parseTransitionEasing(timing),
+    iterationKind: SIDE_V2_ITERATION_KIND.unset,
+    iterationCount: 0,
+    direction: SIDE_V2_ANIMATION_DIRECTION.unset,
+    fillMode: SIDE_V2_FILL_MODE.unset,
+    playState: SIDE_V2_PLAY_STATE.unset,
+    easingStops: [],
+  };
+}
+
+/**
+ * Synthesize one UST1 `animations` side-table row from structured animation /
+ * transition records (the `v2AnimationStyleFromRow` / resolver
+ * `getAnimationStyle()` shape: `{ animations?: [...], transitions?: [...] }`).
+ * Animation entries (kind 1) are emitted first in record order, then
+ * transition entries (kind 2); `internString(text)` returns a 1-based UST1
+ * string-pool id for keyframe names and transition properties. Returns
+ * `{ entries }` or null when no valid record produces an entry. Malformed
+ * records are skipped (matching the JS path's record resolution), never
+ * coerced into a partial row.
+ */
+export function buildAnimationsRowEntries(animationStyle, internString) {
+  if (!isObjectLike(animationStyle) || Array.isArray(animationStyle)) return null;
+  if (typeof internString !== 'function') {
+    throw invalidInputError('buildAnimationsRowEntries requires an internString(text) function');
+  }
+  const entries = [];
+  const animationsRaw = readProp(animationStyle, 'animations').value;
+  if (animationsRaw !== null && animationsRaw !== undefined) {
+    const list = Array.isArray(animationsRaw) ? animationsRaw : [animationsRaw];
+    for (const record of list) {
+      const entry = animationRecordEntry(record, internString);
+      if (entry !== null) entries.push(entry);
+    }
+  }
+  const transitionsRaw = readProp(animationStyle, 'transitions').value;
+  if (transitionsRaw !== null && transitionsRaw !== undefined) {
+    const list = Array.isArray(transitionsRaw) ? transitionsRaw : [transitionsRaw];
+    for (const record of list) {
+      const entry = transitionRecordEntry(record, internString);
+      if (entry !== null) entries.push(entry);
+    }
+  }
+  if (entries.length === 0) return null;
+  return { entries };
+}
+
 function unsetLengthToken() {
   return { unit: 0, value: 0, pxTerm: 0 };
 }
@@ -3051,36 +3198,8 @@ function buildTransitionInputs(computedInput, transitionRecords) {
   const entries = [];
   const records = Array.isArray(transitionRecords) ? transitionRecords : [];
   for (const record of records) {
-    if (!isObjectLike(record) || Array.isArray(record)) continue;
-    const rawProperty = record.property === undefined || record.property === null ? 'all' : record.property;
-    if (typeof rawProperty !== 'string') continue;
-    const property = rawProperty.trim();
-    if (property === '') continue;
-    const propertyKey = property.toLowerCase();
-    if (propertyKey === 'none') continue;
-    const propertyId = intern(propertyKey);
-    const durationRaw = Number(record.duration === undefined ? 0 : record.duration);
-    const delayRaw = Number(record.delay === undefined ? 0 : record.delay);
-    const duration = Number.isFinite(durationRaw) && durationRaw > 0 ? Math.fround(durationRaw) : 0;
-    const delay = Number.isFinite(delayRaw) ? Math.fround(delayRaw) : 0;
-    const timingRaw = typeof record.timingFunction === 'string' && record.timingFunction.trim()
-      ? record.timingFunction.trim()
-      : 'ease';
-    const easing = parseTransitionEasing(timingRaw);
-    entries.push({
-      entryKind: 2,
-      keyframesRef: 0,
-      propertyId,
-      duration: Number.isFinite(duration) ? duration : 0,
-      delay: Number.isFinite(delay) ? delay : 0,
-      ...easing,
-      iterationKind: 0,
-      iterationCount: 0,
-      direction: 0,
-      fillMode: 0,
-      playState: 0,
-      easingStops: [],
-    });
+    const entry = transitionRecordEntry(record, intern);
+    if (entry !== null) entries.push(entry);
   }
   if (entries.length > 0) {
     tables.animations = [{ entries }];
