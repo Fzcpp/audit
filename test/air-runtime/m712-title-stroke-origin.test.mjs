@@ -270,8 +270,11 @@ test('M712: pseudo-element paint carries the origin token too (extrasItemFields 
 
 test('M712: render-plan source stays LF-clean and free of node: imports (hygiene)', () => {
   const source = readFileSync(new URL('../../src/air-runtime/render-plan.mjs', import.meta.url), 'utf8');
+  const packSource = readFileSync(new URL('../../src/air-runtime/render-plan-pack.mjs', import.meta.url), 'utf8');
   assert.equal(source.includes('\r\n'), false, 'render-plan.mjs must stay LF');
+  assert.equal(packSource.includes('\r\n'), false, 'render-plan-pack.mjs must stay LF');
   assert.equal(/from\s+['"]node:/.test(source), false, 'render-plan.mjs must not import node: builtins');
+  assert.equal(/from\s+['"]node:/.test(packSource), false, 'render-plan-pack.mjs must not import node: builtins');
   assert.ok(source.includes('normalizeTransformOriginRecord'), 'origin normalizer must live in render-plan.mjs');
-  assert.ok(source.includes('aMatLoc2: [matrix[4], matrix[5], originPx[0], originPx[1]]'), 'pack path must emit resolved origin slots');
+  assert.ok(packSource.includes('aMatLoc2: [matrix[4], matrix[5], originPx[0], originPx[1]]'), 'pack path must emit resolved origin slots');
 });
