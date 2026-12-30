@@ -845,12 +845,12 @@ test('M251 v3 expected tables: core-gate 172+3=175, verify-wasm 172+3=175, caps 
   assert.equal(VERIFY_ABI_PROFILES[3].capabilities, 0x1ffe);
   assert.equal(resolveVerifyProfile(3).abiVersion, 3);
   assert.equal(resolveVerifyProfile(4).abiVersion, 4);
-  // M418/M439: verify-wasm profile 5 exists (230 functions / 0xfffffe);
+  // M418/M439/M456: verify-wasm profile 5 exists (239 functions / 0x3fffffe);
   // 6+ fails.
   assert.equal(resolveVerifyProfile(5).abiVersion, 5);
-  assert.equal(VERIFY_ABI_PROFILES[5].capabilities, 0xfffffe);
-  assert.equal(VERIFY_ABI_PROFILES[5].functionCount, 230);
-  assert.equal(VERIFY_ABI_PROFILES[5].exportCount, 233);
+  assert.equal(VERIFY_ABI_PROFILES[5].capabilities, 0x3fffffe);
+  assert.equal(VERIFY_ABI_PROFILES[5].functionCount, 239);
+  assert.equal(VERIFY_ABI_PROFILES[5].exportCount, 242);
   assert.throws(() => resolveVerifyProfile(6), /ABI profile/);
 
   // v3 is strictly additive over v2: 16 added names (7 arena + 4 layout +

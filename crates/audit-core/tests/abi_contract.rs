@@ -16,9 +16,10 @@ use audit_core::{arena_handoff, CAP_ARENA_HANDOFF};
 use audit_core::{CAP_RENDER_FILTERS_GROUPS, CAP_RENDER_RESOURCES};
 #[cfg(feature = "abi-v5")]
 use audit_core::{
-    CAP_FONT_ATLAS_PLAN, CAP_LAYOUT_TEXT, CAP_RENDER_BG_GEOMETRY, CAP_RENDER_FILTER_MATRIX,
-    CAP_RENDER_GEOM_CLIP, CAP_RENDER_S2F_CONTEXT, CAP_RENDER_S2I_INSTANCE_RANGE,
-    CAP_STYLE_SELECTOR_PARSE, CAP_SVG_QUERY,
+    CAP_FONT_ATLAS_PLAN, CAP_LAYOUT_STICKY_V1, CAP_LAYOUT_TEXT, CAP_RENDER_BG_GEOMETRY,
+    CAP_RENDER_FILTER_MATRIX, CAP_RENDER_GEOM_CLIP, CAP_RENDER_S2F_CONTEXT,
+    CAP_RENDER_S2I_INSTANCE_RANGE, CAP_STYLE_SELECTOR_PARSE, CAP_STYLE_SELECTOR_QUERY,
+    CAP_SVG_QUERY,
 };
 
 const ABI_MD: &str = include_str!("../ABI.md");
@@ -54,7 +55,9 @@ fn all_contract_exports() -> Vec<&'static str> {
     #[cfg(feature = "abi-v5")]
     names.retain(|name| {
         !ABI_V5_ADDED_LAYOUT_EXPORTS.contains(name)
+            && !ABI_V5_ADDED_LAYOUT_STICKY_EXPORTS.contains(name)
             && !ABI_V5_ADDED_STYLE_EXPORTS.contains(name)
+            && !ABI_V5_ADDED_STYLE_QUERY_EXPORTS.contains(name)
             && !ABI_V5_ADDED_RENDER_EXPORTS.contains(name)
             && !ABI_V5_ADDED_SVG_EXPORTS.contains(name)
             && !ABI_V5_ADDED_FONT_EXPORTS.contains(name)
@@ -305,7 +308,7 @@ fn abi_md_mentions_only_known_export_identifiers() {
             if token.starts_with(prefix) && token.len() > prefix.len() {
                 assert!(
                     known.contains(token),
-                    "ABI.md mentions export-like identifier `{token}` outside the 230-function v1+v2+v3+v4+v5 contract"
+                    "ABI.md mentions export-like identifier `{token}` outside the 239-function v1+v2+v3+v4+v5 contract"
                 );
                 break;
             }
@@ -1883,24 +1886,29 @@ mod abi_v4_linked {
 }
 
 // ---------------------------------------------------------------------------
-// Core ABI v5 expected tables (M396; M439 aggregates render abi-v10). One
-// aggregated profile enabling every default-off kernel feature slice on top
-// of v4:
+// Core ABI v5 expected tables (M396; M439 aggregates render abi-v10; M456
+// adds layout sticky-v1 and style selector-query). One aggregated profile
+// enabling every default-off kernel feature slice on top of v4:
 //   render 88 = 73 v4 + 4 S2f render abi-v6 + 3 S2i Stage B render abi-v7 +
 //     2 GEOM-1 clip render abi-v8 + 3 COMP-1 filter-matrix render abi-v9 +
 //     3 GEOM-2 bg-geometry render abi-v10;
-//   layout 49 = 44 v3 + 5 text-layout-v1 (air_layout_text_*);
-//   style 28 = 20 v4 + 8 selector-parse (air_style_selector_*);
+//   layout 53 = 44 v3 + 5 text-layout-v1 (air_layout_text_*) + 4 sticky-v1
+//     (air_layout_sticky_set_scroll / _disp_count / _disp_ptr /
+//     _disp_stride_u32);
+//   style 33 = 20 v4 + 8 selector-parse (air_style_selector_*) + 5
+//     selector-query (air_style_selector_query_*);
 //   svg 15 = 9 + 6 svg-query (air_svg_query_*);
 //   font 18 = 15 + 3 atlas-plan (fs_atlas_plan*).
-// Exact single surface (no optional group): 230 function exports = core 2 +
-// arena 7 + layout 49 + style 28 + render 88 + font 18 + hit 11 + svg 15 +
-// anim 12; + memory / __data_end / __heap_base = 233 exports.
-// caps 0xfffffe (bits 1..23): bit 15 CAP_RENDER_S2F_CONTEXT 0x8000, bit 16
+// Exact single surface (no optional group): 239 function exports = core 2 +
+// arena 7 + layout 53 + style 33 + render 88 + font 18 + hit 11 + svg 15 +
+// anim 12; + memory / __data_end / __heap_base = 242 exports.
+// caps 0x3fffffe (bits 1..25): bit 15 CAP_RENDER_S2F_CONTEXT 0x8000, bit 16
 // CAP_RENDER_S2I_INSTANCE_RANGE 0x10000, bit 17 CAP_RENDER_GEOM_CLIP 0x20000,
 // bit 18 CAP_LAYOUT_TEXT 0x40000, bit 19 CAP_STYLE_SELECTOR_PARSE 0x80000,
 // bit 20 CAP_SVG_QUERY 0x100000, bit 21 CAP_FONT_ATLAS_PLAN 0x200000, bit 22
-// CAP_RENDER_FILTER_MATRIX 0x400000, bit 23 CAP_RENDER_BG_GEOMETRY 0x800000.
+// CAP_RENDER_FILTER_MATRIX 0x400000, bit 23 CAP_RENDER_BG_GEOMETRY 0x800000,
+// bit 24 CAP_LAYOUT_STICKY_V1 0x1000000, bit 25 CAP_STYLE_SELECTOR_QUERY
+// 0x2000000.
 // ---------------------------------------------------------------------------
 
 const ABI_V5_ADDED_LAYOUT_EXPORTS: [&str; 5] = [
@@ -1909,6 +1917,13 @@ const ABI_V5_ADDED_LAYOUT_EXPORTS: [&str; 5] = [
     "air_layout_text_cluster_boundaries",
     "air_layout_text_kinsoku_intervals",
     "air_layout_text_measure",
+];
+
+const ABI_V5_ADDED_LAYOUT_STICKY_EXPORTS: [&str; 4] = [
+    "air_layout_sticky_disp_count",
+    "air_layout_sticky_disp_ptr",
+    "air_layout_sticky_disp_stride_u32",
+    "air_layout_sticky_set_scroll",
 ];
 
 const ABI_V5_ADDED_STYLE_EXPORTS: [&str; 8] = [
@@ -1920,6 +1935,14 @@ const ABI_V5_ADDED_STYLE_EXPORTS: [&str; 8] = [
     "air_style_selector_parse",
     "air_style_selector_program_len",
     "air_style_selector_program_ptr",
+];
+
+const ABI_V5_ADDED_STYLE_QUERY_EXPORTS: [&str; 5] = [
+    "air_style_selector_query",
+    "air_style_selector_query_abi_version",
+    "air_style_selector_query_program_ensure",
+    "air_style_selector_query_result_count",
+    "air_style_selector_query_result_ptr",
 ];
 
 const ABI_V5_ADDED_RENDER_EXPORTS: [&str; 15] = [
@@ -1964,14 +1987,18 @@ const ABI_V5_CAP_SVG_QUERY: u32 = 0x100000;
 const ABI_V5_CAP_FONT_ATLAS_PLAN: u32 = 0x200000;
 const ABI_V5_CAP_RENDER_FILTER_MATRIX: u32 = 0x400000;
 const ABI_V5_CAP_RENDER_BG_GEOMETRY: u32 = 0x800000;
-const ABI_V5_KNOWN_CAPABILITIES: u32 = 0xfffffe;
-const ABI_V5_EXPECTED_FUNCTION_EXPORTS: usize = 230;
-const ABI_V5_EXPECTED_EXPORTS: usize = 233;
+const ABI_V5_CAP_LAYOUT_STICKY_V1: u32 = 0x1000000;
+const ABI_V5_CAP_STYLE_SELECTOR_QUERY: u32 = 0x2000000;
+const ABI_V5_KNOWN_CAPABILITIES: u32 = 0x3fffffe;
+const ABI_V5_EXPECTED_FUNCTION_EXPORTS: usize = 239;
+const ABI_V5_EXPECTED_EXPORTS: usize = 242;
 
 fn abi_v5_function_exports() -> Vec<&'static str> {
     let mut names = abi_v4_function_exports();
     names.extend_from_slice(&ABI_V5_ADDED_LAYOUT_EXPORTS);
+    names.extend_from_slice(&ABI_V5_ADDED_LAYOUT_STICKY_EXPORTS);
     names.extend_from_slice(&ABI_V5_ADDED_STYLE_EXPORTS);
+    names.extend_from_slice(&ABI_V5_ADDED_STYLE_QUERY_EXPORTS);
     names.extend_from_slice(&ABI_V5_ADDED_RENDER_EXPORTS);
     names.extend_from_slice(&ABI_V5_ADDED_SVG_EXPORTS);
     names.extend_from_slice(&ABI_V5_ADDED_FONT_EXPORTS);
@@ -1987,12 +2014,12 @@ fn abi_v5_expected_tables_are_additive_and_counts_match_survey() {
     assert_eq!(
         ABI_V5_EXPECTED_EXPORTS,
         ABI_V5_EXPECTED_FUNCTION_EXPORTS + 3,
-        "230 functions + memory/__data_end/__heap_base = 233 exports"
+        "239 functions + memory/__data_end/__heap_base = 242 exports"
     );
     assert_eq!(
         v5.len() - v4.len(),
-        37,
-        "v5 adds 5 layout text + 8 style selector + 15 render (4 S2f + 3 S2i + 2 GEOM-1 + 3 COMP-1 + 3 GEOM-2) + 6 svg query + 3 font atlas exports"
+        46,
+        "v5 adds 5 layout text + 4 layout sticky + 8 style selector + 5 style selector-query + 15 render (4 S2f + 3 S2i + 2 GEOM-1 + 3 COMP-1 + 3 GEOM-2) + 6 svg query + 3 font atlas exports"
     );
 
     let unique: BTreeSet<&str> = v5.iter().copied().collect();
@@ -2004,8 +2031,8 @@ fn abi_v5_expected_tables_are_additive_and_counts_match_survey() {
     let count = |prefix: &str| v5.iter().filter(|name| name.starts_with(prefix)).count();
     assert_eq!(count("air_core_"), 2);
     assert_eq!(count("air_arena_"), 7);
-    assert_eq!(count("air_layout_"), 49);
-    assert_eq!(count("air_style_"), 28);
+    assert_eq!(count("air_layout_"), 53);
+    assert_eq!(count("air_style_"), 33);
     assert_eq!(count("air_render_"), 88);
     assert_eq!(count("fs_"), 18);
     assert_eq!(count("air_hit_"), 11);
@@ -2025,15 +2052,23 @@ fn abi_v5_expected_tables_are_additive_and_counts_match_survey() {
     );
 
     assert_eq!(ABI_V5_ADDED_LAYOUT_EXPORTS.len(), 5);
+    assert_eq!(ABI_V5_ADDED_LAYOUT_STICKY_EXPORTS.len(), 4);
     assert_eq!(ABI_V5_ADDED_STYLE_EXPORTS.len(), 8);
+    assert_eq!(ABI_V5_ADDED_STYLE_QUERY_EXPORTS.len(), 5);
     assert_eq!(ABI_V5_ADDED_RENDER_EXPORTS.len(), 15);
     assert_eq!(ABI_V5_ADDED_SVG_EXPORTS.len(), 6);
     assert_eq!(ABI_V5_ADDED_FONT_EXPORTS.len(), 3);
     for name in ABI_V5_ADDED_LAYOUT_EXPORTS {
         assert!(name.starts_with("air_layout_text_"), "v5 layout export `{name}` prefix");
     }
+    for name in ABI_V5_ADDED_LAYOUT_STICKY_EXPORTS {
+        assert!(name.starts_with("air_layout_sticky_"), "v5 layout export `{name}` prefix");
+    }
     for name in ABI_V5_ADDED_STYLE_EXPORTS {
         assert!(name.starts_with("air_style_selector_"), "v5 style export `{name}` prefix");
+    }
+    for name in ABI_V5_ADDED_STYLE_QUERY_EXPORTS {
+        assert!(name.starts_with("air_style_selector_query"), "v5 style export `{name}` prefix");
     }
     for name in ABI_V5_ADDED_RENDER_EXPORTS {
         assert!(name.starts_with("air_render_"), "v5 render export `{name}` prefix");
@@ -2047,7 +2082,7 @@ fn abi_v5_expected_tables_are_additive_and_counts_match_survey() {
 }
 
 #[test]
-fn abi_v5_capability_mask_is_bits_one_through_twentythree() {
+fn abi_v5_capability_mask_is_bits_one_through_twentyfive() {
     let v4_mask = ABI_V4_KNOWN_CAPABILITIES;
     assert_eq!(v4_mask, 0x7ffe);
     assert_eq!(ABI_V5_CAP_RENDER_S2F_CONTEXT, 0x8000);
@@ -2059,6 +2094,8 @@ fn abi_v5_capability_mask_is_bits_one_through_twentythree() {
     assert_eq!(ABI_V5_CAP_FONT_ATLAS_PLAN, 0x200000);
     assert_eq!(ABI_V5_CAP_RENDER_FILTER_MATRIX, 0x400000);
     assert_eq!(ABI_V5_CAP_RENDER_BG_GEOMETRY, 0x800000);
+    assert_eq!(ABI_V5_CAP_LAYOUT_STICKY_V1, 0x1000000);
+    assert_eq!(ABI_V5_CAP_STYLE_SELECTOR_QUERY, 0x2000000);
     assert_eq!(ABI_V5_CAP_RENDER_S2F_CONTEXT, 1 << 15);
     assert_eq!(ABI_V5_CAP_RENDER_S2I_INSTANCE_RANGE, 1 << 16);
     assert_eq!(ABI_V5_CAP_RENDER_GEOM_CLIP, 1 << 17);
@@ -2068,6 +2105,8 @@ fn abi_v5_capability_mask_is_bits_one_through_twentythree() {
     assert_eq!(ABI_V5_CAP_FONT_ATLAS_PLAN, 1 << 21);
     assert_eq!(ABI_V5_CAP_RENDER_FILTER_MATRIX, 1 << 22);
     assert_eq!(ABI_V5_CAP_RENDER_BG_GEOMETRY, 1 << 23);
+    assert_eq!(ABI_V5_CAP_LAYOUT_STICKY_V1, 1 << 24);
+    assert_eq!(ABI_V5_CAP_STYLE_SELECTOR_QUERY, 1 << 25);
     let new_bits = ABI_V5_CAP_RENDER_S2F_CONTEXT
         | ABI_V5_CAP_RENDER_S2I_INSTANCE_RANGE
         | ABI_V5_CAP_RENDER_GEOM_CLIP
@@ -2076,18 +2115,20 @@ fn abi_v5_capability_mask_is_bits_one_through_twentythree() {
         | ABI_V5_CAP_SVG_QUERY
         | ABI_V5_CAP_FONT_ATLAS_PLAN
         | ABI_V5_CAP_RENDER_FILTER_MATRIX
-        | ABI_V5_CAP_RENDER_BG_GEOMETRY;
-    assert_eq!(new_bits, 0xff8000);
-    assert_eq!(new_bits.count_ones(), 9, "each v5 feature bit must be a single bit");
-    assert_eq!(ABI_V5_KNOWN_CAPABILITIES, 0xfffffe);
-    assert_eq!(ABI_V5_KNOWN_CAPABILITIES.count_ones(), 23);
+        | ABI_V5_CAP_RENDER_BG_GEOMETRY
+        | ABI_V5_CAP_LAYOUT_STICKY_V1
+        | ABI_V5_CAP_STYLE_SELECTOR_QUERY;
+    assert_eq!(new_bits, 0x3ff8000);
+    assert_eq!(new_bits.count_ones(), 11, "each v5 feature bit must be a single bit");
+    assert_eq!(ABI_V5_KNOWN_CAPABILITIES, 0x3fffffe);
+    assert_eq!(ABI_V5_KNOWN_CAPABILITIES.count_ones(), 25);
     assert_eq!(ABI_V5_KNOWN_CAPABILITIES & CAP_RESERVED_BIT0, 0, "bit 0 stays reserved");
-    assert_eq!(ABI_V5_KNOWN_CAPABILITIES & !0xfffffe, 0, "bits 24..31 stay reserved");
+    assert_eq!(ABI_V5_KNOWN_CAPABILITIES & !0x3fffffe, 0, "bits 26..31 stay reserved");
     assert_eq!(v4_mask & !ABI_V5_KNOWN_CAPABILITIES, 0, "v4 mask is a subset of v5");
     assert_eq!(v4_mask | new_bits, ABI_V5_KNOWN_CAPABILITIES);
     assert_eq!(new_bits & v4_mask, 0, "v5 feature bits must not overlap v4 bits");
 
-    // All nine v5 bits are feature bits, not namespace bits: the seven
+    // All eleven v5 bits are feature bits, not namespace bits: the seven
     // namespace bits stay 0x71e.
     let v5_namespace_bits = CAP_LAYOUT
         | CAP_STYLE
@@ -2108,7 +2149,9 @@ fn cargo_feature_abi_v5_is_default_off_implies_abi_v4_and_wires_kernel_features(
         "\"abi-v4\"",
         "\"audit-render-plan-kernel/abi-v10\"",
         "\"audit-layout-kernel/text-layout-v1\"",
+        "\"audit-layout-kernel/sticky-v1\"",
         "\"audit-style-kernel/selector-parse\"",
+        "\"audit-style-kernel/selector-query\"",
         "\"audit-svg-kernel/svg-query\"",
         "\"audit-font-shaper/atlas-plan\"",
     ] {
@@ -2126,8 +2169,10 @@ fn cargo_feature_abi_v5_is_default_off_implies_abi_v4_and_wires_kernel_features(
     assert!(render_toml.contains("abi-v10 = [\"abi-v9\"]"));
     let layout_toml = include_str!("../../audit-layout-kernel/Cargo.toml");
     assert!(layout_toml.contains("text-layout-v1 = [\"abi-v2\"]"));
+    assert!(layout_toml.contains("sticky-v1 = []"));
     let style_toml = include_str!("../../audit-style-kernel/Cargo.toml");
     assert!(style_toml.contains("selector-parse = []"));
+    assert!(style_toml.contains("selector-query = [\"selector-parse\"]"));
     let svg_toml = include_str!("../../audit-svg-kernel/Cargo.toml");
     assert!(svg_toml.contains("svg-query = [\"wasm-abi\"]"));
     let font_toml = include_str!("../../audit-font-shaper/Cargo.toml");
@@ -2144,9 +2189,9 @@ fn abi_md_and_readme_document_v5_profile() {
         );
     }
     for needle in [
-        "230",
-        "233",
-        "0xfffffe",
+        "239",
+        "242",
+        "0x3fffffe",
         "0x8000",
         "0x10000",
         "0x20000",
@@ -2156,6 +2201,8 @@ fn abi_md_and_readme_document_v5_profile() {
         "0x200000",
         "0x400000",
         "0x800000",
+        "0x1000000",
+        "0x2000000",
         "CAP_RENDER_S2F_CONTEXT",
         "CAP_RENDER_S2I_INSTANCE_RANGE",
         "CAP_RENDER_GEOM_CLIP",
@@ -2165,11 +2212,22 @@ fn abi_md_and_readme_document_v5_profile() {
         "CAP_FONT_ATLAS_PLAN",
         "CAP_RENDER_FILTER_MATRIX",
         "CAP_RENDER_BG_GEOMETRY",
+        "CAP_LAYOUT_STICKY_V1",
+        "CAP_STYLE_SELECTOR_QUERY",
         "KNOWN_CAPABILITIES",
         "abi-v5",
         "dist-v5",
         "air_layout_text_measure",
+        "air_layout_sticky_set_scroll",
+        "air_layout_sticky_disp_count",
+        "air_layout_sticky_disp_ptr",
+        "air_layout_sticky_disp_stride_u32",
         "air_style_selector_parse",
+        "air_style_selector_query",
+        "air_style_selector_query_abi_version",
+        "air_style_selector_query_program_ensure",
+        "air_style_selector_query_result_count",
+        "air_style_selector_query_result_ptr",
         "air_svg_query_run",
         "fs_atlas_plan",
         "air_render_set_context",
@@ -2180,7 +2238,7 @@ fn abi_md_and_readme_document_v5_profile() {
     ] {
         assert!(ABI_MD.contains(needle), "ABI.md must document v5 token {needle}");
     }
-    for needle in ["abi-v5", "dist-v5", "230", "233", "0xfffffe"] {
+    for needle in ["abi-v5", "dist-v5", "239", "242", "0x3fffffe"] {
         assert!(README_MD.contains(needle), "README.md must mention v5 token {needle}");
     }
 }
@@ -2194,17 +2252,17 @@ mod abi_v5_linked {
     use super::*;
 
     #[test]
-    fn abi_v5_core_exports_report_version_five_and_capabilities_0xfffffe() {
+    fn abi_v5_core_exports_report_version_five_and_capabilities_0x3fffffe() {
         assert_eq!(ABI_VERSION, 5);
         assert_eq!(air_core_abi_version(), 5);
-        assert_eq!(air_core_capabilities(), 0xfffffe);
-        assert_eq!(LINKED_CAPABILITIES, 0xfffffe);
-        assert_eq!(KNOWN_CAPABILITIES, 0xfffffe);
+        assert_eq!(air_core_capabilities(), 0x3fffffe);
+        assert_eq!(LINKED_CAPABILITIES, 0x3fffffe);
+        assert_eq!(KNOWN_CAPABILITIES, 0x3fffffe);
         assert_eq!(LINKED_CAPABILITIES, KNOWN_CAPABILITIES);
         assert_eq!(LINKED_CAPABILITIES, ABI_V5_KNOWN_CAPABILITIES);
         assert_eq!(LINKED_CAPABILITIES & CAP_RESERVED_BIT0, 0, "bit 0 is reserved");
         assert_eq!(LINKED_CAPABILITIES & !KNOWN_CAPABILITIES, 0);
-        assert_eq!(KNOWN_CAPABILITIES.count_ones(), 23);
+        assert_eq!(KNOWN_CAPABILITIES.count_ones(), 25);
         assert_eq!(CAP_RENDER_S2F_CONTEXT, ABI_V5_CAP_RENDER_S2F_CONTEXT);
         assert_eq!(CAP_RENDER_S2I_INSTANCE_RANGE, ABI_V5_CAP_RENDER_S2I_INSTANCE_RANGE);
         assert_eq!(CAP_RENDER_GEOM_CLIP, ABI_V5_CAP_RENDER_GEOM_CLIP);
@@ -2214,6 +2272,8 @@ mod abi_v5_linked {
         assert_eq!(CAP_FONT_ATLAS_PLAN, ABI_V5_CAP_FONT_ATLAS_PLAN);
         assert_eq!(CAP_RENDER_FILTER_MATRIX, ABI_V5_CAP_RENDER_FILTER_MATRIX);
         assert_eq!(CAP_RENDER_BG_GEOMETRY, ABI_V5_CAP_RENDER_BG_GEOMETRY);
+        assert_eq!(CAP_LAYOUT_STICKY_V1, ABI_V5_CAP_LAYOUT_STICKY_V1);
+        assert_eq!(CAP_STYLE_SELECTOR_QUERY, ABI_V5_CAP_STYLE_SELECTOR_QUERY);
         assert_eq!(CAP_RENDER_FILTERS_GROUPS, ABI_V4_CAP_RENDER_FILTERS_GROUPS);
         assert_eq!(CAP_RENDER_RESOURCES, ABI_V4_CAP_RENDER_RESOURCES);
         assert_eq!(CAP_ARENA_HANDOFF, ABI_V3_CAP_ARENA_HANDOFF);
@@ -2241,7 +2301,9 @@ mod abi_v5_linked {
                     | CAP_SVG_QUERY
                     | CAP_FONT_ATLAS_PLAN
                     | CAP_RENDER_FILTER_MATRIX
-                    | CAP_RENDER_BG_GEOMETRY),
+                    | CAP_RENDER_BG_GEOMETRY
+                    | CAP_LAYOUT_STICKY_V1
+                    | CAP_STYLE_SELECTOR_QUERY),
             0,
             "arena handoff and all render/layout/style/svg/font feature bits are not namespace bits"
         );
@@ -2270,11 +2332,13 @@ mod abi_v5_linked {
                 | CAP_FONT_ATLAS_PLAN
                 | CAP_RENDER_FILTER_MATRIX
                 | CAP_RENDER_BG_GEOMETRY
+                | CAP_LAYOUT_STICKY_V1
+                | CAP_STYLE_SELECTOR_QUERY
         );
     }
 
     #[test]
-    fn abi_v5_namespace_tables_match_linked_kernels_and_union_is_230() {
+    fn abi_v5_namespace_tables_match_linked_kernels_and_union_is_239() {
         let set = |names: &[&'static str]| names.iter().copied().collect::<BTreeSet<_>>();
         assert_eq!(set(layout::EXPORT_NAMES), set(&layout::core_embed::EXPORTS));
         assert_eq!(
@@ -2300,16 +2364,16 @@ mod abi_v5_linked {
         );
         assert_eq!(set(&arena_handoff::EXPORT_NAMES), set(&ABI_V3_ADDED_ARENA_EXPORTS));
 
-        assert_eq!(layout::EXPORT_NAMES.len(), 49);
-        assert_eq!(style::EXPORT_NAMES.len(), 28);
+        assert_eq!(layout::EXPORT_NAMES.len(), 53);
+        assert_eq!(style::EXPORT_NAMES.len(), 33);
         assert_eq!(render_plan::EXPORT_NAMES.len(), 88);
         assert_eq!(font::EXPORT_NAMES.len(), 18);
         assert_eq!(hit::EXPORT_NAMES.len(), 11);
         assert_eq!(svg::EXPORT_NAMES.len(), 15);
         assert_eq!(anim::EXPORT_NAMES.len(), 12);
         assert_eq!(arena_handoff::EXPORT_NAMES.len(), 7);
-        assert_eq!(layout::core_embed::EXPORTS.len(), 49);
-        assert_eq!(style::core_embed::ABI_FUNCTION_EXPORTS.len(), 28);
+        assert_eq!(layout::core_embed::EXPORTS.len(), 53);
+        assert_eq!(style::core_embed::ABI_FUNCTION_EXPORTS.len(), 33);
         assert_eq!(render_plan::core_embed::EXPORT_FUNCTION_NAMES.len(), 88);
         assert_eq!(font::core_embed::EXPORTS.len(), 18);
         assert_eq!(hit::core_embed::EXPORT_FUNCTION_NAMES.len(), 11);
@@ -2317,13 +2381,19 @@ mod abi_v5_linked {
         assert_eq!(svg::core_embed::QUERY_EXPORT_FUNCTION_NAMES.len(), 6);
         assert_eq!(anim::core_embed::EXPORT_FUNCTION_NAMES.len(), 12);
 
-        // The 37 v5 added names are strict subsets of their namespace tables.
+        // The 46 v5 added names are strict subsets of their namespace tables.
         let layout_names = set(layout::EXPORT_NAMES);
         for name in ABI_V5_ADDED_LAYOUT_EXPORTS {
             assert!(layout_names.contains(name), "layout table must include v5 export {name}");
         }
+        for name in ABI_V5_ADDED_LAYOUT_STICKY_EXPORTS {
+            assert!(layout_names.contains(name), "layout table must include v5 export {name}");
+        }
         let style_names = set(style::EXPORT_NAMES);
         for name in ABI_V5_ADDED_STYLE_EXPORTS {
+            assert!(style_names.contains(name), "style table must include v5 export {name}");
+        }
+        for name in ABI_V5_ADDED_STYLE_QUERY_EXPORTS {
             assert!(style_names.contains(name), "style table must include v5 export {name}");
         }
         let render_names = set(render_plan::EXPORT_NAMES);
@@ -2357,10 +2427,10 @@ mod abi_v5_linked {
 
     #[test]
     fn abi_v5_namespace_init_force_link_and_live_exports() {
-        assert_eq!(layout::force_link(), 49);
+        assert_eq!(layout::force_link(), 53);
         style::force_link();
         style::force_link();
-        assert_eq!(style::core_embed::ABI_FUNCTION_EXPORTS.len(), 28);
+        assert_eq!(style::core_embed::ABI_FUNCTION_EXPORTS.len(), 33);
         assert_eq!(render_plan::init(), 0);
         assert_eq!(render_plan::init(), 0);
         let render_symbols = render_plan::core_embed::export_symbols();
@@ -2385,7 +2455,7 @@ mod abi_v5_linked {
         assert_eq!(arena_handoff::force_link(), 7);
 
         assert_eq!(air_core_abi_version(), 5);
-        assert_eq!(air_core_capabilities(), 0xfffffe);
+        assert_eq!(air_core_capabilities(), 0x3fffffe);
 
         // Namespace ABI versions are independent of the core ABI version.
         assert_eq!(layout::core_embed::abi_version(), 2);
@@ -2401,10 +2471,44 @@ mod abi_v5_linked {
             audit_layout_kernel::text_layout::air_layout_text_abi_version(),
             1
         );
+        // The 4 layout sticky-v1 slice exports are live (no version export;
+        // displacement stride is 4 u32 words).
+        assert_eq!(
+            audit_layout_kernel::v2_abi::air_layout_sticky_disp_stride_u32(),
+            4
+        );
+        let sticky_handle = audit_layout_kernel::v2_abi::air_layout_session_new();
+        assert_ne!(sticky_handle, 0);
+        assert_eq!(
+            audit_layout_kernel::v2_abi::air_layout_sticky_disp_count(sticky_handle),
+            0
+        );
+        assert_eq!(
+            audit_layout_kernel::v2_abi::air_layout_sticky_set_scroll(
+                sticky_handle,
+                std::ptr::null(),
+                0,
+            ),
+            0
+        );
+        audit_layout_kernel::v2_abi::air_layout_session_free(sticky_handle);
         // The 8 style selector-parse slice exports are live (slice ABI 1).
         assert_eq!(
             audit_style_kernel::abi::air_style_selector_abi_version(),
             1
+        );
+        // The 5 style selector-query slice exports are live (slice ABI 1).
+        assert_eq!(
+            audit_style_kernel::abi::air_style_selector_query_abi_version(),
+            1
+        );
+        assert_eq!(
+            audit_style_kernel::abi::air_style_selector_query_result_count(),
+            0
+        );
+        assert_eq!(
+            audit_style_kernel::abi::air_style_selector_query_result_ptr(),
+            0
         );
         // The 6 SVG query slice exports are live (slice ABI 1).
         assert_eq!(

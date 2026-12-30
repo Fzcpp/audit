@@ -17,7 +17,7 @@
 //   content-info exports `air_style_content_*` are accepted all-or-nothing,
 //   giving 178 exports when present), 4 (196 exports = 193 functions +
 //   3 linker / abi 4 / caps 0x7ffe; exact single surface, no optional group)
-//   or 5 (233 exports = 230 functions + 3 linker / abi 5 / caps 0xfffffe;
+//   or 5 (242 exports = 239 functions + 3 linker / abi 5 / caps 0x3fffffe;
 //   exact single surface, no optional group).
 // - Brotli twin: looked up as <input>.br next to the input. `auto` (default)
 //   passes when it is absent, `required` fails when absent; when present it
@@ -63,7 +63,7 @@ export function usageText() {
     'Usage:',
     '  node tools/air-core-gate/check-core.mjs <core.wasm> [--abi 1|2|3|4|5] [--br-required|--br-auto|--br-off] [--expect-file <json>] [--probe-abi] [--json-out <path>] [--allow-reports-write]',
     '',
-    'Checks (fail-closed): magic/version, 0 imports, single memory, expected exports (default --abi 1: pinned 112; --abi 2: pinned 159; --abi 3: pinned 175 base = 172 functions + 3 linker, with the 3 content-info exports accepted all-or-nothing -> 178; --abi 4: pinned 196 = 193 functions + 3 linker; --abi 5: pinned 233 = 230 functions + 3 linker, exact single surfaces), brotli twin, optional ABI probe asserting the profile abi/caps (v1: 1/0x7e, v2: 2/0xffe, v3: 3/0x1ffe, v4: 4/0x7ffe, v5: 5/0xfffffe).',
+    'Checks (fail-closed): magic/version, 0 imports, single memory, expected exports (default --abi 1: pinned 112; --abi 2: pinned 159; --abi 3: pinned 175 base = 172 functions + 3 linker, with the 3 content-info exports accepted all-or-nothing -> 178; --abi 4: pinned 196 = 193 functions + 3 linker; --abi 5: pinned 242 = 239 functions + 3 linker, exact single surfaces), brotli twin, optional ABI probe asserting the profile abi/caps (v1: 1/0x7e, v2: 2/0xffe, v3: 3/0x1ffe, v4: 4/0x7ffe, v5: 5/0x3fffffe).',
     '',
     'Twin lookup: <input>.wasm.br next to the input. Default --br-auto: absent twin passes, present twin must round-trip.',
     '',

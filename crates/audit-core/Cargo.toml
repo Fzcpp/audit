@@ -56,30 +56,37 @@ abi-v4 = [
   "abi-v3",
   "audit-render-plan-kernel/abi-v5",
 ]
-# M396/M439: core ABI v5 aggregated profile. Implies abi-v4 and enables every
-# default-off kernel feature slice in one exact surface:
+# M396/M439/M456: core ABI v5 aggregated profile. Implies abi-v4 and enables
+# every default-off kernel feature slice in one exact surface:
 #   audit-render-plan-kernel/abi-v10 (render 88 = 73 v4 + 4 S2f abi-v6 +
 #     3 S2i Stage B abi-v7 + 2 GEOM-1 clip abi-v8 + 3 COMP-1 filter-matrix
 #     abi-v9 + 3 GEOM-2 bg-geometry abi-v10; abi-v10 implies abi-v9 ->
 #     abi-v8 -> abi-v7 -> abi-v6 -> abi-v5 -> abi-v4 -> abi-v3 -> abi-v2),
 #   audit-layout-kernel/text-layout-v1 (5 air_layout_text_* -> layout 49),
+#   audit-layout-kernel/sticky-v1 (M423: 4 air_layout_sticky_* displacement
+#     exports -> layout 53),
 #   audit-style-kernel/selector-parse (8 air_style_selector_* -> style 28),
+#   audit-style-kernel/selector-query (M432, implies selector-parse: 5
+#     air_style_selector_query_* -> style 33),
 #   audit-svg-kernel/svg-query (6 air_svg_query_* -> svg 15),
 #   audit-font-shaper/atlas-plan (3 fs_atlas_plan* -> font 18).
-# Exact single surface: 230 functions / 233 exports, caps 0xfffffe (bits
-# 1..23: the v4 bits plus bit 15 CAP_RENDER_S2F_CONTEXT 0x8000, bit 16
+# Exact single surface: 239 functions / 242 exports, caps 0x3fffffe (bits
+# 1..25: the v4 bits plus bit 15 CAP_RENDER_S2F_CONTEXT 0x8000, bit 16
 # CAP_RENDER_S2I_INSTANCE_RANGE 0x10000, bit 17 CAP_RENDER_GEOM_CLIP 0x20000,
 # bit 18 CAP_LAYOUT_TEXT 0x40000, bit 19 CAP_STYLE_SELECTOR_PARSE 0x80000,
 # bit 20 CAP_SVG_QUERY 0x100000, bit 21 CAP_FONT_ATLAS_PLAN 0x200000,
 # bit 22 CAP_RENDER_FILTER_MATRIX 0x400000, bit 23 CAP_RENDER_BG_GEOMETRY
-# 0x800000). Off by default so the v1 (112 / 0x7e), v2 (159 / 0xffe),
-# v3 (178 / 0x1ffe) and v4 (196 / 0x7ffe) artifacts keep their surfaces
-# unchanged.
+# 0x800000, bit 24 CAP_LAYOUT_STICKY_V1 0x1000000 and bit 25
+# CAP_STYLE_SELECTOR_QUERY 0x2000000). Off by default so the v1 (112 / 0x7e),
+# v2 (159 / 0xffe), v3 (178 / 0x1ffe) and v4 (196 / 0x7ffe) artifacts keep
+# their surfaces unchanged.
 abi-v5 = [
   "abi-v4",
   "audit-render-plan-kernel/abi-v10",
   "audit-layout-kernel/text-layout-v1",
+  "audit-layout-kernel/sticky-v1",
   "audit-style-kernel/selector-parse",
+  "audit-style-kernel/selector-query",
   "audit-svg-kernel/svg-query",
   "audit-font-shaper/atlas-plan",
 ]
