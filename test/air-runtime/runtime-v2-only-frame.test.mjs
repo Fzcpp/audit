@@ -15,12 +15,11 @@
 //     fontSize 75/76, display 1, flex-direction 57) feed sticky insets, text
 //     container insets and flex-parent width.
 //
-// Deferred end-to-end check (out of this 3-file scope): a real
-// styleKernelMode:'kernel' frame is still gated in air-assembly (S3); v2-only
-// renderPlanMode:'kernel' staging (S5) and v2-only normalize also
-// ignores the extras channel (S1), so attachClipResolution's resolvedClipPath
-// has no v2-only plan consumer yet — the fontSize word reads are pinned
-// directly through readStyleRecordV2Metrics.
+// M453: styleKernelMode now defaults to 'kernel' in air-assembly; this M340
+// fixture still drives the runtime's JS render-plan path explicitly
+// (renderPlanMode:'js'). The v2-only renderPlanMode:'kernel' staging and
+// normalize extras channel are covered by render-plan-core-v2-only.test.mjs;
+// the fontSize word reads are pinned directly through readStyleRecordV2Metrics.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';

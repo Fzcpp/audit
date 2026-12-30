@@ -942,7 +942,9 @@ test('options.html boots on one VirtualDocument with real AirFontShaper/provider
     assert.ok(cardBox && cardBox.w === 390 && cardBox.h === 140, `card box ${JSON.stringify(cardBox)}`);
     assert.ok(gridBox && gridBox.w === 180 && gridBox.h === 40, `grid box ${JSON.stringify(gridBox)}`);
     assert.ok(btnBox && btnBox.w === 120 && btnBox.h === 36, `button box ${JSON.stringify(btnBox)}`);
-    assert.ok(card.styleRecord, 'resolver stamped styleRecord onto the single-tree node');
+    assert.equal(card.styleRecord, undefined, 'kernel style mode does not stamp the v1 80-word record');
+    const cardV2 = boot.assembly.styleResolver.getStyleRecordV2(card);
+    assert.ok(cardV2 instanceof Uint32Array && cardV2.length === 128, 'kernel resolver exposes the 128-word v2 row');
 
     // Gradient fixture parsed into background layers.
     const layers = boot.assembly.styleResolver.getBackgroundLayers(card);
@@ -1811,7 +1813,6 @@ test('Phase F precompiledRules: byte/ArrayBuffer/view/table normalization reache
       padded.set(baked.bytes, 4);
       return new Uint8Array(padded.buffer, 4, baked.bytes.byteLength);
     })()],
-    ['decoded table object', baked.table],
   ]) {
     const { boot } = await run(value);
     try {
@@ -1828,6 +1829,34 @@ test('Phase F precompiledRules: byte/ArrayBuffer/view/table normalization reache
       boot.dispose();
     }
   }
+
+  // M453: default kernel style mode requires APR1 bytes; the decoded rule
+  // table object stays accepted on the explicit JS opt-out path.
+  {
+    const label = 'decoded table object (explicit js)';
+    const { boot } = await run(baked.table, { styleKernelMode: 'js' });
+    try {
+      const cssStats = boot.assembly.getStats().css;
+      assert.equal(boot.assembly.styleKernelMode, 'js');
+      assert.equal(cssStats.precompiled, true, `${label}: cssStats.precompiled`);
+      assert.equal(cssStats.sourceCount, 0, `${label}: css text must not be collected/compiled`);
+      assert.equal(cssStats.ruleCount, baked.ruleCount, `${label}: ruleCount from table`);
+      const box = boot.doc.querySelector('.box');
+      const frame = boot.renderFrame(16);
+      assert.equal(frame.rendered, true, label);
+      assert.equal(boot.runtime.getLayoutBox(box).w, 80, label);
+      assert.equal(boot.runtime.getLayoutBox(box).h, 40, label);
+    } finally {
+      boot.dispose();
+    }
+  }
+  await assert.rejects(
+    run(baked.table),
+    (err) => err instanceof WxAirBootError
+      && err.code === WX_AIR_BOOT_ERROR_CODES.ASSEMBLY_FAILED
+      && /requires options\.precompiledRules as APR1 v1 bytes/.test(err.message),
+    'default kernel style mode rejects decoded rule tables fail-closed',
+  );
 
   // Invalid values fail closed before any assembly is created.
   const invalidMock = createMockWx();
@@ -2189,7 +2218,7 @@ test('M269/M387 boot default fingerprint: unset kernel-mode options resolve to k
       const stats = boot.assembly.getStats();
       return {
         styleKernelMode: boot.assembly.styleKernelMode,
-        styleKernelFacade: boot.assembly.styleKernelFacade,
+        hasStyleKernelFacade: boot.assembly.styleKernelFacade !== null && boot.assembly.styleKernelFacade !== undefined,
         renderPlanMode: boot.assembly.renderPlanMode,
         runtimeRenderPlanMode: boot.assembly.runtime.renderPlanMode,
         frame: {
@@ -2210,8 +2239,8 @@ test('M269/M387 boot default fingerprint: unset kernel-mode options resolve to k
   };
 
   const unset = await run({});
-  assert.equal(unset.styleKernelMode, 'js');
-  assert.equal(unset.styleKernelFacade, null);
+  assert.equal(unset.styleKernelMode, 'kernel', 'unset styleKernelMode defaults to kernel (M453)');
+  assert.equal(unset.hasStyleKernelFacade, true, 'default kernel mode builds the style kernel facade');
   assert.equal(unset.renderPlanMode, 'kernel');
   assert.equal(unset.runtimeRenderPlanMode, 'kernel');
   assert.equal(unset.frame.rendered, true);
@@ -2221,11 +2250,12 @@ test('M269/M387 boot default fingerprint: unset kernel-mode options resolve to k
   const nulls = await run({ styleKernelMode: null, renderPlanMode: null });
   assert.deepEqual(nulls, unset, 'null kernel-mode options normalize to the same default fingerprint');
 
-  const explicitKernel = await run({ styleKernelMode: 'js', renderPlanMode: 'kernel' });
-  assert.deepEqual(explicitKernel, unset, 'explicit kernel/null defaults match the unset default fingerprint');
+  const explicitKernel = await run({ styleKernelMode: 'kernel', renderPlanMode: 'kernel' });
+  assert.deepEqual(explicitKernel, unset, 'explicit kernel defaults match the unset default fingerprint');
 
   const explicitJs = await run({ styleKernelMode: 'js', renderPlanMode: 'js' });
   assert.equal(explicitJs.styleKernelMode, 'js');
+  assert.equal(explicitJs.hasStyleKernelFacade, false, 'explicit js opts out of the kernel facade');
   assert.equal(explicitJs.renderPlanMode, 'js');
   assert.equal(explicitJs.runtimeRenderPlanMode, 'js');
   assert.equal(explicitJs.frame.rendered, true);
@@ -2247,7 +2277,7 @@ test('M269 boot kernel modes: styleKernelMode=kernel and renderPlanMode=kernel r
   try {
     assert.equal(renderBoot.assembly.renderPlanMode, 'kernel');
     assert.equal(renderBoot.assembly.runtime.renderPlanMode, 'kernel');
-    assert.equal(renderBoot.assembly.styleKernelMode, 'js');
+    assert.equal(renderBoot.assembly.styleKernelMode, 'kernel', 'styleKernelMode defaults to kernel (M453)');
     const frame = renderBoot.renderFrame(16);
     assert.equal(frame.rendered, true, JSON.stringify(frame));
     assert.ok(frame.drawCalls >= 1, 'kernel-mode frame submitted WebGL2 draws');
@@ -2314,7 +2344,7 @@ test('M269 bootGame -> real createWxAirBoot -> assembly: kernel-mode options for
     fontFamily: 'TestSans',
   });
   try {
-    assert.equal(defaults.assembly.styleKernelMode, 'js');
+    assert.equal(defaults.assembly.styleKernelMode, 'kernel', 'styleKernelMode defaults to kernel (M453)');
     assert.equal(defaults.assembly.renderPlanMode, 'kernel');
   } finally {
     defaults.dispose();
@@ -2326,7 +2356,7 @@ test('M269 bootGame -> real createWxAirBoot -> assembly: kernel-mode options for
     renderPlanMode: 'kernel',
   });
   try {
-    assert.equal(kernel.assembly.styleKernelMode, 'js');
+    assert.equal(kernel.assembly.styleKernelMode, 'kernel');
     assert.equal(kernel.assembly.renderPlanMode, 'kernel');
     assert.equal(kernel.assembly.runtime.renderPlanMode, 'kernel');
     const frame = kernel.renderFrame(16);

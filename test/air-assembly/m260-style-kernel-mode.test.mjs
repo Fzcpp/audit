@@ -88,7 +88,7 @@ function buildAssembly({
     doc,
     precompiledRules: precompiledRules !== undefined
       ? precompiledRules
-      : (mode === 'kernel' ? baked.bytes : baked.table),
+      : (mode === 'js' ? baked.table : baked.bytes),
     viewport,
     // M435: the default transition registry is active (the M422 pool-field gap
     // in the host animation sampler was fixed by M419); these fixtures now
@@ -352,17 +352,32 @@ function assertModeParity({
 }
 
 // ---------------------------------------------------------------------------
-// 1. Mode selection + default js mode untouched
+// 1. Mode selection: default kernel mode + explicit js opt-out
 // ---------------------------------------------------------------------------
 
-test('M260 default js mode is untouched and kernel mode constructs the facade', () => {
-  const jsBuilt = buildAssembly({
+test('M260/M453 default kernel mode constructs the facade and explicit js mode keeps StyleResolver', () => {
+  const defaultBuilt = buildAssembly({
     mode: undefined,
     html: '<div class="a">x</div>',
     cssTexts: ['.a { color: #112233 }'],
   });
   try {
-    assert.equal(jsBuilt.handle.styleKernelMode, 'js');
+    assert.equal(defaultBuilt.handle.styleKernelMode, 'kernel', 'unset styleKernelMode defaults to kernel (M453)');
+    assert.equal(defaultBuilt.handle.styleKernelFacade !== null, true, 'default kernel mode built the facade');
+    assert.equal(defaultBuilt.handle.styleResolver instanceof StyleResolver, false, 'default resolver is the kernel view');
+    assert.equal(defaultBuilt.handle.styleResolver.name, 'style-kernel-resolver');
+    assert.equal(defaultBuilt.handle.styleResolver.styleKernelMode, 'kernel');
+  } finally {
+    defaultBuilt.handle.dispose();
+  }
+
+  const jsBuilt = buildAssembly({
+    mode: 'js',
+    html: '<div class="a">x</div>',
+    cssTexts: ['.a { color: #112233 }'],
+  });
+  try {
+    assert.equal(jsBuilt.handle.styleKernelMode, 'js', 'explicit js opts out of the kernel default');
     assert.equal(jsBuilt.handle.styleKernelFacade, null);
     assert.equal(jsBuilt.handle.styleResolver instanceof StyleResolver, true);
     const res = jsBuilt.handle.styleResolver.resolveTree(jsBuilt.handle.root, { viewport: { width: 800, height: 600 } });

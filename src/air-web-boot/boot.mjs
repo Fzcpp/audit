@@ -436,10 +436,11 @@
  * factory time (invalid values fail closed `AIR_WEB_BOOT_INVALID_OPTIONS`) and
  * forwarded verbatim to the assembly options (unset keys stay absent, so the
  * assembly's default kernel mode applies). M275: `options.styleKernelMode`
- * (`'js'` default | `'kernel'` M260 assembly opt-in) is validated at factory
- * time the same way (invalid values fail closed `AIR_WEB_BOOT_INVALID_OPTIONS`)
- * and forwarded verbatim to the assembly options (unset keys stay absent); the
- * effective mode is reported in diagnostics `styleKernelMode`. M320: diagnostics
+ * (`'kernel'` default since M453 | `'js'` explicit legacy oracle) is validated
+ * at factory time the same way (invalid values fail closed
+ * `AIR_WEB_BOOT_INVALID_OPTIONS`) and forwarded verbatim to the assembly
+ * options (unset keys stay absent); the effective mode is reported in
+ * diagnostics `styleKernelMode`. M320: diagnostics
  * also reports the effective `renderPlanMode` and the render-plan fail-closed
  * telemetry aggregate `renderPlan` (assembly stats); frame failure records in
  * `boot.errors` / diagnostics `errors` and frame results carry structured
@@ -972,7 +973,8 @@ function validateFactoryInput(input) {
   // M266/M387: render-plan mode (M259 runtime deps) validated fail-closed
   // here and forwarded verbatim to the assembly, which forwards it to the
   // runtime (default: mode 'kernel'; unset keys stay absent).
-  // M275: style kernel mode (M260 assembly opt-in) follows the same contract.
+  // M275: style kernel mode (M260 assembly option; default 'kernel' since M453)
+  // follows the same contract.
   const describeOptionValue = (value) => {
     try {
       const json = JSON.stringify(value);
@@ -8741,11 +8743,12 @@ export function createAirGameBoot(input = {}) {
     const activeQueue = boot.frameQueue;
     // M275: effective style resolver mode. The real assembly handle reports
     // its normalized mode; before the handle exists (or with a stub factory)
-    // fall back to the validated option ('js' default).
+    // fall back to the validated option ('kernel' default since M453; explicit
+    // 'js' stays the JS oracle).
     const styleKernelMode = activeHandle
       && (activeHandle.styleKernelMode === 'js' || activeHandle.styleKernelMode === 'kernel')
       ? activeHandle.styleKernelMode
-      : (cfg.styleKernelMode === 'kernel' ? 'kernel' : 'js');
+      : (cfg.styleKernelMode === 'js' ? 'js' : 'kernel');
     // M320/M387: effective render-plan mode and fail-closed telemetry aggregate.
     // Mirrors styleKernelMode; the aggregate comes from assembly getStats
     // (runtime renderStats.renderPlan spread through the assembly) and is null
