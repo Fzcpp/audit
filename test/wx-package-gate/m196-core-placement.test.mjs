@@ -253,10 +253,10 @@ test('M196/M223/M232/M256/M289/M349/M375/M386 core constants, ABI v4 final-form 
   assert.equal(profiles[4].allowedExports.length, 196);
   assert.equal(profiles[4].requiredNames.length, 194);
   assert.equal(profiles[5].abiVersion, 5);
-  assert.equal(profiles[5].capabilities, 0x3ffffe);
-  assert.equal(profiles[5].requiredCapabilitiesMask, 0x3ffffe);
-  assert.equal(profiles[5].allowedExports.length, 227);
-  assert.equal(profiles[5].requiredNames.length, 225);
+  assert.equal(profiles[5].capabilities, 0xfffffe);
+  assert.equal(profiles[5].requiredCapabilitiesMask, 0xfffffe);
+  assert.equal(profiles[5].allowedExports.length, 233);
+  assert.equal(profiles[5].requiredNames.length, 231);
   assert.deepEqual([...profiles[4].allNames], [...AUDIT_CORE_V4_EXPORTS]);
   assert.deepEqual([...profiles[4].requiredNames], [...AUDIT_CORE_V4_REQUIRED_EXPORTS]);
   assert.equal(AUDIT_WASM_FINAL_FORM.core.abiProfiles, profiles);

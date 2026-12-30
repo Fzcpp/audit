@@ -554,21 +554,23 @@ export const CORE_NAMESPACE_CAPABILITY_V4 = Object.freeze({
 });
 
 // ---------------------------------------------------------------------------
-// Core ABI v5 export tables (M396, M418). ONE aggregated profile: v5 is
+// Core ABI v5 export tables (M396, M418, M439). ONE aggregated profile: v5 is
 // strictly additive over v4 and folds in every default-off kernel feature
 // slice as one exact surface:
-//   224 required function exports = core 2 + arena 7 + layout 49 (+5
-//   text-layout-v1) + style 28 (+8 selector-parse) + render 82 (+9: 4 S2f
-//   abi-v6 + 3 S2i Stage B abi-v7 + 2 GEOM-1 abi-v8) + font 18 (+3
-//   atlas-plan) + hit 11 + svg 15 (+6 svg-query) + anim 12; plus the single
-//   `memory` export = 225 required; with the two linker globals
-//   (__data_end / __heap_base) = 227 exports.
-//   Capability mask 0x3ffffe (bits 1..21): bit 15 CAP_RENDER_S2F_CONTEXT
+//   230 required function exports = core 2 + arena 7 + layout 49 (+5
+//   text-layout-v1) + style 28 (+8 selector-parse) + render 88 (+15: 4 S2f
+//   abi-v6 + 3 S2i Stage B abi-v7 + 2 GEOM-1 abi-v8 + 3 COMP-1 filter-matrix
+//   abi-v9 + 3 GEOM-2 bg-geometry abi-v10) + font 18 (+3 atlas-plan) + hit 11
+//   + svg 15 (+6 svg-query) + anim 12; plus the single `memory` export = 231
+//   required; with the two linker globals (__data_end / __heap_base) = 233
+//   exports.
+//   Capability mask 0xfffffe (bits 1..23): bit 15 CAP_RENDER_S2F_CONTEXT
 //   0x8000, bit 16 CAP_RENDER_S2I_INSTANCE_RANGE 0x10000, bit 17
 //   CAP_RENDER_GEOM_CLIP 0x20000, bit 18 CAP_LAYOUT_TEXT 0x40000, bit 19
 //   CAP_STYLE_SELECTOR_PARSE 0x80000, bit 20 CAP_SVG_QUERY 0x100000, bit 21
-//   CAP_FONT_ATLAS_PLAN 0x200000 (feature bits, not namespace bits). No
-//   optional group remains.
+//   CAP_FONT_ATLAS_PLAN 0x200000, bit 22 CAP_RENDER_FILTER_MATRIX 0x400000,
+//   bit 23 CAP_RENDER_BG_GEOMETRY 0x800000 (feature bits, not namespace
+//   bits). No optional group remains.
 // ---------------------------------------------------------------------------
 export const CORE_WASM_RELATIVE_PATH_V5 = 'crates/audit-core/dist-v5/audit_core.wasm';
 export const CORE_ABI_VERSION_V5 = 5;
@@ -604,13 +606,20 @@ export const CORE_STYLE_EXPORTS_V5 = Object.freeze([
   ...CORE_STYLE_ADDITIVE_EXPORTS_V5,
 ].sort());
 
-// 9 additive render exports: 4 S2f abi-v6 (M378) + 3 S2i Stage B abi-v7
-// (M381) + 2 GEOM-1 abi-v8 (M390).
+// 15 additive render exports: 4 S2f abi-v6 (M378) + 3 S2i Stage B abi-v7
+// (M381) + 2 GEOM-1 abi-v8 (M390) + 3 COMP-1 filter-matrix abi-v9 (M415) +
+// 3 GEOM-2 bg-geometry abi-v10 (M424), aggregated into core abi-v5 by M439.
 export const CORE_RENDER_ADDITIVE_EXPORTS_V5 = Object.freeze([
+  'air_render_bg_geometry_count',
+  'air_render_bg_geometry_ptr',
+  'air_render_bg_geometry_stride_floats',
   'air_render_bg_layer_info_count',
   'air_render_bg_layer_info_ptr',
   'air_render_bg_layer_info_stride_floats',
   'air_render_clip_refbox_stride_u32',
+  'air_render_filter_matrix_count',
+  'air_render_filter_matrix_ptr',
+  'air_render_filter_matrix_stride_floats',
   'air_render_item_instance_range_count',
   'air_render_item_instance_range_ptr',
   'air_render_item_instance_range_stride_u32',
@@ -661,7 +670,7 @@ export const CORE_NAMESPACE_EXPORTS_V5 = Object.freeze({
   arena: CORE_ARENA_EXPORTS,
 });
 
-/** All 224 required v5 function exports. */
+/** All 230 required v5 function exports. */
 export const CORE_FUNCTION_EXPORTS_V5 = Object.freeze([
   ...CORE_CORE_EXPORTS,
   ...CORE_ARENA_EXPORTS,
@@ -674,9 +683,9 @@ export const CORE_FUNCTION_EXPORTS_V5 = Object.freeze([
   ...CORE_ANIM_EXPORTS,
 ]);
 
-export const CORE_FUNCTION_EXPORT_COUNT_V5 = 224;
+export const CORE_FUNCTION_EXPORT_COUNT_V5 = 230;
 
-/** The 224 v5 function exports plus the single required `memory` export (225). */
+/** The 230 v5 function exports plus the single required `memory` export (231). */
 export const CORE_REQUIRED_EXPORTS_V5 = Object.freeze([
   ...CORE_FUNCTION_EXPORTS_V5,
   CORE_MEMORY_EXPORT,
@@ -691,7 +700,9 @@ export const CORE_CAPABILITY_BITS_V5 = Object.freeze({
   STYLE_SELECTOR_PARSE: 0x80000,
   SVG_QUERY: 0x100000,
   FONT_ATLAS_PLAN: 0x200000,
-  KNOWN_MASK: 0x3ffffe,
+  RENDER_FILTER_MATRIX: 0x400000,
+  RENDER_BG_GEOMETRY: 0x800000,
+  KNOWN_MASK: 0xfffffe,
 });
 
 export const CORE_NAMESPACE_CAPABILITY_V5 = Object.freeze({
@@ -1453,8 +1464,8 @@ function validateModuleMetadataInternal(module, WA, profile = CORE_ABI_PROFILES[
  *
  * Options: `abi` selects the profile (1 default: 109 functions; 2: 156
  * functions; 3: 175 required functions incl. the content-info trio; 4: 193
- * required functions incl. the 18 additive render exports; 5: 224 required
- * functions incl. the 31 additive v5 slice exports; an array of ABI numbers
+ * required functions incl. the 18 additive render exports; 5: 230 required
+ * functions incl. the 37 additive v5 slice exports; an array of ABI numbers
  * selects the lowest-abi candidate for this metadata pre-check and defers
  * exact profile selection to `validateCoreExports`).
  * Returns the validated module for chaining;
@@ -1512,7 +1523,7 @@ function isMemoryLike(value) {
  * router contract: must be a uint32 integer, bit 0 (reserved) must be 0 and
  * no bits outside the profile's known mask may be set. `options.abi`
  * selects the profile (1 default: 0x7e; 2: 0xffe; 3: 0x1ffe; 4: 0x7ffe;
- * 5: 0x3ffffe; an array accepts the mask when any candidate profile accepts
+ * 5: 0xfffffe; an array accepts the mask when any candidate profile accepts
  * it). Returns the normalized unsigned mask.
  */
 export function validateCoreCapabilities(value, options = {}) {
@@ -1599,8 +1610,8 @@ function callCoreExport(exportsObj, name) {
  * caps 0x7e; 2: 156 functions / abi 2 / caps 0xffe; 3: 175 required
  * functions incl. the content-info trio / abi 3 / caps 0x1ffe; 4: 193
  * required functions incl. the 18 additive render exports / abi 4 / caps
- * 0x7ffe; 5: 224 required functions incl. the 31 additive v5 slice exports /
- * abi 5 / caps 0x3ffffe). An array of ABI numbers (for example `[4, 5]`)
+ * 0x7ffe; 5: 230 required functions incl. the 37 additive v5 slice exports /
+ * abi 5 / caps 0xfffffe). An array of ABI numbers (for example `[4, 5]`)
  * accepts a core matching any listed profile: the profile is selected from
  * the core's own `air_core_abi_version()` probe (fail-closed when it matches
  * none).
@@ -1910,7 +1921,7 @@ async function instantiateCoreAsync(source, WA, opts, profile = CORE_ABI_PROFILE
  *   - `abi`: core ABI profile: 1 (default: 109 functions / abi 1 / caps
  *     0x7e), 2 (156 functions / abi 2 / caps 0xffe), 3 (175 required
  *     functions / abi 3 / caps 0x1ffe), 4 (193 required functions / abi 4 /
- *     caps 0x7ffe) or 5 (224 required functions / abi 5 / caps 0x3ffffe), or
+ *     caps 0x7ffe) or 5 (230 required functions / abi 5 / caps 0xfffffe), or
  *     a non-empty array of those numbers (for example `[4, 5]`): the
  *     metadata pre-check uses the lowest listed profile and the final
  *     validation selects the profile matching the core's

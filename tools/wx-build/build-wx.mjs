@@ -237,9 +237,9 @@ const CANONICAL_AUDIT_WASM_SOURCE_MAP = new Map([
 ]);
 const AUDIT_CORE_ALLOWED_EXPORTS = new Set(AUDIT_CORE_EXPORTS);
 
-// M418: per-ABI audit-core build contracts. ABI 4 (dist-v4, default) =
+// M418/M442: per-ABI audit-core build contracts. ABI 4 (dist-v4, default) =
 // 194 required / 196 allowed / caps 0x7ffe (required 0x711e); ABI 5 (dist-v5)
-// = 225 required / 227 allowed / caps known+required 0x3ffffe. The contract
+// = 231 required / 233 allowed / caps known+required 0xfffffe. The contract
 // is selected from the core's own air_core_abi_version() probe; a core that
 // does not probe a supported version falls back to the v4 contract so the
 // export-surface check reports the missing exports fail-closed.
@@ -2069,9 +2069,9 @@ function resolveCoreWasmOverride(options, key) {
 // probe; the default staged artifact stays dist-v4):
 //   - plain wasm compiles, 0 imports, audit-core profile surface for the
 //     probed ABI: ABI 4 = 194 required / 196 allowed (191 namespace exports,
-//     caps 0x7ffe / required 0x711e); ABI 5 = 225 required / 227 allowed
-//     (222 namespace exports incl. the 31 additive v5 slice exports, caps
-//     known+required 0x3ffffe);
+//     caps 0x7ffe / required 0x711e); ABI 5 = 231 required / 233 allowed
+//     (228 namespace exports incl. the 37 additive v5 slice exports, caps
+//     known+required 0xfffffe);
 //   - ABI probe: air_core_abi_version() is 4 or 5 and air_core_capabilities()
 //     satisfies that ABI's known/required capability contract;
 //   - the committed .wasm.br twin brotli-decompresses to the exact plain bytes.

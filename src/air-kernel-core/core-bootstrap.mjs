@@ -267,12 +267,12 @@ export const CORE_NAMESPACE_SESSION_V4 = Object.freeze({
 });
 
 // ---------------------------------------------------------------------------
-// Core ABI v5 bootstrap profile (M396, M418). Additive over v4: keeps every
-// v4 namespace ABI version and the eight namespaces (including arena); the
-// 31 additive v5 slice exports (5 layout text-layout-v1, 8 style
-// selector-parse, 9 render S2f/S2i/GEOM-1, 6 SVG svg-query, 3 font-shaper
-// atlas-plan) ride on the same namespaces behind the seven v5 feature bits
-// 0x8000..0x200000. No new namespace is added.
+// Core ABI v5 bootstrap profile (M396, M418, M439). Additive over v4: keeps
+// every v4 namespace ABI version and the eight namespaces (including arena);
+// the 37 additive v5 slice exports (5 layout text-layout-v1, 8 style
+// selector-parse, 15 render S2f/S2i/GEOM-1/COMP-1/GEOM-2, 6 SVG svg-query,
+// 3 font-shaper atlas-plan) ride on the same namespaces behind the nine v5
+// feature bits 0x8000..0x800000. No new namespace is added.
 // ---------------------------------------------------------------------------
 export const CORE_BOOTSTRAP_NAMESPACES_V5 = CORE_NAMESPACES_V5;
 
@@ -902,7 +902,7 @@ function unavailableDescriptor(namespace, profile) {
  * with `air_core_capabilities()`, shared memory identity). Returns a frozen
  * `{ exports, memory, capabilities }`; throws `CoreBootstrapError`.
  * Options: `{ abi: 1|2|3|4|5 }` (default 1: abi 1 / caps 0x7e; 2: abi 2 /
- * 0xffe; 3: abi 3 / 0x1ffe; 4: abi 4 / 0x7ffe; 5: abi 5 / 0x3ffffe; the
+ * 0xffe; 3: abi 3 / 0x1ffe; 4: abi 4 / 0x7ffe; 5: abi 5 / 0xfffffe; the
  * M349-required content-info trio is part of the v3/v4/v5 style namespace
  * exports and gated like every other required export).
  */
