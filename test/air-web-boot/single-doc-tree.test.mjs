@@ -21,12 +21,42 @@ import {
   createMockGL2,
   createRecordingEvaluator,
   readFontShaperWasm,
-  buildTestTtf,
 } from './helpers.mjs';
 import { createAirGameBoot } from './helpers.mjs';
+import { encodeFontAsset } from '../../src/air-font/font-asset.mjs';
 
 const WASM = readFontShaperWasm();
 const VP = Object.freeze({ width: 800, height: 600, dpr: 1 });
+
+// M313: explicit TestSans FontAsset mirroring the buildTestTtf fixture metrics
+// (A/600, V/620, U+4E00/1000 units, ascent 800, descent 200, no line gap) with a
+// 0.5em advance for every other printable ASCII code point. Tests that ask for
+// `options.font` get a bound family and real per-glyph advances instead of the
+// helper's default geometry-only FontAsset.
+function buildTestSansFontAsset() {
+  const codePoints = [];
+  for (let cp = 0x20; cp <= 0x7e; cp += 1) codePoints.push(cp);
+  codePoints.push(0x4e00);
+  return encodeFontAsset({
+    version: 2,
+    unitsPerEm: 1000,
+    fontSizePx: 1000,
+    ascenderUnits: 800,
+    descenderUnits: 200,
+    lineGapUnits: 0,
+    faceIndex: 0,
+    fontHash: 0x05ec1735,
+    codePoints,
+    advancesUnits: codePoints.map((cp) => {
+      if (cp === 0x41) return 600;
+      if (cp === 0x56) return 620;
+      if (cp === 0x4e00) return 1000;
+      return 500;
+    }),
+  });
+}
+
+const TEST_SANS_FONT_ASSET = buildTestSansFontAsset();
 
 async function createRealBoot(css, bodyHtml, options = {}) {
   const html = `<html><head><style>${css}</style></head><body>${bodyHtml}</body></html>`;
@@ -45,7 +75,7 @@ async function createRealBoot(css, bodyHtml, options = {}) {
       html,
       mode: 'webgl2',
       evaluator: evaluator.evaluate,
-      ...(options.font ? { fontBytes: buildTestTtf(), fontFamily: 'TestSans' } : {}),
+      ...(options.font ? { fontAsset: { family: 'TestSans', asset: TEST_SANS_FONT_ASSET } } : {}),
     },
   });
   await boot.init();

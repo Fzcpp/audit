@@ -80,6 +80,7 @@ test('M183 default real-assembly boot fetches audit_core.wasm and forwards layou
         html: BOX_HTML,
         precompiledRules: EMPTY_RULES,
         keyframes: [],
+        fontAsset: m183FontAssetBytes(),
         renderPlanKernelResolver: (source) => {
           resolverSources.push(source);
           return resolveRenderPlanKernel(source);
@@ -137,6 +138,7 @@ test('M183 default boot falls back to audit_core.wasm.br after a plain 404 (fail
         html: BOX_HTML,
         precompiledRules: EMPTY_RULES,
         keyframes: [],
+        fontAsset: m183FontAssetBytes(),
         decompressBrotli: (bytes) => new Uint8Array(brotliDecompressSync(Buffer.from(bytes))),
       },
     });

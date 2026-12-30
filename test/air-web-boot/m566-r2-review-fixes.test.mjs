@@ -287,6 +287,7 @@ test('m566 r2 P2-2: timer-only dirty frames skip svg refresh/signature work and 
     html,
     createImageBitmap: () => Promise.resolve({ image: { id: 'svg' }, width: 24, height: 24 }),
   });
+  const previousStackTraceLimit = Error.stackTraceLimit;
   try {
     await boot.init();
     await flushAsync(30);
@@ -322,6 +323,11 @@ test('m566 r2 P2-2: timer-only dirty frames skip svg refresh/signature work and 
     }
     assert.equal(asmSvgSubtree.size >= 24, true, `resolver cache exposes the 24 svg subtrees (got ${asmSvgSubtree.size} nodes)`);
     let svgCacheGets = 0;
+    // M313: the bridge attribution only needs the immediate call frames
+    // (`cache.get` <- `cachedEntry` <- `resolveEntry`); the default 10-frame
+    // stack capture under node --test made the spy itself dominate the timer
+    // loop, so cap the captured stack to those frames while the spy is active.
+    Error.stackTraceLimit = 3;
     const originalCacheGet = resolverCache.get.bind(resolverCache);
     resolverCache.get = (node) => {
       const entry = originalCacheGet(node);
@@ -386,6 +392,7 @@ test('m566 r2 P2-2: timer-only dirty frames skip svg refresh/signature work and 
     assert.equal(refreshCalls, 2, 'timer-only frame after calibration still skips registry.refresh');
     assert.equal(svgCacheGets, afterCalibSvgCacheBefore, 'timer-only frame after calibration still does zero svg-subtree resolver cache lookups');
   } finally {
+    Error.stackTraceLimit = previousStackTraceLimit;
     boot.dispose();
   }
 });
