@@ -1316,3 +1316,50 @@ pub unsafe extern "C" fn air_render_set_clip_refbox(
 pub extern "C" fn air_render_clip_refbox_stride_u32() -> u32 {
     crate::side_tables::CLIP_REFBOX_STRIDE_U32 as u32
 }
+
+// ---- Render ABI v9 COMP-1 phase 2 filter-matrix table (M415) ----
+//
+// Compiled only under Cargo feature `abi-v9 = ["abi-v8"]` (default off): the
+// v1 (43/46), abi-v2 (52/55), abi-v3 (55/58), abi-v4 (68/71), abi-v5 (73/76),
+// abi-v6 (77/80), abi-v7 (80/83) and abi-v8 (82/85) artifacts stay unchanged;
+// abi-v9 adds 3 exports (85 functions / 88 exports).
+
+/// Filter matrix table row count (each row is
+/// `FILTER_MATRIX_STRIDE_FLOATS` = 20 f32 words, one row per filter-state
+/// descriptor row in the same order; feature `abi-v9`).
+#[cfg(feature = "abi-v9")]
+#[no_mangle]
+pub extern "C" fn air_render_filter_matrix_count(handle: u32) -> u32 {
+    read_session(handle, |s| {
+        (s.filter_matrices.len() / crate::FILTER_MATRIX_STRIDE_FLOATS) as u32
+    })
+    .unwrap_or(0)
+}
+
+/// Filter matrix table payload pointer (f32; gate on
+/// `air_render_filter_matrix_count`; valid until the next mutating call on
+/// the session).
+#[cfg(feature = "abi-v9")]
+#[no_mangle]
+pub extern "C" fn air_render_filter_matrix_ptr(handle: u32) -> *const f32 {
+    SESSIONS.with(|cell| {
+        let table = cell.borrow();
+        if handle == 0 {
+            return std::ptr::null();
+        }
+        match table
+            .get((handle - 1) as usize)
+            .and_then(|slot| slot.as_ref())
+        {
+            Some(session) => session.filter_matrices.as_ptr(),
+            None => std::ptr::null(),
+        }
+    })
+}
+
+/// Filter matrix table row stride in f32 words (20).
+#[cfg(feature = "abi-v9")]
+#[no_mangle]
+pub extern "C" fn air_render_filter_matrix_stride_floats() -> u32 {
+    crate::FILTER_MATRIX_STRIDE_FLOATS as u32
+}

@@ -1080,13 +1080,12 @@ fn is_color_matrix_kind(kind: u32) -> bool {
     )
 }
 
-/// Exact identity classification of one colour-matrix step, computed with the
-/// same f64 formulas as JS `filterMatrixFor` (`src/air-composite/filters.mjs`)
-/// and compared exactly against `[1,0,0,0,1,0,0,0,1]` + `[0,0,0]` (JS
-/// `isIdentityFilterStep`).
+/// Per-step 3x3 colour matrix + 3-element offset for one colour-matrix filter
+/// step, computed with the same f64 formulas as JS `filterMatrixFor`
+/// (`src/air-composite/filters.mjs`). `None` for non-colour kinds (blur /
+/// opacity / url / drop-shadow / unknown).
 #[cfg(feature = "abi-v4")]
-fn filter_step_matrix_is_identity(kind: u32, value: f64) -> bool {
-    const IDENTITY: [f64; 9] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+pub fn filter_step_matrix(kind: u32, value: f64) -> Option<([f64; 9], [f64; 3])> {
     const LUMA_R: f64 = 0.2126;
     const LUMA_G: f64 = 0.7152;
     const LUMA_B: f64 = 0.0722;
@@ -1170,9 +1169,58 @@ fn filter_step_matrix_is_identity(kind: u32, value: f64) -> bool {
                 LUMA_B + cos * (1.0 - LUMA_B) + sin * LUMA_B,
             ];
         }
-        _ => return false,
+        _ => return None,
     }
-    matrix == IDENTITY && offset == [0.0, 0.0, 0.0]
+    Some((matrix, offset))
+}
+
+/// Exact identity classification of one colour-matrix step, computed with the
+/// same f64 formulas as JS `filterMatrixFor` (`src/air-composite/filters.mjs`)
+/// and compared exactly against `[1,0,0,0,1,0,0,0,1]` + `[0,0,0]` (JS
+/// `isIdentityFilterStep`).
+#[cfg(feature = "abi-v4")]
+fn filter_step_matrix_is_identity(kind: u32, value: f64) -> bool {
+    const IDENTITY: [f64; 9] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+    match filter_step_matrix(kind, value) {
+        Some((matrix, offset)) => matrix == IDENTITY && offset == [0.0, 0.0, 0.0],
+        None => false,
+    }
+}
+
+/// Compose an ordered filter step list into one 3x3 colour matrix + 3-element
+/// offset mirroring JS `composeFilterMatrices` (`src/air-composite/filters.mjs`):
+/// `nextMatrix = stepMatrix * matrix`, `nextOffset = stepMatrix * offset +
+/// stepOffset` (f64 throughout). Steps whose kind carries no colour matrix
+/// are skipped (the kernel step list only holds colour-matrix kinds). The
+/// empty list yields the identity matrix + zero offset (JS
+/// `buildFilterState` `steps.length > 0 ? compose : identity`).
+#[cfg(feature = "abi-v9")]
+pub fn compose_filter_matrix(steps: &[ResolvedFilterStep]) -> ([f64; 9], [f64; 3]) {
+    let mut matrix: [f64; 9] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+    let mut offset: [f64; 3] = [0.0, 0.0, 0.0];
+    for step in steps {
+        let Some((step_matrix, step_offset)) = filter_step_matrix(step.kind, step.value) else {
+            continue;
+        };
+        let mut next_matrix = [0.0f64; 9];
+        for r in 0..3 {
+            for c in 0..3 {
+                next_matrix[r * 3 + c] = step_matrix[r * 3] * matrix[c]
+                    + step_matrix[r * 3 + 1] * matrix[3 + c]
+                    + step_matrix[r * 3 + 2] * matrix[6 + c];
+            }
+        }
+        let mut next_offset = [0.0f64; 3];
+        for r in 0..3 {
+            next_offset[r] = step_matrix[r * 3] * offset[0]
+                + step_matrix[r * 3 + 1] * offset[1]
+                + step_matrix[r * 3 + 2] * offset[2]
+                + step_offset[r];
+        }
+        matrix = next_matrix;
+        offset = next_offset;
+    }
+    (matrix, offset)
 }
 
 #[cfg(feature = "abi-v4")]

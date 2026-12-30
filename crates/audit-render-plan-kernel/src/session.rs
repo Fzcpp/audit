@@ -117,6 +117,11 @@ pub struct RenderSession {
     /// `abi-v4`).
     #[cfg(feature = "abi-v4")]
     pub filter_functions: Vec<f32>,
+    /// Filter matrix rows (stride `FILTER_MATRIX_STRIDE_FLOATS` = 20, feature
+    /// `abi-v9`): one composed colour matrix + offset row per filter-state
+    /// descriptor row.
+    #[cfg(feature = "abi-v9")]
+    pub filter_matrices: Vec<f32>,
     /// Staged S2d resource rows (stride `s2d::RESOURCE_STRIDE_U32` = 16 u32
     /// words) as passed to `air_render_set_resources` (feature `abi-v5`);
     /// validated on staging and re-validated at build.
@@ -217,6 +222,8 @@ impl RenderSession {
             filter_steps: Vec::new(),
             #[cfg(feature = "abi-v4")]
             filter_functions: Vec::new(),
+            #[cfg(feature = "abi-v9")]
+            filter_matrices: Vec::new(),
             #[cfg(feature = "abi-v5")]
             resources: Vec::new(),
             #[cfg(feature = "abi-v5")]
@@ -483,6 +490,10 @@ impl RenderSession {
             self.filter_steps.clear();
             self.filter_functions.clear();
         }
+        #[cfg(feature = "abi-v9")]
+        {
+            self.filter_matrices.clear();
+        }
         #[cfg(feature = "abi-v5")]
         {
             self.image_items.clear();
@@ -633,6 +644,8 @@ impl RenderSession {
         let filter_steps = output.filter_steps;
         #[cfg(feature = "abi-v4")]
         let filter_functions = output.filter_functions;
+        #[cfg(feature = "abi-v9")]
+        let filter_matrices = output.filter_matrices;
         #[cfg(feature = "abi-v5")]
         let image_items = output.image_items;
         #[cfg(feature = "abi-v6")]
@@ -717,6 +730,10 @@ impl RenderSession {
             self.filter_states = filter_states;
             self.filter_steps = filter_steps;
             self.filter_functions = filter_functions;
+        }
+        #[cfg(feature = "abi-v9")]
+        {
+            self.filter_matrices = filter_matrices;
         }
         #[cfg(feature = "abi-v5")]
         {

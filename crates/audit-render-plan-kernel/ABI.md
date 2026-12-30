@@ -3520,3 +3520,135 @@ functions), sha256
 with `--offline --locked --release --target wasm32-unknown-unknown --features
 abi-v8` from this tree; a fresh empty `CARGO_TARGET_DIR` rebuild is
 byte-identical (same sha256).
+
+## ABI v9 — COMP-1 phase 2 composed filter-matrix table (Cargo feature `abi-v9`, M415)
+
+Compiled only under Cargo feature `abi-v9 = ["abi-v8"]` (default off). The
+v1 (43/46), abi-v2 (52/55), abi-v3 (55/58), abi-v4 (68/71), abi-v5 (73/76),
+abi-v6 (77/80), abi-v7 (80/83) and abi-v8 (82/85) artifacts stay unchanged in
+behavior; `abi-v9` adds 3 exports (85 functions / 88 exports). Every existing
+table stride / offset is untouched (filter-state 8, filter-step 4,
+filter-function 12, group 12, clip-refbox 16, item 72, instance 44), and
+`air_render_abi_version` stays 3.
+
+The kernel now composes the per-filter-state colour transform itself instead
+of leaving the consumer to re-derive it through JS `filterMatrixFor` /
+`composeFilterMatrices`: for every filter-state descriptor row (same order and
+`itemIndex`) the kernel composes the 3x3 colour matrix + 3-element offset over
+the resolved filter step list and emits one 20-float row.
+
+### New exports (3)
+
+| Export | Signature | Contract |
+| --- | --- | --- |
+| `air_render_filter_matrix_count` | `(handle: u32) -> u32` | Number of filter-matrix rows; equals `air_render_filter_state_count` (one row per filter-state descriptor row, same order). |
+| `air_render_filter_matrix_ptr` | `(handle: u32) -> *const f32` | f32 pointer to the matrix table (gate on `air_render_filter_matrix_count`; valid until the next mutating call; null for invalid handles). |
+| `air_render_filter_matrix_stride_floats` | `() -> u32` | Row stride = 20 f32 words (80 B). |
+
+#### Filter matrix row (stride 20 f32 words)
+
+| Word | Field | Meaning |
+| --- | --- | --- |
+| 0 | `itemIndex` | Emitted filter item row index (same as the filter-state row word 0) |
+| 1..9 | `matrix` | Composed 3x3 colour matrix, row-major (`m00,m01,m02,m10,m11,m12,m20,m21,m22`) |
+| 10..12 | `offset` | Composed 3-element offset (`o0,o1,o2`) |
+| 13 | `alpha` | Filter-state opacity fold (`state.alpha`; product of `clamp01(value)` over every `opacity()` function), identical to the filter-state row word 4 |
+| 14 | `blurPx` | Sum of positive blur radii (`state.blur_px`), identical to the filter-state row word 3 |
+| 15 | `flags` | Same bitfield as the filter-state row word 5 (`FILTER_STATE_FLAG_*`, mask `0x1FF`) |
+| 16..19 | reserved | 0 |
+
+Note: the mission brief lists `[itemIndex, matrix 9, offset 3, alpha, blurPx,
+flags, reserved, reserved]` while fixing the stride at 20 f32; the 18 named
+words occupy offsets 0..15 and words 16..19 are trailing reserved zeros
+(`FILTER_MATRIX_RESERVED_FLOATS = 4`) so the stride stays exactly 20.
+
+### Composition math and f32 / f64 parity bound
+
+Each step matrix + offset is computed in `f64` with the same formulas as JS
+`filterMatrixFor` (`src/air-composite/filters.mjs`): brightness/contrast/
+saturate use `max(0, value)` (unclamped above 1), grayscale/sepia/invert use
+`clamp01`, hue-rotate uses `deg * PI / 180` with `cos`/`sin`, contrast
+`o = 0.5 - 0.5v`, invert `a = 1 - 2p` / offset `p`. The step list is composed
+in `f64` exactly like JS `composeFilterMatrices`:
+`nextMatrix = multiplyColorMatrices(stepMatrix, matrix)` (row-major 3x3
+product) and `nextOffset[r] = stepMatrix[r*3]*offset[0] +
+stepMatrix[r*3+1]*offset[1] + stepMatrix[r*3+2]*offset[2] + stepOffset[r]`.
+Only the kept colour-matrix steps (`<= FILTER_MAX_OPS = 8`, chain order) enter
+the composition; blur / opacity / url / drop-shadow never enter the step
+list. An empty step list yields the identity matrix + zero offset (matching
+JS `buildFilterState`), so an opacity+blur-only chain still emits an identity
+matrix row with `alpha` / `blurPx` set.
+
+The result is computed in `f64` and rounded once to `f32` when stored. Parity
+bound versus the JS `f64` oracle: each stored entry is the round-to-nearest
+`f32` of the `f64` value, so the relative error is `<= 2^-24` (~5.96e-8) and
+the absolute error is `<= 2^-24 * |x|` (for filter matrices with entries
+`<= 4`, `<= 2.4e-7`). The only additional divergence source is the platform
+libm vs V8 `sin`/`cos` last-ulp difference in `hue-rotate` before the single
+`f32` rounding. The JS parity test asserts matrix/offset entries within
+`1e-6` absolute against both `composeFilterMatrices` over the kernel step
+rows and the JS render-plan `item.filterState.matrix/offset`; `itemIndex`,
+`flags`, reserved words and the integer bitfield are exact, and `alpha` /
+`blurPx` are exact `f32` copies of the filter-state row. No `f64` output
+variant is emitted — the `f32` table is within the documented bound.
+
+### Export surface / embedding under `abi-v9`
+
+`core_embed::EXPORT_FUNCTION_COUNT` = 85, `WASM_EXPORT_COUNT` = 88,
+`EXPORT_FUNCTION_NAMES` / `export_symbols()` include the 3 new names sorted;
+cfg splits are 43/46 (default), 52/55 (`abi-v2` only), 55/58 (`abi-v3`
+without `abi-v4`), 68/71 (`abi-v4` without `abi-v5`), 73/76 (`abi-v5`
+without `abi-v6`), 77/80 (`abi-v6` without `abi-v7`), 80/83 (`abi-v7`
+without `abi-v8`), 82/85 (`abi-v8` without `abi-v9`), 85/88 (`abi-v9`).
+`crates/audit-core` is NOT touched by M415: enabling
+`audit-render-plan-kernel/abi-v9` in a core profile and updating the pinned
+core export tables / dist rebuild is a follow-up.
+
+### Build / test (M415)
+
+```bash
+cargo test --offline --locked --manifest-path crates/audit-render-plan-kernel/Cargo.toml
+cargo test --offline --locked --features abi-v9 --manifest-path crates/audit-render-plan-kernel/Cargo.toml
+cargo build --offline --locked --release --target wasm32-unknown-unknown --features abi-v9 \
+  --manifest-path crates/audit-render-plan-kernel/Cargo.toml
+mkdir -p out/abi-v9 && cp crates/audit-render-plan-kernel/target/wasm32-unknown-unknown/release/audit_render_plan_kernel.wasm out/abi-v9/
+node --test test/air-render-plan-kernel/abi-v9-filter-matrix.test.mjs
+```
+
+M415 coverage: Rust `tests/abi_v9.rs` (7 tests): export surface / stride
+probes (85/88, stride 20, existing strides 8/4/12/12/16/72, invalid handles);
+per-kind `filter_step_matrix` parity with JS `filterMatrixFor` (clamps,
+hue-rotate, invert/contrast offsets, non-colour kinds); `compose_filter_matrix`
+order sensitivity + full-chain parity against an independent reference;
+end-to-end build emitting matrix rows that mirror the filter-state row
+(itemIndex / alpha / blurPx / flags / reserved zero) and match the composed
+reference within the f32 bound; multi-filter truncation + identity chain rows;
+empty / identity-only no-row cases; failed builds (NaN viewport, dangling
+filter ref) clearing the matrix table. JS
+`test/air-render-plan-kernel/abi-v9-filter-matrix.test.mjs` (3 tests, skips
+unless `out/abi-v9/audit_render_plan_kernel.wasm` is built): 88/85 export
+surface + stride 20 + 0 imports; composed matrix/offset parity against both
+`composeFilterMatrices` over the kernel step rows and JS
+`item.filterState.matrix/offset` within `1e-6`, with alpha/blurPx/flags
+mirroring the filter-state row and reserved words 0; truncated / opacity-only
+rows; empty table without filter states and clearing on failed build.
+`helpers.mjs` `runKernelTables` gains `filterMatrixCount` / `filterMatrices` /
+`filterMatrixStride` readback. Pre-existing base failure (unchanged by M415):
+`tests/abi_v2.rs js_encoded_ust1_fixture_decodes_and_resolves` fails at the
+base commit with `ust1-non-canonical-field-mask`.
+
+### Provenance (M415, 2026-12-30)
+
+Committed feature-off `dist/audit_render_plan_kernel.wasm` rebuilt from this
+tree: **165,900 B**, sha256
+`bd93c869b1d0d9a0e0eae5318566ee1ebded3d2acb5cef8e3eb2e9a3a1c1126a`, 0
+imports, 46 exports (43 functions + `memory` / `__data_end` / `__heap_base`);
+size is unchanged from the pre-M415 committed artifact (165,900 B, sha256
+`04243b9de73745751268a7887529bc1f71748db6e37396010b5c68f45a77dd0c`), the sha
+difference is toolchain provenance only (no feature-off code path changed).
+The `abi-v9` feature-on artifact built for the JS suite (not committed, no new
+wasm dist added): **411,395 B**, 0 imports, 88 exports (85 functions), sha256
+`ba98fdf7e04885b389b43efcb91abd4e91cc7b36fd6ecbaf0adb00279bb53251`, built with
+`--offline --locked --release --target wasm32-unknown-unknown --features
+abi-v9` from this tree. Size / sha are provenance only — no exact pin is
+asserted by tests (M429 policy).

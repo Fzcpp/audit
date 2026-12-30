@@ -170,6 +170,20 @@
 //! reference boxes (fill-box / stroke-box keep failing closed as feature 4).
 //! Item row stride stays 72 f32, words 70/71 stay untouched, and
 //! `air_render_abi_version` stays 3.
+//!
+//! Cargo feature `abi-v9 = ["abi-v8"]` (default off, M415 COMP-1 phase 2)
+//! adds the composed filter-matrix table (85 functions / 88 exports with
+//! `abi-v9` on; the 43/46, 52/55, 55/58, 68/71, 73/76, 77/80, 80/83 and 82/85
+//! lower-profile surfaces stay unchanged): for every filter-state descriptor
+//! row the kernel composes the 3x3 colour matrix and 3-element offset from
+//! the resolved filter step tables with the same f64 formulas as JS
+//! `filterMatrixFor` / `composeFilterMatrices` (`src/air-composite/filters.mjs`)
+//! and emits one 20-float row `[itemIndex, matrix 9, offset 3, alpha, blurPx,
+//! flags, reserved x4]` exposed through `air_render_filter_matrix_count` /
+//! `_ptr` / `_stride_floats`. Values are computed in f64 and stored once as
+//! f32 (per-entry relative rounding bound 2^-24, absolute parity vs the JS
+//! f64 oracle asserted within 1e-6). Existing table strides / offsets are
+//! untouched and `air_render_abi_version` stays 3.
 
 pub mod core_embed;
 pub mod gradient;
@@ -526,6 +540,23 @@ pub const FILTER_FUNCTION_OFF_OFFSET_Y: usize = 5;
 pub const FILTER_FUNCTION_OFF_BLUR: usize = 6;
 pub const FILTER_FUNCTION_OFF_COLOR: usize = 7;
 pub const FILTER_FUNCTION_OFF_RESOURCE_ID: usize = 11;
+
+/// Filter matrix table row stride in f32 words (80 B, feature `abi-v9`):
+/// `[itemIndex, matrix 9 (row-major 3x3), offset 3, alpha, blurPx, flags,
+/// reserved x4]`. One row per filter-state descriptor row (same order and
+/// `itemIndex`). `matrix` / `offset` are the composed colour transform
+/// (`composeFilterMatrices` over the resolved step list, f64 math rounded
+/// once to f32); `alpha` / `blurPx` / `flags` mirror the filter-state row
+/// (`FILTER_STATE_FLAG_*` bitfield); reserved words are 0.
+pub const FILTER_MATRIX_STRIDE_FLOATS: usize = 20;
+pub const FILTER_MATRIX_OFF_ITEM_INDEX: usize = 0;
+pub const FILTER_MATRIX_OFF_MATRIX: usize = 1;
+pub const FILTER_MATRIX_OFF_OFFSET: usize = 10;
+pub const FILTER_MATRIX_OFF_ALPHA: usize = 13;
+pub const FILTER_MATRIX_OFF_BLUR_PX: usize = 14;
+pub const FILTER_MATRIX_OFF_FLAGS: usize = 15;
+pub const FILTER_MATRIX_OFF_RESERVED: usize = 16;
+pub const FILTER_MATRIX_RESERVED_FLOATS: usize = 4;
 
 /// M268 S2c item word 70 text metadata bitfield (see `ITEM_OFF_TEXT_META`).
 pub const TEXT_META_SELECTED: u32 = 1 << 0;
