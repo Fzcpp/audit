@@ -122,6 +122,13 @@ import {
 } from './group-layer.mjs';
 import { snapshotPipelineGLState as snapshotGLState } from './gl-state-tracker.mjs';
 
+// M414: kernel-expanded instance streams (render-plan S2i Stage B, abi-v7)
+// carry one instance-range row `[instanceStart, instanceCount]` per plan item
+// on the packed object. Group slices must gather those ranges instead of
+// assuming a 1:1 item<->instance layout, and forward the marker downstream.
+const KERNEL_EXPANDED_INSTANCE_STREAM = 'kernel-expanded';
+const KERNEL_INSTANCE_RANGE_STRIDE_U32 = 2;
+
 const GL_FALLBACK = Object.freeze({
   FRAMEBUFFER: 0x8d40,
   DRAW_FRAMEBUFFER: 0x8ca9,
@@ -2110,50 +2117,121 @@ export function createCompositePipeline(options = {}) {
             }
             const stride = INSTANCE_STRIDE_FLOATS;
             const fullBuffer = fullPacked && ArrayBuffer.isView(fullPacked.buffer) ? fullPacked.buffer : null;
-            if (!fullBuffer || fullBuffer.length < plan.items.length * stride) {
-              throw new RenderContractError([{
-                index: node.index,
-                nodeId: node.nodeId,
-                field: 'group.packed',
-                reason: 'group content draw requires the full-plan packed instance buffer',
-                valueSummary: `items=${pickedItems.length}`,
-              }], execution.count);
-            }
-            const count = pickedItems.length;
-            const subBuffer = new Float32Array(count * stride);
-            for (let k = 0; k < count; k += 1) {
-              const src = pickedIndices[k] * stride;
-              subBuffer.set(fullBuffer.subarray(src, src + stride), k * stride);
+            const kernelExpanded = Boolean(fullPacked && fullPacked.instanceStream === KERNEL_EXPANDED_INSTANCE_STREAM);
+            const pickedCount = pickedItems.length;
+            let instanceCount = pickedCount;
+            let subBuffer = null;
+            let subRanges = null;
+            if (kernelExpanded) {
+              const ranges = fullPacked.itemInstanceRanges;
+              const rangesView = ranges && typeof ranges.length === 'number'
+                && (ArrayBuffer.isView(ranges) || Array.isArray(ranges))
+                ? ranges
+                : null;
+              const rangeRows = fullPacked.itemInstanceRangeCount !== undefined
+                ? fullPacked.itemInstanceRangeCount
+                : (rangesView ? Math.floor(rangesView.length / KERNEL_INSTANCE_RANGE_STRIDE_U32) : 0);
+              const declaredInstances = fullPacked.instanceCount;
+              const rangesValid = rangesView !== null
+                && Number.isInteger(rangeRows)
+                && rangeRows >= plan.items.length
+                && Number.isInteger(declaredInstances) && declaredInstances >= 0
+                && rangesView.length >= plan.items.length * KERNEL_INSTANCE_RANGE_STRIDE_U32;
+              if (!fullBuffer || !rangesValid || fullBuffer.length < declaredInstances * stride) {
+                throw new RenderContractError([{
+                  index: node.index,
+                  nodeId: node.nodeId,
+                  field: 'group.packed',
+                  reason: 'group content draw requires the kernel-expanded instance stream and its per-item instance-range table',
+                  valueSummary: `items=${pickedCount}`,
+                }], execution.count);
+              }
+              subRanges = new Uint32Array(pickedCount * KERNEL_INSTANCE_RANGE_STRIDE_U32);
+              let total = 0;
+              for (let k = 0; k < pickedCount; k += 1) {
+                const row = pickedIndices[k] * KERNEL_INSTANCE_RANGE_STRIDE_U32;
+                const start = rangesView[row];
+                const rangeCount = rangesView[row + 1];
+                if (!Number.isInteger(start) || start < 0 || !Number.isInteger(rangeCount)
+                  || rangeCount < 1 || start + rangeCount > declaredInstances) {
+                  throw new RenderContractError([{
+                    index: node.index,
+                    nodeId: node.nodeId,
+                    field: 'group.packed',
+                    reason: 'group content draw item instance range is out of bounds for the kernel-expanded stream',
+                    valueSummary: `item=${pickedIndices[k]} start=${String(start)} count=${String(rangeCount)}`,
+                  }], execution.count);
+                }
+                subRanges[k * KERNEL_INSTANCE_RANGE_STRIDE_U32] = total;
+                subRanges[k * KERNEL_INSTANCE_RANGE_STRIDE_U32 + 1] = rangeCount;
+                total += rangeCount;
+              }
+              instanceCount = total;
+              subBuffer = new Float32Array(instanceCount * stride);
+              let cursor = 0;
+              for (let k = 0; k < pickedCount; k += 1) {
+                const row = pickedIndices[k] * KERNEL_INSTANCE_RANGE_STRIDE_U32;
+                const start = rangesView[row];
+                const rangeCount = rangesView[row + 1];
+                subBuffer.set(
+                  fullBuffer.subarray(start * stride, (start + rangeCount) * stride),
+                  cursor,
+                );
+                cursor += rangeCount * stride;
+              }
+            } else {
+              if (!fullBuffer || fullBuffer.length < plan.items.length * stride) {
+                throw new RenderContractError([{
+                  index: node.index,
+                  nodeId: node.nodeId,
+                  field: 'group.packed',
+                  reason: 'group content draw requires the full-plan packed instance buffer',
+                  valueSummary: `items=${pickedCount}`,
+                }], execution.count);
+              }
+              subBuffer = new Float32Array(pickedCount * stride);
+              for (let k = 0; k < pickedCount; k += 1) {
+                const src = pickedIndices[k] * stride;
+                subBuffer.set(fullBuffer.subarray(src, src + stride), k * stride);
+              }
             }
             const gradTable = (plan.gradTable !== undefined && plan.gradTable !== null ? plan.gradTable : null)
               || (fullPacked && fullPacked.gradTable ? fullPacked.gradTable : null);
             const clipTable = (fullPacked && fullPacked.clipTable) || (plan.clipTable !== undefined ? plan.clipTable : null) || null;
             const subPacked = {
               buffer: subBuffer,
-              instanceCount: count,
+              instanceCount,
               strideFloats: stride,
-              floatLength: count * stride,
-              byteLength: count * stride * 4,
+              floatLength: instanceCount * stride,
+              byteLength: instanceCount * stride * 4,
               gradTable,
             };
             if (clipTable) subPacked.clipTable = clipTable;
+            if (kernelExpanded) {
+              subPacked.instanceStream = KERNEL_EXPANDED_INSTANCE_STREAM;
+              subPacked.itemInstanceRanges = subRanges;
+              subPacked.itemInstanceRangeCount = pickedCount;
+            }
             // Explicit slice draw input: mirrors (boxes/textRuns/backgroundLayers)
             // keep full-plan indices and are intentionally omitted; clip
             // ancestry maps stay plan-scoped (keyed by node id) so inherited
             // clip shapes still resolve across the slice.
             const drawInput = {
               items: pickedItems,
-              itemCount: count,
+              itemCount: pickedCount,
               instances: subBuffer,
-              count,
-              instanceCount: count,
+              count: instanceCount,
+              instanceCount,
               strideFloats: stride,
               packed: subPacked,
               textures: texturesForGroups,
               gradTable,
-              meta: pickedItems,
               viewport: plan.viewport,
             };
+            // M414: meta is indexed per instance by the batch scan; only attach
+            // it when the slice is 1:1 with its instances (a kernel-expanded
+            // slice can carry more instances than items).
+            if (pickedCount === instanceCount) drawInput.meta = pickedItems;
             if (plan.nodeParentIds !== undefined) drawInput.nodeParentIds = plan.nodeParentIds;
             if (plan.nodeClipShapes !== undefined) drawInput.nodeClipShapes = plan.nodeClipShapes;
             if (clipTable) drawInput.clipTable = clipTable;
