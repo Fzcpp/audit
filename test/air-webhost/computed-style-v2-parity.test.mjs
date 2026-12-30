@@ -256,3 +256,35 @@ test('M463 kernel-mode getComputedStyle inherits origin font-size/color on a pse
   assert.equal(kernelSnap.getPropertyValue('font-size'), '22px');
   assert.equal(kernelSnap.getPropertyValue('color'), 'rgb(1, 2, 3)');
 });
+
+test('M463 kernel-mode getComputedStyle lifts vertical-align/font-family and full inherited set on a pseudo without a rule', () => {
+  const css = `
+    html, body { margin: 0; }
+    .host {
+      font-size: 22px; color: rgb(1, 2, 3); font-weight: 700; line-height: 1.5;
+      letter-spacing: 2px; text-align: center; text-transform: uppercase;
+      white-space: nowrap; visibility: hidden; pointer-events: none;
+      font-family: Arial; vertical-align: middle;
+    }
+  `;
+  const { doc, jsService, kernelService } = makeServices(css, '<div id="h" class="host"></div>');
+  const node = doc.getElementById('h');
+  const jsHost = jsService.getComputedStyle(node);
+  const kernelHost = kernelService.getComputedStyle(node);
+  for (const prop of ['font-family', 'vertical-align']) {
+    assert.equal(kernelHost.getPropertyValue(prop), jsHost.getPropertyValue(prop), `host ${prop}`);
+  }
+  assert.equal(kernelHost.getPropertyValue('font-family'), 'Arial');
+  assert.equal(kernelHost.getPropertyValue('vertical-align'), 'middle');
+
+  const jsPseudo = jsService.getComputedStyle(node, '::before');
+  const kernelPseudo = kernelService.getComputedStyle(node, '::before');
+  const inherited = ['font-size', 'color', 'font-weight', 'line-height', 'letter-spacing', 'text-align', 'text-transform', 'white-space', 'visibility', 'pointer-events', 'font-family'];
+  const mismatches = [];
+  for (const prop of inherited) {
+    const expected = jsPseudo.getPropertyValue(prop);
+    const actual = kernelPseudo.getPropertyValue(prop);
+    if (actual !== expected) mismatches.push(`${prop}: js=${JSON.stringify(expected)} kernel=${JSON.stringify(actual)}`);
+  }
+  assert.deepEqual(mismatches, []);
+});

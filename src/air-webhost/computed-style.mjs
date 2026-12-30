@@ -137,6 +137,7 @@ import {
   STYLE_V2_REV1_WORD,
   STYLE_V2_UNIT,
   STYLE_V2_WORD,
+  decodeStyleRecordV2Strict,
 } from '../air-contracts/style-record-v2.mjs';
 import { SIDE_TABLE_REF_WORD } from '../air-contracts/style-side-tables-core.mjs';
 import { STYLE_V2_PAINT_WORD } from '../air-style/style-record-v2-emit.mjs';
@@ -1596,6 +1597,46 @@ function v2LengthToPx(words, spec, fontSize, viewport) {
   }
 }
 
+function v2LengthCssText(words, unitWord, valueWord, fontSize, viewport) {
+  const unit = words[unitWord] >>> 0;
+  if (unit === STYLE_V2_UNIT.autoNone || unit === STYLE_V2_UNIT.autoKeyword) return undefined;
+  const value = readV2F32Word(words, valueWord);
+  const vpWidth = Number.isFinite(viewport.width) ? viewport.width : 0;
+  const vpHeight = Number.isFinite(viewport.height) ? viewport.height : 0;
+  switch (unit) {
+    case STYLE_V2_UNIT.px: return fmtPx(value);
+    case STYLE_V2_UNIT.percent: return `${fmtNum(value)}%`;
+    case STYLE_V2_UNIT.em: return fmtPx(value * fontSize);
+    case STYLE_V2_UNIT.rem: return fmtPx(value * 16);
+    case STYLE_V2_UNIT.vw: return fmtPx((value / 100) * vpWidth);
+    case STYLE_V2_UNIT.vh: return fmtPx((value / 100) * vpHeight);
+    default: return undefined;
+  }
+}
+
+function v2LengthTextMap(words, fontSize, viewport) {
+  const out = {};
+  const add = (prop, unitWord, valueWord) => {
+    const text = v2LengthCssText(words, unitWord, valueWord, fontSize, viewport);
+    if (text !== undefined) out[prop] = text;
+  };
+  add('margin-top', STYLE_V2_WORD.MARGIN_TOP_UNIT, STYLE_V2_WORD.MARGIN_TOP_VALUE);
+  add('margin-right', STYLE_V2_WORD.MARGIN_RIGHT_UNIT, STYLE_V2_WORD.MARGIN_RIGHT_VALUE);
+  add('margin-bottom', STYLE_V2_WORD.MARGIN_BOTTOM_UNIT, STYLE_V2_WORD.MARGIN_BOTTOM_VALUE);
+  add('margin-left', STYLE_V2_WORD.MARGIN_LEFT_UNIT, STYLE_V2_WORD.MARGIN_LEFT_VALUE);
+  add('padding-top', STYLE_V2_WORD.PADDING_TOP_UNIT, STYLE_V2_WORD.PADDING_TOP_VALUE);
+  add('padding-right', STYLE_V2_WORD.PADDING_RIGHT_UNIT, STYLE_V2_WORD.PADDING_RIGHT_VALUE);
+  add('padding-bottom', STYLE_V2_WORD.PADDING_BOTTOM_UNIT, STYLE_V2_WORD.PADDING_BOTTOM_VALUE);
+  add('padding-left', STYLE_V2_WORD.PADDING_LEFT_UNIT, STYLE_V2_WORD.PADDING_LEFT_VALUE);
+  add('border-top-width', STYLE_V2_WORD.BORDER_TOP_WIDTH_UNIT, STYLE_V2_WORD.BORDER_TOP_WIDTH_VALUE);
+  add('border-right-width', STYLE_V2_WORD.BORDER_RIGHT_WIDTH_UNIT, STYLE_V2_WORD.BORDER_RIGHT_WIDTH_VALUE);
+  add('border-bottom-width', STYLE_V2_WORD.BORDER_BOTTOM_WIDTH_UNIT, STYLE_V2_WORD.BORDER_BOTTOM_WIDTH_VALUE);
+  add('border-left-width', STYLE_V2_WORD.BORDER_LEFT_WIDTH_UNIT, STYLE_V2_WORD.BORDER_LEFT_WIDTH_VALUE);
+  add('column-gap', STYLE_V2_WORD.COLUMN_GAP_UNIT, STYLE_V2_WORD.COLUMN_GAP_VALUE);
+  add('row-gap', STYLE_V2_WORD.ROW_GAP_UNIT, STYLE_V2_WORD.ROW_GAP_VALUE);
+  return out;
+}
+
 function projectV2StyleRowToV1(words, viewport) {
   const rec = createStyleRecord();
   const u32 = rec.u32;
@@ -1723,6 +1764,33 @@ function projectV2StyleRowToV1(words, viewport) {
   return rec;
 }
 
+function inheritedPseudoRecordFrom(originEntry) {
+  const rec = createStyleRecord();
+  const src = originEntry && originEntry.record;
+  if (!src || !src.f32 || !src.u32) return rec;
+  const copyF32 = (slot) => {
+    const value = src.f32[slot];
+    if (Number.isFinite(value)) rec.f32[slot] = value;
+  };
+  const copyU32 = (slot) => {
+    rec.u32[slot] = src.u32[slot] >>> 0;
+  };
+  copyF32(STYLE_U32.COLOR_R);
+  copyF32(STYLE_U32.COLOR_G);
+  copyF32(STYLE_U32.COLOR_B);
+  copyF32(STYLE_U32.COLOR_A);
+  copyF32(STYLE_U32.FONT_SIZE);
+  copyF32(STYLE_U32.FONT_WEIGHT);
+  copyF32(STYLE_U32.LINE_HEIGHT);
+  copyF32(STYLE_U32.LETTER_SPACING);
+  copyU32(STYLE_U32.TEXT_ALIGN);
+  copyU32(STYLE_U32.TEXT_TRANSFORM);
+  copyU32(STYLE_U32.WHITE_SPACE);
+  copyU32(STYLE_U32.VISIBILITY);
+  copyU32(STYLE_U32.POINTER_EVENTS);
+  return rec;
+}
+
 function mapV2SideTablesForSnapshot(sideTables) {
   if (!sideTables || typeof sideTables !== 'object') return null;
   if (!Array.isArray(sideTables.transforms)) return sideTables;
@@ -1741,6 +1809,18 @@ function mapV2SideTablesForSnapshot(sideTables) {
 function adaptV2ResolverEntry(entry, resolver, node, pseudoName, resolveOptions, viewport) {
   if (!entry || !isStyleRecordV2Row(entry.record)) return entry;
   const words = entry.record;
+  // Strict v2 validation (schema rev 0..3, reserved words, enum/unit ranges)
+  // before projecting: the kernel row must satisfy the same contract the
+  // decode path enforces.
+  let v2DecodeError = null;
+  try {
+    const row = words.length === STYLE_RECORD_V2_STRIDE_WORDS
+      ? words
+      : words.subarray(0, STYLE_RECORD_V2_STRIDE_WORDS);
+    decodeStyleRecordV2Strict(row);
+  } catch (err) {
+    v2DecodeError = err;
+  }
   let rawSideTables = null;
   try {
     if (resolver && typeof resolver.getStyleRecordV2SideTables === 'function') {
@@ -1755,6 +1835,7 @@ function adaptV2ResolverEntry(entry, resolver, node, pseudoName, resolveOptions,
     record: projectV2StyleRowToV1(words, viewport),
     sideTables,
     tables: sideTables,
+    v2DecodeError,
   };
   const call = (name, ...args) => {
     if (!resolver || typeof resolver[name] !== 'function') return undefined;
@@ -1794,6 +1875,33 @@ function adaptV2ResolverEntry(entry, resolver, node, pseudoName, resolveOptions,
 
   const marginAuto = call('getMarginAuto', node, pseudoArg);
   if (marginAuto && typeof marginAuto === 'object') next.marginAuto = marginAuto;
+
+  const vp = viewport && typeof viewport === 'object'
+    ? {
+      width: Number.isFinite(viewport.width) ? viewport.width : 0,
+      height: Number.isFinite(viewport.height) ? viewport.height : 0,
+    }
+    : { width: 0, height: 0 };
+  const v2FontSize = fontSizeKind === STYLE_V2_KIND.scalar.value
+    ? readV2F32Word(words, STYLE_V2_WORD.FONT_SIZE_VALUE)
+    : 16;
+  next.v2LengthText = v2LengthTextMap(words, v2FontSize, vp);
+
+  const verticalAlign = call('getVerticalAlign', node, pseudoArg);
+  if (typeof verticalAlign === 'string') next.verticalAlign = verticalAlign;
+  try {
+    const textExtrasId = words[SIDE_TABLE_REF_WORD.textExtras] >>> 0;
+    if (textExtrasId !== 0 && sideTables
+      && Array.isArray(sideTables.textExtras) && Array.isArray(sideTables.fontFamilies)) {
+      const row = sideTables.textExtras[textExtrasId - 1];
+      const familyId = row && row.fontFamilyId !== undefined ? row.fontFamilyId >>> 0 : 0;
+      if (familyId !== 0 && typeof sideTables.fontFamilies[familyId - 1] === 'string') {
+        next.fontFamily = sideTables.fontFamilies[familyId - 1];
+      }
+    }
+  } catch {
+    // font-family is best effort (side-table interner shape may vary)
+  }
 
   const zIndexKind = words[STYLE_V2_WORD.Z_INDEX_KIND] >>> 0;
   const zIndexValue = words[STYLE_V2_WORD.Z_INDEX_VALUE] | 0;
@@ -1957,6 +2065,15 @@ function buildSnapshotValues(input) {
         if (entry.marginAuto[side] === true) values[`margin-${side}`] = 'auto';
       }
     }
+    // Kernel mode: preserve authored percent/em length units (the projected
+    // v1 px slots lose them); the JS oracle keeps percent values verbatim.
+    if (entry && entry.v2LengthText && typeof entry.v2LengthText === 'object') {
+      for (let i = 0; i < FLOAT_PX_SLOT_KEYS.length; i += 1) {
+        const prop = FLOAT_PX_SLOT_KEYS[i];
+        const text = entry.v2LengthText[prop];
+        if (text !== undefined && effTrim(prop) === undefined) values[prop] = text;
+      }
+    }
     values['border-style'] = collapse4([
       BORDER_STYLE_NAMES[readStyleU32(record, STYLE_U32.BORDER_STYLE)] || 'none',
       BORDER_STYLE_NAMES[readStyleU32(record, STYLE_U32.BORDER_STYLE)] || 'none',
@@ -2035,6 +2152,14 @@ function buildSnapshotValues(input) {
     if (effTrim('row-gap') !== undefined) {
       const resolved = resolveDeclaredLengthPx('row-gap');
       if (resolved !== undefined) values['row-gap'] = resolved === 'normal' ? 'normal' : resolved;
+    }
+    if (entry && entry.v2LengthText && typeof entry.v2LengthText === 'object') {
+      if (effTrim('column-gap') === undefined && entry.v2LengthText['column-gap'] !== undefined) {
+        values['column-gap'] = entry.v2LengthText['column-gap'];
+      }
+      if (effTrim('row-gap') === undefined && entry.v2LengthText['row-gap'] !== undefined) {
+        values['row-gap'] = entry.v2LengthText['row-gap'];
+      }
     }
     values.gap = values['column-gap'] === values['row-gap']
       ? values['row-gap']
@@ -2208,6 +2333,14 @@ function buildSnapshotValues(input) {
     if (raw !== undefined) {
       const low = raw.toLowerCase();
       values[prop] = low === 'inherit' ? raw : raw;
+    } else if (entry) {
+      // Kernel mode: no effective map; lift the longhands the kernel exposes
+      // through its getters / side tables.
+      if (prop === 'vertical-align' && typeof entry.verticalAlign === 'string') {
+        values[prop] = entry.verticalAlign;
+      } else if (prop === 'font-family' && typeof entry.fontFamily === 'string' && entry.fontFamily !== '') {
+        values[prop] = entry.fontFamily;
+      }
     }
   }
 
@@ -3321,12 +3454,20 @@ export function createComputedStyleService(options = {}) {
       return {
         node,
         pseudoElement: pseudoName,
-        record: null,
+        // Kernel mode: no `_computeEntryMemoized`; synthesize an
+        // inherited-only record (defaults + inherited slots copied from the
+        // origin element) so every inherited property matches the JS oracle.
+        record: inheritedPseudoRecordFrom(originEntry),
         effective: inherited,
         rawCustom: originEntry.rawCustom instanceof Map ? new Map(originEntry.rawCustom) : new Map(),
         fontSize: originEntry.fontSize,
         rootFontSizeForChildren: originEntry.rootFontSizeForChildren,
         color: originEntry.color,
+        whiteSpace: originEntry.whiteSpace,
+        wordBreak: originEntry.wordBreak,
+        overflowWrap: originEntry.overflowWrap,
+        fontFamily: originEntry.fontFamily,
+        verticalAlign: originEntry.verticalAlign,
       };
     }
     return null;
