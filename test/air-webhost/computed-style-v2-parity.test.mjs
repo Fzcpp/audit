@@ -319,3 +319,48 @@ test('M463 r3: unset gap stays normal, pseudo does not inherit vertical-align, p
   assert.equal(kernelPseudo.getPropertyValue('margin-top'), '3px');
   assert.equal(kernelPseudo.getPropertyValue('padding-top'), '4px');
 });
+
+test('M463 r4: pseudo without a rule inherits text-shadow, font-style and font-variant-numeric', () => {
+  const css = `
+    html, body { margin: 0; }
+    .host {
+      font-style: italic;
+      font-variant-numeric: tabular-nums;
+      text-shadow: 1px 2px 3px rgb(255, 0, 0);
+    }
+  `;
+  const { doc, jsService, kernelService } = makeServices(css, '<div id="h" class="host"></div>');
+  const node = doc.getElementById('h');
+  const jsPseudo = jsService.getComputedStyle(node, '::before');
+  const kernelPseudo = kernelService.getComputedStyle(node, '::before');
+  for (const prop of ['font-style', 'font-variant-numeric', 'text-shadow']) {
+    assert.equal(kernelPseudo.getPropertyValue(prop), jsPseudo.getPropertyValue(prop), `pseudo ${prop}`);
+  }
+  assert.equal(kernelPseudo.getPropertyValue('font-style'), 'italic');
+  assert.equal(kernelPseudo.getPropertyValue('font-variant-numeric'), 'tabular-nums');
+  assert.equal(kernelPseudo.getPropertyValue('text-shadow'), '1px 2px 3px rgb(255, 0, 0)');
+});
+
+test('M463 r4: a row rejected by strict v2 decode fails closed (no word-derived color/font-size)', () => {
+  const { doc } = makeServices('html, body { margin: 0; }', '<div id="x"></div>');
+  const node = doc.getElementById('x');
+  const badRow = new Uint32Array(128);
+  badRow[0] = 99; // unsupported schema rev
+  badRow[93] = 0x3f800000; // COLOR_R = 1.0
+  badRow[96] = 0x3f800000; // COLOR_A = 1.0
+  badRow[75] = 1; // FONT_SIZE_KIND scalar
+  badRow[76] = 0x42200000; // FONT_SIZE = 40
+  const fakeResolver = {
+    resolveNode: () => badRow,
+    getStyleRecordV2: () => badRow,
+    getStyleRecordV2SideTables: () => ({}),
+  };
+  const service = createComputedStyleService({
+    doc,
+    getViewport: () => VIEWPORT,
+    resolver: fakeResolver,
+  });
+  const snap = service.getComputedStyle(node);
+  assert.equal(snap.getPropertyValue('color'), 'rgb(0, 0, 0)');
+  assert.equal(snap.getPropertyValue('font-size'), '16px');
+});

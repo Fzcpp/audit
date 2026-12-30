@@ -1771,6 +1771,21 @@ function projectV2StyleRowToV1(words, viewport) {
   return rec;
 }
 
+function inheritedPseudoBoxExtras(boxExtras) {
+  if (!boxExtras || typeof boxExtras !== 'object') return null;
+  const inherited = {
+    fontStyle: boxExtras.fontStyle,
+    fontVariantNumeric: boxExtras.fontVariantNumeric,
+    whiteSpace: boxExtras.whiteSpace,
+    wordBreak: boxExtras.wordBreak,
+    overflowWrap: boxExtras.overflowWrap,
+  };
+  if (Array.isArray(boxExtras.textShadow) && boxExtras.textShadow.length > 0) {
+    inherited.textShadow = boxExtras.textShadow;
+  }
+  return inherited;
+}
+
 function inheritedPseudoRecordFrom(originEntry) {
   const rec = createStyleRecord();
   const src = originEntry && originEntry.record;
@@ -1828,6 +1843,11 @@ function adaptV2ResolverEntry(entry, resolver, node, pseudoName, resolveOptions,
   } catch (err) {
     v2DecodeError = err;
   }
+  if (v2DecodeError !== null) {
+    // A row rejected by the strict v2 contract fails closed: drop the record
+    // and every word-derived lift so the snapshot reports initial values.
+    return { ...entry, record: null, v2DecodeError };
+  }
   let rawSideTables = null;
   try {
     if (resolver && typeof resolver.getStyleRecordV2SideTables === 'function') {
@@ -1839,9 +1859,7 @@ function adaptV2ResolverEntry(entry, resolver, node, pseudoName, resolveOptions,
   const sideTables = mapV2SideTablesForSnapshot(rawSideTables);
   const next = {
     ...entry,
-    // A row rejected by the strict v2 contract fails closed: keep no record
-    // so the snapshot reports initial values instead of misreading words.
-    record: v2DecodeError === null ? projectV2StyleRowToV1(words, viewport) : null,
+    record: projectV2StyleRowToV1(words, viewport),
     sideTables,
     tables: sideTables,
     v2DecodeError,
@@ -3476,6 +3494,8 @@ export function createComputedStyleService(options = {}) {
         wordBreak: originEntry.wordBreak,
         overflowWrap: originEntry.overflowWrap,
         fontFamily: originEntry.fontFamily,
+        textShadow: Array.isArray(originEntry.textShadow) ? originEntry.textShadow : undefined,
+        boxExtras: inheritedPseudoBoxExtras(originEntry.boxExtras),
       };
     }
     return null;
