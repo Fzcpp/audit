@@ -232,6 +232,12 @@ pub struct PlanOutput {
     /// backgroundLayers gradient items (feature `abi-v6`).
     #[cfg(feature = "abi-v6")]
     pub bg_layer_info: Vec<f32>,
+    /// Background-layer geometry rows (stride
+    /// `bg_geometry::BG_GEOMETRY_STRIDE_FLOATS` = 24): per layer / per tile
+    /// geometry resolved from the UST1 `backgroundLayers` fields (feature
+    /// `abi-v10`).
+    #[cfg(feature = "abi-v10")]
+    pub bg_geometry: Vec<f32>,
     /// S2i Stage B side-channel data (feature `abi-v7`): glyph text-shadow
     /// halo layers (f64 alpha) and glyph text-gradient payloads keyed by item
     /// row index; consumed by `crate::s2i::expand_stream`.
@@ -1127,6 +1133,10 @@ struct PaintExtras<'a> {
     /// Node-bound SVG resource (`quad_kind = 2`) (feature `abi-v5`).
     #[cfg(feature = "abi-v5")]
     svg_resource: Option<ResolvedResource>,
+    /// Per-layer backgroundLayers geometry inputs (UST1 row geometry fields +
+    /// image natural size) resolved alongside `bg_layers` (feature `abi-v10`).
+    #[cfg(feature = "abi-v10")]
+    bg_geometry: Option<&'a [crate::bg_geometry::BgGeometryLayer]>,
     #[cfg(not(feature = "abi-v2"))]
     _marker: core::marker::PhantomData<&'a ()>,
 }
@@ -1182,6 +1192,9 @@ struct Walker<'a> {
     /// Emitted background-layer info records (feature `abi-v6`).
     #[cfg(feature = "abi-v6")]
     bg_layer_info: Vec<s2f::BgLayerInfoRecord>,
+    /// Background-layer geometry rows (feature `abi-v10`).
+    #[cfg(feature = "abi-v10")]
+    bg_geometry: Vec<f32>,
     /// S2i Stage B side-channel capture (feature `abi-v7`).
     #[cfg(feature = "abi-v7")]
     s2i: S2iSideData,
@@ -1810,6 +1823,74 @@ impl<'a> Walker<'a> {
         }
     }
 
+    /// `abi-v10` backgroundLayers geometry input resolver: reads the same UST1
+    /// `backgroundLayers` row as `resolve_background_layers` and maps each
+    /// layer's geometry fields (`size_kind` / `size_x` / `size_y` /
+    /// `position_x` / `position_y` / `repeat_x` / `repeat_y` / `clip` /
+    /// `origin`) plus the image layer's natural size (`ResourceTable.natural`)
+    /// into `BgGeometryLayer` inputs. A node whose style row carries a non-px
+    /// padding unit fails closed with `FEATURE_BG_GEOMETRY_PADDING_UNIT` (the
+    /// px-only insets model cannot resolve the content box).
+    #[cfg(feature = "abi-v10")]
+    fn resolve_bg_geometry_layers(
+        &self,
+        node: &NodeRow,
+        style: &DecodedStyle,
+    ) -> Result<Option<Vec<crate::bg_geometry::BgGeometryLayer>>, PlanError> {
+        let Some(bref) = style.background_layers_ref else {
+            return Ok(None);
+        };
+        let Some(view) = self.side.view else {
+            return Err(PlanError::Unsupported {
+                feature: crate::FEATURE_BACKGROUND_LAYERS,
+                node: node.node_id,
+            });
+        };
+        let rows = &view.ust1.document.tables.background_layers;
+        if rows.is_empty() {
+            return Err(PlanError::Unsupported {
+                feature: crate::FEATURE_BACKGROUND_LAYERS,
+                node: node.node_id,
+            });
+        }
+        let index = (bref - 1) as usize;
+        let Some(row) = rows.get(index) else {
+            return Err(PlanError::protocol("background-layers-ref-out-of-range"));
+        };
+        if style.padding_non_px {
+            return Err(PlanError::Unsupported {
+                feature: crate::FEATURE_BG_GEOMETRY_PADDING_UNIT,
+                node: node.node_id,
+            });
+        }
+        let images = &view.ust1.document.tables.images;
+        let mut layers = Vec::with_capacity(row.layers.len());
+        for layer in &row.layers {
+            let natural = if layer.kind == 3 && layer.image_ref != 0 {
+                images
+                    .get((layer.image_ref - 1) as usize)
+                    .and_then(|image_row| self.resource_by_id(image_row.resource_id))
+                    .and_then(|res| res.natural)
+            } else {
+                None
+            };
+            layers.push(crate::bg_geometry::BgGeometryLayer {
+                kind: layer.kind,
+                size_kind: layer.size_kind,
+                size_x: layer.size_x,
+                size_y: layer.size_y,
+                position_x: layer.position_x,
+                position_y: layer.position_y,
+                repeat_x: layer.repeat_x,
+                repeat_y: layer.repeat_y,
+                clip: layer.clip,
+                origin: layer.origin,
+                natural,
+            });
+        }
+        Ok(Some(layers))
+    }
+
     /// Resolve the StyleRecord v2 word 119 `images` side-row under feature
     /// `abi-v5`. Without UST1 side tables or with an empty images table the
     /// ref keeps the pre-slice fail-closed behavior (feature 12); an
@@ -2303,6 +2384,12 @@ impl<'a> Walker<'a> {
         } else {
             None
         };
+        #[cfg(feature = "abi-v10")]
+        let bg_geometry_layers = if visible {
+            self.resolve_bg_geometry_layers(node, &style)?
+        } else {
+            None
+        };
         #[cfg(all(feature = "abi-v2", not(feature = "abi-v4")))]
         let filter_blur = if visible {
             self.resolve_filters(node, &style)?
@@ -2435,6 +2522,8 @@ impl<'a> Walker<'a> {
                                 (row.box_layers.as_slice(), (*sref - 1) as f64)
                             }),
                             bg_layers: background_layers.as_ref().map(|(_, layers)| layers.as_slice()),
+                            #[cfg(feature = "abi-v10")]
+                            bg_geometry: bg_geometry_layers.as_deref(),
                             backdrop_blur,
                             filter_state: filter_state.as_ref(),
                             #[cfg(feature = "abi-v5")]
@@ -2642,6 +2731,8 @@ impl<'a> Walker<'a> {
         let shadow = self.resolve_shadow(node, &style)?;
         #[cfg(feature = "abi-v2")]
         let background_layers = self.resolve_background_layers(node, &style)?;
+        #[cfg(feature = "abi-v10")]
+        let bg_geometry_layers = self.resolve_bg_geometry_layers(node, &style)?;
         #[cfg(all(feature = "abi-v2", not(feature = "abi-v4")))]
         let filter_blur = self.resolve_filters(node, &style)?;
         #[cfg(all(feature = "abi-v2", not(feature = "abi-v4")))]
@@ -2737,6 +2828,8 @@ impl<'a> Walker<'a> {
                     (row.box_layers.as_slice(), (*sref - 1) as f64)
                 }),
                 bg_layers: background_layers.as_ref().map(|(_, layers)| layers.as_slice()),
+                #[cfg(feature = "abi-v10")]
+                bg_geometry: bg_geometry_layers.as_deref(),
                 backdrop_blur,
                 filter_state: filter_state.as_ref(),
                 #[cfg(feature = "abi-v5")]
@@ -3893,6 +3986,57 @@ impl<'a> Walker<'a> {
         gradient_ready || (paintable_url && (layers.len() > 1 || !has_legacy_image_ref))
     }
 
+    /// Emit the `abi-v10` background-layer geometry rows for one painted node
+    /// (mirrors JS `resolveLayerTileRects` / `resolveLayerImageGeometry` over
+    /// the node's screen-space border box `screen`). One row per concrete tile,
+    /// or one summary row with the outcome flag bits when the layer resolves
+    /// to the default full-box / budget / empty outcome.
+    #[cfg(feature = "abi-v10")]
+    fn emit_bg_geometry(
+        &mut self,
+        node_id: i32,
+        style: &DecodedStyle,
+        screen: &[f64; 4],
+        extras: &PaintExtras<'_>,
+    ) {
+        let Some(layers) = extras.bg_geometry else {
+            return;
+        };
+        if layers.is_empty() {
+            return;
+        }
+        let padding = if style.padding_non_px {
+            [0.0; 4]
+        } else {
+            style.padding_widths
+        };
+        let gctx = self.gradient_context(style);
+        let ctx = crate::bg_geometry::BgGeometryContext {
+            font_size: gctx.font_size,
+            root_font_size: gctx.root_font_size,
+            viewport_w: gctx.viewport_w,
+            viewport_h: gctx.viewport_h,
+        };
+        let layer_count = layers.len() as u32;
+        for (index, layer) in layers.iter().enumerate() {
+            let geometry = crate::bg_geometry::resolve_layer_geometry(
+                *screen,
+                style.border_widths,
+                padding,
+                layer,
+                &ctx,
+            );
+            crate::bg_geometry::push_layer_rows(
+                &mut self.bg_geometry,
+                node_id,
+                index as u32,
+                layer_count,
+                layer,
+                &geometry,
+            );
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn paint_box_surface(
         &mut self,
@@ -3909,6 +4053,8 @@ impl<'a> Walker<'a> {
     ) {
         #[cfg_attr(not(feature = "abi-v2"), allow(unused_variables))]
         let box_radius = resolve_box_radii(style, rect);
+        #[cfg(feature = "abi-v10")]
+        self.emit_bg_geometry(node_id, style, screen, extras);
         // CSS backdrop-filter order: the backdrop snapshot is emitted BEFORE
         // this element's own outer shadows / background / border; the element's
         // filter composite item is emitted AFTER its own paint (before
@@ -5929,6 +6075,8 @@ fn build_plan_inner<'a>(
             image_items: Vec::new(),
             #[cfg(feature = "abi-v6")]
             bg_layer_info: Vec::new(),
+            #[cfg(feature = "abi-v10")]
+            bg_geometry: Vec::new(),
             #[cfg(feature = "abi-v7")]
             s2i: S2iSideData::default(),
         });
@@ -6066,6 +6214,8 @@ fn build_plan_inner<'a>(
         image_items: Vec::new(),
         #[cfg(feature = "abi-v6")]
         bg_layer_info: Vec::new(),
+        #[cfg(feature = "abi-v10")]
+        bg_geometry: Vec::new(),
         #[cfg(feature = "abi-v7")]
         s2i: S2iSideData::default(),
     };
@@ -6133,6 +6283,8 @@ fn build_plan_inner<'a>(
         }
         table
     };
+    #[cfg(feature = "abi-v10")]
+    let bg_geometry = walker.bg_geometry;
     #[cfg(feature = "abi-v2")]
     let mut items = walker.items;
     #[cfg(feature = "abi-v2")]
@@ -6188,6 +6340,8 @@ fn build_plan_inner<'a>(
         image_items,
         #[cfg(feature = "abi-v6")]
         bg_layer_info,
+        #[cfg(feature = "abi-v10")]
+        bg_geometry,
         #[cfg(feature = "abi-v7")]
         s2i: walker.s2i,
     })

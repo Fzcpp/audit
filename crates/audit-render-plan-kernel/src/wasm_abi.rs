@@ -1363,3 +1363,51 @@ pub extern "C" fn air_render_filter_matrix_ptr(handle: u32) -> *const f32 {
 pub extern "C" fn air_render_filter_matrix_stride_floats() -> u32 {
     crate::FILTER_MATRIX_STRIDE_FLOATS as u32
 }
+
+// ---- Render ABI v10 GEOM-2 G2-b background-layer geometry table (M424) ----
+//
+// Compiled only under Cargo feature `abi-v10 = ["abi-v9"]` (default off): the
+// v1 (43/46), abi-v2 (52/55), abi-v3 (55/58), abi-v4 (68/71), abi-v5 (73/76),
+// abi-v6 (77/80), abi-v7 (80/83), abi-v8 (82/85) and abi-v9 (85/88) artifacts
+// stay unchanged; abi-v10 adds 3 exports (88 functions / 91 exports).
+
+/// Background-layer geometry table row count (each row is
+/// `BG_GEOMETRY_STRIDE_FLOATS` = 24 f32 words; feature `abi-v10`). One row per
+/// concrete tile when the layer resolves to tile rects, otherwise one summary
+/// row per layer with `tileCount = 0` and a `BG_GEOMETRY_FLAG_*` outcome bit.
+#[cfg(feature = "abi-v10")]
+#[no_mangle]
+pub extern "C" fn air_render_bg_geometry_count(handle: u32) -> u32 {
+    read_session(handle, |s| {
+        (s.bg_geometry.len() / crate::BG_GEOMETRY_STRIDE_FLOATS) as u32
+    })
+    .unwrap_or(0)
+}
+
+/// Background-layer geometry table payload pointer (f32; gate on
+/// `air_render_bg_geometry_count`; valid until the next mutating call on the
+/// session).
+#[cfg(feature = "abi-v10")]
+#[no_mangle]
+pub extern "C" fn air_render_bg_geometry_ptr(handle: u32) -> *const f32 {
+    SESSIONS.with(|cell| {
+        let table = cell.borrow();
+        if handle == 0 {
+            return std::ptr::null();
+        }
+        match table
+            .get((handle - 1) as usize)
+            .and_then(|slot| slot.as_ref())
+        {
+            Some(session) => session.bg_geometry.as_ptr(),
+            None => std::ptr::null(),
+        }
+    })
+}
+
+/// Background-layer geometry table row stride in f32 words (24).
+#[cfg(feature = "abi-v10")]
+#[no_mangle]
+pub extern "C" fn air_render_bg_geometry_stride_floats() -> u32 {
+    crate::BG_GEOMETRY_STRIDE_FLOATS as u32
+}

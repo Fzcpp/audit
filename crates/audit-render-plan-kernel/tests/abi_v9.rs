@@ -246,8 +246,16 @@ fn export_surface_and_stride_probes() {
         FILTER_MATRIX_OFF_RESERVED + FILTER_MATRIX_RESERVED_FLOATS,
         FILTER_MATRIX_STRIDE_FLOATS
     );
-    assert_eq!(kernel::core_embed::EXPORT_FUNCTION_COUNT, 85);
-    assert_eq!(kernel::core_embed::WASM_EXPORT_COUNT, 88);
+    #[cfg(not(feature = "abi-v10"))]
+    {
+        assert_eq!(kernel::core_embed::EXPORT_FUNCTION_COUNT, 85);
+        assert_eq!(kernel::core_embed::WASM_EXPORT_COUNT, 88);
+    }
+    #[cfg(feature = "abi-v10")]
+    {
+        assert_eq!(kernel::core_embed::EXPORT_FUNCTION_COUNT, 88);
+        assert_eq!(kernel::core_embed::WASM_EXPORT_COUNT, 91);
+    }
     assert_eq!(kernel::core_embed::V1_EXPORT_FUNCTION_NAMES.len(), 43);
     for added in [
         "air_render_filter_matrix_count",

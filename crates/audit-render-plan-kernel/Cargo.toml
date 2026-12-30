@@ -35,6 +35,17 @@ abi-v8 = ["abi-v7"]
 # JS `filterMatrixFor` / `composeFilterMatrices`) and exposes it through
 # `air_render_filter_matrix_count` / `_ptr` / `_stride_floats` (stride 20 f32).
 abi-v9 = ["abi-v8"]
+# M424 GEOM-2 G2-b: background-layer geometry resolution on top of the abi-v9
+# surface (88 functions / 91 exports with abi-v10 on; lower-profile surfaces
+# stay unchanged): the kernel consumes the UST1 backgroundLayers per-layer
+# geometry fields (size_kind / size_x / size_y / position_x / position_y /
+# repeat_x / repeat_y / clip / origin), resolves the positioning area / image
+# rect / per-tile rects with the same math as JS `resolveLayerTileRects` /
+# `resolveLayerImageGeometry` (node border / padding insets from style words
+# 35..42 / 27..34, natural size from `ResourceTable.natural`, shared gradient
+# context / viewport) and exposes the per-tile rows through
+# `air_render_bg_geometry_count` / `_ptr` / `_stride_floats` (stride 24 f32).
+abi-v10 = ["abi-v9"]
 
 [dependencies]
 audit-arena = { path = "../audit-arena" }
