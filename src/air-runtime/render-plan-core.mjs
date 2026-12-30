@@ -44,9 +44,9 @@
  *     fontChainId, transformPctFlags) that the render kernel never consumes;
  *     paint words 1..119 are untouched. Schema rev >= 2 fails closed.
  *   - Adapter pre-scan rejects features the kernel cannot see (typed codes):
- *     pseudo elements (`STAGING_UNSUPPORTED_PSEUDO`), residual legacy paint
- *     fields not represented in the 128-word row — mix-blend-mode, isolation,
- *     outline / native form-control declarations (`STAGING_UNSUPPORTED_LEGACY_EXTRAS`), images / SVG resources
+ *     residual legacy paint fields not represented in the 128-word row —
+ *     mix-blend-mode, isolation, outline / native form-control declarations
+ *     (`STAGING_UNSUPPORTED_LEGACY_EXTRAS`), images / SVG resources
  *     (`STAGING_UNSUPPORTED_RESOURCE`), active animation/transition sampling
  *     inputs (`STAGING_UNSUPPORTED_ANIMATION`), text features without a row
  *     slot — run/glyph text-fill/text-shadow, run-level stroke, glyph-level
@@ -56,6 +56,34 @@
  *     layout-baked `%` translation shifts (`resolvedTransform`,
  *     `STAGING_UNSUPPORTED_BAKED_TRANSFORM`) and silently dropped legacy paint
  *     channels whose row ref is 0 (`STAGING_UNSUPPORTED_STYLE`).
+ *   - M315 S2b pseudo elements: `input.pseudoElements` (descriptor array/Set,
+ *     Map, pseudo-keyed record, single descriptor or per-origin resolver
+ *     function; same accepted shapes as `buildRenderPlan`) is staged as
+ *     render-kernel node kind 2 rows (`::before` code 1 / `::after` code 2;
+ *     other pseudo names are ignored like the JS oracle). Each staged pseudo
+ *     carries the origin element index as parent, the origin node id, its own
+ *     normalized StyleRecord v2 row (from descriptor `styleRecordV2` words,
+ *     else `styleRecordV2Of(originNode, pseudo)`), the descriptor `layoutBox`
+ *     (has_rect bit set; absent falls back to the origin layout rect), the
+ *     normalized content string as bit 3 (`placeholder` eligible), the
+ *     descriptor `clipRect` as 4 f32-bit children-CSR words (bit 4), and
+ *     fail-closed subcase flags bit 5 decoration / bit 6 selection /
+ *     bit 7 `background-clip: text` gradient fill (kernel features 25/26/27).
+ *     Pseudo nodes join the origin children CSR as `::before` bucket (sorted
+ *     by `(order, sequence)`), real children, `::after` bucket. Pseudo content
+ *     runs come from descriptor `runs`/`textRuns`/`contentRuns`/`glyphs`, else
+ *     the text provider called with the synthetic text node and the pseudo
+ *     content box (border box inset by border + padding widths); run rect
+ *     fallback is the content box and run/glyph row meta words stay zero
+ *     (kernel `allow_run_meta = false`). A pseudo style textExtras row (word
+ *     117) whose fill would be applied by the kernel while the JS pseudo path
+ *     ignores it (no `background-clip: text`) is masked: fill-only rows drop
+ *     the staged ref word, stroke+fill rows fail closed
+ *     (`STAGING_UNSUPPORTED_TEXT` `pseudo-text-fill-stroke`). Pseudo items
+ *     decode with JS-compatible `pseudo` (`'::before'`/`'::after'`),
+ *     `placeholder: true`, reattached placeholder text / fontSize /
+ *     letterSpacing, `pseudo-content` box/textRuns/selection mirrors and
+ *     pseudo-keyed text-shadow meta.
  *   - M268 S2c text metadata: text decoration / selection / ellipsis /
  *     background-clip:text gradient fill are staged as descriptor rows
  *     appended to the styles input table (magic 0x53430000 | kind 1..5;
@@ -270,6 +298,11 @@ export const RENDER_PLAN_CORE_FEATURE = Object.freeze({
   BG_LAYER_REPEATING_TILED: 22,
   BG_LAYER_REPEATING_CLIPPED: 23,
   GROUP_ISOLATION: 24,
+  PSEUDO_DECORATION: 25,
+  PSEUDO_SELECTION: 26,
+  PSEUDO_TEXT_GRADIENT: 27,
+  PSEUDO_CONTENT_BOX_UNIT: 28,
+  TEXT_GRADIENT_STOPS: 29,
 });
 
 export const RENDER_PLAN_CORE_FEATURE_NAME = Object.freeze({
@@ -297,6 +330,11 @@ export const RENDER_PLAN_CORE_FEATURE_NAME = Object.freeze({
   22: 'bg-layer-repeating-tiled',
   23: 'bg-layer-repeating-clipped',
   24: 'group-isolation',
+  25: 'pseudo-decoration',
+  26: 'pseudo-selection',
+  27: 'pseudo-text-gradient',
+  28: 'pseudo-content-box-unit',
+  29: 'text-gradient-stops',
 });
 
 export const RENDER_PLAN_CORE_ERROR = Object.freeze({
@@ -1231,6 +1269,7 @@ const ROLE_NAME_BY_CODE = Object.freeze({
   9: 'text-decoration',
   10: 'selection',
   7: 'filter',
+  8: 'pseudo-content',
 });
 const DISPLAY_NONE = DISPLAY.NONE;
 
@@ -1258,11 +1297,11 @@ function failPreScan(message, code, details) {
   throw coreError(message, code, { stage: 'pre-scan', ...details });
 }
 
-function failLegacyExtras(nodeId, field, value) {
+function failLegacyExtras(nodeId, field, value, extra = {}) {
   failPreScan(
     `render-plan core pre-scan: residual legacy field ${field} at node ${nodeId} has no render-kernel row slot`,
     RENDER_PLAN_CORE_ERROR.STAGING_UNSUPPORTED_LEGACY_EXTRAS,
-    { nodeId, field, value: value === undefined ? null : value, feature: field },
+    { nodeId, field, value: value === undefined ? null : value, feature: field, ...extra },
   );
 }
 
@@ -1427,10 +1466,12 @@ function readExtraField(extras, keys) {
   return undefined;
 }
 
-function checkStyleSupport({ nodeId, normalized, rawStyle, extras, row, rawLayout, providerLayers, providerPseudoLayers }) {
+function checkStyleSupport({ nodeId, normalized, rawStyle, extras, row, rawLayout, providerLayers, providerPseudoLayers, pseudo = null, descriptorLayers = null }) {
   // M268 S2c: `background-clip: text` supports only an explicit `textGradient`
   // object source; layer-list and legacy gradient-ref sources fail closed.
-  if (normalized.backgroundClip === 'text') {
+  // M315 S2b: pseudo elements fail closed through kernel feature 27 (pseudo
+  // flag bit 7) instead of the element descriptor-row path.
+  if (!pseudo && normalized.backgroundClip === 'text') {
     if (Array.isArray(normalized.backgroundLayers) && normalized.backgroundLayers.length > 0) {
       failText(nodeId, 'background-clip-text-layers');
     }
@@ -1439,32 +1480,33 @@ function checkStyleSupport({ nodeId, normalized, rawStyle, extras, row, rawLayou
     }
   }
   // 1. Residual legacy paint fields with no 128-word row slot (fail closed).
-  if (isNonNormalBlendValue(normalized.mixBlendMode)) failLegacyExtras(nodeId, 'mix-blend-mode', normalized.mixBlendMode);
+  const legacyExtra = pseudo ? { pseudo } : {};
+  if (isNonNormalBlendValue(normalized.mixBlendMode)) failLegacyExtras(nodeId, 'mix-blend-mode', normalized.mixBlendMode, legacyExtra);
   const extrasMix = readExtraField(extras, ['mixBlendMode', 'mix-blend-mode', 'mix_blend_mode']);
-  if (isNonNormalBlendValue(extrasMix)) failLegacyExtras(nodeId, 'mix-blend-mode', extrasMix);
+  if (isNonNormalBlendValue(extrasMix)) failLegacyExtras(nodeId, 'mix-blend-mode', extrasMix, legacyExtra);
   if (rawStyle && typeof rawStyle === 'object') {
     const rawMix = readExtraField(rawStyle, ['mixBlendMode', 'mix-blend-mode', 'mix_blend_mode']);
-    if (isNonNormalBlendValue(rawMix)) failLegacyExtras(nodeId, 'mix-blend-mode', rawMix);
+    if (isNonNormalBlendValue(rawMix)) failLegacyExtras(nodeId, 'mix-blend-mode', rawMix, legacyExtra);
   }
   const rawIso = rawStyle && typeof rawStyle === 'object' ? readExtraField(rawStyle, ['isolation']) : undefined;
   const extrasIso = readExtraField(extras, ['isolation']);
   if (normalized.isolation === 'isolate'
     || (typeof rawIso === 'string' && rawIso.trim().toLowerCase() === 'isolate')
     || (typeof extrasIso === 'string' && extrasIso.trim().toLowerCase() === 'isolate')) {
-    failLegacyExtras(nodeId, 'isolation', 'isolate');
+    failLegacyExtras(nodeId, 'isolation', 'isolate', legacyExtra);
   }
   // M268 S2c: text decoration / selection / background-clip:text gradient fill
   // are staged as text metadata descriptors (see the staging contract in the
   // module header); only residual legacy paint fields without any kernel slot
   // (outline, native form-control declarations) keep failing closed here.
   if (hasOutlineDeclaration(rawStyle) || hasOutlineDeclaration(extras)) {
-    failLegacyExtras(nodeId, 'outline', 'outline');
+    failLegacyExtras(nodeId, 'outline', 'outline', legacyExtra);
   }
   // M296 S2i-0: native form-control primitives (M873) have no row channel or
   // production style carrier; any staged declaration fails closed instead of
   // being silently dropped.
   if (hasFormControlDeclaration(rawStyle) || hasFormControlDeclaration(extras)) {
-    failLegacyExtras(nodeId, 'formControl', 'formControl');
+    failLegacyExtras(nodeId, 'formControl', 'formControl', legacyExtra);
   }
 
   // 2. Legacy paint channels present in the JS-oracle normalized style but
@@ -1473,32 +1515,49 @@ function checkStyleSupport({ nodeId, normalized, rawStyle, extras, row, rawLayou
   const transformDeclared = normalized.transformRef !== null
     || normalized.transformOrigin !== null
     || (normalized.transform !== null && normalized.transform !== undefined);
-  if (transformDeclared && rowRef(110) === 0) failStyle(nodeId, 'transform-not-in-row');
-  if (normalized.gradRef !== null && rowRef(108) === 0) failStyle(nodeId, 'gradient-not-in-row');
+  if (transformDeclared && rowRef(110) === 0) failStyle(nodeId, 'transform-not-in-row', pseudo ? { pseudo } : undefined);
+  if (normalized.gradRef !== null && rowRef(108) === 0) failStyle(nodeId, 'gradient-not-in-row', pseudo ? { pseudo } : undefined);
+  if (pseudo && Array.isArray(providerPseudoLayers) && providerPseudoLayers.length > 0 && rowRef(114) === 0) {
+    failStyle(nodeId, 'background-layers-not-in-row', { source: 'pseudo-provider', pseudo, layerCount: providerPseudoLayers.length });
+  }
+  if (pseudo && Array.isArray(descriptorLayers) && descriptorLayers.length > 0 && rowRef(114) === 0) {
+    failStyle(nodeId, 'background-layers-not-in-row', { source: 'pseudo-descriptor', pseudo, layerCount: descriptorLayers.length });
+  }
   if (normalized.backgroundLayers !== null && normalized.backgroundLayers !== undefined && rowRef(114) === 0) {
-    failStyle(nodeId, 'background-layers-not-in-row');
+    failStyle(nodeId, 'background-layers-not-in-row', pseudo ? { pseudo } : undefined);
   }
   if (Array.isArray(providerLayers) && providerLayers.length > 0 && rowRef(114) === 0) {
     failStyle(nodeId, 'background-layers-not-in-row', { source: 'provider', layerCount: providerLayers.length });
   }
-  if (providerPseudoLayers === true && rowRef(114) === 0) {
-    failStyle(nodeId, 'background-layers-not-in-row', { source: 'pseudo-provider' });
-  }
   const shadowDeclared = normalized.shadowRef !== null
     || (Array.isArray(normalized.textShadowRef) && normalized.textShadowRef.length > 0);
-  if (shadowDeclared && rowRef(109) === 0) failStyle(nodeId, 'shadow-not-in-row');
+  if (shadowDeclared && rowRef(109) === 0) failStyle(nodeId, 'shadow-not-in-row', pseudo ? { pseudo } : undefined);
   if (Array.isArray(normalized.filter) && normalized.filter.length > 0 && rowRef(112) === 0) {
-    failStyle(nodeId, 'filter-not-in-row');
+    failStyle(nodeId, 'filter-not-in-row', pseudo ? { pseudo } : undefined);
   }
   if (Array.isArray(normalized.backdropFilter) && normalized.backdropFilter.length > 0 && rowRef(113) === 0) {
-    failStyle(nodeId, 'backdrop-filter-not-in-row');
+    failStyle(nodeId, 'backdrop-filter-not-in-row', pseudo ? { pseudo } : undefined);
   }
   if (finiteOr(normalized.backdropBlur, 0) > 0 && rowRef(113) === 0) {
-    failStyle(nodeId, 'backdrop-blur-not-in-row');
+    failStyle(nodeId, 'backdrop-blur-not-in-row', pseudo ? { pseudo } : undefined);
   }
   const textExtrasDeclared = (normalized.textStroke !== null && normalized.textStroke !== undefined)
     || (normalized.textFillColor !== null && normalized.textFillColor !== undefined);
-  if (textExtrasDeclared && rowRef(117) === 0) failStyle(nodeId, 'text-extras-not-in-row');
+  if (pseudo) {
+    // Pseudo content text fill is only consumed by the JS pseudo path under
+    // `background-clip: text`; without it a fill-only textExtras row is
+    // neutralized at staging time and only declared stroke / consumed fill
+    // require the side-table ref.
+    const clipText = normalized.backgroundClip === 'text';
+    const strokeDeclared = normalized.textStroke !== null && normalized.textStroke !== undefined;
+    const fillDeclared = normalized.textFillColor !== null && normalized.textFillColor !== undefined;
+    if (strokeDeclared && rowRef(117) === 0) {
+      failStyle(nodeId, 'text-extras-not-in-row', { pseudo, source: 'stroke' });
+    }
+    if (fillDeclared && clipText && rowRef(117) === 0) {
+      failStyle(nodeId, 'text-extras-not-in-row', { pseudo, source: 'fill' });
+    }
+  } else if (textExtrasDeclared && rowRef(117) === 0) failStyle(nodeId, 'text-extras-not-in-row', pseudo ? { pseudo } : undefined);
   if (normalized.bgImageResId !== null && normalized.bgImageResId !== undefined) {
     failResource(nodeId, 'background-image');
   }
@@ -1680,6 +1739,8 @@ function stageTextRuns({ runs, nodeId, runRows, glyphRows, runsInfo, runMeta, no
         glyphCount,
         meta: meta.info || null,
         nodeMeta: nodeMetaInfo || null,
+        pseudoCode: meta.pseudoCode || 0,
+        pseudo: meta.pseudo || null,
       });
     }
     if (i === 0) firstRunRow = baseRunRow;
@@ -2622,19 +2683,442 @@ function cloneGradientMirror(gradient) {
   };
 }
 
-function hasPseudoInput(input) {
-  // Only actual pseudo-element paint inputs count: a per-origin resolver
-  // function, a non-empty descriptor array, or a non-empty Map/Set. The
-  // runtime wires pseudo box-extras / background-layer providers from the
-  // resolver unconditionally (e.g. StyleResolver.getBackgroundLayers), which
-  // is harmless while no pseudo elements are requested.
-  const value = input.pseudoElements;
-  if (!present(value)) return false;
-  if (typeof value === 'function') return true;
-  if (Array.isArray(value)) return value.length > 0;
-  if (value instanceof Map || value instanceof Set) return value.size > 0;
-  if (typeof value === 'object') return Object.keys(value).length > 0;
+// ---------------------------------------------------------------------------
+// M315 S2b pseudo element input normalization (mirrors render-plan.mjs)
+// ---------------------------------------------------------------------------
+
+const PSEUDO_BEFORE = '::before';
+const PSEUDO_AFTER = '::after';
+const PSEUDO_NAME_BY_KEY = Object.freeze({ before: PSEUDO_BEFORE, after: PSEUDO_AFTER });
+const PSEUDO_DESCRIPTOR_KEYS = new Set([
+  'originNode', 'origin', 'pseudo', 'pseudoElement', 'style', 'rawStyle', 'layoutBox', 'box', 'rect',
+  'content', 'text', 'order', 'runs', 'textRuns', 'contentRuns', 'glyphs', 'boxExtras', 'clipRect',
+  'backgroundLayers', 'styleRecordV2',
+]);
+const PSEUDO_CONTENT_KEYWORDS = new Set([
+  'none', 'normal', 'open-quote', 'close-quote', 'no-open-quote', 'no-close-quote',
+]);
+const PSEUDO_UNRESOLVABLE_FUNCTION = /\b(?:attr|counters?|url)\s*\(/i;
+
+function normalizePseudoElementName(value) {
+  if (value === PSEUDO_BEFORE || value === PSEUDO_AFTER) return value;
+  if (typeof value !== 'string') return null;
+  let s = value.trim().toLowerCase();
+  if (s.startsWith('::')) s = s.slice(2);
+  else if (s.startsWith(':')) s = s.slice(1);
+  return Object.prototype.hasOwnProperty.call(PSEUDO_NAME_BY_KEY, s) ? PSEUDO_NAME_BY_KEY[s] : null;
+}
+
+function pseudoContentOutsideQuotes(s) {
+  let out = '';
+  let i = 0;
+  while (i < s.length) {
+    const ch = s[i];
+    if (ch === '"' || ch === "'") {
+      const quote = ch;
+      i += 1;
+      while (i < s.length && s[i] !== quote) {
+        if (s[i] === '\\') i += 1;
+        i += 1;
+      }
+      i += 1;
+      out += ' ';
+      continue;
+    }
+    out += ch;
+    i += 1;
+  }
+  return out;
+}
+
+function decodeCssContentStringsAdapter(text) {
+  const s = text.trim();
+  if (!s) return null;
+  let i = 0;
+  let out = '';
+  let sawString = false;
+  while (i < s.length) {
+    while (i < s.length && /\s/.test(s[i])) i += 1;
+    if (i >= s.length) break;
+    const quote = s[i];
+    if (quote !== '"' && quote !== "'") return null;
+    sawString = true;
+    i += 1;
+    let closed = false;
+    while (i < s.length) {
+      const ch = s[i];
+      if (ch === '\\' && i + 1 < s.length) {
+        const next = s[i + 1];
+        if (/[0-9a-fA-F]/.test(next)) {
+          let j = i + 1;
+          let hex = '';
+          while (j < s.length && hex.length < 6 && /[0-9a-fA-F]/.test(s[j])) {
+            hex += s[j];
+            j += 1;
+          }
+          if (j < s.length && /\s/.test(s[j])) j += 1;
+          const codePoint = parseInt(hex, 16);
+          out += codePoint > 0 && codePoint <= 0x10ffff ? String.fromCodePoint(codePoint) : '\ufffd';
+          i = j;
+          continue;
+        }
+        if (next === 'n') out += '\n';
+        else if (next === 't') out += '\t';
+        else if (next !== '\n') out += next;
+        i += 2;
+        continue;
+      }
+      if (ch === quote) {
+        closed = true;
+        i += 1;
+        break;
+      }
+      out += ch;
+      i += 1;
+    }
+    if (!closed) return null;
+  }
+  return sawString ? out : null;
+}
+
+function normalizePseudoContentAdapter(content, text) {
+  if (typeof text === 'string' && text.length > 0) return text;
+  if (typeof content !== 'string') return '';
+  const trimmed = content.trim();
+  if (!trimmed) return '';
+  if (PSEUDO_CONTENT_KEYWORDS.has(trimmed.toLowerCase())) return '';
+  if (PSEUDO_UNRESOLVABLE_FUNCTION.test(pseudoContentOutsideQuotes(trimmed))) return '';
+  const decoded = decodeCssContentStringsAdapter(content);
+  return decoded !== null ? decoded : content;
+}
+
+function isPseudoOriginKey(value) {
+  if (value && typeof value === 'object') return true;
+  return typeof value === 'number' && Number.isInteger(value) && value >= 0;
+}
+
+function isStyleV2WordsAdapter(value) {
+  return value instanceof Uint32Array && value.length >= 128;
+}
+
+function clonePseudoExtraValue(value) {
+  if (Array.isArray(value)) return value.map(clonePseudoExtraValue);
+  if (value && typeof value === 'object') {
+    const out = {};
+    for (const key of Object.keys(value)) out[key] = clonePseudoExtraValue(value[key]);
+    return out;
+  }
+  return value;
+}
+
+function normalizePseudoDescriptorAdapter(raw, fallbackOrigin, forcedPseudo, sequence) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const originCandidate = raw.originNode !== undefined
+    ? raw.originNode
+    : (raw.origin !== undefined ? raw.origin : fallbackOrigin);
+  if (!isPseudoOriginKey(originCandidate)) return null;
+  const pseudoRaw = raw.pseudo !== undefined ? raw.pseudo : (raw.pseudoElement !== undefined ? raw.pseudoElement : forcedPseudo);
+  const pseudo = normalizePseudoElementName(pseudoRaw);
+  if (pseudo === null) return null;
+  const rawStyle = raw.style !== undefined ? raw.style : (raw.rawStyle !== undefined ? raw.rawStyle : null);
+  const boxRaw = raw.layoutBox !== undefined ? raw.layoutBox : (raw.box !== undefined ? raw.box : raw.rect);
+  const layoutBox = boxRaw === undefined || boxRaw === null ? null : normalizeRect(boxRaw);
+  const clipRaw = raw.clipRect;
+  const clipRect = clipRaw === undefined || clipRaw === null ? null : normalizeRect(clipRaw);
+  let runsRaw = null;
+  for (const key of ['runs', 'textRuns', 'contentRuns', 'glyphs']) {
+    if (raw[key] !== undefined && raw[key] !== null) {
+      runsRaw = raw[key];
+      break;
+    }
+  }
+  const order = typeof raw.order === 'number' && Number.isFinite(raw.order) ? raw.order : sequence;
+  return {
+    originNode: originCandidate,
+    pseudo,
+    rawStyle: rawStyle && typeof rawStyle === 'object' ? rawStyle : null,
+    layoutBox,
+    clipRect,
+    content: normalizePseudoContentAdapter(raw.content, raw.text),
+    runsRaw,
+    order,
+    sequence,
+    boxExtras: raw.boxExtras !== undefined ? raw.boxExtras : null,
+    backgroundLayers: Array.isArray(raw.backgroundLayers) ? clonePseudoExtraValue(raw.backgroundLayers) : null,
+    descriptorStyleRecordV2: isStyleV2WordsAdapter(raw.styleRecordV2) ? raw.styleRecordV2 : undefined,
+    descriptor: raw,
+  };
+}
+
+function isPseudoDescriptorRecord(value) {
+  const keys = Object.keys(value);
+  for (const key of keys) {
+    if (PSEUDO_DESCRIPTOR_KEYS.has(key)) return true;
+  }
   return false;
+}
+
+// Mirrors `appendPseudoValue`: normalizes the accepted pseudoElements container
+// shapes (descriptor, array/Set, Map, pseudo-keyed record) into descriptors.
+function appendPseudoValueAdapter(value, fallbackOrigin, forcedPseudo, out, state, visiting) {
+  if (value === null || value === undefined) return;
+  if (typeof value !== 'object') return;
+  if (Array.isArray(value) || value instanceof Set) {
+    if (visiting.has(value)) return;
+    visiting.add(value);
+    try {
+      for (const item of value) appendPseudoValueAdapter(item, fallbackOrigin, forcedPseudo, out, state, visiting);
+    } finally {
+      visiting.delete(value);
+    }
+    return;
+  }
+  if (value instanceof Map) {
+    if (visiting.has(value)) return;
+    visiting.add(value);
+    try {
+      for (const [key, inner] of value) {
+        const keyOrigin = isPseudoOriginKey(key) ? key : fallbackOrigin;
+        appendPseudoValueAdapter(inner, keyOrigin, forcedPseudo, out, state, visiting);
+      }
+    } finally {
+      visiting.delete(value);
+    }
+    return;
+  }
+  if (visiting.has(value)) return;
+  if (!isPseudoDescriptorRecord(value)) {
+    const keys = Object.keys(value);
+    if (keys.length === 0) return;
+    const pairs = [];
+    for (const key of keys) {
+      const pseudo = normalizePseudoElementName(key);
+      if (pseudo === null) continue;
+      pairs.push([pseudo, value[key]]);
+    }
+    if (pairs.length === 0) return;
+    visiting.add(value);
+    try {
+      for (const [pseudo, inner] of pairs) {
+        appendPseudoValueAdapter(inner, fallbackOrigin, pseudo, out, state, visiting);
+      }
+    } finally {
+      visiting.delete(value);
+    }
+    return;
+  }
+  const entry = normalizePseudoDescriptorAdapter(value, fallbackOrigin, forcedPseudo, state.sequence);
+  if (!entry) return;
+  state.sequence += 1;
+  out.push(entry);
+}
+
+function registerPseudoEntriesAdapter(entries, bucketsByNode, bucketsByNodeId) {
+  for (const entry of entries) {
+    const origin = entry.originNode;
+    let bucket = null;
+    if (origin && typeof origin === 'object') {
+      bucket = bucketsByNode.get(origin);
+      if (!bucket) {
+        bucket = { before: [], after: [] };
+        bucketsByNode.set(origin, bucket);
+      }
+    } else if (typeof origin === 'number' && Number.isInteger(origin) && origin >= 0) {
+      bucket = bucketsByNodeId.get(origin);
+      if (!bucket) {
+        bucket = { before: [], after: [] };
+        bucketsByNodeId.set(origin, bucket);
+      }
+    } else {
+      continue;
+    }
+    (entry.pseudo === PSEUDO_BEFORE ? bucket.before : bucket.after).push(entry);
+  }
+}
+
+// Mirrors `collectResolverPseudoEntries`: walks the visited tree in JS paint
+// order (z-sorted children, display:none subtrees and text nodes skipped),
+// calls the resolver once per visited element and deduplicates descriptors per
+// resolved origin + pseudo (first wins; object origin and matching integer
+// nodeId count as the same origin).
+function collectResolverPseudoEntriesAdapter(rootRec, resolverFn, bucketsByNode, bucketsByNodeId, state, nodesRef) {
+  const seenById = new Map();
+  const seenByObject = new Map();
+  const nodeIdOfOrigin = (origin) => {
+    if (origin && typeof origin === 'object') return nodeIdOf(origin);
+    return -1;
+  };
+  function registerSeen(origin, mask) {
+    let seenMap;
+    let key;
+    if (origin && typeof origin === 'object') {
+      const id = nodeIdOfOrigin(origin);
+      if (id >= 0) { seenMap = seenById; key = id; }
+      else { seenMap = seenByObject; key = origin; }
+    } else {
+      seenMap = seenById;
+      key = origin;
+    }
+    const seenMask = seenMap.get(key) || 0;
+    if (seenMask & mask) return false;
+    seenMap.set(key, seenMask | mask);
+    return true;
+  }
+  function considerDescriptor(raw, visitNode, queriedId, fallbackOrigin, forcedPseudo) {
+    let origin = raw.originNode === undefined && raw.origin === undefined
+      ? fallbackOrigin
+      : (raw.originNode !== undefined ? raw.originNode : raw.origin);
+    if (!isPseudoOriginKey(origin)) return;
+    if (origin === visitNode || (typeof origin === 'number' && queriedId >= 0 && origin === queriedId)) origin = visitNode;
+    const pseudoRaw = raw.pseudo !== undefined
+      ? raw.pseudo
+      : (raw.pseudoElement !== undefined ? raw.pseudoElement : forcedPseudo);
+    const pseudo = normalizePseudoElementName(pseudoRaw);
+    if (pseudo === null) return;
+    const mask = pseudo === PSEUDO_BEFORE ? 1 : 2;
+    // Validate the descriptor before consuming the dedupe slot (JS checks the
+    // seen mask first on the raw origin key; a descriptor that normalizes to
+    // null does not mark the slot).
+    let seenMap;
+    let key;
+    if (origin && typeof origin === 'object') {
+      const id = nodeIdOfOrigin(origin);
+      if (id >= 0) { seenMap = seenById; key = id; }
+      else { seenMap = seenByObject; key = origin; }
+    } else {
+      seenMap = seenById;
+      key = origin;
+    }
+    if ((seenMap.get(key) || 0) & mask) return;
+    const entry = normalizePseudoDescriptorAdapter(raw, fallbackOrigin, forcedPseudo, state.sequence);
+    if (!entry) return;
+    seenMap.set(key, (seenMap.get(key) || 0) | mask);
+    state.sequence += 1;
+    if (entry.originNode === visitNode
+      || (typeof entry.originNode === 'number' && queriedId >= 0 && entry.originNode === queriedId)) {
+      entry.originNode = visitNode;
+    }
+    registerPseudoEntriesAdapter([entry], bucketsByNode, bucketsByNodeId);
+  }
+  function walkValue(value, visitNode, queriedId, fallbackOrigin, forcedPseudo, visiting) {
+    if (value === null || value === undefined || typeof value !== 'object') return;
+    if (visiting.has(value)) return;
+    if (Array.isArray(value) || value instanceof Set) {
+      visiting.add(value);
+      try {
+        for (const item of value) walkValue(item, visitNode, queriedId, fallbackOrigin, forcedPseudo, visiting);
+      } finally {
+        visiting.delete(value);
+      }
+      return;
+    }
+    if (value instanceof Map) {
+      visiting.add(value);
+      try {
+        for (const [key, inner] of value) {
+          if (isPseudoOriginKey(key)) walkValue(inner, visitNode, queriedId, key, forcedPseudo, visiting);
+          else walkValue(inner, visitNode, queriedId, fallbackOrigin, forcedPseudo, visiting);
+        }
+      } finally {
+        visiting.delete(value);
+      }
+      return;
+    }
+    if (isPseudoDescriptorRecord(value)) {
+      considerDescriptor(value, visitNode, queriedId, fallbackOrigin, forcedPseudo);
+      return;
+    }
+    const keys = Object.keys(value);
+    if (keys.length === 0) return;
+    visiting.add(value);
+    try {
+      for (const key of keys) {
+        const pseudo = normalizePseudoElementName(key);
+        if (pseudo === null) continue;
+        walkValue(value[key], visitNode, queriedId, fallbackOrigin, pseudo, visiting);
+      }
+    } finally {
+      visiting.delete(value);
+    }
+  }
+  function classifyRecChildren(rec) {
+    const negative = [];
+    const zero = [];
+    const positive = [];
+    const children = rec.children || [];
+    for (let order = 0; order < children.length; order += 1) {
+      const childRec = nodesRef[children[order]];
+      if (!childRec) continue;
+      const zRaw = childRec.normalized ? childRec.normalized.zIndex : 0;
+      const z = Number.isFinite(zRaw) ? zRaw : 0;
+      const entry = { rec: childRec, order, z };
+      if (z < 0) negative.push(entry);
+      else if (z > 0) positive.push(entry);
+      else zero.push(entry);
+    }
+    negative.sort((a, b) => (a.z - b.z) || (a.order - b.order));
+    positive.sort((a, b) => (a.z - b.z) || (a.order - b.order));
+    const ordered = [];
+    for (const e of negative) ordered.push(e.rec);
+    for (const e of zero) ordered.push(e.rec);
+    for (const e of positive) ordered.push(e.rec);
+    return ordered;
+  }
+  const stack = [rootRec];
+  while (stack.length > 0) {
+    const rec = stack.pop();
+    if (!rec) continue;
+    if (rec.kind !== 0) continue;
+    if (rec.normalized && rec.normalized.display === DISPLAY_NONE) continue;
+    let produced = null;
+    try {
+      produced = resolverFn(rec.node);
+    } catch (error) {
+      throw coreError(
+        `render-plan core pseudo resolver threw for node ${rec.nodeId}: ${errorText(error)}`,
+        RENDER_PLAN_CORE_ERROR.INVALID_INPUT,
+        { nodeId: rec.nodeId, cause: error },
+      );
+    }
+    if (produced !== null && produced !== undefined) {
+      walkValue(produced, rec.node, rec.nodeId, rec.node, null, new Set());
+    }
+    const ordered = classifyRecChildren(rec);
+    for (let i = ordered.length - 1; i >= 0; i -= 1) stack.push(ordered[i]);
+  }
+}
+
+function pseudoContentBoxRect(rect, style) {
+  if (!rect) return rect;
+  const borderWidths = Array.isArray(style.borderWidths) ? style.borderWidths : [0, 0, 0, 0];
+  const padRaw = Array.isArray(style.paddingWidths) ? style.paddingWidths : [0, 0, 0, 0];
+  const pad = [0, 1, 2, 3].map((i) => Math.max(0, finiteOr(Number(padRaw[i]), 0)));
+  const insetX = finiteOr(Number(borderWidths[3]), 0) + pad[3];
+  const insetY = finiteOr(Number(borderWidths[0]), 0) + pad[0];
+  const w = rect.w - insetX - (finiteOr(Number(borderWidths[1]), 0) + pad[1]);
+  const h = rect.h - insetY - (finiteOr(Number(borderWidths[2]), 0) + pad[2]);
+  if (w <= 0 || h <= 0) return rect;
+  if (insetX === 0 && insetY === 0) return rect;
+  return { x: rect.x + insetX, y: rect.y + insetY, w, h };
+}
+
+function pseudoHasDecorationBars(normalized) {
+  const deco = normalized ? normalized.textDecoration : null;
+  if (!deco || typeof deco !== 'object') return false;
+  const lines = Array.isArray(deco.lines) ? deco.lines : [];
+  return lines.some((line) => line === 'underline' || line === 'overline' || line === 'line-through');
+}
+
+function layerListHasGradientAdapter(layers) {
+  if (!Array.isArray(layers)) return false;
+  for (const layer of layers) {
+    if (layer && layer.type === 'gradient' && layer.gradient && typeof layer.gradient === 'object') return true;
+  }
+  return false;
+}
+
+function pseudoItemMetaKey(nodeId, pseudoCode, rect) {
+  return `${nodeId}:${pseudoCode}:${f32Bits(rect[0])}:${f32Bits(rect[1])}:${f32Bits(rect[2])}:${f32Bits(rect[3])}`;
 }
 
 function hasAnimationSamplingInput(input) {
@@ -2687,12 +3171,21 @@ export function preparePlanInput(input, env = {}) {
     throw coreError('render-plan core build viewport must be an object', RENDER_PLAN_CORE_ERROR.INVALID_VIEWPORT);
   }
   const viewport = normalizeViewport(input.viewport);
-  if (hasPseudoInput(input)) {
-    failPreScan(
-      'render-plan core staging does not support pseudo elements (no pseudo node kind in render kernel ABI v3)',
-      RENDER_PLAN_CORE_ERROR.STAGING_UNSUPPORTED_PSEUDO,
-      { feature: 'pseudo' },
-    );
+  // M315 S2b: parse `input.pseudoElements` (descriptor array/Set, Map,
+  // pseudo-keyed record, single descriptor or per-origin resolver function)
+  // into descriptor entries; a resolver function is collected after the tree
+  // walk in JS paint order.
+  const pseudoBucketsByNode = new Map();
+  const pseudoBucketsByNodeId = new Map();
+  const pseudoParseState = { sequence: 0 };
+  let pseudoResolverFn = null;
+  const pseudoInputRaw = input.pseudoElements;
+  if (typeof pseudoInputRaw === 'function') {
+    pseudoResolverFn = pseudoInputRaw;
+  } else if (pseudoInputRaw !== undefined && pseudoInputRaw !== null) {
+    const initialPseudoEntries = [];
+    appendPseudoValueAdapter(pseudoInputRaw, null, null, initialPseudoEntries, pseudoParseState, new Set());
+    registerPseudoEntriesAdapter(initialPseudoEntries, pseudoBucketsByNode, pseudoBucketsByNodeId);
   }
   const animationSamplingActive = hasAnimationSamplingInput(input);
   let segments = env.segments === undefined ? null : env.segments;
@@ -2728,6 +3221,9 @@ export function preparePlanInput(input, env = {}) {
   const pseudoBackgroundLayersProvider = typeof input.pseudoBackgroundLayersOf === 'function'
     ? input.pseudoBackgroundLayersOf
     : (typeof input.getPseudoBackgroundLayers === 'function' ? input.getPseudoBackgroundLayers : null);
+  const pseudoBoxExtrasProvider = typeof input.pseudoBoxExtrasOf === 'function'
+    ? input.pseudoBoxExtrasOf
+    : (typeof input.getPseudoBoxExtras === 'function' ? input.getPseudoBoxExtras : null);
   const providerLayerCache = new Map();
   const providerPseudoLayerCache = new Map();
   function readProviderBackgroundLayers(node) {
@@ -2743,23 +3239,32 @@ export function preparePlanInput(input, env = {}) {
     providerLayerCache.set(node, value);
     return value;
   }
-  function readProviderPseudoBackgroundLayers(node) {
-    if (!pseudoBackgroundLayersProvider) return false;
-    if (providerPseudoLayerCache.has(node)) return providerPseudoLayerCache.get(node);
-    let found = false;
-    for (const pseudo of ['::before', '::after']) {
-      try {
-        const raw = pseudoBackgroundLayersProvider(node, pseudo);
-        if (Array.isArray(raw) && raw.length > 0) {
-          found = true;
-          break;
-        }
-      } catch (_providerPseudoLayersError) {
-        // hostile provider: treat as absent
-      }
+  function readProviderPseudoBackgroundLayers(node, pseudo) {
+    if (!pseudoBackgroundLayersProvider) return null;
+    let byPseudo = providerPseudoLayerCache.get(node);
+    if (!byPseudo) {
+      byPseudo = new Map();
+      providerPseudoLayerCache.set(node, byPseudo);
     }
-    providerPseudoLayerCache.set(node, found);
-    return found;
+    if (byPseudo.has(pseudo)) return byPseudo.get(pseudo);
+    let value = null;
+    try {
+      const raw = pseudoBackgroundLayersProvider(node, pseudo);
+      if (Array.isArray(raw) && raw.length > 0) value = raw;
+    } catch (_providerPseudoLayersError) {
+      value = null;
+    }
+    byPseudo.set(pseudo, value);
+    return value;
+  }
+  function readPseudoBoxExtras(node, pseudo) {
+    if (!pseudoBoxExtrasProvider) return null;
+    try {
+      const raw = pseudoBoxExtrasProvider(node, pseudo);
+      return raw && typeof raw === 'object' ? raw : null;
+    } catch (_pseudoBoxExtrasError) {
+      return null;
+    }
   }
   const textProvider = typeof input.textRunsProvider === 'function'
     ? input.textRunsProvider
@@ -2776,6 +3281,8 @@ export function preparePlanInput(input, env = {}) {
   const glyphRows = [];
   const runsInfo = [];
   const nodeTextShadowMeta = new Map();
+  const pseudoItemMeta = new Map();
+  const pseudoTextShadowMeta = new Map();
   const stats = {
     nodes: 0,
     styleRows: 0,
@@ -2784,6 +3291,7 @@ export function preparePlanInput(input, env = {}) {
     strippedHostOwnedWords: 0,
     rev1DowngradedRows: 0,
     sideTableWords: 0,
+    pseudoNodes: 0,
   };
   let guard = 0;
 
@@ -2821,6 +3329,19 @@ export function preparePlanInput(input, env = {}) {
     }
     const stamped = readProp(node, 'styleRecordV2').value;
     return present(stamped) ? stamped : null;
+  }
+  function readPseudoRow(originNode, pseudo, entry) {
+    if (entry && entry.descriptorStyleRecordV2 !== undefined) return entry.descriptorStyleRecordV2;
+    if (rawRowOf) {
+      try {
+        const row = rawRowOf(originNode, pseudo);
+        if (present(row)) return row;
+      } catch (_pseudoRowError) {
+        // fall through to descriptor/node stamp
+      }
+    }
+    const descriptorRow = entry && entry.descriptor ? readProp(entry.descriptor, 'styleRecordV2').value : undefined;
+    return isStyleV2WordsAdapter(descriptorRow) ? descriptorRow : null;
   }
   function normalizeRow(rawRow, nodeId) {
     const info = normalizeStyleRowForKernel(rawRow, env.coreAbiVersion, nodeId);
@@ -2887,7 +3408,6 @@ export function preparePlanInput(input, env = {}) {
         row: styleInfo.row,
         rawLayout,
         providerLayers: readProviderBackgroundLayers(node),
-        providerPseudoLayers: readProviderPseudoBackgroundLayers(node),
       });
       // M268 S2c element-level text paint inheritance context.
       let ownDecoration = null;
@@ -3175,6 +3695,16 @@ export function preparePlanInput(input, env = {}) {
   }
 
   walk(input.root, null, [], true);
+  if (pseudoResolverFn !== null) {
+    collectResolverPseudoEntriesAdapter(
+      nodes[0],
+      pseudoResolverFn,
+      pseudoBucketsByNode,
+      pseudoBucketsByNodeId,
+      pseudoParseState,
+      nodes,
+    );
+  }
 
   // P1-1: the render kernel attaches a resolved clip-shape (style word 111)
   // only to the owning element's own items; descendant clip-path propagation
@@ -3218,21 +3748,281 @@ export function preparePlanInput(input, env = {}) {
     }
   }
 
+  // -------------------------------------------------------------------------
+  // M315 S2b: stage pseudo element nodes (kernel node kind 2)
+  // -------------------------------------------------------------------------
+  function mergePseudoBucket(originRec, kind) {
+    const lists = [];
+    const bucket = pseudoBucketsByNode.get(originRec.node);
+    if (bucket) lists.push(...bucket[kind]);
+    if (originRec.nodeId >= 0) {
+      const idBucket = pseudoBucketsByNodeId.get(originRec.nodeId);
+      if (idBucket) lists.push(...idBucket[kind]);
+    }
+    if (lists.length === 0) return [];
+    return lists.slice().sort((a, b) => (a.order - b.order) || (a.sequence - b.sequence));
+  }
+
+  function stagePseudo(originRec, entry) {
+    const pseudo = entry.pseudo;
+    const pseudoCode = pseudo === PSEUDO_BEFORE ? 1 : 2;
+    const originNodeId = originRec.nodeId;
+    const originNode = originRec.node;
+    const rawRow = readPseudoRow(originNode, pseudo, entry);
+    if (rawRow === null || rawRow === undefined) {
+      failStyle(originNodeId, 'missing-style-record-v2', { pseudo });
+    }
+    const styleInfoRaw = normalizeStyleRowForKernel(rawRow, env.coreAbiVersion, originNodeId);
+    styleRows.push(styleInfoRaw.row);
+    stats.strippedHostOwnedWords += styleInfoRaw.stripped;
+    if (styleInfoRaw.revDowngraded) stats.rev1DowngradedRows += 1;
+    const styleInfo = {
+      index: styleRows.length - 1,
+      row: styleInfoRaw.row,
+      originalRow: styleInfoRaw.original,
+    };
+    if (animationSamplingActive && (styleInfo.originalRow[116] >>> 0) !== 0) {
+      failPreScan(
+        `render-plan core staging requires host-sampled styles; pseudo ${pseudo} of node ${originNodeId} carries animation/transition side rows (word 116) with active sampling inputs`,
+        RENDER_PLAN_CORE_ERROR.STAGING_UNSUPPORTED_ANIMATION,
+        { nodeId: originNodeId, pseudo, feature: 'animations' },
+      );
+    }
+    const extras = entry.boxExtras !== undefined && entry.boxExtras !== null
+      ? entry.boxExtras
+      : readPseudoBoxExtras(originNode, pseudo);
+    const v2Ctx = styleInfo.originalRow ? { words: styleInfo.originalRow, tables: tablesV2 } : undefined;
+    const normalizedBase = safeNormalize(entry.rawStyle, extras, v2Ctx);
+    const normalizedStyle = Array.isArray(entry.backgroundLayers)
+      ? { ...normalizedBase, backgroundLayers: entry.backgroundLayers }
+      : normalizedBase;
+    const providerPseudoLayers = readProviderPseudoBackgroundLayers(originNode, pseudo);
+    checkStyleSupport({
+      nodeId: originNodeId,
+      normalized: normalizedStyle,
+      rawStyle: entry.rawStyle,
+      extras,
+      row: styleInfo.row,
+      rawLayout: null,
+      providerPseudoLayers,
+      pseudo,
+      descriptorLayers: entry.backgroundLayers,
+    });
+    // ABI pseudo contract (6): the kernel applies a textExtras (word 117) fill
+    // to pseudo glyphs/placeholders unconditionally while the JS pseudo path
+    // consumes style.textFillColor only under `background-clip: text`. A
+    // fill-only row without clip:text is neutralized by dropping the staged
+    // ref word; stroke+fill cannot be split and fails closed.
+    const clipText = normalizedStyle.backgroundClip === 'text';
+    const row117 = styleInfo.row[117] >>> 0;
+    const fillDeclared = normalizedStyle.textFillColor !== null && normalizedStyle.textFillColor !== undefined;
+    if (row117 !== 0 && fillDeclared && !clipText) {
+      const strokeDeclared = normalizedStyle.textStroke !== null && normalizedStyle.textStroke !== undefined;
+      if (strokeDeclared) {
+        failText(originNodeId, 'pseudo-text-fill-stroke', { pseudo });
+      }
+      styleInfo.row[117] = 0;
+    }
+    let pseudoFlags = 0;
+    if (pseudoHasDecorationBars(normalizedStyle)) pseudoFlags |= 32;
+    if (cloneSelectionRecord(normalizedStyle.selectionStyle) !== null) pseudoFlags |= 64;
+    const gradientSource = Boolean(
+      (normalizedStyle.textGradient && typeof normalizedStyle.textGradient === 'object')
+      || (normalizedStyle.gradRef !== null && normalizedStyle.gradRef !== undefined)
+      || layerListHasGradientAdapter(normalizedStyle.backgroundLayers)
+      || layerListHasGradientAdapter(entry.backgroundLayers)
+      || layerListHasGradientAdapter(providerPseudoLayers),
+    );
+    if (clipText && !fillDeclared && gradientSource) pseudoFlags |= 128;
+    const baseRect = entry.layoutBox !== null ? entry.layoutBox : originRec.rect;
+    const rectValid = Boolean(baseRect && baseRect.w > 0 && baseRect.h > 0);
+    const content = entry.content;
+    const hasContent = content !== '';
+    const contentRect = rectValid ? pseudoContentBoxRect(baseRect, normalizedStyle) : null;
+    let runRow = 0xffffffff;
+    if (rectValid && (hasContent || entry.runsRaw !== null)) {
+      const synthetic = {
+        nodeId: originNodeId,
+        nodeType: 3,
+        tagName: '#TEXT',
+        textContent: content,
+        childNodes: [],
+        pseudo,
+        originNode,
+      };
+      let raw = entry.runsRaw;
+      if ((raw === null || raw === undefined) && textProvider) {
+        const providerCtx = {
+          node: synthetic,
+          style: normalizedStyle,
+          rawStyle: entry.rawStyle,
+          rect: contentRect,
+          viewport: { width: viewport.width, height: viewport.height },
+          pseudo,
+          originNode,
+          content,
+          descriptor: entry.descriptor,
+        };
+        try {
+          raw = textProvider(synthetic, providerCtx);
+        } catch (error) {
+          throw coreError(
+            `render-plan core text provider threw for pseudo ${pseudo} of node ${originNodeId}: ${errorText(error)}`,
+            RENDER_PLAN_CORE_ERROR.INVALID_INPUT,
+            { nodeId: originNodeId, pseudo, cause: error },
+          );
+        }
+      }
+      let runs = [];
+      if (raw !== null && raw !== undefined) {
+        checkRawRunFields(raw, originNodeId);
+        runs = normalizeTextRuns(synthetic, raw, contentRect);
+        checkNormalizedRuns(runs, originNodeId);
+      }
+      if (runs.length > 0) {
+        const runMeta = [];
+        for (const run of runs) {
+          const selectedFlags = selectionFlagsForRunAdapter(run, synthetic);
+          runMeta.push({
+            decorationRef: 0,
+            ellipsisRef: 0,
+            selectedFlags,
+            info: null,
+            pseudoCode,
+            pseudo,
+          });
+        }
+        runRow = stageTextRuns({
+          runs,
+          nodeId: originNodeId,
+          runRows,
+          glyphRows,
+          runsInfo,
+          runMeta,
+          nodeMetaInfo: null,
+        });
+      }
+    }
+    const pseudoIndex = nodes.length;
+    const accumulatedOpacity = clamp01(originRec.accumulatedOpacity * normalizedStyle.opacity);
+    const rec = {
+      index: pseudoIndex,
+      node: null,
+      nodeId: originNodeId,
+      kind: 2,
+      parentIndex: originRec.index,
+      styleRowIndex: styleInfo.index,
+      stagedRow: styleInfo.row,
+      originalRow: styleInfo.originalRow,
+      runRow,
+      rect: entry.layoutBox,
+      hasRect: entry.layoutBox !== null,
+      extraClip: entry.clipRect,
+      pseudoCode,
+      pseudo,
+      pseudoFlags,
+      hasContent,
+      children: [],
+      normalized: normalizedStyle,
+      accumulatedOpacity,
+    };
+    nodes.push(rec);
+    stats.pseudoNodes += 1;
+    if (rectValid && hasContent && contentRect) {
+      const screen = [
+        contentRect.x - viewport.scrollX,
+        contentRect.y - viewport.scrollY,
+        contentRect.w,
+        contentRect.h,
+      ];
+      pseudoItemMeta.set(pseudoItemMetaKey(originNodeId, pseudoCode, screen), {
+        text: content,
+        fontSize: normalizedStyle.fontSize,
+        letterSpacing: normalizedStyle.letterSpacing,
+      });
+    }
+    if (Array.isArray(normalizedStyle.textShadowRef) && normalizedStyle.textShadowRef.length > 0) {
+      const metaKey = `${originNodeId}:${pseudoCode}`;
+      pseudoTextShadowMeta.set(metaKey, {
+        opacity: accumulatedOpacity,
+        layers: normalizedStyle.textShadowRef,
+      });
+    }
+    return rec;
+  }
+
+  const baseNodeCount = nodes.length;
+  for (let i = 0; i < baseNodeCount; i += 1) {
+    const originRec = nodes[i];
+    if (!originRec || originRec.kind !== 0) continue;
+    if (originRec.normalized && originRec.normalized.display === DISPLAY_NONE) continue;
+    const beforeEntries = mergePseudoBucket(originRec, 'before');
+    const afterEntries = mergePseudoBucket(originRec, 'after');
+    if (beforeEntries.length === 0 && afterEntries.length === 0) continue;
+    if (beforeEntries.length > 0) originRec.pseudoBefore = [];
+    if (afterEntries.length > 0) originRec.pseudoAfter = [];
+    for (const entry of beforeEntries) {
+      const rec = stagePseudo(originRec, entry);
+      originRec.pseudoBefore.push(rec.index);
+    }
+    for (const entry of afterEntries) {
+      const rec = stagePseudo(originRec, entry);
+      originRec.pseudoAfter.push(rec.index);
+    }
+  }
+
   const nodeWords = new Uint32Array(nodes.length * NODE_STRIDE_U32);
   const childrenList = [];
   for (let i = 0; i < nodes.length; i += 1) {
     const rec = nodes[i];
-    const base = i * NODE_STRIDE_U32;
+    if (rec.kind === 2) continue;
     const childStart = childrenList.length;
-    for (const ci of rec.children) childrenList.push(ci);
+    if (rec.kind === 0) {
+      if (rec.pseudoBefore) for (const pi of rec.pseudoBefore) childrenList.push(pi);
+      for (const ci of rec.children) childrenList.push(ci);
+      if (rec.pseudoAfter) for (const pi of rec.pseudoAfter) childrenList.push(pi);
+    } else {
+      for (const ci of rec.children) childrenList.push(ci);
+    }
+    rec.childStart = childStart;
+    rec.childCount = childrenList.length - childStart;
+  }
+  const pseudoClipOffsets = new Map();
+  for (let i = 0; i < nodes.length; i += 1) {
+    const rec = nodes[i];
+    if (rec.kind === 2 && rec.extraClip) {
+      pseudoClipOffsets.set(i, childrenList.length);
+      childrenList.push(
+        f32Bits(rec.extraClip.x),
+        f32Bits(rec.extraClip.y),
+        f32Bits(rec.extraClip.w),
+        f32Bits(rec.extraClip.h),
+      );
+    }
+  }
+  for (let i = 0; i < nodes.length; i += 1) {
+    const rec = nodes[i];
+    const base = i * NODE_STRIDE_U32;
     nodeWords[base] = rec.parentIndex < 0 ? 0xffffffff : rec.parentIndex >>> 0;
-    nodeWords[base + 1] = childStart >>> 0;
-    nodeWords[base + 2] = rec.children.length >>> 0;
     nodeWords[base + 3] = rec.nodeId < 0 ? 0xffffffff : (rec.nodeId | 0) >>> 0;
     nodeWords[base + 4] = rec.styleRowIndex >>> 0;
     nodeWords[base + 5] = rec.runRow >>> 0;
     nodeWords[base + 6] = rec.kind >>> 0;
-    nodeWords[base + 7] = ((rec.hasRect ? 1 : 0) | (((rec.textPaintRef || 0) >>> 0) << 8)) >>> 0;
+    if (rec.kind === 2) {
+      if (rec.extraClip) {
+        nodeWords[base + 1] = pseudoClipOffsets.get(i) >>> 0;
+        nodeWords[base + 2] = 4;
+      }
+      nodeWords[base + 7] = ((rec.pseudoFlags
+        | (rec.hasContent ? 8 : 0)
+        | (rec.extraClip ? 16 : 0)
+        | ((rec.pseudoCode & 0b11) << 1)
+        | (rec.rect ? 1 : 0)) >>> 0);
+    } else {
+      nodeWords[base + 1] = (rec.childStart || 0) >>> 0;
+      nodeWords[base + 2] = (rec.childCount || 0) >>> 0;
+      nodeWords[base + 7] = ((rec.hasRect ? 1 : 0) | (((rec.textPaintRef || 0) >>> 0) << 8)) >>> 0;
+    }
     if (rec.rect) {
       nodeWords[base + 8] = f32Bits(rec.rect.x);
       nodeWords[base + 9] = f32Bits(rec.rect.y);
@@ -3271,6 +4061,7 @@ export function preparePlanInput(input, env = {}) {
   stats.runs = runRows.length;
   stats.glyphs = glyphRows.length;
   stats.sideTableWords = ust1Words !== null ? ust1Words.length : EMPTY_UST1_WORDS.length;
+  stats.pseudoNodes = stats.pseudoNodes || 0;
 
   return {
     viewport,
@@ -3283,6 +4074,8 @@ export function preparePlanInput(input, env = {}) {
     ust1Words,
     runsInfo,
     nodeTextShadowMeta,
+    pseudoItemMeta,
+    pseudoTextShadowMeta,
     stats,
   };
 }
@@ -3361,7 +4154,7 @@ function decodeItemRows(itemWords) {
     const row = itemWords.subarray(i * ITEM_STRIDE_FLOATS, (i + 1) * ITEM_STRIDE_FLOATS);
     const roleCode = Math.round(row[ITEM_OFF.ROLE]);
     const role = ROLE_NAME_BY_CODE[roleCode] || `role-${roleCode}`;
-    out[i] = {
+    const item = {
       kind: row[ITEM_OFF.KIND],
       role,
       roleCode,
@@ -3387,13 +4180,23 @@ function decodeItemRows(itemWords) {
       textStroke: row[ITEM_OFF.TEXT_STROKE_PRESENT]
         ? { width: row[ITEM_OFF.TEXT_STROKE_WIDTH], color: sliceAt(row, ITEM_OFF.TEXT_STROKE_COLOR, 4) }
         : null,
-      pseudo: Math.round(row[ITEM_OFF.PSEUDO]),
-      placeholder: Math.round(row[ITEM_OFF.PLACEHOLDER]),
       textMeta: Math.round(row[ITEM_OFF.TEXT_META]),
       textMeta2: Math.round(row[ITEM_OFF.TEXT_META2]),
     };
+    const pseudoCode = Math.round(row[ITEM_OFF.PSEUDO]);
+    if (pseudoCode === 1) item.pseudo = '::before';
+    else if (pseudoCode === 2) item.pseudo = '::after';
+    if (Math.round(row[ITEM_OFF.PLACEHOLDER]) !== 0) item.placeholder = true;
+    out[i] = item;
   }
   return out;
+}
+
+function pseudoCodeOfItem(item) {
+  if (!item) return 0;
+  if (item.pseudo === '::before') return 1;
+  if (item.pseudo === '::after') return 2;
+  return 0;
 }
 
 function decodeItemMatrixRows(itemMatrixWords) {
@@ -3479,10 +4282,11 @@ function buildTextRunsMirror(items, runsInfo, viewport) {
   for (let i = 0; i < items.length; i += 1) {
     const item = items[i];
     if (item.kind !== RENDER_KIND.GLYPH) continue;
-    let list = glyphByNode.get(item.nodeId);
+    const key = `${item.nodeId}:${pseudoCodeOfItem(item)}`;
+    let list = glyphByNode.get(key);
     if (!list) {
       list = [];
-      glyphByNode.set(item.nodeId, list);
+      glyphByNode.set(key, list);
     }
     list.push(i);
   }
@@ -3495,7 +4299,7 @@ function buildTextRunsMirror(items, runsInfo, viewport) {
       info.rect.w,
       info.rect.h,
     ];
-    const candidates = glyphByNode.get(info.nodeId) || [];
+    const candidates = glyphByNode.get(`${info.nodeId}:${info.pseudoCode || 0}`) || [];
     const inside = (idx) => {
       const r = items[idx].rect;
       const cx = r[0] + r[2] * 0.5;
@@ -3523,6 +4327,7 @@ function buildTextRunsMirror(items, runsInfo, viewport) {
       instanceIndex: first,
       nodeId: info.nodeId,
     };
+    if (info.pseudo) entry.pseudo = info.pseudo;
     if (info.meta && info.meta.ellipsis === true) {
       const ellipsisItems = candidates.filter((idx) => inside(idx)
         && (items[idx].textMeta & TEXT_META_ITEM.ELLIPSIS) !== 0);
@@ -3560,6 +4365,11 @@ function decodeKernelOutputs(out) {
   // count mismatch, or unavailable/ambiguous staged meta).
   const rawTextShadowMeta = out.prepared ? out.prepared.nodeTextShadowMeta : null;
   const textShadowMeta = rawTextShadowMeta instanceof Map ? rawTextShadowMeta : null;
+  const rawPseudoTextShadowMeta = out.prepared ? out.prepared.pseudoTextShadowMeta : null;
+  const pseudoTextShadowMeta = rawPseudoTextShadowMeta instanceof Map ? rawPseudoTextShadowMeta : null;
+  const pseudoItemMeta = out.prepared && out.prepared.pseudoItemMeta instanceof Map
+    ? out.prepared.pseudoItemMeta
+    : null;
   const textShadowCount = Math.floor(out.textShadows.length / TEXT_SHADOW_STRIDE_FLOATS);
   const textShadowRowsByItem = new Map();
   for (let i = 0; i < textShadowCount; i += 1) {
@@ -3573,7 +4383,10 @@ function decodeKernelOutputs(out) {
     const item = items[itemIndex];
     if (!item) continue;
     let layers = null;
-    const meta = textShadowMeta ? textShadowMeta.get(item.nodeId) : null;
+    const pcode = pseudoCodeOfItem(item);
+    const meta = pcode !== 0
+      ? (pseudoTextShadowMeta ? pseudoTextShadowMeta.get(`${item.nodeId}:${pcode}`) : null)
+      : (textShadowMeta ? textShadowMeta.get(item.nodeId) : null);
     if (meta && Array.isArray(meta.layers) && meta.layers.length > 0) {
       const rebuilt = [];
       for (const raw of meta.layers) {
@@ -3686,11 +4499,13 @@ function decodeKernelOutputs(out) {
         color: item.color.slice(),
         thickness,
       };
-      if (item.pseudo) mirror.pseudo = item.pseudo === 1 ? '::before' : '::after';
+      if (item.pseudo) mirror.pseudo = item.pseudo;
       textDecorations.push(mirror);
     } else if (item.role === 'selection') {
       const nm = nodeMetaMap.get(item.nodeId);
-      const record = nm && nm.selectionRecord ? nm.selectionRecord : null;
+      const record = item.pseudo
+        ? { backgroundColor: DEFAULT_SELECTION_BACKGROUND.slice(), color: null }
+        : (nm && nm.selectionRecord ? nm.selectionRecord : null);
       const foreground = record && record.color ? record.color.slice() : null;
       item.selectionStyle = record
         ? {
@@ -3706,8 +4521,24 @@ function decodeKernelOutputs(out) {
         backgroundColor: item.color.slice(),
       };
       if (foreground) mirror.foregroundColor = foreground;
-      if (item.pseudo) mirror.pseudo = item.pseudo === 1 ? '::before' : '::after';
+      if (item.pseudo) mirror.pseudo = item.pseudo;
       selectionHighlights.push(mirror);
+    }
+  }
+  // Pseudo placeholder items carry the resolved content string (the 72-float
+  // row has no string slot); reattach text / fontSize / letterSpacing so the
+  // decoded item and box mirror match the JS plan shape.
+  for (let i = 0; i < items.length; i += 1) {
+    const item = items[i];
+    if (item.kind !== RENDER_KIND.BOX || item.role !== 'pseudo-content') continue;
+    item.placeholder = true;
+    const meta = pseudoItemMeta
+      ? pseudoItemMeta.get(pseudoItemMetaKey(item.nodeId, pseudoCodeOfItem(item), item.rect))
+      : null;
+    if (meta) {
+      item.text = meta.text;
+      item.fontSize = meta.fontSize;
+      item.letterSpacing = meta.letterSpacing;
     }
   }
   const boxes = [];
@@ -3715,7 +4546,7 @@ function decodeKernelOutputs(out) {
   const filters = [];
   for (let i = 0; i < items.length; i += 1) {
     const item = items[i];
-    if (item.kind === RENDER_KIND.BOX && (item.role === 'background' || item.role === 'border')) {
+    if (item.kind === RENDER_KIND.BOX && (item.role === 'background' || item.role === 'border' || item.role === 'pseudo-content')) {
       const box = {
         nodeId: item.nodeId,
         itemIndex: i,
@@ -3727,6 +4558,11 @@ function decodeKernelOutputs(out) {
         borderWidth: item.borderWidth,
       };
       if (item.radiusY) box.radiusY = item.radiusY.slice();
+      if (item.pseudo) box.pseudo = item.pseudo;
+      if (item.role === 'pseudo-content') {
+        box.placeholder = true;
+        if (item.text !== undefined) box.text = item.text;
+      }
       boxes.push(box);
     }
     if (item.kind === RENDER_KIND.BACKDROP_BLUR) {

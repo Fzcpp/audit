@@ -875,21 +875,32 @@ test('M259 kernel feature matrix: enum/border/visibility/filter/group codes and 
 test('M259 pre-scan: pseudo elements, animation sampling inputs, resources fail closed', () => {
   const fixture = buildFixture([{ selector: '.card', declarations: { 'background-color': 'rgb(9, 9, 9)' } }]);
   withAdapters(({ v3 }) => {
+    // M315 S2b: pseudoElements containers are staged as kernel node kind 2;
+    // empty descriptor lists and resolver functions returning nothing keep the
+    // element-only plan unchanged.
     assert.ok(v3.buildPlan({ ...fixture.input, pseudoElements: [] }).itemCount >= 1, 'empty pseudo list allowed');
-    expectCoreError(
-      () => v3.buildPlan({ ...fixture.input, pseudoElements: [{ originNode: fixture.card, pseudo: '::before', style: {} }] }),
-      RENDER_PLAN_CORE_ERROR.STAGING_UNSUPPORTED_PSEUDO,
-    );
-    expectCoreError(
-      () => v3.buildPlan({ ...fixture.input, pseudoElements: () => [] }),
-      RENDER_PLAN_CORE_ERROR.STAGING_UNSUPPORTED_PSEUDO,
-    );
+    assert.ok(v3.buildPlan({ ...fixture.input, pseudoElements: () => [] }).itemCount >= 1, 'empty pseudo resolver allowed');
     // Provider functions wired unconditionally by the runtime (e.g.
     // StyleResolver.getBackgroundLayers) are not pseudo usage on their own.
     assert.ok(v3.buildPlan({ ...fixture.input, pseudoBackgroundLayersOf: () => null }).itemCount >= 1);
+    // A staged pseudo without a StyleRecord v2 row fails closed (missing row).
     expectCoreError(
-      () => v3.buildPlan({ ...fixture.input, pseudoElements: new Map([[fixture.card, { pseudo: '::before' }]]) }),
-      RENDER_PLAN_CORE_ERROR.STAGING_UNSUPPORTED_PSEUDO,
+      () => v3.buildPlan({
+        ...fixture.input,
+        styleRecordV2Of: () => null,
+        pseudoElements: [{ originNode: fixture.card, pseudo: '::before', style: {}, content: 'x' }],
+      }),
+      RENDER_PLAN_CORE_ERROR.STAGING_UNSUPPORTED_STYLE,
+      (err) => err.reason === 'missing-style-record-v2' && err.nodeId === fixture.card.nodeId && err.pseudo === '::before',
+    );
+    expectCoreError(
+      () => v3.buildPlan({
+        ...fixture.input,
+        styleRecordV2Of: () => null,
+        pseudoElements: new Map([[fixture.card, { pseudo: '::before', style: {} }]]),
+      }),
+      RENDER_PLAN_CORE_ERROR.STAGING_UNSUPPORTED_STYLE,
+      (err) => err.reason === 'missing-style-record-v2' && err.pseudo === '::before',
     );
     // Active animation/transition sampling inputs only fail closed when the tree
     // actually carries animation/transition side rows (word 116); static pages
@@ -1407,12 +1418,29 @@ test('M259 P2: provider-only backgroundLayersOf / pseudoBackgroundLayersOf fail 
         && err.nodeId === fixture.card.nodeId
         && err.layerCount === 1,
     );
+    // M315 S2b: the pseudo provider is only consulted for staged pseudo
+    // descriptors; without one it is not pseudo usage on its own.
+    assert.ok(v3.buildPlan({
+      ...fixture.input,
+      pseudoBackgroundLayersOf: (node, pseudo) => (node === fixture.card && pseudo === '::before' ? layer : null),
+    }).itemCount >= 1, 'pseudo provider without descriptors is harmless');
     expectCoreError(
-      () => v3.buildPlan({ ...fixture.input, pseudoBackgroundLayersOf: (node, pseudo) => (node === fixture.card && pseudo === '::before' ? layer : null) }),
+      () => v3.buildPlan({
+        ...fixture.input,
+        pseudoElements: [{
+          originNode: fixture.card,
+          pseudo: '::before',
+          style: fixture.res.styles.get(fixture.card),
+          layoutBox: { x: 0, y: 0, w: 10, h: 10 },
+          content: '',
+        }],
+        pseudoBackgroundLayersOf: (node, pseudo) => (node === fixture.card && pseudo === '::before' ? layer : null),
+      }),
       RENDER_PLAN_CORE_ERROR.STAGING_UNSUPPORTED_STYLE,
       (err) => err.reason === 'background-layers-not-in-row'
         && err.source === 'pseudo-provider'
-        && err.nodeId === fixture.card.nodeId,
+        && err.nodeId === fixture.card.nodeId
+        && err.pseudo === '::before',
     );
     // Providers returning null / empty arrays stay permitted.
     assert.ok(v3.buildPlan({
