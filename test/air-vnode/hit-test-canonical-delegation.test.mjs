@@ -1,24 +1,38 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync, readdirSync } from 'node:fs';
 
 import * as canonical from '../../src/air-input/hit-test.mjs';
-import * as vnodeHit from '../../src/air-vnode/hit-test.mjs';
 import * as vnodeHelpers from '../../src/air-vnode/helpers.mjs';
 import { createVirtualDocument } from '../../src/air-vnode/index.mjs';
 import { attachHitCore } from './hit-core-fixture.mjs';
 
-test('M194 air-vnode hit-test re-exports the canonical air-input implementation', () => {
-  assert.equal(vnodeHit.collectHitElementsAtPoint, canonical.collectHitElementsAtPoint);
-  assert.equal(vnodeHit.parseHitTestTransformMatrix, canonical.parseHitTestTransformMatrix);
-  assert.equal(vnodeHit.readViewportSize, canonical.readViewportSize);
-  const source = readFileSync(new URL('../../src/air-vnode/hit-test.mjs', import.meta.url), 'utf8');
-  assert.match(source, /from '\.\.\/air-input\/hit-test\.mjs'/, 'delegates to canonical module');
+const vnodeSrcDir = new URL('../../src/air-vnode/', import.meta.url);
+
+test('M274 air-vnode hit-test oracle re-export is retired; tests import the canonical air-input module', () => {
   assert.equal(
-    /(?:export\s+)?function\s+(?:collectHitElementsAtPoint|readViewportSize|parseHitTestTransformMatrix)\b/.test(source),
+    existsSync(new URL('../../src/air-vnode/hit-test.mjs', import.meta.url)),
     false,
-    'air-vnode must not keep a second local implementation',
+    'air-vnode must not keep a second implementation or re-export shim',
   );
+  assert.equal(typeof canonical.collectHitElementsAtPoint, 'function');
+  assert.equal(typeof canonical.parseHitTestTransformMatrix, 'function');
+  assert.equal(typeof canonical.readViewportSize, 'function');
+  const files = readdirSync(vnodeSrcDir).filter((f) => f.endsWith('.mjs')).sort();
+  assert.equal(files.includes('hit-test.mjs'), false, 'retired hit-test.mjs must stay deleted');
+  for (const name of files) {
+    const source = readFileSync(new URL(name, vnodeSrcDir), 'utf8');
+    assert.equal(
+      /(?:export\s+)?function\s+(?:collectHitElementsAtPoint|parseHitTestTransformMatrix)\b/.test(source),
+      false,
+      `${name} must not keep a local hit-test oracle implementation`,
+    );
+    assert.equal(
+      /from\s*['"][^'"]*hit-test/.test(source),
+      false,
+      `${name} must not import a hit-test oracle module`,
+    );
+  }
 });
 
 test('M194 collectHitElementsAtPoint and hitTestDocument share one traversal/order result', () => {
@@ -34,7 +48,7 @@ test('M194 collectHitElementsAtPoint and hitTestDocument share one traversal/ord
   map.set(front, { x: 0, y: 0, width: 100, height: 100 });
   map.set(kid, { x: 10, y: 10, width: 20, height: 20 });
 
-  const all = vnodeHit.collectHitElementsAtPoint(d, 15, 15);
+  const all = canonical.collectHitElementsAtPoint(d, 15, 15);
   assert.deepEqual(all, [kid, front, back]);
   const top = canonical.hitTestDocument({ doc: d, x: 15, y: 15 });
   assert.equal(top.target, all[0], 'top hit matches first collected element');
@@ -51,8 +65,8 @@ test('M194 collectHitElementsAtPoint honors doc-level transform side tables like
   const moved = d.getElementById('moved');
   map.set(moved, { x: 0, y: 0, width: 40, height: 40 });
   moved.style.transform = 'translate(60px, 0px)';
-  assert.deepEqual(vnodeHit.collectHitElementsAtPoint(d, 20, 20), [], 'old position misses under transform');
-  assert.deepEqual(vnodeHit.collectHitElementsAtPoint(d, 80, 20), [moved], 'transformed position hits');
+  assert.deepEqual(canonical.collectHitElementsAtPoint(d, 20, 20), [], 'old position misses under transform');
+  assert.deepEqual(canonical.collectHitElementsAtPoint(d, 80, 20), [moved], 'transformed position hits');
   const top = canonical.hitTestDocument({ doc: d, x: 80, y: 20 });
   assert.equal(top.target, moved);
 });
@@ -75,8 +89,11 @@ test('M233 VirtualDocument routes elementFromPoint through the core hit adapter 
   const helpers = readFileSync(new URL('../../src/air-vnode/helpers.mjs', import.meta.url), 'utf8');
   assert.match(helpers, /export function readViewportSize\b/);
   assert.equal(/from\s*['"][^'"]*hit-test/.test(helpers), false, 'helpers.mjs must not import the hit-test oracle');
-  const oracleReexport = readFileSync(new URL('../../src/air-vnode/hit-test.mjs', import.meta.url), 'utf8');
-  assert.match(oracleReexport, /from '\.\.\/air-input\/hit-test\.mjs'/, 'hit-test.mjs stays a test-only oracle re-export');
+  assert.equal(
+    existsSync(new URL('../../src/air-vnode/hit-test.mjs', import.meta.url)),
+    false,
+    'retired air-vnode hit-test re-export stays deleted (M274)',
+  );
 });
 
 test('M233 air-vnode helpers readViewportSize matches the canonical oracle across viewport shapes', () => {

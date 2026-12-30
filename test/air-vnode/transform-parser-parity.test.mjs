@@ -11,7 +11,7 @@ import {
 import {
   collectHitElementsAtPoint,
   parseHitTestTransformMatrix,
-} from '../../src/air-vnode/hit-test.mjs';
+} from '../../src/air-input/hit-test.mjs';
 import { computeCssTransformMatrix } from '../../src/air-contracts/transform-parse.mjs';
 import {
   computeCssTransformMatrix as computeFromValues,
@@ -114,7 +114,7 @@ const PARITY_STRINGS = [
   'translate(calc(10% * 10%))', 'scale(calc(50%))',
 ];
 
-test('(a) 80+ transform strings yield identical matrices from air-input and air-vnode hit-test parsers', () => {
+test('(a) 80+ transform strings yield identical matrices from air-input and canonical hit-test oracle parsers', () => {
   let validCount = 0;
   let invalidCount = 0;
   for (const input of PARITY_STRINGS) {

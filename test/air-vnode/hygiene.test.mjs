@@ -62,20 +62,24 @@ test('runtime sources have no node: imports, no DOM globals, no dynamic codegen'
     // 导入 air-style/values.mjs 的 canonical 颜色表（M163 去重，browser-safe
     // 单向依赖，values 传递依赖无 node: 导入）；M233 起 document.mjs 导入
     // air-input/hit-core-adapter.mjs（统一核心 air_hit_* 适配器），视口尺寸读取
-    // 使用 ./helpers.mjs 的 readViewportSize；hit-test.mjs 仅作测试用 oracle
-    // re-export（M194 去重，air-input/hit-test 仅反向静态导入 air-vnode/style.mjs
-    // 的 VStyleDeclaration，无初始化期求值），生产模块不得导入它。
+    // 使用 ./helpers.mjs 的 readViewportSize。M274 起 air-vnode 的 hit-test.mjs
+    // 测试 oracle re-export 已退役（唯一实现是 src/air-input/hit-test.mjs，
+    // 仅测试使用），生产模块不得导入任何 hit-test oracle 模块。
     for (const m of text.matchAll(/from\s+['"](\.[^'"]+)['"]/g)) {
       const p = m[1];
       const isCanonicalColorImport = name === 'style-grammar.mjs' && p === '../air-style/values.mjs';
-      const isCanonicalHitTestDelegation = name === 'hit-test.mjs' && p === '../air-input/hit-test.mjs';
       const isHitCoreAdapterImport = name === 'document.mjs' && p === '../air-input/hit-core-adapter.mjs';
       const isHitTestOracleImport = p.includes('air-input/hit-test') || p === './hit-test.mjs';
-      if (isHitTestOracleImport) {
-        assert.equal(name, 'hit-test.mjs', `${name} must not import the test-only hit-test oracle (${p})`);
-      }
-      assert.ok(p.startsWith('./') || p.startsWith('../air-contracts/') || isCanonicalColorImport || isCanonicalHitTestDelegation || isHitCoreAdapterImport, `${name} has disallowed relative import ${p}`);
+      assert.equal(isHitTestOracleImport, false, `${name} must not import the test-only hit-test oracle (${p})`);
+      assert.ok(p.startsWith('./') || p.startsWith('../air-contracts/') || isCanonicalColorImport || isHitCoreAdapterImport, `${name} has disallowed relative import ${p}`);
     }
+  }
+});
+
+test('M274 retired hit-test oracle re-export is absent and no source imports it', () => {
+  assert.equal(srcFiles().includes('hit-test.mjs'), false, 'src/air-vnode/hit-test.mjs must stay deleted');
+  for (const { name, text } of readAll()) {
+    assert.equal(/from\s+['"][^'"]*hit-test/.test(text), false, `${name} must not import the hit-test oracle`);
   }
 });
 

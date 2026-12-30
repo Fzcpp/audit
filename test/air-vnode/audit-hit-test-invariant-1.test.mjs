@@ -1,4 +1,4 @@
-// M1124 invariant hardening for src/air-vnode/hit-test.mjs.
+// M1124 invariant hardening for the hit-test oracle (canonical src/air-input/hit-test.mjs).
 // These tests pin the safe-read / bounded-traversal contract the module header
 // already promises ("绝不抛错穿透"), plus bounded behavior for cyclic,
 // shared, deep and mutating child lists. Several cases fail on the
@@ -6,7 +6,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { collectHitElementsAtPoint, readViewportSize } from '../../src/air-vnode/hit-test.mjs';
+import { collectHitElementsAtPoint, readViewportSize } from '../../src/air-input/hit-test.mjs';
 import { createVirtualDocument } from '../../src/air-vnode/index.mjs';
 import { attachHitCore } from './hit-core-fixture.mjs';
 
