@@ -48,6 +48,23 @@
  *     layout fields only (displayOverride, textOverflow, verticalAlign,
  *     fontChainId, transformPctFlags) that the render kernel never consumes;
  *     paint words 1..119 are untouched. Schema rev >= 2 fails closed.
+ *   - W3.5 S5 v2-only staging: `input.styleOf` may be omitted or return null
+ *     when a StyleRecord v2 provider (`styleRecordV2Of` / `getStyleRecordV2`)
+ *     supplies the 128-word rows; with neither the input fails closed
+ *     (`INVALID_INPUT`, field `styleOf`). The walk normalizes from the v2 row
+ *     + side tables alone (`normalizeStyle(null, ..., { words, tables })`, v2
+ *     provider rows only — extras are dead on that path); a rejected v2 row /
+ *     side-table ref fails closed typed (`STAGING_UNSUPPORTED_STYLE`
+ *     `v2-normalize-failed` with `normalizeCode`/`normalizeField`) instead of
+ *     silently defaulting. Text nodes inherit by staged row identity when no
+ *     raw style exists; the clip-path descendant gate also consults the staged
+ *     row refs 114/119 because the v2-only normalizer leaves
+ *     `backgroundLayers` null. Kernel-decoded side tables carrying the 0-based
+ *     string pools (`resources` / `fontFamilies` / `keyframes` / `properties` /
+ *     optional `gridLineNames`) are wrapped as `{ tables, stringPools }` with
+ *     the pools shifted to the 1-based `asv2ToUst1` convention before UST1
+ *     packing (`sideTablesUst1Input`); `stats.v2OnlyRows` counts rows staged on
+ *     the v2-only path.
  *   - Adapter pre-scan rejects features the kernel cannot see (typed codes):
  *     residual legacy paint fields not represented in the 128-word row —
  *     mix-blend-mode, isolation (only on kernels without the abi-v4 S2e
@@ -323,7 +340,7 @@ import {
   STYLE_RECORD_V2_STRIDE_WORDS,
   decodeStyleRecordV2Strict,
 } from '../air-contracts/style-record-v2.mjs';
-import { SIDE_TABLE_HOST_OWNED_WORDS, SIDE_V2_BG_LAYER_KIND } from '../air-contracts/style-side-tables-core.mjs';
+import { SIDE_TABLE_HOST_OWNED_WORDS, SIDE_TABLE_KIND, SIDE_V2_BG_LAYER_KIND } from '../air-contracts/style-side-tables-core.mjs';
 import { NODE_FLAGS } from '../air-contracts/abi.mjs';
 import { SVG_NS } from '../air-vnode/helpers.mjs';
 import { decodeUst1 } from '../air-contracts/ust1-codec.mjs';
@@ -2018,6 +2035,45 @@ export function normalizeStyleRowForKernel(rawRow, coreAbiVersion, nodeId = -1) 
     }
   }
   return { row, original, stripped, revDowngraded };
+}
+
+// W3.5 S5: the kernel style resolver exposes its side tables as a decoded
+// container carrying the 12 typed table arrays PLUS the decoded string pools
+// (`resources` / `fontFamilies` / `keyframes` / `properties` / optional
+// `gridLineNames`, 1-based arrays). `packUst1SideTables` validates a bare
+// ASV2 container and rejects those extra pool fields, so wrap the decoded
+// shape as `{ tables, stringPools }` (the accepted decoded-container form)
+// before packing. JS resolver side tables (12 arrays, no pools) and existing
+// UST1 words/docs pass through unchanged.
+const SIDE_TABLE_STRING_POOL_KEYS = Object.freeze([
+  'resources',
+  'fontFamilies',
+  'keyframes',
+  'properties',
+  'gridLineNames',
+]);
+function sideTablesUst1Input(input) {
+  if (!isObjectLike(input) || Array.isArray(input) || ArrayBuffer.isView(input)) return input;
+  if (input instanceof Uint32Array) return input;
+  if (isObjectLike(readProp(input, 'tables').value)) return input;
+  const tables = {};
+  for (const kind of SIDE_TABLE_KIND) {
+    const value = readProp(input, kind).value;
+    if (!Array.isArray(value)) return input;
+    tables[kind] = value;
+  }
+  const stringPools = {};
+  let hasPool = false;
+  for (const key of SIDE_TABLE_STRING_POOL_KEYS) {
+    const pool = readProp(input, key).value;
+    if (Array.isArray(pool)) {
+      // Kernel-decoded pools are 0-based (`pool[id - 1]`); asv2ToUst1's
+      // `stringPools` are 1-based (`pool[id]`, index 0 ignored).
+      stringPools[key] = [undefined, ...pool];
+      hasPool = true;
+    }
+  }
+  return hasPool ? { tables, stringPools } : input;
 }
 
 function isNonNormalBlendValue(value) {
@@ -4297,8 +4353,20 @@ export function preparePlanInput(input, env = {}) {
   if (!isObjectLike(input.root)) {
     throw coreError('render-plan core build input requires root', RENDER_PLAN_CORE_ERROR.INVALID_INPUT, { field: 'root' });
   }
-  if (typeof input.styleOf !== 'function') {
-    throw coreError('render-plan core build input requires styleOf(node)', RENDER_PLAN_CORE_ERROR.INVALID_INPUT, { field: 'styleOf' });
+  // W3.5 S5: v2-only staging. `styleOf` may be omitted or return null when a
+  // StyleRecord v2 provider (`styleRecordV2Of` / `getStyleRecordV2`) supplies
+  // the 128-word rows; staging normalizes from the v2 row + side tables alone
+  // (`normalizeStyle(null, ..., { words, tables })`). With neither a styleOf
+  // function nor a v2 provider the input still fails closed.
+  const rawRowOf = typeof input.styleRecordV2Of === 'function'
+    ? input.styleRecordV2Of
+    : (typeof input.getStyleRecordV2 === 'function' ? input.getStyleRecordV2 : null);
+  if (typeof input.styleOf !== 'function' && rawRowOf === null) {
+    throw coreError(
+      'render-plan core build input requires styleOf(node) or a StyleRecord v2 provider (styleRecordV2Of/getStyleRecordV2)',
+      RENDER_PLAN_CORE_ERROR.INVALID_INPUT,
+      { field: 'styleOf' },
+    );
   }
   if (present(input.viewport) && !isPlainRecord(input.viewport)) {
     throw coreError('render-plan core build viewport must be an object', RENDER_PLAN_CORE_ERROR.INVALID_VIEWPORT);
@@ -4327,11 +4395,8 @@ export function preparePlanInput(input, env = {}) {
   if (segments === null && present(input.segments)) segments = input.segments;
   const normalizedSegments = segments === null ? null : normalizeSegmentsInput(segments, env);
 
-  const styleOf = input.styleOf;
+  const styleOf = typeof input.styleOf === 'function' ? input.styleOf : null;
   const layoutOf = typeof input.layoutOf === 'function' ? input.layoutOf : defaultLayoutOf;
-  const rawRowOf = typeof input.styleRecordV2Of === 'function'
-    ? input.styleRecordV2Of
-    : (typeof input.getStyleRecordV2 === 'function' ? input.getStyleRecordV2 : null);
   const extrasOf = typeof input.boxExtrasOf === 'function'
     ? input.boxExtrasOf
     : (typeof input.getBoxExtras === 'function' ? input.getBoxExtras : null);
@@ -4445,6 +4510,7 @@ export function preparePlanInput(input, env = {}) {
     resourceRows: 0,
     blendRows: 0,
     blendNonDefaultRows: 0,
+    v2OnlyRows: 0,
   };
   stats.bakedTransformRows = 0;
   stats.legacyTransformRows = 0;
@@ -4452,6 +4518,7 @@ export function preparePlanInput(input, env = {}) {
   let guard = 0;
 
   function safeStyleOf(node) {
+    if (styleOf === null) return null;
     try {
       const value = styleOf(node);
       return value === undefined ? null : value;
@@ -4601,10 +4668,25 @@ export function preparePlanInput(input, env = {}) {
   function normalizeRow(rawRow, nodeId, node, pseudo = null) {
     return stageStyleRow(rawRow, nodeId, node, pseudo);
   }
-  function safeNormalize(rawStyle, extras, v2Ctx) {
+  // W3.5 S5: a null raw style (styleOf omitted / returned null) or a raw
+  // StyleRecord v2 row normalizes from the v2 row + side tables alone. On that
+  // path a rejected row/ref must fail closed typed instead of silently
+  // degrading to the default normalized style.
+  function usesV2OnlyNormalization(rawStyle) {
+    return rawStyle === null || rawStyle === undefined || isStyleV2WordsAdapter(rawStyle);
+  }
+  function safeNormalize(rawStyle, extras, v2Ctx, nodeId = -1, pseudo = null) {
     try {
       return normalizeStyle(rawStyle, legacySideTables, extras, v2Ctx);
     } catch (error) {
+      if (usesV2OnlyNormalization(rawStyle) && v2Ctx && v2Ctx.words) {
+        failStyle(nodeId, 'v2-normalize-failed', {
+          ...(pseudo ? { pseudo } : {}),
+          normalizeCode: error && typeof error.code === 'string' ? error.code : null,
+          normalizeField: error && typeof error.field === 'string' ? error.field : null,
+          cause: error,
+        });
+      }
       return normalizeStyle(null, legacySideTables, extras, undefined);
     }
   }
@@ -4643,7 +4725,8 @@ export function preparePlanInput(input, env = {}) {
           { nodeId, feature: 'animations' },
         );
       }
-      const normalized = safeNormalize(rawStyle, extras, { words: styleInfo.originalRow, tables: tablesV2 });
+      const normalized = safeNormalize(rawStyle, extras, { words: styleInfo.originalRow, tables: tablesV2 }, nodeId);
+      if (usesV2OnlyNormalization(rawStyle)) stats.v2OnlyRows += 1;
       const providerLayers = readProviderBackgroundLayers(node);
       checkStyleSupport({
         nodeId,
@@ -4771,12 +4854,20 @@ export function preparePlanInput(input, env = {}) {
     }
     if (styleInfo === null) failStyle(nodeId, 'missing-style-record-v2');
     const v2Ctx = styleInfo.originalRow ? { words: styleInfo.originalRow, tables: tablesV2 } : undefined;
-    const ownNormalized = safeNormalize(rawStyle, extras, v2Ctx);
+    const ownNormalized = safeNormalize(rawStyle, extras, v2Ctx, nodeId);
+    if (usesV2OnlyNormalization(rawStyle) && v2Ctx) stats.v2OnlyRows += 1;
     const parentRawStyle = parentRec ? parentRec.rawStyle : null;
     const parentStyle = parentRec ? parentRec.normalized : null;
+    // W3.5 S5: in v2-only staging `rawStyle` is null, so the JS walker's raw
+    // record identity check maps to the staged v2 row identity: a text node
+    // that shares its parent's row inherits the parent normalized style, a
+    // distinct own row normalizes from itself.
+    const sharesParentRow = parentRec ? styleInfo.originalRow === parentRec.originalRow : false;
     const effectiveStyle = rawStyle !== null
       ? ((rawStyle === parentRawStyle && parentStyle) ? parentStyle : ownNormalized)
-      : (parentStyle || safeNormalize(null, extras, undefined));
+      : (sharesParentRow && parentStyle
+        ? parentStyle
+        : (ownNormalized || parentStyle || safeNormalize(null, extras, undefined, nodeId)));
     checkStyleSupport({
       nodeId,
       normalized: effectiveStyle,
@@ -4928,7 +5019,9 @@ export function preparePlanInput(input, env = {}) {
     }
     const runRow = stageTextRuns({ runs, nodeId, runRows, glyphRows, runsInfo, runMeta, nodeMetaInfo });
     const paintsText = runs.some((run) => Array.isArray(run.glyphs) && run.glyphs.length > 0);
-    const distinctOwn = rawStyle !== null && rawStyle !== (parentRec ? parentRec.rawStyle : null);
+    const distinctOwn = rawStyle !== null
+      ? rawStyle !== (parentRec ? parentRec.rawStyle : null)
+      : (parentRec ? styleInfo.originalRow !== parentRec.originalRow : false);
     const accumulatedOpacity = clamp01(
       (parentRec ? parentRec.accumulatedOpacity : 1) * (distinctOwn ? effectiveStyle.opacity : 1),
     );
@@ -4995,6 +5088,14 @@ export function preparePlanInput(input, env = {}) {
     if (finiteOr(style.backdropBlur, 0) > 0) return true;
     return false;
   }
+  // W3.5 S5: the v2-only normalizer leaves `backgroundLayers` null even when
+  // the staged row carries a backgroundLayers row (word 114) or images row
+  // (word 119); consult the staged row refs so the clip-path descendant gate
+  // keeps its teeth on v2-only inputs.
+  function rowPaintsItems(row) {
+    if (!row || typeof row.length !== 'number') return false;
+    return (row[114] >>> 0) !== 0 || (row[119] >>> 0) !== 0;
+  }
   for (const clipped of nodes) {
     if (clipped.kind !== 0 || !clipped.originalRow || (clipped.originalRow[111] >>> 0) === 0) continue;
     const stack = [...clipped.children];
@@ -5004,7 +5105,7 @@ export function preparePlanInput(input, env = {}) {
       if (!descendant) continue;
       const paints = descendant.kind === 1
         ? descendant.paintsText === true
-        : stylePaintsItems(descendant.normalized);
+        : (stylePaintsItems(descendant.normalized) || rowPaintsItems(descendant.originalRow));
       if (paints) {
         failStyle(clipped.nodeId, 'clip-path-descendants', {
           clippedNodeId: clipped.nodeId,
@@ -5065,7 +5166,8 @@ export function preparePlanInput(input, env = {}) {
     // visit_pseudo — only the decoded style row matters; skip the fail-closed
     // pre-scan, extras/background providers, provider/run staging and
     // reattachment meta after normalization (checked without extras).
-    const normalizedNoExtras = safeNormalize(entry.rawStyle, null, v2Ctx);
+    const normalizedNoExtras = safeNormalize(entry.rawStyle, null, v2Ctx, originNodeId, pseudo);
+    if (usesV2OnlyNormalization(entry.rawStyle) && v2Ctx) stats.v2OnlyRows += 1;
     if (normalizedNoExtras.display === DISPLAY_NONE) {
       const pseudoIndex = nodes.length;
       const rec = {
@@ -5103,7 +5205,7 @@ export function preparePlanInput(input, env = {}) {
     const extras = entry.boxExtras !== undefined && entry.boxExtras !== null
       ? entry.boxExtras
       : readPseudoBoxExtras(originNode, pseudo);
-    const normalizedBase = safeNormalize(entry.rawStyle, extras, v2Ctx);
+    const normalizedBase = safeNormalize(entry.rawStyle, extras, v2Ctx, originNodeId, pseudo);
     const normalizedStyle = Array.isArray(entry.backgroundLayers)
       ? { ...normalizedBase, backgroundLayers: entry.backgroundLayers }
       : normalizedBase;
@@ -5443,7 +5545,7 @@ export function preparePlanInput(input, env = {}) {
       ust1Words = cache.get(source);
     } else {
       try {
-        ust1Words = packUst1SideTables(source);
+        ust1Words = packUst1SideTables(sideTablesUst1Input(source));
       } catch (error) {
         throw coreError(
           `render-plan core could not pack hostSampledAnimation.sideTables into UST1: ${errorText(error)}`,
@@ -5461,7 +5563,7 @@ export function preparePlanInput(input, env = {}) {
       ust1Words = cache.get(tablesV2);
     } else {
       try {
-        ust1Words = packUst1SideTables(tablesV2);
+        ust1Words = packUst1SideTables(sideTablesUst1Input(tablesV2));
       } catch (error) {
         throw coreError(
           `render-plan core could not pack the StyleRecord v2 side tables into UST1: ${errorText(error)}`,

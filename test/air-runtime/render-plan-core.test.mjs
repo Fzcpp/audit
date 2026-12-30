@@ -830,12 +830,13 @@ test('M259 kernel feature matrix: enum/border/visibility/filter/group codes and 
       RENDER_PLAN_CORE_ERROR.KERNEL_UNSUPPORTED_FEATURE,
       (err) => err.feature === RENDER_PLAN_CORE_FEATURE.UNKNOWN_ENUM,
     );
-    // visibility hidden (word 87 = 1) -> feature 15
-    expectCoreError(
-      () => v3.buildPlan(syntheticInput(syntheticRow({ 87: 1 }))),
-      RENDER_PLAN_CORE_ERROR.KERNEL_UNSUPPORTED_FEATURE,
-      (err) => err.feature === RENDER_PLAN_CORE_FEATURE.VISIBILITY,
-    );
+    // M346 KG-vis: visibility hidden (word 87 = 1) / collapse (2) are supported
+    // kernel features now (hidden element emits no items instead of feature 15).
+    for (const visibilityCode of [1, 2]) {
+      const hidden = v3.buildPlan(syntheticInput(syntheticRow({ 87: visibilityCode })));
+      assert.equal(hidden.itemCount, 0, `visibility code ${visibilityCode} emits no items`);
+      assert.equal(hidden.stats.v2OnlyRows, 0, 'plain-object raw style keeps the legacy normalize path');
+    }
 
     // Resolver-driven sub-family codes: drop-shadow (17), url filter (16),
     // non-identity filter composite (18), conic background layer (19),
