@@ -103,6 +103,7 @@ function animationFixture() {
   const planArgs = (extra = {}) => ({
     root,
     styleOf: (n) => res.styles.get(n) || null,
+    styleRecordV2Of: (n, pseudo) => resolver.getStyleRecordV2(n, pseudo),
     layoutOf: (n) => rects.get(n) || null,
     keyframesOf: (name) => resolver.getKeyframes(name),
     animationTimeMs: 500,
@@ -126,6 +127,7 @@ function transitionFixture() {
   const planArgs = (timeMs, registry, extra = {}) => ({
     root,
     styleOf: (n) => res.styles.get(n) || null,
+    styleRecordV2Of: (n, pseudo) => resolver.getStyleRecordV2(n, pseudo),
     layoutOf: (n) => rects.get(n) || null,
     styleRecordV2SideTables: res.sideTablesV2,
     transitionRegistry: registry,
@@ -269,6 +271,7 @@ test('buildRenderPlan transform-only transition interpolates through the core (P
   const args = (timeMs) => ({
     root,
     styleOf: (n) => (res.styles.get(n) || null),
+    styleRecordV2Of: (n, pseudo) => resolver.getStyleRecordV2(n, pseudo),
     layoutOf: (n) => rects.get(n) || null,
     styleRecordV2SideTables: res.sideTablesV2,
     transitionRegistry: registry,

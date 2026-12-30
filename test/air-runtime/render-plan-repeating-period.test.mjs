@@ -47,6 +47,8 @@ function planFor(css, rect, nodeId = 1) {
   return buildRenderPlan({
     root: node,
     styleOf: (n) => resolved.styles.get(n) || null,
+    styleRecordV2Of: (n, pseudo) => resolver.getStyleRecordV2(n, pseudo),
+    styleRecordV2SideTables: resolved.sideTablesV2,
     layoutOf: () => rect,
     sideTables: resolved.sideTables,
     backgroundLayersOf: (n) => resolver.getBackgroundLayers(n),

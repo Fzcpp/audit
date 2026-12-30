@@ -81,13 +81,18 @@ function resolveStyle(declarations) {
   const resolved = resolver.resolveTree(root, {});
   const record = resolved.styles.get(root);
   assert.ok(record, 'resolver produced a StyleRecord');
-  return { root, record, sideTables: resolved.sideTables, styleOf: () => record };
+  const styleOf = () => record;
+  styleOf.v2RowOf = () => resolved.stylesV2.get(root);
+  styleOf.v2Tables = resolved.sideTablesV2;
+  return { root, record, sideTables: resolved.sideTables, styleOf, styleRecordV2Of: styleOf.v2RowOf, styleRecordV2SideTables: resolved.sideTablesV2 };
 }
 
 function planForStyle(styleOf, extra = {}) {
   return buildRenderPlan({
     root: makeEl('div', 1),
     styleOf,
+    styleRecordV2Of: styleOf.v2RowOf,
+    styleRecordV2SideTables: styleOf.v2Tables,
     layoutOf: () => ({ x: 10, y: 20, width: 100, height: 40 }),
     viewport: VP,
     ...extra,

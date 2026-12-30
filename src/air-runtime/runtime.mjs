@@ -1083,9 +1083,18 @@ function styleRecordLayoutSignature(record) {
   if (!record || typeof record !== 'object') return null;
   try {
     let out = '';
-    for (let index = 0; index < STYLE_STRIDE_U32; index += 1) {
-      if (PAINT_ONLY_STYLE_WORDS[index]) continue;
-      out += (readStyleU32(record, index) >>> 0).toString(36) + '.';
+    const isV1Record = !isStyleRecordV2Row(record)
+      && (record instanceof ArrayBuffer || ArrayBuffer.isView(record)
+        || Boolean(record.f32 && record.u32 && typeof record.f32.length === 'number'));
+    if (isV1Record) {
+      for (let index = 0; index < STYLE_STRIDE_U32; index += 1) {
+        if (PAINT_ONLY_STYLE_WORDS[index]) continue;
+        out += (readStyleU32(record, index) >>> 0).toString(36) + '.';
+      }
+    } else {
+      const plainSig = canonicalSideValue(record);
+      if (plainSig === null) return null;
+      out = plainSig;
     }
     // M1441 min/max-width/height math decompositions travel on the declared
     // typed side channel (resolver side entry + record.mathLengthDecomps) and
@@ -2534,22 +2543,13 @@ export function createAirRuntime(deps) {
     }
     if (styleResolver && typeof styleResolver === 'object' && typeof styleResolver.getStyleRecordV2 === 'function') {
       // The resolver hook is authoritative: null/undefined means "no v2 record for
-      // this node" (unresolved, non-element, or rev-0 unrepresentable) and must
-      // block any stale node stamp left by another resolver. The node stamp is only
-      // consulted for resolvers that expose no v2 hook at all.
+      // this node" (unresolved, non-element, or rev-0 unrepresentable). Node
+      // styleRecordV2 stamps are never consulted (S6-4a).
       try {
         const words = styleResolver.getStyleRecordV2(node, pseudoKey);
         return words === undefined ? null : words;
       } catch (_resolverV2LookupError) {
         return null;
-      }
-    }
-    if (pseudoKey === null) {
-      try {
-        const stamped = node.styleRecordV2;
-        if (stamped !== undefined && stamped !== null) return stamped;
-      } catch (_stampedV2LookupError) {
-        // Hostile getter: treat as no v2 record.
       }
     }
     return null;
@@ -2727,7 +2727,9 @@ export function createAirRuntime(deps) {
         if (v2Metrics.fontSize !== null) fontSize = v2Metrics.fontSize;
       } else if (rawStyle && typeof rawStyle === 'object') {
         const direct = Number(rawStyle.fontSize);
-        const slotted = Number(readStyleF32(rawStyle, STYLE_U32.FONT_SIZE));
+        const isV1Record = !isStyleRecordV2Row(rawStyle)
+          && (rawStyle instanceof ArrayBuffer || ArrayBuffer.isView(rawStyle) || Boolean(rawStyle.f32 && rawStyle.u32));
+        const slotted = isV1Record ? Number(readStyleF32(rawStyle, STYLE_U32.FONT_SIZE)) : NaN;
         if (Number.isFinite(direct) && direct > 0) fontSize = direct;
         else if (Number.isFinite(slotted) && slotted > 0) fontSize = slotted;
       }

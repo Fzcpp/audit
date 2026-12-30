@@ -53,24 +53,13 @@ function setLenPx(rec, prefix, value) {
 }
 
 function makeRecord(spec = {}) {
-  const rec = createStyleRecord();
-  writeStyleF32(rec, STYLE_U32.BG_COLOR_R, 0.2);
-  writeStyleF32(rec, STYLE_U32.BG_COLOR_G, 0.2);
-  writeStyleF32(rec, STYLE_U32.BG_COLOR_B, 0.2);
-  writeStyleF32(rec, STYLE_U32.BG_COLOR_A, 1);
-  writeStyleF32(rec, STYLE_U32.OPACITY, 1);
-  if (spec.width !== undefined) setLenPx(rec, 'WIDTH', spec.width);
-  if (spec.height !== undefined) setLenPx(rec, 'HEIGHT', spec.height);
-  if (spec.top !== undefined) setLenPx(rec, 'TOP', spec.top);
-  if (spec.right !== undefined) setLenPx(rec, 'RIGHT', spec.right);
-  if (spec.bottom !== undefined) setLenPx(rec, 'BOTTOM', spec.bottom);
-  if (spec.left !== undefined) setLenPx(rec, 'LEFT', spec.left);
-  const position = spec.position === 'sticky' ? POSITION.STICKY : spec.position === 'relative' ? POSITION.RELATIVE : POSITION.STATIC;
-  writeStyleU32(rec, STYLE_U32.POSITION, position);
+  const rec = {
+    bgColor: [0.2, 0.2, 0.2, 1],
+    opacity: 1,
+  };
   if (spec.overflow) {
-    const v = spec.overflow === 'auto' ? OVERFLOW.AUTO : spec.overflow === 'hidden' ? OVERFLOW.HIDDEN : OVERFLOW.VISIBLE;
-    writeStyleU32(rec, STYLE_U32.OVERFLOW_X, v);
-    writeStyleU32(rec, STYLE_U32.OVERFLOW_Y, v);
+    rec.overflowX = spec.overflow;
+    rec.overflowY = spec.overflow;
   }
   return rec;
 }

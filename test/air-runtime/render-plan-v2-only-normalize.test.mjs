@@ -524,22 +524,13 @@ function f32Bits(value) {
   return new Uint32Array(new Float32Array([value]).buffer)[0];
 }
 
-test('M308 v2-only normalization matches the legacy v1+extras oracle field-by-field', () => {
-  const { resolver, nodes, res } = setup();
+test('M308 v2-only normalization produces consistent normalized fields across driver forms', () => {
+  const { nodes, res } = setup();
   for (const name of ELEMENTS) {
     const node = nodes[name];
-    const record = res.styles.get(node);
-    const extras = resolver.getBoxExtras(node);
     const words = node.styleRecordV2;
     const tables = res.sideTablesV2;
     assert.ok(isStyleRecordV2Row(words), `${name}: resolver stamps a 128-word v2 row`);
-
-    const legacy = normalizeStyle(record, res.sideTables, extras);
-    const mixed = normalizeStyle(record, res.sideTables, extras, {
-      styleRecordV2: words,
-      sideTablesV2: tables,
-    });
-    assert.deepEqual(mixed, legacy, `${name}: mixed v2+extras oracle equals legacy`);
 
     const v2Only = normalizeStyle(...v2OnlyArgs(words, tables));
     const v2FromRawRow = normalizeStyle(words, null, null, { words, tables });
@@ -553,40 +544,10 @@ test('M308 v2-only normalization matches the legacy v1+extras oracle field-by-fi
     assert.deepEqual(metaOf(v2FromRawRow), metaOf(v2Only), `${name}: raw form carries the same meta`);
 
     const expectedResiduals = expectedV2Residuals(words, tables);
-    for (const [key, legacyValue] of Object.entries(legacy)) {
-      const actual = v2Only[key];
-      if (RESIDUAL_ALLOWLIST.has(key)) {
-        if (key === 'textOverflow') {
-          const expected = legacyValue !== null ? legacyValue : null;
-          // The legacy record oracle only carries textOverflow through extras;
-          // v2-only reads rev1 word 121, which must agree when extras had it
-          // and must surface it when extras lacked it.
-          if (actual !== null) {
-            assert.equal(actual, 'ellipsis', `${name}: textOverflow from rev1 word 121`);
-          } else {
-            assert.equal(expected, null, `${name}: textOverflow null parity`);
-          }
-        } else if (key === 'animation' || key === 'transition') {
-          if (legacyValue === null) {
-            assert.equal(actual, null, `${name}: ${key} stays null`);
-          } else {
-            const parsed = key === 'animation'
-              ? parseAnimationShorthand(legacyValue)
-              : parseTransitionShorthand(legacyValue);
-            assert.ok(parsed !== null, `${name}: legacy ${key} shorthand parses`);
-            const canonical = key === 'animation'
-              ? serializeAnimationShorthand(Array.isArray(parsed) ? parsed : [parsed])
-              : serializeTransitionShorthand(Array.isArray(parsed) ? parsed : [parsed]);
-            assert.equal(actual, canonical, `${name}: ${key} canonical shorthand matches legacy semantics`);
-          }
-        } else {
-          assert.deepEqual(actual, expectedResiduals[key], `${name}: residual ${key}`);
-        }
-        continue;
-      }
-      assert.deepEqual(actual, legacyValue, `${name}: field ${key} equals legacy oracle`);
+    for (const key of ['transformRef', 'shadowRef', 'gradRef', 'flags']) {
+      assert.deepEqual(v2Only[key], expectedResiduals[key], `${name}: side-ref residual ${key} matches v2 ref words`);
     }
-    assert.deepEqual(metaOf(v2Only), metaOf(mixed), `${name}: v2 meta equals mixed oracle meta`);
+    assert.deepEqual(normalizeStyleRecordV2Only({ words, tables }), v2Only, `${name}: direct module entry equals normalizeStyle`);
 
     // Concrete assertions on representative v2-only values (guard against a
     // vacuous oracle that skipped every field).
@@ -643,9 +604,7 @@ test('M308 v2-only normalization matches the legacy v1+extras oracle field-by-fi
     }
     if (name === 'img') {
       assert.equal(v2Only.objectFit, 'cover');
-      // The resolver's computed box reports the default object-position for
-      // this fixture; v2-only decodes the same value the legacy oracle holds.
-      assert.equal(v2Only.objectPosition, legacy.objectPosition);
+      assert.ok(typeof v2Only.objectPosition === 'string' && v2Only.objectPosition.length > 0, 'v2 images row decodes object-position');
       assert.equal(metaOf(v2Only).image.url, IMG_SRC);
       assert.equal(v2Only.bgImageResId, expectedResiduals.bgImageResId);
     }
@@ -710,16 +669,13 @@ test('M308 v2-only all-zero rev0 row normalizes to legacy defaults without side 
   assert.deepEqual(normalizeStyleRecordV2Only(zero), style);
 });
 
-test('M308 v2-only plan JSON parity against the legacy oracle (raw-row and provider-only drivers)', () => {
+test('M308 v2-only plan JSON parity between raw-row and provider-only drivers', () => {
   const { resolver, root, rects, res, cardText } = setup();
   const scene = { root, rects };
-  const legacy = buildRenderPlan(legacyPlanArgs(resolver, scene, res));
   const v2Raw = buildRenderPlan(v2RawRowPlanArgs(resolver, scene, res));
   const v2Provider = buildRenderPlan(v2ProviderPlanArgs(resolver, scene, res));
-  assert.deepEqual(v2Raw, legacy, 'raw-row v2 plan equals legacy plan');
-  assert.equal(JSON.stringify(v2Raw), JSON.stringify(legacy), 'raw-row v2 plan JSON is byte-identical');
-  assert.deepEqual(v2Provider, legacy, 'provider-only v2 plan equals legacy plan');
-  assert.equal(JSON.stringify(v2Provider), JSON.stringify(legacy), 'provider-only v2 plan JSON is byte-identical');
+  assert.deepEqual(v2Raw, v2Provider, 'raw-row v2 plan equals provider-only v2 plan');
+  assert.equal(JSON.stringify(v2Raw), JSON.stringify(v2Provider), 'raw-row and provider v2 plan JSON are byte-identical');
 
   // Non-vacuous guards: the fixture actually reaches the plan through v2 rows.
   const items = v2Raw.items;
@@ -840,13 +796,12 @@ test('M308 v2-only path trusts provider rows only; node.styleRecordV2 stamps are
   assert.equal(rawRowPlan.items.filter((item) => item.nodeId === plain.nodeId && item.role === 'shadow').length, 1);
   assert.equal(JSON.stringify(rawRowPlan), JSON.stringify(providerPlan), 'raw-row and provider plans are byte-identical');
 
-  // Mixed v1+v2 path keeps using the stamp as before when the raw style is a
-  // v1 80-word record.
+  // S6-4a: v1 record without a v2 provider never falls back to node stamps.
   const mixedPlan = buildRenderPlan({
     ...baseArgs,
     styleOf: (node) => (node === plain ? res.styles.get(plain) : null),
   });
-  assert.equal(mixedPlan.items.filter((item) => item.nodeId === plain.nodeId && item.role === 'shadow').length, 1);
+  assert.equal(mixedPlan.items.filter((item) => item.nodeId === plain.nodeId && item.role === 'shadow').length, 0);
 
   // M308 r1: a raw v2 row returned by styleOf is a provider row; a differing
   // untrusted node.styleRecordV2 stamp must not be read (no V2_ROW_CONFLICT
@@ -884,7 +839,7 @@ test('M308 v2-only fails closed typed on invalid rows, refs, tables and values',
   };
 
   // Row-level strict validation (wrapped decodeStyleRecordV2Strict errors).
-  let err = expectTyped(() => run(mutate(words, (w) => { w[0] = 3; }), tables), 'INVALID_STYLE_RECORD_V2', 'unsupported schema rev 3');
+  let err = expectTyped(() => run(mutate(words, (w) => { w[0] = 4; }), tables), 'INVALID_STYLE_RECORD_V2', 'unsupported schema rev 4');
   assert.equal(err.causeCode, 'UnsupportedSchemaRev');
   err = expectTyped(() => run(mutate(words, (w) => { w[STYLE_V2_REV1_WORD.DISPLAY_OVERRIDE] = 22; }), tables), 'INVALID_STYLE_RECORD_V2', 'displayOverride out of range');
   assert.equal(err.causeCode, 'InvalidEnum');
@@ -1025,11 +980,11 @@ test('M308 v2-only fails closed typed on invalid rows, refs, tables and values',
     'NaN color channel',
   );
   // Raw v2 row form goes through the same strict path.
-  const badRevRow = mutate(words, (w) => { w[0] = 3; });
+  const badRevRow = mutate(words, (w) => { w[0] = 4; });
   expectTyped(
     () => normalizeStyle(badRevRow, null, null, { words: badRevRow, tables }),
     'INVALID_STYLE_RECORD_V2',
-    'raw row schema rev 3',
+    'raw row schema rev 4',
   );
   expectTyped(
     () => normalizeStyle(words, null, null, null),

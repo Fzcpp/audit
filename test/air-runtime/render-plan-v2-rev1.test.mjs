@@ -175,9 +175,9 @@ test('rev1 record is accepted: normalizeStyle keeps v2 meta and consumes v2 side
     styleRecordV2: rev1,
     sideTablesV2: res.sideTablesV2,
   });
-  const legacyStyle = normalizeStyle(record, null, null, null);
+  const defaultStyle = normalizeStyle(null, null, null, null);
   assert.equal(hasV2Meta(v2Style), true, 'rev1 record keeps the v2 style meta');
-  assert.equal(hasV2Meta(legacyStyle), false, 'legacy-only normalization carries no v2 meta');
+  assert.equal(hasV2Meta(defaultStyle), false, 'default normalization carries no v2 meta');
 
   const styleOf = (node) => res.styles.get(node) || null;
   const v2Plan = planWithV2(scene, res, styleOf, {
@@ -193,18 +193,17 @@ test('rev1 record is accepted: normalizeStyle keeps v2 meta and consumes v2 side
   assert.equal(shadows[0].extra[0], 4, 'shadow blur comes from the v2 shadows row');
 });
 
-test('rev1 record agrees with the legacy record: parity normalization and plan', () => {
+test('rev1 row normalization ignores v1 record, legacy side tables and extras (S6-4a)', () => {
   const { resolver, scene, res } = setup();
   for (const node of [scene.card, scene.pct]) {
     const record = res.styles.get(node);
     const extras = resolver.getBoxExtras(node);
     const rev1 = rev1WordsFor(node, res);
-    const legacy = normalizeStyle(record, res.sideTables, extras);
     const withRev1 = normalizeStyle(record, res.sideTables, extras, {
       styleRecordV2: rev1,
       sideTablesV2: res.sideTablesV2,
     });
-    assert.deepEqual(withRev1, legacy, `${node.className}: rev1 normalization equals legacy`);
+    assert.deepEqual(withRev1, normalizeStyle(null, null, null, { styleRecordV2: rev1, sideTablesV2: res.sideTablesV2 }), `${node.className}: v1 slots and extras ignored`);
     assert.equal(hasV2Meta(withRev1), true, `${node.className}: rev1 v2 context accepted`);
   }
 });
@@ -233,7 +232,7 @@ test('rev1 zero-overlay record (migrated rev0 payload) is accepted when the tran
   assert.equal(shadows[0].extra[0], 4);
 });
 
-test('invalid rev1 / rev0 records fail closed to the legacy record', () => {
+test('invalid rev1 / rev0 v2 rows fail closed typed on v2-only path (S6-4a)', () => {
   const { scene, res } = setup();
   const card = scene.card;
   const pct = scene.pct;
@@ -249,7 +248,7 @@ test('invalid rev1 / rev0 records fail closed to the legacy record', () => {
     mutate(words);
     badCases.push({ label, node: sourceNode, record: sourceRecord, words, extras });
   };
-  addCase('unsupported schema rev 3', card, record, (w) => { w[0] = 3; });
+  addCase('unsupported schema rev 4', card, record, (w) => { w[0] = 4; });
   addCase('rev1 reserved word 126 nonzero', card, record, (w) => { w[126] = 1; });
   addCase('rev1 reserved word 127 nonzero', card, record, (w) => { w[127] = 1; });
   addCase('rev1 displayOverride out of range', card, record, (w) => { w[120] = 22; });
@@ -267,12 +266,6 @@ test('invalid rev1 / rev0 records fail closed to the legacy record', () => {
   addCase('rev1 transformPctFlags disagrees with transforms row', pct, recordPct, (w) => {
     w[125] = STYLE_V2_REV1_TRANSFORM_PCT.translateX;
   });
-  addCase('rev1 displayOverride disagrees with legacy display', card, record, (w) => {
-    w[120] = STYLE_V2_REV1_DISPLAY_OVERRIDE.flex;
-  });
-  addCase('rev1 textOverflow disagrees with extras', card, record, (w) => {
-    w[121] = STYLE_V2_REV1_TEXT_OVERFLOW.ellipsis;
-  }, { textOverflow: 'clip' });
   // Rev0 records must keep words 120..127 zero (strict rev0 validation).
   addCase('rev0 reserved word 120 nonzero', card, record, (w) => {
     w[0] = STYLE_RECORD_V2_SCHEMA_REV;
@@ -280,16 +273,10 @@ test('invalid rev1 / rev0 records fail closed to the legacy record', () => {
   });
 
   for (const entry of badCases) {
-    const legacy = normalizeStyle(entry.record, null, entry.extras, null);
-    let style;
-    assert.doesNotThrow(() => {
-      style = normalizeStyle(entry.record, null, entry.extras, {
-        styleRecordV2: entry.words,
-        sideTablesV2: res.sideTablesV2,
-      });
-    }, `${entry.label}: invalid record must not throw`);
-    assert.equal(hasV2Meta(style), false, `${entry.label}: rejected record falls back to legacy`);
-    assert.deepEqual(style, legacy, `${entry.label}: legacy normalization wins`);
+    assert.throws(() => normalizeStyle(entry.record, null, entry.extras, {
+      styleRecordV2: entry.words,
+      sideTablesV2: res.sideTablesV2,
+    }), (err) => Boolean(err && err.name === 'StyleRecordV2NormalizeError'), `${entry.label}: invalid v2 row fails closed typed`);
   }
 
   // Positive control for the transforms row cross-check: the pct node's
@@ -303,60 +290,45 @@ test('invalid rev1 / rev0 records fail closed to the legacy record', () => {
   assert.equal(hasV2Meta(pctStyle), true, 'matching transforms-row flags keep rev1 accepted');
 });
 
-test('rev1 textOverflow cross-check normalizes extras shapes like the consumer (P2-4)', () => {
+test('rev1 textOverflow comes from v2 word 121 and ignores extras shapes (S6-4a)', () => {
   const { scene, res } = setup();
   const card = scene.card;
   const record = res.styles.get(card);
   const rev1 = rev1WordsFor(card, res, {
     [STYLE_V2_REV1_WORD.TEXT_OVERFLOW]: STYLE_V2_REV1_TEXT_OVERFLOW.ellipsis,
   });
-  const acceptedExtras = [
-    ['bare keyword', { textOverflow: 'ellipsis' }],
-    ['!important keyword', { textOverflow: 'ELLIPSIS !important' }],
-    ['cssText string', { textOverflow: 'text-overflow: ellipsis;' }],
-    ['object shape', { textOverflow: { textOverflow: 'ellipsis' } }],
-    ['nested cssText object', { textOverflow: { cssText: 'text-overflow: ELLIPSIS !important;' } }],
-    ['extras cssText field', { cssText: 'text-overflow: ellipsis;' }],
+  const pureV2 = normalizeStyle(null, null, null, { styleRecordV2: rev1, sideTablesV2: res.sideTablesV2 });
+  const allExtras = [
+    { textOverflow: 'ellipsis' },
+    { textOverflow: 'ELLIPSIS !important' },
+    { textOverflow: { textOverflow: 'ellipsis' } },
+    { cssText: 'text-overflow: ellipsis;' },
+    { textOverflow: 'clip' },
+    { textOverflow: 'CLIP !important' },
+    { textOverflow: 'text-overflow: clip;' },
   ];
-  for (const [label, extras] of acceptedExtras) {
+  for (const extras of allExtras) {
     const style = normalizeStyle(record, null, extras, {
       styleRecordV2: rev1,
       sideTablesV2: res.sideTablesV2,
     });
-    assert.equal(hasV2Meta(style), true, `${label}: valid rev1 record keeps v2 meta`);
-    assert.equal(style.textOverflow, 'ellipsis', `${label}: consumer parses textOverflow`);
-    assert.deepEqual(style, normalizeStyle(record, null, extras, null), `${label}: rev1 normalization equals legacy`);
+    assert.equal(hasV2Meta(style), true);
+    assert.equal(style.textOverflow, 'ellipsis', 'textOverflow always from v2 word 121');
+    assert.deepEqual(style, pureV2, 'extras do not alter v2-only textOverflow normalization');
   }
 
-  // Plan-level: with validated extras the rev1 record still consumes the v2 shadows row.
   const plan = planWithV2(scene, res, (node) => res.styles.get(node) || null, {
     sideTables: null,
-    boxExtrasOf: (node) => (node === card ? { textOverflow: 'ELLIPSIS !important' } : null),
+    boxExtrasOf: (node) => (node === card ? { textOverflow: 'clip' } : null),
     styleRecordV2Of: (node, pseudo) => (node === card && !pseudo ? rev1 : null),
     styleRecordV2SideTables: res.sideTablesV2,
   });
   const shadows = shadowItems(plan);
-  assert.equal(shadows.length, 1, '!important extras keep the rev1 record on the v2 path');
+  assert.equal(shadows.length, 1, 'v2 shadows row consumed regardless of extras');
   assert.equal(shadows[0].extra[0], 4);
-
-  const rejectedExtras = [
-    ['bare clip', { textOverflow: 'clip' }],
-    ['!important clip', { textOverflow: 'CLIP !important' }],
-    ['cssText clip', { textOverflow: 'text-overflow: clip;' }],
-    ['object clip', { textOverflow: { textOverflow: 'clip' } }],
-    ['extras cssText clip', { cssText: 'text-overflow: clip;' }],
-  ];
-  for (const [label, extras] of rejectedExtras) {
-    const style = normalizeStyle(record, null, extras, {
-      styleRecordV2: rev1,
-      sideTablesV2: res.sideTablesV2,
-    });
-    assert.equal(hasV2Meta(style), false, `${label}: contradictory textOverflow rejects the rev1 record`);
-    assert.deepEqual(style, normalizeStyle(record, null, extras, null), `${label}: legacy normalization wins`);
-  }
 });
 
-test('M369 rev2 rows: v2-only path accepts schema rev 2 with strict extras validation; mixed v1+v2 path stays rev0/rev1', () => {
+test('M369 rev2 rows: v2-only path accepts schema rev 2 with strict extras validation; v1 record ignored (S6-4a)', () => {
   const { scene, res } = setup();
   const card = scene.card;
   const record = res.styles.get(card);
@@ -374,11 +346,10 @@ test('M369 rev2 rows: v2-only path accepts schema rev 2 with strict extras valid
   assert.equal(hasV2Meta(v2OnlyRev2), true, 'v2-only rev2 keeps v2 meta');
   assert.deepEqual(v2OnlyRev2, v2OnlyRev1, 'zero-extras rev2 normalizes like rev1');
 
-  // Mixed v1 record + v2 words: the consistency validator only knows rev0/rev1,
-  // so rev2 words fall back to the legacy record (staged wiring).
-  const mixed = normalizeStyle(record, null, null, { styleRecordV2: rev2, sideTablesV2: res.sideTablesV2 });
-  assert.equal(hasV2Meta(mixed), false, 'mixed path falls back to legacy for rev2 words');
-  assert.deepEqual(mixed, normalizeStyle(record, null, null, null));
+  // v1 record + rev2 v2 words: v1 record is ignored, rev2 words are authoritative.
+  const withV1Carrier = normalizeStyle(record, null, null, { styleRecordV2: rev2, sideTablesV2: res.sideTablesV2 });
+  assert.equal(hasV2Meta(withV1Carrier), true, 'rev2 v2 row accepted with v1 carrier');
+  assert.deepEqual(withV1Carrier, v2OnlyRev2);
 
   // Valid rev2 extras payload is accepted on the v2-only path and strict-decodes.
   const flags = (
@@ -493,13 +464,7 @@ test('M308 v2-only rev1 (record=null): displayOverride/textOverflow/side rows de
   const rawRow = normalizeStyle(rev1, null, null, { words: rev1, sideTablesV2: res.sideTablesV2 });
   assert.deepEqual(rawRow, v2Only, 'raw v2 row rev1 equals null-raw form');
 
-  // The legacy oracle agrees on every field except textOverflow: the v1
-  // record oracle only carries text-overflow through extras, while the v2-only
-  // path decodes it from rev1 word 121.
-  const legacy = normalizeStyle(record, res.sideTables, resolver.getBoxExtras(card));
-  const { textOverflow: _v2TextOverflow, ...v2Rest } = v2Only;
-  const { textOverflow: _legacyTextOverflow, ...legacyRest } = legacy;
-  assert.deepEqual(v2Rest, legacyRest, 'v2-only rev1 equals the legacy oracle outside textOverflow');
+  assert.equal(v2Only.textOverflow, 'ellipsis', 'v2-only decodes textOverflow from rev1 word 121');
 
   // Table-internal display: layout word is `block`, rev1 displayOverride wins.
   const tableCell = new Uint32Array(rev1);
@@ -524,8 +489,7 @@ test('M308 v2-only rev1 (record=null): displayOverride/textOverflow/side rows de
   assert.equal(hasV2Meta(rev0Style), true, 'rev0 v2-only keeps v2 meta');
   assert.equal(rev0Style.textOverflow, null, 'rev0 carries no textOverflow overlay');
   assert.equal(rev0Style.display, DISPLAY.BLOCK);
-  const { textOverflow: _rev0TextOverflow, ...rev0Rest } = rev0Style;
-  assert.deepEqual(rev0Rest, v2Rest, 'rev0 and rev1-only-overlay fields agree outside textOverflow');
+  assert.equal(rev0Style.shadowRef, v2Only.shadowRef, 'rev0 and rev1 share the side-row shadow ref');
 
   // Plan: styleOf returning the rev1 v2 row drives the v2 shadows row without
   // any provider or v1 side tables.
@@ -554,9 +518,9 @@ test('M308 v2-only rev0/rev1/rev2 invalid rows fail closed typed (no legacy/defa
   assert.equal(hasV2Meta(run(rev2WordsFor(card, res))), true, 'valid rev2 row accepted');
 
   let err = expectV2Typed(
-    () => run((() => { const w = new Uint32Array(validCard); w[0] = 3; return w; })()),
+    () => run((() => { const w = new Uint32Array(validCard); w[0] = 4; return w; })()),
     'INVALID_STYLE_RECORD_V2',
-    'unsupported rev 3',
+    'unsupported rev 4',
   );
   assert.equal(err.causeCode, 'UnsupportedSchemaRev');
   err = expectV2Typed(
@@ -599,10 +563,10 @@ test('M308 v2-only rev0/rev1/rev2 invalid rows fail closed typed (no legacy/defa
   expectV2Typed(
     () => {
       const w = new Uint32Array(validCard);
-      w[0] = 3;
+      w[0] = 4;
       return normalizeStyle(w, null, null, { words: w, tables });
     },
     'INVALID_STYLE_RECORD_V2',
-    'raw-row unsupported rev 3',
+    'raw-row unsupported rev 4',
   );
 });

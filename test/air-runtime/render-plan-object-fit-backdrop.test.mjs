@@ -494,13 +494,10 @@ test('backdropBlur paint order follows zIndex stacking across siblings', () => {
 });
 
 test('backdropBlur reads from style contract records and groups opacity once with backdrop-filter isolation', () => {
-  const rec = createStyleRecord();
-  writeStyleF32(rec, STYLE_U32.BACKDROP_BLUR, 6);
-  writeStyleF32(rec, STYLE_U32.OPACITY, 0.5);
   const node = { nodeId: 9, tagName: 'DIV', childNodes: [] };
   const plan = buildRenderPlan({
     root: node,
-    styleOf: () => rec,
+    styleOf: () => ({ backdropBlur: 6, opacity: 0.5 }),
     layoutOf: () => ({ x: 0, y: 0, width: 50, height: 50 }),
     viewport: { width: 100, height: 100 },
   });
@@ -521,7 +518,7 @@ test('backdropBlur reads from style contract records and groups opacity once wit
   assert.equal(plan.items[1].backdropBlur, 6);
   assert.equal(plan.items[1].opacity, 1);
   assert.deepEqual(plan.items[1].color, [1, 1, 1, 1]);
-  assert.equal(normalizeStyle(rec).backdropBlur, 6);
+  assert.equal(normalizeStyle({ backdropBlur: 6 }).backdropBlur, 6);
   assert.equal(normalizeStyle({ backdropBlur: 7 }).backdropBlur, 7);
   assert.equal(normalizeStyle({ backdropBlur: -3 }).backdropBlur, 0);
 });

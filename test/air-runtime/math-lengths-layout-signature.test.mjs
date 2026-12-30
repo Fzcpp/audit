@@ -55,8 +55,8 @@ function createRig() {
   const child = { nodeType: 1, nodeId: 2, tagName: 'DIV', childNodes: [] };
   root.childNodes = [child];
   child.parentNode = root;
-  const rootRecord = createStyleRecord();
-  const childRecord = createStyleRecord();
+  const rootRecord = {};
+  const childRecord = {};
   const styles = new Map([[root, rootRecord], [child, childRecord]]);
   const boxes = new Map([
     [root, { x: 0, y: 0, width: 200, height: 100 }],

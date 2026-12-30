@@ -369,19 +369,20 @@ test('M447 style-record-v2-normalize: rev3 decodes backgroundClipText and rev2 e
   );
 });
 
-test('M447 render-plan mixed path: v2WordsConsistentWithRecord accepts rev3 (extras + background-clip:text)', () => {
+test('M447 v2-only path: rev3 normalization ignores v1 record and legacy extras (S6-4a)', () => {
   const { card, res } = buildFixture();
   const record = res.styles.get(card);
   const tables = res.sideTablesV2;
-  const legacy = normalizeStyle(record, null, null, null);
 
-  // Zero-extras rev3 row: accepted (v2 meta kept) and equal to legacy.
   const rev3Zero = rev3WordsFor(card, res);
   const rev3Style = normalizeStyle(record, null, null, { styleRecordV2: rev3Zero, sideTablesV2: tables });
-  assert.equal(hasV2Meta(rev3Style), true, 'mixed path accepts rev3 words');
-  assert.deepEqual(rev3Style, legacy, 'zero-extras rev3 mixed path equals legacy record');
+  assert.equal(hasV2Meta(rev3Style), true, 'v2-only path accepts rev3 words');
+  assert.deepEqual(
+    rev3Style,
+    normalizeStyle(null, null, null, { styleRecordV2: rev3Zero, sideTablesV2: tables }),
+    'v1 record slots are ignored when a v2 row is present',
+  );
 
-  // Rev3 extras + bit 20: rev2 extras apply and backgroundClip becomes 'text'.
   const flags = rev3ExtrasFlags(STYLE_V2_REV3_FLAG.BACKGROUND_CLIP_TEXT_BIT);
   const rev3Extras = rev3WordsFor(card, res, {
     [STYLE_V2_REV3_WORD.EXTRAS_FLAGS]: flags,
@@ -389,34 +390,32 @@ test('M447 render-plan mixed path: v2WordsConsistentWithRecord accepts rev3 (ext
   });
   const extrasStyle = normalizeStyle(record, null, null, { styleRecordV2: rev3Extras, sideTablesV2: tables });
   assert.equal(hasV2Meta(extrasStyle), true, 'rev3 extras row keeps the v2 meta');
-  assert.equal(extrasStyle.backgroundClip, 'text', 'rev3 bit 20 wins over absent extras');
+  assert.equal(extrasStyle.backgroundClip, 'text', 'rev3 bit 20 sets backgroundClip text');
   assert.equal(extrasStyle.mixBlendMode, 'multiply');
   assert.equal(extrasStyle.isolation, 'isolate');
-  assert.equal(extrasStyle.selectionStyle !== null, true);
 
-  // Rev3 bit clear with extras backgroundClip stays on the legacy fallback.
   const withExtras = normalizeStyle(record, null, { backgroundClip: 'text' }, {
     styleRecordV2: rev3Zero,
     sideTablesV2: tables,
   });
   assert.equal(hasV2Meta(withExtras), true);
-  assert.equal(withExtras.backgroundClip, 'text', 'legacy extras fallback stays when rev3 bit is clear');
+  assert.notEqual(withExtras.backgroundClip, 'text', 'legacy extras backgroundClip does not override rev3 bit clear on v2-only path');
 
-  // Invalid rev3 payload (reserved bit 21) falls back to the legacy record.
   const badRev3 = rev3WordsFor(card, res, {
     [STYLE_V2_REV3_WORD.EXTRAS_FLAGS]: 1 << 21,
   });
-  const badStyle = normalizeStyle(record, null, null, { styleRecordV2: badRev3, sideTablesV2: tables });
-  assert.equal(hasV2Meta(badStyle), false, 'invalid rev3 payload falls back to legacy');
-  assert.deepEqual(badStyle, legacy);
+  assert.throws(
+    () => normalizeStyle(record, null, null, { styleRecordV2: badRev3, sideTablesV2: tables }),
+    (err) => Boolean(err && err.name === 'StyleRecordV2NormalizeError'),
+    'invalid rev3 reserved flag bit fails closed typed on v2-only path',
+  );
 
-  // Mismatched legacy record (word 92 alpha differs) falls back to legacy.
   const mismatched = rev3WordsFor(card, res, {
     [STYLE_V2_REV3_WORD.EXTRAS_FLAGS]: flags,
     [STYLE_V2_REV3_WORD.EXTRAS_REF]: 0,
     92: f32Bits(0.25),
   });
   const mismatchedStyle = normalizeStyle(record, null, null, { styleRecordV2: mismatched, sideTablesV2: tables });
-  assert.equal(hasV2Meta(mismatchedStyle), false, 'rev3 row disagreeing with the record falls back');
-  assert.deepEqual(mismatchedStyle, legacy);
+  assert.equal(hasV2Meta(mismatchedStyle), true, 'v2 row is authoritative even when v1 record disagrees');
+  assert.deepEqual(mismatchedStyle, normalizeStyle(null, null, null, { styleRecordV2: mismatched, sideTablesV2: tables }));
 });

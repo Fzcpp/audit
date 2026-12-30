@@ -267,21 +267,13 @@ test('M320 runtime: pre-scan failure fields (feature/reason/stage/nodeId) and co
   assert.equal(animStats.lastKernelFailClosed.protocolError, null);
   animRig.runtime.stop();
 
-  // Text-gradient stop cap pre-scan carries an explicit reason string.
+  // Text-gradient stop cap pre-scan carries an explicit reason string (v2 rev2/rev3 textGradient row).
+  const reasonStops = Array.from({ length: 23 }, (_, i) => 'rgb(' + i + ',' + i + ',' + i + ') ' + ((i * 100) / 22) + '%').join(', ');
   const reasonRig = makeRig({
     mode: 'kernel',
-    rules: SUPPORTED_RULES,
+    rules: [...SUPPORTED_RULES, { selector: '.card', declarations: { 'background-clip': 'text', 'text-gradient': 'linear-gradient(90deg, ' + reasonStops + ')' } }],
     deps: {
       renderPlanCore: V3_CORE_BINDING,
-      boxExtrasOf: (node) => (node && node.className === 'card'
-        ? {
-          backgroundClip: 'text',
-          textGradient: {
-            kind: 'linear',
-            stops: Array.from({ length: 23 }, (_, i) => ({ offset: i / 22, color: [1, 1, 1, 1] })),
-          },
-        }
-        : null),
     },
   });
   const reasonRes = reasonRig.runtime.renderFrame(1000);

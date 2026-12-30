@@ -16,6 +16,8 @@ import {
   STYLE_U32,
   NODE_FLAGS,
 } from '../../src/air-contracts/index.mjs';
+import { StyleResolver } from '../../src/air-style/resolver.mjs';
+import { SIDE_TABLE_REF_WORD } from '../../src/air-contracts/style-side-tables-core.mjs';
 import {
   INSTANCE_FLAGS,
   AIR_RUNTIME_GLYPHS_UNAVAILABLE,
@@ -381,14 +383,7 @@ test('buildRenderPlan emits texture quads and image records for IMG nodes and ba
 });
 
 test('buildRenderPlan reads style contract records and honors display/visibility semantics', () => {
-  const rec = createStyleRecord();
-  writeStyleF32(rec, STYLE_U32.BG_COLOR_R, 0.25);
-  writeStyleF32(rec, STYLE_U32.BG_COLOR_G, 0.5);
-  writeStyleF32(rec, STYLE_U32.BG_COLOR_B, 0.75);
-  writeStyleF32(rec, STYLE_U32.BG_COLOR_A, 1);
-  writeStyleF32(rec, STYLE_U32.RADIUS_TL, 3);
-  writeStyleU32(rec, STYLE_U32.BORDER_STYLE, BORDER_STYLE.SOLID);
-  writeStyleF32(rec, STYLE_U32.BT, 1.5);
+  const rec = { bgColor: [0.25, 0.5, 0.75, 1], radius: [3, 0, 0, 0], borderStyle: BORDER_STYLE.SOLID, borderWidths: [1.5, 0, 0, 0] };
   const child = { nodeId: 2, tagName: 'DIV', childNodes: [] };
   const inheritedChild = { nodeId: 4, tagName: 'DIV', childNodes: [] };
   const hiddenChild = { nodeId: 3, tagName: 'DIV', childNodes: [child, inheritedChild] };
@@ -396,9 +391,7 @@ test('buildRenderPlan reads style contract records and honors display/visibility
   const styleOf = (n) => {
     if (n === root) return rec;
     if (n === hiddenChild) {
-      const v = createStyleRecord();
-      writeStyleU32(v, STYLE_U32.VISIBILITY, 1);
-      return v;
+      return { visibility: 'hidden' };
     }
     if (n === child) return { bgColor: [0, 1, 0, 1], visibility: 'visible' };
     return { bgColor: [1, 1, 0, 1] };
@@ -412,10 +405,7 @@ test('buildRenderPlan reads style contract records and honors display/visibility
   assert.equal(plan.items[0].borderStyle, undefined);
   assert.deepEqual(plan.items[0].borderColor, [0, 0, 0, 1]);
 
-  const noneRec = createStyleRecord();
-  writeStyleU32(noneRec, STYLE_U32.DISPLAY, DISPLAY.NONE);
-  writeStyleF32(noneRec, STYLE_U32.BG_COLOR_R, 1);
-  writeStyleF32(noneRec, STYLE_U32.BG_COLOR_A, 1);
+  const noneRec = { display: DISPLAY.NONE, bgColor: [1, 0, 0, 1] };
   const hiddenRoot = { nodeId: 1, tagName: 'DIV', childNodes: [child] };
   const nonePlan = buildRenderPlan({
     root: hiddenRoot,
@@ -425,7 +415,7 @@ test('buildRenderPlan reads style contract records and honors display/visibility
   });
   assert.equal(nonePlan.items.length, 0, 'display:none removes whole subtree');
 
-  const norm = normalizeStyle(createStyleRecord());
+  const norm = normalizeStyle(null);
   assert.deepEqual(norm.bgColor, [0, 0, 0, 0]);
   assert.deepEqual(norm.color, [0, 0, 0, 1]);
   assert.equal(norm.opacity, 1);
@@ -433,9 +423,8 @@ test('buildRenderPlan reads style contract records and honors display/visibility
   assert.equal(norm.overflowX, OVERFLOW.VISIBLE);
   assert.equal(norm.fontSize, 16);
 
-  const defaults = createStyleRecord();
-  writeStyleDefaults(defaults);
-  assert.deepEqual(normalizeStyle(defaults).radius, [0, 0, 0, 0]);
+  assert.throws(() => normalizeStyle(createStyleRecord()), (err) => Boolean(err && err.code === 'V1_RECORD_UNSUPPORTED'), 'bare 80-word v1 record without v2 context fails closed');
+  assert.deepEqual(normalizeStyle(null).radius, [0, 0, 0, 0]);
 });
 
 test('buildRenderPlan applies accumulated opacity and emits border box after gradient background', () => {
@@ -598,9 +587,7 @@ test('buildRenderPlan hides visibility:hidden text and only records runs that em
   assert.equal(ownVisible.textRuns.length, 1);
   assert.equal(ownVisible.textRuns[0].instanceIndex, ownVisible.items.indexOf(glyphs[0]));
 
-  const hiddenRecord = createStyleRecord();
-  writeStyleU32(hiddenRecord, STYLE_U32.VISIBILITY, 1);
-  const recordHidden = scene.build(hiddenRecord, undefined);
+  const recordHidden = scene.build({ visibility: 'hidden' }, undefined);
   assert.deepEqual(recordHidden.items.map((i) => i.nodeId), [1], 'computed StyleRecord hidden suppresses inherited text too');
   assert.equal(recordHidden.textRuns.length, 0);
 
@@ -1342,17 +1329,27 @@ test('normalizeStyle/font-family helpers resolve M513 FONT_FAMILY_STR_ID side ta
   assert.equal(resolveFontFamilyName({ fontFamilies: (idx) => (idx === 1 ? 'FnFamily' : null) }, 1), 'FnFamily');
   assert.equal(resolveFontFamilyName(sideTables, 9), null);
 
-  const record = createStyleRecord();
-  writeStyleF32(record, STYLE_U32.FONT_SIZE, 20);
-  writeStyleU32(record, STYLE_U32.FONT_FAMILY_STR_ID, 0);
-  const resolved = normalizeStyle(record, sideTables);
+  const resolver = new StyleResolver();
+  resolver.setRules([{ selector: 'div', declarations: { fontFamily: '"Arial", sans-serif', fontSize: '20px' } }]);
+  const elNode = { nodeType: 1, nodeId: 9001, tagName: 'DIV', parentNode: null, childNodes: [], textContent: '', className: '', attributes: {}, style: {}, flags: 0 };
+  const docNode = { nodeType: 9, nodeId: 0, tagName: '#DOCUMENT', parentNode: null, childNodes: [elNode], textContent: '', className: '', attributes: {}, style: {}, flags: 0 };
+  elNode.parentNode = docNode;
+  const res = resolver.resolveTree(docNode, { viewport: { width: 200, height: 100 } });
+  const v2row = resolver.getStyleRecordV2(elNode);
+  const v2ctx = { styleRecordV2: v2row, sideTablesV2: res.sideTablesV2 };
+  const resolved = normalizeStyle(null, null, null, v2ctx);
   assert.equal(resolved.fontFamily, 'Arial');
   assert.equal(resolved.fontFamilyStrId, 0);
   assert.equal(resolved.fontSize, 20);
-  assert.equal(normalizeStyle(record).fontFamily, null, 'without side tables the handle stays unresolved');
+  assert.throws(
+    () => normalizeStyle(null, null, null, { styleRecordV2: v2row, sideTablesV2: null }),
+    (err) => Boolean(err && err.name === 'StyleRecordV2NormalizeError'),
+    'v2-only path fails closed typed when the fontFamilies string pool is missing',
+  );
 
-  const untouched = createStyleRecord();
-  assert.equal(normalizeStyle(untouched, sideTables).fontFamily, null, 'AUX_NONE font handle never indexes the string table');
+  const untouchedWords = new Uint32Array(v2row);
+  untouchedWords[SIDE_TABLE_REF_WORD.textExtras] = 0;
+  assert.equal(normalizeStyle(null, null, null, { styleRecordV2: untouchedWords, sideTablesV2: res.sideTablesV2 }).fontFamily, null, 'absent font handle never indexes the string table');
 
   const plain = normalizeStyle({ fontFamily: '"Segoe UI", sans-serif', fontSize: 18 });
   assert.equal(plain.fontFamily, 'Segoe UI');

@@ -67,6 +67,8 @@ function resolveWith(resolver, nodes, viewport = VP) {
     styles: resolved.styles,
     sideTables: resolved.sideTables,
     styleOf: (node) => resolved.styles.get(node) || null,
+    styleRecordV2Of: (node, pseudo) => resolver.getStyleRecordV2(node, pseudo),
+    styleRecordV2SideTables: resolved.sideTablesV2,
     extrasOf: (node) => resolver.getBoxExtras(node),
   };
 }
@@ -110,22 +112,27 @@ test('resolveFontFamilyList/resolveFontFamilyCss preserve full side-table lists 
   assert.equal(resolveFontFamilyCss(null, 'X, Y'), 'X, Y');
 });
 
-test('normalizeStyle keeps full font-family lists on plain styles and StyleRecords alongside first-name compat', () => {
+test('normalizeStyle keeps full font-family lists on plain styles and v2 records alongside first-name compat', () => {
   const plain = normalizeStyle({ fontFamily: '"Segoe UI", "Cjk Face", sans-serif', fontSize: 18 });
   assert.equal(plain.fontFamily, 'Segoe UI', 'first-name field stays compatible');
   assert.deepEqual(plain.fontFamilyList, ['Segoe UI', 'Cjk Face', 'sans-serif']);
   assert.equal(plain.fontFamilyCss, 'Segoe UI, Cjk Face, sans-serif');
   assert.equal(plain.fontSize, 18);
 
-  const sideTables = { fontFamilies: ['"Arial", sans-serif'] };
-  const record = createStyleRecord();
-  writeStyleF32(record, STYLE_U32.FONT_SIZE, 20);
-  writeStyleU32(record, STYLE_U32.FONT_FAMILY_STR_ID, 0);
-  const resolved = normalizeStyle(record, sideTables);
+  const resolver = new StyleResolver();
+  resolver.setRules([{ selector: 'div', declarations: { fontFamily: '"Arial", sans-serif', fontSize: '20px' } }]);
+  const elNode = makeEl('div', { nodeId: 77 });
+  const res = resolver.resolveTree(makeDoc([elNode]), { viewport: VP });
+  const resolved = normalizeStyle(null, null, null, {
+    styleRecordV2: resolver.getStyleRecordV2(elNode),
+    sideTablesV2: res.sideTablesV2,
+  });
   assert.equal(resolved.fontFamily, 'Arial');
   assert.deepEqual(resolved.fontFamilyList, ['Arial', 'sans-serif']);
   assert.equal(resolved.fontFamilyCss, 'Arial, sans-serif');
-  assert.equal(normalizeStyle(record).fontFamilyCss, null, 'without side tables the handle stays unresolved');
+
+  const record = createStyleRecord();
+  assert.throws(() => normalizeStyle(record, { fontFamilies: ['"Arial", sans-serif'] }), /v1 80-word StyleRecord/);
 });
 
 test('normalizeBoxExtras normalizes defaults, clones nested fields and rejects malformed records', () => {
@@ -212,6 +219,8 @@ test('real resolver IMG object-fit/object-position extras drive M544 contain geo
   const plan = buildRenderPlan({
     root: img,
     styleOf: resolved.styleOf,
+    styleRecordV2Of: resolved.styleRecordV2Of,
+    styleRecordV2SideTables: resolved.styleRecordV2SideTables,
     layoutOf: () => ({ x: 10, y: 10, width: 100, height: 100 }),
     resourceMap: { [IMG_SRC]: IMG_RESOURCE },
     boxExtrasOf: resolved.extrasOf,
@@ -239,6 +248,8 @@ test('real resolver IMG cover + right-bottom position crops and remaps the M544 
   const plan = buildRenderPlan({
     root: img,
     styleOf: resolved.styleOf,
+    styleRecordV2Of: resolved.styleRecordV2Of,
+    styleRecordV2SideTables: resolved.styleRecordV2SideTables,
     layoutOf: () => ({ x: 0, y: 0, width: 100, height: 100 }),
     resourceMap: { [IMG_SRC]: IMG_RESOURCE },
     boxExtrasOf: resolved.extrasOf,
@@ -263,6 +274,8 @@ test('real resolver IMG with clip-path only keeps legacy geometry and structured
   const plan = buildRenderPlan({
     root: img,
     styleOf: resolved.styleOf,
+    styleRecordV2Of: resolved.styleRecordV2Of,
+    styleRecordV2SideTables: resolved.styleRecordV2SideTables,
     layoutOf: () => ({ x: 4, y: 6, width: 80, height: 80 }),
     resourceMap: { [IMG_SRC]: IMG_RESOURCE },
     boxExtrasOf: resolved.extrasOf,
@@ -278,7 +291,10 @@ test('real resolver IMG with clip-path only keeps legacy geometry and structured
   assert.equal(item.clipPath.type, 'polygon');
   assert.equal(item.clipPath.points.length, 4);
   assert.equal(item.clipPath.fillRule, 'nonzero');
-  const normalized = normalizeStyle(resolved.styleOf(img), resolved.sideTables, resolved.extrasOf(img));
+  const normalized = normalizeStyle(null, null, null, {
+    styleRecordV2: resolved.styleRecordV2Of(img),
+    sideTablesV2: resolved.styleRecordV2SideTables,
+  });
   assert.equal(normalized.objectFit, null, 'default fill is not adopted into normalized style');
   assert.equal(normalized.clipPath.type, 'polygon');
 });
@@ -291,13 +307,17 @@ test('real resolver backdropFilter blur chain drives backdropBlur and BACKDROP_B
   }]);
   const box = makeEl('div', { nodeId: 12, className: 'glass' });
   const resolved = resolveWith(resolver, [box]);
-  const record = resolved.styleOf(box);
-  const normalized = normalizeStyle(record, resolved.sideTables, resolved.extrasOf(box));
+  const normalized = normalizeStyle(null, null, null, {
+    styleRecordV2: resolved.styleRecordV2Of(box),
+    sideTablesV2: resolved.styleRecordV2SideTables,
+  });
   assert.equal(normalized.backdropBlur, 5, 'blur(3px) blur(4px) composes to 5 via root sum of squares');
   assert.deepEqual(normalized.backdropFilter, [{ type: 'blur', value: 3 }, { type: 'blur', value: 4 }]);
   const plan = buildRenderPlan({
     root: box,
     styleOf: resolved.styleOf,
+    styleRecordV2Of: resolved.styleRecordV2Of,
+    styleRecordV2SideTables: resolved.styleRecordV2SideTables,
     layoutOf: () => ({ x: 0, y: 0, width: 60, height: 40 }),
     boxExtrasOf: resolved.extrasOf,
     viewport: VP,
@@ -329,6 +349,8 @@ test('real resolver backdropFilter without blur derives zero blur and keeps item
   const plan = buildRenderPlan({
     root: box,
     styleOf: resolved.styleOf,
+    styleRecordV2Of: resolved.styleRecordV2Of,
+    styleRecordV2SideTables: resolved.styleRecordV2SideTables,
     layoutOf: () => ({ x: 0, y: 0, width: 60, height: 40 }),
     boxExtrasOf: resolved.extrasOf,
     viewport: VP,
@@ -353,13 +375,18 @@ test('real resolver clipPath, filter chain and fontVariantNumeric populate norma
   }]);
   const box = makeEl('div', { nodeId: 14, className: 'deco' });
   const resolved = resolveWith(resolver, [box]);
-  const normalized = normalizeStyle(resolved.styleOf(box), resolved.sideTables, resolved.extrasOf(box));
+  const normalized = normalizeStyle(null, null, null, {
+    styleRecordV2: resolved.styleRecordV2Of(box),
+    sideTablesV2: resolved.styleRecordV2SideTables,
+  });
   assert.equal(normalized.clipPath.type, 'inset');
   assert.deepEqual(normalized.filter, [{ type: 'blur', value: 2 }, { type: 'brightness', value: 1.1 }]);
-  assert.deepEqual(normalized.fontVariantNumeric, ['tabular-nums', 'lining-nums']);
+  assert.deepEqual(normalized.fontVariantNumeric, ['lining-nums', 'tabular-nums']);
   const plan = buildRenderPlan({
     root: box,
     styleOf: resolved.styleOf,
+    styleRecordV2Of: resolved.styleRecordV2Of,
+    styleRecordV2SideTables: resolved.styleRecordV2SideTables,
     layoutOf: () => ({ x: 0, y: 0, width: 50, height: 50 }),
     boxExtrasOf: resolved.extrasOf,
     viewport: VP,
@@ -367,7 +394,7 @@ test('real resolver clipPath, filter chain and fontVariantNumeric populate norma
   const item = plan.items[0];
   assert.equal(item.clipPath.type, 'inset');
   assert.deepEqual(item.filter, [{ type: 'blur', value: 2 }, { type: 'brightness', value: 1.1 }]);
-  assert.deepEqual(item.fontVariantNumeric, ['tabular-nums', 'lining-nums']);
+  assert.deepEqual(item.fontVariantNumeric, ['lining-nums', 'tabular-nums']);
   assert.equal('clipRect' in item, true, 'scissor clipRect stays distinct from structured clipPath');
   assert.notEqual(item.clipPath, resolved.extrasOf(box).clipPath, 'item clipPath is cloned metadata');
 });

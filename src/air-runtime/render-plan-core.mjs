@@ -5596,7 +5596,7 @@ export function preparePlanInput(input, env = {}) {
   }
   function safeNormalize(rawStyle, extras, v2Ctx, nodeId = -1, pseudo = null) {
     try {
-      return normalizeStyle(rawStyle, legacySideTables, extras, v2Ctx);
+      return normalizeStyle(v2Ctx && v2Ctx.words ? null : rawStyle, legacySideTables, extras, v2Ctx);
     } catch (error) {
       if (usesV2OnlyNormalization(rawStyle) && v2Ctx && v2Ctx.words) {
         failStyle(nodeId, 'v2-normalize-failed', {

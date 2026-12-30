@@ -77,7 +77,7 @@ function planFor(style, opts = {}) {
     root,
     // The direct text child shares the element style record (resolver behavior); the nested tag
     // span and its text fall back to the default record.
-    styleOf: (n) => (n === logo || n === directText ? style : createStyleRecord()),
+    styleOf: (n) => (n === logo || n === directText ? style : null),
     sideTables: opts.sideTables || null,
     viewport: VP,
     layoutOf: (n) => (n === logo ? { x: 10, y: 10, width: 220, height: 70 } : null),
@@ -145,7 +145,7 @@ test('M791 horizontal gradient: left glyph differs from right glyph', () => {
   const directText = logo.childNodes[0];
   const plan = buildRenderPlan({
     root,
-    styleOf: (n) => (n === logo || n === directText ? style : createStyleRecord()),
+    styleOf: (n) => (n === logo || n === directText ? style : null),
     viewport: VP,
     layoutOf: (n) => (n === logo ? { x: 10, y: 10, width: 220, height: 70 } : null),
     textRunsProvider: (node) => (node.textContent === 'AB' ? [{
@@ -261,7 +261,7 @@ test('M791 pseudo placeholder samples the gradient at the content center', () =>
   const node = el('p', { nodeId: 7911 });
   const plan = buildRenderPlan({
     root: node,
-    styleOf: () => createStyleRecord(),
+    styleOf: () => null,
     viewport: VP,
     layoutOf: () => ({ x: 0, y: 0, width: 100, height: 40 }),
     pseudoElements: [{

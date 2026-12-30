@@ -768,7 +768,58 @@ export function v2GradientAngleDegrees(angle) {
   const value = Number(angle.value);
   if (!Number.isFinite(value)) return undefined;
   if (unit === SIDE_V2_ANGLE_UNIT.deg) return value;
+  if (unit === SIDE_V2_ANGLE_UNIT.rad) return (value * 180) / Math.PI;
+  if (unit === SIDE_V2_ANGLE_UNIT.grad) return value * 0.9;
+  if (unit === SIDE_V2_ANGLE_UNIT.turn) return value * 360;
   return undefined;
+}
+
+function v2RadialLengthText(length, fallback) {
+  if (v2LengthIsUnset(length)) return fallback;
+  const unit = length.unit >>> 0;
+  const unitName = V2_LENGTH_UNIT_NAME.get(unit);
+  if (unitName === undefined) return undefined;
+  const value = Number(length.value);
+  if (!Number.isFinite(value)) return undefined;
+  return `${value}${unitName}`;
+}
+
+export function v2RadialDescriptorFromRow(row) {
+  const center = row.center && typeof row.center === 'object' ? row.center : null;
+  if (!center) return undefined;
+  const cx = v2RadialLengthText(center.x, '50%');
+  const cy = v2RadialLengthText(center.y, '50%');
+  if (cx === undefined || cy === undefined) return undefined;
+  const shapeCode = row.shape >>> 0;
+  const shapeWord = shapeCode === SIDE_V2_GRADIENT_SHAPE.unset
+    ? ''
+    : shapeCode === SIDE_V2_GRADIENT_SHAPE.circle
+      ? 'circle'
+      : shapeCode === SIDE_V2_GRADIENT_SHAPE.ellipse
+        ? 'ellipse'
+        : undefined;
+  if (shapeWord === undefined) return undefined;
+  const sizeCode = row.sizeKind >>> 0;
+  let sizeText = '';
+  if (sizeCode === SIDE_V2_GRADIENT_SIZE.unset || sizeCode === SIDE_V2_GRADIENT_SIZE.farthestCorner) {
+    sizeText = '';
+  } else if (sizeCode === SIDE_V2_GRADIENT_SIZE.closestSide) {
+    sizeText = 'closest-side';
+  } else if (sizeCode === SIDE_V2_GRADIENT_SIZE.farthestSide) {
+    sizeText = 'farthest-side';
+  } else if (sizeCode === SIDE_V2_GRADIENT_SIZE.closestCorner) {
+    sizeText = 'closest-corner';
+  } else if (sizeCode === SIDE_V2_GRADIENT_SIZE.explicit) {
+    const sx = v2RadialLengthText(row.sizeX, undefined);
+    const sy = v2LengthIsUnset(row.sizeY) ? '' : v2RadialLengthText(row.sizeY, undefined);
+    if (sx === undefined || sy === undefined) return undefined;
+    sizeText = sy ? `${sx} ${sy}` : sx;
+  } else {
+    return undefined;
+  }
+  const head = [shapeWord, sizeText].filter(Boolean).join(' ');
+  if (head === '' && cx === '50%' && cy === '50%') return null;
+  return head ? `${head} at ${cx} ${cy}` : `at ${cx} ${cy}`;
 }
 
 export function v2LengthIsPercent(length, expected) {
@@ -817,10 +868,29 @@ export function legacyGradientFromV2Row(row) {
     if (angle === undefined) return undefined;
     return repeating ? { type: 'linear', repeating: true, angle, stops } : { type: 'linear', angle, stops };
   }
-  if (!v2RadialGradientIsDefault(row)) return undefined;
+  const descriptor = v2RadialGradientIsDefault(row) ? null : v2RadialDescriptorFromRow(row);
+  if (descriptor === undefined) return undefined;
   return repeating
-    ? { type: 'radial', repeating: true, descriptor: null, stops }
-    : { type: 'radial', descriptor: null, stops };
+    ? { type: 'radial', repeating: true, descriptor, stops }
+    : { type: 'radial', descriptor, stops };
+}
+
+function v2BackgroundLayersRowStructurallyValid(row, tables) {
+  if (!row || !Array.isArray(row.layers)) return false;
+  for (const layer of row.layers) {
+    if (!layer || typeof layer !== 'object') return false;
+    const kind = layer.kind >>> 0;
+    if (kind === SIDE_V2_BG_LAYER_KIND.gradient) {
+      const gradientId = layer.gradientRef >>> 0;
+      if (!gradientId || !tables || !Array.isArray(tables.gradients) || gradientId > tables.gradients.length) return false;
+    } else if (kind === SIDE_V2_BG_LAYER_KIND.image) {
+      const imageId = layer.imageRef >>> 0;
+      if (!imageId || !tables || !Array.isArray(tables.images) || imageId > tables.images.length) return false;
+    } else if (kind !== SIDE_V2_BG_LAYER_KIND.color && kind !== SIDE_V2_BG_LAYER_KIND.text) {
+      return false;
+    }
+  }
+  return true;
 }
 
 export function legacyBackgroundLayersFromV2Row(row, tables) {
@@ -1777,13 +1847,17 @@ export function normalizeStyleRecordV2Only(v2ctxInput) {
   if (backgroundLayersState.id !== 0) {
     const layers = legacyBackgroundLayersFromV2Row(backgroundLayersState.row, tables);
     if (layers === undefined) {
-      throw new StyleRecordV2NormalizeError(
-        'INVALID_BACKGROUND_LAYERS_ROW',
-        `backgroundLayers row ${backgroundLayersState.id} cannot be decoded`,
-        { kind: 'backgroundLayers', word: SIDE_TABLE_REF_WORD.backgroundLayers, value: backgroundLayersState.id },
-      );
+      if (!v2BackgroundLayersRowStructurallyValid(backgroundLayersState.row, tables)) {
+        throw new StyleRecordV2NormalizeError(
+          'INVALID_BACKGROUND_LAYERS_ROW',
+          `backgroundLayers row ${backgroundLayersState.id} cannot be decoded`,
+          { kind: 'backgroundLayers', word: SIDE_TABLE_REF_WORD.backgroundLayers, value: backgroundLayersState.id },
+        );
+      }
+      backgroundLayersMeta = { available: false, layers: null };
+    } else {
+      backgroundLayersMeta = { available: true, layers };
     }
-    backgroundLayersMeta = { available: true, layers };
   } else {
     backgroundLayersMeta = { available: true, layers: null };
   }

@@ -66,6 +66,8 @@ function resolveWith(resolver, nodes, viewport = VP) {
     styles: resolved.styles,
     sideTables: resolved.sideTables,
     styleOf: (node) => resolved.styles.get(node) || null,
+    styleRecordV2Of: (node, pseudo) => resolver.getStyleRecordV2(node, pseudo),
+    styleRecordV2SideTables: resolved.sideTablesV2,
     extrasOf: (node) => resolver.getBoxExtras(node),
   };
 }
@@ -253,6 +255,8 @@ test('m851: real resolver filter declarations drive emission (brightness/graysca
   const plan = buildRenderPlan({
     root,
     styleOf: resolved.styleOf,
+    styleRecordV2Of: resolved.styleRecordV2Of,
+    styleRecordV2SideTables: resolved.styleRecordV2SideTables,
     layoutOf: () => ({ x: 0, y: 0, width: 80, height: 40 }),
     boxExtrasOf: resolved.extrasOf,
     viewport: VP,
@@ -274,6 +278,8 @@ test('m851: real resolver filter declarations drive emission (brightness/graysca
   const again = buildRenderPlan({
     root,
     styleOf: resolved.styleOf,
+    styleRecordV2Of: resolved.styleRecordV2Of,
+    styleRecordV2SideTables: resolved.styleRecordV2SideTables,
     layoutOf: () => ({ x: 0, y: 0, width: 80, height: 40 }),
     boxExtrasOf: resolved.extrasOf,
     viewport: VP,

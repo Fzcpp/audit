@@ -58,7 +58,9 @@ function logoPlan(extraDecls = {}, opts = {}) {
   const layoutOf = (n) => (n === logo ? { x: 10, y: 10, width: 220, height: 70 } : null);
   const plan = buildRenderPlan({
     root,
-    styleOf: (n) => res.styles.get(n) || createStyleRecord(),
+    styleOf: (n) => res.styles.get(n) || null,
+    styleRecordV2Of: (node, pseudo) => r.getStyleRecordV2(node, pseudo),
+    styleRecordV2SideTables: res.sideTablesV2,
     sideTables: res.sideTables,
     viewport: VP,
     layoutOf,
@@ -137,18 +139,13 @@ test('M732 positive fill paints glyphs with fill color; non-text clip keeps grad
 
 test('M732 GRAD_REF single-gradient path is also suppressed for clip:text', () => {
   const node = el('h1', { className: 'logo' });
-  const extras = { backgroundClip: 'text', textFillColor: [0, 0, 0, 0] };
-  const rec = createStyleRecord();
-  writeStyleF32(rec, STYLE_U32.COLOR_A, 1);
-  writeStyleU32(rec, STYLE_U32.GRAD_REF, 0);
   const gradTable = [{ type: 'linear', angle: 180, stops: [{ color: { r: 1, g: 1, b: 1, a: 1 }, position: 0 }, { color: { r: 0.65, g: 0.88, b: 0.36, a: 1 }, position: 1 }] }];
   const plan = buildRenderPlan({
     root: node,
-    styleOf: () => rec,
+    styleOf: () => ({ gradRef: 0, color: [0, 0, 0, 1], backgroundClip: 'text', textFillColor: [0, 0, 0, 0] }),
     sideTables: { gradients: gradTable },
     viewport: VP,
     layoutOf: () => ({ x: 0, y: 0, width: 100, height: 40 }),
-    boxExtrasOf: () => extras,
   });
   assert.equal(plan.items.some((it) => it.role === 'gradient'), false);
   assert.ok(plan.items.every((it) => !(it.role === 'background' && it.color[3] > 0)));
@@ -183,7 +180,7 @@ test('M732 pseudo placeholder fill follows textFillColor under clip:text (no pro
   const node = el('p', { nodeId: 41 });
   const filled = buildRenderPlan({
     root: node,
-    styleOf: () => createStyleRecord(),
+    styleOf: () => null,
     viewport: VP,
     layoutOf: () => ({ x: 0, y: 0, width: 100, height: 40 }),
     pseudoElements: [{
@@ -199,7 +196,7 @@ test('M732 pseudo placeholder fill follows textFillColor under clip:text (no pro
   assert.deepEqual(placeholder.color, [0, 0, 0, 0], 'transparent fill must win over opaque color');
   const opaqueFill = buildRenderPlan({
     root: node,
-    styleOf: () => createStyleRecord(),
+    styleOf: () => null,
     viewport: VP,
     layoutOf: () => ({ x: 0, y: 0, width: 100, height: 40 }),
     pseudoElements: [{
@@ -213,7 +210,7 @@ test('M732 pseudo placeholder fill follows textFillColor under clip:text (no pro
   assert.deepEqual(opaqueFill.items.find((it) => it.role === 'pseudo-content').color, [0.25, 0.5, 0.75, 1]);
   const noFill = buildRenderPlan({
     root: node,
-    styleOf: () => createStyleRecord(),
+    styleOf: () => null,
     viewport: VP,
     layoutOf: () => ({ x: 0, y: 0, width: 100, height: 40 }),
     pseudoElements: [{

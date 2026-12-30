@@ -248,6 +248,12 @@ function v2PlanArgs(resolver, scene, res, extra = {}) {
   return {
     root: scene.root,
     styleOf: styleOfWithTextInheritance(res),
+    styleRecordV2Of: (node, pseudo) => {
+      if (!node || pseudo) return null;
+      if (node.styleRecordV2) return node.styleRecordV2;
+      if (node.tagName === '#TEXT' && node.parentNode) return node.parentNode.styleRecordV2 || null;
+      return null;
+    },
     layoutOf: (node) => scene.rects.get(node) || null,
     textRunsProvider: makeTextProvider(scene.rects),
     resourceMap: resourceMap(),
@@ -276,7 +282,7 @@ function ownedSnapshot(style) {
   return out;
 }
 
-test('M184 normalizeStyle parity: images/textExtras row-owned fields match the legacy extras path', () => {
+test('M184 normalizeStyle: images/textExtras row-owned fields come from v2 rows and ignore v1/extras', () => {
   const { resolver, scene, res } = setupResolver();
   for (const name of ELEMENTS) {
     const node = scene[name];
@@ -292,20 +298,16 @@ test('M184 normalizeStyle parity: images/textExtras row-owned fields match the l
       );
     }
 
-    const legacy = normalizeStyle(record, res.sideTables, extras);
-    const mixed = normalizeStyle(record, res.sideTables, extras, {
-      styleRecordV2: words,
-      sideTablesV2: res.sideTablesV2,
-    });
-    assert.deepEqual(mixed, legacy, `${name}: mixed v2+extras equals legacy`);
-    assert.ok(hasV2Meta(mixed), `${name}: mixed keeps v2 meta`);
-
     const v2Only = normalizeStyle(record, null, null, {
       styleRecordV2: words,
       sideTablesV2: res.sideTablesV2,
     });
+    const withV1AndExtras = normalizeStyle(record, res.sideTables, extras, {
+      styleRecordV2: words,
+      sideTablesV2: res.sideTablesV2,
+    });
     assert.ok(hasV2Meta(v2Only), `${name}: v2-only keeps v2 meta`);
-    assert.deepEqual(ownedSnapshot(v2Only), ownedSnapshot(legacy), `${name}: v2-only owned fields equal legacy`);
+    assert.deepEqual(withV1AndExtras, v2Only, `${name}: v1 record and extras do not alter v2-only style`);
   }
 
   // Guard against a vacuous parity: the row-owned fields carry the authored values.
@@ -334,12 +336,15 @@ test('M184 normalizeStyle parity: images/textExtras row-owned fields match the l
   assert.deepEqual(text.textFillColor, [9 / 255, 8 / 255, 7 / 255, 1]);
 });
 
-test('M184 buildRenderPlan parity: v2-only images/textExtras rows emit a byte-identical plan', () => {
+test('M184 buildRenderPlan: v2-only images/textExtras rows emit a plan unaffected by legacy extras channels', () => {
   const { resolver, scene, res } = setupResolver();
-  const legacy = buildRenderPlan(legacyPlanArgs(resolver, scene, res));
   const v2 = buildRenderPlan(v2PlanArgs(resolver, scene, res));
-  assert.deepEqual(v2, legacy);
-  assert.equal(JSON.stringify(v2), JSON.stringify(legacy), 'plans are byte-identical JSON');
+  const v2WithExtras = buildRenderPlan(v2PlanArgs(resolver, scene, res, {
+    boxExtrasOf: (node) => resolver.getBoxExtras(node),
+    backgroundLayersOf: (node) => resolver.getBackgroundLayers(node),
+  }));
+  assert.deepEqual(v2WithExtras, v2);
+  assert.equal(JSON.stringify(v2WithExtras), JSON.stringify(v2), 'legacy extras channels do not alter v2-only plan');
 
   const coverImage = v2.items.find((item) => item.nodeId === scene.imgCover.nodeId && item.role === 'image');
   assert.ok(coverImage, 'imgCover emits an image item');
@@ -356,81 +361,56 @@ test('M184 buildRenderPlan parity: v2-only images/textExtras rows emit a byte-id
   assert.deepEqual(glyph.fontVariantNumeric, ['tabular-nums', 'slashed-zero']);
 });
 
-test('M184 corrupt images/textExtras rows fail closed; disagreeing extras reject the v2 stamp', () => {
+test('M184 corrupt images/textExtras rows throw typed errors on v2-only path; extras disagreement ignored', () => {
   const { resolver, scene, res } = setupResolver();
   const tables = res.sideTablesV2;
 
-  // --- corrupt images row (objectFit code 99) ---
+  // --- corrupt images row (objectFit code 99) throws INVALID_IMAGES_ROW ---
   {
     const node = scene.imgCover;
     const words = node.styleRecordV2;
-    const record = res.styles.get(node);
-    const extras = resolver.getBoxExtras(node);
-    const legacy = normalizeStyle(record, res.sideTables, extras);
     const imageId = words[SIDE_TABLE_REF_WORD.images] >>> 0;
     assert.ok(imageId > 0, 'imgCover carries an images row');
     const bad = cloneTableRow(tables, 'images', imageId);
     bad.row.objectFit = 99;
     bad.container.images[imageId - 1] = bad.row;
 
-    const rejectedMixed = normalizeStyle(record, res.sideTables, extras, {
-      styleRecordV2: words,
-      sideTablesV2: bad.container,
-    });
-    assert.equal(hasV2Meta(rejectedMixed), false, 'corrupt images row rejects the v2 stamp');
-    assert.deepEqual(rejectedMixed, legacy, 'rejected stamp falls back to legacy extras');
-
-    const rejectedV2Only = normalizeStyle(record, null, null, {
-      styleRecordV2: words,
-      sideTablesV2: bad.container,
-    });
-    assert.equal(hasV2Meta(rejectedV2Only), false);
-    assert.equal(rejectedV2Only.objectFit, null, 'corrupt images row fails closed without extras');
-    assert.equal(rejectedV2Only.objectPosition, null);
+    assert.throws(
+      () => normalizeStyle(res.styles.get(node), res.sideTables, resolver.getBoxExtras(node), {
+        styleRecordV2: words,
+        sideTablesV2: bad.container,
+      }),
+      (err) => Boolean(err && err.code === 'INVALID_IMAGES_ROW'),
+    );
   }
 
-  // --- corrupt textExtras rows (unknown enum / malformed stroke) ---
+  // --- corrupt textExtras rows (unknown enum / malformed stroke) throw INVALID_TEXT_EXTRAS_ROW ---
   {
     const node = scene.styled;
     const words = node.styleRecordV2;
-    const record = res.styles.get(node);
-    const extras = resolver.getBoxExtras(node);
-    const legacy = normalizeStyle(record, res.sideTables, extras);
     const textId = words[SIDE_TABLE_REF_WORD.textExtras] >>> 0;
     assert.ok(textId > 0, 'styled carries a textExtras row');
 
     const badEnum = cloneTableRow(tables, 'textExtras', textId);
     badEnum.row.whiteSpace = 99;
     badEnum.container.textExtras[textId - 1] = badEnum.row;
-    const rejectedEnum = normalizeStyle(record, res.sideTables, extras, {
-      styleRecordV2: words,
-      sideTablesV2: badEnum.container,
-    });
-    assert.equal(hasV2Meta(rejectedEnum), false, 'unknown textExtras enum rejects the v2 stamp');
-    assert.deepEqual(rejectedEnum, legacy, 'rejected enum stamp falls back to legacy extras');
-    const enumOnly = normalizeStyle(record, null, null, {
-      styleRecordV2: words,
-      sideTablesV2: badEnum.container,
-    });
-    assert.equal(hasV2Meta(enumOnly), false);
-    assert.equal(enumOnly.whiteSpace, 'normal', 'corrupt textExtras row fails closed without extras');
-    assert.equal(enumOnly.fontStyle, 'normal');
-    assert.equal(enumOnly.textStroke, null);
+    assert.throws(
+      () => normalizeStyle(null, null, null, { styleRecordV2: words, sideTablesV2: badEnum.container }),
+      (err) => Boolean(err && err.code === 'INVALID_TEXT_EXTRAS_ROW'),
+    );
 
     const badStroke = cloneTableRow(tables, 'textExtras', textId);
     badStroke.row.hasTextStroke = true;
     badStroke.row.textStrokeWidth = 0;
     badStroke.container.textExtras[textId - 1] = badStroke.row;
-    const rejectedStroke = normalizeStyle(record, res.sideTables, extras, {
-      styleRecordV2: words,
-      sideTablesV2: badStroke.container,
-    });
-    assert.equal(hasV2Meta(rejectedStroke), false, 'malformed textStroke row rejects the v2 stamp');
-    assert.equal(rejectedStroke.textStroke.width, 2, 'rejected stamp falls back to the legacy extras stroke');
+    assert.throws(
+      () => normalizeStyle(null, null, null, { styleRecordV2: words, sideTablesV2: badStroke.container }),
+      (err) => Boolean(err && err.code === 'INVALID_TEXT_EXTRAS_ROW'),
+    );
   }
 
-  // --- present rows disagreeing with extras are rejected (fail-closed) ---
-  const reject = (name, mutate, label) => {
+  // --- disagreeing extras are ignored on v2-only path ---
+  const acceptV2DespiteExtras = (name, mutate, label) => {
     const node = scene[name];
     const extras = resolver.getBoxExtras(node);
     assert.ok(extras && typeof extras === 'object', `${label}: extras exist`);
@@ -439,35 +419,26 @@ test('M184 corrupt images/textExtras rows fail closed; disagreeing extras reject
       styleRecordV2: node.styleRecordV2,
       sideTablesV2: tables,
     });
-    assert.equal(hasV2Meta(style), false, `${label}: disagreeing extras reject the v2 stamp`);
+    assert.equal(hasV2Meta(style), true, `${label}: v2 meta kept`);
+    assert.deepEqual(style, normalizeStyle(null, null, null, { styleRecordV2: node.styleRecordV2, sideTablesV2: tables }), `${label}: extras ignored`);
     return style;
   };
-  reject('imgCover', (e) => ({ ...e, objectFit: 'contain' }), 'objectFit');
-  reject('imgCover', (e) => ({ ...e, objectPosition: '0% 0%' }), 'objectPosition');
-  reject('styled', (e) => ({ ...e, fontStyle: 'normal' }), 'fontStyle');
-  reject('styled', (e) => ({ ...e, whiteSpace: 'normal' }), 'whiteSpace');
-  reject('styled', (e) => ({ ...e, wordBreak: 'normal' }), 'wordBreak');
-  reject('styled', (e) => ({ ...e, overflowWrap: 'normal' }), 'overflowWrap');
-  reject('styled', (e) => ({ ...e, fontVariantNumeric: ['normal'] }), 'fontVariantNumeric');
-  reject('styled', (e) => ({ ...e, textFillColor: [1, 0, 0, 1] }), 'textFillColor');
-  const strokeRejected = reject('styled', (e) => ({
+  acceptV2DespiteExtras('imgCover', (e) => ({ ...e, objectFit: 'contain' }), 'objectFit');
+  acceptV2DespiteExtras('imgCover', (e) => ({ ...e, objectPosition: '0% 0%' }), 'objectPosition');
+  acceptV2DespiteExtras('styled', (e) => ({ ...e, fontStyle: 'normal' }), 'fontStyle');
+  acceptV2DespiteExtras('styled', (e) => ({ ...e, whiteSpace: 'normal' }), 'whiteSpace');
+  acceptV2DespiteExtras('styled', (e) => ({ ...e, wordBreak: 'normal' }), 'wordBreak');
+  acceptV2DespiteExtras('styled', (e) => ({ ...e, overflowWrap: 'normal' }), 'overflowWrap');
+  acceptV2DespiteExtras('styled', (e) => ({ ...e, fontVariantNumeric: ['normal'] }), 'fontVariantNumeric');
+  acceptV2DespiteExtras('styled', (e) => ({ ...e, textFillColor: [1, 0, 0, 1] }), 'textFillColor');
+  const strokeStyle = acceptV2DespiteExtras('styled', (e) => ({
     ...e,
     textStroke: { ...e.textStroke, width: 5 },
   }), 'textStroke');
-  assert.equal(strokeRejected.textStroke.width, 5, 'rejected stroke stamp uses the legacy extras stroke');
-
-  // --- matching extras re-admit the stamp ---
-  for (const name of ['imgCover', 'imgDefault', 'imgPos', 'styled', 'ws']) {
-    const node = scene[name];
-    const style = normalizeStyle(res.styles.get(node), res.sideTables, resolver.getBoxExtras(node), {
-      styleRecordV2: node.styleRecordV2,
-      sideTablesV2: tables,
-    });
-    assert.ok(hasV2Meta(style), `${name}: matching extras admit the stamp`);
-  }
+  assert.equal(strokeStyle.textStroke.width, 2, 'textStroke width comes from the v2 textExtras row');
 });
 
-test('M184 absent (word 0) images/textExtras rows keep the legacy extras fallback', () => {
+test('M184 absent (word 0) images/textExtras rows stay default on v2-only path and ignore extras', () => {
   const { resolver, scene, res } = setupResolver();
   const node = scene.plain;
   const record = res.styles.get(node);
@@ -503,36 +474,20 @@ test('M184 absent (word 0) images/textExtras rows keep the legacy extras fallbac
     backgroundClip: 'text',
   };
 
-  const legacy = normalizeStyle(record, res.sideTables, hostileExtras);
-  assert.equal(legacy.objectFit, 'cover');
-  assert.equal(legacy.objectPosition, '10% 20%');
-  assert.equal(legacy.fontStyle, 'italic');
-  assert.equal(legacy.whiteSpace, 'break-spaces');
-  assert.equal(legacy.wordBreak, 'keep-all');
-  assert.equal(legacy.overflowWrap, 'break-word');
-  assert.equal(legacy.textStroke.width, 3);
-  assert.deepEqual(legacy.textFillColor, [0, 1, 0, 1]);
-  assert.deepEqual(legacy.fontVariantNumeric, ['ordinal', 'tabular-nums']);
+  const legacyPlain = normalizeStyle({}, res.sideTables, hostileExtras);
+  assert.equal(legacyPlain.objectFit, 'cover', 'plain-style path still consumes extras (non-vacuous fixture)');
+  assert.equal(legacyPlain.objectPosition, '10% 20%');
 
   const v2WithExtras = normalizeStyle(record, res.sideTables, hostileExtras, {
     styleRecordV2: words,
     sideTablesV2: tables,
   });
-  assert.ok(hasV2Meta(v2WithExtras), 'empty rows still keep the accepted stamp');
-  assert.deepEqual(ownedSnapshot(v2WithExtras), ownedSnapshot(legacy), 'word-0 rows fall back to extras');
-  assert.deepEqual(v2WithExtras.textGradient, textGradient);
-  assert.deepEqual(v2WithExtras.textDecoration, legacy.textDecoration);
-  assert.deepEqual(v2WithExtras.selectionStyle, legacy.selectionStyle);
-  assert.equal(v2WithExtras.mixBlendMode, 'multiply');
-  assert.equal(v2WithExtras.isolation, 'isolate');
-  assert.equal(v2WithExtras.backgroundClip, 'text');
-
-  // With no extras at all the same empty rows resolve to the CSS defaults.
   const v2Only = normalizeStyle(record, null, null, {
     styleRecordV2: words,
     sideTablesV2: tables,
   });
-  assert.ok(hasV2Meta(v2Only));
+  assert.ok(hasV2Meta(v2WithExtras), 'v2 meta present');
+  assert.deepEqual(v2WithExtras, v2Only, 'word-0 rows do not fall back to extras on v2-only path');
   assert.equal(v2Only.objectFit, null);
   assert.equal(v2Only.objectPosition, null);
   assert.equal(v2Only.textStroke, null);
@@ -542,9 +497,15 @@ test('M184 absent (word 0) images/textExtras rows keep the legacy extras fallbac
   assert.equal(v2Only.whiteSpace, 'normal');
   assert.equal(v2Only.wordBreak, 'normal');
   assert.equal(v2Only.overflowWrap, 'normal');
+  assert.equal(v2Only.textGradient, null);
+  assert.equal(v2Only.textDecoration, null);
+  assert.equal(v2Only.selectionStyle, null);
+  assert.equal(v2Only.mixBlendMode, 'normal');
+  assert.equal(v2Only.isolation, 'auto');
+  assert.equal(v2Only.backgroundClip, null);
 });
 
-test('M184 row-owned fields stop reading their extras properties after the consistency pass', () => {
+test('M184 v2-only normalizeStyle never reads row-owned extras properties', () => {
   const { resolver, scene, res } = setupResolver();
   const owned = new Set(OWNED_KEYS);
   const countedExtras = (realExtras) => {
@@ -589,57 +550,19 @@ test('M184 row-owned fields stop reading their extras properties after the consi
     'styled: absent images row leaves object-fit fields on the extras fallback',
   );
 
-  // For a field owned by a present+decoded row, the mixed v2 path reads the
-  // extras property only during the consistency cross-check, so its per-field
-  // read count matches the legacy single-pass count exactly (a merge re-read
-  // would double it). For a field whose row is absent (word 0), the consistency
-  // pass reads it and the merge fallback reads it again to supply the legacy
-  // extras value, so the mixed count is exactly twice the legacy count.
+  // S6-4a: v2-only normalizeStyle never reads any row-owned property on extras.
   for (const name of ['imgCover', 'styled']) {
     const node = scene[name];
     const record = res.styles.get(node);
     const words = node.styleRecordV2;
-    const { present, absent } = rowPresence(words);
     const realExtras = resolver.getBoxExtras(node);
-    const legacyCount = countedExtras(realExtras);
-    const legacy = normalizeStyle(record, res.sideTables, legacyCount.proxy);
-    const mixedCount = countedExtras(realExtras);
-    const mixed = normalizeStyle(record, res.sideTables, mixedCount.proxy, {
+    const counted = countedExtras(realExtras);
+    const mixed = normalizeStyle(record, res.sideTables, counted.proxy, {
       styleRecordV2: words,
       sideTablesV2: res.sideTablesV2,
     });
-    assert.deepEqual(mixed, legacy, `${name}: counted extras still produce the legacy style`);
-    assert.ok(hasV2Meta(mixed), `${name}: stamp accepted`);
-    assert.ok(legacyCount.reads.size > 0, `${name}: legacy reads owned extras properties`);
-    for (const key of OWNED_KEYS) {
-      const legacyReads = legacyCount.reads.get(key) || 0;
-      const mixedReads = mixedCount.reads.get(key) || 0;
-      assert.ok(legacyReads > 0, `${name}: legacy path reads ${key}`);
-      if (present.has(key)) {
-        assert.equal(
-          mixedReads,
-          legacyReads,
-          `${name}: ${key} owned by a present row reads only in the consistency pass`,
-        );
-      } else {
-        assert.equal(
-          mixedReads,
-          legacyReads * 2,
-          `${name}: ${key} absent row keeps the consistency pass plus the extras fallback merge`,
-        );
-      }
-    }
-    // Absent-row fallback contract: the styled node's object-fit fields have no
-    // images row, so both values must come from the legacy extras fallback.
-    if (absent.size > 0) {
-      assert.equal(words[SIDE_TABLE_REF_WORD.images] >>> 0, 0, `${name}: absent images row is word 0`);
-      assert.equal(mixed.objectFit, legacy.objectFit, `${name}: absent-row objectFit keeps the legacy fallback value`);
-      assert.equal(
-        mixed.objectPosition,
-        legacy.objectPosition,
-        `${name}: absent-row objectPosition keeps the legacy fallback value`,
-      );
-    }
+    assert.ok(hasV2Meta(mixed), `${name}: v2-only style keeps meta`);
+    assert.equal(counted.reads.size, 0, `${name}: v2-only normalizeStyle reads zero row-owned extras properties`);
 
     // Direct dead-read check: a fully skipped normalizeBoxExtras never touches
     // the owned properties at all.
