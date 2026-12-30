@@ -344,8 +344,9 @@ test('M204/M234 v2 expected tables: core-gate 156+3=159, verify-wasm 156+3=159, 
   assert.equal(resolveAbiProfile(2), ABI_PROFILES[2]);
   assert.equal(resolveAbiProfile(3), ABI_PROFILES[3]);
   assert.equal(resolveAbiProfile(4), ABI_PROFILES[4]);
+  assert.equal(resolveAbiProfile(5), ABI_PROFILES[5]);
   assert.equal(resolveAbiProfile(undefined), ABI_PROFILES[1]);
-  assert.throws(() => resolveAbiProfile(5), /abi/);
+  assert.throws(() => resolveAbiProfile(6), /abi/);
 
   // verify-wasm tables
   assert.equal(EXPECTED_ABI_VERSION, 1);
@@ -741,8 +742,9 @@ test('M204 check-core CLI --abi 2: exit codes, report profile and parseArgs', ()
     assert.equal(wrong.status, 1, `${wrong.stdout}\n${wrong.stderr}`);
     assert.match(wrong.stdout, /FAIL exports-missing/);
 
-    // Invalid --abi is a structural error (exit 2).
-    const bad = runNode(CHECK_CORE_CLI, [v2Path, '--abi', '5']);
+    // Invalid --abi is a structural error (exit 2). M439: --abi 5 is a
+    // supported profile now (v5 surface); an unknown --abi 6 fails closed.
+    const bad = runNode(CHECK_CORE_CLI, [v2Path, '--abi', '6']);
     assert.equal(bad.status, 2, bad.stderr);
   });
 
@@ -753,7 +755,9 @@ test('M204 check-core CLI --abi 2: exit codes, report profile and parseArgs', ()
   assert.equal(parseGateArgs(['--abi=3', 'x.wasm']).abi, 3);
   assert.equal(parseGateArgs(['x.wasm', '--abi', '4']).abi, 4);
   assert.equal(parseGateArgs(['--abi=4', 'x.wasm']).abi, 4);
-  assert.throws(() => parseGateArgs(['x.wasm', '--abi', '5']), /--abi/);
+  assert.equal(parseGateArgs(['x.wasm', '--abi', '5']).abi, 5);
+  assert.equal(parseGateArgs(['--abi=5', 'x.wasm']).abi, 5);
+  assert.throws(() => parseGateArgs(['x.wasm', '--abi', '6']), /--abi/);
   assert.throws(() => parseGateArgs(['x.wasm', '--abi', '2', '--abi', '1']), /重复/);
 });
 
@@ -841,9 +845,12 @@ test('M251 v3 expected tables: core-gate 172+3=175, verify-wasm 172+3=175, caps 
   assert.equal(VERIFY_ABI_PROFILES[3].capabilities, 0x1ffe);
   assert.equal(resolveVerifyProfile(3).abiVersion, 3);
   assert.equal(resolveVerifyProfile(4).abiVersion, 4);
-  // M418: verify-wasm profile 5 exists (224 functions / 0x3ffffe); 6+ fails.
+  // M418/M439: verify-wasm profile 5 exists (230 functions / 0xfffffe);
+  // 6+ fails.
   assert.equal(resolveVerifyProfile(5).abiVersion, 5);
-  assert.equal(VERIFY_ABI_PROFILES[5].capabilities, 0x3ffffe);
+  assert.equal(VERIFY_ABI_PROFILES[5].capabilities, 0xfffffe);
+  assert.equal(VERIFY_ABI_PROFILES[5].functionCount, 230);
+  assert.equal(VERIFY_ABI_PROFILES[5].exportCount, 233);
   assert.throws(() => resolveVerifyProfile(6), /ABI profile/);
 
   // v3 is strictly additive over v2: 16 added names (7 arena + 4 layout +
@@ -1306,8 +1313,9 @@ test('M251 check-core CLI --abi 3: exit codes, report profile and 175-export pin
     assert.equal(v3AsV2.status, 1, `${v3AsV2.stdout}\n${v3AsV2.stderr}`);
     assert.match(v3AsV2.stdout, /FAIL exports-extra/);
 
-    // Invalid --abi is a structural error (exit 2).
-    const bad = runNode(CHECK_CORE_CLI, [v3Path, '--abi', '5']);
+    // Invalid --abi is a structural error (exit 2). M439: --abi 5 is a
+    // supported profile now (v5 surface); an unknown --abi 6 fails closed.
+    const bad = runNode(CHECK_CORE_CLI, [v3Path, '--abi', '6']);
     assert.equal(bad.status, 2, bad.stderr);
   });
 });

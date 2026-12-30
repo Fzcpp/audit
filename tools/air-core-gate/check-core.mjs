@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Unified-core wasm export gate CLI (pure Node, no third-party deps):
 //   node tools/air-core-gate/check-core.mjs <core.wasm>
-//     [--abi 1|2|3|4] [--br-required | --br-auto | --br-off]
+//     [--abi 1|2|3|4|5] [--br-required | --br-auto | --br-off]
 //     [--expect-file <json>] [--probe-abi]
 //     [--json-out <path>] [--allow-reports-write]
 //
@@ -15,8 +15,10 @@
 //   156 functions + 3 linker / abi 2 / caps 0xffe), 3 (base 175 exports =
 //   172 functions + 3 linker / abi 3 / caps 0x1ffe; the 3 optional
 //   content-info exports `air_style_content_*` are accepted all-or-nothing,
-//   giving 178 exports when present) or 4 (196 exports = 193 functions +
-//   3 linker / abi 4 / caps 0x7ffe; exact single surface, no optional group).
+//   giving 178 exports when present), 4 (196 exports = 193 functions +
+//   3 linker / abi 4 / caps 0x7ffe; exact single surface, no optional group)
+//   or 5 (233 exports = 230 functions + 3 linker / abi 5 / caps 0xfffffe;
+//   exact single surface, no optional group).
 // - Brotli twin: looked up as <input>.br next to the input. `auto` (default)
 //   passes when it is absent, `required` fails when absent; when present it
 //   must brotli-round-trip to the exact input bytes in every mode that
@@ -59,9 +61,9 @@ const BOOLEAN_FLAGS = new Set(['--br-required', '--br-auto', '--br-off', '--prob
 export function usageText() {
   return [
     'Usage:',
-    '  node tools/air-core-gate/check-core.mjs <core.wasm> [--abi 1|2|3|4] [--br-required|--br-auto|--br-off] [--expect-file <json>] [--probe-abi] [--json-out <path>] [--allow-reports-write]',
+    '  node tools/air-core-gate/check-core.mjs <core.wasm> [--abi 1|2|3|4|5] [--br-required|--br-auto|--br-off] [--expect-file <json>] [--probe-abi] [--json-out <path>] [--allow-reports-write]',
     '',
-    'Checks (fail-closed): magic/version, 0 imports, single memory, expected exports (default --abi 1: pinned 112; --abi 2: pinned 159; --abi 3: pinned 175 base = 172 functions + 3 linker, with the 3 content-info exports accepted all-or-nothing -> 178; --abi 4: pinned 196 = 193 functions + 3 linker, exact single surface), brotli twin, optional ABI probe asserting the profile abi/caps (v1: 1/0x7e, v2: 2/0xffe, v3: 3/0x1ffe, v4: 4/0x7ffe).',
+    'Checks (fail-closed): magic/version, 0 imports, single memory, expected exports (default --abi 1: pinned 112; --abi 2: pinned 159; --abi 3: pinned 175 base = 172 functions + 3 linker, with the 3 content-info exports accepted all-or-nothing -> 178; --abi 4: pinned 196 = 193 functions + 3 linker; --abi 5: pinned 233 = 230 functions + 3 linker, exact single surfaces), brotli twin, optional ABI probe asserting the profile abi/caps (v1: 1/0x7e, v2: 2/0xffe, v3: 3/0x1ffe, v4: 4/0x7ffe, v5: 5/0xfffffe).',
     '',
     'Twin lookup: <input>.wasm.br next to the input. Default --br-auto: absent twin passes, present twin must round-trip.',
     '',
@@ -119,8 +121,8 @@ export function parseArgs(argv) {
       if (flag === '--json-out') opts.jsonOut = value;
       else if (flag === '--expect-file') opts.expectFile = value;
       else if (flag === '--abi') {
-        if (value !== '1' && value !== '2' && value !== '3' && value !== '4') {
-          throw new Error(`--abi 必须是 1、2、3 或 4：${value}`);
+        if (value !== '1' && value !== '2' && value !== '3' && value !== '4' && value !== '5') {
+          throw new Error(`--abi 必须是 1、2、3、4 或 5：${value}`);
         }
         opts.abi = Number(value);
       }
@@ -180,8 +182,8 @@ export async function runGateFile({
   if (typeof inputPath !== 'string' || inputPath.length === 0) {
     throw new Error('位置参数 <core.wasm> 必填');
   }
-  if (abi !== 1 && abi !== 2 && abi !== 3 && abi !== 4) {
-    throw new Error(`abi 必须是 1、2、3 或 4：${String(abi)}`);
+  if (abi !== 1 && abi !== 2 && abi !== 3 && abi !== 4 && abi !== 5) {
+    throw new Error(`abi 必须是 1、2、3、4 或 5：${String(abi)}`);
   }
   if (!['auto', 'required', 'off'].includes(brMode)) {
     throw new Error(`brMode 必须是 auto|required|off：${String(brMode)}`);
