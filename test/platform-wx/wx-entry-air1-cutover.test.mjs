@@ -1069,9 +1069,10 @@ test('M1491 (c/d) legacy mountir chain has zero references in bundle, module lis
     for (const name of removedExports) {
       assert.equal(Object.prototype.hasOwnProperty.call(exportsObj, name), false, `legacy export ${name} must be gone`);
     }
-    for (const name of ['createWxEntry', 'createWxAirBoot', 'createWxAirHost', 'createWxFontShaper', 'createWxFontMetricsProvider', 'bootWxAuditEngine']) {
+    for (const name of ['createWxEntry', 'createWxAirBoot', 'createWxAirHost', 'createWxFontShaper', 'bootWxAuditEngine']) {
       assert.equal(typeof exportsObj[name], 'function', `AIR1 export ${name} must be present`);
     }
+    assert.equal(Object.prototype.hasOwnProperty.call(exportsObj, 'createWxFontMetricsProvider'), false, 'retired createWxFontMetricsProvider must be gone');
     // Scan via wx source rules (bundle uses only __require internal helper).
     assert.deepEqual(scanSourceText(bundleSrc, 'audit-engine/game.js'), []);
   });

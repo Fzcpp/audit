@@ -43,7 +43,6 @@ import {
   WX_AIR_FONT_EVIDENCE_LAYER,
   WX_AIR_FONT_SCHEMA_VERSION,
   WxAirFontError,
-  createWxFontMetricsProvider,
   createWxFontShaper,
 } from '../../src/platform/wx/wx-air-font.mjs';
 import {
@@ -123,7 +122,6 @@ export {
   WX_AIR_FONT_EVIDENCE_LAYER,
   WX_AIR_FONT_SCHEMA_VERSION,
   WxAirFontError,
-  createWxFontMetricsProvider,
   createWxFontShaper,
 };
 
