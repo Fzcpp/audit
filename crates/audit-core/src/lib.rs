@@ -11,7 +11,8 @@
 //! `#[no_mangle]` C ABI export survives LTO and wasm section GC
 //! ([`init_linked_namespaces`] is reachable from both core exports).
 //!
-//! Two ABI profiles exist (M199 §7 dual-artifact compatibility window C1):
+//! Three ABI profiles exist (M199 §7 dual-artifact compatibility window C1;
+//! M251 adds core ABI v3):
 //!
 //! - **Default (Cargo feature `abi-v2` off): core ABI version 1.** 112
 //!   combined exports (109 functions: 2 core + 34 `air_layout_*` + 15
@@ -25,9 +26,15 @@
 //!   the three linker exports); capabilities `0xffe` (bits 1..11).
 //!   Committed artifact: `dist-v2/audit_core.wasm` (+ `.wasm.br` twin +
 //!   manifest).
+//! - **`abi-v3` on (implies `abi-v2`): core ABI version 3.** 175 combined
+//!   exports (172 functions: the 156 v2 functions + 7 `air_arena_*` handoff
+//!   registry exports + 4 `air_layout_*` + 2 `air_style_*` + 3 `air_render_*`
+//!   handoff segment exports, plus the three linker exports); capabilities
+//!   `0x1ffe` (bits 1..12, bit 12 `CAP_ARENA_HANDOFF`). Committed artifact:
+//!   `dist-v3/audit_core.wasm` (+ `.wasm.br` twin + manifest).
 //!
-//! `ABI.md` is the union contract for both profiles. Names are preserved
-//! verbatim from the standalone crates.
+//! `ABI.md` is the union contract for all three profiles. Names are
+//! preserved verbatim from the standalone crates.
 
 /// Re-export of the `audit-arena` leaf crate: `CoreArena`, constants and the
 /// thread-local singleton staging API.
@@ -37,6 +44,10 @@ pub mod layout;
 pub mod render_plan;
 pub mod style;
 
+/// Handoff registry namespace (`air_arena_*`, 7 exports), linked under
+/// feature `abi-v3`.
+#[cfg(feature = "abi-v3")]
+pub mod arena_handoff;
 /// Hit-test namespace (`air_hit_*`, 11 exports), linked under feature `abi-v2`.
 #[cfg(feature = "abi-v2")]
 pub mod hit;
@@ -49,12 +60,16 @@ pub mod svg;
 pub mod anim;
 
 /// Core ABI version returned by [`air_core_abi_version`]: `1` for the default
-/// v1 profile, `2` when Cargo feature `abi-v2` is enabled (M211).
+/// v1 profile, `2` with Cargo feature `abi-v2` (M211), `3` with Cargo
+/// feature `abi-v3` (M251).
 #[cfg(not(feature = "abi-v2"))]
 pub const ABI_VERSION: u32 = 1;
 /// Core ABI version 2 under Cargo feature `abi-v2` (M199 §7, M211).
-#[cfg(feature = "abi-v2")]
+#[cfg(all(feature = "abi-v2", not(feature = "abi-v3")))]
 pub const ABI_VERSION: u32 = 2;
+/// Core ABI version 3 under Cargo feature `abi-v3` (M251).
+#[cfg(feature = "abi-v3")]
+pub const ABI_VERSION: u32 = 3;
 
 /// Capability bit 0 (0x01) is RESERVED under core ABI versions 1 and 2 and
 /// must always be 0; no namespace is assigned to it.
@@ -98,22 +113,34 @@ pub const CAP_ANIM: u32 = 1 << 10;
 #[cfg(feature = "abi-v2")]
 pub const CAP_RENDER_EXT: u32 = 1 << 11;
 
+/// Core ABI v3 only (bit 12, `0x1000`): the 7 `air_arena_*` handoff registry
+/// exports (`src/arena_handoff.rs`) and the 9 kernel handoff segment exports
+/// (layout +4, style +2, render-plan +3) are linked.
+#[cfg(feature = "abi-v3")]
+pub const CAP_ARENA_HANDOFF: u32 = 1 << 12;
+
 /// All capability bits defined by core ABI version 1 (0x7e: bits 1..6;
 /// bit 0 reserved, bits 7..31 reserved).
 #[cfg(not(feature = "abi-v2"))]
 pub const KNOWN_CAPABILITIES: u32 = 0x7e;
 /// All capability bits defined by core ABI version 2 (0xffe: bits 1..11;
 /// bit 0 reserved, bits 12..31 reserved).
-#[cfg(feature = "abi-v2")]
+#[cfg(all(feature = "abi-v2", not(feature = "abi-v3")))]
 pub const KNOWN_CAPABILITIES: u32 = 0xffe;
+/// All capability bits defined by core ABI version 3 (0x1ffe: bits 1..12;
+/// bit 0 reserved, bits 13..31 reserved).
+#[cfg(feature = "abi-v3")]
+pub const KNOWN_CAPABILITIES: u32 = 0x1ffe;
 
 /// Mask of the four namespace capability bits under core ABI version 1
 /// (0x1e: layout, style, render-plan, font).
 #[cfg(not(feature = "abi-v2"))]
 pub const NAMESPACE_CAPABILITIES: u32 =
     CAP_LAYOUT | CAP_STYLE | CAP_RENDER_PLAN | CAP_FONT;
-/// Mask of the seven namespace capability bits under core ABI version 2
-/// (0x71e: layout, style, render-plan, font, hit-test, SVG, animation).
+/// Mask of the seven namespace capability bits under core ABI versions 2 and
+/// 3 (0x71e: layout, style, render-plan, font, hit-test, SVG, animation).
+/// `CAP_ARENA_HANDOFF` is a feature bit, not a namespace bit, so the mask
+/// stays `0x71e` under v3.
 #[cfg(feature = "abi-v2")]
 pub const NAMESPACE_CAPABILITIES: u32 = CAP_LAYOUT
     | CAP_STYLE
@@ -136,7 +163,7 @@ pub const LINKED_CAPABILITIES: u32 = CAP_LAYOUT
 /// Capability bits linked into this build under core ABI version 2: the seven
 /// namespaces, shared linear memory, zero-copy arena and the additive
 /// `CAP_TEXT` / `CAP_RENDER_EXT` feature bits (`0xffe`).
-#[cfg(feature = "abi-v2")]
+#[cfg(all(feature = "abi-v2", not(feature = "abi-v3")))]
 pub const LINKED_CAPABILITIES: u32 = CAP_LAYOUT
     | CAP_STYLE
     | CAP_RENDER_PLAN
@@ -149,6 +176,22 @@ pub const LINKED_CAPABILITIES: u32 = CAP_LAYOUT
     | CAP_ANIM
     | CAP_RENDER_EXT;
 
+/// Capability bits linked into this build under core ABI version 3: every v2
+/// bit plus `CAP_ARENA_HANDOFF` (bit 12) = `0x1ffe`.
+#[cfg(feature = "abi-v3")]
+pub const LINKED_CAPABILITIES: u32 = CAP_LAYOUT
+    | CAP_STYLE
+    | CAP_RENDER_PLAN
+    | CAP_FONT
+    | CAP_SHARED_MEMORY
+    | CAP_ZERO_COPY_ARENA
+    | CAP_TEXT
+    | CAP_HIT_TEST
+    | CAP_SVG
+    | CAP_ANIM
+    | CAP_RENDER_EXT
+    | CAP_ARENA_HANDOFF;
+
 const _: () = assert!(LINKED_CAPABILITIES == KNOWN_CAPABILITIES);
 const _: () = assert!(LINKED_CAPABILITIES & CAP_RESERVED_BIT0 == 0);
 
@@ -160,7 +203,9 @@ pub const CORE_EXPORT_NAMES: [&str; 2] = ["air_core_abi_version", "air_core_capa
 /// Each namespace module delegates to its embedded kernel's `init` /
 /// `force_link` hook, which keeps every `#[no_mangle]` C ABI export live
 /// through LTO and wasm section GC. Under feature `abi-v2` the three v2
-/// namespaces (hit-test, SVG, animation) are initialized as well. Idempotent.
+/// namespaces (hit-test, SVG, animation) are initialized as well; under
+/// feature `abi-v3` the handoff registry namespace is initialized too.
+/// Idempotent.
 #[inline(never)]
 pub fn init_linked_namespaces() {
     let _ = layout::init();
@@ -173,15 +218,20 @@ pub fn init_linked_namespaces() {
         svg::init();
         let _ = anim::init();
     }
+    #[cfg(feature = "abi-v3")]
+    {
+        arena_handoff::init();
+    }
 }
 
-/// Core ABI version (`1` by default; `2` with Cargo feature `abi-v2`).
+/// Core ABI version (`1` by default; `2` with Cargo feature `abi-v2`; `3`
+/// with Cargo feature `abi-v3`).
 ///
 /// Namespace ABI versions are separate: `air_layout_abi_version` is 2,
 /// `air_style_abi_version` is 1, `air_render_abi_version` is 3, the font
-/// namespace has no version export, and under `abi-v2`
-/// `air_hit_abi_version`, `air_svg_abi_version` and `air_anim_abi_version`
-/// are all 1.
+/// namespace has no version export, under `abi-v2` `air_hit_abi_version`,
+/// `air_svg_abi_version` and `air_anim_abi_version` are all 1, and under
+/// `abi-v3` `air_arena_handoff_abi_version` is 1.
 #[no_mangle]
 pub extern "C" fn air_core_abi_version() -> u32 {
     init_linked_namespaces();
@@ -191,9 +241,10 @@ pub extern "C" fn air_core_abi_version() -> u32 {
 /// Bitmask of linked namespaces (see [`CAP_LAYOUT`], [`CAP_STYLE`],
 /// [`CAP_RENDER_PLAN`], [`CAP_FONT`], [`CAP_SHARED_MEMORY`],
 /// [`CAP_ZERO_COPY_ARENA`], plus the `abi-v2` bits [`CAP_TEXT`],
-/// [`CAP_HIT_TEST`], [`CAP_SVG`], [`CAP_ANIM`], [`CAP_RENDER_EXT`]; bit 0 is
-/// reserved and higher bits are reserved). Returns `0x7e` under core ABI v1
-/// and `0xffe` under core ABI v2.
+/// [`CAP_HIT_TEST`], [`CAP_SVG`], [`CAP_ANIM`], [`CAP_RENDER_EXT`] and the
+/// `abi-v3` bit [`CAP_ARENA_HANDOFF`]; bit 0 is reserved and higher bits are
+/// reserved). Returns `0x7e` under core ABI v1, `0xffe` under core ABI v2
+/// and `0x1ffe` under core ABI v3.
 #[no_mangle]
 pub extern "C" fn air_core_capabilities() -> u32 {
     init_linked_namespaces();

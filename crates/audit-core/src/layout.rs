@@ -1,13 +1,13 @@
 //! Layout namespace (`air_layout_*`, 34 exports by default; 40 under Cargo
-//! feature `abi-v2`) linked from `audit-layout-kernel` as an `rlib`
-//! dependency.
+//! feature `abi-v2`; 44 under Cargo feature `abi-v3`) linked from
+//! `audit-layout-kernel` as an `rlib` dependency.
 //!
 //! Export contract source: `crates/audit-layout-kernel/src/v2_abi.rs`
 //! (standalone ABI v2, 0 imports, 34 default function exports + 6 additive
-//! `abi-v2` CAP_TEXT exports + `memory` / `__data_end` / `__heap_base`). The
-//! kernel's `core_embed` module is re-exported here; [`init`] and
-//! [`force_link`] retain every active C ABI export through LTO and wasm
-//! section GC.
+//! `abi-v2` CAP_TEXT exports + 4 `abi-v3` handoff segment exports + `memory`
+//! / `__data_end` / `__heap_base`). The kernel's `core_embed` module is
+//! re-exported here; [`init`] and [`force_link`] retain every active C ABI
+//! export through LTO and wasm section GC.
 
 pub use audit_layout_kernel::core_embed;
 
@@ -56,7 +56,7 @@ pub const EXPORT_NAMES: &[&str] = &[
 
 /// The 40 `air_layout_*` exports under core ABI v2: the 34 v1 exports plus
 /// the 6 additive CAP_TEXT text-output exports from layout ABI v2 `abi-v2`.
-#[cfg(feature = "abi-v2")]
+#[cfg(all(feature = "abi-v2", not(feature = "abi-v3")))]
 pub const EXPORT_NAMES: &[&str] = &[
     "air_layout_abi_version",
     "air_layout_apply_delta",
@@ -100,11 +100,65 @@ pub const EXPORT_NAMES: &[&str] = &[
     "air_layout_touched_stride",
 ];
 
+/// The 44 `air_layout_*` exports under core ABI v3: the 40 v2 exports plus
+/// the 4 handoff segment exports (M242 consumers
+/// `air_layout_set_tree_from_segments` /
+/// `air_layout_set_side_tables_ust1_from_segment` and M247 producers
+/// `air_layout_publish_segments` / `air_layout_segment_id`).
+#[cfg(feature = "abi-v3")]
+pub const EXPORT_NAMES: &[&str] = &[
+    "air_layout_abi_version",
+    "air_layout_apply_delta",
+    "air_layout_clip_count",
+    "air_layout_clip_ptr",
+    "air_layout_glyphs_count",
+    "air_layout_glyphs_ptr",
+    "air_layout_glyphs_stride",
+    "air_layout_input_capacity",
+    "air_layout_input_ensure_capacity",
+    "air_layout_input_ptr",
+    "air_layout_lines_count",
+    "air_layout_lines_ptr",
+    "air_layout_lines_stride",
+    "air_layout_output_count",
+    "air_layout_output_ptr",
+    "air_layout_output_stride",
+    "air_layout_pseudo_count",
+    "air_layout_pseudo_ptr",
+    "air_layout_publish_segments",
+    "air_layout_register_font_asset",
+    "air_layout_relayout",
+    "air_layout_relayout_viewport",
+    "air_layout_segment_id",
+    "air_layout_session_free",
+    "air_layout_session_new",
+    "air_layout_set_clip_shapes",
+    "air_layout_set_pseudo_specs",
+    "air_layout_set_side_tables",
+    "air_layout_set_side_tables_ust1_from_segment",
+    "air_layout_set_text_options",
+    "air_layout_set_tree",
+    "air_layout_set_tree_flat_styles",
+    "air_layout_set_tree_from_segments",
+    "air_layout_stage_text_run",
+    "air_layout_sticky_count",
+    "air_layout_sticky_ptr",
+    "air_layout_text_out_len",
+    "air_layout_text_out_ptr",
+    "air_layout_touched_count",
+    "air_layout_touched_ptr",
+    "air_layout_touched_range_count",
+    "air_layout_touched_range_stride",
+    "air_layout_touched_ranges_ptr",
+    "air_layout_touched_stride",
+];
+
 /// Retain every active `air_layout_*` C ABI export in the unified core
 /// artifact.
 ///
 /// Delegates to [`core_embed::force_link`]; returns the number of non-null
-/// retained symbols (`34` by default, `40` under feature `abi-v2`).
+/// retained symbols (`34` by default, `40` under feature `abi-v2`, `44` under
+/// feature `abi-v3`).
 pub fn force_link() -> usize {
     core_embed::force_link()
 }

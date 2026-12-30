@@ -21,6 +21,18 @@ abi-v2 = [
   "audit-svg-kernel/core-embed",
   "audit-anim-kernel/wasm-abi",
 ]
+# M251: core ABI v3 handoff profile. Implies abi-v2 and enables the
+# handoff-producer/consumer exports in the layout (44), style (17) and
+# render-plan (55) namespaces plus the 7 `air_arena_*` registry exports in
+# `src/arena_handoff.rs` (172 functions / 175 exports, capabilities 0x1ffe,
+# bit 12 CAP_ARENA_HANDOFF). Off by default so the v1 (112 / 0x7e) and v2
+# (159 / 0xffe) artifacts keep their surfaces unchanged.
+abi-v3 = [
+  "abi-v2",
+  "audit-layout-kernel/abi-v3",
+  "audit-render-plan-kernel/abi-v3",
+  "audit-style-kernel/abi-v3",
+]
 
 [lib]
 name = "audit_core"

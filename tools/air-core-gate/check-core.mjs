@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Unified-core wasm export gate CLI (pure Node, no third-party deps):
 //   node tools/air-core-gate/check-core.mjs <core.wasm>
-//     [--abi 1|2] [--br-required | --br-auto | --br-off]
+//     [--abi 1|2|3] [--br-required | --br-auto | --br-off]
 //     [--expect-file <json>] [--probe-abi]
 //     [--json-out <path>] [--allow-reports-write]
 //
@@ -11,8 +11,9 @@
 //   text summary to stdout; the full JSON report is available via
 //   --json-out. No report is written without --json-out.
 // - --abi selects the core ABI profile: 1 (default during the dual-artifact
-//   compatibility window: 112 exports / abi 1 / caps 0x7e) or 2
-//   (159 exports = 156 functions + 3 linker / abi 2 / caps 0xffe).
+//   compatibility window: 112 exports / abi 1 / caps 0x7e), 2 (159 exports =
+//   156 functions + 3 linker / abi 2 / caps 0xffe) or 3 (175 exports = 172
+//   functions + 3 linker / abi 3 / caps 0x1ffe).
 // - Brotli twin: looked up as <input>.br next to the input. `auto` (default)
 //   passes when it is absent, `required` fails when absent; when present it
 //   must brotli-round-trip to the exact input bytes in every mode that
@@ -55,9 +56,9 @@ const BOOLEAN_FLAGS = new Set(['--br-required', '--br-auto', '--br-off', '--prob
 export function usageText() {
   return [
     'Usage:',
-    '  node tools/air-core-gate/check-core.mjs <core.wasm> [--abi 1|2] [--br-required|--br-auto|--br-off] [--expect-file <json>] [--probe-abi] [--json-out <path>] [--allow-reports-write]',
+    '  node tools/air-core-gate/check-core.mjs <core.wasm> [--abi 1|2|3] [--br-required|--br-auto|--br-off] [--expect-file <json>] [--probe-abi] [--json-out <path>] [--allow-reports-write]',
     '',
-    'Checks (fail-closed): magic/version, 0 imports, single memory, exact expected exports (default --abi 1: pinned 112; --abi 2: pinned 159), brotli twin, optional ABI probe asserting the profile abi/caps (v1: 1/0x7e, v2: 2/0xffe).',
+    'Checks (fail-closed): magic/version, 0 imports, single memory, exact expected exports (default --abi 1: pinned 112; --abi 2: pinned 159; --abi 3: pinned 175), brotli twin, optional ABI probe asserting the profile abi/caps (v1: 1/0x7e, v2: 2/0xffe, v3: 3/0x1ffe).',
     '',
     'Twin lookup: <input>.wasm.br next to the input. Default --br-auto: absent twin passes, present twin must round-trip.',
     '',
@@ -115,8 +116,8 @@ export function parseArgs(argv) {
       if (flag === '--json-out') opts.jsonOut = value;
       else if (flag === '--expect-file') opts.expectFile = value;
       else if (flag === '--abi') {
-        if (value !== '1' && value !== '2') {
-          throw new Error(`--abi 必须是 1 或 2：${value}`);
+        if (value !== '1' && value !== '2' && value !== '3') {
+          throw new Error(`--abi 必须是 1、2 或 3：${value}`);
         }
         opts.abi = Number(value);
       }
@@ -176,8 +177,8 @@ export async function runGateFile({
   if (typeof inputPath !== 'string' || inputPath.length === 0) {
     throw new Error('位置参数 <core.wasm> 必填');
   }
-  if (abi !== 1 && abi !== 2) {
-    throw new Error(`abi 必须是 1 或 2：${String(abi)}`);
+  if (abi !== 1 && abi !== 2 && abi !== 3) {
+    throw new Error(`abi 必须是 1、2 或 3：${String(abi)}`);
   }
   if (!['auto', 'required', 'off'].includes(brMode)) {
     throw new Error(`brMode 必须是 auto|required|off：${String(brMode)}`);
