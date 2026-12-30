@@ -11,6 +11,12 @@
  *     resolves replace the adopted v2 map; dirty passes merge their partial maps).
  *     Text nodes resolve through `resolveNode` (which returns the inherited computed style record) with a
  *     nearest-ancestor element fallback, so layout and glyph painting agree on inherited font metrics;
+ *     M340 (W3.5 S2): when a resolver adopts no v1 `styles` map and exposes StyleRecord v2
+ *     (`resolvedStylesV2` / `getStyleRecordV2`), `styleOf` serves the 128-word v2 row instead (text
+ *     nodes inherit through the v2 map/provider) without per-node `resolveNode` frame-option calls,
+ *     runtime clip/sticky/inset/flex readers read the v2 words directly (`readStyleRecordV2Metrics`),
+ *     and `layoutTree` options always carry `getStyleRecordV2` / `getStyleRecordV2SideTables` when the
+ *     resolver provides them;
  *   - `deps.layoutEngine`: `{ layoutTree(root, ctx) }` returning layout boxes or exposing `layoutOf(node)`
  *     (`deps.layoutOf` / `layoutEngine.layoutOf` / result `layoutOf` / result `nodes` or `boxes` Map or
  *     nodeId object). `layoutTree` receives `styleOf` + `getStyleRecord` (same lookup) and `measureText` +
@@ -265,6 +271,14 @@
  */
 import { INSTANCE_STRIDE_FLOATS, RENDER_KIND } from '../air-contracts/instance-layout.mjs';
 import { DISPLAY, FLEX_DIRECTION, OVERFLOW, STYLE_STRIDE_U32, STYLE_U32, readStyleF32, readStyleU32 } from '../air-contracts/style-contract.mjs';
+import {
+  STYLE_RECORD_V2_STRIDE_WORDS,
+  STYLE_V2_ENUM,
+  STYLE_V2_KIND,
+  STYLE_V2_UNIT,
+  STYLE_V2_WORD,
+} from '../air-contracts/style-record-v2.mjs';
+import { readV2F32 } from './style-record-v2-normalize.mjs';
 import { DIRTY } from '../air-contracts/vnode-contract.mjs';
 import { RenderContractError } from '../air-contracts/scene-validate.mjs';
 import { parseAnimationShorthand } from '../air-style/values.mjs';
@@ -451,6 +465,59 @@ export function computeStickyDisplacement(meta, scroll = {}, viewportSize = {}) 
 
 // Host shim option key (`doc` + `ument`) assembled from parts so source scans for ambient DOM globals stay clean.
 const HOST_DOC_OPTION_KEY = 'doc' + 'ument';
+
+function isStyleRecordV2Row(raw) {
+  return raw instanceof Uint32Array && raw.length >= STYLE_RECORD_V2_STRIDE_WORDS;
+}
+
+/**
+ * M340 (W3.5 S2): read the runtime-relevant fields of a 128-word StyleRecord
+ * v2 row with v2 word indices. A v2 row is never a v1 80-word StyleRecord, so
+ * v1 slot reads land on unrelated words. Returns null for non-v2 inputs.
+ * Padding/border lengths are px-only (`STYLE_V2_UNIT.px`); unset/other units
+ * report 0 here because the layout kernel owns full unit resolution.
+ */
+export function readStyleRecordV2Metrics(raw) {
+  if (!isStyleRecordV2Row(raw)) return null;
+  const lengthPx = (unitWord, valueWord) => {
+    if ((raw[unitWord] >>> 0) !== STYLE_V2_UNIT.px) return 0;
+    const value = readV2F32(raw, valueWord);
+    return Number.isFinite(value) && value > 0 ? value : 0;
+  };
+  let fontSize = null;
+  if ((raw[STYLE_V2_WORD.FONT_SIZE_KIND] >>> 0) === STYLE_V2_KIND.scalar.value) {
+    const value = readV2F32(raw, STYLE_V2_WORD.FONT_SIZE_VALUE);
+    if (Number.isFinite(value) && value > 0) fontSize = value;
+  }
+  const overflowKeyword = (valueWord) => {
+    let code = raw[valueWord] >>> 0;
+    if (code === 0) code = raw[STYLE_V2_WORD.OVERFLOW] >>> 0;
+    if (code === STYLE_V2_ENUM.overflow.hidden) return OVERFLOW.HIDDEN;
+    if (code === STYLE_V2_ENUM.overflow.scroll) return OVERFLOW.SCROLL;
+    if (code === STYLE_V2_ENUM.overflow.auto) return OVERFLOW.AUTO;
+    if (code === STYLE_V2_ENUM.overflow.clip) return OVERFLOW.CLIP;
+    return OVERFLOW.VISIBLE;
+  };
+  return {
+    fontSize,
+    overflowX: overflowKeyword(STYLE_V2_WORD.OVERFLOW_X),
+    overflowY: overflowKeyword(STYLE_V2_WORD.OVERFLOW_Y),
+    paddingWidths: [
+      lengthPx(STYLE_V2_WORD.PADDING_TOP_UNIT, STYLE_V2_WORD.PADDING_TOP_VALUE),
+      lengthPx(STYLE_V2_WORD.PADDING_RIGHT_UNIT, STYLE_V2_WORD.PADDING_RIGHT_VALUE),
+      lengthPx(STYLE_V2_WORD.PADDING_BOTTOM_UNIT, STYLE_V2_WORD.PADDING_BOTTOM_VALUE),
+      lengthPx(STYLE_V2_WORD.PADDING_LEFT_UNIT, STYLE_V2_WORD.PADDING_LEFT_VALUE),
+    ],
+    borderWidths: [
+      lengthPx(STYLE_V2_WORD.BORDER_TOP_WIDTH_UNIT, STYLE_V2_WORD.BORDER_TOP_WIDTH_VALUE),
+      lengthPx(STYLE_V2_WORD.BORDER_RIGHT_WIDTH_UNIT, STYLE_V2_WORD.BORDER_RIGHT_WIDTH_VALUE),
+      lengthPx(STYLE_V2_WORD.BORDER_BOTTOM_WIDTH_UNIT, STYLE_V2_WORD.BORDER_BOTTOM_WIDTH_VALUE),
+      lengthPx(STYLE_V2_WORD.BORDER_LEFT_WIDTH_UNIT, STYLE_V2_WORD.BORDER_LEFT_WIDTH_VALUE),
+    ],
+    display: raw[STYLE_V2_WORD.DISPLAY] >>> 0,
+    flexDirection: raw[STYLE_V2_WORD.FLEX_DIRECTION] >>> 0,
+  };
+}
 
 function finiteOr(value, fallback) {
   return typeof value === 'number' && Number.isFinite(value) ? value : fallback;
@@ -2396,13 +2463,52 @@ export function createAirRuntime(deps) {
     return null;
   }
 
+  // M340 (W3.5 S2): a resolver that adopts v2 records without a v1 `styles`
+  // map (kernel mode returns `styles: null`) is served natively from
+  // `resolvedStylesV2` / `getStyleRecordV2`: no per-node `resolveNode` call
+  // with frame options (the kernel facade re-resolves the full tree whenever
+  // options are non-empty), and text nodes inherit through the v2 map/provider.
+  function hasV2StyleSource() {
+    if (resolvedStylesV2 !== null) return true;
+    return Boolean(styleResolver && typeof styleResolver === 'object'
+      && typeof styleResolver.getStyleRecordV2 === 'function');
+  }
+
+  function styleOfV2Inherited(node) {
+    const own = styleRecordV2Of(node, null);
+    if (own !== undefined && own !== null) return own;
+    if (!looksLikeTextNode(node)) return null;
+    let parent = node.parentNode && typeof node.parentNode === 'object' ? node.parentNode : null;
+    while (parent) {
+      if (!looksLikeTextNode(parent)) {
+        const inherited = styleRecordV2Of(parent, null);
+        if (inherited !== undefined && inherited !== null) return inherited;
+        break;
+      }
+      parent = parent.parentNode && typeof parent.parentNode === 'object' ? parent.parentNode : null;
+    }
+    return null;
+  }
+
   function styleOf(node) {
     if (!node || typeof node !== 'object') return directStyleOf ? directStyleOf(node) : null;
     if (resolvedStyles && typeof resolvedStyles.get === 'function') {
       const record = resolvedStyles.get(node);
       if (record !== undefined && record !== null) return record;
     }
-    if (directStyleOf) return directStyleOf(node);
+    let direct;
+    const hasDirect = Boolean(directStyleOf);
+    if (hasDirect) {
+      direct = directStyleOf(node);
+      if (direct !== undefined && direct !== null) return direct;
+    }
+    if (resolvedStyles === null && hasV2StyleSource()) {
+      const v2 = styleOfV2Inherited(node);
+      if (v2 !== undefined && v2 !== null) return v2;
+      // v2 mode never falls back to per-node resolveNode with frame options.
+      return hasDirect ? direct : null;
+    }
+    if (hasDirect) return direct;
     if (resolveNodeFn) {
       const own = resolveNodeFn(node);
       if (own !== undefined && own !== null) return own;
@@ -2524,7 +2630,10 @@ export function createAirRuntime(deps) {
     try {
       const rawStyle = styleOfValueForClip(box.node);
       let fontSize = 16;
-      if (rawStyle && typeof rawStyle === 'object') {
+      const v2Metrics = readStyleRecordV2Metrics(rawStyle);
+      if (v2Metrics !== null) {
+        if (v2Metrics.fontSize !== null) fontSize = v2Metrics.fontSize;
+      } else if (rawStyle && typeof rawStyle === 'object') {
         const direct = Number(rawStyle.fontSize);
         const slotted = Number(readStyleF32(rawStyle, STYLE_U32.FONT_SIZE));
         if (Number.isFinite(direct) && direct > 0) fontSize = direct;
@@ -2796,6 +2905,10 @@ export function createAirRuntime(deps) {
     try {
       const rawStyle = styleOfValueForClip(node);
       if (!rawStyle || typeof rawStyle !== 'object') return false;
+      const v2Metrics = readStyleRecordV2Metrics(rawStyle);
+      if (v2Metrics !== null) {
+        return v2Metrics.overflowX !== OVERFLOW.VISIBLE || v2Metrics.overflowY !== OVERFLOW.VISIBLE;
+      }
       if (isStyleRecordLike(rawStyle)) {
         const ox = stickyOverflowKeyword(Number(readStyleU32(rawStyle, STYLE_U32.OVERFLOW_X)));
         const oy = stickyOverflowKeyword(Number(readStyleU32(rawStyle, STYLE_U32.OVERFLOW_Y)));
@@ -2828,7 +2941,13 @@ export function createAirRuntime(deps) {
     let borL = 0;
     try {
       const rawStyle = styleOfValueForClip(node);
-      if (isStyleRecordLike(rawStyle)) {
+      const v2Metrics = readStyleRecordV2Metrics(rawStyle);
+      if (v2Metrics !== null) {
+        borT = v2Metrics.borderWidths[0];
+        borR = v2Metrics.borderWidths[1];
+        borB = v2Metrics.borderWidths[2];
+        borL = v2Metrics.borderWidths[3];
+      } else if (isStyleRecordLike(rawStyle)) {
         borL = Math.max(0, finiteOr(readStyleF32(rawStyle, STYLE_U32.BL), 0));
         borR = Math.max(0, finiteOr(readStyleF32(rawStyle, STYLE_U32.BR), 0));
         borT = Math.max(0, finiteOr(readStyleF32(rawStyle, STYLE_U32.BT), 0));
@@ -3266,12 +3385,20 @@ export function createAirRuntime(deps) {
 
   function isStyleRecordLike(raw) {
     if (!raw || typeof raw !== 'object') return false;
+    if (isStyleRecordV2Row(raw)) return false;
     if (raw instanceof ArrayBuffer || ArrayBuffer.isView(raw)) return true;
     return Boolean(raw.f32 && raw.u32 && typeof raw.f32.length === 'number');
   }
 
   function horizontalInsetsOf(rawStyle) {
     if (!rawStyle || typeof rawStyle !== 'object') return { left: 0, right: 0 };
+    const v2Metrics = readStyleRecordV2Metrics(rawStyle);
+    if (v2Metrics !== null) {
+      return {
+        left: v2Metrics.paddingWidths[3] + v2Metrics.borderWidths[3],
+        right: v2Metrics.paddingWidths[1] + v2Metrics.borderWidths[1],
+      };
+    }
     if (isStyleRecordLike(rawStyle)) {
       return {
         left: Math.max(0, finiteOr(readStyleF32(rawStyle, STYLE_U32.PL), 0)) + Math.max(0, finiteOr(readStyleF32(rawStyle, STYLE_U32.BL), 0)),
@@ -3344,6 +3471,13 @@ export function createAirRuntime(deps) {
           return dir === FLEX_DIRECTION.ROW || dir === FLEX_DIRECTION.ROW_REVERSE;
         }
         return true;
+      }
+      const v2Metrics = readStyleRecordV2Metrics(rawStyle);
+      if (v2Metrics !== null) {
+        if (v2Metrics.display !== STYLE_V2_ENUM.display.flex
+          && v2Metrics.display !== STYLE_V2_ENUM.display['inline-flex']) return false;
+        return v2Metrics.flexDirection === STYLE_V2_ENUM.flexDirection.row
+          || v2Metrics.flexDirection === STYLE_V2_ENUM.flexDirection['row-reverse'];
       }
       if (isStyleRecordLike(rawStyle)) {
         const d = Number(readStyleU32(rawStyle, STYLE_U32.DISPLAY));
@@ -5067,6 +5201,20 @@ export function createAirRuntime(deps) {
       timestamp,
     };
     if (measureTextRaw) layoutOptions.measureTextRun = measureTextRunAdapted;
+    // M340 (W3.5 S2): always hand the layout pass the resolver's v2 record /
+    // side-table hooks when it provides them (or an adopted resolve result
+    // carries v2 data), so runtime-only hosts get StyleRecord v2 rows and
+    // typed tables into layout without the assembly layout-hook layer.
+    if (styleResolver && typeof styleResolver === 'object') {
+      if (typeof styleResolver.getStyleRecordV2 === 'function') {
+        layoutOptions.getStyleRecordV2 = (node, pseudoElement) => styleResolver.getStyleRecordV2(node, pseudoElement);
+      } else if (resolvedStylesV2 !== null) {
+        layoutOptions.getStyleRecordV2 = (node, pseudoElement) => styleRecordV2Of(node, pseudoElement);
+      }
+      if (typeof styleResolver.getStyleRecordV2SideTables === 'function' || resolvedSideTablesV2 !== null) {
+        layoutOptions.getStyleRecordV2SideTables = () => currentSideTablesV2() || null;
+      }
+    }
     // M192: FontAsset bytes from the assembly font engine register with the Rust
     // layout kernel (`air_layout_register_font_asset`) so FontChain metrics/advances/
     // kern/line-height drive text runs; `measureTextRun` stays the fallback for runs
@@ -6117,4 +6265,5 @@ export const RUNTIME_EXPORTS = Object.freeze({
   createSegmentDrawPlan,
   normalizeStickyMeta,
   computeStickyDisplacement,
+  readStyleRecordV2Metrics,
 });
