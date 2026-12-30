@@ -327,6 +327,11 @@ test('M259 core binding validation: Core ABI 2/3 profiles, capability mask, memo
   // filter-state decode stay feature-detected off (mix-blend/isolation keep
   // failing closed pre-scan).
   assert.equal(v3.s2eAvailable, false);
+  // M388 S2f: dist-v3 core has no abi-v6 exports -> context staging and
+  // bg-layer-info decode stay feature-detected off (conic / repeating
+  // backgroundLayers keep failing closed with kernel features 19 / 22 / 23).
+  assert.equal(v3.s2fAvailable, false);
+  assert.equal(v3.describe().s2fAvailable, false);
   assert.equal(v3.requiredExports.length, 55);
   assert.equal(v3.disposed, false);
   assert.ok(Object.isFrozen(v3.describe()));
@@ -354,6 +359,7 @@ test('M259 core binding validation: Core ABI 2/3 profiles, capability mask, memo
   assert.equal(v2.handoffAvailable, false);
   assert.equal(v2.s2dAvailable, false);
   assert.equal(v2.s2eAvailable, false);
+  assert.equal(v2.s2fAvailable, false);
   assert.equal(v2.hasCapability(RENDER_PLAN_CORE_CAPABILITY.RENDER_EXT), true);
 
   // Core ABI 1 (caps 0x7e) is rejected: render kernel staging requires ABI 2 or 3.
