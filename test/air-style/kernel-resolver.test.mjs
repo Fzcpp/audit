@@ -25,8 +25,10 @@ import {
   getStyleRecordV2Interner,
 } from '../../src/air-style/style-record-v2-emit.mjs';
 import { DIRTY } from '../../src/air-contracts/vnode-contract.mjs';
+import { STYLE_V2_ENUM, STYLE_V2_WORD } from '../../src/air-contracts/style-record-v2.mjs';
 import { doc, el, textNode } from './helpers.mjs';
 import { CORPUS_RULES, buildCorpus, VIEWPORT as CORPUS_VIEWPORT } from '../air-style-kernel/corpus.mjs';
+import { applyGapWords } from '../air-style-kernel/gap-oracle.mjs';
 import { createVirtualDocument } from '../../src/air-vnode/index.mjs';
 
 const WASM_PATH = fileURLToPath(new URL('../../crates/audit-style-kernel/dist/audit_style_kernel.wasm', import.meta.url));
@@ -135,6 +137,35 @@ function expectedSideTables(tables) {
   return f32RoundDeep(out);
 }
 
+function jsEffectiveOf(resolver, node, pseudoElement) {
+  const entry = typeof resolver._lookupSideEntry === 'function'
+    ? resolver._lookupSideEntry(node, pseudoElement)
+    : null;
+  return entry && entry.effective && typeof entry.effective.get === 'function' ? entry.effective : null;
+}
+
+// M272: the kernel fills the StyleRecord v2 gap words (order 65/66,
+// align-content 70, aspect-ratio 73/74, vertical-align keyword 85) from its
+// computed effective declarations while the JS emitter leaves them unset; the
+// JS expected row overlays the JS layout-bridge gap oracle (gap-oracle.mjs)
+// derived from the JS resolver effective map, mirroring the kernel parity
+// suite. Every other word stays an exact JS-emitter parity assertion.
+function jsV2Row(resolver, node, options, context, pseudoElement) {
+  const words = emitStyleRecordV2ForNode(resolver, node, pseudoElement === undefined
+    ? { ...options, context }
+    : { ...options, pseudoElement, context });
+  if (words) applyGapWords(words, jsEffectiveOf(resolver, node, pseudoElement));
+  return words;
+}
+
+function jsResolvedRow(resolver, node, pseudoElement) {
+  const raw = resolver.getStyleRecordV2(node, pseudoElement);
+  if (!raw) return null;
+  const words = Uint32Array.from(raw);
+  applyGapWords(words, jsEffectiveOf(resolver, node, pseudoElement));
+  return words;
+}
+
 function assertParity(facade, rulesBytes, root, options, label) {
   const resolveOptions = resolveOptionsOf(options);
   const jsResolver = jsResolverFor(rulesBytes, options);
@@ -147,7 +178,7 @@ function assertParity(facade, rulesBytes, root, options, label) {
   const result = facade.resolveTree(root, resolveOptions);
   assert.equal(result.stylesV2.size, elements.length, `${label}: stylesV2 covers every element`);
   for (const node of elements) {
-    const jsRow = emitStyleRecordV2ForNode(jsResolver, node, { ...resolveOptions, context });
+    const jsRow = jsV2Row(jsResolver, node, resolveOptions, context);
     const facadeRow = result.stylesV2.get(node);
     assert.ok(facadeRow instanceof Uint32Array, `${label}: facade row for ${describeNode(node)}`);
     assert.ok(jsRow instanceof Uint32Array, `${label}: JS row for ${describeNode(node)}`);
@@ -156,7 +187,7 @@ function assertParity(facade, rulesBytes, root, options, label) {
   }
   for (const node of elements) {
     for (const pseudo of facade.pseudoElementNames) {
-      const jsRow = emitStyleRecordV2ForNode(jsResolver, node, { ...resolveOptions, pseudoElement: pseudo, context });
+      const jsRow = jsV2Row(jsResolver, node, resolveOptions, context, pseudo);
       const facadeRow = facade.getStyleRecordV2(node, pseudo);
       if (jsRow === null) {
         assert.equal(facadeRow, null, `${label}: unmatched pseudo ${pseudo} for ${describeNode(node)} must be null`);
@@ -186,16 +217,14 @@ function describeNode(node) {
 // 1. Full corpus parity (rows + side tables) + dirty-diff semantics
 // ---------------------------------------------------------------------------
 
-// Known product divergence (tower finding filed by test-style-repair-280 on
-// 2026-12-30): M255 (b89c6f824) changed the JS StyleRecord v2 emitter to
-// intern the word-119 images row only when paint-relevant, but
-// crates/audit-style-kernel/dist/audit_style_kernel.wasm was last rebuilt at
-// M252 and still emits that row for every box, so kernel rows differ from the
-// JS resolver/emitter at word 119 on every box (kernel = JS + 1). Marked
-// todo so the suite stays honest about the known failure; assertions are
-// intact and this test turns red again as soon as the style kernel mirrors
-// M255, at which point the todo marker should be removed.
-test('M250 corpus parity: 128-word rev1 rows + UST1 side tables match the JS resolver/emitter', { todo: 'M255 word-119 images-row policy not yet mirrored in audit-style-kernel wasm (out-of-scope product bug, tower finding filed)' }, () => {
+// M272 kernel gap closure: the standalone kernel now fills the StyleRecord v2
+// gap words (order 65/66, align-content 70, aspect-ratio 73/74, vertical-align
+// keyword 85) from its computed effective declarations and follows the M255
+// word-119 images policy. The JS emitter leaves those gap words unset, so
+// assertParity overlays the JS layout-bridge gap oracle (gap-oracle.mjs) on
+// the expected JS rows; the remaining words and the UST1 side tables stay
+// exact-parity assertions.
+test('M250 corpus parity: 128-word rev1 rows + UST1 side tables match the JS resolver/emitter', () => {
   const rulesBytes = apr1FromRules(CORPUS_RULES);
   const facade = createStyleKernelResolver({ wasmBytes: wasmBytes(), precompiledRules: rulesBytes });
   assert.equal(isStyleKernelResolver(facade), true);
@@ -244,7 +273,7 @@ test('M250 BASE_HIDE_RULES merge: non-rendered elements are hidden and the merge
   const { jsResolver } = assertParity(facade, rulesBytes, root, { viewport: CORPUS_VIEWPORT }, 'base-hide');
   const styleNode = collectElements(root).find((node) => node.tagName === 'STYLE');
   const styleRow = facade.getStyleRecordV2(styleNode);
-  const jsStyleRow = jsResolver.getStyleRecordV2(styleNode);
+  const jsStyleRow = jsResolvedRow(jsResolver, styleNode);
   assert.deepEqual(Array.from(styleRow), Array.from(jsStyleRow));
   assert.equal(decodeStyleRecordV2Fields(styleRow, facade.getStyleRecordV2SideTables()).enums.display, 1, 'style element display: none');
 
@@ -477,7 +506,7 @@ test('M250 pseudo-element rows: resolvePseudo/getPseudoRules match JS and unmatc
       assert.equal(facade.getStyleRecordV2Error(node, pseudo), null);
       continue;
     }
-    const jsV2 = jsResolver.getStyleRecordV2(node, pseudo);
+    const jsV2 = jsResolvedRow(jsResolver, node, pseudo);
     assert.ok(facadeRow instanceof Uint32Array, `facade pseudo row for ${describeNode(node)} ${pseudo}`);
     assert.deepEqual(Array.from(facadeRow), Array.from(jsV2), `pseudo row mismatch for ${describeNode(node)} ${pseudo}`);
     assert.deepEqual(Array.from(facade.getStyleRecordV2(node, pseudo)), Array.from(jsV2));
@@ -594,16 +623,24 @@ test('M250 getter surface parity: table style, flex-basis, text-overflow, vertic
   }
   assert.equal(facade.getTextOverflow(byClass.get('rich')), undefined, 'undeclared text-overflow -> undefined');
 
-  // vertical-align: rev1 numeric words 122/123 (keyword vertical-align has no
-  // kernel output channel — documented gap, reads as undefined like undeclared).
+  // vertical-align: numeric values use rev1 words 122/123, keyword values use
+  // the word 85 keyword channel (M272 kernel gap closure: codes mirror
+  // STYLE_V2_ENUM.verticalAlign; keyword leaves the rev1 numeric words unset).
   for (const [cls, expected] of [['valign-px', '2px'], ['valign-pct', '-10%']]) {
     const node = byClass.get(cls);
     assert.equal(facade.getVerticalAlign(node), expected, `.${cls} getVerticalAlign`);
     const effective = jsResolver._lookupSideEntry(node).effective;
     assert.equal(effective.get('vertical-align'), expected);
   }
-  assert.equal(facade.getVerticalAlign(byClass.get('valign-kw')), undefined, 'keyword vertical-align is not emitted by the kernel');
-  assert.equal(jsResolver._lookupSideEntry(byClass.get('valign-kw')).effective.get('vertical-align'), 'middle');
+  const valignKw = byClass.get('valign-kw');
+  assert.equal(facade.getVerticalAlign(valignKw), 'middle', '.valign-kw getVerticalAlign via word 85 keyword code');
+  assert.equal(jsResolver._lookupSideEntry(valignKw).effective.get('vertical-align'), 'middle');
+  assert.equal(
+    facade.getStyleRecordV2(valignKw)[STYLE_V2_WORD.VERTICAL_ALIGN],
+    STYLE_V2_ENUM.verticalAlign.middle,
+    '.valign-kw word 85 = middle keyword code',
+  );
+  assert.equal(facade.getVerticalAlign(valignKw, { viewport }), 'middle', '.valign-kw getVerticalAlign with explicit viewport');
   assert.equal(facade.getVerticalAlign(byClass.get('rich')), undefined, 'undeclared vertical-align -> undefined');
 
   // Root font size: the root element's computed font-size drives rem.
@@ -686,7 +723,7 @@ test('M250 production VNode shapes (VElement/VText/VDocument, Map attrs, style p
   assert.equal(result.nodeErrors.length, 0);
   for (const node of elements) {
     const facadeRow = result.stylesV2.get(node);
-    const jsRow = jsResolver.getStyleRecordV2(node);
+    const jsRow = jsResolvedRow(jsResolver, node);
     assert.ok(facadeRow instanceof Uint32Array, `row for ${describeNode(node)}`);
     assert.deepEqual(Array.from(facadeRow), Array.from(jsRow), `VNode row mismatch for ${describeNode(node)}`);
   }
@@ -739,7 +776,7 @@ test('M250 resolveDirty = full-tree resolve + row diff producing recomputedNodes
   const jsResolver = jsResolverFor(rulesBytes);
   jsResolver.resolveTree(root, { viewport });
   for (const node of [a, a.childNodes[0], b]) {
-    assert.deepEqual(Array.from(facade.getStyleRecordV2(node)), Array.from(jsResolver.getStyleRecordV2(node)));
+    assert.deepEqual(Array.from(facade.getStyleRecordV2(node)), Array.from(jsResolvedRow(jsResolver, node)));
   }
   // Dirty resolve returns the full coherent map (refs point into the new side tables).
   assert.equal(dirty.stylesV2.size, 3);
