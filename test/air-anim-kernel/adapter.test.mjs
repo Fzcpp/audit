@@ -28,9 +28,12 @@ import { bootstrapCore } from '../../src/air-kernel-core/core-bootstrap.mjs';
 import {
   ANIM_KERNEL_ABI_VERSION,
   ANIM_KERNEL_CAPABILITY,
+  ANIM_KERNEL_CORE_ABI_VERSION,
   ANIM_KERNEL_ERROR,
   ANIM_KERNEL_KNOWN_CAPABILITIES,
+  ANIM_KERNEL_KNOWN_CAPABILITIES_BY_ABI,
   ANIM_KERNEL_REQUIRED_EXPORTS,
+  ANIM_KERNEL_SUPPORTED_CORE_ABI_VERSIONS,
   AnimKernelAdapterError,
   createAnimKernelAdapter,
   createAnimTransitionRegistry,
@@ -151,7 +154,10 @@ test('adapter validates the real unified core and reports CAP_ANIM v2 binding', 
   assert.equal(adapter.coreAbiVersion, 2);
   assert.equal(adapter.capabilityBit, ANIM_KERNEL_CAPABILITY);
   assert.equal(ANIM_KERNEL_CAPABILITY, 0x400);
-  assert.equal(ANIM_KERNEL_KNOWN_CAPABILITIES, 0xffe);
+  assert.equal(ANIM_KERNEL_CORE_ABI_VERSION, 3);
+  assert.deepEqual([...ANIM_KERNEL_SUPPORTED_CORE_ABI_VERSIONS], [2, 3]);
+  assert.equal(ANIM_KERNEL_KNOWN_CAPABILITIES, 0x1ffe);
+  assert.deepEqual({ ...ANIM_KERNEL_KNOWN_CAPABILITIES_BY_ABI }, { 2: 0xffe, 3: 0x1ffe });
   assert.equal(ANIM_KERNEL_REQUIRED_EXPORTS.length, 12);
   const report = adapter.report();
   assert.equal(report.capabilities & ANIM_KERNEL_CAPABILITY, ANIM_KERNEL_CAPABILITY);
