@@ -74,6 +74,11 @@
  *     code and outline width-present flag; word 127 is the 1-based gradients
  *     side-table row id of an explicit `text-gradient` declaration. A record
  *     whose extras pack is all zero stays byte-identical schema rev 1.
+ *   - Schema rev 3 (M441): when the node's own effective `background-clip` is
+ *     the single keyword `text`, word 126 bit 20
+ *     (`STYLE_V2_REV3_FLAG.BACKGROUND_CLIP_TEXT_BIT`) is set and word 0 becomes
+ *     STYLE_RECORD_V2_SCHEMA_REV_V3 (3); words 120..127 otherwise keep the
+ *     rev 2 payload. Rows without bit 20 stay rev 1 / rev 2.
  *
  * Side tables built via `addSideRowRuntime` from
  * `style-side-tables-core.mjs` (deduplicated, canonical 1-based ids; rows
@@ -139,6 +144,7 @@
 import {
   STYLE_RECORD_V2_SCHEMA_REV_V1,
   STYLE_RECORD_V2_SCHEMA_REV_V2,
+  STYLE_RECORD_V2_SCHEMA_REV_V3,
   STYLE_V2_ENUM,
   STYLE_V2_REV1_DISPLAY_OVERRIDE,
   STYLE_V2_REV1_TEXT_OVERFLOW,
@@ -155,6 +161,7 @@ import {
   STYLE_V2_REV2_RADIUS_CORNER,
   STYLE_V2_REV2_TEXT_DECORATION,
   STYLE_V2_REV2_WORD,
+  STYLE_V2_REV3_FLAG,
   STYLE_V2_WORD,
   decodeStyleRecordV2Strict,
 } from '../air-contracts/style-record-v2.mjs';
@@ -725,13 +732,15 @@ function rev2OutlineFromRaw(extras) {
 }
 
 /**
- * Pack the rev2 words 126/127 payload from raw effective extras-only values
- * (pure; no side-table access). `extras` shape:
+ * Pack the rev2/rev3 words 126/127 payload from raw effective extras-only
+ * values (pure; no side-table access). `extras` shape:
  *   { mixBlendMode, isolation, textDecoration, selectionStyle, textGradient,
- *     radiusCorners: [tl, tr, br, bl], outline, outlineStyle, outlineWidth }
+ *     radiusCorners: [tl, tr, br, bl], outline, outlineStyle, outlineWidth,
+ *     backgroundClip }
  * Returns `{ flags, textGradientRef }`; `textGradientRef` is the caller's
  * 1-based gradients side-table row id (0 = none). Both zero means "no rev2
- * slots in use" and the record stays byte-identical schema rev 1.
+ * slots in use" and the record stays byte-identical schema rev 1. A single
+ * keyword `background-clip: text` sets word 126 bit 20 (M441 rev 3).
  */
 export function packStyleRecordV2Rev2Extras(extras, textGradientRef) {
   if (extras === null || typeof extras !== 'object' || Array.isArray(extras)) {
@@ -752,7 +761,12 @@ export function packStyleRecordV2Rev2Extras(extras, textGradientRef) {
   flags |= (radiusPercent & STYLE_V2_REV2_FLAG.RADIUS_PERCENT_MASK) << STYLE_V2_REV2_FLAG.RADIUS_PERCENT_SHIFT;
   flags |= (outline.style & STYLE_V2_REV2_FLAG.OUTLINE_STYLE_MASK) << STYLE_V2_REV2_FLAG.OUTLINE_STYLE_SHIFT;
   if (outline.widthPresent) flags |= STYLE_V2_REV2_FLAG.OUTLINE_WIDTH_PRESENT_BIT;
+  if (rev3BackgroundClipText(extras.backgroundClip)) flags |= STYLE_V2_REV3_FLAG.BACKGROUND_CLIP_TEXT_BIT;
   return { flags: flags >>> 0, textGradientRef: ref };
+}
+
+function rev3BackgroundClipText(raw) {
+  return typeof raw === 'string' && raw.trim().toLowerCase() === 'text';
 }
 
 /**
@@ -778,6 +792,7 @@ export function extrasRev2FromEffective(effective, selectionStyle) {
     outline: effective.get('outline'),
     outlineStyle: effective.get('outline-style'),
     outlineWidth: effective.get('outline-width'),
+    backgroundClip: effective.get('background-clip'),
   };
 }
 
@@ -2837,13 +2852,17 @@ export function buildStyleRecordV2FromResolved(resolved, context) {
     }
   }
   const rev2Pack = packStyleRecordV2Rev2Extras(extrasRev2, rev2TextGradientRef);
-  const useRev2 = rev2Pack.flags !== 0 || rev2Pack.textGradientRef !== 0;
+  const useRev3 = (rev2Pack.flags & STYLE_V2_REV3_FLAG.BACKGROUND_CLIP_TEXT_BIT) !== 0;
+  const useRev2 = useRev3 || rev2Pack.flags !== 0 || rev2Pack.textGradientRef !== 0;
 
   // Schema rev 1 (M112/M136/M141) extension words 120..125; words 1..119 above
   // keep the exact rev0 semantics. Rev2 reuses the exact rev1 payload in
-  // words 120..125 and adds words 126/127.
+  // words 120..125 and adds words 126/127. Rev3 (M441) reuses the rev2 payload
+  // and adds word 126 bit 20 (`background-clip: text`).
   const verticalAlign = rev1VerticalAlignPayload(resolved.verticalAlign);
-  words[STYLE_V2_WORD.SCHEMA_REV] = useRev2 ? STYLE_RECORD_V2_SCHEMA_REV_V2 : STYLE_RECORD_V2_SCHEMA_REV_V1;
+  words[STYLE_V2_WORD.SCHEMA_REV] = useRev3
+    ? STYLE_RECORD_V2_SCHEMA_REV_V3
+    : (useRev2 ? STYLE_RECORD_V2_SCHEMA_REV_V2 : STYLE_RECORD_V2_SCHEMA_REV_V1);
   words[STYLE_V2_REV1_WORD.DISPLAY_OVERRIDE] = rev1DisplayOverrideCode(displayKeyword);
   words[STYLE_V2_REV1_WORD.TEXT_OVERFLOW] = rev1TextOverflowCode(resolved.textOverflow);
   words[STYLE_V2_REV1_WORD.VERTICAL_ALIGN_UNIT] = verticalAlign.unit;
