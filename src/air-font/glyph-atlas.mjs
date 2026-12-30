@@ -52,6 +52,12 @@
  *   atlas-texture-uploader 对 glyph-atlas 页与 glyph-page 分配器因此走同一
  *   份页跟踪契约（shelf 对象在 page 生命周期内保持同一引用，clearDynamicPage
  *   淘汰时换新对象以保留 uploader/atlas-tracker 的 shelf 身份变更检测）。
+ * - 内核规划器接线（M404，默认关闭的 Rust `atlas-plan` 特性）：planGlyphAtlas 与
+ *   atlas.planGlyphs 在注入源（kernel / adapter / exports / instance 等）携带
+ *   fs_atlas_plan / fs_atlas_plan_output_ptr / fs_atlas_plan_output_len 时走 Rust
+ *   内核（fresh atlas、overflowPolicy 'fail'、无 preset 页），否则回退到 JS shelf
+ *   打包 oracle（createGlyphAtlas / createGlyphPageSurface）；createGlyphAtlas /
+ *   addGlyph 的生产默认路径不变。
  */
 
 import {
@@ -59,6 +65,24 @@ import {
   glyphPageBytesPerPixel,
   normalizeGlyphPageFormat,
 } from '../air-texture/atlas-dirty.mjs';
+import {
+  ATLAS_PLAN_ABI as KERNEL_ATLAS_PLAN_ABI,
+  ATLAS_PLAN_STATUS as KERNEL_ATLAS_PLAN_STATUS,
+  ATLAS_PLAN_STATUS_NAMES as KERNEL_ATLAS_PLAN_STATUS_NAMES,
+  createAtlasPlanKernel,
+  hasAtlasPlanExports,
+} from '../air-texture/atlas-plan-kernel.mjs';
+
+// M404 RES-1: feature-detected Rust atlas-plan kernel wiring. `planGlyphAtlas`
+// uses the additive `fs_atlas_plan` / `fs_atlas_plan_output_ptr` /
+// `fs_atlas_plan_output_len` exports when an injected binding carries them
+// (the default-off `atlas-plan` profile build of crates/audit-font-shaper) and
+// falls back to the canonical JS shelf packing oracle otherwise. The JS
+// `createGlyphAtlas` path stays the production default.
+export const GLYPH_ATLAS_PLAN_BACKEND = Object.freeze({
+  KERNEL: 'kernel',
+  JS: 'js',
+});
 
 export const ATLAS_FORMAT_BYTES_PER_PIXEL = Object.freeze({
   r8: 1,
@@ -411,6 +435,366 @@ function resolvePlatformAdvance(raster, font, cp, extra) {
   return { advancePx: null, advanceSource: 'unresolved' };
 }
 
+// ---------------------------------------------------------------------------
+// M404 RES-1: feature-detected Rust atlas-plan kernel wiring + JS fallback
+// ---------------------------------------------------------------------------
+
+const ATLAS_PLAN_KERNEL_OPTION_KEYS = Object.freeze([
+  'atlasPlanKernel',
+  'planKernel',
+  'kernel',
+]);
+
+const ATLAS_PLAN_KERNEL_SOURCE_KEYS = Object.freeze([
+  'adapter',
+  'fontCoreAdapter',
+  'fontCore',
+  'core',
+  'exports',
+  'fontExports',
+  'wasmExports',
+  'instance',
+]);
+
+// Feature detection for a single injected source. Accepts a `plan(request)`
+// facade/function, a font-core adapter carrying `hasAtlasPlan` + `planAtlas`,
+// or a wasm binding (exports table, `{ exports, memory }` wrapper or Instance)
+// whose exports include the three additive `fs_atlas_plan*` functions. Returns
+// null when the source has no atlas-plan surface (e.g. the default 18-export
+// dist), which keeps the caller on the JS fallback path.
+function atlasPlanKernelFromSource(source) {
+  if (source === undefined || source === null) return null;
+  if (typeof source === 'function') return { plan: source };
+  if (typeof source !== 'object') return null;
+  const planFn = safeGet(source, 'plan');
+  if (typeof planFn === 'function') return source;
+  const planAtlasFn = safeGet(source, 'planAtlas');
+  if (typeof planAtlasFn === 'function' && safeGet(source, 'hasAtlasPlan') === true) {
+    return { plan: (request) => planAtlasFn.call(source, request) };
+  }
+  const rawExports = safeGet(source, 'exports');
+  const exportsTable = rawExports && typeof rawExports === 'object' ? rawExports : source;
+  if (hasAtlasPlanExports(exportsTable)) {
+    const memory = safeGet(source, 'memory');
+    if (memory && typeof memory === 'object') return createAtlasPlanKernel({ exports: exportsTable, memory });
+    return createAtlasPlanKernel(source);
+  }
+  return null;
+}
+
+/**
+ * Feature-detect the optional atlas-plan kernel from an injected source.
+ * Returns a `{ plan(request) }` facade or `null` when the source has no
+ * atlas-plan surface (JS fallback).
+ */
+export function detectAtlasPlanKernel(source) {
+  try {
+    return atlasPlanKernelFromSource(source);
+  } catch (_error) {
+    return null;
+  }
+}
+
+function resolveAtlasPlanKernel(options) {
+  if (!options || typeof options !== 'object') return null;
+  for (let i = 0; i < ATLAS_PLAN_KERNEL_OPTION_KEYS.length; i += 1) {
+    const key = ATLAS_PLAN_KERNEL_OPTION_KEYS[i];
+    const raw = safeGet(options, key);
+    if (raw === undefined || raw === null) continue;
+    const kernel = atlasPlanKernelFromSource(raw);
+    if (!kernel) {
+      throw new TypeError(
+        `glyph-atlas: options.${key} is not an atlas-plan kernel (expected plan(request), a font-core adapter with hasAtlasPlan, or atlas-plan wasm exports)`,
+      );
+    }
+    return kernel;
+  }
+  for (let i = 0; i < ATLAS_PLAN_KERNEL_SOURCE_KEYS.length; i += 1) {
+    const raw = safeGet(options, ATLAS_PLAN_KERNEL_SOURCE_KEYS[i]);
+    if (raw === undefined || raw === null) continue;
+    const kernel = atlasPlanKernelFromSource(raw);
+    if (kernel) return kernel;
+  }
+  return null;
+}
+
+function readAtlasPlanInteger(request, key, fallback, min, max, required = false) {
+  const raw = safeGet(request, key);
+  if (raw === undefined) {
+    if (required) throw new RangeError(`planGlyphAtlas request requires ${key}`);
+    return fallback;
+  }
+  if (typeof raw !== 'number' || !Number.isInteger(raw) || raw < min || raw > max) {
+    throw new RangeError(`planGlyphAtlas ${key} must be an integer in ${min}..${max}, got ${safeString(raw) ?? typeof raw}`);
+  }
+  return raw;
+}
+
+function normalizeAtlasPlanGlyph(glyph, index) {
+  let width;
+  let height;
+  if (Array.isArray(glyph)) {
+    width = glyph[0];
+    height = glyph[1];
+  } else if (glyph && typeof glyph === 'object') {
+    width = safeGet(glyph, 'width');
+    height = safeGet(glyph, 'height');
+  } else {
+    throw new TypeError(`planGlyphAtlas glyphs[${index}] must be { width, height } or [width, height]`);
+  }
+  if (typeof width !== 'number' || !Number.isInteger(width) || width < 0 || width > 0xffffffff) {
+    throw new RangeError(`planGlyphAtlas glyphs[${index}].width must be a u32 integer, got ${safeString(width) ?? typeof width}`);
+  }
+  if (typeof height !== 'number' || !Number.isInteger(height) || height < 0 || height > 0xffffffff) {
+    throw new RangeError(`planGlyphAtlas glyphs[${index}].height must be a u32 integer, got ${safeString(height) ?? typeof height}`);
+  }
+  return [width, height];
+}
+
+function normalizeAtlasPlanRequest(request) {
+  if (!request || typeof request !== 'object' || Array.isArray(request)) {
+    throw new TypeError('planGlyphAtlas request must be an object { pageWidth, pageHeight, padding, gap, maxPages, glyphs }');
+  }
+  const pageWidth = readAtlasPlanInteger(request, 'pageWidth', undefined, 1, KERNEL_ATLAS_PLAN_ABI.MAX_DIM, true);
+  const pageHeight = readAtlasPlanInteger(request, 'pageHeight', undefined, 1, KERNEL_ATLAS_PLAN_ABI.MAX_DIM, true);
+  const padding = readAtlasPlanInteger(request, 'padding', 0, 0, KERNEL_ATLAS_PLAN_ABI.MAX_DIM);
+  const gap = readAtlasPlanInteger(request, 'gap', padding, 0, KERNEL_ATLAS_PLAN_ABI.MAX_DIM);
+  const maxPages = readAtlasPlanInteger(request, 'maxPages', 1, 1, 0xffffffff);
+  const rawGlyphs = safeGet(request, 'glyphs');
+  if (!Array.isArray(rawGlyphs)) {
+    throw new TypeError('planGlyphAtlas request requires a glyphs array');
+  }
+  const count = rawGlyphs.length;
+  if (!Number.isInteger(count) || count < 0) {
+    throw new RangeError('planGlyphAtlas glyphs length must be a non-negative integer');
+  }
+  if (count > KERNEL_ATLAS_PLAN_ABI.MAX_GLYPHS) {
+    throw new RangeError(`planGlyphAtlas glyph count ${count} exceeds cap ${KERNEL_ATLAS_PLAN_ABI.MAX_GLYPHS}`);
+  }
+  const glyphs = new Array(count);
+  for (let i = 0; i < count; i += 1) glyphs[i] = normalizeAtlasPlanGlyph(rawGlyphs[i], i);
+  return { pageWidth, pageHeight, padding, gap, maxPages, glyphs };
+}
+
+function canonicalAtlasPlanResult(result, count) {
+  if (!result || typeof result !== 'object' || result.ok !== true) {
+    throw new RangeError('planGlyphAtlas kernel returned no plan (expected { ok: true, ... })');
+  }
+  const pageCount = result.pageCount;
+  const placedCount = result.placedCount;
+  const failedCount = result.failedCount;
+  if (!Number.isInteger(pageCount) || pageCount < 0
+    || !Number.isInteger(placedCount) || placedCount < 0
+    || !Number.isInteger(failedCount) || failedCount < 0
+    || placedCount + failedCount !== count) {
+    throw new RangeError(
+      `planGlyphAtlas kernel returned inconsistent counts (pageCount=${safeString(pageCount)}, placed=${safeString(placedCount)}, failed=${safeString(failedCount)}, expected ${count})`,
+    );
+  }
+  const glyphsRaw = result.glyphs;
+  const pagesRaw = result.pages;
+  if (!Array.isArray(glyphsRaw) || glyphsRaw.length !== count) {
+    throw new RangeError(`planGlyphAtlas kernel returned ${Array.isArray(glyphsRaw) ? glyphsRaw.length : 'no'} glyph records (expected ${count})`);
+  }
+  if (!Array.isArray(pagesRaw) || pagesRaw.length !== pageCount) {
+    throw new RangeError(`planGlyphAtlas kernel returned ${Array.isArray(pagesRaw) ? pagesRaw.length : 'no'} page records (expected ${pageCount})`);
+  }
+  const glyphs = new Array(count);
+  for (let i = 0; i < count; i += 1) {
+    const g = glyphsRaw[i];
+    const pageIndex = safeGet(g, 'pageIndex');
+    const x = safeGet(g, 'x');
+    const y = safeGet(g, 'y');
+    const status = safeGet(g, 'status');
+    if (!Number.isInteger(pageIndex) || pageIndex < 0
+      || !Number.isInteger(x) || x < 0
+      || !Number.isInteger(y) || y < 0
+      || !Number.isInteger(status) || status < 0 || status > 2) {
+      throw new RangeError(`planGlyphAtlas kernel returned a malformed glyph record at index ${i}`);
+    }
+    if (status === KERNEL_ATLAS_PLAN_STATUS.PLACED) {
+      if (pageIndex >= pageCount) {
+        throw new RangeError(`planGlyphAtlas kernel placed glyph ${i} on page ${pageIndex} of ${pageCount}`);
+      }
+    } else if (pageIndex !== 0 || x !== 0 || y !== 0) {
+      throw new RangeError(`planGlyphAtlas kernel failed glyph ${i} must be recorded at (0, 0) on page 0`);
+    }
+    glyphs[i] = {
+      pageIndex,
+      x,
+      y,
+      status,
+      statusName: KERNEL_ATLAS_PLAN_STATUS_NAMES[status],
+      placed: status === KERNEL_ATLAS_PLAN_STATUS.PLACED,
+    };
+  }
+  const pages = new Array(pageCount);
+  for (let i = 0; i < pageCount; i += 1) {
+    const p = pagesRaw[i];
+    const cursorX = safeGet(p, 'cursorX');
+    const cursorY = safeGet(p, 'cursorY');
+    const shelfHeight = safeGet(p, 'shelfHeight');
+    if (!Number.isInteger(cursorX) || cursorX < 0
+      || !Number.isInteger(cursorY) || cursorY < 0
+      || !Number.isInteger(shelfHeight) || shelfHeight < 0) {
+      throw new RangeError(`planGlyphAtlas kernel returned a malformed page record at index ${i}`);
+    }
+    pages[i] = { cursorX, cursorY, shelfHeight };
+  }
+  return { ok: true, pageCount, placedCount, failedCount, glyphs, pages };
+}
+
+function planGlyphAtlasJs(normalized) {
+  const { pageWidth, pageHeight, padding, gap, maxPages, glyphs } = normalized;
+  const placedGlyph = (pageIndex, x, y) => ({
+    pageIndex,
+    x,
+    y,
+    status: KERNEL_ATLAS_PLAN_STATUS.PLACED,
+    statusName: KERNEL_ATLAS_PLAN_STATUS_NAMES[KERNEL_ATLAS_PLAN_STATUS.PLACED],
+    placed: true,
+  });
+  const failedGlyph = (status) => ({
+    pageIndex: 0,
+    x: 0,
+    y: 0,
+    status,
+    statusName: KERNEL_ATLAS_PLAN_STATUS_NAMES[status],
+    placed: false,
+  });
+  if (gap === padding) {
+    // Canonical JS oracle for the production glyph-atlas contract
+    // (gap === padding): createGlyphAtlas + addGlyph with overflowPolicy 'fail'
+    // on a fresh atlas.
+    const atlas = createGlyphAtlas({
+      maxWidth: pageWidth,
+      maxHeight: pageHeight,
+      padding,
+      format: 'r8',
+      maxPages,
+      overflowPolicy: 'fail',
+    });
+    const outGlyphs = new Array(glyphs.length);
+    let placedCount = 0;
+    for (let i = 0; i < glyphs.length; i += 1) {
+      const [width, height] = glyphs[i];
+      const info = atlas.addGlyph({ key: `plan-${i}`, width, height });
+      if (info) {
+        placedCount += 1;
+        outGlyphs[i] = placedGlyph(info.pageIndex, info.x, info.y);
+      } else {
+        const code = atlas.lastError ? atlas.lastError.code : undefined;
+        if (code === ATLAS_ADD_ERROR.GLYPH_TOO_LARGE) {
+          outGlyphs[i] = failedGlyph(KERNEL_ATLAS_PLAN_STATUS.GLYPH_TOO_LARGE);
+        } else if (code === ATLAS_ADD_ERROR.MAX_PAGES) {
+          outGlyphs[i] = failedGlyph(KERNEL_ATLAS_PLAN_STATUS.MAX_PAGES);
+        } else {
+          throw new RangeError(`planGlyphAtlas JS oracle failed with unexpected atlas error ${safeString(code) ?? typeof code}`);
+        }
+      }
+    }
+    const pages = atlas.getPages().map((page) => ({
+      cursorX: page.shelf.cursorX,
+      cursorY: page.shelf.cursorY,
+      shelfHeight: page.shelf.shelfHeight,
+    }));
+    return { ok: true, pageCount: pages.length, placedCount, failedCount: glyphs.length - placedCount, glyphs: outGlyphs, pages };
+  }
+  // Arbitrary gap (kernel-only parameter): the canonical page-surface shelf
+  // allocator with the same fresh-atlas reverse page scan.
+  const surfaces = [];
+  const fitsBlank = (width, height) => padding + width <= pageWidth - padding && padding + height <= pageHeight - padding;
+  const newSurface = () => createGlyphPageSurface({ width: pageWidth, height: pageHeight, format: 'r8', padding, gap });
+  const outGlyphs = new Array(glyphs.length);
+  let placedCount = 0;
+  for (let i = 0; i < glyphs.length; i += 1) {
+    const [width, height] = glyphs[i];
+    if (width === 0 || height === 0) {
+      if (surfaces.length === 0) surfaces.push(newSurface());
+      placedCount += 1;
+      outGlyphs[i] = placedGlyph(surfaces.length - 1, 0, 0);
+      continue;
+    }
+    if (!fitsBlank(width, height)) {
+      outGlyphs[i] = failedGlyph(KERNEL_ATLAS_PLAN_STATUS.GLYPH_TOO_LARGE);
+      continue;
+    }
+    let pageIndex = -1;
+    let spot = null;
+    for (let p = surfaces.length - 1; p >= 0; p -= 1) {
+      const alloc = surfaces[p].alloc(width, height);
+      if (alloc) {
+        pageIndex = p;
+        spot = alloc;
+        break;
+      }
+    }
+    if (!spot && surfaces.length < maxPages) {
+      surfaces.push(newSurface());
+      pageIndex = surfaces.length - 1;
+      spot = surfaces[pageIndex].alloc(width, height);
+      if (!spot) {
+        surfaces.pop();
+        pageIndex = -1;
+      }
+    }
+    if (spot) {
+      placedCount += 1;
+      outGlyphs[i] = placedGlyph(pageIndex, spot.x, spot.y);
+    } else {
+      outGlyphs[i] = failedGlyph(KERNEL_ATLAS_PLAN_STATUS.MAX_PAGES);
+    }
+  }
+  const pages = surfaces.map((surface) => ({
+    cursorX: surface.shelf.cursorX,
+    cursorY: surface.shelf.cursorY,
+    shelfHeight: surface.shelf.shelfHeight,
+  }));
+  return { ok: true, pageCount: pages.length, placedCount, failedCount: glyphs.length - placedCount, glyphs: outGlyphs, pages };
+}
+
+/**
+ * Plan fresh-atlas glyph shelf placements with the feature-detected Rust
+ * `atlas-plan` kernel when an injected source carries the three additive
+ * `fs_atlas_plan*` exports, and with the canonical JS shelf packing oracle
+ * otherwise. The JS `createGlyphAtlas` path stays the production default.
+ *
+ * Request: `{ pageWidth, pageHeight, padding = 0, gap = padding, maxPages = 1,
+ * glyphs: [{ width, height } | [width, height], ...] }`.
+ *
+ * Returns `{ ok: true, pageCount, placedCount, failedCount, glyphs, pages }`
+ * (`glyphs[i] = { pageIndex, x, y, status, statusName, placed }`,
+ * `pages[i] = { cursorX, cursorY, shelfHeight }`); the chosen backend is
+ * exposed as the non-enumerable `backend` property (`'kernel'` | `'js'`).
+ *
+ * Options may carry the kernel source as `kernel` / `atlasPlanKernel` /
+ * `planKernel`, or as `adapter` / `fontCore` / `exports` / `instance` etc.
+ * (feature-detected; a source without the atlas-plan surface falls back to JS).
+ */
+export function planGlyphAtlas(request, options = {}) {
+  const normalized = normalizeAtlasPlanRequest(request);
+  const kernel = resolveAtlasPlanKernel(options);
+  let result;
+  let backend;
+  if (kernel) {
+    result = kernel.plan({
+      pageWidth: normalized.pageWidth,
+      pageHeight: normalized.pageHeight,
+      padding: normalized.padding,
+      gap: normalized.gap,
+      maxPages: normalized.maxPages,
+      glyphs: normalized.glyphs,
+    });
+    backend = GLYPH_ATLAS_PLAN_BACKEND.KERNEL;
+  } else {
+    result = planGlyphAtlasJs(normalized);
+    backend = GLYPH_ATLAS_PLAN_BACKEND.JS;
+  }
+  const plan = canonicalAtlasPlanResult(result, normalized.glyphs.length);
+  Object.defineProperty(plan, 'backend', { value: backend, enumerable: false });
+  return plan;
+}
+
 export function createGlyphAtlas(options = {}) {
   const opts = options && typeof options === 'object' ? options : {};
   const paddingProbe = tryGet(opts, 'padding');
@@ -451,6 +835,11 @@ export function createGlyphAtlas(options = {}) {
   if (overflowPolicy !== 'fail' && overflowPolicy !== 'evict-lru') {
     throw new RangeError(`unknown overflowPolicy "${safeString(overflowPolicy) ?? typeof overflowPolicy}" (expected 'fail' or 'evict-lru')`);
   }
+
+  // M404 RES-1: feature-detect an optional atlas-plan kernel injected through
+  // options (kernel / atlasPlanKernel / adapter / fontCore / exports ...).
+  // Without an atlas-plan surface the atlas stays on the JS shelf packing path.
+  const planKernel = resolveAtlasPlanKernel(opts);
 
   const pages = [];
   const glyphs = new Map();
@@ -1247,6 +1636,26 @@ export function createGlyphAtlas(options = {}) {
       const rec = lookupRecord(key);
       return rec && rec.source ? rec.source : null;
     },
+    /** 是否注入了带 atlas-plan 导出的内核规划器（缺省 false，走 JS shelf 打包）。 */
+    get hasAtlasPlanKernel() {
+      return planKernel !== null;
+    },
+    /**
+     * 用本图集的 maxWidth / maxHeight / padding / maxPages 规划一批新图集字形放置。
+     * 注入了 atlas-plan 内核时走 Rust 内核（fs_atlas_plan），否则走 JS shelf 打包回退；
+     * 纯规划、不修改本图集状态。返回结构与 planGlyphAtlas 一致。
+     */
+    planGlyphs: (glyphs) => planGlyphAtlas(
+      {
+        pageWidth: maxWidth,
+        pageHeight: maxHeight,
+        padding,
+        gap: padding,
+        maxPages,
+        glyphs,
+      },
+      { kernel: planKernel },
+    ),
     /** 将图集页数据按契约暴露给上传层（page 对象引用保持稳定，便于脏矩形跟踪）。 */
     _pagesRef: pages,
   };

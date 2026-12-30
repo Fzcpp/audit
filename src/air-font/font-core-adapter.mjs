@@ -23,10 +23,18 @@
  *   - queries: advanceOf / kernOf / glyphBBox / checkShaping / fillAdvances /
  *     outputPtr -> fs_advance_of / fs_kern_of / fs_glyph_bbox /
  *     fs_check_shaping / fs_fill_advances / fs_output_ptr
+ *   - optional atlas-plan planner (feature-detected; only the default-off
+ *     `atlas-plan` Cargo feature profile build carries the three additive
+ *     `fs_atlas_plan` / `fs_atlas_plan_output_ptr` / `fs_atlas_plan_output_len`
+ *     exports, see `crates/audit-font-shaper/ATLAS_PLAN_ABI.md`):
+ *     hasAtlasPlan / atlasPlanMissing / planAtlas (alias plan_atlas) ->
+ *     fs_atlas_plan; absent on the default 18-export dist, where planAtlas
+ *     fails closed with ATLAS_PLAN_UNAVAILABLE and callers keep the JS path
  *
  * The mission-listed ABI names are also exposed as snake_case aliases
  * (`input_ensure_capacity`, `input_ptr`, `input_capacity`, `parse_face`,
- * `advance_of`, `kern_of`, `glyph_bbox`, `check_shaping`, `fill_advances`).
+ * `advance_of`, `kern_of`, `glyph_bbox`, `check_shaping`, `fill_advances`,
+ * `plan_atlas`).
  *
  * Fail-closed validation:
  *   - all 15 `fs_*` functions must be present and callable, and one memory-like
@@ -152,6 +160,48 @@ export const FONT_CORE_SHAPING = Object.freeze({
   UNSUPPORTED_CONTEXTUAL: 42,
 });
 
+// M404 RES-1: optional `atlas-plan` surface of the font-shaper namespace
+// (default-off Cargo feature of crates/audit-font-shaper; only the
+// `dist-atlas-plan` profile build carries these three additive exports). The
+// default 18-export `dist/audit_font_shaper.wasm` lacks them, so they are
+// feature-detected and never part of the required export list.
+export const FONT_CORE_ATLAS_PLAN_FUNCTIONS = Object.freeze([
+  'fs_atlas_plan',
+  'fs_atlas_plan_output_ptr',
+  'fs_atlas_plan_output_len',
+]);
+
+export const FONT_CORE_ATLAS_PLAN_ABI = Object.freeze({
+  FEATURE: 'atlas-plan',
+  HEADER_WORDS: 3,
+  GLYPH_WORDS: 4,
+  PAGE_WORDS: 3,
+  REQUEST_WORDS_PER_GLYPH: 2,
+  REQUEST_BYTES_PER_GLYPH: 8,
+  MAX_GLYPHS: 1 << 18,
+  MAX_DIM: 0x7fffffff,
+});
+
+export const FONT_CORE_ATLAS_PLAN_STATUS = Object.freeze({
+  PLACED: 0,
+  GLYPH_TOO_LARGE: 1,
+  MAX_PAGES: 2,
+});
+
+export const FONT_CORE_ATLAS_PLAN_STATUS_NAMES = Object.freeze({
+  0: 'placed',
+  1: 'glyph-too-large',
+  2: 'max-pages',
+});
+
+export const FONT_CORE_ATLAS_PLAN_RETURN = Object.freeze({
+  OK: 0,
+  INVALID_PARAMS: -1,
+  TOO_MANY_GLYPHS: -2,
+  INPUT_UNAVAILABLE: -3,
+  ALLOCATION: -4,
+});
+
 export const FONT_CORE_ERROR = Object.freeze({
   INVALID_OPTIONS: 'INVALID_OPTIONS',
   INVALID_SOURCE: 'INVALID_SOURCE',
@@ -180,6 +230,11 @@ export const FONT_CORE_ERROR = Object.freeze({
   GLYPH_BBOX_FAILED: 'GLYPH_BBOX_FAILED',
   CHECK_SHAPING_FAILED: 'CHECK_SHAPING_FAILED',
   FILL_ADVANCES_FAILED: 'FILL_ADVANCES_FAILED',
+  ATLAS_PLAN_UNAVAILABLE: 'ATLAS_PLAN_UNAVAILABLE',
+  ATLAS_PLAN_TOO_MANY_GLYPHS: 'ATLAS_PLAN_TOO_MANY_GLYPHS',
+  ATLAS_PLAN_INPUT_STAGE_FAILED: 'ATLAS_PLAN_INPUT_STAGE_FAILED',
+  ATLAS_PLAN_FAILED: 'ATLAS_PLAN_FAILED',
+  ATLAS_PLAN_INVALID_RESULT: 'ATLAS_PLAN_INVALID_RESULT',
 });
 
 const RESERVED_ERROR_KEYS = new Set([
@@ -246,6 +301,11 @@ const CORE_CODE_MAP = Object.freeze({
   GLYPH_BBOX_FAILED: FONT_CORE_ERROR.GLYPH_BBOX_FAILED,
   CHECK_SHAPING_FAILED: FONT_CORE_ERROR.CHECK_SHAPING_FAILED,
   FILL_ADVANCES_FAILED: FONT_CORE_ERROR.FILL_ADVANCES_FAILED,
+  ATLAS_PLAN_UNAVAILABLE: FONT_CORE_ERROR.ATLAS_PLAN_UNAVAILABLE,
+  ATLAS_PLAN_TOO_MANY_GLYPHS: FONT_CORE_ERROR.ATLAS_PLAN_TOO_MANY_GLYPHS,
+  ATLAS_PLAN_INPUT_STAGE_FAILED: FONT_CORE_ERROR.ATLAS_PLAN_INPUT_STAGE_FAILED,
+  ATLAS_PLAN_FAILED: FONT_CORE_ERROR.ATLAS_PLAN_FAILED,
+  ATLAS_PLAN_INVALID_RESULT: FONT_CORE_ERROR.ATLAS_PLAN_INVALID_RESULT,
 });
 
 function coreFail(key, text, details) {
@@ -973,6 +1033,21 @@ function resolveCoreBinding(options, required) {
   const source = primary.key;
   const exportsObj = primary.exports;
   const fns = readRequiredFunctionMap(exportsObj, source, FONT_CORE_REQUIRED_FUNCTIONS, coreFail, 'core');
+  // M404 RES-1: optional `atlas-plan` surface (default-off Cargo feature). All
+  // three additive exports must be callable; the default dist leaves them
+  // absent, so feature detection keeps the adapter on its JS fallback path and
+  // never requires them.
+  const atlasPlanFns = {};
+  const atlasPlanMissing = [];
+  for (const name of FONT_CORE_ATLAS_PLAN_FUNCTIONS) {
+    const res = readProp(exportsObj, name);
+    if (!res.ok || typeof res.value !== 'function') {
+      atlasPlanMissing.push(name);
+      continue;
+    }
+    atlasPlanFns[name] = res.value;
+  }
+  const atlasPlanAvailable = atlasPlanMissing.length === 0;
 
   const exportsMemoryRes = readProp(exportsObj, 'memory');
   if (!exportsMemoryRes.ok) {
@@ -1029,6 +1104,9 @@ function resolveCoreBinding(options, required) {
     mode: capabilities !== null ? 'unified-core' : 'standalone',
     coreAbiVersion,
     capabilities,
+    atlasPlanAvailable,
+    atlasPlanFns,
+    atlasPlanMissing,
   };
 }
 
@@ -1320,8 +1398,19 @@ export function isFontCoreAdapter(value) {
 }
 
 function buildCoreAdapter(bound) {
-  const { fns, exportsObj, memory, mode, coreAbiVersion, capabilities } = bound;
+  const {
+    fns,
+    exportsObj,
+    memory,
+    mode,
+    coreAbiVersion,
+    capabilities,
+    atlasPlanAvailable,
+    atlasPlanFns,
+    atlasPlanMissing,
+  } = bound;
   const state = { disposed: false };
+  const frozenAtlasPlanMissing = Object.freeze(atlasPlanMissing.slice());
 
   function assertAlive() {
     if (state.disposed) {
@@ -1547,14 +1636,196 @@ function buildCoreAdapter(bound) {
     return (((capabilities >>> 0) & masked) >>> 0) === masked;
   }
 
+  // M404 RES-1: optional `atlas-plan` planner (fresh-atlas shelf packing for
+  // `overflowPolicy: 'fail'`, no preset pages). Feature-detected at binding
+  // time: when the injected exports carry the three additive `fs_atlas_*`
+  // functions the planner stages `glyphCount` LE u32 `[width, height]` pairs in
+  // the shared Font slot, calls `fs_atlas_plan`, and decodes the output word
+  // layout (header, glyph records, page shelf records). When the surface is
+  // absent the adapter keeps its JS fallback path and `planAtlas` fails closed
+  // with `ATLAS_PLAN_UNAVAILABLE`.
+  function invokeOptional(name, fn, args) {
+    try {
+      return fn.apply(exportsObj, args);
+    } catch (error) {
+      coreFail('EXPORT_CALL_FAILED', `${name}() threw: ${errorText(error)}`, { exportName: name, cause: error });
+      return undefined;
+    }
+  }
+
+  function normalizeAtlasPlanInteger(value, label, min, max) {
+    if (typeof value !== 'number' || !Number.isInteger(value) || value < min || value > max) {
+      coreFail('INVALID_ARGUMENT', `atlas plan ${label} must be an integer in ${min}..${max}, got ${describeValue(value)}`, { label });
+    }
+    return value;
+  }
+
+  function readAtlasPlanOption(request, key, fallback, min, max) {
+    const res = readProp(request, key);
+    if (!res.ok) {
+      coreFail('INVALID_ARGUMENT', `atlas plan ${key} getter threw: ${errorText(res.error)}`, { label: key, cause: res.error });
+    }
+    if (res.value === undefined) return fallback;
+    return normalizeAtlasPlanInteger(res.value, key, min, max);
+  }
+
+  function normalizeAtlasPlanGlyph(glyph, index) {
+    let width;
+    let height;
+    if (Array.isArray(glyph)) {
+      const widthRes = readProp(glyph, 0);
+      const heightRes = readProp(glyph, 1);
+      if (!widthRes.ok || !heightRes.ok) {
+        coreFail('INVALID_ARGUMENT', `atlas plan glyphs[${index}] must be readable`, { index });
+      }
+      width = widthRes.value;
+      height = heightRes.value;
+    } else if (isObjectLike(glyph)) {
+      const widthRes = readProp(glyph, 'width');
+      const heightRes = readProp(glyph, 'height');
+      if (!widthRes.ok || !heightRes.ok) {
+        coreFail('INVALID_ARGUMENT', `atlas plan glyphs[${index}] width/height must be readable`, { index });
+      }
+      width = widthRes.value;
+      height = heightRes.value;
+    } else {
+      coreFail('INVALID_ARGUMENT', `atlas plan glyphs[${index}] must be { width, height } or [width, height]`, { index });
+    }
+    return [
+      normalizeAtlasPlanInteger(width, `glyphs[${index}].width`, 0, MAX_U32),
+      normalizeAtlasPlanInteger(height, `glyphs[${index}].height`, 0, MAX_U32),
+    ];
+  }
+
+  function planAtlas(request) {
+    assertAlive();
+    if (!atlasPlanAvailable) {
+      coreFail('ATLAS_PLAN_UNAVAILABLE', `injected font-shaper exports lack the atlas-plan surface (${atlasPlanMissing.join(', ')}); build crates/audit-font-shaper with --features atlas-plan`, {
+        missing: frozenAtlasPlanMissing,
+        required: FONT_CORE_ATLAS_PLAN_FUNCTIONS,
+      });
+    }
+    if (!isObjectLike(request) || Array.isArray(request) || ArrayBuffer.isView(request)) {
+      coreFail('INVALID_ARGUMENT', `atlas plan request must be an object, got ${describeValue(request)}`, { argument: 'request' });
+    }
+    const pageWidth = readAtlasPlanOption(request, 'pageWidth', undefined, 1, FONT_CORE_ATLAS_PLAN_ABI.MAX_DIM);
+    const pageHeight = readAtlasPlanOption(request, 'pageHeight', undefined, 1, FONT_CORE_ATLAS_PLAN_ABI.MAX_DIM);
+    if (pageWidth === undefined || pageHeight === undefined) {
+      coreFail('INVALID_ARGUMENT', 'atlas plan request requires pageWidth and pageHeight', { argument: 'pageWidth' });
+    }
+    const padding = readAtlasPlanOption(request, 'padding', 0, 0, FONT_CORE_ATLAS_PLAN_ABI.MAX_DIM);
+    const gap = readAtlasPlanOption(request, 'gap', padding, 0, FONT_CORE_ATLAS_PLAN_ABI.MAX_DIM);
+    const maxPages = readAtlasPlanOption(request, 'maxPages', 1, 1, MAX_U32);
+    const glyphsRes = readProp(request, 'glyphs');
+    if (!glyphsRes.ok || !Array.isArray(glyphsRes.value)) {
+      coreFail('INVALID_ARGUMENT', 'atlas plan request requires a glyphs array', { argument: 'glyphs' });
+    }
+    const glyphsRaw = glyphsRes.value;
+    const count = glyphsRaw.length;
+    if (!Number.isInteger(count) || count < 0) {
+      coreFail('INVALID_ARGUMENT', 'atlas plan glyphs length must be a non-negative integer', { argument: 'glyphs' });
+    }
+    if (count > FONT_CORE_ATLAS_PLAN_ABI.MAX_GLYPHS) {
+      coreFail('ATLAS_PLAN_TOO_MANY_GLYPHS', `atlas plan glyph count ${count} exceeds cap ${FONT_CORE_ATLAS_PLAN_ABI.MAX_GLYPHS}`, {
+        count,
+        max: FONT_CORE_ATLAS_PLAN_ABI.MAX_GLYPHS,
+      });
+    }
+    const sizes = new Array(count);
+    for (let i = 0; i < count; i += 1) sizes[i] = normalizeAtlasPlanGlyph(glyphsRaw[i], i);
+
+    if (count > 0) {
+      const byteLength = count * FONT_CORE_ATLAS_PLAN_ABI.REQUEST_BYTES_PER_GLYPH;
+      const { ptr } = ensureInputCapacityInternal(byteLength);
+      const buffer = assertCoreMemoryRange(memory, ptr, byteLength, 'atlas-plan input', 4);
+      const dv = new DataView(buffer, ptr, byteLength);
+      for (let i = 0; i < count; i += 1) {
+        dv.setUint32(i * 8, sizes[i][0] >>> 0, true);
+        dv.setUint32(i * 8 + 4, sizes[i][1] >>> 0, true);
+      }
+    }
+
+    const rawStatus = invokeOptional('fs_atlas_plan', atlasPlanFns.fs_atlas_plan, [pageWidth, pageHeight, padding, gap, maxPages, count]);
+    const status = toI32Result(rawStatus, 'fs_atlas_plan');
+    if (status !== FONT_CORE_ATLAS_PLAN_RETURN.OK) {
+      if (status === FONT_CORE_ATLAS_PLAN_RETURN.INVALID_PARAMS) {
+        coreFail('INVALID_ARGUMENT', `fs_atlas_plan rejected the planning parameters (native ${status})`, {
+          nativeCode: status, pageWidth, pageHeight, padding, gap, maxPages,
+        });
+      }
+      if (status === FONT_CORE_ATLAS_PLAN_RETURN.TOO_MANY_GLYPHS) {
+        coreFail('ATLAS_PLAN_TOO_MANY_GLYPHS', `fs_atlas_plan rejected the glyph count ${count} (native ${status})`, { nativeCode: status, count });
+      }
+      if (status === FONT_CORE_ATLAS_PLAN_RETURN.INPUT_UNAVAILABLE) {
+        coreFail('ATLAS_PLAN_INPUT_STAGE_FAILED', `fs_atlas_plan could not read the staged request (native ${status})`, {
+          nativeCode: status, byteLength: count * FONT_CORE_ATLAS_PLAN_ABI.REQUEST_BYTES_PER_GLYPH,
+        });
+      }
+      coreFail('ATLAS_PLAN_FAILED', `fs_atlas_plan failed closed with status ${status}`, { nativeCode: status });
+    }
+
+    const outputLen = toU32Result(invokeOptional('fs_atlas_plan_output_len', atlasPlanFns.fs_atlas_plan_output_len, []), 'fs_atlas_plan_output_len');
+    if (outputLen < FONT_CORE_ATLAS_PLAN_ABI.HEADER_WORDS) {
+      coreFail('ATLAS_PLAN_INVALID_RESULT', `fs_atlas_plan output has ${outputLen} words (expected at least ${FONT_CORE_ATLAS_PLAN_ABI.HEADER_WORDS})`, { outputLen });
+    }
+    const outputPtr = toU32Result(invokeOptional('fs_atlas_plan_output_ptr', atlasPlanFns.fs_atlas_plan_output_ptr, []), 'fs_atlas_plan_output_ptr');
+    const outBuffer = assertCoreMemoryRange(memory, outputPtr, outputLen * 4, 'atlas-plan output', 4);
+    const words = new Uint32Array(outBuffer, outputPtr, outputLen);
+    const pageCount = words[0];
+    const placedCount = words[1];
+    const failedCount = words[2];
+    if (placedCount + failedCount !== count) {
+      coreFail('ATLAS_PLAN_INVALID_RESULT', `fs_atlas_plan header counts ${placedCount}+${failedCount} do not match glyph count ${count}`, { placedCount, failedCount, count });
+    }
+    const expectedWords = FONT_CORE_ATLAS_PLAN_ABI.HEADER_WORDS
+      + count * FONT_CORE_ATLAS_PLAN_ABI.GLYPH_WORDS
+      + pageCount * FONT_CORE_ATLAS_PLAN_ABI.PAGE_WORDS;
+    if (outputLen !== expectedWords) {
+      coreFail('ATLAS_PLAN_INVALID_RESULT', `fs_atlas_plan output has ${outputLen} words (expected ${expectedWords})`, { outputLen, expectedWords, pageCount, count });
+    }
+    const glyphs = new Array(count);
+    let offset = FONT_CORE_ATLAS_PLAN_ABI.HEADER_WORDS;
+    for (let i = 0; i < count; i += 1) {
+      const statusWord = words[offset + 3];
+      const statusName = FONT_CORE_ATLAS_PLAN_STATUS_NAMES[statusWord];
+      if (statusName === undefined) {
+        coreFail('ATLAS_PLAN_INVALID_RESULT', `fs_atlas_plan glyph ${i} has unknown status ${statusWord}`, { index: i, status: statusWord });
+      }
+      glyphs[i] = {
+        pageIndex: words[offset],
+        x: words[offset + 1],
+        y: words[offset + 2],
+        status: statusWord,
+        statusName,
+        placed: statusWord === FONT_CORE_ATLAS_PLAN_STATUS.PLACED,
+      };
+      offset += FONT_CORE_ATLAS_PLAN_ABI.GLYPH_WORDS;
+    }
+    const pages = new Array(pageCount);
+    for (let i = 0; i < pageCount; i += 1) {
+      pages[i] = {
+        cursorX: words[offset],
+        cursorY: words[offset + 1],
+        shelfHeight: words[offset + 2],
+      };
+      offset += FONT_CORE_ATLAS_PLAN_ABI.PAGE_WORDS;
+    }
+    return { ok: true, pageCount, placedCount, failedCount, glyphs, pages };
+  }
+
   function describe() {
-    return Object.freeze({
+    const info = {
       mode,
       namespace: FONT_CORE_NAMESPACE,
       coreAbiVersion,
       capabilities,
       disposed: state.disposed,
-    });
+    };
+    // Non-enumerable so the pinned 5-key describe() shape stays intact for
+    // exact-shape consumers while callers can still probe the optional
+    // atlas-plan surface.
+    Object.defineProperty(info, 'atlasPlanAvailable', { value: atlasPlanAvailable, enumerable: false });
+    return Object.freeze(info);
   }
 
   function dispose() {
@@ -1601,6 +1872,10 @@ function buildCoreAdapter(bound) {
     fillAdvances,
     fill_advances: fillAdvances,
     outputPtr,
+    get hasAtlasPlan() { return atlasPlanAvailable; },
+    get atlasPlanMissing() { return frozenAtlasPlanMissing; },
+    planAtlas,
+    plan_atlas: planAtlas,
   };
   Object.freeze(adapter);
   ADAPTER_INSTANCES.add(adapter);
@@ -1953,6 +2228,8 @@ function readRawFloat32(memory, pointer, count) {
 export const FONT_ADAPTER_INTERNALS = Object.freeze({
   REQUIRED_FUNCTIONS: FONT_CORE_REQUIRED_FUNCTIONS,
   REQUIRED_EXPORTS: FONT_CORE_REQUIRED_EXPORTS,
+  ATLAS_PLAN_FUNCTIONS: FONT_CORE_ATLAS_PLAN_FUNCTIONS,
+  ATLAS_PLAN_ABI: FONT_CORE_ATLAS_PLAN_ABI,
   validateExportsPresenceLenient,
   createShaperFsAccess,
   createAuthorityFsAccess,
