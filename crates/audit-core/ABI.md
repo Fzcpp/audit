@@ -408,17 +408,27 @@ no `--expect-file` override is needed).
 
 ## 9. Provenance and limitations
 
-- Committed `dist/audit_core.wasm` (M267 rebuild): **1730941 B**, sha256
-  `9206717df4954e85e699e628ff76ceb2cf7c2c81cb1a963e8f39adb6de964d67`,
+- Committed `dist/audit_core.wasm` (M295 rebuild): **1760881 B**, sha256
+  `82c23aceefa63877f19ab55e6b5261a67466921867f755e12c628632a4c376fc`,
   0 imports, 1 memory, 112 exports = the 109 function exports above +
   `memory` + `__data_end` + `__heap_base`; `air_core_abi_version() == 1`,
-  `air_core_capabilities() == 0x7e`. Rebuilt deterministically by M267
+  `air_core_capabilities() == 0x7e`. Rebuilt deterministically by M295
   together with `dist-v2` and `dist-v3` from the current merged kernels
+  (M271 layout kernel text gaps: soft-hyphen line-end, text-align justify,
+  ellipsis provider-glyph contract; M272 style kernel facade gap closure +
+  fail-closed gridStyle alignment; M268 render-plan S2c text decorations,
+  selection highlights, ellipsis contract and text-gradient fill; M295 also
+  added the `contract.rs` path include to `audit-anim-kernel` for the M272
+  `values.rs` `crate::contract::*` lookups and rebuilt its standalone dist;
+  the render-plan namespace still exports 43 `air_render_*` functions under
+  v1, 52 under v2 and 55 under v3; export surface unchanged; previous M267
+  build: 1730941 B /
+  `9206717df4954e85e699e628ff76ceb2cf7c2c81cb1a963e8f39adb6de964d67`). The
+  M267 rebuild carried the merged kernels
   (M262 render-plan S2a: mirror reattach contract, halo semantics and
   feature-gated `cfg(abi-v2)` clip-shape attachment to pseudo / text /
-  descendant items via `WalkCtx.inherited_clip_shape`; the render-plan
-  namespace still exports 43 `air_render_*` functions under v1, 52 under v2
-  and 55 under v3; export surface unchanged; previous M261 build: 1730856 B /
+  descendant items via `WalkCtx.inherited_clip_shape`; previous M261 build:
+  1730856 B /
   `519d0740db0b91c26c6ffaf2597ce0c5c140bf340e19d19700493fc1be9c67ba`). The
   M261 rebuild carried the merged kernels
   (M258 render-plan pseudo-element slice: node kind 2 `::before`/`::after`,
@@ -494,13 +504,13 @@ no `--expect-file` override is needed).
   `688341291553b3ba0c4e237476a4679d1273a7249cdf460030260bff1fa7d673`;
   M116 build: 1498628 B /
   `087db090b399dc4b368be3c86f0be1c3a5ded6f58da604a28a1af5c3355cfd03`).
-- Committed `dist/audit_core.wasm.br`: **469102 B**, sha256
-  `61d3a09b81f8785c876f6cf8fab4aa4ed6d83798b0017a8b45236bef0c4a0eb8`
-  (brotli quality 11 / lgwin 22 / generic, ratio 0.271 vs the 1730941 B
+- Committed `dist/audit_core.wasm.br`: **478937 B**, sha256
+  `90effde6f71741fdad5f20c89433e71c3964866c1cc19acd322a988f0f468b8f`
+  (brotli quality 11 / lgwin 22 / generic, ratio 0.272 vs the 1760881 B
   raw wasm; the twin first committed in M173, refreshed by M179, refreshed
   by M195, refreshed by M227, refreshed by M224, refreshed by M234,
-  refreshed by M239, refreshed by M244, refreshed by M251, refreshed by M257, refreshed by M261 and refreshed by M267 together with the wasm above;
-  previous M261 twin: 469817 B / `b4d39954…`; previous M257 twin: 466548 B / `28870d22…`; previous M251 twin: 464285 B / `db4c3a50…`; previous M244 twin: 462449 B / `36c3c4bb…`; previous M239 twin: 449732 B /
+  refreshed by M239, refreshed by M244, refreshed by M251, refreshed by M257, refreshed by M261, refreshed by M267 and refreshed by M295 together with the wasm above;
+  previous M267 twin: 469102 B / `61d3a09b…`; previous M261 twin: 469817 B / `b4d39954…`; previous M257 twin: 466548 B / `28870d22…`; previous M251 twin: 464285 B / `db4c3a50…`; previous M244 twin: 462449 B / `36c3c4bb…`; previous M239 twin: 449732 B /
   `32deb9e8a402a9b26009e3afc7bc51dd39d88ad0afc1371150a3e849e9d5a67d`;
   previous M234 twin: 436546 B /
   `8c45dc8111bd6a7499428c0808a131a24aab4220e18349eaffcc40d74239982b`;
@@ -517,12 +527,23 @@ no `--expect-file` override is needed).
   byte-level compressed copy of the wasm above.
 - Size and sha256 are provenance only; no size budget is asserted by tests
   or scripts.
-- **Core ABI v2 artifact (M211, refreshed by M227, refreshed by M224, refreshed by M234, refreshed by M239, refreshed by M244, refreshed by M251, refreshed by M257, refreshed by M261, refreshed by M267), `crates/audit-core/dist-v2/`**:
-  - `dist-v2/audit_core.wasm`: **2304056 B**, sha256
-    `f27cdc9ad9d0c3b07fe2a19fcf2b2ac247c1d209ba9f18155be610ad2dc85c94`,
+- **Core ABI v2 artifact (M211, refreshed by M227, refreshed by M224, refreshed by M234, refreshed by M239, refreshed by M244, refreshed by M251, refreshed by M257, refreshed by M261, refreshed by M267, refreshed by M295), `crates/audit-core/dist-v2/`**:
+  - `dist-v2/audit_core.wasm`: **2338256 B**, sha256
+    `51b91d5172ae213d2148aa63eb1d52d0da9a63ad5e6ebf307fba907f2ac0510d`,
     0 imports, 1 memory, 159 exports = the 156 function exports of §10 +
     `memory` + `__data_end` + `__heap_base`; `air_core_abi_version() == 2`,
-    `air_core_capabilities() == 0xffe`. Rebuilt deterministically by M267 via
+    `air_core_capabilities() == 0xffe`. Rebuilt deterministically by M295 via
+    `node crates/audit-core/scripts/build-wasm.mjs --abi 2 --deterministic`
+    (two fresh-target offline `--locked` builds byte-identical, both sha256
+    `51b91d5172ae213d2148aa63eb1d52d0da9a63ad5e6ebf307fba907f2ac0510d`)
+    together with `dist`/`dist-v3` from the current merged kernels
+    (M271 layout text gaps, M272 style facade gap closure + fail-closed
+    gridStyle alignment, M268 render-plan S2c text decorations/selection/
+    ellipsis/text-gradient; render-plan still 52 `air_render_*` functions;
+    export surface unchanged: 159 / 156 / ABI 2 / 0xffe; previous M267
+    build: 2304056 B /
+    `f27cdc9ad9d0c3b07fe2a19fcf2b2ac247c1d209ba9f18155be610ad2dc85c94`). The
+    previous M267 rebuild was via
     `node crates/audit-core/scripts/build-wasm.mjs --abi 2 --deterministic`
     (two fresh-target offline `--locked` builds byte-identical, both sha256
     `f27cdc9ad9d0c3b07fe2a19fcf2b2ac247c1d209ba9f18155be610ad2dc85c94`)
@@ -570,10 +591,10 @@ no `--expect-file` override is needed).
     linking `audit-hit-kernel` (`wasm-abi`), `audit-svg-kernel`
     (`wasm-abi` + `core-embed`), `audit-anim-kernel` (`wasm-abi`) and the
     layout / render-plan `abi-v2` features.
-  - `dist-v2/audit_core.wasm.br`: **580357 B**, sha256
-    `e939188a561a4e19f2e18655c27e065dd131581276058932775886d56534690f`
-    (brotli quality 11 / lgwin 22 / generic, ratio 0.2519 vs the 2304056 B
-    raw wasm; previous M261 twin: 578022 B / `1d16dd7d…`; previous M257 twin: 575349 B / `df3fb8fc…`; previous M251 twin: 572942 B / `b39208a3…`; previous M244 twin: 573037 B / `10e6a689…`; previous M239 twin: 558910 B /
+  - `dist-v2/audit_core.wasm.br`: **589053 B**, sha256
+    `0c187dd8eac9779bd1a02e8917b83a0a96d37d5dd60f03e764151e502db106e2`
+    (brotli quality 11 / lgwin 22 / generic, ratio 0.2519 vs the 2338256 B
+    raw wasm; previous M267 twin: 580357 B / `e939188a…`; previous M261 twin: 578022 B / `1d16dd7d…`; previous M257 twin: 575349 B / `df3fb8fc…`; previous M251 twin: 572942 B / `b39208a3…`; previous M244 twin: 573037 B / `10e6a689…`; previous M239 twin: 558910 B /
     `3ade25dd81cf7f4610e9deb4a9752bfc810af0c5035be776c46e267c6e6ab11b`;
     previous M234 twin: 553761 B /
     `2a9759808cf5144560c81c75c091e8ab008d01de9cde7beb744c984f7a8610c5`;
@@ -586,12 +607,13 @@ no `--expect-file` override is needed).
     `dist-v2/audit_core.wasm`; `test/air-core-gate/core-v2-dist-pin.test.mjs`
     pins presence, round-trip in `auto` and `required` modes, the manifest,
     the live ABI probe and the CLI gates.
-  - The committed v1 artifact `dist/audit_core.wasm` (1730941 B, sha256
-    `9206717df4954e85e699e628ff76ceb2cf7c2c81cb1a963e8f39adb6de964d67`)
-    and its twin `dist/audit_core.wasm.br` (469102 B, sha256
-    `61d3a09b81f8785c876f6cf8fab4aa4ed6d83798b0017a8b45236bef0c4a0eb8`)
-    were rebuilt together with the v2 and v3 artifacts by M267 (M261
-    previously at 1730856 B / `519d0740…` and 469817 B / `b4d39954…`;
+  - The committed v1 artifact `dist/audit_core.wasm` (1760881 B, sha256
+    `82c23aceefa63877f19ab55e6b5261a67466921867f755e12c628632a4c376fc`)
+    and its twin `dist/audit_core.wasm.br` (478937 B, sha256
+    `90effde6f71741fdad5f20c89433e71c3964866c1cc19acd322a988f0f468b8f`)
+    were rebuilt together with the v2 and v3 artifacts by M295 (M267
+    previously at 1730941 B / `9206717d…` and 469102 B / `61d3a09b…`;
+    M261 previously at 1730856 B / `519d0740…` and 469817 B / `b4d39954…`;
     M257 previously at 1722438 B / `133a6637…` and 466548 B / `28870d22…`;
     M251 previously at 1712640 B / `3ce31d8c…` and 464285 B / `db4c3a50…`;
     M244 previously at 1707811 B / `a75d7d16…` and 462449 B / `36c3c4bb…`;
@@ -808,23 +830,27 @@ node tools/wasm-pack/pack-wasm-br.mjs --core --in crates/audit-core/dist-v2/audi
 
 Committed `dist-v2/audit_core.wasm` (M211, refreshed by M227, refreshed by
 M224, refreshed by M234, refreshed by M239, refreshed by M244, refreshed by
-M251, refreshed by M257, refreshed by M261, refreshed by M267): **2304056 B**, sha256
-`f27cdc9ad9d0c3b07fe2a19fcf2b2ac247c1d209ba9f18155be610ad2dc85c94`,
+M251, refreshed by M257, refreshed by M261, refreshed by M267, refreshed by
+M295): **2338256 B**, sha256
+`51b91d5172ae213d2148aa63eb1d52d0da9a63ad5e6ebf307fba907f2ac0510d`,
 0 imports, 1 memory, 159 exports (156 functions + 3 linker exports),
 `air_core_abi_version() == 2`, `air_core_capabilities() == 0xffe`;
 deterministic two-build rebuild via `build-wasm.mjs --abi 2 --deterministic`
-(both builds byte-identical) from the current merged kernels (M262
-render-plan S2a mirror/halo/clip-shape attachment; render-plan still 52
-`air_render_*`).
-`dist-v2/audit_core.wasm.br`: **580357 B**,
-sha256 `e939188a561a4e19f2e18655c27e065dd131581276058932775886d56534690f`
+(both builds byte-identical) from the current merged kernels (M271 layout
+text gaps, M272 style facade gap closure + fail-closed gridStyle alignment,
+M268 render-plan S2c text decorations/selection/ellipsis/text-gradient;
+render-plan still 52 `air_render_*`; previous M267 build: 2304056 B, sha256
+`f27cdc9ad9d0c3b07fe2a19fcf2b2ac247c1d209ba9f18155be610ad2dc85c94`).
+`dist-v2/audit_core.wasm.br`: **589053 B**,
+sha256 `0c187dd8eac9779bd1a02e8917b83a0a96d37d5dd60f03e764151e502db106e2`
 (brotli quality 11 / lgwin 22 / generic, ratio 0.2519), with manifest
 `dist-v2/wasm-core-pack.manifest.json` (schema `audit-wasm-core-pack/1`).
-The committed v1 `dist/audit_core.wasm` (1730941 B, sha256
-`9206717df4954e85e699e628ff76ceb2cf7c2c81cb1a963e8f39adb6de964d67`) and its
-twin (469102 B, sha256
-`61d3a09b81f8785c876f6cf8fab4aa4ed6d83798b0017a8b45236bef0c4a0eb8`) were
-rebuilt together with the v2 and v3 artifacts by M267 (M261 previously at
+The committed v1 `dist/audit_core.wasm` (1760881 B, sha256
+`82c23aceefa63877f19ab55e6b5261a67466921867f755e12c628632a4c376fc`) and its
+twin (478937 B, sha256
+`90effde6f71741fdad5f20c89433e71c3964866c1cc19acd322a988f0f468b8f`) were
+rebuilt together with the v2 and v3 artifacts by M295 (M267 previously at
+1730941 B / `9206717d…` and 469102 B / `61d3a09b…`; M261 previously at
 1730856 B / `519d0740…` and 469817 B / `b4d39954…`; M257 previously at
 1722438 B / `133a6637…` and 466548 B / `28870d22…`; M251 previously at
 1712640 B / `3ce31d8c…` and 464285 B / `db4c3a50…`; M244 previously at
@@ -1109,19 +1135,24 @@ node tools/air-core-gate/check-core.mjs crates/audit-core/dist-v3/audit_core.was
 node tools/wasm-pack/pack-wasm-br.mjs --core --in crates/audit-core/dist-v3/audit_core.wasm --out crates/audit-core/dist-v3
 ```
 
-Committed `dist-v3/audit_core.wasm` (M251, refreshed by M257, refreshed by M261, refreshed by M267, refreshed by M289): **2349561 B**, sha256
-`2ab359ec7c80425327aab2b6cabce429c211467a15e5ebabc26ed69dbca2e6d5`, 0 imports, 1 memory, 178 exports (175 functions + 3 linker
+Committed `dist-v3/audit_core.wasm` (M251, refreshed by M257, refreshed by M261, refreshed by M267, refreshed by M289, refreshed by M295): **2383881 B**, sha256
+`54f6bb56f400b9f7fd719a277db02bdb28405486753887cf4bd9e2098c28d474`, 0 imports, 1 memory, 178 exports (175 functions + 3 linker
 exports), `air_core_abi_version() == 3`, `air_core_capabilities() ==
 0x1ffe`; deterministic two-build rebuild via `build-wasm.mjs --abi 3
 --deterministic` (both builds byte-identical) from the current merged
-kernels (M289 `audit-style-kernel/content-info` enabled in `abi-v3`:
-style 20 `air_style_*` functions incl. the 3 optional content-info
+kernels (M271 layout text gaps, M272 style facade gap closure + fail-closed
+gridStyle alignment, M268 render-plan S2c text decorations/selection/
+ellipsis/text-gradient; `audit-style-kernel/content-info` enabled in
+`abi-v3`: style 20 `air_style_*` functions incl. the 3 optional content-info
 exports; render-plan still 55 `air_render_*` functions under `abi-v3`).
 `dist-v3/audit_core.wasm.br`:
-**589652 B**, sha256 `5a99cf828723844b4f9e48534b4ca0a8a643d65cbe350821cb606b7f1dd8a97c` (brotli quality 11 / lgwin 22
-/ generic, ratio 0.2510), with manifest
+**599633 B**, sha256 `64765230aca5fdf68d87264ffb14755203b0b84718fee4a0871801b80a661fa5` (brotli quality 11 / lgwin 22
+/ generic, ratio 0.2515), with manifest
 `dist-v3/wasm-core-pack.manifest.json` (schema
-`audit-wasm-core-pack/1`). Previous M267 build: 2326951 B / sha256
+`audit-wasm-core-pack/1`). Previous M289 build: 2349561 B / sha256
+`2ab359ec7c80425327aab2b6cabce429c211467a15e5ebabc26ed69dbca2e6d5`
+(twin 589652 B / `5a99cf828723844b4f9e48534b4ca0a8a643d65cbe350821cb606b7f1dd8a97c`).
+Previous M267 build: 2326951 B / sha256
 `08e479625079879b3a1414debc7ed0f6fccea2fc8e9e543b7992b7ad7a8bddc4`
 (twin 586232 B / `17eb4d0f4af15e6857e474c2c61145f9068ddcc2374651075de56a944d236bce`).
 Previous M261 build: 2325915 B / sha256

@@ -28,6 +28,12 @@
 // (mirror reattach contract, halo semantics and feature-gated cfg(abi-v2)
 // clip-shape attachment to pseudo/text/descendant items; render stays 52
 // `air_render_*`): no export drift (159 / 156 / ABI 2 / 0xffe).
+// M295 rebuilt all three profiles deterministically against the current
+// base kernels (M271 layout text gaps, M272 style facade gap closure +
+// fail-closed gridStyle alignment, after adding the audit-anim-kernel
+// `contract.rs` path include for the M272 values.rs `crate::contract::*`
+// lookups; render stays 52 `air_render_*`): no export drift (159 / 156 /
+// ABI 2 / 0xffe).
 // The committed v1
 // dist/ artifact stays the default profile (112 exports / 109 functions /
 // ABI 1 / caps 0x7e; M227, M224, M234, M239, M244, M251, M257, M261 and

@@ -21,6 +21,13 @@
 // clip-shape attachment to pseudo/text/descendant items via
 // WalkCtx.inherited_clip_shape): export surfaces again unchanged
 // (render-plan 43 / 52 / 55 under v1/v2/v3).
+// M295 rebuilt all three profiles against the current base kernels (M271
+// layout text gaps justify/ellipsis/soft-hyphen, M272 style facade gap
+// closure + fail-closed gridStyle alignment, after adding the
+// audit-anim-kernel `contract.rs` path include for the M272 values.rs
+// `crate::contract::*` lookups): export surfaces again unchanged
+// (v1 112 / abi 1 / 0x7e; v2 159 / 156 / abi 2 / 0xffe; v3 178 = 175
+// functions incl. the 3 content-info exports / abi 3 / 0x1ffe).
 // M289 enables `audit-style-kernel/content-info` inside core `abi-v3`: the 3
 // `air_style_content_*` exports are a tolerated optional additive group
 // (base 172 functions / 175 exports OR full trio 175 functions / 178

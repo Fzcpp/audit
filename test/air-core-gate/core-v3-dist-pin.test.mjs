@@ -27,6 +27,12 @@
 // feature-gated cfg(abi-v2) clip-shape attachment to pseudo/text/descendant
 // items via WalkCtx.inherited_clip_shape; render stays 55 `air_render_*`
 // under `abi-v3`): no export drift (175 / 172 / ABI 3 / 0x1ffe).
+// M295 rebuilt all three profiles deterministically against the current
+// base kernels (M271 layout text gaps justify/ellipsis/soft-hyphen, M272
+// style facade gap closure + fail-closed gridStyle alignment, after adding
+// the audit-anim-kernel `contract.rs` path include for the M272 values.rs
+// `crate::contract::*` lookups): dist-v3 keeps the full content-info trio
+// (178 exports / 175 functions / style 20 / ABI 3 / 0x1ffe).
 //
 // `tools/air-core-gate/core-gate.mjs` and `src/air-kernel-core/core-loader.mjs`
 // pin the same 175-export v3 surface, so the real-artifact gate evaluations

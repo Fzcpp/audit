@@ -26,8 +26,14 @@
 //   `air_render_*`), and by M267 against the M262 render-plan S2a kernel
 //   (mirror reattach contract, halo semantics and feature-gated cfg(abi-v2)
 //   clip-shape attachment to pseudo/text/descendant items via
-//   WalkCtx.inherited_clip_shape; render still 43 `air_render_*` —
-//   size/sha are provenance in README/ABI/manifest, not pinned here).
+//   WalkCtx.inherited_clip_shape; render still 43 `air_render_*`), and by
+//   M295 against the current base kernels (M271 layout soft-hyphen line-end
+//   / text-align justify / ellipsis provider-glyph contract, M272 style
+//   facade gap closure + fail-closed gridStyle alignment; required adding
+//   the audit-anim-kernel `contract.rs` path include for the M272
+//   values.rs `crate::contract::*` lookups). Export surface stays 112 /
+//   abi 1 / 0x7e — size/sha are provenance in README/ABI/manifest, not
+//   pinned here).
 //
 // The static pass proves the byte-level structure (magic/version, zero
 // imports, single memory32, exact 112-export pin, section order / index
