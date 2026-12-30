@@ -1816,6 +1816,48 @@ function buildLonghandMap(sortedWinners, lookup, rawCustom) {
   return { longhands, resetLonghands };
 }
 
+// M479: whether a border shorthand value carries an explicit width token
+// (`thin`/`medium`/`thick` or a length); mirrors values::expand_border's
+// token grammar.
+function borderShorthandHasExplicitWidth(value) {
+  let tokens;
+  try {
+    tokens = splitValueTokens(String(value));
+  } catch (_e) {
+    return false;
+  }
+  if (!Array.isArray(tokens)) return false;
+  for (const tok of tokens) {
+    const low = String(tok).trim().toLowerCase();
+    if (low === '') continue;
+    if (BORDER_WIDTH_KEYWORDS[low] !== undefined) return true;
+    const len = parseLengthMemo(low);
+    if (len && len.unit !== 'auto' && len.unit !== 'none') return true;
+  }
+  return false;
+}
+
+// M479: CSS 2.1 computed border-width for one side — true when the side style
+// is none/hidden and its width was not explicitly declared (longhand,
+// border-width, or a border shorthand with an explicit width token).
+function borderWidthNoneZeroed(effective, longhands, prop) {
+  const side = prop.slice('border-'.length, -'-width'.length);
+  const styleRaw = effective.get(`border-${side}-style`) !== undefined
+    ? effective.get(`border-${side}-style`)
+    : effective.get('border-style');
+  const style = typeof styleRaw === 'string' ? styleRaw.trim().toLowerCase() : 'none';
+  if (style !== 'none' && style !== 'hidden') return false;
+  const info = longhands.get(prop);
+  const decl = info && info.decl ? info.decl : null;
+  if (!decl) return true;
+  const declProp = decl.prop;
+  if (declProp === prop || declProp === 'border-width') return false;
+  if (declProp === 'border' || declProp === `border-${side}`) {
+    return !borderShorthandHasExplicitWidth(decl.value);
+  }
+  return true;
+}
+
 function resolvePxValue(raw, parentFontSize, rootFontSize, viewport, percentBase) {
   const base = percentBase === undefined ? viewport.width : percentBase;
   if (typeof raw === 'string' && SAFE_AREA_ENV_CALL_RE.test(raw)) {
@@ -6133,6 +6175,10 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
       const low = raw.trim().toLowerCase();
       if (BORDER_WIDTH_KEYWORDS[low] !== undefined) px = BORDER_WIDTH_KEYWORDS[low];
       else px = resolvePxValue(raw, parentFontSize, remBase, viewport);
+      // M479 (CSS 2.1 computed border-width): a none/hidden side whose width
+      // was only defaulted by the shorthand expansion computes to 0 in the v2
+      // row; an explicitly declared width is kept.
+      if (px !== null && borderWidthNoneZeroed(effective, longhands, prop)) px = 0;
     } else {
       px = resolvePxValue(raw, parentFontSize, remBase, viewport);
     }
@@ -6183,12 +6229,16 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
     }
   }
 
+  // M479: v2 word 81 kind is auto for unset/auto declarations and integer
+  // only for explicit integer declarations (including explicit 0), matching
+  // the style kernel emit (crates/audit-style-kernel/src/cascade.rs).
+  computedBag.zIndex = 'auto';
   const zIndexRaw = effective.get('z-index');
   if (zIndexRaw !== undefined) {
     const s = zIndexRaw.trim().toLowerCase();
     if (s === 'auto') {
       writeStyleI32(rec, STYLE_U32.Z_INDEX, 0);
-      computedBag.zIndex = 0;
+      computedBag.zIndex = 'auto';
     } else if (/^[+-]?\d+$/.test(s)) {
       const z = parseInt(s, 10);
       writeStyleI32(rec, STYLE_U32.Z_INDEX, z);
