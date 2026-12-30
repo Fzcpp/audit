@@ -180,19 +180,22 @@ export const CORE_NAMESPACE_PREFIX_V4 = Object.freeze({
 });
 
 // ---------------------------------------------------------------------------
-// Core ABI v5 capability profile (M396, M418, M439). Additive over v4: bit 15
-// CAP_RENDER_S2F_CONTEXT 0x8000 (4 S2f render abi-v6 exports, M378), bit 16
-// CAP_RENDER_S2I_INSTANCE_RANGE 0x10000 (3 S2i Stage B render abi-v7
+// Core ABI v5 capability profile (M396, M418, M439, M456). Additive over v4:
+// bit 15 CAP_RENDER_S2F_CONTEXT 0x8000 (4 S2f render abi-v6 exports, M378),
+// bit 16 CAP_RENDER_S2I_INSTANCE_RANGE 0x10000 (3 S2i Stage B render abi-v7
 // exports, M381), bit 17 CAP_RENDER_GEOM_CLIP 0x20000 (2 GEOM-1 render
 // abi-v8 exports, M390), bit 18 CAP_LAYOUT_TEXT 0x40000 (5 layout
 // text-layout-v1 exports, M389), bit 19 CAP_STYLE_SELECTOR_PARSE 0x80000
 // (8 style selector-parse exports, M392), bit 20 CAP_SVG_QUERY 0x100000
 // (6 SVG svg-query exports, M393), bit 21 CAP_FONT_ATLAS_PLAN 0x200000
 // (3 font-shaper atlas-plan exports, M395), bit 22 CAP_RENDER_FILTER_MATRIX
-// 0x400000 (3 COMP-1 render abi-v9 exports, M415) and bit 23
-// CAP_RENDER_BG_GEOMETRY 0x800000 (3 GEOM-2 render abi-v10 exports, M424).
-// Known mask 0xfffffe. All nine are feature bits, not namespace bits:
-// CORE_NAMESPACE_CAP_V5 keeps the v4 eight namespaces (ABI.md §13.3).
+// 0x400000 (3 COMP-1 render abi-v9 exports, M415), bit 23
+// CAP_RENDER_BG_GEOMETRY 0x800000 (3 GEOM-2 render abi-v10 exports, M424),
+// bit 24 CAP_LAYOUT_STICKY_V1 0x1000000 (4 layout sticky-v1 exports, M423)
+// and bit 25 CAP_STYLE_SELECTOR_QUERY 0x2000000 (5 style selector-query
+// exports, M432). Known mask 0x3fffffe. All eleven are feature bits, not
+// namespace bits: CORE_NAMESPACE_CAP_V5 keeps the v4 eight namespaces
+// (ABI.md §13.3).
 // ---------------------------------------------------------------------------
 export const CORE_CAP_V5 = Object.freeze({
   ...CORE_CAP_V4,
@@ -205,10 +208,12 @@ export const CORE_CAP_V5 = Object.freeze({
   FONT_ATLAS_PLAN: 0x200000,
   RENDER_FILTER_MATRIX: 0x400000,
   RENDER_BG_GEOMETRY: 0x800000,
+  LAYOUT_STICKY_V1: 0x1000000,
+  STYLE_SELECTOR_QUERY: 0x2000000,
 });
 
-/** Every bit the v5 router profile understands (bits 1..23 = 0xfffffe). */
-export const CORE_KNOWN_MASK_V5 = 0xfffffe;
+/** Every bit the v5 router profile understands (bits 1..25 = 0x3fffffe). */
+export const CORE_KNOWN_MASK_V5 = 0x3fffffe;
 
 /** Namespace -> capability bit that gates it under core ABI v5. */
 export const CORE_NAMESPACE_CAP_V5 = Object.freeze({
@@ -607,6 +612,8 @@ export function describeCapabilities(capabilities, options = {}) {
       fontAtlasPlan: featureBit('FONT_ATLAS_PLAN'),
       renderFilterMatrix: featureBit('RENDER_FILTER_MATRIX'),
       renderBgGeometry: featureBit('RENDER_BG_GEOMETRY'),
+      layoutStickyV1: featureBit('LAYOUT_STICKY_V1'),
+      styleSelectorQuery: featureBit('STYLE_SELECTOR_QUERY'),
     }),
     sharedMemory: (mask & profile.cap.SHARED_MEMORY) !== 0,
     zeroCopyArena: (mask & profile.cap.ZERO_COPY_ARENA) !== 0,
@@ -706,8 +713,8 @@ function normalizeTables(value, label, profile = CORE_CAPABILITY_PROFILES[1]) {
  *   known mask 0x1ffe, adds arena via CAP_ARENA_HANDOFF 0x1000; 4: known
  *   mask 0x7ffe, adds CAP_RENDER_FILTERS_GROUPS 0x2000 and
  *   CAP_RENDER_RESOURCES 0x4000 feature bits, same eight namespaces; 5:
- *   known mask 0xfffffe, adds the 9 v5 slice feature bits 0x8000..0x800000,
- *   same eight namespaces).
+ *   known mask 0x3fffffe, adds the 11 v5 slice feature bits
+ *   0x8000..0x2000000, same eight namespaces).
  */
 export function createCapabilityRouter(optionsInput) {
   const options = assertPlainOptions(optionsInput, 'createCapabilityRouter options');

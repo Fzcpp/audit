@@ -902,7 +902,7 @@ function unavailableDescriptor(namespace, profile) {
  * with `air_core_capabilities()`, shared memory identity). Returns a frozen
  * `{ exports, memory, capabilities }`; throws `CoreBootstrapError`.
  * Options: `{ abi: 1|2|3|4|5 }` (default 1: abi 1 / caps 0x7e; 2: abi 2 /
- * 0xffe; 3: abi 3 / 0x1ffe; 4: abi 4 / 0x7ffe; 5: abi 5 / 0xfffffe; the
+ * 0xffe; 3: abi 3 / 0x1ffe; 4: abi 4 / 0x7ffe; 5: abi 5 / 0x3fffffe; the
  * M349-required content-info trio is part of the v3/v4/v5 style namespace
  * exports and gated like every other required export).
  */

@@ -172,7 +172,7 @@ test('M204 v1 defaults stay unchanged while v2 tables add 47 functions / caps 0x
   assert.equal(resolveCoreAbiProfile(2), CORE_ABI_PROFILES[2]);
   assert.equal(resolveCoreAbiProfile(3), CORE_ABI_PROFILES[3]);
   assert.equal(resolveCoreAbiProfile(4), CORE_ABI_PROFILES[4]);
-  // M418/M442: core ABI 5 is a supported profile (0xfffffe known mask); 6+ fails.
+  // M418/M442/M456: core ABI 5 is a supported profile (0x3fffffe known mask); 6+ fails.
   assert.equal(resolveCoreAbiProfile(5), CORE_ABI_PROFILES[5]);
   assert.equal(CORE_ABI_PROFILES[5].abiVersion, 5);
   assert.throws(
@@ -204,7 +204,7 @@ test('M204 v1 defaults stay unchanged while v2 tables add 47 functions / caps 0x
   assert.equal(resolveCapabilityProfile(2), CORE_CAPABILITY_PROFILES[2]);
   assert.equal(resolveCapabilityProfile(3), CORE_CAPABILITY_PROFILES[3]);
   assert.equal(resolveCapabilityProfile(4), CORE_CAPABILITY_PROFILES[4]);
-  // M418/M442: capability profile 5 exists (known mask 0xfffffe); 6+ fails closed.
+  // M418/M442/M456: capability profile 5 exists (known mask 0x3fffffe); 6+ fails closed.
   assert.equal(resolveCapabilityProfile(5), CORE_CAPABILITY_PROFILES[5]);
   assert.throws(
     () => resolveCapabilityProfile(6),
@@ -278,13 +278,15 @@ test('M204 core-loader: v1 capability validation stays strict; abi 2 accepts 0xf
     () => validateCoreCapabilities(0x8000, { abi: 4 }),
     (err) => err instanceof CoreLoaderError && err.unknownBits === 0x8000,
   );
-  // M418/M442: abi 5 accepts the v5 known mask 0xfffffe (0xffe is a valid subset)
-  // and rejects bits outside it; an unknown abi 6 still fails closed.
+  // M418/M442/M456: abi 5 accepts the v5 known mask 0x3fffffe (0xffe is a
+  // valid subset) and rejects bits outside it; an unknown abi 6 still fails
+  // closed.
   assert.equal(validateCoreCapabilities(0xffe, { abi: 5 }), 0xffe);
   assert.equal(validateCoreCapabilities(0xfffffe, { abi: 5 }), 0xfffffe);
+  assert.equal(validateCoreCapabilities(0x3fffffe, { abi: 5 }), 0x3fffffe);
   assert.throws(
-    () => validateCoreCapabilities(0x1000000, { abi: 5 }),
-    (err) => err instanceof CoreLoaderError && err.unknownBits === 0x1000000,
+    () => validateCoreCapabilities(0x4000000, { abi: 5 }),
+    (err) => err instanceof CoreLoaderError && err.unknownBits === 0x4000000,
   );
   assert.throws(
     () => validateCoreCapabilities(0xffe, { abi: 6 }),
@@ -353,11 +355,11 @@ test('M204 core-loader: v2 export validation and loadCoreWasm(abi: 2) while defa
     () => loadCoreWasm({ exports: coreV2.exports, abi: 4 }),
     (err) => err.code === CORE_LOADER_ERROR.MISSING_EXPORT && err.missing.length === 37,
   );
-  // M418/M442: abi 5 is a real profile now: the v2 surface is missing the 74 v5
-  // functions; an unknown abi 6 fails closed as INVALID_OPTIONS.
+  // M418/M442/M456: abi 5 is a real profile now: the v2 surface is missing
+  // the 83 v5 functions; an unknown abi 6 fails closed as INVALID_OPTIONS.
   assert.throws(
     () => loadCoreWasm({ exports: coreV2.exports, abi: 5 }),
-    (err) => err.code === CORE_LOADER_ERROR.MISSING_EXPORT && err.missing.length === 74,
+    (err) => err.code === CORE_LOADER_ERROR.MISSING_EXPORT && err.missing.length === 83,
   );
   assert.throws(
     () => loadCoreWasm({ exports: coreV2.exports, abi: 6 }),
@@ -410,10 +412,15 @@ test('M204 capability-router: abi 2 accepts 0xffe and routes hit/svg/anim; v1 de
     () => validateCapabilities(0x8000, { abi: 4 }),
     (err) => err instanceof CapabilityRouterError && err.details.unknownBits === 0x8000,
   );
-  // M418/M442: abi 5 accepts the v5 known mask 0xfffffe (0xffe is a valid subset);
-  // an unknown abi 6 still fails closed.
+  // M418/M442/M456: abi 5 accepts the v5 known mask 0x3fffffe (0xffe is a
+  // valid subset); an unknown abi 6 still fails closed.
   assert.equal(validateCapabilities(0xffe, { abi: 5 }), 0xffe);
   assert.equal(validateCapabilities(0xfffffe, { abi: 5 }), 0xfffffe);
+  assert.equal(validateCapabilities(0x3fffffe, { abi: 5 }), 0x3fffffe);
+  assert.throws(
+    () => validateCapabilities(0x4000000, { abi: 5 }),
+    (err) => err instanceof CapabilityRouterError && err.details.unknownBits === 0x4000000,
+  );
   assert.throws(
     () => validateCapabilities(0xffe, { abi: 6 }),
     (err) => err instanceof CapabilityRouterError && err.code === CAPABILITY_ROUTER_ERROR.INVALID_OPTIONS,
@@ -436,6 +443,7 @@ test('M204 capability-router: abi 2 accepts 0xffe and routes hit/svg/anim; v1 de
     renderS2fContext: false, renderS2iInstanceRange: false, renderGeomClip: false,
     layoutText: false, styleSelectorParse: false, svgQuery: false, fontAtlasPlan: false,
     renderFilterMatrix: false, renderBgGeometry: false,
+    layoutStickyV1: false, styleSelectorQuery: false,
   });
   const v1BitsOnly = describeCapabilities(0x7e, { abi: 2 });
   assert.equal(v1BitsOnly.namespaces.hit, false);
@@ -450,6 +458,7 @@ test('M204 capability-router: abi 2 accepts 0xffe and routes hit/svg/anim; v1 de
     renderS2fContext: false, renderS2iInstanceRange: false, renderGeomClip: false,
     layoutText: false, styleSelectorParse: false, svgQuery: false, fontAtlasPlan: false,
     renderFilterMatrix: false, renderBgGeometry: false,
+    layoutStickyV1: false, styleSelectorQuery: false,
   });
 
   assert.equal(isKnownNamespace('hit', { abi: 2 }), true);
@@ -841,11 +850,11 @@ test('M251 core-loader abi 3: accepts 0x1ffe, rejects bit 12 under abi 2, loads 
     () => loadCoreWasm({ exports: coreV3.exports, abi: 4 }),
     (err) => err.code === CORE_LOADER_ERROR.MISSING_EXPORT && err.missing.length === 18,
   );
-  // M418/M442: abi 5 is a real profile: the v3 surface is missing the 55 v5
-  // functions; an unknown abi 6 fails closed as INVALID_OPTIONS.
+  // M418/M442/M456: abi 5 is a real profile: the v3 surface is missing the
+  // 64 v5 functions; an unknown abi 6 fails closed as INVALID_OPTIONS.
   assert.throws(
     () => loadCoreWasm({ exports: coreV3.exports, abi: 5 }),
-    (err) => err.code === CORE_LOADER_ERROR.MISSING_EXPORT && err.missing.length === 55,
+    (err) => err.code === CORE_LOADER_ERROR.MISSING_EXPORT && err.missing.length === 64,
   );
   assert.throws(
     () => loadCoreWasm({ exports: coreV3.exports, abi: 6 }),
@@ -881,6 +890,7 @@ test('M251 capability-router abi 3: 0x1ffe routes arena via bit 12; v1/v2 reject
     renderS2fContext: false, renderS2iInstanceRange: false, renderGeomClip: false,
     layoutText: false, styleSelectorParse: false, svgQuery: false, fontAtlasPlan: false,
     renderFilterMatrix: false, renderBgGeometry: false,
+    layoutStickyV1: false, styleSelectorQuery: false,
   });
   const v2Bits = describeCapabilities(0xffe, { abi: 3 });
   assert.equal(v2Bits.namespaces.arena, false);

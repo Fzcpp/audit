@@ -329,6 +329,7 @@ test('M251 router: committed dist-v3 capabilities route the arena namespace via 
     renderS2fContext: false, renderS2iInstanceRange: false, renderGeomClip: false,
     layoutText: false, styleSelectorParse: false, svgQuery: false, fontAtlasPlan: false,
     renderFilterMatrix: false, renderBgGeometry: false,
+    layoutStickyV1: false, styleSelectorQuery: false,
   });
 });
 

@@ -195,8 +195,8 @@
  *     bindings, validates injected capability masks with the M113 rules (reserved bit 0 clear,
  *     bits inside the per-ABI known mask — core ABI v4 `0x7ffe` incl.
  *     CAP_RENDER_FILTERS_GROUPS 0x2000 / CAP_RENDER_RESOURCES 0x4000 when the core probes
- *     `air_core_abi_version() === 4`, core ABI v5 `0xfffffe` (the v4 bits plus the
- *     nine v5 slice feature bits 0x8000..0x800000) when it probes
+ *     `air_core_abi_version() === 4`, core ABI v5 `0x3fffffe` (the v4 bits plus the
+ *     eleven v5 slice feature bits 0x8000..0x2000000) when it probes
  *     `air_core_abi_version() === 5`; v1-v3 cores keep the `0x1ffe` union mask incl.
  *     CAP_ARENA_HANDOFF 0x1000, with v1 `0x7e` and v2 `0xffe` handles valid subsets; LAYOUT
  *     bit required) and cross-checks
@@ -3438,9 +3438,9 @@ export const LAYOUT_CORE_ABI_VERSION_V5 = 5;
 // valid subsets). Mirrors
 // src/air-kernel-core/core-loader.mjs CORE_CAPABILITY_BITS_V4.KNOWN_MASK.
 export const LAYOUT_CORE_KNOWN_CAP_MASK = 0x7ffe;
-// Core ABI v5 known mask (bits 1..23 = 0xfffffe). Mirrors
+// Core ABI v5 known mask (bits 1..25 = 0x3fffffe). Mirrors
 // src/air-kernel-core/core-loader.mjs CORE_CAPABILITY_BITS_V5.KNOWN_MASK.
-export const LAYOUT_CORE_KNOWN_CAP_MASK_V5 = 0xfffffe;
+export const LAYOUT_CORE_KNOWN_CAP_MASK_V5 = 0x3fffffe;
 export const LAYOUT_CORE_CAP_RENDER_FILTER_MATRIX = 0x400000;
 export const LAYOUT_CORE_CAP_RENDER_BG_GEOMETRY = 0x800000;
 // v1-v3 cores keep the pre-v4 union mask (bits 1..12 = 0x1ffe incl.
