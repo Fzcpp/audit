@@ -20,3 +20,13 @@ export {
   createGlyphAtlasUploader,
   createAtlasTextureUploader,
 } from './atlas-texture-uploader.mjs';
+export {
+  ATLAS_PLAN_ABI,
+  ATLAS_PLAN_ERROR,
+  ATLAS_PLAN_RETURN,
+  ATLAS_PLAN_STATUS,
+  ATLAS_PLAN_STATUS_NAMES,
+  AtlasPlanKernelError,
+  createAtlasPlanKernel,
+  hasAtlasPlanExports,
+} from './atlas-plan-kernel.mjs';
