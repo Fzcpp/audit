@@ -483,7 +483,7 @@ test('M129 committed audit_core.wasm (default dist-v4) loads through the real co
   assert.equal(boot.core, null);
 });
 
-test('M418 committed audit_core.wasm dist-v5 (ABI v5 / caps 0x3ffffe) loads through the real core-loader contract', async () => {
+test('M418/M442 committed audit_core.wasm dist-v5 (ABI v5 / caps 0xfffffe) loads through the real core-loader contract', async () => {
   const coreBytes = readDist('crates/audit-core/dist-v5/audit_core.wasm');
   const stubAssembly = createStubAssemblyFactory();
   const boot = createAirGameBoot({
@@ -497,17 +497,17 @@ test('M418 committed audit_core.wasm dist-v5 (ABI v5 / caps 0x3ffffe) loads thro
   });
   try {
     await boot.init();
-    assert.equal(boot.core.capabilities, 0x3ffffe);
+    assert.equal(boot.core.capabilities, 0xfffffe);
     assert.equal(boot.core.exports.air_core_abi_version(), 5);
-    assert.equal(boot.core.exports.air_core_capabilities(), 0x3ffffe);
-    assert.ok(Object.keys(boot.core.exports).length >= 227, 'ABI v5 export surface (224 functions + memory + linker globals)');
+    assert.equal(boot.core.exports.air_core_capabilities(), 0xfffffe);
+    assert.ok(Object.keys(boot.core.exports).length >= 233, 'ABI v5 export surface (230 functions + memory + linker globals)');
     assert.ok(boot.core.memory && typeof boot.core.memory.buffer.byteLength === 'number');
     assert.equal(stubAssembly.instances[0].record.options.unifiedCore, boot.core);
     const diag = boot.getDiagnostics().core;
     assert.equal(diag.enabled, true);
     assert.equal(diag.source, 'plain');
     assert.equal(diag.url, CORE_PLAIN);
-    assert.equal(diag.capabilities, 0x3ffffe);
+    assert.equal(diag.capabilities, 0xfffffe);
     assert.equal(diag.abiVersion, 5);
     assert.equal(diag.decompressedBytes, coreBytes.byteLength);
   } finally {
