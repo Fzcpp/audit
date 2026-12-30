@@ -43,6 +43,11 @@
 // M309 style kernel (extras-only fail-closed + facade getters, existing
 // outputs only): export surface unchanged (159 / 156 / ABI 2 / 0xffe, style
 // still 15 `air_style_*`); the v1 `dist/` artifact stays untouched.
+// M374 rebuilt `dist-v2`/`dist-v3`/`dist-v4` deterministically against the
+// merged M346 render-plan KG-vis visibility slice and M369 style kernel
+// (W3.5 S4b StyleRecord v2 rev2 extras slots): export surface unchanged
+// (159 / 156 / ABI 2 / 0xffe, style still 15 `air_style_*`); the v1 `dist/`
+// artifact stays untouched.
 // The committed v1
 // dist/ artifact stays the default profile (112 exports / 109 functions /
 // ABI 1 / caps 0x7e; M227, M224, M234, M239, M244, M251, M257, M261 and

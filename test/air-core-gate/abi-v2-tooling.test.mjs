@@ -38,6 +38,12 @@
 // outputs only): export surfaces again unchanged (v2 159 / 156 / abi 2 /
 // 0xffe; v3 178 = 175 functions / abi 3 / 0x1ffe); `dist/` (v1) stays the
 // M295 artifact.
+// M374 rebuilt only `dist-v2`/`dist-v3`/`dist-v4` deterministically against
+// the merged M346 render-plan KG-vis visibility slice and M369 style kernel
+// (W3.5 S4b StyleRecord v2 rev2 extras slots): export surfaces again
+// unchanged (v2 159 / 156 / abi 2 / 0xffe; v3 178 = 175 functions / abi 3 /
+// 0x1ffe; v4 196 = 193 functions / abi 4 / 0x7ffe); `dist/` (v1) stays the
+// M295 artifact.
 // M289 enables `audit-style-kernel/content-info` inside core `abi-v3`: the 3
 // `air_style_content_*` exports are a tolerated optional additive group
 // (base 172 functions / 175 exports OR full trio 175 functions / 178
@@ -144,7 +150,6 @@ import {
   CORE_NAMESPACE_CAP_V3,
   CORE_NAMESPACE_PREFIX_V2,
   CORE_NAMESPACE_PREFIX_V3,
-  CORE_OPTIONAL_NAMESPACE_EXPORTS_V3,
 } from '../../src/air-kernel-core/capability-router.mjs';
 import { buildWasm, signedConstReturnBody } from './fixtures.mjs';
 
@@ -918,9 +923,8 @@ test('M251/M349 cross-tool v3 expected tables agree (verify-wasm = core-gate = c
   assert.equal(LOADER_ABI_PROFILES[3].functionExportsWithOptional, CORE_FUNCTION_EXPORTS_V3);
   assert.deepEqual([...CORE_STYLE_CONTENT_INFO_EXPORTS].sort(), [...V3_OPTIONAL_EXPORT_GROUP_NAMES].sort());
   assert.deepEqual([...CORE_STYLE_CONTENT_INFO_EXPORTS].sort(), [...STYLE_CONTENT_INFO_FUNCTION_EXPORTS].sort());
-  assert.deepEqual([...CORE_STYLE_CONTENT_INFO_EXPORTS].sort(), [...CORE_OPTIONAL_NAMESPACE_EXPORTS_V3.style].sort());
-  assert.equal(CORE_OPTIONAL_NAMESPACE_EXPORTS_V3.style.length, 3);
-  assert.equal(CORE_OPTIONAL_NAMESPACE_EXPORTS_V3.layout, undefined);
+  // M371 dropped the redundant router-side optional table; the content-info
+  // trio is now required in the v3 surface (CORE_STYLE_EXPORTS_V3).
   assert.deepEqual(CORE_NAMESPACE_EXPORTS_V3.style, CORE_STYLE_EXPORTS_V3);
   assert.equal(CORE_STYLE_EXPORTS_V3.length, 20);
   assert.equal(resolveCoreAbiProfile(3), LOADER_ABI_PROFILES[3]);
