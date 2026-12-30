@@ -107,8 +107,11 @@
 //!   返回 [`FontRunBridgeError::UnsupportedFeature`]（要求完整 Unicode 大小写与 locale
 //!   映射表，本内核未烘焙，绝不按 ASCII 近似）。调用方应在进入本桥前完成变换。
 //! - GSUB/GPOS shaping（`liga`/`clig`/`calt`/`kern` feature 之外的 OpenType 整形）、
-//!   软连字符 U+00AD 的行尾连字符替换、UAX #29 扩展字素簇分段、bidi、`text-align: justify`
-//!   展开：均不在本桥范围。软连字符仅按字链真实 advance 计量（若字链未覆盖则缺字报错）。
+//!   UAX #29 扩展字素簇分段、bidi、`text-align: justify` 展开：均不在本桥范围。
+//! - M271：软连字符 U+00AD 的行尾连字符替换由布局引擎完成（断行机会 + 软折行行尾显形）；
+//!   本桥只给出 provider 实测的 U+002D advance（`V2TextInput::soft_hyphen_advance`，
+//!   仅当文本含 U+00AD 且字链覆盖 U+002D 时；缺 U+002D → `None` fail-safe 不显形），
+//!   U+00AD 自身的字链 advance 按普通码点计量（隐藏零宽由引擎/文本管线按格式符处理）。
 //! - `line_break_opportunities` 的码点对规则与序列 lookahead 见该函数文档。
 //!
 //! # 稳定错误码（[`FontRunBridgeError::code`]）
@@ -1075,6 +1078,17 @@ pub fn build_text_input(
         advances.len(),
         "V2TextInput text and advances must align on char boundaries"
     );
+    // M271: 软连字符 U+00AD 软折行行尾替换为可见 U+002D 的连字符 advance 来自 provider
+    // 字链对 U+002D 的实测（不猜 em 比例）；字链缺 U+002D 时 None（fail-safe：不显形）。
+    let soft_hyphen_advance = if chars.contains(&'\u{ad}') {
+        chain
+            .resolve_advance(0x002d, spec.font_size_px)
+            .ok()
+            .map(|resolved| resolved.advance_px)
+            .filter(|advance| advance.is_finite() && *advance >= 0.0)
+    } else {
+        None
+    };
     Ok(V2TextInput {
         text,
         advances,
@@ -1085,6 +1099,7 @@ pub fn build_text_input(
         line_box_height: metrics.line_box_height,
         trim_width: None,
         x_height: metrics.x_height,
+        soft_hyphen_advance,
     })
 }
 
@@ -2689,4 +2704,41 @@ mod tests {
         assert_eq!(err, FontRunBridgeError::MissingGlyph { code_point: 0x3001, char_index: 1 });
         assert_eq!(err.code(), 1);
     }
+
+    #[test]
+    fn m271_soft_hyphen_advance_and_break_opportunities() {
+        let mut asset = SynthAsset::new();
+        asset.code_points = vec![0x2d, 0x61, 0x62, 0xad];
+        asset.advances = vec![5.0, 8.0, 8.0, 0.0];
+        let chain = FontChain::new(vec![FontChainEntry::new(
+            decode_font_asset(&asset.encode()).expect("synthetic asset decodes"),
+            1,
+        )]);
+        let input = build_text_input(&chain, "a\u{ad}b", &TextRunFontSpec::new(16.0))
+            .expect("soft hyphen run builds");
+        assert_eq!(input.text, "a\u{ad}b");
+        assert_eq!(input.advances, vec![8.0, 0.0, 8.0]);
+        assert_eq!(input.soft_hyphen_advance, Some(5.0));
+
+        // No U+00AD in the text: the hyphen metric is not probed.
+        let plain = build_text_input(&chain, "ab", &TextRunFontSpec::new(16.0)).expect("plain run");
+        assert_eq!(plain.soft_hyphen_advance, None);
+
+        // Chain without U+002D: fail-safe None (no guessed em fraction).
+        let mut no_hyphen_asset = SynthAsset::new();
+        no_hyphen_asset.code_points = vec![0x61, 0x62, 0xad];
+        no_hyphen_asset.advances = vec![8.0, 8.0, 0.0];
+        let no_hyphen = FontChain::new(vec![FontChainEntry::new(
+            decode_font_asset(&no_hyphen_asset.encode()).expect("synthetic asset decodes"),
+            1,
+        )]);
+        let fallback = build_text_input(&no_hyphen, "a\u{ad}b", &TextRunFontSpec::new(16.0))
+            .expect("run without hyphen glyph still builds");
+        assert_eq!(fallback.soft_hyphen_advance, None);
+
+        // U+00AD is a UAX #14 BA break-after opportunity (pair-level + sequence-level).
+        assert_eq!(line_break_opportunities(&fixture_chain(), "a\u{ad}b", false), vec![2]);
+        assert_eq!(line_break_opportunities(&fixture_chain(), "中\u{ad}文", false), vec![1, 2]);
+    }
+
 }

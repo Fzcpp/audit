@@ -1210,6 +1210,8 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                 x: line.x + target_x,
                 width: line.width,
                 baseline: line.baseline + target_y,
+                soft_hyphen: line.soft_hyphen,
+                justify_extra: line.justify_extra,
             }));
         } else {
             // WasmBody11 C3：LineBox 为 Copy，本帧新条目原值写回整段拷贝。
@@ -1305,6 +1307,8 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                         x: line.x_rel + target_x,
                         width: line.width,
                         baseline: line.baseline_rel + target_y,
+                        soft_hyphen: None,
+                        justify_extra: 0.0,
                     }));
                     lines
                 };
@@ -1427,6 +1431,8 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                             x: line.x_rel + target_x,
                             width: line.width,
                             baseline: line.baseline_rel + target_y,
+                            soft_hyphen: None,
+                            justify_extra: 0.0,
                         };
                         lines.push(item);
                         cached_lines.push(item);
@@ -1955,7 +1961,7 @@ mod tests {
         let mut e = entry(id);
         let mut nodes = Vec::with_capacity(node_cap);
         let mut lines = Vec::with_capacity(line_cap);
-        lines.push(LineBox { start: 0, end: 1, x: 2.0, width: 3.0, baseline: 4.0 });
+        lines.push(LineBox { start: 0, end: 1, x: 2.0, width: 3.0, baseline: 4.0, ..LineBox::default() });
         nodes.push(CachedNode {
             index: 0,
             rect_rel: [0.0; 4],
@@ -1989,9 +1995,9 @@ mod tests {
             bottom_margin: 0.0,
         });
         e.lines = vec![
-            LineBox { start: 0, end: 2, x: 12.0, width: 30.0, baseline: 25.0 },
-            LineBox { start: 2, end: 4, x: 14.0, width: 40.0, baseline: 27.0 },
-            LineBox { start: 1, end: 3, x: 13.0, width: 50.0, baseline: 28.0 },
+            LineBox { start: 0, end: 2, x: 12.0, width: 30.0, baseline: 25.0, ..LineBox::default() },
+            LineBox { start: 2, end: 4, x: 14.0, width: 40.0, baseline: 27.0, ..LineBox::default() },
+            LineBox { start: 1, end: 3, x: 13.0, width: 50.0, baseline: 28.0, ..LineBox::default() },
         ];
         e.nodes = vec![
             CachedNode {
@@ -2064,7 +2070,7 @@ mod tests {
         fresh.origin_abs_x = 5.0;
         fresh.origin_abs_y = 7.0;
         fresh.nodes[0].rect_rel = [5.0, 7.0, 10.0, 11.0];
-        fresh.lines[0] = LineBox { start: 0, end: 1, x: 6.0, width: 3.0, baseline: 8.0 };
+        fresh.lines[0] = LineBox { start: 0, end: 1, x: 6.0, width: 3.0, baseline: 8.0, ..LineBox::default() };
         fresh.fresh_laid = Some(Laid {
             rect: [5.0, 7.0, 10.0, 11.0],
             content: [5.0, 7.0, 10.0, 11.0],
@@ -2115,7 +2121,7 @@ mod tests {
         assert!(scratch.touched.is_empty());
 
         let mut line_buf = Vec::with_capacity(4);
-        line_buf.push(LineBox { start: 0, end: 1, x: 2.0, width: 3.0, baseline: 4.0 });
+        line_buf.push(LineBox { start: 0, end: 1, x: 2.0, width: 3.0, baseline: 4.0, ..LineBox::default() });
         scratch.recycle_output_lines(line_buf);
         assert_eq!(scratch.linebox_bufs.len(), 1);
         assert!(scratch.linebox_bufs[0].is_empty());
@@ -2157,8 +2163,8 @@ mod tests {
             subgrid_origin: None,
         }];
         exact.lines = vec![
-            LineBox { start: 0, end: 1, x: 12.0, width: 30.0, baseline: 25.0 },
-            LineBox { start: 0, end: 1, x: 13.0, width: 30.0, baseline: 26.0 },
+            LineBox { start: 0, end: 1, x: 12.0, width: 30.0, baseline: 25.0, ..LineBox::default() },
+            LineBox { start: 0, end: 1, x: 13.0, width: 30.0, baseline: 26.0, ..LineBox::default() },
         ];
         exact.fresh_laid = Some(Laid {
             rect: [10.0, 20.0, 100.0, 50.0],

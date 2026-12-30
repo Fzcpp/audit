@@ -539,7 +539,7 @@ fn encode_canonical_bundle<'a, S: LayoutSource<'a>>(source: &S, index: usize, ou
                     InlineEntry::Text {
                         width, ascent, descent, normal_line_height, trim_width, strut_ascent,
                         text, text_offset, advances, line_ascent, line_box_height, advance_only,
-                        natural_line_height, first_line,
+                        natural_line_height, first_line, soft_hyphen_advance: _,
                     } => {
                         out.push(0);
                         push_f32_raw(out, *width);

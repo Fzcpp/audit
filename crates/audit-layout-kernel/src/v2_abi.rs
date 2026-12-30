@@ -54,6 +54,13 @@
 //! 文本选项跨 `relayout` / `apply_delta` 保持，仅随会话 new/free 清除；flags = 0 时
 //! `output_bytes` / `lines_bytes` 与 v1 逐字节一致，glyph/text 计数恒 0。
 //!
+//! M271 文本缺口（全部经既有输入/输出编码，导出面保持 default 34 / abi-v2 40 / abi-v3 44 不变）：
+//! ① 软连字符 U+00AD 软折行行尾替换为 U+002D（`LINE_FLAG_SOFT_HYPHEN` + glyph bit7；连字符 advance
+//! 由 provider FontChain U+002D 实测）；② `text-align: justify` 等额空格拉伸（`LINE_FLAG_JUSTIFY` +
+//! 行宽对齐盒宽 + glyph `reserved0` 存 `justify_extra` f32 bits、`x` 已展开）；③ ellipsis 布局 flag
+//! 权威 + provider U+2026 省略号 glyph 度量/选面（虚拟 glyph 槽 `V2_ABI_GLYPH_FLAG_ELLIPSIS`）。
+//! 三者均 fail-safe：无法实测 provider 度量时不截断/不显形/不拉伸，绝不猜 em 比例。
+//!
 //! # M242 `abi-v3` handoff consumers（Cargo feature `abi-v3` = `["abi-v2"]`，默认关闭）
 //!
 //! Feature `abi-v3`（默认 off；隐含 `abi-v2`，v1/v2 产物与行为保持不变）开启 Stage 5
@@ -154,7 +161,9 @@
 //! | `sticky_index` / sticky 表 | 真实 `layout::positioning::solve_sticky_tree`（节点 flags/style `position:sticky` + inset 槽 + Header `scroll_x/y` 视口 + 最近祖先 content box 钳制），前序求解后按输出行映射 | 逐行可用；sticky 行经 `apply_sticky_rows` 回填 `rect_margin` 为位移后 margin box |
 //! | `clip_resolved` / resolved clip 几何表 | 真实 `layout::clip_resolve::resolve_clip_shape_for_box`（typed style word 111 `clipShapeRef` → `clipShapes` 侧表，1-based；`air_layout_set_clip_shapes` 注册 word 流） | 逐行可用；成功求解且非 `None` 形状写入可变长 word 表 |
 //! | 伪盒合成行 / 伪盒元数据表 | `layout::pseudo_box::synthesize_pseudo_rows`（`air_layout_set_pseudo_specs` 注册 `OriginPseudoSpecs`；展开为前序行交给真实引擎布局，输出 `FLAG_PSEUDO` + before/after 位，`air_layout_pseudo_ptr/count` 暴露 `(node_row, origin_row, pseudo_kind)`） | 存在伪规格时输出行数 = 展开行数；无规格时保持原始行序。M39：`V2AbiSession` 持久化展开视图，连续 `relayout` 复用缓存、基础会话变化时原位更新（样式表未变则保留已解码样式），不每次重建临时 `V2Session` |
-//! | `FLAG_ELLIPSIS` / `LINE_FLAG_ELLIPSIS` | 单行 nowrap/pre 文本行在 clipping 父盒溢出 + 样式链声明 ellipsis（StyleRecord rev 1 word 121 非 0 优先，否则 side 表 `text-overflow` 兜底）+ 省略号 advance 可测（side 表提示或 FontAsset `…` advance）时按扩展字素簇（UAX #29，同 `src/air-font/grapheme-break.mjs`）截断到父内容宽 | 逐行可用；无法实测省略号宽时 fail-safe 不截断不置位。**契约**：`LINE_FLAG_ELLIPSIS` 置位行的 `[start_char, end_char)` 末字符槽（`end_char - 1`）是保留给 `…`（U+2026）的虚拟占位槽，源前缀为 `[start_char, end_char - 1)`（可为空），末槽不消费源文本字符、`end_char` 之后仍可能有未显示源文本；消费方渲染 `源前缀 + "…"` |
+//! | `FLAG_ELLIPSIS` / `LINE_FLAG_ELLIPSIS` | 单行 nowrap/pre 文本行在 clipping 父盒溢出 + 样式链声明 ellipsis（StyleRecord rev 1 word 121 非 0 优先，否则 side 表 `text-overflow` 兜底）+ 省略号 advance 可测（side 表提示或 FontAsset `…` advance）时按扩展字素簇（UAX #29，同 `src/air-font/grapheme-break.mjs`）截断到父内容宽 | 逐行可用；无法实测省略号宽时 fail-safe 不截断不置位。**契约（M253 S2c：布局 flag + provider 省略号字形）**：内核是 flag 权威（`FLAG_ELLIPSIS` + `LINE_FLAG_ELLIPSIS`），provider FontChain 是度量/字形权威（U+2026 advance + face）；`LINE_FLAG_ELLIPSIS` 置位行的 `[start_char, end_char)` 末字符槽（`end_char - 1`）是保留给 `…`（U+2026）的虚拟占位槽，源前缀为 `[start_char, end_char - 1)`（可为空），末槽不消费源文本字符、`end_char` 之后仍可能有未显示源文本；消费方渲染 `源前缀 + "…"`。EMIT_GLYPHS 时该虚拟槽输出 glyph 行：`code_point = U+2026`、`flags` bit1 `ELLIPSIS`、`advance = provider U+2026 advance`、`face_slot` 按 provider 字链对 U+2026 选面、空字节区间落在保留前缀末端 |
+//! | `LINE_FLAG_JUSTIFY`（M271） | CSS Text 3 §7.3 `text-align: justify`：仅软折行收尾的非段落末行；展开点只有 U+0020 空格单元（NBSP/定宽空格不作展开点，行尾连续空格不计）；每空格等额分摊 `(对齐宽 - 内容宽) / 空格数` | 逐行可用；行宽 `w` 为对齐盒宽，末行/硬换行前/无空格行不拉伸。EMIT_GLYPHS 时空格簇 `reserved0`（offset 56，别名 `V2_ABI_GLYPH_OFF_JUSTIFY_EXTRA`）存 `justify_extra` f32 bits，`x` 已按 `x[i+1] = x[i] + advance[i] + justify_extra[i]` 展开、`advance` 保持基础步进（JS `glyph.justifyExtra` 同口径） |
+//! | `LINE_FLAG_SOFT_HYPHEN`（M271） | U+00AD 软连字符：UAX #14 BA 后产生断行机会；行内保持隐藏零宽；恰在软折行行尾且 provider 实测 U+002D advance（FontChain U+002D 度量，`V2TextInput::soft_hyphen_advance`）时替换为可见 U+002D，行宽 `w` 含连字符 advance | 逐行可用；无 provider 连字符度量（显式 advance 路径）→ `None` fail-safe 不显形；`内容 + 连字符 > 行宽`（JS M748）→ 禁用该断点继续排、不显形；段尾/硬换行前/行内不显形。EMIT_GLYPHS 时该簇输出 `code_point = U+002D`、`flags` bit7 `SOFT_HYPHEN`、`advance = 连字符 advance`、`char_start/end` 与字节区间指向源 U+00AD 槽位 |
 //! | `FLAG_PCT_TRANSFORM` / `transform_pct_flags` | StyleRecord rev 1 word 125（`TRANSFORM_PCT_MASK` 子集，非 0 优先；否则 side 表 `transform pct flags` 兜底） | 逐行可用；两者均无记录为 0 |
 //! | touched 行/区间、`row_output_gen`、`line_gen` | `V2Session::relayout_begin/mark_relayout_complete` 与按行行盒 diff | 始终可用（`relayout` 成功后） |
 //!
@@ -218,7 +227,8 @@ use crate::layout::rich_output::{
     StickyInsets, StickyOffset, StickyOutputRow, StickyRect, StickyTreeInput, StickyTreeSolution,
     FLAG_CLIPPED, FLAG_DISPLAY_NONE, FLAG_ELLIPSIS, FLAG_FIXED, FLAG_FIXED_CLIP_ESCAPED,
     FLAG_HAS_BASELINE, FLAG_PCT_TRANSFORM, FLAG_PSEUDO, FLAG_STICKY, FLAG_TRANSFORM_CB,
-    LINE_FLAG_ELLIPSIS, LINE_FLAG_FIRST, LINE_FLAG_LAST, RICH_CLIP_RESOLVED_NONE,
+    LINE_FLAG_ELLIPSIS, LINE_FLAG_FIRST, LINE_FLAG_JUSTIFY, LINE_FLAG_LAST,
+    LINE_FLAG_SOFT_HYPHEN, RICH_CLIP_RESOLVED_NONE,
     RICH_HEADER_BYTES, RICH_LINE_COLUMN_COUNT, RICH_LINE_OFF_BASELINE_Y, RICH_LINE_OFF_END_CHAR,
     RICH_LINE_OFF_FLAGS, RICH_LINE_OFF_H, RICH_LINE_OFF_LINE_INDEX, RICH_LINE_OFF_NODE_ROW,
     RICH_LINE_OFF_START_CHAR, RICH_LINE_OFF_W, RICH_LINE_OFF_X, RICH_LINE_OFF_Y,
@@ -413,6 +423,12 @@ pub const V2_ABI_LINE_FLAG_LAST: u32 = LINE_FLAG_LAST;
 /// 行表 `flags` bit2：该行以省略号截断（落在节点末行）。置位行的 `[start_char, end_char)`
 /// 末字符槽（`end_char - 1`）为 U+2026 `…` 的虚拟占位槽，源前缀是 `[start_char, end_char - 1)`。
 pub const V2_ABI_LINE_FLAG_ELLIPSIS: u32 = LINE_FLAG_ELLIPSIS;
+/// 行表 `flags` bit3（M271）：该行参与 CSS Text 3 §7.3 `text-align: justify` 的等额空格
+/// 拉伸（软折行收尾的非段落末行）；行宽 `w` 为对齐盒宽，空格字形带 `justify_extra`。
+pub const V2_ABI_LINE_FLAG_JUSTIFY: u32 = LINE_FLAG_JUSTIFY;
+/// 行表 `flags` bit4（M271）：该行在软折行行尾把 U+00AD 软连字符显形为 U+002D
+/// （行宽 `w` 已含 provider 实测连字符 advance；行区间末字符槽是源 U+00AD 槽位）。
+pub const V2_ABI_LINE_FLAG_SOFT_HYPHEN: u32 = LINE_FLAG_SOFT_HYPHEN;
 /// `sticky_index` 哨兵：非 sticky 行。
 pub const V2_ABI_STICKY_INDEX_NONE: i32 = RICH_STICKY_INDEX_NONE;
 /// `clip_resolved` 哨兵：无 resolved clip 几何（未引用/未注册/求解失败/None 形状）。
@@ -701,9 +717,14 @@ pub const V2_ABI_GLYPH_OFF_FLAGS: usize = 48;
 /// `LayoutGlyphRow::cluster_index` byte offset (ordinal within the line).
 #[cfg(feature = "abi-v2")]
 pub const V2_ABI_GLYPH_OFF_CLUSTER_INDEX: usize = 52;
-/// `LayoutGlyphRow::reserved0` byte offset (must be 0).
+/// `LayoutGlyphRow::reserved0` byte offset (was reserved; M271 defines it as the
+/// f32 bits of `justify_extra` for justified U+0020 space clusters, 0 otherwise).
 #[cfg(feature = "abi-v2")]
 pub const V2_ABI_GLYPH_OFF_RESERVED0: usize = 56;
+/// M271 alias: `LayoutGlyphRow::justify_extra` (f32 bits at offset 56; per-space
+/// CSS Text 3 §7.3 justify expansion; 0 = not a justified space).
+#[cfg(feature = "abi-v2")]
+pub const V2_ABI_GLYPH_OFF_JUSTIFY_EXTRA: usize = V2_ABI_GLYPH_OFF_RESERVED0;
 /// `LayoutGlyphRow::reserved1` byte offset (must be 0).
 #[cfg(feature = "abi-v2")]
 pub const V2_ABI_GLYPH_OFF_RESERVED1: usize = 60;
@@ -730,6 +751,12 @@ pub const V2_ABI_GLYPH_FLAG_FALLBACK_FACE: u32 = 1 << 5;
 /// glyphs and has no policy that permits emitting them, so it is always 0).
 #[cfg(feature = "abi-v2")]
 pub const V2_ABI_GLYPH_FLAG_MISSING: u32 = 1 << 6;
+/// Glyph flag bit7 (M271): soft-hyphen line-end replacement glyph. The source
+/// slot is a U+00AD soft hyphen at the end of a soft-wrapped line; this glyph
+/// row carries `code_point = U+002D`, the provider-measured hyphen `advance`,
+/// the source U+00AD byte range and the hyphen face slot. `HIDDEN` is clear.
+#[cfg(feature = "abi-v2")]
+pub const V2_ABI_GLYPH_FLAG_SOFT_HYPHEN: u32 = 1 << 7;
 
 /// FCH1 font chain container magic (bytes 0..4).
 #[cfg(feature = "abi-v2")]
@@ -747,13 +774,23 @@ pub const V2_ABI_FCH1_MAX_FACES: usize = 64;
 /// `0 node_row`, `4 line_index`, `8 char_start`, `12 char_end`,
 /// `16 text_byte_start`, `20 text_byte_end`, `24 x` (f32), `28 baseline_y` (f32),
 /// `32 advance` (f32), `36 font_asset_id`, `40 face_slot`, `44 code_point`,
-/// `48 flags`, `52 cluster_index`, `56 reserved0` (0), `60 reserved1` (0).
+/// `48 flags`, `52 cluster_index`, `56 justify_extra` (f32 bits; M271, was
+/// reserved0), `60 reserved1` (0).
 ///
 /// `char_start`/`char_end` are scalar (Rust `char`) indices into the row's
 /// visual text; `text_byte_start`/`text_byte_end` index the UTF-8 `text_out`
 /// buffer (concatenated visual text of `HAS_TEXT` rows in node_row order).
 /// The virtual ellipsis slot (`flags` bit1) has `code_point = U+2026` and an
 /// empty byte range at the end of the kept prefix.
+///
+/// M271 justify contract: on a `LINE_FLAG_JUSTIFY` line the U+0020 space
+/// clusters carry `justify_extra` (f32 bits at offset 56), `x` already includes
+/// the distributed expansion (`x[i+1] = x[i] + advance[i] + justify_extra[i]`),
+/// and `advance` stays the unexpanded base advance (JS `glyph.justifyExtra`
+/// parity). M271 soft-hyphen contract: the last cluster of a
+/// `LINE_FLAG_SOFT_HYPHEN` line carries `V2_ABI_GLYPH_FLAG_SOFT_HYPHEN` with
+/// `code_point = U+002D`, the provider hyphen advance and the source U+00AD
+/// `char_start`/`char_end` + byte range.
 #[cfg(feature = "abi-v2")]
 #[repr(C, align(8))]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -2055,6 +2092,7 @@ fn glyph_row_for_cluster(
     cluster_index: u32,
     ellipsis_slot: bool,
     ellipsis_advance: f32,
+    justify_extra: f32,
 ) -> LayoutGlyphRow {
     let (code_point, advance, mut flags, byte_start, byte_end) = if ellipsis_slot {
         let advance = if ellipsis_advance.is_finite() && ellipsis_advance >= 0.0 {
@@ -2122,7 +2160,11 @@ fn glyph_row_for_cluster(
         code_point,
         flags,
         cluster_index,
-        reserved0: 0,
+        reserved0: if justify_extra.is_finite() && justify_extra > 0.0 {
+            justify_extra.to_bits()
+        } else {
+            0
+        },
         reserved1: 0,
     }
 }
@@ -2297,6 +2339,7 @@ fn materialize_text_run(
             line_box_height: metrics_input.line_box_height,
             trim_width: metrics_input.trim_width,
             x_height: metrics_input.x_height,
+            soft_hyphen_advance: soft_hyphen_advance_for_chain(chain, font_size),
         });
     }
 
@@ -2313,7 +2356,22 @@ fn materialize_text_run(
         line_box_height: metrics.line_box_height,
         trim_width: metrics.trim_width,
         x_height: metrics.x_height,
+        soft_hyphen_advance: None,
     })
+}
+
+/// M271: provider-measured U+002D hyphen advance used by the soft-hyphen U+00AD
+/// line-end replacement (FontChain authority, never a guessed em fraction).
+/// `None` = the chain has no U+002D glyph → fail-safe: U+00AD stays hidden.
+fn soft_hyphen_advance_for_chain(chain: &FontChain, font_size: f32) -> Option<f32> {
+    if !font_size.is_finite() || font_size < 0.0 {
+        return None;
+    }
+    chain
+        .resolve_advance(0x002d, font_size)
+        .ok()
+        .map(|resolved| resolved.advance_px)
+        .filter(|advance| advance.is_finite() && *advance >= 0.0)
 }
 
 /// Ellipsis glyph (`…`, U+2026) advance for a staged run: only when the run has a
@@ -4928,10 +4986,18 @@ impl V2AbiSession {
     /// asc) and cluster order within each line. The virtual ellipsis slot has
     /// `code_point = U+2026`, `flags` bit1, and an empty byte range at the kept
     /// prefix end.
+    ///
+    /// M271: `line_justify_extra` / `line_soft_hyphen` are aligned with `lines`
+    /// (filled from `V2DriverLineRow`). On a justified line every U+0020 cluster
+    /// gets `justify_extra` (f32 bits in `reserved0`, `x` expanded, `advance`
+    /// unexpanded); on a soft-hyphen line the trailing U+00AD slot emits the
+    /// U+002D hyphen replacement glyph with `V2_ABI_GLYPH_FLAG_SOFT_HYPHEN`.
     #[cfg(feature = "abi-v2")]
     fn build_glyph_output(
         &self,
         lines: &[RichLineRow],
+        line_justify_extra: &[f32],
+        line_soft_hyphen: &[Option<f32>],
         text_inputs: &[Option<V2TextInput>],
         columns: &V2OwnedTreeColumns,
         ellipsis_advances: &[Option<f32>],
@@ -4995,7 +5061,7 @@ impl V2AbiSession {
         }
 
         let mut glyphs: Vec<LayoutGlyphRow> = Vec::new();
-        for line in lines {
+        for (line_slot, line) in lines.iter().enumerate() {
             let node_row = line.node_row as usize;
             if node_row >= n {
                 continue;
@@ -5021,6 +5087,20 @@ impl V2AbiSession {
             } else {
                 end
             };
+            let justify_extra = line_justify_extra
+                .get(line_slot)
+                .copied()
+                .filter(|value| value.is_finite() && *value > 0.0)
+                .unwrap_or(0.0);
+            let soft_hyphen_advance = if ellipsis {
+                None
+            } else {
+                line_soft_hyphen
+                    .get(line_slot)
+                    .copied()
+                    .flatten()
+                    .filter(|advance| advance.is_finite() && *advance >= 0.0)
+            };
             let mut pen = line.x;
             let mut cluster_index = 0u32;
             if start < source_end && info.boundaries.len() >= 2 {
@@ -5035,22 +5115,48 @@ impl V2AbiSession {
                     if cs >= ce {
                         continue;
                     }
-                    let glyph = glyph_row_for_cluster(
-                        self,
-                        info,
-                        line,
-                        cs,
-                        ce,
-                        pen,
-                        cluster_index,
-                        false,
-                        0.0,
-                    );
-                    pen += if glyph.advance.is_finite() {
+                    // U+00AD is Unicode GCB Control → always a single-scalar cluster.
+                    let soft_hyphen_slot = soft_hyphen_advance.is_some()
+                        && ce == source_end
+                        && cs + 1 == ce
+                        && info.chars.get(cs).copied() == Some('\u{ad}');
+                    let mut space_extra = 0.0f32;
+                    let glyph = if soft_hyphen_slot {
+                        let mut glyph = glyph_row_for_cluster(
+                            self, info, line, cs, ce, pen, cluster_index, false, 0.0, 0.0,
+                        );
+                        glyph.code_point = 0x2d;
+                        glyph.advance = soft_hyphen_advance.unwrap_or(0.0);
+                        glyph.flags = V2_ABI_GLYPH_FLAG_SOFT_HYPHEN;
+                        glyph.face_slot = 0;
+                        if info.asset_id != V2_ABI_FONT_ASSET_NONE {
+                            if let Some(chain) = self.font_assets.get(&info.asset_id) {
+                                if let Ok(face) = chain.resolve_face_index(0x2d, info.font_size) {
+                                    glyph.face_slot = usize_to_u32_saturating(face);
+                                    if face > 0 {
+                                        glyph.flags |= V2_ABI_GLYPH_FLAG_FALLBACK_FACE;
+                                    }
+                                }
+                            }
+                        }
+                        glyph
+                    } else {
+                        if justify_extra > 0.0
+                            && ce == cs + 1
+                            && info.chars.get(cs).copied() == Some(' ')
+                        {
+                            space_extra = justify_extra;
+                        }
+                        glyph_row_for_cluster(
+                            self, info, line, cs, ce, pen, cluster_index, false, 0.0, space_extra,
+                        )
+                    };
+                    let advance = if glyph.advance.is_finite() {
                         glyph.advance
                     } else {
                         0.0
                     };
+                    pen += advance + space_extra;
                     glyphs.push(glyph);
                     cluster_index = cluster_index.saturating_add(1);
                 }
@@ -5071,6 +5177,7 @@ impl V2AbiSession {
                     cluster_index,
                     true,
                     advance,
+                    0.0,
                 );
                 glyphs.push(glyph);
             }
@@ -5611,6 +5718,8 @@ impl V2AbiSession {
             flags: 0,
         };
         let mut lines: Vec<RichLineRow> = vec![empty_line; total_lines as usize];
+        let mut line_justify_extra: Vec<f32> = vec![0.0; total_lines as usize];
+        let mut line_soft_hyphen: Vec<Option<f32>> = vec![None; total_lines as usize];
         let mut fill_cursors = line_starts.clone();
         for line in driver_lines {
             let row = line.row as usize;
@@ -5633,6 +5742,22 @@ impl V2AbiSession {
             }
             if line.line_index.saturating_add(1) >= line_counts[row] {
                 flags |= V2_ABI_LINE_FLAG_LAST;
+            }
+            let justify_extra = if line.justify_extra.is_finite() && line.justify_extra > 0.0 {
+                line.justify_extra
+            } else {
+                0.0
+            };
+            if justify_extra > 0.0 {
+                flags |= V2_ABI_LINE_FLAG_JUSTIFY;
+                line_justify_extra[slot] = justify_extra;
+            }
+            let soft_hyphen = line
+                .soft_hyphen
+                .filter(|advance| advance.is_finite() && *advance >= 0.0);
+            if let Some(advance) = soft_hyphen {
+                flags |= V2_ABI_LINE_FLAG_SOFT_HYPHEN;
+                line_soft_hyphen[slot] = Some(advance);
             }
             lines[slot] = RichLineRow {
                 node_row: line.row,
@@ -5869,7 +5994,15 @@ impl V2AbiSession {
 
         #[cfg(feature = "abi-v2")]
         let (glyph_rows, text_out) = if self.text_options & V2_TEXT_OPT_EMIT_GLYPHS != 0 {
-            self.build_glyph_output(&lines, text_inputs, columns, ellipsis_advances, header)
+            self.build_glyph_output(
+                &lines,
+                &line_justify_extra,
+                &line_soft_hyphen,
+                text_inputs,
+                columns,
+                ellipsis_advances,
+                header,
+            )
         } else {
             (Vec::new(), Vec::new())
         };
@@ -9162,6 +9295,7 @@ mod tests {
             line_box_height: Some(20.0),
             trim_width: None,
             x_height: Some(6.0),
+            soft_hyphen_advance: None,
         }
     }
 
@@ -10415,6 +10549,7 @@ mod tests {
                     line_box_height: Some(16.0),
                     trim_width: None,
                     x_height: Some(6.0),
+                    soft_hyphen_advance: None,
                 }),
             ],
         );
@@ -10450,6 +10585,7 @@ mod tests {
                     line_box_height: Some(32.0),
                     trim_width: None,
                     x_height: Some(12.0),
+                    soft_hyphen_advance: None,
                 }),
             ],
         );
@@ -15989,6 +16125,7 @@ mod tests {
             line_box_height: None,
             trim_width: None,
             x_height: None,
+            soft_hyphen_advance: None,
         };
         for &seed in &[0x1261_0001u64, 0x1261_0002, 0x1261_0101, 0x1261_BEEF] {
             let mut rng = M126Rng::new(seed);
@@ -16888,6 +17025,100 @@ mod tests {
     }
 
     // -----------------------------------------------------------------
+    // M271: soft-hyphen line-end replacement / text-align justify
+    // -----------------------------------------------------------------
+    fn m271_explicit_text_style(width: f32, align: Option<&str>, white_space: &str) -> Vec<u32> {
+        let mut style = words();
+        set_display(&mut style, "block");
+        set_width(&mut style, width);
+        set_scalar(&mut style, TYPED_STYLE_WORD_FONT_SIZE_KIND, TYPED_STYLE_WORD_FONT_SIZE_VALUE, 16.0);
+        style[TYPED_STYLE_WORD_LINE_HEIGHT_KIND] = TYPED_STYLE_LINE_HEIGHT_KIND_PX;
+        style[TYPED_STYLE_WORD_LINE_HEIGHT_VALUE] = 20.0f32.to_bits();
+        style[TYPED_STYLE_WORD_WHITE_SPACE] =
+            code_of(&TYPED_STYLE_WHITE_SPACE_KEYWORDS, white_space);
+        if let Some(align) = align {
+            style[crate::style::TYPED_STYLE_WORD_TEXT_ALIGN] =
+                code_of(&crate::style::TYPED_STYLE_TEXT_ALIGN_KEYWORDS, align);
+        }
+        style
+    }
+
+    #[test]
+    fn m271_justify_line_flags_and_soft_hyphen_fail_safe_without_provider_metric() {
+        let mut root = words();
+        set_display(&mut root, "block");
+        set_width(&mut root, 1000.0);
+        set_height(&mut root, 200.0);
+        let specs = [spec(-1, 0, 100), text_spec(0, 1, 101)];
+
+        // text-align: justify, width 40, "aa bb cc dd": "aa bb"=34, "cc dd"=30.
+        let styles = vec![
+            root.clone(),
+            m271_explicit_text_style(40.0, Some("justify"), "normal"),
+        ];
+        let advances = [7.0, 7.0, 4.0, 8.0, 8.0, 4.0, 6.0, 6.0, 4.0, 7.0, 7.0];
+        let mut session = build_session_with(
+            styles,
+            &specs,
+            &[(0, run_advances("aa bb cc dd", &advances))],
+            1,
+            (300.0, 200.0),
+        );
+        relayout_now(&mut session);
+        let lines: Vec<&RichLineRow> = session
+            .output_lines()
+            .iter()
+            .filter(|line| line.node_row == 1)
+            .collect();
+        assert_eq!(lines.len(), 2, "two soft-wrapped lines");
+        assert_ne!(
+            lines[0].flags & V2_ABI_LINE_FLAG_JUSTIFY,
+            0,
+            "soft-wrapped non-last line is justified"
+        );
+        assert_eq!(lines[0].flags & V2_ABI_LINE_FLAG_FIRST, V2_ABI_LINE_FLAG_FIRST);
+        assert_eq!(lines[0].flags & V2_ABI_LINE_FLAG_SOFT_HYPHEN, 0);
+        assert_eq!((lines[0].start_char, lines[0].end_char), (0, 5));
+        assert_close(lines[0].w, 40.0, "justified line fills the content width");
+        assert_eq!(
+            lines[1].flags & V2_ABI_LINE_FLAG_JUSTIFY,
+            0,
+            "last (paragraph-end) line is not justified"
+        );
+        assert_eq!(lines[1].flags & V2_ABI_LINE_FLAG_LAST, V2_ABI_LINE_FLAG_LAST);
+        assert_close(lines[1].w, 30.0, "last line natural width");
+        assert_eq!((lines[1].start_char, lines[1].end_char), (6, 11));
+
+        // Soft hyphen on the explicit-advance path (no provider hyphen metric):
+        // the UAX #14 BA break still applies, but no hyphen advance may be guessed.
+        let styles = vec![root.clone(), m271_explicit_text_style(40.0, None, "normal")];
+        let soft_advances = [8.0, 8.0, 8.0, 8.0, 0.0, 8.0, 8.0];
+        let mut session = build_session_with(
+            styles,
+            &specs,
+            &[(0, run_advances("aaaa\u{ad}bb", &soft_advances))],
+            1,
+            (300.0, 200.0),
+        );
+        relayout_now(&mut session);
+        let lines: Vec<&RichLineRow> = session
+            .output_lines()
+            .iter()
+            .filter(|line| line.node_row == 1)
+            .collect();
+        assert_eq!(lines.len(), 2, "break after U+00AD still applies");
+        assert_eq!(
+            lines[0].flags & V2_ABI_LINE_FLAG_SOFT_HYPHEN,
+            0,
+            "no hyphen flag without a provider hyphen metric"
+        );
+        assert_close(lines[0].w, 32.0, "line 0 width without hyphen advance");
+        assert_eq!((lines[0].start_char, lines[0].end_char), (0, 5));
+        assert_close(lines[1].w, 16.0, "line 1 width");
+        assert_eq!((lines[1].start_char, lines[1].end_char), (5, 7));
+    }
+
+    // -----------------------------------------------------------------
     // M205 abi-v2: text options, LayoutGlyphRow, text_out, FCH1 chain
     // -----------------------------------------------------------------
     #[cfg(feature = "abi-v2")]
@@ -16901,6 +17132,8 @@ mod tests {
         const PIPELINE_FONT: &[u8] =
             include_bytes!("../tests/fixtures/font_asset_text_pipeline.faf1");
         const FCH1_CHAIN: &[u8] = include_bytes!("../tests/fixtures/font_chain_fch1.bin");
+        const FALLBACK_FONT: &[u8] =
+            include_bytes!("../tests/fixtures/font_asset_text_pipeline_fallback.faf1");
         const PARITY_CORPUS: &str =
             include_str!("../tests/fixtures/text_layout_parity_corpus.json");
 
@@ -17909,6 +18142,375 @@ mod tests {
             relayout_now(&mut session);
             assert_eq!(session.glyph_row_count(), 0);
             assert_ne!(session.output_digest(), digest_with_glyphs);
+        }
+
+        // -----------------------------------------------------------------
+        // M271: soft-hyphen line-end replacement / justify / ellipsis
+        // -----------------------------------------------------------------
+        fn m271_text_style(width: f32, white_space: &str, align: Option<&str>) -> Vec<u32> {
+            let mut style = words();
+            set_display(&mut style, "block");
+            set_width(&mut style, width);
+            set_scalar(
+                &mut style,
+                TYPED_STYLE_WORD_FONT_SIZE_KIND,
+                TYPED_STYLE_WORD_FONT_SIZE_VALUE,
+                16.0,
+            );
+            style[TYPED_STYLE_WORD_LINE_HEIGHT_KIND] = TYPED_STYLE_LINE_HEIGHT_KIND_PX;
+            style[TYPED_STYLE_WORD_LINE_HEIGHT_VALUE] = 17.0f32.to_bits();
+            style[TYPED_STYLE_WORD_WHITE_SPACE] = code_of(&TYPED_STYLE_WHITE_SPACE_KEYWORDS, white_space);
+            if let Some(align) = align {
+                style[crate::style::TYPED_STYLE_WORD_TEXT_ALIGN] =
+                    code_of(&crate::style::TYPED_STYLE_TEXT_ALIGN_KEYWORDS, align);
+            }
+            style
+        }
+
+        fn m271_pipeline_text_session(
+            text: &str,
+            width: f32,
+            white_space: &str,
+            align: Option<&str>,
+            font_bytes: &[u8],
+            side_fields: Vec<(u32, Vec<u32>)>,
+        ) -> V2AbiSession {
+            let mut session = V2AbiSession::new();
+            session
+                .register_font_asset(1, font_bytes)
+                .expect("register font asset");
+            session
+                .set_text_options(V2_TEXT_OPT_RUST_PIPELINE | V2_TEXT_OPT_EMIT_GLYPHS)
+                .expect("text options");
+            let styles = vec![pipeline_root_style(), m271_text_style(width, white_space, align)];
+            let specs = [spec(-1, 0, 1), text_spec(0, 1, 2)];
+            let mut h = header(2, 2, 1);
+            h.viewport_w = 1000.0;
+            h.viewport_h = 300.0;
+            h.font_asset_id = 1;
+            session
+                .set_tree(&h, columns_from(&specs), styles)
+                .expect("set_tree succeeds");
+            session
+                .stage_text_run(0, V2AbiTextRunInput::utf8(text))
+                .expect("stage text run");
+            if !side_fields.is_empty() {
+                let stream = side_stream_abi(&[(1, side_fields)]);
+                session.set_side_tables_words(&stream).expect("side tables");
+            }
+            session
+        }
+
+        #[test]
+        fn m271_soft_hyphen_line_end_replacement_glyphs() {
+            // Pipeline font at 16px: a=7, b=8, hyphen U+002D=5, U+00AD is a hidden
+            // zero-width format glyph; kern(a,b) = -0.5.
+            let mut session = m271_pipeline_text_session(
+                "aaaa\u{ad}bb",
+                40.0,
+                "normal",
+                None,
+                PIPELINE_FONT,
+                Vec::new(),
+            );
+            relayout_now(&mut session);
+            let lines = session.output_lines();
+            assert_eq!(lines.len(), 2, "soft wrap after the soft hyphen");
+            assert_ne!(
+                lines[0].flags & V2_ABI_LINE_FLAG_SOFT_HYPHEN,
+                0,
+                "line 0 renders the hyphen"
+            );
+            assert_eq!(lines[0].flags & V2_ABI_LINE_FLAG_JUSTIFY, 0);
+            assert_eq!((lines[0].start_char, lines[0].end_char), (0, 5));
+            close(lines[0].w, 33.0, 1.0e-3, "line 0 width = 28 content + 5 hyphen");
+            assert_eq!(lines[1].flags & V2_ABI_LINE_FLAG_SOFT_HYPHEN, 0);
+            close(lines[1].w, 15.5, 1.0e-3, "line 1 width = b(7.5) + b(8)");
+            assert_eq!((lines[1].start_char, lines[1].end_char), (5, 7));
+
+            let glyphs = session.glyph_rows();
+            assert_eq!(glyphs.len(), 7, "4 a + hyphen + 2 b");
+            for index in 0..4 {
+                let glyph = &glyphs[index];
+                assert_eq!(glyph.code_point, 0x61);
+                assert_eq!(glyph.cluster_index, index as u32);
+                close(glyph.advance, 7.0, 1.0e-4, "a advance");
+                close(glyph.x, index as f32 * 7.0, 1.0e-4, "a pen x");
+                assert_eq!(glyph.reserved0, 0);
+            }
+            let hyphen = &glyphs[4];
+            assert_eq!(hyphen.code_point, 0x2d, "U+002D replacement glyph");
+            assert_ne!(hyphen.flags & V2_ABI_GLYPH_FLAG_SOFT_HYPHEN, 0);
+            assert_eq!(hyphen.flags & V2_ABI_GLYPH_FLAG_HIDDEN, 0, "hyphen is visible");
+            close(hyphen.advance, 5.0, 1.0e-4, "provider hyphen advance");
+            close(hyphen.x, 28.0, 1.0e-4, "hyphen pen after the kept prefix");
+            assert_eq!((hyphen.char_start, hyphen.char_end), (4, 5), "source U+00AD slot");
+            assert_eq!(
+                (hyphen.text_byte_start, hyphen.text_byte_end),
+                (4, 6),
+                "source U+00AD UTF-8 bytes"
+            );
+            assert_eq!(hyphen.cluster_index, 4);
+            assert_eq!(hyphen.face_slot, 0);
+            assert_eq!(hyphen.font_asset_id, 1);
+            assert_eq!(hyphen.reserved0, 0);
+            assert_eq!(glyphs[5].code_point, 0x62);
+            close(glyphs[5].x, 0.0, 1.0e-4, "line 1 starts at line.x");
+            close(glyphs[5].advance, 7.5, 1.0e-4, "kern(a,b) applies across the hidden soft hyphen");
+            close(glyphs[6].advance, 8.0, 1.0e-4, "second b advance");
+            assert_eq!(std::str::from_utf8(session.text_out()).unwrap(), "aaaa\u{ad}bb");
+
+            // Incremental relayout (warm cache) keeps identical flags and glyph rows.
+            let glyphs_before: Vec<LayoutGlyphRow> = glyphs.iter().copied().collect();
+            let lines_before: Vec<RichLineRow> = lines.iter().copied().collect();
+            relayout_now(&mut session);
+            assert_eq!(session.output_lines(), &lines_before[..], "warm relayout keeps line flags/widths");
+            assert_eq!(session.glyph_rows(), &glyphs_before[..], "warm relayout keeps glyph rows");
+
+            // M748 negative: content(28) + hyphen(5) = 33 > 32 rejects the soft-hyphen
+            // breakpoint; the whole segment stays on one line with the hyphen hidden.
+            let mut narrow = m271_pipeline_text_session(
+                "aaaa\u{ad}bb",
+                32.0,
+                "normal",
+                None,
+                PIPELINE_FONT,
+                Vec::new(),
+            );
+            relayout_now(&mut narrow);
+            let narrow_lines = narrow.output_lines();
+            assert_eq!(narrow_lines.len(), 1);
+            assert_eq!(narrow_lines[0].flags & V2_ABI_LINE_FLAG_SOFT_HYPHEN, 0);
+            close(narrow_lines[0].w, 43.5, 1.0e-3, "whole segment width (28 + 15.5)");
+            let narrow_glyphs = narrow.glyph_rows();
+            assert_eq!(narrow_glyphs.len(), 7);
+            assert_eq!(narrow_glyphs[4].code_point, 0xad);
+            assert_ne!(narrow_glyphs[4].flags & V2_ABI_GLYPH_FLAG_HIDDEN, 0);
+            assert_eq!(narrow_glyphs[4].flags & V2_ABI_GLYPH_FLAG_SOFT_HYPHEN, 0);
+            close(narrow_glyphs[4].advance, 0.0, 1.0e-4, "hidden zero-width soft hyphen");
+
+            // Paragraph-end soft hyphen: never rendered as a hyphen.
+            let mut tail = m271_pipeline_text_session(
+                "aaaa\u{ad}",
+                100.0,
+                "normal",
+                None,
+                PIPELINE_FONT,
+                Vec::new(),
+            );
+            relayout_now(&mut tail);
+            let tail_lines = tail.output_lines();
+            assert_eq!(tail_lines.len(), 1);
+            assert_eq!(tail_lines[0].flags & V2_ABI_LINE_FLAG_SOFT_HYPHEN, 0);
+            close(tail_lines[0].w, 28.0, 1.0e-3, "paragraph-end soft hyphen hidden");
+            let tail_glyphs = tail.glyph_rows();
+            assert_eq!(tail_glyphs[4].code_point, 0xad);
+            assert_ne!(tail_glyphs[4].flags & V2_ABI_GLYPH_FLAG_HIDDEN, 0);
+        }
+
+        #[test]
+        fn m271_justify_expansion_glyphs_and_line_flags() {
+            // Pipeline font at 16px: a=7, space=4, b=8, c=6, d=7 (no adjacent kern pairs).
+            let mut session = m271_pipeline_text_session(
+                "aa bb cc dd",
+                40.0,
+                "normal",
+                Some("justify"),
+                PIPELINE_FONT,
+                Vec::new(),
+            );
+            relayout_now(&mut session);
+            let lines = session.output_lines();
+            assert_eq!(lines.len(), 2);
+            assert_ne!(
+                lines[0].flags & V2_ABI_LINE_FLAG_JUSTIFY,
+                0,
+                "line 0 is justified"
+            );
+            assert_eq!(lines[0].flags & V2_ABI_LINE_FLAG_FIRST, V2_ABI_LINE_FLAG_FIRST);
+            assert_eq!(lines[0].flags & V2_ABI_LINE_FLAG_LAST, 0);
+            close(lines[0].w, 40.0, 1.0e-3, "justified line fills the content width");
+            assert_eq!(
+                lines[1].flags & V2_ABI_LINE_FLAG_JUSTIFY,
+                0,
+                "last line is not justified"
+            );
+            assert_eq!(lines[1].flags & V2_ABI_LINE_FLAG_LAST, V2_ABI_LINE_FLAG_LAST);
+            close(lines[1].w, 30.0, 1.0e-3, "last line natural width");
+
+            let glyphs = session.glyph_rows();
+            assert_eq!(glyphs.len(), 10, "line0: a a sp b b; line1: c c sp d d");
+            let expected_x = [0.0f32, 7.0, 14.0, 24.0, 32.0];
+            for (index, expected) in expected_x.iter().enumerate() {
+                close(glyphs[index].x, *expected, 1.0e-3, &format!("line0 glyph {index} x"));
+            }
+            let space = &glyphs[2];
+            assert_eq!(space.code_point, 0x20);
+            assert_ne!(space.flags & V2_ABI_GLYPH_FLAG_JUSTIFY_SPACE, 0);
+            close(space.advance, 4.0, 1.0e-4, "base advance stays unexpanded");
+            close(
+                f32::from_bits(space.reserved0),
+                6.0,
+                1.0e-4,
+                "justify_extra in reserved0 (40-34)/1",
+            );
+            assert_eq!(glyphs[0].reserved0, 0);
+            assert_eq!(glyphs[1].reserved0, 0);
+            assert_eq!(glyphs[3].reserved0, 0);
+            assert_eq!(glyphs[4].reserved0, 0);
+            for pair in glyphs[0..5].windows(2) {
+                let extra = f32::from_bits(pair[0].reserved0);
+                close(
+                    pair[1].x,
+                    pair[0].x + pair[0].advance + extra,
+                    1.0e-3,
+                    "x[i+1] = x[i] + advance[i] + justify_extra[i]",
+                );
+            }
+            close(
+                glyphs[4].x + glyphs[4].advance,
+                40.0,
+                1.0e-3,
+                "line 0 glyphs span the justified width",
+            );
+            // Line 1 is the paragraph-end line: natural spacing, no extra.
+            let expected_x1 = [0.0f32, 6.0, 12.0, 16.0, 23.0];
+            for (offset, expected) in expected_x1.iter().enumerate() {
+                close(
+                    glyphs[5 + offset].x,
+                    *expected,
+                    1.0e-3,
+                    &format!("line1 glyph {offset} x"),
+                );
+            }
+            for glyph in &glyphs[5..10] {
+                assert_eq!(glyph.reserved0, 0, "non-justified line carries no extra");
+            }
+            assert_eq!(glyphs[0].line_index, 0);
+            assert_eq!(glyphs[5].line_index, 1);
+
+            // Hard break (pre-wrap newline): the line before it is a paragraph end,
+            // so it must not be justified.
+            let mut hard = m271_pipeline_text_session(
+                "aa bb\ncc dd",
+                40.0,
+                "pre-wrap",
+                Some("justify"),
+                PIPELINE_FONT,
+                Vec::new(),
+            );
+            relayout_now(&mut hard);
+            let hard_lines = hard.output_lines();
+            assert_eq!(hard_lines.len(), 2);
+            assert_eq!(hard_lines[0].flags & V2_ABI_LINE_FLAG_JUSTIFY, 0);
+            close(hard_lines[0].w, 34.0, 1.0e-3, "hard-break line stays natural");
+            assert_eq!(hard_lines[1].flags & V2_ABI_LINE_FLAG_JUSTIFY, 0);
+            close(hard_lines[1].w, 30.0, 1.0e-3, "tail line natural");
+        }
+
+        #[test]
+        fn m271_ellipsis_provider_glyph_authority_contract() {
+            use crate::layout::side_tables::{
+                SIDE_FIELD_TEXT_OVERFLOW, SIDE_TEXT_OVERFLOW_ELLIPSIS,
+            };
+            // Provider FontChain covers U+2026 (12px advance): the layout kernel is the
+            // flag authority and emits the virtual provider ellipsis glyph slot.
+            let mut root = words();
+            set_display(&mut root, "block");
+            set_enum_word(&mut root, TYPED_STYLE_WORD_OVERFLOW, &TYPED_STYLE_OVERFLOW_KEYWORDS, "hidden");
+            set_enum_word(&mut root, TYPED_STYLE_WORD_WHITE_SPACE, &TYPED_STYLE_WHITE_SPACE_KEYWORDS, "nowrap");
+            let mut text_style = words();
+            set_display(&mut text_style, "inline-block");
+            set_scalar(&mut text_style, TYPED_STYLE_WORD_FONT_SIZE_KIND, TYPED_STYLE_WORD_FONT_SIZE_VALUE, 16.0);
+            text_style[TYPED_STYLE_WORD_LINE_HEIGHT_KIND] = TYPED_STYLE_LINE_HEIGHT_KIND_PX;
+            text_style[TYPED_STYLE_WORD_LINE_HEIGHT_VALUE] = 17.0f32.to_bits();
+            set_enum_word(&mut text_style, TYPED_STYLE_WORD_WHITE_SPACE, &TYPED_STYLE_WHITE_SPACE_KEYWORDS, "nowrap");
+            let specs = [spec(-1, 0, 100), text_spec(0, 1, 101)];
+            let build = |font_bytes: &[u8], text: &str, root_width: f32| -> V2AbiSession {
+                let mut root_style = root.clone();
+                set_width(&mut root_style, root_width);
+                let mut session = V2AbiSession::new();
+                session.register_font_asset(1, font_bytes).expect("font");
+                session
+                    .set_text_options(V2_TEXT_OPT_RUST_PIPELINE | V2_TEXT_OPT_EMIT_GLYPHS)
+                    .expect("options");
+                let mut h = header(2, 2, 1);
+                h.viewport_w = 300.0;
+                h.viewport_h = 200.0;
+                h.font_asset_id = 1;
+                session
+                    .set_tree(&h, columns_from(&specs), vec![root_style, text_style.clone()])
+                    .expect("tree");
+                session
+                    .stage_text_run(0, V2AbiTextRunInput::utf8(text))
+                    .expect("stage");
+                let stream = side_stream_abi(&[(
+                    1,
+                    vec![(SIDE_FIELD_TEXT_OVERFLOW, vec![SIDE_TEXT_OVERFLOW_ELLIPSIS])],
+                )]);
+                session.set_side_tables_words(&stream).expect("side tables");
+                session
+            };
+
+            let mut session = build(PIPELINE_FONT, "ABCDEF", 40.0);
+            relayout_now(&mut session);
+            let rows = session.output_rows();
+            assert_ne!(
+                rows[1].flags_out & V2_ABI_FLAG_ELLIPSIS,
+                0,
+                "node FLAG_ELLIPSIS set from the provider ellipsis metric"
+            );
+            let lines = session.output_lines();
+            assert_eq!(lines.len(), 1);
+            assert_ne!(
+                lines[0].flags & V2_ABI_LINE_FLAG_ELLIPSIS,
+                0,
+                "line ellipsis flag"
+            );
+            assert_eq!(
+                (lines[0].start_char, lines[0].end_char),
+                (0, 3),
+                "2 kept chars + reserved virtual slot"
+            );
+            close(lines[0].w, 40.0, 1.0e-3, "line box truncated to parent content width");
+            let glyphs = session.glyph_rows();
+            assert_eq!(glyphs.len(), 3, "A, B + virtual provider ellipsis glyph");
+            assert_eq!(glyphs[0].code_point, 0x41);
+            close(glyphs[0].advance, 11.0, 1.0e-4, "A advance");
+            assert_eq!(glyphs[1].code_point, 0x42);
+            close(glyphs[1].x, 11.0, 1.0e-4, "B pen");
+            close(glyphs[1].advance, 10.0, 1.0e-4, "B advance");
+            let ellipsis = &glyphs[2];
+            assert_eq!(ellipsis.code_point, 0x2026, "provider ellipsis glyph U+2026");
+            assert_ne!(ellipsis.flags & V2_ABI_GLYPH_FLAG_ELLIPSIS, 0);
+            assert_eq!(ellipsis.flags & V2_ABI_GLYPH_FLAG_HIDDEN, 0);
+            close(ellipsis.advance, 12.0, 1.0e-4, "provider U+2026 advance");
+            close(ellipsis.x, 21.0, 1.0e-4, "ellipsis pen after kept prefix");
+            assert_eq!((ellipsis.char_start, ellipsis.char_end), (2, 3), "reserved slot");
+            assert_eq!(
+                (ellipsis.text_byte_start, ellipsis.text_byte_end),
+                (2, 2),
+                "empty byte range at kept prefix end"
+            );
+            assert_eq!(ellipsis.font_asset_id, 1);
+            assert_eq!(ellipsis.face_slot, 0);
+            assert_eq!(ellipsis.reserved0, 0);
+
+            // Negative: provider chain without U+2026 (fallback fixture covers only
+            // U+4E2D / U+1F600) and no AIRS advance hint -> fail-safe, no flags, no glyph.
+            let mut no_ellipsis = build(FALLBACK_FONT, "中中中", 30.0);
+            relayout_now(&mut no_ellipsis);
+            let no_rows = no_ellipsis.output_rows();
+            assert_eq!(
+                no_rows[1].flags_out & V2_ABI_FLAG_ELLIPSIS,
+                0,
+                "no ellipsis flag without a measurable provider ellipsis glyph"
+            );
+            let no_lines = no_ellipsis.output_lines();
+            assert_eq!(no_lines[0].flags & V2_ABI_LINE_FLAG_ELLIPSIS, 0);
+            close(no_lines[0].w, 46.5, 1.0e-3, "fail-safe keeps the full natural width");
+            let codes: Vec<u32> = no_ellipsis.glyph_rows().iter().map(|g| g.code_point).collect();
+            assert_eq!(codes, vec![0x4e2d, 0x4e2d, 0x4e2d]);
         }
     }
 

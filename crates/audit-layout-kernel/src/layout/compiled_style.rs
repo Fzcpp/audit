@@ -1466,14 +1466,15 @@ pub(crate) fn fnv1a32(bytes: &[u8]) -> u32 {
     hash
 }
 
-/// 与 inline/flex 对齐分支等价的 textAlign 归一分类：0=left/other，1=right/end，2=center。
+/// 与 inline/flex 对齐分支等价的 textAlign 归一分类：0=left/other，1=right/end，2=center，
+/// 3=justify（CSS Text 3 §7.3；仅行内流软折行非段落末行参与拉伸，flex/grid 匿名项按 0 处理）。
 #[inline]
 fn normalized_text_align_kind(raw: &str, rtl: bool) -> u8 {
     match raw {
         "start" => if rtl { 1 } else { 0 },
         "end" => if rtl { 0 } else { 1 },
         "-webkit-center" => 2,
-        other => match other { "center" => 2, "right" | "end" => 1, _ => 0 },
+        other => match other { "center" => 2, "right" | "end" => 1, "justify" => 3, _ => 0 },
     }
 }
 

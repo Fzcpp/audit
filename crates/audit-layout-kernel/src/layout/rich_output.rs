@@ -302,6 +302,12 @@ pub const LINE_FLAG_LAST: u32 = 1 << 1;
 /// 的虚拟占位槽：源文本只保留 `[start_char, end_char - 1)` 前缀（可为空），该槽不消费
 /// 源文本字符；消费方应渲染 `源前缀 + "…"`，`end_char` 之后仍可能有未显示的源文本。
 pub const LINE_FLAG_ELLIPSIS: u32 = 1 << 2;
+/// M271 行表 `flags` bit3：该行参与 CSS Text 3 §7.3 `text-align: justify` 的等额空格拉伸
+/// （软折行收尾的非段落末行；行宽 `w` 为对齐盒宽，空格字形带 justify extra）。
+pub const LINE_FLAG_JUSTIFY: u32 = 1 << 3;
+/// M271 行表 `flags` bit4：该行在软折行行尾把 U+00AD 软连字符显形为 U+002D 连字符
+/// （行宽 `w` 已含 provider 实测的连字符 advance；行区间末字符槽是源 U+00AD 槽位）。
+pub const LINE_FLAG_SOFT_HYPHEN: u32 = 1 << 4;
 
 /// `sticky_index` 无 sticky 行哨兵（非 sticky 节点）。
 pub const RICH_STICKY_INDEX_NONE: i32 = -1;
@@ -1093,6 +1099,12 @@ pub fn build_rich_output(input: RichOutputBuildInput<'_, '_>) -> Result<RichOutp
                     line_flags |= LINE_FLAG_ELLIPSIS;
                 }
             }
+            if line.justify_extra > 0.0 {
+                line_flags |= LINE_FLAG_JUSTIFY;
+            }
+            if line.soft_hyphen.is_some() {
+                line_flags |= LINE_FLAG_SOFT_HYPHEN;
+            }
             lines.push(RichLineRow {
                 node_row: row_index,
                 line_index: usize_to_u32(line_index),
@@ -1610,8 +1622,8 @@ mod tests {
             [0.0, 0.0, 200.0, 60.0],
             [0.0, 0.0, 200.0, 60.0],
             vec![
-                LineBox { start: 0, end: 5, x: 5.0, width: 48.0, baseline: 14.3 },
-                LineBox { start: 6, end: 8, x: 5.25, width: 20.5, baseline: 34.3 },
+                LineBox { start: 0, end: 5, x: 5.0, width: 48.0, baseline: 14.3, ..LineBox::default() },
+                LineBox { start: 6, end: 8, x: 5.25, width: 20.5, baseline: 34.3, ..LineBox::default() },
             ],
         );
         let mut node = base_node(&record);
@@ -1652,7 +1664,7 @@ mod tests {
         let record = rec(
             [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 25.0],
             [f32::NAN, f32::NAN, f32::NAN, f32::NAN],
-            vec![LineBox { start: 0, end: 1, x: f32::NAN, width: f32::INFINITY, baseline: f32::NAN }],
+            vec![LineBox { start: 0, end: 1, x: f32::NAN, width: f32::INFINITY, baseline: f32::NAN, ..LineBox::default() }],
         );
         let mut node = base_node(&record);
         node.margin_box = [f32::NEG_INFINITY, f32::NAN, f32::INFINITY, 10.0];
@@ -1865,8 +1877,8 @@ mod tests {
             [0.0, 0.0, 100.0, 40.0],
             [0.0, 0.0, 100.0, 40.0],
             vec![
-                LineBox { start: 0, end: 4, x: 0.0, width: 30.0, baseline: 15.41 },
-                LineBox { start: 4, end: 8, x: 0.0, width: 30.0, baseline: 35.41 },
+                LineBox { start: 0, end: 4, x: 0.0, width: 30.0, baseline: 15.41, ..LineBox::default() },
+                LineBox { start: 4, end: 8, x: 0.0, width: 30.0, baseline: 35.41, ..LineBox::default() },
             ],
         );
         let tables = build(&[base_node(&record)], [0.0, 0.0, 400.0, 300.0]);
@@ -2197,14 +2209,14 @@ mod tests {
                 [0.0, 0.0, 200.0, 60.0],
                 [0.0, 0.0, 200.0, 60.0],
                 vec![
-                    LineBox { start: 0, end: 5, x: 5.0, width: 48.0, baseline: 14.3 },
-                    LineBox { start: 6, end: 8, x: 5.0, width: 20.0, baseline: 34.3 },
+                    LineBox { start: 0, end: 5, x: 5.0, width: 48.0, baseline: 14.3, ..LineBox::default() },
+                    LineBox { start: 6, end: 8, x: 5.0, width: 20.0, baseline: 34.3, ..LineBox::default() },
                 ],
             ),
             rec(
                 [0.0, 60.0, 200.0, 20.0],
                 [0.0, 60.0, 200.0, 20.0],
-                vec![LineBox { start: 0, end: 1, x: 2.0, width: 10.0, baseline: 12.0 }],
+                vec![LineBox { start: 0, end: 1, x: 2.0, width: 10.0, baseline: 12.0, ..LineBox::default() }],
             ),
         ];
         let mut nodes: Vec<RichNodeInput<'_>> = records.iter().map(base_node).collect();
@@ -2257,8 +2269,8 @@ mod tests {
     #[test]
     fn line_height_fallback_uses_wrapped_baseline_step_and_zero_without_metrics() {
         let two_lines = vec![
-            LineBox { start: 0, end: 2, x: 0.0, width: 10.0, baseline: 14.0 },
-            LineBox { start: 2, end: 4, x: 0.0, width: 10.0, baseline: 34.0 },
+            LineBox { start: 0, end: 2, x: 0.0, width: 10.0, baseline: 14.0, ..LineBox::default() },
+            LineBox { start: 2, end: 4, x: 0.0, width: 10.0, baseline: 34.0, ..LineBox::default() },
         ];
         let record = rec([0.0, 0.0, 100.0, 40.0], [0.0, 0.0, 100.0, 40.0], two_lines);
         let tables = build(&[base_node(&record)], [0.0, 0.0, 200.0, 200.0]);
@@ -2278,7 +2290,7 @@ mod tests {
         let single_record = rec(
             [0.0, 0.0, 100.0, 20.0],
             [0.0, 0.0, 100.0, 20.0],
-            vec![LineBox { start: 0, end: 1, x: 0.0, width: 10.0, baseline: 14.0 }],
+            vec![LineBox { start: 0, end: 1, x: 0.0, width: 10.0, baseline: 14.0, ..LineBox::default() }],
         );
         let tables3 = build(&[base_node(&single_record)], [0.0, 0.0, 200.0, 200.0]);
         assert_eq!(tables3.lines[0].h, 0.0);

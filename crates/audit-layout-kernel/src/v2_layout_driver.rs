@@ -104,6 +104,9 @@ pub struct V2TextInput {
     pub trim_width: Option<f32>,
     /// x 高度（`vertical-align: middle` 用）；缺省 0，由引擎自身规则处理。
     pub x_height: Option<f32>,
+    /// M271: provider 实测的 U+002D 连字符 advance（px，按运行字号）。
+    /// 软连字符 U+00AD 软折行行尾替换用它；`None` = 不可实测，fail-safe 不显形。
+    pub soft_hyphen_advance: Option<f32>,
 }
 
 /// 一次布局求值的请求：viewport + 额外脏行 + 行索引文本输入。
@@ -181,6 +184,12 @@ pub struct V2DriverLineRow {
     pub x: f32,
     pub width: f32,
     pub baseline_y: f32,
+    /// M271: 本行在软折行行尾显形的软连字符 advance（px）；`None` = 未显形。
+    /// `width` 已包含该 advance。
+    pub soft_hyphen: Option<f32>,
+    /// M271: 本行的 CSS Text 3 §7.3 justify 每空格分摊量（px）；0 = 未拉伸。
+    /// `width` 已包含展开总量。
+    pub justify_extra: f32,
 }
 
 /// 单次布局求值统计（缓存/解码计数用于测试与后续诊断）。
@@ -540,6 +549,7 @@ fn build_row_text(row: u32, input: &V2TextInput) -> Result<V2RowText, V2LayoutDr
         text: Some(input.text.clone()),
         text_offset: Some(0),
         advances: Some(input.advances.clone()),
+        soft_hyphen_advance: input.soft_hyphen_advance,
         line_ascent,
         line_box_height,
         advance_only: false,
@@ -1379,6 +1389,8 @@ impl V2LayoutDriver {
                             x: line.x,
                             width: line.width,
                             baseline_y: line.baseline,
+                            soft_hyphen: line.soft_hyphen,
+                            justify_extra: line.justify_extra,
                         });
                     }
                 }
@@ -1620,6 +1632,7 @@ mod tests {
             line_box_height: Some(20.0),
             trim_width: None,
             x_height: Some(6.0),
+            soft_hyphen_advance: None,
         }
     }
 
@@ -3400,6 +3413,7 @@ mod tests {
                 line_box_height: Some(20.0),
                 trim_width: None,
                 x_height: Some(10.0),
+                soft_hyphen_advance: None,
             }
         };
         let inputs = vec![
@@ -3560,6 +3574,7 @@ mod tests {
             line_box_height: Some(24.75),
             trim_width: None,
             x_height: Some(7.5),
+            soft_hyphen_advance: None,
         };
         let inputs = vec![
             None,
@@ -3633,6 +3648,7 @@ mod tests {
             line_box_height: Some(24.75),
             trim_width: None,
             x_height: Some(7.5),
+            soft_hyphen_advance: None,
         };
         let inputs = vec![None, None, Some(input)];
         let out = run_layout(&mut driver, &session, 1000.0, 900.0, &inputs);
@@ -3866,4 +3882,167 @@ mod tests {
             "hidden row stays hidden after side flip"
         );
     }
+
+    // -----------------------------------------------------------------
+    // M271: text-align justify expansion + soft-hyphen line-end replacement
+    // -----------------------------------------------------------------
+    fn m271_text_run(text: &str, advances: &[f32], soft_hyphen_advance: Option<f32>) -> V2TextInput {
+        V2TextInput {
+            text: text.to_string(),
+            advances: advances.to_vec(),
+            ascent: 12.0,
+            descent: 4.0,
+            normal_line_height: 16.0,
+            line_ascent: Some(12.0),
+            line_box_height: Some(16.0),
+            trim_width: None,
+            x_height: Some(6.0),
+            soft_hyphen_advance,
+        }
+    }
+
+    fn m271_block_with_text_style(width: f32, align: &str, white_space: &str) -> (Vec<u32>, Vec<u32>) {
+        let mut root = words();
+        set_display(&mut root, "block");
+        set_width(&mut root, width);
+        set_scalar(&mut root, TYPED_STYLE_WORD_FONT_SIZE_KIND, TYPED_STYLE_WORD_FONT_SIZE_VALUE, 16.0);
+        set_line_height_px(&mut root, 16.0);
+        set_enum_word(&mut root, TYPED_STYLE_WORD_TEXT_ALIGN, &TYPED_STYLE_TEXT_ALIGN_KEYWORDS, align);
+        set_enum_word(&mut root, TYPED_STYLE_WORD_WHITE_SPACE, &TYPED_STYLE_WHITE_SPACE_KEYWORDS, white_space);
+        let mut text = words();
+        set_display(&mut text, "inline-block");
+        set_scalar(&mut text, TYPED_STYLE_WORD_FONT_SIZE_KIND, TYPED_STYLE_WORD_FONT_SIZE_VALUE, 16.0);
+        set_line_height_px(&mut text, 16.0);
+        set_enum_word(&mut text, TYPED_STYLE_WORD_WHITE_SPACE, &TYPED_STYLE_WHITE_SPACE_KEYWORDS, white_space);
+        (root, text)
+    }
+
+    #[test]
+    fn m271_justify_expands_soft_wrapped_lines_only() {
+        let specs = vec![
+            plain(-1, 0, 100),
+            Spec { parent: 0, style_id: 1, external: 101, flags: V2NodeFlags::HAS_TEXT, intrinsic: None },
+        ];
+        let (root, text_style) = m271_block_with_text_style(40.0, "justify", "normal");
+        let session = session_from(vec![root, text_style], &specs);
+        // "aa bb cc dd": a=7 space=4 b=8 c=6 d=7 -> "aa bb"=34, "cc dd"=30.
+        let advances = vec![7.0, 7.0, 4.0, 8.0, 8.0, 4.0, 6.0, 6.0, 4.0, 7.0, 7.0];
+        let inputs = vec![None, Some(m271_text_run("aa bb cc dd", &advances, None))];
+        let mut driver = V2LayoutDriver::new();
+        let out = run_layout(&mut driver, &session, 200.0, 200.0, &inputs);
+        let lines: Vec<V2DriverLineRow> = out.lines.iter().copied().filter(|line| line.row == 1).collect();
+        assert_eq!(lines.len(), 2, "two lines");
+        assert_close(lines[0].width, 40.0, "justified line 0 fills the content width");
+        assert_close(lines[0].justify_extra, 6.0, "one internal space absorbs 40-34");
+        assert_eq!((lines[0].start, lines[0].end), (0, 5), "line 0 source range");
+        assert_close(lines[1].width, 30.0, "last line stays natural width");
+        assert_close(lines[1].justify_extra, 0.0, "last line not justified");
+        assert_eq!((lines[1].start, lines[1].end), (6, 11), "line 1 source range");
+        assert_eq!(box_row(&out, 101).line_count, 2);
+
+        // Control: text-align left keeps the natural 34px line.
+        let (root_left, text_left) = m271_block_with_text_style(40.0, "left", "normal");
+        let session_left = session_from(vec![root_left, text_left], &specs);
+        let mut driver_left = V2LayoutDriver::new();
+        let out_left = run_layout(&mut driver_left, &session_left, 200.0, 200.0, &inputs);
+        let lines_left: Vec<V2DriverLineRow> = out_left.lines.iter().copied().filter(|line| line.row == 1).collect();
+        assert_eq!(lines_left.len(), 2);
+        assert_close(lines_left[0].width, 34.0, "left line 0 natural width");
+        assert_close(lines_left[0].justify_extra, 0.0, "left line 0 not justified");
+
+        // Warm cache pass (same driver/session) must preserve justify_extra.
+        let cached = run_layout(&mut driver, &session, 200.0, 200.0, &inputs);
+        let cached_lines: Vec<V2DriverLineRow> = cached.lines.iter().copied().filter(|line| line.row == 1).collect();
+        assert_eq!(cached_lines, lines, "cached relayout preserves justify_extra");
+    }
+
+    #[test]
+    fn m271_justify_skips_hard_break_and_spaceless_lines() {
+        let specs = vec![
+            plain(-1, 0, 100),
+            Spec { parent: 0, style_id: 1, external: 101, flags: V2NodeFlags::HAS_TEXT, intrinsic: None },
+        ];
+        // Hard break (pre-wrap newline) before paragraph end must not stretch.
+        let (root, text_style) = m271_block_with_text_style(40.0, "justify", "pre-wrap");
+        let session = session_from(vec![root, text_style], &specs);
+        let advances = vec![7.0, 7.0, 4.0, 8.0, 8.0, 0.0, 6.0, 6.0, 4.0, 7.0, 7.0];
+        let inputs = vec![None, Some(m271_text_run("aa bb\ncc dd", &advances, None))];
+        let mut driver = V2LayoutDriver::new();
+        let out = run_layout(&mut driver, &session, 200.0, 200.0, &inputs);
+        let lines: Vec<V2DriverLineRow> = out.lines.iter().copied().filter(|line| line.row == 1).collect();
+        assert_eq!(lines.len(), 2, "hard break produces two lines");
+        assert_close(lines[0].width, 34.0, "hard-break line is a paragraph end (not stretched)");
+        assert_close(lines[0].justify_extra, 0.0, "hard-break line has no justify extra");
+        assert_close(lines[1].width, 30.0, "tail line natural");
+        assert_close(lines[1].justify_extra, 0.0, "tail line has no justify extra");
+
+        // Soft-wrapped CJK line without any U+0020 space: no expansion point, no stretch.
+        let (root_cjk, text_cjk) = m271_block_with_text_style(30.0, "justify", "normal");
+        let session_cjk = session_from(vec![root_cjk, text_cjk], &specs);
+        let inputs_cjk = vec![None, Some(m271_text_run("中文字体", &[12.0, 12.0, 12.0, 12.0], None))];
+        let mut driver_cjk = V2LayoutDriver::new();
+        let out_cjk = run_layout(&mut driver_cjk, &session_cjk, 200.0, 200.0, &inputs_cjk);
+        let lines_cjk: Vec<V2DriverLineRow> = out_cjk.lines.iter().copied().filter(|line| line.row == 1).collect();
+        assert_eq!(lines_cjk.len(), 2, "CJK wraps between characters");
+        assert_close(lines_cjk[0].width, 24.0, "spaceless line keeps natural width");
+        assert_close(lines_cjk[0].justify_extra, 0.0, "no justify point -> no extra");
+    }
+
+    #[test]
+    fn m271_soft_hyphen_line_end_replacement_driver() {
+        let specs = vec![
+            plain(-1, 0, 100),
+            Spec { parent: 0, style_id: 1, external: 101, flags: V2NodeFlags::HAS_TEXT, intrinsic: None },
+        ];
+        let (root, text_style) = m271_block_with_text_style(40.0, "left", "normal");
+        let session = session_from(vec![root, text_style], &specs);
+        // "aaaa\u{ad}bb": a=8, shy=0, b=8; provider hyphen advance = 6.
+        let advances = vec![8.0, 8.0, 8.0, 8.0, 0.0, 8.0, 8.0];
+        let inputs = vec![None, Some(m271_text_run("aaaa\u{ad}bb", &advances, Some(6.0)))];
+        let mut driver = V2LayoutDriver::new();
+        let out = run_layout(&mut driver, &session, 200.0, 200.0, &inputs);
+        let lines: Vec<V2DriverLineRow> = out.lines.iter().copied().filter(|line| line.row == 1).collect();
+        assert_eq!(lines.len(), 2, "soft wrap after the soft hyphen");
+        assert_close(lines[0].width, 38.0, "line 0 = 32 content + 6 hyphen advance");
+        assert_eq!(lines[0].soft_hyphen, Some(6.0), "line 0 renders the hyphen");
+        assert_eq!((lines[0].start, lines[0].end), (0, 5), "line 0 includes the U+00AD slot");
+        assert_close(lines[1].width, 16.0, "line 1 natural width");
+        assert_eq!(lines[1].soft_hyphen, None);
+        assert_eq!((lines[1].start, lines[1].end), (5, 7), "line 1 starts after the soft hyphen");
+
+        // Warm cache pass (same driver/session) must preserve the line metadata.
+        let cached = run_layout(&mut driver, &session, 200.0, 200.0, &inputs);
+        let cached_lines: Vec<V2DriverLineRow> = cached.lines.iter().copied().filter(|line| line.row == 1).collect();
+        assert_eq!(cached_lines, lines, "cached relayout preserves soft-hyphen metadata");
+
+        // M748: content + hyphen > limit disables the soft-hyphen breakpoint;
+        // the whole segment stays on one line with the hyphen hidden.
+        let (root_narrow, text_narrow) = m271_block_with_text_style(32.0, "left", "normal");
+        let session_narrow = session_from(vec![root_narrow, text_narrow], &specs);
+        let mut driver_narrow = V2LayoutDriver::new();
+        let out_narrow = run_layout(&mut driver_narrow, &session_narrow, 200.0, 200.0, &inputs);
+        let lines_narrow: Vec<V2DriverLineRow> = out_narrow.lines.iter().copied().filter(|line| line.row == 1).collect();
+        assert_eq!(lines_narrow.len(), 1, "over-wide hyphen breakpoint stays one line");
+        assert_close(lines_narrow[0].width, 48.0, "whole segment overflow width (hyphen hidden)");
+        assert_eq!(lines_narrow[0].soft_hyphen, None, "no hyphen when the breakpoint is rejected");
+
+        // No provider hyphen metric: fail-safe (break still applies, no hyphen advance).
+        let inputs_no_metric = vec![None, Some(m271_text_run("aaaa\u{ad}bb", &advances, None))];
+        let mut driver_no_metric = V2LayoutDriver::new();
+        let out_no_metric = run_layout(&mut driver_no_metric, &session, 200.0, 200.0, &inputs_no_metric);
+        let lines_no_metric: Vec<V2DriverLineRow> = out_no_metric.lines.iter().copied().filter(|line| line.row == 1).collect();
+        assert_eq!(lines_no_metric.len(), 2);
+        assert_close(lines_no_metric[0].width, 32.0, "no hyphen advance without provider metric");
+        assert_eq!(lines_no_metric[0].soft_hyphen, None);
+
+        // Paragraph-end soft hyphen (no following content) never renders a hyphen.
+        let inputs_end = vec![None, Some(m271_text_run("aaaa\u{ad}", &[8.0, 8.0, 8.0, 8.0, 0.0], Some(6.0)))];
+        let mut driver_end = V2LayoutDriver::new();
+        let out_end = run_layout(&mut driver_end, &session, 200.0, 200.0, &inputs_end);
+        let lines_end: Vec<V2DriverLineRow> = out_end.lines.iter().copied().filter(|line| line.row == 1).collect();
+        assert_eq!(lines_end.len(), 1);
+        assert_close(lines_end[0].width, 32.0, "paragraph-end soft hyphen stays hidden");
+        assert_eq!(lines_end[0].soft_hyphen, None);
+    }
+
 }
