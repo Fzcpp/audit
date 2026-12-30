@@ -10,6 +10,15 @@ license = "PolyForm-Noncommercial-1.0.0"
 name = "audit_font_shaper"
 crate-type = ["cdylib", "rlib"]
 
+[features]
+default = []
+# M395 RES-1: default-off additive glyph-atlas shelf-packing planner exports
+# (`fs_atlas_plan`, `fs_atlas_plan_output_ptr`, `fs_atlas_plan_output_len`).
+# Off by default so the committed `dist/audit_font_shaper.wasm` keeps its
+# 15 `fs_*` functions / 18 exports unchanged; the profile artifact lives in
+# `dist-atlas-plan/audit_font_shaper.wasm` (see ATLAS_PLAN_ABI.md).
+atlas-plan = []
+
 [dependencies]
 audit-arena = { path = "../audit-arena" }
 ttf-parser = "0.25"

@@ -74,6 +74,8 @@
 //! across a safe arena relocation (`fs_input_ensure_capacity` / another kernel's
 //! `stage_ensure`).
 
+#[cfg(feature = "atlas-plan")]
+pub mod atlas_plan;
 mod safety;
 mod shaper;
 
