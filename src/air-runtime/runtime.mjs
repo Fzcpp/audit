@@ -122,14 +122,25 @@
  *     injected `deps.renderPlanKernelResolver(source, deps)` (for example `resolveRenderPlanKernel` from
  *     `air-runtime/index.mjs`); host boot can also resolve once with `resolveRuntimeRenderPlanKernel(deps)` and
  *     inject the handle as `deps.renderPlanKernel` (at most one source). `runtime.mjs` intentionally does not
- *     import the adapter or `air-kernel-bridge` (they stay out of the wx shared engine bundle); raw sources
- *     without a resolver fail closed. The resolved kernel is exposed as `runtime.renderPlanKernel` (`null` when
- *     absent) plus `runtime.setRenderPlanKernel(value)` (late wiring after construction),
- *     `runtime.invokeRenderPlanKernel(input)` and `runtime.disposeRenderPlanKernel()`. The injected kernel does
- *     not replace the default pure-JS `buildRenderPlan` frame path, so frame output is unchanged whether or not a
- *     kernel is injected. M254: `runtime.invokeRenderPlanKernelFromSegments(input, segments)` routes Core ABI v3
- *     handoff builds through the kernel/bridge `buildFromSegments` and fails closed with `KERNEL_UNAVAILABLE` when
- *     the kernel is absent or cannot consume segments.
+ *     import the legacy kernel module or `air-kernel-bridge` (they stay out of the wx shared engine bundle); raw
+ *     sources without a resolver fail closed. The resolved kernel is exposed as `runtime.renderPlanKernel` (`null`
+ *     when absent) plus `runtime.setRenderPlanKernel(value)` (late wiring after construction),
+ *     `runtime.invokeRenderPlanKernel(input)` and `runtime.disposeRenderPlanKernel()`. Unless
+ *     `deps.renderPlanMode === 'kernel'` the injected kernel does not replace the default pure-JS `buildRenderPlan`
+ *     frame path, so frame output is unchanged whether or not a kernel is injected.
+ *   - `deps.renderPlanMode` (M259, optional): `'js'` (default) or `'kernel'` (opt-in production staging adapter
+ *     `render-plan-core.mjs`). In kernel mode the frame build path replaces
+ *     `buildRenderPlan` / `createDrawRenderPlan` / `packRenderPlan` with `adapter.buildPlan(input)` from a core
+ *     adapter resolved from `deps.renderPlanCore` / `deps.renderPlanKernel` (adapter handle) / `deps.unifiedCore`
+ *     (raw unified-core `{ exports, memory }` binding or exports table, Core ABI 2/3) / `deps.renderPlanCoreResolver`;
+ *     the adapter's `plan` / `drawPlan` / `packed` / `drawPacked` feed the existing cache-reuse, backdrop segment,
+ *     composite ctx and diagnostics paths. No silent JS fallback: unsupported features fail closed through the
+ *     frame guard; `deps.renderPlanFallback === 'js'` is a migration-only A/B escape hatch (default off) counted in
+ *     `getStats().kernelFallbacks`. `runtime.renderPlanCore` exposes the resolved adapter (`null` in js mode) and
+ *     `runtime.setRenderPlanKernel(value)` accepts an adapter or raw core binding in kernel mode. M254:
+ *     `runtime.invokeRenderPlanKernelFromSegments(input, segments)` routes Core ABI v3 handoff builds through the
+ *     kernel/bridge `buildFromSegments` and fails closed with `KERNEL_UNAVAILABLE` when the kernel is absent or
+ *     cannot consume segments.
  *
  * Font-family lists: layout font descriptors (`layoutOptionsFor`) resolve the complete CSS family list from
  * normalized `fontFamilyCss` / `fontFamilyList`, `fontFamilyStrId` side tables, raw style and font base (in that
@@ -267,6 +278,12 @@ import {
   resolveFontFamilyCss,
 } from './render-plan.mjs';
 import { createFrameScheduler } from './scheduler.mjs';
+import {
+  RENDER_PLAN_CORE_ERROR,
+  RenderPlanCoreError,
+  createRenderPlanCoreAdapter,
+  isRenderPlanCoreAdapter,
+} from './render-plan-core.mjs';
 
 // M874: sticky side-band scroll integration helpers (M845 metadata x M846 math).
 // Pure helpers are module-scope so RC2 tests can pin them directly; the runtime
@@ -1501,6 +1518,130 @@ function isKernelTypedError(error) {
   return error instanceof Error && error.name === 'RenderPlanKernelError' && typeof error.code === 'string';
 }
 
+function isCoreTypedError(error) {
+  return error instanceof Error && error.name === 'RenderPlanCoreError' && typeof error.code === 'string';
+}
+
+// M259: kernel-mode core adapter resolution (deps.renderPlanMode === 'kernel').
+// Accepts an already-resolved adapter (`renderPlanCore` / `renderPlanKernel`),
+// a raw unified-core binding `{ exports, memory }` / exports table
+// (`renderPlanCore` / `unifiedCore` / `renderPlanKernel`), or a
+// `renderPlanCoreResolver(source, deps)` factory. Legacy bridge-based kernel
+// handles are rejected: kernel mode requires the production staging adapter.
+function resolveKernelModeCoreAdapter(deps) {
+  const readDep = (key) => {
+    const result = kernelProp(deps, key);
+    if (!result.ok) {
+      throw runtimeKernelError(
+        `runtime deps.${key} getter threw: ${kernelErrorText(result.error)}`,
+        RUNTIME_KERNEL_ERROR_CODES.INVALID_OPTIONS,
+        { key, cause: result.error },
+      );
+    }
+    return result.value;
+  };
+  const resolverRaw = readDep('renderPlanCoreResolver');
+  if (resolverRaw !== undefined && resolverRaw !== null && typeof resolverRaw !== 'function') {
+    throw runtimeKernelError(
+      `runtime deps.renderPlanCoreResolver must be a function (source, deps) => adapter | null (received ${typeof resolverRaw})`,
+      RUNTIME_KERNEL_ERROR_CODES.INVALID_OPTIONS,
+      { key: 'renderPlanCoreResolver', type: typeof resolverRaw },
+    );
+  }
+  const resolver = typeof resolverRaw === 'function' ? resolverRaw : null;
+  const supplied = [];
+  for (const key of ['renderPlanCore', 'renderPlanKernel', 'unifiedCore']) {
+    const value = readDep(key);
+    if (value !== undefined && value !== null) supplied.push([key, value]);
+  }
+  if (supplied.length > 1) {
+    throw runtimeKernelError(
+      `runtime deps combine multiple render-plan core sources (${supplied.map((entry) => entry[0]).join(', ')})`,
+      RUNTIME_KERNEL_ERROR_CODES.INVALID_OPTIONS,
+      { conflict: supplied.map((entry) => entry[0]) },
+    );
+  }
+  const acceptResolved = (resolved, sourceKey) => {
+    if (resolved === null || resolved === undefined) return null;
+    if (isRenderPlanCoreAdapter(resolved)) {
+      if (resolved.disposed) {
+        throw runtimeKernelError(`deps.${sourceKey} render-plan core adapter has been disposed`, RUNTIME_KERNEL_ERROR_CODES.DISPOSED, { source: sourceKey });
+      }
+      return resolved;
+    }
+    throw runtimeKernelError(
+      `render-plan core resolver must return a render-plan core adapter (createRenderPlanCoreAdapter / resolveRuntimeRenderPlanCore) for deps.${sourceKey}`,
+      RUNTIME_KERNEL_ERROR_CODES.INVALID_SOURCE,
+      { source: sourceKey },
+    );
+  };
+  const callResolver = (source, sourceKey) => {
+    let resolved;
+    try {
+      resolved = resolver(source, deps);
+    } catch (error) {
+      if (isCoreTypedError(error) || isKernelTypedError(error)) throw error;
+      throw runtimeKernelError(
+        `render-plan core resolver threw: ${kernelErrorText(error)}`,
+        RUNTIME_KERNEL_ERROR_CODES.INVALID_SOURCE,
+        { source: sourceKey, cause: error },
+      );
+    }
+    return acceptResolved(resolved, sourceKey);
+  };
+  if (supplied.length === 0) {
+    if (!resolver) return null;
+    return callResolver(undefined, 'factory');
+  }
+  const [key, value] = supplied[0];
+  if (isRenderPlanCoreAdapter(value)) {
+    if (value.disposed) {
+      throw runtimeKernelError(`deps.${key} render-plan core adapter has been disposed`, RUNTIME_KERNEL_ERROR_CODES.DISPOSED, { source: key });
+    }
+    return value;
+  }
+  if (key === 'renderPlanKernel' && typeof value === 'function') {
+    const produced = callKernelFactory(value, deps, 'deps.renderPlanKernel');
+    if (produced === null || produced === undefined) return null;
+    if (isRenderPlanCoreAdapter(produced)) {
+      if (produced.disposed) {
+        throw runtimeKernelError('deps.renderPlanKernel() factory returned a disposed render-plan core adapter', RUNTIME_KERNEL_ERROR_CODES.DISPOSED, { source: key });
+      }
+      return produced;
+    }
+    if (resolver) return callResolver({ [key]: produced }, key);
+    try {
+      return createRenderPlanCoreAdapter(produced);
+    } catch (error) {
+      if (isCoreTypedError(error)) throw error;
+      throw runtimeKernelError(
+        `deps.renderPlanKernel() factory did not return a render-plan core adapter or core binding: ${kernelErrorText(error)}`,
+        RUNTIME_KERNEL_ERROR_CODES.INVALID_SOURCE,
+        { source: key, cause: error },
+      );
+    }
+  }
+  if (key === 'renderPlanKernel' && kernelValueShape(value).kind !== 'none') {
+    throw runtimeKernelError(
+      'deps.renderPlanKernel is a legacy render-plan kernel handle/bridge; renderPlanMode "kernel" requires a render-plan core adapter from createRenderPlanCoreAdapter / resolveRuntimeRenderPlanCore (inject as deps.renderPlanCore, a core adapter as deps.renderPlanKernel, or deps.unifiedCore)',
+      RUNTIME_KERNEL_ERROR_CODES.INVALID_SOURCE,
+      { source: key },
+    );
+  }
+  if (resolver) return callResolver(kernelSourceForResolver(key, value), key);
+  try {
+    const adapter = createRenderPlanCoreAdapter(key === 'unifiedCore' ? { unifiedCore: value } : value);
+    return adapter;
+  } catch (error) {
+    if (isCoreTypedError(error)) throw error;
+    throw runtimeKernelError(
+      `deps.${key} is not a render-plan core binding: ${kernelErrorText(error)}`,
+      RUNTIME_KERNEL_ERROR_CODES.INVALID_SOURCE,
+      { source: key, cause: error },
+    );
+  }
+}
+
 function invokeKernelResolver(resolver, source, deps, sourceKey) {
   let resolved;
   try {
@@ -1622,7 +1763,50 @@ export function createAirRuntime(deps) {
   }
   // M114: optional render-plan kernel invocation from an already-resolved handle/bridge,
   // factory, or resolver-injected raw source; absent leaves the default pure-JS plan path unchanged.
-  const kernelInjection = resolveInjectedRenderPlanKernel(deps);
+  // M259: deps.renderPlanMode = 'js' (default) | 'kernel' (opt-in production staging
+  // adapter path, Core ABI 2/3 unified core). deps.renderPlanFallback = 'js' is a
+  // migration-only A/B escape hatch (default off); no silent JS fallback in production.
+  const readRuntimeDepOption = (key) => {
+    const result = kernelProp(deps, key);
+    if (!result.ok) {
+      throw runtimeKernelError(
+        `runtime deps.${key} getter threw: ${kernelErrorText(result.error)}`,
+        RUNTIME_KERNEL_ERROR_CODES.INVALID_OPTIONS,
+        { key, cause: result.error },
+      );
+    }
+    return result.value;
+  };
+  const renderPlanModeOpt = readRuntimeDepOption('renderPlanMode');
+  const renderPlanModeRaw = renderPlanModeOpt === undefined || renderPlanModeOpt === null ? 'js' : renderPlanModeOpt;
+  if (renderPlanModeRaw !== 'js' && renderPlanModeRaw !== 'kernel') {
+    throw runtimeKernelError(
+      `runtime deps.renderPlanMode must be 'js' or 'kernel' (received ${String(renderPlanModeRaw)})`,
+      RUNTIME_KERNEL_ERROR_CODES.INVALID_OPTIONS,
+      { key: 'renderPlanMode', value: renderPlanModeRaw },
+    );
+  }
+  const renderPlanMode = renderPlanModeRaw;
+  const renderPlanFallbackOpt = readRuntimeDepOption('renderPlanFallback');
+  const renderPlanFallbackRaw = renderPlanFallbackOpt === undefined || renderPlanFallbackOpt === null
+    ? null
+    : renderPlanFallbackOpt;
+  if (renderPlanFallbackRaw !== null && renderPlanFallbackRaw !== 'js') {
+    throw runtimeKernelError(
+      `runtime deps.renderPlanFallback only accepts 'js' (migration-only A/B escape hatch) or null (received ${String(renderPlanFallbackRaw)})`,
+      RUNTIME_KERNEL_ERROR_CODES.INVALID_OPTIONS,
+      { key: 'renderPlanFallback', value: renderPlanFallbackRaw },
+    );
+  }
+  const renderPlanFallback = renderPlanFallbackRaw;
+  let kernelAdapter = null;
+  let kernelInjection;
+  if (renderPlanMode === 'kernel') {
+    kernelAdapter = resolveKernelModeCoreAdapter(deps);
+    kernelInjection = { kernel: kernelAdapter, resolver: null };
+  } else {
+    kernelInjection = resolveInjectedRenderPlanKernel(deps);
+  }
   let renderPlanKernel = kernelInjection.kernel;
   const renderPlanKernelResolverFn = kernelInjection.resolver;
   let resolvedStyles = null;
@@ -3978,6 +4162,8 @@ export function createAirRuntime(deps) {
   let cachedPlanDrawnGlyphs = 0;
   let planBuilds = 0;
   let planReuses = 0;
+  let kernelPlanBuilds = 0;
+  let kernelFallbacks = 0;
   // M745: this frame's viewport + adopted pseudo boxes for clip resolution
   // (readBoxExtras runs inside buildRenderPlan, after layout adoption).
   let frameClipViewport = null;
@@ -4026,7 +4212,57 @@ export function createAirRuntime(deps) {
   function setRenderPlanKernel(value) {
     if (value === null || value === undefined) {
       renderPlanKernel = null;
+      if (renderPlanMode === 'kernel') kernelAdapter = null;
+      clearCachedPlan();
       return null;
+    }
+    if (renderPlanMode === 'kernel') {
+      let adapter = null;
+      if (isRenderPlanCoreAdapter(value)) {
+        adapter = value;
+      } else if (typeof value === 'function') {
+        const produced = callKernelFactory(value, deps, 'renderPlanKernel');
+        if (produced === null || produced === undefined) return null;
+        if (isRenderPlanCoreAdapter(produced)) {
+          adapter = produced;
+        } else {
+          try {
+            adapter = createRenderPlanCoreAdapter(produced);
+          } catch (error) {
+            if (isCoreTypedError(error)) throw error;
+            throw runtimeKernelError(
+              `deps.renderPlanKernel() factory did not return a render-plan core adapter or core binding: ${kernelErrorText(error)}`,
+              RUNTIME_KERNEL_ERROR_CODES.INVALID_SOURCE,
+              { cause: error },
+            );
+          }
+        }
+      } else {
+        const shape = kernelValueShape(value);
+        if (shape.kind !== 'none') {
+          throw runtimeKernelError(
+            'setRenderPlanKernel: a legacy render-plan kernel handle/bridge is not usable in renderPlanMode "kernel"; inject a render-plan core adapter (createRenderPlanCoreAdapter) or a raw unified-core binding',
+            RUNTIME_KERNEL_ERROR_CODES.INVALID_SOURCE,
+          );
+        }
+        try {
+          adapter = createRenderPlanCoreAdapter(value);
+        } catch (error) {
+          if (isCoreTypedError(error)) throw error;
+          throw runtimeKernelError(
+            `setRenderPlanKernel: value is not a render-plan core adapter or core binding: ${kernelErrorText(error)}`,
+            RUNTIME_KERNEL_ERROR_CODES.INVALID_SOURCE,
+            { cause: error },
+          );
+        }
+      }
+      if (adapter && adapter.disposed) {
+        throw runtimeKernelError('render-plan core adapter has been disposed', RUNTIME_KERNEL_ERROR_CODES.DISPOSED);
+      }
+      renderPlanKernel = adapter;
+      kernelAdapter = adapter;
+      clearCachedPlan();
+      return renderPlanKernel;
     }
     if (typeof value === 'function') {
       const produced = callKernelFactory(value, deps, 'renderPlanKernel');
@@ -4060,6 +4296,7 @@ export function createAirRuntime(deps) {
     if (!renderPlanKernel) return false;
     const kernel = renderPlanKernel;
     renderPlanKernel = null;
+    if (renderPlanMode === 'kernel') kernelAdapter = null;
     if (typeof kernel.dispose !== 'function') return false;
     try {
       return kernel.dispose() === true;
@@ -4087,6 +4324,9 @@ export function createAirRuntime(deps) {
     stop,
     diagnostics,
     get renderPlanKernel() { return renderPlanKernel; },
+    get renderPlanCore() { return kernelAdapter; },
+    get renderPlanMode() { return renderPlanMode; },
+    get renderPlanFallback() { return renderPlanFallback; },
     setRenderPlanKernel,
     invokeRenderPlanKernel,
     invokeRenderPlanKernelFromSegments,
@@ -5082,7 +5322,7 @@ export function createAirRuntime(deps) {
         planReuses += 1;
       } else {
         planBuilds += 1;
-        plan = buildRenderPlan({
+        const planInput = {
           root,
           styleOf,
           layoutOf: (node) => (paintLayoutOf ? paintLayoutOf(node) : null),
@@ -5114,28 +5354,68 @@ export function createAirRuntime(deps) {
           transitionStyleOf: transitionStyleProvider || undefined,
           viewport,
           gradTableBuilder: gradientTableBuilder,
-        });
-        // `air-render` must not draw BACKDROP_BLUR items as textured quads: they are composite-pass
-        // inputs. Pack the renderer draw view (unchanged when the plan has no backdrop-blur item) and
-        // keep the full plan for the composite hook.
-        const planGroupsForDraw = Array.isArray(plan.groups) ? plan.groups : EMPTY_FRAME_LIST;
-        drawPlan = hookOwnsGroupContent && planGroupsForDraw.length > 0
-          ? createDrawRenderPlan(plan, { excludeGroupContent: true })
-          : createDrawRenderPlan(plan);
-        packed = packRenderPlan(plan, basePackOptions);
-        drawPacked = packed;
-        if (drawPlan !== plan) {
-          // `packOptions.target` belongs to the full-plan pack handed to composite; packing the
-          // draw view into the same buffer would overwrite the full instances starting at index 0.
-          let drawPackOptions = basePackOptions;
-          if (basePackOptions.target instanceof Float32Array) {
-            const needed = drawPlan.items.length * INSTANCE_STRIDE_FLOATS;
-            if (!drawPackScratch || drawPackScratch.length < needed) {
-              drawPackScratch = new Float32Array(needed);
-            }
-            drawPackOptions = { ...basePackOptions, target: drawPackScratch };
+        };
+        let usedKernelPlan = false;
+        if (renderPlanMode === 'kernel') {
+          if (!kernelAdapter) {
+            throw runtimeKernelError(
+              'render-plan mode is "kernel" but no render-plan core adapter is configured (inject deps.renderPlanCore / deps.unifiedCore core binding or a createRenderPlanCoreAdapter handle)',
+              RUNTIME_KERNEL_ERROR_CODES.KERNEL_UNAVAILABLE,
+              { mode: 'kernel' },
+            );
           }
-          drawPacked = packRenderPlan(drawPlan, drawPackOptions);
+          if (kernelAdapter.disposed) {
+            throw runtimeKernelError(
+              'render-plan mode is "kernel" but the configured render-plan core adapter has been disposed',
+              RENDER_PLAN_CORE_ERROR.DISPOSED,
+              { mode: 'kernel' },
+            );
+          }
+          let kernelResult = null;
+          try {
+            kernelResult = kernelAdapter.buildPlan(planInput);
+          } catch (error) {
+            if (renderPlanFallback === 'js' && isCoreTypedError(error)) {
+              // Migration-only A/B escape hatch (deps.renderPlanFallback === 'js');
+              // default off so unsupported features fail closed in production.
+              kernelFallbacks += 1;
+            } else {
+              throw error;
+            }
+          }
+          if (kernelResult !== null) {
+            plan = kernelResult.plan;
+            drawPlan = kernelResult.drawPlan;
+            packed = kernelResult.packed;
+            drawPacked = kernelResult.drawPacked;
+            kernelPlanBuilds += 1;
+            usedKernelPlan = true;
+          }
+        }
+        if (!usedKernelPlan) {
+          plan = buildRenderPlan(planInput);
+          // `air-render` must not draw BACKDROP_BLUR items as textured quads: they are composite-pass
+          // inputs. Pack the renderer draw view (unchanged when the plan has no backdrop-blur item) and
+          // keep the full plan for the composite hook.
+          const planGroupsForDraw = Array.isArray(plan.groups) ? plan.groups : EMPTY_FRAME_LIST;
+          drawPlan = hookOwnsGroupContent && planGroupsForDraw.length > 0
+            ? createDrawRenderPlan(plan, { excludeGroupContent: true })
+            : createDrawRenderPlan(plan);
+          packed = packRenderPlan(plan, basePackOptions);
+          drawPacked = packed;
+          if (drawPlan !== plan) {
+            // `packOptions.target` belongs to the full-plan pack handed to composite; packing the
+            // draw view into the same buffer would overwrite the full instances starting at index 0.
+            let drawPackOptions = basePackOptions;
+            if (basePackOptions.target instanceof Float32Array) {
+              const needed = drawPlan.items.length * INSTANCE_STRIDE_FLOATS;
+              if (!drawPackScratch || drawPackScratch.length < needed) {
+                drawPackScratch = new Float32Array(needed);
+              }
+              drawPackOptions = { ...basePackOptions, target: drawPackScratch };
+            }
+            drawPacked = packRenderPlan(drawPlan, drawPackOptions);
+          }
         }
         cacheCleanRenderOnlyPlan(plan, drawPlan, packed, drawPacked, viewport, stickyDisplacements, frameSideTables, frameSideTablesV2);
       }
@@ -5629,6 +5909,8 @@ export function createAirRuntime(deps) {
       renderOnlyFrames,
       planBuilds,
       planReuses,
+      kernelPlanBuilds,
+      kernelFallbacks,
       stickyScrollRequests,
       stickyFramesApplied,
       stickyDisplacedNodes: stickyModelSnapshot ? stickyModelSnapshot.size : 0,

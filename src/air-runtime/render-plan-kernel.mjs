@@ -67,6 +67,7 @@ import {
   createRenderPlanBridge,
   encodeRenderPlanSnapshot,
 } from '../air-kernel-bridge/render-plan-bridge.mjs';
+import { isRenderPlanCoreAdapter } from './render-plan-core.mjs';
 
 export { RENDER_PLAN_BRIDGE_ERROR, RenderPlanBridgeError };
 
@@ -1065,6 +1066,12 @@ function createFromClassified(classified) {
  */
 export function resolveRenderPlanKernel(options) {
   if (!present(options)) return null;
+  if (isRenderPlanCoreAdapter(options)) {
+    if (options.disposed) {
+      throw kernelError('render-plan kernel has been disposed', RENDER_PLAN_KERNEL_ERROR.DISPOSED);
+    }
+    return options;
+  }
   if (isRenderPlanKernel(options)) {
     if (options.disposed) {
       throw kernelError('render-plan kernel has been disposed', RENDER_PLAN_KERNEL_ERROR.DISPOSED);
@@ -1095,6 +1102,12 @@ export function createRenderPlanKernel(options) {
       'render-plan kernel source is required (injected unified-core exports + memory, a bridge, or wasm bytes)',
       RENDER_PLAN_KERNEL_ERROR.INVALID_SOURCE,
     );
+  }
+  if (isRenderPlanCoreAdapter(options)) {
+    if (options.disposed) {
+      throw kernelError('render-plan kernel has been disposed', RENDER_PLAN_KERNEL_ERROR.DISPOSED);
+    }
+    return options;
   }
   if (isRenderPlanKernel(options)) {
     if (options.disposed) {
@@ -1169,6 +1182,12 @@ export function resolveRuntimeRenderPlanKernel(deps) {
     );
   }
   const [key, value] = supplied[0];
+  if (isRenderPlanCoreAdapter(value)) {
+    if (value.disposed) {
+      throw kernelError('render-plan kernel has been disposed', RENDER_PLAN_KERNEL_ERROR.DISPOSED);
+    }
+    return value;
+  }
   if (key === 'renderPlanKernel') {
     const resolved = resolveRenderPlanKernel(value);
     if (!resolved) {

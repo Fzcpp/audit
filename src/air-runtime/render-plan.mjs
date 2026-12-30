@@ -8993,7 +8993,7 @@ function runSelectionFields(raw) {
   };
 }
 
-function normalizeTextRuns(node, raw, fallbackRect) {
+export function normalizeTextRuns(node, raw, fallbackRect) {
   if (raw === null || raw === undefined) return [];
   if (typeof raw === 'object' && !Array.isArray(raw) && Array.isArray(raw.lines)) {
     return textRunsFromLayoutLines(node, raw, fallbackRect);
