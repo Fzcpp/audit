@@ -63,6 +63,9 @@ pub mod values;
 
 #[path = "../../audit-style-kernel/src/grid.rs"]
 pub mod grid;
+
+#[path = "../../audit-style-kernel/src/contract.rs"]
+pub mod contract;
 ```
 
 The `grid` include (M244) sits next to `values`: M236 moved the grid
@@ -70,6 +73,14 @@ shorthand expansion (`grid-column` / `grid-row` / `grid-area` /
 `grid-template`) out of `values.rs` into `grid.rs`, which `values.rs` calls
 as `crate::grid::*`; `grid.rs` itself only uses `crate::values`, so the
 shared parser tree compiles unchanged in this crate.
+
+The `contract` include (M295) sits next to `values`/`grid`: M272 added
+`crates/audit-style-kernel/src/contract.rs` (frozen StyleRecord v2/v1 word
+constants and keyword lookup tables) and `values.rs` now calls
+`crate::contract::lookup(crate::contract::V2_ALIGNMENT / V2_VERTICAL_ALIGN,
+...)`; `contract.rs` is self-contained (only core `&str` tables + `lookup`),
+so the shared parser tree compiles unchanged in this crate and the
+standalone export surface stays 12 `air_anim_*` functions.
 
 This is deliberate: a path dependency on `audit-style-kernel` as an rlib
 would pull its 15 `#[no_mangle] air_style_*` exports into this crate's
@@ -88,9 +99,10 @@ The CSS Easing Level 1 engine (`linear` / bezier keywords /
 
 | module | role |
 |---|---|
-| `lib.rs` | constants, status codes, module wiring, `values` + `grid` path includes |
+| `lib.rs` | constants, status codes, module wiring, `values` + `grid` + `contract` path includes |
 | `values.rs` (`#[path]` include) | shared CSS value parser from audit-style-kernel |
 | `grid.rs` (`#[path]` include) | shared CSS grid shorthand expansion from audit-style-kernel (M236, included since M244) |
+| `contract.rs` (`#[path]` include) | shared StyleRecord v2/v1 constants + keyword tables/lookup from audit-style-kernel (M272, included since M295) |
 | `easing.rs` | CSS Easing Level 1 port (`evaluate_timing_function`) |
 | `key1.rs` | KEY1 blob decoder + declaration block parser |
 | `tree.rs` | AnimNodeRow decoder/validator (bounds, pseudo, cycles) |
@@ -133,11 +145,16 @@ rejects flag bits 2/3 as unknown.
 Committed dist provenance: `dist/audit_anim_kernel.wasm` 15 exports
 (12 functions + `memory` / `__data_end` / `__heap_base`), 0 imports,
 469,859 B, sha256
-`d17954014dd009199fed5f0b6b7afa25ddd183114fea90d9bbde812aca64873d`
-(M279 rebuild with default features: extension code compiled out except the
-generalized default context path; built in-place from worktree wt-279 with
-two fresh `CARGO_TARGET_DIR`s producing identical bytes; the `anim-v2`
-feature build is 480,334 B, sha256
+`7791d3115b210e8a518fc494d97ee67dde31dd35948e6e301ad61b69ccca5f89`
+(M295 rebuild adding the M272 `contract.rs` path include required by the
+M272 `values.rs` `crate::contract::*` alignment/vertical-align keyword
+checks; built in-place from worktree wt-295 with two fresh
+`CARGO_TARGET_DIR`s producing identical bytes; export surface 15 exports /
+12 functions / 0 imports unchanged; previous M279 rebuild with default
+features: 469,859 B, sha256
+`d17954014dd009199fed5f0b6b7afa25ddd183114fea90d9bbde812aca64873d` — same
+size, the sha differs because builds embed the checkout source path (see
+ABI.md); the M279 `anim-v2` feature build is 480,334 B, sha256
 `420a501cfa1dbced7f713454c95f926f6c359d6035d5a73c7ee6cebb5499cdde`, same
 15 exports / 0 imports, not committed; previous M244 rebuild after adding
 the `grid.rs` path include required by the M236 `values.rs` grid shorthand
