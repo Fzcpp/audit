@@ -79,9 +79,24 @@
  * no host/DOM dependencies, so it is safe for browser and WeChat mini-game
  * bundles. No runtime wiring: this is a standalone adapter consumed by its
  * own Node parity tests until a later migration mission.
+ *
+ * M254 handoff: when the injected core is ABI v3 with `CAP_ARENA_HANDOFF`
+ * (`0x1ffe` known mask) and the three `air_render_set_*_from_segment(s)`
+ * exports, `handoffAvailable` is true and `setStylesFromSegment`,
+ * `setSideTablesFromSegment`, `setTreeFromSegments` and `buildFromSegments`
+ * consume `STYLE_ROWS` / `STYLE_UST1` / `LAYOUT_TREE_LINKS` /
+ * `LAYOUT_CHILDREN` segments instead of JS-encoded styles/nodes/children word
+ * tables (failed segment calls fail closed with `HANDOFF_REJECTED` handoff-*
+ * protocol strings and leave state unchanged; v1/v2/standalone bindings fail
+ * closed with `HANDOFF_UNAVAILABLE`). The staged `build()` word path stays
+ * the documented path for standalone and JS-snapshot inputs.
  */
 
 import { encodeStyleRecordV2 } from '../air-contracts/style-record-v2.mjs';
+import {
+  CORE_HANDOFF_CAPABILITY,
+  renderProtocolErrorToSegmentError,
+} from '../air-kernel-core/handoff-segments.mjs';
 
 export const RENDER_PLAN_WASM_RELATIVE_PATH = 'crates/audit-render-plan-kernel/dist/audit_render_plan_kernel.wasm';
 export const RENDER_PLAN_BRIDGE_ABI_VERSION = 3;
@@ -89,7 +104,8 @@ export const RENDER_PLAN_BRIDGE_ABI_VERSION = 3;
 export const RENDER_PLAN_STAGING_MAX_BYTES = 64 * 1024 * 1024;
 
 export const RENDER_PLAN_BRIDGE_CORE_ABI_VERSION = 2;
-export const RENDER_PLAN_BRIDGE_CORE_SUPPORTED_ABI_VERSIONS = Object.freeze([1, 2]);
+export const RENDER_PLAN_BRIDGE_CORE_ABI_VERSION_V3 = 3;
+export const RENDER_PLAN_BRIDGE_CORE_SUPPORTED_ABI_VERSIONS = Object.freeze([1, 2, 3]);
 export const RENDER_PLAN_BRIDGE_CORE_CAPABILITY = Object.freeze({
   RESERVED: 1,
   LAYOUT: 2,
@@ -100,6 +116,22 @@ export const RENDER_PLAN_BRIDGE_CORE_CAPABILITY = Object.freeze({
   ZERO_COPY_ARENA: 64,
 });
 export const RENDER_PLAN_BRIDGE_CORE_KNOWN_CAPABILITIES = 0xffe;
+/** Core ABI v3 adds `CAP_ARENA_HANDOFF` (bit 12, 0x1000) -> known mask 0x1ffe. */
+export const RENDER_PLAN_BRIDGE_CORE_CAPABILITY_V3 = Object.freeze({
+  ...RENDER_PLAN_BRIDGE_CORE_CAPABILITY,
+  TEXT: 0x80,
+  HIT_TEST: 0x100,
+  SVG: 0x200,
+  ANIM: 0x400,
+  RENDER_EXT: 0x800,
+  ARENA_HANDOFF: CORE_HANDOFF_CAPABILITY,
+});
+export const RENDER_PLAN_BRIDGE_CORE_KNOWN_CAPABILITIES_V3 = 0x1ffe;
+export const RENDER_PLAN_BRIDGE_HANDOFF_EXPORTS = Object.freeze([
+  'air_render_set_side_tables_from_segment',
+  'air_render_set_styles_from_segment',
+  'air_render_set_tree_from_segments',
+]);
 
 export const ITEM_STRIDE_FLOATS = 72;
 export const ITEM_MATRIX_STRIDE_FLOATS = 8;
@@ -195,6 +227,8 @@ export const RENDER_PLAN_BRIDGE_ERROR = Object.freeze({
   KERNEL_INVALID_ARGUMENT: 'KERNEL_INVALID_ARGUMENT',
   KERNEL_UNKNOWN_STATUS: 'KERNEL_UNKNOWN_STATUS',
   DISPOSED: 'DISPOSED',
+  HANDOFF_UNAVAILABLE: 'HANDOFF_UNAVAILABLE',
+  HANDOFF_REJECTED: 'HANDOFF_REJECTED',
 });
 
 export const RENDER_PLAN_BRIDGE_REQUIRED_FUNCTIONS = Object.freeze([
@@ -1002,7 +1036,7 @@ function normalizeWrapperCapabilities(value) {
   return value;
 }
 
-function validateCoreCapabilityMask(raw, source) {
+function validateCoreCapabilityMask(raw, source, abiVersion = RENDER_PLAN_BRIDGE_CORE_ABI_VERSION) {
   if (typeof raw !== 'number' || !Number.isInteger(raw) || raw < 0 || raw > 0xffffffff) {
     throw new RenderPlanBridgeError(
       `render-plan unified-core capability mask from ${source} is not a u32: ${String(raw)}`,
@@ -1018,7 +1052,10 @@ function validateCoreCapabilityMask(raw, source) {
       { source, reason: 'reserved-bit-set', capabilities: mask },
     );
   }
-  const outsideMask = (0xffffffff ^ RENDER_PLAN_BRIDGE_CORE_KNOWN_CAPABILITIES) >>> 0;
+  const knownMask = abiVersion === RENDER_PLAN_BRIDGE_CORE_ABI_VERSION_V3
+    ? RENDER_PLAN_BRIDGE_CORE_KNOWN_CAPABILITIES_V3
+    : RENDER_PLAN_BRIDGE_CORE_KNOWN_CAPABILITIES;
+  const outsideMask = (0xffffffff ^ knownMask) >>> 0;
   const unknownBits = ((mask & outsideMask) >>> 0);
   if (unknownBits !== 0) {
     throw new RenderPlanBridgeError(
@@ -1112,11 +1149,12 @@ function validateRenderPlanCoreContract(exportsObj, surface, wrapperCapabilities
       { probe: 'air_core_capabilities', cause: error },
     );
   }
-  const exportMask = validateCoreCapabilityMask(rawMask, 'air_core_capabilities');
+  const exportMask = validateCoreCapabilityMask(rawMask, 'air_core_capabilities', abiVersion);
   if (wrapperPresent) {
     const wrapperMask = validateCoreCapabilityMask(
       normalizeWrapperCapabilities(wrapperCapabilities),
       'capabilities',
+      abiVersion,
     );
     if (wrapperMask !== exportMask) {
       throw new RenderPlanBridgeError(
@@ -1475,6 +1513,224 @@ export class RenderPlanBridge {
     return this._core.capabilities;
   }
 
+  /** True when the injected core is ABI v3 with `CAP_ARENA_HANDOFF` and all three handoff exports. */
+  get handoffAvailable() {
+    if (!this._core.unifiedCore || this._core.coreAbiVersion !== RENDER_PLAN_BRIDGE_CORE_ABI_VERSION_V3) return false;
+    if ((this._core.capabilities & CORE_HANDOFF_CAPABILITY) === 0) return false;
+    for (const name of RENDER_PLAN_BRIDGE_HANDOFF_EXPORTS) {
+      let value;
+      try {
+        value = this._exports[name];
+      } catch (_getterError) {
+        return false;
+      }
+      if (typeof value !== 'function') return false;
+    }
+    return true;
+  }
+
+  _requireHandoff(operation) {
+    if (this.handoffAvailable) return;
+    throw new RenderPlanBridgeError(
+      `render-plan handoff segments are unavailable for ${operation} (core ABI ${String(this._core.coreAbiVersion)}, capabilities ${String(this._core.capabilities)}; need ABI 3 + CAP_ARENA_HANDOFF and the set_*_from_segment exports)`,
+      RENDER_PLAN_BRIDGE_ERROR.HANDOFF_UNAVAILABLE,
+      {
+        operation,
+        coreAbiVersion: this._core.coreAbiVersion,
+        capabilities: this._core.capabilities,
+        requiredCapability: CORE_HANDOFF_CAPABILITY,
+        requiredExports: RENDER_PLAN_BRIDGE_HANDOFF_EXPORTS,
+      },
+    );
+  }
+
+  _handoffStatusError(handle, status, stage) {
+    const code = status >>> 0;
+    if (code === RENDER_PLAN_STATUS.PROTOCOL_ERROR) {
+      const protocolError = this._readProtocolError(handle);
+      const segment = renderProtocolErrorToSegmentError(protocolError);
+      return new RenderPlanBridgeError(
+        `render-plan handoff rejected at ${stage}: ${protocolError || 'protocol error'} (status 2)`,
+        RENDER_PLAN_BRIDGE_ERROR.HANDOFF_REJECTED,
+        {
+          status: code,
+          statusName: RENDER_PLAN_STATUS_NAME[code] || `STATUS_${code}`,
+          stage,
+          protocolError,
+          segmentError: segment ? segment.code : null,
+          segmentErrorName: segment ? segment.name : null,
+        },
+      );
+    }
+    if (code === RENDER_PLAN_STATUS.INVALID_HANDLE) {
+      return new RenderPlanBridgeError(
+        `render-plan handoff rejected at ${stage}: invalid session handle (status 1)`,
+        RENDER_PLAN_BRIDGE_ERROR.KERNEL_INVALID_HANDLE,
+        { status: code, statusName: 'INVALID_HANDLE', stage, protocolError: '' },
+      );
+    }
+    return this._kernelError(handle, code, stage);
+  }
+
+  /**
+   * Copy the `STYLE_ROWS` (kind 1) segment into the session style table via
+   * `air_render_set_styles_from_segment` (ABI §11.9). Fail-closed when the
+   * core lacks ABI 3 / `CAP_ARENA_HANDOFF`; failed calls leave state unchanged.
+   */
+  setStylesFromSegment(segmentId) {
+    if (this._disposed) {
+      throw new RenderPlanBridgeError('render-plan bridge has been disposed', RENDER_PLAN_BRIDGE_ERROR.DISPOSED);
+    }
+    this._requireHandoff('set_styles_from_segment');
+    const id = requireUint32(segmentId, 'stylesSegmentId');
+    const handle = this._ensureSession();
+    const status = this._exports.air_render_set_styles_from_segment(handle, id) >>> 0;
+    if (status !== RENDER_PLAN_STATUS.OK) throw this._handoffStatusError(handle, status, 'set_styles_from_segment');
+    return Object.freeze({ ok: true, status: 0, segmentId: id });
+  }
+
+  /**
+   * Copy the non-canonical `STYLE_UST1` (kind 2) segment into the session via
+   * `air_render_set_side_tables_from_segment` (ABI §11.9); canonical/empty
+   * streams fail closed with a `handoff-*` protocol error.
+   */
+  setSideTablesFromSegment(segmentId) {
+    if (this._disposed) {
+      throw new RenderPlanBridgeError('render-plan bridge has been disposed', RENDER_PLAN_BRIDGE_ERROR.DISPOSED);
+    }
+    this._requireHandoff('set_side_tables_from_segment');
+    const id = requireUint32(segmentId, 'sideTablesSegmentId');
+    const handle = this._ensureSession();
+    const status = this._exports.air_render_set_side_tables_from_segment(handle, id) >>> 0;
+    if (status !== RENDER_PLAN_STATUS.OK) throw this._handoffStatusError(handle, status, 'set_side_tables_from_segment');
+    return Object.freeze({ ok: true, status: 0, segmentId: id });
+  }
+
+  /**
+   * Copy the `LAYOUT_TREE_LINKS` (kind 11) node rows and `LAYOUT_CHILDREN`
+   * (kind 12) children CSR into the session via
+   * `air_render_set_tree_from_segments` (ABI §11.9).
+   */
+  setTreeFromSegments(nodesSegmentId, childrenSegmentId) {
+    if (this._disposed) {
+      throw new RenderPlanBridgeError('render-plan bridge has been disposed', RENDER_PLAN_BRIDGE_ERROR.DISPOSED);
+    }
+    this._requireHandoff('set_tree_from_segments');
+    const nodesId = requireUint32(nodesSegmentId, 'nodesSegmentId');
+    const childrenId = requireUint32(childrenSegmentId, 'childrenSegmentId');
+    const handle = this._ensureSession();
+    const status = this._exports.air_render_set_tree_from_segments(handle, nodesId, childrenId) >>> 0;
+    if (status !== RENDER_PLAN_STATUS.OK) throw this._handoffStatusError(handle, status, 'set_tree_from_segments');
+    return Object.freeze({ ok: true, status: 0, nodesSegmentId: nodesId, childrenSegmentId: childrenId });
+  }
+
+  /**
+   * Kernel-to-kernel build: consume `STYLE_ROWS` (styles), `LAYOUT_TREE_LINKS`
+   * + `LAYOUT_CHILDREN` (tree) and optionally `STYLE_UST1` (side tables) from
+   * handoff segments instead of JS-encoded word tables. `input.tables` must
+   * leave `styles` / `nodes` / `children` empty (fail-closed on ambiguity);
+   * runs, glyphs, gradients and transforms still come from the input tables.
+   * Omitting `sideTablesSegmentId` leaves any previously set session side
+   * tables unchanged (the staged `build()` path sets none).
+   */
+  buildFromSegments(input, segments) {
+    if (this._disposed) {
+      throw new RenderPlanBridgeError('render-plan bridge has been disposed', RENDER_PLAN_BRIDGE_ERROR.DISPOSED);
+    }
+    this._requireHandoff('build_from_segments');
+    if (!isPlainObject(segments)) {
+      throw new RenderPlanBridgeError(
+        'render-plan buildFromSegments requires a segments object { stylesSegmentId, nodesSegmentId, childrenSegmentId, sideTablesSegmentId? }',
+        RENDER_PLAN_BRIDGE_ERROR.INVALID_INPUT,
+      );
+    }
+    const stylesSegmentId = requireUint32(segments.stylesSegmentId, 'segments.stylesSegmentId');
+    const nodesSegmentId = requireUint32(segments.nodesSegmentId, 'segments.nodesSegmentId');
+    const childrenSegmentId = requireUint32(segments.childrenSegmentId, 'segments.childrenSegmentId');
+    const sideTablesSegmentId = segments.sideTablesSegmentId === undefined
+      || segments.sideTablesSegmentId === null
+      ? null
+      : requireUint32(segments.sideTablesSegmentId, 'segments.sideTablesSegmentId');
+    for (const [label, id] of [
+      ['stylesSegmentId', stylesSegmentId],
+      ['nodesSegmentId', nodesSegmentId],
+      ['childrenSegmentId', childrenSegmentId],
+      ['sideTablesSegmentId', sideTablesSegmentId],
+    ]) {
+      if (label !== 'sideTablesSegmentId' && id === 0) {
+        throw new RenderPlanBridgeError(
+          `render-plan buildFromSegments ${label} must be a live segment id (>= 1)`,
+          RENDER_PLAN_BRIDGE_ERROR.INVALID_INPUT,
+          { segment: label, value: id },
+        );
+      }
+      if (label === 'sideTablesSegmentId' && id !== null && id === 0) {
+        throw new RenderPlanBridgeError(
+          'render-plan buildFromSegments sideTablesSegmentId must be a live segment id (>= 1) or omitted',
+          RENDER_PLAN_BRIDGE_ERROR.INVALID_INPUT,
+          { segment: label, value: id },
+        );
+      }
+    }
+    const { viewport, tables } = normalizeRenderPlanInput(input);
+    if (tables.styles.length !== 0 || tables.nodes.length !== 0 || tables.children.length !== 0) {
+      throw new RenderPlanBridgeError(
+        'render-plan buildFromSegments consumes styles/nodes/children from handoff segments; input.tables.styles/nodes/children must be empty',
+        RENDER_PLAN_BRIDGE_ERROR.INVALID_INPUT,
+        {
+          stylesWords: tables.styles.length,
+          nodeWords: tables.nodes.length,
+          childWords: tables.children.length,
+        },
+      );
+    }
+    const e = this._exports;
+    const handle = this._ensureSession();
+
+    let status = e.air_render_set_viewport(
+      handle,
+      viewport.width,
+      viewport.height,
+      viewport.dpr,
+      viewport.scrollX,
+      viewport.scrollY,
+    ) >>> 0;
+    if (status !== RENDER_PLAN_STATUS.OK) throw this._kernelError(handle, status, 'set_viewport');
+
+    this.setTreeFromSegments(nodesSegmentId, childrenSegmentId);
+    this.setStylesFromSegment(stylesSegmentId);
+    if (sideTablesSegmentId !== null) this.setSideTablesFromSegment(sideTablesSegmentId);
+
+    const stagedOnly = new Set(['runs', 'glyphs', 'gradients', 'gradientStops', 'transforms']);
+    const pointers = this._stageTables(tables, stagedOnly);
+    status = e.air_render_set_text(
+      handle,
+      pointers.runs,
+      tables.runs.length,
+      pointers.glyphs,
+      tables.glyphs.length,
+    ) >>> 0;
+    if (status !== RENDER_PLAN_STATUS.OK) throw this._kernelError(handle, status, 'set_text');
+
+    status = e.air_render_set_gradients(
+      handle,
+      pointers.gradients,
+      tables.gradients.length,
+      pointers.gradientStops,
+      tables.gradientStops.length,
+    ) >>> 0;
+    if (status !== RENDER_PLAN_STATUS.OK) throw this._kernelError(handle, status, 'set_gradients');
+
+    status = e.air_render_set_transforms(handle, pointers.transforms, tables.transforms.length) >>> 0;
+    if (status !== RENDER_PLAN_STATUS.OK) throw this._kernelError(handle, status, 'set_transforms');
+
+    status = e.air_render_build(handle) >>> 0;
+    if (status !== RENDER_PLAN_STATUS.OK) throw this._kernelError(handle, status, 'build');
+
+    this._buildCount += 1;
+    return this._readOutputs(handle);
+  }
+
   get handle() {
     return this._handle;
   }
@@ -1566,7 +1822,7 @@ export class RenderPlanBridge {
     );
   }
 
-  _stageTables(tables) {
+  _stageTables(tables, only = null) {
     const e = this._exports;
     const layout = [
       ['nodes', tables.nodes],
@@ -1577,7 +1833,7 @@ export class RenderPlanBridge {
       ['gradients', tables.gradients],
       ['gradientStops', tables.gradientStops],
       ['transforms', tables.transforms],
-    ];
+    ].filter(([name]) => only === null || only.has(name));
     let totalWords = 0;
     for (let i = 0; i < layout.length; i += 1) totalWords += layout[i][1].length;
     const pointers = {};

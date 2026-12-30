@@ -96,6 +96,20 @@
  * (layout capability bit required). Validation failures are cached and
  * reported by `getCapabilities()` (`available: false` plus `error`).
  *
+ * M254 handoff (core ABI v3, `CAP_ARENA_HANDOFF` 0x1000): the unified-core
+ * binding accepts `air_core_abi_version() === 3` (known mask 0x1ffe);
+ * `engine.getHandoffCapabilities()` reports the handoff surface,
+ * `engine.publishSegments()` / `engine.segmentId(kind)` publish the 9 layout
+ * output segments (kinds 3,4,5,6,8,9,10,11,12) and `layoutTree(root,
+ * { handoff: { styleRowsSegmentId, styleUst1SegmentId?, publishSegments? } })`
+ * consumes `STYLE_ROWS` via `air_layout_set_tree_from_segments` and
+ * `STYLE_UST1` via `air_layout_set_side_tables_ust1_from_segment`, skipping
+ * the JS UST1 wire encoder. Fail-closed: `AIR_LAYOUT_HANDOFF_UNAVAILABLE` on
+ * non-v3 / capability-less cores, `AIR_LAYOUT_HANDOFF_REJECTED` on invalid /
+ * stale / kind- or len-mismatched segments. The staged `air_layout_set_tree` +
+ * `air_layout_set_side_tables` path stays the documented path without a
+ * handoff option.
+ *
  * Pure JS + WebAssembly only: no Node built-ins, no host DOM globals, no
  * TextEncoder/TextDecoder, no dynamic code generation, LF endings.
  */
@@ -147,16 +161,40 @@ export const RUST_LAYOUT_SOURCE = 'wasm';
 export const RUST_LAYOUT_ENGINE_NAME = 'air-layout';
 
 const V2_VERSION = 2;
-// Unified persistent core contract (crates/audit-core, ADR-030 / ABI v2 §10):
-// `air_core_abi_version() -> 1|2` (M233: ABI v2 core handles accepted),
-// `air_core_capabilities() -> u32` bitmask with the layout namespace bit set
-// (reserved bit 0 = 0, known bits 1..11 = 0xffe; v1 0x7e handles stay a valid
-// subset). Mirrors src/air-kernel-core/capability-router.mjs.
-const CORE_ABI_VERSIONS = Object.freeze([1, 2]);
+// Unified persistent core contract (crates/audit-core, ADR-030 / ABI v2 §10,
+// ABI v3 §11): `air_core_abi_version() -> 1|2|3` (M254: ABI v3 core handles
+// accepted), `air_core_capabilities() -> u32` bitmask with the layout namespace
+// bit set (reserved bit 0 = 0; known bits 1..11 = 0xffe for v1/v2; v3 adds
+// bit 12 CAP_ARENA_HANDOFF 0x1000 -> 0x1ffe). Mirrors
+// src/air-kernel-core/capability-router.mjs.
+const CORE_ABI_VERSIONS = Object.freeze([1, 2, 3]);
+const CORE_ABI_V3 = 3;
 const CORE_CAP_LAYOUT = 1 << 1;
+const CORE_CAP_ARENA_HANDOFF = 1 << 12;
 const CORE_KNOWN_MASK = 0xffe;
+const CORE_KNOWN_MASK_V3 = 0x1ffe;
 const CORE_ABI_EXPORT = 'air_core_abi_version';
 const CORE_CAP_EXPORT = 'air_core_capabilities';
+// air-layout ABI v3 handoff segment kinds (ABI §11.6).
+const LAYOUT_SEGMENT_KIND = Object.freeze({
+  ROWS: 3,
+  LINES: 4,
+  GLYPHS: 5,
+  TEXT_OUT: 6,
+  STICKY: 8,
+  PSEUDO: 9,
+  CLIP_WORDS: 10,
+  TREE_LINKS: 11,
+  CHILDREN: 12,
+});
+const LAYOUT_SEGMENT_EXPORTS = Object.freeze([
+  'air_layout_publish_segments',
+  'air_layout_segment_id',
+  'air_layout_set_side_tables_ust1_from_segment',
+  'air_layout_set_tree_from_segments',
+]);
+const LAYOUT_HANDOFF_ERROR_BASE = 44;
+const LAYOUT_HANDOFF_SESSION_NOT_READY = 33;
 const HEADER_FULL = 1;
 const HEADER_INCREMENTAL = 2;
 const HEADER_BYTES = 48;
@@ -786,7 +824,7 @@ function checkLayoutAbiVersion(exportsObj) {
   }
 }
 
-function validateCapabilityMask(raw, source) {
+function validateCapabilityMask(raw, source, coreVersion = null) {
   if (typeof raw !== 'number' || !Number.isInteger(raw) || raw < 0 || raw > 0xffffffff) {
     throw new RustLayoutError(
       `rust-layout: ${source} returned an invalid air_core capability mask ${String(raw)}`,
@@ -802,7 +840,8 @@ function validateCapabilityMask(raw, source) {
       { stage: 'init', source, mask },
     );
   }
-  const unknown = (mask & ~CORE_KNOWN_MASK) >>> 0;
+  const knownMask = coreVersion === CORE_ABI_V3 ? CORE_KNOWN_MASK_V3 : CORE_KNOWN_MASK;
+  const unknown = (mask & ~knownMask) >>> 0;
   if (unknown !== 0) {
     throw new RustLayoutError(
       `rust-layout: ${source} carries unknown air_core capability bits (mask ${mask})`,
@@ -835,6 +874,7 @@ function validateUnifiedCoreBinding(exportsObj, wrapperCapabilities) {
   const hasAbi = coreAbi !== undefined;
   const hasCaps = coreCaps !== undefined;
   let exportMask = null;
+  let coreVersionValue = null;
   if (hasAbi || hasCaps) {
     if (!hasAbi || !hasCaps) {
       const missing = !hasAbi ? CORE_ABI_EXPORT : CORE_CAP_EXPORT;
@@ -873,9 +913,10 @@ function validateUnifiedCoreBinding(exportsObj, wrapperCapabilities) {
       throw new RustLayoutError(
         `rust-layout: unsupported air_core ABI version ${String(coreVersion)} (expected ${CORE_ABI_VERSIONS.join(' or ')})`,
         'AIR_LAYOUT_CORE_ABI_VERSION',
-        { stage: 'init', expected: 2, supported: CORE_ABI_VERSIONS, actual: coreVersion },
+        { stage: 'init', expected: CORE_ABI_V3, supported: CORE_ABI_VERSIONS, actual: coreVersion },
       );
     }
+    coreVersionValue = coreVersion >>> 0;
     let rawMask;
     try {
       rawMask = coreCaps();
@@ -886,14 +927,14 @@ function validateUnifiedCoreBinding(exportsObj, wrapperCapabilities) {
         { stage: 'init', source: CORE_CAP_EXPORT, cause: err },
       );
     }
-    exportMask = validateCapabilityMask(rawMask, CORE_CAP_EXPORT);
+    exportMask = validateCapabilityMask(rawMask, CORE_CAP_EXPORT, coreVersionValue);
   }
   let wrapperMask = null;
   const wrapperValues = Array.isArray(wrapperCapabilities)
     ? wrapperCapabilities
     : (wrapperCapabilities === undefined || wrapperCapabilities === null ? [] : [wrapperCapabilities]);
   for (let i = 0; i < wrapperValues.length; i += 1) {
-    const mask = validateCapabilityMask(readWrapperCapabilityMask(wrapperValues[i]), 'capabilities');
+    const mask = validateCapabilityMask(readWrapperCapabilityMask(wrapperValues[i]), 'capabilities', coreVersionValue);
     if (wrapperMask === null) {
       wrapperMask = mask;
     } else if (wrapperMask !== mask) {
@@ -3675,6 +3716,164 @@ function encodeUst1SideTableWords(ctx) {
 // Engine factory
 // ---------------------------------------------------------------------------
 
+// ---------------------------------------------------------------------------
+// ABI v3 handoff segments (`CAP_ARENA_HANDOFF`, ABI §11.7, M254)
+// ---------------------------------------------------------------------------
+
+const SEGMENT_ERROR_NAMES = Object.freeze([
+  'OK', 'INVALID_ID', 'KIND_MISMATCH', 'LEN_MISMATCH', 'MISALIGNED',
+  'STALE_GENERATION', 'STALE_EPOCH', 'TABLE_FULL_OR_OOM', 'INVALID_OWNER',
+  'INVALID_ARGUMENT', 'UNSUPPORTED',
+]);
+
+function layoutHandoffContract(api) {
+  const abiProbe = safeGet(api, CORE_ABI_EXPORT);
+  const capProbe = safeGet(api, CORE_CAP_EXPORT);
+  const coreProbes = typeof abiProbe === 'function' && typeof capProbe === 'function';
+  let coreAbiVersion = null;
+  let capabilities = null;
+  if (coreProbes) {
+    try {
+      const abi = abiProbe();
+      coreAbiVersion = typeof abi === 'number' && Number.isInteger(abi) ? (abi >>> 0) : null;
+    } catch (_abiError) {
+      coreAbiVersion = null;
+    }
+    try {
+      const caps = capProbe();
+      capabilities = typeof caps === 'number' && Number.isInteger(caps) ? (caps >>> 0) : null;
+    } catch (_capError) {
+      capabilities = null;
+    }
+  }
+  const feature = coreProbes && coreAbiVersion === CORE_ABI_V3
+    && capabilities !== null && (capabilities & CORE_CAP_ARENA_HANDOFF) !== 0;
+  const hasExport = (name) => typeof safeGet(api, name) === 'function';
+  const producer = feature
+    && hasExport('air_layout_publish_segments')
+    && hasExport('air_layout_segment_id');
+  const consumer = feature
+    && hasExport('air_layout_set_tree_from_segments')
+    && hasExport('air_layout_set_side_tables_ust1_from_segment');
+  return Object.freeze({
+    coreProbes,
+    coreAbiVersion,
+    capabilities,
+    feature,
+    producer,
+    consumer,
+    available: producer && consumer,
+  });
+}
+
+function layoutHandoffStatusError(stage, call, status) {
+  const code = status >>> 0;
+  if (code === LAYOUT_HANDOFF_SESSION_NOT_READY) {
+    return new RustLayoutError(
+      `rust-layout: ${call} rejected at ${stage}: session not ready (status 33)`,
+      'AIR_LAYOUT_SESSION_NOT_READY',
+      { stage, call, status: code },
+    );
+  }
+  if (code === 32) {
+    return new RustLayoutError(
+      `rust-layout: ${call} rejected at ${stage}: invalid session handle (status 32)`,
+      'AIR_LAYOUT_INVALID_HANDLE',
+      { stage, call, status: code },
+    );
+  }
+  const segmentCode = code - LAYOUT_HANDOFF_ERROR_BASE;
+  if (segmentCode >= 0 && segmentCode <= 10) {
+    const name = SEGMENT_ERROR_NAMES[segmentCode];
+    return new RustLayoutError(
+      `rust-layout: ${call} rejected at ${stage}: handoff ${name} (status ${code})`,
+      'AIR_LAYOUT_HANDOFF_REJECTED',
+      { stage, call, status: code, segmentError: segmentCode, segmentErrorName: name },
+    );
+  }
+  return abiError(stage, call, code);
+}
+
+function expectHandoffOk(status, stage, call) {
+  if ((status >>> 0) !== 0) throw layoutHandoffStatusError(stage, call, status >>> 0);
+}
+
+function resolveLayoutHandoffOption(api, raw) {
+  if (raw === undefined || raw === null) return null;
+  if (!isObjectLike(raw) || Array.isArray(raw)) {
+    throw new RustLayoutError(
+      'rust-layout: handoff option must be an object { styleRowsSegmentId, styleUst1SegmentId?, publishSegments? }',
+      'AIR_LAYOUT_HANDOFF_INVALID',
+      { stage: 'layout' },
+    );
+  }
+  const contract = layoutHandoffContract(api);
+  if (!contract.feature || !contract.consumer) {
+    throw new RustLayoutError(
+      'rust-layout: handoff segments require a core ABI v3 surface with CAP_ARENA_HANDOFF (0x1000) and the layout segment consumer exports',
+      'AIR_LAYOUT_HANDOFF_UNAVAILABLE',
+      {
+        stage: 'layout',
+        coreAbiVersion: contract.coreAbiVersion,
+        capabilities: contract.capabilities,
+        requiredCapability: CORE_CAP_ARENA_HANDOFF,
+      },
+    );
+  }
+  const readId = (value, label, required) => {
+    if (value === undefined || value === null) {
+      if (required) {
+        throw new RustLayoutError(
+          `rust-layout: handoff.${label} is required`,
+          'AIR_LAYOUT_HANDOFF_INVALID',
+          { stage: 'layout', field: label },
+        );
+      }
+      return null;
+    }
+    if (typeof value !== 'number' || !Number.isInteger(value) || value < 1 || value > 0xffffffff) {
+      throw new RustLayoutError(
+        `rust-layout: handoff.${label} must be a live segment id (u32 >= 1), got ${String(value)}`,
+        'AIR_LAYOUT_HANDOFF_INVALID',
+        { stage: 'layout', field: label, value },
+      );
+    }
+    return value >>> 0;
+  };
+  const styleRowsSegmentId = readId(raw.styleRowsSegmentId, 'styleRowsSegmentId', true);
+  const styleUst1SegmentId = readId(raw.styleUst1SegmentId, 'styleUst1SegmentId', false);
+  const publishSegments = raw.publishSegments === true;
+  if (publishSegments && !contract.producer) {
+    throw new RustLayoutError(
+      'rust-layout: handoff.publishSegments requires air_layout_publish_segments / air_layout_segment_id exports',
+      'AIR_LAYOUT_HANDOFF_UNAVAILABLE',
+      { stage: 'layout', missing: ['air_layout_publish_segments', 'air_layout_segment_id'] },
+    );
+  }
+  return Object.freeze({ styleRowsSegmentId, styleUst1SegmentId, publishSegments });
+}
+
+const LAYOUT_SEGMENT_NAME_TO_KIND = Object.freeze({
+  ROWS: LAYOUT_SEGMENT_KIND.ROWS,
+  LAYOUT_ROWS: LAYOUT_SEGMENT_KIND.ROWS,
+  LINES: LAYOUT_SEGMENT_KIND.LINES,
+  LAYOUT_LINES: LAYOUT_SEGMENT_KIND.LINES,
+  GLYPHS: LAYOUT_SEGMENT_KIND.GLYPHS,
+  LAYOUT_GLYPHS: LAYOUT_SEGMENT_KIND.GLYPHS,
+  TEXT_OUT: LAYOUT_SEGMENT_KIND.TEXT_OUT,
+  LAYOUT_TEXT_OUT: LAYOUT_SEGMENT_KIND.TEXT_OUT,
+  STICKY: LAYOUT_SEGMENT_KIND.STICKY,
+  LAYOUT_STICKY: LAYOUT_SEGMENT_KIND.STICKY,
+  PSEUDO: LAYOUT_SEGMENT_KIND.PSEUDO,
+  LAYOUT_PSEUDO: LAYOUT_SEGMENT_KIND.PSEUDO,
+  CLIP_WORDS: LAYOUT_SEGMENT_KIND.CLIP_WORDS,
+  LAYOUT_CLIP_WORDS: LAYOUT_SEGMENT_KIND.CLIP_WORDS,
+  TREE_LINKS: LAYOUT_SEGMENT_KIND.TREE_LINKS,
+  LAYOUT_TREE_LINKS: LAYOUT_SEGMENT_KIND.TREE_LINKS,
+  CHILDREN: LAYOUT_SEGMENT_KIND.CHILDREN,
+  LAYOUT_CHILDREN: LAYOUT_SEGMENT_KIND.CHILDREN,
+});
+
 export function createRustLayout(options = {}) {
   const opts = options && typeof options === 'object' ? options : {};
   let resolved = resolveWasmBinding(opts);
@@ -3767,6 +3966,94 @@ export function createRustLayout(options = {}) {
     sessionFontAssetSig = '';
     sessionFontAssetIds.clear();
     sessionFontAssetAssets = null;
+  }
+
+  // ---- M254: ABI v3 handoff segment producer/consumer surface ---------------
+  function getHandoffCapabilities() {
+    const api = ensureWasm();
+    return layoutHandoffContract(api);
+  }
+
+  /**
+   * Publish the session output rows as the 9 ABI v3 layout handoff segments
+   * (kinds 3,4,5,6,8,9,10,11,12) through `air_layout_publish_segments` and
+   * return their live segment ids. Fail-closed when the core is not ABI v3
+   * with CAP_ARENA_HANDOFF or when no layout pass has produced output yet.
+   */
+  function publishSegments() {
+    const api = ensureWasm();
+    const contract = layoutHandoffContract(api);
+    if (!contract.feature || !contract.producer) {
+      throw new RustLayoutError(
+        'rust-layout: handoff segments require a core ABI v3 surface with CAP_ARENA_HANDOFF (0x1000) and air_layout_publish_segments / air_layout_segment_id',
+        'AIR_LAYOUT_HANDOFF_UNAVAILABLE',
+        {
+          stage: 'publish',
+          coreAbiVersion: contract.coreAbiVersion,
+          capabilities: contract.capabilities,
+          requiredCapability: CORE_CAP_ARENA_HANDOFF,
+        },
+      );
+    }
+    if (!sessionHandle) {
+      throw new RustLayoutError(
+        'rust-layout: publishSegments requires a layout pass first (no session output)',
+        'AIR_LAYOUT_SESSION_NOT_READY',
+        { stage: 'publish' },
+      );
+    }
+    const status = api.air_layout_publish_segments(sessionHandle) >>> 0;
+    if (status !== 0) throw layoutHandoffStatusError('publish', 'air_layout_publish_segments', status);
+    const ids = {};
+    const byKind = {};
+    for (const [name, kind] of Object.entries(LAYOUT_SEGMENT_KIND)) {
+      const id = api.air_layout_segment_id(sessionHandle, kind) >>> 0;
+      if (id === 0) {
+        throw new RustLayoutError(
+          `rust-layout: air_layout_publish_segments succeeded but kind ${kind} (${name}) has no live segment id`,
+          'AIR_LAYOUT_HANDOFF_REJECTED',
+          { stage: 'publish', kind, segmentErrorName: 'INVALID_ID' },
+        );
+      }
+      const key = `${name.toLowerCase().replace(/_([a-z])/g, (_m, ch) => ch.toUpperCase())}Id`;
+      ids[key] = id;
+      byKind[kind] = id;
+    }
+    return Object.freeze({ ...ids, byKind: Object.freeze(byKind) });
+  }
+
+  /** Live segment id for a layout output kind (3..6, 8..12); 0 when none. */
+  function segmentId(kind) {
+    const api = ensureWasm();
+    const contract = layoutHandoffContract(api);
+    if (!contract.feature || !contract.producer) {
+      throw new RustLayoutError(
+        'rust-layout: handoff segments require a core ABI v3 surface with CAP_ARENA_HANDOFF (0x1000) and air_layout_segment_id',
+        'AIR_LAYOUT_HANDOFF_UNAVAILABLE',
+        {
+          stage: 'segmentId',
+          coreAbiVersion: contract.coreAbiVersion,
+          capabilities: contract.capabilities,
+          requiredCapability: CORE_CAP_ARENA_HANDOFF,
+        },
+      );
+    }
+    let numeric = null;
+    if (typeof kind === 'number') {
+      numeric = Object.values(LAYOUT_SEGMENT_KIND).includes(kind) ? kind : null;
+    } else if (typeof kind === 'string') {
+      const upper = kind.toUpperCase();
+      numeric = LAYOUT_SEGMENT_NAME_TO_KIND[upper] !== undefined ? LAYOUT_SEGMENT_NAME_TO_KIND[upper] : null;
+    }
+    if (numeric === null) {
+      throw new RustLayoutError(
+        `rust-layout: segmentId expects a layout output kind (3..6, 8..12), got ${String(kind)}`,
+        'AIR_LAYOUT_HANDOFF_INVALID',
+        { stage: 'segmentId', kind },
+      );
+    }
+    if (!sessionHandle) return 0;
+    return api.air_layout_segment_id(sessionHandle, numeric) >>> 0;
   }
 
   // ---- M192: FontAsset registration (`air_layout_register_font_asset`) ------
@@ -5145,6 +5432,9 @@ export function createRustLayout(options = {}) {
     const api = ensureWasm();
     const vp = resolveViewport(callOptions);
     const env = buildEnv(callOptions);
+    const handoff = resolveLayoutHandoffOption(api, callOptions.handoff);
+    const useStyleRowsSegment = handoff !== null;
+    const useStyleUst1Segment = handoff !== null && handoff.styleUst1SegmentId !== null;
     env.styleRecordV2SideTables = resolveV2SideTables(env);
     activeFontAssetAttempt = false;
     const disableFontAssets = Boolean(passInternal && passInternal.disableFontAssets);
@@ -5792,8 +6082,11 @@ export function createRustLayout(options = {}) {
         }
         if (patched) info.words = words;
       }
-      sideTableWords = encodeUst1SideTableWords(ust1);
       sideTableRowCounts = UST1_SIDE_TABLES.map((kind) => ust1.tables[kind].length);
+      // M254: when the kernel reads STYLE_UST1 from an ABI v3 handoff segment
+      // the JS UST1 wire encoder/word exchange is skipped entirely (row counts
+      // above still drive the JS-side dangling-ref sanitization for parity).
+      sideTableWords = useStyleUst1Segment ? new Uint32Array(0) : encodeUst1SideTableWords(ust1);
     }
 
     // 3. Text runs (real text nodes first, then pseudo content texts).
@@ -6064,7 +6357,7 @@ export function createRustLayout(options = {}) {
     if (sessionHandle && !fontAssetPlanMatchesSession(fontAssetPlan)) {
       releaseSession();
     }
-    if (lastSubmission && n > 0) {
+    if (lastSubmission && n > 0 && !handoff) {
       try {
         deltaApplied = tryApplyIncrementalDelta(api, submission, {
           width: vp.width,
@@ -6112,9 +6405,9 @@ export function createRustLayout(options = {}) {
     const rowSpanOff = reserve(Math.max(2, n * 2), 2);
     const externalOff = reserve(Math.max(4, n * 4), 4);
     const dirtyRowsOff = reserve(Math.max(4, n * 4), 4);
-    const styleTableOff = reserve(styleCount * STYLE_BYTES, 4);
+    const styleTableOff = useStyleRowsSegment ? 0 : reserve(styleCount * STYLE_BYTES, 4);
     const pseudoDescOff = pseudoSpecs.length > 0 ? reserve(pseudoSpecs.length * PSEUDO_DESC_BYTES, 4) : 0;
-    const sideWordsOff = sideTableWords.length > 0 ? reserve(sideTableWords.length * 4, 4) : 0;
+    const sideWordsOff = sideTableWords.length > 0 && !useStyleUst1Segment ? reserve(sideTableWords.length * 4, 4) : 0;
     const runDescOffs = new Array(runs.length);
     const runBytesOffs = new Array(runs.length);
     const runAdvancesOffs = new Array(runs.length);
@@ -6165,15 +6458,18 @@ export function createRustLayout(options = {}) {
       dv.setUint32(abs(dirtyRowsOff) + row * 4, row, true);
     }
 
-    // 9. Write flat StyleTable (128 u32 words per row).
-    const writeStyleRow = (styleIndex, words) => {
-      const p = abs(styleTableOff) + styleIndex * STYLE_BYTES;
-      for (let w = 0; w < STYLE_WORDS; w += 1) {
-        dv.setUint32(p + w * 4, words[w] >>> 0, true);
-      }
-    };
-    for (let row = 0; row < n; row += 1) writeStyleRow(row, meta[row].words);
-    for (let i = 0; i < pseudoSpecs.length; i += 1) writeStyleRow(n + i, pseudoSpecs[i].words);
+    // 9. Write flat StyleTable (128 u32 words per row). Skipped when the
+    // kernel reads STYLE_ROWS from an ABI v3 handoff segment instead.
+    if (!useStyleRowsSegment) {
+      const writeStyleRow = (styleIndex, words) => {
+        const p = abs(styleTableOff) + styleIndex * STYLE_BYTES;
+        for (let w = 0; w < STYLE_WORDS; w += 1) {
+          dv.setUint32(p + w * 4, words[w] >>> 0, true);
+        }
+      };
+      for (let row = 0; row < n; row += 1) writeStyleRow(row, meta[row].words);
+      for (let i = 0; i < pseudoSpecs.length; i += 1) writeStyleRow(n + i, pseudoSpecs[i].words);
+    }
 
     // 10. Write text run descriptors + payloads.
     for (let r = 0; r < runs.length; r += 1) {
@@ -6209,8 +6505,9 @@ export function createRustLayout(options = {}) {
       }
     }
 
-    // 10b. Side-table word stream (u32 words).
-    if (sideTableWords.length > 0) {
+    // 10b. Side-table word stream (u32 words). Skipped when the kernel reads
+    // STYLE_UST1 from an ABI v3 handoff segment instead.
+    if (sideWordsOff) {
       const sideBase = abs(sideWordsOff);
       for (let i = 0; i < sideTableWords.length; i += 1) {
         dv.setUint32(sideBase + i * 4, sideTableWords[i] >>> 0, true);
@@ -6235,27 +6532,53 @@ export function createRustLayout(options = {}) {
     handle = ensureSession(api);
     const hadPseudoSpecs = lastSubmission ? lastSubmission.pseudoCount : 0;
     try {
-      const setStatus = api.air_layout_set_tree(
-        handle,
-        headerPtr,
-        abs(parentOff),
-        abs(styleIdOff),
-        abs(flagsOff),
-        abs(textRunIdOff),
-        abs(intrinsicWOff),
-        abs(intrinsicHOff),
-        abs(colSpanOff),
-        abs(rowSpanOff),
-        abs(externalOff),
-        abs(styleTableOff),
-      ) >>> 0;
-      expectOk(setStatus, 'set_tree', 'air_layout_set_tree');
-      const sideStatus = api.air_layout_set_side_tables(
-        handle,
-        sideTableWords.length > 0 ? abs(sideWordsOff) : 0,
-        sideTableWords.length,
-      ) >>> 0;
-      expectOk(sideStatus, 'side_tables', 'air_layout_set_side_tables');
+      if (useStyleRowsSegment) {
+        const setStatus = api.air_layout_set_tree_from_segments(
+          handle,
+          headerPtr,
+          abs(parentOff),
+          abs(styleIdOff),
+          abs(flagsOff),
+          abs(textRunIdOff),
+          abs(intrinsicWOff),
+          abs(intrinsicHOff),
+          abs(colSpanOff),
+          abs(rowSpanOff),
+          abs(externalOff),
+          handoff.styleRowsSegmentId,
+        ) >>> 0;
+        expectHandoffOk(setStatus, 'set_tree_from_segments', 'air_layout_set_tree_from_segments');
+      } else {
+        const setStatus = api.air_layout_set_tree(
+          handle,
+          headerPtr,
+          abs(parentOff),
+          abs(styleIdOff),
+          abs(flagsOff),
+          abs(textRunIdOff),
+          abs(intrinsicWOff),
+          abs(intrinsicHOff),
+          abs(colSpanOff),
+          abs(rowSpanOff),
+          abs(externalOff),
+          abs(styleTableOff),
+        ) >>> 0;
+        expectOk(setStatus, 'set_tree', 'air_layout_set_tree');
+      }
+      if (useStyleUst1Segment) {
+        const sideStatus = api.air_layout_set_side_tables_ust1_from_segment(
+          handle,
+          handoff.styleUst1SegmentId,
+        ) >>> 0;
+        expectHandoffOk(sideStatus, 'side_tables_ust1_from_segment', 'air_layout_set_side_tables_ust1_from_segment');
+      } else {
+        const sideStatus = api.air_layout_set_side_tables(
+          handle,
+          sideTableWords.length > 0 ? abs(sideWordsOff) : 0,
+          sideTableWords.length,
+        ) >>> 0;
+        expectOk(sideStatus, 'side_tables', 'air_layout_set_side_tables');
+      }
       for (let r = 0; r < runs.length; r += 1) {
         const status = api.air_layout_stage_text_run(handle, abs(runDescOffs[r])) >>> 0;
         expectOk(status, 'stage_text_run', 'air_layout_stage_text_run');
@@ -6732,7 +7055,7 @@ export function createRustLayout(options = {}) {
     stats.nodeCount = nodesMap.size;
     stats.measuredTextNodes = measuredTextNodes;
     stats.layoutPasses += 1;
-    return {
+    const result = {
       nodes: nodesMap,
       pseudos: pseudosMap,
       sticky: stickyMap,
@@ -6743,6 +7066,10 @@ export function createRustLayout(options = {}) {
         layoutPasses: stats.layoutPasses,
       },
     };
+    if (handoff && handoff.publishSegments) {
+      result.segmentIds = publishSegments();
+    }
+    return result;
   }
 
   // M192: FontAsset runs are the default when FAF1 bytes are supplied. If the
@@ -6788,6 +7115,9 @@ export function createRustLayout(options = {}) {
     getStats,
     resetStats,
     dispose,
+    getHandoffCapabilities,
+    publishSegments,
+    segmentId,
     getCapabilities() {
       let binding = wasmBinding;
       let error = wasmError;

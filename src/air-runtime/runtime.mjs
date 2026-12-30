@@ -127,7 +127,9 @@
  *     absent) plus `runtime.setRenderPlanKernel(value)` (late wiring after construction),
  *     `runtime.invokeRenderPlanKernel(input)` and `runtime.disposeRenderPlanKernel()`. The injected kernel does
  *     not replace the default pure-JS `buildRenderPlan` frame path, so frame output is unchanged whether or not a
- *     kernel is injected.
+ *     kernel is injected. M254: `runtime.invokeRenderPlanKernelFromSegments(input, segments)` routes Core ABI v3
+ *     handoff builds through the kernel/bridge `buildFromSegments` and fails closed with `KERNEL_UNAVAILABLE` when
+ *     the kernel is absent or cannot consume segments.
  *
  * Font-family lists: layout font descriptors (`layoutOptionsFor`) resolve the complete CSS family list from
  * normalized `fontFamilyCss` / `fontFamilyList`, `fontFamilyStrId` side tables, raw style and font base (in that
@@ -1343,6 +1345,33 @@ function createRuntimeBridgeKernel(bridge) {
     state.disposed = true;
     return false;
   }
+  function handoffMethod(name) {
+    const res = kernelProp(bridge, name);
+    if (!res.ok || typeof res.value !== 'function') {
+      throw runtimeKernelError(
+        `render-plan bridge does not implement ${name} (handoff segment consumption requires a RenderPlanBridge over an ABI v3 core)`,
+        RUNTIME_KERNEL_ERROR_CODES.KERNEL_UNAVAILABLE,
+        { method: name },
+      );
+    }
+    return res.value;
+  }
+  function buildFromSegments(input, segments) {
+    assertOpen();
+    return handoffMethod('buildFromSegments').call(bridge, input, segments);
+  }
+  function setStylesFromSegment(segmentId) {
+    assertOpen();
+    return handoffMethod('setStylesFromSegment').call(bridge, segmentId);
+  }
+  function setSideTablesFromSegment(segmentId) {
+    assertOpen();
+    return handoffMethod('setSideTablesFromSegment').call(bridge, segmentId);
+  }
+  function setTreeFromSegments(nodesSegmentId, childrenSegmentId) {
+    assertOpen();
+    return handoffMethod('setTreeFromSegments').call(bridge, nodesSegmentId, childrenSegmentId);
+  }
   const kernel = {
     get mode() { return 'bridge'; },
     get namespace() { return 'render'; },
@@ -1350,8 +1379,18 @@ function createRuntimeBridgeKernel(bridge) {
       const res = kernelProp(bridge, 'abiVersion');
       return res.ok && typeof res.value === 'number' ? res.value : null;
     },
-    get capabilities() { return null; },
-    get coreAbiVersion() { return null; },
+    get capabilities() {
+      const res = kernelProp(bridge, 'capabilities');
+      return res.ok && typeof res.value === 'number' ? res.value : null;
+    },
+    get coreAbiVersion() {
+      const res = kernelProp(bridge, 'coreAbiVersion');
+      return res.ok && typeof res.value === 'number' ? res.value : null;
+    },
+    get handoffAvailable() {
+      const res = kernelProp(bridge, 'handoffAvailable');
+      return res.ok && res.value === true;
+    },
     get bridge() { return bridge; },
     get exports() { return null; },
     get ownedBridge() { return false; },
@@ -1372,6 +1411,10 @@ function createRuntimeBridgeKernel(bridge) {
     invoke,
     buildSnapshot,
     tryBuild,
+    buildFromSegments,
+    setStylesFromSegment,
+    setSideTablesFromSegment,
+    setTreeFromSegments,
     dispose,
   };
   Object.freeze(kernel);
@@ -3963,6 +4006,23 @@ export function createAirRuntime(deps) {
     return renderPlanKernel.invoke(input);
   }
 
+  function invokeRenderPlanKernelFromSegments(input, segments) {
+    if (!renderPlanKernel) {
+      throw runtimeKernelError(
+        'render-plan kernel is not configured; resolve a kernel with resolveRenderPlanKernel or resolveRuntimeRenderPlanKernel from air-runtime/index.mjs and inject it as deps.renderPlanKernel (or wire deps.renderPlanKernelResolver / runtime.setRenderPlanKernel)',
+        RUNTIME_KERNEL_ERROR_CODES.KERNEL_UNAVAILABLE,
+      );
+    }
+    const fn = kernelProp(renderPlanKernel, 'buildFromSegments');
+    if (!fn.ok || typeof fn.value !== 'function') {
+      throw runtimeKernelError(
+        'render-plan kernel does not support handoff segments (requires ABI v3 core with CAP_ARENA_HANDOFF and a RenderPlanBridge or resolved kernel handle)',
+        RUNTIME_KERNEL_ERROR_CODES.KERNEL_UNAVAILABLE,
+      );
+    }
+    return fn.value.call(renderPlanKernel, input, segments);
+  }
+
   function setRenderPlanKernel(value) {
     if (value === null || value === undefined) {
       renderPlanKernel = null;
@@ -4029,6 +4089,7 @@ export function createAirRuntime(deps) {
     get renderPlanKernel() { return renderPlanKernel; },
     setRenderPlanKernel,
     invokeRenderPlanKernel,
+    invokeRenderPlanKernelFromSegments,
     disposeRenderPlanKernel,
   };
 

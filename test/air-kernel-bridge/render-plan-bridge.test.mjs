@@ -2074,9 +2074,9 @@ test('bridge: unified core contract validates air_render_* surface, core ABI and
   );
 
   expectBridgeError(
-    () => createRenderPlanBridge(wrap(unifiedCoreExports(split, { abi: 3 }))),
+    () => createRenderPlanBridge(wrap(unifiedCoreExports(split, { abi: 4 }))),
     RENDER_PLAN_BRIDGE_ERROR.CORE_ABI_VERSION_MISMATCH,
-    (err) => err.abiVersion === 3 && err.expected === 2,
+    (err) => err.abiVersion === 4 && err.expected === 2,
   );
   expectBridgeError(
     () => createRenderPlanBridge(wrap(unifiedCoreExports(split, {

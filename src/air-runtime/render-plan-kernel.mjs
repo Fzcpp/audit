@@ -18,15 +18,22 @@
  *     explicit `memory` argument must be the same object),
  *   - unified-core surfaces (an explicit `core` / `unifiedCore` wrapper, or
  *     `air_core_*` probes / extra `air_layout_*` `air_style_*` `fs_*`
- *     namespaces on the exports object) require `air_core_abi_version()` === 2
- *     (M233: legacy ABI 1 stays accepted) and a valid
- *     `air_core_capabilities()` mask: reserved bit 0 clear, no bits outside
- *     the known mask, RENDER bit (bit 3) set.
+ *     namespaces on the exports object) require `air_core_abi_version()` in
+ *     `{1, 2, 3}` (M233/M254: legacy ABI 1/2 and ABI v3 handoff cores stay
+ *     accepted) and a valid `air_core_capabilities()` mask: reserved bit 0
+ *     clear, no bits outside the profile known mask, RENDER bit (bit 3) set.
  *
- * Capability bits mirror the P6 core ABI v2 contract: bit0 reserved, bit1
+ * Capability bits mirror the P6 core ABI v2/v3 contract: bit0 reserved, bit1
  * LAYOUT, bit2 STYLE, bit3 RENDER, bit4 FONT, bit5 SHARED_MEMORY, bit6
  * ZERO_COPY_ARENA, bit7 TEXT, bit8 HIT_TEST, bit9 SVG, bit10 ANIM, bit11
- * RENDER_EXT (`AIR_CORE_KNOWN_CAPABILITIES` = 0xffe).
+ * RENDER_EXT (`AIR_CORE_KNOWN_CAPABILITIES` = 0xffe) and bit12
+ * CAP_ARENA_HANDOFF (`AIR_CORE_KNOWN_CAPABILITIES_V3` = 0x1ffe, M254).
+ *
+ * M254 handoff: kernel handles expose `handoffAvailable`, `buildFromSegments`
+ * and the `setStylesFromSegment` / `setSideTablesFromSegment` /
+ * `setTreeFromSegments` pass-throughs over the bridge; these fail closed on
+ * non-v3 / capability-less cores (`HANDOFF_UNAVAILABLE`) and on bridges that
+ * do not implement them (`KERNEL_UNAVAILABLE`).
  *
  * This module (and its bridge import) is intentionally kept out of
  * `runtime.mjs`'s static import graph so the wx shared engine bundle does not
@@ -65,7 +72,8 @@ export { RENDER_PLAN_BRIDGE_ERROR, RenderPlanBridgeError };
 
 export const RENDER_PLAN_KERNEL_ABI_VERSION = RENDER_PLAN_BRIDGE_ABI_VERSION;
 export const AIR_CORE_ABI_VERSION = 2;
-export const AIR_CORE_SUPPORTED_ABI_VERSIONS = Object.freeze([1, 2]);
+export const AIR_CORE_ABI_VERSION_V3 = 3;
+export const AIR_CORE_SUPPORTED_ABI_VERSIONS = Object.freeze([1, 2, 3]);
 export const AIR_CORE_CAPABILITY = Object.freeze({
   RESERVED: 1,
   LAYOUT: 2,
@@ -76,6 +84,9 @@ export const AIR_CORE_CAPABILITY = Object.freeze({
   ZERO_COPY_ARENA: 64,
 });
 export const AIR_CORE_KNOWN_CAPABILITIES = 0xffe;
+/** Core ABI v3 adds `CAP_ARENA_HANDOFF` (bit 12, 0x1000) -> known mask 0x1ffe. */
+export const AIR_CORE_CAPABILITY_ARENA_HANDOFF = 0x1000;
+export const AIR_CORE_KNOWN_CAPABILITIES_V3 = 0x1ffe;
 export const RENDER_PLAN_KERNEL_REQUIRED_EXPORTS = RENDER_PLAN_BRIDGE_REQUIRED_FUNCTIONS;
 export const RENDER_PLAN_KERNEL_STRIDES = Object.freeze({
   itemFloats: ITEM_STRIDE_FLOATS,
@@ -399,7 +410,7 @@ function validateKernelMemory(memory) {
   return memory;
 }
 
-function validateCoreCapabilities(mask) {
+function validateCoreCapabilities(mask, abiVersion = AIR_CORE_ABI_VERSION) {
   if (typeof mask !== 'number' || !Number.isInteger(mask) || mask < 0 || mask > 0xffffffff) {
     throw kernelError(
       `render-plan kernel air_core_capabilities() returned an invalid mask: ${String(mask)}`,
@@ -414,7 +425,10 @@ function validateCoreCapabilities(mask) {
       { capabilities: mask, reason: 'reserved-bit-set' },
     );
   }
-  const outsideMask = (0xffffffff ^ AIR_CORE_KNOWN_CAPABILITIES) >>> 0;
+  const knownMask = abiVersion === AIR_CORE_ABI_VERSION_V3
+    ? AIR_CORE_KNOWN_CAPABILITIES_V3
+    : AIR_CORE_KNOWN_CAPABILITIES;
+  const outsideMask = (0xffffffff ^ knownMask) >>> 0;
   const unknownBits = ((mask >>> 0) & outsideMask) >>> 0;
   if (unknownBits !== 0) {
     throw kernelError(
@@ -631,6 +645,36 @@ function makeKernel(spec) {
     }
     return false;
   }
+  function requireBridgeHandoffMethod(name) {
+    if (!bridge || typeof bridge[name] !== 'function') {
+      throw kernelError(
+        `render-plan kernel bridge does not implement ${name} (handoff segment consumption requires a RenderPlanBridge over an ABI v3 core)`,
+        RENDER_PLAN_KERNEL_ERROR.KERNEL_UNAVAILABLE,
+        { method: name },
+      );
+    }
+    return bridge[name];
+  }
+  function buildFromSegments(input, segments) {
+    assertOpen();
+    const fn = requireBridgeHandoffMethod('buildFromSegments');
+    return fn.call(bridge, input, segments);
+  }
+  function setStylesFromSegment(segmentId) {
+    assertOpen();
+    const fn = requireBridgeHandoffMethod('setStylesFromSegment');
+    return fn.call(bridge, segmentId);
+  }
+  function setSideTablesFromSegment(segmentId) {
+    assertOpen();
+    const fn = requireBridgeHandoffMethod('setSideTablesFromSegment');
+    return fn.call(bridge, segmentId);
+  }
+  function setTreeFromSegments(nodesSegmentId, childrenSegmentId) {
+    assertOpen();
+    const fn = requireBridgeHandoffMethod('setTreeFromSegments');
+    return fn.call(bridge, nodesSegmentId, childrenSegmentId);
+  }
   function hasCapability(bit) {
     if (spec.capabilities === null || spec.capabilities === undefined) return false;
     if (typeof bit !== 'number' || !Number.isInteger(bit) || bit <= 0 || bit > 0xffffffff) return false;
@@ -658,12 +702,17 @@ function makeKernel(spec) {
     get exports() { return spec.exportsObj; },
     get ownedBridge() { return spec.ownedBridge; },
     get disposed() { return state.disposed; },
+    get handoffAvailable() { return Boolean(bridge && bridge.handoffAvailable === true); },
     hasCapability,
     describe,
     build,
     invoke,
     buildSnapshot,
     tryBuild,
+    buildFromSegments,
+    setStylesFromSegment,
+    setSideTablesFromSegment,
+    setTreeFromSegments,
     dispose,
   };
   Object.freeze(kernel);
@@ -790,7 +839,7 @@ function validateUnifiedCoreSurface(exportsObj, explicitCore, probes) {
       { probe: 'air_core_capabilities', cause: error },
     );
   }
-  const capabilities = validateCoreCapabilities(mask);
+  const capabilities = validateCoreCapabilities(mask, coreAbi);
   return { unifiedCore: true, capabilities, coreAbiVersion: coreAbi };
 }
 
