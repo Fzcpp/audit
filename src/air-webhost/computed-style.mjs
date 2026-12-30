@@ -1796,8 +1796,13 @@ function adaptV2ResolverEntry(entry, resolver, node, pseudoName, resolveOptions,
   if (marginAuto && typeof marginAuto === 'object') next.marginAuto = marginAuto;
 
   const zIndexKind = words[STYLE_V2_WORD.Z_INDEX_KIND] >>> 0;
-  if (zIndexKind === STYLE_V2_KIND.zIndex.integer) {
-    next.v2ZIndex = String(words[STYLE_V2_WORD.Z_INDEX_VALUE] | 0);
+  const zIndexValue = words[STYLE_V2_WORD.Z_INDEX_VALUE] | 0;
+  // The style kernel emits integer kind with value 0 for unset/auto, so a
+  // zero value is indistinguishable from the CSS initial `auto`; report
+  // `auto` there and only trust provably non-zero integers (explicit integer
+  // declarations are preserved by the inline effective map path above).
+  if (zIndexKind === STYLE_V2_KIND.zIndex.integer && zIndexValue !== 0) {
+    next.v2ZIndex = String(zIndexValue);
   } else {
     next.v2ZIndex = 'auto';
   }
@@ -3007,6 +3012,24 @@ export function createComputedStyleService(options = {}) {
         originEntry = resolver && resolver._resolveNodeEntry
           ? safeResolveEntry(resolver, targetNode, resolveOptions)
           : null;
+        // Kernel resolver view: no `_resolveNodeEntry`, but `resolveNode`
+        // returns the origin element's 128-word v2 row. Adapt it so a pseudo
+        // without a matching rule still inherits font-size/color from its
+        // originating element.
+        if (!originEntry && resolver && typeof resolver.resolveNode === 'function'
+          && typeof resolver.getStyleRecordV2 === 'function') {
+          try {
+            const originRecord = resolver.resolveNode(targetNode, resolveOptions);
+            if (originRecord) {
+              originEntry = { node: targetNode, record: originRecord, effective: null, rawCustom: null };
+            }
+          } catch {
+            originEntry = null;
+          }
+        }
+        if (originEntry && isStyleRecordV2Row(originEntry.record)) {
+          originEntry = adaptV2ResolverEntry(originEntry, resolver, targetNode, null, resolveOptions, viewport);
+        }
         entry = resolvePseudoEntryFor(resolver, targetNode, pseudoName, resolveOptions, originEntry);
         if (entry) {
           if (!entry.node) entry = { ...entry, node: targetNode };

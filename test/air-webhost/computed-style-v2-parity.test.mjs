@@ -221,3 +221,38 @@ test('M463 kernel-mode getComputedStyle exposes v2 side channels (transform, sha
   // the JS oracle echoes the authored text. Longhands stay identical above.
   assert.equal(kernelSnap.getPropertyValue('transition'), 'opacity 0.3s');
 });
+
+test('M463 kernel-mode getComputedStyle keeps z-index auto for default/auto declarations', () => {
+  const css = `
+    html, body { margin: 0; }
+    .plain { color: rgb(1, 2, 3); }
+    .auto { z-index: auto; }
+    .zero { z-index: 0; }
+    .seven { z-index: 7; }
+  `;
+  const { doc, jsService, kernelService } = makeServices(
+    css,
+    '<div id="p" class="plain"></div><div id="a" class="auto"></div><div id="z" class="zero"></div><div id="s" class="seven"></div>',
+  );
+  for (const id of ['p', 'a']) {
+    const node = doc.getElementById(id);
+    assert.equal(jsService.getComputedStyle(node).getPropertyValue('z-index'), 'auto', `js ${id}`);
+    assert.equal(kernelService.getComputedStyle(node).getPropertyValue('z-index'), 'auto', `kernel ${id}`);
+  }
+  assert.equal(kernelService.getComputedStyle(doc.getElementById('s')).getPropertyValue('z-index'), '7');
+});
+
+test('M463 kernel-mode getComputedStyle inherits origin font-size/color on a pseudo without a matching rule', () => {
+  const css = `
+    html, body { margin: 0; }
+    .host { font-size: 22px; color: rgb(1, 2, 3); }
+  `;
+  const { doc, jsService, kernelService } = makeServices(css, '<div id="h" class="host"></div>');
+  const node = doc.getElementById('h');
+  const jsSnap = jsService.getComputedStyle(node, '::before');
+  const kernelSnap = kernelService.getComputedStyle(node, '::before');
+  assert.equal(kernelSnap.getPropertyValue('font-size'), jsSnap.getPropertyValue('font-size'));
+  assert.equal(kernelSnap.getPropertyValue('color'), jsSnap.getPropertyValue('color'));
+  assert.equal(kernelSnap.getPropertyValue('font-size'), '22px');
+  assert.equal(kernelSnap.getPropertyValue('color'), 'rgb(1, 2, 3)');
+});
