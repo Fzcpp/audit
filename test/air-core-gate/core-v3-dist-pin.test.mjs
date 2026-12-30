@@ -15,6 +15,13 @@
 // render-plan pseudo-element slice (node kind 2 ::before/::after, item
 // words 68/69, role 8, feature codes 25..28; render stays 55 `air_render_*`
 // under `abi-v3`): no export drift (175 / 172 / ABI 3 / 0x1ffe).
+// M289 enables `audit-style-kernel/content-info` inside `abi-v3`: the 3
+// content-info exports are an optional additive group (all 3 or none; base
+// 172 functions / 175 exports stays valid, full trio = 175 functions / 178
+// exports). The committed dist-v3 now carries the full trio:
+//   178 exports = 175 functions + memory / __data_end / __heap_base,
+//   175 functions = core 2 + arena 7 + layout 44 + style 20 + render 55 +
+//   font 15 + hit 11 + svg 9 + anim 12.
 // M267 rebuilt all three profiles deterministically against the M262
 // render-plan S2a kernel (mirror reattach contract, halo semantics and
 // feature-gated cfg(abi-v2) clip-shape attachment to pseudo/text/descendant
@@ -38,14 +45,18 @@ import { fileURLToPath } from 'node:url';
 import {
   EXPECTED_EXPORTS_V2,
   EXPECTED_EXPORTS_V3,
+  EXPECTED_EXPORTS_V3_WITH_OPTIONAL,
   EXPECTED_EXPORT_COUNT_V3,
+  EXPECTED_EXPORT_COUNT_V3_WITH_OPTIONAL,
   GATE_SCHEMA,
+  V3_OPTIONAL_EXPORT_GROUP_NAMES,
   evaluateCoreGate,
   formatReport,
 } from '../../tools/air-core-gate/core-gate.mjs';
 import { validateCoreManifest } from '../../tools/wasm-pack/core-pack.mjs';
 import {
   EXPECTED_FUNCTION_EXPORTS_V3,
+  EXPECTED_FUNCTION_EXPORTS_V3_WITH_CONTENT,
   verifyCoreWasm,
 } from '../../crates/audit-core/scripts/verify-wasm.mjs';
 
@@ -71,14 +82,15 @@ const PINNED_EXPORT_COUNTS_V3 = {
   host: 3,
   layout: 44,
   render: 55,
-  style: 17,
+  style: 20,
   svg: 9,
 };
-// 172 function exports (verify-wasm v3 table) + memory / __data_end /
-// __heap_base = 175 exports; cross-checked against the gate's default pinned
-// v3 table (see the first test) and also usable via --expect-file.
-const V3_EXPECTED_EXPORTS_175 = Object.freeze([
-  ...EXPECTED_FUNCTION_EXPORTS_V3.map((name) => ({ name, kind: 'function' })),
+// 175 function exports (verify-wasm v3-with-content table: 172 base + 3
+// optional content-info) + memory / __data_end / __heap_base = 178 exports;
+// cross-checked against the gate's default v3 table with the optional group
+// present (see the first test) and also usable via --expect-file.
+const V3_EXPECTED_EXPORTS_178 = Object.freeze([
+  ...EXPECTED_FUNCTION_EXPORTS_V3_WITH_CONTENT.map((name) => ({ name, kind: 'function' })),
   { name: 'memory', kind: 'memory' },
   { name: '__data_end', kind: 'global' },
   { name: '__heap_base', kind: 'global' },
@@ -106,7 +118,7 @@ function runNode(script, args, timeout = 60000) {
   });
 }
 
-test('M251 core ABI v3 dist pin: gate passes on real dist-v3 artifact (175 exports, abi 3, caps 0x1ffe) with committed brotli twin', async () => {
+test('M251/M289 core ABI v3 dist pin: gate passes on real dist-v3 artifact (178 exports, abi 3, caps 0x1ffe) with committed brotli twin', async () => {
   const bytes = readBytes(CORE_V3_DIST, 'committed dist-v3 wasm');
   const brBytes = readBytes(CORE_V3_BR_DIST, 'committed dist-v3 brotli twin');
   const report = await evaluateCoreGate(bytes, {
@@ -148,18 +160,28 @@ test('M251 core ABI v3 dist pin: gate passes on real dist-v3 artifact (175 expor
   assert.equal(report.memory.entries[0].memory64, false);
   assert.equal(report.memory.entries[0].shared, false);
 
-  assert.equal(V3_EXPECTED_EXPORTS_175.length, 175);
+  assert.equal(V3_EXPECTED_EXPORTS_178.length, 178);
   assert.equal(EXPECTED_FUNCTION_EXPORTS_V3.length, 172);
+  assert.equal(EXPECTED_FUNCTION_EXPORTS_V3_WITH_CONTENT.length, 175);
   assert.equal(EXPECTED_EXPORT_COUNT_V3, 175);
   assert.equal(EXPECTED_EXPORTS_V3.length, 175);
+  assert.equal(EXPECTED_EXPORT_COUNT_V3_WITH_OPTIONAL, 178);
+  assert.equal(EXPECTED_EXPORTS_V3_WITH_OPTIONAL.length, 178);
+  assert.equal(V3_OPTIONAL_EXPORT_GROUP_NAMES.length, 3);
   assert.deepEqual(
-    EXPECTED_EXPORTS_V3.map((e) => `${e.name}:${e.kind}`).sort(),
-    V3_EXPECTED_EXPORTS_175.map((e) => `${e.name}:${e.kind}`).sort(),
-    'default pinned core-gate v3 table must equal the verify-wasm v3 surface',
+    EXPECTED_EXPORTS_V3_WITH_OPTIONAL.map((e) => `${e.name}:${e.kind}`).sort(),
+    V3_EXPECTED_EXPORTS_178.map((e) => `${e.name}:${e.kind}`).sort(),
+    'default pinned core-gate v3 table with optional content-info must equal the verify-wasm v3-with-content surface',
   );
-  assert.equal(report.exports.expectedCount, 175);
-  assert.equal(report.exports.actualCount, 175);
-  assert.equal(report.exports.uniqueActualCount, 175);
+  assert.equal(report.exports.expectedCount, 178);
+  assert.equal(report.exports.actualCount, 178);
+  assert.equal(report.exports.uniqueActualCount, 178);
+  assert.equal(report.exports.optionalCount, 3);
+  assert.equal(report.exports.optionalGroupPresent, true);
+  assert.deepEqual(report.exports.optionalGroup.names, [...V3_OPTIONAL_EXPORT_GROUP_NAMES].sort());
+  assert.deepEqual(report.exports.optionalGroup.presentNames, [...V3_OPTIONAL_EXPORT_GROUP_NAMES].sort());
+  assert.deepEqual(report.exports.optionalGroup.missingNames, []);
+  assert.equal(report.exports.optionalGroup.partial, false);
   assert.deepEqual(report.exports.missing, []);
   assert.deepEqual(report.exports.extra, []);
   assert.deepEqual(report.exports.kindMismatches, []);
@@ -202,7 +224,8 @@ test('M251 core ABI v3 dist pin: gate passes on real dist-v3 artifact (175 expor
   const text = formatReport(report);
   assert.match(text, /pass=true/);
   assert.match(text, /imports=0 memories=1/);
-  assert.match(text, /exports expected=175 actual=175/);
+  assert.match(text, /exports expected=178 actual=178/);
+  assert.match(text, /optional=3\/3 optionalPresent=true/);
   assert.match(text, /brTwin mode=auto status=ok/);
   assert.match(text, /abiProbe status=ok abiVersion=3 capabilities=8190/);
 });
@@ -266,9 +289,9 @@ test('M251 core ABI v3 dist pin: direct WebAssembly instantiation probes live na
   assert.deepEqual(WebAssembly.Module.imports(module), []);
 
   const exported = WebAssembly.Module.exports(module);
-  assert.equal(exported.length, 175);
+  assert.equal(exported.length, 178);
   const functionCount = exported.filter((entry) => entry.kind === 'function').length;
-  assert.equal(functionCount, 172);
+  assert.equal(functionCount, 175);
   const exportedNames = exported.map((entry) => entry.name);
   for (const name of [
     'air_arena_handoff_abi_version',
@@ -287,6 +310,9 @@ test('M251 core ABI v3 dist pin: direct WebAssembly instantiation probes live na
     'air_render_set_side_tables_from_segment',
     'air_render_set_styles_from_segment',
     'air_render_set_tree_from_segments',
+    'air_style_content_count',
+    'air_style_content_len',
+    'air_style_content_ptr',
   ]) {
     assert.ok(exportedNames.includes(name), `dist-v3 must export ${name}`);
   }
@@ -334,32 +360,41 @@ test('M251 core ABI v3 dist pin: direct WebAssembly instantiation probes live na
   exports.air_layout_session_free(layoutHandle);
   const styleHandle = exports.air_style_session_new();
   assert.ok(Number.isInteger(styleHandle) && styleHandle > 0);
+  assert.equal(exports.air_style_content_count(styleHandle), 0);
+  assert.equal(exports.air_style_content_len(styleHandle), 0);
+  assert.equal(exports.air_style_content_ptr(styleHandle), 0);
+  assert.equal(exports.air_style_content_count(0), 0);
+  assert.equal(exports.air_style_content_len(0), 0);
+  assert.equal(exports.air_style_content_ptr(0), 0);
   exports.air_style_session_free(styleHandle);
   const renderHandle = exports.air_render_session_new();
   assert.ok(Number.isInteger(renderHandle) && renderHandle > 0);
   assert.equal(exports.air_render_session_free(renderHandle), 1);
 });
 
-test('M251 core ABI v3 dist pin: verify-wasm / build-wasm --verify-only / check-core CLI agree on dist-v3', () => {
+test('M251/M289 core ABI v3 dist pin: verify-wasm / build-wasm --verify-only / check-core CLI agree on dist-v3', () => {
   const bytes = readBytes(CORE_V3_DIST, 'committed dist-v3 wasm');
 
   const summarize = verifyCoreWasm(bytes, { abi: 3 });
   assert.equal(summarize.abi, 3);
-  assert.equal(summarize.exportCount, 175);
-  assert.equal(summarize.functions.length, 172);
+  assert.equal(summarize.exportCount, 178);
+  assert.equal(summarize.functions.length, 175);
+  assert.equal(summarize.functionCount, 175);
   assert.equal(summarize.abiVersion, 3);
   assert.equal(summarize.capabilities, 0x1ffe);
   assert.equal(summarize.imports, 0);
   assert.equal(summarize.memories, 1);
-  assert.throws(() => verifyCoreWasm(bytes, { abi: 2 }), /function export mismatch: expected 156, got 172/);
-  assert.throws(() => verifyCoreWasm(bytes, { abi: 1 }), /function export mismatch: expected 109, got 172/);
+  assert.equal(summarize.optionalFunctionExports.allPresent, true);
+  assert.equal(summarize.optionalFunctionExports.presentCount, 3);
+  assert.throws(() => verifyCoreWasm(bytes, { abi: 2 }), /function export mismatch: expected 156, got 175/);
+  assert.throws(() => verifyCoreWasm(bytes, { abi: 1 }), /function export mismatch: expected 109, got 175/);
 
   const verifyCli = runNode(VERIFY_CLI, ['--abi', '3', CORE_V3_DIST]);
   assert.equal(verifyCli.status, 0, `${verifyCli.stdout}\n${verifyCli.stderr}`);
   const verifyJson = JSON.parse(verifyCli.stdout);
   assert.equal(verifyJson.abi, 3);
-  assert.equal(verifyJson.exportCount, 175);
-  assert.equal(verifyJson.functions.length, 172);
+  assert.equal(verifyJson.exportCount, 178);
+  assert.equal(verifyJson.functions.length, 175);
   assert.equal(verifyJson.abiVersion, 3);
   assert.equal(verifyJson.capabilities, 0x1ffe);
 
@@ -368,28 +403,30 @@ test('M251 core ABI v3 dist pin: verify-wasm / build-wasm --verify-only / check-
   const buildJson = JSON.parse(buildCli.stdout);
   assert.equal(buildJson.mode, 'verify-only');
   assert.equal(buildJson.abi, 3);
-  assert.equal(buildJson.exportCount, 175);
+  assert.equal(buildJson.exportCount, 178);
   assert.equal(buildJson.abiVersion, 3);
   assert.equal(buildJson.capabilities, 0x1ffe);
 
   withTempDir('m251-core-v3-expect-', (dir) => {
-    const expectPath = path.join(dir, 'expected-v3-175.json');
-    fs.writeFileSync(expectPath, `${JSON.stringify({ exports: V3_EXPECTED_EXPORTS_175 })}\n`);
+    const expectPath = path.join(dir, 'expected-v3-178.json');
+    fs.writeFileSync(expectPath, `${JSON.stringify({ exports: V3_EXPECTED_EXPORTS_178 })}\n`);
     const gateCli = runNode(CHECK_CORE_CLI, [
       CORE_V3_DIST, '--abi', '3', '--br-required', '--probe-abi', '--expect-file', expectPath,
     ]);
     assert.equal(gateCli.status, 0, `${gateCli.stdout}\n${gateCli.stderr}`);
     assert.match(gateCli.stdout, /abiProfile abi=3 abiVersion=3 capabilities=8190/);
-    assert.match(gateCli.stdout, /exports expected=175 actual=175/);
+    assert.match(gateCli.stdout, /exports expected=178 actual=178/);
     assert.match(gateCli.stdout, /brTwin mode=required status=ok/);
     assert.match(gateCli.stdout, /abiProbe status=ok abiVersion=3 capabilities=8190/);
 
-    // The default pinned gate carries the 175-export v3 surface, so dist-v3
-    // passes --abi 3 without any --expect-file override.
+    // The default pinned gate carries the base 175-export v3 surface with
+    // the optional content-info trio accepted all-or-nothing, so dist-v3
+    // (178 exports) passes --abi 3 without any --expect-file override.
     const pinnedCli = runNode(CHECK_CORE_CLI, [CORE_V3_DIST, '--abi', '3', '--br-required', '--probe-abi']);
     assert.equal(EXPECTED_EXPORT_COUNT_V3, 175);
     assert.equal(pinnedCli.status, 0, `${pinnedCli.stdout}\n${pinnedCli.stderr}`);
-    assert.match(pinnedCli.stdout, /exports expected=175 actual=175/);
+    assert.match(pinnedCli.stdout, /exports expected=178 actual=178/);
+    assert.match(pinnedCli.stdout, /optional=3\/3 optionalPresent=true/);
     assert.match(pinnedCli.stdout, /brTwin mode=required status=ok/);
     assert.match(pinnedCli.stdout, /abiProbe status=ok abiVersion=3 capabilities=8190/);
   });
@@ -409,7 +446,7 @@ test('M251 v3 dist separation: v2/v1 artifacts are rejected under --abi 3 and di
   for (const name of v2FunctionNames) {
     assert.ok(v3FunctionNames.has(name), `v3 artifact must preserve v2 export ${name}`);
   }
-  assert.equal(v3FunctionNames.size - v2FunctionNames.size, 16);
+  assert.equal(v3FunctionNames.size - v2FunctionNames.size, 19);
   const v2ExpectedNames = new Set(EXPECTED_EXPORTS_V2.map((e) => e.name));
   for (const name of v3FunctionNames) {
     if (name.startsWith('air_arena_')) {
@@ -426,10 +463,10 @@ test('M251 v3 dist separation: v2/v1 artifacts are rejected under --abi 3 and di
   const v3AsV2 = await evaluateCoreGate(v3Bytes, { abi: 2, probeAbi: true });
   assert.equal(v3AsV2.pass, false);
   assert.ok(v3AsV2.failures.some((f) => f.code === 'exports-extra'));
-  assert.equal(v3AsV2.exports.extra.length, 16);
+  assert.equal(v3AsV2.exports.extra.length, 19);
   assert.equal(v3AsV2.abiProbe.status, 'abi-mismatch');
 
   assert.throws(() => verifyCoreWasm(v2Bytes, { abi: 3 }), /function export mismatch: expected 172, got 156/);
-  assert.throws(() => verifyCoreWasm(v3Bytes, { abi: 2 }), /function export mismatch: expected 156, got 172/);
-  assert.throws(() => verifyCoreWasm(v3Bytes, { abi: 1 }), /function export mismatch: expected 109, got 172/);
+  assert.throws(() => verifyCoreWasm(v3Bytes, { abi: 2 }), /function export mismatch: expected 156, got 175/);
+  assert.throws(() => verifyCoreWasm(v3Bytes, { abi: 1 }), /function export mismatch: expected 109, got 175/);
 });

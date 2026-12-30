@@ -26,12 +26,15 @@
 //!   the three linker exports); capabilities `0xffe` (bits 1..11).
 //!   Committed artifact: `dist-v2/audit_core.wasm` (+ `.wasm.br` twin +
 //!   manifest).
-//! - **`abi-v3` on (implies `abi-v2`): core ABI version 3.** 175 combined
-//!   exports (172 functions: the 156 v2 functions + 7 `air_arena_*` handoff
-//!   registry exports + 4 `air_layout_*` + 2 `air_style_*` + 3 `air_render_*`
+//! - **`abi-v3` on (implies `abi-v2`): core ABI version 3.** 178 combined
+//!   exports (175 functions: the 156 v2 functions + 7 `air_arena_*` handoff
+//!   registry exports + 4 `air_layout_*` + 2 `air_style_*` handoff + 3
+//!   `air_style_content_*` content-info (SCT1) exports + 3 `air_render_*`
 //!   handoff segment exports, plus the three linker exports); capabilities
-//!   `0x1ffe` (bits 1..12, bit 12 `CAP_ARENA_HANDOFF`). Committed artifact:
-//!   `dist-v3/audit_core.wasm` (+ `.wasm.br` twin + manifest).
+//!   `0x1ffe` (bits 1..12, bit 12 `CAP_ARENA_HANDOFF`). The 3 content-info
+//!   exports are a tolerated optional additive group: the base 172-function
+//!   / 175-export surface remains valid in the strict gates (M289). Committed
+//!   artifact: `dist-v3/audit_core.wasm` (+ `.wasm.br` twin + manifest).
 //!
 //! `ABI.md` is the union contract for all three profiles. Names are
 //! preserved verbatim from the standalone crates.

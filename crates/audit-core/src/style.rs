@@ -1,13 +1,17 @@
 //! Style namespace (`air_style_*`, 15 exports by default and under
-//! `abi-v2`; 17 under Cargo feature `abi-v3`) linked from
-//! `audit-style-kernel` as an `rlib` dependency.
+//! `abi-v2`; 20 under Cargo feature `abi-v3`, which also enables the style
+//! kernel's `content-info` feature: 17 abi-v3 + 3 `air_style_content_*`
+//! exports) linked from `audit-style-kernel` as an `rlib` dependency.
 //!
 //! Export contract source: `crates/audit-style-kernel/src/abi.rs` (standalone
 //! ABI v1, 0 imports, 15 function exports + `memory` / `__data_end` /
 //! `__heap_base`; Cargo feature `abi-v3` adds the 2 handoff-producer exports
-//! `air_style_publish_segments` / `air_style_segment_id`). The kernel's
-//! `core_embed` module is re-exported here; [`init`] and [`force_link`]
-//! retain every active C ABI export through LTO and wasm section GC.
+//! `air_style_publish_segments` / `air_style_segment_id`, and the
+//! `content-info` feature adds the 3 M252 content-info exports
+//! `air_style_content_count` / `air_style_content_ptr` /
+//! `air_style_content_len`). The kernel's `core_embed` module is re-exported
+//! here; [`init`] and [`force_link`] retain every active C ABI export through
+//! LTO and wasm section GC.
 
 pub use audit_style_kernel::core_embed;
 
@@ -16,9 +20,9 @@ pub const CAPABILITY_BIT: u32 = crate::CAP_STYLE;
 
 /// The 15 `air_style_*` exports that the unified core preserves verbatim
 /// under core ABI v1 and v2. The style kernel's default-off `content-info`
-/// feature (M252) adds 3 content-info exports to the standalone crate but
-/// is not enabled by any audit-core profile, so the linked core style
-/// surface stays 15 (17 under `abi-v3`) `air_style_*` functions.
+/// feature (M252) adds 3 content-info exports to the standalone crate and is
+/// enabled only by the core `abi-v3` profile (M289), so the v1/v2 style
+/// surface stays 15 `air_style_*` functions.
 #[cfg(not(feature = "abi-v3"))]
 pub const EXPORT_NAMES: &[&str] = &[
     "air_style_abi_version",
@@ -38,12 +42,18 @@ pub const EXPORT_NAMES: &[&str] = &[
     "air_style_styles_ptr",
 ];
 
-/// The 17 `air_style_*` exports under core ABI v3: the 15 v1 exports plus
+/// The 20 `air_style_*` exports under core ABI v3: the 15 v1 exports plus
 /// the M245 handoff-producer exports `air_style_publish_segments` /
-/// `air_style_segment_id`.
+/// `air_style_segment_id` and the M252/M289 content-info exports
+/// `air_style_content_count` / `air_style_content_len` /
+/// `air_style_content_ptr` (SCT1 table accessors; the trio is a tolerated
+/// optional additive group in the strict gates, see ABI.md §11.12).
 #[cfg(feature = "abi-v3")]
 pub const EXPORT_NAMES: &[&str] = &[
     "air_style_abi_version",
+    "air_style_content_count",
+    "air_style_content_len",
+    "air_style_content_ptr",
     "air_style_errors_ptr",
     "air_style_input_ensure",
     "air_style_input_ptr",

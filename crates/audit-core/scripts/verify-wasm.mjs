@@ -243,12 +243,17 @@ export const EXPECTED_FUNCTION_EXPORTS_V2 = Object.freeze([
 ]);
 
 // ---------------------------------------------------------------------------
-// Core ABI v3 expected surface (M251). v3 keeps every v2 export verbatim and
-// is strictly additive: 16 handoff exports (7 `air_arena_*` registry exports
-// in the core, 4 layout consumers/producers, 2 style producers, 3 render-plan
-// consumers) -> 172 function exports = core 2 + arena 7 + layout 44 + style
-// 17 + render 55 + font 15 + hit 11 + svg 9 + anim 12; plus memory /
-// __data_end / __heap_base = 175 exports. Capability mask 0x1ffe (bits
+// Core ABI v3 expected surface (M251, M289). v3 keeps every v2 export
+// verbatim and is strictly additive: 16 handoff exports (7 `air_arena_*`
+// registry exports in the core, 4 layout consumers/producers, 2 style
+// producers, 3 render-plan consumers) -> 172 base function exports = core 2 +
+// arena 7 + layout 44 + style 17 + render 55 + font 15 + hit 11 + svg 9 +
+// anim 12; plus memory / __data_end / __heap_base = 175 base exports.
+// M289: the `audit-style-kernel/content-info` feature is enabled in `abi-v3`,
+// adding the 3 `air_style_content_*` exports (`SCT1` table accessors) as an
+// OPTIONAL additive group: either none (base 175-export surface) or all
+// three (175 functions / 178 exports). A partial trio fails closed. The
+// base tables above stay the required surface; Capability mask 0x1ffe (bits
 // 1..12): bit 12 CAP_ARENA_HANDOFF 0x1000. NAMESPACE_CAPABILITIES stays
 // 0x71e (CAP_ARENA_HANDOFF is a feature bit, not a namespace bit).
 // ---------------------------------------------------------------------------
@@ -281,6 +286,15 @@ export const STYLE_FUNCTION_EXPORTS_V3 = Object.freeze([
   'air_style_segment_id',
 ].sort());
 
+// M289: optional additive content-info group enabled with core `abi-v3`
+// (`audit-style-kernel/content-info`): 3 SCT1 table accessor exports, all
+// present or all absent.
+export const STYLE_CONTENT_INFO_FUNCTION_EXPORTS = Object.freeze([
+  'air_style_content_count',
+  'air_style_content_len',
+  'air_style_content_ptr',
+].sort());
+
 export const RENDER_FUNCTION_EXPORTS_V3 = Object.freeze([
   ...RENDER_FUNCTION_EXPORTS_V2,
   'air_render_set_side_tables_from_segment',
@@ -300,6 +314,13 @@ export const EXPECTED_FUNCTION_EXPORTS_V3 = Object.freeze([
   ...ANIM_FUNCTION_EXPORTS,
 ]);
 
+// Full v3 function surface when the optional content-info group is present
+// (175 functions / 178 exports = 3 linker exports included).
+export const EXPECTED_FUNCTION_EXPORTS_V3_WITH_CONTENT = Object.freeze([
+  ...EXPECTED_FUNCTION_EXPORTS_V3,
+  ...STYLE_CONTENT_INFO_FUNCTION_EXPORTS,
+].sort());
+
 export const ABI_PROFILES = Object.freeze({
   1: Object.freeze({
     abi: 1,
@@ -309,6 +330,9 @@ export const ABI_PROFILES = Object.freeze({
     functionExports: EXPECTED_FUNCTION_EXPORTS,
     functionCount: EXPECTED_FUNCTION_EXPORTS.length,
     exportCount: EXPECTED_FUNCTION_EXPORTS.length + REQUIRED_LINKER_EXPORTS.length,
+    optionalFunctionExports: Object.freeze([]),
+    functionCountWithOptional: EXPECTED_FUNCTION_EXPORTS.length,
+    exportCountWithOptional: EXPECTED_FUNCTION_EXPORTS.length + REQUIRED_LINKER_EXPORTS.length,
   }),
   2: Object.freeze({
     abi: 2,
@@ -318,6 +342,9 @@ export const ABI_PROFILES = Object.freeze({
     functionExports: EXPECTED_FUNCTION_EXPORTS_V2,
     functionCount: EXPECTED_FUNCTION_EXPORTS_V2.length,
     exportCount: EXPECTED_FUNCTION_EXPORTS_V2.length + REQUIRED_LINKER_EXPORTS.length,
+    optionalFunctionExports: Object.freeze([]),
+    functionCountWithOptional: EXPECTED_FUNCTION_EXPORTS_V2.length,
+    exportCountWithOptional: EXPECTED_FUNCTION_EXPORTS_V2.length + REQUIRED_LINKER_EXPORTS.length,
   }),
   3: Object.freeze({
     abi: 3,
@@ -327,6 +354,9 @@ export const ABI_PROFILES = Object.freeze({
     functionExports: EXPECTED_FUNCTION_EXPORTS_V3,
     functionCount: EXPECTED_FUNCTION_EXPORTS_V3.length,
     exportCount: EXPECTED_FUNCTION_EXPORTS_V3.length + REQUIRED_LINKER_EXPORTS.length,
+    optionalFunctionExports: STYLE_CONTENT_INFO_FUNCTION_EXPORTS,
+    functionCountWithOptional: EXPECTED_FUNCTION_EXPORTS_V3_WITH_CONTENT.length,
+    exportCountWithOptional: EXPECTED_FUNCTION_EXPORTS_V3_WITH_CONTENT.length + REQUIRED_LINKER_EXPORTS.length,
   }),
 });
 
@@ -469,23 +499,40 @@ export function verifyCoreWasm(input, options = {}) {
     if (!globals.includes(required)) fail(`missing linker global export ${required}`);
   }
   const expectedFunctions = [...(options.expectedFunctions ?? profile.functionExports)].sort();
+  const optionalFunctions = [...(
+    options.optionalFunctionExports
+      ?? (options.expectedFunctions === undefined ? (profile.optionalFunctionExports ?? []) : [])
+  )].sort();
   const actualFunctions = parsed.exports
     .filter((entry) => entry.kind === 0)
     .map((entry) => entry.name)
     .sort();
-  if (JSON.stringify(actualFunctions) !== JSON.stringify(expectedFunctions)) {
-    const expectedSet = new Set(expectedFunctions);
+  const actualFunctionSet = new Set(actualFunctions);
+  const optionalPresent = optionalFunctions.filter((name) => actualFunctionSet.has(name));
+  const optionalMissing = optionalFunctions.filter((name) => !actualFunctionSet.has(name));
+  const optionalPartial = optionalPresent.length > 0 && optionalMissing.length > 0;
+  if (optionalPartial) {
+    fail(
+      'optional function export group must be all-or-nothing: ' +
+        `present [${optionalPresent.join(', ')}], missing [${optionalMissing.join(', ')}]`,
+    );
+  }
+  const acceptedFunctions = optionalPresent.length > 0
+    ? [...expectedFunctions, ...optionalFunctions].sort()
+    : [...expectedFunctions].sort();
+  if (JSON.stringify(actualFunctions) !== JSON.stringify(acceptedFunctions)) {
+    const expectedSet = new Set(acceptedFunctions);
     const actualSet = new Set(actualFunctions);
-    const missing = expectedFunctions.filter((name) => !actualSet.has(name));
+    const missing = acceptedFunctions.filter((name) => !actualSet.has(name));
     const extra = actualFunctions.filter((name) => !expectedSet.has(name));
     fail(
-      `function export mismatch: expected ${expectedFunctions.length}, got ${actualFunctions.length}` +
+      `function export mismatch: expected ${acceptedFunctions.length}, got ${actualFunctions.length}` +
         (missing.length ? `; missing [${missing.join(', ')}]` : '') +
         (extra.length ? `; extra [${extra.join(', ')}]` : ''),
     );
   }
   const expectedKinds = new Map();
-  for (const name of expectedFunctions) expectedKinds.set(name, 'function');
+  for (const name of acceptedFunctions) expectedKinds.set(name, 'function');
   expectedKinds.set('memory', 'memory');
   expectedKinds.set('__data_end', 'global');
   expectedKinds.set('__heap_base', 'global');
@@ -538,7 +585,15 @@ export function verifyCoreWasm(input, options = {}) {
     memories: memories.length,
     globals,
     functions: actualFunctions,
+    functionCount: actualFunctions.length,
     exportCount: parsed.exports.length,
+    optionalFunctionExports: {
+      names: optionalFunctions,
+      present: optionalPresent,
+      missing: optionalMissing,
+      presentCount: optionalPresent.length,
+      allPresent: optionalFunctions.length > 0 && optionalMissing.length === 0,
+    },
     exports: parsed.exports.map((entry) => `${entry.name}:${entry.kindName}`),
     abiVersion,
     capabilities,

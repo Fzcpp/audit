@@ -20,14 +20,20 @@ build; §10 specifies the additive v2 surface and its committed artifact
 stays at 112 exports / ABI 1 / capabilities `0x7e` unchanged by M211.
 
 Core ABI version 3 (M251; handoff segments from M230/M241/M242/M243/M245/
-M247) is an opt-in Cargo feature `abi-v3` (default off; implies `abi-v2`):
-it links the 7 `air_arena_*` handoff registry exports plus the 16 kernel
-handoff segment exports (layout +4, style +2, render-plan +3), producing
-**172 function exports + 3 linker exports = 175 exports**,
-`air_core_abi_version() == 3` and `air_core_capabilities() == 0x1ffe`
-(bit 12 `CAP_ARENA_HANDOFF 0x1000`). §11 specifies the additive v3 surface
-and its committed artifact `dist-v3/audit_core.wasm`; the v1 and v2
-artifacts and contracts stay unchanged.
+M247; M289 style content-info) is an opt-in Cargo feature `abi-v3` (default
+off; implies `abi-v2`): it links the 7 `air_arena_*` handoff registry
+exports, the 16 kernel handoff segment exports (layout +4, style +2,
+render-plan +3) and the 3 style content-info exports (M289, enabled via
+`audit-style-kernel/content-info`), producing **175 function exports + 3
+linker exports = 178 exports**, `air_core_abi_version() == 3` and
+`air_core_capabilities() == 0x1ffe` (bit 12 `CAP_ARENA_HANDOFF 0x1000`).
+The 3 content-info exports (`air_style_content_count` / `_len` / `_ptr`,
+`SCT1` table accessors) are a tolerated optional additive group in the
+strict gates: a v3 artifact exporting either the base 172 functions / 175
+exports or the full trio (175 functions / 178 exports) is accepted, while a
+partial trio fails closed. §11 specifies the additive v3 surface and its
+committed artifact `dist-v3/audit_core.wasm`; the v1 and v2 artifacts and
+contracts stay unchanged.
 
 ## 1. Module-level contract
 
@@ -422,9 +428,10 @@ no `--expect-file` override is needed).
   (M252 style content/counter resolution and always-on `content` /
   `counter-reset` / `counter-set` / `counter-increment` validation; the
   default-off `content-info` feature adds 3 content-info exports (count /
-  ptr / len accessors for the `SCT1` table) that no core profile enables, so
-  the style namespace still exports 15 `air_style_*` functions under v1/v2
-  and 17 under v3; previous M251 build: 1712640 B /
+  ptr / len accessors for the `SCT1` table); v1 and v2 still do not enable
+  it, so the style namespace exports 15 `air_style_*` functions under
+  v1/v2, while the `abi-v3` profile enables it (M289) and exports 20 style
+  functions (17 + 3 content-info); previous M251 build: 1712640 B /
   `3ce31d8cfcb29f638815b1262e280901fb1efb84e8ef45189a186359799ea74f`).
   The M251 rebuild
   carried the merged kernels
@@ -831,14 +838,19 @@ exports / ABI 1 / `0x7e` and the v2 profile 159 exports / ABI 2 / `0xffe`.
 Size and sha256 are provenance only; byte-identical rebuilds hold for the
 same source path (cross-path builds embed source paths, see §9).
 
-## 11. Core ABI v3 (Cargo feature `abi-v3`, default off; M251)
+## 11. Core ABI v3 (Cargo feature `abi-v3`, default off; M251, M289)
 
 Core ABI version 3 is a strictly additive profile selected at compile time
 by Cargo feature `abi-v3` (default off; `default = []`; `abi-v3` implies
 `abi-v2`). `ABI_VERSION` is `3`, `air_core_abi_version()` returns `3`, and
-`air_core_capabilities()` returns `0x1ffe` (bits 1..12). The v1 (§1–§9)
-and v2 (§10) contracts stay authoritative for their profiles and their
-committed artifacts stay byte-identical.
+`air_core_capabilities()` returns `0x1ffe` (bits 1..12). M289 enables the
+style kernel's `content-info` feature inside `abi-v3`, adding the 3
+`air_style_content_count`, `air_style_content_len` and
+`air_style_content_ptr` exports as a tolerated optional additive group: the
+base 172-function / 175-export surface stays valid and the full trio gives
+175 functions / 178 exports. The v1 (§1–§9) and v2 (§10) contracts stay
+authoritative for their profiles and their committed artifacts stay
+byte-identical.
 
 ### 11.1 Cargo feature wiring
 
@@ -850,32 +862,36 @@ abi-v3 = [
   "audit-layout-kernel/abi-v3",
   "audit-render-plan-kernel/abi-v3",
   "audit-style-kernel/abi-v3",
+  "audit-style-kernel/content-info",
 ]
 ```
 
 `abi-v3` implies `abi-v2`, so the hit-test, SVG and animation namespaces and
-the v2 layout/render-plan exports are linked as well. The three kernel
-`abi-v3` features are default off, so the standalone kernel artifacts keep
-their default export surfaces (layout 34, style 15, render-plan 43).
+the v2 layout/render-plan exports are linked as well. The kernel `abi-v3`
+and `content-info` features are default off, so the standalone kernel
+artifacts keep their default export surfaces (layout 34, style 15,
+render-plan 43).
 
-### 11.2 Union export count under `abi-v3` (172 functions)
+### 11.2 Union export count under `abi-v3` (175 functions)
 
 | Namespace | Prefix | Functions | Capability | Source |
 | --- | --- | --- | --- | --- |
 | Core | `air_core_` | 2 | — | `src/lib.rs` |
 | Arena handoff registry | `air_arena_` | 7 (+7) | `0x1000` (`CAP_ARENA_HANDOFF`) | `src/arena_handoff.rs` |
 | Layout | `air_layout_` | 44 (+4) | `0x02` + `0x80` (`CAP_TEXT`) | `crates/audit-layout-kernel/src/v2_abi.rs` (`abi-v3`) |
-| Style | `air_style_` | 17 (+2) | `0x04` | `crates/audit-style-kernel/src/abi.rs` (`abi-v3`) |
+| Style | `air_style_` | 20 (+5) | `0x04` | `crates/audit-style-kernel/src/abi.rs` (`abi-v3` + `content-info`) |
 | Render-plan | `air_render_` | 55 (+3) | `0x08` + `0x800` (`CAP_RENDER_EXT`) | `crates/audit-render-plan-kernel/src/wasm_abi.rs` (`abi-v3`) |
 | Font-shaper | `fs_` | 15 | `0x10` | `crates/audit-font-shaper/src/lib.rs` |
 | Hit-test | `air_hit_` | 11 | `0x100` (`CAP_HIT_TEST`) | `crates/audit-hit-kernel/src/wasm_abi.rs` |
 | SVG | `air_svg_` | 9 | `0x200` (`CAP_SVG`) | `crates/audit-svg-kernel/src/wasm_abi.rs` |
 | Animation | `air_anim_` | 12 | `0x400` (`CAP_ANIM`) | `crates/audit-anim-kernel/src/wasm_abi.rs` |
-| **Total** | | **172** | | 2 + 7 + 44 + 17 + 55 + 15 + 11 + 9 + 12 |
+| **Total** | | **175** | | 2 + 7 + 44 + 20 + 55 + 15 + 11 + 9 + 12 |
 
-175 combined exports in the integrated v3 module = 172 functions +
-`memory` + `__data_end` + `__heap_base`. The 16 additive v3 function
-exports are:
+178 combined exports in the integrated v3 module = 175 functions +
+`memory` + `__data_end` + `__heap_base`. The base v3 surface (172 functions
+/ 175 exports) remains valid: the 3 style content-info exports are a
+tolerated optional additive group (all 3 present or none; a partial trio
+fails closed in the strict gates). The 19 additive v3 function exports are:
 
 - arena handoff registry (7): `air_arena_handoff_abi_version`,
   `air_arena_segment_count`, `air_arena_segment_desc`,
@@ -884,7 +900,9 @@ exports are:
 - layout (4): `air_layout_set_tree_from_segments`,
   `air_layout_set_side_tables_ust1_from_segment`,
   `air_layout_publish_segments`, `air_layout_segment_id`;
-- style (2): `air_style_publish_segments`, `air_style_segment_id`;
+- style (5): `air_style_publish_segments`, `air_style_segment_id` (handoff)
+  plus the optional content-info group `air_style_content_count`,
+  `air_style_content_len`, `air_style_content_ptr` (see §11.12);
 - render-plan (3): `air_render_set_styles_from_segment`,
   `air_render_set_side_tables_from_segment`,
   `air_render_set_tree_from_segments`.
@@ -1091,18 +1109,22 @@ node tools/air-core-gate/check-core.mjs crates/audit-core/dist-v3/audit_core.was
 node tools/wasm-pack/pack-wasm-br.mjs --core --in crates/audit-core/dist-v3/audit_core.wasm --out crates/audit-core/dist-v3
 ```
 
-Committed `dist-v3/audit_core.wasm` (M251, refreshed by M257, refreshed by M261, refreshed by M267): **2326951 B**, sha256
-`08e479625079879b3a1414debc7ed0f6fccea2fc8e9e543b7992b7ad7a8bddc4`, 0 imports, 1 memory, 175 exports (172 functions + 3 linker
+Committed `dist-v3/audit_core.wasm` (M251, refreshed by M257, refreshed by M261, refreshed by M267, refreshed by M289): **2349561 B**, sha256
+`2ab359ec7c80425327aab2b6cabce429c211467a15e5ebabc26ed69dbca2e6d5`, 0 imports, 1 memory, 178 exports (175 functions + 3 linker
 exports), `air_core_abi_version() == 3`, `air_core_capabilities() ==
 0x1ffe`; deterministic two-build rebuild via `build-wasm.mjs --abi 3
 --deterministic` (both builds byte-identical) from the current merged
-kernels (M262 render-plan S2a mirror/halo/clip-shape attachment;
-render-plan still 55 `air_render_*` functions under `abi-v3`).
+kernels (M289 `audit-style-kernel/content-info` enabled in `abi-v3`:
+style 20 `air_style_*` functions incl. the 3 optional content-info
+exports; render-plan still 55 `air_render_*` functions under `abi-v3`).
 `dist-v3/audit_core.wasm.br`:
-**586232 B**, sha256 `17eb4d0f4af15e6857e474c2c61145f9068ddcc2374651075de56a944d236bce` (brotli quality 11 / lgwin 22
-/ generic, ratio 0.2519), with manifest
+**589652 B**, sha256 `5a99cf828723844b4f9e48534b4ca0a8a643d65cbe350821cb606b7f1dd8a97c` (brotli quality 11 / lgwin 22
+/ generic, ratio 0.2510), with manifest
 `dist-v3/wasm-core-pack.manifest.json` (schema
-`audit-wasm-core-pack/1`). Previous M261 build: 2325915 B / sha256
+`audit-wasm-core-pack/1`). Previous M267 build: 2326951 B / sha256
+`08e479625079879b3a1414debc7ed0f6fccea2fc8e9e543b7992b7ad7a8bddc4`
+(twin 586232 B / `17eb4d0f4af15e6857e474c2c61145f9068ddcc2374651075de56a944d236bce`).
+Previous M261 build: 2325915 B / sha256
 `de95392e55c23580aa7278277f5197c2547439abf2b4af6069eccdc7ecfd9567`
 (twin 584113 B / `c9ff5713735bb2363fab072374c4d8eb4c7d1ca77cc2992dcb25d8d0ce613495`).
 Previous M257 build: 2315944 B / sha256
@@ -1113,3 +1135,26 @@ Previous M251 build: 2306129 B / sha256
 (twin 578777 B / `76baa2a3ca65b5978407ae8b73b2db0fd7086054f4d09f410e4450ac37e60c9d`).
 Size and sha256 are provenance only; tests gate
 the export surface, ABI probe, brotli round-trip and manifest.
+
+### 11.12 Style content-info exports under `abi-v3` (3, optional additive group; M252/M289)
+
+Source: `crates/audit-style-kernel/src/abi.rs` (`--features content-info`,
+enabled inside the core `abi-v3` profile by M289). The 3 exports read the
+per-node `SCT1` v1 content table produced by `air_style_resolve` (ContentInfo
+kind / raw / text / unsupported codes; see `crates/audit-style-kernel/README.md`).
+They are an optional additive group in the strict core gates: a v3 artifact
+exports either none of them (base 172 functions / 175 exports) or all three
+(175 functions / 178 exports); a partial trio fails closed. Capability mask
+stays `0x1ffe` (no new bit). An invalid handle returns `0` from all three;
+before a successful resolve the count and length are `0` and the pointer is
+`0`.
+
+- `air_style_content_count(handle: u32) -> u32` — number of `SCT1` content
+  rows (equals `air_style_node_count(handle)` after a successful resolve).
+- `air_style_content_ptr(handle: u32) -> u32` — linear-memory pointer to the
+  session-owned `SCT1` v1 table (header + UTF-8 string pool + 16-byte
+  per-node rows); `0` before resolve or for a bad handle; valid until the
+  next mutating call (`register_rules`, `set_tree`, `resolve`,
+  `session_free`).
+- `air_style_content_len(handle: u32) -> u32` — byte length of the `SCT1`
+  table; `0` before resolve or for a bad handle.

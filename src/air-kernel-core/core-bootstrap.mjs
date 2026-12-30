@@ -63,6 +63,7 @@ import {
   CORE_NAMESPACE_PREFIX,
   CORE_NAMESPACE_PREFIX_V2,
   CORE_NAMESPACE_PREFIX_V3,
+  CORE_OPTIONAL_NAMESPACE_EXPORTS_V3,
   describeCapabilities,
   isKnownNamespace,
   validateCapabilities,
@@ -217,6 +218,12 @@ export const CORE_NAMESPACE_SESSION_V3 = Object.freeze({
   arena: null,
 });
 
+// M289: optional additive namespace exports under core ABI v3
+// (`audit-style-kernel/content-info`): the 3 style content-info exports are
+// all-or-nothing and never required; when all 3 are callable they are added
+// to the style namespace view/binding.
+export const CORE_BOOTSTRAP_OPTIONAL_NAMESPACE_EXPORTS_V3 = CORE_OPTIONAL_NAMESPACE_EXPORTS_V3;
+
 export const CORE_BOOTSTRAP_ABI_PROFILES = Object.freeze({
   1: Object.freeze({
     abi: 1,
@@ -228,6 +235,7 @@ export const CORE_BOOTSTRAP_ABI_PROFILES = Object.freeze({
     namespaceAbiVersion: CORE_NAMESPACE_ABI_VERSION,
     namespaceAbiExport: CORE_NAMESPACE_ABI_EXPORT,
     namespaceSession: CORE_NAMESPACE_SESSION,
+    optionalNamespaceExports: Object.freeze({}),
   }),
   2: Object.freeze({
     abi: 2,
@@ -239,6 +247,7 @@ export const CORE_BOOTSTRAP_ABI_PROFILES = Object.freeze({
     namespaceAbiVersion: CORE_NAMESPACE_ABI_VERSION_V2,
     namespaceAbiExport: CORE_NAMESPACE_ABI_EXPORT_V2,
     namespaceSession: CORE_NAMESPACE_SESSION_V2,
+    optionalNamespaceExports: Object.freeze({}),
   }),
   3: Object.freeze({
     abi: 3,
@@ -250,6 +259,7 @@ export const CORE_BOOTSTRAP_ABI_PROFILES = Object.freeze({
     namespaceAbiVersion: CORE_NAMESPACE_ABI_VERSION_V3,
     namespaceAbiExport: CORE_NAMESPACE_ABI_EXPORT_V3,
     namespaceSession: CORE_NAMESPACE_SESSION_V3,
+    optionalNamespaceExports: CORE_OPTIONAL_NAMESPACE_EXPORTS_V3,
   }),
 });
 
@@ -284,6 +294,7 @@ export const CORE_BOOTSTRAP_ERROR = Object.freeze({
   NAMESPACE_ABI_VERSION_MISMATCH: 'CORE_BOOTSTRAP_NAMESPACE_ABI_VERSION_MISMATCH',
   SESSION_INVALID: 'CORE_BOOTSTRAP_SESSION_INVALID',
   BINDING_UNAVAILABLE: 'CORE_BOOTSTRAP_BINDING_UNAVAILABLE',
+  OPTIONAL_EXPORTS_PARTIAL: 'CORE_BOOTSTRAP_OPTIONAL_EXPORTS_PARTIAL',
 });
 
 /**
@@ -682,7 +693,7 @@ function normalizeOptions(optionsInput) {
 
 function buildNamespaceView(namespace, values, coreProbes, memory, profile) {
   const view = {};
-  for (const name of profile.namespaceExports[namespace]) view[name] = values[name];
+  for (const name of Object.keys(values)) view[name] = values[name];
   view.air_core_abi_version = coreProbes.abiFn;
   view.air_core_capabilities = coreProbes.capsFn;
   view.memory = memory;
@@ -711,6 +722,36 @@ function validateClaimedNamespace(namespace, exportsObj, coreProbes, memory, pro
       `core-bootstrap: namespace ${namespace} capability bit ${profile.namespaceCap[namespace]} is set but required exports are missing or not callable: ${missing.join(', ')}`,
       { namespace, capabilityBit: profile.namespaceCap[namespace], missing },
     );
+  }
+  const optionalNames = profile.optionalNamespaceExports && profile.optionalNamespaceExports[namespace]
+    ? profile.optionalNamespaceExports[namespace]
+    : [];
+  if (optionalNames.length > 0) {
+    const optionalPresent = [];
+    const optionalMissing = [];
+    for (const name of optionalNames) {
+      const result = readProp(exportsObj, name);
+      if (!result.ok) {
+        fail(
+          CORE_BOOTSTRAP_ERROR.INVALID_EXPORTS,
+          `core-bootstrap: reading optional export ${name} for namespace ${namespace} threw: ${errorMessage(result.error)}`,
+          { namespace, exportName: name, cause: result.error },
+        );
+      }
+      if (typeof result.value !== 'function') {
+        optionalMissing.push(name);
+        continue;
+      }
+      optionalPresent.push(name);
+      values[name] = result.value;
+    }
+    if (optionalPresent.length > 0 && optionalMissing.length > 0) {
+      fail(
+        CORE_BOOTSTRAP_ERROR.OPTIONAL_EXPORTS_PARTIAL,
+        `core-bootstrap: namespace ${namespace} optional export group must be all-or-nothing: present [${optionalPresent.join(', ')}], missing [${optionalMissing.join(', ')}]`,
+        { namespace, missing: optionalMissing },
+      );
+    }
   }
 
   const abiVersionExport = profile.namespaceAbiExport[namespace];
@@ -789,7 +830,8 @@ function unavailableDescriptor(namespace, profile) {
  * with `air_core_capabilities()`, shared memory identity). Returns a frozen
  * `{ exports, memory, capabilities }`; throws `CoreBootstrapError`.
  * Options: `{ abi: 1|2|3 }` (default 1: abi 1 / caps 0x7e; 2: abi 2 /
- * 0xffe; 3: abi 3 / 0x1ffe).
+ * 0xffe; 3: abi 3 / 0x1ffe, with the optional all-or-nothing content-info
+ * trio added to the style namespace view when all 3 exports are callable).
  */
 export function validateBootstrapCore(core, options) {
   const opts = normalizeOptions(options);

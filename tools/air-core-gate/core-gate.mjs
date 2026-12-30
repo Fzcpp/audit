@@ -4,11 +4,18 @@
 //   1. header magic `\0asm` + version 1
 //   2. zero imports (any kind, incl. imported memories/functions/globals/tables)
 //   3. exactly one memory in total (imported + defined), memory32, not shared
-//   4. exact expected export set: the selected core ABI profile's pinned names
-//      in EXPECTED_EXPORTS (v1: 112 entries / abi 1 / caps 0x7e),
+//   4. expected export set: the selected core ABI profile's pinned names in
+//      EXPECTED_EXPORTS (v1: 112 entries / abi 1 / caps 0x7e),
 //      EXPECTED_EXPORTS_V2 (v2: 159 entries / abi 2 / caps 0xffe) or
-//      EXPECTED_EXPORTS_V3 (v3: 175 entries / abi 3 / caps 0x1ffe), compared
-//      by name AND kind; missing / extra / kind-mismatch / duplicates all fail
+//      EXPECTED_EXPORTS_V3 (v3: 175 base entries / abi 3 / caps 0x1ffe),
+//      compared by name AND kind; missing / extra / kind-mismatch /
+//      duplicates all fail. M289: under v3 the 3 content-info exports
+//      (`V3_OPTIONAL_EXPORT_GROUP`: air_style_content_count / _len / _ptr)
+//      form an optional additive group — either all 3 are present (178
+//      exports expected) or none are (175 base exports expected); a partial
+//      trio fails closed (`exports-optional-partial`). The presence is
+//      reported separately as `exports.optionalCount` /
+//      `exports.optionalGroupPresent`
 //   5. static structure -- a bounded subset of loader validation, see Scope
 //      below: canonical section order (custom sections anywhere; datacount
 //      in its spec slot between element and code); every export index
@@ -373,6 +380,42 @@ export const EXPECTED_EXPORTS_V3 = Object.freeze([
 
 export const EXPECTED_EXPORT_COUNT_V3 = EXPECTED_EXPORTS_V3.length; // 175
 
+// M289: the 3 style content-info exports (`audit-style-kernel/content-info`,
+// SCT1 table accessors) are enabled in the core `abi-v3` profile. They form a
+// tolerated optional additive group in this strict gate: a v3 artifact may
+// export either the base 172 functions / 175 exports or the full trio
+// (175 functions / 178 exports). A partial trio (1 or 2 of 3) fails closed.
+const V3_OPTIONAL_EXPORT_NAMES = Object.freeze([
+  'air_style_content_count',
+  'air_style_content_len',
+  'air_style_content_ptr',
+]);
+
+export const V3_OPTIONAL_EXPORT_GROUP = Object.freeze(
+  fnEntries(V3_OPTIONAL_EXPORT_NAMES).map((e) => Object.freeze({
+    name: e.name,
+    kind: e.kind,
+    namespace: namespaceOf(e.name),
+  })),
+);
+
+export const V3_OPTIONAL_EXPORT_GROUP_NAMES = Object.freeze(
+  V3_OPTIONAL_EXPORT_GROUP.map((e) => e.name),
+);
+
+export const EXPECTED_EXPORTS_V3_WITH_OPTIONAL = Object.freeze([
+  ...EXPECTED_EXPORTS_V3.filter((entry) => entry.kind === 'function').map((entry) => ({
+    name: entry.name,
+    kind: 'function',
+  })),
+  ...V3_OPTIONAL_EXPORT_GROUP.map((entry) => ({ name: entry.name, kind: entry.kind })),
+  Object.freeze({ name: 'memory', kind: 'memory' }),
+  Object.freeze({ name: '__data_end', kind: 'global' }),
+  Object.freeze({ name: '__heap_base', kind: 'global' }),
+].map((e) => Object.freeze({ name: e.name, kind: e.kind, namespace: namespaceOf(e.name) })));
+
+export const EXPECTED_EXPORT_COUNT_V3_WITH_OPTIONAL = EXPECTED_EXPORTS_V3_WITH_OPTIONAL.length; // 178
+
 export const ABI_PROFILES = Object.freeze({
   1: Object.freeze({
     abi: 1,
@@ -382,6 +425,11 @@ export const ABI_PROFILES = Object.freeze({
     exports: EXPECTED_EXPORTS,
     exportCount: EXPECTED_EXPORT_COUNT,
     functionCount: EXPECTED_EXPORTS.filter((entry) => entry.kind === 'function').length,
+    optionalExports: Object.freeze([]),
+    optionalExportCount: 0,
+    exportsWithOptional: EXPECTED_EXPORTS,
+    exportCountWithOptional: EXPECTED_EXPORT_COUNT,
+    functionCountWithOptional: EXPECTED_EXPORTS.filter((entry) => entry.kind === 'function').length,
   }),
   2: Object.freeze({
     abi: 2,
@@ -391,6 +439,11 @@ export const ABI_PROFILES = Object.freeze({
     exports: EXPECTED_EXPORTS_V2,
     exportCount: EXPECTED_EXPORT_COUNT_V2,
     functionCount: EXPECTED_EXPORTS_V2.filter((entry) => entry.kind === 'function').length,
+    optionalExports: Object.freeze([]),
+    optionalExportCount: 0,
+    exportsWithOptional: EXPECTED_EXPORTS_V2,
+    exportCountWithOptional: EXPECTED_EXPORT_COUNT_V2,
+    functionCountWithOptional: EXPECTED_EXPORTS_V2.filter((entry) => entry.kind === 'function').length,
   }),
   3: Object.freeze({
     abi: 3,
@@ -400,6 +453,12 @@ export const ABI_PROFILES = Object.freeze({
     exports: EXPECTED_EXPORTS_V3,
     exportCount: EXPECTED_EXPORT_COUNT_V3,
     functionCount: EXPECTED_EXPORTS_V3.filter((entry) => entry.kind === 'function').length,
+    optionalExports: V3_OPTIONAL_EXPORT_GROUP,
+    optionalExportCount: V3_OPTIONAL_EXPORT_GROUP.length,
+    exportsWithOptional: EXPECTED_EXPORTS_V3_WITH_OPTIONAL,
+    exportCountWithOptional: EXPECTED_EXPORT_COUNT_V3_WITH_OPTIONAL,
+    functionCountWithOptional: EXPECTED_EXPORTS_V3_WITH_OPTIONAL
+      .filter((entry) => entry.kind === 'function').length,
   }),
 });
 
@@ -1401,9 +1460,10 @@ async function runAbiProbe(bytes, parsedExports, profile) {
 
 // Evaluate the full gate. Options:
 //   abi        core ABI profile: 1 (default, 112 exports / abi 1 / caps 0x7e),
-//              2 (159 exports / abi 2 / caps 0xffe) or 3 (175 exports / abi 3
-//              / caps 0x1ffe); selects the default expected export table and
-//              the ABI probe expectations
+//              2 (159 exports / abi 2 / caps 0xffe) or 3 (base 175 exports /
+//              172 functions, optional content-info group +3 -> 178 exports
+//              allowed, abi 3 / caps 0x1ffe); selects the default expected
+//              export table and the ABI probe expectations
 //   expected   normalized expected list (default: profile's pinned table)
 //   inputLabel short label stored in the report (default 'input.wasm')
 //   brMode     'auto' | 'required' | 'off' (default 'auto')
@@ -1418,7 +1478,8 @@ export async function evaluateCoreGate(bytesInput, options = {}) {
   // Accept either raw entries (strings / {name, kind?} objects) or an
   // already-normalised list; always re-normalise so API misuse (duplicates,
   // bad kinds, non-object entries) fails loudly instead of passing vacuously.
-  const rawExpected = options.expected ?? profile.exports;
+  const hasCustomExpected = options.expected !== undefined && options.expected !== null;
+  const rawExpected = hasCustomExpected ? options.expected : profile.exports;
   if (!Array.isArray(rawExpected)) {
     throw new TypeError('evaluateCoreGate expected 必须是数组（字符串或 {name, kind} 条目）');
   }
@@ -1492,9 +1553,23 @@ export async function evaluateCoreGate(bytesInput, options = {}) {
     failures.push({ code: 'memory-flags', message: '统一核心 memory 必须是 memory32 且非 shared' });
   }
 
-  // 4. exact export set
-  const exportCompare = compareExports(parsed.exports, expected);
+  // 4. expected export set (v3 optional content-info group all-or-nothing)
+  const optionalGroup = hasCustomExpected ? Object.freeze([]) : (profile.optionalExports ?? Object.freeze([]));
+  const parsedByName = new Map(parsed.exports.map((entry) => [entry.name, entry]));
+  const optionalPresentNames = optionalGroup
+    .filter((entry) => parsedByName.has(entry.name))
+    .map((entry) => entry.name);
+  const optionalMissingNames = optionalGroup
+    .filter((entry) => !parsedByName.has(entry.name))
+    .map((entry) => entry.name);
+  const optionalGroupPresent = optionalGroup.length > 0 && optionalMissingNames.length === 0;
+  const optionalGroupPartial = optionalPresentNames.length > 0 && optionalMissingNames.length > 0;
+  const effectiveExpected = optionalPresentNames.length > 0
+    ? normalizeExpectedList([...expected, ...optionalGroup], 'evaluateCoreGate expected+optional')
+    : expected;
+  const exportCompare = compareExports(parsed.exports, effectiveExpected);
   const exportsOk =
+    !optionalGroupPartial &&
     exportCompare.missing.length === 0 &&
     exportCompare.extra.length === 0 &&
     exportCompare.kindMismatches.length === 0 &&
@@ -1503,7 +1578,14 @@ export async function evaluateCoreGate(bytesInput, options = {}) {
   addCheck('exports', exportsOk,
     `expected=${exportCompare.expectedCount} actual=${exportCompare.actualCount} ` +
     `missing=${exportCompare.missing.length} extra=${exportCompare.extra.length} ` +
-    `kindMismatch=${exportCompare.kindMismatches.length} duplicates=${exportCompare.duplicates.length}`);
+    `kindMismatch=${exportCompare.kindMismatches.length} duplicates=${exportCompare.duplicates.length} ` +
+    `optional=${optionalPresentNames.length}/${optionalGroup.length}`);
+  if (optionalGroupPartial) {
+    failures.push({
+      code: 'exports-optional-partial',
+      message: `可选导出组必须全有或全无（${optionalPresentNames.length}/${optionalGroup.length}）：present=[${optionalPresentNames.join(',')}] missing=[${optionalMissingNames.join(',')}]`,
+    });
+  }
   if (exportCompare.missing.length > 0) {
     failures.push({ code: 'exports-missing', message: `缺失 ${exportCompare.missing.length} 个导出：${exportCompare.missing.join(',')}` });
   }
@@ -1648,7 +1730,20 @@ export async function evaluateCoreGate(bytesInput, options = {}) {
         memory64: m.memory64 === true,
       })),
     },
-    exports: exportCompare,
+    exports: {
+      ...exportCompare,
+      optionalGroup: {
+        names: optionalGroup.map((entry) => entry.name),
+        present: optionalGroupPresent,
+        partial: optionalGroupPartial,
+        presentCount: optionalPresentNames.length,
+        expectedCount: optionalGroup.length,
+        presentNames: optionalPresentNames,
+        missingNames: optionalMissingNames,
+      },
+      optionalCount: optionalPresentNames.length,
+      optionalGroupPresent,
+    },
     structure: {
       sectionOrderErrors: parsed.sectionOrderErrors.map((e) => ({ code: e.code, message: e.message })),
       exportIndexErrors: parsed.exportIndexErrors.map((e) => (e.name === null
@@ -1691,7 +1786,7 @@ export function formatReport(report) {
     `[air-core-gate] input=${report.input.label} bytes=${report.input.bytes} sha256=${report.input.sha256}`,
     `[air-core-gate] header magicOk=${report.header.magicOk} version=${report.header.version}`,
     `[air-core-gate] imports=${report.imports.count} memories=${report.memory.count}`,
-    `[air-core-gate] exports expected=${report.exports.expectedCount} actual=${report.exports.actualCount} missing=${report.exports.missing.length} extra=${report.exports.extra.length} kindMismatch=${report.exports.kindMismatches.length} duplicates=${report.exports.duplicates.length}`,
+    `[air-core-gate] exports expected=${report.exports.expectedCount} actual=${report.exports.actualCount} missing=${report.exports.missing.length} extra=${report.exports.extra.length} kindMismatch=${report.exports.kindMismatches.length} duplicates=${report.exports.duplicates.length} optional=${report.exports.optionalCount}/${report.exports.optionalGroup.expectedCount} optionalPresent=${report.exports.optionalGroupPresent}`,
   ];
   for (const ns of Object.keys(report.exports.namespaces)) {
     const v = report.exports.namespaces[ns];

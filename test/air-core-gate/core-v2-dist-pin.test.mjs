@@ -18,8 +18,8 @@
 // additive core ABI v3 profile (v2 stays 159 / 156 / ABI 2 / 0xffe) and
 // rebuilt all three profiles; M257 rebuilt all three profiles against the
 // M252 style kernel (content/counter resolution + always-on validation; the
-// default-off `content-info` feature is not enabled in the core, so style
-// still 15 `air_style_*`): no export drift (159 / 156 / ABI 2 / 0xffe).
+// default-off `content-info` feature is not enabled in v1/v2, so style
+// still 15 `air_style_*`; M289 enables it only in `abi-v3`): no export drift (159 / 156 / ABI 2 / 0xffe).
 // M261 rebuilt all three profiles against the M258 render-plan
 // pseudo-element slice (node kind 2 ::before/::after, item words 68/69,
 // role 8, feature codes 25..28; render stays 52 `air_render_*`): no export
