@@ -22,7 +22,7 @@ import {
   bakeGameSiteRulesSync,
 } from '../../tools/air-compiler/bake-rules.mjs';
 import { decodePrecompiledRules } from '../../tools/air-compiler/precompiled-rules.mjs';
-import { compileCssTextsToRules } from '../../src/air-assembly/css-text.mjs';
+import { compileCssTextsToRules } from '../air-compiler/css-text-test-helper.mjs';
 import { encodeFontAsset } from '../../src/air-font/font-asset.mjs';
 import { inspectWxPackageDir } from '../../tools/wx-package-gate/package-gate.mjs';
 import {
