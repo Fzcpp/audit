@@ -458,6 +458,50 @@ export const RENDER_PLAN_CORE_S2E_EXPORTS = Object.freeze([
   'air_render_filter_function_ptr',
   'air_render_filter_function_stride_floats',
 ]);
+// M388 S2f (kernel Cargo feature `abi-v6`, export feature-detected): the
+// build-wide gradient context staged through `air_render_set_context` and the
+// background-layer info output table (`air_render_bg_layer_info_*`, stride 12
+// f32, one row per emitted backgroundLayers gradient item).
+export const BG_LAYER_INFO_STRIDE_FLOATS = 12;
+export const RENDER_PLAN_CORE_S2F_EXPORTS = Object.freeze([
+  'air_render_set_context',
+  'air_render_bg_layer_info_count',
+  'air_render_bg_layer_info_ptr',
+  'air_render_bg_layer_info_stride_floats',
+]);
+export const BG_LAYER_INFO_OFF = Object.freeze({
+  ITEM_INDEX: 0,
+  NODE_ID: 1,
+  LAYER_INDEX: 2,
+  LAYER_COUNT: 3,
+  PAINT: 4,
+  REPEAT: 5,
+  FALLBACK: 6,
+  TILE_INDEX: 7,
+  TILE_COUNT: 8,
+  PSEUDO: 9,
+  LAYER_TYPE: 10,
+  RESERVED: 11,
+});
+// JS mirror `paint` codes: 1 single, 2 tiles, 3 fallback, 4 scaled.
+export const BG_LAYER_PAINT_BY_CODE = Object.freeze({ 1: 'single', 2: 'tiles', 3: 'fallback', 4: 'scaled' });
+// JS mirror `gradientRepeat` codes: 0 none / 1 single (`inBoxOrdered`) carry
+// no `gradientRepeat` field; 2 clipped, 3 tiles, 4 fallback, 5 scaled.
+export const BG_LAYER_REPEAT_BY_CODE = Object.freeze({ 2: 'clipped', 3: 'tiles', 4: 'fallback', 5: 'scaled' });
+// JS mirror `gradientFallback` reason codes (0 = none).
+export const BG_LAYER_FALLBACK_BY_CODE = Object.freeze({
+  1: 'length-stop-unresolved',
+  2: 'zero-period',
+  3: 'cycle-phase',
+  4: 'angled-repeating',
+  5: 'rounded-corners',
+  6: 'tile-budget',
+});
+export const BG_LAYER_TYPE_GRADIENT = 1;
+export const BG_LAYER_REPEAT_TILES = 3;
+export const DEFAULT_ROOT_FONT_SIZE = 16;
+export const DEFAULT_MAX_GRADIENT_REPEAT_TILES = 512;
+export const MAX_GRADIENT_REPEAT_TILES = 4096;
 export const BLEND_CODE_BY_MODE = Object.freeze({
   ...LINEAR_BLEND_ID_BY_MODE,
   'plus-lighter': 16,
@@ -1063,6 +1107,42 @@ export function validateRenderPlanCoreBinding(coreInput) {
     }
     s2eAvailable = true;
   }
+  // M388 S2f: export feature-detection for the kernel abi-v6 slice. All 4
+  // entry points must be functions and the bg-layer-info stride probe must
+  // report 12; a partial surface (dist-v2/v3/v4 cores, or an abi-v5 kernel)
+  // leaves `s2fAvailable` false so the adapter never calls the S2f exports
+  // and the kernel's feature 19/22/23 fail-closed codes stay in force.
+  const s2fFns = {};
+  let s2fExportsPresent = true;
+  for (const name of RENDER_PLAN_CORE_S2F_EXPORTS) {
+    const res = readProp(exportsObj, name);
+    if (!res.ok || typeof res.value !== 'function') {
+      s2fExportsPresent = false;
+      break;
+    }
+    s2fFns[name] = res.value;
+  }
+  let s2fAvailable = false;
+  let bgLayerInfoStrideFloats = 0;
+  if (s2fExportsPresent) {
+    try {
+      bgLayerInfoStrideFloats = s2fFns.air_render_bg_layer_info_stride_floats.call(exportsObj);
+    } catch (error) {
+      throw coreError(
+        `render-plan S2f stride probe threw: ${errorText(error)}`,
+        RENDER_PLAN_CORE_ERROR.STRIDE_PROBE_FAILED,
+        { stride: 's2f', cause: error },
+      );
+    }
+    if (bgLayerInfoStrideFloats !== BG_LAYER_INFO_STRIDE_FLOATS) {
+      throw coreError(
+        `render-plan S2f bg-layer-info stride mismatch: ${String(bgLayerInfoStrideFloats)} != ${BG_LAYER_INFO_STRIDE_FLOATS}`,
+        RENDER_PLAN_CORE_ERROR.STRIDE_MISMATCH,
+        { stride: 'bgLayerInfoFloats', actual: bgLayerInfoStrideFloats, expected: BG_LAYER_INFO_STRIDE_FLOATS },
+      );
+    }
+    s2fAvailable = true;
+  }
   return Object.freeze({
     exports: exportsObj,
     memory,
@@ -1074,12 +1154,14 @@ export function validateRenderPlanCoreBinding(coreInput) {
     handoffAvailable,
     s2dAvailable,
     s2eAvailable,
+    s2fAvailable,
     resourceStrideU32,
     imageItemStrideFloats,
     groupStrideFloats,
     filterStateStrideFloats,
     filterStepStrideFloats,
     filterFunctionStrideFloats,
+    bgLayerInfoStrideFloats,
   });
 }
 
@@ -1438,6 +1520,25 @@ export function createRenderPlanCoreAdapter(coreInput) {
         );
       }
     }
+    // M388 S2f: background-layer info table (stride 12 f32), present only on
+    // abi-v6 cores. Rows are item-ordered `[itemIndex, nodeId, layerIndex,
+    // layerCount, paintCode, repeatCode, fallbackCode, tileIndex, tileCount,
+    // pseudoCode, layerTypeCode, 0]`.
+    let bgLayerInfoCount = 0;
+    let bgLayerInfo = new Float32Array(0);
+    if (binding.s2fAvailable) {
+      bgLayerInfoCount = e.air_render_bg_layer_info_count(handle) >>> 0;
+      if (bgLayerInfoCount > 0) {
+        bgLayerInfo = readOutputView(
+          'bgLayerInfo',
+          e.air_render_bg_layer_info_ptr(handle) >>> 0,
+          bgLayerInfoCount,
+          BG_LAYER_INFO_STRIDE_FLOATS,
+          Float32Array,
+          { bgLayerInfoCount },
+        );
+      }
+    }
     return decodeKernelOutputs({
       planVersion,
       itemCount,
@@ -1461,6 +1562,8 @@ export function createRenderPlanCoreAdapter(coreInput) {
       filterStepCount,
       filterFunctions,
       filterFunctionCount,
+      bgLayerInfo,
+      bgLayerInfoCount,
       prepared,
     });
   }
@@ -1474,6 +1577,7 @@ export function createRenderPlanCoreAdapter(coreInput) {
       ust1Cache: sideTablesUst1Cache,
       s2dAvailable: binding.s2dAvailable,
       s2eAvailable: binding.s2eAvailable,
+      s2fAvailable: binding.s2fAvailable,
     });
     const handle = ensureSession();
     let status = e.air_render_set_viewport(
@@ -1485,6 +1589,21 @@ export function createRenderPlanCoreAdapter(coreInput) {
       prepared.viewport.scrollY,
     ) >>> 0;
     if (status !== RENDER_PLAN_CORE_STATUS.OK) throw kernelStatusError(handle, status, 'set_viewport');
+
+    // M388 S2f: stage the build-wide gradient context on abi-v6 cores. Every
+    // build calls `air_render_set_context` (the session keeps the previous
+    // context across builds, so a later build never observes stale values);
+    // rootFontSize / maxGradientRepeatTiles are normalized with the JS
+    // `normalizeRootFontSize` / `normalizeRepeatTileLimit` semantics at
+    // staging time.
+    if (binding.s2fAvailable) {
+      status = e.air_render_set_context(
+        handle,
+        prepared.rootFontSize,
+        prepared.maxGradientRepeatTiles,
+      ) >>> 0;
+      if (status !== RENDER_PLAN_CORE_STATUS.OK) throw kernelStatusError(handle, status, 'set_context');
+    }
 
     const useSegments = prepared.segments !== null;
     if (useSegments && (prepared.runWords.length > 0 || prepared.glyphWords.length > 0)) {
@@ -1652,7 +1771,7 @@ export function createRenderPlanCoreAdapter(coreInput) {
   }
 
   function describe() {
-    return Object.freeze({
+    const info = {
       schema: RENDER_PLAN_CORE_SCHEMA,
       mode: 'core',
       namespace: 'render',
@@ -1664,7 +1783,12 @@ export function createRenderPlanCoreAdapter(coreInput) {
       s2eAvailable: binding.s2eAvailable,
       requiredExportCount: binding.requiredExportCount,
       disposed: state.disposed,
-    });
+    };
+    // M388 S2f: exposed as a non-enumerable own property so existing
+    // exact-shape `{ ...describe() }` consumers keep their key set while
+    // callers can still probe `describe().s2fAvailable`.
+    Object.defineProperty(info, 's2fAvailable', { value: binding.s2fAvailable, enumerable: false });
+    return Object.freeze(info);
   }
 
   const adapter = {
@@ -1679,6 +1803,7 @@ export function createRenderPlanCoreAdapter(coreInput) {
     get handoffAvailable() { return binding.handoffAvailable; },
     get s2dAvailable() { return binding.s2dAvailable; },
     get s2eAvailable() { return binding.s2eAvailable; },
+    get s2fAvailable() { return binding.s2fAvailable; },
     get requiredExports() { return binding.requiredExports; },
     get disposed() { return state.disposed; },
     get handle() { return state.handle; },
@@ -2486,6 +2611,31 @@ function decodeImageItemRows(imageItems) {
       objectFit: Math.round(imageItems[base + 7]),
       flags: Math.round(imageItems[base + 8]),
       pseudo: Math.round(imageItems[base + 9]),
+    };
+  }
+  return out;
+}
+
+// M388 S2f: decode the `air_render_bg_layer_info_*` descriptor table (stride
+// 12 f32): one row per emitted backgroundLayers gradient item in item order.
+function decodeBgLayerInfoRows(bgLayerInfo) {
+  if (!(bgLayerInfo instanceof Float32Array) || bgLayerInfo.length === 0) return [];
+  const count = Math.floor(bgLayerInfo.length / BG_LAYER_INFO_STRIDE_FLOATS);
+  const out = new Array(count);
+  for (let i = 0; i < count; i += 1) {
+    const base = i * BG_LAYER_INFO_STRIDE_FLOATS;
+    out[i] = {
+      itemIndex: Math.round(bgLayerInfo[base + BG_LAYER_INFO_OFF.ITEM_INDEX]),
+      nodeId: Math.round(bgLayerInfo[base + BG_LAYER_INFO_OFF.NODE_ID]),
+      layerIndex: Math.round(bgLayerInfo[base + BG_LAYER_INFO_OFF.LAYER_INDEX]),
+      layerCount: Math.round(bgLayerInfo[base + BG_LAYER_INFO_OFF.LAYER_COUNT]),
+      paint: Math.round(bgLayerInfo[base + BG_LAYER_INFO_OFF.PAINT]),
+      repeat: Math.round(bgLayerInfo[base + BG_LAYER_INFO_OFF.REPEAT]),
+      fallback: Math.round(bgLayerInfo[base + BG_LAYER_INFO_OFF.FALLBACK]),
+      tileIndex: Math.round(bgLayerInfo[base + BG_LAYER_INFO_OFF.TILE_INDEX]),
+      tileCount: Math.round(bgLayerInfo[base + BG_LAYER_INFO_OFF.TILE_COUNT]),
+      pseudo: Math.round(bgLayerInfo[base + BG_LAYER_INFO_OFF.PSEUDO]),
+      layerType: Math.round(bgLayerInfo[base + BG_LAYER_INFO_OFF.LAYER_TYPE]),
     };
   }
   return out;
@@ -4372,6 +4522,19 @@ export function preparePlanInput(input, env = {}) {
     throw coreError('render-plan core build viewport must be an object', RENDER_PLAN_CORE_ERROR.INVALID_VIEWPORT);
   }
   const viewport = normalizeViewport(input.viewport);
+  // M388 S2f: build-wide gradient context normalized with the JS
+  // `normalizeRootFontSize` / `normalizeRepeatTileLimit` semantics (root font
+  // size finite and >= 0, default 16; tile budget finite and >= 1 floored and
+  // clamped to 4096, default 512). Staged through `air_render_set_context` on
+  // abi-v6 cores.
+  const rootFontSizeRaw = input.rootFontSize;
+  const rootFontSize = typeof rootFontSizeRaw === 'number' && Number.isFinite(rootFontSizeRaw) && rootFontSizeRaw >= 0
+    ? rootFontSizeRaw
+    : DEFAULT_ROOT_FONT_SIZE;
+  const repeatTilesRaw = input.maxGradientRepeatTiles;
+  const maxGradientRepeatTiles = typeof repeatTilesRaw === 'number' && Number.isFinite(repeatTilesRaw) && repeatTilesRaw >= 1
+    ? Math.min(MAX_GRADIENT_REPEAT_TILES, Math.max(1, Math.floor(repeatTilesRaw)))
+    : DEFAULT_MAX_GRADIENT_REPEAT_TILES;
   // M315 S2b: parse `input.pseudoElements` (descriptor array/Set, Map,
   // pseudo-keyed record, single descriptor or per-origin resolver function)
   // into descriptor entries; a resolver function is collected after the tree
@@ -4491,6 +4654,10 @@ export function preparePlanInput(input, env = {}) {
   // when the bound core exposes the abi-v4 export surface (`s2eAvailable`);
   // without it the mix-blend-mode / isolation pre-scan keeps failing closed.
   const s2eEnabled = env.s2eAvailable === true;
+  // M388 S2f: the abi-v6 export surface (`s2fAvailable`) enables context
+  // staging + bg-layer-info mirror decode; without it the kernel's feature
+  // 19/22/23 fail-closed codes stay in force and no S2f export is called.
+  const s2fEnabled = env.s2fAvailable === true;
   const resourceMapInput = input.resourceMap !== undefined && input.resourceMap !== null ? input.resourceMap : null;
   // nodeId -> { quadKind, resourceId, src, resource, natural, normalized, rect }
   const s2dNodeBindings = new Map();
@@ -5813,6 +5980,9 @@ export function preparePlanInput(input, env = {}) {
 
   return {
     viewport,
+    rootFontSize,
+    maxGradientRepeatTiles,
+    s2fEnabled,
     segments: normalizedSegments,
     nodeWords,
     childrenWords,
@@ -6777,7 +6947,39 @@ function decodeKernelOutputs(out) {
       images.push(mirror);
     }
   }
-  if (s2dInfo && s2dInfo.nodeMirrorInfo.size > 0) {
+  // M388 S2f: background-layer info rows (abi-v6 cores) carry the JS mirror
+  // metadata (paint / gradientRepeat / gradientFallback / tileIndex /
+  // tileCount / layerIndex / layerCount) for every emitted backgroundLayers
+  // gradient item. Attach the per-item metadata and group rows by
+  // `nodeId:pseudoCode` for the mirror reconstruction below.
+  const bgLayerInfoRecords = decodeBgLayerInfoRows(out.bgLayerInfo || new Float32Array(0));
+  const bgLayerInfoByKey = new Map();
+  for (const record of bgLayerInfoRecords) {
+    if (record.layerType !== BG_LAYER_TYPE_GRADIENT) continue;
+    const item = items[record.itemIndex];
+    if (!item) continue;
+    const repeatName = BG_LAYER_REPEAT_BY_CODE[record.repeat];
+    const fallbackName = BG_LAYER_FALLBACK_BY_CODE[record.fallback];
+    if (repeatName !== undefined) item.gradientRepeat = repeatName;
+    if (fallbackName !== undefined) item.gradientFallback = fallbackName;
+    if (record.repeat === BG_LAYER_REPEAT_TILES) {
+      item.tileIndex = record.tileIndex;
+      item.tileCount = record.tileCount;
+    }
+    if (record.layerCount > 1) {
+      item.layerIndex = record.layerIndex;
+      item.layerCount = record.layerCount;
+    }
+    const key = `${record.nodeId}:${record.pseudo}`;
+    let list = bgLayerInfoByKey.get(key);
+    if (!list) {
+      list = [];
+      bgLayerInfoByKey.set(key, list);
+    }
+    list.push(record);
+  }
+  const nodeMirrorInfo = s2dInfo && s2dInfo.nodeMirrorInfo instanceof Map ? s2dInfo.nodeMirrorInfo : new Map();
+  if (nodeMirrorInfo.size > 0 || bgLayerInfoByKey.size > 0) {
     const layerRecordsByKey = new Map();
     for (const record of imageRecords) {
       if ((record.flags & IMAGE_ITEM_FLAG.LAYER) === 0) continue;
@@ -6790,9 +6992,103 @@ function decodeKernelOutputs(out) {
       list.push(record);
     }
     const layerEntries = [];
-    for (const [key, info] of s2dInfo.nodeMirrorInfo) {
+    // M388 S2f: build a mirror entry from the kernel bg-layer-info rows
+    // (gradient layers) plus the abi-v5 image-item rows (url layers), keeping
+    // the JS `emitPreparedGradientLayer` mirror field set.
+    const buildS2fMirrorEntry = (info, key, layerRecords) => {
+      const infoRecords = bgLayerInfoByKey.get(key) || [];
+      const layers = Array.isArray(info.layers) ? info.layers : [];
+      const recordsByLayer = new Map();
+      for (const record of infoRecords) {
+        let list = recordsByLayer.get(record.layerIndex);
+        if (!list) {
+          list = [];
+          recordsByLayer.set(record.layerIndex, list);
+        }
+        list.push(record);
+      }
+      let layerCount = infoRecords.length > 0 ? infoRecords[0].layerCount : layers.length;
+      if (layerCount < layers.length) layerCount = layers.length;
+      const mirrorLayers = new Array(layerCount);
+      let firstItemIndex = Infinity;
+      for (let i = 0; i < layerCount; i += 1) {
+        const records = recordsByLayer.get(i);
+        if (records && records.length > 0) {
+          const first = records[0];
+          let minItem = first.itemIndex;
+          for (const r of records) if (r.itemIndex < minItem) minItem = r.itemIndex;
+          const mirror = {
+            index: i,
+            type: 'gradient',
+            repeat: first.repeat !== 0,
+            paint: BG_LAYER_PAINT_BY_CODE[first.paint] || 'single',
+            itemIndex: minItem,
+            itemCount: records.length,
+          };
+          const repeatName = BG_LAYER_REPEAT_BY_CODE[first.repeat];
+          if (repeatName !== undefined) mirror.gradientRepeat = repeatName;
+          const fallbackName = BG_LAYER_FALLBACK_BY_CODE[first.fallback];
+          if (fallbackName !== undefined) mirror.gradientFallback = fallbackName;
+          if (first.repeat === BG_LAYER_REPEAT_TILES) mirror.tileCount = first.tileCount;
+          mirrorLayers[i] = mirror;
+          if (minItem < firstItemIndex) firstItemIndex = minItem;
+          continue;
+        }
+        const record = layerRecords.find((r) => r.layerIndex === i);
+        if (record) {
+          mirrorLayers[i] = {
+            index: i,
+            type: 'url',
+            paint: 'image',
+            itemIndex: record.itemIndex,
+            itemCount: 1,
+          };
+          if (record.itemIndex < firstItemIndex) firstItemIndex = record.itemIndex;
+          continue;
+        }
+        const layer = layers[i];
+        if (layer && layer.type === 'gradient' && layer.gradient && typeof layer.gradient === 'object') {
+          mirrorLayers[i] = {
+            index: i,
+            type: 'gradient',
+            paint: 'metadata-only',
+            reason: 'invalid-gradient',
+          };
+        } else if (layer && layer.type === 'url' && typeof layer.url === 'string') {
+          mirrorLayers[i] = {
+            index: i,
+            type: 'url',
+            paint: 'metadata-only',
+            reason: 'resource-unresolved',
+            url: layer.url,
+          };
+        } else {
+          const type = layer && typeof layer.type === 'string' ? layer.type : 'invalid';
+          mirrorLayers[i] = {
+            index: i,
+            type,
+            paint: 'metadata-only',
+            reason: type === 'invalid' ? 'invalid-layer' : 'unsupported-layer',
+          };
+        }
+      }
+      return {
+        order: firstItemIndex,
+        entry: {
+          nodeId: info.nodeId,
+          ...(info.pseudo ? { pseudo: info.pseudo } : {}),
+          layerCount,
+          layers: mirrorLayers,
+        },
+      };
+    };
+    for (const [key, info] of nodeMirrorInfo) {
       const layers = info.layers;
       const layerRecords = layerRecordsByKey.get(key) || [];
+      if (bgLayerInfoByKey.has(key)) {
+        layerEntries.push(buildS2fMirrorEntry(info, key, layerRecords));
+        continue;
+      }
       const gradientItemIndices = [];
       for (let i = 0; i < items.length; i += 1) {
         const item = items[i];
@@ -6890,6 +7186,19 @@ function decodeKernelOutputs(out) {
           layers: mirrorLayers,
         },
       });
+    }
+    // S2f info rows for a node/pseudo without a staged layer descriptor list
+    // still materialize a mirror entry from the kernel table alone.
+    for (const [key, infoRecords] of bgLayerInfoByKey) {
+      if (nodeMirrorInfo.has(key)) continue;
+      const first = infoRecords[0];
+      if (!first) continue;
+      const pseudo = first.pseudo === 1 ? '::before' : (first.pseudo === 2 ? '::after' : null);
+      layerEntries.push(buildS2fMirrorEntry(
+        { nodeId: first.nodeId, pseudo, layers: [] },
+        key,
+        layerRecordsByKey.get(key) || [],
+      ));
     }
     layerEntries.sort((a, b) => a.order - b.order);
     for (const entry of layerEntries) backgroundLayers.push(entry.entry);
@@ -7031,6 +7340,8 @@ function decodeKernelOutputs(out) {
     textShadows: out.textShadows,
     imageItems: imageRecords,
     imageItemCount: imageRecords.length,
+    bgLayerInfoRows: bgLayerInfoRecords,
+    bgLayerInfoCount: bgLayerInfoRecords.length,
     groups,
     groupCount: groups.length,
     filterStates,
