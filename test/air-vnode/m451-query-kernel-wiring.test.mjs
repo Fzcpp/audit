@@ -30,6 +30,8 @@ import {
   closestMatch,
   collectElements,
   collectMatchingElements,
+  queryAll,
+  queryOne,
 } from '../../src/air-vnode/query.mjs';
 import {
   VQ1_MAGIC,
@@ -832,4 +834,97 @@ test('M451 module-level provider fallback and document provider precedence', asy
   assert.ok(moduleCounts.queries > before, 'detached element uses module provider fallback');
   setQueryKernelProvider(null);
   assert.deepEqual([...detached.querySelectorAll('li.card')].map((e) => e.id), ['det']);
+});
+
+test('M451 omitted includeRoot on an element root follows JS truthiness in kernel path', async () => {
+  const exports = await instantiateQueryKernel();
+  const doc = buildDoc();
+  const d = doc.getElementById('root');
+  const oracle = {
+    rootOmitted: [...queryAll(d, 'div.wrap')],
+    rootFalsy: [...queryAll(d, 'div.wrap', 0)],
+    rootNull: [...queryAll(d, 'div.wrap', null)],
+    rootEmpty: [...queryAll(d, 'div.wrap', '')],
+    rootTruthy: [...queryAll(d, 'div.wrap', 1)],
+    rootTrue: [...queryAll(d, 'div.wrap', true)],
+    oneOmitted: queryOne(d, 'div.wrap'),
+    oneFalsy: queryOne(d, 'div.wrap', 0),
+    oneTrue: queryOne(d, 'div.wrap', true),
+    collectOmitted: collectElements(d),
+    collectTruthy: collectElements(d, true),
+    matchingOmitted: collectMatchingElements(d, undefined, () => true),
+    allDivs: [...queryAll(d, 'div')],
+    allDivsTruthy: [...queryAll(d, 'div', true)],
+  };
+  assert.deepEqual(oracle.rootOmitted, [], 'oracle excludes root when includeRoot omitted');
+  assert.deepEqual(oracle.rootFalsy, []);
+  assert.deepEqual(oracle.rootNull, []);
+  assert.deepEqual(oracle.rootEmpty, []);
+  assertSameNodes(oracle.rootTruthy, [d], 'oracle truthy includes root');
+  assertSameNodes(oracle.rootTrue, [d], 'oracle true includes root');
+  assert.strictEqual(oracle.oneOmitted, null);
+  assert.strictEqual(oracle.oneFalsy, null);
+  assert.strictEqual(oracle.oneTrue, d);
+  assert.ok(oracle.collectOmitted.length > 0 && !oracle.collectOmitted.includes(d), 'oracle collect excludes root');
+  assert.ok(oracle.collectTruthy.includes(d), 'oracle collect truthy includes root');
+  assert.ok(oracle.matchingOmitted.length > 0 && !oracle.matchingOmitted.includes(d));
+  assert.ok(oracle.allDivs.length > 0);
+
+  const counts = { queries: 0, parses: 0, inputEnsures: 0 };
+  doc.setQueryCoreProvider(wrapExports(exports, counts));
+  assertSameNodes([...queryAll(d, 'div.wrap')], oracle.rootOmitted, 'queryAll omitted includeRoot');
+  assertSameNodes([...queryAll(d, 'div.wrap', 0)], oracle.rootFalsy, 'queryAll falsy 0');
+  assertSameNodes([...queryAll(d, 'div.wrap', null)], oracle.rootNull, 'queryAll null');
+  assertSameNodes([...queryAll(d, 'div.wrap', '')], oracle.rootEmpty, 'queryAll empty');
+  assertSameNodes([...queryAll(d, 'div.wrap', 1)], oracle.rootTruthy, 'queryAll truthy 1');
+  assertSameNodes([...queryAll(d, 'div.wrap', true)], oracle.rootTrue, 'queryAll true');
+  assert.strictEqual(queryOne(d, 'div.wrap'), oracle.oneOmitted, 'queryOne omitted');
+  assert.strictEqual(queryOne(d, 'div.wrap', 0), oracle.oneFalsy, 'queryOne falsy');
+  assert.strictEqual(queryOne(d, 'div.wrap', true), oracle.oneTrue, 'queryOne truthy');
+  assertSameNodes(collectElements(d), oracle.collectOmitted, 'collectElements omitted');
+  assertSameNodes(collectElements(d, true), oracle.collectTruthy, 'collectElements truthy');
+  assertSameNodes(collectMatchingElements(d, undefined, () => true), oracle.matchingOmitted, 'collectMatchingElements omitted');
+  assertSameNodes([...queryAll(d, 'div')], oracle.allDivs, 'queryAll div omitted');
+  assertSameNodes([...queryAll(d, 'div', true)], oracle.allDivsTruthy, 'queryAll div truthy');
+  assert.ok(counts.queries > 0, 'kernel path exercised');
+});
+
+test('M451 non-object scopeRoot follows JS :scope identity semantics in kernel path', async () => {
+  const exports = await instantiateQueryKernel();
+  const doc = buildDoc();
+  const html = doc.documentElement;
+  const body = doc.body;
+  const root = doc.getElementById('root');
+  const oracle = [
+    { el: html, scope: 'x', expected: matchesElement(html, ':scope', 'x') },
+    { el: body, scope: 'x', expected: matchesElement(body, ':scope', 'x') },
+    { el: html, scope: 1, expected: matchesElement(html, ':scope', 1) },
+    { el: html, scope: true, expected: matchesElement(html, ':scope', true) },
+    { el: html, scope: null, expected: matchesElement(html, ':scope', null) },
+    { el: body, scope: null, expected: matchesElement(body, ':scope', null) },
+    { el: html, scope: 0, expected: matchesElement(html, ':scope', 0) },
+    { el: html, scope: '', expected: matchesElement(html, ':scope', '') },
+    { el: root, scope: body, expected: matchesElement(root, ':scope', body) },
+    { el: root, scope: root, expected: matchesElement(root, ':scope', root) },
+  ];
+  assert.equal(oracle[0].expected, false, 'oracle: truthy non-object scope never matches :scope');
+  assert.equal(oracle[1].expected, false);
+  assert.equal(oracle[4].expected, true, 'oracle: falsy scopeRoot falls back to documentElement');
+  assert.equal(oracle[5].expected, false);
+  assert.equal(oracle[6].expected, true);
+  assert.equal(oracle[7].expected, true);
+  assert.equal(oracle[9].expected, true);
+
+  doc.setQueryCoreProvider(exports);
+  for (const entry of oracle) {
+    assert.equal(
+      matchesElement(entry.el, ':scope', entry.scope),
+      entry.expected,
+      `matchesElement(#${entry.el.id}, ':scope', ${entry.scope && entry.scope.id ? '#' + entry.scope.id : String(entry.scope)})`,
+    );
+  }
+  // queryAll's third argument is includeRoot (not scopeRoot): with a truthy
+  // includeRoot the element root itself matches :scope; omitted/falsy excludes it.
+  assert.deepEqual([...queryAll(html, ':scope')], []);
+  assert.deepEqual([...queryAll(html, ':scope', true)], [html]);
 });

@@ -47,7 +47,7 @@ import {
   QUERY_KERNEL_MODE,
   resolveQueryCoreAdapter,
 } from './query-core-adapter.mjs';
-import { encodeVq1Snapshot, VQ1_NO_INDEX } from './vq1-encode.mjs';
+import { encodeVq1Snapshot, Vq1EncodeError, VQ1_NO_INDEX } from './vq1-encode.mjs';
 export { hasAttrFastOk } from './query-state.mjs';
 
 export class SelectorSyntaxError extends TypeError {
@@ -1122,15 +1122,21 @@ function queryDocumentById(root, id) {
 // existing JS matcher below stays the oracle.
 function encodeQuerySnapshot(root, includeRoot) {
   try {
-    const enc = encodeVq1Snapshot(root, { includeRoot });
+    // JS matcher treats includeRoot by truthiness (`if (includeSelf && ...)`);
+    // encodeVq1Snapshot's own option defaults undefined to true, so coerce.
+    const enc = encodeVq1Snapshot(root, { includeRoot: !!includeRoot });
     return enc && enc.supported ? enc : null;
-  } catch {
+  } catch (err) {
     // Vq1EncodeError capacity limits / hostile getters: keep the JS oracle.
-    return null;
+    if (err instanceof Vq1EncodeError || err instanceof Error) return null;
+    throw err;
   }
 }
 function snapshotScopeIndex(enc, scopeRoot) {
-  if (scopeRoot && typeof scopeRoot === 'object') {
+  if (scopeRoot) {
+    // JS matchesPseudo(:scope): `if (scopeRoot) return el === scopeRoot` —
+    // truthy non-objects can never equal an element, so never match.
+    if (typeof scopeRoot !== 'object') return VQ1_NO_INDEX;
     const idx = enc.indexByNode.get(scopeRoot);
     return idx === undefined ? VQ1_NO_INDEX : idx;
   }
