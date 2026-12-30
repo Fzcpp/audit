@@ -153,15 +153,39 @@
  *     non-enumerable `parentClipPath` / `parentResolvedClipPath` stamps on
  *     the extras record (mirroring `clipReferenceInsets`).
  *
+ * M400 GEOM-1 kernel adapter (render kernel Cargo feature `abi-v8`, default
+ * off): the module also carries an opt-in adapter over the render kernel's
+ * `abi-v8` clip-path resolution slice (`air_render_set_clip_refbox` /
+ * `air_render_clip_refbox_stride_u32` + the `air_render_*` build session).
+ * Default off: `activeClipPathKernel` stays null and every helper above runs
+ * its JS oracle body unchanged. `configureClipPathKernel(source)` feature-
+ * detects the abi-v8 exports and installs the kernel-backed resolver;
+ * `resolveClipPathForBox` then tries the kernel first and falls back to the
+ * JS oracle body whenever the kernel surface is unavailable, the record is
+ * outside the kernel's expressible subset (inherit, calc the UST1 length row
+ * cannot carry, ellipse corner-keyword radii whose per-axis contract differs
+ * from the kernel's single-hypot oracle, ...), or the kernel fails closed.
+ * `clearClipPathKernel()` restores the pure-JS path.
+ *
  * Pure JS, browser-safe: no Node builtins, no host globals.
  */
 
 import {
+  decomposeAffinePercentCalc,
   parseClipPath as parseStyleClipPath,
   resolveClipPath as resolveStyleClipPath,
   resolveVars,
   splitValueTokens,
 } from '../air-style/values.mjs';
+import { encodeUst1 } from '../air-contracts/ust1-codec.mjs';
+import {
+  SIDE_V2_AXIS_KIND,
+  SIDE_V2_CLIP_KIND,
+  SIDE_V2_CLIP_RADIUS_KEYWORD,
+  SIDE_V2_FILL_RULE,
+  SIDE_V2_POSITION_KEYWORD,
+  SIDE_V2_UNIT,
+} from '../air-contracts/style-side-tables-core.mjs';
 
 export const MAX_RESOLVED_CLIP_POINTS = 4096;
 
@@ -1067,6 +1091,18 @@ export function resolveClipPathForBox(clipPath, box, ctx = {}) {
     const normalizedBox = normalizeBox(box);
     if (normalizedBox === null) return null;
     const context = ctx && typeof ctx === 'object' ? ctx : {};
+    // M400 GEOM-1: opt-in kernel path (render kernel abi-v8). A null result
+    // means the kernel surface is absent or cannot express this record; the
+    // JS oracle body below stays authoritative and runs as the fallback.
+    if (activeClipPathKernel !== null) {
+      let kernelShape = null;
+      try {
+        kernelShape = activeClipPathKernel.resolveClipPath(clipPath, normalizedBox, context);
+      } catch {
+        kernelShape = null;
+      }
+      if (kernelShape !== null && kernelShape !== undefined) return kernelShape;
+    }
     const fontSize = finiteNumber(safeGet(context, 'fontSize').value) ?? 16;
     const rootFontSize = finiteNumber(safeGet(context, 'rootFontSize').value) ?? 16;
     const viewportRaw = safeGet(context, 'viewport');
@@ -1669,4 +1705,972 @@ export function clipShapeContainsPoint(shape, x, y) {
   } catch {
     return false;
   }
+}
+
+// ---------------------------------------------------------------------------
+// M400 GEOM-1: render kernel `abi-v8` clip-path resolution adapter
+// ---------------------------------------------------------------------------
+//
+// The render kernel (`crates/audit-render-plan-kernel`) resolves clip shapes
+// inside `air_render_build` from UST1 clipShapes rows (table 3) plus a
+// per-node reference-box row table staged through `air_render_set_clip_refbox`
+// (Cargo feature `abi-v8`, default off; the committed feature-off dist does
+// not export either symbol, and `crates/audit-core` does not carry abi-v8).
+//
+// This adapter feature-detects the abi-v8 surface on an injected kernel
+// source and, when present, resolves one clip-path record through a minimal
+// two-node kernel session:
+//   - node 0 is an unpainted root element, node 1 the clipped element
+//     (border box staged as its node rect, style row word 111 = clipShapes
+//     ref 1, element font size in words 75/76, opaque background so the
+//     element emits an item that receives the resolved clip shape);
+//   - the symbolic record is encoded as one UST1 clipShapes row
+//     (polygon 1 / inset 2 / circle 3 / ellipse 4 / rect 5 / xywh 6) with
+//     px/%/em/rem/vw/vh/ch units and affine percent+px `calc()`s decomposed
+//     to the UST1 `linear` length form; the row's stored refBox is the
+//     border box;
+//   - the reference box is staged as a refbox row (kind 1 border-box, 2
+//     padding-box, 3 content-box) so the kernel computes padding-box /
+//     content-box geometry from the staged border / padding insets exactly
+//     like JS `resolveReferenceBox` + `insetBox`;
+//   - `air_render_build` runs and the single clip-table row is decoded back
+//     into the assembly's absolute-px shape contract.
+//
+// Parity / fail-closed contract:
+//   - the adapter never throws: any missing export, session error, protocol
+//     status, unsupported record form or malformed output yields `null`, and
+//     `resolveClipPathForBox` falls back to the JS oracle body (which stays
+//     the single source of truth for the resolved shape contract);
+//   - records the kernel cannot express (inherit, `fill-box` / `stroke-box`,
+//     missing padding/content insets, unknown length units, non-affine
+//     `calc()`, ellipse corner-keyword radii whose per-axis sqrt(2)*|dx|
+//     contract differs from the kernel's single-hypot oracle) return `null`
+//     and run on the JS path;
+//   - the kernel's empty-clip sentinel (zero-radius circle at [-1e9, -1e9],
+//     emitted for zero-radius circles / negative-extent insets) also returns
+//     `null` so the JS oracle produces its exact result for those edge
+//     cases;
+//   - the reference box the kernel resolved against is reported on the
+//     caller's ctx as `refBoxUsed`, mirroring the JS probe pattern.
+
+/** `air_render_abi_version()` under Cargo feature `abi-v8` (stays 3). */
+export const CLIP_PATH_KERNEL_ABI_VERSION = 3;
+/** `air_render_clip_refbox_stride_u32()` under `abi-v8` (16 u32 words). */
+export const CLIP_PATH_KERNEL_REFBOX_STRIDE_U32 = 16;
+/** The two exports added by the abi-v8 GEOM-1 clip-path resolution slice. */
+export const CLIP_PATH_KERNEL_V8_EXPORTS = Object.freeze([
+  'air_render_clip_refbox_stride_u32',
+  'air_render_set_clip_refbox',
+]);
+/** Every `air_render_*` function the adapter calls for one resolution. */
+export const CLIP_PATH_KERNEL_REQUIRED_FUNCTIONS = Object.freeze([
+  'air_render_abi_version',
+  'air_render_build',
+  'air_render_clip_refbox_stride_u32',
+  'air_render_clip_table_height',
+  'air_render_clip_table_len',
+  'air_render_clip_table_ptr',
+  'air_render_clip_table_width',
+  'air_render_input_ensure_capacity',
+  'air_render_session_free',
+  'air_render_session_new',
+  'air_render_set_clip_refbox',
+  'air_render_set_context',
+  'air_render_set_side_tables',
+  'air_render_set_styles',
+  'air_render_set_text',
+  'air_render_set_tree',
+  'air_render_set_viewport',
+]);
+/** Clip reference box row `kind` codes (ABI v8 refbox row word 0). */
+export const CLIP_PATH_KERNEL_REFBOX_KIND = Object.freeze({
+  NONE: 0,
+  BORDER_BOX: 1,
+  PADDING_BOX: 2,
+  CONTENT_BOX: 3,
+  FILL_BOX: 4,
+  STROKE_BOX: 5,
+});
+
+const CLIP_KERNEL_UNIT_BY_NAME = Object.freeze({
+  px: SIDE_V2_UNIT.px,
+  '%': SIDE_V2_UNIT.percent,
+  em: SIDE_V2_UNIT.em,
+  rem: SIDE_V2_UNIT.rem,
+  vw: SIDE_V2_UNIT.vw,
+  vh: SIDE_V2_UNIT.vh,
+  ch: SIDE_V2_UNIT.ch,
+});
+
+const CLIP_KERNEL_RADIUS_KEYWORD_CODE = Object.freeze({
+  'closest-side': SIDE_V2_CLIP_RADIUS_KEYWORD.closestSide,
+  'farthest-side': SIDE_V2_CLIP_RADIUS_KEYWORD.farthestSide,
+  'closest-corner': SIDE_V2_CLIP_RADIUS_KEYWORD.closestCorner,
+  'farthest-corner': SIDE_V2_CLIP_RADIUS_KEYWORD.farthestCorner,
+});
+
+const CLIP_KERNEL_CORNER_KEYWORDS = new Set(['closest-corner', 'farthest-corner']);
+
+const CLIP_KERNEL_SOURCE_ALIAS_KEYS = Object.freeze([
+  'kernel', 'renderKernel', 'renderPlanKernel', 'wasmExports', 'exports',
+  'coreExports', 'core', 'unifiedCore', 'instance', 'wasmInstance',
+]);
+
+const CLIP_KERNEL_EMPTY_CENTER = -1e9;
+const CLIP_KERNEL_UST1_TABLES = Object.freeze([
+  'gradients', 'shadows', 'transforms', 'clipShapes', 'filters',
+  'backdropFilters', 'backgroundLayers', 'gridTracks', 'animations',
+  'textExtras', 'tableStyles', 'images',
+]);
+
+const CLIP_KERNEL_F32 = new Float32Array(1);
+const CLIP_KERNEL_U32 = new Uint32Array(CLIP_KERNEL_F32.buffer);
+
+function clipKernelF32Bits(value) {
+  CLIP_KERNEL_F32[0] = value;
+  return CLIP_KERNEL_U32[0] >>> 0;
+}
+
+function cleanZeroNumber(value) {
+  return Object.is(value, -0) ? 0 : value;
+}
+
+function isClipKernelMemoryLike(value) {
+  if (!value || typeof value !== 'object') return false;
+  const buffer = safeGet(value, 'buffer');
+  if (!buffer.ok || !buffer.value || typeof buffer.value !== 'object') return false;
+  const byteLength = safeGet(buffer.value, 'byteLength');
+  return byteLength.ok && typeof byteLength.value === 'number' && byteLength.value >= 0;
+}
+
+function isClipKernelExportsLike(value) {
+  return value !== null && (typeof value === 'object' || typeof value === 'function');
+}
+
+// Normalize every accepted kernel injection shape (wasm exports table, wasm
+// Instance, `{ exports, memory }` wrapper, or alias wrappers such as
+// `{ kernel }` / `{ unifiedCore }`) to one exports table + one shared memory.
+function normalizeClipPathKernelSource(source) {
+  if (!isClipKernelExportsLike(source)) return null;
+  const seen = new Set();
+  const candidates = [];
+  let memory = null;
+  const visit = (value, depth) => {
+    if (depth > 4 || !isClipKernelExportsLike(value) || seen.has(value)) return;
+    seen.add(value);
+    const exportsRes = safeGet(value, 'exports');
+    if (exportsRes.ok && isClipKernelExportsLike(exportsRes.value)) {
+      candidates.push(exportsRes.value);
+      const memRes = safeGet(value, 'memory');
+      if (memory === null && memRes.ok && isClipKernelMemoryLike(memRes.value)) {
+        memory = memRes.value;
+      }
+      if (exportsRes.value !== value) visit(exportsRes.value, depth + 1);
+      return;
+    }
+    candidates.push(value);
+    const memRes = safeGet(value, 'memory');
+    if (memory === null && memRes.ok && isClipKernelMemoryLike(memRes.value)) {
+      memory = memRes.value;
+    }
+    for (const key of CLIP_KERNEL_SOURCE_ALIAS_KEYS) {
+      const alias = safeGet(value, key);
+      if (alias.ok && alias.value !== undefined && alias.value !== null && alias.value !== value) {
+        visit(alias.value, depth + 1);
+      }
+    }
+  };
+  try {
+    visit(source, 0);
+  } catch {
+    return null;
+  }
+  // Prefer the first candidate that carries the render ABI probe: alias
+  // wrappers (e.g. `{ unifiedCore: { exports } }`) sit before the real
+  // exports table in the candidate list.
+  let exportsObj = null;
+  for (const candidate of candidates) {
+    const probe = safeGet(candidate, 'air_render_abi_version');
+    if (probe.ok && typeof probe.value === 'function') {
+      exportsObj = candidate;
+      break;
+    }
+  }
+  if (exportsObj === null && candidates.length > 0) exportsObj = candidates[0];
+  if (exportsObj === null) return null;
+  if (memory === null) {
+    const memRes = safeGet(exportsObj, 'memory');
+    if (memRes.ok && isClipKernelMemoryLike(memRes.value)) memory = memRes.value;
+  }
+  return { exports: exportsObj, memory };
+}
+
+/**
+ * Feature-detect the render kernel `abi-v8` clip-path resolution surface on
+ * an injected kernel source. Never throws.
+ *
+ * @param {*} source wasm exports table, wasm Instance, `{ exports, memory }`
+ *   wrapper, or an alias wrapper (`kernel` / `unifiedCore` / ...)
+ * @returns {Readonly<{available:boolean, abiV8:boolean, abiVersion:number|null,
+ *   clipRefboxStrideU32:number|null, missing:ReadonlyArray<string>,
+ *   reason:string|null}>}
+ *   `abiV8` reports whether both abi-v8 exports are callable; `available`
+ *   additionally requires the full `air_render_*` session surface, a live
+ *   memory, `air_render_abi_version() === 3` and the stride probe reporting
+ *   16.
+ */
+export function detectClipPathKernelAbiV8(source) {
+  const missing = [];
+  let abiV8 = false;
+  let abiVersion = null;
+  let clipRefboxStrideU32 = null;
+  let reason = null;
+  let normalized = null;
+  try {
+    normalized = normalizeClipPathKernelSource(source);
+  } catch {
+    normalized = null;
+  }
+  if (normalized === null) {
+    reason = 'kernel-source-invalid';
+    return Object.freeze({
+      available: false,
+      abiV8: false,
+      abiVersion: null,
+      clipRefboxStrideU32: null,
+      missing: Object.freeze([]),
+      reason,
+    });
+  }
+  const exportsObj = normalized.exports;
+  for (const name of CLIP_PATH_KERNEL_REQUIRED_FUNCTIONS) {
+    const res = safeGet(exportsObj, name);
+    if (!res.ok || typeof res.value !== 'function') missing.push(name);
+  }
+  abiV8 = CLIP_PATH_KERNEL_V8_EXPORTS.every((name) => !missing.includes(name));
+  const memoryOk = normalized.memory !== null;
+  if (missing.length > 0) {
+    reason = 'missing-exports';
+  } else if (!memoryOk) {
+    reason = 'memory-missing';
+  } else {
+    try {
+      const abi = exportsObj.air_render_abi_version();
+      abiVersion = typeof abi === 'number' ? abi : null;
+      if (abiVersion !== CLIP_PATH_KERNEL_ABI_VERSION) reason = 'abi-version-mismatch';
+    } catch {
+      reason = 'abi-probe-failed';
+    }
+    if (reason === null) {
+      try {
+        const stride = exportsObj.air_render_clip_refbox_stride_u32();
+        clipRefboxStrideU32 = typeof stride === 'number' ? stride : null;
+        if (clipRefboxStrideU32 !== CLIP_PATH_KERNEL_REFBOX_STRIDE_U32) {
+          reason = 'clip-refbox-stride-mismatch';
+        }
+      } catch {
+        reason = 'stride-probe-failed';
+      }
+    }
+  }
+  if (reason === null && !abiV8) reason = 'abi-v8-exports-missing';
+  return Object.freeze({
+    available: reason === null,
+    abiV8,
+    abiVersion,
+    clipRefboxStrideU32,
+    missing: Object.freeze(missing.slice()),
+    reason,
+  });
+}
+
+/**
+ * Build a fail-closed clip-path kernel adapter over an abi-v8 kernel source.
+ * Throws a `TypeError` (code `CLIP_PATH_KERNEL_UNAVAILABLE`) when the source
+ * does not expose the abi-v8 clip surface; use `detectClipPathKernelAbiV8`
+ * or `configureClipPathKernel` when a JS fallback is wanted instead.
+ *
+ * @param {*} source kernel source accepted by `detectClipPathKernelAbiV8`
+ * @returns {{abiVersion:number, abiV8:boolean, clipRefboxStrideU32:number,
+ *   resolveClipPath:Function, resolveClipPathString:Function, report:Function}}
+ */
+export function createClipPathKernelAdapter(source) {
+  const report = detectClipPathKernelAbiV8(source);
+  const normalized = normalizeClipPathKernelSource(source);
+  if (!report.available || normalized === null) {
+    const error = new TypeError(
+      `createClipPathKernelAdapter: render kernel abi-v8 clip surface unavailable (${String(report.reason || 'unavailable')})`,
+    );
+    error.code = 'CLIP_PATH_KERNEL_UNAVAILABLE';
+    error.report = report;
+    throw error;
+  }
+  const exportsObj = normalized.exports;
+  const memory = normalized.memory;
+
+  function f32Length(unit, value, pxTerm) {
+    if (!Number.isFinite(value) || !Number.isFinite(pxTerm)) return null;
+    const roundedValue = Math.fround(value);
+    const roundedTerm = pxTerm === 0 ? 0 : Math.fround(pxTerm);
+    if (!Number.isFinite(roundedValue) || !Number.isFinite(roundedTerm)) return null;
+    if (unit !== SIDE_V2_UNIT.linear && roundedTerm !== 0) return null;
+    if (unit === 0 && roundedValue !== 0) return null;
+    return {
+      unit,
+      value: cleanZeroNumber(roundedValue),
+      pxTerm: cleanZeroNumber(roundedTerm),
+    };
+  }
+
+  // Sanitized symbolic length (`prepareSymbolicShape` output) -> UST1 length
+  // row. Affine percent+px `calc()` expressions decompose to `linear`; em /
+  // rem / vw / vh / ch inside calc resolve through the same font-size /
+  // root-font-size / viewport context the kernel session stages.
+  function kernelLength(len, calcCtx) {
+    if (!len || typeof len !== 'object' || len.type !== 'length') return null;
+    if (len.unit === 'calc') {
+      const decomp = decomposeAffinePercentCalc(len.expression, calcCtx);
+      if (decomp === null || decomp === undefined) return null;
+      const pct = decomp.pct;
+      const px = decomp.px;
+      if (!Number.isFinite(pct) || !Number.isFinite(px)) return null;
+      if (pct !== 0 && px !== 0) return f32Length(SIDE_V2_UNIT.linear, pct, px);
+      if (pct !== 0) return f32Length(SIDE_V2_UNIT.percent, pct, 0);
+      return f32Length(SIDE_V2_UNIT.px, px, 0);
+    }
+    const unit = CLIP_KERNEL_UNIT_BY_NAME[len.unit];
+    if (unit === undefined) return null;
+    if (typeof len.value !== 'number' || !Number.isFinite(len.value)) return null;
+    return f32Length(unit, len.value, 0);
+  }
+
+  function kernelRoundLength(len, calcCtx) {
+    const encoded = kernelLength(len, calcCtx);
+    if (encoded === null) return null;
+    if (encoded.unit !== SIDE_V2_UNIT.linear && encoded.value < 0) return null;
+    return encoded;
+  }
+
+  function kernelPositionAxis(item, calcCtx) {
+    if (!item || typeof item !== 'object') return null;
+    if (item.type === 'keyword') {
+      const code = SIDE_V2_POSITION_KEYWORD[item.value];
+      if (code === undefined) return null;
+      return {
+        kind: SIDE_V2_AXIS_KIND.keyword, keyword: code, unit: 0, value: 0, pxTerm: 0,
+      };
+    }
+    if (item.type === 'length') {
+      const len = kernelLength(item, calcCtx);
+      if (len === null) return null;
+      return {
+        kind: SIDE_V2_AXIS_KIND.length, keyword: 0, unit: len.unit, value: len.value, pxTerm: len.pxTerm,
+      };
+    }
+    if (item.type === 'offset') {
+      const code = SIDE_V2_POSITION_KEYWORD[item.keyword];
+      const len = kernelLength(item.offset, calcCtx);
+      if (code === undefined || len === null) return null;
+      return {
+        kind: SIDE_V2_AXIS_KIND.edgeOffset, keyword: code, unit: len.unit, value: len.value, pxTerm: len.pxTerm,
+      };
+    }
+    return null;
+  }
+
+  function kernelRadiusAxis(item, calcCtx) {
+    if (!item || typeof item !== 'object') return null;
+    if (item.type === 'keyword') {
+      const code = CLIP_KERNEL_RADIUS_KEYWORD_CODE[item.value];
+      if (code === undefined) return null;
+      return { kind: 2, keyword: code, unit: 0, value: 0, pxTerm: 0 };
+    }
+    if (item.type === 'length') {
+      const len = kernelLength(item, calcCtx);
+      if (len === null) return null;
+      if (len.unit !== SIDE_V2_UNIT.linear && len.value < 0) return null;
+      return { kind: 1, keyword: 0, unit: len.unit, value: len.value, pxTerm: len.pxTerm };
+    }
+    return null;
+  }
+
+  function unsetKernelLength() {
+    return { unit: 0, value: 0, pxTerm: 0 };
+  }
+
+  function unsetKernelAxis() {
+    return { kind: 0, keyword: 0, unit: 0, value: 0, pxTerm: 0 };
+  }
+
+  // Symbolic record (`prepareSymbolicShape` output) -> one UST1 clipShapes
+  // row, or null when the kernel cannot express the record.
+  function encodeKernelClipRow(prepared, refBox, calcCtx) {
+    const canonical = prepared.canonical;
+    const row = {
+      kind: 0,
+      fillRule: SIDE_V2_FILL_RULE.unset,
+      points: [],
+      insetTop: unsetKernelLength(),
+      insetRight: unsetKernelLength(),
+      insetBottom: unsetKernelLength(),
+      insetLeft: unsetKernelLength(),
+      roundHorizontal: [],
+      roundVertical: [],
+      radius: unsetKernelAxis(),
+      radiusX: unsetKernelAxis(),
+      radiusY: unsetKernelAxis(),
+      positionX: unsetKernelAxis(),
+      positionY: unsetKernelAxis(),
+      refBoxX: refBox.x,
+      refBoxY: refBox.y,
+      refBoxW: refBox.w,
+      refBoxH: refBox.h,
+    };
+    if (prepared.kind === 'polygon') {
+      row.kind = SIDE_V2_CLIP_KIND.polygon;
+      row.fillRule = canonical.fillRule === 'evenodd'
+        ? SIDE_V2_FILL_RULE.evenodd
+        : SIDE_V2_FILL_RULE.nonzero;
+      const points = [];
+      for (const point of canonical.points) {
+        const x = kernelLength(point.x, calcCtx);
+        const y = kernelLength(point.y, calcCtx);
+        if (x === null || y === null) return null;
+        points.push({ x, y });
+      }
+      row.points = points;
+      return row;
+    }
+    if (prepared.kind === 'inset' || prepared.kind === 'rect' || prepared.kind === 'xywh') {
+      row.kind = prepared.kind === 'rect'
+        ? SIDE_V2_CLIP_KIND.rect
+        : prepared.kind === 'xywh' ? SIDE_V2_CLIP_KIND.xywh : SIDE_V2_CLIP_KIND.inset;
+      const top = kernelLength(canonical.top, calcCtx);
+      const right = kernelLength(canonical.right, calcCtx);
+      const bottom = kernelLength(canonical.bottom, calcCtx);
+      const left = kernelLength(canonical.left, calcCtx);
+      if (top === null || right === null || bottom === null || left === null) return null;
+      row.insetTop = top;
+      row.insetRight = right;
+      row.insetBottom = bottom;
+      row.insetLeft = left;
+      const round = canonical.round;
+      if (round !== null && round !== undefined) {
+        const horizontal = [];
+        for (const item of round.horizontal) {
+          const len = kernelRoundLength(item, calcCtx);
+          if (len === null) return null;
+          horizontal.push(len);
+        }
+        row.roundHorizontal = horizontal;
+        if (round.vertical !== null && round.vertical !== undefined) {
+          const vertical = [];
+          for (const item of round.vertical) {
+            const len = kernelRoundLength(item, calcCtx);
+            if (len === null) return null;
+            vertical.push(len);
+          }
+          row.roundVertical = vertical;
+        }
+      }
+      return row;
+    }
+    if (prepared.kind === 'circle') {
+      row.kind = SIDE_V2_CLIP_KIND.circle;
+      const radius = kernelRadiusAxis(canonical.radius, calcCtx);
+      const positionX = kernelPositionAxis(canonical.position.x, calcCtx);
+      const positionY = kernelPositionAxis(canonical.position.y, calcCtx);
+      if (radius === null || positionX === null || positionY === null) return null;
+      row.radius = radius;
+      row.positionX = positionX;
+      row.positionY = positionY;
+      return row;
+    }
+    if (prepared.kind === 'ellipse') {
+      // Kernel ellipse corner-keyword radii follow the canonical resolver's
+      // single hypot distance for both axes; this module's contract derives
+      // them per axis (rx = sqrt(2)*|dx|, ry = sqrt(2)*|dy|). Never route
+      // those through the kernel so the per-axis oracle stays authoritative.
+      if (canonical.radiusX.type === 'keyword' && CLIP_KERNEL_CORNER_KEYWORDS.has(canonical.radiusX.value)) return null;
+      if (canonical.radiusY.type === 'keyword' && CLIP_KERNEL_CORNER_KEYWORDS.has(canonical.radiusY.value)) return null;
+      row.kind = SIDE_V2_CLIP_KIND.ellipse;
+      const radiusX = kernelRadiusAxis(canonical.radiusX, calcCtx);
+      const radiusY = kernelRadiusAxis(canonical.radiusY, calcCtx);
+      const positionX = kernelPositionAxis(canonical.position.x, calcCtx);
+      const positionY = kernelPositionAxis(canonical.position.y, calcCtx);
+      if (radiusX === null || radiusY === null || positionX === null || positionY === null) return null;
+      row.radiusX = radiusX;
+      row.radiusY = radiusY;
+      row.positionX = positionX;
+      row.positionY = positionY;
+      return row;
+    }
+    return null;
+  }
+
+  // Reference-box plan mirroring `resolveReferenceBox`: which refbox row kind
+  // to stage, the border box + insets the kernel computes it from, and the
+  // effective reference box for `ctx.refBoxUsed`. Returns null when the JS
+  // oracle would fail closed (fill-box / stroke-box, missing insets, empty
+  // computed box) so the JS path runs instead.
+  function kernelRefBoxPlan(clipPath, borderBox, context) {
+    const overrideRes = safeGet(context, 'referenceBox');
+    if (overrideRes.ok && overrideRes.value) {
+      const explicit = normalizeBox(overrideRes.value);
+      if (explicit !== null) {
+        return {
+          kind: CLIP_PATH_KERNEL_REFBOX_KIND.BORDER_BOX,
+          borderBox: explicit,
+          border: null,
+          padding: null,
+          effective: explicit,
+        };
+      }
+    }
+    const refRes = safeGet(clipPath, 'refBox');
+    if (!refRes.ok) return null;
+    const keyword = typeof refRes.value === 'string' ? refRes.value.trim().toLowerCase() : '';
+    if (keyword === '' || keyword === 'border-box'
+      || (keyword !== 'padding-box' && keyword !== 'content-box'
+        && keyword !== 'fill-box' && keyword !== 'stroke-box')) {
+      return {
+        kind: CLIP_PATH_KERNEL_REFBOX_KIND.BORDER_BOX,
+        borderBox,
+        border: null,
+        padding: null,
+        effective: borderBox,
+      };
+    }
+    if (keyword === 'fill-box' || keyword === 'stroke-box') return null;
+    const insetsRes = safeGet(context, 'referenceInsets');
+    const insets = insetsRes.ok && insetsRes.value && typeof insetsRes.value === 'object'
+      ? insetsRes.value
+      : null;
+    if (insets === null) return null;
+    const borderRes = safeGet(insets, 'border');
+    const paddingRes = safeGet(insets, 'padding');
+    if (!borderRes.ok || !paddingRes.ok) return null;
+    if (keyword === 'padding-box') {
+      const effective = insetBox(borderBox, borderRes.value);
+      if (effective === null) return null;
+      const border = {
+        top: insetSide(borderRes.value, 'top'),
+        right: insetSide(borderRes.value, 'right'),
+        bottom: insetSide(borderRes.value, 'bottom'),
+        left: insetSide(borderRes.value, 'left'),
+      };
+      return {
+        kind: CLIP_PATH_KERNEL_REFBOX_KIND.PADDING_BOX,
+        borderBox,
+        border,
+        padding: null,
+        effective,
+      };
+    }
+    const border = {
+      top: insetSide(borderRes.value, 'top'),
+      right: insetSide(borderRes.value, 'right'),
+      bottom: insetSide(borderRes.value, 'bottom'),
+      left: insetSide(borderRes.value, 'left'),
+    };
+    const padding = {
+      top: insetSide(paddingRes.value, 'top'),
+      right: insetSide(paddingRes.value, 'right'),
+      bottom: insetSide(paddingRes.value, 'bottom'),
+      left: insetSide(paddingRes.value, 'left'),
+    };
+    const combined = {
+      top: border.top + padding.top,
+      right: border.right + padding.right,
+      bottom: border.bottom + padding.bottom,
+      left: border.left + padding.left,
+    };
+    const effective = insetBox(borderBox, combined);
+    if (effective === null) return null;
+    return {
+      kind: CLIP_PATH_KERNEL_REFBOX_KIND.CONTENT_BOX,
+      borderBox,
+      border,
+      padding,
+      effective,
+    };
+  }
+
+  function encodeClipUst1Words(clipRow) {
+    const tables = {};
+    for (const name of CLIP_KERNEL_UST1_TABLES) tables[name] = [];
+    tables.clipShapes = [clipRow];
+    const bytes = encodeUst1({ tables, strings: [] });
+    const wordCount = bytes.length >>> 2;
+    const words = new Uint32Array(wordCount);
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    for (let i = 0; i < wordCount; i += 1) {
+      words[i] = view.getUint32(i * 4, true);
+    }
+    return words;
+  }
+
+  // Decode the single kernel clip-table row back into the assembly's legacy
+  // shape contract. Returns null for any malformed / degenerate output so
+  // the JS oracle produces the authoritative result.
+  function decodeKernelClipShapeRow(data, prepared) {
+    if (!data || data.length < 16) return null;
+    const kind = Math.round(data[0]);
+    if (kind === 1) {
+      const evenOdd = data[1] !== 0;
+      const count = Math.round(data[2]);
+      if (!(count >= 3) || count > MAX_RESOLVED_CLIP_POINTS) return null;
+      const points = [];
+      for (let i = 0; i < count; i += 1) {
+        const base = (1 + i * 2) * 4;
+        const x = data[base];
+        const y = data[base + 1];
+        if (!withinLengthLimit(x) || !withinLengthLimit(y)) return null;
+        points.push({ x: cleanZeroNumber(x), y: cleanZeroNumber(y) });
+      }
+      return { type: 'polygon', fillRule: evenOdd ? 'evenodd' : 'nonzero', points };
+    }
+    if (kind === 2) {
+      const rect = { x: data[4], y: data[5], w: data[6], h: data[7] };
+      if (!withinLengthLimit(rect.x) || !withinLengthLimit(rect.y)
+        || !withinLengthLimit(rect.w) || !withinLengthLimit(rect.h)) return null;
+      const horizontal = [];
+      const verticalFull = [];
+      for (let i = 0; i < 4; i += 1) {
+        const h = data[8 + i];
+        const v = data[12 + i];
+        if (!withinLengthLimit(h) || h < 0 || !withinLengthLimit(v) || v < 0) return null;
+        horizontal.push(cleanZeroNumber(h));
+        verticalFull.push(cleanZeroNumber(v));
+      }
+      let round = null;
+      const symbolicRound = prepared.canonical.round;
+      if (symbolicRound !== null && symbolicRound !== undefined) {
+        const singleAxis = symbolicRound.vertical === null || symbolicRound.vertical === undefined;
+        const coincide = horizontal.every((value, index) => value === verticalFull[index]);
+        round = {
+          horizontal,
+          vertical: singleAxis && coincide ? null : verticalFull,
+        };
+      }
+      return {
+        type: 'inset',
+        rect: {
+          x: cleanZeroNumber(rect.x),
+          y: cleanZeroNumber(rect.y),
+          w: cleanZeroNumber(rect.w),
+          h: cleanZeroNumber(rect.h),
+        },
+        round,
+      };
+    }
+    if (kind === 3) {
+      const centerX = data[4];
+      const centerY = data[5];
+      const radius = data[6];
+      // Kernel empty-clip sentinel (`emptyClipShape()`): fall back to JS so a
+      // zero-radius circle / negative-extent inset yields its exact oracle
+      // result instead of the sentinel geometry.
+      if (centerX === CLIP_KERNEL_EMPTY_CENTER && centerY === CLIP_KERNEL_EMPTY_CENTER && radius === 0) {
+        return null;
+      }
+      if (!withinLengthLimit(centerX) || !withinLengthLimit(centerY)
+        || !withinLengthLimit(radius) || radius < 0) return null;
+      return {
+        type: 'circle',
+        center: { x: cleanZeroNumber(centerX), y: cleanZeroNumber(centerY) },
+        radius: cleanZeroNumber(radius),
+      };
+    }
+    if (kind === 4) {
+      const centerX = data[4];
+      const centerY = data[5];
+      const radiusX = data[6];
+      const radiusY = data[7];
+      if (!withinLengthLimit(centerX) || !withinLengthLimit(centerY)
+        || !withinLengthLimit(radiusX) || !withinLengthLimit(radiusY)
+        || radiusX < 0 || radiusY < 0) return null;
+      return {
+        type: 'ellipse',
+        center: { x: cleanZeroNumber(centerX), y: cleanZeroNumber(centerY) },
+        radiusX: cleanZeroNumber(radiusX),
+        radiusY: cleanZeroNumber(radiusY),
+      };
+    }
+    return null;
+  }
+
+  function readKernelClipTable(handle, prepared) {
+    let len = 0;
+    let width = 0;
+    let height = 0;
+    let ptr = 0;
+    try {
+      len = exportsObj.air_render_clip_table_len(handle) >>> 0;
+      if (len === 0) return null;
+      height = exportsObj.air_render_clip_table_height(handle) >>> 0;
+      width = exportsObj.air_render_clip_table_width(handle) >>> 0;
+      ptr = exportsObj.air_render_clip_table_ptr(handle) >>> 0;
+    } catch {
+      return null;
+    }
+    if (height !== 1 || width === 0 || ptr === 0 || (ptr % 4) !== 0) return null;
+    if (len < width * 4) return null;
+    const buffer = safeGet(memory, 'buffer');
+    if (!buffer.ok || !buffer.value || typeof buffer.value.byteLength !== 'number') return null;
+    if (ptr + len * 4 > buffer.value.byteLength) return null;
+    let data;
+    try {
+      data = new Float32Array(buffer.value, ptr, len).slice();
+    } catch {
+      return null;
+    }
+    return decodeKernelClipShapeRow(data, prepared);
+  }
+
+  function runKernelClipBuild(clipRow, refPlan, fontSize, rootFontSize, viewport, prepared) {
+    let ust1Words;
+    try {
+      ust1Words = encodeClipUst1Words(clipRow);
+    } catch {
+      return null;
+    }
+    const nodes = new Uint32Array(2 * 12);
+    // Node 0: unpainted root element (display block, transparent background).
+    nodes[0] = 0xffffffff;
+    nodes[1] = 0;
+    nodes[2] = 1;
+    nodes[3] = 1;
+    nodes[4] = 0;
+    nodes[5] = 0xffffffff;
+    nodes[6] = 0;
+    nodes[7] = 1;
+    nodes[8] = clipKernelF32Bits(0);
+    nodes[9] = clipKernelF32Bits(0);
+    nodes[10] = clipKernelF32Bits(1);
+    nodes[11] = clipKernelF32Bits(1);
+    // Node 1: the clipped element (its node rect is the staged border box).
+    const nb = 12;
+    nodes[nb + 0] = 0;
+    nodes[nb + 1] = 0;
+    nodes[nb + 2] = 0;
+    nodes[nb + 3] = 2;
+    nodes[nb + 4] = 1;
+    nodes[nb + 5] = 0xffffffff;
+    nodes[nb + 6] = 0;
+    nodes[nb + 7] = 1;
+    nodes[nb + 8] = clipKernelF32Bits(refPlan.borderBox.x);
+    nodes[nb + 9] = clipKernelF32Bits(refPlan.borderBox.y);
+    nodes[nb + 10] = clipKernelF32Bits(refPlan.borderBox.w);
+    nodes[nb + 11] = clipKernelF32Bits(refPlan.borderBox.h);
+    const children = Uint32Array.from([1]);
+
+    const styles = new Uint32Array(2 * 128);
+    styles[1] = 2; // display: block
+    const sb = 128;
+    styles[sb + 1] = 2; // display: block
+    styles[sb + 75] = 1; // font-size scalar kind = value
+    styles[sb + 76] = clipKernelF32Bits(fontSize);
+    styles[sb + 89] = clipKernelF32Bits(1); // opaque background -> item emitted
+    styles[sb + 90] = clipKernelF32Bits(0);
+    styles[sb + 91] = clipKernelF32Bits(0);
+    styles[sb + 92] = clipKernelF32Bits(1);
+    styles[sb + 111] = 1; // clipShapes ref (1-based) -> UST1 row 0
+
+    const refbox = new Uint32Array(2 * 16);
+    const rb = 16;
+    refbox[rb] = refPlan.kind >>> 0;
+    refbox[rb + 1] = clipKernelF32Bits(refPlan.borderBox.x);
+    refbox[rb + 2] = clipKernelF32Bits(refPlan.borderBox.y);
+    refbox[rb + 3] = clipKernelF32Bits(refPlan.borderBox.w);
+    refbox[rb + 4] = clipKernelF32Bits(refPlan.borderBox.h);
+    const border = refPlan.border;
+    const padding = refPlan.padding;
+    if (border !== null) {
+      refbox[rb + 5] = clipKernelF32Bits(border.top);
+      refbox[rb + 6] = clipKernelF32Bits(border.right);
+      refbox[rb + 7] = clipKernelF32Bits(border.bottom);
+      refbox[rb + 8] = clipKernelF32Bits(border.left);
+    }
+    if (padding !== null) {
+      refbox[rb + 9] = clipKernelF32Bits(padding.top);
+      refbox[rb + 10] = clipKernelF32Bits(padding.right);
+      refbox[rb + 11] = clipKernelF32Bits(padding.bottom);
+      refbox[rb + 12] = clipKernelF32Bits(padding.left);
+    }
+
+    const tables = [nodes, children, styles, ust1Words, refbox];
+    let totalWords = 0;
+    for (const words of tables) totalWords += words.length;
+    let basePtr = 0;
+    try {
+      basePtr = exportsObj.air_render_input_ensure_capacity(totalWords * 4) >>> 0;
+    } catch {
+      return null;
+    }
+    if (basePtr === 0) return null;
+    const bufferRes = safeGet(memory, 'buffer');
+    if (!bufferRes.ok || !bufferRes.value || typeof bufferRes.value.byteLength !== 'number') return null;
+    if (basePtr + totalWords * 4 > bufferRes.value.byteLength) return null;
+    let ptrs;
+    try {
+      const view = new Uint32Array(bufferRes.value, basePtr, totalWords);
+      ptrs = [];
+      let offset = 0;
+      for (const words of tables) {
+        view.set(words, offset);
+        ptrs.push(basePtr + offset * 4);
+        offset += words.length;
+      }
+    } catch {
+      return null;
+    }
+    const [nodesPtr, childrenPtr, stylesPtr, ust1Ptr, refboxPtr] = ptrs;
+    let handle = 0;
+    try {
+      handle = exportsObj.air_render_session_new() >>> 0;
+      if (handle === 0) return null;
+      if ((exportsObj.air_render_set_viewport(
+        handle, viewport.width, viewport.height, 1, 0, 0,
+      ) >>> 0) !== 0) return null;
+      if ((exportsObj.air_render_set_tree(
+        handle, nodesPtr, nodes.length, childrenPtr, children.length,
+      ) >>> 0) !== 0) return null;
+      if ((exportsObj.air_render_set_styles(handle, stylesPtr, styles.length) >>> 0) !== 0) return null;
+      if ((exportsObj.air_render_set_text(handle, 0, 0, 0, 0) >>> 0) !== 0) return null;
+      if ((exportsObj.air_render_set_side_tables(handle, ust1Ptr, ust1Words.length) >>> 0) !== 0) return null;
+      if ((exportsObj.air_render_set_context(handle, rootFontSize, 0) >>> 0) !== 0) return null;
+      if ((exportsObj.air_render_set_clip_refbox(handle, refboxPtr, 2) >>> 0) !== 0) return null;
+      if ((exportsObj.air_render_build(handle) >>> 0) !== 0) return null;
+      return readKernelClipTable(handle, prepared);
+    } catch {
+      return null;
+    } finally {
+      if (handle !== 0) {
+        try {
+          exportsObj.air_render_session_free(handle);
+        } catch {
+          /* session release is best-effort */
+        }
+      }
+    }
+  }
+
+  function resolveViaKernel(clipPath, box, ctx) {
+    if (!clipPath || typeof clipPath !== 'object' || Array.isArray(clipPath)) return null;
+    const normalizedBox = normalizeBox(box);
+    if (normalizedBox === null) return null;
+    const context = ctx && typeof ctx === 'object' ? ctx : {};
+    const fontSize = finiteNumber(safeGet(context, 'fontSize').value) ?? 16;
+    const rootFontSize = finiteNumber(safeGet(context, 'rootFontSize').value) ?? 16;
+    if (!(fontSize > 0) || !Number.isFinite(Math.fround(fontSize))) return null;
+    if (!(rootFontSize >= 0) || !Number.isFinite(Math.fround(rootFontSize))) return null;
+    const viewportRes = safeGet(context, 'viewport');
+    const viewportObj = viewportRes.ok && viewportRes.value && typeof viewportRes.value === 'object'
+      ? viewportRes.value
+      : {};
+    const viewport = {
+      width: finiteNumber(safeGet(viewportObj, 'width').value) ?? 0,
+      height: finiteNumber(safeGet(viewportObj, 'height').value) ?? 0,
+    };
+    if (!Number.isFinite(Math.fround(viewport.width)) || !Number.isFinite(Math.fround(viewport.height))) {
+      return null;
+    }
+    const referenceBoxRes = safeGet(context, 'referenceBox');
+    const referenceInsetsRes = safeGet(context, 'referenceInsets');
+    const varsRes = safeGet(context, 'vars');
+    const resolvedCtx = {
+      fontSize,
+      rootFontSize,
+      viewport,
+      referenceBox: referenceBoxRes.ok ? referenceBoxRes.value : undefined,
+      referenceInsets: referenceInsetsRes.ok ? referenceInsetsRes.value : undefined,
+      vars: varsRes.ok ? varsRes.value : undefined,
+    };
+    const prepared = prepareSymbolicShape(clipPath, resolvedCtx);
+    if (prepared === null) return null;
+    const refPlan = kernelRefBoxPlan(clipPath, normalizedBox, context);
+    if (refPlan === null) return null;
+    const calcCtx = {
+      parentFontSize: fontSize,
+      rootFontSize,
+      viewport: { width: viewport.width, height: viewport.height },
+    };
+    const clipRow = encodeKernelClipRow(prepared, refPlan.borderBox, calcCtx);
+    if (clipRow === null) return null;
+    const shape = runKernelClipBuild(clipRow, refPlan, fontSize, rootFontSize, viewport, prepared);
+    if (shape === null) return null;
+    try { context.refBoxUsed = refPlan.effective; } catch { /* probe stays empty */ }
+    return shape;
+  }
+
+  return Object.freeze({
+    abiVersion: CLIP_PATH_KERNEL_ABI_VERSION,
+    abiV8: true,
+    clipRefboxStrideU32: CLIP_PATH_KERNEL_REFBOX_STRIDE_U32,
+    resolveClipPath(clipPath, box, ctx = {}) {
+      try {
+        return resolveViaKernel(clipPath, box, ctx);
+      } catch {
+        return null;
+      }
+    },
+    resolveClipPathString(text, box, ctx = {}) {
+      try {
+        if (typeof text !== 'string') return null;
+        const low = text.trim().toLowerCase();
+        if (low === 'inherit' || low === 'none' || low === '') return null;
+        const record = parseBasicClipPath(text, ctx);
+        if (record === null) return null;
+        return resolveViaKernel(record, box, ctx);
+      } catch {
+        return null;
+      }
+    },
+    report() {
+      return detectClipPathKernelAbiV8(source);
+    },
+  });
+}
+
+let activeClipPathKernel = null;
+
+/**
+ * Install an opt-in clip-path kernel adapter (see `createClipPathKernelAdapter`).
+ * Passing null/undefined clears it. A prebuilt adapter object (callable
+ * `resolveClipPath`) is installed as-is; any other value is treated as a raw
+ * kernel source, feature-detected with `detectClipPathKernelAbiV8`, and when
+ * the abi-v8 surface is unavailable the JS path stays active (`null`).
+ * Returns the installed adapter or `null`.
+ */
+export function configureClipPathKernel(kernel) {
+  if (kernel === null || kernel === undefined) {
+    activeClipPathKernel = null;
+    return null;
+  }
+  if (typeof kernel !== 'object' && typeof kernel !== 'function') {
+    throw new TypeError('configureClipPathKernel: kernel must be an object');
+  }
+  if (typeof kernel.resolveClipPath === 'function') {
+    activeClipPathKernel = kernel;
+    return kernel;
+  }
+  const report = detectClipPathKernelAbiV8(kernel);
+  if (!report.available) {
+    activeClipPathKernel = null;
+    return null;
+  }
+  const adapter = createClipPathKernelAdapter(kernel);
+  activeClipPathKernel = adapter;
+  return adapter;
+}
+
+/** Restore the JS oracle paths for every clip-path helper. */
+export function clearClipPathKernel() {
+  activeClipPathKernel = null;
+}
+
+/** The currently installed clip-path kernel adapter, or null (default). */
+export function getClipPathKernel() {
+  return activeClipPathKernel;
 }
