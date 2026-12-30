@@ -814,9 +814,6 @@ export function createAir1RuntimeAssembly(options = {}) {
     }
   }
   if (precompiledRules !== undefined) {
-    if (!shouldInjectDefaultTestFontAsset(options)) return createRealAir1RuntimeAssembly(options);
-    const defaultAsset = defaultTestFontAssetFor([html, cssTexts, doc]);
-    if (!defaultAsset) return createRealAir1RuntimeAssembly(options);
     const restPre = {};
     for (const key of Object.keys(options)) {
       try {
@@ -825,7 +822,14 @@ export function createAir1RuntimeAssembly(options = {}) {
         return createRealAir1RuntimeAssembly(options);
       }
     }
-    restPre.fontAsset = defaultAsset;
+    if (shouldInjectDefaultTestFontAsset(options)) {
+      const defaultAsset = defaultTestFontAssetFor([html, cssTexts, doc]);
+      if (defaultAsset) restPre.fontAsset = defaultAsset;
+    }
+    // M387 flipped the assembly default to renderPlanMode 'kernel'; this
+    // harness is a JS-oracle harness (mock GL + JS plan internals), so keep the
+    // pre-M387 pure-JS render plan unless a test explicitly opts into kernel.
+    if (restPre.renderPlanMode === undefined || restPre.renderPlanMode === null) restPre.renderPlanMode = 'js';
     return createRealAir1RuntimeAssembly(restPre);
   }
   const injected = Array.isArray(cssTexts) ? cssTexts : [];
@@ -849,6 +853,10 @@ export function createAir1RuntimeAssembly(options = {}) {
     const defaultAsset = defaultTestFontAssetFor([html, texts, doc]);
     if (defaultAsset) rest.fontAsset = defaultAsset;
   }
+  // M387 flipped the assembly default to renderPlanMode 'kernel'; this
+  // harness is a JS-oracle harness (mock GL + JS plan internals), so keep the
+  // pre-M387 pure-JS render plan unless a test explicitly opts into kernel.
+  if (rest.renderPlanMode === undefined || rest.renderPlanMode === null) rest.renderPlanMode = 'js';
   const handle = createRealAir1RuntimeAssembly({ ...rest, precompiledRules: baked.table });
   if (baked.keyframes.length > 0 && handle && handle.styleResolver && typeof handle.styleResolver.setKeyframes === 'function') {
     try {

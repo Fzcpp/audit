@@ -21,7 +21,7 @@ import {
   readLayoutWasm,
 } from './helpers.mjs';
 import { createAir1RuntimeAssembly } from './helpers.mjs';
-import { loadTestUnifiedCoreV3, readTestCoreV3WasmBytes } from './real-core-test-helper.mjs';
+import { loadTestUnifiedCoreV4, readTestCoreV4WasmBytes } from './real-core-test-helper.mjs';
 
 const FONT_WASM = readFontShaperWasm();
 const EMPTY_RULES = { version: 1, rules: [] };
@@ -353,9 +353,9 @@ test('M132 real createWxAirBoot forwards the injected unified core through the a
     codePoints,
     advancesUnits: codePoints.map(() => 500),
   });
-  const coreBytes = readTestCoreV3WasmBytes();
+  const coreBytes = readTestCoreV4WasmBytes();
   const cases = [
-    ['coreExports', () => ({ coreExports: loadTestUnifiedCoreV3().exports })],
+    ['coreExports', () => ({ coreExports: loadTestUnifiedCoreV4().exports })],
     ['coreInstance', () => ({
       coreInstance: new WebAssembly.Instance(new WebAssembly.Module(coreBytes), {}),
     })],
