@@ -141,18 +141,16 @@
  *     (raw unified-core `{ exports, memory }` binding or exports table, Core ABI 2/3/4) / `deps.renderPlanCoreResolver`;
  *     the adapter's `plan` / `drawPlan` / `packed` / `drawPacked` feed the existing cache-reuse, backdrop segment,
  *     composite ctx and diagnostics paths. No silent JS fallback: unsupported features fail closed through the
- *     frame guard; `deps.renderPlanFallback === 'js'` is a migration-only A/B escape hatch (default off) counted in
- *     `getStats().kernelFallbacks`. `runtime.renderPlanCore` exposes the resolved adapter (`null` in js mode) and
+ *     frame guard. `runtime.renderPlanCore` exposes the resolved adapter (`null` in js mode) and
  *     `runtime.setRenderPlanKernel(value)` accepts an adapter or raw core binding in kernel mode. M254:
  *     `runtime.invokeRenderPlanKernelFromSegments(input, segments)` routes Core ABI v3 handoff builds through the
  *     kernel/bridge `buildFromSegments` and fails closed with `KERNEL_UNAVAILABLE` when the kernel is absent or
  *     cannot consume segments. M320 S3a fail-closed telemetry: typed `RenderPlanCoreError` failures from
- *     `adapter.buildPlan` increment `kernelFailClosed` (counted even when `renderPlanFallback === 'js'` rescues the
- *     frame), `kernelFailClosedByCode` (error code -> count), `kernelFailClosedByFeature` (stable feature label:
+ *     `adapter.buildPlan` increment `kernelFailClosed` (the frame fails closed), `kernelFailClosedByCode` (error code -> count), `kernelFailClosedByFeature` (stable feature label:
  *     resolved kernel feature name for `KERNEL_UNSUPPORTED_FEATURE`, including local labels for kernel codes 25..29,
  *     or the adapter reason/feature string for pre-scan failures) and `lastKernelFailClosed` (`{ code, feature,
  *     featureName, nodeId, reason, stage, protocolError, phase, frameIndex, message }`); `getStats().renderPlan`
- *     aggregates `{ mode, fallback, framesAttempted, planBuilds, kernelPlanBuilds, kernelFailClosed, kernelFallbacks,
+ *     aggregates `{ mode, framesAttempted, planBuilds, kernelPlanBuilds, kernelFailClosed, kernelFallbacks,
  *     kernelFailClosedRate, kernelFailClosedBuildRate, kernelFailClosedByCode, kernelFailClosedByFeature,
  *     lastKernelFailClosed }` (`kernelFailClosedRate = kernelFailClosed / framesAttempted`,
  *     `kernelFailClosedBuildRate = kernelFailClosed / planBuilds`, 0 when the denominator is 0). Frame failure
@@ -1989,8 +1987,7 @@ export function createAirRuntime(deps) {
   // factory, or resolver-injected raw source; absent leaves the default pure-JS plan path unchanged.
   // M259/M387: deps.renderPlanMode = 'kernel' (default production staging
   // adapter path, unified core) | 'js' (explicit legacy pure-JS oracle).
-  // deps.renderPlanFallback = 'js' is a migration-only A/B escape hatch
-  // (default off); no silent JS fallback in production.
+  // No silent JS fallback in production.
   const readRuntimeDepOption = (key) => {
     const result = kernelProp(deps, key);
     if (!result.ok) {
@@ -2012,18 +2009,6 @@ export function createAirRuntime(deps) {
     );
   }
   const renderPlanMode = renderPlanModeRaw;
-  const renderPlanFallbackOpt = readRuntimeDepOption('renderPlanFallback');
-  const renderPlanFallbackRaw = renderPlanFallbackOpt === undefined || renderPlanFallbackOpt === null
-    ? null
-    : renderPlanFallbackOpt;
-  if (renderPlanFallbackRaw !== null && renderPlanFallbackRaw !== 'js') {
-    throw runtimeKernelError(
-      `runtime deps.renderPlanFallback only accepts 'js' (migration-only A/B escape hatch) or null (received ${String(renderPlanFallbackRaw)})`,
-      RUNTIME_KERNEL_ERROR_CODES.INVALID_OPTIONS,
-      { key: 'renderPlanFallback', value: renderPlanFallbackRaw },
-    );
-  }
-  const renderPlanFallback = renderPlanFallbackRaw;
   let kernelAdapter = null;
   let kernelInjection;
   if (renderPlanMode === 'kernel') {
@@ -4724,7 +4709,7 @@ export function createAirRuntime(deps) {
   let kernelPlanBuilds = 0;
   let kernelFallbacks = 0;
   // M320 S3a: kernel fail-closed telemetry (typed RenderPlanCoreError from
-  // adapter.buildPlan in kernel mode, counted regardless of renderPlanFallback).
+  // adapter.buildPlan in kernel mode; the frame fails closed).
   let kernelFailClosed = 0;
   const kernelFailClosedByCode = new Map();
   const kernelFailClosedByFeature = new Map();
@@ -4894,7 +4879,6 @@ export function createAirRuntime(deps) {
     get renderPlanKernel() { return renderPlanKernel; },
     get renderPlanCore() { return kernelAdapter; },
     get renderPlanMode() { return renderPlanMode; },
-    get renderPlanFallback() { return renderPlanFallback; },
     setRenderPlanKernel,
     invokeRenderPlanKernel,
     invokeRenderPlanKernelFromSegments,
@@ -6001,16 +5985,8 @@ export function createAirRuntime(deps) {
           } catch (error) {
             if (isCoreTypedError(error)) {
               recordKernelFailClosed(error, phase);
-              if (renderPlanFallback === 'js') {
-                // Migration-only A/B escape hatch (deps.renderPlanFallback === 'js');
-                // default off so unsupported features fail closed in production.
-                kernelFallbacks += 1;
-              } else {
-                throw error;
-              }
-            } else {
-              throw error;
             }
+            throw error;
           }
           if (kernelResult !== null) {
             plan = kernelResult.plan;
@@ -6546,7 +6522,6 @@ export function createAirRuntime(deps) {
       kernelFallbacks,
       renderPlan: {
         mode: renderPlanMode,
-        fallback: renderPlanFallback,
         framesAttempted,
         planBuilds,
         kernelPlanBuilds,

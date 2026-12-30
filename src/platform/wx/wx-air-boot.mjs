@@ -63,13 +63,13 @@
  *     transitions static (silent no-op). A core lacking CAP_ANIM fails closed
  *     with `WX_AIR_BOOT_ANIM_ADAPTER_FAILED`; dispose (and failed-boot
  *     cleanup) clears the binding when this boot still owns it.
- *   - Kernel modes (M269): `options.styleKernelMode` / `options.renderPlanMode`
- *     accept `'js'` (default) or `'kernel'` (opt-in); `options.renderPlanFallback`
- *     accepts `'js'` (migration-only A/B escape hatch) or null (default off).
- *     Invalid values fail closed with `WX_AIR_BOOT_INVALID_OPTIONS` before any
- *     host/wasm work; valid values are forwarded verbatim to the assembly via
- *     `ASSEMBLY_OPTION_KEYS`, and unset keys stay absent so the default
- *     assembly/runtime path is unchanged. M320: `getStats()` reports
+ *   - Kernel modes (M269): `options.styleKernelMode` accepts `'js'` (default) or
+ *     `'kernel'` (opt-in); `options.renderPlanMode` accepts `'kernel'` (default
+ *     since M387) or `'js'` (explicit legacy oracle). Invalid values fail closed
+ *     with `WX_AIR_BOOT_INVALID_OPTIONS` before any host/wasm work; valid values
+ *     are forwarded verbatim to the assembly via `ASSEMBLY_OPTION_KEYS`, and
+ *     unset keys stay absent so the default assembly/runtime path is unchanged.
+ *     M320: `getStats()` reports
  *     `renderedFrames`, `failedFrames` and `lastFailure` (frameIndex, code,
  *     error, phase + structured feature/featureName/nodeId/reason/stage) for the
  *     most recent `{ rendered: false }` fail-closed frame result.
@@ -219,7 +219,6 @@ const ASSEMBLY_OPTION_KEYS = Object.freeze([
   // keys stay absent so the assembly defaults are unchanged).
   'styleKernelMode',
   'renderPlanMode',
-  'renderPlanFallback',
 ]);
 
 const INPUT_BRIDGE_OPTION_KEYS = Object.freeze([
@@ -359,10 +358,6 @@ function validateKernelModeOptions(options) {
   if (options.renderPlanMode !== undefined && options.renderPlanMode !== null
     && options.renderPlanMode !== 'js' && options.renderPlanMode !== 'kernel') {
     throw optionError(`options.renderPlanMode must be 'js' or 'kernel' (received ${describeKernelModeOptionValue(options.renderPlanMode)})`);
-  }
-  if (options.renderPlanFallback !== undefined && options.renderPlanFallback !== null
-    && options.renderPlanFallback !== 'js') {
-    throw optionError(`options.renderPlanFallback only accepts 'js' (migration-only A/B escape hatch) or null (received ${describeKernelModeOptionValue(options.renderPlanFallback)})`);
   }
 }
 

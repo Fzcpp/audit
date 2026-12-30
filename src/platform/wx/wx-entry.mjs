@@ -24,8 +24,8 @@
 //    M323：bootGame 选项采用严格白名单（WX_ENTRY_BOOT_OPTION_KEYS）——entry
 //    自有键被消费后不透传，其余白名单键原样转发给 createWxAirBoot；任何
 //    未知/已退役键在任何分包资产读取前以 WX_ENTRY_INVALID_OPTIONS 失败。
-//    M269：styleKernelMode / renderPlanMode（'js'|'kernel'）与
-//    renderPlanFallback（'js'|null）在白名单校验后继续做取值 fail-closed 校验。
+//    M269：styleKernelMode / renderPlanMode（'js'|'kernel'）在白名单校验后继续做取值
+//    fail-closed 校验。
 // 5) 最小 L3 探针 runL3Probe：AIR1 容器/池校验 + 尽力触达 wasm/loadFont/canvas2d；
 //    无包内资产（wasmUrl/fontPath 未显式给出）时对应项 skipped，不凭空调用。
 //
@@ -99,7 +99,6 @@ const BOOT_FORWARD_OPTION_KEYS = Object.freeze([
   // M269 kernel-mode plumbing.
   'styleKernelMode',
   'renderPlanMode',
-  'renderPlanFallback',
   // Explicit package-asset overrides and @keyframes providers.
   'precompiledRules',
   'keyframes',
@@ -264,13 +263,6 @@ function validateBootGameOptions(subName, bootOptions) {
   };
   checkMode('styleKernelMode');
   checkMode('renderPlanMode');
-  const fallback = bootOptions.renderPlanFallback;
-  if (fallback !== undefined && fallback !== null && fallback !== 'js') {
-    throw new WxEntryError(
-      `bootGame(${subName}): options.renderPlanFallback only accepts 'js' (migration-only A/B escape hatch) or null (received ${describeKernelModeBootValue(fallback)})`,
-      'WX_ENTRY_INVALID_OPTIONS',
-    );
-  }
 }
 
 function normalizeRoot(root) {

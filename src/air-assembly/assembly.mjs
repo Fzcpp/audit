@@ -136,12 +136,11 @@
  *     without `options.renderPlanKernelResolver` (runtime constructs the adapter
  *     itself in kernel mode). Missing/unsupported cores fail closed at frame time
  *     (`KERNEL_UNAVAILABLE` / typed adapter error); there is no silent JS fallback.
- *     The normalized mode/fallback are always forwarded to runtime deps, including
+ *     The normalized mode is always forwarded to runtime deps, including
  *     when the option was omitted.
  *   - `options.renderPlanMode: 'js'` keeps the pure-JS `buildRenderPlan` frame path byte-identical.
- *   - `options.renderPlanFallback: 'js'` is the migration-only A/B escape hatch
- *     (default off); invalid `renderPlanMode` / `renderPlanFallback` values fail
- *     closed at construction with `AirAssemblyError(INVALID_OPTIONS)`.
+ *     Invalid `renderPlanMode` values fail closed at construction with
+ *     `AirAssemblyError(INVALID_OPTIONS)`.
  *
  * Pseudo-elements (M573):
  *   - when the resolver supports `resolvePseudo` + `getPseudoContent` and captured pseudo rules
@@ -310,7 +309,7 @@
  *
  * Returned handle:
  *   { doc, root, runtime, styleResolver, styleKernelMode, styleKernelFacade,
- *     renderPlanMode, renderPlanFallback, layoutEngine,
+ *     renderPlanMode, layoutEngine,
  *     fontEngine, shaper, atlas, renderer, textureManager, composite, transitionRegistry,
  *     animation, platform, env, baseUrl, resourceMap, viewport, init, ready, fontReady,
  *     loadFonts, fontState, fontError, imageState, imageError, renderFrame(timestamp?),
@@ -395,11 +394,9 @@ function normalizeStyleKernelModeOption(value) {
 // M266/M387: render-plan mode forwarding (M259 runtime deps). Default
 // 'kernel' routes the frame path through the production staging adapter;
 // explicit 'js' keeps the pure-JS buildRenderPlan frame path byte-identical.
-// `renderPlanFallback: 'js'` is a migration-only A/B escape hatch
-// (default null/off); no silent JS fallback in production.
+// No silent JS fallback in production.
 export const RENDER_PLAN_MODE_JS = 'js';
 export const RENDER_PLAN_MODE_KERNEL = 'kernel';
-export const RENDER_PLAN_FALLBACK_JS = 'js';
 
 function describeRenderPlanOptionValue(value) {
   try {
@@ -416,15 +413,6 @@ function normalizeRenderPlanModeOption(value) {
   throw airAssemblyError(
     AIR_ASSEMBLY_ERROR.INVALID_OPTIONS,
     `createAir1RuntimeAssembly: options.renderPlanMode must be 'js' or 'kernel', got ${describeRenderPlanOptionValue(value)}`,
-  );
-}
-
-function normalizeRenderPlanFallbackOption(value) {
-  if (value === undefined || value === null) return null;
-  if (value === RENDER_PLAN_FALLBACK_JS) return value;
-  throw airAssemblyError(
-    AIR_ASSEMBLY_ERROR.INVALID_OPTIONS,
-    `createAir1RuntimeAssembly: options.renderPlanFallback only accepts 'js' (migration-only A/B escape hatch) or null, got ${describeRenderPlanOptionValue(value)}`,
   );
 }
 
@@ -2149,10 +2137,6 @@ function withResolverTransformTable(callerTables, resolver) {
  *   RENDER-capable unified-core binding; explicit `'js'` keeps the pure-JS
  *   `buildRenderPlan` frame path byte-identical. Invalid values fail closed with
  *   `AirAssemblyError(INVALID_OPTIONS)`.
- * @param {'js'|null} [options.renderPlanFallback=null] M266 migration-only A/B escape
- *   hatch forwarded to runtime `deps.renderPlanFallback`: `'js'` falls back to the JS
- *   oracle when the kernel adapter raises a typed error (default off/null; no silent
- *   fallback). Invalid values fail closed with `AirAssemblyError(INVALID_OPTIONS)`.
  * @param {string} [options.baseUrl]
  * @param {{width:number,height:number,dpr?:number}|Function} [options.viewport]
  * @param {object} options.platform AirHostPlatform implementation
@@ -2259,7 +2243,6 @@ export function createAir1RuntimeAssembly(options = {}) {
     );
   }
   const renderPlanMode = normalizeRenderPlanModeOption(options.renderPlanMode);
-  const renderPlanFallback = normalizeRenderPlanFallbackOption(options.renderPlanFallback);
 
   const providedDoc = options.doc !== undefined && options.doc !== null ? options.doc : null;
   if (providedDoc !== null
@@ -3258,12 +3241,11 @@ export function createAir1RuntimeAssembly(options = {}) {
     if (options.renderPlanBridge !== undefined) deps.renderPlanBridge = options.renderPlanBridge;
     if (options.renderPlanCore !== undefined) deps.renderPlanCore = options.renderPlanCore;
     if (options.renderPlanKernelResolver !== undefined) deps.renderPlanKernelResolver = options.renderPlanKernelResolver;
-    // M266/M387: forward the M259 render-plan mode/fallback. The normalized
-    // defaults (kernel / null) are always forwarded so the runtime receives the
-    // default kernel mode and the RENDER-capable unifiedCore forwarding below
-    // activates when the option was omitted.
+    // M266/M387: forward the M259 render-plan mode. The normalized default
+    // (kernel) is always forwarded so the runtime receives the default kernel
+    // mode and the RENDER-capable unifiedCore forwarding below activates when
+    // the option was omitted.
     deps.renderPlanMode = renderPlanMode;
-    deps.renderPlanFallback = renderPlanFallback;
     // A host-supplied pre-resolved kernel / bridge / core is itself a runtime
     // kernel source (null is treated as absent, matching runtime's dep read);
     // it wins over forwarding the raw unifiedCore binding, which would
@@ -4153,9 +4135,6 @@ export function createAir1RuntimeAssembly(options = {}) {
       styleKernelFacade: kernelStyleFacade,
       get renderPlanMode() {
         return runtime.renderPlanMode;
-      },
-      get renderPlanFallback() {
-        return runtime.renderPlanFallback;
       },
       layoutEngine,
       fontEngine,
