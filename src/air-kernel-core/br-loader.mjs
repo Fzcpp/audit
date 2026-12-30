@@ -31,8 +31,9 @@
 //   非空时输出字节数必须逐字节相等，否则 `EXPECTED_SIZE_MISMATCH`。
 // - 拷贝语义：直通与解压结果都返回新建 `Uint8Array` 副本，与调用方原缓冲
 //   （及解压器返回值）脱钩，互不别名；解压器收到的是子视图安全的副本。
-// - 零 `node:` 导入、零宿主全局硬依赖：除可选的全局 `DecompressionStream`
-//   探测外不引用 DOM/wx 标识符（探测全程 try/catch，缺失即走注入路径）。
+// - 零 `node:` 导入、零宿主全局硬依赖：仅经 ES2018-safe 宿主全局探测读取可选的
+//   `DecompressionStream` / `WebAssembly`（探测全程 try/catch，缺失即走注入路径），
+//   不引用 DOM/wx 标识符。
 
 export const BR_LOADER_SCHEMA_VERSION = 'audit-air-kernel-core-br-loader/1';
 export const BR_LOADER_EVIDENCE_LAYER = 'L1-static-host-shim';
@@ -78,6 +79,17 @@ function isByteSource(v) {
   return v instanceof ArrayBuffer
     || (typeof SharedArrayBuffer !== 'undefined' && v instanceof SharedArrayBuffer)
     || ArrayBuffer.isView(v);
+}
+
+// ES2018-safe host global lookup: WeChat exposes GameGlobal and lacks the
+// ES2019+ global-object builtin; browser hosts expose window/self and Node
+// exposes global. Never reference the ES2019+ builtin here.
+function resolveHostGlobal() {
+  if (typeof GameGlobal !== 'undefined' && GameGlobal) return GameGlobal;
+  if (typeof window !== 'undefined' && window) return window;
+  if (typeof self !== 'undefined' && self) return self;
+  if (typeof global !== 'undefined' && global) return global;
+  return null;
 }
 
 function describeValue(v) {
@@ -448,7 +460,8 @@ function resolveStreamConstructor(opts) {
   if (opts.decompressStream !== undefined) return opts.decompressStream;
   let ctor;
   try {
-    ctor = globalThis.DecompressionStream;
+    const hostGlobal = resolveHostGlobal();
+    ctor = hostGlobal ? hostGlobal.DecompressionStream : undefined;
   } catch {
     ctor = undefined;
   }
@@ -739,7 +752,8 @@ function normalizeInstantiateHost(opts) {
   }
   let ctor;
   try {
-    ctor = globalThis.WebAssembly;
+    const hostGlobal = resolveHostGlobal();
+    ctor = hostGlobal ? hostGlobal.WebAssembly : undefined;
   } catch {
     ctor = undefined;
   }

@@ -1,6 +1,7 @@
 /**
  * 纯 JS 延迟统计与批摊薄计时工具（docs/06 §2.3、§7.2 单槽 ≤0.05ms 口径）。
- * browser-safe：不 import node:*，不访问 window/document；时钟可注入。
+ * browser-safe：不 import node:*，不直接访问 window/document；时钟可注入
+ * （默认时钟经 ES2018-safe 宿主全局探测取 performance.now）。
  */
 
 export const DEFAULT_TIMER_RESOLUTION_MS = 0.1;
@@ -356,6 +357,17 @@ export function batchAmortizedDurationMs(totalElapsedMs, repetitionsK, updatesPe
   };
 }
 
+// ES2018-safe host global lookup: WeChat exposes GameGlobal and lacks the
+// ES2019+ global-object builtin; browser hosts expose window/self and Node
+// exposes global. Never reference the ES2019+ builtin here.
+function resolveHostGlobal() {
+  if (typeof GameGlobal !== 'undefined' && GameGlobal) return GameGlobal;
+  if (typeof window !== 'undefined' && window) return window;
+  if (typeof self !== 'undefined' && self) return self;
+  if (typeof global !== 'undefined' && global) return global;
+  return null;
+}
+
 function resolveClock(rawClock) {
   if (typeof rawClock === 'function') return rawClock;
   if (rawClock && (typeof rawClock === 'object' || typeof rawClock === 'function')) {
@@ -365,8 +377,9 @@ function resolveClock(rawClock) {
     }
     if (typeof nowFn === 'function') return () => nowFn.call(rawClock);
   }
-  if (typeof globalThis !== 'undefined' && globalThis.performance && typeof globalThis.performance.now === 'function') {
-    return () => globalThis.performance.now();
+  const hostGlobal = resolveHostGlobal();
+  if (hostGlobal && hostGlobal.performance && typeof hostGlobal.performance.now === 'function') {
+    return () => hostGlobal.performance.now();
   }
   return () => Date.now();
 }

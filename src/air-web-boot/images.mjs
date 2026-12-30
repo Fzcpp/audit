@@ -73,11 +73,25 @@
  * All four key operations fail closed (return undefined/false rather than throwing)
  * on non-extensible objects, non-configurable keys or throwing proxies (M680 G1).
  *
- * Pure JS, browser-safe: zero host globals, no Node imports, no code generation.
+ * Pure JS, browser-safe: no Node imports, no code generation; the only host
+ * access is the ES2018-safe host-global lookup for optional timer bounds.
  */
 
 import { resolveUrl } from '../air-webhost/url.mjs';
 import { createImageElementLike } from '../air-assembly/image-resources.mjs';
+
+// ES2018-safe host global lookup: WeChat exposes GameGlobal and lacks the
+// ES2019+ global-object builtin; browser hosts expose window/self and Node
+// exposes global. Never reference the ES2019+ builtin here.
+function resolveHostGlobal() {
+  if (typeof GameGlobal !== 'undefined' && GameGlobal) return GameGlobal;
+  if (typeof window !== 'undefined' && window) return window;
+  if (typeof self !== 'undefined' && self) return self;
+  if (typeof global !== 'undefined' && global) return global;
+  return null;
+}
+
+const HOST_GLOBAL = resolveHostGlobal();
 
 const SCHEME_RE = /^[A-Za-z][A-Za-z0-9+.-]*:/;
 
@@ -119,7 +133,7 @@ function positiveTimeoutMs(value) {
 // as a counted failure (or falls through to the next leg); the abandoned
 // underlying promise keeps running but its late settle is ignored (same
 // contract as the SVG `<img>` timeout below and boot's M786 decode race).
-// `globalThis` timers stay inside try/catch like `loadImageElement`: a host
+// host-global timers stay inside try/catch like `loadImageElement`: a host
 // without timers simply gets no bound rather than a throw.
 export const IMAGE_LEG_TIMEOUT_DEFAULT_MS = 15000;
 
@@ -137,13 +151,13 @@ function raceLegTimeout(promise, timeoutMs, label) {
       if (settled) return;
       settled = true;
       if (timer !== null) {
-        try { globalThis.clearTimeout(timer); } catch { /* ignore */ }
+        try { HOST_GLOBAL.clearTimeout(timer); } catch { /* ignore */ }
         timer = null;
       }
       fn(value);
     };
     try {
-      timer = globalThis.setTimeout(
+      timer = HOST_GLOBAL.setTimeout(
         () => settle(reject, new Error(`${label} timed out after ${timeoutMs}ms`)),
         timeoutMs,
       );
@@ -729,7 +743,7 @@ function loadImageElement(ImageCtor, src, timeoutMs) {
       if (settled) return;
       settled = true;
       if (timer !== null) {
-        try { globalThis.clearTimeout(timer); } catch { /* ignore */ }
+        try { HOST_GLOBAL.clearTimeout(timer); } catch { /* ignore */ }
         timer = null;
       }
       if (err) reject(err);
@@ -744,7 +758,7 @@ function loadImageElement(ImageCtor, src, timeoutMs) {
     }
     if (timeoutMs !== null) {
       try {
-        timer = globalThis.setTimeout(() => done(new Error('image element load timed out')), timeoutMs);
+        timer = HOST_GLOBAL.setTimeout(() => done(new Error('image element load timed out')), timeoutMs);
       } catch {
         timer = null;
       }
