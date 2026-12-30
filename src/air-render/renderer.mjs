@@ -137,6 +137,23 @@ export const RENDER_ERROR_CODES = Object.freeze({
   TEXTURE_MISSING: 'ERR_AIR_RENDER_TEXTURE_MISSING',
 });
 
+// M414: marker carried on packed instance streams produced by the
+// render-plan S2i Stage B kernel (abi-v7). Such a stream is already
+// instance-expanded (per-item instance-range table), so the legacy plan-item
+// repack must never run on it even when `items.length === count` (e.g. a
+// gradient-only frame where every item expanded to exactly one instance).
+export const KERNEL_EXPANDED_INSTANCE_STREAM = 'kernel-expanded';
+
+function isKernelExpandedStream(packedObj, planObj, ctxObj) {
+  const candidates = [packedObj, planObj, ctxObj && ctxObj.packed];
+  for (let i = 0; i < candidates.length; i += 1) {
+    const candidate = candidates[i];
+    if (candidate && typeof candidate === 'object' && !ArrayBuffer.isView(candidate) && !Array.isArray(candidate)
+      && candidate.instanceStream === KERNEL_EXPANDED_INSTANCE_STREAM) return true;
+  }
+  return false;
+}
+
 // Group-FBO offscreen draw target (`drawPlan(plan, packed, { target })`):
 // `{ framebuffer, viewport: [x, y, width, height] }` with the viewport in
 // device pixels. Returns null when no target is requested so normal frames
@@ -3588,7 +3605,10 @@ export class WebGL2InstancedRenderer {
     // plan view (slice/or segment spread copies these fields), so a sliced
     // draw still resolves the clipped ancestor that lives in another slice.
     const clipAncestry = resolvePlanClipAncestry(plan, packedObj, ctxObj, this._boundPlan);
-    if (planItems !== null && planItems.length === count) {
+    // M414: an already kernel-expanded instance stream is never repacked even
+    // when the item/instance counts happen to line up (gradient-only frames).
+    const kernelExpandedStream = isKernelExpandedStream(packedObj, plan, ctxObj);
+    if (planItems !== null && planItems.length === count && !kernelExpandedStream) {
       let needsRepack = false;
       for (let i = 0; i < planItems.length; i += 1) {
         if (planItemRequiresCanonicalization(planItems[i], clipAncestry)) {
