@@ -26,6 +26,7 @@ pub mod css;
 #[cfg(feature = "core-embed")]
 pub mod core_embed;
 pub mod paint;
+pub mod query;
 pub mod serialize;
 pub mod svg1;
 pub mod text;
@@ -33,6 +34,12 @@ pub mod text;
 #[allow(unsafe_code)]
 pub mod wasm_abi;
 
+pub use query::{
+    build_custom_scope, parse_css_length_px, parse_svg_length_attr, parse_view_box,
+    record_length_px, resolve_var_token_value_query, resolve_var_tokens_query,
+    resolved_style_signature, run_query, svg_aspect_ratio_of, svg_css_width_px_of,
+    svg_intrinsic_size_of, CssWidth, Size, ViewBox, WidthChannel,
+};
 pub use serialize::{serialize_doc, validate_options};
 pub use svg1::{decode_svg1, decode_svg1_bytes, encode_svg1, Svg1Attr, Svg1Custom, Svg1Doc, Svg1Error, Svg1Node, Svg1Style};
 

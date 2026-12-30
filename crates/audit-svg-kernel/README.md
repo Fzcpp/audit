@@ -19,6 +19,7 @@ shell. The crate builds as an `rlib` (ready for `audit-core` linkage via
 | --- | --- | --- |
 | `wasm-abi` | on | compiles `wasm_abi` with the 9 `#[no_mangle] air_svg_*` exports |
 | `core-embed` | on | compiles `core_embed` (`EXPORT_FUNCTION_NAMES` / `EXPORTS`, `init`, `force_link`, `CAPABILITY_BIT = CAP_SVG`); implies `wasm-abi` |
+| `svg-query` | off | M393 SVG-1 additive `air_svg_query_*` query exports over the SVGQ request blob (`query` module: `resolveVarTokens` / `resolveVarTokenValue` / custom-scope merge, `parseViewBox` / `parseSvgLengthAttr` / `parseCssLengthPx`, `svgIntrinsicSizeOf` / `svgAspectRatioOf`, `svgCssWidthPxOf`, `resolvedStyleSignature`); implies `wasm-abi`; the frozen 9-export surface is unchanged |
 
 `default-features = false` builds a pure library with no `#[no_mangle]`
 exports for linking into `audit-core` as an `rlib`.
@@ -75,6 +76,76 @@ allocating the word vector or dereferencing `ptr` (`123` `INPUT_TOO_LARGE`,
 the same code `decode_svg1` returns for an oversized slice), so a hostile
 count can neither force an allocation sized by the raw argument nor reach a
 native out-of-bounds read.
+
+## M393 SVG-1 query ABI (feature `svg-query`, default off)
+
+Additive, stateless query surface for the pure-compute helpers in
+`src/air-svg/svg-query.mjs` (`resolveVarTokens`,
+`resolveVarTokenValue`, `customScopeFor` / `mergeCustomPropsIntoScope`,
+`parseViewBox`, `parseSvgLengthAttr`, `parseCssLengthPx`,
+`svgIntrinsicSizeOf`, `svgAspectRatioOf`, `svgCssWidthPxOf`,
+`resolvedStyleSignature`). The JS module keeps its oracle implementations and
+stays the default; `configureSvgQueryKernel(adapter)` opts in
+(`createSvgQueryKernelAdapter(wasmExports)` builds the adapter over these
+exports). Compiled only with `--features svg-query`, so the default `dist/`
+artifact keeps the frozen 9-function / 12-export surface; the committed
+`dist-query/audit_svg_kernel.wasm` carries 15 function exports / 18 exports.
+
+| export | signature | semantics |
+| --- | --- | --- |
+| `air_svg_query_abi_version` | `() -> u32` | returns `1` |
+| `air_svg_query_input_ensure` | `(bytes: u32) -> *mut u8` | per-namespace thread-local request staging `Vec<u8>`; null above the 64 MiB cap (`QUERY_MAX_INPUT_BYTES`) or on allocation failure |
+| `air_svg_query_run` | `(ptr: *const u32, word_count: u32) -> u32` | run one SVGQ request (below); replaces the output buffer (empty on any non-OK status) and returns `0` or a typed status |
+| `air_svg_query_output_ptr` | `() -> *const u8` | pointer to the last op output (null when empty); valid until the next `air_svg_query_run` or `memory.grow` |
+| `air_svg_query_output_len` | `() -> u32` | output byte length (gate the pointer on this) |
+| `air_svg_query_last_status` | `() -> u32` | typed status of the last `air_svg_query_run` (`0` OK) |
+
+### SVGQ request blob (all words little-endian `u32`)
+
+```text
+w0 magic 0x51475653 ("SVGQ")   w1 version 1        w2 totalWords
+w3 op                          w4 flags            w5 argCount
+w6 stringCount                 w7 stringPoolOffset
+[w8 .. w8+argCount)            args
+[stringPoolOffset .. totalWords)  stringCount entries:
+                                  [u32 byteLen, UTF-8 bytes zero-padded to 4]
+```
+
+Validation is fail-closed with typed statuses `300..=310` (distinct from the
+SVG1 decode codes `100..=123` and option codes `200..=203`): `300`
+`BAD_MAGIC`, `301` `UNSUPPORTED_VERSION`, `302` `TRUNCATED`, `303`
+`TOTAL_WORDS_MISMATCH`, `304` `UNKNOWN_OP`, `305` `INVALID_ARGS`, `306`
+`STRING_ID_OUT_OF_RANGE`, `307` `INVALID_UTF8`, `308` `STRING_POOL_INVALID`
+(pool bounds / non-zero padding / trailing words), `309` `INPUT_TOO_LARGE`
+(> 64 MiB), `310` `UNRESOLVED` (`resolveVarTokenValue` only). `2`
+`INVALID_ARGUMENT` (null `ptr` with words) and `3` `BAD_POINTER` (range
+outside linear memory) are reused from the serializer ABI. String id
+`0xFFFFFFFF` (`QUERY_NO_STRING`) means "absent optional string".
+
+| op | args | strings | output |
+| --- | --- | --- | --- |
+| `1` `RESOLVE_VAR_TOKENS` | `[pairCount]`; flag bit0 = `useFallback` | `[value, name0, val0, ...]` | resolved UTF-8 bytes (`resolveVarTokens(value, scope, 0, new Set(), useFallback)`) |
+| `2` `RESOLVE_VAR_TOKEN_VALUE` | `[pairCount]` | `[value, name0, val0, ...]` | resolved UTF-8 bytes; status `310` when a `var()` token survives (`resolveVarTokenValue` -> null) |
+| `3` `CUSTOM_SCOPE` | `[entryPairCount, customPairCount]`; flag bit0 = merge filter on custom props | entry pairs then custom pairs | `[pairCount, (u32 nameLen, name bytes padded, u32 valLen, val bytes padded)...]`; last-wins, first-insertion order (`Map.set`) |
+| `4` `INTRINSIC_SIZE` | `[widthSid, heightSid, viewboxSid]` | present attribute strings | `[present u32, width f64, height f64]` (20 B) |
+| `5` `ASPECT_RATIO` | same as 4 | same as 4 | same as 4 |
+| `6` `PARSE_VIEW_BOX` | `[rawSid]` | raw string | `[present u32, minX f64, minY f64, width f64, height f64]` (36 B) |
+| `7` `PARSE_SVG_LENGTH_ATTR` | `[rawSid]` | raw string | `[present u32, value f64]` (12 B) |
+| `8` `PARSE_CSS_LENGTH_PX` | `[textSid, hasRfs, rfsLo, rfsHi]` | text string | `[present u32, value f64]` (12 B) |
+| `9` `CSS_WIDTH_PX` | `[channelCount, hasRfs, rfsLo, rfsHi, (kind, a, b) x channelCount]` | string channels only | `[kind u32 (0 none, 1 px, 2 unconvertible), value f64]` (12 B) |
+| `10` `RESOLVED_STYLE_SIGNATURE` | `[propPairCount, directCount, resetPairCount]`; flag bit0 `#record`, bit1 `#opacity-cascade` | prop pairs, direct names, reset pairs | UTF-8 signature (`parts.join('\u0001')`) |
+
+`CSS_WIDTH_PX` channel kinds: `0` StyleRecord width (`a` = `UNIT` u32, `b` =
+f32 value bits; `AUTO`/`NONE` skip the channel), `1` raw string width (`a` =
+sid), `2` raw number width (`a`/`b` = f64 lo/hi), `3` inline declaration
+string (`a` = sid). Channels are tried in order; the first non-skipping
+channel wins (`px` or `unconvertible`).
+
+The native `query` module functions are always compiled (covered by default
+`cargo test`); only the `#[no_mangle]` exports are behind `svg-query`.
+`core_embed` keeps the frozen 9-export `EXPORT_FUNCTION_NAMES` /
+`EXPORT_FUNCTION_COUNT = 9` contract unchanged and adds
+`QUERY_EXPORT_FUNCTION_NAMES` / `force_link_query()` under the feature.
 
 ## SVG1 snapshot blob (all words little-endian `u32`)
 
@@ -265,29 +336,44 @@ the kernel resolves them in the fail-closed / documented direction:
 ```bash
 cd crates/audit-svg-kernel
 cargo test --offline --locked
+cargo test --offline --locked --features svg-query
 cargo build --release --target wasm32-unknown-unknown --offline --locked
 cp target/wasm32-unknown-unknown/release/audit_svg_kernel.wasm dist/audit_svg_kernel.wasm
-node --test ../../test/air-svg-kernel
+cargo build --release --target wasm32-unknown-unknown --offline --locked --features svg-query
+cp target/wasm32-unknown-unknown/release/audit_svg_kernel.wasm dist-query/audit_svg_kernel.wasm
+node --test ../../test/air-svg-kernel ../../test/air-svg
 ```
 
 The committed `dist/audit_svg_kernel.wasm` is the deterministic output of the
-release build (0 imports, 12 exports, 274,299 B, sha256
-`f071474046bd13a323f6698a14a062cb18c62bcf47c07435a7ac74839f5c8a74`); a clean
-`CARGO_TARGET_DIR` rebuild reproduces it byte-for-byte. `Cargo.lock` has no
-external dependencies.
+release build (0 imports, 12 exports = 9 `air_svg_*` + memory trio, 274,299 B,
+sha256 `5aa69973d18af40ef6c96ef44022c6c47392d5ac2aadb64baba8471ab45e1a72`,
+M393 rebuild); a clean `CARGO_TARGET_DIR` rebuild reproduces it byte-for-byte
+(two fresh target dirs agree). The committed
+`dist-query/audit_svg_kernel.wasm` is the deterministic `--features svg-query`
+release build (0 imports, 18 exports = 9 serializer + 6 `air_svg_query_*` +
+memory trio, 302,583 B, sha256
+`05402e1d1fb748fad655901ff0e8eb521f972f25863079a24ec42c5b0c3dcbfe`, M393
+rebuild; two fresh target dirs agree). `Cargo.lock` has no external
+dependencies. The query slice adds `src/query.rs` and the `svg-query` feature;
+the default `dist/` artifact's export surface and behavior are unchanged
+(rebuild from the same source is byte-identical, but the M393 source change
+moves the layout hash from the pre-M393 `f0714740…8a74` to `5aa69973…1a72`).
+`audit-core` linkage is unaffected: `crates/audit-core/src/svg.rs` still links
+only the 9-export surface (`svg-query` stays default off), so no core rebuild
+is required for this slice; adopting the query exports in the unified core
+would need a core rebuild with `audit-svg-kernel/svg-query` enabled plus
+updated core export-surface gates.
 
-Verification suites: `cargo test --offline --locked` (24 tests: codec
-round-trip, typed decode error matrix incl. u32::MAX range overflow and
-bounded `stringCount`, serializer incl. `requiredExtensions` canonical
-casing and large-number/round-half-even formatting parity, sanitizer/CSS
-units, oversized `air_svg_set_input` word-count fail-closed, native
-session/wasm-ABI smoke, core_embed surface) and `node --test
-test/air-svg-kernel` (67 tests: parity corpus vs `serializeSvgNode` incl.
-`requiredExtensions` casing, ancestor custom-scope option colors,
-Number#toString large-integer/half-even-tie matrices and nested viewports,
-negative matrix/ABI lifecycle incl. wasm32 0xFFFFFFFF row count overflow →
-typed 116/118, header `stringCount` extremes → typed 110 with instance
-survival and bounded linear-memory growth, oversized word-count typed 123
-before reading, single-word mutation sweep with no traps, deterministic
-sanitizer fuzz with 400 hostile trees + targeted paint/URL corpora +
-attribute sweep + character-level CSS/attribute soup parity).
+Verification suites: `cargo test --offline --locked` (24 existing + 9 new
+`tests/svg_query.rs` tests, 1 `query::tests` unit test; `--features svg-query`
+adds 2 more native raw-pointer ABI / core_embed tests), `node --test
+test/air-svg-kernel` (67 tests, 1 pre-existing unrelated failure at base
+`923f22e0` in `adapter.test.mjs` "adapter fails closed when the unified core
+lacks CAP_SVG" — expects `CAPABILITY_MISSING` but gets
+`CORE_ABI_VERSION_MISMATCH` for the ABI-4 fake core; the other 59 tests in
+`negative`/`parity`/`sanitizer-fuzz` pass) and `node --test test/air-svg` (481
+tests incl. the new `svg-query-kernel-parity.test.mjs`: 11 tests covering
+wasm shape, adapter validation, `resolveVarTokens` / `resolveVarTokenValue` /
+custom-scope / `svgIntrinsicSizeOf` / `svgAspectRatioOf` / `svgCssWidthPxOf` /
+`resolvedStyleSignature` / parse-helper parity vs the JS oracles, the SVGQ
+negative status matrix and the opt-in configure/clear lifecycle).

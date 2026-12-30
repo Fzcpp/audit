@@ -17,6 +17,13 @@ crate-type = ["cdylib", "rlib"]
 default = ["wasm-abi", "core-embed"]
 wasm-abi = []
 core-embed = ["wasm-abi"]
+# M393 SVG-1: additive stateless `air_svg_query_*` exports (SVGQ request blob
+# over the `query` module: var()/custom-scope resolution, svgIntrinsicSizeOf,
+# svgAspectRatioOf, svgCssWidthPxOf, resolvedStyleSignature). Off by default so
+# the standalone `dist/` artifact keeps the frozen 9-function / 12-export
+# surface; the `dist-query/` artifact is built with `--features svg-query`
+# (9 + 6 = 15 function exports, 18 exports total).
+svg-query = ["wasm-abi"]
 
 [dependencies]
 
