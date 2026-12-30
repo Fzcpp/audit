@@ -48,7 +48,8 @@
  *     mix-blend-mode, isolation, outline / native form-control declarations
  *     (`STAGING_UNSUPPORTED_LEGACY_EXTRAS`), images / SVG resources
  *     (`STAGING_UNSUPPORTED_RESOURCE`), active animation/transition sampling
- *     inputs (`STAGING_UNSUPPORTED_ANIMATION`), text features without a row
+ *     inputs without host-sampled rows (`STAGING_UNSUPPORTED_ANIMATION`),
+ *     text features without a row
  *     slot — run/glyph text-fill/text-shadow, run-level stroke, glyph-level
  *     decoration/text-gradient, background-clip:text layer-list / legacy
  *     gradient sources, >22 text-gradient stops, gradient directions / length
@@ -56,6 +57,28 @@
  *     layout-baked `%` translation shifts (`resolvedTransform`,
  *     `STAGING_UNSUPPORTED_BAKED_TRANSFORM`) and silently dropped legacy paint
  *     channels whose row ref is 0 (`STAGING_UNSUPPORTED_STYLE`).
+ *   - M345 S2h-3 host-sampled animation contract: the render kernel has no
+ *     animation semantics, so the host samples animated/transitioned rows
+ *     through the anim kernel (`air_anim_*` via `host-animation-sampler.mjs`)
+ *     and passes them in `input.hostSampledAnimation`:
+ *       `{ active, rowOf(node, pseudo) -> { row } | null, sideTables,
+ *          animationMeta, transitionMeta, stats }`.
+ *     `active: true` means host sampling ran this frame; every element and
+ *     pseudo visit calls `rowOf(node, pseudo)` (element nodes include
+ *     `display: none`, mirroring the JS walk). A returned 128-word row must
+ *     carry word 116 === 0 (fail-closed `sampled-row-has-animations-ref`)
+ *     and is staged instead of the resolver row; a null row with resolver
+ *     word 116 !== 0 fails closed (`no-host-sampled-row`); a null row with
+ *     word 116 === 0 stages the resolver row unchanged. `active: false`
+ *     strips word 116 and stages the static resolver row (the JS static
+ *     path). `sideTables` (decoded UST1 doc / u32 words) replaces the packed
+ *     resolver side tables when the anim kernel appended transform/shadow
+ *     rows; `animationMeta` / `transitionMeta` attach the JS-path
+ *     `AIR_PLAN_ANIMATION_META` / `AIR_PLAN_TRANSITION_META` symbols
+ *     (non-enumerable frozen) on the plan when non-null. Without
+ *     `hostSampledAnimation` the legacy pre-scan (`hasAnimationSamplingInput`)
+ *     still rejects active sampling inputs on nodes with word 116 !== 0; a
+ *     present-but-unclocked `transitionRegistry` no longer trips it.
  *   - M315 S2b pseudo elements: `input.pseudoElements` (descriptor array/Set,
  *     Map, pseudo-keyed record, single descriptor or per-origin resolver
  *     function; same accepted shapes as `buildRenderPlan`) is staged as
@@ -175,6 +198,8 @@ import {
 import { SIDE_TABLE_HOST_OWNED_WORDS, SIDE_V2_BG_LAYER_KIND } from '../air-contracts/style-side-tables-core.mjs';
 import { packUst1SideTables } from './anim-kernel-adapter.mjs';
 import {
+  AIR_PLAN_ANIMATION_META,
+  AIR_PLAN_TRANSITION_META,
   normalizeRect,
   normalizeStyle,
   normalizeTextDecoration,
@@ -3170,11 +3195,133 @@ function textShadowLayersEqual(a, b) {
 function hasAnimationSamplingInput(input) {
   const keyframesFn = typeof input.keyframesOf === 'function' || typeof input.getKeyframes === 'function';
   if (typeof input.animationStyleOf === 'function') return true;
-  if (present(input.transitionRegistry)) return true;
   if (typeof input.transitionStyleOf === 'function' || typeof input.getTransitionStyle === 'function') return true;
+  // M345 S2h-3: a transition registry alone is only an active sampling input
+  // when the host also supplies a finite transition clock (mirrors the JS
+  // plan walker's `transitionSamplingActive = registry && transitionTimeMs`).
+  const transitionClockRaw = input.transitionTimeMs !== undefined ? input.transitionTimeMs : input.timeMs;
+  if (present(input.transitionRegistry) && Number.isFinite(Number(transitionClockRaw))) return true;
   const timeRaw = input.animationTimeMs !== undefined ? input.animationTimeMs : input.timeMs;
   if (keyframesFn && Number.isFinite(Number(timeRaw))) return true;
   return false;
+}
+
+function hostMetaNumber(value, label, nodeId, field = 'hostSampledAnimation') {
+  const n = Number(value);
+  if (!Number.isFinite(n)) {
+    throw coreError(
+      `hostSampledAnimation ${label} must be a finite number, got ${String(value)}`,
+      RENDER_PLAN_CORE_ERROR.INVALID_INPUT,
+      { field, meta: label, nodeId },
+    );
+  }
+  return n;
+}
+
+function hostMetaCount(value, label, nodeId, field = 'hostSampledAnimation') {
+  const n = Number(value);
+  if (!Number.isInteger(n) || n < 0) {
+    throw coreError(
+      `hostSampledAnimation ${label} must be a non-negative integer, got ${String(value)}`,
+      RENDER_PLAN_CORE_ERROR.INVALID_INPUT,
+      { field, meta: label, nodeId },
+    );
+  }
+  return n;
+}
+
+function normalizeHostAnimationMeta(raw, nodeId) {
+  if (raw === undefined || raw === null) return null;
+  if (!isPlainRecord(raw)) {
+    throw coreError(
+      'hostSampledAnimation.animationMeta must be an object { count, runningCount, timeMs } or null',
+      RENDER_PLAN_CORE_ERROR.INVALID_INPUT,
+      { field: 'hostSampledAnimation.animationMeta', nodeId },
+    );
+  }
+  const field = 'hostSampledAnimation.animationMeta';
+  return Object.freeze({
+    count: hostMetaCount(raw.count, 'animationMeta.count', nodeId, field),
+    runningCount: hostMetaCount(raw.runningCount, 'animationMeta.runningCount', nodeId, field),
+    timeMs: hostMetaNumber(raw.timeMs, 'animationMeta.timeMs', nodeId, field),
+  });
+}
+
+function normalizeHostTransitionMeta(raw, nodeId) {
+  if (raw === undefined || raw === null) return null;
+  if (!isPlainRecord(raw)) {
+    throw coreError(
+      'hostSampledAnimation.transitionMeta must be an object with transition counters or null',
+      RENDER_PLAN_CORE_ERROR.INVALID_INPUT,
+      { field: 'hostSampledAnimation.transitionMeta', nodeId },
+    );
+  }
+  const field = 'hostSampledAnimation.transitionMeta';
+  const meta = {
+    count: hostMetaCount(raw.count, 'transitionMeta.count', nodeId, field),
+    runningCount: hostMetaCount(raw.runningCount, 'transitionMeta.runningCount', nodeId, field),
+    trackCount: hostMetaCount(raw.trackCount, 'transitionMeta.trackCount', nodeId, field),
+    startedCount: hostMetaCount(raw.startedCount, 'transitionMeta.startedCount', nodeId, field),
+    retargetedCount: hostMetaCount(raw.retargetedCount, 'transitionMeta.retargetedCount', nodeId, field),
+    settledCount: hostMetaCount(raw.settledCount, 'transitionMeta.settledCount', nodeId, field),
+    timeMs: hostMetaNumber(raw.timeMs, 'transitionMeta.timeMs', nodeId, field),
+    originMs: hostMetaNumber(raw.originMs, 'transitionMeta.originMs', nodeId, field),
+  };
+  return Object.freeze(meta);
+}
+
+function normalizeHostSampledAnimation(raw, env) {
+  if (raw === undefined || raw === null) return null;
+  if (!isPlainRecord(raw)) {
+    throw coreError(
+      'render-plan hostSampledAnimation input must be an object { active, rowOf, sideTables?, animationMeta?, transitionMeta?, stats? }',
+      RENDER_PLAN_CORE_ERROR.INVALID_INPUT,
+      { field: 'hostSampledAnimation' },
+    );
+  }
+  const nodeId = Number.isInteger(env.nodeId) ? env.nodeId : -1;
+  const activeRaw = raw.active;
+  if (typeof activeRaw !== 'boolean') {
+    throw coreError(
+      `render-plan hostSampledAnimation.active must be a boolean, got ${String(activeRaw)}`,
+      RENDER_PLAN_CORE_ERROR.INVALID_INPUT,
+      { field: 'hostSampledAnimation.active' },
+    );
+  }
+  const rowOf = raw.rowOf;
+  if (rowOf !== undefined && rowOf !== null && typeof rowOf !== 'function') {
+    throw coreError(
+      'render-plan hostSampledAnimation.rowOf must be a function (node, pseudo) => row | null',
+      RENDER_PLAN_CORE_ERROR.INVALID_INPUT,
+      { field: 'hostSampledAnimation.rowOf' },
+    );
+  }
+  if (activeRaw === true && typeof rowOf !== 'function') {
+    throw coreError(
+      'render-plan hostSampledAnimation.rowOf is required when active is true',
+      RENDER_PLAN_CORE_ERROR.INVALID_INPUT,
+      { field: 'hostSampledAnimation.rowOf' },
+    );
+  }
+  let stats = null;
+  if (raw.stats !== undefined && raw.stats !== null) {
+    if (!isPlainRecord(raw.stats)) {
+      throw coreError(
+        'render-plan hostSampledAnimation.stats must be an object',
+        RENDER_PLAN_CORE_ERROR.INVALID_INPUT,
+        { field: 'hostSampledAnimation.stats' },
+      );
+    }
+    stats = Object.freeze({ ...raw.stats });
+  }
+  return {
+    active: activeRaw,
+    rowOf: typeof rowOf === 'function' ? rowOf : null,
+    sideTables: raw.sideTables === undefined ? null : raw.sideTables,
+    animationMeta: normalizeHostAnimationMeta(raw.animationMeta, nodeId),
+    transitionMeta: normalizeHostTransitionMeta(raw.transitionMeta, nodeId),
+    stats,
+  };
 }
 
 function normalizeSegmentsInput(segments, env) {
@@ -3233,7 +3380,9 @@ export function preparePlanInput(input, env = {}) {
     appendPseudoValueAdapter(pseudoInputRaw, null, null, initialPseudoEntries, pseudoParseState, new Set());
     registerPseudoEntriesAdapter(initialPseudoEntries, pseudoBucketsByNode, pseudoBucketsByNodeId);
   }
-  const animationSamplingActive = hasAnimationSamplingInput(input);
+  const hostSampledAnimation = normalizeHostSampledAnimation(input.hostSampledAnimation, { nodeId: -1 });
+  const hostSamplingActive = hostSampledAnimation !== null && hostSampledAnimation.active === true;
+  const animationSamplingActive = hostSampledAnimation === null ? hasAnimationSamplingInput(input) : false;
   let segments = env.segments === undefined ? null : env.segments;
   if (segments === null && present(input.segments)) segments = input.segments;
   const normalizedSegments = segments === null ? null : normalizeSegmentsInput(segments, env);
@@ -3338,6 +3487,10 @@ export function preparePlanInput(input, env = {}) {
     rev1DowngradedRows: 0,
     sideTableWords: 0,
     pseudoNodes: 0,
+    hostSampledRows: 0,
+    hostSampledSideTables: 0,
+    animationMetaPresent: 0,
+    transitionMetaPresent: 0,
   };
   let guard = 0;
 
@@ -3389,16 +3542,67 @@ export function preparePlanInput(input, env = {}) {
     const descriptorRow = entry && entry.descriptor ? readProp(entry.descriptor, 'styleRecordV2').value : undefined;
     return isStyleV2WordsAdapter(descriptorRow) ? descriptorRow : null;
   }
-  function normalizeRow(rawRow, nodeId) {
-    const info = normalizeStyleRowForKernel(rawRow, env.coreAbiVersion, nodeId);
-    styleRows.push(info.row);
-    stats.strippedHostOwnedWords += info.stripped;
-    if (info.revDowngraded) stats.rev1DowngradedRows += 1;
+  function failAnimationPreScan(message, details) {
+    failPreScan(message, RENDER_PLAN_CORE_ERROR.STAGING_UNSUPPORTED_ANIMATION, details);
+  }
+  function readHostSampledRow(node, pseudo, nodeId) {
+    if (!hostSamplingActive || hostSampledAnimation.rowOf === null) return null;
+    let value;
+    try {
+      value = hostSampledAnimation.rowOf(node, pseudo);
+    } catch (error) {
+      if (error instanceof RenderPlanCoreError) throw error;
+      throw coreError(
+        `host animation sampler rowOf(${nodeId}${pseudo ? `, ${pseudo}` : ''}) threw: ${errorText(error)}`,
+        RENDER_PLAN_CORE_ERROR.INVALID_INPUT,
+        { nodeId, field: 'hostSampledAnimation.rowOf', ...(pseudo ? { pseudo } : {}), cause: error },
+      );
+    }
+    if (value === undefined || value === null) return null;
+    const raw = isPlainRecord(value) ? value.row : value;
+    if (raw === undefined || raw === null) return null;
+    const words = coerceStyleWords(raw);
+    if (words === null) {
+      failAnimationPreScan(
+        `host animation sampler returned a malformed sampled row for node ${nodeId}${pseudo ? ` pseudo ${pseudo}` : ''} (expected 128 finite u32 words)`,
+        { nodeId, reason: 'sampled-row-invalid', feature: 'animations', ...(pseudo ? { pseudo } : {}) },
+      );
+    }
+    return words;
+  }
+  function stageStyleRow(rawRow, nodeId, node, pseudo) {
+    const resolverInfo = normalizeStyleRowForKernel(rawRow, env.coreAbiVersion, nodeId);
+    const pseudoSuffix = pseudo ? ` pseudo ${pseudo}` : '';
+    let staged = resolverInfo;
+    if (hostSampledAnimation !== null && hostSamplingActive && node !== null && node !== undefined) {
+      const sampledRaw = readHostSampledRow(node, pseudo, nodeId);
+      if (sampledRaw !== null) {
+        if ((sampledRaw[116] >>> 0) !== 0) {
+          failAnimationPreScan(
+            `host-sampled style row for node ${nodeId}${pseudoSuffix} still carries animation/transition side rows (word 116); sampled rows must have word 116 zeroed`,
+            { nodeId, reason: 'sampled-row-has-animations-ref', feature: 'animations', ...(pseudo ? { pseudo } : {}) },
+          );
+        }
+        staged = normalizeStyleRowForKernel(sampledRaw, env.coreAbiVersion, nodeId);
+        stats.hostSampledRows += 1;
+      } else if ((resolverInfo.original[116] >>> 0) !== 0) {
+        failAnimationPreScan(
+          `render-plan core staging requires host-sampled styles; node ${nodeId}${pseudoSuffix} carries animation/transition side rows (word 116) but the host sampler returned no row`,
+          { nodeId, reason: 'no-host-sampled-row', feature: 'animations', ...(pseudo ? { pseudo } : {}) },
+        );
+      }
+    }
+    styleRows.push(staged.row);
+    stats.strippedHostOwnedWords += staged.stripped;
+    if (staged.revDowngraded) stats.rev1DowngradedRows += 1;
     return {
       index: styleRows.length - 1,
-      row: info.row,
-      originalRow: info.original,
+      row: staged.row,
+      originalRow: resolverInfo.original,
     };
+  }
+  function normalizeRow(rawRow, nodeId, node, pseudo = null) {
+    return stageStyleRow(rawRow, nodeId, node, pseudo);
   }
   function safeNormalize(rawStyle, extras, v2Ctx) {
     try {
@@ -3437,7 +3641,7 @@ export function preparePlanInput(input, env = {}) {
     if (!isTextNodeNode(node)) {
       const rawRow = readRow(node);
       if (rawRow === null || rawRow === undefined) failStyle(nodeId, 'missing-style-record-v2');
-      const styleInfo = normalizeRow(rawRow, nodeId);
+      const styleInfo = normalizeRow(rawRow, nodeId, node);
       if (animationSamplingActive && (styleInfo.originalRow[116] >>> 0) !== 0) {
         failPreScan(
           `render-plan core staging requires host-sampled styles; node ${nodeId} carries animation/transition side rows (word 116) with active sampling inputs`,
@@ -3837,15 +4041,7 @@ export function preparePlanInput(input, env = {}) {
     if (rawRow === null || rawRow === undefined) {
       failStyle(originNodeId, 'missing-style-record-v2', { pseudo });
     }
-    const styleInfoRaw = normalizeStyleRowForKernel(rawRow, env.coreAbiVersion, originNodeId);
-    styleRows.push(styleInfoRaw.row);
-    stats.strippedHostOwnedWords += styleInfoRaw.stripped;
-    if (styleInfoRaw.revDowngraded) stats.rev1DowngradedRows += 1;
-    const styleInfo = {
-      index: styleRows.length - 1,
-      row: styleInfoRaw.row,
-      originalRow: styleInfoRaw.original,
-    };
+    const styleInfo = normalizeRow(rawRow, originNodeId, originNode, pseudo);
     const v2Ctx = styleInfo.originalRow ? { words: styleInfo.originalRow, tables: tablesV2 } : undefined;
     // P2-1: display:none pseudo rows mirror JS visitPseudo / kernel
     // visit_pseudo — only the decoded style row matters; skip the fail-closed
@@ -4177,7 +4373,29 @@ export function preparePlanInput(input, env = {}) {
   for (let i = 0; i < glyphRows.length; i += 1) glyphWords.set(glyphRows[i], i * GLYPH_STRIDE_U32);
 
   let ust1Words = null;
-  if (tablesV2 !== null) {
+  let sampledSideTables = false;
+  if (hostSampledAnimation !== null && hostSampledAnimation.sideTables !== null
+    && !(ArrayBuffer.isView(hostSampledAnimation.sideTables) && hostSampledAnimation.sideTables.length === 0)) {
+    const source = hostSampledAnimation.sideTables;
+    const cache = env.ust1Cache;
+    const cacheable = isObjectLike(source);
+    if (cacheable && cache && typeof cache.get === 'function' && cache.has(source)) {
+      ust1Words = cache.get(source);
+    } else {
+      try {
+        ust1Words = packUst1SideTables(source);
+      } catch (error) {
+        throw coreError(
+          `render-plan core could not pack hostSampledAnimation.sideTables into UST1: ${errorText(error)}`,
+          RENDER_PLAN_CORE_ERROR.INVALID_INPUT,
+          { cause: error, field: 'hostSampledAnimation.sideTables' },
+        );
+      }
+      if (cacheable && cache && typeof cache.set === 'function') cache.set(source, ust1Words);
+    }
+    sampledSideTables = true;
+    stats.hostSampledSideTables = 1;
+  } else if (tablesV2 !== null) {
     const cache = env.ust1Cache;
     if (cache && typeof cache.get === 'function' && cache.has(tablesV2)) {
       ust1Words = cache.get(tablesV2);
@@ -4194,6 +4412,10 @@ export function preparePlanInput(input, env = {}) {
       if (cache && typeof cache.set === 'function') cache.set(tablesV2, ust1Words);
     }
   }
+  const animationMeta = hostSampledAnimation === null ? null : hostSampledAnimation.animationMeta;
+  const transitionMeta = hostSampledAnimation === null ? null : hostSampledAnimation.transitionMeta;
+  stats.animationMetaPresent = animationMeta === null ? 0 : 1;
+  stats.transitionMetaPresent = transitionMeta === null ? 0 : 1;
   stats.nodes = nodes.length;
   stats.styleRows = styleRows.length;
   stats.runs = runRows.length;
@@ -4210,6 +4432,10 @@ export function preparePlanInput(input, env = {}) {
     runWords,
     glyphWords,
     ust1Words,
+    sampledSideTables,
+    animationMeta,
+    transitionMeta,
+    hostSamplerStats: hostSampledAnimation === null ? null : hostSampledAnimation.stats,
     runsInfo,
     nodeTextShadowMeta,
     pseudoItemMeta,
@@ -4769,6 +4995,24 @@ function decodeKernelOutputs(out) {
       dpr: viewport.dpr,
     },
   };
+  // M345 S2h-3: mirror the JS plan walker's non-enumerable frozen animation /
+  // transition meta symbols (`render-plan.mjs`) on the kernel plan when the
+  // host sampler reported them; runtime plan reuse reads them to decide
+  // whether a cached frame can be reused (runningCount / trackCount).
+  const hostAnimationMeta = out.prepared ? out.prepared.animationMeta : null;
+  if (hostAnimationMeta !== null && hostAnimationMeta !== undefined) {
+    Object.defineProperty(plan, AIR_PLAN_ANIMATION_META, {
+      value: hostAnimationMeta,
+      enumerable: false,
+    });
+  }
+  const hostTransitionMeta = out.prepared ? out.prepared.transitionMeta : null;
+  if (hostTransitionMeta !== null && hostTransitionMeta !== undefined) {
+    Object.defineProperty(plan, AIR_PLAN_TRANSITION_META, {
+      value: hostTransitionMeta,
+      enumerable: false,
+    });
+  }
   const fullFloatLength = out.instanceCount * INSTANCE_STRIDE_FLOATS;
   const packed = {
     buffer: out.instances,
@@ -4863,6 +5107,9 @@ function decodeKernelOutputs(out) {
     packed,
     viewport: plan.viewport,
     stats: out.prepared.stats,
+    hostSamplerStats: out.prepared.hostSamplerStats || null,
+    animationMeta: hostAnimationMeta || null,
+    transitionMeta: hostTransitionMeta || null,
     unsupportedFeature: 0,
     unsupportedNode: -1,
     protocolError: '',

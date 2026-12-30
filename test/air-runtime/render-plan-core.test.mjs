@@ -916,9 +916,24 @@ test('M259 pre-scan: pseudo elements, animation sampling inputs, resources fail 
       RENDER_PLAN_CORE_ERROR.STAGING_UNSUPPORTED_ANIMATION,
       (err) => err.nodeId === animated.card.nodeId,
     );
+    // M345 S2h-3 gate tightening: a present-but-unclocked transition registry
+    // is not an active sampling input (mirrors the JS walker's
+    // `transitionSamplingActive = registry && transitionTimeMs`), so the row's
+    // word 116 is stripped and the static paint stages. A finite transition
+    // clock turns the gate back on.
+    const unclockedRegistry = v3.buildPlan({ ...animated.input, transitionRegistry: { advance: () => null } });
+    assert.ok(unclockedRegistry.itemCount >= 1, 'unclocked transition registry no longer trips the animation gate');
     expectCoreError(
-      () => v3.buildPlan({ ...animated.input, transitionRegistry: { advance: () => null } }),
+      () => v3.buildPlan({ ...animated.input, transitionRegistry: { advance: () => null }, transitionTimeMs: 100 }),
       RENDER_PLAN_CORE_ERROR.STAGING_UNSUPPORTED_ANIMATION,
+      (err) => err.nodeId === animated.card.nodeId,
+    );
+    // Legacy `animationStyleOf` alone still marks active sampling (JS walker
+    // consults the provider whenever animation sampling is active).
+    expectCoreError(
+      () => v3.buildPlan({ ...animated.input, animationStyleOf: () => null }),
+      RENDER_PLAN_CORE_ERROR.STAGING_UNSUPPORTED_ANIMATION,
+      (err) => err.nodeId === animated.card.nodeId,
     );
     expectCoreError(
       () => v3.buildPlan({ ...fixture.input, svgResourceOf: (node) => (node === fixture.card ? { key: 'svg-1' } : null) }),
