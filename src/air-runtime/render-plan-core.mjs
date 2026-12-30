@@ -64,7 +64,14 @@
  *     (rev1 payload words 120..125 + extras words 126/127 fail-closed rules)
  *     and staged unchanged; rev2 is never downgraded (words 126/127 carry
  *     render-paint extras) and fails closed (`schema-rev-unsupported`) on a
- *     Core ABI 2 binding. Schema rev > 2 fails closed (`schema-rev-unsupported`).
+ *     Core ABI 2 binding.
+ *   - rev3 StyleRecord v2 rows (M441 background-clip:text slot, M447
+ *     consumption): same rule as rev2 — validated through
+ *     `decodeStyleRecordV2Strict` (word 126 bit 20 + rev2 extras payload),
+ *     staged unchanged on a Core ABI 3+ binding, never downgraded
+ *     (`schema-rev-unsupported`) on a Core ABI 2 binding; invalid payloads
+ *     fail closed as `rev3-payload-invalid`. Schema rev > 3 fails closed
+ *     (`schema-rev-unsupported`).
  *   - W3.5 S5 v2-only staging: `input.styleOf` may be omitted or return null
  *     when a StyleRecord v2 provider (`styleRecordV2Of` / `getStyleRecordV2`)
  *     supplies the 128-word rows; with neither the input fails closed
@@ -377,6 +384,7 @@ import { DISPLAY } from '../air-contracts/style-contract.mjs';
 import {
   STYLE_RECORD_V2_SCHEMA_REV_V1,
   STYLE_RECORD_V2_SCHEMA_REV_V2,
+  STYLE_RECORD_V2_SCHEMA_REV_V3,
   STYLE_RECORD_V2_STRIDE_WORDS,
   decodeStyleRecordV2Strict,
 } from '../air-contracts/style-record-v2.mjs';
@@ -2379,10 +2387,11 @@ function coerceStyleWords(value) {
  * Normalize one StyleRecord v2 row for kernel staging: validate the schema
  * rev, strip host-owned words 115/116/118 (never paint-relevant words
  * 108..114/117/119), and on a Core ABI 2 binding downgrade rev1 to rev0 after
- * validating the rev1 payload. Core ABI 3+ (3 / 4 / 5) stages rev1 and rev2
- * rows unchanged after `decodeStyleRecordV2Strict` validates the payload;
- * rev2 cannot be downgraded (extras words 126/127 carry render-paint state)
- * and fails closed on a Core ABI 2 binding. Schema rev > 2 fails closed.
+ * validating the rev1 payload. Core ABI 3+ (3 / 4 / 5) stages rev1, rev2 and
+ * rev3 rows unchanged after `decodeStyleRecordV2Strict` validates the payload;
+ * rev2/rev3 cannot be downgraded (extras words 126/127 carry render-paint
+ * state, rev3 word 126 bit 20 carries background-clip:text) and fail closed on
+ * a Core ABI 2 binding. Schema rev > 3 fails closed.
  */
 export function normalizeStyleRowForKernel(rawRow, coreAbiVersion, nodeId = -1) {
   const original = coerceStyleWords(rawRow);
@@ -2392,7 +2401,7 @@ export function normalizeStyleRowForKernel(rawRow, coreAbiVersion, nodeId = -1) 
   const row = original.slice();
   const rev = row[0] >>> 0;
   let revDowngraded = false;
-  if (rev > STYLE_RECORD_V2_SCHEMA_REV_V2) {
+  if (rev > STYLE_RECORD_V2_SCHEMA_REV_V3) {
     failStyle(nodeId, 'schema-rev-unsupported', { schemaRev: rev });
   }
   const stagesSchemaRev1 = coreAbiVersion === CORE_ABI_VERSION_V3
@@ -2409,11 +2418,14 @@ export function normalizeStyleRowForKernel(rawRow, coreAbiVersion, nodeId = -1) 
       for (let w = 120; w < STYLE_STRIDE_U32; w += 1) row[w] = 0;
       revDowngraded = true;
     }
-  } else if (rev === STYLE_RECORD_V2_SCHEMA_REV_V2) {
+  } else if (rev === STYLE_RECORD_V2_SCHEMA_REV_V2 || rev === STYLE_RECORD_V2_SCHEMA_REV_V3) {
     try {
       decodeStyleRecordV2Strict(row);
     } catch (error) {
-      failStyle(nodeId, 'rev2-payload-invalid', { schemaRev: rev, cause: error });
+      failStyle(nodeId, rev === STYLE_RECORD_V2_SCHEMA_REV_V3 ? 'rev3-payload-invalid' : 'rev2-payload-invalid', {
+        schemaRev: rev,
+        cause: error,
+      });
     }
     if (!stagesSchemaRev1) {
       failStyle(nodeId, 'schema-rev-unsupported', { schemaRev: rev });

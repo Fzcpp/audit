@@ -14,7 +14,7 @@
 //     zero-extras and rev2 extras rows validate through decodeStyleRecordV2Strict
 //     and stage unchanged (words 120..127 preserved); host-owned words
 //     115/116/118 still stripped, paint words 108..114/117/119 kept;
-//   - fail-closed: rev > 2 -> schema-rev-unsupported; invalid rev2 payload ->
+//   - fail-closed: rev > 3 -> schema-rev-unsupported; invalid rev2 payload ->
 //     rev2-payload-invalid (reserved extras flag bits, mixBlendMode / isolation
 //     / outlineStyle enum overflow, textGradient presence/ref mismatch); rev2
 //     on Core ABI 2 -> schema-rev-unsupported (never downgraded); rev1 on Core
@@ -442,9 +442,9 @@ test('M417 normalizeStyleRowForKernel rev2 acceptance: Core ABI 3 / 4 / 5 stage 
   assert.deepEqual([...stagedRev1V2.row.subarray(120, 128)], [0, 0, 0, 0, 0, 0, 0, 0]);
 });
 
-test('M417 normalizeStyleRowForKernel rev2 fail-closed: rev > 2, invalid rev2 payload, rev2 on Core ABI 2', () => {
-  // Schema rev > 2 is rejected (typed code + nodeId + schemaRev).
-  for (const rev of [3, 7, 0xffffffff]) {
+test('M417 normalizeStyleRowForKernel rev2 fail-closed: rev > 3, invalid rev2 payload, rev2 on Core ABI 2', () => {
+  // Schema rev > 3 is rejected (typed code + nodeId + schemaRev).
+  for (const rev of [4, 7, 0xffffffff]) {
     expectCoreError(
       () => normalizeStyleRowForKernel(syntheticRow({ 0: rev }), 3, 5),
       RENDER_PLAN_CORE_ERROR.STAGING_UNSUPPORTED_STYLE,

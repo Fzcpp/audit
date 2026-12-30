@@ -41,9 +41,10 @@
  * Extras-only fields with no v2 slot (backgroundClip) stay null; the rev2
  * words 126/127 payload supplies the rest (mixBlendMode, isolation,
  * textDecoration lines, selectionStyle, textGradient, radiusPercent /
- * radiusRaw, outlineStyle / outlineWidthPresent). The keyword defaults
- * mixBlendMode `normal` / isolation `auto` match `defaultNormalizedStyle`.
- * Extras records are never consulted on this path.
+ * radiusRaw, outlineStyle / outlineWidthPresent), and rev3 word 126 bit 20
+ * (M441/M447) supplies `backgroundClip: 'text'` (null when the bit is clear).
+ * The keyword defaults mixBlendMode `normal` / isolation `auto` match
+ * `defaultNormalizedStyle`. Extras records are never consulted on this path.
  * Legacy handles with no v2 equivalent are filled with the 0-based v2 side
  * row index (`rowId - 1`, null when the ref word is 0) so non-null handle
  * checks keep working without inventing a v1 side-table entry.
@@ -57,6 +58,7 @@ import {
 import {
   STYLE_RECORD_V2_SCHEMA_REV_V1,
   STYLE_RECORD_V2_SCHEMA_REV_V2,
+  STYLE_RECORD_V2_SCHEMA_REV_V3,
   STYLE_RECORD_V2_STRIDE_WORDS,
   STYLE_V2_ENUM,
   STYLE_V2_KIND,
@@ -1309,11 +1311,12 @@ function v2ShadowRowSplitStrict(row) {
 }
 
 /**
- * Map the decoded rev2 extras payload (words 126/127) onto normalized style
- * fields. `colors` supplies the row's paint words (`bgColor`, `color`,
+ * Map the decoded rev2/rev3 extras payload (words 126/127) onto normalized
+ * style fields. `colors` supplies the row's paint words (`bgColor`, `color`,
  * `radius`) so `selectionStyle` and `radiusRaw` mirror the record. A
- * zero-extras rev2 row yields the same defaults as rev1 (`mixBlendMode:
- * 'normal'`, `isolation: 'auto'`, rest null / false / 0).
+ * zero-extras rev2/rev3 row yields the same defaults as rev1 (`mixBlendMode:
+ * 'normal'`, `isolation: 'auto'`, rest null / false / 0). Rev3 word 126
+ * bit 20 (M441) decodes to `backgroundClipText` (false for rev0/rev1/rev2).
  */
 export function v2Rev2ExtrasStyleFields(decoded, tables, colors) {
   const fields = {
@@ -1330,8 +1333,11 @@ export function v2Rev2ExtrasStyleFields(decoded, tables, colors) {
     radiusPercent: 0,
     outlineStyle: null,
     outlineWidthPresent: false,
+    backgroundClipText: false,
   };
-  if (!decoded || decoded.schemaRev !== STYLE_RECORD_V2_SCHEMA_REV_V2) return fields;
+  if (!decoded
+    || (decoded.schemaRev !== STYLE_RECORD_V2_SCHEMA_REV_V2
+      && decoded.schemaRev !== STYLE_RECORD_V2_SCHEMA_REV_V3)) return fields;
   const deco = decoded.textDecoration;
   if (deco && deco.bits !== 0) {
     const lines = [];
@@ -1364,6 +1370,7 @@ export function v2Rev2ExtrasStyleFields(decoded, tables, colors) {
   }
   fields.outlineStyle = decoded.outlineStyleKeyword === undefined ? null : decoded.outlineStyleKeyword;
   fields.outlineWidthPresent = decoded.outlineWidthPresent === true;
+  fields.backgroundClipText = decoded.backgroundClipText === true;
   return fields;
 }
 
@@ -1412,10 +1419,13 @@ export function normalizeStyleRecordV2Only(v2ctxInput) {
   let rev1;
   try {
     const decodeOptions = {};
-    if (schemaRev === STYLE_RECORD_V2_SCHEMA_REV_V1 || schemaRev === STYLE_RECORD_V2_SCHEMA_REV_V2) {
+    if (schemaRev === STYLE_RECORD_V2_SCHEMA_REV_V1
+      || schemaRev === STYLE_RECORD_V2_SCHEMA_REV_V2
+      || schemaRev === STYLE_RECORD_V2_SCHEMA_REV_V3) {
       decodeOptions.expectedTransformPctFlags = expectedTransformPctFlags;
     }
-    if (schemaRev === STYLE_RECORD_V2_SCHEMA_REV_V2 && tables && Array.isArray(tables.gradients)) {
+    if ((schemaRev === STYLE_RECORD_V2_SCHEMA_REV_V2 || schemaRev === STYLE_RECORD_V2_SCHEMA_REV_V3)
+      && tables && Array.isArray(tables.gradients)) {
       decodeOptions.gradientRegistrySize = tables.gradients.length;
     }
     rev1 = decodeStyleRecordV2Strict(
@@ -1936,7 +1946,7 @@ export function normalizeStyleRecordV2Only(v2ctxInput) {
     fontVariantNumeric,
     animation,
     transition,
-    backgroundClip: null,
+    backgroundClip: rev2Extras.backgroundClipText ? 'text' : null,
     textFillColor,
     textStroke,
     textOverflow: rev1.textOverflowKeyword,
@@ -1950,9 +1960,9 @@ export function normalizeStyleRecordV2Only(v2ctxInput) {
     textAlign,
     textTransform: TEXT_TRANSFORM_NAMES[textTransformCode],
   };
-  // Rev2-only extras fields with no legacy counterpart are attached only
-  // when the payload carries a non-default value, so zero-extras rev2 rows
-  // and all rev1 rows stay shape-identical to the legacy oracle.
+  // Rev2/rev3-only extras fields with no legacy counterpart are attached only
+  // when the payload carries a non-default value, so zero-extras rev2/rev3
+  // rows and all rev1 rows stay shape-identical to the legacy oracle.
   if (rev2Extras.radiusPercent !== 0) style.radiusPercent = rev2Extras.radiusPercent;
   if (rev2Extras.outlineStyle !== null) style.outlineStyle = rev2Extras.outlineStyle;
   if (rev2Extras.outlineWidthPresent) style.outlineWidthPresent = true;

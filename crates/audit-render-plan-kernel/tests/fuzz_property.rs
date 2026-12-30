@@ -469,8 +469,9 @@ fn fuzz_style_decode_classifies_errors_and_upholds_invariants() {
 #[test]
 fn style_decode_edge_cases_fail_closed() {
     // schema rev: rev 0 only without abi-v3; under abi-v3 rev 1 (words
-    // 120..125 payload) and rev 2 (M369 extras pack words 126/127) are
-    // accepted while rev >= 3 and rev1 words 126/127 fail.
+    // 120..125 payload), rev 2 (M369 extras pack words 126/127) and rev 3
+    // (M441 extras pack + word 126 bit 20 background-clip:text) are accepted
+    // while rev >= 4 and rev1 words 126/127 fail.
     let mut row = valid_style_row();
     row[0] = 1;
     #[cfg(not(feature = "abi-v3"))]
@@ -485,9 +486,20 @@ fn style_decode_edge_cases_fail_closed() {
         bad_rev2[0] = 2;
         bad_rev2[126] = 1 << 20;
         assert_eq!(decode_style(&bad_rev2), Err(StyleError::Protocol), "rev2 reserved extras bit");
+        let mut rev3 = valid_style_row();
+        rev3[0] = 3;
+        rev3[126] = 1 << 20;
+        assert!(decode_style(&rev3).is_ok(), "rev3 accepted under abi-v3 (background-clip:text bit)");
+        let mut bad_rev3 = valid_style_row();
+        bad_rev3[0] = 3;
+        bad_rev3[126] = 1 << 21;
+        assert_eq!(decode_style(&bad_rev3), Err(StyleError::Protocol), "rev3 reserved extras bit");
         let mut rev_max = valid_style_row();
         rev_max[0] = u32::MAX;
         assert_eq!(decode_style(&rev_max), Err(StyleError::Protocol));
+        let mut rev4 = valid_style_row();
+        rev4[0] = 4;
+        assert_eq!(decode_style(&rev4), Err(StyleError::Protocol), "rev4 rejected");
         for w in [126usize, 127] {
             let mut rev1 = valid_style_row();
             rev1[0] = 1;
@@ -516,6 +528,12 @@ fn style_decode_edge_cases_fail_closed() {
     assert_eq!(decode_z_index(&zrow), Err(StyleError::Protocol));
     let mut zrow = valid_style_row();
     zrow[0] = 3;
+    #[cfg(feature = "abi-v3")]
+    assert_eq!(decode_z_index(&zrow), Ok(0));
+    #[cfg(not(feature = "abi-v3"))]
+    assert_eq!(decode_z_index(&zrow), Err(StyleError::Protocol));
+    let mut zrow = valid_style_row();
+    zrow[0] = 4;
     assert_eq!(decode_z_index(&zrow), Err(StyleError::Protocol));
     // display > 14 -> unknown enum 14
     let mut row = valid_style_row();

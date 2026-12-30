@@ -14,6 +14,12 @@
 //! `shadow_ref` / `background_layers_ref`; the remaining SideRef words
 //! (111..119 minus the consumed ones) are reported as an unsupported feature
 //! for the slicing contract (the caller decides when to fail closed).
+//!
+//! Schema rev 2 (M369) words 126/127 carry the extras pack (mixBlendMode /
+//! isolation / text-decoration / selection / textGradient / radiusPercent /
+//! outline); schema rev 3 (M441) keeps that exact payload and assigns word
+//! 126 bit 20 to `background-clip: text` (`background_clip_text`). Both are
+//! decoded only under Cargo feature `abi-v3`.
 
 use crate::{clamp01, f32_bits_to_f64, finite_or};
 
@@ -52,11 +58,14 @@ pub const WORD_SIDE_REF_LAST: usize = 119;
 pub const WORD_RESERVED_FIRST: usize = 120;
 /// StyleRecord v2 schema rev 0 (legacy) / rev 1 (M112 extension words
 /// 120..125) / rev 2 (M369 W3.5 S4b: rev1 payload + extras pack words
-/// 126/127). Rev 1/rev 2 are accepted only under Cargo feature `abi-v3`;
-/// v1/v2 artifacts keep rejecting any rev non-zero record byte-identically.
+/// 126/127) / rev 3 (M441: rev2 payload + word 126 bit 20
+/// `background-clip: text`). Rev 1/rev 2/rev 3 are accepted only under Cargo
+/// feature `abi-v3`; v1/v2 artifacts keep rejecting any rev non-zero record
+/// byte-identically.
 pub const SCHEMA_REV_0: u32 = 0;
 pub const SCHEMA_REV_1: u32 = 1;
 pub const SCHEMA_REV_2: u32 = 2;
+pub const SCHEMA_REV_3: u32 = 3;
 /// First word after the rev1 extension payload (words 120..125) that stays
 /// reserved and must be zero in rev 0 and rev 1 records (rev 2 uses 126/127).
 pub const WORD_RESERVED_REV1_FIRST: usize = 126;
@@ -81,7 +90,14 @@ pub const EXTRAS_OUTLINE_STYLE_SHIFT: u32 = 15;
 pub const EXTRAS_OUTLINE_STYLE_MASK: u32 = 0xf;
 pub const EXTRAS_OUTLINE_WIDTH_PRESENT_SHIFT: u32 = 19;
 pub const EXTRAS_OUTLINE_WIDTH_PRESENT_BIT: u32 = 1 << 19;
+/// Rev2 word 126 known mask (bits 20..31 reserved zero).
 pub const EXTRAS_FLAGS_KNOWN_MASK: u32 = 0xfffff;
+/// Rev3 word 126 bit 20 (M441): the node's own effective `background-clip` is
+/// the single keyword `text`. Bits 21..31 stay reserved zero.
+pub const EXTRAS_BACKGROUND_CLIP_TEXT_SHIFT: u32 = 20;
+pub const EXTRAS_BACKGROUND_CLIP_TEXT_BIT: u32 = 1 << 20;
+/// Rev3 word 126 known mask: the rev2 mask plus bit 20.
+pub const EXTRAS_FLAGS_KNOWN_MASK_V3: u32 = 0x1fffff;
 /// Rev2 enum maxima (mixBlendMode 0..16, isolation 0..1, outlineStyle 0..9).
 pub const BLEND_CODE_MAX: u32 = 16;
 pub const ISOLATION_CODE_MAX: u32 = 1;
@@ -210,6 +226,9 @@ pub struct DecodedStyle {
     pub outline_style: u32,
     /// Rev2 word 126 outline width-present marker bit.
     pub outline_width_present: bool,
+    /// Rev3 word 126 bit 20: the node's own effective `background-clip` is the
+    /// single keyword `text` (false for rev0/rev1/rev2).
+    pub background_clip_text: bool,
 }
 
 fn decode_enum(row: &[u32], word: usize, max_code: u32) -> Result<u32, StyleError> {
@@ -276,20 +295,23 @@ pub fn decode_style(row: &[u32]) -> Result<DecodedStyle, StyleError> {
     }
     #[cfg(feature = "abi-v3")]
     validate_schema_and_reserved(row)?;
-    let (mix_blend_mode, isolation, text_decoration_bits, selection_style, text_gradient_ref, radius_percent, outline_style, outline_width_present) =
-        if row[WORD_SCHEMA_REV] == SCHEMA_REV_2 {
+    let (mix_blend_mode, isolation, text_decoration_bits, selection_style, text_gradient_ref, radius_percent, outline_style, outline_width_present, background_clip_text) =
+        if row[WORD_SCHEMA_REV] == SCHEMA_REV_2 || row[WORD_SCHEMA_REV] == SCHEMA_REV_3 {
+            let flags = row[WORD_EXTRAS_FLAGS];
             (
-                (row[WORD_EXTRAS_FLAGS] >> EXTRAS_MIX_BLEND_SHIFT) & EXTRAS_MIX_BLEND_MASK,
-                (row[WORD_EXTRAS_FLAGS] >> EXTRAS_ISOLATION_SHIFT) & EXTRAS_ISOLATION_MASK,
-                (row[WORD_EXTRAS_FLAGS] >> EXTRAS_TEXT_DECORATION_SHIFT) & EXTRAS_TEXT_DECORATION_MASK,
-                (row[WORD_EXTRAS_FLAGS] & EXTRAS_SELECTION_STYLE_BIT) != 0,
+                (flags >> EXTRAS_MIX_BLEND_SHIFT) & EXTRAS_MIX_BLEND_MASK,
+                (flags >> EXTRAS_ISOLATION_SHIFT) & EXTRAS_ISOLATION_MASK,
+                (flags >> EXTRAS_TEXT_DECORATION_SHIFT) & EXTRAS_TEXT_DECORATION_MASK,
+                (flags & EXTRAS_SELECTION_STYLE_BIT) != 0,
                 row[WORD_EXTRAS_REF],
-                (row[WORD_EXTRAS_FLAGS] >> EXTRAS_RADIUS_PERCENT_SHIFT) & EXTRAS_RADIUS_PERCENT_MASK,
-                (row[WORD_EXTRAS_FLAGS] >> EXTRAS_OUTLINE_STYLE_SHIFT) & EXTRAS_OUTLINE_STYLE_MASK,
-                (row[WORD_EXTRAS_FLAGS] & EXTRAS_OUTLINE_WIDTH_PRESENT_BIT) != 0,
+                (flags >> EXTRAS_RADIUS_PERCENT_SHIFT) & EXTRAS_RADIUS_PERCENT_MASK,
+                (flags >> EXTRAS_OUTLINE_STYLE_SHIFT) & EXTRAS_OUTLINE_STYLE_MASK,
+                (flags & EXTRAS_OUTLINE_WIDTH_PRESENT_BIT) != 0,
+                row[WORD_SCHEMA_REV] == SCHEMA_REV_3
+                    && (flags & EXTRAS_BACKGROUND_CLIP_TEXT_BIT) != 0,
             )
         } else {
-            (0, 0, 0, false, 0, 0, 0, false)
+            (0, 0, 0, false, 0, 0, 0, false, false)
         };
 
     let display_code = decode_enum(row, WORD_DISPLAY, 14)?;
@@ -510,6 +532,7 @@ pub fn decode_style(row: &[u32]) -> Result<DecodedStyle, StyleError> {
         radius_percent,
         outline_style,
         outline_width_present,
+        background_clip_text,
     })
 }
 
@@ -532,18 +555,21 @@ pub fn decode_z_index(row: &[u32]) -> Result<i32, StyleError> {
     }
 }
 
-/// Under `abi-v3` (M243/M369) schema rev 0 keeps the legacy reserved-word rule
-/// (all of words 120..127 zero), rev 1 accepts the M112 extension payload in
-/// words 120..125 while still requiring reserved words 126/127 to be zero,
-/// and rev 2 (M369 W3.5 S4b) keeps the rev1 payload and decodes the extras
-/// pack in words 126/127 fail-closed: reserved bits 20..31 zero, mixBlendMode
+/// Under `abi-v3` (M243/M369/M441) schema rev 0 keeps the legacy reserved-word
+/// rule (all of words 120..127 zero), rev 1 accepts the M112 extension payload
+/// in words 120..125 while still requiring reserved words 126/127 to be zero,
+/// rev 2 (M369 W3.5 S4b) keeps the rev1 payload and decodes the extras pack
+/// in words 126/127 fail-closed: reserved bits 20..31 zero, mixBlendMode
 /// 0..16, isolation 0..1, outlineStyle 0..9, and the textGradient presence
 /// bit must equal (word 127 != 0) (matching
-/// `crates/audit-style-kernel/src/rev1.rs` and the JS contract decoder). Any
-/// other schema rev fails closed as a protocol error; rev1 payload words
-/// 120..125 are not consumed by the render slice (no silent reinterpretation),
-/// rev2 extras words are surfaced on `DecodedStyle` without changing plan
-/// output.
+/// `crates/audit-style-kernel/src/rev1.rs` and the JS contract decoder), and
+/// rev 3 (M441) keeps the exact rev2 payload rules while assigning word 126
+/// bit 20 to the node's own effective `background-clip: text` flag (bits
+/// 21..31 stay reserved zero, known mask `EXTRAS_FLAGS_KNOWN_MASK_V3`;
+/// rev2 still rejects bit 20). Any other schema rev fails closed as a
+/// protocol error; rev1 payload words 120..125 are not consumed by the
+/// render slice (no silent reinterpretation), rev2/rev3 extras words are
+/// surfaced on `DecodedStyle` without changing plan output.
 #[cfg(feature = "abi-v3")]
 fn validate_schema_and_reserved(row: &[u32]) -> Result<(), StyleError> {
     match row[WORD_SCHEMA_REV] {
@@ -563,33 +589,39 @@ fn validate_schema_and_reserved(row: &[u32]) -> Result<(), StyleError> {
             }
             Ok(())
         }
-        SCHEMA_REV_2 => {
-            let flags = row[WORD_EXTRAS_FLAGS];
-            if (flags & !EXTRAS_FLAGS_KNOWN_MASK) != 0 {
-                return Err(StyleError::Protocol);
-            }
-            if ((flags >> EXTRAS_MIX_BLEND_SHIFT) & EXTRAS_MIX_BLEND_MASK) > BLEND_CODE_MAX {
-                return Err(StyleError::Protocol);
-            }
-            if ((flags >> EXTRAS_ISOLATION_SHIFT) & EXTRAS_ISOLATION_MASK) > ISOLATION_CODE_MAX {
-                return Err(StyleError::Protocol);
-            }
-            if ((flags >> EXTRAS_OUTLINE_STYLE_SHIFT) & EXTRAS_OUTLINE_STYLE_MASK) > OUTLINE_STYLE_MAX {
-                return Err(StyleError::Protocol);
-            }
-            let gradient_present = (flags & EXTRAS_TEXT_GRADIENT_BIT) != 0;
-            if gradient_present != (row[WORD_EXTRAS_REF] != 0) {
-                return Err(StyleError::Protocol);
-            }
-            Ok(())
-        }
+        SCHEMA_REV_2 => validate_rev2_extras(row, EXTRAS_FLAGS_KNOWN_MASK),
+        SCHEMA_REV_3 => validate_rev2_extras(row, EXTRAS_FLAGS_KNOWN_MASK_V3),
         _ => Err(StyleError::Protocol),
     }
 }
 
+/// Shared rev2/rev3 word 126/127 extras validation: the only difference is
+/// the known-bit mask (`0xfffff` for rev2, `0x1fffff` for rev3).
+#[cfg(feature = "abi-v3")]
+fn validate_rev2_extras(row: &[u32], known_mask: u32) -> Result<(), StyleError> {
+    let flags = row[WORD_EXTRAS_FLAGS];
+    if (flags & !known_mask) != 0 {
+        return Err(StyleError::Protocol);
+    }
+    if ((flags >> EXTRAS_MIX_BLEND_SHIFT) & EXTRAS_MIX_BLEND_MASK) > BLEND_CODE_MAX {
+        return Err(StyleError::Protocol);
+    }
+    if ((flags >> EXTRAS_ISOLATION_SHIFT) & EXTRAS_ISOLATION_MASK) > ISOLATION_CODE_MAX {
+        return Err(StyleError::Protocol);
+    }
+    if ((flags >> EXTRAS_OUTLINE_STYLE_SHIFT) & EXTRAS_OUTLINE_STYLE_MASK) > OUTLINE_STYLE_MAX {
+        return Err(StyleError::Protocol);
+    }
+    let gradient_present = (flags & EXTRAS_TEXT_GRADIENT_BIT) != 0;
+    if gradient_present != (row[WORD_EXTRAS_REF] != 0) {
+        return Err(StyleError::Protocol);
+    }
+    Ok(())
+}
+
 #[cfg(feature = "abi-v3")]
 fn schema_rev_supported(rev: u32) -> bool {
-    rev == SCHEMA_REV_0 || rev == SCHEMA_REV_1 || rev == SCHEMA_REV_2
+    rev == SCHEMA_REV_0 || rev == SCHEMA_REV_1 || rev == SCHEMA_REV_2 || rev == SCHEMA_REV_3
 }
 
 #[cfg(test)]
@@ -625,6 +657,11 @@ mod rev2_tests {
         let row = rev2_row();
         assert_eq!(decode_style(&row), Err(StyleError::Protocol));
         assert_eq!(decode_z_index(&row), Err(StyleError::Protocol));
+        let mut rev3 = rev2_row();
+        rev3[WORD_SCHEMA_REV] = SCHEMA_REV_3;
+        rev3[WORD_EXTRAS_FLAGS] |= EXTRAS_BACKGROUND_CLIP_TEXT_BIT;
+        assert_eq!(decode_style(&rev3), Err(StyleError::Protocol));
+        assert_eq!(decode_z_index(&rev3), Err(StyleError::Protocol));
     }
 
     #[cfg(feature = "abi-v3")]
@@ -695,12 +732,96 @@ mod rev2_tests {
 
         // Unknown schema revs still fail closed; rev1 still rejects 126/127.
         let mut bad = rev1_row();
-        bad[WORD_SCHEMA_REV] = 3;
+        bad[WORD_SCHEMA_REV] = 4;
         assert_eq!(decode_style(&bad), Err(StyleError::Protocol));
         for word in [126usize, 127] {
             let mut bad = rev1_row();
             bad[word] = 1;
             assert_eq!(decode_style(&bad), Err(StyleError::Protocol), "rev1 word {word}");
+        }
+    }
+
+    #[cfg(feature = "abi-v3")]
+    fn rev3_row() -> [u32; STYLE_V2_STRIDE_WORDS] {
+        let mut row = rev2_row();
+        row[WORD_SCHEMA_REV] = SCHEMA_REV_3;
+        row[WORD_EXTRAS_FLAGS] |= EXTRAS_BACKGROUND_CLIP_TEXT_BIT;
+        row
+    }
+
+    #[cfg(feature = "abi-v3")]
+    #[test]
+    fn rev3_rows_decode_background_clip_text_and_keep_rev2_fields() {
+        let rev2 = rev2_row();
+        let decoded_rev2 = decode_style(&rev2).expect("rev2 accepted");
+        assert!(!decoded_rev2.background_clip_text, "rev2 has no background-clip:text slot");
+
+        let decoded = decode_style(&rev3_row()).expect("rev3 accepted under abi-v3");
+        // Plan-visible rev0 fields stay identical to the same row with rev0/rev2.
+        assert_eq!(decoded.display_none, decoded_rev2.display_none);
+        assert_eq!(decoded.bg_color, decoded_rev2.bg_color);
+        assert_eq!(decoded.radius, decoded_rev2.radius);
+        assert_eq!(decoded.opacity, decoded_rev2.opacity);
+        // Rev2 extras slots keep their exact decoding on a rev3 row.
+        assert_eq!(decoded.mix_blend_mode, 1);
+        assert_eq!(decoded.isolation, 1);
+        assert_eq!(decoded.text_decoration_bits, 3);
+        assert!(decoded.selection_style);
+        assert_eq!(decoded.text_gradient_ref, 3);
+        assert_eq!(decoded.radius_percent, 0b0101);
+        assert_eq!(decoded.outline_style, 4);
+        assert!(decoded.outline_width_present);
+        assert!(decoded.background_clip_text, "rev3 bit 20 decodes background-clip:text");
+        // decode_z_index mirrors the rev3 schema gate.
+        assert_eq!(decode_z_index(&rev3_row()), Ok(0));
+
+        // All-zero rev3 payload is valid with the clip bit clear.
+        let mut empty = [0u32; STYLE_V2_STRIDE_WORDS];
+        empty[WORD_SCHEMA_REV] = SCHEMA_REV_3;
+        let decoded_empty = decode_style(&empty).expect("empty rev3 accepted");
+        assert_eq!(decoded_empty, decode_style(&[0u32; STYLE_V2_STRIDE_WORDS]).unwrap());
+        assert!(!decoded_empty.background_clip_text);
+    }
+
+    #[cfg(feature = "abi-v3")]
+    #[test]
+    fn rev3_rows_fail_closed_on_reserved_bits_enums_ref_mismatch_and_rev4() {
+        // rev2 still rejects bit 20 (its known mask stays 0xfffff).
+        let mut rev2_bit20 = rev2_row();
+        rev2_bit20[WORD_EXTRAS_FLAGS] |= EXTRAS_BACKGROUND_CLIP_TEXT_BIT;
+        assert_eq!(decode_style(&rev2_bit20), Err(StyleError::Protocol));
+
+        // rev3 rejects bits 21..31.
+        for bit in 21..32u32 {
+            let mut bad = rev3_row();
+            bad[WORD_EXTRAS_FLAGS] |= 1 << bit;
+            assert_eq!(decode_style(&bad), Err(StyleError::Protocol), "rev3 bit {bit}");
+        }
+        // rev3 keeps the rev2 enum ranges.
+        let mut bad = rev3_row();
+        bad[WORD_EXTRAS_FLAGS] = (bad[WORD_EXTRAS_FLAGS] & !EXTRAS_MIX_BLEND_MASK) | 17;
+        assert_eq!(decode_style(&bad), Err(StyleError::Protocol));
+        let mut bad = rev3_row();
+        bad[WORD_EXTRAS_FLAGS] = (bad[WORD_EXTRAS_FLAGS] & !(EXTRAS_ISOLATION_MASK << EXTRAS_ISOLATION_SHIFT))
+            | (2 << EXTRAS_ISOLATION_SHIFT);
+        assert_eq!(decode_style(&bad), Err(StyleError::Protocol));
+        let mut bad = rev3_row();
+        bad[WORD_EXTRAS_FLAGS] = (bad[WORD_EXTRAS_FLAGS] & !(EXTRAS_OUTLINE_STYLE_MASK << EXTRAS_OUTLINE_STYLE_SHIFT))
+            | (10 << EXTRAS_OUTLINE_STYLE_SHIFT);
+        assert_eq!(decode_style(&bad), Err(StyleError::Protocol));
+        // rev3 keeps the textGradient presence/ref cross-word rule.
+        let mut bad = rev3_row();
+        bad[WORD_EXTRAS_REF] = 0;
+        assert_eq!(decode_style(&bad), Err(StyleError::Protocol));
+        let mut bad = rev3_row();
+        bad[WORD_EXTRAS_FLAGS] &= !EXTRAS_TEXT_GRADIENT_BIT;
+        assert_eq!(decode_style(&bad), Err(StyleError::Protocol));
+        // rev4+ fails closed in both decode paths.
+        for rev in [4u32, u32::MAX] {
+            let mut bad = rev3_row();
+            bad[WORD_SCHEMA_REV] = rev;
+            assert_eq!(decode_style(&bad), Err(StyleError::Protocol), "rev {rev}");
+            assert_eq!(decode_z_index(&bad), Err(StyleError::Protocol), "rev {rev} z-index");
         }
     }
 }

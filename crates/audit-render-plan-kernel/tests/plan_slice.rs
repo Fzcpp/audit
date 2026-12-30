@@ -268,8 +268,9 @@ fn style_decode_defaults_and_paint_words() {
 
     // schema rev / reserved words: rev 0 requires words 120..127 zero; rev 1
     // (words 120..125 payload) is accepted only under Cargo feature `abi-v3`;
-    // rev 2 (M369 extras pack words 126/127) is accepted under `abi-v3` while
-    // rev >= 3 and rev1 reserved words 126/127 stay protocol errors.
+    // rev 2 (M369 extras pack words 126/127) and rev 3 (M441 extras pack +
+    // word 126 bit 20 background-clip:text) are accepted under `abi-v3` while
+    // rev >= 4 and rev1 reserved words 126/127 stay protocol errors.
     let mut bad = style_row();
     bad[0] = 1;
     #[cfg(not(feature = "abi-v3"))]
@@ -284,6 +285,13 @@ fn style_decode_defaults_and_paint_words() {
         bad_rev2[0] = 2;
         bad_rev2[126] = 1 << 20;
         assert_eq!(decode_style(&bad_rev2), Err(StyleError::Protocol), "rev2 reserved extras bit");
+        let mut rev3 = style_row();
+        rev3[0] = 3;
+        rev3[126] = 1 << 20;
+        assert!(decode_style(&rev3).is_ok(), "rev3 accepted under abi-v3 (background-clip:text bit)");
+        let mut rev4 = style_row();
+        rev4[0] = 4;
+        assert_eq!(decode_style(&rev4), Err(StyleError::Protocol), "rev4 rejected");
         for w in 120..126 {
             let mut rev1 = style_row();
             rev1[0] = 1;
@@ -759,12 +767,20 @@ fn unsupported_side_ref_and_protocol_errors_fail_closed() {
         }
     );
 
-    // schema rev mismatch -> protocol error (rev 2 is accepted under abi-v3;
-    // rev 3 is an unknown schema revision)
+    // schema rev mismatch -> protocol error (rev 2 and rev 3 are accepted under
+    // abi-v3; rev 4 is an unknown schema revision in every profile)
     let mut bad = styles[0].clone();
-    bad[0] = 3;
+    bad[0] = 4;
     let err = build(&nodes, &[1], &[bad, styles[1].clone()], &[], &[]).unwrap_err();
     assert_eq!(err, PlanError::Protocol("style-record-invalid"));
+    #[cfg(feature = "abi-v3")]
+    {
+        let mut rev3 = styles[0].clone();
+        rev3[0] = 3;
+        rev3[126] = 1 << 20;
+        let ok_rev3 = build(&nodes, &[1], &[rev3, styles[1].clone()], &[], &[]).unwrap();
+        assert_eq!(ok_rev3.len(), 1, "rev3 row builds under abi-v3");
+    }
 
     // root parent must be -1
     let mut bad_nodes = nodes;
