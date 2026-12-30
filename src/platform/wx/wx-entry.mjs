@@ -21,6 +21,10 @@
 //    已移除），经注入的 createWxAirBoot（M1480：VirtualDocument +
 //    AirHostPlatform + canonical FontShaper wasm）在**同一 VirtualDocument**
 //    上启动真实运行时；与 Web 共用同一 AIR1 文档树契约与布局栈。
+//    M269：styleKernelMode / renderPlanMode（'js'|'kernel'）与
+//    renderPlanFallback（'js'|null）在读取分包资产前 fail-closed 校验
+//    （WX_ENTRY_INVALID_OPTIONS），合法值经 airOptions 原样转发给
+//    createWxAirBoot（未设置时键不出现，默认值不变）。
 // 5) 最小 L3 探针 runL3Probe：AIR1 容器/池校验 + 尽力触达 wasm/loadFont/canvas2d；
 //    无包内资产（wasmUrl/fontPath 未显式给出）时对应项 skipped，不凭空调用。
 //
@@ -86,6 +90,39 @@ export class WxEntryError extends Error {
 
 function isPlainObject(v) {
   return v !== null && typeof v === 'object' && !Array.isArray(v);
+}
+
+function describeKernelModeBootValue(value) {
+  try {
+    const json = JSON.stringify(value);
+    return json === undefined ? String(value) : json;
+  } catch (_stringifyError) {
+    return String(value);
+  }
+}
+
+// M269: style/render-plan kernel-mode boot options are validated fail-closed
+// before any package read; valid values are forwarded verbatim to
+// createWxAirBoot through the generic airOptions copy (unset keys stay absent).
+function validateKernelModeBootOptions(subName, bootOptions) {
+  const checkMode = (key) => {
+    const value = bootOptions[key];
+    if (value === undefined || value === null) return;
+    if (value === 'js' || value === 'kernel') return;
+    throw new WxEntryError(
+      `bootGame(${subName}): options.${key} must be 'js' or 'kernel' (received ${describeKernelModeBootValue(value)})`,
+      'WX_ENTRY_INVALID_OPTIONS',
+    );
+  };
+  checkMode('styleKernelMode');
+  checkMode('renderPlanMode');
+  const fallback = bootOptions.renderPlanFallback;
+  if (fallback !== undefined && fallback !== null && fallback !== 'js') {
+    throw new WxEntryError(
+      `bootGame(${subName}): options.renderPlanFallback only accepts 'js' (migration-only A/B escape hatch) or null (received ${describeKernelModeBootValue(fallback)})`,
+      'WX_ENTRY_INVALID_OPTIONS',
+    );
+  }
 }
 
 function normalizeRoot(root) {
@@ -485,6 +522,7 @@ export function createWxEntry(options = {}) {
     if (!loaded.has(subName)) {
       throw new WxEntryError(`bootGame: subpackage "${subName}" is not loaded yet (call loadSubpackage first)`, 'WX_ENTRY_SUBPACKAGE_NOT_LOADED');
     }
+    validateKernelModeBootOptions(subName, bootOptions);
     const createAirBoot = bootOptions.createAirBoot !== undefined && bootOptions.createAirBoot !== null
       ? bootOptions.createAirBoot
       : defaultCreateAirBoot;

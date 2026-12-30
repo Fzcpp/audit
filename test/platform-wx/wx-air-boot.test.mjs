@@ -1935,3 +1935,213 @@ test('M232/M256 injected core fails closed on retired v1/v2 exports, wrong ABI v
     );
   }
 });
+
+// ---------------------------------------------------------------------------
+// M269: kernel-mode options (styleKernelMode / renderPlanMode / renderPlanFallback)
+// ---------------------------------------------------------------------------
+test('M269 boot validation: invalid kernel-mode options fail closed INVALID_OPTIONS before host/wasm work', async () => {
+  const cases = [
+    ['styleKernelMode', ['wasm', 'JS', '', 1, 0, true, false, {}, []], /options\.styleKernelMode must be 'js' or 'kernel'/],
+    ['renderPlanMode', ['wasm', 'JS', '', 1, 0, true, false, {}, []], /options\.renderPlanMode must be 'js' or 'kernel'/],
+    ['renderPlanFallback', ['kernel', 'JS', '', 1, 0, true, false, {}, []], /options\.renderPlanFallback only accepts 'js'/],
+  ];
+  for (const [key, values, pattern] of cases) {
+    for (const value of values) {
+      const mock = createMockWx();
+      await assert.rejects(
+        rawCreateWxAirBoot({
+          wx: mock.wx,
+          screenCanvas: mock.state.screenCanvas,
+          html: UI_HTML,
+          [key]: value,
+        }),
+        (e) => e instanceof WxAirBootError
+          && e.code === WX_AIR_BOOT_ERROR_CODES.INVALID_OPTIONS
+          && pattern.test(e.message),
+        `${key}=${JSON.stringify(value)}`,
+      );
+      assert.equal(mock.state.wasmCalls.length, 0, `${key} invalid value must not instantiate wasm`);
+      assert.equal(liveTouchListeners(mock.state), 0, `${key} invalid value must not subscribe touch`);
+      assert.equal(mock.state.resizeHandlers.length, 0, `${key} invalid value must not subscribe resize`);
+    }
+  }
+});
+
+test('M269 boot default fingerprint: unset kernel-mode options equal explicit js/null defaults', async () => {
+  const run = async (extra) => {
+    const mock = createMockWx();
+    const boot = await createWxAirBoot({
+      wx: mock.wx,
+      screenCanvas: mock.state.screenCanvas,
+      html: UI_HTML,
+      fontFaces: { TestSans: TTF },
+      fontFamily: 'TestSans',
+      ...extra,
+    });
+    try {
+      const frame = boot.renderFrame(16);
+      const stats = boot.assembly.getStats();
+      return {
+        styleKernelMode: boot.assembly.styleKernelMode,
+        styleKernelFacade: boot.assembly.styleKernelFacade,
+        renderPlanMode: boot.assembly.renderPlanMode,
+        runtimeRenderPlanMode: boot.assembly.runtime.renderPlanMode,
+        renderPlanFallback: boot.assembly.renderPlanFallback,
+        runtimeRenderPlanFallback: boot.assembly.runtime.renderPlanFallback,
+        frame: {
+          rendered: frame.rendered,
+          instanceCount: frame.instanceCount,
+          drawCalls: frame.drawCalls,
+          drawnBoxes: frame.drawnBoxes,
+          drawnTextRuns: frame.drawnTextRuns,
+          drawnGlyphs: frame.drawnGlyphs,
+        },
+        planBuilds: stats.planBuilds,
+        kernelPlanBuilds: stats.kernelPlanBuilds,
+        kernelFallbacks: stats.kernelFallbacks,
+      };
+    } finally {
+      boot.dispose();
+    }
+  };
+
+  const unset = await run({});
+  assert.equal(unset.styleKernelMode, 'js');
+  assert.equal(unset.styleKernelFacade, null);
+  assert.equal(unset.renderPlanMode, 'js');
+  assert.equal(unset.runtimeRenderPlanMode, 'js');
+  assert.equal(unset.renderPlanFallback, null);
+  assert.equal(unset.runtimeRenderPlanFallback, null);
+  assert.equal(unset.frame.rendered, true);
+  assert.equal(unset.kernelPlanBuilds, 0);
+  assert.equal(unset.planBuilds, 1, 'default frame uses the pure-JS render plan');
+
+  const explicit = await run({ styleKernelMode: 'js', renderPlanMode: 'js', renderPlanFallback: null });
+  assert.deepEqual(explicit, unset, 'explicit js/null defaults match the unset default fingerprint');
+
+  const nulls = await run({ styleKernelMode: null, renderPlanMode: null, renderPlanFallback: null });
+  assert.deepEqual(nulls, unset, 'null kernel-mode options normalize to the same default fingerprint');
+});
+
+test('M269 boot kernel modes: styleKernelMode=kernel and renderPlanMode=kernel reach the assembly and resolve the unified core', async () => {
+  const renderMock = createMockWx();
+  const renderBoot = await createWxAirBoot({
+    wx: renderMock.wx,
+    screenCanvas: renderMock.state.screenCanvas,
+    html: UI_HTML,
+    fontFaces: { TestSans: TTF },
+    fontFamily: 'TestSans',
+    renderPlanMode: 'kernel',
+    renderPlanFallback: 'js',
+  });
+  try {
+    assert.equal(renderBoot.assembly.renderPlanMode, 'kernel');
+    assert.equal(renderBoot.assembly.runtime.renderPlanMode, 'kernel');
+    assert.equal(renderBoot.assembly.renderPlanFallback, 'js');
+    assert.equal(renderBoot.assembly.runtime.renderPlanFallback, 'js');
+    assert.equal(renderBoot.assembly.styleKernelMode, 'js');
+    const frame = renderBoot.renderFrame(16);
+    assert.equal(frame.rendered, true, JSON.stringify(frame));
+    assert.ok(frame.drawCalls >= 1, 'kernel-mode frame submitted WebGL2 draws');
+    const stats = renderBoot.assembly.getStats();
+    assert.equal(stats.kernelPlanBuilds, 1, 'render plan built through the kernel adapter');
+    assert.equal(stats.kernelFallbacks, 0, 'no silent JS fallback');
+    assert.equal(stats.planBuilds, 1);
+  } finally {
+    renderBoot.dispose();
+  }
+
+  const styleMock = createMockWx();
+  const styleBoot = await createWxAirBoot({
+    wx: styleMock.wx,
+    screenCanvas: styleMock.state.screenCanvas,
+    html: UI_HTML,
+    fontFaces: { TestSans: TTF },
+    fontFamily: 'TestSans',
+    styleKernelMode: 'kernel',
+  });
+  try {
+    assert.equal(styleBoot.assembly.styleKernelMode, 'kernel');
+    assert.ok(styleBoot.assembly.styleKernelFacade, 'style kernel facade built from the unified core binding');
+    assert.equal(styleBoot.assembly.styleResolver.styleKernelMode, 'kernel');
+    assert.equal(styleBoot.assembly.renderPlanMode, 'js');
+    assert.throws(
+      () => styleBoot.renderFrame(16),
+      (err) => err && err.code === 'AIR_ASSEMBLY_RUNTIME_FAILED' && /styleKernelMode: 'kernel'/.test(err.message),
+      'kernel style mode still fails closed on the render frame path',
+    );
+  } finally {
+    styleBoot.dispose();
+  }
+});
+
+test('M269 bootGame -> real createWxAirBoot -> assembly: kernel-mode options forward end-to-end, defaults stay absent', async () => {
+  const setupEntry = () => {
+    const mock = createMockWx();
+    mock.wx.loadSubpackage = (request) => {
+      if (request && typeof request.success === 'function') request.success({});
+    };
+    const bakedRules = bakeCssTextsToPrecompiledTable([UI_CSS_TEXT]);
+    mock.state.files.set('games/audit-smoke/template.html', new Uint8Array(Buffer.from(UI_HTML, 'utf8')));
+    mock.state.files.set('games/audit-smoke/rules.apr1', new Uint8Array(bakedRules.bytes));
+    mock.state.files.set('games/audit-smoke/keyframes.json', new Uint8Array(Buffer.from(JSON.stringify({
+      format: 'audit-wx-keyframes/1',
+      version: 1,
+      sourceCssSha256: bakedRules.sourceCssSha256,
+      keyframes: bakedRules.keyframes,
+    }), 'utf8')));
+    mock.state.files.set('games/audit-smoke/font.faf1', new Uint8Array(TEST_FONT_ASSET_BYTES));
+    const entry = createWxEntry({
+      wx: mock.wx,
+      subpackages: [{ name: 'audit-smoke', root: 'games/audit-smoke' }],
+      createAirBoot: rawCreateWxAirBoot,
+    });
+    return { mock, entry };
+  };
+
+  const { mock, entry } = setupEntry();
+  await entry.loadSubpackage('audit-smoke');
+
+  const defaults = await entry.bootGame('audit-smoke', {
+    screenCanvas: mock.state.screenCanvas,
+    fontFamily: 'TestSans',
+  });
+  try {
+    assert.equal(defaults.assembly.styleKernelMode, 'js');
+    assert.equal(defaults.assembly.renderPlanMode, 'js');
+    assert.equal(defaults.assembly.renderPlanFallback, null);
+  } finally {
+    defaults.dispose();
+  }
+
+  const kernel = await entry.bootGame('audit-smoke', {
+    screenCanvas: mock.state.screenCanvas,
+    fontFamily: 'TestSans',
+    renderPlanMode: 'kernel',
+    renderPlanFallback: 'js',
+  });
+  try {
+    assert.equal(kernel.assembly.styleKernelMode, 'js');
+    assert.equal(kernel.assembly.renderPlanMode, 'kernel');
+    assert.equal(kernel.assembly.runtime.renderPlanMode, 'kernel');
+    assert.equal(kernel.assembly.renderPlanFallback, 'js');
+    const frame = kernel.renderFrame(16);
+    assert.equal(frame.rendered, true, JSON.stringify(frame));
+    assert.ok(frame.drawCalls >= 1);
+    assert.equal(kernel.assembly.getStats().kernelPlanBuilds, 1);
+  } finally {
+    kernel.dispose();
+  }
+
+  const style = await entry.bootGame('audit-smoke', {
+    screenCanvas: mock.state.screenCanvas,
+    fontFamily: 'TestSans',
+    styleKernelMode: 'kernel',
+  });
+  try {
+    assert.equal(style.assembly.styleKernelMode, 'kernel');
+    assert.ok(style.assembly.styleKernelFacade);
+  } finally {
+    style.dispose();
+  }
+});

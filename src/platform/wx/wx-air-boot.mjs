@@ -48,6 +48,13 @@
  *     only through the caller-supplied synchronous native callback
  *     `options.runGameScripts({ window, document, platform })`; the boot never
  *     compiles script strings itself.
+ *   - Kernel modes (M269): `options.styleKernelMode` / `options.renderPlanMode`
+ *     accept `'js'` (default) or `'kernel'` (opt-in); `options.renderPlanFallback`
+ *     accepts `'js'` (migration-only A/B escape hatch) or null (default off).
+ *     Invalid values fail closed with `WX_AIR_BOOT_INVALID_OPTIONS` before any
+ *     host/wasm work; valid values are forwarded verbatim to the assembly via
+ *     `ASSEMBLY_OPTION_KEYS`, and unset keys stay absent so the default
+ *     assembly/runtime path is unchanged.
  *
  * Evidence layer: L1-static-host-shim (pure Node mocks; not run on L3/L4).
  */
@@ -212,6 +219,11 @@ const ASSEMBLY_OPTION_KEYS = Object.freeze([
   'defaultFontStyle',
   'faceIndex',
   'fontBytes',
+  // M269: kernel-mode plumbing forwarded verbatim (validated above; unset
+  // keys stay absent so the assembly defaults are unchanged).
+  'styleKernelMode',
+  'renderPlanMode',
+  'renderPlanFallback',
 ]);
 
 const INPUT_BRIDGE_OPTION_KEYS = Object.freeze([
@@ -255,6 +267,33 @@ function errorMessage(error) {
 
 function optionError(message) {
   return new WxAirBootError(`createWxAirBoot: ${message}`, WX_AIR_BOOT_ERROR_CODES.INVALID_OPTIONS);
+}
+
+function describeKernelModeOptionValue(value) {
+  try {
+    const json = JSON.stringify(value);
+    return json === undefined ? String(value) : json;
+  } catch (_stringifyError) {
+    return String(value);
+  }
+}
+
+// M269: style/render-plan kernel-mode plumbing (mirrors the assembly option
+// contract). Defaults stay unchanged: undefined/null leave the assembly keys
+// absent; only explicit valid values are forwarded.
+function validateKernelModeOptions(options) {
+  if (options.styleKernelMode !== undefined && options.styleKernelMode !== null
+    && options.styleKernelMode !== 'js' && options.styleKernelMode !== 'kernel') {
+    throw optionError(`options.styleKernelMode must be 'js' or 'kernel' (received ${describeKernelModeOptionValue(options.styleKernelMode)})`);
+  }
+  if (options.renderPlanMode !== undefined && options.renderPlanMode !== null
+    && options.renderPlanMode !== 'js' && options.renderPlanMode !== 'kernel') {
+    throw optionError(`options.renderPlanMode must be 'js' or 'kernel' (received ${describeKernelModeOptionValue(options.renderPlanMode)})`);
+  }
+  if (options.renderPlanFallback !== undefined && options.renderPlanFallback !== null
+    && options.renderPlanFallback !== 'js') {
+    throw optionError(`options.renderPlanFallback only accepts 'js' (migration-only A/B escape hatch) or null (received ${describeKernelModeOptionValue(options.renderPlanFallback)})`);
+  }
 }
 
 function rejectCssTexts(raw) {
@@ -442,6 +481,7 @@ export async function createWxAirBoot(options = {}) {
       WX_AIR_BOOT_ERROR_CODES.WX_REQUIRED,
     );
   }
+  validateKernelModeOptions(options);
   if (options.runGameScripts !== undefined && typeof options.runGameScripts !== 'function') {
     throw optionError('options.runGameScripts must be a function when provided');
   }
