@@ -13,18 +13,23 @@
  * result plus packed buffers.
  *
  * Core binding validation (fail-closed, typed `RenderPlanCoreError`):
- *   - Core ABI version 2 or 3 (`air_core_abi_version()`), capability mask
+ *   - Core ABI version 2, 3 or 4 (`air_core_abi_version()`), capability mask
  *     validated through `capability-router.mjs` (`validateCapabilities`,
  *     `canUseCore`) with the render namespace bit (0x8) AND `CAP_RENDER_EXT`
  *     (0x800) set, shared memory (`exports.memory`) and the render kernel ABI
- *     version 3;
+ *     version 3. Core ABI 4 (M377) accepts the v4 known mask `0x7ffe` (bits
+ *     13/14 `CAP_RENDER_FILTERS_GROUPS` 0x2000 / `CAP_RENDER_RESOURCES`
+ *     0x4000 validated locally because the router profile list predates v4);
  *   - required render exports per profile: 43 v1 exports
  *     (`CORE_RENDER_EXPORTS`), 52 under Core ABI 2 (`CORE_RENDER_EXPORTS_V2`,
  *     includes `air_render_set_side_tables`, text-shadow, clip-table and draw
- *     map exports) and 55 under Core ABI 3 (`CORE_RENDER_EXPORTS_V3`, adds the
- *     three handoff segment consumers); Core ABI 2 requires 52, Core ABI 3
- *     requires 55 (the 43-export surface lacks RENDER_EXT and fails closed);
- *   - every stride probe matches the ABI v3 row layouts.
+ *     map exports) and 55 under Core ABI 3 / 4 (`CORE_RENDER_EXPORTS_V3`, adds
+ *     the three handoff segment consumers); Core ABI 2 requires 52, Core ABI
+ *     3 and 4 require the 55-export base (the 43-export surface lacks
+ *     RENDER_EXT and fails closed). The additive abi-v4 S2e exports (13) and
+ *     abi-v5 S2d exports (5) are feature-detected, never required;
+ *   - every stride probe matches the ABI v3 row layouts (plus the probed
+ *     S2e table strides when those exports are present).
  *
  * Staging normalization contract (documented, tested):
  *   - Host-owned side-ref words 115 (gridTracks), 116 (animations) and 118
@@ -45,7 +50,10 @@
  *     paint words 1..119 are untouched. Schema rev >= 2 fails closed.
  *   - Adapter pre-scan rejects features the kernel cannot see (typed codes):
  *     residual legacy paint fields not represented in the 128-word row —
- *     mix-blend-mode, isolation, outline / native form-control declarations
+ *     mix-blend-mode, isolation (only on kernels without the abi-v4 S2e
+ *     export surface — see the S2e contract below; with it the keywords are
+ *     validated and staged as blend rows instead), outline / native
+ *     form-control declarations
  *     (`STAGING_UNSUPPORTED_LEGACY_EXTRAS`), images / SVG resources
  *     (`STAGING_UNSUPPORTED_RESOURCE`; only on kernels without the abi-v5
  *     S2d export surface — see the S2d contract below), active
@@ -152,9 +160,10 @@
  *     selectionHighlights mirrors (documented in ABI.md "S2c").
  *
  * Output mapping (kernel -> runtime plan):
- *   - item role codes 1..10 map to the JS role names (`background`, `border`,
+ *   - item role codes 1..15 map to the JS role names (`background`, `border`,
  *     `glyph`, `gradient`, `shadow`, `backdrop-blur`, `filter`,
- *     `pseudo-content`, `text-decoration`, `selection`); items carry
+ *     `pseudo-content`, `text-decoration`, `selection`, `group-open`,
+ *     `group-close`, `background-image`, `image`, `svg`); items carry
  *     the kernel matrix (`item.matrix` from the item matrix table) and
  *     resolved `originPx` when non-zero; `textShadow` layers are reattached
  *     from the text-shadow table to glyph items (M296 S2i-0: rebuilt from the
@@ -223,6 +232,57 @@
  *     Image-item layer metadata (`layerIndex` / `layerCount`) is reattached
  *     to multi-layer items only (JS `layerMeta` is null for single layers).
  *
+ * M377 S2e filters / groups (kernel Cargo feature `abi-v4`, export
+ * feature-detection):
+ *   - Binding: when the bound core exports the 13 S2e entry points
+ *     (`air_render_set_blend`, group `_count` / `_ptr` / `_stride_floats`,
+ *     filter-state / filter-step / filter-function `_count` / `_ptr` /
+ *     `_stride_floats`) and the four stride probes report 12 / 8 / 4 / 12 the
+ *     adapter marks `s2eAvailable` and activates the S2e staging + decode
+ *     below. A partial surface (dist-v2 / dist-v3 cores, or an abi-v4 core
+ *     missing any of the 13 exports) keeps `s2eAvailable` false: the
+ *     mix-blend-mode / isolation pre-scan keeps failing closed with
+ *     `STAGING_UNSUPPORTED_LEGACY_EXTRAS` and the kernel's abi-v2/v3
+ *     feature 16/17/18/24 fail-closed codes stay in force.
+ *   - Blend staging: every build on a `s2eAvailable` core calls
+ *     `air_render_set_blend(handle, ptr, row_count)` after the tree is staged
+ *     (stride 2 u32 per tree node row: `[blendCode, isolationCode]`; row_count
+ *     0 clears stale session rows when every node is default). Per element /
+ *     pseudo node row the codes come from the normalized style fields
+ *     (`mixBlendMode` / `isolation`, already merged from explicit style +
+ *     box extras exactly like the JS oracle) — text rows stay `[0, 0]`,
+ *     `display: none` nodes skip validation and stay `[0, 0]` (JS `visit`
+ *     returns before `resolveBlendIsolationForStyle`). Keywords are validated
+ *     against the shared `LINEAR_BLEND_ID_BY_MODE` + `plus-lighter` table and
+ *     `classifyLayerBlendMode`; an unsupported mix-blend-mode / isolation
+ *     keyword fails closed pre-scan with `STAGING_UNSUPPORTED_BLEND`
+ *     (mirroring the JS oracle's `RenderContractError`).
+ *   - Decode: role codes 11 / 12 map to `group-open` / `group-close`
+ *     `LAYER_QUAD` markers; the group table (stride 12 f32: `[groupId, nodeId,
+ *     openItemIndex, closeItemIndex, itemStart, itemEnd, opacity, blendCode,
+ *     isolationCode, isolated, pseudoCode, flags]`) materializes `plan.groups`
+ *     (JS descriptor shape: `bounds`/`rect`/`radius`/optional `radiusY` from
+ *     the open marker row, `blendMode`/`mixBlendMode` from the code table,
+ *     `isolation`, `isolated`, optional `pseudo`) and reattaches `groupId` /
+ *     `groupBoundary` / `blendMode` / `mixBlendMode` / `isolation` /
+ *     `isolated` to both markers plus `itemStart` / `itemEnd` on the open
+ *     marker. The filter-state tables (state stride 8 f32, step stride 4 f32,
+ *     function stride 12 f32) rebuild the f64 `item.filterState` descriptor
+ *     and its `item.filter` alias through the shared JS `filterMatrixFor` /
+ *     `composeFilterMatrices` (functions `{name, value}` in authored order,
+ *     steps `{name, value, matrix, offset, alpha: 1}`, alpha folded from the
+ *     `opacity()` functions, `unsupported` = first-occurrence drop-shadow /
+ *     url then `chain>8`, `warnings` = `chain>8`, default scalar summaries) and
+ *     materialize the full JS-shaped `plan.filters` mirror (`blur`, `opacity`,
+ *     `filterAlpha`, `alpha`, `supported`, `needsOffscreenPass`, optional
+ *     `radiusY` / `pseudo`). On a non-S2e core the S2a fallback stays
+ *     (`filterAlpha` / `alpha` 1, `supported` true, `needsOffscreenPass` =
+ *     `blur > 0`, no `filterState`). Group markers and filter items are
+ *     excluded from the kernel draw map, so `drawPlan` remaps the draw items
+ *     and keeps `groups` / `filters` at full-plan indices like JS
+ *     `createDrawRenderPlan`. `plan.groups` / `plan.filters` stay full-plan
+ *     indices on `drawPlan`.
+ *
  * Core ABI v3 handoff segments: `buildFromSegments(input, segments)` (or
  * `buildPlan({ ...input, segments })`) consumes `STYLE_ROWS` (kind 1),
  * `STYLE_UST1` (kind 2) and `LAYOUT_TREE_LINKS` (11) + `LAYOUT_CHILDREN` (12)
@@ -270,6 +330,12 @@ import { decodeUst1 } from '../air-contracts/ust1-codec.mjs';
 import { legacyBackgroundLayersFromV2Row, styleV2MetaOf } from './style-record-v2-normalize.mjs';
 import { packUst1SideTables } from './anim-kernel-adapter.mjs';
 import { decodeOutputSideTables } from './anim-kernel-adapter.mjs';
+import { composeFilterMatrices, filterMatrixFor } from '../air-composite/filters.mjs';
+import {
+  LINEAR_BLEND_ID_BY_MODE,
+  LINEAR_BLEND_MODES,
+  classifyLayerBlendMode,
+} from '../air-composite/group-layer.mjs';
 import {
   AIR_PLAN_ANIMATION_META,
   AIR_PLAN_TRANSITION_META,
@@ -282,11 +348,25 @@ import {
 
 export const RENDER_PLAN_CORE_SCHEMA = 'render-plan-core/1';
 export const RENDER_PLAN_CORE_RENDER_ABI_VERSION = 3;
-export const RENDER_PLAN_CORE_SUPPORTED_CORE_ABI = Object.freeze([CORE_ABI_VERSION_V2, CORE_ABI_VERSION_V3]);
+export const RENDER_PLAN_CORE_CORE_ABI_VERSION_V4 = 4;
+export const RENDER_PLAN_CORE_SUPPORTED_CORE_ABI = Object.freeze([
+  CORE_ABI_VERSION_V2,
+  CORE_ABI_VERSION_V3,
+  RENDER_PLAN_CORE_CORE_ABI_VERSION_V4,
+]);
 export const RENDER_PLAN_CORE_CAPABILITY = Object.freeze({
   RENDER: CORE_CAP_V2.RENDER,
   RENDER_EXT: CORE_CAP_V2.RENDER_EXT,
   ARENA_HANDOFF: CORE_HANDOFF_CAPABILITY,
+});
+// Core ABI v4 capability bits (M367 / crates/audit-core ABI.md): bit 13
+// CAP_RENDER_FILTERS_GROUPS (S2e) and bit 14 CAP_RENDER_RESOURCES (S2d).
+// capability-router.mjs predates v4, so the adapter validates the v4 mask
+// locally against this known mask until the router profile accepts abi 4.
+export const RENDER_PLAN_CORE_CAPABILITY_V4 = Object.freeze({
+  RENDER_FILTERS_GROUPS: 0x2000,
+  RENDER_RESOURCES: 0x4000,
+  KNOWN_MASK: 0x7ffe,
 });
 export const RENDER_PLAN_CORE_REQUIRED_CAPABILITIES = Object.freeze(
   CORE_CAP_V2.RENDER | CORE_CAP_V2.RENDER_EXT,
@@ -336,6 +416,64 @@ export const RENDER_PLAN_CORE_S2D_EXPORTS = Object.freeze([
   'air_render_image_item_stride_floats',
 ]);
 export const OBJECT_FIT_NAME_BY_CODE = Object.freeze(['unset', 'fill', 'contain', 'cover', 'none', 'scale-down']);
+
+// M377 S2e (kernel Cargo feature `abi-v4`, export feature-detected): blend
+// input rows (`air_render_set_blend`, stride 2 u32 per tree node row), the
+// group descriptor table (stride 12 f32) and the filter-state / step /
+// function descriptor tables (strides 8 / 4 / 12 f32).
+export const BLEND_STRIDE_U32 = 2;
+export const GROUP_STRIDE_FLOATS = 12;
+export const FILTER_STATE_STRIDE_FLOATS = 8;
+export const FILTER_STEP_STRIDE_FLOATS = 4;
+export const FILTER_FUNCTION_STRIDE_FLOATS = 12;
+export const RENDER_PLAN_CORE_S2E_EXPORTS = Object.freeze([
+  'air_render_set_blend',
+  'air_render_group_count',
+  'air_render_group_ptr',
+  'air_render_group_stride_floats',
+  'air_render_filter_state_count',
+  'air_render_filter_state_ptr',
+  'air_render_filter_state_stride_floats',
+  'air_render_filter_step_count',
+  'air_render_filter_step_ptr',
+  'air_render_filter_step_stride_floats',
+  'air_render_filter_function_count',
+  'air_render_filter_function_ptr',
+  'air_render_filter_function_stride_floats',
+]);
+export const BLEND_CODE_BY_MODE = Object.freeze({
+  ...LINEAR_BLEND_ID_BY_MODE,
+  'plus-lighter': 16,
+});
+export const BLEND_MODE_BY_CODE = Object.freeze(
+  Object.fromEntries(Object.entries(BLEND_CODE_BY_MODE).map(([mode, code]) => [code, mode])),
+);
+export const ISOLATION_CODE_BY_KEYWORD = Object.freeze({ auto: 0, isolate: 1 });
+export const ISOLATION_KEYWORD_BY_CODE = Object.freeze(['auto', 'isolate']);
+export const FILTER_KIND_NAME_BY_CODE = Object.freeze({
+  1: 'blur',
+  2: 'brightness',
+  3: 'contrast',
+  4: 'grayscale',
+  5: 'invert',
+  6: 'opacity',
+  7: 'saturate',
+  8: 'sepia',
+  9: 'hue-rotate',
+  10: 'url',
+  11: 'drop-shadow',
+});
+export const FILTER_STATE_FLAG = Object.freeze({
+  SUPPORTED: 1 << 0,
+  TRUNCATED: 1 << 1,
+  HAS_COLOR_OPS: 1 << 2,
+  NEEDS_OFFSCREEN_PASS: 1 << 3,
+  HAS_DROP_SHADOW: 1 << 4,
+  HAS_URL: 1 << 5,
+  HAS_STEPS_WORK: 1 << 6,
+  HAS_ALPHA_WORK: 1 << 7,
+  HAS_BLUR_WORK: 1 << 8,
+});
 
 // M268 S2c: staged text metadata descriptor rows appended to the styles input
 // table (stride 128 u32 words, never referenced by a node `style_row`). The
@@ -503,6 +641,7 @@ export const RENDER_PLAN_CORE_ERROR = Object.freeze({
   KERNEL_UNKNOWN_STATUS: 'KERNEL_UNKNOWN_STATUS',
   STAGING_UNSUPPORTED_PSEUDO: 'STAGING_UNSUPPORTED_PSEUDO',
   STAGING_UNSUPPORTED_LEGACY_EXTRAS: 'STAGING_UNSUPPORTED_LEGACY_EXTRAS',
+  STAGING_UNSUPPORTED_BLEND: 'STAGING_UNSUPPORTED_BLEND',
   STAGING_UNSUPPORTED_RESOURCE: 'STAGING_UNSUPPORTED_RESOURCE',
   STAGING_UNSUPPORTED_ANIMATION: 'STAGING_UNSUPPORTED_ANIMATION',
   STAGING_UNSUPPORTED_TEXT: 'STAGING_UNSUPPORTED_TEXT',
@@ -628,6 +767,23 @@ function extractCoreBinding(coreInput) {
   return { exportsObj, wrapperMemory };
 }
 
+function validateCapabilitiesV4(rawMask) {
+  if (typeof rawMask !== 'number' || !Number.isInteger(rawMask) || rawMask < 0 || rawMask > 0xffffffff) {
+    throw new RangeError(`air_core_capabilities must be a uint32 integer, got ${String(rawMask)}`);
+  }
+  const mask = rawMask >>> 0;
+  if ((mask & 1) !== 0) {
+    throw new RangeError(`air_core_capabilities sets the reserved bit 0 (mask ${mask}); reserved bits must be 0`);
+  }
+  const unknown = (mask & ~RENDER_PLAN_CORE_CAPABILITY_V4.KNOWN_MASK) >>> 0;
+  if (unknown !== 0) {
+    throw new RangeError(
+      `air_core_capabilities carries unknown bits ${unknown.toString(16)} (mask ${mask}); refusing to route on an unrecognised mask`,
+    );
+  }
+  return mask;
+}
+
 export function validateRenderPlanCoreBinding(coreInput) {
   const { exportsObj, wrapperMemory } = extractCoreBinding(coreInput);
   const abiFnRes = readProp(exportsObj, 'air_core_abi_version');
@@ -652,13 +808,16 @@ export function validateRenderPlanCoreBinding(coreInput) {
       { probe: 'air_core_abi_version', cause: error },
     );
   }
-  if (coreAbiVersion !== CORE_ABI_VERSION_V2 && coreAbiVersion !== CORE_ABI_VERSION_V3) {
+  if (coreAbiVersion !== CORE_ABI_VERSION_V2
+    && coreAbiVersion !== CORE_ABI_VERSION_V3
+    && coreAbiVersion !== RENDER_PLAN_CORE_CORE_ABI_VERSION_V4) {
     throw coreError(
       `render-plan core ABI version ${String(coreAbiVersion)} is unsupported (expected ${RENDER_PLAN_CORE_SUPPORTED_CORE_ABI.join(' or ')})`,
       RENDER_PLAN_CORE_ERROR.CORE_ABI_VERSION_UNSUPPORTED,
       { abiVersion: coreAbiVersion, supported: RENDER_PLAN_CORE_SUPPORTED_CORE_ABI },
     );
   }
+  const isCoreAbiV4 = coreAbiVersion === RENDER_PLAN_CORE_CORE_ABI_VERSION_V4;
   let rawMask;
   try {
     rawMask = capsFnRes.value.call(exportsObj);
@@ -671,7 +830,9 @@ export function validateRenderPlanCoreBinding(coreInput) {
   }
   let capabilities;
   try {
-    capabilities = validateCapabilities(rawMask, { abi: coreAbiVersion });
+    capabilities = isCoreAbiV4
+      ? validateCapabilitiesV4(rawMask)
+      : validateCapabilities(rawMask, { abi: coreAbiVersion });
   } catch (error) {
     throw coreError(
       `render-plan core capability mask is invalid: ${errorText(error)}`,
@@ -679,7 +840,10 @@ export function validateRenderPlanCoreBinding(coreInput) {
       { capabilities: rawMask, cause: error },
     );
   }
-  if (!canUseCore(capabilities, 'render', { abi: coreAbiVersion })) {
+  const renderNamespaceOk = isCoreAbiV4
+    ? (capabilities & CORE_CAP_V2.RENDER) !== 0
+    : canUseCore(capabilities, 'render', { abi: coreAbiVersion });
+  if (!renderNamespaceOk) {
     throw coreError(
       `render-plan core capabilities mask ${capabilities} does not include the render namespace bit (${CORE_CAP_V2.RENDER})`,
       RENDER_PLAN_CORE_ERROR.CAPABILITY_UNSUPPORTED,
@@ -691,7 +855,7 @@ export function validateRenderPlanCoreBinding(coreInput) {
       },
     );
   }
-  const renderExtBit = coreAbiVersion === CORE_ABI_VERSION_V3 ? CORE_CAP_V3.RENDER_EXT : CORE_CAP_V2.RENDER_EXT;
+  const renderExtBit = coreAbiVersion === CORE_ABI_VERSION_V2 ? CORE_CAP_V2.RENDER_EXT : CORE_CAP_V3.RENDER_EXT;
   if ((capabilities & renderExtBit) === 0) {
     throw coreError(
       `render-plan core capabilities mask ${capabilities} lacks CAP_RENDER_EXT (${renderExtBit}); the staging adapter requires the abi-v2 render side-table/clip/draw-map surface`,
@@ -728,9 +892,9 @@ export function validateRenderPlanCoreBinding(coreInput) {
       { reason: 'invalid' },
     );
   }
-  const requiredExports = coreAbiVersion === CORE_ABI_VERSION_V3
-    ? RENDER_PLAN_CORE_REQUIRED_EXPORTS_55
-    : RENDER_PLAN_CORE_REQUIRED_EXPORTS_52;
+  const requiredExports = coreAbiVersion === CORE_ABI_VERSION_V2
+    ? RENDER_PLAN_CORE_REQUIRED_EXPORTS_52
+    : RENDER_PLAN_CORE_REQUIRED_EXPORTS_55;
   const fns = {};
   const missing = [];
   for (const name of requiredExports) {
@@ -784,7 +948,7 @@ export function validateRenderPlanCoreBinding(coreInput) {
     }
   }
   const handoffExportsPresent = RENDER_PLAN_CORE_HANDOFF_EXPORTS.every((name) => typeof readProp(exportsObj, name).value === 'function');
-  const handoffAvailable = coreAbiVersion === CORE_ABI_VERSION_V3
+  const handoffAvailable = (coreAbiVersion === CORE_ABI_VERSION_V3 || isCoreAbiV4)
     && (capabilities & CORE_HANDOFF_CAPABILITY) !== 0
     && handoffExportsPresent;
   // M368 S2d: export feature-detection for the kernel abi-v5 slice. All 5
@@ -831,6 +995,57 @@ export function validateRenderPlanCoreBinding(coreInput) {
     }
     s2dAvailable = true;
   }
+  // M377 S2e: export feature-detection for the kernel abi-v4 filters/groups
+  // slice. All 13 entry points must be functions and the four table stride
+  // probes must report 12 / 8 / 4 / 12; a partial surface (dist-v2/v3 cores,
+  // or a core missing any S2e export) leaves `s2eAvailable` false so the
+  // adapter keeps the mix-blend-mode / isolation pre-scan fail-closed and
+  // never calls the S2e exports.
+  const s2eFns = {};
+  let s2eExportsPresent = true;
+  for (const name of RENDER_PLAN_CORE_S2E_EXPORTS) {
+    const res = readProp(exportsObj, name);
+    if (!res.ok || typeof res.value !== 'function') {
+      s2eExportsPresent = false;
+      break;
+    }
+    s2eFns[name] = res.value;
+  }
+  let s2eAvailable = false;
+  let groupStrideFloats = 0;
+  let filterStateStrideFloats = 0;
+  let filterStepStrideFloats = 0;
+  let filterFunctionStrideFloats = 0;
+  if (s2eExportsPresent) {
+    try {
+      groupStrideFloats = s2eFns.air_render_group_stride_floats.call(exportsObj);
+      filterStateStrideFloats = s2eFns.air_render_filter_state_stride_floats.call(exportsObj);
+      filterStepStrideFloats = s2eFns.air_render_filter_step_stride_floats.call(exportsObj);
+      filterFunctionStrideFloats = s2eFns.air_render_filter_function_stride_floats.call(exportsObj);
+    } catch (error) {
+      throw coreError(
+        `render-plan S2e stride probe threw: ${errorText(error)}`,
+        RENDER_PLAN_CORE_ERROR.STRIDE_PROBE_FAILED,
+        { stride: 's2e', cause: error },
+      );
+    }
+    const strideChecks = [
+      ['groupFloats', groupStrideFloats, GROUP_STRIDE_FLOATS],
+      ['filterStateFloats', filterStateStrideFloats, FILTER_STATE_STRIDE_FLOATS],
+      ['filterStepFloats', filterStepStrideFloats, FILTER_STEP_STRIDE_FLOATS],
+      ['filterFunctionFloats', filterFunctionStrideFloats, FILTER_FUNCTION_STRIDE_FLOATS],
+    ];
+    for (const [stride, actual, expected] of strideChecks) {
+      if (actual !== expected) {
+        throw coreError(
+          `render-plan S2e stride mismatch for ${stride}: ${String(actual)} != ${expected}`,
+          RENDER_PLAN_CORE_ERROR.STRIDE_MISMATCH,
+          { stride, actual, expected },
+        );
+      }
+    }
+    s2eAvailable = true;
+  }
   return Object.freeze({
     exports: exportsObj,
     memory,
@@ -841,8 +1056,13 @@ export function validateRenderPlanCoreBinding(coreInput) {
     requiredExportCount: requiredExports.length,
     handoffAvailable,
     s2dAvailable,
+    s2eAvailable,
     resourceStrideU32,
     imageItemStrideFloats,
+    groupStrideFloats,
+    filterStateStrideFloats,
+    filterStepStrideFloats,
+    filterFunctionStrideFloats,
   });
 }
 
@@ -1145,6 +1365,62 @@ export function createRenderPlanCoreAdapter(coreInput) {
         );
       }
     }
+    // M377 S2e: group table (stride 12 f32) and filter-state / step / function
+    // tables (strides 8 / 4 / 12 f32), present only on abi-v4 cores.
+    let groupCount = 0;
+    let groups = new Float32Array(0);
+    let filterStateCount = 0;
+    let filterStates = new Float32Array(0);
+    let filterStepCount = 0;
+    let filterSteps = new Float32Array(0);
+    let filterFunctionCount = 0;
+    let filterFunctions = new Float32Array(0);
+    if (binding.s2eAvailable) {
+      groupCount = e.air_render_group_count(handle) >>> 0;
+      if (groupCount > 0) {
+        groups = readOutputView(
+          'groups',
+          e.air_render_group_ptr(handle) >>> 0,
+          groupCount,
+          GROUP_STRIDE_FLOATS,
+          Float32Array,
+          { groupCount },
+        );
+      }
+      filterStateCount = e.air_render_filter_state_count(handle) >>> 0;
+      if (filterStateCount > 0) {
+        filterStates = readOutputView(
+          'filterStates',
+          e.air_render_filter_state_ptr(handle) >>> 0,
+          filterStateCount,
+          FILTER_STATE_STRIDE_FLOATS,
+          Float32Array,
+          { filterStateCount },
+        );
+      }
+      filterStepCount = e.air_render_filter_step_count(handle) >>> 0;
+      if (filterStepCount > 0) {
+        filterSteps = readOutputView(
+          'filterSteps',
+          e.air_render_filter_step_ptr(handle) >>> 0,
+          filterStepCount,
+          FILTER_STEP_STRIDE_FLOATS,
+          Float32Array,
+          { filterStepCount },
+        );
+      }
+      filterFunctionCount = e.air_render_filter_function_count(handle) >>> 0;
+      if (filterFunctionCount > 0) {
+        filterFunctions = readOutputView(
+          'filterFunctions',
+          e.air_render_filter_function_ptr(handle) >>> 0,
+          filterFunctionCount,
+          FILTER_FUNCTION_STRIDE_FLOATS,
+          Float32Array,
+          { filterFunctionCount },
+        );
+      }
+    }
     return decodeKernelOutputs({
       planVersion,
       itemCount,
@@ -1160,6 +1436,14 @@ export function createRenderPlanCoreAdapter(coreInput) {
       textShadows,
       imageItems,
       imageItemCount,
+      groups,
+      groupCount,
+      filterStates,
+      filterStateCount,
+      filterSteps,
+      filterStepCount,
+      filterFunctions,
+      filterFunctionCount,
       prepared,
     });
   }
@@ -1172,6 +1456,7 @@ export function createRenderPlanCoreAdapter(coreInput) {
       segments,
       ust1Cache: sideTablesUst1Cache,
       s2dAvailable: binding.s2dAvailable,
+      s2eAvailable: binding.s2eAvailable,
     });
     const handle = ensureSession();
     let status = e.air_render_set_viewport(
@@ -1244,6 +1529,17 @@ export function createRenderPlanCoreAdapter(coreInput) {
       const [resourcesPtr] = stageMany([resourceWords]);
       status = e.air_render_set_resources(handle, resourcesPtr, resourceWords.length / RESOURCE_STRIDE_U32) >>> 0;
       if (status !== RENDER_PLAN_CORE_STATUS.OK) throw kernelStatusError(handle, status, 'set_resources');
+    }
+
+    // M377 S2e: stage the per-node blend rows on abi-v4 cores. Every build
+    // calls `air_render_set_blend` (row_count 0 clears stale session rows when
+    // every node is normal/auto, so a later build never observes rows from an
+    // earlier tree shape).
+    if (binding.s2eAvailable) {
+      const blendWords = prepared.blendWords !== null ? prepared.blendWords : new Uint32Array(0);
+      const [blendPtr] = stageMany([blendWords]);
+      status = e.air_render_set_blend(handle, blendPtr, blendWords.length / BLEND_STRIDE_U32) >>> 0;
+      if (status !== RENDER_PLAN_CORE_STATUS.OK) throw kernelStatusError(handle, status, 'set_blend');
     }
 
     status = e.air_render_build(handle) >>> 0;
@@ -1348,6 +1644,7 @@ export function createRenderPlanCoreAdapter(coreInput) {
       capabilities: binding.capabilities,
       handoffAvailable: binding.handoffAvailable,
       s2dAvailable: binding.s2dAvailable,
+      s2eAvailable: binding.s2eAvailable,
       requiredExportCount: binding.requiredExportCount,
       disposed: state.disposed,
     });
@@ -1364,6 +1661,7 @@ export function createRenderPlanCoreAdapter(coreInput) {
     get memory() { return memory; },
     get handoffAvailable() { return binding.handoffAvailable; },
     get s2dAvailable() { return binding.s2dAvailable; },
+    get s2eAvailable() { return binding.s2eAvailable; },
     get requiredExports() { return binding.requiredExports; },
     get disposed() { return state.disposed; },
     get handle() { return state.handle; },
@@ -1496,10 +1794,14 @@ const ROLE_NAME_BY_CODE = Object.freeze({
   10: 'selection',
   7: 'filter',
   8: 'pseudo-content',
+  11: 'group-open',
+  12: 'group-close',
   13: 'background-image',
   14: 'image',
   15: 'svg',
 });
+const ROLE_GROUP_OPEN_CODE = 11;
+const ROLE_GROUP_CLOSE_CODE = 12;
 const DISPLAY_NONE = DISPLAY.NONE;
 
 function isTextNodeNode(node) {
@@ -1702,7 +2004,7 @@ export function normalizeStyleRowForKernel(rawRow, coreAbiVersion, nodeId = -1) 
     } catch (error) {
       failStyle(nodeId, 'rev1-payload-invalid', { schemaRev: rev, cause: error });
     }
-    if (coreAbiVersion !== CORE_ABI_VERSION_V3) {
+    if (coreAbiVersion !== CORE_ABI_VERSION_V3 && coreAbiVersion !== RENDER_PLAN_CORE_CORE_ABI_VERSION_V4) {
       row[0] = 0;
       for (let w = 120; w < STYLE_STRIDE_U32; w += 1) row[w] = 0;
       revDowngraded = true;
@@ -1722,6 +2024,89 @@ function isNonNormalBlendValue(value) {
   if (typeof value !== 'string') return false;
   const v = value.trim().toLowerCase();
   return v !== '' && v !== 'normal' && v !== 'auto' && v !== 'initial' && v !== 'unset';
+}
+
+// ---------------------------------------------------------------------------
+// M377 S2e blend / isolation staging helpers (kernel abi-v4 slice)
+// ---------------------------------------------------------------------------
+
+const MIX_BLEND_STYLE_KEYS = Object.freeze(['mixBlendMode', 'mix-blend-mode', 'mix_blend_mode']);
+const ISOLATION_STYLE_KEYS = Object.freeze(['isolation']);
+
+function failBlend(nodeId, field, value, reason, extra = {}) {
+  failPreScan(
+    `render-plan core pre-scan: unsupported ${field} keyword at node ${nodeId} (${reason})`,
+    RENDER_PLAN_CORE_ERROR.STAGING_UNSUPPORTED_BLEND,
+    { nodeId, field, value: value === undefined ? null : value, reason, feature: field, ...extra },
+  );
+}
+
+function blendTokenOf(raw) {
+  if (raw === undefined || raw === null) return 'normal';
+  if (typeof raw !== 'string') return null;
+  const token = raw.trim().toLowerCase();
+  return token === '' ? 'normal' : token;
+}
+
+function isolationTokenOf(raw) {
+  if (raw === undefined || raw === null) return 'auto';
+  if (typeof raw !== 'string') return null;
+  const token = raw.trim().toLowerCase();
+  return token === '' ? 'auto' : token;
+}
+
+function blendCodeForKeyword(keyword) {
+  if (typeof keyword !== 'string') return null;
+  const code = BLEND_CODE_BY_MODE[keyword];
+  if (code === undefined) return null;
+  try {
+    if (classifyLayerBlendMode(keyword).supported !== true) return null;
+  } catch (_blendClassifyError) {
+    return null;
+  }
+  return code;
+}
+
+// Resolve the per-node-row `[blendCode, isolationCode]` pair for
+// `air_render_set_blend` from the normalized style fields (the same
+// `normalizeStyle` output the JS oracle validates through
+// `resolveBlendIsolationForStyle`). Falls back to raw style / extras when the
+// normalized record carries no blend fields. Unsupported keywords fail closed
+// with STAGING_UNSUPPORTED_BLEND, mirroring the JS RenderContractError.
+function resolveBlendPairForStaging({ nodeId, normalized, rawStyle, extras, pseudo = null }) {
+  const extra = pseudo ? { pseudo } : {};
+  const readFallback = (keys) => {
+    const rawValue = readExtraField(rawStyle, keys);
+    if (rawValue !== undefined) return rawValue;
+    return readExtraField(extras, keys);
+  };
+  const rawMix = normalized && normalized.mixBlendMode !== undefined
+    ? normalized.mixBlendMode
+    : readFallback(MIX_BLEND_STYLE_KEYS);
+  const mixToken = blendTokenOf(rawMix);
+  const blendCode = mixToken === null ? null : blendCodeForKeyword(mixToken);
+  if (blendCode === null) {
+    failBlend(
+      nodeId,
+      'mix-blend-mode',
+      rawMix,
+      `unsupported mix-blend-mode keyword (supported: normal, ${LINEAR_BLEND_MODES.join(', ')}, plus-lighter)`,
+      extra,
+    );
+  }
+  const rawIso = normalized && normalized.isolation !== undefined
+    ? normalized.isolation
+    : readFallback(ISOLATION_STYLE_KEYS);
+  const isoToken = isolationTokenOf(rawIso);
+  if (isoToken !== 'auto' && isoToken !== 'isolate') {
+    failBlend(nodeId, 'isolation', rawIso, 'unsupported isolation keyword (supported: auto, isolate)', extra);
+  }
+  return {
+    mixBlendMode: mixToken,
+    isolation: isoToken,
+    blendCode: blendCode >>> 0,
+    isolationCode: ISOLATION_CODE_BY_KEYWORD[isoToken] >>> 0,
+  };
 }
 
 function hasDecorationDeclaration(value) {
@@ -2050,7 +2435,7 @@ function decodeImageItemRows(imageItems) {
   return out;
 }
 
-function checkStyleSupport({ nodeId, normalized, rawStyle, extras, row, rawLayout, providerLayers, providerPseudoLayers, pseudo = null, descriptorLayers = null, allowResources = false }) {
+function checkStyleSupport({ nodeId, normalized, rawStyle, extras, row, rawLayout, providerLayers, providerPseudoLayers, pseudo = null, descriptorLayers = null, allowResources = false, allowBlend = false }) {
   // M268 S2c: `background-clip: text` supports only an explicit `textGradient`
   // object source; layer-list and legacy gradient-ref sources fail closed.
   // M315 S2b: pseudo elements fail closed through kernel feature 27 (pseudo
@@ -2064,20 +2449,26 @@ function checkStyleSupport({ nodeId, normalized, rawStyle, extras, row, rawLayou
     }
   }
   // 1. Residual legacy paint fields with no 128-word row slot (fail closed).
+  // M377 S2e: on cores with the abi-v4 blend-row export surface the
+  // mix-blend-mode / isolation keywords are validated and staged as blend
+  // rows instead (see resolveBlendPairForStaging); without it they keep
+  // failing closed here.
   const legacyExtra = pseudo ? { pseudo } : {};
-  if (isNonNormalBlendValue(normalized.mixBlendMode)) failLegacyExtras(nodeId, 'mix-blend-mode', normalized.mixBlendMode, legacyExtra);
-  const extrasMix = readExtraField(extras, ['mixBlendMode', 'mix-blend-mode', 'mix_blend_mode']);
-  if (isNonNormalBlendValue(extrasMix)) failLegacyExtras(nodeId, 'mix-blend-mode', extrasMix, legacyExtra);
-  if (rawStyle && typeof rawStyle === 'object') {
-    const rawMix = readExtraField(rawStyle, ['mixBlendMode', 'mix-blend-mode', 'mix_blend_mode']);
-    if (isNonNormalBlendValue(rawMix)) failLegacyExtras(nodeId, 'mix-blend-mode', rawMix, legacyExtra);
-  }
-  const rawIso = rawStyle && typeof rawStyle === 'object' ? readExtraField(rawStyle, ['isolation']) : undefined;
-  const extrasIso = readExtraField(extras, ['isolation']);
-  if (normalized.isolation === 'isolate'
-    || (typeof rawIso === 'string' && rawIso.trim().toLowerCase() === 'isolate')
-    || (typeof extrasIso === 'string' && extrasIso.trim().toLowerCase() === 'isolate')) {
-    failLegacyExtras(nodeId, 'isolation', 'isolate', legacyExtra);
+  if (!allowBlend) {
+    if (isNonNormalBlendValue(normalized.mixBlendMode)) failLegacyExtras(nodeId, 'mix-blend-mode', normalized.mixBlendMode, legacyExtra);
+    const extrasMix = readExtraField(extras, MIX_BLEND_STYLE_KEYS);
+    if (isNonNormalBlendValue(extrasMix)) failLegacyExtras(nodeId, 'mix-blend-mode', extrasMix, legacyExtra);
+    if (rawStyle && typeof rawStyle === 'object') {
+      const rawMix = readExtraField(rawStyle, MIX_BLEND_STYLE_KEYS);
+      if (isNonNormalBlendValue(rawMix)) failLegacyExtras(nodeId, 'mix-blend-mode', rawMix, legacyExtra);
+    }
+    const rawIso = rawStyle && typeof rawStyle === 'object' ? readExtraField(rawStyle, ISOLATION_STYLE_KEYS) : undefined;
+    const extrasIso = readExtraField(extras, ISOLATION_STYLE_KEYS);
+    if (normalized.isolation === 'isolate'
+      || (typeof rawIso === 'string' && rawIso.trim().toLowerCase() === 'isolate')
+      || (typeof extrasIso === 'string' && extrasIso.trim().toLowerCase() === 'isolate')) {
+      failLegacyExtras(nodeId, 'isolation', 'isolate', legacyExtra);
+    }
   }
   // M268 S2c: text decoration / selection / background-clip:text gradient fill
   // are staged as text metadata descriptors (see the staging contract in the
@@ -3879,9 +4270,10 @@ function normalizeSegmentsInput(segments, env) {
       RENDER_PLAN_CORE_ERROR.INVALID_INPUT,
     );
   }
-  if (env.coreAbiVersion !== CORE_ABI_VERSION_V3 || !env.handoffAvailable) {
+  if ((env.coreAbiVersion !== CORE_ABI_VERSION_V3
+    && env.coreAbiVersion !== RENDER_PLAN_CORE_CORE_ABI_VERSION_V4) || !env.handoffAvailable) {
     throw coreError(
-      `render-plan handoff segments are unavailable (Core ABI ${env.coreAbiVersion}, handoffAvailable ${String(env.handoffAvailable)}; need ABI 3 + CAP_ARENA_HANDOFF 0x1000 and the segment consumer exports)`,
+      `render-plan handoff segments are unavailable (Core ABI ${env.coreAbiVersion}, handoffAvailable ${String(env.handoffAvailable)}; need ABI 3+ / CAP_ARENA_HANDOFF 0x1000 and the segment consumer exports)`,
       RENDER_PLAN_CORE_ERROR.HANDOFF_UNAVAILABLE,
       {
         coreAbiVersion: env.coreAbiVersion,
@@ -4030,6 +4422,10 @@ export function preparePlanInput(input, env = {}) {
   // the abi-v5 export surface (adapter passes `s2dAvailable`); without it the
   // pre-scan keeps rejecting IMG/SVG/background-image resources.
   const s2dEnabled = env.s2dAvailable === true;
+  // M377 S2e: blend-row staging + group/filter-state decode are only enabled
+  // when the bound core exposes the abi-v4 export surface (`s2eAvailable`);
+  // without it the mix-blend-mode / isolation pre-scan keeps failing closed.
+  const s2eEnabled = env.s2eAvailable === true;
   const resourceMapInput = input.resourceMap !== undefined && input.resourceMap !== null ? input.resourceMap : null;
   // nodeId -> { quadKind, resourceId, src, resource, natural, normalized, rect }
   const s2dNodeBindings = new Map();
@@ -4047,6 +4443,8 @@ export function preparePlanInput(input, env = {}) {
     animationMetaPresent: 0,
     transitionMetaPresent: 0,
     resourceRows: 0,
+    blendRows: 0,
+    blendNonDefaultRows: 0,
   };
   stats.bakedTransformRows = 0;
   stats.legacyTransformRows = 0;
@@ -4256,7 +4654,14 @@ export function preparePlanInput(input, env = {}) {
         rawLayout,
         providerLayers,
         allowResources: s2dEnabled,
+        allowBlend: s2eEnabled,
       });
+      // M377 S2e: stage the per-node blend / isolation pair from the normalized
+      // style (display:none elements skip validation like the JS walker, which
+      // returns before resolveBlendIsolationForStyle).
+      const blend = s2eEnabled && normalized.display !== DISPLAY_NONE
+        ? resolveBlendPairForStaging({ nodeId, normalized, rawStyle, extras })
+        : null;
       // AD-baked: a painted layout `resolvedTransform` needs a staged transform
       // row ref (word 110) so the adapter can append the resolved-matrix row.
       if (resolvedTransform !== null
@@ -4327,6 +4732,7 @@ export function preparePlanInput(input, env = {}) {
         accumulatedOpacity,
         inheritedTextShadow,
         s2dProviderLayers: providerLayers,
+        blend,
       };
       nodes.push(rec);
       recordNodeTextShadowMeta(rec);
@@ -4379,6 +4785,7 @@ export function preparePlanInput(input, env = {}) {
       row: styleInfo.row,
       rawLayout,
       allowResources: s2dEnabled,
+      allowBlend: s2eEnabled,
     });
     let raw = null;
     const providerCtx = {
@@ -4712,7 +5119,19 @@ export function preparePlanInput(input, env = {}) {
       pseudo,
       descriptorLayers: entry.backgroundLayers,
       allowResources: s2dEnabled,
+      allowBlend: s2eEnabled,
     });
+    // M377 S2e: pseudo rows carry the pseudo's own blend / isolation pair
+    // (display:none pseudo rows returned above and keep [0, 0]).
+    const blend = s2eEnabled
+      ? resolveBlendPairForStaging({
+        nodeId: originNodeId,
+        normalized: normalizedStyle,
+        rawStyle: entry.rawStyle,
+        extras,
+        pseudo,
+      })
+      : null;
     // ABI pseudo contract (6): the kernel applies a textExtras (word 117) fill
     // to pseudo glyphs/placeholders unconditionally while the JS pseudo path
     // consumes style.textFillColor only under `background-clip: text`. A
@@ -4867,6 +5286,7 @@ export function preparePlanInput(input, env = {}) {
       normalized: normalizedStyle,
       accumulatedOpacity,
       s2dProviderLayers: providerPseudoLayers,
+      blend,
     };
     nodes.push(rec);
     stats.pseudoNodes += 1;
@@ -4916,6 +5336,35 @@ export function preparePlanInput(input, env = {}) {
       const rec = stagePseudo(originRec, entry);
       originRec.pseudoAfter.push(rec.index);
     }
+  }
+
+  // M377 S2e: encode the per-node-row `air_render_set_blend` table (stride
+  // BLEND_STRIDE_U32 = 2 u32: `[blendCode, isolationCode]`, row index = tree
+  // node row). Text rows stay `[0, 0]` (kernel ignores them); display:none
+  // elements / pseudos carry no `blend` (JS walk returns before validation).
+  // All-default plans stage an empty table so the build clears stale rows.
+  let blendWords = null;
+  if (s2eEnabled) {
+    let nonDefault = 0;
+    for (let i = 0; i < nodes.length; i += 1) {
+      const info = nodes[i].blend;
+      if (!info) continue;
+      if (info.blendCode !== 0 || info.isolationCode !== 0) nonDefault += 1;
+    }
+    if (nonDefault === 0) {
+      blendWords = new Uint32Array(0);
+    } else {
+      blendWords = new Uint32Array(nodes.length * BLEND_STRIDE_U32);
+      for (let i = 0; i < nodes.length; i += 1) {
+        const info = nodes[i].blend;
+        if (!info) continue;
+        const base = i * BLEND_STRIDE_U32;
+        blendWords[base] = info.blendCode >>> 0;
+        blendWords[base + 1] = info.isolationCode >>> 0;
+      }
+      stats.blendRows = nodes.length;
+    }
+    stats.blendNonDefaultRows = nonDefault;
   }
 
   const nodeWords = new Uint32Array(nodes.length * NODE_STRIDE_U32);
@@ -5270,6 +5719,7 @@ export function preparePlanInput(input, env = {}) {
     glyphWords,
     ust1Words,
     resourceWords,
+    blendWords,
     s2d,
     sampledSideTables,
     animationMeta,
@@ -5547,6 +5997,198 @@ function buildTextRunsMirror(items, runsInfo, viewport) {
   return out;
 }
 
+// ---------------------------------------------------------------------------
+// M377 S2e: group table + filter-state descriptor decode (kernel abi-v4)
+// ---------------------------------------------------------------------------
+
+const IDENTITY_FILTER_MATRIX = Object.freeze([1, 0, 0, 0, 1, 0, 0, 0, 1]);
+
+function decodeGroupRows(groupWords) {
+  if (!(groupWords instanceof Float32Array) || groupWords.length === 0) return [];
+  const count = Math.floor(groupWords.length / GROUP_STRIDE_FLOATS);
+  const out = new Array(count);
+  for (let i = 0; i < count; i += 1) {
+    const base = i * GROUP_STRIDE_FLOATS;
+    out[i] = {
+      groupId: Math.round(groupWords[base]),
+      nodeId: Math.round(groupWords[base + 1]),
+      openItemIndex: Math.round(groupWords[base + 2]),
+      closeItemIndex: Math.round(groupWords[base + 3]),
+      itemStart: Math.round(groupWords[base + 4]),
+      itemEnd: Math.round(groupWords[base + 5]),
+      opacity: groupWords[base + 6],
+      blendCode: Math.round(groupWords[base + 7]),
+      isolationCode: Math.round(groupWords[base + 8]),
+      isolated: Math.round(groupWords[base + 9]),
+      pseudoCode: Math.round(groupWords[base + 10]),
+      flags: Math.round(groupWords[base + 11]),
+    };
+  }
+  return out;
+}
+
+function decodeFilterStateRows(filterStateWords) {
+  if (!(filterStateWords instanceof Float32Array) || filterStateWords.length === 0) return [];
+  const count = Math.floor(filterStateWords.length / FILTER_STATE_STRIDE_FLOATS);
+  const out = new Array(count);
+  for (let i = 0; i < count; i += 1) {
+    const base = i * FILTER_STATE_STRIDE_FLOATS;
+    out[i] = {
+      itemIndex: Math.round(filterStateWords[base]),
+      stepCount: Math.round(filterStateWords[base + 1]),
+      functionCount: Math.round(filterStateWords[base + 2]),
+      blurPx: filterStateWords[base + 3],
+      alpha: filterStateWords[base + 4],
+      flags: Math.round(filterStateWords[base + 5]),
+    };
+  }
+  return out;
+}
+
+function decodeFilterStepRows(filterStepWords) {
+  if (!(filterStepWords instanceof Float32Array) || filterStepWords.length === 0) return [];
+  const count = Math.floor(filterStepWords.length / FILTER_STEP_STRIDE_FLOATS);
+  const out = new Array(count);
+  for (let i = 0; i < count; i += 1) {
+    const base = i * FILTER_STEP_STRIDE_FLOATS;
+    out[i] = {
+      itemIndex: Math.round(filterStepWords[base]),
+      stepIndex: Math.round(filterStepWords[base + 1]),
+      kind: Math.round(filterStepWords[base + 2]),
+      value: filterStepWords[base + 3],
+    };
+  }
+  return out;
+}
+
+function decodeFilterFunctionRows(filterFunctionWords) {
+  if (!(filterFunctionWords instanceof Float32Array) || filterFunctionWords.length === 0) return [];
+  const count = Math.floor(filterFunctionWords.length / FILTER_FUNCTION_STRIDE_FLOATS);
+  const out = new Array(count);
+  for (let i = 0; i < count; i += 1) {
+    const base = i * FILTER_FUNCTION_STRIDE_FLOATS;
+    out[i] = {
+      itemIndex: Math.round(filterFunctionWords[base]),
+      functionIndex: Math.round(filterFunctionWords[base + 1]),
+      kind: Math.round(filterFunctionWords[base + 2]),
+      value: filterFunctionWords[base + 3],
+      offsetX: filterFunctionWords[base + 4],
+      offsetY: filterFunctionWords[base + 5],
+      blur: filterFunctionWords[base + 6],
+      r: filterFunctionWords[base + 7],
+      g: filterFunctionWords[base + 8],
+      b: filterFunctionWords[base + 9],
+      a: filterFunctionWords[base + 10],
+      resourceId: Math.round(filterFunctionWords[base + 11]),
+    };
+  }
+  return out;
+}
+
+// Rebuild the JS `item.filterState` descriptor from the kernel descriptor
+// tables using the shared JS `filterMatrixFor` / `composeFilterMatrices` for
+// the f64 matrices / alpha (kernel owns the structural decisions; mirrors the
+// M297 parity contract and `buildElementFilterState` + `buildFilterState`).
+function reconstructFilterStateDescriptor(state, stepRows, functionRows, strings, itemIndex) {
+  const functions = functionRows
+    .slice()
+    .sort((a, b) => a.functionIndex - b.functionIndex)
+    .map((row) => {
+      const name = FILTER_KIND_NAME_BY_CODE[row.kind];
+      if (name === undefined) {
+        throw coreError(
+          `render-plan kernel filter function row has unknown kind ${row.kind} (item ${itemIndex})`,
+          RENDER_PLAN_CORE_ERROR.INVALID_OUTPUT_POINTER,
+          { label: 'filterFunctions', kind: row.kind, itemIndex },
+        );
+      }
+      if (name === 'drop-shadow') {
+        return {
+          name,
+          value: {
+            type: 'drop-shadow',
+            offsetX: row.offsetX,
+            offsetY: row.offsetY,
+            blur: row.blur,
+            color: { r: row.r, g: row.g, b: row.b, a: row.a },
+          },
+        };
+      }
+      if (name === 'url') {
+        const url = row.resourceId > 0 ? strings[row.resourceId - 1] : undefined;
+        return { name, value: url };
+      }
+      return { name, value: row.value };
+    });
+  const steps = stepRows
+    .slice()
+    .sort((a, b) => a.stepIndex - b.stepIndex)
+    .map((row) => {
+      const name = FILTER_KIND_NAME_BY_CODE[row.kind];
+      if (name === undefined) {
+        throw coreError(
+          `render-plan kernel filter step row has unknown kind ${row.kind} (item ${itemIndex})`,
+          RENDER_PLAN_CORE_ERROR.INVALID_OUTPUT_POINTER,
+          { label: 'filterSteps', kind: row.kind, itemIndex },
+        );
+      }
+      const computed = filterMatrixFor(name, row.value);
+      return {
+        name,
+        value: row.value,
+        matrix: computed.matrix,
+        offset: computed.offset,
+        alpha: 1,
+      };
+    });
+  let alpha = 1;
+  for (const fn of functions) {
+    if (fn.name === 'opacity') alpha *= filterMatrixFor('opacity', fn.value).alpha;
+  }
+  const composed = steps.length > 0
+    ? composeFilterMatrices(steps)
+    : { matrix: IDENTITY_FILTER_MATRIX.slice(), offset: [0, 0, 0], alpha: 1 };
+  const truncated = (state.flags & FILTER_STATE_FLAG.TRUNCATED) !== 0;
+  const unsupported = [];
+  for (const fn of functions) {
+    if ((fn.name === 'drop-shadow' || fn.name === 'url') && !unsupported.includes(fn.name)) {
+      unsupported.push(fn.name);
+    }
+  }
+  const warnings = [];
+  if (truncated) {
+    if (!unsupported.includes('chain>8')) unsupported.push('chain>8');
+    warnings.push('chain>8');
+  }
+  return {
+    brightness: 1,
+    grayscale: 0,
+    contrast: 1,
+    saturate: 1,
+    sepia: 0,
+    invert: 0,
+    hueRotateDeg: 0,
+    blurPx: state.blurPx,
+    opacity: 1,
+    supported: (state.flags & FILTER_STATE_FLAG.SUPPORTED) !== 0,
+    unsupported,
+    functions,
+    warnings,
+    steps,
+    clampEachStep: true,
+    stepCount: steps.length,
+    truncated,
+    alpha,
+    filterAlpha: alpha,
+    hasColorOps: (state.flags & FILTER_STATE_FLAG.HAS_COLOR_OPS) !== 0,
+    needsOffscreenPass: (state.flags & FILTER_STATE_FLAG.NEEDS_OFFSCREEN_PASS) !== 0,
+    colorMatrix: composed.matrix.slice(),
+    colorOffset: composed.offset.slice(),
+    matrix: composed.matrix.slice(),
+    offset: composed.offset.slice(),
+  };
+}
+
 function decodeKernelOutputs(out) {
   const viewport = out.prepared.viewport;
   const items = decodeItemRows(out.itemWords);
@@ -5627,11 +6269,140 @@ function decodeKernelOutputs(out) {
       if ((item.flags & CLIP_PATH_FLAG) === 0) continue;
       const composite = item.kind === RENDER_KIND.BACKDROP_BLUR
         || item.role === 'filter'
-        || item.role === 'backdrop-blur';
+        || item.role === 'backdrop-blur'
+        || item.role === 'group-open'
+        || item.role === 'group-close';
       if (!composite) continue;
       const shape = decodeClipShapeFromTable(out.clipTable, Math.round(item.auxHandle));
       if (shape) item.resolvedClipPath = shape;
     }
+  }
+  // M377 S2e: decode the group table + filter-state descriptor tables, attach
+  // the marker / filter item metadata, and materialize plan.groups /
+  // item.filterState / item.filter. The kernel owns the structural decisions;
+  // the f64 matrices / alpha are re-derived through the shared JS helpers.
+  const groupRecords = decodeGroupRows(out.groups);
+  const groups = [];
+  for (const row of groupRecords) {
+    const openItem = items[row.openItemIndex];
+    const closeItem = items[row.closeItemIndex];
+    if (!openItem || openItem.roleCode !== ROLE_GROUP_OPEN_CODE) {
+      throw coreError(
+        `render-plan kernel group table row ${row.groupId} open marker index ${row.openItemIndex} is invalid`,
+        RENDER_PLAN_CORE_ERROR.INVALID_OUTPUT_POINTER,
+        { label: 'groups', groupId: row.groupId, openItemIndex: row.openItemIndex },
+      );
+    }
+    if (!closeItem || closeItem.roleCode !== ROLE_GROUP_CLOSE_CODE) {
+      throw coreError(
+        `render-plan kernel group table row ${row.groupId} close marker index ${row.closeItemIndex} is invalid`,
+        RENDER_PLAN_CORE_ERROR.INVALID_OUTPUT_POINTER,
+        { label: 'groups', groupId: row.groupId, closeItemIndex: row.closeItemIndex },
+      );
+    }
+    const blendMode = BLEND_MODE_BY_CODE[row.blendCode];
+    if (blendMode === undefined) {
+      throw coreError(
+        `render-plan kernel group table row ${row.groupId} has unknown blend code ${row.blendCode}`,
+        RENDER_PLAN_CORE_ERROR.INVALID_OUTPUT_POINTER,
+        { label: 'groups', groupId: row.groupId, blendCode: row.blendCode },
+      );
+    }
+    const isolation = ISOLATION_KEYWORD_BY_CODE[row.isolationCode];
+    if (isolation === undefined) {
+      throw coreError(
+        `render-plan kernel group table row ${row.groupId} has unknown isolation code ${row.isolationCode}`,
+        RENDER_PLAN_CORE_ERROR.INVALID_OUTPUT_POINTER,
+        { label: 'groups', groupId: row.groupId, isolationCode: row.isolationCode },
+      );
+    }
+    const isolated = row.isolated === 1;
+    const descriptor = {
+      groupId: row.groupId,
+      nodeId: row.nodeId,
+      openItemIndex: row.openItemIndex,
+      closeItemIndex: row.closeItemIndex,
+      itemStart: row.itemStart,
+      itemEnd: row.itemEnd,
+      bounds: openItem.rect.slice(),
+      rect: openItem.rect.slice(),
+      radius: openItem.radius.slice(),
+      ...(openItem.radiusY ? { radiusY: openItem.radiusY.slice() } : {}),
+      opacity: row.opacity,
+      blendMode,
+      mixBlendMode: blendMode,
+      isolation,
+      isolated,
+    };
+    if (row.pseudoCode === 1) descriptor.pseudo = '::before';
+    else if (row.pseudoCode === 2) descriptor.pseudo = '::after';
+    groups.push(descriptor);
+    openItem.groupId = row.groupId;
+    openItem.groupBoundary = 'open';
+    openItem.blendMode = blendMode;
+    openItem.mixBlendMode = blendMode;
+    openItem.isolation = isolation;
+    openItem.isolated = isolated;
+    openItem.itemStart = row.itemStart;
+    openItem.itemEnd = row.itemEnd;
+    closeItem.groupId = row.groupId;
+    closeItem.groupBoundary = 'close';
+    closeItem.blendMode = blendMode;
+    closeItem.mixBlendMode = blendMode;
+    closeItem.isolation = isolation;
+    closeItem.isolated = isolated;
+  }
+
+  const filterStates = decodeFilterStateRows(out.filterStates);
+  const filterSteps = decodeFilterStepRows(out.filterSteps);
+  const filterFunctions = decodeFilterFunctionRows(out.filterFunctions);
+  const filterStepsByItem = new Map();
+  for (const row of filterSteps) {
+    const list = filterStepsByItem.get(row.itemIndex);
+    if (list) list.push(row);
+    else filterStepsByItem.set(row.itemIndex, [row]);
+  }
+  const filterFunctionsByItem = new Map();
+  for (const row of filterFunctions) {
+    const list = filterFunctionsByItem.get(row.itemIndex);
+    if (list) list.push(row);
+    else filterFunctionsByItem.set(row.itemIndex, [row]);
+  }
+  const preparedUst1 = out.prepared ? out.prepared.ust1Words : null;
+  const filterUst1Info = preparedUst1 !== null && preparedUst1 !== undefined
+    ? readUst1S2dInfo(preparedUst1)
+    : null;
+  const filterStrings = filterUst1Info ? filterUst1Info.strings : [];
+  for (const state of filterStates) {
+    const item = items[state.itemIndex];
+    if (!item || item.role !== 'filter') {
+      throw coreError(
+        `render-plan kernel filter state row references item ${state.itemIndex} which is not a filter item`,
+        RENDER_PLAN_CORE_ERROR.INVALID_OUTPUT_POINTER,
+        { label: 'filterStates', itemIndex: state.itemIndex },
+      );
+    }
+    const descriptor = reconstructFilterStateDescriptor(
+      state,
+      filterStepsByItem.get(state.itemIndex) || [],
+      filterFunctionsByItem.get(state.itemIndex) || [],
+      filterStrings,
+      state.itemIndex,
+    );
+    item.filterState = descriptor;
+    item.filter = {
+      blur: descriptor.blurPx !== undefined ? descriptor.blurPx : 0,
+      blurPx: descriptor.blurPx !== undefined ? descriptor.blurPx : 0,
+      steps: descriptor.steps,
+      alpha: descriptor.alpha,
+      filterAlpha: descriptor.filterAlpha !== undefined ? descriptor.filterAlpha : descriptor.alpha,
+      clampEachStep: descriptor.clampEachStep,
+      stepCount: descriptor.stepCount,
+      needsOffscreenPass: descriptor.needsOffscreenPass,
+      supported: descriptor.supported,
+      unsupported: descriptor.unsupported,
+      state: descriptor,
+    };
   }
   // M268 S2c: reattach text decoration / selection / gradient / selected /
   // ellipsis metadata and materialize the textDecorations / selectionHighlights
@@ -5792,17 +6563,26 @@ function decodeKernelOutputs(out) {
       backdropBlurs.push(mirror);
     }
     if (item.role === 'filter') {
+      // M377 S2e: full JS mirror shape from the reattached filter state
+      // descriptor; non-S2e cores keep the S2a fallback values (filterAlpha /
+      // alpha 1, supported true, needsOffscreenPass = blur > 0).
+      const state = item.filterState || null;
+      const blurPx = item.extra[0];
       const mirror = {
         nodeId: item.nodeId,
         itemIndex: i,
         bounds: item.rect.slice(),
         rect: item.rect.slice(),
         radius: item.radius.slice(),
-        blur: item.extra[0],
-        blurPx: item.extra[0],
+        blur: blurPx,
         opacity: item.opacity,
+        filterAlpha: state && state.filterAlpha !== undefined ? state.filterAlpha : 1,
+        alpha: state ? state.alpha : 1,
+        supported: state ? state.supported !== false : true,
+        needsOffscreenPass: state ? Boolean(state.needsOffscreenPass) : blurPx > 0,
       };
       if (item.radiusY) mirror.radiusY = item.radiusY.slice();
+      if (item.pseudo) mirror.pseudo = item.pseudo;
       filters.push(mirror);
     }
   }
@@ -6019,7 +6799,7 @@ function decodeKernelOutputs(out) {
     images,
     backdropBlurs,
     filters,
-    groups: [],
+    groups,
     backgroundLayers,
     backgroundClipText: [],
     textDecorations,
@@ -6149,6 +6929,14 @@ function decodeKernelOutputs(out) {
     textShadows: out.textShadows,
     imageItems: imageRecords,
     imageItemCount: imageRecords.length,
+    groups,
+    groupCount: groups.length,
+    filterStates,
+    filterSteps,
+    filterFunctions,
+    filterStateCount: filterStates.length,
+    filterStepCount: filterSteps.length,
+    filterFunctionCount: filterFunctions.length,
     gradTable: out.gradTable,
     clipTable: out.clipTable,
     plan,
