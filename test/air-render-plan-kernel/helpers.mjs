@@ -338,6 +338,10 @@ export function stylePair(spec = {}) {
   if (spec.selectionStyle !== undefined) jsStyle.selectionStyle = spec.selectionStyle;
   if (spec.backgroundClip !== undefined) jsStyle.backgroundClip = spec.backgroundClip;
   if (spec.textGradient !== undefined) jsStyle.textGradient = spec.textGradient;
+  // M297 abi-v4: mix-blend-mode / isolation ride plain-style fields on the JS
+  // side and per-node blend rows (`air_render_set_blend`) on the kernel side.
+  if (spec.mixBlendMode !== undefined) jsStyle.mixBlendMode = spec.mixBlendMode;
+  if (spec.isolation !== undefined) jsStyle.isolation = spec.isolation;
 
   const fields = {
     display,
@@ -617,6 +621,7 @@ export class SceneBuilder {
       kind: 0,
       styleRow,
       jsStyle: pair.jsStyle,
+      blendPair: blendPairForStyle(style),
       runRow: 0xffffffff,
       rect: rect ? rect.map(fround) : null,
       resolvedTransform: resolvedTransform ? resolvedTransform.map(fround) : null,
@@ -732,6 +737,7 @@ export class SceneBuilder {
       kind: 1,
       styleRow,
       jsStyle,
+      blendPair: shareParentStyle ? [0, 0] : blendPairForStyle(style ?? {}),
       runRow,
       rect: rect ? rect.map(fround) : null,
       children: [],
@@ -795,6 +801,7 @@ export class SceneBuilder {
       kind: 2,
       styleRow,
       jsStyle: pair.jsStyle,
+      blendPair: blendPairForStyle(style ?? {}),
       runRow,
       rect: rect ? rect.map(fround) : null,
       children: [],
@@ -1001,6 +1008,12 @@ export class SceneBuilder {
       });
     }
     const tables = this.encode();
+    const blendRows = new Uint32Array(this.nodes.length * 2);
+    for (let i = 0; i < this.nodes.length; i += 1) {
+      const pair = this.nodes[i].blendPair || [0, 0];
+      blendRows[i * 2] = pair[0] >>> 0;
+      blendRows[i * 2 + 1] = pair[1] >>> 0;
+    }
     return {
       root,
       viewport: { ...this.viewport },
@@ -1012,6 +1025,7 @@ export class SceneBuilder {
         transforms: this.transforms,
         shadows: this.shadows,
       },
+      blendRows,
       ...(pseudoElements.length > 0 ? { pseudoElements } : {}),
       tables,
     };
@@ -1107,6 +1121,13 @@ export function runKernelTables(kernel, viewport, tables, options = {}) {
     const [ust1Ptr] = stageTables(kernel, [options.ust1Words]);
     statuses.sideTables = e.air_render_set_side_tables(handle, ust1Ptr, options.ust1Words.length);
   }
+  if (options.blendRows) {
+    if (typeof e.air_render_set_blend !== 'function') {
+      throw new Error('kernel wasm does not export air_render_set_blend (abi-v4 feature off)');
+    }
+    const [blendPtr] = stageTables(kernel, [options.blendRows]);
+    statuses.blend = e.air_render_set_blend(handle, blendPtr, options.blendRows.length / 2);
+  }
   statuses.build = e.air_render_build(handle);
   const itemCount = e.air_render_item_count(handle);
   const instanceCount = e.air_render_instance_count(handle);
@@ -1187,6 +1208,51 @@ export function runKernelTables(kernel, viewport, tables, options = {}) {
     const pePtr = e.air_render_protocol_error_ptr(handle);
     protocolError = new TextDecoder().decode(new Uint8Array(e.memory.buffer, pePtr, peLen).slice());
   }
+  // M297 abi-v4 tables (present only when the abi-v4 exports are compiled in).
+  let groupCount = 0;
+  let groups = new Float32Array(0);
+  let groupStride = 0;
+  if (typeof e.air_render_group_count === 'function') {
+    groupCount = e.air_render_group_count(handle);
+    groupStride = e.air_render_group_stride_floats();
+    if (groupCount > 0) {
+      const gPtr = e.air_render_group_ptr(handle);
+      groups = new Float32Array(e.memory.buffer, gPtr, groupCount * groupStride).slice();
+    }
+  }
+  let filterStateCount = 0;
+  let filterStates = new Float32Array(0);
+  let filterStateStride = 0;
+  if (typeof e.air_render_filter_state_count === 'function') {
+    filterStateCount = e.air_render_filter_state_count(handle);
+    filterStateStride = e.air_render_filter_state_stride_floats();
+    if (filterStateCount > 0) {
+      const p = e.air_render_filter_state_ptr(handle);
+      filterStates = new Float32Array(e.memory.buffer, p, filterStateCount * filterStateStride).slice();
+    }
+  }
+  let filterStepCount = 0;
+  let filterSteps = new Float32Array(0);
+  let filterStepStride = 0;
+  if (typeof e.air_render_filter_step_count === 'function') {
+    filterStepCount = e.air_render_filter_step_count(handle);
+    filterStepStride = e.air_render_filter_step_stride_floats();
+    if (filterStepCount > 0) {
+      const p = e.air_render_filter_step_ptr(handle);
+      filterSteps = new Float32Array(e.memory.buffer, p, filterStepCount * filterStepStride).slice();
+    }
+  }
+  let filterFunctionCount = 0;
+  let filterFunctions = new Float32Array(0);
+  let filterFunctionStride = 0;
+  if (typeof e.air_render_filter_function_count === 'function') {
+    filterFunctionCount = e.air_render_filter_function_count(handle);
+    filterFunctionStride = e.air_render_filter_function_stride_floats();
+    if (filterFunctionCount > 0) {
+      const p = e.air_render_filter_function_ptr(handle);
+      filterFunctions = new Float32Array(e.memory.buffer, p, filterFunctionCount * filterFunctionStride).slice();
+    }
+  }
   return {
     handle,
     statuses,
@@ -1205,6 +1271,18 @@ export function runKernelTables(kernel, viewport, tables, options = {}) {
     drawItemCount,
     drawItems,
     clipTable,
+    groupCount,
+    groups,
+    groupStride,
+    filterStateCount,
+    filterStates,
+    filterStateStride,
+    filterStepCount,
+    filterSteps,
+    filterStepStride,
+    filterFunctionCount,
+    filterFunctions,
+    filterFunctionStride,
     planVersion: e.air_render_plan_version(handle),
     lastStatus: e.air_render_last_status(handle),
     unsupportedFeature: e.air_render_unsupported_feature(handle),
@@ -1293,7 +1371,63 @@ export function decodeBatchRows(batches) {
   return out;
 }
 
-const ROLE_BY_NAME = Object.freeze({ background: 1, border: 2, glyph: 3, gradient: 4, shadow: 5, 'backdrop-blur': 6, filter: 7, 'pseudo-content': 8, 'text-decoration': 9, selection: 10 });
+const ROLE_BY_NAME = Object.freeze({ background: 1, border: 2, glyph: 3, gradient: 4, shadow: 5, 'backdrop-blur': 6, filter: 7, 'pseudo-content': 8, 'text-decoration': 9, selection: 10, 'group-open': 11, 'group-close': 12 });
+
+/** M297 abi-v4 blend code table (JS `LINEAR_BLEND_ID_BY_MODE` order + plus-lighter 16). */
+export const BLEND_CODE_BY_MODE = Object.freeze({
+  normal: 0,
+  multiply: 1,
+  screen: 2,
+  overlay: 3,
+  darken: 4,
+  lighten: 5,
+  'color-dodge': 6,
+  'color-burn': 7,
+  'hard-light': 8,
+  'soft-light': 9,
+  difference: 10,
+  exclusion: 11,
+  hue: 12,
+  saturation: 13,
+  color: 14,
+  luminosity: 15,
+  'plus-lighter': 16,
+});
+export const BLEND_MODE_BY_CODE = Object.freeze(
+  Object.fromEntries(Object.entries(BLEND_CODE_BY_MODE).map(([mode, code]) => [code, mode])),
+);
+export const ISOLATION_CODE_BY_KEYWORD = Object.freeze({ auto: 0, isolate: 1 });
+export const GROUP_STRIDE_FLOATS = 12;
+export const FILTER_STATE_STRIDE_FLOATS = 8;
+export const FILTER_STEP_STRIDE_FLOATS = 4;
+export const FILTER_FUNCTION_STRIDE_FLOATS = 12;
+export const FILTER_KIND_NAME_BY_CODE = Object.freeze({
+  1: 'blur',
+  2: 'brightness',
+  3: 'contrast',
+  4: 'grayscale',
+  5: 'invert',
+  6: 'opacity',
+  7: 'saturate',
+  8: 'sepia',
+  9: 'hue-rotate',
+  10: 'url',
+  11: 'drop-shadow',
+});
+
+export function blendPairForStyle(style) {
+  if (!style || typeof style !== 'object') return [0, 0];
+  const mixRaw = style.mixBlendMode;
+  const mix = typeof mixRaw === 'string' ? mixRaw.trim().toLowerCase() : 'normal';
+  const blendCode = BLEND_CODE_BY_MODE[mix === '' ? 'normal' : mix];
+  const isoRaw = style.isolation;
+  const iso = typeof isoRaw === 'string' ? isoRaw.trim().toLowerCase() : 'auto';
+  const isolationCode = ISOLATION_CODE_BY_KEYWORD[iso === '' ? 'auto' : iso];
+  if (blendCode === undefined || isolationCode === undefined) {
+    throw new Error(`unsupported blend/isolation keyword: ${String(mixRaw)} / ${String(isoRaw)}`);
+  }
+  return [blendCode >>> 0, isolationCode >>> 0];
+}
 
 const JS_DECO_LINE_CODE = Object.freeze({ underline: 1, overline: 2, 'line-through': 3 });
 const JS_DECO_STYLE_CODE = Object.freeze({ solid: 0, double: 1, dotted: 2, dashed: 3, wavy: 4 });
