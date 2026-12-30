@@ -500,21 +500,34 @@ pub fn js_parse_float_prefix(raw: &str) -> f64 {
 }
 
 /// JS `Math.round` (ties round toward +Infinity; `-0.5..0` yields -0).
+/// Implemented with `floor` + fractional test instead of `floor(x + 0.5)`
+/// so values at or above 2^52 (where adding 0.5 rounds the double up) keep
+/// the JS integer result: `Math.round(8904419165528015) === 8904419165528015`
+/// while `(x + 0.5).floor()` returns `8904419165528016`.
 pub fn js_round(x: f64) -> f64 {
     if !x.is_finite() {
         return x;
     }
-    if x >= 0.0 && x < 0.5 {
-        return 0.0;
+    let floor = x.floor();
+    let frac = x - floor;
+    let rounded = if frac >= 0.5 { floor + 1.0 } else { floor };
+    if rounded == 0.0 && x < 0.0 {
+        -0.0
+    } else {
+        rounded
     }
-    if x < 0.0 && x >= -0.5 {
-        return -0.0;
-    }
-    (x + 0.5).floor()
 }
 
-/// JS `Number.prototype.toString()` for the finite values this kernel
-/// formats (integers, 4- and 6-decimal rounded numbers, matrix scales).
+/// JS `Number.prototype.toString()` (ECMAScript `Number::toString`): shortest
+/// round-trip decimal digits chosen with round-half-even ties, printed in
+/// decimal for `1e-6 <= |n| < 1e21` and as `d.dddde±x` outside that range.
+/// Rust's `Display` for `f64` picks the shortest digits too but breaks exact
+/// ties differently (it prints `1344264530367879.3` for the double whose V8
+/// spelling is `1344264530367879.2`) and a fixed `{:.0}` integer branch
+/// prints the exact binary integer (`815923816990107264` vs V8's
+/// `815923816990107300`). The digits are therefore recovered from
+/// fixed-precision scientific formatting (which rounds half-even) at the
+/// first precision whose output parses back to the same double.
 pub fn js_number_to_string(n: f64) -> String {
     if n.is_nan() {
         return "NaN".to_string();
@@ -523,32 +536,68 @@ pub fn js_number_to_string(n: f64) -> String {
         return "0".to_string();
     }
     if n.is_infinite() {
-        return if n > 0.0 {
-            "Infinity".to_string()
-        } else {
-            "-Infinity".to_string()
-        };
+        return if n > 0.0 { "Infinity" } else { "-Infinity" }.to_string();
     }
-    let abs = n.abs();
-    if abs >= 1e-6 && abs < 1e21 {
-        if n.fract() == 0.0 {
-            return format!("{:.0}", n);
-        }
-        return format!("{}", n);
-    }
-    // JS switches to exponential notation outside [1e-6, 1e21).
-    let sci = format!("{:e}", n);
-    match sci.split_once('e') {
-        Some((mant, exp)) => {
-            let exp_val: i32 = exp.parse().unwrap_or(0);
-            if exp_val >= 0 {
-                format!("{}e+{}", mant, exp_val)
-            } else {
-                format!("{}e{}", mant, exp_val)
+    let neg = n < 0.0;
+    let x = n.abs();
+    let mut digits = String::new();
+    let mut exp10: i32 = 0;
+    for k in 1..=17 {
+        let sci = format!("{:.*e}", k - 1, x);
+        if let Ok(parsed) = sci.parse::<f64>() {
+            if parsed.to_bits() == x.to_bits() {
+                if let Some((mant, exp)) = sci.split_once('e') {
+                    exp10 = exp.parse::<i32>().unwrap_or(0);
+                    digits = mant.chars().filter(|c| c.is_ascii_digit()).collect();
+                    while digits.len() > 1 && digits.ends_with('0') {
+                        digits.pop();
+                    }
+                    break;
+                }
             }
         }
-        None => sci,
     }
+    if digits.is_empty() {
+        // Defensive fallback: Rust's own shortest representation.
+        let fallback = format!("{}", x);
+        return if neg { format!("-{}", fallback) } else { fallback };
+    }
+    let k = digits.len() as i32;
+    let s = exp10 + 1;
+    let mut out = String::new();
+    if neg {
+        out.push('-');
+    }
+    if k <= s && s <= 21 {
+        out.push_str(&digits);
+        for _ in 0..(s - k) {
+            out.push('0');
+        }
+    } else if 0 < s && s <= 21 {
+        let cut = s as usize;
+        out.push_str(&digits[..cut]);
+        out.push('.');
+        out.push_str(&digits[cut..]);
+    } else if -6 < s && s <= 0 {
+        out.push_str("0.");
+        for _ in 0..(-s) {
+            out.push('0');
+        }
+        out.push_str(&digits);
+    } else {
+        let e = s - 1;
+        out.push_str(&digits[..1]);
+        if digits.len() > 1 {
+            out.push('.');
+            out.push_str(&digits[1..]);
+        }
+        out.push('e');
+        if e >= 0 {
+            out.push('+');
+        }
+        out.push_str(&e.to_string());
+    }
+    out
 }
 
 /// JS `String(Math.round(n * 10000) / 10000)`.

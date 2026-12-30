@@ -427,3 +427,65 @@ test('sanitizer fuzz: attribute-name × hostile-value sweep parity', () => {
     assertSecurity(expected, `sweep-${iter}`);
   }
 });
+
+test('sanitizer fuzz: character-level CSS/attribute soup stays byte-identical', () => {
+  const rnd = mulberry32(0x5a17c0de);
+  const pick = (arr) => arr[Math.floor(rnd() * arr.length)];
+  const ALPH = [
+    'a', 'z', 'A', 'Z', '0', '1', '9', 'f', 'x', 'e', 'u', 'r', 'l', 'v', 's', 'c', 'p', 'i', 'n',
+    't', 'g', 'h', 'm', 'o', '-', '_', '.', ':', ',', ';', '(', ')', '[', ']', '{', '}', '<', '>',
+    '=', '"', "'", '\\', '/', '*', ' ', '\t', '\n', '\r', '\f', '\u000b', '\u0001', '\u0000',
+    '\u007f', '\u00a0', '\u2028', 'é', '中', '😀', '#', '%', '!', '+', '~', '@', '?', '&', '|', '^', '$',
+  ];
+  const FIXED = [
+    'url(', 'var(', 'image-set(', '-webkit-image-set(', 'image(', 'src(', 'type(', 'calc(',
+    'expression(', '/*', '*/', '\\75 ', '\\000075', '!important', 'currentColor', 'inherit',
+    'rgba(', 'hsl(', 'dppx', 'dpi', 'x', '1.5', '#fff',
+  ];
+  const randStr = (max) => {
+    const n = Math.floor(rnd() * max);
+    let s = '';
+    for (let i = 0; i < n; i += 1) s += pick(ALPH);
+    return s;
+  };
+  const mixed = () => {
+    if (rnd() < 0.5) {
+      const n = 1 + Math.floor(rnd() * 5);
+      let s = '';
+      for (let i = 0; i < n; i += 1) s += rnd() < 0.5 ? pick(FIXED) : randStr(6);
+      return s;
+    }
+    return randStr(30);
+  };
+  const PROPS = [
+    'fill', 'stroke', 'opacity', 'stroke-width', 'font-family', 'clip-path', 'mask',
+    'fill-opacity', 'display', 'visibility', 'color', 'vector-effect', 'href', 'd', 'data-x',
+  ];
+  for (let iter = 0; iter < 120; iter += 1) {
+    const kids = [];
+    for (let i = 0; i < 12; i += 1) {
+      const v = mixed();
+      const prop = pick(PROPS);
+      const attrs = {};
+      if (rnd() < 0.6) attrs[prop] = v;
+      if (rnd() < 0.6) attrs.style = `fill: ${v}; stroke: ${mixed()}; --x: ${mixed()}`;
+      if (rnd() < 0.2) attrs.style = mixed();
+      const node = el(pick(['rect', 'path', 'g', 'use', 'a', 'image']), attrs, []);
+      if (rnd() < 0.7) node.childNodes = [text(mixed())];
+      kids.push(node);
+    }
+    kids.push(el('style', {}, [text(mixed())]));
+    const root = el('svg', {
+      viewBox: '0 0 10 10',
+      ...(rnd() < 0.5 ? { style: `--x: ${mixed()}` } : {}),
+    }, kids);
+    chain(root);
+    const expected = serializeSvgNode(root, {});
+    const words = packSvg1(root, {});
+    const rust = runRust(words);
+    assert.equal(rust.setStatus, STATUS_OK, `char iter ${iter}: set_input`);
+    assert.equal(rust.serializeStatus, STATUS_OK, `char iter ${iter}: serialize`);
+    assert.equal(rust.text, expected, `char iter ${iter}: byte parity`);
+    assert.equal(svgCoreAdapter.serializeSvgNode(root, {}), expected, `char iter ${iter}: adapter parity`);
+  }
+});

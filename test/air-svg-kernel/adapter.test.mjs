@@ -15,6 +15,7 @@ import {
   SvgCoreAdapterError,
   SVG_CORE_ERROR,
   SVG_CORE_CAP_SVG,
+  SVG_CORE_CORE_ABI_VERSION,
   SVG_CORE_REQUIRED_FUNCTIONS,
   serializeSvgNode as productionSerialize,
   configureSvgCore,
@@ -175,11 +176,23 @@ test('adapter fails closed when the unified core lacks CAP_SVG', () => {
     SVG_CORE_ERROR.CAPABILITIES_INVALID,
     (err) => assert.equal(err.reason, 'unknown-bits'),
   );
-  const wrongCoreAbi = makeFakeCore({ air_core_abi_version: () => 1 });
+  // M256 accepts ABI 1/2/3 handles with per-ABI capability masks: an
+  // unsupported ABI version is the CORE_ABI_VERSION_MISMATCH path, while an
+  // ABI 1 handle carrying the ABI 2 mask (0xffe) fails on unknown bits.
+  const wrongCoreAbi = makeFakeCore({ air_core_abi_version: () => 4 });
   expectAdapterError(
     () => createSvgCoreAdapter(wrongCoreAbi.core),
     SVG_CORE_ERROR.CORE_ABI_VERSION_MISMATCH,
-    (err) => assert.equal(err.expected, 2),
+    (err) => assert.equal(err.expected, SVG_CORE_CORE_ABI_VERSION),
+  );
+  const abiOneV2Mask = makeFakeCore({ air_core_abi_version: () => 1 });
+  expectAdapterError(
+    () => createSvgCoreAdapter(abiOneV2Mask.core),
+    SVG_CORE_ERROR.CAPABILITIES_INVALID,
+    (err) => {
+      assert.equal(err.reason, 'unknown-bits');
+      assert.equal(err.capabilities, 0xffe);
+    },
   );
   const wrongSvgAbi = makeFakeCore({ air_svg_abi_version: () => 2 });
   expectAdapterError(

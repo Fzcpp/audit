@@ -4,6 +4,7 @@
 
 use audit_svg_kernel::css::*;
 use audit_svg_kernel::paint::*;
+use audit_svg_kernel::serialize::fmt_matrix_num;
 use audit_svg_kernel::text::*;
 use audit_svg_kernel::*;
 use std::collections::HashMap;
@@ -551,6 +552,72 @@ fn text_and_number_helpers_match_js_semantics() {
 }
 
 #[test]
+fn js_round_and_number_formatting_hold_large_value_parity() {
+    // Math.round ties toward +Infinity; values >= 2^52 are already integers
+    // and must be returned unchanged (the old floor(x + 0.5) rounded up).
+    assert_eq!(js_round(8904419165528015.0), 8904419165528015.0);
+    assert_eq!(js_round(5449278080426991.0), 5449278080426991.0);
+    assert_eq!(js_round(4503599627370495.5), 4503599627370496.0);
+    assert_eq!(js_round(0.49999999999999994), 0.0);
+    assert_eq!(js_round(-0.5).to_bits(), (-0.0_f64).to_bits());
+    assert_eq!(js_round(-0.3).to_bits(), (-0.0_f64).to_bits());
+    assert_eq!(js_round(-2.5), -2.0);
+    assert_eq!(js_round(2.5), 3.0);
+    assert!(js_round(f64::NAN).is_nan());
+    assert_eq!(js_round(f64::INFINITY), f64::INFINITY);
+    assert_eq!(js_round(f64::NEG_INFINITY), f64::NEG_INFINITY);
+
+    // fmtNum / fmtDim / fmtMatrixNum parity against V8 String(...) for
+    // values whose x*10000 / x*1e6 product crosses 2^52.
+    assert_eq!(fmt_num(890441916552.8015), "890441916552.8015");
+    assert_eq!(fmt_dim(486399567867.1669), "486399567867.1669");
+    assert_eq!(fmt_dim(662306022367.8303), "662306022367.8303");
+    assert_eq!(fmt_dim(1e21), "1e+21");
+    assert_eq!(fmt_dim(1.5e21), "1.5e+21");
+    assert_eq!(fmt_num(1e21), "1.0000000000000001e+21");
+    assert_eq!(fmt_matrix_num(5449278080.426991), "5449278080.426991");
+    assert_eq!(fmt_matrix_num(13209374.515373), "13209374.515373");
+    assert_eq!(fmt_matrix_num(-0.0000001), "0");
+    // Integers above 2^53 must follow Number#toString shortest round-trip
+    // digits, not the exact binary integer value.
+    assert_eq!(js_number_to_string(815923816990107264.0), "815923816990107300");
+    assert_eq!(js_number_to_string(407961908495053504.0), "407961908495053500");
+    assert_eq!(js_number_to_string(1e20), "100000000000000000000");
+    assert_eq!(fmt_dim(815923816990107264.0), "815923816990107300");
+    // Exact shortest-digit ties follow ECMAScript round-half-even.
+    assert_eq!(js_number_to_string(1344264530367879.25), "1344264530367879.2");
+    assert_eq!(js_number_to_string(1344264530367880.25), "1344264530367880.2");
+    assert_eq!(js_number_to_string(0.3), "0.3");
+    assert_eq!(js_number_to_string(100.0), "100");
+    assert_eq!(js_number_to_string(0.000001), "0.000001");
+    assert_eq!(js_number_to_string(0.0000001), "1e-7");
+    assert_eq!(js_number_to_string(-1344264530367879.25), "-1344264530367879.2");
+}
+
+#[test]
+fn serialize_canonicalizes_required_extensions_attribute() {
+    let mut b = root_svg();
+    b.push_attr(0, "requiredextensions", "x");
+    b.push_attr(0, "requiredfeatures", "y");
+    let g = b.push_node(0, 1, Some("g"), None);
+    b.push_attr(g, "REQUIREDEXTENSIONS", "z");
+    let out = serialize(&b.build());
+    assert!(
+        out.contains("requiredExtensions=\"x\""),
+        "lowercase attr must canonicalize to requiredExtensions: {out}"
+    );
+    assert!(
+        out.contains("requiredFeatures=\"y\""),
+        "requiredFeatures canonicalization: {out}"
+    );
+    assert!(
+        out.contains("<g requiredExtensions=\"z\"/>"),
+        "case-insensitive canonicalization: {out}"
+    );
+    assert!(!out.contains("requireExtensions"), "typo spelling must not be emitted: {out}");
+}
+
+#[test]
 fn css_comment_strip_and_escape_decode() {
     assert_eq!(strip_css_comments("a/*x*/b"), "ab");
     assert_eq!(strip_css_comments("a/**/b"), "ab");
@@ -757,6 +824,13 @@ fn wasm_abi_raw_pointer_path_works_natively() {
     let out = unsafe { std::slice::from_raw_parts(ptr, len) };
     assert_eq!(std::str::from_utf8(out).unwrap(), format!("<svg xmlns=\"{}\"/>", SVG_NS));
     assert_eq!(wasm_abi::air_svg_last_status(handle), STATUS_OK);
+    // Oversized word counts fail closed with typed 123 (INPUT_TOO_LARGE)
+    // before any pointer read or allocation; the stored snapshot survives.
+    let too_many = (SVG1_MAX_INPUT_BYTES / 4 + 1) as u32;
+    assert_eq!(wasm_abi::air_svg_set_input(handle, words.as_ptr(), too_many), 123);
+    assert_eq!(wasm_abi::air_svg_last_status(handle), 123);
+    assert_eq!(wasm_abi::air_svg_set_input(handle, words.as_ptr(), u32::MAX), 123);
+    assert_eq!(wasm_abi::air_svg_serialize(handle), STATUS_OK);
     assert_eq!(wasm_abi::air_svg_session_free(handle), STATUS_OK);
     assert_eq!(wasm_abi::air_svg_session_free(handle), STATUS_BAD_HANDLE);
     assert!(wasm_abi::air_svg_output_ptr(handle).is_null());
