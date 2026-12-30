@@ -35,7 +35,7 @@ const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
 const AUDIT_ROOT = path.resolve(TEST_DIR, '..', '..');
 const SRC_PATH = path.join(AUDIT_ROOT, 'src', 'platform', 'wx', 'wx-air-boot.mjs');
 const WASM_PATH = path.join(AUDIT_ROOT, 'crates', 'audit-font-shaper', 'dist', 'audit_font_shaper.wasm');
-const CORE_WASM_PATH = path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist-v3', 'audit_core.wasm');
+const CORE_WASM_PATH = path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist-v4', 'audit_core.wasm');
 const CORE_WASM_EXPORT_COUNT = WebAssembly.Module.exports(new WebAssembly.Module(fs.readFileSync(CORE_WASM_PATH))).length;
 
 function readWasmBytes() {
@@ -885,8 +885,8 @@ test('options.html boots on one VirtualDocument with real AirFontShaper/provider
     // M265: full validated v3 core exports go straight to the canonical
     // adapters (no namespace projections); both re-probe the core contract.
     assert.equal(boot.shaper.adapter.mode, 'unified-core');
-    assert.equal(boot.shaper.adapter.coreAbiVersion, 3);
-    assert.equal(boot.shaper.adapter.capabilities, 0x1ffe);
+    assert.equal(boot.shaper.adapter.coreAbiVersion, 4);
+    assert.equal(boot.shaper.adapter.capabilities, 0x7ffe);
     const layoutCaps = boot.assembly.layoutEngine.getCapabilities();
     assert.equal(layoutCaps.wasm.available, true);
     assert.equal(layoutCaps.wasm.injected, true);
@@ -902,8 +902,8 @@ test('options.html boots on one VirtualDocument with real AirFontShaper/provider
     assert.equal(boot.coreWasm.mode, 'wx-path');
     assert.equal(boot.coreWasm.exportCount, CORE_WASM_EXPORT_COUNT);
     assert.equal(boot.coreWasm.expectedExportCount, AUDIT_CORE_EXPORTS.length);
-    assert.equal(boot.coreWasm.abiVersion, 3);
-    assert.equal(boot.coreWasm.capabilities, 0x1ffe);
+    assert.equal(boot.coreWasm.abiVersion, 4);
+    assert.equal(boot.coreWasm.capabilities, 0x7ffe);
     assert.equal(boot.coreWasm.usedBrFallback, false);
     assert.deepEqual(boot.coreWasm.attemptedPaths, [WX_AIR_CORE_WASM_PACKAGE_PATH]);
     // M336: single core provenance — no duplicate fontWasm record; the font
@@ -2067,9 +2067,9 @@ test('Phase F F-3: bootGame injects packaged font.faf1 and the real assembly rep
   }
 });
 
-test('M232/M256 injected core fails closed on retired v1/v2 exports, wrong ABI version, or missing required CAP bits', async () => {
-  const v3Bytes = readCoreWasmBytes();
-  const v3Exports = (await WebAssembly.instantiate(v3Bytes, {})).instance.exports;
+test('M232/M256/M386 injected core fails closed on retired v1/v2/v3 exports, wrong ABI version, or missing required CAP bits', async () => {
+  const v4Bytes = readCoreWasmBytes();
+  const v4Exports = (await WebAssembly.instantiate(v4Bytes, {})).instance.exports;
   const v1DistPath = path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist', 'audit_core.wasm');
   const v1Exports = (await WebAssembly.instantiate(fs.readFileSync(v1DistPath), {})).instance.exports;
   const v2DistPath = path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist-v2', 'audit_core.wasm');
@@ -2082,7 +2082,7 @@ test('M232/M256 injected core fails closed on retired v1/v2 exports, wrong ABI v
     fontFamily: 'TestSans',
   };
 
-  // Retired v1 core exports (112 names) fail the strict ABI v3 export profile.
+  // Retired v1 core exports (112 names) fail the strict ABI v4 export profile.
   {
     const mock = createMockWx({ noWasmHost: true });
     await assert.rejects(
@@ -2093,8 +2093,8 @@ test('M232/M256 injected core fails closed on retired v1/v2 exports, wrong ABI v
     );
   }
 
-  // Retired v2 core exports (159 names, missing the 16 additive v3 exports)
-  // fail the strict ABI v3 export profile.
+  // Retired v2 core exports (159 names, missing the additive v3/v4 exports)
+  // fail the strict ABI v4 export profile.
   {
     const mock = createMockWx({ noWasmHost: true });
     await assert.rejects(
@@ -2105,10 +2105,10 @@ test('M232/M256 injected core fails closed on retired v1/v2 exports, wrong ABI v
     );
   }
 
-  // A v3-shaped core reporting ABI 1 or ABI 2 is rejected by verifyCoreWasmAbi.
-  for (const wrongVersion of [1, 2]) {
+  // A v4-shaped core reporting ABI 1, 2 or 3 is rejected by verifyCoreWasmAbi.
+  for (const wrongVersion of [1, 2, 3]) {
     const mock = createMockWx({ noWasmHost: true });
-    const wrongAbi = { ...v3Exports, air_core_abi_version: () => wrongVersion };
+    const wrongAbi = { ...v4Exports, air_core_abi_version: () => wrongVersion };
     await assert.rejects(
       () => createWxAirBoot({ ...baseOpts, wx: mock.wx, screenCanvas: mock.state.screenCanvas, coreExports: wrongAbi }),
       (e) => e instanceof WxAirBootError
@@ -2117,10 +2117,10 @@ test('M232/M256 injected core fails closed on retired v1/v2 exports, wrong ABI v
     );
   }
 
-  // A v3 core without CAP_HIT_TEST (0x100) fails the required-capability check.
+  // A v4 core without CAP_HIT_TEST (0x100) fails the required-capability check.
   {
     const mock = createMockWx({ noWasmHost: true });
-    const noHit = { ...v3Exports, air_core_capabilities: () => 0x1ffe & ~0x100 };
+    const noHit = { ...v4Exports, air_core_capabilities: () => 0x7ffe & ~0x100 };
     await assert.rejects(
       () => createWxAirBoot({ ...baseOpts, wx: mock.wx, screenCanvas: mock.state.screenCanvas, coreExports: noHit }),
       (e) => e instanceof WxAirBootError
@@ -2129,10 +2129,10 @@ test('M232/M256 injected core fails closed on retired v1/v2 exports, wrong ABI v
     );
   }
 
-  // A v3 core without CAP_ARENA_HANDOFF (0x1000) fails the required-capability check.
+  // A v4 core without CAP_ARENA_HANDOFF (0x1000) fails the required-capability check.
   {
     const mock = createMockWx({ noWasmHost: true });
-    const noArena = { ...v3Exports, air_core_capabilities: () => 0x1ffe & ~0x1000 };
+    const noArena = { ...v4Exports, air_core_capabilities: () => 0x7ffe & ~0x1000 };
     await assert.rejects(
       () => createWxAirBoot({ ...baseOpts, wx: mock.wx, screenCanvas: mock.state.screenCanvas, coreExports: noArena }),
       (e) => e instanceof WxAirBootError
@@ -2422,16 +2422,16 @@ test('M306 wx-air-boot binds the unified core as the module-level animation kern
     assert.ok(bound, 'boot binds the module-level animation kernel adapter');
     assert.equal(bound.namespace, 'anim');
     assert.equal(bound.abiVersion, 1);
-    assert.equal(bound.coreAbiVersion, 3);
+    assert.equal(bound.coreAbiVersion, 4);
     assert.equal(bound.capabilityBit, 0x400);
-    assert.equal(bound.capabilities, 0x1ffe);
+    assert.equal(bound.capabilities, 0x7ffe);
     assert.equal(bound.hasCapability(), true);
     const animStats = boot.getStats().anim;
     assert.equal(animStats.bound, true);
     assert.equal(animStats.namespace, 'anim');
     assert.equal(animStats.abiVersion, 1);
-    assert.equal(animStats.coreAbiVersion, 3);
-    assert.equal(animStats.capabilities, 0x1ffe);
+    assert.equal(animStats.coreAbiVersion, 4);
+    assert.equal(animStats.capabilities, 0x7ffe);
     assert.equal(animStats.capabilityBit, 0x400);
     assert.equal(boot.stats.anim.bound, true);
   } finally {
@@ -2439,13 +2439,13 @@ test('M306 wx-air-boot binds the unified core as the module-level animation kern
   }
   assert.equal(getAnimKernelAdapter(), null, 'dispose clears the module-level binding when this boot owns it');
   assert.equal(boot.getStats().anim.bound, false);
-  assert.equal(boot.getStats().anim.capabilities, 0x1ffe, 'adapter provenance stays reported after dispose');
+  assert.equal(boot.getStats().anim.capabilities, 0x7ffe, 'adapter provenance stays reported after dispose');
 });
 
 test('M306 wx-air-boot fails closed when the injected core lacks CAP_ANIM and leaves no adapter bound', async () => {
-  const v3Bytes = readCoreWasmBytes();
-  const v3Exports = (await WebAssembly.instantiate(v3Bytes, {})).instance.exports;
-  const noAnim = { ...v3Exports, air_core_capabilities: () => 0x1ffe & ~0x400 };
+  const v4Bytes = readCoreWasmBytes();
+  const v4Exports = (await WebAssembly.instantiate(v4Bytes, {})).instance.exports;
+  const noAnim = { ...v4Exports, air_core_capabilities: () => 0x7ffe & ~0x400 };
   assert.equal(getAnimKernelAdapter(), null);
   const mock = createMockWx();
   await assert.rejects(

@@ -161,8 +161,8 @@ function makeCorePair(tmp) {
   fs.mkdirSync(dir, { recursive: true });
   const core = path.join(dir, 'audit_core.wasm');
   const coreBr = path.join(dir, 'audit_core.wasm.br');
-  const coreBytes = fs.readFileSync(path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist-v3', 'audit_core.wasm'));
-  const coreBrBytes = fs.readFileSync(path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist-v3', 'audit_core.wasm.br'));
+  const coreBytes = fs.readFileSync(path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist-v4', 'audit_core.wasm'));
+  const coreBrBytes = fs.readFileSync(path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist-v4', 'audit_core.wasm.br'));
   fs.writeFileSync(core, coreBytes);
   fs.writeFileSync(coreBr, coreBrBytes);
   return { core, coreBr, coreBytes: coreBytes.length, coreBrBytes: coreBrBytes.length };
@@ -507,7 +507,7 @@ test('M1491/M359 bundle: attachGlobalKey exposes the export namespace on GameGlo
   });
 });
 
-test('M1491/M232/M256/M355 real engine bundle: AIR1 export surface, 113-module pruned closure (116 loaded), size bounds, ES2018 + scan clean, locked-vm load', () => {
+test('M1491/M232/M256/M355/M409 real engine bundle: AIR1 export surface, 114-module pruned closure (117 loaded), size bounds, ES2018 + scan clean, locked-vm load', () => {
   const bundle = getRealEngineBundle();
   assert.equal(bundle.schemaVersion, ENGINE_BUNDLE_SCHEMA_VERSION);
   assert.equal(bundle.targetEcmaVersion, 2018);
@@ -524,12 +524,13 @@ test('M1491/M232/M256/M355 real engine bundle: AIR1 export surface, 113-module p
   // rust-layout reaches ust1-codec, which in turn pulls the side-table
   // validate + codec modules into the graph; the facade + schema modules stay
   // out of the graph):
-  // M355 re-pin against the current M326/M341 build output: 116 loaded modules
-  // / 3 pure-barrel-only pruned / 113 bundled (M256 was 107/3/104; the graph
-  // growth comes from later src/** modules on this base, not from these tests).
-  assert.equal(bundle.loadedModuleCount, 116);
+  // M409 re-pin against the current base (225ee052) build output: 117 loaded
+  // modules / 3 pure-barrel-only pruned / 114 bundled (M355 was 116/3/113; the
+  // graph growth comes from later src/** modules on this base, not from these
+  // tests).
+  assert.equal(bundle.loadedModuleCount, 117);
   assert.equal(bundle.prunedModuleCount, 3);
-  assert.equal(bundle.moduleCount, 113, `real engine closure must be 113 modules, got ${bundle.moduleCount}`);
+  assert.equal(bundle.moduleCount, 114, `real engine closure must be 114 modules, got ${bundle.moduleCount}`);
   assert.equal(bundle.attachGlobalKey, ENGINE_BUNDLE_GLOBAL_KEY);
 
   // Budget: engine bundle is the audit-engine normal subpackage root game.js.
@@ -750,7 +751,7 @@ test('M1491/M186 build: engine bundle lands at audit-engine/game.js, unified cor
     assert.equal(WX_ENTRY_AUDIT_CORE_WASM_PATHS.coreBr, 'audit-wasm/audit_core.wasm.br');
     assert.equal(built.buildInfo.auditWasm.stagingMode, 'core');
     assert.equal(built.buildInfo.auditCore.validated, true);
-    assert.equal(built.buildInfo.auditCore.exports, WebAssembly.Module.exports(new WebAssembly.Module(fs.readFileSync(path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist-v3', 'audit_core.wasm')))).length);
+    assert.equal(built.buildInfo.auditCore.exports, WebAssembly.Module.exports(new WebAssembly.Module(fs.readFileSync(path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist-v4', 'audit_core.wasm')))).length);
     assert.equal(built.buildInfo.auditCore.imports, 0);
     assert.equal(built.buildInfo.auditCore.br.matchesPlain, true);
     assert.equal(fs.existsSync(path.join(outDir, 'audit-wasm', 'audit_layout_kernel.wasm')), false, 'retired layout kernel must not be staged');
@@ -993,7 +994,7 @@ test('M1491 guards/fail-closed: reserved subpackage paths, wasm/font collisions,
       'templates/good.html': '<html><body><p>ok</p></body></html>',
     });
 
-    const coreDist = path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist-v3', 'audit_core.wasm');
+    const coreDist = path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist-v4', 'audit_core.wasm');
 
     const cases = [
       [{ wasmSources: [layout], wasmUrls: ['shared/kernel.wasm'] }, 'WX_BUILD_INVALID_WASM_URL'],
@@ -1075,8 +1076,8 @@ test('M1491 --force/marker: engine subpackages respect unmarked-dir guard, prese
     assert.ok(fs.existsSync(path.join(outAbs, WX_BUILD_MARKER_FILE)));
     assert.ok(fs.existsSync(path.join(outAbs, 'audit-engine', 'game.js')));
     // Engine bundle intent auto-stages the unified audit core (+ .wasm.br twin) into audit-wasm (M186 policy).
-    const coreDist = path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist-v3', 'audit_core.wasm');
-    const coreBrDist = path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist-v3', 'audit_core.wasm.br');
+    const coreDist = path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist-v4', 'audit_core.wasm');
+    const coreBrDist = path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist-v4', 'audit_core.wasm.br');
     assert.deepEqual(fs.readFileSync(path.join(outAbs, 'audit-wasm', 'audit_core.wasm')), fs.readFileSync(coreDist));
     assert.deepEqual(fs.readFileSync(path.join(outAbs, 'audit-wasm', 'audit_core.wasm.br')), fs.readFileSync(coreBrDist));
     assert.equal(fs.existsSync(path.join(outAbs, 'audit-wasm', 'audit_layout_kernel.wasm')), false, 'legacy layout kernel must not be staged by default');
@@ -1135,8 +1136,8 @@ test('ADR-029: a >4 MiB engine bundle passes (normal subpackage uncapped); offic
 
 test('budget scope after ADR-029: real probe package keeps main tiny, audit-engine normal subpackage uncapped, official limits unchanged', () => {
   withTempDir('audit-wx-budget-probe-', (tmp) => {
-    const coreWasm = path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist-v3', 'audit_core.wasm');
-    const coreBrWasm = path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist-v3', 'audit_core.wasm.br');
+    const coreWasm = path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist-v4', 'audit_core.wasm');
+    const coreBrWasm = path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist-v4', 'audit_core.wasm.br');
     const probeFont = path.join(tmp, 'arial.ttf');
     fs.writeFileSync(probeFont, Buffer.alloc(1045956));
     const outDir = path.join(tmp, 'out', 'budget-probe');
