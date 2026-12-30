@@ -155,6 +155,67 @@ test('M260 resolver view omit option hides supported members without mutating th
   assert.equal(Object.isFrozen(view), true);
 });
 
+test('M347 layout-hook view (omit resolveNode) stays v2-native through the M309 facade getters', () => {
+  const facade = makeFacade();
+  const hookView = createStyleKernelResolverView(facade, { omit: ['resolveNode'] });
+  // Every getter the assembly layout hooks gate on (`typeof resolver.x ===
+  // 'function'`) is exposed on the hook view even though `resolveNode` is
+  // omitted, so the hooks run over the 128-word v2 rows / UST1 rows instead
+  // of falling back to v1 slot reads.
+  const layoutHookGetters = [
+    'getStyleRecordV2', 'getStyleRecordV2SideTables', 'getRootFontSize', 'getTextOverflow',
+    'getVerticalAlign', 'getFlexBasis', 'getTableStyle', 'getPseudoRules', 'getPseudoContent',
+    'getMarginAuto', 'getGridStyle', 'getBackgroundLayers', 'getStyleShadows', 'getAnimationStyle',
+    'getFlexStyle', 'getAlignSelf', 'getAlignContent', 'getFlexOrder', 'getAspectRatio',
+    'getTextStyle', 'getComputedBox',
+  ];
+  for (const name of layoutHookGetters) {
+    assert.equal(typeof hookView[name], 'function', `hook view exposes ${name}`);
+  }
+  // `resolvePseudo` returns the 128-word v2 row (the pseudo paint/layout v2
+  // path) and `resolveNode` is only hidden on the hook view, not the resolver
+  // view the pseudo paint bridge consumes.
+  const root = doc([el('div', { className: 'a' })]);
+  const viewport = { width: 1000, height: 800 };
+  facade.resolveTree(root, { viewport });
+  const node = root.childNodes[0];
+  const pseudoRow = hookView.resolvePseudo(node, '::before', { viewport });
+  assert.ok(pseudoRow instanceof Uint32Array, 'resolvePseudo returns a Uint32Array row');
+  assert.equal(pseudoRow.length, 128, 'resolvePseudo returns the 128-word v2 row');
+  assert.deepEqual(Array.from(pseudoRow), Array.from(facade.getStyleRecordV2(node, '::before')));
+  // `getMarginAuto` / `getGridStyle` / `getAspectRatio` answer over v2 rows.
+  assert.deepEqual(
+    hookView.getMarginAuto(node, { viewport }),
+    facade.getMarginAuto(node, { viewport }),
+    'getMarginAuto forwards over v2 words',
+  );
+  assert.equal(hookView.getGridStyle(node), null, 'non-grid node has no grid side row');
+  assert.equal(hookView.getAspectRatio(node, { viewport }), undefined, 'undeclared aspect-ratio');
+  assert.equal(hookView.getFlexStyle(node, { viewport }), undefined, 'undeclared flex style');
+});
+
+test('M347 resolveNode / resolvePseudo reuse the resolved snapshot for the same context key', () => {
+  const facade = makeFacade();
+  const root = doc([el('div', { className: 'a' })]);
+  const viewport = { width: 1000, height: 800 };
+  const first = facade.resolveTree(root, { viewport });
+  const node = root.childNodes[0];
+  const row = first.stylesV2.get(node);
+  assert.ok(row instanceof Uint32Array);
+  // Same normalized context key: the row instance is reused (no full
+  // re-resolve per node/pseudo lookup in the layout + paint paths).
+  const viaNode = facade.resolveNode(node, { viewport });
+  assert.equal(viaNode, row, 'resolveNode reuses the snapshot row');
+  const viaPseudo = facade.resolvePseudo(node, '::before', { viewport });
+  assert.equal(viaPseudo, facade.getStyleRecordV2(node, '::before'));
+  // A changed viewport re-resolves.
+  const changed = facade.resolveNode(node, { viewport: { width: 500, height: 400 } });
+  assert.notEqual(changed, row, 'a changed viewport re-resolves');
+  // An opaque pseudo-state source is never cache-reused.
+  const opaque = facade.resolvePseudo(node, '::before', { viewport, pseudoStates: () => [] });
+  assert.ok(opaque === null || opaque instanceof Uint32Array);
+});
+
 test('M260 resolver view fails closed on invalid facade/options', () => {
   const expectInvalid = (fn, detailsKey, label) => {
     assert.throws(

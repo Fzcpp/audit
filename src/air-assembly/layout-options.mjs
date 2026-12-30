@@ -200,6 +200,22 @@
  *     (`LAYOUT_CORE_CAP_*`) plus whether an
  *     explicit layout source was supplied (the assembly skips its standalone wasm auto-loader).
  *
+ *   - M347 (W3.5 S3) style-kernel mode hook surface: with the kernel resolver
+ *     view the layout hooks are served by the M309 facade getters over the
+ *     128-word StyleRecord v2 rows (`getStyleRecordV2` /
+ *     `getStyleRecordV2SideTables` / `getGridStyle` / `getMarginAuto` /
+ *     `getFlexStyle` / `getAlignSelf` / `getAlignContent` / `getFlexOrder` /
+ *     `getAspectRatio` / `getVerticalAlign` / `getFlexBasis` / `getRootFontSize`
+ *     / `getTextStyle` / `getTextOverflow` / `getTableStyle` / `getPseudoStyle`
+ *     / `getPseudoContent`). The kernel view omits `resolveNode`,
+ *     `_lookupSideEntry` and the unsupported stubs, so the side-entry readers
+ *     (`refreshedSideEntryOf` / `sideEffectiveFor` / `ownDeclarationsFor` /
+ *     inherited spacing walkers) read as unavailable and the hooks fall
+ *     through to those accessors; v1-slot reads on a v2 row are guarded
+ *     (`isStyleRecordV2Row`) and fail soft. `getMathLengthDecomps` (calc()
+ *     decomposition has no v2 slot) and `getTableSpan` (host DOM data; the
+ *     kernel view hides `getTableSpan`) are not installed in kernel mode.
+ *
  * Pure JS, browser-safe: no Node builtins, no host globals.
  */
 
@@ -228,6 +244,10 @@ import { matchesMedia, StyleResolver } from '../air-style/resolver.mjs';
 import { parseCssDeclarations } from './css-text.mjs';
 import { AIR_ASSEMBLY_ERROR, airAssemblyError, errorMessage } from './errors.mjs';
 import { readStyleF32, readStyleU32, STYLE_U32, TEXT_ALIGN, WHITE_SPACE } from '../air-contracts/style-contract.mjs';
+import {
+  STYLE_V2_KIND,
+  STYLE_V2_WORD,
+} from '../air-contracts/style-record-v2.mjs';
 import {
   SIDE_TABLE_REF_WORD,
   SIDE_V2_FONT_STYLE,
@@ -1123,8 +1143,8 @@ export function createResolverLayoutHooks(resolver, options = {}) {
       try {
         const record = resolver.resolveNode(node, { viewport: resolveViewport(viewport) });
         if (record) {
-          const resolved = readStyleF32(record, STYLE_U32.FONT_SIZE);
-          if (Number.isFinite(resolved) && resolved >= 0) fontSize = resolved;
+          const resolved = fontSizeOfRecord(record);
+          if (resolved !== undefined) fontSize = resolved;
         }
       } catch (_fontSizeError) {
         // Default font size.
@@ -1907,8 +1927,34 @@ export function createResolverLayoutHooks(resolver, options = {}) {
     return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
   }
 
+  // M347: a 128-word StyleRecord v2 row (kernel-mode `resolveNode` /
+  // `getStyleRecordV2` output) is never a v1 80-word record; v1 slot reads
+  // would land on unrelated words. Every v1-slot reader below is guarded so a
+  // v2 row yields `undefined` (fail-soft) instead of garbage.
+  function isStyleRecordV2Row(record) {
+    if (!record || typeof record !== 'object') return false;
+    if (record instanceof Uint32Array) return record.length >= STYLE_RECORD_V2_STRIDE_WORDS;
+    if (record.u32 && typeof record.u32.length === 'number') return record.u32.length >= STYLE_RECORD_V2_STRIDE_WORDS;
+    return false;
+  }
+
+  function v2FontSizeOfRow(record) {
+    try {
+      const words = record instanceof Uint32Array ? record : record.u32;
+      if (!words || (words[STYLE_V2_WORD.FONT_SIZE_KIND] >>> 0) !== STYLE_V2_KIND.scalar.value) return undefined;
+      const scratch = new Float32Array(1);
+      const bits = new Uint32Array(scratch.buffer);
+      bits[0] = words[STYLE_V2_WORD.FONT_SIZE_VALUE] >>> 0;
+      const value = scratch[0];
+      return Number.isFinite(value) && value >= 0 ? value : undefined;
+    } catch (_v2FontSizeError) {
+      return undefined;
+    }
+  }
+
   function fontSizeOfRecord(record) {
     if (!record || typeof record !== 'object') return undefined;
+    if (isStyleRecordV2Row(record)) return v2FontSizeOfRow(record);
     try {
       const value = readStyleF32(record, STYLE_U32.FONT_SIZE);
       return Number.isFinite(value) && value >= 0 ? value : undefined;
@@ -2110,6 +2156,10 @@ export function createResolverLayoutHooks(resolver, options = {}) {
       if (onlyUndefined && out[key] !== undefined) return;
       out[key] = value;
     };
+    // M347: v1 80-word slot reads are skipped for a v2 row (kernel-mode
+    // `resolveNode` result); the v2 textExtras row / getTextStyle accessor
+    // feed the same fields on that path.
+    if (isStyleRecordV2Row(record)) return out;
     put('fontSize', fontSizeOfRecord(record));
     const lineHeightSlot = finiteOrUndefined(recordSlot(record, STYLE_U32.LINE_HEIGHT, readStyleF32));
     if (lineHeightSlot !== undefined && lineHeightSlot >= 0) put('lineHeightPx', lineHeightSlot);

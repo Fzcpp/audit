@@ -231,20 +231,30 @@
  *   - Content/counter lookups delegate through the facade's `contentDelegate`
  *     to the JS `getPseudoContent` path (documented kernel gap; the delegate
  *     StyleResolver is created lazily on first use and never resolves rows).
- *     Kernel facade gaps (v1 records, BoxExtras `getBoxExtras`/`getComputedBox`,
- *     `getMarginAuto`, `getGridStyle`, `getBackgroundLayers`, `getStyleShadows`,
- *     `getAnimationStyle`, `getTableSpan`, `getTextStyle`, `getFlexStyle`,
- *     `getAlignSelf`, `getAlignContent`, `getFlexOrder`, `getAspectRatio`,
- *     `getCalcLengths`, `getMathLengthDecomps`, JS-private `_lookup*`/`_tables`/
- *     `_cache` introspection) are omitted from the view: assembly/runtime
- *     providers gated on those members are not installed instead of being
- *     routed to the JS cascade. Layout consumes the v2 rows + side tables
- *     (`getStyleRecordV2` hook + `handle.runtime.ensureLayoutCurrent()`), so
- *     layout boxes match JS mode. The render plan still reads v1 slots from
- *     `styleOf` (W3.5 pending), so `handle.renderFrame` /
- *     `handle.runtime.renderFrame` fail closed with
- *     `AirAssemblyError(RUNTIME_FAILED)` in kernel mode instead of drawing an
- *     empty plan.
+ *     M309 exposed the facade getters over the kernel's existing outputs
+ *     (`getMarginAuto`, `getGridStyle`, `getBackgroundLayers`, `getStyleShadows`,
+ *     `getAnimationStyle`, `getTextStyle`, `getComputedBox`, `getFlexStyle`,
+ *     `getAlignSelf`, `getAlignContent`, `getFlexOrder`, `getAspectRatio`);
+ *     remaining facade gaps (`getBoxExtras`, `getTableSpan`, `getCalcLengths`,
+ *     `getMathLengthDecomps`, `getSideTables`, `setRules`, JS-private
+ *     `_lookup*`/`_tables`/`_cache` introspection) are omitted from the view:
+ *     assembly/runtime providers gated on those members are not installed
+ *     instead of being routed to the JS cascade.
+ *   - W3.5 S3 render unlock (M347): kernel mode renders. `styleOf` serves the
+ *     128-word v2 rows (`styles` stays null; runtime v2-native access, M340
+ *     S2), the render plan normalizes v2-only rows with the UST1 side tables
+ *     (M308 S1), pseudo descriptors carry the v2 row + `styleRecordV2`
+ *     (`pseudo-elements.mjs`), and the layout hooks consume the M309 facade
+ *     getters over v2 rows (`getStyleRecordV2` / `getStyleRecordV2SideTables` /
+ *     `getGridStyle` / `getMarginAuto` / `getTextStyle` / ...). `hookResolver`
+ *     still omits `resolveNode`: every hook is v2-native through the facade
+ *     getters, while the remaining v1-slot readers (`svg-resources` style
+ *     resolution, layout-options `resolveNode` fallbacks, `_lookupSideEntry`
+ *     side-entry readers) stay on their fail-soft "unavailable" paths instead
+ *     of reading v2 rows as v1 slots. `handle.renderFrame` /
+ *     `handle.runtime.renderFrame` render in kernel mode; extras-only fields
+ *     the kernel cannot represent fail closed with a typed kernel row error
+ *     (M309 S4a) rather than silently dropping.
  *   - Kernel mode fails closed on: missing kernel binding (no JS fallback),
  *     unified core without the STYLE capability bit, decoded (non-APR1-bytes)
  *     `precompiledRules`, malformed rules, kernel binding validation failures
@@ -2675,9 +2685,14 @@ export function createAir1RuntimeAssembly(options = {}) {
         );
       }
       styleResolver = createStyleKernelResolverView(kernelStyleFacade);
-      // Layout hooks / svg resources still read v1 80-word slots from
-      // `resolveNode` results; the view omits it so they take their
-      // fail-soft "unavailable" paths instead of reading v2 rows as v1.
+      // M347 (W3.5 S3): the layout hooks are v2-native through the M309
+      // facade getters (getStyleRecordV2 / getStyleRecordV2SideTables /
+      // getGridStyle / getMarginAuto / getTextStyle / getFlexStyle /
+      // getAspectRatio / ...), so they need no v1 `resolveNode` record. The
+      // view keeps `resolveNode` omitted: `svg-resources` style resolution and
+      // the layout-options fallbacks that still read v1 80-word slots from
+      // `resolveNode` results then take their fail-soft "unavailable" paths
+      // instead of misreading a 128-word v2 row as a v1 record.
       hookResolver = createStyleKernelResolverView(kernelStyleFacade, { omit: ['resolveNode'] });
     } else {
       styleResolver = new StyleResolver({ defaultFontSize: resolverDefaultFontSize });
@@ -3490,11 +3505,6 @@ export function createAir1RuntimeAssembly(options = {}) {
         { cause: err },
       );
     }
-    if (styleKernelMode === STYLE_KERNEL_MODE_KERNEL && runtime && typeof runtime.renderFrame === 'function') {
-      // Direct `handle.runtime.renderFrame()` callers hit the same fail-closed
-      // guard as `handle.renderFrame`.
-      runtime.renderFrame = () => { throw styleKernelRenderUnsupportedError(); };
-    }
 
     const viewportNow = () => {
       try {
@@ -3898,23 +3908,8 @@ export function createAir1RuntimeAssembly(options = {}) {
       ? fontPromise
       : Promise.all(readyParts).then(combineReadyParts);
 
-    // M260: kernel-mode frames would paint nothing: the runtime/render-plan
-    // consumers still read v1 80-word StyleRecord slots from `styleOf(node)`
-    // and the v2 render-plan path requires a consistent v1 record beside the
-    // v2 words (`v2WordsConsistentWithRecord`). Until the W3.5 render-plan/
-    // runtime v2 migration lands, kernel mode fails closed on the frame path
-    // instead of drawing an empty plan; style resolution (`handle.styleResolver`)
-    // and layout (`handle.runtime.ensureLayoutCurrent()` / `layoutEngine`) work.
-    function styleKernelRenderUnsupportedError() {
-      return airAssemblyError(
-        AIR_ASSEMBLY_ERROR.RUNTIME_FAILED,
-        "createAir1RuntimeAssembly: renderFrame is unavailable in styleKernelMode: 'kernel': the render plan still consumes v1 80-word StyleRecords from styleOf (W3.5 v2 migration pending), so a kernel-mode frame would draw nothing; use handle.styleResolver and handle.runtime.ensureLayoutCurrent() for style/layout until then",
-      );
-    }
-
     function renderFrame(timestamp) {
       if (disposed) return { rendered: false, reason: 'disposed' };
-      if (styleKernelMode === STYLE_KERNEL_MODE_KERNEL) throw styleKernelRenderUnsupportedError();
       // M1002 r2: new assembly frame generation bounds missing-entry refresh
       // resolves in deps.boxExtrasOf to one per node per frame.
       backdropExtrasCaches.frameGeneration = (backdropExtrasCaches.frameGeneration || 0) + 1;
