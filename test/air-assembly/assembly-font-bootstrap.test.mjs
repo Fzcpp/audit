@@ -18,7 +18,7 @@ import { createAir1RuntimeAssembly } from './helpers.mjs';
 const WASM = readFontShaperWasm();
 const EMPTY_RULES = { version: 1, rules: [] };
 function bootBrowserAir1(options) {
-  return browserBootstrapAir1({ precompiledRules: EMPTY_RULES, ...options });
+  return browserBootstrapAir1({ precompiledRules: EMPTY_RULES, renderPlanMode: 'js', ...options });
 }
 const TTF = buildTestTtf();
 

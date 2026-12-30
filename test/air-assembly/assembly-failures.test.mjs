@@ -219,6 +219,7 @@ test('browserBootstrapAir1 renders through the browser host shell and publishes 
     viewport: { width: 320, height: 240, dpr: 1 },
     shaperWasmBytes: WASM,
     precompiledRules: EMPTY_RULES,
+    renderPlanMode: 'js',
     fetchBytes: (url) => {
       fetchCalls.push(url);
       return Promise.resolve(new Uint8Array([4, 5, 6]));
@@ -269,6 +270,7 @@ test('browserBootstrapAir1 accepts a prebuilt host without env and exposes host/
     html: '<div style="width:100%;height:10px;background:#ff0000"></div>',
     shaperWasmBytes: WASM,
     precompiledRules: EMPTY_RULES,
+    renderPlanMode: 'js',
   });
   try {
     assert.equal(handle.host, host);

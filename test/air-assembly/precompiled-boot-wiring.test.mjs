@@ -86,6 +86,9 @@ function buildAssembly({ html, cssTexts = [], precompiledRules, viewport = VIEWP
     doc,
     precompiledRules: rules,
     viewport: { width: viewport.width, height: viewport.height, dpr: viewport.dpr },
+    // JS-oracle harness: this suite inspects JS plan internals (drawPlan /
+    // capturePlans) so it opts out of the M387 kernel default.
+    renderPlanMode: 'js',
   };
   if (composite !== undefined) options.composite = composite;
   const handle = createAir1RuntimeAssembly(options);

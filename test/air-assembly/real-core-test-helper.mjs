@@ -31,6 +31,19 @@ export const TEST_CORE_V3_WASM_URL = new URL(
   import.meta.url,
 );
 
+export const TEST_CORE_V4_WASM_URL = new URL(
+  '../../crates/audit-core/dist-v4/audit_core.wasm',
+  import.meta.url,
+);
+
+export function readTestCoreV4WasmBytes() {
+  return new Uint8Array(fs.readFileSync(TEST_CORE_V4_WASM_URL));
+}
+
+export function loadTestUnifiedCoreV4() {
+  return loadCoreWasm({ wasmBytes: readTestCoreV4WasmBytes(), abi: 4 });
+}
+
 export function readTestCoreV3WasmBytes() {
   return new Uint8Array(fs.readFileSync(TEST_CORE_V3_WASM_URL));
 }

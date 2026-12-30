@@ -73,7 +73,7 @@ test('throwing options.viewport and options.fetchBytes getters fail closed as IN
 test('options.env is read exactly once and a null-prototype options object is accepted', () => {
   const fake = createFakeBrowserEnv({ width: 320, height: 240, dpr: 1 });
   let envReads = 0;
-  const options = { html: HTML, shaperWasmBytes: WASM, precompiledRules: EMPTY_RULES };
+  const options = { html: HTML, shaperWasmBytes: WASM, precompiledRules: EMPTY_RULES, renderPlanMode: 'js' };
   Object.defineProperty(options, 'env', {
     configurable: true,
     enumerable: true,
@@ -95,6 +95,7 @@ test('options.env is read exactly once and a null-prototype options object is ac
   bare.html = HTML;
   bare.shaperWasmBytes = WASM;
   bare.precompiledRules = EMPTY_RULES;
+  bare.renderPlanMode = 'js';
   const bareHandle = browserBootstrapAir1(bare);
   try {
     assert.equal(bareHandle.renderFrame(1).rendered, true);
@@ -174,7 +175,7 @@ test('throwing host method getter stays PLATFORM_INVALID and a callable host is 
   const callableHost = function callableHost() {};
   for (const key of Object.keys(backing)) callableHost[key] = backing[key];
   callableHost.__state = backing.__state;
-  const handle = browserBootstrapAir1({ host: callableHost, html: HTML, shaperWasmBytes: WASM, precompiledRules: EMPTY_RULES });
+  const handle = browserBootstrapAir1({ host: callableHost, html: HTML, shaperWasmBytes: WASM, precompiledRules: EMPTY_RULES, renderPlanMode: 'js' });
   try {
     assert.equal(handle.host, callableHost);
     assert.equal(handle.renderFrame(1).rendered, true);
