@@ -518,6 +518,43 @@ impl TransitionRegistry {
     pub fn prune_by_node_ids(&mut self, seen: &BTreeSet<i32>) {
         self.entries.retain(|(node_id, _), _| seen.contains(node_id));
     }
+
+    /// Snapshot of the active transition tracks for one `(node_id, pseudo)`
+    /// entry, ordered by `TransKind::index()` (the order active tracks are
+    /// stored). Used by the `anim-v2` metadata block so callers can rebuild
+    /// `inspect().tracks` without re-sampling.
+    pub fn tracks_snapshot(&self, key: (i32, u32)) -> Vec<TrackSnapshot> {
+        let entry = match self.entries.get(&key) {
+            Some(e) => e,
+            None => return Vec::new(),
+        };
+        entry
+            .tracks
+            .iter()
+            .map(|(&k, track)| TrackSnapshot {
+                kind: TransKind::from_index(k as usize),
+                from: track.from.clone(),
+                to: track.to.clone(),
+                start_time_ms: track.start_time_ms,
+                duration_ms: track.duration_ms,
+                delay_ms: track.delay_ms,
+                easing: track.easing.clone(),
+            })
+            .collect()
+    }
+}
+
+/// Public view of one active transition track (mirrors the JS oracle
+/// `inspect().tracks[]` entry fields plus the structured easing).
+#[derive(Debug, Clone, PartialEq)]
+pub struct TrackSnapshot {
+    pub kind: TransKind,
+    pub from: TransValue,
+    pub to: TransValue,
+    pub start_time_ms: f64,
+    pub duration_ms: f64,
+    pub delay_ms: f64,
+    pub easing: EasingSpec,
 }
 
 /// Apply transition overrides on top of animation overrides (JS

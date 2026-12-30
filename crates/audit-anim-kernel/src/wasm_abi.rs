@@ -15,7 +15,9 @@
 //!   air_anim_sample(handle, time_ms: f64, styles_ptr: *const u32,
 //!       style_word_count: u32, tree_ptr: *const u32, node_word_count: u32,
 //!       flags: u32) -> u32
-//!       (flags bit0 CSS animations, bit1 CSS transitions, other bits 0;
+//!       (flags bit0 CSS animations, bit1 CSS transitions; with the opt-in
+//!        `anim-v2` feature bit2 = `ANC1` context node table and bit3 =
+//!        `ANM1` metadata output block after the rows; other bits 0;
 //!        styles = 128-word StyleRecord v2 rows, tree = 8-word AnimNodeRows)
 //!   air_anim_styles_ptr(handle) -> *const u32 (sampled 128-word rows)
 //!   air_anim_styles_count(handle) -> u32 (= node row count)
@@ -310,5 +312,86 @@ mod tests {
         assert_eq!(air_anim_set_keyframes(handle, bad_ptr, 12), STATUS_INVALID_ARGUMENT);
         assert_eq!(air_anim_set_keyframes(handle, std::ptr::null(), 4), STATUS_INVALID_ARGUMENT);
         assert_eq!(air_anim_session_free(handle), 0);
+    }
+
+    #[cfg(feature = "anim-v2")]
+    #[test]
+    fn anim_v2_context_and_metadata_through_wasm_abi() {
+        let doc = audit_ust1::Ust1Document {
+            style_count: 0,
+            strings: Vec::new(),
+            tables: audit_ust1::SideTables::default(),
+        };
+        let doc_bytes = audit_ust1::encode(&doc).unwrap();
+        let doc_words: Vec<u32> = doc_bytes
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        let handle = air_anim_session_new();
+        let ptr = air_anim_input_ensure(doc_words.len() as u32 * 4);
+        assert!(!ptr.is_null());
+        unsafe {
+            std::ptr::copy_nonoverlapping(doc_words.as_ptr(), ptr as *mut u32, doc_words.len());
+        }
+        assert_eq!(
+            air_anim_set_side_tables(handle, ptr as *const u32, doc_words.len() as u32),
+            STATUS_OK
+        );
+
+        let mut style = [0u32; 128];
+        style[75] = 1;
+        style[76] = 16.0f32.to_bits();
+        style[83] = 1;
+        style[84] = 1.0f32.to_bits();
+        style[96] = 1.0f32.to_bits();
+        style[100] = 1.0f32.to_bits();
+        let node = [(-1i32) as u32, 0, 0, 7, 0, 0, 0, 0];
+        let ctx = crate::extension::encode_context_table(
+            &crate::sample::SampleContext {
+                viewport_width: 200.0,
+                viewport_height: 100.0,
+                ..Default::default()
+            },
+            &node,
+        );
+        let style_words = style.len();
+        let node_words = ctx.len();
+        let base = air_anim_input_ensure(((style_words + node_words) * 4) as u32);
+        assert!(!base.is_null());
+        unsafe {
+            std::ptr::copy_nonoverlapping(style.as_ptr(), base as *mut u32, style_words);
+            std::ptr::copy_nonoverlapping(
+                ctx.as_ptr(),
+                (base as *mut u32).add(style_words),
+                node_words,
+            );
+        }
+        let flags = crate::session::SAMPLE_FLAG_ANIMATIONS
+            | crate::session::SAMPLE_FLAG_CONTEXT
+            | crate::session::SAMPLE_FLAG_METADATA;
+        let node_ptr = unsafe { (base as *const u32).add(style_words) };
+        assert_eq!(
+            air_anim_sample(
+                handle,
+                0.0,
+                base as *const u32,
+                style_words as u32,
+                node_ptr,
+                node_words as u32,
+                flags,
+            ),
+            STATUS_OK
+        );
+        assert_eq!(air_anim_styles_count(handle), 1);
+        let out_ptr = air_anim_styles_ptr(handle) as *const u32;
+        assert!(!out_ptr.is_null());
+        unsafe {
+            let meta = std::slice::from_raw_parts(out_ptr.add(128), 16);
+            assert_eq!(meta[0], crate::extension::METADATA_MAGIC);
+            assert_eq!(meta[1], crate::extension::METADATA_VERSION);
+            assert_eq!(meta[3], 1);
+        }
+        assert_eq!(air_anim_last_status(handle), STATUS_OK);
+        assert_eq!(air_anim_session_free(handle), STATUS_OK);
     }
 }

@@ -18,6 +18,14 @@ crate-type = ["cdylib", "rlib"]
 # can turn it off (the namespace surface stays available through core_embed).
 default = ["wasm-abi"]
 wasm-abi = []
+# Additive opt-in animation ABI extension (M279): extends the existing
+# `air_anim_sample` flags with bit2 (context input block: viewport /
+# rootFontSize / startMs / per-record pause elapsed) and bit3 (metadata
+# output block after the sampled rows: override mask, transition counters,
+# active track inspection). Adds no exports and no crate dependencies; when
+# off (default) flag validation and behaviour stay byte-identical for the
+# frozen core v3 12-function `air_anim_*` surface.
+anim-v2 = []
 
 [dependencies]
 # UST1 codec only (default-features = false keeps the ust1_* test-harness wasm

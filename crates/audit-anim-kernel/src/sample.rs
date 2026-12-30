@@ -41,6 +41,41 @@ pub enum AnimKind {
     TextShadow,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PauseElapsed {
+    /// Index into the AnimNodeRow table of the sampled call.
+    pub node_row: u32,
+    /// Index into the node's decoded animation records (AnimationsRow entries
+    /// of kind animation, in row order).
+    pub record_index: u32,
+    pub elapsed_ms: f64,
+}
+
+/// Per-sample context supplied through the opt-in `anim-v2` context block
+/// (`SAMPLE_FLAG_CONTEXT`, see `ABI.md`). The default matches the original
+/// hardcoded `sampleAnimatedStyle` fallbacks: viewport `{0, 0}`,
+/// `rootFontSize 16`, `startMs 0`, no per-record pause overrides.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SampleContext {
+    pub viewport_width: f64,
+    pub viewport_height: f64,
+    pub root_font_size: f64,
+    pub start_ms: f64,
+    pub pause_elapsed: Vec<PauseElapsed>,
+}
+
+impl Default for SampleContext {
+    fn default() -> Self {
+        Self {
+            viewport_width: 0.0,
+            viewport_height: 0.0,
+            root_font_size: 16.0,
+            start_ms: 0.0,
+            pause_elapsed: Vec::new(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct AnimOverrides {
     pub opacity: Option<f64>,
@@ -179,16 +214,33 @@ impl<'a> Sampler<'a> {
     }
 }
 
-fn make_ctx(static_style: &StyleStatic) -> Ctx {
+fn make_ctx(static_style: &StyleStatic, context: &SampleContext) -> Ctx {
     let font_size = if static_style.font_size.is_finite() && static_style.font_size > 0.0 {
         static_style.font_size
     } else {
         16.0
     };
-    let root_font_size = 16.0;
-    // viewport defaults {width:0,height:0}; percentBase = viewport.width || fontSize.
-    let length_ctx = LengthCtx::new(font_size, root_font_size, 0.0, 0.0).with_percent_base(font_size);
-    let transform_ctx = LengthCtx::new(font_size, root_font_size, 0.0, 0.0);
+    let root_font_size = if context.root_font_size.is_finite() && context.root_font_size >= 0.0 {
+        context.root_font_size
+    } else {
+        16.0
+    };
+    let viewport_w = if context.viewport_width.is_finite() && context.viewport_width >= 0.0 {
+        context.viewport_width
+    } else {
+        0.0
+    };
+    let viewport_h = if context.viewport_height.is_finite() && context.viewport_height >= 0.0 {
+        context.viewport_height
+    } else {
+        0.0
+    };
+    // `percentBase = viewport.width || fontSize` (JS truthiness: width 0 falls
+    // back to the element font size).
+    let percent_base = if viewport_w != 0.0 { viewport_w } else { font_size };
+    let length_ctx = LengthCtx::new(font_size, root_font_size, viewport_w, viewport_h)
+        .with_percent_base(percent_base);
+    let transform_ctx = LengthCtx::new(font_size, root_font_size, viewport_w, viewport_h);
     Ctx { length_ctx, transform_ctx }
 }
 
@@ -919,10 +971,11 @@ fn eval_property(
     static_style: &StyleStatic,
     ctx: &Ctx,
     current: Option<Color>,
+    record_elapsed_ms: &[Option<f64>],
 ) -> Option<ParsedValue> {
     let synth_static = static_sw_value(kind, static_style);
     let mut under: Option<ParsedValue> = None;
-    for spec in &style.animations {
+    for (record_index, spec) in style.animations.iter().enumerate() {
         let name = match spec.name.as_deref() {
             Some(n) => {
                 let t = n.trim();
@@ -938,7 +991,19 @@ fn eval_property(
             _ => continue,
         };
         let is_paused = spec.play_state == PLAY_STATE_PAUSED;
-        let record_elapsed = if is_paused { 0.0 } else { elapsed_ms };
+        // JS `recordElapsedMs[recordIndex]` overrides the elapsed time for
+        // that record regardless of play state; paused records otherwise
+        // sample at elapsed 0.
+        let record_elapsed = match record_elapsed_ms.get(record_index).and_then(|v| *v) {
+            Some(v) => v,
+            None => {
+                if is_paused {
+                    0.0
+                } else {
+                    elapsed_ms
+                }
+            }
+        };
         let progress = match sample_record_at_elapsed(spec, record_elapsed) {
             Some(p) => p,
             None => continue,
@@ -1104,14 +1169,30 @@ fn sample_record_at_elapsed(spec: &AnimationSpec, elapsed_ms: f64) -> Option<f64
     Some(clamp01(progress))
 }
 
-/// Sample all animation overrides for one style row at `time_ms` (startMs 0).
-/// Returns `None` when no animation record applies (JS `sampleAnimatedStyle`
-/// returns null).
+/// Sample all animation overrides for one style row at `time_ms` (startMs 0)
+/// with the default sampling context. Returns `None` when no animation record
+/// applies (JS `sampleAnimatedStyle` returns null).
 pub fn sample_animations(
     style: &AnimationStyle,
     keyframes: Option<&KeyframesBlob>,
     time_ms: f64,
     static_style: &StyleStatic,
+) -> Option<AnimOverrides> {
+    let context = SampleContext::default();
+    sample_animations_with_context(style, keyframes, time_ms, static_style, &context, &[])
+}
+
+/// Sample all animation overrides with an explicit sampling context
+/// (viewport / rootFontSize / startMs) and per-record elapsed overrides
+/// indexed by animation record (`record_elapsed_ms`). Empty or missing
+/// entries fall back to the paused/elapsed rule.
+pub fn sample_animations_with_context(
+    style: &AnimationStyle,
+    keyframes: Option<&KeyframesBlob>,
+    time_ms: f64,
+    static_style: &StyleStatic,
+    context: &SampleContext,
+    record_elapsed_ms: &[Option<f64>],
 ) -> Option<AnimOverrides> {
     if !time_ms.is_finite() {
         return None;
@@ -1119,20 +1200,23 @@ pub fn sample_animations(
     if style.animations.is_empty() {
         return None;
     }
-    let elapsed_ms = time_ms;
-    let ctx = make_ctx(static_style);
+    let elapsed_ms = time_ms - context.start_ms;
+    let ctx = make_ctx(static_style, context);
     let static_color = Some(to_values_color(static_style.color));
     let mut out = AnimOverrides::default();
+    let eval = |kind: AnimKind, current: Option<Color>| {
+        eval_property(kind, style, keyframes, elapsed_ms, static_style, &ctx, current, record_elapsed_ms)
+    };
 
-    let opacity = eval_property(AnimKind::Opacity, style, keyframes, elapsed_ms, static_style, &ctx, None);
+    let opacity = eval(AnimKind::Opacity, None);
     if let Some(ParsedValue::Number(v)) = opacity {
         out.opacity = Some(clamp01(v));
     }
-    let transform = eval_property(AnimKind::Transform, style, keyframes, elapsed_ms, static_style, &ctx, None);
+    let transform = eval(AnimKind::Transform, None);
     if let Some(ParsedValue::Transform(m)) = transform {
         out.transform = Some(m);
     }
-    let color = eval_property(AnimKind::Color, style, keyframes, elapsed_ms, static_style, &ctx, static_color);
+    let color = eval(AnimKind::Color, static_color);
     if let Some(ParsedValue::Color(c)) = &color {
         out.color = Some(*c);
     }
@@ -1140,36 +1224,36 @@ pub fn sample_animations(
         Some(ParsedValue::Color(c)) => Some(to_values_color(*c)),
         _ => static_color,
     };
-    let bg = eval_property(AnimKind::BgColor, style, keyframes, elapsed_ms, static_style, &ctx, current_color);
+    let bg = eval(AnimKind::BgColor, current_color);
     if let Some(ParsedValue::Color(c)) = bg {
         out.bg_color = Some(c);
     }
-    let border_color = eval_property(AnimKind::BorderColor, style, keyframes, elapsed_ms, static_style, &ctx, current_color);
+    let border_color = eval(AnimKind::BorderColor, current_color);
     if let Some(ParsedValue::Color(c)) = border_color {
         out.border_color = Some(c);
     }
-    let border_width = eval_property(AnimKind::BorderWidth, style, keyframes, elapsed_ms, static_style, &ctx, None);
+    let border_width = eval(AnimKind::BorderWidth, None);
     if let Some(ParsedValue::Number(v)) = border_width {
         out.border_width = Some(v.max(0.0));
     }
-    let border_style = eval_property(AnimKind::BorderStyle, style, keyframes, elapsed_ms, static_style, &ctx, None);
+    let border_style = eval(AnimKind::BorderStyle, None);
     if let Some(ParsedValue::BorderStyle(c)) = border_style {
         out.border_style = Some(c);
     }
-    let radius = eval_property(AnimKind::Radius, style, keyframes, elapsed_ms, static_style, &ctx, None);
+    let radius = eval(AnimKind::Radius, None);
     if let Some(ParsedValue::Number(v)) = radius {
         let r = v.max(0.0);
         out.radius = Some([r, r, r, r]);
     }
-    let visibility = eval_property(AnimKind::Visibility, style, keyframes, elapsed_ms, static_style, &ctx, None);
+    let visibility = eval(AnimKind::Visibility, None);
     if let Some(ParsedValue::Visibility(c)) = visibility {
         out.visibility = Some(c);
     }
-    let shadow = eval_property(AnimKind::Shadow, style, keyframes, elapsed_ms, static_style, &ctx, current_color);
+    let shadow = eval(AnimKind::Shadow, current_color);
     if let Some(ParsedValue::Shadow(layers)) = shadow {
         out.shadow = Some(layers);
     }
-    let text_shadow = eval_property(AnimKind::TextShadow, style, keyframes, elapsed_ms, static_style, &ctx, current_color);
+    let text_shadow = eval(AnimKind::TextShadow, current_color);
     if let Some(ParsedValue::TextShadow(layers)) = text_shadow {
         out.text_shadow = Some(layers);
     }
