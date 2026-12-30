@@ -140,7 +140,6 @@
 use std::fmt;
 
 use super::font_advance::{FontAdvanceError, FontChain};
-#[cfg(feature = "abi-v2")]
 use super::grapheme::cluster_boundaries;
 use crate::style::font_asset::units_to_px;
 use crate::v2_layout_driver::V2TextInput;
@@ -992,7 +991,8 @@ fn compute_pipeline_advances(
         }
         let face = face_slot[i];
         let mut step = base[i];
-        if cp == 0x09 && preserve_spaces {
+        let is_preserved_tab = cp == 0x09 && preserve_spaces;
+        if is_preserved_tab {
             if cluster_tails[i] {
                 step += spec.letter_spacing_px;
             }
@@ -1024,7 +1024,9 @@ fn compute_pipeline_advances(
             }
         }
         advances[i] = finish_advance(step, i)?;
-        previous_visible = Some((cp, face));
+        // M389: 保留制表符不是字形（不查 U+0009 cmap / kern 对）——打断 kern 链，
+        // 与 legacy 路径（制表符切段）及 JS provider 对缺失 kern 对返回 0 同口径。
+        previous_visible = if is_preserved_tab { None } else { Some((cp, face)) };
     }
     Ok(advances)
 }
@@ -1213,9 +1215,12 @@ fn is_nonstarter_code_point(cp: u32) -> bool {
 ///    其余委托 [`FontChain::can_break_between`]（CJK 逐字、Latin 词内、禁则起/止、
 ///    BA/HY/SY、B2、ZWSP、WJ/GL、emoji 等 pair 级规则）。
 ///
-/// 诚实范围：不实现 UAX #29 扩展字素簇分段（调用方应保证传入文本/边界位于字素簇
-/// 边界），也不特殊处理隐藏零宽格式项；这些 code point 按 pair 级 `can_break_between`
-/// 规则判定。
+/// 5. UAX #29 扩展字素簇守卫（M389 TEXT-1，镜像 JS `canBreakAtBoundary` 的
+///    `sameCluster[i]` 检查）：簇内边界（组合记号 / ZWJ 序列 / 区域指示符对 /
+///    Hangul Jamo 组合 / 变体选择符等）一律不产生折行机会。
+///
+/// 诚实范围：不特殊处理隐藏零宽格式项（这些 code point 按 pair 级
+/// `can_break_between` 规则判定）。
 pub fn line_break_opportunities(
     chain: &FontChain,
     text: &str,
@@ -1227,6 +1232,11 @@ pub fn line_break_opportunities(
         return Vec::new();
     }
     let cps: Vec<u32> = chars.iter().map(|&ch| ch as u32).collect();
+    // 簇内边界禁折：boundary_is_cluster[b] 表示 b 是 UAX #29 扩展字素簇边界。
+    let mut boundary_is_cluster = vec![false; n + 1];
+    for boundary in cluster_boundaries(&chars) {
+        boundary_is_cluster[boundary] = true;
+    }
 
     // prev_non_space[i] = 小于 i 的最近非空白码点下标
     let mut prev_non_space: Vec<Option<usize>> = vec![None; n];
@@ -1249,6 +1259,10 @@ pub fn line_break_opportunities(
 
     let mut out: Vec<usize> = Vec::new();
     for i in 0..n - 1 {
+        // 字素簇内部边界不产生折行机会（与 JS sameCluster[i] 同口径）。
+        if !boundary_is_cluster[i + 1] {
+            continue;
+        }
         let prev = cps[i];
         let right = cps[i + 1];
         if is_hard_break_code_point(prev, preserve_spaces)

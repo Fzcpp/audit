@@ -1897,7 +1897,7 @@ fn text_run_font_spec_for_row(
     spec
 }
 
-fn map_font_run_error(run_id: u32, error: FontRunBridgeError) -> V2AbiError {
+pub(crate) fn map_font_run_error(run_id: u32, error: FontRunBridgeError) -> V2AbiError {
     match error {
         FontRunBridgeError::MissingGlyph { code_point, .. } => V2AbiError::FontAdvance {
             run_id,
@@ -4007,6 +4007,11 @@ impl V2AbiSession {
 
     pub fn font_asset_count(&self) -> usize {
         self.font_assets.len()
+    }
+
+    /// `text-layout-v1`: 已注册 `font_asset_id` 的 FontChain 只读视图（未注册返回 `None`）。
+    pub(crate) fn font_chain(&self, font_asset_id: u32) -> Option<&FontChain> {
+        self.font_assets.get(&font_asset_id)
     }
 
     pub fn clear_font_assets(&mut self) {
@@ -6826,7 +6831,7 @@ pub unsafe fn v2_abi_read_style_table(
 /// 槽基址由 [`audit_arena::ptr`] 提供（64 字节对齐）；容量由
 /// [`audit_arena::capacity`] 提供（64 字节对齐）。`stage_ensure` 扩容会重定位槽并改变
 /// 基址，因此扩容前的旧指针不再落在 `[base, base + capacity)` 窗口内。
-fn layout_arena_slot_window() -> (usize, usize) {
+pub(crate) fn layout_arena_slot_window() -> (usize, usize) {
     (
         audit_arena::ptr(audit_arena::LAYOUT_SLOT) as usize,
         audit_arena::capacity(audit_arena::LAYOUT_SLOT),
@@ -6839,7 +6844,7 @@ fn layout_arena_slot_window() -> (usize, usize) {
 /// [`V2AbiError::NullPointer`]；未对齐 → [`V2AbiError::MisalignedPointer`]；越出槽窗口、
 /// 截断或扩容重定位后的陈旧指针 → [`V2AbiError::ArenaPointer`] 携带
 /// [`audit_arena::ArenaError::Bounds`]（fail-closed）。
-fn validate_layout_arena_span(
+pub(crate) fn validate_layout_arena_span(
     ptr: *const u8,
     bytes: usize,
     align: usize,
@@ -6878,7 +6883,7 @@ fn validate_layout_arena_span(
 /// # Safety
 /// 返回的切片借用线程局部 arena 的槽内存；调用方不得在切片存活期间调用会变更
 /// `audit-arena` 单例的 API（`stage_ensure`/`allocate`），否则切片可能因扩容重定位而悬垂。
-unsafe fn borrow_arena_slice<'a, T: Copy>(
+pub(crate) unsafe fn borrow_arena_slice<'a, T: Copy>(
     ptr: *const T,
     len: u32,
     what: &'static str,
@@ -6909,11 +6914,50 @@ unsafe fn borrow_arena_slice<'a, T: Copy>(
     Ok(unsafe { std::slice::from_raw_parts(ptr, count) })
 }
 
+/// 直接借用共享 Layout 槽内的 `(ptr, len)` 类型可变切片（零拷贝，不分配）。
+///
+/// 校验语义与 [`borrow_arena_slice`] 相同（非空、对齐 `>= align_of::<T>()`、字节上限、
+/// 槽窗口）；`len == 0` 不触碰指针。
+///
+/// # Safety
+/// 返回的切片借用线程局部 arena 的槽内存；调用方不得在切片存活期间扩容 arena，
+/// 且同一区间不得与同时借用的输入切片重叠。
+pub(crate) unsafe fn borrow_arena_slice_mut<'a, T: Copy>(
+    ptr: *mut T,
+    len: u32,
+    what: &'static str,
+) -> Result<&'a mut [T], V2AbiError> {
+    let count = len as usize;
+    if count == 0 {
+        return Ok(&mut []);
+    }
+    if ptr.is_null() {
+        return Err(V2AbiError::NullPointer { what, len: count });
+    }
+    let elem_bytes = std::mem::size_of::<T>();
+    let bytes = count.checked_mul(elem_bytes).ok_or(V2AbiError::CapacityExceeded {
+        what,
+        requested: usize::MAX,
+        limit: V2_ABI_MAX_BYTES,
+    })?;
+    if bytes > V2_ABI_MAX_BYTES {
+        return Err(V2AbiError::CapacityExceeded {
+            what,
+            requested: bytes,
+            limit: V2_ABI_MAX_BYTES,
+        });
+    }
+    validate_layout_arena_span(ptr as *const u8, bytes, std::mem::align_of::<T>(), what)?;
+    // SAFETY: 已校验非空、对齐、字节上限且落在 Layout 槽窗口内；调用方保证切片存活期间
+    // 不扩容 arena 且不与同时借用的输入区间重叠。
+    Ok(unsafe { std::slice::from_raw_parts_mut(ptr, count) })
+}
+
 /// 借用共享 Layout 槽内的字节切片（`len == 0` 不触碰指针）。
 ///
 /// # Safety
 /// 同 [`borrow_arena_slice`]。
-unsafe fn borrow_arena_bytes<'a>(
+pub(crate) unsafe fn borrow_arena_bytes<'a>(
     ptr: *const u8,
     len: u32,
     what: &'static str,
@@ -6926,7 +6970,7 @@ unsafe fn borrow_arena_bytes<'a>(
 ///
 /// # Safety
 /// 返回引用借用线程局部 arena 的槽内存；调用方不得在引用存活期间扩容 arena。
-fn borrow_arena_struct<'a, T: Copy>(
+pub(crate) fn borrow_arena_struct<'a, T: Copy>(
     ptr: *const T,
     what: &'static str,
 ) -> Result<&'a T, V2AbiError> {
@@ -7274,8 +7318,8 @@ pub struct V2AbiDeltaDesc {
     pub _reserved: u32,
 }
 
-struct V2WasmSessionSlot {
-    session: V2AbiSession,
+pub(crate) struct V2WasmSessionSlot {
+    pub(crate) session: V2AbiSession,
     touched_ranges_pairs: Vec<u32>,
 }
 
@@ -7290,7 +7334,7 @@ thread_local! {
         std::cell::RefCell::new(V2WasmRegistry { next_handle: 1, slots: BTreeMap::new() });
 }
 
-fn ffi_status(f: impl FnOnce() -> Result<(), V2AbiError>) -> u32 {
+pub(crate) fn ffi_status(f: impl FnOnce() -> Result<(), V2AbiError>) -> u32 {
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
         Ok(Ok(())) => V2_ABI_ERR_OK,
         Ok(Err(error)) => error.code(),
@@ -7312,7 +7356,7 @@ fn with_wasm_session<R>(
     })
 }
 
-fn with_wasm_session_ref<R>(handle: u32, f: impl FnOnce(&V2WasmSessionSlot) -> R) -> Option<R> {
+pub(crate) fn with_wasm_session_ref<R>(handle: u32, f: impl FnOnce(&V2WasmSessionSlot) -> R) -> Option<R> {
     if handle == 0 {
         return None;
     }

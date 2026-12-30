@@ -4,6 +4,7 @@ pub mod core_embed;
 pub(crate) mod input;
 pub(crate) mod layout;
 pub(crate) mod style;
+pub mod text_layout;
 pub mod v2_abi;
 pub(crate) mod v2_layout_driver;
 pub(crate) mod v2_session;

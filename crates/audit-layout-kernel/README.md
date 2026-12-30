@@ -14,9 +14,13 @@ default-feature source changes.
 | default (`default = []`) | 34 | 37 | `memory`, `__data_end`, `__heap_base` + 34 functions; committed `dist/audit_layout_kernel.wasm` |
 | `--features abi-v2` | 40 | 43 | +6 M205 CAP_TEXT exports (`air_layout_set_text_options`, `air_layout_glyphs_*`, `air_layout_text_out_*`) |
 | `--features abi-v3` | 44 | 47 | implies `abi-v2`; +4 Stage 5 handoff exports (M242 consumers + M247 producers) |
+| `--features text-layout-v1` | 45 | 48 | implies `abi-v2`; +5 M389 TEXT-1 slice exports (`air_layout_text_abi_version`, `air_layout_text_cluster_boundaries`, `air_layout_text_break_opportunities`, `air_layout_text_kinsoku_intervals`, `air_layout_text_measure`); standalone-only (not in `core_embed`) |
 
-`abi-v2` and `abi-v3` are default off, so the committed default `dist/`
-artifact and the core ABI v1/v2 profiles are unchanged.
+`abi-v2`, `abi-v3` and `text-layout-v1` are default off, so the committed
+default `dist/` artifact and the core ABI v1/v2 profiles keep their 34/37
+export surface. `text-layout-v1` is additive and standalone-only: it is not
+listed in `core_embed::EXPORTS`, so exposing it through the unified core
+requires a core rebuild (out of this crate's scope).
 
 ### M242 `abi-v3` handoff consumers (S5-2a)
 
@@ -94,14 +98,22 @@ Generation and invalidation:
 ## Build, tests and provenance
 
 ```bash
-# default / abi-v2 / abi-v3 tests
+# default / abi-v2 / abi-v3 / text-layout-v1 tests
 cargo test --offline --locked --manifest-path crates/audit-layout-kernel/Cargo.toml
 cargo test --offline --locked --manifest-path crates/audit-layout-kernel/Cargo.toml --features abi-v2
 cargo test --offline --locked --manifest-path crates/audit-layout-kernel/Cargo.toml --features abi-v3
+cargo test --offline --locked --manifest-path crates/audit-layout-kernel/Cargo.toml --features text-layout-v1
 
 # default standalone artifact (deterministic; 0 imports, 34 functions / 37 exports)
 CARGO_TARGET_DIR=out/layout-target cargo build --release --offline --locked \
   --target wasm32-unknown-unknown --manifest-path crates/audit-layout-kernel/Cargo.toml
+
+# optional text-layout-v1 artifact for the JS wasm parity test (not committed)
+CARGO_TARGET_DIR=out/layout-target-tv1 cargo build --release --offline --locked \
+  --target wasm32-unknown-unknown --features text-layout-v1 \
+  --manifest-path crates/audit-layout-kernel/Cargo.toml
+mkdir -p out/text-layout-v1
+cp out/layout-target-tv1/wasm32-unknown-unknown/release/audit_layout_kernel.wasm out/text-layout-v1/
 
 # optional abi-v3 standalone artifact for the JS wasm-surface tests (not committed)
 CARGO_TARGET_DIR=out/layout-target-v3 cargo build --release --offline --locked \
@@ -116,12 +128,25 @@ node --test test/kernel/*.test.mjs test/air-layout/*.test.mjs
 
 Provenance (size/SHA-256 are informational, not pinned in tests):
 
-- Default `dist/audit_layout_kernel.wasm` (M271 rebuild after the text-gap
-  work: soft-hyphen line-end replacement, text-align justify expansion,
-  ellipsis provider-glyph contract): `1,021,470 B`, SHA-256
+- Default `dist/audit_layout_kernel.wasm` (M389 rebuild after the TEXT-1
+  line-break slice: UAX #29 grapheme-cluster guard in
+  `font_run_bridge::line_break_opportunities`; the `text-layout-v1` exports
+  themselves stay behind the default-off feature): `1,021,679 B`, SHA-256
+  `27fc62d6aef863a34635d0e4ecbe6491181229c0ea00e92675cfe72ac905b878`,
+  0 imports, 34 `air_layout_*` functions / 37 exports (two clean
+  `CARGO_TARGET_DIR` rebuilds in this worktree byte-identical). Note: the
+  artifact embeds the absolute source paths of the `audit-ust1` / `audit-arena`
+  path dependencies in panic-location strings, so a rebuild from a different
+  worktree path has the same size/exports but a different SHA-256.
+- Optional `text-layout-v1` standalone artifact (not committed; 45 functions /
+  48 exports, 0 imports): `1,065,459 B`, SHA-256
+  `c07bf3bd254300fe3a68863704094c4a92e12fe7018d2558bd0e3748d057f9dc`
+  (`--features text-layout-v1`, same worktree).
+- Previous default `dist/audit_layout_kernel.wasm` (M271 rebuild after the
+  text-gap work: soft-hyphen line-end replacement, text-align justify
+  expansion, ellipsis provider-glyph contract): `1,021,470 B`, SHA-256
   `11f74d413e8fed3760e4dbf5d0554d0996733563e798148a43f2c77084994566`,
-  0 imports, 34 `air_layout_*` functions / 37 exports (deterministic rebuild
-  verified byte-identical from a clean target directory).
+  0 imports, 34 `air_layout_*` functions / 37 exports.
 - M247 rebuild after aligned sticky/pseudo word buffers: `1,015,696 B`,
   SHA-256 `343763df1c6984a38f7738ba41cbd3dd30e9e5702877a58b3dfb75d8f7260324`,
   0 imports, 34 `air_layout_*` functions / 37 exports.
@@ -145,3 +170,54 @@ Note: the JS wrapper (`src/air-layout/rust-layout.mjs`, out of this crate's
 scope) consumes `LINE_FLAG_ELLIPSIS` only; it does not yet read
 `LINE_FLAG_JUSTIFY` / `LINE_FLAG_SOFT_HYPHEN` or glyph `justify_extra` (line
 geometry already flows through `LineBox` width/x).
+
+## M389 TEXT-1 `text-layout-v1` slice (default-off feature, additive exports)
+
+First Rust text-layout slice (M353 survey TEXT-1): grapheme clusters, kinsoku
+prohibit tables, sequence-level line-break opportunities, letter-spacing /
+word-spacing / tabular-nums run measurement. Pure Rust API in
+`src/text_layout.rs` (`cluster_boundaries`, `break_opportunities`,
+`kinsoku_intervals`, `measure_text`) is always compiled; the 5 additive C ABI
+exports are gated behind `text-layout-v1 = ["abi-v2"]` (default off; default
+34/37 and abi-v2 40 / abi-v3 44 surfaces unchanged).
+
+| Export | Inputs / outputs |
+| --- | --- |
+| `air_layout_text_abi_version()` | returns `TEXT_LAYOUT_ABI_VERSION` = 1 |
+| `air_layout_text_cluster_boundaries(text_ptr, text_len, out_ptr, out_cap, out_count_ptr)` | UAX #29 cluster boundaries (u32 scalar indices, incl. 0 and count) |
+| `air_layout_text_break_opportunities(handle, font_asset_id, text_ptr, text_len, preserve_spaces, out_ptr, out_cap, out_count_ptr)` | sequence-level break opportunities (u32 scalar indices) over the registered FontChain; kinsoku from the primary face's baked FAF1 tables |
+| `air_layout_text_kinsoku_intervals(handle, font_asset_id, kind, out_ptr, out_cap, out_count_ptr)` | baked `(start, end)` u32 pairs; `kind` 0 = prohibit-start / 1 = prohibit-end; `out_cap` in u32 words (2 words per interval), `*out_count_ptr` = interval count |
+| `air_layout_text_measure(handle, font_asset_id, text_ptr, text_len, options_ptr, out_advances_ptr, out_advances_cap, out_count_ptr, out_metrics_ptr)` | per-scalar f32 advances (same-face kern + cluster-tail letter-spacing + word-spacing + tabular-nums equalization) + `V2AbiTextLayoutMetrics` (32 B: ascent/descent/normal line height/line ascent/line box/x-height, NaN = absent); `V2AbiTextLayoutOptions` 32 B (font/letter/word/line-height, `white_space` = StyleRecord v2 word-80 code, `text_transform` 0 only, `tab_size` ≥ 1, `flags` bit0 kern / bit1 cluster letter-spacing / bit2 tabular-nums) |
+
+Conventions: all pointers are validated against the shared `audit-arena`
+Layout slot window (null → 29, misaligned → 30, out-of-window/stale → 43);
+`out_cap == 0` + null `out_ptr` = query mode (`*out_count_ptr` = total count);
+success writes `min(total, out_cap)` items and the total count; any failure is
+atomic (no output written, count untouched). Output spans (`out_ptr` /
+`out_count_ptr` / `out_metrics_ptr`) must not overlap each other (overlap →
+`INVALID_RECORD` 36, `what = "text_layout.overlap"`). Strict UTF-8 input
+(invalid → `INVALID_RECORD` 36); `V2AbiTextLayoutOptions.white_space` uses the
+typed StyleRecord v2 word 80 `WHITE_SPACE` codes (`TYPED_STYLE_WHITE_SPACE_KEYWORDS`):
+0 = unset sentinel → Normal (same default as the kernel style path), 1 normal,
+2 nowrap, 3 pre, 4 pre-wrap, 5 pre-line, 6 break-spaces → PreWrap, ≥ 7 →
+`INVALID_RECORD` (so TEXT-1b can pass `words[TYPED_STYLE_WORD_WHITE_SPACE]`
+through without translation); `tab_size` has no sentinel — pass the CSS default
+8, `0` → `INVALID_RECORD`; `text_transform` only 0 (none; else `FONT_RUN` 39).
+
+Parity: `test/air-layout/text-layout-v1-corpus.mjs` builds
+`tests/fixtures/text_layout_v1_font.faf1` + `text_layout_v1_parity_corpus.json`
+from the JS oracle (`src/air-font/text-layout.mjs` `breakOpportunities` /
+`layoutText`, `grapheme-break.mjs`, `buildLineBreakProhibitIntervals`);
+`cargo test` embeds the corpus in `src/text_layout.rs` unit tests and
+`tests/text_layout_v1_abi.rs` (`--features text-layout-v1`) drives the ABI;
+`test/air-layout/text-layout-v1-contract.test.mjs` pins the contract/fixture
+freshness and `test/air-layout/text-layout-v1-wasm-parity.test.mjs` runs the
+full corpus through a feature-built wasm when one is present
+(`AUDIT_LAYOUT_TEXT_V1_WASM` or `out/text-layout-v1/audit_layout_kernel.wasm`,
+otherwise skipped).
+
+Scope notes: the default inline packer (`inline.rs`) still uses pair-level
+`can_break_between` (TEXT-1b wiring is a later slice); tabs in `measure` keep
+the static tab-stop model (`space_advance * tab_size`, TEXT-1c); `text-transform`
+is not implemented in the kernel slice (TEXT-1e); the JS oracle path is
+unchanged apart from the additive read-only `breakOpportunities` export.

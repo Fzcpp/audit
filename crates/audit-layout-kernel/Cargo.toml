@@ -19,6 +19,13 @@ abi-v2 = []
 # air_layout_segment_id) -> 44 `air_layout_*` functions under abi-v3. Implies
 # abi-v2. Default off; the v1 (34) / v2 (40) standalone artifacts stay unchanged.
 abi-v3 = ["abi-v2"]
+# M389 TEXT-1: first Rust text-layout slice (grapheme clusters, kinsoku prohibit
+# intervals, sequence-level break opportunities, letter-spacing / word-spacing /
+# tabular-nums run measurement) as 5 additive `air_layout_text_*` exports in
+# `src/text_layout.rs`. Implies abi-v2 (pipeline advance semantics); default off
+# so the committed default 34/37 artifact and the abi-v2/abi-v3 surfaces stay
+# unchanged. Not wired into `core_embed` (unified core rebuild is a later mission).
+text-layout-v1 = ["abi-v2"]
 
 [lib]
 name = "audit_layout_kernel"

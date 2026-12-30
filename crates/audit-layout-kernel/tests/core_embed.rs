@@ -346,8 +346,12 @@ fn crate_source_owns_no_memory_or_global_symbols() {
             );
             // `abi-v2` / `abi-v3` additive exports are cfg-gated in source; when
             // the feature is off they are not part of the compiled export surface.
+            // M389 `text-layout-v1` exports are a standalone-only additive slice
+            // (never in `core_embed::EXPORTS`), so they are excluded from the
+            // core-linked surface comparison in both feature states.
             let mut feature_gated_abi_v2 = false;
             let mut feature_gated_abi_v3 = false;
+            let mut feature_gated_text_layout_v1 = false;
             let mut back = line_no;
             while back > 0 {
                 let prev = lines[back - 1].trim();
@@ -362,10 +366,16 @@ fn crate_source_owns_no_memory_or_global_symbols() {
                     if prev == "#[cfg(feature = \"abi-v3\")]" {
                         feature_gated_abi_v3 = true;
                     }
+                    if prev == "#[cfg(feature = \"text-layout-v1\")]" {
+                        feature_gated_text_layout_v1 = true;
+                    }
                     back -= 1;
                     continue;
                 }
                 break;
+            }
+            if feature_gated_text_layout_v1 {
+                continue;
             }
             if feature_gated_abi_v2 && !cfg!(feature = "abi-v2") {
                 continue;
