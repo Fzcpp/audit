@@ -218,6 +218,11 @@ pub struct PlanOutput {
     /// (feature `abi-v4`).
     #[cfg(feature = "abi-v4")]
     pub filter_functions: Vec<f32>,
+    /// Filter matrix rows (stride `FILTER_MATRIX_STRIDE_FLOATS` = 20): one
+    /// composed 3x3 colour matrix + 3 offset row per filter-state descriptor
+    /// row (feature `abi-v9`).
+    #[cfg(feature = "abi-v9")]
+    pub filter_matrices: Vec<f32>,
     /// Image-item descriptor table rows (stride
     /// `s2d::IMAGE_ITEM_STRIDE_FLOATS` = 12), item-ordered (feature `abi-v5`).
     #[cfg(feature = "abi-v5")]
@@ -1164,6 +1169,9 @@ struct Walker<'a> {
     filter_steps: Vec<f32>,
     #[cfg(feature = "abi-v4")]
     filter_functions: Vec<f32>,
+    /// Composed filter-matrix rows (feature `abi-v9`).
+    #[cfg(feature = "abi-v9")]
+    filter_matrices: Vec<f32>,
     /// S2d resource table parsed from the staged `V5Input` rows (feature
     /// `abi-v5`).
     #[cfg(feature = "abi-v5")]
@@ -3623,6 +3631,22 @@ impl<'a> Walker<'a> {
                 out_f32(function.resource_id as f64),
             ]);
         }
+        #[cfg(feature = "abi-v9")]
+        {
+            let (matrix, offset) = crate::side_tables::compose_filter_matrix(&state.steps);
+            let mut row = [0.0f32; crate::FILTER_MATRIX_STRIDE_FLOATS];
+            row[crate::FILTER_MATRIX_OFF_ITEM_INDEX] = out_f32(item_index as f64);
+            for (i, value) in matrix.iter().enumerate() {
+                row[crate::FILTER_MATRIX_OFF_MATRIX + i] = out_f32(*value);
+            }
+            for (i, value) in offset.iter().enumerate() {
+                row[crate::FILTER_MATRIX_OFF_OFFSET + i] = out_f32(*value);
+            }
+            row[crate::FILTER_MATRIX_OFF_ALPHA] = out_f32(state.alpha);
+            row[crate::FILTER_MATRIX_OFF_BLUR_PX] = out_f32(state.blur_px);
+            row[crate::FILTER_MATRIX_OFF_FLAGS] = out_f32(flags as f64);
+            self.filter_matrices.extend_from_slice(&row);
+        }
     }
 
     /// Push one S2d `TEXTURE_QUAD` (kind 4) item and its image-item
@@ -5899,6 +5923,8 @@ fn build_plan_inner<'a>(
             filter_steps: Vec::new(),
             #[cfg(feature = "abi-v4")]
             filter_functions: Vec::new(),
+            #[cfg(feature = "abi-v9")]
+            filter_matrices: Vec::new(),
             #[cfg(feature = "abi-v5")]
             image_items: Vec::new(),
             #[cfg(feature = "abi-v6")]
@@ -6032,6 +6058,8 @@ fn build_plan_inner<'a>(
         filter_steps: Vec::new(),
         #[cfg(feature = "abi-v4")]
         filter_functions: Vec::new(),
+        #[cfg(feature = "abi-v9")]
+        filter_matrices: Vec::new(),
         #[cfg(feature = "abi-v5")]
         resources: resource_table,
         #[cfg(feature = "abi-v5")]
@@ -6085,6 +6113,8 @@ fn build_plan_inner<'a>(
     let filter_steps = walker.filter_steps;
     #[cfg(feature = "abi-v4")]
     let filter_functions = walker.filter_functions;
+    #[cfg(feature = "abi-v9")]
+    let filter_matrices = walker.filter_matrices;
     #[cfg(feature = "abi-v5")]
     let image_items = {
         let mut table =
@@ -6152,6 +6182,8 @@ fn build_plan_inner<'a>(
         filter_steps,
         #[cfg(feature = "abi-v4")]
         filter_functions,
+        #[cfg(feature = "abi-v9")]
+        filter_matrices,
         #[cfg(feature = "abi-v5")]
         image_items,
         #[cfg(feature = "abi-v6")]

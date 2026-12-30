@@ -28,6 +28,13 @@ abi-v7 = ["abi-v6"]
 # `air_render_set_clip_refbox` replace the row's stored refBox for
 # padding-box / content-box reference boxes.
 abi-v8 = ["abi-v7"]
+# M415 COMP-1 phase 2: composed filter-matrix table on top of the abi-v8
+# surface (85 functions / 88 exports with abi-v9 on; lower-profile surfaces
+# stay unchanged): per filter-state row the kernel composes the 3x3 colour
+# matrix + 3 offset from the resolved filter step tables (same f64 math as
+# JS `filterMatrixFor` / `composeFilterMatrices`) and exposes it through
+# `air_render_filter_matrix_count` / `_ptr` / `_stride_floats` (stride 20 f32).
+abi-v9 = ["abi-v8"]
 
 [dependencies]
 audit-arena = { path = "../audit-arena" }
