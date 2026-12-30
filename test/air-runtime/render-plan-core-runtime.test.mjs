@@ -529,3 +529,80 @@ test('M259 P2: typed corrupt-core INVALID_OUTPUT_POINTER fails closed and is rou
   fallback.runtime.stop();
   jsRig.runtime.stop();
 });
+
+test('M315 runtime: kernel mode stages pseudo elements (before/after) with frame parity vs JS oracle', () => {
+  const rules = [
+    { selector: '.root', declarations: { 'background-color': 'rgb(10, 20, 30)' } },
+    { selector: '.card', declarations: { 'background-color': 'rgb(40, 50, 60)', width: '100px', height: '40px' } },
+    {
+      selector: '.card::before',
+      declarations: {
+        content: '"x"',
+        'background-color': 'rgb(255, 0, 0)',
+        'border-radius': '6px',
+        opacity: '0.5',
+      },
+    },
+    {
+      selector: '.card::after',
+      declarations: {
+        content: '"L"',
+        'background-color': 'rgb(0, 0, 255)',
+        color: 'rgb(0, 255, 0)',
+        border: '1px solid rgb(255, 255, 0)',
+        'font-size': '12px',
+      },
+    },
+  ];
+  const state = { rig: null };
+  const pseudoProvider = (node, ctx) => {
+    if (!node || node.nodeType !== 3 || node.pseudo !== '::after') return null;
+    const q = ctx.rect;
+    return {
+      runs: [{
+        text: node.textContent,
+        rect: [q.x, q.y, q.w, q.h],
+        glyphs: [
+          { rect: [q.x + 2, q.y + 2, 28, 16], uvs: [0, 0, 0.5, 1], textureRef: 4 },
+          { rect: [q.x + 31, q.y + 2, 28, 16], uvs: [0.5, 0, 1, 1], textureRef: 4 },
+        ],
+      }],
+    };
+  };
+  const pseudoElements = (node) => {
+    const rig = state.rig;
+    if (!rig || node !== rig.card) return null;
+    const recBefore = rig.resolver.resolvePseudo(node, '::before', { viewport: VP });
+    const recAfter = rig.resolver.resolvePseudo(node, '::after', { viewport: VP });
+    if (!recBefore || !recAfter) return null;
+    return [
+      { originNode: node, pseudo: '::before', style: recBefore, layoutBox: { x: 12, y: 22, width: 30, height: 20 }, content: '"x"', order: 0 },
+      { originNode: node, pseudo: '::after', style: recAfter, layoutBox: { x: 40, y: 40, width: 60, height: 20 }, content: '"L"', order: 1 },
+    ];
+  };
+  const deps = { pseudoElements, textRunsProvider: pseudoProvider };
+  const jsRig = makeRig({ rules, deps });
+  state.rig = jsRig;
+  const jsRes = renderRig(jsRig);
+  assert.equal(jsRes.rendered, true, `js pseudo frame: ${jsRes.error}`);
+  assert.equal(jsRes.drawnGlyphs, 2, 'js pseudo glyphs painted');
+  assert.equal(jsRes.drawnTextRuns, 1, 'js pseudo text run mirrored');
+  assert.ok(jsRes.drawnBoxes >= 3, `js pseudo boxes painted: ${jsRes.drawnBoxes}`);
+
+  const kernelRig = makeRig({
+    rules,
+    mode: 'kernel',
+    deps: { ...deps, renderPlanCore: { exports: V3_CORE.exports, memory: V3_CORE.memory } },
+  });
+  state.rig = kernelRig;
+  const kRes = renderRig(kernelRig);
+  assert.equal(kRes.rendered, true, `kernel pseudo frame: ${kRes.error}`);
+  assert.equal(kernelRig.runtime.getStats().kernelPlanBuilds, 1);
+  assert.equal(kernelRig.runtime.getStats().kernelFallbacks, 0);
+  assert.equal(kRes.drawnBoxes, jsRes.drawnBoxes, 'drawnBoxes parity');
+  assert.equal(kRes.drawnTextRuns, jsRes.drawnTextRuns, 'drawnTextRuns parity');
+  assert.equal(kRes.drawnGlyphs, jsRes.drawnGlyphs, 'drawnGlyphs parity');
+  assertFrameParity(jsRig, kernelRig, 'kernel pseudo frame vs js');
+  kernelRig.runtime.stop();
+  jsRig.runtime.stop();
+});
