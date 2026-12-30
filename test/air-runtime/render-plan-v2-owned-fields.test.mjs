@@ -7,8 +7,11 @@
 // mixBlendMode, isolation, backgroundClip) keep riding on extras.
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 
 import { StyleResolver } from '../../src/air-style/resolver.mjs';
+import { loadCoreWasm } from '../../src/air-kernel-core/core-loader.mjs';
+import { createAnimKernelAdapter } from '../../src/air-runtime/anim-kernel-adapter.mjs';
 import {
   AUX_NONE,
   STYLE_U32,
@@ -80,6 +83,16 @@ function doc(children) {
 
 const VP = { width: 400, height: 300 };
 const IMG_SRC = 'https://example.com/a.png';
+const CORE_WASM_PATH = new URL('../../crates/audit-core/dist-v3/audit_core.wasm', import.meta.url);
+let cachedCore = null;
+let cachedAnimAdapter = null;
+function realAdapter() {
+  if (cachedAnimAdapter === null) {
+    if (cachedCore === null) cachedCore = loadCoreWasm({ wasmBytes: readFileSync(CORE_WASM_PATH), abi: 3 });
+    cachedAnimAdapter = createAnimKernelAdapter({ core: cachedCore });
+  }
+  return cachedAnimAdapter;
+}
 
 const RULES = [
   {
@@ -313,8 +326,10 @@ function legacyPlanArgs(resolver, scene, res) {
     boxExtrasOf: (node) => resolver.getBoxExtras(node),
     backgroundLayersOf: (node) => resolver.getBackgroundLayers(node),
     animationStyleOf: (node, pseudo) => resolver.getAnimationStyle(node, pseudo),
+    styleRecordV2SideTables: res.sideTablesV2,
     keyframesOf: (name) => resolver.getKeyframes(name),
     animationTimeMs: 500,
+    animKernel: realAdapter(),
     viewport: VP,
   };
 }
@@ -330,6 +345,7 @@ function v2PlanArgs(resolver, scene, res, extra = {}) {
     keyframesOf: (name) => resolver.getKeyframes(name),
     animationTimeMs: 500,
     styleRecordV2SideTables: res.sideTablesV2,
+    animKernel: realAdapter(),
     viewport: VP,
     ...extra,
   };
