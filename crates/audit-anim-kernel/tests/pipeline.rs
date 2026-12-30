@@ -210,10 +210,10 @@ fn failed_multi_node_sample_is_atomic_for_transition_registry() {
     assert_eq!(session.sample(0.0, &[row_hi, row_hi].concat(), &nodes, flags), STATUS_OK);
     assert_eq!(session.registry().len(), 2);
     // t=100: node1 changes to opacity 0 (would start a track); node2's row has
-    // unsupported schema rev 3 -> status 6. The failed call must not advance the
+    // unsupported schema rev 4 -> status 6. The failed call must not advance the
     // registry.
     let mut bad_row2 = row_hi;
-    bad_row2[0] = 3;
+    bad_row2[0] = 4;
     assert_eq!(
         session.sample(100.0, &[row_lo, bad_row2].concat(), &nodes, flags),
         STATUS_INVALID_STYLE_ROWS
@@ -350,6 +350,57 @@ fn rev2_rows_sample_and_transform_override_keeps_rev2() {
     let out = session.styles_out();
     assert_eq!(out[0], 2);
     assert_eq!(out[WORD_TRANSFORM_PCT_FLAGS], 0, "pct flags follow the new pct-0 row");
+}
+
+#[test]
+fn rev3_rows_sample_and_preserve_background_clip_text_bit() {
+    use audit_anim_kernel::style_row::{
+        EXTRAS_FLAGS_KNOWN_MASK_V3, WORD_EXTRAS_FLAGS, WORD_EXTRAS_REF,
+    };
+
+    let mut tables = SideTables::default();
+    tables.animations.push(AnimationsRow {
+        entries: vec![animation_entry(1)],
+    });
+    let doc = Ust1Document {
+        style_count: 0,
+        strings: vec!["mv".to_string()],
+        tables,
+    };
+    let bytes = audit_ust1::encode(&doc).unwrap();
+    let kf = keyframes_blob(
+        &["mv", "opacity: 0.5", "opacity: 1"],
+        &[(1, 0, 2)],
+        &[(0.0, 2, 0), (1.0, 3, 0)],
+    );
+    let mut session = KernelSession::new();
+    assert_eq!(session.set_side_tables_bytes(&bytes), STATUS_OK);
+    assert_eq!(session.set_keyframes_words(&kf), STATUS_OK);
+    let mut row = style_row(1.0, 1, 0);
+    row[0] = 3; // schema rev 3
+    row[WORD_EXTRAS_FLAGS] = 1 | (1 << 7) | (1 << 20);
+    row[WORD_EXTRAS_REF] = 0;
+    assert_eq!(row[WORD_EXTRAS_FLAGS] & !EXTRAS_FLAGS_KNOWN_MASK_V3, 0);
+    let node = node_row(1, 0);
+    assert_eq!(session.sample(500.0, &row, &node, SAMPLE_FLAG_ANIMATIONS), STATUS_OK);
+    let out = session.styles_out();
+    assert_eq!(out[0], 3, "rev3 schema rev preserved");
+    assert_eq!(out[WORD_EXTRAS_FLAGS], 1 | (1 << 7) | (1 << 20), "rev3 extras + bit 20 preserved");
+    assert_eq!(out[WORD_EXTRAS_REF], 0);
+
+    // A rev3 row with reserved bit 21 fails closed; rev2 with bit 20 fails closed.
+    let mut bad = row;
+    bad[WORD_EXTRAS_FLAGS] |= 1 << 21;
+    assert_eq!(
+        session.sample(500.0, &bad, &node, SAMPLE_FLAG_ANIMATIONS),
+        STATUS_INVALID_STYLE_ROWS
+    );
+    let mut rev2_bit20 = row;
+    rev2_bit20[0] = 2;
+    assert_eq!(
+        session.sample(500.0, &rev2_bit20, &node, SAMPLE_FLAG_ANIMATIONS),
+        STATUS_INVALID_STYLE_ROWS
+    );
 }
 
 #[test]

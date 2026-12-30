@@ -504,7 +504,9 @@ pub mod typed_style_v2 {
 /// - word 0 为记录 schema 版本：rev 0（[`TYPED_STYLE_SCHEMA_REV`] = 0）沿用原槽位语义；
 ///   rev 1（[`TYPED_STYLE_SCHEMA_REV_V1`] = 1）启用 word 120..125（见下表），word 126..127 仍必须为 0；
 ///   rev 2（[`TYPED_STYLE_SCHEMA_REV_V2`] = 2）保持 word 120..125 的 rev 1 载荷，word 126/127
-///   承载 extras-only 载荷（extrasFlags + textGradientRef）。
+///   承载 extras-only 载荷（extrasFlags + textGradientRef）；
+///   rev 3（[`TYPED_STYLE_SCHEMA_REV_V3`] = 3）复用 rev 2 载荷并在 word 126 bit 20 承载
+///   `background-clip: text` 标志（已知掩码 `0x1FFFFF`，bits 21..31 仍必须为 0）。
 ///   其他版本 → [`TypedStyleError::UnsupportedSchemaRev`]。
 /// - rev 1 字段（M112 §3.3 / M142）：word 120 displayOverride（0 无；1..21 = `SIDE_DISPLAY_*`，
 ///   与 AIRS field 1 同码表）、word 121 textOverflow（0 未设置 / 1 clip / 2 ellipsis）、
@@ -517,12 +519,14 @@ pub mod typed_style_v2 {
 /// - rev 2 extras（M369 W3.5 S4b）：word 126 extrasFlags（已知掩码 `0xFFFFF`，bits 20..31 必须为 0；
 ///   mixBlendMode 0..=16、isolation 0..=1、outlineStyle 0..=9）与 word 127 textGradientRef
 ///   （presence bit 10 必须与 word 127 非零性一致）；布局内核校验后忽略 extras 槽位。
+/// - rev 3 extras（M441）：与 rev 2 相同，但 word 126 已知掩码放宽为 `0x1FFFFF`
+///   （bit 20 = `background-clip: text` 标志；bits 21..31 仍必须为 0）；rev 2 记录仍拒绝 bit 20。
 ///
 /// # word 0..127 分配表（JS StyleRecord v2 序列化器与 Rust ABI 共用本表）
 ///
 /// | word | 常量 | 类型 | 含义 |
 /// | ---: | --- | --- | --- |
-/// | 0 | `TYPED_STYLE_WORD_SCHEMA_REV` | u32 | 记录 schema 版本：rev 0 = 0 / rev 1 = 1 / rev 2 = 2 |
+/// | 0 | `TYPED_STYLE_WORD_SCHEMA_REV` | u32 | 记录 schema 版本：rev 0 = 0 / rev 1 = 1 / rev 2 = 2 / rev 3 = 3 |
 /// | 1 | `TYPED_STYLE_WORD_DISPLAY` | enum | display → `TYPED_STYLE_DISPLAY_KEYWORDS` |
 /// | 2 | `TYPED_STYLE_WORD_POSITION` | enum | position → `TYPED_STYLE_POSITION_KEYWORDS` |
 /// | 3 | `TYPED_STYLE_WORD_BOX_SIZING` | enum | box-sizing → `TYPED_STYLE_BOX_SIZING_KEYWORDS` |
@@ -661,6 +665,9 @@ pub const TYPED_STYLE_SCHEMA_REV_V1: u32 = 1;
 /// StyleRecord v2 记录内 schema 版本（word 0）：rev 2（M369 W3.5 S4b，word 120..125 保持 rev 1 载荷，word 126/127 承载 extras-only 载荷）。
 pub const TYPED_STYLE_SCHEMA_REV_V2: u32 = 2;
 
+/// StyleRecord v2 记录内 schema 版本（word 0）：rev 3（M441，复用 rev 2 载荷，word 126 bit 20 承载 `background-clip: text` 标志）。
+pub const TYPED_STYLE_SCHEMA_REV_V3: u32 = 3;
+
 /// rev 1 word 120：displayOverride（0 无；1..21 = `SIDE_DISPLAY_*`）。
 pub const TYPED_STYLE_REV1_WORD_DISPLAY_OVERRIDE: usize = 120;
 /// rev 1 word 121：textOverflow（0 未设置 / 1 clip / 2 ellipsis）。
@@ -683,6 +690,8 @@ pub const TYPED_STYLE_REV2_WORD_EXTRAS_FLAGS: usize = 126;
 pub const TYPED_STYLE_REV2_WORD_EXTRAS_REF: usize = 127;
 /// rev 2 word 126 packed extras 已知位掩码（bits 0..19；bits 20..31 必须为 0）。
 pub const TYPED_STYLE_REV2_EXTRAS_KNOWN_MASK: u32 = 1048575;
+/// rev 3 word 126 packed extras 已知位掩码（rev 2 掩码 + bit 20 `background-clip: text`；bits 21..31 必须为 0）。
+pub const TYPED_STYLE_REV3_EXTRAS_KNOWN_MASK: u32 = 2097151;
 /// rev 2 word 126 mixBlendMode 位移/掩码/上界（0..=16）。
 pub const TYPED_STYLE_REV2_MIX_BLEND_SHIFT: u32 = 0;
 pub const TYPED_STYLE_REV2_MIX_BLEND_MASK: u32 = 31;
@@ -1055,7 +1064,7 @@ pub const TYPED_STYLE_VERTICAL_ALIGN_KEYWORDS: [&str; 9] = [
 pub enum TypedStyleError {
     /// 输入 slice 不足固定步长 128 word。
     TooShort { len: usize, required: usize },
-    /// word 0 schema 版本既非 [`TYPED_STYLE_SCHEMA_REV`]（0）、[`TYPED_STYLE_SCHEMA_REV_V1`]（1）也非 [`TYPED_STYLE_SCHEMA_REV_V2`]（2）。
+    /// word 0 schema 版本既非 [`TYPED_STYLE_SCHEMA_REV`]（0）、[`TYPED_STYLE_SCHEMA_REV_V1`]（1）、[`TYPED_STYLE_SCHEMA_REV_V2`]（2）也非 [`TYPED_STYLE_SCHEMA_REV_V3`]（3）。
     UnsupportedSchemaRev { found: u32, expected: u32 },
     /// 布局区 f32 载荷为 NaN 或 ±Inf。
     NonFiniteF32 { word: usize, slot: &'static str },
@@ -1341,13 +1350,13 @@ fn validate_rev1_fields(record: &[u32]) -> Result<TypedStyleRev1, TypedStyleErro
     Ok(rev1)
 }
 
-/// 校验 rev 2 extras 载荷（word 126 extrasFlags + word 127 extrasRef）。
-/// 镜像 JS `STYLE_V2_REV2_FLAG` / style-kernel / anim-kernel 的 rev 2 校验：
-/// 保留位 20..31 为 0，mixBlendMode 0..=16、isolation 0..=1、outlineStyle 0..=9，
-/// textGradient presence bit 与 word 127 非零性一致。
-fn validate_rev2_extras(record: &[u32]) -> Result<(), TypedStyleError> {
+/// 校验 rev 2/rev 3 extras 载荷（word 126 extrasFlags + word 127 extrasRef）。
+/// 镜像 JS `STYLE_V2_REV2_FLAG` / `STYLE_V2_REV3_FLAG` / style-kernel / anim-kernel 的校验：
+/// 已知掩码之外的位必须为 0（rev 2 = `0xFFFFF`，rev 3 = `0x1FFFFF`），mixBlendMode 0..=16、
+/// isolation 0..=1、outlineStyle 0..=9，textGradient presence bit 与 word 127 非零性一致。
+fn validate_rev2_extras(record: &[u32], known_mask: u32) -> Result<(), TypedStyleError> {
     let flags = record[TYPED_STYLE_REV2_WORD_EXTRAS_FLAGS];
-    if flags & !TYPED_STYLE_REV2_EXTRAS_KNOWN_MASK != 0 {
+    if flags & !known_mask != 0 {
         return Err(TypedStyleError::InvalidRev2Flags {
             word: TYPED_STYLE_REV2_WORD_EXTRAS_FLAGS,
             slot: "extrasFlags",
@@ -1389,15 +1398,15 @@ fn validate_rev2_extras(record: &[u32]) -> Result<(), TypedStyleError> {
     Ok(())
 }
 
-/// 校验 rev 2 记录：word 120..125 保持 rev 1 载荷，word 126/127 校验 extras 载荷。
-fn validate_rev2_fields(record: &[u32]) -> Result<TypedStyleRev1, TypedStyleError> {
+/// 校验 rev 2/rev 3 记录：word 120..125 保持 rev 1 载荷，word 126/127 按 `known_mask` 校验 extras 载荷。
+fn validate_rev2_fields(record: &[u32], known_mask: u32) -> Result<TypedStyleRev1, TypedStyleError> {
     let rev1 = validate_rev1_payload(record)?;
-    validate_rev2_extras(record)?;
+    validate_rev2_extras(record, known_mask)?;
     Ok(rev1)
 }
 
-/// 解码并校验一条 128-word 记录的 rev 1/rev 2 扩展字段（rev 0 返回 `Ok(None)`；未知版本报错）。
-/// rev 2 行返回其 word 120..125 的 rev 1 载荷（布局内核只消费这些字段；word 126/127 extras 已校验但不参与布局）。
+/// 解码并校验一条 128-word 记录的 rev 1/rev 2/rev 3 扩展字段（rev 0 返回 `Ok(None)`；未知版本报错）。
+/// rev 2/rev 3 行返回其 word 120..125 的 rev 1 载荷（布局内核只消费这些字段；word 126/127 extras 已校验但不参与布局）。
 pub(crate) fn typed_style_rev1_fields(words: &[u32]) -> Result<Option<TypedStyleRev1>, TypedStyleError> {
     if words.len() < TYPED_STYLE_STRIDE_WORDS {
         return Err(TypedStyleError::TooShort {
@@ -1409,7 +1418,8 @@ pub(crate) fn typed_style_rev1_fields(words: &[u32]) -> Result<Option<TypedStyle
     match record[TYPED_STYLE_WORD_SCHEMA_REV] {
         TYPED_STYLE_SCHEMA_REV => Ok(None),
         TYPED_STYLE_SCHEMA_REV_V1 => validate_rev1_fields(record).map(Some),
-        TYPED_STYLE_SCHEMA_REV_V2 => validate_rev2_fields(record).map(Some),
+        TYPED_STYLE_SCHEMA_REV_V2 => validate_rev2_fields(record, TYPED_STYLE_REV2_EXTRAS_KNOWN_MASK).map(Some),
+        TYPED_STYLE_SCHEMA_REV_V3 => validate_rev2_fields(record, TYPED_STYLE_REV3_EXTRAS_KNOWN_MASK).map(Some),
         other => Err(TypedStyleError::UnsupportedSchemaRev {
             found: other,
             expected: TYPED_STYLE_SCHEMA_REV,
@@ -1750,10 +1760,10 @@ impl<'a> TypedStyleBuilder<'a> {
 ///
 /// 错误（全部返回 [`TypedStyleError`]，任意输入都不 panic）：
 /// - `words.len() < 128` → [`TypedStyleError::TooShort`]
-/// - word 0 既非 [`TYPED_STYLE_SCHEMA_REV`]、[`TYPED_STYLE_SCHEMA_REV_V1`] 也非 [`TYPED_STYLE_SCHEMA_REV_V2`] → [`TypedStyleError::UnsupportedSchemaRev`]
+/// - word 0 既非 [`TYPED_STYLE_SCHEMA_REV`]、[`TYPED_STYLE_SCHEMA_REV_V1`]、[`TYPED_STYLE_SCHEMA_REV_V2`] 也非 [`TYPED_STYLE_SCHEMA_REV_V3`] → [`TypedStyleError::UnsupportedSchemaRev`]
 /// - rev 0 保留 word 120..128 非 0 / rev 1 word 126..127 非 0 → [`TypedStyleError::ReservedWordNonZero`]
 /// - rev 1 字段不一致 / 越界 → [`TypedStyleError::InconsistentRev1`] / `Unknown*` / `InvalidRev1Flags` / `NonFiniteF32`
-/// - rev 2 extras 保留位 / 枚举越界 / presence 不一致 → `InvalidRev2Flags` / `Unknown*` / `InconsistentRev2`
+/// - rev 2/rev 3 extras 保留位 / 枚举越界 / presence 不一致 → `InvalidRev2Flags` / `Unknown*` / `InconsistentRev2`
 /// - 布局区任一 f32 载荷 NaN/±Inf → [`TypedStyleError::NonFiniteF32`]
 /// - 未知 unit tag / kind code / enum code / 非法 `auto` 单位 → 对应 `Unknown*` / `UnitNotAllowed`
 fn typed_style_builder(words: &[u32]) -> Result<TypedStyleBuilder<'_>, TypedStyleError> {
@@ -1773,7 +1783,8 @@ fn typed_style_builder(words: &[u32]) -> Result<TypedStyleBuilder<'_>, TypedStyl
             None
         }
         TYPED_STYLE_SCHEMA_REV_V1 => Some(validate_rev1_fields(record)?),
-        TYPED_STYLE_SCHEMA_REV_V2 => Some(validate_rev2_fields(record)?),
+        TYPED_STYLE_SCHEMA_REV_V2 => Some(validate_rev2_fields(record, TYPED_STYLE_REV2_EXTRAS_KNOWN_MASK)?),
+        TYPED_STYLE_SCHEMA_REV_V3 => Some(validate_rev2_fields(record, TYPED_STYLE_REV3_EXTRAS_KNOWN_MASK)?),
         other => {
             return Err(TypedStyleError::UnsupportedSchemaRev {
                 found: other,
@@ -2805,11 +2816,11 @@ mod tests {
 
     #[test]
     fn m1432_nonfinite_schema_reserved_and_unknown_codes_are_typed_errors() {
-        // schema rev mismatch (rev 0, rev 1 and rev 2 are accepted; anything else fails closed)
+        // schema rev mismatch (rev 0, rev 1, rev 2 and rev 3 are accepted; anything else fails closed)
         let mut w = zero_words();
-        w[TYPED_STYLE_WORD_SCHEMA_REV] = 3;
+        w[TYPED_STYLE_WORD_SCHEMA_REV] = 4;
         assert_eq!(decode_err(&w), TypedStyleError::UnsupportedSchemaRev {
-            found: 3, expected: TYPED_STYLE_SCHEMA_REV
+            found: 4, expected: TYPED_STYLE_SCHEMA_REV
         });
         // NaN / +Inf / -Inf payloads rejected with the offending word + slot
         let mut w = zero_words();
@@ -3119,9 +3130,9 @@ mod tests {
             assert_eq!(decode_err(&w), TypedStyleError::ReservedWordNonZero { word, value: 1 });
         }
         let mut w = zero_words();
-        w[TYPED_STYLE_WORD_SCHEMA_REV] = 3;
+        w[TYPED_STYLE_WORD_SCHEMA_REV] = 4;
         assert_eq!(decode_err(&w), TypedStyleError::UnsupportedSchemaRev {
-            found: 3, expected: TYPED_STYLE_SCHEMA_REV,
+            found: 4, expected: TYPED_STYLE_SCHEMA_REV,
         });
 
         // Non-zero fontChainId is accepted structurally (registry binding is a later stage).
@@ -3255,11 +3266,11 @@ mod tests {
             slot: "transformPctFlags",
             value: crate::layout::rich_output::TRANSFORM_PCT_MASK + 1,
         });
-        // rev 3 and beyond are rejected fail-closed.
+        // rev 4 and beyond are rejected fail-closed.
         let mut w = zero_words();
-        w[TYPED_STYLE_WORD_SCHEMA_REV] = 3;
+        w[TYPED_STYLE_WORD_SCHEMA_REV] = 4;
         assert_eq!(decode_err(&w), TypedStyleError::UnsupportedSchemaRev {
-            found: 3, expected: TYPED_STYLE_SCHEMA_REV,
+            found: 4, expected: TYPED_STYLE_SCHEMA_REV,
         });
         let mut w = zero_words();
         w[TYPED_STYLE_WORD_SCHEMA_REV] = u32::MAX;
@@ -3268,8 +3279,46 @@ mod tests {
         });
         assert!(typed_style_rev1_fields(&{
             let mut w = zero_words();
-            w[TYPED_STYLE_WORD_SCHEMA_REV] = 3;
+            w[TYPED_STYLE_WORD_SCHEMA_REV] = 4;
             w
         }).is_err());
+
+        // rev 3 (M441) reuses the rev 2 payload and allows word 126 bit 20
+        // (background-clip:text); bits 21..31 stay reserved zero and rev 2
+        // records keep rejecting bit 20.
+        let mut rev3 = with_extras.clone();
+        rev3[TYPED_STYLE_WORD_SCHEMA_REV] = TYPED_STYLE_SCHEMA_REV_V3;
+        rev3[TYPED_STYLE_REV2_WORD_EXTRAS_FLAGS] = extras_flags | (1 << 20);
+        assert!(style_from_typed_words(&rev3).is_ok(), "valid rev3 extras accepted");
+        assert!(typed(&rev3) == typed(&rev1), "rev3 extras do not alter layout decode");
+        assert!(typed_style_rev1_fields(&rev3).unwrap().is_some(), "rev3 fields decode");
+        // All-zero rev3 payload is valid.
+        let mut rev3_blank = rev2.clone();
+        rev3_blank[TYPED_STYLE_WORD_SCHEMA_REV] = TYPED_STYLE_SCHEMA_REV_V3;
+        assert!(style_from_typed_words(&rev3_blank).is_ok());
+        // rev 3 reserved bits 21..31 must be zero.
+        let mut bad = rev3.clone();
+        bad[TYPED_STYLE_REV2_WORD_EXTRAS_FLAGS] |= 1 << 21;
+        assert_eq!(decode_err(&bad), TypedStyleError::InvalidRev2Flags {
+            word: TYPED_STYLE_REV2_WORD_EXTRAS_FLAGS,
+            slot: "extrasFlags",
+            value: extras_flags | (1 << 20) | (1 << 21),
+        });
+        // rev 3 keeps the rev 2 enum/ref rules.
+        let mut bad = rev3.clone();
+        bad[TYPED_STYLE_REV2_WORD_EXTRAS_REF] = 0;
+        assert_eq!(decode_err(&bad), TypedStyleError::InconsistentRev2 {
+            word: TYPED_STYLE_REV2_WORD_EXTRAS_REF,
+            slot: "textGradientRef",
+            detail: "presence bit 10 must match word 127",
+        });
+        // A rev 2 record carrying bit 20 still fails closed.
+        let mut rev2_bit20 = with_extras.clone();
+        rev2_bit20[TYPED_STYLE_REV2_WORD_EXTRAS_FLAGS] |= 1 << 20;
+        assert_eq!(decode_err(&rev2_bit20), TypedStyleError::InvalidRev2Flags {
+            word: TYPED_STYLE_REV2_WORD_EXTRAS_FLAGS,
+            slot: "extrasFlags",
+            value: extras_flags | (1 << 20),
+        });
     }
 }

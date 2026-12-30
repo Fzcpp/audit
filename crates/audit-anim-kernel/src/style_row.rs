@@ -3,9 +3,10 @@
 //! Word layout mirrors `src/air-contracts/style-record-v2.mjs` /
 //! `src/air-style/style-record-v2-emit.mjs` (`STYLE_V2_PAINT_WORD`,
 //! `SIDE_TABLE_REF_WORD`) and the layout/render kernel decoders:
-//!   - word 0 schema rev (0/1/2; rev0 requires words 120..127 zero, rev1
+//!   - word 0 schema rev (0/1/2/3; rev0 requires words 120..127 zero, rev1
 //!     requires words 126..127 zero, rev2 keeps the rev1 payload and carries
-//!     the extras pack in words 126/127);
+//!     the extras pack in words 126/127, rev3 reuses the rev2 payload and
+//!     adds word 126 bit 20 `background-clip: text`);
 //!   - words 35..42 border widths (unit,value pairs; px = unit 1);
 //!   - words 75/76 fontSize scalar (kind, value);
 //!   - words 83/84 opacity scalar (kind, value);
@@ -17,7 +18,8 @@
 //!     (1-based row ids into the UST1 tables; 0 and `u32::MAX` = none);
 //!   - rev1/rev2 word 125 `transformPctFlags` must match the transforms side
 //!     row word 110 points to (0 when there is no transform ref);
-//!   - rev2 word 126 `extrasFlags` (known mask `0xFFFFF`, mixBlendMode 0..16,
+//!   - rev2/rev3 word 126 `extrasFlags` (rev2 known mask `0xFFFFF`, rev3 known
+//!     mask `0x1FFFFF` with bit 20 `background-clip: text`; mixBlendMode 0..16,
 //!     isolation 0..1, outlineStyle 0..9) and word 127 `extrasRef`
 //!     (`textGradientRef`: presence bit 10 must equal `word 127 != 0`).
 
@@ -29,6 +31,7 @@ pub const WORD_SCHEMA_REV: usize = 0;
 pub const SCHEMA_REV_0: u32 = 0;
 pub const SCHEMA_REV_1: u32 = 1;
 pub const SCHEMA_REV_2: u32 = 2;
+pub const SCHEMA_REV_3: u32 = 3;
 pub const WORD_BORDER_TOP_WIDTH_UNIT: usize = 35;
 pub const WORD_FONT_SIZE_KIND: usize = 75;
 pub const WORD_FONT_SIZE_VALUE: usize = 76;
@@ -59,6 +62,9 @@ pub const EXTRAS_TEXT_GRADIENT_BIT: u32 = 1 << 10;
 pub const EXTRAS_OUTLINE_STYLE_SHIFT: u32 = 15;
 pub const EXTRAS_OUTLINE_STYLE_MASK: u32 = 0xF;
 pub const EXTRAS_FLAGS_KNOWN_MASK: u32 = 0xFFFFF;
+/// Rev3 word 126 known mask: the rev2 mask plus bit 20
+/// (`background-clip: text`, M441). Bits 21..31 stay reserved zero.
+pub const EXTRAS_FLAGS_KNOWN_MASK_V3: u32 = 0x1FFFFF;
 pub const EXTRAS_BLEND_MAX: u32 = 16;
 pub const EXTRAS_ISOLATION_MAX: u32 = 1;
 pub const EXTRAS_OUTLINE_STYLE_MAX: u32 = 9;
@@ -197,10 +203,11 @@ pub fn transform_pct_flags_of(row: &TransformRow) -> u32 {
 /// Rev2 word 126/127 extras payload (mirrors `crates/audit-style-kernel/src/rev1.rs`
 /// and the JS `decodeStyleRecordV2Strict` rev2 rules): reserved bits 20..31
 /// zero, mixBlendMode 0..16, isolation 0..1, outlineStyle 0..9, and the
-/// textGradient presence bit must equal `word 127 != 0`.
-fn validate_rev2_extras(row: &[u32]) -> Result<(), StyleError> {
+/// Rev2/rev3 word 126 known mask must be zero outside the mask, enums stay in
+/// range, and textGradient presence bit must equal `word 127 != 0`.
+fn validate_rev2_extras(row: &[u32], known_mask: u32) -> Result<(), StyleError> {
     let flags = row[WORD_EXTRAS_FLAGS];
-    if flags & !EXTRAS_FLAGS_KNOWN_MASK != 0 {
+    if flags & !known_mask != 0 {
         return Err(StyleError::new("InvalidExtrasFlags"));
     }
     if (flags >> EXTRAS_MIX_BLEND_SHIFT) & EXTRAS_MIX_BLEND_MASK > EXTRAS_BLEND_MAX {
@@ -244,7 +251,13 @@ pub fn decode_style_row(row: &[u32], doc: &Ust1Document) -> Result<StyleStatic, 
             }
         }
         SCHEMA_REV_2 => {
-            validate_rev2_extras(row)?;
+            validate_rev2_extras(row, EXTRAS_FLAGS_KNOWN_MASK)?;
+            if row[WORD_TRANSFORM_PCT_FLAGS] > TRANSFORM_PCT_FLAGS_MASK {
+                return Err(StyleError::new("InvalidTransformPctFlags"));
+            }
+        }
+        SCHEMA_REV_3 => {
+            validate_rev2_extras(row, EXTRAS_FLAGS_KNOWN_MASK_V3)?;
             if row[WORD_TRANSFORM_PCT_FLAGS] > TRANSFORM_PCT_FLAGS_MASK {
                 return Err(StyleError::new("InvalidTransformPctFlags"));
             }
@@ -643,11 +656,35 @@ mod tests {
         let mut plain = base_row();
         plain[WORD_SCHEMA_REV] = SCHEMA_REV_2;
         assert!(decode_style_row(&plain, &doc).is_ok());
-        // Unsupported revs still fail closed.
-        let mut rev3 = base_row();
-        rev3[WORD_SCHEMA_REV] = 3;
+
+        // Rev3 (M441) reuses the rev2 payload and allows word 126 bit 20
+        // (background-clip:text); bits 21..31 stay reserved zero and rev2
+        // records keep rejecting bit 20.
+        let mut rev3 = row;
+        rev3[WORD_SCHEMA_REV] = SCHEMA_REV_3;
+        rev3[WORD_EXTRAS_FLAGS] |= 1 << 20;
+        assert!(decode_style_row(&rev3, &doc).is_ok());
+        let mut bad = rev3;
+        bad[WORD_EXTRAS_FLAGS] |= 1 << 21;
         assert_eq!(
-            decode_style_row(&rev3, &doc).unwrap_err().code,
+            decode_style_row(&bad, &doc).unwrap_err().code,
+            "InvalidExtrasFlags"
+        );
+        let mut bad = rev3;
+        bad[WORD_EXTRAS_REF] = 0;
+        assert_eq!(
+            decode_style_row(&bad, &doc).unwrap_err().code,
+            "ExtrasRefMismatch"
+        );
+        let mut plain3 = base_row();
+        plain3[WORD_SCHEMA_REV] = SCHEMA_REV_3;
+        assert!(decode_style_row(&plain3, &doc).is_ok());
+
+        // Unsupported revs still fail closed.
+        let mut rev4 = base_row();
+        rev4[WORD_SCHEMA_REV] = 4;
+        assert_eq!(
+            decode_style_row(&rev4, &doc).unwrap_err().code,
             "UnsupportedSchemaRev"
         );
     }
