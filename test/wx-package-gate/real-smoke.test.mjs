@@ -123,7 +123,7 @@ test('⑦ simulated multi-subpackage wx directory (mix of .air1 IR, wasm, fonts,
 
     mk('game.js', 380 * 1024);
     mk('shared/ir-runtime.js', 720 * 1024);
-    mk('layout_kernel.wasm', 733959);
+    mk('audit-wasm/audit_core.wasm', 733959);
     mk('games/boxhead/templates.air1', 1024 * 1024);
     mk('games/boxhead/scene.js', 96 * 1024);
     mk('games/clash-royale/templates.air1', 1200 * 1024);

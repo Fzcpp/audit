@@ -403,7 +403,7 @@ test('extension grouping, top-N files, and .air1 / wasm / font / image / JS attr
       ],
     });
     writeSizedFile(path.join(dir, 'game.js'), 50000);
-    writeSizedFile(path.join(dir, 'layout_kernel.wasm'), 733959);
+    writeSizedFile(path.join(dir, 'audit-wasm', 'audit_core.wasm'), 733959);
     writeSizedFile(path.join(dir, 'fonts', 'ui.ttf'), 200000);
     writeSizedFile(path.join(dir, 'games', 'sheep', 'ui.air1'), 180000);
     writeSizedFile(path.join(dir, 'games', 'sheep', 'logic.js'), 40000);
@@ -445,7 +445,7 @@ test('extension grouping, top-N files, and .air1 / wasm / font / image / JS attr
     assert.equal(extAir1.fileCount, 2);
 
     assert.equal(r.breakdown.topFiles.length, 9);
-    assert.equal(r.breakdown.topFiles[0].path, 'layout_kernel.wasm');
+    assert.equal(r.breakdown.topFiles[0].path, 'audit-wasm/audit_core.wasm');
     assert.equal(r.breakdown.topFiles[0].bytes, 733959);
     for (let i = 1; i < r.breakdown.topFiles.length; i += 1) {
       assert.ok(r.breakdown.topFiles[i - 1].bytes >= r.breakdown.topFiles[i].bytes);

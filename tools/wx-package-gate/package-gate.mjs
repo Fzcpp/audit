@@ -49,29 +49,33 @@ export const AUDIT_CORE_WASM_BR_PACKAGE_PATHS = Object.freeze({
   'core-br': 'audit-wasm/audit_core.wasm.br',
 });
 
-// Placement/final-form modes: `core` is the only final form (single unified
-// audit_core.wasm pair). The former `legacy-two-wasm` mode was retired (M223).
-export const AUDIT_WASM_MODES = Object.freeze({
-  core: 'core',
-});
-
-// M223: retired standalone layout/font shaper artifacts. Any appearance of
-// these basenames (plain or brotli twin) anywhere in a package fails closed:
-// the wx runtime loads only the single unified core.
-export const STANDALONE_KERNEL_WASM_BASENAMES = Object.freeze([
-  'audit_layout_kernel.wasm',
-  'audit_layout_kernel.wasm.br',
-  'audit_font_shaper.wasm',
-  'audit_font_shaper.wasm.br',
+// M325 canonical wasm placement rule (final form, no per-legacy-name lists):
+// the ONLY wasm artifacts allowed in a wx package are the canonical unified
+// core paths audit-wasm/audit_core.wasm and audit-wasm/audit_core.wasm.br.
+// Any other .wasm / .wasm.br path anywhere in the package fails closed
+// (NON_CANONICAL_WASM_PRESENT) regardless of basename, mode or enablement.
+export const CANONICAL_AUDIT_WASM_PACKAGE_PATHS = Object.freeze([
+  AUDIT_CORE_WASM_PACKAGE_PATHS.core,
+  AUDIT_CORE_WASM_BR_PACKAGE_PATHS['core-br'],
 ]);
 
-export function isStandaloneKernelWasmPath(relPath) {
-  const posix = toPosixPath(relPath).replace(/^\/+/, '');
-  const base = posix.split('/').pop().toLowerCase();
-  return STANDALONE_KERNEL_WASM_BASENAMES.includes(base);
+export function isWasmArtifactPath(relPath) {
+  const lower = toPosixPath(relPath).toLowerCase();
+  return lower.endsWith('.wasm') || lower.endsWith('.wasm.br');
 }
 
-export const LEGACY_TYPORA_WASM_BASENAME = 'layout_kernel.wasm';
+export function isCanonicalAuditWasmPackagePath(relPath) {
+  const posix = toPosixPath(relPath).replace(/^\/+/, '');
+  return CANONICAL_AUDIT_WASM_PACKAGE_PATHS.includes(posix);
+}
+
+export function isNonCanonicalWasmPath(relPath) {
+  return isWasmArtifactPath(relPath) && !isCanonicalAuditWasmPackagePath(relPath);
+}
+
+// M325: the former audit-wasm placement mode (legacy-two-wasm/core) is gone;
+// the canonical rule above is the only contract and reports this fixed marker.
+export const AUDIT_WASM_PLACEMENT_MODE = 'core';
 
 // M92/M196/M223/M232/M256/M289/M312: pinned final-form export surface for the
 // single unified core (ABI v3, 173 required / 178 allowed: 170 namespace
@@ -446,9 +450,8 @@ function readWasmFileBytes(file) {
 
 // Canonical .wasm.br companion of the unified core
 // ('audit-wasm/audit_core.wasm.br', logical `core-br`) lives in
-// AUDIT_CORE_WASM_BR_PACKAGE_PATHS above (M186/M196). The former legacy
-// layout/font .br twins were retired (M223) and fail closed as standalone
-// kernel wasm.
+// AUDIT_CORE_WASM_BR_PACKAGE_PATHS above (M186/M196). Any other .wasm.br path
+// fails closed under the M325 canonical wasm rule.
 
 export function isWasmBrPackagePath(relPath) {
   return toPosixPath(relPath).toLowerCase().endsWith('.wasm.br');
@@ -784,12 +787,9 @@ export function isPrecompiledRulesPackagePath(relPath) {
   return base.endsWith('.apr1');
 }
 
-export function isLegacyTyporaWasmPath(relPath) {
-  const posix = toPosixPath(relPath).replace(/^\/+/, '');
-  const base = posix.split('/').pop().toLowerCase();
-  // M92: the brotli twin of the legacy artifact is equally forbidden.
-  return base === LEGACY_TYPORA_WASM_BASENAME || base === `${LEGACY_TYPORA_WASM_BASENAME}.br`;
-}
+// M325 canonical rule: only the canonical core paths are allowed; every
+// other wasm artifact (plain or brotli twin) is rejected by the placement
+// rule regardless of basename. No per-legacy-name helper exists here.
 
 // M1460/M196/M223: size floor for "real" audit wasm. Committed dist files are
 // far above it (unified core ~1.5 MB); tiny stubs named like the real files
@@ -827,25 +827,9 @@ export function resolveAuditWasmMinBytes(overrides) {
   return resolved;
 }
 
-// A *.wasm.br file carrying the unified core basename
-// (`audit_core.wasm.br`) outside its canonical 'audit-wasm/audit_core.wasm.br'
-// path (M92-R2/M196). The runtime loads audit wasm by the canonical path
-// only, but a stray audit-named .br elsewhere in the package is a *shipped*
-// final-form artifact a loader could pick up through another path; it must
-// surface as an explicit rejection, never pass silently as generic bytes.
-export function isStrayAuditWasmBrPath(relPath) {
-  const posix = toPosixPath(relPath).replace(/^\/+/, '');
-  if (!posix.toLowerCase().endsWith('.wasm.br')) return false;
-  const canonical = new Set(
-    Object.values(AUDIT_CORE_WASM_BR_PACKAGE_PATHS).map((p) => p.toLowerCase()),
-  );
-  if (canonical.has(posix.toLowerCase())) return false;
-  const base = posix.split('/').pop().toLowerCase();
-  const auditBases = new Set(
-    Object.values(AUDIT_CORE_WASM_PACKAGE_PATHS).map((p) => `${p.split('/').pop().toLowerCase()}.br`),
-  );
-  return auditBases.has(base);
-}
+// M325 canonical rule: stray/misplaced wasm artifacts (including any
+// audit-named .wasm.br outside the canonical twin paths) are collected by the
+// generic non-canonical wasm scan below -- no audit-basename special case.
 
 // Collect the audit wasm / FontAsset placement facts from an already
 // attributed file list. Pure: takes {path, bytes, ownerType} rows.
@@ -887,19 +871,16 @@ export function collectAuditWasmPlacement(files, subpackages) {
       });
     }
   }
-  // M223: retired standalone layout/font shaper wasm (plain or .br twin)
-  // anywhere in the package is a hard fail.
-  const standaloneKernelWasmFiles = list
-    .filter((f) => f && typeof f.path === 'string' && isStandaloneKernelWasmPath(f.path))
+  // M325 canonical rule: every wasm artifact (.wasm / .wasm.br) outside the
+  // canonical unified core paths is a hard fail, regardless of basename.
+  const nonCanonicalWasmFiles = list
+    .filter((f) => f && typeof f.path === 'string' && isNonCanonicalWasmPath(f.path))
     .map((f) => ({
       path: toPosixPath(f.path),
       bytes: typeof f.bytes === 'number' ? f.bytes : 0,
       ownerType: f.ownerType || 'main',
       subpackageRoot: f.subpackageRoot ?? null,
     }));
-  const legacyWasmFiles = list
-    .filter((f) => f && typeof f.path === 'string' && isLegacyTyporaWasmPath(f.path))
-    .map((f) => ({ path: toPosixPath(f.path), bytes: typeof f.bytes === 'number' ? f.bytes : 0, ownerType: f.ownerType || 'main' }));
   const fontAssetFiles = list
     .filter((f) => f && typeof f.path === 'string' && isFontAssetPackagePath(f.path))
     .map((f) => ({
@@ -918,27 +899,14 @@ export function collectAuditWasmPlacement(files, subpackages) {
       subpackageRoot: f.subpackageRoot ?? null,
     }));
   const precompiledRulesInMain = precompiledRulesFiles.filter((f) => f.ownerType === 'main');
-  // M92-R2: audit-named .wasm.br artifacts outside the canonical twin
-  // paths. Legacy layout_kernel.wasm.br is already covered by the legacy
-  // list above; this collects only the unified core basename misplaced.
-  const strayWasmBrFiles = list
-    .filter((f) => f && typeof f.path === 'string' && isStrayAuditWasmBrPath(f.path))
-    .map((f) => ({
-      path: toPosixPath(f.path),
-      bytes: typeof f.bytes === 'number' ? f.bytes : 0,
-      ownerType: f.ownerType || 'main',
-      subpackageRoot: f.subpackageRoot ?? null,
-    }));
   return {
     auditFiles,
-    legacyWasmFiles,
-    standaloneKernelWasmFiles,
+    nonCanonicalWasmFiles,
     fontAssetFiles,
     fontAssetsInMain,
     precompiledRulesFiles,
     precompiledRulesInMain,
     wasmBrFiles,
-    strayWasmBrFiles,
     subpackageRoots: subs.map((s) => s.root),
   };
 }
@@ -973,21 +941,9 @@ function manifestEntryPackagePath(entry) {
   return p ? toPosixPath(p).replace(/^\.\//, '') : null;
 }
 
-// M196/M223: the single unified core is the only audit wasm package shape.
-// `options.auditWasmMode` may only be 'core'; the retired 'legacy-two-wasm'
-// mode (and any other value) throws INVALID_ARGUMENTS fail-closed.
-export function resolveAuditWasmMode({ auditWasmMode } = {}) {
-  if (auditWasmMode !== undefined && auditWasmMode !== null) {
-    if (auditWasmMode === AUDIT_WASM_MODES.core) {
-      return { mode: auditWasmMode, source: 'option' };
-    }
-    throw new PackageGateError(
-      `auditWasmMode 只支持 '${AUDIT_WASM_MODES.core}'（legacy-two-wasm 双 wasm 模式已随 M223 删除），收到 ${JSON.stringify(auditWasmMode)}（拒绝猜测模式）`,
-      'INVALID_ARGUMENTS',
-    );
-  }
-  return { mode: AUDIT_WASM_MODES.core, source: 'default' };
-}
+// M325: no mode switch exists any more. The canonical wasm rule is the only
+// placement contract; callers passing the retired `auditWasmMode` option are
+// rejected fail-closed in evaluateWxPackageSizes.
 
 const FONT_EXTENSIONS = new Set(['.ttf', '.otf', '.ttc', '.woff', '.woff2', '.eot']);
 const IMAGE_EXTENSIONS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp', '.svg', '.ico', '.avif', '.astc', '.pkm', '.ktx', '.ktx2']);
@@ -2372,41 +2328,47 @@ export function evaluateWxPackageSizes(input, options = {}) {
     requireAuditWasm: options ? options.requireAuditWasm : undefined,
   });
   const auditWasmMinBytes = resolveAuditWasmMinBytes(options ? options.auditWasmMinBytes : undefined);
-  // M196: mode is validated eagerly (invalid option throws even when the
-  // check is disabled) and reported in the result either way.
-  const resolvedAuditWasmMode = resolveAuditWasmMode({
-    auditWasmMode: options ? options.auditWasmMode : undefined,
-  });
-  const auditWasmMode = resolvedAuditWasmMode.mode;
-  const auditWasmModeSource = resolvedAuditWasmMode.source;
+  // M325: the retired audit-wasm mode switch (legacy-two-wasm/core) is gone.
+  // The canonical wasm rule is the only placement contract; passing the
+  // option at all -- even with the former 'core' value -- fails closed so no
+  // caller can believe a mode switch still selects placement behavior.
+  if (options && options.auditWasmMode !== undefined && options.auditWasmMode !== null) {
+    throw new PackageGateError(
+      `auditWasmMode 选项已删除（M325 canonical wasm rule：只允许 ${CANONICAL_AUDIT_WASM_PACKAGE_PATHS.join(' / ')}，任何其他 wasm 拒绝），收到 ${JSON.stringify(options.auditWasmMode)}（拒绝忽略已删除的模式开关）`,
+      'INVALID_ARGUMENTS',
+    );
+  }
+  const auditWasmMode = AUDIT_WASM_PLACEMENT_MODE;
   const auditPlacement = collectAuditWasmPlacement(stats.packageFiles || [], stats.subpackageConfigs || []);
   const auditWasmChecks = [];
-  // M223: standalone layout/font shaper wasm (plain or .br twin) anywhere in
-  // the package fails closed unconditionally -- the wx runtime loads only the
-  // single unified core audit-wasm/audit_core.wasm.
-  for (const kernel of auditPlacement.standaloneKernelWasmFiles || []) {
-    const message = `standalone layout/font shaper wasm '${kernel.path}' (${kernel.bytes} B, owner=${kernel.ownerType}) was retired (M223): the wx runtime loads only the single unified core ${AUDIT_CORE_WASM_PACKAGE_PATHS.core}; standalone kernel wasm must never ship in a package`;
+  // M325 canonical wasm rule: the ONLY wasm artifacts a wx package may carry
+  // are the canonical unified core paths (audit-wasm/audit_core.wasm and
+  // audit-wasm/audit_core.wasm.br). Every other .wasm / .wasm.br path fails
+  // closed unconditionally (even when audit placement is not enabled), with
+  // no per-legacy-name lists and no basename allowances.
+  for (const wasm of auditPlacement.nonCanonicalWasmFiles || []) {
+    const message = `wasm artifact '${wasm.path}' (${wasm.bytes} B, owner=${wasm.ownerType}) is not at a canonical audit core path ('${CANONICAL_AUDIT_WASM_PACKAGE_PATHS.join("' / '")}'); only the canonical unified core wasm paths are allowed in a wx package and any other wasm is rejected (M325)`;
     auditWasmChecks.push({
-      logicalName: 'standalone-kernel',
-      packagePath: kernel.path,
+      logicalName: 'non-canonical-wasm',
+      packagePath: wasm.path,
       present: true,
-      bytes: kernel.bytes,
+      bytes: wasm.bytes,
       expectedBytes: null,
-      ownerType: kernel.ownerType,
+      ownerType: wasm.ownerType,
       pass: false,
-      code: 'STANDALONE_KERNEL_WASM_PRESENT',
+      code: 'NON_CANONICAL_WASM_PRESENT',
       message,
     });
     failures.push({
       kind: 'audit-wasm-placement',
-      code: 'STANDALONE_KERNEL_WASM_PRESENT',
-      root: kernel.ownerType === 'main' ? null : (kernel.subpackageRoot ?? null),
+      code: 'NON_CANONICAL_WASM_PRESENT',
+      root: wasm.ownerType === 'main' ? null : (wasm.subpackageRoot ?? null),
       name: 'main',
       message,
-      file: kernel.path,
-      bytes: kernel.bytes,
+      file: wasm.path,
+      bytes: wasm.bytes,
       severity: 'fail',
-      ruleSource: 'M223 single-core final form (standalone layout/font shaper wasm removed)',
+      ruleSource: 'M325 canonical wasm placement rule (only audit-wasm/audit_core.wasm[.br] allowed; any other wasm rejected)',
     });
   }
   if (auditWasmEnabled) {
@@ -2672,65 +2634,9 @@ export function evaluateWxPackageSizes(input, options = {}) {
         });
       }
     }
-    // M92-R2: stray audit-named .wasm.br artifacts outside the canonical twin
-    // paths fail closed. A shipped-but-malformed .br a loader might pick up
-    // via another path must never pass silently as generic bytes.
-    // (Legacy typora layout_kernel.wasm.br is handled by the
-    // LEGACY_WASM_PRESENT loop below; standalone audit_layout_kernel /
-    // audit_font_shaper twins are caught by the standalone-kernel check.)
-    const canonicalBrPathList = [
-      ...Object.values(AUDIT_CORE_WASM_BR_PACKAGE_PATHS),
-    ].join("' / '");
-    for (const stray of auditPlacement.strayWasmBrFiles || []) {
-      const message = `audit wasm.br artifact '${stray.path}' (${stray.bytes} B, owner=${stray.ownerType}) is not at a canonical twin path ('${canonicalBrPathList}'); stray final-form .wasm.br files are rejected -- move the brotli twin to its canonical subpackage path or remove it (M92-R2)`;
-      auditWasmChecks.push({
-        logicalName: 'stray-wasm-br',
-        packagePath: stray.path,
-        present: true,
-        bytes: stray.bytes,
-        expectedBytes: null,
-        ownerType: stray.ownerType,
-        pass: false,
-        code: 'AUDIT_WASM_BR_STRAY_PATH',
-        message,
-      });
-      failures.push({
-        kind: 'audit-wasm-placement',
-        code: 'AUDIT_WASM_BR_STRAY_PATH',
-        root: stray.ownerType === 'main' ? null : stray.subpackageRoot,
-        name: 'main',
-        message,
-        file: stray.path,
-        bytes: stray.bytes,
-        severity: 'fail',
-        ruleSource: 'M92-R2 stray audit wasm.br rejection (canonical twins only; docs/07 section 4)',
-      });
-    }
-    for (const legacy of auditPlacement.legacyWasmFiles) {
-      const message = `legacy typora '${LEGACY_TYPORA_WASM_BASENAME}' must never ship in a wx game package (found at '${legacy.path}', ${legacy.bytes} B, owner=${legacy.ownerType}); tools-only artifact`;
-      auditWasmChecks.push({
-        logicalName: 'legacy-typora',
-        packagePath: legacy.path,
-        present: true,
-        bytes: legacy.bytes,
-        expectedBytes: null,
-        ownerType: legacy.ownerType,
-        pass: false,
-        code: 'LEGACY_WASM_PRESENT',
-        message,
-      });
-      failures.push({
-        kind: 'audit-wasm-placement',
-        code: 'LEGACY_WASM_PRESENT',
-        root: legacy.ownerType === 'main' ? null : (stats.packageFiles.find((f) => f.path === legacy.path) || {}).subpackageRoot || null,
-        name: 'main',
-        message,
-        file: legacy.path,
-        bytes: legacy.bytes,
-        severity: 'fail',
-        ruleSource: 'M1460 legacy typora wasm exclusion (tools-only; never in wx package)',
-      });
-    }
+    // M325: non-canonical wasm artifacts (including stray audit/legacy .wasm.br
+    // twins and standalone kernels) were already rejected unconditionally by
+    // the canonical-rule loop above; canonical-path twin checks end here.
     for (const fa of auditPlacement.fontAssetsInMain) {
       const message = `FontAsset '${fa.path}' (${fa.bytes} B) is placed in the main package; FontAsset blobs (.faf1 / *.fontasset) must ship inside a subpackage only (docs 3.4-3, 3.3.3, 7.6)`;
       auditWasmChecks.push({
@@ -2873,11 +2779,10 @@ export function evaluateWxPackageSizes(input, options = {}) {
       enabled: auditWasmEnabled,
       requireAuditWasm: Boolean(options && options.requireAuditWasm === true),
       mode: auditWasmMode,
-      modeSource: auditWasmModeSource,
       checks: auditWasmChecks,
       auditFiles: auditPlacement.auditFiles,
-      legacyWasmFiles: auditPlacement.legacyWasmFiles,
-      standaloneKernelWasmFiles: auditPlacement.standaloneKernelWasmFiles || [],
+      nonCanonicalWasmFiles: auditPlacement.nonCanonicalWasmFiles || [],
+      canonicalWasmPaths: [...CANONICAL_AUDIT_WASM_PACKAGE_PATHS],
       fontAssetFiles: auditPlacement.fontAssetFiles,
       fontAssetsInMain: auditPlacement.fontAssetsInMain,
       precompiledRulesFiles: auditPlacement.precompiledRulesFiles,
@@ -2888,7 +2793,6 @@ export function evaluateWxPackageSizes(input, options = {}) {
       // M92 final-form facts (wasm.br companions + bundle-limits metadata).
       coreBrPackagePaths: { ...AUDIT_CORE_WASM_BR_PACKAGE_PATHS },
       wasmBrFiles: auditPlacement.wasmBrFiles || [],
-      strayWasmBrFiles: auditPlacement.strayWasmBrFiles || [],
       wasmBrMaxDecompressedBytes: AUDIT_WASM_BR_MAX_DECOMPRESSED_BYTES,
       bundleLimitsMetadata: { ...bundleLimitsMetadata },
     },
@@ -3011,12 +2915,12 @@ export function formatPackageGateReport(result) {
   }
   if (result.auditWasmPlacement) {
     const ap = result.auditWasmPlacement;
-    lines.push(`  audit wasm placement: enabled=${ap.enabled} mode=${ap.mode}${ap.modeSource ? ` (${ap.modeSource})` : ''} requireAuditWasm=${ap.requireAuditWasm === true} minBytes=${ap.minBytes}`);
+    lines.push(`  audit wasm placement: enabled=${ap.enabled} mode=${ap.mode} requireAuditWasm=${ap.requireAuditWasm === true} minBytes=${ap.minBytes}`);
     for (const c of ap.checks || []) {
       lines.push(`    [${c.pass ? 'PASS' : 'FAIL'}] ${c.logicalName} ${c.packagePath} bytes=${c.bytes}${c.expectedBytes !== null && c.expectedBytes !== undefined ? ` expected=${c.expectedBytes}` : ''}${c.code ? ` code=${c.code}` : ''}`);
     }
     if (ap.enabled) {
-      lines.push(`    fontAssets: total=${(ap.fontAssetFiles || []).length} inMain=${(ap.fontAssetsInMain || []).length} legacyWasm=${(ap.legacyWasmFiles || []).length} standaloneKernelWasm=${(ap.standaloneKernelWasmFiles || []).length}`);
+      lines.push(`    fontAssets: total=${(ap.fontAssetFiles || []).length} inMain=${(ap.fontAssetsInMain || []).length} nonCanonicalWasm=${(ap.nonCanonicalWasmFiles || []).length}`);
       lines.push(`    wasm.br finals: total=${(ap.wasmBrFiles || []).length} maxDecompressedBytes=${ap.wasmBrMaxDecompressedBytes}`);
       const metaKeys = Object.keys(ap.bundleLimitsMetadata || {});
       if (metaKeys.length > 0) {

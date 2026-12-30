@@ -16,21 +16,22 @@ import {
   AUDIT_CORE_WASM_BR_PACKAGE_PATHS,
   AUDIT_CORE_WASM_PACKAGE_PATHS,
   AUDIT_WASM_MIN_BYTES,
-  AUDIT_WASM_MODES,
+  AUDIT_WASM_PLACEMENT_MODE,
   AUDIT_WASM_SUBPACKAGE_ROOT,
+  CANONICAL_AUDIT_WASM_PACKAGE_PATHS,
   PackageGateError,
-  STANDALONE_KERNEL_WASM_BASENAMES,
   collectAuditWasmPlacement,
   evaluateWxPackageSizes,
   inspectWxPackageDir,
   inspectWxPackageFiles,
+  isCanonicalAuditWasmPackagePath,
   isFontAssetPackagePath,
-  isLegacyTyporaWasmPath,
-  isStandaloneKernelWasmPath,
+  isNonCanonicalWasmPath,
+  isWasmArtifactPath,
   resolveAuditWasmMinBytes,
-  resolveAuditWasmMode,
   shouldCheckAuditWasmPlacement,
 } from '../../tools/wx-package-gate/package-gate.mjs';
+import * as gateModule from '../../tools/wx-package-gate/package-gate.mjs';
 import { parseCheckWxPackageArgs } from '../../tools/wx-package-gate/check-wx-package.mjs';
 import {
   WX_ENTRY_AUDIT_CORE_WASM_PATHS,
@@ -64,33 +65,67 @@ function goodFiles() {
   ];
 }
 
-test('M1491/M223 helpers: unified-core canonical paths, classifiers and placement collector', () => {
+test('M1491/M223/M325 helpers: canonical wasm rule helpers, classifiers and placement collector', () => {
   assert.equal(isFontAssetPackagePath('games/x/ui.faf1'), true);
   assert.equal(isFontAssetPackagePath('games/x/ui.fontasset'), true);
   assert.equal(isFontAssetPackagePath('games/x/ui.ttf'), false);
-  assert.equal(isLegacyTyporaWasmPath('layout_kernel.wasm'), true);
-  assert.equal(isLegacyTyporaWasmPath('nested/layout_kernel.wasm'), true);
-  assert.equal(isLegacyTyporaWasmPath('audit_layout_kernel.wasm'), false);
-  assert.equal(isLegacyTyporaWasmPath('audit-wasm/audit_layout_kernel.wasm'), false);
-  assert.equal(isStandaloneKernelWasmPath('audit_layout_kernel.wasm'), true);
-  assert.equal(isStandaloneKernelWasmPath('audit-wasm/audit_layout_kernel.wasm'), true);
-  assert.equal(isStandaloneKernelWasmPath('audit_font_shaper.wasm'), true);
-  assert.equal(isStandaloneKernelWasmPath('games/x/audit_font_shaper.wasm.br'), true);
-  assert.equal(isStandaloneKernelWasmPath(CORE_PATH), false);
-  assert.equal(isStandaloneKernelWasmPath(CORE_BR_PATH), false);
-  assert.deepEqual([...STANDALONE_KERNEL_WASM_BASENAMES].sort(), [
-    'audit_font_shaper.wasm',
-    'audit_font_shaper.wasm.br',
+  // M325 canonical wasm rule: only audit-wasm/audit_core.wasm[.br] allowed.
+  assert.deepEqual([...CANONICAL_AUDIT_WASM_PACKAGE_PATHS], [CORE_PATH, CORE_BR_PATH]);
+  assert.equal(AUDIT_WASM_PLACEMENT_MODE, 'core');
+  assert.equal(isWasmArtifactPath(CORE_PATH), true);
+  assert.equal(isWasmArtifactPath(CORE_BR_PATH), true);
+  assert.equal(isWasmArtifactPath('games/x/audit_font_shaper.wasm'), true);
+  assert.equal(isWasmArtifactPath('game.js'), false);
+  assert.equal(isWasmArtifactPath('fonts/ui.ttf'), false);
+  assert.equal(isCanonicalAuditWasmPackagePath(CORE_PATH), true);
+  assert.equal(isCanonicalAuditWasmPackagePath(CORE_BR_PATH), true);
+  assert.equal(isCanonicalAuditWasmPackagePath('/audit-wasm/audit_core.wasm'), true);
+  assert.equal(isCanonicalAuditWasmPackagePath('audit-wasm/audit_layout_kernel.wasm'), false);
+  assert.equal(isCanonicalAuditWasmPackagePath('audit_core.wasm'), false);
+  assert.equal(isCanonicalAuditWasmPackagePath('Audit-Wasm/audit_core.wasm'), false, 'canonical paths are exact-case');
+  assert.equal(isCanonicalAuditWasmPackagePath('games/x/audit_core.wasm'), false);
+  // Every non-canonical wasm (former legacy typora/standalone names, arbitrary
+  // probe names, misplaced audit core twins) is rejected by the one rule.
+  for (const rel of [
+    'layout_kernel.wasm',
+    'nested/layout_kernel.wasm',
+    'layout_kernel.wasm.br',
     'audit_layout_kernel.wasm',
-    'audit_layout_kernel.wasm.br',
-  ]);
+    'audit-wasm/audit_layout_kernel.wasm',
+    'audit_font_shaper.wasm',
+    'games/x/audit_font_shaper.wasm.br',
+    'audit-wasm/audit_layout_kernel.wasm.br',
+    'audit_core.wasm',
+    'audit_core.wasm.br',
+    'games/x/audit_core.wasm.br',
+    'kernel.wasm.br',
+    'custom/probe.wasm',
+    'custom.WASM',
+    'x.wasm.BR',
+  ]) {
+    assert.equal(isNonCanonicalWasmPath(rel), true, `${rel} must be classified non-canonical wasm`);
+  }
+  for (const rel of [CORE_PATH, CORE_BR_PATH, 'game.js', 'audit-wasm/game.js', 'fonts/ui.ttf', 'games/x/rules.apr1']) {
+    assert.equal(isNonCanonicalWasmPath(rel), false, `${rel} must not be classified non-canonical wasm`);
+  }
+  // The retired per-legacy-name rejection surfaces and mode switch are gone.
+  for (const name of [
+    'STANDALONE_KERNEL_WASM_BASENAMES',
+    'LEGACY_TYPORA_WASM_BASENAME',
+    'isStandaloneKernelWasmPath',
+    'isLegacyTyporaWasmPath',
+    'isStrayAuditWasmBrPath',
+    'AUDIT_WASM_MODES',
+    'resolveAuditWasmMode',
+  ]) {
+    assert.equal(Object.prototype.hasOwnProperty.call(gateModule, name), false, `${name} must be removed (M325 canonical rule)`);
+  }
   assert.equal(AUDIT_WASM_SUBPACKAGE_ROOT, 'audit-wasm');
   assert.equal(AUDIT_WASM_SUBPACKAGE_ROOT, WX_ENTRY_AUDIT_WASM_SUBPACKAGE);
   assert.deepEqual({ ...AUDIT_CORE_WASM_PACKAGE_PATHS }, { core: 'audit-wasm/audit_core.wasm' });
   assert.deepEqual({ ...AUDIT_CORE_WASM_BR_PACKAGE_PATHS }, { 'core-br': 'audit-wasm/audit_core.wasm.br' });
   assert.deepEqual({ ...AUDIT_CORE_WASM_PACKAGE_PATHS }, { core: WX_ENTRY_AUDIT_CORE_WASM_PATHS.core });
   assert.deepEqual({ ...AUDIT_CORE_WASM_BR_PACKAGE_PATHS }, { 'core-br': WX_ENTRY_AUDIT_CORE_WASM_PATHS.coreBr });
-  assert.deepEqual({ ...AUDIT_WASM_MODES }, { core: 'core' });
   assert.equal(AUDIT_WASM_MIN_BYTES, 50000);
 
   assert.equal(shouldCheckAuditWasmPlacement({ manifestEntries: [], requireAuditWasm: false }), false);
@@ -117,7 +152,7 @@ test('M1491/M223 helpers: unified-core canonical paths, classifiers and placemen
     assert.equal(file.ownerType, 'subpackage');
     assert.equal(file.subpackageRoot, 'audit-wasm');
   }
-  assert.equal(placement.standaloneKernelWasmFiles.length, 0);
+  assert.equal(placement.nonCanonicalWasmFiles.length, 0);
   assert.equal(placement.fontAssetsInMain.length, 0);
 });
 
@@ -130,16 +165,17 @@ test('M1460/M223 min-bytes override only tightens the unified core floor (relaxa
   assert.throws(() => resolveAuditWasmMinBytes({ bogus: 1 }), /未知|仅允许 core/);
 });
 
-test('M196/M223 resolveAuditWasmMode: only core exists; legacy-two-wasm and unknown modes throw INVALID_ARGUMENTS', () => {
-  assert.deepEqual(resolveAuditWasmMode({}), { mode: 'core', source: 'default' });
-  assert.deepEqual(resolveAuditWasmMode({ auditWasmMode: 'core' }), { mode: 'core', source: 'option' });
-  for (const bad of ['legacy-two-wasm', 'legacy', 'bogus', '', 42]) {
+test('M325 retired auditWasmMode option: any value throws INVALID_ARGUMENTS eagerly (no mode switch)', () => {
+  const inspection = inspectWxPackageFiles([{ path: 'game.js', bytes: 10 }]);
+  for (const bad of ['core', 'legacy-two-wasm', 'legacy', 'bogus', '', 42]) {
     assert.throws(
-      () => resolveAuditWasmMode({ auditWasmMode: bad }),
+      () => evaluateWxPackageSizes(inspection, { auditWasmMode: bad }),
       (e) => e instanceof PackageGateError && e.code === 'INVALID_ARGUMENTS' && /auditWasmMode/.test(e.message),
       `auditWasmMode ${JSON.stringify(bad)} must throw fail-closed`,
     );
   }
+  assert.doesNotThrow(() => evaluateWxPackageSizes(inspection, { auditWasmMode: undefined }));
+  assert.doesNotThrow(() => evaluateWxPackageSizes(inspection, { auditWasmMode: null }));
 });
 
 test('M1491/M223 audit-wasm subpackage unified core passes with manifest sizes while main stays tiny', () => {
@@ -205,8 +241,9 @@ test('M1491/M223 missing / tiny-stub / wrong-package unified core fails closed w
   assert.ok(wrongPackage.failures.some((f) => f.code === 'AUDIT_WASM_WRONG_PACKAGE' && f.name === 'core'));
 });
 
-test('M223 retired standalone layout/font shaper wasm anywhere fails closed (even when audit placement is not enabled)', () => {
-  // Unconditional: no requireAuditWasm, no manifest declaration needed.
+test('M325 canonical wasm rule: any wasm anywhere except audit-wasm/audit_core.wasm[.br] fails closed unconditionally', () => {
+  // Unconditional: no requireAuditWasm, no manifest declaration needed, and
+  // no basename allowlist — every non-canonical .wasm / .wasm.br is rejected.
   for (const rel of [
     LAYOUT_PATH,
     FONT_PATH,
@@ -215,23 +252,36 @@ test('M223 retired standalone layout/font shaper wasm anywhere fails closed (eve
     'games/audit-smoke/audit_layout_kernel.wasm',
     'games/audit-smoke/audit_font_shaper.wasm.br',
     'audit-wasm/audit_layout_kernel.wasm.br',
+    'layout_kernel.wasm',
+    'nested/layout_kernel.wasm',
+    'audit-wasm/layout_kernel.wasm',
+    'audit-wasm/layout_kernel.wasm.br',
+    'audit_core.wasm',
+    'audit_core.wasm.br',
+    'games/audit-smoke/audit_core.wasm.br',
+    'kernel.wasm.br',
+    'games/audit-smoke/probe.wasm',
+    'Audit-Wasm/audit_core.wasm',
   ]) {
-    const gate = gateFor([
-      { path: 'game.js', bytes: 100 },
-      { path: 'game.json', bytes: 50 },
-      { path: 'games/audit-smoke/package.bin', bytes: 200 },
-      { path: rel, bytes: 60000 },
-    ]);
-    assert.equal(gate.pass, false, `${rel} must fail closed`);
-    assert.ok(
-      gate.failures.some((f) => f.code === 'STANDALONE_KERNEL_WASM_PRESENT' && f.file === rel),
-      `${rel} must report STANDALONE_KERNEL_WASM_PRESENT: ${JSON.stringify(gate.failures)}`,
-    );
-    assert.ok(gate.auditWasmPlacement.standaloneKernelWasmFiles.some((f) => f.path === rel));
+    for (const options of [{}, { requireAuditWasm: true }]) {
+      const gate = gateFor([
+        { path: 'game.js', bytes: 100 },
+        { path: 'game.json', bytes: 50 },
+        { path: 'games/audit-smoke/package.bin', bytes: 200 },
+        { path: rel, bytes: 60000 },
+      ], options);
+      assert.equal(gate.pass, false, `${rel} (${JSON.stringify(options)}) must fail closed`);
+      assert.ok(
+        gate.failures.some((f) => f.code === 'NON_CANONICAL_WASM_PRESENT' && f.file === rel),
+        `${rel} must report NON_CANONICAL_WASM_PRESENT: ${JSON.stringify(gate.failures)}`,
+      );
+      assert.ok(gate.auditWasmPlacement.nonCanonicalWasmFiles.some((f) => f.path === rel));
+      assert.deepEqual([...gate.auditWasmPlacement.canonicalWasmPaths], [CORE_PATH, CORE_BR_PATH]);
+    }
   }
 
   // A main-root package carrying the retired pair fails with both the
-  // standalone-kernel rejection and the missing unified core.
+  // canonical-rule rejection and the missing unified core.
   const mainRoot = gateFor([
     { path: 'game.js', bytes: 100 },
     { path: 'game.json', bytes: 50 },
@@ -240,25 +290,21 @@ test('M223 retired standalone layout/font shaper wasm anywhere fails closed (eve
     { path: 'games/audit-smoke/package.bin', bytes: 200 },
   ], { requireAuditWasm: true });
   assert.equal(mainRoot.pass, false);
-  assert.ok(mainRoot.failures.some((f) => f.code === 'STANDALONE_KERNEL_WASM_PRESENT'));
+  assert.ok(mainRoot.failures.some((f) => f.code === 'NON_CANONICAL_WASM_PRESENT' && f.file === 'audit_layout_kernel.wasm'));
+  assert.ok(mainRoot.failures.some((f) => f.code === 'NON_CANONICAL_WASM_PRESENT' && f.file === 'audit_font_shaper.wasm'));
   assert.ok(mainRoot.failures.some((f) => f.code === 'AUDIT_WASM_MISSING'));
-});
 
-test('M1460 legacy typora wasm anywhere in the package fails when enabled', () => {
-  const gate = gateFor([...goodFiles(), { path: 'layout_kernel.wasm', bytes: 733959 }], { requireAuditWasm: true });
-  assert.equal(gate.pass, false);
-  assert.ok(gate.failures.some((f) => f.code === 'LEGACY_WASM_PRESENT'));
-  assert.equal(gate.auditWasmPlacement.legacyWasmFiles.length, 1);
-
-  const nestedLegacy = gateFor([...goodFiles(), { path: 'audit-wasm/layout_kernel.wasm', bytes: 733959 }], { requireAuditWasm: true });
-  assert.equal(nestedLegacy.pass, false);
-  assert.ok(nestedLegacy.failures.some((f) => f.code === 'LEGACY_WASM_PRESENT'));
-
-  // M92: the brotli twin of the legacy artifact is equally forbidden.
-  const legacyBr = gateFor([...goodFiles(), { path: 'audit-wasm/layout_kernel.wasm.br', bytes: 733959 }], { requireAuditWasm: true });
-  assert.equal(legacyBr.pass, false);
-  assert.ok(legacyBr.failures.some((f) => f.code === 'LEGACY_WASM_PRESENT'));
-  assert.equal(isLegacyTyporaWasmPath('audit-wasm/layout_kernel.wasm.br'), true);
+  // The canonical path itself stays legal even when the check is disabled
+  // (sizing-only verdict, no placement failure from the canonical rule).
+  const canonicalOnly = gateFor([
+    { path: 'game.js', bytes: 100 },
+    { path: 'game.json', bytes: 50 },
+    { path: CORE_PATH, bytes: 60000 },
+    { path: 'audit-wasm/game.js', bytes: 133 },
+    { path: 'games/audit-smoke/package.bin', bytes: 200 },
+  ]);
+  assert.equal(canonicalOnly.auditWasmPlacement.nonCanonicalWasmFiles.length, 0);
+  assert.equal(canonicalOnly.pass, true, JSON.stringify(canonicalOnly.failures));
 });
 
 test('M1460 FontAsset in main fails; in subpackage passes; disabled keeps legacy verdict', () => {
@@ -326,17 +372,17 @@ test('M1460 CLI args: --require-audit-wasm boolean flag parsing', () => {
   assert.throws(() => parseCheckWxPackageArgs(['--dir', 'pkg', '--bogus-flag']), /未知/);
 });
 
-test('M196/M223 CLI args: --audit-wasm-mode accepts only core; legacy-two-wasm is rejected fail-closed', () => {
-  assert.equal(parseCheckWxPackageArgs(['--dir', 'pkg']).auditWasmMode, null);
-  assert.equal(parseCheckWxPackageArgs(['--dir', 'pkg', '--audit-wasm-mode', 'core']).auditWasmMode, 'core');
-  assert.equal(parseCheckWxPackageArgs(['--dir', 'pkg', '--audit-wasm-mode=core']).auditWasmMode, 'core');
-  assert.throws(() => parseCheckWxPackageArgs(['--dir', 'pkg', '--audit-wasm-mode', 'legacy-two-wasm']), /取值非法|仅支持 core/);
-  assert.throws(() => parseCheckWxPackageArgs(['--dir', 'pkg', '--audit-wasm-mode', 'legacy']), /取值非法|仅支持 core/);
-  assert.throws(() => parseCheckWxPackageArgs(['--dir', 'pkg', '--audit-wasm-mode', 'bogus']), /取值非法|仅支持/);
-  assert.throws(
-    () => parseCheckWxPackageArgs(['--dir', 'pkg', '--audit-wasm-mode', 'core', '--audit-wasm-mode', 'core']),
-    /重复/,
-  );
+test('M325 CLI args: --audit-wasm-mode was removed and is rejected as an unknown argument', () => {
+  assert.equal('auditWasmMode' in parseCheckWxPackageArgs(['--dir', 'pkg']), false);
+  for (const argv of [
+    ['--dir', 'pkg', '--audit-wasm-mode', 'core'],
+    ['--dir', 'pkg', '--audit-wasm-mode', 'legacy-two-wasm'],
+    ['--dir', 'pkg', '--audit-wasm-mode', 'legacy'],
+    ['--dir', 'pkg', '--audit-wasm-mode', 'bogus'],
+    ['--dir', 'pkg', '--audit-wasm-mode=core'],
+  ]) {
+    assert.throws(() => parseCheckWxPackageArgs(argv), /未知或不支持/, `argv ${JSON.stringify(argv)} must be rejected`);
+  }
 });
 
 test('M1491/M223 dir-level end-to-end via evaluate on a temp package dir (unified core pair in audit-wasm subpackage)', () => {
@@ -367,11 +413,12 @@ test('M1491/M223 dir-level end-to-end via evaluate on a temp package dir (unifie
       assert.equal(check.finalForm.importCount, 0);
     }
 
-    // Dropping in the retired standalone shaper flips the verdict closed.
+    // Dropping in any non-canonical wasm (e.g. a retired standalone shaper)
+    // flips the verdict closed under the canonical wasm rule.
     fs.writeFileSync(path.join(tmp, 'audit-wasm', 'audit_font_shaper.wasm'), coreBytes);
     const withKernel = evaluateWxPackageSizes(inspectWxPackageDir(tmp), { requireAuditWasm: true });
     assert.equal(withKernel.pass, false);
-    assert.ok(withKernel.failures.some((f) => f.code === 'STANDALONE_KERNEL_WASM_PRESENT'));
+    assert.ok(withKernel.failures.some((f) => f.code === 'NON_CANONICAL_WASM_PRESENT'));
     fs.rmSync(path.join(tmp, 'audit-wasm', 'audit_font_shaper.wasm'));
 
     fs.writeFileSync(path.join(tmp, 'rogue.faf1'), Buffer.alloc(10, 0x64));

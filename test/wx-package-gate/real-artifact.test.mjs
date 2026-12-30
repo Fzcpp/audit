@@ -91,11 +91,12 @@ test('M117 gzip estimate is informational, deterministic, and never changes pass
 
 test('M117 wasm counts toward its owning package (main) and classifies as wasm kind', () => {
   withTempDir('m117-wasm-', (dir) => {
-    fs.writeFileSync(path.join(dir, 'layout_kernel.wasm'), Buffer.alloc(733959, 0x01));
+    fs.mkdirSync(path.join(dir, 'audit-wasm'), { recursive: true });
+    fs.writeFileSync(path.join(dir, 'audit-wasm', 'audit_core.wasm'), Buffer.alloc(733959, 0x01));
     fs.writeFileSync(path.join(dir, 'game.js'), Buffer.alloc(100, 0x61));
     const r = evaluateWxPackageSizes(inspectWxPackageDir(dir));
     assert.equal(r.actual.mainBytes, 733959 + 100);
     assert.equal(r.breakdown.kindSummary.find((k) => k.kind === 'wasm').bytes, 733959);
-    assert.equal(r.breakdown.topFiles[0].path, 'layout_kernel.wasm');
+    assert.equal(r.breakdown.topFiles[0].path, 'audit-wasm/audit_core.wasm');
   });
 });

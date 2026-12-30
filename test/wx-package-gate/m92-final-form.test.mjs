@@ -23,8 +23,8 @@ import {
   evaluateWxPackageSizes,
   inspectWxPackageDir,
   inspectWxPackageFiles,
-  isStandaloneKernelWasmPath,
-  isStrayAuditWasmBrPath,
+  isCanonicalAuditWasmPackagePath,
+  isNonCanonicalWasmPath,
   isWasmBrPackagePath,
   normalizeBundleLimitsMetadata,
   resolveWasmFinalFormExpectation,
@@ -469,25 +469,25 @@ test('M92 package gate: zero-filled stub core and corrupt/twin-mismatched .br fa
   assert.equal(corruptGate.pass, false);
   assert.ok(corruptGate.failures.some((f) => f.code === 'AUDIT_WASM_BR_DECOMPRESS_FAILED'));
 
-  // M92-R2: a stray core-named .br outside the canonical twin path is
-  // rejected outright (AUDIT_WASM_BR_STRAY_PATH).
+  // M325 canonical rule: a misplaced core-named .br outside the canonical
+  // twin path is rejected by the generic non-canonical wasm rule.
   const wrongPlace = gateForFiles([
     ...goodCoreFiles(core),
     { path: 'audit_core.wasm.br', bytes: coreBr.length, bytesContent: coreBr },
   ], { requireAuditWasm: true });
   assert.equal(wrongPlace.pass, false);
-  assert.ok(wrongPlace.failures.some((f) => f.code === 'AUDIT_WASM_BR_STRAY_PATH' && f.file === 'audit_core.wasm.br'));
-  assert.equal(wrongPlace.auditWasmPlacement.strayWasmBrFiles.length, 1);
-  assert.equal(wrongPlace.auditWasmPlacement.strayWasmBrFiles[0].path, 'audit_core.wasm.br');
+  assert.ok(wrongPlace.failures.some((f) => f.code === 'NON_CANONICAL_WASM_PRESENT' && f.file === 'audit_core.wasm.br'));
+  assert.equal(wrongPlace.auditWasmPlacement.nonCanonicalWasmFiles.length, 1);
+  assert.equal(wrongPlace.auditWasmPlacement.nonCanonicalWasmFiles[0].path, 'audit_core.wasm.br');
 
-  // M223: a retired standalone kernel .br anywhere is a hard fail with its
-  // own unconditional code (not the stray-core rule).
+  // M325: any other non-canonical .wasm.br (e.g. a former standalone kernel
+  // twin) fails closed under the same canonical rule.
   const retiredKernel = gateForFiles([
     ...goodCoreFiles(core),
     { path: 'audit_layout_kernel.wasm.br', bytes: coreBr.length, bytesContent: coreBr },
   ], { requireAuditWasm: true });
   assert.equal(retiredKernel.pass, false);
-  assert.ok(retiredKernel.failures.some((f) => f.code === 'STANDALONE_KERNEL_WASM_PRESENT' && f.file === 'audit_layout_kernel.wasm.br'));
+  assert.ok(retiredKernel.failures.some((f) => f.code === 'NON_CANONICAL_WASM_PRESENT' && f.file === 'audit_layout_kernel.wasm.br'));
 
   const brInMain = gateForFiles([
     { path: 'game.js', bytes: 100 },
@@ -599,22 +599,21 @@ test('M92 collectAuditWasmPlacement surfaces wasm.br companions with attribution
   assert.equal(placement.wasmBrFiles[0].artifactKind, 'wasm.br');
   assert.equal(placement.wasmBrFiles[0].ownerType, 'subpackage');
   assert.equal(placement.wasmBrFiles[0].subpackageRoot, 'audit-wasm');
-  // M92-R2: the stray main-root .br is surfaced separately so evaluate can
-  // reject it fail-closed.
-  assert.equal(placement.strayWasmBrFiles.length, 1);
-  assert.equal(placement.strayWasmBrFiles[0].path, 'audit_core.wasm.br');
-  assert.equal(placement.strayWasmBrFiles[0].ownerType, 'main');
-  assert.equal(isStrayAuditWasmBrPath('audit-wasm/audit_core.wasm.br'), false, 'canonical twin is not stray');
-  assert.equal(isStrayAuditWasmBrPath('audit_core.wasm.br'), true);
-  assert.equal(isStrayAuditWasmBrPath('games/x/audit_core.wasm.br'), true);
-  // Retired standalone kernel twins are classified by the standalone-kernel
-  // rule (unconditional fail), not by the stray-core rule.
-  assert.equal(isStrayAuditWasmBrPath('audit_layout_kernel.wasm.br'), false);
-  assert.equal(isStrayAuditWasmBrPath('games/x/audit_font_shaper.wasm.br'), false);
-  assert.equal(isStandaloneKernelWasmPath('audit_layout_kernel.wasm.br'), true);
-  assert.equal(isStandaloneKernelWasmPath('games/x/audit_font_shaper.wasm.br'), true);
-  assert.equal(isStrayAuditWasmBrPath('kernel.wasm.br'), false, 'non-audit .br probe artifacts are out of this rule');
-  assert.equal(isStrayAuditWasmBrPath('audit-wasm/layout_kernel.wasm.br'), false, 'legacy basename goes through LEGACY_WASM_PRESENT');
+  // M325 canonical rule: the misplaced main-root .br is surfaced in the
+  // non-canonical wasm list so evaluate rejects it fail-closed.
+  assert.equal(placement.nonCanonicalWasmFiles.length, 1);
+  assert.equal(placement.nonCanonicalWasmFiles[0].path, 'audit_core.wasm.br');
+  assert.equal(placement.nonCanonicalWasmFiles[0].ownerType, 'main');
+  assert.equal(isCanonicalAuditWasmPackagePath('audit-wasm/audit_core.wasm.br'), true);
+  assert.equal(isNonCanonicalWasmPath('audit-wasm/audit_core.wasm.br'), false, 'canonical twin is allowed');
+  assert.equal(isNonCanonicalWasmPath('audit_core.wasm.br'), true);
+  assert.equal(isNonCanonicalWasmPath('games/x/audit_core.wasm.br'), true);
+  assert.equal(isNonCanonicalWasmPath('audit_layout_kernel.wasm.br'), true);
+  assert.equal(isNonCanonicalWasmPath('games/x/audit_font_shaper.wasm.br'), true);
+  assert.equal(isNonCanonicalWasmPath('kernel.wasm.br'), true);
+  assert.equal(isNonCanonicalWasmPath('audit-wasm/layout_kernel.wasm.br'), true);
+  assert.equal(isNonCanonicalWasmPath('audit-wasm/audit_core.wasm'), false);
+  assert.equal(isNonCanonicalWasmPath('game.js'), false);
 });
 
 test('M92-R2 declared bytes must equal readable content length (plain and .br)', () => {
@@ -658,7 +657,7 @@ test('M92-R2 declared bytes must equal readable content length (plain and .br)',
   assert.equal(coreCheck.finalForm.readableBytes, core.length);
 });
 
-test('M92-R2 stray audit core .wasm.br anywhere outside the canonical twin path fails closed', () => {
+test('M92-R2/M325 stray audit core .wasm.br anywhere outside the canonical twin path fails closed under the canonical wasm rule', () => {
   const { core, coreBr } = loadPrimaryWasm();
 
   // Stray in a game subpackage (not main, not audit-wasm).
@@ -667,11 +666,10 @@ test('M92-R2 stray audit core .wasm.br anywhere outside the canonical twin path 
     { path: 'games/audit-smoke/audit_core.wasm.br', bytes: coreBr.length, bytesContent: coreBr },
   ], { requireAuditWasm: true });
   assert.equal(inGameSub.pass, false);
-  assert.ok(inGameSub.failures.some((f) => f.code === 'AUDIT_WASM_BR_STRAY_PATH'));
+  assert.ok(inGameSub.failures.some((f) => f.code === 'NON_CANONICAL_WASM_PRESENT' && f.file === 'games/audit-smoke/audit_core.wasm.br'));
 
-  // Stray even when unreadable (pure {path, bytes}): rejection is by path,
-  // so no bytes are needed to fail closed -- the plain core keeps the
-  // sizing-only verdict, so the stray is the sole failure.
+  // Rejection is by path even when unreadable (pure {path, bytes}): the
+  // plain core keeps the sizing-only verdict, so the stray is the sole failure.
   const unreadableStray = gateForFiles([
     { path: 'game.js', bytes: 100 },
     { path: 'game.json', bytes: 50 },
@@ -680,17 +678,19 @@ test('M92-R2 stray audit core .wasm.br anywhere outside the canonical twin path 
     { path: 'audit-wasm/game.js', bytes: 133 },
   ], { requireAuditWasm: true });
   assert.equal(unreadableStray.pass, false);
-  assert.ok(unreadableStray.failures.some((f) => f.code === 'AUDIT_WASM_BR_STRAY_PATH' && f.file === 'audit_core.wasm.br'));
-  assert.equal(unreadableStray.failures.filter((f) => f.code.startsWith('AUDIT_WASM')).length, 1);
+  assert.ok(unreadableStray.failures.some((f) => f.code === 'NON_CANONICAL_WASM_PRESENT' && f.file === 'audit_core.wasm.br'));
+  assert.equal(unreadableStray.failures.filter((f) => f.code === 'NON_CANONICAL_WASM_PRESENT').length, 1);
+  assert.equal(unreadableStray.failures.filter((f) => f.code.startsWith('AUDIT_WASM')).length, 0);
 
-  // A non-audit probe .wasm.br (e.g. kernel.wasm.br) is untouched by this
-  // rule: with a valid plain core the package still passes.
+  // M325: any non-canonical .wasm.br (e.g. a probe artifact kernel.wasm.br) is
+  // rejected by the canonical rule; no basename is exempt.
   const probeBr = gateForFiles([
     ...goodCoreFiles(core),
     { path: 'kernel.wasm.br', bytes: coreBr.length, bytesContent: coreBr },
   ], { requireAuditWasm: true });
-  assert.equal(probeBr.pass, true, JSON.stringify(probeBr.failures));
-  assert.equal(probeBr.auditWasmPlacement.strayWasmBrFiles.length, 0);
+  assert.equal(probeBr.pass, false);
+  assert.ok(probeBr.failures.some((f) => f.code === 'NON_CANONICAL_WASM_PRESENT' && f.file === 'kernel.wasm.br'));
+  assert.equal(probeBr.auditWasmPlacement.nonCanonicalWasmFiles.length, 1);
 });
 
 test('M92 runPackageGate forwards final-form options without relaxing limits', () => {
