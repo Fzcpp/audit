@@ -1,15 +1,53 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 
 import { VISIBILITY } from '../../src/air-contracts/style-contract.mjs';
-import { buildRenderPlan, sampleAnimatedStyle } from '../../src/air-runtime/render-plan.mjs';
+import { loadCoreWasm } from '../../src/air-kernel-core/core-loader.mjs';
+import { createAnimKernelAdapter } from '../../src/air-runtime/anim-kernel-adapter.mjs';
+import {
+  buildRenderPlan,
+  getAnimKernelAdapter,
+  sampleAnimatedStyle,
+  setAnimKernelAdapter,
+} from '../../src/air-runtime/render-plan.mjs';
 import { createAirRuntime } from '../../src/air-runtime/runtime.mjs';
+import { StyleResolver } from '../../src/air-style/resolver.mjs';
 
 function close(actual, expected, eps = 1e-6, msg) {
   assert.ok(
     typeof actual === 'number' && Math.abs(actual - expected) <= eps,
     msg || `expected ${actual} ~= ${expected}`,
   );
+}
+
+const VP = { width: 400, height: 300 };
+const CORE_WASM_PATH = new URL('../../crates/audit-core/dist-v3/audit_core.wasm', import.meta.url);
+let cachedCore = null;
+let cachedAnimAdapter = null;
+function realAdapter() {
+  if (cachedAnimAdapter === null) {
+    if (cachedCore === null) cachedCore = loadCoreWasm({ wasmBytes: readFileSync(CORE_WASM_PATH), abi: 3 });
+    cachedAnimAdapter = createAnimKernelAdapter({ core: cachedCore });
+  }
+  return cachedAnimAdapter;
+}
+function resolverSampling(resolver, res) {
+  return {
+    styleRecordV2Of: (node, pseudo) => resolver.getStyleRecordV2(node, pseudo),
+    styleRecordV2SideTables: res.sideTablesV2,
+    keyframesOf: (name) => resolver.getKeyframes(name),
+    animKernel: realAdapter(),
+  };
+}
+function makeResolver(rules, frames) {
+  const resolver = new StyleResolver();
+  resolver.setRules(rules);
+  if (frames !== undefined && frames !== null) {
+    const entries = frames instanceof Map ? [...frames.entries()] : Object.entries(frames);
+    resolver.setKeyframes(entries.map(([name, list]) => ({ name, frames: list })));
+  }
+  return resolver;
 }
 
 function makeRect(x, y, w, h) {
@@ -74,13 +112,28 @@ test('M684 border-radius: percentage and elliptical values fail closed to absent
 test('M684 border-radius end-to-end: plan items carry the animated radius; no-clock plans stay byte-identical', () => {
   const node = makeEl(2);
   const root = makeEl(1, [node]);
+  node.className = 'anim';
+  root.className = 'root';
+  node.parentNode = root;
+  const resolver = makeResolver([
+    { selector: '.root', declarations: { 'background-color': 'rgb(255, 255, 255)' } },
+    {
+      selector: '.anim',
+      declarations: {
+        'background-color': 'rgb(255, 0, 0)',
+        'border-radius': '2px',
+        animation: 'a 1s linear',
+      },
+    },
+  ], { a: pair({ 'border-radius': '0px' }, { 'border-radius': '20px' }) });
+  const res = resolver.resolveTree(root, { viewport: VP });
   const opts = {
     root,
     styleOf: (n) => (n === node
       ? { bgColor: [1, 0, 0, 1], radius: [2, 2, 2, 2], animation: 'a 1s linear' }
       : { bgColor: [1, 1, 1, 1] }),
     layoutOf: () => makeRect(0, 0, 50, 50),
-    keyframesOf: { a: pair({ 'border-radius': '0px' }, { 'border-radius': '20px' }) },
+    ...resolverSampling(resolver, res),
   };
   const plan = buildRenderPlan({ ...opts, animationTimeMs: 500 });
   assert.deepEqual(plan.items.find((i) => i.nodeId === 2).radius, [10, 10, 10, 10]);
@@ -143,13 +196,28 @@ test('M684 visibility end-to-end: forwards-hidden culls the subtree; mid-segment
   const grandchild = makeEl(3);
   const child = makeEl(2, [grandchild]);
   const root = makeEl(1, [child]);
+  root.className = 'root';
+  child.className = 'anim';
+  grandchild.className = 'gc';
+  child.parentNode = root;
+  grandchild.parentNode = child;
+  const resolver = makeResolver([
+    { selector: '.root', declarations: { 'background-color': 'rgb(255, 255, 255)' } },
+    {
+      selector: '.anim',
+      declarations: { 'background-color': 'rgb(255, 0, 0)', animation: 'a 1s linear forwards' },
+    },
+    { selector: '.gc', declarations: { 'background-color': 'rgb(255, 255, 255)' } },
+  ], { a: pair({ visibility: 'visible' }, { visibility: 'hidden' }) });
+  const res = resolver.resolveTree(root, { viewport: VP });
+  const sampling = resolverSampling(resolver, res);
   const build = (t) => buildRenderPlan({
     root,
     styleOf: (n) => (n === child
       ? { bgColor: [1, 0, 0, 1], animation: 'a 1s linear forwards' }
       : { bgColor: [1, 1, 1, 1] }),
     layoutOf: () => makeRect(0, 0, 50, 50),
-    keyframesOf: { a: pair({ visibility: 'visible' }, { visibility: 'hidden' }) },
+    ...sampling,
     animationTimeMs: t,
   });
   const midIds = build(750).items.map((i) => i.nodeId);
@@ -240,51 +308,81 @@ test('M684 box-shadow: percentage lengths reject the value instead of resolving 
 test('M684 clean-frame: zero-duration infinite animation re-renders on explicit frames instead of sticking clean', () => {
   const root = makeEl(1, [makeEl(2)]);
   const child = root.childNodes[0];
+  root.className = 'root';
+  child.className = 'child';
+  child.parentNode = root;
   const boxes = new Map([[root, makeRect(0, 0, 100, 80)], [child, makeRect(10, 10, 40, 20)]]);
-  let drawn = null;
-  const style = { bgColor: [1, 0, 0, 1], opacity: 1, animation: 'z 0s linear infinite forwards' };
-  const runtime = createAirRuntime({
-    styleResolver: { styleOf: (n) => (n === child ? style : { bgColor: [1, 1, 1, 1] }) },
-    layoutEngine: { layoutTree: () => ({ layoutOf: (n) => boxes.get(n) || null }) },
-    keyframesOf: { z: pair({ opacity: '0' }, { opacity: '0.7' }) },
-    renderer: {
-      drawPlan(plan) {
-        drawn = plan;
-        return { drawCalls: 1, textureUploads: 0 };
+  const frames = { z: pair({ opacity: '0' }, { opacity: '0.7' }) };
+  const previousAdapter = getAnimKernelAdapter();
+  setAnimKernelAdapter(realAdapter());
+  try {
+    let drawn = null;
+    const resolver = makeResolver([
+      { selector: '.root', declarations: { 'background-color': 'rgb(255, 255, 255)' } },
+      {
+        selector: '.child',
+        declarations: {
+          'background-color': 'rgb(255, 0, 0)',
+          opacity: '1',
+          animation: 'z 0s linear infinite forwards',
+        },
       },
-    },
-  });
-  runtime.init({ root });
-  runtime.renderFrame(0);
-  const opacityOf = () => drawn.items.find((i) => i.nodeId === 2 && i.role === 'background').opacity;
-  close(opacityOf(), 0.7, 1e-6, 'zero-duration forwards fill applies at t=0');
-  const layoutCount = runtime.getDiagnostics().layoutCount;
-  const res = runtime.renderFrame(100);
-  assert.equal(res.rendered, true, 'zero-duration infinite must not stick at clean');
-  assert.equal(res.renderOnly, true);
-  close(opacityOf(), 0.7, 1e-6);
-  assert.equal(runtime.renderFrame(200).rendered, true);
-  assert.equal(runtime.getDiagnostics().layoutCount, layoutCount, 'animation ticks stay render-only');
-  runtime.stop();
+    ], frames);
+    const runtime = createAirRuntime({
+      styleResolver: resolver,
+      layoutEngine: { layoutTree: () => ({ layoutOf: (n) => boxes.get(n) || null }) },
+      keyframesOf: (name) => resolver.getKeyframes(name),
+      renderer: {
+        drawPlan(plan) {
+          drawn = plan;
+          return { drawCalls: 1, textureUploads: 0 };
+        },
+      },
+    });
+    runtime.init({ root });
+    runtime.renderFrame(0);
+    const opacityOf = () => drawn.items.find((i) => i.nodeId === 2 && i.role === 'background').opacity;
+    close(opacityOf(), 0.7, 1e-6, 'zero-duration forwards fill applies at t=0');
+    const layoutCount = runtime.getDiagnostics().layoutCount;
+    const res = runtime.renderFrame(100);
+    assert.equal(res.rendered, true, 'zero-duration infinite must not stick at clean');
+    assert.equal(res.renderOnly, true);
+    close(opacityOf(), 0.7, 1e-6);
+    assert.equal(runtime.renderFrame(200).rendered, true);
+    assert.equal(runtime.getDiagnostics().layoutCount, layoutCount, 'animation ticks stay render-only');
+    runtime.stop();
 
-  // Contrast: the same record finite (no infinite) settles to clean after its fill frame.
-  const style2 = { bgColor: [1, 0, 0, 1], opacity: 1, animation: 'z 0s linear forwards' };
-  let drawn2 = null;
-  const rt2 = createAirRuntime({
-    styleResolver: { styleOf: (n) => (n === child ? style2 : { bgColor: [1, 1, 1, 1] }) },
-    layoutEngine: { layoutTree: () => ({ layoutOf: (n) => boxes.get(n) || null }) },
-    keyframesOf: { z: pair({ opacity: '0' }, { opacity: '0.7' }) },
-    renderer: {
-      drawPlan(plan) {
-        drawn2 = plan;
-        return { drawCalls: 1, textureUploads: 0 };
+    // Contrast: the same record finite (no infinite) settles to clean after its fill frame.
+    let drawn2 = null;
+    const finiteResolver = makeResolver([
+      { selector: '.root', declarations: { 'background-color': 'rgb(255, 255, 255)' } },
+      {
+        selector: '.child',
+        declarations: {
+          'background-color': 'rgb(255, 0, 0)',
+          opacity: '1',
+          animation: 'z 0s linear forwards',
+        },
       },
-    },
-  });
-  rt2.init({ root });
-  rt2.renderFrame(0);
-  assert.equal(rt2.renderFrame(100).reason, 'clean', 'finite zero-duration animation does not self-drive forever');
-  rt2.stop();
+    ], frames);
+    const rt2 = createAirRuntime({
+      styleResolver: finiteResolver,
+      layoutEngine: { layoutTree: () => ({ layoutOf: (n) => boxes.get(n) || null }) },
+      keyframesOf: (name) => finiteResolver.getKeyframes(name),
+      renderer: {
+        drawPlan(plan) {
+          drawn2 = plan;
+          return { drawCalls: 1, textureUploads: 0 };
+        },
+      },
+    });
+    rt2.init({ root });
+    rt2.renderFrame(0);
+    assert.equal(rt2.renderFrame(100).reason, 'clean', 'finite zero-duration animation does not self-drive forever');
+    rt2.stop();
+  } finally {
+    setAnimKernelAdapter(previousAdapter);
+  }
 });
 
 // ---------------------------------------------------------------------------

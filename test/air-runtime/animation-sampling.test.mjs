@@ -1,13 +1,19 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 
 import { INSTANCE_STRIDE_FLOATS } from '../../src/air-contracts/instance-layout.mjs';
+import { loadCoreWasm } from '../../src/air-kernel-core/core-loader.mjs';
+import { createAnimKernelAdapter } from '../../src/air-runtime/anim-kernel-adapter.mjs';
 import {
   buildRenderPlan,
+  getAnimKernelAdapter,
   packRenderPlan,
   sampleAnimatedStyle,
+  setAnimKernelAdapter,
 } from '../../src/air-runtime/render-plan.mjs';
 import { createAirRuntime } from '../../src/air-runtime/runtime.mjs';
+import { StyleResolver } from '../../src/air-style/resolver.mjs';
 
 function close(actual, expected, eps = 1e-6, msg) {
   assert.ok(Math.abs(actual - expected) <= eps, msg || `expected ${actual} ~= ${expected}`);
@@ -16,6 +22,35 @@ function close(actual, expected, eps = 1e-6, msg) {
 function closeArray(actual, expected, eps = 1e-6) {
   assert.equal(actual.length, expected.length);
   for (let i = 0; i < expected.length; i++) close(actual[i], expected[i], eps, `index ${i}: ${actual[i]} ~= ${expected[i]}`);
+}
+
+const VP = { width: 400, height: 300 };
+const CORE_WASM_PATH = new URL('../../crates/audit-core/dist-v3/audit_core.wasm', import.meta.url);
+let cachedCore = null;
+let cachedAnimAdapter = null;
+function realAdapter() {
+  if (cachedAnimAdapter === null) {
+    if (cachedCore === null) cachedCore = loadCoreWasm({ wasmBytes: readFileSync(CORE_WASM_PATH), abi: 3 });
+    cachedAnimAdapter = createAnimKernelAdapter({ core: cachedCore });
+  }
+  return cachedAnimAdapter;
+}
+function resolverSampling(resolver, res) {
+  return {
+    styleRecordV2Of: (node, pseudo) => resolver.getStyleRecordV2(node, pseudo),
+    styleRecordV2SideTables: res.sideTablesV2,
+    keyframesOf: (name) => resolver.getKeyframes(name),
+    animKernel: realAdapter(),
+  };
+}
+function makeResolver(rules, frames) {
+  const resolver = new StyleResolver();
+  resolver.setRules(rules);
+  if (frames !== undefined && frames !== null) {
+    const entries = frames instanceof Map ? [...frames.entries()] : Object.entries(frames);
+    resolver.setKeyframes(entries.map(([name, list]) => ({ name, frames: list })));
+  }
+  return resolver;
 }
 
 const FADE_FRAMES = [
@@ -36,8 +71,9 @@ function animatedStyle(extra = {}) {
 }
 
 function makeScene(styleOverrides = {}) {
-  const child = { nodeId: 2, tagName: 'DIV', childNodes: [] };
-  const root = { nodeId: 1, tagName: 'DIV', childNodes: [child] };
+  const child = { nodeId: 2, tagName: 'DIV', className: 'child', childNodes: [], parentNode: null };
+  const root = { nodeId: 1, tagName: 'DIV', className: 'root', childNodes: [child], parentNode: null };
+  child.parentNode = root;
   const rects = new Map([
     [root, { x: 0, y: 0, width: 100, height: 80 }],
     [child, { x: 10, y: 10, width: 40, height: 20 }],
@@ -161,13 +197,26 @@ test('M639 buildRenderPlan: transform endpoint synthesis honors a side-table tra
   const slideFrames = new Map([['slide', [
     { offset: 0.5, declarations: { transform: 'translateX(20px)' } },
   ]]]);
+  const resolver = makeResolver([
+    { selector: '.root', declarations: { 'background-color': 'rgb(255, 0, 0)' } },
+    {
+      selector: '.child',
+      declarations: {
+        'background-color': 'rgb(0, 0, 255)',
+        opacity: '1',
+        transform: 'translateX(7px)',
+        animation: 'slide 2s linear',
+      },
+    },
+  ], slideFrames);
+  const res = resolver.resolveTree(scene.root, { viewport: VP });
   const sideTables = { transforms: [] };
   sideTables.transforms[7] = [1, 0, 0, 1, 7, 0];
   const plan = buildRenderPlan({
     root: scene.root,
     styleOf: scene.styleOf,
     layoutOf: scene.layoutOf,
-    keyframesOf: slideFrames,
+    ...resolverSampling(resolver, res),
     animationTimeMs: 0,
     sideTables,
   });
@@ -221,11 +270,19 @@ test('M639 buildRenderPlan: sampled opacity/transform drive items; descendants i
     opacity: 1,
     animation: 'fade 2s linear',
   });
+  const resolver = makeResolver([
+    { selector: '.root', declarations: { 'background-color': 'rgb(255, 0, 0)' } },
+    {
+      selector: '.child',
+      declarations: { 'background-color': 'rgb(0, 0, 255)', opacity: '1', animation: 'fade 2s linear' },
+    },
+  ], FRAMES_BY_NAME);
+  const res = resolver.resolveTree(scene.root, { viewport: VP });
   const plan = buildRenderPlan({
     root: scene.root,
     styleOf: scene.styleOf,
     layoutOf: scene.layoutOf,
-    keyframesOf: FRAMES_BY_NAME,
+    ...resolverSampling(resolver, res),
     animationTimeMs: 1000,
   });
   const childItems = boxItemsFor(plan, 2);
@@ -241,11 +298,19 @@ test('M639 buildRenderPlan: sampled opacity/transform drive items; descendants i
     { offset: 0, declarations: { transform: 'translateX(0px)' } },
     { offset: 1, declarations: { transform: 'translateX(30px)' } },
   ]]]);
+  const movingResolver = makeResolver([
+    { selector: '.root', declarations: { 'background-color': 'rgb(255, 0, 0)' } },
+    {
+      selector: '.child',
+      declarations: { 'background-color': 'rgb(0, 0, 255)', opacity: '1', animation: 'slide 2s linear' },
+    },
+  ], slideFrames);
+  const movingRes = movingResolver.resolveTree(moving.root, { viewport: VP });
   const moved = buildRenderPlan({
     root: moving.root,
     styleOf: moving.styleOf,
     layoutOf: moving.layoutOf,
-    keyframesOf: slideFrames,
+    ...resolverSampling(movingResolver, movingRes),
     animationTimeMs: 1000,
   });
   const movedItem = boxItemsFor(moved, 2)[0];
@@ -285,11 +350,26 @@ test('M639 buildRenderPlan: no clock or no keyframes keeps the static plan byte-
 
 test('M639 buildRenderPlan: pseudo-elements sample with the same clock', () => {
   const scene = makeScene({ opacity: 1 });
+  const resolver = makeResolver([
+    { selector: '.root', declarations: { 'background-color': 'rgb(255, 0, 0)' } },
+    { selector: '.child', declarations: { 'background-color': 'rgb(0, 0, 255)', opacity: '1' } },
+    {
+      selector: '.child::before',
+      declarations: {
+        content: '""',
+        'background-color': 'rgb(0, 255, 0)',
+        opacity: '1',
+        animation: 'fade 2s linear',
+      },
+    },
+  ], FRAMES_BY_NAME);
+  const res = resolver.resolveTree(scene.root, { viewport: VP });
+  resolver.resolvePseudo(scene.child, '::before', { viewport: VP });
   const plan = buildRenderPlan({
     root: scene.root,
     styleOf: scene.styleOf,
     layoutOf: scene.layoutOf,
-    keyframesOf: FRAMES_BY_NAME,
+    ...resolverSampling(resolver, res),
     animationTimeMs: 1000,
     pseudoElements: new Map([[scene.child, [{
       pseudo: '::before',
@@ -305,72 +385,89 @@ test('M639 buildRenderPlan: pseudo-elements sample with the same clock', () => {
 });
 
 test('M639 runtime: frame timestamp advances the sampled value end to end', () => {
-  const child = { nodeId: 2, tagName: 'DIV', childNodes: [] };
-  const root = { nodeId: 1, tagName: 'DIV', childNodes: [child] };
-  const styles = new Map([
-    [root, { bgColor: [1, 0, 0, 1] }],
-    [child, { bgColor: [0, 0, 1, 1], opacity: 1, animation: 'fade 2s linear' }],
-  ]);
+  const child = { nodeId: 2, tagName: 'DIV', className: 'child', childNodes: [], parentNode: null };
+  const root = { nodeId: 1, tagName: 'DIV', className: 'root', childNodes: [child], parentNode: null };
+  child.parentNode = root;
+  const resolver = makeResolver([
+    { selector: '.root', declarations: { 'background-color': 'rgb(255, 0, 0)' } },
+    {
+      selector: '.child',
+      declarations: { 'background-color': 'rgb(0, 0, 255)', opacity: '1', animation: 'fade 2s linear' },
+    },
+  ], FRAMES_BY_NAME);
   const boxes = new Map([
     [root, { x: 0, y: 0, width: 100, height: 80 }],
     [child, { x: 10, y: 10, width: 40, height: 20 }],
   ]);
   const drawn = [];
-  const runtime = createAirRuntime({
-    styleResolver: { styleOf: (node) => styles.get(node) || null },
-    layoutEngine: { layoutTree: () => ({ layoutOf: (node) => boxes.get(node) || null }) },
-    keyframesOf: FRAMES_BY_NAME,
-    renderer: {
-      drawPlan(plan) {
-        drawn.push(plan);
-        return { drawCalls: 1, textureUploads: 0 };
+  const previousAdapter = getAnimKernelAdapter();
+  setAnimKernelAdapter(realAdapter());
+  try {
+    const runtime = createAirRuntime({
+      styleResolver: resolver,
+      layoutEngine: { layoutTree: () => ({ layoutOf: (node) => boxes.get(node) || null }) },
+      keyframesOf: FRAMES_BY_NAME,
+      renderer: {
+        drawPlan(plan) {
+          drawn.push(plan);
+          return { drawCalls: 1, textureUploads: 0 };
+        },
       },
-    },
-  });
-  runtime.init({ root });
-  const first = runtime.renderFrame(500);
-  assert.equal(first.rendered, true);
-  const firstChild = drawn[drawn.length - 1].items.find((item) => item.nodeId === 2);
-  close(firstChild.opacity, 0.25, 1e-6, 't=500ms of a 2s fade');
-  runtime.handleDirty(child);
-  const second = runtime.renderFrame(1500);
-  assert.equal(second.rendered, true);
-  const secondChild = drawn[drawn.length - 1].items.find((item) => item.nodeId === 2);
-  close(secondChild.opacity, 0.75, 1e-6, 't=1500ms of a 2s fade');
-  runtime.stop();
+    });
+    runtime.init({ root });
+    const first = runtime.renderFrame(500);
+    assert.equal(first.rendered, true);
+    const firstChild = drawn[drawn.length - 1].items.find((item) => item.nodeId === 2);
+    close(firstChild.opacity, 0.25, 1e-6, 't=500ms of a 2s fade');
+    runtime.handleDirty(child);
+    const second = runtime.renderFrame(1500);
+    assert.equal(second.rendered, true);
+    const secondChild = drawn[drawn.length - 1].items.find((item) => item.nodeId === 2);
+    close(secondChild.opacity, 0.75, 1e-6, 't=1500ms of a 2s fade');
+    runtime.stop();
+  } finally {
+    setAnimKernelAdapter(previousAdapter);
+  }
 });
 
 test('M639 runtime: resolver getKeyframes registry feeds sampling when deps stay silent', () => {
-  const child = { nodeId: 2, tagName: 'DIV', childNodes: [] };
-  const root = { nodeId: 1, tagName: 'DIV', childNodes: [child] };
-  const styles = new Map([
-    [root, { bgColor: [1, 0, 0, 1] }],
-    [child, { bgColor: [0, 0, 1, 1], opacity: 1, animation: 'fade 2s linear' }],
-  ]);
+  const child = { nodeId: 2, tagName: 'DIV', className: 'child', childNodes: [], parentNode: null };
+  const root = { nodeId: 1, tagName: 'DIV', className: 'root', childNodes: [child], parentNode: null };
+  child.parentNode = root;
+  const resolver = makeResolver([
+    { selector: '.root', declarations: { 'background-color': 'rgb(255, 0, 0)' } },
+    {
+      selector: '.child',
+      declarations: { 'background-color': 'rgb(0, 0, 255)', opacity: '1', animation: 'fade 2s linear' },
+    },
+  ], FRAMES_BY_NAME);
   const boxes = new Map([
     [root, { x: 0, y: 0, width: 100, height: 80 }],
     [child, { x: 10, y: 10, width: 40, height: 20 }],
   ]);
   let drawnPlan = null;
-  const runtime = createAirRuntime({
-    styleResolver: {
-      styleOf: (node) => styles.get(node) || null,
-      getKeyframes: (name) => (name === 'fade' ? FADE_FRAMES : null),
-    },
-    layoutEngine: { layoutTree: () => ({ layoutOf: (node) => boxes.get(node) || null }) },
-    renderer: {
-      drawPlan(plan) {
-        drawnPlan = plan;
-        return { drawCalls: 1, textureUploads: 0 };
+  const previousAdapter = getAnimKernelAdapter();
+  setAnimKernelAdapter(realAdapter());
+  try {
+    const runtime = createAirRuntime({
+      styleResolver: resolver,
+      layoutEngine: { layoutTree: () => ({ layoutOf: (node) => boxes.get(node) || null }) },
+      renderer: {
+        drawPlan(plan) {
+          drawnPlan = plan;
+          return { drawCalls: 1, textureUploads: 0 };
+        },
       },
-    },
-  });
-  runtime.init({ root });
-  const result = runtime.renderFrame(1000);
-  assert.equal(result.rendered, true);
-  const childItem = drawnPlan.items.find((item) => item.nodeId === 2);
-  close(childItem.opacity, 0.5, 1e-6, 'resolver registry midpoint');
-  runtime.stop();
+    });
+    runtime.init({ root });
+    const result = runtime.renderFrame(1000);
+    assert.equal(result.rendered, true);
+    const childItem = drawnPlan.items.find((item) => item.nodeId === 2);
+    close(childItem.opacity, 0.5, 1e-6, 'resolver registry midpoint');
+    runtime.stop();
+  } finally {
+    setAnimKernelAdapter(previousAdapter);
+  }
 });
 
 test('M639 runtime without keyframes provider keeps static opacity (teeth: removing the forward turns this red)', () => {
@@ -405,11 +502,19 @@ test('M639 runtime without keyframes provider keeps static opacity (teeth: remov
 
 test('M639 packed stride sanity: sampling does not change instance layout', () => {
   const scene = makeScene({ animation: 'fade 2s linear' });
+  const resolver = makeResolver([
+    { selector: '.root', declarations: { 'background-color': 'rgb(255, 0, 0)' } },
+    {
+      selector: '.child',
+      declarations: { 'background-color': 'rgb(0, 0, 255)', opacity: '0.5', animation: 'fade 2s linear' },
+    },
+  ], FRAMES_BY_NAME);
+  const res = resolver.resolveTree(scene.root, { viewport: VP });
   const plan = buildRenderPlan({
     root: scene.root,
     styleOf: scene.styleOf,
     layoutOf: scene.layoutOf,
-    keyframesOf: FRAMES_BY_NAME,
+    ...resolverSampling(resolver, res),
     animationTimeMs: 1000,
   });
   const packed = packRenderPlan(plan);

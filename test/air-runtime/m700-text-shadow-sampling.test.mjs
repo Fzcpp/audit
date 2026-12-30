@@ -1,12 +1,27 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 
+import { loadCoreWasm } from '../../src/air-kernel-core/core-loader.mjs';
+import { createAnimKernelAdapter } from '../../src/air-runtime/anim-kernel-adapter.mjs';
 import {
   buildRenderPlan,
   normalizeStyle,
   normalizeTextShadowLayers,
   sampleAnimatedStyle,
 } from '../../src/air-runtime/render-plan.mjs';
+import { StyleResolver } from '../../src/air-style/resolver.mjs';
+
+const CORE_WASM_PATH = new URL('../../crates/audit-core/dist-v3/audit_core.wasm', import.meta.url);
+let cachedCore = null;
+let cachedAnimAdapter = null;
+function realAdapter() {
+  if (cachedAnimAdapter === null) {
+    if (cachedCore === null) cachedCore = loadCoreWasm({ wasmBytes: readFileSync(CORE_WASM_PATH), abi: 3 });
+    cachedAnimAdapter = createAnimKernelAdapter({ core: cachedCore });
+  }
+  return cachedAnimAdapter;
+}
 
 function close(actual, expected, eps = 1e-6, msg) {
   assert.ok(typeof actual === 'number' && Math.abs(actual - expected) <= eps,
@@ -166,9 +181,20 @@ function makeEl(id, children = []) {
   return node;
 }
 
-function textPlan({ styleExtra = {}, animationTimeMs } = {}) {
+function textPlan({ styleExtra = {}, animationTimeMs, resolver = null } = {}) {
   const textNode = { nodeId: 2, nodeType: 3, tagName: '#TEXT', textContent: 'Hi', parentNode: null, childNodes: [], style: {}, flags: 0 };
   const root = makeEl(1, [textNode]);
+  let sampling = null;
+  if (resolver !== null) {
+    root.className = 'ts';
+    const res = resolver.resolveTree(root, { viewport: { width: 300, height: 160 } });
+    sampling = {
+      styleRecordV2Of: (node, pseudo) => resolver.getStyleRecordV2(node, pseudo),
+      styleRecordV2SideTables: res.sideTablesV2,
+      keyframesOf: (name) => resolver.getKeyframes(name),
+      animKernel: realAdapter(),
+    };
+  }
   return buildRenderPlan({
     root,
     styleOf: (n) => (n === textNode
@@ -189,6 +215,7 @@ function textPlan({ styleExtra = {}, animationTimeMs } = {}) {
     }),
     keyframesOf: { ts: TS_PAIR },
     ...(animationTimeMs !== undefined ? { animationTimeMs } : {}),
+    ...(sampling || {}),
   });
 }
 
@@ -209,9 +236,16 @@ test('M700 plan: static textShadow lands on glyph items (opacity-scaled), absent
 });
 
 test('M700 plan: animated text-shadow reaches glyph items at the sampled instant', () => {
+  const resolver = new StyleResolver();
+  resolver.setRules([{
+    selector: '.ts',
+    declarations: { color: 'rgb(0, 0, 0)', opacity: '1', animation: 'ts 1s linear' },
+  }]);
+  resolver.setKeyframes([{ name: 'ts', frames: TS_PAIR }]);
   const plan = textPlan({
     styleExtra: { animation: 'ts 1s linear' },
     animationTimeMs: 500,
+    resolver,
   });
   const glyphs = plan.items.filter((i) => i.role === 'glyph');
   assert.equal(glyphs.length, 2);
