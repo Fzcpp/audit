@@ -51,6 +51,7 @@ import { encodeStyleRecordV2 } from '../../src/air-contracts/style-record-v2.mjs
 import {
   decodeStyleRecordV2Strict,
   STYLE_RECORD_V2_SCHEMA_REV_V1,
+  STYLE_RECORD_V2_SCHEMA_REV_V2,
 } from '../../src/air-contracts/style-record-v2.mjs';
 import { groupInstances, ClipShapeTableBuilder } from '../../src/air-render/batch.mjs';
 import { createRustLayout } from '../../src/air-layout/rust-layout.mjs';
@@ -885,11 +886,16 @@ test('M259 kernel feature matrix: enum/border/visibility/filter/group codes and 
       RENDER_PLAN_CORE_ERROR.KERNEL_PROTOCOL_ERROR,
       (err) => err.status === RENDER_PLAN_CORE_STATUS.PROTOCOL_ERROR && err.protocolError === 'style-record-invalid',
     );
-    // rev >= 2 rejected by the adapter pre-scan (typed code + nodeId).
+    // M417: schema rev 2 rows are accepted on Core ABI 3+ (validated through
+    // decodeStyleRecordV2Strict; a zero-extras rev2 row stages like rev1).
+    const rev2Ok = v3.buildPlan(syntheticInput(syntheticRow({ 0: STYLE_RECORD_V2_SCHEMA_REV_V2 })));
+    assert.equal(rev2Ok.ok, true);
+    assert.equal(rev2Ok.itemCount, 1);
+    // rev > 2 rejected by the adapter pre-scan (typed code + nodeId).
     expectCoreError(
-      () => v3.buildPlan(syntheticInput(syntheticRow({ 0: 2 }))),
+      () => v3.buildPlan(syntheticInput(syntheticRow({ 0: 3 }))),
       RENDER_PLAN_CORE_ERROR.STAGING_UNSUPPORTED_STYLE,
-      (err) => err.reason === 'schema-rev-unsupported' && err.nodeId === 1 && err.schemaRev === 2,
+      (err) => err.reason === 'schema-rev-unsupported' && err.nodeId === 1 && err.schemaRev === 3,
     );
   });
 });

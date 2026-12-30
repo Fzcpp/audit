@@ -13,21 +13,28 @@
  * result plus packed buffers.
  *
  * Core binding validation (fail-closed, typed `RenderPlanCoreError`):
- *   - Core ABI version 2, 3 or 4 (`air_core_abi_version()`), capability mask
+ *   - Core ABI version 2, 3, 4 or 5 (`air_core_abi_version()`), capability mask
  *     validated through `capability-router.mjs` (`validateCapabilities`,
  *     `canUseCore`) with the render namespace bit (0x8) AND `CAP_RENDER_EXT`
  *     (0x800) set, shared memory (`exports.memory`) and the render kernel ABI
  *     version 3. Core ABI 4 (M377) accepts the v4 known mask `0x7ffe` (bits
  *     13/14 `CAP_RENDER_FILTERS_GROUPS` 0x2000 / `CAP_RENDER_RESOURCES`
  *     0x4000 validated locally because the router profile list predates v4);
+ *     Core ABI 5 (M417) accepts the v5 known mask `0x3ffffe` (the v4 bits plus
+ *     additive feature bits 15..21: `CAP_RENDER_S2F_CONTEXT` 0x8000,
+ *     `CAP_RENDER_S2I_INSTANCE_RANGE` 0x10000, `CAP_RENDER_GEOM_CLIP` 0x20000,
+ *     `CAP_LAYOUT_TEXT` 0x40000, `CAP_STYLE_SELECTOR_PARSE` 0x80000,
+ *     `CAP_SVG_QUERY` 0x100000, `CAP_FONT_ATLAS_PLAN` 0x200000; the router
+ *     profile list predates v5 as well, so the mask is validated locally);
  *   - required render exports per profile: 43 v1 exports
  *     (`CORE_RENDER_EXPORTS`), 52 under Core ABI 2 (`CORE_RENDER_EXPORTS_V2`,
  *     includes `air_render_set_side_tables`, text-shadow, clip-table and draw
- *     map exports) and 55 under Core ABI 3 / 4 (`CORE_RENDER_EXPORTS_V3`, adds
- *     the three handoff segment consumers); Core ABI 2 requires 52, Core ABI
- *     3 and 4 require the 55-export base (the 43-export surface lacks
- *     RENDER_EXT and fails closed). The additive abi-v4 S2e exports (13) and
- *     abi-v5 S2d exports (5) are feature-detected, never required;
+ *     map exports) and 55 under Core ABI 3 / 4 / 5 (`CORE_RENDER_EXPORTS_V3`,
+ *     adds the three handoff segment consumers); Core ABI 2 requires 52, Core
+ *     ABI 3 / 4 / 5 require the 55-export base (the 43-export surface lacks
+ *     RENDER_EXT and fails closed). The additive abi-v4 S2e exports (13),
+ *     abi-v5 S2d exports (5), abi-v6 S2f exports (4), abi-v7 S2i exports (3)
+ *     and abi-v8 GEOM-1 exports (2) are feature-detected, never required;
  *   - every stride probe matches the ABI v3 row layouts (plus the probed
  *     S2e table strides when those exports are present).
  *
@@ -40,14 +47,20 @@
  *     adapter pre-scan rejection. Word 119 (images) follows the M255 emitter
  *     contract (only set for real image / non-default object-fit or position)
  *     and reaches the kernel unchanged.
- *   - rev1 StyleRecord v2 rows: on a Core ABI 3 binding the row is staged
- *     unchanged (kernel `abi-v3` accepts rev1 after validating reserved words
- *     126/127); on a Core ABI 2 binding the row is explicitly downgraded to
- *     rev0 after `decodeStyleRecordV2Strict` validates the rev1 payload
+ *   - rev1 StyleRecord v2 rows: on a Core ABI 3+ binding (3 / 4 / 5) the row is
+ *     staged unchanged (kernel `abi-v3` accepts rev1 after validating reserved
+ *     words 126/127); on a Core ABI 2 binding the row is explicitly downgraded
+ *     to rev0 after `decodeStyleRecordV2Strict` validates the rev1 payload
  *     (word 0 = 0, words 120..127 = 0). The rev1 payload words carry host /
  *     layout fields only (displayOverride, textOverflow, verticalAlign,
  *     fontChainId, transformPctFlags) that the render kernel never consumes;
- *     paint words 1..119 are untouched. Schema rev >= 2 fails closed.
+ *     paint words 1..119 are untouched.
+ *   - rev2 StyleRecord v2 rows (M369 W3.5 S4b, M417 acceptance): on a Core ABI
+ *     3+ binding the row is validated through `decodeStyleRecordV2Strict`
+ *     (rev1 payload words 120..125 + extras words 126/127 fail-closed rules)
+ *     and staged unchanged; rev2 is never downgraded (words 126/127 carry
+ *     render-paint extras) and fails closed (`schema-rev-unsupported`) on a
+ *     Core ABI 2 binding. Schema rev > 2 fails closed (`schema-rev-unsupported`).
  *   - W3.5 S5 v2-only staging: `input.styleOf` may be omitted or return null
  *     when a StyleRecord v2 provider (`styleRecordV2Of` / `getStyleRecordV2`)
  *     supplies the 128-word rows; with neither the input fails closed
@@ -337,6 +350,7 @@ import {
 import { DISPLAY } from '../air-contracts/style-contract.mjs';
 import {
   STYLE_RECORD_V2_SCHEMA_REV_V1,
+  STYLE_RECORD_V2_SCHEMA_REV_V2,
   STYLE_RECORD_V2_STRIDE_WORDS,
   decodeStyleRecordV2Strict,
 } from '../air-contracts/style-record-v2.mjs';
@@ -366,10 +380,12 @@ import {
 export const RENDER_PLAN_CORE_SCHEMA = 'render-plan-core/1';
 export const RENDER_PLAN_CORE_RENDER_ABI_VERSION = 3;
 export const RENDER_PLAN_CORE_CORE_ABI_VERSION_V4 = 4;
+export const RENDER_PLAN_CORE_CORE_ABI_VERSION_V5 = 5;
 export const RENDER_PLAN_CORE_SUPPORTED_CORE_ABI = Object.freeze([
   CORE_ABI_VERSION_V2,
   CORE_ABI_VERSION_V3,
   RENDER_PLAN_CORE_CORE_ABI_VERSION_V4,
+  RENDER_PLAN_CORE_CORE_ABI_VERSION_V5,
 ]);
 export const RENDER_PLAN_CORE_CAPABILITY = Object.freeze({
   RENDER: CORE_CAP_V2.RENDER,
@@ -384,6 +400,20 @@ export const RENDER_PLAN_CORE_CAPABILITY_V4 = Object.freeze({
   RENDER_FILTERS_GROUPS: 0x2000,
   RENDER_RESOURCES: 0x4000,
   KNOWN_MASK: 0x7ffe,
+});
+// Core ABI v5 capability bits (M396 / crates/audit-core ABI.md §13.3): the v4
+// bits 1..14 plus seven additive feature bits 15..21. capability-router.mjs
+// predates v5 as well, so the v5 mask is validated locally against this known
+// mask until the router profile accepts abi 5.
+export const RENDER_PLAN_CORE_CAPABILITY_V5 = Object.freeze({
+  RENDER_S2F_CONTEXT: 0x8000,
+  RENDER_S2I_INSTANCE_RANGE: 0x10000,
+  RENDER_GEOM_CLIP: 0x20000,
+  LAYOUT_TEXT: 0x40000,
+  STYLE_SELECTOR_PARSE: 0x80000,
+  SVG_QUERY: 0x100000,
+  FONT_ATLAS_PLAN: 0x200000,
+  KNOWN_MASK: 0x3ffffe,
 });
 export const RENDER_PLAN_CORE_REQUIRED_CAPABILITIES = Object.freeze(
   CORE_CAP_V2.RENDER | CORE_CAP_V2.RENDER_EXT,
@@ -845,7 +875,7 @@ function extractCoreBinding(coreInput) {
   return { exportsObj, wrapperMemory };
 }
 
-function validateCapabilitiesV4(rawMask) {
+function validateCapabilitiesKnownMask(rawMask, knownMask, abiVersion) {
   if (typeof rawMask !== 'number' || !Number.isInteger(rawMask) || rawMask < 0 || rawMask > 0xffffffff) {
     throw new RangeError(`air_core_capabilities must be a uint32 integer, got ${String(rawMask)}`);
   }
@@ -853,10 +883,10 @@ function validateCapabilitiesV4(rawMask) {
   if ((mask & 1) !== 0) {
     throw new RangeError(`air_core_capabilities sets the reserved bit 0 (mask ${mask}); reserved bits must be 0`);
   }
-  const unknown = (mask & ~RENDER_PLAN_CORE_CAPABILITY_V4.KNOWN_MASK) >>> 0;
+  const unknown = (mask & ~knownMask) >>> 0;
   if (unknown !== 0) {
     throw new RangeError(
-      `air_core_capabilities carries unknown bits ${unknown.toString(16)} (mask ${mask}); refusing to route on an unrecognised mask`,
+      `air_core_capabilities carries unknown bits ${unknown.toString(16)} (mask ${mask}); refusing to route on an unrecognised mask for Core ABI ${abiVersion}`,
     );
   }
   return mask;
@@ -888,7 +918,8 @@ export function validateRenderPlanCoreBinding(coreInput) {
   }
   if (coreAbiVersion !== CORE_ABI_VERSION_V2
     && coreAbiVersion !== CORE_ABI_VERSION_V3
-    && coreAbiVersion !== RENDER_PLAN_CORE_CORE_ABI_VERSION_V4) {
+    && coreAbiVersion !== RENDER_PLAN_CORE_CORE_ABI_VERSION_V4
+    && coreAbiVersion !== RENDER_PLAN_CORE_CORE_ABI_VERSION_V5) {
     throw coreError(
       `render-plan core ABI version ${String(coreAbiVersion)} is unsupported (expected ${RENDER_PLAN_CORE_SUPPORTED_CORE_ABI.join(' or ')})`,
       RENDER_PLAN_CORE_ERROR.CORE_ABI_VERSION_UNSUPPORTED,
@@ -896,6 +927,8 @@ export function validateRenderPlanCoreBinding(coreInput) {
     );
   }
   const isCoreAbiV4 = coreAbiVersion === RENDER_PLAN_CORE_CORE_ABI_VERSION_V4;
+  const isCoreAbiV5 = coreAbiVersion === RENDER_PLAN_CORE_CORE_ABI_VERSION_V5;
+  const isCoreAbiV4OrNewer = isCoreAbiV4 || isCoreAbiV5;
   let rawMask;
   try {
     rawMask = capsFnRes.value.call(exportsObj);
@@ -908,9 +941,13 @@ export function validateRenderPlanCoreBinding(coreInput) {
   }
   let capabilities;
   try {
-    capabilities = isCoreAbiV4
-      ? validateCapabilitiesV4(rawMask)
-      : validateCapabilities(rawMask, { abi: coreAbiVersion });
+    if (isCoreAbiV5) {
+      capabilities = validateCapabilitiesKnownMask(rawMask, RENDER_PLAN_CORE_CAPABILITY_V5.KNOWN_MASK, 5);
+    } else if (isCoreAbiV4) {
+      capabilities = validateCapabilitiesKnownMask(rawMask, RENDER_PLAN_CORE_CAPABILITY_V4.KNOWN_MASK, 4);
+    } else {
+      capabilities = validateCapabilities(rawMask, { abi: coreAbiVersion });
+    }
   } catch (error) {
     throw coreError(
       `render-plan core capability mask is invalid: ${errorText(error)}`,
@@ -918,7 +955,7 @@ export function validateRenderPlanCoreBinding(coreInput) {
       { capabilities: rawMask, cause: error },
     );
   }
-  const renderNamespaceOk = isCoreAbiV4
+  const renderNamespaceOk = isCoreAbiV4OrNewer
     ? (capabilities & CORE_CAP_V2.RENDER) !== 0
     : canUseCore(capabilities, 'render', { abi: coreAbiVersion });
   if (!renderNamespaceOk) {
@@ -1026,7 +1063,7 @@ export function validateRenderPlanCoreBinding(coreInput) {
     }
   }
   const handoffExportsPresent = RENDER_PLAN_CORE_HANDOFF_EXPORTS.every((name) => typeof readProp(exportsObj, name).value === 'function');
-  const handoffAvailable = (coreAbiVersion === CORE_ABI_VERSION_V3 || isCoreAbiV4)
+  const handoffAvailable = (coreAbiVersion === CORE_ABI_VERSION_V3 || isCoreAbiV4OrNewer)
     && (capabilities & CORE_HANDOFF_CAPABILITY) !== 0
     && handoffExportsPresent;
   // M368 S2d: export feature-detection for the kernel abi-v5 slice. All 5
@@ -2219,7 +2256,10 @@ function coerceStyleWords(value) {
  * Normalize one StyleRecord v2 row for kernel staging: validate the schema
  * rev, strip host-owned words 115/116/118 (never paint-relevant words
  * 108..114/117/119), and on a Core ABI 2 binding downgrade rev1 to rev0 after
- * validating the rev1 payload (Core ABI 3 stages rev1 unchanged).
+ * validating the rev1 payload. Core ABI 3+ (3 / 4 / 5) stages rev1 and rev2
+ * rows unchanged after `decodeStyleRecordV2Strict` validates the payload;
+ * rev2 cannot be downgraded (extras words 126/127 carry render-paint state)
+ * and fails closed on a Core ABI 2 binding. Schema rev > 2 fails closed.
  */
 export function normalizeStyleRowForKernel(rawRow, coreAbiVersion, nodeId = -1) {
   const original = coerceStyleWords(rawRow);
@@ -2229,19 +2269,31 @@ export function normalizeStyleRowForKernel(rawRow, coreAbiVersion, nodeId = -1) 
   const row = original.slice();
   const rev = row[0] >>> 0;
   let revDowngraded = false;
-  if (rev > 1) {
+  if (rev > STYLE_RECORD_V2_SCHEMA_REV_V2) {
     failStyle(nodeId, 'schema-rev-unsupported', { schemaRev: rev });
   }
+  const stagesSchemaRev1 = coreAbiVersion === CORE_ABI_VERSION_V3
+    || coreAbiVersion === RENDER_PLAN_CORE_CORE_ABI_VERSION_V4
+    || coreAbiVersion === RENDER_PLAN_CORE_CORE_ABI_VERSION_V5;
   if (rev === STYLE_RECORD_V2_SCHEMA_REV_V1) {
     try {
       decodeStyleRecordV2Strict(row);
     } catch (error) {
       failStyle(nodeId, 'rev1-payload-invalid', { schemaRev: rev, cause: error });
     }
-    if (coreAbiVersion !== CORE_ABI_VERSION_V3 && coreAbiVersion !== RENDER_PLAN_CORE_CORE_ABI_VERSION_V4) {
+    if (!stagesSchemaRev1) {
       row[0] = 0;
       for (let w = 120; w < STYLE_STRIDE_U32; w += 1) row[w] = 0;
       revDowngraded = true;
+    }
+  } else if (rev === STYLE_RECORD_V2_SCHEMA_REV_V2) {
+    try {
+      decodeStyleRecordV2Strict(row);
+    } catch (error) {
+      failStyle(nodeId, 'rev2-payload-invalid', { schemaRev: rev, cause: error });
+    }
+    if (!stagesSchemaRev1) {
+      failStyle(nodeId, 'schema-rev-unsupported', { schemaRev: rev });
     }
   }
   let stripped = 0;
@@ -4586,7 +4638,8 @@ function normalizeSegmentsInput(segments, env) {
     );
   }
   if ((env.coreAbiVersion !== CORE_ABI_VERSION_V3
-    && env.coreAbiVersion !== RENDER_PLAN_CORE_CORE_ABI_VERSION_V4) || !env.handoffAvailable) {
+    && env.coreAbiVersion !== RENDER_PLAN_CORE_CORE_ABI_VERSION_V4
+    && env.coreAbiVersion !== RENDER_PLAN_CORE_CORE_ABI_VERSION_V5) || !env.handoffAvailable) {
     throw coreError(
       `render-plan handoff segments are unavailable (Core ABI ${env.coreAbiVersion}, handoffAvailable ${String(env.handoffAvailable)}; need ABI 3+ / CAP_ARENA_HANDOFF 0x1000 and the segment consumer exports)`,
       RENDER_PLAN_CORE_ERROR.HANDOFF_UNAVAILABLE,
