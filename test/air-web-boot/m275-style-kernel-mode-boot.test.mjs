@@ -203,7 +203,7 @@ test('M275 real boot: styleKernelMode=kernel reaches the real assembly and diagn
   assert.equal(kernelRun.resolverMode, 'kernel', 'assembly style resolver is the kernel view');
   assert.equal(kernelRun.resolverName, 'style-kernel-resolver');
   assert.equal(kernelRun.diagnosticsMode, 'kernel', 'diagnostics report the kernel mode from the handle');
-  assert.equal(kernelRun.renderPlanMode, 'js', 'render plan mode stays the js default');
+  assert.equal(kernelRun.renderPlanMode, 'kernel', 'render plan mode defaults to kernel (M387)');
   assert.equal(kernelRun.frameRendered, true, 'kernel mode renders through the real boot path');
   assert.equal(kernelRun.frameError, undefined, 'kernel frame reports no error');
   assert.equal(

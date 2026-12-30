@@ -19,6 +19,15 @@ import {
   StyleKernelResolverError,
 } from '../../src/air-style/kernel-common.mjs';
 import { parseSelectorList } from '../../src/air-style/selector.mjs';
+import {
+  STYLE_V2_REV2_BLEND,
+  STYLE_V2_REV2_FLAG,
+  STYLE_V2_REV2_ISOLATION,
+  STYLE_V2_REV2_OUTLINE_STYLE,
+  STYLE_V2_REV2_RADIUS_CORNER,
+  STYLE_V2_REV2_TEXT_DECORATION,
+  STYLE_V2_REV2_WORD,
+} from '../../src/air-contracts/style-record-v2.mjs';
 import { encodePrecompiledRules } from '../../tools/air-compiler/precompiled-rules.mjs';
 import { doc, el } from './helpers.mjs';
 
@@ -527,7 +536,7 @@ test('M250 lifecycle/options negatives: disposed resolver, bad resolve roots, un
   );
 });
 
-test('M309 extras-only props map to typed NODE_UNSUPPORTED row errors', () => {
+test('M309/M369 extras-only props resolve as rev2 rows; background-clip:text stays NODE_UNSUPPORTED', () => {
   const rules = [
     {
       selector: '.ok',
@@ -550,38 +559,59 @@ test('M309 extras-only props map to typed NODE_UNSUPPORTED row errors', () => {
   ];
   const facade = makeFacade(rules);
   const ok = el('div', { className: 'ok' });
-  const badClasses = ['blend', 'iso', 'deco', 'outline', 'radius', 'bgclip'];
-  const bads = badClasses.map((className) => el('div', { className }));
+  const extras = [
+    ['blend', STYLE_V2_REV2_BLEND.multiply],
+    ['iso', STYLE_V2_REV2_ISOLATION.isolate << STYLE_V2_REV2_FLAG.ISOLATION_SHIFT],
+    ['deco', STYLE_V2_REV2_TEXT_DECORATION.underline << STYLE_V2_REV2_FLAG.TEXT_DECORATION_SHIFT],
+    ['outline', (STYLE_V2_REV2_OUTLINE_STYLE.solid << STYLE_V2_REV2_FLAG.OUTLINE_STYLE_SHIFT)
+      | STYLE_V2_REV2_FLAG.OUTLINE_WIDTH_PRESENT_BIT],
+    ['radius', STYLE_V2_REV2_RADIUS_CORNER.mask << STYLE_V2_REV2_FLAG.RADIUS_PERCENT_SHIFT],
+  ];
+  const extraNodes = extras.map(([className]) => el('div', { className }));
+  const bgclip = el('div', { className: 'bgclip' });
   const sel = el('div', { className: 'sel' });
   sel.__pseudoElements = ['::selection'];
-  const root = doc([ok, ...bads, sel]);
+  const root = doc([ok, ...extraNodes, bgclip, sel]);
   const viewport = { width: 1000, height: 800 };
 
   expectError(
     () => facade.resolveTree(root, { viewport }),
     STYLE_KERNEL_RESOLVER_ERROR.NODE_UNSUPPORTED,
-    'extras-only row error throws NODE_UNSUPPORTED by default',
+    'background-clip:text row error throws NODE_UNSUPPORTED by default',
   );
   const soft = facade.resolveTree(root, { viewport, allowNodeErrors: true });
   assert.equal(soft.stylesV2.get(ok) instanceof Uint32Array, true, 'supported sibling resolves');
-  for (const node of bads) {
-    assert.equal(soft.stylesV2.get(node), null, `${node.className} maps to null row`);
-    const error = facade.getStyleRecordV2Error(node);
-    assert.ok(error, `${node.className} exposes typed row error`);
-    assert.equal(error.code, 2);
-    assert.equal(error.name, 'UNSUPPORTED');
-    assert.equal(error.errorCode, STYLE_KERNEL_RESOLVER_ERROR.NODE_UNSUPPORTED);
-    assert.equal(error.kind, 'element');
-    assert.equal(facade.getStyleRecordV2(node), null);
-    assert.equal(facade.resolveNode(node, { viewport, allowNodeErrors: true }), null);
+  assert.equal(facade.getStyleRecordV2Error(ok), null);
+  for (let index = 0; index < extras.length; index += 1) {
+    const [className, expectedFlags] = extras[index];
+    const node = extraNodes[index];
+    const row = soft.stylesV2.get(node);
+    assert.ok(row instanceof Uint32Array, `${className} resolves to a rev2 row`);
+    assert.equal(facade.getStyleRecordV2Error(node), null, `${className} has no row error`);
+    assert.equal(row[0], 2, `${className} row is schemaRev 2`);
+    assert.equal(row[STYLE_V2_REV2_WORD.EXTRAS_FLAGS], expectedFlags, `${className} extras flags`);
+    assert.equal(row[STYLE_V2_REV2_WORD.EXTRAS_REF], 0, `${className} extras ref`);
   }
-  assert.equal(soft.nodeErrors.length, badClasses.length + 1, 'element + pseudo row errors collected');
-  const pseudoError = facade.getStyleRecordV2Error(sel, '::selection');
-  assert.ok(pseudoError);
-  assert.equal(pseudoError.code, 2);
-  assert.equal(pseudoError.kind, 'pseudo');
-  assert.equal(pseudoError.pseudo, '::selection');
-  assert.equal(pseudoError.errorCode, STYLE_KERNEL_RESOLVER_ERROR.NODE_UNSUPPORTED);
+  // background-clip:text stays outside the rev2 payload and fails closed in
+  // every schema rev (cascade.rs extras_only_unsupported).
+  assert.equal(soft.stylesV2.get(bgclip), null, 'bgclip maps to null row');
+  const error = facade.getStyleRecordV2Error(bgclip);
+  assert.ok(error, 'bgclip exposes typed row error');
+  assert.equal(error.code, 2);
+  assert.equal(error.name, 'UNSUPPORTED');
+  assert.equal(error.errorCode, STYLE_KERNEL_RESOLVER_ERROR.NODE_UNSUPPORTED);
+  assert.equal(error.kind, 'element');
+  assert.equal(facade.getStyleRecordV2(bgclip), null);
+  assert.equal(facade.resolveNode(bgclip, { viewport, allowNodeErrors: true }), null);
+  assert.equal(soft.nodeErrors.length, 1, 'only the background-clip:text row errors');
+  assert.equal(soft.nodeErrors[0].node, bgclip);
+
+  // ::selection resolves through the rev2 selectionStyle bit.
+  const pseudoRow = facade.getStyleRecordV2(sel, '::selection');
+  assert.ok(pseudoRow instanceof Uint32Array, '::selection resolves to a rev2 row');
+  assert.equal(pseudoRow[0], 2);
+  assert.equal(pseudoRow[STYLE_V2_REV2_WORD.EXTRAS_FLAGS], STYLE_V2_REV2_FLAG.SELECTION_STYLE_BIT);
+  assert.equal(facade.getStyleRecordV2Error(sel, '::selection'), null);
 
   // Defaults / no-op values resolve normally and expose getters.
   const okOnly = makeFacade(rules);
