@@ -61,6 +61,40 @@
  * transformPctFlags mask (and optional expected derivation), and an optional
  * fontChainId registry bound.
  *
+ * Schema rev 2 (M369 W3.5 S4b, extras-only slots; opt-in, rev0/rev1 bytes
+ * unchanged): word 0 = STYLE_RECORD_V2_SCHEMA_REV_V2 (2); words 120..125
+ * carry the exact rev1 payload (same enums/units/flags); words 126..127 are
+ * the rev2 extras payload:
+ *   - word 126 EXTRAS_FLAGS (packed, bits 20..31 reserved zero):
+ *       bits 0..4   mixBlendMode code (0 = normal/unset, 1..15 =
+ *                   STYLE_V2_REV2_BLEND multiply..luminosity, 16 plus-lighter;
+ *                   mirrors render kernel BLEND_CODE_*);
+ *       bits 5..6   isolation code (0 = auto/unset, 1 = isolate; mirrors
+ *                   render kernel ISOLATION_CODE_*);
+ *       bits 7..8   textDecoration line bits (bit7 underline, bit8
+ *                   line-through; matches TEXT_DECORATION_LINE_KEYWORDS);
+ *       bit 9       selectionStyle present (this row is a `::selection`
+ *                   style record; paint words 89..96 carry its colors);
+ *       bit 10      textGradient present (must equal word 127 != 0);
+ *       bits 11..14 radiusPercent per-corner mask (bit11 TL, bit12 TR,
+ *                   bit13 BR, bit14 BL; the corner's effective radius
+ *                   carries a `%` term that the px words 101..104 cannot);
+ *       bits 15..18 outlineStyle code (0 none/unset, 1 auto, 2 dotted,
+ *                   3 dashed, 4 solid, 5 double, 6 groove, 7 ridge,
+ *                   8 inset, 9 outset; STYLE_V2_REV2_OUTLINE_STYLE);
+ *       bit 19      outlineWidthPresent (a positive outline width exists;
+ *                   exact width/color stay out of the 2-word budget).
+ *   - word 127 EXTRAS_REF: textGradientRef, 1-based row id in the gradients
+ *     side table for an explicit `text-gradient` declaration (0 = none).
+ *     Strict cross-word rule: bit 10 of word 126 must equal (word 127 != 0);
+ *     optional `options.gradientRegistrySize` bounds the ref like
+ *     `fontChainRegistrySize` does for word 124.
+ * Rev2 decoders reject nonzero bits 20..31, out-of-range mixBlendMode /
+ * isolation / outlineStyle codes (`InvalidEnum`), a textGradient presence /
+ * ref mismatch (`ExtrasRefMismatch`) and an out-of-range ref
+ * (`GradientRefOutOfRange`). Rev0 and rev1 keep their exact previous rules
+ * (rev1 still requires words 126..127 zero).
+ *
  * Length input grammar (`width`, `marginTop`, `flexBasis`, ...):
  *   - `undefined` / `null` -> unit tag 0 (unset), value word 0;
  *   - `"auto"` -> unit tag 7 literal `auto` (auto-capable slots only; other
@@ -380,9 +414,11 @@ export const STYLE_V2_SIDE_REF = Object.freeze({
  * zero in rev 1, while rev 0 records must keep all of 120..127 zero.
  */
 export const STYLE_RECORD_V2_SCHEMA_REV_V1 = 1;
+export const STYLE_RECORD_V2_SCHEMA_REV_V2 = 2;
 export const STYLE_RECORD_V2_SUPPORTED_SCHEMA_REVS = Object.freeze([
   STYLE_RECORD_V2_SCHEMA_REV,
   STYLE_RECORD_V2_SCHEMA_REV_V1,
+  STYLE_RECORD_V2_SCHEMA_REV_V2,
 ]);
 export const STYLE_V2_REV0_RESERVED_WORDS = Object.freeze([120, 121, 122, 123, 124, 125, 126, 127]);
 export const STYLE_V2_REV1_RESERVED_WORDS = Object.freeze([126, 127]);
@@ -393,6 +429,106 @@ export const STYLE_V2_REV1_WORD = Object.freeze({
   VERTICAL_ALIGN_VALUE: 123,
   FONT_CHAIN_ID: 124,
   TRANSFORM_PCT_FLAGS: 125,
+});
+
+/**
+ * Schema rev 2 (M369 W3.5 S4b) extras-only slot words. Words 120..125 keep
+ * the exact rev1 payload; 126/127 carry the extras pack described in the
+ * module header. Rev0/rev1 records must keep 126/127 zero.
+ */
+export const STYLE_V2_REV2_WORD = Object.freeze({
+  EXTRAS_FLAGS: 126,
+  EXTRAS_REF: 127,
+});
+
+/**
+ * Rev2 word 126 mixBlendMode codes (bits 0..4), mirroring the render kernel
+ * `BLEND_CODE_*` table (`crates/audit-render-plan-kernel/src/lib.rs`): 0
+ * normal, 1 multiply .. 15 luminosity (JS `LINEAR_BLEND_ID_BY_MODE` order),
+ * 16 plus-lighter (render-plan group keyword; the style cascade validator
+ * only accepts 0..15 keywords). Code 0 is both "unset" and "normal".
+ */
+export const STYLE_V2_REV2_BLEND = Object.freeze({
+  normal: 0,
+  multiply: 1,
+  screen: 2,
+  overlay: 3,
+  darken: 4,
+  lighten: 5,
+  'color-dodge': 6,
+  'color-burn': 7,
+  'hard-light': 8,
+  'soft-light': 9,
+  difference: 10,
+  exclusion: 11,
+  hue: 12,
+  saturation: 13,
+  color: 14,
+  luminosity: 15,
+  'plus-lighter': 16,
+});
+export const STYLE_V2_REV2_BLEND_MAX = 16;
+
+/** Rev2 word 126 isolation codes (bits 5..6); mirrors `ISOLATION_CODE_*`. */
+export const STYLE_V2_REV2_ISOLATION = Object.freeze({
+  auto: 0,
+  isolate: 1,
+});
+export const STYLE_V2_REV2_ISOLATION_MAX = 1;
+
+/** Rev2 word 126 textDecoration line bits (bits 7..8). */
+export const STYLE_V2_REV2_TEXT_DECORATION = Object.freeze({
+  underline: 1 << 0,
+  lineThrough: 1 << 1,
+  mask: 0b11,
+});
+
+/** Rev2 word 126 outlineStyle codes (bits 15..18); 0 = none/unset. */
+export const STYLE_V2_REV2_OUTLINE_STYLE = Object.freeze({
+  none: 0,
+  auto: 1,
+  dotted: 2,
+  dashed: 3,
+  solid: 4,
+  double: 5,
+  groove: 6,
+  ridge: 7,
+  inset: 8,
+  outset: 9,
+});
+export const STYLE_V2_REV2_OUTLINE_STYLE_MAX = 9;
+
+/** Rev2 word 126 radiusPercent per-corner bits (bits 11..14). */
+export const STYLE_V2_REV2_RADIUS_CORNER = Object.freeze({
+  topLeft: 1 << 0,
+  topRight: 1 << 1,
+  bottomRight: 1 << 2,
+  bottomLeft: 1 << 3,
+  mask: 0b1111,
+});
+
+/**
+ * Rev2 word 126 bit layout: shift/mask for every packed field plus the known
+ * bit mask (bits 20..31 reserved zero, rejected fail-closed).
+ */
+export const STYLE_V2_REV2_FLAG = Object.freeze({
+  MIX_BLEND_SHIFT: 0,
+  MIX_BLEND_MASK: 0x1f,
+  ISOLATION_SHIFT: 5,
+  ISOLATION_MASK: 0x3,
+  TEXT_DECORATION_SHIFT: 7,
+  TEXT_DECORATION_MASK: 0x3,
+  SELECTION_STYLE_SHIFT: 9,
+  SELECTION_STYLE_BIT: 1 << 9,
+  TEXT_GRADIENT_SHIFT: 10,
+  TEXT_GRADIENT_BIT: 1 << 10,
+  RADIUS_PERCENT_SHIFT: 11,
+  RADIUS_PERCENT_MASK: 0xf,
+  OUTLINE_STYLE_SHIFT: 15,
+  OUTLINE_STYLE_MASK: 0xf,
+  OUTLINE_WIDTH_PRESENT_SHIFT: 19,
+  OUTLINE_WIDTH_PRESENT_BIT: 1 << 19,
+  KNOWN_MASK: 0xfffff,
 });
 
 /**
@@ -799,6 +935,18 @@ function reverseKeywordTable(table, maxCode) {
 const REV1_DISPLAY_OVERRIDE_KEYWORDS = reverseKeywordTable(STYLE_V2_REV1_DISPLAY_OVERRIDE, 21);
 const REV1_TEXT_OVERFLOW_KEYWORDS = reverseKeywordTable(STYLE_V2_REV1_TEXT_OVERFLOW, 2);
 const REV1_VERTICAL_ALIGN_UNIT_KEYWORDS = reverseKeywordTable(STYLE_V2_REV1_VERTICAL_ALIGN_UNIT, 6);
+const REV2_BLEND_KEYWORDS = reverseKeywordTable(STYLE_V2_REV2_BLEND, STYLE_V2_REV2_BLEND_MAX);
+const REV2_ISOLATION_KEYWORDS = reverseKeywordTable(STYLE_V2_REV2_ISOLATION, STYLE_V2_REV2_ISOLATION_MAX);
+const REV2_OUTLINE_STYLE_KEYWORDS = reverseKeywordTable(STYLE_V2_REV2_OUTLINE_STYLE, STYLE_V2_REV2_OUTLINE_STYLE_MAX);
+
+function textDecorationKeywordFromBits(bits) {
+  const underline = (bits & STYLE_V2_REV2_TEXT_DECORATION.underline) !== 0;
+  const lineThrough = (bits & STYLE_V2_REV2_TEXT_DECORATION.lineThrough) !== 0;
+  if (underline && lineThrough) return 'underline line-through';
+  if (underline) return 'underline';
+  if (lineThrough) return 'line-through';
+  return null;
+}
 
 /**
  * Typed fail-closed error raised by `decodeStyleRecordV2Strict` for malformed
@@ -818,13 +966,21 @@ export class StyleRecordV2DecodeError extends RangeError {
 }
 
 function readRevDecodeOptions(options) {
-  const result = { fontChainRegistrySize: null, expectedTransformPctFlags: null };
+  const result = {
+    fontChainRegistrySize: null,
+    expectedTransformPctFlags: null,
+    gradientRegistrySize: null,
+  };
   if (options === undefined) return result;
   if (options === null || typeof options !== 'object' || Array.isArray(options)) {
     throw new TypeError('decodeStyleRecordV2Strict: options must be a plain object');
   }
   for (const key of Object.keys(options)) {
-    if (key !== 'fontChainRegistrySize' && key !== 'expectedTransformPctFlags') {
+    if (
+      key !== 'fontChainRegistrySize'
+      && key !== 'expectedTransformPctFlags'
+      && key !== 'gradientRegistrySize'
+    ) {
       throw new TypeError(`decodeStyleRecordV2Strict: unknown option "${key}"`);
     }
   }
@@ -856,6 +1012,20 @@ function readRevDecodeOptions(options) {
     }
     result.expectedTransformPctFlags = expected;
   }
+  if (
+    OWN.call(options, 'gradientRegistrySize')
+    && options.gradientRegistrySize !== undefined
+    && options.gradientRegistrySize !== null
+  ) {
+    const size = options.gradientRegistrySize;
+    if (typeof size !== 'number') {
+      throw new TypeError('decodeStyleRecordV2Strict: options.gradientRegistrySize must be a number');
+    }
+    if (!Number.isInteger(size) || size < 0 || size > 0xffffffff) {
+      throw new RangeError('decodeStyleRecordV2Strict: options.gradientRegistrySize must be an unsigned 32-bit integer');
+    }
+    result.gradientRegistrySize = size;
+  }
   return result;
 }
 
@@ -875,23 +1045,28 @@ function f32ValueFromBits(bits, field) {
 }
 
 /**
- * Strict StyleRecord v2 decoder supporting both schema rev 0 and rev 1.
+ * Strict StyleRecord v2 decoder supporting schema rev 0, rev 1 and rev 2.
  *
  * Fail-closed rules:
  *   - `words` must be a Uint32Array of exactly STYLE_RECORD_V2_STRIDE_WORDS;
- *   - rev 0 rejects any nonzero word in 120..127 (rev0 has no rev1 fields);
+ *   - rev 0 rejects any nonzero word in 120..127 (rev0 has no rev1/rev2 fields);
  *   - rev 1 requires reserved words 126..127 zero, validates displayOverride
  *     (0..21), textOverflow (0..2), verticalAlign unit (0..6), rejects unit 0
  *     with a nonzero value word, requires a finite f32 value when unit is
  *     non-zero, validates transformPctFlags against the known mask, and
  *     validates fontChainId against `options.fontChainRegistrySize` when given;
- *   - any schema rev other than 0 or 1 is rejected;
+ *   - rev 2 keeps the exact rev1 payload rules for words 120..125 and adds
+ *     the words 126/127 extras payload: reserved bits 20..31 zero,
+ *     mixBlendMode 0..16, isolation 0..1, outlineStyle 0..9, the
+ *     textGradient presence bit must equal (word 127 != 0), and word 127 is
+ *     bounded by `options.gradientRegistrySize` when given;
+ *   - any schema rev other than 0, 1 or 2 is rejected;
  *   - `options.expectedTransformPctFlags` (derived from the transforms side
  *     row by the caller) must equal word 125 (or 0 for rev0).
  *
  * @param {Uint32Array} words 128-word StyleRecord v2
- * @param {{ fontChainRegistrySize?: number, expectedTransformPctFlags?: number }} [options]
- * @returns {Readonly<object>} decoded rev1 overlay view (zeroed for rev0)
+ * @param {{ fontChainRegistrySize?: number, expectedTransformPctFlags?: number, gradientRegistrySize?: number }} [options]
+ * @returns {Readonly<object>} decoded rev1/rev2 overlay view (zeroed for rev0)
  */
 export function decodeStyleRecordV2Strict(words, options) {
   if (!(words instanceof Uint32Array)) {
@@ -928,42 +1103,84 @@ export function decodeStyleRecordV2Strict(words, options) {
     }
     return Object.freeze({
       schemaRev: STYLE_RECORD_V2_SCHEMA_REV,
-      displayOverride: 0,
-      displayOverrideKeyword: null,
-      textOverflow: 0,
-      textOverflowKeyword: null,
-      verticalAlign: Object.freeze({
-        unit: 0,
-        unitName: 'none',
-        valueBits: 0,
-        value: 0,
-      }),
-      fontChainId: 0,
-      transformPctFlags: 0,
+      ...ZERO_REV1_PAYLOAD,
+      ...ZERO_REV2_PAYLOAD,
     });
   }
 
-  if (schemaRev !== STYLE_RECORD_V2_SCHEMA_REV_V1) {
+  if (schemaRev !== STYLE_RECORD_V2_SCHEMA_REV_V1 && schemaRev !== STYLE_RECORD_V2_SCHEMA_REV_V2) {
     throw new StyleRecordV2DecodeError(
       'UnsupportedSchemaRev',
-      `unsupported schema rev ${schemaRev} (supported: 0, 1)`,
+      `unsupported schema rev ${schemaRev} (supported: 0, 1, 2)`,
       STYLE_V2_WORD.SCHEMA_REV,
       schemaRev,
     );
   }
 
-  for (const word of STYLE_V2_REV1_RESERVED_WORDS) {
-    const value = words[word] >>> 0;
-    if (value !== 0) {
-      throw new StyleRecordV2DecodeError(
-        'ReservedWordNonZero',
-        `rev1 reserved word ${word} must be zero, got 0x${value.toString(16)}`,
-        word,
-        value,
-      );
+  const rev1 = decodeRev1Payload(words, opts);
+  if (schemaRev === STYLE_RECORD_V2_SCHEMA_REV_V1) {
+    for (const word of STYLE_V2_REV1_RESERVED_WORDS) {
+      const value = words[word] >>> 0;
+      if (value !== 0) {
+        throw new StyleRecordV2DecodeError(
+          'ReservedWordNonZero',
+          `rev1 reserved word ${word} must be zero, got 0x${value.toString(16)}`,
+          word,
+          value,
+        );
+      }
     }
+    return Object.freeze({
+      schemaRev: STYLE_RECORD_V2_SCHEMA_REV_V1,
+      ...rev1,
+      ...ZERO_REV2_PAYLOAD,
+    });
   }
 
+  const rev2 = decodeRev2Payload(words, opts);
+  return Object.freeze({
+    schemaRev: STYLE_RECORD_V2_SCHEMA_REV_V2,
+    ...rev1,
+    ...rev2,
+  });
+}
+
+const ZERO_REV1_PAYLOAD = Object.freeze({
+  displayOverride: 0,
+  displayOverrideKeyword: null,
+  textOverflow: 0,
+  textOverflowKeyword: null,
+  verticalAlign: Object.freeze({
+    unit: 0,
+    unitName: 'none',
+    valueBits: 0,
+    value: 0,
+  }),
+  fontChainId: 0,
+  transformPctFlags: 0,
+});
+
+const ZERO_REV2_PAYLOAD = Object.freeze({
+  extrasFlags: 0,
+  mixBlendMode: 0,
+  mixBlendModeKeyword: null,
+  isolation: 0,
+  isolationKeyword: null,
+  textDecoration: Object.freeze({
+    bits: 0,
+    underline: false,
+    lineThrough: false,
+    keyword: null,
+  }),
+  selectionStyle: false,
+  textGradientRef: 0,
+  radiusPercent: 0,
+  outlineStyle: 0,
+  outlineStyleKeyword: null,
+  outlineWidthPresent: false,
+});
+
+function decodeRev1Payload(words, opts) {
   const displayOverride = words[STYLE_V2_REV1_WORD.DISPLAY_OVERRIDE] >>> 0;
   const displayOverrideKeyword = displayOverride === 0
     ? null
@@ -1058,8 +1275,7 @@ export function decodeStyleRecordV2Strict(words, options) {
     );
   }
 
-  return Object.freeze({
-    schemaRev: STYLE_RECORD_V2_SCHEMA_REV_V1,
+  return {
     displayOverride,
     displayOverrideKeyword,
     textOverflow,
@@ -1072,5 +1288,91 @@ export function decodeStyleRecordV2Strict(words, options) {
     }),
     fontChainId,
     transformPctFlags,
-  });
+  };
+}
+
+function decodeRev2Payload(words, opts) {
+  const flags = words[STYLE_V2_REV2_WORD.EXTRAS_FLAGS] >>> 0;
+  if ((flags & ~STYLE_V2_REV2_FLAG.KNOWN_MASK) !== 0) {
+    throw new StyleRecordV2DecodeError(
+      'InvalidExtrasFlags',
+      `rev2 extrasFlags 0x${flags.toString(16)} at word ${STYLE_V2_REV2_WORD.EXTRAS_FLAGS} has bits outside mask 0x${STYLE_V2_REV2_FLAG.KNOWN_MASK.toString(16)}`,
+      STYLE_V2_REV2_WORD.EXTRAS_FLAGS,
+      flags,
+      'extrasFlags',
+    );
+  }
+  const mixBlendMode = (flags >>> STYLE_V2_REV2_FLAG.MIX_BLEND_SHIFT) & STYLE_V2_REV2_FLAG.MIX_BLEND_MASK;
+  if (mixBlendMode > STYLE_V2_REV2_BLEND_MAX) {
+    throw new StyleRecordV2DecodeError(
+      'InvalidEnum',
+      `rev2 mixBlendMode code ${mixBlendMode} at word ${STYLE_V2_REV2_WORD.EXTRAS_FLAGS} is invalid`,
+      STYLE_V2_REV2_WORD.EXTRAS_FLAGS,
+      mixBlendMode,
+      'mixBlendMode',
+    );
+  }
+  const isolation = (flags >>> STYLE_V2_REV2_FLAG.ISOLATION_SHIFT) & STYLE_V2_REV2_FLAG.ISOLATION_MASK;
+  if (isolation > STYLE_V2_REV2_ISOLATION_MAX) {
+    throw new StyleRecordV2DecodeError(
+      'InvalidEnum',
+      `rev2 isolation code ${isolation} at word ${STYLE_V2_REV2_WORD.EXTRAS_FLAGS} is invalid`,
+      STYLE_V2_REV2_WORD.EXTRAS_FLAGS,
+      isolation,
+      'isolation',
+    );
+  }
+  const outlineStyle = (flags >>> STYLE_V2_REV2_FLAG.OUTLINE_STYLE_SHIFT) & STYLE_V2_REV2_FLAG.OUTLINE_STYLE_MASK;
+  if (outlineStyle > STYLE_V2_REV2_OUTLINE_STYLE_MAX) {
+    throw new StyleRecordV2DecodeError(
+      'InvalidEnum',
+      `rev2 outlineStyle code ${outlineStyle} at word ${STYLE_V2_REV2_WORD.EXTRAS_FLAGS} is invalid`,
+      STYLE_V2_REV2_WORD.EXTRAS_FLAGS,
+      outlineStyle,
+      'outlineStyle',
+    );
+  }
+  const textDecorationBits = (flags >>> STYLE_V2_REV2_FLAG.TEXT_DECORATION_SHIFT) & STYLE_V2_REV2_FLAG.TEXT_DECORATION_MASK;
+  const selectionStyle = ((flags >>> STYLE_V2_REV2_FLAG.SELECTION_STYLE_SHIFT) & 1) !== 0;
+  const textGradientPresent = ((flags >>> STYLE_V2_REV2_FLAG.TEXT_GRADIENT_SHIFT) & 1) !== 0;
+  const radiusPercent = (flags >>> STYLE_V2_REV2_FLAG.RADIUS_PERCENT_SHIFT) & STYLE_V2_REV2_FLAG.RADIUS_PERCENT_MASK;
+  const outlineWidthPresent = ((flags >>> STYLE_V2_REV2_FLAG.OUTLINE_WIDTH_PRESENT_SHIFT) & 1) !== 0;
+  const textGradientRef = words[STYLE_V2_REV2_WORD.EXTRAS_REF] >>> 0;
+  if (textGradientPresent !== (textGradientRef !== 0)) {
+    throw new StyleRecordV2DecodeError(
+      'ExtrasRefMismatch',
+      `rev2 textGradient presence bit (${textGradientPresent}) must match word ${STYLE_V2_REV2_WORD.EXTRAS_REF} (0x${textGradientRef.toString(16)})`,
+      STYLE_V2_REV2_WORD.EXTRAS_REF,
+      textGradientRef,
+      'textGradient',
+    );
+  }
+  if (opts.gradientRegistrySize !== null && textGradientRef > opts.gradientRegistrySize) {
+    throw new StyleRecordV2DecodeError(
+      'GradientRefOutOfRange',
+      `rev2 textGradientRef ${textGradientRef} at word ${STYLE_V2_REV2_WORD.EXTRAS_REF} exceeds registry size ${opts.gradientRegistrySize}`,
+      STYLE_V2_REV2_WORD.EXTRAS_REF,
+      textGradientRef,
+      'textGradientRef',
+    );
+  }
+  return {
+    extrasFlags: flags,
+    mixBlendMode,
+    mixBlendModeKeyword: mixBlendMode === 0 ? null : REV2_BLEND_KEYWORDS[mixBlendMode],
+    isolation,
+    isolationKeyword: isolation === 0 ? null : REV2_ISOLATION_KEYWORDS[isolation],
+    textDecoration: Object.freeze({
+      bits: textDecorationBits,
+      underline: (textDecorationBits & STYLE_V2_REV2_TEXT_DECORATION.underline) !== 0,
+      lineThrough: (textDecorationBits & STYLE_V2_REV2_TEXT_DECORATION.lineThrough) !== 0,
+      keyword: textDecorationKeywordFromBits(textDecorationBits),
+    }),
+    selectionStyle,
+    textGradientRef,
+    radiusPercent,
+    outlineStyle,
+    outlineStyleKeyword: outlineStyle === 0 ? null : REV2_OUTLINE_STYLE_KEYWORDS[outlineStyle],
+    outlineWidthPresent,
+  };
 }

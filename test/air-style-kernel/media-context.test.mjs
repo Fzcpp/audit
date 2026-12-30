@@ -691,7 +691,7 @@ test('M248 AST1 decoder fails closed on invalid media words, bad aspect ratios, 
     ['aspect +Infinity', (v) => v.setFloat64(64, Number.POSITIVE_INFINITY, true), 104],
     ['aspect -Infinity', (v) => v.setFloat64(64, Number.NEGATIVE_INFINITY, true), 104],
     ['aspect -1', (v) => v.setFloat64(64, -1, true), 104],
-    ['unknown header flag bit4', (v) => v.setUint32(36, v.getUint32(36, true) | (1 << 4), true), 107],
+    ['unknown header flag bit5', (v) => v.setUint32(36, v.getUint32(36, true) | (1 << 5), true), 107],
     ['unknown header flag bit31', (v) => v.setUint32(36, v.getUint32(36, true) | (1 << 31), true), 107],
   ];
   for (const [label, mutate, expected] of cases) {

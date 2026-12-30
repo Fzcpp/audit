@@ -320,6 +320,23 @@ pub(crate) struct ComputedEntry {
     pub animation_style: Option<AnimationStyle>,
     pub record: LegacyRecord,
     pub error: Option<NodeError>,
+    /// M369 W3.5 S4b: rev2 extras-only pack (words 126/127), computed in the
+    /// cascade from the same effective map the emitter/JS oracle read.
+    pub extras_rev2: ExtrasRev2,
+    /// True when this row is a `::selection` pseudo style (rev2 word 126
+    /// selectionStyle bit; kept native outside rev2 by the fail-closed gate).
+    pub is_selection_pseudo: bool,
+}
+
+/// Rev2 extras-only slot payload (mirrors JS `packStyleRecordV2Rev2Extras`).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ExtrasRev2 {
+    /// Word 126 packed flags (0 = no extras slots in use).
+    pub flags: u32,
+    /// Word 127 1-based gradients row id for an explicit `text-gradient`.
+    pub text_gradient_ref: u32,
+    /// Parsed explicit `text-gradient` (interned by the emitter when set).
+    pub text_gradient: Option<values::Gradient>,
 }
 
 impl Default for ComputedEntry {
@@ -356,6 +373,8 @@ impl Default for ComputedEntry {
             animation_style: None,
             record: LegacyRecord::new(),
             error: None,
+            extras_rev2: ExtrasRev2::default(),
+            is_selection_pseudo: false,
         }
     }
 }
@@ -814,50 +833,65 @@ fn is_valid_text_decoration_value(low: &str) -> bool {
 /// the UST1 side tables. The kernel cannot represent them, so a valid
 /// non-default effective value fails the row closed with
 /// `NODE_ERR_UNSUPPORTED` instead of silently dropping it (M309).
-fn extras_only_unsupported(effective: &BTreeMap<String, String>) -> bool {
-    if let Some(raw) = effective.get("mix-blend-mode") {
-        let low = trim_ws(raw).to_lowercase();
-        if !low.is_empty() && low != "normal" {
-            return true;
+///
+/// M369 W3.5 S4b: under schema rev 2 the seven extras-only fields
+/// (`mix-blend-mode`, `isolation`, `text-decoration`, `outline*`,
+/// percentage `border-radius`, `text-gradient`, `::selection`) are carried
+/// by the rev2 words 126/127 payload (`emit::rev2_extras`), so their
+/// fail-closed gate is lifted. `background-clip: text` stays outside the rev2
+/// payload and keeps failing closed in every schema rev.
+fn extras_only_unsupported(effective: &BTreeMap<String, String>, schema_rev: u32) -> bool {
+    if schema_rev < STYLE_SCHEMA_REV_2 {
+        if let Some(raw) = effective.get("mix-blend-mode") {
+            let low = trim_ws(raw).to_lowercase();
+            if !low.is_empty() && low != "normal" {
+                return true;
+            }
         }
-    }
-    if let Some(raw) = effective.get("isolation") {
-        if trim_ws(raw).to_lowercase() == "isolate" {
-            return true;
+        if let Some(raw) = effective.get("isolation") {
+            if trim_ws(raw).to_lowercase() == "isolate" {
+                return true;
+            }
         }
-    }
-    if let Some(raw) = effective.get("text-decoration") {
-        let low = trim_ws(raw).to_lowercase();
-        if !low.is_empty() && low != "none" {
-            return true;
+        if let Some(raw) = effective.get("text-decoration") {
+            let low = trim_ws(raw).to_lowercase();
+            if !low.is_empty() && low != "none" {
+                return true;
+            }
         }
-    }
-    if let Some(raw) = effective.get("outline") {
-        let low = trim_ws(raw).to_lowercase();
-        if !low.is_empty() && low != "none" {
-            return true;
+        if let Some(raw) = effective.get("outline") {
+            let low = trim_ws(raw).to_lowercase();
+            if !low.is_empty() && low != "none" {
+                return true;
+            }
         }
-    }
-    if let Some(raw) = effective.get("outline-style") {
-        let low = trim_ws(raw).to_lowercase();
-        if !low.is_empty() && low != "none" && low != "hidden" {
-            return true;
+        if let Some(raw) = effective.get("outline-style") {
+            let low = trim_ws(raw).to_lowercase();
+            if !low.is_empty() && low != "none" && low != "hidden" {
+                return true;
+            }
         }
-    }
-    if let Some(raw) = effective.get("outline-width") {
-        let low = trim_ws(raw).to_lowercase();
-        if !low.is_empty() && low != "0" && low != "0px" && low != "none" {
-            return true;
+        if let Some(raw) = effective.get("outline-width") {
+            let low = trim_ws(raw).to_lowercase();
+            if !low.is_empty() && low != "0" && low != "0px" && low != "none" {
+                return true;
+            }
         }
-    }
-    for prop in [
-        "border-top-left-radius",
-        "border-top-right-radius",
-        "border-bottom-right-radius",
-        "border-bottom-left-radius",
-    ] {
-        if let Some(raw) = effective.get(prop) {
-            if raw.contains('%') {
+        for prop in [
+            "border-top-left-radius",
+            "border-top-right-radius",
+            "border-bottom-right-radius",
+            "border-bottom-left-radius",
+        ] {
+            if let Some(raw) = effective.get(prop) {
+                if raw.contains('%') {
+                    return true;
+                }
+            }
+        }
+        if let Some(raw) = effective.get("text-gradient") {
+            let low = trim_ws(raw).to_lowercase();
+            if !low.is_empty() && low != "none" {
                 return true;
             }
         }
@@ -870,13 +904,120 @@ fn extras_only_unsupported(effective: &BTreeMap<String, String>) -> bool {
             return true;
         }
     }
+    false
+}
+
+/// Rev2 outline width token classification (`thin`/`medium`/`thick` count as
+/// a declared width; positive px lengths count; zero/invalid do not).
+fn rev2_outline_token_width(token: &str) -> Option<bool> {
+    match token {
+        "thin" | "medium" | "thick" => Some(true),
+        _ => match parse_length(token) {
+            Some(len) if len.unit == LenUnit::Px && len.value.is_finite() => Some(len.value > 0.0),
+            _ => None,
+        },
+    }
+}
+
+/// Rev2 outline style + width-present markers from the raw effective
+/// `outline` / `outline-style` / `outline-width` strings (mirrors JS
+/// `rev2OutlineFromRaw`).
+fn rev2_outline_markers(effective: &BTreeMap<String, String>) -> (u32, bool) {
+    let mut style = 0u32;
+    let mut width_present = false;
+    if let Some(raw) = effective.get("outline") {
+        let low = trim_ws(raw).to_lowercase();
+        for tok in low.split_whitespace() {
+            if tok == "none" || tok == "hidden" {
+                style = 0;
+                continue;
+            }
+            if let Some(code) = crate::rev1::outline_style_code(tok) {
+                style = code;
+                continue;
+            }
+            if let Some(width) = rev2_outline_token_width(tok) {
+                width_present = width;
+            }
+        }
+    }
+    if let Some(raw) = effective.get("outline-style") {
+        let low = trim_ws(raw).to_lowercase();
+        if !low.is_empty() {
+            style = crate::rev1::outline_style_code(&low).unwrap_or(0);
+        }
+    }
+    if let Some(raw) = effective.get("outline-width") {
+        let low = trim_ws(raw).to_lowercase();
+        if !low.is_empty() {
+            width_present = rev2_outline_token_width(&low) == Some(true);
+        }
+    }
+    if style > OUTLINE_STYLE_MAX {
+        style = 0;
+    }
+    (style, width_present)
+}
+
+/// Pack the rev2 words 126/127 payload from the effective map (mirrors JS
+/// `packStyleRecordV2Rev2Extras`). Returns `ExtrasRev2` with `text_gradient`
+/// parsed (its row ref is assigned by the emitter during interning).
+fn pack_extras_rev2(effective: &BTreeMap<String, String>, current_color: Color) -> ExtrasRev2 {
+    let mut flags = 0u32;
+    if let Some(raw) = effective.get("mix-blend-mode") {
+        let low = trim_ws(raw).to_lowercase();
+        if let Some(code) = crate::rev1::mix_blend_mode_code(&low) {
+            flags |= (code & EXTRAS_MIX_BLEND_MASK) << EXTRAS_MIX_BLEND_SHIFT;
+        }
+    }
+    if let Some(raw) = effective.get("isolation") {
+        let low = trim_ws(raw).to_lowercase();
+        let code = crate::rev1::isolation_code(&low);
+        flags |= (code & EXTRAS_ISOLATION_MASK) << EXTRAS_ISOLATION_SHIFT;
+    }
+    if let Some(raw) = effective.get("text-decoration") {
+        let low = trim_ws(raw).to_lowercase();
+        let bits = crate::rev1::text_decoration_bits(&low);
+        flags |= (bits & EXTRAS_TEXT_DECORATION_MASK) << EXTRAS_TEXT_DECORATION_SHIFT;
+    }
+    let mut radius_percent = 0u32;
+    for (bit, prop) in [
+        (RADIUS_PERCENT_TOP_LEFT, "border-top-left-radius"),
+        (RADIUS_PERCENT_TOP_RIGHT, "border-top-right-radius"),
+        (RADIUS_PERCENT_BOTTOM_RIGHT, "border-bottom-right-radius"),
+        (RADIUS_PERCENT_BOTTOM_LEFT, "border-bottom-left-radius"),
+    ] {
+        if let Some(raw) = effective.get(prop) {
+            if raw.contains('%') {
+                radius_percent |= bit;
+            }
+        }
+    }
+    flags |= (radius_percent & EXTRAS_RADIUS_PERCENT_MASK) << EXTRAS_RADIUS_PERCENT_SHIFT;
+    let (outline_style, outline_width_present) = rev2_outline_markers(effective);
+    flags |= (outline_style & EXTRAS_OUTLINE_STYLE_MASK) << EXTRAS_OUTLINE_STYLE_SHIFT;
+    if outline_width_present {
+        flags |= EXTRAS_OUTLINE_WIDTH_PRESENT_BIT;
+    }
+    let mut text_gradient = None;
     if let Some(raw) = effective.get("text-gradient") {
         let low = trim_ws(raw).to_lowercase();
         if !low.is_empty() && low != "none" {
-            return true;
+            if let Some(parsed) = values::parse_gradient(raw, Some(current_color)) {
+                if !parsed.stops.is_empty() {
+                    text_gradient = Some(parsed);
+                }
+            }
         }
     }
-    false
+    if text_gradient.is_some() {
+        flags |= EXTRAS_TEXT_GRADIENT_BIT;
+    }
+    ExtrasRev2 {
+        flags,
+        text_gradient_ref: 0,
+        text_gradient,
+    }
 }
 
 fn is_valid_side_value(prop: &str, text: &str, opts: &FilterOpts) -> bool {
@@ -2767,13 +2908,20 @@ fn resolve_node(input: ResolveNodeInput<'_, '_>) -> Option<ComputedEntry> {
     }
 
     entry.record = rec;
+    entry.is_selection_pseudo =
+        matches!(source, PseudoSource::Pseudo { name, .. } if name == "::selection");
+    if tree.schema_rev >= STYLE_SCHEMA_REV_2 {
+        entry.extras_rev2 = pack_extras_rev2(&entry.effective, entry.color);
+    }
     if unsupported_value {
         entry.error = Some(NodeError::unsupported());
     }
-    if extras_only_unsupported(&effective) {
+    if extras_only_unsupported(&effective, tree.schema_rev) {
         entry.error = Some(NodeError::unsupported());
     }
-    if matches!(source, PseudoSource::Pseudo { name, .. } if name == "::selection") {
+    if tree.schema_rev < STYLE_SCHEMA_REV_2
+        && matches!(source, PseudoSource::Pseudo { name, .. } if name == "::selection")
+    {
         entry.error = Some(NodeError::unsupported());
     }
     if matches!(source, PseudoSource::Pseudo { .. }) {
@@ -3043,6 +3191,7 @@ mod tests {
             let opts = ValidateOptions {
                 font_chain_registry_size: Some(0),
                 expected_transform_pct_flags: expected,
+                gradient_registry_size: None,
             };
             let out = validate_style_record(b, &opts).expect("emitted rev1 record must validate");
             assert_eq!(out.schema_rev, 1);

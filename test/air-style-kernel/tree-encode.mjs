@@ -95,6 +95,10 @@ export const TREE_FLAG_SAFE_AREA_INSETS = 1 << 2;
 // normalizeViewport defaults. Mirrors `TREE_FLAG_MEDIA_CONTEXT` in
 // crates/audit-style-kernel/src/tree.rs.
 export const TREE_FLAG_MEDIA_CONTEXT = 1 << 3;
+// M369 W3.5 S4b: header flag bit4 opts into StyleRecord v2 schema rev 2
+// (rev1 payload words 120..125 + extras pack words 126/127). Mirrors
+// `TREE_FLAG_SCHEMA_REV2` in crates/audit-style-kernel/src/tree.rs.
+export const TREE_FLAG_SCHEMA_REV2 = 1 << 4;
 
 const MEDIA_POINTER_CODES = Object.freeze({ unset: 0, fine: 1, coarse: 2, none: 3 });
 const MEDIA_HOVER_CODES = Object.freeze({ unset: 0, hover: 1, none: 2 });
@@ -309,8 +313,8 @@ export function encodeTree(root, options) {
   const vp = options.viewport || { width: 0, height: 0 };
   const defaultFontSize = options.defaultFontSize === undefined ? 16 : options.defaultFontSize;
   const schemaRev = options.schemaRev === undefined ? 0 : options.schemaRev;
-  if (schemaRev !== 0 && schemaRev !== 1) {
-    throw new RangeError(`encodeTree: schemaRev must be 0 or 1, got ${String(options.schemaRev)}`);
+  if (schemaRev !== 0 && schemaRev !== 1 && schemaRev !== 2) {
+    throw new RangeError(`encodeTree: schemaRev must be 0, 1 or 2, got ${String(options.schemaRev)}`);
   }
   let safeArea = null;
   if (options.safeAreaInsets !== undefined && options.safeAreaInsets !== null) {
@@ -348,6 +352,7 @@ export function encodeTree(root, options) {
   }
   const flags = (options.uaDefaults === false ? 0 : TREE_FLAG_UA_DEFAULTS)
     | (schemaRev === 1 ? TREE_FLAG_SCHEMA_REV1 : 0)
+    | (schemaRev === 2 ? TREE_FLAG_SCHEMA_REV1 | TREE_FLAG_SCHEMA_REV2 : 0)
     | (safeArea !== null ? TREE_FLAG_SAFE_AREA_INSETS : 0)
     | (mediaBlock !== null ? TREE_FLAG_MEDIA_CONTEXT : 0);
   const entries = collectNodes(root);

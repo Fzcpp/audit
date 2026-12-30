@@ -1267,8 +1267,11 @@ node --test test/air-style-kernel/*.test.mjs
     `pseudo-elements.mjs` can switch `pseudoContentFor` to kernel rows once
     exposed; `audit-core` dist rebuilds pick up the always-on content/counter
     validation (and optionally the default-off `content-info` feature).
-- wasm artifact: `dist/audit_style_kernel.wasm` (M309 rebuild: extras-only
-  fail-closed; 696,542 B, sha256
+- wasm artifact: `dist/audit_style_kernel.wasm` (M369 W3.5 S4b rebuild:
+  StyleRecord v2 schema rev 2 words 126/127 extras-only slots + opt-in AST1
+  `TREE_FLAG_SCHEMA_REV2`; 701,849 B, sha256
+  `2d789f57d8e9829870fe55308f29cdc73417a581425e60586cc35bc5b6d749b9`; M309
+  provenance: extras-only fail-closed; 696,542 B, sha256
   `59f9cfee54c06378eb5954fb0a3fdc0c117a9e3f285aa8f637b20c57cb75ed98`;
   M272 r1 provenance: 693,110 B, sha256
   `3e63d10fa40db1029d865f968ca5d8700ee7cd51dc6b15172cbc2a3b54a506f7`;
@@ -1297,8 +1300,10 @@ node --test test/air-style-kernel/*.test.mjs
   `59f9cfee54c06378eb5954fb0a3fdc0c117a9e3f285aa8f637b20c57cb75ed98`;
   M272 r1: identical 693,110 B artifact / sha256
   `3e63d10fa40db1029d865f968ca5d8700ee7cd51dc6b15172cbc2a3b54a506f7`).
-- `abi-v3` wasm artifact: `dist-v3/audit_style_kernel.wasm` (M309 feature
-  build, `--features abi-v3`): 703,153 B, sha256
+- `abi-v3` wasm artifact: `dist-v3/audit_style_kernel.wasm` (M369 feature
+  build, `--features abi-v3`): 708,460 B, sha256
+  `0d22de8f02dc0332a705bdaa6d693574de6b1b5c602c48a783c90c3361f4249c`;
+  M309 provenance: 703,153 B, sha256
   `220611d0c386d96c555d7495e0be58cfc963e7591777b66a98c76cc9b8d6c26e`, 0
   imports, 20 exports (`memory`, 17 `air_style_*`, `__data_end`,
   `__heap_base`); a clean temp `CARGO_TARGET_DIR` rebuild is byte-identical;
@@ -1316,7 +1321,9 @@ node --test test/air-style-kernel/*.test.mjs
   standalone; core v2 stays 156 functions / 159 exports because
   `audit-style-kernel/abi-v3` is not enabled by core `abi-v2`).
 - `content-info` wasm artifact: `dist-content/audit_style_kernel.wasm`
-  (`--features content-info`, M309): 722,038 B, sha256
+  (`--features content-info`, M369): 727,353 B, sha256
+  `a1ac0d0ced3a93a38fdc2ffca5b64e929b9f22465529f77a474b8e9fc909bc93`;
+  M309 provenance: 722,038 B, sha256
   `da58a3c162d59c101030f35efd6f5347604d5304c7349f6850b4a1ceddda60c5`, 0
   imports, 21 exports (`memory`, 18 `air_style_*` = 15 default +
   `air_style_content_count` / `air_style_content_ptr` /
@@ -1329,7 +1336,9 @@ node --test test/air-style-kernel/*.test.mjs
   sha256 `4f94d1a4344e50e5379ee93b525394c907d99e9c1397b2f29b72c4389f539ce8`.
 - `abi-v3 + content-info` wasm artifact:
   `dist-content-v3/audit_style_kernel.wasm` (`--features abi-v3,content-info`,
-  M309): 728,647 B, sha256
+  M369): 733,954 B, sha256
+  `692afdfd700b71a754ae3f97da14eeb4b0608e7530255bf65026ad000375457a`;
+  M309 provenance: 728,647 B, sha256
   `4b18601fec8f5a369e62ae33429ac91975bebab50d9e42903065144b37bb9638`, 0
   imports, 23 exports (`memory`, 20 `air_style_*`, `__data_end`,
   `__heap_base`); a clean temp `CARGO_TARGET_DIR` rebuild is byte-identical;

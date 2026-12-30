@@ -58,12 +58,14 @@ import {
 } from '../../src/air-contracts/style-contract.mjs';
 import {
   STYLE_RECORD_V2_SCHEMA_REV_V1,
+  STYLE_RECORD_V2_SCHEMA_REV_V2,
   STYLE_V2_ENUM,
   STYLE_V2_KIND,
   STYLE_V2_REV1_DISPLAY_OVERRIDE,
   STYLE_V2_REV1_RESERVED_WORDS,
   STYLE_V2_REV1_TRANSFORM_PCT,
   STYLE_V2_REV1_WORD,
+  STYLE_V2_REV2_WORD,
   STYLE_V2_SIDE_REF,
   STYLE_V2_UNIT,
   STYLE_V2_WORD,
@@ -2493,6 +2495,22 @@ test('M1468 emitter module API: buildStyleRecordV2FromResolved + emitStyleRecord
       },
       textOverflow: entry.effective.get('text-overflow'),
       verticalAlign: entry.effective.get('vertical-align'),
+      extrasRev2: {
+        mixBlendMode: entry.effective.get('mix-blend-mode'),
+        isolation: entry.effective.get('isolation'),
+        textDecoration: entry.effective.get('text-decoration'),
+        selectionStyle: false,
+        textGradient: entry.effective.get('text-gradient'),
+        radiusCorners: [
+          entry.effective.get('border-top-left-radius'),
+          entry.effective.get('border-top-right-radius'),
+          entry.effective.get('border-bottom-right-radius'),
+          entry.effective.get('border-bottom-left-radius'),
+        ],
+        outline: entry.effective.get('outline'),
+        outlineStyle: entry.effective.get('outline-style'),
+        outlineWidth: entry.effective.get('outline-width'),
+      },
     };
     const direct = buildStyleRecordV2FromResolved(resolvedSnapshot, contextC);
     assert.deepEqual(direct, viaMethod, 'buildStyleRecordV2FromResolved must agree with emitStyleRecordV2ForNode');
@@ -2635,12 +2653,23 @@ test('M1468 Rust typed_style_v2 cross-check: emitted word indices and semantics 
   const byClass = new Map(elements.map((node) => [node.className.split(/\s+/)[0], node]));
   for (const node of elements) {
     const words = records.get(node);
-    assert.equal(words[STYLE_V2_WORD.SCHEMA_REV], STYLE_RECORD_V2_SCHEMA_REV_V1);
-    for (const word of STYLE_V2_REV1_RESERVED_WORDS) assert.equal(words[word], 0, `reserved word ${word}`);
+    // M369: a record using rev2 extras slots (words 126/127 non-zero) carries
+    // schema rev 2; every other record stays byte-identical schema rev 1.
+    const usesRev2 = words[STYLE_V2_REV2_WORD.EXTRAS_FLAGS] !== 0 || words[STYLE_V2_REV2_WORD.EXTRAS_REF] !== 0;
+    assert.equal(
+      words[STYLE_V2_WORD.SCHEMA_REV],
+      usesRev2 ? STYLE_RECORD_V2_SCHEMA_REV_V2 : STYLE_RECORD_V2_SCHEMA_REV_V1,
+    );
+    if (!usesRev2) {
+      for (const word of STYLE_V2_REV1_RESERVED_WORDS) assert.equal(words[word], 0, `reserved word ${word}`);
+    }
     const expectedFlags = expectedTransformPctFlagsFor(words, context.tables.transforms);
     assert.equal(words[STYLE_V2_REV1_WORD.TRANSFORM_PCT_FLAGS], expectedFlags, 'transformPctFlags derives from transforms row');
-    const decoded = decodeStyleRecordV2Strict(words, { expectedTransformPctFlags: expectedFlags });
-    assert.equal(decoded.schemaRev, STYLE_RECORD_V2_SCHEMA_REV_V1);
+    const decoded = decodeStyleRecordV2Strict(words, {
+      expectedTransformPctFlags: expectedFlags,
+      gradientRegistrySize: context.tables.gradients.length,
+    });
+    assert.equal(decoded.schemaRev, words[STYLE_V2_WORD.SCHEMA_REV]);
     assert.equal(words[STYLE_V2_REV1_WORD.FONT_CHAIN_ID], 0, 'fontChainId placeholder');
     for (const word of f32Slots) {
       assert.equal(Number.isFinite(words[word]), true, `layout f32 payload bits at word ${word}`);
@@ -2680,15 +2709,22 @@ test('M1468 manifest/emitter guard: encoder leaves paint/ref/reserved words unto
   assert.equal(marginAll[STYLE_V2_PAINT_WORD.VISIBILITY], VISIBILITY.HIDDEN);
   assert.equal(marginAll[STYLE_V2_PAINT_WORD.POINTER_EVENTS], POINTER_EVENTS.NONE);
   assert.equal(marginAll[STYLE_V2_PAINT_WORD.TEXT_TRANSFORM], TEXT_TRANSFORM.UPPERCASE);
-  assert.equal(marginAll[STYLE_V2_WORD.SCHEMA_REV], STYLE_RECORD_V2_SCHEMA_REV_V1);
+  // margin-all declares a percentage border radius -> rev2 extras slot used;
+  // its rev1 payload words 120..125 still carry the exact rev1 values.
+  assert.equal(marginAll[STYLE_V2_WORD.SCHEMA_REV], STYLE_RECORD_V2_SCHEMA_REV_V2);
+  assert.notEqual(marginAll[STYLE_V2_REV2_WORD.EXTRAS_FLAGS] & (0xf << 11), 0, 'radiusPercent slot set');
+  assert.equal(marginAll[STYLE_V2_REV2_WORD.EXTRAS_REF], 0);
   assert.equal(marginAll[STYLE_V2_REV1_WORD.DISPLAY_OVERRIDE], STYLE_V2_REV1_DISPLAY_OVERRIDE.block);
   assert.equal(marginAll[STYLE_V2_REV1_WORD.TEXT_OVERFLOW], 0);
   assert.equal(marginAll[STYLE_V2_REV1_WORD.VERTICAL_ALIGN_UNIT], 0);
   assert.equal(marginAll[STYLE_V2_REV1_WORD.VERTICAL_ALIGN_VALUE], 0);
   assert.equal(marginAll[STYLE_V2_REV1_WORD.FONT_CHAIN_ID], 0);
   assert.equal(marginAll[STYLE_V2_REV1_WORD.TRANSFORM_PCT_FLAGS], 0);
+  // A rev1-only record keeps words 126..127 zero.
+  const rev1Only = elements.map((n) => records.get(n)).find((w) => w[0] === STYLE_RECORD_V2_SCHEMA_REV_V1);
+  assert.ok(rev1Only, 'corpus has at least one rev1 record');
   for (const word of STYLE_V2_REV1_RESERVED_WORDS) {
-    assert.equal(marginAll[word], 0, `rev1 reserved word ${word} stays 0`);
+    assert.equal(rev1Only[word], 0, `rev1 reserved word ${word} stays 0`);
   }
 });
 

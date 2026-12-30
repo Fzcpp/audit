@@ -141,7 +141,9 @@ the plan interns no stops). The parity harness maps a 0-based JS
      enum 14 — see "Visibility hidden / collapse (M346 KG-vis)"),
    - paint colors (words 89..92 background, 93..96 color, 97..100 border),
    - corner radii (words 101..104, numeric px).
-   Words 120..127 must be 0. Word 108 is the gradient side-ref id (item 2b)
+   Words 120..127 must be 0 for rev0 rows (under `abi-v3` rev1/rev2 rows are
+   accepted per "StyleRecord v2 schema rev 1 / rev 2 under `abi-v3`"). Word
+   108 is the gradient side-ref id (item 2b)
    and word 110 the transform side-ref id (item 2c); both use the same 0 /
    `0xffffffff` (`AUX_NONE`) = none convention. SideRef words 109 and 111..119
    non-zero are recorded as `side_ref_feature` and fail closed (status 3,
@@ -1357,17 +1359,53 @@ segment paths are covered by Rust tests that publish synthetic segments
 through `audit_arena::handoff::publish` on the test thread; the JS suite
 covers the export surface, invalid-id/handle negatives and rev1.
 
-### StyleRecord v2 schema rev 1 under `abi-v3`
+### StyleRecord v2 schema rev 1 / rev 2 under `abi-v3`
 
 `abi-v3` builds accept StyleRecord v2 rows with schema rev 1 (word 0 = 1, the
 M112 extension payload in words 120..125) in both `decode_style` and
 `decode_z_index`. Rev 0 rows keep the legacy rule (words 120..127 all zero);
-rev 1 rows require reserved words 126/127 to be zero; schema rev >= 2 fails
+rev 1 rows require reserved words 126/127 to be zero. Schema rev 3+ fails
 closed as `STATUS_PROTOCOL_ERROR` `style-record-invalid`. The rev1 payload
 words are not consumed by this slice (no silent reinterpretation; layout
 fields such as `displayOverride` do not change render output), and
 `abi-v2`-only / feature-off builds keep rejecting any non-zero schema rev
 byte-identically.
+
+M369 (W3.5 S4b) adds schema rev 2 under `abi-v3`: word 0 = 2 keeps the exact
+rev1 payload in words 120..125 and uses reserved words 126/127 for the
+extras-only slots (`crates/audit-style-kernel/src/rev1.rs`,
+`src/air-contracts/style-record-v2.mjs`):
+
+- word 126 `extrasFlags` (packed, bits 20..31 reserved zero):
+  - bits 0..4 `mixBlendMode` code (0 normal/unset, 1 multiply .. 15
+    luminosity, 16 plus-lighter; mirrors `BLEND_CODE_*`);
+  - bits 5..6 `isolation` code (0 auto/unset, 1 isolate);
+  - bits 7..8 `textDecoration` line bits (bit 7 underline, bit 8
+    line-through);
+  - bit 9 `selectionStyle` present (`::selection` style row);
+  - bit 10 `textGradient` present (must equal word 127 != 0);
+  - bits 11..14 `radiusPercent` per-corner mask (TL/TR/BR/BL);
+  - bits 15..18 `outlineStyle` code (0 none/unset, 1 auto, 2 dotted,
+    3 dashed, 4 solid, 5 double, 6 groove, 7 ridge, 8 inset, 9 outset);
+  - bit 19 `outlineWidthPresent`.
+- word 127 `textGradientRef`: 1-based gradients side-table row id of an
+  explicit `text-gradient` declaration (0 = none).
+
+Provenance (M369, 2026-12-30): committed feature-off
+`dist/audit_render_plan_kernel.wasm` rebuilt from this tree: 165,900 B, sha256
+`55eb42490083ecb4998b962d5101765d066b405d86787d8ec494b8f8013703f6`,
+0 imports, 43 functions / 46 exports (size/sha are provenance only).
+
+Rev 2 rows fail closed as `STATUS_PROTOCOL_ERROR` on reserved bits 20..31,
+`mixBlendMode` > 16, `isolation` > 1, `outlineStyle` > 9, or a textGradient
+presence/ref mismatch. `decode_style` surfaces the decoded slots on
+`DecodedStyle` (`mix_blend_mode`, `isolation`, `text_decoration_bits`,
+`selection_style`, `text_gradient_ref`, `radius_percent`, `outline_style`,
+`outline_width_present`; zero/false for rev0/rev1) without changing plan
+output for rev0/rev1 rows. Rev 0/rev 1 acceptance and byte-identical plan
+output are unchanged. Out-of-scope test files that still assert "schema rev 2
+rejected" (`tests/handoff.rs`, `tests/plan_slice.rs`, `tests/fuzz_property.rs`
+under `--features abi-v3`/`abi-v5`) are the known migration follow-up.
 
 ### Export surface / embedding under `abi-v3`
 
