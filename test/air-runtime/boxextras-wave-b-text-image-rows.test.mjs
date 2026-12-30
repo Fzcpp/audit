@@ -559,29 +559,87 @@ test('M184 row-owned fields stop reading their extras properties after the consi
     });
     return { proxy, reads };
   };
-  // The mixed v2 path reads each owned property only during the consistency
-  // cross-check; the merge layer adds zero reads for row-owned fields. The
-  // legacy path does a single merge normalizeBoxExtras pass, so the two read
-  // profiles must match exactly (a merge re-read would double the counts).
+  // M184 row-owned field sets: images (word 119) owns objectFit/objectPosition;
+  // textExtras (word 117) owns stroke/fill/variant and the typography keywords.
+  const IMAGES_ROW_KEYS = new Set(['objectFit', 'objectPosition']);
+  const rowPresence = (words) => {
+    const imagesPresent = (words[SIDE_TABLE_REF_WORD.images] >>> 0) !== 0;
+    const textExtrasPresent = (words[SIDE_TABLE_REF_WORD.textExtras] >>> 0) !== 0;
+    const present = new Set();
+    const absent = new Set();
+    for (const key of OWNED_KEYS) {
+      const ownedByPresentRow = IMAGES_ROW_KEYS.has(key) ? imagesPresent : textExtrasPresent;
+      (ownedByPresentRow ? present : absent).add(key);
+    }
+    return { present, absent };
+  };
+  // M255 word-119 policy: a node without object-fit/object-position carries no
+  // images row (word 0), while both fixture nodes carry textExtras rows.
+  const coverRows = rowPresence(scene.imgCover.styleRecordV2);
+  const styledRows = rowPresence(scene.styled.styleRecordV2);
+  assert.equal(coverRows.absent.size, 0, 'imgCover: images and textExtras rows are both present');
+  assert.deepEqual(
+    [...styledRows.present].sort(),
+    OWNED_KEYS.filter((key) => !IMAGES_ROW_KEYS.has(key)).sort(),
+    'styled: textExtras row owns the stroke/fill/variant and typography fields',
+  );
+  assert.deepEqual(
+    [...styledRows.absent].sort(),
+    ['objectFit', 'objectPosition'],
+    'styled: absent images row leaves object-fit fields on the extras fallback',
+  );
+
+  // For a field owned by a present+decoded row, the mixed v2 path reads the
+  // extras property only during the consistency cross-check, so its per-field
+  // read count matches the legacy single-pass count exactly (a merge re-read
+  // would double it). For a field whose row is absent (word 0), the consistency
+  // pass reads it and the merge fallback reads it again to supply the legacy
+  // extras value, so the mixed count is exactly twice the legacy count.
   for (const name of ['imgCover', 'styled']) {
     const node = scene[name];
     const record = res.styles.get(node);
+    const words = node.styleRecordV2;
+    const { present, absent } = rowPresence(words);
     const realExtras = resolver.getBoxExtras(node);
     const legacyCount = countedExtras(realExtras);
     const legacy = normalizeStyle(record, res.sideTables, legacyCount.proxy);
     const mixedCount = countedExtras(realExtras);
     const mixed = normalizeStyle(record, res.sideTables, mixedCount.proxy, {
-      styleRecordV2: node.styleRecordV2,
+      styleRecordV2: words,
       sideTablesV2: res.sideTablesV2,
     });
     assert.deepEqual(mixed, legacy, `${name}: counted extras still produce the legacy style`);
     assert.ok(hasV2Meta(mixed), `${name}: stamp accepted`);
     assert.ok(legacyCount.reads.size > 0, `${name}: legacy reads owned extras properties`);
-    assert.deepEqual(
-      [...mixedCount.reads.entries()].sort(),
-      [...legacyCount.reads.entries()].sort(),
-      `${name}: mixed read count equals the consistency-only count (no dead merge reads)`,
-    );
+    for (const key of OWNED_KEYS) {
+      const legacyReads = legacyCount.reads.get(key) || 0;
+      const mixedReads = mixedCount.reads.get(key) || 0;
+      assert.ok(legacyReads > 0, `${name}: legacy path reads ${key}`);
+      if (present.has(key)) {
+        assert.equal(
+          mixedReads,
+          legacyReads,
+          `${name}: ${key} owned by a present row reads only in the consistency pass`,
+        );
+      } else {
+        assert.equal(
+          mixedReads,
+          legacyReads * 2,
+          `${name}: ${key} absent row keeps the consistency pass plus the extras fallback merge`,
+        );
+      }
+    }
+    // Absent-row fallback contract: the styled node's object-fit fields have no
+    // images row, so both values must come from the legacy extras fallback.
+    if (absent.size > 0) {
+      assert.equal(words[SIDE_TABLE_REF_WORD.images] >>> 0, 0, `${name}: absent images row is word 0`);
+      assert.equal(mixed.objectFit, legacy.objectFit, `${name}: absent-row objectFit keeps the legacy fallback value`);
+      assert.equal(
+        mixed.objectPosition,
+        legacy.objectPosition,
+        `${name}: absent-row objectPosition keeps the legacy fallback value`,
+      );
+    }
 
     // Direct dead-read check: a fully skipped normalizeBoxExtras never touches
     // the owned properties at all.
