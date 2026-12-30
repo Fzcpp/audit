@@ -740,17 +740,32 @@ test('adapter transition registry matches the JS oracle registry across frames',
       node: nodeObj, pseudo: '', computed, transitionRecords, timeMs: frame.t, startMs: 0, animKernelAdapter: adapter,
     });
     assert.equal(adapterResult.runningCount, oracleResult.runningCount, `runningCount t=${frame.t}`);
-    // Kernel ABI exposes no started/retargeted/settled counters.
-    assert.equal(adapterResult.startedCount, 0);
-    assert.equal(adapterResult.retargetedCount, 0);
-    assert.equal(adapterResult.settledCount, 0);
-    // trackCount is derived from the sampled override fields; a discrete
-    // override that equals the after-change static value (e.g. border-style
-    // flipping onto the target at progress 0.5) is not distinguishable from
-    // "no override" in the output row, so the derived count can be lower.
+    // anim-v2 ANM1 metadata exposes the real started/retargeted/settled counters.
+    assert.equal(adapterResult.startedCount, oracleResult.startedCount, `startedCount t=${frame.t}`);
+    assert.equal(adapterResult.retargetedCount, oracleResult.retargetedCount, `retargetedCount t=${frame.t}`);
+    assert.equal(adapterResult.settledCount, oracleResult.settledCount, `settledCount t=${frame.t}`);
+    // trackCount comes from the ANM1 node record (active tracks after the visit)
+    // and overrideMask keeps discrete static-equal overrides, so it matches both
+    // the override keys and the JS oracle track count.
     const overrideKeys = adapterResult.overrides ? Object.keys(adapterResult.overrides).length : 0;
     assert.equal(adapterResult.trackCount, overrideKeys, `trackCount == override keys t=${frame.t}`);
-    assert.ok(adapterResult.trackCount <= oracleResult.trackCount, `trackCount t=${frame.t}: ${adapterResult.trackCount} > ${oracleResult.trackCount}`);
+    assert.equal(adapterResult.trackCount, oracleResult.trackCount, `trackCount == oracle t=${frame.t}: ${adapterResult.trackCount} vs ${oracleResult.trackCount}`);
+    // inspect().tracks comes from the ANM1 active track snapshots and matches the
+    // JS oracle registry tracks (property, timingFunction, timing, from/to).
+    const oracleInspected = oracleRegistry.inspect(nodeObj, '');
+    const adapterInspected = adapterRegistry.inspect(nodeObj, '');
+    assert.equal(adapterInspected.tracks.length, oracleInspected.tracks.length, `tracks length t=${frame.t}`);
+    for (let i = 0; i < adapterInspected.tracks.length; i += 1) {
+      const a = adapterInspected.tracks[i];
+      const o = oracleInspected.tracks[i];
+      assert.equal(a.property, o.property, `track[${i}] property t=${frame.t}`);
+      assert.equal(a.timingFunction, o.timingFunction, `track[${i}] timingFunction t=${frame.t}`);
+      assert.ok(Math.abs(a.startTimeMs - o.startTimeMs) <= 1e-9, `track[${i}] startTimeMs t=${frame.t}`);
+      assert.ok(Math.abs(a.durationMs - o.durationMs) <= 1e-6, `track[${i}] durationMs t=${frame.t}`);
+      assert.ok(Math.abs(a.delayMs - o.delayMs) <= 1e-6, `track[${i}] delayMs t=${frame.t}`);
+      assert.deepEqual(a.from, o.from, `track[${i}] from t=${frame.t}`);
+      assert.deepEqual(a.to, o.to, `track[${i}] to t=${frame.t}`);
+    }
     const oracleStyle = applyRegistryOverridesToStaticFields(staticFields, oracleResult.overrides);
     const adapterStyle = applyRegistryOverridesToStaticFields(staticFields, adapterResult.overrides);
     assertSampleMatches(assert, adapterStyle, oracleStyle, `registry parity t=${frame.t}`);
@@ -956,7 +971,18 @@ test('session lifecycle and kernel status errors map to typed adapter errors', (
   // invalid keyframes: offset out of range is rejected by our packer before the kernel
   expectError(() => session.setKeyframes(encodeKey1({ keyframes: [{ name: 'fade', frames: [{ offset: 2, declarations: { opacity: '0' } }] }] })),
     ANIM_KERNEL_ERROR.INVALID_KEYFRAMES, 'kernel rejects bad KEY1');
-  expectError(() => session.sample({ timeMs: 0, styleRows: [row], nodeRows: [node], flags: 4 }),
+  // anim-v2 core: sample flag bit2 (ANC1 context) is accepted with the default context.
+  const ctxSample = session.sample({ timeMs: 0, styleRows: [row], nodeRows: [node], flags: 4 });
+  assert.equal(ctxSample.status, 0);
+  assert.equal(ctxSample.flags, 4);
+  assert.equal(ctxSample.rows.length, 1);
+  assert.equal(ctxSample.metadata, null);
+  // anim-v2 core: sample flag bit3 appends the ANM1 metadata block.
+  const metaSample = session.sample({ timeMs: 0, styleRows: [row], nodeRows: [node], flags: 1 | 8 });
+  assert.equal(metaSample.metadata.nodeCount, 1);
+  assert.equal(metaSample.metadata.nodes[0].nodeId, 1);
+  // Unknown flag bits (4..31) stay rejected.
+  expectError(() => session.sample({ timeMs: 0, styleRows: [row], nodeRows: [node], flags: 16 }),
     ANIM_KERNEL_ERROR.INVALID_FLAGS, 'bad flags');
   expectError(() => session.sample({ timeMs: Number.NaN, styleRows: [row], nodeRows: [node], flags: 1 }),
     ANIM_KERNEL_ERROR.INVALID_TIME, 'non-finite time');
