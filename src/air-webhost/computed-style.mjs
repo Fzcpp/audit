@@ -1467,6 +1467,9 @@ function buildSnapshotValues(input) {
 
   const fontSize = record ? readStyleF32(record, STYLE_U32.FONT_SIZE) : fontSizeOf(entry, 16);
   const rootFontSize = rootFontSizeOf(entry, fontSize);
+  const parentFontSize = entry && entry.node && entry.node.parentNode && entry.node.parentNode
+    ? fontSizeOf(originEntry, 16)
+    : fontSize;
   const color = entry && entry.color && typeof entry.color === 'object'
     ? entry.color
     : (record
