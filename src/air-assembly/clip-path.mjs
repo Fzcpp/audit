@@ -154,18 +154,26 @@
  *     the extras record (mirroring `clipReferenceInsets`).
  *
  * M400 GEOM-1 kernel adapter (render kernel Cargo feature `abi-v8`, default
- * off): the module also carries an opt-in adapter over the render kernel's
- * `abi-v8` clip-path resolution slice (`air_render_set_clip_refbox` /
+ * off): the module also carries an adapter over the render kernel's `abi-v8`
+ * clip-path resolution slice (`air_render_set_clip_refbox` /
  * `air_render_clip_refbox_stride_u32` + the `air_render_*` build session).
- * Default off: `activeClipPathKernel` stays null and every helper above runs
- * its JS oracle body unchanged. `configureClipPathKernel(source)` feature-
- * detects the abi-v8 exports and installs the kernel-backed resolver;
- * `resolveClipPathForBox` then tries the kernel first and falls back to the
- * JS oracle body whenever the kernel surface is unavailable, the record is
- * outside the kernel's expressible subset (inherit, calc the UST1 length row
- * cannot carry, ellipse corner-keyword radii whose per-axis contract differs
- * from the kernel's single-hypot oracle, ...), or the kernel fails closed.
- * `clearClipPathKernel()` restores the pure-JS path.
+ * `configureClipPathKernel(source)` feature-detects the abi-v8 exports and
+ * installs the kernel-backed resolver; `resolveClipPathForBox` then tries the
+ * kernel first and falls back to the JS oracle body whenever the kernel
+ * surface is unavailable, the record is outside the kernel's expressible
+ * subset (inherit, calc the UST1 length row cannot carry, ellipse
+ * corner-keyword radii whose per-axis contract differs from the kernel's
+ * single-hypot oracle, ...), or the kernel returns a malformed / fail-closed
+ * output (validated by `sanitizeKernelClipShape`). `clearClipPathKernel()`
+ * restores the pure-JS path.
+ *
+ * M450: `src/air-assembly/assembly.mjs` calls `configureClipPathKernel` with
+ * the validated unified core binding when the core exposes the abi-v8 clip
+ * exports (dist-v5 / `CAP_RENDER_GEOM_CLIP`), so production clip resolution
+ * routes through the kernel; cores without the abi-v8 surface keep the JS
+ * oracle path, and the assembly clears the kernel it installed on dispose.
+ * The module-level `activeClipPathKernel` remains the opt-in override for
+ * callers that install an adapter directly.
  *
  * Pure JS, browser-safe: no Node builtins, no host globals.
  */
@@ -1060,6 +1068,96 @@ function convertResolvedEllipse(result, prepared, refBox) {
   return { type: 'ellipse', center, radiusX, radiusY };
 }
 
+function finiteKernelNumber(value) {
+  return typeof value === 'number' && Number.isFinite(value);
+}
+
+// Fail-closed validation of a kernel-produced resolved shape before it is
+// returned to callers. The built-in adapter already decodes validated rows;
+// this also guards prebuilt adapters and any malformed shape object so the
+// JS oracle body stays authoritative.
+function sanitizeKernelClipShape(shape) {
+  if (!shape || typeof shape !== 'object' || Array.isArray(shape)) return null;
+  const typeRes = safeGet(shape, 'type');
+  if (!typeRes.ok) return null;
+  const type = typeRes.value;
+  if (type === 'polygon') {
+    const fillRuleRes = safeGet(shape, 'fillRule');
+    if (!fillRuleRes.ok || (fillRuleRes.value !== 'nonzero' && fillRuleRes.value !== 'evenodd')) {
+      return null;
+    }
+    const pointsRes = safeGet(shape, 'points');
+    if (!pointsRes.ok || !safeIsArray(pointsRes.value)) return null;
+    const points = pointsRes.value;
+    const pointCount = safeLength(points);
+    if (pointCount === null || pointCount === 0 || pointCount > MAX_RESOLVED_CLIP_POINTS) return null;
+    for (let i = 0; i < pointCount; i += 1) {
+      const point = safeGet(points, i);
+      if (!point.ok || !point.value || typeof point.value !== 'object') return null;
+      const xRes = safeGet(point.value, 'x');
+      const yRes = safeGet(point.value, 'y');
+      if (!xRes.ok || !yRes.ok || !finiteKernelNumber(xRes.value) || !finiteKernelNumber(yRes.value)) {
+        return null;
+      }
+    }
+    return shape;
+  }
+  if (type === 'inset') {
+    const rectRes = safeGet(shape, 'rect');
+    if (!rectRes.ok || !rectRes.value || typeof rectRes.value !== 'object') return null;
+    for (const key of ['x', 'y', 'w', 'h']) {
+      const valueRes = safeGet(rectRes.value, key);
+      if (!valueRes.ok || !finiteKernelNumber(valueRes.value)) return null;
+    }
+    const roundRes = safeGet(shape, 'round');
+    if (!roundRes.ok) return null;
+    if (roundRes.value !== null && roundRes.value !== undefined) {
+      const round = roundRes.value;
+      if (typeof round !== 'object' || Array.isArray(round)) return null;
+      const horizontalRes = safeGet(round, 'horizontal');
+      if (!horizontalRes.ok || !safeIsArray(horizontalRes.value) || safeLength(horizontalRes.value) !== 4) {
+        return null;
+      }
+      for (let i = 0; i < 4; i += 1) {
+        const valueRes = safeGet(horizontalRes.value, i);
+        if (!valueRes.ok || !finiteKernelNumber(valueRes.value) || valueRes.value < 0) return null;
+      }
+      const verticalRes = safeGet(round, 'vertical');
+      if (!verticalRes.ok) return null;
+      if (verticalRes.value !== null && verticalRes.value !== undefined) {
+        if (!safeIsArray(verticalRes.value) || safeLength(verticalRes.value) !== 4) return null;
+        for (let i = 0; i < 4; i += 1) {
+          const valueRes = safeGet(verticalRes.value, i);
+          if (!valueRes.ok || !finiteKernelNumber(valueRes.value) || valueRes.value < 0) return null;
+        }
+      }
+    }
+    return shape;
+  }
+  if (type === 'circle' || type === 'ellipse') {
+    const centerRes = safeGet(shape, 'center');
+    if (!centerRes.ok || !centerRes.value || typeof centerRes.value !== 'object') return null;
+    const cxRes = safeGet(centerRes.value, 'x');
+    const cyRes = safeGet(centerRes.value, 'y');
+    if (!cxRes.ok || !cyRes.ok || !finiteKernelNumber(cxRes.value) || !finiteKernelNumber(cyRes.value)) {
+      return null;
+    }
+    if (type === 'circle') {
+      const radiusRes = safeGet(shape, 'radius');
+      if (!radiusRes.ok || !finiteKernelNumber(radiusRes.value) || radiusRes.value < 0) return null;
+      return shape;
+    }
+    const rxRes = safeGet(shape, 'radiusX');
+    const ryRes = safeGet(shape, 'radiusY');
+    if (!rxRes.ok || !ryRes.ok || !finiteKernelNumber(rxRes.value) || !finiteKernelNumber(ryRes.value)) {
+      return null;
+    }
+    if (rxRes.value < 0 || ryRes.value < 0) return null;
+    return shape;
+  }
+  return null;
+}
+
 /**
  * Resolve a parsed `clip-path` record to concrete pixel geometry against the
  * clipped element's border box. All-or-nothing: any unresolvable coordinate
@@ -1101,7 +1199,8 @@ export function resolveClipPathForBox(clipPath, box, ctx = {}) {
       } catch {
         kernelShape = null;
       }
-      if (kernelShape !== null && kernelShape !== undefined) return kernelShape;
+      const safeShape = sanitizeKernelClipShape(kernelShape);
+      if (safeShape !== null) return safeShape;
     }
     const fontSize = finiteNumber(safeGet(context, 'fontSize').value) ?? 16;
     const rootFontSize = finiteNumber(safeGet(context, 'rootFontSize').value) ?? 16;
@@ -2315,11 +2414,15 @@ export function createClipPathKernelAdapter(source) {
   // the JS oracle produces the authoritative result.
   function decodeKernelClipShapeRow(data, prepared) {
     if (!data || data.length < 16) return null;
-    const kind = Math.round(data[0]);
+    const kind = data[0];
+    if (!Number.isInteger(kind)) return null;
     if (kind === 1) {
-      const evenOdd = data[1] !== 0;
-      const count = Math.round(data[2]);
-      if (!(count >= 3) || count > MAX_RESOLVED_CLIP_POINTS) return null;
+      const fillRule = data[1];
+      if (fillRule !== 0 && fillRule !== 1) return null;
+      const evenOdd = fillRule === 1;
+      const count = data[2];
+      if (!Number.isInteger(count) || count < 3 || count > MAX_RESOLVED_CLIP_POINTS) return null;
+      if (data.length < 2 * count + 4) return null;
       const points = [];
       for (let i = 0; i < count; i += 1) {
         const base = (1 + i * 2) * 4;
