@@ -106,8 +106,50 @@ export const SIDE_TABLE_REF_WORD = Object.freeze(
 );
 
 /**
+ * Side-ref word ownership for render-plan kernel staging (words 108..119).
+ *
+ * Render-paint words are the side-table refs a render-plan consumer reads or
+ * must fail closed on with its `FEATURE_*` code when the row/feature is
+ * outside the slice: 108 gradients, 109 shadows, 110 transforms, 111
+ * clipShapes, 112 filters, 113 backdropFilters, 114 backgroundLayers, 117
+ * textExtras and 119 images. An adapter staging normalizer must never zero
+ * or drop these words: an unsupported render-paint word is a real feature gap
+ * and has to surface as `STATUS_UNSUPPORTED_FEATURE` (feature = word - 108 +
+ * 1; word 119 -> feature 12/FEATURE_IMAGES in the render-plan kernel).
+ *
+ * Host-owned words are produced by the resolver emitter for host-side
+ * consumers and are not render-paint inputs: 115 gridTracks (layout/host grid
+ * ownership), 116 animations (host sampling owns animation state before
+ * staging) and 118 tableStyles (table/layout host ownership). The adapter
+ * staging normalizer strips (zeros) exactly these three words before handing
+ * a 128-word StyleRecord v2 row to the render-plan kernel; their rows stay in
+ * the host side-tables container untouched. Stripping any other ref word
+ * would silently discard a paint-relevant feature.
+ *
+ * Word 119 (`images`) emission policy (M255): the emitter only sets word 119
+ * and only interns an images row when the node is paint-relevant for images:
+ *   - an actual single image resource url exists (`record.image` /
+ *     `BG_IMAGE_RES_ID`), or
+ *   - `object-fit` is non-default (anything other than the CSS initial
+ *     `fill`), or
+ *   - `object-position` is non-default (anything other than the CSS initial
+ *     `50% 50%` / `center` on both axes).
+ * Boxes that only make the resolver `computedBox.relevant` true for unrelated
+ * reasons (box-shadow/text-shadow, transform/transform-origin, clip-path,
+ * filter/backdrop-filter, background-clip, text extras, animation/transition,
+ * etc.) keep word 119 == 0 and intern no images row. Multi-url background
+ * layers carry their image rows through `backgroundLayers[].imageRef` and
+ * leave word 119 == 0.
+ */
+export const SIDE_TABLE_RENDER_PAINT_WORDS = Object.freeze([108, 109, 110, 111, 112, 113, 114, 117, 119]);
+export const SIDE_TABLE_HOST_OWNED_WORDS = Object.freeze([115, 116, 118]);
+
+/**
  * Kind -> JS `STYLE_V2_SIDE_REF` field name, or null when rev 0 has not
- * allocated a JS name for the Rust word yet (words 115..119).
+ * allocated a JS name for the Rust word yet (words 115..119). Of those,
+ * 117 textExtras and 119 images are render-paint words (119 is paint-relevant
+ * only, see above), while 115 gridTracks, 116 animations and 118 tableStyles
+ * are host-owned words stripped by adapter kernel staging.
  */
 const REF_FIELD_BY_KIND = Object.freeze({
   gradients: 'gradientTableId',

@@ -345,6 +345,19 @@ export const STYLE_V2_KIND = Object.freeze({
  * clipShapes, filters, backdropFilters, bgLayers, gridTracks, animations,
  * textStroke, tableStyle, images); the seven allocated entries below reuse
  * those exact Rust word indices (108..114) so JS and Rust cannot drift.
+ * Words 115..119 have no JS field name in rev 0 but carry the remaining five
+ * tables: 115 gridTracks, 116 animations and 118 tableStyles are host-owned
+ * words (the adapter staging normalizer strips/ignores them before kernel
+ * staging; their rows stay in the host side-tables container), while 117
+ * textExtras and 119 images are render-paint words. Word 119 is emitted only
+ * when paint-relevant: a real single image url, non-default `object-fit`
+ * (not `fill`) or non-default `object-position` (not `50% 50%` / center);
+ * shadow/transform/clip/filter/text-extra/animation relevance alone keeps
+ * word 119 == 0 (the render-plan kernel maps a non-zero word 119 to
+ * FEATURE_IMAGES 12 and fails closed). A staging normalizer must never drop
+ * any render-paint word (108..114, 117, 119). See
+ * `SIDE_TABLE_RENDER_PAINT_WORDS` / `SIDE_TABLE_HOST_OWNED_WORDS` in
+ * `style-side-tables-core.mjs`.
  * Words 120..127 are reserved-zero in schema rev 0 (`ReservedWordNonZero` if
  * non-zero), and 108..119 are fully assigned by Rust, so there is no
  * non-colliding rev-0 word for `fontFamilyTableId`: it is `null`

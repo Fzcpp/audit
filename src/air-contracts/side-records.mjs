@@ -122,6 +122,28 @@
  *   记录中的旧值在 strict 模式下按未知字段拒绝（fail-closed），
  *   normalizeBoxExtras 也不再保留。
  *
+ * - StyleRecord v2 side-ref words 108..119 与 word 119 images 行（M255）：
+ *   words 108..119 分两类所有权。render-paint words（108 gradients / 109
+ *   shadows / 110 transforms / 111 clipShapes / 112 filters / 113
+ *   backdropFilters / 114 backgroundLayers / 117 textExtras / 119 images）
+ *   由 render-plan 消费方读取，不在 slice 内的 render-paint word 必须按
+ *   内核 feature 码 fail-closed（feature = word - 108 + 1，word 119 ->
+ *   FEATURE_IMAGES 12）；adapter staging normalizer 绝不静默清零/丢弃任何
+ *   render-paint word。host-owned words（115 gridTracks［layout/宿主网格］、
+ *   116 animations［host 采样后］、118 tableStyles［table/布局宿主］）由宿主
+ *   拥有，adapter staging normalizer 在送入 render-plan kernel 前只清零/
+ *   忽略这三个字，其 side-table 行原样保留在宿主容器。word 119 images 行
+ *   实行 paint-relevant 发射策略：仅当存在真实单个 image resource url
+ *   （BG_IMAGE_RES_ID）、object-fit 非初始值 `fill`、或 object-position 非
+ *   初始值 `50% 50%`/center 时才置位 word 119 并 intern images 行；仅因
+ *   box-shadow/text-shadow、transform/transform-origin、clip-path、
+ *   filter/backdrop-filter、background-clip、text extras、
+ *   animation/transition 等无关原因使 resolver computedBox.relevant 的盒子
+ *   必须保持 word 119 = 0 且不产生 images 行（多 url 背景图层经
+ *   backgroundLayers[].imageRef 带图，word 119 保持 0）。常量见
+ *   style-side-tables-core.mjs 的 SIDE_TABLE_RENDER_PAINT_WORDS /
+ *   SIDE_TABLE_HOST_OWNED_WORDS。
+ *
  * - 残差字段决策（M240，docs/09 W2.3/Wave C）：
  *   - backgroundClip 保有 BoxExtras 字段：逐层 background-clip 已由
  *     backgroundLayers 行 clip 码承载（含 text），但 solid textFillColor +

@@ -47,7 +47,15 @@
  *     `style-contract.mjs` verbatim (same code as the v1 record slot) and
  *     decode back through `decodeStyleRecordV2Fields().paint.*Code`.
  *   - Words 108..119 (`SIDE_TABLE_REF_WORD`): 1-based u32 ids into the 12
- *     typed side tables (`style-side-tables.mjs`), 0 = none.
+ *     typed side tables (`style-side-tables.mjs`), 0 = none. Word 119
+ *     (`images`) is paint-relevant only: emitted only when `object-fit` is
+ *     not the CSS initial `fill`, when `object-position` is not the initial
+ *     `50% 50%` (center) value, or when an actual single image resource url
+ *     exists. Boxes that are `computedBox.relevant` only for shadows /
+ *     transforms / clip-path / filters / text extras / animation keep word
+ *     119 at 0 and intern no images row. Words 115 (gridTracks),
+ *     116 (animations) and 118 (tableStyles) are host-owned and stripped by
+ *     adapter kernel staging (see `style-side-tables-core.mjs`).
  *   - Word 0 = STYLE_RECORD_V2_SCHEMA_REV_V1 and words 120..125 carry the
  *     M112/M136/M141 rev1 extension derived from resolved values: word 120
  *     displayOverride (legacy display keyword -> STYLE_V2_REV1_DISPLAY_OVERRIDE),
@@ -2172,6 +2180,27 @@ function objectFitCode(keyword) {
   return code;
 }
 
+/**
+ * CSS-initial `object-position` is `50% 50%` (equivalently the `center`
+ * keyword on both axes). An axis is default when it is the unset axis, the
+ * `center` keyword, or the 50% length (`50%` / affine `calc(50%)` with zero
+ * px term; `<position>` edge+offset forms whose offset resolves to 50% also
+ * land on the box center).
+ */
+function isDefaultObjectPositionAxis(axis) {
+  if (!axis || typeof axis !== 'object') return true;
+  if (axis.kind === SIDE_V2_AXIS_KIND.unset) return true;
+  if (axis.kind === SIDE_V2_AXIS_KIND.keyword) {
+    return axis.keyword === SIDE_V2_POSITION_KEYWORD.center;
+  }
+  const isFiftyPercent = axis.unit === SIDE_V2_UNIT.percent
+    ? axis.value === 50
+    : (axis.unit === SIDE_V2_UNIT.linear && axis.value === 50 && (axis.pxTerm || 0) === 0);
+  if (axis.kind === SIDE_V2_AXIS_KIND.length) return isFiftyPercent;
+  if (axis.kind === SIDE_V2_AXIS_KIND.edgeOffset) return isFiftyPercent;
+  return false;
+}
+
 const OBJECT_POSITION_CACHE = new Map();
 const OBJECT_POSITION_CACHE_LIMIT = 512;
 
@@ -2476,29 +2505,39 @@ export function buildStyleRecordV2FromResolved(resolved, context) {
     refs.backdropFilters = internSideRow(tables, 'backdropFilters', row);
   }
 
-  // images: single-url resource row + objectFit/objectPosition (word 119) and
-  // per-url layer rows for background-image url layers.
+  // images (word 119): paint-relevant row only — a real single image resource
+  // url, a non-default object-fit (not `fill`) or a non-default object-position
+  // (not `50% 50%` / center). Boxes made relevant by shadows / transforms /
+  // clip-path / filters / text extras / animation keep word 119 == 0 and
+  // intern no images row; the render-plan kernel maps a non-zero word 119 to
+  // FEATURE_IMAGES (12) and fails closed. Per-url layer rows for
+  // background-image url layers are interned by buildBackgroundLayersRow below.
   const layers = Array.isArray(resolved.backgroundLayers) && resolved.backgroundLayers.length > 0
     ? resolved.backgroundLayers
     : null;
   const layerImageIds = layers ? new Array(layers.length).fill(0) : [];
-  const singleUrl = typeof resolved.image === 'string' ? resolved.image : null;
+  const singleUrl = typeof resolved.image === 'string' && resolved.image !== '' ? resolved.image : null;
   let imagesWordId = 0;
   if (boxPresent || singleUrl !== null) {
     const fitCode = boxPresent ? objectFitCode(computedBox.objectFit) : SIDE_V2_OBJECT_FIT.unset;
     const pos = boxPresent ? objectPositionAxes(computedBox.objectPosition, resolved, ctx) : { x: unsetAxis(), y: unsetAxis() };
-    const row = {
-      resourceId: singleUrl !== null ? internId(state.resources, singleUrl, 'image') : 0,
-      intrinsicWidth: 0,
-      intrinsicHeight: 0,
-      objectFit: fitCode,
-      objectPositionX: pos.x,
-      objectPositionY: pos.y,
-    };
-    imagesWordId = internSideRow(tables, 'images', row);
-    if (singleUrl !== null && layers) {
-      for (let i = 0; i < layers.length; i += 1) {
-        if (layers[i] && layers[i].type === 'url' && layers[i].url === singleUrl) layerImageIds[i] = imagesWordId;
+    const fitNonDefault = boxPresent && computedBox.objectFit !== 'fill';
+    const positionNonDefault = boxPresent
+      && !(isDefaultObjectPositionAxis(pos.x) && isDefaultObjectPositionAxis(pos.y));
+    if (singleUrl !== null || fitNonDefault || positionNonDefault) {
+      const row = {
+        resourceId: singleUrl !== null ? internId(state.resources, singleUrl, 'image') : 0,
+        intrinsicWidth: 0,
+        intrinsicHeight: 0,
+        objectFit: fitCode,
+        objectPositionX: pos.x,
+        objectPositionY: pos.y,
+      };
+      imagesWordId = internSideRow(tables, 'images', row);
+      if (singleUrl !== null && layers) {
+        for (let i = 0; i < layers.length; i += 1) {
+          if (layers[i] && layers[i].type === 'url' && layers[i].url === singleUrl) layerImageIds[i] = imagesWordId;
+        }
       }
     }
   }

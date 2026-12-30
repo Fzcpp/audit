@@ -13,6 +13,21 @@
  * color, length, angle, lengthPair, axisPosition, radius, gridLine, f32[]
  * (fixed or variable by context), length[], trackNode, trackNode[], u32[].
  *
+ * Side-ref word ownership (M255, words 108..119): render-paint words consumed
+ * by the render-plan kernel — or failed closed there with a `FEATURE_*` code —
+ * are 108 gradients, 109 shadows, 110 transforms, 111 clipShapes, 112 filters,
+ * 113 backdropFilters, 114 backgroundLayers, 117 textExtras and 119 images.
+ * Host-owned words are 115 gridTracks, 116 animations (after host sampling)
+ * and 118 tableStyles: the adapter staging normalizer strips/ignores them
+ * before kernel staging while their rows stay in the host side-tables
+ * container. The normalizer must never zero or drop a render-paint word; an
+ * unsupported render-paint word fails closed through its kernel feature code
+ * (word - 108 + 1, e.g. word 119 -> FEATURE_IMAGES 12). Word 119 images rows
+ * are paint-relevant only: emitted for a real single image url, non-default
+ * `object-fit` (not `fill`) or non-default `object-position` (not `50% 50%` /
+ * center); see `SIDE_TABLE_RENDER_PAINT_WORDS` /
+ * `SIDE_TABLE_HOST_OWNED_WORDS` in `style-side-tables-core.mjs`.
+ *
  * M224 ASV2 layout note: gridTracks rows unconditionally encode the UST1
  * gridTracks extension after the base fields (autoFlow u32, four GridLines
  * of [kind, value, name], flags u32, autoColumns track list, autoRows track
@@ -236,7 +251,7 @@ export const SIDE_TABLES_V2_SCHEMA = Object.freeze({
   }),
   gridTracks: Object.freeze({
     tableIndex: 7,
-    refWord: 115,
+    refWord: 115, // host-owned word: adapter kernel staging strips/ignores it
     refField: null,
     fields: Object.freeze([
       Object.freeze({ name: 'axis', type: 'enum' }),
@@ -287,7 +302,7 @@ export const SIDE_TABLES_V2_SCHEMA = Object.freeze({
   }),
   animations: Object.freeze({
     tableIndex: 8,
-    refWord: 116,
+    refWord: 116, // host-owned word (host sampling): adapter kernel staging strips/ignores it
     refField: null,
     fields: Object.freeze([
       Object.freeze({ name: 'entries', type: 'array<animationEntry>' }),
@@ -345,7 +360,7 @@ export const SIDE_TABLES_V2_SCHEMA = Object.freeze({
   }),
   tableStyles: Object.freeze({
     tableIndex: 10,
-    refWord: 118,
+    refWord: 118, // host-owned word: adapter kernel staging strips/ignores it
     refField: null,
     fields: Object.freeze([
       Object.freeze({ name: 'tableLayout', type: 'enum' }),
@@ -360,7 +375,7 @@ export const SIDE_TABLES_V2_SCHEMA = Object.freeze({
   }),
   images: Object.freeze({
     tableIndex: 11,
-    refWord: 119,
+    refWord: 119, // render-paint word (emitted only when paint-relevant; kernel feature 12)
     refField: null,
     fields: Object.freeze([
       Object.freeze({ name: 'resourceId', type: 'u32' }),
