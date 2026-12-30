@@ -24,28 +24,49 @@
  *
  * Per frame the caller supplies `visits` (element nodes in the JS plan walk
  * order, plus pseudo visits) with each visit's StyleRecord v2 row + side
- * tables, the keyframes lookup, the animation / transition clocks, viewport,
- * rootFontSize and optional per-visit pause elapsed (`animationPauseEntryOf`).
+ * tables (and optional plain normalized `style` for shorthand/play-state
+ * resolution), the keyframes lookup, the animation / transition clocks,
+ * viewport, rootFontSize, optional providers (`animationStyleOf` /
+ * `getAnimationStyle`, `transitionStyleOf` / `getTransitionStyle`) and
+ * optional per-visit pause elapsed (`animationPauseEntryOf`).
  *
  * Contract decisions (pinned by tests in
- * `test/air-runtime/s2h-host-sampled-animation.test.mjs`):
- *   - row-derived records only: animation/transition records come from the
- *     row's word 116 animations row (`v2AnimationStyleFromRow`); provider-only
- *     structured records (`animationStyleOf` / `transitionStyleOf` / plain
- *     style shorthand without a row) are not sampled by the kernel and must be
- *     closed by S2h-6;
- *   - one shared clock: the ANC1 context carries ONE `startMs` used by both the
- *     animation clock and the transition registry clock. When animation and
- *     transition sampling are both active with different `animationTimeMs` /
+ * `test/air-runtime/s2h-host-sampled-animation.test.mjs` and
+ * `test/air-runtime/s2h-provider-fallback.test.mjs`):
+ *   - record precedence mirrors the JS walker (`render-plan.mjs`
+ *     `sampledStyleFor`):
+ *       animations: row word 116 animationStyle > `animationStyleOf`
+ *         provider > structured `style.animations` / `style.animation`
+ *         shorthand; an explicit `style.animationPlayState` /
+ *         `animation-play-state` overrides per-record playState;
+ *       transitions: row word 116 transition entries > `transitionStyleOf`
+ *         provider > `style.transitions` / `style.transitionStyle` /
+ *         `style.transition` shorthand;
+ *   - when the resolver row lacks the records the kernel would sample
+ *     (plain-style fixtures without word 116 rows, or provider / shorthand
+ *     records not emitted into the row), the sampler synthesizes one UST1
+ *     `animations` side-table row from the resolved records (kind-1
+ *     animations first, then kind-2 transitions) and points a copy of the
+ *     visit row's word 116 at it; existing side-table rows and string ids
+ *     stay valid because rows and strings are only appended;
+ *   - one shared clock: the ANC1 context carries ONE `startMs` used by both
+ *     the animation clock and the transition registry clock. When animation
+ *     and transition sampling are both active with different `animationTimeMs` /
  *     `transitionTimeMs` or `animationStartMs` / `transitionStartMs`, `sample()`
  *     fails closed with the typed `HOST_SAMPLER_ERROR.CLOCK_MISMATCH`;
+ *   - runtime `recordElapsedMs` (`animationPauseEntryOf` returning
+ *     `{ recordElapsedMs }`) maps to ANC1 pause entries keyed by the visit's
+ *     row index and the resolved animation record index, closing the
+ *     paused / delay / fill and M747 per-element creation-origin gap for the
+ *     kernel path; paused records without an entry sample at elapsed 0;
  *   - sampled rows are returned with word 116 zeroed (the render kernel must
  *     never see an animations ref on a staged row); every other word is the
  *     kernel output row verbatim;
- *   - animation meta mirrors the JS walker: `count` = visits whose row carries
- *     an animations/transitions row (`v2AnimationStyleFromRow` non-null) while
- *     animation sampling is active; `runningCount` = visits where
- *     `hasRunningAnimationRecord` (exported from `render-plan.mjs`) is true;
+ *   - animation meta mirrors the JS walker: `count` = visits where the JS
+ *     walker enters its animation block (`hasShorthand || structured`, i.e.
+ *     row/provider/shorthand animation input exists) while animation sampling
+ *     is active; `runningCount` = visits where `hasRunningAnimationRecord`
+ *     (exported from `render-plan.mjs`) is true;
  *   - transition meta mirrors the JS walker: `count` = visits sampled while
  *     transition sampling is active; `runningCount` / `trackCount` /
  *     `startedCount` / `retargetedCount` / `settledCount` sum the kernel's
@@ -61,21 +82,26 @@
 
 import {
   createAnimKernelAdapter,
+  buildAnimationsRowEntries,
+  decodeOutputSideTables,
   decodeRowOverrides,
   keyframesFromLookup,
   encodeKey1Keyframes,
   packUst1SideTables,
   ANIM_KERNEL_SAMPLE_FLAGS,
-  ANIM_KERNEL_STATUS,
   AnimKernelAdapterError,
 } from './anim-kernel-adapter.mjs';
 import {
   hasRunningAnimationRecord,
+  resolveAnimationRecordsForStyle,
+  resolveTransitionRecordsForStyle,
 } from './render-plan.mjs';
 import {
+  styleV2MetaOf,
   v2AnimationStyleFromRow,
   v2RowState,
 } from './style-record-v2-normalize.mjs';
+import { SIDE_TABLE_KIND } from '../air-contracts/style-side-tables-core.mjs';
 
 export const HOST_ANIMATION_SAMPLER_SCHEMA = 'host-animation-sampler/1';
 
@@ -110,12 +136,6 @@ export function isHostAnimationSamplerError(error) {
 
 const STYLE_STRIDE_WORDS = 128;
 const WORD_ANIMATIONS_REF = 116;
-const SAMPLE_FLAGS_FULL = ANIM_KERNEL_SAMPLE_FLAGS.ANIMATIONS
-  | ANIM_KERNEL_SAMPLE_FLAGS.TRANSITIONS
-  | ANIM_KERNEL_SAMPLE_FLAGS.CONTEXT
-  | ANIM_KERNEL_SAMPLE_FLAGS.METADATA;
-const SAMPLE_FLAGS_BASE = ANIM_KERNEL_SAMPLE_FLAGS.ANIMATIONS
-  | ANIM_KERNEL_SAMPLE_FLAGS.TRANSITIONS;
 
 function invalidInput(message, details = {}) {
   return new HostAnimationSamplerError(message, HOST_SAMPLER_ERROR.INVALID_INPUT, details);
@@ -183,6 +203,12 @@ function decodeVisitAnimationStyle(row, tables) {
   return v2AnimationStyleFromRow(state.row, tables);
 }
 
+function readProvider(frameInput, primary, alias) {
+  if (typeof frameInput[primary] === 'function') return frameInput[primary];
+  if (typeof frameInput[alias] === 'function') return frameInput[alias];
+  return null;
+}
+
 function createHostAnimationSamplerInternal(adapter, options = {}) {
   const animV2Supported = adapter.animV2Supported === true;
   const session = adapter.createSession();
@@ -199,6 +225,7 @@ function createHostAnimationSamplerInternal(adapter, options = {}) {
     sampledRows: 0,
     overridesApplied: 0,
     metadataAvailable: 0,
+    synthesizedRows: 0,
     fallbackBaseFlags: 0,
   };
 
@@ -247,9 +274,9 @@ function createHostAnimationSamplerInternal(adapter, options = {}) {
     const tables = frameInput.tables !== undefined && frameInput.tables !== null
       ? frameInput.tables
       : null;
-    const keyframesLookup = typeof frameInput.keyframesOf === 'function'
-      ? frameInput.keyframesOf
-      : (typeof frameInput.getKeyframes === 'function' ? frameInput.getKeyframes : null);
+    const keyframesLookup = readProvider(frameInput, 'keyframesOf', 'getKeyframes');
+    const animationStyleOf = readProvider(frameInput, 'animationStyleOf', 'getAnimationStyle');
+    const transitionStyleOf = readProvider(frameInput, 'transitionStyleOf', 'getTransitionStyle');
     const animationTimeMs = finiteNumber(frameInput.animationTimeMs !== undefined ? frameInput.animationTimeMs : frameInput.timeMs);
     const transitionTimeMs = finiteNumber(frameInput.transitionTimeMs !== undefined ? frameInput.transitionTimeMs : frameInput.timeMs);
     const animationStartMs = finiteNumber(frameInput.animationStartMs) ?? 0;
@@ -299,8 +326,64 @@ function createHostAnimationSamplerInternal(adapter, options = {}) {
     const effectiveTables = tables;
     if (animationSamplingActive && keyframesLookup !== null) resetKeyframesCacheIfLookupChanged(keyframesLookup);
 
-    // Normalize visits (rows + animation style decode + pause entries).
+    let ust1Words = ust1WordsFor(effectiveTables);
+    let synthesisDoc = null;
+    let synthesizedRows = 0;
+    function animationRowKey(row) {
+      if (!row || !Array.isArray(row.entries)) return null;
+      return JSON.stringify(row.entries.map((entry) => [
+        Number(entry.entryKind), Number(entry.keyframesRef), Number(entry.propertyId),
+        Number(entry.duration), Number(entry.delay),
+        Number(entry.easingKind), Number(entry.easingKeyword),
+        Number(entry.bezierX1), Number(entry.bezierY1), Number(entry.bezierX2), Number(entry.bezierY2),
+        Number(entry.stepsCount), Number(entry.stepsPosition),
+        Number(entry.iterationKind), Number(entry.iterationCount),
+        Number(entry.direction), Number(entry.fillMode), Number(entry.playState),
+        Array.isArray(entry.easingStops) ? entry.easingStops.map(Number) : [],
+      ]));
+    }
+    function ensureSynthesisDoc() {
+      if (synthesisDoc !== null) return synthesisDoc;
+      const decoded = decodeOutputSideTables(ust1Words);
+      if (decoded === null || !decoded.tables || !Array.isArray(decoded.strings)) {
+        throw invalidRow('host animation sampler could not decode side tables for provider synthesis');
+      }
+      const clonedTables = {};
+      for (const kind of SIDE_TABLE_KIND) {
+        clonedTables[kind] = Array.isArray(decoded.tables[kind]) ? decoded.tables[kind].slice() : [];
+      }
+      const strings = decoded.strings.slice();
+      const stringIds = new Map();
+      for (let i = 0; i < strings.length; i += 1) {
+        if (typeof strings[i] === 'string' && !stringIds.has(strings[i])) stringIds.set(strings[i], i + 1);
+      }
+      const animationRowIds = new Map();
+      for (let i = 0; i < clonedTables.animations.length; i += 1) {
+        const key = animationRowKey(clonedTables.animations[i]);
+        if (key !== null && !animationRowIds.has(key)) animationRowIds.set(key, i + 1);
+      }
+      synthesisDoc = {
+        tables: clonedTables,
+        strings,
+        styleCount: Number.isFinite(Number(decoded.styleCount)) ? Number(decoded.styleCount) : 0,
+        dirty: false,
+        animationRowIds,
+        intern(text) {
+          const key = String(text);
+          if (stringIds.has(key)) return stringIds.get(key);
+          strings.push(key);
+          stringIds.set(key, strings.length);
+          return strings.length;
+        },
+      };
+      return synthesisDoc;
+    }
+
+    // Normalize visits: resolve animation/transition records with the JS
+    // walker's precedence, map runtime pause elapsed into ANC1 entries and
+    // synthesize an animations row when the resolver row lacks the records.
     const rows = [];
+    const kernelRows = [];
     const nodeRows = [];
     const visitStates = [];
     const pauseElapsed = [];
@@ -317,30 +400,92 @@ function createHostAnimationSamplerInternal(adapter, options = {}) {
       }
       const row = coerceRowWords(rawRow, i, `visit[${i}].styleRecordV2`);
       const visitTables = visit.tables !== undefined && visit.tables !== null ? visit.tables : effectiveTables;
-      const animStyle = decodeVisitAnimationStyle(row, visitTables);
-      const animationRecords = animStyle && Array.isArray(animStyle.animations) ? animStyle.animations : [];
-      if (animationRecords.length > 0) {
+      const style = isObjectLike(visit.style) && !Array.isArray(visit.style) ? visit.style : null;
+      const styleMeta = style !== null ? styleV2MetaOf(style) : null;
+      const metaAnimationStyle = styleMeta && styleMeta.animationStyle ? styleMeta.animationStyle : null;
+      const rowAnimStyle = decodeVisitAnimationStyle(row, visitTables) || metaAnimationStyle;
+      const rowAnimations = rowAnimStyle && Array.isArray(rowAnimStyle.animations) ? rowAnimStyle.animations : [];
+      const rowTransitions = rowAnimStyle && Array.isArray(rowAnimStyle.transitions) ? rowAnimStyle.transitions : [];
+
+      // Animations: row word 116 > animationStyleOf provider > style shorthand
+      // (structured records win over the shorthand inside resolveAnimationRecordsForStyle).
+      let structured = rowAnimStyle || null;
+      if (!structured && animationStyleOf !== null) {
+        try {
+          structured = animationStyleOf(visit.node, pseudo);
+        } catch (_animationStyleError) {
+          structured = null;
+        }
+        if (!isObjectLike(structured)) structured = null;
+      }
+      const styleAnimationShorthand = style !== null
+        && typeof style.animation === 'string'
+        && style.animation.trim().length > 0;
+      const hasShorthand = styleAnimationShorthand || rowAnimations.length > 0;
+      const hasAnimationInput = hasShorthand || Boolean(structured);
+      let effectiveStyle = style;
+      if (structured) {
+        const records = structured.animations !== undefined ? structured.animations : structured;
+        if (records && (Array.isArray(records) || typeof records === 'object')) {
+          effectiveStyle = style !== null ? { ...style, animations: records } : { animations: records };
+        }
+      }
+      let animationRecords = [];
+      if (hasAnimationInput) {
+        const resolvedRecords = resolveAnimationRecordsForStyle(effectiveStyle);
+        if (Array.isArray(resolvedRecords)) animationRecords = resolvedRecords;
+      }
+
+      // Transitions: row transition entries > transitionStyleOf provider >
+      // style.transitions / style.transitionStyle / transition shorthand.
+      let transitionRecords = null;
+      if (transitionSamplingActive) {
+        let transitionStructured = rowTransitions.length > 0 ? { transitions: rowTransitions } : null;
+        if (!transitionStructured && transitionStyleOf !== null) {
+          try {
+            transitionStructured = transitionStyleOf(visit.node, pseudo);
+          } catch (_transitionStyleError) {
+            transitionStructured = null;
+          }
+        }
+        transitionRecords = resolveTransitionRecordsForStyle(style, transitionStructured);
+      }
+
+      if (animationSamplingActive && animationRecords.length > 0) {
         for (const record of animationRecords) {
           const name = record && typeof record.name === 'string' ? record.name.trim() : '';
           if (name) keyframeNames.add(name);
         }
       }
+
+      // Runtime pause bookkeeping (M747 creation origin + paused freeze):
+      // mirror sampledStyleFor's call shape — effectiveStyle carries the
+      // resolved structured records so the runtime can resolve record count,
+      // and a visit with no animation input still gets the removal call.
       let pauseEntry = null;
-      if (pauseEntryOf !== null) {
-        try {
-          pauseEntry = pauseEntryOf(visit.node, pseudo, visit.style);
-        } catch (_pauseError) {
-          pauseEntry = null;
+      if (animationSamplingActive && pauseEntryOf !== null) {
+        if (!hasAnimationInput) {
+          if (style !== null) {
+            try {
+              pauseEntryOf(visit.node, pseudo, style);
+            } catch (_pauseError) {
+              // Removal notification is best-effort; sampling proceeds statically.
+            }
+          }
+        } else {
+          try {
+            pauseEntry = pauseEntryOf(visit.node, pseudo, effectiveStyle);
+          } catch (_pauseError) {
+            pauseEntry = null;
+          }
         }
       }
       const recordElapsed = pauseEntry && Array.isArray(pauseEntry.recordElapsedMs)
         ? pauseEntry.recordElapsedMs
         : null;
       if (recordElapsed !== null && animationRecords.length > 0) {
-        // ANC1 pause entries must reference a record of this node's animation
-        // row (the kernel rejects entries for nodes without an animations ref
-        // or with an out-of-range record index); ignore trailing runtime
-        // bookkeeping slots beyond the row's record count.
+        // ANC1 pause entries index the visit's row and the kernel's kind-1
+        // animation record order (the resolved animation record list).
         const limit = Math.min(recordElapsed.length, animationRecords.length);
         for (let r = 0; r < limit; r += 1) {
           if (Number.isFinite(recordElapsed[r])) {
@@ -348,7 +493,41 @@ function createHostAnimationSamplerInternal(adapter, options = {}) {
           }
         }
       }
+
+      // Synthesize a UST1 animations row when the resolver row lacks the
+      // records the kernel must sample (provider / shorthand fallback, or
+      // transition records absent from a row that only carries animations).
+      const kernelAnimationRecords = animationSamplingActive ? animationRecords : [];
+      const kernelTransitionRecords = transitionSamplingActive && Array.isArray(transitionRecords)
+        ? transitionRecords
+        : [];
+      const animationsFromRow = kernelAnimationRecords.length > 0 && rowAnimations.length > 0;
+      const transitionsFromRow = kernelTransitionRecords.length === 0 || rowTransitions.length > 0;
+      let kernelRow = row;
+      if ((kernelAnimationRecords.length > 0 && !animationsFromRow)
+        || (kernelTransitionRecords.length > 0 && !transitionsFromRow)) {
+        const doc = ensureSynthesisDoc();
+        const synthesized = buildAnimationsRowEntries(
+          { animations: kernelAnimationRecords, transitions: kernelTransitionRecords },
+          doc.intern,
+        );
+        if (synthesized !== null) {
+          const rowKey = animationRowKey(synthesized);
+          let rowId = rowKey !== null ? doc.animationRowIds.get(rowKey) : undefined;
+          if (rowId === undefined) {
+            doc.tables.animations = doc.tables.animations.concat([synthesized]);
+            rowId = doc.tables.animations.length;
+            if (rowKey !== null) doc.animationRowIds.set(rowKey, rowId);
+            doc.dirty = true;
+          }
+          kernelRow = row.slice();
+          kernelRow[WORD_ANIMATIONS_REF] = rowId >>> 0;
+          synthesizedRows += 1;
+        }
+      }
+
       rows.push(row);
+      kernelRows.push(kernelRow);
       nodeRows.push({
         nodeId: visit.nodeId !== undefined && Number.isInteger(visit.nodeId)
           ? visit.nodeId
@@ -359,10 +538,19 @@ function createHostAnimationSamplerInternal(adapter, options = {}) {
       visitStates.push({
         node: visit.node,
         pseudo,
-        animStyle,
+        style,
         animationRecords,
+        transitionRecords,
+        hasAnimationInput,
         recordElapsed,
-        hasAnimationStyle: animStyle !== null,
+      });
+    }
+
+    if (synthesisDoc !== null && synthesisDoc.dirty) {
+      ust1Words = packUst1SideTables({
+        tables: synthesisDoc.tables,
+        strings: synthesisDoc.strings,
+        styleCount: synthesisDoc.styleCount,
       });
     }
 
@@ -382,19 +570,20 @@ function createHostAnimationSamplerInternal(adapter, options = {}) {
     }
 
     // Side tables: UST1 words for the row's animations refs (cached by table
-    // identity when callers reuse the same ASV2 tables object).
-    const ust1Words = ust1WordsFor(effectiveTables);
+    // identity when callers reuse the same ASV2 tables object; synthesized
+    // rows produce a fresh stream).
     if (sessionTables !== ust1Words) {
       session.setSideTables(ust1Words);
       sessionTables = ust1Words;
     }
 
-    let flags = SAMPLE_FLAGS_FULL;
-    const useMetadata = animV2Supported;
-    if (!useMetadata) flags = SAMPLE_FLAGS_BASE;
+    let flags = 0;
+    if (animationSamplingActive) flags |= ANIM_KERNEL_SAMPLE_FLAGS.ANIMATIONS;
+    if (transitionSamplingActive) flags |= ANIM_KERNEL_SAMPLE_FLAGS.TRANSITIONS;
+    if (animV2Supported) flags |= ANIM_KERNEL_SAMPLE_FLAGS.CONTEXT | ANIM_KERNEL_SAMPLE_FLAGS.METADATA;
     const sampleInput = {
       timeMs: clockTimeMs,
-      styleRows: rows,
+      styleRows: kernelRows,
       nodeRows,
       flags,
     };
@@ -499,7 +688,7 @@ function createHostAnimationSamplerInternal(adapter, options = {}) {
       const elapsedMs = animationTimeMs - animationStartMs;
       for (let i = 0; i < visitStates.length; i += 1) {
         const state = visitStates[i];
-        if (!state.hasAnimationStyle) continue;
+        if (!state.hasAnimationInput) continue;
         count += 1;
         if (hasRunningAnimationRecord({ animations: state.animationRecords }, keyframesLookup, elapsedMs, state.recordElapsed)) {
           runningCount += 1;
@@ -548,6 +737,7 @@ function createHostAnimationSamplerInternal(adapter, options = {}) {
     lifetimeStats.frames += 1;
     lifetimeStats.sampledRows += rows.length;
     lifetimeStats.overridesApplied += overridesApplied;
+    lifetimeStats.synthesizedRows += synthesizedRows;
     if (result.metadata !== null) lifetimeStats.metadataAvailable += 1;
 
     const frameStats = Object.freeze({
@@ -556,6 +746,7 @@ function createHostAnimationSamplerInternal(adapter, options = {}) {
       metadataAvailable: result.metadata !== null ? 1 : 0,
       animationMetaPresent: animationMeta !== null ? 1 : 0,
       transitionMetaPresent: transitionMeta !== null ? 1 : 0,
+      synthesizedRows,
       flags,
       timeMs: clockTimeMs,
       startMs: clockStartMs,
@@ -604,6 +795,7 @@ function createHostAnimationSamplerInternal(adapter, options = {}) {
         metadataAvailable: 0,
         animationMetaPresent: 0,
         transitionMetaPresent: 0,
+        synthesizedRows: 0,
         flags: 0,
         visits: visitCount,
         inactive: 1,
