@@ -7,8 +7,9 @@
 // 178 allowed names, required set of 173 (no internal globals), strict
 // fail-closed rejection of missing / extra / malformed / partial-optional
 // exports, copy-on-write safety for caller-supplied expectedExports, and that
-// the retired legacy layout/font profiles and standalone kernel basenames are
-// rejected fail-closed (single unified core only).
+// the retired legacy layout/font profiles are rejected fail-closed and only
+// the canonical core package paths (audit-wasm/audit_core.wasm[.br]) are
+// loadable (single unified core only, M329).
 // Pure Node unit tests with mock export objects; no simulator/browser/wasm build.
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -22,7 +23,7 @@ import {
   AUDIT_CORE_NAMESPACE_EXPORTS,
   AUDIT_CORE_OPTIONAL_EXPORTS,
   AUDIT_CORE_REQUIRED_EXPORTS,
-  LEGACY_STANDALONE_KERNEL_WASM_BASENAMES,
+  CANONICAL_CORE_WASM_PACKAGE_PATHS,
   WASM_EXPORT_PROFILES,
   WX_WASM_CORE_ABI_VERSION,
   WX_WASM_CORE_CAPABILITY_MASK,
@@ -33,7 +34,7 @@ import {
   WxWasmLoaderError,
   coreWasmBrPath,
   instantiateWxWasm,
-  isLegacyStandaloneKernelWasmPath,
+  isCanonicalCoreWasmPackagePath,
   loadWxCoreWasm,
   validateWasmExports,
   verifyCoreWasmAbi,
@@ -413,7 +414,7 @@ test('audit-core caller expectedExports merge extends allowed set copy-on-write 
   assert.throws(() => validateWasmExports(withExtra, { profile: 'audit-core' }), isLoaderError('WX_WASM_UNEXPECTED_EXPORTS'));
 });
 
-test('M223 legacy layout/font profiles and standalone kernel basenames are retired fail-closed', async () => {
+test('M223/M329 legacy layout/font profiles are retired and only canonical core package paths are loadable', async () => {
   // Only the unified core profile exists; both legacy profile names are gone.
   assert.deepEqual(Object.keys(WASM_EXPORT_PROFILES), ['audit-core']);
   assert.equal(WASM_EXPORT_PROFILES['audit-layout-kernel'], undefined);
@@ -432,45 +433,90 @@ test('M223 legacy layout/font profiles and standalone kernel basenames are retir
     isLoaderError('WX_WASM_INVALID_OPTIONS'),
   );
 
-  // Standalone layout/font shaper basenames (plain and .br twins) are retired.
-  assert.deepEqual([...LEGACY_STANDALONE_KERNEL_WASM_BASENAMES].sort(), [
-    'audit_font_shaper.wasm',
-    'audit_font_shaper.wasm.br',
-    'audit_layout_kernel.wasm',
-    'audit_layout_kernel.wasm.br',
+  // M329 canonical package-path rule: only the unified core pair inside the
+  // canonical audit-wasm/ subpackage is loadable; every other wasm path
+  // (retired standalone basenames, custom dirs, case variants) is rejected
+  // before any instantiate attempt.
+  assert.equal(WX_WASM_ERROR_CODES.LEGACY_KERNEL_PATH, undefined, 'legacy path error code retired');
+  assert.equal(WX_WASM_ERROR_CODES.NON_CANONICAL_CORE_PATH, 'WX_WASM_NON_CANONICAL_CORE_PATH');
+  assert.deepEqual([...CANONICAL_CORE_WASM_PACKAGE_PATHS].sort(), [
+    'audit-wasm/audit_core.wasm',
+    'audit-wasm/audit_core.wasm.br',
   ]);
-  for (const legacyPath of [
+  for (const corePath of CANONICAL_CORE_WASM_PACKAGE_PATHS) {
+    assert.equal(isCanonicalCoreWasmPackagePath(corePath), true, `${corePath} is canonical`);
+  }
+  const nonCanonicalPaths = [
     'audit_layout_kernel.wasm',
     'audit-wasm/audit_layout_kernel.wasm',
     'audit_layout_kernel.wasm.br',
     'audit_font_shaper.wasm',
     'audit-wasm/audit_font_shaper.wasm',
     'audit-wasm/audit_font_shaper.wasm.br',
-  ]) {
-    assert.equal(isLegacyStandaloneKernelWasmPath(legacyPath), true, `${legacyPath} is a retired standalone kernel`);
+    'audit_core.wasm',
+    'nested/audit_core.wasm',
+    'audit-wasm/other.wasm',
+    'audit-wasm/audit_core.WASM',
+    'other/audit_core.wasm.br',
+    '',
+    null,
+    undefined,
+  ];
+  for (const nonCanonical of nonCanonicalPaths) {
+    assert.equal(isCanonicalCoreWasmPackagePath(nonCanonical), false, `${JSON.stringify(nonCanonical)} is not canonical`);
   }
-  for (const corePath of ['audit-wasm/audit_core.wasm', 'audit-wasm/audit_core.wasm.br', 'audit_core.wasm']) {
-    assert.equal(isLegacyStandaloneKernelWasmPath(corePath), false, `${corePath} is not a standalone kernel`);
-  }
-  assert.equal(isLegacyStandaloneKernelWasmPath(''), false);
-  assert.equal(isLegacyStandaloneKernelWasmPath(null), false);
 
-  // The core loader refuses a retired standalone kernel package path before
-  // any instantiate attempt, with a typed error.
+  // The core loader refuses a non-canonical package path before any
+  // instantiate attempt, with a typed error.
   let instantiateCalls = 0;
   const host = { instantiate() { instantiateCalls += 1; return Promise.resolve({ instance: { exports: someExports } }); } };
+  for (const badPath of [
+    'audit_layout_kernel.wasm',
+    'audit-wasm/audit_layout_kernel.wasm',
+    'audit_layout_kernel.wasm.br',
+    'audit_font_shaper.wasm',
+    'audit-wasm/audit_font_shaper.wasm',
+    'audit-wasm/audit_font_shaper.wasm.br',
+    'nested/audit_core.wasm',
+    'audit_core.wasm',
+    'audit-wasm/other.wasm',
+  ]) {
+    await assert.rejects(
+      () => loadWxCoreWasm({ packagePath: badPath, host }),
+      (e) => e instanceof WxWasmLoaderError
+        && e.code === WX_WASM_ERROR_CODES.NON_CANONICAL_CORE_PATH
+        && e.errCode === WX_WASM_ERROR_CODES.NON_CANONICAL_CORE_PATH
+        && e.path === badPath
+        && e.phase === 'core-load',
+      `non-canonical packagePath ${badPath} must fail closed`,
+    );
+  }
+  // Explicit brPackagePath is held to the same canonical rule.
   await assert.rejects(
-    () => loadWxCoreWasm({ packagePath: 'audit-wasm/audit_layout_kernel.wasm', host }),
+    () => loadWxCoreWasm({ brPackagePath: 'nested/audit_core.wasm.br', host }),
     (e) => e instanceof WxWasmLoaderError
-      && e.code === WX_WASM_ERROR_CODES.LEGACY_KERNEL_PATH
-      && e.path === 'audit-wasm/audit_layout_kernel.wasm'
-      && e.phase === 'core-load',
+      && e.code === WX_WASM_ERROR_CODES.NON_CANONICAL_CORE_PATH
+      && e.path === 'nested/audit_core.wasm.br',
   );
-  await assert.rejects(
-    () => loadWxCoreWasm({ packagePath: 'audit-wasm/audit_font_shaper.wasm.br', host }),
-    (e) => e instanceof WxWasmLoaderError && e.code === WX_WASM_ERROR_CODES.LEGACY_KERNEL_PATH,
-  );
-  assert.equal(instantiateCalls, 0, 'retired kernel paths must not instantiate anything');
+  assert.equal(instantiateCalls, 0, 'non-canonical paths must not instantiate anything');
+
+  // Explicit packagePath inside the canonical dir is accepted after "./"
+  // normalization; the canonical .wasm.br twin input is accepted too.
+  const explicitCalls = [];
+  const explicit = await loadWxCoreWasm({
+    packagePath: './audit-wasm/audit_core.wasm',
+    host: { instantiate(p) { explicitCalls.push(p); return Promise.resolve({ instance: { exports: makeCoreMockExports() } }); } },
+  });
+  assert.equal(explicit.corePath, 'audit-wasm/audit_core.wasm');
+  assert.deepEqual(explicitCalls, ['audit-wasm/audit_core.wasm']);
+  const brCalls = [];
+  const brExplicit = await loadWxCoreWasm({
+    packagePath: './audit-wasm/audit_core.wasm.br',
+    host: { instantiate(p) { brCalls.push(p); return Promise.resolve({ instance: { exports: makeCoreMockExports() } }); } },
+  });
+  assert.equal(brExplicit.corePath, 'audit-wasm/audit_core.wasm.br');
+  assert.equal(brExplicit.coreBrFallback, false);
+  assert.deepEqual(brCalls, ['audit-wasm/audit_core.wasm.br']);
 
   // The committed standalone layout/font dist modules, the retired ABI v1 core
   // dist and the retired ABI v2 dist-v2 core are NOT valid v3 unified cores:

@@ -51,7 +51,6 @@ export {
   WASM_EXPORT_PROFILES,
   cleanPackageWasmPath,
   coreWasmBrPath,
-  selectCoreNamespaceExports,
   validateWasmExports,
   verifyCoreWasmAbi,
   instantiateWxWasm,

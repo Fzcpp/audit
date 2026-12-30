@@ -22,6 +22,7 @@ import {
   instantiateWxWasm,
   validateWasmExports,
 } from '../../src/platform/wx/wx-wasm-loader.mjs';
+import * as loaderExports from '../../src/platform/wx/wx-wasm-loader.mjs';
 import {
   WX_ENV_IMPLEMENTED_APIS,
   WX_ENV_UNSUPPORTED_APIS,
@@ -686,6 +687,13 @@ test('loader source hygiene and platform index re-export are intact', () => {
   assert.equal(/\binstantiateStreaming\b/.test(raw), false, 'no streaming instantiate');
   assert.equal(/\b(?:window|document)\b/.test(raw), false, 'no window/document globals');
   assert.ok(raw.includes("typeof WXWebAssembly !== 'undefined'"), 'WXWebAssembly default host must be typeof-guarded');
+  for (const retiredSurface of [
+    'LEGACY_STANDALONE_KERNEL_WASM_BASENAMES',
+    'isLegacyStandaloneKernelWasmPath',
+    'selectCoreNamespaceExports',
+  ]) {
+    assert.equal(raw.includes(retiredSurface), false, `retired loader surface ${retiredSurface} must be gone from source`);
+  }
 
   assert.equal(indexExports.instantiateWxWasm, instantiateWxWasm);
   assert.equal(indexExports.cleanPackageWasmPath, cleanPackageWasmPath);
@@ -694,6 +702,8 @@ test('loader source hygiene and platform index re-export are intact', () => {
   assert.equal(indexExports.WxWasmLoaderError, WxWasmLoaderError);
   assert.equal(indexExports.AUDIT_CORE_EXPORTS, AUDIT_CORE_EXPORTS);
   assert.equal(indexExports.WASM_EXPORT_PROFILES, WASM_EXPORT_PROFILES);
+  assert.equal(Object.prototype.hasOwnProperty.call(WX_WASM_ERROR_CODES, 'LEGACY_KERNEL_PATH'), false, 'retired legacy path error code must be gone');
+  assert.equal(WX_WASM_ERROR_CODES.NON_CANONICAL_CORE_PATH, 'WX_WASM_NON_CANONICAL_CORE_PATH');
   for (const retired of [
     'AUDIT_LAYOUT_KERNEL_EXPORTS',
     'AUDIT_LAYOUT_KERNEL_REQUIRED_EXPORTS',
@@ -701,7 +711,17 @@ test('loader source hygiene and platform index re-export are intact', () => {
     'AUDIT_FONT_SHAPER_REQUIRED_EXPORTS',
     'WX_ENTRY_AUDIT_WASM_PATHS',
     'WX_ENTRY_DEFAULT_FONT_WASM_PATH',
+    'LEGACY_STANDALONE_KERNEL_WASM_BASENAMES',
+    'isLegacyStandaloneKernelWasmPath',
+    'selectCoreNamespaceExports',
   ]) {
     assert.equal(Object.prototype.hasOwnProperty.call(indexExports, retired), false, `retired export ${retired} must be gone from index`);
+  }
+  for (const retired of [
+    'LEGACY_STANDALONE_KERNEL_WASM_BASENAMES',
+    'isLegacyStandaloneKernelWasmPath',
+    'selectCoreNamespaceExports',
+  ]) {
+    assert.equal(Object.prototype.hasOwnProperty.call(loaderExports, retired), false, `retired export ${retired} must be gone from loader`);
   }
 });
