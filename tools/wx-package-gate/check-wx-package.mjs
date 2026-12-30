@@ -12,9 +12,8 @@ export const EXIT_PASS = 0;
 export const EXIT_SIZE_LIMIT_FAIL = 1;
 export const EXIT_STRUCTURAL_ERROR = 2;
 
-const VALUE_FLAGS = new Set(['--dir', '--zip', '--manifest', '--json', '--audit-wasm-mode']);
+const VALUE_FLAGS = new Set(['--dir', '--zip', '--manifest', '--json']);
 const BOOLEAN_FLAGS = new Set(['--require-audit-wasm']);
-const AUDIT_WASM_MODE_VALUES = new Set(['core']);
 
 export function parseCheckWxPackageArgs(argv) {
   if (!Array.isArray(argv)) {
@@ -26,7 +25,6 @@ export function parseCheckWxPackageArgs(argv) {
     manifest: null,
     json: null,
     requireAuditWasm: false,
-    auditWasmMode: null,
     help: false,
   };
   for (let i = 0; i < argv.length; i += 1) {
@@ -66,21 +64,14 @@ export function parseCheckWxPackageArgs(argv) {
     const valueKey = flag === '--dir' ? 'dir'
       : flag === '--zip' ? 'zip'
         : flag === '--manifest' ? 'manifest'
-          : flag === '--json' ? 'json'
-            : 'auditWasmMode';
+          : 'json';
     if (options[valueKey] !== null) {
       throw new Error(`参数 ${flag} 重复指定，拒绝用最后一个值覆盖前面的值以免误判检查对象`);
-    }
-    if (flag === '--audit-wasm-mode') {
-      if (!AUDIT_WASM_MODE_VALUES.has(value)) {
-        throw new Error(`参数 --audit-wasm-mode 取值非法：${value}（仅支持 core；legacy-two-wasm 双 wasm 模式已随 M223 删除）`);
-      }
     }
     if (flag === '--dir') options.dir = value;
     else if (flag === '--zip') options.zip = value;
     else if (flag === '--manifest') options.manifest = value;
     else if (flag === '--json') options.json = value;
-    else if (flag === '--audit-wasm-mode') options.auditWasmMode = value;
   }
   return options;
 }
@@ -88,8 +79,8 @@ export function parseCheckWxPackageArgs(argv) {
 export function usageText() {
   return [
     'Usage:',
-    '  node tools/wx-package-gate/check-wx-package.mjs --dir <目录> [--manifest <game.json路径>] [--json <输出json路径>] [--require-audit-wasm] [--audit-wasm-mode core]',
-    '  node tools/wx-package-gate/check-wx-package.mjs --zip <zip路径> [--manifest <zip内路径或外部game.json路径>] [--json <输出json路径>] [--require-audit-wasm] [--audit-wasm-mode core]',
+    '  node tools/wx-package-gate/check-wx-package.mjs --dir <目录> [--manifest <game.json路径>] [--json <输出json路径>] [--require-audit-wasm]',
+    '  node tools/wx-package-gate/check-wx-package.mjs --zip <zip路径> [--manifest <zip内路径或外部game.json路径>] [--json <输出json路径>] [--require-audit-wasm]',
     '',
     'Limits (hard fail, never warn-pass):',
     '  main            <= 4,194,304 B (4 MiB, official; advisory warn line 3.8 MiB)',
@@ -97,11 +88,16 @@ export function usageText() {
     '  independent sub <= 4,194,304 B (4 MiB, official)',
     '  normal sub      uncapped (official: no per-package limit; only total 30 MiB binds, ADR-029)',
     '',
-    'Audit wasm placement (M1460/M1491/M186/M196/M223/M232/M256, fail-closed when enabled):',
+    'Audit wasm placement (M1460/M1491/M186/M196/M223/M232/M256/M325, fail-closed when enabled):',
     '  Auto-enabled when the package or manifest carries an audit wasm entry',
     '  (audit-wasm/audit_core.wasm, audit-wasm/audit_core.wasm.br);',
     '  --require-audit-wasm forces it for any package.',
-    '  The single unified core is the only audit wasm final form:',
+    '  Canonical wasm rule (M325, unconditional): the ONLY wasm artifacts allowed',
+    '  in a wx package are the canonical unified core paths',
+    '  audit-wasm/audit_core.wasm and audit-wasm/audit_core.wasm.br. Any other',
+    '  .wasm / .wasm.br path anywhere in the package (any basename, plain or',
+    '  brotli twin) fails closed with NON_CANONICAL_WASM_PRESENT -- there are no',
+    '  per-legacy-name rejection lists and no selectable wasm mode.',
     '  audit-wasm/audit_core.wasm must exist at the canonical path, exceed',
     '  50,000 B and match manifest byte sizes when declared; when readable',
     '  bytes are available (dir/ZIP) it must pass final-form validation against',
@@ -110,15 +106,8 @@ export function usageText() {
     '  must equal readable lengths (M92-R2). Any audit-wasm/audit_core.wasm.br',
     '  twin, when present, must brotli-decompress (budget bounded, floor on',
     '  decompressed bytes) to the same pinned module and agree byte-for-byte',
-    '  with the shipped plain module.',
-    '  The retired standalone layout/font shaper wasm',
-    '  (audit_layout_kernel.wasm / audit_font_shaper.wasm and their .wasm.br',
-    '  twins) must never appear anywhere in a package (hard fail',
-    '  STANDALONE_KERNEL_WASM_PRESENT); stray audit-named .wasm.br files outside',
-    '  the canonical twin paths are rejected; legacy typora layout_kernel.wasm',
-    '  must be absent; .faf1 / *.fontasset FontAsset files must live in',
-    '  subpackages only (never the main package). --audit-wasm-mode only',
-    '  accepts `core` (legacy-two-wasm was retired).',
+    '  with the shipped plain module. .faf1 / *.fontasset FontAsset files must',
+    '  live in subpackages only (never the main package).',
     '',
     '  Contract (M92-R2): build-wx auditWasmOverrides substitute wasm',
     '  artifact bytes only -- they never bypass this gate. A substituted',
@@ -176,7 +165,6 @@ export function runCli(argv = process.argv.slice(2), streams = {}) {
       zip: opts.zip,
       manifest: opts.manifest,
       requireAuditWasm: opts.requireAuditWasm === true,
-      auditWasmMode: opts.auditWasmMode ?? undefined,
     });
     result.cli = {
       dir: opts.dir,
@@ -184,7 +172,6 @@ export function runCli(argv = process.argv.slice(2), streams = {}) {
       manifest: opts.manifest,
       json: opts.json ? path.resolve(opts.json) : null,
       requireAuditWasm: opts.requireAuditWasm === true,
-      auditWasmMode: opts.auditWasmMode,
     };
 
     stdout.write(`${formatPackageGateReport(result)}\n`);
