@@ -184,6 +184,26 @@
 //! f32 (per-entry relative rounding bound 2^-24, absolute parity vs the JS
 //! f64 oracle asserted within 1e-6). Existing table strides / offsets are
 //! untouched and `air_render_abi_version` stays 3.
+//!
+//! Cargo feature `abi-v10 = ["abi-v9"]` (default off, M424 GEOM-2 G2-b) adds
+//! the background-layer geometry slice (88 functions / 91 exports with
+//! `abi-v10` on; the 43/46, 52/55, 55/58, 68/71, 73/76, 77/80, 80/83, 82/85
+//! and 85/88 lower-profile surfaces stay unchanged): for every UST1
+//! `backgroundLayers` layer the kernel consumes the per-layer geometry fields
+//! (`size_kind`, `size_x`, `size_y`, `position_x`, `position_y`, `repeat_x`,
+//! `repeat_y`, `clip`, `origin`) plus the node border / padding insets (style
+//! words 35..42 / 27..34, px-only — a non-px padding unit fails closed as
+//! feature 30 `FEATURE_BG_GEOMETRY_PADDING_UNIT`) and the image layer natural
+//! size (`ResourceTable.natural`), resolves the positioning area, positioned
+//! image rect and per-tile rects with the same math as JS
+//! `resolveLayerTileRects` / `resolveLayerImageGeometry`
+//! (`src/air-assembly/background-geometry.mjs`) over the shared gradient
+//! context / viewport, and emits per-tile geometry rows through
+//! `air_render_bg_geometry_count` / `_ptr` / `_stride_floats` (stride 24 f32:
+//! `[nodeId, layerIndex, layerCount, tileIndex, tileCount, layerKind,
+//! sizeKind, repeatX, repeatY, clip, origin, flags, tileRect x/y/w/h,
+//! areaRect x/y/w/h, imageRect x/y/w/h]`). Existing table strides / offsets
+//! are untouched and `air_render_abi_version` stays 3.
 
 pub mod core_embed;
 pub mod gradient;
@@ -201,6 +221,8 @@ pub mod s2d;
 pub mod s2f;
 #[cfg(feature = "abi-v7")]
 pub mod s2i;
+#[cfg(feature = "abi-v10")]
+pub mod bg_geometry;
 #[cfg(feature = "abi-v2")]
 pub use side_tables::{
     FILTER_KIND_BLUR, FILTER_KIND_BRIGHTNESS, FILTER_KIND_CONTRAST, FILTER_KIND_DROP_SHADOW,
@@ -229,6 +251,53 @@ pub const ITEM_INSTANCE_RANGE_STRIDE_U32: usize = crate::s2i::ITEM_INSTANCE_RANG
 /// padding insets t/r/b/l, reserved x3]`.
 #[cfg(feature = "abi-v8")]
 pub const CLIP_REFBOX_STRIDE_U32: usize = crate::side_tables::CLIP_REFBOX_STRIDE_U32;
+
+/// Background-layer geometry output table row stride in f32 words (96 B,
+/// feature `abi-v10`): `[nodeId, layerIndex, layerCount, tileIndex,
+/// tileCount, layerKind, sizeKind, repeatX, repeatY, clip, origin, flags,
+/// tileRect x/y/w/h, areaRect x/y/w/h, imageRect x/y/w/h]`.
+#[cfg(feature = "abi-v10")]
+pub const BG_GEOMETRY_STRIDE_FLOATS: usize = crate::bg_geometry::BG_GEOMETRY_STRIDE_FLOATS;
+#[cfg(feature = "abi-v10")]
+pub const BG_GEOMETRY_OFF_NODE_ID: usize = crate::bg_geometry::BG_GEOMETRY_OFF_NODE_ID;
+#[cfg(feature = "abi-v10")]
+pub const BG_GEOMETRY_OFF_LAYER_INDEX: usize = crate::bg_geometry::BG_GEOMETRY_OFF_LAYER_INDEX;
+#[cfg(feature = "abi-v10")]
+pub const BG_GEOMETRY_OFF_LAYER_COUNT: usize = crate::bg_geometry::BG_GEOMETRY_OFF_LAYER_COUNT;
+#[cfg(feature = "abi-v10")]
+pub const BG_GEOMETRY_OFF_TILE_INDEX: usize = crate::bg_geometry::BG_GEOMETRY_OFF_TILE_INDEX;
+#[cfg(feature = "abi-v10")]
+pub const BG_GEOMETRY_OFF_TILE_COUNT: usize = crate::bg_geometry::BG_GEOMETRY_OFF_TILE_COUNT;
+#[cfg(feature = "abi-v10")]
+pub const BG_GEOMETRY_OFF_LAYER_KIND: usize = crate::bg_geometry::BG_GEOMETRY_OFF_LAYER_KIND;
+#[cfg(feature = "abi-v10")]
+pub const BG_GEOMETRY_OFF_SIZE_KIND: usize = crate::bg_geometry::BG_GEOMETRY_OFF_SIZE_KIND;
+#[cfg(feature = "abi-v10")]
+pub const BG_GEOMETRY_OFF_REPEAT_X: usize = crate::bg_geometry::BG_GEOMETRY_OFF_REPEAT_X;
+#[cfg(feature = "abi-v10")]
+pub const BG_GEOMETRY_OFF_REPEAT_Y: usize = crate::bg_geometry::BG_GEOMETRY_OFF_REPEAT_Y;
+#[cfg(feature = "abi-v10")]
+pub const BG_GEOMETRY_OFF_CLIP: usize = crate::bg_geometry::BG_GEOMETRY_OFF_CLIP;
+#[cfg(feature = "abi-v10")]
+pub const BG_GEOMETRY_OFF_ORIGIN: usize = crate::bg_geometry::BG_GEOMETRY_OFF_ORIGIN;
+#[cfg(feature = "abi-v10")]
+pub const BG_GEOMETRY_OFF_FLAGS: usize = crate::bg_geometry::BG_GEOMETRY_OFF_FLAGS;
+#[cfg(feature = "abi-v10")]
+pub const BG_GEOMETRY_OFF_TILE_RECT: usize = crate::bg_geometry::BG_GEOMETRY_OFF_TILE_RECT;
+#[cfg(feature = "abi-v10")]
+pub const BG_GEOMETRY_OFF_AREA_RECT: usize = crate::bg_geometry::BG_GEOMETRY_OFF_AREA_RECT;
+#[cfg(feature = "abi-v10")]
+pub const BG_GEOMETRY_OFF_IMAGE_RECT: usize = crate::bg_geometry::BG_GEOMETRY_OFF_IMAGE_RECT;
+#[cfg(feature = "abi-v10")]
+pub const BG_GEOMETRY_FLAG_KEEP_LEGACY: u32 = crate::bg_geometry::BG_GEOMETRY_FLAG_KEEP_LEGACY;
+#[cfg(feature = "abi-v10")]
+pub const BG_GEOMETRY_FLAG_EMPTY: u32 = crate::bg_geometry::BG_GEOMETRY_FLAG_EMPTY;
+#[cfg(feature = "abi-v10")]
+pub const BG_GEOMETRY_FLAG_TILE_BUDGET: u32 = crate::bg_geometry::BG_GEOMETRY_FLAG_TILE_BUDGET;
+#[cfg(feature = "abi-v10")]
+pub const BG_GEOMETRY_FLAG_CLIP_TEXT: u32 = crate::bg_geometry::BG_GEOMETRY_FLAG_CLIP_TEXT;
+#[cfg(feature = "abi-v10")]
+pub const MAX_BACKGROUND_TILES: usize = crate::bg_geometry::MAX_BACKGROUND_TILES;
 
 /// Input node row stride in u32 words (48 B).
 pub const NODE_STRIDE_U32: usize = 12;
@@ -603,6 +672,11 @@ pub const TEXT_GRADIENT_STOP_START: usize = 14;
 /// Feature code 29 (M268): text gradient descriptor carries more stops than
 /// the 128-word descriptor row can hold (`TEXT_GRADIENT_MAX_STOPS`).
 pub const FEATURE_TEXT_GRADIENT_STOPS: u32 = 29;
+/// Feature code 30 (M424 GEOM-2 G2-b): a node resolving a UST1
+/// `backgroundLayers` row carries a non-px padding unit in StyleRecord v2
+/// words 27..34 (`padding_non_px`); the px-only insets model cannot resolve
+/// the content box / padding-box geometry.
+pub const FEATURE_BG_GEOMETRY_PADDING_UNIT: u32 = 30;
 
 pub const KIND_BOX: f64 = 1.0;
 pub const KIND_LINEAR_GRAD: f64 = 2.0;

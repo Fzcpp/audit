@@ -143,6 +143,11 @@ pub struct RenderSession {
     /// = 12 f32 words) of the last successful build (feature `abi-v6`).
     #[cfg(feature = "abi-v6")]
     pub bg_layer_info: Vec<f32>,
+    /// Background-layer geometry rows (stride
+    /// `bg_geometry::BG_GEOMETRY_STRIDE_FLOATS` = 24 f32 words) of the last
+    /// successful build (feature `abi-v10`).
+    #[cfg(feature = "abi-v10")]
+    pub bg_geometry: Vec<f32>,
     /// Per-item instance-range table rows (u32 stride
     /// `s2i::ITEM_INSTANCE_RANGE_STRIDE_U32` = 2: `[instanceStart,
     /// instanceCount]`) of the last successful build (feature `abi-v7`).
@@ -234,6 +239,8 @@ impl RenderSession {
             max_gradient_repeat_tiles: crate::s2f::DEFAULT_MAX_GRADIENT_REPEAT_TILES,
             #[cfg(feature = "abi-v6")]
             bg_layer_info: Vec::new(),
+            #[cfg(feature = "abi-v10")]
+            bg_geometry: Vec::new(),
             #[cfg(feature = "abi-v7")]
             item_instance_ranges: Vec::new(),
             #[cfg(feature = "abi-v8")]
@@ -502,6 +509,10 @@ impl RenderSession {
         {
             self.bg_layer_info.clear();
         }
+        #[cfg(feature = "abi-v10")]
+        {
+            self.bg_geometry.clear();
+        }
         #[cfg(feature = "abi-v7")]
         {
             self.item_instance_ranges.clear();
@@ -650,6 +661,8 @@ impl RenderSession {
         let image_items = output.image_items;
         #[cfg(feature = "abi-v6")]
         let bg_layer_info = output.bg_layer_info;
+        #[cfg(feature = "abi-v10")]
+        let bg_geometry = output.bg_geometry;
         let items = output.items;
 
         let mut item_table: Vec<f32> = Vec::with_capacity(items.len() * ITEM_STRIDE_FLOATS);
@@ -742,6 +755,10 @@ impl RenderSession {
         #[cfg(feature = "abi-v6")]
         {
             self.bg_layer_info = bg_layer_info;
+        }
+        #[cfg(feature = "abi-v10")]
+        {
+            self.bg_geometry = bg_geometry;
         }
         self.plan_version = self.plan_version.wrapping_add(1);
         self.last_status = STATUS_OK;

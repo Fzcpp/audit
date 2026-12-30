@@ -1437,6 +1437,18 @@ export function runKernelTables(kernel, viewport, tables, options = {}) {
       bgLayerInfo = new Float32Array(e.memory.buffer, p, bgLayerInfoCount * bgLayerInfoStride).slice();
     }
   }
+  // M424 abi-v10 background-layer geometry table (present only under abi-v10).
+  let bgGeometryCount = 0;
+  let bgGeometry = new Float32Array(0);
+  let bgGeometryStride = 0;
+  if (typeof e.air_render_bg_geometry_count === 'function') {
+    bgGeometryCount = e.air_render_bg_geometry_count(handle);
+    bgGeometryStride = e.air_render_bg_geometry_stride_floats();
+    if (bgGeometryCount > 0) {
+      const p = e.air_render_bg_geometry_ptr(handle);
+      bgGeometry = new Float32Array(e.memory.buffer, p, bgGeometryCount * bgGeometryStride).slice();
+    }
+  }
   // M335 abi-v5 S2d image-item descriptor table (present only under abi-v5).
   let imageItemCount = 0;
   let imageItems = new Float32Array(0);
@@ -1474,6 +1486,9 @@ export function runKernelTables(kernel, viewport, tables, options = {}) {
     bgLayerInfoCount,
     bgLayerInfo,
     bgLayerInfoStride,
+    bgGeometryCount,
+    bgGeometry,
+    bgGeometryStride,
     imageItemCount,
     imageItems,
     imageItemStride,

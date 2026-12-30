@@ -364,7 +364,7 @@ fn metadata_describes_46_export_abi_contract() {
             assert!(core_embed::EXPORT_FUNCTION_NAMES.contains(&name));
         }
     }
-    #[cfg(feature = "abi-v9")]
+    #[cfg(all(feature = "abi-v9", not(feature = "abi-v10")))]
     {
         assert_eq!(core_embed::EXPORT_FUNCTION_COUNT, 85);
         assert_eq!(core_embed::WASM_EXPORT_COUNT, 88);
@@ -377,6 +377,29 @@ fn metadata_describes_46_export_abi_contract() {
             assert!(
                 core_embed::EXPORT_FUNCTION_NAMES.contains(&added),
                 "missing abi-v9 export {added}"
+            );
+            assert!(
+                !core_embed::V1_EXPORT_FUNCTION_NAMES.contains(&added),
+                "{added} must not be part of the v1 export list"
+            );
+        }
+        for name in core_embed::V1_EXPORT_FUNCTION_NAMES {
+            assert!(core_embed::EXPORT_FUNCTION_NAMES.contains(&name));
+        }
+    }
+    #[cfg(feature = "abi-v10")]
+    {
+        assert_eq!(core_embed::EXPORT_FUNCTION_COUNT, 88);
+        assert_eq!(core_embed::WASM_EXPORT_COUNT, 91);
+        assert_eq!(core_embed::V1_EXPORT_FUNCTION_NAMES.len(), 43);
+        for added in [
+            "air_render_bg_geometry_count",
+            "air_render_bg_geometry_ptr",
+            "air_render_bg_geometry_stride_floats",
+        ] {
+            assert!(
+                core_embed::EXPORT_FUNCTION_NAMES.contains(&added),
+                "missing abi-v10 export {added}"
             );
             assert!(
                 !core_embed::V1_EXPORT_FUNCTION_NAMES.contains(&added),
@@ -500,6 +523,7 @@ fn source_has_no_extra_no_mangle_exports() {
         ("side_tables.rs", include_str!("../src/side_tables.rs")),
         ("s2d.rs", include_str!("../src/s2d.rs")),
         ("style.rs", include_str!("../src/style.rs")),
+        ("bg_geometry.rs", include_str!("../src/bg_geometry.rs")),
         ("transform.rs", include_str!("../src/transform.rs")),
         ("wasm_abi.rs", include_str!("../src/wasm_abi.rs")),
     ];
@@ -521,25 +545,28 @@ fn source_has_no_extra_no_mangle_exports() {
     // gated exports plus the 3 `abi-v3` gated exports plus the 13 `abi-v4`
     // gated exports plus the 5 `abi-v5` gated S2d exports plus the 4 `abi-v6`
     // S2f exports plus the 3 `abi-v7` S2i exports plus the 2 `abi-v8` GEOM-1
-    // clip exports plus the 3 `abi-v9` filter-matrix exports; only the active
+    // clip exports plus the 3 `abi-v9` filter-matrix exports plus the 3
+    // `abi-v10` background-layer geometry exports; only the active
     // build compiles the gated ones in.
     #[cfg(not(feature = "abi-v2"))]
-    assert_eq!(total_no_mangle, core_embed::EXPORT_FUNCTION_COUNT + 9 + 3 + 13 + 5 + 4 + 3 + 2 + 3);
+    assert_eq!(total_no_mangle, core_embed::EXPORT_FUNCTION_COUNT + 9 + 3 + 13 + 5 + 4 + 3 + 2 + 3 + 3);
     #[cfg(all(feature = "abi-v2", not(feature = "abi-v3")))]
-    assert_eq!(total_no_mangle, core_embed::EXPORT_FUNCTION_COUNT + 3 + 13 + 5 + 4 + 3 + 2 + 3);
+    assert_eq!(total_no_mangle, core_embed::EXPORT_FUNCTION_COUNT + 3 + 13 + 5 + 4 + 3 + 2 + 3 + 3);
     #[cfg(all(feature = "abi-v3", not(feature = "abi-v4")))]
-    assert_eq!(total_no_mangle, core_embed::EXPORT_FUNCTION_COUNT + 13 + 5 + 4 + 3 + 2 + 3);
+    assert_eq!(total_no_mangle, core_embed::EXPORT_FUNCTION_COUNT + 13 + 5 + 4 + 3 + 2 + 3 + 3);
     #[cfg(all(feature = "abi-v4", not(feature = "abi-v5")))]
-    assert_eq!(total_no_mangle, core_embed::EXPORT_FUNCTION_COUNT + 5 + 4 + 3 + 2 + 3);
+    assert_eq!(total_no_mangle, core_embed::EXPORT_FUNCTION_COUNT + 5 + 4 + 3 + 2 + 3 + 3);
     #[cfg(all(feature = "abi-v5", not(feature = "abi-v6")))]
-    assert_eq!(total_no_mangle, core_embed::EXPORT_FUNCTION_COUNT + 4 + 3 + 2 + 3);
+    assert_eq!(total_no_mangle, core_embed::EXPORT_FUNCTION_COUNT + 4 + 3 + 2 + 3 + 3);
     #[cfg(all(feature = "abi-v6", not(feature = "abi-v7")))]
-    assert_eq!(total_no_mangle, core_embed::EXPORT_FUNCTION_COUNT + 3 + 2 + 3);
+    assert_eq!(total_no_mangle, core_embed::EXPORT_FUNCTION_COUNT + 3 + 2 + 3 + 3);
     #[cfg(all(feature = "abi-v7", not(feature = "abi-v8")))]
-    assert_eq!(total_no_mangle, core_embed::EXPORT_FUNCTION_COUNT + 2 + 3);
+    assert_eq!(total_no_mangle, core_embed::EXPORT_FUNCTION_COUNT + 2 + 3 + 3);
     #[cfg(all(feature = "abi-v8", not(feature = "abi-v9")))]
+    assert_eq!(total_no_mangle, core_embed::EXPORT_FUNCTION_COUNT + 3 + 3);
+    #[cfg(all(feature = "abi-v9", not(feature = "abi-v10")))]
     assert_eq!(total_no_mangle, core_embed::EXPORT_FUNCTION_COUNT + 3);
-    #[cfg(feature = "abi-v9")]
+    #[cfg(feature = "abi-v10")]
     assert_eq!(total_no_mangle, core_embed::EXPORT_FUNCTION_COUNT);
 }
 

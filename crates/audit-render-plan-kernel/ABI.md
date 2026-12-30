@@ -3652,3 +3652,166 @@ wasm dist added): **411,395 B**, 0 imports, 88 exports (85 functions), sha256
 `--offline --locked --release --target wasm32-unknown-unknown --features
 abi-v9` from this tree. Size / sha are provenance only — no exact pin is
 asserted by tests (M429 policy).
+
+## ABI v10 — GEOM-2 G2-b background-layer geometry table (Cargo feature `abi-v10`, M424)
+
+Compiled only under Cargo feature `abi-v10 = ["abi-v9"]` (default off). The
+v1 (43/46), abi-v2 (52/55), abi-v3 (55/58), abi-v4 (68/71), abi-v5 (73/76),
+abi-v6 (77/80), abi-v7 (80/83), abi-v8 (82/85) and abi-v9 (85/88) artifacts
+stay unchanged in behavior; `abi-v10` adds 3 exports (88 functions / 91
+exports). Every existing table stride / offset is untouched (item 72,
+instance 44, batch 8, bg-layer-info 12, filter-state 8, filter-step 4,
+filter-function 12, filter-matrix 20, group 12, clip-refbox 16, image-item
+12), and `air_render_abi_version` stays 3.
+
+The kernel now consumes the UST1 `backgroundLayers` per-layer geometry
+fields (`size_kind`, `size_x`, `size_y`, `position_x`, `position_y`,
+`repeat_x`, `repeat_y`, `clip`, `origin`) and resolves the positioning area,
+positioned image rect and per-tile rects itself instead of leaving the
+consumer to re-run JS `resolveLayerTileRects` /
+`resolveLayerImageGeometry` (`src/air-assembly/background-geometry.mjs`).
+
+### New exports (3)
+
+| Export | Signature | Contract |
+| --- | --- | --- |
+| `air_render_bg_geometry_count` | `(handle: u32) -> u32` | Number of geometry rows (one row per concrete tile, or one summary row per layer when the layer resolves to keep-legacy / budget / empty). |
+| `air_render_bg_geometry_ptr` | `(handle: u32) -> *const f32` | f32 pointer to the geometry table (gate on `air_render_bg_geometry_count`; valid until the next mutating call; null for invalid handles). |
+| `air_render_bg_geometry_stride_floats` | `() -> u32` | Row stride = 24 f32 words (96 B). |
+
+#### Geometry row (stride 24 f32 words)
+
+| Word | Field | Meaning |
+| --- | --- | --- |
+| 0 | `nodeId` | Node id (pseudo nodes carry their own node id) |
+| 1 | `layerIndex` | 0-based layer index in the UST1 `backgroundLayers` row |
+| 2 | `layerCount` | Layer count of the row |
+| 3 | `tileIndex` | 0-based tile index (`0` on summary rows) |
+| 4 | `tileCount` | Concrete tile count (`0` on summary rows) |
+| 5 | `layerKind` | UST1 `BackgroundLayer.kind` (2 gradient, 3 image) |
+| 6 | `sizeKind` | UST1 `SIDE_V2_BG_SIZE_KIND` (0 unset, 1 auto, 2 cover, 3 contain, 4 explicit) |
+| 7 | `repeatX` | UST1 `SIDE_V2_BG_REPEAT` (0 unset, 1 repeat, 2 no-repeat, 3 space, 4 round) |
+| 8 | `repeatY` | same, y axis |
+| 9 | `clip` | UST1 `SIDE_V2_BG_CLIP` (0 unset, 1 border-box, 2 padding-box, 3 content-box, 4 text) |
+| 10 | `origin` | UST1 `SIDE_V2_BG_ORIGIN` (0 unset, 1 border-box, 2 padding-box, 3 content-box) |
+| 11 | `flags` | `BG_GEOMETRY_FLAG_*` bitfield (see below) |
+| 12..15 | `tileRect` | Clipped tile rect `[x, y, w, h]` in the input box coordinate space (zeros on summary rows) |
+| 16..19 | `areaRect` | Positioning area rect `[x, y, w, h]` (zeros when the JS `resolveLayerImageGeometry` returns null) |
+| 20..23 | `imageRect` | Positioned image rect `[x, y, w, h]` (`area.x + offset.x`, `area.y + offset.y`, image size; zeros when `resolveLayerImageGeometry` returns null) |
+
+Flags (`BG_GEOMETRY_FLAG_*`):
+- bit 0 `KEEP_LEGACY` (1): JS `resolveLayerTileRects` returned `null` (default
+  full-box paint: the single clipped tile covers the whole clip area, so the
+  consumer keeps the legacy full-box quad).
+- bit 1 `EMPTY` (2): JS returned `[]` (empty positioning area / image size /
+  no positive tile: the layer paints nothing).
+- bit 2 `TILE_BUDGET` (4): the tile count would exceed `MAX_BACKGROUND_TILES`
+  (1024); combined with `KEEP_LEGACY` (JS returns `null` for the budget case).
+- bit 3 `CLIP_TEXT` (8): the layer `clip` code is `text` (4); the clip area
+  falls back to the positioning area (JS `geom.clip !== 'text'` guard).
+
+### Oracle math (JS `background-geometry.mjs` parity)
+
+- **Box / insets**: the input box is the node's screen-space border box
+  (`to_screen_rect`, same coordinate space as the emitted item rects).
+  Border insets come from StyleRecord v2 words 35..42, padding insets from
+  words 27..34 (px-only). A node resolving a `backgroundLayers` row with a
+  non-px padding unit (`padding_non_px`) fails closed with feature code 30
+  `FEATURE_BG_GEOMETRY_PADDING_UNIT` (`STATUS_UNSUPPORTED_FEATURE`,
+  `unsupported_feature = 30`).
+- **Positioning area**: `resolveOriginArea` — origin `border-box` = box,
+  `content-box` = box inset by border + padding, every other code (unset /
+  `padding-box`) = box inset by border (padding-box).
+- **Clip area**: clip `border-box` / `padding-box` / `content-box` =
+  `areaForBoxKeyword`; unset / `text` = the positioning area.
+- **Image size**: `cover` / `contain` scale the natural size (image layers
+  take `ResourceTable.natural` via the UST1 `images` row `resource_id`;
+  gradient layers have no natural size → area size); explicit lengths use
+  the CSS auto rules (auto axis takes the area axis unless a natural aspect
+  ratio is known and the other axis is fixed). Unset / auto size = auto/auto.
+- **Position**: `resolvePositionAxisPx` — CSS percentage formula
+  `areaStart + (areaSize - imageSize) * pct`, edge keywords
+  (`left`/`top` = start, `right`/`bottom` = end, `center` = span/2) with
+  optional length offsets (UST1 axis kinds 1 keyword / 2 length /
+  3 edgeOffset; unset = 0%).
+- **Lengths**: `px`, `%` (against the area axis / position span), `em`
+  (element font size, style words 75/76), `rem` (session root font size,
+  `air_render_set_context`), `vw` / `vh` (session viewport,
+  `air_render_set_viewport`), `ch` (0.5em fallback), `linear` (calc
+  `pct% + pxTerm`). `unset` / `auto` units resolve to no concrete length.
+- **Tiling**: per-axis intervals (`repeat` anchored at the positioned origin
+  and extending both ways, `no-repeat` single interval, `space` distributed
+  gaps, `round` rescaled tiles); tiles are the positive intersections of the
+  x/y intervals with the clip area (y outer, x inner order). `tiles.length
+  === 1` covering the whole clip area == box signals `KEEP_LEGACY`; more
+  than `MAX_BACKGROUND_TILES` (1024) intervals/tiles signals `TILE_BUDGET`.
+- Values are computed in `f64` and stored once as `f32`; the JS parity test
+  asserts rects within `1e-4` absolute against `resolveLayerTileRects` /
+  `resolveLayerImageGeometry` with the same numeric inputs.
+
+### Export surface / embedding under `abi-v10`
+
+`core_embed::EXPORT_FUNCTION_COUNT` = 88, `WASM_EXPORT_COUNT` = 91,
+`EXPORT_FUNCTION_NAMES` / `export_symbols()` include the 3 new names sorted;
+cfg splits are 43/46 (default), 52/55 (`abi-v2` only), 55/58 (`abi-v3`
+without `abi-v4`), 68/71 (`abi-v4` without `abi-v5`), 73/76 (`abi-v5`
+without `abi-v6`), 77/80 (`abi-v6` without `abi-v7`), 80/83 (`abi-v7`
+without `abi-v8`), 82/85 (`abi-v8` without `abi-v9`), 85/88 (`abi-v9`
+without `abi-v10`), 88/91 (`abi-v10`). `crates/audit-core` is NOT touched by
+M424: enabling `audit-render-plan-kernel/abi-v10` in a core profile and
+updating the pinned core export tables / dist rebuild is a follow-up.
+
+### Build / test (M424)
+
+```bash
+cargo test --offline --locked --manifest-path crates/audit-render-plan-kernel/Cargo.toml
+cargo test --offline --locked --features abi-v10 --manifest-path crates/audit-render-plan-kernel/Cargo.toml --test abi_v10
+cargo build --offline --locked --release --target wasm32-unknown-unknown --features abi-v10 \
+  --manifest-path crates/audit-render-plan-kernel/Cargo.toml
+mkdir -p out/abi-v10 && cp crates/audit-render-plan-kernel/target/wasm32-unknown-unknown/release/audit_render_plan_kernel.wasm out/abi-v10/
+node --test test/air-render-plan-kernel/abi-v10-bg-geometry.test.mjs
+```
+
+M424 coverage: Rust `tests/abi_v10.rs` (21 tests): export surface / stride /
+offset probes (88/91, stride 24, existing strides 72/44/8/20/8/16/12, invalid
+handles); geometry math (`resolve_layer_geometry`) for default keep-legacy,
+explicit size + positioned no-repeat tile, repeat tiling both ways, space /
+round, cover / contain natural aspect ratio, position keywords / percentage /
+edge offsets, origin / clip box insets with border + padding, clip text,
+length units em / rem / vw / vh / ch / linear / percent, empty and tile
+budget outcomes; end-to-end builds emitting the 24-float rows (single tiled
+layer, keep-legacy summary row, multi-layer index order with insets, image
+layer natural size via `air_render_set_resources`, non-px padding fail-closed
+feature 30, hidden / plain node zero rows, failed build clearing the table,
+tiled repeat rows + clip-text flag, budget summary flags, empty summary
+flag). JS `test/air-render-plan-kernel/abi-v10-bg-geometry.test.mjs` (8
+tests, skips unless `out/abi-v10/audit_render_plan_kernel.wasm` is built):
+91/88 export surface + stride 24 + 0 imports; parity matrix against
+`resolveLayerTileRects` / `resolveLayerImageGeometry` for default,
+explicit/position/repeat/space/round, origin+clip insets, cover/contain
+natural, unit context, empty size; tiled repeat row count + clip-text flag;
+tile-budget summary flags; non-px padding fail-closed feature 30; hidden /
+plain node zero rows and failed-build table clearing. `helpers.mjs`
+`runKernelTables` gains `bgGeometryCount` / `bgGeometry` / `bgGeometryStride`
+readback. Pre-existing base failures (unchanged by M424): `tests/abi_v8.rs`
+`export_surface_and_stride_probes` (and the `#[cfg(feature = "abi-v8")]`
+count arms in `tests/abi_v5.rs` / `abi_v6.rs` / `abi_v7.rs`) assert the
+lower-profile export counts when a higher feature is enabled.
+
+### Provenance (M424, 2026-12-30)
+
+Committed feature-off `dist/audit_render_plan_kernel.wasm` rebuilt from this
+tree: **165,900 B**, sha256
+`496f8d57f6c041ea39dc62a0224979d91f9ab60d6561e38b640fbf33dc399d36`, 0
+imports, 46 exports (43 functions + `memory` / `__data_end` / `__heap_base`);
+size is unchanged from the pre-M424 committed artifact (165,900 B, sha256
+`bd93c869b1d0d9a0e0eae5318566ee1ebded3d2acb5cef8e3eb2e9a3a1c1126a`), the 56
+differing bytes are the embedded absolute worktree path (`wt-415` in the base
+artifact vs `wt-424` here; no feature-off code path changed, all M424 code is
+`cfg(feature = "abi-v10")`). The `abi-v10` feature-on artifact built for the
+JS suite (not committed, no new wasm dist added): **423,072 B**, 0 imports,
+91 exports (88 functions), sha256
+`5407d120e10f447b96a876675623768dc499c520f57448a378c0e83a127946b9`, built
+with `--offline --locked --release --target wasm32-unknown-unknown --features
+abi-v10` from this tree. Size / sha are provenance only — no exact pin is
+asserted by tests (M429 policy).
