@@ -94,7 +94,7 @@ test('M418/M442 wx loader ABI 5 profile tables and candidate [4, 5]', () => {
   assert.equal(AUDIT_CORE_EXPORTS.length, 196);
 });
 
-test('M418/M442 wx loader accepts the committed dist-v5 (abi 5 / caps 0xfffffe) and still accepts dist-v4', async () => {
+test('M418/M442 wx loader accepts the committed dist-v5 (abi 5 / caps 0x3fffffe) and still accepts dist-v4', async () => {
   const v5Bytes = new Uint8Array(fs.readFileSync(DIST_V5));
   const host5 = makeBytePathHost({ 'audit-wasm/audit_core.wasm': v5Bytes });
   const res5 = await loadWxCoreWasm({ host: host5.host, brFallback: false });
