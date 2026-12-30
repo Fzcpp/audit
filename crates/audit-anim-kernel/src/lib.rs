@@ -54,6 +54,13 @@ pub mod values;
 #[path = "../../audit-style-kernel/src/grid.rs"]
 pub mod grid;
 
+// M272 added `contract.rs` (StyleRecord v2/v1 constants + keyword lookup);
+// `values.rs` now calls `crate::contract::lookup(crate::contract::V2_*)`,
+// so include it next to `values`/`grid` to keep the shared parser tree
+// compiling in this crate too (contract.rs is self-contained, no deps).
+#[path = "../../audit-style-kernel/src/contract.rs"]
+pub mod contract;
+
 pub mod anim;
 pub mod core_embed;
 pub mod easing;

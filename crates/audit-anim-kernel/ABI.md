@@ -436,6 +436,14 @@ plus `KernelSession::sample` flag handling and
   produces the standalone `dist/audit_anim_kernel.wasm` (15 exports / 0
   imports) deterministically for a given checkout path: two fresh
   `CARGO_TARGET_DIR` builds from this worktree are byte-identical.
+  M295 rebuild provenance (added the M272 `contract.rs` path include needed
+  by the M272 `values.rs` `crate::contract::*` alignment / vertical-align
+  keyword checks, same class as the M244 `grid.rs` include): 469,859 B,
+  sha256 `7791d3115b210e8a518fc494d97ee67dde31dd35948e6e301ad61b69ccca5f89`
+  (built in-place from worktree wt-295; two fresh `CARGO_TARGET_DIR` builds
+  identical; export surface 15 exports / 12 functions / 0 imports unchanged;
+  same size as M279, sha differs because builds embed the checkout source
+  path).
   M279 rebuild provenance (default features, extension code compiled out
   except the generalized default context path): 469,859 B, sha256
   `d17954014dd009199fed5f0b6b7afa25ddd183114fea90d9bbde812aca64873d`
