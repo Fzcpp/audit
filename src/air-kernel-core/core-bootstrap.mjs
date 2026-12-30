@@ -12,14 +12,11 @@
  *
  *   - `bindings.layout`      M113 layout options `{ layoutCore: coreBinding }`
  *                            for `createRustLayout` / `createLayoutEngine`.
- *   - `bindings.renderPlan`  M114 kernel options  `{ core: coreBinding }`
- *                            for `resolveRenderPlanKernel` /
- *                            `createRenderPlanKernel`.
- *   - `bindings.runtime`     M114 runtime deps    `{ unifiedCore: coreBinding }`
- *                            for `resolveRuntimeRenderPlanKernel(deps)` or
- *                            `createAirRuntime({ ...deps,
- *                            renderPlanKernelResolver: resolveRenderPlanKernel,
- *                            ...boot.bindings.runtime })`.
+ *   - `bindings.renderPlan`  `{ core: coreBinding }` render-plan core binding
+ *                            (Core ABI 2/3/4/5) for `createRenderPlanCoreAdapter`.
+ *   - `bindings.runtime`     runtime deps `{ unifiedCore: coreBinding }` for
+ *                            `createAirRuntime({ ...boot.bindings.runtime, ... })`
+ *                            (kernel mode resolves the core adapter directly).
  *   - `bindings.style` / `bindings.font` — capability-gated namespace-scoped
  *     exports views + shared memory + M103 session registry (style), or the
  *     font namespace view (no session handle, ABI §1.6).

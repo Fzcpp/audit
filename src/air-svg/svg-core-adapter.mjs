@@ -8,7 +8,7 @@
  * resulting handle / namespace binding here; this module never loads or
  * instantiates wasm itself (no parallel standalone wasm loader). Accepted
  * binding shapes mirror the other namespace adapters (`style-core-adapter`,
- * `font-core-adapter`, `render-plan-bridge`):
+ * `font-core-adapter`, `render-plan-core`):
  *   - a loaded core handle `{ exports, memory, capabilities }`
  *     (`loadCoreWasm` result, `bootstrapCore(...).namespaces.svg.binding`,
  *     or `bootstrapCore(...).namespaces.svg.exports`);

@@ -11,8 +11,7 @@
 // legacy STAGING_UNSUPPORTED_ANIMATION gate; the host sampler owns sampling
 // and the caller transition registry is not stepped); M413 fail-closed
 // semantics (a stale renderPlanFallback dep is ignored and cannot rescue);
-// late setRenderPlanKernel wiring in kernel mode;
-// resolveRuntimeRenderPlanKernel adapter pass-through; option validation.
+// late setRenderPlanKernel wiring in kernel mode; option validation.
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -26,12 +25,7 @@ import {
   createRenderPlanCoreAdapter,
   isRenderPlanCoreAdapter,
 } from '../../src/air-runtime/render-plan-core.mjs';
-import {
-  RENDER_PLAN_KERNEL_ERROR,
-  createRenderPlanKernel,
-  resolveRenderPlanKernel,
-  resolveRuntimeRenderPlanKernel,
-} from '../../src/air-runtime/render-plan-kernel.mjs';
+import { RUNTIME_KERNEL_ERROR_CODES } from '../../src/air-runtime/runtime.mjs';
 import * as airRuntime from '../../src/air-runtime/index.mjs';
 
 const V3_WASM = new Uint8Array(readFileSync(new URL('../../crates/audit-core/dist-v3/audit_core.wasm', import.meta.url)));
@@ -191,7 +185,7 @@ test('M387 runtime: default renderPlanMode is kernel (no core fails closed), exp
   assert.equal(defaultRig.runtime.renderPlanCore, null);
   const defaultRes = renderRig(defaultRig);
   assert.equal(defaultRes.rendered, false);
-  assert.equal(defaultRes.code, RENDER_PLAN_KERNEL_ERROR.KERNEL_UNAVAILABLE);
+  assert.equal(defaultRes.code, RUNTIME_KERNEL_ERROR_CODES.KERNEL_UNAVAILABLE);
   assert.match(String(defaultRes.error), /render-plan core adapter/);
   assert.equal(defaultRig.runtime.getStats().kernelPlanBuilds, 0);
   assert.equal(defaultRig.runtime.getStats().kernelFallbacks, 0);
@@ -228,7 +222,7 @@ test('M259 runtime: renderPlanMode option validation', () => {
   for (const value of ['bogus', 1]) {
     assert.throws(() => make({ renderPlanMode: value }), (err) => {
       assert.equal(err.name, 'RenderPlanKernelError');
-      assert.equal(err.code, RENDER_PLAN_KERNEL_ERROR.INVALID_OPTIONS);
+      assert.equal(err.code, RUNTIME_KERNEL_ERROR_CODES.INVALID_OPTIONS);
       assert.equal(err.key, 'renderPlanMode');
       return true;
     }, `renderPlanMode=${String(value)} fails closed`);
@@ -276,7 +270,7 @@ test('M259 runtime: kernel mode (Core ABI 3 dist-v3 raw binding) frame parity vs
   kernelRig.runtime.handleDirty({ node: kernelRig.card });
   const failed = renderRig(kernelRig, 1032);
   assert.equal(failed.rendered, false);
-  assert.equal(failed.code, RENDER_PLAN_KERNEL_ERROR.KERNEL_UNAVAILABLE);
+  assert.equal(failed.code, RUNTIME_KERNEL_ERROR_CODES.KERNEL_UNAVAILABLE);
   assert.match(failed.error, /render-plan core adapter/);
   assert.equal(kernelRig.runtime.getStats().failedFrames, 1);
 
@@ -333,7 +327,7 @@ test('M259 runtime: kernel mode fails closed without a core, on unsupported feat
   const noCore = makeRig({ mode: 'kernel' });
   const noCoreRes = renderRig(noCore);
   assert.equal(noCoreRes.rendered, false);
-  assert.equal(noCoreRes.code, RENDER_PLAN_KERNEL_ERROR.KERNEL_UNAVAILABLE);
+  assert.equal(noCoreRes.code, RUNTIME_KERNEL_ERROR_CODES.KERNEL_UNAVAILABLE);
   assert.match(noCoreRes.error, /render-plan core adapter/);
   assert.equal(noCore.runtime.getStats().failedFrames, 1);
   assert.equal(noCore.runtime.getStats().errorCount, 1);
@@ -442,7 +436,7 @@ test('M259 runtime: kernel mode late wiring via setRenderPlanKernel (adapter / r
   const split = instantiate(V3_WASM);
   expectKernelError(
     () => rig.runtime.setRenderPlanKernel({ build: () => ({}), invoke: () => ({}) }),
-    RENDER_PLAN_KERNEL_ERROR.INVALID_SOURCE,
+    RUNTIME_KERNEL_ERROR_CODES.INVALID_SOURCE,
   );
   // Raw core binding is wrapped into a core adapter.
   const installed = rig.runtime.setRenderPlanKernel(core);
@@ -461,7 +455,7 @@ test('M259 runtime: kernel mode late wiring via setRenderPlanKernel (adapter / r
   replacement.dispose();
   expectKernelError(
     () => rig.runtime.setRenderPlanKernel(replacement),
-    RENDER_PLAN_KERNEL_ERROR.DISPOSED,
+    RUNTIME_KERNEL_ERROR_CODES.DISPOSED,
   );
   rig.runtime.stop();
 });
@@ -475,23 +469,19 @@ function expectKernelError(fn, code, check) {
   });
 }
 
-test('M259 kernel module accepts the core adapter handle and index re-exports the adapter API', () => {
+test('M259/M437 index re-exports the render-plan core adapter API; kernel-mode runtime accepts deps.renderPlanKernel = adapter', () => {
   assert.equal(typeof airRuntime.createRenderPlanCoreAdapter, 'function');
   assert.equal(typeof airRuntime.resolveRuntimeRenderPlanCore, 'function');
   assert.equal(typeof airRuntime.normalizeStyleRowForKernel, 'function');
   assert.equal(airRuntime.RenderPlanCoreError, RenderPlanCoreError);
+  // Legacy standalone kernel module API is gone from the barrel.
+  assert.equal('resolveRenderPlanKernel' in airRuntime, false);
+  assert.equal('createRenderPlanKernel' in airRuntime, false);
+  assert.equal('resolveRuntimeRenderPlanKernel' in airRuntime, false);
 
   const adapter = createRenderPlanCoreAdapter({ exports: V3_CORE.exports, memory: V3_CORE.memory });
-  assert.equal(resolveRenderPlanKernel(adapter), adapter);
-  assert.equal(resolveRuntimeRenderPlanKernel({ renderPlanCore: adapter }), adapter);
-  assert.equal(resolveRuntimeRenderPlanKernel({ renderPlanKernel: adapter }), adapter);
-  const kernel = createRenderPlanKernel(adapter);
-  assert.equal(kernel, adapter);
-  assert.equal(kernel.mode, 'core');
-  // Existing render-plan-kernel bridge handles still resolve unchanged.
-  const legacy = createRenderPlanKernel({ exports: V3_CORE.exports, memory: V3_CORE.memory });
-  assert.equal(legacy.mode, 'unified-core');
-  legacy.dispose();
+  assert.equal(airRuntime.resolveRuntimeRenderPlanCore({ renderPlanCore: adapter }), adapter);
+  assert.equal(airRuntime.resolveRuntimeRenderPlanCore({ renderPlanKernel: adapter }), adapter);
 
   // Kernel-mode runtime accepts deps.renderPlanKernel = adapter handle.
   const rig = makeRig({ mode: 'kernel', deps: { renderPlanKernel: adapter } });
@@ -500,9 +490,13 @@ test('M259 kernel module accepts the core adapter handle and index re-exports th
   assert.equal(res.rendered, true);
   rig.runtime.stop();
   adapter.dispose();
-  expectKernelError(
-    () => resolveRenderPlanKernel(adapter),
-    RENDER_PLAN_KERNEL_ERROR.DISPOSED,
+  assert.throws(
+    () => airRuntime.resolveRuntimeRenderPlanCore({ renderPlanCore: adapter }),
+    (err) => {
+      assert.equal(err.name, 'RenderPlanCoreError');
+      assert.equal(err.code, RENDER_PLAN_CORE_ERROR.DISPOSED);
+      return true;
+    },
   );
 });
 
@@ -559,7 +553,7 @@ test('M259 P2: throwing deps.renderPlanMode getter fails closed with INVALID_OPT
   });
   assert.throws(() => createAirRuntime(deps), (err) => {
     assert.equal(err.name, 'RenderPlanKernelError');
-    assert.equal(err.code, RENDER_PLAN_KERNEL_ERROR.INVALID_OPTIONS);
+    assert.equal(err.code, RUNTIME_KERNEL_ERROR_CODES.INVALID_OPTIONS);
     assert.equal(err.key, 'renderPlanMode');
     assert.ok(err.cause instanceof Error && /renderPlanMode boom/.test(err.cause.message));
     return true;

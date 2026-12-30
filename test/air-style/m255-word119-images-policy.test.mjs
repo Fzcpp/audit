@@ -14,9 +14,6 @@
 // computedBox.relevant box keeps word 119 == 0 and interns no images row.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, readFileSync } from 'node:fs';
-import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 
 import { StyleResolver } from '../../src/air-style/resolver.mjs';
 import {
@@ -32,18 +29,8 @@ import {
   decodeStyleRecordV2Fields,
   emitStyleRecordV2ForNode,
 } from '../../src/air-style/style-record-v2-emit.mjs';
-import {
-  RENDER_PLAN_BRIDGE_FEATURE_NAME,
-  createRenderPlanBridge,
-  encodeRenderPlanSnapshot,
-} from '../../src/air-kernel-bridge/render-plan-bridge.mjs';
 import { doc, el } from './helpers.mjs';
 
-const HERE = path.dirname(fileURLToPath(import.meta.url));
-const KERNEL_WASM = path.resolve(
-  HERE,
-  '../../crates/audit-render-plan-kernel/dist/audit_render_plan_kernel.wasm',
-);
 const VP = { width: 400, height: 300 };
 const IMG_URL = 'https://example.com/pic.png';
 
@@ -247,42 +234,16 @@ test('M255 real resolver: non-default object-fit/object-position and image urls 
   );
 });
 
-test('M255 kernel consumer: real resolver rows no longer trip FEATURE_IMAGES for non-image boxes; true image rows still do', () => {
-  assert.equal(RENDER_PLAN_BRIDGE_FEATURE_NAME[12], 'images');
-  assert.equal(existsSync(KERNEL_WASM), true, 'committed render-plan kernel dist exists');
-  const bridge = createRenderPlanBridge({ wasmBytes: readFileSync(KERNEL_WASM) });
-  // The committed default-feature kernel accepts rev0 records only; strip the
-  // rev1 overlay (word 0 + 120..125) for staging, keeping every layout/paint
-  // word and all side-ref words 108..119 from the real resolver row untouched.
-  const stageRev0 = (words) => {
-    const row = Uint32Array.from(words);
-    row[0] = 0;
-    for (let word = 120; word <= 127; word += 1) row[word] = 0;
-    return row;
-  };
-  const buildRow = (words) => bridge.tryBuild(encodeRenderPlanSnapshot({
-    viewport: VP,
-    nodes: [{ nodeId: 1, kind: 'element', rect: [0, 0, 50, 20], style: stageRev0(words) }],
-  }));
-
+test('M255 policy: true image rows keep word 119 and map to FEATURE_IMAGES 12; non-image rows never do', () => {
   const nonImage = resolveRules(NON_IMAGE_RULES);
   for (const name of Object.keys(NON_IMAGE_RULES)) {
     const words = nonImage.resolver.getStyleRecordV2(nonImage.byName.get(name));
-    const result = buildRow(words);
-    if (result.ok) {
-      assert.equal(name, 'plain', 'only the plain box/background/border row builds on the default-feature kernel');
-      assert.ok(result.result.itemCount > 0, 'plain box emits a background/border item');
-      continue;
-    }
-    assert.notEqual(result.error.feature, 12, `${name}: kernel failure is not FEATURE_IMAGES`);
-    assert.notEqual(result.error.featureName, 'images', `${name}: kernel failure is not images`);
+    assert.equal(kernelSideRefFeature(stripHostOwnedWords(words), true), 0, `${name}: abi-v2 side-ref scan stays clear`);
   }
-
   const images = resolveRules(IMAGE_RULES);
   for (const name of ['fit', 'pos', 'poskw', 'fitpos', 'url', 'urlfit', 'urldef', 'shadowfit']) {
     const words = images.resolver.getStyleRecordV2(images.byName.get(name));
     assert.notEqual(words[SIDE_TABLE_REF_WORD.images] >>> 0, 0, `${name}: word 119 present`);
     assert.equal(kernelSideRefFeature(stripHostOwnedWords(words), true), 12, `${name}: abi-v2 profile reports FEATURE_IMAGES`);
   }
-  bridge.dispose();
 });

@@ -20,7 +20,7 @@ import {
 } from '../../src/air-assembly/assembly.mjs';
 import { AIR_ASSEMBLY_ERROR } from '../../src/air-assembly/errors.mjs';
 import { RENDER_PLAN_CORE_ERROR } from '../../src/air-runtime/render-plan-core.mjs';
-import { RENDER_PLAN_KERNEL_ERROR } from '../../src/air-runtime/render-plan-kernel.mjs';
+import { RUNTIME_KERNEL_ERROR_CODES } from '../../src/air-runtime/runtime.mjs';
 import { bakeCssTextsToPrecompiledTable } from '../../tools/air-compiler/bake-rules.mjs';
 import { createFakePlatform, readFontShaperWasm } from './helpers.mjs';
 
@@ -105,7 +105,7 @@ test('M387 default: unset renderPlanMode resolves to kernel and fails closed wit
       assert.equal(handle.runtime.renderPlanCore, null, `${label}: no kernel adapter without a core`);
       const frame = handle.renderFrame(16);
       assert.equal(frame.rendered, false, `${label}: kernel default without a core fails closed`);
-      assert.equal(frame.code, RENDER_PLAN_KERNEL_ERROR.KERNEL_UNAVAILABLE, `${label}: KERNEL_UNAVAILABLE`);
+      assert.equal(frame.code, RUNTIME_KERNEL_ERROR_CODES.KERNEL_UNAVAILABLE, `${label}: KERNEL_UNAVAILABLE`);
       assert.match(String(frame.error), /render-plan core adapter/);
       assert.equal(handle.getStats().kernelPlanBuilds, 0, `${label}: kernel plan builds stay 0`);
       assert.equal(handle.getStats().kernelFallbacks, 0, `${label}: kernel fallbacks stay 0`);
@@ -236,7 +236,7 @@ test('M266 kernel mode: explicit renderPlanCore binding renders and a missing co
     assert.equal(noCoreHandle.runtime.renderPlanCore, null, 'no core source resolved');
     const failed = noCoreHandle.renderFrame(16);
     assert.equal(failed.rendered, false, 'kernel mode without a core fails closed');
-    assert.equal(failed.code, RENDER_PLAN_KERNEL_ERROR.KERNEL_UNAVAILABLE);
+    assert.equal(failed.code, RUNTIME_KERNEL_ERROR_CODES.KERNEL_UNAVAILABLE);
     assert.match(String(failed.error), /render-plan core adapter/);
     const stats = noCoreHandle.getStats();
     assert.equal(stats.kernelPlanBuilds, 0);
