@@ -241,6 +241,11 @@ pub extern "C" fn air_svg_query_input_ensure(bytes: u32) -> *mut u8 {
 #[cfg(feature = "svg-query")]
 #[unsafe(no_mangle)]
 pub extern "C" fn air_svg_query_run(ptr: *const u32, word_count: u32) -> u32 {
+    // Clear any previous result and mark the call in progress BEFORE any work
+    // that could trap (panic = abort on wasm), so a caller that catches a trap
+    // never observes stale OK output/status from an earlier call.
+    QUERY_OUTPUT.with(|cell| cell.borrow_mut().clear());
+    set_query_status(crate::query::QUERY_IN_PROGRESS);
     let max_words = (crate::query::QUERY_MAX_INPUT_BYTES / 4) as u32;
     if word_count > max_words {
         return set_query_status(crate::query::QUERY_INPUT_TOO_LARGE);

@@ -51,6 +51,10 @@ pub const QUERY_STRING_POOL_INVALID: u32 = 308;
 pub const QUERY_INPUT_TOO_LARGE: u32 = 309;
 /// `resolveVarTokenValue` typed "a `var()` token survived" result.
 pub const QUERY_UNRESOLVED: u32 = 310;
+/// Sentinel stored in `air_svg_query_last_status` while a request is being
+/// dispatched: a trap (panic = abort on wasm) leaves this non-OK status and an
+/// empty output buffer behind instead of stale OK data from an earlier call.
+pub const QUERY_IN_PROGRESS: u32 = 311;
 
 /// Op codes for the SVGQ request header.
 pub const OP_RESOLVE_VAR_TOKENS: u32 = 1;
@@ -702,13 +706,29 @@ fn expect_strings(req: &QueryRequest, n: usize) -> Result<(), u32> {
     }
 }
 
-fn collect_pairs(strings: &[String], offset: usize, count: usize) -> Vec<(String, String)> {
-    let mut pairs = Vec::with_capacity(count);
+fn collect_pairs(
+    strings: &[String],
+    offset: usize,
+    count: usize,
+) -> Result<Vec<(String, String)>, u32> {
+    // Callers validate the string count with checked arithmetic first; this
+    // stays defensive: the capacity is bounded by the real slice length and
+    // every index is a checked `get`, so a crafted count can never allocate
+    // from the raw argument or panic on an out-of-bounds index.
+    let mut pairs = Vec::with_capacity(count.min(strings.len() / 2));
+    let end = offset
+        .checked_add(count.checked_mul(2).ok_or(QUERY_INVALID_ARGS)?)
+        .ok_or(QUERY_INVALID_ARGS)?;
+    if end > strings.len() {
+        return Err(QUERY_INVALID_ARGS);
+    }
     for i in 0..count {
         let base = offset + i * 2;
-        pairs.push((strings[base].clone(), strings[base + 1].clone()));
+        let name = strings.get(base).ok_or(QUERY_INVALID_ARGS)?;
+        let value = strings.get(base + 1).ok_or(QUERY_INVALID_ARGS)?;
+        pairs.push((name.clone(), value.clone()));
     }
-    pairs
+    Ok(pairs)
 }
 
 fn root_font_size_arg(has_rfs: u32, lo: u32, hi: u32) -> Result<Option<f64>, u32> {
@@ -724,18 +744,26 @@ fn dispatch(req: &QueryRequest) -> Result<Vec<u8>, u32> {
         OP_RESOLVE_VAR_TOKENS => {
             expect_args(req, 1)?;
             let pair_count = req.args[0] as usize;
-            expect_strings(req, 1 + pair_count * 2)?;
+            let expected = pair_count
+                .checked_mul(2)
+                .and_then(|n| n.checked_add(1))
+                .ok_or(QUERY_INVALID_ARGS)?;
+            expect_strings(req, expected)?;
             let value = req.strings[0].as_str();
-            let pairs = collect_pairs(&req.strings, 1, pair_count);
+            let pairs = collect_pairs(&req.strings, 1, pair_count)?;
             let use_fallback = req.flags & FLAG_VAR_USE_FALLBACK != 0;
             Ok(resolve_var_tokens_query(value, &pairs, use_fallback).into_bytes())
         }
         OP_RESOLVE_VAR_TOKEN_VALUE => {
             expect_args(req, 1)?;
             let pair_count = req.args[0] as usize;
-            expect_strings(req, 1 + pair_count * 2)?;
+            let expected = pair_count
+                .checked_mul(2)
+                .and_then(|n| n.checked_add(1))
+                .ok_or(QUERY_INVALID_ARGS)?;
+            expect_strings(req, expected)?;
             let value = req.strings[0].as_str();
-            let pairs = collect_pairs(&req.strings, 1, pair_count);
+            let pairs = collect_pairs(&req.strings, 1, pair_count)?;
             match resolve_var_token_value_query(value, &pairs) {
                 Some(out) => Ok(out.into_bytes()),
                 None => Err(QUERY_UNRESOLVED),
@@ -745,9 +773,14 @@ fn dispatch(req: &QueryRequest) -> Result<Vec<u8>, u32> {
             expect_args(req, 2)?;
             let entry_count = req.args[0] as usize;
             let custom_count = req.args[1] as usize;
-            expect_strings(req, (entry_count + custom_count) * 2)?;
-            let entries = collect_pairs(&req.strings, 0, entry_count);
-            let customs = collect_pairs(&req.strings, entry_count * 2, custom_count);
+            let total_pairs = entry_count
+                .checked_add(custom_count)
+                .ok_or(QUERY_INVALID_ARGS)?;
+            let expected = total_pairs.checked_mul(2).ok_or(QUERY_INVALID_ARGS)?;
+            expect_strings(req, expected)?;
+            let entries = collect_pairs(&req.strings, 0, entry_count)?;
+            let custom_offset = entry_count.checked_mul(2).ok_or(QUERY_INVALID_ARGS)?;
+            let customs = collect_pairs(&req.strings, custom_offset, custom_count)?;
             let filter_custom = req.flags & FLAG_CUSTOM_FILTER != 0;
             let pairs = build_custom_scope(&entries, &customs, filter_custom);
             Ok(pairs_output(&pairs))
@@ -827,17 +860,17 @@ fn dispatch(req: &QueryRequest) -> Result<Vec<u8>, u32> {
                 .and_then(|n| n.checked_add(reset_count.checked_mul(2)?))
                 .ok_or(QUERY_INVALID_ARGS)?;
             expect_strings(req, total)?;
-            let props = collect_pairs(&req.strings, 0, prop_count);
-            let direct_offset = prop_count * 2;
-            let direct: Vec<String> = req.strings[direct_offset..direct_offset + direct_count]
-                .iter()
-                .cloned()
-                .collect();
-            let resets = collect_pairs(
-                &req.strings,
-                direct_offset + direct_count,
-                reset_count,
-            );
+            let props = collect_pairs(&req.strings, 0, prop_count)?;
+            let direct_offset = prop_count.checked_mul(2).ok_or(QUERY_INVALID_ARGS)?;
+            let direct_end = direct_offset
+                .checked_add(direct_count)
+                .ok_or(QUERY_INVALID_ARGS)?;
+            let direct: Vec<String> = req
+                .strings
+                .get(direct_offset..direct_end)
+                .ok_or(QUERY_INVALID_ARGS)?
+                .to_vec();
+            let resets = collect_pairs(&req.strings, direct_end, reset_count)?;
             Ok(resolved_style_signature(&props, req.flags, &direct, &resets).into_bytes())
         }
         _ => Err(QUERY_UNKNOWN_OP),

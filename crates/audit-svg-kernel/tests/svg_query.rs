@@ -358,6 +358,42 @@ fn run_query_rejects_malformed_blobs_with_typed_statuses() {
     assert_eq!(run_query(&bad_kind).status, QUERY_INVALID_ARGS);
 }
 
+#[test]
+fn run_query_rejects_wrapped_pair_counts_without_trapping() {
+    // wasm32 `usize` is 32 bits and release overflow checks are off: crafted
+    // pair counts that wrap `1 + pair_count * 2` / `(entry + custom) * 2`
+    // must fail closed with QUERY_INVALID_ARGS, never allocate from the raw
+    // argument or index out of bounds.
+    let cases: &[(u32, &[u32], &[&str])] = &[
+        (OP_RESOLVE_VAR_TOKENS, &[0x8000_0000], &["a"]),
+        (OP_RESOLVE_VAR_TOKENS, &[0xffff_ffff], &[]),
+        (OP_RESOLVE_VAR_TOKENS, &[0x7fff_ffff], &["a"]),
+        (OP_RESOLVE_VAR_TOKEN_VALUE, &[0x8000_0000], &["a"]),
+        (OP_RESOLVE_VAR_TOKEN_VALUE, &[0xffff_ffff], &[]),
+        (OP_CUSTOM_SCOPE, &[0xffff_ffff, 1], &[]),
+        (OP_CUSTOM_SCOPE, &[0x8000_0000, 0], &[]),
+        (OP_CUSTOM_SCOPE, &[0, 0x8000_0000], &[]),
+        (OP_CUSTOM_SCOPE, &[1, 0xffff_ffff], &[]),
+        (OP_CUSTOM_SCOPE, &[0x4000_0000, 0x4000_0000], &[]),
+        (OP_RESOLVED_STYLE_SIGNATURE, &[0x8000_0000, 0, 0], &[]),
+        (OP_RESOLVED_STYLE_SIGNATURE, &[0, 0, 0x8000_0000], &[]),
+    ];
+    for (op, args, strings) in cases {
+        let words = encode_query_request(*op, 0, args, strings);
+        let resp = run_query(&words);
+        assert_eq!(
+            resp.status, QUERY_INVALID_ARGS,
+            "op {op} args {args:?} must return 305"
+        );
+        assert!(resp.output.is_empty());
+    }
+    // Sanity control: the same op with a valid count still succeeds.
+    let ok = encode_query_request(OP_RESOLVE_VAR_TOKENS, 0, &[1], &["var(--a)", "--a", "#fff"]);
+    let resp = run_query(&ok);
+    assert_eq!(resp.status, QUERY_STATUS_OK);
+    assert_eq!(std::str::from_utf8(&resp.output).unwrap(), "#fff");
+}
+
 #[cfg(feature = "svg-query")]
 #[test]
 fn query_wasm_abi_raw_pointer_path_works_natively() {
@@ -388,6 +424,26 @@ fn query_wasm_abi_raw_pointer_path_works_natively() {
     assert_eq!(wasm_abi::air_svg_query_last_status(), QUERY_BAD_MAGIC);
     assert_eq!(wasm_abi::air_svg_query_output_len(), 0);
     assert!(wasm_abi::air_svg_query_output_ptr().is_null());
+
+    // Wrapped pair counts fail closed with typed 305 (no trap) and leave no
+    // stale OK output/status behind after a successful call.
+    assert_eq!(wasm_abi::air_svg_query_run(words.as_ptr(), words.len() as u32), QUERY_STATUS_OK);
+    assert_eq!(wasm_abi::air_svg_query_output_len(), 20);
+    let wrapped = encode_query_request(OP_RESOLVE_VAR_TOKENS, 0, &[0x8000_0000], &["a"]);
+    assert_eq!(
+        wasm_abi::air_svg_query_run(wrapped.as_ptr(), wrapped.len() as u32),
+        QUERY_INVALID_ARGS
+    );
+    assert_eq!(wasm_abi::air_svg_query_last_status(), QUERY_INVALID_ARGS);
+    assert_eq!(wasm_abi::air_svg_query_output_len(), 0);
+    assert!(wasm_abi::air_svg_query_output_ptr().is_null());
+    let wrapped_custom = encode_query_request(OP_CUSTOM_SCOPE, 0, &[0xffff_ffff, 1], &[]);
+    assert_eq!(
+        wasm_abi::air_svg_query_run(wrapped_custom.as_ptr(), wrapped_custom.len() as u32),
+        QUERY_INVALID_ARGS
+    );
+    assert_eq!(wasm_abi::air_svg_query_last_status(), QUERY_INVALID_ARGS);
+    assert_eq!(wasm_abi::air_svg_query_output_len(), 0);
 
     // Pointer/argument validation and the 64 MiB staging cap.
     assert_eq!(wasm_abi::air_svg_query_run(std::ptr::null(), 4), 2);

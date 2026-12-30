@@ -120,7 +120,13 @@ SVG1 decode codes `100..=123` and option codes `200..=203`): `300`
 (> 64 MiB), `310` `UNRESOLVED` (`resolveVarTokenValue` only). `2`
 `INVALID_ARGUMENT` (null `ptr` with words) and `3` `BAD_POINTER` (range
 outside linear memory) are reused from the serializer ABI. String id
-`0xFFFFFFFF` (`QUERY_NO_STRING`) means "absent optional string".
+`0xFFFFFFFF` (`QUERY_NO_STRING`) means "absent optional string". Count
+arithmetic (`1 + pair_count * 2`, `(entry_count + custom_count) * 2`,
+`prop_count * 2 + direct_count + reset_count * 2`, `4 + channel_count * 3`)
+uses checked `usize` math, so crafted counts that would wrap on wasm32 fail
+closed with `305` before any allocation or indexing. `311` `IN_PROGRESS` is
+stored in `air_svg_query_last_status` (and the output buffer cleared) before
+dispatch so a trap can never leave stale OK data behind.
 
 | op | args | strings | output |
 | --- | --- | --- | --- |
@@ -346,27 +352,27 @@ node --test ../../test/air-svg-kernel ../../test/air-svg
 
 The committed `dist/audit_svg_kernel.wasm` is the deterministic output of the
 release build (0 imports, 12 exports = 9 `air_svg_*` + memory trio, 274,299 B,
-sha256 `5aa69973d18af40ef6c96ef44022c6c47392d5ac2aadb64baba8471ab45e1a72`,
-M393 rebuild); a clean `CARGO_TARGET_DIR` rebuild reproduces it byte-for-byte
-(two fresh target dirs agree). The committed
+sha256 `7014c7f59d560b32b7c03495532a362073223bd2bb429608b780bd4632a90544`,
+M393 r1 rebuild); a clean `CARGO_TARGET_DIR` rebuild reproduces it
+byte-for-byte (two fresh target dirs agree). The committed
 `dist-query/audit_svg_kernel.wasm` is the deterministic `--features svg-query`
 release build (0 imports, 18 exports = 9 serializer + 6 `air_svg_query_*` +
-memory trio, 302,583 B, sha256
-`05402e1d1fb748fad655901ff0e8eb521f972f25863079a24ec42c5b0c3dcbfe`, M393
+memory trio, 302,735 B, sha256
+`3316cbfc267dd6184a17ebf3f3df3de61a6a74c671eae19f61efb94e18f10797`, M393 r1
 rebuild; two fresh target dirs agree). `Cargo.lock` has no external
 dependencies. The query slice adds `src/query.rs` and the `svg-query` feature;
 the default `dist/` artifact's export surface and behavior are unchanged
-(rebuild from the same source is byte-identical, but the M393 source change
-moves the layout hash from the pre-M393 `f0714740…8a74` to `5aa69973…1a72`).
+(rebuild from the same source is byte-identical; the M393 r1 source change
+moves the layout hash from the r0 `5aa69973…1a72` to `7014c7f5…0544`).
 `audit-core` linkage is unaffected: `crates/audit-core/src/svg.rs` still links
 only the 9-export surface (`svg-query` stays default off), so no core rebuild
 is required for this slice; adopting the query exports in the unified core
 would need a core rebuild with `audit-svg-kernel/svg-query` enabled plus
 updated core export-surface gates.
 
-Verification suites: `cargo test --offline --locked` (24 existing + 9 new
+Verification suites: `cargo test --offline --locked` (24 existing + 10 new
 `tests/svg_query.rs` tests, 1 `query::tests` unit test; `--features svg-query`
-adds 2 more native raw-pointer ABI / core_embed tests), `node --test
+adds 2 more native raw-pointer ABI / core_embed tests) and `node --test
 test/air-svg-kernel` (67 tests, 1 pre-existing unrelated failure at base
 `923f22e0` in `adapter.test.mjs` "adapter fails closed when the unified core
 lacks CAP_SVG" — expects `CAPABILITY_MISSING` but gets
@@ -376,4 +382,5 @@ tests incl. the new `svg-query-kernel-parity.test.mjs`: 11 tests covering
 wasm shape, adapter validation, `resolveVarTokens` / `resolveVarTokenValue` /
 custom-scope / `svgIntrinsicSizeOf` / `svgAspectRatioOf` / `svgCssWidthPxOf` /
 `resolvedStyleSignature` / parse-helper parity vs the JS oracles, the SVGQ
-negative status matrix and the opt-in configure/clear lifecycle).
+negative status matrix (incl. wrapped pair counts ops 1/2/3 → typed 305,
+never a trap) and the opt-in configure/clear lifecycle).

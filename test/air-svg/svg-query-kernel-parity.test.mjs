@@ -507,6 +507,37 @@ test('M393 SVGQ request negative matrix: typed statuses, fail-closed output', ()
   badUtf8[badUtf8.length - 2] = 0xff;
   expectStatus(badUtf8, query.SVG_QUERY_STATUS.INVALID_UTF8);
 
+  // Wrapped pair counts (wasm32 usize wrap) must fail closed with typed 305,
+  // never trap the instance, and clear any stale OK output/status.
+  const okWords = Array.from(query.encodeSvgQueryRequest(query.SVG_QUERY_OP.PARSE_VIEW_BOX, 0, [0], ['0 0 24 12']));
+  const okRun = stageAndRun(okWords);
+  assert.equal(okRun.status, 0);
+  assert.equal(okRun.bytes.length, 36);
+  const wrappedCases = [
+    [query.SVG_QUERY_OP.RESOLVE_VAR_TOKENS, [0x80000000], ['a']],
+    [query.SVG_QUERY_OP.RESOLVE_VAR_TOKENS, [0xffffffff], []],
+    [query.SVG_QUERY_OP.RESOLVE_VAR_TOKENS, [0x7fffffff], ['a']],
+    [query.SVG_QUERY_OP.RESOLVE_VAR_TOKEN_VALUE, [0x80000000], ['a']],
+    [query.SVG_QUERY_OP.RESOLVE_VAR_TOKEN_VALUE, [0xffffffff], []],
+    [query.SVG_QUERY_OP.CUSTOM_SCOPE, [0xffffffff, 1], []],
+    [query.SVG_QUERY_OP.CUSTOM_SCOPE, [0x80000000, 0], []],
+    [query.SVG_QUERY_OP.CUSTOM_SCOPE, [0, 0x80000000], []],
+    [query.SVG_QUERY_OP.CUSTOM_SCOPE, [1, 0xffffffff], []],
+    [query.SVG_QUERY_OP.CUSTOM_SCOPE, [0x40000000, 0x40000000], []],
+    [query.SVG_QUERY_OP.RESOLVED_STYLE_SIGNATURE, [0x80000000, 0, 0], []],
+    [query.SVG_QUERY_OP.RESOLVED_STYLE_SIGNATURE, [0, 0, 0x80000000], []],
+  ];
+  for (const [op, args, strings] of wrappedCases) {
+    const words = Array.from(query.encodeSvgQueryRequest(op, 0, args, strings));
+    // stageAndRun would throw a WebAssembly.RuntimeError on a trap; a typed
+    // 305 return proves the request failed closed.
+    const r = stageAndRun(words);
+    assert.equal(r.status, query.SVG_QUERY_STATUS.INVALID_ARGS, `op ${op} args ${args}`);
+    assert.equal(r.bytes.length, 0);
+    assert.equal(wasmExports.air_svg_query_last_status(), query.SVG_QUERY_STATUS.INVALID_ARGS);
+    assert.equal(wasmExports.air_svg_query_output_len(), 0);
+  }
+
   // Zero-word request is a truncated header, null pointer with words is invalid argument.
   assert.equal(wasmExports.air_svg_query_run(0, 0), query.SVG_QUERY_STATUS.TRUNCATED);
   assert.equal(wasmExports.air_svg_query_run(0, 4), 2);
