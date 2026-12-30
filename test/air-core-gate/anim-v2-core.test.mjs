@@ -13,6 +13,9 @@
 // capability masks 0xffe / 0x1ffe; the v1 artifact links no anim namespace.
 // M331 rebuilt `dist-v2`/`dist-v3` deterministically against the M309 style
 // kernel, keeping the anim-v2 extension flags linked with no export change.
+// M374 rebuilt `dist-v2`/`dist-v3`/`dist-v4` deterministically against the
+// merged M346 render-plan KG-vis visibility slice and M369 style kernel,
+// keeping the anim-v2 extension flags linked with no export change.
 
 import test from 'node:test';
 import assert from 'node:assert/strict';

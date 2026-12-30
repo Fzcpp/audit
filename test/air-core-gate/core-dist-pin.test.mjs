@@ -37,7 +37,9 @@
 //   `abi-v2` feature and rebuilt only `dist-v2`/`dist-v3`; this v1 artifact
 //   is unchanged (still 112 / abi 1 / 0x7e). M331 likewise rebuilt only
 //   `dist-v2`/`dist-v3` against the M309 style kernel; this v1 artifact
-//   stays the M295 build (112 / abi 1 / 0x7e).
+//   stays the M295 build (112 / abi 1 / 0x7e). M374 likewise rebuilt only
+//   `dist-v2`/`dist-v3`/`dist-v4` against the M346/M369 kernels; this v1
+//   artifact stays the M295 build (112 / abi 1 / 0x7e).
 //
 // The static pass proves the byte-level structure (magic/version, zero
 // imports, single memory32, exact 112-export pin, section order / index

@@ -15,6 +15,11 @@
 //   resources/image-item exports (M335 render abi-v5) = 73 render functions.
 //   air_render_abi_version() stays 3; the v1/v2/v3 committed artifacts stay
 //   byte-identical.
+// M374 rebuilt `dist-v2`/`dist-v3`/`dist-v4` deterministically against the
+// merged M346 render-plan KG-vis visibility slice and M369 style kernel
+// (W3.5 S4b StyleRecord v2 rev2 extras slots): export surface unchanged
+// (196 exports / 193 functions / render 73 / style 20 / ABI 4 / 0x7ffe);
+// the v1 `dist/` artifact stays untouched.
 //
 // `tools/air-core-gate/core-gate.mjs` and
 // `crates/audit-core/scripts/verify-wasm.mjs` pin the same 196-export v4
