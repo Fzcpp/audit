@@ -14,7 +14,9 @@
 
 ---
 
-> **2026-12-30 状态指针（as-of base `e415afee4`，M246）**：本文为基线偏离静态审计与防回潮记录（对 typora 锁定基线 `c8b2f04`），与当前引擎产物状态无直接耦合；当前合入状态见 [`09-CURRENT-STATUS-AND-ROADMAP.md`](09-CURRENT-STATUS-AND-ROADMAP.md) §0.1k（上一轮 as-of `e6e223f7` 快照见 §0.1j）。
+> **2026-12-30 状态指针（as-of base `6ac5cc6`，M263）**：本文为基线偏离静态审计与防回潮记录（对 typora 锁定基线 `c8b2f04`），与当前引擎产物状态无直接耦合；当前合入状态（M240–M258 已合入、Web/wx/tools 切 ABI v3 `dist-v3`、M259–M262 在途）见 [`09-CURRENT-STATUS-AND-ROADMAP.md`](09-CURRENT-STATUS-AND-ROADMAP.md) §0.1l（上一轮 as-of `e415afee4` 见 §0.1k、`e6e223f7` 见 §0.1j）。
+>
+> **2026-12-30 状态指针（上一轮，as-of base `e415afee4`，M246；已被上方 supersede，原文保留）**：本文为基线偏离静态审计与防回潮记录（对 typora 锁定基线 `c8b2f04`），与当前引擎产物状态无直接耦合；当前合入状态见 [`09-CURRENT-STATUS-AND-ROADMAP.md`](09-CURRENT-STATUS-AND-ROADMAP.md) §0.1k（上一轮 as-of `e6e223f7` 快照见 §0.1j）。
 
 ## 0. 基线、引用与 Part A 铁律声明
 
