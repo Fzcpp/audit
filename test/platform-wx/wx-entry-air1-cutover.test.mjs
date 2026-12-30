@@ -11,9 +11,10 @@
 // (b) vm execution with codeGeneration { strings: false, wasm: true }: engine
 //     bundle + generated launcher + createWxEntry().bootGame() boot
 //     createWxAirBoot on one VirtualDocument, render frames with drawCalls > 0
-//     and dispose cleanly; (b5) explicit legacy fontWasmPackagePath composes
-//     through createWxEntry().bootGame() + real createWxAirBoot on a host that
-//     only ships the standalone layout/font wasm (no unified core);
+//     and dispose cleanly; (b5) retired legacy fontWasmPackagePath /
+//     layoutWasmPackagePath options are rejected fail-closed through
+//     createWxEntry().bootGame() and a legacy-only host (no unified core)
+//     fails closed instead of falling back to the standalone layout/font wasm;
 // (c) static & runtime proof the legacy mountir chain is gone (bundle source,
 //     module list, wx-entry source contain no mountPipeline / wx-mount-pipeline
 //     / prototypes/mountir / font-shaper-rs / text-l1 / kernel-session / ir-wx);
@@ -1137,12 +1138,13 @@ test('M1491 (b) engine bundle + createWxEntry().bootGame() renders AIR1 frames i
       assert.equal(controller.coreWasm.path, WX_ENTRY_AUDIT_CORE_WASM_PATHS.core);
       assert.equal(controller.coreWasm.profile, 'audit-core');
       assert.equal(controller.coreWasm.exportCount, CORE_WASM_EXPORT_COUNT);
-      assert.equal(controller.fontWasm.path, WX_ENTRY_AUDIT_CORE_WASM_PATHS.core);
-      assert.equal(controller.fontWasm.profile, 'audit-core');
-      assert.equal(controller.fontWasm.exportCount, CORE_WASM_EXPORT_COUNT);
+      // M336: the duplicate fontWasm provenance record is collapsed into the
+      // single coreWasm record; the font shaper reports only openedFaces.
+      assert.equal(Object.prototype.hasOwnProperty.call(controller, 'fontWasm'), false, 'no duplicate fontWasm provenance');
+      assert.deepEqual(Object.keys(controller.stats.font), ['openedFaces']);
       // Final form: metrics come from baked games/<id>/font.faf1 (FontAsset);
       // the legacy .ttf fontPath path is gone so no raw shaper face is opened.
-      assert.equal(controller.fontWasm.openedFaces.length, 0);
+      assert.equal(controller.stats.font.openedFaces.length, 0);
       assert.equal(controller.assembly.fontEngine.fontAssetBacked, true);
       assert.equal(controller.assembly.getStats().font.metricsSource, 'font-asset');
 
