@@ -7,13 +7,15 @@
 //! the 9 additive exports (M199 §3: UST1 side tables, clip table, draw map;
 //! plus the 2 M231 text-shadow output exports) are compiled in as well
 //! (52 functions). Cargo feature `abi-v3 = ["abi-v2"]` (default off, M243)
-//! adds the 3 handoff segment consumer exports (`air_render_set_styles_from_segment`,
-//! `air_render_set_side_tables_from_segment`, `air_render_set_tree_from_segments`,
-//! 55 functions / 58 exports) and keeps the `air_render_abi_version()` namespace
-//! version at 3. The linker emits the combined module's single `memory`,
-//! `__data_end` and `__heap_base`, so the embedded artifact keeps the same
-//! 46 exports (55 with `abi-v2`, 58 with `abi-v3`) / 0 imports contract as the
-//! standalone `dist/audit_render_plan_kernel.wasm`.
+//! adds the 3 handoff segment consumer exports (55 functions / 58 exports);
+//! Cargo feature `abi-v4 = ["abi-v3"]` (default off, M297) adds the 13 S2e
+//! exports (blend input staging, group table, filter-state descriptor
+//! tables; 68 functions / 71 exports) and keeps the
+//! `air_render_abi_version()` namespace version at 3. The linker emits the
+//! combined module's single `memory`, `__data_end` and `__heap_base`, so the
+//! embedded artifact keeps the same 46 exports (55 with `abi-v2`, 58 with
+//! `abi-v3`, 71 with `abi-v4`) / 0 imports contract as the standalone
+//! `dist/audit_render_plan_kernel.wasm`.
 //!
 //! This module defines no `#[no_mangle]` / `#[export_name]` symbols and no
 //! `static mut`; session state lives in the `const`-initialized thread-local
@@ -35,22 +37,28 @@ pub const ABI_VERSION: u32 = crate::AIR_RENDER_ABI_VERSION;
 /// Number of `#[no_mangle]` `air_render_*` function exports: 43 in the v1
 /// artifact, 52 with Cargo feature `abi-v2` (43 v1 + 7 Phase 4 + 2 text-shadow
 /// output exports), 55 with Cargo feature `abi-v3` (52 + 3 handoff segment
-/// consumer exports).
+/// consumer exports), 68 with Cargo feature `abi-v4` (55 + 13 S2e exports:
+/// `air_render_set_blend`, 3 group table exports, 9 filter-state table
+/// exports).
 #[cfg(not(feature = "abi-v2"))]
 pub const EXPORT_FUNCTION_COUNT: usize = 43;
 #[cfg(all(feature = "abi-v2", not(feature = "abi-v3")))]
 pub const EXPORT_FUNCTION_COUNT: usize = 52;
-#[cfg(feature = "abi-v3")]
+#[cfg(all(feature = "abi-v3", not(feature = "abi-v4")))]
 pub const EXPORT_FUNCTION_COUNT: usize = 55;
+#[cfg(feature = "abi-v4")]
+pub const EXPORT_FUNCTION_COUNT: usize = 68;
 /// Total exports of the standalone/embedded render-plan module: 43 functions
 /// plus `memory`, `__data_end` and `__heap_base` (55 with `abi-v2`, 58 with
-/// `abi-v3`).
+/// `abi-v3`, 71 with `abi-v4`).
 #[cfg(not(feature = "abi-v2"))]
 pub const WASM_EXPORT_COUNT: usize = 46;
 #[cfg(all(feature = "abi-v2", not(feature = "abi-v3")))]
 pub const WASM_EXPORT_COUNT: usize = 55;
-#[cfg(feature = "abi-v3")]
+#[cfg(all(feature = "abi-v3", not(feature = "abi-v4")))]
 pub const WASM_EXPORT_COUNT: usize = 58;
+#[cfg(feature = "abi-v4")]
+pub const WASM_EXPORT_COUNT: usize = 71;
 /// Imports required by the module (none).
 pub const WASM_IMPORT_COUNT: usize = 0;
 /// Non-function exports supplied by the wasm linker for every cdylib.
@@ -168,7 +176,7 @@ pub const EXPORT_FUNCTION_NAMES: [&str; EXPORT_FUNCTION_COUNT] = [
 /// Sorted 55-name `abi-v3` surface: the 52 `abi-v2` names plus the 3 handoff
 /// segment consumer exports (`air_render_set_side_tables_from_segment`,
 /// `air_render_set_styles_from_segment`, `air_render_set_tree_from_segments`).
-#[cfg(feature = "abi-v3")]
+#[cfg(all(feature = "abi-v3", not(feature = "abi-v4")))]
 pub const EXPORT_FUNCTION_NAMES: [&str; EXPORT_FUNCTION_COUNT] = [
     "air_render_abi_version",
     "air_render_batch_count",
@@ -209,6 +217,83 @@ pub const EXPORT_FUNCTION_NAMES: [&str; EXPORT_FUNCTION_COUNT] = [
     "air_render_run_stride_u32",
     "air_render_session_free",
     "air_render_session_new",
+    "air_render_set_gradients",
+    "air_render_set_side_tables",
+    "air_render_set_side_tables_from_segment",
+    "air_render_set_styles",
+    "air_render_set_styles_from_segment",
+    "air_render_set_text",
+    "air_render_set_transforms",
+    "air_render_set_tree",
+    "air_render_set_tree_from_segments",
+    "air_render_set_viewport",
+    "air_render_style_stride_u32",
+    "air_render_text_shadow_count",
+    "air_render_text_shadow_ptr",
+    "air_render_transform_stride_u32",
+    "air_render_unsupported_feature",
+    "air_render_unsupported_node",
+];
+
+/// Sorted 68-name `abi-v4` surface (M297): the 55 `abi-v3` names plus the 13
+/// S2e exports (`air_render_set_blend`, the group table trio
+/// `air_render_group_count` / `_ptr` / `_stride_floats`, and the 9
+/// filter-state descriptor table exports `air_render_filter_state_*`,
+/// `air_render_filter_step_*`, `air_render_filter_function_*`).
+#[cfg(feature = "abi-v4")]
+pub const EXPORT_FUNCTION_NAMES: [&str; EXPORT_FUNCTION_COUNT] = [
+    "air_render_abi_version",
+    "air_render_batch_count",
+    "air_render_batch_stride_u32",
+    "air_render_batches_ptr",
+    "air_render_build",
+    "air_render_clip_table_height",
+    "air_render_clip_table_len",
+    "air_render_clip_table_ptr",
+    "air_render_clip_table_width",
+    "air_render_draw_item_count",
+    "air_render_draw_items_ptr",
+    "air_render_filter_function_count",
+    "air_render_filter_function_ptr",
+    "air_render_filter_function_stride_floats",
+    "air_render_filter_state_count",
+    "air_render_filter_state_ptr",
+    "air_render_filter_state_stride_floats",
+    "air_render_filter_step_count",
+    "air_render_filter_step_ptr",
+    "air_render_filter_step_stride_floats",
+    "air_render_glyph_stride_u32",
+    "air_render_grad_table_len",
+    "air_render_grad_table_present",
+    "air_render_grad_table_ptr",
+    "air_render_grad_table_stop_count",
+    "air_render_grad_table_used_texels",
+    "air_render_grad_table_version",
+    "air_render_grad_table_width",
+    "air_render_gradient_stop_stride_u32",
+    "air_render_gradient_stride_u32",
+    "air_render_group_count",
+    "air_render_group_ptr",
+    "air_render_group_stride_floats",
+    "air_render_input_capacity_u32",
+    "air_render_input_ensure_capacity",
+    "air_render_instance_count",
+    "air_render_instance_stride_floats",
+    "air_render_instances_ptr",
+    "air_render_item_count",
+    "air_render_item_matrices_ptr",
+    "air_render_item_matrix_stride_floats",
+    "air_render_item_stride_floats",
+    "air_render_items_ptr",
+    "air_render_last_status",
+    "air_render_node_stride_u32",
+    "air_render_plan_version",
+    "air_render_protocol_error_len",
+    "air_render_protocol_error_ptr",
+    "air_render_run_stride_u32",
+    "air_render_session_free",
+    "air_render_session_new",
+    "air_render_set_blend",
     "air_render_set_gradients",
     "air_render_set_side_tables",
     "air_render_set_side_tables_from_segment",
@@ -359,7 +444,7 @@ pub fn export_symbols() -> [ExportSymbol; EXPORT_FUNCTION_COUNT] {
 /// Addresses of all 55 active `air_render_*` exports in
 /// [`EXPORT_FUNCTION_NAMES`] order (feature `abi-v3`: the 52 `abi-v2` exports
 /// plus the 3 handoff segment consumers).
-#[cfg(feature = "abi-v3")]
+#[cfg(all(feature = "abi-v3", not(feature = "abi-v4")))]
 pub fn export_symbols() -> [ExportSymbol; EXPORT_FUNCTION_COUNT] {
     [
         render_symbol!(air_render_abi_version),
@@ -401,6 +486,83 @@ pub fn export_symbols() -> [ExportSymbol; EXPORT_FUNCTION_COUNT] {
         render_symbol!(air_render_run_stride_u32),
         render_symbol!(air_render_session_free),
         render_symbol!(air_render_session_new),
+        render_symbol!(air_render_set_gradients),
+        render_symbol!(air_render_set_side_tables),
+        render_symbol!(air_render_set_side_tables_from_segment),
+        render_symbol!(air_render_set_styles),
+        render_symbol!(air_render_set_styles_from_segment),
+        render_symbol!(air_render_set_text),
+        render_symbol!(air_render_set_transforms),
+        render_symbol!(air_render_set_tree),
+        render_symbol!(air_render_set_tree_from_segments),
+        render_symbol!(air_render_set_viewport),
+        render_symbol!(air_render_style_stride_u32),
+        render_symbol!(air_render_text_shadow_count),
+        render_symbol!(air_render_text_shadow_ptr),
+        render_symbol!(air_render_transform_stride_u32),
+        render_symbol!(air_render_unsupported_feature),
+        render_symbol!(air_render_unsupported_node),
+    ]
+}
+
+/// Addresses of all 68 active `air_render_*` exports in
+/// [`EXPORT_FUNCTION_NAMES`] order (feature `abi-v4`: the 55 `abi-v3` exports
+/// plus the 13 S2e blend / group / filter-state exports).
+#[cfg(feature = "abi-v4")]
+pub fn export_symbols() -> [ExportSymbol; EXPORT_FUNCTION_COUNT] {
+    [
+        render_symbol!(air_render_abi_version),
+        render_symbol!(air_render_batch_count),
+        render_symbol!(air_render_batch_stride_u32),
+        render_symbol!(air_render_batches_ptr),
+        render_symbol!(air_render_build),
+        render_symbol!(air_render_clip_table_height),
+        render_symbol!(air_render_clip_table_len),
+        render_symbol!(air_render_clip_table_ptr),
+        render_symbol!(air_render_clip_table_width),
+        render_symbol!(air_render_draw_item_count),
+        render_symbol!(air_render_draw_items_ptr),
+        render_symbol!(air_render_filter_function_count),
+        render_symbol!(air_render_filter_function_ptr),
+        render_symbol!(air_render_filter_function_stride_floats),
+        render_symbol!(air_render_filter_state_count),
+        render_symbol!(air_render_filter_state_ptr),
+        render_symbol!(air_render_filter_state_stride_floats),
+        render_symbol!(air_render_filter_step_count),
+        render_symbol!(air_render_filter_step_ptr),
+        render_symbol!(air_render_filter_step_stride_floats),
+        render_symbol!(air_render_glyph_stride_u32),
+        render_symbol!(air_render_grad_table_len),
+        render_symbol!(air_render_grad_table_present),
+        render_symbol!(air_render_grad_table_ptr),
+        render_symbol!(air_render_grad_table_stop_count),
+        render_symbol!(air_render_grad_table_used_texels),
+        render_symbol!(air_render_grad_table_version),
+        render_symbol!(air_render_grad_table_width),
+        render_symbol!(air_render_gradient_stop_stride_u32),
+        render_symbol!(air_render_gradient_stride_u32),
+        render_symbol!(air_render_group_count),
+        render_symbol!(air_render_group_ptr),
+        render_symbol!(air_render_group_stride_floats),
+        render_symbol!(air_render_input_capacity_u32),
+        render_symbol!(air_render_input_ensure_capacity),
+        render_symbol!(air_render_instance_count),
+        render_symbol!(air_render_instance_stride_floats),
+        render_symbol!(air_render_instances_ptr),
+        render_symbol!(air_render_item_count),
+        render_symbol!(air_render_item_matrices_ptr),
+        render_symbol!(air_render_item_matrix_stride_floats),
+        render_symbol!(air_render_item_stride_floats),
+        render_symbol!(air_render_items_ptr),
+        render_symbol!(air_render_last_status),
+        render_symbol!(air_render_node_stride_u32),
+        render_symbol!(air_render_plan_version),
+        render_symbol!(air_render_protocol_error_len),
+        render_symbol!(air_render_protocol_error_ptr),
+        render_symbol!(air_render_run_stride_u32),
+        render_symbol!(air_render_session_free),
+        render_symbol!(air_render_session_new),
+        render_symbol!(air_render_set_blend),
         render_symbol!(air_render_set_gradients),
         render_symbol!(air_render_set_side_tables),
         render_symbol!(air_render_set_side_tables_from_segment),

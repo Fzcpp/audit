@@ -38,6 +38,17 @@ exports or mirror tables), and closes three clip-shape attachment gaps
 tree-inherited ancestor shape on all descendant items) — see "S2a" at the end
 of this document.
 
+M297 (2026-12-30) adds the default-off Cargo feature `abi-v4 = ["abi-v3"]`
+with the S2e filters / groups slice (68 functions / 71 exports with `abi-v4`
+on; the 43/46, 52/55 and 55/58 lower-profile surfaces and the committed
+feature-off `dist/` artifact stay unchanged): `air_render_set_blend` per-node
+blend/isolation input staging, full filter/backdrop state resolution
+(drop-shadow / url / non-identity colour steps, 8-step truncation, opacity
+alpha fold, backdrop RSS ignoring non-blur steps), group boundary markers
+(kind 9 `LAYER_QUAD`, new role codes 11 group-open / 12 group-close), the
+group descriptor table and the filter-state / step / function descriptor
+tables — see "ABI v4" at the end of this document.
+
 ## Reference JS parity targets
 
 All parity checks compare against the live JS implementation:
@@ -345,6 +356,16 @@ Handle table is a thread-local `RefCell<Vec<Option<RenderSession>>>`; handle
   gradient fill (`FEATURE_PSEUDO_TEXT_GRADIENT`), 28 = non-px padding unit on
   a pseudo style row when the pseudo content box is computed
   (`FEATURE_PSEUDO_CONTENT_BOX_UNIT`).
+  Under Cargo feature `abi-v4` (M297) codes 16 / 17 / 18 are no longer raised
+  (url / drop-shadow / non-identity colour steps resolve into the full filter
+  state descriptor tables instead) and code 24 is no longer raised (opacity
+  isolation triggers emit group boundary markers + the group table instead);
+  codes 5 / 6 (filter / backdropFilter ref with no staged rows), 25..28 and
+  the `filter-ref-out-of-range` / `backdrop-filter-ref-out-of-range`
+  protocol errors keep their meaning. New abi-v4 protocol errors:
+  `blend-row-count-invalid`, `blend-row-invalid` and `filter-row-invalid`
+  (unknown filter step kind / non-finite drop-shadow colour; the same code
+  already covered unknown filter kinds under `abi-v2`).
 - Protocol error codes added in v2: `gradient-ref-out-of-range`,
   `gradient-row-invalid`, `gradient-descriptor-invalid`,
   `gradient-stop-range-out-of-bounds`, `gradient-stop-row-invalid`.
@@ -724,7 +745,8 @@ this crate as a path/rlib dependency and calls
 - `core_embed` API: `NAMESPACE_PREFIX = "air_render_"`, `ABI_VERSION = 3`,
   `EXPORT_FUNCTION_COUNT` / `WASM_EXPORT_COUNT` = 43/46 (feature off), 52/55
   (`abi-v2` only), 55/58 (`abi-v3`, M243 adds the 3 handoff segment consumer
-  exports), `WASM_IMPORT_COUNT = 0`, `NON_FUNCTION_EXPORT_NAMES`, sorted
+  exports), 68/71 (`abi-v4`, M297 adds the 13 S2e exports),
+  `WASM_IMPORT_COUNT = 0`, `NON_FUNCTION_EXPORT_NAMES`, sorted
   `EXPORT_FUNCTION_NAMES`, `export_symbols() -> [ExportSymbol; EXPORT_FUNCTION_COUNT]`,
   and `init() -> u32` (idempotent, allocation-free, returns `STATUS_OK`, does
   not clear live sessions on the calling thread). `core_embed` is not itself a
@@ -736,7 +758,7 @@ this crate as a path/rlib dependency and calls
   `__data_end` / `__heap_base`); the committed standalone artifact stays the
   feature-off v1 build under all feature profiles, while the active
   `EXPORT_FUNCTION_NAMES` / `export_symbols()` table follows the enabled
-  feature (52/55 under `abi-v2`, 55/58 under `abi-v3`).
+  feature (52/55 under `abi-v2`, 55/58 under `abi-v3`, 68/71 under `abi-v4`).
 
 ## Build / test
 
@@ -881,7 +903,9 @@ text-shadow output exports), 52 functions / 55 exports total:
   markers mirroring `createDrawRenderPlan`: `kind = 8` (`BACKDROP_BLUR`) items
   and `kind = 9` (`LAYER_QUAD`) items with role `filter` (code 7) are excluded
   from the map; all other items keep their source row index. No group markers
-  are emitted, so with no filter/backdrop items the map is the identity.
+  are emitted in the abi-v2/v3 profile, so with no filter/backdrop items the
+  map is the identity. Under `abi-v4` the `kind = 9` group boundary markers
+  (roles 11 / 12) are excluded as well (see "ABI v4" below).
 - `air_render_text_shadow_count(handle) -> u32` — text-shadow output row count
   (M231). Each row is 8 f32 words (`TEXT_SHADOW_STRIDE_FLOATS`):
   `[itemIndex, x, y, blur, r, g, b, a]`, mirroring JS glyph
@@ -2078,3 +2102,329 @@ imports, 55 exports (52 functions); `abi-v3` 316,620 B, sha256
 `9d0ca86d2ccbd2f81feac08ede6d425531beac02088084a95be15e631b720033`, 0
 imports, 58 exports (55 functions). Core rebuilds (`crates/audit-core`
 v1/v2/v3) follow in the core rebuild mission, out of this mission's scope.
+
+
+## ABI v4 — S2e filters / groups (Cargo feature `abi-v4`, M297)
+
+M297 (2026-12-30) adds Cargo feature `abi-v4 = ["abi-v3"]` (default off): the
+S2e slice — blend / isolation input staging, full element filter state
+resolution, backdrop-filter non-blur relax, group boundary markers + opacity /
+`groupOpacity` semantics + group descriptor table, and filter-state
+descriptor tables. The feature-off v1 surface (43 functions / 46 exports), the
+`abi-v2`-only surface (52/55) and the `abi-v3` surface (55/58) are unchanged;
+`air_render_abi_version()` stays 3. With `abi-v4` on the namespace adds 13
+exports, 68 functions / 71 exports total:
+
+- `air_render_set_blend(handle, ptr, row_count) -> u32` — per-tree-node-row
+  blend input staging.
+- Group table: `air_render_group_count(handle)`,
+  `air_render_group_ptr(handle)`, `air_render_group_stride_floats()` (12).
+- Filter state tables: `air_render_filter_state_count` / `_ptr` /
+  `_stride_floats` (8), `air_render_filter_step_count` / `_ptr` /
+  `_stride_floats` (4), `air_render_filter_function_count` / `_ptr` /
+  `_stride_floats` (12).
+
+No item row stride change: the item row stays 72 f32; item words 70 (M268
+text-meta bitfield) and 71 (reserved) are untouched. Role 9
+(`text-decoration`) and role 10 (`selection`) stay M268 roles; the new group
+markers use the next free role codes 11 (`group-open`) and 12 (`group-close`).
+`build_plan_v4` is the Rust entry point accepting `V4Input`; under `abi-v4`
+the v2 `build_plan_with_side` entry point uses the same v4 semantics with no
+blend rows staged.
+
+### Blend / isolation input (`air_render_set_blend`)
+
+`air_render_set_blend(handle, ptr, row_count) -> u32` stages a table of
+`row_count` rows, stride `BLEND_STRIDE_U32` = 2 u32 words per tree node row
+index (`0..node_count-1`): `[blendCode, isolationCode]`.
+
+- `blendCode` (`mix-blend-mode`): 0 `normal`, 1 multiply, 2 screen, 3 overlay,
+  4 darken, 5 lighten, 6 color-dodge, 7 color-burn, 8 hard-light, 9 soft-light,
+  10 difference, 11 exclusion, 12 hue, 13 saturation, 14 color, 15 luminosity
+  (JS `LINEAR_BLEND_ID_BY_MODE` order), 16 `plus-lighter`.
+- `isolationCode`: 0 `auto`, 1 `isolate`.
+- `row_count` must be 0 (clear) or equal the current tree node row count
+  (`nodes.len() / 12`); a mismatch fails closed with `STATUS_PROTOCOL_ERROR`
+  (2) and protocol error `blend-row-count-invalid`. Codes above
+  `BLEND_CODE_MAX` (16) / `ISOLATION_CODE_ISOLATE` (1) fail with
+  `STATUS_PROTOCOL_ERROR` and `blend-row-invalid`. Pointer / alignment /
+  memory-range violations return `STATUS_INVALID_ARGUMENT` (4); an invalid
+  handle returns `STATUS_INVALID_HANDLE` (1). Failed calls leave the previous
+  rows untouched; a successful call clears `protocol_error`. Absent rows (or
+  row_count 0) mean `normal` / `auto` for every node. `build_plan_v4`
+  re-validates the staged row count/codes at build start (a later `set_tree`
+  resize fails `blend-row-count-invalid` at build). Rows are indexed by tree
+  node row index; text rows are ignored, pseudo rows carry the pseudo
+  blend/isolation.
+
+### Group markers, opacity semantics and the group table
+
+Under `abi-v4` the walk mirrors JS `visit` / `visitPseudo` M1474 group rules:
+
+- `ownBlendGroup = blendCode != 0 || isolationCode == 1`.
+- Element own isolation trigger: `ownBlendGroup || filterState != null ||
+  backdropBlur > 0` (`filterState != null` = the resolved filter state emits
+  a filter item: identity-only / url-only / blur(0)-only rows do NOT trigger;
+  `backdropBlur > 0` = backdrop RSS over positive blur steps).
+- `opacityGroup = style.opacity < 1 && (ownIsolationTrigger ||
+  subtreeHasOpacityIsolationTrigger(node))`; the subtree scan walks element
+  children and pseudo nodes (text nodes skipped), memoized per node, using the
+  same resolved trigger predicate (and reads blend rows by node index).
+- `formsGroup = ownBlendGroup || opacityGroup`; `groupEmitted = formsGroup &&
+  rect present && rect.w > 0 && rect.h > 0` (independent of
+  `rectIntersectsClip`; `visibility` is always visible in this slice).
+- `opacity = groupEmitted ? 1 : clamp01(ctx.opacity * style.opacity)`;
+  `groupOpacity = groupEmitted ? clamp01(ctx.opacity * style.opacity) :
+  opacity`. When a group is emitted, all items inside paint at opacity 1 and
+  the accumulated opacity applies once at the group boundary; nested groups
+  fold the incoming `ctx.opacity` once (the child walk context opacity is 1
+  inside an emitted outer group). Without an emitted group the legacy per-item
+  multiply is kept.
+- Pseudo elements use the own-trigger-only rule: `formsGroup = ownBlendGroup
+  || (style.opacity < 1 && ownIsolationTrigger)`; pseudo early returns
+  (`display:none`, empty/non-positive rect) happen before any marker.
+- Text nodes never form groups and are skipped by the subtree scan.
+- Emission: the `group-open` marker is pushed BEFORE the element's own
+  backdrop / filter / paint items (even when the box is clipped away),
+  followed by own items, descendants, and the `group-close` marker after the
+  subtree (pseudo content included). Both markers are `kind = 9`
+  (`LAYER_QUAD`), `role = 11` (open) / `12` (close), `rect` = screen rect
+  (layout rect, not the M947 pre-bake paint rect), `radius` = resolved box
+  radii (circular radii only; `radiusY` absent), `color = [1, 1, 1, 1]`,
+  transparent border, `borderWidth = 0`, resolved local matrix, `clipRect` =
+  inherited clip screen, `uvRect = [0, 0, 1, 1]` (present flag 1), `auxHandle
+  = -1`, `flags = 0`, `opacity = groupOpacity`, `extra = [0, 0, 0, 0]`, item
+  word 68 = pseudo code (0 / 1 / 2), words 70/71 stay 0. Own-or-inherited
+  resolved clip shapes are stamped on both markers (own shape wins; inherited
+  ancestor shape otherwise), so clip-table interning assigns both markers the
+  same clip slot / `CLIP_PATH` flag as the subtree items.
+- Group ids are plan-wide `0, 1, 2, ...` in open order (outer before inner).
+- Draw map exclusion (`air_render_draw_items_ptr`): `kind = 9` items with role
+  11 or 12 are excluded in addition to `kind = 8` and `kind = 9` role 7;
+  source row indices are preserved.
+
+Group output table (stride `GROUP_STRIDE_FLOATS` = 12 f32, one row per
+emitted group in `plan.groups` open order):
+
+| word | field |
+| --- | --- |
+| 0 | `groupId` |
+| 1 | `nodeId` |
+| 2 | `openItemIndex` |
+| 3 | `closeItemIndex` |
+| 4 | `itemStart` (`openItemIndex + 1`) |
+| 5 | `itemEnd` (`closeItemIndex`) |
+| 6 | `opacity` (`groupOpacity`) |
+| 7 | `blendCode` |
+| 8 | `isolationCode` |
+| 9 | `isolated` (1) |
+| 10 | `pseudoCode` (0 / 1 `::before` / 2 `::after`) |
+| 11 | `flags` (reserved 0) |
+
+The adapter reattaches `blendMode` / `mixBlendMode` (code -> keyword via the
+JS `LINEAR_BLEND_ID_BY_MODE` + `plus-lighter` table), `isolation` (`auto` /
+`isolate`), `isolated: true`, `bounds` / `rect` / `radius` (from the open
+marker item row; `bounds == rect`) and `pseudo` to build the JS `plan.groups`
+descriptors, and the marker items' `groupId` / `groupBoundary` / `itemStart` /
+`itemEnd` metadata.
+
+### Filter state resolution (filters table 4, word 112)
+
+Under `abi-v4` `resolve_ust1_filter_state` mirrors JS
+`buildElementFilterState` + `buildFilterState` over the `v2FilterChainFromRow`
+chain:
+
+- Every step kind 1..11 is accepted: 1 blur, 2 brightness, 3 contrast,
+  4 grayscale, 5 invert, 6 opacity, 7 saturate, 8 sepia, 9 hue-rotate,
+  10 url, 11 drop-shadow. Unknown kinds fail closed with protocol error
+  `filter-row-invalid`.
+- Value sanitization matches JS: colour-matrix / opacity `finiteOr(value, 0)`;
+  blur function `value > 0 ? value : 0`; drop-shadow `offsetX` / `offsetY` =
+  `finiteOr(..., 0)`, `blur = max(0, finiteOr(..., 0))`, `color =
+  clamp01(rgba)` (non-finite drop-shadow colour fails closed
+  `filter-row-invalid`); url keeps `resourceId` (1-based UST1 string-pool id;
+  the kernel does not resolve the string).
+- `filterChainHasPaintWork`: positive blur, drop-shadow, `opacity()` with
+  value != 1, `hue-rotate()` with value != 0, or any colour-matrix function
+  (even at its identity parameter). Chains without paint work (empty,
+  url-only, blur(0)-only, opacity(1)-only, hue-rotate(0)-only) and chains
+  whose steps are all exact identity with `alpha == 1`, `blurPx == 0` and no
+  drop-shadow resolve to NO state (`Ok(None)`: no filter item, no descriptor
+  rows).
+- `steps` = the first `FILTER_MAX_OPS` (8) colour-matrix functions (kinds 2,
+  3, 4, 5, 7, 8, 9) in chain order; more than 8 -> `truncated` (`chain>8`
+  appended to `unsupported`, `supported = false`).
+- `alpha` = product over every `opacity()` function in chain order of
+  `clamp01(value)` (opacity never consumes a step and folds even past the
+  truncation point).
+- `blurPx` = sum of positive blur function values. `supported` = no
+  drop-shadow, no url and not truncated. `needsOffscreenPass` = `blurPx > 0`
+  or any blur / drop-shadow function in the chain (a blur(0) token counts).
+- Emission predicate (`emits_item`): non-identity steps work, `alpha != 1`,
+  `blurPx > 0`, or any drop-shadow function. Drop-shadow-only and
+  drop-shadow + url chains still emit an item (with `supported = false`),
+  mirroring JS (filter-exec allows drop-shadow-only and blocks url / truncated
+  chains itself).
+
+The filter item emitted under `abi-v4` is the existing `kind = 9`
+(`LAYER_QUAD`) / role 7 item with `extra = [blurPx, 0, 0, 0]` (0 for non-blur
+filters), `color = [1, 1, 1, opacity]`, `uvRect = DEFAULT_UV`, `auxHandle =
+-1`, `flags = 0`, with the existing clip stamping. Its descriptor rows are
+appended to the filter-state tables, item-ordered:
+
+**Filter state table** (stride `FILTER_STATE_STRIDE_FLOATS` = 8 f32):
+
+| word | field |
+| --- | --- |
+| 0 | `itemIndex` (filter item row index) |
+| 1 | `stepCount` (`steps.length`, <= 8) |
+| 2 | `functionCount` (all chain functions including blur / opacity / url / drop-shadow) |
+| 3 | `blurPx` (f32) |
+| 4 | `alpha` (f32 summary; adapter re-derives exact f64 from function rows) |
+| 5 | `flags` (bitmask below) |
+| 6 | reserved 0 |
+| 7 | reserved 0 |
+
+Flags (`FILTER_STATE_FLAG_*`, f32-exact integer bitmask): bit 0 `supported`,
+bit 1 `truncated`, bit 2 `hasColorOps` (`stepCount > 0`), bit 3
+`needsOffscreenPass`, bit 4 has drop-shadow function, bit 5 has url function,
+bit 6 `hasStepsWork` (steps non-empty and not all exact identity), bit 7
+`hasAlphaWork` (`alpha != 1`), bit 8 `hasBlurWork` (`blurPx > 0`).
+
+**Filter step table** (stride `FILTER_STEP_STRIDE_FLOATS` = 4 f32, one row
+per kept step): `[itemIndex, stepIndex, kind, value]` with `kind` one of 2,
+3, 4, 5, 7, 8, 9.
+
+**Filter function table** (stride `FILTER_FUNCTION_STRIDE_FLOATS` = 12 f32,
+one row per chain function in authored order): `[itemIndex, functionIndex,
+kind, value, offsetX, offsetY, blur, r, g, b, a, resourceId]`. `value` follows
+JS `filterChainEntryToCompositeFunction` (blur positive radius or 0;
+colour-matrix / opacity finite value; url / drop-shadow 0); drop-shadow
+geometry / colour ride words 4..10 (0 otherwise); `resourceId` rides word 11
+for url rows (0 otherwise). Index / kind fields are exact in f32;
+`resourceId` is numeric f32 (exact up to 2^24; UST1 string ids in practice stay
+far below).
+
+Parity boundary (f32 tables vs f64 JS descriptor): the kernel owns the
+structural decisions (step count / order, truncation, supported / unsupported
+ordering, alpha-fold work, blurPx, drop-shadow geometry, paint-work predicate,
+emission). The JS adapter re-derives the f64 `steps[].matrix` / `offset`,
+`alpha` / `filterAlpha`, `colorMatrix` / `colorOffset` / `matrix` / `offset`
+via the shared `filterMatrixFor` / `composeFilterMatrices` from the emitted
+`(kind, value)` rows, reconstructs `functions[]` entries (`{name, value}` with
+kind names 1 blur, 2 brightness, 3 contrast, 4 grayscale, 5 invert, 6 opacity,
+7 saturate, 8 sepia, 9 hue-rotate, 10 url (`value` = string from
+`resourceId`), 11 drop-shadow (`value` = `{type: 'drop-shadow', offsetX,
+offsetY, blur, color: {r, g, b, a}}`)), and builds `unsupported` (first
+occurrence order of `drop-shadow` / `url` in function order, then `chain>8`
+when truncated) and `warnings` (`chain>8` when truncated). The default
+`parseCssFilter('none')` scalar summaries (`brightness: 1, grayscale: 0,
+contrast: 1, saturate: 1, sepia: 0, invert: 0, hueRotateDeg: 0, opacity: 1`)
+stay defaults.
+
+### Backdrop filter resolution (backdropFilters table 5, word 113)
+
+Under `abi-v4` backdrop rows mirror JS `backdropBlurFromFilterChain`: only
+positive blur steps contribute (`sqrt(sum(v^2))`); every non-blur step kind
+(brightness / contrast / grayscale / invert / opacity / saturate / sepia /
+hue-rotate, url, drop-shadow) is ignored and NEVER reports unsupported, so
+`backdrop-filter: brightness(0.5)` / `url(...)` / `drop-shadow(...)` produce
+no BACKDROP_BLUR item and build successfully. Unknown step kinds fail closed
+with `filter-row-invalid`. Non-finite blur values sanitize to 0. The
+BACKDROP_BLUR item (kind 8 role 6, `extra[0] = blurPx`) is emitted only when
+the RSS is positive, before the element's own paint, otherwise unchanged.
+Backdrop rows never produce filter-state / step / function descriptor rows.
+
+### Export surface / embedding under `abi-v4`
+
+`core_embed::EXPORT_FUNCTION_COUNT` = 68, `WASM_EXPORT_COUNT` = 71,
+`EXPORT_FUNCTION_NAMES` / `export_symbols()` include the 13 new names sorted;
+cfg splits are 43/46 (default), 52/55 (`abi-v2` only), 55/58 (`abi-v3` without
+`abi-v4`), 68/71 (`abi-v4`). The committed standalone
+`dist/audit_render_plan_kernel.wasm` remains the feature-off artifact (43
+functions / 46 exports, 0 imports) and is NOT modified by M297; no abi-v4 wasm
+dist artifact is committed. Core profile wiring (`crates/audit-core`) is a
+separate slice.
+
+### Behavior notes for the v2 / v3 profiles
+
+`abi-v2` / `abi-v3` builds keep their behavior: features 16/17/18/24 stay
+fail-closed, no group markers / tables exist, and the `build_plan_with_side`
+entry point keeps the v2 semantics. `tests/abi_v2.rs` gates its v2-only
+fail-closed assertions with `cfg(not(feature = "abi-v4"))`;
+`tests/mirrors_halo.rs` gates the v2 matrix cases likewise; `tests/handoff.rs`
+gates the 55/58 surface test to `cfg(not(feature = "abi-v4"))`. Under
+`--features abi-v4` session builds use the full S2e semantics (full filter
+state, backdrop non-blur relax, group markers / table).
+
+### Build / test (M297)
+
+```bash
+cargo test --offline --locked --manifest-path crates/audit-render-plan-kernel/Cargo.toml
+cargo test --offline --locked --features abi-v2 --manifest-path crates/audit-render-plan-kernel/Cargo.toml
+cargo test --offline --locked --features abi-v3 --manifest-path crates/audit-render-plan-kernel/Cargo.toml
+cargo test --offline --locked --features abi-v4 --manifest-path crates/audit-render-plan-kernel/Cargo.toml
+cargo build --offline --locked --release --target wasm32-unknown-unknown --features abi-v4 \
+  --manifest-path crates/audit-render-plan-kernel/Cargo.toml
+mkdir -p out/abi-v4 && cp crates/audit-render-plan-kernel/target/wasm32-unknown-unknown/release/audit_render_plan_kernel.wasm out/abi-v4/
+node --test test/air-render-plan-kernel/*.test.mjs
+```
+
+M297 coverage: Rust `tests/abi_v4.rs` (12 tests): export strides + blend
+staging validation (mismatch / invalid codes / null pointer / invalid handle /
+row-count at build / clear / max codes / nested group ordering / draw map),
+full filter state tables (colour steps, alpha fold, blur, truncation,
+identity and paint-work rules, url / drop-shadow geometry), backdrop non-blur
+ignore + RSS, group markers / opacity semantics / trigger rules (own filter,
+own backdrop, descendant element / pseudo, identity-only / url-only / blur(0)
+non-triggers, nested group folding, zero-rect, clipped-away markers), pseudo
+groups (blend / isolation / opacity + own trigger, pseudo code 1 / 2), text
+nodes never group, clip stamping on markers (own and inherited), protocol
+negatives and resolver-level unit rules (NaN sanitization, colour clamping,
+unsupported flags, backdrop RSS). JS
+`test/air-render-plan-kernel/abi-v4-filters-groups.test.mjs` (7 tests, skips
+unless `out/abi-v4/audit_render_plan_kernel.wasm` is built): export surface
+(68/71, 0 imports), full filter-state parity vs JS `item.filterState` through
+adapter-style reconstruction (6 chains incl. truncation / drop-shadow / url /
+identity / url-only), backdrop parity, group parity vs JS `plan.groups` /
+items / draw map (blend, isolation, opacity, descendants, nested, pseudo,
+plus-lighter, zero-rect), clipped-away markers, clip-slot stamping on markers,
+blend staging / ref negatives. The parity harness (`helpers.mjs`) stages
+`blendRows` from `SceneBuilder` style specs (`mixBlendMode` / `isolation`) and
+decodes the group / filter-state / step / function tables.
+
+Run results at commit time: default `cargo test` 7 (core_embed) + 12
+(fuzz_property) + 3 (mirrors_halo) + 21 (plan_slice) + 13 (pseudo) + 16
+(s2c_text) passed, exit 0; `--features abi-v2` and `--features abi-v3` each
+pass all suites except the pre-existing stale `abi_v2.rs`
+`js_encoded_ust1_fixture_decodes_and_resolves` pin (28/29, same failure at
+base); `--features abi-v4` passes `abi_v4` 12/12 + core_embed 7 + fuzz 12 +
+handoff 6 + mirrors_halo 8 + plan_slice 21 + pseudo 15 + s2c_text 16 and
+`abi_v2.rs` 27/28 with the same pre-existing stale fixture failure;
+`node --test test/air-render-plan-kernel/*.test.mjs` with `out/abi-v2`,
+`out/abi-v3`, `out/abi-v4` built: 109 tests / 107 pass / 2 fail (both the
+pre-existing stale UST1 fixture pins in `abi-v2.test.mjs`).
+
+### Provenance (M297, 2026-12-30)
+
+The committed feature-off `dist/audit_render_plan_kernel.wasm` is NOT modified
+by M297 (sha256
+`1c47c53e096ee535a9f9b9ee36140e03e84c39b9a1468a67e6c255a51dfb7ef2`, 165,656 B,
+46 exports). Feature-on artifacts built for the JS suite (not committed):
+`abi-v2` 310,711 B, 0 imports, 55 exports; `abi-v3` 316,620 B, 0 imports, 58
+exports; `abi-v4` 329,614 B, 0 imports, 71 exports (68 functions), all built
+with `--offline --locked --release --target wasm32-unknown-unknown` from this
+tree.
+
+Empty-dir feature-off rebuild check: building HEAD source vs the M297 tree at
+the identical checkout path (fresh `CARGO_TARGET_DIR` for each) yields wasm
+artifacts of the same 165,656 B with byte-identical `type` / `function` /
+`table` / `memory` / `global` / `export` / `elem` / `code` sections (the
+143,113-byte code section is byte-identical); only the data section differs in
+62 bytes, all of them panic `Location` line-number fields shifted because M297
+edits add lines in `src/plan.rs` (no code or behavior change). The committed
+artifact additionally embeds its original checkout path
+(`...\.tower\worktrees\wt-268\crates\audit-arena\src\lib.rs`) through the same
+panic `Location` data; rebuilding at another path (e.g. `wt-297`) changes that
+path string even for untouched HEAD source — wasm bytes are path / toolchain
+provenance, not behavior (same caveat as M243 above).

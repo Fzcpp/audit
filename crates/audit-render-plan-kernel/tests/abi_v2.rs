@@ -2930,6 +2930,7 @@ fn filters_and_backdrop_filters_blur_rows_emit_composite_items() {
     wasm_abi::air_render_session_free(handle);
 }
 
+#[cfg(not(feature = "abi-v4"))]
 #[test]
 fn filters_unsupported_functions_fail_closed_with_distinct_codes() {
     let nodes = node(-1, 0, 0, 90, 0, u32::MAX, 0, Some([0.0, 0.0, 40.0, 40.0]));
@@ -3456,41 +3457,45 @@ fn opacity_isolates_filter_composites_and_draw_map_skips_markers() {
     };
 
     // opacity < 1 with an own paint-bearing filter chain fails closed with the
-    // group-isolation code (JS emits group boundaries the slice does not).
-    let handle = new_session();
-    set_basic(
-        handle,
-        &nodes,
-        &[],
-        &with_bg(with_opacity(with_side_word(style_row(), 112, 1), 0.5), [0.2, 0.2, 0.2, 1.0]),
-    );
-    let mut tables = empty_tables();
-    tables.filters.push(blur_row.clone());
-    let mut document = doc(tables);
-    assert_eq!(set_side_tables(handle, &stream(&document)), STATUS_OK);
-    assert_eq!(wasm_abi::air_render_build(handle), STATUS_UNSUPPORTED_FEATURE);
-    assert_eq!(wasm_abi::air_render_unsupported_feature(handle), kernel::FEATURE_GROUP_ISOLATION);
-    assert_eq!(wasm_abi::air_render_unsupported_node(handle), 130);
-    wasm_abi::air_render_session_free(handle);
+    // group-isolation code in the abi-v2 / abi-v3 profile (abi-v4 emits group
+    // boundaries instead; see tests/abi_v4.rs).
+    #[cfg(not(feature = "abi-v4"))]
+    {
+        let handle = new_session();
+        set_basic(
+            handle,
+            &nodes,
+            &[],
+            &with_bg(with_opacity(with_side_word(style_row(), 112, 1), 0.5), [0.2, 0.2, 0.2, 1.0]),
+        );
+        let mut tables = empty_tables();
+        tables.filters.push(blur_row.clone());
+        let mut document = doc(tables);
+        assert_eq!(set_side_tables(handle, &stream(&document)), STATUS_OK);
+        assert_eq!(wasm_abi::air_render_build(handle), STATUS_UNSUPPORTED_FEATURE);
+        assert_eq!(wasm_abi::air_render_unsupported_feature(handle), kernel::FEATURE_GROUP_ISOLATION);
+        assert_eq!(wasm_abi::air_render_unsupported_node(handle), 130);
+        wasm_abi::air_render_session_free(handle);
 
-    // opacity < 1 on an ancestor with a descendant carrying a filter trigger
-    // fails closed at the ancestor as well.
-    let handle = new_session();
-    let mut two_nodes = Vec::new();
-    two_nodes.extend_from_slice(&node(-1, 0, 1, 131, 0, u32::MAX, 0, Some([0.0, 0.0, 100.0, 60.0])));
-    two_nodes.extend_from_slice(&node(0, 0, 0, 132, 1, u32::MAX, 0, Some([5.0, 5.0, 20.0, 20.0])));
-    let children = [1u32];
-    let mut styles = with_opacity(style_row(), 0.5);
-    styles.extend_from_slice(&with_side_word(style_row(), 112, 1));
-    set_basic(handle, &two_nodes, &children, &styles);
-    let mut tables = empty_tables();
-    tables.filters.push(blur_row.clone());
-    document = doc(tables);
-    assert_eq!(set_side_tables(handle, &stream(&document)), STATUS_OK);
-    assert_eq!(wasm_abi::air_render_build(handle), STATUS_UNSUPPORTED_FEATURE);
-    assert_eq!(wasm_abi::air_render_unsupported_feature(handle), kernel::FEATURE_GROUP_ISOLATION);
-    assert_eq!(wasm_abi::air_render_unsupported_node(handle), 131);
-    wasm_abi::air_render_session_free(handle);
+        // opacity < 1 on an ancestor with a descendant carrying a filter trigger
+        // fails closed at the ancestor as well.
+        let handle = new_session();
+        let mut two_nodes = Vec::new();
+        two_nodes.extend_from_slice(&node(-1, 0, 1, 131, 0, u32::MAX, 0, Some([0.0, 0.0, 100.0, 60.0])));
+        two_nodes.extend_from_slice(&node(0, 0, 0, 132, 1, u32::MAX, 0, Some([5.0, 5.0, 20.0, 20.0])));
+        let children = [1u32];
+        let mut styles = with_opacity(style_row(), 0.5);
+        styles.extend_from_slice(&with_side_word(style_row(), 112, 1));
+        set_basic(handle, &two_nodes, &children, &styles);
+        let mut tables = empty_tables();
+        tables.filters.push(blur_row.clone());
+        document = doc(tables);
+        assert_eq!(set_side_tables(handle, &stream(&document)), STATUS_OK);
+        assert_eq!(wasm_abi::air_render_build(handle), STATUS_UNSUPPORTED_FEATURE);
+        assert_eq!(wasm_abi::air_render_unsupported_feature(handle), kernel::FEATURE_GROUP_ISOLATION);
+        assert_eq!(wasm_abi::air_render_unsupported_node(handle), 131);
+        wasm_abi::air_render_session_free(handle);
+    }
 
     // opacity < 1 without any filter trigger builds normally.
     let handle = new_session();

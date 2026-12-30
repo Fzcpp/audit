@@ -823,17 +823,17 @@ pub fn resolve_ust1_shadow(row: &ShadowsRow) -> Result<ResolvedShadowRow, RowRes
     })
 }
 
-const FILTER_KIND_BLUR: u32 = 1;
-const FILTER_KIND_BRIGHTNESS: u32 = 2;
-const FILTER_KIND_CONTRAST: u32 = 3;
-const FILTER_KIND_GRAYSCALE: u32 = 4;
-const FILTER_KIND_INVERT: u32 = 5;
-const FILTER_KIND_OPACITY: u32 = 6;
-const FILTER_KIND_SATURATE: u32 = 7;
-const FILTER_KIND_SEPIA: u32 = 8;
-const FILTER_KIND_HUE_ROTATE: u32 = 9;
-const FILTER_KIND_URL: u32 = 10;
-const FILTER_KIND_DROP_SHADOW: u32 = 11;
+pub const FILTER_KIND_BLUR: u32 = 1;
+pub const FILTER_KIND_BRIGHTNESS: u32 = 2;
+pub const FILTER_KIND_CONTRAST: u32 = 3;
+pub const FILTER_KIND_GRAYSCALE: u32 = 4;
+pub const FILTER_KIND_INVERT: u32 = 5;
+pub const FILTER_KIND_OPACITY: u32 = 6;
+pub const FILTER_KIND_SATURATE: u32 = 7;
+pub const FILTER_KIND_SEPIA: u32 = 8;
+pub const FILTER_KIND_HUE_ROTATE: u32 = 9;
+pub const FILTER_KIND_URL: u32 = 10;
+pub const FILTER_KIND_DROP_SHADOW: u32 = 11;
 
 /// Exact identity test for the `hue-rotate` color matrix at `deg` degrees,
 /// computed with the same f64 formula as JS `filterMatrixFor('hue-rotate')`
@@ -970,6 +970,460 @@ pub fn resolve_ust1_backdrop_filter(row: &FilterRow) -> Result<Option<f64>, RowR
             if value.is_finite() && value > 0.0 {
                 sum_squares += value * value;
             }
+        }
+    }
+    Ok(if sum_squares > 0.0 {
+        Some(sum_squares.sqrt())
+    } else {
+        None
+    })
+}
+
+// ---------------------------------------------------------------------------
+// M297 S2e (Cargo feature `abi-v4`): full filter / backdrop state resolution
+// ---------------------------------------------------------------------------
+
+/// `FILTER_MAX_OPS` from `src/air-composite/filters.mjs`: the maximum number of
+/// colour-matrix steps kept in `filterState.steps` (matrix functions past the
+/// cap are dropped and reported through `truncated` / `unsupported`
+/// `chain>8`; `opacity()` never consumes a step and folds into `alpha` even
+/// past the truncation point).
+pub const FILTER_MAX_OPS: usize = 8;
+
+/// One resolved colour-matrix filter step (`steps[]` entry of the JS
+/// `filterState` descriptor). Step matrices / offsets are re-derived by the
+/// consumer through the shared JS `filterMatrixFor` from `(kind, value)`.
+#[cfg(feature = "abi-v4")]
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResolvedFilterStep {
+    pub kind: u32,
+    pub value: f64,
+}
+
+/// One resolved filter chain function in authored chain order (the JS
+/// `filterState.functions[]` entry). `value` follows JS
+/// `filterChainEntryToCompositeFunction`: blur carries the positive radius or
+/// 0; colour-matrix / opacity functions carry the finite-widened row value
+/// (`finiteOr(value, 0)`); url / drop-shadow carry 0 (their geometry rides
+/// `resource_id` / `offset_x` / `offset_y` / `blur` / `color`).
+#[cfg(feature = "abi-v4")]
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResolvedFilterFunction {
+    pub kind: u32,
+    pub value: f64,
+    pub offset_x: f64,
+    pub offset_y: f64,
+    pub blur: f64,
+    pub color: [f64; 4],
+    pub resource_id: u32,
+}
+
+/// Full resolved element filter state mirroring JS `buildElementFilterState`
+/// (`src/air-runtime/render-plan.mjs`) over the `FilterRow` shape produced by
+/// `v2FilterChainFromRow` + `filterChainEntryToCompositeFunction` +
+/// `buildFilterState`. `emits_item` is the `state !== null` predicate: the
+/// element emits one LAYER_QUAD filter item exactly when it is true.
+#[cfg(feature = "abi-v4")]
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResolvedFilterState {
+    /// Kept colour-matrix steps (`<= FILTER_MAX_OPS`, chain order).
+    pub steps: Vec<ResolvedFilterStep>,
+    /// All chain functions in order (blur / colour / opacity / url /
+    /// drop-shadow, duplicates preserved).
+    pub functions: Vec<ResolvedFilterFunction>,
+    /// Sum of positive blur radii (`blurPx`).
+    pub blur_px: f64,
+    /// Product of `clamp01(value)` over every `opacity()` function in chain
+    /// order (`filterAlpha` / `alpha`).
+    pub alpha: f64,
+    /// More than `FILTER_MAX_OPS` colour-matrix functions (`chain>8`).
+    pub truncated: bool,
+    /// `unsupported` list is empty (no drop-shadow, url or `chain>8`).
+    pub supported: bool,
+    /// `steps.length > 0` (`hasColorOps`).
+    pub has_color_ops: bool,
+    /// `blurPx > 0` or any blur / drop-shadow function in the chain.
+    pub needs_offscreen_pass: bool,
+    pub has_drop_shadow: bool,
+    pub has_url: bool,
+    /// Steps non-empty and not every step an exact identity matrix.
+    pub has_steps_work: bool,
+    /// `alpha != 1.0`.
+    pub has_alpha_work: bool,
+    /// `blur_px > 0`.
+    pub has_blur_work: bool,
+    /// `state !== null` (paint work exists; element emits a filter item).
+    pub emits_item: bool,
+}
+
+#[cfg(feature = "abi-v4")]
+fn filter_finite_or_zero(value: f32) -> f64 {
+    let v = value as f64;
+    if v.is_finite() {
+        v
+    } else {
+        0.0
+    }
+}
+
+#[cfg(feature = "abi-v4")]
+fn is_color_matrix_kind(kind: u32) -> bool {
+    matches!(
+        kind,
+        FILTER_KIND_BRIGHTNESS
+            | FILTER_KIND_CONTRAST
+            | FILTER_KIND_GRAYSCALE
+            | FILTER_KIND_INVERT
+            | FILTER_KIND_SATURATE
+            | FILTER_KIND_SEPIA
+            | FILTER_KIND_HUE_ROTATE
+    )
+}
+
+/// Exact identity classification of one colour-matrix step, computed with the
+/// same f64 formulas as JS `filterMatrixFor` (`src/air-composite/filters.mjs`)
+/// and compared exactly against `[1,0,0,0,1,0,0,0,1]` + `[0,0,0]` (JS
+/// `isIdentityFilterStep`).
+#[cfg(feature = "abi-v4")]
+fn filter_step_matrix_is_identity(kind: u32, value: f64) -> bool {
+    const IDENTITY: [f64; 9] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+    const LUMA_R: f64 = 0.2126;
+    const LUMA_G: f64 = 0.7152;
+    const LUMA_B: f64 = 0.0722;
+    let matrix: [f64; 9];
+    let mut offset = [0.0f64; 3];
+    match kind {
+        FILTER_KIND_BRIGHTNESS => {
+            let v = value.max(0.0);
+            matrix = [v, 0.0, 0.0, 0.0, v, 0.0, 0.0, 0.0, v];
+        }
+        FILTER_KIND_CONTRAST => {
+            let v = value.max(0.0);
+            let o = 0.5 - 0.5 * v;
+            matrix = [v, 0.0, 0.0, 0.0, v, 0.0, 0.0, 0.0, v];
+            offset = [o, o, o];
+        }
+        FILTER_KIND_GRAYSCALE => {
+            let p = clamp01(value);
+            let inv = 1.0 - p;
+            matrix = [
+                inv + LUMA_R * p,
+                LUMA_G * p,
+                LUMA_B * p,
+                LUMA_R * p,
+                inv + LUMA_G * p,
+                LUMA_B * p,
+                LUMA_R * p,
+                LUMA_G * p,
+                inv + LUMA_B * p,
+            ];
+        }
+        FILTER_KIND_SATURATE => {
+            let v = value.max(0.0);
+            let inv = 1.0 - v;
+            matrix = [
+                inv * LUMA_R + v,
+                inv * LUMA_G,
+                inv * LUMA_B,
+                inv * LUMA_R,
+                inv * LUMA_G + v,
+                inv * LUMA_B,
+                inv * LUMA_R,
+                inv * LUMA_G,
+                inv * LUMA_B + v,
+            ];
+        }
+        FILTER_KIND_SEPIA => {
+            let p = clamp01(value);
+            let inv = 1.0 - p;
+            matrix = [
+                inv + p * 0.393,
+                p * 0.769,
+                p * 0.189,
+                p * 0.349,
+                inv + p * 0.686,
+                p * 0.168,
+                p * 0.272,
+                p * 0.534,
+                inv + p * 0.131,
+            ];
+        }
+        FILTER_KIND_INVERT => {
+            let p = clamp01(value);
+            let a = 1.0 - 2.0 * p;
+            matrix = [a, 0.0, 0.0, 0.0, a, 0.0, 0.0, 0.0, a];
+            offset = [p, p, p];
+        }
+        FILTER_KIND_HUE_ROTATE => {
+            let rad = (value * std::f64::consts::PI) / 180.0;
+            let cos = rad.cos();
+            let sin = rad.sin();
+            matrix = [
+                LUMA_R + cos * (1.0 - LUMA_R) - sin * LUMA_R,
+                LUMA_G - cos * LUMA_G - sin * LUMA_G,
+                LUMA_B - cos * LUMA_B + sin * (1.0 - LUMA_B),
+                LUMA_R - cos * LUMA_R + sin * 0.143,
+                LUMA_G + cos * (1.0 - LUMA_G) + sin * 0.140,
+                LUMA_B - cos * LUMA_B - sin * 0.283,
+                LUMA_R - cos * LUMA_R - sin * (1.0 - LUMA_R),
+                LUMA_G - cos * LUMA_G + sin * LUMA_G,
+                LUMA_B + cos * (1.0 - LUMA_B) + sin * LUMA_B,
+            ];
+        }
+        _ => return false,
+    }
+    matrix == IDENTITY && offset == [0.0, 0.0, 0.0]
+}
+
+#[cfg(feature = "abi-v4")]
+fn filter_drop_shadow_color(raw: [f32; 4]) -> Option<[f64; 4]> {
+    let mut out = [0.0f64; 4];
+    for (i, slot) in out.iter_mut().enumerate() {
+        let v = raw[i] as f64;
+        if !v.is_finite() {
+            return None;
+        }
+        *slot = clamp01(v);
+    }
+    Some(out)
+}
+
+/// Resolve a UST1 filters row (table 4, word 112) to the full element filter
+/// state mirroring JS `buildElementFilterState` over the v2-row chain:
+///
+/// - every step kind 1..11 is accepted (blur, the seven colour-matrix
+///   functions, opacity, url, drop-shadow); unknown kinds fail closed with
+///   `Protocol("filter-row-invalid")`;
+/// - values are sanitized like JS: colour/opacity `finiteOr(value, 0)`, blur
+///   radius `> 0 ? value : 0`, drop-shadow `offsetX/Y finiteOr(..., 0)` and
+///   `blur = max(0, finiteOr(..., 0))`, drop-shadow color clamped `0..1`
+///   (non-finite color fails closed `filter-row-invalid`);
+/// - the chain must carry paint work (`filterChainHasPaintWork`: positive
+///   blur, drop-shadow, non-1 `opacity()`, non-0 `hue-rotate()`, or any
+///   colour-matrix function even at its identity parameter), else `Ok(None)`;
+/// - `steps` keeps the first `FILTER_MAX_OPS` colour-matrix functions;
+///   `truncated` records an over-budget chain; `alpha` multiplies
+///   `clamp01(value)` of every `opacity()` function in chain order (past the
+///   truncation point too);
+/// - url and drop-shadow mark `supported = false` (yet do not by themselves
+///   suppress the item: drop-shadow has paint work);
+/// - `Ok(None)` when `steps` are all exact identity, `alpha == 1`,
+///   `blur_px == 0` and no drop-shadow (`buildElementFilterState` null state).
+#[cfg(feature = "abi-v4")]
+pub fn resolve_ust1_filter_state(
+    row: &FilterRow,
+) -> Result<Option<ResolvedFilterState>, RowResolveError> {
+    if row.steps.is_empty() {
+        return Ok(None);
+    }
+    let mut functions: Vec<ResolvedFilterFunction> = Vec::with_capacity(row.steps.len());
+    for step in &row.steps {
+        let kind = step.kind;
+        match kind {
+            FILTER_KIND_BLUR => {
+                let raw = filter_finite_or_zero(step.value);
+                let value = if raw > 0.0 { raw } else { 0.0 };
+                functions.push(ResolvedFilterFunction {
+                    kind,
+                    value,
+                    offset_x: 0.0,
+                    offset_y: 0.0,
+                    blur: 0.0,
+                    color: [0.0; 4],
+                    resource_id: 0,
+                });
+            }
+            FILTER_KIND_BRIGHTNESS
+            | FILTER_KIND_CONTRAST
+            | FILTER_KIND_GRAYSCALE
+            | FILTER_KIND_INVERT
+            | FILTER_KIND_OPACITY
+            | FILTER_KIND_SATURATE
+            | FILTER_KIND_SEPIA
+            | FILTER_KIND_HUE_ROTATE => {
+                let value = filter_finite_or_zero(step.value);
+                functions.push(ResolvedFilterFunction {
+                    kind,
+                    value,
+                    offset_x: 0.0,
+                    offset_y: 0.0,
+                    blur: 0.0,
+                    color: [0.0; 4],
+                    resource_id: 0,
+                });
+            }
+            FILTER_KIND_URL => {
+                functions.push(ResolvedFilterFunction {
+                    kind,
+                    value: 0.0,
+                    offset_x: 0.0,
+                    offset_y: 0.0,
+                    blur: 0.0,
+                    color: [0.0; 4],
+                    resource_id: step.resource_id,
+                });
+            }
+            FILTER_KIND_DROP_SHADOW => {
+                let Some(color) = filter_drop_shadow_color(step.color) else {
+                    return Err(RowResolveError::Protocol("filter-row-invalid"));
+                };
+                let offset_x = filter_finite_or_zero(step.offset_x);
+                let offset_y = filter_finite_or_zero(step.offset_y);
+                let blur_raw = filter_finite_or_zero(step.blur);
+                let blur = if blur_raw > 0.0 { blur_raw } else { 0.0 };
+                functions.push(ResolvedFilterFunction {
+                    kind,
+                    value: 0.0,
+                    offset_x,
+                    offset_y,
+                    blur,
+                    color,
+                    resource_id: 0,
+                });
+            }
+            _ => return Err(RowResolveError::Protocol("filter-row-invalid")),
+        }
+    }
+    // JS `filterChainHasPaintWork`: identity-only and url-only chains emit no
+    // filter state (and no filter item).
+    let mut has_paint_work = false;
+    for function in &functions {
+        match function.kind {
+            FILTER_KIND_BLUR => {
+                if function.value > 0.0 {
+                    has_paint_work = true;
+                    break;
+                }
+            }
+            FILTER_KIND_DROP_SHADOW => {
+                has_paint_work = true;
+                break;
+            }
+            FILTER_KIND_URL => {}
+            FILTER_KIND_OPACITY => {
+                if function.value != 1.0 {
+                    has_paint_work = true;
+                    break;
+                }
+            }
+            FILTER_KIND_HUE_ROTATE => {
+                if function.value != 0.0 {
+                    has_paint_work = true;
+                    break;
+                }
+            }
+            _ => {
+                // Colour-matrix functions count as paint work even at their
+                // identity parameter (the null-state check below drops the
+                // chain when every built step is exact identity).
+                has_paint_work = true;
+                break;
+            }
+        }
+    }
+    if !has_paint_work {
+        return Ok(None);
+    }
+    let mut alpha = 1.0f64;
+    for function in &functions {
+        if function.kind == FILTER_KIND_OPACITY {
+            alpha *= clamp01(function.value);
+        }
+    }
+    let mut matrix_count = 0usize;
+    let mut steps: Vec<ResolvedFilterStep> = Vec::new();
+    for function in &functions {
+        if !is_color_matrix_kind(function.kind) {
+            continue;
+        }
+        matrix_count += 1;
+        if steps.len() < FILTER_MAX_OPS {
+            steps.push(ResolvedFilterStep {
+                kind: function.kind,
+                value: function.value,
+            });
+        }
+    }
+    let truncated = matrix_count > FILTER_MAX_OPS;
+    let mut blur_px = 0.0f64;
+    let mut has_drop_shadow = false;
+    let mut has_url = false;
+    for function in &functions {
+        match function.kind {
+            FILTER_KIND_BLUR => {
+                if function.value > 0.0 {
+                    blur_px += function.value;
+                }
+            }
+            FILTER_KIND_DROP_SHADOW => has_drop_shadow = true,
+            FILTER_KIND_URL => has_url = true,
+            _ => {}
+        }
+    }
+    let supported = !(has_drop_shadow || has_url || truncated);
+    let has_color_ops = !steps.is_empty();
+    let needs_offscreen_pass = blur_px > 0.0
+        || functions
+            .iter()
+            .any(|f| f.kind == FILTER_KIND_BLUR || f.kind == FILTER_KIND_DROP_SHADOW);
+    let has_steps_work = !steps.is_empty()
+        && !steps
+            .iter()
+            .all(|step| filter_step_matrix_is_identity(step.kind, step.value));
+    let has_alpha_work = alpha != 1.0;
+    let has_blur_work = blur_px > 0.0;
+    let emits_item = has_steps_work || has_alpha_work || has_blur_work || has_drop_shadow;
+    if !emits_item {
+        return Ok(None);
+    }
+    Ok(Some(ResolvedFilterState {
+        steps,
+        functions,
+        blur_px,
+        alpha,
+        truncated,
+        supported,
+        has_color_ops,
+        needs_offscreen_pass,
+        has_drop_shadow,
+        has_url,
+        has_steps_work,
+        has_alpha_work,
+        has_blur_work,
+        emits_item,
+    }))
+}
+
+/// Resolve a UST1 backdropFilters row (table 5, word 113) under `abi-v4`:
+/// root sum of squares over positive blur radii, every non-blur step kind
+/// (colour-matrix, opacity, url, drop-shadow) ignored, mirroring JS
+/// `backdropBlurFromFilterChain` (non-blur entries contribute 0 and never
+/// report unsupported). Unknown step kinds fail closed with
+/// `Protocol("filter-row-invalid")`. `None` when no positive blur is present
+/// (no BACKDROP_BLUR item is emitted).
+#[cfg(feature = "abi-v4")]
+pub fn resolve_ust1_backdrop_filter_v4(
+    row: &FilterRow,
+) -> Result<Option<f64>, RowResolveError> {
+    let mut sum_squares = 0.0f64;
+    for step in &row.steps {
+        match step.kind {
+            FILTER_KIND_BLUR => {
+                let raw = filter_finite_or_zero(step.value);
+                let radius = if raw > 0.0 { raw } else { 0.0 };
+                sum_squares += radius * radius;
+            }
+            FILTER_KIND_BRIGHTNESS
+            | FILTER_KIND_CONTRAST
+            | FILTER_KIND_GRAYSCALE
+            | FILTER_KIND_INVERT
+            | FILTER_KIND_OPACITY
+            | FILTER_KIND_SATURATE
+            | FILTER_KIND_SEPIA
+            | FILTER_KIND_HUE_ROTATE
+            | FILTER_KIND_URL
+            | FILTER_KIND_DROP_SHADOW => {}
+            _ => return Err(RowResolveError::Protocol("filter-row-invalid")),
         }
     }
     Ok(if sum_squares > 0.0 {

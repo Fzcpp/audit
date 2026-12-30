@@ -1039,30 +1039,34 @@ mod abi_v2_contract {
         let base_styles = with_bg(style_row(), [0.2, 0.2, 0.2, 1.0]);
         let nodes = node(-1, 0, 0, 91, 0, u32::MAX, NODE_KIND_ELEMENT, 0, Some([10.0, 10.0, 80.0, 40.0]));
 
-        // url / drop-shadow / non-identity composite keep feature 16/17/18.
-        let cases: [(Vec<FilterStep>, u32); 3] = [
-            (
-                vec![{
-                    let mut s = filter_step(10, 0.0);
-                    s.resource_id = 1;
-                    s
-                }],
-                16,
-            ),
-            (vec![filter_step(11, 0.0)], 17),
-            (vec![filter_step(2, 0.5)], 18),
-        ];
-        for (steps, feature) in cases {
-            let mut style = base_styles.clone();
-            style[112] = 1;
-            let mut document = doc_with(SideTables {
-                filters: vec![FilterRow { steps }],
-                ..SideTables::default()
-            });
-            document.strings = vec!["https://example.invalid/f.png".to_string()];
-            let set = side_set(&document);
-            let err = build_side(&input(&nodes, &[], &style, &[], &[]), &set).unwrap_err();
-            assert_eq!(err, PlanError::Unsupported { feature, node: 91 });
+        // url / drop-shadow / non-identity composite keep feature 16/17/18 in
+        // the abi-v2 / abi-v3 profile (abi-v4 resolves the full state instead).
+        #[cfg(not(feature = "abi-v4"))]
+        {
+            let cases: [(Vec<FilterStep>, u32); 3] = [
+                (
+                    vec![{
+                        let mut s = filter_step(10, 0.0);
+                        s.resource_id = 1;
+                        s
+                    }],
+                    16,
+                ),
+                (vec![filter_step(11, 0.0)], 17),
+                (vec![filter_step(2, 0.5)], 18),
+            ];
+            for (steps, feature) in cases {
+                let mut style = base_styles.clone();
+                style[112] = 1;
+                let mut document = doc_with(SideTables {
+                    filters: vec![FilterRow { steps }],
+                    ..SideTables::default()
+                });
+                document.strings = vec!["https://example.invalid/f.png".to_string()];
+                let set = side_set(&document);
+                let err = build_side(&input(&nodes, &[], &style, &[], &[]), &set).unwrap_err();
+                assert_eq!(err, PlanError::Unsupported { feature, node: 91 });
+            }
         }
 
         // Out-of-range refs are protocol errors; empty tables keep 5 / 6.

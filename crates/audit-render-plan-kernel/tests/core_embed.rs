@@ -162,7 +162,7 @@ fn metadata_describes_46_export_abi_contract() {
             assert!(core_embed::EXPORT_FUNCTION_NAMES.contains(&name));
         }
     }
-    #[cfg(feature = "abi-v3")]
+    #[cfg(all(feature = "abi-v3", not(feature = "abi-v4")))]
     {
         assert_eq!(core_embed::EXPORT_FUNCTION_COUNT, 55);
         assert_eq!(core_embed::WASM_EXPORT_COUNT, 58);
@@ -192,6 +192,53 @@ fn metadata_describes_46_export_abi_contract() {
             );
         }
         // Every v1 export stays present in the v3 list.
+        for name in core_embed::V1_EXPORT_FUNCTION_NAMES {
+            assert!(core_embed::EXPORT_FUNCTION_NAMES.contains(&name));
+        }
+    }
+    #[cfg(feature = "abi-v4")]
+    {
+        assert_eq!(core_embed::EXPORT_FUNCTION_COUNT, 68);
+        assert_eq!(core_embed::WASM_EXPORT_COUNT, 71);
+        assert_eq!(core_embed::V1_EXPORT_FUNCTION_NAMES.len(), 43);
+        // The 12 abi-v2/v3 additive exports plus the 13 M297 S2e exports.
+        for added in [
+            "air_render_set_side_tables",
+            "air_render_clip_table_len",
+            "air_render_clip_table_ptr",
+            "air_render_clip_table_width",
+            "air_render_clip_table_height",
+            "air_render_draw_item_count",
+            "air_render_draw_items_ptr",
+            "air_render_text_shadow_count",
+            "air_render_text_shadow_ptr",
+            "air_render_set_side_tables_from_segment",
+            "air_render_set_styles_from_segment",
+            "air_render_set_tree_from_segments",
+            "air_render_set_blend",
+            "air_render_group_count",
+            "air_render_group_ptr",
+            "air_render_group_stride_floats",
+            "air_render_filter_state_count",
+            "air_render_filter_state_ptr",
+            "air_render_filter_state_stride_floats",
+            "air_render_filter_step_count",
+            "air_render_filter_step_ptr",
+            "air_render_filter_step_stride_floats",
+            "air_render_filter_function_count",
+            "air_render_filter_function_ptr",
+            "air_render_filter_function_stride_floats",
+        ] {
+            assert!(
+                core_embed::EXPORT_FUNCTION_NAMES.contains(&added),
+                "missing abi-v4 export {added}"
+            );
+            assert!(
+                !core_embed::V1_EXPORT_FUNCTION_NAMES.contains(&added),
+                "{added} must not be part of the v1 export list"
+            );
+        }
+        // Every v1 export stays present in the v4 list.
         for name in core_embed::V1_EXPORT_FUNCTION_NAMES {
             assert!(core_embed::EXPORT_FUNCTION_NAMES.contains(&name));
         }
@@ -326,13 +373,15 @@ fn source_has_no_extra_no_mangle_exports() {
         }
     }
     // Source text always declares the 43 v1 exports plus the 9 `abi-v2`
-    // gated exports plus the 3 `abi-v3` gated exports; only the active build
-    // compiles the gated ones in.
+    // gated exports plus the 3 `abi-v3` gated exports plus the 13 `abi-v4`
+    // gated exports; only the active build compiles the gated ones in.
     #[cfg(not(feature = "abi-v2"))]
-    assert_eq!(total_no_mangle, core_embed::EXPORT_FUNCTION_COUNT + 9 + 3);
+    assert_eq!(total_no_mangle, core_embed::EXPORT_FUNCTION_COUNT + 9 + 3 + 13);
     #[cfg(all(feature = "abi-v2", not(feature = "abi-v3")))]
-    assert_eq!(total_no_mangle, core_embed::EXPORT_FUNCTION_COUNT + 3);
-    #[cfg(feature = "abi-v3")]
+    assert_eq!(total_no_mangle, core_embed::EXPORT_FUNCTION_COUNT + 3 + 13);
+    #[cfg(all(feature = "abi-v3", not(feature = "abi-v4")))]
+    assert_eq!(total_no_mangle, core_embed::EXPORT_FUNCTION_COUNT + 13);
+    #[cfg(feature = "abi-v4")]
     assert_eq!(total_no_mangle, core_embed::EXPORT_FUNCTION_COUNT);
 }
 
@@ -373,6 +422,56 @@ fn export_symbols_table_matches_names_and_addresses() {
         by_name("air_render_set_transforms"),
         wasm_abi::air_render_set_transforms as *const () as usize
     );
+    #[cfg(feature = "abi-v4")]
+    {
+        for (name, address) in [
+            ("air_render_set_blend", wasm_abi::air_render_set_blend as *const () as usize),
+            ("air_render_group_count", wasm_abi::air_render_group_count as *const () as usize),
+            ("air_render_group_ptr", wasm_abi::air_render_group_ptr as *const () as usize),
+            (
+                "air_render_group_stride_floats",
+                wasm_abi::air_render_group_stride_floats as *const () as usize,
+            ),
+            (
+                "air_render_filter_state_count",
+                wasm_abi::air_render_filter_state_count as *const () as usize,
+            ),
+            (
+                "air_render_filter_state_ptr",
+                wasm_abi::air_render_filter_state_ptr as *const () as usize,
+            ),
+            (
+                "air_render_filter_state_stride_floats",
+                wasm_abi::air_render_filter_state_stride_floats as *const () as usize,
+            ),
+            (
+                "air_render_filter_step_count",
+                wasm_abi::air_render_filter_step_count as *const () as usize,
+            ),
+            (
+                "air_render_filter_step_ptr",
+                wasm_abi::air_render_filter_step_ptr as *const () as usize,
+            ),
+            (
+                "air_render_filter_step_stride_floats",
+                wasm_abi::air_render_filter_step_stride_floats as *const () as usize,
+            ),
+            (
+                "air_render_filter_function_count",
+                wasm_abi::air_render_filter_function_count as *const () as usize,
+            ),
+            (
+                "air_render_filter_function_ptr",
+                wasm_abi::air_render_filter_function_ptr as *const () as usize,
+            ),
+            (
+                "air_render_filter_function_stride_floats",
+                wasm_abi::air_render_filter_function_stride_floats as *const () as usize,
+            ),
+        ] {
+            assert_eq!(by_name(name), address, "symbol {name}");
+        }
+    }
     #[cfg(feature = "abi-v3")]
     {
         assert_eq!(
