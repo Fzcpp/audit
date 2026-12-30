@@ -71,6 +71,32 @@ Standalone Rust prototype for the ADR-030 / M8-survey style kernel slice:
   `TREE_ERR_LIMIT` (4); truncated blocks fail with `TREE_ERR_TRUNCATED` (3).
   No new ABI export: the surface stays 15 `air_style_*` / 18 exports (abi-v3
   17 / 20), ABI version 1.
+- **Content / counters (M252)**: `content` declaration values are parsed with
+  a Rust port of JS `parseCssContent` (`none` / `normal`, adjacent CSS string
+  literals with hex/quote/backslash escapes and line continuations,
+  `attr()` / `counter()` / `counters()` / `url()` functions and the four
+  quote keywords as `unsupported` in first-encounter order; malformed values
+  fail closed so the cascade drops the declaration like JS
+  `isValidSideTableValue`). `counter-reset` / `counter-set` /
+  `counter-increment` use a Rust port of JS `parseCounterList` (integer value
+  validation, `none` -> empty op list, CSS-wide keywords rejected). Counter
+  resolution mirrors JS `_resolveCounterText` + `resolveCounterContentText`:
+  walk the origin element's ancestor path from the topmost element ancestor
+  in document DFS order, applying each visited element's element ops followed
+  by its same-name pseudo ops for every visited element except the origin
+  itself (the JS behavior), with per-name counter instance stacks
+  (`reset` pushes an instance; `set` / `increment` create an empty-stack
+  instance at `def[0]` — 0 for reset/set, 1 for increment — then mutate the
+  top). `counter(name, style?)` formats the top value;
+  `counters(name, sep, style?)` joins every instance with the CSS string
+  separator; styles are `decimal`, `decimal-leading-zero`,
+  `lower/upper-roman`, `lower/upper-latin`, `lower/upper-alpha` with JS
+  `Number#toString` integer formatting. Missing counters keep the original
+  `unsupported` ContentInfo (no fabricated 0). The `content-info` cargo
+  feature (default off) exposes per-node ContentInfo rows as an `SCT1` v1
+  table via three cfg-gated exports (18 `air_style_*` / 21 wasm exports with
+  `content-info` alone, 20 / 23 combined with `abi-v3`; default 15 / 18 and
+  abi-v3 17 / 20 unchanged, ABI version 1).
 - **StyleRecord v2 128-word emission** (identical word layout to
   `src/air-contracts/style-record-v2.mjs` + the paint/font words 86..107 and
   side refs 108..119 from `src/air-style/style-record-v2-emit.mjs`) and
@@ -254,7 +280,7 @@ corpus):
   background-color, border-color) and does not put them in gradient stop /
   shadow color rows.
 
-## ABI (wasm32-unknown-unknown, 0 imports, ~678 KB default / ~685 KB abi-v3)
+## ABI (wasm32-unknown-unknown, 0 imports, ~688 KB default / ~694 KB abi-v3 / ~713 KB content-info / ~720 KB abi-v3+content-info)
 
 Exports (`air_style_*` namespace):
 
@@ -307,6 +333,89 @@ Exports (`air_style_*` namespace):
   stream incl. the merged string pool; legacy SST1 v2 dumps stay decodable
   through `decode_side_tables` and the JS bridge for migration),
   `air_style_side_row_count(handle, kind 0..11)`
+
+### Content-info exports (`content-info` feature, default off, M252)
+
+Cargo feature `content-info = []` (default features stay empty; not part of
+`abi-v3`) adds three `#[cfg(feature = "content-info")]` exports. Export
+counts per feature combination (all 0 imports, ABI version 1):
+
+| features | `air_style_*` functions | wasm exports | artifact |
+| --- | --- | --- | --- |
+| default | 15 | 18 | `dist/audit_style_kernel.wasm` |
+| `abi-v3` | 17 | 20 | `dist-v3/audit_style_kernel.wasm` |
+| `content-info` | 18 | 21 | `dist-content/audit_style_kernel.wasm` |
+| `abi-v3,content-info` | 20 | 23 | `dist-content-v3/audit_style_kernel.wasm` |
+
+- `air_style_content_count(handle) -> u32`: number of `SCT1` content rows
+  (aligned with `air_style_node_count` / `records` rows; `0` before resolve
+  or for a bad handle).
+- `air_style_content_ptr(handle) -> u32`: pointer to the session-owned
+  `SCT1` v1 content table (`0` before resolve or bad handle; valid until the
+  next mutating call, same lifetime as the other output pointers).
+- `air_style_content_len(handle) -> u32`: byte length of the `SCT1` table
+  (`0` before resolve or bad handle). `resolve` fails closed with status
+  `30` (`STATUS_SIDE_ENCODE_FAILED`) if the table cannot be encoded; the
+  previous output, side bytes and content bytes stay untouched (atomic).
+
+Row semantics (one row per AST1 node index, absent when the node has no
+effective `content` declaration):
+
+- element rows carry the parse-only `contentInfo` (`{kind, raw, text,
+  unsupported}`) of JS `computeElementEntry` (no counter resolution; e.g.
+  `content: counter(x)` stays `unsupported` with `text: ""`);
+- resolved `KIND_PSEUDO` rows carry the JS `getPseudoContent` result:
+  `counter()` / `counters()` content is resolved to `kind: "string"` with the
+  resolved `text` and `unsupported: []` when the only unsupported names are
+  `counter` / `counters` and every referenced counter is in scope; otherwise
+  the original `unsupported` record is kept (missing counter / mixed
+  `attr()` etc. -> `text: ""`); unmatched pseudo nodes and nodes without
+  `content` are absent (`kind` 0).
+
+`SCT1` v1 wire format (little-endian):
+
+| offset | type | field |
+| --- | --- | --- |
+| +0 | `[u8;4]` | magic `SCT1` |
+| +4 | u32 | version `1` |
+| +8 | u32 | node_count |
+| +12 | u32 | string_count |
+| +16 | u32 | pool_bytes (sum of `4 + len` over pool entries) |
+| +20 | u32 | flags (`0`; unknown bits fail closed) |
+| +24 | pool | `string_count` × (`u32 byte_len` + UTF-8 bytes), ids 1-based in encounter order (row order, raw then text, non-empty strings only; id 0 = empty string) |
+| +24+pool_bytes | rows | `node_count` × 16 bytes: `kind` u32 (`0` absent, `1` string, `2` none, `3` normal, `4` unsupported), `raw_id` u32, `text_id` u32, `unsupported_codes` u32 |
+
+`unsupported_codes` packs up to 8 unique unsupported names in encounter
+order, 4 bits each, lowest nibble first (`0` terminates): 1 `attr`,
+2 `counter`, 3 `counters`, 4 `url`, 5 `open-quote`, 6 `close-quote`,
+7 `no-open-quote`, 8 `no-close-quote`. A zero-node tree still emits the
+24-byte header. The format is feature-local (no change to UST1 / SST1 / the
+StyleRecord v2 layout).
+
+Recommended path for a later Core ABI profile revision (out of scope here):
+keep `content-info` default-off in the standalone crate; a future Core ABI v3
+profile can either enable it as a named profile feature (export counts then
+follow the M237 plan for 172 functions / 175 exports) or fold ContentInfo
+into a later canonical UST1 table revision (13th table) once `audit-ust1` and
+the JS codec can accept the additive table — the current `SCT1` stream is
+deliberately separate so both frozen standalone surfaces and the UST1 wire
+contract stay untouched.
+
+JS / consumer follow-ups (no `src/` edits in M252):
+
+- `src/air-kernel-bridge/style-kernel-bridge.mjs` needs an `SCT1` decoder
+  (magic-dispatch alongside UST1/SST1) and accessors exposing the per-node
+  ContentInfo rows (with absence as `null`);
+- `src/air-assembly/layout-options.mjs` `pseudoContentFor` / `pseudo-elements.mjs`
+  can consume kernel content rows instead of `StyleResolver#getPseudoContent`
+  once the bridge exposes them (the M235 cutover gap);
+- `src/air-style/resolver.mjs` / `values.mjs` remain the JS parity reference
+  until then; no production AST1 encoder change is needed (pseudo nodes are
+  already encoded as `KIND_PSEUDO` trailing nodes);
+- unified `audit-core` dists (v1/v2/v3) embed the pre-M252 style kernel and
+  need their next rebuild to pick up the always-on `content` / `counter-*`
+  cascade validation (valid-input records/side bytes unchanged) and, if
+  desired, the default-off `content-info` feature.
 
 ### Handoff producer exports (`abi-v3` feature, default off, M245)
 
@@ -398,10 +507,17 @@ the default-off `abi-v3` feature (17 functions / 20 exports only in the
 media inputs and global pseudo-state bitmask ride the opt-in AST1 header flag
 bit3 block and aspect-ratio / strict media matching ride the existing
 `air_style_resolve` output, so the surface stays exactly 15 `air_style_*`
-functions / 18 wasm exports (abi-v3 17 / 20) and ABI version 1. The unified
-`audit-core` dist embeds the pre-M248 style kernel and needs its next
-rebuild to pick up M236 gridTracks/env(), M245 handoff and M248 media/state
-context support (out of scope here). M182 switched the
+functions / 18 wasm exports (abi-v3 17 / 20) and ABI version 1. M252 keeps
+the default and `abi-v3` surfaces frozen as well: the always-on `content` /
+`counter-*` cascade validation ports JS `parseCssContent` / `parseCounterList`
+and drops malformed declarations exactly like JS (`isValidSideTableValue`),
+leaving valid-input records/side bytes unchanged, while the new ContentInfo
+rows ride three cfg-gated exports behind the separate default-off
+`content-info` feature (18 / 21 alone, 20 / 23 combined with `abi-v3`; see
+`dist-content` / `dist-content-v3`). The unified `audit-core` dist embeds the
+pre-M248 style kernel (and therefore pre-M252 validation) and needs its next
+rebuild to pick up M236 gridTracks/env(), M245 handoff, M248 media/state
+context and M252 content validation support (out of scope here). M182 switched the
 `air_style_side_bytes_ptr/len` payload from the prototype SST1 v2 dump to the
 non-canonical UST1 v1 stream while keeping the 15-function ABI and 18-export
 surface identical. The JS bridge magic-dispatches both formats, so a stale
@@ -441,9 +557,11 @@ is the safe embedding surface:
   `force_link()`.
 - `force_link()` — references all `air_style_*` exports so the linker keeps
   them in the embedding cdylib: 15 functions in the default profile, 17 with
-  `abi-v3` (adding `air_style_publish_segments`, `air_style_segment_id`);
-  `ABI_FUNCTION_EXPORTS` lists their names (`[&str; 15]` / `[&str; 17]` via
-  `cfg(feature = "abi-v3")`).
+  `abi-v3` (adding `air_style_publish_segments`, `air_style_segment_id`),
+  18 with `content-info` (adding `air_style_content_count`,
+  `air_style_content_ptr`, `air_style_content_len`) and 20 with both;
+  `ABI_FUNCTION_EXPORTS` lists their names as the matching `[&str; 15]` /
+  `[&str; 17]` / `[&str; 18]` / `[&str; 20]` via `cfg` feature combinations.
 - `abi_version()`, `session_new()`, `session_free(handle)`,
   `register_rules(handle, bytes)`, `set_tree(handle, bytes)`, `resolve(handle)`,
   `node_count`, `recomputed_count`, `side_bytes_len`, `side_row_count`, plus
@@ -452,7 +570,9 @@ is the safe embedding surface:
   in place (no owned `Vec<u8>` input copy). `side_bytes` copies the byte
   sequence out of the aligned `Vec<u32>` word backing. Under `abi-v3`,
   `publish_segments(handle)` and `segment_id(handle, kind)` mirror the two
-  handoff-producer exports; status constants
+  handoff-producer exports; under `content-info`, `content_count(handle)`,
+  `content_len(handle)` and `content_bytes(handle)` mirror the three
+  content-info exports (owned `SCT1` copy); status constants
   `STATUS_OUTPUT_NOT_RESOLVED` (22),
   `STATUS_OUTPUT_GENERATION_OVERFLOW` (23) and `STATUS_HANDOFF_ERROR_BASE`
   (31) are re-exported from `core_embed`.
@@ -471,7 +591,9 @@ Linking adds no `#[no_mangle]` statics and no extra wasm exports: the
 standalone default module keeps exactly 18 exports (`memory`, 15
 `air_style_*`, `__data_end`, `__heap_base`) and 0 imports; the `abi-v3`
 standalone build keeps 0 imports and 20 exports (`memory`, 17
-`air_style_*`, `__data_end`, `__heap_base`).
+`air_style_*`, `__data_end`, `__heap_base`). The M252 `content-info` build
+keeps 0 imports and 21 exports (18 `air_style_*`), and `abi-v3,content-info`
+keeps 0 imports and 23 exports (20 `air_style_*`).
 
 ### AST1 tree snapshot (input, `src/tree.rs` documented)
 
@@ -597,10 +719,16 @@ closed with typed errors. The ABI export surface is unchanged (15
 cd crates/audit-style-kernel
 CARGO_TARGET_DIR=target cargo test --offline --locked            # Rust unit tests (default)
 CARGO_TARGET_DIR=target cargo test --offline --locked --features abi-v3   # + handoff producer
+CARGO_TARGET_DIR=target cargo test --offline --locked --features content-info   # + content-info
+CARGO_TARGET_DIR=target cargo test --offline --locked --features abi-v3,content-info   # both
 CARGO_TARGET_DIR=target cargo build --release --offline --locked --target wasm32-unknown-unknown
 cp target/wasm32-unknown-unknown/release/audit_style_kernel.wasm dist/audit_style_kernel.wasm
 CARGO_TARGET_DIR=target cargo build --release --offline --locked --features abi-v3 --target wasm32-unknown-unknown
 cp target/wasm32-unknown-unknown/release/audit_style_kernel.wasm dist-v3/audit_style_kernel.wasm
+CARGO_TARGET_DIR=target cargo build --release --offline --locked --features content-info --target wasm32-unknown-unknown
+cp target/wasm32-unknown-unknown/release/audit_style_kernel.wasm dist-content/audit_style_kernel.wasm
+CARGO_TARGET_DIR=target cargo build --release --offline --locked --features abi-v3,content-info --target wasm32-unknown-unknown
+cp target/wasm32-unknown-unknown/release/audit_style_kernel.wasm dist-content-v3/audit_style_kernel.wasm
 cd ../..
 node --test test/air-style-kernel/*.test.mjs
 ```
@@ -610,8 +738,10 @@ node --test test/air-style-kernel/*.test.mjs
 
 ## Verification status
 
-- `cargo test --offline --locked`: 66 unit + 7 `arena_input_zero_copy`
-  integration + 9 `core_embed` integration = 82 passed / 0 failed (APR1 decode, values
+- `cargo test --offline --locked`: 74 unit (66 + 8 M252 content parser /
+  counter-list / counter-formatting / SCT1 unit tests) + 7
+  `arena_input_zero_copy` integration + 9 `core_embed` integration = 90
+  passed / 0 failed (APR1 decode, values
   incl. `grad` angles / prefixed gradients / `background` shorthand expansion
   and affine percentage-calc decomposition, selector incl. per-node
   `:has`/complex state pseudos and pseudo-element buckets/cascade (M200),
@@ -647,10 +777,11 @@ node --test test/air-style-kernel/*.test.mjs
   fail-closed atomic rejection, multi-session and cross-thread
   isolation, session-owned `KernelSession` API, raw-ABI handle/input edges, and
   a source guard against mutable static globals).
-- `cargo test --offline --locked --features abi-v3`: 67 unit (66 + the
+- `cargo test --offline --locked --features abi-v3`: 75 unit (66 + 8 M252
+  content unit tests + the
   `abi::abi_v3_tests::publish_with_fully_empty_output_uses_null_pointer_zero_length`
   unit) + 9 `abi_v3_handoff` integration + 7 `arena_input_zero_copy` + 9
-  `core_embed` = 92 passed / 0 failed. `tests/abi_v3_handoff.rs` (M245)
+  `core_embed` = 100 passed / 0 failed. `tests/abi_v3_handoff.rs` (M245)
   covers publish-after-resolve (STYLE_ROWS len `node_count*512`, STYLE_UST1
   len = side byte length, align 4, owner `(Style, OWNER_NS_STYLE, handle,
   generation)`, byte-identical `handoff::resolve` round-trip), id semantics
@@ -666,7 +797,29 @@ node --test test/air-style-kernel/*.test.mjs
   STYLE_ROWS publish, and `resolve` generation wrap fail-closed (status 23,
   output/side bytes/generation unchanged; `u32::MAX - 1` lands on
   `u32::MAX`).
-- `node --test test/air-style-kernel/*.test.mjs`: 67 passed / 0 failed:
+- `cargo test --offline --locked --features content-info`: 74 unit + 10
+  `content_info` integration + 7 `arena_input_zero_copy` + 9 `core_embed` =
+  100 passed / 0 failed. `tests/content_info.rs` (M252) covers sibling
+  increment + reset resolution (`1,2,3`), reset value / decimal-leading-zero
+  style / mixed string (`[06]`/`[07]`), counter-set + negative increments
+  (`7`/`4`), nested `counters()` instances (`1`, `1.1`, `1.2`), previous
+  sibling pseudo ops applied while the origin's own pseudo ops are skipped
+  (`0,1,2`), `content` keywords (`none`/`normal`/empty/`inherit`/`initial`/
+  `unset`), escaped strings, unsupported `attr`/mixed forms, missing-counter
+  fail-closed, invalid `content` / `counter-reset` declaration drop (JS
+  parity), errored rows (unresolvable `env()` -> error 2) keeping absent
+  content rows, content ABI statuses/pointers/atomicity (bad handle,
+  pre-resolve, failed `set_tree` keeps previous bytes, re-resolve replaces,
+  zero-node 24-byte header, freed session), and the 18/20-function export
+  array per feature combination.
+- `cargo test --offline --locked --features abi-v3,content-info`: 75 unit + 9
+  `abi_v3_handoff` + 10 `content_info` + 7 `arena_input_zero_copy` + 9
+  `core_embed` = 110 passed / 0 failed.
+- `node --test test/air-style-kernel/*.test.mjs`: 72 tests / 71 passed / 1
+  failed (the single failure is pre-existing at base `d8608f4`:
+  `ust1-payload.test.mjs` still expects `decodeUst1SideTables` to reject the
+  golden `gridTracks` stream, but M249 (`2c714a99a`) made the bridge accept
+  M236 gridTracks/5-pool tables; out of scope for M252):
   - M212 `arena-zero-copy-input.test.mjs`: arena-borrowed rules/tree resolve
     byte-identically to `runKernel` and stay independent of later slot writes;
     out-of-slot pointers (heap records/errors, null, below slot base, beyond
@@ -892,9 +1045,39 @@ node --test test/air-style-kernel/*.test.mjs
     `test/air-style-kernel/tree-encode.mjs` supports `media` / `pseudoStates`);
     `audit-core` dist rebuilds (v1/v2/v3) embed the pre-M248 style kernel and
     need their next rebuild to pick up media/state context support.
-- wasm artifact: `dist/audit_style_kernel.wasm` (M248 rebuild from the
-  media/state-context source; valid-input records/side bytes unchanged:
-  677,972 B, sha256
+  - M252 `content-info.test.mjs` (5 tests): artifact export surfaces are
+    frozen per feature combination (default dist 15 / 18 and `dist-v3` 17 / 20
+    contain no `air_style_content_*`; `dist-content` 18 / 21 adds
+    `air_style_content_count/ptr/len`; `dist-content-v3` 20 / 23 adds both
+    content and handoff sets; 0 imports, ABI version 1, `Cargo.toml`
+    `content-info = []` default off); content string-form parity over 20
+    values (keywords, empty/adjacent literals, hex escapes, line
+    continuation, quoted literals, `attr`/`url`/`counter`/`counters` and quote
+    keywords, mixed unsupported, malformed values dropped) plus element
+    parse-only rows and text-node absence; counter parity (M898 sibling
+    increments, reset value + `decimal-leading-zero` + mixed strings,
+    `counter-set` + negative increments, nested `counters()` with
+    `upper-roman`, previous-sibling pseudo ops with origin pseudo ops skipped
+    `0,1,2`, missing counter stays `unsupported`, increment without reset `2`);
+    cascade parity (`inherit`/`initial`/`unset`/`revert`, `var()` custom
+    properties + fallback + missing, invalid declaration drop `"good"` wins);
+    ABI fail-closed/atomicity (bad handle, pre-resolve zeros, failed
+    `set_tree` 101 keeps previous bytes, double resolve byte-identical,
+    freed session zeros, zero-node tree 24-byte header, deterministic SCT1
+    decode). Test-side `SCT1` decoder mirrors `src/content.rs`; JS expected
+    rows come from `StyleResolver#getPseudoContent` and entry `contentInfo`
+    compared row-for-row with exact deep equality.
+  - M252 JS follow-ups left out of scope (`src/` is read-only for M252):
+    `src/air-kernel-bridge/style-kernel-bridge.mjs` needs an `SCT1` decoder +
+    content-row accessors; `src/air-assembly/layout-options.mjs` /
+    `pseudo-elements.mjs` can switch `pseudoContentFor` to kernel rows once
+    exposed; `audit-core` dist rebuilds pick up the always-on content/counter
+    validation (and optionally the default-off `content-info` feature).
+- wasm artifact: `dist/audit_style_kernel.wasm` (M252 rebuild: adds always-on
+  `content` / `counter-*` JS-parity cascade validation; valid-input
+  records/side bytes unchanged: 687,690 B, sha256
+  `bfe4e4102267efd3e7a33eebe7244ba0b26f50ddb90c02c1bb3fda98efb28487`;
+  M248 provenance: 677,972 B, sha256
   `311a3014383d6e1c6eddee23ba6ec7e6adb4ae750b395002f916af9f4232daf3`;
   M245 provenance: 675,245 B, sha256
   `d2666cc364a6dbd6d882a25b5d664a680be6fe2e5742f477f5f38d54c3620eb1`; M236 provenance: 674,783 B, sha256
@@ -910,22 +1093,41 @@ node --test test/air-style-kernel/*.test.mjs
   0 imports, 18 exports (`memory`, 15 `air_style_*`, `__data_end`,
   `__heap_base`, no `ust1_*` exports because `audit-ust1` is linked with
   `default-features = false`); an offline rebuild in two clean temp
-  `CARGO_TARGET_DIR`s is byte-identical (re-verified for M248: two clean
-  temp target dirs produced the identical 677,972 B artifact / sha256
-  `311a3014383d6e1c6eddee23ba6ec7e6adb4ae750b395002f916af9f4232daf3`).
-- `abi-v3` wasm artifact: `dist-v3/audit_style_kernel.wasm` (M248 feature
-  build, `--features abi-v3`): 684,583 B, sha256
-  `fa60dad24c1fbf109adb1185db78b59fc5434dccaa5eba31471963972ad1455c`, 0
+  `CARGO_TARGET_DIR`s is byte-identical (re-verified for M252: two clean
+  temp target dirs produced the identical 687,690 B artifact / sha256
+  `bfe4e4102267efd3e7a33eebe7244ba0b26f50ddb90c02c1bb3fda98efb28487`).
+- `abi-v3` wasm artifact: `dist-v3/audit_style_kernel.wasm` (M252 feature
+  build, `--features abi-v3`): 694,301 B, sha256
+  `e65693b5a661f7ae7a817be96b7a433a869ebf88dd8b1aabb668748cf3274979`, 0
   imports, 20 exports (`memory`, 17 `air_style_*`, `__data_end`,
   `__heap_base`); two clean temp `CARGO_TARGET_DIR` rebuilds are
-  byte-identical (684,583 B / sha256
+  byte-identical (694,301 B / sha256
+  `e65693b5a661f7ae7a817be96b7a433a869ebf88dd8b1aabb668748cf3274979`;
+  M248 provenance: 684,583 B / sha256
   `fa60dad24c1fbf109adb1185db78b59fc5434dccaa5eba31471963972ad1455c`;
   M245 provenance: 681,776 B / sha256
   `a16a51ca427535221b780b791f62b068a35d22d8d8562ad6e537d1b948f81207`). The
   default dist and core `abi-v2` export counts are unchanged (15 / 18
   standalone; core v2 stays 156 functions / 159 exports because
   `audit-style-kernel/abi-v3` is not enabled by core `abi-v2`).
-  M248 adds the AST1 bit3 media-context + global pseudo-state block, JS
+- `content-info` wasm artifact: `dist-content/audit_style_kernel.wasm`
+  (`--features content-info`, M252): 713,194 B, sha256
+  `4f94d1a4344e50e5379ee93b525394c907d99e9c1397b2f29b72c4389f539ce8`, 0
+  imports, 21 exports (`memory`, 18 `air_style_*` = 15 default +
+  `air_style_content_count` / `air_style_content_ptr` /
+  `air_style_content_len`, `__data_end`, `__heap_base`); two clean temp
+  `CARGO_TARGET_DIR` rebuilds byte-identical.
+- `abi-v3 + content-info` wasm artifact:
+  `dist-content-v3/audit_style_kernel.wasm` (`--features abi-v3,content-info`,
+  M252): 719,794 B, sha256
+  `0df5a40cfb87d698cf19111edd88e984840bc53edb39e7a5413fc2f723b1a797`, 0
+  imports, 23 exports (`memory`, 20 `air_style_*`, `__data_end`,
+  `__heap_base`); two clean temp `CARGO_TARGET_DIR` rebuilds byte-identical.
+  M252 provenance notes:
+  `content` / `counter-reset` / `counter-set` / `counter-increment` cascade
+  validation is unconditional (ports JS `parseCssContent` / `parseCounterList`
+  and drops malformed declarations like JS `isValidSideTableValue`); valid
+  records/side bytes are unchanged. M248 adds the AST1 bit3 media-context + global pseudo-state block, JS
   `matchesMedia`-grammar media matching (incl. aspect-ratio) and header
   media inputs without adding or removing any export; M212 adds the
   Style-slot window/alignment validation and typed

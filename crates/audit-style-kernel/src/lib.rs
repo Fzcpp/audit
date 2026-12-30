@@ -18,6 +18,7 @@
 pub mod abi;
 pub mod apr1;
 pub mod cascade;
+pub mod content;
 pub mod contract;
 pub mod core_embed;
 pub mod emit;
@@ -54,6 +55,10 @@ pub struct KernelSession {
     /// none); only present with the default-off `abi-v3` feature.
     #[cfg(feature = "abi-v3")]
     pub segment_ids: [u32; 2],
+    /// Encoded `SCT1` v1 content table (per-node `ContentInfo` rows); only
+    /// present with the default-off `content-info` feature (M252).
+    #[cfg(feature = "content-info")]
+    pub content_bytes: Vec<u8>,
 }
 
 /// Value returned by `air_style_abi_version()` and `core_embed::abi_version()`.
@@ -130,10 +135,26 @@ impl KernelSession {
             Some(next) => next,
             None => return STATUS_OUTPUT_GENERATION_OVERFLOW,
         };
+        #[cfg(feature = "content-info")]
+        let content_bytes = match crate::content::encode_content_table(&out.content_rows) {
+            Ok(bytes) => bytes,
+            Err(_) => return STATUS_SIDE_ENCODE_FAILED,
+        };
         self.side_bytes = side_words;
         self.output = Some(out);
         self.output_generation = next_generation;
+        #[cfg(feature = "content-info")]
+        {
+            self.content_bytes = content_bytes;
+        }
         STATUS_OK
+    }
+
+    /// Encoded `SCT1` v1 content table (M252, `content-info` feature); empty
+    /// before a successful `resolve`.
+    #[cfg(feature = "content-info")]
+    pub fn content_bytes(&self) -> &[u8] {
+        &self.content_bytes
     }
 
     /// Copy of the UST1 side-table stream as bytes (little-endian words);

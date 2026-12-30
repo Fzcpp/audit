@@ -45,6 +45,18 @@
 //!   air_style_side_bytes_len(handle) -> u32
 //!   air_style_side_row_count(handle, kind: u32) -> u32 (kind 0..11)
 //!
+//! `content-info` feature (default off, M252) adds the content/counter
+//! output exports without touching the default 15/18 or abi-v3 17/20
+//! surfaces:
+//!   air_style_content_count(handle) -> u32 (content row count, aligned with
+//!       `air_style_node_count`; 0 before resolve / bad handle)
+//!   air_style_content_ptr(handle) -> u32 (pointer to the `SCT1` v1 content
+//!       table: header + UTF-8 string pool + 16-byte per-node rows carrying
+//!       ContentInfo kind / raw / text / unsupported codes; 0 before resolve
+//!       or bad handle; valid until the next mutating call)
+//!   air_style_content_len(handle) -> u32 (byte length of the `SCT1` table;
+//!       0 before resolve or bad handle)
+//!
 //! `abi-v3` feature (default off, M245) adds the handoff producer exports:
 //!   air_style_publish_segments(handle) -> u32 (0 ok; 10 bad handle; 22 output
 //!       not resolved; 31 + SegmentError code (31..=41) fail-closed). Publishes
@@ -563,6 +575,47 @@ pub extern "C" fn air_style_side_row_count(handle: u32, kind: u32) -> u32 {
     .unwrap_or(0)
 }
 
+/// Number of `SCT1` content rows (`content-info` feature, M252): equals the
+/// node count after a successful `resolve`, `0` before resolve or for a bad
+/// handle.
+#[cfg(feature = "content-info")]
+#[no_mangle]
+pub extern "C" fn air_style_content_count(handle: u32) -> u32 {
+    with_session_ref(handle, |session| {
+        session
+            .output
+            .as_ref()
+            .map(|o| o.content_rows.len() as u32)
+            .unwrap_or(0)
+    })
+    .unwrap_or(0)
+}
+
+/// Pointer to the session-owned `SCT1` v1 content table (`content-info`
+/// feature, M252); `0` before resolve or for a bad handle. Valid until the
+/// next mutating call (`register_rules`, `set_tree`, `resolve`,
+/// `session_free`).
+#[cfg(feature = "content-info")]
+#[no_mangle]
+pub extern "C" fn air_style_content_ptr(handle: u32) -> u32 {
+    with_session_ref(handle, |session| {
+        if session.content_bytes.is_empty() {
+            0
+        } else {
+            session.content_bytes.as_ptr() as u32
+        }
+    })
+    .unwrap_or(0)
+}
+
+/// Byte length of the `SCT1` v1 content table (`content-info` feature,
+/// M252); `0` before resolve or for a bad handle.
+#[cfg(feature = "content-info")]
+#[no_mangle]
+pub extern "C" fn air_style_content_len(handle: u32) -> u32 {
+    with_session_ref(handle, |session| session.content_bytes.len() as u32).unwrap_or(0)
+}
+
 /// Publish the session's style outputs as `STYLE_ROWS` (kind 1) and
 /// `STYLE_UST1` (kind 2) handoff segments owned by `(Style, handle,
 /// output_generation)` (`abi-v3`, M245).
@@ -839,6 +892,8 @@ mod abi_v3_tests {
                 errors: Vec::new(),
                 side_tables: SideTables::default(),
                 resolved_nodes: 0,
+                #[cfg(feature = "content-info")]
+                content_rows: Vec::new(),
             });
             session.output_generation = 5;
             session.side_bytes = Vec::new();
