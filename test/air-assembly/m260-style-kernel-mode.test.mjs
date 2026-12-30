@@ -33,6 +33,7 @@ import { buildDocumentFromHtml } from '../../src/air-vnode/html-builder.mjs';
 import { DIRTY } from '../../src/air-contracts/vnode-contract.mjs';
 import { bakeCssTextsToPrecompiledTable } from '../../tools/air-compiler/bake-rules.mjs';
 import { createFakePlatform, createMockGL2, readLayoutWasm } from './helpers.mjs';
+import { applyGapWords } from './style-gap-oracle.mjs';
 
 const CORE_WASM_PATH = new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url);
 const STYLE_WASM_PATH = new URL('../../crates/audit-style-kernel/dist/audit_style_kernel.wasm', import.meta.url);
@@ -137,6 +138,25 @@ function describeNode(node) {
   return `<${String(node.tagName || '?').toLowerCase()}${cls}${node.id ? `#${node.id}` : ''}>`;
 }
 
+function jsEffectiveOf(resolver, node, pseudoElement) {
+  const entry = typeof resolver._lookupSideEntry === 'function'
+    ? resolver._lookupSideEntry(node, pseudoElement)
+    : null;
+  return entry && entry.effective && typeof entry.effective.get === 'function' ? entry.effective : null;
+}
+
+// M272/M318: the kernel fills the StyleRecord v2 gap words (order 65/66,
+// align-content 70, aspect-ratio 73/74, vertical-align keyword 85) from its
+// computed effective declarations while the JS emitter leaves them unset; the
+// JS expected row overlays the gap oracle derived from the JS resolver
+// effective map (mirrors test/air-style-kernel/parity.test.mjs). Every other
+// word stays an exact JS-emitter parity assertion.
+function jsExpectedRow(resolver, node, rawRow, pseudoElement) {
+  const words = Array.from(rawRow);
+  applyGapWords(words, jsEffectiveOf(resolver, node, pseudoElement));
+  return words;
+}
+
 /**
  * Build JS-mode and kernel-mode assemblies for the same document/rules,
  * resolve the tree in both, and assert full parity of the 128-word rev1 rows,
@@ -197,16 +217,17 @@ function assertModeParity({
       const kernelNode = kernelElements[i];
       const jsRow = emitStyleRecordV2ForNode(jsResolver, jsNode, { viewport: queryViewport, context });
       assert.ok(jsRow instanceof Uint32Array, `${label}: JS row for ${describeNode(jsNode)}`);
+      const jsExpected = jsExpectedRow(jsResolver, jsNode, jsRow);
       const kernelRow = kernelResult.stylesV2.get(kernelNode);
       assert.ok(kernelRow instanceof Uint32Array, `${label}: kernel row for ${describeNode(kernelNode)}`);
       assert.deepEqual(
         Array.from(kernelRow),
-        Array.from(jsRow),
+        jsExpected,
         `${label}: 128-word rev1 row parity for ${describeNode(kernelNode)}`,
       );
       assert.deepEqual(
         Array.from(kernelResolver.getStyleRecordV2(kernelNode)),
-        Array.from(jsRow),
+        jsExpected,
         `${label}: getStyleRecordV2 parity for ${describeNode(kernelNode)}`,
       );
       assert.deepEqual(
@@ -233,7 +254,7 @@ function assertModeParity({
           assert.ok(kernelPseudoRow instanceof Uint32Array, `${label}: pseudo row ${pseudo} on ${describeNode(kernelNode)}`);
           assert.deepEqual(
             Array.from(kernelPseudoRow),
-            Array.from(jsPseudoRow),
+            jsExpectedRow(jsResolver, jsNode, jsPseudoRow, pseudo),
             `${label}: pseudo row ${pseudo} parity for ${describeNode(kernelNode)}`,
           );
         }
@@ -249,7 +270,7 @@ function assertModeParity({
           assert.ok(jsResolvedV2 instanceof Uint32Array, `${label}: JS v2 pseudo row ${pseudo} on ${describeNode(jsNode)}`);
           assert.deepEqual(
             Array.from(kernelResolved),
-            Array.from(jsResolvedV2),
+            jsExpectedRow(jsResolver, jsNode, jsResolvedV2, pseudo),
             `${label}: resolvePseudo parity ${pseudo} on ${describeNode(kernelNode)}`,
           );
         }
@@ -296,9 +317,11 @@ function assertModeParity({
       } else if (/^[+-]?\d/.test(String(jsValign).trim())) {
         assert.equal(kernelValign, String(jsValign).trim(), `${label}: numeric vertical-align parity for ${describeNode(kernelNode)}`);
       } else {
-        // Documented kernel gap: the kernel encodes numeric vertical-align
-        // only (rev1 words 122/123), keyword vertical-align reads undefined.
-        assert.equal(kernelValign, undefined, `${label}: keyword vertical-align stays undefined in kernel mode`);
+        // M272: the kernel fills word 85 with the keyword code
+        // (STYLE_V2_ENUM.verticalAlign), so keyword vertical-align returns the
+        // same keyword as the JS resolver effective map.
+        const expectedKeyword = String(jsValign).trim().replace(/\s*!important\s*$/i, '').trim().toLowerCase();
+        assert.equal(kernelValign, expectedKeyword, `${label}: keyword vertical-align parity for ${describeNode(kernelNode)}`);
       }
     }
     return { js, kernel, jsResult, kernelResult, jsResolver, kernelResolver, context, elements: kernelElements, dispose };
@@ -706,8 +729,8 @@ test('M260 parity: table styles, box extras side rows and computedBox-facing get
     assert.equal(kernelResolver.getTextOverflow(byId('overflow-clip')), 'clip');
     assert.equal(kernelResolver.getVerticalAlign(byId('valign-px')), '2px');
     assert.equal(kernelResolver.getVerticalAlign(byId('valign-pct')), '-10%');
-    // Documented kernel gap: keyword vertical-align has no kernel output channel.
-    assert.equal(kernelResolver.getVerticalAlign(byId('valign-kw')), undefined);
+    // M272: keyword vertical-align reads word 85 (STYLE_V2_ENUM.verticalAlign.middle = 2).
+    assert.equal(kernelResolver.getVerticalAlign(byId('valign-kw')), 'middle');
     assert.equal(kernelResolver.getRootFontSize(byId('root-font'), { viewport: { width: 800, height: 600 } }), 20);
     const richFields = decodeStyleRecordV2Fields(kernelResolver.getStyleRecordV2(byId('rich')), tables);
     for (const side of ['shadow', 'backgroundLayers', 'transform', 'animations', 'clipShape']) {

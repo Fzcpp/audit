@@ -6,6 +6,12 @@ import { serializeSvgNode, svgViewportTransform } from '../../src/air-svg/index.
 import {
   normalizeSvgOptions, createAssemblySvgResources, SVG_PAGE_BASE,
 } from '../../src/air-assembly/svg-resources.mjs';
+import { installSvgCoreForTest } from './real-core-test-helper.mjs';
+
+// M214/M318: serializeSvgNode / svg-resources registry route through the
+// unified core `air_svg_*` namespace; bind the committed dist-v3 core like
+// boot.mjs (no JS serializer fallback exists).
+installSvgCoreForTest();
 
 // M982 assembly half: inline <svg> line icons flow through
 // svg-resources -> registry -> serialized markup -> decodeImage. The

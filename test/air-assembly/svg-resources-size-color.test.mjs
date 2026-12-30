@@ -19,6 +19,12 @@ import {
   createAssemblySvgResources,
   normalizeSvgOptions,
 } from '../../src/air-assembly/svg-resources.mjs';
+import { installSvgCoreForTest } from './real-core-test-helper.mjs';
+
+// M214/M318: createAssemblySvgResources -> registry -> serializer route
+// through the unified core `air_svg_*` namespace; bind the committed dist-v3
+// core like boot.mjs (no JS serializer fallback exists).
+installSvgCoreForTest();
 
 function markupOf(dataUrl) {
   return decodeURIComponent(dataUrl.slice('data:image/svg+xml;charset=utf-8,'.length));

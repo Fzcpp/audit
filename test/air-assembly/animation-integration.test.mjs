@@ -1,4 +1,4 @@
-import test from 'node:test';
+import test, { after, before } from 'node:test';
 import assert from 'node:assert/strict';
 
 
@@ -13,9 +13,22 @@ import {
   decodeDrawInstances,
 } from './helpers.mjs';
 import { compileCssTextsToRules } from '../air-compiler/css-text-test-helper.mjs';
+import { installAnimKernelAdapterForTest } from './real-core-test-helper.mjs';
 
 const WASM = readFontShaperWasm();
 const VP = { width: 800, height: 600 };
+
+// M225/M318: production @keyframes sampling routes through the unified core
+// (`air_anim_*`); absent an injected adapter the plan keeps the static style
+// (no JS fallback). Bind the committed dist-v3 core for the assembly tests
+// exactly like air-web-boot / wx-air-boot do.
+let releaseAnimKernelAdapter = null;
+before(() => {
+  releaseAnimKernelAdapter = installAnimKernelAdapterForTest();
+});
+after(() => {
+  if (typeof releaseAnimKernelAdapter === 'function') releaseAnimKernelAdapter();
+});
 
 function close(actual, expected, eps = 1e-6, msg) {
   assert.ok(Math.abs(actual - expected) <= eps, msg || `expected ${actual} ~= ${expected}`);

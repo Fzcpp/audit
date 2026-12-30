@@ -28,6 +28,11 @@ import {
   normalizeSvgOptions,
 } from '../../src/air-assembly/svg-resources.mjs';
 import { createFakePlatform, createMockGL2, readFontShaperWasm, buildTestTtf, decodeNewInstances } from './helpers.mjs';
+import { installSvgCoreForTest } from './real-core-test-helper.mjs';
+
+// M214/M318: production SVG serialization/registry routes through the unified
+// core `air_svg_*` namespace; bind the committed dist-v3 core like boot.mjs.
+installSvgCoreForTest();
 
 const WASM = readFontShaperWasm();
 const VP = { width: 300, height: 200, dpr: 1 };
