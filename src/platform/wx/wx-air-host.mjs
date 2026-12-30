@@ -19,12 +19,14 @@
  *   context (or the first error) is cached once.
  * - getViewport: live wx.getWindowInfo() (else wx.getSystemInfoSync()) ->
  *   { width: windowWidth, height: windowHeight, dpr: pixelRatio || 1 }.
- * - now: options.now / globalThis.performance.now when available, else
- *   Date.now, clamped non-decreasing (monotonic ms).
+ * - now: options.now / host global performance.now (GameGlobal / window / self
+ *   / global; ES2018-safe host-global lookup, no ES2019+ global-object
+ *   builtin) when available, else Date.now, clamped non-decreasing (monotonic ms).
  * - requestFrame / cancelFrame: prefers screenCanvas.requestAnimationFrame /
  *   cancelAnimationFrame when present (wx main canvas exposes rAF on some
  *   clients), else wx.requestAnimationFrame / wx.cancelAnimationFrame (the
- *   idiom verified in platform/wx/wx-env.mjs), else globalThis.requestAnimationFrame.
+ *   idiom verified in platform/wx/wx-env.mjs), else the host global
+ *   requestAnimationFrame.
  * - loadFont(family, bytes): delegates to loadWxFontBytes (file write under
  *   __audit_fonts/ + wx.loadFont + family mapping cache).
  * - rasterizeGlyph(codePoint, font): synchronous, delegates to rasterizeWxGlyph
@@ -136,6 +138,23 @@ function safeGet(obj, key) {
   }
 }
 
+// ES2018-safe host global lookup: the WeChat JSVM exposes GameGlobal and
+// lacks the ES2019+ global-object builtin; browser hosts expose window/self
+// and Node exposes global. Never reference the ES2019+ builtin here.
+function resolveHostGlobal() {
+  if (typeof GameGlobal !== 'undefined' && GameGlobal) return GameGlobal;
+  if (typeof window !== 'undefined' && window) return window;
+  if (typeof self !== 'undefined' && self) return self;
+  if (typeof global !== 'undefined' && global) return global;
+  return null;
+}
+
+function resolveDefaultWx() {
+  if (typeof wx !== 'undefined' && wx) return wx;
+  const hostGlobal = resolveHostGlobal();
+  return hostGlobal && hostGlobal.wx !== undefined ? hostGlobal.wx : undefined;
+}
+
 function describeError(err) {
   if (err && typeof err === 'object') {
     if (typeof err.message === 'string' && err.message.length > 0) return err.message;
@@ -209,7 +228,7 @@ function isLostGl(ctx) {
 
 /**
  * @param {object} options
- * @param {object} [options.wx] WeChat wx host object (defaults to globalThis.wx).
+ * @param {object} [options.wx] WeChat wx host object (defaults to the global wx / host global wx, e.g. GameGlobal.wx).
  * @param {object} [options.screenCanvas] Already-created main screen canvas (preferred injection).
  * @param {object} [options.canvas] Alias for options.screenCanvas.
  * @param {object} [options.glAttributes] WebGL2 getContext attributes override.
@@ -225,7 +244,7 @@ export function createWxAirHost(options = {}) {
   }
   const wx = options.wx !== undefined
     ? options.wx
-    : (typeof globalThis !== 'undefined' && globalThis ? globalThis.wx : undefined);
+    : resolveDefaultWx();
   if (!isObjectLike(wx)) {
     throw new TypeError('createWxAirHost: options.wx (WeChat wx host object) is required');
   }
@@ -252,9 +271,9 @@ export function createWxAirHost(options = {}) {
   const liveFrameIds = new Set();
 
   const perfNow = (() => {
-    if (typeof globalThis !== 'undefined' && globalThis
-      && globalThis.performance && typeof globalThis.performance.now === 'function') {
-      const perf = globalThis.performance;
+    const hostGlobal = resolveHostGlobal();
+    if (hostGlobal && hostGlobal.performance && typeof hostGlobal.performance.now === 'function') {
+      const perf = hostGlobal.performance;
       return () => perf.now();
     }
     return null;
@@ -422,14 +441,13 @@ export function createWxAirHost(options = {}) {
       };
       return rafBackend;
     }
-    if (typeof globalThis !== 'undefined' && globalThis
-      && typeof globalThis.requestAnimationFrame === 'function') {
-      const g = globalThis;
+    const hostGlobal = resolveHostGlobal();
+    if (hostGlobal && typeof hostGlobal.requestAnimationFrame === 'function') {
       rafBackend = {
         kind: 'global',
-        raf: (cb) => g.requestAnimationFrame(cb),
-        caf: typeof g.cancelAnimationFrame === 'function'
-          ? (id) => g.cancelAnimationFrame(id)
+        raf: (cb) => hostGlobal.requestAnimationFrame(cb),
+        caf: typeof hostGlobal.cancelAnimationFrame === 'function'
+          ? (id) => hostGlobal.cancelAnimationFrame(id)
           : () => {},
       };
       return rafBackend;
