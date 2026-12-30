@@ -268,7 +268,8 @@ function buildExpected({ rulesBytes, root, schemaRev = 0 }) {
     const wanted = normalizePseudoElement(pseudo);
     assert.ok(wanted, `test pseudo name ${pseudo} must normalize`);
     const failClosed = (node.className === 'env-origin' && wanted === '::before')
-      || (node.className === 'env-parent' && wanted === '::before');
+      || (node.className === 'env-parent' && wanted === '::before')
+      || wanted === '::selection';
     const jsRecord = resolver.resolvePseudo(node, wanted, { viewport: VIEWPORT, pseudoStates });
     if (failClosed) {
       // JS resolves env(); emit into a throwaway context so the shared
@@ -369,7 +370,7 @@ test('M200 pseudo-element rules: AST1 KIND_PSEUDO nodes match JS resolvePseudo r
     resolvedElements.length + resolvedPseudos.length,
     'resolved_nodes counts emitted element rows plus resolved pseudo rows',
   );
-  assert.equal(resolvedPseudos.length, 13, 'all matched non-error pseudo nodes resolve');
+  assert.equal(resolvedPseudos.length, 12, 'all matched non-error pseudo nodes resolve');
 
   // Side-table rows (gradient, box-shadow, background layers, font family,
   // text extras) interleaved from pseudo rows match the JS emitter order.
@@ -392,9 +393,13 @@ test('M200 pseudo-element rules: AST1 KIND_PSEUDO nodes match JS resolvePseudo r
   const badgeAfterIdx = byKey.get('badge::after');
   const onlyIdx = byKey.get('only::before');
   const widgetBeforeIdx = byKey.get('widget::before');
+  const selectionIdx = byKey.get('card active::selection');
   assert.ok(beforeIdx !== undefined && afterIdx !== undefined && markerIdx !== undefined);
   assert.ok(badgeAfterIdx !== undefined && onlyIdx !== undefined);
   assert.ok(envParentIdx !== undefined && widgetBeforeIdx !== undefined);
+  assert.ok(selectionIdx !== undefined, '::selection pseudo node encoded');
+  assert.equal(run.errors[selectionIdx], 2, '::selection fails closed (no v2 slot)');
+  assert.ok(run.records[selectionIdx].every((w) => w === 0), '::selection row zeroed');
   assert.equal(run.errors[envIdx], 2, 'env() in pseudo rule fails closed');
   assert.equal(run.errors[envParentIdx], 2, 'pseudo inheriting a failed origin fails closed');
   assert.ok(run.records[envParentIdx].every((w) => w === 0));

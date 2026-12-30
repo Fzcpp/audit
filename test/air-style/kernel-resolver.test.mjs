@@ -15,6 +15,7 @@ import { fileURLToPath } from 'node:url';
 import { createStyleKernelResolver, createStyleKernelResolverAsync, isStyleKernelResolver } from '../../src/air-style/kernel-resolver.mjs';
 import { STYLE_KERNEL_RESOLVER_ERROR, StyleKernelResolverError } from '../../src/air-style/kernel-common.mjs';
 import { StyleResolver } from '../../src/air-style/resolver.mjs';
+import { createResolverLayoutHooks } from '../../src/air-assembly/layout-options.mjs';
 import { parseSelectorList } from '../../src/air-style/selector.mjs';
 import { encodePrecompiledRules, decodePrecompiledRules } from '../../tools/air-compiler/precompiled-rules.mjs';
 import { BASE_HIDE_RULES } from '../../src/air-assembly/css-text.mjs';
@@ -848,8 +849,7 @@ test('M250 getter snapshot reuse by normalized context key', () => {
   assert.notEqual(facade.getStyleRecordV2(node), rowAfterHover, 'changed global pseudoStates re-resolve');
 });
 
-test('M250 kernel binding paths: standalone adapter + async loader + unified core parity', async () => {
-  const rulesBytes = apr1FromRules([{ selector: '.card', declarations: { color: '#112233', display: 'flex' } }]);
+test('M250 kernel binding paths: standalone adapter + async loader + unified core parity', async () => {  const rulesBytes = apr1FromRules([{ selector: '.card', declarations: { color: '#112233', display: 'flex' } }]);
   const root = doc([el('div', { className: 'card' })]);
   const viewport = { width: 1000, height: 800 };
 
@@ -939,4 +939,288 @@ test('M250 kernel binding paths: standalone adapter + async loader + unified cor
       && err.code === STYLE_KERNEL_RESOLVER_ERROR.KERNEL_REQUIRED
       && err.details.underlyingCode === 'STYLE_CORE_ADAPTER_CAPABILITY_UNSUPPORTED',
   );
+});
+
+// ---------------------------------------------------------------------------
+// 6. M309 facade getters over existing M272 kernel outputs
+// ---------------------------------------------------------------------------
+
+const FACADE_GETTER_RULES = [
+  { selector: '.ma', declarations: { margin: '0 auto 1px auto' } },
+  {
+    selector: '.shadow',
+    declarations: {
+      'box-shadow': '2px 3px 4px rgba(0, 0, 0, 0.5), inset -1px -2px 0 5px red',
+      'text-shadow': '0 1px 2px #00ff00',
+    },
+  },
+  { selector: '.plain', declarations: { color: '#112233' } },
+  {
+    selector: '.anim',
+    declarations: {
+      animation: 'fade 200ms ease-in 100ms 2 alternate both paused',
+      transition: 'opacity 0.3s ease, transform 200ms linear 50ms',
+    },
+  },
+  { selector: '.anim-none', declarations: { animation: 'none' } },
+  { selector: '.anim-bezier', declarations: { animation: 'z 1s cubic-bezier(0.1, 0.7, 1, 0.1) 2s 3 reverse forwards running' } },
+  { selector: '.anim-steps', declarations: { animation: 'blink 1s steps(4, jump-end) infinite' } },
+  { selector: '.anim-dur-only', declarations: { 'animation-duration': '2s' } },
+  {
+    selector: '.bg',
+    declarations: { 'background-image': 'linear-gradient(90deg, #ff0000 0%, #00ff00 100%), url("a.png")' },
+  },
+  { selector: '.bg-undeclared', declarations: { color: '#112233' } },
+  {
+    selector: '.text',
+    declarations: {
+      'font-size': '18px',
+      'line-height': '1.5',
+      'letter-spacing': '2px',
+      'font-weight': '600',
+      'text-align': 'center',
+      'white-space': 'nowrap',
+      'word-break': 'break-all',
+      'overflow-wrap': 'anywhere',
+      'font-style': 'italic',
+      'word-spacing': '3px',
+    },
+  },
+  {
+    selector: '.g',
+    declarations: {
+      display: 'grid',
+      'grid-template-columns': '1fr 2fr',
+      'grid-template-rows': '10px',
+      'grid-auto-flow': 'column dense',
+      'grid-column-start': '2',
+      'grid-auto-columns': '40px',
+      'row-gap': '5px',
+      'column-gap': '6px',
+      'justify-items': 'center',
+      'align-items': 'end',
+      'align-self': 'stretch',
+      'justify-self': 'start',
+    },
+  },
+  {
+    selector: '.box',
+    declarations: {
+      'object-fit': 'cover',
+      'object-position': '25% 75%',
+      'clip-path': 'polygon(0 0, 100% 0, 100% 50%, 0 100%)',
+      filter: 'blur(2px) brightness(120%)',
+      'backdrop-filter': 'blur(4px)',
+      'font-variant-numeric': 'tabular-nums',
+      'font-style': 'italic',
+      'white-space': 'nowrap',
+      'word-break': 'break-all',
+      'overflow-wrap': 'anywhere',
+      '-webkit-text-stroke': '1px #ff0000',
+      transform: 'translate(10px, 20px)',
+      'transform-origin': '25% 75%',
+    },
+  },
+  { selector: '.flex-all', declarations: { 'align-self': 'end', 'align-content': 'space-around', order: '5' } },
+  { selector: '.flex-none', declarations: { color: '#112233' } },
+  { selector: '.aspect', declarations: { 'aspect-ratio': '16 / 9' } },
+  { selector: '.aspect-auto', declarations: { 'aspect-ratio': 'auto' } },
+  { selector: '.p', declarations: { margin: 'auto', display: 'block' } },
+  { selector: '.p::before', declarations: { content: '"x"', margin: 'inherit' } },
+];
+
+function f32Deep(value) {
+  if (typeof value === 'number') {
+    const rounded = Math.fround(value);
+    return rounded === 0 ? 0 : rounded;
+  }
+  if (Array.isArray(value)) return value.map(f32Deep);
+  if (value && typeof value === 'object') {
+    const out = {};
+    for (const key of Object.keys(value)) out[key] = f32Deep(value[key]);
+    return out;
+  }
+  return value;
+}
+
+function canonicalTimingString(value) {
+  return typeof value === 'string' ? value.trim().toLowerCase().replace(/\s+/g, '') : value;
+}
+
+function normalizeAnimationForCompare(style) {
+  if (style === null || style === undefined) return null;
+  const list = (side) => {
+    if (side === null || side === undefined) return null;
+    const items = Array.isArray(side) ? side : [side];
+    return items.map((rec) => ({ ...rec, timingFunction: canonicalTimingString(rec.timingFunction) }));
+  };
+  return { animations: list(style.animations), transitions: list(style.transitions) };
+}
+
+test('M309 facade getters over M272 kernel outputs match the JS resolver oracle', () => {
+  const rulesBytes = apr1FromRules(FACADE_GETTER_RULES);
+  const facade = createStyleKernelResolver({ wasmBytes: wasmBytes(), precompiledRules: rulesBytes });
+  const p = el('div', { className: 'p' });
+  p.__pseudoElements = ['::before'];
+  const nodes = [
+    el('div', { className: 'ma' }),
+    el('div', { className: 'shadow' }),
+    el('div', { className: 'plain' }),
+    el('div', { className: 'anim' }),
+    el('div', { className: 'anim-none' }),
+    el('div', { className: 'anim-bezier' }),
+    el('div', { className: 'anim-steps' }),
+    el('div', { className: 'anim-dur-only' }),
+    el('div', { className: 'bg' }),
+    el('div', { className: 'bg-undeclared' }),
+    el('div', { className: 'text' }),
+    el('div', { className: 'g' }),
+    el('div', { className: 'box' }),
+    el('div', { className: 'flex-all' }),
+    el('div', { className: 'flex-none' }),
+    el('div', { className: 'aspect' }),
+    el('div', { className: 'aspect-auto' }),
+    p,
+  ];
+  const root = doc(nodes);
+  const viewport = { width: 1000, height: 800 };
+  const result = facade.resolveTree(root, { viewport });
+  assert.equal(result.nodeErrors.length, 0, 'getter fixture resolves without row errors');
+  const jsResolver = jsResolverFor(rulesBytes, { viewport });
+  jsResolver.resolveTree(root, { viewport });
+  jsResolver.resolvePseudo(p, '::before', { viewport });
+  const hooks = createResolverLayoutHooks(jsResolver, { viewport });
+  const byClass = new Map(nodes.map((node) => [node.className, node]));
+  const node = (className) => byClass.get(className);
+
+  // getMarginAuto (elements + pseudo inheritance).
+  for (const className of ['ma', 'plain', 'flex-none']) {
+    assert.deepEqual(
+      facade.getMarginAuto(node(className)),
+      jsResolver.getMarginAuto(node(className)),
+      `${className} getMarginAuto`,
+    );
+  }
+  assert.deepEqual(facade.getMarginAuto(p, '::before'), jsResolver.getMarginAuto(p, '::before'), 'p::before getMarginAuto');
+
+  // getGridStyle (gridTracks row + record words).
+  assert.deepEqual(
+    f32Deep(facade.getGridStyle(node('g'))),
+    f32Deep(jsResolver.getGridStyle(node('g'))),
+    'g getGridStyle',
+  );
+  assert.equal(facade.getGridStyle(node('plain')), null);
+  assert.equal(facade.getGridStyle(node('box')), null);
+
+  // getBackgroundLayers (backgroundLayers row + gradients/images/resources pools).
+  assert.deepEqual(
+    f32Deep(facade.getBackgroundLayers(node('bg'))),
+    f32Deep(jsResolver.getBackgroundLayers(node('bg'))),
+    'bg getBackgroundLayers',
+  );
+  assert.equal(facade.getBackgroundLayers(node('bg-undeclared')), null);
+  assert.equal(jsResolver.getBackgroundLayers(node('bg-undeclared')), null);
+
+  // getStyleShadows (shadows row).
+  {
+    const jsShadows = jsResolver.getStyleShadows(node('shadow'));
+    const kernelShadows = facade.getStyleShadows(node('shadow'));
+    assert.deepEqual(f32Deep(kernelShadows.boxShadow), f32Deep(jsShadows.boxShadow), 'shadow boxShadow');
+    assert.deepEqual(f32Deep(kernelShadows.textShadow), f32Deep(jsShadows.textShadow), 'shadow textShadow');
+    assert.ok(Number.isInteger(kernelShadows.shadowRef) && kernelShadows.shadowRef >= 1, 'shadowRef is a 1-based v2 row ref');
+    const plainShadows = facade.getStyleShadows(node('plain'));
+    assert.deepEqual(plainShadows, { boxShadow: [], textShadow: [], shadowRef: 0xffffffff }, 'plain shadows sentinel');
+    assert.deepEqual(jsResolver.getStyleShadows(node('plain')), plainShadows);
+  }
+
+  // getAnimationStyle (animations row).
+  for (const className of ['anim', 'anim-none', 'anim-bezier', 'anim-steps', 'anim-dur-only', 'plain']) {
+    const jsStyle = jsResolver.getAnimationStyle(node(className));
+    const kernelStyle = facade.getAnimationStyle(node(className));
+    assert.deepEqual(
+      f32Deep(normalizeAnimationForCompare(kernelStyle)),
+      f32Deep(normalizeAnimationForCompare(jsStyle)),
+      `${className} getAnimationStyle`,
+    );
+    if (jsStyle !== null) {
+      assert.equal(
+        Array.isArray(kernelStyle.animations),
+        Array.isArray(jsStyle.animations),
+        `${className} animations list shape`,
+      );
+      assert.equal(
+        Array.isArray(kernelStyle.transitions),
+        Array.isArray(jsStyle.transitions),
+        `${className} transitions list shape`,
+      );
+    }
+  }
+  assert.equal(facade.getAnimationStyle(node('plain')), null);
+
+  // Flex/order/align/aspect accessors (words 65-74).
+  for (const className of ['flex-all', 'flex-none', 'plain', 'g']) {
+    const jsFlex = hooks.getFlexStyle(node(className));
+    const kernelFlex = facade.getFlexStyle(node(className));
+    assert.deepEqual(kernelFlex, jsFlex, `${className} getFlexStyle`);
+    assert.equal(facade.getAlignSelf(node(className)), hooks.getAlignSelf(node(className)), `${className} getAlignSelf`);
+    assert.equal(facade.getAlignContent(node(className)), hooks.getAlignContent(node(className)), `${className} getAlignContent`);
+    assert.equal(facade.getFlexOrder(node(className)), hooks.getFlexOrder(node(className)), `${className} getFlexOrder`);
+  }
+  assert.equal(Math.fround(Number(facade.getAspectRatio(node('aspect')))), Math.fround(16 / 9), 'aspect getAspectRatio');
+  assert.equal(facade.getAspectRatio(node('aspect-auto')), undefined);
+  assert.equal(hooks.getAspectRatio(node('aspect-auto')), undefined);
+
+  // getTextStyle (record/paint words + textExtras row; wordSpacing residual).
+  {
+    const jsText = f32Deep(hooks.getTextStyle(node('text')));
+    const kernelText = f32Deep(facade.getTextStyle(node('text')));
+    for (const key of [
+      'fontSize', 'lineHeight', 'lineHeightPx', 'letterSpacing', 'fontWeight',
+      'textAlign', 'whiteSpace', 'wordBreak', 'overflowWrap', 'fontStyle',
+    ]) {
+      assert.deepEqual(kernelText[key], jsText[key], `text getTextStyle ${key}`);
+    }
+    assert.equal('wordSpacing' in kernelText, false, 'word-spacing has no existing kernel slot');
+  }
+
+  // getComputedBox (representable subset).
+  {
+    const jsBox = jsResolver._lookupSideEntry(node('box')).computedBox;
+    const kernelBox = facade.getComputedBox(node('box'));
+    assert.equal(kernelBox.relevant, true);
+    for (const key of [
+      'objectFit', 'objectPosition', 'clipPath', 'filter', 'backdropFilter',
+      'fontVariantNumeric', 'fontStyle', 'whiteSpace', 'wordBreak', 'overflowWrap',
+      'transformOrigin', 'textStroke', 'textFillColor',
+    ]) {
+      assert.deepEqual(f32Deep(kernelBox[key]), f32Deep(jsBox[key]), `box getComputedBox ${key}`);
+    }
+    assert.deepEqual(kernelBox.boxShadow, []);
+    assert.deepEqual(kernelBox.textShadow, []);
+    assert.equal(kernelBox.backgroundLayers, null);
+    assert.equal('animation' in kernelBox, false, 'computedBox animation shorthand has no kernel slot');
+    assert.equal('backgroundClip' in kernelBox, false, 'computedBox backgroundClip has no kernel slot');
+    const jsPlain = jsResolver._lookupSideEntry(node('plain')).computedBox;
+    const kernelPlain = facade.getComputedBox(node('plain'));
+    assert.equal(kernelPlain.relevant, false);
+    assert.equal(kernelPlain.objectFit, jsPlain.objectFit);
+    assert.equal(kernelPlain.objectPosition, jsPlain.objectPosition);
+    assert.deepEqual(kernelPlain.filter, jsPlain.filter);
+    assert.equal(kernelPlain.textStroke, null);
+    assert.equal(kernelPlain.textFillColor, null);
+  }
+
+  // Invalid / unresolved arguments fail closed without throwing.
+  assert.equal(facade.getMarginAuto(null), null);
+  assert.equal(facade.getGridStyle(null), null);
+  assert.equal(facade.getBackgroundLayers(null), null);
+  assert.equal(facade.getStyleShadows(null), null);
+  assert.equal(facade.getAnimationStyle(null), null);
+  assert.equal(facade.getFlexStyle(null), undefined);
+  assert.equal(facade.getAlignSelf(null), undefined);
+  assert.equal(facade.getAlignContent(null), undefined);
+  assert.equal(facade.getFlexOrder(null), undefined);
+  assert.equal(facade.getAspectRatio(null), undefined);
+  assert.equal(facade.getTextStyle(null), undefined);
+  assert.equal(facade.getComputedBox(null), null);
 });

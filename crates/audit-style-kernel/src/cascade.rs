@@ -764,6 +764,121 @@ struct FilterOpts {
     length_ctx: LengthCtx,
 }
 
+fn is_valid_mix_blend_mode_value(low: &str) -> bool {
+    matches!(
+        low,
+        "normal"
+            | "multiply"
+            | "screen"
+            | "overlay"
+            | "darken"
+            | "lighten"
+            | "color-dodge"
+            | "color-burn"
+            | "hard-light"
+            | "soft-light"
+            | "difference"
+            | "exclusion"
+            | "hue"
+            | "saturation"
+            | "color"
+            | "luminosity"
+    )
+}
+
+fn is_valid_isolation_value(low: &str) -> bool {
+    matches!(low, "auto" | "isolate")
+}
+
+fn is_valid_text_decoration_value(low: &str) -> bool {
+    let parts: Vec<&str> = low.split_whitespace().collect();
+    if parts.len() == 1 && parts[0] == "none" {
+        return true;
+    }
+    if parts.is_empty() || parts.len() > 2 {
+        return false;
+    }
+    let mut underline = false;
+    let mut line_through = false;
+    for part in parts {
+        match part {
+            "underline" if !underline => underline = true,
+            "line-through" if !line_through => line_through = true,
+            _ => return false,
+        }
+    }
+    underline || line_through
+}
+
+/// Extras-only declarations with no slot in the 128-word StyleRecord v2 or
+/// the UST1 side tables. The kernel cannot represent them, so a valid
+/// non-default effective value fails the row closed with
+/// `NODE_ERR_UNSUPPORTED` instead of silently dropping it (M309).
+fn extras_only_unsupported(effective: &BTreeMap<String, String>) -> bool {
+    if let Some(raw) = effective.get("mix-blend-mode") {
+        let low = trim_ws(raw).to_lowercase();
+        if !low.is_empty() && low != "normal" {
+            return true;
+        }
+    }
+    if let Some(raw) = effective.get("isolation") {
+        if trim_ws(raw).to_lowercase() == "isolate" {
+            return true;
+        }
+    }
+    if let Some(raw) = effective.get("text-decoration") {
+        let low = trim_ws(raw).to_lowercase();
+        if !low.is_empty() && low != "none" {
+            return true;
+        }
+    }
+    if let Some(raw) = effective.get("outline") {
+        let low = trim_ws(raw).to_lowercase();
+        if !low.is_empty() && low != "none" {
+            return true;
+        }
+    }
+    if let Some(raw) = effective.get("outline-style") {
+        let low = trim_ws(raw).to_lowercase();
+        if !low.is_empty() && low != "none" && low != "hidden" {
+            return true;
+        }
+    }
+    if let Some(raw) = effective.get("outline-width") {
+        let low = trim_ws(raw).to_lowercase();
+        if !low.is_empty() && low != "0" && low != "0px" && low != "none" {
+            return true;
+        }
+    }
+    for prop in [
+        "border-top-left-radius",
+        "border-top-right-radius",
+        "border-bottom-right-radius",
+        "border-bottom-left-radius",
+    ] {
+        if let Some(raw) = effective.get(prop) {
+            if raw.contains('%') {
+                return true;
+            }
+        }
+    }
+    if let Some(raw) = effective.get("background-clip") {
+        if raw
+            .split(',')
+            .any(|part| trim_ws(part).eq_ignore_ascii_case("text"))
+        {
+            return true;
+        }
+    }
+    if let Some(raw) = effective.get("text-gradient") {
+        let low = trim_ws(raw).to_lowercase();
+        if !low.is_empty() && low != "none" {
+            return true;
+        }
+    }
+    false
+}
+
 fn is_valid_side_value(prop: &str, text: &str, opts: &FilterOpts) -> bool {
     let t = trim_ws(text);
     if t.is_empty() {
@@ -771,6 +886,9 @@ fn is_valid_side_value(prop: &str, text: &str, opts: &FilterOpts) -> bool {
     }
     let low = t.to_lowercase();
     match prop {
+        "mix-blend-mode" => is_valid_mix_blend_mode_value(&low),
+        "isolation" => is_valid_isolation_value(&low),
+        "text-decoration" => is_valid_text_decoration_value(&low),
         "table-layout" => parse_table_layout(t).is_some(),
         "border-collapse" => parse_border_collapse(t).is_some(),
         "border-spacing" => parse_border_spacing(t, &opts.length_ctx).is_some(),
@@ -2652,6 +2770,12 @@ fn resolve_node(input: ResolveNodeInput<'_, '_>) -> Option<ComputedEntry> {
     if unsupported_value {
         entry.error = Some(NodeError::unsupported());
     }
+    if extras_only_unsupported(&effective) {
+        entry.error = Some(NodeError::unsupported());
+    }
+    if matches!(source, PseudoSource::Pseudo { name, .. } if name == "::selection") {
+        entry.error = Some(NodeError::unsupported());
+    }
     if matches!(source, PseudoSource::Pseudo { .. }) {
         // A pseudo element inherits its computed values from the origin
         // element. When the origin row failed closed (env()/unsupported/
@@ -3353,6 +3477,116 @@ mod tests {
             "pseudo inheriting from a failed origin row fails closed"
         );
         assert_eq!(out.resolved_nodes, 0);
+    }
+
+    #[test]
+    fn extras_only_declarations_fail_closed_and_invalid_values_drop_like_js() {
+        let rules = table(&[
+            class_rule(
+                "ok-defaults",
+                &[
+                    ("mix-blend-mode", "normal"),
+                    ("isolation", "auto"),
+                    ("text-decoration", "none"),
+                    ("outline", "none"),
+                    ("border-top-left-radius", "4px"),
+                    ("background-clip", "content-box"),
+                    ("text-fill-color", "#ffffff"),
+                ],
+                0.0,
+            ),
+            class_rule("ok-outline-zero", &[("outline-width", "0px")], 1.0),
+            class_rule("ok-radius-calc", &[("border-radius", "calc(4px + 2px)")], 2.0),
+            class_rule("ok-invalid-blend", &[("mix-blend-mode", "bogus")], 3.0),
+            class_rule("ok-invalid-iso", &[("isolation", "bogus")], 4.0),
+            class_rule("ok-invalid-deco", &[("text-decoration", "wavy")], 5.0),
+            class_rule("ok-dup-deco", &[("text-decoration", "underline underline")], 6.0),
+            class_rule("bad-blend", &[("mix-blend-mode", "multiply")], 7.0),
+            class_rule("bad-iso", &[("isolation", "isolate")], 8.0),
+            class_rule("bad-deco-underline", &[("text-decoration", "underline")], 9.0),
+            class_rule("bad-deco-lt", &[("text-decoration", "line-through")], 10.0),
+            class_rule("bad-deco-both", &[("text-decoration", "underline line-through")], 11.0),
+            class_rule("bad-outline", &[("outline", "2px solid red")], 12.0),
+            class_rule("bad-outline-style", &[("outline-style", "solid")], 13.0),
+            class_rule("bad-outline-width", &[("outline-width", "2px")], 14.0),
+            class_rule("bad-radius-pct", &[("border-top-left-radius", "50%")], 15.0),
+            class_rule("bad-radius-short-pct", &[("border-radius", "10%")], 16.0),
+            class_rule("bad-radius-calc-pct", &[("border-radius", "calc(10% + 2px)")], 17.0),
+            class_rule("bad-bgclip-text", &[("background-clip", "text")], 18.0),
+            class_rule("bad-bgclip-list", &[("background-clip", "border-box, text")], 19.0),
+            class_rule(
+                "bad-text-gradient",
+                &[("text-gradient", "linear-gradient(red, blue)")],
+                20.0,
+            ),
+        ]);
+        let nodes = [
+            (-1, KIND_DOCUMENT, 0, 0, "#DOCUMENT", "", "", vec![], vec![]),
+            (0, KIND_ELEMENT, 0, 0, "DIV", "", "ok-defaults", vec![], vec![]),
+            (0, KIND_ELEMENT, 0, 0, "DIV", "", "ok-outline-zero", vec![], vec![]),
+            (0, KIND_ELEMENT, 0, 0, "DIV", "", "ok-radius-calc", vec![], vec![]),
+            (0, KIND_ELEMENT, 0, 0, "DIV", "", "ok-invalid-blend", vec![], vec![]),
+            (0, KIND_ELEMENT, 0, 0, "DIV", "", "ok-invalid-iso", vec![], vec![]),
+            (0, KIND_ELEMENT, 0, 0, "DIV", "", "ok-invalid-deco", vec![], vec![]),
+            (0, KIND_ELEMENT, 0, 0, "DIV", "", "ok-dup-deco", vec![], vec![]),
+            (0, KIND_ELEMENT, 0, 0, "DIV", "", "bad-blend", vec![], vec![]),
+            (0, KIND_ELEMENT, 0, 0, "DIV", "", "bad-iso", vec![], vec![]),
+            (0, KIND_ELEMENT, 0, 0, "DIV", "", "bad-deco-underline", vec![], vec![]),
+            (0, KIND_ELEMENT, 0, 0, "DIV", "", "bad-deco-lt", vec![], vec![]),
+            (0, KIND_ELEMENT, 0, 0, "DIV", "", "bad-deco-both", vec![], vec![]),
+            (0, KIND_ELEMENT, 0, 0, "DIV", "", "bad-outline", vec![], vec![]),
+            (0, KIND_ELEMENT, 0, 0, "DIV", "", "bad-outline-style", vec![], vec![]),
+            (0, KIND_ELEMENT, 0, 0, "DIV", "", "bad-outline-width", vec![], vec![]),
+            (0, KIND_ELEMENT, 0, 0, "DIV", "", "bad-radius-pct", vec![], vec![]),
+            (0, KIND_ELEMENT, 0, 0, "DIV", "", "bad-radius-short-pct", vec![], vec![]),
+            (0, KIND_ELEMENT, 0, 0, "DIV", "", "bad-radius-calc-pct", vec![], vec![]),
+            (0, KIND_ELEMENT, 0, 0, "DIV", "", "bad-bgclip-text", vec![], vec![]),
+            (0, KIND_ELEMENT, 0, 0, "DIV", "", "bad-bgclip-list", vec![], vec![]),
+            (0, KIND_ELEMENT, 0, 0, "DIV", "", "bad-text-gradient", vec![], vec![]),
+        ];
+        let tree = decode_tree(&encode_tree_for_test(1000.0, 800.0, 16.0, &nodes)).unwrap();
+        let out = resolve_all(&rules, &tree);
+        for idx in 1..=7 {
+            assert_eq!(out.errors[idx], NODE_ERR_NONE, "ok node {idx} resolves");
+        }
+        // `background-clip: border-box, text` is invalid for the JS resolver's
+        // single-keyword validator too, so it is dropped with error 0.
+        assert_eq!(out.errors[20], NODE_ERR_NONE, "invalid background-clip list drops like JS");
+        for idx in 8..=19 {
+            assert_eq!(out.errors[idx], NODE_ERR_UNSUPPORTED, "extras-only node {idx} fails closed");
+            assert!(out.records[idx].iter().all(|&w| w == 0), "errored row {idx} stays zeroed");
+        }
+        assert_eq!(out.errors[21], NODE_ERR_UNSUPPORTED, "text-gradient fails closed");
+        assert!(out.records[21].iter().all(|&w| w == 0), "errored row 21 stays zeroed");
+        assert_eq!(out.resolved_nodes, 8);
+    }
+
+    #[test]
+    fn selection_pseudo_fails_closed_while_other_pseudos_resolve() {
+        let rules = table(&[
+            class_rule("sel", &[("color", "#0000ff")], 0.0),
+            pseudo_class_rule("sel", "::selection", &[("color", "#ff0000")], 1.0),
+            pseudo_class_rule("sel", "::before", &[("color", "#00ff00")], 2.0),
+        ]);
+        let nodes = [
+            (-1, KIND_DOCUMENT, 0, 0, "#DOCUMENT", "", "", vec![], vec![]),
+            (0, KIND_ELEMENT, 0, 0, "DIV", "", "sel", vec![], vec![]),
+        ];
+        let tree = decode_tree(&encode_tree_with_pseudos_for_test(
+            1000.0,
+            800.0,
+            16.0,
+            TREE_FLAG_UA_DEFAULTS,
+            &nodes,
+            &[(1, "::selection"), (1, "::before")],
+        ))
+        .unwrap();
+        let out = resolve_all(&rules, &tree);
+        assert_eq!(out.errors, vec![0, 0, NODE_ERR_UNSUPPORTED, 0]);
+        assert!(out.records[2].iter().all(|&w| w == 0), "::selection row zeroed");
+        assert_eq!(out.records[1][W_COLOR_B], 0x3f800000, "origin resolves blue");
+        assert_eq!(out.records[3][W_COLOR_G], 0x3f800000, "::before resolves green");
+        assert_eq!(out.resolved_nodes, 2, "origin + ::before rows resolve");
     }
 
     #[test]
