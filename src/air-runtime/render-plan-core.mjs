@@ -3130,16 +3130,22 @@ function v2BackgroundLayersRowHasGradient(tables, ref) {
 }
 
 function pseudoPlaceholderCulledByClip(contentRect, clipRect, viewport) {
-  if (!clipRect || !contentRect) return false;
+  if (!contentRect) return false;
+  // Mirror JS `rectIntersectsClip` (M710): only a clip collapsed on BOTH axes
+  // is genuinely empty; a clip collapsed on one axis is non-culling.
+  if (contentRect.w <= 0 || contentRect.h <= 0) return true;
+  if (!clipRect) return false;
+  if (clipRect.w <= 0 && clipRect.h <= 0) return true;
+  if (clipRect.w <= 0 || clipRect.h <= 0) return false;
   const sx = contentRect.x - viewport.scrollX;
   const sy = contentRect.y - viewport.scrollY;
   const cx = clipRect.x - viewport.scrollX;
   const cy = clipRect.y - viewport.scrollY;
-  const left = Math.max(sx, cx);
-  const top = Math.max(sy, cy);
-  const right = Math.min(sx + contentRect.w, cx + clipRect.w);
-  const bottom = Math.min(sy + contentRect.h, cy + clipRect.h);
-  return !(right > left && bottom > top);
+  const intersects = sx < cx + clipRect.w
+    && sx + contentRect.w > cx
+    && sy < cy + clipRect.h
+    && sy + contentRect.h > cy;
+  return !intersects;
 }
 
 function pseudoItemMetaKey(nodeId, pseudoCode, opacity, rect) {

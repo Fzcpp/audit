@@ -1216,3 +1216,54 @@ test('M315 pseudo duplicate descriptors: glyph-run and clip-culled siblings do n
     assert.deepEqual(clippedResult.out.plan.boxes.filter((entry) => entry.role === 'pseudo-content').map((entry) => entry.text), ['second']);
   });
 });
+
+test('M315 pseudo one-axis-degenerate clipRect keeps placeholder text (r3 P2-1)', () => {
+  const base = makeFixture([
+    { selector: '.card', declarations: { 'background-color': 'rgb(10, 20, 30)', width: '100px', height: '40px' } },
+    { selector: '.card::before', declarations: { content: '"none"', 'background-color': 'rgb(255, 0, 0)' } },
+  ], { pseudoBoxes: {} });
+  const record = base.resolver.resolvePseudo(base.card, '::before', { viewport: VP });
+  const box = { x: 12, y: 22, width: 20, height: 10 };
+  withAdapters(({ v3 }) => {
+    // A clipRect collapsed on one axis (w=5,h=0) is non-culling in JS M710:
+    // the placeholder paints and keeps its reattached text.
+    const single = [{
+      originNode: base.card,
+      pseudo: '::before',
+      style: record,
+      layoutBox: box,
+      content: '"only"',
+      order: 0,
+      clipRect: { x: 12, y: 22, width: 5, height: 0 },
+    }];
+    const singleResult = assertCoreParity(v3, { ...base.input, pseudoElements: single }, 'pseudo one-axis degenerate clip');
+    assert.deepEqual(singleResult.out.items.filter((item) => item.role === 'pseudo-content').map((item) => item.text), ['only']);
+    assert.deepEqual(singleResult.out.plan.boxes.filter((entry) => entry.role === 'pseudo-content').map((entry) => entry.text), ['only']);
+
+    // Duplicate same-origin+pseudo descriptors: descriptor 1 carries the
+    // one-axis-degenerate clipRect and descriptor 2 is unclipped; both
+    // placeholders reattach their own text (no FIFO shift).
+    const duplicate = [
+      {
+        originNode: base.card,
+        pseudo: '::before',
+        style: record,
+        layoutBox: box,
+        content: '"first"',
+        order: 0,
+        clipRect: { x: 12, y: 22, width: 5, height: 0 },
+      },
+      {
+        originNode: base.card,
+        pseudo: '::before',
+        style: record,
+        layoutBox: box,
+        content: '"second"',
+        order: 1,
+      },
+    ];
+    const duplicateResult = assertCoreParity(v3, { ...base.input, pseudoElements: duplicate }, 'pseudo one-axis degenerate duplicate');
+    assert.deepEqual(duplicateResult.out.items.filter((item) => item.role === 'pseudo-content').map((item) => item.text), ['first', 'second']);
+    assert.deepEqual(duplicateResult.out.plan.boxes.filter((entry) => entry.role === 'pseudo-content').map((entry) => entry.text), ['first', 'second']);
+  });
+});
