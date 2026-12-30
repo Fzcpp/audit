@@ -429,8 +429,7 @@
  * pre-resolved `options.renderPlanKernel` / `renderPlanBridge` /
  * `renderPlanCore` are forwarded verbatim to the assembly so the runtime
  * render-plan kernel can resolve from the core. M266/M387: `options.renderPlanMode`
- * (`'kernel'` default since M387 | `'js'` explicit legacy oracle) and `options.renderPlanFallback`
- * (`'js'` migration-only escape hatch | null default off) are validated at
+ * (`'kernel'` default since M387 | `'js'` explicit legacy oracle) is validated at
  * factory time (invalid values fail closed `AIR_WEB_BOOT_INVALID_OPTIONS`) and
  * forwarded verbatim to the assembly options (unset keys stay absent, so the
  * assembly's default kernel mode applies). M275: `options.styleKernelMode`
@@ -968,9 +967,9 @@ function validateFactoryInput(input) {
   validateFn('getStyleOf', options.getStyleOf);
   validateFn('decodeImage', options.decodeImage);
   validateFn('renderPlanKernelResolver', options.renderPlanKernelResolver);
-  // M266: render-plan mode/fallback (M259 runtime deps) validated fail-closed
-  // here and forwarded verbatim to the assembly, which forwards them to the
-  // runtime (defaults: mode 'js', fallback off/null; unset keys stay absent).
+  // M266/M387: render-plan mode (M259 runtime deps) validated fail-closed
+  // here and forwarded verbatim to the assembly, which forwards it to the
+  // runtime (default: mode 'kernel'; unset keys stay absent).
   // M275: style kernel mode (M260 assembly opt-in) follows the same contract.
   const describeOptionValue = (value) => {
     try {
@@ -985,13 +984,6 @@ function validateFactoryInput(input) {
     throw airWebBootError(
       CODES.INVALID_OPTIONS,
       `createAirGameBoot: options.renderPlanMode must be 'js' or 'kernel' (received ${describeOptionValue(options.renderPlanMode)})`,
-    );
-  }
-  if (options.renderPlanFallback !== undefined && options.renderPlanFallback !== null
-    && options.renderPlanFallback !== 'js') {
-    throw airWebBootError(
-      CODES.INVALID_OPTIONS,
-      `createAirGameBoot: options.renderPlanFallback only accepts 'js' (migration-only A/B escape hatch) or null (received ${describeOptionValue(options.renderPlanFallback)})`,
     );
   }
   if (options.styleKernelMode !== undefined && options.styleKernelMode !== null
@@ -8181,12 +8173,12 @@ export function createAirGameBoot(input = {}) {
       // M132: render-plan kernel sources / resolver reach runtime deps through
       // air-assembly (a raw RENDER-capable unifiedCore needs the resolver; a
       // pre-resolved kernel/bridge/core wins over raw forwarding).
-      // M266: render-plan mode / fallback ride the same path (validated at
+      // M266: render-plan mode rides the same path (validated at
       // factory time; unset keys are not forwarded).
       // M275: style kernel mode rides the same path (validated at factory
       // time; unset keys are not forwarded).
       'renderPlanKernel', 'renderPlanBridge', 'renderPlanCore', 'renderPlanKernelResolver',
-      'renderPlanMode', 'renderPlanFallback',
+      'renderPlanMode',
       'styleKernelMode',
     ]) {
       if (options[key] !== undefined) assemblyOptions[key] = options[key];

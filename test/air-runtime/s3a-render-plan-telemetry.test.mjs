@@ -4,7 +4,8 @@
 // Covers: js-mode zeroed aggregate + top-level kernel counter compatibility;
 // kernel unsupported-feature and pre-scan fail-closed counters, rates and
 // lastKernelFailClosed; structured failure fields on runtime frame failures;
-// local kernel feature label map for codes 25..29; count-regardless-of-fallback;
+// local kernel feature label map for codes 25..29; M413 fail-closed semantics
+// (the removed renderPlanFallback cannot rescue a typed failure);
 // non-typed KERNEL_UNAVAILABLE exclusion.
 
 import test from 'node:test';
@@ -134,7 +135,6 @@ test('M320 runtime: js mode exposes a zeroed renderPlan aggregate and keeps top-
   assert.equal(stats.kernelFallbacks, 0, 'top-level kernelFallbacks compatibility field');
   assert.deepEqual(stats.renderPlan, {
     mode: 'js',
-    fallback: null,
     framesAttempted: 1,
     planBuilds: 1,
     kernelPlanBuilds: 0,
@@ -182,7 +182,7 @@ test('M320 runtime: kernel fail-closed counters, rates and structured frame fail
   assert.equal(stats.planBuilds, 1);
   assert.equal(stats.failedFrames, 1);
   assert.equal(stats.renderPlan.mode, 'kernel');
-  assert.equal(stats.renderPlan.fallback, null);
+  assert.equal('fallback' in stats.renderPlan, false, 'renderPlan aggregate has no fallback field');
   assert.equal(stats.renderPlan.kernelFailClosed, 1);
   assert.equal(stats.renderPlan.kernelFailClosedRate, 1);
   assert.equal(stats.renderPlan.kernelFailClosedBuildRate, 1);
@@ -299,20 +299,22 @@ test('M320 runtime: pre-scan failure fields (feature/reason/stage/nodeId) and co
   reasonRig.runtime.stop();
 });
 
-test('M320 runtime: kernelFailClosed counts typed failures even when renderPlanFallback=js rescues the frame', () => {
+test('M413 runtime: removed renderPlanFallback cannot rescue a typed failure (fail-closed telemetry)', () => {
   const rig = makeRig({
     mode: 'kernel',
     fallback: 'js',
     rules: DROP_SHADOW_RULES,
     deps: { renderPlanCore: V3_CORE_BINDING },
   });
+  assert.equal('renderPlanFallback' in rig.runtime, false, 'runtime exposes no renderPlanFallback');
   const res = rig.runtime.renderFrame(1000);
-  assert.equal(res.rendered, true, 'explicit fallback renders via the JS oracle');
+  assert.equal(res.rendered, false, 'typed failure fails closed; stale fallback dep is ignored');
+  assert.equal(res.code, RENDER_PLAN_CORE_ERROR.KERNEL_UNSUPPORTED_FEATURE);
   const stats = rig.runtime.getStats();
-  assert.equal(stats.kernelFallbacks, 1, 'actual JS fallback still counted');
+  assert.equal(stats.kernelFallbacks, 0, 'no JS fallback counted');
   assert.equal(stats.kernelPlanBuilds, 0);
-  assert.equal(stats.planBuilds, 1);
-  assert.equal(stats.renderPlan.kernelFailClosed, 1, 'typed fail-closed counted regardless of fallback');
+  assert.equal(stats.failedFrames, 1);
+  assert.equal(stats.renderPlan.kernelFailClosed, 1, 'typed fail-closed counted');
   assert.equal(stats.renderPlan.kernelFailClosedRate, 1);
   assert.deepEqual(stats.renderPlan.kernelFailClosedByCode, {
     [RENDER_PLAN_CORE_ERROR.KERNEL_UNSUPPORTED_FEATURE]: 1,
@@ -320,6 +322,7 @@ test('M320 runtime: kernelFailClosed counts typed failures even when renderPlanF
   assert.deepEqual(stats.renderPlan.kernelFailClosedByFeature, { 'filter-drop-shadow': 1 });
   assert.equal(stats.renderPlan.lastKernelFailClosed.feature, 17);
   assert.equal(stats.renderPlan.lastKernelFailClosed.code, RENDER_PLAN_CORE_ERROR.KERNEL_UNSUPPORTED_FEATURE);
+  assert.equal('fallback' in stats.renderPlan, false);
   rig.runtime.stop();
 });
 

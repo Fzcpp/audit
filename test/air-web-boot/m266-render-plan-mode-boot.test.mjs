@@ -1,12 +1,13 @@
-// M266: render-plan mode / fallback plumbing through air-web-boot
-// (`options.renderPlanMode` / `options.renderPlanFallback` -> assembly).
+// M266/M413: render-plan mode plumbing through air-web-boot
+// (`options.renderPlanMode` -> assembly).
 //
 // Covers: unset options are not forwarded (assembly default kernel applies
 // since M387), explicit values forward verbatim alongside the existing
 // render-plan kernel sources, invalid values fail closed INVALID_OPTIONS at
 // factory time, and the real assembly path renders through the kernel adapter
 // with the dist-v3 core by default (and explicit `renderPlanMode: 'js'` keeps
-// the JS oracle).
+// the JS oracle). M413: the removed `renderPlanFallback` option is no longer
+// validated or forwarded and the handle exposes no `renderPlanFallback` getter.
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -51,47 +52,55 @@ function expectInvalidOptions(fn, messagePattern) {
   return caught;
 }
 
-test('M266 boot default: unset renderPlanMode / renderPlanFallback are not forwarded to the assembly', async () => {
+test('M266 boot default: unset renderPlanMode / removed renderPlanFallback are not forwarded to the assembly', async () => {
   const { boot, createAssembly } = makeStubBoot();
   try {
     await boot.init();
     const record = createAssembly.instances[0].record;
     assert.equal('renderPlanMode' in record.options, false, 'unset renderPlanMode stays absent');
-    assert.equal('renderPlanFallback' in record.options, false, 'unset renderPlanFallback stays absent');
+    assert.equal('renderPlanFallback' in record.options, false, 'renderPlanFallback is not a boot option');
   } finally {
     boot.dispose();
   }
 });
 
-test('M266 boot forwards renderPlanMode / renderPlanFallback verbatim to the assembly', async () => {
+test('M266 boot forwards renderPlanMode verbatim to the assembly', async () => {
   const fakeCore = { __m266RenderPlanCore: true };
   const { boot, createAssembly } = makeStubBoot({
     renderPlanMode: 'kernel',
-    renderPlanFallback: 'js',
     renderPlanCore: fakeCore,
   });
   try {
     await boot.init();
     const record = createAssembly.instances[0].record;
     assert.equal(record.options.renderPlanMode, 'kernel', 'kernel mode forwarded verbatim');
-    assert.equal(record.options.renderPlanFallback, 'js', 'fallback forwarded verbatim');
     assert.equal(record.options.renderPlanCore, fakeCore, 'existing render-plan source forwarding unchanged');
+    assert.equal('renderPlanFallback' in record.options, false, 'removed renderPlanFallback is not forwarded');
   } finally {
     boot.dispose();
   }
 
-  const jsBoot = makeStubBoot({ renderPlanMode: 'js', renderPlanFallback: null });
+  const jsBoot = makeStubBoot({ renderPlanMode: 'js' });
   try {
     await jsBoot.boot.init();
     const record = jsBoot.createAssembly.instances[0].record;
     assert.equal(record.options.renderPlanMode, 'js', "explicit 'js' mode forwarded verbatim");
-    assert.equal(record.options.renderPlanFallback, null, 'explicit null fallback forwarded verbatim and normalized by the assembly');
+    assert.equal('renderPlanFallback' in record.options, false, 'removed renderPlanFallback is not forwarded');
   } finally {
     jsBoot.boot.dispose();
   }
+
+  const staleFallbackBoot = makeStubBoot({ renderPlanMode: 'kernel', renderPlanFallback: 'js' });
+  try {
+    await staleFallbackBoot.boot.init();
+    const record = staleFallbackBoot.createAssembly.instances[0].record;
+    assert.equal('renderPlanFallback' in record.options, false, 'stale renderPlanFallback option is dropped at boot');
+  } finally {
+    staleFallbackBoot.boot.dispose();
+  }
 });
 
-test('M266 boot validation: invalid renderPlanMode / renderPlanFallback fail closed INVALID_OPTIONS at factory time', () => {
+test('M266 boot validation: invalid renderPlanMode fails closed INVALID_OPTIONS at factory time', () => {
   for (const value of ['wasm', 'JS', '', 1, 0, true, false, {}, []]) {
     const createAssembly = createStubAssemblyFactory();
     expectInvalidOptions(
@@ -107,24 +116,14 @@ test('M266 boot validation: invalid renderPlanMode / renderPlanFallback fail clo
     );
     assert.equal(createAssembly.instances.length, 0, `invalid renderPlanMode ${String(value)} never reaches the assembly`);
   }
-  for (const value of ['kernel', 'JS', '', 1, 0, true, false, {}, []]) {
-    const createAssembly = createStubAssemblyFactory();
-    expectInvalidOptions(
-      () => createAirGameBoot({
-        env: createFakeEnv().env,
-        options: {
-          html: SIMPLE_HTML,
-          deps: { createAssembly },
-          renderPlanFallback: value,
-        },
-      }),
-      /options\.renderPlanFallback only accepts 'js'/,
-    );
-    assert.equal(createAssembly.instances.length, 0, `invalid renderPlanFallback ${String(value)} never reaches the assembly`);
-  }
   // Valid default-compatible values are accepted.
   assert.doesNotThrow(() => {
-    const { boot } = makeStubBoot({ renderPlanMode: null, renderPlanFallback: null });
+    const { boot } = makeStubBoot({ renderPlanMode: null });
+    boot.dispose();
+  });
+  // The removed renderPlanFallback option is no longer validated.
+  assert.doesNotThrow(() => {
+    const { boot } = makeStubBoot({ renderPlanFallback: 'kernel' });
     boot.dispose();
   });
 });
@@ -145,7 +144,7 @@ test('M266/M387 real boot: default renderPlanMode renders through the dist-v3 ke
       return {
         renderPlanMode: handle.renderPlanMode,
         runtimeMode: handle.runtime.renderPlanMode,
-        renderPlanFallback: handle.renderPlanFallback,
+        hasRenderPlanFallback: 'renderPlanFallback' in handle,
         frame,
         draws: gl.state.draws.length,
         stats: handle.getStats(),
@@ -158,7 +157,7 @@ test('M266/M387 real boot: default renderPlanMode renders through the dist-v3 ke
   const defaultRun = await renderOnce({});
   assert.equal(defaultRun.renderPlanMode, 'kernel');
   assert.equal(defaultRun.runtimeMode, 'kernel');
-  assert.equal(defaultRun.renderPlanFallback, null);
+  assert.equal(defaultRun.hasRenderPlanFallback, false, 'handle exposes no renderPlanFallback');
   assert.equal(defaultRun.frame.rendered, true, `default boot renders: ${defaultRun.frame.error}`);
   assert.ok(defaultRun.frame.assembly.instanceCount > 0, 'default boot drew instances');
   assert.ok(defaultRun.draws >= 1, 'WebGL2 draw calls submitted in default kernel mode');
@@ -169,7 +168,7 @@ test('M266/M387 real boot: default renderPlanMode renders through the dist-v3 ke
   const jsRun = await renderOnce({ renderPlanMode: 'js' });
   assert.equal(jsRun.renderPlanMode, 'js');
   assert.equal(jsRun.runtimeMode, 'js');
-  assert.equal(jsRun.renderPlanFallback, null);
+  assert.equal(jsRun.hasRenderPlanFallback, false, 'handle exposes no renderPlanFallback');
   assert.equal(jsRun.frame.rendered, true, `explicit js boot renders: ${jsRun.frame.error}`);
   assert.equal(jsRun.stats.kernelPlanBuilds, 0);
   assert.equal(jsRun.stats.planBuilds, 1);
@@ -177,7 +176,7 @@ test('M266/M387 real boot: default renderPlanMode renders through the dist-v3 ke
   const kernelRun = await renderOnce({ renderPlanMode: 'kernel' });
   assert.equal(kernelRun.renderPlanMode, 'kernel');
   assert.equal(kernelRun.runtimeMode, 'kernel');
-  assert.equal(kernelRun.renderPlanFallback, null);
+  assert.equal(kernelRun.hasRenderPlanFallback, false, 'handle exposes no renderPlanFallback');
   assert.equal(kernelRun.frame.rendered, true, `kernel boot renders: ${kernelRun.frame.error}`);
   assert.equal(kernelRun.frame.assembly.instanceCount, jsRun.frame.assembly.instanceCount, 'instance count parity vs js boot');
   assert.equal(kernelRun.frame.assembly.instanceCount, defaultRun.frame.assembly.instanceCount, 'instance count parity vs default kernel boot');
@@ -186,10 +185,11 @@ test('M266/M387 real boot: default renderPlanMode renders through the dist-v3 ke
   assert.equal(kernelRun.stats.kernelFallbacks, 0, 'no silent JS fallback');
   assert.equal(kernelRun.stats.planBuilds, 1);
 
-  const fallbackRun = await renderOnce({ renderPlanMode: 'kernel', renderPlanFallback: 'js' });
-  assert.equal(fallbackRun.renderPlanMode, 'kernel');
-  assert.equal(fallbackRun.renderPlanFallback, 'js', 'fallback option reaches the runtime through boot');
-  assert.equal(fallbackRun.frame.rendered, true);
-  assert.equal(fallbackRun.stats.kernelPlanBuilds, 1, 'fallback option does not change the kernel build path when the kernel succeeds');
-  assert.equal(fallbackRun.stats.kernelFallbacks, 0);
+  const staleFallbackRun = await renderOnce({ renderPlanMode: 'kernel', renderPlanFallback: 'js' });
+  assert.equal(staleFallbackRun.renderPlanMode, 'kernel');
+  assert.equal(staleFallbackRun.hasRenderPlanFallback, false, 'removed fallback option never reaches the runtime');
+  assert.equal(staleFallbackRun.frame.rendered, true);
+  assert.equal(staleFallbackRun.stats.kernelPlanBuilds, 1, 'stale fallback option does not change the kernel build path');
+  assert.equal(staleFallbackRun.stats.kernelFallbacks, 0);
+  assert.equal('fallback' in staleFallbackRun.stats.renderPlan, false, 'renderPlan aggregate has no fallback field');
 });

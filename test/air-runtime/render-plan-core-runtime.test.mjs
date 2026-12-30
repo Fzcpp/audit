@@ -1,15 +1,16 @@
 // M259/M387 runtime renderPlanMode tests (deps.renderPlanMode 'kernel' default
-// since M387, explicit 'js' legacy oracle; deps.renderPlanFallback 'js'
-// migration-only escape hatch, default null).
+// since M387, explicit 'js' legacy oracle; M413 removed the migration-only
+// renderPlanFallback escape hatch).
 //
 // Covers: default kernel mode without a core failing closed; explicit js mode unchanged; kernel mode via dist-v3/dist-v2 raw core
 // bindings with frame parity vs the JS oracle (draw input/packed/diagnostics);
 // render-only plan cache reuse; backdrop composite draw view; fail-closed
-// errors (no core, unsupported feature without fallback, disposed adapter)
+// errors (no core, unsupported feature, disposed adapter)
 // with diagnostics.error + previous-frame guard; M363 S2h-4 host-sampled
 // animation/transition scenes in kernel mode (animated rows no longer hit the
 // legacy STAGING_UNSUPPORTED_ANIMATION gate; the host sampler owns sampling
-// and the caller transition registry is not stepped); explicit fallback A/B;
+// and the caller transition registry is not stepped); M413 fail-closed
+// semantics (a stale renderPlanFallback dep is ignored and cannot rescue);
 // late setRenderPlanKernel wiring in kernel mode;
 // resolveRuntimeRenderPlanKernel adapter pass-through; option validation.
 
@@ -186,7 +187,7 @@ test('M387 runtime: default renderPlanMode is kernel (no core fails closed), exp
   // Unset / null renderPlanMode default to kernel; no core adapter resolves.
   const defaultRig = makeRig({});
   assert.equal(defaultRig.runtime.renderPlanMode, 'kernel');
-  assert.equal(defaultRig.runtime.renderPlanFallback, null);
+  assert.equal('renderPlanFallback' in defaultRig.runtime, false, 'renderPlanFallback option/getter removed');
   assert.equal(defaultRig.runtime.renderPlanCore, null);
   const defaultRes = renderRig(defaultRig);
   assert.equal(defaultRes.rendered, false);
@@ -198,15 +199,15 @@ test('M387 runtime: default renderPlanMode is kernel (no core fails closed), exp
   assert.equal(defaultRig.drawn.length, 0, 'no renderer draw on failed frame');
   defaultRig.runtime.stop();
 
-  const nullRig = makeRig({ mode: null, fallback: null });
+  const nullRig = makeRig({ mode: null });
   assert.equal(nullRig.runtime.renderPlanMode, 'kernel');
-  assert.equal(nullRig.runtime.renderPlanFallback, null);
+  assert.equal('renderPlanFallback' in nullRig.runtime, false);
   nullRig.runtime.stop();
 
   // Explicit 'js' keeps the pure-JS oracle path byte-identical.
   const jsRig = makeRig({ mode: 'js' });
   assert.equal(jsRig.runtime.renderPlanMode, 'js');
-  assert.equal(jsRig.runtime.renderPlanFallback, null);
+  assert.equal('renderPlanFallback' in jsRig.runtime, false);
   assert.equal(jsRig.runtime.renderPlanCore, null);
   const res = renderRig(jsRig);
   assert.equal(res.rendered, true);
@@ -216,7 +217,7 @@ test('M387 runtime: default renderPlanMode is kernel (no core fails closed), exp
   jsRig.runtime.stop();
 });
 
-test('M259 runtime: renderPlanMode / renderPlanFallback option validation', () => {
+test('M259 runtime: renderPlanMode option validation', () => {
   const make = (extra) => createAirRuntime({
     styleResolver: { styleOf: () => null },
     layoutEngine: { layoutTree: () => ({ nodes: new Map() }) },
@@ -224,14 +225,19 @@ test('M259 runtime: renderPlanMode / renderPlanFallback option validation', () =
     now: () => 0,
     ...extra,
   });
-  for (const [key, value] of [['renderPlanMode', 'bogus'], ['renderPlanMode', 1], ['renderPlanFallback', 'kernel'], ['renderPlanFallback', true]]) {
-    assert.throws(() => make({ [key]: value }), (err) => {
+  for (const value of ['bogus', 1]) {
+    assert.throws(() => make({ renderPlanMode: value }), (err) => {
       assert.equal(err.name, 'RenderPlanKernelError');
       assert.equal(err.code, RENDER_PLAN_KERNEL_ERROR.INVALID_OPTIONS);
-      assert.equal(err.key, key);
+      assert.equal(err.key, 'renderPlanMode');
       return true;
-    }, `${key}=${String(value)} fails closed`);
+    }, `renderPlanMode=${String(value)} fails closed`);
   }
+  // The removed renderPlanFallback option is no longer validated or exposed.
+  const stale = make({ renderPlanFallback: 'js' });
+  assert.equal('renderPlanFallback' in stale, false, 'runtime exposes no renderPlanFallback');
+  assert.equal(stale.renderPlanMode, 'kernel');
+  stale.stop();
 });
 
 test('M259 runtime: kernel mode (Core ABI 3 dist-v3 raw binding) frame parity vs JS oracle + cache reuse + text', () => {
@@ -403,27 +409,29 @@ test('M259 runtime: kernel mode fails closed without a core, on unsupported feat
   staticRig.runtime.stop();
 });
 
-test('M259 runtime: deps.renderPlanFallback=js is migration-only A/B (default off)', () => {
+test('M413 runtime: removed deps.renderPlanFallback cannot rescue a typed kernel error (fail-closed)', () => {
   const rules = [{
     selector: '.card',
     declarations: { 'background-color': 'rgb(9, 9, 9)', filter: 'drop-shadow(1px 2px 3px rgb(10, 20, 30))' },
   }];
-  const jsRig = makeRig({ mode: 'js', rules });
-  renderRig(jsRig);
-  const fallbackRig = makeRig({
+  const rig = makeRig({
     rules,
     mode: 'kernel',
     fallback: 'js',
     deps: { renderPlanCore: { exports: V3_CORE.exports, memory: V3_CORE.memory } },
   });
-  assert.equal(fallbackRig.runtime.renderPlanFallback, 'js');
-  const res = renderRig(fallbackRig);
-  assert.equal(res.rendered, true, 'explicit fallback renders via the JS oracle');
-  assert.equal(fallbackRig.runtime.getStats().kernelFallbacks, 1);
-  assert.equal(fallbackRig.runtime.getStats().kernelPlanBuilds, 0);
-  assertFrameParity(jsRig, fallbackRig, 'fallback js vs js');
-  fallbackRig.runtime.stop();
-  jsRig.runtime.stop();
+  assert.equal('renderPlanFallback' in rig.runtime, false, 'runtime exposes no renderPlanFallback');
+  const res = renderRig(rig);
+  assert.equal(res.rendered, false, 'typed kernel error fails closed; stale fallback dep is ignored');
+  assert.equal(res.code, RENDER_PLAN_CORE_ERROR.KERNEL_UNSUPPORTED_FEATURE);
+  assert.match(String(res.error), /unsupported feature 17/);
+  const stats = rig.runtime.getStats();
+  assert.equal(stats.kernelFallbacks, 0, 'no JS fallback counted');
+  assert.equal(stats.kernelPlanBuilds, 0);
+  assert.equal(stats.failedFrames, 1);
+  assert.equal(stats.renderPlan.kernelFailClosed, 1);
+  assert.equal('fallback' in stats.renderPlan, false, 'renderPlan aggregate has no fallback field');
+  rig.runtime.stop();
 });
 
 test('M259 runtime: kernel mode late wiring via setRenderPlanKernel (adapter / raw core binding / legacy handle rejected)', () => {
@@ -537,32 +545,39 @@ test('M259 runtime: kernel mode works directly with the real StyleResolver (unco
   runtime.stop();
 });
 
-test('M259 P2: throwing deps.renderPlanMode / renderPlanFallback getters fail closed with INVALID_OPTIONS', () => {
+test('M259 P2: throwing deps.renderPlanMode getter fails closed with INVALID_OPTIONS', () => {
   const baseDeps = () => ({
     styleResolver: { styleOf: () => null },
     layoutEngine: { layoutTree: () => ({ nodes: new Map() }) },
     viewport: VP,
     now: () => 0,
   });
-  for (const key of ['renderPlanMode', 'renderPlanFallback']) {
-    const deps = baseDeps();
-    Object.defineProperty(deps, key, {
-      enumerable: true,
-      get() { throw new Error(`${key} boom`); },
-    });
-    assert.throws(() => createAirRuntime(deps), (err) => {
-      assert.equal(err.name, 'RenderPlanKernelError');
-      assert.equal(err.code, RENDER_PLAN_KERNEL_ERROR.INVALID_OPTIONS);
-      assert.equal(err.key, key);
-      assert.ok(err.cause instanceof Error && new RegExp(`${key} boom`).test(err.cause.message));
-      return true;
-    }, `${key} throwing getter fails closed`);
-  }
+  const deps = baseDeps();
+  Object.defineProperty(deps, 'renderPlanMode', {
+    enumerable: true,
+    get() { throw new Error('renderPlanMode boom'); },
+  });
+  assert.throws(() => createAirRuntime(deps), (err) => {
+    assert.equal(err.name, 'RenderPlanKernelError');
+    assert.equal(err.code, RENDER_PLAN_KERNEL_ERROR.INVALID_OPTIONS);
+    assert.equal(err.key, 'renderPlanMode');
+    assert.ok(err.cause instanceof Error && /renderPlanMode boom/.test(err.cause.message));
+    return true;
+  }, 'renderPlanMode throwing getter fails closed');
+
+  // The removed renderPlanFallback dep is never read.
+  const ignored = baseDeps();
+  Object.defineProperty(ignored, 'renderPlanFallback', {
+    enumerable: true,
+    get() { throw new Error('renderPlanFallback boom'); },
+  });
+  const runtime = createAirRuntime(ignored);
+  assert.equal(runtime.renderPlanMode, 'kernel');
+  assert.equal('renderPlanFallback' in runtime, false);
+  runtime.stop();
 });
 
-test('M259 P2: typed corrupt-core INVALID_OUTPUT_POINTER fails closed and is routable through renderPlanFallback=js', () => {
-  const jsRig = makeRig({ mode: 'js' });
-  renderRig(jsRig);
+test('M259 P2: typed corrupt-core INVALID_OUTPUT_POINTER fails closed (no renderPlanFallback rescue)', () => {
   const corruptCore = {
     exports: { ...V3_CORE.exports, air_render_item_count: () => 0x100000 },
     memory: V3_CORE.memory,
@@ -574,13 +589,14 @@ test('M259 P2: typed corrupt-core INVALID_OUTPUT_POINTER fails closed and is rou
   assert.equal(strict.runtime.getStats().failedFrames, 1);
   strict.runtime.stop();
 
-  const fallback = makeRig({ mode: 'kernel', fallback: 'js', deps: { renderPlanCore: corruptCore } });
-  const fallbackRes = renderRig(fallback);
-  assert.equal(fallbackRes.rendered, true, 'typed adapter error routes to JS oracle under explicit fallback');
-  assert.equal(fallback.runtime.getStats().kernelFallbacks, 1);
-  assertFrameParity(jsRig, fallback, 'corrupt core fallback js');
-  fallback.runtime.stop();
-  jsRig.runtime.stop();
+  const staleFallback = makeRig({ mode: 'kernel', fallback: 'js', deps: { renderPlanCore: corruptCore } });
+  assert.equal('renderPlanFallback' in staleFallback.runtime, false);
+  const staleRes = renderRig(staleFallback);
+  assert.equal(staleRes.rendered, false, 'typed adapter error fails closed even with a stale fallback dep');
+  assert.equal(staleRes.code, RENDER_PLAN_CORE_ERROR.INVALID_OUTPUT_POINTER);
+  assert.equal(staleFallback.runtime.getStats().kernelFallbacks, 0);
+  assert.equal(staleFallback.runtime.getStats().renderPlan.kernelFailClosed, 1);
+  staleFallback.runtime.stop();
 });
 
 test('M315 runtime: kernel mode stages pseudo elements (before/after) with frame parity vs JS oracle', () => {
