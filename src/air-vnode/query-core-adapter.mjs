@@ -1,0 +1,554 @@
+/**
+ * M451 VNODE-1b query kernel adapter: fail-closed bridge between the air-vnode
+ * selector query entry points and the Rust selector-query kernel exports
+ * (`air_style_selector_query_*` + `air_style_selector_parse` +
+ * `air_style_input_ensure`, M432,
+ * `crates/audit-style-kernel/src/selector_query.rs`).
+ *
+ * The adapter consumes an injected core handle `{ exports, memory }` or a raw
+ * wasm exports object (provider functions are resolved lazily by the caller).
+ *
+ * Feature detection vs fail-closed rules:
+ *   - no query namespace present (e.g. a core without `selector-query` linked,
+ *     such as the default dist-v4/v5 cores): `createQueryCoreAdapter` returns
+ *     `null` so callers keep the JS matcher oracle;
+ *   - partial query surface (some required exports missing): treated as
+ *     absent (`null`) per the M427 survey contract;
+ *   - all required exports present but not callable, missing/invalid memory,
+ *     ABI probe throwing or reporting a wrong version: throws a typed
+ *     `QueryCoreAdapterError` (fail closed — never silently route to a
+ *     mismatched kernel);
+ *   - kernel query status != 0, malformed program/result pointer/count: throws
+ *     `QueryCoreAdapterError` (`QUERY_REJECTED` / `MALFORMED_PROGRAM` /
+ *     `MALFORMED_OUTPUT`).
+ *
+ * Program staging: selector text is encoded to UTF-8 (pure JS, no host
+ * `TextEncoder`) and parsed by `air_style_selector_parse(dialect = 1)`; the
+ * resulting CSP1 program bytes are copied out and cached per selector string.
+ * Each query stages the program via `air_style_selector_query_program_ensure`,
+ * stages the VQ1 snapshot via `air_style_input_ensure` (fresh `memory.buffer`
+ * view after every ensure — `memory.grow` detaches old views), calls
+ * `air_style_selector_query`, validates and copies the `u32` node-index
+ * results.
+ *
+ * Pure JS + WebAssembly only: no `node:` imports, no host globals, no
+ * dynamic code generation, LF endings.
+ */
+
+export const QUERY_CORE_ADAPTER_NAME = 'query-core-adapter';
+export const QUERY_KERNEL_ABI_VERSION = 1;
+export const SELECTOR_KERNEL_ABI_VERSION = 1;
+export const QUERY_CORE_NO_INDEX = 0xffffffff;
+
+export const QUERY_KERNEL_MODE = Object.freeze({
+  ALL: 0,
+  FIRST: 1,
+  MATCHES: 2,
+  CLOSEST: 3,
+});
+
+export const QUERY_CORE_STATUS = Object.freeze({
+  OK: 0,
+  INVALID_SNAPSHOT: 1,
+  INVALID_SNAPSHOT_GRAPH: 2,
+  INVALID_PROGRAM: 3,
+  INVALID_MODE: 4,
+  INVALID_TARGET: 5,
+  INVALID_SCOPE: 6,
+  RESULT_OVERFLOW: 7,
+  EMPTY_PROGRAM: 8,
+  OUT_OF_BOUNDS: 11,
+  MISALIGNED: 12,
+});
+
+const STATUS_NAMES = Object.freeze(Object.fromEntries(
+  Object.entries(QUERY_CORE_STATUS).map(([name, code]) => [code, name]),
+));
+
+export const QUERY_CORE_REQUIRED_EXPORTS = Object.freeze([
+  'air_style_input_ensure',
+  'air_style_selector_abi_version',
+  'air_style_selector_parse',
+  'air_style_selector_program_ptr',
+  'air_style_selector_program_len',
+  'air_style_selector_error_code',
+  'air_style_selector_error_position',
+  'air_style_selector_error_message_ptr',
+  'air_style_selector_error_message_len',
+  'air_style_selector_query_abi_version',
+  'air_style_selector_query_program_ensure',
+  'air_style_selector_query',
+  'air_style_selector_query_result_count',
+  'air_style_selector_query_result_ptr',
+]);
+
+export const QUERY_CORE_ADAPTER_ERROR = Object.freeze({
+  INVALID_CORE: 'QUERY_CORE_ADAPTER_INVALID_CORE',
+  INVALID_EXPORTS: 'QUERY_CORE_ADAPTER_INVALID_EXPORTS',
+  MEMORY_INVALID: 'QUERY_CORE_ADAPTER_MEMORY_INVALID',
+  MEMORY_MISMATCH: 'QUERY_CORE_ADAPTER_MEMORY_MISMATCH',
+  ABI_PROBE_FAILED: 'QUERY_CORE_ADAPTER_ABI_PROBE_FAILED',
+  QUERY_ABI_VERSION_MISMATCH: 'QUERY_CORE_ADAPTER_QUERY_ABI_VERSION_MISMATCH',
+  SELECTOR_ABI_VERSION_MISMATCH: 'QUERY_CORE_ADAPTER_SELECTOR_ABI_VERSION_MISMATCH',
+  INVALID_ARGUMENT: 'QUERY_CORE_ADAPTER_INVALID_ARGUMENT',
+  STAGING_FAILED: 'QUERY_CORE_ADAPTER_STAGING_FAILED',
+  MALFORMED_PROGRAM: 'QUERY_CORE_ADAPTER_MALFORMED_PROGRAM',
+  QUERY_REJECTED: 'QUERY_CORE_ADAPTER_QUERY_REJECTED',
+  MALFORMED_OUTPUT: 'QUERY_CORE_ADAPTER_MALFORMED_OUTPUT',
+  DISPOSED: 'QUERY_CORE_ADAPTER_DISPOSED',
+});
+
+export class QueryCoreAdapterError extends Error {
+  constructor(code, message, details) {
+    super(message || code);
+    this.name = 'QueryCoreAdapterError';
+    this.code = code;
+    if (details && typeof details === 'object') {
+      for (const key of Object.keys(details)) {
+        if (!(key in this)) this[key] = details[key];
+      }
+    }
+  }
+}
+
+const PROGRAM_CACHE_MAX = 2048;
+
+function hasUnpairedSurrogate(s) {
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    if (c >= 0xd800 && c <= 0xdbff) {
+      const next = i + 1 < s.length ? s.charCodeAt(i + 1) : 0;
+      if (next >= 0xdc00 && next <= 0xdfff) { i++; continue; }
+      return true;
+    }
+    if (c >= 0xdc00 && c <= 0xdfff) return true;
+  }
+  return false;
+}
+
+/** Pure-JS UTF-8 encoder (lone surrogates -> U+FFFD, same as TextEncoder). */
+function encodeUtf8(str) {
+  const out = [];
+  for (let i = 0; i < str.length; i++) {
+    let cp = str.charCodeAt(i);
+    if (cp >= 0xd800 && cp <= 0xdbff) {
+      if (i + 1 < str.length) {
+        const lo = str.charCodeAt(i + 1);
+        if (lo >= 0xdc00 && lo <= 0xdfff) {
+          cp = 0x10000 + ((cp - 0xd800) << 10) + (lo - 0xdc00);
+          i++;
+        } else {
+          cp = 0xfffd;
+        }
+      } else {
+        cp = 0xfffd;
+      }
+    } else if (cp >= 0xdc00 && cp <= 0xdfff) {
+      cp = 0xfffd;
+    }
+    if (cp < 0x80) {
+      out.push(cp);
+    } else if (cp < 0x800) {
+      out.push(0xc0 | (cp >> 6), 0x80 | (cp & 0x3f));
+    } else if (cp < 0x10000) {
+      out.push(0xe0 | (cp >> 12), 0x80 | ((cp >> 6) & 0x3f), 0x80 | (cp & 0x3f));
+    } else {
+      out.push(
+        0xf0 | (cp >> 18),
+        0x80 | ((cp >> 12) & 0x3f),
+        0x80 | ((cp >> 6) & 0x3f),
+        0x80 | (cp & 0x3f),
+      );
+    }
+  }
+  return new Uint8Array(out);
+}
+
+function createAdapterInstance(exports, memory) {
+  let disposed = false;
+  const programCache = new Map();
+
+  const bufferOf = () => {
+    const buf = memory.buffer;
+    if (!buf || typeof buf.byteLength !== 'number') {
+      throw new QueryCoreAdapterError(
+        QUERY_CORE_ADAPTER_ERROR.MEMORY_INVALID,
+        'query core memory buffer is invalid',
+      );
+    }
+    return buf;
+  };
+
+  return {
+    name: QUERY_CORE_ADAPTER_NAME,
+    abiVersion: QUERY_KERNEL_ABI_VERSION,
+    selectorAbiVersion: SELECTOR_KERNEL_ABI_VERSION,
+    exports,
+    memory,
+
+    /**
+     * Return cached CSP1 query program bytes for `selectorText`, or `null`
+     * when the selector is outside the kernel's representation (unpaired
+     * surrogate) or the kernel parser rejects a selector the JS parser
+     * accepted (caller keeps the JS oracle).
+     */
+    programFor(selectorText) {
+      if (disposed) {
+        throw new QueryCoreAdapterError(QUERY_CORE_ADAPTER_ERROR.DISPOSED, 'query core adapter disposed');
+      }
+      const key = String(selectorText);
+      if (programCache.has(key)) return programCache.get(key);
+      if (hasUnpairedSurrogate(key)) {
+        if (programCache.size >= PROGRAM_CACHE_MAX) programCache.clear();
+        programCache.set(key, null);
+        return null;
+      }
+      const utf8 = encodeUtf8(key);
+      if (utf8.length === 0) return null;
+      const ptr = exports.air_style_input_ensure(utf8.length) >>> 0;
+      if (ptr === 0) {
+        throw new QueryCoreAdapterError(
+          QUERY_CORE_ADAPTER_ERROR.STAGING_FAILED,
+          'air_style_input_ensure returned 0 for selector text',
+          { operation: 'selector_parse' },
+        );
+      }
+      let buf = bufferOf();
+      if (ptr + utf8.length > buf.byteLength) {
+        throw new QueryCoreAdapterError(
+          QUERY_CORE_ADAPTER_ERROR.STAGING_FAILED,
+          'selector input span exceeds wasm memory',
+          { operation: 'selector_parse' },
+        );
+      }
+      new Uint8Array(buf, ptr, utf8.length).set(utf8);
+      const status = exports.air_style_selector_parse(ptr, utf8.length, 1) >>> 0;
+      if (status !== 0) {
+        if (programCache.size >= PROGRAM_CACHE_MAX) programCache.clear();
+        programCache.set(key, null);
+        return null;
+      }
+      const progPtr = exports.air_style_selector_program_ptr() >>> 0;
+      const progLen = exports.air_style_selector_program_len() >>> 0;
+      if (progPtr === 0 || progLen === 0) {
+        throw new QueryCoreAdapterError(
+          QUERY_CORE_ADAPTER_ERROR.MALFORMED_PROGRAM,
+          'selector parse reported success without program bytes',
+          { operation: 'selector_parse' },
+        );
+      }
+      buf = bufferOf();
+      if (progPtr + progLen > buf.byteLength) {
+        throw new QueryCoreAdapterError(
+          QUERY_CORE_ADAPTER_ERROR.MALFORMED_PROGRAM,
+          'selector program span exceeds wasm memory',
+          { operation: 'selector_parse' },
+        );
+      }
+      const copy = new Uint8Array(buf, progPtr, progLen).slice();
+      if (programCache.size >= PROGRAM_CACHE_MAX) programCache.clear();
+      programCache.set(key, copy);
+      return copy;
+    },
+
+    /**
+     * Run a CSP1 program over a VQ1 snapshot and return matched node indices.
+     * Throws `QueryCoreAdapterError` on staging/status/output contract errors.
+     */
+    runQuery({
+      snapshotBytes,
+      programBytes,
+      mode,
+      targetIndex = 0,
+      scopeIndex = QUERY_CORE_NO_INDEX,
+      nodeCount = null,
+    } = {}) {
+      if (disposed) {
+        throw new QueryCoreAdapterError(QUERY_CORE_ADAPTER_ERROR.DISPOSED, 'query core adapter disposed');
+      }
+      if (!(snapshotBytes instanceof Uint8Array)) {
+        throw new QueryCoreAdapterError(
+          QUERY_CORE_ADAPTER_ERROR.INVALID_ARGUMENT,
+          'snapshotBytes must be a Uint8Array',
+        );
+      }
+      if (!(programBytes instanceof Uint8Array) || programBytes.length === 0) {
+        throw new QueryCoreAdapterError(
+          QUERY_CORE_ADAPTER_ERROR.INVALID_ARGUMENT,
+          'programBytes must be a non-empty Uint8Array',
+        );
+      }
+      const m = mode >>> 0;
+      if (m > 3) {
+        throw new QueryCoreAdapterError(
+          QUERY_CORE_ADAPTER_ERROR.INVALID_ARGUMENT,
+          `invalid query mode ${mode}`,
+          { mode: m },
+        );
+      }
+      const target = targetIndex >>> 0;
+      const scope = scopeIndex >>> 0;
+
+      const progPtr = exports.air_style_selector_query_program_ensure(programBytes.length) >>> 0;
+      if (progPtr === 0) {
+        throw new QueryCoreAdapterError(
+          QUERY_CORE_ADAPTER_ERROR.STAGING_FAILED,
+          'air_style_selector_query_program_ensure returned 0',
+          { operation: 'program_ensure' },
+        );
+      }
+      let buf = bufferOf();
+      if (progPtr + programBytes.length > buf.byteLength) {
+        throw new QueryCoreAdapterError(
+          QUERY_CORE_ADAPTER_ERROR.STAGING_FAILED,
+          'query program span exceeds wasm memory',
+          { operation: 'program_ensure' },
+        );
+      }
+      new Uint8Array(buf, progPtr, programBytes.length).set(programBytes);
+
+      const snapPtr = exports.air_style_input_ensure(snapshotBytes.length) >>> 0;
+      if (snapPtr === 0) {
+        throw new QueryCoreAdapterError(
+          QUERY_CORE_ADAPTER_ERROR.STAGING_FAILED,
+          'air_style_input_ensure returned 0 for snapshot',
+          { operation: 'snapshot_stage' },
+        );
+      }
+      buf = bufferOf();
+      if (snapPtr + snapshotBytes.length > buf.byteLength) {
+        throw new QueryCoreAdapterError(
+          QUERY_CORE_ADAPTER_ERROR.STAGING_FAILED,
+          'snapshot span exceeds wasm memory',
+          { operation: 'snapshot_stage' },
+        );
+      }
+      new Uint8Array(buf, snapPtr, snapshotBytes.length).set(snapshotBytes);
+
+      const status = exports.air_style_selector_query(
+        snapPtr,
+        snapshotBytes.length,
+        progPtr,
+        programBytes.length,
+        m,
+        target,
+        scope,
+      ) >>> 0;
+      if (status !== 0) {
+        throw new QueryCoreAdapterError(
+          QUERY_CORE_ADAPTER_ERROR.QUERY_REJECTED,
+          `air_style_selector_query rejected with status ${status}${STATUS_NAMES[status] ? ` (${STATUS_NAMES[status]})` : ''}`,
+          { status, statusName: STATUS_NAMES[status] || null, mode: m },
+        );
+      }
+      const count = exports.air_style_selector_query_result_count() >>> 0;
+      if (count === 0) return [];
+      if (m !== QUERY_KERNEL_MODE.ALL && count > 1) {
+        throw new QueryCoreAdapterError(
+          QUERY_CORE_ADAPTER_ERROR.MALFORMED_OUTPUT,
+          `query mode ${m} returned ${count} results`,
+          { count, mode: m },
+        );
+      }
+      const resPtr = exports.air_style_selector_query_result_ptr() >>> 0;
+      if (resPtr === 0 || resPtr % 4 !== 0) {
+        throw new QueryCoreAdapterError(
+          QUERY_CORE_ADAPTER_ERROR.MALFORMED_OUTPUT,
+          'query result pointer is null or misaligned',
+          { resPtr, count },
+        );
+      }
+      buf = bufferOf();
+      if (resPtr + count * 4 > buf.byteLength) {
+        throw new QueryCoreAdapterError(
+          QUERY_CORE_ADAPTER_ERROR.MALFORMED_OUTPUT,
+          'query result span exceeds wasm memory',
+          { resPtr, count },
+        );
+      }
+      const view = new DataView(buf, resPtr, count * 4);
+      const out = new Array(count);
+      for (let i = 0; i < count; i++) {
+        const idx = view.getUint32(i * 4, true);
+        if (nodeCount !== null && idx >= nodeCount) {
+          throw new QueryCoreAdapterError(
+            QUERY_CORE_ADAPTER_ERROR.MALFORMED_OUTPUT,
+            `query result index ${idx} out of range (nodeCount ${nodeCount})`,
+            { index: idx, nodeCount, mode: m },
+          );
+        }
+        out[i] = idx;
+      }
+      return out;
+    },
+
+    dispose() {
+      disposed = true;
+      programCache.clear();
+    },
+
+    get isDisposed() {
+      return disposed;
+    },
+  };
+}
+
+/**
+ * Validate an injected core handle / wasm exports object and return a query
+ * adapter, or `null` when the query kernel surface is absent.
+ * Throws `QueryCoreAdapterError` when the surface is present but invalid.
+ */
+export function createQueryCoreAdapter({ core } = {}) {
+  if (!core || typeof core !== 'object') return null;
+  const exports = (core.exports && typeof core.exports === 'object') ? core.exports : core;
+  if (!exports || typeof exports !== 'object') return null;
+
+  let present = 0;
+  for (const name of QUERY_CORE_REQUIRED_EXPORTS) {
+    if (exports[name] !== undefined) present++;
+  }
+  // Absent or partial query surface: feature-detect as unavailable (JS
+  // oracle fallback). Only a complete surface proceeds to validation.
+  if (present === 0 || present < QUERY_CORE_REQUIRED_EXPORTS.length) return null;
+  for (const name of QUERY_CORE_REQUIRED_EXPORTS) {
+    if (typeof exports[name] !== 'function') {
+      throw new QueryCoreAdapterError(
+        QUERY_CORE_ADAPTER_ERROR.INVALID_EXPORTS,
+        `query core export ${name} is not callable`,
+        { exportName: name },
+      );
+    }
+  }
+
+  const coreMemory = core && core.memory;
+  const exportMemory = exports.memory;
+  if (coreMemory && exportMemory && coreMemory !== exportMemory) {
+    throw new QueryCoreAdapterError(
+      QUERY_CORE_ADAPTER_ERROR.MEMORY_MISMATCH,
+      'core.memory and exports.memory disagree',
+    );
+  }
+  const memory = coreMemory || exportMemory;
+  if (!memory || !memory.buffer || typeof memory.buffer.byteLength !== 'number') {
+    throw new QueryCoreAdapterError(
+      QUERY_CORE_ADAPTER_ERROR.MEMORY_INVALID,
+      'query core memory is missing or invalid',
+    );
+  }
+
+  let queryAbi;
+  try {
+    queryAbi = exports.air_style_selector_query_abi_version() >>> 0;
+  } catch (err) {
+    throw new QueryCoreAdapterError(
+      QUERY_CORE_ADAPTER_ERROR.ABI_PROBE_FAILED,
+      `air_style_selector_query_abi_version threw: ${err && err.message ? err.message : String(err)}`,
+      { exportName: 'air_style_selector_query_abi_version' },
+    );
+  }
+  if (queryAbi !== QUERY_KERNEL_ABI_VERSION) {
+    throw new QueryCoreAdapterError(
+      QUERY_CORE_ADAPTER_ERROR.QUERY_ABI_VERSION_MISMATCH,
+      `unsupported selector query ABI version ${queryAbi} (expected ${QUERY_KERNEL_ABI_VERSION})`,
+      { expected: QUERY_KERNEL_ABI_VERSION, actual: queryAbi },
+    );
+  }
+  let selectorAbi;
+  try {
+    selectorAbi = exports.air_style_selector_abi_version() >>> 0;
+  } catch (err) {
+    throw new QueryCoreAdapterError(
+      QUERY_CORE_ADAPTER_ERROR.ABI_PROBE_FAILED,
+      `air_style_selector_abi_version threw: ${err && err.message ? err.message : String(err)}`,
+      { exportName: 'air_style_selector_abi_version' },
+    );
+  }
+  if (selectorAbi !== SELECTOR_KERNEL_ABI_VERSION) {
+    throw new QueryCoreAdapterError(
+      QUERY_CORE_ADAPTER_ERROR.SELECTOR_ABI_VERSION_MISMATCH,
+      `unsupported selector parse ABI version ${selectorAbi} (expected ${SELECTOR_KERNEL_ABI_VERSION})`,
+      { expected: SELECTOR_KERNEL_ABI_VERSION, actual: selectorAbi },
+    );
+  }
+  return createAdapterInstance(exports, memory);
+}
+
+// ---- module-level provider fallback (documents without a provider hook) ----
+let moduleProvider = null;
+let moduleAdapterSource = null;
+let moduleAdapter = null;
+let moduleAdapterError = null;
+
+/**
+ * Register a global query kernel provider (core exports object, `{ exports,
+ * memory }` handle, or a zero-arg function returning either; `null` clears).
+ * Document-level `VirtualDocument.setQueryCoreProvider` takes precedence.
+ */
+export function setQueryKernelProvider(provider) {
+  moduleProvider = (typeof provider === 'function' || (provider !== null && typeof provider === 'object'))
+    ? provider
+    : null;
+  moduleAdapterSource = null;
+  moduleAdapter = null;
+  moduleAdapterError = null;
+  return moduleProvider;
+}
+
+export function getQueryKernelProvider() {
+  return moduleProvider;
+}
+
+function resolveModuleProviderAdapter() {
+  const provider = moduleProvider;
+  if (!provider) {
+    moduleAdapterSource = null;
+    moduleAdapter = null;
+    moduleAdapterError = null;
+    return null;
+  }
+  let source = provider;
+  if (typeof provider === 'function') {
+    try {
+      source = provider();
+    } catch {
+      moduleAdapterSource = null;
+      moduleAdapter = null;
+      moduleAdapterError = null;
+      return null;
+    }
+  }
+  if (!source || typeof source !== 'object') {
+    moduleAdapterSource = null;
+    moduleAdapter = null;
+    moduleAdapterError = null;
+    return null;
+  }
+  if (source !== moduleAdapterSource) {
+    moduleAdapterSource = source;
+    moduleAdapterError = null;
+    try {
+      moduleAdapter = createQueryCoreAdapter({ core: source });
+    } catch (err) {
+      moduleAdapter = null;
+      moduleAdapterError = err;
+      throw err;
+    }
+  } else if (moduleAdapterError) {
+    throw moduleAdapterError;
+  }
+  return moduleAdapter;
+}
+
+/**
+ * Resolve the query kernel adapter for a query root: document provider first
+ * (`root._queryCoreAdapterFor()` / `root.ownerDocument._queryCoreAdapterFor()`),
+ * then the module-level provider fallback. Returns `null` when unavailable.
+ */
+export function resolveQueryCoreAdapter(root) {
+  const doc = root && (root.nodeType === 9 ? root : root.ownerDocument);
+  if (doc && typeof doc._queryCoreAdapterFor === 'function') {
+    const adapter = doc._queryCoreAdapterFor();
+    if (adapter) return adapter;
+  }
+  return resolveModuleProviderAdapter();
+}

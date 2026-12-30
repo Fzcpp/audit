@@ -4,8 +4,10 @@
  * Node harness for `crates/audit-style-kernel/dist-selector-query/
  * audit_style_kernel.wasm`.
  *
- * Test-only helper (reads the wasm artifact via node:fs). Production wiring is
- * a follow-up mission (S2).
+ * Test-only helper (reads the wasm artifact via node:fs) and M432 reference
+ * oracle. M451 production wiring lives in `src/air-vnode/vq1-encode.mjs` +
+ * `src/air-vnode/query-core-adapter.mjs` + `src/air-vnode/query.mjs`; this
+ * helper stays the independent reference encoder / wasm harness.
  */
 
 import { readFileSync } from 'node:fs';

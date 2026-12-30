@@ -23,6 +23,8 @@ export * from './nodes.mjs';
 export * from './document.mjs';
 export * from './events.mjs';
 export * from './query.mjs';
+export * from './query-core-adapter.mjs';
+export * from './vq1-encode.mjs';
 export * from './html-parser.mjs';
 export * from './html-builder.mjs';
 export * from './serialize.mjs';

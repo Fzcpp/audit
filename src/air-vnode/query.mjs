@@ -23,28 +23,32 @@
  * 重复 id 与克隆模板场景与 DOM 树扫描语义一致）。
  * `<template>` 内容惰性（M614）：文档/祖先作用域查询跳过 template 子树，
  * 仅 template 自身作用域与其 content 视图可查到内容元素。
+ *
+ * M451：查询入口在注入 Rust selector-query 内核适配器（document 的
+ * setQueryCoreProvider 或模块级 setQueryKernelProvider）且 VQ1 快照编码成功时
+ * 走 air_style_selector_query（ALL/FIRST/MATCHES/CLOSEST）；未注入、外部假节点
+ * 或编码上限时保持下方 JS 匹配器 oracle。#id 与裸标签快路径仍在 JS 侧，
+ * SelectorSyntaxError 仍由 JS 解析先抛出（compileSelector）。
  */
-import { parseClassList, isAncestorFieldsetDisabled, tagUpperMatches } from './helpers.mjs';
-
-// Shadow gates for the _attrs fast reads (M82 round 3): prototype method
-// identities captured lazily on the first VNode-shaped element seen (null
-// until then; identity proves no own shadow on getAttribute/hasAttribute).
-let ElementProtoGetAttribute = null;
-let ElementProtoHasAttribute = null;
-function attrProtoOf(el) {
-  const proto = Object.getPrototypeOf(el);
-  if (proto && ElementProtoGetAttribute === null) {
-    try {
-      const ga = proto.getAttribute;
-      const ha = proto.hasAttribute;
-      if (typeof ga === 'function' && typeof ha === 'function') {
-        ElementProtoGetAttribute = ga;
-        ElementProtoHasAttribute = ha;
-      }
-    } catch { /* exotic prototype: fast reads stay disabled */ }
-  }
-  return null;
-}
+import { parseClassList, tagUpperMatches } from './helpers.mjs';
+import {
+  readAttr,
+  hasAttr,
+  hasPseudo,
+  isDisabled,
+  isChecked,
+  isDisableable,
+  READ_WRITE_EXCLUDED_INPUT_TYPES,
+  inputTypeOf,
+  isContentEditableTrue,
+  isDefaultElement,
+} from './query-state.mjs';
+import {
+  QUERY_KERNEL_MODE,
+  resolveQueryCoreAdapter,
+} from './query-core-adapter.mjs';
+import { encodeVq1Snapshot, VQ1_NO_INDEX } from './vq1-encode.mjs';
+export { hasAttrFastOk } from './query-state.mjs';
 
 export class SelectorSyntaxError extends TypeError {
   constructor(message, selector) {
@@ -56,74 +60,6 @@ export class SelectorSyntaxError extends TypeError {
 }
 
 function isElement(n) { return !!(n && n.nodeType === 1); }
-function readAttr(el, name) {
-  // M82 round 3: VElement fast read (_attrs) behind the getAttribute shadow
-  // gate (prototype identity, same family as tagUpperMatches). Shadowed /
-  // false nodes keep the public getAttribute path verbatim.
-  const attrs = el && el._attrs;
-  if (attrs && typeof attrs.get === 'function') {
-    if (ElementProtoGetAttribute === null) attrProtoOf(el);
-    if (el.getAttribute === ElementProtoGetAttribute) {
-      const key = typeof el._attrKey === 'function' ? el._attrKey(name) : String(name);
-      const v = attrs.get(key);
-      return v === undefined ? null : v;
-    }
-  }
-  if (typeof el.getAttribute === 'function') return el.getAttribute(name);
-  return null;
-}
-/**
- * Shadow-gated `_attrs.has` fast read for external predicates (M82 r3):
- * returns true when `el` may be answered from `_attrs` directly, i.e. `_attrs`
- * exposes `has` and `el.hasAttribute` is still the captured prototype method
- * (no own shadow). False elements keep the public `hasAttribute` path.
- * Exported so document.mjs links/anchors share the same gate as hasAttr —
- * an own `hasAttribute` shadow used to be honoured by those getters.
- */
-export function hasAttrFastOk(el) {
-  const attrs = el && el._attrs;
-  if (!attrs || typeof attrs.has !== 'function') return false;
-  if (ElementProtoHasAttribute === null) attrProtoOf(el);
-  return el.hasAttribute === ElementProtoHasAttribute;
-}
-function hasAttr(el, name) {
-  // M82 round 3: same VElement fast read + shadow gate as readAttr.
-  const attrs = el && el._attrs;
-  if (attrs && typeof attrs.has === 'function') {
-    if (ElementProtoHasAttribute === null) attrProtoOf(el);
-    if (el.hasAttribute === ElementProtoHasAttribute) {
-      const key = typeof el._attrKey === 'function' ? el._attrKey(name) : String(name);
-      return attrs.has(key);
-    }
-  }
-  if (typeof el.hasAttribute === 'function') return el.hasAttribute(name);
-  return readAttr(el, name) !== null;
-}
-function hasPseudo(el, name) {
-  return !!(el && el._pseudo && typeof el._pseudo.has === 'function' && el._pseudo.has(name));
-}
-function isDisabled(el) {
-  if (hasPseudo(el, 'disabled')) return true;
-  if (el && el.disabled === true) return true;
-  if (hasAttr(el, 'disabled')) return true;
-  // M751: 祖先 <fieldset disabled> 继承（legend 豁免）；同 nodes 的 effective-disabled 口径。
-  if (isAncestorFieldsetDisabled(el)) return true;
-  // M751: option 在 disabled <optgroup> 内同样 :disabled（规范 effective-disabled）。
-  if (el && el._tagLower === 'option') {
-    let cur = el.parentNode;
-    while (cur && !(cur.nodeType === 1 && cur._tagLower === 'select')) {
-      if (cur.nodeType === 1 && cur._tagLower === 'optgroup' && cur._attrs && cur._attrs.has('disabled')) return true;
-      cur = cur.parentNode;
-    }
-  }
-  return false;
-}
-function isChecked(el) {
-  if (hasPseudo(el, 'checked')) return true;
-  if (el && el.checked === true) return true;
-  return hasAttr(el, 'checked');
-}
-
 function isHexDigit(ch) {
   return (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F');
 }
@@ -558,7 +494,7 @@ export function compileSelector(selector) {
     if (err instanceof SelectorSyntaxError && err.selector === undefined) err.selector = key;
     throw err;
   }
-  const compiled = { groups, idList: compileIdList(groups) };
+  const compiled = { groups, idList: compileIdList(groups), source: key };
   if (COMPILED_SELECTOR_CACHE.size >= MAX_SELECTOR_CACHE) COMPILED_SELECTOR_CACHE.clear();
   COMPILED_SELECTOR_CACHE.set(key, compiled);
   return compiled;
@@ -635,51 +571,6 @@ function prevElementSibling(el) {
     if (isElement(kids[i])) return kids[i];
   }
   return null;
-}
-const DISABLEABLE_TAGS = new Set(['button', 'input', 'select', 'textarea', 'optgroup', 'option', 'fieldset', 'object']);
-function isDisableable(el) {
-  const tag = el && typeof el._tagLower === 'string' ? el._tagLower : String((el && el.tagName) || '').toLowerCase();
-  return DISABLEABLE_TAGS.has(tag);
-}
-// M751 r2（复核 P2-1）：:read-write 只命中可编辑候选——非 disabled 的
-// input（UA 样式规则排除 hidden/checkbox/radio/file/submit/image/reset/button，
-// 对应 HTML「readonly` 属性不适用」类型族）/textarea 与 contenteditable=true 元素；
-// 其余元素（含 disabled 与 readonly 候选、checkbox/submit 等不可编辑类型）
-// 恒为 :read-only（Selectos L4 §12.1.2 / MDN :read-only「:read-only 与
-// :not(:read-write) 等价」）。但伪态注入（_pseudo）仍可强制命中（与
-// :checked/:disabled 同口径），且 :read-only/:read-write 互斥——显式注入一侧
-// 时另一侧不命中（内容可编辑性以环境伪类为准时与注入一致）。
-const READ_WRITE_EXCLUDED_INPUT_TYPES = new Set([
-  'hidden', 'checkbox', 'radio', 'file', 'submit', 'image', 'reset', 'button',
-]);
-function inputTypeOf(el) {
-  const raw = el && el._attrs ? el._attrs.get('type') : undefined;
-  const v = raw === undefined ? 'text' : String(raw).toLowerCase();
-  // 与 nodes 的 inputEffectiveType 同口径：非关键字回退 text。
-  const KEYWORDS = [
-    'hidden', 'text', 'search', 'tel', 'url', 'email', 'password', 'date', 'month',
-    'week', 'time', 'datetime-local', 'number', 'range', 'color', 'checkbox',
-    'radio', 'file', 'submit', 'image', 'reset', 'button',
-  ];
-  return KEYWORDS.includes(v) ? v : 'text';
-}
-/** contenteditable 属性状态：'true'（含空串/true 关键字）/ 'false' / 'inherit'（缺失或非法值）。 */
-function contentEditableState(el) {
-  if (!hasAttr(el, 'contenteditable')) return 'inherit';
-  const v = String(readAttr(el, 'contenteditable') ?? '').toLowerCase();
-  if (v === '' || v === 'true') return 'true';
-  if (v === 'false') return 'false';
-  return 'inherit';
-}
-/** 元素自身（或最近 contenteditable 祖先）是否处于 true 态（M751 r2，:read-write 内容可编辑面）。 */
-function isContentEditableTrue(el) {
-  let cur = el;
-  while (cur && cur.nodeType === 1) {
-    const st = contentEditableState(cur);
-    if (st !== 'inherit') return st === 'true';
-    cur = cur.parentNode;
-  }
-  return false;
 }
 /** nth-of-type/nth-child 的 of 过滤序（M798）：ofGroups 存在时仅保留命中
  *  of 选择器的兄弟；el 本身未命中 of 时直接不匹配（规范：of S 中元素才计位）。 */
@@ -899,74 +790,6 @@ function matchesPseudo(el, p, scopeRoot) {
     return false;
   }
   return hasPseudo(el, p.name);
-}
-/** :default（M798，Selectors L4 §12.2）：checked radio/checkbox-input（checked
- *  内容属性）、带 selected 内容属性的 option、form 的默认按钮（首个 type=submit
- *  的 input/button listed 控件）。input 选中态以 checked IDL 为准（与 :checked
- *  同口径），option 以 selected 属性为准（defaultSelected）。 */
-function isDefaultElement(el) {
-  if (!el || el.nodeType !== 1) return false;
-  const tag = el._tagLower;
-  if (tag === 'input') {
-    const it = inputTypeOf(el);
-    if ((it === 'checkbox' || it === 'radio') && hasAttr(el, 'checked')) return true;
-    if (it === 'submit') return isDefaultButton(el);
-    return false;
-  }
-  if (tag === 'option') return hasAttr(el, 'selected');
-  if (tag === 'button') return isDefaultButton(el);
-  return false;
-}
-function isDefaultButton(el) {
-  // 表单内首个 submit 型控件为默认按钮；无 form 所有者时仅当自身即表单首个
-  // submit 控件（游离树序首个）。与 formOwnerOf 无直接导入依赖：沿树找 form。
-  let form = el.parentNode;
-  let root = el;
-  while (root.parentNode) root = root.parentNode;
-  while (form && !(form.nodeType === 1 && form._tagLower === 'form')) form = form.parentNode;
-  let firstSubmit = null;
-  const visit = (node) => {
-    if (firstSubmit) return;
-    if (node.nodeType === 1 && node !== el) {
-      const t = node._tagLower;
-      const isSubmit = (t === 'input' && inputTypeOf(node) === 'submit')
-        || (t === 'button' && (String((node._attrs && node._attrs.get('type')) || 'submit').toLowerCase() === 'submit'));
-      if (isSubmit) {
-        // 跳过嵌套 form 内的控件（最近祖先 form 非本 form 时不计）。
-        let anc = node.parentNode;
-        let nearestForm = null;
-        while (anc) { if (anc.nodeType === 1 && anc._tagLower === 'form') { nearestForm = anc; break; } anc = anc.parentNode; }
-        if (form ? nearestForm === form : nearestForm === null) { firstSubmit = node; return; }
-      }
-    }
-    for (const c of node.childNodes || []) {
-      if (firstSubmit) return;
-      if (c.nodeType === 1 || c.nodeType === 11) visit(c);
-    }
-  };
-  visit(root);
-  if (firstSubmit) return compareTreeOrderSafe(el, firstSubmit) < 0;
-  // 无其它 submit 控件时，自身即首个（若为 submit 型）。
-  const selfT = el._tagLower;
-  if (selfT === 'input') return inputTypeOf(el) === 'submit';
-  if (selfT === 'button') return String((el._attrs && el._attrs.get('type')) || 'submit').toLowerCase() === 'submit';
-  return false;
-}
-function compareTreeOrderSafe(a, b) {
-  const pa = []; let cur = a;
-  while (cur) { pa.push(cur); cur = cur.parentNode; }
-  const pb = []; cur = b;
-  while (cur) { pb.push(cur); cur = cur.parentNode; }
-  pa.reverse(); pb.reverse();
-  const len = Math.min(pa.length, pb.length);
-  for (let i = 0; i < len; i++) {
-    if (pa[i] !== pb[i]) {
-      const parent = pa[i - 1];
-      const sibs = parent && parent.childNodes ? parent.childNodes : [];
-      return sibs.indexOf(pa[i]) - sibs.indexOf(pb[i]);
-    }
-  }
-  return pa.length - pb.length;
 }
 /** :has 相对选择器求值（M798）：锚点 el 的后代/子代/后续兄弟中存在命中
  *  parts 末端 compound 且整链可回溯到锚点的元素。parts 为 parseComplexSelector
@@ -1188,6 +1011,11 @@ export function matchesAnyGroup(el, groups, scopeRoot) {
  * template 元素自身、不进入其子节点（其内容须经 template.content 查询）。
  */
 export function collectElements(root, includeRoot) {
+  // M451: when the query kernel adapter is available the template-inert
+  // pre-order walk is evaluated by the Rust `*` ALL query over a VQ1 snapshot;
+  // the JS walk below stays the fallback (and the semantic oracle).
+  const kernelWalk = runKernelWalk(root, includeRoot);
+  if (kernelWalk !== null) return kernelWalk;
   const out = [];
   const walk = (node, includeSelf) => {
     if (includeSelf && isElement(node)) out.push(node);
@@ -1206,8 +1034,20 @@ export function collectElements(root, includeRoot) {
 /**
  * M63: streaming collect with predicate (same document order + template inertness as collectElements,
  * but no full intermediate array). Used by getElementsByTagName/ClassName/Name/NS.
+ * M451: with the query kernel adapter present the candidate walk is the
+ * kernel `*` ALL walk (same order/inertness) and the predicate is applied in
+ * JS; without an adapter the streaming JS walk below is unchanged.
  */
 export function collectMatchingElements(root, includeRoot, pred) {
+  const kernelWalk = runKernelWalk(root, includeRoot);
+  if (kernelWalk !== null) {
+    const out = [];
+    for (let i = 0; i < kernelWalk.length; i++) {
+      const el = kernelWalk[i];
+      if (pred(el)) out.push(el);
+    }
+    return out;
+  }
   const out = [];
   const walk = (node, includeSelf) => {
     if (includeSelf && isElement(node) && pred(node)) out.push(node);
@@ -1272,8 +1112,75 @@ function queryDocumentById(root, id) {
   if (root.nodeType === 9) return el;
   return isWithinRoot(root, el, true) ? el : null;
 }
+
+// ---- M451 Rust selector query kernel routing ----
+// When a query kernel adapter is available (document provider or module
+// provider, see query-core-adapter.mjs) selector entry points build a VQ1
+// snapshot (vq1-encode.mjs) and evaluate the compiled selector through
+// `air_style_selector_query`; otherwise — or when the root/any visited
+// element is a foreign shape or the encoder hits its capacity limits — the
+// existing JS matcher below stays the oracle.
+function encodeQuerySnapshot(root, includeRoot) {
+  try {
+    const enc = encodeVq1Snapshot(root, { includeRoot });
+    return enc && enc.supported ? enc : null;
+  } catch {
+    // Vq1EncodeError capacity limits / hostile getters: keep the JS oracle.
+    return null;
+  }
+}
+function snapshotScopeIndex(enc, scopeRoot) {
+  if (scopeRoot && typeof scopeRoot === 'object') {
+    const idx = enc.indexByNode.get(scopeRoot);
+    return idx === undefined ? VQ1_NO_INDEX : idx;
+  }
+  // JS matchesPseudo(:scope) falls back to documentElement for a falsy scopeRoot.
+  return enc.documentElementIndex !== undefined ? enc.documentElementIndex : VQ1_NO_INDEX;
+}
+function runKernelQueryFor(root, includeRoot, compiled, mode, targetNode, scopeRoot) {
+  const adapter = resolveQueryCoreAdapter(root);
+  if (!adapter) return null;
+  const enc = encodeQuerySnapshot(root, includeRoot);
+  if (!enc) return null;
+  let targetIndex = 0;
+  if (mode === QUERY_KERNEL_MODE.MATCHES || mode === QUERY_KERNEL_MODE.CLOSEST) {
+    const idx = targetNode ? enc.indexByNode.get(targetNode) : undefined;
+    if (idx === undefined) return null;
+    targetIndex = idx;
+  }
+  const program = adapter.programFor(compiled.source);
+  if (!program) return null;
+  const results = adapter.runQuery({
+    snapshotBytes: enc.bytes,
+    programBytes: program,
+    mode,
+    targetIndex,
+    scopeIndex: snapshotScopeIndex(enc, scopeRoot),
+    nodeCount: enc.nodes.length,
+  });
+  return { enc, results };
+}
+function runKernelWalk(root, includeRoot) {
+  const adapter = resolveQueryCoreAdapter(root);
+  if (!adapter) return null;
+  const enc = encodeQuerySnapshot(root, includeRoot);
+  if (!enc) return null;
+  const program = adapter.programFor('*');
+  if (!program) return null;
+  const results = adapter.runQuery({
+    snapshotBytes: enc.bytes,
+    programBytes: program,
+    mode: QUERY_KERNEL_MODE.ALL,
+    targetIndex: 0,
+    scopeIndex: snapshotScopeIndex(enc, root),
+    nodeCount: enc.nodes.length,
+  });
+  return results.map((i) => enc.nodes[i]);
+}
 export function queryAll(root, selector, includeRoot) {
   const compiled = compileSelector(selector);
+  const kernel = runKernelQueryFor(root, includeRoot, compiled, QUERY_KERNEL_MODE.ALL, null, root);
+  if (kernel) return makeNodeList(kernel.results.map((i) => kernel.enc.nodes[i]));
   const groups = compiled.groups;
   // 流式收集：免 collectElements 全量数组 + filter 中间数组双分配（M32）。
   const out = [];
@@ -1323,6 +1230,8 @@ export function queryOne(root, selector, includeRoot) {
       return _found;
     }
   }
+  const kernel = runKernelQueryFor(root, includeRoot, compiled, QUERY_KERNEL_MODE.FIRST, null, root);
+  if (kernel) return kernel.results.length ? kernel.enc.nodes[kernel.results[0]] : null;
   // Multi-#id lists (e.g. "#note, #a") have no single-id fast path and fall
   // through to the tree-order scan below: matchesAnyGroup checks each element
   // in depth-first pre-order, so the result is the tree-order first match —
@@ -1344,6 +1253,8 @@ export function matchesElement(el, selector, scopeRoot = el) {
     const id = readAttr(el, 'id');
     return compiled.idList.includes(id);
   }
+  const kernel = runKernelQueryFor(el, true, compiled, QUERY_KERNEL_MODE.MATCHES, el, scopeRoot);
+  if (kernel) return kernel.results.length === 1 && kernel.results[0] === kernel.enc.indexByNode.get(el);
   return matchesAnyGroup(el, compiled.groups, scopeRoot);
 }
 /** closest 助手（nodes.mjs 调用）：自 el 起沿祖先链逐个求值。WHATWG DOM
@@ -1354,6 +1265,10 @@ export function matchesElement(el, selector, scopeRoot = el) {
  *  :scope 的求值是 Element.matches 的语义（候选即 this 时两者一致）。 */
 export function closestMatch(el, selector) {
   const compiled = compileSelector(selector);
+  if (!compiled.idList) {
+    const kernel = runKernelQueryFor(el, true, compiled, QUERY_KERNEL_MODE.CLOSEST, el, el);
+    if (kernel) return kernel.results.length ? kernel.enc.nodes[kernel.results[0]] : null;
+  }
   let cur = el;
   while (cur && cur.nodeType === 1) {
     if (compiled.idList) {
