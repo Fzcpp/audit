@@ -38,10 +38,16 @@
 //! （原子，`out_count_ptr` 保持原值）并返回错误码。
 //!
 //! 输入文本一律严格 UTF-8（非法序列 → `V2_ABI_ERR_INVALID_RECORD`（36），`value` 为首个
-//! 非法字节偏移）；`air_layout_text_measure` 的 `V2AbiTextLayoutOptions.white_space` 复用
-//! StyleRecord `WHITE_SPACE` 枚举（0 normal / 1 nowrap / 2 pre / 3 pre-wrap / 4 pre-line），
+//! 非法字节偏移）；`air_layout_text_measure` 的 `V2AbiTextLayoutOptions.white_space` 与
+//! typed StyleRecord v2 word 80 `WHITE_SPACE` 枚举**逐 code 对齐**（`style.rs`
+//! `TYPED_STYLE_WHITE_SPACE_KEYWORDS`：0 未设置哨兵 → Normal（与内核 style 路径同口径）、
+//! 1 normal、2 nowrap、3 pre、4 pre-wrap、5 pre-line、6 break-spaces → PreWrap；≥7 →
+//! `INVALID_RECORD`），因此 TEXT-1b 可直接透传 `words[TYPED_STYLE_WORD_WHITE_SPACE]` 无需换算；
 //! `text_transform` 仅支持 0（none；其余返回 `V2_ABI_ERR_FONT_RUN`（39）/ UnsupportedFeature，
 //! 对齐 TEXT-1e 待做项），`line_height_px` 为 NaN 表示 CSS `line-height: normal`。
+//! `tab_size` 无哨兵：调用方传 CSS 缺省 8（0 → `INVALID_RECORD`）。
+//! 调用方保证输出跨度（`out_ptr` / `out_count_ptr` / `out_metrics_ptr`）彼此不重叠
+//! （重叠 → `INVALID_RECORD`，`what = "text_layout.overlap"`）。
 //!
 //! # 诚实范围
 //!
@@ -160,15 +166,28 @@ pub fn measure_text(
     build_text_input(chain, raw_text, spec).map(MeasuredText::from_input)
 }
 
-/// CSS `white-space` 枚举 code（StyleRecord `WHITE_SPACE`）→ [`WhiteSpaceMode`]。
-/// 未知 code 返回 `None`（ABI 层按 `INVALID_RECORD` 拒绝，不做静默回退）。
+/// CSS `white-space` 枚举 code（typed StyleRecord v2 word 80 `WHITE_SPACE`，与 `style.rs`
+/// `TYPED_STYLE_WHITE_SPACE_KEYWORDS` 逐 code 对齐）→ [`WhiteSpaceMode`]。
+///
+/// | code | keyword | mode |
+/// | --- | --- | --- |
+/// | 0 | （未设置哨兵） | `Normal`（与 `v2_abi::white_space_mode_from_code` 的默认同口径） |
+/// | 1 | normal | `Normal` |
+/// | 2 | nowrap | `Nowrap` |
+/// | 3 | pre | `Pre` |
+/// | 4 | pre-wrap | `PreWrap` |
+/// | 5 | pre-line | `PreLine` |
+/// | 6 | break-spaces | `PreWrap`（桥内无独立模式，保留空格 + 软折行；与 `v2_abi` 同映射） |
+///
+/// `>= 7` 未知 code 返回 `None`（ABI 层按 `INVALID_RECORD` 拒绝，不做静默回退）。
 pub fn white_space_mode_from_style_code(code: u32) -> Option<WhiteSpaceMode> {
     match code {
-        0 => Some(WhiteSpaceMode::Normal),
-        1 => Some(WhiteSpaceMode::Nowrap),
-        2 => Some(WhiteSpaceMode::Pre),
-        3 => Some(WhiteSpaceMode::PreWrap),
-        4 => Some(WhiteSpaceMode::PreLine),
+        0 | 1 => Some(WhiteSpaceMode::Normal),
+        2 => Some(WhiteSpaceMode::Nowrap),
+        3 => Some(WhiteSpaceMode::Pre),
+        4 => Some(WhiteSpaceMode::PreWrap),
+        5 => Some(WhiteSpaceMode::PreLine),
+        6 => Some(WhiteSpaceMode::PreWrap),
         _ => None,
     }
 }
@@ -212,12 +231,15 @@ mod abi {
         pub word_spacing_px: f32,
         /// 显式 `line-height`（px，有限且 `> 0`）；NaN = CSS `line-height: normal`。
         pub line_height_px: f32,
-        /// StyleRecord `WHITE_SPACE` code：0 normal / 1 nowrap / 2 pre / 3 pre-wrap /
-        /// 4 pre-line（其余 → `INVALID_RECORD`）。
+        /// typed StyleRecord v2 word 80 `WHITE_SPACE` code（逐 code 对齐
+        /// `TYPED_STYLE_WHITE_SPACE_KEYWORDS`）：0 未设置哨兵 → Normal、1 normal、
+        /// 2 nowrap、3 pre、4 pre-wrap、5 pre-line、6 break-spaces → PreWrap；
+        /// `>= 7` → `INVALID_RECORD`。
         pub white_space: u32,
         /// `TEXT_TRANSFORM` code：v1 仅支持 0（none）；其余 → `FONT_RUN`（UnsupportedFeature）。
         pub text_transform: u32,
-        /// `pre` / `pre-wrap` 保留制表符的静态制表位宽度（空格 advance 的倍数，缺省 8）。
+        /// `pre` / `pre-wrap` 保留制表符的静态制表位宽度（空格 advance 的倍数；**无哨兵**：
+        /// 调用方传 CSS 缺省 8，0 → `INVALID_RECORD`）。
         pub tab_size: u32,
         /// 见 `V2_ABI_TEXT_LAYOUT_OPT_*`。
         pub flags: u32,
@@ -264,6 +286,37 @@ mod abi {
         }
     }
 
+    /// 校验各输出跨度（`(label, base_addr, byte_len)`）两两不重叠：输出以多个 `&mut`
+    /// 切片同时借用共享 Layout 槽，重叠会产生别名 UB；空跨度（len == 0）不参与判定。
+    fn ensure_disjoint_spans(spans: &[(&'static str, usize, usize)]) -> Result<(), V2AbiError> {
+        for i in 0..spans.len() {
+            let (_, a0, alen) = spans[i];
+            if alen == 0 {
+                continue;
+            }
+            let a1 = a0.checked_add(alen).ok_or(V2AbiError::InvalidRecord {
+                what: "text_layout.overlap",
+                value: 0,
+            })?;
+            for &(_, b0, blen) in &spans[(i + 1)..] {
+                if blen == 0 {
+                    continue;
+                }
+                let b1 = b0.checked_add(blen).ok_or(V2AbiError::InvalidRecord {
+                    what: "text_layout.overlap",
+                    value: 0,
+                })?;
+                if a0 < b1 && b0 < a1 {
+                    return Err(V2AbiError::InvalidRecord {
+                        what: "text_layout.overlap",
+                        value: 0,
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// 把 `items` 写入调用方输出缓冲：校验输出跨度 → 拷贝 `min(len, out_cap)` 项 →
     /// 写总数到 `*out_count_ptr`。任何校验失败都发生在写入之前（原子）。
     fn write_u32_words(
@@ -278,6 +331,10 @@ mod abi {
             limit: u32::MAX as usize,
         })?;
         let write_count = (out_cap as usize).min(items.len());
+        ensure_disjoint_spans(&[
+            ("out", out_ptr as usize, write_count * 4),
+            ("out_count", out_count_ptr as usize, 4),
+        ])?;
         // SAFETY: 调用方保证 arena 不扩容；内部校验空/对齐/上限/槽窗口。
         let out = unsafe { borrow_arena_slice_mut::<u32>(out_ptr, write_count as u32, "text_layout.out")? };
         let count_slot =
@@ -301,6 +358,10 @@ mod abi {
             limit: u32::MAX as usize,
         })?;
         let write_pairs = ((out_cap as usize) / 2).min(pairs.len());
+        ensure_disjoint_spans(&[
+            ("out", out_ptr as usize, write_pairs * 8),
+            ("out_count", out_count_ptr as usize, 4),
+        ])?;
         // SAFETY: 调用方保证 arena 不扩容；内部校验空/对齐/上限/槽窗口。
         let out = unsafe {
             borrow_arena_slice_mut::<u32>(out_ptr, (write_pairs * 2) as u32, "text_layout.out")?
@@ -459,6 +520,12 @@ mod abi {
                     value: options.white_space,
                 },
             )?;
+            if options.tab_size == 0 {
+                return Err(V2AbiError::InvalidRecord {
+                    what: "text_layout.tab_size",
+                    value: 0,
+                });
+            }
             let text = decode_utf8(text_ptr, text_len, "text_layout.text")?;
             let mut spec = TextRunFontSpec::new(options.font_size_px);
             spec.letter_spacing_px = options.letter_spacing_px;
@@ -490,6 +557,15 @@ mod abi {
                 }
             })?;
             let write_count = (out_advances_cap as usize).min(measured.advances.len());
+            ensure_disjoint_spans(&[
+                ("advances", out_advances_ptr as usize, write_count * 4),
+                ("out_count", out_count_ptr as usize, 4),
+                (
+                    "metrics",
+                    out_metrics_ptr as usize,
+                    if out_metrics_ptr.is_null() { 0 } else { 32 },
+                ),
+            ])?;
             // SAFETY: 调用方保证 arena 不扩容；内部校验空/对齐/上限/槽窗口。
             let advances_out = unsafe {
                 borrow_arena_slice_mut::<f32>(
@@ -556,6 +632,21 @@ mod tests {
             .iter()
             .map(|entry| u32::try_from(entry.as_u64().expect("u64 entry")).expect("fits u32"))
             .collect()
+    }
+
+    #[test]
+    fn m389_white_space_style_code_matches_style_record_word80() {
+        // typed StyleRecord v2 word 80 WHITE_SPACE enum (style.rs
+        // TYPED_STYLE_WHITE_SPACE_KEYWORDS): 0 unset sentinel -> Normal, then 1..6.
+        assert_eq!(white_space_mode_from_style_code(0), Some(WhiteSpaceMode::Normal));
+        assert_eq!(white_space_mode_from_style_code(1), Some(WhiteSpaceMode::Normal));
+        assert_eq!(white_space_mode_from_style_code(2), Some(WhiteSpaceMode::Nowrap));
+        assert_eq!(white_space_mode_from_style_code(3), Some(WhiteSpaceMode::Pre));
+        assert_eq!(white_space_mode_from_style_code(4), Some(WhiteSpaceMode::PreWrap));
+        assert_eq!(white_space_mode_from_style_code(5), Some(WhiteSpaceMode::PreLine));
+        assert_eq!(white_space_mode_from_style_code(6), Some(WhiteSpaceMode::PreWrap));
+        assert_eq!(white_space_mode_from_style_code(7), None);
+        assert_eq!(white_space_mode_from_style_code(u32::MAX), None);
     }
 
     #[test]

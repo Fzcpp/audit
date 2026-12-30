@@ -110,15 +110,19 @@ fn corpus() -> serde_json::Value {
     serde_json::from_str(CORPUS_JSON).expect("text-layout-v1 corpus JSON parses")
 }
 
-fn white_space_code(name: &str) -> u32 {
-    match name {
-        "normal" => 0,
-        "nowrap" => 1,
-        "pre" => 2,
-        "pre-wrap" => 3,
-        "pre-line" => 4,
-        other => panic!("unknown whiteSpace {other}"),
-    }
+/// typed StyleRecord v2 word 80 `WHITE_SPACE` codes (0 = unset sentinel -> Normal,
+/// 1 normal / 2 nowrap / 3 pre / 4 pre-wrap / 5 pre-line / 6 break-spaces -> PreWrap).
+fn white_space_code(corpus: &serde_json::Value, name: &str) -> u32 {
+    let code = corpus["whiteSpaceCodes"][name]
+        .as_u64()
+        .unwrap_or_else(|| panic!("corpus whiteSpaceCodes missing {name}"));
+    assert_eq!(corpus["whiteSpaceCodes"]["normal"], 1);
+    assert_eq!(corpus["whiteSpaceCodes"]["nowrap"], 2);
+    assert_eq!(corpus["whiteSpaceCodes"]["pre"], 3);
+    assert_eq!(corpus["whiteSpaceCodes"]["pre-wrap"], 4);
+    assert_eq!(corpus["whiteSpaceCodes"]["pre-line"], 5);
+    assert_eq!(corpus["whiteSpaceCodes"]["break-spaces"], 6);
+    u32::try_from(code).expect("white-space code fits u32")
 }
 
 #[test]
@@ -386,7 +390,10 @@ fn m389_measure_abi_matches_corpus() {
                 letter_spacing_px: input["letterSpacing"].as_f64().unwrap() as f32,
                 word_spacing_px: input["wordSpacing"].as_f64().unwrap() as f32,
                 line_height_px: corpus["lineHeightPx"].as_f64().unwrap() as f32,
-                white_space: white_space_code(input["whiteSpace"].as_str().expect("whiteSpace")),
+                white_space: white_space_code(
+                    &corpus,
+                    input["whiteSpace"].as_str().expect("whiteSpace"),
+                ),
                 text_transform: 0,
                 tab_size: 8,
                 flags,
@@ -577,12 +584,30 @@ fn m389_text_layout_negative_matrix_is_atomic() {
         assert_untouched("arena pointer");
 
         // invalid white-space / flags -> 36; unsupported text-transform -> 39
+        // StyleRecord v2 word-80 codes: 0 (unset) -> Normal, 1..6 accepted; >= 7 rejected.
         let bad_ws = stage.put(V2AbiTextLayoutOptions {
-            white_space: 9,
+            white_space: 7,
             ..unsafe { *options }
         });
         assert_eq!(
             air_layout_text_measure(handle, FONT_ID, text, 2, bad_ws, advances, 4, count, metrics),
+            V2_ABI_ERR_INVALID_RECORD
+        );
+        let bad_ws_high = stage.put(V2AbiTextLayoutOptions {
+            white_space: 9,
+            ..unsafe { *options }
+        });
+        assert_eq!(
+            air_layout_text_measure(handle, FONT_ID, text, 2, bad_ws_high, advances, 4, count, metrics),
+            V2_ABI_ERR_INVALID_RECORD
+        );
+        // tab_size has no sentinel: 0 is rejected, 8 is the CSS default.
+        let zero_tab = stage.put(V2AbiTextLayoutOptions {
+            tab_size: 0,
+            ..unsafe { *options }
+        });
+        assert_eq!(
+            air_layout_text_measure(handle, FONT_ID, text, 2, zero_tab, advances, 4, count, metrics),
             V2_ABI_ERR_INVALID_RECORD
         );
         let bad_flags = stage.put(V2AbiTextLayoutOptions {
@@ -689,8 +714,26 @@ fn m389_text_layout_negative_matrix_is_atomic() {
         );
         assert_untouched("text / kind");
 
+        // overlapping output spans (advances == out_count) -> 36, atomic
+        let overlap_ptr = stage.put_slice(&[0.0f32; 4]);
+        assert_eq!(
+            air_layout_text_measure(
+                handle,
+                FONT_ID,
+                text,
+                2,
+                options,
+                overlap_ptr,
+                4,
+                overlap_ptr as *mut u32,
+                metrics
+            ),
+            V2_ABI_ERR_INVALID_RECORD
+        );
+        assert_eq!(unsafe { *overlap_ptr }, 0.0, "overlap rejection leaves buffer untouched");
+        assert_untouched("overlap");
+
         // measure accepts a null metrics pointer (metrics optional) and still writes advances
-        let ok_options = unsafe { *options };
         let ok_advances = stage.put_slice(&[0.0f32; 4]);
         let ok_count = stage.put(0u32);
         assert_eq!(
@@ -709,7 +752,34 @@ fn m389_text_layout_negative_matrix_is_atomic() {
         );
         assert_eq!(unsafe { *ok_count }, 2);
         assert_eq!(unsafe { *ok_advances }, 10.0);
-        let _ = ok_options;
+
+        // StyleRecord word-80 code 0 (unset sentinel) resolves to Normal; 6 (break-spaces)
+        // resolves to PreWrap: "a  b" collapses to "a b" (3 scalars) vs preserved (4 scalars).
+        for (code, expected_scalars) in [(0u32, 3u32), (1, 3), (4, 4), (6, 4)] {
+            let ws_options = stage.put(V2AbiTextLayoutOptions {
+                white_space: code,
+                ..unsafe { *options }
+            });
+            let spaced = stage.put_slice("a  b".as_bytes());
+            let out = stage.put_slice(&[0.0f32; 4]);
+            let out_count = stage.put(0u32);
+            assert_eq!(
+                air_layout_text_measure(
+                    handle,
+                    FONT_ID,
+                    spaced,
+                    4,
+                    ws_options,
+                    out,
+                    4,
+                    out_count,
+                    ptr::null_mut()
+                ),
+                V2_ABI_ERR_OK,
+                "white_space code {code}"
+            );
+            assert_eq!(unsafe { *out_count }, expected_scalars, "white_space code {code}");
+        }
         air_layout_session_free(handle);
     });
 }

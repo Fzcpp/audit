@@ -34,11 +34,22 @@ const OPT_APPLY_KERNING = 1 << 0;
 const OPT_CLUSTER_LETTER_SPACING = 1 << 1;
 const OPT_TABULAR_NUMERIC = 1 << 2;
 
-const WHITE_SPACE_CODES = { normal: 0, nowrap: 1, pre: 2, 'pre-wrap': 3, 'pre-line': 4 };
+// typed StyleRecord v2 word 80 WHITE_SPACE codes (0 = unset sentinel -> Normal,
+// 1 normal / 2 nowrap / 3 pre / 4 pre-wrap / 5 pre-line / 6 break-spaces -> PreWrap).
+const WHITE_SPACE_CODES = { normal: 1, nowrap: 2, pre: 3, 'pre-wrap': 4, 'pre-line': 5 };
 
-function whiteSpaceCode(name) {
+function whiteSpaceCode(name, corpus) {
+  assert.deepEqual(corpus.whiteSpaceCodes, {
+    normal: 1,
+    nowrap: 2,
+    pre: 3,
+    'pre-wrap': 4,
+    'pre-line': 5,
+    'break-spaces': 6,
+  }, 'corpus whiteSpaceCodes must match the StyleRecord v2 word-80 enum');
   const code = WHITE_SPACE_CODES[name];
   assert.notEqual(code, undefined, `unknown whiteSpace ${name}`);
+  assert.equal(corpus.whiteSpaceCodes[name], code, `corpus code for ${name}`);
   return code;
 }
 
@@ -272,7 +283,7 @@ test('M389 text-layout-v1 wasm parity vs JS oracle corpus', async (t) => {
       letterSpacing: input.letterSpacing,
       wordSpacing: input.wordSpacing,
       lineHeightPx: corpus.lineHeightPx,
-      whiteSpace: whiteSpaceCode(input.whiteSpace),
+      whiteSpace: whiteSpaceCode(input.whiteSpace, corpus),
       textTransform: 0,
       tabSize: 8,
       flags,

@@ -6966,38 +6966,6 @@ pub(crate) unsafe fn borrow_arena_bytes<'a>(
     unsafe { borrow_arena_slice(ptr, len, what) }
 }
 
-/// 借用共享 Layout 槽内的可变字节切片（`len == 0` 不触碰指针）。
-///
-/// 校验语义与 [`borrow_arena_slice`] 相同（非空、对齐、字节上限、槽窗口），
-/// 但返回 `&mut [u8]` 供 ABI 输出缓冲写入。
-///
-/// # Safety
-/// 调用方保证切片存活期间不扩容 arena，且同一区间不与同时借用的输入切片重叠。
-pub(crate) unsafe fn borrow_arena_bytes_mut<'a>(
-    ptr: *mut u8,
-    len: u32,
-    what: &'static str,
-) -> Result<&'a mut [u8], V2AbiError> {
-    let count = len as usize;
-    if count == 0 {
-        return Ok(&mut []);
-    }
-    if ptr.is_null() {
-        return Err(V2AbiError::NullPointer { what, len: count });
-    }
-    if count > V2_ABI_MAX_BYTES {
-        return Err(V2AbiError::CapacityExceeded {
-            what,
-            requested: count,
-            limit: V2_ABI_MAX_BYTES,
-        });
-    }
-    validate_layout_arena_span(ptr as *const u8, count, 1, what)?;
-    // SAFETY: 已校验非空、字节上限且完整落在 Layout 槽窗口内；调用方保证不扩容且不与
-    // 同时借用的输入区间重叠。
-    Ok(unsafe { std::slice::from_raw_parts_mut(ptr, count) })
-}
-
 /// 直接借用共享 Layout 槽内的一条 `T` 记录（零拷贝，不复制结构体）。
 ///
 /// # Safety

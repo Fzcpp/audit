@@ -187,15 +187,22 @@ exports are gated behind `text-layout-v1 = ["abi-v2"]` (default off; default
 | `air_layout_text_cluster_boundaries(text_ptr, text_len, out_ptr, out_cap, out_count_ptr)` | UAX #29 cluster boundaries (u32 scalar indices, incl. 0 and count) |
 | `air_layout_text_break_opportunities(handle, font_asset_id, text_ptr, text_len, preserve_spaces, out_ptr, out_cap, out_count_ptr)` | sequence-level break opportunities (u32 scalar indices) over the registered FontChain; kinsoku from the primary face's baked FAF1 tables |
 | `air_layout_text_kinsoku_intervals(handle, font_asset_id, kind, out_ptr, out_cap, out_count_ptr)` | baked `(start, end)` u32 pairs; `kind` 0 = prohibit-start / 1 = prohibit-end; `out_cap` in u32 words (2 words per interval), `*out_count_ptr` = interval count |
-| `air_layout_text_measure(handle, font_asset_id, text_ptr, text_len, options_ptr, out_advances_ptr, out_advances_cap, out_count_ptr, out_metrics_ptr)` | per-scalar f32 advances (same-face kern + cluster-tail letter-spacing + word-spacing + tabular-nums equalization) + `V2AbiTextLayoutMetrics` (32 B: ascent/descent/normal line height/line ascent/line box/x-height, NaN = absent) |
+| `air_layout_text_measure(handle, font_asset_id, text_ptr, text_len, options_ptr, out_advances_ptr, out_advances_cap, out_count_ptr, out_metrics_ptr)` | per-scalar f32 advances (same-face kern + cluster-tail letter-spacing + word-spacing + tabular-nums equalization) + `V2AbiTextLayoutMetrics` (32 B: ascent/descent/normal line height/line ascent/line box/x-height, NaN = absent); `V2AbiTextLayoutOptions` 32 B (font/letter/word/line-height, `white_space` = StyleRecord v2 word-80 code, `text_transform` 0 only, `tab_size` ≥ 1, `flags` bit0 kern / bit1 cluster letter-spacing / bit2 tabular-nums) |
 
 Conventions: all pointers are validated against the shared `audit-arena`
 Layout slot window (null → 29, misaligned → 30, out-of-window/stale → 43);
 `out_cap == 0` + null `out_ptr` = query mode (`*out_count_ptr` = total count);
 success writes `min(total, out_cap)` items and the total count; any failure is
-atomic (no output written, count untouched). Strict UTF-8 input (invalid →
-`INVALID_RECORD` 36); `V2AbiTextLayoutOptions.white_space` reuses StyleRecord
-`WHITE_SPACE` codes 0..4; `text_transform` only 0 (none; else `FONT_RUN` 39).
+atomic (no output written, count untouched). Output spans (`out_ptr` /
+`out_count_ptr` / `out_metrics_ptr`) must not overlap each other (overlap →
+`INVALID_RECORD` 36, `what = "text_layout.overlap"`). Strict UTF-8 input
+(invalid → `INVALID_RECORD` 36); `V2AbiTextLayoutOptions.white_space` uses the
+typed StyleRecord v2 word 80 `WHITE_SPACE` codes (`TYPED_STYLE_WHITE_SPACE_KEYWORDS`):
+0 = unset sentinel → Normal (same default as the kernel style path), 1 normal,
+2 nowrap, 3 pre, 4 pre-wrap, 5 pre-line, 6 break-spaces → PreWrap, ≥ 7 →
+`INVALID_RECORD` (so TEXT-1b can pass `words[TYPED_STYLE_WORD_WHITE_SPACE]`
+through without translation); `tab_size` has no sentinel — pass the CSS default
+8, `0` → `INVALID_RECORD`; `text_transform` only 0 (none; else `FONT_RUN` 39).
 
 Parity: `test/air-layout/text-layout-v1-corpus.mjs` builds
 `tests/fixtures/text_layout_v1_font.faf1` + `text_layout_v1_parity_corpus.json`

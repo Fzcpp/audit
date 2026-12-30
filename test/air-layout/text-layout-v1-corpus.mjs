@@ -40,6 +40,20 @@ export const TEXT_LAYOUT_V1_CORPUS_PATH = path.join(
 export const FONT_SIZE_PX = 16;
 export const LINE_HEIGHT_PX = 17;
 
+// typed StyleRecord v2 word 80 `WHITE_SPACE` enum (crates/audit-layout-kernel/src/style.rs
+// TYPED_STYLE_WHITE_SPACE_KEYWORDS, mirrored by src/air-contracts/style-record-v2.mjs
+// `whiteSpace`): index = code, 0 is the unset sentinel. The `text-layout-v1` ABI
+// `V2AbiTextLayoutOptions.white_space` uses these exact codes (0 unset -> Normal,
+// 6 break-spaces -> PreWrap in the kernel text bridge).
+export const WHITE_SPACE_STYLE_CODES = Object.freeze({
+  normal: 1,
+  nowrap: 2,
+  pre: 3,
+  'pre-wrap': 4,
+  'pre-line': 5,
+  'break-spaces': 6,
+});
+
 // Digits carry deliberately uneven advances (max 9.5) so `tabular-nums`
 // equalization is observable (all 0..9 become 9.5).
 const DIGIT_ADVANCES = Object.freeze([9, 7, 8, 9.5, 8, 9, 9, 8.5, 9, 9]);
@@ -301,6 +315,7 @@ export function buildCorpus(fontBytes = buildFontBytes()) {
     fontFixture: 'text_layout_v1_font.faf1',
     fontSizePx: FONT_SIZE_PX,
     lineHeightPx: LINE_HEIGHT_PX,
+    whiteSpaceCodes: { ...WHITE_SPACE_STYLE_CODES },
     kinsoku: {
       start: prohibit.start.map((iv) => [iv.start, iv.end]),
       end: prohibit.end.map((iv) => [iv.start, iv.end]),

@@ -36,6 +36,7 @@ import {
 } from '../../src/air-font/text-layout.mjs';
 import { graphemeClusterBoundaries } from '../../src/air-font/grapheme-break.mjs';
 import { decodeFontAsset } from '../../src/air-font/font-asset.mjs';
+import { STYLE_V2_ENUM } from '../../src/air-contracts/style-record-v2.mjs';
 
 const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
 const CRATE_DIR = path.join(AUDIT_DIR, 'crates', 'audit-layout-kernel');
@@ -84,6 +85,15 @@ test('M389 src/text_layout.rs gates the 5 additive exports behind text-layout-v1
   assert.match(textLayout, /pub const V2_ABI_TEXT_LAYOUT_OPT_CLUSTER_LETTER_SPACING: u32 = 1 << 1;/);
   assert.match(textLayout, /pub const V2_ABI_TEXT_LAYOUT_OPT_TABULAR_NUMERIC: u32 = 1 << 2;/);
   assert.match(textLayout, /assert!\(std::mem::size_of::<V2AbiTextLayoutOptions>\(\) == 32\);/);
+  // white_space option uses typed StyleRecord v2 word 80 codes (0 unset -> Normal,
+  // 1 normal / 2 nowrap / 3 pre / 4 pre-wrap / 5 pre-line / 6 break-spaces -> PreWrap).
+  assert.match(textLayout, /0 \| 1 => Some\(WhiteSpaceMode::Normal\),/);
+  assert.match(textLayout, /2 => Some\(WhiteSpaceMode::Nowrap\),/);
+  assert.match(textLayout, /3 => Some\(WhiteSpaceMode::Pre\),/);
+  assert.match(textLayout, /4 => Some\(WhiteSpaceMode::PreWrap\),/);
+  assert.match(textLayout, /5 => Some\(WhiteSpaceMode::PreLine\),/);
+  assert.match(textLayout, /6 => Some\(WhiteSpaceMode::PreWrap\),/);
+  assert.match(textLayout, /if options\.tab_size == 0 \{/);
   assert.match(textLayout, /assert!\(std::mem::size_of::<V2AbiTextLayoutMetrics>\(\) == 32\);/);
   // The line-break slice reuses the shared kernel helpers (no duplicate tables).
   assert.match(textLayout, /use crate::layout::font_run_bridge::\{/);
@@ -133,6 +143,17 @@ test('M389 committed FAF1 fixture + parity corpus equal a fresh JS-oracle comput
   assert.deepEqual(committed, fresh, 'committed parity corpus must match fresh JS oracle output');
   assert.equal(committed.format, 'text-layout-v1-parity/1');
   assert.equal(committed.fontFixture, 'text_layout_v1_font.faf1');
+  // typed StyleRecord v2 word 80 WHITE_SPACE enum (0 = unset sentinel -> Normal):
+  // the text-layout-v1 ABI white_space option uses these exact codes.
+  assert.deepEqual(committed.whiteSpaceCodes, {
+    normal: 1,
+    nowrap: 2,
+    pre: 3,
+    'pre-wrap': 4,
+    'pre-line': 5,
+    'break-spaces': 6,
+  });
+  assert.deepEqual(committed.whiteSpaceCodes, { ...STYLE_V2_ENUM.whiteSpace });
   assert.ok(committed.graphemeCases.length >= 12);
   assert.ok(committed.breakCases.length >= 40);
   assert.ok(committed.measureCases.length >= 12);

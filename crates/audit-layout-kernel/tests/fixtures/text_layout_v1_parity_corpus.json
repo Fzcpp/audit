@@ -3,6 +3,14 @@
   "fontFixture": "text_layout_v1_font.faf1",
   "fontSizePx": 16,
   "lineHeightPx": 17,
+  "whiteSpaceCodes": {
+    "normal": 1,
+    "nowrap": 2,
+    "pre": 3,
+    "pre-wrap": 4,
+    "pre-line": 5,
+    "break-spaces": 6
+  },
   "kinsoku": {
     "start": [
       [
