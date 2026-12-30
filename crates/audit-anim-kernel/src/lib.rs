@@ -22,7 +22,7 @@
 //!   merged UTF-8 string pool carries `keyframesRef` names and transition
 //!   `propertyId` names. Canonical streams are rejected fail-closed.
 //! - KEY1 keyframes blob (header + KeyframeRow + StopRow + string pool).
-//! - 128-word StyleRecord v2 rows (rev 0/1) and 8-word AnimNodeRow trees.
+//! - 128-word StyleRecord v2 rows (rev 0/1/2) and 8-word AnimNodeRow trees.
 //!
 //! Semantics are ports of the production JS oracle in
 //! `src/air-runtime/render-plan.mjs`:

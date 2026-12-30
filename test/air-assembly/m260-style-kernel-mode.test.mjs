@@ -90,14 +90,9 @@ function buildAssembly({
       ? precompiledRules
       : (mode === 'kernel' ? baked.bytes : baked.table),
     viewport,
-    // M422: the kernel style resolver's sideTablesV2 carry the decoded string
-    // pools (resources/fontFamilies/keyframes/properties), while the host
-    // animation sampler (activated by the default transition registry during
-    // kernel render-plan builds) feeds that container straight into
-    // packUst1SideTables, which rejects the pool fields. These fixtures cover
-    // style/render-plan parity, not transitions, so the transition channel is
-    // disabled; the sampler pool-wrapping gap is tracked separately.
-    transitionRegistry: false,
+    // M435: the default transition registry is active (the M422 pool-field gap
+    // in the host animation sampler was fixed by M419); these fixtures now
+    // exercise the default-transition kernel path end to end.
     ...extra,
   };
   if (unifiedCore !== null) options.unifiedCore = unifiedCore;
@@ -393,7 +388,7 @@ test('M260 default js mode is untouched and kernel mode constructs the facade', 
     const report = view.report();
     assert.equal(report.mode, 'unified-core');
     assert.equal(report.kernelKind, 'adapter');
-    assert.equal(report.schemaRev, 1);
+    assert.equal(report.schemaRev, 2);
     assert.equal(report.includeBaseHideRules, true);
     assert.equal(report.hasContentDelegate, true);
     // M309 facade getters are forwarded as functions; the remaining unsupported
@@ -1030,11 +1025,14 @@ test('M347 style kernel mode: render plan parity vs JS mode (pseudo/flex/grid/ma
   }
 });
 
-test('M347 style kernel mode: extras-only declaration fails closed on the v3 core (no silent drop)', () => {
-  // The v3 core carries the M309 extras-only fail-closed row error: a
-  // declaration the kernel cannot represent (mix-blend-mode) surfaces a typed
-  // STYLE_KERNEL_RESOLVER_NODE_UNSUPPORTED error instead of a silently
-  // defaulted frame.
+test('M435 style kernel mode: extras-only declaration resolves via rev2 extras on the v3 core', () => {
+  // M369 rev2 words 126/127 carry extras-only paint state (mix-blend-mode,
+  // isolation, text-decoration, outline*, percentage radii, text-gradient).
+  // The v3 core's style kernel emits a rev2 row (word 0 = 2, word 126
+  // mixBlendMode multiply code 1) and the M435 anim-kernel rev2 acceptance
+  // lets the default-transition kernel path sample it: the declaration
+  // resolves and renders instead of the pre-rev2 fail-closed
+  // STYLE_KERNEL_RESOLVER_NODE_UNSUPPORTED error.
   const cssTexts = ['.bad { width: 10px; height: 10px; background: #ff0000; mix-blend-mode: multiply; }'];
   const kernel = buildAssembly({
     mode: 'kernel',
@@ -1043,14 +1041,19 @@ test('M347 style kernel mode: extras-only declaration fails closed on the v3 cor
     unifiedCore: makeCoreV3Binding(),
   });
   try {
+    const resolved = kernel.handle.styleResolver.resolveTree(kernel.handle.root, { viewport: DEFAULT_VIEWPORT });
+    assert.equal(resolved.nodeErrors.length, 0, 'no kernel row errors');
+    const badRow = resolved.stylesV2.get(kernel.doc.querySelector('.bad'));
+    assert.ok(badRow instanceof Uint32Array, 'rev2 style row resolved for .bad');
+    assert.equal(badRow[0], 2, 'schema rev 2');
+    assert.equal(badRow[126], 1, 'rev2 extras word 126: mixBlendMode multiply code 1');
+    assert.equal(badRow[127], 0, 'rev2 extras word 127: no text gradient');
     kernel.handle.runtime.handleDirty([{ node: kernel.handle.root, mask: null }]);
     const layout = kernel.handle.runtime.ensureLayoutCurrent();
-    assert.equal(layout.updated, false);
-    assert.equal(layout.reason, 'error');
-    assert.match(String(layout.error), /style kernel resolve produced 1 typed node error/);
+    assert.equal(layout.updated, true);
     const frame = kernel.handle.renderFrame(16);
-    assert.equal(frame.rendered, false);
-    assert.equal(frame.code, 'STYLE_KERNEL_RESOLVER_NODE_UNSUPPORTED');
+    assert.equal(frame.rendered, true);
+    assert.equal(frame.instanceCount, 1);
   } finally {
     kernel.handle.dispose();
   }

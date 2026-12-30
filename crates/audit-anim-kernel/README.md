@@ -146,9 +146,20 @@ rejects flag bits 2/3 as unknown.
 
 Committed dist provenance: `dist/audit_anim_kernel.wasm` 15 exports
 (12 functions + `memory` / `__data_end` / `__heap_base`), 0 imports,
-469,859 B, sha256
+470,077 B, sha256
+`ab73945be05c03c8d318a10cfef3b21d56f8eddb1c5653fdaa49e90eca0dbc28`
+(M435 rebuild accepting StyleRecord v2 schema rev 2 rows: words 126/127
+extras payload validated against the rev2 known mask `0xFFFFF` + enum ranges
++ textGradient presence bit, rev1/rev2 word 125 rule kept, `output.rs`
+recomputes word 125 for `schema_rev >= 1`; built in-place from worktree
+wt-435 with two fresh `CARGO_TARGET_DIR`s producing identical bytes; export
+surface 15 exports / 12 functions / 0 imports unchanged; M435 also
+deterministically rebuilt `crates/audit-core/dist-v2` (2,358,756 B),
+`dist-v3` (2,404,605 B), `dist-v4` (2,439,332 B) and `dist-v5` (2,597,230 B)
+with the frozen 12-function `air_anim_*` surface; previous M295 rebuild
+provenance: 469,859 B, sha256
 `7791d3115b210e8a518fc494d97ee67dde31dd35948e6e301ad61b69ccca5f89`
-(M295 rebuild adding the M272 `contract.rs` path include required by the
+(adding the M272 `contract.rs` path include required by the
 M272 `values.rs` `crate::contract::*` alignment/vertical-align keyword
 checks; built in-place from worktree wt-295 with two fresh
 `CARGO_TARGET_DIR`s producing identical bytes; export surface 15 exports /

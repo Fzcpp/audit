@@ -1,6 +1,12 @@
 // M419 S3b-B1: host-animation-sampler accepts kernel-decoded style side tables
 // (12 typed tables + decoded string pools) without rejecting pool fields.
 //
+// M435: StyleRecord v2 rev2 rows (extras words 126/127) sampled through the
+// default transition registry in kernel render-plan mode. Before M435 the anim
+// kernel rejected schema rev 2 with status 6 (INVALID_STYLE_ROWS), so any rev2
+// row (text-decoration: underline, mix-blend-mode: multiply, ...) failed
+// renderFrame(16) with HOST_SAMPLER_KERNEL.
+//
 // Regression coverage:
 //   - plain 12-array side tables (JS resolver shape) keep working;
 //   - kernel-decoded containers carrying string pools (resources /
@@ -8,7 +14,9 @@
 //     produce the same sample contract as the plain container;
 //   - the explicit `{ tables, stringPools }` wrapper form stays equivalent;
 //   - partially-pooled containers are accepted;
-//   - malformed containers (no tables) still fail closed.
+//   - malformed containers (no tables) still fail closed;
+//   - a rev2 style row + default transition registry renders a kernel-mode
+//     frame (anim kernel accepts schema rev 2 and preserves words 126/127).
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -17,8 +25,17 @@ import { readFileSync } from 'node:fs';
 import { SIDE_TABLE_KIND } from '../../src/air-contracts/style-side-tables-core.mjs';
 import { createAnimKernelAdapter } from '../../src/air-runtime/anim-kernel-adapter.mjs';
 import { createHostAnimationSampler } from '../../src/air-runtime/host-animation-sampler.mjs';
+import { createAir1RuntimeAssembly } from '../../src/air-assembly/assembly.mjs';
+
+// The air-runtime source-scan gate restricts static test imports to node: and
+// ../../src/<module>/ specifiers, so the offline rule baker and the mock GL /
+// platform builders are loaded through dynamic import() (same pattern as
+// paint-settled-multiline-frames-m1441.test.mjs).
+const { bakeCssTextsToPrecompiledTable } = await import('../../tools/air-compiler/bake-rules.mjs');
+const { createFakePlatform, createMockGL2 } = await import('../air-assembly/helpers.mjs');
 
 const V3_WASM = new Uint8Array(readFileSync(new URL('../../crates/audit-core/dist-v3/audit_core.wasm', import.meta.url)));
+const V4_WASM = new Uint8Array(readFileSync(new URL('../../crates/audit-core/dist-v4/audit_core.wasm', import.meta.url)));
 
 function instantiate(bytes) {
   const instance = new WebAssembly.Instance(new WebAssembly.Module(bytes), {});
@@ -126,4 +143,43 @@ test('M419 malformed side tables still fail closed', () => {
       },
     );
   });
+});
+
+test('M435 rev2 style row + default transition registry renders a kernel-mode frame', () => {
+  const core = instantiate(V4_WASM);
+  const viewport = { width: 800, height: 600, dpr: 1 };
+  const gl = createMockGL2({});
+  const platform = createFakePlatform({ gl, viewport });
+  const cssTexts = [
+    '.rev2 { width: 40px; height: 20px; background: #ff0000; text-decoration: underline; mix-blend-mode: multiply; }',
+  ];
+  const baked = bakeCssTextsToPrecompiledTable(cssTexts);
+  const handle = createAir1RuntimeAssembly({
+    platform,
+    html: '<div class="rev2"></div>',
+    precompiledRules: baked.bytes,
+    viewport,
+    unifiedCore: core,
+    styleKernelMode: 'kernel',
+  });
+  try {
+    // Default transition registry stays active (no transitionRegistry: false):
+    // the host sampler runs with TRANSITIONS on every kernel plan build.
+    assert.equal(handle.transitionRegistry !== null && typeof handle.transitionRegistry === 'object', true);
+    const resolved = handle.styleResolver.resolveTree(handle.root, { viewport });
+    assert.equal(resolved.nodeErrors.length, 0, 'no kernel style row errors');
+    const row = resolved.stylesV2.get(handle.doc.querySelector('.rev2'));
+    assert.ok(row instanceof Uint32Array, 'style row resolved for .rev2');
+    assert.equal(row[0], 2, 'style kernel emits schema rev 2');
+    // rev2 word 126: mixBlendMode multiply (1) | textDecoration underline (1 << 7).
+    assert.equal(row[126], 1 | (1 << 7), 'rev2 extras flags preserved');
+    assert.equal(row[127], 0, 'no text gradient ref');
+    handle.runtime.handleDirty([{ node: handle.root, mask: null }]);
+    assert.equal(handle.runtime.ensureLayoutCurrent().updated, true);
+    const frame = handle.renderFrame(16);
+    assert.equal(frame.rendered, true, frame.error ? String(frame.error) : 'frame rendered');
+    assert.equal(frame.instanceCount, 1);
+  } finally {
+    handle.dispose();
+  }
 });
