@@ -47,10 +47,10 @@
 //   （game.json/project.config.json/game.js/wx-build.marker.json/games/** /
 //   audit-engine/** / shared/** 及 audit-wasm/** 非规范 wasm）冲突的保留目标。
 // - 构建完成后以 fail 级语义调用 wx-package-gate（runPackageGate）核验产物：
-//   主包 ≤4 MiB（3.8 MiB 警戒）、普通/独立分包 ≤4 MiB（audit 工程预算）、总包
-//   ≤30 MiB、audit wasm 位于 audit-wasm 子包规范路径且尺寸/清单 sha 匹配、legacy
-//   typora layout_kernel.wasm 禁止、FontAsset 仅分包；任一失败非零退出（绝不 warn
-//   放行）。包体门阈值（DEFAULT_LIMITS）永不在此放宽。
+//   主包 ≤4 MiB（3.8 MiB 警戒）、独立分包 ≤4 MiB、普通分包无自设上限（仅总包
+//   ≤30 MiB 约束，ADR-029）、audit wasm 位于 audit-wasm 子包规范路径且尺寸/清单
+//   sha 匹配、legacy typora layout_kernel.wasm 禁止、FontAsset 仅分包；任一失败
+//   非零退出（绝不 warn 放行）。包体门阈值（DEFAULT_LIMITS）永不在此放宽。
 //
 // 产物默认写 out/wx-build/（gitignored，见 audit/.gitignore）。
 // 证据层级：L1-static-file-bytes-only（package-gate 口径）——仅证明字节归属与
@@ -236,7 +236,6 @@ const AUDIT_CORE_DESTS_LOWER = new Set([
   WX_ENTRY_AUDIT_CORE_WASM_PATHS.coreBr.toLowerCase(),
 ]);
 const AUDIT_CORE_ALLOWED_EXPORTS = new Set(AUDIT_CORE_EXPORTS);
-const AUDIT_CORE_REQUIRED_SET = new Set(AUDIT_CORE_REQUIRED_EXPORTS);
 
 export const EXIT_OK = 0;
 export const EXIT_BUILD_FAILED = 1;

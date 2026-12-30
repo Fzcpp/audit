@@ -97,7 +97,7 @@ export function usageText() {
     '  independent sub <= 4,194,304 B (4 MiB, official)',
     '  normal sub      uncapped (official: no per-package limit; only total 30 MiB binds, ADR-029)',
     '',
-    'Audit wasm placement (M1460/M1491/M186/M196/M223, fail-closed when enabled):',
+    'Audit wasm placement (M1460/M1491/M186/M196/M223/M232/M256, fail-closed when enabled):',
     '  Auto-enabled when the package or manifest carries an audit wasm entry',
     '  (audit-wasm/audit_core.wasm, audit-wasm/audit_core.wasm.br);',
     '  --require-audit-wasm forces it for any package.',

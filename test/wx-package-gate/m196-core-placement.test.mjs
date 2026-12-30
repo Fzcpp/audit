@@ -88,7 +88,7 @@ function goodCoreFiles(core, coreBr) {
 }
 
 // Minimal valid wasm carrying exactly the required unified-core export surface
-// (109 empty functions + memory) plus an opaque custom section padding it over
+// (172 empty functions + memory) plus an opaque custom section padding it over
 // the 50,000 B floor. Used to exercise the .br twin-mismatch path without
 // needing a second 1.5 MB build.
 function uleb(n) {
@@ -122,8 +122,8 @@ function slebSigned(n) {
   }
   return out;
 }
-function buildMinimalCoreSurfaceWasm(padToBytes, { abi = 3, caps = 0x1ffe } = {}) {
-  const fnNames = [...AUDIT_CORE_NAMESPACE_EXPORTS, 'air_core_abi_version', 'air_core_capabilities'];
+function buildMinimalCoreSurfaceWasm(padToBytes, { abi = 3, caps = 0x1ffe, extraExports = [] } = {}) {
+  const fnNames = [...AUDIT_CORE_NAMESPACE_EXPORTS, 'air_core_abi_version', 'air_core_capabilities', ...extraExports];
   const fnIndex = (name) => fnNames.indexOf(name);
   const abiIdx = fnIndex('air_core_abi_version');
   const capsIdx = fnIndex('air_core_capabilities');
@@ -707,14 +707,41 @@ test('M232/M256 core final-form ABI/capability probe rejects wrong ABI version a
   assert.equal(unknownBits.pass, false);
   assert.equal(unknownBits.code, 'AUDIT_WASM_FINAL_FORM_CAPABILITY_INVALID');
 
-  // Gate-level: a package carrying a wrong-ABI core fails closed.
-  const wrongAbiCore = buildMinimalCoreSurfaceWasm(AUDIT_WASM_MIN_BYTES + 10000, { abi: 1 });
-  const gate = evaluateWxPackageSizes(inspectWxPackageFiles([
+  // Unknown exports outside the pinned ABI v3 surface fail closed.
+  const unknownExportCore = buildMinimalCoreSurfaceWasm(AUDIT_WASM_MIN_BYTES + 1000, { extraExports: ['rogue_export'] });
+  const unknownExportVerdict = validateWasmModuleFinalForm(unknownExportCore, AUDIT_WASM_FINAL_FORM.core);
+  assert.equal(unknownExportVerdict.pass, false);
+  assert.equal(unknownExportVerdict.code, 'AUDIT_WASM_FINAL_FORM_UNEXPECTED_EXPORTS');
+
+  // Gate-level: packages carrying an old-ABI, old-v2-caps or unknown-export core fail closed.
+  for (const wrongVersion of [1, 2]) {
+    const wrongAbiCore = buildMinimalCoreSurfaceWasm(AUDIT_WASM_MIN_BYTES + 10000, { abi: wrongVersion });
+    const gate = evaluateWxPackageSizes(inspectWxPackageFiles([
+      { path: 'game.js', bytes: 100 },
+      { path: 'game.json', bytes: 50 },
+      { path: CORE_PATH, bytes: wrongAbiCore.length, bytesContent: wrongAbiCore },
+      { path: 'audit-wasm/game.js', bytes: 133 },
+    ], { manifest: MANIFEST }), { requireAuditWasm: true });
+    assert.equal(gate.pass, false);
+    assert.ok(gate.failures.some((f) => f.code === 'AUDIT_WASM_FINAL_FORM_ABI_VERSION_MISMATCH' && f.name === 'core'));
+  }
+
+  const v2CapsCore = buildMinimalCoreSurfaceWasm(AUDIT_WASM_MIN_BYTES + 10000, { caps: 0xffe });
+  const v2CapsGate = evaluateWxPackageSizes(inspectWxPackageFiles([
     { path: 'game.js', bytes: 100 },
     { path: 'game.json', bytes: 50 },
-    { path: CORE_PATH, bytes: wrongAbiCore.length, bytesContent: wrongAbiCore },
+    { path: CORE_PATH, bytes: v2CapsCore.length, bytesContent: v2CapsCore },
     { path: 'audit-wasm/game.js', bytes: 133 },
   ], { manifest: MANIFEST }), { requireAuditWasm: true });
-  assert.equal(gate.pass, false);
-  assert.ok(gate.failures.some((f) => f.code === 'AUDIT_WASM_FINAL_FORM_ABI_VERSION_MISMATCH' && f.name === 'core'));
+  assert.equal(v2CapsGate.pass, false);
+  assert.ok(v2CapsGate.failures.some((f) => f.code === 'AUDIT_WASM_FINAL_FORM_CAPABILITY_MISSING' && f.name === 'core'));
+
+  const unknownExportGate = evaluateWxPackageSizes(inspectWxPackageFiles([
+    { path: 'game.js', bytes: 100 },
+    { path: 'game.json', bytes: 50 },
+    { path: CORE_PATH, bytes: unknownExportCore.length, bytesContent: unknownExportCore },
+    { path: 'audit-wasm/game.js', bytes: 133 },
+  ], { manifest: MANIFEST }), { requireAuditWasm: true });
+  assert.equal(unknownExportGate.pass, false);
+  assert.ok(unknownExportGate.failures.some((f) => f.code === 'AUDIT_WASM_FINAL_FORM_UNEXPECTED_EXPORTS' && f.name === 'core'));
 });
