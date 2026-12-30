@@ -383,7 +383,16 @@ test('M182 UST1 decoder fails closed on canonical streams and unreferenced strin
     'utf8',
   ));
   const goldenBytes = Buffer.from(golden.ust1.nonCanonical.base64, 'base64');
-  expectUst1Invalid(() => decodeUst1SideTables(new Uint8Array(goldenBytes)), /gridTracks/);
+  // M249 made the bridge accept M236 gridTracks/5-pool streams, so the
+  // former `/gridTracks/` rejection is stale: the golden stream now decodes
+  // with its gridTracks table preserved (M272 reconciled stale expectation).
+  const goldenDecoded = decodeUst1SideTables(new Uint8Array(goldenBytes));
+  assert.ok(goldenDecoded.gridTracks.length > 0, 'M249 bridge accepts the golden gridTracks stream');
+  assert.equal(
+    goldenDecoded.gridTracks.length,
+    decodeUst1(new Uint8Array(goldenBytes)).tables.gridTracks.length,
+    'decoded gridTracks row count matches the raw UST1 codec',
+  );
 });
 
 test('M182 UST1 decoder rejects fontChainId, flexBasis edge cases and malformed streams', () => {

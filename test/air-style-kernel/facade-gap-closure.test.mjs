@@ -1,0 +1,1090 @@
+/**
+ * M272 kernel-side gap closure (existing StyleRecord v2 words + existing UST1
+ * side tables, frozen export surface):
+ *   - order words 65/66, align-content word 70, aspect-ratio words 73/74 and
+ *     vertical-align keyword word 85 match the JS layout-bridge oracle;
+ *   - auto-margin markers stay in the margin unit words (U2_AUTO) with JS
+ *     `getMarginAuto` parity (shorthand, inherit, initial, var(), !important,
+ *     invalid declarations and pseudo-element inheritance);
+ *   - structured getter data is reconstructable from existing outputs:
+ *     getGridStyle, getBackgroundLayers, getStyleShadows, getAnimationStyle,
+ *     getTextStyle and the representable computedBox subset.
+ */
+
+import test from 'node:test';
+import assert from 'node:assert/strict';
+
+import { StyleResolver } from '../../src/air-style/resolver.mjs';
+import { parseSelectorList } from '../../src/air-style/selector.mjs';
+import { encodePrecompiledRules, decodePrecompiledRules } from '../../tools/air-compiler/precompiled-rules.mjs';
+import { createResolverLayoutHooks } from '../../src/air-assembly/layout-options.mjs';
+import {
+  STYLE_V2_ENUM,
+  STYLE_V2_KIND,
+  STYLE_V2_REV1_WORD,
+  STYLE_V2_UNIT,
+  STYLE_V2_WORD,
+} from '../../src/air-contracts/style-record-v2.mjs';
+import { SIDE_V2_GRID_AXIS, SIDE_V2_GRID_AUTO_FLOW, SIDE_TABLE_REF_WORD } from '../../src/air-contracts/style-side-tables-core.mjs';
+import { normalizePseudoElement } from '../../src/air-style/selector.mjs';
+import {
+  STYLE_V2_PAINT_WORD,
+  createStyleRecordV2EmitContext,
+  emitStyleRecordV2ForNode,
+} from '../../src/air-style/style-record-v2-emit.mjs';
+import { doc, el } from '../air-style/helpers.mjs';
+import { encodeTree, elementNodeIndices, pseudoNodeIndices } from './tree-encode.mjs';
+import { runKernel } from './wasm.mjs';
+import {
+  ALIGNMENT_KEYWORD_BY_CODE,
+  TEXT_ALIGN_KEYWORD_BY_CODE,
+  VERTICAL_ALIGN_KEYWORD_BY_CODE,
+  WHITE_SPACE_KEYWORD_BY_CODE,
+  applyGapWords,
+  cleanCssKeyword,
+  expectedGapWordsFromEffective,
+  f32FromBits,
+  parseAspectRatioRatio,
+} from './gap-oracle.mjs';
+
+const VIEWPORT = Object.freeze({ width: 1000, height: 800 });
+const PSEUDO_STATES = (node) => node.__pseudoStates || [];
+
+function rulesToApr1(rules) {
+  return encodePrecompiledRules({
+    version: 1,
+    rules: rules.map((rule, index) => {
+      const ast = parseSelectorList(rule.selector);
+      return {
+        selector: ast,
+        declarations: Object.entries(rule.declarations).map(([prop, value]) => ({
+          prop,
+          value: String(value),
+          important: false,
+        })),
+        media: rule.media === undefined ? null : rule.media,
+        specificity: ast.specificity,
+        order: index,
+      };
+    }),
+  });
+}
+
+function f32RoundDeep(value) {
+  if (typeof value === 'number') {
+    const rounded = Math.fround(value);
+    return rounded === 0 ? 0 : rounded;
+  }
+  if (Array.isArray(value)) return value.map(f32RoundDeep);
+  if (value && typeof value === 'object') {
+    const out = {};
+    for (const key of Object.keys(value)) out[key] = f32RoundDeep(value[key]);
+    return out;
+  }
+  return value;
+}
+
+function setupJs(rulesBytes, root) {
+  const decoded = decodePrecompiledRules(rulesBytes);
+  const resolver = new StyleResolver();
+  resolver.setRules(decoded.rules);
+  resolver.resolveTree(root, { viewport: VIEWPORT, pseudoStates: PSEUDO_STATES });
+  return resolver;
+}
+
+function indexByClass(root) {
+  const map = new Map();
+  for (const { node, index } of elementNodeIndices(root)) {
+    map.set(String(node.className || ''), index);
+  }
+  return map;
+}
+
+function jsEmissiveRecord(resolver, node, context) {
+  const words = emitStyleRecordV2ForNode(resolver, node, {
+    viewport: VIEWPORT,
+    pseudoStates: PSEUDO_STATES,
+    context,
+  });
+  const entry = resolver._lookupSideEntry(node);
+  applyGapWords(words, entry && entry.effective);
+  return words;
+}
+
+const GAP_RULES = [
+  { selector: '.order-pos', declarations: { order: '3' } },
+  { selector: '.order-neg', declarations: { order: '-2' } },
+  { selector: '.order-float', declarations: { order: '2.9' } },
+  { selector: '.order-imp', declarations: { order: '1 !important', 'order-x': 'ignored' } },
+  { selector: '.align-center', declarations: { 'align-content': 'center' } },
+  { selector: '.align-space', declarations: { 'align-content': 'space-between' } },
+  { selector: '.align-flex-end', declarations: { 'align-content': 'flex-end' } },
+  { selector: '.align-self-center', declarations: { 'align-self': 'center' } },
+  { selector: '.align-self-auto', declarations: { 'align-self': 'auto' } },
+  { selector: '.ar-slash', declarations: { 'aspect-ratio': '16 / 9' } },
+  { selector: '.ar-number', declarations: { 'aspect-ratio': '2' } },
+  { selector: '.ar-and', declarations: { 'aspect-ratio': 'auto && 3 / 4' } },
+  { selector: '.ar-auto', declarations: { 'aspect-ratio': 'auto' } },
+  { selector: '.ar-zero', declarations: { 'aspect-ratio': '16 / 0' } },
+  { selector: '.ar-neg', declarations: { 'aspect-ratio': '-1' } },
+  { selector: '.ar-bad', declarations: { 'aspect-ratio': 'bogus' } },
+  { selector: '.va-baseline', declarations: { 'vertical-align': 'baseline' } },
+  { selector: '.va-middle', declarations: { 'vertical-align': 'middle' } },
+  { selector: '.va-top', declarations: { 'vertical-align': 'top' } },
+  { selector: '.va-bottom', declarations: { 'vertical-align': 'bottom' } },
+  { selector: '.va-text-top', declarations: { 'vertical-align': 'text-top' } },
+  { selector: '.va-text-bottom', declarations: { 'vertical-align': 'text-bottom' } },
+  { selector: '.va-sub', declarations: { 'vertical-align': 'sub' } },
+  { selector: '.va-super', declarations: { 'vertical-align': 'super' } },
+  { selector: '.va-px', declarations: { 'vertical-align': '2px' } },
+  { selector: '.va-pct', declarations: { 'vertical-align': '-10%' } },
+  { selector: '.va-em', declarations: { 'vertical-align': '0.5em' } },
+  { selector: '.va-vw', declarations: { 'vertical-align': '2vw' } },
+  { selector: '.va-zero', declarations: { 'vertical-align': '0' } },
+  { selector: '.va-bad', declarations: { 'vertical-align': 'bogus' } },
+  { selector: '.va-ch', declarations: { 'vertical-align': '2ch' } },
+  { selector: '.va-calc', declarations: { 'vertical-align': 'calc(1px + 1px)' } },
+  { selector: '.va-parent', declarations: { 'vertical-align': 'middle' } },
+  { selector: '.va-inherit', declarations: { 'vertical-align': 'inherit' } },
+  { selector: '.flex-all', declarations: { 'align-self': 'end', 'align-content': 'space-around', order: '5' } },
+];
+
+function gapTree() {
+  const parent = el('div', { className: 'va-parent' });
+  const child = el('div', { className: 'va-inherit' });
+  parent.childNodes.push(child);
+  child.parentNode = parent;
+  const topLevel = GAP_RULES.map((rule) => el('div', { className: rule.selector.slice(1) }));
+  return doc([...topLevel, parent]);
+}
+
+function reconstructFlex(row) {
+  const out = {};
+  const alignSelfCode = row[STYLE_V2_WORD.ALIGN_SELF] >>> 0;
+  if (alignSelfCode !== 0 && alignSelfCode !== STYLE_V2_ENUM.alignment.auto) {
+    out.alignSelf = ALIGNMENT_KEYWORD_BY_CODE[alignSelfCode];
+  }
+  const alignContentCode = row[STYLE_V2_WORD.ALIGN_CONTENT] >>> 0;
+  if (alignContentCode !== 0) out.alignContent = ALIGNMENT_KEYWORD_BY_CODE[alignContentCode];
+  if ((row[STYLE_V2_WORD.ORDER_KIND] >>> 0) === STYLE_V2_KIND.order.integer) {
+    out.order = row[STYLE_V2_WORD.ORDER_VALUE] | 0;
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+const VERTICAL_ALIGN_UNIT_BY_CODE = Object.freeze({ 1: 'px', 2: '%', 3: 'em', 4: 'rem', 5: 'vw', 6: 'vh' });
+
+function normalizeVerticalAlignAnswer(raw) {
+  if (raw === null || raw === undefined) return null;
+  if (typeof raw !== 'string') return null;
+  const keyword = cleanCssKeyword(raw);
+  if (keyword === undefined) return null;
+  const code = STYLE_V2_ENUM.verticalAlign[keyword];
+  if (code !== undefined) return { kind: 'keyword', keyword };
+  if (/^[+-]?0+(?:\.0*)?$/.test(keyword)) return { kind: 'numeric', unit: 1, value: 0 };
+  const match = /^([+-]?(?:\d+\.?\d*|\.\d+))(px|%|em|rem|vw|vh)$/.exec(keyword);
+  if (!match) return null;
+  const unitCode = { px: 1, '%': 2, em: 3, rem: 4, vw: 5, vh: 6 }[match[2]];
+  const value = Math.fround(Number(match[1]));
+  return { kind: 'numeric', unit: unitCode, value: value === 0 ? 0 : value };
+}
+
+function reconstructVerticalAlign(row) {
+  const keywordCode = row[STYLE_V2_WORD.VERTICAL_ALIGN] >>> 0;
+  if (keywordCode !== 0) {
+    const keyword = VERTICAL_ALIGN_KEYWORD_BY_CODE[keywordCode];
+    return keyword === undefined ? null : { kind: 'keyword', keyword };
+  }
+  const unit = row[STYLE_V2_REV1_WORD.VERTICAL_ALIGN_UNIT] >>> 0;
+  if (unit === 0) return null;
+  const value = f32FromBits(row[STYLE_V2_REV1_WORD.VERTICAL_ALIGN_VALUE]);
+  return { kind: 'numeric', unit, value: value === 0 ? 0 : value };
+}
+
+test('M272 gap words match the JS layout-bridge oracle and keep all other record words at JS-emitter parity', async () => {
+  const rulesBytes = rulesToApr1(GAP_RULES);
+  const root = gapTree();
+  const resolver = setupJs(rulesBytes, root);
+  const hooks = createResolverLayoutHooks(resolver, { viewport: VIEWPORT });
+  const indexed = elementNodeIndices(root);
+  const treeBytes = encodeTree(root, { viewport: VIEWPORT, schemaRev: 1 });
+  const run = await runKernel(rulesBytes, treeBytes);
+  assert.equal(run.status, 0);
+  assert.equal(run.treeStatus, 0);
+
+  const context = createStyleRecordV2EmitContext({ viewport: VIEWPORT });
+  const byClass = indexByClass(root);
+  for (const { node, index } of indexed) {
+    const className = String(node.className || '');
+    assert.equal(run.errors[index], 0, `${className} row error`);
+    const entry = resolver._lookupSideEntry(node);
+    const effective = entry.effective;
+    const expectedGap = expectedGapWordsFromEffective(effective);
+    const row = run.records[index];
+    assert.equal(row[STYLE_V2_WORD.ORDER_KIND] >>> 0, expectedGap.orderKind, `${className} order kind`);
+    assert.equal(row[STYLE_V2_WORD.ORDER_VALUE] >>> 0, expectedGap.orderValue, `${className} order value`);
+    assert.equal(row[STYLE_V2_WORD.ALIGN_CONTENT] >>> 0, expectedGap.alignContent, `${className} align-content`);
+    assert.equal(row[STYLE_V2_WORD.ASPECT_RATIO_KIND] >>> 0, expectedGap.aspectRatioKind, `${className} aspect kind`);
+    assert.equal(row[STYLE_V2_WORD.ASPECT_RATIO_VALUE] >>> 0, expectedGap.aspectRatioValue, `${className} aspect value`);
+    assert.equal(row[STYLE_V2_WORD.VERTICAL_ALIGN] >>> 0, expectedGap.verticalAlignKeyword, `${className} vertical-align keyword`);
+
+    // Full-record parity against the JS emitter with the gap-word oracle overlay.
+    const jsWords = jsEmissiveRecord(resolver, node, context);
+    assert.deepEqual(Array.from(row), Array.from(jsWords), `${className} full record parity`);
+
+    // Structured consumer oracle: layout-options hooks (M926/M1057 bypasses).
+    assert.deepEqual(reconstructFlex(row), hooks.getFlexStyle(node), `${className} getFlexStyle reconstruction`);
+    const flex = reconstructFlex(row) || {};
+    assert.equal(flex.alignSelf, hooks.getAlignSelf(node), `${className} getAlignSelf reconstruction`);
+    assert.equal(flex.alignContent, hooks.getAlignContent(node), `${className} getAlignContent reconstruction`);
+    assert.equal(flex.order, hooks.getFlexOrder(node), `${className} getFlexOrder reconstruction`);
+
+    const ratioRaw = hooks.getAspectRatio(node);
+    if (ratioRaw === undefined) {
+      assert.equal(row[STYLE_V2_WORD.ASPECT_RATIO_KIND] >>> 0, 0, `${className} no aspect ratio`);
+    } else {
+      const ratio = parseAspectRatioRatio(ratioRaw);
+      if (ratio !== null) {
+        assert.equal(row[STYLE_V2_WORD.ASPECT_RATIO_KIND] >>> 0, 1, `${className} ratio kind`);
+        assert.equal(
+          f32FromBits(row[STYLE_V2_WORD.ASPECT_RATIO_VALUE]),
+          Math.fround(ratio),
+          `${className} ratio value`,
+        );
+      }
+    }
+
+    const vaRaw = effective.get('vertical-align');
+    const vaKeyword = typeof vaRaw === 'string' ? cleanCssKeyword(vaRaw) : undefined;
+    if (vaKeyword === 'sub' || vaKeyword === 'super') {
+      // Kernel word 85 carries all 8 layout keywords; the JS layout-options
+      // vertical-align normalizer only lists 6 and drops sub/super.
+      assert.equal(hooks.getVerticalAlign(node), undefined, `${className} JS wide keyword drop`);
+    } else {
+      assert.deepEqual(
+        reconstructVerticalAlign(row),
+        normalizeVerticalAlignAnswer(hooks.getVerticalAlign(node)),
+        `${className} getVerticalAlign reconstruction`,
+      );
+    }
+  }
+
+  // Spot checks independent from the JS oracle: explicit inherit keyword and
+  // numeric vertical-align remain on rev1 words while keyword stays on word 85.
+  const vaMiddle = run.records[byClass.get('va-middle')];
+  assert.equal(vaMiddle[STYLE_V2_WORD.VERTICAL_ALIGN], 2, 'middle keyword code');
+  assert.equal(vaMiddle[STYLE_V2_REV1_WORD.VERTICAL_ALIGN_UNIT], 0, 'keyword leaves rev1 unit unset');
+  assert.equal(vaMiddle[STYLE_V2_REV1_WORD.VERTICAL_ALIGN_VALUE], 0, 'keyword leaves rev1 value unset');
+  const vaSub = run.records[byClass.get('va-sub')];
+  assert.equal(vaSub[STYLE_V2_WORD.VERTICAL_ALIGN], 7, 'sub keyword code');
+  const vaPx = run.records[byClass.get('va-px')];
+  assert.equal(vaPx[STYLE_V2_WORD.VERTICAL_ALIGN], 0, 'numeric vertical-align stays off word 85');
+  assert.equal(vaPx[STYLE_V2_REV1_WORD.VERTICAL_ALIGN_UNIT], 1, 'numeric unit px');
+  assert.equal(vaPx[STYLE_V2_REV1_WORD.VERTICAL_ALIGN_VALUE], 0x40000000, '2px bits');
+  assert.equal(run.records[byClass.get('va-inherit')][STYLE_V2_WORD.VERTICAL_ALIGN], 2, 'vertical-align inherit copies parent middle keyword');
+  const orderNeg = run.records[byClass.get('order-neg')];
+  assert.equal(orderNeg[STYLE_V2_WORD.ORDER_KIND] >>> 0, 1, 'negative order kind integer');
+  assert.equal(orderNeg[STYLE_V2_WORD.ORDER_VALUE] | 0, -2, 'negative order value');
+  const arAnd = run.records[byClass.get('ar-and')];
+  assert.equal(arAnd[STYLE_V2_WORD.ASPECT_RATIO_KIND] >>> 0, 1);
+  assert.equal(f32FromBits(arAnd[STYLE_V2_WORD.ASPECT_RATIO_VALUE]), 0.75, 'auto && 3 / 4 ratio');
+  assert.equal(run.records[byClass.get('flex-all')][STYLE_V2_WORD.ALIGN_CONTENT], STYLE_V2_ENUM.alignment['space-around']);
+});
+
+test('M272 gap words are identical in rev0/rev1 trees; invalid/non-representable inputs stay fail-closed', async () => {
+  const rulesBytes = rulesToApr1(GAP_RULES);
+  const root = gapTree();
+  const rev0 = await runKernel(rulesBytes, encodeTree(root, { viewport: VIEWPORT }));
+  const rev1 = await runKernel(rulesBytes, encodeTree(root, { viewport: VIEWPORT, schemaRev: 1 }));
+  assert.equal(rev0.status, 0);
+  assert.equal(rev1.status, 0);
+  assert.deepEqual(rev0.errors, rev1.errors);
+  assert.deepEqual(Array.from(rev0.sideBytes), Array.from(rev1.sideBytes), 'gap words do not change side tables');
+  for (let i = 0; i < rev0.records.length; i += 1) {
+    for (let word = 1; word < 120; word += 1) {
+      assert.equal(rev1.records[i][word], rev0.records[i][word], `word ${word} identical across revs on row ${i}`);
+    }
+  }
+
+  const byClass = indexByClass(root);
+  const expectZero = (className, words) => {
+    const row = rev1.records[byClass.get(className)];
+    for (const word of words) {
+      assert.equal(row[word] >>> 0, 0, `${className} word ${word} must stay unset`);
+    }
+  };
+  // align-self: auto maps to the V2 alignment enum code 9 (same as the JS
+  // emitter's gridStyle default); align-content stays unset.
+  expectZero('align-self-auto', [STYLE_V2_WORD.ALIGN_CONTENT]);
+  expectZero('ar-auto', [STYLE_V2_WORD.ASPECT_RATIO_KIND, STYLE_V2_WORD.ASPECT_RATIO_VALUE]);
+  expectZero('ar-zero', [STYLE_V2_WORD.ASPECT_RATIO_KIND, STYLE_V2_WORD.ASPECT_RATIO_VALUE]);
+  expectZero('ar-neg', [STYLE_V2_WORD.ASPECT_RATIO_KIND, STYLE_V2_WORD.ASPECT_RATIO_VALUE]);
+  expectZero('ar-bad', [STYLE_V2_WORD.ASPECT_RATIO_KIND, STYLE_V2_WORD.ASPECT_RATIO_VALUE]);
+  expectZero('va-bad', [STYLE_V2_WORD.VERTICAL_ALIGN, STYLE_V2_REV1_WORD.VERTICAL_ALIGN_UNIT, STYLE_V2_REV1_WORD.VERTICAL_ALIGN_VALUE]);
+  expectZero('va-ch', [STYLE_V2_WORD.VERTICAL_ALIGN, STYLE_V2_REV1_WORD.VERTICAL_ALIGN_UNIT, STYLE_V2_REV1_WORD.VERTICAL_ALIGN_VALUE]);
+  expectZero('va-calc', [STYLE_V2_WORD.VERTICAL_ALIGN, STYLE_V2_REV1_WORD.VERTICAL_ALIGN_UNIT, STYLE_V2_REV1_WORD.VERTICAL_ALIGN_VALUE]);
+
+  // Grid alignment keywords outside the V2 enum are non-representable and
+  // fail closed with row error 1 (matching the JS emitter RangeError),
+  // while a representable grid alignment still maps its words.
+  const gridRules = rulesToApr1([
+    { selector: '.grid-baseline', declarations: { display: 'grid', 'justify-items': 'first baseline', 'align-self': 'last baseline', 'align-content': 'flex-end' } },
+    { selector: '.grid-valid', declarations: { display: 'grid', 'justify-items': 'center', 'align-self': 'end', 'justify-self': 'start', 'align-content': 'flex-end' } },
+    { selector: '.block-baseline', declarations: { 'align-self': 'last baseline' } },
+    { selector: '.over-ratio', declarations: { 'aspect-ratio': '1e39' } },
+    { selector: '.over-order', declarations: { order: '99999999999999999999' } },
+    { selector: '.exp-order', declarations: { order: '1e2' } },
+  ]);
+  const gridRoot = doc([
+    el('div', { className: 'grid-baseline' }),
+    el('div', { className: 'grid-valid' }),
+    el('div', { className: 'block-baseline' }),
+    el('div', { className: 'over-ratio' }),
+    el('div', { className: 'over-order' }),
+    el('div', { className: 'exp-order' }),
+  ]);
+  const gridRun = await runKernel(gridRules, encodeTree(gridRoot, { viewport: VIEWPORT, schemaRev: 1 }));
+  assert.equal(gridRun.status, 0);
+  const gridIdx = indexByClass(gridRoot);
+  assert.equal(gridRun.errors[gridIdx.get('grid-baseline')], 1, 'first/last baseline grid alignment fails closed');
+  assert.ok(
+    gridRun.records[gridIdx.get('grid-baseline')].every((w) => w === 0),
+    'errored grid alignment row stays zeroed',
+  );
+  assert.equal(gridRun.errors[gridIdx.get('block-baseline')], 1, 'block align-self: last baseline also fails closed');
+  assert.ok(
+    gridRun.records[gridIdx.get('block-baseline')].every((w) => w === 0),
+    'errored block alignment row stays zeroed',
+  );
+  const validGridRow = gridRun.records[gridIdx.get('grid-valid')];
+  assert.equal(gridRun.errors[gridIdx.get('grid-valid')], 0, 'representable grid alignment resolves');
+  assert.equal(validGridRow[STYLE_V2_WORD.JUSTIFY_ITEMS] >>> 0, STYLE_V2_ENUM.alignment.center, 'justify-items center');
+  assert.equal(validGridRow[STYLE_V2_WORD.ALIGN_SELF] >>> 0, STYLE_V2_ENUM.alignment.end, 'align-self end');
+  assert.equal(validGridRow[STYLE_V2_WORD.JUSTIFY_SELF] >>> 0, STYLE_V2_ENUM.alignment.start, 'justify-self start');
+  assert.equal(validGridRow[STYLE_V2_WORD.ALIGN_CONTENT] >>> 0, STYLE_V2_ENUM.alignment['flex-end'], 'align-content flex-end');
+  // A ratio that overflows f32 is non-representable in the existing record.
+  assert.equal(gridRun.errors[gridIdx.get('over-ratio')], 1, 'f32-overflowing aspect ratio fails closed');
+  assert.ok(gridRun.records[gridIdx.get('over-ratio')].every((w) => w === 0), 'errored row stays zeroed');
+  // Out-of-i32 order and exponent syntax are not representable / not accepted.
+  assert.equal(gridRun.errors[gridIdx.get('over-order')], 0);
+  assert.equal(gridRun.records[gridIdx.get('over-order')][STYLE_V2_WORD.ORDER_KIND] >>> 0, 0);
+  assert.equal(gridRun.errors[gridIdx.get('exp-order')], 0);
+  assert.equal(gridRun.records[gridIdx.get('exp-order')][STYLE_V2_WORD.ORDER_KIND] >>> 0, 0);
+});
+
+test('M272 auto-margin markers stay in the margin unit words with JS getMarginAuto parity (elements + pseudo)', async () => {
+  const rules = [
+    { selector: '.ma-all', declarations: { margin: 'auto' } },
+    { selector: '.ma-shorthand', declarations: { margin: '0 auto 1px auto' } },
+    { selector: '.ma-parent', declarations: { 'margin-left': 'auto', 'margin-top': 'auto' } },
+    { selector: '.ma-child', declarations: { margin: 'inherit' } },
+    { selector: '.ma-initial', declarations: { margin: 'initial' } },
+    { selector: '.ma-var', declarations: { '--m': 'auto', 'margin-top': 'var(--m)' } },
+    { selector: '.ma-override', declarations: { 'margin-right': 'auto', 'margin-right': '4px' } },
+    { selector: '.ma-invalid', declarations: { 'margin-top': '5px', 'margin-top': 'bogus' } },
+    { selector: '.p', declarations: { margin: 'auto', display: 'block' } },
+    { selector: '.p::before', declarations: { content: '"x"', margin: 'inherit' } },
+    { selector: '.q::before', declarations: { content: '"y"', 'margin-left': 'auto' } },
+  ];
+  const rulesBytes = rulesToApr1(rules);
+  const maParent = el('div', { className: 'ma-parent', children: [el('div', { className: 'ma-child' })] });
+  const p = el('div', { className: 'p' });
+  p.__pseudoElements = ['::before'];
+  const q = el('div', { className: 'q' });
+  q.__pseudoElements = ['::before'];
+  const root = doc([
+    el('div', { className: 'ma-all' }),
+    el('div', { className: 'ma-shorthand' }),
+    maParent,
+    el('div', { className: 'ma-initial' }),
+    el('div', { className: 'ma-var' }),
+    el('div', { className: 'ma-override' }),
+    el('div', { className: 'ma-invalid' }),
+    p,
+    q,
+  ]);
+  const resolver = setupJs(rulesBytes, root);
+  resolver.resolvePseudo(p, '::before', { viewport: VIEWPORT });
+  resolver.resolvePseudo(q, '::before', { viewport: VIEWPORT });
+  const run = await runKernel(rulesBytes, encodeTree(root, { viewport: VIEWPORT, schemaRev: 1 }));
+  assert.equal(run.status, 0);
+
+  const marginWords = [
+    STYLE_V2_WORD.MARGIN_TOP_UNIT,
+    STYLE_V2_WORD.MARGIN_RIGHT_UNIT,
+    STYLE_V2_WORD.MARGIN_BOTTOM_UNIT,
+    STYLE_V2_WORD.MARGIN_LEFT_UNIT,
+  ];
+  const marginAutoFromRow = (row) => {
+    const units = marginWords.map((word) => (row[word] >>> 0) === STYLE_V2_UNIT.autoKeyword);
+    return { top: units[0], right: units[1], bottom: units[2], left: units[3] };
+  };
+  for (const { node, index } of elementNodeIndices(root)) {
+    assert.equal(run.errors[index], 0, `${node.className} row error`);
+    assert.deepEqual(
+      marginAutoFromRow(run.records[index]),
+      resolver.getMarginAuto(node),
+      `${node.className} element margin-auto parity`,
+    );
+  }
+  const pseudoEntries = pseudoNodeIndices(root);
+  assert.equal(pseudoEntries.length, 2, 'both pseudo nodes encoded');
+  for (const entry of pseudoEntries) {
+    const className = String(entry.node.className);
+    const normalized = normalizePseudoElement(entry.pseudo);
+    assert.equal(run.errors[entry.index], 0, `${className}::before row error`);
+    assert.deepEqual(
+      marginAutoFromRow(run.records[entry.index]),
+      resolver.getMarginAuto(entry.node, normalized),
+      `${className}::before margin-auto parity`,
+    );
+  }
+  // Independent expectations: inherit copies parent auto flags; initial and
+  // invalid declarations clear them; !important override clears right.
+  const byClass = indexByClass(root);
+  assert.deepEqual(marginAutoFromRow(run.records[byClass.get('ma-child')]), { top: true, right: false, bottom: false, left: true });
+  assert.deepEqual(marginAutoFromRow(run.records[byClass.get('ma-initial')]), { top: false, right: false, bottom: false, left: false });
+  assert.deepEqual(marginAutoFromRow(run.records[byClass.get('ma-override')]), { top: false, right: false, bottom: false, left: false });
+  assert.deepEqual(marginAutoFromRow(run.records[byClass.get('ma-invalid')]), { top: false, right: false, bottom: false, left: false });
+  assert.deepEqual(marginAutoFromRow(run.records[pseudoEntries[0].index]), { top: true, right: true, bottom: true, left: true });
+  assert.deepEqual(marginAutoFromRow(run.records[pseudoEntries[1].index]), { top: false, right: false, bottom: false, left: true });
+});
+
+const SHADOW_RULES = [
+  {
+    selector: '.shadow',
+    declarations: {
+      'box-shadow': '2px 3px 4px rgba(0, 0, 0, 0.5), inset -1px -2px 0 5px red',
+      'text-shadow': '0 1px 2px #00ff00',
+    },
+  },
+  { selector: '.plain', declarations: { color: '#112233' } },
+];
+
+function reconstructShadowLayers(row) {
+  return row.layers.map((layer) => ({
+    offsetX: layer.offsetX,
+    offsetY: layer.offsetY,
+    blur: layer.blur,
+    spread: layer.spread,
+    color: { r: layer.color[0], g: layer.color[1], b: layer.color[2], a: layer.color[3] },
+    inset: layer.inset,
+  }));
+}
+
+function reconstructShadows(run, row) {
+  const ref = row[SIDE_TABLE_REF_WORD.shadows] >>> 0;
+  if (ref === 0) return { boxShadow: [], textShadow: [] };
+  const shadowRow = run.sideTables.shadows[ref - 1];
+  const all = reconstructShadowLayers(shadowRow);
+  if ((shadowRow.target >>> 0) === 1) return { boxShadow: all, textShadow: [] };
+  if ((shadowRow.target >>> 0) === 2) return { boxShadow: [], textShadow: all };
+  const boxCount = shadowRow.boxLayers >>> 0;
+  return { boxShadow: all.slice(0, boxCount), textShadow: all.slice(boxCount) };
+}
+
+const ANIMATION_RULES = [
+  {
+    selector: '.anim',
+    declarations: {
+      animation: 'fade 200ms ease-in 100ms 2 alternate both paused',
+      transition: 'opacity 0.3s ease, transform 200ms linear 50ms',
+    },
+  },
+  { selector: '.anim-none', declarations: { animation: 'none' } },
+  { selector: '.anim-bezier', declarations: { animation: 'z 1s cubic-bezier(0.1, 0.7, 1, 0.1) 2s 3 reverse forwards running' } },
+  { selector: '.anim-steps', declarations: { animation: 'blink 1s steps(4, jump-end) infinite' } },
+  { selector: '.anim-dur-only', declarations: { 'animation-duration': '2s' } },
+];
+
+const EASING_KEYWORD_BY_CODE = Object.freeze({
+  1: 'linear',
+  2: 'ease',
+  3: 'ease-in',
+  4: 'ease-out',
+  5: 'ease-in-out',
+  6: 'step-start',
+  7: 'step-end',
+});
+const STEPS_POSITION_BY_CODE = Object.freeze({
+  1: 'jump-start',
+  2: 'jump-end',
+  3: 'jump-none',
+  4: 'jump-both',
+  5: 'start',
+  6: 'end',
+});
+const ANIMATION_DIRECTION_BY_CODE = Object.freeze({
+  1: 'normal',
+  2: 'reverse',
+  3: 'alternate',
+  4: 'alternate-reverse',
+});
+const FILL_MODE_BY_CODE = Object.freeze({ 1: 'none', 2: 'forwards', 3: 'backwards', 4: 'both' });
+const PLAY_STATE_BY_CODE = Object.freeze({ 1: 'running', 2: 'paused' });
+
+function normalizeTimingFunctionString(raw) {
+  if (typeof raw !== 'string') return { kind: 'unset' };
+  const low = raw.trim().toLowerCase();
+  if (Object.values(EASING_KEYWORD_BY_CODE).includes(low)) return { kind: 'keyword', keyword: low };
+  let match = /^cubic-bezier\(([^)]*)\)$/.exec(low);
+  if (match) {
+    return { kind: 'bezier', values: match[1].split(',').map((part) => Math.fround(Number(part.trim()))) };
+  }
+  match = /^steps\(\s*([^,)]+?)\s*(?:,\s*([^)]+?)\s*)?\)$/.exec(low);
+  if (match) return { kind: 'steps', count: Number(match[1]), position: (match[2] || 'end').trim() };
+  return { kind: 'raw', raw: low };
+}
+
+function timingFromEntryRow(entry) {
+  const kind = entry.easingKind >>> 0;
+  if (kind === 1) return { kind: 'keyword', keyword: EASING_KEYWORD_BY_CODE[entry.easingKeyword] };
+  if (kind === 2) return { kind: 'bezier', values: [entry.bezierX1, entry.bezierY1, entry.bezierX2, entry.bezierY2] };
+  if (kind === 3) return { kind: 'steps', count: entry.stepsCount, position: STEPS_POSITION_BY_CODE[entry.stepsPosition] };
+  if (kind === 4) return { kind: 'linearStops', values: entry.easingStops.slice() };
+  return { kind: 'unset' };
+}
+
+function reconstructAnimationStyle(run, row) {
+  const ref = row[SIDE_TABLE_REF_WORD.animations] >>> 0;
+  if (ref === 0) return { animations: null, transitions: null };
+  const entries = run.sideTables.animations[ref - 1].entries;
+  const tables = run.sideTables;
+  const animations = [];
+  const transitions = [];
+  for (const entry of entries) {
+    const kind = entry.entryKind >>> 0;
+    const timingFunction = timingFromEntryRow(entry);
+    if (kind === 1) {
+      animations.push({
+        name: entry.keyframesRef === 0 ? null : tables.keyframes[entry.keyframesRef - 1],
+        duration: entry.duration,
+        delay: entry.delay,
+        timingFunction,
+        iterationCount: (entry.iterationKind >>> 0) === 2 ? 'infinite' : entry.iterationCount,
+        direction: ANIMATION_DIRECTION_BY_CODE[entry.direction],
+        fillMode: FILL_MODE_BY_CODE[entry.fillMode],
+        playState: PLAY_STATE_BY_CODE[entry.playState],
+      });
+    } else {
+      transitions.push({
+        property: entry.propertyId === 0 ? null : tables.properties[entry.propertyId - 1],
+        duration: entry.duration,
+        delay: entry.delay,
+        timingFunction,
+      });
+    }
+  }
+  return {
+    animations: animations.length > 0 ? animations : null,
+    transitions: transitions.length > 0 ? transitions : null,
+  };
+}
+
+function normalizeJsAnimationStyle(style) {
+  if (style === null || style === undefined) return { animations: null, transitions: null };
+  const listOf = (side) => {
+    if (side === null || side === undefined) return null;
+    return Array.isArray(side) ? side : [side];
+  };
+  const animations = listOf(style.animations);
+  const transitions = listOf(style.transitions);
+  return {
+    animations: animations === null ? null : animations.map((rec) => ({
+      name: rec.name === undefined ? null : rec.name,
+      duration: rec.duration,
+      delay: rec.delay,
+      timingFunction: normalizeTimingFunctionString(rec.timingFunction),
+      iterationCount: rec.iterationCount === 'infinite' ? 'infinite' : rec.iterationCount,
+      direction: rec.direction,
+      fillMode: rec.fillMode,
+      playState: rec.playState,
+    })),
+    transitions: transitions === null ? null : transitions.map((rec) => ({
+      property: rec.property,
+      duration: rec.duration,
+      delay: rec.delay,
+      timingFunction: normalizeTimingFunctionString(rec.timingFunction),
+    })),
+  };
+}
+
+const BG_RULES = [
+  {
+    selector: '.bg',
+    declarations: {
+      'background-image': 'linear-gradient(90deg, #ff0000 0%, #00ff00 100%), url("a.png")',
+    },
+  },
+  { selector: '.bg-undeclared', declarations: { color: '#112233' } },
+];
+
+const GRADIENT_TYPE_BY_KIND = Object.freeze({ 1: 'linear', 2: 'radial', 3: 'conic', 4: 'linear', 5: 'radial', 6: 'conic' });
+const LENGTH_UNIT_NAME = Object.freeze({ 1: 'px', 2: '%', 3: 'em', 4: 'rem', 5: 'vw', 6: 'vh', 9: 'ch' });
+
+function reconstructGradient(gradientRow) {
+  const kind = gradientRow.kind >>> 0;
+  const type = GRADIENT_TYPE_BY_KIND[kind];
+  const out = { type };
+  if (kind > 3) out.repeating = true;
+  if (type === 'linear') out.angle = (gradientRow.angle.unit >>> 0) === 1 ? gradientRow.angle.value : null;
+  out.stops = gradientRow.stops.map((stop) => {
+    const offset = stop.offset;
+    const stopOut = {
+      color: { r: stop.color[0], g: stop.color[1], b: stop.color[2], a: stop.color[3] },
+    };
+    if ((offset.unit >>> 0) === 2) stopOut.position = offset.value / 100;
+    else if ((offset.unit >>> 0) === 1) stopOut.length = { value: offset.value, unit: 'px' };
+    return stopOut;
+  });
+  return out;
+}
+
+function reconstructBackgroundLayers(run, row) {
+  const ref = row[SIDE_TABLE_REF_WORD.backgroundLayers] >>> 0;
+  if (ref === 0) return null;
+  const layersRow = run.sideTables.backgroundLayers[ref - 1];
+  return layersRow.layers.map((layer) => {
+    const kind = layer.kind >>> 0;
+    if (kind === 2) {
+      return { type: 'gradient', gradient: reconstructGradient(run.sideTables.gradients[layer.gradientRef - 1]) };
+    }
+    if (kind === 3) {
+      const imagesRow = run.sideTables.images[layer.imageRef - 1];
+      const url = imagesRow.resourceId === 0 ? '' : run.sideTables.resources[imagesRow.resourceId - 1];
+      return { type: 'url', url };
+    }
+    return { type: 'unknown', kind };
+  });
+}
+
+const TEXT_RULES = [
+  {
+    selector: '.text',
+    declarations: {
+      'font-size': '18px',
+      'line-height': '1.5',
+      'letter-spacing': '2px',
+      'font-weight': '600',
+      'text-align': 'center',
+      'white-space': 'nowrap',
+      'word-break': 'break-all',
+      'overflow-wrap': 'anywhere',
+      'font-style': 'italic',
+      'word-spacing': '3px',
+    },
+  },
+];
+
+const FONT_STYLE_BY_CODE = Object.freeze({ 1: 'normal', 2: 'italic', 3: 'oblique' });
+const WORD_BREAK_BY_CODE = Object.freeze({ 1: 'normal', 2: 'break-all', 3: 'keep-all', 4: 'break-word' });
+const OVERFLOW_WRAP_BY_CODE = Object.freeze({ 1: 'normal', 2: 'break-word', 3: 'anywhere' });
+
+function reconstructTextStyle(run, row) {
+  const out = {
+    fontSize: f32FromBits(row[STYLE_V2_WORD.FONT_SIZE_VALUE]),
+    lineHeight: f32FromBits(row[STYLE_V2_WORD.LINE_HEIGHT_VALUE]),
+    lineHeightPx: f32FromBits(row[STYLE_V2_WORD.LINE_HEIGHT_VALUE]),
+    letterSpacing: f32FromBits(row[STYLE_V2_PAINT_WORD.LETTER_SPACING]),
+    fontWeight: f32FromBits(row[STYLE_V2_PAINT_WORD.FONT_WEIGHT]),
+    textAlign: TEXT_ALIGN_KEYWORD_BY_CODE[row[STYLE_V2_WORD.TEXT_ALIGN] >>> 0],
+    whiteSpace: WHITE_SPACE_KEYWORD_BY_CODE[row[STYLE_V2_WORD.WHITE_SPACE] >>> 0],
+  };
+  const ref = row[SIDE_TABLE_REF_WORD.textExtras] >>> 0;
+  if (ref !== 0) {
+    const extras = run.sideTables.textExtras[ref - 1];
+    out.fontStyle = FONT_STYLE_BY_CODE[extras.fontStyle];
+    out.whiteSpace = WHITE_SPACE_KEYWORD_BY_CODE[extras.whiteSpace] || out.whiteSpace;
+    out.wordBreak = WORD_BREAK_BY_CODE[extras.wordBreak];
+    out.overflowWrap = OVERFLOW_WRAP_BY_CODE[extras.overflowWrap];
+  }
+  return out;
+}
+
+const GRID_RULES = [
+  {
+    selector: '.g',
+    declarations: {
+      display: 'grid',
+      'grid-template-columns': '1fr 2fr',
+      'grid-template-rows': '10px',
+      'grid-auto-flow': 'column dense',
+      'grid-column-start': '2',
+      'grid-auto-columns': '40px',
+      'row-gap': '5px',
+      'column-gap': '6px',
+      'justify-items': 'center',
+      'align-items': 'end',
+      'align-self': 'stretch',
+      'justify-self': 'start',
+    },
+  },
+  { selector: '.g-trackless', declarations: { 'grid-auto-flow': 'column' } },
+];
+
+function trackFromRow(node) {
+  const kind = node.kind >>> 0;
+  switch (kind) {
+    case 1:
+      return { type: 'auto' };
+    case 2:
+      return { type: 'length', unit: LENGTH_UNIT_NAME[node.unit >>> 0], value: node.value };
+    case 3:
+      return { type: 'fr', value: node.value };
+    case 4:
+      return { type: 'min-content' };
+    case 5:
+      return { type: 'max-content' };
+    case 6:
+      return { type: 'minmax', min: trackFromRow(node.min), max: trackFromRow(node.max) };
+    case 7:
+      return { type: 'fit-content', value: trackFromRow(node.fitValue) };
+    case 8:
+      return { type: 'repeat', count: node.count, tracks: node.tracks.map(trackFromRow) };
+    default:
+      throw new Error(`unsupported track kind ${kind}`);
+  }
+}
+
+function gridLineFromRow(line) {
+  if (!line || (line.kind >>> 0) === 0) return 'auto';
+  const kind = line.kind >>> 0;
+  if (kind === 1) return String(line.value | 0);
+  throw new Error(`unsupported grid line kind ${kind}`);
+}
+
+function reconstructGridStyle(run, row) {
+  const ref = row[SIDE_TABLE_REF_WORD.gridTracks] >>> 0;
+  if (ref === 0) return null;
+  const gridRow = run.sideTables.gridTracks[ref - 1];
+  const axis = gridRow.axis >>> 0;
+  const templateColumns = axis === SIDE_V2_GRID_AXIS.rows
+    ? []
+    : (axis === SIDE_V2_GRID_AXIS.both ? gridRow.columnTracks : gridRow.tracks).map(trackFromRow);
+  const templateRows = axis === SIDE_V2_GRID_AXIS.columns
+    ? []
+    : (axis === SIDE_V2_GRID_AXIS.both ? gridRow.rowTracks : gridRow.tracks).map(trackFromRow);
+  const autoFlowBits = gridRow.autoFlow >>> 0;
+  let autoFlow = 'row';
+  if (autoFlowBits !== 0) {
+    const parts = [];
+    parts.push((autoFlowBits & SIDE_V2_GRID_AUTO_FLOW.column) !== 0 ? 'column' : 'row');
+    if ((autoFlowBits & SIDE_V2_GRID_AUTO_FLOW.dense) !== 0) parts.push('dense');
+    autoFlow = parts.join(' ');
+  }
+  const autoColumns = gridRow.autoColumns ? gridRow.autoColumns.map(trackFromRow) : [{ type: 'auto' }];
+  const autoRows = gridRow.autoRows ? gridRow.autoRows.map(trackFromRow) : [{ type: 'auto' }];
+  const rowGap = (row[STYLE_V2_WORD.ROW_GAP_UNIT] >>> 0) === STYLE_V2_UNIT.px
+    ? f32FromBits(row[STYLE_V2_WORD.ROW_GAP_VALUE])
+    : 0;
+  const columnGap = (row[STYLE_V2_WORD.COLUMN_GAP_UNIT] >>> 0) === STYLE_V2_UNIT.px
+    ? f32FromBits(row[STYLE_V2_WORD.COLUMN_GAP_VALUE])
+    : 0;
+  return {
+    templateColumns,
+    templateRows,
+    autoRows,
+    autoColumns,
+    autoFlow,
+    columnGap,
+    rowGap,
+    justifyItems: ALIGNMENT_KEYWORD_BY_CODE[row[STYLE_V2_WORD.JUSTIFY_ITEMS] >>> 0],
+    alignItems: ALIGNMENT_KEYWORD_BY_CODE[row[STYLE_V2_WORD.ALIGN_ITEMS] >>> 0],
+    alignSelf: ALIGNMENT_KEYWORD_BY_CODE[row[STYLE_V2_WORD.ALIGN_SELF] >>> 0],
+    justifySelf: ALIGNMENT_KEYWORD_BY_CODE[row[STYLE_V2_WORD.JUSTIFY_SELF] >>> 0],
+    columnStart: gridLineFromRow(gridRow.columnStart),
+    columnEnd: gridLineFromRow(gridRow.columnEnd),
+    rowStart: gridLineFromRow(gridRow.rowStart),
+    rowEnd: gridLineFromRow(gridRow.rowEnd),
+  };
+}
+
+const BOX_RULES = [
+  {
+    selector: '.box',
+    declarations: {
+      'object-fit': 'cover',
+      'object-position': '25% 75%',
+      'clip-path': 'polygon(0 0, 100% 0, 100% 50%, 0 100%)',
+      filter: 'blur(2px) brightness(120%)',
+      'backdrop-filter': 'blur(4px)',
+      'font-variant-numeric': 'tabular-nums',
+      'font-style': 'italic',
+      'white-space': 'nowrap',
+      'word-break': 'break-all',
+      'overflow-wrap': 'anywhere',
+      '-webkit-text-stroke': '1px #ff0000',
+      transform: 'translate(10px, 20px)',
+      'transform-origin': '25% 75%',
+    },
+  },
+];
+
+const OBJECT_FIT_BY_CODE = Object.freeze({ 1: 'fill', 2: 'contain', 3: 'cover', 4: 'none', 5: 'scale-down' });
+const CLIP_TYPE_BY_KIND = Object.freeze({ 1: 'polygon', 2: 'inset', 3: 'circle', 4: 'ellipse' });
+const CLIP_FILL_RULE_BY_CODE = Object.freeze({ 1: 'nonzero', 2: 'evenodd' });
+const FILTER_TYPE_BY_KIND = Object.freeze({
+  1: 'blur', 2: 'brightness', 3: 'contrast', 4: 'grayscale', 5: 'invert',
+  6: 'opacity', 7: 'saturate', 8: 'sepia', 9: 'hue-rotate', 10: 'url', 11: 'drop-shadow',
+});
+const FONT_VARIANT_BITS = Object.freeze([
+  [1, 'normal'],
+  [2, 'lining-nums'],
+  [4, 'oldstyle-nums'],
+  [8, 'proportional-nums'],
+  [16, 'tabular-nums'],
+  [32, 'diagonal-fractions'],
+  [64, 'stacked-fractions'],
+  [128, 'ordinal'],
+  [256, 'slashed-zero'],
+]);
+
+function lengthToCss(len) {
+  const unit = lengthUnitCodeToName(len.unit >>> 0);
+  const value = len.value;
+  return `${value}${unit}`;
+}
+
+function lengthUnitCodeToName(code) {
+  switch (code) {
+    case 1: return 'px';
+    case 2: return '%';
+    case 3: return 'em';
+    case 4: return 'rem';
+    case 5: return 'vw';
+    case 6: return 'vh';
+    case 9: return 'ch';
+    default: return '';
+  }
+}
+
+function axisToCss(axis) {
+  const kind = axis.kind >>> 0;
+  if (kind === 0) return null;
+  if (kind === 1) {
+    const keywordByCode = { 1: 'left', 2: 'right', 3: 'top', 4: 'bottom', 5: 'center' };
+    return keywordByCode[axis.keyword >>> 0];
+  }
+  if (kind === 2) return lengthToCss(axis);
+  if (kind === 3) {
+    const keywordByCode = { 1: 'left', 2: 'right', 3: 'top', 4: 'bottom', 5: 'center' };
+    return `${keywordByCode[axis.keyword >>> 0]} ${lengthToCss(axis)}`;
+  }
+  return null;
+}
+
+function clipLength(token) {
+  return { type: 'length', value: token.value, unit: lengthUnitCodeToName(token.unit >>> 0) };
+}
+
+function reconstructClipPath(clipRow) {
+  if (!clipRow) return null;
+  const kind = clipRow.kind >>> 0;
+  const out = { type: CLIP_TYPE_BY_KIND[kind], fillRule: CLIP_FILL_RULE_BY_CODE[clipRow.fillRule >>> 0] };
+  if (kind === 1) {
+    out.points = clipRow.points.map((point) => ({ x: clipLength(point.x), y: clipLength(point.y) }));
+  }
+  return out;
+}
+
+function reconstructFilterSteps(filterRow) {
+  if (!filterRow) return [];
+  return filterRow.steps.map((step) => ({
+    type: FILTER_TYPE_BY_KIND[step.kind >>> 0],
+    value: step.value,
+  }));
+}
+
+function reconstructComputedBoxRepresentable(run, row) {
+  const out = {};
+  const imageRef = row[SIDE_TABLE_REF_WORD.images] >>> 0;
+  if (imageRef !== 0) {
+    const imageRow = run.sideTables.images[imageRef - 1];
+    out.objectFit = OBJECT_FIT_BY_CODE[imageRow.objectFit >>> 0] || 'fill';
+    const x = axisToCss(imageRow.objectPositionX);
+    const y = axisToCss(imageRow.objectPositionY);
+    out.objectPosition = x === null || y === null ? '50% 50%' : `${x} ${y}`;
+  } else {
+    out.objectFit = 'fill';
+    out.objectPosition = '50% 50%';
+  }
+  const clipRef = row[SIDE_TABLE_REF_WORD.clipShapes] >>> 0;
+  out.clipPath = clipRef === 0 ? null : reconstructClipPath(run.sideTables.clipShapes[clipRef - 1]);
+  const filterRef = row[SIDE_TABLE_REF_WORD.filters] >>> 0;
+  out.filter = filterRef === 0 ? [] : reconstructFilterSteps(run.sideTables.filters[filterRef - 1]);
+  const backdropRef = row[SIDE_TABLE_REF_WORD.backdropFilters] >>> 0;
+  out.backdropFilter = backdropRef === 0 ? [] : reconstructFilterSteps(run.sideTables.backdropFilters[backdropRef - 1]);
+  const transformRef = row[SIDE_TABLE_REF_WORD.transforms] >>> 0;
+  if (transformRef !== 0) {
+    const transformRow = run.sideTables.transforms[transformRef - 1];
+    const x = (transformRow.originX.unit >>> 0) === 0 ? null : lengthToCss(transformRow.originX);
+    const y = (transformRow.originY.unit >>> 0) === 0 ? null : lengthToCss(transformRow.originY);
+    const z = (transformRow.originZ.unit >>> 0) === 0 ? null : lengthToCss(transformRow.originZ);
+    out.transformOrigin = x === null && y === null ? null : { x, y, z };
+  } else {
+    out.transformOrigin = null;
+  }
+  const extrasRef = row[SIDE_TABLE_REF_WORD.textExtras] >>> 0;
+  if (extrasRef !== 0) {
+    const extras = run.sideTables.textExtras[extrasRef - 1];
+    out.fontVariantNumeric = [];
+    const mask = extras.fontVariantNumericMask >>> 0;
+    for (const [bit, keyword] of FONT_VARIANT_BITS) {
+      if ((mask & bit) !== 0) out.fontVariantNumeric.push(keyword);
+    }
+    if (out.fontVariantNumeric.length === 0) out.fontVariantNumeric.push('normal');
+    out.fontStyle = FONT_STYLE_BY_CODE[extras.fontStyle];
+    out.whiteSpace = WHITE_SPACE_KEYWORD_BY_CODE[extras.whiteSpace];
+    out.wordBreak = WORD_BREAK_BY_CODE[extras.wordBreak];
+    out.overflowWrap = OVERFLOW_WRAP_BY_CODE[extras.overflowWrap];
+    out.textStroke = extras.hasTextStroke
+      ? {
+        width: extras.textStrokeWidth,
+        color: {
+          r: extras.textStrokeColor[0],
+          g: extras.textStrokeColor[1],
+          b: extras.textStrokeColor[2],
+          a: extras.textStrokeColor[3],
+        },
+      }
+      : null;
+  }
+  const shadowRef = row[SIDE_TABLE_REF_WORD.shadows] >>> 0;
+  const shadows = shadowRef === 0 ? { boxShadow: [], textShadow: [] } : reconstructShadows(run, row);
+  out.boxShadow = shadows.boxShadow;
+  out.textShadow = shadows.textShadow;
+  out.backgroundLayers = reconstructBackgroundLayers(run, row);
+  return out;
+}
+
+test('M272 structured getter data is reconstructable from existing outputs (shadows, animations, background layers, text style, grid style, computedBox subset)', async () => {
+  const rulesBytes = rulesToApr1([
+    ...SHADOW_RULES,
+    ...ANIMATION_RULES,
+    ...BG_RULES,
+    ...TEXT_RULES,
+    ...GRID_RULES,
+    ...BOX_RULES,
+  ]);
+  const root = doc([
+    el('div', { className: 'shadow' }),
+    el('div', { className: 'plain' }),
+    el('div', { className: 'anim' }),
+    el('div', { className: 'anim-none' }),
+    el('div', { className: 'anim-bezier' }),
+    el('div', { className: 'anim-steps' }),
+    el('div', { className: 'anim-dur-only' }),
+    el('div', { className: 'bg' }),
+    el('div', { className: 'bg-undeclared' }),
+    el('div', { className: 'text' }),
+    el('div', { className: 'g' }),
+    el('div', { className: 'g-trackless' }),
+    el('div', { className: 'box' }),
+  ]);
+  const resolver = setupJs(rulesBytes, root);
+  const hooks = createResolverLayoutHooks(resolver, { viewport: VIEWPORT });
+  const run = await runKernel(rulesBytes, encodeTree(root, { viewport: VIEWPORT, schemaRev: 1 }));
+  assert.equal(run.status, 0);
+  const byClass = new Map();
+  for (const { node, index } of elementNodeIndices(root)) byClass.set(String(node.className), { node, index });
+  const rowOf = (className) => run.records[byClass.get(className).index];
+
+  // getStyleShadows: {boxShadow, textShadow} reconstructs exactly (f32 projection).
+  for (const className of ['shadow', 'plain']) {
+    const { node } = byClass.get(className);
+    const jsShadows = resolver.getStyleShadows(node);
+    const reconstructed = reconstructShadows(run, rowOf(className));
+    assert.deepEqual(
+      f32RoundDeep(reconstructed),
+      f32RoundDeep({ boxShadow: jsShadows.boxShadow, textShadow: jsShadows.textShadow }),
+      `${className} getStyleShadows reconstruction`,
+    );
+  }
+  assert.equal(rowOf('plain')[SIDE_TABLE_REF_WORD.shadows] >>> 0, 0, 'plain node has no shadow row');
+
+  // getAnimationStyle: structured animations/transitions reconstruct exactly.
+  for (const className of ['anim', 'anim-none', 'anim-bezier', 'anim-steps', 'anim-dur-only']) {
+    const { node } = byClass.get(className);
+    assert.deepEqual(
+      f32RoundDeep(reconstructAnimationStyle(run, rowOf(className))),
+      f32RoundDeep(normalizeJsAnimationStyle(resolver.getAnimationStyle(node))),
+      `${className} getAnimationStyle reconstruction`,
+    );
+  }
+
+  // getBackgroundLayers: parsed gradient/url layers reconstruct exactly.
+  {
+    const { node } = byClass.get('bg');
+    assert.deepEqual(
+      f32RoundDeep(reconstructBackgroundLayers(run, rowOf('bg'))),
+      f32RoundDeep(resolver.getBackgroundLayers(node)),
+      'bg getBackgroundLayers reconstruction',
+    );
+    assert.equal(rowOf('bg-undeclared')[SIDE_TABLE_REF_WORD.backgroundLayers] >>> 0, 0, 'undeclared background has no row');
+  }
+
+  // getTextStyle: all kernel-representable fields reconstruct; word-spacing
+  // remains a documented JS-only residual (no existing record/side slot).
+  {
+    const { node } = byClass.get('text');
+    const jsText = f32RoundDeep(hooks.getTextStyle(node));
+    const reconstructed = f32RoundDeep(reconstructTextStyle(run, rowOf('text')));
+    for (const key of [
+      'fontSize', 'lineHeight', 'lineHeightPx', 'letterSpacing', 'fontWeight',
+      'textAlign', 'whiteSpace', 'wordBreak', 'overflowWrap', 'fontStyle',
+    ]) {
+      assert.deepEqual(reconstructed[key], jsText[key], `text getTextStyle ${key} reconstruction`);
+    }
+    assert.equal(jsText.wordSpacing, 3, 'JS getTextStyle carries word-spacing');
+    assert.equal('wordSpacing' in reconstructed, false, 'word-spacing has no existing kernel output slot');
+  }
+
+  // getGridStyle: tracks, plan/auto tracks, gaps, placements and alignment
+  // words reconstruct exactly when a template track list exists.
+  {
+    const { node } = byClass.get('g');
+    assert.deepEqual(
+      f32RoundDeep(reconstructGridStyle(run, rowOf('g'))),
+      f32RoundDeep(resolver.getGridStyle(node)),
+      'g getGridStyle reconstruction',
+    );
+  }
+  // Documented residual: a track-less grid declaration (grid-auto-flow with
+  // no template tracks) cannot emit a gridTracks row (schema requires >= 1
+  // track), so the structured gridStyle record stays non-null on JS only.
+  {
+    const { node } = byClass.get('g-trackless');
+    assert.ok(resolver.getGridStyle(node) !== null, 'JS gridStyle exists for track-less grid flow');
+    assert.equal(rowOf('g-trackless')[SIDE_TABLE_REF_WORD.gridTracks] >>> 0, 0, 'kernel emits no gridTracks row without template tracks');
+    assert.equal(reconstructGridStyle(run, rowOf('g-trackless')), null);
+  }
+
+  // computedBox representable subset reconstructs from record words + rows.
+  {
+    const { node } = byClass.get('box');
+    const computedBox = resolver._lookupSideEntry(node).computedBox;
+    const reconstructed = f32RoundDeep(reconstructComputedBoxRepresentable(run, rowOf('box')));
+    const expected = f32RoundDeep({
+      objectFit: computedBox.objectFit,
+      objectPosition: computedBox.objectPosition,
+      clipPath: computedBox.clipPath,
+      filter: computedBox.filter,
+      backdropFilter: computedBox.backdropFilter,
+      transformOrigin: computedBox.transformOrigin,
+      fontVariantNumeric: computedBox.fontVariantNumeric,
+      fontStyle: computedBox.fontStyle,
+      whiteSpace: computedBox.whiteSpace,
+      wordBreak: computedBox.wordBreak,
+      overflowWrap: computedBox.overflowWrap,
+      textStroke: computedBox.textStroke,
+      boxShadow: computedBox.boxShadow || [],
+      textShadow: computedBox.textShadow || [],
+      backgroundLayers: computedBox.backgroundLayers || null,
+    });
+    assert.deepEqual(reconstructed, expected, 'box computedBox representable subset reconstruction');
+    // Documented residual: backgroundClip / composed animation/transition
+    // shorthand strings have no existing kernel output slot.
+    assert.equal(computedBox.backgroundClip, null);
+    assert.equal('backgroundClip' in reconstructed, false);
+  }
+});

@@ -47,6 +47,7 @@ import {
   verticalAlignFromRaw,
 } from './rev1.mjs';
 import { encodeTree, elementNodeIndices } from './tree-encode.mjs';
+import { applyGapWords } from './gap-oracle.mjs';
 import { encodeUst1 } from '../../src/air-contracts/ust1-codec.mjs';
 import {
   STYLE_KERNEL_ERROR,
@@ -176,13 +177,16 @@ function expectedFromJs(rulesBytes, failClosed = new Set()) {
       context,
     });
     assert.ok(words instanceof Uint32Array, 'JS emitter must return a 128-word record');
-    records.set(node, words);
     const sideEntry = typeof resolver._lookupSideEntry === 'function'
       ? resolver._lookupSideEntry(node)
       : null;
     const effective = sideEntry && sideEntry.effective && typeof sideEntry.effective.get === 'function'
       ? sideEntry.effective
       : null;
+    // M272: the JS emitter leaves the kernel-side gap words unset; the
+    // oracle overlays them from the JS resolver effective map.
+    applyGapWords(words, effective);
+    records.set(node, words);
     const legacyRecord = tree.styles.get(node);
     rev1Expect.set(node, {
       displayOverride: displayOverrideCodeFromLegacyCode(readStyleU32(legacyRecord, STYLE_U32.DISPLAY)),
@@ -698,6 +702,7 @@ test('M141 rev1 corpus parity: opt-in schema rev1 words 120-125, strict validati
   expectWord('rv1-valign-zero', REV1_WORD.VERTICAL_ALIGN_VALUE, 0, 'vertical-align 0 -> zero value');
   expectWord('rv1-valign-keyword', REV1_WORD.VERTICAL_ALIGN_UNIT, 0, 'keyword vertical-align stays unset');
   expectWord('rv1-valign-keyword', REV1_WORD.VERTICAL_ALIGN_VALUE, 0, 'keyword vertical-align value 0');
+  expectWord('rv1-valign-keyword', STYLE_V2_WORD.VERTICAL_ALIGN, 2, 'keyword vertical-align word 85 = middle');
   expectWord('rv1-valign-ch', REV1_WORD.VERTICAL_ALIGN_UNIT, 0, 'ch unit stays unset');
   expectWord('rv1-valign-ch', REV1_WORD.VERTICAL_ALIGN_VALUE, 0, 'ch unit value 0');
   expectWord('rv1-valign-calc', REV1_WORD.VERTICAL_ALIGN_UNIT, 0, 'calc() stays unset');

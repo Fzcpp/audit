@@ -3354,4 +3354,196 @@ mod tests {
         );
         assert_eq!(out.resolved_nodes, 0);
     }
+
+    #[test]
+    fn gap_words_order_align_content_aspect_ratio_and_vertical_align_keyword() {
+        let rules = table(&[
+            class_rule(
+                "gap",
+                &[
+                    ("order", "3"),
+                    ("align-content", "space-between"),
+                    ("aspect-ratio", "16 / 9"),
+                    ("vertical-align", "text-bottom"),
+                    ("align-self", "center"),
+                ],
+                0.0,
+            ),
+            class_rule(
+                "neg",
+                &[
+                    ("order", "-2"),
+                    ("align-content", "bogus"),
+                    ("aspect-ratio", "auto"),
+                    ("vertical-align", "2px"),
+                ],
+                1.0,
+            ),
+            class_rule("ratio-and", &[("aspect-ratio", "auto && 3 / 4")], 2.0),
+            class_rule("ratio-zero", &[("aspect-ratio", "16 / 0")], 3.0),
+            class_rule("va-sub", &[("vertical-align", "sub")], 4.0),
+            class_rule("order-float", &[("order", "2.9")], 5.0),
+        ]);
+        let nodes = [
+            (-1, KIND_DOCUMENT, 0, 0, "#DOCUMENT", "", "", vec![], vec![]),
+            (0, KIND_ELEMENT, 0, 0, "DIV", "", "gap", vec![], vec![]),
+            (0, KIND_ELEMENT, 0, 0, "DIV", "", "neg", vec![], vec![]),
+            (0, KIND_ELEMENT, 0, 0, "DIV", "", "ratio-and", vec![], vec![]),
+            (0, KIND_ELEMENT, 0, 0, "DIV", "", "ratio-zero", vec![], vec![]),
+            (0, KIND_ELEMENT, 0, 0, "DIV", "", "va-sub", vec![], vec![]),
+            (0, KIND_ELEMENT, 0, 0, "DIV", "", "order-float", vec![], vec![]),
+        ];
+        let tree = decode_tree(&encode_tree_with_flags_for_test(
+            1000.0,
+            800.0,
+            16.0,
+            TREE_FLAG_UA_DEFAULTS | TREE_FLAG_SCHEMA_REV1,
+            &nodes,
+        ))
+        .unwrap();
+        let out = resolve_all(&rules, &tree);
+        assert!(out.errors.iter().all(|&e| e == NODE_ERR_NONE), "errors: {:?}", out.errors);
+
+        let gap = out.records[1];
+        assert_eq!(gap[W_ORDER_KIND], ORDER_KIND_INTEGER);
+        assert_eq!(gap[W_ORDER_VALUE], 3);
+        assert_eq!(gap[W_ALIGN_CONTENT], lookup(V2_ALIGNMENT, "space-between").unwrap());
+        assert_eq!(gap[W_ALIGN_SELF], lookup(V2_ALIGNMENT, "center").unwrap());
+        assert_eq!(gap[W_ASPECT_RATIO_KIND], ASPECT_RATIO_KIND_RATIO);
+        assert_eq!(
+            f32::from_bits(gap[W_ASPECT_RATIO_VALUE]),
+            (16.0_f64 / 9.0) as f32
+        );
+        assert_eq!(gap[W_VERTICAL_ALIGN], 6, "text-bottom keyword code");
+        assert_eq!(gap[W_VERTICAL_ALIGN_UNIT], 0, "keyword leaves rev1 unit unset");
+        assert_eq!(gap[W_VERTICAL_ALIGN_VALUE], 0, "keyword leaves rev1 value unset");
+
+        let neg = out.records[2];
+        assert_eq!(neg[W_ORDER_KIND], ORDER_KIND_INTEGER);
+        assert_eq!(neg[W_ORDER_VALUE], (-2i32) as u32);
+        assert_eq!(neg[W_ALIGN_CONTENT], 0, "invalid align-content stays unset");
+        assert_eq!(neg[W_ASPECT_RATIO_KIND], 0, "aspect-ratio: auto stays unset");
+        assert_eq!(neg[W_ASPECT_RATIO_VALUE], 0);
+        assert_eq!(neg[W_VERTICAL_ALIGN], 0, "numeric vertical-align stays off word 85");
+        assert_eq!(neg[W_VERTICAL_ALIGN_UNIT], VA_UNIT_PX);
+        assert_eq!(f32::from_bits(neg[W_VERTICAL_ALIGN_VALUE]), 2.0);
+
+        let ratio_and = out.records[3];
+        assert_eq!(ratio_and[W_ASPECT_RATIO_KIND], ASPECT_RATIO_KIND_RATIO);
+        assert_eq!(ratio_and[W_ASPECT_RATIO_VALUE], 0.75f32.to_bits());
+        let ratio_zero = out.records[4];
+        assert_eq!(ratio_zero[W_ASPECT_RATIO_KIND], 0);
+        assert_eq!(ratio_zero[W_ASPECT_RATIO_VALUE], 0);
+        assert_eq!(out.records[5][W_VERTICAL_ALIGN], 7, "sub keyword code");
+        assert_eq!(out.records[6][W_ORDER_VALUE], 2, "fractional order truncates toward zero");
+    }
+
+    #[test]
+    fn grid_style_alignment_keywords_outside_v2_alignment_fail_closed() {
+        let rules = table(&[
+            class_rule(
+                "grid-baseline",
+                &[
+                    ("display", "grid"),
+                    ("justify-items", "first baseline"),
+                    ("align-self", "last baseline"),
+                    ("align-content", "flex-end"),
+                ],
+                0.0,
+            ),
+            class_rule("block-baseline", &[("align-self", "last baseline")], 1.0),
+            class_rule(
+                "grid-valid",
+                &[
+                    ("display", "grid"),
+                    ("justify-items", "center"),
+                    ("align-self", "end"),
+                    ("justify-self", "start"),
+                ],
+                2.0,
+            ),
+        ]);
+        let nodes = [
+            (-1, KIND_DOCUMENT, 0, 0, "#DOCUMENT", "", "", vec![], vec![]),
+            (0, KIND_ELEMENT, 0, 0, "DIV", "", "grid-baseline", vec![], vec![]),
+            (0, KIND_ELEMENT, 0, 0, "DIV", "", "block-baseline", vec![], vec![]),
+            (0, KIND_ELEMENT, 0, 0, "DIV", "", "grid-valid", vec![], vec![]),
+        ];
+        let tree = decode_tree(&encode_tree_with_flags_for_test(
+            1000.0,
+            800.0,
+            16.0,
+            TREE_FLAG_UA_DEFAULTS | TREE_FLAG_SCHEMA_REV1,
+            &nodes,
+        ))
+        .unwrap();
+        let out = resolve_all(&rules, &tree);
+        assert_eq!(
+            out.errors,
+            vec![NODE_ERR_NONE, NODE_ERR_NON_REPRESENTABLE, NODE_ERR_NON_REPRESENTABLE, NODE_ERR_NONE],
+            "first/last baseline grid alignment fails closed like the JS emitter RangeError"
+        );
+        assert!(out.records[1].iter().all(|&w| w == 0), "grid baseline row zeroed");
+        assert!(out.records[2].iter().all(|&w| w == 0), "block align-self baseline row zeroed");
+        let valid = out.records[3];
+        assert_eq!(valid[W_JUSTIFY_ITEMS], lookup(V2_ALIGNMENT, "center").unwrap());
+        assert_eq!(valid[W_ALIGN_SELF], lookup(V2_ALIGNMENT, "end").unwrap());
+        assert_eq!(valid[W_JUSTIFY_SELF], lookup(V2_ALIGNMENT, "start").unwrap());
+        assert_eq!(valid[W_ALIGN_CONTENT], 0, "align-content not declared");
+    }
+
+    #[test]
+    fn images_word_119_emitted_only_for_paint_relevant_nodes() {
+        let rules = table(&[
+            class_rule("shadow-only", &[("box-shadow", "1px 1px 2px red")], 0.0),
+            class_rule("filter-only", &[("filter", "blur(2px)")], 1.0),
+            class_rule("fit-cover", &[("object-fit", "cover")], 2.0),
+            class_rule(
+                "pos-default",
+                &[("object-fit", "fill"), ("object-position", "50% 50%")],
+                3.0,
+            ),
+            class_rule(
+                "pos-center",
+                &[("object-fit", "fill"), ("object-position", "center")],
+                4.0,
+            ),
+            class_rule("pos-nondefault", &[("object-position", "25% 75%")], 5.0),
+            class_rule("url", &[("background-image", "url(\"a.png\")")], 6.0),
+            class_rule(
+                "url-default",
+                &[
+                    ("background-image", "url(\"b.png\")"),
+                    ("object-fit", "fill"),
+                    ("object-position", "center"),
+                ],
+                7.0,
+            ),
+        ]);
+        let nodes = [
+            (-1, KIND_DOCUMENT, 0, 0, "#DOCUMENT", "", "", vec![], vec![]),
+            (0, KIND_ELEMENT, 0, 0, "DIV", "", "shadow-only", vec![], vec![]),
+            (0, KIND_ELEMENT, 0, 0, "DIV", "", "filter-only", vec![], vec![]),
+            (0, KIND_ELEMENT, 0, 0, "DIV", "", "fit-cover", vec![], vec![]),
+            (0, KIND_ELEMENT, 0, 0, "DIV", "", "pos-default", vec![], vec![]),
+            (0, KIND_ELEMENT, 0, 0, "DIV", "", "pos-center", vec![], vec![]),
+            (0, KIND_ELEMENT, 0, 0, "DIV", "", "pos-nondefault", vec![], vec![]),
+            (0, KIND_ELEMENT, 0, 0, "DIV", "", "url", vec![], vec![]),
+            (0, KIND_ELEMENT, 0, 0, "DIV", "", "url-default", vec![], vec![]),
+        ];
+        let tree = decode_tree(&encode_tree_for_test(1000.0, 800.0, 16.0, &nodes)).unwrap();
+        let out = resolve_all(&rules, &tree);
+        assert!(out.errors.iter().all(|&e| e == NODE_ERR_NONE), "errors: {:?}", out.errors);
+        assert_eq!(out.records[1][W_IMAGE_REF], 0, "box-shadow alone keeps word 119 unset");
+        assert_eq!(out.records[2][W_IMAGE_REF], 0, "filter alone keeps word 119 unset");
+        assert_ne!(out.records[3][W_IMAGE_REF], 0, "object-fit: cover emits images row");
+        assert_eq!(out.records[4][W_IMAGE_REF], 0, "default object-fit/object-position keeps word 119 unset");
+        assert_eq!(out.records[5][W_IMAGE_REF], 0, "object-position: center is the default axis");
+        assert_ne!(out.records[6][W_IMAGE_REF], 0, "non-default object-position emits images row");
+        assert_ne!(out.records[7][W_IMAGE_REF], 0, "single image url emits images row");
+        assert_ne!(out.records[8][W_IMAGE_REF], 0, "single url emits images row even with default fit/position");
+        assert_eq!(out.side_tables.images.len(), 4, "four paint-relevant images rows interned");
+        let cover_row = &out.side_tables.images[(out.records[3][W_IMAGE_REF] - 1) as usize];
+        assert_eq!(cover_row.object_fit, OBJECT_FIT_COVER, "object-fit: cover row uses cover code");
+    }
 }
