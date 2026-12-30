@@ -11,6 +11,10 @@
 // kernel (content/counter resolution + always-on validation; default-off
 // `content-info` feature not enabled in the core, style stays 17 under
 // `abi-v3`): no export drift (175 / 172 / ABI 3 / 0x1ffe).
+// M261 rebuilt all three profiles deterministically against the M258
+// render-plan pseudo-element slice (node kind 2 ::before/::after, item
+// words 68/69, role 8, feature codes 25..28; render stays 55 `air_render_*`
+// under `abi-v3`): no export drift (175 / 172 / ABI 3 / 0x1ffe).
 //
 // `tools/air-core-gate/core-gate.mjs` and `src/air-kernel-core/core-loader.mjs`
 // pin the same 175-export v3 surface, so the real-artifact gate evaluations
