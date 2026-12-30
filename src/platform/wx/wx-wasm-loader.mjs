@@ -24,9 +24,12 @@
 //   ABI v3 统一核心 audit_core.wasm（plain），宿主无法实例化时回退 .wasm.br
 //   孪生一次；导出/ABI（air_core_abi_version===3、air_core_capabilities 已知掩码
 //   0x1ffe 且携带必需 CAP 位 0x111e 含 CAP_ARENA_HANDOFF）校验失败绝不重试掩盖，
-//   双缺失抛 WX_WASM_CORE_UNAVAILABLE。旧独立布局/字体 shaper profile 已随 M223 删除
-//   （唯一核心只有 audit-core；M256 起统一为 ABI v3 产物 dist-v3，旧 v2/v1 核心
-//   在导出面与 ABI 探针两处 fail-closed 拒绝）。
+//   双缺失抛 WX_WASM_CORE_UNAVAILABLE。M329 规范包路径规则：只有规范统一核心
+//   audit-wasm/audit_core.wasm[.br] 可加载，显式 packagePath/brPackagePath 亦须
+//   归一化落在这两个规范路径内，其余任意 wasm 路径在触碰宿主前 fail-closed
+//   拒绝（不再维护按旧独立布局/字体 shaper 文件名枚举的拒绝清单）。旧独立
+//   布局/字体 shaper profile 已随 M223 删除（唯一核心只有 audit-core；M256 起
+//   统一为 ABI v3 产物 dist-v3，旧 v2/v1 核心在导出面与 ABI 探针两处 fail-closed 拒绝）。
 
 import { WASM_URL_RE, WX_ENTRY_AUDIT_CORE_WASM_PATHS } from './wx-entry.mjs';
 
@@ -47,7 +50,7 @@ export const WX_WASM_ERROR_CODES = Object.freeze({
   FALLBACK_FAILED: 'WX_WASM_FALLBACK_FAILED',
   CORE_UNAVAILABLE: 'WX_WASM_CORE_UNAVAILABLE',
   CORE_ABI_INVALID: 'WX_WASM_CORE_ABI_INVALID',
-  LEGACY_KERNEL_PATH: 'WX_WASM_LEGACY_KERNEL_PATH',
+  NON_CANONICAL_CORE_PATH: 'WX_WASM_NON_CANONICAL_CORE_PATH',
 });
 
 export const WX_WASM_CORE_PROFILE = 'audit-core';
@@ -86,20 +89,19 @@ export const WX_WASM_CORE_REQUIRED_CAPABILITY_MASK = WX_WASM_CORE_CAPABILITY_BIT
   | WX_WASM_CORE_CAPABILITY_BITS.ARENA_HANDOFF;
 export const WX_WASM_CORE_PACKAGE_PATHS = WX_ENTRY_AUDIT_CORE_WASM_PATHS;
 
-// M223: the retired standalone layout/font shaper artifacts. The single
-// unified core is the only wasm the wx runtime loads; any attempt to load
-// these basenames through the core loader fails closed.
-export const LEGACY_STANDALONE_KERNEL_WASM_BASENAMES = Object.freeze([
-  'audit_layout_kernel.wasm',
-  'audit_layout_kernel.wasm.br',
-  'audit_font_shaper.wasm',
-  'audit_font_shaper.wasm.br',
+// M329 canonical core package-path rule (final form, no per-legacy-name list):
+// the single unified core at WX_WASM_CORE_PACKAGE_PATHS.core /
+// .coreBr (audit-wasm/audit_core.wasm[.br]) is the ONLY wasm the wx runtime
+// loads. Every other package path fails closed in loadWxCoreWasm; an explicit
+// packagePath/brPackagePath is accepted only when it normalizes to one of
+// the canonical core paths inside the audit-wasm/ subpackage.
+export const CANONICAL_CORE_WASM_PACKAGE_PATHS = Object.freeze([
+  WX_WASM_CORE_PACKAGE_PATHS.core,
+  WX_WASM_CORE_PACKAGE_PATHS.coreBr,
 ]);
 
-export function isLegacyStandaloneKernelWasmPath(relPath) {
-  if (typeof relPath !== 'string' || relPath.length === 0) return false;
-  const base = relPath.replace(/\\/g, '/').split('/').pop().toLowerCase();
-  return LEGACY_STANDALONE_KERNEL_WASM_BASENAMES.includes(base);
+export function isCanonicalCoreWasmPackagePath(cleanPath) {
+  return typeof cleanPath === 'string' && CANONICAL_CORE_WASM_PACKAGE_PATHS.includes(cleanPath);
 }
 
 export class WxWasmLoaderError extends Error {
@@ -1076,81 +1078,21 @@ export function verifyCoreWasmAbi(exportsObj, label = 'audit-core') {
   return { abiVersion: version, capabilities: mask };
 }
 
-// M232: build a namespace-scoped exports view from a validated core exports
-// table (only the named namespace functions plus the shared `memory` export).
-// The canonical adapters accept the full ABI v3 core exports table directly, so
-// wx boot/font no longer project namespaces; the helper stays on the loader
-// surface for explicit namespace-view callers and bundle re-exports.
-export function selectCoreNamespaceExports(exportsObj, names, label = 'audit-core') {
-  if (!exportsObj || typeof exportsObj !== 'object') {
-    throw new WxWasmLoaderError(
-      `selectCoreNamespaceExports(${label}): exports object is required, got ${describeValue(exportsObj)}`,
-      WX_WASM_ERROR_CODES.EXPORTS_INVALID,
-      { phase: 'exports' },
-    );
-  }
-  if (!Array.isArray(names) || names.length === 0) {
-    throw new WxWasmLoaderError(
-      `selectCoreNamespaceExports(${label}): namespace export names must be a non-empty array`,
-      WX_WASM_ERROR_CODES.INVALID_OPTIONS,
-      { phase: 'options' },
-    );
-  }
-  const missing = [];
-  const view = {};
-  for (const name of names) {
-    let value;
-    try {
-      value = exportsObj[name];
-    } catch (e) {
-      throw new WxWasmLoaderError(
-        `selectCoreNamespaceExports(${label}): reading export ${name} threw: ${errorMessage(e)}`,
-        WX_WASM_ERROR_CODES.EXPORTS_INVALID,
-        { phase: 'exports', cause: e },
-      );
-    }
-    if (typeof value !== 'function') missing.push(name);
-    else view[name] = value;
-  }
-  if (missing.length > 0) {
-    throw new WxWasmLoaderError(
-      `selectCoreNamespaceExports(${label}): missing ${missing.length} namespace export(s): ${missing.join(', ')}`,
-      WX_WASM_ERROR_CODES.MISSING_EXPORTS,
-      { phase: 'exports', missing },
-    );
-  }
-  let memory;
-  try {
-    memory = exportsObj.memory;
-  } catch (e) {
-    throw new WxWasmLoaderError(
-      `selectCoreNamespaceExports(${label}): reading memory threw: ${errorMessage(e)}`,
-      WX_WASM_ERROR_CODES.EXPORTS_INVALID,
-      { phase: 'exports', cause: e },
-    );
-  }
-  if (!memory || typeof memory !== 'object' || !memory.buffer || typeof memory.buffer.byteLength !== 'number') {
-    throw new WxWasmLoaderError(
-      `selectCoreNamespaceExports(${label}): memory export is missing or malformed`,
-      WX_WASM_ERROR_CODES.EXPORTS_INVALID,
-      { phase: 'exports', invalid: [{ name: 'memory', reason: 'memory export must expose a buffer with numeric byteLength' }] },
-    );
-  }
-  view.memory = memory;
-  return view;
-}
-
 // Load the unified persistent core through the wx wasm loader's `audit-core`
 // profile (173 required exports / 178 allowed: 170 namespace + 3 optional
 // content-info + 2 core ABI + memory + __data_end/__heap_base, abi 3, caps
 // 0x1ffe, strict unexpected-export rejection, ABI probe).
 // Signature mirrors instantiateWxWasm's options object plus:
-//   - options.packagePath (default WX_ENTRY_AUDIT_CORE_WASM_PATHS.core)
-//   - options.brPackagePath (explicit .wasm.br twin; default `${path}.br`)
+//   - options.packagePath (default WX_ENTRY_AUDIT_CORE_WASM_PATHS.core; only
+//     canonical audit-wasm/audit_core.wasm[.br] paths are accepted)
+//   - options.brPackagePath (explicit .wasm.br twin; default `${path}.br`;
+//     only canonical audit-wasm/audit_core.wasm[.br] paths are accepted)
 //   - options.brFallback (default true; skipped for explicit `.wasm.br` input,
 //     `bytes` input or `mode: 'bytes'`; an injected instantiateWxWasmFn
 //     receives both candidate paths)
 //   - options.instantiateWxWasmFn (test/integration injection)
+// Every non-canonical package path fails closed with
+// WX_WASM_NON_CANONICAL_CORE_PATH before any instantiate attempt.
 // `options.expectedExports` is rejected: the unified core is pinned to the
 // strict audit-core ABI v3 profile (no widening).
 // Success result: instantiateWxWasm result plus `corePath`, `coreBrFallback`,
@@ -1160,19 +1102,21 @@ export async function loadWxCoreWasm(options = {}) {
   if (options.expectedExports !== undefined) {
     throw optionError('options.expectedExports is not supported by loadWxCoreWasm: the unified core is pinned to the strict audit-core ABI v3 profile');
   }
+  const nonCanonicalPathError = (badPath) => new WxWasmLoaderError(
+    `loadWxCoreWasm(${badPath}): only the canonical unified core package paths ${CANONICAL_CORE_WASM_PACKAGE_PATHS.join(' / ')} are loadable (single unified core inside the audit-wasm/ subpackage); explicit packagePath must normalize to one of them`,
+    WX_WASM_ERROR_CODES.NON_CANONICAL_CORE_PATH,
+    { phase: 'core-load', path: badPath },
+  );
   const rawPath = options.packagePath !== undefined ? options.packagePath : WX_ENTRY_AUDIT_CORE_WASM_PATHS.core;
   const cleanPath = cleanPackageWasmPath(rawPath);
-  if (isLegacyStandaloneKernelWasmPath(cleanPath)) {
-    throw new WxWasmLoaderError(
-      `loadWxCoreWasm(${cleanPath}): standalone layout/font shaper wasm was retired (M223); the single unified core ${WX_ENTRY_AUDIT_CORE_WASM_PATHS.core} is the only wasm the wx runtime loads`,
-      WX_WASM_ERROR_CODES.LEGACY_KERNEL_PATH,
-      { phase: 'core-load', path: cleanPath },
-    );
-  }
+  if (!isCanonicalCoreWasmPackagePath(cleanPath)) throw nonCanonicalPathError(cleanPath);
+  let explicitBrCandidate = null;
   if (options.brPackagePath !== undefined && options.brPackagePath !== null) {
     if (typeof options.brPackagePath !== 'string' || options.brPackagePath.length === 0) {
       throw optionError(`options.brPackagePath must be a non-empty string, got ${describeValue(options.brPackagePath)}`);
     }
+    explicitBrCandidate = cleanPackageWasmPath(options.brPackagePath);
+    if (!isCanonicalCoreWasmPackagePath(explicitBrCandidate)) throw nonCanonicalPathError(explicitBrCandidate);
   }
   if (options.brFallback !== undefined && typeof options.brFallback !== 'boolean') {
     throw optionError('options.brFallback must be a boolean');
@@ -1180,9 +1124,7 @@ export async function loadWxCoreWasm(options = {}) {
   const isBrInput = /\.wasm\.br$/i.test(cleanPath);
   const brCandidate = isBrInput
     ? null
-    : (options.brPackagePath !== undefined && options.brPackagePath !== null
-      ? cleanPackageWasmPath(options.brPackagePath)
-      : coreWasmBrPath(cleanPath));
+    : (explicitBrCandidate !== null ? explicitBrCandidate : coreWasmBrPath(cleanPath));
   const instantiateFn = options.instantiateWxWasmFn !== undefined ? options.instantiateWxWasmFn : instantiateWxWasm;
   if (typeof instantiateFn !== 'function') {
     throw optionError(`options.instantiateWxWasmFn must be a function, got ${describeValue(options.instantiateWxWasmFn)}`);
