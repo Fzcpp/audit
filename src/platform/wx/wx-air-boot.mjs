@@ -28,13 +28,16 @@
  *     `layoutWasmInstance` / `layoutInstance` / `layoutExports` /
  *     `layoutWasmExports`) fail closed with WX_AIR_BOOT_LEGACY_WASM_UNSUPPORTED.
  *     Metrics require a baked FontAsset (`options.fontAsset` / `options.fontAssets`,
- *     e.g. games/<id>/font.faf1) or an explicit `options.fontMetricsProvider`
- *     override; without one the boot fails closed with
- *     WX_AIR_BOOT_FONT_REQUIRED. Raw .ttf face bytes (`fontFaces` / `faces` /
+ *     e.g. games/<id>/font.faf1) — the sole metric authority (M273); without one
+ *     the boot fails closed with WX_AIR_BOOT_FONT_REQUIRED. The retired explicit
+ *     metrics provider options (`options.fontMetricsProvider` /
+ *     `options.metricsProvider`) and the retired `options.strictFontAsset`
+ *     switch fail closed with WX_AIR_BOOT_INVALID_OPTIONS.
+ *     Raw .ttf face bytes (`fontFaces` / `faces` /
  *     `fontBytes`) only open raster/loadFont faces and never act as a metrics
  *     fallback (legacy ttf metrics path removed).
  *   - Runtime: `createAir1RuntimeAssembly({ doc, platform, shaper,
- *     metricsProvider, cssTexts, ... })` runs style resolve -> layout ->
+ *     cssTexts, ... })` runs style resolve -> layout ->
  *     render plan -> WebGL2 draw on that single tree. Every frame is driven by
  *     the controller (`renderFrame` / `step` / `start` / `stop`); `dispose`
  *     tears down the input bridge, layout feedback, assembly, host and owned
@@ -213,7 +216,6 @@ const ASSEMBLY_OPTION_KEYS = Object.freeze([
   'fontAsset',
   'fontAssets',
   'fontAssetFamily',
-  'strictFontAsset',
   'defaultFontSizePx',
   'defaultFontWeight',
   'defaultFontStyle',
@@ -401,17 +403,22 @@ function normalizeFontFaces(raw, label) {
   throw optionError(`${label} must be an array of face descriptors, a Map, or a family -> bytes map`);
 }
 
-function resolveMetricsProvider(options) {
-  const raw = options.fontMetricsProvider !== undefined
-    ? options.fontMetricsProvider
-    : options.metricsProvider;
-  if (raw === undefined || raw === null) return null;
-  if (!isObjectLike(raw)
-    || typeof raw.getAdvance !== 'function'
-    || typeof raw.getMetrics !== 'function') {
-    throw optionError('options.fontMetricsProvider must expose getAdvance() and getMetrics()');
+// M273: the Rust FontAsset authority (options.fontAsset / options.fontAssets) is
+// the sole metric path and uncovered glyphs always fail closed. The retired
+// explicit metrics provider injection and strictFontAsset switch fail closed at
+// the wx level with WX_AIR_BOOT_INVALID_OPTIONS.
+function rejectRetiredFontOptions(options) {
+  const passedMetricsProviders = ['fontMetricsProvider', 'metricsProvider'].filter((key) => options[key] !== undefined);
+  if (passedMetricsProviders.length > 0) {
+    throw optionError(
+      `options.${passedMetricsProviders.join(' / options.')} is no longer supported (retired M273): the baked FontAsset (options.fontAsset / options.fontAssets) is the sole metrics authority`,
+    );
   }
-  return raw;
+  if (options.strictFontAsset !== undefined) {
+    throw optionError(
+      'options.strictFontAsset is no longer supported (retired M273): uncovered glyphs always fail closed against the FontAsset authority',
+    );
+  }
 }
 
 function positiveNumber(value) {
@@ -458,7 +465,6 @@ function buildFontShaperOptions(options, wx, normalizedFaces, familyHint, sizePx
  * @param {Function} [options.runGameScripts] Synchronous native callback ({ window, document, platform }).
  * @param {object|Array|Map} [options.fontAsset] Baked FontAsset (FAF1) metrics source.
  * @param {Array|Map|object} [options.fontFaces] Optional raster face descriptors (never a metrics fallback).
- * @param {object} [options.fontMetricsProvider] Deterministic metrics provider override.
  * @returns {Promise<object>} boot controller
  */
 export async function createWxAirBoot(options = {}) {
@@ -482,6 +488,7 @@ export async function createWxAirBoot(options = {}) {
     );
   }
   validateKernelModeOptions(options);
+  rejectRetiredFontOptions(options);
   if (options.runGameScripts !== undefined && typeof options.runGameScripts !== 'function') {
     throw optionError('options.runGameScripts must be a function when provided');
   }
@@ -507,15 +514,14 @@ export async function createWxAirBoot(options = {}) {
     assertApr1ByteHeader(precompiledRules);
   }
   const keyframesAlias = normalizeKeyframesOption(options.keyframes);
-  const explicitMetricsProvider = resolveMetricsProvider(options);
   const faceSource = options.fontFaces !== undefined ? options.fontFaces : options.faces;
   const faceLabel = options.fontFaces !== undefined ? 'options.fontFaces' : 'options.faces';
   const normalizedFaces = normalizeFontFaces(faceSource, faceLabel);
   const fontAssetOptionActive = (options.fontAsset !== undefined && options.fontAsset !== null)
     || (options.fontAssets !== undefined && options.fontAssets !== null);
-  if (explicitMetricsProvider === null && !fontAssetOptionActive) {
+  if (!fontAssetOptionActive) {
     throw new WxAirBootError(
-      'createWxAirBoot: a baked FontAsset (options.fontAsset / options.fontAssets, e.g. games/<id>/font.faf1) or options.fontMetricsProvider is required; raw .ttf font metrics fallback is forbidden',
+      'createWxAirBoot: a baked FontAsset (options.fontAsset / options.fontAssets, e.g. games/<id>/font.faf1) is required; the FontAsset authority is the sole metrics source and raw .ttf font metrics fallback is forbidden',
       WX_AIR_BOOT_ERROR_CODES.FONT_REQUIRED,
     );
   }
@@ -697,12 +703,9 @@ export async function createWxAirBoot(options = {}) {
       exportCount: fontResult.exportCount,
       openedFaces: Array.isArray(fontResult.openedFaces) ? fontResult.openedFaces.map((entry) => ({ ...entry })) : [],
     };
-    // FontAsset mode: never hand the shaper-backed provider to the assembly (it
-    // would shadow the FontAsset provider as an explicit override); the
-    // assembly builds its FontAsset metrics provider from the forwarded options.
-    const effectiveMetricsProvider = explicitMetricsProvider !== null
-      ? explicitMetricsProvider
-      : (fontAssetOptionActive ? null : fontResult.fontMetricsProvider);
+    // M273: the baked FontAsset is the sole metric authority; the assembly
+    // builds its FontAsset metrics provider from the forwarded options (a
+    // FontAsset was required above, and explicit provider injection fails closed).
 
     // 4b. Layout kernel exports come from the same unified core instantiation:
     // the full validated ABI v3 core exports table is handed to the assembly.
@@ -717,7 +720,6 @@ export async function createWxAirBoot(options = {}) {
       cssTexts,
       shaper,
     };
-    if (effectiveMetricsProvider !== null) assemblyOptions.metricsProvider = effectiveMetricsProvider;
     assemblyOptions.layoutExports = coreExports;
     for (const key of ASSEMBLY_OPTION_KEYS) {
       if (options[key] !== undefined) assemblyOptions[key] = options[key];
@@ -944,7 +946,6 @@ export async function createWxAirBoot(options = {}) {
         font: {
           ...fontWasmMeta,
           openedFaces: fontWasmMeta.openedFaces.map((entry) => ({ ...entry })),
-          metricsProviderOverridden: explicitMetricsProvider !== null,
         },
         assembly: assemblyStats,
         input: inputStats,
@@ -959,7 +960,8 @@ export async function createWxAirBoot(options = {}) {
       host,
       shaper,
       fontMetricsProvider: (assembly && assembly.fontEngine && assembly.fontEngine.metricsProvider)
-        || effectiveMetricsProvider,
+        ? assembly.fontEngine.metricsProvider
+        : null,
       coreWasm: coreWasmMeta
         ? { ...coreWasmMeta, attemptedPaths: coreWasmMeta.attemptedPaths ? coreWasmMeta.attemptedPaths.slice() : undefined }
         : null,

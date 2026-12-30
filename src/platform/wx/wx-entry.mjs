@@ -544,6 +544,14 @@ export function createWxEntry(options = {}) {
         'WX_ENTRY_CSS_TEXT_COMPILE_UNSUPPORTED',
       );
     }
+    // M273: strictFontAsset is deleted (uncovered glyphs always fail closed);
+    // reject it fail-closed and never inject or forward the removed switch.
+    if (bootOptions.strictFontAsset !== undefined) {
+      throw new WxEntryError(
+        `bootGame(${subName}): strictFontAsset is no longer supported (retired M273: uncovered glyphs always fail closed against the FontAsset authority)`,
+        'WX_ENTRY_STRICT_FONT_ASSET_UNSUPPORTED',
+      );
+    }
     const explicitPrecompiledRules = bootOptions.precompiledRules !== undefined && bootOptions.precompiledRules !== null;
     let precompiledRules;
     let rulesFromPackage = false;
@@ -728,7 +736,6 @@ export function createWxEntry(options = {}) {
       airOptions.fontAssetFamily = bootOptions.fontAssetFamily !== undefined && bootOptions.fontAssetFamily !== null
         ? bootOptions.fontAssetFamily
         : fontFamily;
-      airOptions.strictFontAsset = bootOptions.strictFontAsset === undefined ? true : Boolean(bootOptions.strictFontAsset);
     }
     airOptions.wx = wx;
     airOptions.html = html;

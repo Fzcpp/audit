@@ -243,7 +243,7 @@ test('bootGame boots the injected createWxAirBoot with decoded template.html, pa
   assert.equal(opts.connectInput, false);
   assert.deepEqual(new Uint8Array(opts.fontAsset), faf1, 'packaged font.faf1 bytes injected as FontAsset');
   assert.equal(opts.fontAssetFamily, WX_ENTRY_DEFAULT_FONT_FAMILY);
-  assert.equal(opts.strictFontAsset, true);
+  assert.equal(Object.prototype.hasOwnProperty.call(opts, 'strictFontAsset'), false, 'retired strictFontAsset must not be injected');
   assert.equal(Object.prototype.hasOwnProperty.call(opts, 'fontFaces'), false, 'legacy .ttf fontFaces must not be produced');
   // Phase F: packaged rules.apr1 bytes + keyframes.json sidecar are injected
   // and forwarded to createWxAirBoot under precompiledRules / keyframes.
@@ -281,6 +281,14 @@ test('bootGame boots the injected createWxAirBoot with decoded template.html, pa
       entry.bootGame('audit-smoke', { allowCssTextCompile: allow }),
       (e) => e instanceof WxEntryError && e.code === 'WX_ENTRY_CSS_TEXT_COMPILE_UNSUPPORTED',
       String(allow),
+    );
+  }
+  // M273 retired strictFontAsset switch fails closed and is never forwarded.
+  for (const strictFontAsset of [true, false]) {
+    await assert.rejects(
+      entry.bootGame('audit-smoke', { strictFontAsset }),
+      (e) => e instanceof WxEntryError && e.code === 'WX_ENTRY_STRICT_FONT_ASSET_UNSUPPORTED',
+      String(strictFontAsset),
     );
   }
   assert.equal(calls.length, 2, 'legacy options must never call createWxAirBoot');
