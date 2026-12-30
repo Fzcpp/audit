@@ -16,6 +16,10 @@
 // M374 rebuilt `dist-v2`/`dist-v3`/`dist-v4` deterministically against the
 // merged M346 render-plan KG-vis visibility slice and M369 style kernel,
 // keeping the anim-v2 extension flags linked with no export change.
+// M382 rebuilt `dist-v2`/`dist-v3`/`dist-v4` deterministically against the
+// merged M378 render-plan S2f conic/repeating/unit-context slice (render
+// abi-v6 default-off in the core), keeping the anim-v2 extension flags
+// linked with no export change.
 
 import test from 'node:test';
 import assert from 'node:assert/strict';

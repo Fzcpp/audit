@@ -44,6 +44,11 @@
 // unchanged (v2 159 / 156 / abi 2 / 0xffe; v3 178 = 175 functions / abi 3 /
 // 0x1ffe; v4 196 = 193 functions / abi 4 / 0x7ffe); `dist/` (v1) stays the
 // M295 artifact.
+// M382 rebuilt only `dist-v2`/`dist-v3`/`dist-v4` deterministically against
+// the merged M378 render-plan S2f conic/repeating/unit-context slice (render
+// abi-v6 default-off in the core): export surfaces again unchanged (v2 159 /
+// 156 / abi 2 / 0xffe; v3 178 = 175 functions / abi 3 / 0x1ffe; v4 196 = 193
+// functions / abi 4 / 0x7ffe); `dist/` (v1) stays the M295 artifact.
 // M289 enables `audit-style-kernel/content-info` inside core `abi-v3`: the 3
 // `air_style_content_*` exports are a tolerated optional additive group
 // (base 172 functions / 175 exports OR full trio 175 functions / 178
