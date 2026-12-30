@@ -1,8 +1,9 @@
 /**
- * JS helpers for the Core ABI v3 handoff registry (`CAP_ARENA_HANDOFF`,
- * M254; contract in `crates/audit-core/ABI.md` §11).
+ * JS helpers for the Core ABI v3/v4 handoff registry (`CAP_ARENA_HANDOFF`,
+ * M254/M375; contract in `crates/audit-core/ABI.md` §11).
  *
- * The unified core v3 module (`crates/audit-core/dist-v3/audit_core.wasm`)
+ * The unified core module (ABI v3 `crates/audit-core/dist-v3/audit_core.wasm`
+ * or ABI v4 `crates/audit-core/dist-v4/audit_core.wasm`)
  * links a thread-local segment registry (`crates/audit-arena/src/handoff.rs`)
  * exposed through seven `air_arena_*` exports. Producers (style / layout)
  * publish segment descriptors and ids; consumers (layout / render) borrow the
@@ -10,14 +11,15 @@
  * JS-side client for that registry:
  *
  *   - `createCoreHandoffBinding(core, options)` validates a core binding
- *     fail-closed: `air_core_abi_version() === 3`, a valid `0x1ffe` capability
- *     mask with `CAP_ARENA_HANDOFF` (0x1000) set, all seven `air_arena_*`
- *     exports callable, `air_arena_handoff_abi_version() === 1`, and one
- *     shared memory. ABI v1/v2 cores and any missing export/capability are
- *     rejected with a typed `CoreHandoffError`; there is no silent downgrade.
- *   - `loadCoreHandoff(options)` / `loadCoreHandoffAsync(options)` load the
- *     committed dist-v3 artifact (or an injected core binding) through the
- *     ABI v3 core-loader profile and wrap it in the same binding.
+ *     fail-closed: `air_core_abi_version() === 3` or `4`, a valid capability
+ *     mask for that ABI (v3 `0x1ffe` / v4 `0x7ffe`) with `CAP_ARENA_HANDOFF`
+ *     (0x1000) set, all seven `air_arena_*` exports callable,
+ *     `air_arena_handoff_abi_version() === 1`, and one shared memory. ABI
+ *     v1/v2 cores and any missing export/capability are rejected with a typed
+ *     `CoreHandoffError`; there is no silent downgrade.
+ *   - `loadCoreHandoff(options)` / `loadCoreHandoffAsync(options)` load a
+ *     committed ABI v3/v4 core artifact (or an injected core binding) through
+ *     the dual-ABI core-loader profile and wrap it in the same binding.
  *   - Segment helpers: `segmentCount()`, `epoch()`, `ptr(id)`,
  *     `validate(id, kind, expectedLen, align)`, `release(id)`,
  *     `desc(id, scratch)`, `tryDesc(id, scratch)` and `bytes(id, scratch)`
@@ -465,8 +467,8 @@ function checkScratchBounds(memory, pointer, bytes) {
 }
 
 /**
- * Validate and bind a unified core ABI v3 handoff registry. Fail-closed:
- * rejects non-v3 cores, capability masks without `CAP_ARENA_HANDOFF`, missing
+ * Validate and bind a unified core ABI v3/v4 handoff registry. Fail-closed:
+ * rejects non-v3/v4 cores, capability masks without `CAP_ARENA_HANDOFF`, missing
  * `air_arena_*` exports, a wrong handoff ABI version and missing/invalid
  * memory with typed `CoreHandoffError`s.
  *
@@ -746,8 +748,8 @@ function handoffLoadAbiOption(opts) {
 }
 
 /**
- * Load a dist-v3 core (from `wasmBytes` / `wasmModule` through the ABI v3
- * core-loader profile) or bind an injected exports/instance/`{ exports, memory }`
+ * Load an ABI v3 or v4 core (from `wasmBytes` / `wasmModule` through the
+ * dual-ABI core-loader profile) or bind an injected exports/instance/`{ exports, memory }`
  * core, and return the validated handoff binding.
  */
 export function loadCoreHandoff(options = {}) {
