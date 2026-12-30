@@ -46,7 +46,7 @@
  *   - Adapter pre-scan rejects features the kernel cannot see (typed codes):
  *     pseudo elements (`STAGING_UNSUPPORTED_PSEUDO`), residual legacy paint
  *     fields not represented in the 128-word row — mix-blend-mode, isolation,
- *     outline (`STAGING_UNSUPPORTED_LEGACY_EXTRAS`), images / SVG resources
+ *     outline / native form-control declarations (`STAGING_UNSUPPORTED_LEGACY_EXTRAS`), images / SVG resources
  *     (`STAGING_UNSUPPORTED_RESOURCE`), active animation/transition sampling
  *     inputs (`STAGING_UNSUPPORTED_ANIMATION`), text features without a row
  *     slot — run/glyph text-fill/text-shadow, run-level stroke, glyph-level
@@ -70,7 +70,10 @@
  *     `pseudo-content`, `text-decoration`, `selection`); items carry
  *     the kernel matrix (`item.matrix` from the item matrix table) and
  *     resolved `originPx` when non-zero; `textShadow` layers are reattached
- *     from the text-shadow table to glyph items; composite items
+ *     from the text-shadow table to glyph items (M296 S2i-0: rebuilt from the
+ *     staged raw shadow row with layer alpha recomputed in f64 against the
+ *     staged accumulated glyph opacity, falling back to the table row when
+ *     the layer sequence cannot be aligned); composite items
  *     (`backdrop-blur` / `filter`) reattach `resolvedClipPath` decoded from
  *     the clip table; `boxes`, `textRuns`, `backdropBlurs` and `filters`
  *     mirrors are materialized from the decoded items/staged runs. Kernel
@@ -1398,6 +1401,16 @@ function hasOutlineDeclaration(source) {
   return false;
 }
 
+function hasFormControlDeclaration(source) {
+  if (!source || typeof source !== 'object') return false;
+  if (present(readProp(source, 'formControl').value)) return true;
+  if (present(readProp(source, 'formControls').value)) return true;
+  for (const key of ['formControlKind', 'formControlMode', 'formFraction', 'accentColor', 'checked', 'indeterminate']) {
+    if (present(readProp(source, key).value)) return true;
+  }
+  return false;
+}
+
 function hasSelectionDeclaration(source) {
   if (!source || typeof source !== 'object') return false;
   return present(readProp(source, 'selectionStyle').value)
@@ -1443,9 +1456,15 @@ function checkStyleSupport({ nodeId, normalized, rawStyle, extras, row, rawLayou
   // M268 S2c: text decoration / selection / background-clip:text gradient fill
   // are staged as text metadata descriptors (see the staging contract in the
   // module header); only residual legacy paint fields without any kernel slot
-  // (outline) keep failing closed here.
+  // (outline, native form-control declarations) keep failing closed here.
   if (hasOutlineDeclaration(rawStyle) || hasOutlineDeclaration(extras)) {
     failLegacyExtras(nodeId, 'outline', 'outline');
+  }
+  // M296 S2i-0: native form-control primitives (M873) have no row channel or
+  // production style carrier; any staged declaration fails closed instead of
+  // being silently dropped.
+  if (hasFormControlDeclaration(rawStyle) || hasFormControlDeclaration(extras)) {
+    failLegacyExtras(nodeId, 'formControl', 'formControl');
   }
 
   // 2. Legacy paint channels present in the JS-oracle normalized style but
@@ -2756,6 +2775,7 @@ export function preparePlanInput(input, env = {}) {
   const runRows = [];
   const glyphRows = [];
   const runsInfo = [];
+  const nodeTextShadowMeta = new Map();
   const stats = {
     nodes: 0,
     styleRows: 0,
@@ -2819,6 +2839,17 @@ export function preparePlanInput(input, env = {}) {
     } catch (error) {
       return normalizeStyle(null, legacySideTables, extras, undefined);
     }
+  }
+  function recordNodeTextShadowMeta(rec) {
+    if (rec.nodeId < 0) return;
+    if (nodeTextShadowMeta.has(rec.nodeId)) {
+      nodeTextShadowMeta.set(rec.nodeId, null);
+      return;
+    }
+    nodeTextShadowMeta.set(rec.nodeId, {
+      opacity: rec.accumulatedOpacity,
+      layers: rec.inheritedTextShadow,
+    });
   }
   function walk(node, parentRec, ancestors, isRoot) {
     guard += 1;
@@ -2889,6 +2920,15 @@ export function preparePlanInput(input, env = {}) {
       const ownClips = (normalized.overflowX !== undefined && (normalized.overflowX >>> 0) !== 0)
         || (normalized.overflowY !== undefined && (normalized.overflowY >>> 0) !== 0);
       const hasClip = ownClips || (parentRec ? parentRec.hasClip === true : false);
+      // M296 S2i-0: f64 opacity accumulation + effective raw text-shadow layers
+      // (mirrors the JS walker's ctx.opacity / inheritedTextShadow) so the
+      // text-shadow table reattach can recompute layer alpha in f64 instead of
+      // keeping the kernel table's f32-rounded alpha.
+      const accumulatedOpacity = clamp01((parentRec ? parentRec.accumulatedOpacity : 1) * normalized.opacity);
+      const ownTextShadow = Array.isArray(normalized.textShadowRef) && normalized.textShadowRef.length > 0
+        ? normalized.textShadowRef
+        : null;
+      const inheritedTextShadow = ownTextShadow || (parentRec ? parentRec.inheritedTextShadow : null);
       const rec = {
         index: nodes.length,
         node,
@@ -2908,8 +2948,11 @@ export function preparePlanInput(input, env = {}) {
         inheritedSelection,
         inheritedTextGradient,
         hasClip,
+        accumulatedOpacity,
+        inheritedTextShadow,
       };
       nodes.push(rec);
+      recordNodeTextShadowMeta(rec);
       if (normalized.display === DISPLAY_NONE) return rec;
       const kids = childrenOf(node);
       if (kids.length > 0) {
@@ -3097,6 +3140,14 @@ export function preparePlanInput(input, env = {}) {
     }
     const runRow = stageTextRuns({ runs, nodeId, runRows, glyphRows, runsInfo, runMeta, nodeMetaInfo });
     const paintsText = runs.some((run) => Array.isArray(run.glyphs) && run.glyphs.length > 0);
+    const distinctOwn = rawStyle !== null && rawStyle !== (parentRec ? parentRec.rawStyle : null);
+    const accumulatedOpacity = clamp01(
+      (parentRec ? parentRec.accumulatedOpacity : 1) * (distinctOwn ? effectiveStyle.opacity : 1),
+    );
+    const ownTextShadow = Array.isArray(effectiveStyle.textShadowRef) && effectiveStyle.textShadowRef.length > 0
+      ? effectiveStyle.textShadowRef
+      : null;
+    const inheritedTextShadow = ownTextShadow || (parentRec ? parentRec.inheritedTextShadow : null);
     const rec = {
       index: nodes.length,
       node,
@@ -3115,8 +3166,11 @@ export function preparePlanInput(input, env = {}) {
       sharedRow: shared,
       paintsText,
       textPaintRef,
+      accumulatedOpacity,
+      inheritedTextShadow,
     };
     nodes.push(rec);
+    recordNodeTextShadowMeta(rec);
     return rec;
   }
 
@@ -3228,6 +3282,7 @@ export function preparePlanInput(input, env = {}) {
     glyphWords,
     ust1Words,
     runsInfo,
+    nodeTextShadowMeta,
     stats,
   };
 }
@@ -3495,25 +3550,59 @@ function decodeKernelOutputs(out) {
     }
   }
   // Reattach text-shadow layers (stride 8: [itemIndex, x, y, blur, r, g, b, a]).
+  // M296 S2i-0: the kernel table stores the layer alpha as f32 (rounded after
+  // `clamp01(rawAlpha * opacity)`), which drifts by one f32 ulp from the JS
+  // expander's f64 `scaledTextShadows` product at arbitrary opacity. Rebuild
+  // the layers from the staged raw shadow row (x/y/blur/rgb f64) and recompute
+  // alpha in f64 with the staged accumulated glyph opacity so reattached
+  // layers match the JS plan oracle byte-for-byte. Fall back to the table row
+  // whenever the raw layer sequence cannot be aligned 1:1 (invisible-layer
+  // count mismatch, or unavailable/ambiguous staged meta).
+  const rawTextShadowMeta = out.prepared ? out.prepared.nodeTextShadowMeta : null;
+  const textShadowMeta = rawTextShadowMeta instanceof Map ? rawTextShadowMeta : null;
   const textShadowCount = Math.floor(out.textShadows.length / TEXT_SHADOW_STRIDE_FLOATS);
+  const textShadowRowsByItem = new Map();
   for (let i = 0; i < textShadowCount; i += 1) {
     const base = i * TEXT_SHADOW_STRIDE_FLOATS;
     const itemIndex = Math.round(out.textShadows[base]);
+    const rows = textShadowRowsByItem.get(itemIndex);
+    if (rows) rows.push(base);
+    else textShadowRowsByItem.set(itemIndex, [base]);
+  }
+  for (const [itemIndex, bases] of textShadowRowsByItem) {
     const item = items[itemIndex];
     if (!item) continue;
-    const layer = {
-      x: out.textShadows[base + 1],
-      y: out.textShadows[base + 2],
-      blur: out.textShadows[base + 3],
-      color: [
-        out.textShadows[base + 4],
-        out.textShadows[base + 5],
-        out.textShadows[base + 6],
-        out.textShadows[base + 7],
-      ],
-    };
-    if (Array.isArray(item.textShadow)) item.textShadow.push(layer);
-    else item.textShadow = [layer];
+    let layers = null;
+    const meta = textShadowMeta ? textShadowMeta.get(item.nodeId) : null;
+    if (meta && Array.isArray(meta.layers) && meta.layers.length > 0) {
+      const rebuilt = [];
+      for (const raw of meta.layers) {
+        const alpha = clamp01(raw.color[3] * meta.opacity);
+        if (!(alpha > 0)) continue;
+        rebuilt.push({
+          x: raw.x,
+          y: raw.y,
+          blur: raw.blur,
+          color: [raw.color[0], raw.color[1], raw.color[2], alpha],
+        });
+      }
+      if (rebuilt.length === bases.length) layers = rebuilt;
+    }
+    if (!layers) {
+      layers = bases.map((base) => ({
+        x: out.textShadows[base + 1],
+        y: out.textShadows[base + 2],
+        blur: out.textShadows[base + 3],
+        color: [
+          out.textShadows[base + 4],
+          out.textShadows[base + 5],
+          out.textShadows[base + 6],
+          out.textShadows[base + 7],
+        ],
+      }));
+    }
+    if (Array.isArray(item.textShadow)) item.textShadow.push(...layers);
+    else item.textShadow = layers;
   }
   // Composite items reattach resolvedClipPath decoded from the clip table.
   if (out.clipTable) {
