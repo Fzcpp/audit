@@ -209,9 +209,10 @@
  *     incrementally on the same resolver; static `@keyframes` come from the
  *     host's sidecar (`options.keyframesOf` / `options.getKeyframes`).
  *
- * Style kernel mode (M260, opt-in, ADR-030/ADR-032 W3.4 stage 1):
- *   - `options.styleKernelMode: 'js'` (default) keeps the `StyleResolver` path
- *     above unchanged. `options.styleKernelMode: 'kernel'` constructs the M250
+ * Style kernel mode (M260; default 'kernel' since M453, ADR-030/ADR-032 S3b):
+ *   - `options.styleKernelMode: 'js'` (explicit legacy oracle) keeps the
+ *     `StyleResolver` path above unchanged. `options.styleKernelMode: 'kernel'`
+ *     (default since M453) constructs the M250
  *     style-kernel resolver facade (`src/air-style/kernel-resolver.mjs`) from
  *     APR1 v1 `precompiledRules` bytes (the facade merges `BASE_HIDE_RULES`
  *     into the rule table itself) plus a unified core advertising the STYLE
@@ -332,6 +333,7 @@ import {
   createStyleKernelResolverView,
 } from '../air-style/kernel-resolver.mjs';
 import { STYLE_KERNEL_RESOLVER_ERROR } from '../air-style/kernel-common.mjs';
+import { getStyleRecordV2Interner } from '../air-style/style-record-v2-emit.mjs';
 import { parseFilterList } from '../air-style/values.mjs';
 import { createLayoutEngine } from '../air-layout/engine.mjs';
 import { hasDefaultLayoutWasmSource } from '../air-layout/rust-layout.mjs';
@@ -374,11 +376,11 @@ function isPlainObject(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
-// M260: opt-in style kernel mode. Default 'js' keeps the StyleResolver path
-// byte-identical; 'kernel' routes style resolution through the M250 style
-// kernel resolver facade (`src/air-style/kernel-resolver.mjs`) backed by a
-// unified core advertising the STYLE namespace, or an explicit
-// `options.styleKernel` binding. No JS cascade fallback is provided in kernel
+// M260/M453: style kernel mode. Default 'kernel' routes style resolution
+// through the M250 style kernel resolver facade (`src/air-style/kernel-resolver.mjs`)
+// backed by a unified core advertising the STYLE namespace, or an explicit
+// `options.styleKernel` binding; explicit 'js' keeps the StyleResolver path
+// above byte-identical. No JS cascade fallback is provided in kernel
 // mode: a missing binding, missing STYLE capability, malformed rules or a
 // facade construction failure fail closed with AirAssemblyError.
 export const STYLE_KERNEL_MODE_JS = 'js';
@@ -386,7 +388,7 @@ export const STYLE_KERNEL_MODE_KERNEL = 'kernel';
 const STYLE_CORE_CAP_STYLE = 1 << 2;
 
 function normalizeStyleKernelModeOption(value) {
-  if (value === undefined || value === null) return STYLE_KERNEL_MODE_JS;
+  if (value === undefined || value === null) return STYLE_KERNEL_MODE_KERNEL;
   if (value === STYLE_KERNEL_MODE_JS || value === STYLE_KERNEL_MODE_KERNEL) return value;
   throw airAssemblyError(
     AIR_ASSEMBLY_ERROR.INVALID_OPTIONS,
@@ -2082,6 +2084,56 @@ function withResolverTransformTable(callerTables, resolver) {
   return { ...callerTables, transforms: base.transforms };
 }
 
+const KERNEL_SIDE_TABLE_POOL_KEYS = Object.freeze([
+  'resources',
+  'fontFamilies',
+  'keyframes',
+  'properties',
+  'gridLineNames',
+]);
+
+// M453: kernel-decoded side tables carry their string pools as 0-based arrays
+// (`tables.fontFamilies[0]` is id 1), while layout/UST1 consumers read the live
+// string->id interner attached to the container. Seed the interner from the
+// decoded pools so kernel-emitted font-family / keyframes / resource strings
+// resolve through `getStyleRecordV2Interner(tables)`.
+function seedKernelSideTablePools(tables) {
+  if (!tables || typeof tables !== 'object') return tables;
+  let interner;
+  try {
+    interner = getStyleRecordV2Interner(tables);
+  } catch (_internerError) {
+    return tables;
+  }
+  if (!interner || typeof interner !== 'object') return tables;
+  for (const key of KERNEL_SIDE_TABLE_POOL_KEYS) {
+    const pool = tables[key];
+    if (!Array.isArray(pool)) continue;
+    const map = interner[key];
+    if (!(map instanceof Map)) continue;
+    for (let i = 0; i < pool.length; i += 1) {
+      const text = pool[i];
+      if (typeof text === 'string' && !map.has(text)) map.set(text, i + 1);
+    }
+  }
+  return tables;
+}
+
+// Kernel resolver view whose side-table accessor seeds the decoded string
+// pools on every snapshot before returning it to runtime/layout hooks.
+function withSeededKernelSideTablePools(resolver) {
+  if (!resolver || typeof resolver !== 'object'
+    || typeof resolver.getStyleRecordV2SideTables !== 'function') return resolver;
+  const view = Object.create(resolver);
+  Object.defineProperty(view, 'getStyleRecordV2SideTables', {
+    enumerable: false,
+    configurable: false,
+    writable: false,
+    value: () => seedKernelSideTablePools(resolver.getStyleRecordV2SideTables()),
+  });
+  return view;
+}
+
 /**
  * Create the AIR1 runtime assembly.
  * @param {object} options
@@ -2104,10 +2156,11 @@ function withResolverTransformTable(callerTables, resolver) {
  *   incrementally on the same resolver. Static `@keyframes` and `@import` are not
  *   representable in APR1 (see the offline baker's diagnostics); `cssStats.precompiled`
  *   marks the path and `precompiledDiagnosticsCount` mirrors the table's diagnostics.
- * @param {'js'|'kernel'} [options.styleKernelMode='js'] M260 opt-in style kernel mode.
- *   `'js'` (default) keeps the existing `StyleResolver` path unchanged. `'kernel'`
- *   constructs the M250 style-kernel resolver facade from APR1 v1 `precompiledRules`
- *   bytes (BASE_HIDE_RULES merged at the rule-record level by the facade) plus a
+ * @param {'js'|'kernel'} [options.styleKernelMode='kernel'] M260 style kernel mode
+ *   (default `'kernel'` since M453; explicit `'js'` keeps the existing
+ *   `StyleResolver` path unchanged). `'kernel'` constructs the M250 style-kernel
+ *   resolver facade from APR1 v1 `precompiledRules` bytes (BASE_HIDE_RULES merged
+ *   at the rule-record level by the facade) plus a
  *   unified core advertising the STYLE namespace (or an explicit `options.styleKernel`
  *   binding) and routes `resolveTree` / `resolveDirty` / `resolveNode` /
  *   `resolvePseudo` / `getStyleRecordV2` / `getStyleRecordV2SideTables` / the
@@ -2336,6 +2389,7 @@ export function createAir1RuntimeAssembly(options = {}) {
   // cleared; folded into the render-plan provider version below.
   let pseudoDescriptorEpoch = 0;
   let styleResolver = null;
+  let runtimeStyleResolver = null;
   let kernelStyleFacade = null;
   let installedClipPathKernel = null;
   let layoutEngine = null;
@@ -2674,6 +2728,7 @@ export function createAir1RuntimeAssembly(options = {}) {
         );
       }
       styleResolver = createStyleKernelResolverView(kernelStyleFacade);
+      runtimeStyleResolver = withSeededKernelSideTablePools(styleResolver);
       // M347 (W3.5 S3): the layout hooks are v2-native through the M309
       // facade getters (getStyleRecordV2 / getStyleRecordV2SideTables /
       // getGridStyle / getMarginAuto / getTextStyle / getFlexStyle /
@@ -2682,7 +2737,9 @@ export function createAir1RuntimeAssembly(options = {}) {
       // the layout-options fallbacks that still read v1 80-word slots from
       // `resolveNode` results then take their fail-soft "unavailable" paths
       // instead of misreading a 128-word v2 row as a v1 record.
-      hookResolver = createStyleKernelResolverView(kernelStyleFacade, { omit: ['resolveNode'] });
+      hookResolver = withSeededKernelSideTablePools(
+        createStyleKernelResolverView(kernelStyleFacade, { omit: ['resolveNode'] }),
+      );
     } else {
       styleResolver = new StyleResolver({ defaultFontSize: resolverDefaultFontSize });
       const resolverRules = [
@@ -3241,7 +3298,7 @@ export function createAir1RuntimeAssembly(options = {}) {
     // air-runtime's own list parsing, getBoxExtras feeds the box-extras bridge with per-frame
     // caching, and the live intern side tables are exposed through getSideTables.
     const deps = {
-      styleResolver,
+      styleResolver: runtimeStyleResolver || styleResolver,
       layoutEngine,
       fontEngine,
       renderer,

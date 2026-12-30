@@ -74,7 +74,7 @@ function expectInvalidOptions(fn, messagePattern) {
 test('M275 boot default: unset styleKernelMode is not forwarded and the default option fingerprint is unchanged', async () => {
   const { boot, createAssembly } = makeStubBoot();
   try {
-    assert.equal(boot.getDiagnostics().styleKernelMode, 'js', 'pre-init diagnostics report the js default');
+    assert.equal(boot.getDiagnostics().styleKernelMode, 'kernel', 'pre-init diagnostics report the kernel default');
     await boot.init();
     const record = createAssembly.instances[0].record;
     assert.equal('styleKernelMode' in record.options, false, 'unset styleKernelMode stays absent');
@@ -83,7 +83,7 @@ test('M275 boot default: unset styleKernelMode is not forwarded and the default 
       DEFAULT_ASSEMBLY_OPTION_KEYS,
       'default assembly option fingerprint is unchanged',
     );
-    assert.equal(boot.getDiagnostics().styleKernelMode, 'js', 'default diagnostics report js mode');
+    assert.equal(boot.getDiagnostics().styleKernelMode, 'kernel', 'default diagnostics report kernel mode');
   } finally {
     boot.dispose();
   }
@@ -116,7 +116,7 @@ test('M275 boot forwards styleKernelMode verbatim to the assembly', async () => 
     await nullBoot.boot.init();
     const record = nullBoot.createAssembly.instances[0].record;
     assert.equal(record.options.styleKernelMode, null, 'explicit null forwarded verbatim and normalized by the assembly');
-    assert.equal(nullBoot.boot.getDiagnostics().styleKernelMode, 'js', 'null option keeps the js default in diagnostics');
+    assert.equal(nullBoot.boot.getDiagnostics().styleKernelMode, 'kernel', 'null option keeps the kernel default in diagnostics');
   } finally {
     nullBoot.boot.dispose();
   }
@@ -189,13 +189,28 @@ test('M275 real boot: styleKernelMode=kernel reaches the real assembly and diagn
     }
   };
 
-  const jsRun = await runOnce({});
+  const jsRun = await runOnce({ styleKernelMode: 'js' });
   assert.equal(jsRun.styleKernelMode, 'js');
   assert.equal(jsRun.hasFacade, false);
   assert.equal(jsRun.resolverMode, undefined);
   assert.equal(jsRun.diagnosticsMode, 'js');
   assert.equal(jsRun.frameRendered, true, 'JS mode renders the fixture');
   assert.equal(jsRun.frameError, undefined);
+
+  const defaultRun = await runOnce({});
+  assert.equal(defaultRun.styleKernelMode, 'kernel', 'unset styleKernelMode defaults to kernel (M453)');
+  assert.equal(defaultRun.hasFacade, true, 'default kernel mode built the style kernel resolver facade');
+  assert.equal(defaultRun.resolverMode, 'kernel', 'assembly style resolver is the kernel view');
+  assert.equal(defaultRun.resolverName, 'style-kernel-resolver');
+  assert.equal(defaultRun.diagnosticsMode, 'kernel', 'diagnostics report the kernel default from the handle');
+  assert.equal(defaultRun.renderPlanMode, 'kernel', 'render plan mode defaults to kernel (M387)');
+  assert.equal(defaultRun.frameRendered, true, 'default kernel mode renders through the real boot path');
+  assert.equal(defaultRun.frameError, undefined, 'default kernel frame reports no error');
+  assert.equal(
+    defaultRun.frameInstanceCount,
+    jsRun.frameInstanceCount,
+    'default kernel frame instance count matches JS mode',
+  );
 
   const kernelRun = await runOnce({ styleKernelMode: 'kernel' });
   assert.equal(kernelRun.styleKernelMode, 'kernel', 'boot forwards styleKernelMode into the real assembly');
@@ -206,9 +221,5 @@ test('M275 real boot: styleKernelMode=kernel reaches the real assembly and diagn
   assert.equal(kernelRun.renderPlanMode, 'kernel', 'render plan mode defaults to kernel (M387)');
   assert.equal(kernelRun.frameRendered, true, 'kernel mode renders through the real boot path');
   assert.equal(kernelRun.frameError, undefined, 'kernel frame reports no error');
-  assert.equal(
-    kernelRun.frameInstanceCount,
-    jsRun.frameInstanceCount,
-    'kernel frame instance count matches JS mode',
-  );
+  assert.deepEqual(kernelRun, defaultRun, 'explicit kernel mode matches the default kernel fingerprint');
 });
