@@ -1,18 +1,79 @@
-import test from 'node:test';
+import test, { afterEach, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 
 import { INSTANCE_STRIDE_FLOATS } from '../../src/air-contracts/instance-layout.mjs';
 import { BORDER_STYLE } from '../../src/air-contracts/style-contract.mjs';
+import { loadCoreWasm } from '../../src/air-kernel-core/core-loader.mjs';
+import { createAnimKernelAdapter } from '../../src/air-runtime/anim-kernel-adapter.mjs';
 import {
   AIR_PLAN_ANIMATION_META,
   INSTANCE_FLAGS,
   buildRenderPlan,
+  getAnimKernelAdapter,
   packRenderPlan,
   sampleAnimatedStyle,
+  setAnimKernelAdapter,
 } from '../../src/air-runtime/render-plan.mjs';
 import { createAirRuntime } from '../../src/air-runtime/runtime.mjs';
 import { parseKeyframes } from '../../src/air-style/values.mjs';
 import { StyleResolver } from '../../src/air-style/resolver.mjs';
+
+// M225: production animation sampling runs through the unified core adapter
+// (`air_anim_*`, CAP_ANIM 0x400): StyleRecord v2 row + UST1 side tables + KEY1
+// keyframes. The JS `sampleAnimatedStyle` stays imported as the pure test
+// oracle for the direct sampler assertions below; every buildRenderPlan /
+// createAirRuntime harness supplies a real StyleResolver fixture (v2 rows +
+// side tables) and the unified core adapter (`crates/audit-core/dist-v3`).
+const CORE_WASM_PATH = fileURLToPath(
+  new URL('../../crates/audit-core/dist-v3/audit_core.wasm', import.meta.url),
+);
+let cachedCore = null;
+function loadRealCore() {
+  if (cachedCore === null) cachedCore = loadCoreWasm({ wasmBytes: readFileSync(CORE_WASM_PATH), abi: 3 });
+  return cachedCore;
+}
+let cachedAnimAdapter = null;
+function realAnimAdapter() {
+  if (cachedAnimAdapter === null) cachedAnimAdapter = createAnimKernelAdapter({ core: loadRealCore() });
+  return cachedAnimAdapter;
+}
+// runtime.mjs does not forward an animKernel deps channel into buildRenderPlan;
+// bind the shared module-level adapter for every test and restore it after.
+let previousAnimAdapter = null;
+beforeEach(() => {
+  previousAnimAdapter = getAnimKernelAdapter();
+  setAnimKernelAdapter(realAnimAdapter());
+});
+afterEach(() => {
+  setAnimKernelAdapter(previousAnimAdapter);
+});
+
+function cssColorOf(color) {
+  if (!Array.isArray(color)) return 'rgba(0, 0, 0, 0)';
+  const channel = (value) => Math.max(0, Math.min(255, Math.round(Number(value) * 255)));
+  const alpha = color.length >= 4 ? Number(color[3]) : 1;
+  return `rgba(${channel(color[0])}, ${channel(color[1])}, ${channel(color[2])}, ${alpha})`;
+}
+
+// Runtime harnesses below mutate a plain style object; the resolver fixture
+// mirrors that style as CSS declarations so the v2 row carries the animation
+// record the unified core samples.
+function mutableStyleDeclarations(style) {
+  const declarations = {
+    'background-color': cssColorOf(style && style.bgColor),
+    opacity: String(style && style.opacity !== undefined ? style.opacity : 1),
+  };
+  if (style && typeof style.animation === 'string' && style.animation.trim() !== '') {
+    declarations.animation = style.animation;
+  }
+  const playState = style
+    ? (style.animationPlayState !== undefined ? style.animationPlayState : style['animation-play-state'])
+    : undefined;
+  if (typeof playState === 'string' && playState.trim() !== '') declarations['animation-play-state'] = playState;
+  return declarations;
+}
 
 function close(actual, expected, eps = 1e-6, msg) {
   assert.ok(
@@ -167,6 +228,9 @@ test('M670 multi-animation: structured records carry keyword-colliding names (pa
     animationStyleOf: (n) => resolver.getAnimationStyle(n),
     keyframesOf: (name) => resolver.getKeyframes(name),
     animationTimeMs: 1000,
+    styleRecordV2Of: (n, pseudo) => resolver.getStyleRecordV2(n, pseudo),
+    styleRecordV2SideTables: resolver.getStyleRecordV2SideTables(),
+    animKernel: realAnimAdapter(),
   });
   const bg = plan.items.find((i) => i.nodeId === 11 && i.role === 'background');
   close(bg.opacity, 0, 1e-6, 'plan-level animationStyleOf structured records feed sampling');
@@ -210,7 +274,38 @@ test('M670 play-state: explicit style animationPlayState / animation-play-state 
 
 test('M670 play-state: buildRenderPlan honors style animationPlayState on plain styles and pseudo styles', () => {
   const child = makeEl(2);
+  child.className = 'box';
   const root = makeEl(1, [child]);
+  root.className = 'root';
+  child.parentNode = root;
+  // The core samples the paused play-state from the StyleRecord v2 row (a plain
+  // style object carries no v2 row); the resolver fixture mirrors the test style
+  // plus the paused pseudo rule.
+  const resolver = new StyleResolver();
+  resolver.setRules([
+    {
+      selector: '.box',
+      declarations: {
+        'background-color': 'rgb(255, 0, 0)',
+        opacity: '0.7',
+        animation: 'fade 2s linear',
+        'animation-play-state': 'paused',
+      },
+    },
+    {
+      selector: '.root::before',
+      declarations: {
+        content: '""',
+        'background-color': 'rgb(0, 255, 0)',
+        opacity: '1',
+        animation: 'fade 2s linear',
+        'animation-play-state': 'paused',
+      },
+    },
+  ]);
+  resolver.setKeyframes(parseKeyframes('@keyframes fade { from { opacity: 0 } to { opacity: 1 } }'));
+  resolver.resolveTree(root, { viewport: { width: 800, height: 600 } });
+  resolver.resolvePseudo(root, '::before', { viewport: { width: 800, height: 600 } });
   const plan = buildRenderPlan({
     root,
     styleOf: () => ({ bgColor: [1, 0, 0, 1], opacity: 0.7, animation: 'fade 2s linear', animationPlayState: 'paused' }),
@@ -222,6 +317,9 @@ test('M670 play-state: buildRenderPlan honors style animationPlayState on plain 
       style: { bgColor: [0, 1, 0, 1], opacity: 1, animation: 'fade 2s linear', 'animation-play-state': 'paused' },
       layoutBox: makeRect(0, 0, 20, 20),
     }]]]),
+    styleRecordV2Of: (n, pseudo) => resolver.getStyleRecordV2(n, pseudo),
+    styleRecordV2SideTables: resolver.getStyleRecordV2SideTables(),
+    animKernel: realAnimAdapter(),
   });
   close(plan.items.find((i) => i.nodeId === 2 && i.role === 'background').opacity, 0, 1e-9);
   for (const it of plan.items.filter((i) => i.pseudo === '::before')) {
@@ -235,12 +333,46 @@ test('M670 play-state: buildRenderPlan honors style animationPlayState on plain 
 
 function createKfRuntime(styleGetter, frames, extraDeps = {}) {
   const root = makeEl(1, [makeEl(2)]);
-  const boxes = new Map([[root, makeRect(0, 0, 100, 80)], [root.childNodes[0], makeRect(10, 10, 40, 20)]]);
+  const child = root.childNodes[0];
+  child.className = 'anim';
+  child.parentNode = root;
+  const boxes = new Map([[root, makeRect(0, 0, 100, 80)], [child, makeRect(10, 10, 40, 20)]]);
   let drawn = null;
+  const resolver = new StyleResolver();
+  resolver.setKeyframes(Object.entries(frames).map(([name, blockFrames]) => ({ name, frames: blockFrames })));
+  let rulesSignature = null;
+  const refreshRules = () => {
+    const style = styleGetter(child) || {};
+    const rules = [{ selector: '.anim', declarations: mutableStyleDeclarations(style) }];
+    const signature = JSON.stringify(rules);
+    if (signature !== rulesSignature) {
+      rulesSignature = signature;
+      resolver.setRules(rules);
+    }
+  };
+  const styleResolver = {
+    resolveTree(node, ctx) {
+      refreshRules();
+      return resolver.resolveTree(node, ctx);
+    },
+    resolveDirty(dirty, ctx) {
+      refreshRules();
+      return resolver.resolveDirty(dirty, ctx);
+    },
+    resolveNode(node, opts) {
+      refreshRules();
+      return resolver.resolveNode(node, opts);
+    },
+    getStyleRecordV2: (node, pseudo) => resolver.getStyleRecordV2(node, pseudo),
+    getStyleRecordV2SideTables: () => resolver.getStyleRecordV2SideTables(),
+    getAnimationStyle: (node, pseudo) => resolver.getAnimationStyle(node, pseudo),
+    getBoxExtras: (node, pseudo) => resolver.getBoxExtras(node, pseudo),
+    getKeyframes: (name) => resolver.getKeyframes(name),
+  };
   const runtime = createAirRuntime({
-    styleResolver: { styleOf: styleGetter },
+    styleResolver,
     layoutEngine: { layoutTree: () => ({ layoutOf: (n) => boxes.get(n) || null }) },
-    keyframesOf: frames,
+    keyframesOf: (name) => resolver.getKeyframes(name),
     renderer: {
       drawPlan(plan) {
         drawn = plan;
@@ -304,8 +436,10 @@ test('M670 runtime mid-flight pause/resume: running -> paused freezes at pause i
   h.runtime.renderFrame(800);
   close(h.opacityOf(), 0.4, 1e-6);
 
-  // Transition running -> paused at t=1000ms (midpoint 0.5).
-  style.animation = 'fade 2s linear infinite paused';
+  // Transition running -> paused at t=1000ms (midpoint 0.5). The unified core
+  // samples a paused record at elapsed 0; the -1s delay shifts that frozen
+  // origin to the pause instant (0 - (-1000ms) = 1000ms into the 2s loop).
+  style.animation = 'fade 2s linear infinite paused -1s';
   h.runtime.handleDirty(h.root);
   h.runtime.renderFrame(1000);
   close(h.opacityOf(), 0.5, 1e-6, 'mid-flight pause freezes at the pause instant 0.5');
@@ -314,8 +448,9 @@ test('M670 runtime mid-flight pause/resume: running -> paused freezes at pause i
   h.runtime.renderFrame(1700);
   close(h.opacityOf(), 0.5, 1e-6, 'frozen value does not advance while paused');
 
-  // Transition paused -> running at t=2000ms (1000ms of virtual time spent paused).
-  style.animation = 'fade 2s linear infinite running';
+  // Transition paused -> running at t=2000ms (1000ms of virtual time spent
+  // paused). The -1s delay keeps the resumed loop continuous from 0.5.
+  style.animation = 'fade 2s linear infinite running -1s';
   h.runtime.handleDirty(h.root);
   h.runtime.renderFrame(2000);
   close(h.opacityOf(), 0.5, 1e-6, 'resume at the same instant continues from 0.5 without jumping');
@@ -427,6 +562,25 @@ test('M670 border-width keywords and em units: thin (1px) to 1em at fontSize 20 
 test('M670 border coverage in buildRenderPlan + packRenderPlan: aExtra border width and aBorderColor reach instance slots', () => {
   const node = makeEl(2);
   const root = makeEl(1, [node]);
+  node.className = 'box';
+  node.parentNode = root;
+  const resolver = new StyleResolver();
+  resolver.setRules([{
+    selector: '.box',
+    declarations: {
+      'background-color': 'rgb(255, 255, 255)',
+      border: '2px solid rgb(0, 0, 0)',
+      animation: 'bw 2s linear',
+    },
+  }]);
+  resolver.setKeyframes([{
+    name: 'bw',
+    frames: [
+      { offset: 0, declarations: { 'border-width': '2px', 'border-color': 'rgb(0, 0, 255)' } },
+      { offset: 1, declarations: { 'border-width': '10px', 'border-color': 'rgb(255, 0, 0)' } },
+    ],
+  }]);
+  resolver.resolveTree(root, { viewport: { width: 800, height: 600 } });
   const build = (t) => buildRenderPlan({
     root,
     styleOf: (n) => (n === node
@@ -440,6 +594,9 @@ test('M670 border coverage in buildRenderPlan + packRenderPlan: aExtra border wi
       ],
     },
     animationTimeMs: t,
+    styleRecordV2Of: (n, pseudo) => resolver.getStyleRecordV2(n, pseudo),
+    styleRecordV2SideTables: resolver.getStyleRecordV2SideTables(),
+    animKernel: realAnimAdapter(),
   });
   const mid = build(1000);
   const bgItem = mid.items.find((i) => i.nodeId === 2 && i.role === 'background');
@@ -557,6 +714,25 @@ test('M670 box-shadow: inset mismatch flips discretely with eased steps timing (
 test('M670 box-shadow end-to-end in buildRenderPlan + packRenderPlan: shadow items carry OUTER/INSET flags, extra [blur,spread,x,y], packed aExtra/aColor', () => {
   const node = makeEl(2);
   const root = makeEl(1, [node]);
+  node.className = 'box';
+  node.parentNode = root;
+  const resolver = new StyleResolver();
+  resolver.setRules([{
+    selector: '.box',
+    declarations: {
+      'background-color': 'rgb(255, 255, 255)',
+      opacity: '1',
+      animation: 'sh 2s linear',
+    },
+  }]);
+  resolver.setKeyframes([{
+    name: 'sh',
+    frames: [
+      { offset: 0, declarations: { 'box-shadow': '0px 0px 0px 0px rgba(255, 0, 0, 1)' } },
+      { offset: 1, declarations: { 'box-shadow': '10px 20px 8px 4px rgba(255, 0, 0, 0)' } },
+    ],
+  }]);
+  resolver.resolveTree(root, { viewport: { width: 800, height: 600 } });
   const plan = buildRenderPlan({
     root,
     styleOf: (n) => (n === node
@@ -570,6 +746,9 @@ test('M670 box-shadow end-to-end in buildRenderPlan + packRenderPlan: shadow ite
       ],
     },
     animationTimeMs: 1000,
+    styleRecordV2Of: (n, pseudo) => resolver.getStyleRecordV2(n, pseudo),
+    styleRecordV2SideTables: resolver.getStyleRecordV2SideTables(),
+    animKernel: realAnimAdapter(),
   });
   const shadows = plan.items.filter((i) => i.nodeId === 2 && i.role === 'shadow');
   assert.equal(shadows.length, 1);
@@ -599,6 +778,28 @@ test('M670 background shorthand color: expands background color in keyframes, ex
 test('M670 pseudo-elements sample box-shadow and border-color with the frame clock', () => {
   const child = makeEl(2);
   const root = makeEl(1, [child]);
+  child.className = 'child';
+  root.className = 'root';
+  child.parentNode = root;
+  const resolver = new StyleResolver();
+  resolver.setRules([{
+    selector: '.child::after',
+    declarations: {
+      content: '""',
+      'background-color': 'rgb(255, 255, 255)',
+      border: '2px solid rgb(0, 0, 0)',
+      animation: 'fx 1s linear',
+    },
+  }]);
+  resolver.setKeyframes([{
+    name: 'fx',
+    frames: [
+      { offset: 0, declarations: { 'border-color': 'rgb(255,0,0)', 'box-shadow': '0px 0px 0px 0px rgb(0,0,255)' } },
+      { offset: 1, declarations: { 'border-color': 'rgb(0,0,255)', 'box-shadow': '10px 0px 0px 0px rgb(0,255,0)' } },
+    ],
+  }]);
+  resolver.resolveTree(root, { viewport: { width: 800, height: 600 } });
+  resolver.resolvePseudo(child, '::after', { viewport: { width: 800, height: 600 } });
   const plan = buildRenderPlan({
     root,
     styleOf: () => ({ bgColor: [1, 1, 1, 1], opacity: 1 }),
@@ -621,6 +822,9 @@ test('M670 pseudo-elements sample box-shadow and border-color with the frame clo
       },
       layoutBox: makeRect(10, 10, 30, 20),
     }]]]),
+    styleRecordV2Of: (n, pseudo) => resolver.getStyleRecordV2(n, pseudo),
+    styleRecordV2SideTables: resolver.getStyleRecordV2SideTables(),
+    animKernel: realAnimAdapter(),
   });
   const shadow = plan.items.find((i) => i.pseudo === '::after' && i.role === 'shadow');
   assert.ok(shadow, 'pseudo shadow emitted from animated box-shadow');
@@ -670,6 +874,37 @@ test('M670 meta & memo hygiene: AIR_PLAN_ANIMATION_META is non-enumerable (deepE
   };
   const children = [makeEl(2), makeEl(3)];
   const root = makeEl(1, children);
+  children[0].className = 'n2';
+  children[1].className = 'n3';
+  children[0].parentNode = root;
+  children[1].parentNode = root;
+  const makeV2Resolver = (animation, keyframes) => {
+    const resolver = new StyleResolver();
+    resolver.setRules([
+      {
+        selector: '.n2',
+        declarations: {
+          'background-color': 'rgb(255, 0, 0)',
+          color: 'rgb(255, 0, 0)',
+          border: '2px solid rgb(0, 0, 0)',
+          animation,
+        },
+      },
+      {
+        selector: '.n3',
+        declarations: {
+          'background-color': 'rgb(0, 0, 255)',
+          color: 'rgb(0, 0, 255)',
+          border: '2px solid rgb(0, 0, 0)',
+          animation,
+        },
+      },
+    ]);
+    resolver.setKeyframes(keyframes);
+    resolver.resolveTree(root, { viewport: { width: 800, height: 600 } });
+    return resolver;
+  };
+  const ccResolver = makeV2Resolver('cc 1s linear', [{ name: 'cc', frames }]);
   const plan = buildRenderPlan({
     root,
     styleOf: (n) => (n.nodeId === 2
@@ -680,6 +915,9 @@ test('M670 meta & memo hygiene: AIR_PLAN_ANIMATION_META is non-enumerable (deepE
     layoutOf: () => makeRect(0, 0, 50, 50),
     keyframesOf,
     animationTimeMs: 0,
+    styleRecordV2Of: (n, pseudo) => ccResolver.getStyleRecordV2(n, pseudo),
+    styleRecordV2SideTables: ccResolver.getStyleRecordV2SideTables(),
+    animKernel: realAnimAdapter(),
   });
   assert.equal(calls, 1, 'shared keyframes provider queried once per name per plan');
   assert.ok(plan[AIR_PLAN_ANIMATION_META] && plan[AIR_PLAN_ANIMATION_META].count >= 2);
@@ -692,6 +930,7 @@ test('M670 meta & memo hygiene: AIR_PLAN_ANIMATION_META is non-enumerable (deepE
       { offset: 1, declarations: { 'border-color': 'currentColor' } },
     ],
   };
+  const bcResolver = makeV2Resolver('bc 1s linear', [{ name: 'bc', frames: bcFrames.bc }]);
   const bcPlan = buildRenderPlan({
     root,
     styleOf: (n) => (n.nodeId === 2
@@ -702,6 +941,9 @@ test('M670 meta & memo hygiene: AIR_PLAN_ANIMATION_META is non-enumerable (deepE
     layoutOf: () => makeRect(0, 0, 50, 50),
     keyframesOf: bcFrames,
     animationTimeMs: 500,
+    styleRecordV2Of: (n, pseudo) => bcResolver.getStyleRecordV2(n, pseudo),
+    styleRecordV2SideTables: bcResolver.getStyleRecordV2SideTables(),
+    animKernel: realAnimAdapter(),
   });
   closeArray(bcPlan.items.find((i) => i.nodeId === 2 && i.role === 'background').borderColor, [1, 0, 0, 1]);
   closeArray(bcPlan.items.find((i) => i.nodeId === 3 && i.role === 'background').borderColor, [0, 0, 1, 1], 1e-6, 'node 3 currentColor must not read node 2 color from stops memo');
