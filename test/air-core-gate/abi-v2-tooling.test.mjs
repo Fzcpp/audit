@@ -549,7 +549,12 @@ test('M204 verify-wasm CLI --abi selects v1/v2 profile', () => {
     const v3OnV1 = runNode(VERIFY_CLI, ['--abi', '3', V1_CORE_DIST]);
     assert.equal(v3OnV1.status, 1);
     assert.match(v3OnV1.stderr, /function export mismatch/);
-    const badAbi = runNode(VERIFY_CLI, ['--abi', '5', V1_CORE_DIST]);
+    // M418: --abi 5 is a supported profile now (v5 surface); an unknown
+    // --abi 6 fails closed as a usage error.
+    const v5OnV1 = runNode(VERIFY_CLI, ['--abi', '5', V1_CORE_DIST]);
+    assert.equal(v5OnV1.status, 1);
+    assert.match(v5OnV1.stderr, /function export mismatch/);
+    const badAbi = runNode(VERIFY_CLI, ['--abi', '6', V1_CORE_DIST]);
     assert.equal(badAbi.status, 1);
     assert.match(badAbi.stderr, /--abi/);
     assert.ok(v1Dist.length > 0);
@@ -587,11 +592,14 @@ test('M204 build-wasm args: --abi 2 selects dist-v2, --features abi-v2 and defau
   assert.ok(featureIdx >= 0);
   assert.equal(v2Args[featureIdx + 1], 'abi-v2');
 
-  assert.throws(() => parseBuildArgs(['--abi', '5']), /--abi/);
+  // M418: --abi 5 selects the abi-v5 / dist-v5 profile; --abi 6 fails closed.
+  assert.equal(parseBuildArgs(['--abi', '5']).abi, 5);
+  assert.equal(buildCargoArgs({ abi: 5 })[buildCargoArgs({ abi: 5 }).indexOf('--features') + 1], 'abi-v5');
+  assert.throws(() => parseBuildArgs(['--abi', '6']), /--abi/);
   assert.throws(() => parseBuildArgs(['--deterministic', '--verify-only']), /mutually exclusive/);
   assert.throws(() => parseBuildArgs(['--out-dir']), /--out-dir/);
   assert.throws(() => parseBuildArgs(['--bogus']), /未知/);
-  assert.throws(() => buildCargoArgs({ abi: 5 }), /core ABI profile/);
+  assert.throws(() => buildCargoArgs({ abi: 6 }), /core ABI profile/);
 });
 
 test('M204 build-wasm CLI --verify-only --abi/--out-dir verifies the right profile without cargo', () => {
@@ -833,7 +841,10 @@ test('M251 v3 expected tables: core-gate 172+3=175, verify-wasm 172+3=175, caps 
   assert.equal(VERIFY_ABI_PROFILES[3].capabilities, 0x1ffe);
   assert.equal(resolveVerifyProfile(3).abiVersion, 3);
   assert.equal(resolveVerifyProfile(4).abiVersion, 4);
-  assert.throws(() => resolveVerifyProfile(5), /ABI profile/);
+  // M418: verify-wasm profile 5 exists (224 functions / 0x3ffffe); 6+ fails.
+  assert.equal(resolveVerifyProfile(5).abiVersion, 5);
+  assert.equal(VERIFY_ABI_PROFILES[5].capabilities, 0x3ffffe);
+  assert.throws(() => resolveVerifyProfile(6), /ABI profile/);
 
   // v3 is strictly additive over v2: 16 added names (7 arena + 4 layout +
   // 2 style + 3 render), all prefix-classified.
@@ -1045,7 +1056,12 @@ test('M251 verify-wasm CLI --abi 3 selects the v3 profile', () => {
     const wrongV3OnV1 = runNode(VERIFY_CLI, ['--abi', '3', V1_CORE_DIST]);
     assert.equal(wrongV3OnV1.status, 1);
     assert.match(wrongV3OnV1.stderr, /function export mismatch/);
-    const badAbi = runNode(VERIFY_CLI, ['--abi', '5', v3Path]);
+    // M418: --abi 5 is a supported profile (v3 fails the v5 export surface);
+    // an unknown --abi 6 fails closed as a usage error.
+    const v5OnV3 = runNode(VERIFY_CLI, ['--abi', '5', v3Path]);
+    assert.equal(v5OnV3.status, 1);
+    assert.match(v5OnV3.stderr, /function export mismatch/);
+    const badAbi = runNode(VERIFY_CLI, ['--abi', '6', v3Path]);
     assert.equal(badAbi.status, 1);
     assert.match(badAbi.stderr, /--abi/);
   });

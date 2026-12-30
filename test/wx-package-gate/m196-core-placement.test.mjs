@@ -242,15 +242,21 @@ test('M196/M223/M232/M256/M289/M349/M375/M386 core constants, ABI v4 final-form 
   assert.equal(AUDIT_WASM_FINAL_FORM.core.requiredExports.find((r) => r.name === 'memory').kind, 'memory');
   assert.equal(AUDIT_WASM_FINAL_FORM.core.requiredExports.find((r) => r.name === 'air_core_abi_version').kind, 'function');
 
-  // M386: the ABI v4 final form is the single pinned profile (ABI v3 retired).
+  // M386/M418: probe-selected per-ABI final-form profiles ABI 4 + ABI 5
+  // (ABI v3/v2/v1 retired).
   const profiles = AUDIT_WASM_FINAL_FORM_CORE_PROFILES;
-  assert.deepEqual(Object.keys(profiles), ['4']);
+  assert.deepEqual(Object.keys(profiles), ['4', '5']);
   assert.equal(profiles[3], undefined);
   assert.equal(profiles[4].abiVersion, 4);
   assert.equal(profiles[4].capabilities, 0x7ffe);
   assert.equal(profiles[4].requiredCapabilitiesMask, 0x711e);
   assert.equal(profiles[4].allowedExports.length, 196);
   assert.equal(profiles[4].requiredNames.length, 194);
+  assert.equal(profiles[5].abiVersion, 5);
+  assert.equal(profiles[5].capabilities, 0x3ffffe);
+  assert.equal(profiles[5].requiredCapabilitiesMask, 0x3ffffe);
+  assert.equal(profiles[5].allowedExports.length, 227);
+  assert.equal(profiles[5].requiredNames.length, 225);
   assert.deepEqual([...profiles[4].allNames], [...AUDIT_CORE_V4_EXPORTS]);
   assert.deepEqual([...profiles[4].requiredNames], [...AUDIT_CORE_V4_REQUIRED_EXPORTS]);
   assert.equal(AUDIT_WASM_FINAL_FORM.core.abiProfiles, profiles);
@@ -784,11 +790,16 @@ test('M232/M256/M386 core final-form ABI v4 probe accepts v4 and rejects wrong A
   assert.equal(v3Verdict.pass, false);
   assert.equal(v3Verdict.code, 'AUDIT_WASM_FINAL_FORM_ABI_VERSION_MISMATCH');
 
-  for (const wrongVersion of [1, 2, 3, 5]) {
+  for (const wrongVersion of [1, 2, 3, 6]) {
     const wrongAbi = validateWasmModuleFinalForm(buildMinimalCoreSurfaceWasm(60000, { abi: wrongVersion }), AUDIT_WASM_FINAL_FORM.core);
     assert.equal(wrongAbi.pass, false);
     assert.equal(wrongAbi.code, 'AUDIT_WASM_FINAL_FORM_ABI_VERSION_MISMATCH');
   }
+  // M418: a v4-surface module claiming abi 5 selects the ABI 5 profile and
+  // fails closed on the missing v5 slice exports.
+  const v5OnV4Surface = validateWasmModuleFinalForm(buildMinimalCoreSurfaceWasm(60000, { abi: 5 }), AUDIT_WASM_FINAL_FORM.core);
+  assert.equal(v5OnV4Surface.pass, false);
+  assert.equal(v5OnV4Surface.code, 'AUDIT_WASM_FINAL_FORM_MISSING_EXPORTS');
 
   // ABI v4 caps negatives.
   const legacyCaps = validateWasmModuleFinalForm(buildMinimalCoreSurfaceWasm(60000, { caps: 0x7e }), AUDIT_WASM_FINAL_FORM.core);
@@ -842,7 +853,7 @@ test('M232/M256/M386 core final-form ABI v4 probe accepts v4 and rejects wrong A
   assert.equal(unknownExportVerdict.code, 'AUDIT_WASM_FINAL_FORM_UNEXPECTED_EXPORTS');
 
   // Gate-level: packages carrying an old-ABI, old-caps or unknown-export core fail closed.
-  for (const wrongVersion of [1, 2, 3, 5]) {
+  for (const wrongVersion of [1, 2, 3, 6]) {
     const wrongAbiCore = buildMinimalCoreSurfaceWasm(AUDIT_WASM_MIN_BYTES + 10000, { abi: wrongVersion });
     const gate = evaluateWxPackageSizes(inspectWxPackageFiles([
       { path: 'game.js', bytes: 100 },
@@ -852,6 +863,19 @@ test('M232/M256/M386 core final-form ABI v4 probe accepts v4 and rejects wrong A
     ], { manifest: MANIFEST }), { requireAuditWasm: true });
     assert.equal(gate.pass, false);
     assert.ok(gate.failures.some((f) => f.code === 'AUDIT_WASM_FINAL_FORM_ABI_VERSION_MISMATCH' && f.name === 'core'));
+  }
+  // M418: a v4-surface core claiming abi 5 selects the ABI 5 profile and
+  // fails closed on the missing v5 slice exports at gate level.
+  {
+    const v5OnV4Core = buildMinimalCoreSurfaceWasm(AUDIT_WASM_MIN_BYTES + 10000, { abi: 5 });
+    const gate = evaluateWxPackageSizes(inspectWxPackageFiles([
+      { path: 'game.js', bytes: 100 },
+      { path: 'game.json', bytes: 50 },
+      { path: CORE_PATH, bytes: v5OnV4Core.length, bytesContent: v5OnV4Core },
+      { path: 'audit-wasm/game.js', bytes: 133 },
+    ], { manifest: MANIFEST }), { requireAuditWasm: true });
+    assert.equal(gate.pass, false);
+    assert.ok(gate.failures.some((f) => f.code === 'AUDIT_WASM_FINAL_FORM_MISSING_EXPORTS' && f.name === 'core'));
   }
 
   const v2CapsCore = buildMinimalCoreSurfaceWasm(AUDIT_WASM_MIN_BYTES + 10000, { caps: 0xffe });

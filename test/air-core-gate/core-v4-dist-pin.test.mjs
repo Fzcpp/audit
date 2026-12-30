@@ -627,8 +627,11 @@ test('M367 core ABI v4 tooling: profile tables agree across core-gate and verify
   assert.equal(v4Args[featureIdx + 1], 'abi-v4');
   assert.ok(v4Args.includes('--locked'));
   assert.ok(v4Args.includes('--offline'));
-  assert.throws(() => parseBuildArgs(['--abi', '5']), /--abi/);
-  assert.throws(() => buildCargoArgs({ abi: 5 }), /unsupported core ABI profile/);
+  // M418: --abi 5 selects the abi-v5 / dist-v5 profile; --abi 6 fails closed.
+  assert.equal(parseBuildArgs(['--abi', '5']).abi, 5);
+  assert.equal(buildCargoArgs({ abi: 5 })[buildCargoArgs({ abi: 5 }).indexOf('--features') + 1], 'abi-v5');
+  assert.throws(() => parseBuildArgs(['--abi', '6']), /--abi/);
+  assert.throws(() => buildCargoArgs({ abi: 6 }), /unsupported core ABI profile/);
 });
 
 test('M367 core ABI v4 tooling: synthetic v4 module passes the gate and verify-wasm; wrong abi/caps/missing/extra fail closed', async () => {

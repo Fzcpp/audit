@@ -126,8 +126,16 @@ test('M211 core-bootstrap: real dist-v2 bootstraps all seven namespaces with liv
       && err.expected === 4
       && err.actual === 2,
   );
+  // M418: abi 5 is a supported bootstrap profile: a v2 core fails with an ABI
+  // version mismatch, and an unknown abi 6 fails closed as INVALID_OPTIONS.
   assert.throws(
     () => bootstrapCore(core, { abi: 5 }),
+    (err) => err.code === 'CORE_BOOTSTRAP_ABI_VERSION_MISMATCH'
+      && err.expected === 5
+      && err.actual === 2,
+  );
+  assert.throws(
+    () => bootstrapCore(core, { abi: 6 }),
     (err) => err.code === 'CORE_BOOTSTRAP_INVALID_OPTIONS' && err.key === 'abi',
   );
 

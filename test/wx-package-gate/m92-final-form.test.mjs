@@ -137,9 +137,9 @@ function wasmWithMemoryNamed(name) {
 
 test('M92/M223/M386 pinned final-form surface mirrors the wx-wasm-loader audit-core ABI v4 profile exactly (194/196)', () => {
   assert.deepEqual(Object.keys(AUDIT_WASM_FINAL_FORM), ['core']);
-  // M386: the single pinned profile is ABI v4 (the former ABI v3 profile is retired).
+  // M386/M418: probe-selected profiles ABI 4 + ABI 5 (ABI v3 retired).
   const profiles = AUDIT_WASM_FINAL_FORM_CORE_PROFILES;
-  assert.deepEqual(Object.keys(profiles), ['4']);
+  assert.deepEqual(Object.keys(profiles), ['4', '5']);
   assert.equal(profiles[3], undefined);
   assert.equal(AUDIT_CORE_REQUIRED_EXPORTS.length, 194);
   assert.equal(AUDIT_CORE_EXPORTS.length, 196);

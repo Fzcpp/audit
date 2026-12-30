@@ -109,7 +109,7 @@ test('export profiles: only the audit-core profile exists (ABI v4 196/194, ABI v
   assert.equal(AUDIT_CORE_REQUIRED_EXPORTS.includes('__data_end'), false);
   assert.equal(AUDIT_CORE_REQUIRED_EXPORTS.includes('__heap_base'), false);
 
-  assert.deepEqual(Object.keys(WASM_EXPORT_PROFILES), ['audit-core']);
+  assert.deepEqual(Object.keys(WASM_EXPORT_PROFILES), ['audit-core', 'audit-core-v5']);
   const coreProfile = WASM_EXPORT_PROFILES['audit-core'];
   assert.ok(Object.isFrozen(WASM_EXPORT_PROFILES));
   assert.equal(coreProfile.exportNames, AUDIT_CORE_EXPORTS);
@@ -121,8 +121,8 @@ test('export profiles: only the audit-core profile exists (ABI v4 196/194, ABI v
   assert.equal(WASM_EXPORT_PROFILES['audit-layout-kernel'], undefined);
   assert.equal(WASM_EXPORT_PROFILES['audit-font-shaper'], undefined);
 
-  // M386: ABI v4 is the single accepted profile (no v3 profile remains).
-  assert.deepEqual(Object.keys(WASM_CORE_ABI_PROFILES), ['4']);
+  // M386/M418: probe-selected per-ABI profiles ABI 4 + ABI 5 (no v3 profile remains).
+  assert.deepEqual(Object.keys(WASM_CORE_ABI_PROFILES), ['4', '5']);
   const v4Profile = WASM_CORE_ABI_PROFILES[4];
   assert.equal(v4Profile.exportNames, AUDIT_CORE_V4_EXPORTS);
   assert.equal(v4Profile.requiredExports, AUDIT_CORE_V4_REQUIRED_EXPORTS);

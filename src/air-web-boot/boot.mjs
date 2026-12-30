@@ -372,15 +372,16 @@
  * `presentCalls` counts every present attempt (hook/drawFn/renderer/built-in, M626);
  * `presentedFrames` counts successes only and throwing attempts count into `presentErrors`.
  *
- * Unified core wasm (M129/M183/M233/M256/M375, default): the real AIR1 runtime
- * assembly boots the single ABI v3 `audit_core.wasm` by default
- * (`crates/audit-core/dist-v3/audit_core.wasm`, abi 3, capabilities `0x1ffe`;
- * the default path stays dist-v3 until the S3a flip). The boot core path also
- * accepts the aggregated ABI v4 core (`crates/audit-core/dist-v4/audit_core.wasm`,
- * abi 4, capabilities `0x7ffe`, 193 functions / 196 exports) when supplied
- * through an explicit core form: core-loader is called with the candidate
- * profiles `[3, 4]` and selects the profile from the core's own
- * `air_core_abi_version()` probe.
+ * Unified core wasm (M129/M183/M233/M256/M375/M386/M418, default): the real
+ * AIR1 runtime assembly boots the committed ABI v4 `audit_core.wasm` by
+ * default (`crates/audit-core/dist-v4/audit_core.wasm`, abi 4, capabilities
+ * `0x7ffe`, 193 functions / 196 exports). The boot core path also accepts the
+ * committed ABI v3 core (`crates/audit-core/dist-v3/audit_core.wasm`, abi 3,
+ * capabilities `0x1ffe`) and the aggregated ABI v5 core
+ * (`crates/audit-core/dist-v5/audit_core.wasm`, abi 5, capabilities
+ * `0x3ffffe`, 224 functions / 227 exports) when supplied through an explicit
+ * core form: core-loader is called with the candidate profiles `[3, 4, 5]`
+ * and selects the profile from the core's own `air_core_abi_version()` probe.
  * Explicit sources
  * `options.coreWasmUrl` / `input.coreWasmUrl` (or `options.unifiedCore` /
  * `input.unifiedCore`, or `options.coreWasm` / `input.coreWasm`) stay
@@ -399,25 +400,27 @@
  * `allowWasmBr` or an injected decompressor opts in, 64 MiB `maxBytes` cap,
  * magic checked) or the legacy plain `fetchBytes` + unwrap path otherwise,
  * then instantiates and validates via `src/air-kernel-core/core-loader.mjs`
- * `loadCoreWasmAsync({ abi: [3, 4] })` (ABI version 3 or 4, capability mask,
- * the ABI v3/v4 function export surface + `memory`; M349: the 3 style
+ * `loadCoreWasmAsync({ abi: [3, 4, 5] })` (ABI version 3, 4 or 5, capability
+ * mask, the ABI v3/v4/v5 function export surface + `memory`; M349: the 3 style
  * content-info exports `air_style_content_count/_len/_ptr` are a required
- * part of the v3/v4 style namespace — 175 required functions / 176 required
+ * part of the v3/v4/v5 style namespace — 175 required functions / 176 required
  * exports incl. `memory` (178 allowed) for v3, 193 required functions / 194
- * required exports (196 allowed) for v4, so an absent, partial or non-callable
- * trio fails closed). A prebuilt `coreWasm` (bytes /
+ * required exports (196 allowed) for v4, 224 required functions / 225 required
+ * exports (227 allowed) for v5, so an absent, partial or non-callable trio
+ * fails closed). A prebuilt `coreWasm` (bytes /
  * `WebAssembly.Module` / instance / exports / injected loader function) skips
  * fetching entirely; injected loader handles are re-validated against the
- * same ABI v3/v4 export contract. The boot-owned capability check additionally
- * requires the complete linked capability mask for the core's ABI version
- * (v3 `0x1ffe`: layout, style, render, font, shared memory, zero-copy arena,
- * text, hit-test, SVG, anim, render-ext, arena handoff; v4 `0x7ffe`: the v3
- * bits plus render filters/groups `0x2000` and render resources `0x4000`)
- * with reserved bit 0 clear and no unknown bits.
+ * same ABI v3/v4/v5 export contract. The boot-owned capability check
+ * additionally requires the complete linked capability mask for the core's ABI
+ * version (v3 `0x1ffe`: layout, style, render, font, shared memory, zero-copy
+ * arena, text, hit-test, SVG, anim, render-ext, arena handoff; v4 `0x7ffe`:
+ * the v3 bits plus render filters/groups `0x2000` and render resources
+ * `0x4000`; v5 `0x3ffffe`: the v4 bits plus the seven v5 slice feature bits
+ * `0x8000`..`0x200000`) with reserved bit 0 clear and no unknown bits.
  * Every failure fails closed: `AIR_WEB_BOOT_CORE_WASM_FETCH_FAILED` (no
  * candidate yielded bytes), `AIR_WEB_BOOT_CORE_WASM_LOAD_FAILED` (core-loader
  * rejection), or `AIR_WEB_BOOT_CORE_WASM_INVALID` (capability mask that does
- * not satisfy the ABI v3/v4 contract) — never a silent standalone fallback. v2
+ * not satisfy the ABI v3/v4/v5 contract) — never a silent standalone fallback. v2
  * (abi 2 / 0xffe) and v1 cores fail closed on revalidation. On success the
  * validated `{ exports, memory, capabilities }` handle is exposed as
  * `boot.core` (with `boot.unifiedCore` as an alias), forwarded verbatim to
@@ -501,7 +504,7 @@ import {
   resolveDocumentBaseUrl,
   tagLowerOf,
 } from './resources.mjs';
-import { loadCoreWasmAsync, validateCoreExports, CORE_ABI_VERSION_V3, CORE_ABI_VERSION_V4, CORE_CAPABILITY_BITS_V3, CORE_CAPABILITY_BITS_V4 } from '../air-kernel-core/core-loader.mjs';
+import { loadCoreWasmAsync, validateCoreExports, CORE_ABI_VERSION_V3, CORE_ABI_VERSION_V4, CORE_ABI_VERSION_V5, CORE_CAPABILITY_BITS_V3, CORE_CAPABILITY_BITS_V4, CORE_CAPABILITY_BITS_V5 } from '../air-kernel-core/core-loader.mjs';
 import { createLayoutFeedback } from './layout.mjs';
 import { installGlSourceUnwrap } from './gl-sources.mjs';
 import { INSTANCE_STRIDE_FLOATS } from '../air-contracts/instance-layout.mjs';
@@ -7468,12 +7471,13 @@ export function createAirGameBoot(input = {}) {
     // `AIR_WEB_BOOT_CORE_WASM_*` code — never a silent standalone fallback.
     let resolvedCore = null;
     if (cfg.coreEnabled) {
-      // M375: the boot core path accepts both the committed ABI v3 core
-      // (dist-v3, the default path until the S3a flip) and the aggregated
-      // ABI v4 core (dist-v4). The candidate list is passed to the
-      // core-loader, which selects the profile from the core's own
-      // air_core_abi_version() probe; anything else fails closed.
-      const CORE_ACCEPTED_ABI_VERSIONS = Object.freeze([CORE_ABI_VERSION_V3, CORE_ABI_VERSION_V4]);
+      // M375/M418: the boot core path accepts the committed ABI v3 core
+      // (dist-v3), the aggregated ABI v4 core (dist-v4, the default path) and
+      // the aggregated ABI v5 core (dist-v5, 224 functions / 227 exports, caps
+      // 0x3ffffe). The candidate list is passed to the core-loader, which
+      // selects the profile from the core's own air_core_abi_version() probe;
+      // anything else fails closed.
+      const CORE_ACCEPTED_ABI_VERSIONS = Object.freeze([CORE_ABI_VERSION_V3, CORE_ABI_VERSION_V4, CORE_ABI_VERSION_V5]);
       const loadCore = async (coreOptions) => {
         if (cfg.loadCoreWasmFn) {
           let loaded;
@@ -7493,10 +7497,10 @@ export function createAirGameBoot(input = {}) {
               {},
             );
           }
-          // M233/M256/M375: re-validate injected handles against the ABI v3/v4
-          // export contract (candidate profiles [3, 4]; the profile is selected
-          // from the handle's air_core_abi_version() probe, full function
-          // surface, memory, capabilities).
+          // M233/M256/M375/M418: re-validate injected handles against the ABI
+          // v3/v4/v5 export contract (candidate profiles [3, 4, 5]; the profile
+          // is selected from the handle's air_core_abi_version() probe, full
+          // function surface, memory, capabilities).
           let validated;
           try {
             validated = validateCoreExports(loaded.exports, { abi: [...CORE_ACCEPTED_ABI_VERSIONS] });
@@ -7534,15 +7538,16 @@ export function createAirGameBoot(input = {}) {
         if (cfg.coreWebAssembly !== undefined) coreOptions.WebAssembly = cfg.coreWebAssembly;
         return coreOptions;
       };
-      // ABI v3/v4 core contract (M233/M256/M375): the boot path consumes the
-      // complete linked namespace set from the unified core (layout, style,
-      // render, font, shared memory, zero-copy arena, text, hit-test, SVG,
-      // anim, render-ext, arena handoff; ABI v4 additionally requires the
-      // render filters/groups 0x2000 and render resources 0x4000 feature
-      // bits). Reserved bit 0 must stay clear; unknown bits fail closed. The
-      // default core path stays the committed dist-v3 (ABI 3, 0x1ffe) artifact
-      // until the S3a flip; an explicit ABI v4 core (dist-v4) is accepted and
-      // validated against the v4 contract (0x7ffe).
+      // ABI v3/v4/v5 core contract (M233/M256/M375/M418): the boot path
+      // consumes the complete linked namespace set from the unified core
+      // (layout, style, render, font, shared memory, zero-copy arena, text,
+      // hit-test, SVG, anim, render-ext, arena handoff; ABI v4 additionally
+      // requires the render filters/groups 0x2000 and render resources 0x4000
+      // feature bits; ABI v5 additionally requires the seven v5 slice feature
+      // bits 0x8000..0x200000). Reserved bit 0 must stay clear; unknown bits
+      // fail closed. The default core path stays the committed dist-v4 (ABI 4,
+      // 0x7ffe) artifact; an explicit ABI v5 core (dist-v5) is accepted and
+      // validated against the v5 contract (0x3ffffe).
       const CORE_CAPABILITY_CONTRACTS = Object.freeze({
         [CORE_ABI_VERSION_V3]: Object.freeze({
           label: 'ABI v3',
@@ -7555,6 +7560,12 @@ export function createAirGameBoot(input = {}) {
           reserved: CORE_CAPABILITY_BITS_V4.RESERVED,
           known: CORE_CAPABILITY_BITS_V4.KNOWN_MASK,
           required: CORE_CAPABILITY_BITS_V4.KNOWN_MASK,
+        }),
+        [CORE_ABI_VERSION_V5]: Object.freeze({
+          label: 'ABI v5',
+          reserved: CORE_CAPABILITY_BITS_V5.RESERVED,
+          known: CORE_CAPABILITY_BITS_V5.KNOWN_MASK,
+          required: CORE_CAPABILITY_BITS_V5.KNOWN_MASK,
         }),
       });
       const coreAbiVersionOf = (handleObj) => {

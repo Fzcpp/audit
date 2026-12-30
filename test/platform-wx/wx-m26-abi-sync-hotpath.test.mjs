@@ -58,7 +58,7 @@ test('M26/M223/M232/M256/M386: the audit-core profile matches the committed dist
   const distNames = distExports(CORE_DIST);
   for (const name of AUDIT_CORE_REQUIRED_EXPORTS) assert.ok(distNames.includes(name), 'committed dist-v4 carries required export ' + name);
   for (const name of distNames) assert.ok(AUDIT_CORE_EXPORTS.includes(name), 'committed dist-v4 export ' + name + ' is inside the pinned allowed surface');
-  assert.deepEqual(Object.keys(WASM_EXPORT_PROFILES), ['audit-core']);
+  assert.deepEqual(Object.keys(WASM_EXPORT_PROFILES), ['audit-core', 'audit-core-v5']);
   assert.equal(WASM_EXPORT_PROFILES['audit-core'].expectedExportCount, AUDIT_CORE_EXPORTS.length);
   assert.equal(WASM_EXPORT_PROFILES['audit-core'].expectedExportCount, 196);
   assert.equal(WASM_EXPORT_PROFILES['audit-core'].requiredExports, AUDIT_CORE_REQUIRED_EXPORTS);

@@ -193,8 +193,10 @@ test('audit-core profile: ABI v4 only (191 namespace / 196 allowed / 194 require
   assert.equal(Object.isFrozen(AUDIT_CORE_EXPORTS), true);
   assert.equal(Object.isFrozen(AUDIT_CORE_REQUIRED_EXPORTS), true);
 
-  assert.deepEqual(Object.keys(WASM_CORE_ABI_PROFILES), ['4']);
+  // M418: probe-selected per-ABI profiles: ABI 4 (audit-core) + ABI 5 (audit-core-v5).
+  assert.deepEqual(Object.keys(WASM_CORE_ABI_PROFILES), ['4', '5']);
   assert.equal(WASM_CORE_ABI_PROFILES[4], profile);
+  assert.equal(WASM_CORE_ABI_PROFILES[5], WASM_EXPORT_PROFILES['audit-core-v5']);
   assert.equal(WASM_CORE_ABI_PROFILES[3], undefined);
 
   assert.equal(indexExports.AUDIT_CORE_NAMESPACE_EXPORTS, AUDIT_CORE_NAMESPACE_EXPORTS);
@@ -497,7 +499,7 @@ test('audit-core caller expectedExports merge extends allowed set copy-on-write 
 
 test('M223/M329 legacy layout/font profiles are retired and only canonical core package paths are loadable', async () => {
   // Only the unified core profile exists; both legacy profile names are gone.
-  assert.deepEqual(Object.keys(WASM_EXPORT_PROFILES), ['audit-core']);
+  assert.deepEqual(Object.keys(WASM_EXPORT_PROFILES), ['audit-core', 'audit-core-v5']);
   assert.equal(WASM_EXPORT_PROFILES['audit-layout-kernel'], undefined);
   assert.equal(WASM_EXPORT_PROFILES['audit-font-shaper'], undefined);
 

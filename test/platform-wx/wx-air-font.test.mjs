@@ -157,7 +157,7 @@ test('happy path: preloaded committed dist-v4 coreExports yields genuine AirFont
   assert.equal(WX_AIR_FONT_CORE_PROFILE, 'audit-core');
   assert.equal(WX_AIR_FONT_CORE_PACKAGE_PATH, 'audit-wasm/audit_core.wasm');
   assert.equal(WASM_EXPORT_PROFILES[WX_AIR_FONT_CORE_PROFILE].expectedExportCount, AUDIT_CORE_EXPORTS.length);
-  assert.deepEqual(Object.keys(WASM_EXPORT_PROFILES), ['audit-core']);
+  assert.deepEqual(Object.keys(WASM_EXPORT_PROFILES), ['audit-core', 'audit-core-v5']);
   assert.equal(typeof wxAirFontModule.createWxFontMetricsProvider, 'undefined', 'retired convenience provider must not be exported');
   assert.equal(
     Object.prototype.hasOwnProperty.call(WX_AIR_FONT_ERROR_CODES, 'LEGACY_PROFILE_UNSUPPORTED'),
