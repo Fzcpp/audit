@@ -769,6 +769,26 @@ export function createRenderPlanCoreAdapter(coreInput) {
     );
   }
 
+  function readOutputView(label, pointer, count, stride, Ctor, details) {
+    if (pointer === 0) {
+      throw coreError(
+        `air_render_* output ${label} pointer is null with non-zero count ${count}`,
+        RENDER_PLAN_CORE_ERROR.INVALID_OUTPUT_POINTER,
+        { label, pointer, count, ...details },
+      );
+    }
+    const bytes = count * stride * 4;
+    const memoryBytes = memory.buffer.byteLength;
+    if (!Number.isSafeInteger(bytes) || pointer % 4 !== 0 || pointer + bytes > memoryBytes) {
+      throw coreError(
+        `air_render_* output ${label} range [${pointer}, ${pointer + bytes}) for ${count} row(s) exceeds wasm memory (${memoryBytes} bytes)`,
+        RENDER_PLAN_CORE_ERROR.INVALID_OUTPUT_POINTER,
+        { label, pointer, count, stride, bytes, memoryBytes, ...details },
+      );
+    }
+    return new Ctor(memory.buffer, pointer, count * stride).slice();
+  }
+
   function readOutputs(handle, prepared) {
     const itemCount = e.air_render_item_count(handle) >>> 0;
     const instanceCount = e.air_render_instance_count(handle) >>> 0;
@@ -776,45 +796,25 @@ export function createRenderPlanCoreAdapter(coreInput) {
 
     let itemWords = new Float32Array(0);
     if (itemCount > 0) {
-      const ptr = e.air_render_items_ptr(handle) >>> 0;
-      if (ptr === 0) {
-        throw coreError('air_render_items_ptr returned null with non-zero item count', RENDER_PLAN_CORE_ERROR.INVALID_OUTPUT_POINTER, { itemCount });
-      }
-      itemWords = new Float32Array(memory.buffer, ptr, itemCount * ITEM_STRIDE_FLOATS).slice();
+      itemWords = readOutputView('items', e.air_render_items_ptr(handle) >>> 0, itemCount, ITEM_STRIDE_FLOATS, Float32Array, { itemCount });
     }
     let itemMatrixWords = new Float32Array(0);
     if (itemCount > 0) {
-      const ptr = e.air_render_item_matrices_ptr(handle) >>> 0;
-      if (ptr === 0) {
-        throw coreError('air_render_item_matrices_ptr returned null with non-zero item count', RENDER_PLAN_CORE_ERROR.INVALID_OUTPUT_POINTER, { itemCount });
-      }
-      itemMatrixWords = new Float32Array(memory.buffer, ptr, itemCount * ITEM_MATRIX_STRIDE_FLOATS).slice();
+      itemMatrixWords = readOutputView('itemMatrices', e.air_render_item_matrices_ptr(handle) >>> 0, itemCount, ITEM_MATRIX_STRIDE_FLOATS, Float32Array, { itemCount });
     }
     let instances = new Float32Array(0);
     if (instanceCount > 0) {
-      const ptr = e.air_render_instances_ptr(handle) >>> 0;
-      if (ptr === 0) {
-        throw coreError('air_render_instances_ptr returned null with non-zero instance count', RENDER_PLAN_CORE_ERROR.INVALID_OUTPUT_POINTER, { instanceCount });
-      }
-      instances = new Float32Array(memory.buffer, ptr, instanceCount * INSTANCE_STRIDE_FLOATS).slice();
+      instances = readOutputView('instances', e.air_render_instances_ptr(handle) >>> 0, instanceCount, INSTANCE_STRIDE_FLOATS, Float32Array, { instanceCount });
     }
     let batchWords = new Uint32Array(0);
     if (batchCount > 0) {
-      const ptr = e.air_render_batches_ptr(handle) >>> 0;
-      if (ptr === 0) {
-        throw coreError('air_render_batches_ptr returned null with non-zero batch count', RENDER_PLAN_CORE_ERROR.INVALID_OUTPUT_POINTER, { batchCount });
-      }
-      batchWords = new Uint32Array(memory.buffer, ptr, batchCount * BATCH_STRIDE_U32).slice();
+      batchWords = readOutputView('batches', e.air_render_batches_ptr(handle) >>> 0, batchCount, BATCH_STRIDE_U32, Uint32Array, { batchCount });
     }
     const gradTablePresent = e.air_render_grad_table_present(handle) === 1;
     const gradTableLen = e.air_render_grad_table_len(handle) >>> 0;
     let gradTableData = new Float32Array(0);
     if (gradTableLen > 0) {
-      const ptr = e.air_render_grad_table_ptr(handle) >>> 0;
-      if (ptr === 0) {
-        throw coreError('air_render_grad_table_ptr returned null with non-zero grad table length', RENDER_PLAN_CORE_ERROR.INVALID_OUTPUT_POINTER, { gradTableLen });
-      }
-      gradTableData = new Float32Array(memory.buffer, ptr, gradTableLen).slice();
+      gradTableData = readOutputView('gradTable', e.air_render_grad_table_ptr(handle) >>> 0, gradTableLen, 1, Float32Array, { gradTableLen });
     }
     let gradTable = null;
     if (gradTablePresent) {
@@ -837,11 +837,7 @@ export function createRenderPlanCoreAdapter(coreInput) {
     const clipLen = e.air_render_clip_table_len(handle) >>> 0;
     let clipTable = null;
     if (clipLen > 0) {
-      const ptr = e.air_render_clip_table_ptr(handle) >>> 0;
-      if (ptr === 0) {
-        throw coreError('air_render_clip_table_ptr returned null with non-zero clip table length', RENDER_PLAN_CORE_ERROR.INVALID_OUTPUT_POINTER, { clipLen });
-      }
-      const data = new Float32Array(memory.buffer, ptr, clipLen).slice();
+      const data = readOutputView('clipTable', e.air_render_clip_table_ptr(handle) >>> 0, clipLen, 1, Float32Array, { clipLen });
       const width = e.air_render_clip_table_width(handle) >>> 0;
       const height = e.air_render_clip_table_height(handle) >>> 0;
       clipTable = {
@@ -857,20 +853,12 @@ export function createRenderPlanCoreAdapter(coreInput) {
     const drawItemCount = e.air_render_draw_item_count(handle) >>> 0;
     let drawItems = new Uint32Array(0);
     if (drawItemCount > 0) {
-      const ptr = e.air_render_draw_items_ptr(handle) >>> 0;
-      if (ptr === 0) {
-        throw coreError('air_render_draw_items_ptr returned null with non-zero draw item count', RENDER_PLAN_CORE_ERROR.INVALID_OUTPUT_POINTER, { drawItemCount });
-      }
-      drawItems = new Uint32Array(memory.buffer, ptr, drawItemCount).slice();
+      drawItems = readOutputView('drawItems', e.air_render_draw_items_ptr(handle) >>> 0, drawItemCount, 1, Uint32Array, { drawItemCount });
     }
     const textShadowCount = e.air_render_text_shadow_count(handle) >>> 0;
     let textShadows = new Float32Array(0);
     if (textShadowCount > 0) {
-      const ptr = e.air_render_text_shadow_ptr(handle) >>> 0;
-      if (ptr === 0) {
-        throw coreError('air_render_text_shadow_ptr returned null with non-zero text-shadow count', RENDER_PLAN_CORE_ERROR.INVALID_OUTPUT_POINTER, { textShadowCount });
-      }
-      textShadows = new Float32Array(memory.buffer, ptr, textShadowCount * TEXT_SHADOW_STRIDE_FLOATS).slice();
+      textShadows = readOutputView('textShadows', e.air_render_text_shadow_ptr(handle) >>> 0, textShadowCount, TEXT_SHADOW_STRIDE_FLOATS, Float32Array, { textShadowCount });
     }
     const planVersion = e.air_render_plan_version(handle) >>> 0;
     return decodeKernelOutputs({
@@ -910,6 +898,18 @@ export function createRenderPlanCoreAdapter(coreInput) {
     if (status !== RENDER_PLAN_CORE_STATUS.OK) throw kernelStatusError(handle, status, 'set_viewport');
 
     const useSegments = prepared.segments !== null;
+    if (useSegments && (prepared.runWords.length > 0 || prepared.glyphWords.length > 0)) {
+      throw coreError(
+        `render-plan segment build cannot align staged text runs/glyphs (${prepared.runWords.length} run words, ${prepared.glyphWords.length} glyph words) with layout LAYOUT_TREE_LINKS text_run_id row indices; text-in-segment is unsupported in this slice`,
+        RENDER_PLAN_CORE_ERROR.STAGING_UNSUPPORTED_SEGMENT,
+        {
+          stage: 'staging',
+          feature: 'segment-text-runs',
+          runWords: prepared.runWords.length,
+          glyphWords: prepared.glyphWords.length,
+        },
+      );
+    }
     if (useSegments) {
       const seg = prepared.segments;
       status = e.air_render_set_styles_from_segment(handle, seg.stylesSegmentId) >>> 0;
@@ -1372,7 +1372,7 @@ function readExtraField(extras, keys) {
   return undefined;
 }
 
-function checkStyleSupport({ nodeId, normalized, rawStyle, extras, row, rawLayout }) {
+function checkStyleSupport({ nodeId, normalized, rawStyle, extras, row, rawLayout, providerLayers, providerPseudoLayers }) {
   // 1. Residual legacy paint fields with no 128-word row slot (fail closed).
   if (isNonNormalBlendValue(normalized.mixBlendMode)) failLegacyExtras(nodeId, 'mix-blend-mode', normalized.mixBlendMode);
   const extrasMix = readExtraField(extras, ['mixBlendMode', 'mix-blend-mode', 'mix_blend_mode']);
@@ -1429,6 +1429,12 @@ function checkStyleSupport({ nodeId, normalized, rawStyle, extras, row, rawLayou
   if (normalized.gradRef !== null && rowRef(108) === 0) failStyle(nodeId, 'gradient-not-in-row');
   if (normalized.backgroundLayers !== null && normalized.backgroundLayers !== undefined && rowRef(114) === 0) {
     failStyle(nodeId, 'background-layers-not-in-row');
+  }
+  if (Array.isArray(providerLayers) && providerLayers.length > 0 && rowRef(114) === 0) {
+    failStyle(nodeId, 'background-layers-not-in-row', { source: 'provider', layerCount: providerLayers.length });
+  }
+  if (providerPseudoLayers === true && rowRef(114) === 0) {
+    failStyle(nodeId, 'background-layers-not-in-row', { source: 'pseudo-provider' });
   }
   const shadowDeclared = normalized.shadowRef !== null
     || (Array.isArray(normalized.textShadowRef) && normalized.textShadowRef.length > 0);
@@ -1739,6 +1745,45 @@ export function preparePlanInput(input, env = {}) {
     tablesV2 = rawTablesInput;
   }
   const legacySideTables = isObjectLike(input.sideTables) ? input.sideTables : null;
+  const backgroundLayersProvider = typeof input.backgroundLayersOf === 'function'
+    ? input.backgroundLayersOf
+    : (typeof input.getBackgroundLayers === 'function' ? input.getBackgroundLayers : null);
+  const pseudoBackgroundLayersProvider = typeof input.pseudoBackgroundLayersOf === 'function'
+    ? input.pseudoBackgroundLayersOf
+    : (typeof input.getPseudoBackgroundLayers === 'function' ? input.getPseudoBackgroundLayers : null);
+  const providerLayerCache = new Map();
+  const providerPseudoLayerCache = new Map();
+  function readProviderBackgroundLayers(node) {
+    if (!backgroundLayersProvider) return null;
+    if (providerLayerCache.has(node)) return providerLayerCache.get(node);
+    let value = null;
+    try {
+      const raw = backgroundLayersProvider(node);
+      if (Array.isArray(raw) && raw.length > 0) value = raw;
+    } catch (_providerLayersError) {
+      value = null;
+    }
+    providerLayerCache.set(node, value);
+    return value;
+  }
+  function readProviderPseudoBackgroundLayers(node) {
+    if (!pseudoBackgroundLayersProvider) return false;
+    if (providerPseudoLayerCache.has(node)) return providerPseudoLayerCache.get(node);
+    let found = false;
+    for (const pseudo of ['::before', '::after']) {
+      try {
+        const raw = pseudoBackgroundLayersProvider(node, pseudo);
+        if (Array.isArray(raw) && raw.length > 0) {
+          found = true;
+          break;
+        }
+      } catch (_providerPseudoLayersError) {
+        // hostile provider: treat as absent
+      }
+    }
+    providerPseudoLayerCache.set(node, found);
+    return found;
+  }
   const textProvider = typeof input.textRunsProvider === 'function'
     ? input.textRunsProvider
     : (typeof input.fontGlyphsOf === 'function' ? input.fontGlyphsOf : null);
@@ -1846,7 +1891,16 @@ export function preparePlanInput(input, env = {}) {
         );
       }
       const normalized = safeNormalize(rawStyle, extras, { words: styleInfo.originalRow, tables: tablesV2 });
-      checkStyleSupport({ nodeId, normalized, rawStyle, extras, row: styleInfo.row, rawLayout });
+      checkStyleSupport({
+        nodeId,
+        normalized,
+        rawStyle,
+        extras,
+        row: styleInfo.row,
+        rawLayout,
+        providerLayers: readProviderBackgroundLayers(node),
+        providerPseudoLayers: readProviderPseudoBackgroundLayers(node),
+      });
       const rec = {
         index: nodes.length,
         node,
@@ -1933,6 +1987,7 @@ export function preparePlanInput(input, env = {}) {
     const runs = normalizeTextRuns(node, raw, rect);
     checkNormalizedRuns(runs, nodeId);
     const runRow = stageTextRuns({ runs, nodeId, runRows, glyphRows, runsInfo });
+    const paintsText = runs.some((run) => Array.isArray(run.glyphs) && run.glyphs.length > 0);
     const rec = {
       index: nodes.length,
       node,
@@ -1949,12 +2004,55 @@ export function preparePlanInput(input, env = {}) {
       normalized: effectiveStyle,
       rawStyle,
       sharedRow: shared,
+      paintsText,
     };
     nodes.push(rec);
     return rec;
   }
 
   walk(input.root, null, [], true);
+
+  // P1-1: the render kernel attaches a resolved clip-shape (style word 111)
+  // only to the owning element's own items; descendant clip-path propagation
+  // (JS nodeParentIds/nodeClipShapes) is not modelled. Fail closed whenever a
+  // clipped element has a staged descendant that would emit paint items
+  // (box / gradient / shadow / filter / glyph).
+  function stylePaintsItems(style) {
+    if (!style || typeof style !== 'object') return false;
+    if (Array.isArray(style.bgColor) && style.bgColor[3] > 0) return true;
+    if (finiteOr(style.borderWidth, 0) > 0
+      && (style.borderStyle >>> 0) !== 0
+      && Array.isArray(style.borderColor)
+      && style.borderColor[3] > 0) return true;
+    if (style.shadowRef !== null && style.shadowRef !== undefined) return true;
+    if (Array.isArray(style.textShadowRef) && style.textShadowRef.length > 0) return true;
+    if (style.gradRef !== null && style.gradRef !== undefined) return true;
+    if (Array.isArray(style.backgroundLayers) && style.backgroundLayers.length > 0) return true;
+    if (Array.isArray(style.filter) && style.filter.length > 0) return true;
+    if (Array.isArray(style.backdropFilter) && style.backdropFilter.length > 0) return true;
+    if (finiteOr(style.backdropBlur, 0) > 0) return true;
+    return false;
+  }
+  for (const clipped of nodes) {
+    if (clipped.kind !== 0 || !clipped.originalRow || (clipped.originalRow[111] >>> 0) === 0) continue;
+    const stack = [...clipped.children];
+    while (stack.length > 0) {
+      const idx = stack.pop();
+      const descendant = nodes[idx];
+      if (!descendant) continue;
+      const paints = descendant.kind === 1
+        ? descendant.paintsText === true
+        : stylePaintsItems(descendant.normalized);
+      if (paints) {
+        failStyle(clipped.nodeId, 'clip-path-descendants', {
+          clippedNodeId: clipped.nodeId,
+          descendantNodeId: descendant.nodeId,
+          descendantKind: descendant.kind === 1 ? 'text' : 'element',
+        });
+      }
+      for (const childIndex of descendant.children) stack.push(childIndex);
+    }
+  }
 
   const nodeWords = new Uint32Array(nodes.length * NODE_STRIDE_U32);
   const childrenList = [];
@@ -2006,7 +2104,7 @@ export function preparePlanInput(input, env = {}) {
   }
   stats.nodes = nodes.length;
   stats.styleRows = styleRows.length;
-  stats.runs = runsInfo.length > 0 ? runRows.length : runRows.length;
+  stats.runs = runRows.length;
   stats.glyphs = glyphRows.length;
   stats.sideTableWords = ust1Words !== null ? ust1Words.length : EMPTY_UST1_WORDS.length;
 

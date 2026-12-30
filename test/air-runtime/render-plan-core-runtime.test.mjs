@@ -483,3 +483,49 @@ test('M259 runtime: kernel mode works directly with the real StyleResolver (unco
   assert.equal(runtime.getStats().kernelPlanBuilds, 1);
   runtime.stop();
 });
+
+test('M259 P2: throwing deps.renderPlanMode / renderPlanFallback getters fail closed with INVALID_OPTIONS', () => {
+  const baseDeps = () => ({
+    styleResolver: { styleOf: () => null },
+    layoutEngine: { layoutTree: () => ({ nodes: new Map() }) },
+    viewport: VP,
+    now: () => 0,
+  });
+  for (const key of ['renderPlanMode', 'renderPlanFallback']) {
+    const deps = baseDeps();
+    Object.defineProperty(deps, key, {
+      enumerable: true,
+      get() { throw new Error(`${key} boom`); },
+    });
+    assert.throws(() => createAirRuntime(deps), (err) => {
+      assert.equal(err.name, 'RenderPlanKernelError');
+      assert.equal(err.code, RENDER_PLAN_KERNEL_ERROR.INVALID_OPTIONS);
+      assert.equal(err.key, key);
+      assert.ok(err.cause instanceof Error && new RegExp(`${key} boom`).test(err.cause.message));
+      return true;
+    }, `${key} throwing getter fails closed`);
+  }
+});
+
+test('M259 P2: typed corrupt-core INVALID_OUTPUT_POINTER fails closed and is routable through renderPlanFallback=js', () => {
+  const jsRig = makeRig({});
+  renderRig(jsRig);
+  const corruptCore = {
+    exports: { ...V3_CORE.exports, air_render_item_count: () => 0x100000 },
+    memory: V3_CORE.memory,
+  };
+  const strict = makeRig({ mode: 'kernel', deps: { renderPlanCore: corruptCore } });
+  const strictRes = renderRig(strict);
+  assert.equal(strictRes.rendered, false);
+  assert.equal(strictRes.code, RENDER_PLAN_CORE_ERROR.INVALID_OUTPUT_POINTER);
+  assert.equal(strict.runtime.getStats().failedFrames, 1);
+  strict.runtime.stop();
+
+  const fallback = makeRig({ mode: 'kernel', fallback: 'js', deps: { renderPlanCore: corruptCore } });
+  const fallbackRes = renderRig(fallback);
+  assert.equal(fallbackRes.rendered, true, 'typed adapter error routes to JS oracle under explicit fallback');
+  assert.equal(fallback.runtime.getStats().kernelFallbacks, 1);
+  assertFrameParity(jsRig, fallback, 'corrupt core fallback js');
+  fallback.runtime.stop();
+  jsRig.runtime.stop();
+});

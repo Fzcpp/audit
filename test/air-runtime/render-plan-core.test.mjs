@@ -1249,3 +1249,242 @@ test('M259 segment path: Core ABI 2 / capability-less cores fail closed with HAN
   );
   noHandoff.dispose();
 });
+
+// ---------------------------------------------------------------------------
+// Rework round 1: P1-1 + P2 regression guards
+// ---------------------------------------------------------------------------
+
+function buildClippedContainerFixture({ childRules = [], childPaint = true } = {}) {
+  resetIds();
+  const root = el('div', 'root');
+  const card = el('div', 'card');
+  const child = el('div', 'child');
+  root.childNodes.push(card);
+  card.parentNode = root;
+  card.childNodes.push(child);
+  child.parentNode = card;
+  const resolver = new StyleResolver();
+  resolver.setRules([
+    {
+      selector: '.card',
+      declarations: {
+        'background-color': 'rgb(9, 9, 9)',
+        'clip-path': 'polygon(0px 0px, 100px 0px, 100px 40px, 0px 40px)',
+        'backdrop-filter': 'blur(3px)',
+      },
+    },
+    {
+      selector: '.child',
+      declarations: childPaint
+        ? { 'background-color': 'rgb(200, 0, 0)', 'box-shadow': '1px 1px 2px rgb(0, 0, 0)', transform: 'translate(2px, 3px)' }
+        : { 'background-color': 'rgba(0, 0, 0, 0)' },
+    },
+    ...childRules,
+  ]);
+  const res = resolver.resolveTree(root, { viewport: VP });
+  const boxes = new Map([
+    [root, { x: 0, y: 0, width: 400, height: 300 }],
+    [card, { x: 10, y: 20, width: 100, height: 40 }],
+    [child, { x: 12, y: 22, width: 20, height: 20 }],
+  ]);
+  const input = {
+    root,
+    styleOf: (node) => res.styles.get(node) || null,
+    layoutOf: (node) => boxes.get(node) || null,
+    viewport: VP,
+    styleRecordV2Of: (node) => res.stylesV2.get(node) || null,
+    styleRecordV2SideTables: res.sideTablesV2,
+  };
+  return { root, card, child, resolver, res, input };
+}
+
+test('M259 P1-1: clipped element with paint-relevant descendants fails closed (clip-path-descendants)', () => {
+  // Reviewer scenario: card clip-path polygon + backdrop-filter; child with
+  // background/box-shadow/transform. The kernel attaches the resolved clip
+  // shape only to the owning element's items (no descendant propagation), so
+  // the adapter must reject instead of silently rendering the child unclipped.
+  const elementChild = buildClippedContainerFixture();
+  assert.notEqual(elementChild.res.stylesV2.get(elementChild.card)[111], 0, 'card carries clipShapes ref');
+  withAdapters(({ v3 }) => {
+    expectCoreError(
+      () => v3.buildPlan(elementChild.input),
+      RENDER_PLAN_CORE_ERROR.STAGING_UNSUPPORTED_STYLE,
+      (err) => err.reason === 'clip-path-descendants'
+        && err.feature === 'clip-path-descendants'
+        && err.clippedNodeId === elementChild.card.nodeId
+        && err.descendantNodeId === elementChild.child.nodeId
+        && err.descendantKind === 'element',
+    );
+  });
+
+  // Text descendant carrying glyph runs also paints items -> fail closed.
+  const textChild = buildFixture([
+    {
+      selector: '.card',
+      declarations: {
+        'background-color': 'rgb(9, 9, 9)',
+        'clip-path': 'polygon(0px 0px, 100px 0px, 100px 40px, 0px 40px)',
+      },
+    },
+  ], { text: true });
+  textChild.input.textRunsProvider = TEXT_PROVIDER;
+  withAdapters(({ v3 }) => {
+    expectCoreError(
+      () => v3.buildPlan(textChild.input),
+      RENDER_PLAN_CORE_ERROR.STAGING_UNSUPPORTED_STYLE,
+      (err) => err.reason === 'clip-path-descendants'
+        && err.clippedNodeId === textChild.card.nodeId
+        && err.descendantNodeId === textChild.text.nodeId
+        && err.descendantKind === 'text',
+    );
+  });
+
+  // A clipped element with a non-painting (transparent, borderless) child stays
+  // supported: element-only clip-path parity is preserved.
+  const nonPaintingChild = buildClippedContainerFixture({ childPaint: false });
+  withAdapters(({ v3 }) => {
+    const out = v3.buildPlan(nonPaintingChild.input);
+    assert.ok(out.itemCount >= 1, 'clipped element own items still build');
+    for (const item of out.items) {
+      assert.equal(item.flags & 128, 128, 'own items keep CLIP_PATH');
+    }
+  });
+  // Element-only clip (existing fixture) still succeeds: own items carry the shape.
+  const ownOnly = buildFixture([
+    {
+      selector: '.card',
+      declarations: {
+        'background-color': 'rgb(9, 9, 9)',
+        'clip-path': 'polygon(0px 0px, 100px 0px, 100px 40px, 0px 40px)',
+        'backdrop-filter': 'blur(2px)',
+      },
+    },
+  ]);
+  withAdapters(({ v3 }) => {
+    const out = v3.buildPlan(ownOnly.input);
+    assert.ok(out.clipTable !== null);
+    assert.equal(out.items.some((item) => item.role === 'backdrop-blur'), true);
+  });
+});
+
+test('M259 P2: provider-only backgroundLayersOf / pseudoBackgroundLayersOf fail closed when word 114 is 0', () => {
+  const fixture = buildFixture([{ selector: '.card', declarations: { 'background-color': 'rgb(9, 9, 9)' } }]);
+  assert.equal(fixture.res.stylesV2.get(fixture.card)[114], 0, 'word 114 unset');
+  const layer = [{ type: 'gradient', gradient: { type: 'linear', angle: 0, stops: [] } }];
+  withAdapters(({ v3 }) => {
+    expectCoreError(
+      () => v3.buildPlan({ ...fixture.input, backgroundLayersOf: (node) => (node === fixture.card ? layer : null) }),
+      RENDER_PLAN_CORE_ERROR.STAGING_UNSUPPORTED_STYLE,
+      (err) => err.reason === 'background-layers-not-in-row'
+        && err.source === 'provider'
+        && err.nodeId === fixture.card.nodeId
+        && err.layerCount === 1,
+    );
+    expectCoreError(
+      () => v3.buildPlan({ ...fixture.input, pseudoBackgroundLayersOf: (node, pseudo) => (node === fixture.card && pseudo === '::before' ? layer : null) }),
+      RENDER_PLAN_CORE_ERROR.STAGING_UNSUPPORTED_STYLE,
+      (err) => err.reason === 'background-layers-not-in-row'
+        && err.source === 'pseudo-provider'
+        && err.nodeId === fixture.card.nodeId,
+    );
+    // Providers returning null / empty arrays stay permitted.
+    assert.ok(v3.buildPlan({
+      ...fixture.input,
+      backgroundLayersOf: () => null,
+      pseudoBackgroundLayersOf: () => [],
+    }).itemCount >= 1);
+  });
+});
+
+test('M259 P2: corrupt-core output counts/pointers fail closed with typed INVALID_OUTPUT_POINTER (bounds-checked)', () => {
+  const corruptItems = createRenderPlanCoreAdapter({
+    exports: { ...V3_CORE.exports, air_render_item_count: () => 0x100000 },
+    memory: V3_CORE.memory,
+  });
+  expectCoreError(
+    () => corruptItems.buildPlan(syntheticInput(syntheticRow())),
+    RENDER_PLAN_CORE_ERROR.INVALID_OUTPUT_POINTER,
+    (err) => err.label === 'items' && err.itemCount === 0x100000,
+  );
+  corruptItems.dispose();
+
+  const corruptGrad = createRenderPlanCoreAdapter({
+    exports: {
+      ...V3_CORE.exports,
+      air_render_grad_table_present: () => 1,
+      air_render_grad_table_len: () => 0x7fffffff,
+      air_render_grad_table_ptr: () => V3_CORE.memory.buffer.byteLength - 4,
+    },
+    memory: V3_CORE.memory,
+  });
+  expectCoreError(
+    () => corruptGrad.buildPlan(syntheticInput(syntheticRow())),
+    RENDER_PLAN_CORE_ERROR.INVALID_OUTPUT_POINTER,
+    (err) => err.label === 'gradTable',
+  );
+  corruptGrad.dispose();
+
+  const corruptInstances = createRenderPlanCoreAdapter({
+    exports: { ...V3_CORE.exports, air_render_instance_count: () => 0xffffffff },
+    memory: V3_CORE.memory,
+  });
+  expectCoreError(
+    () => corruptInstances.buildPlan(syntheticInput(syntheticRow())),
+    RENDER_PLAN_CORE_ERROR.INVALID_OUTPUT_POINTER,
+    (err) => err.label === 'instances' && err.instanceCount === 0xffffffff,
+  );
+  corruptInstances.dispose();
+});
+
+test('M259 P2: segment build with staged text runs/glyphs fails closed (STAGING_UNSUPPORTED_SEGMENT)', () => {
+  const adapter = makeAdapter(V3_CORE);
+  const { ast, treeBytes } = buildSegmentScene();
+  const style = publishStyleSegments(V3_CORE, treeBytes, EMPTY_APR1);
+  const domRoot = makeLayoutDom(ast, style.rows);
+  const layoutEngine = createRustLayout({ layoutCore: V3_CORE });
+  const layoutStaged = layoutEngine.layoutTree(domRoot, { viewport: { width: 400, height: 300 } });
+  const layoutHandoff = layoutEngine.layoutTree(domRoot, {
+    viewport: { width: 400, height: 300 },
+    handoff: { styleRowsSegmentId: style.rowsId, styleUst1SegmentId: style.ust1Id, publishSegments: true },
+  });
+  const segments = {
+    stylesSegmentId: style.rowsId,
+    sideTablesSegmentId: style.ust1Id,
+    nodesSegmentId: layoutHandoff.segmentIds.treeLinksId,
+    childrenSegmentId: layoutHandoff.segmentIds.childrenId,
+  };
+  const baseInput = {
+    root: domRoot,
+    styleOf: () => null,
+    layoutOf: (node) => (layoutStaged.nodes ? layoutStaged.nodes.get(node) || null : null),
+    viewport: { width: 400, height: 300 },
+    styleRecordV2Of: (node) => node.styleRecordV2 || null,
+  };
+  // Element-only segment build still works.
+  const ok = adapter.buildFromSegments(baseInput, segments);
+  assert.ok(ok.itemCount >= 3);
+
+  // Staging text runs onto a segment build cannot be aligned with layout
+  // LAYOUT_TREE_LINKS text_run_id row indices -> fail closed before build.
+  const textChild = { nodeType: 3, nodeId: 99, tagName: '#TEXT', textContent: 'Hi', parentNode: domRoot, childNodes: [] };
+  domRoot.childNodes.push(textChild);
+  expectCoreError(
+    () => adapter.buildFromSegments({
+      ...baseInput,
+      textRunsProvider: () => ({
+        runs: [{
+          text: 'Hi',
+          rect: [5, 5, 30, 12],
+          glyphs: [{ rect: [5, 5, 10, 12], uvs: [0, 0, 1, 1], textureRef: 1 }],
+        }],
+      }),
+    }, segments),
+    RENDER_PLAN_CORE_ERROR.STAGING_UNSUPPORTED_SEGMENT,
+    (err) => err.feature === 'segment-text-runs' && err.runWords === 16 && err.glyphWords === 20,
+  );
+  // Session remains usable for a subsequent segment or staged build.
+  const recovered = adapter.buildFromSegments(baseInput, segments);
+  assert.ok(recovered.itemCount >= 3);
+  adapter.dispose();
+  V3_CORE.exports.air_style_session_free(style.handle);
+});

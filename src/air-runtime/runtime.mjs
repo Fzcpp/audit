@@ -1766,9 +1766,19 @@ export function createAirRuntime(deps) {
   // M259: deps.renderPlanMode = 'js' (default) | 'kernel' (opt-in production staging
   // adapter path, Core ABI 2/3 unified core). deps.renderPlanFallback = 'js' is a
   // migration-only A/B escape hatch (default off); no silent JS fallback in production.
-  const renderPlanModeRaw = deps.renderPlanMode === undefined || deps.renderPlanMode === null
-    ? 'js'
-    : deps.renderPlanMode;
+  const readRuntimeDepOption = (key) => {
+    const result = kernelProp(deps, key);
+    if (!result.ok) {
+      throw runtimeKernelError(
+        `runtime deps.${key} getter threw: ${kernelErrorText(result.error)}`,
+        RUNTIME_KERNEL_ERROR_CODES.INVALID_OPTIONS,
+        { key, cause: result.error },
+      );
+    }
+    return result.value;
+  };
+  const renderPlanModeOpt = readRuntimeDepOption('renderPlanMode');
+  const renderPlanModeRaw = renderPlanModeOpt === undefined || renderPlanModeOpt === null ? 'js' : renderPlanModeOpt;
   if (renderPlanModeRaw !== 'js' && renderPlanModeRaw !== 'kernel') {
     throw runtimeKernelError(
       `runtime deps.renderPlanMode must be 'js' or 'kernel' (received ${String(renderPlanModeRaw)})`,
@@ -1777,9 +1787,10 @@ export function createAirRuntime(deps) {
     );
   }
   const renderPlanMode = renderPlanModeRaw;
-  const renderPlanFallbackRaw = deps.renderPlanFallback === undefined || deps.renderPlanFallback === null
+  const renderPlanFallbackOpt = readRuntimeDepOption('renderPlanFallback');
+  const renderPlanFallbackRaw = renderPlanFallbackOpt === undefined || renderPlanFallbackOpt === null
     ? null
-    : deps.renderPlanFallback;
+    : renderPlanFallbackOpt;
   if (renderPlanFallbackRaw !== null && renderPlanFallbackRaw !== 'js') {
     throw runtimeKernelError(
       `runtime deps.renderPlanFallback only accepts 'js' (migration-only A/B escape hatch) or null (received ${String(renderPlanFallbackRaw)})`,
