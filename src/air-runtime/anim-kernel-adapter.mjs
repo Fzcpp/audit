@@ -1573,7 +1573,7 @@ export function encodeAnimContextTable(contextInput, nodeRows) {
   let flags = 0;
   if (explicitRaw !== undefined && explicitRaw !== null) {
     const n = Number(explicitRaw);
-    if (!Number.isInteger(n) || n < 0 || (n & ~ANIM_KERNEL_CONTEXT.FLAGS_KNOWN) !== 0) {
+    if (!Number.isInteger(n) || n < 0 || n > MAX_U32 || (n & ~ANIM_KERNEL_CONTEXT.FLAGS_KNOWN) !== 0) {
       throw invalidContextError(
         `contextFlags must be within 0..${ANIM_KERNEL_CONTEXT.FLAGS_KNOWN}, got ${describeValue(explicitRaw)}`,
       );
@@ -2292,7 +2292,7 @@ export function decodeRowOverrides(inputRowInput, outputRowInput, tablesOrDoc, o
   let mask = null;
   if (maskRaw !== undefined && maskRaw !== null) {
     const n = Number(maskRaw);
-    if (!Number.isInteger(n) || n < 0 || (n & ~ANIM_KERNEL_OVERRIDE_MASK_KNOWN) !== 0) {
+    if (!Number.isInteger(n) || n < 0 || n > MAX_U32 || (n & ~ANIM_KERNEL_OVERRIDE_MASK_KNOWN) !== 0) {
       throw invalidInputError(
         `overrideMask must be a u32 within 0x${ANIM_KERNEL_OVERRIDE_MASK_KNOWN.toString(16)}, got ${describeValue(overrideMaskInput)}`,
       );
@@ -2517,7 +2517,8 @@ function createSessionObject(binding, animV2Supported = false) {
       }
       const rawFlags = readProp(input, 'flags').value;
       const parsedFlags = rawFlags === undefined ? ANIM_KERNEL_SAMPLE_FLAGS_BASE : Number(rawFlags);
-      if (!Number.isInteger(parsedFlags) || parsedFlags < 0 || (parsedFlags & ~supportedFlags) !== 0) {
+      if (!Number.isInteger(parsedFlags) || parsedFlags < 0 || parsedFlags > MAX_U32
+        || (parsedFlags & ~supportedFlags) !== 0) {
         const flagsNum = Number(parsedFlags);
         const flagsValue = Number.isFinite(flagsNum) ? flagsNum : undefined;
         const wantsAnimV2Bits = Number.isInteger(flagsNum) && (flagsNum & (ANIM_KERNEL_SAMPLE_FLAGS.CONTEXT | ANIM_KERNEL_SAMPLE_FLAGS.METADATA)) !== 0;

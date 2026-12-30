@@ -18,8 +18,10 @@ import {
   AnimKernelAdapterError,
   createAnimKernelAdapter,
   isAnimKernelAdapterError,
+  packUst1SideTables,
   probeAnimV2Support,
 } from '../../src/air-runtime/anim-kernel-adapter.mjs';
+import { createSideTables } from '../../src/air-contracts/style-side-tables-core.mjs';
 import {
   buildRenderPlan,
   createTransitionRegistry,
@@ -317,47 +319,141 @@ test('createTransitionRegistry without a core is inert (static plans, no JS fall
   );
 });
 
-test('production core probe: dist-v2 lacks anim-v2 (probe status 2), falls back to flags 2 and fails closed typed', () => {
+/** Test-only pre-M307 anim-v1 core around the real core: rejects flag bits 2/3 with status 2. */
+function fakeAnimV1Core() {
+  const core = loadRealCore();
+  const base = core.exports;
+  const exportsObj = { memory: base.memory };
+  for (const name of ANIM_KERNEL_REQUIRED_EXPORTS) exportsObj[name] = base[name];
+  exportsObj.air_core_abi_version = base.air_core_abi_version;
+  exportsObj.air_core_capabilities = base.air_core_capabilities;
+  exportsObj.air_anim_sample = (handle, timeMs, stylesPtr, styleWords, treePtr, nodeWords, flags) => {
+    if ((flags & 12) !== 0) return 2;
+    return base.air_anim_sample(handle, timeMs, stylesPtr, styleWords, treePtr, nodeWords, flags);
+  };
+  return { exports: exportsObj, memory: base.memory, capabilities: core.capabilities };
+}
+
+const PROBE_REGISTRY_COMPUTED = Object.freeze({
+  opacity: 1,
+  transform: [1, 0, 0, 1, 0, 0],
+  color: [0, 0, 0, 1],
+  bgColor: [0, 0, 0, 0],
+  borderColor: [0, 0, 0, 1],
+  borderWidth: 0,
+  borderStyle: 0,
+  radius: [0, 0, 0, 0],
+  visibility: 0,
+  shadow: [],
+});
+
+test('production core probe: dist-v2 enables anim-v2 (probe status 3) with real counters/tracks and live metadata', () => {
   const core = loadRealCore();
   const adapter = realAdapter();
+  assert.deepEqual({ ...probeAnimV2Support({ core }) }, { supported: true, status: 3, flags: 8 });
+  assert.deepEqual({ ...probeAnimV2Support(adapter) }, { supported: true, status: 3, flags: 8 });
+  assert.equal(adapter.animV2Supported, true);
+  assert.equal(adapter.animV2ProbeStatus, 3);
+  assert.equal(adapter.report().animV2Supported, true);
+  assert.equal(adapter.report().animV2ProbeStatus, 3);
+  // Plans keep sampling animations through the core.
+  const { planArgs } = animationFixture();
+  const plan = buildRenderPlan(planArgs({ animKernel: adapter }));
+  close(plan.items.find((i) => i.nodeId === 2 && i.role === 'background').opacity, 0.5, 1e-6, 'animation sampling on anim-v2 core');
+  // Context (flags 4) and metadata (flags 8) run live on the rebuilt core.
+  const emptyDoc = packUst1SideTables({ tables: createSideTables(), strings: [], styleCount: 0 });
+  const ctxRes = adapter.sampleOnce({ ust1: emptyDoc, timeMs: 0, styleRows: [], nodeRows: [], flags: 4 });
+  assert.equal(ctxRes.flags, 4);
+  assert.equal(ctxRes.rows.length, 0);
+  assert.equal(ctxRes.metadata, null);
+  const metaRes = adapter.sampleOnce({ ust1: emptyDoc, timeMs: 0, styleRows: [], nodeRows: [], flags: 8 });
+  assert.equal(metaRes.flags, 8);
+  assert.equal(metaRes.rows.length, 0);
+  assert.equal(metaRes.metadata.nodeCount, 0);
+  assert.equal(metaRes.metadata.totalWords, 16);
+  assert.equal(metaRes.metadata.tracksOffsetWords, 0);
+  // Registry: flags 2|8 with real ANM1 counters and tracks.
+  const registry = createTransitionRegistry();
+  const node = {};
+  const records = [{ property: 'opacity', duration: 0.4, delay: 0, timingFunction: 'linear' }];
+  const baseline = registry.advance({ node, pseudo: '', computed: PROBE_REGISTRY_COMPUTED, transitionRecords: records, timeMs: 0, startMs: 0, animKernelAdapter: adapter });
+  const started = registry.advance({
+    node,
+    pseudo: '',
+    computed: { ...PROBE_REGISTRY_COMPUTED, opacity: 0.5 },
+    transitionRecords: records,
+    timeMs: 100,
+    startMs: 0,
+    animKernelAdapter: adapter,
+  });
+  assert.equal(baseline.overrides, null);
+  assert.equal(started.startedCount, 1, 'anim-v2 core reports real startedCount');
+  assert.equal(started.retargetedCount, 0);
+  assert.equal(started.settledCount, 0);
+  assert.equal(started.trackCount, 1);
+  assert.equal(started.runningCount, 1);
+  close(started.overrides.opacity, 1, 1e-6, 'start instant paints the from value');
+  const inspected = registry.inspect(node, '');
+  assert.equal(inspected.tracks.length, 1);
+  assert.equal(inspected.tracks[0].property, 'opacity');
+  assert.equal(inspected.tracks[0].kind, 0);
+  assert.equal(inspected.tracks[0].timingFunction, 'linear');
+  close(inspected.tracks[0].from, 1, 1e-9, 'track from');
+  close(inspected.tracks[0].to, 0.5, 1e-9, 'track to');
+  registry.clear();
+  // The production transition registry (render-plan re-export) shares the anim-v2 path.
+  const planRegistry = createTransitionRegistry({ core });
+  planRegistry.advance({ node, pseudo: '', computed: PROBE_REGISTRY_COMPUTED, transitionRecords: records, timeMs: 0, startMs: 0, animKernelAdapter: adapter });
+  const planStep = planRegistry.advance({
+    node,
+    pseudo: '',
+    computed: { ...PROBE_REGISTRY_COMPUTED, opacity: 0.25 },
+    transitionRecords: records,
+    timeMs: 200,
+    startMs: 0,
+    animKernelAdapter: adapter,
+  });
+  close(planStep.overrides.opacity, 1, 1e-6, 'registry plan step start value');
+  assert.equal(planStep.startedCount, 1);
+  assert.equal(planRegistry.inspect(node, '').tracks.length, 1);
+  planRegistry.clear();
+});
+
+test('production fallback (fake anim-v1 core): probe status 2, flags-2 registry, zero counters and typed fail-closed', () => {
+  const core = fakeAnimV1Core();
+  const adapter = createAnimKernelAdapter({ core });
   assert.deepEqual({ ...probeAnimV2Support({ core }) }, { supported: false, status: 2, flags: 8 });
   assert.deepEqual({ ...probeAnimV2Support(adapter) }, { supported: false, status: 2, flags: 8 });
   assert.equal(adapter.animV2Supported, false);
   assert.equal(adapter.animV2ProbeStatus, 2);
   assert.equal(adapter.report().animV2Supported, false);
   assert.equal(adapter.report().animV2ProbeStatus, 2);
-  // Plans keep sampling animations/transitions through the default flags.
+  // Plans keep sampling animations through the default flags.
   const { planArgs } = animationFixture();
   const plan = buildRenderPlan(planArgs({ animKernel: adapter }));
-  close(plan.items.find((i) => i.nodeId === 2 && i.role === 'background').opacity, 0.5, 1e-6, 'animation sampling on default core');
+  close(plan.items.find((i) => i.nodeId === 2 && i.role === 'background').opacity, 0.5, 1e-6, 'animation sampling on anim-v1 fallback core');
   // Registry fallback: flags 2, zero transition counters, no ANM1 tracks.
   const registry = createTransitionRegistry();
   const node = {};
-  const computed = {
-    opacity: 1,
-    transform: [1, 0, 0, 1, 0, 0],
-    color: [0, 0, 0, 1],
-    bgColor: [0, 0, 0, 0],
-    borderColor: [0, 0, 0, 1],
-    borderWidth: 0,
-    borderStyle: 0,
-    radius: [0, 0, 0, 0],
-    visibility: 0,
-    shadow: [],
-  };
   const records = [{ property: 'opacity', duration: 0.4, delay: 0, timingFunction: 'linear' }];
-  const baseline = registry.advance({ node, pseudo: '', computed, transitionRecords: records, timeMs: 0, startMs: 0, animKernelAdapter: adapter });
+  const baseline = registry.advance({ node, pseudo: '', computed: PROBE_REGISTRY_COMPUTED, transitionRecords: records, timeMs: 0, startMs: 0, animKernelAdapter: adapter });
   const started = registry.advance({
-    node, pseudo: '', computed: { ...computed, opacity: 0.5 }, transitionRecords: records, timeMs: 100, startMs: 0, animKernelAdapter: adapter,
+    node,
+    pseudo: '',
+    computed: { ...PROBE_REGISTRY_COMPUTED, opacity: 0.5 },
+    transitionRecords: records,
+    timeMs: 100,
+    startMs: 0,
+    animKernelAdapter: adapter,
   });
   assert.equal(baseline.overrides, null);
   assert.equal(started.trackCount, 1, 'fallback derives trackCount from sampled overrides');
   assert.equal(started.runningCount, 1);
-  assert.equal(started.startedCount, 0, 'default core reports zero startedCount');
+  assert.equal(started.startedCount, 0, 'anim-v1 fallback reports zero startedCount');
   assert.equal(started.retargetedCount, 0);
   assert.equal(started.settledCount, 0);
-  assert.equal(started.overrides.opacity, 1, 'start instant paints the from value');
-  assert.equal(registry.inspect(node, '').tracks.length, 0, 'no ANM1 tracks on a default core');
+  close(started.overrides.opacity, 1, 1e-6, 'start instant paints the from value');
+  assert.equal(registry.inspect(node, '').tracks.length, 0, 'no ANM1 tracks on an anim-v1 core');
   registry.clear();
   // Explicit anim-v2 requests fail closed with typed errors.
   assert.throws(
@@ -376,9 +472,15 @@ test('production core probe: dist-v2 lacks anim-v2 (probe status 2), falls back 
   );
   // The production transition registry (render-plan re-export) shares the fallback.
   const planRegistry = createTransitionRegistry({ core });
-  planRegistry.advance({ node, pseudo: '', computed, transitionRecords: records, timeMs: 0, startMs: 0, animKernelAdapter: adapter });
+  planRegistry.advance({ node, pseudo: '', computed: PROBE_REGISTRY_COMPUTED, transitionRecords: records, timeMs: 0, startMs: 0, animKernelAdapter: adapter });
   const planStep = planRegistry.advance({
-    node, pseudo: '', computed: { ...computed, opacity: 0.25 }, transitionRecords: records, timeMs: 200, startMs: 0, animKernelAdapter: adapter,
+    node,
+    pseudo: '',
+    computed: { ...PROBE_REGISTRY_COMPUTED, opacity: 0.25 },
+    transitionRecords: records,
+    timeMs: 200,
+    startMs: 0,
+    animKernelAdapter: adapter,
   });
   close(planStep.overrides.opacity, 1, 1e-6, 'registry plan step start value');
   assert.equal(planStep.startedCount, 0);

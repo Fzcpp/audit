@@ -1,15 +1,17 @@
 /**
- * M305 anim-v2 adapter tests: ANC1 context encoding, ANM1 metadata decoding,
- * feature probe / fail-closed behavior on default cores, overrideMask-driven
- * discrete overrides, and transition-registry counters/tracks mapping.
+ * M305 anim-v2 adapter tests (rework r1): ANC1 context encoding, ANM1 metadata
+ * decoding, feature probe / fail-closed behavior, overrideMask-driven discrete
+ * overrides, and transition-registry counters/tracks mapping.
  *
- * Default `dist-v3` / `dist-v2` unified cores do NOT enable the opt-in
- * `anim-v2` Cargo feature yet (S2h-1 rebuilds them), so those tests pin the
- * probe (flags 8 on a fresh session: status 2 rejected) and the typed
- * fail-closed fallback. The anim-v2 paths are exercised with Rust
- * `extension.rs` test vectors and a test-only fake core wrapper that lifts
- * the real default core with an `ANM1` metadata block, plus the Rust vector
- * layouts from `crates/audit-anim-kernel/tests/extension.rs`.
+ * The committed dist-v3 / dist-v2 unified cores enable the `anim-v2` Cargo
+ * feature (M307), so the probe reports `{ supported: true, status: 3 }` and
+ * the live core exercises the anim-v2 paths. Unavailable-path coverage (probe
+ * status 2, INVALID_FLAGS reason `anim-v2-unavailable`, ANIM_V2_UNAVAILABLE,
+ * registry flags-2 fallback) is driven through a test-only fake anim-v1 core
+ * wrapper whose `air_anim_sample` rejects flag bits 2/3 with status 2. The
+ * wire formats are additionally pinned by Rust `extension.rs` test vectors and
+ * a test-only fake anim-v2 core wrapper that lifts the real core with an
+ * `ANM1` metadata block.
  */
 
 import test from 'node:test';
@@ -559,31 +561,63 @@ function createFakeAnimV2Core(baseCore, options = {}) {
   return { core: { exports: exportsObj, memory: base.memory, capabilities: baseCore.capabilities }, state };
 }
 
+/** Test-only pre-M307 anim-v1 core: `air_anim_sample` rejects flag bits 2/3 with status 2. */
+function createFakeAnimV1Core(baseCore) {
+  const base = baseCore.exports;
+  const exportsObj = { memory: base.memory };
+  for (const name of ANIM_KERNEL_REQUIRED_EXPORTS) exportsObj[name] = base[name];
+  exportsObj.air_core_abi_version = () => base.air_core_abi_version();
+  exportsObj.air_core_capabilities = () => base.air_core_capabilities();
+  exportsObj.air_anim_sample = (handle, timeMs, stylesPtr, styleWords, treePtr, nodeWords, flags) => {
+    if ((flags & (ANIM_KERNEL_SAMPLE_FLAGS.CONTEXT | ANIM_KERNEL_SAMPLE_FLAGS.METADATA)) !== 0) {
+      return 2;
+    }
+    return base.air_anim_sample(handle, timeMs, stylesPtr, styleWords, treePtr, nodeWords, flags);
+  };
+  return { exports: exportsObj, memory: base.memory, capabilities: baseCore.capabilities };
+}
+
 // ---------------------------------------------------------------------------
-// Feature probe and default-core fail-closed fallback
+// Feature probe and anim-v2-unavailable fail-closed fallback
 // ---------------------------------------------------------------------------
 
-test('probe: default dist-v3/dist-v2 cores reject anim-v2 flag 8 (probe status 2)', () => {
+test('probe: committed dist-v3/dist-v2 cores accept anim-v2 flag 8 (probe status 3)', () => {
   assert.equal(ANIM_KERNEL_ANIM_V2_PROBE_FLAGS, 8);
   assert.equal(ANIM_KERNEL_SAMPLE_FLAGS_BASE, 3);
   assert.equal(ANIM_KERNEL_SAMPLE_FLAGS_ANIM_V2, 0xf);
   for (const [label, core, expectedAbi] of [['v3', loadV3Core(), 3], ['v2', loadV2Core(), 2]]) {
     const probe = probeAnimV2Support({ core });
-    assert.deepEqual({ ...probe }, { supported: false, status: 2, flags: 8 }, `${label} probe`);
-    assert.deepEqual({ ...probeAnimV2Support(core) }, { supported: false, status: 2, flags: 8 }, `${label} probe core binding`);
+    assert.deepEqual({ ...probe }, { supported: true, status: 3, flags: 8 }, `${label} probe`);
+    assert.deepEqual({ ...probeAnimV2Support(core) }, { supported: true, status: 3, flags: 8 }, `${label} probe core binding`);
     const adapter = createAnimKernelAdapter({ core });
     assert.equal(adapter.coreAbiVersion, expectedAbi, `${label} core abi`);
-    assert.equal(adapter.animV2Supported, false, `${label} animV2Supported`);
-    assert.equal(adapter.animV2ProbeStatus, 2, `${label} animV2ProbeStatus`);
-    assert.equal(adapter.report().animV2Supported, false, `${label} report`);
-    assert.equal(adapter.report().animV2ProbeStatus, 2, `${label} report probe status`);
-    assert.deepEqual({ ...probeAnimV2Support(adapter) }, { supported: false, status: 2, flags: 8 }, `${label} probe via adapter`);
+    assert.equal(adapter.animV2Supported, true, `${label} animV2Supported`);
+    assert.equal(adapter.animV2ProbeStatus, 3, `${label} animV2ProbeStatus`);
+    assert.equal(adapter.report().animV2Supported, true, `${label} report`);
+    assert.equal(adapter.report().animV2ProbeStatus, 3, `${label} report probe status`);
+    assert.deepEqual({ ...probeAnimV2Support(adapter) }, { supported: true, status: 3, flags: 8 }, `${label} probe via adapter`);
     const session = adapter.createSession();
-    assert.equal(session.animV2Supported, false);
-    assert.equal(session.supportedFlags, 0x3);
+    assert.equal(session.animV2Supported, true);
+    assert.equal(session.supportedFlags, 0xf);
     session.dispose();
   }
   expectError(() => probeAnimV2Support(null), ANIM_KERNEL_ERROR.INVALID_SOURCE, 'probe without source');
+});
+
+test('probe: fake anim-v1 core rejects anim-v2 flag 8 (probe status 2)', () => {
+  const core = createFakeAnimV1Core(loadV3Core());
+  assert.deepEqual({ ...probeAnimV2Support({ core }) }, { supported: false, status: 2, flags: 8 });
+  assert.deepEqual({ ...probeAnimV2Support(core) }, { supported: false, status: 2, flags: 8 });
+  const adapter = createAnimKernelAdapter({ core });
+  assert.equal(adapter.animV2Supported, false);
+  assert.equal(adapter.animV2ProbeStatus, 2);
+  assert.equal(adapter.report().animV2Supported, false);
+  assert.equal(adapter.report().animV2ProbeStatus, 2);
+  assert.deepEqual({ ...probeAnimV2Support(adapter) }, { supported: false, status: 2, flags: 8 });
+  const session = adapter.createSession();
+  assert.equal(session.animV2Supported, false);
+  assert.equal(session.supportedFlags, 0x3);
+  session.dispose();
 });
 
 test('probe: a core accepting anim-v2 flag 8 reports supported (status 3 side-tables-not-set)', () => {
@@ -600,9 +634,10 @@ test('probe: a core accepting anim-v2 flag 8 reports supported (status 3 side-ta
   session.dispose();
 });
 
-test('default core fails closed: flags bits 2/3 raise INVALID_FLAGS and context/metadata options raise ANIM_V2_UNAVAILABLE', () => {
-  const core = loadV3Core();
+test('anim-v2 unavailable (fake anim-v1 core) fails closed: INVALID_FLAGS, ANIM_V2_UNAVAILABLE and registry flags-2 fallback', () => {
+  const core = createFakeAnimV1Core(loadV3Core());
   const adapter = createAnimKernelAdapter({ core });
+  assert.equal(adapter.animV2Supported, false);
   const pool = makePool();
   const doc = encodeUst1Doc({ animations: [{ entries: [animationEntry(pool, { name: 'fade', duration: 1, timing: 'linear' })] }], strings: pool.strings });
   const row = makeStyleRow({ animationsRef: 1 });
@@ -611,6 +646,11 @@ test('default core fails closed: flags bits 2/3 raise INVALID_FLAGS and context/
   session.setKeyframes(encodeKey1({ keyframes: [
     { name: 'fade', frames: [{ offset: 0, declarations: { opacity: '0' } }, { offset: 1, declarations: { opacity: '1' } }] },
   ] }));
+  // Base flags still sample through the kernel (fallback path works).
+  const baseRes = session.sample({ timeMs: 500, styleRows: [row], nodeRows: [{ nodeId: 1, styleRow: 0 }], flags: 1 });
+  assert.equal(baseRes.flags, 1);
+  assert.equal(baseRes.metadata, null);
+  close(f32OfWord(baseRes.rows[0][84]), 0.5, 1e-6, 'base flags sample on fake anim-v1 core');
   for (const flags of [4, 8, 12]) {
     assert.throws(
       () => session.sample({ timeMs: 0, styleRows: [row], nodeRows: [{ nodeId: 1, styleRow: 0 }], flags }),
@@ -623,9 +663,10 @@ test('default core fails closed: flags bits 2/3 raise INVALID_FLAGS and context/
         assert.equal(error.details.flags, flags);
         return true;
       },
+      `flags ${flags}`,
     );
   }
-  for (const flags of [16, 32, 0xffffffff, -1, 1.5, 'x']) {
+  for (const flags of [16, 32, 0xffffffff, 0x100000000, 4294967296, -1, 1.5, 'x']) {
     expectError(
       () => session.sample({ timeMs: 0, styleRows: [row], nodeRows: [{ nodeId: 1, styleRow: 0 }], flags }),
       ANIM_KERNEL_ERROR.INVALID_FLAGS,
@@ -650,6 +691,7 @@ test('default core fails closed: flags bits 2/3 raise INVALID_FLAGS and context/
         assert.equal(error.details.metadataRequested, extra.metadata === true);
         return true;
       },
+      `option ${JSON.stringify(extra)}`,
     );
   }
   expectError(
@@ -657,7 +699,7 @@ test('default core fails closed: flags bits 2/3 raise INVALID_FLAGS and context/
     ANIM_KERNEL_ERROR.INVALID_INPUT,
     'non-boolean metadata option',
   );
-  // sampleOnce forwards context/metadata and fails closed on the default core.
+  // sampleOnce forwards context/metadata and fails closed on an anim-v1 core.
   expectError(
     () => adapter.sampleOnce({ ust1: doc, styleRows: [row], nodeRows: [{ nodeId: 1, styleRow: 0 }], timeMs: 0, flags: 1, context: {} }),
     ANIM_KERNEL_ERROR.ANIM_V2_UNAVAILABLE,
@@ -669,9 +711,30 @@ test('default core fails closed: flags bits 2/3 raise INVALID_FLAGS and context/
     'sampleOnce metadata',
   );
   session.dispose();
+  // Registry fallback on an anim-v1 core: flags 2, zero counters, no ANM1 tracks.
+  const registry = createAnimTransitionRegistry({ adapter });
+  const node = {};
+  const computed = {
+    opacity: 1, transform: [1, 0, 0, 1, 0, 0], color: [0, 0, 0, 1], bgColor: [0, 0, 0, 0], borderColor: [0, 0, 0, 1],
+    borderWidth: 0, borderStyle: 0, radius: [0, 0, 0, 0], visibility: 0, shadow: [],
+  };
+  const records = [{ property: 'opacity', duration: 0.4, delay: 0, timingFunction: 'linear' }];
+  const baseline = registry.advance({ node, pseudo: '', computed, transitionRecords: records, timeMs: 0, startMs: 0, animKernelAdapter: adapter });
+  const started = registry.advance({
+    node, pseudo: '', computed: { ...computed, opacity: 0.5 }, transitionRecords: records, timeMs: 100, startMs: 0, animKernelAdapter: adapter,
+  });
+  assert.equal(baseline.overrides, null);
+  assert.equal(started.startedCount, 0);
+  assert.equal(started.retargetedCount, 0);
+  assert.equal(started.settledCount, 0);
+  assert.equal(started.trackCount, 1);
+  assert.equal(started.runningCount, 1);
+  assert.equal(started.overrides.opacity, 1);
+  assert.equal(registry.inspect(node, '').tracks.length, 0);
+  registry.clear();
 });
 
-test('default core keeps the base sampling path byte-identical with metadata null', () => {
+test('base flags path keeps sampling byte-identical with metadata null on the anim-v2 core', () => {
   const core = loadV3Core();
   const adapter = createAnimKernelAdapter({ core });
   const pool = makePool();
@@ -686,7 +749,7 @@ test('default core keeps the base sampling path byte-identical with metadata nul
   close(f32OfWord(res.rows[0][84]), 0.5, 1e-6, 'sampled opacity at 500ms');
   assert.equal(res.sideTables, null);
   assert.equal(res.sideTablesWords.length, 0);
-  // The default core's own session.sample result shape carries metadata: null.
+  // The anim-v2 core's own session.sample result shape carries metadata: null.
   const session = adapter.createSession();
   session.setSideTables(doc);
   session.setKeyframes(kf);
@@ -795,6 +858,7 @@ test('encodeAnimContextTable validates fail-closed (mirrors parse_context_table)
       { nodeRow: 0, recordIndex: 0, elapsedMs: 2 },
     ] }],
     ['unknown contextFlags bit', { contextFlags: 0x10 }],
+    ['contextFlags above u32 range', { contextFlags: 0x100000000 }],
     ['pause entries without pauseElapsed flag', { contextFlags: 0, pauseElapsed: [{ nodeRow: 0, recordIndex: 0, elapsedMs: 1 }] }],
     ['viewport value with viewport flag clear', { contextFlags: 0, viewport: { width: 1, height: 1 } }],
     ['rootFontSize value with flag clear', { contextFlags: 1, rootFontSize: 20 }],
@@ -1172,7 +1236,7 @@ test('decodeRowOverrides with overrideMask emits static-equal discrete overrides
   assert.deepEqual(diffShadow.shadowRef, [{ x: 1, y: 2, blur: 3, spread: 0, color: [1, 0, 0, 1], inset: false }]);
   assert.deepEqual(diffShadow.textShadowRef, []);
   // Invalid masks fail closed.
-  for (const bad of [ANIM_KERNEL_OVERRIDE_MASK_KNOWN + 1, -1, 1.5, 'x']) {
+  for (const bad of [ANIM_KERNEL_OVERRIDE_MASK_KNOWN + 1, 0x100000000, -1, 1.5, 'x']) {
     expectError(() => decodeRowOverrides(row, row, null, bad), ANIM_KERNEL_ERROR.INVALID_INPUT, `bad mask ${String(bad)}`);
   }
 });
