@@ -204,13 +204,11 @@ test('m1011: border-box observation does not re-notify when only padding changes
   app.getBoundingClientRect = () => ({
     x: 0, y: 0, top: 0, left: 0, right: 200, bottom: 100, width: 200, height: 100,
   });
-  // Live padding read: rewrite the sheet value between checks by restyling via the
-  // host cssTexts channel is not exposed, so drive it through getComputedStyle override.
-  const realGetComputedStyle = host.getComputedStyle;
+  // Live padding read: the host computed style is rules-driven, so drive the
+  // live value through a getComputedStyle override.
   host.window.getComputedStyle = () => ({
     getPropertyValue: (name) => (name === 'padding-left' || name === 'padding-right' ? `${padding}px` : '0px'),
   });
-  void realGetComputedStyle;
 
   const borderCalls = [];
   const contentCalls = [];
