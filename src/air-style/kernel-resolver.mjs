@@ -15,11 +15,12 @@
  * APR1 v1 bytes registered once on a persistent kernel session; the
  * `BASE_HIDE_RULES` entry is merged into the rule table at the rule-record
  * level (see `kernel-rules.mjs`). Every resolve builds a fresh AST1 v2 tree
- * (schema rev 1, safe-area + media/pseudo-state header blocks, rule-derived
- * `KIND_PSEUDO` nodes) and runs the kernel's full-tree resolve.
+ * (schema rev 2 (`STYLE_KERNEL_RESOLVER_SCHEMA_REV`), safe-area +
+ * media/pseudo-state header blocks, rule-derived `KIND_PSEUDO` nodes) and
+ * runs the kernel's full-tree resolve.
  *
  * Stage-1 dirty handling: `resolveDirty` performs a full-tree kernel resolve
- * and diffs the new 128-word rev1 rows against the previous snapshot to derive
+ * and diffs the new 128-word rev1/rev2 rows against the previous snapshot to derive
  * `recomputedNodes` / `recomputedCount` / `cacheHitCount` (the kernel has no
  * incremental/dirty ABI yet; that is the ABI v3 fast-follow). `expandDirty`
  * normalizes the input records without fan-out for the same reason.
@@ -47,11 +48,12 @@
  *   textExtras row; `wordSpacing` is an unrepresented residual with no slot),
  *   getComputedBox (representable subset from record words + side rows;
  *   `animation` / `transition` / `backgroundClip` have no existing slot and
- *   are omitted). Extras-only residual fields fail closed at the kernel with
- *   row error 2 (`NODE_ERR_UNSUPPORTED`): non-default `mix-blend-mode`,
- *   `isolation: isolate`, non-`none` `text-decoration`, `outline*`,
- *   `::selection` pseudo rows, `background-clip: text` / `text-gradient`,
- *   percentage `border-radius`.
+ *   are omitted). Under schema rev 2 the kernel carries the extras-only
+ *   fields in StyleRecord v2 words 126/127 (`mix-blend-mode`, `isolation`,
+ *   `text-decoration`, `outline*`, percentage `border-radius`,
+ *   `text-gradient`, `::selection` pseudo rows) instead of failing closed;
+ *   `background-clip: text` has no slot and stays fail-closed (row error 2
+ *   `NODE_ERR_UNSUPPORTED`) in every schema rev.
  *
  * Unsupported (fail-closed `StyleKernelResolverError` UNSUPPORTED_METHOD):
  *   v1 80-word records (`resolveTree().styles` is null), v1 side tables
@@ -176,7 +178,7 @@ import {
 import { DIRTY_MASK, mergeDirtyMask } from '../air-contracts/vnode-contract.mjs';
 
 export const STYLE_KERNEL_RESOLVER_FACADE = STYLE_KERNEL_RESOLVER_NAME;
-export const STYLE_KERNEL_RESOLVER_SCHEMA_REV = 1;
+export const STYLE_KERNEL_RESOLVER_SCHEMA_REV = 2;
 /** Marker exposed by `createStyleKernelResolverView` (`view.styleKernelMode`). */
 export const STYLE_KERNEL_RESOLVER_VIEW_MODE = 'kernel';
 
@@ -1315,10 +1317,13 @@ function buildFacade(options, binding) {
     throw wrapKernelError(err, STYLE_KERNEL_RESOLVER_ERROR.RESOLVE_FAILED, 'style kernel resolver: failed to open kernel session');
   }
   // ABI capability probe: the facade always emits AST1 v2 header blocks
-  // (schema rev1 bit1, safe-area insets bit2, media/pseudo-state block bit3).
-  // A kernel artifact that predates M248 rejects the media-context block;
-  // probe set_tree fail-closed so a stale unified core can never silently
-  // diverge on media/state matching.
+  // (safe-area insets bit2, media/pseudo-state block bit3, plus the schema
+  // rev flag: bit1 for rev1, bit1 | bit4 for rev2). The probe stays at schema
+  // rev1 (the ABI floor) so a kernel that only understands rev1 header blocks
+  // is still probed compatibly here; a kernel that predates M248 rejects the
+  // media-context block and fails closed below. Resolves emit
+  // `STYLE_KERNEL_RESOLVER_SCHEMA_REV` (rev2) and a kernel without bit4
+  // support rejects the tree fail-closed at setTree.
   const probeTreeBytes = encodeTreeV2(
     { tagName: '#DOCUMENT', nodeType: 9, childNodes: [] },
     {
@@ -1563,7 +1568,7 @@ function buildFacade(options, binding) {
       viewport: { width: normalized.width, height: normalized.height },
       defaultFontSize,
       uaDefaults,
-      schemaRev: 1,
+      schemaRev: STYLE_KERNEL_RESOLVER_SCHEMA_REV,
       safeAreaInsets: normalized.safeArea,
       media: normalized.media,
       pseudoElements: rulePseudoElements,
