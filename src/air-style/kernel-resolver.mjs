@@ -1,0 +1,1303 @@
+/**
+ * Production style-kernel resolver facade (M250, stage 1).
+ *
+ * Wraps the Rust `audit-style-kernel` (standalone wasm or the unified core's
+ * `air_style_*` namespace) behind the resolver-shaped API the assembly/runtime
+ * consume, reusing the existing validated bindings:
+ *   - injected unified-core / exports bindings go through
+ *     `style-core-adapter.mjs` (core ABI + capability STYLE bit validation);
+ *   - wasm bytes / module / loadBytes sources go through
+ *     `style-kernel-bridge.mjs` (export + ABI validation, UST1 side-table
+ *     decode).
+ *
+ * Lifecycle: `createStyleKernelResolver(options)` (sync) or
+ * `createStyleKernelResolverAsync(options)` (async `loadBytes`). Rules are
+ * APR1 v1 bytes registered once on a persistent kernel session; the
+ * `BASE_HIDE_RULES` entry is merged into the rule table at the rule-record
+ * level (see `kernel-rules.mjs`). Every resolve builds a fresh AST1 v2 tree
+ * (schema rev 1, safe-area + media/pseudo-state header blocks, rule-derived
+ * `KIND_PSEUDO` nodes) and runs the kernel's full-tree resolve.
+ *
+ * Stage-1 dirty handling: `resolveDirty` performs a full-tree kernel resolve
+ * and diffs the new 128-word rev1 rows against the previous snapshot to derive
+ * `recomputedNodes` / `recomputedCount` / `cacheHitCount` (the kernel has no
+ * incremental/dirty ABI yet; that is the ABI v3 fast-follow). `expandDirty`
+ * normalizes the input records without fan-out for the same reason.
+ *
+ * Supported surface (all from kernel rows / decoded UST1 side tables):
+ *   resolveTree, resolveDirty, resolveNode, resolvePseudo, expandDirty,
+ *   getStyleRecordV2, getStyleRecordV2Error, getStyleRecordV2SideTables,
+ *   getRootFontSize, getTextOverflow, getVerticalAlign (numeric values only:
+ *   the kernel encodes numeric `vertical-align` in rev1 words 122/123 and
+ *   emits no keyword channel, so keyword `vertical-align` reads as undefined),
+ *   getFlexBasis, getTableStyle, getPseudoRules, getPseudoContent (JS
+ *   delegate only), invalidate, invalidateAll, invalidatePseudoState,
+ *   resetStats, dispose.
+ *
+ * Unsupported (fail-closed `StyleKernelResolverError` UNSUPPORTED_METHOD):
+ *   v1 80-word records (`resolveTree().styles` is null), v1 side tables
+ *   (`getSideTables`), `getComputedBox`, `getBoxExtras`, `getMarginAuto`,
+ *   `getGridStyle` (structured), `getBackgroundLayers`, `getStyleShadows`,
+ *   `getAnimationStyle`, `getTableSpan`, `getTextStyle`, `getFlexStyle`,
+ *   `getAlignSelf`, `getAlignContent`, `getFlexOrder`, `getAspectRatio`,
+ *   `getCalcLengths`, `getMathLengthDecomps`, `setRules` (construct a new
+ *   resolver instead). `setKeyframes` / `getKeyframes` are intentionally
+ *   absent: the kernel has no keyframe frame data, so the host sidecar
+ *   (`options.keyframesOf` / `getKeyframes`) stays authoritative.
+ *
+ * Content / counters: the kernel emits no ContentInfo or counter stack.
+ * `getPseudoContent(node, pseudo, options)` delegates to
+ * `options.contentDelegate` (function or resolver-like with
+ * `getPseudoContent`) when provided; without a delegate it fails closed with
+ * `CONTENT_UNSUPPORTED`.
+ *
+ * Pure ESM leaf: no host built-ins, no DOM, no host encoding globals, LF.
+ */
+
+import {
+  STYLE_KERNEL_RESOLVER_ERROR,
+  STYLE_KERNEL_RESOLVER_NAME,
+  STYLE_KERNEL_ROW_ERROR,
+  StyleKernelResolverError,
+  f32FromBits,
+  isBytesLike,
+  isObjectLike,
+  toUint8Array,
+  u32ArraysEqual,
+} from './kernel-common.mjs';
+import { mergeApr1Rules } from './kernel-rules.mjs';
+import {
+  collectTreeEntries,
+  encodeTreeV2,
+  normalizeResolverViewport,
+} from './kernel-tree-encode.mjs';
+import {
+  createStyleKernelBridge,
+  createStyleKernelBridgeAsync,
+  decodeSideTables,
+} from '../air-kernel-bridge/style-kernel-bridge.mjs';
+import {
+  createStyleCoreAdapter,
+  isStyleCoreAdapter,
+} from './style-core-adapter.mjs';
+import { normalizePseudoElement } from './selector.mjs';
+import {
+  SIDE_TABLE_KIND,
+  SIDE_TABLE_REF_WORD,
+  SIDE_V2_FLEX_BASIS_KIND,
+  SIDE_V2_TABLE_LAYOUT,
+  SIDE_V2_BORDER_COLLAPSE,
+  SIDE_V2_CAPTION_SIDE,
+  SIDE_V2_EMPTY_CELLS,
+} from '../air-contracts/style-side-tables-core.mjs';
+import {
+  STYLE_V2_REV1_TEXT_OVERFLOW,
+  STYLE_V2_REV1_VERTICAL_ALIGN_UNIT,
+  STYLE_V2_REV1_WORD,
+  STYLE_V2_UNIT,
+  STYLE_V2_WORD,
+} from '../air-contracts/style-record-v2.mjs';
+import { DIRTY_MASK, mergeDirtyMask } from '../air-contracts/vnode-contract.mjs';
+
+export const STYLE_KERNEL_RESOLVER_FACADE = STYLE_KERNEL_RESOLVER_NAME;
+export const STYLE_KERNEL_RESOLVER_SCHEMA_REV = 1;
+
+const WASM_SOURCE_KEYS = Object.freeze([
+  'wasmBytes',
+  'embeddedBytes',
+  'styleKernelWasmBytes',
+  'bytes',
+  'wasm',
+  'wasmModule',
+  'loadBytes',
+  'loadWasmBytes',
+]);
+const BINDING_KEYS = Object.freeze([
+  'core',
+  'styleKernelCore',
+  'unifiedCore',
+  'exports',
+  'wasmExports',
+  'styleKernelExports',
+  'coreExports',
+  'styleExports',
+  'styleWasmExports',
+  'instance',
+  'wasmInstance',
+  'styleKernelInstance',
+  'styleInstance',
+  'styleWasmInstance',
+  'memory',
+  'sharedMemory',
+  'wasmMemory',
+  'styleKernelMemory',
+  'styleMemory',
+  'coreMemory',
+  'capabilities',
+  'airCoreCapabilities',
+]);
+
+const VERTICAL_ALIGN_KEYWORDS = Object.freeze({
+  1: 'baseline',
+  2: 'middle',
+  3: 'top',
+  4: 'bottom',
+  5: 'text-top',
+  6: 'text-bottom',
+  7: 'sub',
+  8: 'super',
+});
+
+const VERTICAL_ALIGN_UNIT_SUFFIX = Object.freeze({
+  [STYLE_V2_REV1_VERTICAL_ALIGN_UNIT.px]: 'px',
+  [STYLE_V2_REV1_VERTICAL_ALIGN_UNIT.percent]: '%',
+  [STYLE_V2_REV1_VERTICAL_ALIGN_UNIT.em]: 'em',
+  [STYLE_V2_REV1_VERTICAL_ALIGN_UNIT.rem]: 'rem',
+  [STYLE_V2_REV1_VERTICAL_ALIGN_UNIT.vw]: 'vw',
+  [STYLE_V2_REV1_VERTICAL_ALIGN_UNIT.vh]: 'vh',
+});
+
+const FLEX_BASIS_UNIT_NAME = Object.freeze({
+  [STYLE_V2_UNIT.px]: 'px',
+  [STYLE_V2_UNIT.percent]: '%',
+  [STYLE_V2_UNIT.em]: 'em',
+  [STYLE_V2_UNIT.rem]: 'rem',
+  [STYLE_V2_UNIT.vw]: 'vw',
+  [STYLE_V2_UNIT.vh]: 'vh',
+});
+
+const TABLE_LAYOUT_KEYWORD = Object.freeze({
+  [SIDE_V2_TABLE_LAYOUT.auto]: 'auto',
+  [SIDE_V2_TABLE_LAYOUT.fixed]: 'fixed',
+});
+const BORDER_COLLAPSE_KEYWORD = Object.freeze({
+  [SIDE_V2_BORDER_COLLAPSE.separate]: 'separate',
+  [SIDE_V2_BORDER_COLLAPSE.collapse]: 'collapse',
+});
+const CAPTION_SIDE_KEYWORD = Object.freeze({
+  [SIDE_V2_CAPTION_SIDE.top]: 'top',
+  [SIDE_V2_CAPTION_SIDE.bottom]: 'bottom',
+  [SIDE_V2_CAPTION_SIDE.left]: 'left',
+  [SIDE_V2_CAPTION_SIDE.right]: 'right',
+});
+const EMPTY_CELLS_KEYWORD = Object.freeze({
+  [SIDE_V2_EMPTY_CELLS.show]: 'show',
+  [SIDE_V2_EMPTY_CELLS.hide]: 'hide',
+});
+
+const TEXT_OVERFLOW_KEYWORD = Object.freeze({
+  [STYLE_V2_REV1_TEXT_OVERFLOW.clip]: 'clip',
+  [STYLE_V2_REV1_TEXT_OVERFLOW.ellipsis]: 'ellipsis',
+});
+
+const UNSUPPORTED_METHOD_REASONS = Object.freeze({
+  getComputedBox: 'kernel emits no computedBox channel (BoxExtras Wave C residual)',
+  getBoxExtras: 'kernel emits no BoxExtras record; read getStyleRecordV2SideTables() rows instead',
+  getMarginAuto: 'kernel emits no auto-margin flag channel',
+  getGridStyle: 'kernel emits gridTracks side rows, not the structured getGridStyle record; read getStyleRecordV2SideTables().gridTracks',
+  getBackgroundLayers: 'kernel emits backgroundLayers side rows, not the parsed JS layer array; read getStyleRecordV2SideTables().backgroundLayers',
+  getStyleShadows: 'kernel emits shadows side rows, not the JS shadow layer getter shape; read getStyleRecordV2SideTables().shadows',
+  getAnimationStyle: 'kernel emits animations side rows, not the structured JS animation record; read getStyleRecordV2SideTables().animations',
+  getTableSpan: 'table span is host DOM data (colspan/rowspan), not a kernel style output',
+  getTextStyle: 'kernel emits the textExtras side row, not the composed getTextStyle layout record',
+  getFlexStyle: 'kernel emits no composed flex style record',
+  getAlignSelf: 'kernel emits the alignment enum word, not the getAlignSelf accessor shape',
+  getAlignContent: 'kernel emits the alignment enum word, not the getAlignContent accessor shape',
+  getFlexOrder: 'kernel emits the order record word, not the getFlexOrder accessor shape',
+  getAspectRatio: 'kernel emits the aspectRatio record word, not the raw declaration string',
+  getCalcLengths: 'kernel emits no calc-length decomposition channel',
+  getMathLengthDecomps: 'kernel emits no math-length decomposition channel',
+  getSideTables: 'kernel emits v2 side tables only; use getStyleRecordV2SideTables()',
+  setRules: 'rules are fixed at construction; create a new resolver with the new APR1 bytes',
+});
+
+function resolverError(message, code, details = {}) {
+  return new StyleKernelResolverError(message, code, details);
+}
+
+function wrapKernelError(err, code, message, details = {}) {
+  if (err instanceof StyleKernelResolverError) return err;
+  const causeMessage = err && err.message ? String(err.message) : String(err);
+  return new StyleKernelResolverError(`${message}: ${causeMessage}`, code, {
+    ...details,
+    cause: err,
+    underlyingCode: err && err.code !== undefined ? err.code : null,
+    status: err && err.status !== undefined ? err.status : null,
+  });
+}
+
+function createEmptySideTables() {
+  const tables = {};
+  for (const kind of SIDE_TABLE_KIND) tables[kind] = [];
+  tables.resources = [];
+  tables.fontFamilies = [];
+  tables.keyframes = [];
+  tables.properties = [];
+  return tables;
+}
+
+function verifySideRowCounts(sideTables, sideRowCounts) {
+  if (!Array.isArray(sideRowCounts) || sideRowCounts.length !== SIDE_TABLE_KIND.length) {
+    throw resolverError(
+      `style kernel returned ${Array.isArray(sideRowCounts) ? sideRowCounts.length : 'no'} side-table row counts (expected ${SIDE_TABLE_KIND.length})`,
+      STYLE_KERNEL_RESOLVER_ERROR.SIDE_TABLES_INVALID,
+      { rowCounts: sideRowCounts },
+    );
+  }
+  for (let kind = 0; kind < SIDE_TABLE_KIND.length; kind += 1) {
+    const tableKind = SIDE_TABLE_KIND[kind];
+    const rows = sideTables[tableKind];
+    const decodedCount = Array.isArray(rows) ? rows.length : -1;
+    const wasmCount = sideRowCounts[kind] >>> 0;
+    if (decodedCount !== wasmCount) {
+      throw resolverError(
+        `side-table row count mismatch for ${tableKind}: wasm=${wasmCount} decoded=${decodedCount}`,
+        STYLE_KERNEL_RESOLVER_ERROR.SIDE_TABLES_INVALID,
+        { kind, table: tableKind, wasmCount, decodedCount },
+      );
+    }
+  }
+}
+
+function hasAnyOptionKey(options, keys) {
+  for (const key of keys) {
+    if (options[key] !== undefined && options[key] !== null) return true;
+  }
+  return false;
+}
+
+function isElementNodeLike(node) {
+  if (!node || typeof node !== 'object') return false;
+  if (node.nodeType === 1) return true;
+  return typeof node.tagName === 'string' && node.tagName.length > 0 && node.tagName[0] !== '#';
+}
+
+function formatNumber(value) {
+  if (!Number.isFinite(value)) return '0';
+  const rounded = Math.round(value * 1e6) / 1e6;
+  return String(rounded === 0 ? 0 : rounded);
+}
+
+function formatLengthCss(len) {
+  if (!len || typeof len !== 'object') return '0px';
+  const unit = len.unit >>> 0;
+  if (unit === STYLE_V2_UNIT.percent) return `${formatNumber(len.value)}%`;
+  const name = FLEX_BASIS_UNIT_NAME[unit];
+  if (name !== undefined) return `${formatNumber(len.value)}${name}`;
+  if (unit === STYLE_V2_UNIT.autoKeyword) return 'auto';
+  return `${formatNumber(len.value)}px`;
+}
+
+function describeRowError(code) {
+  const numeric = code >>> 0;
+  if (numeric === STYLE_KERNEL_ROW_ERROR.NON_REPRESENTABLE) {
+    return {
+      code: numeric,
+      name: 'NON_REPRESENTABLE',
+      errorCode: STYLE_KERNEL_RESOLVER_ERROR.NODE_NON_REPRESENTABLE,
+      message: 'non-representable in the StyleRecord v2 schema',
+    };
+  }
+  if (numeric === STYLE_KERNEL_ROW_ERROR.UNSUPPORTED) {
+    return {
+      code: numeric,
+      name: 'UNSUPPORTED',
+      errorCode: STYLE_KERNEL_RESOLVER_ERROR.NODE_UNSUPPORTED,
+      message: 'unsupported feature in the style kernel slice',
+    };
+  }
+  return {
+    code: numeric,
+    name: 'UNKNOWN',
+    errorCode: STYLE_KERNEL_RESOLVER_ERROR.NODE_ERROR,
+    message: `unknown style kernel row error ${numeric}`,
+  };
+}
+
+function normalizeContentDelegate(options) {
+  const candidate = options.contentDelegate !== undefined && options.contentDelegate !== null
+    ? options.contentDelegate
+    : options.getPseudoContent;
+  if (candidate === undefined || candidate === null) return null;
+  if (typeof candidate === 'function') return candidate;
+  if (isObjectLike(candidate) && typeof candidate.getPseudoContent === 'function') {
+    return (node, pseudo, opts) => candidate.getPseudoContent(node, pseudo, opts);
+  }
+  throw resolverError(
+    'style kernel resolver: contentDelegate must be a function or an object with getPseudoContent(node, pseudo, options)',
+    STYLE_KERNEL_RESOLVER_ERROR.INVALID_OPTIONS,
+    { key: 'contentDelegate' },
+  );
+}
+
+function normalizePseudoList(value, label) {
+  if (value === undefined || value === null) return null;
+  if (!Array.isArray(value)) {
+    throw resolverError(`style kernel resolver: ${label} must be an array of pseudo-element names`, STYLE_KERNEL_RESOLVER_ERROR.INVALID_OPTIONS, { key: label });
+  }
+  const out = [];
+  for (const entry of value) {
+    if (typeof entry !== 'string' || entry.trim() === '') {
+      throw resolverError(`style kernel resolver: ${label} entries must be non-empty strings`, STYLE_KERNEL_RESOLVER_ERROR.INVALID_OPTIONS, { key: label });
+    }
+    const normalized = normalizePseudoElement(entry);
+    if (normalized === null) {
+      throw resolverError(`style kernel resolver: invalid pseudo-element name ${JSON.stringify(entry)} in ${label}`, STYLE_KERNEL_RESOLVER_ERROR.INVALID_OPTIONS, { key: label, value: entry });
+    }
+    if (!out.includes(normalized)) out.push(normalized);
+  }
+  return out;
+}
+
+function normalizeRulesOption(value) {
+  if (value === undefined || value === null) {
+    throw resolverError(
+      'style kernel resolver: options.precompiledRules (APR1 v1 bytes) is required',
+      STYLE_KERNEL_RESOLVER_ERROR.RULES_REQUIRED,
+    );
+  }
+  if (!isBytesLike(value)) {
+    throw resolverError(
+      'style kernel resolver: options.precompiledRules must be APR1 v1 Uint8Array/ArrayBuffer/ArrayBufferView bytes (decoded rule tables have no runtime encoder; bake rules.apr1)',
+      STYLE_KERNEL_RESOLVER_ERROR.RULES_INVALID,
+      { reason: 'not-bytes', type: typeof value },
+    );
+  }
+  const bytes = toUint8Array(value);
+  if (bytes === null) {
+    throw resolverError(
+      'style kernel resolver: options.precompiledRules bytes could not be read',
+      STYLE_KERNEL_RESOLVER_ERROR.RULES_INVALID,
+      { reason: 'unreadable-bytes' },
+    );
+  }
+  return bytes;
+}
+
+function openKernelBinding(options) {
+  if (options.adapter !== undefined && options.adapter !== null) {
+    if (!isStyleCoreAdapter(options.adapter)) {
+      throw resolverError('style kernel resolver: options.adapter must be a style-core-adapter instance', STYLE_KERNEL_RESOLVER_ERROR.INVALID_OPTIONS, { key: 'adapter' });
+    }
+    if (options.adapter.disposed) {
+      throw resolverError('style kernel resolver: options.adapter has been disposed', STYLE_KERNEL_RESOLVER_ERROR.DISPOSED, { key: 'adapter' });
+    }
+    return { kind: 'adapter', adapter: options.adapter, mode: options.adapter.mode || 'unified-core' };
+  }
+  if (options.bridge !== undefined && options.bridge !== null) {
+    const bridge = options.bridge;
+    if (typeof bridge.createSession !== 'function' || typeof bridge.resolve !== 'function') {
+      throw resolverError('style kernel resolver: options.bridge must be a style-kernel-bridge instance', STYLE_KERNEL_RESOLVER_ERROR.INVALID_OPTIONS, { key: 'bridge' });
+    }
+    return { kind: 'bridge', bridge, mode: 'standalone-kernel' };
+  }
+  const hasWasmSource = hasAnyOptionKey(options, WASM_SOURCE_KEYS);
+  const hasBinding = hasAnyOptionKey(options, BINDING_KEYS);
+  if (hasWasmSource && hasBinding) {
+    throw resolverError(
+      'style kernel resolver: options mix wasm byte sources with injected core/exports bindings; provide exactly one kernel binding',
+      STYLE_KERNEL_RESOLVER_ERROR.INVALID_OPTIONS,
+      { wasmSource: true, binding: true },
+    );
+  }
+  if (hasWasmSource) {
+    return { kind: 'bridge', bridge: createStyleKernelBridge(options), mode: 'standalone-kernel' };
+  }
+  if (hasBinding) {
+    const adapter = createStyleCoreAdapter(options);
+    return { kind: 'adapter', adapter, mode: adapter.mode || 'unified-core' };
+  }
+  throw resolverError(
+    'style kernel resolver: a style kernel binding is required (wasmBytes/loadBytes/wasmModule, or a unified core / style exports binding); no JS fallback is provided',
+    STYLE_KERNEL_RESOLVER_ERROR.KERNEL_REQUIRED,
+  );
+}
+
+function buildFacade(options, binding) {
+  const opts = options && typeof options === 'object' ? options : {};
+  const rulesBytes = normalizeRulesOption(opts.precompiledRules);
+  const includeBaseHideRules = opts.includeBaseHideRules !== false;
+  if (opts.includeBaseHideRules !== undefined && typeof opts.includeBaseHideRules !== 'boolean') {
+    throw resolverError('style kernel resolver: options.includeBaseHideRules must be a boolean', STYLE_KERNEL_RESOLVER_ERROR.INVALID_OPTIONS, { key: 'includeBaseHideRules' });
+  }
+  let merged;
+  try {
+    merged = mergeApr1Rules(rulesBytes, {
+      includeBaseHideRules,
+      baseRulesApr1: opts.baseRulesApr1,
+    });
+  } catch (err) {
+    if (err instanceof StyleKernelResolverError) throw err;
+    throw wrapKernelError(err, STYLE_KERNEL_RESOLVER_ERROR.RULES_INVALID, 'style kernel resolver: invalid precompiled rules');
+  }
+  const overridePseudoElements = normalizePseudoList(opts.pseudoElements, 'pseudoElements');
+  const rulePseudoElements = overridePseudoElements !== null
+    ? overridePseudoElements
+    : merged.pseudoElements.slice();
+  const defaultFontSize = opts.defaultFontSize === undefined ? 16 : opts.defaultFontSize;
+  if (typeof defaultFontSize !== 'number' || !Number.isFinite(defaultFontSize) || defaultFontSize <= 0) {
+    throw resolverError('style kernel resolver: options.defaultFontSize must be a finite number > 0', STYLE_KERNEL_RESOLVER_ERROR.INVALID_OPTIONS, { key: 'defaultFontSize', value: defaultFontSize });
+  }
+  const uaDefaults = opts.uaDefaults !== false;
+  if (opts.uaDefaults !== undefined && typeof opts.uaDefaults !== 'boolean') {
+    throw resolverError('style kernel resolver: options.uaDefaults must be a boolean', STYLE_KERNEL_RESOLVER_ERROR.INVALID_OPTIONS, { key: 'uaDefaults' });
+  }
+  const defaultAllowNodeErrors = opts.allowNodeErrors === true;
+  const contentDelegate = normalizeContentDelegate(opts);
+
+  let session;
+  try {
+    session = binding.kind === 'adapter'
+      ? binding.adapter.createSession()
+      : binding.bridge.createSession();
+  } catch (err) {
+    throw wrapKernelError(err, STYLE_KERNEL_RESOLVER_ERROR.RESOLVE_FAILED, 'style kernel resolver: failed to open kernel session');
+  }
+  // ABI capability probe: the facade always emits AST1 v2 header blocks
+  // (schema rev1 bit1, safe-area insets bit2, media/pseudo-state block bit3).
+  // A kernel artifact that predates M248 rejects the media-context block;
+  // probe set_tree fail-closed so a stale unified core can never silently
+  // diverge on media/state matching.
+  const probeTreeBytes = encodeTreeV2(
+    { tagName: '#DOCUMENT', nodeType: 9, childNodes: [] },
+    {
+      viewport: { width: 1, height: 1 },
+      schemaRev: 1,
+      uaDefaults: true,
+      safeAreaInsets: { top: 0, right: 0, bottom: 0, left: 0 },
+      media: {
+        pointer: 'fine',
+        hover: 'hover',
+        anyPointer: 'fine',
+        anyHover: 'hover',
+        prefersReducedMotion: 'no-preference',
+        aspectRatio: 0,
+      },
+    },
+  );
+  try {
+    session.setTree(probeTreeBytes);
+  } catch (err) {
+    try { session.dispose(); } catch { /* best-effort teardown */ }
+    throw wrapKernelError(
+      err,
+      STYLE_KERNEL_RESOLVER_ERROR.KERNEL_ABI_UNSUPPORTED,
+      'style kernel resolver: kernel binding does not accept the AST1 v2 header blocks (schema rev1 + safe-area bit2 + media/pseudo-state bit3); rebuild the kernel/core artifact with the current style kernel',
+      { operation: 'probe', required: 'ast1-v2-header-blocks' },
+    );
+  }
+  try {
+    session.registerRules(merged.bytes);
+  } catch (err) {
+    try { session.dispose(); } catch { /* best-effort teardown */ }
+    throw wrapKernelError(err, STYLE_KERNEL_RESOLVER_ERROR.RULES_INVALID, 'style kernel resolver: kernel rejected the APR1 rules');
+  }
+
+  const state = {
+    disposed: false,
+    session,
+    lastRoot: null,
+    snapshot: null,
+    prevElementRows: null,
+    lastContextKey: null,
+    generation: 1,
+    viewportWidth: 0,
+    sideTables: createEmptySideTables(),
+    stats: {
+      recomputedCount: 0,
+      cacheHitCount: 0,
+      invalidationNarrowedCount: 0,
+      invalidationFallbackCount: 0,
+      invalidationAffectedTargetsCount: 0,
+      resolveNodeCalls: 0,
+      resolveNodeMemoHits: 0,
+      resolveNodeMemoMisses: 0,
+    },
+  };
+
+  function assertActive(operation) {
+    if (state.disposed) {
+      throw resolverError(`style kernel resolver is disposed (${operation})`, STYLE_KERNEL_RESOLVER_ERROR.DISPOSED, { operation });
+    }
+  }
+
+  function validateKernelOutputShape(out) {
+    if (!out || typeof out !== 'object') {
+      throw resolverError('style kernel resolver: kernel readOutputs returned no output object', STYLE_KERNEL_RESOLVER_ERROR.RESOLVE_FAILED, { operation: 'readOutputs' });
+    }
+    const nodeCount = out.nodeCount;
+    if (!Number.isInteger(nodeCount) || nodeCount < 0) {
+      throw resolverError(`style kernel resolver: kernel nodeCount ${String(nodeCount)} is not a non-negative integer`, STYLE_KERNEL_RESOLVER_ERROR.RESOLVE_FAILED, { operation: 'readOutputs', nodeCount });
+    }
+    if (!Array.isArray(out.records) || out.records.length !== nodeCount) {
+      throw resolverError('style kernel resolver: kernel records length does not match nodeCount', STYLE_KERNEL_RESOLVER_ERROR.RESOLVE_FAILED, { operation: 'readOutputs', nodeCount, records: Array.isArray(out.records) ? out.records.length : null });
+    }
+    if (!Array.isArray(out.errors) || out.errors.length !== nodeCount) {
+      throw resolverError('style kernel resolver: kernel errors length does not match nodeCount', STYLE_KERNEL_RESOLVER_ERROR.RESOLVE_FAILED, { operation: 'readOutputs', nodeCount, errors: Array.isArray(out.errors) ? out.errors.length : null });
+    }
+    for (let i = 0; i < nodeCount; i += 1) {
+      const row = out.records[i];
+      if (!(row instanceof Uint32Array) || row.length < 128) {
+        throw resolverError(`style kernel resolver: kernel record ${i} is not a 128-word Uint32Array`, STYLE_KERNEL_RESOLVER_ERROR.RESOLVE_FAILED, { operation: 'readOutputs', rowIndex: i, rowLength: row && row.length });
+      }
+    }
+  }
+
+  function readOutputsFromSession() {
+    let out;
+    try {
+      out = state.session.readOutputs();
+    } catch (err) {
+      throw wrapKernelError(err, STYLE_KERNEL_RESOLVER_ERROR.RESOLVE_FAILED, 'style kernel resolver: failed to read kernel outputs');
+    }
+    validateKernelOutputShape(out);
+    let sideTables;
+    if (binding.kind === 'bridge') {
+      sideTables = out.sideTables || createEmptySideTables();
+    } else if (out.sideBytes && out.sideBytes.length > 0) {
+      try {
+        sideTables = decodeSideTables(out.sideBytes);
+      } catch (err) {
+        throw wrapKernelError(err, STYLE_KERNEL_RESOLVER_ERROR.SIDE_TABLES_INVALID, 'style kernel resolver: failed to decode the UST1 side-table stream');
+      }
+    } else {
+      sideTables = createEmptySideTables();
+    }
+    verifySideRowCounts(sideTables, out.sideRowCounts);
+    return { out, sideTables };
+  }
+
+  function rootForNode(node) {
+    if (!isObjectLike(node)) return state.lastRoot;
+    let cur = node;
+    let top = node;
+    const seen = new Set();
+    for (let guard = 0; guard < 100000 && cur && typeof cur === 'object' && !seen.has(cur); guard += 1) {
+      seen.add(cur);
+      top = cur;
+      if (state.lastRoot !== null && cur === state.lastRoot) return state.lastRoot;
+      const parent = cur.parentNode;
+      if (!parent || typeof parent !== 'object') break;
+      cur = parent;
+    }
+    return top;
+  }
+
+  function contextKeyOf(normalized, optionsObject) {
+    const opts = optionsObject && typeof optionsObject === 'object' ? optionsObject : {};
+    const ps = opts.pseudoStates === undefined || opts.pseudoStates === null ? 'none' : String(typeof opts.pseudoStates);
+    return `${normalized.width}x${normalized.height}|${normalized.safeArea.top},${normalized.safeArea.right},${normalized.safeArea.bottom},${normalized.safeArea.left}|${normalized.pointer}|${normalized.hover}|${normalized.anyPointer}|${normalized.anyHover}|${normalized.prefersReducedMotion}|${normalized.aspectRatio}|${defaultFontSize}|${uaDefaults ? 1 : 0}|${ps}`;
+  }
+
+  function resolveSnapshot(root, options, allowOverride) {
+    assertActive('resolve');
+    if (!root || typeof root !== 'object') {
+      throw resolverError('style kernel resolver: resolve root must be an object node', STYLE_KERNEL_RESOLVER_ERROR.INVALID_OPTIONS, { key: 'root' });
+    }
+    const opts = options && typeof options === 'object' ? options : {};
+    const normalized = normalizeResolverViewport(opts);
+    const contextKey = contextKeyOf(normalized, opts);
+    if (state.lastContextKey !== null && state.lastContextKey !== contextKey) state.generation += 1;
+    state.lastContextKey = contextKey;
+
+    const treeOptions = {
+      viewport: { width: normalized.width, height: normalized.height },
+      defaultFontSize,
+      uaDefaults,
+      schemaRev: 1,
+      safeAreaInsets: normalized.safeArea,
+      media: normalized.media,
+      pseudoElements: rulePseudoElements,
+    };
+    if (opts.pseudoStates !== undefined && opts.pseudoStates !== null) treeOptions.pseudoStates = opts.pseudoStates;
+
+    let treeBytes;
+    try {
+      treeBytes = encodeTreeV2(root, treeOptions);
+    } catch (err) {
+      throw wrapKernelError(err, STYLE_KERNEL_RESOLVER_ERROR.TREE_INVALID, 'style kernel resolver: AST1 tree encoding failed');
+    }
+    try {
+      state.session.setTree(treeBytes);
+      state.session.resolve();
+    } catch (err) {
+      throw wrapKernelError(err, STYLE_KERNEL_RESOLVER_ERROR.RESOLVE_FAILED, 'style kernel resolver: kernel resolve failed');
+    }
+    const { out, sideTables } = readOutputsFromSession();
+    const { entries, pseudoEntries } = collectTreeEntries(root, { pseudoElements: rulePseudoElements });
+    const expectedNodeCount = entries.length + pseudoEntries.length;
+    if (out.nodeCount !== expectedNodeCount) {
+      throw resolverError(
+        `style kernel resolver: kernel node count ${out.nodeCount} does not match encoded AST1 nodes ${expectedNodeCount}`,
+        STYLE_KERNEL_RESOLVER_ERROR.RESOLVE_FAILED,
+        { nodeCount: out.nodeCount, expectedNodeCount },
+      );
+    }
+    const allowNodeErrors = allowOverride === true
+      || (allowOverride === undefined && defaultAllowNodeErrors)
+      || (allowOverride === undefined && opts.allowNodeErrors === true);
+
+    const stylesV2 = new Map();
+    const elementInfo = new Map();
+    const pseudoByNode = new Map();
+    const nodeErrors = [];
+    const pushError = (entry) => {
+      const info = describeRowError(entry.error);
+      const node = entry.node;
+      const record = Object.freeze({
+        nodeIndex: entry.index,
+        code: entry.error,
+        name: info.name,
+        errorCode: info.errorCode,
+        message: info.message,
+        kind: entry.kind,
+        node,
+        ...(entry.pseudo !== undefined ? { pseudo: entry.pseudo } : {}),
+      });
+      nodeErrors.push(record);
+    };
+    for (const entry of entries) {
+      if (!entry.isElement) continue;
+      const row = out.records[entry.index];
+      const error = (out.errors[entry.index] >>> 0);
+      elementInfo.set(entry.node, { index: entry.index, row, error });
+      if (error === 0) stylesV2.set(entry.node, row);
+      else {
+        stylesV2.set(entry.node, null);
+        const node = entry.node;
+        pushError({ index: entry.index, error, kind: 'element', node });
+      }
+    }
+    for (const pseudoEntry of pseudoEntries) {
+      const row = out.records[pseudoEntry.index];
+      const error = (out.errors[pseudoEntry.index] >>> 0);
+      const normalizedPseudo = normalizePseudoElement(pseudoEntry.pseudo) || pseudoEntry.normalizedPseudo;
+      if (normalizedPseudo === null) {
+        throw resolverError(
+          `style kernel resolver: invalid pseudo-element name ${JSON.stringify(pseudoEntry.pseudo)} in AST1 tree`,
+          STYLE_KERNEL_RESOLVER_ERROR.TREE_INVALID,
+          { pseudo: pseudoEntry.pseudo },
+        );
+      }
+      let byPseudo = pseudoByNode.get(pseudoEntry.node);
+      if (!byPseudo) {
+        byPseudo = new Map();
+        pseudoByNode.set(pseudoEntry.node, byPseudo);
+      }
+      const resolved = error === 0 && row[0] !== 0;
+      byPseudo.set(normalizedPseudo, {
+        index: pseudoEntry.index,
+        row,
+        error,
+        resolved,
+      });
+      if (error !== 0) {
+        const node = pseudoEntry.node;
+        pushError({
+          index: pseudoEntry.index,
+          error,
+          kind: 'pseudo',
+          node,
+          pseudo: normalizedPseudo,
+        });
+      }
+    }
+    if (nodeErrors.length > 0 && !allowNodeErrors) {
+      const first = nodeErrors[0];
+      const errorCode = first.code === STYLE_KERNEL_ROW_ERROR.NON_REPRESENTABLE
+        ? STYLE_KERNEL_RESOLVER_ERROR.NODE_NON_REPRESENTABLE
+        : first.code === STYLE_KERNEL_ROW_ERROR.UNSUPPORTED
+          ? STYLE_KERNEL_RESOLVER_ERROR.NODE_UNSUPPORTED
+          : STYLE_KERNEL_RESOLVER_ERROR.NODE_ERROR;
+      throw resolverError(
+        `style kernel resolve produced ${nodeErrors.length} typed node error(s) (first: node ${first.nodeIndex} ${first.name}${first.pseudo ? ` ${first.pseudo}` : ''})`,
+        errorCode,
+        {
+          operation: 'resolve',
+          rowErrorCode: first.code,
+          nodeIndex: first.nodeIndex,
+          nodeErrors: Object.freeze(nodeErrors.slice()),
+          nodeIndexes: nodeErrors.map((entry) => entry.nodeIndex),
+          nodeCount: out.nodeCount,
+        },
+      );
+    }
+
+    const prevElementRows = state.prevElementRows;
+    const recomputedNodes = [];
+    for (const [node, info] of elementInfo) {
+      const prev = prevElementRows ? prevElementRows.get(node) : undefined;
+      const changed = !prev
+        || prev.error !== info.error
+        || !u32ArraysEqual(prev.row, info.row);
+      if (changed) recomputedNodes.push(node);
+    }
+    const cacheHitCount = elementInfo.size - recomputedNodes.length;
+    const nextPrev = new Map();
+    for (const [node, info] of elementInfo) nextPrev.set(node, { row: info.row, error: info.error });
+
+    state.snapshot = {
+      root,
+      stylesV2,
+      elementInfo,
+      pseudoByNode,
+      sideTables,
+      nodeErrors: Object.freeze(nodeErrors.slice()),
+      viewportWidth: normalized.width,
+      viewportHeight: normalized.height,
+    };
+    state.prevElementRows = nextPrev;
+    state.lastRoot = root;
+    state.viewportWidth = normalized.width;
+    state.sideTables = sideTables;
+    state.stats.recomputedCount += recomputedNodes.length;
+    state.stats.cacheHitCount += cacheHitCount;
+
+    return {
+      styles: null,
+      stylesV2,
+      sideTables: null,
+      sideTablesV2: sideTables,
+      recomputedNodes,
+      recomputedCount: recomputedNodes.length,
+      cacheHitCount,
+      nodeErrors: Object.freeze(nodeErrors.slice()),
+      nodeCount: out.nodeCount,
+      kernelRecomputedCount: out.recomputedCount >>> 0,
+    };
+  }
+
+  function lookupElementInfo(node) {
+    const snap = state.snapshot;
+    if (!snap) return null;
+    return snap.elementInfo.get(node) || null;
+  }
+
+  function lookupPseudoInfo(node, normalizedPseudo) {
+    const snap = state.snapshot;
+    if (!snap) return null;
+    const byPseudo = snap.pseudoByNode.get(node);
+    if (!byPseudo) return null;
+    return byPseudo.get(normalizedPseudo) || null;
+  }
+
+  function ensureSnapshotForNode(node, options) {
+    if (!isObjectLike(node)) return null;
+    const root = rootForNode(node);
+    const snap = state.snapshot;
+    if (snap && snap.root === root && options === undefined) return snap;
+    if (options === undefined) {
+      // Cached snapshot for another tree (or none yet): resolve this node's tree.
+      return resolveSnapshot(root, {});
+    }
+    return resolveSnapshot(root, options);
+  }
+
+  function rowForNodeOrPseudo(node, pseudoOrOptions) {
+    if (!isObjectLike(node) || !isElementNodeLike(node)) return null;
+    let pseudo = null;
+    let options;
+    if (typeof pseudoOrOptions === 'string') {
+      pseudo = normalizePseudoElement(pseudoOrOptions);
+      if (pseudo === null) return null;
+    } else if (pseudoOrOptions !== null && typeof pseudoOrOptions === 'object' && !Array.isArray(pseudoOrOptions)) {
+      options = pseudoOrOptions;
+    }
+    ensureSnapshotForNode(node, options);
+    if (pseudo !== null) {
+      if (!rulePseudoElements.includes(pseudo)) return null;
+      const info = lookupPseudoInfo(node, pseudo);
+      if (!info || info.error !== 0 || !info.resolved) return null;
+      return info.row;
+    }
+    const info = lookupElementInfo(node);
+    if (!info || info.error !== 0) return null;
+    return info.row;
+  }
+
+  function sideRowFor(row, kind) {
+    if (!row) return null;
+    const refWord = SIDE_TABLE_REF_WORD[kind];
+    const ref = row[refWord] >>> 0;
+    if (ref === 0) return null;
+    const tables = state.snapshot ? state.snapshot.sideTables : state.sideTables;
+    const table = tables ? tables[kind] : null;
+    if (!Array.isArray(table) || ref > table.length) return null;
+    return table[ref - 1] || null;
+  }
+
+  function unsupported(method) {
+    const reason = UNSUPPORTED_METHOD_REASONS[method] || 'not supported by the style kernel facade';
+    return resolverError(
+      `style kernel resolver: ${method} is not supported (${reason})`,
+      STYLE_KERNEL_RESOLVER_ERROR.UNSUPPORTED_METHOD,
+      { method, reason },
+    );
+  }
+
+  const facade = {
+    get name() { return STYLE_KERNEL_RESOLVER_NAME; },
+    get mode() { return binding.mode; },
+    get kernelKind() { return binding.kind; },
+    get abiVersion() { return 1; },
+    get recordWords() { return 128; },
+    get defaultFontSize() { return defaultFontSize; },
+    get uaDefaults() { return uaDefaults; },
+    get disposed() { return state.disposed; },
+    get generation() { return state.generation; },
+    get stats() { return state.stats; },
+    get _pseudoEpoch() { return 0; },
+    get pseudoElementNames() { return rulePseudoElements.slice(); },
+    get rules() {
+      return Object.freeze({
+        ruleCount: merged.ruleCount,
+        authorRuleCount: merged.authorRuleCount,
+        appendedRuleCount: merged.appendedRuleCount,
+        includeBaseHideRules,
+        pseudoElements: rulePseudoElements.slice(),
+      });
+    },
+    get hasContentDelegate() { return contentDelegate !== null; },
+
+    resolveTree(root, options = {}) {
+      return resolveSnapshot(root, options);
+    },
+
+    resolveDirty(dirtyNodes, options = {}) {
+      assertActive('resolveDirty');
+      const opts = options && typeof options === 'object' ? options : {};
+      let root = opts.root !== undefined && opts.root !== null ? opts.root : state.lastRoot;
+      if (root === null || root === undefined) {
+        const list = Array.isArray(dirtyNodes) ? dirtyNodes : (dirtyNodes ? [dirtyNodes] : []);
+        let node = null;
+        for (const item of list) {
+          if (item && typeof item === 'object') {
+            node = item.node && typeof item.node === 'object' ? item.node : item;
+            break;
+          }
+        }
+        if (node !== null) root = rootForNode(node);
+      }
+      if (root === null || root === undefined) {
+        throw resolverError(
+          'style kernel resolver: resolveDirty requires a previously resolved tree (or options.root / a dirty node with a parent chain)',
+          STYLE_KERNEL_RESOLVER_ERROR.INVALID_OPTIONS,
+          { operation: 'resolveDirty' },
+        );
+      }
+      // Stage-1: the kernel exposes no incremental/dirty ABI yet. Re-resolve
+      // the full tree and derive recomputedNodes from the row diff.
+      return resolveSnapshot(root, opts);
+    },
+
+    expandDirty(records) {
+      assertActive('expandDirty');
+      const inputList = Array.isArray(records) ? records : (records ? [records] : []);
+      const mergedMasks = new Map();
+      for (const item of inputList) {
+        if (!item || typeof item !== 'object') continue;
+        let node;
+        let rawMask;
+        if (item.node && typeof item.node === 'object') {
+          node = item.node;
+          rawMask = item.mask;
+        } else if (typeof item.tagName === 'string' || typeof item.nodeType === 'number'
+          || Array.isArray(item.childNodes) || (item.attributes && typeof item.attributes === 'object')
+          || Object.prototype.hasOwnProperty.call(item, 'parentNode')) {
+          node = item;
+          rawMask = undefined;
+        } else {
+          continue;
+        }
+        let mask;
+        if (typeof rawMask !== 'number' || !Number.isFinite(rawMask)) mask = DIRTY_MASK;
+        else {
+          const clamped = Math.trunc(rawMask) & DIRTY_MASK;
+          mask = clamped === 0 ? DIRTY_MASK : clamped;
+        }
+        const prev = mergedMasks.get(node);
+        mergedMasks.set(node, prev === undefined ? mask : mergeDirtyMask(prev, mask));
+      }
+      const out = new Array(mergedMasks.size);
+      let index = 0;
+      for (const [node, mask] of mergedMasks) {
+        out[index] = { node, mask };
+        index += 1;
+      }
+      return out;
+    },
+
+    resolveNode(node, options = {}) {
+      assertActive('resolveNode');
+      state.stats.resolveNodeCalls += 1;
+      if (!isObjectLike(node) || !isElementNodeLike(node)) return null;
+      const opts = options && typeof options === 'object' ? options : {};
+      const root = rootForNode(node);
+      const allow = opts.allowNodeErrors === true ? true : undefined;
+      const snap = state.snapshot;
+      const needsResolve = !snap || snap.root !== root || !snap.elementInfo.has(node)
+        || Object.keys(opts).length > 0;
+      if (needsResolve) resolveSnapshot(root, opts, allow);
+      const info = lookupElementInfo(node);
+      if (!info) return null;
+      if (info.error !== 0) {
+        if (allow || defaultAllowNodeErrors) return null;
+        const described = describeRowError(info.error);
+        throw resolverError(
+          `style kernel resolver: node row error ${info.code} (${described.name})`,
+          described.errorCode,
+          { operation: 'resolveNode', rowErrorCode: info.code, nodeIndex: info.index },
+        );
+      }
+      return info.row;
+    },
+
+    resolvePseudo(node, pseudoElement, options = {}) {
+      assertActive('resolvePseudo');
+      if (!isObjectLike(node) || !isElementNodeLike(node)) return null;
+      const wanted = normalizePseudoElement(pseudoElement);
+      if (wanted === null) return null;
+      if (!rulePseudoElements.includes(wanted)) return null;
+      const opts = options && typeof options === 'object' ? options : {};
+      const root = rootForNode(node);
+      const allow = opts.allowNodeErrors === true ? true : undefined;
+      const snap = state.snapshot;
+      const needsResolve = !snap || snap.root !== root || !snap.elementInfo.has(node)
+        || Object.keys(opts).length > 0;
+      if (needsResolve) resolveSnapshot(root, opts, allow);
+      const info = lookupPseudoInfo(node, wanted);
+      if (!info) return null;
+      if (info.error !== 0) {
+        if (allow || defaultAllowNodeErrors) return null;
+        const described = describeRowError(info.error);
+        throw resolverError(
+          `style kernel resolver: pseudo row error ${info.code} (${described.name})`,
+          described.errorCode,
+          { operation: 'resolvePseudo', rowErrorCode: info.code, nodeIndex: info.index, pseudo: wanted },
+        );
+      }
+      return info.resolved ? info.row : null;
+    },
+
+    getStyleRecordV2(node, pseudoElement) {
+      if (!isObjectLike(node)) return null;
+      if (pseudoElement !== undefined && pseudoElement !== null) {
+        const wanted = normalizePseudoElement(pseudoElement);
+        if (wanted === null) return null;
+        const info = lookupPseudoInfo(node, wanted);
+        if (!info || info.error !== 0 || !info.resolved) return null;
+        return info.row;
+      }
+      const info = lookupElementInfo(node);
+      if (!info || info.error !== 0) return null;
+      return info.row;
+    },
+
+    getStyleRecordV2Error(node, pseudoElement) {
+      if (!isObjectLike(node)) return null;
+      if (pseudoElement !== undefined && pseudoElement !== null) {
+        const wanted = normalizePseudoElement(pseudoElement);
+        if (wanted === null) return null;
+        const info = lookupPseudoInfo(node, wanted);
+        if (!info || info.error === 0) return null;
+        const described = describeRowError(info.error);
+        return Object.freeze({
+          ...described,
+          nodeIndex: info.index,
+          node,
+          pseudo: wanted,
+          kind: 'pseudo',
+        });
+      }
+      const info = lookupElementInfo(node);
+      if (!info || info.error === 0) return null;
+      const described = describeRowError(info.error);
+      return Object.freeze({
+        ...described,
+        nodeIndex: info.index,
+        node,
+        kind: 'element',
+      });
+    },
+
+    getStyleRecordV2SideTables() {
+      return state.snapshot ? state.snapshot.sideTables : state.sideTables;
+    },
+
+    getRootFontSize(node, options = {}) {
+      if (!isObjectLike(node) || !isElementNodeLike(node)) return defaultFontSize;
+      const opts = options && typeof options === 'object' ? options : {};
+      ensureSnapshotForNode(node, Object.keys(opts).length > 0 ? opts : undefined);
+      const snap = state.snapshot;
+      if (!snap) return defaultFontSize;
+      let rootElement = node;
+      let cur = node;
+      const seen = new Set();
+      for (let guard = 0; guard < 100000 && cur && typeof cur === 'object' && !seen.has(cur); guard += 1) {
+        seen.add(cur);
+        if (isElementNodeLike(cur)) rootElement = cur;
+        cur = cur.parentNode;
+      }
+      const info = snap.elementInfo.get(rootElement) || snap.elementInfo.get(node);
+      if (!info || info.error !== 0) return defaultFontSize;
+      const value = f32FromBits(info.row[STYLE_V2_WORD.FONT_SIZE_VALUE]);
+      return Number.isFinite(value) && value >= 0 ? value : defaultFontSize;
+    },
+
+    getTextOverflow(node, pseudoOrOptions) {
+      const row = rowForNodeOrPseudo(node, pseudoOrOptions);
+      if (!row) return undefined;
+      const code = row[STYLE_V2_REV1_WORD.TEXT_OVERFLOW] >>> 0;
+      return TEXT_OVERFLOW_KEYWORD[code];
+    },
+
+    getVerticalAlign(node, pseudoOrOptions) {
+      const row = rowForNodeOrPseudo(node, pseudoOrOptions);
+      if (!row) return undefined;
+      const keywordCode = row[STYLE_V2_WORD.VERTICAL_ALIGN] >>> 0;
+      if (keywordCode !== 0 && VERTICAL_ALIGN_KEYWORDS[keywordCode] !== undefined) {
+        return VERTICAL_ALIGN_KEYWORDS[keywordCode];
+      }
+      const unit = row[STYLE_V2_REV1_WORD.VERTICAL_ALIGN_UNIT] >>> 0;
+      const suffix = VERTICAL_ALIGN_UNIT_SUFFIX[unit];
+      if (suffix === undefined) return undefined;
+      const value = f32FromBits(row[STYLE_V2_REV1_WORD.VERTICAL_ALIGN_VALUE]);
+      if (!Number.isFinite(value)) return undefined;
+      return `${formatNumber(value)}${suffix}`;
+    },
+
+    getFlexBasis(node, pseudoOrOptions) {
+      const row = rowForNodeOrPseudo(node, pseudoOrOptions);
+      if (!row) return null;
+      const textRow = sideRowFor(row, 'textExtras');
+      if (textRow) {
+        const kind = textRow.flexBasisKind === undefined ? 0 : textRow.flexBasisKind;
+        if (kind === SIDE_V2_FLEX_BASIS_KIND.content) return 'content';
+        if (kind === SIDE_V2_FLEX_BASIS_KIND.ch) {
+          return { unit: 'ch', value: textRow.flexBasisValue };
+        }
+        if (kind === SIDE_V2_FLEX_BASIS_KIND.linear) {
+          const opts = pseudoOrOptions !== null && typeof pseudoOrOptions === 'object' && !Array.isArray(pseudoOrOptions)
+            ? pseudoOrOptions
+            : {};
+          const normalized = normalizeResolverViewport(opts);
+          const percentBase = state.snapshot ? state.snapshot.viewportWidth : normalized.width;
+          const pct = textRow.flexBasisValue;
+          const pxTerm = textRow.flexBasisPxTerm === undefined ? 0 : textRow.flexBasisPxTerm;
+          const resolved = (pct / 100) * percentBase + pxTerm;
+          if (!Number.isFinite(resolved) || resolved < 0) return null;
+          return { unit: 'px', value: resolved };
+        }
+      }
+      const unit = row[STYLE_V2_WORD.FLEX_BASIS_UNIT] >>> 0;
+      if (unit === STYLE_V2_UNIT.autoNone) return null;
+      if (unit === STYLE_V2_UNIT.autoKeyword) return 'auto';
+      const name = FLEX_BASIS_UNIT_NAME[unit];
+      if (name === undefined) return null;
+      const value = f32FromBits(row[STYLE_V2_WORD.FLEX_BASIS_VALUE]);
+      if (!Number.isFinite(value)) return null;
+      return { unit: name, value };
+    },
+
+    getTableStyle(node, pseudoOrOptions) {
+      const row = rowForNodeOrPseudo(node, pseudoOrOptions);
+      if (!row) return null;
+      const tableRow = sideRowFor(row, 'tableStyles');
+      if (!tableRow) return null;
+      const tableLayout = TABLE_LAYOUT_KEYWORD[tableRow.tableLayout];
+      const borderCollapse = BORDER_COLLAPSE_KEYWORD[tableRow.borderCollapse];
+      const captionSide = CAPTION_SIDE_KEYWORD[tableRow.captionSide];
+      const emptyCells = EMPTY_CELLS_KEYWORD[tableRow.emptyCells];
+      if (tableLayout === undefined || borderCollapse === undefined
+        || captionSide === undefined || emptyCells === undefined) {
+        return null;
+      }
+      const x = formatLengthCss(tableRow.borderSpacingX);
+      const count = tableRow.borderSpacingCount >>> 0;
+      const borderSpacing = count >= 2 ? `${x} ${formatLengthCss(tableRow.borderSpacingY)}` : x;
+      return { tableLayout, borderCollapse, borderSpacing, captionSide, emptyCells };
+    },
+
+    getPseudoRules(pseudoElement) {
+      const filtered = pseudoElement !== undefined && pseudoElement !== null;
+      const wanted = filtered ? normalizePseudoElement(pseudoElement) : null;
+      if (filtered && wanted === null) return [];
+      const out = [];
+      for (const name of rulePseudoElements) {
+        if (wanted !== null && name !== wanted) continue;
+        out.push(Object.freeze({ pseudoElement: name }));
+      }
+      return out;
+    },
+
+    getPseudoContent(node, pseudoElement, options) {
+      if (contentDelegate === null) {
+        throw resolverError(
+          'style kernel resolver: getPseudoContent requires a JS contentDelegate (the kernel emits no content/counter data)',
+          STYLE_KERNEL_RESOLVER_ERROR.CONTENT_UNSUPPORTED,
+          { method: 'getPseudoContent', node, pseudo: pseudoElement },
+        );
+      }
+      return contentDelegate(node, pseudoElement, options);
+    },
+
+    getComputedBox() { throw unsupported('getComputedBox'); },
+    getBoxExtras() { throw unsupported('getBoxExtras'); },
+    getMarginAuto() { throw unsupported('getMarginAuto'); },
+    getGridStyle() { throw unsupported('getGridStyle'); },
+    getBackgroundLayers() { throw unsupported('getBackgroundLayers'); },
+    getStyleShadows() { throw unsupported('getStyleShadows'); },
+    getAnimationStyle() { throw unsupported('getAnimationStyle'); },
+    getTableSpan() { throw unsupported('getTableSpan'); },
+    getTextStyle() { throw unsupported('getTextStyle'); },
+    getFlexStyle() { throw unsupported('getFlexStyle'); },
+    getAlignSelf() { throw unsupported('getAlignSelf'); },
+    getAlignContent() { throw unsupported('getAlignContent'); },
+    getFlexOrder() { throw unsupported('getFlexOrder'); },
+    getAspectRatio() { throw unsupported('getAspectRatio'); },
+    getCalcLengths() { throw unsupported('getCalcLengths'); },
+    getMathLengthDecomps() { throw unsupported('getMathLengthDecomps'); },
+    getSideTables() { throw unsupported('getSideTables'); },
+    setRules() { throw unsupported('setRules'); },
+
+    invalidate() {
+      return 0;
+    },
+
+    invalidateAll() {
+      state.prevElementRows = null;
+      state.snapshot = null;
+      state.generation += 1;
+      return undefined;
+    },
+
+    invalidatePseudoState() {
+      state.generation += 1;
+      return 0;
+    },
+
+    resetStats() {
+      for (const key of Object.keys(state.stats)) state.stats[key] = 0;
+    },
+
+    report() {
+      return Object.freeze({
+        name: STYLE_KERNEL_RESOLVER_NAME,
+        mode: binding.mode,
+        kernelKind: binding.kind,
+        disposed: state.disposed,
+        abiVersion: 1,
+        recordWords: 128,
+        schemaRev: STYLE_KERNEL_RESOLVER_SCHEMA_REV,
+        ruleCount: merged.ruleCount,
+        authorRuleCount: merged.authorRuleCount,
+        appendedRuleCount: merged.appendedRuleCount,
+        includeBaseHideRules,
+        pseudoElements: rulePseudoElements.slice(),
+        defaultFontSize,
+        uaDefaults,
+        hasContentDelegate: contentDelegate !== null,
+        generation: state.generation,
+        resolved: state.snapshot !== null,
+        stats: Object.freeze({ ...state.stats }),
+      });
+    },
+
+    dispose() {
+      if (state.disposed) return false;
+      state.disposed = true;
+      state.snapshot = null;
+      state.prevElementRows = null;
+      try {
+        state.session.dispose();
+      } finally {
+        state.session = null;
+      }
+      return true;
+    },
+  };
+  Object.freeze(facade);
+  return facade;
+}
+
+/**
+ * Create a style-kernel resolver facade (synchronous kernel sources only).
+ *
+ * @param {object} options
+ * @param {Uint8Array|ArrayBuffer|ArrayBufferView} options.precompiledRules APR1 v1 bytes
+ * @param {boolean} [options.includeBaseHideRules=true]
+ * @param {Uint8Array} [options.baseRulesApr1] optional APR1 table whose rules replace the embedded base-hide rule
+ * @param {string[]} [options.pseudoElements] explicit pseudo-element names (defaults to the rule scan)
+ * @param {number} [options.defaultFontSize=16]
+ * @param {boolean} [options.uaDefaults=true]
+ * @param {boolean} [options.allowNodeErrors=false]
+ * @param {Function|object} [options.contentDelegate]
+ * @param {object} [options.bridge] prebuilt StyleKernelBridge
+ * @param {object} [options.adapter] prebuilt StyleCoreAdapter
+ * @param {...*} kernel binding keys (`wasmBytes`, `wasmModule`, `loadBytes`, `core`, `exports`, `memory`, ...)
+ * @returns {object} frozen resolver facade
+ */
+export function createStyleKernelResolver(options = {}) {
+  if (options === null || typeof options !== 'object' || Array.isArray(options)) {
+    throw resolverError(
+      'style kernel resolver: options must be an object',
+      STYLE_KERNEL_RESOLVER_ERROR.INVALID_OPTIONS,
+      { type: typeof options },
+    );
+  }
+  let binding;
+  try {
+    binding = openKernelBinding(options);
+  } catch (err) {
+    if (err instanceof StyleKernelResolverError) throw err;
+    throw wrapKernelError(err, STYLE_KERNEL_RESOLVER_ERROR.KERNEL_REQUIRED, 'style kernel resolver: failed to open the style kernel binding');
+  }
+  return buildFacade(options, binding);
+}
+
+/**
+ * Async variant for `loadBytes` loaders returning promises (or promise
+ * bindings). Validates the kernel binding, then builds the same facade.
+ */
+export async function createStyleKernelResolverAsync(options = {}) {
+  if (options === null || typeof options !== 'object' || Array.isArray(options)) {
+    throw resolverError(
+      'style kernel resolver: options must be an object',
+      STYLE_KERNEL_RESOLVER_ERROR.INVALID_OPTIONS,
+      { type: typeof options },
+    );
+  }
+  let binding;
+  try {
+    if (options.adapter !== undefined && options.adapter !== null) {
+      binding = openKernelBinding(options);
+    } else if (options.bridge !== undefined && options.bridge !== null) {
+      binding = openKernelBinding(options);
+    } else {
+      const hasWasmSource = hasAnyOptionKey(options, WASM_SOURCE_KEYS);
+      const hasBinding = hasAnyOptionKey(options, BINDING_KEYS);
+      if (hasWasmSource && hasBinding) {
+        throw resolverError(
+          'style kernel resolver: options mix wasm byte sources with injected core/exports bindings; provide exactly one kernel binding',
+          STYLE_KERNEL_RESOLVER_ERROR.INVALID_OPTIONS,
+          { wasmSource: true, binding: true },
+        );
+      }
+      if (hasWasmSource) {
+        binding = { kind: 'bridge', bridge: await createStyleKernelBridgeAsync(options), mode: 'standalone-kernel' };
+      } else {
+        binding = openKernelBinding(options);
+      }
+    }
+  } catch (err) {
+    if (err instanceof StyleKernelResolverError) throw err;
+    throw wrapKernelError(err, STYLE_KERNEL_RESOLVER_ERROR.KERNEL_REQUIRED, 'style kernel resolver: failed to open the style kernel binding');
+  }
+  return buildFacade(options, binding);
+}
+
+export function isStyleKernelResolver(value) {
+  return isObjectLike(value) && value.name === STYLE_KERNEL_RESOLVER_NAME && typeof value.resolveTree === 'function';
+}
+
+export default createStyleKernelResolver;

@@ -1,0 +1,846 @@
+/**
+ * Production AST1 v2 tree encoder for the style-kernel resolver facade.
+ *
+ * Mirrors `crates/audit-style-kernel/src/tree.rs` and the M248/M249 test
+ * harness encoder (`test/air-style-kernel/tree-encode.mjs`), and additionally
+ * accepts the production VirtualDocument node shapes:
+ *   - `VElement` (`nodeType === 1`, `_pseudo` Set state bits, Map-backed
+ *     `attributes` view, `VStyleDeclaration` proxy `style`, IDL
+ *     `disabled`/`checked` reflections);
+ *   - `VText` / `VComment` / `VDocument` (`nodeType` 3/4/8/9);
+ *   - test helper nodes (`el()` / `textNode()` / `doc()` from
+ *     `test/air-style/helpers.mjs`, plain object attributes/style,
+ *     `__pseudoStates` / `__pseudoElements`).
+ *
+ * Header blocks (flag bits in ascending order after the flags word):
+ *   - bit0 UA defaults, bit1 schema rev1, bit2 safe-area insets (4 x f64),
+ *     bit3 media context (6 x u32 + f64: pointer, hover, anyPointer, anyHover,
+ *     prefersReducedMotion, global pseudo-state bits, aspect ratio).
+ *   - Pseudo-element nodes (`KIND_PSEUDO`) are appended after the normal
+ *     nodes in pre-order: either from each element's `__pseudoElements`
+ *     array (test harness convention) or from `options.pseudoElements`
+ *     (rule-derived production set from `kernel-rules.mjs`).
+ *
+ * Pure ESM leaf: no host built-ins, no DOM, no host encoding globals, LF.
+ */
+
+import {
+  ByteWriter,
+  STYLE_KERNEL_PSEUDO_BITS,
+} from './kernel-common.mjs';
+import { getSafeAreaInsets } from '../viewport-env/safe-area.mjs';
+import { resolvePseudoStates } from './selector.mjs';
+
+export const TREE_MAGIC = 'AST1';
+export const TREE_VERSION = 1;
+export const TREE_FLAG_UA_DEFAULTS = 1 << 0;
+export const TREE_FLAG_SCHEMA_REV1 = 1 << 1;
+export const TREE_FLAG_SAFE_AREA_INSETS = 1 << 2;
+export const TREE_FLAG_MEDIA_CONTEXT = 1 << 3;
+
+export const KIND_ELEMENT = 0;
+export const KIND_TEXT = 1;
+export const KIND_DOCUMENT = 2;
+export const KIND_COMMENT = 3;
+export const KIND_PSEUDO = 4;
+
+const MEDIA_POINTER_CODES = Object.freeze({ unset: 0, fine: 1, coarse: 2, none: 3 });
+const MEDIA_HOVER_CODES = Object.freeze({ unset: 0, hover: 1, none: 2 });
+
+const POINTER_KEYWORDS = new Set(['coarse', 'fine', 'none']);
+const HOVER_KEYWORDS = new Set(['hover', 'none']);
+
+const PROPERTY_ALIASES = Object.freeze({ 'word-wrap': 'overflow-wrap' });
+
+function treeError(message, details = {}) {
+  const error = new RangeError(`kernel-tree-encode: ${message}`);
+  error.details = Object.freeze({ ...details });
+  return error;
+}
+
+// ---------------------------------------------------------------------------
+// Resolver viewport / media normalization (mirrors resolver normalizeViewport)
+// ---------------------------------------------------------------------------
+
+function readMediaField(source, camelKey, kebabKey) {
+  if (!source || typeof source !== 'object') return undefined;
+  try {
+    if (camelKey !== kebabKey && source[camelKey] !== undefined) return source[camelKey];
+    return source[kebabKey];
+  } catch {
+    return undefined;
+  }
+}
+
+function mediaFieldValue(sources, camelKey, kebabKey) {
+  for (const source of sources) {
+    const v = readMediaField(source, camelKey, kebabKey);
+    if (v !== undefined) return v;
+  }
+  return undefined;
+}
+
+function normalizePointerValue(raw) {
+  if (raw === undefined || raw === null || typeof raw === 'boolean') return null;
+  const v = String(raw).trim().toLowerCase();
+  return POINTER_KEYWORDS.has(v) ? v : null;
+}
+
+function normalizeHoverValue(raw) {
+  if (raw === undefined || raw === null) return null;
+  if (typeof raw === 'boolean') return raw ? 'hover' : 'none';
+  const v = String(raw).trim().toLowerCase();
+  return HOVER_KEYWORDS.has(v) ? v : null;
+}
+
+function normalizePointerFromSources(sources) {
+  const direct = normalizePointerValue(mediaFieldValue(sources, 'pointer', 'pointer'));
+  if (direct !== null) return direct;
+  const coarse = mediaFieldValue(sources, 'pointerCoarse', 'pointer-coarse');
+  if (coarse === true) return 'coarse';
+  if (coarse === false) return 'fine';
+  return 'fine';
+}
+
+function normalizeHoverFromSources(sources) {
+  const v = normalizeHoverValue(mediaFieldValue(sources, 'hover', 'hover'));
+  return v !== null ? v : 'hover';
+}
+
+function normalizeReducedMotionValue(raw) {
+  if (raw === undefined || raw === null) return 'no-preference';
+  if (typeof raw === 'boolean') return raw ? 'reduce' : 'no-preference';
+  const v = String(raw).trim().toLowerCase();
+  return v === 'reduce' ? 'reduce' : 'no-preference';
+}
+
+function normalizeReducedMotionFromSources(sources) {
+  for (const source of sources) {
+    if (!source || typeof source !== 'object') continue;
+    let raw;
+    try {
+      raw = source.prefersReducedMotion;
+      if (raw === undefined) raw = source['prefers-reduced-motion'];
+      if (raw === undefined) raw = source.reducedMotion;
+    } catch {
+      continue;
+    }
+    if (raw !== undefined) return normalizeReducedMotionValue(raw);
+  }
+  return 'no-preference';
+}
+
+function parseAspectRatioValue(raw) {
+  if (typeof raw === 'number') return Number.isFinite(raw) && raw >= 0 ? raw : null;
+  if (typeof raw !== 'string') return null;
+  const text = raw.trim().toLowerCase();
+  if (!text) return null;
+  if (text.includes('/')) {
+    const parts = text.split('/');
+    if (parts.length !== 2) return null;
+    const numText = parts[0].trim();
+    const denText = parts[1].trim();
+    if (!numText || !denText) return null;
+    const num = Number(numText);
+    const den = Number(denText);
+    if (!Number.isFinite(num) || !Number.isFinite(den) || num < 0 || den <= 0) return null;
+    return num / den;
+  }
+  const n = Number(text);
+  return Number.isFinite(n) && n >= 0 ? n : null;
+}
+
+/**
+ * Normalize resolve options (viewport + env/media duck-types) into the
+ * media/safe-area inputs the AST1 header block needs, mirroring the JS
+ * `StyleResolver` `normalizeViewport` semantics (viewport fields win over
+ * `viewport.env` / `viewport.media` then resolve `options.env` / `media`).
+ *
+ * @param {{viewport?:object, env?:object, media?:object}} [options]
+ * @returns {{width:number, height:number,
+ *   safeArea:{top:number,right:number,bottom:number,left:number},
+ *   pointer:'fine'|'coarse'|'none', hover:'hover'|'none',
+ *   anyPointer:'fine'|'coarse'|'none', anyHover:'hover'|'none',
+ *   prefersReducedMotion:'reduce'|'no-preference',
+ *   aspectRatio:number|null,
+ *   media:{pointer:string,hover:string,anyPointer:string,anyHover:string,
+ *     prefersReducedMotion:string,aspectRatio:number}}}
+ */
+export function normalizeResolverViewport(options = {}) {
+  const opts = options && typeof options === 'object' ? options : {};
+  const viewport = opts.viewport;
+  if (!viewport || typeof viewport !== 'object') {
+    const media = {
+      pointer: 'fine',
+      hover: 'hover',
+      anyPointer: 'fine',
+      anyHover: 'hover',
+      prefersReducedMotion: 'no-preference',
+      aspectRatio: 0,
+    };
+    return {
+      width: 0,
+      height: 0,
+      safeArea: { top: 0, right: 0, bottom: 0, left: 0 },
+      ...media,
+      aspectRatio: null,
+      media,
+    };
+  }
+  let width = 0;
+  let height = 0;
+  try { width = Number.isFinite(Number(viewport.width)) ? Number(viewport.width) : 0; } catch { width = 0; }
+  try { height = Number.isFinite(Number(viewport.height)) ? Number(viewport.height) : 0; } catch { height = 0; }
+  const insets = getSafeAreaInsets(viewport);
+  const safeArea = {
+    top: insets && Number.isFinite(insets.top) ? insets.top : 0,
+    right: insets && Number.isFinite(insets.right) ? insets.right : 0,
+    bottom: insets && Number.isFinite(insets.bottom) ? insets.bottom : 0,
+    left: insets && Number.isFinite(insets.left) ? insets.left : 0,
+  };
+  let nestedEnv;
+  let nestedMedia;
+  try {
+    nestedEnv = viewport.env;
+    nestedMedia = viewport.media;
+  } catch {
+    nestedEnv = undefined;
+    nestedMedia = undefined;
+  }
+  const sources = [viewport, nestedEnv, nestedMedia, opts.env, opts.media]
+    .filter((source) => source && typeof source === 'object');
+  const pointer = normalizePointerFromSources(sources);
+  const hover = normalizeHoverFromSources(sources);
+  const anyPointerRaw = normalizePointerValue(mediaFieldValue(sources, 'anyPointer', 'any-pointer'));
+  const anyHoverRaw = normalizeHoverValue(mediaFieldValue(sources, 'anyHover', 'any-hover'));
+  const aspectRaw = parseAspectRatioValue(mediaFieldValue(sources, 'aspectRatio', 'aspect-ratio'));
+  const anyPointer = anyPointerRaw !== null ? anyPointerRaw : pointer;
+  const anyHover = anyHoverRaw !== null ? anyHoverRaw : hover;
+  const prefersReducedMotion = normalizeReducedMotionFromSources(sources);
+  const aspectRatio = aspectRaw !== null && aspectRaw > 0 ? aspectRaw : (height > 0 ? width / height : null);
+  const media = {
+    pointer,
+    hover,
+    anyPointer,
+    anyHover,
+    prefersReducedMotion,
+    aspectRatio: aspectRatio !== null && aspectRatio > 0 ? aspectRatio : 0,
+  };
+  return {
+    width,
+    height,
+    safeArea,
+    pointer,
+    hover,
+    anyPointer,
+    anyHover,
+    prefersReducedMotion,
+    aspectRatio,
+    media,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Node shape helpers
+// ---------------------------------------------------------------------------
+
+function nodeKindOf(node) {
+  const tagName = node.tagName;
+  if (tagName === '#DOCUMENT' || node.nodeType === 9) return KIND_DOCUMENT;
+  if (tagName === '#TEXT' || tagName === '#CDATA_SECTION_NODE' || node.nodeType === 3 || node.nodeType === 4) return KIND_TEXT;
+  if (tagName === '#COMMENT' || node.nodeType === 8) return KIND_COMMENT;
+  return KIND_ELEMENT;
+}
+
+function isElementNode(node) {
+  if (!node || typeof node !== 'object') return false;
+  if (node.nodeType === 1) return true;
+  return typeof node.tagName === 'string' && node.tagName.length > 0 && node.tagName[0] !== '#';
+}
+
+function nodeTextOf(node) {
+  if (typeof node.textContent === 'string') return node.textContent;
+  if (typeof node.data === 'string') return node.data;
+  return '';
+}
+
+function readAttributeEntries(node) {
+  const attrs = node.attributes;
+  if (!attrs || typeof attrs !== 'object') return [];
+  if (typeof attrs.forEach === 'function' && typeof attrs.get === 'function') {
+    const out = [];
+    attrs.forEach((value, key) => {
+      if (value !== null && typeof value === 'object') return;
+      if (typeof value === 'function') return;
+      out.push([String(key), value === true ? '' : String(value)]);
+    });
+    return out;
+  }
+  const out = [];
+  for (const [key, value] of Object.entries(attrs)) {
+    out.push([String(key), value === true ? '' : String(value)]);
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------------------
+// Inline style extraction (mirrors resolver collectInlineDeclarations)
+// ---------------------------------------------------------------------------
+
+function normalizePropertyName(prop) {
+  let p = String(prop).trim();
+  if (!p) return '';
+  if (p.startsWith('--')) return p;
+  p = p.replace(/([a-z0-9])([A-Z])/g, '$1-$2').replace(/([A-Z]+)([A-Z][a-z])/g, '$1-$2').toLowerCase();
+  p = p.replace(/^-(webkit|moz|ms|o)-/, '').replace(/^(webkit|moz|ms|o)-/, '');
+  return PROPERTY_ALIASES[p] || p;
+}
+
+function splitImportant(rawValue, important) {
+  let value = rawValue === null || rawValue === undefined ? '' : String(rawValue).trim();
+  let imp = important === true || important === 'important';
+  const m = /^(.*?)\s*!\s*important\s*$/i.exec(value);
+  if (m) {
+    value = m[1].trim();
+    imp = true;
+  }
+  return { value, important: imp };
+}
+
+function parseStyleText(text, push) {
+  if (typeof text !== 'string') return;
+  let depth = 0;
+  let quote = null;
+  let cur = '';
+  const flush = () => {
+    const entry = cur.trim();
+    cur = '';
+    if (!entry) return;
+    let idx = -1;
+    let d = 0;
+    let q = null;
+    for (let i = 0; i < entry.length; i += 1) {
+      const ch = entry[i];
+      if (q) {
+        if (ch === q) q = null;
+        continue;
+      }
+      if (ch === '"' || ch === "'") {
+        q = ch;
+        continue;
+      }
+      if (ch === '(') d += 1;
+      else if (ch === ')') d = Math.max(0, d - 1);
+      else if (ch === ':' && d === 0) {
+        idx = i;
+        break;
+      }
+    }
+    if (idx <= 0) return;
+    push(entry.slice(0, idx).trim(), entry.slice(idx + 1).trim());
+  };
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i];
+    if (quote) {
+      cur += ch;
+      if (ch === '\\' && i + 1 < text.length) {
+        cur += text[i + 1];
+        i += 1;
+      } else if (ch === quote) {
+        quote = null;
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      cur += ch;
+      continue;
+    }
+    if (ch === '(') {
+      depth += 1;
+      cur += ch;
+      continue;
+    }
+    if (ch === ')') {
+      depth = Math.max(0, depth - 1);
+      cur += ch;
+      continue;
+    }
+    if (ch === ';' && depth === 0) {
+      flush();
+      continue;
+    }
+    cur += ch;
+  }
+  flush();
+}
+
+function collectInlineDeclarations(node) {
+  const style = node ? node.style : null;
+  if (!style) return [];
+  const out = [];
+  const addRaw = (prop, value, important) => {
+    const name = normalizePropertyName(prop);
+    if (!name) return;
+    const parsed = splitImportant(value, important);
+    if (!parsed.value) return;
+    out.push([name, parsed.value, parsed.important]);
+  };
+  if (typeof style === 'string') {
+    parseStyleText(style, (p, v) => addRaw(p, v, undefined));
+    return out;
+  }
+  if (typeof style !== 'object' || Array.isArray(style)) return out;
+  let cssText = null;
+  try {
+    cssText = style.cssText;
+  } catch {
+    cssText = null;
+  }
+  if (typeof cssText === 'string' && cssText) {
+    parseStyleText(cssText, (p, v) => addRaw(p, v, undefined));
+  }
+  for (const key of Object.keys(style)) {
+    if (key === 'cssText' || key === 'length') continue;
+    const val = style[key];
+    if (val === null || val === undefined || typeof val === 'function') continue;
+    if (typeof val === 'object') {
+      if (val.value !== undefined && val.value !== null) addRaw(key, val.value, val.important === true);
+      continue;
+    }
+    addRaw(key, val, false);
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------------------
+// Pseudo-state sources
+// ---------------------------------------------------------------------------
+
+function isGlobalPseudoShape(value) {
+  if (typeof value === 'string') return true;
+  if (value instanceof Set || Array.isArray(value)) return true;
+  if (value !== null && typeof value === 'object'
+    && !(value instanceof Map) && !(typeof WeakMap !== 'undefined' && value instanceof WeakMap)) {
+    const keys = Object.keys(value);
+    return keys.every((k) => typeof value[k] === 'boolean');
+  }
+  return false;
+}
+
+function pseudoBitsFromNames(names, strict, label) {
+  let bits = 0;
+  for (const token of names) {
+    if (typeof token !== 'string') {
+      if (strict) throw treeError(`encodeTree: ${label} entries must be strings, got ${String(token)}`);
+      continue;
+    }
+    const name = token.trim().toLowerCase();
+    const bit = STYLE_KERNEL_PSEUDO_BITS[name];
+    if (!bit) {
+      if (strict) throw treeError(`encodeTree: unknown pseudo state ${JSON.stringify(token)}`);
+      continue;
+    }
+    bits |= bit;
+  }
+  return bits;
+}
+
+function globalPseudoBitsOf(raw, label) {
+  if (raw === undefined || raw === null) return 0;
+  let list;
+  if (raw instanceof Set || Array.isArray(raw)) {
+    list = Array.from(raw);
+  } else if (typeof raw === 'string') {
+    list = [raw];
+  } else if (typeof raw === 'object') {
+    const keys = Object.keys(raw);
+    if (!keys.every((k) => typeof raw[k] === 'boolean')) {
+      throw treeError(`encodeTree: ${label} object must map state names to booleans`);
+    }
+    list = keys.filter((k) => raw[k]);
+  } else {
+    throw treeError(`encodeTree: ${label} must be an array, Set, string, or boolean object`);
+  }
+  return pseudoBitsFromNames(list, true, label);
+}
+
+function defaultNodePseudoNames(node) {
+  if (node.__pseudoStates) {
+    const states = node.__pseudoStates;
+    if (states instanceof Set || Array.isArray(states)) return states;
+    if (typeof states === 'string') return [states];
+    return [];
+  }
+  if (node._pseudo instanceof Set) return node._pseudo;
+  return null;
+}
+
+// ---------------------------------------------------------------------------
+// Media-context block encoding (mirrors test harness tree-encode.mjs)
+// ---------------------------------------------------------------------------
+
+function mediaPointerCode(raw, label) {
+  if (raw === undefined || raw === null) return MEDIA_POINTER_CODES.unset;
+  if (typeof raw !== 'string') {
+    throw treeError(`encodeTree: media.${label} must be fine/coarse/none, got ${String(raw)}`);
+  }
+  const v = raw.trim().toLowerCase();
+  if (v === 'fine' || v === 'coarse' || v === 'none') return MEDIA_POINTER_CODES[v];
+  throw treeError(`encodeTree: media.${label} must be fine/coarse/none, got ${String(raw)}`);
+}
+
+function mediaHoverCode(raw, label) {
+  if (raw === undefined || raw === null) return MEDIA_HOVER_CODES.unset;
+  if (typeof raw === 'boolean') return raw ? MEDIA_HOVER_CODES.hover : MEDIA_HOVER_CODES.none;
+  if (typeof raw !== 'string') {
+    throw treeError(`encodeTree: media.${label} must be hover/none, got ${String(raw)}`);
+  }
+  const v = raw.trim().toLowerCase();
+  if (v === 'hover' || v === 'none') return MEDIA_HOVER_CODES[v];
+  throw treeError(`encodeTree: media.${label} must be hover/none, got ${String(raw)}`);
+}
+
+function mediaReducedMotionCode(raw) {
+  if (raw === undefined || raw === null) return 0;
+  if (typeof raw === 'boolean') return raw ? 1 : 0;
+  if (typeof raw !== 'string') {
+    throw treeError(`encodeTree: media.prefersReducedMotion must be reduce/no-preference, got ${String(raw)}`);
+  }
+  const v = raw.trim().toLowerCase();
+  if (v === 'reduce') return 1;
+  if (v === 'no-preference') return 0;
+  throw treeError(`encodeTree: media.prefersReducedMotion must be reduce/no-preference, got ${String(raw)}`);
+}
+
+function parseAspectRatioInput(raw) {
+  if (typeof raw === 'number') {
+    if (!Number.isFinite(raw) || raw < 0) {
+      throw treeError(`encodeTree: media.aspectRatio must be a finite non-negative number, got ${String(raw)}`);
+    }
+    return raw;
+  }
+  if (typeof raw !== 'string') {
+    throw treeError(`encodeTree: media.aspectRatio must be a number or ratio string, got ${String(raw)}`);
+  }
+  const text = raw.trim().toLowerCase();
+  if (!text) throw treeError('encodeTree: media.aspectRatio must not be empty');
+  if (text.includes('/')) {
+    const parts = text.split('/');
+    if (parts.length !== 2 || !parts[0].trim() || !parts[1].trim()) {
+      throw treeError(`encodeTree: media.aspectRatio invalid ratio ${String(raw)}`);
+    }
+    const num = Number(parts[0].trim());
+    const den = Number(parts[1].trim());
+    if (!Number.isFinite(num) || !Number.isFinite(den) || num < 0 || den <= 0) {
+      throw treeError(`encodeTree: media.aspectRatio invalid ratio ${String(raw)}`);
+    }
+    return num / den;
+  }
+  const n = Number(text);
+  if (!Number.isFinite(n) || n < 0) {
+    throw treeError(`encodeTree: media.aspectRatio invalid number ${String(raw)}`);
+  }
+  return n;
+}
+
+function mediaFieldOf(media, keys) {
+  if (!media || typeof media !== 'object') return undefined;
+  for (const key of keys) {
+    if (Object.prototype.hasOwnProperty.call(media, key) && media[key] !== undefined) {
+      return media[key];
+    }
+  }
+  return undefined;
+}
+
+function encodeMediaContext(media) {
+  const raw = media && typeof media === 'object' ? media : {};
+  let pointerCode;
+  const pointerRaw = mediaFieldOf(raw, ['pointer']);
+  if (pointerRaw === undefined) {
+    const coarse = mediaFieldOf(raw, ['pointerCoarse', 'pointer-coarse']);
+    if (coarse === true) pointerCode = MEDIA_POINTER_CODES.coarse;
+    else if (coarse === false) pointerCode = MEDIA_POINTER_CODES.fine;
+    else if (coarse === undefined) pointerCode = MEDIA_POINTER_CODES.unset;
+    else throw treeError(`encodeTree: media.pointerCoarse must be boolean, got ${String(coarse)}`);
+  } else {
+    pointerCode = mediaPointerCode(pointerRaw, 'pointer');
+  }
+  const hoverCode = mediaHoverCode(mediaFieldOf(raw, ['hover']), 'hover');
+  const anyPointerCode = mediaPointerCode(mediaFieldOf(raw, ['anyPointer', 'any-pointer']), 'anyPointer');
+  const anyHoverCode = mediaHoverCode(mediaFieldOf(raw, ['anyHover', 'any-hover']), 'anyHover');
+  const reducedRaw = mediaFieldOf(raw, [
+    'prefersReducedMotion',
+    'prefers-reduced-motion',
+    'reducedMotion',
+    'reduced-motion',
+    'preferReducedMotion',
+    'prefer-reduced-motion',
+  ]);
+  const reducedCode = mediaReducedMotionCode(reducedRaw);
+  const aspectRaw = mediaFieldOf(raw, ['aspectRatio', 'aspect-ratio']);
+  const aspectRatio = aspectRaw === undefined ? 0 : parseAspectRatioInput(aspectRaw);
+  return {
+    pointer: pointerCode,
+    hover: hoverCode,
+    anyPointer: anyPointerCode,
+    anyHover: anyHoverCode,
+    reducedMotion: reducedCode,
+    aspectRatio,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Tree collection (shared by the encoder and the facade row mapping)
+// ---------------------------------------------------------------------------
+
+/**
+ * Collect the AST1 node entries (pre-order, matching encodeTreeV2's byte
+ * layout) plus the appended pseudo-element node entries.
+ *
+ * @param {object} root
+ * @param {{pseudoElements?:string[]}} [options]
+ * @returns {{entries:Array<{node,parentIndex:number,index:number,kind:number,isElement:boolean}>,
+ *   pseudoEntries:Array<{node,originIndex:number,pseudo:string,normalizedPseudo:string,index:number}>}}
+ */
+export function collectTreeEntries(root, options = {}) {
+  if (!root || typeof root !== 'object') {
+    throw treeError('root must be an object node');
+  }
+  const opts = options && typeof options === 'object' ? options : {};
+  const globalPseudos = Array.isArray(opts.pseudoElements) && opts.pseudoElements.length > 0
+    ? opts.pseudoElements
+    : null;
+  if (globalPseudos !== null) {
+    for (const pseudo of globalPseudos) {
+      if (typeof pseudo !== 'string' || pseudo.trim() === '') {
+        throw treeError('pseudoElements entries must be non-empty strings');
+      }
+    }
+  }
+  const entries = [];
+  const visit = (node, parentIndex) => {
+    if (!node || typeof node !== 'object') {
+      throw treeError('tree nodes must be objects', { parentIndex });
+    }
+    const index = entries.length;
+    const kind = nodeKindOf(node);
+    const element = kind === KIND_ELEMENT && isElementNode(node);
+    entries.push({ node, parentIndex, index, kind, isElement: element });
+    const children = node.childNodes || [];
+    for (const child of children) visit(child, index);
+  };
+  visit(root, -1);
+  const pseudoEntries = [];
+  for (let i = 0; i < entries.length; i += 1) {
+    const entry = entries[i];
+    if (!entry.isElement) continue;
+    const node = entry.node;
+    let pseudos = null;
+    if (Array.isArray(node.__pseudoElements)) {
+      pseudos = node.__pseudoElements;
+      for (const pseudo of pseudos) {
+        if (typeof pseudo !== 'string' || pseudo.trim() === '') {
+          throw treeError('encodeTree: __pseudoElements entries must be non-empty strings');
+        }
+      }
+    } else if (globalPseudos !== null) {
+      pseudos = globalPseudos;
+    }
+    if (pseudos === null) continue;
+    for (const pseudo of pseudos) {
+      const index = entries.length + pseudoEntries.length;
+      pseudoEntries.push({
+        node,
+        originIndex: i,
+        pseudo,
+        normalizedPseudo: normalizePseudoName(pseudo),
+        index,
+      });
+    }
+  }
+  return { entries, pseudoEntries };
+}
+
+function normalizePseudoName(pseudo) {
+  let s = String(pseudo).trim();
+  if (!s) return null;
+  if (s.startsWith('::')) s = s.slice(2);
+  else if (s.startsWith(':')) s = s.slice(1);
+  const m = /^([A-Za-z_-][A-Za-z0-9_-]*)(?:\(([\s\S]*)\))?$/.exec(s);
+  if (!m) return null;
+  if (m[2] !== undefined && m[2].trim() === '') return null;
+  const args = m[2] !== undefined ? `(${m[2].trim()})` : '';
+  return `::${m[1].toLowerCase()}${args}`;
+}
+
+/** Number of AST1 nodes (normal + pseudo) encoded for `root`. */
+export function treeNodeCount(root, options = {}) {
+  const { entries, pseudoEntries } = collectTreeEntries(root, options);
+  return entries.length + pseudoEntries.length;
+}
+
+// ---------------------------------------------------------------------------
+// Encoder
+// ---------------------------------------------------------------------------
+
+/**
+ * Encode a resolver virtual tree into AST1 bytes (header v2 blocks + nodes).
+ *
+ * @param {object} root
+ * @param {object} [options]
+ * @param {{width?:number,height?:number}} [options.viewport]
+ * @param {number} [options.defaultFontSize]
+ * @param {boolean} [options.uaDefaults]
+ * @param {0|1} [options.schemaRev]
+ * @param {{top?:number,right?:number,bottom?:number,left?:number}|number[]} [options.safeAreaInsets]
+ * @param {object} [options.media] media-context input (M248 grammar)
+ * @param {*} [options.pseudoStates] global or per-node pseudo-state source
+ * @param {*} [options.globalPseudoStates] alias for a global pseudo-state source
+ * @param {*} [options.nodePseudoStates] per-node pseudo-state source
+ * @param {string[]} [options.pseudoElements] rule-derived pseudo-element names
+ * @returns {Uint8Array}
+ */
+export function encodeTreeV2(root, options = {}) {
+  const opts = options && typeof options === 'object' ? options : {};
+  const viewport = opts.viewport || { width: 0, height: 0 };
+  const defaultFontSize = opts.defaultFontSize === undefined ? 16 : opts.defaultFontSize;
+  const schemaRev = opts.schemaRev === undefined ? 0 : opts.schemaRev;
+  if (schemaRev !== 0 && schemaRev !== 1) {
+    throw treeError('schemaRev must be 0 or 1', { schemaRev: opts.schemaRev });
+  }
+  let safeArea = null;
+  if (opts.safeAreaInsets !== undefined && opts.safeAreaInsets !== null) {
+    const raw = opts.safeAreaInsets;
+    const readInset = (key, index) => {
+      const value = Array.isArray(raw) ? raw[index] : raw[key];
+      if (value === undefined) return 0;
+      const numeric = Number(value);
+      if (!Number.isFinite(numeric)) {
+        throw treeError(`safeAreaInsets.${key} must be finite`, { key, value });
+      }
+      return numeric > 0 ? numeric : 0;
+    };
+    safeArea = [readInset('top', 0), readInset('right', 1), readInset('bottom', 2), readInset('left', 3)];
+  }
+  const hasMediaOption = opts.media !== undefined && opts.media !== null;
+  const pseudoRaw = opts.pseudoStates !== undefined ? opts.pseudoStates : opts.globalPseudoStates;
+  let globalPseudoRaw = null;
+  let nodePseudoSource = null;
+  if (pseudoRaw !== undefined && pseudoRaw !== null) {
+    if (isGlobalPseudoShape(pseudoRaw)) globalPseudoRaw = pseudoRaw;
+    else nodePseudoSource = pseudoRaw;
+  }
+  if (opts.nodePseudoStates !== undefined && opts.nodePseudoStates !== null) {
+    nodePseudoSource = opts.nodePseudoStates;
+  }
+  const hasGlobalPseudoOption = globalPseudoRaw !== null;
+  // An explicit pseudoStates source replaces the per-node default store
+  // (`__pseudoStates` / `_pseudo`) exactly like the JS resolver's
+  // `_prepareContext`: a global source applies to every node, a node-aware
+  // source is queried per node, and `_pseudo` is never OR-ed on top.
+  const hasExplicitPseudoSource = hasGlobalPseudoOption || nodePseudoSource !== null;
+  let mediaBlock = null;
+  if (hasMediaOption || hasGlobalPseudoOption) {
+    if (hasMediaOption && (typeof opts.media !== 'object' || Array.isArray(opts.media))) {
+      throw treeError('encodeTree: media must be a plain object');
+    }
+    const encoded = encodeMediaContext(opts.media);
+    const pseudoBits = hasGlobalPseudoOption
+      ? globalPseudoBitsOf(globalPseudoRaw, opts.pseudoStates !== undefined ? 'pseudoStates' : 'globalPseudoStates')
+      : 0;
+    mediaBlock = {
+      pointer: encoded.pointer,
+      hover: encoded.hover,
+      anyPointer: encoded.anyPointer,
+      anyHover: encoded.anyHover,
+      reducedMotion: encoded.reducedMotion,
+      pseudoBits,
+      aspectRatio: encoded.aspectRatio,
+    };
+  }
+  const flags = (opts.uaDefaults === false ? 0 : TREE_FLAG_UA_DEFAULTS)
+    | (schemaRev === 1 ? TREE_FLAG_SCHEMA_REV1 : 0)
+    | (safeArea !== null ? TREE_FLAG_SAFE_AREA_INSETS : 0)
+    | (mediaBlock !== null ? TREE_FLAG_MEDIA_CONTEXT : 0);
+  const { entries, pseudoEntries } = collectTreeEntries(root, opts);
+  const writer = new ByteWriter(64 + (entries.length + pseudoEntries.length) * 64);
+  writer.ascii(TREE_MAGIC);
+  writer.u32(TREE_VERSION);
+  writer.u32(entries.length + pseudoEntries.length);
+  writer.f64(viewport.width || 0);
+  writer.f64(viewport.height || 0);
+  writer.f64(defaultFontSize);
+  writer.u32(flags);
+  if (safeArea !== null) {
+    for (const inset of safeArea) writer.f64(inset);
+  }
+  if (mediaBlock !== null) {
+    writer.u32(mediaBlock.pointer);
+    writer.u32(mediaBlock.hover);
+    writer.u32(mediaBlock.anyPointer);
+    writer.u32(mediaBlock.anyHover);
+    writer.u32(mediaBlock.reducedMotion);
+    writer.u32(mediaBlock.pseudoBits);
+    writer.f64(mediaBlock.aspectRatio);
+  }
+  for (const entry of entries) {
+    const { node, parentIndex, kind, isElement } = entry;
+    writer.i32(parentIndex);
+    writer.u8(kind);
+    let nodeFlags = 0;
+    if (isElement) {
+      if (node.disabled === true) nodeFlags |= 1;
+      if (node.checked === true) nodeFlags |= 2;
+    }
+    const text = nodeTextOf(node);
+    const hasChildren = Array.isArray(node.childNodes) && node.childNodes.length > 0;
+    if (kind === KIND_TEXT) {
+      if (text.length > 0) nodeFlags |= 4;
+    } else if (!hasChildren && text.length > 0) {
+      nodeFlags |= 4;
+    }
+    writer.u32(nodeFlags);
+    let pseudoBits = 0;
+    if (nodePseudoSource !== null) {
+      pseudoBits = pseudoBitsFromNames(resolvePseudoStates(nodePseudoSource, node), false, 'nodePseudoStates');
+    } else if (isElement && !hasExplicitPseudoSource) {
+      // Default per-node source: test-harness `__pseudoStates` fixtures or the
+      // production VirtualDocument `_pseudo` Set. An explicit pseudoStates
+      // source replaces the node-level store, matching the JS resolver.
+      const names = defaultNodePseudoNames(node);
+      if (names !== null) pseudoBits = pseudoBitsFromNames(names, false, 'pseudoStates');
+    }
+    writer.u32(pseudoBits);
+    writer.string(typeof node.tagName === 'string' ? node.tagName : '');
+    writer.string(typeof node.id === 'string' ? node.id : '');
+    writer.string(typeof node.className === 'string' ? node.className : '');
+    const attrEntries = readAttributeEntries(node);
+    writer.u32(attrEntries.length);
+    for (const [key, value] of attrEntries) {
+      writer.string(key);
+      writer.string(value);
+    }
+    const inline = collectInlineDeclarations(node);
+    writer.u32(inline.length);
+    for (const [prop, value, important] of inline) {
+      writer.string(prop);
+      writer.string(value);
+      writer.u8(important ? 1 : 0);
+    }
+  }
+  for (const pseudo of pseudoEntries) {
+    writer.i32(pseudo.originIndex);
+    writer.u8(KIND_PSEUDO);
+    writer.u32(0);
+    writer.u32(0);
+    writer.string('');
+    writer.string('');
+    writer.string('');
+    writer.u32(0);
+    writer.u32(0);
+    writer.string(pseudo.pseudo);
+  }
+  return writer.toUint8Array();
+}
