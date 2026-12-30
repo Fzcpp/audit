@@ -1411,3 +1411,51 @@ pub extern "C" fn air_render_bg_geometry_ptr(handle: u32) -> *const f32 {
 pub extern "C" fn air_render_bg_geometry_stride_floats() -> u32 {
     crate::BG_GEOMETRY_STRIDE_FLOATS as u32
 }
+
+// ---- Render ABI v11 COMP-1a per-step filter-matrix table (M478) ----
+//
+// Compiled only under Cargo feature `abi-v11 = ["abi-v10"]` (default off):
+// the v1 (43/46), abi-v2 (52/55), abi-v3 (55/58), abi-v4 (68/71), abi-v5
+// (73/76), abi-v6 (77/80), abi-v7 (80/83), abi-v8 (82/85), abi-v9 (85/88) and
+// abi-v10 (88/91) artifacts stay unchanged; abi-v11 adds 3 exports (91
+// functions / 94 exports).
+
+/// Per-step filter-matrix table row count (each row is
+/// `FILTER_STEP_MATRIX_STRIDE_FLOATS` = 16 f32 words, one row per filter-step
+/// descriptor row in the same order; feature `abi-v11`).
+#[cfg(feature = "abi-v11")]
+#[no_mangle]
+pub extern "C" fn air_render_filter_step_matrix_count(handle: u32) -> u32 {
+    read_session(handle, |s| {
+        (s.filter_step_matrices.len() / crate::FILTER_STEP_MATRIX_STRIDE_FLOATS) as u32
+    })
+    .unwrap_or(0)
+}
+
+/// Per-step filter-matrix table payload pointer (f32; gate on
+/// `air_render_filter_step_matrix_count`; valid until the next mutating call
+/// on the session).
+#[cfg(feature = "abi-v11")]
+#[no_mangle]
+pub extern "C" fn air_render_filter_step_matrix_ptr(handle: u32) -> *const f32 {
+    SESSIONS.with(|cell| {
+        let table = cell.borrow();
+        if handle == 0 {
+            return std::ptr::null();
+        }
+        match table
+            .get((handle - 1) as usize)
+            .and_then(|slot| slot.as_ref())
+        {
+            Some(session) => session.filter_step_matrices.as_ptr(),
+            None => std::ptr::null(),
+        }
+    })
+}
+
+/// Per-step filter-matrix table row stride in f32 words (16).
+#[cfg(feature = "abi-v11")]
+#[no_mangle]
+pub extern "C" fn air_render_filter_step_matrix_stride_floats() -> u32 {
+    crate::FILTER_STEP_MATRIX_STRIDE_FLOATS as u32
+}

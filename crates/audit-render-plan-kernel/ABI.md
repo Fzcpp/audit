@@ -3841,3 +3841,133 @@ JS suite (not committed, no new wasm dist added): **423,072 B**, 0 imports,
 with `--offline --locked --release --target wasm32-unknown-unknown --features
 abi-v10` from this tree. Size / sha are provenance only — no exact pin is
 asserted by tests (M429 policy).
+
+## ABI v11 — COMP-1a per-step filter-matrix table (Cargo feature `abi-v11`, M478)
+
+Compiled only under Cargo feature `abi-v11 = ["abi-v10"]` (default off). The
+v1 (43/46), abi-v2 (52/55), abi-v3 (55/58), abi-v4 (68/71), abi-v5 (73/76),
+abi-v6 (77/80), abi-v7 (80/83), abi-v8 (82/85), abi-v9 (85/88) and abi-v10
+(88/91) artifacts stay unchanged in behavior; `abi-v11` adds 3 exports (91
+functions / 94 exports). Every existing table stride / offset is untouched
+(item 72, instance 44, batch 8, bg-layer-info 12, filter-state 8, filter-step
+4, filter-function 12, filter-matrix 20, group 12, clip-refbox 16, image-item
+12, bg-geometry 24), and `air_render_abi_version` stays 3.
+
+Alongside the 4-float filter-step table (`[itemIndex, stepIndex, kind, value]`)
+the kernel now emits one 16-float row per resolved colour-matrix filter step
+holding that step's own 3x3 colour matrix + 3-element offset, so the consumer
+no longer needs to re-run JS `filterMatrixFor`
+(`src/air-composite/filters.mjs`) per step to build `item.filterState.steps`
+matrices.
+
+### New exports (3)
+
+| Export | Signature | Contract |
+| --- | --- | --- |
+| `air_render_filter_step_matrix_count` | `(handle: u32) -> u32` | Number of per-step matrix rows; equals `air_render_filter_step_count` (one row per filter-step descriptor row, same order). |
+| `air_render_filter_step_matrix_ptr` | `(handle: u32) -> *const f32` | f32 pointer to the per-step matrix table (gate on `air_render_filter_step_matrix_count`; valid until the next mutating call; null for invalid handles). |
+| `air_render_filter_step_matrix_stride_floats` | `() -> u32` | Row stride = 16 f32 words (64 B). |
+
+#### Per-step filter matrix row (stride 16 f32 words)
+
+| Word | Field | Meaning |
+| --- | --- | --- |
+| 0 | `itemIndex` | Emitted filter item row index (same as the filter-step row word 0) |
+| 1 | `stepIndex` | 0-based step index within the item (same as the filter-step row word 1) |
+| 2..10 | `matrix` | That single step's 3x3 colour matrix, row-major (`m00,m01,m02,m10,m11,m12,m20,m21,m22`) |
+| 11..13 | `offset` | That single step's 3-element offset (`o0,o1,o2`) |
+| 14..15 | reserved | 0 (`FILTER_STEP_MATRIX_RESERVED_FLOATS = 2`) |
+
+### Math and f32 / f64 parity bound
+
+Each row's matrix + offset is `side_tables::filter_step_matrix(kind, value)` —
+the exact same `f64` formulas as JS `filterMatrixFor`
+(`src/air-composite/filters.mjs`): brightness/contrast/saturate use
+`max(0, value)` (unclamped above 1), grayscale/sepia/invert use `clamp01`,
+hue-rotate uses `deg * PI / 180` with `cos`/`sin`, contrast
+`o = 0.5 - 0.5v`, invert `a = 1 - 2p` / offset `p`. `state.steps` only holds
+the kept colour-matrix steps (`<= FILTER_MAX_OPS = 8`, chain order); a step
+kind without a colour matrix (never produced by `resolve_ust1_filter_state`)
+would keep the row count aligned with the filter-step table using the
+identity matrix + zero offset.
+
+The result is computed in `f64` and rounded once to `f32` when stored. Parity
+bound versus the JS `f64` oracle is identical to abi-v9: each stored entry is
+the round-to-nearest `f32` of the `f64` value, so the relative error is
+`<= 2^-24` (~5.96e-8) and the absolute error is `<= 2^-24 * |x|` (for filter
+matrix / offset entries `<= 4`, `<= 2.4e-7`). The only additional divergence
+source is the platform libm vs V8 `sin`/`cos` last-ulp difference in
+`hue-rotate` before the single `f32` rounding. The JS parity test asserts
+matrix / offset entries within `1e-6` absolute against `filterMatrixFor` and
+the JS render-plan `item.filterState.steps[].matrix/offset`; `itemIndex` /
+`stepIndex` are exact and reserved words are 0. No `f64` output variant is
+emitted — the `f32` table is within the documented bound.
+
+### Export surface / embedding under `abi-v11`
+
+`core_embed::EXPORT_FUNCTION_COUNT` = 91, `WASM_EXPORT_COUNT` = 94,
+`EXPORT_FUNCTION_NAMES` / `export_symbols()` include the 3 new names sorted;
+cfg splits are 43/46 (default), 52/55 (`abi-v2` only), 55/58 (`abi-v3`
+without `abi-v4`), 68/71 (`abi-v4` without `abi-v5`), 73/76 (`abi-v5`
+without `abi-v6`), 77/80 (`abi-v6` without `abi-v7`), 80/83 (`abi-v7`
+without `abi-v8`), 82/85 (`abi-v8` without `abi-v9`), 85/88 (`abi-v9`
+without `abi-v10`), 88/91 (`abi-v10` without `abi-v11`), 91/94 (`abi-v11`).
+`crates/audit-core` is NOT touched by M478: enabling
+`audit-render-plan-kernel/abi-v11` in a core profile and updating the pinned
+core export tables / dist rebuild is a follow-up.
+
+### Build / test (M478)
+
+```bash
+cargo test --offline --locked --manifest-path crates/audit-render-plan-kernel/Cargo.toml
+cargo test --offline --locked --features abi-v11 --manifest-path crates/audit-render-plan-kernel/Cargo.toml --test abi_v11
+cargo build --offline --locked --release --target wasm32-unknown-unknown --features abi-v11 \
+  --manifest-path crates/audit-render-plan-kernel/Cargo.toml
+mkdir -p out/abi-v11 && cp crates/audit-render-plan-kernel/target/wasm32-unknown-unknown/release/audit_render_plan_kernel.wasm out/abi-v11/
+node --test test/air-render-plan-kernel/abi-v11-filter-step-matrix.test.mjs
+```
+
+M478 coverage: Rust `tests/abi_v11.rs` (5 tests): export surface / stride /
+offset probes (91/94, stride 16, existing strides 4/8/12/20/24/72/44/8, invalid
+handles); per-kind parity of emitted rows against `filter_step_matrix` for
+every colour-matrix kind (brightness, contrast, grayscale, saturate, sepia,
+invert, hue-rotate + two-step chain) with the f32 parity bound
+(`<= 2.4e-7` abs, `<= 2^-24` rel); truncated chain emits only the 8 kept
+colour steps with contiguous step indices and zero reserved words; empty /
+identity-only tables emit no rows; failed builds (NaN viewport, dangling
+filter ref) clear the step-matrix table. JS
+`test/air-render-plan-kernel/abi-v11-filter-step-matrix.test.mjs` (3 tests,
+skips unless `out/abi-v11/audit_render_plan_kernel.wasm` is built): 91/94
+export surface + stride 16 + 0 imports; per-step parity against JS
+`filterMatrixFor` within `1e-6` with contiguous step indices and reserved
+zeros; empty / failed-build clearing. `helpers.mjs` `runKernelTables` gains
+`filterStepMatrixCount` / `filterStepMatrices` / `filterStepMatrixStride`
+readback. Adapter
+`test/air-runtime/render-plan-core-filter-step-matrix.test.mjs` (6 tests):
+feature detection (partial surface / non-function / stride mismatch /
+STRIDE_PROBE_FAILED / non-enumerable `describe()` field); lower cores stay
+off and keep the JS `filterMatrixFor` re-derive path; synthetic abi-v11 core
+rows decode into `item.filterState.steps` within `1e-6` with other descriptor
+fields exact; kernel-authored step matrix lands verbatim; malformed tables
+fail closed (count, itemIndex, stepIndex, reserved, non-finite matrix/offset,
+null pointer); optional standalone abi-v11 kernel behind synthetic Core ABI 4
+probes. Pre-existing base failures (unchanged by M478, present under any
+higher feature): `tests/abi_v2.rs js_encoded_ust1_fixture_decodes_and_resolves`
+(`ust1-non-canonical-field-mask`) and the lower-profile export-count arms in
+`tests/abi_v5.rs` / `abi_v6.rs` / `abi_v7.rs` / `abi_v8.rs`.
+
+### Provenance (M478, 2026-12-31)
+
+Committed feature-off `dist/audit_render_plan_kernel.wasm` is NOT rebuilt by
+M478 (all new code is `cfg(feature = "abi-v11")`): stays **165,908 B**, sha256
+`8d1b4e4f0caeb751f4e91f195dccd8268a2a5f006184048038e87bb4c236b597`, 0
+imports, 46 exports. A feature-off release rebuild from this tree for sanity
+check measured 165,908 B / 46 exports / 0 imports (sha256
+`acfba4c9c3fcc913b9e6e681888d30089cfa7be9c22b8d4e0ac0afb81ee5098b`, differing
+only by the embedded worktree path). The `abi-v11` feature-on artifact built
+for the JS suite (not committed, no new wasm dist added): **424,527 B**, 0
+imports, 94 exports (91 functions), sha256
+`714cf514997947f4f5d124a0c17f8436a64f56df5cede982369e3c020df8ef45`, built
+with `--offline --locked --release --target wasm32-unknown-unknown --features
+abi-v11` from this tree. Size / sha are provenance only — no exact pin is
+asserted by tests (M429 policy).

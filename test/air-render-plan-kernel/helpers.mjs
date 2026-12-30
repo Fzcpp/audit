@@ -1425,6 +1425,18 @@ export function runKernelTables(kernel, viewport, tables, options = {}) {
       filterMatrices = new Float32Array(e.memory.buffer, p, filterMatrixCount * filterMatrixStride).slice();
     }
   }
+  // M478 abi-v11 per-step filter matrix table (present only under abi-v11).
+  let filterStepMatrixCount = 0;
+  let filterStepMatrices = new Float32Array(0);
+  let filterStepMatrixStride = 0;
+  if (typeof e.air_render_filter_step_matrix_count === 'function') {
+    filterStepMatrixCount = e.air_render_filter_step_matrix_count(handle);
+    filterStepMatrixStride = e.air_render_filter_step_matrix_stride_floats();
+    if (filterStepMatrixCount > 0) {
+      const p = e.air_render_filter_step_matrix_ptr(handle);
+      filterStepMatrices = new Float32Array(e.memory.buffer, p, filterStepMatrixCount * filterStepMatrixStride).slice();
+    }
+  }
   // M378 abi-v6 background-layer info table (present only under abi-v6).
   let bgLayerInfoCount = 0;
   let bgLayerInfo = new Float32Array(0);
@@ -1520,6 +1532,9 @@ export function runKernelTables(kernel, viewport, tables, options = {}) {
     filterMatrixCount,
     filterMatrices,
     filterMatrixStride,
+    filterStepMatrixCount,
+    filterStepMatrices,
+    filterStepMatrixStride,
     planVersion: e.air_render_plan_version(handle),
     lastStatus: e.air_render_last_status(handle),
     unsupportedFeature: e.air_render_unsupported_feature(handle),

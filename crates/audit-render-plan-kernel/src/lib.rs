@@ -204,6 +204,21 @@
 //! sizeKind, repeatX, repeatY, clip, origin, flags, tileRect x/y/w/h,
 //! areaRect x/y/w/h, imageRect x/y/w/h]`). Existing table strides / offsets
 //! are untouched and `air_render_abi_version` stays 3.
+//!
+//! Cargo feature `abi-v11 = ["abi-v10"]` (default off, M478 COMP-1a) adds the
+//! per-step filter-matrix table (91 functions / 94 exports with `abi-v11` on;
+//! the 43/46, 52/55, 55/58, 68/71, 73/76, 77/80, 80/83, 82/85, 85/88 and
+//! 88/91 lower-profile surfaces stay unchanged): alongside the 4-float
+//! filter-step table (`[itemIndex, stepIndex, kind, value]`) the kernel emits
+//! one 16-float row per resolved colour-matrix filter step with that step's
+//! own 3x3 colour matrix + 3-element offset (computed with the same f64
+//! `filter_step_matrix` math as JS `filterMatrixFor`,
+//! `src/air-composite/filters.mjs`): `[itemIndex, stepIndex, matrix 9,
+//! offset 3, reserved x2]`, exposed through
+//! `air_render_filter_step_matrix_count` / `_ptr` / `_stride_floats`. Rows
+//! are in the same order as the filter-step table (one row per step row, same
+//! `itemIndex` / `stepIndex`). Existing table strides / offsets are untouched
+//! and `air_render_abi_version` stays 3.
 
 pub mod core_embed;
 pub mod gradient;
@@ -626,6 +641,20 @@ pub const FILTER_MATRIX_OFF_BLUR_PX: usize = 14;
 pub const FILTER_MATRIX_OFF_FLAGS: usize = 15;
 pub const FILTER_MATRIX_OFF_RESERVED: usize = 16;
 pub const FILTER_MATRIX_RESERVED_FLOATS: usize = 4;
+
+/// Per-step filter matrix table row stride in f32 words (64 B, feature
+/// `abi-v11`): `[itemIndex, stepIndex, matrix 9 (row-major 3x3), offset 3,
+/// reserved x2]`. One row per filter-step descriptor row (same order, same
+/// `itemIndex` / `stepIndex`). `matrix` / `offset` are that single step's
+/// colour transform (`filter_step_matrix`, the f64 `filterMatrixFor` math,
+/// rounded once to f32); reserved words are 0.
+pub const FILTER_STEP_MATRIX_STRIDE_FLOATS: usize = 16;
+pub const FILTER_STEP_MATRIX_OFF_ITEM_INDEX: usize = 0;
+pub const FILTER_STEP_MATRIX_OFF_STEP_INDEX: usize = 1;
+pub const FILTER_STEP_MATRIX_OFF_MATRIX: usize = 2;
+pub const FILTER_STEP_MATRIX_OFF_OFFSET: usize = 11;
+pub const FILTER_STEP_MATRIX_OFF_RESERVED: usize = 14;
+pub const FILTER_STEP_MATRIX_RESERVED_FLOATS: usize = 2;
 
 /// M268 S2c item word 70 text metadata bitfield (see `ITEM_OFF_TEXT_META`).
 pub const TEXT_META_SELECTED: u32 = 1 << 0;

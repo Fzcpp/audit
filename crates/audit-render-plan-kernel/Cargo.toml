@@ -46,6 +46,14 @@ abi-v9 = ["abi-v8"]
 # context / viewport) and exposes the per-tile rows through
 # `air_render_bg_geometry_count` / `_ptr` / `_stride_floats` (stride 24 f32).
 abi-v10 = ["abi-v9"]
+# M478 COMP-1a: per-step filter-matrix table on top of the abi-v10 surface
+# (91 functions / 94 exports with abi-v11 on; lower-profile surfaces stay
+# unchanged): alongside the 4-float filter-step table the kernel emits one
+# 16-float row per resolved colour-matrix filter step holding the step's own
+# 3x3 colour matrix + 3 offset (same f64 `filter_step_matrix` math as JS
+# `filterMatrixFor`) and exposes it through
+# `air_render_filter_step_matrix_count` / `_ptr` / `_stride_floats`.
+abi-v11 = ["abi-v10"]
 
 [dependencies]
 audit-arena = { path = "../audit-arena" }

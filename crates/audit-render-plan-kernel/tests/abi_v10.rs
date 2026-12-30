@@ -368,8 +368,16 @@ fn export_surface_and_stride_probes() {
     assert_eq!(BG_GEOMETRY_OFF_AREA_RECT, 16);
     assert_eq!(BG_GEOMETRY_OFF_IMAGE_RECT, 20);
     assert_eq!(BG_GEOMETRY_OFF_IMAGE_RECT + 4, BG_GEOMETRY_STRIDE_FLOATS);
-    assert_eq!(kernel::core_embed::EXPORT_FUNCTION_COUNT, 88);
-    assert_eq!(kernel::core_embed::WASM_EXPORT_COUNT, 91);
+    #[cfg(not(feature = "abi-v11"))]
+    {
+        assert_eq!(kernel::core_embed::EXPORT_FUNCTION_COUNT, 88);
+        assert_eq!(kernel::core_embed::WASM_EXPORT_COUNT, 91);
+    }
+    #[cfg(feature = "abi-v11")]
+    {
+        assert_eq!(kernel::core_embed::EXPORT_FUNCTION_COUNT, 91);
+        assert_eq!(kernel::core_embed::WASM_EXPORT_COUNT, 94);
+    }
     assert_eq!(kernel::core_embed::V1_EXPORT_FUNCTION_NAMES.len(), 43);
     for added in [
         "air_render_bg_geometry_count",

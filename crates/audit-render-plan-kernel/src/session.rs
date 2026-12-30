@@ -122,6 +122,11 @@ pub struct RenderSession {
     /// descriptor row.
     #[cfg(feature = "abi-v9")]
     pub filter_matrices: Vec<f32>,
+    /// Per-step filter matrix rows (stride `FILTER_STEP_MATRIX_STRIDE_FLOATS`
+    /// = 16, feature `abi-v11`): one colour matrix + offset row per
+    /// filter-step descriptor row (same order and `itemIndex` / `stepIndex`).
+    #[cfg(feature = "abi-v11")]
+    pub filter_step_matrices: Vec<f32>,
     /// Staged S2d resource rows (stride `s2d::RESOURCE_STRIDE_U32` = 16 u32
     /// words) as passed to `air_render_set_resources` (feature `abi-v5`);
     /// validated on staging and re-validated at build.
@@ -229,6 +234,8 @@ impl RenderSession {
             filter_functions: Vec::new(),
             #[cfg(feature = "abi-v9")]
             filter_matrices: Vec::new(),
+            #[cfg(feature = "abi-v11")]
+            filter_step_matrices: Vec::new(),
             #[cfg(feature = "abi-v5")]
             resources: Vec::new(),
             #[cfg(feature = "abi-v5")]
@@ -501,6 +508,10 @@ impl RenderSession {
         {
             self.filter_matrices.clear();
         }
+        #[cfg(feature = "abi-v11")]
+        {
+            self.filter_step_matrices.clear();
+        }
         #[cfg(feature = "abi-v5")]
         {
             self.image_items.clear();
@@ -657,6 +668,8 @@ impl RenderSession {
         let filter_functions = output.filter_functions;
         #[cfg(feature = "abi-v9")]
         let filter_matrices = output.filter_matrices;
+        #[cfg(feature = "abi-v11")]
+        let filter_step_matrices = output.filter_step_matrices;
         #[cfg(feature = "abi-v5")]
         let image_items = output.image_items;
         #[cfg(feature = "abi-v6")]
@@ -747,6 +760,10 @@ impl RenderSession {
         #[cfg(feature = "abi-v9")]
         {
             self.filter_matrices = filter_matrices;
+        }
+        #[cfg(feature = "abi-v11")]
+        {
+            self.filter_step_matrices = filter_step_matrices;
         }
         #[cfg(feature = "abi-v5")]
         {
