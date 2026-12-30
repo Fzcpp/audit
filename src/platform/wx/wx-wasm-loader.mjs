@@ -30,8 +30,10 @@
 //   family profile 优先加载统一核心 audit_core.wasm（plain），宿主无法实例化时
 //   回退 .wasm.br 孪生一次；导出/ABI（air_core_abi_version 为 4 或 5、
 //   air_core_capabilities 携带该 ABI 的已知掩码与必需 CAP 位）校验失败绝不重试
-//   掩盖，双缺失抛 WX_WASM_CORE_UNAVAILABLE。默认核心产物仍为 ABI v4 dist-v4
-//   （tools/wx-build/build-wx.mjs stage dist-v4；web boot 默认同源；M418 不翻默认）。M329 规范
+//   掩盖，双缺失抛 WX_WASM_CORE_UNAVAILABLE。默认核心产物为 ABI v5 dist-v5
+//   （M446 翻转：tools/wx-build/build-wx.mjs stage dist-v5；web boot 默认
+//   src/air-web-boot/resources.mjs CORE_WASM_REL 同源；ABI v4 dist-v4 仍被
+//   接受为候选）。M329 规范
 //   包路径规则：只有规范统一核心 audit-wasm/audit_core.wasm[.br] 可加载，显式
 //   packagePath/brPackagePath 亦须归一化落在这两个规范路径内，其余任意 wasm
 //   路径在触碰宿主前 fail-closed 拒绝（不再维护按旧独立布局/字体 shaper 文件名
@@ -58,13 +60,15 @@ export const WX_WASM_ERROR_CODES = Object.freeze({
 });
 
 export const WX_WASM_CORE_PROFILE = 'audit-core';
-// M256/M367/M375/M386/M418: the unified core loader accepts core ABI 4 and
-// ABI 5 (candidate [4, 5]) selected by the core's own air_core_abi_version()
-// probe; the default staged artifact stays the committed ABI v4 dist-v4 pair
-// (crates/audit-core/dist-v4/audit_core.wasm) — M418 does not flip the default.
-// The default wx build (tools/wx-build/build-wx.mjs) stages the committed ABI
-// v4 core and imports the ABI v4 exported constants below; the web boot
-// default (src/air-web-boot/resources.mjs CORE_WASM_REL) points at dist-v4 too.
+// M256/M367/M375/M386/M418/M446: the unified core loader accepts core ABI 4
+// and ABI 5 (candidate [4, 5]) selected by the core's own
+// air_core_abi_version() probe; since M446 the default staged artifact is the
+// committed ABI v5 dist-v5 pair (crates/audit-core/dist-v5/audit_core.wasm).
+// The default wx build (tools/wx-build/build-wx.mjs) stages dist-v5 and the
+// web boot default (src/air-web-boot/resources.mjs CORE_WASM_REL) points at
+// dist-v5 too; build-wx imports both the v4 and v5 pins below (the unsuffixed
+// ABI v4 constants remain the v4 pins and the *_V4 aliases). ABI 4 dist-v4 is
+// still an accepted candidate.
 // v4: 194 required exports (191 namespace functions + 2 core ABI + memory),
 // 196 allowed names (191 namespace + 2 core ABI + memory + __data_end/__heap_base);
 // caps known mask 0x7ffe, required 0x711e. v5 (M396/M442): 231 required / 233
@@ -89,12 +93,13 @@ export const WX_WASM_CORE_CAPABILITY_BITS = Object.freeze({
   RENDER_FILTERS_GROUPS: 0x2000,
   RENDER_RESOURCES: 0x4000,
 });
-// Capability bits the wx boot stack relies on (ABI v4): layout + style +
+// Capability bits the wx boot stack relies on under ABI v4: layout + style +
 // render-plan + font namespaces plus CAP_HIT_TEST, CAP_ARENA_HANDOFF (0x1000)
 // carrying the 7 air_arena_* registry exports + 9 kernel handoff segment
 // exports, and the two ABI v4 render feature bits CAP_RENDER_FILTERS_GROUPS
 // (0x2000) + CAP_RENDER_RESOURCES (0x4000). Missing any of them fails closed
-// (see verifyCoreWasmAbi); bit 0 reserved and bits 15..31 unknown fail closed.
+// (see verifyCoreWasmAbi); under the ABI v4 contract bit 0 is reserved and
+// bits 15..31 are unknown (the ABI v5 contract below adds bits 15..23).
 export const WX_WASM_CORE_REQUIRED_CAPABILITY_MASK = WX_WASM_CORE_CAPABILITY_BITS.LAYOUT
   | WX_WASM_CORE_CAPABILITY_BITS.STYLE
   | WX_WASM_CORE_CAPABILITY_BITS.RENDER_PLAN
@@ -115,8 +120,8 @@ export const WX_WASM_CORE_REQUIRED_CAPABILITY_MASK_V4 = WX_WASM_CORE_REQUIRED_CA
 // = 230 functions + memory + __data_end/__heap_base; 231 required = 228
 // namespace functions + 2 core ABI + memory; caps known/required 0xfffffe).
 // The wx loader accepts ABI 4 and ABI 5 cores (candidate [4, 5]) selected by
-// the core's own air_core_abi_version() probe; the default staged artifact
-// stays the committed ABI v4 dist-v4 pair (no default flip in this mission).
+// the core's own air_core_abi_version() probe; since M446 the default staged
+// artifact is the committed ABI v5 dist-v5 pair (crates/audit-core/dist-v5/audit_core.wasm).
 export const WX_WASM_CORE_ABI_VERSION_V5 = 5;
 export const WX_WASM_CORE_CAPABILITY_MASK_V5 = 0xfffffe;
 export const WX_WASM_CORE_CAPABILITY_BITS_V5 = Object.freeze({
@@ -184,8 +189,9 @@ export class WxWasmLoaderError extends Error {
   }
 }
 
-// 统一 audit-core ABI v4（P6 persistent core，crates/audit-core/dist-v4/audit_core.wasm）
-// 导出契约（M386 起唯一接受）：八个命名空间共 191 个必需函数导出（44
+// 统一 audit-core ABI v4 基面（P6 persistent core，crates/audit-core/dist-v4/audit_core.wasm；
+// M418 起与 ABI v5 一起被接受，M446 起默认核心为 ABI v5 dist-v5）导出契约：
+// 八个命名空间共 191 个必需函数导出（44
 // air_layout_* + 20 air_style_* + 73 air_render_*（55 v3 + 13 S2e filters/groups
 // + 5 S2d resources/image-item）+ 15 fs_* + 11 air_hit_* + 9 air_svg_* +
 // 12 air_anim_* + 7 air_arena_*），加 air_core_abi_version / air_core_capabilities
@@ -1129,7 +1135,7 @@ export function verifyCoreWasmAbi(exportsObj, label = 'audit-core') {
 // Every non-canonical package path fails closed with
 // WX_WASM_NON_CANONICAL_CORE_PATH before any instantiate attempt.
 // `options.expectedExports` is rejected: the unified core is pinned to the
-// strict audit-core ABI v4 profile (no widening).
+// strict audit-core ABI 4/5 profiles (no widening).
 // Success result: instantiateWxWasm result plus `corePath`, `coreBrFallback`,
 // `attemptedPaths`, `coreAbiVersion`, `capabilities`.
 export async function loadWxCoreWasm(options = {}) {
@@ -1191,7 +1197,7 @@ export async function loadWxCoreWasm(options = {}) {
         { phase: 'core-load', path: candidatePath },
       );
     }
-    // Idempotent re-validation: injected loaders get the same strict ABI v4
+    // Idempotent re-validation: injected loaders get the same strict ABI 4/5
     // check as instantiateWxWasm(path, { profile: 'audit-core' }).
     const validated = validateWasmExports(exportsObj, { profile: WX_WASM_CORE_PROFILE });
     const abi = verifyCoreWasmAbi(validated, candidatePath);

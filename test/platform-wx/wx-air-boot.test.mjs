@@ -835,7 +835,7 @@ test('hygiene: wx-air-boot source is pure ESM, LF-only, zero legacy-chain tokens
     '../../air-web-boot/layout.mjs',
   ]);
   assert.equal(/\bimport\s*\(/.test(source), false, 'no dynamic import');
-  assert.equal(source.includes('selectCoreNamespaceExports'), false, 'must not project the layout namespace; assembly receives the full v3 core exports');
+  assert.equal(source.includes('selectCoreNamespaceExports'), false, 'must not project the layout namespace; assembly receives the full validated core exports');
   assert.equal(source.includes('AUDIT_CORE_LAYOUT_EXPORTS'), false, 'no layout namespace projection list');
   // M336: byte fallback / loader passthrough retirement + single core provenance.
   for (const retired of [
@@ -882,7 +882,7 @@ test('options.html boots on one VirtualDocument with real AirFontShaper/provider
     // (shared exports -> createWxFontShaper({ coreExports })) and layout.
     assert.equal(boot.shaper instanceof AirFontShaper, true);
     assert.equal(boot.assembly.shaper, boot.shaper);
-    // M265: full validated v3 core exports go straight to the canonical
+    // M265: full validated core exports go straight to the canonical
     // adapters (no namespace projections); both re-probe the core contract.
     assert.equal(boot.shaper.adapter.mode, 'unified-core');
     assert.equal(boot.shaper.adapter.coreAbiVersion, 4);

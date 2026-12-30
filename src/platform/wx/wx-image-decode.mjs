@@ -108,10 +108,6 @@ function positiveFinite(value) {
   return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : null;
 }
 
-function finiteOrNull(value) {
-  return typeof value === 'number' && Number.isFinite(value) ? value : null;
-}
-
 /**
  * Pure-JS FNV-1a 32-bit hash as 8 lowercase hex chars (deterministic temp key).
  * @param {Uint8Array} bytes
