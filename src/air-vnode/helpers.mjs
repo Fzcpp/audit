@@ -369,8 +369,9 @@ function safeViewportProp(obj, key) {
 
 /**
  * M233: air-vnode-owned viewport reader used by document hit queries. Moved
- * out of the test-only hit-test oracle re-export so production modules do not
- * statically import `src/air-input/hit-test.mjs`.
+ * out of the test-only hit-test oracle so production modules do not
+ * statically import `src/air-input/hit-test.mjs` (the air-vnode oracle
+ * re-export shim was retired in M274).
  *
  * 读取文档视口尺寸（CSS px）：候选依次为 `_viewport` / `viewport` /
  * `defaultView`（含 `{width,height}` 与 `{innerWidth,innerHeight}` 形态）。

@@ -51,9 +51,10 @@
  * `setHitCoreProvider(core | () => core)` 注入（web boot 按需解析 `boot.core`）；
  * 几何经各节点 `_layoutRect()` / `_layoutProvider` 与样式（StyleRecord v2/v1
  * 或行内 style）由 `hit1-pack.mjs` 打包。未注入核心时 fail-closed：越界/
- * 非有限返回 null/[]，无核心亦返回 null/[] 且不抛错。本模块不导入
- * `./hit-test.mjs`（JS 命中 oracle 仅作为测试用 re-export 保留，不在生产
- * 模块图内）；视口尺寸读取使用 `./helpers.mjs` 的 `readViewportSize`。
+ * 非有限返回 null/[]，无核心亦返回 null/[] 且不抛错。本模块不导入 JS 命中
+ * oracle（唯一实现 `src/air-input/hit-test.mjs` 仅测试使用；air-vnode 不再
+ * 保留再导出模块，M274 退役）；视口尺寸读取使用 `./helpers.mjs` 的
+ * `readViewportSize`。
  */
 import { DIRTY, mergeDirtyMask } from '../air-contracts/index.mjs';
 import { VNode, VElement, VText, VComment, VFragment, VCDataSection, adoptInto, formElementsOf } from './nodes.mjs';
