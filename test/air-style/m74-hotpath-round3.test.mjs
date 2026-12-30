@@ -12,7 +12,7 @@ import {
 } from '../../src/air-style/selector.mjs';
 import { isShorthand, parseColor } from '../../src/air-style/values.mjs';
 import { STYLE_U32 } from '../../src/air-contracts/style-contract.mjs';
-import { compileCssTextsToRules } from '../../src/air-assembly/css-text.mjs';
+import { compileCssTextsToRules } from '../air-compiler/css-text-test-helper.mjs';
 import { append, doc, el, textNode } from './helpers.mjs';
 
 const VP = { width: 400, height: 300 };
