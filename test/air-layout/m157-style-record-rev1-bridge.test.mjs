@@ -104,7 +104,7 @@ test('M157 bridge: rev1 grammar upper bounds are accepted (21 / 2 / 6 / mask)', 
 // ---------------------------------------------------------------------------
 
 const REJECT_CASES = [
-  ['unsupported rev 2', (words) => { words[W.rev] = 2; }],
+  ['unsupported rev 3', (words) => { words[W.rev] = 3; }],
   ['rev0 with nonzero word 120', (words) => { words[W.rev] = 0; words[W.displayOverride] = 1; }],
   ['rev0 with nonzero word 127', (words) => { words[W.rev] = 0; words[W.reserved127] = 1; }],
   ['rev1 with nonzero reserved word 126', (words) => { words[W.reserved126] = 1; }],

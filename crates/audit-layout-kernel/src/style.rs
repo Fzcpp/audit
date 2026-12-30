@@ -502,7 +502,9 @@ pub mod typed_style_v2 {
 /// - 非布局区（word 86..120：绘制/字体/侧表 ref 槽）由本布局解码器忽略，不影响 [`CompiledStyle`]；
 ///   保留区（word 120..128）在 rev 0 记录中必须为 0，非 0 → [`TypedStyleError::ReservedWordNonZero`]。
 /// - word 0 为记录 schema 版本：rev 0（[`TYPED_STYLE_SCHEMA_REV`] = 0）沿用原槽位语义；
-///   rev 1（[`TYPED_STYLE_SCHEMA_REV_V1`] = 1）启用 word 120..125（见下表），word 126..127 仍必须为 0。
+///   rev 1（[`TYPED_STYLE_SCHEMA_REV_V1`] = 1）启用 word 120..125（见下表），word 126..127 仍必须为 0；
+///   rev 2（[`TYPED_STYLE_SCHEMA_REV_V2`] = 2）保持 word 120..125 的 rev 1 载荷，word 126/127
+///   承载 extras-only 载荷（extrasFlags + textGradientRef）。
 ///   其他版本 → [`TypedStyleError::UnsupportedSchemaRev`]。
 /// - rev 1 字段（M112 §3.3 / M142）：word 120 displayOverride（0 无；1..21 = `SIDE_DISPLAY_*`，
 ///   与 AIRS field 1 同码表）、word 121 textOverflow（0 未设置 / 1 clip / 2 ellipsis）、
@@ -512,12 +514,15 @@ pub mod typed_style_v2 {
 ///   （`TRANSFORM_PCT_MASK` 子集）。一致性校验：unit 0 要求 word 123 为 0；unit 非 0 时
 ///   word 123 必须有限；displayOverride/textOverflow 越界枚举、transformPctFlags 越界位、
 ///   word 126..127 非 0 一律 fail-closed。
+/// - rev 2 extras（M369 W3.5 S4b）：word 126 extrasFlags（已知掩码 `0xFFFFF`，bits 20..31 必须为 0；
+///   mixBlendMode 0..=16、isolation 0..=1、outlineStyle 0..=9）与 word 127 textGradientRef
+///   （presence bit 10 必须与 word 127 非零性一致）；布局内核校验后忽略 extras 槽位。
 ///
 /// # word 0..127 分配表（JS StyleRecord v2 序列化器与 Rust ABI 共用本表）
 ///
 /// | word | 常量 | 类型 | 含义 |
 /// | ---: | --- | --- | --- |
-/// | 0 | `TYPED_STYLE_WORD_SCHEMA_REV` | u32 | 记录 schema 版本：rev 0 = 0 / rev 1 = 1 |
+/// | 0 | `TYPED_STYLE_WORD_SCHEMA_REV` | u32 | 记录 schema 版本：rev 0 = 0 / rev 1 = 1 / rev 2 = 2 |
 /// | 1 | `TYPED_STYLE_WORD_DISPLAY` | enum | display → `TYPED_STYLE_DISPLAY_KEYWORDS` |
 /// | 2 | `TYPED_STYLE_WORD_POSITION` | enum | position → `TYPED_STYLE_POSITION_KEYWORDS` |
 /// | 3 | `TYPED_STYLE_WORD_BOX_SIZING` | enum | box-sizing → `TYPED_STYLE_BOX_SIZING_KEYWORDS` |
@@ -637,14 +642,14 @@ pub mod typed_style_v2 {
 /// | 117 | `TYPED_STYLE_WORD_TEXT_STROKE_REF` | ref | 侧表引用（忽略）：textStroke |
 /// | 118 | `TYPED_STYLE_WORD_TABLE_STYLE_REF` | ref | 侧表引用（忽略）：tableStyle |
 /// | 119 | `TYPED_STYLE_WORD_IMAGE_REF` | ref | 侧表引用（忽略）：images[] |
-/// | 120 | `TYPED_STYLE_WORD_RESERVED_0` | u32 | rev 0 保留（0）；rev 1 = displayOverride（`TYPED_STYLE_REV1_WORD_DISPLAY_OVERRIDE`） |
-/// | 121 | `TYPED_STYLE_WORD_RESERVED_1` | u32 | rev 0 保留（0）；rev 1 = textOverflow（`TYPED_STYLE_REV1_WORD_TEXT_OVERFLOW`） |
-/// | 122 | `TYPED_STYLE_WORD_RESERVED_2` | u32 | rev 0 保留（0）；rev 1 = verticalAlign unit（`TYPED_STYLE_REV1_WORD_VERTICAL_ALIGN_UNIT`） |
-/// | 123 | `TYPED_STYLE_WORD_RESERVED_3` | f32 | rev 0 保留（0）；rev 1 = verticalAlign value bits（`TYPED_STYLE_REV1_WORD_VERTICAL_ALIGN_VALUE`） |
-/// | 124 | `TYPED_STYLE_WORD_RESERVED_4` | u32 | rev 0 保留（0）；rev 1 = fontChainId（`TYPED_STYLE_REV1_WORD_FONT_CHAIN_ID`） |
-/// | 125 | `TYPED_STYLE_WORD_RESERVED_5` | u32 | rev 0 保留（0）；rev 1 = transformPctFlags（`TYPED_STYLE_REV1_WORD_TRANSFORM_PCT_FLAGS`） |
-/// | 126 | `TYPED_STYLE_WORD_RESERVED_6` | u32 | rev 0/1 保留，必须为 0 |
-/// | 127 | `TYPED_STYLE_WORD_RESERVED_7` | u32 | rev 0/1 保留，必须为 0 |
+/// | 120 | `TYPED_STYLE_WORD_RESERVED_0` | u32 | rev 0 保留（0）；rev 1/2 = displayOverride（`TYPED_STYLE_REV1_WORD_DISPLAY_OVERRIDE`） |
+/// | 121 | `TYPED_STYLE_WORD_RESERVED_1` | u32 | rev 0 保留（0）；rev 1/2 = textOverflow（`TYPED_STYLE_REV1_WORD_TEXT_OVERFLOW`） |
+/// | 122 | `TYPED_STYLE_WORD_RESERVED_2` | u32 | rev 0 保留（0）；rev 1/2 = verticalAlign unit（`TYPED_STYLE_REV1_WORD_VERTICAL_ALIGN_UNIT`） |
+/// | 123 | `TYPED_STYLE_WORD_RESERVED_3` | f32 | rev 0 保留（0）；rev 1/2 = verticalAlign value bits（`TYPED_STYLE_REV1_WORD_VERTICAL_ALIGN_VALUE`） |
+/// | 124 | `TYPED_STYLE_WORD_RESERVED_4` | u32 | rev 0 保留（0）；rev 1/2 = fontChainId（`TYPED_STYLE_REV1_WORD_FONT_CHAIN_ID`） |
+/// | 125 | `TYPED_STYLE_WORD_RESERVED_5` | u32 | rev 0 保留（0）；rev 1/2 = transformPctFlags（`TYPED_STYLE_REV1_WORD_TRANSFORM_PCT_FLAGS`） |
+/// | 126 | `TYPED_STYLE_WORD_RESERVED_6` | u32 | rev 0/1 保留（0）；rev 2 = extrasFlags（`TYPED_STYLE_REV2_WORD_EXTRAS_FLAGS`） |
+/// | 127 | `TYPED_STYLE_WORD_RESERVED_7` | u32 | rev 0/1 保留（0）；rev 2 = extrasRef（`TYPED_STYLE_REV2_WORD_EXTRAS_REF`） |
 pub const TYPED_STYLE_STRIDE_WORDS: usize = 128;
 
 /// StyleRecord v2 记录内 schema 版本（word 0）：rev 0 基准版本。
@@ -652,6 +657,9 @@ pub const TYPED_STYLE_SCHEMA_REV: u32 = 0;
 
 /// StyleRecord v2 记录内 schema 版本（word 0）：rev 1（M112 §3.3，word 120..125 启用）。
 pub const TYPED_STYLE_SCHEMA_REV_V1: u32 = 1;
+
+/// StyleRecord v2 记录内 schema 版本（word 0）：rev 2（M369 W3.5 S4b，word 120..125 保持 rev 1 载荷，word 126/127 承载 extras-only 载荷）。
+pub const TYPED_STYLE_SCHEMA_REV_V2: u32 = 2;
 
 /// rev 1 word 120：displayOverride（0 无；1..21 = `SIDE_DISPLAY_*`）。
 pub const TYPED_STYLE_REV1_WORD_DISPLAY_OVERRIDE: usize = 120;
@@ -669,6 +677,26 @@ pub const TYPED_STYLE_REV1_WORD_TRANSFORM_PCT_FLAGS: usize = 125;
 pub const TYPED_STYLE_REV1_WORD_RESERVED_0: usize = 126;
 /// rev 1 word 127：保留，必须为 0。
 pub const TYPED_STYLE_REV1_WORD_RESERVED_1: usize = 127;
+/// rev 2 word 126：extrasFlags（packed extras-only 槽位；bits 20..31 保留为 0）。
+pub const TYPED_STYLE_REV2_WORD_EXTRAS_FLAGS: usize = 126;
+/// rev 2 word 127：extrasRef（textGradientRef，1-based gradients 行 id；0 = 无）。
+pub const TYPED_STYLE_REV2_WORD_EXTRAS_REF: usize = 127;
+/// rev 2 word 126 packed extras 已知位掩码（bits 0..19；bits 20..31 必须为 0）。
+pub const TYPED_STYLE_REV2_EXTRAS_KNOWN_MASK: u32 = 1048575;
+/// rev 2 word 126 mixBlendMode 位移/掩码/上界（0..=16）。
+pub const TYPED_STYLE_REV2_MIX_BLEND_SHIFT: u32 = 0;
+pub const TYPED_STYLE_REV2_MIX_BLEND_MASK: u32 = 31;
+pub const TYPED_STYLE_REV2_MIX_BLEND_MAX: u32 = 16;
+/// rev 2 word 126 isolation 位移/掩码/上界（0..=1）。
+pub const TYPED_STYLE_REV2_ISOLATION_SHIFT: u32 = 5;
+pub const TYPED_STYLE_REV2_ISOLATION_MASK: u32 = 3;
+pub const TYPED_STYLE_REV2_ISOLATION_MAX: u32 = 1;
+/// rev 2 word 126 textGradient presence bit（bit 10；必须与 word 127 非零性一致）。
+pub const TYPED_STYLE_REV2_TEXT_GRADIENT_BIT: u32 = 1024;
+/// rev 2 word 126 outlineStyle 位移/掩码/上界（0..=9）。
+pub const TYPED_STYLE_REV2_OUTLINE_STYLE_SHIFT: u32 = 15;
+pub const TYPED_STYLE_REV2_OUTLINE_STYLE_MASK: u32 = 15;
+pub const TYPED_STYLE_REV2_OUTLINE_STYLE_MAX: u32 = 9;
 /// rev 1 word 121 textOverflow：未设置。
 pub const TYPED_STYLE_TEXT_OVERFLOW_UNSET: u32 = 0;
 /// rev 1 word 121 textOverflow：`clip`。
@@ -676,10 +704,10 @@ pub const TYPED_STYLE_TEXT_OVERFLOW_CLIP: u32 = 1;
 /// rev 1 word 121 textOverflow：`ellipsis`。
 pub const TYPED_STYLE_TEXT_OVERFLOW_ELLIPSIS: u32 = 2;
 
-/// 布局解码区 word 数（word 0..86 被 `style_from_typed_words` 消费；86..120 绘制/ref，120..128 rev 0 保留 / rev 1 扩展）。
+/// 布局解码区 word 数（word 0..86 被 `style_from_typed_words` 消费；86..120 绘制/ref，120..128 rev 0 保留 / rev 1/2 扩展）。
 pub const TYPED_STYLE_LAYOUT_WORDS: usize = 86;
 
-/// word 0: 记录 schema 版本（须为 [`TYPED_STYLE_SCHEMA_REV`]（0）或 [`TYPED_STYLE_SCHEMA_REV_V1`]（1））。
+/// word 0: 记录 schema 版本（须为 [`TYPED_STYLE_SCHEMA_REV`]（0）、[`TYPED_STYLE_SCHEMA_REV_V1`]（1）或 [`TYPED_STYLE_SCHEMA_REV_V2`]（2））。
 pub const TYPED_STYLE_WORD_SCHEMA_REV: usize = 0;
 /// word 1: display 枚举（`TYPED_STYLE_DISPLAY_KEYWORDS` 下标）。
 pub const TYPED_STYLE_WORD_DISPLAY: usize = 1;
@@ -1027,7 +1055,7 @@ pub const TYPED_STYLE_VERTICAL_ALIGN_KEYWORDS: [&str; 9] = [
 pub enum TypedStyleError {
     /// 输入 slice 不足固定步长 128 word。
     TooShort { len: usize, required: usize },
-    /// word 0 schema 版本既非 [`TYPED_STYLE_SCHEMA_REV`]（0）也非 [`TYPED_STYLE_SCHEMA_REV_V1`]（1）。
+    /// word 0 schema 版本既非 [`TYPED_STYLE_SCHEMA_REV`]（0）、[`TYPED_STYLE_SCHEMA_REV_V1`]（1）也非 [`TYPED_STYLE_SCHEMA_REV_V2`]（2）。
     UnsupportedSchemaRev { found: u32, expected: u32 },
     /// 布局区 f32 载荷为 NaN 或 ±Inf。
     NonFiniteF32 { word: usize, slot: &'static str },
@@ -1045,6 +1073,10 @@ pub enum TypedStyleError {
     InconsistentRev1 { word: usize, slot: &'static str, detail: &'static str },
     /// rev 1 位掩码字段含未登记高位（如 word 125 transformPctFlags）。
     InvalidRev1Flags { word: usize, slot: &'static str, value: u32 },
+    /// rev 2 位掩码字段含未登记高位（word 126 extrasFlags bits 20..31）。
+    InvalidRev2Flags { word: usize, slot: &'static str, value: u32 },
+    /// rev 2 记录内字段一致性错误（word 126 textGradient presence bit 与 word 127 不一致）。
+    InconsistentRev2 { word: usize, slot: &'static str, detail: &'static str },
 }
 
 impl std::fmt::Display for TypedStyleError {
@@ -1054,7 +1086,7 @@ impl std::fmt::Display for TypedStyleError {
                 write!(f, "typed style record too short: {len} words, need {required}")
             }
             TypedStyleError::UnsupportedSchemaRev { found, .. } => {
-                write!(f, "unsupported typed style schema rev {found} (supported: 0, 1)")
+                write!(f, "unsupported typed style schema rev {found} (supported: 0, 1, 2)")
             }
             TypedStyleError::NonFiniteF32 { word, slot } => {
                 write!(f, "non-finite f32 in typed style slot {slot} (word {word})")
@@ -1079,6 +1111,12 @@ impl std::fmt::Display for TypedStyleError {
             }
             TypedStyleError::InvalidRev1Flags { word, slot, value } => {
                 write!(f, "invalid rev 1 flags {value:#x} in {slot} at word {word}")
+            }
+            TypedStyleError::InvalidRev2Flags { word, slot, value } => {
+                write!(f, "invalid rev 2 flags {value:#x} in {slot} at word {word}")
+            }
+            TypedStyleError::InconsistentRev2 { word, slot, detail } => {
+                write!(f, "inconsistent rev 2 field {slot} at word {word}: {detail}")
             }
         }
     }
@@ -1167,7 +1205,7 @@ fn push_f32_decimal(out: &mut String, value: f32) {
     let _ = write!(out, "{}", normalized);
 }
 
-/// rev 1 扩展字段（word 120..125）的解码结果；所有值已在 [`validate_rev1_fields`] 中校验。
+/// rev 1/2 扩展字段（word 120..125）的解码结果；所有值已在 [`validate_rev1_payload`] 中校验。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct TypedStyleRev1 {
     pub(crate) display_override_code: u32,
@@ -1217,8 +1255,8 @@ impl TypedStyleRev1 {
     }
 }
 
-/// 校验并解码 rev 1 扩展字段（word 120..125 + 保留 word 126..127 零校验）。
-fn validate_rev1_fields(record: &[u32]) -> Result<TypedStyleRev1, TypedStyleError> {
+/// 校验并解码 rev 1 扩展载荷（word 120..125；不含 word 126/127 保留校验）。
+fn validate_rev1_payload(record: &[u32]) -> Result<TypedStyleRev1, TypedStyleError> {
     let display_override_code = record[TYPED_STYLE_REV1_WORD_DISPLAY_OVERRIDE];
     if display_override_code != 0
         && crate::layout::side_tables::display_keyword(display_override_code).is_none()
@@ -1278,15 +1316,6 @@ fn validate_rev1_fields(record: &[u32]) -> Result<TypedStyleRev1, TypedStyleErro
             value: transform_pct_flags,
         });
     }
-    for word in [
-        TYPED_STYLE_REV1_WORD_RESERVED_0,
-        TYPED_STYLE_REV1_WORD_RESERVED_1,
-    ] {
-        let value = record[word];
-        if value != 0 {
-            return Err(TypedStyleError::ReservedWordNonZero { word, value });
-        }
-    }
     Ok(TypedStyleRev1 {
         display_override_code,
         text_overflow_code,
@@ -1297,7 +1326,78 @@ fn validate_rev1_fields(record: &[u32]) -> Result<TypedStyleRev1, TypedStyleErro
     })
 }
 
-/// 解码并校验一条 128-word 记录的 rev 1 扩展字段（rev 0 返回 `Ok(None)`；未知版本报错）。
+/// 校验 rev 1 扩展字段（word 120..125 + 保留 word 126..127 零校验）。
+fn validate_rev1_fields(record: &[u32]) -> Result<TypedStyleRev1, TypedStyleError> {
+    let rev1 = validate_rev1_payload(record)?;
+    for word in [
+        TYPED_STYLE_REV1_WORD_RESERVED_0,
+        TYPED_STYLE_REV1_WORD_RESERVED_1,
+    ] {
+        let value = record[word];
+        if value != 0 {
+            return Err(TypedStyleError::ReservedWordNonZero { word, value });
+        }
+    }
+    Ok(rev1)
+}
+
+/// 校验 rev 2 extras 载荷（word 126 extrasFlags + word 127 extrasRef）。
+/// 镜像 JS `STYLE_V2_REV2_FLAG` / style-kernel / anim-kernel 的 rev 2 校验：
+/// 保留位 20..31 为 0，mixBlendMode 0..=16、isolation 0..=1、outlineStyle 0..=9，
+/// textGradient presence bit 与 word 127 非零性一致。
+fn validate_rev2_extras(record: &[u32]) -> Result<(), TypedStyleError> {
+    let flags = record[TYPED_STYLE_REV2_WORD_EXTRAS_FLAGS];
+    if flags & !TYPED_STYLE_REV2_EXTRAS_KNOWN_MASK != 0 {
+        return Err(TypedStyleError::InvalidRev2Flags {
+            word: TYPED_STYLE_REV2_WORD_EXTRAS_FLAGS,
+            slot: "extrasFlags",
+            value: flags,
+        });
+    }
+    let mix_blend = (flags >> TYPED_STYLE_REV2_MIX_BLEND_SHIFT) & TYPED_STYLE_REV2_MIX_BLEND_MASK;
+    if mix_blend > TYPED_STYLE_REV2_MIX_BLEND_MAX {
+        return Err(TypedStyleError::UnknownEnumCode {
+            word: TYPED_STYLE_REV2_WORD_EXTRAS_FLAGS,
+            slot: "mixBlendMode",
+            code: mix_blend,
+        });
+    }
+    let isolation = (flags >> TYPED_STYLE_REV2_ISOLATION_SHIFT) & TYPED_STYLE_REV2_ISOLATION_MASK;
+    if isolation > TYPED_STYLE_REV2_ISOLATION_MAX {
+        return Err(TypedStyleError::UnknownEnumCode {
+            word: TYPED_STYLE_REV2_WORD_EXTRAS_FLAGS,
+            slot: "isolation",
+            code: isolation,
+        });
+    }
+    let outline_style = (flags >> TYPED_STYLE_REV2_OUTLINE_STYLE_SHIFT) & TYPED_STYLE_REV2_OUTLINE_STYLE_MASK;
+    if outline_style > TYPED_STYLE_REV2_OUTLINE_STYLE_MAX {
+        return Err(TypedStyleError::UnknownEnumCode {
+            word: TYPED_STYLE_REV2_WORD_EXTRAS_FLAGS,
+            slot: "outlineStyle",
+            code: outline_style,
+        });
+    }
+    let gradient_present = (flags & TYPED_STYLE_REV2_TEXT_GRADIENT_BIT) != 0;
+    if gradient_present != (record[TYPED_STYLE_REV2_WORD_EXTRAS_REF] != 0) {
+        return Err(TypedStyleError::InconsistentRev2 {
+            word: TYPED_STYLE_REV2_WORD_EXTRAS_REF,
+            slot: "textGradientRef",
+            detail: "presence bit 10 must match word 127",
+        });
+    }
+    Ok(())
+}
+
+/// 校验 rev 2 记录：word 120..125 保持 rev 1 载荷，word 126/127 校验 extras 载荷。
+fn validate_rev2_fields(record: &[u32]) -> Result<TypedStyleRev1, TypedStyleError> {
+    let rev1 = validate_rev1_payload(record)?;
+    validate_rev2_extras(record)?;
+    Ok(rev1)
+}
+
+/// 解码并校验一条 128-word 记录的 rev 1/rev 2 扩展字段（rev 0 返回 `Ok(None)`；未知版本报错）。
+/// rev 2 行返回其 word 120..125 的 rev 1 载荷（布局内核只消费这些字段；word 126/127 extras 已校验但不参与布局）。
 pub(crate) fn typed_style_rev1_fields(words: &[u32]) -> Result<Option<TypedStyleRev1>, TypedStyleError> {
     if words.len() < TYPED_STYLE_STRIDE_WORDS {
         return Err(TypedStyleError::TooShort {
@@ -1309,6 +1409,7 @@ pub(crate) fn typed_style_rev1_fields(words: &[u32]) -> Result<Option<TypedStyle
     match record[TYPED_STYLE_WORD_SCHEMA_REV] {
         TYPED_STYLE_SCHEMA_REV => Ok(None),
         TYPED_STYLE_SCHEMA_REV_V1 => validate_rev1_fields(record).map(Some),
+        TYPED_STYLE_SCHEMA_REV_V2 => validate_rev2_fields(record).map(Some),
         other => Err(TypedStyleError::UnsupportedSchemaRev {
             found: other,
             expected: TYPED_STYLE_SCHEMA_REV,
@@ -1649,9 +1750,10 @@ impl<'a> TypedStyleBuilder<'a> {
 ///
 /// 错误（全部返回 [`TypedStyleError`]，任意输入都不 panic）：
 /// - `words.len() < 128` → [`TypedStyleError::TooShort`]
-/// - word 0 既非 [`TYPED_STYLE_SCHEMA_REV`] 也非 [`TYPED_STYLE_SCHEMA_REV_V1`] → [`TypedStyleError::UnsupportedSchemaRev`]
+/// - word 0 既非 [`TYPED_STYLE_SCHEMA_REV`]、[`TYPED_STYLE_SCHEMA_REV_V1`] 也非 [`TYPED_STYLE_SCHEMA_REV_V2`] → [`TypedStyleError::UnsupportedSchemaRev`]
 /// - rev 0 保留 word 120..128 非 0 / rev 1 word 126..127 非 0 → [`TypedStyleError::ReservedWordNonZero`]
 /// - rev 1 字段不一致 / 越界 → [`TypedStyleError::InconsistentRev1`] / `Unknown*` / `InvalidRev1Flags` / `NonFiniteF32`
+/// - rev 2 extras 保留位 / 枚举越界 / presence 不一致 → `InvalidRev2Flags` / `Unknown*` / `InconsistentRev2`
 /// - 布局区任一 f32 载荷 NaN/±Inf → [`TypedStyleError::NonFiniteF32`]
 /// - 未知 unit tag / kind code / enum code / 非法 `auto` 单位 → 对应 `Unknown*` / `UnitNotAllowed`
 fn typed_style_builder(words: &[u32]) -> Result<TypedStyleBuilder<'_>, TypedStyleError> {
@@ -1671,6 +1773,7 @@ fn typed_style_builder(words: &[u32]) -> Result<TypedStyleBuilder<'_>, TypedStyl
             None
         }
         TYPED_STYLE_SCHEMA_REV_V1 => Some(validate_rev1_fields(record)?),
+        TYPED_STYLE_SCHEMA_REV_V2 => Some(validate_rev2_fields(record)?),
         other => {
             return Err(TypedStyleError::UnsupportedSchemaRev {
                 found: other,
@@ -2702,11 +2805,11 @@ mod tests {
 
     #[test]
     fn m1432_nonfinite_schema_reserved_and_unknown_codes_are_typed_errors() {
-        // schema rev mismatch (rev 0 and rev 1 are accepted; anything else fails closed)
+        // schema rev mismatch (rev 0, rev 1 and rev 2 are accepted; anything else fails closed)
         let mut w = zero_words();
-        w[TYPED_STYLE_WORD_SCHEMA_REV] = 2;
+        w[TYPED_STYLE_WORD_SCHEMA_REV] = 3;
         assert_eq!(decode_err(&w), TypedStyleError::UnsupportedSchemaRev {
-            found: 2, expected: TYPED_STYLE_SCHEMA_REV
+            found: 3, expected: TYPED_STYLE_SCHEMA_REV
         });
         // NaN / +Inf / -Inf payloads rejected with the offending word + slot
         let mut w = zero_words();
@@ -3016,9 +3119,9 @@ mod tests {
             assert_eq!(decode_err(&w), TypedStyleError::ReservedWordNonZero { word, value: 1 });
         }
         let mut w = zero_words();
-        w[TYPED_STYLE_WORD_SCHEMA_REV] = 2;
+        w[TYPED_STYLE_WORD_SCHEMA_REV] = 3;
         assert_eq!(decode_err(&w), TypedStyleError::UnsupportedSchemaRev {
-            found: 2, expected: TYPED_STYLE_SCHEMA_REV,
+            found: 3, expected: TYPED_STYLE_SCHEMA_REV,
         });
 
         // Non-zero fontChainId is accepted structurally (registry binding is a later stage).
@@ -3032,5 +3135,141 @@ mod tests {
         assert_eq!(parsed.font_chain_id, 42);
         assert_eq!(parsed.vertical_align_raw().as_deref(), Some("3px"));
         assert_eq!(parsed.transform_pct_flags, 5);
+    }
+
+    #[test]
+    fn rev2_keeps_rev1_payload_and_validates_extras_fail_closed() {
+        let rev2_blank = || {
+            let mut words = zero_words();
+            words[TYPED_STYLE_WORD_SCHEMA_REV] = TYPED_STYLE_SCHEMA_REV_V2;
+            words
+        };
+        // rev 2 with no extension words decodes exactly like rev 0/1.
+        assert!(typed(&rev2_blank()) == typed(&zero_words()), "rev2 blank matches rev0 blank");
+        let mut rev1_blank = zero_words();
+        rev1_blank[TYPED_STYLE_WORD_SCHEMA_REV] = TYPED_STYLE_SCHEMA_REV_V1;
+        assert!(typed(&rev2_blank()) == typed(&rev1_blank), "rev2 blank matches rev1 blank");
+
+        // rev 2 carries the exact rev 1 payload in words 120..125: layout decode is identical.
+        let mut rev1 = zero_words();
+        rev1[TYPED_STYLE_WORD_SCHEMA_REV] = TYPED_STYLE_SCHEMA_REV_V1;
+        rev1[TYPED_STYLE_WORD_DISPLAY] = enum_code(&TYPED_STYLE_DISPLAY_KEYWORDS, "block");
+        rev1[TYPED_STYLE_REV1_WORD_DISPLAY_OVERRIDE] = 14; // table-row
+        rev1[TYPED_STYLE_REV1_WORD_TEXT_OVERFLOW] = TYPED_STYLE_TEXT_OVERFLOW_ELLIPSIS;
+        rev1[TYPED_STYLE_REV1_WORD_VERTICAL_ALIGN_UNIT] = TYPED_STYLE_UNIT_PX;
+        rev1[TYPED_STYLE_REV1_WORD_VERTICAL_ALIGN_VALUE] = 3.0f32.to_bits();
+        rev1[TYPED_STYLE_REV1_WORD_FONT_CHAIN_ID] = 42;
+        rev1[TYPED_STYLE_REV1_WORD_TRANSFORM_PCT_FLAGS] = 5;
+        let mut rev2 = rev1.clone();
+        rev2[TYPED_STYLE_WORD_SCHEMA_REV] = TYPED_STYLE_SCHEMA_REV_V2;
+        assert!(typed(&rev2) == typed(&rev1), "rev2 rev1-payload parity");
+        assert_eq!(typed(&rev2).display(), "table-row");
+        assert_eq!(typed(&rev2).get(crate::layout::Field::VerticalAlign), "3px");
+        let parsed_rev2 = typed_style_rev1_fields(&rev2).unwrap().expect("rev 2 fields decode");
+        let parsed_rev1 = typed_style_rev1_fields(&rev1).unwrap().expect("rev 1 fields decode");
+        assert_eq!(parsed_rev2, parsed_rev1);
+        assert_eq!(effective_text_overflow(&rev2, None), Some("ellipsis"));
+        assert_eq!(effective_transform_pct_flags(&rev2, None), 5);
+
+        // rev 2 valid extras payload: mixBlendMode multiply (1), isolation isolate (1 << 5),
+        // textDecoration underline (1 << 7), selectionStyle (1 << 9), textGradient present
+        // (1 << 10) + ref 3, radiusPercent 0b0101 (<< 11), outlineStyle solid 4 (<< 15),
+        // outlineWidthPresent (1 << 19).
+        let extras_flags = 1u32
+            | (1 << 5)
+            | (1 << 7)
+            | (1 << 9)
+            | TYPED_STYLE_REV2_TEXT_GRADIENT_BIT
+            | (0b0101 << 11)
+            | (4 << TYPED_STYLE_REV2_OUTLINE_STYLE_SHIFT)
+            | (1 << 19);
+        let mut with_extras = rev2.clone();
+        with_extras[TYPED_STYLE_REV2_WORD_EXTRAS_FLAGS] = extras_flags;
+        with_extras[TYPED_STYLE_REV2_WORD_EXTRAS_REF] = 3;
+        assert!(style_from_typed_words(&with_extras).is_ok(), "valid rev2 extras accepted");
+        assert!(typed(&with_extras) == typed(&rev1), "rev2 extras do not alter layout decode");
+        // An all-zero rev2 extras payload is valid.
+        let mut zero_extras = rev2.clone();
+        zero_extras[TYPED_STYLE_REV2_WORD_EXTRAS_FLAGS] = 0;
+        zero_extras[TYPED_STYLE_REV2_WORD_EXTRAS_REF] = 0;
+        assert!(style_from_typed_words(&zero_extras).is_ok());
+
+        // Reserved bits 20..31 must be zero.
+        let mut bad = with_extras.clone();
+        bad[TYPED_STYLE_REV2_WORD_EXTRAS_FLAGS] |= 1 << 20;
+        assert_eq!(decode_err(&bad), TypedStyleError::InvalidRev2Flags {
+            word: TYPED_STYLE_REV2_WORD_EXTRAS_FLAGS,
+            slot: "extrasFlags",
+            value: extras_flags | (1 << 20),
+        });
+        // mixBlendMode 0..=16.
+        let mut bad = with_extras.clone();
+        bad[TYPED_STYLE_REV2_WORD_EXTRAS_FLAGS] =
+            (extras_flags & !TYPED_STYLE_REV2_MIX_BLEND_MASK) | 17;
+        assert_eq!(decode_err(&bad), TypedStyleError::UnknownEnumCode {
+            word: TYPED_STYLE_REV2_WORD_EXTRAS_FLAGS, slot: "mixBlendMode", code: 17,
+        });
+        // isolation 0..=1.
+        let mut bad = with_extras.clone();
+        bad[TYPED_STYLE_REV2_WORD_EXTRAS_FLAGS] = (extras_flags
+            & !(TYPED_STYLE_REV2_ISOLATION_MASK << TYPED_STYLE_REV2_ISOLATION_SHIFT))
+            | (2 << TYPED_STYLE_REV2_ISOLATION_SHIFT);
+        assert_eq!(decode_err(&bad), TypedStyleError::UnknownEnumCode {
+            word: TYPED_STYLE_REV2_WORD_EXTRAS_FLAGS, slot: "isolation", code: 2,
+        });
+        // outlineStyle 0..=9.
+        let mut bad = with_extras.clone();
+        bad[TYPED_STYLE_REV2_WORD_EXTRAS_FLAGS] = (extras_flags
+            & !(TYPED_STYLE_REV2_OUTLINE_STYLE_MASK << TYPED_STYLE_REV2_OUTLINE_STYLE_SHIFT))
+            | (10 << TYPED_STYLE_REV2_OUTLINE_STYLE_SHIFT);
+        assert_eq!(decode_err(&bad), TypedStyleError::UnknownEnumCode {
+            word: TYPED_STYLE_REV2_WORD_EXTRAS_FLAGS, slot: "outlineStyle", code: 10,
+        });
+        // textGradient presence bit must match word 127.
+        let mut bad = with_extras.clone();
+        bad[TYPED_STYLE_REV2_WORD_EXTRAS_REF] = 0;
+        assert_eq!(decode_err(&bad), TypedStyleError::InconsistentRev2 {
+            word: TYPED_STYLE_REV2_WORD_EXTRAS_REF,
+            slot: "textGradientRef",
+            detail: "presence bit 10 must match word 127",
+        });
+        let mut bad = with_extras.clone();
+        bad[TYPED_STYLE_REV2_WORD_EXTRAS_FLAGS] &= !TYPED_STYLE_REV2_TEXT_GRADIENT_BIT;
+        assert_eq!(decode_err(&bad), TypedStyleError::InconsistentRev2 {
+            word: TYPED_STYLE_REV2_WORD_EXTRAS_REF,
+            slot: "textGradientRef",
+            detail: "presence bit 10 must match word 127",
+        });
+        // rev 2 keeps the rev 1 payload grammar (displayOverride 22 rejected).
+        let mut bad = rev2.clone();
+        bad[TYPED_STYLE_REV1_WORD_DISPLAY_OVERRIDE] = 22;
+        assert_eq!(decode_err(&bad), TypedStyleError::UnknownEnumCode {
+            word: TYPED_STYLE_REV1_WORD_DISPLAY_OVERRIDE, slot: "displayOverride", code: 22,
+        });
+        // rev 2 keeps the rev 1 word 125 transformPctFlags mask rule.
+        let mut bad = rev2.clone();
+        bad[TYPED_STYLE_REV1_WORD_TRANSFORM_PCT_FLAGS] =
+            crate::layout::rich_output::TRANSFORM_PCT_MASK + 1;
+        assert_eq!(decode_err(&bad), TypedStyleError::InvalidRev1Flags {
+            word: TYPED_STYLE_REV1_WORD_TRANSFORM_PCT_FLAGS,
+            slot: "transformPctFlags",
+            value: crate::layout::rich_output::TRANSFORM_PCT_MASK + 1,
+        });
+        // rev 3 and beyond are rejected fail-closed.
+        let mut w = zero_words();
+        w[TYPED_STYLE_WORD_SCHEMA_REV] = 3;
+        assert_eq!(decode_err(&w), TypedStyleError::UnsupportedSchemaRev {
+            found: 3, expected: TYPED_STYLE_SCHEMA_REV,
+        });
+        let mut w = zero_words();
+        w[TYPED_STYLE_WORD_SCHEMA_REV] = u32::MAX;
+        assert_eq!(decode_err(&w), TypedStyleError::UnsupportedSchemaRev {
+            found: u32::MAX, expected: TYPED_STYLE_SCHEMA_REV,
+        });
+        assert!(typed_style_rev1_fields(&{
+            let mut w = zero_words();
+            w[TYPED_STYLE_WORD_SCHEMA_REV] = 3;
+            w
+        }).is_err());
     }
 }

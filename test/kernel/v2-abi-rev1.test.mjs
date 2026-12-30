@@ -684,7 +684,7 @@ test('rev1 strict validation fails closed atomically in set_tree and apply_delta
     ['rev1 reserved 126', (w) => { makeRev1(w); w[W_REV1_RESERVED_0] = 1; }],
     ['rev1 reserved 127', (w) => { makeRev1(w); w[W_REV1_RESERVED_1] = 1; }],
     ['rev0 word120 nonzero', (w) => { w[W_REV1_DISPLAY_OVERRIDE] = 1; }],
-    ['unsupported rev2', (w) => { w[W_SCHEMA_REV] = 2; }],
+    ['unsupported rev3', (w) => { w[W_SCHEMA_REV] = 3; }],
   ];
   for (const [label, mutate] of invalidCases) {
     arena.reserve(4096);

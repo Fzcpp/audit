@@ -2601,14 +2601,14 @@ mod tests {
         });
 
         let mut words = style_words(1.0);
-        words[0] = 2;
+        words[0] = 3;
         assert_style_update_rejected(&mut session, &before, hash, words, |error| {
             matches!(
                 error,
                 V2SessionError::StyleDecode {
                     style_id: 1,
                     source: TypedStyleError::UnsupportedSchemaRev {
-                        found: 2,
+                        found: 3,
                         expected: 0
                     }
                 }
