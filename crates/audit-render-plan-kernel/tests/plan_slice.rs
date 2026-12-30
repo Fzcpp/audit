@@ -268,7 +268,8 @@ fn style_decode_defaults_and_paint_words() {
 
     // schema rev / reserved words: rev 0 requires words 120..127 zero; rev 1
     // (words 120..125 payload) is accepted only under Cargo feature `abi-v3`;
-    // rev >= 2 and rev1 reserved words 126/127 stay protocol errors.
+    // rev 2 (M369 extras pack words 126/127) is accepted under `abi-v3` while
+    // rev >= 3 and rev1 reserved words 126/127 stay protocol errors.
     let mut bad = style_row();
     bad[0] = 1;
     #[cfg(not(feature = "abi-v3"))]
@@ -278,7 +279,11 @@ fn style_decode_defaults_and_paint_words() {
         assert!(decode_style(&bad).is_ok(), "rev1 accepted under abi-v3");
         let mut rev2 = style_row();
         rev2[0] = 2;
-        assert_eq!(decode_style(&rev2), Err(StyleError::Protocol));
+        assert!(decode_style(&rev2).is_ok(), "rev2 accepted under abi-v3 (zero extras)");
+        let mut bad_rev2 = style_row();
+        bad_rev2[0] = 2;
+        bad_rev2[126] = 1 << 20;
+        assert_eq!(decode_style(&bad_rev2), Err(StyleError::Protocol), "rev2 reserved extras bit");
         for w in 120..126 {
             let mut rev1 = style_row();
             rev1[0] = 1;
@@ -754,9 +759,10 @@ fn unsupported_side_ref_and_protocol_errors_fail_closed() {
         }
     );
 
-    // schema rev mismatch -> protocol error
+    // schema rev mismatch -> protocol error (rev 2 is accepted under abi-v3;
+    // rev 3 is an unknown schema revision)
     let mut bad = styles[0].clone();
-    bad[0] = 2;
+    bad[0] = 3;
     let err = build(&nodes, &[1], &[bad, styles[1].clone()], &[], &[]).unwrap_err();
     assert_eq!(err, PlanError::Protocol("style-record-invalid"));
 

@@ -27,12 +27,14 @@ use crate::side_tables::{
     ClipTable, ClipTableBuilder, ResolvedClipShape, ResolvedShadowLayer,
     ResolvedShadowRow, ResolvedTextExtras, ResolvedTextShadowLayer, RowResolveError, SideTableSet,
 };
-#[cfg(feature = "abi-v5")]
+#[cfg(all(feature = "abi-v5", not(feature = "abi-v6")))]
 use crate::side_tables::{
     resolve_ust1_background_layers_v5, BackgroundLayerPlan,
 };
 #[cfg(feature = "abi-v5")]
 use crate::s2d::{self, DecodedImagesRow, ImageItemRecord, ResolvedResource};
+#[cfg(feature = "abi-v6")]
+use crate::s2f;
 #[cfg(all(feature = "abi-v2", not(feature = "abi-v4")))]
 use crate::side_tables::{resolve_ust1_backdrop_filter, resolve_ust1_filter};
 #[cfg(feature = "abi-v4")]
@@ -217,6 +219,11 @@ pub struct PlanOutput {
     /// `s2d::IMAGE_ITEM_STRIDE_FLOATS` = 12), item-ordered (feature `abi-v5`).
     #[cfg(feature = "abi-v5")]
     pub image_items: Vec<f32>,
+    /// Background-layer info rows (stride
+    /// `s2f::BG_LAYER_INFO_STRIDE_FLOATS` = 12), item-ordered over the emitted
+    /// backgroundLayers gradient items (feature `abi-v6`).
+    #[cfg(feature = "abi-v6")]
+    pub bg_layer_info: Vec<f32>,
 }
 
 /// `abi-v5` build inputs beyond the shared tables: raw S2d resource rows
@@ -226,6 +233,17 @@ pub struct PlanOutput {
 #[derive(Clone, Copy)]
 pub struct V5Input<'a> {
     pub resources: &'a [u32],
+}
+
+/// `abi-v6` build inputs beyond the shared tables: the build-wide gradient
+/// context staged through `air_render_set_context` (root font size and the
+/// repeating-gradient tile budget). The element font size comes from the
+/// style row and the viewport from `air_render_set_viewport`.
+#[cfg(feature = "abi-v6")]
+#[derive(Clone, Copy)]
+pub struct V6Input {
+    pub root_font_size: f64,
+    pub max_gradient_repeat_tiles: u32,
 }
 
 /// `abi-v4` build inputs beyond the shared tables: per-node-row
@@ -255,6 +273,8 @@ struct SideCtx<'a> {
     v4: Option<&'a V4Input<'a>>,
     #[cfg(feature = "abi-v5")]
     v5: Option<&'a V5Input<'a>>,
+    #[cfg(feature = "abi-v6")]
+    v6: Option<&'a V6Input>,
     #[cfg(not(feature = "abi-v2"))]
     _marker: core::marker::PhantomData<&'a ()>,
 }
@@ -277,18 +297,52 @@ impl<'a> SideCtx<'a> {
         SideCtx { view, v4 }
     }
 
-    #[cfg(feature = "abi-v5")]
+    #[cfg(all(feature = "abi-v5", not(feature = "abi-v6")))]
     fn with_v4(view: Option<&'a SideTableView<'a>>, v4: Option<&'a V4Input<'a>>) -> Self {
         SideCtx { view, v4, v5: None }
     }
 
-    #[cfg(feature = "abi-v5")]
+    #[cfg(feature = "abi-v6")]
+    fn with_v4(view: Option<&'a SideTableView<'a>>, v4: Option<&'a V4Input<'a>>) -> Self {
+        SideCtx {
+            view,
+            v4,
+            v5: None,
+            v6: None,
+        }
+    }
+
+    #[cfg(all(feature = "abi-v5", not(feature = "abi-v6")))]
     fn with_v5(
         view: Option<&'a SideTableView<'a>>,
         v4: Option<&'a V4Input<'a>>,
         v5: Option<&'a V5Input<'a>>,
     ) -> Self {
         SideCtx { view, v4, v5 }
+    }
+
+    #[cfg(feature = "abi-v6")]
+    fn with_v5(
+        view: Option<&'a SideTableView<'a>>,
+        v4: Option<&'a V4Input<'a>>,
+        v5: Option<&'a V5Input<'a>>,
+    ) -> Self {
+        SideCtx {
+            view,
+            v4,
+            v5,
+            v6: None,
+        }
+    }
+
+    #[cfg(feature = "abi-v6")]
+    fn with_v6(
+        view: Option<&'a SideTableView<'a>>,
+        v4: Option<&'a V4Input<'a>>,
+        v5: Option<&'a V5Input<'a>>,
+        v6: Option<&'a V6Input>,
+    ) -> Self {
+        SideCtx { view, v4, v5, v6 }
     }
 }
 
@@ -1010,8 +1064,10 @@ struct PaintExtras<'a> {
     shadows: Option<(&'a [ResolvedShadowLayer], f64)>,
     #[cfg(all(feature = "abi-v2", not(feature = "abi-v5")))]
     bg_layers: Option<&'a [BackgroundGradientLayer]>,
-    #[cfg(feature = "abi-v5")]
+    #[cfg(all(feature = "abi-v5", not(feature = "abi-v6")))]
     bg_layers: Option<&'a [BackgroundLayerPlan]>,
+    #[cfg(feature = "abi-v6")]
+    bg_layers: Option<&'a [s2f::S2fLayerPlan]>,
     #[cfg(feature = "abi-v2")]
     backdrop_blur: Option<f64>,
     #[cfg(all(feature = "abi-v2", not(feature = "abi-v4")))]
@@ -1080,6 +1136,9 @@ struct Walker<'a> {
     /// Emitted `TEXTURE_QUAD` item descriptor records (feature `abi-v5`).
     #[cfg(feature = "abi-v5")]
     image_items: Vec<ImageItemRecord>,
+    /// Emitted background-layer info records (feature `abi-v6`).
+    #[cfg(feature = "abi-v6")]
+    bg_layer_info: Vec<s2f::BgLayerInfoRecord>,
 }
 
 /// Emitted group boundary record (feature `abi-v4`), serialized to the group
@@ -1529,7 +1588,7 @@ impl<'a> Walker<'a> {
     /// `resource_id` skips the layer (no item); `image_ref == 0` keeps
     /// feature 20; an out-of-range ref is protocol error
     /// `background-layers-ref-out-of-range`.
-    #[cfg(feature = "abi-v5")]
+    #[cfg(all(feature = "abi-v5", not(feature = "abi-v6")))]
     fn resolve_background_layers(
         &self,
         node: &NodeRow,
@@ -1565,6 +1624,83 @@ impl<'a> Walker<'a> {
             &view.ust1.document.tables.images,
             &rect,
             rounded_corners,
+        ) {
+            Ok(Some(layers)) => Ok(Some((bref, layers))),
+            Ok(None) => Ok(None),
+            Err(RowResolveError::Unsupported) => Err(PlanError::Unsupported {
+                feature: crate::FEATURE_BACKGROUND_LAYERS,
+                node: node.node_id,
+            }),
+            Err(RowResolveError::UnsupportedCode(code)) => Err(PlanError::Unsupported {
+                feature: code,
+                node: node.node_id,
+            }),
+            Err(RowResolveError::Protocol(msg)) => Err(PlanError::protocol(msg)),
+        }
+    }
+
+    /// `abi-v6` gradient unit / context view: element font size from style
+    /// words 75/76, session root font size + repeating tile budget
+    /// (`air_render_set_context`), and the session viewport.
+    #[cfg(feature = "abi-v6")]
+    fn gradient_context(&self, style: &DecodedStyle) -> s2f::GradientContext {
+        let v6 = self.side.v6;
+        s2f::GradientContext {
+            font_size: style.font_size,
+            root_font_size: v6
+                .map(|v| v.root_font_size)
+                .unwrap_or(s2f::DEFAULT_ROOT_FONT_SIZE),
+            viewport_w: self.input.viewport.width,
+            viewport_h: self.input.viewport.height,
+            max_gradient_repeat_tiles: v6
+                .map(|v| v.max_gradient_repeat_tiles)
+                .unwrap_or(s2f::DEFAULT_MAX_GRADIENT_REPEAT_TILES),
+        }
+    }
+
+    /// `abi-v6` backgroundLayers resolver: gradient layers resolve through
+    /// `s2f::resolve_ust1_background_layers_v6` (conic kind 10, repeating
+    /// tiled / clipped branches, em / rem / vw / vh stop lengths via the
+    /// gradient context); image (url, kind 3) layers resolve `image_ref` ->
+    /// UST1 images row -> `resource_id` exactly like the `abi-v5` slice.
+    #[cfg(feature = "abi-v6")]
+    fn resolve_background_layers(
+        &self,
+        node: &NodeRow,
+        style: &DecodedStyle,
+    ) -> Result<Option<(u32, Vec<s2f::S2fLayerPlan>)>, PlanError> {
+        let Some(bref) = style.background_layers_ref else {
+            return Ok(None);
+        };
+        let Some(view) = self.side.view else {
+            return Err(PlanError::Unsupported {
+                feature: crate::FEATURE_BACKGROUND_LAYERS,
+                node: node.node_id,
+            });
+        };
+        let rows = &view.ust1.document.tables.background_layers;
+        if rows.is_empty() {
+            return Err(PlanError::Unsupported {
+                feature: crate::FEATURE_BACKGROUND_LAYERS,
+                node: node.node_id,
+            });
+        }
+        let index = (bref - 1) as usize;
+        let Some(row) = rows.get(index) else {
+            return Err(PlanError::protocol("background-layers-ref-out-of-range"));
+        };
+        let rect = node.rect.unwrap_or([0.0, 0.0, 0.0, 0.0]);
+        let rounded_corners = resolve_box_radii(style, &rect)
+            .iter()
+            .any(|value| *value > 0.0);
+        let ctx = self.gradient_context(style);
+        match s2f::resolve_ust1_background_layers_v6(
+            row,
+            &view.ust1.document.tables.gradients,
+            &view.ust1.document.tables.images,
+            &rect,
+            rounded_corners,
+            &ctx,
         ) {
             Ok(Some(layers)) => Ok(Some((bref, layers))),
             Ok(None) => Ok(None),
@@ -2621,6 +2757,16 @@ impl<'a> Walker<'a> {
                 }
             }
         }
+        #[cfg(feature = "abi-v6")]
+        {
+            let item_end = self.items.len();
+            for record in &mut self.bg_layer_info {
+                let index = record.item_index as usize;
+                if index >= item_start && index < item_end {
+                    record.pseudo = code;
+                }
+            }
+        }
         Ok(())
     }
 
@@ -2803,7 +2949,7 @@ impl<'a> Walker<'a> {
         transform_origin: Option<[f64; 2]>,
         #[cfg_attr(not(feature = "abi-v2"), allow(unused_variables))] flags_override: Option<u32>,
         #[cfg_attr(not(feature = "abi-v2"), allow(unused_variables))] geometry_override: Option<[f64; 4]>,
-    ) {
+    ) -> usize {
         // M516: the shader reads gradient colors only from uGradTable, so the
         // element's accumulated opacity scales every stop alpha before
         // interning (`tableStops`).
@@ -2849,6 +2995,7 @@ impl<'a> Walker<'a> {
         } else {
             0
         });
+        let index = self.items.len();
         self.items.push(Item {
             kind,
             role: ROLE_CODE_GRADIENT,
@@ -2882,6 +3029,86 @@ impl<'a> Walker<'a> {
             placeholder: false,
             text_meta: 0,
         });
+        index
+    }
+
+    /// `abi-v6` conic gradient item (kind 10 `CONIC_GRAD`): stops interned
+    /// into `uGradTable` with alpha scaled by opacity, `extra = [fromAngleDeg,
+    /// centerX, centerY, 0]`, `uvRect = [stopBase, stopCount, 0, 0]` (radial
+    /// slot discipline), `flags = 0` (M974 approximation: repeating-conic
+    /// paints one sweep). Returns the emitted item index.
+    #[cfg(feature = "abi-v6")]
+    #[allow(clippy::too_many_arguments)]
+    fn emit_conic_gradient_item(
+        &mut self,
+        node_id: i32,
+        aux_handle: f64,
+        layer: &s2f::S2fGradientLayer,
+        conic: &s2f::ConicEmission,
+        box_radius: &[f64; 4],
+        screen: &[f64; 4],
+        clip: &Option<[f64; 4]>,
+        opacity: f64,
+        matrix: &Matrix6,
+        transform_origin: Option<[f64; 2]>,
+    ) -> usize {
+        let table_stops: Vec<(f64, [f64; 4])> = layer
+            .gradient
+            .stops
+            .iter()
+            .map(|stop| {
+                (
+                    stop.offset,
+                    [
+                        stop.color[0],
+                        stop.color[1],
+                        stop.color[2],
+                        clamp01(stop.color[3] * opacity),
+                    ],
+                )
+            })
+            .collect();
+        let (stop_base, stop_count) = self.grad_table.add_stops(&table_stops);
+        let mut first_color = layer
+            .gradient
+            .stops
+            .first()
+            .map(|stop| stop.color)
+            .unwrap_or([0.0, 0.0, 0.0, 0.0]);
+        first_color[3] = clamp01(first_color[3] * opacity);
+        let index = self.items.len();
+        self.items.push(Item {
+            kind: s2f::KIND_CONIC_GRAD,
+            role: ROLE_CODE_GRADIENT,
+            node_id,
+            rect: *screen,
+            matrix: *matrix,
+            transform_origin,
+            radius: *box_radius,
+            radius_y: None,
+            color: first_color,
+            border_color: crate::TRANSPARENT,
+            border_width: 0.0,
+            clip_rect: *clip,
+            texture_ref: None,
+            tex_or_atlas_page: 0.0,
+            glyph_uvs: None,
+            uv_rect: Some([stop_base as f64, stop_count as f64, 0.0, 0.0]),
+            aux_handle,
+            flags: 0,
+            opacity,
+            extra: [conic.from_angle_deg, conic.center_x, conic.center_y, 0.0],
+            border_widths: None,
+            a_extra: None,
+            border_style: None,
+            text_stroke: None,
+            #[cfg(feature = "abi-v2")]
+            clip_shape: None,
+            pseudo: 0,
+            placeholder: false,
+            text_meta: 0,
+        });
+        index
     }
 
     /// Mirrors one `emitItem` BOX-family push (combined background+border or
@@ -3499,7 +3726,7 @@ impl<'a> Walker<'a> {
     /// !hasLegacyImageRef))`). Gradient layers are paintable when resolved; a
     /// url layer is paintable when its `resource_id` matches a staged resource
     /// row; `hasLegacyImageRef` is a non-zero images-row `resource_id`.
-    #[cfg(feature = "abi-v5")]
+    #[cfg(all(feature = "abi-v5", not(feature = "abi-v6")))]
     fn s2d_take_layer_path(
         &self,
         layers: &[BackgroundLayerPlan],
@@ -3511,6 +3738,36 @@ impl<'a> Walker<'a> {
             match layer {
                 BackgroundLayerPlan::Gradient(_) => gradient_ready = true,
                 BackgroundLayerPlan::Image { resource_id } => {
+                    if self.resource_by_id(*resource_id).is_some() {
+                        paintable_url = true;
+                    }
+                }
+            }
+        }
+        let has_legacy_image_ref = extras
+            .images
+            .as_ref()
+            .map_or(false, |images| images.resource_id != 0);
+        gradient_ready || (paintable_url && (layers.len() > 1 || !has_legacy_image_ref))
+    }
+
+    /// `abi-v6` backgroundLayers path predicate: mirrors JS `layerPrepared`
+    /// (`gradientReady || (paintableUrl && (prepared.length > 1 ||
+    /// !hasLegacyImageRef))`). Every resolved gradient layer is paintable; a
+    /// url layer is paintable when its `resource_id` matches a staged resource
+    /// row; `hasLegacyImageRef` is a non-zero images-row `resource_id`.
+    #[cfg(feature = "abi-v6")]
+    fn s2f_take_layer_path(
+        &self,
+        layers: &[s2f::S2fLayerPlan],
+        extras: &PaintExtras<'_>,
+    ) -> bool {
+        let mut gradient_ready = false;
+        let mut paintable_url = false;
+        for layer in layers {
+            match layer {
+                s2f::S2fLayerPlan::Gradient(_) => gradient_ready = true,
+                s2f::S2fLayerPlan::Image { resource_id } => {
                     if self.resource_by_id(*resource_id).is_some() {
                         paintable_url = true;
                     }
@@ -3744,12 +4001,213 @@ impl<'a> Walker<'a> {
             }
         }
 
+        // abi-v6 backgroundLayers path: conic gradients emit kind 10
+        // CONIC_GRAD items, repeating layers emit tiled / clipped items, and
+        // unit-context stops resolve against the element font size / session
+        // root font size / viewport; image (url) layers mirror the abi-v5
+        // TEXTURE_QUAD emission. The path is taken only under the JS
+        // `layerPrepared` predicate; otherwise the legacy gradient /
+        // background-image / box path runs.
+        #[cfg(feature = "abi-v6")]
+        if let Some(layers) = extras.bg_layers {
+            if !layers.is_empty() && self.s2f_take_layer_path(layers, extras) {
+                if bg_visible {
+                    let mut fill = style.bg_color;
+                    fill[3] = clamp01(fill[3] * opacity);
+                    self.push_box_item(
+                        node_id,
+                        screen,
+                        &box_radius,
+                        clip,
+                        opacity,
+                        fill,
+                        crate::TRANSPARENT,
+                        0.0,
+                        ROLE_CODE_BACKGROUND,
+                        0,
+                        style.border_widths,
+                        matrix,
+                        transform_origin,
+                    );
+                }
+                let multi_layer = layers.len() > 1;
+                let single_aux = if multi_layer {
+                    -1.0
+                } else {
+                    style
+                        .gradient_ref
+                        .map(|r| (r - 1) as f64)
+                        .unwrap_or(-1.0)
+                };
+                let layer_count = layers.len() as u32;
+                for (index, layer) in layers.iter().enumerate().rev() {
+                    match layer {
+                        s2f::S2fLayerPlan::Gradient(layer) => {
+                            if let Some(tiles) = &layer.tiles {
+                                let tile_count = tiles.len() as u32;
+                                for (tile_index, tile) in tiles.iter().enumerate() {
+                                    let tile_screen =
+                                        to_screen_rect(&tile.rect, &self.input.viewport);
+                                    let mut tile_gradient = layer.gradient.clone();
+                                    tile_gradient.stops = tile.stops.clone();
+                                    let item_index = self.emit_gradient_item(
+                                        node_id,
+                                        -1.0,
+                                        &tile_gradient,
+                                        &[0.0, 0.0, 0.0, 0.0],
+                                        &tile.rect,
+                                        &tile_screen,
+                                        clip,
+                                        opacity,
+                                        matrix,
+                                        transform_origin,
+                                        Some(0),
+                                        None,
+                                    );
+                                    self.bg_layer_info.push(s2f::BgLayerInfoRecord {
+                                        item_index: item_index as u32,
+                                        node_id,
+                                        layer_index: index as u32,
+                                        layer_count,
+                                        paint: layer.info.paint,
+                                        repeat: layer.info.repeat,
+                                        fallback: layer.info.fallback,
+                                        tile_index: tile_index as u32,
+                                        tile_count,
+                                        pseudo: 0,
+                                        layer_type: s2f::BG_LAYER_TYPE_GRADIENT,
+                                    });
+                                }
+                            } else if let Some(conic) = &layer.conic {
+                                let item_index = self.emit_conic_gradient_item(
+                                    node_id,
+                                    single_aux,
+                                    layer,
+                                    conic,
+                                    &box_radius,
+                                    screen,
+                                    clip,
+                                    opacity,
+                                    matrix,
+                                    transform_origin,
+                                );
+                                self.bg_layer_info.push(s2f::BgLayerInfoRecord {
+                                    item_index: item_index as u32,
+                                    node_id,
+                                    layer_index: index as u32,
+                                    layer_count,
+                                    paint: layer.info.paint,
+                                    repeat: layer.info.repeat,
+                                    fallback: layer.info.fallback,
+                                    tile_index: 0,
+                                    tile_count: 0,
+                                    pseudo: 0,
+                                    layer_type: s2f::BG_LAYER_TYPE_GRADIENT,
+                                });
+                            } else {
+                                let item_index = self.emit_gradient_item(
+                                    node_id,
+                                    single_aux,
+                                    &layer.gradient,
+                                    &box_radius,
+                                    rect,
+                                    screen,
+                                    clip,
+                                    opacity,
+                                    matrix,
+                                    transform_origin,
+                                    Some(layer.flags),
+                                    layer.geometry,
+                                );
+                                self.bg_layer_info.push(s2f::BgLayerInfoRecord {
+                                    item_index: item_index as u32,
+                                    node_id,
+                                    layer_index: index as u32,
+                                    layer_count,
+                                    paint: layer.info.paint,
+                                    repeat: layer.info.repeat,
+                                    fallback: layer.info.fallback,
+                                    tile_index: 0,
+                                    tile_count: 0,
+                                    pseudo: 0,
+                                    layer_type: s2f::BG_LAYER_TYPE_GRADIENT,
+                                });
+                            }
+                        }
+                        s2f::S2fLayerPlan::Image { resource_id } => {
+                            if let Some(res) = self.resource_by_id(*resource_id) {
+                                let uv = res.uv_or_default();
+                                self.emit_texture_quad_item(
+                                    node_id,
+                                    s2d::ROLE_CODE_BACKGROUND_IMAGE,
+                                    screen,
+                                    &box_radius,
+                                    clip,
+                                    opacity,
+                                    matrix,
+                                    transform_origin,
+                                    &res,
+                                    uv,
+                                    s2d::IMAGE_ITEM_FLAG_LAYER,
+                                    0,
+                                    index as u32,
+                                    layer_count,
+                                );
+                            }
+                        }
+                    }
+                }
+                if border_visible {
+                    self.emit_border_only_box(
+                        node_id,
+                        style,
+                        screen,
+                        &box_radius,
+                        clip,
+                        opacity,
+                        border_pattern,
+                        matrix,
+                        transform_origin,
+                    );
+                }
+                for shadow in shadow_layers.iter().filter(|s| s.inset) {
+                    self.emit_shadow_item(
+                        node_id,
+                        shadow,
+                        shadow_aux,
+                        rect,
+                        screen,
+                        clip,
+                        &box_radius,
+                        opacity,
+                        matrix,
+                        transform_origin,
+                    );
+                }
+                self.emit_s2d_node_quads(
+                    node_id,
+                    style,
+                    rect,
+                    screen,
+                    clip,
+                    opacity,
+                    matrix,
+                    transform_origin,
+                    &box_radius,
+                    extras.images,
+                    extras.img_resource,
+                    extras.svg_resource,
+                );
+                return;
+            }
+        }
+
         // abi-v5 backgroundLayers path: gradient layers mirror the abi-v2
         // branch; image (url) layers emit TEXTURE_QUAD role 13 items in
         // reverse layer order (unresolved resources skipped). The path is
         // taken only under the JS `layerPrepared` predicate; otherwise the
         // legacy gradient / background-image / box path runs.
-        #[cfg(feature = "abi-v5")]
+        #[cfg(all(feature = "abi-v5", not(feature = "abi-v6")))]
         if let Some(layers) = extras.bg_layers {
             if !layers.is_empty() && self.s2d_take_layer_path(layers, extras) {
                 if bg_visible {
@@ -5195,6 +5653,21 @@ pub fn build_plan_v5<'a>(
     build_plan_inner(input, SideCtx::with_v5(side, v4, v5))
 }
 
+/// Build plan items under feature `abi-v6` with the S2f gradient context
+/// (`V6Input`: session root font size and repeating-gradient tile budget) on
+/// top of the `abi-v5` S2d resource input. A `None` `v6` uses the JS defaults
+/// (`rootFontSize = 16`, `maxGradientRepeatTiles = 512`).
+#[cfg(feature = "abi-v6")]
+pub fn build_plan_v6<'a>(
+    input: &'a PlanInput<'a>,
+    side: Option<&'a SideTableView<'a>>,
+    v4: Option<&'a V4Input<'a>>,
+    v5: Option<&'a V5Input<'a>>,
+    v6: Option<&'a V6Input>,
+) -> Result<PlanOutput, PlanError> {
+    build_plan_inner(input, SideCtx::with_v6(side, v4, v5, v6))
+}
+
 fn build_plan_inner<'a>(
     input: &'a PlanInput<'a>,
     side: SideCtx<'a>,
@@ -5277,6 +5750,8 @@ fn build_plan_inner<'a>(
             filter_functions: Vec::new(),
             #[cfg(feature = "abi-v5")]
             image_items: Vec::new(),
+            #[cfg(feature = "abi-v6")]
+            bg_layer_info: Vec::new(),
         });
     }
     // Pass 1: per-row structural validation (node kind, ranges, pseudo flag
@@ -5408,6 +5883,8 @@ fn build_plan_inner<'a>(
         resources: resource_table,
         #[cfg(feature = "abi-v5")]
         image_items: Vec::new(),
+        #[cfg(feature = "abi-v6")]
+        bg_layer_info: Vec::new(),
     };
     let root_ctx = WalkCtx {
         clip_layout: None,
@@ -5458,6 +5935,15 @@ fn build_plan_inner<'a>(
         let mut table =
             Vec::with_capacity(walker.image_items.len() * s2d::IMAGE_ITEM_STRIDE_FLOATS);
         for record in &walker.image_items {
+            record.write_row(&mut table);
+        }
+        table
+    };
+    #[cfg(feature = "abi-v6")]
+    let bg_layer_info = {
+        let mut table =
+            Vec::with_capacity(walker.bg_layer_info.len() * s2f::BG_LAYER_INFO_STRIDE_FLOATS);
+        for record in &walker.bg_layer_info {
             record.write_row(&mut table);
         }
         table
@@ -5513,6 +5999,8 @@ fn build_plan_inner<'a>(
         filter_functions,
         #[cfg(feature = "abi-v5")]
         image_items,
+        #[cfg(feature = "abi-v6")]
+        bg_layer_info,
     })
 }
 

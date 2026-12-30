@@ -1151,3 +1151,71 @@ pub extern "C" fn air_render_image_item_ptr(handle: u32) -> *const f32 {
 pub extern "C" fn air_render_image_item_stride_floats() -> u32 {
     crate::s2d::IMAGE_ITEM_STRIDE_FLOATS as u32
 }
+
+// ---- Render ABI v6 S2f conic / repeating / unit-context exports (M378) ----
+//
+// Compiled only under Cargo feature `abi-v6 = ["abi-v5"]` (default off): the
+// v1 (43 functions / 46 exports), abi-v2 (52/55), abi-v3 (55/58), abi-v4
+// (68/71) and abi-v5 (73/76) artifacts stay unchanged; abi-v6 adds 4 exports
+// (77 functions / 80 exports).
+
+/// Stage the build-wide gradient context (feature `abi-v6`): `root_font_size`
+/// (CSS px; finite and `>= 0`) and `max_gradient_repeat_tiles` (`0` restores
+/// the default 512, values above 4096 clamp to 4096). NaN / infinite /
+/// negative `root_font_size` fails closed with `STATUS_INVALID_ARGUMENT` and
+/// leaves the previous context untouched; an invalid handle returns
+/// `STATUS_INVALID_HANDLE`.
+#[cfg(feature = "abi-v6")]
+#[no_mangle]
+pub extern "C" fn air_render_set_context(
+    handle: u32,
+    root_font_size: f32,
+    max_gradient_repeat_tiles: u32,
+) -> u32 {
+    match with_session(handle, |s| {
+        s.set_context(root_font_size, max_gradient_repeat_tiles)
+    }) {
+        Some(status) => status,
+        None => STATUS_INVALID_HANDLE,
+    }
+}
+
+/// Background-layer info table row count (each row is
+/// `s2f::BG_LAYER_INFO_STRIDE_FLOATS` = 12 f32 words, item-ordered over the
+/// emitted backgroundLayers gradient items).
+#[cfg(feature = "abi-v6")]
+#[no_mangle]
+pub extern "C" fn air_render_bg_layer_info_count(handle: u32) -> u32 {
+    read_session(handle, |s| {
+        (s.bg_layer_info.len() / crate::s2f::BG_LAYER_INFO_STRIDE_FLOATS) as u32
+    })
+    .unwrap_or(0)
+}
+
+/// Background-layer info table payload pointer (f32; gate on
+/// `air_render_bg_layer_info_count`; valid until the next mutating call on
+/// the session).
+#[cfg(feature = "abi-v6")]
+#[no_mangle]
+pub extern "C" fn air_render_bg_layer_info_ptr(handle: u32) -> *const f32 {
+    SESSIONS.with(|cell| {
+        let table = cell.borrow();
+        if handle == 0 {
+            return std::ptr::null();
+        }
+        match table
+            .get((handle - 1) as usize)
+            .and_then(|slot| slot.as_ref())
+        {
+            Some(session) => session.bg_layer_info.as_ptr(),
+            None => std::ptr::null(),
+        }
+    })
+}
+
+/// Background-layer info table row stride in f32 words (12).
+#[cfg(feature = "abi-v6")]
+#[no_mangle]
+pub extern "C" fn air_render_bg_layer_info_stride_floats() -> u32 {
+    crate::s2f::BG_LAYER_INFO_STRIDE_FLOATS as u32
+}

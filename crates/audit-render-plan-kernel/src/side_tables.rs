@@ -333,7 +333,7 @@ fn layer_stop_offset(stop: &audit_ust1::GradientStop) -> Result<LayerStopOffset,
     }
 }
 
-fn normalize_gradient_angle(angle: f64) -> f64 {
+pub(crate) fn normalize_gradient_angle(angle: f64) -> f64 {
     let mod360 = angle % 360.0;
     if mod360 < 0.0 {
         mod360 + 360.0
@@ -360,7 +360,7 @@ fn axis_aligned_sin_cos(angle_deg: f64) -> (f64, f64) {
     (rad.sin(), rad.cos())
 }
 
-fn linear_gradient_line_length(angle_deg: f64, w: f64, h: f64) -> f64 {
+pub(crate) fn linear_gradient_line_length(angle_deg: f64, w: f64, h: f64) -> f64 {
     let (sin, cos) = axis_aligned_sin_cos(angle_deg);
     (w * sin).abs() + (h * cos).abs()
 }

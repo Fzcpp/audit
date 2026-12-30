@@ -120,6 +120,21 @@
 //! stride stays 72 f32 and words 70/71 stay as defined above; role codes
 //! 13/14/15 append to the M268 / M297 roles 9..12. `air_render_abi_version`
 //! stays 3.
+//!
+//! Cargo feature `abi-v6 = ["abi-v5"]` (default off, M378) adds the S2f
+//! conic / repeating / unit-context slice on top of the `abi-v5` surface
+//! (77 functions / 80 exports with `abi-v6` on; the 43/46, 52/55, 55/58,
+//! 68/71 and 73/76 lower-profile surfaces stay unchanged): conic gradients
+//! (UST1 kinds 3 / 6) emit `KIND_CONIC_GRAD` (10) items with
+//! `extra = [fromAngleDeg, centerX, centerY, 0]` and `uvRect = [stopBase,
+//! stopCount, 0, 0]`; repeating backgroundLayers tiled (feature 22) and
+//! clipped cycle-window (feature 23) layers are implemented (features 19 /
+//! 22 / 23 retired); layer stop lengths resolve em / rem / vw / vh through
+//! the element font size, session root font size and viewport
+//! (`air_render_set_context`, `air_render_set_viewport`); and the
+//! background-layer info table (`air_render_bg_layer_info_*`, stride 12 f32)
+//! reports per-item mirror metadata. Item row stride stays 72 f32 and words
+//! 70/71 stay untouched. `air_render_abi_version` stays 3.
 
 pub mod core_embed;
 pub mod gradient;
@@ -133,6 +148,8 @@ pub mod wasm_abi;
 pub mod side_tables;
 #[cfg(feature = "abi-v5")]
 pub mod s2d;
+#[cfg(feature = "abi-v6")]
+pub mod s2f;
 #[cfg(feature = "abi-v2")]
 pub use side_tables::{
     FILTER_KIND_BLUR, FILTER_KIND_BRIGHTNESS, FILTER_KIND_CONTRAST, FILTER_KIND_DROP_SHADOW,
