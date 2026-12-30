@@ -203,6 +203,47 @@ function decodeVisitAnimationStyle(row, tables) {
   return v2AnimationStyleFromRow(state.row, tables);
 }
 
+// Kernel-decoded style side tables (style kernel `air_style_side_bytes_*`
+// decoded through `decodeSideTables`) carry the 12 typed table arrays PLUS the
+// decoded string pools (`resources` / `fontFamilies` / `keyframes` /
+// `properties` / optional `gridLineNames`). `packUst1SideTables` validates a
+// bare ASV2 container and rejects those extra pool fields, so wrap the decoded
+// shape as `{ tables, stringPools }` (the accepted decoded-container form)
+// before packing, mirroring render-plan-core.mjs `sideTablesUst1Input`. JS
+// resolver side tables (12 arrays, no pools) and existing UST1 words/docs pass
+// through unchanged.
+const SIDE_TABLE_STRING_POOL_KEYS = Object.freeze([
+  'resources',
+  'fontFamilies',
+  'keyframes',
+  'properties',
+  'gridLineNames',
+]);
+
+function sideTablesUst1Input(input) {
+  if (!isObjectLike(input) || Array.isArray(input) || ArrayBuffer.isView(input)) return input;
+  if (input instanceof Uint32Array) return input;
+  if (isObjectLike(input.tables)) return input;
+  const tables = {};
+  for (const kind of SIDE_TABLE_KIND) {
+    const value = input[kind];
+    if (!Array.isArray(value)) return input;
+    tables[kind] = value;
+  }
+  const stringPools = {};
+  let hasPool = false;
+  for (const key of SIDE_TABLE_STRING_POOL_KEYS) {
+    const pool = input[key];
+    if (Array.isArray(pool)) {
+      // Kernel-decoded pools are 0-based (`pool[id - 1]`); asv2ToUst1's
+      // `stringPools` are 1-based (`pool[id]`, index 0 ignored).
+      stringPools[key] = [undefined, ...pool];
+      hasPool = true;
+    }
+  }
+  return hasPool ? { tables, stringPools } : input;
+}
+
 function readProvider(frameInput, primary, alias) {
   if (typeof frameInput[primary] === 'function') return frameInput[primary];
   if (typeof frameInput[alias] === 'function') return frameInput[alias];
@@ -239,7 +280,7 @@ function createHostAnimationSamplerInternal(adapter, options = {}) {
     if (tables === null || tables === undefined) return packUst1SideTables(null);
     if (isObjectLike(tables)) {
       if (ust1Cache.has(tables)) return ust1Cache.get(tables);
-      const words = packUst1SideTables(tables);
+      const words = packUst1SideTables(sideTablesUst1Input(tables));
       ust1Cache.set(tables, words);
       return words;
     }

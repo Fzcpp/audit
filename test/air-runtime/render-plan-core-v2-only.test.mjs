@@ -591,11 +591,6 @@ function runAssembly({ styleKernelMode, renderPlanMode }) {
     unifiedCore: V3_CORE,
     styleKernelMode,
     renderPlanMode,
-    // M383: default transition sampling routes kernel-decoded side tables
-    // (with string pools) through host-animation-sampler's packUst1SideTables,
-    // which still rejects pool fields (out-of-scope follow-up); transitions
-    // off keeps this fixture on the combined style-kernel + render-kernel path.
-    transitions: false,
   });
   const plans = [];
   const originalDrawPlan = handle.renderer.drawPlan;
