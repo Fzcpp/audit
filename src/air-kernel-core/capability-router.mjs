@@ -1,6 +1,6 @@
 /**
- * Pure JS capability / feature router for the dual-path (legacy kernels vs.
- * unified core) migration.
+ * Pure JS capability / feature router for the unified core vs. legacy table
+ * routing contract.
  *
  * The unified persistent core (`audit_core.wasm`, ADR-030) is expected to
  * export a `air_core_capabilities() -> u32` probe next to
@@ -10,11 +10,11 @@
  * namespace, and decides per namespace whether a caller may use the core
  * table or must stay on the legacy table.
  *
- * Namespaces (export prefixes in the committed per-kernel dist artifacts
+ * Namespaces (export prefixes in the unified core / per-kernel dist artifacts
  * under `crates/<crate>/dist/`):
  *   - `layout`  -> `air_layout_*`  (audit-layout-kernel)
  *   - `style`   -> `air_style_*`   (audit-style-kernel)
- *   - `render`  -> `air_render_*`  (audit-render-plan-kernel)
+ *   - `render`  -> `air_render_*`  (unified core render namespace)
  *   - `font`    -> `fs_*`          (audit-font-shaper)
  *
  * Fail-closed contract:

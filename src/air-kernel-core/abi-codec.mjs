@@ -11,7 +11,7 @@
  *     layouts (`V2AbiNodePatchDesc`, `V2AbiNewRowDesc`,
  *     `V2AbiRowSelectorDesc`, `V2AbiTextRunDesc`, `V2AbiDeltaDesc`).
  *   - `crates/audit-style-kernel/src/abi.rs` (ABI version 1) and
- *     `crates/audit-render-plan-kernel/src/lib.rs` (ABI version 3) only
+ *     the unified core render namespace (render ABI version 3) only
  *     contribute their per-kernel `*_abi_version` constants; the unified
  *     header version is the layout ABI version (2).
  *

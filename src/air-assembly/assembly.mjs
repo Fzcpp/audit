@@ -120,24 +120,21 @@
  *     namespace (`1 << 4`) supplies the font shaper (`createFontShaper({ exports })` over
  *     the same shared exports/memory) when `shaper` / `shaperWasmBytes` are absent — explicit
  *     shaper inputs still win and FontAsset mode stays unchanged. A binding advertising the
- *     RENDER namespace (`1 << 3`) is forwarded to runtime deps (`deps.unifiedCore`) when the
- *     host supplies `options.renderPlanKernelResolver` (runtime.mjs requires a resolver for
- *     raw sources because the adapter stays out of the wx engine bundle); pre-resolved
- *     `options.renderPlanKernel` / `renderPlanBridge` / `renderPlanCore` pass through
- *     directly and take precedence over the raw binding forwarding (`null` counts as absent),
- *     and raw bindings without a resolver keep the pure-JS render plan in explicit `'js'` mode.
+ *     RENDER namespace (`1 << 3`) is forwarded to runtime deps (`deps.unifiedCore`) in kernel
+ *     mode (the runtime resolves the core adapter from it directly); pre-resolved
+ *     `options.renderPlanCore` / `options.renderPlanKernel` pass through directly and take
+ *     precedence over the raw binding forwarding (`null` counts as absent).
  *
  * Render-plan mode (M266/M387, M259 runtime deps forwarding):
  *   - `options.renderPlanMode: 'kernel'` (default since M387) selects the M259 production staging
  *     adapter (`src/air-runtime/render-plan-core.mjs`) in the runtime; the core
  *     adapter is resolved from `options.renderPlanCore` / `options.renderPlanKernel`
  *     (core adapter or raw binding) or, when neither is supplied, from a
- *     RENDER-capable unified-core binding forwarded as `deps.unifiedCore` even
- *     without `options.renderPlanKernelResolver` (runtime constructs the adapter
- *     itself in kernel mode). Missing/unsupported cores fail closed at frame time
- *     (`KERNEL_UNAVAILABLE` / typed adapter error); there is no silent JS fallback.
- *     The normalized mode is always forwarded to runtime deps, including
- *     when the option was omitted.
+ *     RENDER-capable unified-core binding forwarded as `deps.unifiedCore` (runtime
+ *     constructs the adapter itself in kernel mode). Missing/unsupported cores fail
+ *     closed at frame time (`KERNEL_UNAVAILABLE` / typed adapter error); there is no
+ *     silent JS fallback. The normalized mode is always forwarded to runtime deps,
+ *     including when the option was omitted.
  *   - `options.renderPlanMode: 'js'` keeps the pure-JS `buildRenderPlan` frame path byte-identical.
  *     Invalid `renderPlanMode` values fail closed at construction with
  *     `AirAssemblyError(INVALID_OPTIONS)`.
@@ -3230,40 +3227,29 @@ export function createAir1RuntimeAssembly(options = {}) {
       packOptions: options.packOptions,
       metricsProvider: fontEngine.metricsProvider,
     };
-    // M132: render-plan kernel injection pass-through (M114 runtime deps).
-    // Runtime intentionally does not import the render-plan kernel adapter; raw
-    // unified-core sources therefore require a host resolver, so the raw
-    // unifiedCore binding is handed to runtime only with an injected resolver
-    // and when the core advertises the RENDER namespace. Pre-resolved kernel /
-    // bridge handles pass through directly and leave the default pure-JS frame
-    // path unchanged.
+    // M132/M259: render-plan kernel sources (M114 runtime deps).
+    // Runtime does not import the render-plan core adapter; the raw unified-core
+    // binding is handed to runtime when the core advertises the RENDER namespace.
+    // Pre-resolved `renderPlanCore` / `renderPlanKernel` pass through directly.
     if (options.renderPlanKernel !== undefined) deps.renderPlanKernel = options.renderPlanKernel;
-    if (options.renderPlanBridge !== undefined) deps.renderPlanBridge = options.renderPlanBridge;
     if (options.renderPlanCore !== undefined) deps.renderPlanCore = options.renderPlanCore;
-    if (options.renderPlanKernelResolver !== undefined) deps.renderPlanKernelResolver = options.renderPlanKernelResolver;
     // M266/M387: forward the M259 render-plan mode. The normalized default
     // (kernel) is always forwarded so the runtime receives the default kernel
     // mode and the RENDER-capable unifiedCore forwarding below activates when
     // the option was omitted.
     deps.renderPlanMode = renderPlanMode;
-    // A host-supplied pre-resolved kernel / bridge / core is itself a runtime
-    // kernel source (null is treated as absent, matching runtime's dep read);
-    // it wins over forwarding the raw unifiedCore binding, which would
-    // otherwise combine two sources and fail runtime deps validation.
+    // A host-supplied pre-resolved core is itself a runtime kernel source (null
+    // is treated as absent, matching runtime's dep read); it wins over forwarding
+    // the raw unifiedCore binding, which would otherwise combine two sources and
+    // fail runtime deps validation.
     const hasPreResolvedRenderPlanCore = (options.renderPlanCore !== undefined && options.renderPlanCore !== null)
       || (options.renderPlanKernel !== undefined && options.renderPlanKernel !== null);
-    const hasPreResolvedRenderPlanKernel = hasPreResolvedRenderPlanCore
-      || (options.renderPlanBridge !== undefined && options.renderPlanBridge !== null);
     // M259/M266: in kernel mode the runtime resolves the core adapter from
-    // deps.renderPlanCore / renderPlanKernel / unifiedCore directly (no
-    // renderPlanKernelResolver needed for a raw unified-core binding), so a
+    // deps.renderPlanCore / renderPlanKernel / unifiedCore directly, so a
     // RENDER-capable unifiedCore forwards whenever no pre-resolved core source
-    // is supplied. JS mode keeps the resolver-gated forwarding unchanged.
+    // is supplied.
     const forwardUnifiedCoreAsRenderPlanSource = renderPlanMode === RENDER_PLAN_MODE_KERNEL
-      ? !hasPreResolvedRenderPlanCore
-      : options.renderPlanKernelResolver !== undefined
-        && options.renderPlanKernelResolver !== null
-        && !hasPreResolvedRenderPlanKernel;
+      && !hasPreResolvedRenderPlanCore;
     if (layoutCoreBinding !== null
       && layoutCoreCapabilities !== null
       && (layoutCoreCapabilities & LAYOUT_CORE_CAP_RENDER) !== 0

@@ -119,33 +119,16 @@
  *     fingerprints the v2 table content like the v1 side tables, so in-place row mutation rebuilds the
  *     plan), `deps.viewport`,
  *     `deps.now`, `deps.requestFrame`, `deps.cancelFrame`, `deps.bootPrewarmMs`, `deps.packOptions`, `deps.scheduler`.
- *   - `deps.renderPlanKernel` (optional, M114): prepared render-plan kernel invocation. Accepts an already-resolved
- *     kernel handle (from `resolveRenderPlanKernel` / `createRenderPlanKernel`, exported by
- *     `air-runtime/index.mjs`), an existing `RenderPlanBridge` (`build(input)`), or a factory function returning
- *     one. `deps.renderPlanBridge` accepts a bridge or handle. Raw sources — `deps.renderPlanCore` /
- *     `deps.unifiedCore`, `deps.renderPlanWasmBytes` / `deps.renderPlanWasmModule` / `deps.renderPlanWasmExports`,
- *     or raw unified-core `{ exports, memory }` values in `deps.renderPlanKernel` — are resolved only through an
- *     injected `deps.renderPlanKernelResolver(source, deps)` (for example `resolveRenderPlanKernel` from
- *     `air-runtime/index.mjs`); host boot can also resolve once with `resolveRuntimeRenderPlanKernel(deps)` and
- *     inject the handle as `deps.renderPlanKernel` (at most one source). `runtime.mjs` intentionally does not
- *     import the legacy kernel module or `air-kernel-bridge` (they stay out of the wx shared engine bundle); raw
- *     sources without a resolver fail closed. The resolved kernel is exposed as `runtime.renderPlanKernel` (`null`
- *     when absent) plus `runtime.setRenderPlanKernel(value)` (late wiring after construction),
- *     `runtime.invokeRenderPlanKernel(input)` and `runtime.disposeRenderPlanKernel()`. Unless
- *     `deps.renderPlanMode === 'kernel'` the injected kernel does not replace the pure-JS `buildRenderPlan`
- *     frame path, so frame output is unchanged whether or not a kernel is injected.
  *   - `deps.renderPlanMode` (M259/M387, optional): `'kernel'` (default since M387) or `'js'` (explicit legacy pure-JS
  *     oracle). In kernel mode the frame build path replaces
  *     `buildRenderPlan` / `createDrawRenderPlan` / `packRenderPlan` with `adapter.buildPlan(input)` from a core
  *     adapter resolved from `deps.renderPlanCore` / `deps.renderPlanKernel` (adapter handle) / `deps.unifiedCore`
- *     (raw unified-core `{ exports, memory }` binding or exports table, Core ABI 2/3/4) / `deps.renderPlanCoreResolver`;
+ *     (raw unified-core `{ exports, memory }` binding or exports table, Core ABI 2/3/4/5) / `deps.renderPlanCoreResolver`;
  *     the adapter's `plan` / `drawPlan` / `packed` / `drawPacked` feed the existing cache-reuse, backdrop segment,
  *     composite ctx and diagnostics paths. No silent JS fallback: unsupported features fail closed through the
  *     frame guard. `runtime.renderPlanCore` exposes the resolved adapter (`null` in js mode) and
- *     `runtime.setRenderPlanKernel(value)` accepts an adapter or raw core binding in kernel mode. M254:
- *     `runtime.invokeRenderPlanKernelFromSegments(input, segments)` routes Core ABI v3 handoff builds through the
- *     kernel/bridge `buildFromSegments` and fails closed with `KERNEL_UNAVAILABLE` when the kernel is absent or
- *     cannot consume segments. M320 S3a fail-closed telemetry: typed `RenderPlanCoreError` failures from
+ *     `runtime.setRenderPlanKernel(value)` accepts an adapter or raw core binding in kernel mode.
+ *     M320 S3a fail-closed telemetry: typed `RenderPlanCoreError` failures from
  *     `adapter.buildPlan` increment `kernelFailClosed` (the frame fails closed), `kernelFailClosedByCode` (error code -> count), `kernelFailClosedByFeature` (stable feature label:
  *     resolved kernel feature name for `KERNEL_UNSUPPORTED_FEATURE`, including local labels for kernel codes 25..29,
  *     or the adapter reason/feature string for pre-scan failures) and `lastKernelFailClosed` (`{ code, feature,
@@ -1367,21 +1350,11 @@ function measureTextProvider(measureText) {
   };
 }
 
-// M114: prepared render-plan kernel invocation. `runtime.mjs` is reachable from the wx shared
-// engine bundle (`air-assembly/assembly.mjs` <- `tools/wx-build/engine-entry.mjs`), so it
-// deliberately does NOT import `./render-plan-kernel.mjs` or
-// `../air-kernel-bridge/render-plan-bridge.mjs`: the adapter/bridge stay out of that module
-// graph and every wx bundle (~94 KB minified) while the default frame path still builds plans
-// with the pure-JS `buildRenderPlan`. Host boot resolves raw unified-core `{ exports, memory }`
-// / standalone wasm sources with `resolveRenderPlanKernel` or `resolveRuntimeRenderPlanKernel`
-// (both exported from `air-runtime/index.mjs`) and injects the resolved kernel handle, a
-// bridge, a factory, or a resolver. Runtime-local kernel errors mirror the adapter's
-// `RenderPlanKernelError` name/code contract without sharing its module.
-const RUNTIME_KERNEL_ERROR_CODES = Object.freeze({
+// M259: runtime-local kernel errors mirror the `RenderPlanKernelError` name/code
+// contract of the render-plan core adapter without importing it.
+export const RUNTIME_KERNEL_ERROR_CODES = Object.freeze({
   INVALID_OPTIONS: 'INVALID_OPTIONS',
   INVALID_SOURCE: 'INVALID_SOURCE',
-  BRIDGE_INVALID: 'BRIDGE_INVALID',
-  BRIDGE_DISPOSED: 'BRIDGE_DISPOSED',
   DISPOSED: 'DISPOSED',
   KERNEL_UNAVAILABLE: 'KERNEL_UNAVAILABLE',
 });
@@ -1428,194 +1401,11 @@ function kernelValueShape(value) {
   return { kind: 'none' };
 }
 
-const RUNTIME_KERNEL_RAW_HINT = 'raw { exports, memory } / wasm sources are resolved by resolveRenderPlanKernel or resolveRuntimeRenderPlanKernel from air-runtime/index.mjs at host boot, or through deps.renderPlanKernelResolver';
-
-// Wraps a bare bridge ({ build(input) }, e.g. a RenderPlanBridge) in the kernel-handle shape
-// without importing the bridge module. Non-owned: dispose closes only this wrapper.
-function createRuntimeBridgeKernel(bridge) {
-  const state = { disposed: false };
-  const assertOpen = () => {
-    if (state.disposed) {
-      throw runtimeKernelError('render-plan bridge kernel has been disposed', RUNTIME_KERNEL_ERROR_CODES.DISPOSED);
-    }
-  };
-  function build(input) {
-    assertOpen();
-    return bridge.build(input);
-  }
-  function invoke(input) {
-    return build(input);
-  }
-  function buildSnapshot(snapshot) {
-    assertOpen();
-    if (typeof bridge.buildSnapshot === 'function') return bridge.buildSnapshot(snapshot);
-    throw runtimeKernelError(
-      'render-plan bridge does not expose buildSnapshot; inject a resolved kernel handle (resolveRenderPlanKernel) instead of a bare bridge for snapshot builds',
-      RUNTIME_KERNEL_ERROR_CODES.INVALID_SOURCE,
-    );
-  }
-  function tryBuild(input) {
-    assertOpen();
-    if (typeof bridge.tryBuild === 'function') return bridge.tryBuild(input);
-    try {
-      return { ok: true, result: build(input) };
-    } catch (error) {
-      return { ok: false, error };
-    }
-  }
-  function dispose() {
-    if (state.disposed) return false;
-    state.disposed = true;
-    return false;
-  }
-  function handoffMethod(name) {
-    const res = kernelProp(bridge, name);
-    if (!res.ok || typeof res.value !== 'function') {
-      throw runtimeKernelError(
-        `render-plan bridge does not implement ${name} (handoff segment consumption requires a RenderPlanBridge over an ABI v3 core)`,
-        RUNTIME_KERNEL_ERROR_CODES.KERNEL_UNAVAILABLE,
-        { method: name },
-      );
-    }
-    return res.value;
-  }
-  function buildFromSegments(input, segments) {
-    assertOpen();
-    return handoffMethod('buildFromSegments').call(bridge, input, segments);
-  }
-  function setStylesFromSegment(segmentId) {
-    assertOpen();
-    return handoffMethod('setStylesFromSegment').call(bridge, segmentId);
-  }
-  function setSideTablesFromSegment(segmentId) {
-    assertOpen();
-    return handoffMethod('setSideTablesFromSegment').call(bridge, segmentId);
-  }
-  function setTreeFromSegments(nodesSegmentId, childrenSegmentId) {
-    assertOpen();
-    return handoffMethod('setTreeFromSegments').call(bridge, nodesSegmentId, childrenSegmentId);
-  }
-  const kernel = {
-    get mode() { return 'bridge'; },
-    get namespace() { return 'render'; },
-    get abiVersion() {
-      const res = kernelProp(bridge, 'abiVersion');
-      return res.ok && typeof res.value === 'number' ? res.value : null;
-    },
-    get capabilities() {
-      const res = kernelProp(bridge, 'capabilities');
-      return res.ok && typeof res.value === 'number' ? res.value : null;
-    },
-    get coreAbiVersion() {
-      const res = kernelProp(bridge, 'coreAbiVersion');
-      return res.ok && typeof res.value === 'number' ? res.value : null;
-    },
-    get handoffAvailable() {
-      const res = kernelProp(bridge, 'handoffAvailable');
-      return res.ok && res.value === true;
-    },
-    get bridge() { return bridge; },
-    get exports() { return null; },
-    get ownedBridge() { return false; },
-    get disposed() { return state.disposed; },
-    hasCapability() { return false; },
-    describe() {
-      return Object.freeze({
-        mode: 'bridge',
-        namespace: 'render',
-        abiVersion: kernel.abiVersion,
-        coreAbiVersion: null,
-        capabilities: null,
-        ownedBridge: false,
-        disposed: state.disposed,
-      });
-    },
-    build,
-    invoke,
-    buildSnapshot,
-    tryBuild,
-    buildFromSegments,
-    setStylesFromSegment,
-    setSideTablesFromSegment,
-    setTreeFromSegments,
-    dispose,
-  };
-  Object.freeze(kernel);
-  return kernel;
-}
-
-function normalizeInjectedKernel(value, label, rejectCode) {
-  if (!value || (typeof value !== 'object' && typeof value !== 'function') || Array.isArray(value)) {
-    throw runtimeKernelError(
-      `${label} must be a resolved render-plan kernel handle or bridge ({ build(input) }); ${RUNTIME_KERNEL_RAW_HINT}`,
-      rejectCode,
-      { source: label },
-    );
-  }
-  const shape = kernelValueShape(value);
-  if (shape.kind === 'error') {
-    throw runtimeKernelError(
-      `${label}.${shape.field} getter threw: ${kernelErrorText(shape.error)}`,
-      rejectCode,
-      { source: label, field: shape.field, cause: shape.error },
-    );
-  }
-  if (shape.kind === 'none') {
-    throw runtimeKernelError(
-      `${label} is not a resolved render-plan kernel handle or bridge ({ build(input) }); ${RUNTIME_KERNEL_RAW_HINT}`,
-      rejectCode,
-      { source: label },
-    );
-  }
-  const disposedRes = kernelProp(value, 'disposed');
-  if (!disposedRes.ok) {
-    throw runtimeKernelError(
-      `${label}.disposed getter threw: ${kernelErrorText(disposedRes.error)}`,
-      rejectCode,
-      { source: label, cause: disposedRes.error },
-    );
-  }
-  if (disposedRes.value === true) {
-    if (shape.kind === 'handle') {
-      throw runtimeKernelError(`${label} render-plan kernel has been disposed`, RUNTIME_KERNEL_ERROR_CODES.DISPOSED, { source: label });
-    }
-    throw runtimeKernelError(`${label} render-plan bridge has been disposed`, RUNTIME_KERNEL_ERROR_CODES.BRIDGE_DISPOSED, { source: label });
-  }
-  if (shape.kind === 'handle') return value;
-  return createRuntimeBridgeKernel(value);
-}
-
-const RUNTIME_KERNEL_SOURCE_KEYS = Object.freeze([
-  'renderPlanKernel',
-  'renderPlanBridge',
-  'renderPlanCore',
-  'unifiedCore',
-  'renderPlanWasmBytes',
-  'renderPlanWasmModule',
-  'renderPlanWasmExports',
-]);
-
-function readKernelDep(deps, key) {
-  const result = kernelProp(deps, key);
-  if (!result.ok) {
-    throw runtimeKernelError(
-      `runtime deps.${key} getter threw: ${kernelErrorText(result.error)}`,
-      RUNTIME_KERNEL_ERROR_CODES.INVALID_OPTIONS,
-      { key, cause: result.error },
-    );
-  }
-  return result.value;
-}
-
 function kernelSourceForResolver(key, value) {
   switch (key) {
     case 'renderPlanKernel': return value;
-    case 'renderPlanBridge': return { bridge: value };
     case 'renderPlanCore': return { renderPlanCore: value };
     case 'unifiedCore': return { unifiedCore: value };
-    case 'renderPlanWasmBytes': return { wasmBytes: value };
-    case 'renderPlanWasmModule': return { wasmModule: value };
-    case 'renderPlanWasmExports': return { exports: value };
     default: return value;
   }
 }
@@ -1819,90 +1609,6 @@ function resolveKernelModeCoreAdapter(deps) {
   }
 }
 
-function invokeKernelResolver(resolver, source, deps, sourceKey) {
-  let resolved;
-  try {
-    resolved = resolver(source, deps);
-  } catch (error) {
-    if (isKernelTypedError(error)) throw error;
-    throw runtimeKernelError(
-      `render-plan kernel resolver threw: ${kernelErrorText(error)}`,
-      RUNTIME_KERNEL_ERROR_CODES.INVALID_SOURCE,
-      { source: sourceKey, cause: error },
-    );
-  }
-  if (resolved === null || resolved === undefined) return null;
-  return normalizeInjectedKernel(
-    resolved,
-    `deps.renderPlanKernelResolver result (${sourceKey})`,
-    RUNTIME_KERNEL_ERROR_CODES.INVALID_SOURCE,
-  );
-}
-
-function resolveInjectedRenderPlanKernel(deps) {
-  const resolverRaw = readKernelDep(deps, 'renderPlanKernelResolver');
-  if (resolverRaw !== undefined && resolverRaw !== null && typeof resolverRaw !== 'function') {
-    throw runtimeKernelError(
-      `runtime deps.renderPlanKernelResolver must be a function (source, deps) => kernel handle | bridge | null (received ${typeof resolverRaw})`,
-      RUNTIME_KERNEL_ERROR_CODES.INVALID_OPTIONS,
-      { key: 'renderPlanKernelResolver', type: typeof resolverRaw },
-    );
-  }
-  const resolver = typeof resolverRaw === 'function' ? resolverRaw : null;
-  const supplied = [];
-  for (const key of RUNTIME_KERNEL_SOURCE_KEYS) {
-    const value = readKernelDep(deps, key);
-    if (value !== undefined && value !== null) supplied.push([key, value]);
-  }
-  if (supplied.length > 1) {
-    throw runtimeKernelError(
-      `runtime deps combine multiple render-plan kernel sources (${supplied.map((entry) => entry[0]).join(', ')})`,
-      RUNTIME_KERNEL_ERROR_CODES.INVALID_OPTIONS,
-      { conflict: supplied.map((entry) => entry[0]) },
-    );
-  }
-  if (supplied.length === 0) {
-    if (!resolver) return { kernel: null, resolver: null };
-    return { kernel: invokeKernelResolver(resolver, undefined, deps, 'factory'), resolver };
-  }
-  const [key, value] = supplied[0];
-  if (key === 'renderPlanKernel' && typeof value === 'function') {
-    const produced = callKernelFactory(value, deps, 'deps.renderPlanKernel');
-    const kernel = produced === null || produced === undefined
-      ? null
-      : normalizeInjectedKernel(produced, 'deps.renderPlanKernel() factory result', RUNTIME_KERNEL_ERROR_CODES.INVALID_SOURCE);
-    return { kernel, resolver };
-  }
-  const rejectCode = key === 'renderPlanBridge'
-    ? RUNTIME_KERNEL_ERROR_CODES.BRIDGE_INVALID
-    : RUNTIME_KERNEL_ERROR_CODES.INVALID_SOURCE;
-  const label = `deps.${key}`;
-  const shape = kernelValueShape(value);
-  if (shape.kind !== 'none') {
-    return { kernel: normalizeInjectedKernel(value, label, rejectCode), resolver };
-  }
-  if (!resolver) {
-    if (key === 'renderPlanKernel' || key === 'renderPlanBridge') {
-      // Throws INVALID_SOURCE/BRIDGE_INVALID with the host-boot resolution guidance.
-      normalizeInjectedKernel(value, label, rejectCode);
-    }
-    throw runtimeKernelError(
-      `runtime ${label} is a raw render-plan kernel source; runtime.mjs does not resolve raw wasm/core exports itself — resolve it with resolveRenderPlanKernel or resolveRuntimeRenderPlanKernel from air-runtime/index.mjs at host boot and inject the handle as deps.renderPlanKernel, or inject deps.renderPlanKernelResolver`,
-      RUNTIME_KERNEL_ERROR_CODES.INVALID_SOURCE,
-      { source: key },
-    );
-  }
-  const resolved = invokeKernelResolver(resolver, kernelSourceForResolver(key, value), deps, key);
-  if (resolved === null) {
-    throw runtimeKernelError(
-      `deps.renderPlanKernelResolver returned no kernel for ${label}`,
-      RUNTIME_KERNEL_ERROR_CODES.INVALID_SOURCE,
-      { source: key },
-    );
-  }
-  return { kernel: resolved, resolver };
-}
-
 // Normalizes the accepted keyframes provider shapes (function `(name) => frames | null`,
 // Map keyed by lowercase name, array of `{ name, frames }` blocks, or a plain object keyed
 // by name; lookups case-insensitive and never throw) into one lookup function. Mirrors the
@@ -2010,15 +1716,10 @@ export function createAirRuntime(deps) {
   }
   const renderPlanMode = renderPlanModeRaw;
   let kernelAdapter = null;
-  let kernelInjection;
   if (renderPlanMode === 'kernel') {
     kernelAdapter = resolveKernelModeCoreAdapter(deps);
-    kernelInjection = { kernel: kernelAdapter, resolver: null };
-  } else {
-    kernelInjection = resolveInjectedRenderPlanKernel(deps);
   }
-  let renderPlanKernel = kernelInjection.kernel;
-  const renderPlanKernelResolverFn = kernelInjection.resolver;
+  let renderPlanKernel = kernelAdapter;
   let resolvedStyles = null;
   let resolvedSideTables = null;
   let resolvedStylesV2 = null;
@@ -4732,33 +4433,6 @@ export function createAirRuntime(deps) {
     ? deps.cancelFrame
     : (platform && typeof platform.cancelFrame === 'function' ? (handle) => platform.cancelFrame(handle) : undefined);
 
-  function invokeRenderPlanKernel(input) {
-    if (!renderPlanKernel) {
-      throw runtimeKernelError(
-        'render-plan kernel is not configured; resolve a kernel with resolveRenderPlanKernel or resolveRuntimeRenderPlanKernel from air-runtime/index.mjs and inject it as deps.renderPlanKernel (or wire deps.renderPlanKernelResolver / runtime.setRenderPlanKernel)',
-        RUNTIME_KERNEL_ERROR_CODES.KERNEL_UNAVAILABLE,
-      );
-    }
-    return renderPlanKernel.invoke(input);
-  }
-
-  function invokeRenderPlanKernelFromSegments(input, segments) {
-    if (!renderPlanKernel) {
-      throw runtimeKernelError(
-        'render-plan kernel is not configured; resolve a kernel with resolveRenderPlanKernel or resolveRuntimeRenderPlanKernel from air-runtime/index.mjs and inject it as deps.renderPlanKernel (or wire deps.renderPlanKernelResolver / runtime.setRenderPlanKernel)',
-        RUNTIME_KERNEL_ERROR_CODES.KERNEL_UNAVAILABLE,
-      );
-    }
-    const fn = kernelProp(renderPlanKernel, 'buildFromSegments');
-    if (!fn.ok || typeof fn.value !== 'function') {
-      throw runtimeKernelError(
-        'render-plan kernel does not support handoff segments (requires ABI v3 core with CAP_ARENA_HANDOFF and a RenderPlanBridge or resolved kernel handle)',
-        RUNTIME_KERNEL_ERROR_CODES.KERNEL_UNAVAILABLE,
-      );
-    }
-    return fn.value.call(renderPlanKernel, input, segments);
-  }
-
   function setRenderPlanKernel(value) {
     if (value === null || value === undefined) {
       renderPlanKernel = null;
@@ -4816,32 +4490,10 @@ export function createAirRuntime(deps) {
       clearCachedPlan();
       return renderPlanKernel;
     }
-    if (typeof value === 'function') {
-      const produced = callKernelFactory(value, deps, 'renderPlanKernel');
-      renderPlanKernel = produced === null || produced === undefined
-        ? null
-        : normalizeInjectedKernel(produced, 'renderPlanKernel factory result', RUNTIME_KERNEL_ERROR_CODES.INVALID_SOURCE);
-      return renderPlanKernel;
-    }
-    const shape = kernelValueShape(value);
-    if (shape.kind !== 'none') {
-      renderPlanKernel = normalizeInjectedKernel(value, 'renderPlanKernel', RUNTIME_KERNEL_ERROR_CODES.INVALID_SOURCE);
-      return renderPlanKernel;
-    }
-    if (renderPlanKernelResolverFn) {
-      const resolved = invokeKernelResolver(renderPlanKernelResolverFn, value, deps, 'setRenderPlanKernel');
-      if (resolved === null) {
-        throw runtimeKernelError(
-          'renderPlanKernelResolver returned no kernel for the injected source',
-          RUNTIME_KERNEL_ERROR_CODES.INVALID_SOURCE,
-          { source: 'setRenderPlanKernel' },
-        );
-      }
-      renderPlanKernel = resolved;
-      return renderPlanKernel;
-    }
-    renderPlanKernel = normalizeInjectedKernel(value, 'renderPlanKernel', RUNTIME_KERNEL_ERROR_CODES.INVALID_SOURCE);
-    return renderPlanKernel;
+    throw runtimeKernelError(
+      'setRenderPlanKernel: render-plan kernel wiring requires renderPlanMode "kernel" with a core adapter or raw unified-core binding',
+      RUNTIME_KERNEL_ERROR_CODES.INVALID_SOURCE,
+    );
   }
 
   function disposeRenderPlanKernel() {
@@ -4880,8 +4532,6 @@ export function createAirRuntime(deps) {
     get renderPlanCore() { return kernelAdapter; },
     get renderPlanMode() { return renderPlanMode; },
     setRenderPlanKernel,
-    invokeRenderPlanKernel,
-    invokeRenderPlanKernelFromSegments,
     disposeRenderPlanKernel,
   };
 

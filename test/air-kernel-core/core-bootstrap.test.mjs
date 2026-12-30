@@ -47,11 +47,6 @@ import {
 } from '../../src/air-kernel-core/capability-router.mjs';
 import { CORE_NAMESPACE_EXPORTS } from '../../src/air-kernel-core/core-loader.mjs';
 import { createRustLayout, hasDefaultLayoutWasmSource } from '../../src/air-layout/rust-layout.mjs';
-import {
-  createRenderPlanKernel,
-  resolveRenderPlanKernel,
-  resolveRuntimeRenderPlanKernel,
-} from '../../src/air-runtime/render-plan-kernel.mjs';
 import { createAirRuntime } from '../../src/air-runtime/runtime.mjs';
 import { createStyleKernelBridge } from '../../src/air-kernel-bridge/style-kernel-bridge.mjs';
 import { createFontShaper } from '../../src/air-font/font-shaper.mjs';
@@ -68,23 +63,8 @@ const WASM_URLS = {
   core: new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url),
   layout: new URL('../../crates/audit-layout-kernel/dist/audit_layout_kernel.wasm', import.meta.url),
   style: new URL('../../crates/audit-style-kernel/dist/audit_style_kernel.wasm', import.meta.url),
-  render: new URL('../../crates/audit-render-plan-kernel/dist/audit_render_plan_kernel.wasm', import.meta.url),
   font: new URL('../../crates/audit-font-shaper/dist/audit_font_shaper.wasm', import.meta.url),
 };
-
-const EMPTY_RENDER_INPUT = Object.freeze({
-  viewport: { width: 10, height: 10 },
-  tables: {
-    nodes: [],
-    children: [],
-    styles: [],
-    runs: [],
-    glyphs: [],
-    gradients: [],
-    gradientStops: [],
-    transforms: [],
-  },
-});
 
 function loadWasmExports(url) {
   const buf = readFileSync(url);
@@ -765,54 +745,34 @@ test('M118 real layout wasm: binding.layout drives M113 createRustLayout and M10
   sessions.assertNoLeaks();
 });
 
-test('M118 real render-plan wasm: renderPlan/runtime bindings drive M114 kernel and runtime injection', () => {
-  const real = loadWasmExports(WASM_URLS.render);
-  const core = wrapRealNamespace(real, CORE_CAP.RENDER);
+test('M118 render namespace bootstrap: renderPlan/runtime bindings carry the unified core binding (no legacy kernel handle)', () => {
+  const core = mockCore({ mask: CORE_CAP.RENDER });
   const boot = bootstrapCore(core);
   assert.equal(boot.namespaces.render.available, true);
   assert.equal(boot.namespaces.render.abiVersionActual, 3);
+  assert.deepEqual(Object.keys(boot.bindings.renderPlan), ['core']);
+  assert.equal(boot.bindings.renderPlan.core.exports, core.exports);
+  assert.equal(boot.bindings.renderPlan.core.memory, core.memory);
+  assert.equal(boot.bindings.renderPlan.core.capabilities, CORE_CAP.RENDER);
+  assert.deepEqual(Object.keys(boot.bindings.runtime), ['unifiedCore']);
   assert.equal(boot.bindings.runtime.unifiedCore.exports, core.exports);
-  assert.equal(boot.bindings.runtime.unifiedCore.memory, real.memory);
-
-  const kernel = createRenderPlanKernel(boot.bindings.renderPlan);
-  try {
-    assert.equal(kernel.mode, 'unified-core');
-    assert.equal(kernel.namespace, 'render');
-    assert.equal(kernel.abiVersion, 3);
-    assert.equal(kernel.capabilities, CORE_CAP.RENDER);
-    assert.equal(kernel.hasCapability(CORE_CAP.RENDER), true);
-    assert.equal(kernel.hasCapability(CORE_CAP.LAYOUT), false);
-    const built = kernel.build(EMPTY_RENDER_INPUT);
-    assert.equal(built.itemCount, 0);
-    assert.equal(built.planVersion, 1);
-  } finally {
-    assert.equal(kernel.dispose(), true);
-    assert.equal(kernel.dispose(), false);
-  }
-
-  const resolved = resolveRenderPlanKernel(boot.bindings.renderPlan);
-  assert.equal(resolved.mode, 'unified-core');
-  assert.equal(resolved.build(EMPTY_RENDER_INPUT).itemCount, 0);
-  assert.equal(resolved.dispose(), true);
-
-  const runtimeHandle = resolveRuntimeRenderPlanKernel(boot.bindings.runtime);
-  assert.equal(runtimeHandle.mode, 'unified-core');
-  assert.equal(runtimeHandle.build(EMPTY_RENDER_INPUT).itemCount, 0);
-  assert.equal(runtimeHandle.dispose(), true);
-
-  const runtime = createAirRuntime({
-    styleResolver: { styleOf: () => null },
-    layoutEngine: { layoutTree: () => ({ nodes: new Map(), pseudos: new Map(), sticky: new Map() }) },
-    renderPlanKernelResolver: resolveRenderPlanKernel,
-    ...boot.bindings.runtime,
-  });
-  try {
-    assert.equal(runtime.renderPlanKernel.mode, 'unified-core');
-    assert.equal(runtime.invokeRenderPlanKernel(EMPTY_RENDER_INPUT).itemCount, 0);
-    assert.equal(runtime.disposeRenderPlanKernel(), true);
-  } finally {
-    runtime.stop();
-  }
+  assert.equal(boot.bindings.runtime.unifiedCore.memory, core.memory);
+  assert.equal(boot.bindings.runtime.unifiedCore.capabilities, CORE_CAP.RENDER);
+  // Kernel mode consumes the raw unifiedCore binding directly and fails closed
+  // when the core does not satisfy the render-plan core adapter contract
+  // (this mock advertises core ABI 1, which the adapter rejects).
+  assert.throws(
+    () => createAirRuntime({
+      styleResolver: { styleOf: () => null },
+      layoutEngine: { layoutTree: () => ({ nodes: new Map(), pseudos: new Map(), sticky: new Map() }) },
+      ...boot.bindings.runtime,
+    }),
+    (err) => {
+      assert.equal(err.name, 'RenderPlanCoreError');
+      assert.equal(err.code, 'CORE_ABI_VERSION_UNSUPPORTED');
+      return true;
+    },
+  );
 });
 
 test('M118 real style/font wasm: namespace bindings feed existing adapters and expose sessions only where applicable', () => {

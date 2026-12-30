@@ -32,7 +32,7 @@ import {
   setAnimKernelAdapter,
 } from '../../src/air-runtime/render-plan.mjs';
 import { RENDER_PLAN_CORE_ERROR } from '../../src/air-runtime/render-plan-core.mjs';
-import { RENDER_PLAN_KERNEL_ERROR } from '../../src/air-runtime/render-plan-kernel.mjs';
+import { RUNTIME_KERNEL_ERROR_CODES } from '../../src/air-runtime/runtime.mjs';
 import { HOST_SAMPLER_ERROR } from '../../src/air-runtime/host-animation-sampler.mjs';
 
 const V3_WASM = new Uint8Array(readFileSync(new URL('../../crates/audit-core/dist-v3/audit_core.wasm', import.meta.url)));
@@ -719,7 +719,7 @@ test('M363 runtime kernel sampler lifecycle: rebound when the render-plan core a
     rig.runtime.handleDirty({ node: rig.card });
     const afterDispose = rig.runtime.renderFrame(350);
     assert.equal(afterDispose.rendered, false);
-    assert.equal(afterDispose.code, RENDER_PLAN_KERNEL_ERROR.KERNEL_UNAVAILABLE);
+    assert.equal(afterDispose.code, RUNTIME_KERNEL_ERROR_CODES.KERNEL_UNAVAILABLE);
     rig.runtime.stop();
   });
 });

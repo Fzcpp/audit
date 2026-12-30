@@ -37,7 +37,6 @@
 
 import { createAirGameBoot, decompressWasmBr, wasmBrUrl } from '../../../src/air-web-boot/index.mjs';
 import { loadCoreWasmAsync } from '../../../src/air-kernel-core/core-loader.mjs';
-import { resolveRenderPlanKernel } from '../../../src/air-runtime/index.mjs';
 import { createBrowserHost } from '../../../src/air-platform/browser-host.mjs';
 import { createBrowserEnvFromPage, evaluateGameScript } from '../../air-sample-runner/browser-boot.mjs';
 
@@ -719,11 +718,8 @@ export async function bootAirAdapter(config = {}, options = {}) {
       options: bootOptions,
     };
     // 统一核心 handle（layout/font/render 能力位齐全）由 boot 转发给装配层；
-    // RENDER 能力通过 render-plan resolver 消费（runtime 默认 JS 帧路径不变）。
+    // kernel 模式（默认）由 runtime 直接从 unifiedCore 解析 render-plan 核心适配器。
     bootInput.unifiedCore = wasmResult;
-    bootOptions.renderPlanKernelResolver = typeof options.renderPlanKernelResolver === 'function'
-      ? options.renderPlanKernelResolver
-      : resolveRenderPlanKernel;
     boot = createAirGameBoot(bootInput);
 
     hostHooks.onSnapshot = (snapshot) => {

@@ -428,10 +428,9 @@
  * winning URL/source) in diagnostics `core`. The real assembly consumes that
  * binding end-to-end (layout engine injection, FONT-capability font shaper
  * wrapping, RENDER-capability runtime deps when a resolver is supplied, and
- * the layout auto-loader exemption); `options.renderPlanKernelResolver` and
- * pre-resolved `options.renderPlanKernel` / `renderPlanBridge` /
- * `renderPlanCore` are forwarded verbatim to the assembly so the runtime
- * render-plan kernel can resolve from the core. M266/M387: `options.renderPlanMode`
+ * the layout auto-loader exemption); pre-resolved `options.renderPlanCore` /
+ * `options.renderPlanKernel` are forwarded verbatim to the assembly so the runtime
+ * render-plan core adapter can resolve from the core. M266/M387: `options.renderPlanMode`
  * (`'kernel'` default since M387 | `'js'` explicit legacy oracle) is validated at
  * factory time (invalid values fail closed `AIR_WEB_BOOT_INVALID_OPTIONS`) and
  * forwarded verbatim to the assembly options (unset keys stay absent, so the
@@ -969,7 +968,6 @@ function validateFactoryInput(input) {
   validateFn('findMainCanvas', options.findMainCanvas);
   validateFn('getStyleOf', options.getStyleOf);
   validateFn('decodeImage', options.decodeImage);
-  validateFn('renderPlanKernelResolver', options.renderPlanKernelResolver);
   // M266/M387: render-plan mode (M259 runtime deps) validated fail-closed
   // here and forwarded verbatim to the assembly, which forwards it to the
   // runtime (default: mode 'kernel'; unset keys stay absent).
@@ -8181,14 +8179,14 @@ export function createAirGameBoot(input = {}) {
       'fontAsset', 'fontAssets', 'fontAssetFamily',
       'defaultFontWeight', 'defaultFontStyle', 'faceIndex', 'bootPrewarmMs', 'packOptions',
       'maxTextureBytes', 'publishDiagnostics',
-      // M132: render-plan kernel sources / resolver reach runtime deps through
-      // air-assembly (a raw RENDER-capable unifiedCore needs the resolver; a
-      // pre-resolved kernel/bridge/core wins over raw forwarding).
+      // M132/M266: render-plan core sources reach runtime deps through
+      // air-assembly (a raw RENDER-capable unifiedCore forwards in kernel mode;
+      // a pre-resolved core wins over raw forwarding).
       // M266: render-plan mode rides the same path (validated at
       // factory time; unset keys are not forwarded).
       // M275: style kernel mode rides the same path (validated at factory
       // time; unset keys are not forwarded).
-      'renderPlanKernel', 'renderPlanBridge', 'renderPlanCore', 'renderPlanKernelResolver',
+      'renderPlanKernel', 'renderPlanCore',
       'renderPlanMode',
       'styleKernelMode',
     ]) {

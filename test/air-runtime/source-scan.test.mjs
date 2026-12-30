@@ -19,7 +19,7 @@ function stripComments(text) {
 
 test('air-runtime source has the expected module files and keeps LF line endings', () => {
   const files = readdirSync(SRC_DIR).filter((f) => f.endsWith('.mjs')).sort();
-  assert.deepEqual(files, ['anim-kernel-adapter.mjs', 'diagnostics.mjs', 'host-animation-sampler.mjs', 'index.mjs', 'render-anomaly-probe.mjs', 'render-plan-core.mjs', 'render-plan-kernel.mjs', 'render-plan.mjs', 'runtime.mjs', 'scheduler.mjs', 'style-record-v2-normalize.mjs']);
+  assert.deepEqual(files, ['anim-kernel-adapter.mjs', 'diagnostics.mjs', 'host-animation-sampler.mjs', 'index.mjs', 'render-anomaly-probe.mjs', 'render-plan-core.mjs', 'render-plan.mjs', 'runtime.mjs', 'scheduler.mjs', 'style-record-v2-normalize.mjs']);
   for (const file of files) {
     const raw = readSource(file);
     assert.equal(raw.includes('\r'), false, `${file} must use LF line endings`);
@@ -74,38 +74,39 @@ test('air-runtime source reuses air-contracts constants/helpers instead of redef
   assert.doesNotMatch(stripComments(diagnostics), /air-native/, 'engine tag must come from the contract constant');
   assert.match(scheduler, /export function createFrameScheduler/);
   assert.match(index, /export \* from '\.\/render-plan\.mjs'/);
-  assert.match(index, /export \* from '\.\/render-plan-kernel\.mjs'/);
+  assert.doesNotMatch(index, /render-plan-kernel\.mjs/);
   assert.match(index, /export \* from '\.\/render-plan-core\.mjs'/);
   assert.match(index, /export \* from '\.\/diagnostics\.mjs'/);
   assert.match(index, /export \* from '\.\/scheduler\.mjs'/);
   assert.match(index, /export \* from '\.\/runtime\.mjs'/);
 });
 
-test('runtime.mjs render-plan kernel-mode graph: core adapter import contract (no bridge / legacy kernel module)', () => {
+test('runtime.mjs render-plan kernel-mode graph: core adapter import contract (no legacy kernel module / bridge)', () => {
   const runtime = stripComments(readSource('runtime.mjs'));
-  const kernel = readSource('render-plan-kernel.mjs');
   const core = stripComments(readSource('render-plan-core.mjs'));
   assert.doesNotMatch(
     runtime,
-    /\bfrom\s*['"]\.\/render-plan-kernel\.mjs['"]/,
-    'runtime.mjs must not statically import render-plan-kernel.mjs (pulls the legacy bridge into the wx shared engine bundle)',
+    /render-plan-kernel\.mjs/,
+    'runtime.mjs must not reference the deleted legacy render-plan kernel module',
   );
   assert.doesNotMatch(
     runtime,
-    /\bfrom\s*['"][^'"]*air-kernel-bridge[^'"]*['"]/,
+    /air-kernel-bridge/,
     'runtime.mjs must not import the air-kernel-bridge modules',
   );
   assert.doesNotMatch(
     runtime,
-    /\bfrom\s*['"][^'"]*render-plan-bridge[^'"]*['"]/,
-    'runtime.mjs must not import the render-plan bridge module',
+    /render-plan-bridge/,
+    'runtime.mjs must not reference the deleted render-plan bridge module',
   );
   assert.match(runtime, /from '\.\/render-plan-core\.mjs'/);
   assert.match(runtime, /\bcreateRenderPlanCoreAdapter\b/);
   assert.match(runtime, /\bisRenderPlanCoreAdapter\b/);
   assert.match(runtime, /export class RuntimeRenderPlanKernelError/);
+  assert.match(runtime, /export const RUNTIME_KERNEL_ERROR_CODES/);
   assert.match(runtime, /export function setRenderPlanKernel|setRenderPlanKernel,/);
-  assert.match(runtime, /renderPlanKernelResolver/);
+  assert.doesNotMatch(runtime, /renderPlanKernelResolver/);
+  assert.doesNotMatch(runtime, /invokeRenderPlanKernel/);
   // M259 production staging adapter: pure ESM, no bridge import, routes through core helpers.
   assert.doesNotMatch(core, /air-kernel-bridge/);
   assert.doesNotMatch(core, /render-plan-bridge/);
@@ -116,10 +117,6 @@ test('runtime.mjs render-plan kernel-mode graph: core adapter import contract (n
   assert.match(core, /from '\.\/anim-kernel-adapter\.mjs'/);
   assert.match(core, /\bpackUst1SideTables\b/);
   assert.match(core, /\bSIDE_TABLE_HOST_OWNED_WORDS\b/);
-  // Legacy kernel module still routes through the bridge and accepts the new adapter handle.
-  assert.match(kernel, /from '\.\.\/air-kernel-bridge\/render-plan-bridge\.mjs'/);
-  assert.match(kernel, /export function resolveRuntimeRenderPlanKernel/);
-  assert.match(kernel, /isRenderPlanCoreAdapter/);
 });
 
 test('render-plan production sampling routes through the anim kernel adapter; JS sampler stays test-oracle only', () => {
