@@ -80,9 +80,10 @@
  * bundles. No runtime wiring: this is a standalone adapter consumed by its
  * own Node parity tests until a later migration mission.
  *
- * M254 handoff: when the injected core is ABI v3 with `CAP_ARENA_HANDOFF`
- * (`0x1ffe` known mask) and the three `air_render_set_*_from_segment(s)`
- * exports, `handoffAvailable` is true and `setStylesFromSegment`,
+ * M254 handoff: when the injected core is ABI v3 (or v4, treated as
+ * v3-or-better) with `CAP_ARENA_HANDOFF` (`0x1ffe` v3 / `0x7ffe` v4 known
+ * mask) and the three `air_render_set_*_from_segment(s)` exports,
+ * `handoffAvailable` is true and `setStylesFromSegment`,
  * `setSideTablesFromSegment`, `setTreeFromSegments` and `buildFromSegments`
  * consume `STYLE_ROWS` / `STYLE_UST1` / `LAYOUT_TREE_LINKS` /
  * `LAYOUT_CHILDREN` segments instead of JS-encoded styles/nodes/children word
@@ -105,7 +106,8 @@ export const RENDER_PLAN_STAGING_MAX_BYTES = 64 * 1024 * 1024;
 
 export const RENDER_PLAN_BRIDGE_CORE_ABI_VERSION = 2;
 export const RENDER_PLAN_BRIDGE_CORE_ABI_VERSION_V3 = 3;
-export const RENDER_PLAN_BRIDGE_CORE_SUPPORTED_ABI_VERSIONS = Object.freeze([1, 2, 3]);
+export const RENDER_PLAN_BRIDGE_CORE_ABI_VERSION_V4 = 4;
+export const RENDER_PLAN_BRIDGE_CORE_SUPPORTED_ABI_VERSIONS = Object.freeze([1, 2, 3, 4]);
 export const RENDER_PLAN_BRIDGE_CORE_CAPABILITY = Object.freeze({
   RESERVED: 1,
   LAYOUT: 2,
@@ -127,6 +129,14 @@ export const RENDER_PLAN_BRIDGE_CORE_CAPABILITY_V3 = Object.freeze({
   ARENA_HANDOFF: CORE_HANDOFF_CAPABILITY,
 });
 export const RENDER_PLAN_BRIDGE_CORE_KNOWN_CAPABILITIES_V3 = 0x1ffe;
+/** Core ABI v4 adds `CAP_RENDER_FILTERS_GROUPS` (bit 13, 0x2000) and
+ * `CAP_RENDER_RESOURCES` (bit 14, 0x4000) -> known mask 0x7ffe (M376). */
+export const RENDER_PLAN_BRIDGE_CORE_CAPABILITY_V4 = Object.freeze({
+  ...RENDER_PLAN_BRIDGE_CORE_CAPABILITY_V3,
+  RENDER_FILTERS_GROUPS: 0x2000,
+  RENDER_RESOURCES: 0x4000,
+});
+export const RENDER_PLAN_BRIDGE_CORE_KNOWN_CAPABILITIES_V4 = 0x7ffe;
 export const RENDER_PLAN_BRIDGE_HANDOFF_EXPORTS = Object.freeze([
   'air_render_set_side_tables_from_segment',
   'air_render_set_styles_from_segment',
@@ -1060,9 +1070,11 @@ function validateCoreCapabilityMask(raw, source, abiVersion = RENDER_PLAN_BRIDGE
       { source, reason: 'reserved-bit-set', capabilities: mask },
     );
   }
-  const knownMask = abiVersion === RENDER_PLAN_BRIDGE_CORE_ABI_VERSION_V3
-    ? RENDER_PLAN_BRIDGE_CORE_KNOWN_CAPABILITIES_V3
-    : RENDER_PLAN_BRIDGE_CORE_KNOWN_CAPABILITIES;
+  const knownMask = abiVersion === RENDER_PLAN_BRIDGE_CORE_ABI_VERSION_V4
+    ? RENDER_PLAN_BRIDGE_CORE_KNOWN_CAPABILITIES_V4
+    : abiVersion === RENDER_PLAN_BRIDGE_CORE_ABI_VERSION_V3
+      ? RENDER_PLAN_BRIDGE_CORE_KNOWN_CAPABILITIES_V3
+      : RENDER_PLAN_BRIDGE_CORE_KNOWN_CAPABILITIES;
   const outsideMask = (0xffffffff ^ knownMask) >>> 0;
   const unknownBits = ((mask & outsideMask) >>> 0);
   if (unknownBits !== 0) {
@@ -1521,9 +1533,11 @@ export class RenderPlanBridge {
     return this._core.capabilities;
   }
 
-  /** True when the injected core is ABI v3 with `CAP_ARENA_HANDOFF` and all three handoff exports. */
+  /** True when the injected core is ABI v3 or v4 (v3-or-better) with `CAP_ARENA_HANDOFF` and all three handoff exports. */
   get handoffAvailable() {
-    if (!this._core.unifiedCore || this._core.coreAbiVersion !== RENDER_PLAN_BRIDGE_CORE_ABI_VERSION_V3) return false;
+    if (!this._core.unifiedCore) return false;
+    if (this._core.coreAbiVersion !== RENDER_PLAN_BRIDGE_CORE_ABI_VERSION_V3
+      && this._core.coreAbiVersion !== RENDER_PLAN_BRIDGE_CORE_ABI_VERSION_V4) return false;
     if ((this._core.capabilities & CORE_HANDOFF_CAPABILITY) === 0) return false;
     for (const name of RENDER_PLAN_BRIDGE_HANDOFF_EXPORTS) {
       let value;
@@ -1540,7 +1554,7 @@ export class RenderPlanBridge {
   _requireHandoff(operation) {
     if (this.handoffAvailable) return;
     throw new RenderPlanBridgeError(
-      `render-plan handoff segments are unavailable for ${operation} (core ABI ${String(this._core.coreAbiVersion)}, capabilities ${String(this._core.capabilities)}; need ABI 3 + CAP_ARENA_HANDOFF and the set_*_from_segment exports)`,
+      `render-plan handoff segments are unavailable for ${operation} (core ABI ${String(this._core.coreAbiVersion)}, capabilities ${String(this._core.capabilities)}; need ABI 3 or 4 + CAP_ARENA_HANDOFF and the set_*_from_segment exports)`,
       RENDER_PLAN_BRIDGE_ERROR.HANDOFF_UNAVAILABLE,
       {
         operation,
@@ -1583,7 +1597,7 @@ export class RenderPlanBridge {
   /**
    * Copy the `STYLE_ROWS` (kind 1) segment into the session style table via
    * `air_render_set_styles_from_segment` (ABI §11.9). Fail-closed when the
-   * core lacks ABI 3 / `CAP_ARENA_HANDOFF`; failed calls leave state unchanged.
+   * core lacks ABI 3+ / `CAP_ARENA_HANDOFF`; failed calls leave state unchanged.
    */
   setStylesFromSegment(segmentId) {
     if (this._disposed) {

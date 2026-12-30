@@ -96,8 +96,9 @@
  * (layout capability bit required). Validation failures are cached and
  * reported by `getCapabilities()` (`available: false` plus `error`).
  *
- * M254 handoff (core ABI v3, `CAP_ARENA_HANDOFF` 0x1000): the unified-core
- * binding accepts `air_core_abi_version() === 3` (known mask 0x1ffe);
+ * M254 handoff (core ABI v3+, `CAP_ARENA_HANDOFF` 0x1000): the unified-core
+ * binding accepts `air_core_abi_version()` 1|2|3|4 (M376: ABI v4, known mask
+ * 0x7ffe, is treated as v3-or-better);
  * `engine.getHandoffCapabilities()` reports the handoff surface,
  * `engine.publishSegments()` / `engine.segmentId(kind)` publish the 9 layout
  * output segments (kinds 3,4,5,6,8,9,10,11,12) and `layoutTree(root,
@@ -105,7 +106,7 @@
  * consumes `STYLE_ROWS` via `air_layout_set_tree_from_segments` and
  * `STYLE_UST1` via `air_layout_set_side_tables_ust1_from_segment`, skipping
  * the JS UST1 wire encoder. Fail-closed: `AIR_LAYOUT_HANDOFF_UNAVAILABLE` on
- * non-v3 / capability-less cores, `AIR_LAYOUT_HANDOFF_REJECTED` on invalid /
+ * non-v3-or-better / capability-less cores, `AIR_LAYOUT_HANDOFF_REJECTED` on invalid /
  * stale / kind- or len-mismatched segments. The staged `air_layout_set_tree` +
  * `air_layout_set_side_tables` path stays the documented path without a
  * handoff option.
@@ -162,17 +163,21 @@ export const RUST_LAYOUT_ENGINE_NAME = 'air-layout';
 
 const V2_VERSION = 2;
 // Unified persistent core contract (crates/audit-core, ADR-030 / ABI v2 §10,
-// ABI v3 §11): `air_core_abi_version() -> 1|2|3` (M254: ABI v3 core handles
-// accepted), `air_core_capabilities() -> u32` bitmask with the layout namespace
-// bit set (reserved bit 0 = 0; known bits 1..11 = 0xffe for v1/v2; v3 adds
-// bit 12 CAP_ARENA_HANDOFF 0x1000 -> 0x1ffe). Mirrors
+// ABI v3 §11, ABI v4 §12): `air_core_abi_version() -> 1|2|3|4` (M254: ABI v3
+// core handles accepted; M376: ABI v4 accepted as v3-or-better),
+// `air_core_capabilities() -> u32` bitmask with the layout namespace bit set
+// (reserved bit 0 = 0; known bits 1..11 = 0xffe for v1/v2; v3 adds bit 12
+// CAP_ARENA_HANDOFF 0x1000 -> 0x1ffe; v4 adds bit 13 CAP_RENDER_FILTERS_GROUPS
+// 0x2000 and bit 14 CAP_RENDER_RESOURCES 0x4000 -> 0x7ffe). Mirrors
 // src/air-kernel-core/capability-router.mjs.
-const CORE_ABI_VERSIONS = Object.freeze([1, 2, 3]);
+const CORE_ABI_VERSIONS = Object.freeze([1, 2, 3, 4]);
 const CORE_ABI_V3 = 3;
+const CORE_ABI_V4 = 4;
 const CORE_CAP_LAYOUT = 1 << 1;
 const CORE_CAP_ARENA_HANDOFF = 1 << 12;
 const CORE_KNOWN_MASK = 0xffe;
 const CORE_KNOWN_MASK_V3 = 0x1ffe;
+const CORE_KNOWN_MASK_V4 = 0x7ffe;
 const CORE_ABI_EXPORT = 'air_core_abi_version';
 const CORE_CAP_EXPORT = 'air_core_capabilities';
 // air-layout ABI v3 handoff segment kinds (ABI §11.6).
@@ -840,7 +845,9 @@ function validateCapabilityMask(raw, source, coreVersion = null) {
       { stage: 'init', source, mask },
     );
   }
-  const knownMask = coreVersion === CORE_ABI_V3 ? CORE_KNOWN_MASK_V3 : CORE_KNOWN_MASK;
+  const knownMask = coreVersion === CORE_ABI_V4
+    ? CORE_KNOWN_MASK_V4
+    : coreVersion === CORE_ABI_V3 ? CORE_KNOWN_MASK_V3 : CORE_KNOWN_MASK;
   const unknown = (mask & ~knownMask) >>> 0;
   if (unknown !== 0) {
     throw new RustLayoutError(
@@ -3746,7 +3753,7 @@ function layoutHandoffContract(api) {
       capabilities = null;
     }
   }
-  const feature = coreProbes && coreAbiVersion === CORE_ABI_V3
+  const feature = coreProbes && (coreAbiVersion === CORE_ABI_V3 || coreAbiVersion === CORE_ABI_V4)
     && capabilities !== null && (capabilities & CORE_CAP_ARENA_HANDOFF) !== 0;
   const hasExport = (name) => typeof safeGet(api, name) === 'function';
   const producer = feature

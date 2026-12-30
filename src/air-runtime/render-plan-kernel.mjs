@@ -19,21 +19,24 @@
  *   - unified-core surfaces (an explicit `core` / `unifiedCore` wrapper, or
  *     `air_core_*` probes / extra `air_layout_*` `air_style_*` `fs_*`
  *     namespaces on the exports object) require `air_core_abi_version()` in
- *     `{1, 2, 3}` (M233/M254: legacy ABI 1/2 and ABI v3 handoff cores stay
- *     accepted) and a valid `air_core_capabilities()` mask: reserved bit 0
- *     clear, no bits outside the profile known mask, RENDER bit (bit 3) set.
+ *     `{1, 2, 3, 4}` (M233/M254/M376: legacy ABI 1/2, ABI v3 handoff cores
+ *     and ABI v4 aggregated cores stay accepted) and a valid
+ *     `air_core_capabilities()` mask: reserved bit 0 clear, no bits outside
+ *     the profile known mask, RENDER bit (bit 3) set.
  *
- * Capability bits mirror the P6 core ABI v2/v3 contract: bit0 reserved, bit1
+ * Capability bits mirror the P6 core ABI v2/v3/v4 contract: bit0 reserved, bit1
  * LAYOUT, bit2 STYLE, bit3 RENDER, bit4 FONT, bit5 SHARED_MEMORY, bit6
  * ZERO_COPY_ARENA, bit7 TEXT, bit8 HIT_TEST, bit9 SVG, bit10 ANIM, bit11
- * RENDER_EXT (`AIR_CORE_KNOWN_CAPABILITIES` = 0xffe) and bit12
- * CAP_ARENA_HANDOFF (`AIR_CORE_KNOWN_CAPABILITIES_V3` = 0x1ffe, M254).
+ * RENDER_EXT (`AIR_CORE_KNOWN_CAPABILITIES` = 0xffe), bit12
+ * CAP_ARENA_HANDOFF (`AIR_CORE_KNOWN_CAPABILITIES_V3` = 0x1ffe, M254), bit13
+ * CAP_RENDER_FILTERS_GROUPS 0x2000 and bit14 CAP_RENDER_RESOURCES 0x4000
+ * (`AIR_CORE_KNOWN_CAPABILITIES_V4` = 0x7ffe, M376).
  *
  * M254 handoff: kernel handles expose `handoffAvailable`, `buildFromSegments`
  * and the `setStylesFromSegment` / `setSideTablesFromSegment` /
  * `setTreeFromSegments` pass-throughs over the bridge; these fail closed on
- * non-v3 / capability-less cores (`HANDOFF_UNAVAILABLE`) and on bridges that
- * do not implement them (`KERNEL_UNAVAILABLE`).
+ * non-v3-or-better / capability-less cores (`HANDOFF_UNAVAILABLE`) and on
+ * bridges that do not implement them (`KERNEL_UNAVAILABLE`).
  *
  * This module (and its bridge import) is intentionally kept out of
  * `runtime.mjs`'s static import graph so the wx shared engine bundle does not
@@ -74,7 +77,8 @@ export { RENDER_PLAN_BRIDGE_ERROR, RenderPlanBridgeError };
 export const RENDER_PLAN_KERNEL_ABI_VERSION = RENDER_PLAN_BRIDGE_ABI_VERSION;
 export const AIR_CORE_ABI_VERSION = 2;
 export const AIR_CORE_ABI_VERSION_V3 = 3;
-export const AIR_CORE_SUPPORTED_ABI_VERSIONS = Object.freeze([1, 2, 3]);
+export const AIR_CORE_ABI_VERSION_V4 = 4;
+export const AIR_CORE_SUPPORTED_ABI_VERSIONS = Object.freeze([1, 2, 3, 4]);
 export const AIR_CORE_CAPABILITY = Object.freeze({
   RESERVED: 1,
   LAYOUT: 2,
@@ -88,6 +92,11 @@ export const AIR_CORE_KNOWN_CAPABILITIES = 0xffe;
 /** Core ABI v3 adds `CAP_ARENA_HANDOFF` (bit 12, 0x1000) -> known mask 0x1ffe. */
 export const AIR_CORE_CAPABILITY_ARENA_HANDOFF = 0x1000;
 export const AIR_CORE_KNOWN_CAPABILITIES_V3 = 0x1ffe;
+/** Core ABI v4 adds `CAP_RENDER_FILTERS_GROUPS` (bit 13, 0x2000) and
+ * `CAP_RENDER_RESOURCES` (bit 14, 0x4000) -> known mask 0x7ffe (M376). */
+export const AIR_CORE_CAPABILITY_RENDER_FILTERS_GROUPS = 0x2000;
+export const AIR_CORE_CAPABILITY_RENDER_RESOURCES = 0x4000;
+export const AIR_CORE_KNOWN_CAPABILITIES_V4 = 0x7ffe;
 export const RENDER_PLAN_KERNEL_REQUIRED_EXPORTS = RENDER_PLAN_BRIDGE_REQUIRED_FUNCTIONS;
 export const RENDER_PLAN_KERNEL_STRIDES = Object.freeze({
   itemFloats: ITEM_STRIDE_FLOATS,
@@ -426,9 +435,11 @@ function validateCoreCapabilities(mask, abiVersion = AIR_CORE_ABI_VERSION) {
       { capabilities: mask, reason: 'reserved-bit-set' },
     );
   }
-  const knownMask = abiVersion === AIR_CORE_ABI_VERSION_V3
-    ? AIR_CORE_KNOWN_CAPABILITIES_V3
-    : AIR_CORE_KNOWN_CAPABILITIES;
+  const knownMask = abiVersion === AIR_CORE_ABI_VERSION_V4
+    ? AIR_CORE_KNOWN_CAPABILITIES_V4
+    : abiVersion === AIR_CORE_ABI_VERSION_V3
+      ? AIR_CORE_KNOWN_CAPABILITIES_V3
+      : AIR_CORE_KNOWN_CAPABILITIES;
   const outsideMask = (0xffffffff ^ knownMask) >>> 0;
   const unknownBits = ((mask >>> 0) & outsideMask) >>> 0;
   if (unknownBits !== 0) {

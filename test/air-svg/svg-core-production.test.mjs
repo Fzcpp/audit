@@ -19,6 +19,7 @@ import {
   clearConfiguredSvgCore,
   SvgCoreAdapterError,
   SVG_CORE_ERROR,
+  SVG_CORE_CAP_SVG,
   SvgRasterError,
 } from '../../src/air-svg/index.mjs';
 import { serializeSvgNode as oracleSerialize } from '../../src/air-svg/serialize.mjs';
@@ -151,4 +152,38 @@ test('configureSvgCore rejects a non-CAP_SVG core and keeps the previous binding
   } finally {
     configureSvgCore(svgCore);
   }
+});
+
+test('M376 svg-core-adapter accepts core ABI v4 (caps 0x7ffe) and keeps v3 at 0x1ffe', () => {
+  const v3 = svgCore;
+  const mk = (abi, caps) => {
+    const exportsObj = Object.create(v3.exports);
+    Object.defineProperty(exportsObj, 'air_core_abi_version', { value: () => abi });
+    Object.defineProperty(exportsObj, 'air_core_capabilities', { value: () => caps });
+    return { exports: exportsObj, memory: v3.memory, capabilities: caps };
+  };
+  const v4 = createSvgCoreAdapter(mk(4, 0x7ffe));
+  assert.equal(v4.coreAbiVersion, 4);
+  assert.equal(v4.capabilities, 0x7ffe);
+  assert.equal((v4.capabilities & SVG_CORE_CAP_SVG) === SVG_CORE_CAP_SVG, true);
+  assert.throws(
+    () => createSvgCoreAdapter(mk(3, 0x7ffe)),
+    (err) => err instanceof SvgCoreAdapterError
+      && err.code === SVG_CORE_ERROR.CAPABILITIES_INVALID,
+  );
+  assert.throws(
+    () => createSvgCoreAdapter(mk(4, 0xfffe)),
+    (err) => err instanceof SvgCoreAdapterError
+      && err.code === SVG_CORE_ERROR.CAPABILITIES_INVALID,
+  );
+  assert.throws(
+    () => createSvgCoreAdapter(mk(4, 0x7ffe & ~SVG_CORE_CAP_SVG)),
+    (err) => err instanceof SvgCoreAdapterError
+      && err.code === SVG_CORE_ERROR.CAPABILITY_MISSING,
+  );
+  assert.throws(
+    () => createSvgCoreAdapter(mk(5, 0x7ffe)),
+    (err) => err instanceof SvgCoreAdapterError
+      && err.code === SVG_CORE_ERROR.CORE_ABI_VERSION_MISMATCH,
+  );
 });

@@ -35,9 +35,9 @@
  *   - injected unified-core surfaces (`air_core_abi_version` /
  *     `air_core_capabilities`, any `air_core_*` or foreign namespace key, or a
  *     wrapper-declared capability mask) must report a supported core ABI
- *     version (3, or legacy 1/2), a valid capability mask (reserved bit 0
+ *     version (4, or legacy 1/2/3), a valid capability mask (reserved bit 0
  *     clear, no bits outside the per-ABI known mask: v1 0x7e / v2 0xffe /
- *     v3 0x1ffe) carrying the font namespace bit (0x10),
+ *     v3 0x1ffe / v4 0x7ffe) carrying the font namespace bit (0x10),
  *     and wrapper masks must agree with export masks;
  *   - every export call is wrapped: traps become EXPORT_CALL_FAILED, malformed
  *     result types/ranges become INVALID_RESULT, and native failure statuses map
@@ -61,7 +61,8 @@
 
 export const FONT_CORE_NAMESPACE = 'font';
 export const FONT_CORE_ABI_VERSION = 3;
-export const FONT_CORE_SUPPORTED_ABI_VERSIONS = Object.freeze([1, 2, 3]);
+export const FONT_CORE_ABI_VERSION_V4 = 4;
+export const FONT_CORE_SUPPORTED_ABI_VERSIONS = Object.freeze([1, 2, 3, 4]);
 
 export const FONT_CORE_CAPABILITY = Object.freeze({
   RESERVED: 1 << 0,
@@ -77,16 +78,22 @@ export const FONT_CORE_CAPABILITY = Object.freeze({
   ANIM: 0x400,
   RENDER_EXT: 0x800,
   ARENA_HANDOFF: 0x1000,
+  RENDER_FILTERS_GROUPS: 0x2000,
+  RENDER_RESOURCES: 0x4000,
 });
 
 // M256: core ABI v3 known mask (bits 1..12 incl. CAP_ARENA_HANDOFF 0x1000);
 // ABI 1 (0x7e) and ABI 2 (0xffe) handles stay accepted with their per-ABI
-// known masks (see FONT_CORE_KNOWN_CAPABILITIES_BY_ABI).
+// known masks (see FONT_CORE_KNOWN_CAPABILITIES_BY_ABI). M376: core ABI v4
+// adds bit 13 CAP_RENDER_FILTERS_GROUPS 0x2000 and bit 14 CAP_RENDER_RESOURCES
+// 0x4000 -> known mask 0x7ffe.
 export const FONT_CORE_KNOWN_CAPABILITIES = 0x1ffe;
+export const FONT_CORE_KNOWN_CAPABILITIES_V4 = 0x7ffe;
 const FONT_CORE_KNOWN_CAPABILITIES_BY_ABI = Object.freeze({
   1: 0x7e,
   2: 0xffe,
   3: 0x1ffe,
+  4: 0x7ffe,
 });
 
 function knownCapabilitiesForAbi(abiVersion) {

@@ -7,12 +7,14 @@
  * capabilities }` (or the core exports object) validated through the existing
  * `src/air-kernel-core` loader/capability contract:
  *
- *   - `air_core_abi_version()` is a supported core ABI version (2 or 3;
+ *   - `air_core_abi_version()` is a supported core ABI version (2, 3 or 4;
  *     current `HIT_CORE_ABI_VERSION = 3`, CORE_ABI_VERSION_V3);
  *   - `air_core_capabilities()` is a valid mask for that ABI profile
- *     (validateCapabilities with `{ abi: abiVersion }`: reserved bit 0 clear,
- *     no unknown bits — v1 0x7e / v2 0xffe / v3 0x1ffe) and agrees with the
- *     supplied `capabilities` when both are present;
+ *     (reserved bit 0 clear, no unknown bits — v1 0x7e / v2 0xffe / v3 0x1ffe
+ *     / v4 0x7ffe; v2/v3 delegate to the capability router
+ *     `validateCapabilities({ abi })`, v4 uses the same rules against the
+ *     0x7ffe known mask) and agrees with the supplied `capabilities` when both
+ *     are present;
  *   - the HIT_TEST capability bit (`0x100`) must be set — a core without it
  *     fails closed with `HIT_CORE_ADAPTER_CAPABILITY_MISSING`;
  *   - all 11 `air_hit_*` exports (CORE_HIT_EXPORTS) must be callable and
@@ -55,13 +57,17 @@ import { packHit1 } from './hit1-pack.mjs';
 export const HIT_CORE_ADAPTER_NAME = 'hit-core-adapter';
 export const HIT_CORE_NAMESPACE = 'hit';
 // M256: core ABI v3 is the current unified core; ABI v2 handles stay accepted
-// exactly as before (per-ABI known capability masks enforced via the
-// capability router: v2 0xffe / v3 0x1ffe; v1 cores never carried the hit
-// namespace and stay rejected as CORE_ABI_VERSION_MISMATCH).
+// exactly as before (per-ABI known capability masks: v2 0xffe / v3 0x1ffe;
+// v1 cores never carried the hit namespace and stay rejected as
+// CORE_ABI_VERSION_MISMATCH). M376: core ABI v4 (aggregated render profile,
+// caps 0x7ffe) is accepted as v3-or-better.
 export const HIT_CORE_ABI_VERSION = CORE_ABI_VERSION_V3;
+export const HIT_CORE_ABI_VERSION_V4 = 4;
+export const HIT_CORE_KNOWN_CAPABILITIES_V4 = 0x7ffe;
 export const HIT_CORE_SUPPORTED_ABI_VERSIONS = Object.freeze([
   CORE_ABI_VERSION_V2,
   CORE_ABI_VERSION_V3,
+  HIT_CORE_ABI_VERSION_V4,
 ]);
 export const HIT_KERNEL_ABI_VERSION = 1;
 export const HIT_CORE_CAPABILITY_HIT_TEST = CORE_CAPABILITY_BITS_V3.HIT_TEST;
@@ -176,6 +182,28 @@ function errorMessage(error) {
   } catch {
     return 'unprintable error';
   }
+}
+
+// M376: core ABI v4 (aggregated render profile) known mask 0x7ffe (v3 bits
+// plus CAP_RENDER_FILTERS_GROUPS 0x2000 and CAP_RENDER_RESOURCES 0x4000).
+// v2/v3 keep delegating to the capability router; v4 is checked here with the
+// same fail-closed rules (u32, reserved bit 0 clear, no unknown bits).
+function validateHitCapabilitiesForAbi(raw, abiVersion) {
+  if (abiVersion !== HIT_CORE_ABI_VERSION_V4) {
+    return validateCapabilities(raw, { abi: abiVersion });
+  }
+  if (typeof raw !== 'number' || !Number.isInteger(raw) || raw < 0 || raw > 0xffffffff) {
+    throw new Error(`air_core_capabilities must be a uint32 integer, got ${String(raw)}`);
+  }
+  const mask = raw >>> 0;
+  if ((mask & 1) !== 0) {
+    throw new Error(`air_core_capabilities sets the reserved bit 0 (mask ${mask}); reserved bits must be 0`);
+  }
+  const unknown = (mask & ~HIT_CORE_KNOWN_CAPABILITIES_V4) >>> 0;
+  if (unknown !== 0) {
+    throw new Error(`air_core_capabilities carries unknown bits ${unknown.toString(16)} (mask ${mask}); refusing to route on an unrecognised mask`);
+  }
+  return mask;
 }
 
 function statusName(status) {
@@ -330,7 +358,7 @@ function normalizeCoreBinding(options) {
   }
   let probeMask;
   try {
-    probeMask = validateCapabilities(rawCaps, { abi: abiVersion });
+    probeMask = validateHitCapabilitiesForAbi(rawCaps, abiVersion);
   } catch (error) {
     fail(
       HIT_CORE_ADAPTER_ERROR.CAPABILITIES_INVALID,
@@ -341,7 +369,7 @@ function normalizeCoreBinding(options) {
   if (providedCapabilities !== undefined && providedCapabilities !== null) {
     let suppliedMask;
     try {
-      suppliedMask = validateCapabilities(providedCapabilities, { abi: abiVersion });
+      suppliedMask = validateHitCapabilitiesForAbi(providedCapabilities, abiVersion);
     } catch (error) {
       fail(
         HIT_CORE_ADAPTER_ERROR.CAPABILITIES_INVALID,

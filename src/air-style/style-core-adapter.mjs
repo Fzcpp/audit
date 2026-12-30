@@ -33,10 +33,11 @@
  *     memory buffer is re-read after every call that may grow it;
  *   - a unified-core surface (explicit core wrapper, `air_core_*` probes,
  *     wrapper capabilities, or other namespace exports) must expose both
- *     `air_core_abi_version` (supported: 1, 2 or 3; current 3) and
+ *     `air_core_abi_version` (supported: 1, 2, 3 or 4; current 3) and
  *     `air_core_capabilities` with reserved bit 0 clear, no unknown bits
  *     (per-ABI known mask: v1 0x7e / v2 0xffe / v3 0x1ffe incl.
- *     CAP_ARENA_HANDOFF 0x1000), and the STYLE bit (bit 2) set;
+ *     CAP_ARENA_HANDOFF 0x1000 / v4 0x7ffe incl. CAP_RENDER_FILTERS_GROUPS
+ *     0x2000 and CAP_RENDER_RESOURCES 0x4000), and the STYLE bit (bit 2) set;
  *   - ABI statuses map to typed errors: APR1 1..9, AST1 100+, 10 bad handle,
  *     11 out-of-bounds, 20 rules not set, 21 tree not set.
  *
@@ -57,10 +58,12 @@ import { SIDE_TABLE_KIND } from '../air-contracts/style-side-tables-core.mjs';
 export const STYLE_CORE_ADAPTER_NAME = 'style-core-adapter';
 export const STYLE_CORE_NAMESPACE = 'style';
 export const STYLE_CORE_DEFAULT_RESOLVER = 'js';
-/** `air_core_abi_version()` current value (v1/v2 stay accepted, see SUPPORTED). */
+/** `air_core_abi_version()` current value (v1/v2/v3/v4 stay accepted, see SUPPORTED). */
 export const STYLE_CORE_ABI_VERSION = 3;
-/** Core ABI versions this adapter accepts: v1, v2 and v3 (M256). */
-export const STYLE_CORE_SUPPORTED_ABI_VERSIONS = Object.freeze([1, 2, 3]);
+/** Core ABI version v4 (M376): aggregated render profile, caps 0x7ffe. */
+export const STYLE_CORE_ABI_VERSION_V4 = 4;
+/** Core ABI versions this adapter accepts: v1, v2, v3 and v4 (M256/M376). */
+export const STYLE_CORE_SUPPORTED_ABI_VERSIONS = Object.freeze([1, 2, 3, 4]);
 /** `air_style_abi_version()` expected value. */
 export const STYLE_KERNEL_ABI_VERSION = 1;
 /** StyleRecord v2 words per node row (128). */
@@ -84,16 +87,22 @@ export const STYLE_CORE_CAPABILITY = Object.freeze({
   ANIM: 0x400,
   RENDER_EXT: 0x800,
   ARENA_HANDOFF: 0x1000,
+  RENDER_FILTERS_GROUPS: 0x2000,
+  RENDER_RESOURCES: 0x4000,
 });
 
 // M256: core ABI v3 known mask (bits 1..12 incl. CAP_ARENA_HANDOFF 0x1000);
 // ABI 1 (0x7e) / ABI 2 (0xffe) handles stay accepted with their per-ABI known
-// masks (see STYLE_CORE_KNOWN_CAPABILITIES_BY_ABI).
+// masks (see STYLE_CORE_KNOWN_CAPABILITIES_BY_ABI). M376: core ABI v4 adds
+// bit 13 CAP_RENDER_FILTERS_GROUPS 0x2000 and bit 14 CAP_RENDER_RESOURCES
+// 0x4000 -> known mask 0x7ffe.
 export const STYLE_CORE_KNOWN_CAPABILITIES = 0x1ffe;
+export const STYLE_CORE_KNOWN_CAPABILITIES_V4 = 0x7ffe;
 const STYLE_CORE_KNOWN_CAPABILITIES_BY_ABI = Object.freeze({
   1: 0x7e,
   2: 0xffe,
   3: 0x1ffe,
+  4: 0x7ffe,
 });
 
 function knownCapabilitiesForAbi(abiVersion) {

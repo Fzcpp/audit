@@ -417,3 +417,24 @@ test('M254 layout: handoff fails closed on v1/v2/standalone cores, bad options a
   handle.dispose();
   engine3.dispose();
 });
+
+test('M376 layout handoff: v4 core (caps 0x7ffe) exposes the same handoff surface as v3', () => {
+  const core = loadV3Core();
+  const exportsObj = Object.create(core.exports);
+  Object.defineProperty(exportsObj, 'air_core_abi_version', { value: () => 4 });
+  Object.defineProperty(exportsObj, 'air_core_capabilities', { value: () => 0x7ffe });
+  const v4Core = { exports: exportsObj, memory: core.memory, capabilities: 0x7ffe };
+  const engine = createRustLayout({ layoutCore: v4Core });
+  const caps = engine.getCapabilities();
+  assert.equal(caps.wasm.available, true);
+  assert.deepEqual({ ...engine.getHandoffCapabilities() }, {
+    coreProbes: true,
+    coreAbiVersion: 4,
+    capabilities: 0x7ffe,
+    feature: true,
+    producer: true,
+    consumer: true,
+    available: true,
+  });
+  engine.dispose();
+});

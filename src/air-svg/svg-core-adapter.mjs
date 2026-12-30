@@ -31,10 +31,10 @@
  *   - every binding source is normalized to one exports table + one shared
  *     memory; conflicting bindings / memories throw typed errors;
  *   - the unified-core probes are required: `air_core_abi_version()` is a
- *     supported core ABI version (1, 2 or 3; current 3),
+ *     supported core ABI version (1, 2, 3 or 4; current 3),
  *     `air_core_capabilities()` a valid mask for that ABI profile (bit 0
  *     reserved clear, no bits outside the per-ABI known mask: v1 0x7e /
- *     v2 0xffe / v3 0x1ffe) carrying `CAP_SVG` (0x200); a wrapper-declared
+ *     v2 0xffe / v3 0x1ffe / v4 0x7ffe) carrying `CAP_SVG` (0x200); a wrapper-declared
  *     capability mask must agree; a core lacking `CAP_SVG` fails closed with
  *     `SVG_CORE_ADAPTER_CAPABILITY_MISSING` before any SVG export is called;
  *   - all 9 `air_svg_*` exports must be callable and
@@ -65,7 +65,8 @@ export const SVG_CORE_NAMESPACE = 'svg';
 export const SVG_CORE_BACKEND = 'unified-core';
 export const SVG_CORE_ABI_VERSION = 1;
 export const SVG_CORE_CORE_ABI_VERSION = 3;
-export const SVG_CORE_CORE_SUPPORTED_ABI_VERSIONS = Object.freeze([1, 2, 3]);
+export const SVG_CORE_CORE_ABI_VERSION_V4 = 4;
+export const SVG_CORE_CORE_SUPPORTED_ABI_VERSIONS = Object.freeze([1, 2, 3, 4]);
 export const SVG_CORE_CAP_SVG = 0x200;
 export const SVG_CORE_CAPABILITY = Object.freeze({
   RESERVED: 1 << 0,
@@ -81,15 +82,21 @@ export const SVG_CORE_CAPABILITY = Object.freeze({
   ANIM: 0x400,
   RENDER_EXT: 0x800,
   ARENA_HANDOFF: 0x1000,
+  RENDER_FILTERS_GROUPS: 0x2000,
+  RENDER_RESOURCES: 0x4000,
 });
 // M256: core ABI v3 known mask (bits 1..12 incl. CAP_ARENA_HANDOFF 0x1000);
 // ABI 1 (0x7e) / ABI 2 (0xffe) handles stay accepted with their per-ABI known
-// masks (see SVG_CORE_KNOWN_CAPABILITIES_BY_ABI).
+// masks (see SVG_CORE_KNOWN_CAPABILITIES_BY_ABI). M376: core ABI v4 adds
+// bit 13 CAP_RENDER_FILTERS_GROUPS 0x2000 and bit 14 CAP_RENDER_RESOURCES
+// 0x4000 -> known mask 0x7ffe.
 export const SVG_CORE_KNOWN_CAPABILITIES = 0x1ffe;
+export const SVG_CORE_KNOWN_CAPABILITIES_V4 = 0x7ffe;
 const SVG_CORE_KNOWN_CAPABILITIES_BY_ABI = Object.freeze({
   1: 0x7e,
   2: 0xffe,
   3: 0x1ffe,
+  4: 0x7ffe,
 });
 
 function knownCapabilitiesForAbi(abiVersion) {
@@ -517,7 +524,7 @@ function resolveBindingSources(options) {
   return { adapter: null, entries, memoryEntries };
 }
 
-function probeCapabilities(exportsObj, wrapperMaskInput) {
+function probeCapabilities(exportsObj, wrapperMaskInputs = []) {
   const abiRes = safeRead(exportsObj, 'air_core_abi_version');
   const capsRes = safeRead(exportsObj, 'air_core_capabilities');
   if (!abiRes.ok) {
@@ -579,7 +586,20 @@ function probeCapabilities(exportsObj, wrapperMaskInput) {
     );
   }
   const probeMask = readCapabilityMask(rawMask, 'air_core_capabilities', abiVersion);
-  const wrapperMask = wrapperMaskInput;
+  // M376: wrapper masks are validated against the probed core ABI's known mask
+  // (v4 0x7ffe), not the pre-probe default 0x1ffe.
+  let wrapperMask = null;
+  for (const raw of wrapperMaskInputs) {
+    const parsed = readCapabilityMask(raw, 'wrapper.capabilities', abiVersion);
+    if (wrapperMask !== null && wrapperMask !== parsed) {
+      fail(
+        'svg-core-adapter: conflicting wrapper capability masks provided',
+        SVG_CORE_ERROR.CAPABILITIES_INVALID,
+        { source: 'wrapper.capabilities', reason: 'conflict' },
+      );
+    }
+    wrapperMask = parsed;
+  }
   if (wrapperMask !== null && wrapperMask !== probeMask) {
     fail(
       `svg-core-adapter: wrapper capabilities mask ${wrapperMask} disagrees with air_core_capabilities() mask ${probeMask}`,
@@ -1113,18 +1133,10 @@ export function createSvgCoreAdapter(options) {
   }
   // Capability / core ABI gate runs before any SVG export is touched: a core
   // without CAP_SVG fails closed even if it happens to expose odd exports.
-  let wrapperCapabilities = null;
+  const wrapperCapabilities = [];
   for (const candidate of candidates) {
     if (!present(candidate.capabilities)) continue;
-    const parsedMask = readCapabilityMask(candidate.capabilities, 'wrapper.capabilities');
-    if (wrapperCapabilities !== null && wrapperCapabilities !== parsedMask) {
-      fail(
-        'svg-core-adapter: conflicting wrapper capability masks provided',
-        SVG_CORE_ERROR.CAPABILITIES_INVALID,
-        { source: 'wrapper.capabilities', reason: 'conflict' },
-      );
-    }
-    wrapperCapabilities = parsedMask;
+    wrapperCapabilities.push(candidate.capabilities);
   }
   const probe = probeCapabilities(exportsObj, wrapperCapabilities);
   probeSvgExports(exportsObj);

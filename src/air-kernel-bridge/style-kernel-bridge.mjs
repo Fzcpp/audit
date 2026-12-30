@@ -50,7 +50,8 @@
  * default. Row errors 1/2 keep the kernel's zeroed record and are reported in
  * `result.nodeErrors`; `resolve()` throws unless `allowNodeErrors: true`.
  *
- * M254 handoff: when the injected core is ABI v3 with `CAP_ARENA_HANDOFF` and
+ * M254 handoff: when the injected core is ABI v3 or v4 (v3-or-better) with
+ * `CAP_ARENA_HANDOFF` and
  * `air_style_publish_segments` / `air_style_segment_id`,
  * `session.publishSegments()` / `session.segmentId(kind)` and
  * `bridge.resolveToSegments()` publish the resolved output as `STYLE_ROWS`
@@ -103,6 +104,9 @@ export const STYLE_KERNEL_HANDOFF_SEGMENT_KIND = Object.freeze({
 export const STYLE_KERNEL_CORE_CAP_STYLE = 1 << 2;
 export const STYLE_KERNEL_CORE_KNOWN_MASK_V2 = 0xffe;
 export const STYLE_KERNEL_CORE_KNOWN_MASK_V3 = CORE_HANDOFF_KNOWN_CAPABILITIES;
+// M376: core ABI v4 adds CAP_RENDER_FILTERS_GROUPS 0x2000 and
+// CAP_RENDER_RESOURCES 0x4000 -> known mask 0x7ffe.
+export const STYLE_KERNEL_CORE_KNOWN_MASK_V4 = 0x7ffe;
 export const STYLE_KERNEL_RECORD_WORDS = STYLE_RECORD_V2_STRIDE_WORDS;
 export const STYLE_KERNEL_SIDE_TABLE_COUNT = SIDE_TABLE_KIND.length;
 export const STYLE_KERNEL_SST1_VERSION = 2;
@@ -992,9 +996,9 @@ function inspectStyleKernelCoreContract(exportsObj) {
       { operation: 'validate', cause: err },
     );
   }
-  if (!Number.isInteger(abiVersion) || abiVersion < 1 || abiVersion > 3) {
+  if (!Number.isInteger(abiVersion) || abiVersion < 1 || abiVersion > 4) {
     throw new StyleKernelError(
-      `style kernel unified core ABI version ${String(abiVersion)} is unsupported (expected 1, 2 or 3)`,
+      `style kernel unified core ABI version ${String(abiVersion)} is unsupported (expected 1, 2, 3 or 4)`,
       STYLE_KERNEL_ERROR.ABI_VERSION_MISMATCH,
       { operation: 'validate', abiVersion },
     );
@@ -1024,7 +1028,9 @@ function inspectStyleKernelCoreContract(exportsObj) {
       { operation: 'validate', capabilities: mask, reason: 'reserved-bit-set' },
     );
   }
-  const knownMask = abiVersion === 3 ? STYLE_KERNEL_CORE_KNOWN_MASK_V3 : STYLE_KERNEL_CORE_KNOWN_MASK_V2;
+  const knownMask = abiVersion === 4
+    ? STYLE_KERNEL_CORE_KNOWN_MASK_V4
+    : abiVersion === 3 ? STYLE_KERNEL_CORE_KNOWN_MASK_V3 : STYLE_KERNEL_CORE_KNOWN_MASK_V2;
   const unknownBits = (mask & ~knownMask) >>> 0;
   if (unknownBits !== 0) {
     throw new StyleKernelError(
@@ -1040,17 +1046,17 @@ function inspectStyleKernelCoreContract(exportsObj) {
       { operation: 'validate', capabilities: mask, reason: 'style-capability-missing' },
     );
   }
-  if (abiVersion === 3) {
+  if (abiVersion >= 3) {
     if ((mask & CORE_HANDOFF_CAPABILITY) === 0) {
       throw new StyleKernelError(
-        `style kernel core ABI 3 capability mask ${mask} lacks CAP_ARENA_HANDOFF (${CORE_HANDOFF_CAPABILITY})`,
+        `style kernel core ABI ${abiVersion} capability mask ${mask} lacks CAP_ARENA_HANDOFF (${CORE_HANDOFF_CAPABILITY})`,
         STYLE_KERNEL_ERROR.HANDOFF_UNAVAILABLE,
         { operation: 'validate', capabilities: mask, requiredBit: CORE_HANDOFF_CAPABILITY },
       );
     }
     if (!hasPublish || !hasId) {
       throw new StyleKernelError(
-        'style kernel core ABI 3 exports are missing air_style_publish_segments / air_style_segment_id',
+        `style kernel core ABI ${abiVersion} exports are missing air_style_publish_segments / air_style_segment_id`,
         STYLE_KERNEL_ERROR.MISSING_EXPORT,
         { operation: 'validate', missing: ['air_style_publish_segments', 'air_style_segment_id'] },
       );
@@ -1060,7 +1066,7 @@ function inspectStyleKernelCoreContract(exportsObj) {
     core: true,
     abiVersion,
     capabilities: mask,
-    handoffAvailable: abiVersion === 3 && hasPublish && hasId && (mask & CORE_HANDOFF_CAPABILITY) !== 0,
+    handoffAvailable: abiVersion >= 3 && hasPublish && hasId && (mask & CORE_HANDOFF_CAPABILITY) !== 0,
   });
 }
 
@@ -2933,7 +2939,7 @@ export class StyleKernelSession {
       || typeof this._exports.air_style_publish_segments !== 'function'
       || typeof this._exports.air_style_segment_id !== 'function') {
       throw new StyleKernelError(
-        `style kernel handoff segments are unavailable (core ABI ${String(contract.abiVersion)}, capabilities ${String(contract.capabilities)}; need ABI 3 + CAP_ARENA_HANDOFF and publish/segment_id exports)`,
+        `style kernel handoff segments are unavailable (core ABI ${String(contract.abiVersion)}, capabilities ${String(contract.capabilities)}; need ABI 3 or 4 + CAP_ARENA_HANDOFF and publish/segment_id exports)`,
         STYLE_KERNEL_ERROR.HANDOFF_UNAVAILABLE,
         {
           operation,
