@@ -1401,18 +1401,20 @@ test('M223 (b5) retired legacy fontWasmPackagePath is rejected fail-closed throu
       subpackages: [{ name: 'audit-smoke', root: 'games/audit-smoke' }],
     });
     await entry.loadSubpackage('audit-smoke');
+    // M323 strict bootGame option allowlist: retired/unknown option keys fail
+    // closed as unknown keys with WX_ENTRY_INVALID_OPTIONS before any asset read.
     const before = env.state.wasmCalls.length;
     await assert.rejects(
       () => entry.bootGame('audit-smoke', { fontWasmPackagePath: 'audit-wasm/audit_font_shaper.wasm' }),
-      (err) => err && err.code === 'WX_ENTRY_LEGACY_WASM_UNSUPPORTED',
+      (err) => err && err.code === 'WX_ENTRY_INVALID_OPTIONS',
     );
     await assert.rejects(
       () => entry.bootGame('audit-smoke', { layoutWasmPackagePath: 'audit-wasm/audit_layout_kernel.wasm' }),
-      (err) => err && err.code === 'WX_ENTRY_LEGACY_WASM_UNSUPPORTED',
+      (err) => err && err.code === 'WX_ENTRY_INVALID_OPTIONS',
     );
     await assert.rejects(
       () => entry.bootGame('audit-smoke', { legacyTwoWasm: true }),
-      (err) => err && err.code === 'WX_ENTRY_LEGACY_WASM_UNSUPPORTED',
+      (err) => err && err.code === 'WX_ENTRY_INVALID_OPTIONS',
     );
     assert.equal(env.state.wasmCalls.length, before, 'rejected legacy options must not instantiate any wasm');
     assert.equal(entry.currentController, null, 'rejected legacy options must not create a controller');
