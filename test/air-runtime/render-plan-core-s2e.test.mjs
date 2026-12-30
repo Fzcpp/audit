@@ -6,7 +6,8 @@
 //     (abi 4 / caps 0x7ffe, 73 render exports) binds with `s2eAvailable: true`
 //     and the 55-export abi-v3 base required set; ABI 4 capability masks are
 //     validated locally (reserved / unknown bits, missing RENDER /
-//     RENDER_EXT); ABI 5 is rejected; rev1 rows stage unchanged on ABI 4;
+//     RENDER_EXT); M417 accepts Core ABI 5 on the same base surface (ABI 6
+//     rejected); rev1 rows stage unchanged on ABI 4;
 //   - feature detection: every one of the 13 S2e exports is required for
 //     `s2eAvailable`; wrong strides fail closed with STRIDE_MISMATCH and
 //     throwing probes with STRIDE_PROBE_FAILED; dist-v2 / dist-v3 cores stay
@@ -303,7 +304,7 @@ test('M377 S2e binding: dist-v4 core (Core ABI 4 / caps 0x7ffe) accepted, s2eAva
   }
 });
 
-test('M377 S2e binding: ABI 4 capability mask validation, missing exports and unsupported ABI 5', () => {
+test('M377 S2e binding: ABI 4 capability mask validation, missing exports, ABI 5 accepted (M417) and ABI 6 unsupported', () => {
   const v4 = instantiate(V4_WASM);
   const withCaps = (mask) => createRenderPlanCoreAdapter({
     exports: { ...v4.exports, air_core_capabilities: () => mask },
@@ -345,14 +346,23 @@ test('M377 S2e binding: ABI 4 capability mask validation, missing exports and un
     RENDER_PLAN_CORE_ERROR.MISSING_EXPORTS,
     (err) => err.missing.includes('air_render_set_side_tables') && err.coreAbiVersion === 4 && err.expectedExportCount === 55,
   );
-  // Core ABI 5 is not supported yet.
+  // M417: Core ABI 5 is accepted on the 55-export abi-v3 base surface (the v4
+  // core exports satisfy it and its 0x7ffe capability mask is inside the v5
+  // known mask 0x3ffffe); ABI 6 remains unsupported.
+  const abi5 = createRenderPlanCoreAdapter({
+    exports: { ...v4.exports, air_core_abi_version: () => 5 },
+    memory: v4.memory,
+  });
+  assert.equal(abi5.coreAbiVersion, 5);
+  assert.equal(abi5.s2eAvailable, true, 'ABI 5 keeps S2e export feature detection');
+  abi5.dispose();
   expectCoreError(
     () => createRenderPlanCoreAdapter({
-      exports: { ...v4.exports, air_core_abi_version: () => 5 },
+      exports: { ...v4.exports, air_core_abi_version: () => 6 },
       memory: v4.memory,
     }),
     RENDER_PLAN_CORE_ERROR.CORE_ABI_VERSION_UNSUPPORTED,
-    (err) => err.abiVersion === 5,
+    (err) => err.abiVersion === 6,
   );
 });
 

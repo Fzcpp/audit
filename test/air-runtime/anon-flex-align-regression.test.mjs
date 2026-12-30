@@ -209,6 +209,7 @@ function makeScene({ parentContentW }) {
   const fontEngine = createFontEngine(atlas, log);
   const frames = [];
   const runtime = createAirRuntime({
+    renderPlanMode: 'js',
     styleResolver: {
       resolveTree: () => ({ styles, sideTables: { fontFamilies: ['Arial'] } }),
       resolveNode: (node) => (node.nodeType === 3 ? styles.get(node.parentNode) || null : styles.get(node) || null),
@@ -338,6 +339,7 @@ test('M994: plain block text (no flex parent, no wrap on the text itself) keeps 
   const fontEngine = createFontEngine(atlas, log);
   const frames = [];
   const runtime = createAirRuntime({
+    renderPlanMode: 'js',
     styleResolver: {
       resolveTree: () => ({ styles, sideTables: { fontFamilies: ['Arial'] } }),
       resolveNode: (node) => (node.nodeType === 3 ? styles.get(node.parentNode) || null : styles.get(node) || null),

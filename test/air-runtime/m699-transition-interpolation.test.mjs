@@ -824,6 +824,7 @@ function makeRuntimeScene(registry, extraDeps = {}) {
   const boxes = new Map([[root, rect(0, 0, 50)], [child, rect(5, 5, 20)]]);
   const frames = [];
   const runtime = createAirRuntime({
+    renderPlanMode: 'js',
     styleResolver: { styleOf: (n) => styles.get(n) || null },
     layoutEngine: { layoutTree() { return { layoutOf: (n) => boxes.get(n) || null }; } },
     renderer: { drawPlan(plan) { return { drawCalls: 1, instanceCount: plan.items.length }; } },
@@ -914,6 +915,7 @@ test('M699 runtime: resolver getAnimationStyle structured transitions feed sampl
   ]);
   const frames = [];
   const runtime = createAirRuntime({
+    renderPlanMode: 'js',
     styleResolver: {
       styleOf: (n) => styles.get(n) || null,
       getAnimationStyle: (n) => (n === child

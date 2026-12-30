@@ -453,6 +453,7 @@ function createHarness({ initialText = '0', withOtherBranch = false, textNodeSha
   };
 
   const runtime = createAirRuntime({
+    renderPlanMode: 'js',
     styleResolver,
     layoutEngine: layout.engine,
     fontEngine,

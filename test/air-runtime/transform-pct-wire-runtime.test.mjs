@@ -83,6 +83,7 @@ function makePlatform() {
 
 function centeredAssembly(extraCss = '') {
   return createAir1RuntimeAssembly({
+    renderPlanMode: 'js',
     platform: makePlatform(),
     precompiledRules: EMPTY_PRECOMPILED_RULES,
     fontAsset: ASCII_FONT_ASSET,
@@ -142,6 +143,7 @@ test('m947 createAirRuntime passes resolver/dep side tables into layoutTree and 
     let callerGetSideTablesCalls = 0;
     const depTables = { customDepTable: [42] };
     const rt = createAirRuntime({
+      renderPlanMode: 'js',
       styleResolver: handle.styleResolver,
       layoutEngine,
       viewport: VP,

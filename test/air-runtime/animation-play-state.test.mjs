@@ -411,6 +411,7 @@ test('M655 runtime: paused animation stays frozen end to end across frames', () 
   setAnimKernelAdapter(realAdapter());
   try {
     const runtime = createAirRuntime({
+      renderPlanMode: 'js',
       styleResolver: resolver,
       layoutEngine: { layoutTree: () => ({ layoutOf: (node) => boxes.get(node) || null }) },
       keyframesOf: FRAMES_BY_NAME,

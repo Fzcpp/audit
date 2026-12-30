@@ -239,6 +239,7 @@ async function createRig(options = {}) {
   const cssTexts = options.cssTexts || [BASE_CSS];
   const html = options.html === undefined ? buildListHtml() : options.html;
   const assemblyOptions = {
+    renderPlanMode: 'js',
     platform,
     shaperWasmBytes: WASM_BYTES,
     html,
@@ -1227,6 +1228,7 @@ test('M1493 reentrant ensureLayoutCurrent during text layout callback returns sa
   const counts = { layout: 0, textLayout: 0, reentrant: [] };
   let runtime = null;
   const deps = {
+    renderPlanMode: 'js',
     styleResolver: {
       styleOf: (node) => styles.get(node) || null,
       resolveTree: () => ({ styles, sideTables: { transforms: [], gradients: [], shadows: [], images: [], fontFamilies: [], backgroundLayers: [] } }),
@@ -1361,6 +1363,7 @@ test('M1493 resolver without side-entry introspection falls back to conservative
   const sideTables = { transforms: [], gradients: [], shadows: [], images: [], fontFamilies: [], backgroundLayers: [] };
   const counts = { resolveTree: 0, resolveDirty: 0, layout: 0 };
   const runtime = createAirRuntime({
+    renderPlanMode: 'js',
     styleResolver: {
       styleOf: (node) => styles.get(node) || null,
       resolveTree: () => {

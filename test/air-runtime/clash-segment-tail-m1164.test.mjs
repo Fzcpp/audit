@@ -101,6 +101,7 @@ function makeClashRuntime() {
     },
   };
   const runtime = createAirRuntime({
+    renderPlanMode: 'js',
     styleResolver: {
       styleOf: (n) => styles.get(n) || null,
       resolveTree() { return true; },

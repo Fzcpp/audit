@@ -473,6 +473,7 @@ test('runtime consumes real resolver getBoxExtras automatically with per-frame c
   };
   const frames = [];
   const runtime = createAirRuntime({
+    renderPlanMode: 'js',
     styleResolver: resolver,
     layoutEngine: { layoutTree: () => ({ nodes: boxes }) },
     resourceMap: { [IMG_SRC]: IMG_RESOURCE },
@@ -524,6 +525,7 @@ test('runtime keeps legacy behavior without getBoxExtras and merges function sid
   let getCalls = 0;
   const frames = [];
   const runtime = createAirRuntime({
+    renderPlanMode: 'js',
     styleResolver: {
       resolveTree: () => ({ styles, sideTables: { images: [], shadows: [], transforms: [], fontFamilies: [] } }),
       styleOf: (node) => styles.get(node) || null,
@@ -576,6 +578,7 @@ test('runtime layout descriptor preserves full CSS family list from real resolve
   ]);
   const layoutCalls = [];
   const runtime = createAirRuntime({
+    renderPlanMode: 'js',
     styleResolver: resolver,
     layoutEngine: { layoutTree: () => ({ nodes: boxes }) },
     fontEngine: {

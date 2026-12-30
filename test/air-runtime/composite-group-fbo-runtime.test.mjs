@@ -100,6 +100,7 @@ function setupGroupRuntime(options = {}) {
   resolver.setRules(options.rules || []);
   const boxes = new Map(options.boxes || []);
   const runtime = createAirRuntime({
+    renderPlanMode: 'js',
     styleResolver: resolver,
     layoutEngine: { layoutTree: () => ({ layoutOf: (node) => boxes.get(node) || null }) },
     renderer: options.omitRenderer === true ? undefined : renderer,
@@ -284,6 +285,7 @@ test('group-fbo runtime: no-group frame keeps the legacy path and GL call count 
       },
     };
     const runtime = createAirRuntime({
+      renderPlanMode: 'js',
       styleResolver: resolver,
       layoutEngine: { layoutTree: () => ({ layoutOf: (node) => boxes.get(node) || null }) },
       renderer,
@@ -352,6 +354,7 @@ test('group-fbo runtime: hook exposing applyGroups without ownsGroupContent keep
     },
   };
   const runtime = createAirRuntime({
+    renderPlanMode: 'js',
     styleResolver: resolver,
     layoutEngine: { layoutTree: () => ({ layoutOf: (node) => boxes.get(node) || null }) },
     renderer,

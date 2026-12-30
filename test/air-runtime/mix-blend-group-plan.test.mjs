@@ -502,6 +502,7 @@ function runResolverRuntime({ rules, tree, composite, extraDeps = {} }) {
   ]);
   const draws = [];
   const runtime = createAirRuntime({
+    renderPlanMode: 'js',
     styleResolver: resolver,
     layoutEngine: { layoutTree: () => ({ layoutOf: (node) => boxes.get(node) || null }) },
     renderer: {
@@ -617,6 +618,7 @@ test('m1474 runtime: parent opacity 0.5 group applies alpha once; nested child b
   ]);
   const draws = [];
   const runtime = createAirRuntime({
+    renderPlanMode: 'js',
     styleResolver: resolver,
     layoutEngine: { layoutTree: () => ({ layoutOf: (node) => boxes.get(node) || null }) },
     renderer: {
@@ -711,6 +713,7 @@ test('m1474 fail-fast: supported keyword table matches group-layer; unsupported 
 test('m1474 fail-fast: runtime frame fails with RENDER_CONTRACT_INVALID on unsupported keyword', () => {
   const root = { nodeType: 1, nodeId: 1, tagName: 'DIV', childNodes: [], textContent: '', className: '', attributes: {}, style: {}, flags: 0 };
   const runtime = createAirRuntime({
+    renderPlanMode: 'js',
     styleResolver: { styleOf: () => ({ bgColor: [1, 0, 0, 1], mixBlendMode: 'banana' }) },
     layoutEngine: { layoutTree: () => ({ layoutOf: () => ({ x: 0, y: 0, width: 50, height: 50 }) }) },
     viewport: { width: 200, height: 200 },
@@ -729,6 +732,7 @@ test('m1474 fail-fast: executable group without a composite group executor fails
   const root = { nodeType: 1, nodeId: 1, tagName: 'DIV', childNodes: [], textContent: '', className: '', attributes: {}, style: {}, flags: 0 };
   const compositeCalls = [];
   const runtime = createAirRuntime({
+    renderPlanMode: 'js',
     styleResolver: { styleOf: () => ({ bgColor: [1, 0, 0, 1], mixBlendMode: 'multiply' }) },
     layoutEngine: { layoutTree: () => ({ layoutOf: () => ({ x: 0, y: 0, width: 50, height: 50 }) }) },
     renderer: { drawPlan: () => ({ drawCalls: 1, instanceCount: 1, drawMs: 0.1 }) },

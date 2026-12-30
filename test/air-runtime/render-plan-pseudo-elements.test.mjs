@@ -1590,6 +1590,7 @@ test('runtime forwards deps.pseudoElements to the render plan and leaves absent 
     const styles = new Map([[card, { bgColor: [0.2, 0.2, 0.2, 1] }]]);
     const drawn = [];
     const deps = {
+      renderPlanMode: 'js',
       root: card,
       styleResolver: { styleOf: (node) => styles.get(node) || null },
       layoutEngine: { layoutTree: () => ({ layoutOf: (node) => boxes.get(node) || null }) },

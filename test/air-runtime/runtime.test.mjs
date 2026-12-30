@@ -193,6 +193,7 @@ function createHarness(overrides = {}) {
     },
   };
   const runtime = createAirRuntime({
+    renderPlanMode: 'js',
     ...deps,
     requestFrame: overrides.manual ? undefined : (overrides.requestFrame || ((cb) => host.requestFrame(cb))),
     cancelFrame: overrides.manual ? undefined : (overrides.cancelFrame || ((handle) => host.cancelFrame(handle))),
@@ -475,6 +476,7 @@ test('runtime supports injected measureText/textLayout fallback, platform hooks,
     calls.push(['textLayout', ctx.viewport.width, typeof ctx.layoutOf]);
   };
   const runtime = createAirRuntime({
+    renderPlanMode: 'js',
     ...h.deps,
     requestFrame: (cb) => h.host.requestFrame(cb),
     cancelFrame: (handle) => h.host.cancelFrame(handle),
@@ -650,6 +652,7 @@ test('runtime integrates with M513-shaped style resolver ({styles, sideTables}) 
   const frames = [];
   const published = [];
   const runtime = createAirRuntime({
+    renderPlanMode: 'js',
     styleResolver: s.styleResolver,
     layoutEngine: s.layoutEngine,
     fontEngine: {
@@ -743,6 +746,7 @@ test('runtime accepts a resolveNode-only style resolver as the per-node lookup',
     },
   };
   const runtime = createAirRuntime({
+    renderPlanMode: 'js',
     styleResolver,
     layoutEngine: s.layoutEngine,
     fontEngine: { measureText: (text) => ({ width: text.length * 10, height: 16 }) },
@@ -907,6 +911,7 @@ test('runtime bridges drawPlan to the WebGL2 renderer contract (instances, count
   const deps = makeDeps();
   const bindings = { 1: 'glyph-atlas', 3: 'logo-tex' };
   const runtime = createAirRuntime({
+    renderPlanMode: 'js',
     ...deps,
     renderer,
     textureBindings: bindings,
@@ -969,7 +974,7 @@ test('runtime bridges drawPlan to the WebGL2 renderer contract (instances, count
   // A renderer reporting an empty draw for packed instances must fail the frame instead of reporting ready.
   const emptyRenderer = { drawPlan() { return { instanceCount: 0, drawCalls: 0, textureUploads: 0 }; } };
   const emptyDeps = makeDeps();
-  const emptyRuntime = createAirRuntime({ ...emptyDeps, renderer: emptyRenderer, requestFrame: undefined, cancelFrame: undefined });
+  const emptyRuntime = createAirRuntime({ renderPlanMode: 'js', ...emptyDeps, renderer: emptyRenderer, requestFrame: undefined, cancelFrame: undefined });
   emptyRuntime.init({ root: emptyDeps.root });
   const emptyRes = emptyRuntime.renderFrame(1);
   assert.equal(emptyRes.rendered, false);
@@ -983,7 +988,7 @@ test('runtime bridges drawPlan to the WebGL2 renderer contract (instances, count
 
   const zeroDrawRenderer = { drawPlan() { return { drawCalls: 0 }; } };
   const zeroDeps = makeDeps();
-  const zeroRuntime = createAirRuntime({ ...zeroDeps, renderer: zeroDrawRenderer, requestFrame: undefined, cancelFrame: undefined });
+  const zeroRuntime = createAirRuntime({ renderPlanMode: 'js', ...zeroDeps, renderer: zeroDrawRenderer, requestFrame: undefined, cancelFrame: undefined });
   zeroRuntime.init({ root: zeroDeps.root });
   const zeroRes = zeroRuntime.renderFrame(1);
   assert.equal(zeroRes.rendered, false);
@@ -995,6 +1000,7 @@ test('runtime draw contract carries M516 shadow/gradient slots and a built gradT
   const s = createSiblingShapedHarness();
   const renderer = createRealShapedRenderer();
   const runtime = createAirRuntime({
+    renderPlanMode: 'js',
     styleResolver: s.styleResolver,
     layoutEngine: s.layoutEngine,
     fontEngine: { measureText: (text) => ({ width: text.length * 10, height: 16 }) },
@@ -1151,6 +1157,7 @@ test('runtime resolves inherited text style under resolveNode-only resolution: l
   const h = createTextInheritanceHarness();
   const frames = [];
   const runtime = createAirRuntime({
+    renderPlanMode: 'js',
     styleResolver: h.styleResolver,
     layoutEngine: h.layoutEngine,
     fontEngine: h.fontEngine,
@@ -1344,6 +1351,7 @@ test('runtime bridges M514 layoutText(options) + emitGlyphQuads quads with atlas
   };
   const frames = [];
   const runtime = createAirRuntime({
+    renderPlanMode: 'js',
     styleResolver: {
       resolveTree: () => ({ styles, sideTables }),
       resolveNode: (node) => (node.nodeType === 3 ? styles.get(node.parentNode) || null : styles.get(node) || null),
@@ -1432,6 +1440,7 @@ test('runtime options-only M514 layoutText lines fail closed without atlas UVs a
     const scene = makeScene();
     const frames = [];
     const runtime = createAirRuntime({
+      renderPlanMode: 'js',
       styleResolver: {
         resolveTree: () => ({ styles: scene.styles, sideTables: scene.sideTables }),
         resolveNode: (node) => (node.nodeType === 3 ? scene.styles.get(node.parentNode) || null : scene.styles.get(node) || null),
@@ -1522,6 +1531,7 @@ test('runtime reuses gradTable storage across frames, scales stop alpha by opaci
   const s = createSiblingShapedHarness();
   const inputs = [];
   const runtime = createAirRuntime({
+    renderPlanMode: 'js',
     styleResolver: s.styleResolver,
     layoutEngine: s.layoutEngine,
     fontEngine: { measureText: (text) => ({ width: text.length * 10, height: 16 }) },
@@ -1881,6 +1891,7 @@ test('runtime resolves M513 StyleRecord font-family via sideTables.fontFamilies 
   const engine = createMc514LikeFontEngine({ atlas });
   const frames = [];
   const runtime = createAirRuntime({
+    renderPlanMode: 'js',
     styleResolver: {
       resolveTree: () => ({ styles, sideTables }),
       resolveNode: (node) => (node.nodeType === 3 ? styles.get(node.parentNode) || null : styles.get(node) || null),
@@ -1933,6 +1944,7 @@ test('runtime rejects cross-font/cross-size glyph substitution under M514 strict
     const engine = createMc514LikeFontEngine({ atlas });
     const frames = [];
     const runtime = createAirRuntime({
+      renderPlanMode: 'js',
       styleResolver: {
         resolveTree: () => ({ styles, sideTables: {} }),
         resolveNode: (node) => (node.nodeType === 3 ? styles.get(node.parentNode) || null : styles.get(node) || null),
@@ -2000,6 +2012,7 @@ test('runtime fails closed when emitGlyphQuads lacks an atlas and rasters missin
     const engine = createMc514LikeFontEngine({ atlas });
     const frames = [];
     const deps = {
+      renderPlanMode: 'js',
       styleResolver: {
         resolveTree: () => ({ styles, sideTables: {} }),
         resolveNode: (node) => (node.nodeType === 3 ? styles.get(node.parentNode) || null : styles.get(node) || null),
@@ -2086,6 +2099,7 @@ test('runtime takes layoutText maxWidth/width from the containing block content 
     const engine = createMc514LikeFontEngine({ atlas });
     const frames = [];
     const runtime = createAirRuntime({
+      renderPlanMode: 'js',
       styleResolver: {
         resolveTree: () => ({ styles, sideTables: { fontFamilies: ['Arial'] } }),
         resolveNode: (node) => (node.nodeType === 3 ? styles.get(node.parentNode) || null : styles.get(node) || null),
@@ -2182,6 +2196,7 @@ test('runtime keeps gradTable version and GPU upload count stable across identic
   let gradUploads = 0;
   let lastVersion = null;
   const runtime = createAirRuntime({
+    renderPlanMode: 'js',
     styleResolver: {
       resolveTree: () => ({ styles, sideTables }),
       resolveNode: (node) => styles.get(node) || null,
