@@ -1,0 +1,1257 @@
+{
+  "format": "text-layout-v1-parity/1",
+  "fontFixture": "text_layout_v1_font.faf1",
+  "fontSizePx": 16,
+  "lineHeightPx": 17,
+  "kinsoku": {
+    "start": [
+      [
+        33,
+        33
+      ],
+      [
+        37,
+        37
+      ],
+      [
+        41,
+        41
+      ],
+      [
+        44,
+        44
+      ],
+      [
+        46,
+        46
+      ],
+      [
+        58,
+        59
+      ],
+      [
+        63,
+        63
+      ],
+      [
+        93,
+        93
+      ],
+      [
+        125,
+        125
+      ],
+      [
+        8217,
+        8217
+      ],
+      [
+        8221,
+        8221
+      ],
+      [
+        8230,
+        8230
+      ],
+      [
+        12289,
+        12290
+      ],
+      [
+        12293,
+        12293
+      ],
+      [
+        12297,
+        12297
+      ],
+      [
+        12299,
+        12299
+      ],
+      [
+        12301,
+        12301
+      ],
+      [
+        12303,
+        12303
+      ],
+      [
+        12305,
+        12305
+      ],
+      [
+        12309,
+        12309
+      ],
+      [
+        12311,
+        12311
+      ],
+      [
+        12313,
+        12313
+      ],
+      [
+        12315,
+        12315
+      ],
+      [
+        12353,
+        12353
+      ],
+      [
+        12355,
+        12355
+      ],
+      [
+        12357,
+        12357
+      ],
+      [
+        12359,
+        12359
+      ],
+      [
+        12361,
+        12361
+      ],
+      [
+        12387,
+        12387
+      ],
+      [
+        12419,
+        12419
+      ],
+      [
+        12421,
+        12421
+      ],
+      [
+        12423,
+        12423
+      ],
+      [
+        12430,
+        12430
+      ],
+      [
+        12437,
+        12438
+      ],
+      [
+        12445,
+        12446
+      ],
+      [
+        12449,
+        12449
+      ],
+      [
+        12451,
+        12451
+      ],
+      [
+        12453,
+        12453
+      ],
+      [
+        12455,
+        12455
+      ],
+      [
+        12457,
+        12457
+      ],
+      [
+        12483,
+        12483
+      ],
+      [
+        12515,
+        12515
+      ],
+      [
+        12517,
+        12517
+      ],
+      [
+        12519,
+        12519
+      ],
+      [
+        12526,
+        12526
+      ],
+      [
+        12533,
+        12534
+      ],
+      [
+        12539,
+        12542
+      ],
+      [
+        65281,
+        65281
+      ],
+      [
+        65285,
+        65285
+      ],
+      [
+        65289,
+        65289
+      ],
+      [
+        65292,
+        65292
+      ],
+      [
+        65306,
+        65307
+      ],
+      [
+        65311,
+        65311
+      ],
+      [
+        65341,
+        65341
+      ],
+      [
+        65373,
+        65373
+      ],
+      [
+        65377,
+        65377
+      ],
+      [
+        65379,
+        65379
+      ]
+    ],
+    "end": [
+      [
+        40,
+        40
+      ],
+      [
+        60,
+        60
+      ],
+      [
+        91,
+        91
+      ],
+      [
+        123,
+        123
+      ],
+      [
+        8216,
+        8216
+      ],
+      [
+        8220,
+        8220
+      ],
+      [
+        12296,
+        12296
+      ],
+      [
+        12298,
+        12298
+      ],
+      [
+        12300,
+        12300
+      ],
+      [
+        12302,
+        12302
+      ],
+      [
+        12304,
+        12304
+      ],
+      [
+        12308,
+        12308
+      ],
+      [
+        12310,
+        12310
+      ],
+      [
+        12312,
+        12312
+      ],
+      [
+        12314,
+        12314
+      ],
+      [
+        65288,
+        65288
+      ],
+      [
+        65339,
+        65339
+      ],
+      [
+        65371,
+        65371
+      ],
+      [
+        65378,
+        65378
+      ]
+    ]
+  },
+  "graphemeCases": [
+    {
+      "text": "abc",
+      "boundaries": [
+        0,
+        1,
+        2,
+        3
+      ]
+    },
+    {
+      "text": "áb",
+      "boundaries": [
+        0,
+        2,
+        3
+      ]
+    },
+    {
+      "text": "ȩ́x",
+      "boundaries": [
+        0,
+        3,
+        4
+      ]
+    },
+    {
+      "text": "中文日本",
+      "boundaries": [
+        0,
+        1,
+        2,
+        3,
+        4
+      ]
+    },
+    {
+      "text": "👨‍👩‍👧x",
+      "boundaries": [
+        0,
+        5,
+        6
+      ]
+    },
+    {
+      "text": "🇨🇳🇨🇳",
+      "boundaries": [
+        0,
+        2,
+        4
+      ]
+    },
+    {
+      "text": "🇨🇳🇨🇳🇨",
+      "boundaries": [
+        0,
+        2,
+        4,
+        5
+      ]
+    },
+    {
+      "text": "\r\na",
+      "boundaries": [
+        0,
+        2,
+        3
+      ]
+    },
+    {
+      "text": "각가",
+      "boundaries": [
+        0,
+        3,
+        4
+      ]
+    },
+    {
+      "text": "a​b",
+      "boundaries": [
+        0,
+        1,
+        2,
+        3
+      ]
+    },
+    {
+      "text": "☺️x",
+      "boundaries": [
+        0,
+        2,
+        3
+      ]
+    },
+    {
+      "text": "a­b",
+      "boundaries": [
+        0,
+        1,
+        2,
+        3
+      ]
+    }
+  ],
+  "breakCases": [
+    {
+      "name": "cjk_chars",
+      "text": "中文日本",
+      "whiteSpace": "normal",
+      "normalizedText": "中文日本",
+      "preserveSpaces": false,
+      "opportunities": [
+        1,
+        2,
+        3
+      ]
+    },
+    {
+      "name": "latin_words",
+      "text": "hello world",
+      "whiteSpace": "normal",
+      "normalizedText": "hello world",
+      "preserveSpaces": false,
+      "opportunities": [
+        6
+      ]
+    },
+    {
+      "name": "space_runs",
+      "text": "a b c",
+      "whiteSpace": "normal",
+      "normalizedText": "a b c",
+      "preserveSpaces": false,
+      "opportunities": [
+        2,
+        4
+      ]
+    },
+    {
+      "name": "collapsed_spaces",
+      "text": "a  b",
+      "whiteSpace": "normal",
+      "normalizedText": "a b",
+      "preserveSpaces": false,
+      "opportunities": [
+        2
+      ]
+    },
+    {
+      "name": "cjk_prohibit_start",
+      "text": "中。文",
+      "whiteSpace": "normal",
+      "normalizedText": "中。文",
+      "preserveSpaces": false,
+      "opportunities": [
+        2
+      ]
+    },
+    {
+      "name": "cjk_closing_punct_then_latin",
+      "text": "你好，abc",
+      "whiteSpace": "normal",
+      "normalizedText": "你好，abc",
+      "preserveSpaces": false,
+      "opportunities": [
+        1,
+        3
+      ]
+    },
+    {
+      "name": "open_bracket_line_start",
+      "text": "（中文）",
+      "whiteSpace": "normal",
+      "normalizedText": "（中文）",
+      "preserveSpaces": false,
+      "opportunities": [
+        2
+      ]
+    },
+    {
+      "name": "corner_brackets",
+      "text": "「中文」",
+      "whiteSpace": "normal",
+      "normalizedText": "「中文」",
+      "preserveSpaces": false,
+      "opportunities": [
+        2
+      ]
+    },
+    {
+      "name": "word_joiner",
+      "text": "中⁠文",
+      "whiteSpace": "normal",
+      "normalizedText": "中⁠文",
+      "preserveSpaces": false,
+      "opportunities": []
+    },
+    {
+      "name": "bom_word_joiner",
+      "text": "中﻿文",
+      "whiteSpace": "normal",
+      "normalizedText": "中﻿文",
+      "preserveSpaces": false,
+      "opportunities": []
+    },
+    {
+      "name": "em_dash_b2",
+      "text": "中—文",
+      "whiteSpace": "normal",
+      "normalizedText": "中—文",
+      "preserveSpaces": false,
+      "opportunities": [
+        1,
+        2
+      ]
+    },
+    {
+      "name": "em_dash_word",
+      "text": "word—word",
+      "whiteSpace": "normal",
+      "normalizedText": "word—word",
+      "preserveSpaces": false,
+      "opportunities": [
+        4,
+        5
+      ]
+    },
+    {
+      "name": "double_em_dash_b2",
+      "text": "a——b",
+      "whiteSpace": "normal",
+      "normalizedText": "a——b",
+      "preserveSpaces": false,
+      "opportunities": [
+        1,
+        3
+      ]
+    },
+    {
+      "name": "em_dash_spaced_b2",
+      "text": "a — b",
+      "whiteSpace": "normal",
+      "normalizedText": "a — b",
+      "preserveSpaces": false,
+      "opportunities": [
+        2,
+        4
+      ]
+    },
+    {
+      "name": "hyphen_ba",
+      "text": "a-b",
+      "whiteSpace": "normal",
+      "normalizedText": "a-b",
+      "preserveSpaces": false,
+      "opportunities": [
+        2
+      ]
+    },
+    {
+      "name": "hyphen_before_digit",
+      "text": "a-5",
+      "whiteSpace": "normal",
+      "normalizedText": "a-5",
+      "preserveSpaces": false,
+      "opportunities": []
+    },
+    {
+      "name": "date_hyphens",
+      "text": "2024-01-15",
+      "whiteSpace": "normal",
+      "normalizedText": "2024-01-15",
+      "preserveSpaces": false,
+      "opportunities": []
+    },
+    {
+      "name": "url_double_slash",
+      "text": "http://x",
+      "whiteSpace": "normal",
+      "normalizedText": "http://x",
+      "preserveSpaces": false,
+      "opportunities": []
+    },
+    {
+      "name": "leading_double_slash",
+      "text": "//x",
+      "whiteSpace": "normal",
+      "normalizedText": "//x",
+      "preserveSpaces": false,
+      "opportunities": []
+    },
+    {
+      "name": "single_slash",
+      "text": "a/b",
+      "whiteSpace": "normal",
+      "normalizedText": "a/b",
+      "preserveSpaces": false,
+      "opportunities": [
+        2
+      ]
+    },
+    {
+      "name": "zwsp_lb7_lb8",
+      "text": "a​b",
+      "whiteSpace": "normal",
+      "normalizedText": "a​b",
+      "preserveSpaces": false,
+      "opportunities": [
+        2
+      ]
+    },
+    {
+      "name": "nbsp_gl",
+      "text": "a b",
+      "whiteSpace": "normal",
+      "normalizedText": "a b",
+      "preserveSpaces": false,
+      "opportunities": []
+    },
+    {
+      "name": "soft_hyphen_ba",
+      "text": "a­b",
+      "whiteSpace": "normal",
+      "normalizedText": "a­b",
+      "preserveSpaces": false,
+      "opportunities": [
+        2
+      ]
+    },
+    {
+      "name": "percent_prohibit_start",
+      "text": "1%a",
+      "whiteSpace": "normal",
+      "normalizedText": "1%a",
+      "preserveSpaces": false,
+      "opportunities": []
+    },
+    {
+      "name": "mixed_cjk_latin_spaces",
+      "text": "中文 abc 中文",
+      "whiteSpace": "normal",
+      "normalizedText": "中文 abc 中文",
+      "preserveSpaces": false,
+      "opportunities": [
+        1,
+        3,
+        7,
+        8
+      ]
+    },
+    {
+      "name": "ns_nonstarter",
+      "text": "あ、い",
+      "whiteSpace": "normal",
+      "normalizedText": "あ、い",
+      "preserveSpaces": false,
+      "opportunities": [
+        2
+      ]
+    },
+    {
+      "name": "combining_cluster_no_break",
+      "text": "ÁB",
+      "whiteSpace": "normal",
+      "normalizedText": "ÁB",
+      "preserveSpaces": false,
+      "opportunities": []
+    },
+    {
+      "name": "collapsible_vt",
+      "text": "a\u000bb",
+      "whiteSpace": "normal",
+      "normalizedText": "a b",
+      "preserveSpaces": false,
+      "opportunities": [
+        2
+      ]
+    },
+    {
+      "name": "cjk_latin_mix",
+      "text": "中a文",
+      "whiteSpace": "normal",
+      "normalizedText": "中a文",
+      "preserveSpaces": false,
+      "opportunities": [
+        1,
+        2
+      ]
+    },
+    {
+      "name": "emoji_sequence",
+      "text": "😀😀",
+      "whiteSpace": "normal",
+      "normalizedText": "😀😀",
+      "preserveSpaces": false,
+      "opportunities": [
+        1
+      ]
+    },
+    {
+      "name": "emoji_zwj_cluster",
+      "text": "👨‍👩‍👧x",
+      "whiteSpace": "normal",
+      "normalizedText": "👨‍👩‍👧x",
+      "preserveSpaces": false,
+      "opportunities": [
+        5
+      ]
+    },
+    {
+      "name": "hyphen_u2010",
+      "text": "a‐b",
+      "whiteSpace": "normal",
+      "normalizedText": "a‐b",
+      "preserveSpaces": false,
+      "opportunities": [
+        2
+      ]
+    },
+    {
+      "name": "non_breaking_hyphen_gl",
+      "text": "a‑b",
+      "whiteSpace": "normal",
+      "normalizedText": "a‑b",
+      "preserveSpaces": false,
+      "opportunities": []
+    },
+    {
+      "name": "mongolian_bb",
+      "text": "a᠆b",
+      "whiteSpace": "normal",
+      "normalizedText": "a᠆b",
+      "preserveSpaces": false,
+      "opportunities": [
+        1
+      ]
+    },
+    {
+      "name": "open_bracket_combining",
+      "text": "（́中",
+      "whiteSpace": "normal",
+      "normalizedText": "（́中",
+      "preserveSpaces": false,
+      "opportunities": [
+        2
+      ]
+    },
+    {
+      "name": "ideographic_space",
+      "text": "中　文",
+      "whiteSpace": "normal",
+      "normalizedText": "中　文",
+      "preserveSpaces": false,
+      "opportunities": [
+        1,
+        2
+      ]
+    },
+    {
+      "name": "vertical_bar_ba",
+      "text": "a|b",
+      "whiteSpace": "normal",
+      "normalizedText": "a|b",
+      "preserveSpaces": false,
+      "opportunities": [
+        2
+      ]
+    },
+    {
+      "name": "small_kana_ns",
+      "text": "あぁい",
+      "whiteSpace": "normal",
+      "normalizedText": "あぁい",
+      "preserveSpaces": false,
+      "opportunities": [
+        2
+      ]
+    },
+    {
+      "name": "ellipsis_prohibit_start",
+      "text": "中…文",
+      "whiteSpace": "normal",
+      "normalizedText": "中…文",
+      "preserveSpaces": false,
+      "opportunities": [
+        2
+      ]
+    },
+    {
+      "name": "percent_done",
+      "text": "100%done",
+      "whiteSpace": "normal",
+      "normalizedText": "100%done",
+      "preserveSpaces": false,
+      "opportunities": []
+    },
+    {
+      "name": "colon_time",
+      "text": "12:30",
+      "whiteSpace": "normal",
+      "normalizedText": "12:30",
+      "preserveSpaces": false,
+      "opportunities": []
+    },
+    {
+      "name": "curly_apostrophe",
+      "text": "don’t",
+      "whiteSpace": "normal",
+      "normalizedText": "don’t",
+      "preserveSpaces": false,
+      "opportunities": []
+    },
+    {
+      "name": "pre_wrap_spaces",
+      "text": "a  b",
+      "whiteSpace": "pre-wrap",
+      "normalizedText": "a  b",
+      "preserveSpaces": true,
+      "opportunities": [
+        2,
+        3
+      ]
+    },
+    {
+      "name": "pre_wrap_tab",
+      "text": "a\tb",
+      "whiteSpace": "pre-wrap",
+      "normalizedText": "a\tb",
+      "preserveSpaces": true,
+      "opportunities": [
+        2
+      ]
+    },
+    {
+      "name": "pre_wrap_hard_break",
+      "text": "a\nb",
+      "whiteSpace": "pre-wrap",
+      "normalizedText": "a\nb",
+      "preserveSpaces": true,
+      "opportunities": []
+    },
+    {
+      "name": "pre_wrap_space_then_prohibit_start",
+      "text": "中  。",
+      "whiteSpace": "pre-wrap",
+      "normalizedText": "中  。",
+      "preserveSpaces": true,
+      "opportunities": []
+    },
+    {
+      "name": "pre_wrap_single_space",
+      "text": "a b",
+      "whiteSpace": "pre-wrap",
+      "normalizedText": "a b",
+      "preserveSpaces": true,
+      "opportunities": [
+        2
+      ]
+    },
+    {
+      "name": "pre_wrap_open_bracket_spaces",
+      "text": "（ 中",
+      "whiteSpace": "pre-wrap",
+      "normalizedText": "（ 中",
+      "preserveSpaces": true,
+      "opportunities": [
+        2
+      ]
+    },
+    {
+      "name": "pre_wrap_ideographic_space",
+      "text": "中　文",
+      "whiteSpace": "pre-wrap",
+      "normalizedText": "中　文",
+      "preserveSpaces": true,
+      "opportunities": [
+        1,
+        2
+      ]
+    }
+  ],
+  "measureCases": [
+    {
+      "name": "plain_av_kern",
+      "input": {
+        "text": "AV",
+        "whiteSpace": "normal",
+        "letterSpacing": 0,
+        "wordSpacing": 0,
+        "tabularNumeric": false
+      },
+      "expected": {
+        "text": "AV",
+        "advances": [
+          10,
+          8.5
+        ],
+        "ascent": 12,
+        "descent": 4,
+        "normalLineHeight": 17,
+        "lineAscent": 12.5,
+        "lineBoxHeight": 17
+      }
+    },
+    {
+      "name": "kern_and_letters",
+      "input": {
+        "text": "AVATo",
+        "whiteSpace": "normal",
+        "letterSpacing": 0,
+        "wordSpacing": 0,
+        "tabularNumeric": false
+      },
+      "expected": {
+        "text": "AVATo",
+        "advances": [
+          10,
+          8.5,
+          8.5,
+          10,
+          7
+        ],
+        "ascent": 12,
+        "descent": 4,
+        "normalLineHeight": 17,
+        "lineAscent": 12.5,
+        "lineBoxHeight": 17
+      }
+    },
+    {
+      "name": "letter_spacing_scalar",
+      "input": {
+        "text": "ab",
+        "whiteSpace": "normal",
+        "letterSpacing": 2,
+        "wordSpacing": 0,
+        "tabularNumeric": false
+      },
+      "expected": {
+        "text": "ab",
+        "advances": [
+          10,
+          10
+        ],
+        "ascent": 12,
+        "descent": 4,
+        "normalLineHeight": 17,
+        "lineAscent": 12.5,
+        "lineBoxHeight": 17
+      }
+    },
+    {
+      "name": "letter_spacing_clusters",
+      "input": {
+        "text": "ÁB",
+        "whiteSpace": "normal",
+        "letterSpacing": 2,
+        "wordSpacing": 0,
+        "tabularNumeric": false
+      },
+      "expected": {
+        "text": "ÁB",
+        "advances": [
+          10,
+          2,
+          12
+        ],
+        "ascent": 12,
+        "descent": 4,
+        "normalLineHeight": 17,
+        "lineAscent": 12.5,
+        "lineBoxHeight": 17
+      }
+    },
+    {
+      "name": "word_spacing_letters",
+      "input": {
+        "text": "a b",
+        "whiteSpace": "normal",
+        "letterSpacing": 1,
+        "wordSpacing": 4,
+        "tabularNumeric": false
+      },
+      "expected": {
+        "text": "a b",
+        "advances": [
+          9,
+          9,
+          9
+        ],
+        "ascent": 12,
+        "descent": 4,
+        "normalLineHeight": 17,
+        "lineAscent": 12.5,
+        "lineBoxHeight": 17
+      }
+    },
+    {
+      "name": "tabular_nums",
+      "input": {
+        "text": "1234 0 31",
+        "whiteSpace": "normal",
+        "letterSpacing": 0,
+        "wordSpacing": 0,
+        "tabularNumeric": true
+      },
+      "expected": {
+        "text": "1234 0 31",
+        "advances": [
+          9.5,
+          9.5,
+          9.5,
+          9.5,
+          4,
+          9.5,
+          4,
+          9.5,
+          9.5
+        ],
+        "ascent": 12,
+        "descent": 4,
+        "normalLineHeight": 17,
+        "lineAscent": 12.5,
+        "lineBoxHeight": 17
+      }
+    },
+    {
+      "name": "tabular_nums_spacing",
+      "input": {
+        "text": "1234 0 31",
+        "whiteSpace": "normal",
+        "letterSpacing": 1.5,
+        "wordSpacing": 2,
+        "tabularNumeric": true
+      },
+      "expected": {
+        "text": "1234 0 31",
+        "advances": [
+          11,
+          11,
+          11,
+          11,
+          7.5,
+          11,
+          7.5,
+          11,
+          11
+        ],
+        "ascent": 12,
+        "descent": 4,
+        "normalLineHeight": 17,
+        "lineAscent": 12.5,
+        "lineBoxHeight": 17
+      }
+    },
+    {
+      "name": "zero_width_hidden",
+      "input": {
+        "text": "a​b",
+        "whiteSpace": "normal",
+        "letterSpacing": 1,
+        "wordSpacing": 0,
+        "tabularNumeric": false
+      },
+      "expected": {
+        "text": "a​b",
+        "advances": [
+          9,
+          0,
+          9
+        ],
+        "ascent": 12,
+        "descent": 4,
+        "normalLineHeight": 17,
+        "lineAscent": 12.5,
+        "lineBoxHeight": 17
+      }
+    },
+    {
+      "name": "nbsp_word_spacing",
+      "input": {
+        "text": "a b",
+        "whiteSpace": "normal",
+        "letterSpacing": 0,
+        "wordSpacing": 3,
+        "tabularNumeric": false
+      },
+      "expected": {
+        "text": "a b",
+        "advances": [
+          8,
+          7,
+          8
+        ],
+        "ascent": 12,
+        "descent": 4,
+        "normalLineHeight": 17,
+        "lineAscent": 12.5,
+        "lineBoxHeight": 17
+      }
+    },
+    {
+      "name": "cjk_letter_spacing",
+      "input": {
+        "text": "中文",
+        "whiteSpace": "normal",
+        "letterSpacing": 2,
+        "wordSpacing": 0,
+        "tabularNumeric": false
+      },
+      "expected": {
+        "text": "中文",
+        "advances": [
+          18,
+          18
+        ],
+        "ascent": 12,
+        "descent": 4,
+        "normalLineHeight": 17,
+        "lineAscent": 12.5,
+        "lineBoxHeight": 17
+      }
+    },
+    {
+      "name": "pre_preserve_spaces",
+      "input": {
+        "text": "a  b",
+        "whiteSpace": "pre",
+        "letterSpacing": 1,
+        "wordSpacing": 0,
+        "tabularNumeric": false
+      },
+      "expected": {
+        "text": "a  b",
+        "advances": [
+          9,
+          5,
+          5,
+          9
+        ],
+        "ascent": 12,
+        "descent": 4,
+        "normalLineHeight": 17,
+        "lineAscent": 12.5,
+        "lineBoxHeight": 17
+      }
+    },
+    {
+      "name": "pre_wrap_tab_at_line_start",
+      "input": {
+        "text": "\tab",
+        "whiteSpace": "pre-wrap",
+        "letterSpacing": 1,
+        "wordSpacing": 0,
+        "tabularNumeric": false
+      },
+      "expected": {
+        "text": "\tab",
+        "advances": [
+          33,
+          9,
+          9
+        ],
+        "ascent": 12,
+        "descent": 4,
+        "normalLineHeight": 17,
+        "lineAscent": 12.5,
+        "lineBoxHeight": 17
+      }
+    },
+    {
+      "name": "pre_wrap_cjk_space",
+      "input": {
+        "text": "中 文",
+        "whiteSpace": "pre-wrap",
+        "letterSpacing": 0.5,
+        "wordSpacing": 0,
+        "tabularNumeric": false
+      },
+      "expected": {
+        "text": "中 文",
+        "advances": [
+          16.5,
+          4.5,
+          16.5
+        ],
+        "ascent": 12,
+        "descent": 4,
+        "normalLineHeight": 17,
+        "lineAscent": 12.5,
+        "lineBoxHeight": 17
+      }
+    },
+    {
+      "name": "soft_hyphen_hidden",
+      "input": {
+        "text": "a­b",
+        "whiteSpace": "pre",
+        "letterSpacing": 1,
+        "wordSpacing": 0,
+        "tabularNumeric": false
+      },
+      "expected": {
+        "text": "a­b",
+        "advances": [
+          9,
+          0,
+          9
+        ],
+        "ascent": 12,
+        "descent": 4,
+        "normalLineHeight": 17,
+        "lineAscent": 12.5,
+        "lineBoxHeight": 17
+      }
+    },
+    {
+      "name": "hidden_and_cluster",
+      "input": {
+        "text": "á​b",
+        "whiteSpace": "normal",
+        "letterSpacing": 1,
+        "wordSpacing": 0,
+        "tabularNumeric": false
+      },
+      "expected": {
+        "text": "á​b",
+        "advances": [
+          8,
+          1,
+          0,
+          9
+        ],
+        "ascent": 12,
+        "descent": 4,
+        "normalLineHeight": 17,
+        "lineAscent": 12.5,
+        "lineBoxHeight": 17
+      }
+    }
+  ]
+}

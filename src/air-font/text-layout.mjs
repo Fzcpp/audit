@@ -1812,6 +1812,39 @@ function makeMetricReader(metricsProviderInput, fontSpec) {
   };
 }
 
+/**
+ * Structural soft-wrap break opportunities for `text`: the exact boundaries
+ * `layoutText` marks breakable (`canBreakAtBoundary` over the same item plan),
+ * exposed as the parity oracle for the Rust layout kernel's
+ * `line_break_opportunities`.
+ *
+ * Returns `{ text, preserveSpaces, opportunities }` where:
+ * - `text` is the white-space-normalized, text-transformed string the
+ *   opportunities index into (each item is one scalar, so a boundary is a
+ *   scalar index);
+ * - `preserveSpaces` is the `pre` / `pre-wrap` flag the plan was built with;
+ * - `opportunities` is an ascending array of scalar indices `b` (`1 <= b < n`)
+ *   meaning a soft break is allowed between scalar `b - 1` and scalar `b`.
+ *
+ * Purely structural (no metrics provider needed); `whiteSpace: 'nowrap'` /
+ * `'pre'` still report the structural opportunities even though `layoutText`
+ * never wraps those modes.
+ */
+export function breakOpportunities(text, options = {}) {
+  const opts = options && typeof options === 'object' ? options : {};
+  const whiteSpace = normalizeEnum(opts.whiteSpace, WHITE_SPACE_LOOKUP);
+  const textTransform = normalizeEnum(opts.textTransform, TEXT_TRANSFORM_LOOKUP);
+  const preserveSpaces = whiteSpace === 'pre' || whiteSpace === 'pre-wrap';
+  const source = text == null ? '' : String(text);
+  const normalized = normalizeWhiteSpaceText(applyTextTransform(source, textTransform), whiteSpace);
+  const plan = getItemPlan(normalized, preserveSpaces);
+  const opportunities = [];
+  for (let i = 0; i < plan.n - 1; i += 1) {
+    if (plan.breakable[i] === 1) opportunities.push(i + 1);
+  }
+  return { text: normalized, preserveSpaces, opportunities };
+}
+
 export function layoutText(options = {}) {
   const opts = options && typeof options === 'object' ? options : {};
   const rawInputText = opts.text == null ? '' : String(opts.text);
