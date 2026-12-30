@@ -55,10 +55,28 @@
  *     slot — run/glyph text-fill/text-shadow, run-level stroke, glyph-level
  *     decoration/text-gradient, background-clip:text layer-list / legacy
  *     gradient sources, >22 text-gradient stops, gradient directions / length
- *     stops, ellipsis under an ancestor overflow clip (`STAGING_UNSUPPORTED_TEXT`),
- *     layout-baked `%` translation shifts (`resolvedTransform`,
- *     `STAGING_UNSUPPORTED_BAKED_TRANSFORM`) and silently dropped legacy paint
- *     channels whose row ref is 0 (`STAGING_UNSUPPORTED_STYLE`).
+ *     stops, ellipsis under an ancestor overflow clip (`STAGING_UNSUPPORTED_TEXT`)
+ *     and silently dropped legacy paint channels whose row ref is 0
+ *     (`STAGING_UNSUPPORTED_STYLE`).
+ *   - AD-baked percent-transform contract (M303 Gate B): a layout
+ *     `resolvedTransform` (6-number resolved matrix published by layout step
+ *     13b for `%`-bearing transforms) is staged through the kernel's existing
+ *     legacy `air_render_set_transforms` override. When any painted element
+ *     carries a valid `resolvedTransform`, every UST1 transform row is
+ *     converted to the 20-word legacy layout (row ids, matrices, percent
+ *     coefficients and origin axes preserved; origin presence mismatch,
+ *     originZ/perspective and unknown units fail closed pre-scan), then each
+ *     such element appends a resolved-matrix row (`pct` 0, origin copied from
+ *     its base row, `BAKED_SHIFT` flag when the resolved matrix is a pure
+ *     translation with a non-zero shift) and its staged row word 110 is
+ *     rewritten to the new 1-based id. Frames without baked elements keep the
+ *     UST1 path and never call `set_transforms`. Segment builds with baked
+ *     elements keep failing closed (`STAGING_UNSUPPORTED_BAKED_TRANSFORM`); a
+ *     painted `resolvedTransform` without a staged transform row ref fails
+ *     closed (`STAGING_UNSUPPORTED_STYLE` `resolved-transform-without-row`);
+ *     malformed `resolvedTransform` values are ignored like JS `normalizeMatrix`;
+ *     text nodes and `display: none` elements ignore `resolvedTransform` like
+ *     the JS walk.
  *   - M345 S2h-3 host-sampled animation contract: the render kernel has no
  *     animation semantics, so the host samples animated/transitioned rows
  *     through the anim kernel (`air_anim_*` via `host-animation-sampler.mjs`)
@@ -251,6 +269,7 @@ import { SVG_NS } from '../air-vnode/helpers.mjs';
 import { decodeUst1 } from '../air-contracts/ust1-codec.mjs';
 import { legacyBackgroundLayersFromV2Row, styleV2MetaOf } from './style-record-v2-normalize.mjs';
 import { packUst1SideTables } from './anim-kernel-adapter.mjs';
+import { decodeOutputSideTables } from './anim-kernel-adapter.mjs';
 import {
   AIR_PLAN_ANIMATION_META,
   AIR_PLAN_TRANSITION_META,
@@ -1207,6 +1226,13 @@ export function createRenderPlanCoreAdapter(coreInput) {
       const [ust1Ptr] = stageMany([ust1Words]);
       status = e.air_render_set_side_tables(handle, ust1Ptr, ust1Words.length) >>> 0;
       if (status !== RENDER_PLAN_CORE_STATUS.OK) throw kernelStatusError(handle, status, 'set_side_tables');
+      // AD-baked: the legacy transform override must follow set_side_tables
+      // (which clears it); segment builds fail closed before staging.
+      if (prepared.legacyTransformsWords !== null) {
+        const [transformsPtr] = stageMany([prepared.legacyTransformsWords]);
+        status = e.air_render_set_transforms(handle, transformsPtr, prepared.legacyTransformsWords.length) >>> 0;
+        if (status !== RENDER_PLAN_CORE_STATUS.OK) throw kernelStatusError(handle, status, 'set_transforms');
+      }
     }
 
     // M368 S2d: stage the resource input table on abi-v5 cores. Every build
@@ -1532,12 +1558,107 @@ function failResource(nodeId, reason) {
   );
 }
 
-function failBakedTransform(nodeId) {
+function failBakedTransform(nodeId, detail = 'segment-build') {
   failPreScan(
-    `render-plan core pre-scan: layout-baked transform shift (resolvedTransform) at node ${nodeId} has no UST1 transform row slot`,
+    `render-plan core pre-scan: layout-baked transform (resolvedTransform) at node ${nodeId} is unsupported on the ${detail} path`,
     RENDER_PLAN_CORE_ERROR.STAGING_UNSUPPORTED_BAKED_TRANSFORM,
-    { nodeId, feature: 'baked-transform' },
+    { nodeId, feature: 'baked-transform', detail },
   );
+}
+
+const TRANSFORM_FLAG_ORIGIN_PRESENT = 1;
+const TRANSFORM_FLAG_BAKED_SHIFT = 2;
+const UST1_ORIGIN_UNIT_UNRESOLVED = 6;
+
+function normalizeResolvedTransformValue(value) {
+  if (value === null || value === undefined) return null;
+  if (!Array.isArray(value) && !ArrayBuffer.isView(value)) return null;
+  if (value.length !== 6) return null;
+  const out = new Array(6);
+  for (let i = 0; i < 6; i += 1) {
+    const n = Number(value[i]);
+    if (!Number.isFinite(n)) return null;
+    out[i] = n;
+  }
+  return out;
+}
+
+function readResolvedTransform(rawLayout) {
+  if (!rawLayout || typeof rawLayout !== 'object' || Array.isArray(rawLayout)) return null;
+  return normalizeResolvedTransformValue(readProp(rawLayout, 'resolvedTransform').value);
+}
+
+function mapUst1OriginUnit(unit) {
+  if (unit === 0) return 0;
+  if (unit === 1) return 1;
+  if (unit === 2) return 2;
+  if (unit >= 3 && unit <= 9) return UST1_ORIGIN_UNIT_UNRESOLVED;
+  return -1;
+}
+
+// Convert one decoded UST1 transforms row to the kernel's 20-word legacy
+// transform layout, mirroring `side_tables.rs::resolve_ust1_transform` so the
+// legacy override accepts/rejects the same rows (origin presence mismatch,
+// originZ/perspective and unknown origin units fail closed pre-scan).
+function convertUst1TransformRow(row, nodeId) {
+  if (!row || typeof row !== 'object') failStyle(nodeId, 'transform-row-invalid');
+  const matrix = Array.isArray(row.matrix) ? row.matrix : null;
+  if (!matrix || matrix.length !== 6) failStyle(nodeId, 'transform-row-invalid');
+  const m = new Array(6);
+  for (let i = 0; i < 6; i += 1) {
+    const v = Number(matrix[i]);
+    if (!Number.isFinite(v)) failStyle(nodeId, 'transform-row-invalid');
+    m[i] = v;
+  }
+  const pct = (v) => (typeof v === 'number' && Number.isFinite(v) ? v : 0);
+  const originZUnit = row.originZ && typeof row.originZ === 'object' ? (row.originZ.unit >>> 0) : 0;
+  const perspectiveUnit = row.perspective && typeof row.perspective === 'object' ? (row.perspective.unit >>> 0) : 0;
+  if (originZUnit !== 0 || perspectiveUnit !== 0) failStyle(nodeId, 'transform-3d-unsupported');
+  const ox = row.originX && typeof row.originX === 'object' ? row.originX : { unit: 0, value: 0 };
+  const oy = row.originY && typeof row.originY === 'object' ? row.originY : { unit: 0, value: 0 };
+  const xUnitRaw = Number(ox.unit) >>> 0;
+  const yUnitRaw = Number(oy.unit) >>> 0;
+  if ((xUnitRaw !== 0) !== (yUnitRaw !== 0)) failStyle(nodeId, 'transform-origin-invalid');
+  let origin = null;
+  if (xUnitRaw !== 0) {
+    const xUnit = mapUst1OriginUnit(xUnitRaw);
+    const yUnit = mapUst1OriginUnit(yUnitRaw);
+    if (xUnit < 0 || yUnit < 0) failStyle(nodeId, 'transform-origin-invalid');
+    const xValue = xUnit === 0 ? 0 : Number(ox.value);
+    const yValue = yUnit === 0 ? 0 : Number(oy.value);
+    if (!Number.isFinite(xValue) || !Number.isFinite(yValue)) failStyle(nodeId, 'transform-origin-invalid');
+    origin = { xUnit, xValue, yUnit, yValue };
+  }
+  return {
+    matrix: m,
+    pctW: [pct(row.translatePercentX), pct(row.translatePercentCrossY)],
+    pctH: [pct(row.translatePercentCrossX), pct(row.translatePercentY)],
+    origin,
+    bakedShift: null,
+  };
+}
+
+function writeLegacyTransformRow(table, index, info) {
+  const base = index * TRANSFORM_STRIDE_U32;
+  for (let i = 0; i < 6; i += 1) table[base + i] = f32Bits(info.matrix[i]);
+  table[base + 6] = f32Bits(info.pctW[0]);
+  table[base + 7] = f32Bits(info.pctW[1]);
+  table[base + 8] = f32Bits(info.pctH[0]);
+  table[base + 9] = f32Bits(info.pctH[1]);
+  let flags = 0;
+  if (info.origin) {
+    flags |= TRANSFORM_FLAG_ORIGIN_PRESENT;
+    table[base + 11] = info.origin.xUnit >>> 0;
+    table[base + 12] = f32Bits(info.origin.xValue);
+    table[base + 13] = info.origin.yUnit >>> 0;
+    table[base + 14] = f32Bits(info.origin.yValue);
+  }
+  if (info.bakedShift) {
+    flags |= TRANSFORM_FLAG_BAKED_SHIFT;
+    table[base + 15] = f32Bits(info.bakedShift[0]);
+    table[base + 16] = f32Bits(info.bakedShift[1]);
+  }
+  table[base + 10] = flags >>> 0;
 }
 
 function coerceStyleWords(value) {
@@ -2035,13 +2156,6 @@ function checkStyleSupport({ nodeId, normalized, rawStyle, extras, row, rawLayou
     if (legacyImageRef && rowRef(119) === 0) {
       failStyle(nodeId, 'background-image-not-in-row', pseudo ? { pseudo } : undefined);
     }
-  }
-
-  // 3. Layout-baked shifts and ellipsis flags are layout-channel features the
-  //    kernel cannot see.
-  if (rawLayout && typeof rawLayout === 'object' && !Array.isArray(rawLayout)) {
-    const resolvedTransform = readProp(rawLayout, 'resolvedTransform').value;
-    if (resolvedTransform !== null && resolvedTransform !== undefined) failBakedTransform(nodeId);
   }
 }
 
@@ -3934,6 +4048,9 @@ export function preparePlanInput(input, env = {}) {
     transitionMetaPresent: 0,
     resourceRows: 0,
   };
+  stats.bakedTransformRows = 0;
+  stats.legacyTransformRows = 0;
+  stats.legacyTransformOverride = 0;
   let guard = 0;
 
   function safeStyleOf(node) {
@@ -4116,14 +4233,11 @@ export function preparePlanInput(input, env = {}) {
     const rawLayout = readLayout(node);
     const rect = normalizeRect(rawLayout);
     if (!s2dEnabled) checkNodeResources(node, nodeId, svgResolver);
-    if (rawLayout && typeof rawLayout === 'object' && !Array.isArray(rawLayout)) {
-      const resolvedTransform = readProp(rawLayout, 'resolvedTransform').value;
-      if (resolvedTransform !== null && resolvedTransform !== undefined) failBakedTransform(nodeId);
-    }
     if (!isTextNodeNode(node)) {
       const rawRow = readRow(node);
       if (rawRow === null || rawRow === undefined) failStyle(nodeId, 'missing-style-record-v2');
       const styleInfo = normalizeRow(rawRow, nodeId, node);
+      const resolvedTransform = readResolvedTransform(rawLayout);
       if (animationSamplingActive && (styleInfo.originalRow[116] >>> 0) !== 0) {
         failPreScan(
           `render-plan core staging requires host-sampled styles; node ${nodeId} carries animation/transition side rows (word 116) with active sampling inputs`,
@@ -4143,6 +4257,13 @@ export function preparePlanInput(input, env = {}) {
         providerLayers,
         allowResources: s2dEnabled,
       });
+      // AD-baked: a painted layout `resolvedTransform` needs a staged transform
+      // row ref (word 110) so the adapter can append the resolved-matrix row.
+      if (resolvedTransform !== null
+        && normalized.display !== DISPLAY_NONE
+        && (styleInfo.row[110] >>> 0) === 0) {
+        failStyle(nodeId, 'resolved-transform-without-row');
+      }
       // M268 S2c element-level text paint inheritance context.
       let ownDecoration = null;
       if (normalized.textDecoration && typeof normalized.textDecoration === 'object'
@@ -4189,6 +4310,7 @@ export function preparePlanInput(input, env = {}) {
         nodeId,
         kind: 0,
         parentIndex: parentRec ? parentRec.index : -1,
+        resolvedTransform,
         styleRowIndex: styleInfo.index,
         stagedRow: styleInfo.row,
         originalRow: styleInfo.originalRow,
@@ -4856,8 +4978,6 @@ export function preparePlanInput(input, env = {}) {
     }
   }
   const childrenWords = Uint32Array.from(childrenList);
-  const styleWords = new Uint32Array(styleRows.length * STYLE_STRIDE_U32);
-  for (let i = 0; i < styleRows.length; i += 1) styleWords.set(styleRows[i], i * STYLE_STRIDE_U32);
   const runWords = new Uint32Array(runRows.length * RUN_STRIDE_U32);
   for (let i = 0; i < runRows.length; i += 1) runWords.set(runRows[i], i * RUN_STRIDE_U32);
   const glyphWords = new Uint32Array(glyphRows.length * GLYPH_STRIDE_U32);
@@ -4903,6 +5023,83 @@ export function preparePlanInput(input, env = {}) {
       if (cache && typeof cache.set === 'function') cache.set(tablesV2, ust1Words);
     }
   }
+  // AD-baked percent-transform contract (M303 Gate B): elements whose layout
+  // published a valid resolvedTransform get an appended resolved-matrix row in
+  // a legacy stride-20 transform table staged through air_render_set_transforms
+  // (the kernel's existing BAKED_SHIFT override). Frames without baked elements
+  // keep the UST1 path untouched and never call set_transforms.
+  const bakedElements = [];
+  for (let i = 0; i < nodes.length; i += 1) {
+    const rec = nodes[i];
+    if (rec.kind !== 0 || !rec.resolvedTransform) continue;
+    if (rec.normalized && rec.normalized.display === DISPLAY_NONE) continue;
+    bakedElements.push(rec);
+  }
+  let legacyTransformsWords = null;
+  if (bakedElements.length > 0) {
+    if (normalizedSegments !== null) failBakedTransform(bakedElements[0].nodeId, 'segment-build');
+    let decoded = null;
+    if (ust1Words !== null) {
+      try {
+        decoded = decodeOutputSideTables(ust1Words);
+      } catch (error) {
+        failStyle(bakedElements[0].nodeId, 'transform-table-invalid', { cause: error });
+      }
+    }
+    const transformRows = decoded && decoded.tables && Array.isArray(decoded.tables.transforms)
+      ? decoded.tables.transforms
+      : null;
+    if (transformRows === null) {
+      failStyle(bakedElements[0].nodeId, 'resolved-transform-without-row', { detail: 'transform-table-missing' });
+    }
+    const refOwners = new Map();
+    for (let i = 0; i < nodes.length; i += 1) {
+      const rec = nodes[i];
+      if (!rec.stagedRow) continue;
+      const ref = rec.stagedRow[110] >>> 0;
+      if (ref !== 0 && !refOwners.has(ref)) refOwners.set(ref, rec.nodeId);
+    }
+    const totalRows = transformRows.length + bakedElements.length;
+    const table = new Uint32Array(totalRows * TRANSFORM_STRIDE_U32);
+    const baseRows = new Array(transformRows.length);
+    for (let i = 0; i < transformRows.length; i += 1) {
+      const owner = refOwners.has(i + 1) ? refOwners.get(i + 1) : -1;
+      const converted = convertUst1TransformRow(transformRows[i], owner);
+      baseRows[i] = converted;
+      writeLegacyTransformRow(table, i, converted);
+    }
+    let nextIndex = transformRows.length;
+    for (let i = 0; i < bakedElements.length; i += 1) {
+      const rec = bakedElements[i];
+      const baseRef = rec.stagedRow[110] >>> 0;
+      if (baseRef === 0 || baseRef > transformRows.length) {
+        failStyle(rec.nodeId, 'resolved-transform-without-row', {
+          detail: baseRef === 0 ? 'word-110-zero' : 'transform-row-out-of-range',
+          transformRef: baseRef,
+        });
+      }
+      const base = baseRows[baseRef - 1];
+      const resolved = rec.resolvedTransform;
+      const pureTranslation = resolved[0] === 1 && resolved[1] === 0 && resolved[2] === 0 && resolved[3] === 1;
+      const hasShift = pureTranslation && (resolved[4] !== 0 || resolved[5] !== 0);
+      const appended = {
+        matrix: [resolved[0], resolved[1], resolved[2], resolved[3], resolved[4], resolved[5]],
+        pctW: [0, 0],
+        pctH: [0, 0],
+        origin: base.origin,
+        bakedShift: hasShift ? [resolved[4], resolved[5]] : null,
+      };
+      writeLegacyTransformRow(table, nextIndex, appended);
+      nextIndex += 1;
+      rec.stagedRow[110] = nextIndex; // 1-based id of the appended row
+      stats.bakedTransformRows += 1;
+    }
+    legacyTransformsWords = table;
+    stats.legacyTransformRows = totalRows;
+    stats.legacyTransformOverride = 1;
+  }
+  const styleWords = new Uint32Array(styleRows.length * STYLE_STRIDE_U32);
+  for (let i = 0; i < styleRows.length; i += 1) styleWords.set(styleRows[i], i * STYLE_STRIDE_U32);
   const animationMeta = hostSampledAnimation === null ? null : hostSampledAnimation.animationMeta;
   const transitionMeta = hostSampledAnimation === null ? null : hostSampledAnimation.transitionMeta;
   // M368 S2d: stage the `air_render_set_resources` rows + the adapter-side
@@ -5077,6 +5274,7 @@ export function preparePlanInput(input, env = {}) {
     sampledSideTables,
     animationMeta,
     transitionMeta,
+    legacyTransformsWords,
     hostSamplerStats: hostSampledAnimation === null ? null : hostSampledAnimation.stats,
     runsInfo,
     nodeTextShadowMeta,
