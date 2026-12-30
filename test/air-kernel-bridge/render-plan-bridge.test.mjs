@@ -2074,9 +2074,9 @@ test('bridge: unified core contract validates air_render_* surface, core ABI and
   );
 
   expectBridgeError(
-    () => createRenderPlanBridge(wrap(unifiedCoreExports(split, { abi: 4 }))),
+    () => createRenderPlanBridge(wrap(unifiedCoreExports(split, { abi: 5 }))),
     RENDER_PLAN_BRIDGE_ERROR.CORE_ABI_VERSION_MISMATCH,
-    (err) => err.abiVersion === 4 && err.expected === 2,
+    (err) => err.abiVersion === 5 && err.expected === 2,
   );
   expectBridgeError(
     () => createRenderPlanBridge(wrap(unifiedCoreExports(split, {
@@ -2284,4 +2284,32 @@ test('bridge: unified core memory binding fails closed on missing, invalid and c
   assert.equal(same.isUnifiedCore, true);
   assert.equal(same.build({ viewport: { width: 10, height: 10 } }).ok, true);
   same.dispose();
+});
+
+test('M376 bridge accepts core ABI v4 with caps 0x7ffe and keeps v3 at 0x1ffe', () => {
+  const split = splitInstanceExports();
+  const wrap = (exportsObj, extra = {}) => ({
+    core: { exports: exportsObj, memory: split.memory, ...extra },
+  });
+  const bridge = createRenderPlanBridge(wrap(unifiedCoreExports(split, { abi: 4, caps: 0x7ffe }), { capabilities: 0x7ffe }));
+  assert.equal(bridge.coreAbiVersion, 4);
+  assert.equal(bridge.capabilities, 0x7ffe);
+  assert.equal(bridge.isUnifiedCore, true);
+  assert.equal(bridge.handoffAvailable, false);
+  bridge.dispose();
+  // v3 unchanged: 0x1ffe accepted, 0x7ffe rejected as unknown bits.
+  const v3 = createRenderPlanBridge(wrap(unifiedCoreExports(split, { abi: 3, caps: 0x1ffe }), { capabilities: 0x1ffe }));
+  assert.equal(v3.coreAbiVersion, 3);
+  assert.equal(v3.capabilities, 0x1ffe);
+  v3.dispose();
+  expectBridgeError(
+    () => createRenderPlanBridge(wrap(unifiedCoreExports(split, { abi: 3, caps: 0x7ffe }))),
+    RENDER_PLAN_BRIDGE_ERROR.CAPABILITIES_INVALID,
+    (err) => err.reason === 'unknown-bits' && err.unknownBits === 0x6000,
+  );
+  expectBridgeError(
+    () => createRenderPlanBridge(wrap(unifiedCoreExports(split, { abi: 4, caps: 0xfffe }))),
+    RENDER_PLAN_BRIDGE_ERROR.CAPABILITIES_INVALID,
+    (err) => err.reason === 'unknown-bits' && err.unknownBits === 0x8000,
+  );
 });

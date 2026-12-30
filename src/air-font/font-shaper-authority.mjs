@@ -27,9 +27,11 @@
 import {
   FONT_ADAPTER_INTERNALS as adapterCore,
   FONT_CORE_ABI_VERSION,
+  FONT_CORE_ABI_VERSION_V4,
   FONT_CORE_CAPABILITY,
   FONT_CORE_SUPPORTED_ABI_VERSIONS,
   FONT_CORE_KNOWN_CAPABILITIES,
+  FONT_CORE_KNOWN_CAPABILITIES_V4,
   FONT_CORE_GLYPH_BBOX_STATUS,
   FONT_CORE_PARSE_STATUS,
   FONT_CORE_SHAPING,
@@ -40,11 +42,15 @@ const SPEC_TOKEN = Symbol('fontShaperAuthoritySpec');
 
 // M273: re-export the canonical core adapter constants (core ABI v3 / caps 0x1ffe)
 // instead of the stale v1 profile duplicated here before font-core-adapter accepted
-// ABI 1|2|3 (M233 finding #3).
+// ABI 1|2|3 (M233 finding #3). M376: the adapter also accepts core ABI v4
+// (caps 0x7ffe), re-exported here as AIR_CORE_ABI_VERSION_V4 /
+// AIR_CORE_KNOWN_CAPABILITIES_V4.
 export const AIR_CORE_ABI_VERSION = FONT_CORE_ABI_VERSION;
+export const AIR_CORE_ABI_VERSION_V4 = FONT_CORE_ABI_VERSION_V4;
 export const AIR_CORE_SUPPORTED_ABI_VERSIONS = FONT_CORE_SUPPORTED_ABI_VERSIONS;
 export const AIR_CORE_CAPABILITY = FONT_CORE_CAPABILITY;
 export const AIR_CORE_KNOWN_CAPABILITIES = FONT_CORE_KNOWN_CAPABILITIES;
+export const AIR_CORE_KNOWN_CAPABILITIES_V4 = FONT_CORE_KNOWN_CAPABILITIES_V4;
 
 export const FONT_AUTHORITY_ABI_VERSION = 1;
 export const FONT_AUTHORITY_METRIC_ALGO_VERSION = 1;

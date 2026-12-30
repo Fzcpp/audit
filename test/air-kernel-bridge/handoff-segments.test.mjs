@@ -36,8 +36,10 @@ import {
   RENDER_PLAN_BRIDGE_CORE_ABI_VERSION_V3,
   RENDER_PLAN_BRIDGE_CORE_CAPABILITY,
   RENDER_PLAN_BRIDGE_CORE_CAPABILITY_V3,
+  RENDER_PLAN_BRIDGE_CORE_CAPABILITY_V4,
   RENDER_PLAN_BRIDGE_CORE_KNOWN_CAPABILITIES,
   RENDER_PLAN_BRIDGE_CORE_KNOWN_CAPABILITIES_V3,
+  RENDER_PLAN_BRIDGE_CORE_KNOWN_CAPABILITIES_V4,
   RENDER_PLAN_BRIDGE_CORE_SUPPORTED_ABI_VERSIONS,
   RENDER_PLAN_BRIDGE_ERROR,
   RENDER_PLAN_BRIDGE_HANDOFF_EXPORTS,
@@ -419,7 +421,7 @@ test('M254 style bridge: handoff path fails closed on v2/standalone/broken abi-v
     (err) => err.details.missing.includes('air_style_segment_id'),
   );
   expectStyleError(
-    () => createStyleKernelBridge(cloneExports((e) => { e.air_core_abi_version = () => 4; })),
+    () => createStyleKernelBridge(cloneExports((e) => { e.air_core_abi_version = () => 5; })),
     STYLE_KERNEL_ERROR.ABI_VERSION_MISMATCH,
   );
   expectStyleError(
@@ -453,7 +455,10 @@ test('M254 style bridge: handoff path fails closed on v2/standalone/broken abi-v
 test('M254 render bridge: abi-v3 core acceptance, segment setters and buildFromSegments parity with staged words', () => {
   assert.equal(RENDER_PLAN_BRIDGE_CORE_ABI_VERSION, 2);
   assert.equal(RENDER_PLAN_BRIDGE_CORE_ABI_VERSION_V3, 3);
-  assert.deepEqual([...RENDER_PLAN_BRIDGE_CORE_SUPPORTED_ABI_VERSIONS], [1, 2, 3]);
+  assert.deepEqual([...RENDER_PLAN_BRIDGE_CORE_SUPPORTED_ABI_VERSIONS], [1, 2, 3, 4]);
+  assert.equal(RENDER_PLAN_BRIDGE_CORE_KNOWN_CAPABILITIES_V4, 0x7ffe);
+  assert.equal(RENDER_PLAN_BRIDGE_CORE_CAPABILITY_V4.RENDER_FILTERS_GROUPS, 0x2000);
+  assert.equal(RENDER_PLAN_BRIDGE_CORE_CAPABILITY_V4.RENDER_RESOURCES, 0x4000);
   assert.equal(RENDER_PLAN_BRIDGE_CORE_KNOWN_CAPABILITIES, 0xffe);
   assert.equal(RENDER_PLAN_BRIDGE_CORE_KNOWN_CAPABILITIES_V3, 0x1ffe);
   assert.equal(RENDER_PLAN_BRIDGE_CORE_CAPABILITY_V3.ARENA_HANDOFF, 0x1000);
@@ -837,4 +842,46 @@ test('M254 runtime bridge path: invokeRenderPlanKernelFromSegments parity with t
     layoutEngine.dispose();
     styleHandle.dispose();
   }
+});
+
+test('M376 style/render bridges accept core ABI v4 with caps 0x7ffe', () => {
+  const core = loadV3Core();
+  const mk = (abi, caps) => {
+    const exportsObj = Object.create(core.exports);
+    Object.defineProperty(exportsObj, 'air_core_abi_version', { value: () => abi });
+    Object.defineProperty(exportsObj, 'air_core_capabilities', { value: () => caps });
+    return { exports: exportsObj, memory: core.memory, capabilities: caps };
+  };
+  const v4 = createStyleKernelBridge({ core: mk(4, 0x7ffe) });
+  assert.equal(v4.coreAbiVersion, 4);
+  assert.equal(v4.capabilities, 0x7ffe);
+  assert.equal(v4.handoffAvailable, true);
+  const session = v4.createSession();
+  session.registerRules(CORPUS_RULES_BYTES);
+  session.setTree(CORPUS_TREE_BYTES);
+  session.resolve();
+  const ids = session.publishSegments();
+  assert.ok(ids.rowsId > 0 && ids.ust1Id > ids.rowsId);
+  assert.equal(ids.rowsSegmentId, ids.rowsId);
+  session.dispose();
+  // v3 unchanged: 0x7ffe is unknown for v3.
+  expectStyleError(
+    () => createStyleKernelBridge({ core: mk(3, 0x7ffe) }),
+    STYLE_KERNEL_ERROR.ABI_VIOLATION,
+  );
+  // v4 rejects bits above 0x7ffe.
+  expectStyleError(
+    () => createStyleKernelBridge({ core: mk(4, 0xfffe) }),
+    STYLE_KERNEL_ERROR.ABI_VIOLATION,
+  );
+  // v4 without CAP_ARENA_HANDOFF (0x1000) fails closed.
+  expectStyleError(
+    () => createStyleKernelBridge({ core: mk(4, 0x7ffe & ~0x1000) }),
+    STYLE_KERNEL_ERROR.HANDOFF_UNAVAILABLE,
+  );
+  const rb = createRenderPlanBridge({ core: mk(4, 0x7ffe) });
+  assert.equal(rb.coreAbiVersion, 4);
+  assert.equal(rb.capabilities, 0x7ffe);
+  assert.equal(rb.handoffAvailable, true);
+  rb.dispose();
 });

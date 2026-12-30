@@ -10,17 +10,20 @@ import {
   STYLE_CORE_ADAPTER_ERROR,
   STYLE_CORE_ADAPTER_NAME,
   STYLE_CORE_ABI_VERSION,
+  STYLE_CORE_ABI_VERSION_V4,
   STYLE_CORE_APR1_ERROR,
   STYLE_CORE_CAPABILITY,
   STYLE_CORE_DEFAULT_RESOLVER,
   STYLE_CORE_FUNCTION_EXPORTS,
   STYLE_CORE_KNOWN_CAPABILITIES,
+  STYLE_CORE_KNOWN_CAPABILITIES_V4,
   STYLE_CORE_NODE_ERROR,
   STYLE_CORE_RECORD_WORDS,
   STYLE_CORE_REQUIRED_EXPORTS,
   STYLE_CORE_SIDE_TABLE_COUNT,
   STYLE_CORE_SIDE_TABLE_KINDS,
   STYLE_CORE_STATUS,
+  STYLE_CORE_SUPPORTED_ABI_VERSIONS,
   STYLE_CORE_TREE_ERROR,
   STYLE_KERNEL_ABI_VERSION,
   StyleCoreAdapterError,
@@ -396,8 +399,13 @@ test('M130 module contract: constants align with contracts, core-loader and ABI 
     ANIM: 0x400,
     RENDER_EXT: 0x800,
     ARENA_HANDOFF: 0x1000,
+    RENDER_FILTERS_GROUPS: 0x2000,
+    RENDER_RESOURCES: 0x4000,
   }));
   assert.equal(STYLE_CORE_KNOWN_CAPABILITIES, 0x1ffe);
+  assert.equal(STYLE_CORE_KNOWN_CAPABILITIES_V4, 0x7ffe);
+  assert.equal(STYLE_CORE_ABI_VERSION_V4, 4);
+  assert.deepEqual([...STYLE_CORE_SUPPORTED_ABI_VERSIONS], [1, 2, 3, 4]);
 
   assert.equal(STYLE_CORE_FUNCTION_EXPORTS.length, 15);
   assert.equal(new Set(STYLE_CORE_FUNCTION_EXPORTS).size, 15);
@@ -849,7 +857,7 @@ test('M130 unified-core ABI/capability checks fail closed', () => {
   const funcs = styleOnly(mock.exports);
   const mem = mock.memory;
 
-  for (const abi of [4, 0, 1.5, '1', null]) {
+  for (const abi of [5, 0, 1.5, '1', null]) {
     expectAdapterError(
       () => createStyleCoreAdapter({ exports: withCore(funcs, () => abi, () => DEFAULT_CAPS), memory: mem }),
       STYLE_CORE_ADAPTER_ERROR.CORE_ABI_VERSION_MISMATCH,
@@ -858,7 +866,8 @@ test('M130 unified-core ABI/capability checks fail closed', () => {
   }
   // M256: ABI 1/2/3 handles with their per-ABI known masks are all accepted;
   // v3 unlocks CAP_ARENA_HANDOFF (0x1000); v2 keeps rejecting it as unknown.
-  for (const [abi, mask] of [[1, 0x7e], [2, 0xffe], [3, 0x1ffe], [3, 0x1000 | STYLE_CORE_CAPABILITY.STYLE]]) {
+  // M376: ABI 4 (known mask 0x7ffe) is accepted as v3-or-better.
+  for (const [abi, mask] of [[1, 0x7e], [2, 0xffe], [3, 0x1ffe], [3, 0x1000 | STYLE_CORE_CAPABILITY.STYLE], [4, 0x7ffe], [4, 0x6000 | STYLE_CORE_CAPABILITY.STYLE]]) {
     const adapter = createStyleCoreAdapter({
       exports: withCore(funcs, () => abi, () => mask),
       memory: mem,
@@ -869,7 +878,7 @@ test('M130 unified-core ABI/capability checks fail closed', () => {
     assert.equal(adapter.hasCapability(STYLE_CORE_CAPABILITY.STYLE), true);
     assert.equal(adapter.dispose(), true);
   }
-  for (const [abi, mask] of [[1, 0xffe], [2, 0x1ffe]]) {
+  for (const [abi, mask] of [[1, 0xffe], [2, 0x1ffe], [3, 0x7ffe]]) {
     expectAdapterError(
       () => createStyleCoreAdapter({ exports: withCore(funcs, () => abi, () => mask), memory: mem }),
       STYLE_CORE_ADAPTER_ERROR.CAPABILITIES_INVALID,

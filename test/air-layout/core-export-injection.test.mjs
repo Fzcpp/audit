@@ -329,11 +329,11 @@ test('M113 layout and unified-core ABI/capability checks fail closed', () => {
     const real = freshExports();
     const funcs = funcsOnly(real);
     expectLayoutError(
-      createRustLayout({ layoutExports: { exports: withCore(funcs, () => 4, () => 0x02), memory: real.memory } }),
+      createRustLayout({ layoutExports: { exports: withCore(funcs, () => 5, () => 0x02), memory: real.memory } }),
       'AIR_LAYOUT_CORE_ABI_VERSION',
       (err) => {
         assert.equal(err.details.expected, 3);
-        assert.equal(err.details.actual, 4);
+        assert.equal(err.details.actual, 5);
       },
     );
     expectLayoutError(
@@ -544,7 +544,7 @@ test('M113 getCapabilities surfaces cached ABI/capability validation failures', 
   {
     const real = freshExports();
     const engine = createRustLayout({
-      layoutExports: { exports: withCore(funcsOnly(real), () => 4, () => 0x02), memory: real.memory },
+      layoutExports: { exports: withCore(funcsOnly(real), () => 5, () => 0x02), memory: real.memory },
     });
     expectLayoutError(engine, 'AIR_LAYOUT_CORE_ABI_VERSION');
     const caps = engine.getCapabilities();
@@ -586,4 +586,26 @@ test('M113 getCapabilities surfaces cached ABI/capability validation failures', 
     assert.equal(caps.wasm.available, false);
     assert.equal(caps.wasm.error.code, 'AIR_LAYOUT_CAPABILITY_INVALID');
   }
+});
+
+test('M376 layout accepts core ABI v4 (caps 0x7ffe) and keeps v3 at 0x1ffe', () => {
+  const real = freshExports();
+  const funcs = funcsOnly(real);
+  const v4 = createRustLayout({
+    layoutExports: { exports: withCore(funcs, () => 4, () => 0x7ffe), memory: real.memory },
+  });
+  const caps = v4.getCapabilities();
+  assert.equal(caps.wasm.available, true);
+  v4.dispose();
+  // v3 unchanged: 0x7ffe rejected as unknown bits; v4 rejects >0x7ffe.
+  expectLayoutError(
+    createRustLayout({ layoutExports: { exports: withCore(funcs, () => 3, () => 0x7ffe), memory: real.memory } }),
+    'AIR_LAYOUT_CAPABILITY_INVALID',
+    (err) => err.details.unknownBits === 0x6000,
+  );
+  expectLayoutError(
+    createRustLayout({ layoutExports: { exports: withCore(funcs, () => 4, () => 0xfffe), memory: real.memory } }),
+    'AIR_LAYOUT_CAPABILITY_INVALID',
+    (err) => err.details.unknownBits === 0x8000,
+  );
 });
