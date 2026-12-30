@@ -11,6 +11,7 @@ import { readFileSync } from 'node:fs';
 
 import {
   STYLE_V2_ENUM,
+  STYLE_V2_KIND,
   STYLE_V2_UNIT,
   STYLE_V2_WORD,
   STYLE_RECORD_V2_SCHEMA_REV,
@@ -407,4 +408,30 @@ test('M236 grid contract cross-check: gridTracks enums and AST1 safe-area flag m
   // M236 keeps the 15 unconditional air_style_* exports / 18 wasm exports
   // (no new export added for grid/env; results ride existing outputs).
   assert.equal(rustUsizeConst('W_GRID_TRACKS_REF'), 115);
+});
+
+test('M272 gap-word contract cross-check: order/aspect-ratio kind codes and vertical-align/alignment enum tables', () => {
+  const rustTable = (name) => {
+    const match = new RegExp(`pub const ${name}: &\\[\\(&str, u32\\)\\] = &\\[([\\s\\S]*?)\\n\\];`).exec(CONTRACT_RS);
+    assert.ok(match, `contract.rs must declare ${name}`);
+    const out = {};
+    for (const entry of match[1].matchAll(/\("([^"]+)",\s*(\d+)\)/g)) {
+      out[entry[1]] = Number(entry[2]);
+    }
+    return out;
+  };
+  assert.deepEqual(rustTable('V2_ALIGNMENT'), STYLE_V2_ENUM.alignment, 'V2_ALIGNMENT mirrors STYLE_V2_ENUM.alignment');
+  assert.deepEqual(rustTable('V2_VERTICAL_ALIGN'), STYLE_V2_ENUM.verticalAlign, 'V2_VERTICAL_ALIGN mirrors STYLE_V2_ENUM.verticalAlign');
+  assert.equal(rustConst('ORDER_KIND_UNSET'), STYLE_V2_KIND.order.unset);
+  assert.equal(rustConst('ORDER_KIND_INTEGER'), STYLE_V2_KIND.order.integer);
+  assert.equal(rustConst('ASPECT_RATIO_KIND_UNSET'), STYLE_V2_KIND.aspectRatio.unset);
+  assert.equal(rustConst('ASPECT_RATIO_KIND_RATIO'), STYLE_V2_KIND.aspectRatio.ratio);
+  // The gap words ride existing StyleRecord v2 contract slots (no new export,
+  // no rev bump): word indices stay frozen at 65/66/70/73/74/85.
+  assert.equal(STYLE_V2_WORD.ORDER_KIND, 65);
+  assert.equal(STYLE_V2_WORD.ORDER_VALUE, 66);
+  assert.equal(STYLE_V2_WORD.ALIGN_CONTENT, 70);
+  assert.equal(STYLE_V2_WORD.ASPECT_RATIO_KIND, 73);
+  assert.equal(STYLE_V2_WORD.ASPECT_RATIO_VALUE, 74);
+  assert.equal(STYLE_V2_WORD.VERTICAL_ALIGN, 85);
 });

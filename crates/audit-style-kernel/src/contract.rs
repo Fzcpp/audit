@@ -203,6 +203,12 @@ pub const LINE_KIND_NORMAL: u32 = 3;
 pub const Z_KIND_UNSET: u32 = 0;
 pub const Z_KIND_INTEGER: u32 = 1;
 pub const Z_KIND_AUTO: u32 = 2;
+// Word 65 order kind (STYLE_V2_KIND.order.integer) and word 73
+// aspect-ratio kind (STYLE_V2_KIND.aspectRatio.ratio).
+pub const ORDER_KIND_UNSET: u32 = 0;
+pub const ORDER_KIND_INTEGER: u32 = 1;
+pub const ASPECT_RATIO_KIND_UNSET: u32 = 0;
+pub const ASPECT_RATIO_KIND_RATIO: u32 = 1;
 
 // ---- Legacy StyleRecord v1 80-word slots (STYLE_U32) ----
 pub const L_DISPLAY: usize = 0;
@@ -406,6 +412,19 @@ pub const V2_WHITE_SPACE: &[(&str, u32)] = &[
     ("pre-wrap", 4),
     ("pre-line", 5),
     ("break-spaces", 6),
+];
+// Word 85 vertical-align keyword codes; identical order to the layout
+// kernel `TYPED_STYLE_VERTICAL_ALIGN_KEYWORDS` and JS
+// `STYLE_V2_ENUM.verticalAlign`.
+pub const V2_VERTICAL_ALIGN: &[(&str, u32)] = &[
+    ("baseline", 1),
+    ("middle", 2),
+    ("top", 3),
+    ("bottom", 4),
+    ("text-top", 5),
+    ("text-bottom", 6),
+    ("sub", 7),
+    ("super", 8),
 ];
 
 pub fn lookup(table: &[(&str, u32)], key: &str) -> Option<u32> {

@@ -216,11 +216,47 @@ fn write_layout_fields(words: &mut [u32; 128], entry: &ComputedEntry) -> Result<
     words[W_ALIGN_ITEMS] = enum_keyword(V2_ALIGNMENT, ai)?;
     let jc = legacy_enum_name(LEGACY_JUSTIFY, rec.read_u32(L_JUSTIFY), "justify-content")?;
     words[W_JUSTIFY_CONTENT] = enum_keyword(V2_ALIGNMENT, jc)?;
-    // gridStyle alignment words
+    // gridStyle alignment words (optional enum: keywords the V2 table does
+    // not carry, e.g. `first baseline`, are skipped like JS
+    // `optionalEnumKeyword` instead of failing the row).
     if let Some(gs) = &entry.grid_style {
-        words[W_ALIGN_SELF] = enum_keyword(V2_ALIGNMENT, &gs.align_self.to_lowercase())?;
-        words[W_JUSTIFY_ITEMS] = enum_keyword(V2_ALIGNMENT, &gs.justify_items.to_lowercase())?;
-        words[W_JUSTIFY_SELF] = enum_keyword(V2_ALIGNMENT, &gs.justify_self.to_lowercase())?;
+        if let Some(code) = lookup(V2_ALIGNMENT, &gs.align_self.to_lowercase()) {
+            words[W_ALIGN_SELF] = code;
+        }
+        if let Some(code) = lookup(V2_ALIGNMENT, &gs.justify_items.to_lowercase()) {
+            words[W_JUSTIFY_ITEMS] = code;
+        }
+        if let Some(code) = lookup(V2_ALIGNMENT, &gs.justify_self.to_lowercase()) {
+            words[W_JUSTIFY_SELF] = code;
+        }
+    }
+    // M272 kernel-side gap words: existing StyleRecord v2 contract slots the
+    // JS emitter leaves unset (layout falls back to side hooks there).
+    if let Some(raw) = entry.effective.get("align-content") {
+        if let Some(keyword) = values::parse_align_content_keyword(raw) {
+            if let Some(code) = lookup(V2_ALIGNMENT, &keyword) {
+                words[W_ALIGN_CONTENT] = code;
+            }
+        }
+    }
+    if let Some(raw) = entry.effective.get("order") {
+        if let Some(order) = values::parse_order_value(raw) {
+            words[W_ORDER_KIND] = ORDER_KIND_INTEGER;
+            words[W_ORDER_VALUE] = order as u32;
+        }
+    }
+    if let Some(raw) = entry.effective.get("aspect-ratio") {
+        if let Some(ratio) = values::parse_aspect_ratio_ratio(raw) {
+            words[W_ASPECT_RATIO_KIND] = ASPECT_RATIO_KIND_RATIO;
+            words[W_ASPECT_RATIO_VALUE] = f32_bits(ratio)?;
+        }
+    }
+    if let Some(raw) = entry.effective.get("vertical-align") {
+        if let Some(keyword) = values::parse_vertical_align_keyword(raw) {
+            if let Some(code) = lookup(V2_VERTICAL_ALIGN, &keyword) {
+                words[W_VERTICAL_ALIGN] = code;
+            }
+        }
     }
     // text-align
     let ta = legacy_enum_name(LEGACY_TEXT_ALIGN, rec.read_u32(L_TEXT_ALIGN), "text-align")?;
@@ -1375,6 +1411,26 @@ fn object_position_axes(
     position_layer_from_tokens(&tokens, entry, viewport_w, viewport_h)
 }
 
+fn is_default_object_position_axis(axis: &AxisPos) -> bool {
+    if axis.kind == AXIS_KIND_UNSET {
+        return true;
+    }
+    if axis.kind == AXIS_KIND_KEYWORD {
+        return axis.keyword == POS_KEYWORD_CENTER;
+    }
+    let is_fifty_percent = if axis.unit == SIDE_U2_PERCENT {
+        axis.value == 50.0
+    } else if axis.unit == SIDE_U2_LINEAR {
+        axis.value == 50.0 && axis.px_term.unwrap_or(0.0) == 0.0
+    } else {
+        false
+    };
+    if axis.kind == AXIS_KIND_LENGTH || axis.kind == AXIS_KIND_EDGE_OFFSET {
+        return is_fifty_percent;
+    }
+    false
+}
+
 fn font_variant_mask(keywords: &[String]) -> Result<u32, NodeError> {
     if keywords.is_empty() {
         return Ok(0);
@@ -2203,6 +2259,11 @@ pub(crate) fn emit_node(
     }
 
     // 7. images
+    // M255 word-119 policy: intern the images row (and set word 119) only
+    // when paint-relevant — a real single image url, a non-default
+    // `object-fit` (not `fill`) or a non-default `object-position` (not
+    // `50% 50%` / center). Multi-url background layers intern their own
+    // images rows through backgroundLayers[].imageRef and leave word 119 = 0.
     let layers = match &entry.background_layers {
         Some(l) if !l.is_empty() => Some(l),
         _ => None,
@@ -2210,15 +2271,20 @@ pub(crate) fn emit_node(
     let single_url = entry.single_url.as_deref();
     let mut images_word_id = 0u32;
     let mut layer_image_ids: Vec<u32> = vec![0; layers.map(|l| l.len()).unwrap_or(0)];
-    if entry.box_extras.is_some() || single_url.is_some() {
-        let fit_code = match &entry.box_extras {
-            Some(extras) => object_fit_code(&extras.object_fit).ok_or_else(err_non_rep)?,
-            None => 0,
-        };
-        let (pos_x, pos_y) = match &entry.box_extras {
-            Some(extras) => object_position_axes(&extras.object_position, entry, viewport_w, viewport_h)?,
-            None => (AxisPos::unset(), AxisPos::unset()),
-        };
+    let box_present = entry.box_extras.is_some();
+    let mut fit_code = 0u32;
+    let mut pos_x = AxisPos::unset();
+    let mut pos_y = AxisPos::unset();
+    if let Some(extras) = &entry.box_extras {
+        fit_code = object_fit_code(&extras.object_fit).ok_or_else(err_non_rep)?;
+        let (x, y) = object_position_axes(&extras.object_position, entry, viewport_w, viewport_h)?;
+        pos_x = x;
+        pos_y = y;
+    }
+    let fit_non_default = box_present && fit_code != OBJECT_FIT_FILL;
+    let position_non_default = box_present
+        && !(is_default_object_position_axis(&pos_x) && is_default_object_position_axis(&pos_y));
+    if single_url.is_some() || fit_non_default || position_non_default {
         let row = ImagesRow {
             resource_id: match single_url {
                 Some(url) => side_tables.intern_resource(url),

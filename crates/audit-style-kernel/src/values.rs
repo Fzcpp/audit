@@ -7008,6 +7008,141 @@ pub fn parse_alignment_keyword(prop: &str, text: &str) -> Option<String> {
     }
 }
 
+/// Trim, lowercase and strip one trailing `!important` suffix (mirrors JS
+/// `cleanBypassKeyword` in `src/air-assembly/layout-options.mjs`).
+pub fn clean_css_keyword(raw: &str) -> String {
+    let lower = trim_ws(raw).to_lowercase();
+    let mut text = lower.as_str();
+    if let Some(idx) = text.rfind('!') {
+        if &text[idx + 1..] == "important" {
+            text = trim_ws(&text[..idx]);
+        }
+    }
+    text.to_string()
+}
+
+/// `align-content` keyword grammar accepted by the layout bridge
+/// (`ALIGN_CONTENT_KEYWORDS` in `src/air-assembly/layout-options.mjs`).
+/// Returns the cleaned keyword only when it maps onto `V2_ALIGNMENT`.
+pub fn parse_align_content_keyword(raw: &str) -> Option<String> {
+    let keyword = clean_css_keyword(raw);
+    let allowed = [
+        "stretch",
+        "normal",
+        "center",
+        "end",
+        "flex-end",
+        "start",
+        "flex-start",
+        "space-between",
+        "space-around",
+        "space-evenly",
+    ];
+    if allowed.contains(&keyword.as_str()) && crate::contract::lookup(crate::contract::V2_ALIGNMENT, &keyword).is_some() {
+        Some(keyword)
+    } else {
+        None
+    }
+}
+
+/// `vertical-align` keyword grammar accepted by `V2_VERTICAL_ALIGN`.
+pub fn parse_vertical_align_keyword(raw: &str) -> Option<String> {
+    let keyword = clean_css_keyword(raw);
+    if crate::contract::lookup(crate::contract::V2_VERTICAL_ALIGN, &keyword).is_some() {
+        Some(keyword)
+    } else {
+        None
+    }
+}
+
+fn normalize_decimal_text(text: &str) -> String {
+    let (sign, body) = if let Some(rest) = text.strip_prefix('+') {
+        ("", rest)
+    } else if let Some(rest) = text.strip_prefix('-') {
+        ("-", rest)
+    } else {
+        ("", text)
+    };
+    let mut out = String::with_capacity(body.len() + 3);
+    out.push_str(sign);
+    if body.starts_with('.') {
+        out.push('0');
+    }
+    out.push_str(body);
+    if out.ends_with('.') {
+        out.push('0');
+    }
+    out
+}
+
+/// CSS `<ratio>` string grammar accepted by the layout bridge
+/// (`parseAspectRatio` in `src/air-layout/rust-layout.mjs`): a positive
+/// decimal/exponent component, `a / b`, or `auto && <ratio>`. Returns the
+/// numeric width/height ratio; `auto`, CSS-wide keywords and invalid values
+/// return `None` (leave words 73/74 unset).
+pub fn parse_aspect_ratio_ratio(raw: &str) -> Option<f64> {
+    let cleaned = clean_css_keyword(raw);
+    if cleaned.is_empty() || cleaned == "auto" {
+        return None;
+    }
+    let parts: Vec<&str> = cleaned.split("&&").map(trim_ws).collect();
+    let ratio_text: String;
+    let s: &str = if parts.len() == 2 {
+        let non_auto: Vec<&str> = parts.iter().copied().filter(|p| *p != "auto").collect();
+        if non_auto.len() != 1 || non_auto[0].is_empty() {
+            return None;
+        }
+        ratio_text = non_auto[0].to_string();
+        ratio_text.as_str()
+    } else if parts.len() > 2 {
+        return None;
+    } else {
+        cleaned.as_str()
+    };
+    if s == "auto" {
+        return None;
+    }
+    let slash: Vec<&str> = s.split('/').collect();
+    if slash.len() > 2 {
+        return None;
+    }
+    let parse_component = |text: &str| -> Option<f64> {
+        let t = trim_ws(text);
+        if t.is_empty() || t.starts_with('-') || !is_number_token(t) {
+            return None;
+        }
+        let n: f64 = normalize_decimal_text(t).parse().ok()?;
+        if n.is_finite() && n > 0.0 { Some(n) } else { None }
+    };
+    let ratio = if slash.len() == 1 {
+        parse_component(slash[0])?
+    } else {
+        let w = parse_component(slash[0])?;
+        let h = parse_component(slash[1])?;
+        w / h
+    };
+    if ratio.is_finite() && ratio > 0.0 { Some(ratio) } else { None }
+}
+
+/// `order` integer grammar accepted by the layout bridge
+/// (`normalizeFlexOrderBypass` in `src/air-assembly/layout-options.mjs`):
+/// plain decimal text (no exponent), truncated toward zero, i32 range.
+pub fn parse_order_value(raw: &str) -> Option<i32> {
+    let text = clean_css_keyword(raw);
+    if text.is_empty() || text.contains('e') || text.contains('E') || !is_number_token(&text) {
+        return None;
+    }
+    let n: f64 = normalize_decimal_text(&text).parse().ok()?;
+    if !n.is_finite() {
+        return None;
+    }
+    let truncated = n.trunc();
+    if !(-2147483648.0..=2147483647.0).contains(&truncated) {
+        return None;
+    }
+    Some(truncated as i32)
+}
+
 /// Resolver `parseFontSize` keywords and `resolveFontSize`.
 pub fn resolve_font_size(raw: &str, parent_font_size: f64, root_font_size: f64, viewport_w: f64, viewport_h: f64, safe_area: [f64; 4]) -> Option<f64> {
     let s = trim_ws(raw).to_lowercase();
@@ -7445,6 +7580,55 @@ mod tests {
         assert!(quoted.ends_with(" 1px"));
         // decompose_affine_percent_calc keeps failing closed on env() like JS.
         assert_eq!(decompose_affine_percent_calc("calc(10% + env(safe-area-inset-left))", &env_ctx), None);
+    }
+
+    #[test]
+    fn gap_value_parsers_mirror_layout_bridge() {
+        assert_eq!(clean_css_keyword("  Middle !IMPORTANT "), "middle");
+        assert_eq!(clean_css_keyword("space-between"), "space-between");
+        assert_eq!(clean_css_keyword("  "), "");
+        assert_eq!(parse_align_content_keyword("Space-Between"), Some("space-between".to_string()));
+        assert_eq!(parse_align_content_keyword("flex-end !important"), Some("flex-end".to_string()));
+        assert_eq!(parse_align_content_keyword("auto"), None);
+        assert_eq!(parse_align_content_keyword("bogus"), None);
+        for (kw, code) in [
+            ("baseline", 1u32),
+            ("middle", 2),
+            ("top", 3),
+            ("bottom", 4),
+            ("text-top", 5),
+            ("text-bottom", 6),
+            ("sub", 7),
+            ("super", 8),
+        ] {
+            assert_eq!(parse_vertical_align_keyword(kw), Some(kw.to_string()));
+            assert_eq!(
+                crate::contract::lookup(crate::contract::V2_VERTICAL_ALIGN, kw),
+                Some(code),
+                "vertical-align keyword code {kw}"
+            );
+        }
+        assert_eq!(parse_vertical_align_keyword("2px"), None);
+        assert_eq!(parse_vertical_align_keyword("bogus"), None);
+        assert_eq!(parse_aspect_ratio_ratio("16 / 9"), Some(16.0 / 9.0));
+        assert_eq!(parse_aspect_ratio_ratio("2"), Some(2.0));
+        assert_eq!(parse_aspect_ratio_ratio("+.5"), Some(0.5));
+        assert_eq!(parse_aspect_ratio_ratio("auto && 3 / 4"), Some(0.75));
+        assert_eq!(parse_aspect_ratio_ratio("auto"), None);
+        assert_eq!(parse_aspect_ratio_ratio("16 / 0"), None);
+        assert_eq!(parse_aspect_ratio_ratio("-1"), None);
+        assert_eq!(parse_aspect_ratio_ratio("1 / 2 / 3"), None);
+        assert_eq!(parse_aspect_ratio_ratio("bogus"), None);
+        assert_eq!(parse_aspect_ratio_ratio("auto && auto"), None);
+        assert_eq!(parse_aspect_ratio_ratio("inherit"), None);
+        assert_eq!(parse_order_value("3"), Some(3));
+        assert_eq!(parse_order_value("-2"), Some(-2));
+        assert_eq!(parse_order_value("2.9"), Some(2));
+        assert_eq!(parse_order_value("-.5"), Some(0));
+        assert_eq!(parse_order_value("+4 !important"), Some(4));
+        assert_eq!(parse_order_value("1e2"), None);
+        assert_eq!(parse_order_value("bogus"), None);
+        assert_eq!(parse_order_value("99999999999999999999"), None);
     }
 
 }
