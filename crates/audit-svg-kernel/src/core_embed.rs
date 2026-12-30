@@ -44,6 +44,21 @@ pub const EXPORT_FUNCTION_NAMES: [&str; EXPORT_FUNCTION_COUNT] = [
 /// Alias kept for the M199 wording ("EXPORT_NAMES/force_link/init").
 pub const EXPORTS: [&str; EXPORT_FUNCTION_COUNT] = EXPORT_FUNCTION_NAMES;
 
+/// Sorted names of the 6 additive `air_svg_query_*` exports compiled when the
+/// `svg-query` Cargo feature is on (M393 SVG-1 query slice). The frozen
+/// 9-export core contract above is unchanged.
+#[cfg(feature = "svg-query")]
+pub const QUERY_EXPORT_FUNCTION_COUNT: usize = 6;
+#[cfg(feature = "svg-query")]
+pub const QUERY_EXPORT_FUNCTION_NAMES: [&str; QUERY_EXPORT_FUNCTION_COUNT] = [
+    "air_svg_query_abi_version",
+    "air_svg_query_input_ensure",
+    "air_svg_query_last_status",
+    "air_svg_query_output_len",
+    "air_svg_query_output_ptr",
+    "air_svg_query_run",
+];
+
 /// Idempotent initialization hook for embedders.
 pub fn init() {
     wasm_abi::touch_state();
@@ -63,6 +78,21 @@ pub fn force_link() {
         wasm_abi::air_svg_session_free as *const () as usize,
         wasm_abi::air_svg_session_new as *const () as usize,
         wasm_abi::air_svg_set_input as *const () as usize,
+    ];
+    let _ = core::hint::black_box(symbols);
+}
+
+/// Keep the additive `air_svg_query_*` exports reachable when the `svg-query`
+/// feature is enabled on a linked rlib. No-op (not compiled) otherwise.
+#[cfg(feature = "svg-query")]
+pub fn force_link_query() {
+    let symbols: [usize; QUERY_EXPORT_FUNCTION_COUNT] = [
+        wasm_abi::air_svg_query_abi_version as *const () as usize,
+        wasm_abi::air_svg_query_input_ensure as *const () as usize,
+        wasm_abi::air_svg_query_last_status as *const () as usize,
+        wasm_abi::air_svg_query_output_len as *const () as usize,
+        wasm_abi::air_svg_query_output_ptr as *const () as usize,
+        wasm_abi::air_svg_query_run as *const () as usize,
     ];
     let _ = core::hint::black_box(symbols);
 }

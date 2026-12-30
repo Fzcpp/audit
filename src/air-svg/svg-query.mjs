@@ -141,6 +141,12 @@ export const XLINK_NS = 'http' + '://www.w3.org/1999/xlink';
 export const MAX_DEPTH = 512;
 export const DEFAULT_COLOR = '#000000';
 
+// M393 SVG-1 opt-in Rust query kernel (default off): `null` keeps every
+// helper on the JS oracle below; `configureSvgQueryKernel(adapter)` routes
+// the pure-compute helpers through `air_svg_query_*` exports
+// (`crates/audit-svg-kernel`, feature `svg-query`, `dist-query/` artifact).
+let activeSvgQueryKernel = null;
+
 export const DROP_TAGS = new Set([
   'script', 'foreignobject', 'iframe', 'object', 'embed', 'portal',
   'link', 'meta', 'base', 'form', 'input', 'textarea', 'select', 'button',
@@ -2510,6 +2516,9 @@ export const CUSTOM_PROP_NAME_RE = /^--[A-Za-z0-9_-]+$/;
 // concrete paints whenever a resolver or inline scope defines the name,
 // instead of baking `currentColor` to an unresolvable `var(--paper)`.
 export function resolveVarTokens(value, scope, depth = 0, active = new Set(), useFallback = false) {
+  if (activeSvgQueryKernel !== null && depth === 0 && active.size === 0) {
+    return activeSvgQueryKernel.resolveVarTokens(String(value ?? ''), scope, useFallback);
+  }
   const s = String(value ?? '');
   if (!/var\(/i.test(s)) return s;
   if (depth > 16) return s;
@@ -2594,13 +2603,13 @@ export function fallbackResolvesConcretely(fallback, scope, depth, active) {
 }
 
 export function customScopeFor(node, resolverEntry) {
-  const scope = new Map();
+  const entries = [];
   const collectFrom = (el) => {
     let decls = [];
     try { decls = collectInlineDecls(el); } catch { decls = []; }
     for (const d of decls) {
       if (d && typeof d.prop === 'string' && d.prop.startsWith('--')) {
-        scope.set(d.prop, d.value);
+        entries.push([d.prop, d.value]);
       }
     }
   };
@@ -2627,9 +2636,14 @@ export function customScopeFor(node, resolverEntry) {
   }
   for (let i = ancestors.length - 1; i >= 0; i -= 1) collectFrom(ancestors[i]);
   if (resolverEntry && resolverEntry.rawCustom instanceof Map) {
-    for (const [k, v] of resolverEntry.rawCustom) scope.set(String(k), String(v ?? ''));
+    for (const [k, v] of resolverEntry.rawCustom) entries.push([String(k), String(v ?? '')]);
   }
   collectFrom(node);
+  if (activeSvgQueryKernel !== null) {
+    return activeSvgQueryKernel.customScope(entries, null, false);
+  }
+  const scope = new Map();
+  for (const [k, v] of entries) scope.set(k, v);
   return scope;
 }
 
@@ -3268,6 +3282,13 @@ export function parseSvgLengthAttr(value) {
  */
 export function svgIntrinsicSizeOf(node) {
   if (!node || typeof node !== 'object' || safeGet(node, 'nodeType') !== 1) return null;
+  if (activeSvgQueryKernel !== null) {
+    return activeSvgQueryKernel.intrinsicSizeOf({
+      width: attrValueFor(node, 'width'),
+      height: attrValueFor(node, 'height'),
+      viewbox: attrValueFor(node, 'viewbox'),
+    });
+  }
   const vb = parseViewBox(attrValueFor(node, 'viewbox'));
   const vbW = vb ? vb.width : null;
   const vbH = vb ? vb.height : null;
@@ -3292,6 +3313,13 @@ export function svgIntrinsicSizeOf(node) {
  */
 export function svgAspectRatioOf(node) {
   if (!node || typeof node !== 'object' || safeGet(node, 'nodeType') !== 1) return null;
+  if (activeSvgQueryKernel !== null) {
+    return activeSvgQueryKernel.aspectRatioOf({
+      width: attrValueFor(node, 'width'),
+      height: attrValueFor(node, 'height'),
+      viewbox: attrValueFor(node, 'viewbox'),
+    });
+  }
   const vb = parseViewBox(attrValueFor(node, 'viewbox'));
   if (vb) return { width: vb.width, height: vb.height };
   const attrW = parseSvgLengthAttr(attrValueFor(node, 'width'));
@@ -3324,13 +3352,7 @@ export function parseCssLengthPx(text, rootFontSize) {
   return base === null ? null : n * base;
 }
 
-export function recordLengthPx(record, unitSlot, rootFontSize) {
-  let unit;
-  let value;
-  try {
-    unit = readStyleU32(record, unitSlot);
-    value = readStyleF32(record, unitSlot + 1);
-  } catch { return null; }
+function recordLengthPxFromUnit(unit, value, rootFontSize) {
   const n = typeof value === 'number' ? value : Number(value);
   if (!Number.isFinite(n) || n <= 0) return null;
   if (unit === UNIT.PX) return n;
@@ -3339,6 +3361,16 @@ export function recordLengthPx(record, unitSlot, rootFontSize) {
     return n * rootFontSize;
   }
   return null;
+}
+
+export function recordLengthPx(record, unitSlot, rootFontSize) {
+  let unit;
+  let value;
+  try {
+    unit = readStyleU32(record, unitSlot);
+    value = readStyleF32(record, unitSlot + 1);
+  } catch { return null; }
+  return recordLengthPxFromUnit(unit, value, rootFontSize);
 }
 
 export function cssWidthFromRaw(raw, rootFontSize) {
@@ -3366,6 +3398,53 @@ export function cssWidthFromRaw(raw, rootFontSize) {
   return null;
 }
 
+// M393: one width candidate in JS precedence order, evaluated identically by
+// the JS oracle (`evaluateCssWidthChannel`) and the opt-in Rust kernel
+// (`svgCssWidthPxOf` channel op). `null` skips the channel.
+function evaluateCssWidthChannel(channel, rootFontSize) {
+  if (channel.kind === 'record') {
+    if (channel.unit === UNIT.AUTO || channel.unit === UNIT.NONE) return null;
+    const px = recordLengthPxFromUnit(channel.unit, channel.value, rootFontSize);
+    return px !== null
+      ? { kind: 'px', value: px }
+      : { kind: 'unconvertible', value: null };
+  }
+  if (channel.kind === 'string' || channel.kind === 'inline') {
+    const t = channel.value.trim();
+    if (!t) return null;
+    const px = parseCssLengthPx(t, rootFontSize);
+    return px !== null
+      ? { kind: 'px', value: px }
+      : { kind: 'unconvertible', value: null };
+  }
+  if (channel.kind === 'number') {
+    if (Number.isFinite(channel.value) && channel.value > 0) {
+      return { kind: 'px', value: channel.value };
+    }
+    return null;
+  }
+  return null;
+}
+
+function cssWidthRecordChannel(record) {
+  let unit;
+  let value;
+  try {
+    unit = readStyleU32(record, STYLE_U32.WIDTH_U);
+    value = readStyleF32(record, STYLE_U32.WIDTH_U + 1);
+  } catch { return null; }
+  return { kind: 'record', unit, value };
+}
+
+function pushRawWidthChannels(channels, raw) {
+  const v = raw.width !== undefined ? raw.width : raw['width'];
+  if (typeof v === 'string' && v.trim()) {
+    channels.push({ kind: 'string', value: v });
+  } else if (typeof v === 'number' && Number.isFinite(v) && v > 0) {
+    channels.push({ kind: 'number', value: v });
+  }
+}
+
 export function svgCssWidthPxOf(node, options = {}) {
   const opts = options && typeof options === 'object' ? options : {};
   const resolveStyle = opts.resolveStyle === undefined ? null : opts.resolveStyle;
@@ -3373,14 +3452,19 @@ export function svgCssWidthPxOf(node, options = {}) {
   if (!node || typeof node !== 'object' || safeGet(node, 'nodeType') !== 1) {
     return { kind: 'none', value: null };
   }
+  const channels = [];
   // 1. StyleRecord / resolver channels (same sources rootEffectiveColor reads).
   if (resolveStyle !== null && resolveStyle !== undefined) {
     let raw = null;
     try {
       if (typeof resolveStyle === 'function') {
         raw = resolveStyle(node);
-        const fromRaw = cssWidthFromRaw(raw, rootFontSize);
-        if (fromRaw) return fromRaw;
+        if (isStyleRecord(raw)) {
+          const ch = cssWidthRecordChannel(raw);
+          if (ch) channels.push(ch);
+        } else if (raw && typeof raw === 'object') {
+          pushRawWidthChannels(channels, raw);
+        }
       }
       else if (typeof resolveStyle.resolveNode === 'function') {
         raw = resolveStyle.resolveNode(node);
@@ -3392,44 +3476,23 @@ export function svgCssWidthPxOf(node, options = {}) {
           if (entry && entry.effective instanceof Map && entry.effective.has('width')) {
             const v = entry.effective.get('width');
             if (typeof v === 'string' && v.trim()) {
-              const px = parseCssLengthPx(v.trim(), rootFontSize);
-              return px !== null
-                ? { kind: 'px', value: px }
-                : { kind: 'unconvertible', value: null };
+              channels.push({ kind: 'string', value: v });
             }
           }
         } else if (isStyleRecord(raw)) {
-          const fromRaw = cssWidthFromRaw(raw, rootFontSize);
-          if (fromRaw) return fromRaw;
+          const ch = cssWidthRecordChannel(raw);
+          if (ch) channels.push(ch);
         } else if (raw && typeof raw === 'object') {
-          const v = raw.width !== undefined ? raw.width : raw['width'];
-          if (typeof v === 'string' && v.trim()) {
-            const px = parseCssLengthPx(v.trim(), rootFontSize);
-            return px !== null
-              ? { kind: 'px', value: px }
-              : { kind: 'unconvertible', value: null };
-          }
-          if (typeof v === 'number' && Number.isFinite(v) && v > 0) {
-            return { kind: 'px', value: v };
-          }
+          pushRawWidthChannels(channels, raw);
         }
       } else if (typeof resolveStyle.get === 'function') {
         raw = resolveStyle.get(node);
         if (isStyleRecord(raw)) {
-          const fromRaw = cssWidthFromRaw(raw, rootFontSize);
-          if (fromRaw) return fromRaw;
+          const ch = cssWidthRecordChannel(raw);
+          if (ch) channels.push(ch);
         }
         if (raw && typeof raw === 'object') {
-          const v = raw.width !== undefined ? raw.width : raw['width'];
-          if (typeof v === 'string' && v.trim()) {
-            const px = parseCssLengthPx(v.trim(), rootFontSize);
-            return px !== null
-              ? { kind: 'px', value: px }
-              : { kind: 'unconvertible', value: null };
-          }
-          if (typeof v === 'number' && Number.isFinite(v) && v > 0) {
-            return { kind: 'px', value: v };
-          }
+          pushRawWidthChannels(channels, raw);
         }
       }
     } catch { /* fall through to inline style */ }
@@ -3440,10 +3503,14 @@ export function svgCssWidthPxOf(node, options = {}) {
   try { decls = collectInlineDecls(node); } catch { decls = []; }
   const win = winningInlineDecl(decls, 'width');
   if (win && typeof win.value === 'string' && win.value.trim()) {
-    const px = parseCssLengthPx(win.value.trim(), rootFontSize);
-    return px !== null
-      ? { kind: 'px', value: px }
-      : { kind: 'unconvertible', value: null };
+    channels.push({ kind: 'inline', value: win.value });
+  }
+  if (activeSvgQueryKernel !== null) {
+    return activeSvgQueryKernel.cssWidthPxOf(channels, rootFontSize);
+  }
+  for (const channel of channels) {
+    const resolved = evaluateCssWidthChannel(channel, rootFontSize);
+    if (resolved) return resolved;
   }
   return { kind: 'none', value: null };
 }
@@ -3451,6 +3518,26 @@ export function svgCssWidthPxOf(node, options = {}) {
 export function mergeCustomPropsIntoScope(scope, customProps) {
   if (!scope || typeof scope.set !== 'function') return scope;
   if (customProps === null || customProps === undefined) return scope;
+  if (activeSvgQueryKernel !== null && scope instanceof Map
+    && typeof scope.clear === 'function') {
+    const entries = [];
+    for (const [k, v] of scope) entries.push([String(k), String(v)]);
+    const custom = [];
+    if (customProps instanceof Map) {
+      for (const [k, v] of customProps) {
+        if (typeof k === 'string' && typeof v === 'string') custom.push([k, v]);
+      }
+    } else if (typeof customProps === 'object') {
+      for (const k of Object.keys(customProps)) {
+        const v = customProps[k];
+        if (typeof v === 'string') custom.push([k, v]);
+      }
+    }
+    const merged = activeSvgQueryKernel.customScope(entries, custom, true);
+    scope.clear();
+    for (const [k, v] of merged) scope.set(k, v);
+    return scope;
+  }
   const add = (key, value) => {
     if (typeof key !== 'string' || !CUSTOM_PROP_NAME_RE.test(key)) return;
     if (typeof value !== 'string') return;
@@ -3492,6 +3579,9 @@ export function buildCustomScopeFor(node, customProps) {
  */
 export function resolveVarTokenValue(value, scope) {
   if (typeof value !== 'string') return null;
+  if (activeSvgQueryKernel !== null) {
+    return activeSvgQueryKernel.resolveVarTokenValue(value, scope);
+  }
   if (!/var\(/i.test(value)) return value;
   const out = resolveVarTokens(value, scope, 0, new Set(), true);
   return /var\(/i.test(out) ? null : out;
@@ -3681,6 +3771,27 @@ export function resolvedStyleSignature(node, resolveStyle) {
     return `!err:${err && err.message ? err.message : String(err)}`;
   }
   if (!resolved) return '';
+  if (activeSvgQueryKernel !== null) {
+    const props = [];
+    for (const prop of PRESENTATION_PLUS_EXTRA_PROPS) {
+      const value = resolved[prop];
+      if (value === null || value === undefined) continue;
+      props.push([prop, typeof value === 'string' ? value : String(value)]);
+    }
+    const directCascades = resolved[RESOLVED_DIRECT_CASCADES];
+    const resets = resolved[RESOLVED_RESETS];
+    const direct = directCascades instanceof Set ? [...directCascades] : [];
+    const resetPairs = resets && typeof resets === 'object'
+      ? Object.keys(resets).map((k) => [k, String(resets[k])])
+      : [];
+    return activeSvgQueryKernel.resolvedStyleSignature({
+      props,
+      recordNormalized: Boolean(resolved[RECORD_NORMALIZED]),
+      opacityCascade: Boolean(resolved[RECORD_OPACITY_CASCADE]),
+      direct,
+      resets: resetPairs,
+    });
+  }
   const parts = [];
   for (const prop of PRESENTATION_PLUS_EXTRA_PROPS) {
     const value = resolved[prop];
@@ -3727,4 +3838,528 @@ export function svgToDataUrl(markup) {
   }
   return 'data:image/svg+xml;charset=utf-8,'
     + encodeURIComponent(markup).replace(/'/g, '%27');
+}
+
+// ---------------------------------------------------------------------------
+// M393 SVG-1 opt-in Rust query kernel adapter (`air_svg_query_*`, Cargo
+// feature `svg-query`, `crates/audit-svg-kernel/dist-query/`). Default off:
+// `activeSvgQueryKernel` stays null and every helper above runs its JS oracle
+// body. `configureSvgQueryKernel(adapter)` routes the pure-compute helpers
+// through the Rust exports; `clearSvgQueryKernel()` restores the oracle.
+// ---------------------------------------------------------------------------
+
+export const SVG_QUERY_KERNEL_ABI_VERSION = 1;
+/** SVGQ request blob magic word (LE bytes `53 56 47 51` = "SVGQ"). */
+export const SVG_QUERY_MAGIC = 0x51475653;
+export const SVG_QUERY_VERSION = 1;
+export const SVG_QUERY_HEADER_WORDS = 8;
+export const SVG_QUERY_MAX_INPUT_BYTES = 64 * 1024 * 1024;
+export const SVG_QUERY_NO_STRING = 0xffffffff;
+
+export const SVG_QUERY_OP = Object.freeze({
+  RESOLVE_VAR_TOKENS: 1,
+  RESOLVE_VAR_TOKEN_VALUE: 2,
+  CUSTOM_SCOPE: 3,
+  INTRINSIC_SIZE: 4,
+  ASPECT_RATIO: 5,
+  PARSE_VIEW_BOX: 6,
+  PARSE_SVG_LENGTH_ATTR: 7,
+  PARSE_CSS_LENGTH_PX: 8,
+  CSS_WIDTH_PX: 9,
+  RESOLVED_STYLE_SIGNATURE: 10,
+});
+
+export const SVG_QUERY_STATUS = Object.freeze({
+  OK: 0,
+  BAD_MAGIC: 300,
+  UNSUPPORTED_VERSION: 301,
+  TRUNCATED: 302,
+  TOTAL_WORDS_MISMATCH: 303,
+  UNKNOWN_OP: 304,
+  INVALID_ARGS: 305,
+  STRING_ID_OUT_OF_RANGE: 306,
+  INVALID_UTF8: 307,
+  STRING_POOL_INVALID: 308,
+  INPUT_TOO_LARGE: 309,
+  UNRESOLVED: 310,
+});
+
+export const SVG_QUERY_KERNEL_REQUIRED_FUNCTIONS = Object.freeze([
+  'air_svg_query_abi_version',
+  'air_svg_query_input_ensure',
+  'air_svg_query_last_status',
+  'air_svg_query_output_len',
+  'air_svg_query_output_ptr',
+  'air_svg_query_run',
+]);
+
+function encodeSvgQueryUtf8(str) {
+  const s = String(str);
+  const out = [];
+  for (let i = 0; i < s.length; i += 1) {
+    let code = s.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = i + 1 < s.length ? s.charCodeAt(i + 1) : 0;
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        code = 0x10000 + ((code - 0xd800) << 10) + (next - 0xdc00);
+        i += 1;
+      } else {
+        code = 0xfffd;
+      }
+    } else if (code >= 0xdc00 && code <= 0xdfff) {
+      code = 0xfffd;
+    }
+    if (code < 0x80) {
+      out.push(code);
+    } else if (code < 0x800) {
+      out.push(0xc0 | (code >> 6), 0x80 | (code & 0x3f));
+    } else if (code < 0x10000) {
+      out.push(0xe0 | (code >> 12), 0x80 | ((code >> 6) & 0x3f), 0x80 | (code & 0x3f));
+    } else {
+      out.push(
+        0xf0 | (code >> 18),
+        0x80 | ((code >> 12) & 0x3f),
+        0x80 | ((code >> 6) & 0x3f),
+        0x80 | (code & 0x3f),
+      );
+    }
+  }
+  return Uint8Array.from(out);
+}
+
+function decodeSvgQueryUtf8(bytes) {
+  const units = [];
+  const len = bytes.length;
+  let i = 0;
+  while (i < len) {
+    const b0 = bytes[i];
+    let cp;
+    if (b0 < 0x80) {
+      cp = b0;
+      i += 1;
+    } else if (b0 >= 0xc2 && b0 <= 0xdf) {
+      if (i + 1 >= len) throw new RangeError('svg-query kernel: truncated UTF-8 output');
+      const b1 = bytes[i + 1];
+      if ((b1 & 0xc0) !== 0x80) throw new RangeError('svg-query kernel: invalid UTF-8 output');
+      cp = ((b0 & 0x1f) << 6) | (b1 & 0x3f);
+      i += 2;
+    } else if (b0 >= 0xe0 && b0 <= 0xef) {
+      if (i + 2 >= len) throw new RangeError('svg-query kernel: truncated UTF-8 output');
+      const b1 = bytes[i + 1];
+      const b2 = bytes[i + 2];
+      if ((b1 & 0xc0) !== 0x80 || (b2 & 0xc0) !== 0x80) {
+        throw new RangeError('svg-query kernel: invalid UTF-8 output');
+      }
+      cp = ((b0 & 0x0f) << 12) | ((b1 & 0x3f) << 6) | (b2 & 0x3f);
+      i += 3;
+    } else if (b0 >= 0xf0 && b0 <= 0xf4) {
+      if (i + 3 >= len) throw new RangeError('svg-query kernel: truncated UTF-8 output');
+      const b1 = bytes[i + 1];
+      const b2 = bytes[i + 2];
+      const b3 = bytes[i + 3];
+      if ((b1 & 0xc0) !== 0x80 || (b2 & 0xc0) !== 0x80 || (b3 & 0xc0) !== 0x80) {
+        throw new RangeError('svg-query kernel: invalid UTF-8 output');
+      }
+      cp = ((b0 & 0x07) << 18) | ((b1 & 0x3f) << 12) | ((b2 & 0x3f) << 6) | (b3 & 0x3f);
+      i += 4;
+    } else {
+      throw new RangeError('svg-query kernel: invalid UTF-8 lead byte');
+    }
+    if (cp >= 0x10000) {
+      const v = cp - 0x10000;
+      units.push(0xd800 + (v >> 10), 0xdc00 + (v & 0x3ff));
+    } else {
+      units.push(cp);
+    }
+  }
+  let out = '';
+  const CHUNK = 4096;
+  for (let start = 0; start < units.length; start += CHUNK) {
+    out += String.fromCharCode.apply(null, units.slice(start, start + CHUNK));
+  }
+  return out;
+}
+
+/**
+ * Encode one SVGQ request blob (u32 word array, little-endian):
+ * `[magic, version, totalWords, op, flags, argCount, stringCount,
+ *   poolOffset, ...args, ...stringPool]` where each string pool entry is
+ * `[u32 byteLen, UTF-8 bytes zero-padded to a 4-byte boundary]`.
+ */
+export function encodeSvgQueryRequest(op, flags, args = [], strings = []) {
+  const argCount = args.length;
+  const poolOffset = SVG_QUERY_HEADER_WORDS + argCount;
+  const words = [
+    SVG_QUERY_MAGIC,
+    SVG_QUERY_VERSION,
+    0,
+    op >>> 0,
+    flags >>> 0,
+    argCount,
+    strings.length,
+    poolOffset,
+  ];
+  for (const a of args) words.push(a >>> 0);
+  for (const s of strings) {
+    const bytes = encodeSvgQueryUtf8(s);
+    words.push(bytes.length);
+    for (let i = 0; i < bytes.length; i += 4) {
+      const b0 = bytes[i] || 0;
+      const b1 = bytes[i + 1] || 0;
+      const b2 = bytes[i + 2] || 0;
+      const b3 = bytes[i + 3] || 0;
+      words.push((b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)) >>> 0);
+    }
+  }
+  words[2] = words.length;
+  return Uint32Array.from(words);
+}
+
+const SVG_QUERY_F64_SCRATCH = new Float64Array(1);
+const SVG_QUERY_U32_SCRATCH = new Uint32Array(SVG_QUERY_F64_SCRATCH.buffer);
+const SVG_QUERY_F32_SCRATCH = new Float32Array(1);
+const SVG_QUERY_F32_U32 = new Uint32Array(SVG_QUERY_F32_SCRATCH.buffer);
+
+function svgQueryF64Words(n) {
+  SVG_QUERY_F64_SCRATCH[0] = n;
+  return [SVG_QUERY_U32_SCRATCH[0], SVG_QUERY_U32_SCRATCH[1]];
+}
+
+function svgQueryF32Bits(n) {
+  SVG_QUERY_F32_SCRATCH[0] = n;
+  return SVG_QUERY_F32_U32[0];
+}
+
+function svgQueryScopePairs(scope) {
+  const pairs = [];
+  if (scope === null || scope === undefined) return pairs;
+  if (scope instanceof Map) {
+    for (const [k, v] of scope) {
+      if (typeof k === 'string' && v !== null && v !== undefined) pairs.push([k, String(v)]);
+    }
+    return pairs;
+  }
+  if (typeof scope === 'object') {
+    for (const k of Object.keys(scope)) {
+      const v = scope[k];
+      if (v !== null && v !== undefined) pairs.push([k, String(v)]);
+    }
+  }
+  return pairs;
+}
+
+function svgQueryView(bytes, need) {
+  if (bytes.byteLength < need) throw new RangeError('svg-query kernel: short output buffer');
+  return new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+}
+
+function decodeSvgQuerySize(bytes) {
+  const dv = svgQueryView(bytes, 20);
+  if (dv.getUint32(0, true) === 0) return null;
+  return { width: dv.getFloat64(4, true), height: dv.getFloat64(12, true) };
+}
+
+function decodeSvgQueryViewBox(bytes) {
+  const dv = svgQueryView(bytes, 36);
+  if (dv.getUint32(0, true) === 0) return null;
+  return {
+    minX: dv.getFloat64(4, true),
+    minY: dv.getFloat64(12, true),
+    width: dv.getFloat64(20, true),
+    height: dv.getFloat64(28, true),
+  };
+}
+
+function decodeSvgQueryNumber(bytes) {
+  const dv = svgQueryView(bytes, 12);
+  if (dv.getUint32(0, true) === 0) return null;
+  return dv.getFloat64(4, true);
+}
+
+function decodeSvgQueryCssWidth(bytes) {
+  const dv = svgQueryView(bytes, 12);
+  const kind = dv.getUint32(0, true);
+  if (kind === 1) return { kind: 'px', value: dv.getFloat64(4, true) };
+  if (kind === 2) return { kind: 'unconvertible', value: null };
+  return { kind: 'none', value: null };
+}
+
+function decodeSvgQueryPairs(bytes) {
+  const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  let off = 0;
+  if (bytes.byteLength < 4) throw new RangeError('svg-query kernel: short pairs output');
+  const count = dv.getUint32(off, true);
+  off += 4;
+  const pairs = [];
+  for (let i = 0; i < count; i += 1) {
+    if (off + 4 > bytes.byteLength) throw new RangeError('svg-query kernel: short pairs output');
+    const nameLen = dv.getUint32(off, true);
+    off += 4;
+    if (off + nameLen > bytes.byteLength) throw new RangeError('svg-query kernel: short pairs output');
+    const name = decodeSvgQueryUtf8(new Uint8Array(bytes.buffer, bytes.byteOffset + off, nameLen));
+    off += Math.ceil(nameLen / 4) * 4;
+    if (off + 4 > bytes.byteLength) throw new RangeError('svg-query kernel: short pairs output');
+    const valLen = dv.getUint32(off, true);
+    off += 4;
+    if (off + valLen > bytes.byteLength) throw new RangeError('svg-query kernel: short pairs output');
+    const value = decodeSvgQueryUtf8(new Uint8Array(bytes.buffer, bytes.byteOffset + off, valLen));
+    off += Math.ceil(valLen / 4) * 4;
+    pairs.push([name, value]);
+  }
+  return pairs;
+}
+
+function svgQueryOptionalString(value) {
+  if (value === null || value === undefined) return null;
+  return typeof value === 'string' ? value : String(value);
+}
+
+/**
+ * Build a high-level query-kernel adapter over a wasm exports object carrying
+ * the 6 `air_svg_query_*` functions + `memory` (e.g. the exports of
+ * `crates/audit-svg-kernel/dist-query/audit_svg_kernel.wasm`). Fail-closed:
+ * missing exports / wrong ABI version throw a TypeError; non-OK op statuses
+ * throw a RangeError (except the typed `UNRESOLVED` result of
+ * `resolveVarTokenValue`, which returns null like the JS oracle).
+ */
+export function createSvgQueryKernelAdapter(wasmExports) {
+  if (!wasmExports || (typeof wasmExports !== 'object' && typeof wasmExports !== 'function')) {
+    throw new TypeError('createSvgQueryKernelAdapter: wasmExports must be an object');
+  }
+  for (const name of SVG_QUERY_KERNEL_REQUIRED_FUNCTIONS) {
+    if (typeof wasmExports[name] !== 'function') {
+      throw new TypeError(`createSvgQueryKernelAdapter: missing export ${name}`);
+    }
+  }
+  const memory = wasmExports.memory;
+  if (!memory || !(memory.buffer instanceof ArrayBuffer)) {
+    throw new TypeError('createSvgQueryKernelAdapter: missing wasm memory');
+  }
+  const abi = wasmExports.air_svg_query_abi_version();
+  if (abi !== SVG_QUERY_KERNEL_ABI_VERSION) {
+    throw new TypeError(
+      `createSvgQueryKernelAdapter: air_svg_query_abi_version ${abi} !== ${SVG_QUERY_KERNEL_ABI_VERSION}`,
+    );
+  }
+
+  function run(op, flags, args, strings) {
+    const words = encodeSvgQueryRequest(op, flags, args, strings);
+    const byteLen = words.length * 4;
+    if (byteLen > SVG_QUERY_MAX_INPUT_BYTES) {
+      throw new RangeError('svg-query kernel: request exceeds the 64 MiB input cap');
+    }
+    const ptr = wasmExports.air_svg_query_input_ensure(byteLen);
+    if (!ptr) throw new RangeError('svg-query kernel: air_svg_query_input_ensure failed');
+    const view = new DataView(memory.buffer);
+    for (let i = 0; i < words.length; i += 1) view.setUint32(ptr + i * 4, words[i], true);
+    const status = wasmExports.air_svg_query_run(ptr, words.length);
+    const len = wasmExports.air_svg_query_output_len();
+    let bytes = new Uint8Array(0);
+    if (len > 0) {
+      const outPtr = wasmExports.air_svg_query_output_ptr();
+      if (!outPtr) throw new RangeError('svg-query kernel: null output pointer with non-zero length');
+      bytes = new Uint8Array(memory.buffer, outPtr, len).slice();
+    }
+    return { status, bytes };
+  }
+
+  function runOk(op, flags, args, strings) {
+    const result = run(op, flags, args, strings);
+    if (result.status !== SVG_QUERY_STATUS.OK) {
+      throw new RangeError(`svg-query kernel: op ${op} failed with status ${result.status}`);
+    }
+    return result.bytes;
+  }
+
+  return {
+    abiVersion: abi,
+    run,
+    resolveVarTokens(value, scope, useFallback = false) {
+      const pairs = svgQueryScopePairs(scope);
+      const strings = [String(value ?? '')];
+      for (const [k, v] of pairs) strings.push(k, v);
+      const bytes = runOk(
+        SVG_QUERY_OP.RESOLVE_VAR_TOKENS,
+        useFallback ? 1 : 0,
+        [pairs.length],
+        strings,
+      );
+      return decodeSvgQueryUtf8(bytes);
+    },
+    resolveVarTokenValue(value, scope) {
+      const pairs = svgQueryScopePairs(scope);
+      const strings = [String(value)];
+      for (const [k, v] of pairs) strings.push(k, v);
+      const result = run(SVG_QUERY_OP.RESOLVE_VAR_TOKEN_VALUE, 0, [pairs.length], strings);
+      if (result.status === SVG_QUERY_STATUS.UNRESOLVED) return null;
+      if (result.status !== SVG_QUERY_STATUS.OK) {
+        throw new RangeError(`svg-query kernel: op 2 failed with status ${result.status}`);
+      }
+      return decodeSvgQueryUtf8(result.bytes);
+    },
+    customScope(entries, customProps, filterCustom = false) {
+      const entryPairs = [];
+      if (entries) {
+        for (const entry of entries) {
+          if (!entry || entry.length < 2) continue;
+          entryPairs.push([String(entry[0]), String(entry[1] ?? '')]);
+        }
+      }
+      const customPairs = [];
+      if (Array.isArray(customProps)) {
+        for (const entry of customProps) {
+          if (!entry || entry.length < 2) continue;
+          if (typeof entry[0] === 'string' && typeof entry[1] === 'string') {
+            customPairs.push([entry[0], entry[1]]);
+          }
+        }
+      } else if (customProps instanceof Map) {
+        for (const [k, v] of customProps) {
+          if (typeof k === 'string' && typeof v === 'string') customPairs.push([k, v]);
+        }
+      } else if (customProps && typeof customProps === 'object') {
+        for (const k of Object.keys(customProps)) {
+          if (typeof customProps[k] === 'string') customPairs.push([k, customProps[k]]);
+        }
+      }
+      const strings = [];
+      for (const [k, v] of entryPairs) strings.push(k, v);
+      for (const [k, v] of customPairs) strings.push(k, v);
+      const bytes = runOk(
+        SVG_QUERY_OP.CUSTOM_SCOPE,
+        filterCustom ? 1 : 0,
+        [entryPairs.length, customPairs.length],
+        strings,
+      );
+      return new Map(decodeSvgQueryPairs(bytes));
+    },
+    intrinsicSizeOf(options = {}) {
+      const opts = options && typeof options === 'object' ? options : {};
+      const width = svgQueryOptionalString(opts.width);
+      const height = svgQueryOptionalString(opts.height);
+      const viewbox = svgQueryOptionalString(opts.viewbox);
+      const strings = [];
+      const sids = [width, height, viewbox].map((s) => {
+        if (s === null) return SVG_QUERY_NO_STRING;
+        strings.push(s);
+        return strings.length - 1;
+      });
+      const bytes = runOk(SVG_QUERY_OP.INTRINSIC_SIZE, 0, sids, strings);
+      return decodeSvgQuerySize(bytes);
+    },
+    aspectRatioOf(options = {}) {
+      const opts = options && typeof options === 'object' ? options : {};
+      const width = svgQueryOptionalString(opts.width);
+      const height = svgQueryOptionalString(opts.height);
+      const viewbox = svgQueryOptionalString(opts.viewbox);
+      const strings = [];
+      const sids = [width, height, viewbox].map((s) => {
+        if (s === null) return SVG_QUERY_NO_STRING;
+        strings.push(s);
+        return strings.length - 1;
+      });
+      const bytes = runOk(SVG_QUERY_OP.ASPECT_RATIO, 0, sids, strings);
+      return decodeSvgQuerySize(bytes);
+    },
+    parseViewBox(raw) {
+      if (typeof raw !== 'string') return null;
+      const bytes = runOk(SVG_QUERY_OP.PARSE_VIEW_BOX, 0, [0], [raw]);
+      return decodeSvgQueryViewBox(bytes);
+    },
+    parseSvgLengthAttr(value) {
+      if (typeof value !== 'string') return null;
+      const bytes = runOk(SVG_QUERY_OP.PARSE_SVG_LENGTH_ATTR, 0, [0], [value]);
+      return decodeSvgQueryNumber(bytes);
+    },
+    parseCssLengthPx(text, rootFontSize) {
+      const hasRfs = typeof rootFontSize === 'number' ? 1 : 0;
+      const [lo, hi] = svgQueryF64Words(hasRfs ? rootFontSize : 0);
+      const bytes = runOk(SVG_QUERY_OP.PARSE_CSS_LENGTH_PX, 0, [0, hasRfs, lo, hi], [String(text)]);
+      return decodeSvgQueryNumber(bytes);
+    },
+    cssWidthPxOf(channels, rootFontSize) {
+      const list = Array.isArray(channels) ? channels : [];
+      const hasRfs = typeof rootFontSize === 'number' ? 1 : 0;
+      const [rlo, rhi] = svgQueryF64Words(hasRfs ? rootFontSize : 0);
+      const args = [list.length, hasRfs, rlo, rhi];
+      const strings = [];
+      for (const channel of list) {
+        if (!channel || typeof channel !== 'object') {
+          args.push(0, UNIT.AUTO, 0);
+          continue;
+        }
+        if (channel.kind === 'record') {
+          args.push(0, channel.unit >>> 0, svgQueryF32Bits(channel.value));
+        } else if (channel.kind === 'string' || channel.kind === 'inline') {
+          strings.push(String(channel.value));
+          args.push(channel.kind === 'inline' ? 3 : 1, strings.length - 1, 0);
+        } else if (channel.kind === 'number') {
+          const [lo, hi] = svgQueryF64Words(channel.value);
+          args.push(2, lo, hi);
+        } else {
+          args.push(0, UNIT.AUTO, 0);
+        }
+      }
+      const bytes = runOk(SVG_QUERY_OP.CSS_WIDTH_PX, 0, args, strings);
+      return decodeSvgQueryCssWidth(bytes);
+    },
+    resolvedStyleSignature(options = {}) {
+      const opts = options && typeof options === 'object' ? options : {};
+      const props = Array.isArray(opts.props) ? opts.props : [];
+      const direct = Array.isArray(opts.direct) ? opts.direct : [];
+      const resets = Array.isArray(opts.resets) ? opts.resets : [];
+      const strings = [];
+      for (const [prop, value] of props) strings.push(String(prop), String(value));
+      for (const name of direct) strings.push(String(name));
+      for (const [key, value] of resets) strings.push(String(key), String(value));
+      const flags = (opts.recordNormalized ? 1 : 0) | (opts.opacityCascade ? 2 : 0);
+      const bytes = runOk(
+        SVG_QUERY_OP.RESOLVED_STYLE_SIGNATURE,
+        flags,
+        [props.length, direct.length, resets.length],
+        strings,
+      );
+      return decodeSvgQueryUtf8(bytes);
+    },
+  };
+}
+
+/**
+ * Install an opt-in query kernel adapter (see `createSvgQueryKernelAdapter`).
+ * Passing null/undefined clears it. Returns the installed adapter.
+ */
+export function configureSvgQueryKernel(kernel) {
+  if (kernel === null || kernel === undefined) {
+    activeSvgQueryKernel = null;
+    return null;
+  }
+  if (typeof kernel !== 'object' && typeof kernel !== 'function') {
+    throw new TypeError('configureSvgQueryKernel: kernel must be an object');
+  }
+  const required = [
+    'resolveVarTokens',
+    'resolveVarTokenValue',
+    'customScope',
+    'intrinsicSizeOf',
+    'aspectRatioOf',
+    'cssWidthPxOf',
+    'resolvedStyleSignature',
+  ];
+  for (const name of required) {
+    if (typeof kernel[name] !== 'function') {
+      throw new TypeError(`configureSvgQueryKernel: kernel.${name} must be a function`);
+    }
+  }
+  activeSvgQueryKernel = kernel;
+  return kernel;
+}
+
+/** Restore the JS oracle paths for every svg-query helper. */
+export function clearSvgQueryKernel() {
+  activeSvgQueryKernel = null;
+}
+
+/** The currently installed query kernel adapter, or null (default). */
+export function getSvgQueryKernel() {
+  return activeSvgQueryKernel;
 }
