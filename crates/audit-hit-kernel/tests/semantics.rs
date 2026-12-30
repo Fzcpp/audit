@@ -1253,3 +1253,113 @@ fn depth_limit_roots_and_children_limits() {
     assert_eq!(path(&sc, 10.0, 10.0), vec![el as u32], "document excluded from path");
     let _ = c;
 }
+
+#[test]
+fn unresolved_origin_units_center_and_tiny_transform_values_are_preserved() {
+    use audit_hit_kernel::transform::ORIGIN_UNIT_UNRESOLVED;
+
+    // Origin unit 6 (unresolved length / wrong-axis keyword) falls back to the
+    // box center like the JS oracle (parseCssTransformOrigin -> 50% 50%), not
+    // top-left. scale(2) around the center of box [100,140)x[100,120) maps to
+    // [80,160)x[90,130); a top-left origin would map to [100,180)x[100,140).
+    let mut b = SceneBuilder::new();
+    let st = b.style(StyleSpec::computed());
+    let tr = b.transform(
+        TransformSpec::origin([2.0, 0.0, 0.0, 2.0, 0.0, 0.0])
+            .with_origin((ORIGIN_UNIT_UNRESOLVED, 7.5), (ORIGIN_UNIT_UNRESOLVED, 7.5)),
+    );
+    let pop = b.node(NodeSpec::element(1).style(st).transform(tr).box_rect(100.0, 100.0, 40.0, 20.0));
+    let sc = scene_of(&b.build());
+    assert_eq!(hit(&sc, 85.0, 95.0), vec![pop as u32], "center-scaled interior");
+    assert_eq!(hit(&sc, 155.0, 125.0), vec![pop as u32], "center-scaled interior");
+    assert!(hit(&sc, 79.9, 110.0).is_empty());
+    assert!(hit(&sc, 160.0, 110.0).is_empty());
+    assert!(hit(&sc, 170.0, 135.0).is_empty(), "top-left-only region must miss");
+    assert!(hit(&sc, 120.0, 89.9).is_empty());
+
+    // Mixed axes: x explicit start (unit 4), y unresolved (unit 6 -> center).
+    // Anchor (100, 110): scale(2) maps to [100,180)x[90,130).
+    let mut b = SceneBuilder::new();
+    let st = b.style(StyleSpec::computed());
+    let tr = b.transform(
+        TransformSpec::origin([2.0, 0.0, 0.0, 2.0, 0.0, 0.0])
+            .with_origin((4, 0.0), (ORIGIN_UNIT_UNRESOLVED, 0.0)),
+    );
+    let mixed = b.node(NodeSpec::element(1).style(st).transform(tr).box_rect(100.0, 100.0, 40.0, 20.0));
+    let sc = scene_of(&b.build());
+    assert_eq!(hit(&sc, 105.0, 95.0), vec![mixed as u32]);
+    assert_eq!(hit(&sc, 175.0, 125.0), vec![mixed as u32]);
+    assert!(hit(&sc, 85.0, 95.0).is_empty());
+    assert!(hit(&sc, 120.0, 89.9).is_empty());
+    assert!(hit(&sc, 105.0, 135.0).is_empty());
+
+    // Sub-1e-12 translation values are not zeroed to identity (JS record path
+    // keeps them): translate(1e-13, 0) moves the right edge x=100 inside
+    // (100 - 1e-13 < 100) and the left edge x=0 outside (-1e-13 < 0).
+    let eps = 1e-13f32;
+    let mut b = SceneBuilder::new();
+    let st = b.style(StyleSpec::computed());
+    let tr = b.transform(TransformSpec::origin([1.0, 0.0, 0.0, 1.0, eps, 0.0]));
+    let tiny = b.node(NodeSpec::element(1).style(st).transform(tr).box_rect(0.0, 0.0, 100.0, 100.0));
+    let sc = scene_of(&b.build());
+    assert_eq!(hit(&sc, 100.0, 50.0), vec![tiny as u32], "right edge included by tiny translation");
+    assert!(hit(&sc, 0.0, 50.0).is_empty(), "left edge excluded by tiny translation");
+    assert_eq!(hit(&sc, 99.5, 50.0), vec![tiny as u32]);
+
+    // The same sub-1e-12 magnitude produced by the percent fold is preserved.
+    let mut b = SceneBuilder::new();
+    let st = b.style(StyleSpec::computed());
+    let tr = b
+        .transform(TransformSpec::origin([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]).with_pct(eps, 0.0, 0.0, 0.0));
+    let pct = b.node(NodeSpec::element(1).style(st).transform(tr).box_rect(0.0, 0.0, 100.0, 100.0));
+    let sc = scene_of(&b.build());
+    assert_eq!(hit(&sc, 100.0, 50.0), vec![pct as u32], "tiny pct-folded tx included");
+    assert!(hit(&sc, 0.0, 50.0).is_empty(), "tiny pct-folded tx excludes left edge");
+}
+
+#[test]
+fn text_shared_style_row_skips_own_transform() {
+    // Text whose style_row equals its parent's (same computed style row,
+    // mirroring the JS oracle's `ownStyle === ctx.parentRawStyle` identity
+    // test) ignores its own transform row and inherits the parent element's
+    // frame transform instead.
+    let mut b = SceneBuilder::new();
+    let st = b.style(StyleSpec::computed());
+    let parent_tr = b.transform(TransformSpec::origin([1.0, 0.0, 0.0, 1.0, 50.0, 0.0]));
+    let text_tr = b.transform(TransformSpec::origin([1.0, 0.0, 0.0, 1.0, 0.0, 100.0]));
+    let parent = b.node(
+        NodeSpec::element(1)
+            .style(st)
+            .transform(parent_tr)
+            .box_rect(0.0, 0.0, 100.0, 100.0),
+    );
+    b.node(
+        NodeSpec::text(2)
+            .parent(parent)
+            .style(st)
+            .transform(text_tr)
+            .box_rect(0.0, 0.0, 100.0, 100.0),
+    );
+    let sc = scene_of(&b.build());
+    assert_eq!(hit(&sc, 60.0, 10.0), vec![parent as u32], "text follows parent frame transform");
+    assert!(hit(&sc, 60.0, 110.0).is_empty(), "shared-style text ignores its own transform row");
+    assert!(hit(&sc, 10.0, 10.0).is_empty());
+
+    // A distinct style row makes the text's own transform row effective.
+    let mut b = SceneBuilder::new();
+    let st_parent = b.style(StyleSpec::computed());
+    let st_text = b.style(StyleSpec::computed());
+    let tr = b.transform(TransformSpec::origin([1.0, 0.0, 0.0, 1.0, 60.0, 0.0]));
+    let parent = b.node(NodeSpec::element(1).style(st_parent).box_rect(0.0, 0.0, 50.0, 50.0));
+    b.node(
+        NodeSpec::text(2)
+            .parent(parent)
+            .style(st_text)
+            .transform(tr)
+            .box_rect(0.0, 0.0, 50.0, 50.0),
+    );
+    let sc = scene_of(&b.build());
+    assert_eq!(hit(&sc, 70.0, 10.0), vec![parent as u32], "distinct-style text applies own transform");
+    assert_eq!(hit(&sc, 10.0, 10.0), vec![parent as u32], "parent box hit");
+    assert!(hit(&sc, 50.0, 10.0).is_empty());
+}

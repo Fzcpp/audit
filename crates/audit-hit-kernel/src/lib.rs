@@ -6,12 +6,13 @@
 //! (`src/air-input/hit-test.mjs`, which re-exports through
 //! `src/air-vnode/hit-test.mjs`).
 //!
-//! The crate is deliberately standalone: it is not linked into
-//! `crates/audit-core` yet and keeps 0 imports. The `wasm-abi` feature
-//! (default on) compiles the eleven `#[no_mangle]` `air_hit_*` exports for
-//! standalone cross-language parity; linking the rlib later into the core
-//! with `default-features = false` leaks zero extra exports into the v1
-//! module until the core ABI v2 cutover turns the feature on.
+//! The crate is linked as an rlib into `crates/audit-core` under Cargo
+//! feature `abi-v2` (core ABI v2/v3 carry the eleven `air_hit_*` exports with
+//! `CAP_HIT_TEST = 0x100`); its standalone cdylib keeps 0 imports. The
+//! `wasm-abi` feature (default on) compiles the eleven `#[no_mangle]`
+//! `air_hit_*` exports for standalone cross-language parity; linking the rlib
+//! into the core with `default-features = false` leaks zero extra exports
+//! into the v1 module until the core ABI v2 cutover turns the feature on.
 //!
 //! `ABI.md` is the contract: export signatures, typed status codes, the HIT1
 //! blob layout (16-word header, 16-u32 `HitNodeRow`, 16-u32 `HitBoxRow`,
@@ -165,19 +166,6 @@ pub fn canon_zero(value: f64) -> f64 {
         0.0
     } else {
         value
-    }
-}
-
-/// Clean tiny values (`|v| < 1e-12` -> 0), matching JS `cleanEpsilon`.
-#[inline]
-pub fn clean_epsilon(value: f64) -> f64 {
-    if !value.is_finite() {
-        return value;
-    }
-    if value.abs() < 1e-12 {
-        0.0
-    } else {
-        canon_zero(value)
     }
 }
 
