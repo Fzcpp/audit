@@ -2,16 +2,20 @@
 //! Cargo feature `abi-v2`; 55 under Cargo feature `abi-v3`; 73 under Cargo
 //! feature `abi-v4`, which aggregates the render kernel's `abi-v4` (13 S2e
 //! filters/groups exports, M297) and `abi-v5` (5 S2d resources/image-item
-//! exports, M335); 82 under Cargo feature `abi-v5`, which also enables the
-//! render kernel's `abi-v6` (4 S2f context/bg-layer exports, M378), `abi-v7`
-//! (3 S2i Stage B instance-range exports, M381) and `abi-v8` (2 GEOM-1
-//! clip-path exports, M390)) linked from `audit-render-plan-kernel` as an
-//! `rlib` dependency.
+//! exports, M335); 88 under Cargo feature `abi-v5`, which enables the render
+//! kernel's `abi-v10` (implies `abi-v9` -> `abi-v8` -> ... -> `abi-v2`):
+//! `abi-v6` (4 S2f context/bg-layer exports, M378), `abi-v7` (3 S2i Stage B
+//! instance-range exports, M381), `abi-v8` (2 GEOM-1 clip-path exports,
+//! M390), `abi-v9` (3 COMP-1 phase 2 composed filter-matrix exports, M415)
+//! and `abi-v10` (3 GEOM-2 G2-b background-layer geometry exports, M424))
+//! linked from `audit-render-plan-kernel` as an `rlib` dependency.
 //!
 //! Export contract source: `crates/audit-render-plan-kernel/src/wasm_abi.rs`
 //! (standalone ABI v3, 0 imports, 43 default function exports + 9 additive
 //! `abi-v2` CAP_RENDER_EXT exports + 3 `abi-v3` handoff segment consumers +
-//! 13 `abi-v4` S2e exports + 5 `abi-v5` S2d exports +
+//! 13 `abi-v4` S2e exports + 5 `abi-v5` S2d exports + 4 `abi-v6` S2f exports
+//! + 3 `abi-v7` S2i Stage B exports + 2 `abi-v8` GEOM-1 exports + 3 `abi-v9`
+//! COMP-1 filter-matrix exports + 3 `abi-v10` GEOM-2 bg-geometry exports +
 //! `memory` / `__data_end` / `__heap_base`; input/output row layouts are
 //! documented in `crates/audit-render-plan-kernel/ABI.md`). The kernel's
 //! `core_embed` module is re-exported here; [`init`] touches the render-plan
@@ -280,19 +284,26 @@ pub const EXPORT_NAMES: &[&str] = &[
     "air_render_unsupported_node",
 ];
 
-/// The 82 `air_render_*` exports under core ABI v5 (M396): the 73 v4 exports
-/// plus the 4 render-kernel `abi-v6` S2f exports (M378:
-/// `air_render_set_context` and the 3 `air_render_bg_layer_info_*` exports),
-/// the 3 render-kernel `abi-v7` S2i Stage B exports (M381:
-/// `air_render_item_instance_range_count` / `_ptr` / `_stride_u32`) and the
-/// 2 render-kernel `abi-v8` GEOM-1 exports (M390:
-/// `air_render_clip_refbox_stride_u32`, `air_render_set_clip_refbox`).
+/// The 88 `air_render_*` exports under core ABI v5 (M396; M439 aggregates
+/// render `abi-v10`): the 73 v4 exports plus the 4 render-kernel `abi-v6` S2f
+/// exports (M378: `air_render_set_context` and the 3
+/// `air_render_bg_layer_info_*` exports), the 3 render-kernel `abi-v7` S2i
+/// Stage B exports (M381: `air_render_item_instance_range_count` / `_ptr` /
+/// `_stride_u32`), the 2 render-kernel `abi-v8` GEOM-1 exports (M390:
+/// `air_render_clip_refbox_stride_u32`, `air_render_set_clip_refbox`), the 3
+/// render-kernel `abi-v9` COMP-1 phase 2 exports (M415:
+/// `air_render_filter_matrix_count` / `_ptr` / `_stride_floats`) and the 3
+/// render-kernel `abi-v10` GEOM-2 G2-b exports (M424:
+/// `air_render_bg_geometry_count` / `_ptr` / `_stride_floats`).
 #[cfg(feature = "abi-v5")]
 pub const EXPORT_NAMES: &[&str] = &[
     "air_render_abi_version",
     "air_render_batch_count",
     "air_render_batch_stride_u32",
     "air_render_batches_ptr",
+    "air_render_bg_geometry_count",
+    "air_render_bg_geometry_ptr",
+    "air_render_bg_geometry_stride_floats",
     "air_render_bg_layer_info_count",
     "air_render_bg_layer_info_ptr",
     "air_render_bg_layer_info_stride_floats",
@@ -307,6 +318,9 @@ pub const EXPORT_NAMES: &[&str] = &[
     "air_render_filter_function_count",
     "air_render_filter_function_ptr",
     "air_render_filter_function_stride_floats",
+    "air_render_filter_matrix_count",
+    "air_render_filter_matrix_ptr",
+    "air_render_filter_matrix_stride_floats",
     "air_render_filter_state_count",
     "air_render_filter_state_ptr",
     "air_render_filter_state_stride_floats",
@@ -386,10 +400,20 @@ pub const S2I_INSTANCE_RANGE_CAPABILITY_BIT: u32 = crate::CAP_RENDER_S2I_INSTANC
 /// render exports (bit 17, `CAP_RENDER_GEOM_CLIP` 0x20000).
 #[cfg(feature = "abi-v5")]
 pub const GEOM_CLIP_CAPABILITY_BIT: u32 = crate::CAP_RENDER_GEOM_CLIP;
+/// Core ABI v5 feature capability bit for the 3 additive COMP-1 phase 2
+/// composed filter-matrix render exports (bit 22, `CAP_RENDER_FILTER_MATRIX`
+/// 0x400000).
+#[cfg(feature = "abi-v5")]
+pub const FILTER_MATRIX_CAPABILITY_BIT: u32 = crate::CAP_RENDER_FILTER_MATRIX;
+/// Core ABI v5 feature capability bit for the 3 additive GEOM-2 G2-b
+/// background-layer geometry render exports (bit 23,
+/// `CAP_RENDER_BG_GEOMETRY` 0x800000).
+#[cfg(feature = "abi-v5")]
+pub const BG_GEOMETRY_CAPABILITY_BIT: u32 = crate::CAP_RENDER_BG_GEOMETRY;
 
 /// Initialize the embedded render-plan kernel and retain its active C ABI
 /// exports (`43` by default, `52` under feature `abi-v2`, `55` under feature
-/// `abi-v3`, `73` under feature `abi-v4`, `82` under feature `abi-v5`).
+/// `abi-v3`, `73` under feature `abi-v4`, `88` under feature `abi-v5`).
 ///
 /// Delegates to [`core_embed::init`]; idempotent and returns `0` (`STATUS_OK`).
 pub fn init() -> u32 {

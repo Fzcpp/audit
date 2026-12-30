@@ -7,9 +7,11 @@
 //   4. expected export set: the selected core ABI profile's pinned names in
 //      EXPECTED_EXPORTS (v1: 112 entries / abi 1 / caps 0x7e),
 //      EXPECTED_EXPORTS_V2 (v2: 159 entries / abi 2 / caps 0xffe),
-//      EXPECTED_EXPORTS_V3 (v3: 175 base entries / abi 3 / caps 0x1ffe) or
+//      EXPECTED_EXPORTS_V3 (v3: 175 base entries / abi 3 / caps 0x1ffe),
 //      EXPECTED_EXPORTS_V4 (v4: 196 entries = 193 functions + 3 linker / abi 4
-//      / caps 0x7ffe; exact single surface, no optional group),
+//      / caps 0x7ffe; exact single surface, no optional group) or
+//      EXPECTED_EXPORTS_V5 (v5: 233 entries = 230 functions + 3 linker / abi 5
+//      / caps 0xfffffe; exact single surface, no optional group),
 //      compared by name AND kind; missing / extra / kind-mismatch /
 //      duplicates all fail. M289: under v3 the 3 content-info exports
 //      (`V3_OPTIONAL_EXPORT_GROUP`: air_style_content_count / _len / _ptr)
@@ -470,6 +472,97 @@ export const EXPECTED_EXPORTS_V4 = Object.freeze([
 
 export const EXPECTED_EXPORT_COUNT_V4 = EXPECTED_EXPORTS_V4.length; // 196
 
+// ---------------------------------------------------------------------------
+// Core ABI v5 profile (M396; M439 aggregates render abi-v10). One aggregated
+// profile enabling every default-off kernel feature slice on top of v4:
+//   render 88 = 73 v4 + 4 S2f render abi-v6 + 3 S2i Stage B render abi-v7 +
+//     2 GEOM-1 clip render abi-v8 + 3 COMP-1 filter-matrix render abi-v9 +
+//     3 GEOM-2 bg-geometry render abi-v10;
+//   layout 49 = 44 v3 + 5 text-layout-v1 (air_layout_text_*);
+//   style 28 = 20 v4 + 8 selector-parse (air_style_selector_*);
+//   svg 15 = 9 + 6 svg-query (air_svg_query_*);
+//   font 18 = 15 + 3 atlas-plan (fs_atlas_plan*).
+// Exact single surface (no optional group): 230 functions = core 2 + arena 7
+// + layout 49 + style 28 + render 88 + font 18 + hit 11 + svg 15 + anim 12;
+// + memory / __data_end / __heap_base = 233 exports. Capability mask
+// 0xfffffe (bits 1..23): bit 15 CAP_RENDER_S2F_CONTEXT 0x8000, bit 16
+// CAP_RENDER_S2I_INSTANCE_RANGE 0x10000, bit 17 CAP_RENDER_GEOM_CLIP 0x20000,
+// bit 18 CAP_LAYOUT_TEXT 0x40000, bit 19 CAP_STYLE_SELECTOR_PARSE 0x80000,
+// bit 20 CAP_SVG_QUERY 0x100000, bit 21 CAP_FONT_ATLAS_PLAN 0x200000, bit 22
+// CAP_RENDER_FILTER_MATRIX 0x400000, bit 23 CAP_RENDER_BG_GEOMETRY 0x800000.
+// All nine bits are feature bits, not namespace bits
+// (NAMESPACE_CAPABILITIES stays 0x71e).
+// ---------------------------------------------------------------------------
+export const CAP_RENDER_S2F_CONTEXT = 0x8000;
+export const CAP_RENDER_S2I_INSTANCE_RANGE = 0x10000;
+export const CAP_RENDER_GEOM_CLIP = 0x20000;
+export const CAP_LAYOUT_TEXT = 0x40000;
+export const CAP_STYLE_SELECTOR_PARSE = 0x80000;
+export const CAP_SVG_QUERY = 0x100000;
+export const CAP_FONT_ATLAS_PLAN = 0x200000;
+export const CAP_RENDER_FILTER_MATRIX = 0x400000;
+export const CAP_RENDER_BG_GEOMETRY = 0x800000;
+export const KNOWN_CAPABILITIES_V5 = 0xfffffe;
+
+const V5_ADDED_FUNCTION_EXPORTS = Object.freeze([
+  // 5 layout text-layout-v1 exports (M389).
+  'air_layout_text_abi_version',
+  'air_layout_text_break_opportunities',
+  'air_layout_text_cluster_boundaries',
+  'air_layout_text_kinsoku_intervals',
+  'air_layout_text_measure',
+  // 8 style selector-parse exports (M392).
+  'air_style_selector_abi_version',
+  'air_style_selector_error_code',
+  'air_style_selector_error_message_len',
+  'air_style_selector_error_message_ptr',
+  'air_style_selector_error_position',
+  'air_style_selector_parse',
+  'air_style_selector_program_len',
+  'air_style_selector_program_ptr',
+  // 15 render exports: 4 S2f abi-v6 + 3 S2i Stage B abi-v7 + 2 GEOM-1 clip
+  // abi-v8 + 3 COMP-1 filter-matrix abi-v9 + 3 GEOM-2 bg-geometry abi-v10.
+  'air_render_bg_geometry_count',
+  'air_render_bg_geometry_ptr',
+  'air_render_bg_geometry_stride_floats',
+  'air_render_bg_layer_info_count',
+  'air_render_bg_layer_info_ptr',
+  'air_render_bg_layer_info_stride_floats',
+  'air_render_clip_refbox_stride_u32',
+  'air_render_filter_matrix_count',
+  'air_render_filter_matrix_ptr',
+  'air_render_filter_matrix_stride_floats',
+  'air_render_item_instance_range_count',
+  'air_render_item_instance_range_ptr',
+  'air_render_item_instance_range_stride_u32',
+  'air_render_set_clip_refbox',
+  'air_render_set_context',
+  // 6 SVG svg-query exports (M393).
+  'air_svg_query_abi_version',
+  'air_svg_query_input_ensure',
+  'air_svg_query_last_status',
+  'air_svg_query_output_len',
+  'air_svg_query_output_ptr',
+  'air_svg_query_run',
+  // 3 font-shaper atlas-plan exports (M395).
+  'fs_atlas_plan',
+  'fs_atlas_plan_output_len',
+  'fs_atlas_plan_output_ptr',
+]);
+
+export const EXPECTED_EXPORTS_V5 = Object.freeze([
+  ...EXPECTED_EXPORTS_V4.filter((entry) => entry.kind === 'function').map((entry) => ({
+    name: entry.name,
+    kind: 'function',
+  })),
+  ...fnEntries(V5_ADDED_FUNCTION_EXPORTS),
+  Object.freeze({ name: 'memory', kind: 'memory' }),
+  Object.freeze({ name: '__data_end', kind: 'global' }),
+  Object.freeze({ name: '__heap_base', kind: 'global' }),
+].map((e) => Object.freeze({ name: e.name, kind: e.kind, namespace: namespaceOf(e.name) })));
+
+export const EXPECTED_EXPORT_COUNT_V5 = EXPECTED_EXPORTS_V5.length; // 233
+
 export const ABI_PROFILES = Object.freeze({
   1: Object.freeze({
     abi: 1,
@@ -529,12 +622,27 @@ export const ABI_PROFILES = Object.freeze({
     functionCountWithOptional: EXPECTED_EXPORTS_V4
       .filter((entry) => entry.kind === 'function').length,
   }),
+  5: Object.freeze({
+    abi: 5,
+    abiVersion: 5,
+    capabilities: KNOWN_CAPABILITIES_V5,
+    knownCapabilities: KNOWN_CAPABILITIES_V5,
+    exports: EXPECTED_EXPORTS_V5,
+    exportCount: EXPECTED_EXPORT_COUNT_V5,
+    functionCount: EXPECTED_EXPORTS_V5.filter((entry) => entry.kind === 'function').length,
+    optionalExports: Object.freeze([]),
+    optionalExportCount: 0,
+    exportsWithOptional: EXPECTED_EXPORTS_V5,
+    exportCountWithOptional: EXPECTED_EXPORT_COUNT_V5,
+    functionCountWithOptional: EXPECTED_EXPORTS_V5
+      .filter((entry) => entry.kind === 'function').length,
+  }),
 });
 
 export function resolveAbiProfile(abi) {
   const key = abi === undefined || abi === null ? 1 : abi;
-  if (key !== 1 && key !== 2 && key !== 3 && key !== 4) {
-    throw new TypeError(`abi 必须是 1、2、3 或 4，收到：${String(abi)}`);
+  if (key !== 1 && key !== 2 && key !== 3 && key !== 4 && key !== 5) {
+    throw new TypeError(`abi 必须是 1、2、3、4 或 5，收到：${String(abi)}`);
   }
   return ABI_PROFILES[key];
 }
