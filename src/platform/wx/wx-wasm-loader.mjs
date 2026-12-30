@@ -10,8 +10,8 @@
 //   路径守卫 fail-closed：拒绝 ..、前导 /、盘符/scheme、?/# 查询串与片段、
 //   反斜杠、字节源对象等；绝不静默吞掉查询串（docs/07 §4.3 的 ?v= 踩坑）。
 // - 兼容宿主返回 { instance, module } 或直接 instance 两种形状（同步或 Promise）。
-// - 宿主可注入（options.host，测试用模拟 WXWebAssembly）；默认仅按
-//   globalThis.WXWebAssembly 适配（微信小游戏最终宿主）。不保留环境性
+// - 宿主可注入（options.host，测试用模拟 WXWebAssembly）；默认仅按宿主全局
+//   WXWebAssembly 适配（微信小游戏最终宿主）。不保留环境性
 //   宿主字节兜底：WXWebAssembly.instantiate 只接受代码包内相对路径
 //   字符串，字节实例化只存在于测试侧注入宿主 helper（test/platform-wx/**）。
 // - 导出名列表校验（统一 audit-core ABI v3 profile：176 必需导出 = 173 命名空间
@@ -339,6 +339,24 @@ export const WASM_EXPORT_PROFILES = Object.freeze({
   }),
 });
 
+// ES2018-safe Object.fromEntries equivalent: plain data properties on a
+// normal object (same own-property shape as Object.fromEntries), built by a
+// manual loop because the wx ES2018 JSVM lacks ES2019+ builtins.
+function buildProfileSets(profiles, selectValue) {
+  const sets = {};
+  for (const name of Object.keys(profiles)) {
+    const value = selectValue(profiles[name]);
+    if (value === null) continue;
+    Object.defineProperty(sets, name, {
+      value,
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
+  }
+  return sets;
+}
+
 // M58: prebuilt required-export lookup sets, keyed by profile name.
 // The profile objects themselves are frozen (not extensible), so the sets
 // live in this private map and are never exposed. The sets are shared
@@ -346,22 +364,18 @@ export const WASM_EXPORT_PROFILES = Object.freeze({
 // Set) before merging caller-supplied extra exports, so a profile-only
 // call never allocates and one caller's extras can never widen the
 // process-wide required set for later callers.
-const WASM_PROFILE_REQUIRED_SETS = Object.freeze(
-  Object.fromEntries(
-    Object.entries(WASM_EXPORT_PROFILES).map(([name, profile]) => [name, new Set(profile.requiredExports)]),
-  ),
-);
+const WASM_PROFILE_REQUIRED_SETS = Object.freeze(buildProfileSets(
+  WASM_EXPORT_PROFILES,
+  (profile) => new Set(profile.requiredExports),
+));
 // M106: strict profiles (audit-core) reject any export outside the full
 // declared export set. The shared Set is read-only; caller-supplied extra
 // expectedExports clone it before adding (copy-on-write), same contract as
 // WASM_PROFILE_REQUIRED_SETS.
-const WASM_PROFILE_ALLOWED_SETS = Object.freeze(
-  Object.fromEntries(
-    Object.entries(WASM_EXPORT_PROFILES)
-      .filter(([, profile]) => profile.rejectUnexpectedExports === true)
-      .map(([name, profile]) => [name, new Set(profile.exportNames)]),
-  ),
-);
+const WASM_PROFILE_ALLOWED_SETS = Object.freeze(buildProfileSets(
+  WASM_EXPORT_PROFILES,
+  (profile) => (profile.rejectUnexpectedExports === true ? new Set(profile.exportNames) : null),
+));
 
 const HOST_KINDS = Object.freeze(['wxwebassembly', 'webassembly', 'injected']);
 const HOST_KIND_SET = new Set(HOST_KINDS);
