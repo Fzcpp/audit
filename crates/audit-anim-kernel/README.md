@@ -2,9 +2,11 @@
 
 Standalone Rust kernel for core ABI v2 Phase 6/4d animation/transition
 sampling (M199 §6, M203): namespace `air_anim_*`, ABI version 1, 12 exports,
-0 imports, capability bit `CAP_ANIM` (`0x400`). Not linked into `audit-core`
-yet; the crate ships its own `cdylib`/`rlib` build, `core_embed` embedding
-surface and committed `dist/audit_anim_kernel.wasm`.
+0 imports, capability bit `CAP_ANIM` (`0x400`). Linked into `audit-core`
+under the core `abi-v2` / `abi-v3` profiles (12 `air_anim_*` exports); since
+M307 those profiles also enable the `anim-v2` extension flags. The crate
+ships its own `cdylib`/`rlib` build, `core_embed` embedding surface and
+committed standalone `dist/audit_anim_kernel.wasm` (default features).
 
 ## What it does
 
@@ -150,7 +152,10 @@ Committed dist provenance: `dist/audit_anim_kernel.wasm` 15 exports
 M272 `values.rs` `crate::contract::*` alignment/vertical-align keyword
 checks; built in-place from worktree wt-295 with two fresh
 `CARGO_TARGET_DIR`s producing identical bytes; export surface 15 exports /
-12 functions / 0 imports unchanged; previous M279 rebuild with default
+12 functions / 0 imports unchanged; unchanged by M307, which enabled
+`anim-v2` only in the unified core `abi-v2`/`abi-v3` profiles and rebuilt
+`crates/audit-core/dist-v2` (2,349,007 B) and `dist-v3` (2,394,631 B) with
+the 12-function surface unchanged; previous M279 rebuild with default
 features: 469,859 B, sha256
 `d17954014dd009199fed5f0b6b7afa25ddd183114fea90d9bbde812aca64873d` — same
 size, the sha differs because builds embed the checkout source path (see
@@ -190,7 +195,10 @@ see ABI.md for the cross-checkout path caveat).
 - The JS production adapter (`src/air-runtime/anim-kernel-adapter.mjs`) and
   JS tests (`test/air-anim-kernel/**`) do not consume the `anim-v2` flags
   yet; wiring them is a follow-up outside this crate.
-- Not wired into `audit-core`/runtime yet (M199 Phase 6 cutover remains a
-  later mission); `audit-core` links this crate with `default-features =
-  false` + `wasm-abi`, so core v3 keeps the frozen 12-function surface and
-  would need `anim-v2` added to its feature list to enable the extension.
+- Wired into `audit-core` since M211 (core `abi-v2` / `abi-v3` profiles,
+  `default-features = false` + `wasm-abi`, frozen 12-function surface). M307
+  also enables `anim-v2` inside core `abi-v2` (inherited by `abi-v3`), so
+  the committed `dist-v2`/`dist-v3` cores accept flag bits 2/3; the
+  standalone `dist/audit_anim_kernel.wasm` remains a default-features build
+  and rejects them. Host/runtime sampler wiring of the extension flags is a
+  separate follow-up (adapter scope).

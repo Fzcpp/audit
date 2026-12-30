@@ -28,6 +28,11 @@
 // `crate::contract::*` lookups): export surfaces again unchanged
 // (v1 112 / abi 1 / 0x7e; v2 159 / 156 / abi 2 / 0xffe; v3 178 = 175
 // functions incl. the 3 content-info exports / abi 3 / 0x1ffe).
+// M307 enabled `audit-anim-kernel/anim-v2` in the core `abi-v2` feature
+// (inherited by `abi-v3`) and rebuilt only `dist-v2`/`dist-v3`
+// deterministically: the linked `air_anim_sample` accepts flag bits 2/3
+// (`ANC1`/`ANM1`) with no export or capability change; `dist/` (v1) stays
+// the M295 artifact.
 // M289 enables `audit-style-kernel/content-info` inside core `abi-v3`: the 3
 // `air_style_content_*` exports are a tolerated optional additive group
 // (base 172 functions / 175 exports OR full trio 175 functions / 178

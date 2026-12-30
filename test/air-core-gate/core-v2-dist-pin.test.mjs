@@ -34,6 +34,11 @@
 // `contract.rs` path include for the M272 values.rs `crate::contract::*`
 // lookups; render stays 52 `air_render_*`): no export drift (159 / 156 /
 // ABI 2 / 0xffe).
+// M307 enabled `audit-anim-kernel/anim-v2` in the core `abi-v2` feature
+// (inherited by `abi-v3`) and rebuilt `dist-v2`/`dist-v3` deterministically:
+// the linked `air_anim_sample` now accepts flag bits 2 (`ANC1` context) and
+// 3 (`ANM1` metadata); export surface unchanged (159 / 156 / ABI 2 / 0xffe,
+// 12 `air_anim_*` functions). The v1 `dist/` artifact is untouched.
 // The committed v1
 // dist/ artifact stays the default profile (112 exports / 109 functions /
 // ABI 1 / caps 0x7e; M227, M224, M234, M239, M244, M251, M257, M261 and

@@ -561,6 +561,8 @@ fn cargo_feature_abi_v2_is_default_off_and_wires_kernel_features() {
         "\"audit-svg-kernel/wasm-abi\"",
         "\"audit-svg-kernel/core-embed\"",
         "\"audit-anim-kernel/wasm-abi\"",
+        // M307 (S2h-1): core abi-v2 links the anim-v2 extension flags.
+        "\"audit-anim-kernel/anim-v2\"",
     ] {
         assert!(
             CARGO_TOML.contains(needle),
@@ -576,6 +578,40 @@ fn cargo_feature_abi_v2_is_default_off_and_wires_kernel_features() {
             "Cargo.toml must link {crate_name} with default-features = false"
         );
     }
+}
+
+#[cfg(feature = "abi-v2")]
+#[test]
+fn abi_v2_links_anim_v2_extension_flags() {
+    // M307 (S2h-1): the core `abi-v2` feature (inherited by `abi-v3`) enables
+    // `audit-anim-kernel/anim-v2`, so the linked `air_anim_sample` accepts
+    // flag bit2 (ANC1 context table) and bit3 (ANM1 metadata block) while the
+    // 12 `air_anim_*` exports and CAP_ANIM stay unchanged.
+    assert_eq!(audit_anim_kernel::session::SAMPLE_FLAGS_KNOWN, 0xf);
+    assert_eq!(audit_anim_kernel::extension::CONTEXT_MAGIC, 0x3143_4E41);
+    assert_eq!(audit_anim_kernel::extension::METADATA_MAGIC, 0x314D_4E41);
+    let handle = audit_anim_kernel::wasm_abi::air_anim_session_new();
+    assert_ne!(handle, 0);
+    let null = std::ptr::null::<u32>();
+    // Flags are validated before the side-tables gate: accepted anim-v2 bits
+    // reach STATUS_SIDE_TABLES_NOT_SET (3), unknown bits return 2.
+    assert_eq!(
+        audit_anim_kernel::wasm_abi::air_anim_sample(handle, 0.0, null, 0, null, 0, 1 << 2),
+        3
+    );
+    assert_eq!(
+        audit_anim_kernel::wasm_abi::air_anim_sample(handle, 0.0, null, 0, null, 0, 1 << 3),
+        3
+    );
+    assert_eq!(
+        audit_anim_kernel::wasm_abi::air_anim_sample(handle, 0.0, null, 0, null, 0, 0xf),
+        3
+    );
+    assert_eq!(
+        audit_anim_kernel::wasm_abi::air_anim_sample(handle, 0.0, null, 0, null, 0, 1 << 4),
+        2
+    );
+    assert_eq!(audit_anim_kernel::wasm_abi::air_anim_session_free(handle), 0);
 }
 
 #[test]
