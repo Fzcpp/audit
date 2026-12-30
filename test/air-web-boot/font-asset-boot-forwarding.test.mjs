@@ -5,11 +5,12 @@
 // FAF1 validation; F-1 wires the assembly passthrough separately):
 //   - byte/object/descriptor `fontAsset` and map/Map/array/single
 //     `fontAssets` values forward verbatim to `createAssembly` options;
-//   - `fontAssetFamily` / `strictFontAsset` forward when explicitly given;
+//   - `fontAssetFamily` forwards when explicitly given; the removed
+//     `strictFontAsset` option fails closed at factory time;
 //   - `fontAsset` vs `fontAssetUrl` and `fontAssets` vs `fontAssetsUrl` are
 //     mutually exclusive (factory-time `AIR_WEB_BOOT_INVALID_OPTIONS`);
-//   - invalid shapes (strings, empty URLs, non-string family, non-boolean
-//     strict) fail closed at factory time;
+//   - invalid shapes (strings, empty URLs, non-string family) fail closed at
+//     factory time;
 //   - URL forms fetch FAF1 bytes through the boot loader and forward the
 //     bytes; fetch failures / empty payloads reject init with
 //     `AIR_WEB_BOOT_FONT_ASSET_LOAD_FAILED` and never reach the assembly;
@@ -128,13 +129,13 @@ test('F-2 factory: byte/object/descriptor fontAsset and map/Map/array fontAssets
   assert.strictEqual(asSingle.createAssembly.instances[0].record.options.fontAssets, bytes, 'single asset forwards verbatim');
   asSingle.boot.dispose();
 
-  const combined = makeBoot({ fontAsset: bytes, fontAssets: asMap, fontAssetFamily: 'Game Sans', strictFontAsset: false });
+  const combined = makeBoot({ fontAsset: bytes, fontAssets: asMap, fontAssetFamily: 'Game Sans' });
   await combined.boot.init();
   const combinedOptions = combined.createAssembly.instances[0].record.options;
   assert.strictEqual(combinedOptions.fontAsset, bytes);
   assert.strictEqual(combinedOptions.fontAssets, asMap);
   assert.equal(combinedOptions.fontAssetFamily, 'Game Sans');
-  assert.strictEqual(combinedOptions.strictFontAsset, false, 'explicit strictFontAsset:false forwards (no default substitution)');
+  assert.equal('strictFontAsset' in combinedOptions, false, 'removed strictFontAsset is never forwarded');
   combined.boot.dispose();
 });
 
@@ -153,7 +154,12 @@ test('F-2 factory: invalid FontAsset shapes fail closed with INVALID_OPTIONS', (
   expectInvalidOptions(attempt({ fontAssetFamily: '' }), /options\.fontAssetFamily must be/);
   expectInvalidOptions(attempt({ fontAssetFamily: '   ' }), /options\.fontAssetFamily must be/);
   expectInvalidOptions(attempt({ fontAssetFamily: 9 }), /options\.fontAssetFamily must be/);
-  expectInvalidOptions(attempt({ strictFontAsset: 'yes' }), /options\.strictFontAsset must be/);
+  for (const strictFontAsset of [true, false, 'yes']) {
+    expectInvalidOptions(
+      attempt({ strictFontAsset }),
+      /legacy options \(strictFontAsset\) are no longer supported/,
+    );
+  }
   expectInvalidOptions(attempt({ fontAssetUrl: '' }), /options\.fontAssetUrl must be/);
   expectInvalidOptions(attempt({ fontAssetUrl: '   ' }), /options\.fontAssetUrl must be/);
   expectInvalidOptions(attempt({ fontAssetsUrl: 12 }), /options\.fontAssetsUrl must be/);
@@ -191,7 +197,7 @@ test('F-2 URL: fontAssetUrl/fontAssetsUrl fetch FAF1 bytes and forward them to t
     'fonts.faf1': multiBytes,
   });
   const { boot, createAssembly } = makeBoot(
-    { fontAssetUrl: 'font.faf1', fontAssetsUrl: 'fonts.faf1', fontAssetFamily: 'Game Sans', strictFontAsset: true },
+    { fontAssetUrl: 'font.faf1', fontAssetsUrl: 'fonts.faf1', fontAssetFamily: 'Game Sans' },
     { fetchBytes: table.fetchBytes },
   );
   try {
@@ -202,7 +208,7 @@ test('F-2 URL: fontAssetUrl/fontAssetsUrl fetch FAF1 bytes and forward them to t
     assert.ok(options.fontAssets instanceof Uint8Array, 'fontAssetsUrl lands as a single-asset bytes value');
     assert.deepEqual(Array.from(options.fontAssets), Array.from(multiBytes), 'multi bytes round-trip');
     assert.equal(options.fontAssetFamily, 'Game Sans');
-    assert.strictEqual(options.strictFontAsset, true);
+    assert.equal('strictFontAsset' in options, false, 'removed strictFontAsset is never forwarded');
     const byteRequests = table.requests.filter((r) => r.kind === 'bytes').map((r) => r.url);
     assert.ok(byteRequests.includes('font.faf1'), 'primary URL fetched through the boot loader');
     assert.ok(byteRequests.includes('fonts.faf1'), 'multi URL fetched through the boot loader');
@@ -306,7 +312,7 @@ test('F-2 legacy: without FontAsset options the assembly options carry none of t
   try {
     await boot.init();
     const options = createAssembly.instances[0].record.options;
-    for (const key of ['fontAsset', 'fontAssets', 'fontAssetFamily', 'strictFontAsset']) {
+    for (const key of ['fontAsset', 'fontAssets', 'fontAssetFamily']) {
       assert.equal(key in options, false, `legacy path must not set ${key}`);
     }
   } finally {

@@ -26,8 +26,10 @@
  *   6. Phase F F-1 assembly passthrough: `createAir1RuntimeAssembly` forwards
  *      `fontAsset`/`fontAssets`/`fontAssetFamily` verbatim to
  *      `createAssemblyFontEngine`, so the same FontAsset provider, missing-advance
- *      errors and fail-closed validation are reachable from the assembly layer
- *      (no duplicate validation in assembly.mjs).
+ *      errors and fail-closed validation are reachable from the assembly layer.
+ *      The removed `options.metricsProvider` / `options.strictFontAsset` fail
+ *      closed at the assembly factory (`METRICS_PROVIDER_UNSUPPORTED` /
+ *      `STRICT_FONT_ASSET_UNSUPPORTED`).
  */
 
 import test from 'node:test';
@@ -1105,41 +1107,53 @@ test('F-1 assembly: strict mode (default) throws FontAssetMissingAdvanceError fo
       () => handle.fontEngine.measureText('AB', { family: 'Partial', sizePx: 20, whiteSpace: 'nowrap' }),
       'assembly strict: measureText propagates structured error',
     );
-    // An explicit strictFontAsset: true behaves identically to the default.
-    const explicit = createAssemblyFontAssetHandle({
-      fontAsset: PARTIAL_BYTES,
-      fontFamily: 'Partial',
-      strictFontAsset: true,
-    });
-    try {
-      captureMissingAdvance(
-        () => explicit.fontEngine.metricsProvider.getAdvance(face, 0x42),
-        'assembly explicit strictFontAsset: true',
-      );
-    } finally {
-      closeAssemblyHandle(explicit);
-    }
   } finally {
     closeAssemblyHandle(handle);
   }
 });
 
-test('F-1 assembly: strictFontAsset false is ignored — uncovered glyphs fail closed through the assembly', () => {
-  const handle = createAssemblyFontAssetHandle({
-    fontAsset: PARTIAL_BYTES,
-    fontFamily: 'Partial',
-    strictFontAsset: false,
-  });
-  try {
-    assert.equal(handle.fontEngine.fontAssetBacked, true);
-    assert.equal(handle.getStats().font.metricsSource, 'font-asset');
-    const err = captureMissingAdvance(
-      () => handle.fontEngine.metricsProvider.getAdvance({ family: 'Partial', sizePx: 20 }, 0x42),
-      'assembly strict=false is ignored and still fails closed',
+test('F-1 assembly: removed strictFontAsset fails closed at the assembly factory', () => {
+  for (const strictFontAsset of [false, true]) {
+    assert.throws(
+      () => createAssemblyFontAssetHandle({
+        fontAsset: PARTIAL_BYTES,
+        fontFamily: 'Partial',
+        strictFontAsset,
+      }),
+      (err) => err && err.name === 'AirAssemblyError'
+        && err.code === AIR_ASSEMBLY_ERROR.INVALID_OPTIONS
+        && err.details && err.details.reason === 'STRICT_FONT_ASSET_UNSUPPORTED'
+        && /strictFontAsset is no longer supported/.test(err.message),
+      `assembly rejects strictFontAsset:${strictFontAsset} with INVALID_OPTIONS`,
     );
-    assert.equal(err.codePoint, 0x42);
-  } finally {
-    closeAssemblyHandle(handle);
+  }
+});
+
+test('F-1 assembly: removed metricsProvider fails closed at the assembly factory', () => {
+  const customProvider = {
+    hasKerning: false,
+    getAdvance() {
+      return 7;
+    },
+    getKern() {
+      return 0;
+    },
+    getMetrics() {
+      return { unitsPerEm: 1000, ascent: 10, descent: 2, lineGap: 0 };
+    },
+  };
+  for (const options of [
+    { fontAsset: PARTIAL_BYTES, fontFamily: 'Partial', metricsProvider: customProvider },
+    { fontAsset: PARTIAL_BYTES, fontFamily: 'Partial', metricsProvider: customProvider, strictFontAsset: false },
+  ]) {
+    assert.throws(
+      () => createAssemblyFontAssetHandle(options),
+      (err) => err && err.name === 'AirAssemblyError'
+        && err.code === AIR_ASSEMBLY_ERROR.INVALID_OPTIONS
+        && err.details && err.details.reason === 'METRICS_PROVIDER_UNSUPPORTED'
+        && /metricsProvider is no longer supported/.test(err.message),
+      'assembly rejects explicit metricsProvider with INVALID_OPTIONS',
+    );
   }
 });
 

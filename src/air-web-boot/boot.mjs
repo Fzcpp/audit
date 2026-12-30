@@ -169,31 +169,30 @@
  * `options.allowCssTextCompile` and non-empty `options.cssTexts` fail closed
  * with `AIR_WEB_BOOT_INVALID_OPTIONS`.
  *
- * FontAsset metrics (Phase F F-2/F-3): `options.fontAsset` (FAF1 bytes /
- * ArrayBuffer / typed array, a decoded FontAsset object, or a
- * `{ family?, asset|fontAsset|bytes }` descriptor) and `options.fontAssets`
- * (the same values as a family -> asset map, Map, ordered array, or a single
- * asset) are forwarded to `createAir1RuntimeAssembly` under the same keys,
- * matching the `air-assembly` font-engine contract (`fontAsset` /
- * `fontAssets` / `fontAssetFamily` / `strictFontAsset`). `options.fontAssetFamily`
- * binds an explicit family to `fontAsset`; `options.strictFontAsset` (default
- * true in the font engine) is forwarded verbatim. `options.fontAssetUrl`
- * fetches one FAF1 asset through the boot resource loader before assembly
- * creation and forwards the bytes as `fontAsset`; `options.fontAssetsUrl`
- * fetches one FAF1 asset and forwards the bytes as a single-entry
- * `fontAssets` (family binding still comes from `fontAssetFamily`). The byte
- * and URL forms are mutually exclusive (`fontAsset` vs `fontAssetUrl`,
- * `fontAssets` vs `fontAssetsUrl`); the primary and multi forms may be
- * combined. An explicitly requested URL asset that fails to fetch or yields
- * no bytes fails closed with `AIR_WEB_BOOT_FONT_ASSET_LOAD_FAILED` (never a
- * silent fallback to shaper or 0.5em guessed metrics). Legacy raw-face/shaper
- * options (`shaperWasmBytes`, `shaper`, `fontBytes`, `fontFaces`,
- * `fontFamilies`, `metricsProvider`, `rasterizeGlyph`, `rasterizeMissingGlyphs`,
- * `legacyWasm`) are removed and fail closed with `AIR_WEB_BOOT_INVALID_OPTIONS`
- * — the baked FontAsset contract (plus the unified core) supersedes them. A
- * boot without FontAsset metrics still needs the unified core; otherwise init
- * fails closed with `SHAPER_REQUIRED` (the default real-assembly path boots the
- * unified core, M183).
+ * FontAsset metrics (Phase F F-2/F-3, sole metric authority since M273):
+ * `options.fontAsset` (FAF1 bytes / ArrayBuffer / typed array, a decoded FontAsset
+ * object, or a `{ family?, asset|fontAsset|bytes }` descriptor) and
+ * `options.fontAssets` (the same values as a family -> asset map, Map, ordered
+ * array, or a single asset) are forwarded to `createAir1RuntimeAssembly` under
+ * the same keys, matching the `air-assembly` font-engine contract (`fontAsset` /
+ * `fontAssets` / `fontAssetFamily`). `options.fontAssetFamily` binds an explicit
+ * family to `fontAsset`. `options.fontAssetUrl` fetches one FAF1 asset through
+ * the boot resource loader before assembly creation and forwards the bytes as
+ * `fontAsset`; `options.fontAssetsUrl` fetches one FAF1 asset and forwards the
+ * bytes as a single-entry `fontAssets` (family binding still comes from
+ * `fontAssetFamily`). The byte and URL forms are mutually exclusive
+ * (`fontAsset` vs `fontAssetUrl`, `fontAssets` vs `fontAssetsUrl`); the primary
+ * and multi forms may be combined. An explicitly requested URL asset that fails
+ * to fetch or yields no bytes fails closed with
+ * `AIR_WEB_BOOT_FONT_ASSET_LOAD_FAILED` (never a silent fallback to shaper or
+ * guessed metrics). Legacy raw-face/shaper/metric options (`shaperWasmBytes`,
+ * `shaper`, `fontBytes`, `fontFaces`, `fontFamilies`, `metricsProvider`,
+ * `strictFontAsset`, `rasterizeGlyph`, `rasterizeMissingGlyphs`, `legacyWasm`)
+ * are removed and fail closed with `AIR_WEB_BOOT_INVALID_OPTIONS` — the baked
+ * FontAsset contract (plus the unified core) supersedes them. A boot without
+ * FontAsset metrics still needs the unified core; otherwise init fails closed
+ * with `SHAPER_REQUIRED` (the default real-assembly path boots the unified
+ * core, M183).
  *
  * Document images and inline SVG resources (M566):
  *   - Right after the live VirtualDocument is built (before scripts run), boot attaches a
@@ -879,10 +878,12 @@ function validateFactoryInput(input) {
 
   // Phase F W3.2 final form: legacy raw-face/shaper/wasm option forwarding is
   // removed — the baked FontAsset contract (fontAsset/fontAssets) and the
-  // unified core supersede them. Passing any of these fails closed.
+  // unified core supersede them. M273 also deleted `strictFontAsset` (uncovered
+  // code points always throw FontAssetMissingAdvanceError; no relaxed mode).
+  // Passing any of these fails closed.
   const LEGACY_BOOT_OPTION_KEYS = [
     'shaperWasmBytes', 'shaper', 'fontBytes', 'fontFaces', 'fontFamilies',
-    'metricsProvider', 'rasterizeGlyph', 'rasterizeMissingGlyphs', 'legacyWasm',
+    'metricsProvider', 'strictFontAsset', 'rasterizeGlyph', 'rasterizeMissingGlyphs', 'legacyWasm',
   ];
   const passedLegacyKeys = LEGACY_BOOT_OPTION_KEYS.filter((key) => (
     (input[key] !== undefined && input[key] !== null)
@@ -1238,13 +1239,6 @@ function validateFactoryInput(input) {
     }
     fontAssetFamily = options.fontAssetFamily.trim();
   }
-  let strictFontAsset = null;
-  if (options.strictFontAsset !== undefined && options.strictFontAsset !== null) {
-    if (typeof options.strictFontAsset !== 'boolean') {
-      throw airWebBootError(CODES.INVALID_OPTIONS, 'createAirGameBoot: options.strictFontAsset must be a boolean');
-    }
-    strictFontAsset = options.strictFontAsset;
-  }
   let fontAssetUrl = null;
   if (options.fontAssetUrl !== undefined && options.fontAssetUrl !== null) {
     if (typeof options.fontAssetUrl !== 'string' || options.fontAssetUrl.trim() === '') {
@@ -1495,7 +1489,6 @@ function validateFactoryInput(input) {
     fontAsset,
     fontAssets,
     fontAssetFamily,
-    strictFontAsset,
     fontAssetUrl,
     fontAssetsUrl,
     scriptErrorsMode: scriptErrors === 'record' || options.allowScriptErrors === true ? 'record' : 'throw',
@@ -8038,12 +8031,12 @@ export function createAirGameBoot(input = {}) {
     // Phase F F-2: forward FontAsset metrics options verbatim (font-engine
     // contract). FAF1 bytes fetched from `fontAssetUrl` land in `fontAsset`;
     // bytes fetched from `fontAssetsUrl` land in `fontAssets` as a single
-    // asset (font-engine accepts a single asset). `fontAssetFamily` /
-    // `strictFontAsset` forward whenever explicitly supplied.
+    // asset (font-engine accepts a single asset). `fontAssetFamily` forwards
+    // whenever explicitly supplied; the removed `strictFontAsset` option was
+    // already rejected fail-closed at factory validation.
     if (resolvedFontAsset !== null) assemblyOptions.fontAsset = resolvedFontAsset;
     if (resolvedFontAssets !== null) assemblyOptions.fontAssets = resolvedFontAssets;
     if (cfg.fontAssetFamily !== null) assemblyOptions.fontAssetFamily = cfg.fontAssetFamily;
-    if (cfg.strictFontAsset !== null) assemblyOptions.strictFontAsset = cfg.strictFontAsset;
     if (cfg.viewportExplicit) {
       // Plain object viewports stay live across host resizes: air-assembly's
       // resolveViewportOption re-invokes function viewports on every read, so the runtime,
@@ -8088,7 +8081,7 @@ export function createAirGameBoot(input = {}) {
       'images', 'decodeImage',
       'resourceMap', 'externalTextures', 'layoutOptions', 'resolverOptions', 'rendererOptions',
       'atlasOptions', 'passThroughUnknownFamily', 'defaultFontSizePx',
-      'fontAsset', 'fontAssets', 'fontAssetFamily', 'strictFontAsset',
+      'fontAsset', 'fontAssets', 'fontAssetFamily',
       'defaultFontWeight', 'defaultFontStyle', 'faceIndex', 'bootPrewarmMs', 'packOptions',
       'maxTextureBytes', 'publishDiagnostics',
       // M132: render-plan kernel sources / resolver reach runtime deps through
