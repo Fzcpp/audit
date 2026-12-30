@@ -7,6 +7,10 @@
 //   CAP_ARENA_HANDOFF 0x1000).
 //   172 functions = core 2 + arena 7 + layout 44 + style 17 + render 55 +
 //   font 15 + hit 11 + svg 9 + anim 12; + 3 linker = 175 exports.
+// M257 rebuilt all three profiles deterministically against the M252 style
+// kernel (content/counter resolution + always-on validation; default-off
+// `content-info` feature not enabled in the core, style stays 17 under
+// `abi-v3`): no export drift (175 / 172 / ABI 3 / 0x1ffe).
 //
 // `tools/air-core-gate/core-gate.mjs` and `src/air-kernel-core/core-loader.mjs`
 // pin the same 175-export v3 surface, so the real-artifact gate evaluations
