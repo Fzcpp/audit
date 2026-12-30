@@ -1,7 +1,10 @@
 // M151: the render-plan StyleRecord v2 consumer must accept schema rev 1
 // records (strictly validated, fail-closed) instead of silently falling back
 // to the legacy v1 record. These tests fail if the rev1 acceptance path or the
-// v2 side-row consumption behind it regresses.
+// v2 side-row consumption behind it regresses. M369 adds schema rev 2: rev2
+// rows are accepted on the v2-only path (strict extras validation on words
+// 126/127), while the mixed v1-record+v2-words consistency path still accepts
+// only rev0/rev1 and falls back to the legacy record for rev2 words.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
@@ -15,12 +18,18 @@ import {
 import {
   STYLE_RECORD_V2_SCHEMA_REV,
   STYLE_RECORD_V2_SCHEMA_REV_V1,
+  STYLE_RECORD_V2_SCHEMA_REV_V2,
   STYLE_V2_ENUM,
   STYLE_V2_REV1_DISPLAY_OVERRIDE,
   STYLE_V2_REV1_TEXT_OVERFLOW,
   STYLE_V2_REV1_TRANSFORM_PCT,
   STYLE_V2_REV1_VERTICAL_ALIGN_UNIT,
   STYLE_V2_REV1_WORD,
+  STYLE_V2_REV2_BLEND,
+  STYLE_V2_REV2_FLAG,
+  STYLE_V2_REV2_ISOLATION,
+  STYLE_V2_REV2_OUTLINE_STYLE,
+  STYLE_V2_REV2_WORD,
   STYLE_V2_WORD,
   decodeStyleRecordV2Strict,
 } from '../../src/air-contracts/style-record-v2.mjs';
@@ -115,6 +124,15 @@ function rev1WordsFor(node, res, overrides = {}) {
   const transformRef = words[SIDE_TABLE_REF_WORD.transforms] >>> 0;
   const row = transformRef > 0 ? res.sideTablesV2.transforms[transformRef - 1] : null;
   words[STYLE_V2_REV1_WORD.TRANSFORM_PCT_FLAGS] = row ? transformPctFlagsFromRow(row) : 0;
+  for (const [index, value] of Object.entries(overrides)) {
+    words[Number(index)] = value >>> 0;
+  }
+  return words;
+}
+
+function rev2WordsFor(node, res, overrides = {}) {
+  const words = rev1WordsFor(node, res);
+  words[0] = STYLE_RECORD_V2_SCHEMA_REV_V2;
   for (const [index, value] of Object.entries(overrides)) {
     words[Number(index)] = value >>> 0;
   }
@@ -231,7 +249,7 @@ test('invalid rev1 / rev0 records fail closed to the legacy record', () => {
     mutate(words);
     badCases.push({ label, node: sourceNode, record: sourceRecord, words, extras });
   };
-  addCase('unsupported schema rev 2', card, record, (w) => { w[0] = 2; });
+  addCase('unsupported schema rev 3', card, record, (w) => { w[0] = 3; });
   addCase('rev1 reserved word 126 nonzero', card, record, (w) => { w[126] = 1; });
   addCase('rev1 reserved word 127 nonzero', card, record, (w) => { w[127] = 1; });
   addCase('rev1 displayOverride out of range', card, record, (w) => { w[120] = 22; });
@@ -338,6 +356,105 @@ test('rev1 textOverflow cross-check normalizes extras shapes like the consumer (
   }
 });
 
+test('M369 rev2 rows: v2-only path accepts schema rev 2 with strict extras validation; mixed v1+v2 path stays rev0/rev1', () => {
+  const { scene, res } = setup();
+  const card = scene.card;
+  const record = res.styles.get(card);
+  const rev2 = rev2WordsFor(card, res);
+  assert.equal(rev2[STYLE_V2_WORD.SCHEMA_REV], STYLE_RECORD_V2_SCHEMA_REV_V2);
+  assert.equal(
+    decodeStyleRecordV2Strict(rev2, { expectedTransformPctFlags: 0 }).schemaRev,
+    STYLE_RECORD_V2_SCHEMA_REV_V2,
+  );
+
+  // v2-only: rev2 accepted and keeps v2 meta; a zero-extras rev2 row equals rev1.
+  const rev1 = rev1WordsFor(card, res);
+  const v2OnlyRev2 = normalizeStyle(null, null, null, { styleRecordV2: rev2, sideTablesV2: res.sideTablesV2 });
+  const v2OnlyRev1 = normalizeStyle(null, null, null, { styleRecordV2: rev1, sideTablesV2: res.sideTablesV2 });
+  assert.equal(hasV2Meta(v2OnlyRev2), true, 'v2-only rev2 keeps v2 meta');
+  assert.deepEqual(v2OnlyRev2, v2OnlyRev1, 'zero-extras rev2 normalizes like rev1');
+
+  // Mixed v1 record + v2 words: the consistency validator only knows rev0/rev1,
+  // so rev2 words fall back to the legacy record (staged wiring).
+  const mixed = normalizeStyle(record, null, null, { styleRecordV2: rev2, sideTablesV2: res.sideTablesV2 });
+  assert.equal(hasV2Meta(mixed), false, 'mixed path falls back to legacy for rev2 words');
+  assert.deepEqual(mixed, normalizeStyle(record, null, null, null));
+
+  // Valid rev2 extras payload is accepted on the v2-only path and strict-decodes.
+  const flags = (
+    STYLE_V2_REV2_BLEND.multiply
+    | (STYLE_V2_REV2_ISOLATION.isolate << STYLE_V2_REV2_FLAG.ISOLATION_SHIFT)
+    | STYLE_V2_REV2_FLAG.SELECTION_STYLE_BIT
+    | (STYLE_V2_REV2_OUTLINE_STYLE.solid << STYLE_V2_REV2_FLAG.OUTLINE_STYLE_SHIFT)
+    | STYLE_V2_REV2_FLAG.OUTLINE_WIDTH_PRESENT_BIT
+  ) >>> 0;
+  const extrasRow = rev2WordsFor(card, res, {
+    [STYLE_V2_REV2_WORD.EXTRAS_FLAGS]: flags,
+    [STYLE_V2_REV2_WORD.EXTRAS_REF]: 0,
+  });
+  const decoded = decodeStyleRecordV2Strict(extrasRow);
+  assert.equal(decoded.schemaRev, STYLE_RECORD_V2_SCHEMA_REV_V2);
+  assert.equal(decoded.mixBlendModeKeyword, 'multiply');
+  assert.equal(decoded.isolationKeyword, 'isolate');
+  assert.equal(decoded.selectionStyle, true);
+  assert.equal(decoded.outlineStyleKeyword, 'solid');
+  assert.equal(decoded.outlineWidthPresent, true);
+  const extrasStyle = normalizeStyle(null, null, null, {
+    styleRecordV2: extrasRow,
+    sideTablesV2: res.sideTablesV2,
+  });
+  assert.equal(hasV2Meta(extrasStyle), true, 'rev2 extras row accepted on the v2-only path');
+
+  // Strict negatives: invalid rev2 flags/refs fail closed typed on the v2-only path.
+  const expectRev2Neg = (mutate, causeCode, field, label) => {
+    const words = rev2WordsFor(card, res);
+    mutate(words);
+    const err = expectV2Typed(
+      () => normalizeStyle(null, null, null, { styleRecordV2: words, sideTablesV2: res.sideTablesV2 }),
+      'INVALID_STYLE_RECORD_V2',
+      label,
+    );
+    assert.equal(err.causeCode, causeCode, `${label}: causeCode`);
+    assert.equal(err.field, field, `${label}: field`);
+  };
+  expectRev2Neg(
+    (w) => { w[STYLE_V2_REV2_WORD.EXTRAS_FLAGS] = 1 << 20; },
+    'InvalidExtrasFlags',
+    'extrasFlags',
+    'rev2 reserved extras flag bit',
+  );
+  expectRev2Neg(
+    (w) => { w[STYLE_V2_REV2_WORD.EXTRAS_FLAGS] = 17; },
+    'InvalidEnum',
+    'mixBlendMode',
+    'rev2 mixBlendMode 17',
+  );
+  expectRev2Neg(
+    (w) => { w[STYLE_V2_REV2_WORD.EXTRAS_FLAGS] = 2 << STYLE_V2_REV2_FLAG.ISOLATION_SHIFT; },
+    'InvalidEnum',
+    'isolation',
+    'rev2 isolation 2',
+  );
+  expectRev2Neg(
+    (w) => { w[STYLE_V2_REV2_WORD.EXTRAS_FLAGS] = 10 << STYLE_V2_REV2_FLAG.OUTLINE_STYLE_SHIFT; },
+    'InvalidEnum',
+    'outlineStyle',
+    'rev2 outlineStyle 10',
+  );
+  expectRev2Neg(
+    (w) => { w[STYLE_V2_REV2_WORD.EXTRAS_FLAGS] = STYLE_V2_REV2_FLAG.TEXT_GRADIENT_BIT; },
+    'ExtrasRefMismatch',
+    'textGradient',
+    'rev2 textGradient presence without ref',
+  );
+  expectRev2Neg(
+    (w) => { w[STYLE_V2_REV2_WORD.EXTRAS_REF] = 1; },
+    'ExtrasRefMismatch',
+    'textGradient',
+    'rev2 textGradient ref without presence bit',
+  );
+});
+
 function expectV2Typed(fn, code, label) {
   let error = null;
   try {
@@ -425,7 +542,7 @@ test('M308 v2-only rev1 (record=null): displayOverride/textOverflow/side rows de
   assert.equal(v2Shadows[0].extra[0], 4, 'shadow blur from the v2 shadows row');
 });
 
-test('M308 v2-only rev1 invalid rows fail closed typed (no legacy/default fallback)', () => {
+test('M308 v2-only rev0/rev1/rev2 invalid rows fail closed typed (no legacy/default fallback)', () => {
   const { scene, res } = setup();
   const card = scene.card;
   const pct = scene.pct;
@@ -433,10 +550,13 @@ test('M308 v2-only rev1 invalid rows fail closed typed (no legacy/default fallba
   const tables = res.sideTablesV2;
   const run = (words) => normalizeStyle(null, null, null, { styleRecordV2: words, sideTablesV2: tables });
 
+  // Valid rev2 control: a schema rev 2 row is accepted on the v2-only path.
+  assert.equal(hasV2Meta(run(rev2WordsFor(card, res))), true, 'valid rev2 row accepted');
+
   let err = expectV2Typed(
-    () => run((() => { const w = new Uint32Array(validCard); w[0] = 2; return w; })()),
+    () => run((() => { const w = new Uint32Array(validCard); w[0] = 3; return w; })()),
     'INVALID_STYLE_RECORD_V2',
-    'unsupported rev',
+    'unsupported rev 3',
   );
   assert.equal(err.causeCode, 'UnsupportedSchemaRev');
   err = expectV2Typed(
@@ -479,10 +599,10 @@ test('M308 v2-only rev1 invalid rows fail closed typed (no legacy/default fallba
   expectV2Typed(
     () => {
       const w = new Uint32Array(validCard);
-      w[0] = 2;
+      w[0] = 3;
       return normalizeStyle(w, null, null, { words: w, tables });
     },
     'INVALID_STYLE_RECORD_V2',
-    'raw-row unsupported rev',
+    'raw-row unsupported rev 3',
   );
 });
