@@ -14,13 +14,73 @@ import { readFileSync } from 'node:fs';
 
 import { RENDER_KIND } from '../../src/air-contracts/index.mjs';
 import { createAirRuntime } from '../../src/air-runtime/runtime.mjs';
-import { createTransitionRegistryOracle as createTransitionRegistry } from '../../src/air-runtime/render-plan.mjs';
+import {
+  createTransitionRegistryOracle as createTransitionRegistry,
+  getAnimKernelAdapter,
+  setAnimKernelAdapter,
+} from '../../src/air-runtime/render-plan.mjs';
+import { createAnimKernelAdapter } from '../../src/air-runtime/anim-kernel-adapter.mjs';
+import { loadCoreWasm } from '../../src/air-kernel-core/core-loader.mjs';
 import { createAir1RuntimeAssembly } from '../../src/air-assembly/assembly.mjs';
 
+// M228/M273/M287: the assembly no longer compiles CSS text at runtime and no
+// longer falls back to the deleted 0.5em metrics heuristic. Tests bake their
+// stylesheets offline into the APR1 rule table and supply a baked FAF1
+// FontAsset (0.5em advances) covering the code points in their markup. Loaded
+// with dynamic import() so the air-runtime test static import allowlist (node:
+// and ../../src/<module>/ specifiers) stays untouched.
+const { bakeCssTextsToPrecompiledTable } = await import('../../tools/air-compiler/bake-rules.mjs');
+const { encodeFontAsset } = await import('../../src/air-font/font-asset.mjs');
+
 const VIEWPORT = { width: 400, height: 200, dpr: 1 };
-const WASM = new Uint8Array(readFileSync(
-  new URL('../../crates/audit-font-shaper/dist/audit_font_shaper.wasm', import.meta.url),
+const CORE_WASM_BYTES = new Uint8Array(readFileSync(
+  new URL('../../crates/audit-core/dist-v3/audit_core.wasm', import.meta.url),
 ));
+let cachedCore = null;
+function loadRealCore() {
+  if (cachedCore === null) cachedCore = loadCoreWasm({ wasmBytes: CORE_WASM_BYTES, abi: 3 });
+  return cachedCore;
+}
+
+const TEST_FONT_ASSET_CACHE = new Map();
+function testFontAssetFor(sources) {
+  const seen = new Set();
+  for (let cp = 0x20; cp <= 0x7e; cp += 1) seen.add(cp);
+  const addString = (value) => {
+    if (typeof value !== 'string') return;
+    for (const ch of value) {
+      const cp = ch.codePointAt(0);
+      if (!Number.isInteger(cp) || cp < 0x20 || (cp >= 0xd800 && cp <= 0xdfff)) continue;
+      seen.add(cp);
+    }
+  };
+  for (const source of sources) {
+    if (Array.isArray(source)) {
+      for (const item of source) addString(item);
+    } else {
+      addString(source);
+    }
+  }
+  const codePoints = Array.from(seen).sort((a, b) => a - b);
+  const key = codePoints.join(',');
+  let bytes = TEST_FONT_ASSET_CACHE.get(key);
+  if (!bytes) {
+    bytes = encodeFontAsset({
+      version: 2,
+      unitsPerEm: 1000,
+      fontSizePx: 1000,
+      ascenderUnits: 800,
+      descenderUnits: 200,
+      lineGapUnits: 0,
+      faceIndex: 0,
+      fontHash: 0x05ec1735,
+      codePoints,
+      advancesUnits: codePoints.map(() => 500),
+    });
+    TEST_FONT_ASSET_CACHE.set(key, bytes);
+  }
+  return bytes;
+}
 
 // Self-contained minimal WebGL2 mock (the air-runtime source-scan gate restricts
 // test imports to node: and ../../src/<module>/ specifiers). Records instanced draws
@@ -332,11 +392,13 @@ function buildAssembly(options = {}) {
     gl,
     viewport: options.viewport || { ...VIEWPORT },
   });
+  const html = options.html === undefined ? '' : options.html;
+  const cssTexts = Array.isArray(options.cssTexts) ? options.cssTexts : [];
   const handle = createAir1RuntimeAssembly({
     platform,
-    shaperWasmBytes: WASM,
-    html: options.html === undefined ? '' : options.html,
-    cssTexts: options.cssTexts,
+    html,
+    precompiledRules: bakeCssTextsToPrecompiledTable(cssTexts).table,
+    fontAsset: testFontAssetFor([html, cssTexts]),
   });
   const plans = [];
   const originalDrawPlan = handle.renderer.drawPlan;
@@ -829,14 +891,22 @@ test('real assembly: setRules and resolver.invalidate bump the version and rebui
 });
 
 test('real assembly: idle transition sampling reuses, running transition frames rebuild until settle', async () => {
-  const { handle, plans } = buildAssembly({
-    html: '<div id="box" class="box">Hi</div>',
-    cssTexts: [
-      '.box { width:120px; height:40px; background-color:#ff0000; transition: background-color 200ms linear; }',
-      '.box.alert { background-color:#00ff00; }',
-    ],
-  });
+  // M225 production transition sampling runs through the unified core animation
+  // kernel; runtime.mjs does not forward animKernel, so this real-assembly test
+  // binds the shared module-level adapter (dist-v3 core, ABI 3).
+  const previousAdapter = getAnimKernelAdapter();
+  setAnimKernelAdapter(createAnimKernelAdapter({ core: loadRealCore() }));
+  let handle = null;
   try {
+    const built = buildAssembly({
+      html: '<div id="box" class="box">Hi</div>',
+      cssTexts: [
+        '.box { width:120px; height:40px; background-color:#ff0000; transition: background-color 200ms linear; }',
+        '.box.alert { background-color:#00ff00; }',
+      ],
+    });
+    handle = built.handle;
+    const { plans } = built;
     assert.equal((await handle.ready).ok, true);
     assert.equal(handle.renderFrame(0).rendered, true);
     let stats = handle.runtime.getStats();
@@ -883,7 +953,8 @@ test('real assembly: idle transition sampling reuses, running transition frames 
     assert.equal(stats.planReuses, 3);
     assert.deepEqual(primaryBackgroundOf(plans.at(-1).input).color, [0, 1, 0, 1]);
   } finally {
-    closeHandle(handle);
+    if (handle !== null) closeHandle(handle);
+    setAnimKernelAdapter(previousAdapter);
   }
 });
 

@@ -23,6 +23,56 @@ const WASM_BYTES = new Uint8Array(
   fs.readFileSync(new URL('../../crates/audit-font-shaper/dist/audit_font_shaper.wasm', import.meta.url)),
 );
 
+// M228/M273/M287: the assembly no longer compiles CSS text at runtime and no
+// longer falls back to the deleted 0.5em metrics heuristic. Tests bake their
+// stylesheets offline into the APR1 rule table and supply a baked FAF1
+// FontAsset (0.5em advances, mirroring the legacy geometry) covering the code
+// points in their markup. Loaded with dynamic import() so the air-runtime test
+// static import allowlist (node: and ../../src/<module>/ specifiers) stays
+// untouched.
+const { bakeCssTextsToPrecompiledTable } = await import('../../tools/air-compiler/bake-rules.mjs');
+const { encodeFontAsset } = await import('../../src/air-font/font-asset.mjs');
+
+const TEST_FONT_ASSET_CACHE = new Map();
+function testFontAssetFor(sources) {
+  const seen = new Set();
+  for (let cp = 0x20; cp <= 0x7e; cp += 1) seen.add(cp);
+  const addString = (value) => {
+    if (typeof value !== 'string') return;
+    for (const ch of value) {
+      const cp = ch.codePointAt(0);
+      if (!Number.isInteger(cp) || cp < 0x20 || (cp >= 0xd800 && cp <= 0xdfff)) continue;
+      seen.add(cp);
+    }
+  };
+  for (const source of sources) {
+    if (Array.isArray(source)) {
+      for (const item of source) addString(item);
+    } else {
+      addString(source);
+    }
+  }
+  const codePoints = Array.from(seen).sort((a, b) => a - b);
+  const key = codePoints.join(',');
+  let bytes = TEST_FONT_ASSET_CACHE.get(key);
+  if (!bytes) {
+    bytes = encodeFontAsset({
+      version: 2,
+      unitsPerEm: 1000,
+      fontSizePx: 1000,
+      ascenderUnits: 800,
+      descenderUnits: 200,
+      lineGapUnits: 0,
+      faceIndex: 0,
+      fontHash: 0x05ec1735,
+      codePoints,
+      advancesUnits: codePoints.map(() => 500),
+    });
+    TEST_FONT_ASSET_CACHE.set(key, bytes);
+  }
+  return bytes;
+}
+
 // Base stylesheet: class/type/descendant selectors only (no sibling combinators,
 // no :has, no pseudo-elements) so resolver.expandDirty has zero fanout and
 // paint-only inline style changes can be proven layout-neutral.
@@ -187,11 +237,13 @@ async function createRig(options = {}) {
   const viewportRef = { ...(options.viewport || DEFAULT_VIEWPORT) };
   const { platform, platformState } = createPlatform(viewportRef);
   const cssTexts = options.cssTexts || [BASE_CSS];
+  const html = options.html === undefined ? buildListHtml() : options.html;
   const assemblyOptions = {
     platform,
     shaperWasmBytes: WASM_BYTES,
-    html: options.html === undefined ? buildListHtml() : options.html,
-    cssTexts,
+    html,
+    precompiledRules: bakeCssTextsToPrecompiledTable(cssTexts).table,
+    fontAsset: testFontAssetFor([html, cssTexts]),
   };
   if (options.pinViewport !== false) assemblyOptions.viewport = { ...viewportRef };
   const handle = createAir1RuntimeAssembly(assemblyOptions);

@@ -17,11 +17,18 @@
 import '../air-layout/wasm-default.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
 
 import { RENDER_KIND } from '../../src/air-contracts/index.mjs';
 import { createAirRuntime } from '../../src/air-runtime/runtime.mjs';
 import { createAir1RuntimeAssembly } from '../../src/air-assembly/assembly.mjs';
+
+// M228/M273/M287: the assembly requires baked APR1 precompiled rules and a
+// baked FAF1 FontAsset (no runtime CSS compilation, no metricsProvider, no
+// 0.5em fallback). The offline baker and codec live under tools/ / air-font;
+// dynamic import() keeps the air-runtime test static import allowlist (node:
+// and ../../src/<module>/) untouched, matching precompiled-boot-wiring.test.mjs.
+const { bakeCssTextsToPrecompiledTable } = await import('../../tools/air-compiler/bake-rules.mjs');
+const { encodeFontAsset } = await import('../../src/air-font/font-asset.mjs');
 
 const TAG_TAIL = '就消掉。地形会越来越陡，你能爬到第几层？';
 const PREFIX = '就消掉。地形会越来越陡，你能爬到第几';
@@ -306,17 +313,14 @@ test('M1441 multi-line box without per-line text keeps the legacy container-widt
 });
 
 // ---------------------------------------------------------------------------
-// Real createAir1RuntimeAssembly end-to-end (mock GL + fixture TTF)
+// Real createAir1RuntimeAssembly end-to-end (mock GL + baked FontAsset)
 //
 // The air-runtime source-scan gate restricts test imports to node: and
-// ../../src/<module>/ specifiers, so the mock GL / platform / TTF fixture
-// builders are inlined here (same shapes as air-assembly/helpers.mjs).
+// ../../src/<module>/ specifiers, so the mock GL / platform builders are
+// inlined here (same shapes as air-assembly/helpers.mjs).
 // ---------------------------------------------------------------------------
 
 const VIEWPORT = { width: 1000, height: 900, dpr: 1 };
-const WASM = new Uint8Array(readFileSync(
-  new URL('../../crates/audit-font-shaper/dist/audit_font_shaper.wasm', import.meta.url),
-));
 
 function createMockGL2() {
   const state = {
@@ -516,112 +520,6 @@ function createFakePlatform(options = {}) {
   };
 }
 
-function buildTestTtf({
-  unitsPerEm = 1000,
-  codePoints = [65, 86, 0x4e00],
-  advances = [600, 620, 1000],
-  ascent = 800,
-  descent = -200,
-} = {}) {
-  const pushU16 = (arr, v) => { arr.push((v >>> 8) & 0xff, v & 0xff); };
-  const pushI16 = (arr, v) => pushU16(arr, v < 0 ? v + 0x10000 : v);
-  const pushU32 = (arr, v) => {
-    arr.push((v >>> 24) & 0xff, (v >>> 16) & 0xff, (v >>> 8) & 0xff, v & 0xff);
-  };
-  const bytesOf = (fn) => { const out = []; fn(out); return Uint8Array.from(out); };
-  const glyphs = codePoints
-    .map((cp, index) => ({ cp, adv: advances[index] !== undefined ? Number(advances[index]) : 600 }))
-    .sort((a, b) => a.cp - b.cp);
-  const glyphCount = glyphs.length;
-  const segCount = glyphCount + 1;
-  let pow = 1;
-  let entrySelector = 0;
-  while (pow * 2 <= segCount) { pow *= 2; entrySelector += 1; }
-  const searchRange = pow * 2;
-  const rangeShift = segCount * 2 - searchRange;
-  const cmapLength = 16 + 8 * segCount;
-  const cmap = bytesOf((b) => {
-    pushU16(b, 0); pushU16(b, 2);
-    pushU16(b, 3); pushU16(b, 1); pushU32(b, 20);
-    pushU16(b, 0); pushU16(b, 3); pushU32(b, 20);
-    pushU16(b, 4); pushU16(b, cmapLength); pushU16(b, 0);
-    pushU16(b, segCount * 2); pushU16(b, searchRange); pushU16(b, entrySelector); pushU16(b, rangeShift);
-    for (const g of glyphs) pushU16(b, g.cp);
-    pushU16(b, 0xffff);
-    pushU16(b, 0);
-    for (const g of glyphs) pushU16(b, g.cp);
-    pushU16(b, 0xffff);
-    for (let i = 0; i < glyphCount; i += 1) pushI16(b, (i + 1) - glyphs[i].cp);
-    pushI16(b, 1);
-    for (let i = 0; i < segCount; i += 1) pushU16(b, 0);
-  });
-  const head = bytesOf((b) => {
-    pushU32(b, 0x00010000); pushU32(b, 0x00010000); pushU32(b, 0); pushU32(b, 0x5f0f3cf5);
-    pushU16(b, 0x0003); pushU16(b, unitsPerEm);
-    pushU32(b, 0); pushU32(b, 0); pushU32(b, 0); pushU32(b, 0);
-    pushI16(b, 0); pushI16(b, -200); pushI16(b, 1000); pushI16(b, 800);
-    pushU16(b, 0); pushU16(b, 8); pushI16(b, 2); pushI16(b, 0); pushI16(b, 0);
-  });
-  const hhea = bytesOf((b) => {
-    pushU32(b, 0x00010000);
-    pushI16(b, ascent); pushI16(b, descent); pushI16(b, 0);
-    pushU16(b, 1000); pushI16(b, 0); pushI16(b, 0); pushI16(b, 1000);
-    pushI16(b, 1); pushI16(b, 0); pushI16(b, 0);
-    for (let i = 0; i < 4; i += 1) pushI16(b, 0);
-    pushI16(b, 0); pushU16(b, glyphCount + 1);
-  });
-  const maxp = bytesOf((b) => {
-    pushU32(b, 0x00010000); pushU16(b, glyphCount + 1);
-    for (let i = 0; i < 13; i += 1) pushU16(b, 0);
-  });
-  const hmtx = bytesOf((b) => {
-    pushU16(b, 500); pushI16(b, 0);
-    for (const g of glyphs) { pushU16(b, g.adv); pushI16(b, 0); }
-  });
-  const loca = bytesOf((b) => {
-    for (let i = 0; i <= glyphCount + 1; i += 1) pushU16(b, 0);
-  });
-  const kern = bytesOf((b) => {
-    if (glyphCount >= 2) {
-      pushU16(b, 0); pushU16(b, 1);
-      pushU16(b, 0); pushU16(b, 26); pushU16(b, 1);
-      pushU16(b, 2); pushU16(b, 12); pushU16(b, 1); pushU16(b, 0);
-      pushU16(b, 1); pushU16(b, 2); pushI16(b, -50);
-      pushU16(b, 2); pushU16(b, 1); pushI16(b, -30);
-    } else {
-      pushU16(b, 0); pushU16(b, 0);
-    }
-  });
-  const tables = [
-    ['cmap', cmap], ['glyf', new Uint8Array(0)], ['head', head], ['hhea', hhea],
-    ['hmtx', hmtx], ['loca', loca], ['maxp', maxp], ['kern', kern],
-  ].sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
-  const numTables = tables.length;
-  const headerSize = 12 + numTables * 16;
-  let total = headerSize;
-  const offsets = [];
-  for (const [, data] of tables) {
-    const aligned = (data.byteLength + 3) & ~3;
-    offsets.push(total);
-    total += aligned;
-  }
-  const out = new Uint8Array(total);
-  const dv = new DataView(out.buffer);
-  dv.setUint32(0, 0x00010000, false);
-  dv.setUint16(4, numTables, false);
-  dv.setUint16(6, 64, false);
-  dv.setUint16(8, 0, false);
-  dv.setUint16(10, 0, false);
-  tables.forEach(([tag, data], i) => {
-    const rec = 12 + i * 16;
-    for (let k = 0; k < 4; k += 1) out[rec + k] = tag.charCodeAt(k);
-    dv.setUint32(rec + 8, offsets[i], false);
-    dv.setUint32(rec + 12, data.byteLength, false);
-    out.set(data, offsets[i]);
-  });
-  return out;
-}
-
 const SHEEP_TAGLINE_TEXT = '把叠成小山的图案搬进卡槽，三张一样就消掉。地形会越来越陡，你能爬到第几层？';
 const TAGLINE_CPS = [...new Set([...SHEEP_TAGLINE_TEXT].map((ch) => ch.codePointAt(0)))];
 const SHEEP_HTML = '<section class="screen menu-screen"><div class="menu-card">'
@@ -636,16 +534,31 @@ const SHEEP_CSS = [
   '.tagline { color: #a8bdb2; margin: 0 auto 20px; max-width: 540px; line-height: 1.65; }',
   '.tagline b { color: #a6e15c; }',
 ];
+const SHEEP_RULES = bakeCssTextsToPrecompiledTable(SHEEP_CSS).table;
+// Real metrics for the tagline text: 1000-unit advances at 1000 upem (15px at
+// font-size 15px), ascent 800 / descent 200, line gap 0 — the same values the
+// previous fixture TTF carried, now as a baked FAF1 v2 FontAsset.
+const SHEEP_FONT_ASSET = encodeFontAsset({
+  version: 2,
+  unitsPerEm: 1000,
+  fontSizePx: 1000,
+  ascenderUnits: 800,
+  descenderUnits: 200,
+  lineGapUnits: 0,
+  faceIndex: 0,
+  fontHash: 0x05ec1735,
+  codePoints: TAGLINE_CPS,
+  advancesUnits: TAGLINE_CPS.map(() => 1000),
+});
 
 test('M1441 real assembly sheep .tagline paints tail glyphs on two rows at settled frames with per-char UVs', async () => {
   const gl = createMockGL2();
   const platform = createFakePlatform({ gl, viewport: { width: 1000, height: 900, dpr: 1 } });
   const handle = createAir1RuntimeAssembly({
     platform,
-    shaperWasmBytes: WASM,
-    fontBytes: buildTestTtf({ codePoints: TAGLINE_CPS, advances: TAGLINE_CPS.map(() => 1000) }),
     html: SHEEP_HTML,
-    cssTexts: SHEEP_CSS,
+    precompiledRules: SHEEP_RULES,
+    fontAsset: SHEEP_FONT_ASSET,
   });
   const plans = [];
   const originalDrawPlan = handle.renderer.drawPlan;
@@ -734,10 +647,9 @@ test('M1441 real assembly keeps single-line sibling runs at their settled positi
   const platform = createFakePlatform({ gl, viewport: { width: 1000, height: 900, dpr: 1 } });
   const handle = createAir1RuntimeAssembly({
     platform,
-    shaperWasmBytes: WASM,
-    fontBytes: buildTestTtf({ codePoints: TAGLINE_CPS, advances: TAGLINE_CPS.map(() => 1000) }),
     html: SHEEP_HTML,
-    cssTexts: SHEEP_CSS,
+    precompiledRules: SHEEP_RULES,
+    fontAsset: SHEEP_FONT_ASSET,
   });
   const plans = [];
   const originalDrawPlan = handle.renderer.drawPlan;
