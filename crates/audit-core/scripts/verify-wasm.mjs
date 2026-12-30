@@ -383,6 +383,112 @@ export const EXPECTED_FUNCTION_EXPORTS_V4 = Object.freeze([
   ...ANIM_FUNCTION_EXPORTS,
 ]);
 
+// ---------------------------------------------------------------------------
+// Core ABI v5 expected surface (M396). One aggregated profile enabling every
+// default-off kernel feature slice on top of v4:
+//   render 82 = 73 v4 + 4 S2f abi-v6 (air_render_set_context +
+//     air_render_bg_layer_info_count/_ptr/_stride_floats) + 3 S2i Stage B
+//     abi-v7 (air_render_item_instance_range_count/_ptr/_stride_u32) + 2
+//     GEOM-1 clip abi-v8 (air_render_clip_refbox_stride_u32,
+//     air_render_set_clip_refbox);
+//   layout 49 = 44 v3 + 5 text-layout-v1 (air_layout_text_*);
+//   style 28 = 20 v4 + 8 selector-parse (air_style_selector_*);
+//   svg 15 = 9 + 6 svg-query (air_svg_query_*);
+//   font 18 = 15 + 3 atlas-plan (fs_atlas_plan*).
+// Exact single surface (no optional group): 224 function exports = core 2 +
+// arena 7 + layout 49 + style 28 + render 82 + font 18 + hit 11 + svg 15 +
+// anim 12; plus memory / __data_end / __heap_base = 227 exports.
+// Capability mask 0x3ffffe (bits 1..21): bit 15 CAP_RENDER_S2F_CONTEXT
+// 0x8000, bit 16 CAP_RENDER_S2I_INSTANCE_RANGE 0x10000, bit 17
+// CAP_RENDER_GEOM_CLIP 0x20000, bit 18 CAP_LAYOUT_TEXT 0x40000, bit 19
+// CAP_STYLE_SELECTOR_PARSE 0x80000, bit 20 CAP_SVG_QUERY 0x100000, bit 21
+// CAP_FONT_ATLAS_PLAN 0x200000. NAMESPACE_CAPABILITIES stays 0x71e (all
+// seven new bits are feature bits, not namespace bits). Namespace ABI
+// versions stay layout 2, style 1, render 3, hit/svg/anim 1, arena handoff 1;
+// the additive v5 slices carry their own slice version exports
+// (air_layout_text_abi_version / air_style_selector_abi_version /
+// air_svg_query_abi_version = 1).
+// ---------------------------------------------------------------------------
+export const CAP_RENDER_S2F_CONTEXT = 0x8000;
+export const CAP_RENDER_S2I_INSTANCE_RANGE = 0x10000;
+export const CAP_RENDER_GEOM_CLIP = 0x20000;
+export const CAP_LAYOUT_TEXT = 0x40000;
+export const CAP_STYLE_SELECTOR_PARSE = 0x80000;
+export const CAP_SVG_QUERY = 0x100000;
+export const CAP_FONT_ATLAS_PLAN = 0x200000;
+export const KNOWN_CAPABILITIES_V5 = 0x3ffffe;
+export const EXPECTED_CAPABILITIES_V5 = KNOWN_CAPABILITIES_V5;
+export const EXPECTED_ABI_VERSION_V5 = 5;
+
+// 5 additive layout text-layout exports (layout `text-layout-v1`, M389).
+export const LAYOUT_FUNCTION_EXPORTS_V5 = Object.freeze([
+  ...LAYOUT_FUNCTION_EXPORTS_V3,
+  'air_layout_text_abi_version',
+  'air_layout_text_break_opportunities',
+  'air_layout_text_cluster_boundaries',
+  'air_layout_text_kinsoku_intervals',
+  'air_layout_text_measure',
+].sort());
+
+// 8 additive style selector-parse exports (style `selector-parse`, M392).
+export const STYLE_FUNCTION_EXPORTS_V5 = Object.freeze([
+  ...STYLE_FUNCTION_EXPORTS_V4,
+  'air_style_selector_abi_version',
+  'air_style_selector_error_code',
+  'air_style_selector_error_message_len',
+  'air_style_selector_error_message_ptr',
+  'air_style_selector_error_position',
+  'air_style_selector_parse',
+  'air_style_selector_program_len',
+  'air_style_selector_program_ptr',
+].sort());
+
+// 9 additive render exports: 4 S2f abi-v6 + 3 S2i Stage B abi-v7 + 2 GEOM-1
+// clip abi-v8.
+export const RENDER_FUNCTION_EXPORTS_V5 = Object.freeze([
+  ...RENDER_FUNCTION_EXPORTS_V4,
+  'air_render_bg_layer_info_count',
+  'air_render_bg_layer_info_ptr',
+  'air_render_bg_layer_info_stride_floats',
+  'air_render_clip_refbox_stride_u32',
+  'air_render_item_instance_range_count',
+  'air_render_item_instance_range_ptr',
+  'air_render_item_instance_range_stride_u32',
+  'air_render_set_clip_refbox',
+  'air_render_set_context',
+].sort());
+
+// 6 additive SVG query exports (svg `svg-query`, M393).
+export const SVG_FUNCTION_EXPORTS_V5 = Object.freeze([
+  ...SVG_FUNCTION_EXPORTS,
+  'air_svg_query_abi_version',
+  'air_svg_query_input_ensure',
+  'air_svg_query_last_status',
+  'air_svg_query_output_len',
+  'air_svg_query_output_ptr',
+  'air_svg_query_run',
+].sort());
+
+// 3 additive font-shaper atlas-plan exports (font `atlas-plan`, M395).
+export const FONT_FUNCTION_EXPORTS_V5 = Object.freeze([
+  ...FONT_FUNCTION_EXPORTS,
+  'fs_atlas_plan',
+  'fs_atlas_plan_output_len',
+  'fs_atlas_plan_output_ptr',
+].sort());
+
+export const EXPECTED_FUNCTION_EXPORTS_V5 = Object.freeze([
+  ...CORE_FUNCTION_EXPORTS,
+  ...ARENA_FUNCTION_EXPORTS,
+  ...LAYOUT_FUNCTION_EXPORTS_V5,
+  ...STYLE_FUNCTION_EXPORTS_V5,
+  ...RENDER_FUNCTION_EXPORTS_V5,
+  ...FONT_FUNCTION_EXPORTS_V5,
+  ...HIT_FUNCTION_EXPORTS,
+  ...SVG_FUNCTION_EXPORTS_V5,
+  ...ANIM_FUNCTION_EXPORTS,
+]);
+
 export const ABI_PROFILES = Object.freeze({
   1: Object.freeze({
     abi: 1,
@@ -432,12 +538,24 @@ export const ABI_PROFILES = Object.freeze({
     functionCountWithOptional: EXPECTED_FUNCTION_EXPORTS_V4.length,
     exportCountWithOptional: EXPECTED_FUNCTION_EXPORTS_V4.length + REQUIRED_LINKER_EXPORTS.length,
   }),
+  5: Object.freeze({
+    abi: 5,
+    abiVersion: EXPECTED_ABI_VERSION_V5,
+    capabilities: EXPECTED_CAPABILITIES_V5,
+    knownCapabilities: KNOWN_CAPABILITIES_V5,
+    functionExports: EXPECTED_FUNCTION_EXPORTS_V5,
+    functionCount: EXPECTED_FUNCTION_EXPORTS_V5.length,
+    exportCount: EXPECTED_FUNCTION_EXPORTS_V5.length + REQUIRED_LINKER_EXPORTS.length,
+    optionalFunctionExports: Object.freeze([]),
+    functionCountWithOptional: EXPECTED_FUNCTION_EXPORTS_V5.length,
+    exportCountWithOptional: EXPECTED_FUNCTION_EXPORTS_V5.length + REQUIRED_LINKER_EXPORTS.length,
+  }),
 });
 
 export function resolveAbiProfile(abi) {
   const key = abi === undefined || abi === null ? 1 : abi;
-  if (key !== 1 && key !== 2 && key !== 3 && key !== 4) {
-    throw new Error(`unsupported core ABI profile ${String(abi)} (expected 1, 2, 3 or 4)`);
+  if (key !== 1 && key !== 2 && key !== 3 && key !== 4 && key !== 5) {
+    throw new Error(`unsupported core ABI profile ${String(abi)} (expected 1, 2, 3, 4 or 5)`);
   }
   return ABI_PROFILES[key];
 }
@@ -679,6 +797,7 @@ const DEFAULT_DIST_V1 = path.resolve(HERE, '..', 'dist', 'audit_core.wasm');
 const DEFAULT_DIST_V2 = path.resolve(HERE, '..', 'dist-v2', 'audit_core.wasm');
 const DEFAULT_DIST_V3 = path.resolve(HERE, '..', 'dist-v3', 'audit_core.wasm');
 const DEFAULT_DIST_V4 = path.resolve(HERE, '..', 'dist-v4', 'audit_core.wasm');
+const DEFAULT_DIST_V5 = path.resolve(HERE, '..', 'dist-v5', 'audit_core.wasm');
 export const DEFAULT_DIST = DEFAULT_DIST_V1;
 
 export function parseVerifyArgs(argv) {
@@ -691,8 +810,8 @@ export function parseVerifyArgs(argv) {
       if (abiExplicit) throw new Error('--abi 重复指定');
       abiExplicit = true;
       const value = arg === '--abi' ? argv[++i] : arg.slice('--abi='.length);
-      if (value !== '1' && value !== '2' && value !== '3' && value !== '4') {
-        throw new Error(`--abi 必须是 1、2、3 或 4，收到：${String(value)}`);
+      if (value !== '1' && value !== '2' && value !== '3' && value !== '4' && value !== '5') {
+        throw new Error(`--abi 必须是 1、2、3、4 或 5，收到：${String(value)}`);
       }
       args.abi = Number(value);
       continue;
@@ -702,13 +821,15 @@ export function parseVerifyArgs(argv) {
     args.input = arg;
   }
   if (args.input === null) {
-    args.input = args.abi === 4
-      ? DEFAULT_DIST_V4
-      : args.abi === 3
-        ? DEFAULT_DIST_V3
-        : args.abi === 2
-          ? DEFAULT_DIST_V2
-          : DEFAULT_DIST_V1;
+    args.input = args.abi === 5
+      ? DEFAULT_DIST_V5
+      : args.abi === 4
+        ? DEFAULT_DIST_V4
+        : args.abi === 3
+          ? DEFAULT_DIST_V3
+          : args.abi === 2
+            ? DEFAULT_DIST_V2
+            : DEFAULT_DIST_V1;
   }
   return args;
 }
@@ -717,7 +838,7 @@ if (process.argv[1] && pathToFileURL(path.resolve(process.argv[1])).href === imp
   try {
     const args = parseVerifyArgs(process.argv.slice(2));
     if (args.help) {
-      console.log('Usage: node crates/audit-core/scripts/verify-wasm.mjs [--abi 1|2|3|4] [<core.wasm>]');
+      console.log('Usage: node crates/audit-core/scripts/verify-wasm.mjs [--abi 1|2|3|4|5] [<core.wasm>]');
     } else {
       const target = path.resolve(args.input);
       const summary = verifyCoreWasm(readFileSync(target), { abi: args.abi });
