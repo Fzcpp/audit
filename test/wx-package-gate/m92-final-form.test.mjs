@@ -34,6 +34,8 @@ import {
 } from '../../tools/wx-package-gate/package-gate.mjs';
 import {
   AUDIT_CORE_EXPORTS,
+  AUDIT_CORE_NAMESPACE_EXPORTS,
+  AUDIT_CORE_OPTIONAL_EXPORTS,
   AUDIT_CORE_REQUIRED_EXPORTS,
 } from '../../src/platform/wx/wx-wasm-loader.mjs';
 
@@ -104,7 +106,7 @@ function minimalWasm({ exportsList = [], importsList = [] } = {}) {
     let memCursor = importsList.filter((i) => i.kind === 0x02).length;
     for (const e of exportsList) {
       const index = e.index ?? (e.kind === 0x00 ? fnCursor++ : e.kind === 0x02 ? memCursor++ : 0);
-      payload.push(...vecName(e.name), e.kind, index);
+      payload.push(...vecName(e.name), e.kind, ...uleb(index));
     }
     parts.push(...section(7, payload));
   }
@@ -132,6 +134,8 @@ test('M92/M223 pinned final-form surface mirrors the wx-wasm-loader audit-core p
   assert.deepEqual(Object.keys(AUDIT_WASM_FINAL_FORM), ['core']);
   assert.deepEqual([...AUDIT_WASM_FINAL_FORM.core.allNames], [...AUDIT_CORE_EXPORTS]);
   assert.deepEqual([...AUDIT_WASM_FINAL_FORM.core.requiredNames], [...AUDIT_CORE_REQUIRED_EXPORTS]);
+  assert.equal(AUDIT_CORE_OPTIONAL_EXPORTS.length, 3);
+  assert.deepEqual([...AUDIT_WASM_FINAL_FORM.core.optionalExports].sort(), [...AUDIT_CORE_OPTIONAL_EXPORTS].sort());
   assert.deepEqual({ ...AUDIT_CORE_WASM_BR_PACKAGE_PATHS }, {
     'core-br': 'audit-wasm/audit_core.wasm.br',
   });
@@ -309,6 +313,55 @@ test('M92 validateWasmBrFinalForm: brotli twin passes; plain-bytes/corrupt/overs
   const badBudget = validateWasmBrFinalForm(br, AUDIT_WASM_FINAL_FORM.core, { maxDecompressedBytes: -1 });
   assert.equal(badBudget.pass, false);
   assert.equal(badBudget.code, 'AUDIT_WASM_BR_INVALID_BUDGET');
+});
+
+test('M289/M312 optional content-info group: base and full trio pass; partial trio, rogue extras and malformed optional expectations fail closed', () => {
+  const expectation = {
+    requiredExports: AUDIT_WASM_FINAL_FORM.core.requiredExports,
+    allowedExports: AUDIT_WASM_FINAL_FORM.core.allowedExports,
+    optionalExports: AUDIT_WASM_FINAL_FORM.core.optionalExports,
+  };
+  const baseNames = [...AUDIT_CORE_NAMESPACE_EXPORTS, 'air_core_abi_version', 'air_core_capabilities'];
+  const fnExport = (name) => ({ name, kind: 0x00 });
+  const memoryExport = { name: 'memory', kind: 0x02 };
+  const baseWasm = minimalWasm({ exportsList: [...baseNames.map(fnExport), memoryExport] });
+  const baseVerdict = validateWasmModuleFinalForm(baseWasm, expectation);
+  assert.equal(baseVerdict.pass, true, baseVerdict.message);
+  assert.equal(baseVerdict.optionalExports.present, false);
+  assert.equal(baseVerdict.optionalExports.partial, false);
+  assert.equal(baseVerdict.optionalExports.expectedCount, 3);
+
+  const fullWasm = minimalWasm({
+    exportsList: [...baseNames.map(fnExport), ...AUDIT_CORE_OPTIONAL_EXPORTS.map(fnExport), memoryExport],
+  });
+  const fullVerdict = validateWasmModuleFinalForm(fullWasm, expectation);
+  assert.equal(fullVerdict.pass, true, fullVerdict.message);
+  assert.equal(fullVerdict.optionalExports.present, true);
+  assert.equal(fullVerdict.optionalExports.presentCount, 3);
+
+  for (const keep of [1, 2]) {
+    const partialWasm = minimalWasm({
+      exportsList: [...baseNames.map(fnExport), ...AUDIT_CORE_OPTIONAL_EXPORTS.slice(0, keep).map(fnExport), memoryExport],
+    });
+    const verdict = validateWasmModuleFinalForm(partialWasm, expectation);
+    assert.equal(verdict.pass, false);
+    assert.equal(verdict.code, 'AUDIT_WASM_FINAL_FORM_OPTIONAL_EXPORTS_PARTIAL');
+    assert.equal(verdict.optionalExports.partial, true);
+    assert.equal(verdict.optionalExports.presentCount, keep);
+    assert.equal(verdict.optionalExports.missingNames.length, 3 - keep);
+  }
+
+  const rogueWasm = minimalWasm({
+    exportsList: [...baseNames.map(fnExport), ...AUDIT_CORE_OPTIONAL_EXPORTS.map(fnExport), fnExport('rogue_export'), memoryExport],
+  });
+  const rogueVerdict = validateWasmModuleFinalForm(rogueWasm, expectation);
+  assert.equal(rogueVerdict.pass, false);
+  assert.equal(rogueVerdict.code, 'AUDIT_WASM_FINAL_FORM_UNEXPECTED_EXPORTS');
+
+  // Malformed optional expectation shape fails closed.
+  const badOptional = validateWasmModuleFinalForm(fullWasm, { ...expectation, optionalExports: 'air_style_content_count' });
+  assert.equal(badOptional.pass, false);
+  assert.equal(badOptional.code, 'AUDIT_WASM_FINAL_FORM_INVALID_EXPECTATION');
 });
 
 test('M92 normalizeBundleLimitsMetadata: tighten-only, unknown/malformed rejected, absent stays {}', () => {
