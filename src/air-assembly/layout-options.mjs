@@ -4090,15 +4090,20 @@ function extrasMathRows(table) {
 }
 
 function extrasPseudoText(info) {
-  if (typeof info === 'string') return info === '' ? null : info;
+  const clean = (value) => {
+    if (typeof value !== 'string') return null;
+    const trimmed = value.trim();
+    if (trimmed === '' || trimmed.toLowerCase() === 'none') return null;
+    return value;
+  };
+  if (typeof info === 'string') return clean(info);
   if (!info || typeof info !== 'object') return null;
   let text;
   try {
     if (typeof info.content === 'string') text = info.content;
     else if (typeof info.text === 'string') text = info.text;
   } catch (_e) { text = undefined; }
-  if (typeof text !== 'string' || text === '') return null;
-  return text;
+  return clean(text);
 }
 
 /**
@@ -4112,8 +4117,11 @@ function extrasPseudoText(info) {
  * @param {object} hooks layout hook context (engine `env` or `createResolverLayoutHooks` result)
  * @param {object} [viewport]
  * @param {object} [validation]
+ * @param {{ pseudoContent?: boolean }} [options] `pseudoContent: false` skips the
+ *   pseudo content hooks (real element rows carry pseudo refs on their pseudo
+ *   style rows instead; the adapter passes false for origin rows).
  */
-export function collectLayoutExtrasRow(node, hooks, viewport, validation) {
+export function collectLayoutExtrasRow(node, hooks, viewport, validation, options) {
   const row = {
     marginAuto: 0,
     tableSpanCol: 0,
@@ -4147,7 +4155,8 @@ export function collectLayoutExtrasRow(node, hooks, viewport, validation) {
       row.math = extrasMathRows(hooks.getMathLengthDecomps(node, viewport, validation));
     } catch (_e) { row.math = []; }
   }
-  if (typeof hooks.getPseudoContent === 'function') {
+  const collectPseudoContent = !options || options.pseudoContent !== false;
+  if (collectPseudoContent && typeof hooks.getPseudoContent === 'function') {
     for (const pseudo of ['::before', '::after']) {
       let info;
       try { info = hooks.getPseudoContent(node, pseudo, viewport, validation); } catch (_e) { info = undefined; }
@@ -4219,10 +4228,16 @@ export function encodeLayoutExtrasStream(rows) {
       if (!entry || typeof entry !== 'object') continue;
       const branches = Array.isArray(entry.branches) ? entry.branches.slice(0, 3) : [];
       const words = new Array(LAYOUT_EXTRAS_MATH_STRIDE_U32).fill(0);
+      const encodeMathWord = (value) => {
+        if (value === undefined || value === null) return LAYOUT_EXTRAS_F32_UNSET;
+        const number = Number(value);
+        if (!Number.isFinite(number)) return LAYOUT_EXTRAS_F32_UNSET;
+        return number >>> 0;
+      };
       words[0] = Number(entry.prop) >>> 0;
       words[1] = Number(entry.kind) >>> 0;
-      words[2] = (Number(entry.pxWord) >>> 0) || LAYOUT_EXTRAS_F32_UNSET;
-      words[3] = (Number(entry.pctWord) >>> 0) || LAYOUT_EXTRAS_F32_UNSET;
+      words[2] = encodeMathWord(entry.pxWord);
+      words[3] = encodeMathWord(entry.pctWord);
       words[4] = branches.length;
       for (let slot = 0; slot < branches.length; slot += 1) {
         const pair = branches[slot];

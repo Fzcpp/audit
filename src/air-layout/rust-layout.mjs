@@ -5202,6 +5202,7 @@ export function createRustLayout(options = {}) {
       getSideTables: hook(co, 'getSideTables'),
       sideTables: safeGet(co, 'sideTables') !== undefined ? safeGet(co, 'sideTables') : safeGet(opts, 'sideTables'),
       getTextOverflow: hook(co, 'getTextOverflow'),
+      getTextStyle: hook(co, 'getTextStyle'),
       getMathLengthDecomps: hook(co, 'getMathLengthDecomps'),
       mathLengthDecomps: safeGet(co, 'mathLengthDecomps') !== undefined
         ? safeGet(co, 'mathLengthDecomps')
@@ -6531,6 +6532,7 @@ export function createRustLayout(options = {}) {
             displayNone: pseudoStyle.displayNone,
             text: spec.text,
             textRunId: NONE_TEXT_RUN,
+            syntheticPseudoNode: synthetic,
           };
           if (spec.text !== '') {
             const selectedAsset = selectFontAssetForRun(fontAssetPlan, env, pseudoStyle, originNode, spec.text);
@@ -6717,7 +6719,7 @@ export function createRustLayout(options = {}) {
     if (sessionHandle && !fontAssetPlanMatchesSession(fontAssetPlan)) {
       releaseSession();
     }
-    if (lastSubmission && n > 0 && !handoff) {
+    if (lastSubmission && n > 0 && !handoff && !layoutExtrasEnabled) {
       try {
         deltaApplied = tryApplyIncrementalDelta(api, submission, {
           width: vp.width,
@@ -6779,7 +6781,7 @@ export function createRustLayout(options = {}) {
             const spec = pseudoSpecs[row - n];
             rowNode = spec && (spec.syntheticPseudoNode || spec.node) ? (spec.syntheticPseudoNode || spec.node) : null;
           }
-          rows[row] = collectLayoutExtrasRow(rowNode, env, vp, null);
+          rows[row] = collectLayoutExtrasRow(rowNode, env, vp, null, { pseudoContent: row >= n });
         }
         layoutExtrasWords = encodeLayoutExtrasStream(rows);
       } catch (_extrasEncodeError) {

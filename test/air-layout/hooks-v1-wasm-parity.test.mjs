@@ -19,11 +19,14 @@ import { readFileSync, existsSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { encodeStyleRecordV2 } from '../../src/air-contracts/style-record-v2.mjs';
+import { createRustLayout } from '../../src/air-layout/rust-layout.mjs';
+import { el } from './helpers.mjs';
 import {
   encodeLayoutExtrasStream,
   LAYOUT_EXTRAS_F32_UNSET,
   LAYOUT_EXTRAS_FLAG,
   LAYOUT_EXTRAS_MARGIN_BIT,
+  LAYOUT_EXTRAS_MAGIC,
   LAYOUT_EXTRAS_MATH_PROPS,
   LAYOUT_EXTRAS_MATH_TYPES,
   LAYOUT_EXTRAS_STRIDE_U32,
@@ -319,4 +322,115 @@ test('M462 hooks-v1 wasm: layout output parity with the committed default dist (
     return rows;
   };
   assert.deepEqual(run(hooksApi), run(defaultApi), 'hooks-v1 kernel without extras must match default output');
+});
+
+
+// ---------------------------------------------------------------------------
+// M462 r1 adapter-level regressions (hooks-v1 kernel + real createRustLayout)
+// ---------------------------------------------------------------------------
+
+function captureExtrasExports(api) {
+  const calls = [];
+  const wrapped = { ...api };
+  wrapped.air_layout_set_layout_extras = (handle, ptr, rowCount) => {
+    let words = null;
+    if (ptr && rowCount > 0) {
+      const view = new DataView(api.memory.buffer);
+      const read = (index) => view.getUint32(ptr + index * 4, true);
+      const rows = read(2);
+      const mathCount = read(3);
+      const stringCount = read(4);
+      let total = 6 + rows * 16 + mathCount * 12;
+      for (let i = 0; i < stringCount; i += 1) {
+        const len = read(total);
+        total += 1 + len;
+      }
+      words = new Uint32Array(total);
+      for (let i = 0; i < total; i += 1) words[i] = read(i);
+    }
+    calls.push({ handle, rowCount, words });
+    return api.air_layout_set_layout_extras(handle, ptr, rowCount);
+  };
+  return { wrapped, calls };
+}
+
+test('M462 r1 P1-1: buildEnv exposes getTextStyle and the adapter encodes textStyle codes + lineHeightPx', async (t) => {
+  const api = await loadHooksApi();
+  if (!api) {
+    t.skip('hooks-v1 wasm artifact not built');
+    return;
+  }
+  const { wrapped, calls } = captureExtrasExports(api);
+  const layout = createRustLayout({ layoutExports: wrapped });
+  const child = el({ width: 50, height: 20 });
+  const root = el({ width: 200 }, [child]);
+  layout.layoutTree(root, {
+    viewport: { width: 200, height: 200 },
+    getTextStyle: () => ({ fontStyle: 'italic', wordBreak: 'break-all', overflowWrap: 'anywhere', lineHeightPx: 24 }),
+  });
+  const call = calls[calls.length - 1];
+  assert.ok(call && call.words, 'air_layout_set_layout_extras was called with a stream');
+  assert.equal(call.rowCount, 2);
+  assert.equal(call.words[0], LAYOUT_EXTRAS_MAGIC);
+  // Row 1 (the child) carries the getTextStyle output: italic(2) | break-all(2)<<8 | anywhere(3)<<16.
+  const rowBase = 6 + 16;
+  assert.equal(call.words[rowBase + 4], 2 | (2 << 8) | (3 << 16), 'textStyle codes from getTextStyle');
+  assert.equal(call.words[rowBase + 5], f32Bits(24), 'lineHeightPx from getTextStyle');
+  layout.dispose();
+});
+
+test('M462 r1 P1-2: extras follow hook changes across layoutTree calls (delta path bypassed)', async (t) => {
+  const api = await loadHooksApi();
+  if (!api) {
+    t.skip('hooks-v1 wasm artifact not built');
+    return;
+  }
+  const { wrapped, calls } = captureExtrasExports(api);
+  const layout = createRustLayout({ layoutExports: wrapped });
+  const child = el({ width: 50, height: 20 });
+  const root = el({ width: 200 }, [child]);
+  const auto = { top: false, right: true, bottom: false, left: true };
+  const none = { top: false, right: false, bottom: false, left: false };
+  let margin = auto;
+  const opts = {
+    viewport: { width: 200, height: 200 },
+    getMarginAuto: () => margin,
+  };
+  const first = layout.layoutTree(root, opts);
+  assert.ok(Math.abs(first.nodes.get(child).x - 75) < 0.01, `first call centered x=${first.nodes.get(child).x}`);
+  // Same tree objects + same records: the delta path would previously skip extras and keep
+  // the stale margin-auto override. The hook flips to no auto margins.
+  margin = none;
+  const second = layout.layoutTree(root, opts);
+  assert.ok(Math.abs(second.nodes.get(child).x) < 0.01, `second call x expected 0, got ${second.nodes.get(child).x}`);
+  const last = calls[calls.length - 1];
+  assert.ok(last && last.words, 'extras re-sent on the second call');
+  assert.equal(last.words[6 + 16 + 1], 0, 'second call row 1 marginAuto cleared');
+  layout.dispose();
+});
+
+test('M462 r1 P2-2: origin rows never carry pseudo content refs (pseudo content lives on pseudo rows)', async (t) => {
+  const api = await loadHooksApi();
+  if (!api) {
+    t.skip('hooks-v1 wasm artifact not built');
+    return;
+  }
+  const { wrapped, calls } = captureExtrasExports(api);
+  const layout = createRustLayout({ layoutExports: wrapped });
+  const child = el({ width: 50, height: 20 });
+  const root = el({ width: 200 }, [child]);
+  layout.layoutTree(root, {
+    viewport: { width: 200, height: 200 },
+    getPseudoContent: () => 'none',
+  });
+  const call = calls[calls.length - 1];
+  assert.ok(call && call.words, 'extras stream sent');
+  for (let row = 0; row < call.rowCount; row += 1) {
+    const base = 6 + row * 16;
+    const flags = call.words[base];
+    assert.equal(flags & LAYOUT_EXTRAS_FLAG.PSEUDO_CONTENT, 0, `row ${row} has no pseudo content ref`);
+    assert.equal(call.words[base + 8], 0);
+    assert.equal(call.words[base + 9], 0);
+  }
+  layout.dispose();
 });

@@ -119,3 +119,58 @@ test('M462 layout extras: empty row list encodes an empty valid stream', () => {
   assert.equal(words[3], 0);
   assert.equal(words[4], 0);
 });
+
+
+test('M462 r1 P2-1: encodeLayoutExtrasStream preserves a legitimate 0.0f32 word (no NaN sentinel)', () => {
+  // calc(0px) decomposes to pxWord = 0 (0.0f32 bits) / pctWord = 0 — both are valid values.
+  const rows = [
+    {
+      marginAuto: 0, tableSpanCol: 0, tableSpanRow: 0, textStyle: 0, lineHeightBits: 0, math: [],
+      pseudoBefore: null, pseudoAfter: null,
+    },
+    {
+      marginAuto: 0, tableSpanCol: 0, tableSpanRow: 0, textStyle: 0, lineHeightBits: 0,
+      math: [{ prop: 1, kind: 4, pxWord: 0, pctWord: 0, branches: [] }],
+      pseudoBefore: null, pseudoAfter: null,
+    },
+  ];
+  const words = encodeLayoutExtrasStream(rows);
+  const mathBase = LAYOUT_EXTRAS_HEADER_WORDS + LAYOUT_EXTRAS_STRIDE_U32 * 2;
+  assert.equal(words[mathBase + 2], 0, 'pxWord 0 stays 0, not the NaN sentinel');
+  assert.equal(words[mathBase + 3], 0, 'pctWord 0 stays 0, not the NaN sentinel');
+  // Undefined / non-finite still encode as the NaN sentinel.
+  const rows2 = [
+    {
+      marginAuto: 0, tableSpanCol: 0, tableSpanRow: 0, textStyle: 0, lineHeightBits: 0,
+      math: [{ prop: 1, kind: 4, pxWord: undefined, pctWord: Number.NaN, branches: [] }],
+      pseudoBefore: null, pseudoAfter: null,
+    },
+  ];
+  const words2 = encodeLayoutExtrasStream(rows2);
+  const mathBase2 = LAYOUT_EXTRAS_HEADER_WORDS + LAYOUT_EXTRAS_STRIDE_U32;
+  assert.equal(words2[mathBase2 + 2], LAYOUT_EXTRAS_F32_UNSET);
+  assert.equal(words2[mathBase2 + 3], LAYOUT_EXTRAS_F32_UNSET);
+});
+
+test('M462 r1 P2-2: pseudo content option, none/empty mapping, and pseudo row collection', () => {
+  const node = { nodeType: 1 };
+  const hooks = {
+    getPseudoContent: (_node, pseudo) => (pseudo === '::before' ? 'none' : ''),
+  };
+  const originRow = collectLayoutExtrasRow(node, hooks, { width: 100, height: 100 }, null, { pseudoContent: false });
+  assert.equal(originRow.pseudoBefore, null);
+  assert.equal(originRow.pseudoAfter, null);
+  const defaultRow = collectLayoutExtrasRow(node, hooks, { width: 100, height: 100 });
+  assert.equal(defaultRow.pseudoBefore, null, 'literal "none" maps to null');
+  assert.equal(defaultRow.pseudoAfter, null, 'empty string maps to null');
+  const pseudoNode = { nodeType: 1, pseudoOf: node, pseudo: '::before' };
+  const pseudoRow = collectLayoutExtrasRow(
+    pseudoNode,
+    { getPseudoContent: () => ({ content: 'x' }), getMarginAuto: () => ({ left: true }) },
+    { width: 100, height: 100 },
+    null,
+    { pseudoContent: true },
+  );
+  assert.equal(pseudoRow.pseudoBefore, 'x');
+  assert.equal(pseudoRow.marginAuto, 0b1000);
+});
