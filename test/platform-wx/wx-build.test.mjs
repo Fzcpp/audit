@@ -7,6 +7,7 @@ import vm from 'node:vm';
 import { createHash } from 'node:crypto';
 
 import {
+  WX_BUILD_AUDIT_CORE_WASM_PATHS,
   WX_BUILD_MARKER_FILE,
   WX_BUILD_SCHEMA_VERSION,
   WxBuildError,
@@ -16,6 +17,8 @@ import {
   planWxBuild,
   runCli,
   slugFromAir1Path,
+  usageText,
+  validateWasmUrl,
 } from '../../tools/wx-build/build-wx.mjs';
 import {
   buildContainer,
@@ -327,10 +330,136 @@ test('parseBuildWxArgs handles = forms and repeated singleton rejection', () => 
   assert.equal(opts.outDir, 'out/x');
   assert.throws(() => parseBuildWxArgs(['--out', 'a', '--out', 'b']), /only once/);
   assert.throws(() => parseBuildWxArgs(['--bogus']), /unknown option/);
-  // M425: --wasm 改为可重复（双 wasm 入主包）；单 --wasm 的 M288 字符串字段保持不变。
-  const dualWasm = parseBuildWxArgs(['--wasm', 'a.wasm', '--wasm', 'b.wasm']);
-  assert.deepEqual(dualWasm.wasmSources, ['a.wasm', 'b.wasm']);
+  // M326: --wasm stays repeatable for the canonical core pair; single-value
+  // string fields stay for a single --wasm/--wasm-out (allowlist enforced in plan).
+  const dualWasm = parseBuildWxArgs(['--wasm', 'audit_core.wasm', '--wasm', 'audit_core.wasm.br']);
+  assert.deepEqual(dualWasm.wasmSources, ['audit_core.wasm', 'audit_core.wasm.br']);
   assert.equal(dualWasm.wasmSource, null);
+  const singleWasm = parseBuildWxArgs(['--wasm', 'audit_core.wasm', '--wasm-out', 'audit-wasm/audit_core.wasm']);
+  assert.equal(singleWasm.wasmSource, 'audit_core.wasm');
+  assert.equal(singleWasm.wasmUrl, 'audit-wasm/audit_core.wasm');
+});
+
+test('M326 strict canonical wasm staging allowlist and help text (no legacy two-wasm machinery)', () => {
+  assert.deepEqual(WX_BUILD_AUDIT_CORE_WASM_PATHS, {
+    core: 'audit-wasm/audit_core.wasm',
+    coreBr: 'audit-wasm/audit_core.wasm.br',
+  });
+  assert.equal(validateWasmUrl('audit-wasm/audit_core.wasm'), 'audit-wasm/audit_core.wasm');
+  assert.equal(validateWasmUrl('audit-wasm/audit_core.wasm.br'), 'audit-wasm/audit_core.wasm.br');
+  const isCode = (code) => (e) => e instanceof WxBuildError && e.code === code;
+  for (const bad of [
+    'layout_kernel.wasm',
+    'layout_kernel.wasm.br',
+    'audit-wasm/audit_layout_kernel.wasm',
+    'audit-wasm/audit_font_shaper.wasm',
+    'kernel.wasm.br',
+    'native/kernel.wasm',
+  ]) {
+    assert.throws(() => validateWasmUrl(bad), isCode('WX_BUILD_INVALID_WASM_URL'), bad);
+  }
+  // --legacy-two-wasm is no longer a known CLI option (unknown option usage error).
+  assert.throws(() => parseBuildWxArgs(['--synthetic', '--legacy-two-wasm']), /unknown option: --legacy-two-wasm/);
+
+  const usage = usageText();
+  assert.ok(usage.includes('audit-wasm/audit_core.wasm'));
+  assert.ok(usage.includes('audit-wasm/audit_core.wasm.br'));
+  assert.ok(usage.includes('WX_BUILD_INVALID_WASM_URL'));
+  assert.ok(usage.includes('strict allowlist'));
+  for (const gone of ['--legacy-two-wasm', 'audit_layout_kernel.wasm', 'audit_font_shaper.wasm', 'layout_kernel.wasm']) {
+    assert.equal(usage.includes(gone), false, `usage must not mention retired wasm machinery: ${gone}`);
+  }
+
+  withTempDir('m326-canonical-wasm-', (tmp) => {
+    const legacy = path.join(tmp, 'layout_kernel.wasm');
+    fs.writeFileSync(legacy, Uint8Array.from([0, 0x61, 0x73, 0x6d, 1, 0, 0, 0]));
+    assert.throws(
+      () => buildWxPackage({ cwd: tmp, synthetic: true, gameId: 'audit-smoke', outDir: 'out/x', wasmSource: legacy }),
+      isCode('WX_BUILD_INVALID_WASM_URL'),
+    );
+    assert.equal(fs.existsSync(path.join(tmp, 'out', 'x')), false, 'rejected non-canonical wasm source must not create output');
+    assert.throws(
+      () => buildWxPackage({ cwd: tmp, synthetic: true, gameId: 'audit-smoke', outDir: 'out/x', wasmUrl: 'kernel.wasm.br' }),
+      isCode('WX_BUILD_INVALID_WASM_URL'),
+    );
+    const built = buildWxPackage({
+      cwd: tmp,
+      synthetic: true,
+      gameId: 'audit-smoke',
+      outDir: 'out/canonical',
+      stageAuditWasm: true,
+    });
+    assert.equal(built.gate.pass, true, JSON.stringify(built.gate.failures));
+    assert.deepEqual(
+      built.buildInfo.wasmFiles.map((f) => f.packagePath).sort(),
+      ['audit-wasm/audit_core.wasm', 'audit-wasm/audit_core.wasm.br'],
+    );
+    assert.equal(built.buildInfo.auditWasm.stagingMode, 'core');
+    assert.deepEqual(Object.keys(built.buildInfo.auditWasm).sort(), ['corePaths', 'stageAuditWasm', 'stagingMode']);
+    assert.equal(fs.existsSync(path.join(built.outDir, 'layout_kernel.wasm')), false);
+  });
+});
+
+test('M326 P2-1: generated subpackage factory strips factory-only engine key before bootGame/createWxEntry', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'm326-factory-'));
+  try {
+    fs.mkdirSync(path.join(tmp, 'engine'), { recursive: true });
+    fs.writeFileSync(path.join(tmp, 'engine', 'main.mjs'), "export const marker = 'm326-factory';\n");
+    const { outDir } = buildWxPackage({
+      cwd: tmp,
+      synthetic: true,
+      gameId: 'audit-smoke',
+      outDir: 'out/factory',
+      engineEntry: path.join(tmp, 'engine', 'main.mjs'),
+      stageAuditWasm: false,
+    });
+    const subSrc = fs.readFileSync(path.join(outDir, 'games', 'audit-smoke', 'game.js'), 'utf8');
+    const sandbox = { module: { exports: {} }, exports: {} };
+    const ctx = vm.createContext(sandbox, { codeGeneration: { strings: false, wasm: true } });
+    vm.runInContext(subSrc, ctx, { filename: 'games/audit-smoke/game.js' });
+    const factory = sandbox.module.exports;
+    assert.equal(typeof factory, 'function');
+    const entryCalls = [];
+    const bootCalls = [];
+    const fakeEngine = {
+      createWxEntry(entryOptions) {
+        entryCalls.push(entryOptions);
+        return {
+          loadSubpackage: (name) => Promise.resolve({ name }),
+          bootGame: (name, bootOptions) => {
+            bootCalls.push({ name, options: bootOptions });
+            return Promise.resolve({ controller: true });
+          },
+        };
+      },
+    };
+    const wxHost = { marker: 'wx-host' };
+    const started = factory({ engine: fakeEngine, wx: wxHost, fontFamily: 'BaseFamily' });
+    assert.equal(started.engine, fakeEngine);
+    await started.boot({ fontFamily: 'CallFamily', fontAssetPath: 'font.faf1' });
+    assert.equal(bootCalls.length, 1);
+    assert.equal(bootCalls[0].name, 'audit-smoke');
+    assert.equal(bootCalls[0].options.wx, wxHost);
+    assert.equal(bootCalls[0].options.fontFamily, 'CallFamily');
+    assert.equal(bootCalls[0].options.fontAssetPath, 'font.faf1');
+    assert.equal(
+      Object.prototype.hasOwnProperty.call(bootCalls[0].options, 'engine'),
+      false,
+      'factory-only engine key must be stripped before entry.bootGame (M323 strict allowlist)',
+    );
+    await started.createGame({}).boot({});
+    assert.equal(bootCalls.length, 2);
+    assert.equal(Object.prototype.hasOwnProperty.call(bootCalls[1].options, 'engine'), false);
+    const direct = started.createEntry({ wx: wxHost });
+    assert.ok(direct.entry);
+    assert.equal(
+      Object.prototype.hasOwnProperty.call(entryCalls[0], 'engine'),
+      false,
+      'factory-only engine key must not leak into createWxEntry options',
+    );
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+  }
 });
 
 test('M437: launcher without --engine-bundle keeps M288 probe-only behavior (no engine boot/require wiring)', () => {
