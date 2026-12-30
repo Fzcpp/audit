@@ -47,7 +47,9 @@
  *     residual legacy paint fields not represented in the 128-word row —
  *     mix-blend-mode, isolation, outline / native form-control declarations
  *     (`STAGING_UNSUPPORTED_LEGACY_EXTRAS`), images / SVG resources
- *     (`STAGING_UNSUPPORTED_RESOURCE`), active animation/transition sampling
+ *     (`STAGING_UNSUPPORTED_RESOURCE`; only on kernels without the abi-v5
+ *     S2d export surface — see the S2d contract below), active
+ *     animation/transition sampling
  *     inputs without host-sampled rows (`STAGING_UNSUPPORTED_ANIMATION`),
  *     text features without a row
  *     slot — run/glyph text-fill/text-shadow, run-level stroke, glyph-level
@@ -149,11 +151,59 @@
  *     composite markers excluded), `packed.clipTable` is the decoded clip
  *     table descriptor. Gradient/shadow normalized objects are not
  *     reconstructed (the shader slots `extra`/`uvRect`/`flags`, `auxHandle`
- *     and `gradTable` are authoritative); `backgroundLayers` /
- *     `backgroundClipText` / `groups` mirrors stay empty (their features fail
- *     closed pre-scan or are emitted as ordinary gradient items + gradient
- *     table only); `textDecorations` / `selectionHighlights` are
- *     materialized from the S2c items + staged descriptor metadata (M268).
+ *     and `gradTable` are authoritative); `backgroundClipText` / `groups`
+ *     mirrors stay empty (their features fail closed pre-scan or are emitted
+ *     as ordinary gradient items + gradient table only); `textDecorations` /
+ *     `selectionHighlights` are materialized from the S2c items + staged
+ *     descriptor metadata (M268).
+ *
+ * M368 S2d images / inline SVG / object-fit / background url layers (kernel
+ * Cargo feature `abi-v5`, export feature-detection):
+ *   - Binding: when the bound core exports the 5 S2d entry points
+ *     (`air_render_resource_stride_u32`, `air_render_set_resources`,
+ *     `air_render_image_item_count` / `_ptr` / `_stride_floats`, probed to
+ *     strides 16 u32 / 12 f32) the adapter marks `s2dAvailable` and lifts the
+ *     `STAGING_UNSUPPORTED_RESOURCE` pre-scan for IMG nodes, inline SVG
+ *     bindings (`svgResolver`) and background-image resources (word 119 /
+ *     backgroundLayers url layers). Core ABI 2/3 bindings without those
+ *     exports (dist-v2 / dist-v3 / dist-v4 today) keep failing closed with
+ *     the exact pre-slice typed codes and never call the S2d exports.
+ *   - Staging: one `air_render_set_resources` call per build (count 0 clears
+ *     the session table when the plan has no resources). Resource rows
+ *     (stride 16 u32, 1-based row id) are built from:
+ *       * style-keyed rows (quad_kind 0, node_id -1): one row per distinct
+ *         UST1 `images` row `resource_id` (StringId) referenced by a staged
+ *         node style row's word 119 or by a backgroundLayers row image layer
+ *         (`image_ref` -> images row -> resource_id), resolved through the
+ *         JS oracle's `resolveResource(resourceMap, url)` semantics (Map /
+ *         array / object / bySrc / `get`, CSS url normalization, uvRect and
+ *         natural-size normalization). Unresolved resources stage no row:
+ *         the kernel emits the JS page-0 placeholder quad for a legacy
+ *         background image and skips unresolved url layers;
+ *       * node-bound rows (quad_kind 1 IMG / 2 SVG, node_id = node id,
+ *         resource_id 0): IMG nodes resolve `attributes.src` (Map / object +
+ *         uppercase fallback) and fold the JS `naturalSizeOf` natural size
+ *         (resource `naturalWidth`/`width` then node `naturalWidth`); inline
+ *         SVG nodes resolve the existing `svgResolver` bridge key
+ *         (string / `{ key }` / `{ src }`). Unresolved IMG/SVG bindings
+ *         stage no row (JS emits no quad and keeps the legacy walk).
+ *     The UST1 string pool (StringId -> URL) is decoded from the staged
+ *     non-canonical UST1 words with `decodeUst1` (cached per words array).
+ *   - Decode: item roles 13 `background-image`, 14 `image`, 15 `svg` (all
+ *     `TEXTURE_QUAD` kind 4) reattach the adapter-owned `resourceId` / `src`
+ *     strings from the staged resource rows + UST1 pool; IMG items with the
+ *     image-item `OBJECT_FIT_GEOMETRY` flag reattach `objectFit` (fit name),
+ *     `objectPosition` (staged normalized style) and the screen-space
+ *     `contentRect` (element rect inset by `borderWidths`). The image-item
+ *     descriptor table (stride 12 f32) materializes `plan.images` in item
+ *     order and `plan.backgroundLayers` (per node/pseudo layer entries in
+ *     visit order; url layers map by `layerIndex`; gradient layers map to
+ *     the node's gradient items in reverse layer order; unresolved url
+ *     layers stay `metadata-only` with `reason: 'resource-unresolved'`).
+ *     `drawPlan` remaps `images[].itemIndex` and
+ *     `backgroundLayers[].layers[].itemIndex` like the JS draw view.
+ *     Image-item layer metadata (`layerIndex` / `layerCount`) is reattached
+ *     to multi-layer items only (JS `layerMeta` is null for single layers).
  *
  * Core ABI v3 handoff segments: `buildFromSegments(input, segments)` (or
  * `buildPlan({ ...input, segments })`) consumes `STYLE_ROWS` (kind 1),
@@ -196,6 +246,10 @@ import {
   decodeStyleRecordV2Strict,
 } from '../air-contracts/style-record-v2.mjs';
 import { SIDE_TABLE_HOST_OWNED_WORDS, SIDE_V2_BG_LAYER_KIND } from '../air-contracts/style-side-tables-core.mjs';
+import { NODE_FLAGS } from '../air-contracts/abi.mjs';
+import { SVG_NS } from '../air-vnode/helpers.mjs';
+import { decodeUst1 } from '../air-contracts/ust1-codec.mjs';
+import { legacyBackgroundLayersFromV2Row, styleV2MetaOf } from './style-record-v2-normalize.mjs';
 import { packUst1SideTables } from './anim-kernel-adapter.mjs';
 import {
   AIR_PLAN_ANIMATION_META,
@@ -240,6 +294,29 @@ export const GRADIENT_STRIDE_U32 = 32;
 export const GRADIENT_STOP_STRIDE_U32 = 8;
 export const TRANSFORM_STRIDE_U32 = 20;
 export const TEXT_SHADOW_STRIDE_FLOATS = 8;
+
+// M368 S2d (kernel Cargo feature `abi-v5`, export feature-detected): resource
+// input rows (`air_render_set_resources`, stride 16 u32) and the image-item
+// descriptor table (`air_render_image_item_*`, stride 12 f32).
+export const RESOURCE_STRIDE_U32 = 16;
+export const IMAGE_ITEM_STRIDE_FLOATS = 12;
+export const RENDER_PLAN_CORE_MAX_RESOURCES = 262144;
+export const RESOURCE_QUAD_KIND = Object.freeze({ STYLE: 0, IMG: 1, SVG: 2 });
+export const RESOURCE_FLAG_UV_PRESENT = 1;
+export const IMAGE_ITEM_FLAG = Object.freeze({
+  OBJECT_FIT_GEOMETRY: 1 << 0,
+  PLACEHOLDER: 1 << 1,
+  SVG: 1 << 2,
+  LAYER: 1 << 3,
+});
+export const RENDER_PLAN_CORE_S2D_EXPORTS = Object.freeze([
+  'air_render_resource_stride_u32',
+  'air_render_set_resources',
+  'air_render_image_item_count',
+  'air_render_image_item_ptr',
+  'air_render_image_item_stride_floats',
+]);
+export const OBJECT_FIT_NAME_BY_CODE = Object.freeze(['unset', 'fill', 'contain', 'cover', 'none', 'scale-down']);
 
 // M268 S2c: staged text metadata descriptor rows appended to the styles input
 // table (stride 128 u32 words, never referenced by a node `style_row`). The
@@ -691,6 +768,50 @@ export function validateRenderPlanCoreBinding(coreInput) {
   const handoffAvailable = coreAbiVersion === CORE_ABI_VERSION_V3
     && (capabilities & CORE_HANDOFF_CAPABILITY) !== 0
     && handoffExportsPresent;
+  // M368 S2d: export feature-detection for the kernel abi-v5 slice. All 5
+  // entry points must be functions and probe their exact strides; a partial
+  // surface (e.g. dist-v2/v3/v4 cores) leaves `s2dAvailable` false so the
+  // adapter keeps its fail-closed resource pre-scan and never calls them.
+  const s2dFns = {};
+  let s2dExportsPresent = true;
+  for (const name of RENDER_PLAN_CORE_S2D_EXPORTS) {
+    const res = readProp(exportsObj, name);
+    if (!res.ok || typeof res.value !== 'function') {
+      s2dExportsPresent = false;
+      break;
+    }
+    s2dFns[name] = res.value;
+  }
+  let s2dAvailable = false;
+  let resourceStrideU32 = 0;
+  let imageItemStrideFloats = 0;
+  if (s2dExportsPresent) {
+    try {
+      resourceStrideU32 = s2dFns.air_render_resource_stride_u32.call(exportsObj);
+      imageItemStrideFloats = s2dFns.air_render_image_item_stride_floats.call(exportsObj);
+    } catch (error) {
+      throw coreError(
+        `render-plan S2d stride probe threw: ${errorText(error)}`,
+        RENDER_PLAN_CORE_ERROR.STRIDE_PROBE_FAILED,
+        { stride: 's2d', cause: error },
+      );
+    }
+    if (resourceStrideU32 !== RESOURCE_STRIDE_U32) {
+      throw coreError(
+        `render-plan S2d resource stride mismatch: ${String(resourceStrideU32)} != ${RESOURCE_STRIDE_U32}`,
+        RENDER_PLAN_CORE_ERROR.STRIDE_MISMATCH,
+        { stride: 'resourceU32', actual: resourceStrideU32, expected: RESOURCE_STRIDE_U32 },
+      );
+    }
+    if (imageItemStrideFloats !== IMAGE_ITEM_STRIDE_FLOATS) {
+      throw coreError(
+        `render-plan S2d image-item stride mismatch: ${String(imageItemStrideFloats)} != ${IMAGE_ITEM_STRIDE_FLOATS}`,
+        RENDER_PLAN_CORE_ERROR.STRIDE_MISMATCH,
+        { stride: 'imageItemFloats', actual: imageItemStrideFloats, expected: IMAGE_ITEM_STRIDE_FLOATS },
+      );
+    }
+    s2dAvailable = true;
+  }
   return Object.freeze({
     exports: exportsObj,
     memory,
@@ -700,6 +821,9 @@ export function validateRenderPlanCoreBinding(coreInput) {
     requiredExports: Object.freeze([...requiredExports]),
     requiredExportCount: requiredExports.length,
     handoffAvailable,
+    s2dAvailable,
+    resourceStrideU32,
+    imageItemStrideFloats,
   });
 }
 
@@ -983,6 +1107,25 @@ export function createRenderPlanCoreAdapter(coreInput) {
       textShadows = readOutputView('textShadows', e.air_render_text_shadow_ptr(handle) >>> 0, textShadowCount, TEXT_SHADOW_STRIDE_FLOATS, Float32Array, { textShadowCount });
     }
     const planVersion = e.air_render_plan_version(handle) >>> 0;
+    // M368 S2d: image-item descriptor table (stride 12 f32), present only on
+    // abi-v5 cores. Rows are item-ordered `[itemIndex, nodeId, role,
+    // resourceRow, resourceId, layerIndex, layerCount, objectFit, flags,
+    // pseudo, 0, 0]`.
+    let imageItemCount = 0;
+    let imageItems = new Float32Array(0);
+    if (binding.s2dAvailable) {
+      imageItemCount = e.air_render_image_item_count(handle) >>> 0;
+      if (imageItemCount > 0) {
+        imageItems = readOutputView(
+          'imageItems',
+          e.air_render_image_item_ptr(handle) >>> 0,
+          imageItemCount,
+          IMAGE_ITEM_STRIDE_FLOATS,
+          Float32Array,
+          { imageItemCount },
+        );
+      }
+    }
     return decodeKernelOutputs({
       planVersion,
       itemCount,
@@ -996,6 +1139,8 @@ export function createRenderPlanCoreAdapter(coreInput) {
       clipTable,
       drawItems,
       textShadows,
+      imageItems,
+      imageItemCount,
       prepared,
     });
   }
@@ -1007,6 +1152,7 @@ export function createRenderPlanCoreAdapter(coreInput) {
       handoffAvailable: binding.handoffAvailable,
       segments,
       ust1Cache: sideTablesUst1Cache,
+      s2dAvailable: binding.s2dAvailable,
     });
     const handle = ensureSession();
     let status = e.air_render_set_viewport(
@@ -1061,6 +1207,17 @@ export function createRenderPlanCoreAdapter(coreInput) {
       const [ust1Ptr] = stageMany([ust1Words]);
       status = e.air_render_set_side_tables(handle, ust1Ptr, ust1Words.length) >>> 0;
       if (status !== RENDER_PLAN_CORE_STATUS.OK) throw kernelStatusError(handle, status, 'set_side_tables');
+    }
+
+    // M368 S2d: stage the resource input table on abi-v5 cores. Every build
+    // calls `air_render_set_resources` (row_count 0 clears the session table
+    // when the plan has no resources, so a later build never observes stale
+    // rows from an earlier one).
+    if (binding.s2dAvailable) {
+      const resourceWords = prepared.resourceWords !== null ? prepared.resourceWords : new Uint32Array(0);
+      const [resourcesPtr] = stageMany([resourceWords]);
+      status = e.air_render_set_resources(handle, resourcesPtr, resourceWords.length / RESOURCE_STRIDE_U32) >>> 0;
+      if (status !== RENDER_PLAN_CORE_STATUS.OK) throw kernelStatusError(handle, status, 'set_resources');
     }
 
     status = e.air_render_build(handle) >>> 0;
@@ -1164,6 +1321,7 @@ export function createRenderPlanCoreAdapter(coreInput) {
       coreAbiVersion: binding.coreAbiVersion,
       capabilities: binding.capabilities,
       handoffAvailable: binding.handoffAvailable,
+      s2dAvailable: binding.s2dAvailable,
       requiredExportCount: binding.requiredExportCount,
       disposed: state.disposed,
     });
@@ -1179,6 +1337,7 @@ export function createRenderPlanCoreAdapter(coreInput) {
     get exports() { return e; },
     get memory() { return memory; },
     get handoffAvailable() { return binding.handoffAvailable; },
+    get s2dAvailable() { return binding.s2dAvailable; },
     get requiredExports() { return binding.requiredExports; },
     get disposed() { return state.disposed; },
     get handle() { return state.handle; },
@@ -1311,6 +1470,9 @@ const ROLE_NAME_BY_CODE = Object.freeze({
   10: 'selection',
   7: 'filter',
   8: 'pseudo-content',
+  13: 'background-image',
+  14: 'image',
+  15: 'svg',
 });
 const DISPLAY_NONE = DISPLAY.NONE;
 
@@ -1507,7 +1669,267 @@ function readExtraField(extras, keys) {
   return undefined;
 }
 
-function checkStyleSupport({ nodeId, normalized, rawStyle, extras, row, rawLayout, providerLayers, providerPseudoLayers, pseudo = null, descriptorLayers = null }) {
+// ---------------------------------------------------------------------------
+// M368 S2d resource staging helpers (kernel abi-v5 slice)
+// ---------------------------------------------------------------------------
+
+const UST1_S2D_INFO_CACHE = new WeakMap();
+
+function exactIntAdapter(value, fallback) {
+  if (typeof value === 'number' && Number.isFinite(value)) return Math.trunc(value);
+  return fallback;
+}
+
+function positiveFiniteAdapter(value) {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : null;
+}
+
+function finiteOrAdapter(value, fallback) {
+  const n = Number(value);
+  return Number.isFinite(n) ? n : fallback;
+}
+
+// Mirror of JS `normalizeUv` (render-plan.mjs): 4 finite numbers from an
+// array/view or `{u0,v0,u1,v1}` object, else null.
+function normalizeUvAdapter(raw) {
+  if (!raw) return null;
+  if (typeof raw === 'object' && !Array.isArray(raw) && !ArrayBuffer.isView(raw)) {
+    const u0 = Number(raw.u0);
+    const v0 = Number(raw.v0);
+    const u1 = Number(raw.u1);
+    const v1 = Number(raw.v1);
+    if ([u0, v0, u1, v1].every(Number.isFinite)) return [u0, v0, u1, v1];
+    return null;
+  }
+  if (!(Array.isArray(raw) || ArrayBuffer.isView(raw)) || raw.length < 4) return null;
+  const out = [];
+  for (let i = 0; i < 4; i += 1) {
+    const v = Number(raw[i]);
+    if (!Number.isFinite(v)) return null;
+    out.push(v);
+  }
+  return out;
+}
+
+// Mirror of JS `normalizeResource` (render-plan.mjs): resolves the texture
+// page / uvRect / natural-size fields a resource-map entry carries.
+function normalizeResourceAdapter(raw, key) {
+  if (typeof raw === 'number' && Number.isFinite(raw)) {
+    const page = Math.trunc(raw);
+    return { resourceId: key, textureRef: page, page, uvRect: null, src: typeof key === 'string' ? key : null };
+  }
+  if (typeof raw === 'string') {
+    return { resourceId: key, textureRef: 0, page: 0, uvRect: null, src: raw };
+  }
+  if (!raw || typeof raw !== 'object') return null;
+  const textureRef = raw.textureRef !== undefined ? raw.textureRef
+    : (raw.page !== undefined ? raw.page
+      : (raw.atlasPage !== undefined ? raw.atlasPage
+        : (raw.texPage !== undefined ? raw.texPage
+          : (raw.texture !== undefined ? raw.texture : null))));
+  const src = raw.src !== undefined ? raw.src
+    : (raw.href !== undefined ? raw.href : (typeof key === 'string' ? key : null));
+  if (textureRef === null && src === null) return null;
+  const page = raw.page !== undefined ? exactIntAdapter(raw.page, 0)
+    : (typeof textureRef === 'number' ? exactIntAdapter(textureRef, 0) : 0);
+  return {
+    resourceId: key,
+    textureRef: textureRef === null ? 0 : textureRef,
+    page,
+    uvRect: normalizeUvAdapter(raw.uvRect !== undefined ? raw.uvRect : (raw.uvs !== undefined ? raw.uvs : raw.uv)),
+    src,
+    width: finiteOrAdapter(raw.width, null),
+    height: finiteOrAdapter(raw.height, null),
+    naturalWidth: finiteOrAdapter(raw.naturalWidth, null),
+    naturalHeight: finiteOrAdapter(raw.naturalHeight, null),
+  };
+}
+
+// Mirror of JS `resolveResource` (render-plan.mjs): Map / array / plain
+// object / `get()` / `bySrc` lookup + normalizeResource.
+function resolveResourceAdapter(resourceMap, key) {
+  if (!resourceMap || key === null || key === undefined) return null;
+  if (key && typeof key === 'object') {
+    const inner = key.resourceId !== undefined ? key.resourceId : (key.id !== undefined ? key.id : key.res);
+    if (inner !== undefined) return resolveResourceAdapter(resourceMap, inner);
+    return normalizeResourceAdapter(key, inner === undefined ? null : inner);
+  }
+  let raw;
+  if (resourceMap instanceof Map) {
+    if (resourceMap.has(key)) raw = resourceMap.get(key);
+  } else if (Array.isArray(resourceMap) || ArrayBuffer.isView(resourceMap)) {
+    if (typeof key === 'number' && Number.isInteger(key) && key >= 0) raw = resourceMap[key];
+    else if (typeof key === 'string' && /^\d+$/.test(key)) raw = resourceMap[Number(key)];
+  } else if (typeof resourceMap === 'object') {
+    if (OWN.call(resourceMap, key)) raw = resourceMap[key];
+    else if (typeof resourceMap.get === 'function') raw = resourceMap.get(key);
+    else if (typeof key === 'string' && resourceMap.bySrc && OWN.call(resourceMap.bySrc, key)) raw = resourceMap.bySrc[key];
+  }
+  if (raw === undefined || raw === null) return null;
+  return normalizeResourceAdapter(raw, key);
+}
+
+// Mirror of JS `attributeOf` (render-plan.mjs).
+function attributeOfAdapter(node, name) {
+  const attrs = node.attributes;
+  if (!attrs) return null;
+  if (typeof attrs.get === 'function') {
+    const direct = attrs.get(name);
+    if (direct !== undefined && direct !== null) return direct;
+    const upper = attrs.get(name.toUpperCase());
+    if (upper !== undefined && upper !== null) return upper;
+    return null;
+  }
+  if (typeof attrs === 'object') {
+    if (attrs[name] !== undefined && attrs[name] !== null) return attrs[name];
+    if (attrs[name.toUpperCase()] !== undefined && attrs[name.toUpperCase()] !== null) return attrs[name.toUpperCase()];
+  }
+  return null;
+}
+
+// Mirror of JS `svgTagLowerOf` / `isSvgNode` (render-plan.mjs M764).
+function svgTagLowerAdapter(node) {
+  if (typeof node._tagLower === 'string' && node._tagLower) return node._tagLower.toLowerCase();
+  return String(node.tagName || node.nodeName || '').toLowerCase();
+}
+
+function isSvgNodeAdapter(node) {
+  if (!node || typeof node !== 'object') return false;
+  if (svgTagLowerAdapter(node) !== 'svg') return false;
+  if (node._svgNamespace === false) return false;
+  const ns = node.namespaceURI;
+  if (typeof ns === 'string' && ns && ns !== SVG_NS) return false;
+  return true;
+}
+
+// Mirror of JS `resolveSvgResourceKey`: the bridge may return a key string or
+// an entry `{ key }` / `{ src }`; thrown bridge errors resolve to null.
+function svgKeyAdapter(svgResolver, node) {
+  if (typeof svgResolver !== 'function' || !node || typeof node !== 'object') return null;
+  let out;
+  try {
+    out = svgResolver(node);
+  } catch (_svgBridgeError) {
+    return null;
+  }
+  if (typeof out === 'string' && out !== '') return out;
+  if (out && typeof out === 'object') {
+    if (typeof out.key === 'string' && out.key !== '') return out.key;
+    if (typeof out.src === 'string' && out.src !== '') return out.src;
+  }
+  return null;
+}
+
+// Mirror of JS `naturalSizeOf`: resource naturalWidth/width first, then the
+// IMG host readback (node.naturalWidth / naturalHeight).
+function naturalSizeOfAdapter(resource, node) {
+  const fromResource = resource && typeof resource === 'object'
+    ? [
+      positiveFiniteAdapter(resource.naturalWidth) || positiveFiniteAdapter(resource.width),
+      positiveFiniteAdapter(resource.naturalHeight) || positiveFiniteAdapter(resource.height),
+    ]
+    : [null, null];
+  const fromNode = node && typeof node === 'object'
+    ? [positiveFiniteAdapter(node.naturalWidth), positiveFiniteAdapter(node.naturalHeight)]
+    : [null, null];
+  const width = fromResource[0] !== null ? fromResource[0] : fromNode[0];
+  const height = fromResource[1] !== null ? fromResource[1] : fromNode[1];
+  if (width === null || height === null || !(width > 0) || !(height > 0)) return null;
+  return { width, height };
+}
+
+function resourceNaturalSizeAdapter(resource) {
+  if (!resource || typeof resource !== 'object') return [0, 0];
+  const width = positiveFiniteAdapter(resource.naturalWidth) || positiveFiniteAdapter(resource.width);
+  const height = positiveFiniteAdapter(resource.naturalHeight) || positiveFiniteAdapter(resource.height);
+  if (width === null || height === null || !(width > 0) || !(height > 0)) return [0, 0];
+  return [width, height];
+}
+
+function resourceWordU32(value) {
+  return (Number.isFinite(value) ? value : 0) >>> 0;
+}
+
+// Encode `air_render_set_resources` rows (stride 16 u32, 1-based row ids).
+function encodeS2dResourceWords(rows) {
+  const words = new Uint32Array(rows.length * RESOURCE_STRIDE_U32);
+  for (let i = 0; i < rows.length; i += 1) {
+    const row = rows[i];
+    const base = i * RESOURCE_STRIDE_U32;
+    words[base] = row.resourceId >>> 0;
+    words[base + 1] = (row.nodeId | 0) >>> 0;
+    words[base + 2] = row.quadKind >>> 0;
+    words[base + 3] = resourceWordU32(row.textureRef);
+    words[base + 4] = resourceWordU32(row.page);
+    if (row.uvRect) {
+      words[base + 11] = RESOURCE_FLAG_UV_PRESENT;
+      for (let k = 0; k < 4; k += 1) words[base + 5 + k] = f32Bits(row.uvRect[k]);
+    }
+    if (row.naturalWidth > 0 && row.naturalHeight > 0) {
+      words[base + 9] = f32Bits(row.naturalWidth);
+      words[base + 10] = f32Bits(row.naturalHeight);
+    }
+  }
+  return words;
+}
+
+// Decode the staged non-canonical UST1 stream (same words staged through
+// `air_render_set_side_tables`) into the StringId pool and the `images` /
+// `backgroundLayers` side rows the S2d staging + mirror reconstruction need.
+// Cached per words array identity (the adapter caches the words per tables
+// object, so a resolver session decodes once).
+function readUst1S2dInfo(words) {
+  if (!(words instanceof Uint32Array) || words.length === 0) return null;
+  if (UST1_S2D_INFO_CACHE.has(words)) return UST1_S2D_INFO_CACHE.get(words);
+  let info = null;
+  try {
+    const bytes = new Uint8Array(words.length * 4);
+    for (let i = 0; i < words.length; i += 1) {
+      const w = words[i] >>> 0;
+      const base = i * 4;
+      bytes[base] = w & 0xff;
+      bytes[base + 1] = (w >>> 8) & 0xff;
+      bytes[base + 2] = (w >>> 16) & 0xff;
+      bytes[base + 3] = (w >>> 24) & 0xff;
+    }
+    const decoded = decodeUst1(bytes);
+    const tables = decoded.tables || {};
+    info = {
+      strings: Array.isArray(decoded.strings) ? decoded.strings : [],
+      images: Array.isArray(tables.images) ? tables.images : [],
+      backgroundLayers: Array.isArray(tables.backgroundLayers) ? tables.backgroundLayers : [],
+    };
+  } catch (_ust1DecodeError) {
+    info = null;
+  }
+  UST1_S2D_INFO_CACHE.set(words, info);
+  return info;
+}
+
+// Decode the `air_render_image_item_*` descriptor table (stride 12 f32).
+function decodeImageItemRows(imageItems) {
+  if (!(imageItems instanceof Float32Array) || imageItems.length === 0) return [];
+  const count = Math.floor(imageItems.length / IMAGE_ITEM_STRIDE_FLOATS);
+  const out = new Array(count);
+  for (let i = 0; i < count; i += 1) {
+    const base = i * IMAGE_ITEM_STRIDE_FLOATS;
+    out[i] = {
+      itemIndex: Math.round(imageItems[base]),
+      nodeId: Math.round(imageItems[base + 1]),
+      role: Math.round(imageItems[base + 2]),
+      resourceRow: Math.round(imageItems[base + 3]),
+      resourceId: Math.round(imageItems[base + 4]),
+      layerIndex: Math.round(imageItems[base + 5]),
+      layerCount: Math.round(imageItems[base + 6]),
+      objectFit: Math.round(imageItems[base + 7]),
+      flags: Math.round(imageItems[base + 8]),
+      pseudo: Math.round(imageItems[base + 9]),
+    };
+  }
+  return out;
+}
+
+function checkStyleSupport({ nodeId, normalized, rawStyle, extras, row, rawLayout, providerLayers, providerPseudoLayers, pseudo = null, descriptorLayers = null, allowResources = false }) {
   // M268 S2c: `background-clip: text` supports only an explicit `textGradient`
   // object source; layer-list and legacy gradient-ref sources fail closed.
   // M315 S2b: pseudo elements fail closed through kernel feature 27 (pseudo
@@ -1599,8 +2021,20 @@ function checkStyleSupport({ nodeId, normalized, rawStyle, extras, row, rawLayou
       failStyle(nodeId, 'text-extras-not-in-row', { pseudo, source: 'fill' });
     }
   } else if (textExtrasDeclared && rowRef(117) === 0) failStyle(nodeId, 'text-extras-not-in-row', pseudo ? { pseudo } : undefined);
-  if (normalized.bgImageResId !== null && normalized.bgImageResId !== undefined) {
-    failResource(nodeId, 'background-image');
+  if (!allowResources) {
+    if (normalized.bgImageResId !== null && normalized.bgImageResId !== undefined) {
+      failResource(nodeId, 'background-image');
+    }
+  } else {
+    // abi-v5 cores consume the word-119 `images` row only; a residual legacy
+    // record-slot image ref with no row would be silently dropped by the
+    // kernel while the JS oracle still resolves it through `sideTables`.
+    const bgImageRef = normalized.bgImageResId;
+    const legacyImageRef = bgImageRef !== null && bgImageRef !== undefined
+      && !(typeof bgImageRef === 'number' && Number.isFinite(bgImageRef) && (bgImageRef >>> 0) === 0);
+    if (legacyImageRef && rowRef(119) === 0) {
+      failStyle(nodeId, 'background-image-not-in-row', pseudo ? { pseudo } : undefined);
+    }
   }
 
   // 3. Layout-baked shifts and ellipsis flags are layout-channel features the
@@ -3478,6 +3912,13 @@ export function preparePlanInput(input, env = {}) {
   const nodeTextShadowMeta = new Map();
   const pseudoItemMeta = new Map();
   const pseudoTextShadowMeta = new Map();
+  // M368 S2d: resource staging is only enabled when the bound core exposes
+  // the abi-v5 export surface (adapter passes `s2dAvailable`); without it the
+  // pre-scan keeps rejecting IMG/SVG/background-image resources.
+  const s2dEnabled = env.s2dAvailable === true;
+  const resourceMapInput = input.resourceMap !== undefined && input.resourceMap !== null ? input.resourceMap : null;
+  // nodeId -> { quadKind, resourceId, src, resource, natural, normalized, rect }
+  const s2dNodeBindings = new Map();
   const stats = {
     nodes: 0,
     styleRows: 0,
@@ -3491,6 +3932,7 @@ export function preparePlanInput(input, env = {}) {
     hostSampledSideTables: 0,
     animationMetaPresent: 0,
     transitionMetaPresent: 0,
+    resourceRows: 0,
   };
   let guard = 0;
 
@@ -3541,6 +3983,46 @@ export function preparePlanInput(input, env = {}) {
     }
     const descriptorRow = entry && entry.descriptor ? readProp(entry.descriptor, 'styleRecordV2').value : undefined;
     return isStyleV2WordsAdapter(descriptorRow) ? descriptorRow : null;
+  }
+  // M368 S2d: collect the node-bound resource row for an element (IMG
+  // attributes.src or inline SVG bridge key). SVG wins when both predicates
+  // hold, mirroring the JS oracle's `isSvgElementNode ? ... : isImageNode`
+  // branch; unresolved resources stage no row (JS emits no quad).
+  function collectS2dNodeBinding(node, nodeId, rect, normalized) {
+    if (nodeId < 0) return;
+    if (isSvgNodeAdapter(node)) {
+      const key = svgKeyAdapter(svgResolver, node);
+      if (key === null) return;
+      const resource = resolveResourceAdapter(resourceMapInput, key);
+      if (!resource) return;
+      s2dNodeBindings.set(nodeId, {
+        quadKind: RESOURCE_QUAD_KIND.SVG,
+        resourceId: key,
+        src: resource.src,
+        resource,
+        natural: null,
+        rect,
+        normalized,
+      });
+      return;
+    }
+    const tag = typeof node.tagName === 'string' ? node.tagName : '';
+    const isImage = tag === 'IMG'
+      || (Number.isInteger(node.flags) && (node.flags & NODE_FLAGS.IS_IMAGE) !== 0);
+    if (!isImage) return;
+    const src = attributeOfAdapter(node, 'src');
+    if (src === null) return;
+    const resource = resolveResourceAdapter(resourceMapInput, src);
+    if (!resource) return;
+    s2dNodeBindings.set(nodeId, {
+      quadKind: RESOURCE_QUAD_KIND.IMG,
+      resourceId: src,
+      src: resource.src,
+      resource,
+      natural: naturalSizeOfAdapter(resource, node),
+      rect,
+      normalized,
+    });
   }
   function failAnimationPreScan(message, details) {
     failPreScan(message, RENDER_PLAN_CORE_ERROR.STAGING_UNSUPPORTED_ANIMATION, details);
@@ -3633,7 +4115,7 @@ export function preparePlanInput(input, env = {}) {
     const extras = readExtras(node);
     const rawLayout = readLayout(node);
     const rect = normalizeRect(rawLayout);
-    checkNodeResources(node, nodeId, svgResolver);
+    if (!s2dEnabled) checkNodeResources(node, nodeId, svgResolver);
     if (rawLayout && typeof rawLayout === 'object' && !Array.isArray(rawLayout)) {
       const resolvedTransform = readProp(rawLayout, 'resolvedTransform').value;
       if (resolvedTransform !== null && resolvedTransform !== undefined) failBakedTransform(nodeId);
@@ -3650,6 +4132,7 @@ export function preparePlanInput(input, env = {}) {
         );
       }
       const normalized = safeNormalize(rawStyle, extras, { words: styleInfo.originalRow, tables: tablesV2 });
+      const providerLayers = readProviderBackgroundLayers(node);
       checkStyleSupport({
         nodeId,
         normalized,
@@ -3657,7 +4140,8 @@ export function preparePlanInput(input, env = {}) {
         extras,
         row: styleInfo.row,
         rawLayout,
-        providerLayers: readProviderBackgroundLayers(node),
+        providerLayers,
+        allowResources: s2dEnabled,
       });
       // M268 S2c element-level text paint inheritance context.
       let ownDecoration = null;
@@ -3720,9 +4204,13 @@ export function preparePlanInput(input, env = {}) {
         hasClip,
         accumulatedOpacity,
         inheritedTextShadow,
+        s2dProviderLayers: providerLayers,
       };
       nodes.push(rec);
       recordNodeTextShadowMeta(rec);
+      if (s2dEnabled && normalized.display !== DISPLAY_NONE) {
+        collectS2dNodeBinding(node, nodeId, rect, normalized);
+      }
       if (normalized.display === DISPLAY_NONE) return rec;
       const kids = childrenOf(node);
       if (kids.length > 0) {
@@ -3768,6 +4256,7 @@ export function preparePlanInput(input, env = {}) {
       extras,
       row: styleInfo.row,
       rawLayout,
+      allowResources: s2dEnabled,
     });
     let raw = null;
     const providerCtx = {
@@ -4100,6 +4589,7 @@ export function preparePlanInput(input, env = {}) {
       providerPseudoLayers,
       pseudo,
       descriptorLayers: entry.backgroundLayers,
+      allowResources: s2dEnabled,
     });
     // ABI pseudo contract (6): the kernel applies a textExtras (word 117) fill
     // to pseudo glyphs/placeholders unconditionally while the JS pseudo path
@@ -4254,6 +4744,7 @@ export function preparePlanInput(input, env = {}) {
       children: [],
       normalized: normalizedStyle,
       accumulatedOpacity,
+      s2dProviderLayers: providerPseudoLayers,
     };
     nodes.push(rec);
     stats.pseudoNodes += 1;
@@ -4414,6 +4905,155 @@ export function preparePlanInput(input, env = {}) {
   }
   const animationMeta = hostSampledAnimation === null ? null : hostSampledAnimation.animationMeta;
   const transitionMeta = hostSampledAnimation === null ? null : hostSampledAnimation.transitionMeta;
+  // M368 S2d: stage the `air_render_set_resources` rows + the adapter-side
+  // metadata the output decode needs to reattach `resourceId` / `src`, IMG
+  // object-fit extras and the `images` / `backgroundLayers` mirrors.
+  let resourceWords = null;
+  let s2d = null;
+  if (s2dEnabled) {
+    // Hot-path shortcut: a page without word-119 / word-114 rows and without
+    // IMG/SVG bindings needs no resource table and no UST1 decode at all.
+    let hasS2dInputs = s2dNodeBindings.size > 0;
+    if (!hasS2dInputs) {
+      for (const rec of nodes) {
+        if (!rec || (rec.kind !== 0 && rec.kind !== 2)) continue;
+        const row = rec.stagedRow;
+        if (!row || typeof row.length !== 'number') continue;
+        if ((row[119] >>> 0) !== 0 || (row[114] >>> 0) !== 0) {
+          hasS2dInputs = true;
+          break;
+        }
+      }
+    }
+    if (!hasS2dInputs) {
+      resourceWords = new Uint32Array(0);
+      s2d = {
+        strings: [],
+        styleRowsByStringId: new Map(),
+        nodeBindings: s2dNodeBindings,
+        nodeMirrorInfo: new Map(),
+      };
+    } else {
+      const ust1Info = readUst1S2dInfo(ust1Words !== null ? ust1Words : EMPTY_UST1_WORDS);
+    const strings = ust1Info ? ust1Info.strings : [];
+    const imagesRows = ust1Info ? ust1Info.images : [];
+    const bgLayersRows = ust1Info ? ust1Info.backgroundLayers : [];
+    const styleStringIds = new Set();
+    const nodeMirrorInfo = new Map();
+    for (const rec of nodes) {
+      if (!rec || (rec.kind !== 0 && rec.kind !== 2)) continue;
+      const row = rec.stagedRow;
+      if (!row || typeof row.length !== 'number') continue;
+      const row119 = row[119] >>> 0;
+      const row114 = row[114] >>> 0;
+      const row108 = row[108] >>> 0;
+      if (row119 !== 0) {
+        const imagesRow = imagesRows[row119 - 1];
+        if (imagesRow) {
+          const imagesResourceId = imagesRow.resourceId >>> 0;
+          if (imagesResourceId !== 0) styleStringIds.add(imagesResourceId);
+        }
+      }
+      if (row114 !== 0) {
+        const bgRow = bgLayersRows[row114 - 1];
+        if (bgRow && Array.isArray(bgRow.layers)) {
+          for (const layer of bgRow.layers) {
+            if (!layer || (layer.kind >>> 0) !== SIDE_V2_BG_LAYER_KIND.image) continue;
+            const imageRef = layer.imageRef >>> 0;
+            if (imageRef === 0) continue;
+            const imagesRow = imagesRows[imageRef - 1];
+            if (!imagesRow) continue;
+            const resourceId = imagesRow.resourceId >>> 0;
+            if (resourceId !== 0) styleStringIds.add(resourceId);
+          }
+        }
+      }
+      // backgroundLayers mirror layer list: explicit/normalized layers win,
+      // then the decoded v2 side row, then the provider list (JS
+      // `backgroundLayersForStyle` precedence).
+      let layers = Array.isArray(rec.normalized.backgroundLayers) && rec.normalized.backgroundLayers.length > 0
+        ? rec.normalized.backgroundLayers
+        : null;
+      if (layers === null) {
+        const meta = styleV2MetaOf(rec.normalized);
+        if (meta && meta.backgroundLayers && meta.backgroundLayers.available
+          && Array.isArray(meta.backgroundLayers.layers)) {
+          layers = meta.backgroundLayers.layers;
+        }
+      }
+      if (layers === null && row114 !== 0 && tablesV2 && Array.isArray(tablesV2.backgroundLayers)
+        && tablesV2.backgroundLayers[row114 - 1]) {
+        const decoded = legacyBackgroundLayersFromV2Row(tablesV2.backgroundLayers[row114 - 1], tablesV2);
+        if (Array.isArray(decoded)) layers = decoded;
+      }
+      if (layers === null && Array.isArray(rec.s2dProviderLayers) && rec.s2dProviderLayers.length > 0) {
+        layers = rec.s2dProviderLayers;
+      }
+      if (Array.isArray(layers) && layers.length > 0) {
+        nodeMirrorInfo.set(`${rec.nodeId}:${rec.pseudoCode || 0}`, {
+          nodeId: rec.nodeId,
+          pseudoCode: rec.pseudoCode || 0,
+          pseudo: rec.pseudo || null,
+          layers,
+          row108,
+          row114,
+          row119,
+        });
+      }
+    }
+    const resourceRows = [];
+    const styleRowsByStringId = new Map();
+    for (const stringId of styleStringIds) {
+      const url = strings[stringId - 1];
+      if (typeof url !== 'string' || url === '') continue;
+      const resource = resolveResourceAdapter(resourceMapInput, url);
+      styleRowsByStringId.set(stringId, { url, resource });
+      if (!resource) continue;
+      const natural = resourceNaturalSizeAdapter(resource);
+      resourceRows.push({
+        resourceId: stringId,
+        nodeId: -1,
+        quadKind: RESOURCE_QUAD_KIND.STYLE,
+        textureRef: resource.textureRef,
+        page: resource.page,
+        uvRect: resource.uvRect,
+        naturalWidth: natural[0],
+        naturalHeight: natural[1],
+      });
+    }
+    for (const [nodeId, binding] of s2dNodeBindings) {
+      const resource = binding.resource;
+      const natural = binding.quadKind === RESOURCE_QUAD_KIND.IMG && binding.natural
+        ? binding.natural
+        : null;
+      resourceRows.push({
+        resourceId: 0,
+        nodeId,
+        quadKind: binding.quadKind,
+        textureRef: resource.textureRef,
+        page: resource.page,
+        uvRect: resource.uvRect,
+        naturalWidth: natural ? natural.width : 0,
+        naturalHeight: natural ? natural.height : 0,
+      });
+    }
+    if (resourceRows.length > RENDER_PLAN_CORE_MAX_RESOURCES) {
+      throw coreError(
+        `render-plan S2d staging needs ${resourceRows.length} resource rows, above the ${RENDER_PLAN_CORE_MAX_RESOURCES}-row kernel cap`,
+        RENDER_PLAN_CORE_ERROR.STAGING_CAPACITY_EXCEEDED,
+        { resourceRows: resourceRows.length, cap: RENDER_PLAN_CORE_MAX_RESOURCES },
+      );
+    }
+      resourceWords = encodeS2dResourceWords(resourceRows);
+      stats.resourceRows = resourceRows.length;
+      s2d = {
+        strings,
+        styleRowsByStringId,
+        nodeBindings: s2dNodeBindings,
+        nodeMirrorInfo,
+      };
+    }
+  }
   stats.animationMetaPresent = animationMeta === null ? 0 : 1;
   stats.transitionMetaPresent = transitionMeta === null ? 0 : 1;
   stats.nodes = nodes.length;
@@ -4432,6 +5072,8 @@ export function preparePlanInput(input, env = {}) {
     runWords,
     glyphWords,
     ust1Words,
+    resourceWords,
+    s2d,
     sampledSideTables,
     animationMeta,
     transitionMeta,
@@ -4971,15 +5613,216 @@ function decodeKernelOutputs(out) {
   for (const item of items) {
     pageSet.add(Number.isFinite(item.texOrAtlasPage) ? Math.max(0, Math.trunc(item.texOrAtlasPage)) : 0);
   }
+  // M368 S2d: reattach adapter-owned resourceId / src strings (and IMG
+  // object-fit extras) onto the decoded TEXTURE_QUAD items, then materialize
+  // the `images` / `backgroundLayers` mirrors. The kernel image-item
+  // descriptor table (stride 12 f32) is item-ordered; resourceId is a UST1
+  // StringId mapped through the staged string pool (node-bound IMG/SVG rows
+  // carry resource_id 0 in the kernel and reattach from the staged node
+  // binding map instead).
+  const s2dInfo = out.prepared && out.prepared.s2d ? out.prepared.s2d : null;
+  const imageRecords = decodeImageItemRows(out.imageItems || new Float32Array(0));
+  const images = [];
+  const backgroundLayers = [];
+  if (imageRecords.length > 0) {
+    const strings = s2dInfo ? s2dInfo.strings : [];
+    for (const record of imageRecords) {
+      const item = items[record.itemIndex];
+      if (!item) continue;
+      let resourceId = null;
+      let src = null;
+      const binding = s2dInfo ? s2dInfo.nodeBindings.get(record.nodeId) : null;
+      if (record.role === 14 || record.role === 15) {
+        const bindingMatches = binding
+          && ((record.role === 14 && binding.quadKind === RESOURCE_QUAD_KIND.IMG)
+            || (record.role === 15 && binding.quadKind === RESOURCE_QUAD_KIND.SVG));
+        if (bindingMatches) {
+          resourceId = binding.resourceId;
+          src = binding.src;
+        } else if (record.resourceId !== 0) {
+          resourceId = strings[record.resourceId - 1];
+          src = resourceId;
+        }
+      } else if (record.resourceId !== 0) {
+        resourceId = strings[record.resourceId - 1];
+        const staged = s2dInfo ? s2dInfo.styleRowsByStringId.get(record.resourceId) : null;
+        if ((record.flags & IMAGE_ITEM_FLAG.PLACEHOLDER) !== 0 || !staged || !staged.resource) {
+          src = resourceId;
+        } else {
+          src = staged.resource.src;
+        }
+      }
+      if (resourceId !== null) item.resourceId = resourceId;
+      if (src !== null) item.src = src;
+      let geometry = null;
+      if (record.role === 14 && (record.flags & IMAGE_ITEM_FLAG.OBJECT_FIT_GEOMETRY) !== 0) {
+        const fitName = OBJECT_FIT_NAME_BY_CODE[record.objectFit] || null;
+        const objectPosition = binding && binding.normalized ? binding.normalized.objectPosition : null;
+        let contentRect = null;
+        if (binding && binding.rect) {
+          const bw = Array.isArray(binding.normalized.borderWidths) ? binding.normalized.borderWidths : [0, 0, 0, 0];
+          const r = binding.rect;
+          contentRect = [
+            r.x + bw[3] - viewport.scrollX,
+            r.y + bw[0] - viewport.scrollY,
+            Math.max(0, r.w - bw[3] - bw[1]),
+            Math.max(0, r.h - bw[0] - bw[2]),
+          ];
+        }
+        item.objectFit = fitName;
+        item.objectPosition = objectPosition;
+        if (contentRect !== null) item.contentRect = contentRect;
+        geometry = { objectFit: fitName, objectPosition };
+      }
+      // JS `layerMeta` is null for single-layer lists; the kernel record
+      // carries layerIndex / layerCount unconditionally for LAYER items.
+      if ((record.flags & IMAGE_ITEM_FLAG.LAYER) !== 0 && record.layerCount > 1) {
+        item.layerIndex = record.layerIndex;
+        item.layerCount = record.layerCount;
+      }
+      const mirror = {
+        nodeId: item.nodeId,
+        itemIndex: record.itemIndex,
+        rect: item.rect.slice(),
+        resourceId,
+        textureRef: item.textureRef,
+        src,
+        uvRect: item.uvRect ? item.uvRect.slice() : [0, 0, 1, 1],
+      };
+      if (item.pseudo) mirror.pseudo = item.pseudo;
+      if (geometry) {
+        mirror.objectFit = geometry.objectFit;
+        mirror.objectPosition = geometry.objectPosition;
+      }
+      images.push(mirror);
+    }
+  }
+  if (s2dInfo && s2dInfo.nodeMirrorInfo.size > 0) {
+    const layerRecordsByKey = new Map();
+    for (const record of imageRecords) {
+      if ((record.flags & IMAGE_ITEM_FLAG.LAYER) === 0) continue;
+      const key = `${record.nodeId}:${record.pseudo}`;
+      let list = layerRecordsByKey.get(key);
+      if (!list) {
+        list = [];
+        layerRecordsByKey.set(key, list);
+      }
+      list.push(record);
+    }
+    const layerEntries = [];
+    for (const [key, info] of s2dInfo.nodeMirrorInfo) {
+      const layers = info.layers;
+      const layerRecords = layerRecordsByKey.get(key) || [];
+      const gradientItemIndices = [];
+      for (let i = 0; i < items.length; i += 1) {
+        const item = items[i];
+        if (item.roleCode !== 4) continue;
+        if (Math.round(item.nodeId) !== info.nodeId) continue;
+        if (pseudoCodeOfItem(item) !== info.pseudoCode) continue;
+        gradientItemIndices.push(i);
+      }
+      // Kernel emits the layer list in reverse CSS order (last layer first);
+      // collect the gradient layers in that same emission order.
+      const gradientLayerIndices = [];
+      for (let i = layers.length - 1; i >= 0; i -= 1) {
+        const layer = layers[i];
+        if (layer && layer.type === 'gradient' && layer.gradient && typeof layer.gradient === 'object') {
+          gradientLayerIndices.push(i);
+        }
+      }
+      const layerPathTaken = layerRecords.length > 0
+        || (gradientLayerIndices.length > 0 && gradientItemIndices.length > 0
+          && (info.row108 === 0 || gradientItemIndices.length === gradientLayerIndices.length));
+      if (!layerPathTaken) continue;
+      const gradientItemByIndex = new Map();
+      if (gradientItemIndices.length === gradientLayerIndices.length) {
+        for (let k = 0; k < gradientLayerIndices.length; k += 1) {
+          gradientItemByIndex.set(gradientLayerIndices[k], gradientItemIndices[k]);
+        }
+      }
+      const mirrorLayers = new Array(layers.length);
+      let firstItemIndex = Infinity;
+      for (let i = 0; i < layers.length; i += 1) {
+        const layer = layers[i];
+        if (layer && layer.type === 'gradient' && layer.gradient && typeof layer.gradient === 'object') {
+          const itemIndex = gradientItemByIndex.get(i);
+          if (itemIndex !== undefined) {
+            mirrorLayers[i] = {
+              index: i,
+              type: 'gradient',
+              repeat: layer.gradient.repeating === true,
+              paint: 'single',
+              itemIndex,
+              itemCount: 1,
+            };
+            if (itemIndex < firstItemIndex) firstItemIndex = itemIndex;
+            const gradientItem = items[itemIndex];
+            if (gradientItem && layers.length > 1) {
+              gradientItem.layerIndex = i;
+              gradientItem.layerCount = layers.length;
+            }
+          } else {
+            mirrorLayers[i] = {
+              index: i,
+              type: 'gradient',
+              paint: 'metadata-only',
+              reason: 'invalid-gradient',
+            };
+          }
+          continue;
+        }
+        if (layer && layer.type === 'url' && typeof layer.url === 'string') {
+          const record = layerRecords.find((r) => r.layerIndex === i);
+          if (record) {
+            mirrorLayers[i] = {
+              index: i,
+              type: 'url',
+              paint: 'image',
+              itemIndex: record.itemIndex,
+              itemCount: 1,
+            };
+            if (record.itemIndex < firstItemIndex) firstItemIndex = record.itemIndex;
+          } else {
+            mirrorLayers[i] = {
+              index: i,
+              type: 'url',
+              paint: 'metadata-only',
+              reason: 'resource-unresolved',
+              url: layer.url,
+            };
+          }
+          continue;
+        }
+        const type = layer && typeof layer.type === 'string' ? layer.type : 'invalid';
+        mirrorLayers[i] = {
+          index: i,
+          type,
+          paint: 'metadata-only',
+          reason: type === 'invalid' ? 'invalid-layer' : 'unsupported-layer',
+        };
+      }
+      layerEntries.push({
+        order: firstItemIndex,
+        entry: {
+          nodeId: info.nodeId,
+          ...(info.pseudo ? { pseudo: info.pseudo } : {}),
+          layerCount: layers.length,
+          layers: mirrorLayers,
+        },
+      });
+    }
+    layerEntries.sort((a, b) => a.order - b.order);
+    for (const entry of layerEntries) backgroundLayers.push(entry.entry);
+  }
   const plan = {
     items,
     boxes,
     textRuns,
-    images: [],
+    images,
     backdropBlurs,
     filters,
     groups: [],
-    backgroundLayers: [],
+    backgroundLayers,
     backgroundClipText: [],
     textDecorations,
     selectionHighlights,
@@ -5052,8 +5895,15 @@ function decodeKernelOutputs(out) {
       items: drawItemsList,
       boxes: remapList(boxes, 'itemIndex'),
       textRuns: remapList(textRuns, 'instanceIndex'),
-      images: [],
-      backgroundLayers: [],
+      images: remapList(images, 'itemIndex'),
+      backgroundLayers: backgroundLayers.map((entry) => {
+        if (!entry || typeof entry !== 'object' || !Array.isArray(entry.layers)) return entry;
+        const layers = entry.layers
+          .map((layer) => remapEntry(layer, 'itemIndex'))
+          .filter((layer) => layer !== null);
+        if (entry.layers.length > 0 && layers.length === 0) return null;
+        return { ...entry, layers };
+      }).filter((entry) => entry !== null),
       textDecorations: remapList(textDecorations, 'itemIndex'),
       selectionHighlights: remapList(selectionHighlights, 'itemIndex'),
       itemCount: drawItemsList.length,
@@ -5099,6 +5949,8 @@ function decodeKernelOutputs(out) {
     batchWords: out.batchWords,
     drawItems: out.drawItems,
     textShadows: out.textShadows,
+    imageItems: imageRecords,
+    imageItemCount: imageRecords.length,
     gradTable: out.gradTable,
     clipTable: out.clipTable,
     plan,

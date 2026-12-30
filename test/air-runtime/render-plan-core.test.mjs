@@ -2,7 +2,9 @@
 //
 // Covers:
 //   - core binding validation (Core ABI 2/3, RENDER + RENDER_EXT, memory,
-//     52/55 render export profiles, strides, dispose);
+//     52/55 render export profiles, strides, dispose; M368 S2d feature
+//     detection reports `s2dAvailable: false` for the dist-v2/v3 cores so
+//     resource pre-scan stays fail-closed — see render-plan-core-s2d.test.mjs);
 //   - real StyleResolver rev1 rows -> kernel parity vs the JS oracle
 //     (items / item matrices / instances / batches / gradient table) for plain
 //     box+border, dashed per-side borders, box-shadow, transform/origin,
@@ -318,6 +320,9 @@ test('M259 core binding validation: Core ABI 2/3 profiles, capability mask, memo
   assert.equal(v3.coreAbiVersion, 3);
   assert.equal(v3.capabilities, 0x1ffe);
   assert.equal(v3.handoffAvailable, true);
+  // M368 S2d: dist-v3 core has no abi-v5 exports -> resource staging stays
+  // feature-detected off (IMG/SVG/background-image keep failing closed).
+  assert.equal(v3.s2dAvailable, false);
   assert.equal(v3.requiredExports.length, 55);
   assert.equal(v3.disposed, false);
   assert.ok(Object.isFrozen(v3.describe()));
@@ -329,6 +334,7 @@ test('M259 core binding validation: Core ABI 2/3 profiles, capability mask, memo
     coreAbiVersion: 3,
     capabilities: 0x1ffe,
     handoffAvailable: true,
+    s2dAvailable: false,
     requiredExportCount: 55,
     disposed: false,
   });
@@ -341,6 +347,7 @@ test('M259 core binding validation: Core ABI 2/3 profiles, capability mask, memo
   assert.equal(v2.capabilities, 0xffe);
   assert.equal(v2.requiredExports.length, 52);
   assert.equal(v2.handoffAvailable, false);
+  assert.equal(v2.s2dAvailable, false);
   assert.equal(v2.hasCapability(RENDER_PLAN_CORE_CAPABILITY.RENDER_EXT), true);
 
   // Core ABI 1 (caps 0x7e) is rejected: render kernel staging requires ABI 2 or 3.
