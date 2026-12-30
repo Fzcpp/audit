@@ -304,6 +304,23 @@ function isObjectLike(value) {
   return value !== null && (typeof value === 'object' || typeof value === 'function');
 }
 
+// ES2018-safe host global lookup: the WeChat JSVM exposes GameGlobal and
+// lacks the ES2019+ global-object builtin; browser hosts expose window/self
+// and Node exposes global. Never reference the ES2019+ builtin here.
+function resolveHostGlobal() {
+  if (typeof GameGlobal !== 'undefined' && GameGlobal) return GameGlobal;
+  if (typeof window !== 'undefined' && window) return window;
+  if (typeof self !== 'undefined' && self) return self;
+  if (typeof global !== 'undefined' && global) return global;
+  return null;
+}
+
+function resolveDefaultWx() {
+  if (typeof wx !== 'undefined' && wx) return wx;
+  const hostGlobal = resolveHostGlobal();
+  return hostGlobal && hostGlobal.wx !== undefined ? hostGlobal.wx : undefined;
+}
+
 function isByteSource(value) {
   return value instanceof ArrayBuffer
     || (typeof SharedArrayBuffer !== 'undefined' && value instanceof SharedArrayBuffer)
@@ -479,7 +496,7 @@ function buildFontShaperOptions(options, wx, normalizedFaces, familyHint, sizePx
  * Phase E wx AIR1 boot on the shared single-tree stack.
  *
  * @param {object} [options]
- * @param {object} [options.wx] WeChat wx host object (defaults to globalThis.wx inside the call).
+ * @param {object} [options.wx] WeChat wx host object (defaults to the host global wx: bare wx / GameGlobal.wx inside the call).
  * @param {object} [options.screenCanvas] Main screen canvas (else wx.createCanvas() first call).
  * @param {string} [options.html] HTML string parsed into a single VirtualDocument.
  * @param {object} [options.doc] Prebuilt VirtualDocument adopted as the single live tree.
@@ -495,7 +512,7 @@ export async function createWxAirBoot(options = {}) {
   rejectUnknownOptions(options);
   const wx = options.wx !== undefined
     ? options.wx
-    : (typeof globalThis !== 'undefined' && globalThis ? globalThis.wx : undefined);
+    : resolveDefaultWx();
   if (!isObjectLike(wx)) {
     throw new WxAirBootError(
       'createWxAirBoot: options.wx (WeChat wx host object) is required',
