@@ -81,12 +81,16 @@ fn standalone_wasm_keeps_37_exports_and_zero_imports() {
     let wasm = include_bytes!("../dist/audit_layout_kernel.wasm");
     let parsed = parse_wasm(wasm);
     assert_eq!(parsed.imports, 0, "standalone wasm must have 0 imports");
-    #[cfg(not(feature = "abi-v2"))]
-    assert_eq!(core_embed::STANDALONE_WASM_EXPORT_COUNT, 37);
-    #[cfg(all(feature = "abi-v2", not(feature = "abi-v3")))]
-    assert_eq!(core_embed::STANDALONE_WASM_EXPORT_COUNT, 43);
-    #[cfg(feature = "abi-v3")]
-    assert_eq!(core_embed::STANDALONE_WASM_EXPORT_COUNT, 47);
+    let expected_fn = if cfg!(feature = "abi-v3") {
+        if cfg!(feature = "text-layout-v1") { 49 } else { 44 }
+    } else if cfg!(feature = "abi-v2") {
+        if cfg!(feature = "text-layout-v1") { 45 } else { 40 }
+    } else {
+        34
+    } + if cfg!(feature = "sticky-v1") { 4 } else { 0 };
+    assert_eq!(core_embed::EXPORT_COUNT, expected_fn);
+    assert_eq!(core_embed::EXPORTS.len(), expected_fn);
+    assert_eq!(core_embed::STANDALONE_WASM_EXPORT_COUNT, expected_fn + 3);
     // The committed dist artifact is the v1 profile and stays byte-stable
     // across both feature settings (M205 keeps v1 artifact unchanged).
     assert_eq!(
@@ -112,29 +116,28 @@ fn standalone_wasm_keeps_37_exports_and_zero_imports() {
         .collect();
     functions.sort_unstable();
     assert_eq!(functions.len(), 34, "v1 dist artifact keeps 34 functions");
-    #[cfg(not(feature = "abi-v2"))]
-    assert_eq!(functions, core_embed::EXPORTS.to_vec());
-    #[cfg(all(feature = "abi-v2", not(feature = "abi-v3")))]
-    {
-        assert_eq!(core_embed::EXPORTS.len(), 40);
-        assert_eq!(core_embed::EXPORT_COUNT, 40);
-        for name in &functions {
+    for name in &functions {
+        assert!(
+            core_embed::EXPORTS.contains(name),
+            "v1 export {name} must stay in the active export table"
+        );
+    }
+    if cfg!(feature = "abi-v2") {
+        for name in [
+            "air_layout_set_text_options",
+            "air_layout_glyphs_count",
+            "air_layout_glyphs_ptr",
+            "air_layout_glyphs_stride",
+            "air_layout_text_out_len",
+            "air_layout_text_out_ptr",
+        ] {
             assert!(
-                core_embed::EXPORTS.contains(name),
-                "v1 export {name} must stay in the abi-v2 export table"
+                core_embed::EXPORTS.contains(&name),
+                "M205 abi-v2 export {name} must be listed"
             );
         }
     }
-    #[cfg(feature = "abi-v3")]
-    {
-        assert_eq!(core_embed::EXPORTS.len(), 44);
-        assert_eq!(core_embed::EXPORT_COUNT, 44);
-        for name in &functions {
-            assert!(
-                core_embed::EXPORTS.contains(name),
-                "v1 export {name} must stay in the abi-v3 export table"
-            );
-        }
+    if cfg!(feature = "abi-v3") {
         for name in [
             "air_layout_set_tree_from_segments",
             "air_layout_set_side_tables_ust1_from_segment",
@@ -144,6 +147,19 @@ fn standalone_wasm_keeps_37_exports_and_zero_imports() {
             assert!(
                 core_embed::EXPORTS.contains(&name),
                 "M242/M247 abi-v3 export {name} must be listed"
+            );
+        }
+    }
+    if cfg!(feature = "sticky-v1") {
+        for name in [
+            "air_layout_sticky_set_scroll",
+            "air_layout_sticky_disp_count",
+            "air_layout_sticky_disp_ptr",
+            "air_layout_sticky_disp_stride_u32",
+        ] {
+            assert!(
+                core_embed::EXPORTS.contains(&name),
+                "M423 sticky-v1 export {name} must be listed"
             );
         }
     }
@@ -172,12 +188,14 @@ fn standalone_wasm_keeps_37_exports_and_zero_imports() {
 #[test]
 fn core_embed_init_and_force_link_retain_all_exports() {
     assert_eq!(core_embed::EXPORT_PREFIX, "air_layout_");
-    #[cfg(not(feature = "abi-v2"))]
-    assert_eq!(core_embed::EXPORT_COUNT, 34);
-    #[cfg(all(feature = "abi-v2", not(feature = "abi-v3")))]
-    assert_eq!(core_embed::EXPORT_COUNT, 40);
-    #[cfg(feature = "abi-v3")]
-    assert_eq!(core_embed::EXPORT_COUNT, 44);
+    let expected_fn = if cfg!(feature = "abi-v3") {
+        if cfg!(feature = "text-layout-v1") { 49 } else { 44 }
+    } else if cfg!(feature = "abi-v2") {
+        if cfg!(feature = "text-layout-v1") { 45 } else { 40 }
+    } else {
+        34
+    } + if cfg!(feature = "sticky-v1") { 4 } else { 0 };
+    assert_eq!(core_embed::EXPORT_COUNT, expected_fn);
     assert_eq!(core_embed::EXPORTS.len(), core_embed::EXPORT_COUNT);
     assert_eq!(core_embed::export_names(), &core_embed::EXPORTS[..]);
 
@@ -352,6 +370,7 @@ fn crate_source_owns_no_memory_or_global_symbols() {
             let mut feature_gated_abi_v2 = false;
             let mut feature_gated_abi_v3 = false;
             let mut feature_gated_text_layout_v1 = false;
+            let mut feature_gated_sticky_v1 = false;
             let mut back = line_no;
             while back > 0 {
                 let prev = lines[back - 1].trim();
@@ -369,18 +388,24 @@ fn crate_source_owns_no_memory_or_global_symbols() {
                     if prev == "#[cfg(feature = \"text-layout-v1\")]" {
                         feature_gated_text_layout_v1 = true;
                     }
+                    if prev == "#[cfg(feature = \"sticky-v1\")]" {
+                        feature_gated_sticky_v1 = true;
+                    }
                     back -= 1;
                     continue;
                 }
                 break;
             }
-            if feature_gated_text_layout_v1 {
+            if feature_gated_text_layout_v1 && !cfg!(feature = "text-layout-v1") {
                 continue;
             }
             if feature_gated_abi_v2 && !cfg!(feature = "abi-v2") {
                 continue;
             }
             if feature_gated_abi_v3 && !cfg!(feature = "abi-v3") {
+                continue;
+            }
+            if feature_gated_sticky_v1 && !cfg!(feature = "sticky-v1") {
                 continue;
             }
             exported_fns.push(name);

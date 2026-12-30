@@ -37,11 +37,11 @@
 
 #[allow(unused_imports)]
 pub(crate) use super::positioning::{
-    solve_sticky_tree, sticky_inset_to_f32, StickyEdges, StickyError, StickyInsets, StickyOffset,
-    StickyOutputRow, StickyRect, StickyTreeInput, StickyTreeSolution, STICKY_AUTO_INSET_SENTINEL,
-    STICKY_FLAG_CLAMPED_BOTTOM, STICKY_FLAG_CLAMPED_LEFT, STICKY_FLAG_CLAMPED_RIGHT,
-    STICKY_FLAG_CLAMPED_TOP, STICKY_FLAG_IS_STICKY, STICKY_FLAG_SHIFTED_X,
-    STICKY_FLAG_SHIFTED_Y,
+    finite_sticky_margin_box, solve_sticky_tree, sticky_inset_to_f32, StickyEdges, StickyError,
+    StickyInsets, StickyOffset, StickyOutputRow, StickyRect, StickyTreeInput, StickyTreeSolution,
+    STICKY_AUTO_INSET_SENTINEL, STICKY_FLAG_CLAMPED_BOTTOM, STICKY_FLAG_CLAMPED_LEFT,
+    STICKY_FLAG_CLAMPED_RIGHT, STICKY_FLAG_CLAMPED_TOP, STICKY_FLAG_IS_STICKY,
+    STICKY_FLAG_SHIFTED_X, STICKY_FLAG_SHIFTED_Y,
 };
 use super::BoxRecord;
 use crate::input::LineBox;

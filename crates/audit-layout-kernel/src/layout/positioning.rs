@@ -590,7 +590,7 @@ fn sanitize_sticky_rect(rect: StickyRect) -> StickyRect {
 
 /// M1450: 净化后的 margin box：先净化 border box 与四边 margin 再套公式；
 /// 与 M1431 输入净化口径一致（负 margin 合法保留）。
-fn finite_sticky_margin_box(border_box: StickyRect, margins: StickyEdges) -> StickyRect {
+pub(crate) fn finite_sticky_margin_box(border_box: StickyRect, margins: StickyEdges) -> StickyRect {
     let b = sanitize_sticky_rect(border_box);
     let top = sticky_clamp(margins.top, 0.0);
     let right = sticky_clamp(margins.right, 0.0);

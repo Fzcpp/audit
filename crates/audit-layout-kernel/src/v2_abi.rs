@@ -159,6 +159,7 @@
 //! | `transform_resolved` | typed StyleTable `TRANSFORM_REF == 0` 时为单位矩阵；非 0（含 transform 表达式）pending Phase C 侧表解析 | 逐行可用；非 0 返回 `None` |
 //! | `scroll_w/h` | padding box（border 全为 px/未设置）+ 后代 border box 溢出（fixed 后代逃逸不计），沿用旧 JS 公式（溢出侧加 padding） | 逐行可用；无盒行或 border 非确定性宽度返回 `None`（[`V2AbiSession::scroll_size`]） |
 //! | `sticky_index` / sticky 表 | 真实 `layout::positioning::solve_sticky_tree`（节点 flags/style `position:sticky` + inset 槽 + Header `scroll_x/y` 视口 + 最近祖先 content box 钳制），前序求解后按输出行映射 | 逐行可用；sticky 行经 `apply_sticky_rows` 回填 `rect_margin` 为位移后 margin box |
+//! | `sticky-v1` 位移表（M423，默认关闭 feature） | 复用 `solve_sticky_tree`，以 `air_layout_sticky_set_scroll` 传入的逐行 scroll/viewport 覆盖重算，按前序 `total[i] = own[i] + total[parent[i]]` 合成祖先或自身总位移，打包 4 word/行 `[node_row u32, dx f32, dy f32, flags u32]`；不重排、不改布局输出、不推进 `relayout_count`/`output_generation` | 仅 `--features sticky-v1` 导出 4 个加法函数（`air_layout_sticky_set_scroll` / `air_layout_sticky_disp_count` / `air_layout_sticky_disp_ptr` / `air_layout_sticky_disp_stride_u32`）；每个成功 relayout 的输出行一行 |
 //! | `clip_resolved` / resolved clip 几何表 | 真实 `layout::clip_resolve::resolve_clip_shape_for_box`（typed style word 111 `clipShapeRef` → `clipShapes` 侧表，1-based；`air_layout_set_clip_shapes` 注册 word 流） | 逐行可用；成功求解且非 `None` 形状写入可变长 word 表 |
 //! | 伪盒合成行 / 伪盒元数据表 | `layout::pseudo_box::synthesize_pseudo_rows`（`air_layout_set_pseudo_specs` 注册 `OriginPseudoSpecs`；展开为前序行交给真实引擎布局，输出 `FLAG_PSEUDO` + before/after 位，`air_layout_pseudo_ptr/count` 暴露 `(node_row, origin_row, pseudo_kind)`） | 存在伪规格时输出行数 = 展开行数；无规格时保持原始行序。M39：`V2AbiSession` 持久化展开视图，连续 `relayout` 复用缓存、基础会话变化时原位更新（样式表未变则保留已解码样式），不每次重建临时 `V2Session` |
 //! | `FLAG_ELLIPSIS` / `LINE_FLAG_ELLIPSIS` | 单行 nowrap/pre 文本行在 clipping 父盒溢出 + 样式链声明 ellipsis（StyleRecord rev 1 word 121 非 0 优先，否则 side 表 `text-overflow` 兜底）+ 省略号 advance 可测（side 表提示或 FontAsset `…` advance）时按扩展字素簇（UAX #29，同 `src/air-font/grapheme-break.mjs`）截断到父内容宽 | 逐行可用；无法实测省略号宽时 fail-safe 不截断不置位。**契约（M253 S2c：布局 flag + provider 省略号字形）**：内核是 flag 权威（`FLAG_ELLIPSIS` + `LINE_FLAG_ELLIPSIS`），provider FontChain 是度量/字形权威（U+2026 advance + face）；`LINE_FLAG_ELLIPSIS` 置位行的 `[start_char, end_char)` 末字符槽（`end_char - 1`）是保留给 `…`（U+2026）的虚拟占位槽，源前缀为 `[start_char, end_char - 1)`（可为空），末槽不消费源文本字符、`end_char` 之后仍可能有未显示源文本；消费方渲染 `源前缀 + "…"`。EMIT_GLYPHS 时该虚拟槽输出 glyph 行：`code_point = U+2026`、`flags` bit1 `ELLIPSIS`、`advance = provider U+2026 advance`、`face_slot` 按 provider 字链对 U+2026 选面、空字节区间落在保留前缀末端 |
@@ -242,6 +243,8 @@ use crate::layout::rich_output::{
     TRANSFORM_PCT_MASK,
 };
 use crate::style::font_asset::{decode_font_asset, FontAsset, FontAssetError};
+#[cfg(feature = "sticky-v1")]
+use crate::sticky_v1::StickyDisplacementState;
 #[cfg(feature = "abi-v2")]
 use crate::style::TYPED_STYLE_WORD_TEXT_TRANSFORM;
 use crate::style::{
@@ -2560,6 +2563,16 @@ struct BuiltOutputTables {
     clip_words: Vec<u32>,
     clip_ranges: Vec<(u32, u32)>,
     clip_entry_count: usize,
+    /// M423 `sticky-v1`: retained sticky solver inputs in preorder order (empty
+    /// when the output has no sticky nodes).
+    #[cfg(feature = "sticky-v1")]
+    sticky_v1_inputs: Vec<StickyTreeInput>,
+    /// M423 `sticky-v1`: preorder index -> output row mapping.
+    #[cfg(feature = "sticky-v1")]
+    sticky_v1_preorder_rows: Vec<u32>,
+    /// M423 `sticky-v1`: output row count (one displacement row per output row).
+    #[cfg(feature = "sticky-v1")]
+    sticky_v1_output_rows: usize,
     #[cfg(feature = "abi-v2")]
     glyph_rows: Vec<LayoutGlyphRow>,
     #[cfg(feature = "abi-v2")]
@@ -3375,6 +3388,11 @@ pub struct V2AbiSession {
     /// Sticky table rows packed as little-endian u32 words (16 words = 64 B per
     /// row; 4-byte aligned backing for the `LAYOUT_STICKY` handoff segment).
     sticky_words: Vec<u32>,
+    /// M423 `sticky-v1`: per-frame sticky displacement table state (retained
+    /// per-relayout sticky solver inputs, per-row scroll/viewport overrides and
+    /// the packed 4-word displacement rows).
+    #[cfg(feature = "sticky-v1")]
+    sticky_v1: StickyDisplacementState,
     /// Pseudo metadata table rows packed as little-endian u32 words (3 words =
     /// 12 B per output row; 4-byte aligned backing for `LAYOUT_PSEUDO`).
     pseudo_words: Vec<u32>,
@@ -3505,6 +3523,8 @@ impl V2AbiSession {
             pseudo_view: None,
             text_cache: RowTextCache::default(),
             cache_stats: V2AbiCacheStats::default(),
+            #[cfg(feature = "sticky-v1")]
+            sticky_v1: StickyDisplacementState::default(),
             #[cfg(feature = "abi-v2")]
             text_options: 0,
             #[cfg(feature = "abi-v2")]
@@ -3935,6 +3955,8 @@ impl V2AbiSession {
         self.last_dpr = 0.0;
         self.last_output_key = None;
         self.driver_output_cache = None;
+        #[cfg(feature = "sticky-v1")]
+        self.sticky_v1.clear();
         #[cfg(feature = "abi-v2")]
         {
             self.glyph_rows.clear();
@@ -4732,6 +4754,34 @@ impl V2AbiSession {
             }
         }
 
+        #[cfg(feature = "sticky-v1")]
+        let sticky_v1_disp = match &built_output {
+            Some(built) => Some(
+                crate::sticky_v1::solve_displacement_words(
+                    &built.sticky_v1_inputs,
+                    &built.sticky_v1_preorder_rows,
+                    built.sticky_v1_output_rows,
+                    None,
+                )
+                .map_err(V2AbiError::Sticky)?,
+            ),
+            None => None,
+        };
+        #[cfg(feature = "sticky-v1")]
+        let sticky_v1_full_reuse_disp = if built_output.is_none() {
+            Some(
+                crate::sticky_v1::solve_displacement_words(
+                    &self.sticky_v1.inputs,
+                    &self.sticky_v1.preorder_rows,
+                    self.sticky_v1.output_rows,
+                    None,
+                )
+                .map_err(V2AbiError::Sticky)?,
+            )
+        } else {
+            None
+        };
+
         let bumped = self.session.mark_relayout_complete(&plan)?;
 
         let output_row_count;
@@ -4745,6 +4795,14 @@ impl V2AbiSession {
             self.transform_rows = built.transform_rows;
             self.scroll_rows = built.scroll_rows;
             self.sticky_words = built.sticky_words;
+            #[cfg(feature = "sticky-v1")]
+            {
+                self.sticky_v1.inputs = built.sticky_v1_inputs;
+                self.sticky_v1.preorder_rows = built.sticky_v1_preorder_rows;
+                self.sticky_v1.output_rows = built.sticky_v1_output_rows;
+                self.sticky_v1.overrides.clear();
+                self.sticky_v1.disp_words = sticky_v1_disp.unwrap_or_default();
+            }
             self.pseudo_words = built.pseudo_words;
             self.clip_words = built.clip_words;
             self.clip_entry_count = built.clip_entry_count;
@@ -4785,6 +4843,11 @@ impl V2AbiSession {
             self.output_changed_rows.clear();
             self.last_output_key = Some(output_key);
             self.cache_stats.output_reuses = self.cache_stats.output_reuses.saturating_add(1);
+            #[cfg(feature = "sticky-v1")]
+            {
+                self.sticky_v1.overrides.clear();
+                self.sticky_v1.disp_words = sticky_v1_full_reuse_disp.unwrap_or_default();
+            }
         }
 
         let line_count = usize_to_u32_saturating(self.tables.lines.len());
@@ -6035,6 +6098,12 @@ impl V2AbiSession {
             }
         }
         let sticky_words = pack_sticky_row_words(&tables.sticky_rows);
+        #[cfg(feature = "sticky-v1")]
+        let (sticky_v1_inputs, sticky_v1_preorder_rows) = if any_sticky {
+            (sticky_inputs, preorder_rows.clone())
+        } else {
+            (Vec::new(), Vec::new())
+        };
         let pseudo_rows_meta: Vec<PseudoRowMeta> = (0..n)
             .map(|row| {
                 if pseudo_active {
@@ -6121,6 +6190,12 @@ impl V2AbiSession {
             clip_words,
             clip_ranges,
             clip_entry_count,
+            #[cfg(feature = "sticky-v1")]
+            sticky_v1_inputs,
+            #[cfg(feature = "sticky-v1")]
+            sticky_v1_preorder_rows,
+            #[cfg(feature = "sticky-v1")]
+            sticky_v1_output_rows: n,
             #[cfg(feature = "abi-v2")]
             glyph_rows,
             #[cfg(feature = "abi-v2")]
@@ -6145,6 +6220,66 @@ impl V2AbiSession {
     /// sticky 表行数（仅 sticky 节点；无 sticky 时为 0）。
     pub fn sticky_row_count(&self) -> u32 {
         usize_to_u32_saturating(self.tables.sticky_rows.len())
+    }
+
+    /// M423 `sticky-v1`: packed displacement table words (4 words = 16 B per
+    /// output row; `[node_row u32, dx f32, dy f32, flags u32]`; one row per
+    /// output row of the last successful relayout). Empty when no output yet.
+    #[cfg(feature = "sticky-v1")]
+    pub fn sticky_disp_words(&self) -> &[u32] {
+        &self.sticky_v1.disp_words
+    }
+
+    /// M423 `sticky-v1`: displacement table row count (equals the output row
+    /// count of the last successful relayout; 0 when no output yet).
+    #[cfg(feature = "sticky-v1")]
+    pub fn sticky_disp_row_count(&self) -> u32 {
+        usize_to_u32_saturating(self.sticky_v1.disp_words.len() / crate::sticky_v1::STICKY_DISP_STRIDE_WORDS)
+    }
+
+    /// M423 `sticky-v1`: output row count the displacement table was solved for.
+    #[cfg(feature = "sticky-v1")]
+    pub fn sticky_disp_output_rows(&self) -> usize {
+        self.sticky_v1.output_rows
+    }
+
+    /// M423 `sticky-v1`: invalidate the displacement table and per-row
+    /// overrides (called at the entry of every mutating handle export; the
+    /// retained per-relayout sticky input snapshot is kept so a same-output
+    /// `relayout` reuse can re-solve it, while `set_tree` / `apply_delta` /
+    /// `set_text_options` clear the whole state through
+    /// [`V2AbiSession::clear_output_state`]).
+    #[cfg(feature = "sticky-v1")]
+    pub fn clear_sticky_v1_displacements(&mut self) {
+        self.sticky_v1.invalidate_displacements();
+    }
+
+    /// M423 `sticky-v1`: stage per-output-row scroll/viewport rows and re-solve
+    /// the displacement table without reflowing, mutating layout outputs or
+    /// bumping `relayout_count` / `output_generation`.
+    ///
+    /// `words` is the raw little-endian u32 word stream (`row_count * 8`
+    /// words, stride 8: `[node_row, scroll_x f32, scroll_y f32, view_x f32,
+    /// view_y f32, view_w f32, view_h f32, flags u32]`). An empty slice clears
+    /// the overrides and re-solves with the header scroll/viewport. Validation
+    /// failures return [`V2AbiError::InvalidRecord`] and leave the previous
+    /// overrides and displacement table untouched (atomic keep-old).
+    #[cfg(feature = "sticky-v1")]
+    pub fn set_sticky_scroll(&mut self, words: &[u32]) -> Result<(), V2AbiError> {
+        if words.is_empty() {
+            return self
+                .sticky_v1
+                .clear_overrides_and_solve()
+                .map_err(V2AbiError::Sticky);
+        }
+        let rows = crate::sticky_v1::decode_sticky_scroll_rows(words, self.sticky_v1.output_rows)
+            .map_err(|error| V2AbiError::InvalidRecord {
+                what: error.what,
+                value: error.value,
+            })?;
+        self.sticky_v1
+            .set_overrides_and_solve(rows)
+            .map_err(V2AbiError::Sticky)
     }
 
     /// 节点行表小端字节（32 B 头 + `rows * 136 B`，magic `R2RO`）。
@@ -8118,6 +8253,7 @@ pub extern "C" fn air_layout_register_font_asset(
 ) -> u32 {
     ffi_status(|| {
         with_wasm_session(handle, |slot| {
+            invalidate_sticky_v1_session(handle, &mut slot.session);
             #[cfg(feature = "abi-v3")]
             invalidate_session_segments(handle, &mut slot.session);
             if font_asset_id == V2_ABI_FONT_ASSET_NONE {
@@ -8135,6 +8271,7 @@ pub extern "C" fn air_layout_register_font_asset(
 pub extern "C" fn air_layout_stage_text_run(handle: u32, desc_ptr: *const V2AbiTextRunDesc) -> u32 {
     ffi_status(|| {
         with_wasm_session(handle, |slot| {
+            invalidate_sticky_v1_session(handle, &mut slot.session);
             #[cfg(feature = "abi-v3")]
             invalidate_session_segments(handle, &mut slot.session);
             let desc = borrow_arena_struct(desc_ptr, "text_run_desc")?;
@@ -8301,6 +8438,7 @@ fn set_tree_export_impl(
 ) -> u32 {
     ffi_status(|| {
         with_wasm_session(handle, |slot| {
+            invalidate_sticky_v1_session(handle, &mut slot.session);
             #[cfg(feature = "abi-v3")]
             invalidate_session_segments(handle, &mut slot.session);
             let header = borrow_arena_struct(header_ptr, "header")?;
@@ -8466,6 +8604,7 @@ pub extern "C" fn air_layout_apply_delta(
 ) -> u32 {
     ffi_status(|| {
         with_wasm_session(handle, |slot| {
+            invalidate_sticky_v1_session(handle, &mut slot.session);
             #[cfg(feature = "abi-v3")]
             invalidate_session_segments(handle, &mut slot.session);
             let desc = borrow_arena_struct(delta_ptr, "delta_desc")?;
@@ -8584,6 +8723,7 @@ pub extern "C" fn air_layout_lines_count(handle: u32) -> u32 {
 pub extern "C" fn air_layout_set_text_options(handle: u32, flags: u32) -> u32 {
     ffi_status(|| {
         with_wasm_session(handle, |slot| {
+            invalidate_sticky_v1_session(handle, &mut slot.session);
             #[cfg(feature = "abi-v3")]
             invalidate_session_segments(handle, &mut slot.session);
             slot.session.set_text_options(flags)
@@ -8669,6 +8809,89 @@ pub extern "C" fn air_layout_sticky_count(handle: u32) -> u32 {
     with_wasm_session_ref(handle, |slot| slot.session.sticky_row_count()).unwrap_or(0)
 }
 
+/// M423 `sticky-v1`: displacement table row stride in u32 words (= 4; each row
+/// is `[node_row u32, dx f32 bits, dy f32 bits, flags u32]`, 16 B).
+#[cfg(feature = "sticky-v1")]
+#[no_mangle]
+pub extern "C" fn air_layout_sticky_disp_stride_u32() -> u32 {
+    crate::sticky_v1::STICKY_DISP_STRIDE_U32
+}
+
+/// M423 `sticky-v1`: displacement table row count (one row per output row of
+/// the last successful relayout; 0 for invalid handle or no output yet).
+#[cfg(feature = "sticky-v1")]
+#[no_mangle]
+pub extern "C" fn air_layout_sticky_disp_count(handle: u32) -> u32 {
+    with_wasm_session_ref(handle, |slot| slot.session.sticky_disp_row_count()).unwrap_or(0)
+}
+
+/// M423 `sticky-v1`: displacement table read-only pointer (`count * 16` B;
+/// null for invalid handle or empty table). Valid until the next mutating call
+/// on the session or memory.grow.
+#[cfg(feature = "sticky-v1")]
+#[no_mangle]
+pub extern "C" fn air_layout_sticky_disp_ptr(handle: u32) -> *const u8 {
+    with_wasm_session_ref(handle, |slot| {
+        let words = slot.session.sticky_disp_words();
+        if words.is_empty() {
+            ptr::null()
+        } else {
+            words.as_ptr() as *const u8
+        }
+    })
+    .unwrap_or(ptr::null())
+}
+
+/// M423 `sticky-v1`: stage per-output-row scroll/viewport rows and re-solve
+/// the sticky displacement table without reflowing or bumping the layout
+/// output generation.
+///
+/// `rows_ptr` points to `row_count * 8` u32 words in the shared Layout slot
+/// arena (`[node_row u32, scroll_x f32, scroll_y f32, view_x f32, view_y f32,
+/// view_w f32, view_h f32, flags u32]` per row). `row_count == 0` clears the
+/// per-row overrides and falls back to the header scroll/viewport. Otherwise
+/// `row_count` must equal the output row count of the last successful relayout
+/// and every row's `node_row` must equal its index; all f32 fields must be
+/// finite, `view_w`/`view_h` >= 0 and `flags` == 0.
+///
+/// Status: `0` ok; `32` invalid handle; `29`/`30`/`43` null/misaligned/out-of-
+/// arena pointer; `31` capacity exceeded; `36` invalid row/count (`INVALID_RECORD`,
+/// atomic keep-old); `40` sticky solver error (atomic keep-old).
+#[cfg(feature = "sticky-v1")]
+#[no_mangle]
+pub extern "C" fn air_layout_sticky_set_scroll(
+    handle: u32,
+    rows_ptr: *const u32,
+    row_count: u32,
+) -> u32 {
+    ffi_status(|| {
+        with_wasm_session(handle, |slot| {
+            if row_count == 0 {
+                return slot.session.set_sticky_scroll(&[]);
+            }
+            if row_count as usize > V2_ABI_MAX_NODES {
+                return Err(V2AbiError::CapacityExceeded {
+                    what: "sticky_scroll.rows",
+                    requested: row_count as usize,
+                    limit: V2_ABI_MAX_NODES,
+                });
+            }
+            let word_count = row_count
+                .checked_mul(crate::sticky_v1::STICKY_SCROLL_STRIDE_WORDS)
+                .ok_or(V2AbiError::CapacityExceeded {
+                    what: "sticky_scroll.rows",
+                    requested: row_count as usize,
+                    limit: V2_ABI_MAX_NODES,
+                })?;
+            // SAFETY: 调用方保证 arena 切片存活期间不扩容；borrow_arena_slice
+            // 校验空/对齐/上限/槽窗口。
+            let words: &[u32] =
+                unsafe { borrow_arena_slice(rows_ptr, word_count, "sticky_scroll.rows")? };
+            slot.session.set_sticky_scroll(words)
+        })
+    })
+}
+
 /// resolved clip 几何表只读指针（可变长 little-endian word 记录流；记录头/载荷布局见
 /// [`V2_ABI_CLIP_HEADER_WORDS`] 与 [`V2_ABI_CLIP_SHAPE_KIND_*`]；无效句柄或空表返回 null）。
 #[no_mangle]
@@ -8730,6 +8953,7 @@ pub extern "C" fn air_layout_set_pseudo_specs(
 ) -> u32 {
     ffi_status(|| {
         with_wasm_session(handle, |slot| {
+            invalidate_sticky_v1_session(handle, &mut slot.session);
             #[cfg(feature = "abi-v3")]
             invalidate_session_segments(handle, &mut slot.session);
             let limit = V2_ABI_MAX_NODES.saturating_mul(2);
@@ -8808,6 +9032,7 @@ pub extern "C" fn air_layout_set_clip_shapes(
 ) -> u32 {
     ffi_status(|| {
         with_wasm_session(handle, |slot| {
+            invalidate_sticky_v1_session(handle, &mut slot.session);
             #[cfg(feature = "abi-v3")]
             invalidate_session_segments(handle, &mut slot.session);
             // SAFETY: 调用方保证 arena 切片存活期间不扩容；内部校验空/对齐/字节上限/槽窗口
@@ -8843,6 +9068,7 @@ pub extern "C" fn air_layout_set_side_tables(
 ) -> u32 {
     ffi_status(|| {
         with_wasm_session(handle, |slot| {
+            invalidate_sticky_v1_session(handle, &mut slot.session);
             #[cfg(feature = "abi-v3")]
             invalidate_session_segments(handle, &mut slot.session);
             // SAFETY: 调用方保证 arena 切片存活期间不扩容；内部校验空/对齐/字节上限/槽窗口
@@ -8874,6 +9100,7 @@ pub extern "C" fn air_layout_set_side_tables_ust1_from_segment(
 ) -> u32 {
     ffi_status(|| {
         with_wasm_session(handle, |slot| {
+            invalidate_sticky_v1_session(handle, &mut slot.session);
             invalidate_session_segments(handle, &mut slot.session);
             let words = borrow_ust1_side_tables_segment(segment_id)?;
             slot.session.set_side_tables_words(words)
@@ -8892,6 +9119,16 @@ pub extern "C" fn air_layout_set_side_tables_ust1_from_segment(
 fn invalidate_session_segments(handle: u32, session: &mut V2AbiSession) {
     let _ = audit_arena::handoff::invalidate_owner(audit_arena::ArenaSlot::Layout, handle);
     session.segment_ids = [0; 9];
+}
+
+/// M423 `sticky-v1`: invalidate the per-row sticky displacement table at the
+/// entry of every mutating handle export (mirrors `invalidate_session_segments`;
+/// fail-closed even when the mutation later fails). No-op when `sticky-v1` is
+/// off.
+#[inline]
+fn invalidate_sticky_v1_session(_handle: u32, _session: &mut V2AbiSession) {
+    #[cfg(feature = "sticky-v1")]
+    _session.clear_sticky_v1_displacements();
 }
 
 /// M247 `abi-v3`: fail-closed byte length conversion (`count * stride` must fit
@@ -12964,6 +13201,77 @@ mod tests {
         air_layout_session_free(handle);
         assert_eq!(air_layout_pseudo_ptr(handle), ptr::null());
         assert_eq!(air_layout_sticky_count(handle), 0);
+    }
+
+    // -----------------------------------------------------------------
+    // M423 sticky-v1: scroll-only displacement solve keeps layout outputs
+    // and relayout/output generation untouched
+    // -----------------------------------------------------------------
+
+    #[cfg(feature = "sticky-v1")]
+    #[test]
+    fn m423_sticky_v1_set_scroll_keeps_output_and_generation() {
+        let mut sticky_style = block(100.0, 30.0);
+        set_px(
+            &mut sticky_style,
+            TYPED_STYLE_WORD_TOP_UNIT,
+            TYPED_STYLE_WORD_TOP_VALUE,
+            10.0,
+        );
+        let styles = vec![block(200.0, 100.0), sticky_style];
+        let root = spec(-1, 0, 100);
+        let mut sticky = spec(0, 1, 101);
+        sticky.flags = V2NodeFlags::STICKY;
+        let mut session = build_session(styles, &[root, sticky]);
+        relayout_now(&mut session);
+
+        let before_output = session.output_bytes();
+        let before_sticky = session.sticky_row_words().to_vec();
+        let before_relayouts = session.relayout_count();
+        #[cfg(feature = "abi-v3")]
+        let before_generation = session.output_generation();
+
+        assert_eq!(session.sticky_disp_row_count(), 2);
+        assert_eq!(session.sticky_disp_output_rows(), 2);
+        let initial = session.sticky_disp_words().to_vec();
+        // Header scroll 0, top:10 -> sticky_start 10 -> dy 10 on row 1.
+        assert_eq!(f32::from_bits(initial[4 + 2]), 10.0);
+
+        // Override row 1: scroll_y=100, view 300x200 -> sticky_start 110, CB max 70 -> dy 70.
+        let mut words = vec![0u32; 2 * 8];
+        words[0] = 0;
+        words[5] = 300.0f32.to_bits();
+        words[6] = 200.0f32.to_bits();
+        words[8] = 1;
+        words[9] = 0.0f32.to_bits();
+        words[10] = 100.0f32.to_bits();
+        words[13] = 300.0f32.to_bits();
+        words[14] = 200.0f32.to_bits();
+        session.set_sticky_scroll(&words).expect("set_sticky_scroll");
+        let updated = session.sticky_disp_words().to_vec();
+        assert_eq!(updated.len(), 2 * 4);
+        assert_eq!(updated[4], 1);
+        assert_eq!(f32::from_bits(updated[4 + 2]), 70.0, "dy clamped to CB max 70");
+        assert_eq!(
+            updated[4 + 3],
+            crate::layout::rich_output::STICKY_FLAG_IS_STICKY
+                | crate::layout::rich_output::STICKY_FLAG_SHIFTED_Y
+                | crate::layout::rich_output::STICKY_FLAG_CLAMPED_BOTTOM
+        );
+
+        // Scroll-only solve: no reflow, no output/generation bump.
+        assert_eq!(session.relayout_count(), before_relayouts);
+        assert_eq!(session.output_bytes(), before_output);
+        assert_eq!(session.sticky_row_words(), before_sticky.as_slice());
+        assert!(session.has_output());
+        #[cfg(feature = "abi-v3")]
+        assert_eq!(session.output_generation(), before_generation);
+
+        // row_count == 0 clears overrides and restores the header scroll/viewport.
+        session.set_sticky_scroll(&[]).expect("clear sticky scroll");
+        let restored = session.sticky_disp_words().to_vec();
+        assert_eq!(f32::from_bits(restored[4 + 2]), 10.0);
+        assert_eq!(session.relayout_count(), before_relayouts);
     }
 
     // -----------------------------------------------------------------

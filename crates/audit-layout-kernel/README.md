@@ -12,15 +12,20 @@ default-feature source changes.
 | Feature set | `air_layout_*` functions | wasm module exports | Notes |
 | --- | --- | --- | --- |
 | default (`default = []`) | 34 | 37 | `memory`, `__data_end`, `__heap_base` + 34 functions; committed `dist/audit_layout_kernel.wasm` |
+| `--features sticky-v1` | 38 | 41 | independent of `abi-v2`; +4 M423 STICKY-1 exports (`air_layout_sticky_set_scroll`, `air_layout_sticky_disp_count`, `air_layout_sticky_disp_ptr`, `air_layout_sticky_disp_stride_u32`) |
 | `--features abi-v2` | 40 | 43 | +6 M205 CAP_TEXT exports (`air_layout_set_text_options`, `air_layout_glyphs_*`, `air_layout_text_out_*`) |
 | `--features abi-v3` | 44 | 47 | implies `abi-v2`; +4 Stage 5 handoff exports (M242 consumers + M247 producers) |
-| `--features text-layout-v1` | 45 | 48 | implies `abi-v2`; +5 M389 TEXT-1 slice exports (`air_layout_text_abi_version`, `air_layout_text_cluster_boundaries`, `air_layout_text_break_opportunities`, `air_layout_text_kinsoku_intervals`, `air_layout_text_measure`); standalone-only (not in `core_embed`) |
+| `--features text-layout-v1` | 45 | 48 | implies `abi-v2`; +5 M389 TEXT-1 slice exports (`air_layout_text_abi_version`, `air_layout_text_cluster_boundaries`, `air_layout_text_break_opportunities`, `air_layout_text_kinsoku_intervals`, `air_layout_text_measure`) |
 
-`abi-v2`, `abi-v3` and `text-layout-v1` are default off, so the committed
-default `dist/` artifact and the core ABI v1/v2 profiles keep their 34/37
-export surface. `text-layout-v1` is additive and standalone-only: it is not
-listed in `core_embed::EXPORTS`, so exposing it through the unified core
-requires a core rebuild (out of this crate's scope).
+Combining `sticky-v1` with the other additive features adds +4 to each
+surface: `abi-v2` + `sticky-v1` = 44 / 47, `abi-v2` + `text-layout-v1` +
+`sticky-v1` = 49 / 52, `abi-v3` + `sticky-v1` = 48 / 51, `abi-v3` +
+`text-layout-v1` + `sticky-v1` = 53 / 56.
+
+`abi-v2`, `abi-v3`, `text-layout-v1` and `sticky-v1` are default off, so the
+committed default `dist/` artifact and the core ABI v1/v2 profiles keep their
+34/37 export surface. `core_embed::EXPORTS` carries all ten feature-combination
+arms (M396 wired `text-layout-v1`; M423 added the `sticky-v1` arms).
 
 ### M242 `abi-v3` handoff consumers (S5-2a)
 
@@ -98,11 +103,12 @@ Generation and invalidation:
 ## Build, tests and provenance
 
 ```bash
-# default / abi-v2 / abi-v3 / text-layout-v1 tests
+# default / abi-v2 / abi-v3 / text-layout-v1 / sticky-v1 tests
 cargo test --offline --locked --manifest-path crates/audit-layout-kernel/Cargo.toml
 cargo test --offline --locked --manifest-path crates/audit-layout-kernel/Cargo.toml --features abi-v2
 cargo test --offline --locked --manifest-path crates/audit-layout-kernel/Cargo.toml --features abi-v3
 cargo test --offline --locked --manifest-path crates/audit-layout-kernel/Cargo.toml --features text-layout-v1
+cargo test --offline --locked --manifest-path crates/audit-layout-kernel/Cargo.toml --features sticky-v1
 
 # default standalone artifact (deterministic; 0 imports, 34 functions / 37 exports)
 CARGO_TARGET_DIR=out/layout-target cargo build --release --offline --locked \
@@ -114,6 +120,13 @@ CARGO_TARGET_DIR=out/layout-target-tv1 cargo build --release --offline --locked 
   --manifest-path crates/audit-layout-kernel/Cargo.toml
 mkdir -p out/text-layout-v1
 cp out/layout-target-tv1/wasm32-unknown-unknown/release/audit_layout_kernel.wasm out/text-layout-v1/
+
+# optional sticky-v1 artifact for the JS wasm parity test (not committed)
+CARGO_TARGET_DIR=out/layout-target-sticky cargo build --release --offline --locked \
+  --target wasm32-unknown-unknown --features sticky-v1 \
+  --manifest-path crates/audit-layout-kernel/Cargo.toml
+mkdir -p out/sticky-v1
+cp out/layout-target-sticky/wasm32-unknown-unknown/release/audit_layout_kernel.wasm out/sticky-v1/
 
 # optional abi-v3 standalone artifact for the JS wasm-surface tests (not committed)
 CARGO_TARGET_DIR=out/layout-target-v3 cargo build --release --offline --locked \
@@ -128,13 +141,24 @@ node --test test/kernel/*.test.mjs test/air-layout/*.test.mjs
 
 Provenance (size/SHA-256 are informational, not pinned in tests):
 
-- Default `dist/audit_layout_kernel.wasm` (M389 rebuild after the TEXT-1
-  line-break slice: UAX #29 grapheme-cluster guard in
+- Default `dist/audit_layout_kernel.wasm` (M423 rebuild after adding the
+  default-off `sticky-v1` slice: all new code is cfg-gated so the default
+  feature set keeps its 34 functions / 37 exports and the same
+  `1,021,679 B` size as the M389 artifact; the SHA-256 differs only because
+  the path dependencies embed the worktree path): `1,021,679 B`, SHA-256
+  `fa3c8683618b334a1bd5c7717b73192e055089964c8ec71aab6b186b59e89a21`,
+  0 imports, 34 `air_layout_*` functions / 37 exports.
+- Optional `sticky-v1` standalone artifact (not committed; 38 functions / 41
+  exports, 0 imports): `1,028,831 B`, SHA-256
+  `4a4e2966ea34aaff12c594a0f5495423cd41c7b341577af7bafc26d59d569562`
+  (`--features sticky-v1`, same worktree).
+- Previous default `dist/audit_layout_kernel.wasm` (M389 rebuild after the
+  TEXT-1 line-break slice: UAX #29 grapheme-cluster guard in
   `font_run_bridge::line_break_opportunities`; the `text-layout-v1` exports
   themselves stay behind the default-off feature): `1,021,679 B`, SHA-256
   `27fc62d6aef863a34635d0e4ecbe6491181229c0ea00e92675cfe72ac905b878`,
   0 imports, 34 `air_layout_*` functions / 37 exports (two clean
-  `CARGO_TARGET_DIR` rebuilds in this worktree byte-identical). Note: the
+  `CARGO_TARGET_DIR` rebuilds in that worktree byte-identical). Note: the
   artifact embeds the absolute source paths of the `audit-ust1` / `audit-arena`
   path dependencies in panic-location strings, so a rebuild from a different
   worktree path has the same size/exports but a different SHA-256.
@@ -221,3 +245,63 @@ Scope notes: the default inline packer (`inline.rs`) still uses pair-level
 the static tab-stop model (`space_advance * tab_size`, TEXT-1c); `text-transform`
 is not implemented in the kernel slice (TEXT-1e); the JS oracle path is
 unchanged apart from the additive read-only `breakOpportunities` export.
+
+## M423 STICKY-1 `sticky-v1` slice (default-off feature, additive exports)
+
+Per-frame sticky displacement table slice. Reuses the existing sticky solver
+(`layout::positioning::solve_sticky_tree` / `resolve_sticky_box_details`) with
+per-output-row scroll/viewport inputs and composes ancestor-or-self total
+displacement; a scroll-only `set_scroll` solve never reflows, never mutates the
+layout output tables and never bumps `relayout_count` / `output_generation`.
+Pure Rust helpers live in `src/sticky_v1.rs`; the 4 C ABI exports are gated
+behind `sticky-v1 = []` (independent of `abi-v2`; default 34/37 → 38/41).
+
+| Export | Inputs / outputs |
+| --- | --- |
+| `air_layout_sticky_set_scroll(handle, rows_ptr, row_count) -> u32` | stage per-output-row scroll/viewport rows (stride 8 u32/f32 words: `[node_row, scroll_x f32, scroll_y f32, view_x f32, view_y f32, view_w f32, view_h f32, flags u32]`); `row_count == 0` clears overrides and falls back to the header scroll/viewport; otherwise `row_count` must equal the last relayout's output row count and every `node_row` must equal its index; all f32 finite, `view_w`/`view_h >= 0`, reserved `flags == 0` |
+| `air_layout_sticky_disp_count(handle) -> u32` | displacement table row count (= output row count of the last successful relayout; 0 for invalid handle / no output) |
+| `air_layout_sticky_disp_ptr(handle) -> *const u8` | read-only pointer (`count * 16` B; null when empty/invalid) |
+| `air_layout_sticky_disp_stride_u32() -> u32` | displacement row stride in u32 words (= 4; 16 B) |
+
+Displacement row layout (4 little-endian u32 words = 16 B, one row per output
+row, ascending `node_row == index`):
+
+`[node_row u32, dx f32 bits, dy f32 bits, flags u32]`
+
+- `dx` / `dy`: ancestor-or-self composed total displacement
+  (`total[i] = own_shift[i] + total[parent[i]]`, mirroring the JS runtime
+  `stickyPaintLayoutOf` ancestor-or-self sum); non-sticky rows without a sticky
+  ancestor are `0/0`, plain descendants of a sticky node inherit the ancestor's
+  displacement.
+- `flags`: the row's own `STICKY_FLAG_*` mask from `solve_sticky_tree`
+  (`IS_STICKY` 1, `SHIFTED_X` 2, `SHIFTED_Y` 4, `CLAMPED_TOP` 8,
+  `CLAMPED_BOTTOM` 16, `CLAMPED_LEFT` 32, `CLAMPED_RIGHT` 64); 0 for non-sticky
+  rows even when their composed total is non-zero.
+
+Validation/status: `0` ok; `32` invalid handle; `29`/`30`/`43` null/misaligned/
+out-of-arena pointer; `31` capacity exceeded; `36` invalid row/count
+(`INVALID_RECORD`, atomic keep-old); `40` sticky solver error (atomic keep-old).
+Every mutating handle export (except `relayout` / `relayout_viewport`, which
+recompute the table) invalidates the displacement table at entry (fail-closed);
+`set_tree` / `apply_delta` / `set_text_options` drop the retained input snapshot
+through `clear_output_state`. A relayout resets per-row overrides and re-solves
+with the header scroll/viewport.
+
+Precision contract (f32 vs f64): the kernel solver and displacement rows are
+f32 (input geometry is already f32); the JS runtime `computeStickyDisplacement`
+oracle computes in f64. Parity compares with `max(1e-3 px, 1e-5 * |expected|)`
+(≈0.01 px at |d| = 1e4); the kernel does not emit f64.
+
+Tests: `src/sticky_v1.rs` unit tests (composition / clamp flags / preorder row
+mapping / decode matrix / atomic state), `tests/sticky_v1_abi.rs`
+(`--features sticky-v1`, 7 tests) and
+`test/air-layout/sticky-v1-wasm-parity.test.mjs` (optional feature-built wasm
+via `AUDIT_LAYOUT_STICKY_V1_WASM` or `out/sticky-v1/audit_layout_kernel.wasm`,
+otherwise skipped; 6-scene corpus vs JS f64 oracle + scroll-only invariance +
+negative matrix). `v2_abi::tests::m423_sticky_v1_set_scroll_keeps_output_and_generation`
+pins the no-reflow / no-generation-bump contract.
+
+Scope notes: the JS runtime/adapter (`src/air-runtime/runtime.mjs`,
+`src/air-layout/rust-layout.mjs`) and `crates/audit-core` are untouched; wiring
+the displacement table into the JS paint path and the unified core profile is a
+follow-up slice.

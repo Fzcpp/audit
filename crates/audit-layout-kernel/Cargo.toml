@@ -27,6 +27,14 @@ abi-v3 = ["abi-v2"]
 # unchanged. Wired into `core_embed` by M396 (core ABI v5: 45 / 49 layout
 # functions when combined with abi-v2 / abi-v3).
 text-layout-v1 = ["abi-v2"]
+# M423 STICKY-1: per-frame sticky displacement table slice. 4 additive exports
+# (`air_layout_sticky_set_scroll`, `air_layout_sticky_disp_count/_ptr/_stride_u32`,
+# stride 4 u32 words [node_row u32, dx f32, dy f32, flags u32]) reusing the
+# existing `positioning::solve_sticky_tree` solver with per-row scroll/viewport
+# inputs and ancestor-or-self displacement composition. Independent of abi-v2
+# (does not imply it); default off so the committed default 34/37 artifact and
+# the abi-v2/abi-v3/text-layout-v1 surfaces stay unchanged.
+sticky-v1 = []
 
 [lib]
 name = "audit_layout_kernel"
