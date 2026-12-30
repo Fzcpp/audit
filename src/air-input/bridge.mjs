@@ -336,6 +336,9 @@ import {
   OVERFLOW, STYLE_U32, readStyleU32,
 } from '../air-contracts/style-contract.mjs';
 import {
+  STYLE_RECORD_V2_STRIDE_WORDS, STYLE_V2_WORD,
+} from '../air-contracts/style-record-v2.mjs';
+import {
   elementChainOf, normalizeRect, normalizeViewport, normalizeWheelDeltas,
   parseOverscrollBehavior, parseTouchAction,
 } from './geometry.mjs';
@@ -2116,6 +2119,59 @@ export function createAirInputBridge(options = {}) {
     return !!(style.u32 && typeof style.u32.length === 'number' && style.u32.length >= 52);
   }
 
+  // StyleRecord v2 (128-word) rows: overflow axes live at v2 words 5/6 as
+  // 1-based enum codes (0 unset, visible=1, hidden=2, scroll=3, auto=4,
+  // clip=5); map them onto the legacy OVERFLOW codes the classifiers below
+  // already understand. Reading v1 slots 50/51 off a v2 row would hit
+  // unrelated layout words (rowGap/columnGap values).
+  const V2_OVERFLOW_TO_LEGACY = Object.freeze([
+    OVERFLOW.VISIBLE, OVERFLOW.VISIBLE, OVERFLOW.HIDDEN, OVERFLOW.SCROLL,
+    OVERFLOW.AUTO, OVERFLOW.CLIP,
+  ]);
+  function styleWordLength(style) {
+    try {
+      if (style instanceof ArrayBuffer) return Math.floor(style.byteLength / 4);
+      if (ArrayBuffer.isView(style)) {
+        return typeof style.length === 'number' ? style.length : Math.floor(style.byteLength / 4);
+      }
+      if (style && typeof style === 'object' && style.u32 && typeof style.u32.length === 'number') {
+        return style.u32.length;
+      }
+    } catch { return 0; }
+    return 0;
+  }
+  function isV2StyleRecordLike(style) {
+    return !!style && typeof style === 'object'
+      && styleWordLength(style) >= STYLE_RECORD_V2_STRIDE_WORDS;
+  }
+  function v2WordsOf(style) {
+    try {
+      if (style instanceof ArrayBuffer) {
+        if (style.byteLength < STYLE_RECORD_V2_STRIDE_WORDS * 4) return null;
+        return new Uint32Array(style, 0, STYLE_RECORD_V2_STRIDE_WORDS);
+      }
+      if (ArrayBuffer.isView(style)) {
+        if (style instanceof Uint32Array) {
+          return style.length >= STYLE_RECORD_V2_STRIDE_WORDS
+            ? style.subarray(0, STYLE_RECORD_V2_STRIDE_WORDS) : null;
+        }
+        if (style.byteLength >= STYLE_RECORD_V2_STRIDE_WORDS * 4) {
+          return new Uint32Array(style.buffer, style.byteOffset, STYLE_RECORD_V2_STRIDE_WORDS);
+        }
+        return null;
+      }
+      if (style && typeof style === 'object' && style.u32 && typeof style.u32.length === 'number'
+        && style.u32.length >= STYLE_RECORD_V2_STRIDE_WORDS) {
+        return style.u32;
+      }
+    } catch { return null; }
+    return null;
+  }
+  function v2OverflowLegacyCode(words, word) {
+    const code = words[word] >>> 0;
+    return code <= 5 ? V2_OVERFLOW_TO_LEGACY[code] : OVERFLOW.VISIBLE;
+  }
+
   // CSS overflow 值分类：'visible' | 'clip' | 'scrollable'（auto/scroll/hidden 均可编程滚动）。
   // 字符串支持多 token（如 VStyleDeclaration 双值简写 "auto scroll"），数值对应 OVERFLOW 枚举。
   function overflowValueKind(value) {
@@ -2156,7 +2212,11 @@ export function createAirInputBridge(options = {}) {
       if (!raw || typeof raw !== 'object') return null;
       let kx;
       let ky;
-      if (isStyleRecordLike(raw)) {
+      if (isV2StyleRecordLike(raw)) {
+        const words = v2WordsOf(raw);
+        kx = overflowValueKind(v2OverflowLegacyCode(words, STYLE_V2_WORD.OVERFLOW_X));
+        ky = overflowValueKind(v2OverflowLegacyCode(words, STYLE_V2_WORD.OVERFLOW_Y));
+      } else if (isStyleRecordLike(raw)) {
         kx = overflowValueKind(readStyleU32(raw, STYLE_U32.OVERFLOW_X));
         ky = overflowValueKind(readStyleU32(raw, STYLE_U32.OVERFLOW_Y));
       } else {
@@ -2239,7 +2299,11 @@ export function createAirInputBridge(options = {}) {
       if (!raw || typeof raw !== 'object') return { x: false, y: false };
       let kx;
       let ky;
-      if (isStyleRecordLike(raw)) {
+      if (isV2StyleRecordLike(raw)) {
+        const words = v2WordsOf(raw);
+        kx = gestureKindOfNumber(v2OverflowLegacyCode(words, STYLE_V2_WORD.OVERFLOW_X));
+        ky = gestureKindOfNumber(v2OverflowLegacyCode(words, STYLE_V2_WORD.OVERFLOW_Y));
+      } else if (isStyleRecordLike(raw)) {
         kx = gestureKindOfNumber(readStyleU32(raw, STYLE_U32.OVERFLOW_X));
         ky = gestureKindOfNumber(readStyleU32(raw, STYLE_U32.OVERFLOW_Y));
       } else {
