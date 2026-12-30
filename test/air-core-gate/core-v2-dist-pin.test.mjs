@@ -39,6 +39,10 @@
 // the linked `air_anim_sample` now accepts flag bits 2 (`ANC1` context) and
 // 3 (`ANM1` metadata); export surface unchanged (159 / 156 / ABI 2 / 0xffe,
 // 12 `air_anim_*` functions). The v1 `dist/` artifact is untouched.
+// M331 rebuilt `dist-v2`/`dist-v3` deterministically against the merged
+// M309 style kernel (extras-only fail-closed + facade getters, existing
+// outputs only): export surface unchanged (159 / 156 / ABI 2 / 0xffe, style
+// still 15 `air_style_*`); the v1 `dist/` artifact stays untouched.
 // The committed v1
 // dist/ artifact stays the default profile (112 exports / 109 functions /
 // ABI 1 / caps 0x7e; M227, M224, M234, M239, M244, M251, M257, M261 and

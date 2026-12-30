@@ -39,6 +39,10 @@
 // 3 (`ANM1` metadata); export surface unchanged (178 = 175 functions /
 // style 20 / ABI 3 / 0x1ffe, 12 `air_anim_*` functions). The v1 `dist/`
 // artifact is untouched.
+// M331 rebuilt `dist-v2`/`dist-v3` deterministically against the merged
+// M309 style kernel (extras-only fail-closed + facade getters, existing
+// outputs only): export surface unchanged (178 = 175 functions / style 20 /
+// ABI 3 / 0x1ffe); the v1 `dist/` artifact stays untouched.
 //
 // `tools/air-core-gate/core-gate.mjs` and `src/air-kernel-core/core-loader.mjs`
 // pin the same 175-export v3 surface, so the real-artifact gate evaluations
