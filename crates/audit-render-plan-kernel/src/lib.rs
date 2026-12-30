@@ -21,11 +21,20 @@
 //!
 //! Everything outside that slice (shadows, multi-layer background gradients,
 //! images, filters, backdrop, groups, clip-path shapes / clip table,
-//! selection, decorations, ellipsis, animation/transition sampling) is
-//! intentionally out of scope; input rows carrying the remaining SideRef
-//! words 109..119 (110 is the transform ref) fail closed with status
-//! `STATUS_UNSUPPORTED_FEATURE`. See `ABI.md` for the full input/output
-//! layout and the gap list.
+//! animation/transition sampling) is intentionally out of scope; input rows
+//! carrying the remaining SideRef words 109..119 (110 is the transform ref)
+//! fail closed with status `STATUS_UNSUPPORTED_FEATURE`. See `ABI.md` for the
+//! full input/output layout and the gap list.
+//!
+//! M268 S2c adds text decoration (underline/overline/line-through, solid /
+//! double / dotted / dashed / wavy bars), selection highlights, ellipsis
+//! truncation (staged ellipsis glyph descriptor) and background-clip:text
+//! gradient fill: descriptor rows appended to the styles table carry the
+//! records (magic 0x53430000 | kind), the text node rect_flags bits 8..31 hold
+//! the TEXT_PAINT id, run row words 13/14 hold decoration / ellipsis ids and
+//! item row word 70 carries the S2c text metadata bitfield (role 9
+//! text-decoration, role 10 selection). No export is added and no stride
+//! changes; feature code 29 covers oversized text-gradient stop lists.
 //!
 //! M258 adds pseudo-element support for tree node kind 2 (`::before` /
 //! `::after`): pseudo nodes join their origin element's children CSR (so the
@@ -280,6 +289,15 @@ pub const ITEM_OFF_RADIUS_Y: usize = 63;
 pub const ITEM_OFF_TEXTURE_REF_PRESENT: usize = 67;
 pub const ITEM_OFF_PSEUDO: usize = 68;
 pub const ITEM_OFF_PLACEHOLDER: usize = 69;
+/// M268 S2c text metadata bitfield (f32-exact integer bitmask): bit 0
+/// selected glyph, bit 1 ellipsis glyph (truncated run), bit 2 text-gradient
+/// fill sampled glyph, bit 3 text-decoration item, bit 4 selection highlight
+/// item, bits 5..7 decoration line code (1 underline, 2 overline, 3
+/// line-through), bits 8..10 decoration style code (0 solid, 1 double, 2
+/// dotted, 3 dashed, 4 wavy), bits 11..31 reserved zero. Word 71 stays
+/// reserved zero.
+pub const ITEM_OFF_TEXT_META: usize = 70;
+pub const ITEM_OFF_TEXT_META2: usize = 71;
 
 pub const ROLE_CODE_BACKGROUND: f64 = 1.0;
 pub const ROLE_CODE_BORDER: f64 = 2.0;
@@ -293,6 +311,56 @@ pub const ROLE_CODE_BACKDROP_BLUR: f64 = 6.0;
 pub const ROLE_CODE_FILTER: f64 = 7.0;
 /// Pseudo content placeholder BOX item role (JS `role: 'pseudo-content'`).
 pub const ROLE_CODE_PSEUDO_CONTENT: f64 = 8.0;
+/// Text decoration bar BOX item role (JS `role: 'text-decoration'`, M268).
+pub const ROLE_CODE_TEXT_DECORATION: f64 = 9.0;
+/// Selection highlight BOX item role (JS `role: 'selection'`, M268).
+pub const ROLE_CODE_SELECTION: f64 = 10.0;
+
+/// M268 S2c item word 70 text metadata bitfield (see `ITEM_OFF_TEXT_META`).
+pub const TEXT_META_SELECTED: u32 = 1 << 0;
+pub const TEXT_META_ELLIPSIS: u32 = 1 << 1;
+pub const TEXT_META_TEXT_GRADIENT: u32 = 1 << 2;
+pub const TEXT_META_DECORATION: u32 = 1 << 3;
+pub const TEXT_META_SELECTION: u32 = 1 << 4;
+pub const TEXT_META_DECO_LINE_SHIFT: u32 = 5;
+pub const TEXT_META_DECO_LINE_MASK: u32 = 0b111;
+pub const TEXT_META_DECO_STYLE_SHIFT: u32 = 8;
+pub const TEXT_META_DECO_STYLE_MASK: u32 = 0b111;
+pub const TEXT_META_KNOWN: u32 = 0x7FF;
+
+/// Text decoration line codes (item meta bits 5..7).
+pub const DECO_LINE_UNDERLINE: u32 = 1;
+pub const DECO_LINE_OVERLINE: u32 = 2;
+pub const DECO_LINE_LINE_THROUGH: u32 = 3;
+/// Text decoration style codes (item meta bits 8..10).
+pub const DECO_STYLE_SOLID: u32 = 0;
+pub const DECO_STYLE_DOUBLE: u32 = 1;
+pub const DECO_STYLE_DOTTED: u32 = 2;
+pub const DECO_STYLE_DASHED: u32 = 3;
+pub const DECO_STYLE_WAVY: u32 = 4;
+
+/// M268 S2c staged text metadata descriptor rows (appended to the styles
+/// input table, stride 128 u32 words, never referenced by a node `style_row`).
+/// Word 0 is `TEXT_META_MAGIC | kind`; descriptors are referenced by 1-based
+/// style-row id from the text node / run metadata words documented in ABI.md.
+pub const TEXT_META_MAGIC: u32 = 0x5343_0000;
+pub const TEXT_META_KIND_DECORATION: u32 = 1;
+pub const TEXT_META_KIND_SELECTION: u32 = 2;
+pub const TEXT_META_KIND_ELLIPSIS: u32 = 3;
+pub const TEXT_META_KIND_TEXT_GRADIENT: u32 = 4;
+/// Node-level text paint descriptor (selection + text gradient refs), referenced
+/// from a text node's  bits 8..31 (1-based style row id).
+pub const TEXT_META_KIND_TEXT_PAINT: u32 = 5;
+pub const TEXT_META_STRIDE_U32: usize = STYLE_STRIDE_U32;
+
+/// Text gradient descriptor stop cap (14 header words + 5 words/stop).
+pub const TEXT_GRADIENT_MAX_STOPS: usize = 22;
+pub const TEXT_GRADIENT_STOP_WORDS: usize = 5;
+pub const TEXT_GRADIENT_STOP_START: usize = 14;
+
+/// Feature code 29 (M268): text gradient descriptor carries more stops than
+/// the 128-word descriptor row can hold (`TEXT_GRADIENT_MAX_STOPS`).
+pub const FEATURE_TEXT_GRADIENT_STOPS: u32 = 29;
 
 pub const KIND_BOX: f64 = 1.0;
 pub const KIND_LINEAR_GRAD: f64 = 2.0;

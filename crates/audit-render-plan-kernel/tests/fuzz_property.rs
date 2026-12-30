@@ -140,6 +140,15 @@ const KNOWN_PROTOCOL_ERRORS: &[&str] = &[
     "pseudo-child-order-invalid",
     "pseudo-clip-out-of-bounds",
     "pseudo-clip-non-finite",
+    "text-meta-ref-out-of-range",
+    "text-meta-record-invalid",
+    "text-gradient-record-invalid",
+    "ellipsis-record-invalid",
+    "ellipsis-run-rect-missing",
+    "run-meta-reserved-nonzero",
+    "pseudo-run-meta-invalid",
+    "text-node-flags-invalid",
+    "glyph-flags-invalid",
 ];
 
 fn assert_known_plan_error(err: &PlanError) {
@@ -152,7 +161,7 @@ fn assert_known_plan_error(err: &PlanError) {
         }
         PlanError::Unsupported { feature, .. } => {
             assert!(
-                (1..=28).contains(feature),
+                (1..=29).contains(feature),
                 "unexpected unsupported feature code {feature}"
             );
         }
@@ -413,6 +422,7 @@ fn fuzz_style_decode_classifies_errors_and_upholds_invariants() {
                                 || row[4] > 5
                                 || row[5] > 5
                                 || row[6] > 5
+                                || row[75] > 1
                                 || row[81] > 2
                                 || row[83] > 1
                                 || row[86] > 3
@@ -1697,6 +1707,7 @@ fn random_item(rng: &mut Rng) -> Item {
         clip_shape: None,
         pseudo: 0,
         placeholder: false,
+        text_meta: 0,
     }
 }
 

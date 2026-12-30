@@ -36,6 +36,11 @@ pub const WORD_BORDER_COLOR_R: usize = 97;
 pub const WORD_BORDER_RADIUS_TL: usize = 101;
 pub const WORD_LETTER_SPACING: usize = 105;
 pub const WORD_FONT_WEIGHT: usize = 106;
+/// Font size scalar slot (kind 0 unset / 1 value + f32 bits, M268): read by
+/// the text decoration bar geometry (`textDecorationBars` auto thickness and
+/// offsets); unset / non-finite falls back to 16 px like JS `finiteOr`.
+pub const WORD_FONT_SIZE_KIND: usize = 75;
+pub const WORD_FONT_SIZE_VALUE: usize = 76;
 pub const WORD_GRADIENT_REF: usize = 108;
 pub const WORD_SIDE_REF_FIRST: usize = 108;
 pub const WORD_TRANSFORM_REF: usize = 110;
@@ -88,6 +93,8 @@ pub struct DecodedStyle {
     /// True when any padding unit word is set to a non-px unit.
     pub padding_non_px: bool,
     pub border_style: u32,
+    /// Resolved `font-size` px (words 75/76; kind 0 unset / non-finite -> 16).
+    pub font_size: f64,
     pub bg_color: [f64; 4],
     pub color: [f64; 4],
     pub border_color: [f64; 4],
@@ -224,6 +231,18 @@ pub fn decode_style(row: &[u32]) -> Result<DecodedStyle, StyleError> {
     }
 
     let border_style = decode_enum(row, WORD_BORDER_STYLE, BORDER_STYLE_DOTTED)?;
+    let font_size = match row[WORD_FONT_SIZE_KIND] {
+        0 => 16.0,
+        1 => {
+            let v = f32_bits_to_f64(row[WORD_FONT_SIZE_VALUE]);
+            if v.is_finite() && v > 0.0 {
+                v
+            } else {
+                16.0
+            }
+        }
+        _ => return Err(StyleError::Unsupported(crate::FEATURE_UNKNOWN_ENUM)),
+    };
     if row[WORD_VISIBILITY] != 0 {
         return Err(StyleError::Unsupported(crate::FEATURE_VISIBILITY));
     }
@@ -336,6 +355,7 @@ pub fn decode_style(row: &[u32]) -> Result<DecodedStyle, StyleError> {
         padding_widths,
         padding_non_px,
         border_style,
+        font_size,
         bg_color,
         color,
         border_color,

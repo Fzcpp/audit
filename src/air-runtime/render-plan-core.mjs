@@ -46,19 +46,28 @@
  *   - Adapter pre-scan rejects features the kernel cannot see (typed codes):
  *     pseudo elements (`STAGING_UNSUPPORTED_PSEUDO`), residual legacy paint
  *     fields not represented in the 128-word row — mix-blend-mode, isolation,
- *     text-decoration, selection style, background-clip:text / textGradient,
  *     outline (`STAGING_UNSUPPORTED_LEGACY_EXTRAS`), images / SVG resources
  *     (`STAGING_UNSUPPORTED_RESOURCE`), active animation/transition sampling
  *     inputs (`STAGING_UNSUPPORTED_ANIMATION`), text features without a row
- *     slot — run/glyph text-fill/text-shadow/selection/decoration/ellipsis and
- *     run-level stroke (`STAGING_UNSUPPORTED_TEXT`), layout-baked `%`
- *     translation shifts (`resolvedTransform`, `STAGING_UNSUPPORTED_BAKED_TRANSFORM`)
- *     and silently dropped legacy paint channels whose row ref is 0
- *     (`STAGING_UNSUPPORTED_STYLE`).
+ *     slot — run/glyph text-fill/text-shadow, run-level stroke, glyph-level
+ *     decoration/text-gradient, background-clip:text layer-list / legacy
+ *     gradient sources, >22 text-gradient stops, gradient directions / length
+ *     stops, ellipsis under an ancestor overflow clip (`STAGING_UNSUPPORTED_TEXT`),
+ *     layout-baked `%` translation shifts (`resolvedTransform`,
+ *     `STAGING_UNSUPPORTED_BAKED_TRANSFORM`) and silently dropped legacy paint
+ *     channels whose row ref is 0 (`STAGING_UNSUPPORTED_STYLE`).
+ *   - M268 S2c text metadata: text decoration / selection / ellipsis /
+ *     background-clip:text gradient fill are staged as descriptor rows
+ *     appended to the styles input table (magic 0x53430000 | kind 1..5;
+ *     TEXT_PAINT id in the text node rect_flags bits 8..31, decoration /
+ *     ellipsis ids in run words 13/14, selected flag in glyph flags bit 2)
+ *     and decoded back into item metadata + the textDecorations /
+ *     selectionHighlights mirrors (documented in ABI.md "S2c").
  *
  * Output mapping (kernel -> runtime plan):
- *   - item role codes 1..7 map to the JS role names (`background`, `border`,
- *     `glyph`, `gradient`, `shadow`, `backdrop-blur`, `filter`); items carry
+ *   - item role codes 1..10 map to the JS role names (`background`, `border`,
+ *     `glyph`, `gradient`, `shadow`, `backdrop-blur`, `filter`,
+ *     `pseudo-content`, `text-decoration`, `selection`); items carry
  *     the kernel matrix (`item.matrix` from the item matrix table) and
  *     resolved `originPx` when non-zero; `textShadow` layers are reattached
  *     from the text-shadow table to glyph items; composite items
@@ -71,9 +80,10 @@
  *     table descriptor. Gradient/shadow normalized objects are not
  *     reconstructed (the shader slots `extra`/`uvRect`/`flags`, `auxHandle`
  *     and `gradTable` are authoritative); `backgroundLayers` /
- *     `backgroundClipText` / `textDecorations` / `selectionHighlights` /
- *     `groups` mirrors stay empty (their features fail closed pre-scan or are
- *     emitted as ordinary gradient items + gradient table only).
+ *     `backgroundClipText` / `groups` mirrors stay empty (their features fail
+ *     closed pre-scan or are emitted as ordinary gradient items + gradient
+ *     table only); `textDecorations` / `selectionHighlights` are
+ *     materialized from the S2c items + staged descriptor metadata (M268).
  *
  * Core ABI v3 handoff segments: `buildFromSegments(input, segments)` (or
  * `buildPlan({ ...input, segments })`) consumes `STYLE_ROWS` (kind 1),
@@ -120,6 +130,7 @@ import { packUst1SideTables } from './anim-kernel-adapter.mjs';
 import {
   normalizeRect,
   normalizeStyle,
+  normalizeTextDecoration,
   normalizeTextRuns,
   normalizeViewport,
 } from './render-plan.mjs';
@@ -157,6 +168,35 @@ export const GRADIENT_STRIDE_U32 = 32;
 export const GRADIENT_STOP_STRIDE_U32 = 8;
 export const TRANSFORM_STRIDE_U32 = 20;
 export const TEXT_SHADOW_STRIDE_FLOATS = 8;
+
+// M268 S2c: staged text metadata descriptor rows appended to the styles input
+// table (stride 128 u32 words, never referenced by a node `style_row`). The
+// text node `rect_flags` bits 8..31 hold the 1-based TEXT_PAINT descriptor id,
+// run row words 13 / 14 hold decoration / ellipsis descriptor ids and run word
+// 15 is reserved zero.
+export const TEXT_META_STRIDE_U32 = STYLE_STRIDE_U32;
+export const TEXT_META_MAGIC = 0x53430000;
+export const TEXT_META_KIND = Object.freeze({
+  DECORATION: 1,
+  SELECTION: 2,
+  ELLIPSIS: 3,
+  TEXT_GRADIENT: 4,
+  TEXT_PAINT: 5,
+});
+export const TEXT_GRADIENT_MAX_STOPS = 22;
+export const TEXT_META_ITEM = Object.freeze({
+  SELECTED: 1,
+  ELLIPSIS: 2,
+  TEXT_GRADIENT: 4,
+  DECORATION: 8,
+  SELECTION: 16,
+  DECO_LINE_SHIFT: 5,
+  DECO_STYLE_SHIFT: 8,
+});
+export const TEXT_DECORATION_MODES = Object.freeze({
+  LINES: Object.freeze(['underline', 'overline', 'line-through', 'blink']),
+  STYLES: Object.freeze(['solid', 'double', 'dotted', 'dashed', 'wavy']),
+});
 
 export const RENDER_PLAN_CORE_STRIDES = Object.freeze({
   itemFloats: ITEM_STRIDE_FLOATS,
@@ -1185,6 +1225,8 @@ const ROLE_NAME_BY_CODE = Object.freeze({
   4: 'gradient',
   5: 'shadow',
   6: 'backdrop-blur',
+  9: 'text-decoration',
+  10: 'selection',
   7: 'filter',
 });
 const DISPLAY_NONE = DISPLAY.NONE;
@@ -1373,6 +1415,16 @@ function readExtraField(extras, keys) {
 }
 
 function checkStyleSupport({ nodeId, normalized, rawStyle, extras, row, rawLayout, providerLayers, providerPseudoLayers }) {
+  // M268 S2c: `background-clip: text` supports only an explicit `textGradient`
+  // object source; layer-list and legacy gradient-ref sources fail closed.
+  if (normalized.backgroundClip === 'text') {
+    if (Array.isArray(normalized.backgroundLayers) && normalized.backgroundLayers.length > 0) {
+      failText(nodeId, 'background-clip-text-layers');
+    }
+    if (normalized.gradRef !== null && normalized.gradRef !== undefined) {
+      failText(nodeId, 'background-clip-text-gradient-ref');
+    }
+  }
   // 1. Residual legacy paint fields with no 128-word row slot (fail closed).
   if (isNonNormalBlendValue(normalized.mixBlendMode)) failLegacyExtras(nodeId, 'mix-blend-mode', normalized.mixBlendMode);
   const extrasMix = readExtraField(extras, ['mixBlendMode', 'mix-blend-mode', 'mix_blend_mode']);
@@ -1388,33 +1440,10 @@ function checkStyleSupport({ nodeId, normalized, rawStyle, extras, row, rawLayou
     || (typeof extrasIso === 'string' && extrasIso.trim().toLowerCase() === 'isolate')) {
     failLegacyExtras(nodeId, 'isolation', 'isolate');
   }
-  if (normalized.textDecoration !== null && normalized.textDecoration !== undefined) {
-    failLegacyExtras(nodeId, 'text-decoration', normalized.textDecoration);
-  }
-  const rawDeco = rawStyle && typeof rawStyle === 'object'
-    ? readExtraField(rawStyle, ['textDecoration', 'text-decoration', 'textDecorationLine', 'text-decoration-line'])
-    : undefined;
-  const extrasDeco = readExtraField(extras, ['textDecoration', 'text-decoration', 'textDecorationLine', 'text-decoration-line']);
-  if (hasDecorationDeclaration(rawDeco) || hasDecorationDeclaration(extrasDeco)) {
-    failLegacyExtras(nodeId, 'text-decoration', rawDeco !== undefined ? rawDeco : extrasDeco);
-  }
-  if (present(normalized.selectionStyle) || hasSelectionDeclaration(rawStyle) || hasSelectionDeclaration(extras)) {
-    failLegacyExtras(nodeId, 'selectionStyle', 'selection');
-  }
-  const rawBgClip = rawStyle && typeof rawStyle === 'object'
-    ? readExtraField(rawStyle, ['backgroundClip', 'background-clip', 'background_clip'])
-    : undefined;
-  const extrasBgClip = readExtraField(extras, ['backgroundClip', 'background-clip', 'background_clip']);
-  if (normalized.backgroundClip === 'text'
-    || (typeof rawBgClip === 'string' && rawBgClip.trim().toLowerCase() === 'text')
-    || (typeof extrasBgClip === 'string' && extrasBgClip.trim().toLowerCase() === 'text')) {
-    failLegacyExtras(nodeId, 'background-clip:text', 'text');
-  }
-  const rawGradText = rawStyle && typeof rawStyle === 'object' ? readExtraField(rawStyle, ['textGradient', 'text_gradient']) : undefined;
-  const extrasGradText = readExtraField(extras, ['textGradient', 'text_gradient']);
-  if (present(normalized.textGradient) || present(rawGradText) || present(extrasGradText)) {
-    failLegacyExtras(nodeId, 'textGradient', 'text-gradient');
-  }
+  // M268 S2c: text decoration / selection / background-clip:text gradient fill
+  // are staged as text metadata descriptors (see the staging contract in the
+  // module header); only residual legacy paint fields without any kernel slot
+  // (outline) keep failing closed here.
   if (hasOutlineDeclaration(rawStyle) || hasOutlineDeclaration(extras)) {
     failLegacyExtras(nodeId, 'outline', 'outline');
   }
@@ -1460,7 +1489,6 @@ function checkStyleSupport({ nodeId, normalized, rawStyle, extras, row, rawLayou
   if (rawLayout && typeof rawLayout === 'object' && !Array.isArray(rawLayout)) {
     const resolvedTransform = readProp(rawLayout, 'resolvedTransform').value;
     if (resolvedTransform !== null && resolvedTransform !== undefined) failBakedTransform(nodeId);
-    if (readProp(rawLayout, 'ellipsis').value) failText(nodeId, 'ellipsis');
   }
 }
 
@@ -1521,16 +1549,6 @@ function checkRawRunFields(raw, nodeId) {
     }
     if (present(readProp(run, 'textFillColor').value)) failText(nodeId, 'run-text-fill');
     if (present(readProp(run, 'textStroke').value)) failText(nodeId, 'run-text-stroke');
-    if (hasDecorationDeclaration(readProp(run, 'textDecoration').value)
-      || hasDecorationDeclaration(readProp(run, 'text-decoration').value)) {
-      failText(nodeId, 'text-decoration');
-    }
-    if (readProp(run, 'selection').value === true
-      || readProp(run, 'selected').value === true
-      || present(readProp(run, 'selectionRange').value)
-      || (Array.isArray(readProp(run, 'selectionRanges').value) && readProp(run, 'selectionRanges').value.length > 0)) {
-      failText(nodeId, 'selection');
-    }
     if (present(readProp(run, 'textGradient').value)) failText(nodeId, 'text-gradient');
     for (const glyph of rawGlyphList(run)) {
       if (!glyph || typeof glyph !== 'object') continue;
@@ -1538,12 +1556,11 @@ function checkRawRunFields(raw, nodeId) {
         failText(nodeId, 'glyph-text-shadow');
       }
       if (present(readProp(glyph, 'textFillColor').value)) failText(nodeId, 'glyph-text-fill');
-      if (readProp(glyph, 'selection').value === true || readProp(glyph, 'selected').value === true) failText(nodeId, 'selection');
       if (hasDecorationDeclaration(readProp(glyph, 'textDecoration').value)
         || hasDecorationDeclaration(readProp(glyph, 'text-decoration').value)) {
-        failText(nodeId, 'text-decoration');
+        failText(nodeId, 'glyph-text-decoration');
       }
-      if (present(readProp(glyph, 'textGradient').value)) failText(nodeId, 'text-gradient');
+      if (present(readProp(glyph, 'textGradient').value)) failText(nodeId, 'glyph-text-gradient');
     }
   }
 }
@@ -1552,14 +1569,9 @@ function checkNormalizedRuns(runs, nodeId) {
   for (const run of runs) {
     if (run.textFillColor !== null && run.textFillColor !== undefined) failText(nodeId, 'run-text-fill');
     if (run.textStroke !== null && run.textStroke !== undefined) failText(nodeId, 'run-text-stroke');
-    if (run.textDecoration !== undefined && run.textDecoration !== null) failText(nodeId, 'text-decoration');
-    if (present(run.selectionRange)) failText(nodeId, 'selection');
-    if (run.selection === true) failText(nodeId, 'selection');
-    if (Array.isArray(run.selectionRanges) && run.selectionRanges.length > 0) failText(nodeId, 'selection');
     for (const glyph of run.glyphs) {
       if (glyph.textFillColor !== null && glyph.textFillColor !== undefined) failText(nodeId, 'glyph-text-fill');
-      if (glyph.textDecoration !== undefined && glyph.textDecoration !== null) failText(nodeId, 'text-decoration');
-      if (glyph.selection === true) failText(nodeId, 'selection');
+      if (glyph.textDecoration !== undefined && glyph.textDecoration !== null) failText(nodeId, 'glyph-text-decoration');
     }
   }
 }
@@ -1570,14 +1582,17 @@ function finiteTextureRef(value) {
   return Number.isFinite(n) ? n : null;
 }
 
-function stageTextRuns({ runs, nodeId, runRows, glyphRows, runsInfo }) {
+function stageTextRuns({ runs, nodeId, runRows, glyphRows, runsInfo, runMeta, nodeMetaInfo }) {
   let firstRunRow = 0xffffffff;
   const baseRunRow = runRows.length;
   for (let i = 0; i < runs.length; i += 1) {
     const run = runs[i];
+    const meta = (runMeta && runMeta[i]) || {};
+    const selectedFlags = Array.isArray(meta.selectedFlags) ? meta.selectedFlags : null;
     const runRow = new Uint32Array(RUN_STRIDE_U32);
     const glyphStart = glyphRows.length;
-    for (const glyph of run.glyphs) {
+    for (let gi = 0; gi < run.glyphs.length; gi += 1) {
+      const glyph = run.glyphs[gi];
       const grow = new Uint32Array(GLYPH_STRIDE_U32);
       const r = glyph.rect;
       grow[0] = f32Bits(r.x);
@@ -1599,7 +1614,8 @@ function stageTextRuns({ runs, nodeId, runRows, glyphRows, runsInfo }) {
       }
       const glyphTex = finiteTextureRef(glyph.textureRef);
       const hasGlyphTex = glyphTex !== null;
-      grow[12] = ((hasGlyphColor ? 1 : 0) | (hasGlyphTex ? 2 : 0)) >>> 0;
+      const selected = selectedFlags !== null && selectedFlags[gi] === true;
+      grow[12] = ((hasGlyphColor ? 1 : 0) | (hasGlyphTex ? 2 : 0) | (selected ? 4 : 0)) >>> 0;
       grow[13] = f32Bits(hasGlyphTex ? glyphTex : 0);
       const stroke = glyph.textStroke;
       if (stroke && Array.isArray(stroke.color) && stroke.color.length >= 4) {
@@ -1633,16 +1649,958 @@ function stageTextRuns({ runs, nodeId, runRows, glyphRows, runsInfo }) {
     }
     runRow[11] = f32Bits(hasRunTex ? runTex : 0);
     runRow[12] = i < runs.length - 1 ? (baseRunRow + i + 1) >>> 0 : 0xffffffff;
-    runRow[13] = 0;
-    runRow[14] = 0;
+    runRow[13] = (meta.decorationRef ?? 0) >>> 0;
+    runRow[14] = (meta.ellipsisRef ?? 0) >>> 0;
     runRow[15] = 0;
     runRows.push(runRow);
     if (glyphCount > 0) {
-      runsInfo.push({ nodeId, text: run.text, rect: { x: rr.x, y: rr.y, w: rr.w, h: rr.h }, glyphCount });
+      runsInfo.push({
+        nodeId,
+        text: run.text,
+        rect: { x: rr.x, y: rr.y, w: rr.w, h: rr.h },
+        glyphCount,
+        meta: meta.info || null,
+        nodeMeta: nodeMetaInfo || null,
+      });
     }
     if (i === 0) firstRunRow = baseRunRow;
   }
   return firstRunRow;
+}
+
+// ---------------------------------------------------------------------------
+// M268 S2c text metadata staging helpers
+// ---------------------------------------------------------------------------
+
+const TEXT_DECORATION_LINES_LIST = TEXT_DECORATION_MODES.LINES;
+const TEXT_DECORATION_STYLES_LIST = TEXT_DECORATION_MODES.STYLES;
+const DECO_LINE_CODE_BY_NAME = Object.freeze({ underline: 1, overline: 2, 'line-through': 3 });
+const DECO_STYLE_CODE_BY_NAME = Object.freeze({ solid: 0, double: 1, dotted: 2, dashed: 3, wavy: 4 });
+const DECO_LINE_NAME_BY_CODE = Object.freeze({ 1: 'underline', 2: 'overline', 3: 'line-through' });
+const DECO_STYLE_NAME_BY_CODE = Object.freeze({ 0: 'solid', 1: 'double', 2: 'dotted', 3: 'dashed', 4: 'wavy' });
+const DEFAULT_SELECTION_BACKGROUND = Object.freeze([0.2, 0.45, 0.85, 0.45]);
+
+function clamp01Number(value) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return 0;
+  return n < 0 ? 0 : (n > 1 ? 1 : n);
+}
+
+function stageColor4(value) {
+  if (Array.isArray(value) || ArrayBuffer.isView(value)) {
+    if (value.length < 3) return null;
+    const r = Number(value[0]);
+    const g = Number(value[1]);
+    const b = Number(value[2]);
+    const a = value.length >= 4 ? Number(value[3]) : 1;
+    if (![r, g, b, a].every(Number.isFinite)) return null;
+    return [clamp01Number(r), clamp01Number(g), clamp01Number(b), clamp01Number(a)];
+  }
+  if (value && typeof value === 'object') {
+    const r = value.r !== undefined ? value.r : value.R;
+    const g = value.g !== undefined ? value.g : value.G;
+    const b = value.b !== undefined ? value.b : value.B;
+    const a = value.a !== undefined ? value.a : (value.A !== undefined ? value.A : (value.alpha !== undefined ? value.alpha : 1));
+    if (![r, g, b, a].every((n) => typeof n === 'number' && Number.isFinite(n))) return null;
+    return [clamp01Number(r), clamp01Number(g), clamp01Number(b), clamp01Number(a)];
+  }
+  return null;
+}
+
+function emptyMetaRow(kind) {
+  const row = new Uint32Array(TEXT_META_STRIDE_U32);
+  row[0] = (TEXT_META_MAGIC | kind) >>> 0;
+  return row;
+}
+
+function cloneSelectionRecord(record) {
+  if (!record || typeof record !== 'object' || Array.isArray(record)) return null;
+  const backgroundColor = record.backgroundColor !== undefined && record.backgroundColor !== null
+    ? stageColor4(record.backgroundColor)
+    : null;
+  const color = record.color !== undefined && record.color !== null ? stageColor4(record.color) : null;
+  if (!backgroundColor && !color) return null;
+  return { backgroundColor, color };
+}
+
+function buildSelectionRow(record) {
+  const row = emptyMetaRow(TEXT_META_KIND.SELECTION);
+  let flags = 0;
+  const bg = record && record.backgroundColor ? stageColor4(record.backgroundColor) : null;
+  const fg = record && record.color ? stageColor4(record.color) : null;
+  if (bg) flags |= 1;
+  if (fg) flags |= 2;
+  row[1] = flags >>> 0;
+  if (bg) for (let i = 0; i < 4; i += 1) row[2 + i] = f32Bits(bg[i]);
+  if (fg) for (let i = 0; i < 4; i += 1) row[6 + i] = f32Bits(fg[i]);
+  return row;
+}
+
+function resolveDecorationMeta(record, baseColor) {
+  if (!record || typeof record !== 'object' || !Array.isArray(record.lines) || record.lines.length === 0) return null;
+  const color = record.color !== null && record.color !== undefined
+    ? stageColor4(record.color)
+    : (baseColor !== null && baseColor !== undefined ? stageColor4(baseColor) : null);
+  const thickness = typeof record.thickness === 'number' && Number.isFinite(record.thickness) && record.thickness > 0
+    ? record.thickness
+    : null;
+  const offset = typeof record.offset === 'number' && Number.isFinite(record.offset) ? record.offset : null;
+  const style = typeof record.style === 'string' ? record.style : 'solid';
+  return {
+    record: { lines: record.lines.slice(), style, thickness, offset },
+    color,
+  };
+}
+
+function decorationLineStyleCodes(meta) {
+  let lineCode = 0;
+  let styleCode = 0;
+  for (const line of meta.record.lines || []) {
+    const code = DECO_LINE_CODE_BY_NAME[line];
+    if (code) {
+      lineCode = code;
+      break;
+    }
+  }
+  styleCode = DECO_STYLE_CODE_BY_NAME[meta.record.style] !== undefined ? DECO_STYLE_CODE_BY_NAME[meta.record.style] : 0;
+  return { lineCode, styleCode };
+}
+
+function buildDecorationRow(meta) {
+  const row = emptyMetaRow(TEXT_META_KIND.DECORATION);
+  let lines = 0;
+  for (const line of meta.record.lines || []) {
+    const bit = TEXT_DECORATION_LINES_LIST.indexOf(line);
+    if (bit >= 0) lines |= 1 << bit;
+  }
+  const styleName = TEXT_DECORATION_STYLES_LIST.includes(meta.record.style) ? meta.record.style : 'solid';
+  const styleCode = DECO_STYLE_CODE_BY_NAME[styleName];
+  let flags = (lines & 0xF) | ((styleCode & 0x7) << 4);
+  if (meta.record.thickness !== null && meta.record.thickness !== undefined) flags |= 1 << 7;
+  if (meta.record.offset !== null && meta.record.offset !== undefined) flags |= 1 << 8;
+  const color = meta.color ? stageColor4(meta.color) : null;
+  if (color) flags |= 1 << 9;
+  row[1] = flags >>> 0;
+  if (meta.record.thickness !== null && meta.record.thickness !== undefined) row[2] = f32Bits(meta.record.thickness);
+  if (meta.record.offset !== null && meta.record.offset !== undefined) row[3] = f32Bits(meta.record.offset);
+  if (color) for (let i = 0; i < 4; i += 1) row[4 + i] = f32Bits(color[i]);
+  return row;
+}
+
+function buildTextPaintRow({ selectionRef = 0, gradientRef = 0 }) {
+  const row = emptyMetaRow(TEXT_META_KIND.TEXT_PAINT);
+  let flags = 0;
+  if (selectionRef) flags |= 1;
+  if (gradientRef) flags |= 2;
+  row[1] = flags >>> 0;
+  row[2] = selectionRef >>> 0;
+  row[3] = gradientRef >>> 0;
+  return row;
+}
+
+function resolveGradientStopOffsetsAdapter(entries) {
+  const n = entries.length;
+  if (n === 0) return [];
+  const pos = entries.map((entry) => (typeof entry.offset === 'number' && Number.isFinite(entry.offset) ? entry.offset : null));
+  if (n >= 2) {
+    if (pos[0] === null) pos[0] = 0;
+    if (pos[n - 1] === null) pos[n - 1] = 1;
+  } else if (pos[0] === null) {
+    pos[0] = 0;
+  }
+  let last = null;
+  for (let i = 0; i < n; i += 1) {
+    if (pos[i] === null) continue;
+    if (last !== null && pos[i] < last) pos[i] = last;
+    last = pos[i];
+  }
+  let i = 0;
+  while (i < n) {
+    if (pos[i] !== null) {
+      i += 1;
+      continue;
+    }
+    const start = i - 1;
+    let end = i;
+    while (end < n && pos[end] === null) end += 1;
+    if (end >= n || start < 0) break;
+    const p0 = pos[start];
+    const p1 = pos[end];
+    const span = end - start;
+    for (let k = i; k < end; k += 1) pos[k] = p0 + ((p1 - p0) * (k - start)) / span;
+    i = end;
+  }
+  let prev = 0;
+  const out = [];
+  for (let k = 0; k < n; k += 1) {
+    let offset = clamp01Number(pos[k] === null ? 0 : pos[k]);
+    if (offset < prev) offset = prev;
+    prev = offset;
+    out.push(offset);
+  }
+  return out;
+}
+
+function fillRepeatingStopPositionsAdapter(entries) {
+  const n = entries.length;
+  if (n === 0) return [];
+  const pos = entries.map((entry) => (typeof entry.offset === 'number' && Number.isFinite(entry.offset) ? entry.offset : null));
+  if (n >= 2) {
+    if (pos[0] === null) pos[0] = 0;
+    if (pos[n - 1] === null) pos[n - 1] = 1;
+  } else if (pos[0] === null) {
+    pos[0] = 0;
+  }
+  let last = null;
+  for (let i = 0; i < n; i += 1) {
+    if (pos[i] === null) continue;
+    if (last !== null && pos[i] < last) pos[i] = last;
+    last = pos[i];
+  }
+  let i = 0;
+  while (i < n) {
+    if (pos[i] !== null) {
+      i += 1;
+      continue;
+    }
+    const start = i - 1;
+    let end = i;
+    while (end < n && pos[end] === null) end += 1;
+    if (end >= n || start < 0) {
+      const fallback = start >= 0 ? pos[start] : (end < n ? pos[end] : 0);
+      for (let k = i; k < n; k += 1) pos[k] = fallback;
+      break;
+    }
+    const p0 = pos[start];
+    const p1 = pos[end];
+    const span = end - start;
+    for (let k = i; k < end; k += 1) pos[k] = p0 + ((p1 - p0) * (k - start)) / span;
+    i = end;
+  }
+  let prev = null;
+  for (let k = 0; k < n; k += 1) {
+    let v = pos[k];
+    if (typeof v !== 'number' || !Number.isFinite(v)) v = prev === null ? 0 : prev;
+    if (prev !== null && v < prev) v = prev;
+    pos[k] = v;
+    prev = v;
+  }
+  return pos;
+}
+
+function optionalFiniteNumber(value) {
+  return typeof value === 'number' && Number.isFinite(value) ? value : null;
+}
+
+function readStopOffsetAdapter(stop) {
+  const raw = stop.offset !== undefined && stop.offset !== null
+    ? stop.offset
+    : (stop.position !== undefined && stop.position !== null
+      ? stop.position
+      : (stop.pos !== undefined && stop.pos !== null ? stop.pos : null));
+  if (raw === null || raw === undefined) return null;
+  if (typeof raw === 'number') return Number.isFinite(raw) ? raw : null;
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    const pct = /^([+-]?(?:\d+\.?\d*|\.\d+))%$/.exec(trimmed);
+    if (pct) {
+      const v = Number(pct[1]) / 100;
+      return Number.isFinite(v) ? v : null;
+    }
+    const n = Number(trimmed);
+    return Number.isFinite(n) ? n : null;
+  }
+  return null;
+}
+
+function parseRadialLengthAdapter(token) {
+  if (typeof token !== 'string') return null;
+  const t = token.trim().toLowerCase();
+  if (!t) return null;
+  const match = /^([+-]?(?:\d+\.?\d*|\.\d+))(px|%)?$/.exec(t);
+  if (!match) return null;
+  const value = Number(match[1]);
+  if (!Number.isFinite(value)) return null;
+  return { value, percent: match[2] === '%' };
+}
+
+function radialAxisOffsetAdapter(edge, offsetPx, size) {
+  if (edge === 'right' || edge === 'bottom') return size / 2 - offsetPx;
+  return offsetPx - size / 2;
+}
+
+function parseRadialPositionAdapter(parts, w, h) {
+  let horizontal = null;
+  let vertical = null;
+  let index = 0;
+  const setHorizontal = (edge, spec) => {
+    if (horizontal === null) horizontal = { edge, value: spec ? spec.value : 0, percent: spec ? spec.percent : false };
+  };
+  const setVertical = (edge, spec) => {
+    if (vertical === null) vertical = { edge, value: spec ? spec.value : 0, percent: spec ? spec.percent : false };
+  };
+  const takeOffset = (edgeIndex) => {
+    if (edgeIndex + 1 >= parts.length) return { spec: null, next: edgeIndex + 1 };
+    const spec = parseRadialLengthAdapter(parts[edgeIndex + 1]);
+    if (!spec) return { spec: null, next: edgeIndex + 1 };
+    return { spec, next: edgeIndex + 2 };
+  };
+  while (index < parts.length) {
+    const token = parts[index];
+    if (token === 'center') {
+      index += 1;
+      continue;
+    }
+    if (token === 'left' || token === 'right') {
+      const took = takeOffset(index);
+      setHorizontal(token, took.spec);
+      index = took.next;
+      continue;
+    }
+    if (token === 'top' || token === 'bottom') {
+      const took = takeOffset(index);
+      setVertical(token, took.spec);
+      index = took.next;
+      continue;
+    }
+    const spec = parseRadialLengthAdapter(token);
+    if (spec) {
+      if (vertical === null && (horizontal !== null || index > 0)) setVertical('top', spec);
+      else if (horizontal === null) setHorizontal('left', spec);
+      else if (vertical === null) setVertical('top', spec);
+    }
+    index += 1;
+  }
+  let cx = 0;
+  let cy = 0;
+  if (horizontal) {
+    const offsetPx = horizontal.percent ? (horizontal.value / 100) * w : horizontal.value;
+    cx = radialAxisOffsetAdapter(horizontal.edge, offsetPx, w);
+  }
+  if (vertical) {
+    const offsetPx = vertical.percent ? (vertical.value / 100) * h : vertical.value;
+    cy = radialAxisOffsetAdapter(vertical.edge, offsetPx, h);
+  }
+  return { cx, cy };
+}
+
+// Mirror of JS `radialGeometryOf` (render-plan.mjs): descriptor grammar
+// (`circle|ellipse|closest-side|farthest-side|closest-corner|farthest-corner`
+// + `<size>`s + `at <position>`) and explicit radius/rx/ry/center fields.
+function radialGeometryOfAdapter(gradient, w, h) {
+  const ww = Math.max(0, optionalFiniteNumber(w) === null ? 0 : w);
+  const hh = Math.max(0, optionalFiniteNumber(h) === null ? 0 : h);
+  let centerX = gradient.centerX;
+  let centerY = gradient.centerY;
+  let shape = 'ellipse';
+  let extent = 'farthest-corner';
+  let descriptorRx = null;
+  let descriptorRy = null;
+  const descriptor = typeof gradient.descriptor === 'string' ? gradient.descriptor.trim().toLowerCase() : '';
+  if (descriptor) {
+    const atIndex = descriptor.search(/\bat\b/);
+    const shapePart = atIndex >= 0 ? descriptor.slice(0, atIndex).trim() : descriptor;
+    const positionPart = atIndex >= 0 ? descriptor.slice(atIndex + 2).trim() : '';
+    const sizes = [];
+    for (const tok of shapePart.split(/\s+/).filter(Boolean)) {
+      if (tok === 'circle' || tok === 'ellipse') shape = tok;
+      else if (tok === 'closest-side' || tok === 'farthest-side' || tok === 'closest-corner' || tok === 'farthest-corner') extent = tok;
+      else {
+        const spec = parseRadialLengthAdapter(tok);
+        if (spec) sizes.push(spec);
+      }
+    }
+    if (sizes.length === 1) {
+      const only = sizes[0];
+      if (only.percent) {
+        descriptorRx = (only.value / 100) * ww;
+        descriptorRy = (only.value / 100) * hh;
+      } else {
+        descriptorRx = only.value;
+        descriptorRy = only.value;
+      }
+    } else if (sizes.length >= 2) {
+      const rxSpec = sizes[0];
+      const rySpec = sizes[1];
+      descriptorRx = rxSpec.percent ? (rxSpec.value / 100) * ww : rxSpec.value;
+      descriptorRy = rySpec.percent ? (rySpec.value / 100) * hh : rySpec.value;
+    }
+    if (positionPart) {
+      const position = parseRadialPositionAdapter(positionPart.split(/\s+/).filter(Boolean), ww, hh);
+      if (centerX === null || centerX === undefined) centerX = position.cx;
+      if (centerY === null || centerY === undefined) centerY = position.cy;
+    }
+  }
+  const cx = centerX !== null && centerX !== undefined ? (optionalFiniteNumber(centerX) === null ? 0 : centerX) : 0;
+  const cy = centerY !== null && centerY !== undefined ? (optionalFiniteNumber(centerY) === null ? 0 : centerY) : 0;
+  const dxLeft = Math.max(0, ww / 2 + cx);
+  const dxRight = Math.max(0, ww / 2 - cx);
+  const dyTop = Math.max(0, hh / 2 + cy);
+  const dyBottom = Math.max(0, hh / 2 - cy);
+  let rx = gradient.rx;
+  let ry = gradient.ry;
+  if ((rx === null || rx === undefined) && (ry === null || ry === undefined)
+    && gradient.radius !== null && gradient.radius !== undefined) {
+    rx = gradient.radius;
+    ry = gradient.radius;
+  }
+  if (rx === null || rx === undefined) rx = descriptorRx;
+  if (ry === null || ry === undefined) ry = descriptorRy;
+  if (rx === null || ry === null) {
+    let computedX;
+    let computedY;
+    if (shape === 'circle') {
+      let r;
+      if (extent === 'closest-side') {
+        r = Math.min(dxLeft, dxRight, dyTop, dyBottom);
+      } else if (extent === 'farthest-side') {
+        r = Math.max(dxLeft, dxRight, dyTop, dyBottom);
+      } else {
+        const corners = [
+          Math.hypot(dxLeft, dyTop), Math.hypot(dxLeft, dyBottom),
+          Math.hypot(dxRight, dyTop), Math.hypot(dxRight, dyBottom),
+        ];
+        r = extent === 'closest-corner' ? Math.min.apply(null, corners) : Math.max.apply(null, corners);
+      }
+      computedX = r;
+      computedY = r;
+    } else if (extent === 'closest-side') {
+      computedX = Math.min(dxLeft, dxRight);
+      computedY = Math.min(dyTop, dyBottom);
+    } else if (extent === 'farthest-side') {
+      computedX = Math.max(dxLeft, dxRight);
+      computedY = Math.max(dyTop, dyBottom);
+    } else {
+      const baseRx = extent === 'closest-corner' ? Math.min(dxLeft, dxRight) : Math.max(dxLeft, dxRight);
+      const baseRy = extent === 'closest-corner' ? Math.min(dyTop, dyBottom) : Math.max(dyTop, dyBottom);
+      const sRx = baseRx > 0 ? baseRx : 1;
+      const sRy = baseRy > 0 ? baseRy : 1;
+      const scales = [[dxLeft, dyTop], [dxLeft, dyBottom], [dxRight, dyTop], [dxRight, dyBottom]]
+        .map((pair) => Math.hypot(pair[0] / sRx, pair[1] / sRy));
+      const k = extent === 'closest-corner' ? Math.min.apply(null, scales) : Math.max.apply(null, scales);
+      computedX = baseRx * k;
+      computedY = baseRy * k;
+    }
+    if (rx === null) rx = computedX;
+    if (ry === null) ry = computedY;
+  }
+  return {
+    rx: Math.max(optionalFiniteNumber(rx) === null ? 0 : rx, 0.0001),
+    ry: Math.max(optionalFiniteNumber(ry) === null ? 0 : ry, 0.0001),
+    cx,
+    cy,
+  };
+}
+
+function buildTextGradient(rawGradient, frame, nodeId) {
+  if (!rawGradient || typeof rawGradient !== 'object') return null;
+  const kindRaw = rawGradient.kind !== undefined ? rawGradient.kind
+    : (rawGradient.type !== undefined ? rawGradient.type : rawGradient.gradientType);
+  const kind = kindRaw === 'radial' ? 'radial' : 'linear';
+  const stopsRaw = Array.isArray(rawGradient.stops) ? rawGradient.stops : [];
+  if (stopsRaw.length === 0) return null;
+  const entries = [];
+  for (const stop of stopsRaw) {
+    let offset = null;
+    let colorRaw = null;
+    if (Array.isArray(stop) && stop.length >= 2) {
+      const rawOffset = stop[0] === null || stop[0] === undefined ? null : Number(stop[0]);
+      offset = Number.isFinite(rawOffset) ? rawOffset : null;
+      colorRaw = stop[1];
+    } else if (stop && typeof stop === 'object') {
+      offset = readStopOffsetAdapter(stop);
+      colorRaw = stop.color;
+      if (stop.length && typeof stop.length === 'object') failText(nodeId, 'text-gradient-stop-length');
+    } else {
+      continue;
+    }
+    entries.push({ offset, color: stageColor4(colorRaw) || [0, 0, 0, 1] });
+  }
+  if (entries.length === 0) return null;
+  if (entries.length > TEXT_GRADIENT_MAX_STOPS) failText(nodeId, 'text-gradient-stops', { stops: entries.length });
+  const rawAngle = rawGradient.angle !== null ? rawGradient.angle : rawGradient.angleDeg;
+  let angle = optionalFiniteNumber(rawAngle);
+  if (angle === null) angle = optionalFiniteNumber(rawGradient.angleDeg);
+  if (angle === null) {
+    if (rawGradient.direction !== undefined || rawGradient.from !== undefined) {
+      failText(nodeId, 'text-gradient-direction');
+    }
+    angle = 180;
+  }
+  const descriptor = typeof rawGradient.descriptor === 'string' ? rawGradient.descriptor : null;
+  const rawRadius = optionalFiniteNumber(rawGradient.radius);
+  const radius = rawRadius !== null && rawRadius > 0 ? rawRadius : null;
+  const rxRaw = optionalFiniteNumber(rawGradient.rx);
+  const ryRaw = optionalFiniteNumber(rawGradient.ry);
+  const centerXRaw = optionalFiniteNumber(rawGradient.centerX !== undefined ? rawGradient.centerX : rawGradient.cx);
+  const centerYRaw = optionalFiniteNumber(rawGradient.centerY !== undefined ? rawGradient.centerY : rawGradient.cy);
+  const repeating = rawGradient.repeating === true;
+  const offsets = repeating
+    ? fillRepeatingStopPositionsAdapter(entries)
+    : resolveGradientStopOffsetsAdapter(entries);
+  const stops = entries.map((entry, i) => ({ offset: offsets[i], color: entry.color.slice() }));
+  // The kernel descriptor carries resolved radial geometry (rx/ry/cx/cy) so
+  // the kernel radial_geometry_of reproduces JS radialGeometryOf(descriptor).
+  let stageRadius = radius;
+  let stageRx = rxRaw;
+  let stageRy = ryRaw;
+  let stageCx = centerXRaw;
+  let stageCy = centerYRaw;
+  if (kind === 'radial') {
+    const geom = radialGeometryOfAdapter({
+      descriptor,
+      centerX: centerXRaw,
+      centerY: centerYRaw,
+      rx: rxRaw,
+      ry: ryRaw,
+      radius,
+    }, frame[2], frame[3]);
+    stageRadius = null;
+    stageRx = geom.rx;
+    stageRy = geom.ry;
+    stageCx = geom.cx;
+    stageCy = geom.cy;
+  }
+  const row = emptyMetaRow(TEXT_META_KIND.TEXT_GRADIENT);
+  row[1] = ((repeating ? 1 : 0) | (kind === 'radial' ? 2 : 0)) >>> 0;
+  row[2] = f32Bits(angle);
+  row[3] = stageRadius === null ? f32Bits(NaN) : f32Bits(stageRadius);
+  row[4] = stageRx === null ? f32Bits(NaN) : f32Bits(stageRx);
+  row[5] = stageRy === null ? f32Bits(NaN) : f32Bits(stageRy);
+  row[6] = stageCx === null ? f32Bits(NaN) : f32Bits(stageCx);
+  row[7] = stageCy === null ? f32Bits(NaN) : f32Bits(stageCy);
+  for (let i = 0; i < 4; i += 1) row[8 + i] = f32Bits(frame[i]);
+  row[12] = stops.length >>> 0;
+  row[13] = 0;
+  for (let i = 0; i < stops.length; i += 1) {
+    const base = 14 + i * 5;
+    row[base] = f32Bits(stops[i].offset);
+    for (let k = 0; k < 4; k += 1) row[base + 1 + k] = f32Bits(stops[i].color[k]);
+  }
+  const normalized = {
+    kind,
+    stops,
+    angle,
+    descriptor,
+    radius,
+    rx: rxRaw,
+    ry: ryRaw,
+    centerX: centerXRaw,
+    centerY: centerYRaw,
+    repeating,
+  };
+  return { row, normalized, frame: frame.slice() };
+}
+
+function glyphCodePointOfAdapter(glyph) {
+  if (!glyph) return undefined;
+  if (glyph.codePoint !== undefined && glyph.codePoint !== null) return glyph.codePoint;
+  if (typeof glyph.char === 'string' && glyph.char.length > 0) return glyph.char.codePointAt(0);
+  return undefined;
+}
+
+function glyphUvsValidAdapter(glyph) {
+  return Boolean(glyph) && Array.isArray(glyph.uvs) && glyph.uvs.length === 4
+    && glyph.uvs.every((v) => typeof v === 'number' && Number.isFinite(v));
+}
+
+function glyphTextureRefAdapter(glyph) {
+  if (!glyph) return null;
+  const value = glyph.textureRef;
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : null;
+}
+
+function normalizeEllipsisStroke(stroke) {
+  if (!stroke || typeof stroke !== 'object') return null;
+  const width = Number(stroke.width);
+  const color = stageColor4(stroke.color);
+  if (!(Number.isFinite(width) && width > 0) || !color || !(color[3] > 0)) return null;
+  return { width, color };
+}
+
+function probeEllipsisGlyphAdapter(provider, providerCtx, layoutRect) {
+  if (typeof provider !== 'function') return null;
+  try {
+    const synthetic = {
+      nodeId: -123456789,
+      nodeType: 3,
+      tagName: '#TEXT',
+      textContent: '\u2026\u2026',
+      childNodes: [],
+    };
+    const probeCtx = { ...providerCtx, node: synthetic };
+    const raw = provider(synthetic, probeCtx);
+    if (raw === null || raw === undefined) return null;
+    const probeRuns = normalizeTextRuns(synthetic, raw, layoutRect);
+    const glyphs = [];
+    for (const probeRun of probeRuns) {
+      if (probeRun && Array.isArray(probeRun.glyphs)) {
+        for (const glyph of probeRun.glyphs) glyphs.push(glyph);
+      }
+    }
+    if (glyphs.length < 2) return null;
+    const first = glyphs[0];
+    const second = glyphs[1];
+    const advance = second.rect.x - first.rect.x;
+    if (glyphCodePointOfAdapter(first) !== 0x2026) return null;
+    if (!glyphUvsValidAdapter(first)) return null;
+    const page = glyphTextureRefAdapter(first);
+    if (page === null) return null;
+    if (!(Number.isFinite(advance) && advance > 0) || !(first.rect.w > 0 && first.rect.h > 0)) return null;
+    const originX = layoutRect && Number.isFinite(layoutRect.x) ? layoutRect.x : 0;
+    const originY = layoutRect && Number.isFinite(layoutRect.y) ? layoutRect.y : 0;
+    return {
+      uvs: first.uvs.slice(),
+      textureRef: page,
+      color: first.color ? stageColor4(first.color) : null,
+      fill: first.textFillColor ? stageColor4(first.textFillColor) : null,
+      stroke: first.textStroke ? normalizeEllipsisStroke(first.textStroke) : null,
+      yRel: first.rect.y - originY,
+      w: first.rect.w,
+      h: first.rect.h,
+      advance,
+    };
+  } catch (_probeError) {
+    return null;
+  }
+}
+
+function buildEllipsisRow({ rightEdge, advance, already, yRel, w, h, uvs, textureRef, color, stroke, fill, pinned }) {
+  const row = emptyMetaRow(TEXT_META_KIND.ELLIPSIS);
+  let flags = 0;
+  if (color) flags |= 1;
+  if (stroke) flags |= 2;
+  if (yRel !== null && yRel !== undefined) flags |= 4;
+  if (fill) flags |= 8;
+  if (already) flags |= 16;
+  row[1] = flags >>> 0;
+  row[2] = f32Bits(rightEdge);
+  const validAdvance = typeof advance === 'number' && Number.isFinite(advance) && advance > 0;
+  row[3] = validAdvance ? f32Bits(advance) : f32Bits(NaN);
+  if (yRel !== null && yRel !== undefined) row[4] = f32Bits(yRel);
+  row[5] = f32Bits(w);
+  row[6] = f32Bits(h);
+  for (let i = 0; i < 4; i += 1) row[7 + i] = f32Bits(uvs[i]);
+  row[11] = f32Bits(textureRef);
+  if (color) for (let i = 0; i < 4; i += 1) row[12 + i] = f32Bits(color[i]);
+  if (stroke) {
+    row[16] = f32Bits(stroke.width);
+    for (let i = 0; i < 4; i += 1) row[17 + i] = f32Bits(stroke.color[i]);
+  }
+  if (fill) for (let i = 0; i < 4; i += 1) row[21 + i] = f32Bits(fill[i]);
+  row[25] = pinned === null || pinned === undefined ? 0xffffffff : (pinned >>> 0);
+  return row;
+}
+
+function resolveEllipsisDescriptorForRun(run, { edge, getProbe, ellipsisText }) {
+  const glyphs = run && Array.isArray(run.glyphs) ? run.glyphs : [];
+  if (glyphs.length === 0 || !Number.isFinite(edge)) return null;
+  const EPS = 0.01;
+  const len = glyphs.length;
+  const anchor = glyphs[0].rect.x;
+  const penOriginX = run.rect && Number.isFinite(run.rect.x) ? run.rect.x : anchor;
+  const penOriginY = run.rect && Number.isFinite(run.rect.y) ? run.rect.y : glyphs[0].rect.y;
+  const penRight = (count) => {
+    if (count <= 0) return 0;
+    if (count < len) return glyphs[count].rect.x - anchor;
+    const last = glyphs[len - 1];
+    return last.rect.x + last.rect.w - anchor;
+  };
+  const probeOrNull = () => (typeof getProbe === 'function' ? getProbe() : null);
+  const lastIsEllipsis = glyphCodePointOfAdapter(glyphs[len - 1]) === 0x2026;
+  // JS resolveEllipsisGlyph scan: backwards for any U+2026 (last one wins);
+  // advance is the next glyph's cell delta, else the provider probe advance.
+  let ellipsisInfo = null;
+  if (lastIsEllipsis) {
+    ellipsisInfo = { glyph: glyphs[len - 1], index: len - 1, advance: null };
+  } else {
+    for (let i = len - 1; i >= 0; i -= 1) {
+      const glyph = glyphs[i];
+      if (glyphCodePointOfAdapter(glyph) !== 0x2026) continue;
+      let advance = null;
+      if (i + 1 < len) {
+        const delta = glyphs[i + 1].rect.x - glyph.rect.x;
+        if (Number.isFinite(delta) && delta > 0) advance = delta;
+      }
+      ellipsisInfo = { glyph, index: i, advance };
+      break;
+    }
+  }
+  // JS already-present keep-run branch: ONLY when the LAST glyph is U+2026.
+  if (lastIsEllipsis) {
+    const g = glyphs[len - 1];
+    let advance = ellipsisInfo.advance;
+    if (advance === null) {
+      const probe = probeOrNull();
+      advance = probe ? probe.advance : null;
+    }
+    const existingAdvance = typeof advance === 'number' && Number.isFinite(advance) && advance > 0 ? advance : null;
+    const base = {
+      rightEdge: edge,
+      already: true,
+      yRel: g.rect.y - penOriginY,
+      w: g.rect.w,
+      h: g.rect.h,
+      uvs: glyphUvsValidAdapter(g) ? g.uvs.slice() : [0, 0, 1, 1],
+      textureRef: glyphTextureRefAdapter(g) !== null ? glyphTextureRefAdapter(g) : 0,
+      color: g.color ? stageColor4(g.color) : null,
+      stroke: g.textStroke ? normalizeEllipsisStroke(g.textStroke) : null,
+      fill: g.textFillColor ? stageColor4(g.textFillColor) : null,
+      pinned: null,
+    };
+    if (existingAdvance === null) return { ...base, advance: null };
+    const penEnd = penOriginX + penRight(len - 1) + existingAdvance;
+    if (penEnd <= edge + EPS) return { ...base, advance: existingAdvance };
+    // fall through to normal truncation (descriptor from the same glyph).
+  }
+  let overflowIndex = -1;
+  for (let i = 0; i < len; i += 1) {
+    if (penOriginX + penRight(i + 1) > edge + EPS) {
+      overflowIndex = i;
+      break;
+    }
+  }
+  if (overflowIndex < 0) return null;
+  // JS ellipsisDescriptor(): validated U+2026 glyph descriptor (any position)
+  // when the run contains U+2026; otherwise the provider probe descriptor.
+  let descriptor = null;
+  if (ellipsisInfo) {
+    const g = ellipsisInfo.glyph;
+    let advance = ellipsisInfo.advance;
+    if (advance === null) {
+      const probe = probeOrNull();
+      advance = probe ? probe.advance : null;
+    }
+    const page = glyphTextureRefAdapter(g);
+    const advanceOk = typeof advance === 'number' && Number.isFinite(advance) && advance > 0;
+    if (glyphUvsValidAdapter(g) && page !== null && advanceOk && g.rect.w > 0 && g.rect.h > 0) {
+      descriptor = {
+        uvs: g.uvs.slice(),
+        textureRef: page,
+        color: g.color ? stageColor4(g.color) : null,
+        fill: g.textFillColor ? stageColor4(g.textFillColor) : null,
+        stroke: g.textStroke ? normalizeEllipsisStroke(g.textStroke) : null,
+        yRel: g.rect.y - penOriginY,
+        w: g.rect.w,
+        h: g.rect.h,
+        advance,
+      };
+    }
+  } else {
+    const probe = probeOrNull();
+    if (probe) {
+      descriptor = {
+        uvs: probe.uvs,
+        textureRef: probe.textureRef,
+        color: probe.color,
+        fill: probe.fill,
+        stroke: probe.stroke,
+        yRel: probe.yRel,
+        w: probe.w,
+        h: probe.h,
+        advance: probe.advance,
+      };
+    }
+  }
+  if (!descriptor) {
+    let legacyIndex = -1;
+    for (let i = 0; i < len; i += 1) {
+      const rect = glyphs[i].rect;
+      if (rect.x + rect.w > edge + EPS) {
+        legacyIndex = i;
+        break;
+      }
+    }
+    if (legacyIndex < 0) legacyIndex = overflowIndex;
+    const legacyGlyph = glyphs[legacyIndex] || glyphs[len - 1];
+    const runTexture = typeof run.textureRef === 'number' && Number.isFinite(run.textureRef) && run.textureRef >= 0
+      ? run.textureRef
+      : 0;
+    descriptor = {
+      uvs: glyphUvsValidAdapter(legacyGlyph) ? legacyGlyph.uvs.slice() : [0, 0, 1, 1],
+      textureRef: glyphTextureRefAdapter(legacyGlyph) !== null ? glyphTextureRefAdapter(legacyGlyph) : runTexture,
+      color: legacyGlyph.color ? stageColor4(legacyGlyph.color) : null,
+      fill: legacyGlyph.textFillColor ? stageColor4(legacyGlyph.textFillColor) : null,
+      stroke: legacyGlyph.textStroke ? normalizeEllipsisStroke(legacyGlyph.textStroke) : null,
+      yRel: legacyGlyph.rect.y - penOriginY,
+      w: legacyGlyph.rect.w,
+      h: legacyGlyph.rect.h,
+      advance: legacyGlyph.rect.w,
+    };
+  }
+  const advance = descriptor.advance;
+  if (!(typeof advance === 'number' && Number.isFinite(advance) && advance > 0)) return null;
+  let pinned = null;
+  if (typeof ellipsisText === 'string' && ellipsisText.length > 0) {
+    const chars = Array.from(typeof run.text === 'string' ? run.text : '');
+    const layoutChars = Array.from(ellipsisText);
+    if (layoutChars[layoutChars.length - 1] === '\u2026') {
+      const layoutPrefix = layoutChars.slice(0, -1);
+      let matches = layoutPrefix.length <= len;
+      for (let i = 0; matches && i < layoutPrefix.length; i += 1) {
+        if (chars[i] !== layoutPrefix[i]) matches = false;
+      }
+      if (matches) {
+        const fitsWith = (count) => penOriginX + penRight(count) + advance <= edge + EPS;
+        if (fitsWith(layoutPrefix.length)) pinned = layoutPrefix.length;
+      }
+    }
+  }
+  return {
+    rightEdge: edge,
+    advance,
+    already: false,
+    yRel: descriptor.yRel,
+    w: descriptor.w,
+    h: descriptor.h,
+    uvs: descriptor.uvs,
+    textureRef: descriptor.textureRef,
+    color: descriptor.color,
+    stroke: descriptor.stroke,
+    fill: descriptor.fill,
+    pinned,
+  };
+}
+
+function selectionRangeEndpointAdapter(value) {
+  if (typeof value === 'number') return Number.isFinite(value) ? Math.trunc(value) : null;
+  if (typeof value === 'string') {
+    const n = Number(value.trim());
+    return Number.isFinite(n) ? Math.trunc(n) : null;
+  }
+  if (value && typeof value === 'object') {
+    const inner = value.offset !== undefined ? value.offset
+      : (value.index !== undefined ? value.index : value.position);
+    return selectionRangeEndpointAdapter(inner);
+  }
+  return null;
+}
+
+function selectionRangeFromValueAdapter(value) {
+  try {
+    if (!value || typeof value !== 'object') return null;
+    let startRaw;
+    let endRaw;
+    if (Array.isArray(value) || ArrayBuffer.isView(value)) {
+      if (value.length < 2) return null;
+      startRaw = value[0];
+      endRaw = value[1];
+    } else {
+      const pick = (...vals) => {
+        for (const v of vals) if (v !== undefined) return v;
+        return undefined;
+      };
+      startRaw = pick(value.startOffset, value.start, value.from, value.begin, value.offsetStart);
+      endRaw = pick(value.endOffset, value.end, value.to, value.offsetEnd);
+      if (startRaw === undefined || endRaw === undefined) return null;
+    }
+    let start = selectionRangeEndpointAdapter(startRaw);
+    let end = selectionRangeEndpointAdapter(endRaw);
+    if (start === null || end === null || start < 0 || end < 0) return null;
+    if (end < start) {
+      const swap = start;
+      start = end;
+      end = swap;
+    }
+    if (!(end > start)) return null;
+    return { start, end };
+  } catch (_e) {
+    return null;
+  }
+}
+
+function selectionInfoOfAdapter(raw) {
+  let flag;
+  let range = null;
+  try {
+    if (!raw || typeof raw !== 'object') return { flag, range };
+    for (const key of ['selected', 'isSelected', 'inSelection', 'highlighted', 'selectionActive']) {
+      const value = raw[key];
+      if (value === undefined || value === null) continue;
+      if (value === true) { flag = true; break; }
+      if (value === false) { flag = false; break; }
+      if (typeof value === 'string') {
+        const t = value.trim().toLowerCase();
+        if (t === 'true') { flag = true; break; }
+        if (t === 'false') { flag = false; break; }
+      }
+    }
+    range = selectionRangeFromValueAdapter(raw.selectionRange !== undefined ? raw.selectionRange
+      : (raw.selectedRange !== undefined ? raw.selectedRange : raw.selection));
+    if (flag === undefined) {
+      const sel = raw.selection;
+      if (sel === true) flag = true;
+      else if (sel === false) flag = false;
+      else if (typeof sel === 'string') {
+        const t = sel.trim().toLowerCase();
+        if (t === 'true') flag = true;
+        else if (t === 'false') flag = false;
+      }
+      if (flag === undefined && raw.state === 'selected') flag = true;
+    }
+    return { flag, range };
+  } catch (_e) {
+    return { flag, range };
+  }
+}
+
+function selectionFlagsForRunAdapter(run, node) {
+  const glyphs = run && Array.isArray(run.glyphs) ? run.glyphs : [];
+  let anyFlag = false;
+  const flags = glyphs.map((glyph) => {
+    const info = selectionInfoOfAdapter(glyph);
+    if (info.flag !== undefined) anyFlag = true;
+    return info.flag === true;
+  });
+  if (anyFlag) return flags;
+  let range = null;
+  let wholeRun = false;
+  try {
+    const runInfo = selectionInfoOfAdapter(run);
+    const runRanges = [];
+    if (runInfo.range) runRanges.push(runInfo.range);
+    if (run && Array.isArray(run.selectionRanges)) {
+      for (const entry of run.selectionRanges) {
+        const parsed = selectionRangeFromValueAdapter(entry);
+        if (parsed) runRanges.push(parsed);
+      }
+    }
+    if (runRanges.length > 0) {
+      const out = glyphs.map(() => false);
+      for (const one of runRanges) {
+        for (let i = Math.max(0, one.start); i < Math.min(one.end, glyphs.length); i += 1) out[i] = true;
+      }
+      return out;
+    }
+    if (runInfo.flag === true) wholeRun = true;
+    else {
+      const nodeInfo = selectionInfoOfAdapter(node);
+      if (nodeInfo.range) range = nodeInfo.range;
+      else if (nodeInfo.flag === true) wholeRun = true;
+    }
+  } catch (_e) {
+    range = null;
+    wholeRun = false;
+  }
+  if (wholeRun) return glyphs.map(() => true);
+  if (!range) return glyphs.map(() => false);
+  return glyphs.map((_, i) => i >= range.start && i < range.end);
+}
+
+function cloneGradientMirror(gradient) {
+  if (!gradient || typeof gradient !== 'object') return null;
+  return {
+    kind: gradient.kind,
+    stops: (gradient.stops || []).map((stop) => ({ offset: stop.offset, color: stop.color.slice() })),
+    angle: gradient.angle,
+    descriptor: gradient.descriptor === undefined ? null : gradient.descriptor,
+    radius: gradient.radius === undefined ? null : gradient.radius,
+    rx: gradient.rx === undefined ? null : gradient.rx,
+    ry: gradient.ry === undefined ? null : gradient.ry,
+    centerX: gradient.centerX === undefined ? null : gradient.centerX,
+    centerY: gradient.centerY === undefined ? null : gradient.centerY,
+    repeating: gradient.repeating === true,
+  };
 }
 
 function hasPseudoInput(input) {
@@ -1877,7 +2835,6 @@ export function preparePlanInput(input, env = {}) {
     if (rawLayout && typeof rawLayout === 'object' && !Array.isArray(rawLayout)) {
       const resolvedTransform = readProp(rawLayout, 'resolvedTransform').value;
       if (resolvedTransform !== null && resolvedTransform !== undefined) failBakedTransform(nodeId);
-      if (readProp(rawLayout, 'ellipsis').value) failText(nodeId, 'ellipsis');
     }
     if (!isTextNodeNode(node)) {
       const rawRow = readRow(node);
@@ -1901,6 +2858,37 @@ export function preparePlanInput(input, env = {}) {
         providerLayers: readProviderBackgroundLayers(node),
         providerPseudoLayers: readProviderPseudoBackgroundLayers(node),
       });
+      // M268 S2c element-level text paint inheritance context.
+      let ownDecoration = null;
+      if (normalized.textDecoration && typeof normalized.textDecoration === 'object'
+        && Array.isArray(normalized.textDecoration.lines) && normalized.textDecoration.lines.length > 0) {
+        ownDecoration = resolveDecorationMeta(normalized.textDecoration, normalized.color);
+      }
+      const inheritedDecoration = ownDecoration || (parentRec ? parentRec.inheritedDecoration : null);
+      const ownSelection = normalized.selectionStyle ? cloneSelectionRecord(normalized.selectionStyle) : null;
+      const inheritedSelection = ownSelection || (parentRec ? parentRec.inheritedSelection : null);
+      let clipTextGradient = null;
+      if (normalized.backgroundClip === 'text') {
+        const layerList = Array.isArray(normalized.backgroundLayers) && normalized.backgroundLayers.length > 0;
+        const row114 = styleInfo.originalRow ? (styleInfo.originalRow[114] >>> 0) : 0;
+        if (layerList || row114 !== 0) failText(nodeId, 'background-clip-text-layers');
+        if (normalized.gradRef !== null && normalized.gradRef !== undefined) {
+          failText(nodeId, 'background-clip-text-gradient-ref');
+        }
+        if (normalized.textGradient && typeof normalized.textGradient === 'object'
+          && rect && rect.w > 0 && rect.h > 0) {
+          const frame = [rect.x, rect.y, rect.w, rect.h];
+          const built = buildTextGradient(normalized.textGradient, frame, nodeId);
+          if (built) {
+            styleRows.push(built.row);
+            clipTextGradient = { ref: styleRows.length, normalized: built.normalized, frame: built.frame };
+          }
+        }
+      }
+      const inheritedTextGradient = clipTextGradient || (parentRec ? parentRec.inheritedTextGradient : null);
+      const ownClips = (normalized.overflowX !== undefined && (normalized.overflowX >>> 0) !== 0)
+        || (normalized.overflowY !== undefined && (normalized.overflowY >>> 0) !== 0);
+      const hasClip = ownClips || (parentRec ? parentRec.hasClip === true : false);
       const rec = {
         index: nodes.length,
         node,
@@ -1916,6 +2904,10 @@ export function preparePlanInput(input, env = {}) {
         children: [],
         normalized,
         rawStyle,
+        inheritedDecoration,
+        inheritedSelection,
+        inheritedTextGradient,
+        hasClip,
       };
       nodes.push(rec);
       if (normalized.display === DISPLAY_NONE) return rec;
@@ -1965,14 +2957,14 @@ export function preparePlanInput(input, env = {}) {
       rawLayout,
     });
     let raw = null;
+    const providerCtx = {
+      node,
+      style: effectiveStyle,
+      rawStyle,
+      rect,
+      viewport: { width: viewport.width, height: viewport.height },
+    };
     if (textProvider) {
-      const providerCtx = {
-        node,
-        style: effectiveStyle,
-        rawStyle,
-        rect,
-        viewport: { width: viewport.width, height: viewport.height },
-      };
       try {
         raw = textProvider(node, providerCtx);
       } catch (error) {
@@ -1986,7 +2978,124 @@ export function preparePlanInput(input, env = {}) {
     checkRawRunFields(raw, nodeId);
     const runs = normalizeTextRuns(node, raw, rect);
     checkNormalizedRuns(runs, nodeId);
-    const runRow = stageTextRuns({ runs, nodeId, runRows, glyphRows, runsInfo });
+    // M268 S2c node-level text metadata (selection record + text gradient).
+    const ownDecoration = (effectiveStyle.textDecoration && typeof effectiveStyle.textDecoration === 'object'
+      && Array.isArray(effectiveStyle.textDecoration.lines) && effectiveStyle.textDecoration.lines.length > 0)
+      ? resolveDecorationMeta(effectiveStyle.textDecoration, effectiveStyle.color)
+      : null;
+    const nodeDecoration = ownDecoration || (parentRec ? parentRec.inheritedDecoration : null);
+    const ownSelection = effectiveStyle.selectionStyle ? cloneSelectionRecord(effectiveStyle.selectionStyle) : null;
+    const nodeSelection = ownSelection || (parentRec ? parentRec.inheritedSelection : null);
+    const nodeTextGradient = parentRec ? parentRec.inheritedTextGradient : null;
+    let selectionRef = 0;
+    if (nodeSelection) {
+      styleRows.push(buildSelectionRow(nodeSelection));
+      selectionRef = styleRows.length;
+    }
+    const gradientRef = nodeTextGradient ? nodeTextGradient.ref : 0;
+    let textPaintRef = 0;
+    if (selectionRef !== 0 || gradientRef !== 0) {
+      styleRows.push(buildTextPaintRow({ selectionRef, gradientRef }));
+      textPaintRef = styleRows.length;
+    }
+    // M268 S2c ellipsis layout contract: layout-flagged nowrap text node with
+    // a content-width edge (no ancestor overflow clip; clipped layouts fail
+    // closed because the edge is clipped to the ancestor clip rect in JS).
+    let ellipsisContext = null;
+    if (rawLayout && typeof rawLayout === 'object' && !Array.isArray(rawLayout)
+      && readProp(rawLayout, 'ellipsis').value === true && rect) {
+      const whiteSpace = effectiveStyle.whiteSpace;
+      const softWrap = whiteSpace === 'normal' || whiteSpace === 'pre-wrap' || whiteSpace === 'prewrap'
+        || whiteSpace === 'pre-line' || whiteSpace === 'preline' || whiteSpace === 'break-spaces';
+      if (!softWrap) {
+        if (parentRec && parentRec.hasClip === true) {
+          failText(nodeId, 'ellipsis-clip');
+        }
+        const rawContentW = readProp(rawLayout, 'contentW').value;
+        const rawContentX = readProp(rawLayout, 'contentX').value;
+        const contentW = typeof rawContentW === 'number' && Number.isFinite(rawContentW) && rawContentW >= 0 ? rawContentW : null;
+        const contentX = typeof rawContentX === 'number' && Number.isFinite(rawContentX) ? rawContentX : null;
+        const edge = contentW !== null ? (contentX !== null ? contentX : rect.x) + contentW : rect.x + rect.w;
+        let ellipsisText = null;
+        const rawEllipsisText = readProp(rawLayout, 'ellipsisText').value;
+        if (typeof rawEllipsisText === 'string') ellipsisText = rawEllipsisText;
+        else {
+          const linesRaw = readProp(rawLayout, 'lines').value;
+          if (Array.isArray(linesRaw) && linesRaw[0] && typeof linesRaw[0].text === 'string') {
+            ellipsisText = linesRaw[0].text;
+          }
+        }
+        let probeResolved = false;
+        let probeMemo = null;
+        const getProbe = () => {
+          if (!probeResolved) {
+            probeResolved = true;
+            probeMemo = probeEllipsisGlyphAdapter(textProvider, providerCtx, rect);
+          }
+          return probeMemo;
+        };
+        ellipsisContext = { edge, ellipsisText, getProbe };
+      }
+    }
+    const nodeMetaInfo = {
+      selectionRecord: nodeSelection,
+      textGradient: nodeTextGradient ? { normalized: nodeTextGradient.normalized, frame: nodeTextGradient.frame } : null,
+      fontSize: effectiveStyle.fontSize,
+      decorations: [],
+      textPaintRef,
+    };
+    const runMeta = [];
+    for (const run of runs) {
+      const selectedFlags = selectionFlagsForRunAdapter(run, node);
+      let decorationMeta = null;
+      if (run.textDecoration !== undefined) {
+        let rec = null;
+        try {
+          rec = normalizeTextDecoration(run.textDecoration, {
+            fontSize: effectiveStyle.fontSize,
+            rootFontSize: 16,
+            currentColor: run.color || effectiveStyle.color,
+          });
+        } catch (_decoError) {
+          rec = null;
+        }
+        if (rec) decorationMeta = resolveDecorationMeta(rec, run.color || effectiveStyle.color);
+      } else if (nodeDecoration) {
+        decorationMeta = nodeDecoration;
+      }
+      let decorationRef = 0;
+      let decorationInfo = null;
+      if (decorationMeta) {
+        styleRows.push(buildDecorationRow(decorationMeta));
+        decorationRef = styleRows.length;
+        const codes = decorationLineStyleCodes(decorationMeta);
+        decorationInfo = {
+          record: decorationMeta.record,
+          color: decorationMeta.color,
+          lineCode: codes.lineCode,
+          styleCode: codes.styleCode,
+          thickness: decorationMeta.record.thickness,
+          offset: decorationMeta.record.offset,
+          fontSize: effectiveStyle.fontSize,
+        };
+        nodeMetaInfo.decorations.push(decorationInfo);
+      }
+      let ellipsisRef = 0;
+      if (ellipsisContext) {
+        const resolved = resolveEllipsisDescriptorForRun(run, ellipsisContext);
+        if (resolved) {
+          styleRows.push(buildEllipsisRow(resolved));
+          ellipsisRef = styleRows.length;
+        }
+      }
+      runMeta.push({
+        decorationRef,
+        ellipsisRef,
+        selectedFlags,
+        info: { decoration: decorationInfo, ellipsis: ellipsisRef !== 0 },
+      });
+    }
+    const runRow = stageTextRuns({ runs, nodeId, runRows, glyphRows, runsInfo, runMeta, nodeMetaInfo });
     const paintsText = runs.some((run) => Array.isArray(run.glyphs) && run.glyphs.length > 0);
     const rec = {
       index: nodes.length,
@@ -2005,6 +3114,7 @@ export function preparePlanInput(input, env = {}) {
       rawStyle,
       sharedRow: shared,
       paintsText,
+      textPaintRef,
     };
     nodes.push(rec);
     return rec;
@@ -2068,7 +3178,7 @@ export function preparePlanInput(input, env = {}) {
     nodeWords[base + 4] = rec.styleRowIndex >>> 0;
     nodeWords[base + 5] = rec.runRow >>> 0;
     nodeWords[base + 6] = rec.kind >>> 0;
-    nodeWords[base + 7] = rec.hasRect ? 1 : 0;
+    nodeWords[base + 7] = ((rec.hasRect ? 1 : 0) | (((rec.textPaintRef || 0) >>> 0) << 8)) >>> 0;
     if (rec.rect) {
       nodeWords[base + 8] = f32Bits(rec.rect.x);
       nodeWords[base + 9] = f32Bits(rec.rect.y);
@@ -2159,6 +3269,10 @@ const ITEM_OFF = Object.freeze({
   RADIUS_Y_PRESENT: 62,
   RADIUS_Y: 63,
   TEXTURE_REF_PRESENT: 67,
+  PSEUDO: 68,
+  PLACEHOLDER: 69,
+  TEXT_META: 70,
+  TEXT_META2: 71,
 });
 
 const BATCH_OFF = Object.freeze({
@@ -2218,6 +3332,10 @@ function decodeItemRows(itemWords) {
       textStroke: row[ITEM_OFF.TEXT_STROKE_PRESENT]
         ? { width: row[ITEM_OFF.TEXT_STROKE_WIDTH], color: sliceAt(row, ITEM_OFF.TEXT_STROKE_COLOR, 4) }
         : null,
+      pseudo: Math.round(row[ITEM_OFF.PSEUDO]),
+      placeholder: Math.round(row[ITEM_OFF.PLACEHOLDER]),
+      textMeta: Math.round(row[ITEM_OFF.TEXT_META]),
+      textMeta2: Math.round(row[ITEM_OFF.TEXT_META2]),
     };
   }
   return out;
@@ -2342,14 +3460,25 @@ function buildTextRunsMirror(items, runsInfo, viewport) {
     for (const idx of candidates) {
       if (inside(idx)) used.add(idx);
     }
-    out.push({
+    const entry = {
       text: info.text,
       rect: screen,
       glyphCount: info.glyphCount,
       source: 'air',
       instanceIndex: first,
       nodeId: info.nodeId,
-    });
+    };
+    if (info.meta && info.meta.ellipsis === true) {
+      const ellipsisItems = candidates.filter((idx) => inside(idx)
+        && (items[idx].textMeta & TEXT_META_ITEM.ELLIPSIS) !== 0);
+      if (ellipsisItems.length > 0) {
+        const chars = Array.from(typeof info.text === 'string' ? info.text : '');
+        entry.text = chars.slice(0, Math.max(0, ellipsisItems.length - 1)).join('') + '\u2026';
+        entry.glyphCount = ellipsisItems.length;
+        entry.ellipsis = true;
+      }
+    }
+    out.push(entry);
   }
   return out;
 }
@@ -2396,6 +3525,100 @@ function decodeKernelOutputs(out) {
       if (!composite) continue;
       const shape = decodeClipShapeFromTable(out.clipTable, Math.round(item.auxHandle));
       if (shape) item.resolvedClipPath = shape;
+    }
+  }
+  // M268 S2c: reattach text decoration / selection / gradient / selected /
+  // ellipsis metadata and materialize the textDecorations / selectionHighlights
+  // mirrors from the staged descriptor info + item row word 70 bits.
+  const nodeMetaMap = new Map();
+  for (const info of out.prepared.runsInfo || []) {
+    if (!info || !info.nodeMeta) continue;
+    let entry = nodeMetaMap.get(info.nodeId);
+    if (!entry) {
+      entry = {
+        selectionRecord: info.nodeMeta.selectionRecord || null,
+        textGradient: info.nodeMeta.textGradient || null,
+        decorations: [],
+        fontSize: info.nodeMeta.fontSize || 16,
+      };
+      nodeMetaMap.set(info.nodeId, entry);
+    }
+    for (const deco of info.nodeMeta.decorations || []) {
+      if (!entry.decorations.some((d) => d.lineCode === deco.lineCode && d.styleCode === deco.styleCode)) {
+        entry.decorations.push(deco);
+      }
+    }
+  }
+  const textDecorations = [];
+  const selectionHighlights = [];
+  for (let i = 0; i < items.length; i += 1) {
+    const item = items[i];
+    const metaBits = item.textMeta | 0;
+    if (item.role === 'glyph') {
+      if ((metaBits & TEXT_META_ITEM.SELECTED) !== 0) item.selected = true;
+      if ((metaBits & TEXT_META_ITEM.ELLIPSIS) !== 0) item.ellipsis = true;
+      if ((metaBits & TEXT_META_ITEM.TEXT_GRADIENT) !== 0) {
+        const nm = nodeMetaMap.get(item.nodeId);
+        if (nm && nm.textGradient) {
+          const cloned = cloneGradientMirror(nm.textGradient.normalized);
+          if (cloned) item.textGradient = cloned;
+        }
+      }
+    } else if (item.role === 'text-decoration') {
+      const lineCode = (metaBits >> TEXT_META_ITEM.DECO_LINE_SHIFT) & 0x7;
+      const styleCode = (metaBits >> TEXT_META_ITEM.DECO_STYLE_SHIFT) & 0x7;
+      const line = DECO_LINE_NAME_BY_CODE[lineCode] || 'underline';
+      const style = DECO_STYLE_NAME_BY_CODE[styleCode] || 'solid';
+      const nm = nodeMetaMap.get(item.nodeId);
+      let decoEntry = null;
+      if (nm) {
+        decoEntry = nm.decorations.find((d) => d.lineCode === lineCode && d.styleCode === styleCode)
+          || nm.decorations[0]
+          || null;
+      }
+      const fontSize = nm && nm.fontSize ? nm.fontSize : 16;
+      const thickness = decoEntry && typeof decoEntry.thickness === 'number' && decoEntry.thickness > 0
+        ? decoEntry.thickness
+        : Math.max(1, fontSize * 0.05);
+      const offset = decoEntry && typeof decoEntry.offset === 'number' ? decoEntry.offset : null;
+      item.textDecoration = {
+        line,
+        style,
+        color: item.color.slice(),
+        thickness,
+        offset,
+      };
+      const mirror = {
+        nodeId: item.nodeId,
+        itemIndex: i,
+        line,
+        style,
+        rect: item.rect.slice(),
+        color: item.color.slice(),
+        thickness,
+      };
+      if (item.pseudo) mirror.pseudo = item.pseudo === 1 ? '::before' : '::after';
+      textDecorations.push(mirror);
+    } else if (item.role === 'selection') {
+      const nm = nodeMetaMap.get(item.nodeId);
+      const record = nm && nm.selectionRecord ? nm.selectionRecord : null;
+      const foreground = record && record.color ? record.color.slice() : null;
+      item.selectionStyle = record
+        ? {
+          backgroundColor: record.backgroundColor ? record.backgroundColor.slice() : null,
+          color: foreground ? foreground.slice() : null,
+        }
+        : { backgroundColor: DEFAULT_SELECTION_BACKGROUND.slice(), color: null };
+      const mirror = {
+        nodeId: item.nodeId,
+        itemIndex: i,
+        rect: item.rect.slice(),
+        color: item.color.slice(),
+        backgroundColor: item.color.slice(),
+      };
+      if (foreground) mirror.foregroundColor = foreground;
+      if (item.pseudo) mirror.pseudo = item.pseudo === 1 ? '::before' : '::after';
+      selectionHighlights.push(mirror);
     }
   }
   const boxes = [];
@@ -2461,8 +3684,8 @@ function decodeKernelOutputs(out) {
     groups: [],
     backgroundLayers: [],
     backgroundClipText: [],
-    textDecorations: [],
-    selectionHighlights: [],
+    textDecorations,
+    selectionHighlights,
     itemCount: items.length,
     texturePages: [...pageSet].sort((a, b) => a - b),
     gradTable: out.gradTable,
@@ -2516,8 +3739,8 @@ function decodeKernelOutputs(out) {
       textRuns: remapList(textRuns, 'instanceIndex'),
       images: [],
       backgroundLayers: [],
-      textDecorations: [],
-      selectionHighlights: [],
+      textDecorations: remapList(textDecorations, 'itemIndex'),
+      selectionHighlights: remapList(selectionHighlights, 'itemIndex'),
       itemCount: drawItemsList.length,
       texturePages: [...drawPageSet].sort((a, b) => a - b),
     };

@@ -721,3 +721,132 @@ impl GradientTableBuilder {
         })
     }
 }
+
+/// `normalizeGradientAngle`: finite angle mod 360 (negative wrapped), else 180.
+pub fn normalize_gradient_angle(angle: f64) -> f64 {
+    if !angle.is_finite() {
+        return 180.0;
+    }
+    let m = angle % 360.0;
+    if m < 0.0 {
+        m + 360.0
+    } else {
+        m
+    }
+}
+
+/// `axisAlignedSinCos`: exact [sin, cos] for axis-aligned angles, trig
+/// otherwise.
+pub fn axis_aligned_sin_cos(angle_deg: f64) -> [f64; 2] {
+    let normalized = normalize_gradient_angle(angle_deg);
+    if normalized <= 1e-6 {
+        return [0.0, 1.0];
+    }
+    if (normalized - 90.0).abs() <= 1e-6 {
+        return [1.0, 0.0];
+    }
+    if (normalized - 180.0).abs() <= 1e-6 {
+        return [0.0, -1.0];
+    }
+    if (normalized - 270.0).abs() <= 1e-6 {
+        return [-1.0, 0.0];
+    }
+    let rad = normalized * std::f64::consts::PI / 180.0;
+    [rad.sin(), rad.cos()]
+}
+
+/// `mixGradientStorageColors`: premultiplied interpolation returned as
+/// unpremultiplied storage color (mirrors JS).
+pub fn mix_gradient_storage_colors(c0: [f64; 4], c1: [f64; 4], f: f64) -> [f64; 4] {
+    let a0 = c0[3];
+    let a1 = c1[3];
+    let a = a0 + (a1 - a0) * f;
+    if a <= 0.0 {
+        return [0.0, 0.0, 0.0, 0.0];
+    }
+    let r = (c0[0] * a0 + (c1[0] * a1 - c0[0] * a0) * f) / a;
+    let g = (c0[1] * a0 + (c1[1] * a1 - c0[1] * a0) * f) / a;
+    let b = (c0[2] * a0 + (c1[2] * a1 - c0[2] * a0) * f) / a;
+    [clamp01(r), clamp01(g), clamp01(b), clamp01(a)]
+}
+
+/// `gradientColorAt`: stop walk over the storage colors.
+pub fn gradient_color_at(stops: &[GradientStop], pos: f64) -> [f64; 4] {
+    if stops.is_empty() {
+        return [0.0, 0.0, 0.0, 0.0];
+    }
+    if pos <= stops[0].offset {
+        return stops[0].color;
+    }
+    let last = &stops[stops.len() - 1];
+    if pos >= last.offset {
+        return last.color;
+    }
+    for i in 1..stops.len() {
+        let prev = &stops[i - 1];
+        let next = &stops[i];
+        if pos <= next.offset {
+            let span = next.offset - prev.offset;
+            let f = if span > 0.0 {
+                (pos - prev.offset) / span
+            } else {
+                0.0
+            };
+            return mix_gradient_storage_colors(prev.color, next.color, f);
+        }
+    }
+    last.color
+}
+
+/// `gradientColorAtFramePosition`: gradient fill color for one point of the
+/// element-box-relative gradient frame (linear t along the gradient line,
+/// radial elliptical t from the centre). `rect` is `[x, y, w, h]`.
+pub fn gradient_color_at_frame_position(
+    gradient: &NormalizedGradient,
+    geometry: Option<[f64; 4]>,
+    rect: &[f64; 4],
+    px: f64,
+    py: f64,
+) -> [f64; 4] {
+    let stops = &gradient.stops;
+    if stops.is_empty() {
+        return [0.0, 0.0, 0.0, 0.0];
+    }
+    let mut t;
+    if gradient.kind == GradientKind::Radial {
+        let geom = match geometry {
+            Some(g) => g,
+            None => radial_geometry_of(gradient, rect),
+        };
+        let rx = geom[0].max(0.0001);
+        let ry = geom[1].max(0.0001);
+        let cx = rect[0] + rect[2] / 2.0 + geom[2];
+        let cy = rect[1] + rect[3] / 2.0 + geom[3];
+        t = ((px - cx) / rx).hypot((py - cy) / ry);
+    } else {
+        let sc = axis_aligned_sin_cos(gradient.angle);
+        let sin = sc[0];
+        let cos = sc[1];
+        let len = (rect[2] * sin).abs() + (rect[3] * cos).abs();
+        if !(len > 0.0) {
+            return stops[0].color;
+        }
+        let cx = rect[0] + rect[2] / 2.0;
+        let cy = rect[1] + rect[3] / 2.0;
+        t = ((px - cx) * sin + (py - cy) * (-cos)) / len + 0.5;
+    }
+    if gradient.repeating {
+        let p_first = stops[0].offset;
+        let p_last = stops[stops.len() - 1].offset;
+        let period = p_last - p_first;
+        if period > 0.0 {
+            let mut phase = (t - p_first) % period;
+            if phase < 0.0 {
+                phase += period;
+            }
+            t = p_first + phase;
+        }
+        return gradient_color_at(stops, t);
+    }
+    gradient_color_at(stops, t.min(1.0).max(0.0))
+}

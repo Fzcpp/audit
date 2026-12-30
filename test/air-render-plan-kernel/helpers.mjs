@@ -92,7 +92,154 @@ export const ITEM_OFF = Object.freeze({
   TEXTURE_REF_PRESENT: 67,
   PSEUDO: 68,
   PLACEHOLDER: 69,
+  TEXT_META: 70,
+  TEXT_META2: 71,
 });
+
+export const TEXT_META = Object.freeze({
+  SELECTED: 1,
+  ELLIPSIS: 2,
+  TEXT_GRADIENT: 4,
+  DECORATION: 8,
+  SELECTION: 16,
+  DECO_LINE_SHIFT: 5,
+  DECO_STYLE_SHIFT: 8,
+});
+
+export const TEXT_META_MAGIC = 0x53430000;
+export const TEXT_META_KIND = Object.freeze({
+  DECORATION: 1,
+  SELECTION: 2,
+  ELLIPSIS: 3,
+  TEXT_GRADIENT: 4,
+  TEXT_PAINT: 5,
+});
+
+export function decorationDescriptorRow({
+  lines = 0,
+  style = 0,
+  thickness = null,
+  offset = null,
+  color = null,
+}) {
+  const row = new Array(STYLE_STRIDE_U32).fill(0);
+  let flags = (lines & 0xF) | ((style & 0x7) << 4);
+  if (thickness !== null && thickness !== undefined) flags |= 1 << 7;
+  if (offset !== null && offset !== undefined) flags |= 1 << 8;
+  if (color !== null && color !== undefined) flags |= 1 << 9;
+  row[0] = (TEXT_META_MAGIC | TEXT_META_KIND.DECORATION) >>> 0;
+  row[1] = flags >>> 0;
+  if (thickness !== null && thickness !== undefined) row[2] = f32Bits(thickness);
+  if (offset !== null && offset !== undefined) row[3] = f32Bits(offset);
+  if (color !== null && color !== undefined) {
+    for (let i = 0; i < 4; i += 1) row[4 + i] = f32Bits(color[i]);
+  }
+  return row;
+}
+
+export function selectionDescriptorRow({ backgroundColor = null, color = null } = {}) {
+  const row = new Array(STYLE_STRIDE_U32).fill(0);
+  let flags = 0;
+  if (backgroundColor) flags |= 1;
+  if (color) flags |= 2;
+  row[0] = (TEXT_META_MAGIC | TEXT_META_KIND.SELECTION) >>> 0;
+  row[1] = flags >>> 0;
+  if (backgroundColor) {
+    for (let i = 0; i < 4; i += 1) row[2 + i] = f32Bits(backgroundColor[i]);
+  }
+  if (color) {
+    for (let i = 0; i < 4; i += 1) row[6 + i] = f32Bits(color[i]);
+  }
+  return row;
+}
+
+export function ellipsisDescriptorRow({
+  rightEdge,
+  advance = null,
+  already = false,
+  yRel = null,
+  w = 8,
+  h = 12,
+  uvs = [0, 0, 1, 1],
+  textureRef = 2,
+  color = null,
+  stroke = null,
+  fill = null,
+  pinned = null,
+}) {
+  const row = new Array(STYLE_STRIDE_U32).fill(0);
+  let flags = 0;
+  if (color) flags |= 1;
+  if (stroke) flags |= 2;
+  if (yRel !== null && yRel !== undefined) flags |= 4;
+  if (fill) flags |= 8;
+  if (already) flags |= 16;
+  row[0] = (TEXT_META_MAGIC | TEXT_META_KIND.ELLIPSIS) >>> 0;
+  row[1] = flags >>> 0;
+  row[2] = f32Bits(rightEdge);
+  row[3] = f32Bits(advance === null || advance === undefined ? NaN : advance);
+  if (yRel !== null && yRel !== undefined) row[4] = f32Bits(yRel);
+  row[5] = f32Bits(w);
+  row[6] = f32Bits(h);
+  for (let i = 0; i < 4; i += 1) row[7 + i] = f32Bits(uvs[i]);
+  row[11] = f32Bits(textureRef);
+  if (color) {
+    for (let i = 0; i < 4; i += 1) row[12 + i] = f32Bits(color[i]);
+  }
+  if (stroke) {
+    row[16] = f32Bits(stroke.width);
+    for (let i = 0; i < 4; i += 1) row[17 + i] = f32Bits(stroke.color[i]);
+  }
+  if (fill) {
+    for (let i = 0; i < 4; i += 1) row[21 + i] = f32Bits(fill[i]);
+  }
+  row[25] = pinned === null || pinned === undefined ? 0xffffffff : (pinned >>> 0);
+  return row;
+}
+
+export function textGradientDescriptorRow({
+  radial = false,
+  repeating = false,
+  angle = 180,
+  frame = [0, 0, 0, 0],
+  stops = [],
+  radius = null,
+  rx = null,
+  ry = null,
+  centerX = null,
+  centerY = null,
+}) {
+  const row = new Array(STYLE_STRIDE_U32).fill(0);
+  row[0] = (TEXT_META_MAGIC | TEXT_META_KIND.TEXT_GRADIENT) >>> 0;
+  row[1] = ((repeating ? 1 : 0) | (radial ? 2 : 0)) >>> 0;
+  row[2] = f32Bits(angle);
+  row[3] = f32Bits(radius === null ? NaN : radius);
+  row[4] = f32Bits(rx === null ? NaN : rx);
+  row[5] = f32Bits(ry === null ? NaN : ry);
+  row[6] = f32Bits(centerX === null ? NaN : centerX);
+  row[7] = f32Bits(centerY === null ? NaN : centerY);
+  for (let i = 0; i < 4; i += 1) row[8 + i] = f32Bits(frame[i]);
+  row[12] = stops.length >>> 0;
+  row[13] = 0;
+  for (let i = 0; i < stops.length; i += 1) {
+    const base = 14 + i * 5;
+    row[base] = f32Bits(stops[i][0]);
+    for (let k = 0; k < 4; k += 1) row[base + 1 + k] = f32Bits(stops[i][1][k]);
+  }
+  return row;
+}
+
+export function textPaintDescriptorRow({ selectionRef = 0, gradientRef = 0 } = {}) {
+  const row = new Array(STYLE_STRIDE_U32).fill(0);
+  row[0] = (TEXT_META_MAGIC | TEXT_META_KIND.TEXT_PAINT) >>> 0;
+  let flags = 0;
+  if (selectionRef) flags |= 1;
+  if (gradientRef) flags |= 2;
+  row[1] = flags >>> 0;
+  row[2] = selectionRef >>> 0;
+  row[3] = gradientRef >>> 0;
+  return row;
+}
 
 export const BATCH_OFF = Object.freeze({
   FIRST_INSTANCE: 0,
@@ -185,6 +332,12 @@ export function stylePair(spec = {}) {
   // the normalized JS style channel; the kernel side reads word 111.
   if (spec.clipPath !== undefined) jsStyle.clipPath = spec.clipPath;
   if (spec.resolvedClipPath !== undefined) jsStyle.resolvedClipPath = spec.resolvedClipPath;
+  if (spec.fontSize !== undefined) jsStyle.fontSize = fround(spec.fontSize);
+  if (spec.whiteSpace !== undefined) jsStyle.whiteSpace = spec.whiteSpace;
+  if (spec.textDecoration !== undefined) jsStyle.textDecoration = spec.textDecoration;
+  if (spec.selectionStyle !== undefined) jsStyle.selectionStyle = spec.selectionStyle;
+  if (spec.backgroundClip !== undefined) jsStyle.backgroundClip = spec.backgroundClip;
+  if (spec.textGradient !== undefined) jsStyle.textGradient = spec.textGradient;
 
   const fields = {
     display,
@@ -204,6 +357,7 @@ export function stylePair(spec = {}) {
     fields.paddingBottom = paddingWidths[2];
     fields.paddingLeft = paddingWidths[3];
   }
+  if (spec.fontSize !== undefined) fields.fontSize = fround(spec.fontSize);
   const row = encodeStyleRecordV2(fields);
   row[86] = BORDER_STYLE_CODE[borderStyleName] ?? 0;
   for (let i = 0; i < 4; i += 1) {
@@ -502,7 +656,7 @@ export class SceneBuilder {
           grow[8 + i] = f32Bits(gColor ? gColor[i] : 0);
           grow[15 + i] = f32Bits(gStroke ? gStroke.color[i] : 0);
         }
-        grow[12] = (gColor ? 1 : 0) | (gTexture !== null ? 2 : 0);
+        grow[12] = (gColor ? 1 : 0) | (gTexture !== null ? 2 : 0) | (glyph.selected === true ? 4 : 0);
         grow[13] = f32Bits(gTexture ?? 0);
         grow[14] = f32Bits(gStroke ? gStroke.width : 0);
         this.glyphRows.push(grow);
@@ -512,6 +666,8 @@ export class SceneBuilder {
           ...(gColor ? { color: gColor } : {}),
           ...(gTexture !== null ? { textureRef: gTexture } : {}),
           ...(gStroke ? { textStroke: { width: gStroke.width, color: gStroke.color } } : {}),
+          ...(glyph.selected === true ? { selection: true } : {}),
+          ...(glyph.codePoint !== undefined ? { codePoint: glyph.codePoint } : {}),
         };
       });
       const glyphCount = this.glyphRows.length - glyphStart;
@@ -525,16 +681,25 @@ export class SceneBuilder {
       for (let i = 0; i < 4; i += 1) rrow[7 + i] = f32Bits(runColor ? runColor[i] : 0);
       rrow[11] = f32Bits(runTexture ?? 0);
       rrow[12] = runIndex < runs.length - 1 ? (baseRunRow + runIndex + 1) >>> 0 : 0xffffffff;
+      rrow[13] = (run.decorationRef ?? 0) >>> 0;
+      rrow[14] = (run.ellipsisRef ?? 0) >>> 0;
+      rrow[15] = 0;
       this.runRows.push(rrow);
       return {
         text: run.text ?? 'A',
         ...(hasRect ? { rect: runRectRaw } : {}),
         ...(runColor ? { color: runColor } : {}),
         ...(runTexture !== null ? { textureRef: runTexture } : {}),
+        ...(run.textDecoration !== undefined ? { textDecoration: run.textDecoration } : {}),
         glyphs: jsGlyphs,
       };
     });
     return { runRow, jsRun: { runs: jsRuns } };
+  }
+
+  addDescriptorRow(row) {
+    this.styleRows.push(row.slice());
+    return this.styleRows.length;
   }
 
   addText({
@@ -545,6 +710,8 @@ export class SceneBuilder {
     rect = null,
     textContent = 'A',
     runs = [],
+    textPaintRef = 0,
+    layoutExtra = null,
   }) {
     const index = this.nodes.length;
     let styleRow;
@@ -570,6 +737,8 @@ export class SceneBuilder {
       children: [],
       jsRun,
       textContent,
+      textPaintRef: textPaintRef >>> 0,
+      layoutExtra,
     };
     this.nodes.push(record);
     if (parent >= 0) this._insertRealChild(parent, index);
@@ -704,7 +873,7 @@ export class SceneBuilder {
       } else {
         nodeWords[base + 1] = childStart[i] >>> 0;
         nodeWords[base + 2] = rec.children.length >>> 0;
-        nodeWords[base + 7] = rec.rect ? 1 : 0;
+        nodeWords[base + 7] = ((rec.rect ? 1 : 0) | ((rec.textPaintRef >>> 0) << 8)) >>> 0;
       }
       nodeWords[base + 3] = rec.nodeId === undefined ? 0xffffffff : (rec.nodeId | 0) >>> 0;
       nodeWords[base + 4] = rec.styleRow >>> 0;
@@ -751,6 +920,31 @@ export class SceneBuilder {
   }
 
   buildJsScene() {
+    const probe = this.ellipsisProbe || null;
+    const jsRunsProvider = (node, ctx) => {
+      if (node && node.nodeType === 3 && node.textContent === '\u2026\u2026') {
+        if (!probe) return null;
+        const origin = ctx && ctx.rect ? ctx.rect : { x: 0, y: 0, w: 0, h: 0 };
+        const yRel = probe.yRel ?? 0;
+        const w = probe.w ?? 8;
+        const h = probe.h ?? 12;
+        const advance = probe.advance ?? 10;
+        const uvs = probe.uvs ?? [0, 0, 1, 1];
+        const textureRef = probe.textureRef ?? 2;
+        const color = probe.color ?? undefined;
+        return {
+          runs: [{
+            text: '\u2026\u2026',
+            rect: { x: origin.x, y: origin.y, w: advance * 2, h },
+            glyphs: [
+              { rect: { x: origin.x, y: origin.y + yRel, w, h }, uvs, textureRef, codePoint: 0x2026, ...(color ? { color } : {}) },
+              { rect: { x: origin.x + advance, y: origin.y + yRel, w, h }, uvs, textureRef, codePoint: 0x2026, ...(color ? { color } : {}) },
+            ],
+          }],
+        };
+      }
+      return runsMap.get(node) ?? null;
+    };
     const styleMap = new Map();
     const layoutMap = new Map();
     const runsMap = new Map();
@@ -781,6 +975,7 @@ export class SceneBuilder {
         width: rec.rect[2],
         height: rec.rect[3],
         ...(rec.resolvedTransform ? { resolvedTransform: rec.resolvedTransform.slice() } : {}),
+        ...(rec.layoutExtra || {}),
       } : null);
       if (rec.kind === 1 && rec.jsRun !== null) runsMap.set(object, rec.jsRun);
       return object;
@@ -811,7 +1006,7 @@ export class SceneBuilder {
       viewport: { ...this.viewport },
       styleOf: (node) => styleMap.get(node),
       layoutOf: (node) => layoutMap.get(node) ?? null,
-      textRunsProvider: (node) => runsMap.get(node) ?? null,
+      textRunsProvider: jsRunsProvider,
       sideTables: {
         gradients: this.gradients,
         transforms: this.transforms,
@@ -1059,6 +1254,8 @@ export function decodeItemRows(items) {
         : null,
       pseudo: row[ITEM_OFF.PSEUDO],
       placeholder: row[ITEM_OFF.PLACEHOLDER],
+      textMeta: row[ITEM_OFF.TEXT_META],
+      textMeta2: row[ITEM_OFF.TEXT_META2],
     });
   }
   return out;
@@ -1096,7 +1293,28 @@ export function decodeBatchRows(batches) {
   return out;
 }
 
-const ROLE_BY_NAME = Object.freeze({ background: 1, border: 2, glyph: 3, gradient: 4, shadow: 5, 'backdrop-blur': 6, filter: 7, 'pseudo-content': 8 });
+const ROLE_BY_NAME = Object.freeze({ background: 1, border: 2, glyph: 3, gradient: 4, shadow: 5, 'backdrop-blur': 6, filter: 7, 'pseudo-content': 8, 'text-decoration': 9, selection: 10 });
+
+const JS_DECO_LINE_CODE = Object.freeze({ underline: 1, overline: 2, 'line-through': 3 });
+const JS_DECO_STYLE_CODE = Object.freeze({ solid: 0, double: 1, dotted: 2, dashed: 3, wavy: 4 });
+
+function jsItemTextMeta(item) {
+  if (item.role === 'text-decoration') {
+    const rec = item.textDecoration || {};
+    const line = JS_DECO_LINE_CODE[rec.line] ?? 0;
+    const style = JS_DECO_STYLE_CODE[rec.style] ?? 0;
+    return (TEXT_META.DECORATION | (line << TEXT_META.DECO_LINE_SHIFT) | (style << TEXT_META.DECO_STYLE_SHIFT)) >>> 0;
+  }
+  if (item.role === 'selection') return TEXT_META.SELECTION;
+  if (item.kind === 5) {
+    let meta = 0;
+    if (item.selected === true) meta |= TEXT_META.SELECTED;
+    if (item.ellipsis === true) meta |= TEXT_META.ELLIPSIS;
+    if (item.textGradient) meta |= TEXT_META.TEXT_GRADIENT;
+    return meta >>> 0;
+  }
+  return 0;
+}
 
 function roundDeep(value) {
   if (Array.isArray(value)) return value.map(roundDeep);
@@ -1139,6 +1357,8 @@ export function projectJsItem(item) {
     textStroke: item.textStroke ? { width: item.textStroke.width, color: item.textStroke.color } : null,
     pseudo: item.pseudo === '::before' ? 1 : (item.pseudo === '::after' ? 2 : 0),
     placeholder: item.placeholder === true ? 1 : 0,
+    textMeta: jsItemTextMeta(item),
+    textMeta2: 0,
   });
 }
 
