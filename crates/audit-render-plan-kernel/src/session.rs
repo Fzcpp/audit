@@ -8,8 +8,10 @@
 use crate::pack::{compute_batches, serialize_batches, write_instance};
 #[cfg(not(feature = "abi-v2"))]
 use crate::plan::{build_plan, write_item_matrix_row, write_item_row, PlanError, PlanInput, Viewport};
-#[cfg(feature = "abi-v2")]
+#[cfg(all(feature = "abi-v2", not(feature = "abi-v4")))]
 use crate::plan::{build_plan_with_side, write_item_matrix_row, write_item_row, PlanError, PlanInput, SideTableView, Viewport};
+#[cfg(feature = "abi-v4")]
+use crate::plan::{build_plan_v4, write_item_matrix_row, write_item_row, PlanError, PlanInput, SideTableView, V4Input, Viewport};
 #[cfg(feature = "abi-v2")]
 use crate::side_tables::{decode_side_tables, SideTableSet};
 use crate::{
@@ -89,6 +91,24 @@ pub struct RenderSession {
     /// a]`) of the last successful build (feature `abi-v2`).
     #[cfg(feature = "abi-v2")]
     pub text_shadows: Vec<f32>,
+    /// Per-node-row `[blendCode, isolationCode]` staged by
+    /// `air_render_set_blend` (feature `abi-v4`); empty = all normal / auto.
+    #[cfg(feature = "abi-v4")]
+    pub blend_rows: Vec<u32>,
+    /// Group table rows (stride `GROUP_STRIDE_FLOATS`, feature `abi-v4`).
+    #[cfg(feature = "abi-v4")]
+    pub groups: Vec<f32>,
+    /// Filter-state table rows (stride `FILTER_STATE_STRIDE_FLOATS`, feature
+    /// `abi-v4`).
+    #[cfg(feature = "abi-v4")]
+    pub filter_states: Vec<f32>,
+    /// Filter step rows (stride `FILTER_STEP_STRIDE_FLOATS`, feature `abi-v4`).
+    #[cfg(feature = "abi-v4")]
+    pub filter_steps: Vec<f32>,
+    /// Filter function rows (stride `FILTER_FUNCTION_STRIDE_FLOATS`, feature
+    /// `abi-v4`).
+    #[cfg(feature = "abi-v4")]
+    pub filter_functions: Vec<f32>,
 }
 
 impl Default for RenderSession {
@@ -147,6 +167,16 @@ impl RenderSession {
             draw_items: Vec::new(),
             #[cfg(feature = "abi-v2")]
             text_shadows: Vec::new(),
+            #[cfg(feature = "abi-v4")]
+            blend_rows: Vec::new(),
+            #[cfg(feature = "abi-v4")]
+            groups: Vec::new(),
+            #[cfg(feature = "abi-v4")]
+            filter_states: Vec::new(),
+            #[cfg(feature = "abi-v4")]
+            filter_steps: Vec::new(),
+            #[cfg(feature = "abi-v4")]
+            filter_functions: Vec::new(),
         }
     }
 
@@ -276,6 +306,35 @@ impl RenderSession {
         }
     }
 
+    /// Stage per-node-row `[blendCode, isolationCode]` blend rows (feature
+    /// `abi-v4`). `rows` must hold `node_count` pairs (or be empty to clear);
+    /// a mismatched row count fails closed with `blend-row-count-invalid`,
+    /// out-of-range codes with `blend-row-invalid` (`STATUS_PROTOCOL_ERROR`,
+    /// previous rows untouched).
+    #[cfg(feature = "abi-v4")]
+    pub fn set_blend(&mut self, rows: &[u32]) -> u32 {
+        if rows.len() % crate::BLEND_STRIDE_U32 != 0 {
+            self.protocol_error = "blend-row-count-invalid";
+            return STATUS_PROTOCOL_ERROR;
+        }
+        let row_count = rows.len() / crate::BLEND_STRIDE_U32;
+        let node_count = self.nodes.len() / NODE_STRIDE_U32;
+        if row_count != 0 && row_count != node_count {
+            self.protocol_error = "blend-row-count-invalid";
+            return STATUS_PROTOCOL_ERROR;
+        }
+        for pair in rows.chunks_exact(crate::BLEND_STRIDE_U32) {
+            if pair[0] > crate::BLEND_CODE_MAX || pair[1] > crate::ISOLATION_CODE_ISOLATE {
+                self.protocol_error = "blend-row-invalid";
+                return STATUS_PROTOCOL_ERROR;
+            }
+        }
+        self.blend_rows.clear();
+        self.blend_rows.extend_from_slice(rows);
+        self.protocol_error = "";
+        STATUS_OK
+    }
+
     fn clear_grad_table(&mut self) {
         self.grad_table.clear();
         self.grad_table_present = false;
@@ -301,6 +360,13 @@ impl RenderSession {
             self.clip_table_height = 0;
             self.draw_items.clear();
             self.text_shadows.clear();
+        }
+        #[cfg(feature = "abi-v4")]
+        {
+            self.groups.clear();
+            self.filter_states.clear();
+            self.filter_steps.clear();
+            self.filter_functions.clear();
         }
         self.last_status = status;
         self.unsupported_feature = feature;
@@ -331,7 +397,19 @@ impl RenderSession {
             gradient_stops: &self.gradient_stops,
             transforms: &self.transforms,
         };
-        #[cfg(feature = "abi-v2")]
+        #[cfg(feature = "abi-v4")]
+        let build_result = {
+            let side_view = self.side_tables.as_ref().map(|tables| SideTableView {
+                ust1: tables,
+                use_ust1_gradients: !self.legacy_gradients_set,
+                use_ust1_transforms: !self.legacy_transforms_set,
+            });
+            let v4 = V4Input {
+                blend_rows: &self.blend_rows,
+            };
+            build_plan_v4(&input, side_view.as_ref(), Some(&v4))
+        };
+        #[cfg(all(feature = "abi-v2", not(feature = "abi-v4")))]
         let build_result = {
             let side_view = self.side_tables.as_ref().map(|tables| SideTableView {
                 ust1: tables,
@@ -357,6 +435,14 @@ impl RenderSession {
         let draw_items = output.draw_items;
         #[cfg(feature = "abi-v2")]
         let text_shadows = output.text_shadows;
+        #[cfg(feature = "abi-v4")]
+        let groups = output.groups;
+        #[cfg(feature = "abi-v4")]
+        let filter_states = output.filter_states;
+        #[cfg(feature = "abi-v4")]
+        let filter_steps = output.filter_steps;
+        #[cfg(feature = "abi-v4")]
+        let filter_functions = output.filter_functions;
         let items = output.items;
 
         let mut item_table: Vec<f32> = Vec::with_capacity(items.len() * ITEM_STRIDE_FLOATS);
@@ -410,6 +496,13 @@ impl RenderSession {
             }
             self.draw_items = draw_items;
             self.text_shadows = text_shadows;
+        }
+        #[cfg(feature = "abi-v4")]
+        {
+            self.groups = groups;
+            self.filter_states = filter_states;
+            self.filter_steps = filter_steps;
+            self.filter_functions = filter_functions;
         }
         self.plan_version = self.plan_version.wrapping_add(1);
         self.last_status = STATUS_OK;

@@ -77,6 +77,20 @@
 //! StyleRecord v2 decoder also accepts schema rev 1 (words 120..125; rev >= 2
 //! and reserved words 126/127 fail closed). `air_render_abi_version` stays 3
 //! (handoff availability is a capability bit in the core ABI v3 profile).
+//!
+//! Cargo feature `abi-v4 = ["abi-v3"]` (default off, M297) adds the S2e
+//! filters / groups slice (68 functions / 71 exports with `abi-v4` on; the
+//! 43/46, 52/55 and 55/58 lower-profile surfaces stay unchanged):
+//! `air_render_set_blend` (per-node-row `[blendCode, isolationCode]` input
+//! staging), full filter/backdrop state resolution (drop-shadow / url /
+//! non-identity color steps, 8-step truncation, opacity alpha fold, backdrop
+//! RSS ignoring non-blur steps), group boundary markers (kind 9 LAYER_QUAD,
+//! new role codes 11 group-open / 12 group-close), the group table
+//! (`air_render_group_*`), the filter-state descriptor tables
+//! (`air_render_filter_state_*`, `air_render_filter_step_*`,
+//! `air_render_filter_function_*`) and draw-map exclusion of the markers.
+//! Item row stride stays 72 f32; words 70/71 stay untouched. `air_render_abi_version`
+//! stays 3 (abi-v4 is an additive, feature-gated export surface).
 
 pub mod core_embed;
 pub mod gradient;
@@ -88,6 +102,12 @@ pub mod transform;
 pub mod wasm_abi;
 #[cfg(feature = "abi-v2")]
 pub mod side_tables;
+#[cfg(feature = "abi-v2")]
+pub use side_tables::{
+    FILTER_KIND_BLUR, FILTER_KIND_BRIGHTNESS, FILTER_KIND_CONTRAST, FILTER_KIND_DROP_SHADOW,
+    FILTER_KIND_GRAYSCALE, FILTER_KIND_HUE_ROTATE, FILTER_KIND_INVERT, FILTER_KIND_OPACITY,
+    FILTER_KIND_SATURATE, FILTER_KIND_SEPIA, FILTER_KIND_URL,
+};
 
 /// ABI v3: additive transform slice (transform side rows, item matrix /
 /// origin output table) on top of v2 (legacy single-gradient `GRAD_REF` slice)
@@ -315,6 +335,94 @@ pub const ROLE_CODE_PSEUDO_CONTENT: f64 = 8.0;
 pub const ROLE_CODE_TEXT_DECORATION: f64 = 9.0;
 /// Selection highlight BOX item role (JS `role: 'selection'`, M268).
 pub const ROLE_CODE_SELECTION: f64 = 10.0;
+/// Group boundary open marker role (JS `role: 'group-open'`, M297 abi-v4):
+/// kind `KIND_LAYER_QUAD` marker emitted before the element's own paint.
+pub const ROLE_CODE_GROUP_OPEN: f64 = 11.0;
+/// Group boundary close marker role (JS `role: 'group-close'`, M297 abi-v4).
+pub const ROLE_CODE_GROUP_CLOSE: f64 = 12.0;
+
+/// M297 S2e blend input row stride in u32 words: `[blendCode, isolationCode]`
+/// per tree node row index (`air_render_set_blend`, feature `abi-v4`).
+pub const BLEND_STRIDE_U32: usize = 2;
+/// `mix-blend-mode` codes (JS `LINEAR_BLEND_ID_BY_MODE` order, `plus-lighter`
+/// 16): 0 normal, 1 multiply, 2 screen, 3 overlay, 4 darken, 5 lighten,
+/// 6 color-dodge, 7 color-burn, 8 hard-light, 9 soft-light, 10 difference,
+/// 11 exclusion, 12 hue, 13 saturation, 14 color, 15 luminosity, 16
+/// plus-lighter.
+pub const BLEND_CODE_NORMAL: u32 = 0;
+pub const BLEND_CODE_PLUS_LIGHTER: u32 = 16;
+pub const BLEND_CODE_MAX: u32 = 16;
+/// `isolation` codes: 0 auto, 1 isolate.
+pub const ISOLATION_CODE_AUTO: u32 = 0;
+pub const ISOLATION_CODE_ISOLATE: u32 = 1;
+
+/// Group output table row stride in f32 words (48 B):
+/// `[groupId, nodeId, openItemIndex, closeItemIndex, itemStart, itemEnd,
+/// opacity, blendCode, isolationCode, isolated, pseudoCode, flags]`.
+pub const GROUP_STRIDE_FLOATS: usize = 12;
+pub const GROUP_OFF_GROUP_ID: usize = 0;
+pub const GROUP_OFF_NODE_ID: usize = 1;
+pub const GROUP_OFF_OPEN_ITEM_INDEX: usize = 2;
+pub const GROUP_OFF_CLOSE_ITEM_INDEX: usize = 3;
+pub const GROUP_OFF_ITEM_START: usize = 4;
+pub const GROUP_OFF_ITEM_END: usize = 5;
+pub const GROUP_OFF_OPACITY: usize = 6;
+pub const GROUP_OFF_BLEND_CODE: usize = 7;
+pub const GROUP_OFF_ISOLATION_CODE: usize = 8;
+pub const GROUP_OFF_ISOLATED: usize = 9;
+pub const GROUP_OFF_PSEUDO: usize = 10;
+pub const GROUP_OFF_FLAGS: usize = 11;
+
+/// Filter-state descriptor table row stride in f32 words (32 B):
+/// `[itemIndex, stepCount, functionCount, blurPx, alpha, flags, 0, 0]`.
+pub const FILTER_STATE_STRIDE_FLOATS: usize = 8;
+pub const FILTER_STATE_OFF_ITEM_INDEX: usize = 0;
+pub const FILTER_STATE_OFF_STEP_COUNT: usize = 1;
+pub const FILTER_STATE_OFF_FUNCTION_COUNT: usize = 2;
+pub const FILTER_STATE_OFF_BLUR_PX: usize = 3;
+pub const FILTER_STATE_OFF_ALPHA: usize = 4;
+pub const FILTER_STATE_OFF_FLAGS: usize = 5;
+/// Filter-state flag bits (word 5, f32-exact integer bitmask):
+/// bit 0 `supported` (unsupported list empty: no drop-shadow / url / chain>8),
+/// bit 1 `truncated` (more than 8 matrix steps), bit 2 `hasColorOps`
+/// (stepCount > 0), bit 3 `needsOffscreenPass` (blurPx > 0 or any blur /
+/// drop-shadow function), bit 4 has a drop-shadow function, bit 5 has a url
+/// function, bit 6 `hasStepsWork` (steps non-empty and not all exact
+/// identity), bit 7 `hasAlphaWork` (alpha != 1), bit 8 `hasBlurWork`
+/// (blurPx > 0).
+pub const FILTER_STATE_FLAG_SUPPORTED: u32 = 1 << 0;
+pub const FILTER_STATE_FLAG_TRUNCATED: u32 = 1 << 1;
+pub const FILTER_STATE_FLAG_HAS_COLOR_OPS: u32 = 1 << 2;
+pub const FILTER_STATE_FLAG_NEEDS_OFFSCREEN_PASS: u32 = 1 << 3;
+pub const FILTER_STATE_FLAG_HAS_DROP_SHADOW: u32 = 1 << 4;
+pub const FILTER_STATE_FLAG_HAS_URL: u32 = 1 << 5;
+pub const FILTER_STATE_FLAG_HAS_STEPS_WORK: u32 = 1 << 6;
+pub const FILTER_STATE_FLAG_HAS_ALPHA_WORK: u32 = 1 << 7;
+pub const FILTER_STATE_FLAG_HAS_BLUR_WORK: u32 = 1 << 8;
+pub const FILTER_STATE_FLAGS_KNOWN: u32 = 0x1FF;
+
+/// Filter step table row stride in f32 words (16 B):
+/// `[itemIndex, stepIndex, kind, value]` in chain order (max 8 steps).
+pub const FILTER_STEP_STRIDE_FLOATS: usize = 4;
+pub const FILTER_STEP_OFF_ITEM_INDEX: usize = 0;
+pub const FILTER_STEP_OFF_STEP_INDEX: usize = 1;
+pub const FILTER_STEP_OFF_KIND: usize = 2;
+pub const FILTER_STEP_OFF_VALUE: usize = 3;
+
+/// Filter function table row stride in f32 words (48 B):
+/// `[itemIndex, functionIndex, kind, value, offsetX, offsetY, blur,
+/// r, g, b, a, resourceId]` in chain order (all functions including blur /
+/// opacity / url / drop-shadow).
+pub const FILTER_FUNCTION_STRIDE_FLOATS: usize = 12;
+pub const FILTER_FUNCTION_OFF_ITEM_INDEX: usize = 0;
+pub const FILTER_FUNCTION_OFF_FUNCTION_INDEX: usize = 1;
+pub const FILTER_FUNCTION_OFF_KIND: usize = 2;
+pub const FILTER_FUNCTION_OFF_VALUE: usize = 3;
+pub const FILTER_FUNCTION_OFF_OFFSET_X: usize = 4;
+pub const FILTER_FUNCTION_OFF_OFFSET_Y: usize = 5;
+pub const FILTER_FUNCTION_OFF_BLUR: usize = 6;
+pub const FILTER_FUNCTION_OFF_COLOR: usize = 7;
+pub const FILTER_FUNCTION_OFF_RESOURCE_ID: usize = 11;
 
 /// M268 S2c item word 70 text metadata bitfield (see `ITEM_OFF_TEXT_META`).
 pub const TEXT_META_SELECTED: u32 = 1 << 0;

@@ -20,11 +20,16 @@ use crate::transform::{
 };
 #[cfg(feature = "abi-v2")]
 use crate::side_tables::{
-    resolve_ust1_background_layers, resolve_ust1_backdrop_filter, resolve_ust1_clip_shape,
-    resolve_ust1_filter, resolve_ust1_gradient, resolve_ust1_shadow, resolve_ust1_text_extras,
-    resolve_ust1_transform, BackgroundGradientLayer, ClipTable, ClipTableBuilder,
-    ResolvedClipShape, ResolvedShadowLayer, ResolvedShadowRow, ResolvedTextExtras,
-    ResolvedTextShadowLayer, RowResolveError, SideTableSet,
+    resolve_ust1_background_layers, resolve_ust1_clip_shape, resolve_ust1_gradient,
+    resolve_ust1_shadow, resolve_ust1_text_extras, resolve_ust1_transform,
+    BackgroundGradientLayer, ClipTable, ClipTableBuilder, ResolvedClipShape, ResolvedShadowLayer,
+    ResolvedShadowRow, ResolvedTextExtras, ResolvedTextShadowLayer, RowResolveError, SideTableSet,
+};
+#[cfg(all(feature = "abi-v2", not(feature = "abi-v4")))]
+use crate::side_tables::{resolve_ust1_backdrop_filter, resolve_ust1_filter};
+#[cfg(feature = "abi-v4")]
+use crate::side_tables::{
+    resolve_ust1_backdrop_filter_v4, resolve_ust1_filter_state, ResolvedFilterState,
 };
 use crate::{
     clamp01, f32_bits_to_f64, finite_or, out_f32, DEFAULT_UV, GLYPH_STRIDE_U32,
@@ -183,6 +188,31 @@ pub struct PlanOutput {
     /// (feature `abi-v2`).
     #[cfg(feature = "abi-v2")]
     pub text_shadows: Vec<f32>,
+    /// Group descriptor table rows (stride `GROUP_STRIDE_FLOATS` = 12) in
+    /// `plan.groups` open order (feature `abi-v4`).
+    #[cfg(feature = "abi-v4")]
+    pub groups: Vec<f32>,
+    /// Filter-state descriptor table rows (stride
+    /// `FILTER_STATE_STRIDE_FLOATS` = 8), item-ordered by filter item index
+    /// (feature `abi-v4`).
+    #[cfg(feature = "abi-v4")]
+    pub filter_states: Vec<f32>,
+    /// Filter step rows (stride `FILTER_STEP_STRIDE_FLOATS` = 4)
+    /// (feature `abi-v4`).
+    #[cfg(feature = "abi-v4")]
+    pub filter_steps: Vec<f32>,
+    /// Filter function rows (stride `FILTER_FUNCTION_STRIDE_FLOATS` = 12)
+    /// (feature `abi-v4`).
+    #[cfg(feature = "abi-v4")]
+    pub filter_functions: Vec<f32>,
+}
+
+/// `abi-v4` build inputs beyond the shared tables: per-node-row
+/// `[blendCode, isolationCode]` staged through `air_render_set_blend`.
+#[cfg(feature = "abi-v4")]
+#[derive(Clone, Copy)]
+pub struct V4Input<'a> {
+    pub blend_rows: &'a [u32],
 }
 
 /// UST1 side-table view handed to `build_plan_with_side` (feature `abi-v2`):
@@ -200,6 +230,8 @@ pub struct SideTableView<'a> {
 struct SideCtx<'a> {
     #[cfg(feature = "abi-v2")]
     view: Option<&'a SideTableView<'a>>,
+    #[cfg(feature = "abi-v4")]
+    v4: Option<&'a V4Input<'a>>,
     #[cfg(not(feature = "abi-v2"))]
     _marker: core::marker::PhantomData<&'a ()>,
 }
@@ -212,9 +244,14 @@ impl<'a> SideCtx<'a> {
         }
     }
 
-    #[cfg(feature = "abi-v2")]
+    #[cfg(all(feature = "abi-v2", not(feature = "abi-v4")))]
     fn new(view: Option<&'a SideTableView<'a>>) -> Self {
         SideCtx { view }
+    }
+
+    #[cfg(feature = "abi-v4")]
+    fn with_v4(view: Option<&'a SideTableView<'a>>, v4: Option<&'a V4Input<'a>>) -> Self {
+        SideCtx { view, v4 }
     }
 }
 
@@ -938,8 +975,10 @@ struct PaintExtras<'a> {
     bg_layers: Option<&'a [BackgroundGradientLayer]>,
     #[cfg(feature = "abi-v2")]
     backdrop_blur: Option<f64>,
-    #[cfg(feature = "abi-v2")]
+    #[cfg(all(feature = "abi-v2", not(feature = "abi-v4")))]
     filter_blur: Option<f64>,
+    #[cfg(feature = "abi-v4")]
+    filter_state: Option<&'a ResolvedFilterState>,
     #[cfg(not(feature = "abi-v2"))]
     _marker: core::marker::PhantomData<&'a ()>,
 }
@@ -968,6 +1007,38 @@ struct Walker<'a> {
     text_shadows: Vec<f32>,
     #[cfg(feature = "abi-v2")]
     subtree_filter_trigger_memo: Vec<Option<bool>>,
+    #[cfg(feature = "abi-v4")]
+    blend_rows: &'a [u32],
+    #[cfg(feature = "abi-v4")]
+    current_node_index: usize,
+    #[cfg(feature = "abi-v4")]
+    groups: Vec<GroupRecord>,
+    #[cfg(feature = "abi-v4")]
+    next_group_id: u32,
+    #[cfg(feature = "abi-v4")]
+    filter_states: Vec<f32>,
+    #[cfg(feature = "abi-v4")]
+    filter_steps: Vec<f32>,
+    #[cfg(feature = "abi-v4")]
+    filter_functions: Vec<f32>,
+}
+
+/// Emitted group boundary record (feature `abi-v4`), serialized to the group
+/// output table after the walk. Mirrors the JS `plan.groups` descriptor
+/// fields that are not derivable from the marker item row.
+#[cfg(feature = "abi-v4")]
+#[derive(Debug, Clone)]
+struct GroupRecord {
+    group_id: u32,
+    node_id: i32,
+    open_item_index: u32,
+    close_item_index: u32,
+    item_start: u32,
+    item_end: u32,
+    opacity: f64,
+    blend_code: u32,
+    isolation_code: u32,
+    pseudo: u32,
 }
 
 impl<'a> Walker<'a> {
@@ -1115,7 +1186,13 @@ impl<'a> Walker<'a> {
         match node.kind {
             NODE_KIND_ELEMENT => self.visit_element(node_index, &node, ctx),
             NODE_KIND_TEXT => self.visit_text_node(&node, ctx),
+            #[cfg(not(feature = "abi-v4"))]
             NODE_KIND_PSEUDO => self.visit_pseudo(&node, ctx),
+            #[cfg(feature = "abi-v4")]
+            NODE_KIND_PSEUDO => {
+                self.current_node_index = node_index;
+                self.visit_pseudo(&node, ctx)
+            }
             _ => Err(PlanError::protocol("unknown-node-kind")),
         }
     }
@@ -1393,7 +1470,7 @@ impl<'a> Walker<'a> {
     /// the ref keeps the pre-slice fail-closed behavior (feature 5).
     /// Non-representable functions fail closed with their explicit feature
     /// code (url 16, drop-shadow 17, composite color/opacity step 18).
-    #[cfg(feature = "abi-v2")]
+    #[cfg(all(feature = "abi-v2", not(feature = "abi-v4")))]
     fn resolve_filters(
         &self,
         node: &NodeRow,
@@ -1439,7 +1516,7 @@ impl<'a> Walker<'a> {
     /// `backdropBlurFromFilterChain`) when the element emits a BACKDROP_BLUR
     /// item. Without UST1 side tables (or with an empty backdropFilters table)
     /// the ref keeps the pre-slice fail-closed behavior (feature 6).
-    #[cfg(feature = "abi-v2")]
+    #[cfg(all(feature = "abi-v2", not(feature = "abi-v4")))]
     fn resolve_backdrop_filters(
         &self,
         node: &NodeRow,
@@ -1475,6 +1552,93 @@ impl<'a> Walker<'a> {
                 feature: code,
                 node: node.node_id,
             }),
+            Err(RowResolveError::Protocol(msg)) => Err(PlanError::protocol(msg)),
+        }
+    }
+
+    /// Resolve the element's filters side row (word 112) under feature
+    /// `abi-v4` from the staged UST1 filters table into the full filter state
+    /// (`ResolvedFilterState`): drop-shadow / url / non-identity colour steps,
+    /// 8-step truncation, opacity alpha fold. `Some(state)` exactly when the
+    /// element emits a LAYER_QUAD filter item (JS `elementFilterStateFor !==
+    /// null`); `None` for absent refs and no-paint-work / identity-only rows.
+    #[cfg(feature = "abi-v4")]
+    fn resolve_filters_state(
+        &self,
+        node: &NodeRow,
+        style: &DecodedStyle,
+    ) -> Result<Option<ResolvedFilterState>, PlanError> {
+        let Some(fref) = style.filter_ref else {
+            return Ok(None);
+        };
+        let Some(view) = self.side.view else {
+            return Err(PlanError::Unsupported {
+                feature: crate::FEATURE_FILTER_CHAIN,
+                node: node.node_id,
+            });
+        };
+        let rows = &view.ust1.document.tables.filters;
+        if rows.is_empty() {
+            return Err(PlanError::Unsupported {
+                feature: crate::FEATURE_FILTER_CHAIN,
+                node: node.node_id,
+            });
+        }
+        let index = (fref - 1) as usize;
+        let Some(row) = rows.get(index) else {
+            return Err(PlanError::protocol("filter-ref-out-of-range"));
+        };
+        match resolve_ust1_filter_state(row) {
+            Ok(state) => Ok(state),
+            Err(RowResolveError::Unsupported) | Err(RowResolveError::UnsupportedCode(_)) => {
+                Err(PlanError::Unsupported {
+                    feature: crate::FEATURE_FILTER_CHAIN,
+                    node: node.node_id,
+                })
+            }
+            Err(RowResolveError::Protocol(msg)) => Err(PlanError::protocol(msg)),
+        }
+    }
+
+    /// Resolve the element's backdropFilters side row (word 113) under feature
+    /// `abi-v4`: root sum of squares over positive blur radii only (non-blur
+    /// steps ignored, never unsupported), mirroring JS
+    /// `backdropBlurFromFilterChain`. `Some(blurPx)` exactly when the element
+    /// emits a BACKDROP_BLUR item.
+    #[cfg(feature = "abi-v4")]
+    fn resolve_backdrop_filters_v4(
+        &self,
+        node: &NodeRow,
+        style: &DecodedStyle,
+    ) -> Result<Option<f64>, PlanError> {
+        let Some(bref) = style.backdrop_filter_ref else {
+            return Ok(None);
+        };
+        let Some(view) = self.side.view else {
+            return Err(PlanError::Unsupported {
+                feature: crate::FEATURE_BACKDROP_FILTER_CHAIN,
+                node: node.node_id,
+            });
+        };
+        let rows = &view.ust1.document.tables.backdrop_filters;
+        if rows.is_empty() {
+            return Err(PlanError::Unsupported {
+                feature: crate::FEATURE_BACKDROP_FILTER_CHAIN,
+                node: node.node_id,
+            });
+        }
+        let index = (bref - 1) as usize;
+        let Some(row) = rows.get(index) else {
+            return Err(PlanError::protocol("backdrop-filter-ref-out-of-range"));
+        };
+        match resolve_ust1_backdrop_filter_v4(row) {
+            Ok(blur) => Ok(blur),
+            Err(RowResolveError::Unsupported) | Err(RowResolveError::UnsupportedCode(_)) => {
+                Err(PlanError::Unsupported {
+                    feature: crate::FEATURE_BACKDROP_FILTER_CHAIN,
+                    node: node.node_id,
+                })
+            }
             Err(RowResolveError::Protocol(msg)) => Err(PlanError::protocol(msg)),
         }
     }
@@ -1517,7 +1681,7 @@ impl<'a> Walker<'a> {
     /// style row carries a non-zero filters (word 112) or backdropFilters
     /// (word 113) side ref. Only consulted when an element's own opacity is
     /// below 1; memoized per node.
-    #[cfg(feature = "abi-v2")]
+    #[cfg(all(feature = "abi-v2", not(feature = "abi-v4")))]
     fn subtree_has_filter_trigger(&mut self, root_index: usize) -> bool {
         if let Some(cached) = self.subtree_filter_trigger_memo[root_index] {
             return cached;
@@ -1565,6 +1729,97 @@ impl<'a> Walker<'a> {
         triggered
     }
 
+    /// `[blendCode, isolationCode]` for one tree node row index (feature
+    /// `abi-v4`); absent rows decode as `normal` / `auto`.
+    #[cfg(feature = "abi-v4")]
+    fn blend_for(&self, node_index: usize) -> (u32, u32) {
+        let base = node_index * crate::BLEND_STRIDE_U32;
+        if base + 1 < self.blend_rows.len() {
+            (self.blend_rows[base], self.blend_rows[base + 1])
+        } else {
+            (crate::BLEND_CODE_NORMAL, crate::ISOLATION_CODE_AUTO)
+        }
+    }
+
+    /// Resolved `styleHasOpacityIsolationTrigger` for one node under `abi-v4`:
+    /// non-normal `mix-blend-mode`, `isolation: isolate`, a backdrop-filter
+    /// row whose blur RSS is positive, or an element filter state that emits a
+    /// filter item (identity-only / url-only / blur(0)-only rows do NOT
+    /// trigger). Resolution failures return false and let the node's own visit
+    /// report the error.
+    #[cfg(feature = "abi-v4")]
+    fn style_has_isolation_trigger(&self, node_index: usize, node: &NodeRow) -> bool {
+        let (blend_code, isolation_code) = self.blend_for(node_index);
+        if blend_code != crate::BLEND_CODE_NORMAL
+            || isolation_code == crate::ISOLATION_CODE_ISOLATE
+        {
+            return true;
+        }
+        let Ok(style) = self.decode_node_style(node) else {
+            return false;
+        };
+        if style.backdrop_filter_ref.is_some() {
+            if let Ok(Some(rss)) = self.resolve_backdrop_filters_v4(node, &style) {
+                if rss > 0.0 {
+                    return true;
+                }
+            }
+        }
+        if style.filter_ref.is_some() {
+            if let Ok(Some(state)) = self.resolve_filters_state(node, &style) {
+                if state.emits_item {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Resolved `subtreeHasOpacityIsolationTrigger` (feature `abi-v4`): any
+    /// descendant element (text nodes skipped; pseudo nodes counted) whose
+    /// resolved style carries an isolation trigger, memoized per node.
+    #[cfg(feature = "abi-v4")]
+    fn subtree_has_isolation_trigger_v4(&mut self, root_index: usize) -> bool {
+        if let Some(cached) = self.subtree_filter_trigger_memo[root_index] {
+            return cached;
+        }
+        let mut triggered = false;
+        let mut stack: Vec<usize> = Vec::new();
+        if let Ok(root) = read_node_row(self.input, root_index) {
+            if let Ok(children) = self.node_children(&root) {
+                stack.extend(children.iter().map(|&c| c as usize));
+            }
+        }
+        let mut steps = 0usize;
+        while let Some(index) = stack.pop() {
+            steps += 1;
+            if steps > self.node_count.saturating_mul(2) {
+                break;
+            }
+            if index >= self.node_count {
+                continue;
+            }
+            let Ok(node) = read_node_row(self.input, index) else {
+                continue;
+            };
+            if node.kind == NODE_KIND_TEXT {
+                continue;
+            }
+            if self.style_has_isolation_trigger(index, &node) {
+                triggered = true;
+                break;
+            }
+            if node.kind == NODE_KIND_PSEUDO {
+                continue;
+            }
+            if let Ok(children) = self.node_children(&node) {
+                stack.extend(children.iter().map(|&c| c as usize));
+            }
+        }
+        self.subtree_filter_trigger_memo[root_index] = Some(triggered);
+        triggered
+    }
+
     fn visit_element(
         &mut self,
         node_index: usize,
@@ -1589,13 +1844,17 @@ impl<'a> Walker<'a> {
         let shadow = self.resolve_shadow(node, &style)?;
         #[cfg(feature = "abi-v2")]
         let background_layers = self.resolve_background_layers(node, &style)?;
-        #[cfg(feature = "abi-v2")]
+        #[cfg(all(feature = "abi-v2", not(feature = "abi-v4")))]
         let filter_blur = self.resolve_filters(node, &style)?;
-        #[cfg(feature = "abi-v2")]
+        #[cfg(all(feature = "abi-v2", not(feature = "abi-v4")))]
         let backdrop_blur = self.resolve_backdrop_filters(node, &style)?;
+        #[cfg(feature = "abi-v4")]
+        let filter_state = self.resolve_filters_state(node, &style)?;
+        #[cfg(feature = "abi-v4")]
+        let backdrop_blur = self.resolve_backdrop_filters_v4(node, &style)?;
         #[cfg(feature = "abi-v2")]
         let text_extras = self.resolve_text_extras(node, &style)?;
-        #[cfg(feature = "abi-v2")]
+        #[cfg(all(feature = "abi-v2", not(feature = "abi-v4")))]
         if style.opacity < 1.0 {
             let emits_group = matches!(node.rect, Some(r) if r[2] > 0.0 && r[3] > 0.0);
             if emits_group {
@@ -1614,9 +1873,65 @@ impl<'a> Walker<'a> {
             None => (IDENTITY_MATRIX, None),
         };
         let node_id = if node.node_id >= 0 { node.node_id } else { -1 };
+        #[cfg(not(feature = "abi-v4"))]
         let opacity = clamp01(ctx.opacity * style.opacity);
+        #[cfg(feature = "abi-v4")]
+        let (blend_code, isolation_code) = self.blend_for(node_index);
+        #[cfg(feature = "abi-v4")]
+        let own_blend_group = blend_code != crate::BLEND_CODE_NORMAL
+            || isolation_code == crate::ISOLATION_CODE_ISOLATE;
+        #[cfg(feature = "abi-v4")]
+        let own_isolation_trigger = own_blend_group
+            || filter_state.is_some()
+            || backdrop_blur.map_or(false, |blur| blur > 0.0);
+        #[cfg(feature = "abi-v4")]
+        let rect_positive = matches!(node.rect, Some(r) if r[2] > 0.0 && r[3] > 0.0);
+        #[cfg(feature = "abi-v4")]
+        let opacity_group = style.opacity < 1.0
+            && (own_isolation_trigger || self.subtree_has_isolation_trigger_v4(node_index));
+        #[cfg(feature = "abi-v4")]
+        let forms_group = own_blend_group || opacity_group;
+        #[cfg(feature = "abi-v4")]
+        let group_emitted = forms_group && rect_positive;
+        #[cfg(feature = "abi-v4")]
+        let opacity = if group_emitted {
+            1.0
+        } else {
+            clamp01(ctx.opacity * style.opacity)
+        };
+        #[cfg(feature = "abi-v4")]
+        let group_opacity = if group_emitted {
+            clamp01(ctx.opacity * style.opacity)
+        } else {
+            opacity
+        };
         let rect = node.rect;
         let clip_screen_opt = clip_screen(&ctx.clip_layout, &self.input.viewport);
+        #[cfg(feature = "abi-v4")]
+        let mut group_index: Option<usize> = None;
+        #[cfg(feature = "abi-v4")]
+        if group_emitted {
+            if let Some(rect) = rect {
+                let marker_screen = to_screen_rect(&rect, &self.input.viewport);
+                let marker_radius = resolve_box_radii(&style, &rect);
+                let marker_clip = match &clip_shape {
+                    Some(shape) => Some(shape.clone()),
+                    None => ctx.inherited_clip_shape.clone(),
+                };
+                group_index = Some(self.open_group_boundary(
+                    node_id,
+                    &marker_screen,
+                    &marker_radius,
+                    &clip_screen_opt,
+                    &matrix,
+                    group_opacity,
+                    blend_code,
+                    isolation_code,
+                    0,
+                    marker_clip,
+                ));
+            }
+        }
 
         if let Some(rect) = rect {
             if rect[2] > 0.0 && rect[3] > 0.0 {
@@ -1635,7 +1950,16 @@ impl<'a> Walker<'a> {
                     };
                     #[cfg(feature = "abi-v2")]
                     let paint_item_start = self.items.len();
-                    #[cfg(feature = "abi-v2")]
+                    #[cfg(feature = "abi-v4")]
+                    let extras = PaintExtras {
+                        shadows: shadow.as_ref().map(|(sref, row)| {
+                            (row.box_layers.as_slice(), (*sref - 1) as f64)
+                        }),
+                        bg_layers: background_layers.as_ref().map(|(_, layers)| layers.as_slice()),
+                        backdrop_blur,
+                        filter_state: filter_state.as_ref(),
+                    };
+                    #[cfg(all(feature = "abi-v2", not(feature = "abi-v4")))]
                     let extras = PaintExtras {
                         shadows: shadow.as_ref().map(|(sref, row)| {
                             (row.box_layers.as_slice(), (*sref - 1) as f64)
@@ -1721,6 +2045,28 @@ impl<'a> Walker<'a> {
         for child_index in ordered {
             self.visit(child_index, &child_ctx)?;
         }
+        #[cfg(feature = "abi-v4")]
+        if let Some(group_index) = group_index {
+            if let Some(rect) = rect {
+                let marker_screen = to_screen_rect(&rect, &self.input.viewport);
+                let marker_radius = resolve_box_radii(&style, &rect);
+                let marker_clip = match &clip_shape {
+                    Some(shape) => Some(shape.clone()),
+                    None => ctx.inherited_clip_shape.clone(),
+                };
+                self.close_group_boundary(
+                    group_index,
+                    node_id,
+                    &marker_screen,
+                    &marker_radius,
+                    &clip_screen_opt,
+                    &matrix,
+                    group_opacity,
+                    0,
+                    marker_clip,
+                );
+            }
+        }
         Ok(())
     }
 
@@ -1778,13 +2124,17 @@ impl<'a> Walker<'a> {
         let shadow = self.resolve_shadow(node, &style)?;
         #[cfg(feature = "abi-v2")]
         let background_layers = self.resolve_background_layers(node, &style)?;
-        #[cfg(feature = "abi-v2")]
+        #[cfg(all(feature = "abi-v2", not(feature = "abi-v4")))]
         let filter_blur = self.resolve_filters(node, &style)?;
-        #[cfg(feature = "abi-v2")]
+        #[cfg(all(feature = "abi-v2", not(feature = "abi-v4")))]
         let backdrop_blur = self.resolve_backdrop_filters(node, &style)?;
+        #[cfg(feature = "abi-v4")]
+        let filter_state = self.resolve_filters_state(node, &style)?;
+        #[cfg(feature = "abi-v4")]
+        let backdrop_blur = self.resolve_backdrop_filters_v4(node, &style)?;
         #[cfg(feature = "abi-v2")]
         let text_extras = self.resolve_text_extras(node, &style)?;
-        #[cfg(feature = "abi-v2")]
+        #[cfg(all(feature = "abi-v2", not(feature = "abi-v4")))]
         if style.opacity < 1.0 && (filter_blur.is_some() || backdrop_blur.is_some()) {
             if matches!(rect_opt, Some(r) if r[2] > 0.0 && r[3] > 0.0) {
                 return Err(PlanError::Unsupported {
@@ -1801,7 +2151,31 @@ impl<'a> Walker<'a> {
         }
         let node_id = if node.node_id >= 0 { node.node_id } else { -1 };
         let code = pseudo_code_of(flags);
+        #[cfg(not(feature = "abi-v4"))]
         let opacity = clamp01(ctx.opacity * style.opacity);
+        #[cfg(feature = "abi-v4")]
+        let (blend_code, isolation_code) = self.blend_for(self.current_node_index);
+        #[cfg(feature = "abi-v4")]
+        let own_blend_group = blend_code != crate::BLEND_CODE_NORMAL
+            || isolation_code == crate::ISOLATION_CODE_ISOLATE;
+        #[cfg(feature = "abi-v4")]
+        let own_isolation_trigger = own_blend_group
+            || filter_state.is_some()
+            || backdrop_blur.map_or(false, |blur| blur > 0.0);
+        #[cfg(feature = "abi-v4")]
+        let forms_group = own_blend_group || (style.opacity < 1.0 && own_isolation_trigger);
+        #[cfg(feature = "abi-v4")]
+        let opacity = if forms_group {
+            1.0
+        } else {
+            clamp01(ctx.opacity * style.opacity)
+        };
+        #[cfg(feature = "abi-v4")]
+        let group_opacity = if forms_group {
+            clamp01(ctx.opacity * style.opacity)
+        } else {
+            opacity
+        };
         let (matrix, transform_origin, origin_axes) = match transform.as_ref() {
             Some(t) => (t.matrix, t.origin_px, t.origin_axes),
             None => (IDENTITY_MATRIX, None, None),
@@ -1816,8 +2190,39 @@ impl<'a> Walker<'a> {
         }
         let screen = to_screen_rect(&rect, &self.input.viewport);
         let item_start = self.items.len();
+        #[cfg(feature = "abi-v4")]
+        let mut group_index: Option<usize> = None;
+        #[cfg(feature = "abi-v4")]
+        if forms_group {
+            let marker_radius = resolve_box_radii(&style, &rect);
+            let marker_clip = match &clip_shape {
+                Some(shape) => Some(shape.clone()),
+                None => ctx.inherited_clip_shape.clone(),
+            };
+            group_index = Some(self.open_group_boundary(
+                node_id,
+                &screen,
+                &marker_radius,
+                &clip_screen_opt,
+                &matrix,
+                group_opacity,
+                blend_code,
+                isolation_code,
+                code,
+                marker_clip,
+            ));
+        }
         if rect_intersects_clip(&screen, &clip_screen_opt) {
-            #[cfg(feature = "abi-v2")]
+            #[cfg(feature = "abi-v4")]
+            let extras = PaintExtras {
+                shadows: shadow.as_ref().map(|(sref, row)| {
+                    (row.box_layers.as_slice(), (*sref - 1) as f64)
+                }),
+                bg_layers: background_layers.as_ref().map(|(_, layers)| layers.as_slice()),
+                backdrop_blur,
+                filter_state: filter_state.as_ref(),
+            };
+            #[cfg(all(feature = "abi-v2", not(feature = "abi-v4")))]
             let extras = PaintExtras {
                 shadows: shadow.as_ref().map(|(sref, row)| {
                     (row.box_layers.as_slice(), (*sref - 1) as f64)
@@ -1882,6 +2287,25 @@ impl<'a> Walker<'a> {
         // own resolved clip shape; without an own shape the inherited nearest
         // ancestor shape applies (JS pack tree ancestry; JS `emitItem` also
         // copies it onto composite item metadata).
+        #[cfg(feature = "abi-v4")]
+        if let Some(group_index) = group_index {
+            let marker_radius = resolve_box_radii(&style, &rect);
+            let marker_clip = match &clip_shape {
+                Some(shape) => Some(shape.clone()),
+                None => ctx.inherited_clip_shape.clone(),
+            };
+            self.close_group_boundary(
+                group_index,
+                node_id,
+                &screen,
+                &marker_radius,
+                &clip_screen_opt,
+                &matrix,
+                group_opacity,
+                code,
+                marker_clip,
+            );
+        }
         #[cfg(feature = "abi-v2")]
         stamp_clip_shape(
             &mut self.items[item_start..],
@@ -2376,6 +2800,210 @@ impl<'a> Walker<'a> {
         });
     }
 
+    /// Push one group boundary marker item (feature `abi-v4`): kind
+    /// `LAYER_QUAD`, roles 11 (group-open) / 12 (group-close), color
+    /// `[1, 1, 1, 1]` (JS passes literal white; the opacity rides the item
+    /// opacity slot), transparent border, `uvRect = DEFAULT_UV`,
+    /// `auxHandle = -1`, `extra = [0, 0, 0, 0]`, resolved matrix, no
+    /// transform-origin token. Clip shape is pre-stamped (own shape wins over
+    /// inherited) because markers straddle the element's children.
+    #[cfg(feature = "abi-v4")]
+    #[allow(clippy::too_many_arguments)]
+    fn push_group_marker(
+        &mut self,
+        node_id: i32,
+        role: f64,
+        screen: &[f64; 4],
+        box_radius: &[f64; 4],
+        clip: &Option<[f64; 4]>,
+        matrix: &Matrix6,
+        group_opacity: f64,
+        pseudo: u32,
+        clip_shape: Option<ResolvedClipShape>,
+    ) {
+        self.items.push(Item {
+            kind: crate::KIND_LAYER_QUAD,
+            role,
+            node_id,
+            rect: *screen,
+            matrix: *matrix,
+            transform_origin: None,
+            radius: *box_radius,
+            radius_y: None,
+            color: [1.0, 1.0, 1.0, 1.0],
+            border_color: crate::TRANSPARENT,
+            border_width: 0.0,
+            clip_rect: *clip,
+            texture_ref: None,
+            tex_or_atlas_page: 0.0,
+            glyph_uvs: None,
+            uv_rect: Some(DEFAULT_UV),
+            aux_handle: -1.0,
+            flags: 0,
+            opacity: group_opacity,
+            extra: [0.0, 0.0, 0.0, 0.0],
+            border_widths: None,
+            a_extra: None,
+            border_style: None,
+            text_stroke: None,
+            clip_shape,
+            pseudo,
+            placeholder: false,
+            text_meta: 0,
+        });
+    }
+
+    /// Open a group boundary (feature `abi-v4`), mirroring JS
+    /// `openGroupBoundary`: assigns the next plan-wide `groupId`, pushes the
+    /// open marker item and records the group descriptor; returns the group
+    /// record index for [`Self::close_group_boundary`].
+    #[cfg(feature = "abi-v4")]
+    #[allow(clippy::too_many_arguments)]
+    fn open_group_boundary(
+        &mut self,
+        node_id: i32,
+        screen: &[f64; 4],
+        box_radius: &[f64; 4],
+        clip: &Option<[f64; 4]>,
+        matrix: &Matrix6,
+        group_opacity: f64,
+        blend_code: u32,
+        isolation_code: u32,
+        pseudo: u32,
+        clip_shape: Option<ResolvedClipShape>,
+    ) -> usize {
+        let group_id = self.next_group_id;
+        self.next_group_id = self.next_group_id.wrapping_add(1);
+        let open_item_index = self.items.len() as u32;
+        self.push_group_marker(
+            node_id,
+            crate::ROLE_CODE_GROUP_OPEN,
+            screen,
+            box_radius,
+            clip,
+            matrix,
+            group_opacity,
+            pseudo,
+            clip_shape,
+        );
+        self.groups.push(GroupRecord {
+            group_id,
+            node_id,
+            open_item_index,
+            close_item_index: 0,
+            item_start: open_item_index + 1,
+            item_end: 0,
+            opacity: group_opacity,
+            blend_code,
+            isolation_code,
+            pseudo,
+        });
+        self.groups.len() - 1
+    }
+
+    /// Close a group boundary (feature `abi-v4`), mirroring JS
+    /// `closeGroupBoundary`: pushes the close marker item at the current end of
+    /// the item list and patches `closeItemIndex` / `itemEnd`.
+    #[cfg(feature = "abi-v4")]
+    #[allow(clippy::too_many_arguments)]
+    fn close_group_boundary(
+        &mut self,
+        group_index: usize,
+        node_id: i32,
+        screen: &[f64; 4],
+        box_radius: &[f64; 4],
+        clip: &Option<[f64; 4]>,
+        matrix: &Matrix6,
+        group_opacity: f64,
+        pseudo: u32,
+        clip_shape: Option<ResolvedClipShape>,
+    ) {
+        let close_item_index = self.items.len() as u32;
+        self.push_group_marker(
+            node_id,
+            crate::ROLE_CODE_GROUP_CLOSE,
+            screen,
+            box_radius,
+            clip,
+            matrix,
+            group_opacity,
+            pseudo,
+            clip_shape,
+        );
+        if let Some(record) = self.groups.get_mut(group_index) {
+            record.close_item_index = close_item_index;
+            record.item_end = close_item_index;
+        }
+    }
+
+    /// Append one filter descriptor triple (state row, step rows, function
+    /// rows) keyed by the emitted filter item index (feature `abi-v4`).
+    #[cfg(feature = "abi-v4")]
+    fn record_filter_state(&mut self, item_index: u32, state: &ResolvedFilterState) {
+        let mut flags = 0u32;
+        if state.supported {
+            flags |= crate::FILTER_STATE_FLAG_SUPPORTED;
+        }
+        if state.truncated {
+            flags |= crate::FILTER_STATE_FLAG_TRUNCATED;
+        }
+        if state.has_color_ops {
+            flags |= crate::FILTER_STATE_FLAG_HAS_COLOR_OPS;
+        }
+        if state.needs_offscreen_pass {
+            flags |= crate::FILTER_STATE_FLAG_NEEDS_OFFSCREEN_PASS;
+        }
+        if state.has_drop_shadow {
+            flags |= crate::FILTER_STATE_FLAG_HAS_DROP_SHADOW;
+        }
+        if state.has_url {
+            flags |= crate::FILTER_STATE_FLAG_HAS_URL;
+        }
+        if state.has_steps_work {
+            flags |= crate::FILTER_STATE_FLAG_HAS_STEPS_WORK;
+        }
+        if state.has_alpha_work {
+            flags |= crate::FILTER_STATE_FLAG_HAS_ALPHA_WORK;
+        }
+        if state.has_blur_work {
+            flags |= crate::FILTER_STATE_FLAG_HAS_BLUR_WORK;
+        }
+        self.filter_states.extend_from_slice(&[
+            out_f32(item_index as f64),
+            out_f32(state.steps.len() as f64),
+            out_f32(state.functions.len() as f64),
+            out_f32(state.blur_px),
+            out_f32(state.alpha),
+            out_f32(flags as f64),
+            0.0,
+            0.0,
+        ]);
+        for (step_index, step) in state.steps.iter().enumerate() {
+            self.filter_steps.extend_from_slice(&[
+                out_f32(item_index as f64),
+                out_f32(step_index as f64),
+                out_f32(step.kind as f64),
+                out_f32(step.value),
+            ]);
+        }
+        for (function_index, function) in state.functions.iter().enumerate() {
+            self.filter_functions.extend_from_slice(&[
+                out_f32(item_index as f64),
+                out_f32(function_index as f64),
+                out_f32(function.kind as f64),
+                out_f32(function.value),
+                out_f32(function.offset_x),
+                out_f32(function.offset_y),
+                out_f32(function.blur),
+                out_f32(function.color[0]),
+                out_f32(function.color[1]),
+                out_f32(function.color[2]),
+                out_f32(function.color[3]),
+                out_f32(function.resource_id as f64),
+            ]);
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn paint_box_surface(
         &mut self,
@@ -2424,7 +3052,7 @@ impl<'a> Walker<'a> {
             transform_origin,
             extras,
         );
-        #[cfg(feature = "abi-v2")]
+        #[cfg(all(feature = "abi-v2", not(feature = "abi-v4")))]
         if let Some(blur_px) = extras.filter_blur {
             if blur_px > 0.0 {
                 self.emit_composite_item(
@@ -2438,6 +3066,28 @@ impl<'a> Walker<'a> {
                     opacity,
                     matrix,
                 );
+            }
+        }
+        // M297 (abi-v4): the filter item is emitted whenever the resolved
+        // filter state is non-null (steps work / alpha work / blur work /
+        // drop-shadow), with `extra[0] = blurPx` (0 for non-blur filters);
+        // the descriptor tables carry the structural filter state.
+        #[cfg(feature = "abi-v4")]
+        if let Some(state) = extras.filter_state {
+            if state.emits_item {
+                let item_index = self.items.len() as u32;
+                self.emit_composite_item(
+                    node_id,
+                    crate::KIND_LAYER_QUAD,
+                    crate::ROLE_CODE_FILTER,
+                    state.blur_px,
+                    screen,
+                    &box_radius,
+                    clip,
+                    opacity,
+                    matrix,
+                );
+                self.record_filter_state(item_index, state);
             }
         }
     }
@@ -3729,12 +4379,34 @@ pub fn build_plan(input: &PlanInput<'_>) -> Result<PlanOutput, PlanError> {
 /// `abi-v2`): resolves gradient/transform/clipShapes refs from UST1 where the
 /// view selects it, interns item clip shapes into the `ClipShapeTableBuilder`
 /// payload and stamps the clip slot / `CLIP_PATH` flag on the owning items.
+/// Under feature `abi-v4` the same entry point uses the v4 filter/group
+/// semantics with no blend rows staged; use [`build_plan_v4`] to stage
+/// per-node blend codes.
 #[cfg(feature = "abi-v2")]
 pub fn build_plan_with_side<'a>(
     input: &'a PlanInput<'a>,
     side: Option<&'a SideTableView<'a>>,
 ) -> Result<PlanOutput, PlanError> {
-    build_plan_inner(input, SideCtx::new(side))
+    #[cfg(feature = "abi-v4")]
+    {
+        build_plan_inner(input, SideCtx::with_v4(side, None))
+    }
+    #[cfg(not(feature = "abi-v4"))]
+    {
+        build_plan_inner(input, SideCtx::new(side))
+    }
+}
+
+/// Build plan items under feature `abi-v4` with optional per-node-row
+/// `[blendCode, isolationCode]` blend rows (`V4Input`). A `None` `v4` behaves
+/// like [`build_plan_with_side`] (no blend rows: all `normal` / `auto`).
+#[cfg(feature = "abi-v4")]
+pub fn build_plan_v4<'a>(
+    input: &'a PlanInput<'a>,
+    side: Option<&'a SideTableView<'a>>,
+    v4: Option<&'a V4Input<'a>>,
+) -> Result<PlanOutput, PlanError> {
+    build_plan_inner(input, SideCtx::with_v4(side, v4))
 }
 
 fn build_plan_inner<'a>(
@@ -3761,6 +4433,22 @@ fn build_plan_inner<'a>(
             return Err(PlanError::protocol("glyph-flags-invalid"));
         }
     }
+    #[cfg(feature = "abi-v4")]
+    let blend_rows: &'a [u32] = match side.v4 {
+        Some(v4) => v4.blend_rows,
+        None => &[],
+    };
+    #[cfg(feature = "abi-v4")]
+    if !blend_rows.is_empty() {
+        if blend_rows.len() != node_count * crate::BLEND_STRIDE_U32 {
+            return Err(PlanError::protocol("blend-row-count-invalid"));
+        }
+        for pair in blend_rows.chunks_exact(crate::BLEND_STRIDE_U32) {
+            if pair[0] > crate::BLEND_CODE_MAX || pair[1] > crate::ISOLATION_CODE_ISOLATE {
+                return Err(PlanError::protocol("blend-row-invalid"));
+            }
+        }
+    }
     if node_count == 0 {
         return Ok(PlanOutput {
             items: Vec::new(),
@@ -3771,6 +4459,14 @@ fn build_plan_inner<'a>(
             draw_items: Vec::new(),
             #[cfg(feature = "abi-v2")]
             text_shadows: Vec::new(),
+            #[cfg(feature = "abi-v4")]
+            groups: Vec::new(),
+            #[cfg(feature = "abi-v4")]
+            filter_states: Vec::new(),
+            #[cfg(feature = "abi-v4")]
+            filter_steps: Vec::new(),
+            #[cfg(feature = "abi-v4")]
+            filter_functions: Vec::new(),
         });
     }
     // Pass 1: per-row structural validation (node kind, ranges, pseudo flag
@@ -3884,6 +4580,20 @@ fn build_plan_inner<'a>(
         text_shadows: Vec::new(),
         #[cfg(feature = "abi-v2")]
         subtree_filter_trigger_memo: vec![None; node_count],
+        #[cfg(feature = "abi-v4")]
+        blend_rows,
+        #[cfg(feature = "abi-v4")]
+        current_node_index: 0,
+        #[cfg(feature = "abi-v4")]
+        groups: Vec::new(),
+        #[cfg(feature = "abi-v4")]
+        next_group_id: 0,
+        #[cfg(feature = "abi-v4")]
+        filter_states: Vec::new(),
+        #[cfg(feature = "abi-v4")]
+        filter_steps: Vec::new(),
+        #[cfg(feature = "abi-v4")]
+        filter_functions: Vec::new(),
     };
     let root_ctx = WalkCtx {
         clip_layout: None,
@@ -3902,6 +4612,33 @@ fn build_plan_inner<'a>(
     };
     walker.visit(0, &root_ctx)?;
     let grad_table = walker.grad_table.build();
+    #[cfg(feature = "abi-v4")]
+    let groups = {
+        let mut table = Vec::with_capacity(walker.groups.len() * crate::GROUP_STRIDE_FLOATS);
+        for group in &walker.groups {
+            table.extend_from_slice(&[
+                out_f32(group.group_id as f64),
+                out_f32(group.node_id as f64),
+                out_f32(group.open_item_index as f64),
+                out_f32(group.close_item_index as f64),
+                out_f32(group.item_start as f64),
+                out_f32(group.item_end as f64),
+                out_f32(group.opacity),
+                out_f32(group.blend_code as f64),
+                out_f32(group.isolation_code as f64),
+                1.0,
+                out_f32(group.pseudo as f64),
+                0.0,
+            ]);
+        }
+        table
+    };
+    #[cfg(feature = "abi-v4")]
+    let filter_states = walker.filter_states;
+    #[cfg(feature = "abi-v4")]
+    let filter_steps = walker.filter_steps;
+    #[cfg(feature = "abi-v4")]
+    let filter_functions = walker.filter_functions;
     #[cfg(feature = "abi-v2")]
     let mut items = walker.items;
     #[cfg(feature = "abi-v2")]
@@ -3928,11 +4665,7 @@ fn build_plan_inner<'a>(
     let draw_items: Vec<u32> = items
         .iter()
         .enumerate()
-        .filter(|(_, item)| {
-            !(item.kind == crate::KIND_BACKDROP_BLUR
-                || (item.kind == crate::KIND_LAYER_QUAD
-                    && item.role == crate::ROLE_CODE_FILTER))
-        })
+        .filter(|(_, item)| !is_draw_excluded_item(item))
         .map(|(index, _)| index as u32)
         .collect();
     Ok(PlanOutput {
@@ -3947,7 +4680,37 @@ fn build_plan_inner<'a>(
         draw_items,
         #[cfg(feature = "abi-v2")]
         text_shadows,
+        #[cfg(feature = "abi-v4")]
+        groups,
+        #[cfg(feature = "abi-v4")]
+        filter_states,
+        #[cfg(feature = "abi-v4")]
+        filter_steps,
+        #[cfg(feature = "abi-v4")]
+        filter_functions,
     })
+}
+
+/// Composite marker exclusion for the draw index map (mirror of JS
+/// `createDrawRenderPlan` `isCompositeMarker`): BACKDROP_BLUR items, LAYER_QUAD
+/// filter items and (feature `abi-v4`) LAYER_QUAD group-open / group-close
+/// boundary markers. Every other item keeps its source row index.
+#[cfg(feature = "abi-v2")]
+fn is_draw_excluded_item(item: &Item) -> bool {
+    if item.kind == crate::KIND_BACKDROP_BLUR {
+        return true;
+    }
+    if item.kind == crate::KIND_LAYER_QUAD {
+        if item.role == crate::ROLE_CODE_FILTER {
+            return true;
+        }
+        #[cfg(feature = "abi-v4")]
+        if item.role == crate::ROLE_CODE_GROUP_OPEN || item.role == crate::ROLE_CODE_GROUP_CLOSE
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// Build plan items for the input slice (item rows only; use [`build_plan`]

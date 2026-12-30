@@ -1021,6 +1021,7 @@ fn rev1_style_rows_build_identically_and_fail_closed_through_session() {
 // Export surface under abi-v3
 // ---------------------------------------------------------------------------
 
+#[cfg(not(feature = "abi-v4"))]
 #[test]
 fn core_embed_surface_is_55_functions_58_exports_under_abi_v3() {
     assert_eq!(AIR_RENDER_ABI_VERSION, 3);

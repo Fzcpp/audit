@@ -872,3 +872,191 @@ pub extern "C" fn air_render_set_tree_from_segments(
         None => STATUS_INVALID_HANDLE,
     }
 }
+
+// ---- Render ABI v4 S2e blend input + group / filter-state output tables (M297) ----
+//
+// Compiled only under Cargo feature `abi-v4 = ["abi-v3"]` (default off): the
+// v1 (43 functions / 46 exports), abi-v2 (52/55) and abi-v3 (55/58) artifacts
+// stay unchanged; abi-v4 adds 13 exports (68 functions / 71 exports).
+
+/// Stage per-node-row `[blendCode, isolationCode]` blend rows (stride
+/// `BLEND_STRIDE_U32` = 2 u32 words per tree node row index). `row_count` must
+/// be 0 (clear) or the current tree node row count: a mismatch fails closed
+/// with `STATUS_PROTOCOL_ERROR` and protocol error `blend-row-count-invalid`;
+/// out-of-range codes (`blendCode > 16`, `isolationCode > 1`) with
+/// `blend-row-invalid`; pointer/alignment/range violations return
+/// `STATUS_INVALID_ARGUMENT`. Failed calls leave the previous rows untouched.
+#[cfg(feature = "abi-v4")]
+#[no_mangle]
+pub unsafe extern "C" fn air_render_set_blend(
+    handle: u32,
+    ptr: *const u32,
+    row_count: u32,
+) -> u32 {
+    let row_count = row_count as usize;
+    if row_count > crate::session::MAX_NODES {
+        return STATUS_INVALID_ARGUMENT;
+    }
+    let words = match copy_u32_words(
+        ptr,
+        row_count * crate::BLEND_STRIDE_U32,
+        crate::session::MAX_NODES * crate::BLEND_STRIDE_U32,
+    ) {
+        Ok(v) => v,
+        Err(status) => return status,
+    };
+    match with_session(handle, |s| s.set_blend(&words)) {
+        Some(status) => status,
+        None => STATUS_INVALID_HANDLE,
+    }
+}
+
+/// Group table row count (`air_render_group_ptr` / `GROUP_STRIDE_FLOATS`
+/// words per row); 0 when no group boundary was emitted.
+#[cfg(feature = "abi-v4")]
+#[no_mangle]
+pub extern "C" fn air_render_group_count(handle: u32) -> u32 {
+    read_session(handle, |s| (s.groups.len() / crate::GROUP_STRIDE_FLOATS) as u32).unwrap_or(0)
+}
+
+/// Group table payload pointer (f32; gate on `air_render_group_count`; valid
+/// until the next mutating call on the session).
+#[cfg(feature = "abi-v4")]
+#[no_mangle]
+pub extern "C" fn air_render_group_ptr(handle: u32) -> *const f32 {
+    SESSIONS.with(|cell| {
+        let table = cell.borrow();
+        if handle == 0 {
+            return std::ptr::null();
+        }
+        match table
+            .get((handle - 1) as usize)
+            .and_then(|slot| slot.as_ref())
+        {
+            Some(session) => session.groups.as_ptr(),
+            None => std::ptr::null(),
+        }
+    })
+}
+
+/// Group table row stride in f32 words (12).
+#[cfg(feature = "abi-v4")]
+#[no_mangle]
+pub extern "C" fn air_render_group_stride_floats() -> u32 {
+    crate::GROUP_STRIDE_FLOATS as u32
+}
+
+/// Filter-state descriptor table row count (each row is
+/// `FILTER_STATE_STRIDE_FLOATS` = 8 f32 words, item-ordered by filter item
+/// index).
+#[cfg(feature = "abi-v4")]
+#[no_mangle]
+pub extern "C" fn air_render_filter_state_count(handle: u32) -> u32 {
+    read_session(handle, |s| {
+        (s.filter_states.len() / crate::FILTER_STATE_STRIDE_FLOATS) as u32
+    })
+    .unwrap_or(0)
+}
+
+/// Filter-state descriptor table payload pointer (f32; gate on
+/// `air_render_filter_state_count`).
+#[cfg(feature = "abi-v4")]
+#[no_mangle]
+pub extern "C" fn air_render_filter_state_ptr(handle: u32) -> *const f32 {
+    SESSIONS.with(|cell| {
+        let table = cell.borrow();
+        if handle == 0 {
+            return std::ptr::null();
+        }
+        match table
+            .get((handle - 1) as usize)
+            .and_then(|slot| slot.as_ref())
+        {
+            Some(session) => session.filter_states.as_ptr(),
+            None => std::ptr::null(),
+        }
+    })
+}
+
+/// Filter-state descriptor table row stride in f32 words (8).
+#[cfg(feature = "abi-v4")]
+#[no_mangle]
+pub extern "C" fn air_render_filter_state_stride_floats() -> u32 {
+    crate::FILTER_STATE_STRIDE_FLOATS as u32
+}
+
+/// Filter step table row count (each row is `FILTER_STEP_STRIDE_FLOATS` = 4
+/// f32 words: `[itemIndex, stepIndex, kind, value]`).
+#[cfg(feature = "abi-v4")]
+#[no_mangle]
+pub extern "C" fn air_render_filter_step_count(handle: u32) -> u32 {
+    read_session(handle, |s| {
+        (s.filter_steps.len() / crate::FILTER_STEP_STRIDE_FLOATS) as u32
+    })
+    .unwrap_or(0)
+}
+
+/// Filter step table payload pointer (f32; gate on
+/// `air_render_filter_step_count`).
+#[cfg(feature = "abi-v4")]
+#[no_mangle]
+pub extern "C" fn air_render_filter_step_ptr(handle: u32) -> *const f32 {
+    SESSIONS.with(|cell| {
+        let table = cell.borrow();
+        if handle == 0 {
+            return std::ptr::null();
+        }
+        match table
+            .get((handle - 1) as usize)
+            .and_then(|slot| slot.as_ref())
+        {
+            Some(session) => session.filter_steps.as_ptr(),
+            None => std::ptr::null(),
+        }
+    })
+}
+
+/// Filter step table row stride in f32 words (4).
+#[cfg(feature = "abi-v4")]
+#[no_mangle]
+pub extern "C" fn air_render_filter_step_stride_floats() -> u32 {
+    crate::FILTER_STEP_STRIDE_FLOATS as u32
+}
+
+/// Filter function table row count (each row is
+/// `FILTER_FUNCTION_STRIDE_FLOATS` = 12 f32 words).
+#[cfg(feature = "abi-v4")]
+#[no_mangle]
+pub extern "C" fn air_render_filter_function_count(handle: u32) -> u32 {
+    read_session(handle, |s| {
+        (s.filter_functions.len() / crate::FILTER_FUNCTION_STRIDE_FLOATS) as u32
+    })
+    .unwrap_or(0)
+}
+
+/// Filter function table payload pointer (f32; gate on
+/// `air_render_filter_function_count`).
+#[cfg(feature = "abi-v4")]
+#[no_mangle]
+pub extern "C" fn air_render_filter_function_ptr(handle: u32) -> *const f32 {
+    SESSIONS.with(|cell| {
+        let table = cell.borrow();
+        if handle == 0 {
+            return std::ptr::null();
+        }
+        match table
+            .get((handle - 1) as usize)
+            .and_then(|slot| slot.as_ref())
+        {
+            Some(session) => session.filter_functions.as_ptr(),
+            None => std::ptr::null(),
+        }
+    })
+}
+
+/// Filter function table row stride in f32 words (12).
+#[cfg(feature = "abi-v4")]
+#[no_mangle]
+pub extern "C" fn air_render_filter_function_stride_floats() -> u32 {
+    crate::FILTER_FUNCTION_STRIDE_FLOATS as u32
+}
