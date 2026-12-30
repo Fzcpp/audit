@@ -12,8 +12,10 @@
 //   --json-out. No report is written without --json-out.
 // - --abi selects the core ABI profile: 1 (default during the dual-artifact
 //   compatibility window: 112 exports / abi 1 / caps 0x7e), 2 (159 exports =
-//   156 functions + 3 linker / abi 2 / caps 0xffe) or 3 (175 exports = 172
-//   functions + 3 linker / abi 3 / caps 0x1ffe).
+//   156 functions + 3 linker / abi 2 / caps 0xffe) or 3 (base 175 exports =
+//   172 functions + 3 linker / abi 3 / caps 0x1ffe; the 3 optional
+//   content-info exports `air_style_content_*` are accepted all-or-nothing,
+//   giving 178 exports when present).
 // - Brotli twin: looked up as <input>.br next to the input. `auto` (default)
 //   passes when it is absent, `required` fails when absent; when present it
 //   must brotli-round-trip to the exact input bytes in every mode that
@@ -58,7 +60,7 @@ export function usageText() {
     'Usage:',
     '  node tools/air-core-gate/check-core.mjs <core.wasm> [--abi 1|2|3] [--br-required|--br-auto|--br-off] [--expect-file <json>] [--probe-abi] [--json-out <path>] [--allow-reports-write]',
     '',
-    'Checks (fail-closed): magic/version, 0 imports, single memory, exact expected exports (default --abi 1: pinned 112; --abi 2: pinned 159; --abi 3: pinned 175), brotli twin, optional ABI probe asserting the profile abi/caps (v1: 1/0x7e, v2: 2/0xffe, v3: 3/0x1ffe).',
+    'Checks (fail-closed): magic/version, 0 imports, single memory, expected exports (default --abi 1: pinned 112; --abi 2: pinned 159; --abi 3: pinned 175 base = 172 functions + 3 linker, with the 3 content-info exports accepted all-or-nothing -> 178), brotli twin, optional ABI probe asserting the profile abi/caps (v1: 1/0x7e, v2: 2/0xffe, v3: 3/0x1ffe).',
     '',
     'Twin lookup: <input>.wasm.br next to the input. Default --br-auto: absent twin passes, present twin must round-trip.',
     '',

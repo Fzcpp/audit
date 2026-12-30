@@ -287,7 +287,7 @@ fn abi_md_mentions_only_known_export_identifiers() {
             if token.starts_with(prefix) && token.len() > prefix.len() {
                 assert!(
                     known.contains(token),
-                    "ABI.md mentions export-like identifier `{token}` outside the 172-function v1+v2+v3 contract"
+                    "ABI.md mentions export-like identifier `{token}` outside the 175-function v1+v2+v3 contract"
                 );
                 break;
             }
@@ -828,10 +828,13 @@ mod abi_v2_linked {
 }
 
 // ---------------------------------------------------------------------------
-// Core ABI v3 expected tables (M251): the 156 v2 functions plus 16 handoff
-// exports (7 arena + 4 layout + 2 style + 3 render) = 172 functions + memory /
-// __data_end / __heap_base = 175 exports; capabilities 0x1ffe (bit 12
-// CAP_ARENA_HANDOFF 0x1000); NAMESPACE_CAPABILITIES stays 0x71e.
+// Core ABI v3 expected tables (M251, M289): the 156 v2 functions plus 16
+// handoff exports (7 arena + 4 layout + 2 style + 3 render) and 3 style
+// content-info exports (`audit-style-kernel/content-info`, M289) = 175
+// functions + memory / __data_end / __heap_base = 178 exports; capabilities
+// 0x1ffe (bit 12 CAP_ARENA_HANDOFF 0x1000); NAMESPACE_CAPABILITIES stays
+// 0x71e. The 3 content-info exports are a tolerated optional additive group
+// in the strict gates (base 172 functions / 175 exports stay valid).
 // ---------------------------------------------------------------------------
 
 const ABI_V3_ADDED_ARENA_EXPORTS: [&str; 7] = [
@@ -851,9 +854,12 @@ const ABI_V3_ADDED_LAYOUT_EXPORTS: [&str; 4] = [
     "air_layout_set_tree_from_segments",
 ];
 
-const ABI_V3_ADDED_STYLE_EXPORTS: [&str; 2] = [
+const ABI_V3_ADDED_STYLE_EXPORTS: [&str; 5] = [
     "air_style_publish_segments",
     "air_style_segment_id",
+    "air_style_content_count",
+    "air_style_content_len",
+    "air_style_content_ptr",
 ];
 
 const ABI_V3_ADDED_RENDER_EXPORTS: [&str; 3] = [
@@ -864,8 +870,8 @@ const ABI_V3_ADDED_RENDER_EXPORTS: [&str; 3] = [
 
 const ABI_V3_CAP_ARENA_HANDOFF: u32 = 0x1000;
 const ABI_V3_KNOWN_CAPABILITIES: u32 = 0x1ffe;
-const ABI_V3_EXPECTED_FUNCTION_EXPORTS: usize = 172;
-const ABI_V3_EXPECTED_EXPORTS: usize = 175;
+const ABI_V3_EXPECTED_FUNCTION_EXPORTS: usize = 175;
+const ABI_V3_EXPECTED_EXPORTS: usize = 178;
 
 fn abi_v3_function_exports() -> Vec<&'static str> {
     let mut names = abi_v2_function_exports();
@@ -885,12 +891,12 @@ fn abi_v3_expected_tables_are_additive_and_counts_match_survey() {
     assert_eq!(
         ABI_V3_EXPECTED_EXPORTS,
         ABI_V3_EXPECTED_FUNCTION_EXPORTS + 3,
-        "172 functions + memory/__data_end/__heap_base = 175 exports"
+        "175 functions + memory/__data_end/__heap_base = 178 exports"
     );
     assert_eq!(
         v3.len() - v2.len(),
-        16,
-        "v3 adds 7 arena + 4 layout + 2 style + 3 render = 16 functions"
+        19,
+        "v3 adds 7 arena + 4 layout + 5 style (2 handoff + 3 content-info) + 3 render = 19 functions"
     );
 
     let unique: BTreeSet<&str> = v3.iter().copied().collect();
@@ -903,7 +909,7 @@ fn abi_v3_expected_tables_are_additive_and_counts_match_survey() {
     assert_eq!(count("air_core_"), 2);
     assert_eq!(count("air_arena_"), 7);
     assert_eq!(count("air_layout_"), 44);
-    assert_eq!(count("air_style_"), 17);
+    assert_eq!(count("air_style_"), 20);
     assert_eq!(count("air_render_"), 55);
     assert_eq!(count("fs_"), 15);
     assert_eq!(count("air_hit_"), 11);
@@ -924,7 +930,7 @@ fn abi_v3_expected_tables_are_additive_and_counts_match_survey() {
 
     assert_eq!(ABI_V3_ADDED_ARENA_EXPORTS.len(), 7);
     assert_eq!(ABI_V3_ADDED_LAYOUT_EXPORTS.len(), 4);
-    assert_eq!(ABI_V3_ADDED_STYLE_EXPORTS.len(), 2);
+    assert_eq!(ABI_V3_ADDED_STYLE_EXPORTS.len(), 5);
     assert_eq!(ABI_V3_ADDED_RENDER_EXPORTS.len(), 3);
     for name in ABI_V3_ADDED_ARENA_EXPORTS {
         assert!(name.starts_with("air_arena_"), "arena export `{name}` prefix");
@@ -985,6 +991,7 @@ fn cargo_feature_abi_v3_is_default_off_implies_abi_v2_and_wires_kernel_features(
         "\"audit-layout-kernel/abi-v3\"",
         "\"audit-render-plan-kernel/abi-v3\"",
         "\"audit-style-kernel/abi-v3\"",
+        "\"audit-style-kernel/content-info\"",
     ] {
         assert!(
             CARGO_TOML.contains(needle),
@@ -1003,8 +1010,8 @@ fn abi_md_and_readme_document_v3_profile() {
         );
     }
     for needle in [
-        "172",
         "175",
+        "178",
         "0x1ffe",
         "0x1000",
         "CAP_ARENA_HANDOFF",
@@ -1045,7 +1052,7 @@ fn abi_md_and_readme_document_v3_profile() {
     ] {
         assert!(ABI_MD.contains(needle), "ABI.md must document v3 token {needle}");
     }
-    for needle in ["abi-v3", "dist-v3", "172", "175", "0x1ffe"] {
+    for needle in ["abi-v3", "dist-v3", "175", "178", "0x1ffe"] {
         assert!(README_MD.contains(needle), "README.md must mention v3 token {needle}");
     }
 }
@@ -1106,7 +1113,7 @@ mod abi_v3_linked {
     }
 
     #[test]
-    fn abi_v3_namespace_tables_match_linked_kernels_and_union_is_172() {
+    fn abi_v3_namespace_tables_match_linked_kernels_and_union_is_175() {
         let set = |names: &[&'static str]| names.iter().copied().collect::<BTreeSet<_>>();
         assert_eq!(set(layout::EXPORT_NAMES), set(&layout::core_embed::EXPORTS));
         assert_eq!(
@@ -1133,7 +1140,7 @@ mod abi_v3_linked {
         assert_eq!(set(&arena_handoff::EXPORT_NAMES), set(&ABI_V3_ADDED_ARENA_EXPORTS));
 
         assert_eq!(layout::EXPORT_NAMES.len(), 44);
-        assert_eq!(style::EXPORT_NAMES.len(), 17);
+        assert_eq!(style::EXPORT_NAMES.len(), 20);
         assert_eq!(render_plan::EXPORT_NAMES.len(), 55);
         assert_eq!(font::EXPORT_NAMES.len(), 15);
         assert_eq!(hit::EXPORT_NAMES.len(), 11);
@@ -1141,7 +1148,7 @@ mod abi_v3_linked {
         assert_eq!(anim::EXPORT_NAMES.len(), 12);
         assert_eq!(arena_handoff::EXPORT_NAMES.len(), 7);
         assert_eq!(layout::core_embed::EXPORTS.len(), 44);
-        assert_eq!(style::core_embed::ABI_FUNCTION_EXPORTS.len(), 17);
+        assert_eq!(style::core_embed::ABI_FUNCTION_EXPORTS.len(), 20);
         assert_eq!(render_plan::core_embed::EXPORT_FUNCTION_NAMES.len(), 55);
         assert_eq!(font::core_embed::EXPORTS.len(), 15);
         assert_eq!(hit::core_embed::EXPORT_FUNCTION_NAMES.len(), 11);

@@ -13,12 +13,15 @@ links the `audit-hit-kernel`, `audit-svg-kernel` and `audit-anim-kernel`
 namespaces (159 exports = 156 functions + 3 linker exports, `air_core_abi_version`
 = 2, `air_core_capabilities` = `0xffe`).
 
-Cargo feature `abi-v3` (default off, M251; implies `abi-v2`) selects the
-additive core ABI version 3 handoff profile: 7 `air_arena_*` handoff
-registry exports plus 4 layout / 2 style / 3 render-plan handoff segment
-exports (175 exports = 172 functions + 3 linker exports,
-`air_core_abi_version` = 3, `air_core_capabilities` = `0x1ffe`, bit 12
-`CAP_ARENA_HANDOFF 0x1000`).
+Cargo feature `abi-v3` (default off, M251; implies `abi-v2`; M289 adds
+style content-info) selects the additive core ABI version 3 handoff
+profile: 7 `air_arena_*` handoff registry exports, 4 layout / 5 style (2
+handoff + 3 content-info) / 3 render-plan exports (178 exports = 175
+functions + 3 linker exports, `air_core_abi_version` = 3,
+`air_core_capabilities` = `0x1ffe`, bit 12 `CAP_ARENA_HANDOFF 0x1000`). The
+3 content-info exports (`air_style_content_count`, `air_style_content_len`
+and `air_style_content_ptr`) are an optional additive group: base 172
+functions / 175 exports stay valid and a partial trio fails closed.
 
 ## Current exports (linked build, core ABI v1 default)
 
@@ -66,11 +69,12 @@ default v1 build (`112` exports / ABI 1 / `0x7e`):
   `dist-v2/audit_core.wasm.br` and `dist-v2/wasm-core-pack.manifest.json`).
   The full v2 contract is ABI.md §10.
 
-## Core ABI v3 (Cargo feature `abi-v3`, default off; M251)
+## Core ABI v3 (Cargo feature `abi-v3`, default off; M251, M289)
 
 The `abi-v3` Cargo feature (implies `abi-v2`) links the additive handoff
-surface without changing the v1 or v2 builds (`112` exports / ABI 1 / `0x7e`
-and `159` exports / ABI 2 / `0xffe`):
+surface and enables `audit-style-kernel/content-info` without changing the
+v1 or v2 builds (`112` exports / ABI 1 / `0x7e` and `159` exports / ABI 2 /
+`0xffe`):
 
 - `air_core_abi_version() -> u32` — returns `3`.
 - `air_core_capabilities() -> u32` — returns `0x1ffe` (bits 1..12):
@@ -78,20 +82,26 @@ and `159` exports / ABI 2 / `0xffe`):
     (7 `air_arena_*` registry exports + 9 kernel handoff segment exports)
   - bit 0 and bits 13..31 reserved (must be 0); known mask `0x1ffe`
     (`KNOWN_CAPABILITIES`), namespace mask stays `0x71e`
-- 0 imports, one shared `memory`; exactly 175 exports = 172 function exports
-  (2 core + 7 arena + 44 layout + 17 style + 55 render-plan + 15 font +
-  11 hit + 9 svg + 12 anim) + `memory`, `__data_end`, `__heap_base`.
+- 0 imports, one shared `memory`; 178 exports = 175 function exports
+  (2 core + 7 arena + 44 layout + 20 style + 55 render-plan + 15 font +
+  11 hit + 9 svg + 12 anim) + `memory`, `__data_end`, `__heap_base`. The
+  base 172-function / 175-export surface stays valid: the 3 content-info
+  exports are an optional additive group (all 3 or none; partial fails
+  closed in the strict gates).
 - Namespace ABI versions: layout 2, style 1, render-plan 3, hit 1, svg 1,
   anim 1, arena handoff registry 1; font has no version export.
-- The 16 additive exports: 7 `air_arena_*` registry functions
+- The 19 additive exports (16 handoff + 3 optional content-info):
+  7 `air_arena_*` registry functions
   (`air_arena_handoff_abi_version`, `air_arena_segment_count`,
   `air_arena_segment_desc`, `air_arena_segment_ptr`,
   `air_arena_segment_validate`, `air_arena_segment_release`,
   `air_arena_segment_epoch`), 4 layout handoff exports
   (`air_layout_set_tree_from_segments`,
   `air_layout_set_side_tables_ust1_from_segment`,
-  `air_layout_publish_segments`, `air_layout_segment_id`), 2 style handoff
-  exports (`air_style_publish_segments`, `air_style_segment_id`) and 3
+  `air_layout_publish_segments`, `air_layout_segment_id`), 5 style exports
+  (handoff `air_style_publish_segments`, `air_style_segment_id`; content-info
+  `air_style_content_count`, `air_style_content_len`,
+  `air_style_content_ptr`) and 3
   render-plan handoff exports (`air_render_set_styles_from_segment`,
   `air_render_set_side_tables_from_segment`,
   `air_render_set_tree_from_segments`).
@@ -113,7 +123,8 @@ and `159` exports / ABI 2 / `0xffe`):
   `audit-anim-kernel/wasm-abi`; the hit/svg/anim crates are linked with
   `default-features = false`. Feature `abi-v3` (default off, M251) implies
   `abi-v2` and additionally enables `audit-layout-kernel/abi-v3`,
-  `audit-render-plan-kernel/abi-v3` and `audit-style-kernel/abi-v3`.
+  `audit-render-plan-kernel/abi-v3`, `audit-style-kernel/abi-v3` and
+  `audit-style-kernel/content-info` (M289).
 - `src/lib.rs` — core ABI version/capability constants (v1 `1` / `0x7e` by
   default; v2 `2` / `0xffe` under feature `abi-v2`; v3 `3` / `0x1ffe` with
   `CAP_ARENA_HANDOFF 0x1000` under feature `abi-v3`), the two
@@ -127,7 +138,7 @@ and `159` exports / ABI 2 / `0xffe`):
 - `src/layout.rs`, `src/style.rs`, `src/render_plan.rs`, `src/font.rs` —
   namespace modules re-exporting the linked kernel's `core_embed`, pinning
   the export-name lists (34 / 15 / 43 / 15 under v1; layout 40 and
-  render-plan 52 under `abi-v2`; layout 44, style 17 and render-plan 55
+  render-plan 52 under `abi-v2`; layout 44, style 20 and render-plan 55
   under `abi-v3`) and capability bits, and calling the kernel's `init` /
   `force_link`.
 - `src/hit.rs`, `src/svg.rs`, `src/anim.rs` — feature `abi-v2` namespace
@@ -158,14 +169,16 @@ and `159` exports / ABI 2 / `0xffe`):
   live-linkage tests pin the 40 / 52 / 11 / 9 / 12 export tables,
   156-function union, `0xffe` capabilities and hit/svg/anim init + session
   lifecycles; feature-gated (`#[cfg(feature = "abi-v3")]`) v3 live-linkage
-  tests pin the 44 / 17 / 55 / 7 export tables, 172-function union, `0x1ffe`
+  tests pin the 44 / 20 / 55 / 7 export tables, 175-function union, `0x1ffe`
   capabilities and the live `air_arena_*` registry exports (including a
   `handoff::publish` round-trip).
 - `scripts/build-wasm.mjs` — offline/locked wasm release build, dist install,
   verification, and optional two-build determinism check (`--abi 1|2|3`,
   `--out-dir`, `--verify-only`).
 - `scripts/verify-wasm.mjs` — 0-import / exact-112-export (v1) or
-  exact-159-export (v2) or exact-175-export (v3) / ABI behavior verifier for
+  exact-159-export (v2) or v3 (base 175 exports / 172 functions, optional
+  content-info trio all-or-nothing accepted -> 178 exports / 175 functions)
+  / ABI behavior verifier for
   `dist/audit_core.wasm`, `dist-v2/audit_core.wasm` or
   `dist-v3/audit_core.wasm`.
 - `dist/audit_core.wasm` — committed linked v1 wasm artifact.
@@ -184,7 +197,8 @@ and `159` exports / ABI 2 / `0xffe`):
 - `dist-v3/audit_core.wasm` + `dist-v3/audit_core.wasm.br` +
   `dist-v3/wasm-core-pack.manifest.json` — committed deterministic core ABI
   v3 artifact (M251, refreshed by M257, refreshed by M261, refreshed by
-  M267; 175 exports / ABI 3 / `0x1ffe`) and its Brotli twin and manifest.
+  M267, refreshed by M289; 178 exports / 175 functions / ABI 3 / `0x1ffe`,
+  base 175 / 172 surface still accepted) and its Brotli twin and manifest.
 
 ## Build and test
 
@@ -242,9 +256,12 @@ building.
   byte-identical) was against the merged kernels (M252 style content/counter
   resolution and always-on `content` / `counter-reset` / `counter-set` /
   `counter-increment` validation; the default-off `content-info` feature
-  adds 3 `air_style_content_*` exports that are not enabled by any core
-  profile, so the style surface stays 15 `air_style_*` under v1/v2 and 17
-  under v3; previous M251 build: 1712640 B, sha256
+  adds 3 content-info exports (`air_style_content_count`,
+  `air_style_content_len`, `air_style_content_ptr`); v1/v2 do not enable it
+  so the style
+  surface stays 15 `air_style_*` under v1/v2, while the `abi-v3` profile
+  enables it since M289 (20 `air_style_*` under v3); previous M251 build:
+  1712640 B, sha256
   `3ce31d8cfcb29f638815b1262e280901fb1efb84e8ef45189a186359799ea74f`).
   The M251 rebuild (two fresh-target offline `--locked` builds
   byte-identical) was against the merged kernels (M241 arena
@@ -433,16 +450,24 @@ building.
   `.github/workflows/pr-gate.yml`), so cross-path verification checks exports
   and ABI behavior. The same applies to the `.wasm.br` twin: identical
   input bytes + fixed brotli parameters reproduce it byte-for-byte.
-- `dist-v3/audit_core.wasm` (M251, refreshed by M257, refreshed by M261, refreshed by M267): **2326951 B**, sha256
-  `08e479625079879b3a1414debc7ed0f6fccea2fc8e9e543b7992b7ad7a8bddc4`, 0 imports, 1 memory, 175 exports (`memory`, `__data_end`,
-  `__heap_base` + 172 function exports), `air_core_abi_version` (-> 3),
-  `air_core_capabilities` (-> 0x1ffe). Rebuilt deterministically by M267 via
+- `dist-v3/audit_core.wasm` (M251, refreshed by M257, refreshed by M261, refreshed by M267, refreshed by M289): **2349561 B**, sha256
+  `2ab359ec7c80425327aab2b6cabce429c211467a15e5ebabc26ed69dbca2e6d5`, 0 imports, 1 memory, 178 exports (`memory`, `__data_end`,
+  `__heap_base` + 175 function exports), `air_core_abi_version` (-> 3),
+  `air_core_capabilities` (-> 0x1ffe). Rebuilt deterministically by M289 via
   `node crates/audit-core/scripts/build-wasm.mjs --abi 3 --deterministic`
-  (two fresh-target offline `--locked` builds byte-identical) together with
-  `dist`/`dist-v2` from the current merged kernels (M262 render-plan S2a;
+  (two fresh-target offline `--locked` builds byte-identical, both sha256
+  `2ab359ec7c80425327aab2b6cabce429c211467a15e5ebabc26ed69dbca2e6d5`)
+  together with the unchanged `dist`/`dist-v2` artifacts from the current
+  merged kernels (M289 enables `audit-style-kernel/content-info` inside
+  `abi-v3`: style 20 `air_style_*` functions incl. the 3 optional
+  content-info exports; render-plan stays 55 `air_render_*` functions under
+  `abi-v3`; the base 172 functions / 175 exports surface remains valid in
+  the strict gates; previous M267 build: 2326951 B,
+  sha256 `08e479625079879b3a1414debc7ed0f6fccea2fc8e9e543b7992b7ad7a8bddc4`).
+  The previous M267 rebuild was via `build-wasm.mjs --abi 3
+  --deterministic` from the merged kernels (M262 render-plan S2a;
   render-plan stays 55 `air_render_*` functions under `abi-v3`; 175 exports /
-  172 functions / ABI 3 / 0x1ffe unchanged; previous M261 build: 2325915 B,
-  sha256 `de95392e55c23580aa7278277f5197c2547439abf2b4af6069eccdc7ecfd9567`).
+  172 functions / ABI 3 / 0x1ffe unchanged; `content-info` not enabled).
   The previous M261 rebuild was via `build-wasm.mjs --abi 3
   --deterministic` from the merged kernels (M258 render-plan pseudo-element
   slice; `content-info` default off, style still 17 `air_style_*`
@@ -452,11 +477,13 @@ building.
   exports plus the layout (44) / style (17) / render-plan (55) handoff
   segment exports on top of the 156-function v2 surface (172 functions total,
   capabilities `0x1ffe`).
-- `dist-v3/audit_core.wasm.br` (M251, refreshed by M257, refreshed by M261, refreshed by M267): **586232 B**, sha256
-  `17eb4d0f4af15e6857e474c2c61145f9068ddcc2374651075de56a944d236bce`, deterministic Brotli twin of the committed
+- `dist-v3/audit_core.wasm.br` (M251, refreshed by M257, refreshed by M261, refreshed by M267, refreshed by M289): **589652 B**, sha256
+  `5a99cf828723844b4f9e48534b4ca0a8a643d65cbe350821cb606b7f1dd8a97c`, deterministic Brotli twin of the committed
   `dist-v3/audit_core.wasm` (schema `audit-wasm-core-pack/1`, brotli quality
-  11 / lgwin 22 / generic; ratio 0.2519 vs the 2326951 B raw wasm; previous
-  M261 twin: 584113 B /
+  11 / lgwin 22 / generic; ratio 0.2510 vs the 2349561 B raw wasm; previous
+  M267 twin: 586232 B /
+  `17eb4d0f4af15e6857e474c2c61145f9068ddcc2374651075de56a944d236bce`;
+  previous M261 twin: 584113 B /
   `c9ff5713735bb2363fab072374c4d8eb4c7d1ca77cc2992dcb25d8d0ce613495`;
   previous M257 twin: 581686 B /
   `0e6578f9597e4cfa5786ad669c2dd3e9105eac3eb2c001779859e3bb0ea5062a`;

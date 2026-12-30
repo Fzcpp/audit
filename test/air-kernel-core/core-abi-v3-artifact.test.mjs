@@ -1,11 +1,13 @@
-// M251: live real-artifact profile tests for the JS kernel-core loaders
+// M251/M289: live real-artifact profile tests for the JS kernel-core loaders
 // against the committed core ABI v3 wasm artifact
-// (crates/audit-core/dist-v3/audit_core.wasm, 175 exports = 172 functions +
-// memory / __data_end / __heap_base, abi 3, capabilities 0x1ffe; 16 additive
-// handoff exports: 7 air_arena_* + 4 layout + 2 style + 3 render).
+// (crates/audit-core/dist-v3/audit_core.wasm, 178 exports = 175 functions +
+// memory / __data_end / __heap_base, abi 3, capabilities 0x1ffe; 19 additive
+// exports: 7 air_arena_* + 4 layout + 5 style [2 handoff + 3 optional
+// content-info] + 3 render).
 //
 //   - core-loader loadCoreWasm({ abi: 3 }) accepts dist-v3 and validates its
-//     full 172-function table + memory + abiVersion 3 + capabilities 0x1ffe
+//     full 172 required function table + optional all-or-nothing content-info
+//     trio (175) + memory + abiVersion 3 + capabilities 0x1ffe
 //   - default abi 1 and abi 2 reject dist-v3 fail-closed (ABI_VERSION_MISMATCH)
 //   - v2 committed dist fails closed under abi 3 (MISSING_EXPORT, 16 short)
 //   - core-bootstrap bootstrapCore(core, { abi: 3 }) binds all eight
@@ -25,7 +27,10 @@ import {
   CORE_ABI_VERSION_V3,
   CORE_ARENA_EXPORTS,
   CORE_FUNCTION_EXPORTS_V3,
+  CORE_FUNCTION_EXPORTS_V3_WITH_OPTIONAL,
   CORE_LOADER_ERROR,
+  CORE_OPTIONAL_FUNCTION_EXPORTS_V3,
+  CORE_STYLE_CONTENT_INFO_EXPORTS,
   CORE_WASM_RELATIVE_PATH_V3,
   CoreLoaderError,
   loadCoreWasm,
@@ -47,6 +52,7 @@ import {
 import {
   CORE_BOOTSTRAP_ABI_PROFILES,
   CORE_BOOTSTRAP_NAMESPACES_V3,
+  CORE_BOOTSTRAP_OPTIONAL_NAMESPACE_EXPORTS_V3,
   CORE_NAMESPACE_ABI_EXPORT_V3,
   bootstrapCore,
   validateBootstrapCore,
@@ -70,11 +76,20 @@ test('M251 core-loader: committed dist-v3 wasm loads under abi: 3 and is rejecte
   assert.equal(core.exports.air_core_abi_version(), CORE_ABI_VERSION_V3);
   assert.equal(core.capabilities, 0x1ffe);
   assert.equal(core.memory, core.exports.memory);
-  assert.equal(Object.keys(core.exports).length, 175);
+  assert.equal(Object.keys(core.exports).length, 178);
   for (const name of CORE_FUNCTION_EXPORTS_V3) {
     assert.equal(typeof core.exports[name], 'function', `dist-v3 must export ${name}`);
   }
   assert.equal(CORE_FUNCTION_EXPORTS_V3.length, 172);
+  assert.equal(CORE_OPTIONAL_FUNCTION_EXPORTS_V3.length, 3);
+  assert.equal(CORE_FUNCTION_EXPORTS_V3_WITH_OPTIONAL.length, 175);
+  assert.deepEqual(CORE_STYLE_CONTENT_INFO_EXPORTS, CORE_OPTIONAL_FUNCTION_EXPORTS_V3);
+  for (const name of CORE_OPTIONAL_FUNCTION_EXPORTS_V3) {
+    assert.equal(typeof core.exports[name], 'function', `dist-v3 must export ${name}`);
+  }
+  assert.equal(CORE_ABI_PROFILES[3].optionalFunctionExportCount, 3);
+  assert.equal(CORE_ABI_PROFILES[3].functionExportCountWithOptional, 175);
+  assert.deepEqual(CORE_BOOTSTRAP_OPTIONAL_NAMESPACE_EXPORTS_V3.style, CORE_OPTIONAL_FUNCTION_EXPORTS_V3);
   for (const name of CORE_ARENA_EXPORTS) {
     assert.equal(typeof core.exports[name], 'function', `dist-v3 must export ${name}`);
   }
@@ -194,6 +209,21 @@ test('M251 core-bootstrap: real dist-v3 bootstraps all eight namespaces with liv
   assert.equal(boot.bindings.arena.sessionNamespace, null);
   assert.equal(boot.bindings.arena.sessions, null);
   assert.equal(boot.bindings.arena.exports, arena.exports);
+
+  // M289: the optional content-info trio is present in the style namespace
+  // view/binding of a 178-export core and responds live (0 before resolve).
+  const styleView = boot.namespaces.style;
+  for (const name of CORE_OPTIONAL_FUNCTION_EXPORTS_V3) {
+    assert.equal(typeof styleView.exports[name], 'function', `style view must expose ${name}`);
+    assert.equal(styleView.exports[name], core.exports[name]);
+    assert.equal(boot.bindings.style.exports[name], core.exports[name]);
+  }
+  const styleHandle = styleView.sessions.allocate();
+  assert.equal(styleView.exports.air_style_content_count(styleHandle.coreHandle), 0);
+  assert.equal(styleView.exports.air_style_content_len(styleHandle.coreHandle), 0);
+  assert.equal(styleView.exports.air_style_content_ptr(styleHandle.coreHandle), 0);
+  styleView.sessions.release(styleHandle);
+  styleView.sessions.assertNoLeaks();
 
   // Live session allocation/release through the v2 namespace bindings.
   for (const ns of ['hit', 'svg', 'anim']) {

@@ -395,7 +395,10 @@
  * magic checked) or the legacy plain `fetchBytes` + unwrap path otherwise,
  * then instantiates and validates via `src/air-kernel-core/core-loader.mjs`
  * `loadCoreWasmAsync({ abi: 3 })` (ABI version 3, capability mask, the ABI v3
- * function export surface + `memory`). A prebuilt `coreWasm` (bytes /
+ * function export surface + `memory`; M289: the 3 style content-info exports
+ * `air_style_content_count/_len/_ptr` are an all-or-nothing optional additive
+ * group — base 172 functions / 175 exports or full trio 175 functions / 178
+ * exports, a partial trio fails closed). A prebuilt `coreWasm` (bytes /
  * `WebAssembly.Module` / instance / exports / injected loader function) skips
  * fetching entirely; injected loader handles are re-validated against the
  * same ABI v3 export contract. The boot-owned capability check additionally

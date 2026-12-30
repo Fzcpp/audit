@@ -19,8 +19,8 @@
 //   include fix, by M251 for the additive core ABI v3 handoff profile
 //   (v1 stays 112 exports / abi 1 / 0x7e), by M257 against the
 //   M252 style kernel (content/counter resolution + always-on validation;
-//   the default-off `content-info` feature adds no exports to the core,
-//   style still 15 `air_style_*`), by M261 against the M258
+//   the default-off `content-info` feature adds no exports to the v1 core,
+//   style still 15 `air_style_*`; M289 enables it only in `abi-v3`), by M261 against the M258
 //   render-plan pseudo-element slice (node kind 2 ::before/::after, item
 //   words 68/69, role 8, feature codes 25..28; render still 43
 //   `air_render_*`), and by M267 against the M262 render-plan S2a kernel
