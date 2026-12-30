@@ -14,6 +14,7 @@ import {
   buildRenderPlan,
   normalizeStyle,
 } from '../../src/air-runtime/render-plan.mjs';
+import { StyleRecordV2NormalizeError } from '../../src/air-runtime/style-record-v2-normalize.mjs';
 
 let nextId = 1;
 
@@ -734,4 +735,173 @@ test('M172 present v2 rows reject disagreeing extras instead of mixing sources (
     sideTablesV2: tables,
   });
   assert.ok(hasV2Meta(bgAdmitted), 'bg: matching backgroundLayers admit the stamp');
+});
+
+function expectV2NormalizeError(fn, code, label) {
+  let error = null;
+  try {
+    fn();
+  } catch (err) {
+    error = err;
+  }
+  assert.ok(error, `${label}: expected typed throw, got none`);
+  assert.ok(error instanceof StyleRecordV2NormalizeError, `${label}: expected StyleRecordV2NormalizeError, got ${error && error.name}`);
+  assert.equal(error.code, code, `${label}: error code (${error.message})`);
+  return error;
+}
+
+test('M308 pure v2-only (null raw / raw v2 row) reproduces row-owned fields and plan parity', () => {
+  const { resolver, scene, res } = setupResolver();
+  for (const name of ELEMENTS) {
+    const node = scene[name];
+    const record = res.styles.get(node);
+    const extras = resolver.getBoxExtras(node);
+    const words = node.styleRecordV2;
+    const tables = res.sideTablesV2;
+    const legacy = normalizeStyle(record, res.sideTables, extras);
+    const v2OnlyNull = normalizeStyle(null, null, null, {
+      styleRecordV2: words,
+      sideTablesV2: tables,
+    });
+    const v2OnlyRow = normalizeStyle(words, null, null, {
+      styleRecordV2: words,
+      sideTablesV2: tables,
+    });
+    assert.ok(hasV2Meta(v2OnlyNull), `${name}: null-raw v2-only keeps v2 meta`);
+    assert.ok(hasV2Meta(v2OnlyRow), `${name}: raw-row v2-only keeps v2 meta`);
+    assert.deepEqual(v2OnlyRow, v2OnlyNull, `${name}: raw v2 row equals null-raw form`);
+    for (const key of OWNED_KEYS) {
+      assert.deepEqual(v2OnlyNull[key], legacy[key], `${name}: v2-only ${key} equals legacy`);
+    }
+    const meta = v2OnlyNull[Object.getOwnPropertySymbols(v2OnlyNull)[0]];
+    if (name === 'plain') {
+      assert.deepEqual(meta.shadow, { available: true, boxLayers: [], textLayers: [] });
+      assert.deepEqual(meta.transform, { available: true, record: null });
+      assert.deepEqual(meta.gradient, { available: true, raw: null });
+    }
+  }
+
+  // backgroundLayers rows decode identically through the pure v2-only path.
+  for (const name of ['bg', 'bgurl', 'bgRadial']) {
+    const node = scene[name];
+    const provider = resolver.getBackgroundLayers(node);
+    const v2Only = normalizeStyle(null, null, null, {
+      styleRecordV2: node.styleRecordV2,
+      sideTablesV2: res.sideTablesV2,
+    });
+    const meta = v2Only[Object.getOwnPropertySymbols(v2Only)[0]];
+    assert.deepEqual(meta.backgroundLayers, { available: true, layers: provider }, `${name}: v2-only backgroundLayers decode equals provider`);
+  }
+
+  // Plan JSON parity driven only by v2 rows (styleOf returns the v2 row).
+  const legacy = buildRenderPlan(legacyPlanArgs(resolver, scene, res));
+  const v2OnlyPlan = buildRenderPlan(v2PlanArgs(resolver, scene, res, {
+    styleOf: (node) => {
+      if (!node || typeof node !== 'object') return null;
+      if (node.tagName === '#TEXT') {
+        const parent = node.parentNode;
+        return parent && parent.styleRecordV2 ? parent.styleRecordV2 : null;
+      }
+      return node.styleRecordV2 || null;
+    },
+  }));
+  // Legacy `auxHandle` on gradient/shadow items is the 0-based index into the
+  // v1 side-table container; the v2-only path has no v1 container and fills
+  // the 0-based v2 side-row index instead. When both tables intern rows in the
+  // same order the values coincide; this fixture's bgRadial row shifts by one
+  // because the card's background-image gradient interned a v2 gradients row
+  // without a matching v1 handle. Everything else must be byte-identical.
+  const normalizeAuxHandles = (plan) => ({
+    ...plan,
+    items: plan.items.map((item) => (
+      item.role === 'gradient' || item.role === 'shadow' ? { ...item, auxHandle: -1 } : item
+    )),
+  });
+  assert.deepEqual(normalizeAuxHandles(v2OnlyPlan), normalizeAuxHandles(legacy), 'raw-row v2-only plan equals the legacy provider plan outside legacy auxHandle');
+  assert.equal(
+    JSON.stringify(normalizeAuxHandles(v2OnlyPlan)),
+    JSON.stringify(normalizeAuxHandles(legacy)),
+    'raw-row v2-only plan JSON is byte-identical outside legacy auxHandle',
+  );
+  const bgRadial = scene.bgRadial;
+  const gradientRows = res.sideTablesV2.gradients;
+  const v2GradId = bgRadial.styleRecordV2[SIDE_TABLE_REF_WORD.gradients] >>> 0;
+  assert.ok(v2GradId > 0 && v2GradId <= gradientRows.length, 'bgRadial carries a gradients row ref');
+  const v2GradItem = v2OnlyPlan.items.find((item) => item.nodeId === bgRadial.nodeId && item.role === 'gradient');
+  assert.ok(v2GradItem, 'bgRadial gradient item emitted');
+  assert.equal(v2GradItem.auxHandle, v2GradId - 1, 'v2-only auxHandle is the 0-based v2 gradients row index');
+  assert.equal(v2OnlyPlan.items.filter((item) => item.nodeId === scene.card.nodeId && item.role === 'shadow').length, 2);
+  assert.ok(v2OnlyPlan.items.some((item) => item.nodeId === scene.filters.nodeId && item.filter && item.filter.length > 0));
+  assert.ok(v2OnlyPlan.items.some((item) => item.nodeId === scene.card.nodeId && item.clipPath && item.clipPath.type === 'polygon'));
+  assert.ok(v2OnlyPlan.items.some((item) => item.nodeId === scene.animText.nodeId && item.role === 'glyph'));
+});
+
+test('M308 pure v2-only corrupt rows fail closed typed (no silent empty fields)', () => {
+  const { resolver, scene, res } = setupResolver();
+  const tables = res.sideTablesV2;
+
+  const circle = scene.circle;
+  const circleWords = circle.styleRecordV2;
+  const clipId = circleWords[SIDE_TABLE_REF_WORD.clipShapes] >>> 0;
+  const badKind = cloneTableRow(tables, 'clipShapes', clipId);
+  badKind.row.kind = 99;
+  badKind.container.clipShapes[clipId - 1] = badKind.row;
+  expectV2NormalizeError(
+    () => normalizeStyle(null, null, null, { styleRecordV2: circleWords, sideTablesV2: badKind.container }),
+    'INVALID_CLIP_ROW',
+    'null-raw corrupt clip row',
+  );
+  expectV2NormalizeError(
+    () => normalizeStyle(circleWords, null, null, { words: circleWords, sideTablesV2: badKind.container }),
+    'INVALID_CLIP_ROW',
+    'raw-row corrupt clip row',
+  );
+
+  const filters = scene.filters;
+  const filterId = filters.styleRecordV2[SIDE_TABLE_REF_WORD.filters] >>> 0;
+  const badFilter = cloneTableRow(tables, 'filters', filterId);
+  badFilter.row.steps = [null];
+  badFilter.container.filters[filterId - 1] = badFilter.row;
+  expectV2NormalizeError(
+    () => normalizeStyle(null, null, null, { styleRecordV2: filters.styleRecordV2, sideTablesV2: badFilter.container }),
+    'INVALID_FILTER_ROW',
+    'corrupt filter row',
+  );
+
+  const card = scene.card;
+  const shadowId = card.styleRecordV2[SIDE_TABLE_REF_WORD.shadows] >>> 0;
+  const badShadow = cloneTableRow(tables, 'shadows', shadowId);
+  badShadow.row.target = 9;
+  badShadow.container.shadows[shadowId - 1] = badShadow.row;
+  expectV2NormalizeError(
+    () => normalizeStyle(null, null, null, { styleRecordV2: card.styleRecordV2, sideTablesV2: badShadow.container }),
+    'INVALID_SHADOW_ROW',
+    'corrupt shadow row',
+  );
+
+  // An undecodable backgroundLayers row (custom radial descriptor with no
+  // legacy layer representation) fails closed typed on the pure v2-only path.
+  const custom = el('div', { className: 'customRadial' });
+  const customText = textNode('Hi');
+  custom.childNodes.push(customText);
+  customText.parentNode = custom;
+  const root = doc([custom]);
+  const customResolver = new StyleResolver();
+  customResolver.setRules([{
+    selector: '.customRadial',
+    declarations: {
+      width: '40px',
+      height: '30px',
+      'background-image': 'radial-gradient(circle at 20% 30%, rgb(1, 2, 3), rgb(4, 5, 6))',
+    },
+  }]);
+  const customRes = customResolver.resolveTree(root, { viewport: VP });
+  const customWords = custom.styleRecordV2;
+  assert.ok(customWords instanceof Uint32Array, 'custom radial node carries v2 words');
+  assert.notEqual(customWords[SIDE_TABLE_REF_WORD.backgroundLayers] >>> 0, 0, 'custom radial node carries a backgroundLayers row');
+  expectV2NormalizeError(
+    () => normalizeStyle(null, null, null, { styleRecordV2: customWords, sideTablesV2: customRes.sideTablesV2 }),
+    'INVALID_GRADIENT_ROW',
+    'undecodable custom radial gradient row',
+  );
 });
