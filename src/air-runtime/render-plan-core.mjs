@@ -1892,6 +1892,206 @@ function optionalFiniteNumber(value) {
   return typeof value === 'number' && Number.isFinite(value) ? value : null;
 }
 
+function readStopOffsetAdapter(stop) {
+  const raw = stop.offset !== undefined && stop.offset !== null
+    ? stop.offset
+    : (stop.position !== undefined && stop.position !== null
+      ? stop.position
+      : (stop.pos !== undefined && stop.pos !== null ? stop.pos : null));
+  if (raw === null || raw === undefined) return null;
+  if (typeof raw === 'number') return Number.isFinite(raw) ? raw : null;
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    const pct = /^([+-]?(?:\d+\.?\d*|\.\d+))%$/.exec(trimmed);
+    if (pct) {
+      const v = Number(pct[1]) / 100;
+      return Number.isFinite(v) ? v : null;
+    }
+    const n = Number(trimmed);
+    return Number.isFinite(n) ? n : null;
+  }
+  return null;
+}
+
+function parseRadialLengthAdapter(token) {
+  if (typeof token !== 'string') return null;
+  const t = token.trim().toLowerCase();
+  if (!t) return null;
+  const match = /^([+-]?(?:\d+\.?\d*|\.\d+))(px|%)?$/.exec(t);
+  if (!match) return null;
+  const value = Number(match[1]);
+  if (!Number.isFinite(value)) return null;
+  return { value, percent: match[2] === '%' };
+}
+
+function radialAxisOffsetAdapter(edge, offsetPx, size) {
+  if (edge === 'right' || edge === 'bottom') return size / 2 - offsetPx;
+  return offsetPx - size / 2;
+}
+
+function parseRadialPositionAdapter(parts, w, h) {
+  let horizontal = null;
+  let vertical = null;
+  let index = 0;
+  const setHorizontal = (edge, spec) => {
+    if (horizontal === null) horizontal = { edge, value: spec ? spec.value : 0, percent: spec ? spec.percent : false };
+  };
+  const setVertical = (edge, spec) => {
+    if (vertical === null) vertical = { edge, value: spec ? spec.value : 0, percent: spec ? spec.percent : false };
+  };
+  const takeOffset = (edgeIndex) => {
+    if (edgeIndex + 1 >= parts.length) return { spec: null, next: edgeIndex + 1 };
+    const spec = parseRadialLengthAdapter(parts[edgeIndex + 1]);
+    if (!spec) return { spec: null, next: edgeIndex + 1 };
+    return { spec, next: edgeIndex + 2 };
+  };
+  while (index < parts.length) {
+    const token = parts[index];
+    if (token === 'center') {
+      index += 1;
+      continue;
+    }
+    if (token === 'left' || token === 'right') {
+      const took = takeOffset(index);
+      setHorizontal(token, took.spec);
+      index = took.next;
+      continue;
+    }
+    if (token === 'top' || token === 'bottom') {
+      const took = takeOffset(index);
+      setVertical(token, took.spec);
+      index = took.next;
+      continue;
+    }
+    const spec = parseRadialLengthAdapter(token);
+    if (spec) {
+      if (vertical === null && (horizontal !== null || index > 0)) setVertical('top', spec);
+      else if (horizontal === null) setHorizontal('left', spec);
+      else if (vertical === null) setVertical('top', spec);
+    }
+    index += 1;
+  }
+  let cx = 0;
+  let cy = 0;
+  if (horizontal) {
+    const offsetPx = horizontal.percent ? (horizontal.value / 100) * w : horizontal.value;
+    cx = radialAxisOffsetAdapter(horizontal.edge, offsetPx, w);
+  }
+  if (vertical) {
+    const offsetPx = vertical.percent ? (vertical.value / 100) * h : vertical.value;
+    cy = radialAxisOffsetAdapter(vertical.edge, offsetPx, h);
+  }
+  return { cx, cy };
+}
+
+// Mirror of JS `radialGeometryOf` (render-plan.mjs): descriptor grammar
+// (`circle|ellipse|closest-side|farthest-side|closest-corner|farthest-corner`
+// + `<size>`s + `at <position>`) and explicit radius/rx/ry/center fields.
+function radialGeometryOfAdapter(gradient, w, h) {
+  const ww = Math.max(0, optionalFiniteNumber(w) === null ? 0 : w);
+  const hh = Math.max(0, optionalFiniteNumber(h) === null ? 0 : h);
+  let centerX = gradient.centerX;
+  let centerY = gradient.centerY;
+  let shape = 'ellipse';
+  let extent = 'farthest-corner';
+  let descriptorRx = null;
+  let descriptorRy = null;
+  const descriptor = typeof gradient.descriptor === 'string' ? gradient.descriptor.trim().toLowerCase() : '';
+  if (descriptor) {
+    const atIndex = descriptor.search(/\bat\b/);
+    const shapePart = atIndex >= 0 ? descriptor.slice(0, atIndex).trim() : descriptor;
+    const positionPart = atIndex >= 0 ? descriptor.slice(atIndex + 2).trim() : '';
+    const sizes = [];
+    for (const tok of shapePart.split(/\s+/).filter(Boolean)) {
+      if (tok === 'circle' || tok === 'ellipse') shape = tok;
+      else if (tok === 'closest-side' || tok === 'farthest-side' || tok === 'closest-corner' || tok === 'farthest-corner') extent = tok;
+      else {
+        const spec = parseRadialLengthAdapter(tok);
+        if (spec) sizes.push(spec);
+      }
+    }
+    if (sizes.length === 1) {
+      const only = sizes[0];
+      if (only.percent) {
+        descriptorRx = (only.value / 100) * ww;
+        descriptorRy = (only.value / 100) * hh;
+      } else {
+        descriptorRx = only.value;
+        descriptorRy = only.value;
+      }
+    } else if (sizes.length >= 2) {
+      const rxSpec = sizes[0];
+      const rySpec = sizes[1];
+      descriptorRx = rxSpec.percent ? (rxSpec.value / 100) * ww : rxSpec.value;
+      descriptorRy = rySpec.percent ? (rySpec.value / 100) * hh : rySpec.value;
+    }
+    if (positionPart) {
+      const position = parseRadialPositionAdapter(positionPart.split(/\s+/).filter(Boolean), ww, hh);
+      if (centerX === null || centerX === undefined) centerX = position.cx;
+      if (centerY === null || centerY === undefined) centerY = position.cy;
+    }
+  }
+  const cx = centerX !== null && centerX !== undefined ? (optionalFiniteNumber(centerX) === null ? 0 : centerX) : 0;
+  const cy = centerY !== null && centerY !== undefined ? (optionalFiniteNumber(centerY) === null ? 0 : centerY) : 0;
+  const dxLeft = Math.max(0, ww / 2 + cx);
+  const dxRight = Math.max(0, ww / 2 - cx);
+  const dyTop = Math.max(0, hh / 2 + cy);
+  const dyBottom = Math.max(0, hh / 2 - cy);
+  let rx = gradient.rx;
+  let ry = gradient.ry;
+  if ((rx === null || rx === undefined) && (ry === null || ry === undefined)
+    && gradient.radius !== null && gradient.radius !== undefined) {
+    rx = gradient.radius;
+    ry = gradient.radius;
+  }
+  if (rx === null || rx === undefined) rx = descriptorRx;
+  if (ry === null || ry === undefined) ry = descriptorRy;
+  if (rx === null || ry === null) {
+    let computedX;
+    let computedY;
+    if (shape === 'circle') {
+      let r;
+      if (extent === 'closest-side') {
+        r = Math.min(dxLeft, dxRight, dyTop, dyBottom);
+      } else if (extent === 'farthest-side') {
+        r = Math.max(dxLeft, dxRight, dyTop, dyBottom);
+      } else {
+        const corners = [
+          Math.hypot(dxLeft, dyTop), Math.hypot(dxLeft, dyBottom),
+          Math.hypot(dxRight, dyTop), Math.hypot(dxRight, dyBottom),
+        ];
+        r = extent === 'closest-corner' ? Math.min.apply(null, corners) : Math.max.apply(null, corners);
+      }
+      computedX = r;
+      computedY = r;
+    } else if (extent === 'closest-side') {
+      computedX = Math.min(dxLeft, dxRight);
+      computedY = Math.min(dyTop, dyBottom);
+    } else if (extent === 'farthest-side') {
+      computedX = Math.max(dxLeft, dxRight);
+      computedY = Math.max(dyTop, dyBottom);
+    } else {
+      const baseRx = extent === 'closest-corner' ? Math.min(dxLeft, dxRight) : Math.max(dxLeft, dxRight);
+      const baseRy = extent === 'closest-corner' ? Math.min(dyTop, dyBottom) : Math.max(dyTop, dyBottom);
+      const sRx = baseRx > 0 ? baseRx : 1;
+      const sRy = baseRy > 0 ? baseRy : 1;
+      const scales = [[dxLeft, dyTop], [dxLeft, dyBottom], [dxRight, dyTop], [dxRight, dyBottom]]
+        .map((pair) => Math.hypot(pair[0] / sRx, pair[1] / sRy));
+      const k = extent === 'closest-corner' ? Math.min.apply(null, scales) : Math.max.apply(null, scales);
+      computedX = baseRx * k;
+      computedY = baseRy * k;
+    }
+    if (rx === null) rx = computedX;
+    if (ry === null) ry = computedY;
+  }
+  return {
+    rx: Math.max(optionalFiniteNumber(rx) === null ? 0 : rx, 0.0001),
+    ry: Math.max(optionalFiniteNumber(ry) === null ? 0 : ry, 0.0001),
+    cx,
+    cy,
+  };
+}
+
 function buildTextGradient(rawGradient, frame, nodeId) {
   if (!rawGradient || typeof rawGradient !== 'object') return null;
   const kindRaw = rawGradient.kind !== undefined ? rawGradient.kind
@@ -1908,12 +2108,7 @@ function buildTextGradient(rawGradient, frame, nodeId) {
       offset = Number.isFinite(rawOffset) ? rawOffset : null;
       colorRaw = stop[1];
     } else if (stop && typeof stop === 'object') {
-      const rawOffset = stop.offset !== undefined && stop.offset !== null
-        ? stop.offset
-        : (stop.position !== undefined && stop.position !== null
-          ? stop.position
-          : (stop.pos !== undefined && stop.pos !== null ? stop.pos : null));
-      offset = typeof rawOffset === 'number' && Number.isFinite(rawOffset) ? rawOffset : null;
+      offset = readStopOffsetAdapter(stop);
       colorRaw = stop.color;
       if (stop.length && typeof stop.length === 'object') failText(nodeId, 'text-gradient-stop-length');
     } else {
@@ -1923,28 +2118,57 @@ function buildTextGradient(rawGradient, frame, nodeId) {
   }
   if (entries.length === 0) return null;
   if (entries.length > TEXT_GRADIENT_MAX_STOPS) failText(nodeId, 'text-gradient-stops', { stops: entries.length });
-  if (rawGradient.direction !== undefined || rawGradient.from !== undefined) failText(nodeId, 'text-gradient-direction');
-  let angle = rawGradient.angle !== undefined ? rawGradient.angle : rawGradient.angleDeg;
-  if (typeof angle !== 'number' || !Number.isFinite(angle)) angle = 180;
+  const rawAngle = rawGradient.angle !== null ? rawGradient.angle : rawGradient.angleDeg;
+  let angle = optionalFiniteNumber(rawAngle);
+  if (angle === null) angle = optionalFiniteNumber(rawGradient.angleDeg);
+  if (angle === null) {
+    if (rawGradient.direction !== undefined || rawGradient.from !== undefined) {
+      failText(nodeId, 'text-gradient-direction');
+    }
+    angle = 180;
+  }
+  const descriptor = typeof rawGradient.descriptor === 'string' ? rawGradient.descriptor : null;
   const rawRadius = optionalFiniteNumber(rawGradient.radius);
   const radius = rawRadius !== null && rawRadius > 0 ? rawRadius : null;
-  const rx = optionalFiniteNumber(rawGradient.rx);
-  const ry = optionalFiniteNumber(rawGradient.ry);
-  const centerX = optionalFiniteNumber(rawGradient.centerX !== undefined ? rawGradient.centerX : rawGradient.cx);
-  const centerY = optionalFiniteNumber(rawGradient.centerY !== undefined ? rawGradient.centerY : rawGradient.cy);
+  const rxRaw = optionalFiniteNumber(rawGradient.rx);
+  const ryRaw = optionalFiniteNumber(rawGradient.ry);
+  const centerXRaw = optionalFiniteNumber(rawGradient.centerX !== undefined ? rawGradient.centerX : rawGradient.cx);
+  const centerYRaw = optionalFiniteNumber(rawGradient.centerY !== undefined ? rawGradient.centerY : rawGradient.cy);
   const repeating = rawGradient.repeating === true;
   const offsets = repeating
     ? fillRepeatingStopPositionsAdapter(entries)
     : resolveGradientStopOffsetsAdapter(entries);
   const stops = entries.map((entry, i) => ({ offset: offsets[i], color: entry.color.slice() }));
+  // The kernel descriptor carries resolved radial geometry (rx/ry/cx/cy) so
+  // the kernel radial_geometry_of reproduces JS radialGeometryOf(descriptor).
+  let stageRadius = radius;
+  let stageRx = rxRaw;
+  let stageRy = ryRaw;
+  let stageCx = centerXRaw;
+  let stageCy = centerYRaw;
+  if (kind === 'radial') {
+    const geom = radialGeometryOfAdapter({
+      descriptor,
+      centerX: centerXRaw,
+      centerY: centerYRaw,
+      rx: rxRaw,
+      ry: ryRaw,
+      radius,
+    }, frame[2], frame[3]);
+    stageRadius = null;
+    stageRx = geom.rx;
+    stageRy = geom.ry;
+    stageCx = geom.cx;
+    stageCy = geom.cy;
+  }
   const row = emptyMetaRow(TEXT_META_KIND.TEXT_GRADIENT);
   row[1] = ((repeating ? 1 : 0) | (kind === 'radial' ? 2 : 0)) >>> 0;
   row[2] = f32Bits(angle);
-  row[3] = radius === null ? f32Bits(NaN) : f32Bits(radius);
-  row[4] = rx === null ? f32Bits(NaN) : f32Bits(rx);
-  row[5] = ry === null ? f32Bits(NaN) : f32Bits(ry);
-  row[6] = centerX === null ? f32Bits(NaN) : f32Bits(centerX);
-  row[7] = centerY === null ? f32Bits(NaN) : f32Bits(centerY);
+  row[3] = stageRadius === null ? f32Bits(NaN) : f32Bits(stageRadius);
+  row[4] = stageRx === null ? f32Bits(NaN) : f32Bits(stageRx);
+  row[5] = stageRy === null ? f32Bits(NaN) : f32Bits(stageRy);
+  row[6] = stageCx === null ? f32Bits(NaN) : f32Bits(stageCx);
+  row[7] = stageCy === null ? f32Bits(NaN) : f32Bits(stageCy);
   for (let i = 0; i < 4; i += 1) row[8 + i] = f32Bits(frame[i]);
   row[12] = stops.length >>> 0;
   row[13] = 0;
@@ -1957,12 +2181,12 @@ function buildTextGradient(rawGradient, frame, nodeId) {
     kind,
     stops,
     angle,
-    descriptor: null,
+    descriptor,
     radius,
-    rx,
-    ry,
-    centerX,
-    centerY,
+    rx: rxRaw,
+    ry: ryRaw,
+    centerX: centerXRaw,
+    centerY: centerYRaw,
     repeating,
   };
   return { row, normalized, frame: frame.slice() };
@@ -2068,7 +2292,7 @@ function buildEllipsisRow({ rightEdge, advance, already, yRel, w, h, uvs, textur
   return row;
 }
 
-function resolveEllipsisDescriptorForRun(run, { edge, probe, ellipsisText }) {
+function resolveEllipsisDescriptorForRun(run, { edge, getProbe, ellipsisText }) {
   const glyphs = run && Array.isArray(run.glyphs) ? run.glyphs : [];
   if (glyphs.length === 0 || !Number.isFinite(edge)) return null;
   const EPS = 0.01;
@@ -2082,71 +2306,52 @@ function resolveEllipsisDescriptorForRun(run, { edge, probe, ellipsisText }) {
     const last = glyphs[len - 1];
     return last.rect.x + last.rect.w - anchor;
   };
-  let alreadyInfo = null;
-  for (let i = len - 1; i >= 0; i -= 1) {
-    const glyph = glyphs[i];
-    if (glyphCodePointOfAdapter(glyph) !== 0x2026) continue;
-    let advance = null;
-    if (i + 1 < len) {
-      const delta = glyphs[i + 1].rect.x - glyph.rect.x;
-      if (Number.isFinite(delta) && delta > 0) advance = delta;
+  const probeOrNull = () => (typeof getProbe === 'function' ? getProbe() : null);
+  const lastIsEllipsis = glyphCodePointOfAdapter(glyphs[len - 1]) === 0x2026;
+  // JS resolveEllipsisGlyph scan: backwards for any U+2026 (last one wins);
+  // advance is the next glyph's cell delta, else the provider probe advance.
+  let ellipsisInfo = null;
+  if (lastIsEllipsis) {
+    ellipsisInfo = { glyph: glyphs[len - 1], index: len - 1, advance: null };
+  } else {
+    for (let i = len - 1; i >= 0; i -= 1) {
+      const glyph = glyphs[i];
+      if (glyphCodePointOfAdapter(glyph) !== 0x2026) continue;
+      let advance = null;
+      if (i + 1 < len) {
+        const delta = glyphs[i + 1].rect.x - glyph.rect.x;
+        if (Number.isFinite(delta) && delta > 0) advance = delta;
+      }
+      ellipsisInfo = { glyph, index: i, advance };
+      break;
     }
-    if (advance === null) advance = probe ? probe.advance : null;
-    alreadyInfo = { glyph, advance, index: i };
-    break;
   }
-  let descriptor = null;
-  let already = false;
-  if (alreadyInfo) {
-    const g = alreadyInfo.glyph;
-    const existingAdvance = typeof alreadyInfo.advance === 'number' && Number.isFinite(alreadyInfo.advance) && alreadyInfo.advance > 0
-      ? alreadyInfo.advance
-      : null;
-    descriptor = {
-      uvs: glyphUvsValidAdapter(g) ? g.uvs.slice() : [0, 0, 1, 1],
-      textureRef: glyphTextureRefAdapter(g) !== null ? glyphTextureRefAdapter(g) : 0,
-      color: g.color ? stageColor4(g.color) : null,
-      fill: g.textFillColor ? stageColor4(g.textFillColor) : null,
-      stroke: g.textStroke ? normalizeEllipsisStroke(g.textStroke) : null,
+  // JS already-present keep-run branch: ONLY when the LAST glyph is U+2026.
+  if (lastIsEllipsis) {
+    const g = glyphs[len - 1];
+    let advance = ellipsisInfo.advance;
+    if (advance === null) {
+      const probe = probeOrNull();
+      advance = probe ? probe.advance : null;
+    }
+    const existingAdvance = typeof advance === 'number' && Number.isFinite(advance) && advance > 0 ? advance : null;
+    const base = {
+      rightEdge: edge,
+      already: true,
       yRel: g.rect.y - penOriginY,
       w: g.rect.w,
       h: g.rect.h,
-      advance: existingAdvance,
+      uvs: glyphUvsValidAdapter(g) ? g.uvs.slice() : [0, 0, 1, 1],
+      textureRef: glyphTextureRefAdapter(g) !== null ? glyphTextureRefAdapter(g) : 0,
+      color: g.color ? stageColor4(g.color) : null,
+      stroke: g.textStroke ? normalizeEllipsisStroke(g.textStroke) : null,
+      fill: g.textFillColor ? stageColor4(g.textFillColor) : null,
+      pinned: null,
     };
-    already = true;
-    if (existingAdvance === null) {
-      return {
-        rightEdge: edge,
-        advance: null,
-        already: true,
-        yRel: descriptor.yRel,
-        w: descriptor.w,
-        h: descriptor.h,
-        uvs: descriptor.uvs,
-        textureRef: descriptor.textureRef,
-        color: descriptor.color,
-        stroke: descriptor.stroke,
-        fill: descriptor.fill,
-        pinned: null,
-      };
-    }
+    if (existingAdvance === null) return { ...base, advance: null };
     const penEnd = penOriginX + penRight(len - 1) + existingAdvance;
-    if (penEnd <= edge + EPS) {
-      return {
-        rightEdge: edge,
-        advance: existingAdvance,
-        already: true,
-        yRel: descriptor.yRel,
-        w: descriptor.w,
-        h: descriptor.h,
-        uvs: descriptor.uvs,
-        textureRef: descriptor.textureRef,
-        color: descriptor.color,
-        stroke: descriptor.stroke,
-        fill: descriptor.fill,
-        pinned: null,
-      };
-    }
+    if (penEnd <= edge + EPS) return { ...base, advance: existingAdvance };
+    // fall through to normal truncation (descriptor from the same glyph).
   }
   let overflowIndex = -1;
   for (let i = 0; i < len; i += 1) {
@@ -2156,7 +2361,33 @@ function resolveEllipsisDescriptorForRun(run, { edge, probe, ellipsisText }) {
     }
   }
   if (overflowIndex < 0) return null;
-  if (!descriptor) {
+  // JS ellipsisDescriptor(): validated U+2026 glyph descriptor (any position)
+  // when the run contains U+2026; otherwise the provider probe descriptor.
+  let descriptor = null;
+  if (ellipsisInfo) {
+    const g = ellipsisInfo.glyph;
+    let advance = ellipsisInfo.advance;
+    if (advance === null) {
+      const probe = probeOrNull();
+      advance = probe ? probe.advance : null;
+    }
+    const page = glyphTextureRefAdapter(g);
+    const advanceOk = typeof advance === 'number' && Number.isFinite(advance) && advance > 0;
+    if (glyphUvsValidAdapter(g) && page !== null && advanceOk && g.rect.w > 0 && g.rect.h > 0) {
+      descriptor = {
+        uvs: g.uvs.slice(),
+        textureRef: page,
+        color: g.color ? stageColor4(g.color) : null,
+        fill: g.textFillColor ? stageColor4(g.textFillColor) : null,
+        stroke: g.textStroke ? normalizeEllipsisStroke(g.textStroke) : null,
+        yRel: g.rect.y - penOriginY,
+        w: g.rect.w,
+        h: g.rect.h,
+        advance,
+      };
+    }
+  } else {
+    const probe = probeOrNull();
     if (probe) {
       descriptor = {
         uvs: probe.uvs,
@@ -2169,32 +2400,33 @@ function resolveEllipsisDescriptorForRun(run, { edge, probe, ellipsisText }) {
         h: probe.h,
         advance: probe.advance,
       };
-    } else {
-      let legacyIndex = -1;
-      for (let i = 0; i < len; i += 1) {
-        const rect = glyphs[i].rect;
-        if (rect.x + rect.w > edge + EPS) {
-          legacyIndex = i;
-          break;
-        }
-      }
-      if (legacyIndex < 0) legacyIndex = overflowIndex;
-      const legacyGlyph = glyphs[legacyIndex] || glyphs[len - 1];
-      const runTexture = typeof run.textureRef === 'number' && Number.isFinite(run.textureRef) && run.textureRef >= 0
-        ? run.textureRef
-        : 0;
-      descriptor = {
-        uvs: glyphUvsValidAdapter(legacyGlyph) ? legacyGlyph.uvs.slice() : [0, 0, 1, 1],
-        textureRef: glyphTextureRefAdapter(legacyGlyph) !== null ? glyphTextureRefAdapter(legacyGlyph) : runTexture,
-        color: legacyGlyph.color ? stageColor4(legacyGlyph.color) : null,
-        fill: legacyGlyph.textFillColor ? stageColor4(legacyGlyph.textFillColor) : null,
-        stroke: legacyGlyph.textStroke ? normalizeEllipsisStroke(legacyGlyph.textStroke) : null,
-        yRel: legacyGlyph.rect.y - penOriginY,
-        w: legacyGlyph.rect.w,
-        h: legacyGlyph.rect.h,
-        advance: legacyGlyph.rect.w,
-      };
     }
+  }
+  if (!descriptor) {
+    let legacyIndex = -1;
+    for (let i = 0; i < len; i += 1) {
+      const rect = glyphs[i].rect;
+      if (rect.x + rect.w > edge + EPS) {
+        legacyIndex = i;
+        break;
+      }
+    }
+    if (legacyIndex < 0) legacyIndex = overflowIndex;
+    const legacyGlyph = glyphs[legacyIndex] || glyphs[len - 1];
+    const runTexture = typeof run.textureRef === 'number' && Number.isFinite(run.textureRef) && run.textureRef >= 0
+      ? run.textureRef
+      : 0;
+    descriptor = {
+      uvs: glyphUvsValidAdapter(legacyGlyph) ? legacyGlyph.uvs.slice() : [0, 0, 1, 1],
+      textureRef: glyphTextureRefAdapter(legacyGlyph) !== null ? glyphTextureRefAdapter(legacyGlyph) : runTexture,
+      color: legacyGlyph.color ? stageColor4(legacyGlyph.color) : null,
+      fill: legacyGlyph.textFillColor ? stageColor4(legacyGlyph.textFillColor) : null,
+      stroke: legacyGlyph.textStroke ? normalizeEllipsisStroke(legacyGlyph.textStroke) : null,
+      yRel: legacyGlyph.rect.y - penOriginY,
+      w: legacyGlyph.rect.w,
+      h: legacyGlyph.rect.h,
+      advance: legacyGlyph.rect.w,
+    };
   }
   const advance = descriptor.advance;
   if (!(typeof advance === 'number' && Number.isFinite(advance) && advance > 0)) return null;
@@ -2217,7 +2449,7 @@ function resolveEllipsisDescriptorForRun(run, { edge, probe, ellipsisText }) {
   return {
     rightEdge: edge,
     advance,
-    already,
+    already: false,
     yRel: descriptor.yRel,
     w: descriptor.w,
     h: descriptor.h,
@@ -2793,11 +3025,16 @@ export function preparePlanInput(input, env = {}) {
             ellipsisText = linesRaw[0].text;
           }
         }
-        ellipsisContext = {
-          edge,
-          ellipsisText,
-          probe: probeEllipsisGlyphAdapter(textProvider, providerCtx, rect),
+        let probeResolved = false;
+        let probeMemo = null;
+        const getProbe = () => {
+          if (!probeResolved) {
+            probeResolved = true;
+            probeMemo = probeEllipsisGlyphAdapter(textProvider, providerCtx, rect);
+          }
+          return probeMemo;
         };
+        ellipsisContext = { edge, ellipsisText, getProbe };
       }
     }
     const nodeMetaInfo = {
@@ -3365,11 +3602,13 @@ function decodeKernelOutputs(out) {
     } else if (item.role === 'selection') {
       const nm = nodeMetaMap.get(item.nodeId);
       const record = nm && nm.selectionRecord ? nm.selectionRecord : null;
-      const backgroundColor = record && record.backgroundColor
-        ? record.backgroundColor.slice()
-        : DEFAULT_SELECTION_BACKGROUND.slice();
       const foreground = record && record.color ? record.color.slice() : null;
-      item.selectionStyle = { backgroundColor, color: foreground ? foreground.slice() : null };
+      item.selectionStyle = record
+        ? {
+          backgroundColor: record.backgroundColor ? record.backgroundColor.slice() : null,
+          color: foreground ? foreground.slice() : null,
+        }
+        : { backgroundColor: DEFAULT_SELECTION_BACKGROUND.slice(), color: null };
       const mirror = {
         nodeId: item.nodeId,
         itemIndex: i,

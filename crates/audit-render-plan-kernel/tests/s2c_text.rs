@@ -1071,3 +1071,28 @@ fn no_s2c_features_keeps_item_meta_words_zero() {
     assert_eq!(rows[0][ITEM_OFF_TEXT_META2], 0.0);
     assert_eq!(output.items[0].role, ROLE_CODE_GLYPH);
 }
+
+#[test]
+fn glyph_flags_validate_on_dropped_glyph_rows_too() {
+    let mut scene = Scene::new();
+    let root_style = scene.add_style(base_style([0.0, 0.0, 0.0, 1.0]));
+    let text_style = scene.add_style(base_style([1.0, 1.0, 1.0, 1.0]));
+    let run_row = scene.add_run(
+        Some([10.0, 10.0, 10.0, 20.0]),
+        &[glyph_at(10.0, 10.0, 10.0, 20.0, false)],
+        [0, 0, 0],
+    );
+    scene.add_root(root_style, 1, [0.0, 0.0, 200.0, 100.0]);
+    scene.children.push(1);
+    scene.add_text(0, text_style, 0, run_row, [10.0, 10.0, 10.0, 20.0]);
+    // Zero the glyph rect (would be dropped by normalizeGlyph) and set an
+    // unknown flag bit: the kernel still rejects the hostile row fail-closed.
+    for i in 0..4 {
+        scene.glyphs[i] = 0;
+    }
+    scene.glyphs[12] |= 0x8;
+    assert_eq!(
+        scene.build().unwrap_err(),
+        PlanError::Protocol("glyph-flags-invalid")
+    );
+}

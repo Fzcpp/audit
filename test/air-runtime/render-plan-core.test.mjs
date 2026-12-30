@@ -1517,6 +1517,377 @@ test('M259 P2: segment build with staged text runs/glyphs fails closed (STAGING_
 });
 
 
+function createStandaloneAbiV3Adapter() {
+  let standalone = null;
+  try {
+    standalone = new Uint8Array(readFileSync(new URL('../../out/abi-v3/audit_render_plan_kernel.wasm', import.meta.url)));
+  } catch (_missing) {
+    standalone = null;
+  }
+  if (!standalone) return null;
+  const instance = new WebAssembly.Instance(new WebAssembly.Module(standalone), {});
+  const exportsObj = {};
+  for (const key of Object.keys(instance.exports)) {
+    if (key !== 'memory') exportsObj[key] = instance.exports[key];
+  }
+  exportsObj.memory = instance.exports.memory;
+  exportsObj.air_core_abi_version = () => 3;
+  exportsObj.air_core_capabilities = () => 0x1ffe;
+  return createRenderPlanCoreAdapter({ exports: exportsObj, memory: instance.exports.memory });
+}
+
+function buildAdapterTextScene({
+  rootStyle = {},
+  textStyle = {},
+  rootRect = [0, 0, 200, 100],
+  textRect,
+  layoutExtra = null,
+  provider,
+  textContent = 'A',
+}) {
+  resetIds();
+  const root = el('div', 'root');
+  const text = textNode(textContent);
+  root.childNodes.push(text);
+  text.parentNode = root;
+  const rowFor = (display, color) => {
+    const row = encodeStyleRecordV2({ display, overflow: 'visible' });
+    for (let i = 0; i < 4; i += 1) row[93 + i] = f32Bits(color[i]);
+    return row;
+  };
+  const rootColor = rootStyle.color || [1, 1, 1, 1];
+  const textColor = textStyle.color || [0.25, 0.5, 0.75, 1];
+  const rowRoot = rowFor('block', rootColor);
+  const rowText = rowFor('inline', textColor);
+  const layoutMap = new Map([
+    [root, { x: rootRect[0], y: rootRect[1], width: rootRect[2], height: rootRect[3] }],
+    [text, { x: textRect[0], y: textRect[1], width: textRect[2], height: textRect[3], ...(layoutExtra || {}) }],
+  ]);
+  const styleMap = new Map([
+    [root, { display: 'block', overflow: 'visible', bgColor: [0, 0, 0, 0], color: rootColor, ...rootStyle }],
+    [text, { display: 'inline', overflow: 'visible', bgColor: [0, 0, 0, 0], color: textColor, fontSize: 16, ...textStyle }],
+  ]);
+  const rowMap = new Map([[root, rowRoot], [text, rowText]]);
+  return {
+    root,
+    text,
+    input: {
+      root,
+      viewport: VP,
+      styleOf: (node) => styleMap.get(node) || null,
+      layoutOf: (node) => layoutMap.get(node) || null,
+      styleRecordV2Of: (node) => rowMap.get(node) || null,
+      textRunsProvider: provider,
+    },
+  };
+}
+
+const INTERIOR_ELLIPSIS_RUNS = {
+  runs: [{
+    text: 'A\u2026B',
+    rect: [10, 20, 30, 20],
+    glyphs: [
+      { rect: [10, 20, 10, 20], uvs: [0, 0, 1, 1], textureRef: 2 },
+      { rect: [20, 20, 10, 20], uvs: [0, 0, 1, 1], textureRef: 2, codePoint: 0x2026 },
+      { rect: [30, 20, 10, 20], uvs: [0, 0, 1, 1], textureRef: 2 },
+    ],
+  }],
+};
+
+test('M268 S2c rework: interior U+2026 ellipsis is not already-present (no overflow keeps run)', async (t) => {
+  const adapter = createStandaloneAbiV3Adapter();
+  if (!adapter) {
+    t.skip('out/abi-v3/audit_render_plan_kernel.wasm not built');
+    return;
+  }
+  try {
+    let probeCalls = 0;
+    const provider = (node) => {
+      if (node && node.nodeType === 3 && node.textContent === '\u2026\u2026') {
+        probeCalls += 1;
+        return null;
+      }
+      return INTERIOR_ELLIPSIS_RUNS;
+    };
+    const scene = buildAdapterTextScene({
+      textStyle: { whiteSpace: 'nowrap' },
+      textRect: [10, 20, 30, 20],
+      layoutExtra: { ellipsis: true, contentW: 60, contentX: 10 },
+      provider,
+      textContent: 'A\u2026B',
+    });
+    const { out, jsPlan } = assertParity(adapter, scene.input, 'interior U+2026 no overflow');
+    const glyphs = out.items.filter((item) => item.role === 'glyph');
+    assert.equal(glyphs.length, 3);
+    assert.ok(glyphs.every((item) => item.ellipsis !== true), 'no ellipsis markers on untruncated run');
+    assert.equal(jsPlan.items.filter((item) => item.role === 'glyph').every((item) => item.ellipsis !== true), true);
+    assert.equal(out.plan.textRuns.length, 1);
+    assert.equal(out.plan.textRuns[0].text, 'A\u2026B');
+    assert.equal(out.plan.textRuns[0].ellipsis, undefined);
+    assert.equal(probeCalls, 0, 'lazy probe not invoked when the run neither ends in U+2026 nor overflows');
+  } finally {
+    adapter.dispose();
+  }
+});
+
+test('M268 S2c rework: interior U+2026 supplies overflow descriptor with already bit clear', async (t) => {
+  const adapter = createStandaloneAbiV3Adapter();
+  if (!adapter) {
+    t.skip('out/abi-v3/audit_render_plan_kernel.wasm not built');
+    return;
+  }
+  try {
+    let probeCalls = 0;
+    const provider = (node) => {
+      if (node && node.nodeType === 3 && node.textContent === '\u2026\u2026') {
+        probeCalls += 1;
+        return null;
+      }
+      return INTERIOR_ELLIPSIS_RUNS;
+    };
+    const scene = buildAdapterTextScene({
+      textStyle: { whiteSpace: 'nowrap' },
+      textRect: [10, 20, 30, 20],
+      layoutExtra: { ellipsis: true, contentW: 15, contentX: 10 },
+      provider,
+      textContent: 'A\u2026B',
+    });
+    const { out, jsPlan } = assertParity(adapter, scene.input, 'interior U+2026 overflow descriptor');
+    const glyphs = out.items.filter((item) => item.role === 'glyph');
+    assert.equal(glyphs.length, 1, 'prefix 0 + appended ellipsis quad');
+    assert.ok(arraysApprox(glyphs[0].rect, [10, 20, 10, 20].map(F32)));
+    assert.equal(glyphs[0].ellipsis, true);
+    assert.equal(jsPlan.items.filter((item) => item.role === 'glyph').length, 1);
+    assert.equal(out.plan.textRuns.length, 1);
+    assert.equal(out.plan.textRuns[0].text, '\u2026');
+    assert.equal(out.plan.textRuns[0].glyphCount, 1);
+    assert.equal(out.plan.textRuns[0].ellipsis, true);
+    assert.equal(probeCalls, 0, 'interior U+2026 next-glyph delta supplies the advance without probing');
+  } finally {
+    adapter.dispose();
+  }
+});
+
+test('M268 S2c rework: interior U+2026 with no advance falls back to legacy UV proxy', async (t) => {
+  const adapter = createStandaloneAbiV3Adapter();
+  if (!adapter) {
+    t.skip('out/abi-v3/audit_render_plan_kernel.wasm not built');
+    return;
+  }
+  try {
+    let probeCalls = 0;
+    const runs = {
+      runs: [{
+        text: 'A\u2026B',
+        rect: [10, 20, 20, 20],
+        glyphs: [
+          { rect: [10, 20, 10, 20], uvs: [0, 0, 1, 1], textureRef: 2 },
+          { rect: [20, 20, 10, 20], uvs: [0, 0, 1, 1], textureRef: 2, codePoint: 0x2026 },
+          { rect: [20, 20, 10, 20], uvs: [0, 0, 1, 1], textureRef: 2 },
+        ],
+      }],
+    };
+    const provider = (node) => {
+      if (node && node.nodeType === 3 && node.textContent === '\u2026\u2026') {
+        probeCalls += 1;
+        return null;
+      }
+      return runs;
+    };
+    const scene = buildAdapterTextScene({
+      textStyle: { whiteSpace: 'nowrap' },
+      textRect: [10, 20, 20, 20],
+      layoutExtra: { ellipsis: true, contentW: 15, contentX: 10 },
+      provider,
+      textContent: 'A\u2026B',
+    });
+    const { out } = assertParity(adapter, scene.input, 'interior U+2026 legacy fallback');
+    const glyphs = out.items.filter((item) => item.role === 'glyph');
+    assert.equal(glyphs.length, 1);
+    assert.ok(arraysApprox(glyphs[0].rect, [10, 20, 10, 20].map(F32)));
+    assert.equal(glyphs[0].ellipsis, true);
+    assert.equal(probeCalls, 2, 'adapter + JS oracle each probe once then use the legacy proxy');
+  } finally {
+    adapter.dispose();
+  }
+});
+
+test('M268 S2c rework: textGradient radial descriptor geometry parity', async (t) => {
+  const adapter = createStandaloneAbiV3Adapter();
+  if (!adapter) {
+    t.skip('out/abi-v3/audit_render_plan_kernel.wasm not built');
+    return;
+  }
+  try {
+    const cases = [
+      {
+        name: 'circle sizes + px position',
+        descriptor: '20px at 10px 10px',
+        expected: [[0.75, 0, 0.25, 1], [0, 0, 1, 1]],
+      },
+      {
+        name: 'ellipse sizes + percent position',
+        descriptor: 'ellipse 30px 10px at 50% 50%',
+        expected: [[0, 0, 1, 1], [0.5, 0, 0.5, 1]],
+      },
+    ];
+    for (const c of cases) {
+      const provider = () => ({
+        runs: [{
+          text: 'AB',
+          rect: [10, 0, 60, 20],
+          glyphs: [
+            { rect: [10, 0, 10, 20], uvs: [0, 0, 1, 1], textureRef: 2 },
+            { rect: [30, 0, 10, 20], uvs: [0, 0, 1, 1], textureRef: 2 },
+          ],
+        }],
+      });
+      const scene = buildAdapterTextScene({
+        rootStyle: {
+          backgroundClip: 'text',
+          color: [1, 1, 1, 1],
+          textGradient: {
+            kind: 'radial',
+            descriptor: c.descriptor,
+            stops: [{ offset: 0, color: [1, 0, 0, 1] }, { offset: 1, color: [0, 0, 1, 1] }],
+          },
+        },
+        rootRect: [0, 0, 100, 20],
+        textStyle: { color: [0.25, 0.5, 0.75, 1] },
+        textRect: [10, 0, 60, 20],
+        provider,
+        textContent: 'AB',
+      });
+      const { out } = assertParity(adapter, scene.input, `text gradient radial descriptor ${c.name}`);
+      const glyphs = out.items.filter((item) => item.role === 'glyph');
+      assert.equal(glyphs.length, 2, c.name);
+      for (let i = 0; i < 2; i += 1) {
+        assert.ok(arraysApprox(glyphs[i].color, c.expected[i].map(F32), 1e-5), `${c.name} glyph ${i} color ${glyphs[i].color}`);
+        assert.equal(glyphs[i].textGradient.descriptor, c.descriptor);
+      }
+      assert.equal(glyphs[0].textGradient.radius, null);
+      assert.equal(glyphs[0].textGradient.rx, null);
+    }
+  } finally {
+    adapter.dispose();
+  }
+});
+
+test('M268 S2c rework: textGradient percent-string stop offsets and angleDeg precedence parity', async (t) => {
+  const adapter = createStandaloneAbiV3Adapter();
+  if (!adapter) {
+    t.skip('out/abi-v3/audit_render_plan_kernel.wasm not built');
+    return;
+  }
+  try {
+    const glyphsFor = (text) => [
+      { rect: [10, 0, 10, 20], uvs: [0, 0, 1, 1], textureRef: 2 },
+      { rect: [30, 0, 10, 20], uvs: [0, 0, 1, 1], textureRef: 2 },
+    ];
+    const provider = (node) => ({
+      runs: [{
+        text: 'AB',
+        rect: [10, 0, 30, 20],
+        glyphs: glyphsFor('AB'),
+      }],
+    });
+    // (b) object stops with percent-string offsets (readStopOffset).
+    const scene = buildAdapterTextScene({
+      rootStyle: {
+        backgroundClip: 'text',
+        color: [1, 1, 1, 1],
+        textGradient: {
+          kind: 'linear',
+          angle: 90,
+          stops: [
+            { offset: '0%', color: [1, 0, 0, 1] },
+            { offset: '25%', color: [0.5, 0.5, 0.5, 1] },
+            { offset: '100%', color: [0, 0, 1, 1] },
+          ],
+        },
+      },
+      rootRect: [0, 0, 100, 20],
+      textStyle: { color: [0.25, 0.5, 0.75, 1] },
+      textRect: [10, 0, 30, 20],
+      provider,
+      textContent: 'AB',
+    });
+    const r1 = assertParity(adapter, scene.input, 'text gradient string stop offsets');
+    const g1 = r1.out.items.filter((item) => item.role === 'glyph');
+    assert.ok(arraysApprox(g1[0].color, [0.7, 0.3, 0.3, 1].map(F32), 1e-5), `glyph 0 color ${g1[0].color}`);
+    assert.ok(arraysApprox(g1[1].color, [0.43333333333333335, 0.43333333333333335, 0.5666666666666667, 1].map(F32), 1e-5));
+    assert.ok(arraysApprox(r1.out.items.filter((item) => item.role === 'glyph')[0].textGradient.stops.map((s) => s.offset), [0, 0.25, 1]));
+
+    // Array-form stop offsets keep JS Number() semantics ('25%' -> NaN -> omitted).
+    const sceneArray = buildAdapterTextScene({
+      rootStyle: {
+        backgroundClip: 'text',
+        color: [1, 1, 1, 1],
+        textGradient: {
+          kind: 'linear',
+          angle: 90,
+          stops: [['25%', [1, 0, 0, 1]], ['75%', [0, 0, 1, 1]]],
+        },
+      },
+      rootRect: [0, 0, 100, 20],
+      textStyle: { color: [0.25, 0.5, 0.75, 1] },
+      textRect: [10, 0, 30, 20],
+      provider,
+      textContent: 'AB',
+    });
+    const r2 = assertParity(adapter, sceneArray.input, 'text gradient array string offsets');
+    const g2 = r2.out.items.filter((item) => item.role === 'glyph');
+    assert.ok(arraysApprox(g2[0].color, [0.85, 0, 0.15, 1].map(F32), 1e-5), `array offsets glyph 0 ${g2[0].color}`);
+    assert.ok(arraysApprox(g2[0].textGradient.stops.map((s) => s.offset), [0, 1]));
+
+    // (c) angle: null uses angleDeg (JS raw.angle !== null ? raw.angle : raw.angleDeg).
+    const sceneAngle = buildAdapterTextScene({
+      rootStyle: {
+        backgroundClip: 'text',
+        color: [1, 1, 1, 1],
+        textGradient: {
+          kind: 'linear',
+          angle: null,
+          angleDeg: 90,
+          stops: [{ offset: 0, color: [1, 0, 0, 1] }, { offset: 1, color: [0, 0, 1, 1] }],
+        },
+      },
+      rootRect: [0, 0, 100, 20],
+      textStyle: { color: [0.25, 0.5, 0.75, 1] },
+      textRect: [10, 0, 30, 20],
+      provider,
+      textContent: 'AB',
+    });
+    const r3 = assertParity(adapter, sceneAngle.input, 'text gradient angle null + angleDeg');
+    const g3 = r3.out.items.filter((item) => item.role === 'glyph');
+    assert.ok(arraysApprox(g3[0].color, [0.85, 0, 0.15, 1].map(F32), 1e-5), `angleDeg glyph 0 ${g3[0].color}`);
+    assert.equal(g3[0].textGradient.angle, 90);
+
+    // angle absent + angleDeg also uses angleDeg.
+    const sceneAngleAbsent = buildAdapterTextScene({
+      rootStyle: {
+        backgroundClip: 'text',
+        color: [1, 1, 1, 1],
+        textGradient: {
+          kind: 'linear',
+          angleDeg: 90,
+          stops: [{ offset: 0, color: [1, 0, 0, 1] }, { offset: 1, color: [0, 0, 1, 1] }],
+        },
+      },
+      rootRect: [0, 0, 100, 20],
+      textStyle: { color: [0.25, 0.5, 0.75, 1] },
+      textRect: [10, 0, 30, 20],
+      provider,
+      textContent: 'AB',
+    });
+    const r4 = assertParity(adapter, sceneAngleAbsent.input, 'text gradient angle absent + angleDeg');
+    const g4 = r4.out.items.filter((item) => item.role === 'glyph');
+    assert.ok(arraysApprox(g4[0].color, [0.85, 0, 0.15, 1].map(F32), 1e-5));
+  } finally {
+    adapter.dispose();
+  }
+});
+
 test('M268 S2c staging contract: descriptor rows, run meta refs and text paint ref in rect_flags', () => {
   resetIds();
   const root = el('div', 'root');

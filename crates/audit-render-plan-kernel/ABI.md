@@ -425,7 +425,9 @@ Handle table is a thread-local `RefCell<Vec<Option<RenderSession>>>`; handle
 
 Node row (stride 12): `[parent i32 (-1 root), child_start, child_count,
 node_id i32, style_row, run_row (0xffffffff = none), kind (0 element / 1 text
-/ 2 pseudo), rect_flags (bit0 has_rect), rect x,y,w,h]`. Node 0 is the root
+/ 2 pseudo), rect_flags (bit0 has_rect; text nodes: bits 1..7 must be zero,
+bits 8..31 = 1-based TEXT_PAINT descriptor id, see "S2c" below; pseudo nodes:
+pseudo flag bits, see "Pseudo elements"), rect x,y,w,h]`. Node 0 is the root
 (parent -1, must be an element or text node); children CSR preserves document
 order.
 
@@ -459,13 +461,15 @@ plus paint words 86..106.
 
 Run row (stride 16): `[rect x,y,w,h, glyph_start, glyph_count,
 flags (bit0 has_color, bit1 has_texture, bit2 has_rect), color r,g,b,a,
-texture_ref, next_run (u32; 0xffffffff = last run of the node), 0,0,0]`.
+texture_ref, next_run (u32; 0xffffffff = last run of the node), decoration_ref
+(1-based DECORATION descriptor id, 0 = none; M268 S2c), ellipsis_ref (1-based
+ELLIPSIS descriptor id, 0 = none; M268 S2c), reserved 0]`.
 Run rows of one text node are linked through `next_run` starting at the
 node's `run_row`.
 
 Glyph row (stride 20): `[rect x,y,w,h, uvs u0,v0,u1,v1, color r,g,b,a,
-flags (bit0 has_color, bit1 has_texture), texture_ref, stroke_width,
-stroke_color r,g,b,a, 0]`.
+flags (bit0 has_color, bit1 has_texture, bit2 selected; bits 3..31 must be
+zero), texture_ref, stroke_width, stroke_color r,g,b,a, 0]`.
 
 Gradient row (stride 32): `[kind (0 linear / 1 radial), flags (bit0 repeating;
 other bits must be 0), angle f32, radius f32, rx f32, ry f32, center_x f32,
@@ -1945,7 +1949,19 @@ The kernel gradient table is not interned for text gradients (JS
   + contentW` or `rect.x + rect.w`; provider probe / legacy proxy / already
   present / pin prefix resolved mirroring JS) plus per-glyph selected flags
   (`selectionFlagsForRun` semantics: glyph flags, run/node ranges and scalar
-  flags).
+  flags). Ellipsis staging mirrors JS `truncateRunGlyphs` exactly: the
+  already-present keep-run flag (bit 4) is set only when the LAST glyph is
+  U+2026; an interior U+2026 can still supply the appended-quad descriptor in
+  the overflow path (already bit clear), and falls back to the legacy UV proxy
+  when its descriptor is invalid (mirroring JS `ellipsisDescriptor`). The
+  provider probe is lazy (invoked only when the last glyph is U+2026 or the
+  run overflows). Text gradients mirror JS `normalizeLayerGradient`: object
+  stop offsets parse percent / numeric strings via `readStopOffset` (array
+  stop offsets keep `Number()` semantics), `angle: null` / absent uses
+  `angleDeg`, and radial descriptors (`circle|ellipse|closest-side|... at
+  <position>`) are resolved at staging through `radialGeometryOf` into the
+  descriptor's radial geometry fields (`descriptor` is still kept on the
+  reattached `item.textGradient`).
 - Decode: item rows decode `textMeta`/`textMeta2` and role names
   `text-decoration` / `selection`; glyph items reattach `selected`,
   `ellipsis` and `textGradient` (cloned normalized gradient object),
@@ -1970,7 +1986,7 @@ The kernel gradient table is not interned for text gradients (JS
 
 ### Coverage (M268)
 
-- Rust `tests/s2c_text.rs` (15 tests): decoration solid underline bar
+- Rust `tests/s2c_text.rs` (16 tests): decoration solid underline bar
   geometry / merged segments / word 70 meta, all line/style combinations
   (dashed / dotted / double / wavy / overline / line-through / blink),
   auto thickness + offset + color fallback + opacity alpha, alpha-zero skip,
@@ -1983,7 +1999,9 @@ The kernel gradient table is not interned for text gradients (JS
   `text-meta-record-invalid`, `run-meta-reserved-nonzero`,
   `glyph-flags-invalid`, `ellipsis-record-invalid`,
   `ellipsis-run-rect-missing`, `text-gradient-record-invalid`,
-  `pseudo-run-meta-invalid`) and zero meta for non-S2c items.
+  `pseudo-run-meta-invalid`), zero meta for non-S2c items and dropped
+  (invalid-rect) glyph rows with unknown flag bits still failing
+  `glyph-flags-invalid` (every staged glyph row validates bits 3..31).
 - JS `test/air-render-plan-kernel/s2c-text.test.mjs` (11 JS-oracle parity +
   negative tests, feature-off committed dist): decoration solid underline,
   15 line/style combinations, auto thickness/offset/color/opacity, selection
@@ -1991,37 +2009,72 @@ The kernel gradient table is not interned for text gradients (JS
   already-present keep-run + fallthrough, legacy UV proxy descriptor, text
   gradient linear/radial/repeating, selection foreground over gradient,
   feature 29 + protocol negatives.
-- Adapter tests `test/air-runtime/render-plan-core.test.mjs`: staging contract
-  (descriptor rows, refs, glyph selected flags, `preparePlanInput`), M268
-  end-to-end parity vs JS oracle through the standalone abi-v3 render kernel
-  (`out/abi-v3/audit_render_plan_kernel.wasm`; skipped when not built) with
-  `textDecorations` / `selectionHighlights` mirror + draw-plan remap
-  assertions, updated pre-scan fail-closed matrix.
-- Run results at commit time: Rust feature-off 7 (core_embed) + 12
-  (fuzz_property) + 3 (mirrors_halo) + 21 (plan_slice) + 13 (pseudo) + 15
+- Adapter tests `test/air-runtime/render-plan-core.test.mjs` (40 tests):
+  staging contract (descriptor rows, refs, glyph selected flags,
+  `preparePlanInput`), M268 end-to-end parity vs JS oracle through the
+  standalone abi-v3 render kernel (`out/abi-v3/audit_render_plan_kernel.wasm`;
+  skipped when not built) with `textDecorations` / `selectionHighlights`
+  mirror + draw-plan remap assertions, updated pre-scan fail-closed matrix,
+  and the r1 rework parity tests: interior U+2026 ellipsis (no-overflow
+  untruncated + lazy probe, overflow descriptor with already bit clear,
+  advance-less legacy UV proxy fallback), radial descriptor geometry
+  (`20px at 10px 10px`, `ellipse 30px 10px at 50% 50%`), object percent-string
+  stop offsets + array string-offset omission semantics, and `angle: null` /
+  absent `angleDeg` precedence.
+- Run results at commit time (r1 rework): Rust feature-off 7 (core_embed) +
+  12 (fuzz_property) + 3 (mirrors_halo) + 21 (plan_slice) + 13 (pseudo) + 16
   (s2c_text) passed; `abi-v2` Rust 28/29 (`js_encoded_ust1_fixture_decodes_and_resolves`
-  is the pre-existing stale UST1 fixture pin) + 7 + 12 + 3 + 21 + 15 + 13
+  is the pre-existing stale UST1 fixture pin) + 7 + 12 + 8 + 21 + 15 + 16
   passed; `abi-v3` Rust same pre-existing abi_v2 28/29 + 7 (handoff) + 7 + 12
-  + 3 + 21 + 13 + 15 passed; `node --test test/air-render-plan-kernel/*.test.mjs`
+  + 8 + 21 + 15 + 16 passed; `node --test test/air-render-plan-kernel/*.test.mjs`
   with `out/abi-v2` + `out/abi-v3` built: 102 tests / 100 pass / 2 fail (both
   the pre-existing stale UST1 fixture pin in `abi-v2.test.mjs`) / 0 skipped;
-  `node --test test/air-runtime/render-plan-core*.test.mjs` 35/35 pass (with
+  `node --test test/air-runtime/render-plan-core*.test.mjs` 40/40 pass (with
   `out/abi-v3` built for the standalone S2c adapter parity test).
 
-### Provenance (M268, 2026-12-30)
+### Rework (r1, 2026-12-30)
 
-The default-feature source changed (S2c text paths), so the committed
-feature-off `dist/audit_render_plan_kernel.wasm` was rebuilt from this tree:
-165,597 B, sha256
-`5c22d651e7224d9e87ad20032c7db5f0d7866e8bed3eb7083cd2d0ca7005848c`, 0
+Review r1 P1 fixes (`src/air-runtime/render-plan-core.mjs`):
+- P1-1: `resolveEllipsisDescriptorForRun` now mirrors JS `truncateRunGlyphs`
+  exactly — the already-present keep-run bit (flag bit 4) is staged only when
+  the LAST glyph is U+2026; an interior U+2026 only supplies the overflow-path
+  appended-quad descriptor with `already: false`, validated like JS
+  `ellipsisDescriptor()` (invalid geometry/advance falls back to the legacy UV
+  proxy, not the probe). The provider probe is now lazy (invoked only when the
+  last glyph is U+2026 or the run overflows), matching JS probe timing.
+  Registry-free `glyph-flags-invalid` validation now covers every staged
+  glyph row (including invalid-rect / dropped rows).
+- P1-2: `buildTextGradient` mirrors JS `normalizeLayerGradient`: object stop
+  offsets parse percent/numeric strings per `readStopOffset` (array stop
+  offsets keep `Number()` semantics), `angle: null`/absent resolves through
+  `angleDeg` (direction tokens still fail closed with
+  `text-gradient-direction` only when no numeric angle resolves), radial
+  `descriptor` geometry is resolved at staging via a `radialGeometryOf` mirror
+  and staged as explicit rx/ry/cx/cy (the reattached `item.textGradient`
+  keeps `descriptor` and raw radius/rx/ry/center fields).
+- P2: `item.selectionStyle.backgroundColor` now stays `null` for a declared
+  foreground-only `::selection` record (default background only when no record
+  is declared); ABI.md generic node/run/glyph row layouts aligned with S2c
+  words 13/14/15, rect_flags bits 8..31 and glyph flag bit 2. Remaining P2
+  notes were filed as findings.
+
+### Provenance (M268, 2026-12-30; r1 rework rebuild)
+
+The default-feature source changed (S2c text paths + staged glyph-flags
+validation), so the committed feature-off
+`dist/audit_render_plan_kernel.wasm` was rebuilt from the r1 tree:
+165,656 B, sha256
+`1c47c53e096ee535a9f9b9ee36140e03e84c39b9a1468a67e6c255a51dfb7ef2`, 0
 imports, 46 exports (43 functions + `memory` / `__data_end` / `__heap_base`),
 byte-identical across two fresh `CARGO_TARGET_DIR` offline `--locked` release
-rebuilds (the pre-M268 M262 artifact was 134,954 B, sha256
+rebuilds (the r0 M268 artifact was 165,597 B, sha256
+`5c22d651e7224d9e87ad20032c7db5f0d7866e8bed3eb7083cd2d0ca7005848c`; the
+pre-M268 M262 artifact was 134,954 B, sha256
 `32ee0409d8f6422287070bfd6dec5bbeceb0932ea379b255d61f8a0323f5ec4a`;
 size/sha are provenance only — no exact pin is asserted by tests).
-Feature-on parity artifacts (not committed): `abi-v2` 310,652 B, sha256
-`ef59020aa6dae20d58d76960fef74555f411da72725fccfb736e8b2b16227efe`, 0
-imports, 55 exports (52 functions); `abi-v3` 316,561 B, sha256
-`ca74fb6663cca35578c7c653acd550cb7b294123fa6191e73e98fe76e084700e`, 0
+Feature-on parity artifacts (not committed): `abi-v2` 310,711 B, sha256
+`31bb88cf96f64ad264f3a4aa95c52d8904bb1942cf12dfe228f8e3f0139deddb`, 0
+imports, 55 exports (52 functions); `abi-v3` 316,620 B, sha256
+`9d0ca86d2ccbd2f81feac08ede6d425531beac02088084a95be15e631b720033`, 0
 imports, 58 exports (55 functions). Core rebuilds (`crates/audit-core`
 v1/v2/v3) follow in the core rebuild mission, out of this mission's scope.

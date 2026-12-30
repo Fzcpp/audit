@@ -3266,13 +3266,7 @@ fn emit_run(
     let mut any_selected = false;
     for (i, entry) in entries.iter().enumerate() {
         let selected = match entry {
-            GlyphEntry::Row { offset, .. } => {
-                let glyph_flags = glyphs_slice[*offset + 12];
-                if glyph_flags & !0x7 != 0 {
-                    return Err(PlanError::protocol("glyph-flags-invalid"));
-                }
-                (glyph_flags & 4) != 0
-            }
+            GlyphEntry::Row { offset, .. } => (glyphs_slice[*offset + 12] & 4) != 0,
             GlyphEntry::Ellipsis(_) => false,
         };
         if !selected {
@@ -3759,6 +3753,14 @@ fn build_plan_inner<'a>(
     }
     let node_count = input.nodes.len() / NODE_STRIDE_U32;
     let style_count = input.styles.len() / STYLE_STRIDE_U32;
+    // Every staged glyph row validates its flag bits (bits 0..2 known, bits
+    // 3..31 must be zero) even when the row is dropped (invalid rect / clipped
+    // / truncated) so hostile table words never pass silently.
+    for g in 0..(input.glyphs.len() / GLYPH_STRIDE_U32) {
+        if input.glyphs[g * GLYPH_STRIDE_U32 + 12] & !0x7 != 0 {
+            return Err(PlanError::protocol("glyph-flags-invalid"));
+        }
+    }
     if node_count == 0 {
         return Ok(PlanOutput {
             items: Vec::new(),
