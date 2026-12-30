@@ -188,6 +188,56 @@
  *     incrementally on the same resolver; static `@keyframes` come from the
  *     host's sidecar (`options.keyframesOf` / `options.getKeyframes`).
  *
+ * Style kernel mode (M260, opt-in, ADR-030/ADR-032 W3.4 stage 1):
+ *   - `options.styleKernelMode: 'js'` (default) keeps the `StyleResolver` path
+ *     above unchanged. `options.styleKernelMode: 'kernel'` constructs the M250
+ *     style-kernel resolver facade (`src/air-style/kernel-resolver.mjs`) from
+ *     APR1 v1 `precompiledRules` bytes (the facade merges `BASE_HIDE_RULES`
+ *     into the rule table itself) plus a unified core advertising the STYLE
+ *     namespace (the same validated binding layout uses: `unifiedCore` /
+ *     `layoutCore` / `core` or exports+memory) or an explicit
+ *     `options.styleKernel` binding (`core`/`exports`/`memory`/`wasmBytes`/
+ *     `wasmModule`/`bridge`/`adapter`, `includeBaseHideRules`, `allowNodeErrors`).
+ *   - `handle.styleResolver` becomes a frozen resolver-shaped view over the
+ *     facade (`createStyleKernelResolverView`): `resolveTree`, `resolveDirty`,
+ *     `resolveNode`, `resolvePseudo`, `expandDirty`, `getStyleRecordV2`,
+ *     `getStyleRecordV2Error`, `getStyleRecordV2SideTables`, the
+ *     computedBox-facing getters (`getRootFontSize`, `getTextOverflow`,
+ *     `getVerticalAlign`, `getFlexBasis`, `getTableStyle`), `getPseudoRules`,
+ *     `getPseudoContent`, `invalidate*`, `stats`/`generation`/`_pseudoEpoch`,
+ *     `report`, `dispose`. `resolveTree` returns `{ styles: null, stylesV2,
+ *     sideTables: null, sideTablesV2, recomputedNodes, recomputedCount,
+ *     cacheHitCount, nodeErrors, nodeCount, kernelRecomputedCount }` — the
+ *     128-word rev1 v2 rows and decoded UST1 side tables are authoritative and
+ *     no v1 80-word records exist in kernel mode.
+ *   - Content/counter lookups delegate through the facade's `contentDelegate`
+ *     to the JS `getPseudoContent` path (documented kernel gap; the delegate
+ *     StyleResolver is created lazily on first use and never resolves rows).
+ *     Kernel facade gaps (v1 records, BoxExtras `getBoxExtras`/`getComputedBox`,
+ *     `getMarginAuto`, `getGridStyle`, `getBackgroundLayers`, `getStyleShadows`,
+ *     `getAnimationStyle`, `getTableSpan`, `getTextStyle`, `getFlexStyle`,
+ *     `getAlignSelf`, `getAlignContent`, `getFlexOrder`, `getAspectRatio`,
+ *     `getCalcLengths`, `getMathLengthDecomps`, JS-private `_lookup*`/`_tables`/
+ *     `_cache` introspection) are omitted from the view: assembly/runtime
+ *     providers gated on those members are not installed instead of being
+ *     routed to the JS cascade. Layout consumes the v2 rows + side tables
+ *     (`getStyleRecordV2` hook + `handle.runtime.ensureLayoutCurrent()`), so
+ *     layout boxes match JS mode. The render plan still reads v1 slots from
+ *     `styleOf` (W3.5 pending), so `handle.renderFrame` /
+ *     `handle.runtime.renderFrame` fail closed with
+ *     `AirAssemblyError(RUNTIME_FAILED)` in kernel mode instead of drawing an
+ *     empty plan.
+ *   - Kernel mode fails closed on: missing kernel binding (no JS fallback),
+ *     unified core without the STYLE capability bit, decoded (non-APR1-bytes)
+ *     `precompiledRules`, malformed rules, kernel binding validation failures
+ *     (wrapped as `AirAssemblyError(INVALID_OPTIONS)` with the underlying
+ *     `StyleKernelResolverError` as `cause` / `details.kernelCode`) and typed
+ *     kernel row errors during `resolveTree` (default; opt in to
+ *     `styleKernel: { allowNodeErrors: true }` for diagnostics).
+ *     `handle.styleKernelMode` and `handle.styleKernelFacade` expose the
+ *     active mode and facade (null in js mode); `dispose()` releases the kernel
+ *     session.
+ *
  * Viewport / frame loop:
  *   - `platform.onResize` is subscribed (unsubscribed on `dispose()`) and the live viewport is also
  *     compared on frame entry; a change invalidates styles and marks the runtime dirty so layout and
@@ -230,11 +280,11 @@
  *     construction failure fails closed with `AirAssemblyError(COMPOSITE_FAILED)`.
  *
  * Returned handle:
- *   { doc, root, runtime, styleResolver, layoutEngine, fontEngine, shaper, atlas, renderer,
- *     textureManager, composite, transitionRegistry, animation, platform, env, baseUrl,
- *     resourceMap, viewport, init, ready, fontReady, loadFonts, fontState, fontError,
- *     imageState, imageError, renderFrame(timestamp?), flushDirty(), diagnostics(),
- *     getStats(), getViewport(), dispose() }
+ *   { doc, root, runtime, styleResolver, styleKernelMode, styleKernelFacade, layoutEngine,
+ *     fontEngine, shaper, atlas, renderer, textureManager, composite, transitionRegistry,
+ *     animation, platform, env, baseUrl, resourceMap, viewport, init, ready, fontReady,
+ *     loadFonts, fontState, fontError, imageState, imageError, renderFrame(timestamp?),
+ *     flushDirty(), diagnostics(), getStats(), getViewport(), dispose() }
  *
  * Fail-closed: invalid options/platform, missing or invalid shaper wasm, missing WebGL2 context,
  * composite pipeline, renderer/texture construction failures, or invalid layout resources throw an
@@ -244,6 +294,12 @@
 import { validatePlatform } from '../air-contracts/platform-contract.mjs';
 import { buildDocumentFromHtml } from '../air-vnode/html-builder.mjs';
 import { StyleResolver, matchesMedia } from '../air-style/resolver.mjs';
+import {
+  STYLE_KERNEL_RESOLVER_BINDING_KEYS,
+  createStyleKernelResolver,
+  createStyleKernelResolverView,
+} from '../air-style/kernel-resolver.mjs';
+import { STYLE_KERNEL_RESOLVER_ERROR } from '../air-style/kernel-common.mjs';
 import { parseFilterList } from '../air-style/values.mjs';
 import { createLayoutEngine } from '../air-layout/engine.mjs';
 import { hasDefaultLayoutWasmSource } from '../air-layout/rust-layout.mjs';
@@ -284,6 +340,83 @@ export const AIR1_ASSEMBLY_VERSION = 'air-assembly/1';
 
 function isPlainObject(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+// M260: opt-in style kernel mode. Default 'js' keeps the StyleResolver path
+// byte-identical; 'kernel' routes style resolution through the M250 style
+// kernel resolver facade (`src/air-style/kernel-resolver.mjs`) backed by a
+// unified core advertising the STYLE namespace, or an explicit
+// `options.styleKernel` binding. No JS cascade fallback is provided in kernel
+// mode: a missing binding, missing STYLE capability, malformed rules or a
+// facade construction failure fail closed with AirAssemblyError.
+export const STYLE_KERNEL_MODE_JS = 'js';
+export const STYLE_KERNEL_MODE_KERNEL = 'kernel';
+const STYLE_CORE_CAP_STYLE = 1 << 2;
+
+function normalizeStyleKernelModeOption(value) {
+  if (value === undefined || value === null) return STYLE_KERNEL_MODE_JS;
+  if (value === STYLE_KERNEL_MODE_JS || value === STYLE_KERNEL_MODE_KERNEL) return value;
+  throw airAssemblyError(
+    AIR_ASSEMBLY_ERROR.INVALID_OPTIONS,
+    `createAir1RuntimeAssembly: options.styleKernelMode must be 'js' or 'kernel', got ${JSON.stringify(value)}`,
+  );
+}
+
+function normalizeStyleKernelOptions(value) {
+  if (value === undefined || value === null) return null;
+  if (!isPlainObject(value)) {
+    throw airAssemblyError(
+      AIR_ASSEMBLY_ERROR.INVALID_OPTIONS,
+      'createAir1RuntimeAssembly: options.styleKernel must be a plain object of style kernel binding options',
+    );
+  }
+  return value;
+}
+
+function normalizeStyleKernelRulesBytes(value) {
+  if (value instanceof Uint8Array) return value;
+  if (typeof ArrayBuffer !== 'undefined') {
+    if (value instanceof ArrayBuffer) return new Uint8Array(value);
+    if (ArrayBuffer.isView(value)) return new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+  }
+  return null;
+}
+
+function hasExplicitStyleKernelBinding(styleKernelOptions) {
+  if (styleKernelOptions === null) return false;
+  for (const key of STYLE_KERNEL_RESOLVER_BINDING_KEYS) {
+    if (styleKernelOptions[key] !== undefined && styleKernelOptions[key] !== null) return true;
+  }
+  return false;
+}
+
+// Kernel binding resolution, fail-closed:
+//   - an explicit kernel source in `options.styleKernel` (core / exports /
+//     memory / wasmBytes / wasmModule / bridge / adapter) wins;
+//   - otherwise the validated unified-core binding from the layout resolution
+//     (`unifiedCore` / `layoutCore` / `core` or exports+memory) feeds the
+//     facade's style-core-adapter when it advertises the STYLE capability bit
+//     (the adapter re-validates `air_core_abi_version` + `air_core_capabilities`
+//     + the 15 `air_style_*` exports);
+//   - no source at all returns null so the caller fails closed.
+function resolveStyleKernelBindingOptions(styleKernelOptions, layoutCoreResolution) {
+  const explicit = styleKernelOptions !== null ? styleKernelOptions : {};
+  if (hasExplicitStyleKernelBinding(styleKernelOptions)) return { ...explicit };
+  const binding = layoutCoreResolution && layoutCoreResolution.binding
+    ? layoutCoreResolution.binding
+    : null;
+  if (binding === null) return null;
+  if (typeof binding.capabilities === 'number' && (binding.capabilities & STYLE_CORE_CAP_STYLE) === 0) {
+    throw airAssemblyError(
+      AIR_ASSEMBLY_ERROR.INVALID_OPTIONS,
+      'createAir1RuntimeAssembly: options.styleKernelMode: \'kernel\' requires the unified core STYLE capability bit; the injected core does not advertise it and no JS fallback is provided',
+      { capabilities: binding.capabilities },
+    );
+  }
+  return {
+    ...explicit,
+    core: { exports: binding.exports, memory: binding.memory },
+  };
 }
 
 function sameViewport(a, b) {
@@ -1914,6 +2047,35 @@ function withResolverTransformTable(callerTables, resolver) {
  *   incrementally on the same resolver. Static `@keyframes` and `@import` are not
  *   representable in APR1 (see the offline baker's diagnostics); `cssStats.precompiled`
  *   marks the path and `precompiledDiagnosticsCount` mirrors the table's diagnostics.
+ * @param {'js'|'kernel'} [options.styleKernelMode='js'] M260 opt-in style kernel mode.
+ *   `'js'` (default) keeps the existing `StyleResolver` path unchanged. `'kernel'`
+ *   constructs the M250 style-kernel resolver facade from APR1 v1 `precompiledRules`
+ *   bytes (BASE_HIDE_RULES merged at the rule-record level by the facade) plus a
+ *   unified core advertising the STYLE namespace (or an explicit `options.styleKernel`
+ *   binding) and routes `resolveTree` / `resolveDirty` / `resolveNode` /
+ *   `resolvePseudo` / `getStyleRecordV2` / `getStyleRecordV2SideTables` / the
+ *   computedBox-facing getters (`getRootFontSize`, `getTextOverflow`,
+ *   `getVerticalAlign`, `getFlexBasis`, `getTableStyle`) / `expandDirty` /
+ *   `invalidate*` through the facade. Content and counter lookups delegate through
+ *   the facade's `contentDelegate` to the JS `getPseudoContent` path (documented
+ *   kernel gap; the delegate resolver is created lazily and never resolves styles
+ *   for rows). Kernel facade gaps (v1 80-word `styles`, BoxExtras
+ *   `getBoxExtras`/`getComputedBox`, `getMarginAuto`, `getGridStyle`,
+ *   `getBackgroundLayers`, `getStyleShadows`, `getAnimationStyle`, `getTableSpan`,
+ *   `getTextStyle`, `getFlexStyle`, `getAlignSelf`, `getAlignContent`,
+ *   `getFlexOrder`, `getAspectRatio`, `getCalcLengths`, `getMathLengthDecomps`,
+ *   JS-private `_lookup*`/`_tables`/`_cache` introspection) are omitted from the
+ *   resolver view, so assembly/runtime providers gated on those members are not
+ *   installed (never silently routed to the JS cascade). A missing kernel binding,
+ *   missing STYLE capability, non-APR1-bytes `precompiledRules` or a facade
+ *   construction failure fails closed with `AirAssemblyError`; kernel mode never
+ *   falls back to the JS resolver.
+ * @param {object} [options.styleKernel] explicit style kernel binding/options
+ *   forwarded to `createStyleKernelResolver` (`core`/`exports`/`memory`/
+ *   `wasmBytes`/`wasmModule`/`bridge`/`adapter`, `includeBaseHideRules`,
+ *   `allowNodeErrors`, ...). When it carries no kernel source, the validated
+ *   unified-core binding (`unifiedCore`/`layoutCore`/`core`) is used when it
+ *   advertises the STYLE capability bit.
  * @param {string} [options.baseUrl]
  * @param {{width:number,height:number,dpr?:number}|Function} [options.viewport]
  * @param {object} options.platform AirHostPlatform implementation
@@ -2033,6 +2195,8 @@ export function createAir1RuntimeAssembly(options = {}) {
       'createAir1RuntimeAssembly: options.precompiledRules (APR1 bytes or decoded rule table) is required; runtime CSS text compilation is removed (bake rules with bake-rules.mjs)',
     );
   }
+  const styleKernelMode = normalizeStyleKernelModeOption(options.styleKernelMode);
+  const styleKernelOptions = normalizeStyleKernelOptions(options.styleKernel);
   const composite = normalizeComposite(options.composite);
   const compositeOptions = normalizeCompositeOptions(options.compositeOptions);
   const baseUrl = typeof options.baseUrl === 'string' ? options.baseUrl : null;
@@ -2088,6 +2252,7 @@ export function createAir1RuntimeAssembly(options = {}) {
   // cleared; folded into the render-plan provider version below.
   let pseudoDescriptorEpoch = 0;
   let styleResolver = null;
+  let kernelStyleFacade = null;
   let layoutEngine = null;
   let layoutHooks = null;
   let originalLayoutTree = null;
@@ -2349,34 +2514,107 @@ export function createAir1RuntimeAssembly(options = {}) {
         : 0,
     };
 
-    styleResolver = new StyleResolver({
-      defaultFontSize: isPlainObject(options.resolverOptions) && Number(options.resolverOptions.defaultFontSize) > 0
-        ? Number(options.resolverOptions.defaultFontSize)
-        : 16,
-    });
-    const resolverRules = [
-      ...BASE_HIDE_RULES.map(cloneRule),
-      ...compiled.rules,
-    ];
-    try {
-      styleResolver.setRules(resolverRules);
-      if (typeof styleResolver.setKeyframes === 'function' && Array.isArray(compiled.keyframes)) {
-        styleResolver.setKeyframes(compiled.keyframes);
-      }
-    } catch (err) {
-      throw airAssemblyError(
-        AIR_ASSEMBLY_ERROR.CSS_TEXT_INVALID,
-        `createAir1RuntimeAssembly: style rules rejected by resolver: ${errorMessage(err)}`,
-        { cause: err },
-      );
-    }
-
-    layoutHooks = createResolverLayoutHooks(styleResolver, { viewport: initialViewport });
     const userLayoutOptions = isPlainObject(options.layoutOptions) ? options.layoutOptions : {};
     // M132: forward an injected unified-core layout binding (M113 aliases:
     // unifiedCore/layoutCore/core, layoutExports/layoutInstance, layoutMemory/...)
     // from top-level options or layoutOptions with fail-closed conflict checks.
+    // M260: the same validated unified-core binding feeds the kernel style
+    // resolver when it advertises the STYLE namespace.
     const layoutCoreResolution = resolveAssemblyLayoutCoreOptions(options, userLayoutOptions);
+    const resolverDefaultFontSize = isPlainObject(options.resolverOptions) && Number(options.resolverOptions.defaultFontSize) > 0
+      ? Number(options.resolverOptions.defaultFontSize)
+      : 16;
+    let hookResolver = null;
+    if (styleKernelMode === STYLE_KERNEL_MODE_KERNEL) {
+      const kernelRulesBytes = normalizeStyleKernelRulesBytes(options.precompiledRules);
+      if (kernelRulesBytes === null) {
+        throw airAssemblyError(
+          AIR_ASSEMBLY_ERROR.CSS_TEXT_INVALID,
+          "createAir1RuntimeAssembly: options.styleKernelMode: 'kernel' requires options.precompiledRules as APR1 v1 bytes (decoded rule tables have no runtime encoder; pass the baked rules.apr1 bytes)",
+        );
+      }
+      const kernelBindingOptions = resolveStyleKernelBindingOptions(styleKernelOptions, layoutCoreResolution);
+      if (kernelBindingOptions === null) {
+        throw airAssemblyError(
+          AIR_ASSEMBLY_ERROR.INVALID_OPTIONS,
+          "createAir1RuntimeAssembly: options.styleKernelMode: 'kernel' requires a style kernel binding: a unified core advertising the STYLE capability (unifiedCore/layoutCore/core) or options.styleKernel (core/exports/memory/wasmBytes/wasmModule/bridge/adapter); no JS fallback is provided",
+        );
+      }
+      // Content / counter kernel gap (M250): the kernel emits no ContentInfo,
+      // so `getPseudoContent` delegates to the JS StyleResolver content path.
+      // The delegate resolver is built lazily on the first content lookup and
+      // never resolves rows for the assembly.
+      let contentDelegateResolver = null;
+      let contentDelegateError = null;
+      const ensureContentDelegateResolver = () => {
+        if (contentDelegateResolver !== null) return contentDelegateResolver;
+        if (contentDelegateError !== null) throw contentDelegateError;
+        try {
+          const delegate = new StyleResolver({ defaultFontSize: resolverDefaultFontSize });
+          delegate.setRules([...BASE_HIDE_RULES.map(cloneRule), ...compiled.rules]);
+          contentDelegateResolver = delegate;
+          return delegate;
+        } catch (err) {
+          contentDelegateError = err;
+          throw err;
+        }
+      };
+      const styleKernelContentDelegate = {
+        getPseudoContent(node, pseudoElement, opts) {
+          const delegate = ensureContentDelegateResolver();
+          const delegatedOptions = opts === undefined || opts === null
+            ? { viewport: resolvedViewport }
+            : opts;
+          return delegate.getPseudoContent(node, pseudoElement, delegatedOptions);
+        },
+      };
+      try {
+        kernelStyleFacade = createStyleKernelResolver({
+          ...kernelBindingOptions,
+          precompiledRules: kernelRulesBytes,
+          defaultFontSize: resolverDefaultFontSize,
+          contentDelegate: styleKernelContentDelegate,
+        });
+      } catch (err) {
+        const kernelErrorCode = err && err.code === STYLE_KERNEL_RESOLVER_ERROR.RULES_INVALID
+          ? AIR_ASSEMBLY_ERROR.CSS_TEXT_INVALID
+          : AIR_ASSEMBLY_ERROR.INVALID_OPTIONS;
+        throw airAssemblyError(
+          kernelErrorCode,
+          `createAir1RuntimeAssembly: kernel style mode failed to start the style kernel resolver: ${errorMessage(err)}`,
+          {
+            cause: err,
+            kernelCode: err && err.code !== undefined ? err.code : null,
+          },
+        );
+      }
+      styleResolver = createStyleKernelResolverView(kernelStyleFacade);
+      // Layout hooks / svg resources still read v1 80-word slots from
+      // `resolveNode` results; the view omits it so they take their
+      // fail-soft "unavailable" paths instead of reading v2 rows as v1.
+      hookResolver = createStyleKernelResolverView(kernelStyleFacade, { omit: ['resolveNode'] });
+    } else {
+      styleResolver = new StyleResolver({ defaultFontSize: resolverDefaultFontSize });
+      const resolverRules = [
+        ...BASE_HIDE_RULES.map(cloneRule),
+        ...compiled.rules,
+      ];
+      try {
+        styleResolver.setRules(resolverRules);
+        if (typeof styleResolver.setKeyframes === 'function' && Array.isArray(compiled.keyframes)) {
+          styleResolver.setKeyframes(compiled.keyframes);
+        }
+      } catch (err) {
+        throw airAssemblyError(
+          AIR_ASSEMBLY_ERROR.CSS_TEXT_INVALID,
+          `createAir1RuntimeAssembly: style rules rejected by resolver: ${errorMessage(err)}`,
+          { cause: err },
+        );
+      }
+      hookResolver = styleResolver;
+    }
+
+    layoutHooks = createResolverLayoutHooks(hookResolver, { viewport: initialViewport });
     const layoutEngineOptions = layoutCoreResolution.layoutEngineOptions;
     // Margin-auto may stay an engine-level default (it has no per-call suppression semantics);
     // pseudo hooks must not (see the note at createLayoutEngine below).
@@ -2629,7 +2867,7 @@ export function createAir1RuntimeAssembly(options = {}) {
     const bootSvgMap = svgWiringEffective
       ? createAssemblySvgResources({
         doc,
-        styleResolver,
+        styleResolver: hookResolver,
         texturePipeline,
         resourceMap: imageResources.active ? imageResources.resourceMap : options.resourceMap,
         decodeImage: typeof options.decodeImage === 'function'
@@ -3151,6 +3389,11 @@ export function createAir1RuntimeAssembly(options = {}) {
         { cause: err },
       );
     }
+    if (styleKernelMode === STYLE_KERNEL_MODE_KERNEL && runtime && typeof runtime.renderFrame === 'function') {
+      // Direct `handle.runtime.renderFrame()` callers hit the same fail-closed
+      // guard as `handle.renderFrame`.
+      runtime.renderFrame = () => { throw styleKernelRenderUnsupportedError(); };
+    }
 
     const viewportNow = () => {
       try {
@@ -3554,8 +3797,23 @@ export function createAir1RuntimeAssembly(options = {}) {
       ? fontPromise
       : Promise.all(readyParts).then(combineReadyParts);
 
+    // M260: kernel-mode frames would paint nothing: the runtime/render-plan
+    // consumers still read v1 80-word StyleRecord slots from `styleOf(node)`
+    // and the v2 render-plan path requires a consistent v1 record beside the
+    // v2 words (`v2WordsConsistentWithRecord`). Until the W3.5 render-plan/
+    // runtime v2 migration lands, kernel mode fails closed on the frame path
+    // instead of drawing an empty plan; style resolution (`handle.styleResolver`)
+    // and layout (`handle.runtime.ensureLayoutCurrent()` / `layoutEngine`) work.
+    function styleKernelRenderUnsupportedError() {
+      return airAssemblyError(
+        AIR_ASSEMBLY_ERROR.RUNTIME_FAILED,
+        "createAir1RuntimeAssembly: renderFrame is unavailable in styleKernelMode: 'kernel': the render plan still consumes v1 80-word StyleRecords from styleOf (W3.5 v2 migration pending), so a kernel-mode frame would draw nothing; use handle.styleResolver and handle.runtime.ensureLayoutCurrent() for style/layout until then",
+      );
+    }
+
     function renderFrame(timestamp) {
       if (disposed) return { rendered: false, reason: 'disposed' };
+      if (styleKernelMode === STYLE_KERNEL_MODE_KERNEL) throw styleKernelRenderUnsupportedError();
       // M1002 r2: new assembly frame generation bounds missing-entry refresh
       // resolves in deps.boxExtrasOf to one per node per frame.
       backdropExtrasCaches.frameGeneration = (backdropExtrasCaches.frameGeneration || 0) + 1;
@@ -3781,6 +4039,11 @@ export function createAir1RuntimeAssembly(options = {}) {
       } catch (_fontError) {
         // Best-effort teardown.
       }
+      if (kernelStyleFacade) {
+        const toDispose = kernelStyleFacade;
+        kernelStyleFacade = null;
+        try { toDispose.dispose(); } catch (_styleKernelDisposeError) { /* best-effort teardown */ }
+      }
       return { disposed: true, alreadyDisposed: false };
     }
 
@@ -3790,6 +4053,8 @@ export function createAir1RuntimeAssembly(options = {}) {
       root,
       runtime,
       styleResolver,
+      styleKernelMode,
+      styleKernelFacade: kernelStyleFacade,
       layoutEngine,
       fontEngine,
       shaper: fontEngine.shaper,
@@ -3913,6 +4178,11 @@ export function createAir1RuntimeAssembly(options = {}) {
       if (fontEngine && typeof fontEngine.dispose === 'function') fontEngine.dispose();
     } catch (_fontError) {
       // Best-effort rollback.
+    }
+    if (kernelStyleFacade) {
+      const toDispose = kernelStyleFacade;
+      kernelStyleFacade = null;
+      try { toDispose.dispose(); } catch (_styleKernelDisposeError) { /* best-effort rollback */ }
     }
     if (err instanceof AirAssemblyError) throw err;
     if (err && err.name === 'AirAssemblyError' && typeof err.code === 'string') throw err;
