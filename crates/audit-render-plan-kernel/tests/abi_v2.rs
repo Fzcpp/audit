@@ -1723,12 +1723,20 @@ fn clip_shapes_resolution_matches_js_rules() {
     }
 
     // Unsupported kinds / units / position kinds fail closed.
+    // A kind-5 row without inset lengths stays fail-closed under `abi-v8`
+    // too (the inset offsets are unset(0) -> unsupported); the abi-v8 slice
+    // resolves populated rect()/xywh() rows (tests/abi_v8.rs).
     let mut rect_kind = poly.clone();
     rect_kind.kind = 5;
     assert_eq!(resolve_ust1_clip_shape(&rect_kind), Err(RowResolveError::Unsupported));
-    let mut em_point = poly.clone();
-    em_point.points[0].x = len(3, 2.0);
-    assert_eq!(resolve_ust1_clip_shape(&em_point), Err(RowResolveError::Unsupported));
+    #[cfg(not(feature = "abi-v8"))]
+    {
+        // `em` lengths need the abi-v8 clip context; without it they fail
+        // closed as unsupported feature 4.
+        let mut em_point = poly.clone();
+        em_point.points[0].x = len(3, 2.0);
+        assert_eq!(resolve_ust1_clip_shape(&em_point), Err(RowResolveError::Unsupported));
+    }
     let mut unset_position = circle.clone();
     unset_position.position_x = unset_axis();
     assert_eq!(resolve_ust1_clip_shape(&unset_position), Err(RowResolveError::Unsupported));

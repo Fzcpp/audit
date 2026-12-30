@@ -1268,3 +1268,51 @@ pub extern "C" fn air_render_item_instance_range_ptr(handle: u32) -> *const u32 
 pub extern "C" fn air_render_item_instance_range_stride_u32() -> u32 {
     crate::s2i::ITEM_INSTANCE_RANGE_STRIDE_U32 as u32
 }
+
+// ---- Render ABI v8 GEOM-1 clip-path resolution slice (M390) ----
+//
+// Compiled only under Cargo feature `abi-v8 = ["abi-v7"]` (default off): the
+// v1 (43/46), abi-v2 (52/55), abi-v3 (55/58), abi-v4 (68/71), abi-v5 (73/76),
+// abi-v6 (77/80) and abi-v7 (80/83) artifacts stay unchanged; abi-v8 adds 2
+// exports (82 functions / 85 exports).
+
+/// Stage per-node clip reference box / border / padding insets rows (stride
+/// `CLIP_REFBOX_STRIDE_U32` = 16 u32 words; feature `abi-v8`). Each row is
+/// `[kind, borderBox x, y, w, h, border top/right/bottom/left, padding
+/// top/right/bottom/left, reserved x3]` with floats as f32 bit patterns and
+/// `kind` 0 = none (keep the clip row's stored `refBox`), 1 = border-box,
+/// 2 = padding-box, 3 = content-box, 4 = fill-box, 5 = stroke-box. `row_count`
+/// must be 0 (clear) or the staged node count; malformed rows fail closed with
+/// `STATUS_PROTOCOL_ERROR` (`clip-refbox-row-count-invalid` /
+/// `clip-refbox-invalid`) and leave the previous rows untouched.
+#[cfg(feature = "abi-v8")]
+#[no_mangle]
+pub unsafe extern "C" fn air_render_set_clip_refbox(
+    handle: u32,
+    ptr: *const u32,
+    row_count: u32,
+) -> u32 {
+    let row_count = row_count as usize;
+    if row_count > crate::session::MAX_NODES {
+        return STATUS_INVALID_ARGUMENT;
+    }
+    let words = match copy_u32_words(
+        ptr,
+        row_count * crate::CLIP_REFBOX_STRIDE_U32,
+        crate::session::MAX_NODES * crate::CLIP_REFBOX_STRIDE_U32,
+    ) {
+        Ok(v) => v,
+        Err(status) => return status,
+    };
+    match with_session(handle, |s| s.set_clip_refbox(&words)) {
+        Some(status) => status,
+        None => STATUS_INVALID_HANDLE,
+    }
+}
+
+/// Per-node clip reference box input row stride in u32 words (16).
+#[cfg(feature = "abi-v8")]
+#[no_mangle]
+pub extern "C" fn air_render_clip_refbox_stride_u32() -> u32 {
+    crate::side_tables::CLIP_REFBOX_STRIDE_U32 as u32
+}

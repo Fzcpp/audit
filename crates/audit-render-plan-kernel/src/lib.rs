@@ -152,6 +152,24 @@
 //! item rows, item matrices, the draw map and every non-expanded profile stay
 //! byte-identical. Item row stride stays 72 f32 and words 70/71 stay
 //! untouched. `air_render_abi_version` stays 3.
+//!
+//! Cargo feature `abi-v8 = ["abi-v7"]` (default off, M390 GEOM-1) adds the
+//! first clip-path resolution slice (82 functions / 85 exports with `abi-v8`
+//! on; the 43/46, 52/55, 55/58, 68/71, 73/76, 77/80 and 80/83 lower-profile
+//! surfaces stay unchanged): UST1 clipShapes kinds 5 (`rect()`) / 6
+//! (`xywh()`) resolve to the same `ResolvedClipShape::Inset` geometry as
+//! `inset()` with the CSS Shapes kind rules (rect clamps crossed edges to
+//! zero extent, xywh fails closed on a negative extent); clip length units
+//! em(3) / rem(4) / vw(5) / vh(6) / ch(9) resolve through the element font
+//! size (style words 75/76), the session root font size
+//! (`air_render_set_context`) and the session viewport
+//! (`air_render_set_viewport`); and the per-node clip reference box /
+//! border / padding insets staged through `air_render_set_clip_refbox`
+//! (stride 16 u32 words, `air_render_clip_refbox_stride_u32`) replace the
+//! row's stored `refBox` for the border-box / padding-box / content-box
+//! reference boxes (fill-box / stroke-box keep failing closed as feature 4).
+//! Item row stride stays 72 f32, words 70/71 stay untouched, and
+//! `air_render_abi_version` stays 3.
 
 pub mod core_embed;
 pub mod gradient;
@@ -192,6 +210,11 @@ pub const BATCH_STRIDE_U32: usize = 8;
 /// instanceCount]`; feature `abi-v7`).
 #[cfg(feature = "abi-v7")]
 pub const ITEM_INSTANCE_RANGE_STRIDE_U32: usize = crate::s2i::ITEM_INSTANCE_RANGE_STRIDE_U32;
+/// Per-node clip reference box / insets input row stride in u32 words
+/// (feature `abi-v8`): `[kind, borderBox x/y/w/h, border insets t/r/b/l,
+/// padding insets t/r/b/l, reserved x3]`.
+#[cfg(feature = "abi-v8")]
+pub const CLIP_REFBOX_STRIDE_U32: usize = crate::side_tables::CLIP_REFBOX_STRIDE_U32;
 
 /// Input node row stride in u32 words (48 B).
 pub const NODE_STRIDE_U32: usize = 12;

@@ -3356,3 +3356,167 @@ committed, no new wasm dist added): **404,238 B**, 0 imports, 83 exports
 `91007aaad79b33d2a77d1583b7e801b7698c7ee8ad6ec432b3774f012309f7ae`, built
 with `--offline --locked --release --target wasm32-unknown-unknown --features
 abi-v7` from this tree.
+
+## ABI v8 — GEOM-1 clip-path resolution slice (Cargo feature `abi-v8`, M390)
+
+Compiled only under Cargo feature `abi-v8 = ["abi-v7"]` (default off). The
+v1 (43/46), abi-v2 (52/55), abi-v3 (55/58), abi-v4 (68/71), abi-v5 (73/76),
+abi-v6 (77/80) and abi-v7 (80/83) artifacts stay unchanged in behavior;
+`abi-v8` adds 2 exports (82 functions / 85 exports). Item row stride stays 72
+f32, words 70/71 stay untouched, the 44-float instance stride is unchanged and
+`air_render_abi_version` stays 3.
+
+This is the first Rust clip-path resolution slice of the M352 GEOM-1 plan: the
+kernel now resolves the `rect()` / `xywh()` clip kinds, resolves `em` / `rem` /
+`vw` / `vh` / `ch` clip lengths through the element font size / root font size
+/ viewport context, and accepts a per-node clip reference box / border /
+padding insets input so `padding-box` and `content-box` reference boxes no
+longer depend on the clip row's stored (emitter-default viewport) `refBox`.
+
+### New exports (2)
+
+| Export | Signature | Contract |
+| --- | --- | --- |
+| `air_render_set_clip_refbox` | `(handle: u32, ptr: *const u32, row_count: u32) -> u32` | Stage per-node clip reference box / border / padding insets rows (stride 16 u32 words). `row_count` must be 0 (clear) or the staged node count; rows are validated atomically and a failure leaves the previous rows untouched. |
+| `air_render_clip_refbox_stride_u32` | `() -> u32` | Row stride = 16 u32 words (64 B). |
+
+#### Clip reference box input row (stride 16 u32 words)
+
+| Word | Field | Meaning |
+| --- | --- | --- |
+| 0 | `kind` | `0` none (keep the clip row's stored `refBox`), `1` border-box, `2` padding-box, `3` content-box, `4` fill-box, `5` stroke-box |
+| 1..4 | `borderBox x, y, w, h` | Element border box (f32 bit patterns, layout px) |
+| 5..8 | `border top, right, bottom, left` | Border insets (f32 bit patterns, px) |
+| 9..12 | `padding top, right, bottom, left` | Padding insets (f32 bit patterns, px) |
+| 13..15 | reserved | Must be 0 |
+
+Rows are indexed by node row index (same indexing as the `abi-v4` blend rows),
+one row per node row in the staged tree. Staging validation (and a build-time
+re-validation) rejects:
+
+- non-stride-aligned tables or a row count other than 0 / node count →
+  `clip-refbox-row-count-invalid` (`STATUS_PROTOCOL_ERROR`);
+- `kind > 5`, a non-zero reserved word or any non-finite float word →
+  `clip-refbox-invalid` (`STATUS_PROTOCOL_ERROR`);
+- at build time, `kind` 4 / 5 (fill-box / stroke-box) fail closed as
+  unsupported feature `4` (`FEATURE_CLIP_SHAPE_TABLE`) on the clipped node
+  (JS `resolveReferenceBox` returns null for both);
+- at build time, a computed reference box with a non-positive extent fails
+  closed as protocol `clip-shape-invalid` (JS `insetBox` returns null).
+
+Effective reference box computation mirrors JS `resolveReferenceBox` +
+`insetSide`/`insetBox`: border-box = staged box; padding-box = border box
+inset by the border insets; content-box = border box inset by border +
+padding insets; negative insets clamp to 0. A `kind` 0 row (or an absent /
+empty table) keeps the clip row's stored `refBox` exactly like `abi-v2`.
+
+### `rect()` / `xywh()` clip kinds (UST1 clipShapes kinds 5 / 6)
+
+`resolve_ust1_clip_shape` now accepts UST1 clipShapes kinds `5` (`rect()`) and
+`6` (`xywh()`) in addition to polygon(1) / inset(2) / circle(3) / ellipse(4).
+Both reuse the `inset` fields (`insetTop/Right/Bottom/Left` + `round` lists)
+and emit the same `ResolvedClipShape::Inset` geometry with the CSS Shapes kind
+rules from the JS oracle (`convertResolvedInset`):
+
+- `rect` (5): the canonical `rect(top right bottom left)` inset offsets; when
+  the resolved `right` exceeds `refBox.w - left` it clamps to `refBox.w -
+  left`, and `bottom` clamps to `refBox.h - top` (crossed edges become zero
+  extent; CSS `right = max(right, left)`).
+- `xywh` (6): the canonical synthesized inset offsets; a negative resolved
+  extent (`w - left - right < 0` or `h - top - bottom < 0`) fails closed as
+  protocol `clip-shape-invalid` (JS returns null); a zero extent stays a valid
+  zero-size inset.
+- `round` radii resolve exactly like `inset()` (per-axis percentages,
+  negative clamp to 0, global corner-overlap scaling against the resolved
+  inset extent).
+
+### Clip length units (em / rem / vw / vh / ch)
+
+Under `abi-v8`, clip lengths (polygon points, inset offsets, round radii,
+circle/ellipse radii and positions) resolve units `3` em / `4` rem / `5` vw /
+`6` vh / `9` ch through the clip context:
+
+| Unit | Resolution |
+| --- | --- |
+| 3 `em` | `value * element font size` (style words 75/76; default 16 px) |
+| 4 `rem` | `value * session root font size` (`air_render_set_context`; default 16 px) |
+| 5 `vw` | `value / 100 * viewport width` (`air_render_set_viewport`) |
+| 6 `vh` | `value / 100 * viewport height` |
+| 9 `ch` | `value * 0.5 * element font size` (JS `resolveChBase` fallback when no measured ch advance exists) |
+
+Units `0` unset and `7` autoKeyword stay fail-closed as unsupported feature
+`4` (`auto` is rejected by the canonical clip parser; `rect()` auto edges are
+normalized to 0px / 100% at parse time), and unknown unit codes fail closed
+as protocol `clip-shape-invalid`. `px`(1), `%`(2) and `linear`(8) keep their
+existing `abi-v2` semantics.
+
+### Export surface / embedding under `abi-v8`
+
+`core_embed::EXPORT_FUNCTION_COUNT` = 82, `WASM_EXPORT_COUNT` = 85,
+`EXPORT_FUNCTION_NAMES` / `export_symbols()` include the 2 new names sorted;
+cfg splits are 43/46 (default), 52/55 (`abi-v2` only), 55/58 (`abi-v3`
+without `abi-v4`), 68/71 (`abi-v4` without `abi-v5`), 73/76 (`abi-v5`
+without `abi-v6`), 77/80 (`abi-v6` without `abi-v7`), 80/83 (`abi-v7`
+without `abi-v8`), 82/85 (`abi-v8`). `crates/audit-core` is NOT touched by
+M390: enabling `audit-render-plan-kernel/abi-v8` in a core profile and
+updating the pinned core export tables / dist-v2..v4 rebuild is a follow-up.
+
+### Build / test (M390)
+
+```bash
+cargo test --offline --locked --manifest-path crates/audit-render-plan-kernel/Cargo.toml
+cargo test --offline --locked --features abi-v2 --manifest-path crates/audit-render-plan-kernel/Cargo.toml
+cargo test --offline --locked --features abi-v3 --manifest-path crates/audit-render-plan-kernel/Cargo.toml
+cargo test --offline --locked --features abi-v4 --manifest-path crates/audit-render-plan-kernel/Cargo.toml
+cargo test --offline --locked --features abi-v5 --manifest-path crates/audit-render-plan-kernel/Cargo.toml
+cargo test --offline --locked --features abi-v6 --manifest-path crates/audit-render-plan-kernel/Cargo.toml
+cargo test --offline --locked --features abi-v7 --manifest-path crates/audit-render-plan-kernel/Cargo.toml
+cargo test --offline --locked --features abi-v8 --manifest-path crates/audit-render-plan-kernel/Cargo.toml
+cargo build --offline --locked --release --target wasm32-unknown-unknown --features abi-v8 \
+  --manifest-path crates/audit-render-plan-kernel/Cargo.toml
+mkdir -p out/abi-v8 && cp crates/audit-render-plan-kernel/target/wasm32-unknown-unknown/release/audit_render_plan_kernel.wasm out/abi-v8/
+node --test test/air-render-plan-kernel/abi-v8-clip-geom.test.mjs
+```
+
+M390 coverage: Rust `tests/abi_v8.rs` (6 tests): export surface / stride
+probes; rect()/xywh() clamp + negative-extent rules and round scaling; em /
+rem / vw / vh / ch units through the clip context (plus the context-free
+default entry point and autoKeyword / unset / unknown-unit fail-closed);
+refbox row decoding for border-box / padding-box / content-box, negative
+inset clamp, fill-box / stroke-box fail-closed, malformed rows and staging
+validation; end-to-end staging + build resolving a padding-box clip and a
+kind-0 fallback to the row's stored refBox; clip-table payload parity against
+`ClipTableBuilder` for rect()/xywh() + em units. JS
+`test/air-render-plan-kernel/abi-v8-clip-geom.test.mjs` (6 tests, skips unless
+`out/abi-v8/audit_render_plan_kernel.wasm` is built): 85/82 export surface +
+stride 16 + 0 imports; rect() / xywh() parity against
+`resolveClipPathForBox(parseBasicClipPath(...))` and `ClipShapeTableBuilder`;
+em/rem/vw/vh/ch polygon + circle parity; padding-box / content-box parity
+against JS `referenceInsets`; fail-closed parity for negative xywh extents,
+fill-box / stroke-box refboxes and staging validation. `helpers.mjs`
+`runKernelTables` gains `options.clipRefboxRows` staging. Pre-existing base
+failure (unchanged by M390): `tests/abi_v2.rs`
+`js_encoded_ust1_fixture_decodes_and_resolves` / JS UST1 fixture pin fail at
+the base commit `923f22e0` with `ust1-non-canonical-field-mask`.
+
+### Provenance (M390, 2026-12-30)
+
+Committed feature-off `dist/audit_render_plan_kernel.wasm` rebuilt from this
+tree: **165,900 B**, sha256
+`04243b9de73745751268a7887529bc1f71748db6e37396010b5c68f45a77dd0c`, 0
+imports, 46 exports (43 functions + `memory` / `__data_end` / `__heap_base`);
+two fresh empty `CARGO_TARGET_DIR` offline `--locked` release rebuilds were
+byte-identical (same sha256). The pre-M390 committed artifact was 165,900 B,
+sha256 `b85dbaa23978dc95286642cee26b04381ff39ae88cef74edba9f77df2bf32a85`
+(a base `923f22e0` rebuild in this environment gives
+`21f41a0a4ea193800364e80eedfd0a7dca133415f913d132c0067bb43176c78e`, so the
+byte difference is the always-compiled clip-context refactor + toolchain
+provenance, not a behavior change; every lower-profile test suite passes).
+Size / sha are provenance only — no exact pin is asserted by tests (M429
+policy). The `abi-v8` feature-on artifact built for the JS suite (not
+committed, no new wasm dist added): **409,346 B**, 0 imports, 85 exports (82
+functions), sha256
+`f200c55d0e268d8ce7b796049755fd840de8fdf62aab9bfbdcf5d6b2941382de`, built
+with `--offline --locked --release --target wasm32-unknown-unknown --features
+abi-v8` from this tree; a fresh empty `CARGO_TARGET_DIR` rebuild is
+byte-identical (same sha256).
