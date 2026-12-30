@@ -317,7 +317,7 @@ test('M186 AIR1 prewarm fails closed with structured stage/code/log lines and fa
   assert.match(logs[0], BOOT_FAILED_RE);
   assert.equal(logs[0].includes('boot prewarm ok'), false);
 
-  // Plain fails, .wasm.br twin succeeds and validates the 175-export ABI v3 profile.
+  // Plain fails, .wasm.br twin succeeds and validates the 178-export ABI v3 profile.
   const coreExports = makeFakeExports(wxWasmLoaderModule.AUDIT_CORE_EXPORTS);
   const brCalls = [];
   const brResult = await engineEntryModule.bootWxAuditEngine({
@@ -538,8 +538,13 @@ test('M1491 real engine bundle launcher: loads audit-engine + audit-wasm, prewar
     ]) {
       assert.ok(a >= 0 && b >= 0 && a < b, `order violation: ${label} (${a} vs ${b})`);
     }
-    assert.equal(sandbox[ENGINE_BUNDLE_GLOBAL_KEY], sandbox.module.exports);
+    // M359: the engine bundle attach shim targets GameGlobal only (no globalThis fallback).
     assert.equal(sandbox.GameGlobal[ENGINE_BUNDLE_GLOBAL_KEY], sandbox.module.exports, 'engine namespace must attach at GameGlobal (M341 launcher lookup slot)');
+    assert.equal(
+      Object.prototype.hasOwnProperty.call(sandbox, ENGINE_BUNDLE_GLOBAL_KEY),
+      false,
+      'engine bundle must not attach to the vm global when GameGlobal is the target',
+    );
     // Prewarm + AIR1 shaper attempt + probe all instantiate the canonical subpackage wasm paths.
     assert.ok(state.wasmCalls.includes(WX_ENTRY_AUDIT_CORE_WASM_PATHS.core));
     assert.equal(

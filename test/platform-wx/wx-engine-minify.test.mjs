@@ -611,7 +611,8 @@ test('M475 vm parity: minified real bundle exports match unminified bundle and r
   assert.equal(miniExports.wxAirBoot.createWxAirBoot, miniExports.createWxAirBoot);
   assert.equal(miniExports.wxWasmLoader.instantiateWxWasm, miniExports.instantiateWxWasm);
   assert.equal(miniExports.WASM_EXPORT_PROFILES['audit-core'].expectedExportCount, miniExports.AUDIT_CORE_EXPORTS.length);
-  assert.equal(miniExports.AUDIT_CORE_REQUIRED_EXPORTS.length, 173);
+  // M349: the 3 style content-info exports are required -> 176 required / 178 allowed.
+  assert.equal(miniExports.AUDIT_CORE_REQUIRED_EXPORTS.length, 176);
   assert.equal(miniExports.WASM_EXPORT_PROFILES['audit-layout-kernel'], undefined);
   assert.equal(miniExports.WASM_EXPORT_PROFILES['audit-font-shaper'], undefined);
   // Real calls on the minified bundle (not read-only imports): path guard + profile table work.

@@ -22,6 +22,7 @@ import {
   ENGINE_BUNDLE_PACKAGE_PATH,
   ENGINE_BUNDLE_SCHEMA_VERSION,
   ENGINE_BUNDLE_SUBPACKAGE_ROOT,
+  EngineBundleError,
   bundleEngine,
 } from '../../tools/wx-build/engine-bundle.mjs';
 import {
@@ -244,15 +245,13 @@ function writeSemanticFixture(root) {
       'export const arrowExpr = (x) => x?.v ?? 9;',
       "export function scopeTempParam(x = (null ?? 'param-default')) { return x; }",
       'export function optionalCatch() { let hit = false; try { throw new Error("boom"); } catch { hit = true; } return hit; }',
-      'export const bigNeg = -9223372036854775808n;',
-      'export const bigPos = 9223372036854775807n;',
       "export default { name: 'default-main' };",
       '',
     ].join('\n'),
   });
 }
 
-test('M425 bundle: synthetic module graph downgrades ??/?./catch/bigint, is deterministic, ES2018-clean and semantically equivalent in a vm sandbox', () => {
+test('M425 bundle: synthetic module graph downgrades ??/?./catch, is deterministic, ES2018-clean and semantically equivalent in a vm sandbox', () => {
   withTempDir('audit-wx-engine-bundle-', (tmp) => {
     writeSemanticFixture(tmp);
     const first = bundleEngine({ cwd: tmp, entry: 'engine/main.mjs' });
@@ -281,7 +280,9 @@ test('M425 bundle: synthetic module graph downgrades ??/?./catch/bigint, is dete
     assert.ok(first.downgrades.nullishCoalescing > 0);
     assert.ok(first.downgrades.optionalChaining > 0);
     assert.ok(first.downgrades.optionalCatchBinding > 0);
-    assert.equal(first.downgrades.bigintLiteral, 2);
+    // M359: BigInt literals are rejected fail-closed (no BigInt(...) lowering is
+    // ever emitted); a BigInt-free fixture must report zero bigint downgrades.
+    assert.equal(first.downgrades.bigintLiteral, 0);
     assert.ok(first.modules.some((m) => m.downgrades.nullishCoalescing > 0));
     assert.ok(first.modules.some((m) => m.downgrades.optionalChaining > 0));
 
@@ -336,11 +337,8 @@ test('M425 bundle: synthetic module graph downgrades ??/?./catch/bigint, is dete
     assert.equal(ex.arrowExpr(null), 9);
     assert.equal(ex.arrowExpr({ v: 3 }), 3);
 
-    // ES2019 optional catch binding / ES2020 BigInt literal 语法降级（语义保留）。
+    // ES2019 optional catch binding 语法降级（语义保留）；BigInt 字面量按 M359 fail-closed 拒绝。
     assert.equal(ex.optionalCatch(), true);
-    assert.equal(typeof ex.bigNeg, 'bigint');
-    assert.equal(String(ex.bigNeg), '-9223372036854775808');
-    assert.equal(String(ex.bigPos), '9223372036854775807');
 
     // ESM 语义：默认/命名/命名空间导入、export * / export * as / re-export、循环依赖、重复依赖共享单实例。
     assert.equal(ex.def, 'default-value');
@@ -357,6 +355,22 @@ test('M425 bundle: synthetic module graph downgrades ??/?./catch/bigint, is dete
     assert.equal(ex.bump(), 1);
     assert.equal(ex.callCount(), 1, 'repeated imports must share one module instance');
     assert.equal(ex.method(), 'good-this');
+  });
+});
+
+test('M359 bundle: BigInt literals fail closed with WX_BUILD_ENGINE_UNSUPPORTED_SYNTAX (no BigInt(...) lowering is emitted)', () => {
+  withTempDir('audit-wx-engine-bigint-', (tmp) => {
+    writeFiles(tmp, {
+      'engine/main.mjs': 'export const bigNeg = -9223372036854775808n;\nexport const bigPos = 9223372036854775807n;\n',
+    });
+    assert.throws(
+      () => bundleEngine({ cwd: tmp, entry: 'engine/main.mjs' }),
+      (e) => e instanceof EngineBundleError
+        && e.code === 'WX_BUILD_ENGINE_UNSUPPORTED_SYNTAX'
+        && e.file === 'engine/main.mjs'
+        && /BigInt literal is not supported/.test(e.message),
+      'BigInt literal must fail closed with WX_BUILD_ENGINE_UNSUPPORTED_SYNTAX on engine/main.mjs',
+    );
   });
 });
 
@@ -451,7 +465,7 @@ test('M1491 bundle: cyclic ESM imports use late bindings (no TDZ snapshot at fac
   });
 });
 
-test('M1491 bundle: attachGlobalKey exposes the export namespace on globalThis/GameGlobal; default output stays byte-identical', () => {
+test('M1491/M359 bundle: attachGlobalKey exposes the export namespace on GameGlobal (no globalThis fallback); default output stays byte-identical', () => {
   withTempDir('audit-wx-engine-global-', (tmp) => {
     writeSimpleEngine(tmp);
     const plain = bundleEngine({ cwd: tmp, entry: 'engine/main.mjs' });
@@ -464,19 +478,32 @@ test('M1491 bundle: attachGlobalKey exposes the export namespace on globalThis/G
     assert.equal(attached.attachGlobalKey, ENGINE_BUNDLE_GLOBAL_KEY);
     assert.equal(plain.code.includes(ENGINE_BUNDLE_GLOBAL_KEY), false);
     assert.equal(attached.code.includes(ENGINE_BUNDLE_GLOBAL_KEY), true);
+    // M359: the attach shim targets GameGlobal only; it must not reference globalThis.
+    assert.equal(attached.code.includes('globalThis'), false, 'attach shim must not reference globalThis');
     assert.notEqual(attached.sha256, plain.sha256);
     assert.throws(() => bundleEngine({ cwd: tmp, entry: 'engine/main.mjs', attachGlobalKey: 'bad key' }), TypeError);
     assert.throws(() => bundleEngine({ cwd: tmp, entry: 'engine/main.mjs', attachGlobalKey: 42 }), TypeError);
     assert.throws(() => bundleEngine({ cwd: tmp, entry: 'engine/main.mjs', pruneBarrelExports: 'yes' }), TypeError);
 
-    const { sandbox, exports: ex } = loadBundleInLockedVm(attached.code);
-    assert.equal(ex.label, 'fallback');
-    assert.equal(sandbox[ENGINE_BUNDLE_GLOBAL_KEY], ex, 'global slot must reference the module export namespace');
-
-    // GameGlobal slot wins when present (WeChat game context).
+    // M359: the attach shim writes only GameGlobal (no globalThis fallback).
     const gameGlobal = {};
-    const withGG = loadBundleInLockedVm(attached.code, { GameGlobal: gameGlobal });
-    assert.equal(gameGlobal[ENGINE_BUNDLE_GLOBAL_KEY], withGG.exports);
+    const { sandbox, exports: ex } = loadBundleInLockedVm(attached.code, { GameGlobal: gameGlobal });
+    assert.equal(ex.label, 'fallback');
+    assert.equal(gameGlobal[ENGINE_BUNDLE_GLOBAL_KEY], ex, 'GameGlobal slot must reference the module export namespace');
+    assert.equal(
+      Object.prototype.hasOwnProperty.call(sandbox, ENGINE_BUNDLE_GLOBAL_KEY),
+      false,
+      'bundle must not attach to the vm global when GameGlobal is the target',
+    );
+
+    // Without GameGlobal (non-wx host) the bundle still executes and only exposes module.exports.
+    const noGameGlobal = loadBundleInLockedVm(attached.code);
+    assert.equal(noGameGlobal.exports.label, 'fallback');
+    assert.equal(
+      Object.prototype.hasOwnProperty.call(noGameGlobal.sandbox, ENGINE_BUNDLE_GLOBAL_KEY),
+      false,
+      'no globalThis fallback attach may exist',
+    );
   });
 });
 
@@ -589,8 +616,15 @@ test('M1491/M232/M256/M355 real engine bundle: AIR1 export surface, 113-module p
   assert.equal(/new\s+Function\s*\(/.test(bundle.code), false);
   assert.equal(bundle.code.includes('require("node:'), false);
 
-  const { sandbox, exports: ex } = loadBundleInLockedVm(bundle.code);
-  assert.equal(sandbox[ENGINE_BUNDLE_GLOBAL_KEY], ex);
+  // M359: the attach shim targets GameGlobal only (no globalThis fallback).
+  const gameGlobal = {};
+  const { sandbox, exports: ex } = loadBundleInLockedVm(bundle.code, { GameGlobal: gameGlobal });
+  assert.equal(gameGlobal[ENGINE_BUNDLE_GLOBAL_KEY], ex, 'GameGlobal slot must reference the module export namespace');
+  assert.equal(
+    Object.prototype.hasOwnProperty.call(sandbox, ENGINE_BUNDLE_GLOBAL_KEY),
+    false,
+    'real engine bundle must not attach to the vm global when GameGlobal is the target',
+  );
   for (const name of [
     'createWxEntry',
     'createWxAirBoot',
