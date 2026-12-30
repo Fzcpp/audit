@@ -24,7 +24,8 @@ abi-v3 = ["abi-v2"]
 # tabular-nums run measurement) as 5 additive `air_layout_text_*` exports in
 # `src/text_layout.rs`. Implies abi-v2 (pipeline advance semantics); default off
 # so the committed default 34/37 artifact and the abi-v2/abi-v3 surfaces stay
-# unchanged. Not wired into `core_embed` (unified core rebuild is a later mission).
+# unchanged. Wired into `core_embed` by M396 (core ABI v5: 45 / 49 layout
+# functions when combined with abi-v2 / abi-v3).
 text-layout-v1 = ["abi-v2"]
 
 [lib]

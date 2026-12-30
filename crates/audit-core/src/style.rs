@@ -1,7 +1,9 @@
 //! Style namespace (`air_style_*`, 15 exports by default and under
 //! `abi-v2`; 20 under Cargo feature `abi-v3` and `abi-v4`, which also enables
 //! the style kernel's `content-info` feature: 17 abi-v3 + 3
-//! `air_style_content_*` exports) linked from `audit-style-kernel` as an
+//! `air_style_content_*` exports; 28 under Cargo feature `abi-v5`, which also
+//! enables the style kernel's `selector-parse` feature: 20 + 8
+//! `air_style_selector_*` exports) linked from `audit-style-kernel` as an
 //! `rlib` dependency.
 //!
 //! Export contract source: `crates/audit-style-kernel/src/abi.rs` (standalone
@@ -50,7 +52,7 @@ pub const EXPORT_NAMES: &[&str] = &[
 /// `air_style_content_ptr` (SCT1 table accessors; the trio is a tolerated
 /// optional additive group in the v3 strict gates, see ABI.md §11.12, and
 /// required in the exact v4 surface).
-#[cfg(feature = "abi-v3")]
+#[cfg(all(feature = "abi-v3", not(feature = "abi-v5")))]
 pub const EXPORT_NAMES: &[&str] = &[
     "air_style_abi_version",
     "air_style_content_count",
@@ -73,6 +75,48 @@ pub const EXPORT_NAMES: &[&str] = &[
     "air_style_side_row_count",
     "air_style_styles_ptr",
 ];
+
+/// The 28 `air_style_*` exports under core ABI v5: the 20 v4 exports plus
+/// the 8 M392 `selector-parse` VNODE-1a parser exports
+/// (`air_style_selector_abi_version`, `air_style_selector_parse`,
+/// `air_style_selector_program_ptr` / `_len`, `air_style_selector_error_code`
+/// / `_position` / `_message_ptr` / `_message_len`).
+#[cfg(feature = "abi-v5")]
+pub const EXPORT_NAMES: &[&str] = &[
+    "air_style_abi_version",
+    "air_style_content_count",
+    "air_style_content_len",
+    "air_style_content_ptr",
+    "air_style_errors_ptr",
+    "air_style_input_ensure",
+    "air_style_input_ptr",
+    "air_style_node_count",
+    "air_style_publish_segments",
+    "air_style_recomputed_count",
+    "air_style_register_rules",
+    "air_style_resolve",
+    "air_style_segment_id",
+    "air_style_selector_abi_version",
+    "air_style_selector_error_code",
+    "air_style_selector_error_message_len",
+    "air_style_selector_error_message_ptr",
+    "air_style_selector_error_position",
+    "air_style_selector_parse",
+    "air_style_selector_program_len",
+    "air_style_selector_program_ptr",
+    "air_style_session_free",
+    "air_style_session_new",
+    "air_style_set_tree",
+    "air_style_side_bytes_len",
+    "air_style_side_bytes_ptr",
+    "air_style_side_row_count",
+    "air_style_styles_ptr",
+];
+
+/// Core ABI v5 feature capability bit for the 8 additive `air_style_selector_*`
+/// exports (bit 19, `CAP_STYLE_SELECTOR_PARSE` 0x80000).
+#[cfg(feature = "abi-v5")]
+pub const SELECTOR_PARSE_CAPABILITY_BIT: u32 = crate::CAP_STYLE_SELECTOR_PARSE;
 
 /// Retain every `air_style_*` C ABI export in the unified core artifact.
 ///

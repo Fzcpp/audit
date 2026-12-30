@@ -1,5 +1,7 @@
 //! Layout namespace (`air_layout_*`, 34 exports by default; 40 under Cargo
-//! feature `abi-v2`; 44 under Cargo feature `abi-v3` and `abi-v4`) linked
+//! feature `abi-v2`; 44 under Cargo feature `abi-v3` and `abi-v4`; 49 under
+//! Cargo feature `abi-v5`, which also enables the layout kernel's
+//! `text-layout-v1` feature: 44 + 5 `air_layout_text_*` exports) linked
 //! from `audit-layout-kernel` as an `rlib` dependency.
 //!
 //! Export contract source: `crates/audit-layout-kernel/src/v2_abi.rs`
@@ -105,7 +107,7 @@ pub const EXPORT_NAMES: &[&str] = &[
 /// `air_layout_set_tree_from_segments` /
 /// `air_layout_set_side_tables_ust1_from_segment` and M247 producers
 /// `air_layout_publish_segments` / `air_layout_segment_id`).
-#[cfg(feature = "abi-v3")]
+#[cfg(all(feature = "abi-v3", not(feature = "abi-v5")))]
 pub const EXPORT_NAMES: &[&str] = &[
     "air_layout_abi_version",
     "air_layout_apply_delta",
@@ -153,12 +155,75 @@ pub const EXPORT_NAMES: &[&str] = &[
     "air_layout_touched_stride",
 ];
 
+/// The 49 `air_layout_*` exports under core ABI v5: the 44 v3 exports plus
+/// the 5 M389 `text-layout-v1` text-layout exports
+/// (`air_layout_text_abi_version`, `air_layout_text_cluster_boundaries`,
+/// `air_layout_text_break_opportunities`, `air_layout_text_kinsoku_intervals`,
+/// `air_layout_text_measure`).
+#[cfg(feature = "abi-v5")]
+pub const EXPORT_NAMES: &[&str] = &[
+    "air_layout_abi_version",
+    "air_layout_apply_delta",
+    "air_layout_clip_count",
+    "air_layout_clip_ptr",
+    "air_layout_glyphs_count",
+    "air_layout_glyphs_ptr",
+    "air_layout_glyphs_stride",
+    "air_layout_input_capacity",
+    "air_layout_input_ensure_capacity",
+    "air_layout_input_ptr",
+    "air_layout_lines_count",
+    "air_layout_lines_ptr",
+    "air_layout_lines_stride",
+    "air_layout_output_count",
+    "air_layout_output_ptr",
+    "air_layout_output_stride",
+    "air_layout_pseudo_count",
+    "air_layout_pseudo_ptr",
+    "air_layout_publish_segments",
+    "air_layout_register_font_asset",
+    "air_layout_relayout",
+    "air_layout_relayout_viewport",
+    "air_layout_segment_id",
+    "air_layout_session_free",
+    "air_layout_session_new",
+    "air_layout_set_clip_shapes",
+    "air_layout_set_pseudo_specs",
+    "air_layout_set_side_tables",
+    "air_layout_set_side_tables_ust1_from_segment",
+    "air_layout_set_text_options",
+    "air_layout_set_tree",
+    "air_layout_set_tree_flat_styles",
+    "air_layout_set_tree_from_segments",
+    "air_layout_stage_text_run",
+    "air_layout_sticky_count",
+    "air_layout_sticky_ptr",
+    "air_layout_text_abi_version",
+    "air_layout_text_break_opportunities",
+    "air_layout_text_cluster_boundaries",
+    "air_layout_text_kinsoku_intervals",
+    "air_layout_text_measure",
+    "air_layout_text_out_len",
+    "air_layout_text_out_ptr",
+    "air_layout_touched_count",
+    "air_layout_touched_ptr",
+    "air_layout_touched_range_count",
+    "air_layout_touched_range_stride",
+    "air_layout_touched_ranges_ptr",
+    "air_layout_touched_stride",
+];
+
+/// Core ABI v5 feature capability bit for the 5 additive `air_layout_text_*`
+/// exports (bit 18, `CAP_LAYOUT_TEXT` 0x40000).
+#[cfg(feature = "abi-v5")]
+pub const TEXT_CAPABILITY_BIT: u32 = crate::CAP_LAYOUT_TEXT;
+
 /// Retain every active `air_layout_*` C ABI export in the unified core
 /// artifact.
 ///
 /// Delegates to [`core_embed::force_link`]; returns the number of non-null
 /// retained symbols (`34` by default, `40` under feature `abi-v2`, `44` under
-/// feature `abi-v3`).
+/// feature `abi-v3`, `49` under feature `abi-v5`).
 pub fn force_link() -> usize {
     core_embed::force_link()
 }

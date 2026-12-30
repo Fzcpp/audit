@@ -145,6 +145,43 @@ the v1/v2/v3 builds (`112` exports / ABI 1 / `0x7e`, `159` exports / ABI 2 /
   `dist-v4/audit_core.wasm.br` and `dist-v4/wasm-core-pack.manifest.json`).
   The full v4 contract is ABI.md §12.
 
+## Core ABI v5 (Cargo feature `abi-v5`, default off; M396)
+
+The `abi-v5` Cargo feature (implies `abi-v4`; enables
+`audit-render-plan-kernel/abi-v8`, `audit-layout-kernel/text-layout-v1`,
+`audit-style-kernel/selector-parse`, `audit-svg-kernel/svg-query` and
+`audit-font-shaper/atlas-plan`) aggregates every default-off kernel feature
+slice into one exact profile without changing the v1/v2/v3/v4 builds (`112`
+exports / ABI 1 / `0x7e`, `159` exports / ABI 2 / `0xffe`, `178` exports /
+ABI 3 / `0x1ffe`, `196` exports / ABI 4 / `0x7ffe`):
+
+- `air_core_abi_version() -> u32` — returns `5`.
+- `air_core_capabilities() -> u32` — returns `0x3ffffe` (bits 1..21):
+  - v1/v2/v3/v4 bits as above, plus bit 15 `CAP_RENDER_S2F_CONTEXT 0x8000`
+    (4 S2f render abi-v6 exports), bit 16 `CAP_RENDER_S2I_INSTANCE_RANGE
+    0x10000` (3 S2i Stage B render abi-v7 exports), bit 17
+    `CAP_RENDER_GEOM_CLIP 0x20000` (2 GEOM-1 render abi-v8 exports), bit 18
+    `CAP_LAYOUT_TEXT 0x40000` (5 layout text-layout-v1 exports), bit 19
+    `CAP_STYLE_SELECTOR_PARSE 0x80000` (8 style selector-parse exports), bit
+    20 `CAP_SVG_QUERY 0x100000` (6 SVG svg-query exports) and bit 21
+    `CAP_FONT_ATLAS_PLAN 0x200000` (3 font-shaper atlas-plan exports)
+  - bit 0 and bits 22..31 reserved (must be 0); known mask `0x3ffffe`
+    (`KNOWN_CAPABILITIES`), namespace mask stays `0x71e`
+- 0 imports, one shared `memory`; 227 exports = 224 function exports
+  (2 core + 7 arena + 49 layout + 28 style + 82 render-plan + 18 font +
+  11 hit + 15 svg + 12 anim) + `memory`, `__data_end`, `__heap_base`. Exact
+  single surface (no optional group).
+- Namespace ABI versions: layout 2, style 1, render-plan 3, hit 1, svg 1,
+  anim 1, arena handoff registry 1; font has no version export. The additive
+  v5 slices carry their own slice version exports (`air_layout_text_abi_version`,
+  `air_style_selector_abi_version`, `air_svg_query_abi_version` = 1).
+- The 31 aggregated v5 exports: 5 layout text-layout, 8 style selector-parse,
+  9 render-plan (4 S2f + 3 S2i Stage B + 2 GEOM-1 clip), 6 SVG query and
+  3 font atlas-plan.
+- Committed artifact: `dist-v5/audit_core.wasm` (+ deterministic Brotli twin
+  `dist-v5/audit_core.wasm.br` and `dist-v5/wasm-core-pack.manifest.json`).
+  The full v5 contract is ABI.md §13.
+
 ## File map
 
 - `Cargo.toml`, `Cargo.lock` — isolated `[workspace]`, `cdylib` + `rlib`,
@@ -165,12 +202,23 @@ the v1/v2/v3 builds (`112` exports / ABI 1 / `0x7e`, `159` exports / ABI 2 /
   enables `audit-render-plan-kernel/abi-v5` (which implies render abi-v4 ->
   abi-v3 -> abi-v2), aggregating the 13 S2e filters/groups exports and 5 S2d
   resources/image-item exports (render 73 / style 20 required / 193 functions
-  / 196 exports / caps `0x7ffe`).
+  / 196 exports / caps `0x7ffe`). Feature `abi-v5` (default off, M396)
+  implies `abi-v4` and additionally enables
+  `audit-render-plan-kernel/abi-v8` (implies render abi-v7 -> abi-v6 ->
+  abi-v5 -> abi-v4 -> abi-v3 -> abi-v2),
+  `audit-layout-kernel/text-layout-v1` (implies layout abi-v2),
+  `audit-style-kernel/selector-parse`, `audit-svg-kernel/svg-query` and
+  `audit-font-shaper/atlas-plan` (render 82 / layout 49 / style 28 / svg 15 /
+  font 18 / 224 functions / 227 exports / caps `0x3ffffe`).
 - `src/lib.rs` — core ABI version/capability constants (v1 `1` / `0x7e` by
   default; v2 `2` / `0xffe` under feature `abi-v2`; v3 `3` / `0x1ffe` with
   `CAP_ARENA_HANDOFF 0x1000` under feature `abi-v3`; v4 `4` / `0x7ffe` with
   `CAP_RENDER_FILTERS_GROUPS 0x2000` and `CAP_RENDER_RESOURCES 0x4000` under
-  feature `abi-v4`), the two
+  feature `abi-v4`; v5 `5` / `0x3ffffe` with `CAP_RENDER_S2F_CONTEXT 0x8000`,
+  `CAP_RENDER_S2I_INSTANCE_RANGE 0x10000`, `CAP_RENDER_GEOM_CLIP 0x20000`,
+  `CAP_LAYOUT_TEXT 0x40000`, `CAP_STYLE_SELECTOR_PARSE 0x80000`,
+  `CAP_SVG_QUERY 0x100000` and `CAP_FONT_ATLAS_PLAN 0x200000` under feature
+  `abi-v5`), the two
   `#[no_mangle] extern "C"` core exports, and `init_linked_namespaces`, which
   calls each namespace's init/force-link hook.
 - `src/arena_handoff.rs` — feature `abi-v3` handoff registry namespace: the
@@ -182,12 +230,15 @@ the v1/v2/v3 builds (`112` exports / ABI 1 / `0x7e`, `159` exports / ABI 2 /
   namespace modules re-exporting the linked kernel's `core_embed`, pinning
   the export-name lists (34 / 15 / 43 / 15 under v1; layout 40 and
   render-plan 52 under `abi-v2`; layout 44, style 20 and render-plan 55
-  under `abi-v3`) and capability bits, and calling the kernel's `init` /
-  `force_link`.
+  under `abi-v3`; render-plan 73 under `abi-v4`; layout 49, style 28,
+  render-plan 82 and font 18 under `abi-v5`) and capability bits, and calling
+  the kernel's `init` / `force_link`.
 - `src/hit.rs`, `src/svg.rs`, `src/anim.rs` — feature `abi-v2` namespace
-  modules for the 11 `air_hit_*`, 9 `air_svg_*` and 12 `air_anim_*` exports
+  modules for the 11 `air_hit_*`, 9 `air_svg_*` (15 under `abi-v5` with the
+  6 `air_svg_query_*` exports) and 12 `air_anim_*` exports
   (re-export each kernel's `core_embed`, pin the export-name lists and
-  capability bits `CAP_HIT_TEST` / `CAP_SVG` / `CAP_ANIM`, and call `init`).
+  capability bits `CAP_HIT_TEST` / `CAP_SVG` / `CAP_ANIM` (plus
+  `CAP_SVG_QUERY` under `abi-v5`), and call `init`).
 - `src/arena.rs` — glob re-export of the `audit-arena` leaf crate (M170):
   `CoreArena` shared linear-memory byte arena for the four fixed namespace
   slots (`FONT`/`STYLE`/`LAYOUT`/`RENDER`) plus the thread-local singleton
@@ -214,16 +265,21 @@ the v1/v2/v3 builds (`112` exports / ABI 1 / `0x7e`, `159` exports / ABI 2 /
   lifecycles; feature-gated (`#[cfg(feature = "abi-v3")]`) v3 live-linkage
   tests pin the 44 / 20 / 55 / 7 export tables, 175-function union, `0x1ffe`
   capabilities and the live `air_arena_*` registry exports (including a
-  `handoff::publish` round-trip).
+  `handoff::publish` round-trip); v4 and v5 live-linkage tests pin the 73 /
+  82 render tables, the 49 / 28 / 15 / 18 v5 namespace tables, the 224-function
+  union and the `0x7ffe` / `0x3ffffe` capability masks.
 - `scripts/build-wasm.mjs` — offline/locked wasm release build, dist install,
-  verification, and optional two-build determinism check (`--abi 1|2|3`,
+  verification, and optional two-build determinism check (`--abi 1|2|3|4|5`,
   `--out-dir`, `--verify-only`).
 - `scripts/verify-wasm.mjs` — 0-import / exact-112-export (v1) or
   exact-159-export (v2) or v3 (base 175 exports / 172 functions, optional
   content-info trio all-or-nothing accepted -> 178 exports / 175 functions)
+  or v4 (196 exports / 193 functions / `0x7ffe`) or v5 (227 exports / 224
+  functions / `0x3ffffe`)
   / ABI behavior verifier for
-  `dist/audit_core.wasm`, `dist-v2/audit_core.wasm` or
-  `dist-v3/audit_core.wasm`.
+  `dist/audit_core.wasm`, `dist-v2/audit_core.wasm`,
+  `dist-v3/audit_core.wasm`, `dist-v4/audit_core.wasm` or
+  `dist-v5/audit_core.wasm`.
 - `dist/audit_core.wasm` — committed linked v1 wasm artifact.
 - `dist/audit_core.wasm.br` + `dist/wasm-core-pack.manifest.json` —
   committed deterministic Brotli twin of the v1 wasm and its core-pack
@@ -250,6 +306,11 @@ the v1/v2/v3 builds (`112` exports / ABI 1 / `0x7e`, `159` exports / ABI 2 /
   `dist-v4/wasm-core-pack.manifest.json` — committed deterministic core ABI
   v4 artifact (M367, refreshed by M374, refreshed by M382; 196 exports / 193 functions / render 73 / style 20
   required / ABI 4 / `0x7ffe`) and its Brotli twin and manifest.
+- `dist-v5/audit_core.wasm` + `dist-v5/audit_core.wasm.br` +
+  `dist-v5/wasm-core-pack.manifest.json` — committed deterministic core ABI
+  v5 artifact (M396; 227 exports / 224 functions / render 82 / layout 49 /
+  style 28 / svg 15 / font 18 / ABI 5 / `0x3ffffe`) and its Brotli twin and
+  manifest.
 
 ## Build and test
 
@@ -258,6 +319,7 @@ cargo test --offline --locked --manifest-path crates/audit-core/Cargo.toml
 cargo test --offline --locked --features abi-v2 --manifest-path crates/audit-core/Cargo.toml
 cargo test --offline --locked --features abi-v3 --manifest-path crates/audit-core/Cargo.toml
 cargo test --offline --locked --features abi-v4 --manifest-path crates/audit-core/Cargo.toml
+cargo test --offline --locked --features abi-v5 --manifest-path crates/audit-core/Cargo.toml
 node crates/audit-core/scripts/build-wasm.mjs
 node crates/audit-core/scripts/build-wasm.mjs --deterministic
 node crates/audit-core/scripts/verify-wasm.mjs crates/audit-core/dist/audit_core.wasm
@@ -267,6 +329,8 @@ node crates/audit-core/scripts/build-wasm.mjs --abi 3 --deterministic
 node crates/audit-core/scripts/verify-wasm.mjs --abi 3 crates/audit-core/dist-v3/audit_core.wasm
 node crates/audit-core/scripts/build-wasm.mjs --abi 4 --deterministic
 node crates/audit-core/scripts/verify-wasm.mjs --abi 4 crates/audit-core/dist-v4/audit_core.wasm
+node crates/audit-core/scripts/build-wasm.mjs --abi 5 --deterministic
+node crates/audit-core/scripts/verify-wasm.mjs --abi 5 crates/audit-core/dist-v5/audit_core.wasm
 node tools/air-core-gate/check-core.mjs crates/audit-core/dist/audit_core.wasm --br-auto --probe-abi
 node tools/air-core-gate/check-core.mjs crates/audit-core/dist/audit_core.wasm --br-required --probe-abi
 node tools/air-core-gate/check-core.mjs crates/audit-core/dist-v2/audit_core.wasm --abi 2 --br-required --probe-abi
@@ -276,13 +340,15 @@ node tools/wasm-pack/pack-wasm-br.mjs --core --in crates/audit-core/dist/audit_c
 node tools/wasm-pack/pack-wasm-br.mjs --core --in crates/audit-core/dist-v2/audit_core.wasm --out crates/audit-core/dist-v2
 node tools/wasm-pack/pack-wasm-br.mjs --core --in crates/audit-core/dist-v3/audit_core.wasm --out crates/audit-core/dist-v3
 node tools/wasm-pack/pack-wasm-br.mjs --core --in crates/audit-core/dist-v4/audit_core.wasm --out crates/audit-core/dist-v4
+node tools/wasm-pack/pack-wasm-br.mjs --core --in crates/audit-core/dist-v5/audit_core.wasm --out crates/audit-core/dist-v5
 ```
 
 `build-wasm.mjs` builds with
 `cargo build --release --offline --locked --target wasm32-unknown-unknown`,
 copies `audit_core.wasm` to `dist/` (or `dist-v2/` with `--abi 2`,
-`dist-v3/` with `--abi 3`, `dist-v4/` with `--abi 4`, appending
-`--features abi-v2` / `--features abi-v3` / `--features abi-v4`), and
+`dist-v3/` with `--abi 3`, `dist-v4/` with `--abi 4`, `dist-v5/` with
+`--abi 5`, appending `--features abi-v2` / `--features abi-v3` /
+`--features abi-v4` / `--features abi-v5`), and
 verifies the artifact for the selected ABI profile.
 `--deterministic` performs two fresh-target-directory rebuilds and requires
 byte-identical output; `--verify-only` checks the committed artifact without
@@ -676,6 +742,26 @@ building.
   `test/air-core-gate/core-v4-dist-pin.test.mjs` pins presence, round-trip in
   `auto` and `required` modes, the manifest, the live ABI probe and the CLI
   gates.
+- `dist-v5/audit_core.wasm` (M396): **2596901 B**, sha256
+  `2f7f13d6ec732394768dde55f5e95515bd0ac2a9f63e70c71988d049d1b69462`, 0
+  imports, 1 memory, 227 exports (`memory`, `__data_end`, `__heap_base` +
+  224 function exports), `air_core_abi_version` (-> 5),
+  `air_core_capabilities` (-> 0x3ffffe). Rebuilt deterministically by M396
+  via `node crates/audit-core/scripts/build-wasm.mjs --abi 5 --deterministic`
+  (two fresh-target offline `--locked` builds byte-identical, both sha256
+  `2f7f13d6ec732394768dde55f5e95515bd0ac2a9f63e70c71988d049d1b69462`)
+  against the current merged kernels (render 82 = 55 v3 + 13 S2e + 5 S2d +
+  4 S2f + 3 S2i Stage B + 2 GEOM-1 clip; layout 49 = 44 v3 + 5 text-layout;
+  style 28 = 20 + 8 selector-parse; svg 15 = 9 + 6 query; font 18 = 15 + 3
+  atlas-plan; arena 7; hit 11; anim 12; core 2). The committed v1
+  (`dist/`), v2 (`dist-v2/`), v3 (`dist-v3/`) and v4 (`dist-v4/`) artifacts
+  are unchanged by M396.
+- `dist-v5/audit_core.wasm.br` (M396): **652984 B**, sha256
+  `3465c457e63f899fe5a7876272ce69bcd96d301600cbd32c372314cd27f6ec80`,
+  deterministic Brotli twin of the committed `dist-v5/audit_core.wasm`
+  (schema `audit-wasm-core-pack/1`, brotli quality 11 / lgwin 22 / generic;
+  ratio 0.2514 vs the 2596901 B raw wasm), manifest
+  `dist-v5/wasm-core-pack.manifest.json` committed alongside.
 - M382 rebuilt `dist-v2/audit_core.wasm` + twin (2357956 B / sha256
   `c03c56d8fa73a823606e80fc5a8cbda38008c9fb55296876ec5ed1255f2afe7e`; twin
   594810 B / `9a92615ee0febcacd9338386e159dce702cae00de974904fca9265695a0fbd3a`),
