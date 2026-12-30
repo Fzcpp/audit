@@ -4,7 +4,9 @@
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 
+import { parse as acornParse } from '../../tools/wx-ir-audit/vendor/acorn/acorn.mjs';
 import { parseSelectorList } from '../../src/air-style/selector.mjs';
 import {
   encodePrecompiledRules,
@@ -190,4 +192,12 @@ test('M250 scanApr1Table / mergeApr1Rules fail closed on malformed APR1 inputs',
   const ruleListTagOffset = APR1_HEADER_BYTES;
   corrupt[ruleListTagOffset] = 0x7f;
   expectInvalid(corrupt, 'corrupt list tag');
+});
+
+test('M311 kernel-rules source stays ES2018-parseable for the wx engine bundle', () => {
+  const source = readFileSync(new URL('../../src/air-style/kernel-rules.mjs', import.meta.url), 'utf8');
+  assert.doesNotThrow(
+    () => acornParse(source, { ecmaVersion: 2018, sourceType: 'module' }),
+    'kernel-rules.mjs must parse as ES2018 (tools/wx-build engine-bundle target)',
+  );
 });
