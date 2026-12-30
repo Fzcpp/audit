@@ -6,7 +6,7 @@ import path from 'node:path';
 import { StyleResolver, matchesMedia, readStyleF32 } from '../../src/air-style/resolver.mjs';
 import { STYLE_U32 } from '../../src/air-contracts/style-contract.mjs';
 import { createEnvState } from '../../src/viewport-env/env-state.mjs';
-import { compileCssTextsToRules } from '../../src/air-assembly/css-text.mjs';
+import { compileCssTextsToRules } from '../air-compiler/css-text-test-helper.mjs';
 import { resolveGamesRoot } from '../../tools/m0/paths.mjs';
 import { append, doc, el } from './helpers.mjs';
 
@@ -237,9 +237,8 @@ function captureNodeSnapshot(resolver, node, options) {
 
 function buildRules() {
   const css = loadRealGameCss();
-  const compiledBrick = compileCssTextsToRules([css.brick]);
-  const compiledFruit = compileCssTextsToRules([css.fruit], { startOrder: compiledBrick.rules.length });
-  const baseRules = [...compiledBrick.rules, ...compiledFruit.rules].map((r, idx) => ({ ...r, order: idx }));
+  const compiled = compileCssTextsToRules([css.brick, css.fruit]);
+  const baseRules = compiled.rules.map((r, idx) => ({ ...r, order: idx }));
   return { rules: [...baseRules, ...extraTestRules()], realCssChars: css.brick.length + css.fruit.length };
 }
 

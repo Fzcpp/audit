@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 
 import { StyleResolver, readStyleF32 } from '../../src/air-style/resolver.mjs';
 import { STYLE_U32 } from '../../src/air-contracts/style-contract.mjs';
-import { compileCssTextsToRules } from '../../src/air-assembly/css-text.mjs';
+import { compileCssTextsToRules } from '../air-compiler/css-text-test-helper.mjs';
 import { append, el, textNode } from './helpers.mjs';
 
 function styleWords(rec) {
