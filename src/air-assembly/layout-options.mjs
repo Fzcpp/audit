@@ -1216,9 +1216,17 @@ export function createResolverLayoutHooks(resolver, options = {}) {
     if (!hasResolver || typeof resolver.getPseudoContent !== 'function') return undefined;
     if (!node || typeof node !== 'object' || !isPseudoNameSupported(pseudo)) return undefined;
     const vp = resolveViewport(viewport);
+    // The layout kernel's synthetic pseudo row node ({ pseudoOf, pseudo }) is
+    // not an element the resolver can resolve; resolve the pseudo on its
+    // originating element instead.
+    const synthetic = node.pseudoOf && typeof node.pseudoOf === 'object';
+    const target = synthetic ? node.pseudoOf : node;
+    const pseudoName = synthetic && typeof node.pseudo === 'string' && isPseudoNameSupported(node.pseudo)
+      ? normalizePseudoName(node.pseudo)
+      : normalizePseudoName(pseudo);
     let info;
     try {
-      info = resolver.getPseudoContent(node, normalizePseudoName(pseudo), vp ? { viewport: vp } : undefined);
+      info = resolver.getPseudoContent(target, pseudoName, vp ? { viewport: vp } : undefined);
     } catch (_pseudoContentError) {
       info = null;
     }
@@ -3946,7 +3954,6 @@ function extrasMarginBits(value) {
   const add = (side, raw) => {
     if (raw === true) bits |= LAYOUT_EXTRAS_MARGIN_BIT[side];
     else if (typeof raw === 'string' && raw.trim().toLowerCase() === 'auto') bits |= LAYOUT_EXTRAS_MARGIN_BIT[side];
-    else if (typeof raw === 'number' && raw === 0 && false) bits |= 0;
   };
   if (value === true) return 15;
   if (Array.isArray(value)) {
