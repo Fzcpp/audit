@@ -94,7 +94,7 @@ test('M254 handoff-segments constants mirror ABI §11.5/§11.6 kinds, slots, err
   assert.equal(CORE_HANDOFF_NAMESPACE_EXPORTS.layout.length, 4);
   assert.equal(CORE_HANDOFF_NAMESPACE_EXPORTS.render.length, 3);
   assert.equal(CORE_HANDOFF_V3_SURFACE.layout.length, 44);
-  assert.equal(CORE_HANDOFF_V3_SURFACE.style.length, 17);
+  assert.equal(CORE_HANDOFF_V3_SURFACE.style.length, 20);
   assert.equal(CORE_HANDOFF_V3_SURFACE.render.length, 55);
   assert.equal(CORE_HANDOFF_V3_SURFACE.arena.length, 7);
 
@@ -273,8 +273,8 @@ test('M254 loadCoreHandoff binds committed dist-v3 and exposes the live air_aren
 });
 
 test('M254 loadCoreHandoff fails closed on dist-v1/v2, non-v3 ABIs, bad masks and missing/invalid arena surface', () => {
-  // Wrong artifacts: dist-v2 is 16 handoff exports short, dist-v1 63 short.
-  for (const [url, missingCount] of [[V2_WASM, 16], [V1_WASM, 63]]) {
+  // Wrong artifacts: dist-v2 is 19 required exports short, dist-v1 66 short.
+  for (const [url, missingCount] of [[V2_WASM, 19], [V1_WASM, 66]]) {
     assert.throws(
       () => loadCoreHandoff({ wasmBytes: readBytes(url) }),
       (err) => err && err.code === 'CORE_LOADER_MISSING_EXPORT'
@@ -282,7 +282,7 @@ test('M254 loadCoreHandoff fails closed on dist-v1/v2, non-v3 ABIs, bad masks an
     );
   }
   // Binding an existing v1/v2 core fails at the ABI version probe.
-  for (const [url, abi, missingCount] of [[V2_WASM, 2, 16], [V1_WASM, 1, 63]]) {
+  for (const [url, abi, missingCount] of [[V2_WASM, 2, 19], [V1_WASM, 1, 66]]) {
     const core = loadCoreWasm({ wasmBytes: readBytes(url), abi });
     expectHandoffError(
       () => createCoreHandoffBinding(core),
@@ -381,7 +381,7 @@ test('M254 loadCoreHandoffAsync loads dist-v3 and rejects dist-v2; source stays 
   assert.equal(binding.handoffAbiVersion, 1);
   await assert.rejects(
     () => loadCoreHandoffAsync({ wasmBytes: readBytes(V2_WASM) }),
-    (err) => err && err.code === 'CORE_LOADER_MISSING_EXPORT' && err.missing.length === 16,
+    (err) => err && err.code === 'CORE_LOADER_MISSING_EXPORT' && err.missing.length === 19,
   );
   const asyncBinding = await loadCoreHandoffAsync({
     loadBytes: async () => readBytes(V3_WASM),

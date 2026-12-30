@@ -62,7 +62,7 @@ test('M26/M223/M232/M256: the audit-core profile matches the committed dist-v3 c
   assert.equal(WASM_EXPORT_PROFILES['audit-core'].expectedExportCount, AUDIT_CORE_EXPORTS.length);
   assert.equal(WASM_EXPORT_PROFILES['audit-core'].expectedExportCount, 178);
   assert.equal(WASM_EXPORT_PROFILES['audit-core'].requiredExports, AUDIT_CORE_REQUIRED_EXPORTS);
-  assert.equal(AUDIT_CORE_REQUIRED_EXPORTS.length, 173);
+  assert.equal(AUDIT_CORE_REQUIRED_EXPORTS.length, 176);
   assert.ok(AUDIT_CORE_REQUIRED_EXPORTS.includes('air_layout_set_tree_flat_styles'));
   assert.ok(AUDIT_CORE_REQUIRED_EXPORTS.includes('air_layout_register_font_asset'));
   assert.ok(AUDIT_CORE_REQUIRED_EXPORTS.includes('air_core_abi_version'));
@@ -72,7 +72,7 @@ test('M26/M223/M232/M256: the audit-core profile matches the committed dist-v3 c
   assert.ok(AUDIT_CORE_REQUIRED_EXPORTS.includes('air_svg_serialize'));
 });
 
-test('M186/M223/M232/M256: wx-air-boot pins the unified ABI v3 audit-core profile (173 required exports) and retired the standalone two-wasm mode', () => {
+test('M186/M223/M232/M256: wx-air-boot pins the unified ABI v3 audit-core profile (176 required exports) and retired the standalone two-wasm mode', () => {
   assert.equal(BOOT_SRC.includes('(59 exports)'), false);
   assert.ok(BOOT_SRC.includes('ABI v3'));
   assert.ok(BOOT_SRC.includes('audit-core'));
@@ -81,7 +81,9 @@ test('M186/M223/M232/M256: wx-air-boot pins the unified ABI v3 audit-core profil
   assert.equal(BOOT_SRC.includes('WASM_SOURCE_CONFLICT'), false);
   assert.equal(BOOT_SRC.includes("'audit_layout_kernel.wasm'"), false);
   assert.equal(BOOT_SRC.includes("'audit-font-shaper'"), false);
-  assert.equal(BOOT_SRC.includes('legacyTwoWasm'), true, 'legacy option keys remain only in the fail-closed rejection list');
+  assert.equal(BOOT_SRC.includes('legacyTwoWasm'), false, 'M354 strict allowlist has no per-legacy-name rejection lists');
+  assert.ok(BOOT_SRC.includes('WX_AIR_BOOT_OPTION_KEYS'), 'strict option allowlist is exported');
+  assert.ok(BOOT_SRC.includes('rejectUnknownOptions'), 'unknown options fail closed');
   assert.equal(BOOT_SRC.includes('audit_layout_kernel.wasm'), false);
   assert.equal(ENGINE_ENTRY_SRC.includes('WX_ENTRY_AUDIT_WASM_PATHS'), false);
   assert.equal(ENGINE_ENTRY_SRC.includes('AUDIT_LAYOUT_KERNEL_EXPORTS'), false);
