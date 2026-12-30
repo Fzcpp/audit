@@ -24,7 +24,7 @@ import {
 } from '../../tools/wx-build/build-wx.mjs';
 import { WX_ENTRY_AUDIT_CORE_WASM_PATHS } from '../../src/platform/wx/wx-entry.mjs';
 import * as wxEntryModule from '../../src/platform/wx/wx-entry.mjs';
-import { AUDIT_CORE_EXPORTS, cleanPackageWasmPath } from '../../src/platform/wx/wx-wasm-loader.mjs';
+import { AUDIT_CORE_V5_EXPORTS, cleanPackageWasmPath } from '../../src/platform/wx/wx-wasm-loader.mjs';
 import {
   AUDIT_CORE_WASM_PACKAGE_PATHS,
   evaluateWxPackageSizes,
@@ -35,8 +35,8 @@ import * as gateModule from '../../tools/wx-package-gate/package-gate.mjs';
 
 const AUDIT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 const FONT_DIST = path.join(AUDIT_ROOT, 'crates', 'audit-font-shaper', 'dist', 'audit_font_shaper.wasm');
-const CORE_DIST = path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist-v4', 'audit_core.wasm');
-const CORE_BR_DIST = path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist-v4', 'audit_core.wasm.br');
+const CORE_DIST = path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist-v5', 'audit_core.wasm');
+const CORE_BR_DIST = path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist-v5', 'audit_core.wasm.br');
 const CORE_DIST_EXPORT_COUNT = WebAssembly.Module.exports(new WebAssembly.Module(fs.readFileSync(CORE_DIST))).length;
 const MiB = 1024 * 1024;
 
@@ -104,12 +104,12 @@ test('M186/M341 default staging: default real build stages ONLY the unified audi
     assert.equal(gate.auditWasmPlacement.checks.every((c) => c.pass === true), true, JSON.stringify(gate.auditWasmPlacement.checks));
     assert.ok(buildInfo.auditCore, 'buildInfo.auditCore must record the validated core pair');
     assert.equal(buildInfo.auditCore.validated, true);
-    assert.equal(buildInfo.auditCore.profile, 'audit-core');
+    assert.equal(buildInfo.auditCore.profile, 'audit-core-v5');
     assert.equal(buildInfo.auditCore.exports, CORE_DIST_EXPORT_COUNT);
-    assert.equal(buildInfo.auditCore.expectedExports, AUDIT_CORE_EXPORTS.length);
+    assert.equal(buildInfo.auditCore.expectedExports, AUDIT_CORE_V5_EXPORTS.length);
     assert.equal(buildInfo.auditCore.imports, 0);
-    assert.equal(buildInfo.auditCore.abiVersion, 4);
-    assert.equal(buildInfo.auditCore.capabilities, 0x7ffe);
+    assert.equal(buildInfo.auditCore.abiVersion, 5);
+    assert.equal(buildInfo.auditCore.capabilities, 0xfffffe);
     assert.equal(buildInfo.auditCore.br.matchesPlain, true);
 
     const coreSrc = fs.readFileSync(CORE_DIST);
@@ -204,7 +204,7 @@ test('M1460 manifest schema for old keys unchanged (additive fields only)', () =
   });
 });
 
-test('M326 explicit wasmSources must be the canonical core artifacts; missing core slots are filled from dist-v4', () => {
+test('M326 explicit wasmSources must be the canonical core artifacts; missing core slots are filled from dist-v5', () => {
   withTempDir('m326-fill-', (tmp) => {
     const custom = path.join(tmp, 'custom.wasm');
     fs.writeFileSync(custom, Buffer.from([0, 0x61, 0x73, 0x6d, 1, 0, 0, 0]));
@@ -239,7 +239,7 @@ test('M326 explicit wasmSources must be the canonical core artifacts; missing co
     assert.equal(buildInfo.wasmFiles[0].logicalName, 'core');
     assert.equal(buildInfo.wasmFiles[0].auditWasm, true);
     assert.equal(buildInfo.wasmFiles[0].auditCore, true);
-    assert.equal(buildInfo.wasmFiles[1].packagePath, WX_BUILD_AUDIT_CORE_WASM_PATHS.coreBr, 'missing canonical br slot filled from dist-v4');
+    assert.equal(buildInfo.wasmFiles[1].packagePath, WX_BUILD_AUDIT_CORE_WASM_PATHS.coreBr, 'missing canonical br slot filled from dist-v5');
     assert.equal(buildInfo.wasmFiles[1].logicalName, 'core-br');
     assert.equal(buildInfo.wasmFiles[1].auditWasm, true);
     assert.equal(buildInfo.wasmFiles[1].auditCore, true);
@@ -655,12 +655,12 @@ test('M186 validateAuditCoreArtifact: real committed pair passes; fake wasm / ba
   const core = fs.readFileSync(CORE_DIST);
   const br = fs.readFileSync(CORE_BR_DIST);
   const ok = validateAuditCoreArtifact(core, br);
-  assert.equal(ok.profile, 'audit-core');
+  assert.equal(ok.profile, 'audit-core-v5');
   assert.equal(ok.exportCount, CORE_DIST_EXPORT_COUNT);
-  assert.equal(ok.expectedExportCount, AUDIT_CORE_EXPORTS.length);
+  assert.equal(ok.expectedExportCount, AUDIT_CORE_V5_EXPORTS.length);
   assert.equal(ok.importCount, 0);
-  assert.equal(ok.abiVersion, 4);
-  assert.equal(ok.capabilities, 0x7ffe);
+  assert.equal(ok.abiVersion, 5);
+  assert.equal(ok.capabilities, 0xfffffe);
   assert.equal(ok.decompressedBytes, core.byteLength);
 
   const isCode = (code) => (e) => e instanceof WxBuildError && e.code === code;

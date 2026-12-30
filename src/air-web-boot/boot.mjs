@@ -372,14 +372,15 @@
  * `presentCalls` counts every present attempt (hook/drawFn/renderer/built-in, M626);
  * `presentedFrames` counts successes only and throwing attempts count into `presentErrors`.
  *
- * Unified core wasm (M129/M183/M233/M256/M375/M386/M418, default): the real
- * AIR1 runtime assembly boots the committed ABI v4 `audit_core.wasm` by
- * default (`crates/audit-core/dist-v4/audit_core.wasm`, abi 4, capabilities
- * `0x7ffe`, 193 functions / 196 exports). The boot core path also accepts the
+ * Unified core wasm (M129/M183/M233/M256/M375/M386/M418/M446, default): the real
+ * AIR1 runtime assembly boots the committed ABI v5 `audit_core.wasm` by
+ * default (`crates/audit-core/dist-v5/audit_core.wasm`, abi 5, capabilities
+ * `0xfffffe`, 230 functions / 233 exports; M446 flipped the default from
+ * dist-v4 to dist-v5). The boot core path also accepts the
  * committed ABI v3 core (`crates/audit-core/dist-v3/audit_core.wasm`, abi 3,
- * capabilities `0x1ffe`) and the aggregated ABI v5 core
- * (`crates/audit-core/dist-v5/audit_core.wasm`, abi 5, capabilities
- * `0xfffffe`, 230 functions / 233 exports) when supplied through an explicit
+ * capabilities `0x1ffe`) and the aggregated ABI v4 core
+ * (`crates/audit-core/dist-v4/audit_core.wasm`, abi 4, capabilities
+ * `0x7ffe`, 193 functions / 196 exports) when supplied through an explicit
  * core form: core-loader is called with the candidate profiles `[3, 4, 5]`
  * and selects the profile from the core's own `air_core_abi_version()` probe.
  * Explicit sources
@@ -393,7 +394,7 @@
  * `deps.createAssembly` factories keep the legacy opt-in behavior (pass an
  * explicit core form to forward a core to a custom factory). Init resolves
  * candidates via `resolveCoreWasmUrlCandidates` (default
- * `crates/audit-core/dist-v3/audit_core.wasm` relative to the game base,
+ * `crates/audit-core/dist-v5/audit_core.wasm` relative to the game base,
  * root-relative and bare-relative fallbacks; an explicit URL resolves
  * against the bases only), fetches each candidate through `loader.fetchWasm`
  * (plain preferred, `.wasm.br` fallback per M109 when `wasmBr`/
@@ -1317,15 +1318,16 @@ function validateFactoryInput(input) {
   const decompressBr = typeof options.decompressBr === 'function' ? options.decompressBr : null;
   const wasmBrEnabled = wasmBrRaw === true || decompressBrotli !== null || decompressBr !== null;
 
-  // M183/M233/M256/M375 unified-core default (see the module header): the ABI v3
-  // `audit_core.wasm` (`dist-v3`) is the default real-assembly boot source
-  // until the S3a flip; an explicit core form may supply the aggregated ABI v4
-  // core (`dist-v4`), which boot validates against the v4 contract. Explicit URL
+  // M183/M233/M256/M375/M386/M418/M446 unified-core default (see the module
+  // header): the aggregated ABI v5 `audit_core.wasm` (`dist-v5`, M446 flip)
+  // is the default real-assembly boot source; an explicit core form may supply
+  // the ABI v3/v4 cores (`dist-v3`/`dist-v4`), which boot validates against
+  // the v3/v4 contracts. Explicit URL
   // (`coreWasmUrl`), a prebuilt `unifiedCore` handle, or a `coreWasm` source
   // (bytes / module / instance / exports / loader function) are still
   // accepted; the three explicit forms remain mutually exclusive. Absent all
   // three, the real AIR1 assembly resolves the default
-  // `crates/audit-core/dist-v3/audit_core.wasm` candidates unless the caller
+  // `crates/audit-core/dist-v5/audit_core.wasm` candidates unless the caller
   // supplied explicit legacy layout wasm inputs (layout bytes, exports,
   // instances, modules or an explicit `layoutWasmUrl`). A custom
   // `deps.createAssembly` factory never receives the implicit default core
@@ -7469,12 +7471,12 @@ export function createAirGameBoot(input = {}) {
     // `AIR_WEB_BOOT_CORE_WASM_*` code — never a silent standalone fallback.
     let resolvedCore = null;
     if (cfg.coreEnabled) {
-      // M375/M418/M442: the boot core path accepts the committed ABI v3 core
-      // (dist-v3), the aggregated ABI v4 core (dist-v4, the default path) and
-      // the aggregated ABI v5 core (dist-v5, 230 functions / 233 exports, caps
-      // 0xfffffe). The candidate list is passed to the core-loader, which
-      // selects the profile from the core's own air_core_abi_version() probe;
-      // anything else fails closed.
+      // M375/M418/M442/M446: the boot core path accepts the committed ABI v3 core
+      // (dist-v3), the aggregated ABI v4 core (dist-v4) and the aggregated ABI
+      // v5 core (dist-v5, 230 functions / 233 exports, caps 0xfffffe, the
+      // default path since the M446 flip). The candidate list is passed to the
+      // core-loader, which selects the profile from the core's own
+      // air_core_abi_version() probe; anything else fails closed.
       const CORE_ACCEPTED_ABI_VERSIONS = Object.freeze([CORE_ABI_VERSION_V3, CORE_ABI_VERSION_V4, CORE_ABI_VERSION_V5]);
       const loadCore = async (coreOptions) => {
         if (cfg.loadCoreWasmFn) {
@@ -7543,9 +7545,10 @@ export function createAirGameBoot(input = {}) {
       // requires the render filters/groups 0x2000 and render resources 0x4000
       // feature bits; ABI v5 additionally requires the nine v5 slice feature
       // bits 0x8000..0x800000). Reserved bit 0 must stay clear; unknown bits
-      // fail closed. The default core path stays the committed dist-v4 (ABI 4,
-      // 0x7ffe) artifact; an explicit ABI v5 core (dist-v5) is accepted and
-      // validated against the v5 contract (0xfffffe).
+      // fail closed. The default core path is the committed dist-v5 (ABI 5,
+      // 0xfffffe) artifact since the M446 flip; an explicit ABI v4 core
+      // (dist-v4) is still accepted and validated against the v4 contract
+      // (0x7ffe).
       const CORE_CAPABILITY_CONTRACTS = Object.freeze({
         [CORE_ABI_VERSION_V3]: Object.freeze({
           label: 'ABI v3',

@@ -1,7 +1,7 @@
 // M1459/M324: wx canonical AirFontShaper 桥单测（L1-static-host-shim 口径）。
 // createWxFontShaper 只消费调用方预注入的、经 audit-core profile 校验的统一核心
 // 导出表（coreExports）；自身不再加载 wasm，也不导出 createWxFontMetricsProvider。
-// 单测直接实例化 committed dist-v4 audit_core.wasm 并注入真实导出表，使 profile
+// 单测直接实例化 committed dist-v5 audit_core.wasm（M446 默认核心）并注入真实导出表，使 profile
 // 校验 + canonical createFontShaper/createFontMetricsProvider 全链路在纯 Node 下
 // 真实运行；不启动模拟器、不启浏览器。
 // 字体面用纯 JS 合成最小合法 TTF（与 air-font/font-shaper.test.mjs 同口径）
@@ -25,6 +25,8 @@ import {
 import {
   AUDIT_CORE_EXPORTS,
   AUDIT_CORE_REQUIRED_EXPORTS,
+  AUDIT_CORE_V5_EXPORTS,
+  AUDIT_CORE_V5_REQUIRED_EXPORTS,
   WASM_EXPORT_PROFILES,
   WxWasmLoaderError,
   instantiateWxWasm,
@@ -33,7 +35,7 @@ import { AirFontShaper } from '../../src/air-font/font-shaper.mjs';
 
 const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
 const AUDIT_ROOT = path.resolve(TEST_DIR, '..', '..');
-const CORE_WASM_PATH = path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist-v4', 'audit_core.wasm');
+const CORE_WASM_PATH = path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist-v5', 'audit_core.wasm');
 const CORE_WASM_MODULE = new WebAssembly.Module(fs.readFileSync(CORE_WASM_PATH));
 const CORE_WASM_EXPORT_COUNT = WebAssembly.Module.exports(CORE_WASM_MODULE).length;
 const SRC_PATH = path.join(AUDIT_ROOT, 'src', 'platform', 'wx', 'wx-air-font.mjs');
@@ -151,7 +153,7 @@ function buildTestTtf({ unitsPerEm = 1000 } = {}) {
 const isAirFontError = (code) => (e) => e instanceof WxAirFontError && e.code === code && e.errCode === code;
 const isLoaderError = (code) => (e) => e instanceof WxWasmLoaderError && e.code === code && e.errCode === code;
 
-test('happy path: preloaded committed dist-v4 coreExports yields genuine AirFontShaper from the unified core namespace', async () => {
+test('happy path: preloaded committed dist-v5 coreExports yields genuine AirFontShaper from the unified core namespace', async () => {
   assert.equal(WX_AIR_FONT_SCHEMA_VERSION, 'audit-wx-air-font/1');
   // M186/M223/M232/M256/M386: the unified core ABI v4 (191 namespace / 194 required exports) is the only font wasm profile.
   assert.equal(WX_AIR_FONT_CORE_PROFILE, 'audit-core');
@@ -168,13 +170,14 @@ test('happy path: preloaded committed dist-v4 coreExports yields genuine AirFont
   const result = await createWxFontShaper({ coreExports: freshCoreExports() });
 
   assert.equal(result.profile, 'audit-core');
-  assert.equal(result.exportCount, CORE_WASM_EXPORT_COUNT, 'committed dist-v4 unified core export count');
+  assert.equal(WASM_EXPORT_PROFILES['audit-core-v5'].expectedExportCount, AUDIT_CORE_V5_EXPORTS.length);
+  assert.equal(result.exportCount, CORE_WASM_EXPORT_COUNT, 'committed dist-v5 unified core export count');
   for (const field of ['path', 'mode', 'hostKind', 'hostSource', 'usedByteFallback', 'usedBrFallback']) {
     assert.equal(Object.prototype.hasOwnProperty.call(result, field), false, `preloaded-only result must not carry loader provenance field ${field}`);
   }
   const wasmExportNames = Object.keys(result.wasmExports);
-  for (const name of AUDIT_CORE_REQUIRED_EXPORTS) assert.ok(wasmExportNames.includes(name), 'committed core carries required export ' + name);
-  for (const name of wasmExportNames) assert.ok(AUDIT_CORE_EXPORTS.includes(name), 'committed core export ' + name + ' is inside the pinned allowed surface');
+  for (const name of AUDIT_CORE_V5_REQUIRED_EXPORTS) assert.ok(wasmExportNames.includes(name), 'committed core carries required export ' + name);
+  for (const name of wasmExportNames) assert.ok(AUDIT_CORE_V5_EXPORTS.includes(name), 'committed core export ' + name + ' is inside the pinned allowed surface');
   assert.equal(typeof result.wasmExports.fs_parse_face, 'function');
   assert.equal(typeof result.wasmExports.fs_advance_of, 'function');
   assert.equal(typeof result.wasmExports.air_core_abi_version, 'function');
@@ -186,13 +189,13 @@ test('happy path: preloaded committed dist-v4 coreExports yields genuine AirFont
   assert.equal(typeof result.shaper.getAdvance, 'function');
   assert.equal(typeof result.shaper.getKern, 'function');
   assert.equal(typeof result.shaper.getMetrics, 'function');
-  assert.equal(result.shaper.adapter.mode, 'unified-core', 'canonical adapter consumes the full validated ABI v4 core exports directly');
-  assert.equal(result.shaper.adapter.coreAbiVersion, 4);
-  assert.equal(result.shaper.adapter.capabilities, 0x7ffe);
+  assert.equal(result.shaper.adapter.mode, 'unified-core', 'canonical adapter consumes the full validated ABI v5 core exports directly');
+  assert.equal(result.shaper.adapter.coreAbiVersion, 5);
+  assert.equal(result.shaper.adapter.capabilities, 0xfffffe);
   assert.equal(result.shaper.exports, result.wasmExports);
   assert.equal(result.shaper.adapter.exports, result.wasmExports);
-  assert.equal(result.wasmExports.air_core_abi_version(), 4);
-  assert.equal(result.wasmExports.air_core_capabilities(), 0x7ffe);
+  assert.equal(result.wasmExports.air_core_abi_version(), 5);
+  assert.equal(result.wasmExports.air_core_capabilities(), 0xfffffe);
 
   const provider = result.fontMetricsProvider;
   assert.ok(provider && typeof provider === 'object');
@@ -547,23 +550,31 @@ test('M223/M329 loader cross-check: the retired standalone profile is rejected; 
     profile: 'audit-core',
   });
   assert.deepEqual(loaded, ['audit-wasm/audit_core.wasm']);
-  assert.equal(res.profile, 'audit-core');
+  assert.equal(res.profile, 'audit-core-v5');
   assert.equal(res.exportCount, CORE_WASM_EXPORT_COUNT);
   assert.equal(res.validatedExports, true);
   assert.equal(res.hostSource, 'options.host');
   assert.equal(res.hostKind, 'injected');
 });
 
-test('M232/M256/M386 P1 preloaded coreExports enforces the core ABI v4 / capability contract fail-closed', async () => {
+test('M232/M256/M386/M446 P1 preloaded coreExports enforces the core ABI v5 / capability contract fail-closed', async () => {
   const realExports = freshCoreExports();
   const ok = await createWxFontShaper({ coreExports: realExports });
   assert.ok(ok.shaper instanceof AirFontShaper);
   ok.shaper.dispose();
 
   // Wrong core ABI version (v1/v2/v3 retired) fails closed on the preloaded path.
+  // Use the ABI v4-shaped export surface so the wrong-version probe (not the
+  // v5 strict surface check) is what rejects.
+  const v4Shape = {};
+  for (const name of AUDIT_CORE_EXPORTS) {
+    if (name === 'memory') v4Shape.memory = { buffer: new ArrayBuffer(64) };
+    else if (name.startsWith('__')) v4Shape[name] = 0;
+    else v4Shape[name] = () => 0;
+  }
   for (const wrongVersion of [1, 2, 3]) {
     await assert.rejects(
-      () => createWxFontShaper({ coreExports: { ...realExports, air_core_abi_version: () => wrongVersion } }),
+      () => createWxFontShaper({ coreExports: { ...v4Shape, air_core_abi_version: () => wrongVersion, air_core_capabilities: () => 0x7ffe } }),
       isLoaderError('WX_WASM_CORE_ABI_INVALID'),
     );
   }
