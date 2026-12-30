@@ -33,7 +33,7 @@ import { applyGapWords } from '../air-style-kernel/gap-oracle.mjs';
 import { createVirtualDocument } from '../../src/air-vnode/index.mjs';
 
 const WASM_PATH = fileURLToPath(new URL('../../crates/audit-style-kernel/dist/audit_style_kernel.wasm', import.meta.url));
-const CORE_WASM_PATH = fileURLToPath(new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url));
+const CORE_WASM_PATH = fileURLToPath(new URL('../../crates/audit-core/dist-v4/audit_core.wasm', import.meta.url));
 
 let cachedWasmBytes = null;
 function wasmBytes() {
@@ -900,9 +900,9 @@ test('M250 kernel binding paths: standalone adapter + async loader + unified cor
     Array.from(standaloneResult.stylesV2.get(root.childNodes[0])),
   );
 
-  // Unified core (current artifact rebuilt with the M248 media-context style
-  // kernel) accepts the AST1 v2 probe and resolves identically to the
-  // standalone kernel; the `styleCore` alias routes through the same adapter.
+  // Unified core dist-v4 (ABI 4) accepts the AST1 v2/rev2 probe and resolves
+  // identically to the standalone kernel; the `styleCore` alias routes
+  // through the same adapter.
   const coreBytes = new Uint8Array(readFileSync(CORE_WASM_PATH));
   const { instance: coreInstance } = await WebAssembly.instantiate(coreBytes, {});
   const coreBinding = { exports: coreInstance.exports, memory: coreInstance.exports.memory };

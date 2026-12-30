@@ -1694,6 +1694,7 @@ test('M354 strict option allowlist: unknown/retired keys fail closed INVALID_OPT
     'layoutExports',
     'layoutWasmExports',
     'coreWasmBytes',
+    'renderPlanFallback',
   ];
   for (const key of retiredKeys) {
     assert.equal(WX_AIR_BOOT_OPTION_KEYS.includes(key), false, `${key} must not be allowlisted`);
@@ -1705,7 +1706,7 @@ test('M354 strict option allowlist: unknown/retired keys fail closed INVALID_OPT
     'defaultFontSizePx', 'fontAsset', 'fontAssets', 'fontAssetFamily', 'coreExports',
     'coreInstance', 'coreWasmInstance', 'coreWasmModule', 'coreWasmPackagePath', 'host',
     'wxWebAssembly', 'screenCanvas', 'fontShaperOptions', 'brPackagePath',
-    'instantiateWxWasmFn', 'styleKernelMode', 'renderPlanMode', 'renderPlanFallback',
+    'instantiateWxWasmFn', 'styleKernelMode', 'renderPlanMode',
     'clickThresholdPx', 'getSideTables', 'scheduler', 'packOptions', 'atlasOptions',
   ]) {
     assert.equal(WX_AIR_BOOT_OPTION_KEYS.includes(key), true, `${key} must be allowlisted`);
@@ -2143,13 +2144,12 @@ test('M232/M256/M386 injected core fails closed on retired v1/v2/v3 exports, wro
 });
 
 // ---------------------------------------------------------------------------
-// M269: kernel-mode options (styleKernelMode / renderPlanMode / renderPlanFallback)
+// M269: kernel-mode options (styleKernelMode / renderPlanMode; renderPlanFallback removed by M413 S4)
 // ---------------------------------------------------------------------------
 test('M269 boot validation: invalid kernel-mode options fail closed INVALID_OPTIONS before host/wasm work', async () => {
   const cases = [
     ['styleKernelMode', ['wasm', 'JS', '', 1, 0, true, false, {}, []], /options\.styleKernelMode must be 'js' or 'kernel'/],
     ['renderPlanMode', ['wasm', 'JS', '', 1, 0, true, false, {}, []], /options\.renderPlanMode must be 'js' or 'kernel'/],
-    ['renderPlanFallback', ['kernel', 'JS', '', 1, 0, true, false, {}, []], /options\.renderPlanFallback only accepts 'js'/],
   ];
   for (const [key, values, pattern] of cases) {
     for (const value of values) {
@@ -2192,8 +2192,6 @@ test('M269/M387 boot default fingerprint: unset kernel-mode options resolve to k
         styleKernelFacade: boot.assembly.styleKernelFacade,
         renderPlanMode: boot.assembly.renderPlanMode,
         runtimeRenderPlanMode: boot.assembly.runtime.renderPlanMode,
-        renderPlanFallback: boot.assembly.renderPlanFallback,
-        runtimeRenderPlanFallback: boot.assembly.runtime.renderPlanFallback,
         frame: {
           rendered: frame.rendered,
           instanceCount: frame.instanceCount,
@@ -2216,24 +2214,20 @@ test('M269/M387 boot default fingerprint: unset kernel-mode options resolve to k
   assert.equal(unset.styleKernelFacade, null);
   assert.equal(unset.renderPlanMode, 'kernel');
   assert.equal(unset.runtimeRenderPlanMode, 'kernel');
-  assert.equal(unset.renderPlanFallback, null);
-  assert.equal(unset.runtimeRenderPlanFallback, null);
   assert.equal(unset.frame.rendered, true);
   assert.equal(unset.kernelPlanBuilds, 1, 'default frame uses the render-plan kernel adapter');
   assert.equal(unset.planBuilds, 1);
 
-  const nulls = await run({ styleKernelMode: null, renderPlanMode: null, renderPlanFallback: null });
+  const nulls = await run({ styleKernelMode: null, renderPlanMode: null });
   assert.deepEqual(nulls, unset, 'null kernel-mode options normalize to the same default fingerprint');
 
-  const explicitKernel = await run({ styleKernelMode: 'js', renderPlanMode: 'kernel', renderPlanFallback: null });
+  const explicitKernel = await run({ styleKernelMode: 'js', renderPlanMode: 'kernel' });
   assert.deepEqual(explicitKernel, unset, 'explicit kernel/null defaults match the unset default fingerprint');
 
-  const explicitJs = await run({ styleKernelMode: 'js', renderPlanMode: 'js', renderPlanFallback: null });
+  const explicitJs = await run({ styleKernelMode: 'js', renderPlanMode: 'js' });
   assert.equal(explicitJs.styleKernelMode, 'js');
   assert.equal(explicitJs.renderPlanMode, 'js');
   assert.equal(explicitJs.runtimeRenderPlanMode, 'js');
-  assert.equal(explicitJs.renderPlanFallback, null);
-  assert.equal(explicitJs.runtimeRenderPlanFallback, null);
   assert.equal(explicitJs.frame.rendered, true);
   assert.equal(explicitJs.kernelPlanBuilds, 0, 'explicit js frame uses the pure-JS render plan');
   assert.equal(explicitJs.planBuilds, 1, 'explicit js builds the JS plan once');
@@ -2249,13 +2243,10 @@ test('M269 boot kernel modes: styleKernelMode=kernel and renderPlanMode=kernel r
     fontFaces: { TestSans: TTF },
     fontFamily: 'TestSans',
     renderPlanMode: 'kernel',
-    renderPlanFallback: 'js',
   });
   try {
     assert.equal(renderBoot.assembly.renderPlanMode, 'kernel');
     assert.equal(renderBoot.assembly.runtime.renderPlanMode, 'kernel');
-    assert.equal(renderBoot.assembly.renderPlanFallback, 'js');
-    assert.equal(renderBoot.assembly.runtime.renderPlanFallback, 'js');
     assert.equal(renderBoot.assembly.styleKernelMode, 'js');
     const frame = renderBoot.renderFrame(16);
     assert.equal(frame.rendered, true, JSON.stringify(frame));
@@ -2325,7 +2316,6 @@ test('M269 bootGame -> real createWxAirBoot -> assembly: kernel-mode options for
   try {
     assert.equal(defaults.assembly.styleKernelMode, 'js');
     assert.equal(defaults.assembly.renderPlanMode, 'kernel');
-    assert.equal(defaults.assembly.renderPlanFallback, null);
   } finally {
     defaults.dispose();
   }
@@ -2334,13 +2324,11 @@ test('M269 bootGame -> real createWxAirBoot -> assembly: kernel-mode options for
     screenCanvas: mock.state.screenCanvas,
     fontFamily: 'TestSans',
     renderPlanMode: 'kernel',
-    renderPlanFallback: 'js',
   });
   try {
     assert.equal(kernel.assembly.styleKernelMode, 'js');
     assert.equal(kernel.assembly.renderPlanMode, 'kernel');
     assert.equal(kernel.assembly.runtime.renderPlanMode, 'kernel');
-    assert.equal(kernel.assembly.renderPlanFallback, 'js');
     const frame = kernel.renderFrame(16);
     assert.equal(frame.rendered, true, JSON.stringify(frame));
     assert.ok(frame.drawCalls >= 1);

@@ -8,9 +8,11 @@
  * Covers real `dist-content` / `dist-content-v3` wasm parity against the JS
  * `StyleResolver` (strings, keywords, unsupported forms, counters, cascade,
  * viewport/state-dependent content), kernel-over-delegate preference + error
- * fallback, default/dist unified-core limitation (`hasKernelContent === false`,
- * `getContentInfo() === undefined`), adapter path, fake-bridge keyed lookups
- * and malformed/present-but-missing content row negatives.
+ * fallback, default-kernel limitation (`hasKernelContent === false`,
+ * `getContentInfo() === undefined`) vs dist-v4 unified core content-info
+ * (`hasKernelContent === true`, `contentSource === 'kernel'`), adapter path,
+ * fake-bridge keyed lookups and malformed/present-but-missing content row
+ * negatives.
  */
 
 import test from 'node:test';
@@ -37,7 +39,7 @@ import { doc, el, textNode } from './helpers.mjs';
 const DEFAULT_WASM_PATH = fileURLToPath(new URL('../../crates/audit-style-kernel/dist/audit_style_kernel.wasm', import.meta.url));
 const CONTENT_WASM_PATH = fileURLToPath(new URL('../../crates/audit-style-kernel/dist-content/audit_style_kernel.wasm', import.meta.url));
 const CONTENT_V3_WASM_PATH = fileURLToPath(new URL('../../crates/audit-style-kernel/dist-content-v3/audit_style_kernel.wasm', import.meta.url));
-const CORE_WASM_PATH = fileURLToPath(new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url));
+const CORE_WASM_PATH = fileURLToPath(new URL('../../crates/audit-core/dist-v4/audit_core.wasm', import.meta.url));
 
 const VIEWPORT = Object.freeze({ width: 1000, height: 800 });
 const SMALL_VIEWPORT = Object.freeze({ width: 500, height: 400 });
@@ -505,10 +507,10 @@ test('M264 kernel content is preferred over contentDelegate; delegate only on ro
 });
 
 // ---------------------------------------------------------------------------
-// 6. Default / unified-core limitation + view + adapter path
+// 6. Default kernel limitation / dist-v4 unified core content-info + view + adapter path
 // ---------------------------------------------------------------------------
 
-test('M264 default kernel and unified core lack content-info: getContentInfo undefined, delegate fallback preserved', async () => {
+test('M264 default kernel lacks content-info (delegate fallback preserved); dist-v4 unified core exposes it', async () => {
   const rules = [{ selector: '.a::before', declarations: { content: '"X"', color: '#112233' } }];
   const rulesBytes = apr1FromRules(rules);
   const node = el('div', { className: 'a' });
@@ -553,7 +555,8 @@ test('M264 default kernel and unified core lack content-info: getContentInfo und
   assert.equal(calls[0][1], '::before');
   assert.deepEqual(calls[0][2], { viewport });
 
-  // Unified core (audit-core dist) does not enable content-info yet.
+  // Unified core dist-v4 (ABI 4) carries the air_style_content_* exports
+  // (M289/M386), so the facade prefers kernel content rows.
   const coreBytes = bytesOf(CORE_WASM_PATH);
   const { instance: coreInstance } = await WebAssembly.instantiate(coreBytes, {});
   const coreFacade = createStyleKernelResolver({
@@ -562,16 +565,16 @@ test('M264 default kernel and unified core lack content-info: getContentInfo und
   });
   assert.equal(coreFacade.report().kernelKind, 'adapter');
   assert.equal(coreFacade.report().mode, 'unified-core');
-  assert.equal(coreFacade.hasKernelContent, false);
-  assert.equal(coreFacade.report().contentSource, 'none');
+  assert.equal(coreFacade.hasKernelContent, true);
+  assert.equal(coreFacade.report().hasKernelContent, true);
+  assert.equal(coreFacade.report().contentSource, 'kernel');
   const coreOut = coreFacade.resolveTree(root, { viewport });
-  assert.equal(coreOut.contentRows, undefined, 'unified core profile exposes no air_style_content_*');
-  assert.equal(coreFacade.getContentInfo(node), undefined);
-  assert.throws(
-    () => coreFacade.getPseudoContent(node, '::before', { viewport }),
-    (err) => err instanceof StyleKernelResolverError
-      && err.code === STYLE_KERNEL_RESOLVER_ERROR.CONTENT_UNSUPPORTED,
-  );
+  assert.equal(Array.isArray(coreOut.contentRows), true, 'unified core profile exposes air_style_content_*');
+  assert.equal(coreFacade.getContentInfo(node), null);
+  assert.deepEqual(coreFacade.getContentInfo(node, '::before'), {
+    kind: 'string', raw: '"X"', text: 'X', unsupported: [],
+  });
+  assert.equal(coreFacade.getPseudoContent(node, '::before', { viewport }).text, 'X');
 
   // Resolver view forwards the new members.
   const view = createStyleKernelResolverView(contentFacade(rules));

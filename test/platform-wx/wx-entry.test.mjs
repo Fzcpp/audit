@@ -536,7 +536,7 @@ test('bootGame Phase F: missing/invalid keyframes sidecar fails closed when rule
 });
 
 // ---------------------------------------------------------------------------
-// M269: kernel-mode boot options (styleKernelMode / renderPlanMode / renderPlanFallback)
+// M269: kernel-mode boot options (styleKernelMode / renderPlanMode; renderPlanFallback removed by M413 S4)
 // ---------------------------------------------------------------------------
 test('M269 bootGame: kernel-mode options are validated fail-closed and forwarded verbatim to createWxAirBoot (defaults stay absent)', async () => {
   const calls = [];
@@ -551,38 +551,33 @@ test('M269 bootGame: kernel-mode options are validated fail-closed and forwarded
   // Defaults: none of the kernel-mode keys appear in the boot factory options.
   await entry.bootGame('audit-smoke', {});
   assert.equal(calls.length, 1);
-  for (const key of ['styleKernelMode', 'renderPlanMode', 'renderPlanFallback']) {
+  for (const key of ['styleKernelMode', 'renderPlanMode']) {
     assert.equal(Object.prototype.hasOwnProperty.call(calls[0], key), false, `unset ${key} must not be forwarded`);
   }
 
-  // Explicit valid values forward verbatim (kernel + migration fallback).
+  // Explicit valid values forward verbatim (kernel modes).
   await entry.bootGame('audit-smoke', {
     styleKernelMode: 'kernel',
     renderPlanMode: 'kernel',
-    renderPlanFallback: 'js',
   });
   assert.equal(calls.length, 2);
   assert.equal(calls[1].styleKernelMode, 'kernel');
   assert.equal(calls[1].renderPlanMode, 'kernel');
-  assert.equal(calls[1].renderPlanFallback, 'js');
 
   // Explicit default-compatible values and null forward verbatim; the
-  // assembly normalizes null back to the default js/null behavior.
+  // assembly normalizes null back to the default behavior.
   await entry.bootGame('audit-smoke', {
     styleKernelMode: 'js',
     renderPlanMode: null,
-    renderPlanFallback: null,
   });
   assert.equal(calls.length, 3);
   assert.equal(calls[2].styleKernelMode, 'js');
   assert.equal(calls[2].renderPlanMode, null);
-  assert.equal(calls[2].renderPlanFallback, null);
 
   // Invalid values fail closed before the boot factory is called.
   for (const [key, values] of [
     ['styleKernelMode', ['wasm', 'JS', '', 1, 0, true, false, {}, []]],
     ['renderPlanMode', ['wasm', 'JS', '', 1, 0, true, false, {}, []]],
-    ['renderPlanFallback', ['kernel', 'JS', '', 1, 0, true, false, {}, []]],
   ]) {
     for (const value of values) {
       await assert.rejects(
@@ -632,7 +627,7 @@ test('M323 bootGame option allowlist is explicit, frozen and rejects unknown key
     // forwarded airOptions keys
     'precompiledRules', 'keyframes', 'keyframesOf', 'getKeyframes',
     'fontAsset', 'fontAssets', 'fontAssetFamily',
-    'styleKernelMode', 'renderPlanMode', 'renderPlanFallback',
+    'styleKernelMode', 'renderPlanMode',
     'screenCanvas', 'connectInput', 'viewport', 'doc', 'runGameScripts', 'window',
     'resourceMap', 'images', 'rendererOptions', 'env', 'defaultScroll',
   ]) {
@@ -642,7 +637,7 @@ test('M323 bootGame option allowlist is explicit, frozen and rejects unknown key
     'allowCssTextCompile', 'strictFontAsset', 'fontPath', 'fontFaces', 'faces', 'fontBytes',
     'fontWasmPackagePath', 'layoutWasmPackagePath', 'legacyTwoWasm', 'fontWasmBytes', 'wasmBytes',
     'packagePath', 'cssTexts', 'fontMetricsProvider', 'metricsProvider', 'subpackage',
-    'subpackageName', 'coreExports', 'coreWasmBytes', 'host',
+    'subpackageName', 'coreExports', 'coreWasmBytes', 'host', 'renderPlanFallback',
   ]) {
     assert.equal(WX_ENTRY_BOOT_OPTION_KEYS.includes(retired), false, `retired option ${retired} must not be allowlisted`);
   }
@@ -688,7 +683,6 @@ test('M323 bootGame allowlist still forwards airOptions keys verbatim (keyframes
     getKeyframes: provider,
     styleKernelMode: 'kernel',
     renderPlanMode: 'kernel',
-    renderPlanFallback: 'js',
     screenCanvas: canvas,
     connectInput: false,
     fontAssetFamily: 'BoundFamily',
@@ -699,7 +693,6 @@ test('M323 bootGame allowlist still forwards airOptions keys verbatim (keyframes
   assert.equal(opts.getKeyframes, provider);
   assert.equal(opts.styleKernelMode, 'kernel');
   assert.equal(opts.renderPlanMode, 'kernel');
-  assert.equal(opts.renderPlanFallback, 'js');
   assert.equal(opts.screenCanvas, canvas);
   assert.equal(opts.connectInput, false);
   assert.equal(opts.fontAssetFamily, 'BoundFamily');

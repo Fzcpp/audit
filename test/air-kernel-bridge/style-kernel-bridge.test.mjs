@@ -36,6 +36,7 @@ import {
   STYLE_KERNEL_UST1_VERSION,
   STYLE_KERNEL_WASM_RELATIVE_PATH,
   TREE_FLAG_SCHEMA_REV1,
+  TREE_FLAG_SCHEMA_REV2,
   TREE_FLAG_SAFE_AREA_INSETS,
   TREE_FLAG_UA_DEFAULTS,
   apr1StatusToJsErrorName,
@@ -688,8 +689,9 @@ test('M67 encodeTree is byte-identical to the M15 harness and indices map to pre
     Array.from(encodeTree(customRoot)),
     Array.from(referenceEncodeTree(customRoot, {})),
   );
-  // M141/M167: schemaRev 1 forwards TREE_FLAG_SCHEMA_REV1 and stays
-  // byte-identical to the M15 harness; invalid revs fail closed typed.
+  // M141/M167/M420: schemaRev 1 forwards TREE_FLAG_SCHEMA_REV1, schemaRev 2
+  // forwards TREE_FLAG_SCHEMA_REV1 | TREE_FLAG_SCHEMA_REV2; both stay
+  // byte-identical to the M15 harness and invalid revs fail closed typed.
   const rev1Options = { viewport: { width: 640, height: 480 }, defaultFontSize: 14, schemaRev: 1 };
   assert.deepEqual(
     Array.from(encodeTree(customRoot, rev1Options)),
@@ -699,7 +701,20 @@ test('M67 encodeTree is byte-identical to the M15 harness and indices map to pre
     Array.from(encodeTree(CORPUS_TREE, { viewport: VIEWPORT, schemaRev: 1 })),
     Array.from(referenceEncodeTree(CORPUS_TREE, { viewport: VIEWPORT, schemaRev: 1 })),
   );
-  for (const badSchemaRev of [2, -1, '1', null]) {
+  const rev2Options = { viewport: { width: 640, height: 480 }, defaultFontSize: 14, schemaRev: 2 };
+  const rev2Bytes = encodeTree(customRoot, rev2Options);
+  assert.deepEqual(Array.from(rev2Bytes), Array.from(referenceEncodeTree(customRoot, rev2Options)));
+  const rev2View = new DataView(rev2Bytes.buffer, rev2Bytes.byteOffset, rev2Bytes.byteLength);
+  assert.equal(
+    rev2View.getUint32(36, true),
+    TREE_FLAG_UA_DEFAULTS | TREE_FLAG_SCHEMA_REV1 | TREE_FLAG_SCHEMA_REV2,
+    'schemaRev 2 forwards TREE_FLAG_SCHEMA_REV1 | TREE_FLAG_SCHEMA_REV2',
+  );
+  assert.deepEqual(
+    Array.from(encodeTree(CORPUS_TREE, { viewport: VIEWPORT, schemaRev: 2 })),
+    Array.from(referenceEncodeTree(CORPUS_TREE, { viewport: VIEWPORT, schemaRev: 2 })),
+  );
+  for (const badSchemaRev of [-1, 3, '1', null]) {
     assert.throws(
       () => encodeTree(customRoot, { schemaRev: badSchemaRev }),
       hasCode(STYLE_KERNEL_ERROR.INVALID_TREE),
