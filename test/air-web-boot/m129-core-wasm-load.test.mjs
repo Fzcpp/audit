@@ -1,11 +1,12 @@
 // M129: optional unified audit_core.wasm loading path in air-web-boot
 // (M132 real-assembly consumption: layout engine, font shaper, runtime deps).
 // Pure Node with mocked fetchers/decompressors only: no browser, no network.
-// The committed crates/audit-core/dist-v3/audit_core.wasm is the linked unified
-// ABI v3 core (abi 3, caps 0x1ffe), loaded for real by the real-assembly tests
-// below. Stub-assembly capability-variant and compact brotli fixtures use a
-// synthetic ABI v3 bridge module (export names derived from the core-loader v3
-// profile, never a hardcoded count) and the real dist-v3 core exports.
+// The committed crates/audit-core/dist-v4/audit_core.wasm is the linked unified
+// ABI v4 core (abi 4, caps 0x7ffe) and the M386 default core artifact, loaded
+// for real by the real-assembly tests below. Stub-assembly capability-variant
+// and compact brotli fixtures use a synthetic ABI v3 bridge module (export
+// names derived from the core-loader v3 profile, never a hardcoded count) and
+// the real dist-v3 core exports; boot still accepts ABI [3, 4] candidates.
 // Brotli payloads are real (node:zlib) like M109.
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -198,15 +199,15 @@ function stubBoot(extra = {}) {
 test('M129 candidate resolution mirrors the layout contract (default rel + override)', () => {
   assert.equal(
     resolveCoreWasmUrl('https://games.test/m129/index.html'),
-    'https://games.test/crates/audit-core/dist-v3/audit_core.wasm',
+    'https://games.test/crates/audit-core/dist-v4/audit_core.wasm',
     'root-relative candidate wins first for absolute bases',
   );
   const defaults = resolveCoreWasmUrlCandidates('https://games.test/m129/index.html');
   assert.deepEqual(defaults, [
-    'https://games.test/crates/audit-core/dist-v3/audit_core.wasm',
-    'https://games.test/m129/crates/audit-core/dist-v3/audit_core.wasm',
-    '/crates/audit-core/dist-v3/audit_core.wasm',
-    'crates/audit-core/dist-v3/audit_core.wasm',
+    'https://games.test/crates/audit-core/dist-v4/audit_core.wasm',
+    'https://games.test/m129/crates/audit-core/dist-v4/audit_core.wasm',
+    '/crates/audit-core/dist-v4/audit_core.wasm',
+    'crates/audit-core/dist-v4/audit_core.wasm',
   ]);
   const custom = resolveCoreWasmUrlCandidates(BASE, CORE_PLAIN);
   assert.deepEqual(custom, [CORE_PLAIN], 'explicit override resolves against bases only');
@@ -449,8 +450,8 @@ test('M129 explicit coreWasmUrl with every candidate missing fails closed CORE_W
   }
 });
 
-test('M129 committed audit_core.wasm loads through the real core-loader contract', async () => {
-  const coreBytes = readDist('crates/audit-core/dist-v3/audit_core.wasm');
+test('M129 committed audit_core.wasm (default dist-v4) loads through the real core-loader contract', async () => {
+  const coreBytes = readDist('crates/audit-core/dist-v4/audit_core.wasm');
   const stubAssembly = createStubAssemblyFactory();
   const boot = createAirGameBoot({
     env: createFakeEnv().env,
@@ -463,17 +464,18 @@ test('M129 committed audit_core.wasm loads through the real core-loader contract
   });
   try {
     await boot.init();
-    assert.equal(boot.core.capabilities, 0x1ffe);
-    assert.equal(boot.core.exports.air_core_abi_version(), 3);
-    assert.equal(boot.core.exports.air_core_capabilities(), 0x1ffe);
-    assert.ok(Object.keys(boot.core.exports).length >= CORE_FUNCTION_EXPORTS.length + 1, 'ABI v3 export surface (175 functions incl. content-info trio + memory, plus linker globals)');
+    assert.equal(boot.core.capabilities, 0x7ffe);
+    assert.equal(boot.core.exports.air_core_abi_version(), 4);
+    assert.equal(boot.core.exports.air_core_capabilities(), 0x7ffe);
+    assert.ok(Object.keys(boot.core.exports).length >= CORE_FUNCTION_EXPORTS.length + 1, 'ABI v4 export surface (193 functions incl. content-info trio + 18 ABI v4 render exports + memory, plus linker globals)');
     assert.ok(boot.core.memory && typeof boot.core.memory.buffer.byteLength === 'number');
     assert.equal(stubAssembly.instances[0].record.options.unifiedCore, boot.core);
     const diag = boot.getDiagnostics().core;
     assert.equal(diag.enabled, true);
     assert.equal(diag.source, 'plain');
     assert.equal(diag.url, CORE_PLAIN);
-    assert.equal(diag.capabilities, 0x1ffe);
+    assert.equal(diag.capabilities, 0x7ffe);
+    assert.equal(diag.abiVersion, 4);
     assert.equal(diag.decompressedBytes, coreBytes.byteLength);
   } finally {
     boot.dispose();
@@ -935,7 +937,7 @@ test('M132/M233/M256 real assembly core-only boot rejects a core lacking the ful
 });
 
 
-test('M375 web-boot accepts the committed ABI v4 dist-v4 core (abi 4, caps 0x7ffe, 193 functions) and keeps the dist-v3 default path', async () => {
+test('M386 web-boot default core path resolves the committed ABI v4 dist-v4 core (abi 4, caps 0x7ffe, 193 functions)', async () => {
   const v4Bytes = readDist('crates/audit-core/dist-v4/audit_core.wasm');
   const stubAssembly = createStubAssemblyFactory();
   const boot = createAirGameBoot({

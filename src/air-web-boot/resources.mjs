@@ -63,11 +63,12 @@
  *   or a failed/oversized plain fetch are rethrown typed, nothing is
  *   invented. `maxBytes` caps the compressed payload first and the
  *   decompressed payload second; the wasm magic header is verified.
- * - `resolveCoreWasmUrlCandidates(baseUrl, override, envHref)` (M129):
+ * - `resolveCoreWasmUrlCandidates(baseUrl, override, envHref)` (M129/M386):
  *   unified-core candidate resolution mirroring `resolveLayoutKernelUrlCandidates`
- *   with `crates/audit-core/dist-v3/audit_core.wasm` as the default relative path;
- *   an explicit override is resolved against the bases only (no root/relative
- *   fallbacks), mirroring the layout override contract.
+ *   with `crates/audit-core/dist-v4/audit_core.wasm` (ABI v4, the S3a default
+ *   core profile) as the default relative path; an explicit override is
+ *   resolved against the bases only (no root/relative fallbacks), mirroring
+ *   the layout override contract.
  */
 
 import { resolveUrl, defaultBaseHref } from '../air-webhost/url.mjs';
@@ -920,13 +921,14 @@ export function createWasmLoader(config) {
   };
 }
 
-// ---- unified core candidate resolution (M129) ----
+// ---- unified core candidate resolution (M129/M386) ----
 // Mirrors `resolveLayoutKernelUrlCandidates` in boot.mjs exactly, with the
-// unified persistent core (`crates/audit-core/dist-v3/audit_core.wasm`, ABI
-// v3, ADR-030) as the default relative path. An explicit override is resolved
-// against the bases only (no root/`rel` fallbacks), mirroring the layout
-// override contract.
-export const CORE_WASM_REL = 'crates/audit-core/dist-v3/audit_core.wasm';
+// unified persistent core (`crates/audit-core/dist-v4/audit_core.wasm`, ABI
+// v4, ADR-030) as the default relative path (M386 S3a flip: dist-v3 ->
+// dist-v4; the boot core-loader still accepts ABI v3/v4 candidates [3, 4]).
+// An explicit override is resolved against the bases only (no root/`rel`
+// fallbacks), mirroring the layout override contract.
+export const CORE_WASM_REL = 'crates/audit-core/dist-v4/audit_core.wasm';
 export const CORE_WASM_ROOT_PATH = `/${CORE_WASM_REL}`;
 
 export function resolveCoreWasmUrlCandidates(baseUrl, override, envHref = null) {

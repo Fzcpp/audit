@@ -53,8 +53,8 @@ function readDist(rel) {
   return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength).slice();
 }
 
-const CORE_BYTES = readDist('crates/audit-core/dist-v3/audit_core.wasm');
-const CORE_BR_BYTES = readDist('crates/audit-core/dist-v3/audit_core.wasm.br');
+const CORE_BYTES = readDist('crates/audit-core/dist-v4/audit_core.wasm');
+const CORE_BR_BYTES = readDist('crates/audit-core/dist-v4/audit_core.wasm.br');
 
 function restoreDefaultLayoutWasm() {
   setDefaultLayoutWasmSource(readLayoutWasm());
@@ -90,15 +90,15 @@ test('M183 default real-assembly boot fetches audit_core.wasm and forwards layou
     await boot.init();
     assert.ok(boot.core, 'default boot loads the unified core');
     assert.equal(boot.unifiedCore, boot.core, 'unifiedCore aliases core');
-    assert.equal(boot.core.capabilities, 0x1ffe);
+    assert.equal(boot.core.capabilities, 0x7ffe);
     assert.deepEqual(calls, [CORE_URL], 'only the default core candidate is fetched (no standalone layout/shaper wasm)');
     assert.equal(calls.some((url) => url.includes('audit_layout_kernel') || url.includes('audit_font_shaper')), false);
     const diag = boot.getDiagnostics().core;
     assert.equal(diag.enabled, true);
-    assert.equal(diag.abiVersion, 3);
+    assert.equal(diag.abiVersion, 4);
     assert.equal(diag.source, 'plain');
     assert.equal(diag.url, CORE_URL);
-    assert.equal(diag.capabilities, 0x1ffe);
+    assert.equal(diag.capabilities, 0x7ffe);
     const handle = boot.runtimeHandle;
     assert.ok(handle, 'real assembly handle exposed');
     assert.equal(handle.shaper instanceof AirFontShaper, true, 'font engine wraps the core FONT namespace');
@@ -143,7 +143,7 @@ test('M183 default boot falls back to audit_core.wasm.br after a plain 404 (fail
       },
     });
     await boot.init();
-    assert.equal(boot.core.capabilities, 0x1ffe);
+    assert.equal(boot.core.capabilities, 0x7ffe);
     assert.deepEqual(calls.slice(0, 2), [CORE_URL, CORE_BR_URL], 'plain candidate probed first, then the .wasm.br twin');
     const diag = boot.getDiagnostics().core;
     assert.equal(diag.enabled, true);
