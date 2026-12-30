@@ -2,7 +2,9 @@
 
 > 适用范围：`audit` 离线组件模板 IR 的模板主键、外部依赖闭包、槽位模型、伪元素内建绘制子槽、CSS 属性到实例字段/脏级映射、CSS 变量反向索引、`statePatch` 状态补丁表与纯数据二进制格式。渲染合批与离屏 pass 岛见 [03-RENDERING-AND-BATCHING](03-RENDERING-AND-BATCHING.md)；布局与文本度量细节见 [04-LAYOUT-AND-TEXT-PIPELINE](04-LAYOUT-AND-TEXT-PIPELINE.md)；DOM 桥与 L1/L2/L3 回退执行体见 [05-DOM-BRIDGE-AND-FALLBACK](05-DOM-BRIDGE-AND-FALLBACK.md)；质量门见 [06-QUALITY-GATES-AND-MILESTONES](06-QUALITY-GATES-AND-MILESTONES.md)；编译器与加载器统一字节契约见 §8.7；当前任务进度、工程手册与证据台账分别见 [`09-CURRENT-STATUS-AND-ROADMAP.md`](09-CURRENT-STATUS-AND-ROADMAP.md)、[`10-ENGINEERING-HANDBOOK.md`](10-ENGINEERING-HANDBOOK.md)、[`11-EVIDENCE-LEDGER.md`](11-EVIDENCE-LEDGER.md)。
 
-> **2026-12-30 状态指针（as-of base `e415afee4`，M246）**：本文为 IR 规范正文；当前合入状态、统一核心 v1（1,655,589 B / 112 exports / ABI 1 / `0x7e`）与 ABI v2 `dist-v2`（2,197,205 B / 159 exports / ABI 2 / `0xffe`，feature 默认 off、Web/wx 运行默认已切 `dist-v2`）产物数字及本波在途见 [`09-CURRENT-STATUS-AND-ROADMAP.md`](09-CURRENT-STATUS-AND-ROADMAP.md) §0.1k（上一轮 as-of `e6e223f7` 快照见 §0.1j）。
+> **2026-12-30 状态指针（as-of base `6ac5cc6`，M263）**：本文为 IR 规范正文；当前合入状态、统一核心 v1（1,722,438 B / 112 exports / ABI 1 / `0x7e`）、ABI v2 `dist-v2`（2,293,158 B / 159 exports / ABI 2 / `0xffe`）与 **ABI v3 `dist-v3`（2,315,944 B / 175 exports / ABI 3 / `0x1ffe`，`CAP_ARENA_HANDOFF 0x1000`）** 产物数字及 M259–M262 在途见 [`09-CURRENT-STATUS-AND-ROADMAP.md`](09-CURRENT-STATUS-AND-ROADMAP.md) §0.1l（上一轮 as-of `e415afee4` 快照见 §0.1k、`e6e223f7` 见 §0.1j）。
+>
+> **2026-12-30 状态指针（上一轮，as-of base `e415afee4`，M246；已被上方 as-of `6ac5cc6` supersede，原文保留）**：本文为 IR 规范正文；当前合入状态、统一核心 v1（1,655,589 B / 112 exports / ABI 1 / `0x7e`）与 ABI v2 `dist-v2`（2,197,205 B / 159 exports / ABI 2 / `0xffe`，feature 默认 off、Web/wx 运行默认已切 `dist-v2`）产物数字及本波在途见 [`09-CURRENT-STATUS-AND-ROADMAP.md`](09-CURRENT-STATUS-AND-ROADMAP.md) §0.1k（上一轮 as-of `e6e223f7` 快照见 §0.1j）。
 
 ## 0. 基线、口径与证据分层
 

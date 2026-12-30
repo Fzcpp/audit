@@ -1,10 +1,12 @@
 # 11 · 证据账本：历史参照、M0a/M0b/M1/M2 局部实测、MS1 与持续自治批次证据对照
 
-## 0. 最新证据坐标与未达标总表（2026-12-30，as-of base `e415afee4`；迁移期政策见 ADR-032 / `docs/12` §10）
+## 0. 最新证据坐标与未达标总表（2026-12-30，as-of base `6ac5cc6`；迁移期政策见 ADR-032 / `docs/12` §10）
 
-> **2026-12-30 最新坐标（M246 同步）**：最新证据为 **§0.1i**（as-of `e415afee4049f9d4d10bab48379861694885ce62`，M212–M241 已合入、M240/M242/M243/M244/M245 在途，产物数字为 `e415afee4` 树实测）；§0.1h（as-of `e6e223f7`）、§0.1g（as-of `820de50b`）与 §0.1b–§0.1f 及 §1 以下为历史时点证据留档。本节以下旧段原文保留。
+> **2026-12-30 最新坐标（M263 同步）**：最新证据为 **§0.1j**（as-of `6ac5cc67909a46a1fcbf5b76b94f5fcea29971d7`，M240–M258 已合入、M259–M262 在途，产物数字为 `6ac5cc6` 树实测）；§0.1i（as-of `e415afee4`）、§0.1h（as-of `e6e223f7`）、§0.1g（as-of `820de50b`）与 §0.1b–§0.1f 及 §1 以下为历史时点证据留档。本节以下旧段原文保留。
 
-> **2026-12-30 上一轮坐标（历史留档，as-of `820de50b`，M185）**：§0.1g 为上一轮合并状态（M134–M179 已合入、M180–M184 在途）与实测产物；§0.1b–§0.1f 及 §1 以下为历史时点证据留档。ADR-032 迁移期政策（架构优先、允许回归、逐任务测试与计时/性能测试延后到稳定化、评审只阻塞架构/数据完整性/内存安全/ABI 契约、波次 32 并行、每波 commit+push）只延后执行与阻塞，**不改变任何「未通过」结论与硬门数值**；延后测试/已知回归 backlog 见 `docs/09` §0.1i。
+> **2026-12-30 上一轮坐标（历史留档，as-of `e415afee4`，M246）**：最新证据为 §0.1i（M212–M241 已合入、M240/M242/M243/M244/M245 在途）；§0.1b–§0.1h 及 §1 以下为历史时点证据留档。ADR-032 迁移期政策（架构优先、允许回归、逐任务测试与计时/性能测试延后到稳定化、评审只阻塞架构/数据完整性/内存安全/ABI 契约、波次 32 并行、每波 commit+push）只延后执行与阻塞，**不改变任何「未通过」结论与硬门数值**；延后测试/已知回归 backlog 见 `docs/09` §0.1i。
+
+> **2026-12-30 上一轮坐标（历史留档，as-of `e6e223f7` / `820de50b`，M216 / M185）**：§0.1h（as-of `e6e223f7`）、§0.1g（as-of `820de50b`）与 §0.1b–§0.1f 及 §1 以下为历史时点证据留档。ADR-032 迁移期政策只延后执行与阻塞，**不改变任何「未通过」结论与硬门数值**；延后测试/已知回归 backlog 见 `docs/09` §0.1i。
 
 > **终态架构愿景（2026-12-29，ADR-030，用户决策）**：重 Rust 轻 JS——计算与状态内核收敛 Rust→wasm 持久核心、JS 仅宿主薄壳。支持性实测【代码实证】：引擎 JS minified 4,017,320 B（gzip 910,568 B / Brotli 681,443 B）；layout wasm 790,805 B（Brotli 231,843 B）、font shaper wasm 176,642 B（Brotli 62,587 B），故近端可先做 `.wasm.br` + 真实 Chrome profiling 再逐热点 PoC 迁移（详见 ADR-030 / docs/09 §0.6）。
 
@@ -275,6 +277,53 @@
 | 在途（未合入 `e415afee4`，不预写） | M240（completed pending review，`34386f008`）、M242（active，`3a54a1410`）、M243（completed pending review，`ddcac9ed9`）、M244（active，`5ffa1c4ca`+`5c98c7834`）、M245（completed pending review，`89a89476c`） | 均经 `git log` 复核非 base 祖先；分支提交声明数字未复跑、不合入不计完成。 |
 
 - **诚实红线（不变）**：M1 正式 `windowValid=true` 硬门、M2 十五门、M3、L3/L4 均仍未通过/未验；体积/sha 仅 provenance 不换算时延；本任务未跑 cargo/全量 `node --test`/浏览器；「已合入」为 `git log`/祖先关系事实，不冒称运行时全绿或测试全绿。
+
+### 0.1j 2026-12-30 终态收敛第三波次同步（M240–M258 已合入，M259–M262 在途，as-of base `6ac5cc67909a46a1fcbf5b76b94f5fcea29971d7`，M263 文档同步）
+
+> 基点 `audit-tower-base` = **`6ac5cc67909a46a1fcbf5b76b94f5fcea29971d7`**（短 `6ac5cc6`，merge M258，2026-12-30 09:29:31 +0800 实查）；同步起点为 `e415afee4049f9d4d10bab48379861694885ce62`（M246 merge）。`git rev-list --count e415afee4..6ac5cc6` 实测 **37 提交 = 17 merge + 20 非 merge**。本节 supersede §0.1i 的「在途 M240/M242/M243/M244/M245」与 `e415afee4` 产物数字（历史行保留）；完整合并表、在途清单与终态路线图表见 [`09-CURRENT-STATUS-AND-ROADMAP.md`](09-CURRENT-STATUS-AND-ROADMAP.md) §0.1l。**按 ADR-032 迁移期口径本任务未重跑 cargo/全量 `node --test`/浏览器**（只跑 `node --test test/smoke.test.mjs` 6/6 与 `git diff --check`）；dist 数字为 `6ac5cc6` 树 `WebAssembly.Module.exports/imports` + 实例化（三 core 调 `air_core_abi_version()`/`air_core_capabilities()`，v3 另调 `air_arena_handoff_abi_version()`）+ 文件字节 + `sha256sum` 实测【代码实证】；测试数仅引合入提交/评审/任务台账声明（标注声明来源），不补未跑数字。**核对差异**：任务简报中「layout 1,015,999 B」为 M229/M242 时点值，本树实测 **1,015,696 B**（M247 重建 −303 B，sha256 `343763df…60324`）。
+
+**产物实测（`6ac5cc6` 树，【代码实证】）**：
+
+| 产物 | 字节 | exports / imports | sha256 | 来源 / 边界 |
+|---|---|---|---|---|
+| `crates/audit-core/dist/audit_core.wasm`（ABI v1 默认） | **1,722,438 B** | **112 / 0**（109 函数 + 3 linker；core 2 / style 15 / render 43 / layout 34 / font `fs_*` 15；abi 1、caps `0x7e`） | `133a66379f4927860c01dff23a5a84c20b31a6cb435b2af0751d73de16a82238` | **M257 重编**（`5e730b792`；带入 M252 style content/counter always-on 校验，content-info 未启用；M251 1,712,640 B / `3ce31d8c…`） |
+| `crates/audit-core/dist/audit_core.wasm.br` | **466,548 B** | ratio 0.2709，roundTrip ok，manifest `audit-wasm-core-pack/1` | `28870d22d30b26837c52d7d52bbdd979364e669a64df0f8032fd9ea77538b0c0` | M257 同步刷新（M244 462,449 B / `36c3c4bb…`） |
+| `crates/audit-core/dist-v2/audit_core.wasm`（ABI v2） | **2,293,158 B** | **159 / 0**（156 函数 + 3 linker；layout 40 / render 52 / style 15 / hit 11 / svg 9 / anim 12 / core 2 / font 15；abi 2、caps `0xffe`） | `9ca21802e70e79a4ba219bf11401fd11b050dfb3639775c2882b89af031e4e85` | **M257 重编**（`abi-v2` feature 默认 off；M251 2,283,360 B / `3ef816c9…`、M244 2,278,696 B / `1ad647b4…`） |
+| `crates/audit-core/dist-v2/audit_core.wasm.br` | **575,349 B** | ratio 0.2509，roundTrip ok | `df3fb8fcddff7ddc3bba8818a80320c55650d962af5e80d64013e30bf64e7e5b` | M257 同步刷新（M244 573,037 B / `10e6a689…`） |
+| `crates/audit-core/dist-v3/audit_core.wasm`（ABI v3） | **2,315,944 B** | **175 / 0**（172 函数 + 3 linker；arena 7 / layout 44 / style 17 / render 55 / font 15 / hit 11 / svg 9 / anim 12 / core 2；abi 3、caps `0x1ffe`、`air_arena_handoff_abi_version()=1`、`segment_count()=0` 初始） | `c0c563ebe2697ac431b8aea127500ec50938551ce9a096402a368c1055fed132` | **M257 重编**（M251 首落 2,306,129 B / `ca754a9a…`）；`abi-v3` 默认 off、implies `abi-v2`；契约 `ABI.md` §11 |
+| `crates/audit-core/dist-v3/audit_core.wasm.br` | **581,686 B** | ratio 0.2512，roundTrip ok | `0e6578f9597e4cfa5786ad669c2dd3e9105eac3eb2c001779859e3bb0ea5062a` | M257 同步刷新（M251 578,777 B / `76baa2a3…`） |
+| `crates/audit-layout-kernel/dist/audit_layout_kernel.wasm` | **1,015,696 B** | 37 / 0（默认 34 `air_layout_*` + 3；abi-v2 40 / abi-v3 44） | `343763df1c6984a38f7738ba41cbd3dd30e9e5702877a58b3dfb75d8f7260324` | **M247** abi-v3 producer（`4c5f4b6e6`；M242 后 1,015,999 B / `8e437afc…`，M247 重建 −303 B） |
+| `crates/audit-style-kernel/dist/audit_style_kernel.wasm`（默认） | **687,690 B** | 18 / 0（15 `air_style_*` + 3） | `bfe4e4102267efd3e7a33eebe7244ba0b26f50ddb90c02c1bb3fda98efb28487` | **M252** content/counters + always-on validation（`content-info` 默认 off） |
+| `crates/audit-style-kernel/dist-v3/audit_style_kernel.wasm`（`abi-v3`） | 694,301 B | 20 / 0（17 `air_style_*` + 3） | `e65693b5a661f7ae7a817be96b7a433a869ebf88dd8b1aabb668748cf3274979` | M252 重编（M245 producer + M248 media/state） |
+| `crates/audit-style-kernel/dist-content/audit_style_kernel.wasm`（`content-info`） | 713,194 B | 21 / 0（18 + 3；+`air_style_content_count/ptr/len`） | `4f94d1a4344e50e5379ee93b525394c907d99e9c1397b2f29b72c4389f539ce8` | **M252** SCT1 ContentInfo（默认-off feature；**未链接进任何 core profile**） |
+| `crates/audit-style-kernel/dist-content-v3/audit_style_kernel.wasm`（`abi-v3,content-info`） | 719,794 B | 23 / 0（20 + 3） | `0df5a40cfb87d698cf19111edd88e984840bc53edb39e7a5413fc2f723b1a797` | M252（20 函数 / 23 exports） |
+| `crates/audit-render-plan-kernel/dist/audit_render_plan_kernel.wasm` | **134,954 B** | 46 / 0（43 函数 + 3；abi-v2 52/55、abi-v3 55/58 面不变，dist 为 feature-off） | `ce437a02ee854bab8edb4a72272ec68ae59656c07b5ed25b5fd52c53f8f7561b` | **M258** pseudo-element node kind 2 slice（`2465aaff2`；M243 时 124,727 B） |
+| `crates/audit-font-shaper/dist/audit_font_shaper.wasm` | 197,284 B | 18 / 0 | `17abff9b6f13d5e1525a3eba08c3e5b20bcbe82d5cfffe50863165cd015b80e0` | 未变（M213） |
+| `crates/audit-ust1/dist/audit_ust1.wasm` | 216,960 B | 14 / 0 | `6b6d59ab7876c462625466ba78d96791b2e26d0b877bd74e0f9cbc4917642d7c` | 未变（M224；仅 parity harness） |
+| `crates/audit-hit-kernel/dist/audit_hit_kernel.wasm` | 62,473 B | 14 / 0 | `be0c2118a29de06bae5c5f5d9f4619f2bf97c1cf79c1f8fc13c4eec41730f11d` | 未变（M201） |
+| `crates/audit-svg-kernel/dist/audit_svg_kernel.wasm` | 272,233 B | 12 / 0 | `fceb64edc045916ef68dc40a5308c1f0402d07e44bfcdc736a2de1c37176a376` | 未变（M202） |
+| `crates/audit-anim-kernel/dist/audit_anim_kernel.wasm` | **468,851 B** | 15 / 0 | `214b1e0eab2d90e1e4071ca7d9cbd0f03768fc5d2f32d46b4d595a967b4713d6` | **M244** 重编（`274688dda` 补 style `grid.rs` path include；M224 r1 439,021 B / `06ac74b2…`） |
+
+- 资产计数（`6ac5cc6` 实测）：`src/` **25 目录 / 187 个 `.mjs`**（`e415afee4` 182，+5；0 个 `node:` 导入）、`tools/` **34 目录 / 232 文件**（不变）、`test/` **69 个测试子目录 + `smoke.test.mjs`**（**1,293 个 `.test.mjs` / 1,339 个 `.mjs`**；+23 / +23）、`reports/` 23 目录、`prototypes/` 4 目录、`crates/` **11 个 crate**（`audit-font-metrics`/`audit-arena` 仍 rlib 无 dist）。
+- ABI 口径（【代码实证】）：`crates/audit-core/Cargo.toml` `default = []`、`abi-v2`/`abi-v3` 默认 off（`abi-v3` implies `abi-v2` + layout/render/style 三 kernel `abi-v3`）；style kernel 另有默认-off `abi-v3=[]` 与 `content-info=[]`（独立、不进 core）；`build-wasm --abi 1|2|3`（`DEFAULT_OUT_DIRS` → `dist`/`dist-v2`/`dist-v3`）、`verify-wasm`/`check-core --abi 3`（175 / 172 函数 / `0x1ffe`）。**运行时默认已切 `dist-v3`（M256）**：Web boot `CORE_WASM_REL='crates/audit-core/dist-v3/audit_core.wasm'` + ABI 3 复核（v1/v2 fail-closed）；`wx-wasm-loader` 173 required / 175 allowed、known `0x1ffe`、required `0x111e` 含 `CAP_ARENA_HANDOFF 0x1000`；browser-adapter/sample-runner/demo 切 `dist-v3`；5 个 adapter 接受 ABI 3 保留 v1/v2。
+
+**合并事实对照（`e415afee4..6ac5cc6` 17 merge + 20 非 merge = 37 提交）**：
+
+| 主题 | 任务（merge / 关键提交） | 证据与边界【代码实证】 |
+|---|---|---|
+| BoxExtras Wave C | M240 `9bed716a1`（`d59827b8a`） | `computedBox` 单一来源；`BOX_EXTRAS_FIELDS` 27→18 live + 9 退役名 `RETIRED_BOX_EXTRAS_FIELDS`；`resolvedClipPath`/`clipBox` 显式 computed 通道（`validateClipGeometryRecord`）；`backgroundClip` 保留；5 个无槽残差留 typed 路径（不支 blend/isolation token 抛 `RenderContractError`）；legacy `getBoxExtras` 派生视图因 out-of-scope 消费者保留；m240 评审：air-contracts 411/411，air-style/runtime/assembly 失败集与 base 同（6/70/31 预存）。 |
+| ABI v3 handoff S5-1/2a/3/2b | M245 `8a0907f38`（`fc711c6f6`）、M242 `dd6f8df3d`（`c552465f2`）、M243 `b086feba1`（`38d73af23`）、M247 `d8608f4b9`（`4c5f4b6e6`） | style producer 2 导出（kind1/2、错误 31+code 31..=41、output_generation、`invalidate_owner` fail-closed）；layout consumer 2 导出（错误 44..=54、STYLE_ROWS/STYLE_UST1 借用、原子保旧）；render consumer 3 导出 + rev1 接受仅 `cfg(abi-v3)`（core_embed 43/46、52/55、55/58）；layout producer 9-kind `publish_batch` + TREE_LINKS/CHILDREN + `segment_id` + mutating 导出失效钩子，layout dist **1,015,696 B**（`343763df…`）。m245/m242/m247/m243 评审复跑 cargo/various + JS kernel 602/602（分支/评审声明，本任务未复跑）。 |
+| core 重编与三 profile ABI v3 | M244 `b0712cd5f`（`500427abe`+`274688dda`）、M251 `de52574ec`（`17cd8594a`）、M257 `5df81a0a2`（`5e730b792`） | M244 以 M236 内核重编（v1 1,707,811 / v2 2,278,696，随后被取代）+ anim `grid.rs` include 修复（anim 468,851 B）；M251 落 `abi-v3`、ABI_VERSION 3、caps `0x1ffe`、7 `air_arena_*`、layout 44 / style 17 / render 55、175/172/3、build/verify/check `--abi 3`、JS profile 3、dist-v3 2,306,129 B（评审复跑 byte-identical 三 profile + node 295/295 声明）；M257 以 M252 内核重编三 profile 至当前值（1,722,438 / 2,293,158 / 2,315,944 B，`.br` 466,548 / 575,349 / 581,686 B）。 |
+| style kernel 上下文 / 桥 / 门面 / content | M248 `0cc87ba65`（`0cd4389a6`）、M249 `294f6ae25`（`2c714a99a`）、M250 `7ebb34879`（`5a452c10e`+`fd36ffa4a`）、M252 `a114ef089`（`1023bbd55`） | M248 AST1 header bit3 `TREE_FLAG_MEDIA_CONTEXT`（32 B：6 u32 + f64 aspect_ratio）、媒体语法/`aspect-ratio` 对齐 JS、`:visited` 拒绝、无新导出（评审 cargo 82/92、node 67/67 声明）；M249 bridge UST1/SST1 解码 gridTracks/5-pool + AST1 `safeAreaInsets` bit2（bridge 36/36 声明）；M250 `kernel-{common,rules,tree-encode,resolver}.mjs` 8 新文件 facade stage1（APR1 merge、AST1 v2 encode、contentDelegate、getter 快照缓存；评审 29/29 声明，零既有文件改动/未接默认）；M252 Rust content/counter 解析/栈 + always-on 校验 + `content-info` 默认-off 3 导出（dist 四变体 687,690 / 694,301 / 713,194 / 719,794 B，评审复建逐字节一致、Rust 90/100/100/110 pass 声明）。 |
+| 文档同步 | M246 `0df19ba0f`（`0ff200ede`+`b76f15a33`） | 上一轮 as-of `e415afee4` 文档同步（§0.1k / 本账本 §0.1i）与 r1 M234 v2 `.br` provenance 订正（553,761 B / `2a975980…`）。 |
+| render-plan 默认切换 survey | M253（台账 merged 零 diff；报告仅在 tower inbox） | 两阻塞（rev1 被 abi-v2 kernel 拒；word119 images 行滥发）+ 宿主词 115/116/118；切片 S0a/S0b/S1/S2a–S2i/S3a/S3b/S4/S5；目标适配器 `src/air-runtime/render-plan-core.mjs`、默认翻转与删 JS body/bridge 路径。 |
+| JS 桥消费 handoff 段 | M254 `7cc924bfb`（`a7efb9f7c`） | `handoff-segments.mjs`（798 行）ABI 3 + `CAP_ARENA_HANDOFF` fail-closed 绑定与 7 `air_arena_*` 客户端；style `resolveToSegments`（poisoned-export 证不触 `styles_ptr`/`side_bytes_*`）、layout `layoutTree({handoff})` 与 9 kind publish、render `buildFromSegments`、runtime `invokeRenderPlanKernelFromSegments`；评审复跑新增 21/21 声明、对 committed dist-v3 parity。 |
+| word119 合同 | M255 `cc92ac334`（`b89c6f824`） | JS emitter word119/images 行仅真实单 URL / 非默认 object-fit / 非默认 object-position；冻结 `SIDE_TABLE_RENDER_PAINT_WORDS=[108,109,110,111,112,113,114,117,119]`、`SIDE_TABLE_HOST_OWNED_WORDS=[115,116,118]`；评审披露 Rust `crates/audit-style-kernel/src/emit.rs:2213` 仍 `box_extras.is_some() \|\| single_url.is_some()` 分歧、air-ust1 golden 5 个旧期望、M184 探针旧期望（均未在本波修复）。 |
+| Web/wx/tools ABI v3 切默认 | M256 `254ec4f08`（`664bbe333`） | Web boot 默认 `dist-v3`（abi 3、caps `0x1ffe`，注入 core 复核 ABI 3，v1/v2 fail-closed）；wx loader 173/175 + `0x111e`；browser-adapter/sample-runner/demo `dist-v3`；5 adapter 接受 ABI 3 保留 v1/v2；分支声明 bundle 107 loaded / 104 bundled。 |
+| render kernel 伪元素切片 | M258 `6ac5cc679`（`2465aaff2`） | node kind 2（pseudo code/content/extra-clip 等位，features 25–28 + 9 protocol 码）、children CSR 序复刻 `orderPaintEntries`、pseudo box/content glyph/placeholder BOX role 8、words 68/69；export 面不变（43/46、52/55、55/58），feature-off dist **134,954 B**（`ce437a02…`）；评审复跑 Rust 7+12+21+13、JS 新 13 项声明（预存 UST1 fixture pin 同 base 红）。 |
+| 在途（未合入 `6ac5cc6`，不预写） | M259（completed，尖 `7e932d1af`，merge-base `7cc924bfb`，S1 adapter+`renderPlanMode` opt-in，8 文件 +4,558/−34）、M260（completed，尖 `37d385175`，merge-base `7cc924bfb`，assembly `styleKernelMode` opt-in，4 文件 +1,767/−29）、M261（completed，尖 `04faff791`，merge-base `6ac5cc6`，core 重建带 M258：v1 1,730,856 / v2 2,303,020 / v3 2,325,915 B，15 文件 +208/−130）、M262（active，尖 `6ac5cc6` 无提交，S2a mirrors/text-shadow halo） | 均经 `git merge-base --is-ancestor`/分支尖复核非 base 祖先（M262 无提交）；分支提交声明数字未复跑、不合入不计完成。 |
+
+- **诚实红线（不变）**：M1 正式 `windowValid=true` 硬门、M2 十五门、M3、L3/L4 均仍未通过/未验；体积/sha 仅 provenance 不换算时延；本任务未跑 cargo/全量 `node --test`/浏览器；「已合入」为 `git log`/祖先关系事实，不冒称运行时全绿或测试全绿；评审/分支声明测试数已标注来源；M235/M237/M253 survey 报告未入库，仅以 tower 台账/收件箱与摘要为准。
 
 ### 0.2 明确**未通过 / 未测**的硬门与结论（诚实红线）
 
