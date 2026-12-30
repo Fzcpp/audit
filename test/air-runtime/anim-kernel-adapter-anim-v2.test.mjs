@@ -24,7 +24,9 @@ import {
   ANIM_KERNEL_ANIM_V2_PROBE_FLAGS,
   ANIM_KERNEL_CONTEXT,
   ANIM_KERNEL_CORE_ABI_VERSION_V4,
+  ANIM_KERNEL_CORE_ABI_VERSION_V5,
   ANIM_KERNEL_KNOWN_CAPABILITIES_V4,
+  ANIM_KERNEL_KNOWN_CAPABILITIES_V5,
   ANIM_KERNEL_SUPPORTED_CORE_ABI_VERSIONS,
   ANIM_KERNEL_ERROR,
   ANIM_KERNEL_METADATA,
@@ -1629,7 +1631,9 @@ test('fake anim-v2 core: registry fails closed when ANM1 metadata is missing', (
 test('M376 anim-kernel-adapter accepts core ABI v4 with caps 0x7ffe', () => {
   assert.equal(ANIM_KERNEL_CORE_ABI_VERSION_V4, 4);
   assert.equal(ANIM_KERNEL_KNOWN_CAPABILITIES_V4, 0x7ffe);
-  assert.deepEqual([...ANIM_KERNEL_SUPPORTED_CORE_ABI_VERSIONS], [2, 3, 4]);
+  assert.equal(ANIM_KERNEL_CORE_ABI_VERSION_V5, 5);
+  assert.equal(ANIM_KERNEL_KNOWN_CAPABILITIES_V5, 0xfffffe);
+  assert.deepEqual([...ANIM_KERNEL_SUPPORTED_CORE_ABI_VERSIONS], [2, 3, 4, 5]);
   const base = loadV3Core();
   const mk = (abi, caps) => {
     const exportsObj = Object.create(base.exports);
@@ -1640,6 +1644,10 @@ test('M376 anim-kernel-adapter accepts core ABI v4 with caps 0x7ffe', () => {
   const v4 = createAnimKernelAdapter({ core: mk(4, 0x7ffe) });
   assert.equal(v4.coreAbiVersion, 4);
   assert.equal(v4.capabilities, 0x7ffe);
+  // M444: core ABI v5 (known mask 0xfffffe) is accepted as v3-or-better.
+  const v5 = createAnimKernelAdapter({ core: mk(5, 0xfffffe) });
+  assert.equal(v5.coreAbiVersion, 5);
+  assert.equal(v5.capabilities, 0xfffffe);
   // v3 unchanged: 0x1ffe accepted, 0x7ffe rejected as unknown bits.
   const v3 = createAnimKernelAdapter({ core: mk(3, 0x1ffe) });
   assert.equal(v3.coreAbiVersion, 3);
@@ -1647,5 +1655,8 @@ test('M376 anim-kernel-adapter accepts core ABI v4 with caps 0x7ffe', () => {
   expectError(() => createAnimKernelAdapter({ core: mk(3, 0x7ffe) }), ANIM_KERNEL_ERROR.CAPABILITIES_INVALID, 'v3 0x7ffe unknown bits');
   expectError(() => createAnimKernelAdapter({ core: mk(4, 0xfffe) }), ANIM_KERNEL_ERROR.CAPABILITIES_INVALID, 'v4 0xfffe unknown bits');
   expectError(() => createAnimKernelAdapter({ core: mk(4, 0x7bfe) }), ANIM_KERNEL_ERROR.CAPABILITY_MISSING, 'v4 missing CAP_ANIM');
-  expectError(() => createAnimKernelAdapter({ core: mk(5, 0x7ffe) }), ANIM_KERNEL_ERROR.CORE_ABI_VERSION_MISMATCH, 'v5 rejected');
+  expectError(() => createAnimKernelAdapter({ core: mk(4, 0xfffffe) }), ANIM_KERNEL_ERROR.CAPABILITIES_INVALID, 'v4 0xfffffe unknown bits');
+  expectError(() => createAnimKernelAdapter({ core: mk(5, 0x1fffffe) }), ANIM_KERNEL_ERROR.CAPABILITIES_INVALID, 'v5 0x1fffffe unknown bits');
+  expectError(() => createAnimKernelAdapter({ core: mk(5, 0xfffffe & ~0x400) }), ANIM_KERNEL_ERROR.CAPABILITY_MISSING, 'v5 missing CAP_ANIM');
+  expectError(() => createAnimKernelAdapter({ core: mk(6, 0x7ffe) }), ANIM_KERNEL_ERROR.CORE_ABI_VERSION_MISMATCH, 'abi 6 rejected');
 });

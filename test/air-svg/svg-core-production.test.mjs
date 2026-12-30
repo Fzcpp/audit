@@ -181,8 +181,23 @@ test('M376 svg-core-adapter accepts core ABI v4 (caps 0x7ffe) and keeps v3 at 0x
     (err) => err instanceof SvgCoreAdapterError
       && err.code === SVG_CORE_ERROR.CAPABILITY_MISSING,
   );
+  // M444: core ABI v5 (known mask 0xfffffe) is accepted; v4 rejects bits
+  // above 0x7ffe and v5 rejects bits above 0xfffffe.
+  const v5 = createSvgCoreAdapter(mk(5, 0xfffffe));
+  assert.equal(v5.coreAbiVersion, 5);
+  assert.equal(v5.capabilities, 0xfffffe);
   assert.throws(
-    () => createSvgCoreAdapter(mk(5, 0x7ffe)),
+    () => createSvgCoreAdapter(mk(4, 0xfffffe)),
+    (err) => err instanceof SvgCoreAdapterError
+      && err.code === SVG_CORE_ERROR.CAPABILITIES_INVALID,
+  );
+  assert.throws(
+    () => createSvgCoreAdapter(mk(5, 0x1fffffe)),
+    (err) => err instanceof SvgCoreAdapterError
+      && err.code === SVG_CORE_ERROR.CAPABILITIES_INVALID,
+  );
+  assert.throws(
+    () => createSvgCoreAdapter(mk(6, 0x7ffe)),
     (err) => err instanceof SvgCoreAdapterError
       && err.code === SVG_CORE_ERROR.CORE_ABI_VERSION_MISMATCH,
   );

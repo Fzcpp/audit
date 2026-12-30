@@ -8,9 +8,11 @@
 //     partial surfaces keep `filterMatrixAvailable` false; stride mismatch /
 //     throwing probes fail closed with STRIDE_MISMATCH / STRIDE_PROBE_FAILED;
 //     `describe().filterMatrixAvailable` stays a non-enumerable own property;
-//   - lower cores (dist-v5 / dist-v4 / dist-v3 / dist-v2) stay
+//   - lower cores (dist-v4 / dist-v3 / dist-v2) stay
 //     `filterMatrixAvailable: false` and keep the JS `filterMatrixFor` /
 //     `composeFilterMatrices` re-derive path byte-identical to the JS oracle;
+//     committed dist-v5 carries the abi-v9 exports (M439) and reads the
+//     kernel matrix table;
 //   - synthetic abi-v9 core (dist-v4 core + composed 20-f32 rows built from
 //     its own filter-state / step tables): rows decode into `out.filterMatrices`
 //     (itemIndex / matrix 9 / offset 3 / alpha / blurPx / flags / reserved x4),
@@ -480,8 +482,8 @@ test('M431 COMP-1 feature detection: synthetic abi-v9 export surface sets filter
 // 2. Lower cores keep the JS re-derive fallback
 // ---------------------------------------------------------------------------
 
-test('M431 COMP-1 lower cores: dist-v5 / dist-v4 / dist-v3 / dist-v2 stay filterMatrixAvailable=false and keep the JS re-derive path', () => {
-  for (const [label, core] of [['dist-v5', V5_CORE], ['dist-v4', V4_CORE], ['dist-v3', V3_CORE], ['dist-v2', V2_CORE]]) {
+test('M431 COMP-1 lower cores: dist-v4 / dist-v3 / dist-v2 stay filterMatrixAvailable=false and keep the JS re-derive path', () => {
+  for (const [label, core] of [['dist-v4', V4_CORE], ['dist-v3', V3_CORE], ['dist-v2', V2_CORE]]) {
     const adapter = createRenderPlanCoreAdapter({ exports: core.exports, memory: core.memory });
     try {
       assert.equal(adapter.filterMatrixAvailable, false, `${label}: filterMatrixAvailable false`);
@@ -493,15 +495,30 @@ test('M431 COMP-1 lower cores: dist-v5 / dist-v4 / dist-v3 / dist-v2 stay filter
       );
       // Only the abi-v4+ cores expose the S2e filter tables; dist-v3 / dist-v2
       // lack them entirely and stay on the non-S2e fallback.
-      assert.equal(adapter.s2eAvailable, label === 'dist-v4' || label === 'dist-v5', `${label}: s2e export presence`);
+      assert.equal(adapter.s2eAvailable, label === 'dist-v4', `${label}: s2e export presence`);
     } finally {
       adapter.dispose();
     }
   }
 
-  // dist-v4 / dist-v5 filter scenes keep the exact f64 JS re-derive path: the
+  // M444: committed dist-v5 carries the abi-v9 exports (M439 aggregation) and
+  // binds as Core ABI 5 / caps 0xfffffe with filterMatrixAvailable true.
+  {
+    const adapter = createRenderPlanCoreAdapter({ exports: V5_CORE.exports, memory: V5_CORE.memory });
+    try {
+      assert.equal(adapter.coreAbiVersion, 5);
+      assert.equal(adapter.capabilities, 0xfffffe);
+      assert.equal(adapter.filterMatrixAvailable, true, 'dist-v5: filterMatrixAvailable true');
+      assert.equal(adapter.describe().filterMatrixAvailable, true, 'dist-v5: describe filterMatrixAvailable true');
+      assert.equal(adapter.s2eAvailable, true, 'dist-v5: s2e export presence');
+    } finally {
+      adapter.dispose();
+    }
+  }
+
+  // dist-v4 filter scenes keep the exact f64 JS re-derive path: the
   // descriptor is deep-equal to the JS oracle and no matrix rows are read.
-  for (const [label, core] of [['dist-v4', V4_CORE], ['dist-v5', V5_CORE]]) {
+  for (const [label, core] of [['dist-v4', V4_CORE]]) {
     const adapter = createRenderPlanCoreAdapter({ exports: core.exports, memory: core.memory });
     try {
       const scene = filterScene();
