@@ -220,7 +220,7 @@ fn ascii_upper_u16(c: u16) -> u16 {
 
 /// JS `String.prototype.toLowerCase` over UTF-16 code units: ASCII fast path,
 /// Unicode full lowercase for scalar values, lone surrogates pass through.
-fn js_to_lowercase(s: &[u16]) -> JsString {
+pub(crate) fn js_to_lowercase(s: &[u16]) -> JsString {
     let mut out = Vec::with_capacity(s.len());
     let mut i = 0;
     while i < s.len() {
@@ -3341,6 +3341,18 @@ pub mod abi_state {
         SELECTOR_STATE.with(|cell| cell.borrow().program.len() as u32)
     }
 
+    /// Native pointer analogue of [`program_ptr`] for 64-bit Rust callers.
+    pub fn program_pointer() -> usize {
+        SELECTOR_STATE.with(|cell| {
+            let st = cell.borrow();
+            if st.program.is_empty() {
+                0
+            } else {
+                st.program.as_ptr() as usize
+            }
+        })
+    }
+
     pub fn error_code() -> u32 {
         SELECTOR_STATE.with(|cell| cell.borrow().error_code)
     }
@@ -3367,6 +3379,33 @@ pub mod abi_state {
     /// Test/embedding accessors (owned copies).
     pub fn program() -> Vec<u8> {
         SELECTOR_STATE.with(|cell| cell.borrow().program.clone())
+    }
+
+    /// Copy `len` program bytes at `ptr` when the span lies inside the stored
+    /// program buffer. `Ok(None)` = pointer outside this buffer;
+    /// `Err(12)` = inside the buffer but not 4-byte aligned (the buffer's own
+    /// base pointer is accepted at any allocator alignment).
+    pub fn program_copy_span(ptr: usize, len: usize) -> Result<Option<Vec<u8>>, u32> {
+        SELECTOR_STATE.with(|cell| {
+            let st = cell.borrow();
+            if st.program.is_empty() || len == 0 {
+                return Ok(None);
+            }
+            let base = st.program.as_ptr() as usize;
+            let Some(rel) = ptr.checked_sub(base) else {
+                return Ok(None);
+            };
+            let Some(end) = rel.checked_add(len) else {
+                return Ok(None);
+            };
+            if end > st.program.len() {
+                return Ok(None);
+            }
+            if ptr % 4 != 0 && ptr != base {
+                return Err(crate::STATUS_INPUT_MISALIGNED);
+            }
+            Ok(Some(st.program[rel..rel + len].to_vec()))
+        })
     }
 
     pub fn error_message() -> JsString {
