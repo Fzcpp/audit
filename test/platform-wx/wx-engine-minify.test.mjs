@@ -307,13 +307,12 @@ test('M475 default minify: real engine bundle is minified deterministically with
   assert.equal(mini.moduleCount, raw.moduleCount);
   // Phase E closure with Phase B runtime v2 emission (emitter + record-v2 +
   // side-tables-core in graph; validate/codec/schema excluded):
-  // M232: 105 loaded modules, 3 pure-barrel-only modules pruned (102 bundled)
-  // (+1 loaded/bundled during M171: the canonical src/air-font/font-core-adapter.mjs
-  // is now reachable from font-shaper.mjs / wx-air-font.mjs; re-pinned after
-  // re-measuring this tree).
-  assert.equal(mini.loadedModuleCount, 105);
+  // M256 re-pin: 107 loaded modules, 3 pure-barrel-only modules pruned
+  // (104 bundled) — closure growth already present on base 7ebb348 (M250
+  // style resolver facade + kernel bridge modules), verified identical on base.
+  assert.equal(mini.loadedModuleCount, 107);
   assert.equal(mini.prunedModuleCount, 3);
-  assert.equal(mini.moduleCount, 102);
+  assert.equal(mini.moduleCount, 104);
   assert.deepEqual(mini.downgrades, raw.downgrades);
   assert.deepEqual(mini.modules, raw.modules);
 
@@ -611,7 +610,7 @@ test('M475 vm parity: minified real bundle exports match unminified bundle and r
   assert.equal(miniExports.wxAirBoot.createWxAirBoot, miniExports.createWxAirBoot);
   assert.equal(miniExports.wxWasmLoader.instantiateWxWasm, miniExports.instantiateWxWasm);
   assert.equal(miniExports.WASM_EXPORT_PROFILES['audit-core'].expectedExportCount, miniExports.AUDIT_CORE_EXPORTS.length);
-  assert.equal(miniExports.AUDIT_CORE_REQUIRED_EXPORTS.length, 155);
+  assert.equal(miniExports.AUDIT_CORE_REQUIRED_EXPORTS.length, 173);
   assert.equal(miniExports.WASM_EXPORT_PROFILES['audit-layout-kernel'], undefined);
   assert.equal(miniExports.WASM_EXPORT_PROFILES['audit-font-shaper'], undefined);
   // Real calls on the minified bundle (not read-only imports): path guard + profile table work.

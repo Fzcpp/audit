@@ -17,8 +17,8 @@
  *     passed to `createAir1RuntimeAssembly`; screen canvas / WebGL2 / touch /
  *     resize / font loading / image decoding / package reads all stay behind
  *     that contract.
- *   - Fonts: M186/M223/M232 loads the single unified persistent core (`audit_core.wasm`
- *     + `.wasm.br` twin, `audit-core` ABI v2 profile, 155 required exports) once through
+ *   - Fonts: M186/M223/M232/M256 loads the single unified persistent core (`audit_core.wasm`
+ *     + `.wasm.br` twin, `audit-core` ABI v3 profile, 173 required exports) once through
  *     `loadWxCoreWasm`; the same exports feed the font namespace (shared
  *     `coreExports` -> `createWxFontShaper`, canonical font-core adapter) and
  *     the layout namespace (assembly `layoutExports`). The retired standalone
@@ -70,10 +70,10 @@ import { createLayoutFeedback } from '../../air-web-boot/layout.mjs';
 
 export const WX_AIR_BOOT_SCHEMA_VERSION = 'audit-wx-air-boot/1';
 export const WX_AIR_BOOT_EVIDENCE_LAYER = 'L1-static-host-shim';
-// M186/M223/M232: the only wasm source is the single unified persistent core
-// (`audit-wasm/audit_core.wasm` + `.wasm.br` twin, ABI v2 `audit-core` profile:
-// 155 required exports, optional additive render exports allowed). Standalone
-// layout/font shaper loading was retired.
+// M186/M223/M232/M256: the only wasm source is the single unified persistent core
+// (`audit-wasm/audit_core.wasm` + `.wasm.br` twin, ABI v3 `audit-core` profile:
+// 173 required exports = 170 namespace functions + 2 core ABI + memory).
+// Standalone layout/font shaper loading was retired.
 export const WX_AIR_CORE_WASM_PACKAGE_PATH = WX_ENTRY_AUDIT_CORE_WASM_PATHS.core;
 const CORE_LOADER_PASSTHROUGH_KEYS = Object.freeze([
   'byteHost', 'mode', 'imports', 'readBytes', 'fetch', 'allowByteFallback', 'expectedExports', 'hostKind',
@@ -524,9 +524,9 @@ export async function createWxAirBoot(options = {}) {
     //    No <style>/cssTexts collection happens on the wx path.
     const cssTexts = [];
 
-    // 4. Wasm source (M186/M223/M232): the single unified persistent core.
+    // 4. Wasm source (M186/M223/M232/M256): the single unified persistent core.
     //    One audit_core.wasm (.wasm.br twin fallback) instantiation via the
-    //    strict ABI v2 `audit-core` profile (155 required exports) feeds the font namespace
+    //    strict ABI v3 `audit-core` profile (173 required exports) feeds the font namespace
     //    (createWxFontShaper({ coreExports })), the layout namespace (assembly
     //    layoutExports = layout namespace projection) and the input bridge
     //    (core handle -> air_hit_* in-core hit tests).
@@ -667,9 +667,9 @@ export async function createWxAirBoot(options = {}) {
       : (fontAssetOptionActive ? null : fontResult.fontMetricsProvider);
 
     // 4b. Layout kernel exports (layout ABI v2) come from the same unified core
-    // instantiation. M232: hand the layout namespace projection (40
+    // instantiation. M232/M256: hand the layout namespace projection (44
     // air_layout_* functions + shared memory) to the assembly; the core-level
-    // ABI v2 / caps 0xffe contract is enforced once by verifyCoreWasmAbi.
+    // ABI v3 / caps 0x1ffe contract is enforced once by verifyCoreWasmAbi.
     let resolvedLayoutExports;
     try {
       resolvedLayoutExports = selectCoreNamespaceExports(coreExports, AUDIT_CORE_LAYOUT_EXPORTS, 'wx-layout-namespace');

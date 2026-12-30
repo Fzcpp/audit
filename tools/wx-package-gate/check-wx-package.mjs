@@ -105,7 +105,7 @@ export function usageText() {
     '  audit-wasm/audit_core.wasm must exist at the canonical path, exceed',
     '  50,000 B and match manifest byte sizes when declared; when readable',
     '  bytes are available (dir/ZIP) it must pass final-form validation against',
-    '  the pinned audit-core ABI v2 surface (155 required exports, 159 allowed; import-free) and declared sizes',
+    '  the pinned audit-core ABI v3 surface (173 required exports, 175 allowed; import-free) and declared sizes',
     '  must equal readable lengths (M92-R2). Any audit-wasm/audit_core.wasm.br',
     '  twin, when present, must brotli-decompress (budget bounded, floor on',
     '  decompressed bytes) to the same pinned module and agree byte-for-byte',

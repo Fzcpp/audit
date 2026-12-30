@@ -7,8 +7,8 @@
 // 设计红线：
 // - 字体管线唯一（ARCHITECTURE-NO-COMPROMISE §3.5 / Phase E）：微信侧与 Web 共用
 //   同一份 canonical fs_* 适配器 air-font/font-core-adapter.mjs、canonical JS 封装
-//   air-font/font-shaper.mjs；M186/M223/M232 起唯一来源是统一持久核心 ABI v2
-//   audit_core.wasm (dist-v2) 的 `audit-core` ABI v2 命名空间（fs_* 子集，155 必需导出），经
+//   air-font/font-shaper.mjs；M186/M223/M232/M256 起唯一来源是统一持久核心 ABI v3
+//   audit_core.wasm (dist-v3) 的 `audit-core` ABI v3 命名空间（fs_* 子集，173 必需导出），经
 //   wx-wasm-loader.loadWxCoreWasm 加载（plain 失败回退 .wasm.br，双缺失
 //   fail-closed）；旧独立 audit_font_shaper.wasm 的 `audit-font-shaper` profile 已
 //   随 M223 删除（传入即 fail-closed 拒绝）；缺导出一律以 WxWasmLoaderError
@@ -43,8 +43,8 @@ import {
 
 export const WX_AIR_FONT_SCHEMA_VERSION = 'audit-wx-air-font/1';
 export const WX_AIR_FONT_EVIDENCE_LAYER = 'L1-static-host-shim';
-// M186/M223/M232: the font namespace comes only from the unified persistent
-// core (`audit_core.wasm` ABI v2, 155-required-export `audit-core` profile). The former
+// M186/M223/M232/M256: the font namespace comes only from the unified persistent
+// core (`audit_core.wasm` ABI v3, 173-required-export `audit-core` profile). The former
 // standalone `audit_font_shaper.wasm` profile was retired and is rejected fail-closed.
 export const WX_AIR_FONT_CORE_PROFILE = 'audit-core';
 export const WX_AIR_FONT_CORE_PACKAGE_PATH = WX_ENTRY_AUDIT_CORE_WASM_PATHS.core;
@@ -457,7 +457,7 @@ export async function createWxFontShaper(options = {}) {
     wasmExports = validateWasmExports(extractWasmExports(rawResult).exportsObj, { profile: WX_AIR_FONT_CORE_PROFILE });
   }
 
-  // M232 P1: enforce the core-level ABI v2 / capability contract on BOTH
+  // M232/M256 P1: enforce the core-level ABI v3 / capability contract on BOTH
   // paths (preloaded coreExports and loadWxCoreWasm — idempotent for the
   // loader path). Previously the preloaded branch only ran export-name
   // validation and relied on the canonical adapter's own probe, which pins

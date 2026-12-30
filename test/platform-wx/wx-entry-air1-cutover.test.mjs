@@ -61,8 +61,8 @@ const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
 const AUDIT_ROOT = path.resolve(TEST_DIR, '..', '..');
 const LAYOUT_WASM_PATH = path.join(AUDIT_ROOT, 'crates', 'audit-layout-kernel', 'dist', 'audit_layout_kernel.wasm');
 const FONT_WASM_PATH = path.join(AUDIT_ROOT, 'crates', 'audit-font-shaper', 'dist', 'audit_font_shaper.wasm');
-const CORE_WASM_PATH = path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist-v2', 'audit_core.wasm');
-const CORE_BR_WASM_PATH = path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist-v2', 'audit_core.wasm.br');
+const CORE_WASM_PATH = path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist-v3', 'audit_core.wasm');
+const CORE_BR_WASM_PATH = path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist-v3', 'audit_core.wasm.br');
 const CORE_WASM_EXPORT_COUNT = WebAssembly.Module.exports(new WebAssembly.Module(fs.readFileSync(CORE_WASM_PATH))).length;
 const WX_ENTRY_SRC_PATH = path.join(AUDIT_ROOT, 'src', 'platform', 'wx', 'wx-entry.mjs');
 
@@ -1131,7 +1131,7 @@ test('M1491 (b) engine bundle + createWxEntry().bootGame() renders AIR1 frames i
       assert.equal(controller.platform.getScreenCanvas(), env.state.screenCanvas);
 
       // Unified core loaded once from the audit-wasm subpackage path; the same
-      // exports feed font (unified ABI v2 audit-core exports) and layout.
+      // exports feed font (unified ABI v3 audit-core exports) and layout.
       assert.ok(env.state.wasmCalls.includes(WX_ENTRY_AUDIT_CORE_WASM_PATHS.core), `core must load from ${WX_ENTRY_AUDIT_CORE_WASM_PATHS.core}: ${env.state.wasmCalls.join(',')}`);
       assert.equal(controller.coreWasm.path, WX_ENTRY_AUDIT_CORE_WASM_PATHS.core);
       assert.equal(controller.coreWasm.profile, 'audit-core');

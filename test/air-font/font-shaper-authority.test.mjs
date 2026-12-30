@@ -1289,11 +1289,25 @@ test('unified core: missing probes and capability/version mismatches fail closed
   const capsWithoutProbes = createMockCore();
   expectError(() => createFontShaperAuthority({ fontExports: capsWithoutProbes.funcsOnly, memory: capsWithoutProbes.memory, capabilities: 0x7e }), FONT_AUTHORITY_ERROR.CORE_PROBES_MISSING);
 
-  for (const abi of [3, 0, '1', 1.5, Number.NaN, null]) {
+  for (const abi of [4, 0, '1', 1.5, Number.NaN, null]) {
     const m = createMockCore();
     expectError(() => createFontShaperAuthority(unifiedExports(m.exports, { abi })), FONT_AUTHORITY_ERROR.CORE_ABI_VERSION_MISMATCH, (error) => {
-      assert.equal(error.expected, 2);
+      assert.equal(error.expected, 3);
+      assert.deepEqual([...error.details.supported], [1, 2, 3]);
     });
+  }
+  // M256: core ABI v3 (known mask 0x1ffe incl. CAP_ARENA_HANDOFF) is accepted
+  // through the shared font-core-adapter kernel; ABI 1/2 remain accepted.
+  {
+    const m = createMockCore();
+    const v3 = createFontShaperAuthority(unifiedExports(m.exports, { abi: 3, caps: 0x1ffe }));
+    assert.equal(v3.coreAbiVersion, 3);
+    assert.equal(v3.capabilities, 0x1ffe);
+    v3.dispose();
+    const v2 = createFontShaperAuthority(unifiedExports(m.exports, { abi: 2, caps: 0xffe }));
+    assert.equal(v2.coreAbiVersion, 2);
+    assert.equal(v2.capabilities, 0xffe);
+    v2.dispose();
   }
   {
     const m = createMockCore();

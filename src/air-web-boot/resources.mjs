@@ -65,7 +65,7 @@
  *   decompressed payload second; the wasm magic header is verified.
  * - `resolveCoreWasmUrlCandidates(baseUrl, override, envHref)` (M129):
  *   unified-core candidate resolution mirroring `resolveLayoutKernelUrlCandidates`
- *   with `crates/audit-core/dist-v2/audit_core.wasm` as the default relative path;
+ *   with `crates/audit-core/dist-v3/audit_core.wasm` as the default relative path;
  *   an explicit override is resolved against the bases only (no root/relative
  *   fallbacks), mirroring the layout override contract.
  */
@@ -922,11 +922,11 @@ export function createWasmLoader(config) {
 
 // ---- unified core candidate resolution (M129) ----
 // Mirrors `resolveLayoutKernelUrlCandidates` in boot.mjs exactly, with the
-// unified persistent core (`crates/audit-core/dist-v2/audit_core.wasm`, ABI
-// v2, ADR-030) as the default relative path. An explicit override is resolved
+// unified persistent core (`crates/audit-core/dist-v3/audit_core.wasm`, ABI
+// v3, ADR-030) as the default relative path. An explicit override is resolved
 // against the bases only (no root/`rel` fallbacks), mirroring the layout
 // override contract.
-export const CORE_WASM_REL = 'crates/audit-core/dist-v2/audit_core.wasm';
+export const CORE_WASM_REL = 'crates/audit-core/dist-v3/audit_core.wasm';
 export const CORE_WASM_ROOT_PATH = `/${CORE_WASM_REL}`;
 
 export function resolveCoreWasmUrlCandidates(baseUrl, override, envHref = null) {

@@ -1,9 +1,9 @@
-// M106/M223/M232: wx wasm loader unified audit-core ABI v2 profile tests (L1-static-host-shim).
-// Covers the unified core contract: 152 required namespace exports + 2 optional
-// additive render exports (air_render_text_shadow_count/_ptr from the M231/M234
-// contract) + 2 core ABI exports + memory + 2 internal globals = 159 allowed
-// names, required set of 155 (no optional additive exports, no internal
-// globals), strict fail-closed rejection of missing / extra / malformed
+// M106/M223/M232/M256: wx wasm loader unified audit-core ABI v3 profile tests (L1-static-host-shim).
+// Covers the unified core contract: 170 required namespace exports (incl. the 7
+// air_arena_* handoff registry functions and the 2 former optional render
+// exports promoted into the required render namespace) + 2 core ABI exports +
+// memory + 2 internal globals = 175 allowed names, required set of 173 (no
+// internal globals), strict fail-closed rejection of missing / extra / malformed
 // exports, copy-on-write safety for caller-supplied expectedExports, and that
 // the retired legacy layout/font profiles and standalone kernel basenames are
 // rejected fail-closed (single unified core only).
@@ -41,6 +41,7 @@ import * as indexExports from '../../src/platform/wx/index.mjs';
 const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
 const AUDIT_ROOT = path.resolve(TEST_DIR, '..', '..');
 const WASM_DISTS = Object.freeze({
+  coreV3: path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist-v3', 'audit_core.wasm'),
   coreV2: path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist-v2', 'audit_core.wasm'),
   coreV1: path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist', 'audit_core.wasm'),
   layout: path.join(AUDIT_ROOT, 'crates', 'audit-layout-kernel', 'dist', 'audit_layout_kernel.wasm'),
@@ -65,28 +66,32 @@ function makeMockExports(names) {
 const isLoaderError = (code) => (e) => e instanceof WxWasmLoaderError
   && e.code === code && e.errCode === code;
 
-test('audit-core profile: 152 namespace + 2 optional + 2 core ABI + memory + 2 globals = 159 allowed (155 required)', () => {
-  assert.equal(AUDIT_CORE_NAMESPACE_EXPORTS.length, 152);
-  assert.equal(AUDIT_CORE_OPTIONAL_EXPORTS.length, 2);
-  assert.deepEqual([...AUDIT_CORE_OPTIONAL_EXPORTS], ['air_render_text_shadow_count', 'air_render_text_shadow_ptr']);
-  assert.equal(AUDIT_CORE_REQUIRED_EXPORTS.length, 155);
-  assert.equal(AUDIT_CORE_EXPORTS.length, 159);
-  assert.equal(new Set(AUDIT_CORE_NAMESPACE_EXPORTS).size, 152);
-  assert.equal(new Set(AUDIT_CORE_REQUIRED_EXPORTS).size, 155);
-  assert.equal(new Set(AUDIT_CORE_EXPORTS).size, 159);
+test('audit-core profile: 170 namespace + 2 core ABI + memory + 2 globals = 175 allowed (173 required)', () => {
+  assert.equal(AUDIT_CORE_NAMESPACE_EXPORTS.length, 170);
+  assert.equal(AUDIT_CORE_OPTIONAL_EXPORTS.length, 0);
+  assert.equal(AUDIT_CORE_REQUIRED_EXPORTS.length, 173);
+  assert.equal(AUDIT_CORE_EXPORTS.length, 175);
+  assert.equal(new Set(AUDIT_CORE_NAMESPACE_EXPORTS).size, 170);
+  assert.equal(new Set(AUDIT_CORE_REQUIRED_EXPORTS).size, 173);
+  assert.equal(new Set(AUDIT_CORE_EXPORTS).size, 175);
+  for (const name of ['air_render_text_shadow_count', 'air_render_text_shadow_ptr']) {
+    assert.ok(AUDIT_CORE_NAMESPACE_EXPORTS.includes(name), `M256: ${name} is now a required render namespace export`);
+    assert.ok(AUDIT_CORE_REQUIRED_EXPORTS.includes(name), `M256: ${name} is required`);
+  }
   for (const name of AUDIT_CORE_OPTIONAL_EXPORTS) {
     assert.ok(AUDIT_CORE_EXPORTS.includes(name), 'allowed list includes optional additive export ' + name);
     assert.equal(AUDIT_CORE_REQUIRED_EXPORTS.includes(name), false, 'optional additive export is not required: ' + name);
   }
 
   const groups = {
-    'air_layout_': 40,
-    'air_style_': 15,
-    'air_render_': 50,
+    'air_layout_': 44,
+    'air_style_': 17,
+    'air_render_': 55,
     'fs_': 15,
     'air_hit_': 11,
     'air_svg_': 9,
     'air_anim_': 12,
+    'air_arena_': 7,
   };
   for (const [prefix, count] of Object.entries(groups)) {
     const names = AUDIT_CORE_NAMESPACE_EXPORTS.filter((n) => n.startsWith(prefix));
@@ -94,8 +99,8 @@ test('audit-core profile: 152 namespace + 2 optional + 2 core ABI + memory + 2 g
   }
   assert.equal(
     Object.keys(groups).reduce((sum, prefix) => sum + AUDIT_CORE_NAMESPACE_EXPORTS.filter((n) => n.startsWith(prefix)).length, 0),
-    152,
-    'namespace list contains only air_layout_*/air_style_*/air_render_*/fs_*/air_hit_*/air_svg_*/air_anim_*',
+    170,
+    'namespace list contains only air_layout_*/air_style_*/air_render_*/fs_*/air_hit_*/air_svg_*/air_anim_*/air_arena_*',
   );
 
   for (const name of ['air_core_abi_version', 'air_core_capabilities', 'memory']) {
@@ -111,14 +116,14 @@ test('audit-core profile: 152 namespace + 2 optional + 2 core ABI + memory + 2 g
     assert.ok(AUDIT_CORE_REQUIRED_EXPORTS.includes(name));
     assert.ok(AUDIT_CORE_EXPORTS.includes(name));
   }
-  assert.equal(AUDIT_CORE_EXPORTS.length - AUDIT_CORE_REQUIRED_EXPORTS.length, 4, '2 optional additive render exports + __data_end/__heap_base are allowed but not required');
+  assert.equal(AUDIT_CORE_EXPORTS.length - AUDIT_CORE_REQUIRED_EXPORTS.length, 2, '__data_end/__heap_base are allowed but not required');
 
   const profile = WASM_EXPORT_PROFILES['audit-core'];
   assert.ok(profile, 'audit-core profile registered');
   assert.equal(profile.profile, 'audit-core');
   assert.equal(profile.exportNames, AUDIT_CORE_EXPORTS);
   assert.equal(profile.requiredExports, AUDIT_CORE_REQUIRED_EXPORTS);
-  assert.equal(profile.expectedExportCount, 159);
+  assert.equal(profile.expectedExportCount, 175);
   assert.equal(profile.rejectUnexpectedExports, true);
   assert.equal(Object.isFrozen(profile), true);
   assert.equal(Object.isFrozen(AUDIT_CORE_NAMESPACE_EXPORTS), true);
@@ -131,54 +136,55 @@ test('audit-core profile: 152 namespace + 2 optional + 2 core ABI + memory + 2 g
   assert.equal(WX_WASM_ERROR_CODES.UNEXPECTED_EXPORTS, 'WX_WASM_UNEXPECTED_EXPORTS');
 });
 
-test('audit-core namespace list matches the committed ABI v2 core dist exports (no duplicates)', () => {
-  const v2Exports = distExports(WASM_DISTS.coreV2);
-  const committedCount = v2Exports.length;
-  assert.ok(committedCount === 157 || committedCount === 159, `committed dist-v2 core must carry 157 (base) or 159 (M234 additive) exports, got ${committedCount}`);
-  assert.equal(new Set(v2Exports).size, committedCount, 'no duplicate export names in dist-v2');
+test('audit-core namespace list matches the committed ABI v3 core dist exports (no duplicates)', () => {
+  const v3Exports = distExports(WASM_DISTS.coreV3);
+  const committedCount = v3Exports.length;
+  assert.equal(committedCount, AUDIT_CORE_EXPORTS.length, `committed dist-v3 core must carry the full pinned allowed surface (${committedCount})`);
+  assert.equal(new Set(v3Exports).size, committedCount, 'no duplicate export names in dist-v3');
   for (const name of AUDIT_CORE_REQUIRED_EXPORTS) {
-    assert.ok(v2Exports.includes(name), `dist-v2 must carry required export ${name}`);
+    assert.ok(v3Exports.includes(name), `dist-v3 must carry required export ${name}`);
   }
-  for (const name of v2Exports) {
-    assert.ok(AUDIT_CORE_EXPORTS.includes(name), `dist-v2 export ${name} must be inside the pinned audit-core allowed surface`);
+  for (const name of v3Exports) {
+    assert.ok(AUDIT_CORE_EXPORTS.includes(name), `dist-v3 export ${name} must be inside the pinned audit-core allowed surface`);
   }
-  assert.ok(v2Exports.includes('__data_end') && v2Exports.includes('__heap_base'));
-  const namespaceNames = v2Exports.filter((n) => AUDIT_CORE_NAMESPACE_EXPORTS.includes(n));
+  assert.ok(v3Exports.includes('__data_end') && v3Exports.includes('__heap_base'));
+  const namespaceNames = v3Exports.filter((n) => AUDIT_CORE_NAMESPACE_EXPORTS.includes(n));
   assert.deepEqual([...namespaceNames].sort(), [...AUDIT_CORE_NAMESPACE_EXPORTS].sort());
   const groups = {
-    'air_layout_': 40,
-    'air_style_': 15,
-    'air_render_': 50,
+    'air_layout_': 44,
+    'air_style_': 17,
+    'air_render_': 55,
     'fs_': 15,
     'air_hit_': 11,
     'air_svg_': 9,
     'air_anim_': 12,
+    'air_arena_': 7,
   };
   for (const [prefix, count] of Object.entries(groups)) {
     assert.equal(namespaceNames.filter((n) => n.startsWith(prefix)).length, count, `${prefix}* committed dist count`);
   }
   const union = namespaceNames;
-  assert.equal(union.length, 152);
-  assert.equal(new Set(union).size, 152, 'no duplicate function names across namespaces');
+  assert.equal(union.length, 170);
+  assert.equal(new Set(union).size, 170, 'no duplicate function names across namespaces');
   assert.deepEqual([...union].sort(), [...AUDIT_CORE_NAMESPACE_EXPORTS].sort());
-  // Optional additive render exports may or may not be linked yet.
-  for (const name of AUDIT_CORE_OPTIONAL_EXPORTS) {
-    if (v2Exports.includes(name)) assert.ok(AUDIT_CORE_EXPORTS.includes(name));
-  }
   // Union functions never collide with the core ABI names.
   assert.equal(union.includes('air_core_abi_version'), false);
   assert.equal(union.includes('air_core_capabilities'), false);
 
-  // M232 negative: the retired v1 core dist (112 exports, abi 1) fails the v2
-  // audit-core profile closed (missing the additive v2 namespaces).
+  // M232/M256 negative: the retired v1 core dist (112 exports, abi 1) and the
+  // retired v2 core dist (159 exports, abi 2) both fail the v3 audit-core
+  // profile closed (missing the additive v3 namespaces).
   assert.equal(distExports(WASM_DISTS.coreV1).length, 112);
-  assert.throws(
-    () => validateWasmExports(makeMockExports(distExports(WASM_DISTS.coreV1)), { profile: 'audit-core' }),
-    (e) => e instanceof WxWasmLoaderError && e.code === WX_WASM_ERROR_CODES.MISSING_EXPORTS,
-  );
+  assert.equal(distExports(WASM_DISTS.coreV2).length, 159);
+  for (const retired of [WASM_DISTS.coreV1, WASM_DISTS.coreV2]) {
+    assert.throws(
+      () => validateWasmExports(makeMockExports(distExports(retired)), { profile: 'audit-core' }),
+      (e) => e instanceof WxWasmLoaderError && e.code === WX_WASM_ERROR_CODES.MISSING_EXPORTS,
+    );
+  }
 });
 
-test('audit-core profile accepts required-only (155) and full allowed (159) mock exports via all result shapes', async () => {
+test('audit-core profile accepts required-only (173) and full allowed (175) mock exports via all result shapes', async () => {
   const required = makeMockExports(AUDIT_CORE_REQUIRED_EXPORTS);
   assert.equal(validateWasmExports(required, { profile: 'audit-core' }), required);
   assert.equal(validateWasmExports({ exports: required }, { profile: 'audit-core' }), required);
@@ -199,14 +205,14 @@ test('audit-core profile accepts required-only (155) and full allowed (159) mock
   assert.equal(hostCalls.length, 1);
   assert.equal(res.profile, 'audit-core');
   assert.equal(res.validatedExports, true);
-  assert.equal(res.expectedExports.length, 155);
-  assert.equal(res.exportCount, 155);
+  assert.equal(res.expectedExports.length, 173);
+  assert.equal(res.exportCount, 173);
   assert.equal(res.expectedExports.includes('__data_end'), false);
   assert.equal(res.expectedExports.includes('__heap_base'), false);
 
   const fullHost = { instantiate: () => ({ instance: { exports: makeMockExports(AUDIT_CORE_EXPORTS) } }) };
   const fullRes = await instantiateWxWasm('audit_core.wasm', { host: fullHost, profile: 'audit-core' });
-  assert.equal(fullRes.exportCount, 159);
+  assert.equal(fullRes.exportCount, 175);
   assert.ok(fullRes.exportNames.includes('__data_end'));
   assert.ok(fullRes.exportNames.includes('__heap_base'));
   assert.equal(typeof fullRes.exports.air_core_abi_version, 'function');
@@ -270,7 +276,7 @@ test('audit-core profile rejects unexpected extra exports fail-closed', async ()
         && e.unexpected[0] === extraName && e.phase === 'exports',
       `expected unexpected-export rejection for ${extraName}`,
     );
-    // Full 159 allowed set plus an unknown extra must also reject.
+    // Full 175 allowed set plus an unknown extra must also reject.
     const fullWithExtra = { ...makeMockExports(AUDIT_CORE_EXPORTS), [extraName]: () => 0 };
     assert.throws(
       () => validateWasmExports(fullWithExtra, { profile: 'audit-core' }),
@@ -452,10 +458,10 @@ test('M223 legacy layout/font profiles and standalone kernel basenames are retir
   );
   assert.equal(instantiateCalls, 0, 'retired kernel paths must not instantiate anything');
 
-  // The committed standalone layout/font dist modules and the retired ABI v1
-  // core dist are NOT valid v2 unified cores: the strict audit-core profile
-  // rejects them fail-closed.
-  for (const dist of [WASM_DISTS.layout, WASM_DISTS.font, WASM_DISTS.coreV1]) {
+  // The committed standalone layout/font dist modules, the retired ABI v1 core
+  // dist and the retired ABI v2 dist-v2 core are NOT valid v3 unified cores:
+  // the strict audit-core profile rejects them fail-closed.
+  for (const dist of [WASM_DISTS.layout, WASM_DISTS.font, WASM_DISTS.coreV1, WASM_DISTS.coreV2]) {
     assert.throws(
       () => validateWasmExports(makeMockExports(distExports(dist)), { profile: 'audit-core' }),
       (e) => e instanceof WxWasmLoaderError && e.code === WX_WASM_ERROR_CODES.MISSING_EXPORTS,
@@ -463,7 +469,7 @@ test('M223 legacy layout/font profiles and standalone kernel basenames are retir
   }
 });
 
-function makeCoreMockExports(names = AUDIT_CORE_REQUIRED_EXPORTS, { abi = 2, caps = 0xffe } = {}) {
+function makeCoreMockExports(names = AUDIT_CORE_REQUIRED_EXPORTS, { abi = 3, caps = 0x1ffe } = {}) {
   const out = makeMockExports(names);
   out.air_core_abi_version = () => abi;
   out.air_core_capabilities = () => caps;
@@ -481,31 +487,34 @@ test('M186 coreWasmBrPath derives the canonical .wasm.br twin and rejects non-st
   }
 });
 
-test('M186/M232 verifyCoreWasmAbi pins ABI version 2 and the known 0xffe capability mask fail-closed', () => {
-  assert.equal(WX_WASM_CORE_ABI_VERSION, 2);
-  assert.equal(WX_WASM_CORE_CAPABILITY_MASK, 0xffe);
-  assert.equal(WX_WASM_CORE_REQUIRED_CAPABILITY_MASK, 0x11e);
+test('M186/M232/M256 verifyCoreWasmAbi pins ABI version 3 and the known 0x1ffe capability mask fail-closed', () => {
+  assert.equal(WX_WASM_CORE_ABI_VERSION, 3);
+  assert.equal(WX_WASM_CORE_CAPABILITY_MASK, 0x1ffe);
+  assert.equal(WX_WASM_CORE_REQUIRED_CAPABILITY_MASK, 0x111e);
   assert.equal(WX_WASM_CORE_PROFILE, 'audit-core');
   assert.equal(WX_WASM_CORE_PACKAGE_PATHS.core, 'audit-wasm/audit_core.wasm');
   assert.equal(WX_WASM_CORE_PACKAGE_PATHS.coreBr, 'audit-wasm/audit_core.wasm.br');
 
-  assert.deepEqual(verifyCoreWasmAbi(makeCoreMockExports()), { abiVersion: 2, capabilities: 0xffe });
-  assert.deepEqual(verifyCoreWasmAbi(makeCoreMockExports(AUDIT_CORE_EXPORTS, { caps: 0x11e })), { abiVersion: 2, capabilities: 0x11e });
+  assert.deepEqual(verifyCoreWasmAbi(makeCoreMockExports()), { abiVersion: 3, capabilities: 0x1ffe });
+  assert.deepEqual(verifyCoreWasmAbi(makeCoreMockExports(AUDIT_CORE_EXPORTS, { caps: 0x111e })), { abiVersion: 3, capabilities: 0x111e });
 
   const rejected = [
+    ['retired v2 version', makeCoreMockExports(AUDIT_CORE_REQUIRED_EXPORTS, { abi: 2 })],
     ['retired v1 version', makeCoreMockExports(AUDIT_CORE_REQUIRED_EXPORTS, { abi: 1 })],
     ['zero version', makeCoreMockExports(AUDIT_CORE_REQUIRED_EXPORTS, { abi: 0 })],
-    ['reserved bit 0', makeCoreMockExports(AUDIT_CORE_REQUIRED_EXPORTS, { caps: 0xfff })],
-    ['unknown high bit', makeCoreMockExports(AUDIT_CORE_REQUIRED_EXPORTS, { caps: 0x1ffe })],
-    ['missing layout bit', makeCoreMockExports(AUDIT_CORE_REQUIRED_EXPORTS, { caps: 0xffe & ~0x2 })],
-    ['missing style bit', makeCoreMockExports(AUDIT_CORE_REQUIRED_EXPORTS, { caps: 0xffe & ~0x4 })],
-    ['missing render-plan bit', makeCoreMockExports(AUDIT_CORE_REQUIRED_EXPORTS, { caps: 0xffe & ~0x8 })],
-    ['missing font bit', makeCoreMockExports(AUDIT_CORE_REQUIRED_EXPORTS, { caps: 0xffe & ~0x10 })],
-    ['missing hit-test bit', makeCoreMockExports(AUDIT_CORE_REQUIRED_EXPORTS, { caps: 0xffe & ~0x100 })],
+    ['reserved bit 0', makeCoreMockExports(AUDIT_CORE_REQUIRED_EXPORTS, { caps: 0x1fff })],
+    ['unknown high bit', makeCoreMockExports(AUDIT_CORE_REQUIRED_EXPORTS, { caps: 0x3ffe })],
+    ['missing layout bit', makeCoreMockExports(AUDIT_CORE_REQUIRED_EXPORTS, { caps: 0x1ffe & ~0x2 })],
+    ['missing style bit', makeCoreMockExports(AUDIT_CORE_REQUIRED_EXPORTS, { caps: 0x1ffe & ~0x4 })],
+    ['missing render-plan bit', makeCoreMockExports(AUDIT_CORE_REQUIRED_EXPORTS, { caps: 0x1ffe & ~0x8 })],
+    ['missing font bit', makeCoreMockExports(AUDIT_CORE_REQUIRED_EXPORTS, { caps: 0x1ffe & ~0x10 })],
+    ['missing hit-test bit', makeCoreMockExports(AUDIT_CORE_REQUIRED_EXPORTS, { caps: 0x1ffe & ~0x100 })],
+    ['missing arena-handoff bit', makeCoreMockExports(AUDIT_CORE_REQUIRED_EXPORTS, { caps: 0x1ffe & ~0x1000 })],
+    ['legacy v2 mask', makeCoreMockExports(AUDIT_CORE_REQUIRED_EXPORTS, { caps: 0xffe })],
     ['legacy v1 mask', makeCoreMockExports(AUDIT_CORE_REQUIRED_EXPORTS, { caps: 0x7e })],
     ['zero mask', makeCoreMockExports(AUDIT_CORE_REQUIRED_EXPORTS, { caps: 0x00 })],
     ['non-integer mask', makeCoreMockExports(AUDIT_CORE_REQUIRED_EXPORTS, { caps: 1.5 })],
-    ['string mask', makeCoreMockExports(AUDIT_CORE_REQUIRED_EXPORTS, { caps: '0xffe' })],
+    ['string mask', makeCoreMockExports(AUDIT_CORE_REQUIRED_EXPORTS, { caps: '0x1ffe' })],
   ];
   for (const [label, exportsObj] of rejected) {
     assert.throws(
@@ -541,8 +550,8 @@ test('M186 loadWxCoreWasm loads plain, falls back to .wasm.br once, and fails cl
   assert.equal(res.corePath, 'audit-wasm/audit_core.wasm');
   assert.equal(res.coreBrFallback, false);
   assert.deepEqual(res.attemptedPaths, ['audit-wasm/audit_core.wasm']);
-  assert.equal(res.coreAbiVersion, 2);
-  assert.equal(res.capabilities, 0xffe);
+  assert.equal(res.coreAbiVersion, 3);
+  assert.equal(res.capabilities, 0x1ffe);
   assert.equal(res.exportCount, AUDIT_CORE_EXPORTS.length);
 
   const brCalls = [];
@@ -578,7 +587,7 @@ test('M186 loadWxCoreWasm loads plain, falls back to .wasm.br once, and fails cl
   );
   assert.deepEqual(failCalls, ['audit-wasm/audit_core.wasm', 'audit-wasm/audit_core.wasm.br']);
 
-  // expectedExports cannot widen the strict 159-allowed audit-core profile: the
+  // expectedExports cannot widen the strict 175-allowed audit-core profile: the
   // option is rejected fail-closed before any instantiate attempt.
   await assert.rejects(
     () => loadWxCoreWasm({ expectedExports: ['custom_export'], host: { instantiate() { throw new Error('must not instantiate'); } } }),
@@ -629,8 +638,8 @@ test('M186 loadWxCoreWasm loads plain, falls back to .wasm.br once, and fails cl
   assert.deepEqual(disabledCalls, ['audit-wasm/audit_core.wasm']);
 });
 
-test('M232 loadWxCoreWasm validates the committed ABI v2 audit_core.wasm and its .br twin bytes end-to-end', async () => {
-  const corePath = path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist-v2', 'audit_core.wasm');
+test('M232/M256 loadWxCoreWasm validates the committed ABI v3 audit_core.wasm and its .br twin bytes end-to-end', async () => {
+  const corePath = path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist-v3', 'audit_core.wasm');
   const coreBrPath = `${corePath}.br`;
   const plain = new Uint8Array(fs.readFileSync(corePath));
   const br = new Uint8Array(fs.readFileSync(coreBrPath));
@@ -638,11 +647,19 @@ test('M232 loadWxCoreWasm validates the committed ABI v2 audit_core.wasm and its
 
   const fromPlain = await loadWxCoreWasm({ bytes: plain });
   assert.equal(fromPlain.profile, 'audit-core');
-  const committedCount = distExports(WASM_DISTS.coreV2).length;
+  const committedCount = distExports(WASM_DISTS.coreV3).length;
+  assert.equal(committedCount, 175);
   assert.equal(fromPlain.exportCount, committedCount);
-  assert.equal(fromPlain.coreAbiVersion, 2);
-  assert.equal(fromPlain.capabilities, 0xffe);
+  assert.equal(fromPlain.coreAbiVersion, 3);
+  assert.equal(fromPlain.capabilities, 0x1ffe);
   assert.equal(fromPlain.mode, 'bytes');
+
+  // M256 negative: the retired ABI v2 dist-v2 bytes fail closed (missing v3 exports).
+  const v2Plain = new Uint8Array(fs.readFileSync(WASM_DISTS.coreV2));
+  await assert.rejects(
+    () => loadWxCoreWasm({ bytes: v2Plain, brFallback: false }),
+    (e) => e instanceof WxWasmLoaderError && e.code === WX_WASM_ERROR_CODES.MISSING_EXPORTS,
+  );
 
   const fromBrBytes = await loadWxCoreWasm({ bytes: decompressed });
   assert.equal(fromBrBytes.exportCount, committedCount);

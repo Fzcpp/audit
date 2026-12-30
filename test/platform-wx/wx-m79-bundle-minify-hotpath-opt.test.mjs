@@ -314,7 +314,7 @@ test('M79: real engine bundle shrinks further with identical tokens/AST/exports;
   assert.equal(miniExports.cleanPackageWasmPath('audit-wasm/audit_font_shaper.wasm'), 'audit-wasm/audit_font_shaper.wasm');
   assert.throws(() => miniExports.cleanPackageWasmPath('../escape.wasm'), (e) => e && e.code === 'WX_WASM_INVALID_PATH');
   assert.equal(miniExports.WASM_EXPORT_PROFILES['audit-core'].expectedExportCount, miniExports.AUDIT_CORE_EXPORTS.length);
-  assert.equal(miniExports.AUDIT_CORE_REQUIRED_EXPORTS.length, 155);
+  assert.equal(miniExports.AUDIT_CORE_REQUIRED_EXPORTS.length, 173);
   assert.equal(miniExports.WASM_EXPORT_PROFILES['audit-layout-kernel'], undefined);
   assert.equal(miniExports.WASM_EXPORT_PROFILES['audit-font-shaper'], undefined);
 });

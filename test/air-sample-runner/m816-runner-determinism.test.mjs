@@ -325,7 +325,7 @@ const REAL_BOOT_HTML = '<html><body><div>hi</div></body></html>';
 let cachedCoreWasm = null;
 function readCoreWasmBytes() {
   if (cachedCoreWasm === null) {
-    const buf = fs.readFileSync(new URL('../../crates/audit-core/dist-v2/audit_core.wasm', import.meta.url));
+    const buf = fs.readFileSync(new URL('../../crates/audit-core/dist-v3/audit_core.wasm', import.meta.url));
     cachedCoreWasm = new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength).slice();
   }
   return cachedCoreWasm;

@@ -98,7 +98,7 @@ const HARNESS_HTML = '<html><body><button id="play">play</button><script>window.
 let cachedCoreWasm = null;
 function readCoreWasmBytes() {
   if (cachedCoreWasm === null) {
-    const buf = fs.readFileSync(new URL('../../crates/audit-core/dist-v2/audit_core.wasm', import.meta.url));
+    const buf = fs.readFileSync(new URL('../../crates/audit-core/dist-v3/audit_core.wasm', import.meta.url));
     cachedCoreWasm = new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength).slice();
   }
   return cachedCoreWasm;

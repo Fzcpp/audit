@@ -191,10 +191,11 @@ function callsFor(mock, name) {
 
 test('M131 exports the font-shaper namespace contract constants', () => {
   assert.equal(defaultExport, createFontCoreAdapter);
-  assert.equal(FONT_CORE_ABI_VERSION, 2);
+  assert.equal(FONT_CORE_ABI_VERSION, 3);
   assert.equal(FONT_CORE_CAPABILITY.FONT, 0x10);
   assert.equal(FONT_CORE_CAPABILITY.SHARED_MEMORY, 0x20);
-  assert.equal(FONT_CORE_KNOWN_CAPABILITIES, 0xffe);
+  assert.equal(FONT_CORE_CAPABILITY.ARENA_HANDOFF, 0x1000);
+  assert.equal(FONT_CORE_KNOWN_CAPABILITIES, 0x1ffe);
   assert.equal(FONT_CORE_REQUIRED_FUNCTIONS.length, 15);
   assert.equal(FONT_CORE_REQUIRED_EXPORTS.length, 16);
   assert.equal(FONT_CORE_REQUIRED_EXPORTS[0], 'memory');
@@ -578,9 +579,10 @@ test('M131 unified core probes: incomplete, throwing, wrong version and foreign 
     assert.deepEqual(err.missing, ['air_core_capabilities']);
   });
 
-  for (const badAbi of [0, 3, -1, 1.5, '1', null, NaN, Infinity, 0x100000001]) {
+  for (const badAbi of [0, 4, -1, 1.5, '1', null, NaN, Infinity, 0x100000001]) {
     expectError(make({ abi: () => badAbi, caps: () => 0x7e }), FONT_CORE_ERROR.CORE_ABI_VERSION_MISMATCH, (err) => {
-      assert.equal(err.expected, 2);
+      assert.equal(err.expected, 3);
+      assert.deepEqual([...err.supported], [1, 2, 3]);
     });
   }
 
@@ -1412,10 +1414,29 @@ test('M131 real audit_font_shaper.wasm glyphBBox outlines and unified-core wrapp
   });
   const adapter = createFontCoreAdapter({ exports: wrapped, memory: instance.exports.memory });
   assert.equal(adapter.mode, 'unified-core');
-  assert.equal(adapter.coreAbiVersion, FONT_CORE_ABI_VERSION);
+  assert.equal(adapter.coreAbiVersion, 2);
   assert.equal(adapter.capabilities, 0xffe);
   assert.equal(adapter.hasCapability(FONT_CORE_CAPABILITY.FONT), true);
   assert.equal(adapter.hasCapability(FONT_CORE_CAPABILITY.SHARED_MEMORY), true);
+
+  // M256: core ABI v3 handles with the 0x1ffe known mask (incl. CAP_ARENA_HANDOFF)
+  // are accepted too; per-ABI unknown bits stay rejected.
+  const wrappedV3 = withCoreProbes(funcsOnly(instance.exports), {
+    abi: () => 3,
+    caps: () => 0x1ffe,
+  });
+  const adapterV3 = createFontCoreAdapter({ exports: wrappedV3, memory: instance.exports.memory });
+  assert.equal(adapterV3.mode, 'unified-core');
+  assert.equal(adapterV3.coreAbiVersion, 3);
+  assert.equal(adapterV3.capabilities, 0x1ffe);
+  expectError(
+    () => createFontCoreAdapter({
+      exports: withCoreProbes(funcsOnly(instance.exports), { abi: () => 2, caps: () => 0x1ffe }),
+      memory: instance.exports.memory,
+    }),
+    FONT_CORE_ERROR.CAPABILITIES_INVALID,
+    (err) => err.reason === 'unknown-bits' && err.unknownBits === 0x1000,
+  );
 
   const font = buildCustomTtf({
     unitsPerEm: 1000,

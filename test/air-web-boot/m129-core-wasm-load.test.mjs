@@ -1,11 +1,11 @@
 // M129: optional unified audit_core.wasm loading path in air-web-boot
 // (M132 real-assembly consumption: layout engine, font shaper, runtime deps).
 // Pure Node with mocked fetchers/decompressors only: no browser, no network.
-// The committed crates/audit-core/dist-v2/audit_core.wasm is the linked unified
-// ABI v2 core (abi 2, caps 0xffe), loaded for real by the real-assembly tests
+// The committed crates/audit-core/dist-v3/audit_core.wasm is the linked unified
+// ABI v3 core (abi 3, caps 0x1ffe), loaded for real by the real-assembly tests
 // below. Stub-assembly capability-variant and compact brotli fixtures use a
-// synthetic ABI v2 bridge module (export names derived from the core-loader v2
-// profile, never a hardcoded count) and the real dist-v2 core exports.
+// synthetic ABI v3 bridge module (export names derived from the core-loader v3
+// profile, never a hardcoded count) and the real dist-v3 core exports.
 // Brotli payloads are real (node:zlib) like M109.
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -19,7 +19,7 @@ import {
 } from '../../src/air-web-boot/index.mjs';
 import { encodeFontAsset } from '../../src/air-font/font-asset.mjs';
 import { AIR_WEB_BOOT_ERROR as CODES, isAirWebBootError } from '../../src/air-web-boot/errors.mjs';
-import { CORE_FUNCTION_EXPORTS_V2 as CORE_FUNCTION_EXPORTS } from '../../src/air-kernel-core/core-loader.mjs';
+import { CORE_FUNCTION_EXPORTS_V3 as CORE_FUNCTION_EXPORTS } from '../../src/air-kernel-core/core-loader.mjs';
 import { AirFontShaper, createFontShaper } from '../../src/air-font/font-shaper.mjs';
 import { resolveRenderPlanKernel } from '../../src/air-runtime/index.mjs';
 import {
@@ -114,9 +114,9 @@ function wasmSection(id, payload) {
   return [id, ...uleb(payload.length), ...payload];
 }
 
-// Synthetic ABI v2 bridge wasm: all v2 function exports return i32 constants
-// (abi=2, capabilities=default 0xffe), one memory.
-function buildBridgeWasm(capabilities = 0xffe) {
+// Synthetic ABI v3 bridge wasm: all v3 function exports return i32 constants
+// (abi=3, capabilities=default 0x1ffe), one memory.
+function buildBridgeWasm(capabilities = 0x1ffe) {
   const names = [...CORE_FUNCTION_EXPORTS];
   const typeSection = wasmSection(1, [1, 0x60, 0x00, 0x01, 0x7f]);
   const funcSection = wasmSection(3, [
@@ -136,7 +136,7 @@ function buildBridgeWasm(capabilities = 0xffe) {
   const exportSection = wasmSection(7, exportPayload);
   const bodies = names.map((name) => {
     let constant = 0;
-    if (name === 'air_core_abi_version') constant = 2;
+    if (name === 'air_core_abi_version') constant = 3;
     else if (name === 'air_core_capabilities') constant = capabilities;
     const body = [0x00, 0x41, ...sleb(constant), 0x0b];
     return [...uleb(body.length), ...body];
@@ -149,15 +149,15 @@ function buildBridgeWasm(capabilities = 0xffe) {
 }
 
 let graftCache = null;
-function graftedCore(capabilities = 0xffe) {
+function graftedCore(capabilities = 0x1ffe) {
   if (graftCache && graftCache.capabilities === capabilities) return graftCache.handle;
   const realExports = new WebAssembly.Instance(
-    new WebAssembly.Module(readDist('crates/audit-core/dist-v2/audit_core.wasm')),
+    new WebAssembly.Module(readDist('crates/audit-core/dist-v3/audit_core.wasm')),
     {},
   ).exports;
   const graft = {};
   for (const key of Object.keys(realExports)) graft[key] = realExports[key];
-  graft.air_core_abi_version = () => 2;
+  graft.air_core_abi_version = () => 3;
   graft.air_core_capabilities = () => capabilities;
   const handle = { exports: graft, memory: graft.memory, capabilities };
   graftCache = { capabilities, handle };
@@ -165,13 +165,13 @@ function graftedCore(capabilities = 0xffe) {
 }
 
 // Injected core-loader seam: boot re-validates injected handles against the
-// ABI v2 export contract (abi 2, full v2 export surface, memory, capabilities).
-function coreLoaderStub(capabilities = 0xffe) {
+// ABI v3 export contract (abi 3, full v3 export surface, memory, capabilities).
+function coreLoaderStub(capabilities = 0x1ffe) {
   let calls = 0;
   const fn = (coreOptions) => {
     calls += 1;
     assert.equal(coreOptions.loadBytes, undefined, 'base stub must not see loadBytes');
-    assert.equal(coreOptions.abi, 2, 'boot requests the ABI v2 core profile');
+    assert.equal(coreOptions.abi, 3, 'boot requests the ABI v3 core profile');
     return graftedCore(capabilities);
   };
   fn.getCalls = () => calls;
@@ -197,15 +197,15 @@ function stubBoot(extra = {}) {
 test('M129 candidate resolution mirrors the layout contract (default rel + override)', () => {
   assert.equal(
     resolveCoreWasmUrl('https://games.test/m129/index.html'),
-    'https://games.test/crates/audit-core/dist-v2/audit_core.wasm',
+    'https://games.test/crates/audit-core/dist-v3/audit_core.wasm',
     'root-relative candidate wins first for absolute bases',
   );
   const defaults = resolveCoreWasmUrlCandidates('https://games.test/m129/index.html');
   assert.deepEqual(defaults, [
-    'https://games.test/crates/audit-core/dist-v2/audit_core.wasm',
-    'https://games.test/m129/crates/audit-core/dist-v2/audit_core.wasm',
-    '/crates/audit-core/dist-v2/audit_core.wasm',
-    'crates/audit-core/dist-v2/audit_core.wasm',
+    'https://games.test/crates/audit-core/dist-v3/audit_core.wasm',
+    'https://games.test/m129/crates/audit-core/dist-v3/audit_core.wasm',
+    '/crates/audit-core/dist-v3/audit_core.wasm',
+    'crates/audit-core/dist-v3/audit_core.wasm',
   ]);
   const custom = resolveCoreWasmUrlCandidates(BASE, CORE_PLAIN);
   assert.deepEqual(custom, [CORE_PLAIN], 'explicit override resolves against bases only');
@@ -237,7 +237,7 @@ test('M129 default stub-assembly boot without a core form: no core fetch, no ass
 });
 
 test('M129 URL opt-in fetches plain audit_core.wasm and exposes the validated handle', async () => {
-  const bridgeBytes = buildBridgeWasm(0xffe);
+  const bridgeBytes = buildBridgeWasm(0x1ffe);
   const calls = [];
   const stubAssembly = createStubAssemblyFactory();
   let seenCoreOptions = null;
@@ -255,7 +255,7 @@ test('M129 URL opt-in fetches plain audit_core.wasm and exposes the validated ha
         createAssembly: stubAssembly,
         loadCoreWasm: async (coreOptions) => {
           seenCoreOptions = coreOptions;
-          const handle = graftedCore(0xffe);
+          const handle = graftedCore(0x1ffe);
           assert.ok(coreOptions.wasmBytes instanceof Uint8Array, 'fetched bytes reach the loader');
           assert.deepEqual(coreOptions.wasmBytes, bridgeBytes);
           return handle;
@@ -267,16 +267,16 @@ test('M129 URL opt-in fetches plain audit_core.wasm and exposes the validated ha
     await boot.init();
     assert.deepEqual(calls, [CORE_PLAIN]);
     assert.ok(seenCoreOptions, 'injected core loader was used');
-    assert.equal(boot.core.exports, graftedCore(0xffe).exports, 'boot.core wraps the validated core exports');
+    assert.equal(boot.core.exports, graftedCore(0x1ffe).exports, 'boot.core wraps the validated core exports');
     assert.equal(boot.unifiedCore, boot.core, 'unifiedCore aliases core');
-    assert.equal(boot.core.capabilities, 0xffe);
+    assert.equal(boot.core.capabilities, 0x1ffe);
     const record = stubAssembly.instances[0].record;
     assert.equal(record.options.unifiedCore, boot.core, 'assembly receives the handle verbatim');
     const diag = boot.getDiagnostics().core;
     assert.equal(diag.enabled, true);
     assert.equal(diag.source, 'plain');
     assert.equal(diag.url, CORE_PLAIN);
-    assert.equal(diag.capabilities, 0xffe);
+    assert.equal(diag.capabilities, 0x1ffe);
     assert.equal(diag.decompressedBytes, bridgeBytes.byteLength);
   } finally {
     boot.dispose();
@@ -286,7 +286,7 @@ test('M129 URL opt-in fetches plain audit_core.wasm and exposes the validated ha
 });
 
 test('M129 URL opt-in falls back to .wasm.br after a plain 404 (M109 path)', async () => {
-  const bridgeBytes = buildBridgeWasm(0xffe);
+  const bridgeBytes = buildBridgeWasm(0x1ffe);
   const compressed = new Uint8Array(brotli(bridgeBytes));
   const { boot, stubAssembly } = stubBoot({
     fetchBytes: (url) => {
@@ -307,12 +307,12 @@ test('M129 URL opt-in falls back to .wasm.br after a plain 404 (M109 path)', asy
       html: SIMPLE_HTML,
       coreWasmUrl: CORE_PLAIN,
       decompressBrotli: zlibDecompress,
-      deps: { createAssembly: stub2, loadCoreWasm: coreLoaderStub(0xffe) },
+      deps: { createAssembly: stub2, loadCoreWasm: coreLoaderStub(0x1ffe) },
     },
   });
   try {
     await boot2.init();
-    assert.equal(boot2.core.exports, graftedCore(0xffe).exports);
+    assert.equal(boot2.core.exports, graftedCore(0x1ffe).exports);
     const diag = boot2.getDiagnostics().core;
     assert.equal(diag.source, 'br');
     assert.equal(diag.url, CORE_BR);
@@ -324,7 +324,7 @@ test('M129 URL opt-in falls back to .wasm.br after a plain 404 (M109 path)', asy
 });
 
 test('M129 prebuilt coreWasm bytes load through the real core-loader contract', async () => {
-  const handle = graftedCore(0xffe);
+  const handle = graftedCore(0x1ffe);
   // Layout namespace smoke: the grafted layout exports report ABI v2.
   assert.equal(handle.exports.air_layout_abi_version(), 2);
   const shaper = createFontShaper({ exports: handle.exports });
@@ -343,11 +343,11 @@ test('M129 prebuilt coreWasm bytes load through the real core-loader contract', 
     await boot.init();
     assert.equal(boot.core.exports, handle.exports);
     assert.equal(boot.core.memory, handle.memory);
-    assert.equal(boot.core.capabilities, 0xffe);
+    assert.equal(boot.core.capabilities, 0x1ffe);
     const diag = boot.getDiagnostics().core;
     assert.deepEqual(
       { enabled: diag.enabled, source: diag.source, url: diag.url, capabilities: diag.capabilities },
-      { enabled: true, source: 'prebuilt', url: null, capabilities: 0xffe },
+      { enabled: true, source: 'prebuilt', url: null, capabilities: 0x1ffe },
     );
     assert.equal(stubAssembly.instances[0].record.options.unifiedCore, boot.core);
   } finally {
@@ -357,7 +357,7 @@ test('M129 prebuilt coreWasm bytes load through the real core-loader contract', 
 });
 
 test('M129 prebuilt unifiedCore handle validates and forwards to the assembly', async () => {
-  const handle = graftedCore(0xffe);
+  const handle = graftedCore(0x1ffe);
   const { boot, stubAssembly } = stubBoot({
     options: { unifiedCore: { exports: handle.exports } },
   });
@@ -393,7 +393,7 @@ test('M129 explicit coreWasmUrl with every candidate missing fails closed CORE_W
 });
 
 test('M129 committed audit_core.wasm loads through the real core-loader contract', async () => {
-  const coreBytes = readDist('crates/audit-core/dist-v2/audit_core.wasm');
+  const coreBytes = readDist('crates/audit-core/dist-v3/audit_core.wasm');
   const stubAssembly = createStubAssemblyFactory();
   const boot = createAirGameBoot({
     env: createFakeEnv().env,
@@ -406,17 +406,17 @@ test('M129 committed audit_core.wasm loads through the real core-loader contract
   });
   try {
     await boot.init();
-    assert.equal(boot.core.capabilities, 0xffe);
-    assert.equal(boot.core.exports.air_core_abi_version(), 2);
-    assert.equal(boot.core.exports.air_core_capabilities(), 0xffe);
-    assert.ok(Object.keys(boot.core.exports).length >= CORE_FUNCTION_EXPORTS.length + 1, 'ABI v2 export surface (functions + memory) plus optional extras');
+    assert.equal(boot.core.capabilities, 0x1ffe);
+    assert.equal(boot.core.exports.air_core_abi_version(), 3);
+    assert.equal(boot.core.exports.air_core_capabilities(), 0x1ffe);
+    assert.ok(Object.keys(boot.core.exports).length >= CORE_FUNCTION_EXPORTS.length + 1, 'ABI v3 export surface (functions + memory) plus optional extras');
     assert.ok(boot.core.memory && typeof boot.core.memory.buffer.byteLength === 'number');
     assert.equal(stubAssembly.instances[0].record.options.unifiedCore, boot.core);
     const diag = boot.getDiagnostics().core;
     assert.equal(diag.enabled, true);
     assert.equal(diag.source, 'plain');
     assert.equal(diag.url, CORE_PLAIN);
-    assert.equal(diag.capabilities, 0xffe);
+    assert.equal(diag.capabilities, 0x1ffe);
     assert.equal(diag.decompressedBytes, coreBytes.byteLength);
   } finally {
     boot.dispose();
@@ -424,7 +424,7 @@ test('M129 committed audit_core.wasm loads through the real core-loader contract
   assert.equal(boot.core, null);
 });
 
-test('M129 real core-loader rejects a module missing the ABI v2 export surface as CORE_WASM_LOAD_FAILED', async () => {
+test('M129 real core-loader rejects a module missing the ABI v3 export surface as CORE_WASM_LOAD_FAILED', async () => {
   const emptyModule = new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]);
   const { boot } = stubBoot({
     fetchBytes: (url) => (url === CORE_PLAIN ? Promise.resolve(emptyModule) : Promise.reject(new Error(`404 ${url}`))),
@@ -468,7 +468,7 @@ test('M129 boot forwards render-plan kernel sources and resolver verbatim to the
   }
 });
 
-test('M233 ABI v2 core handles must carry the complete 0xffe capability mask with no unknown/reserved bits', async () => {
+test('M233/M256 ABI v3 core handles must carry the complete 0x1ffe capability mask with no unknown/reserved bits', async () => {
   // Incomplete mask: valid subset (0x04 = STYLE only) passes core-loader's
   // known-mask check but fails the boot-owned required-mask check.
   const partial = graftedCore(0x04);
@@ -487,9 +487,9 @@ test('M233 ABI v2 core handles must carry the complete 0xffe capability mask wit
     await assert.rejects(noLayout.init(), (err) => {
       assert.equal(err.code, CODES.CORE_WASM_INVALID);
       assert.equal(err.details.capabilities, 0x04);
-      assert.equal(err.details.required, 0xffe);
-      assert.equal(err.details.known, 0xffe);
-      assert.equal(err.details.missing, (0xffe & ~0x04) >>> 0);
+      assert.equal(err.details.required, 0x1ffe);
+      assert.equal(err.details.known, 0x1ffe);
+      assert.equal(err.details.missing, (0x1ffe & ~0x04) >>> 0);
       assert.equal(err.details.unknown, 0);
       return true;
     });
@@ -503,12 +503,12 @@ test('M233 ABI v2 core handles must carry the complete 0xffe capability mask wit
     env: createFakeEnv().env,
     options: {
       html: SIMPLE_HTML,
-      unifiedCore: { exports: graftedCore(0xffe).exports },
+      unifiedCore: { exports: graftedCore(0x1ffe).exports },
       deps: {
         createAssembly: createStubAssemblyFactory(),
         loadCoreWasm: async () => ({
-          exports: graftedCore(0xffe).exports,
-          memory: graftedCore(0xffe).memory,
+          exports: graftedCore(0x1ffe).exports,
+          memory: graftedCore(0x1ffe).memory,
           capabilities: 0xfff,
         }),
       },
@@ -518,7 +518,7 @@ test('M233 ABI v2 core handles must carry the complete 0xffe capability mask wit
     await assert.rejects(mismatch.init(), (err) => {
       assert.equal(err.code, CODES.CORE_WASM_INVALID);
       assert.equal(err.details.capabilities, 0xfff);
-      assert.equal(err.details.expected, 0xffe);
+      assert.equal(err.details.expected, 0x1ffe);
       return true;
     });
   } finally {
@@ -527,7 +527,7 @@ test('M233 ABI v2 core handles must carry the complete 0xffe capability mask wit
 
   // Unknown bits / reserved bit set: the core-loader rejects the mask itself
   // (CORE_LOADER_INVALID_CAPABILITIES), surfaced as CORE_WASM_LOAD_FAILED.
-  for (const badCaps of [0x1ffe, 0xfff]) {
+  for (const badCaps of [0x3ffe, 0xfff]) {
     const bad = graftedCore(badCaps);
     const boot = createAirGameBoot({
       env: createFakeEnv().env,
@@ -572,18 +572,80 @@ test('M233 v1 ABI core is rejected fail-closed on the boot core path', async () 
   }
 });
 
+test('M256 old ABI v2 cores and masks fail closed on the boot core path', async () => {
+  // (a) abi 2 probe on a full v3 export surface: core-loader ABI version mismatch.
+  const abi2Exports = { ...graftedCore(0x1ffe).exports, air_core_abi_version: () => 2 };
+  const abi2Boot = createAirGameBoot({
+    env: createFakeEnv().env,
+    options: { html: SIMPLE_HTML, coreWasm: { exports: abi2Exports } },
+  });
+  try {
+    await assert.rejects(abi2Boot.init(), (err) => {
+      assert.equal(err.code, CODES.CORE_WASM_LOAD_FAILED);
+      assert.equal(err.details.coreCode, 'CORE_LOADER_ABI_VERSION_MISMATCH');
+      return true;
+    });
+    assert.equal(abi2Boot.core, null);
+  } finally {
+    abi2Boot.dispose();
+  }
+
+  // (b) abi 3 but the old v2 known mask 0xffe (missing CAP_ARENA_HANDOFF 0x1000):
+  // passes core-loader's known-mask check, rejected by the boot-owned 0x1ffe pin.
+  const v2Caps = graftedCore(0xffe);
+  const v2CapsBoot = createAirGameBoot({
+    env: createFakeEnv().env,
+    options: { html: SIMPLE_HTML, coreWasm: { exports: v2Caps.exports } },
+  });
+  try {
+    await assert.rejects(v2CapsBoot.init(), (err) => {
+      assert.equal(err.code, CODES.CORE_WASM_INVALID);
+      assert.equal(err.details.capabilities, 0xffe);
+      assert.equal(err.details.required, 0x1ffe);
+      assert.equal(err.details.known, 0x1ffe);
+      assert.equal(err.details.missing, 0x1000);
+      return true;
+    });
+    assert.equal(v2CapsBoot.core, null);
+  } finally {
+    v2CapsBoot.dispose();
+  }
+
+  // (c) the committed dist-v2 artifact itself fails closed (missing v3 exports).
+  const v2Bytes = readDist('crates/audit-core/dist-v2/audit_core.wasm');
+  const v2Boot = createAirGameBoot({
+    env: createFakeEnv().env,
+    options: {
+      html: SIMPLE_HTML,
+      coreWasm: v2Bytes,
+      deps: { createAssembly: createStubAssemblyFactory() },
+    },
+  });
+  try {
+    await assert.rejects(v2Boot.init(), (err) => {
+      assert.equal(isAirWebBootError(err), true);
+      assert.equal(err.code, CODES.CORE_WASM_LOAD_FAILED);
+      assert.equal(err.details.coreCode, 'CORE_LOADER_MISSING_EXPORT');
+      return true;
+    });
+    assert.equal(v2Boot.core, null);
+  } finally {
+    v2Boot.dispose();
+  }
+});
+
 test('M129 injected loader returning a malformed handle fails closed CORE_WASM_LOAD_FAILED', async () => {
   const boot = createAirGameBoot({
     env: createFakeEnv().env,
     fetchBytes: (url) => (url === CORE_PLAIN
-      ? Promise.resolve(buildBridgeWasm(0xffe))
+      ? Promise.resolve(buildBridgeWasm(0x1ffe))
       : Promise.reject(new Error(`404 ${url}`))),
     options: {
       html: SIMPLE_HTML,
       coreWasmUrl: CORE_PLAIN,
       deps: {
         createAssembly: createStubAssemblyFactory(),
-        loadCoreWasm: async () => ({ capabilities: 0xffe }),
+        loadCoreWasm: async () => ({ capabilities: 0x1ffe }),
       },
     },
   });
@@ -600,7 +662,7 @@ test('M129 injected loader returning a malformed handle fails closed CORE_WASM_L
   const throwing = createAirGameBoot({
     env: createFakeEnv().env,
     fetchBytes: (url) => (url === CORE_PLAIN
-      ? Promise.resolve(buildBridgeWasm(0xffe))
+      ? Promise.resolve(buildBridgeWasm(0x1ffe))
       : Promise.reject(new Error(`404 ${url}`))),
     options: {
       html: SIMPLE_HTML,
@@ -649,7 +711,7 @@ test('M129 factory validates core option shapes and mutual exclusion fail-closed
   off.dispose();
   const prebuilt = createAirGameBoot({
     env,
-    options: { html: SIMPLE_HTML, unifiedCore: { exports: graftedCore(0xffe).exports } },
+    options: { html: SIMPLE_HTML, unifiedCore: { exports: graftedCore(0x1ffe).exports } },
   });
   prebuilt.dispose();
 });
@@ -666,13 +728,13 @@ test('M129 core opt-in skips the legacy layout wasm fetch and the shaper gate', 
     },
     options: {
       html: SIMPLE_HTML,
-      unifiedCore: { exports: graftedCore(0xffe).exports },
+      unifiedCore: { exports: graftedCore(0x1ffe).exports },
       deps: { createAssembly: stubAssembly },
     },
   });
   try {
     await boot.init();
-    assert.equal(boot.core.capabilities, 0xffe);
+    assert.equal(boot.core.capabilities, 0x1ffe);
     assert.deepEqual(layoutCalls, [], 'no legacy layout/shaper bytes are fetched on the core path');
     const record = stubAssembly.instances[0].record;
     assert.equal('layoutWasmBytes' in record.options, false);
@@ -691,7 +753,7 @@ test('M129 core path forwards explicit layout bytes alongside unifiedCore; legac
     layoutWasmBytes: layoutBytes,
     options: {
       html: SIMPLE_HTML,
-      unifiedCore: { exports: graftedCore(0xffe).exports },
+      unifiedCore: { exports: graftedCore(0x1ffe).exports },
       deps: { createAssembly: stubAssembly },
     },
   });
@@ -708,7 +770,7 @@ test('M129 core path forwards explicit layout bytes alongside unifiedCore; legac
     () => createAirGameBoot({
       env: createFakeEnv().env,
       shaperWasmBytes: readFontShaperWasm(),
-      options: { html: SIMPLE_HTML, unifiedCore: { exports: graftedCore(0xffe).exports } },
+      options: { html: SIMPLE_HTML, unifiedCore: { exports: graftedCore(0x1ffe).exports } },
     }),
     (err) => err.name === 'AirWebBootError' && err.code === CODES.INVALID_OPTIONS && /shaperWasmBytes/.test(err.message),
   );
@@ -716,7 +778,7 @@ test('M129 core path forwards explicit layout bytes alongside unifiedCore; legac
 
 test('M132 real assembly core-only boot consumes unifiedCore in layout, font and runtime without legacy wasm', async () => {
   const coreInstance = new WebAssembly.Instance(
-    new WebAssembly.Module(readDist('crates/audit-core/dist-v2/audit_core.wasm')),
+    new WebAssembly.Module(readDist('crates/audit-core/dist-v3/audit_core.wasm')),
   );
   const rawExports = coreInstance.exports;
   const coreCalls = { sessionNew: 0, setTree: 0 };
@@ -757,7 +819,7 @@ test('M132 real assembly core-only boot consumes unifiedCore in layout, font and
       },
     });
     await boot.init();
-    assert.equal(boot.core.capabilities, 0xffe);
+    assert.equal(boot.core.capabilities, 0x1ffe);
     assert.equal(boot.core.exports, spyExports);
     const handle = boot.runtimeHandle;
     assert.equal(handle.shaper instanceof AirFontShaper, true, 'font engine wraps the core exports as the shaper');
@@ -765,8 +827,8 @@ test('M132 real assembly core-only boot consumes unifiedCore in layout, font and
     const kernel = handle.runtime.renderPlanKernel;
     assert.ok(kernel, 'RENDER-capable core resolves the runtime render-plan kernel via the forwarded resolver');
     assert.equal(kernel.mode, 'unified-core');
-    assert.equal(kernel.capabilities, 0xffe);
-    assert.equal(kernel.coreAbiVersion, 2);
+    assert.equal(kernel.capabilities, 0x1ffe);
+    assert.equal(kernel.coreAbiVersion, 3);
     assert.equal(resolverSources.length, 1);
     assert.equal(resolverSources[0].unifiedCore, boot.core, 'runtime resolver receives the boot core handle');
     const frame = boot.render(16);
@@ -778,7 +840,7 @@ test('M132 real assembly core-only boot consumes unifiedCore in layout, font and
     assert.ok(box && box.w === 120 && box.h === 40, `box laid out via core layout, got ${box && box.w}x${box && box.h}`);
     assert.deepEqual(fetchCalls, [], 'core-only real-assembly boot fetches no legacy layout/shaper wasm');
     assert.equal(boot.getDiagnostics().core.source, 'prebuilt');
-    assert.equal(boot.getDiagnostics().core.capabilities, 0xffe);
+    assert.equal(boot.getDiagnostics().core.capabilities, 0x1ffe);
   } finally {
     if (boot) boot.dispose();
     setDefaultLayoutWasmSource(readLayoutWasm());
@@ -786,9 +848,9 @@ test('M132 real assembly core-only boot consumes unifiedCore in layout, font and
   assert.equal(boot.core, null, 'dispose drops the boot-owned core handle');
 });
 
-test('M132/M233 real assembly core-only boot rejects a core lacking the full ABI v2 capability mask as CORE_WASM_INVALID', async () => {
+test('M132/M233/M256 real assembly core-only boot rejects a core lacking the full ABI v3 capability mask as CORE_WASM_INVALID', async () => {
   const rawExports = new WebAssembly.Instance(
-    new WebAssembly.Module(readDist('crates/audit-core/dist-v2/audit_core.wasm')),
+    new WebAssembly.Module(readDist('crates/audit-core/dist-v3/audit_core.wasm')),
   ).exports;
   const layoutOnlyExports = {};
   for (const key of Object.keys(rawExports)) layoutOnlyExports[key] = rawExports[key];
@@ -805,7 +867,7 @@ test('M132/M233 real assembly core-only boot rejects a core lacking the full ABI
       assert.equal(isAirWebBootError(err), true);
       assert.equal(err.code, CODES.CORE_WASM_INVALID);
       assert.equal(err.details.capabilities, 0x02);
-      assert.equal(err.details.missing, (0xffe & ~0x02) >>> 0);
+      assert.equal(err.details.missing, (0x1ffe & ~0x02) >>> 0);
       return true;
     });
     assert.equal(boot.state, 'failed');

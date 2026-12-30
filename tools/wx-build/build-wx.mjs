@@ -9,7 +9,7 @@
 //   `__AUDIT_WX_AIR_ENGINE__`）、`audit-wasm` 子包（M186 单一统一核心
 //   audit_core.wasm + audit_core.wasm.br 孪生 + 极小 game.js 占位），执行 AIR1
 //   引擎级零模板 boot 预热（bootWxAuditEngine：经 wx-wasm-loader 的 audit-core
-//   profile 单次实例化 ABI v2 统一核心（155 必需导出，可选附加 render 导出允许），plain 失败回退 .wasm.br，双缺失/
+//   profile 单次实例化 ABI v3 统一核心（173 必需导出），plain 失败回退 .wasm.br，双缺失/
 //   ABI 不符 fail-closed；不触碰模板/IR/旧 kernel 会话），随后才加载各游戏分包。
 // - 每个游戏分包 games/<id>/：package.bin（AIR1 容器原样入包，不压缩/不 JSON 化）
 //   + game.js（AIR1 薄工厂：从全局槽惰性取引擎，不跨分包 require，顶层零副作用）
@@ -24,8 +24,8 @@
 //   --font/--font-out）保留 M288 探针语义；--wasm 可重复：basename 为
 //   audit_core.wasm / audit_core.wasm.br 且未显式 --wasm-out 时落到 audit-wasm
 //   子包规范路径（M186/M223），其它 basename 保持历史主包路径。默认 staging 只产出
-//   统一核心对 audit_core.wasm + .wasm.br，并在 plan 阶段 fail-closed 校验 ABI v2
-//   exports（155 必需）/ 0 imports / core ABI / br 孪生逐字节一致；旧独立
+//   统一核心对 audit_core.wasm + .wasm.br，并在 plan 阶段 fail-closed 校验 ABI v3
+//   exports（173 必需）/ 0 imports / core ABI / br 孪生逐字节一致；旧独立
 //   audit_layout_kernel.wasm / audit_font_shaper.wasm 已被 M223 删除，传入即
 //   fail-closed 拒绝（WX_BUILD_STANDALONE_KERNEL_WASM_UNSUPPORTED）。
 // - 带引擎 bundle 时游戏分包加载成功回调里经 engine.createWxEntry(...).bootGame()
@@ -150,8 +150,8 @@ export const WX_BUILD_DEFAULT_ENGINE_ENTRY = 'tools/wx-build/engine-entry.mjs';
 export const WX_BUILD_DEFAULT_APPID = 'audit-wx-build';
 export const DEFAULT_OUT_DIR = 'out/wx-build';
 
-// M1460/M1491/M186/M223: canonical audit wasm staging. The single unified
-// persistent core (`crates/audit-core/dist-v2/audit_core.wasm` + its committed
+// M1460/M1491/M186/M223/M256: canonical audit wasm staging. The single unified
+// persistent core (`crates/audit-core/dist-v3/audit_core.wasm` + its committed
 // brotli twin `audit_core.wasm.br`) at the runtime loader paths
 // (`WX_ENTRY_AUDIT_CORE_WASM_PATHS`) is the ONLY wasm build-wx stages. The
 // retired standalone layout/font shaper wasm is rejected fail-closed.
@@ -162,11 +162,11 @@ const AUDIT_CORE_DIST = Object.freeze({
   logicalName: 'core',
   packagePath: WX_ENTRY_AUDIT_CORE_WASM_PATHS.core,
   packageBrPath: WX_ENTRY_AUDIT_CORE_WASM_PATHS.coreBr,
-  // M232: the unified core is the ABI v2 artifact built from crates/audit-core
-  // with feature `abi-v2` (abi 2, caps 0xffe; 155 required exports, 157 base /
-  // 159 allowed names including optional additive render exports).
-  distRel: ['crates', 'audit-core', 'dist-v2', 'audit_core.wasm'],
-  distBrRel: ['crates', 'audit-core', 'dist-v2', 'audit_core.wasm.br'],
+  // M232/M256: the unified core is the ABI v3 artifact built from crates/audit-core
+  // with feature `abi-v3` (abi 3, caps 0x1ffe; 173 required exports, 175 allowed
+  // names including __data_end/__heap_base; 172 functions + memory).
+  distRel: ['crates', 'audit-core', 'dist-v3', 'audit_core.wasm'],
+  distBrRel: ['crates', 'audit-core', 'dist-v3', 'audit_core.wasm.br'],
 });
 
 export function auditCoreDistWasmPath(kind = 'wasm') {
@@ -1910,12 +1910,13 @@ function resolveCoreWasmOverride(options, key) {
   return null;
 }
 
-// M186/M232 fail-closed build-time validation of the unified core pair:
-//   - plain wasm compiles, 0 imports, ABI v2 audit-core profile (all 155 required
-//     exports present, no exports outside the pinned allowed 159-name surface);
-//   - ABI probe: air_core_abi_version() === 2, air_core_capabilities() is a
-//     known mask (0xffe) carrying the required capability bits (layout 0x2,
-//     style 0x4, render-plan 0x8, font 0x10, hit-test 0x100 = 0x11e);
+// M186/M232/M256 fail-closed build-time validation of the unified core pair:
+//   - plain wasm compiles, 0 imports, ABI v3 audit-core profile (all 173 required
+//     exports present, no exports outside the pinned allowed 175-name surface);
+//   - ABI probe: air_core_abi_version() === 3, air_core_capabilities() is a
+//     known mask (0x1ffe) carrying the required capability bits (layout 0x2,
+//     style 0x4, render-plan 0x8, font 0x10, hit-test 0x100, arena handoff
+//     0x1000 = 0x111e);
 //   - the committed .wasm.br twin brotli-decompresses to the exact plain bytes.
 export function validateAuditCoreArtifact(plainBytes, brBytes, label = 'audit_core.wasm') {
   const fail = (code, message) => { throw new WxBuildError(message, code); };
@@ -1943,7 +1944,7 @@ export function validateAuditCoreArtifact(plainBytes, brBytes, label = 'audit_co
   }
   const unexpected = exportNames.filter((name) => !AUDIT_CORE_ALLOWED_EXPORTS.has(name));
   if (unexpected.length > 0) {
-    fail('WX_BUILD_AUDIT_CORE_EXPORTS', `${label}: unexpected export(s) outside the pinned audit-core ABI v2 profile: ${unexpected.join(', ')}`);
+    fail('WX_BUILD_AUDIT_CORE_EXPORTS', `${label}: unexpected export(s) outside the pinned audit-core ABI v3 profile: ${unexpected.join(', ')}`);
   }
   let abiVersion;
   let capabilities;
@@ -1965,7 +1966,7 @@ export function validateAuditCoreArtifact(plainBytes, brBytes, label = 'audit_co
     fail('WX_BUILD_AUDIT_CORE_ABI', `${label}: air_core_capabilities() mask ${mask} violates known mask 0x${WX_WASM_CORE_CAPABILITY_MASK.toString(16)}`);
   }
   if ((mask & WX_WASM_CORE_REQUIRED_CAPABILITY_MASK) !== WX_WASM_CORE_REQUIRED_CAPABILITY_MASK) {
-    fail('WX_BUILD_AUDIT_CORE_ABI', `${label}: air_core_capabilities() mask ${mask} lacks required capability bits 0x${WX_WASM_CORE_REQUIRED_CAPABILITY_MASK.toString(16)} (layout/style/render-plan/font/hit-test)`);
+    fail('WX_BUILD_AUDIT_CORE_ABI', `${label}: air_core_capabilities() mask ${mask} lacks required capability bits 0x${WX_WASM_CORE_REQUIRED_CAPABILITY_MASK.toString(16)} (layout/style/render-plan/font/hit-test/arena-handoff)`);
   }
   let decompressed;
   try {
@@ -3073,7 +3074,7 @@ export function usageText() {
     'passing audit_core.wasm / audit_core.wasm.br selects the unified core',
     'paths audit-wasm/audit_core.wasm + audit-wasm/audit_core.wasm.br',
     '(M186/M223 single-core final form: engine-bundle builds auto-stage ONLY',
-    'audit_core.wasm + its .wasm.br twin and validate the ABI v2 export surface (155 required) / 0 imports /',
+    'audit_core.wasm + its .wasm.br twin and validate the ABI v3 export surface (173 required) / 0 imports /',
     'core ABI / byte-identical br twin fail-closed in plan; the retired',
     'standalone audit_layout_kernel.wasm / audit_font_shaper.wasm basenames are',
     'rejected fail-closed; audit wasm never ships in the main package) and',
@@ -3159,7 +3160,7 @@ export function usageText() {
     'rejected fail-closed), runs the shared',
     'AIR1 engine-level zero-template boot prewarm (bootWxAuditEngine:',
     'wx-wasm-loader audit-core profile single instantiation of the',
-    'ABI v2 unified core (155 required exports); plain .wasm first, .wasm.br twin fallback,',
+    'ABI v3 unified core (173 required exports); plain .wasm first, .wasm.br twin fallback,',
     'fail-closed on missing both / ABI mismatch; no kernel session, no',
     'templates) and logs "[audit-wx-engine] boot prewarm ok bootPrewarmMs=...',
     'wasmCoreMs=... moduleLoadMs=... clock=..."; only then does it load',

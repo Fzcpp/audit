@@ -441,7 +441,7 @@ test('bootAirAdapter 默认抓取统一核心路径，不再抓取独立 shaper/
   assert.equal(adapter.ready, false);
   assert.equal(adapter.error && adapter.error.name, 'AirAdapterError');
   assert.equal(adapter.error.code, 'ADAPTER_CORE_WASM_FETCH_FAILED');
-  const coreUrl = 'https://example.github.io/lowpoly-game/audit/__engine/crates/audit-core/dist-v2/audit_core.wasm';
+  const coreUrl = 'https://example.github.io/lowpoly-game/audit/__engine/crates/audit-core/dist-v3/audit_core.wasm';
   assert.equal(fetchCalls.includes(coreUrl), true, `默认应抓取统一核心：${fetchCalls.join(' , ')}`);
   assert.equal(fetchCalls.some((u) => u.includes('audit_font_shaper')), false, '默认不再抓取独立 font shaper wasm');
   assert.equal(fetchCalls.some((u) => u.includes('audit_layout_kernel')), false, '默认不再抓取独立 layout kernel wasm');
@@ -514,7 +514,7 @@ test('air-adapter 源码静态检查：浏览器安全、无绝对 /src、无旧
   }
   // M197/M215: unified audit_core.wasm(+.wasm.br) is the only wasm source; the
   // standalone per-kernel dist paths are gone and legacy requests fail closed.
-  assert.equal(src.includes("CORE_WASM_REL_PATH = 'crates/audit-core/dist-v2/audit_core.wasm'"), true);
+  assert.equal(src.includes("CORE_WASM_REL_PATH = 'crates/audit-core/dist-v3/audit_core.wasm'"), true);
   assert.equal(src.includes('fetchAdapterCoreWasmBytes'), true);
   assert.equal(src.includes('loadCoreWasmAsync'), true);
   assert.equal(src.includes('unifiedCore'), true);
@@ -562,7 +562,7 @@ test('resolveAdapterWasmUrls：仅统一核心 URL 相对 __engine 基址解析'
   assert.equal(urls.coreBrUrl, `${base}${CORE_WASM_REL_PATH}.br`);
   assert.equal('shaperUrl' in urls, false);
   assert.equal('layoutWasmUrl' in urls, false);
-  assert.equal(urls.coreUrl.includes('/crates/audit-core/dist-v2/audit_core.wasm'), true);
+  assert.equal(urls.coreUrl.includes('/crates/audit-core/dist-v3/audit_core.wasm'), true);
 });
 
 function makeFetchEnv(handler) {
@@ -666,10 +666,10 @@ test('fetchAdapterCoreWasmBytes：无解压器/双失败/解压失败均 fail-cl
 });
 
 test('loadAdapterCoreWasm：真实统一核心经 core-loader 校验并带 layout/font/render 能力', async () => {
-  const buf = readFileSync(path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist-v2', 'audit_core.wasm'));
+  const buf = readFileSync(path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist-v3', 'audit_core.wasm'));
   const coreBytes = new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
   const handle = await loadAdapterCoreWasm(coreBytes);
-  assert.equal(handle.capabilities, 0xffe);
+  assert.equal(handle.capabilities, 0x1ffe);
   assert.equal(typeof handle.exports.air_layout_abi_version, 'function');
   assert.equal(typeof handle.exports.fs_advance_of, 'function');
   assert.equal(typeof handle.exports.air_render_abi_version, 'function');
@@ -690,8 +690,17 @@ test('loadAdapterCoreWasm：真实统一核心经 core-loader 校验并带 layou
   );
 });
 
-test('unified 核心 boot 契约：adapter 的 unifiedCore handle + FontAsset + render resolver 直接渲染一帧', async () => {
+test('loadAdapterCoreWasm：旧 ABI v2 dist-v2 核心 fail-closed 拒绝（M256 v3 cutover）', async () => {
   const buf = readFileSync(path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist-v2', 'audit_core.wasm'));
+  const v2Bytes = new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+  await assert.rejects(
+    () => loadAdapterCoreWasm(v2Bytes),
+    (err) => err && err.name === 'AirAdapterError' && err.code === 'ADAPTER_CORE_WASM_LOAD_FAILED',
+  );
+});
+
+test('unified 核心 boot 契约：adapter 的 unifiedCore handle + FontAsset + render resolver 直接渲染一帧', async () => {
+  const buf = readFileSync(path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist-v3', 'audit_core.wasm'));
   const coreHandle = await loadAdapterCoreWasm(new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength));
   const ttf = buildTestTtf();
   const baked = bakeFontAssetSync({
@@ -722,7 +731,7 @@ test('unified 核心 boot 契约：adapter 的 unifiedCore handle + FontAsset + 
   try {
     await boot.init();
     assert.ok(boot.core, 'prebuilt unifiedCore handle accepted by boot');
-    assert.equal(boot.core.capabilities, 0xffe);
+    assert.equal(boot.core.capabilities, 0x1ffe);
     assert.deepEqual(fetchCalls, [], '统一核心 boot 不再抓取独立 layout/shaper wasm');
     const handle = boot.runtimeHandle;
     assert.ok(handle, 'real assembly handle exposed');

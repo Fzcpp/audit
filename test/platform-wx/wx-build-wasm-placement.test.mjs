@@ -35,8 +35,8 @@ import * as gateModule from '../../tools/wx-package-gate/package-gate.mjs';
 
 const AUDIT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 const FONT_DIST = path.join(AUDIT_ROOT, 'crates', 'audit-font-shaper', 'dist', 'audit_font_shaper.wasm');
-const CORE_DIST = path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist-v2', 'audit_core.wasm');
-const CORE_BR_DIST = path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist-v2', 'audit_core.wasm.br');
+const CORE_DIST = path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist-v3', 'audit_core.wasm');
+const CORE_BR_DIST = path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist-v3', 'audit_core.wasm.br');
 const CORE_DIST_EXPORT_COUNT = WebAssembly.Module.exports(new WebAssembly.Module(fs.readFileSync(CORE_DIST))).length;
 const MiB = 1024 * 1024;
 
@@ -92,8 +92,8 @@ test('M186 default staging stages ONLY the unified audit_core.wasm + .wasm.br tw
     assert.equal(buildInfo.auditCore.exports, CORE_DIST_EXPORT_COUNT);
     assert.equal(buildInfo.auditCore.expectedExports, AUDIT_CORE_EXPORTS.length);
     assert.equal(buildInfo.auditCore.imports, 0);
-    assert.equal(buildInfo.auditCore.abiVersion, 2);
-    assert.equal(buildInfo.auditCore.capabilities, 0xffe);
+    assert.equal(buildInfo.auditCore.abiVersion, 3);
+    assert.equal(buildInfo.auditCore.capabilities, 0x1ffe);
     assert.equal(buildInfo.auditCore.br.matchesPlain, true);
 
     const coreSrc = fs.readFileSync(CORE_DIST);
@@ -492,8 +492,8 @@ test('M186 validateAuditCoreArtifact: real committed pair passes; fake wasm / ba
   assert.equal(ok.exportCount, CORE_DIST_EXPORT_COUNT);
   assert.equal(ok.expectedExportCount, AUDIT_CORE_EXPORTS.length);
   assert.equal(ok.importCount, 0);
-  assert.equal(ok.abiVersion, 2);
-  assert.equal(ok.capabilities, 0xffe);
+  assert.equal(ok.abiVersion, 3);
+  assert.equal(ok.capabilities, 0x1ffe);
   assert.equal(ok.decompressedBytes, core.byteLength);
 
   const isCode = (code) => (e) => e instanceof WxBuildError && e.code === code;
