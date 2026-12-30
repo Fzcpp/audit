@@ -785,6 +785,29 @@ function expectedPositionAxisToken(token) {
   return { kind: 2, keyword: 0, unit: len.unit, value: len.value };
 }
 
+// M255 word 119 images policy: the emitter only sets word 119 and interns an
+// images row when an actual single image url exists, object-fit is non-default
+// (not `fill`) or object-position is non-default (not `50% 50%` / center).
+function isDefaultObjectPositionText(text) {
+  if (typeof text !== 'string') return true;
+  const tokens = text.trim().toLowerCase().split(/\s+/).filter(Boolean);
+  if (tokens.length === 0) return true;
+  return tokens.every((token) => {
+    if (token === 'center') return true;
+    const len = parseLength(token);
+    return len !== null && len.unit === '%' && len.value === 50;
+  });
+}
+
+function goldenExpectsImagesRow(ctx) {
+  const snap = ctx.snap;
+  if (snap.record.image !== null && snap.record.image !== undefined) return true;
+  const box = snap.boxExtras;
+  if (!box) return false;
+  if (box.objectFit !== 'fill') return true;
+  return !isDefaultObjectPositionText(box.objectPosition);
+}
+
 const EXPECTED_DESCRIPTOR_SHAPES = {
   circle: SIDE_V2_GRADIENT_SHAPE.circle,
   ellipse: SIDE_V2_GRADIENT_SHAPE.ellipse,
@@ -1454,12 +1477,22 @@ const COVERAGE_MANIFEST = (() => {
       }
     }
   });
-  m['boxExtras.objectFit'] = word('side.images.objectFit (word 119 row)', (g, ctx) => {
+  m['boxExtras.objectFit'] = word('side.images.objectFit (word 119 row when paint-relevant)', (g, ctx) => {
+    if (!goldenExpectsImagesRow(ctx)) {
+      assert.equal(ctx.decoded.sideRefs.images, 0, 'default object-fit/object-position without image url -> word 119 == 0');
+      assert.equal(ctx.decoded.side.images, null, 'default object-fit/object-position without image url -> no images row');
+      return;
+    }
     assert.ok(ctx.decoded.side.images, 'boxExtras.objectFit -> images row');
     assert.notEqual(ctx.decoded.sideRefs.images, 0, 'boxExtras.objectFit -> word 119');
     assert.equal(ctx.decoded.side.images.objectFit, OBJECT_FIT_CODES[g], 'boxExtras.objectFit');
   });
-  m['boxExtras.objectPosition'] = word('side.images.objectPositionX/Y', (g, ctx) => {
+  m['boxExtras.objectPosition'] = word('side.images.objectPositionX/Y (word 119 row when paint-relevant)', (g, ctx) => {
+    if (!goldenExpectsImagesRow(ctx)) {
+      assert.equal(ctx.decoded.sideRefs.images, 0, 'default object-fit/object-position without image url -> word 119 == 0');
+      assert.equal(ctx.decoded.side.images, null, 'default object-fit/object-position without image url -> no images row');
+      return;
+    }
     const tokens = g.split(/\s+/);
     assert.equal(tokens.length, 2, 'boxExtras.objectPosition canonical x y');
     deepNear(ctx.decoded.side.images.objectPositionX, expectedPositionAxisToken(tokens[0]), 'boxExtras.objectPosition.x');

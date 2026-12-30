@@ -11,7 +11,7 @@ import {
   buildStyleRecordV2FromResolved,
   createStyleRecordV2EmitContext,
 } from '../../src/air-style/style-record-v2-emit.mjs';
-import { compileCssTextsToRules } from '../../src/air-assembly/css-text.mjs';
+import { compileCssTextsToRules } from '../air-compiler/css-text-test-helper.mjs';
 import { append, doc, el } from './helpers.mjs';
 
 function hexChannels(color) {
@@ -90,7 +90,7 @@ test('M31 emitter parse caches stay context-sensitive for vw object-position', (
   assert.equal(typeof boxExtras.objectPosition, 'string');
   const snapshot = {
     record,
-    boxExtras,
+    computedBox: resolver._lookupSideEntry(node).computedBox,
     gridStyle: null,
     tableStyle: null,
     flexBasis: null,
