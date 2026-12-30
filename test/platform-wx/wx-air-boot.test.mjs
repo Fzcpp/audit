@@ -24,7 +24,7 @@ import {
 import { AirFontShaper } from '../../src/air-font/font-shaper.mjs';
 import { buildDocumentFromHtml } from '../../src/air-vnode/html-builder.mjs';
 import { validatePlatform } from '../../src/air-contracts/platform-contract.mjs';
-import { sampleAnimatedStyle } from '../../src/air-runtime/render-plan.mjs';
+import { getAnimKernelAdapter, sampleAnimatedStyle, setAnimKernelAdapter } from '../../src/air-runtime/render-plan.mjs';
 import { bakeCssTextsToPrecompiledTable } from '../../tools/air-compiler/bake-rules.mjs';
 import { bakeFontAsset } from '../../tools/font-asset-bake/bake-font-asset.mjs';
 import { createWxEntry } from '../../src/platform/wx/wx-entry.mjs';
@@ -828,6 +828,8 @@ test('hygiene: wx-air-boot source is pure ESM, LF-only, zero legacy-chain tokens
     './wx-entry.mjs',
     '../../air-vnode/html-builder.mjs',
     '../../air-assembly/assembly.mjs',
+    '../../air-runtime/anim-kernel-adapter.mjs',
+    '../../air-runtime/render-plan.mjs',
     '../../air-input/bridge.mjs',
     '../../air-web-boot/layout.mjs',
   ]);
@@ -1511,6 +1513,7 @@ test('options validation and failure paths fail closed with structured errors an
     }),
     (err) => err instanceof WxAirBootError && err.code === WX_AIR_BOOT_ERROR_CODES.FONT_SHAPER_FAILED,
   );
+  assert.equal(getAnimKernelAdapter(), null, 'M306: failed boot after adapter binding clears the module-level adapter');
   assert.equal(liveTouchListeners(badFaceMock.state), 0);
   assert.equal(badFaceMock.state.resizeHandlers.length, 0);
 
@@ -2163,4 +2166,215 @@ test('M269 bootGame -> real createWxAirBoot -> assembly: kernel-mode options for
   } finally {
     style.dispose();
   }
+});
+
+// ---------------------------------------------------------------------------
+// M306: wx animation kernel adapter binding (CAP_ANIM 0x400)
+// ---------------------------------------------------------------------------
+function readInstanceAttrib(draw, location, instanceIndex) {
+  if (!draw || !Array.isArray(draw.vaoAttribs)) return null;
+  const a = draw.vaoAttribs.find((entry) => entry.location === location);
+  if (!a || !a.buffer || !a.buffer.bytes) return null;
+  const divisor = a.divisor || 0;
+  const element = divisor > 0 ? Math.floor(instanceIndex / divisor) : 0;
+  const byteBase = a.offset + element * (a.stride || 0);
+  if (byteBase + a.size * 4 > a.buffer.bytes.byteLength) return null;
+  const f32 = new Float32Array(a.buffer.bytes.buffer, a.buffer.bytes.byteOffset + byteBase, a.size);
+  return Array.from(f32);
+}
+
+function decodeInstancedDraws(draws) {
+  const out = [];
+  for (const draw of draws) {
+    if (!draw || draw.type !== 'drawArraysInstanced') continue;
+    for (let i = 0; i < draw.instances; i += 1) {
+      const params = readInstanceAttrib(draw, 6, i);
+      out.push({
+        posSize: readInstanceAttrib(draw, 1, i),
+        matLoc1: readInstanceAttrib(draw, 2, i),
+        matLoc2: readInstanceAttrib(draw, 3, i),
+        color: readInstanceAttrib(draw, 5, i),
+        params,
+        kind: params ? params[0] : null,
+      });
+    }
+  }
+  return out;
+}
+
+const ANIM_BOX_CSS = '@keyframes fade-move { from { opacity: 0; transform: translateX(0px); } to { opacity: 1; transform: translateX(10px); } }'
+  + ' .box { width: 100px; height: 40px; background: #ff0000; animation: fade-move 2s linear; }';
+const ANIM_BOX_HTML = `<html><head><style>${ANIM_BOX_CSS}</style></head><body><div class="box"></div></body></html>`;
+const ANIM_BOX_RULES = bakeCssTextsToPrecompiledTable([ANIM_BOX_CSS]);
+
+function animBoxInstances(draws) {
+  return decodeInstancedDraws(draws).filter((inst) => inst.kind === 1
+    && inst.posSize && inst.posSize[2] === 100 && inst.posSize[3] === 40);
+}
+
+test('M306 wx-air-boot binds the unified core as the module-level animation kernel adapter and clears it on dispose', async () => {
+  assert.equal(getAnimKernelAdapter(), null, 'module-level adapter is unbound before boot');
+  const mock = createMockWx();
+  const boot = await createWxAirBoot({
+    wx: mock.wx,
+    screenCanvas: mock.state.screenCanvas,
+    html: UI_HTML,
+    fontFaces: { TestSans: TTF },
+    fontFamily: 'TestSans',
+  });
+  let bound = null;
+  try {
+    bound = getAnimKernelAdapter();
+    assert.ok(bound, 'boot binds the module-level animation kernel adapter');
+    assert.equal(bound.namespace, 'anim');
+    assert.equal(bound.abiVersion, 1);
+    assert.equal(bound.coreAbiVersion, 3);
+    assert.equal(bound.capabilityBit, 0x400);
+    assert.equal(bound.capabilities, 0x1ffe);
+    assert.equal(bound.hasCapability(), true);
+    const animStats = boot.getStats().anim;
+    assert.equal(animStats.bound, true);
+    assert.equal(animStats.namespace, 'anim');
+    assert.equal(animStats.abiVersion, 1);
+    assert.equal(animStats.coreAbiVersion, 3);
+    assert.equal(animStats.capabilities, 0x1ffe);
+    assert.equal(animStats.capabilityBit, 0x400);
+    assert.equal(boot.stats.anim.bound, true);
+  } finally {
+    boot.dispose();
+  }
+  assert.equal(getAnimKernelAdapter(), null, 'dispose clears the module-level binding when this boot owns it');
+  assert.equal(boot.getStats().anim.bound, false);
+  assert.equal(boot.getStats().anim.capabilities, 0x1ffe, 'adapter provenance stays reported after dispose');
+});
+
+test('M306 wx-air-boot fails closed when the injected core lacks CAP_ANIM and leaves no adapter bound', async () => {
+  const v3Bytes = readCoreWasmBytes();
+  const v3Exports = (await WebAssembly.instantiate(v3Bytes, {})).instance.exports;
+  const noAnim = { ...v3Exports, air_core_capabilities: () => 0x1ffe & ~0x400 };
+  assert.equal(getAnimKernelAdapter(), null);
+  const mock = createMockWx();
+  await assert.rejects(
+    createWxAirBoot({
+      wx: mock.wx,
+      screenCanvas: mock.state.screenCanvas,
+      html: UI_HTML,
+      fontFaces: { TestSans: TTF },
+      fontFamily: 'TestSans',
+      coreExports: noAnim,
+    }),
+    (err) => err instanceof WxAirBootError
+      && err.code === WX_AIR_BOOT_ERROR_CODES.ANIM_ADAPTER_FAILED
+      && /CAP_ANIM/.test(err.message),
+  );
+  assert.equal(getAnimKernelAdapter(), null, 'failed CAP_ANIM boot must not leave an adapter bound');
+  assert.equal(mock.state.wasmCalls.length, 0, 'injected core path does not instantiate package wasm');
+  assert.equal(liveTouchListeners(mock.state), 0);
+});
+
+test('M306 wx-air-boot samples @keyframes opacity/transform through the bound anim kernel adapter', async () => {
+  const mock = createMockWx();
+  const boot = await createWxAirBoot({
+    wx: mock.wx,
+    screenCanvas: mock.state.screenCanvas,
+    html: ANIM_BOX_HTML,
+    precompiledRules: ANIM_BOX_RULES.bytes,
+    keyframes: JSON.parse(JSON.stringify(ANIM_BOX_RULES.keyframes)),
+    fontFaces: { TestSans: TTF },
+    fontFamily: 'TestSans',
+  });
+  let staticBoot = null;
+  try {
+    assert.ok(getAnimKernelAdapter(), 'adapter bound for the animated boot');
+    assert.equal(boot.assembly.getStats().animation.keyframesProvider, 'explicit');
+
+    const drawStart = mock.state.gl.state.draws.length;
+    const frame500 = boot.renderFrame(500);
+    assert.equal(frame500.rendered, true, JSON.stringify(frame500));
+    const boxes500 = animBoxInstances(mock.state.gl.state.draws.slice(drawStart));
+    assert.equal(boxes500.length, 1, `expected one 100x40 box instance, got ${JSON.stringify(boxes500)}`);
+    assert.ok(Math.abs(boxes500[0].color[3] - 0.25) <= 1e-4, `opacity ${boxes500[0].color[3]} at 500ms != 0.25`);
+    assert.ok(Math.abs(boxes500[0].matLoc2[0] - 2.5) <= 1e-4, `tx ${boxes500[0].matLoc2[0]} at 500ms != 2.5`);
+
+    const drawMid = mock.state.gl.state.draws.length;
+    const frame1000 = boot.renderFrame(1000);
+    assert.equal(frame1000.rendered, true, JSON.stringify(frame1000));
+    const boxes1000 = animBoxInstances(mock.state.gl.state.draws.slice(drawMid));
+    assert.equal(boxes1000.length, 1, 'second frame draws one 100x40 box instance');
+    assert.ok(Math.abs(boxes1000[0].color[3] - 0.5) <= 1e-4, `opacity ${boxes1000[0].color[3]} at 1000ms != 0.5`);
+    assert.ok(Math.abs(boxes1000[0].matLoc2[0] - 5) <= 1e-4, `tx ${boxes1000[0].matLoc2[0]} at 1000ms != 5`);
+    boot.dispose();
+    assert.equal(getAnimKernelAdapter(), null);
+
+    // Negative control: the same scene with the module-level adapter cleared
+    // renders static opacity/transform (pre-M306 no-op), proving the sampled
+    // values above come from the binding.
+    const staticMock = createMockWx();
+    staticBoot = await createWxAirBoot({
+      wx: staticMock.wx,
+      screenCanvas: staticMock.state.screenCanvas,
+      html: ANIM_BOX_HTML,
+      precompiledRules: ANIM_BOX_RULES.bytes,
+      keyframes: JSON.parse(JSON.stringify(ANIM_BOX_RULES.keyframes)),
+      fontFaces: { TestSans: TTF },
+      fontFamily: 'TestSans',
+    });
+    const savedAdapter = getAnimKernelAdapter();
+    assert.ok(savedAdapter);
+    setAnimKernelAdapter(null);
+    const staticDrawStart = staticMock.state.gl.state.draws.length;
+    const staticFrame = staticBoot.renderFrame(500);
+    assert.equal(staticFrame.rendered, true, JSON.stringify(staticFrame));
+    const staticBoxes = animBoxInstances(staticMock.state.gl.state.draws.slice(staticDrawStart));
+    assert.equal(staticBoxes.length, 1);
+    assert.ok(Math.abs(staticBoxes[0].color[3] - 1) <= 1e-4, `unbound adapter must render static opacity 1, got ${staticBoxes[0].color[3]}`);
+    assert.ok(Math.abs(staticBoxes[0].matLoc2[0]) <= 1e-4, `unbound adapter must render static transform 0, got ${staticBoxes[0].matLoc2[0]}`);
+    setAnimKernelAdapter(savedAdapter);
+    staticBoot.dispose();
+    staticBoot = null;
+    assert.equal(getAnimKernelAdapter(), null);
+  } finally {
+    if (staticBoot) staticBoot.dispose();
+    if (!boot.stats.disposed) boot.dispose();
+  }
+});
+
+test('M306 wx-entry bootGame -> real createWxAirBoot: @keyframes sidecar animates through the bound anim kernel adapter', async () => {
+  const mock = createMockWx();
+  mock.wx.loadSubpackage = (request) => {
+    if (request && typeof request.success === 'function') request.success({});
+  };
+  mock.state.files.set('games/anim-smoke/template.html', new Uint8Array(Buffer.from(ANIM_BOX_HTML, 'utf8')));
+  mock.state.files.set('games/anim-smoke/rules.apr1', new Uint8Array(ANIM_BOX_RULES.bytes));
+  mock.state.files.set('games/anim-smoke/keyframes.json', new Uint8Array(Buffer.from(JSON.stringify({
+    format: 'audit-wx-keyframes/1',
+    version: 1,
+    sourceCssSha256: ANIM_BOX_RULES.sourceCssSha256,
+    keyframes: ANIM_BOX_RULES.keyframes,
+  }), 'utf8')));
+  mock.state.files.set('games/anim-smoke/font.faf1', new Uint8Array(TEST_FONT_ASSET_BYTES));
+  const entry = createWxEntry({
+    wx: mock.wx,
+    subpackages: [{ name: 'anim-smoke', root: 'games/anim-smoke' }],
+    createAirBoot: rawCreateWxAirBoot,
+  });
+  await entry.loadSubpackage('anim-smoke');
+  const controller = await entry.bootGame('anim-smoke', {
+    screenCanvas: mock.state.screenCanvas,
+    fontFamily: 'TestSans',
+  });
+  try {
+    assert.ok(getAnimKernelAdapter(), 'bootGame binds the anim kernel adapter through wx-air-boot');
+    assert.equal(controller.getStats().anim.bound, true);
+    const drawStart = mock.state.gl.state.draws.length;
+    const frame = controller.renderFrame(1000);
+    assert.equal(frame.rendered, true, JSON.stringify(frame));
+    const boxes = animBoxInstances(mock.state.gl.state.draws.slice(drawStart));
+    assert.equal(boxes.length, 1, `expected one 100x40 box instance, got ${JSON.stringify(boxes)}`);
+    assert.ok(Math.abs(boxes[0].color[3] - 0.5) <= 1e-4, `opacity ${boxes[0].color[3]} at 1000ms != 0.5`);
+    assert.ok(Math.abs(boxes[0].matLoc2[0] - 5) <= 1e-4, `tx ${boxes[0].matLoc2[0]} at 1000ms != 5`);
+  } finally {
+    controller.dispose();
+  }
+  assert.equal(getAnimKernelAdapter(), null, 'entry controller dispose clears the anim kernel adapter binding');
 });

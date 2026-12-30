@@ -51,6 +51,15 @@
  *     only through the caller-supplied synchronous native callback
  *     `options.runGameScripts({ window, document, platform })`; the boot never
  *     compiles script strings itself.
+ *   - Animation (M306): after the unified core loads, `wx-air-boot` binds it as
+ *     the module-level animation kernel adapter (`createAnimKernelAdapter` with
+ *     `{ exports, memory, capabilities }` + `setAnimKernelAdapter`, CAP_ANIM
+ *     0x400; mirrors `air-web-boot/boot.mjs`). @keyframes sampling in
+ *     `buildRenderPlan` and the assembly-owned transition registry sample
+ *     through `air_anim_*`; without this binding wx rendered animations and
+ *     transitions static (silent no-op). A core lacking CAP_ANIM fails closed
+ *     with `WX_AIR_BOOT_ANIM_ADAPTER_FAILED`; dispose (and failed-boot
+ *     cleanup) clears the binding when this boot still owns it.
  *   - Kernel modes (M269): `options.styleKernelMode` / `options.renderPlanMode`
  *     accept `'js'` (default) or `'kernel'` (opt-in); `options.renderPlanFallback`
  *     accepts `'js'` (migration-only A/B escape hatch) or null (default off).
@@ -66,6 +75,7 @@ import { createWxAirHost } from './wx-air-host.mjs';
 import { WX_AIR_FONT_CORE_PROFILE, createWxFontShaper } from './wx-air-font.mjs';
 import {
   WASM_EXPORT_PROFILES,
+  WX_WASM_CORE_CAPABILITY_BITS,
   loadWxCoreWasm,
   validateWasmExports,
   verifyCoreWasmAbi,
@@ -73,6 +83,8 @@ import {
 import { WX_ENTRY_AUDIT_CORE_WASM_PATHS } from './wx-entry.mjs';
 import { buildDocumentFromHtml } from '../../air-vnode/html-builder.mjs';
 import { createAir1RuntimeAssembly } from '../../air-assembly/assembly.mjs';
+import { createAnimKernelAdapter } from '../../air-runtime/anim-kernel-adapter.mjs';
+import { getAnimKernelAdapter, setAnimKernelAdapter } from '../../air-runtime/render-plan.mjs';
 import { createAirInputBridge } from '../../air-input/bridge.mjs';
 import { createLayoutFeedback } from '../../air-web-boot/layout.mjs';
 
@@ -112,6 +124,7 @@ export const WX_AIR_BOOT_ERROR_CODES = Object.freeze({
   FONT_REQUIRED: 'WX_AIR_BOOT_FONT_REQUIRED',
   FONT_SHAPER_FAILED: 'WX_AIR_BOOT_FONT_SHAPER_FAILED',
   CORE_WASM_FAILED: 'WX_AIR_BOOT_CORE_WASM_FAILED',
+  ANIM_ADAPTER_FAILED: 'WX_AIR_BOOT_ANIM_ADAPTER_FAILED',
   LEGACY_WASM_UNSUPPORTED: 'WX_AIR_BOOT_LEGACY_WASM_UNSUPPORTED',
   PRECOMPILED_RULES_REQUIRED: 'WX_AIR_BOOT_PRECOMPILED_RULES_REQUIRED',
   PRECOMPILED_RULES_INVALID: 'WX_AIR_BOOT_PRECOMPILED_RULES_INVALID',
@@ -541,6 +554,23 @@ export async function createWxAirBoot(options = {}) {
   let assembly = null;
   let layoutFeedback = null;
   let inputBridge = null;
+  let animKernelAdapter = null;
+  let animAdapterMeta = null;
+
+  // M306: drop the module-level animation kernel adapter binding only when this
+  // boot still owns it (another boot may have rebound the process-global slot).
+  function clearAnimKernelAdapter() {
+    if (animKernelAdapter === null) return;
+    const adapter = animKernelAdapter;
+    animKernelAdapter = null;
+    try {
+      if (typeof getAnimKernelAdapter === 'function' && getAnimKernelAdapter() === adapter) {
+        setAnimKernelAdapter(null);
+      }
+    } catch {
+      // Best-effort teardown.
+    }
+  }
 
   try {
     // 1. Single VirtualDocument (Phase A): adopt caller doc or parse options.html once.
@@ -670,7 +700,54 @@ export async function createWxAirBoot(options = {}) {
       }
     }
 
-    // 4a. Canonical wx font shaper + metrics provider.
+    // 4a. Animation kernel adapter binding (M306): the validated unified core
+    //     is bound as the module-level animation kernel adapter (mirrors
+    //     air-web-boot boot.mjs:7592). buildRenderPlan @keyframes sampling and
+    //     the assembly-owned transition registry resolve this adapter and
+    //     sample through air_anim_* (CAP_ANIM 0x400); without the binding wx
+    //     rendered animations/transitions static with no error. CAP_ANIM is
+    //     verified fail-closed before any binding happens.
+    if (typeof coreCapabilities !== 'number'
+      || (coreCapabilities & WX_WASM_CORE_CAPABILITY_BITS.ANIM) !== WX_WASM_CORE_CAPABILITY_BITS.ANIM) {
+      const maskText = typeof coreCapabilities === 'number'
+        ? `0x${coreCapabilities.toString(16)}`
+        : String(coreCapabilities);
+      throw new WxAirBootError(
+        `createWxAirBoot: unified core capabilities mask ${maskText} lacks CAP_ANIM (0x400); animation sampling cannot be bound`,
+        WX_AIR_BOOT_ERROR_CODES.ANIM_ADAPTER_FAILED,
+      );
+    }
+    if (!coreExports || typeof coreExports !== 'object' || !coreExports.memory) {
+      throw new WxAirBootError(
+        'createWxAirBoot: unified core exports/memory unavailable for the animation kernel adapter',
+        WX_AIR_BOOT_ERROR_CODES.ANIM_ADAPTER_FAILED,
+      );
+    }
+    try {
+      const adapter = createAnimKernelAdapter({
+        exports: coreExports,
+        memory: coreExports.memory,
+        capabilities: coreCapabilities,
+      });
+      animKernelAdapter = setAnimKernelAdapter(adapter);
+      animAdapterMeta = {
+        namespace: animKernelAdapter.namespace,
+        abiVersion: animKernelAdapter.abiVersion,
+        coreAbiVersion: animKernelAdapter.coreAbiVersion,
+        capabilities: animKernelAdapter.capabilities,
+        capabilityBit: animKernelAdapter.capabilityBit,
+      };
+    } catch (err) {
+      animKernelAdapter = null;
+      animAdapterMeta = null;
+      throw new WxAirBootError(
+        `createWxAirBoot: animation kernel adapter binding failed: ${errorMessage(err)}`,
+        WX_AIR_BOOT_ERROR_CODES.ANIM_ADAPTER_FAILED,
+        err,
+      );
+    }
+
+    // 4b. Canonical wx font shaper + metrics provider.
     const familyHint = typeof options.fontFamily === 'string' && options.fontFamily.trim().length > 0
       ? options.fontFamily.trim()
       : (normalizedFaces.length > 0 ? normalizedFaces[0].family : undefined);
@@ -707,7 +784,7 @@ export async function createWxAirBoot(options = {}) {
     // builds its FontAsset metrics provider from the forwarded options (a
     // FontAsset was required above, and explicit provider injection fails closed).
 
-    // 4b. Layout kernel exports come from the same unified core instantiation:
+    // 4c. Layout kernel exports come from the same unified core instantiation:
     // the full validated ABI v3 core exports table is handed to the assembly.
     // resolveAssemblyLayoutCoreOptions + the air-layout engine validate the
     // binding fail-closed themselves (air_core_abi_version 3, caps 0x1ffe
@@ -903,6 +980,7 @@ export async function createWxAirBoot(options = {}) {
       try { stop(); } catch { /* best-effort teardown */ }
       try { inputBridge.dispose(); } catch { /* best-effort teardown */ }
       try { layoutFeedback.detach(); } catch { /* best-effort teardown */ }
+      clearAnimKernelAdapter();
       try { assembly.dispose(); } catch { /* best-effort teardown */ }
       try { host.dispose(); } catch { /* best-effort teardown */ }
       try {
@@ -943,6 +1021,9 @@ export async function createWxAirBoot(options = {}) {
         lastError: lastError ? errorMessage(lastError) : null,
         viewport,
         core: coreWasmMeta ? { ...coreWasmMeta, attemptedPaths: coreWasmMeta.attemptedPaths ? coreWasmMeta.attemptedPaths.slice() : undefined } : null,
+        anim: animAdapterMeta
+          ? { ...animAdapterMeta, bound: animKernelAdapter !== null }
+          : { bound: false },
         font: {
           ...fontWasmMeta,
           openedFaces: fontWasmMeta.openedFaces.map((entry) => ({ ...entry })),
@@ -988,6 +1069,7 @@ export async function createWxAirBoot(options = {}) {
     });
     return controller;
   } catch (err) {
+    clearAnimKernelAdapter();
     if (inputBridge && typeof inputBridge.dispose === 'function') {
       try { inputBridge.dispose(); } catch { /* best-effort cleanup */ }
     }
