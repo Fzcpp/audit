@@ -51,6 +51,14 @@
  * `getPseudoContent`) when provided; without a delegate it fails closed with
  * `CONTENT_UNSUPPORTED`.
  *
+ * `createStyleKernelResolverView(facade, { omit })` builds the frozen,
+ * resolver-shaped view consumers hand to `typeof resolver.x === 'function'`
+ * gating (assembly providers, layout hooks, runtime extras): the
+ * `STYLE_KERNEL_RESOLVER_UNSUPPORTED_METHODS` members are omitted entirely so
+ * unsupported features read as unavailable, and `omit` can hide additional
+ * supported members for consumers that still read v1 StyleRecord slots
+ * (e.g. `resolveNode` for layout hooks until they consume v2 rows).
+ *
  * Pure ESM leaf: no host built-ins, no DOM, no host encoding globals, LF.
  */
 
@@ -101,6 +109,8 @@ import { DIRTY_MASK, mergeDirtyMask } from '../air-contracts/vnode-contract.mjs'
 
 export const STYLE_KERNEL_RESOLVER_FACADE = STYLE_KERNEL_RESOLVER_NAME;
 export const STYLE_KERNEL_RESOLVER_SCHEMA_REV = 1;
+/** Marker exposed by `createStyleKernelResolverView` (`view.styleKernelMode`). */
+export const STYLE_KERNEL_RESOLVER_VIEW_MODE = 'kernel';
 
 const WASM_SOURCE_KEYS = Object.freeze([
   'wasmBytes',
@@ -138,6 +148,14 @@ const BINDING_KEYS = Object.freeze([
   'coreMemory',
   'capabilities',
   'airCoreCapabilities',
+]);
+
+/** Every option key that names a kernel source (`prebuilt` bridge/adapter included). */
+export const STYLE_KERNEL_RESOLVER_BINDING_KEYS = Object.freeze([
+  ...WASM_SOURCE_KEYS,
+  ...BINDING_KEYS,
+  'bridge',
+  'adapter',
 ]);
 
 const VERTICAL_ALIGN_KEYWORDS = Object.freeze({
@@ -1335,6 +1353,104 @@ export async function createStyleKernelResolverAsync(options = {}) {
 
 export function isStyleKernelResolver(value) {
   return isObjectLike(value) && value.name === STYLE_KERNEL_RESOLVER_NAME && typeof value.resolveTree === 'function';
+}
+
+/** Fail-closed facade members (throwing stubs or construction-only entries). */
+export const STYLE_KERNEL_RESOLVER_UNSUPPORTED_METHODS = Object.freeze(Object.keys(UNSUPPORTED_METHOD_REASONS));
+
+/**
+ * Create a resolver-shaped, frozen view over a style-kernel resolver facade.
+ *
+ * Consumers gate optional resolver features with `typeof resolver.x === 'function'`
+ * (assembly providers, layout hooks, runtime extras). The facade itself defines
+ * fail-closed throwing stubs for every unsupported member, so a view omits
+ * `STYLE_KERNEL_RESOLVER_UNSUPPORTED_METHODS` entirely: an absent member reads
+ * as "feature unavailable" instead of throwing inside a per-node provider.
+ * Supported members are forwarded verbatim (getters re-read the facade).
+ *
+ * `options.omit` hides additional supported members for consumers that still
+ * read v1 80-word StyleRecord slots from `resolveNode`/`resolvePseudo` results
+ * (the facade returns 128-word v2 rows): the assembly passes `['resolveNode']`
+ * for its layout-hook and svg views until those consumers consume v2 rows.
+ *
+ * @param {object} facade value returned by `createStyleKernelResolver`
+ * @param {{ omit?: string[] }} [options]
+ * @returns {object} frozen resolver-shaped view (`view.styleKernelMode === 'kernel'`)
+ */
+export function createStyleKernelResolverView(facade, options = {}) {
+  if (!isStyleKernelResolver(facade)) {
+    throw resolverError(
+      'style kernel resolver view: options.facade must be a style kernel resolver facade',
+      STYLE_KERNEL_RESOLVER_ERROR.INVALID_OPTIONS,
+      { key: 'facade' },
+    );
+  }
+  if (options === null || typeof options !== 'object' || Array.isArray(options)) {
+    throw resolverError(
+      'style kernel resolver view: options must be an object',
+      STYLE_KERNEL_RESOLVER_ERROR.INVALID_OPTIONS,
+      { key: 'options', type: typeof options },
+    );
+  }
+  const hidden = new Set(STYLE_KERNEL_RESOLVER_UNSUPPORTED_METHODS);
+  if (options.omit !== undefined && options.omit !== null) {
+    if (!Array.isArray(options.omit)) {
+      throw resolverError(
+        'style kernel resolver view: options.omit must be an array of member names',
+        STYLE_KERNEL_RESOLVER_ERROR.INVALID_OPTIONS,
+        { key: 'omit' },
+      );
+    }
+    for (const entry of options.omit) {
+      if (typeof entry !== 'string' || entry.trim() === '') {
+        throw resolverError(
+          'style kernel resolver view: options.omit entries must be non-empty strings',
+          STYLE_KERNEL_RESOLVER_ERROR.INVALID_OPTIONS,
+          { key: 'omit', value: entry },
+        );
+      }
+      hidden.add(entry);
+    }
+  }
+  const view = {};
+  for (const key of Object.keys(facade)) {
+    if (hidden.has(key) || key === 'styleKernelMode') continue;
+    const descriptor = Object.getOwnPropertyDescriptor(facade, key);
+    if (descriptor && typeof descriptor.get === 'function') {
+      Object.defineProperty(view, key, {
+        enumerable: true,
+        configurable: false,
+        get: () => facade[key],
+      });
+    } else if (typeof facade[key] === 'function') {
+      const fn = facade[key];
+      Object.defineProperty(view, key, {
+        enumerable: true,
+        configurable: false,
+        writable: false,
+        value: (...args) => fn.apply(facade, args),
+      });
+    } else {
+      Object.defineProperty(view, key, {
+        enumerable: true,
+        configurable: false,
+        get: () => facade[key],
+      });
+    }
+  }
+  Object.defineProperty(view, 'styleKernelMode', {
+    enumerable: true,
+    configurable: false,
+    writable: false,
+    value: STYLE_KERNEL_RESOLVER_VIEW_MODE,
+  });
+  Object.defineProperty(view, 'kernelFacade', {
+    enumerable: false,
+    configurable: false,
+    writable: false,
+    value: facade,
+  });
+  return Object.freeze(view);
 }
 
 export default createStyleKernelResolver;
