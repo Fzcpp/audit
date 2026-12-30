@@ -19,7 +19,7 @@ function stripComments(text) {
 
 test('air-runtime source has the expected module files and keeps LF line endings', () => {
   const files = readdirSync(SRC_DIR).filter((f) => f.endsWith('.mjs')).sort();
-  assert.deepEqual(files, ['anim-kernel-adapter.mjs', 'diagnostics.mjs', 'index.mjs', 'render-anomaly-probe.mjs', 'render-plan-kernel.mjs', 'render-plan.mjs', 'runtime.mjs', 'scheduler.mjs']);
+  assert.deepEqual(files, ['anim-kernel-adapter.mjs', 'diagnostics.mjs', 'index.mjs', 'render-anomaly-probe.mjs', 'render-plan-core.mjs', 'render-plan-kernel.mjs', 'render-plan.mjs', 'runtime.mjs', 'scheduler.mjs']);
   for (const file of files) {
     const raw = readSource(file);
     assert.equal(raw.includes('\r'), false, `${file} must use LF line endings`);
@@ -75,18 +75,20 @@ test('air-runtime source reuses air-contracts constants/helpers instead of redef
   assert.match(scheduler, /export function createFrameScheduler/);
   assert.match(index, /export \* from '\.\/render-plan\.mjs'/);
   assert.match(index, /export \* from '\.\/render-plan-kernel\.mjs'/);
+  assert.match(index, /export \* from '\.\/render-plan-core\.mjs'/);
   assert.match(index, /export \* from '\.\/diagnostics\.mjs'/);
   assert.match(index, /export \* from '\.\/scheduler\.mjs'/);
   assert.match(index, /export \* from '\.\/runtime\.mjs'/);
 });
 
-test('runtime.mjs stays decoupled from the render-plan kernel adapter and bridge (wx engine bundle graph)', () => {
+test('runtime.mjs render-plan kernel-mode graph: core adapter import contract (no bridge / legacy kernel module)', () => {
   const runtime = stripComments(readSource('runtime.mjs'));
   const kernel = readSource('render-plan-kernel.mjs');
+  const core = stripComments(readSource('render-plan-core.mjs'));
   assert.doesNotMatch(
     runtime,
     /\bfrom\s*['"]\.\/render-plan-kernel\.mjs['"]/,
-    'runtime.mjs must not statically import render-plan-kernel.mjs (pulls adapter/bridge into the wx shared engine bundle)',
+    'runtime.mjs must not statically import render-plan-kernel.mjs (pulls the legacy bridge into the wx shared engine bundle)',
   );
   assert.doesNotMatch(
     runtime,
@@ -98,11 +100,26 @@ test('runtime.mjs stays decoupled from the render-plan kernel adapter and bridge
     /\bfrom\s*['"][^'"]*render-plan-bridge[^'"]*['"]/,
     'runtime.mjs must not import the render-plan bridge module',
   );
+  assert.match(runtime, /from '\.\/render-plan-core\.mjs'/);
+  assert.match(runtime, /\bcreateRenderPlanCoreAdapter\b/);
+  assert.match(runtime, /\bisRenderPlanCoreAdapter\b/);
   assert.match(runtime, /export class RuntimeRenderPlanKernelError/);
   assert.match(runtime, /export function setRenderPlanKernel|setRenderPlanKernel,/);
   assert.match(runtime, /renderPlanKernelResolver/);
+  // M259 production staging adapter: pure ESM, no bridge import, routes through core helpers.
+  assert.doesNotMatch(core, /air-kernel-bridge/);
+  assert.doesNotMatch(core, /render-plan-bridge/);
+  assert.doesNotMatch(core, /\bfrom\s*['"]\.\/render-plan-kernel\.mjs['"]/);
+  assert.match(core, /from '\.\.\/air-kernel-core\/capability-router\.mjs'/);
+  assert.match(core, /from '\.\.\/air-kernel-core\/core-loader\.mjs'/);
+  assert.match(core, /from '\.\.\/air-kernel-core\/handoff-segments\.mjs'/);
+  assert.match(core, /from '\.\/anim-kernel-adapter\.mjs'/);
+  assert.match(core, /\bpackUst1SideTables\b/);
+  assert.match(core, /\bSIDE_TABLE_HOST_OWNED_WORDS\b/);
+  // Legacy kernel module still routes through the bridge and accepts the new adapter handle.
   assert.match(kernel, /from '\.\.\/air-kernel-bridge\/render-plan-bridge\.mjs'/);
   assert.match(kernel, /export function resolveRuntimeRenderPlanKernel/);
+  assert.match(kernel, /isRenderPlanCoreAdapter/);
 });
 
 test('render-plan production sampling routes through the anim kernel adapter; JS sampler stays test-oracle only', () => {
@@ -139,6 +156,8 @@ test('air-runtime test files are pure Node with no third-party imports', () => {
         || spec.startsWith('../../src/air-kernel-core/')
         || spec.startsWith('../../src/air-runtime/')
         || spec.startsWith('../../src/air-style/')
+        || spec.startsWith('../../src/air-render/')
+        || spec.startsWith('../../src/air-layout/')
         || spec.startsWith('../../src/air-assembly/');
       assert.ok(ok, `${file} imports disallowed module ${spec}`);
     }

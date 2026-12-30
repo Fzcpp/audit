@@ -1,0 +1,1251 @@
+// M259: production render-plan core staging adapter tests (src/air-runtime/render-plan-core.mjs).
+//
+// Covers:
+//   - core binding validation (Core ABI 2/3, RENDER + RENDER_EXT, memory,
+//     52/55 render export profiles, strides, dispose);
+//   - real StyleResolver rev1 rows -> kernel parity vs the JS oracle
+//     (items / item matrices / instances / batches / gradient table) for plain
+//     box+border, dashed per-side borders, box-shadow, transform/origin,
+//     legacy + backgroundLayers gradients, blur filter, backdrop blur,
+//     text glyphs + glyph stroke + text-shadow target 2, clip-path clip table;
+//   - rev1 acceptance on Core ABI 3 and documented rev1->rev0 downgrade on
+//     Core ABI 2 (identical outputs); host-owned word 115/116/118 stripping;
+//     word 119 (images) policy per M255;
+//   - kernel feature-code fail-closed matrix (features 1..15, 24) + protocol
+//     error mapping;
+//   - adapter pre-scan matrix (pseudo, residual legacy extras, resources,
+//     animation sampling, text features, baked transform, legacy channels,
+//     missing/rev1-invalid rows);
+//   - Core ABI v3 handoff segment path (STYLE_ROWS / STYLE_UST1 /
+//     LAYOUT_TREE_LINKS + LAYOUT_CHILDREN) parity with the staged word path and
+//     fail-closed handoff errors.
+
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+
+import { StyleResolver } from '../../src/air-style/resolver.mjs';
+import { encodeTreeV2 } from '../../src/air-style/kernel-tree-encode.mjs';
+import {
+  buildRenderPlan,
+  packRenderPlan,
+  renderPlanItemToInstanceFields,
+} from '../../src/air-runtime/render-plan.mjs';
+import {
+  RENDER_PLAN_CORE_CAPABILITY,
+  RENDER_PLAN_CORE_ERROR,
+  RENDER_PLAN_CORE_FEATURE,
+  RENDER_PLAN_CORE_STATUS,
+  RENDER_PLAN_CORE_STRIDE_PROBES,
+  RENDER_PLAN_CORE_STRIDES,
+  RenderPlanCoreError,
+  createRenderPlanCoreAdapter,
+  isRenderPlanCoreAdapter,
+  normalizeStyleRowForKernel,
+  resolveRuntimeRenderPlanCore,
+} from '../../src/air-runtime/render-plan-core.mjs';
+import { encodeStyleRecordV2 } from '../../src/air-contracts/style-record-v2.mjs';
+import {
+  decodeStyleRecordV2Strict,
+  STYLE_RECORD_V2_SCHEMA_REV_V1,
+} from '../../src/air-contracts/style-record-v2.mjs';
+import { groupInstances, ClipShapeTableBuilder } from '../../src/air-render/batch.mjs';
+import { createRustLayout } from '../../src/air-layout/rust-layout.mjs';
+
+const V3_WASM = new Uint8Array(readFileSync(new URL('../../crates/audit-core/dist-v3/audit_core.wasm', import.meta.url)));
+const V2_WASM = new Uint8Array(readFileSync(new URL('../../crates/audit-core/dist-v2/audit_core.wasm', import.meta.url)));
+const V1_WASM = new Uint8Array(readFileSync(new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url)));
+const RENDER_STANDALONE_WASM = new Uint8Array(readFileSync(new URL('../../crates/audit-render-plan-kernel/dist/audit_render_plan_kernel.wasm', import.meta.url)));
+
+const VP = Object.freeze({ width: 400, height: 300, dpr: 1 });
+const F32 = Math.fround;
+
+const scratchF32 = new Float32Array(1);
+const scratchU32 = new Uint32Array(scratchF32.buffer);
+function f32Bits(value) {
+  scratchF32[0] = F32(value);
+  return scratchU32[0] >>> 0;
+}
+
+function instantiate(bytes) {
+  const instance = new WebAssembly.Instance(new WebAssembly.Module(bytes), {});
+  const exportsObj = {};
+  for (const key of Object.keys(instance.exports)) {
+    if (key !== 'memory') exportsObj[key] = instance.exports[key];
+  }
+  exportsObj.memory = instance.exports.memory;
+  return { exports: exportsObj, memory: instance.exports.memory };
+}
+
+const V3_CORE = instantiate(V3_WASM);
+const V2_CORE = instantiate(V2_WASM);
+
+function expectCoreError(fn, code, check) {
+  assert.throws(fn, (err) => {
+    assert.ok(err instanceof RenderPlanCoreError, `expected RenderPlanCoreError(${code}), got ${err && err.name}: ${err && err.message}`);
+    assert.equal(err.name, 'RenderPlanCoreError');
+    assert.equal(err.code, code, `error code ${err.code} != ${code}: ${err.message}`);
+    if (check) assert.notEqual(check(err), false, `extra check failed for ${code}: ${err.message}`);
+    return true;
+  });
+}
+
+let nextNodeId = 1;
+function resetIds() {
+  nextNodeId = 1;
+}
+function el(tag, cls) {
+  return {
+    nodeType: 1,
+    nodeId: nextNodeId++,
+    tagName: tag.toUpperCase(),
+    parentNode: null,
+    childNodes: [],
+    textContent: '',
+    className: cls || '',
+    attributes: {},
+    style: {},
+    flags: 0,
+  };
+}
+function textNode(text) {
+  return {
+    nodeType: 3,
+    nodeId: nextNodeId++,
+    tagName: '#TEXT',
+    parentNode: null,
+    childNodes: [],
+    textContent: text,
+    className: '',
+    attributes: {},
+    style: {},
+    flags: 0,
+  };
+}
+
+function buildFixture(rules, options = {}) {
+  resetIds();
+  const root = el('div', 'root');
+  const card = el('div', 'card');
+  root.childNodes.push(card);
+  card.parentNode = root;
+  let text = null;
+  if (options.text) {
+    text = textNode(options.textContent || 'Hi');
+    text.parentNode = card;
+    card.childNodes.push(text);
+    if (options.extraChildren) {
+      for (const child of options.extraChildren(card)) card.childNodes.push(child);
+    }
+  }
+  const resolver = new StyleResolver();
+  resolver.setRules(rules);
+  const res = resolver.resolveTree(root, { viewport: VP });
+  const boxes = new Map([
+    [root, { x: 0, y: 0, width: 400, height: 300 }],
+    [card, { x: 10, y: 20, width: 100, height: 40 }],
+  ]);
+  if (text) boxes.set(text, { x: 12, y: 24, width: 60, height: 16 });
+  const layoutOf = (node) => boxes.get(node) || null;
+  const input = {
+    root,
+    styleOf: (node) => res.styles.get(node) || null,
+    layoutOf,
+    viewport: VP,
+    styleRecordV2Of: (node) => res.stylesV2.get(node) || null,
+    styleRecordV2SideTables: res.sideTablesV2,
+  };
+  return { root, card, text, resolver, res, boxes, input };
+}
+
+function makeAdapter(core = V3_CORE) {
+  return createRenderPlanCoreAdapter(core);
+}
+
+function withAdapters(fn) {
+  const v3 = makeAdapter(V3_CORE);
+  const v2 = makeAdapter(V2_CORE);
+  try {
+    return fn({ v3, v2 });
+  } finally {
+    v3.dispose();
+    v2.dispose();
+  }
+}
+
+function approxEqual(a, b, eps = 1e-6) {
+  return Math.abs(a - b) <= eps;
+}
+function arraysApprox(a, b, eps = 1e-6) {
+  if (a === null || a === undefined || b === null || b === undefined) return (a ?? null) === (b ?? null);
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) if (!approxEqual(a[i], b[i], eps)) return false;
+  return true;
+}
+
+function projectItem(item) {
+  return {
+    kind: Math.round(item.kind),
+    role: item.role,
+    nodeId: Math.round(item.nodeId),
+    rect: item.rect.map(F32),
+    radius: item.radius.map(F32),
+    radiusY: item.radiusY ? item.radiusY.map(F32) : null,
+    color: item.color.map(F32),
+    borderColor: item.borderColor.map(F32),
+    borderWidth: F32(item.borderWidth),
+    clipRect: item.clipRect ? item.clipRect.map(F32) : null,
+    textureRef: item.textureRef === null || item.textureRef === undefined ? null : F32(item.textureRef),
+    texOrAtlasPage: Math.round(item.texOrAtlasPage || 0),
+    glyphUvs: item.glyphUvs ? item.glyphUvs.map(F32) : null,
+    uvRect: item.uvRect ? item.uvRect.map(F32) : null,
+    auxHandle: item.role === 'filter' || item.role === 'backdrop-blur' ? item.auxHandle : undefined,
+    flags: (item.flags || 0) & ~128,
+    opacity: F32(item.opacity),
+    extra: item.extra.map(F32),
+    borderWidths: item.borderWidths ? item.borderWidths.map(F32) : null,
+    aExtra: item.aExtra ? item.aExtra.map(F32) : null,
+    borderStyle: item.borderStyle === null || item.borderStyle === undefined ? null : Math.round(item.borderStyle),
+    textStroke: item.textStroke
+      ? { width: F32(item.textStroke.width), color: item.textStroke.color.map(F32) }
+      : null,
+  };
+}
+
+function normalizeJsBatch(b) {
+  return {
+    firstInstance: b.firstInstance,
+    instanceCount: b.instanceCount,
+    kind: b.kind,
+    texturePage: b.texturePage,
+    hasGradient: Boolean(b.hasGradient),
+    hasClipPath: Boolean(b.hasClipPath),
+    byteOffset: b.byteOffset,
+    byteLength: b.byteLength,
+  };
+}
+
+function assertParity(adapter, input, label) {
+  const jsPlan = buildRenderPlan(input);
+  const jsPacked = packRenderPlan(jsPlan);
+  const jsBatches = groupInstances(jsPacked.buffer, jsPacked.instanceCount).batches.map(normalizeJsBatch);
+  const out = adapter.buildPlan(input);
+  assert.equal(out.itemCount, jsPlan.items.length, `${label}: item count`);
+  assert.deepEqual(out.items.map(projectItem), jsPlan.items.map(projectItem), `${label}: item rows`);
+  // Item matrices vs renderPlanItemToInstanceFields aMatLoc1/aMatLoc2.
+  for (let i = 0; i < jsPlan.items.length; i += 1) {
+    const fields = renderPlanItemToInstanceFields(jsPlan.items[i]);
+    const expectedMatrix = [...fields.aMatLoc1, ...fields.aMatLoc2.slice(0, 2)].map(F32);
+    assert.ok(arraysApprox(out.itemMatrices[i].matrix, expectedMatrix), `${label}: item ${i} matrix`);
+    if (out.itemMatrices[i].origin[0] !== 0 || out.itemMatrices[i].origin[1] !== 0) {
+      assert.ok(arraysApprox(out.itemMatrices[i].origin, fields.aMatLoc2.slice(2, 4).map(F32)), `${label}: item ${i} origin`);
+    }
+  }
+  assert.equal(out.instanceCount, jsPacked.instanceCount, `${label}: instance count`);
+  assert.equal(out.instances.length, jsPacked.buffer.length, `${label}: instance buffer length`);
+  for (let i = 0; i < out.instances.length; i += 1) {
+    assert.ok(approxEqual(out.instances[i], jsPacked.buffer[i], 1e-6), `${label}: instance float ${i} ${out.instances[i]} != ${jsPacked.buffer[i]}`);
+  }
+  assert.deepEqual(out.batches, jsBatches, `${label}: batches`);
+  if (jsPlan.gradTable === null) {
+    assert.equal(out.gradTable, null, `${label}: gradTable null`);
+  } else {
+    assert.ok(out.gradTable, `${label}: gradTable present`);
+    assert.equal(out.gradTable.width, jsPlan.gradTable.width, `${label}: gradTable width`);
+    assert.equal(out.gradTable.height, 1);
+    assert.equal(out.gradTable.stopCount, jsPlan.gradTable.stopCount, `${label}: gradTable stopCount`);
+    assert.equal(out.gradTable.usedTexels, jsPlan.gradTable.usedTexels, `${label}: gradTable usedTexels`);
+    assert.equal(out.gradTable.version, jsPlan.gradTable.version, `${label}: gradTable version`);
+    assert.equal(out.gradTable.data.length, jsPlan.gradTable.data.length, `${label}: gradTable data len`);
+    for (let i = 0; i < out.gradTable.data.length; i += 1) {
+      assert.ok(approxEqual(out.gradTable.data[i], jsPlan.gradTable.data[i], 1e-6), `${label}: gradTable float ${i}`);
+    }
+  }
+  assert.equal(out.packed.instanceCount, out.instanceCount, `${label}: packed instanceCount`);
+  assert.equal(out.packed.strideFloats, 44);
+  assert.equal(out.packed.floatLength, out.instances.length);
+  assert.equal(out.plan.itemCount, out.items.length);
+  assert.equal(out.drawPlan.itemCount, out.drawItemCount);
+  return { out, jsPlan, jsPacked, jsBatches };
+}
+
+function syntheticRow(overrides = {}) {
+  const row = new Uint32Array(128);
+  row[1] = 2; // STYLE_V2_ENUM.display.block
+  row[92] = f32Bits(1); // background-color alpha 1
+  for (const [index, value] of Object.entries(overrides)) row[Number(index)] = value >>> 0;
+  return row;
+}
+
+function syntheticInput(row, extra = {}) {
+  resetIds();
+  const root = el('div', 'root');
+  const input = {
+    root,
+    styleOf: () => ({ bgColor: [0.2, 0.3, 0.4, 1] }),
+    layoutOf: (node) => (node === root ? { x: 0, y: 0, width: 50, height: 50 } : null),
+    viewport: VP,
+    styleRecordV2Of: () => row,
+    ...extra,
+  };
+  return input;
+}
+
+const TEXT_PROVIDER = () => ({
+  runs: [{
+    text: 'Hi',
+    rect: [12, 24, 60, 16],
+    color: [1, 1, 1, 1],
+    glyphs: [
+      { rect: [12, 24, 10, 12], uvs: [0, 0, 0.5, 0.5], color: [1, 1, 1, 1], textureRef: 2 },
+      { rect: [22, 24, 10, 12], uvs: [0.5, 0, 1, 0.5], color: [1, 1, 1, 1], textureRef: 2 },
+    ],
+  }],
+});
+
+// ---------------------------------------------------------------------------
+// Core binding validation
+// ---------------------------------------------------------------------------
+
+test('M259 core binding validation: Core ABI 2/3 profiles, capability mask, memory, exports and strides', () => {
+  const v3 = makeAdapter(V3_CORE);
+  assert.equal(isRenderPlanCoreAdapter(v3), true);
+  assert.equal(isRenderPlanCoreAdapter({}), false);
+  assert.equal(v3.mode, 'core');
+  assert.equal(v3.namespace, 'render');
+  assert.equal(v3.abiVersion, 3);
+  assert.equal(v3.coreAbiVersion, 3);
+  assert.equal(v3.capabilities, 0x1ffe);
+  assert.equal(v3.handoffAvailable, true);
+  assert.equal(v3.requiredExports.length, 55);
+  assert.equal(v3.disposed, false);
+  assert.ok(Object.isFrozen(v3.describe()));
+  assert.deepEqual({ ...v3.describe() }, {
+    schema: 'render-plan-core/1',
+    mode: 'core',
+    namespace: 'render',
+    abiVersion: 3,
+    coreAbiVersion: 3,
+    capabilities: 0x1ffe,
+    handoffAvailable: true,
+    requiredExportCount: 55,
+    disposed: false,
+  });
+  assert.equal(v3.hasCapability(RENDER_PLAN_CORE_CAPABILITY.RENDER), true);
+  assert.equal(v3.hasCapability(RENDER_PLAN_CORE_CAPABILITY.RENDER_EXT), true);
+  assert.equal(v3.hasCapability(RENDER_PLAN_CORE_CAPABILITY.ARENA_HANDOFF), true);
+
+  const v2 = makeAdapter(V2_CORE);
+  assert.equal(v2.coreAbiVersion, 2);
+  assert.equal(v2.capabilities, 0xffe);
+  assert.equal(v2.requiredExports.length, 52);
+  assert.equal(v2.handoffAvailable, false);
+  assert.equal(v2.hasCapability(RENDER_PLAN_CORE_CAPABILITY.RENDER_EXT), true);
+
+  // Core ABI 1 (caps 0x7e) is rejected: render kernel staging requires ABI 2 or 3.
+  expectCoreError(() => createRenderPlanCoreAdapter(instantiate(V1_WASM)), RENDER_PLAN_CORE_ERROR.CORE_ABI_VERSION_UNSUPPORTED, (err) => err.abiVersion === 1);
+  // Standalone render kernel wasm (43 exports, no core probes) fails closed.
+  expectCoreError(() => createRenderPlanCoreAdapter(instantiate(RENDER_STANDALONE_WASM)), RENDER_PLAN_CORE_ERROR.CORE_PROBES_MISSING, (err) => err.missing.includes('air_core_abi_version'));
+  // ABI 3 profile constants / stride matrix align with the real dist-v3 exports.
+  assert.equal(v3.requiredExports.length, 55);
+  for (const key of Object.keys(RENDER_PLAN_CORE_STRIDES)) {
+    assert.equal(V3_CORE.exports[RENDER_PLAN_CORE_STRIDE_PROBES[key]](), RENDER_PLAN_CORE_STRIDES[key], `stride probe ${key}`);
+  }
+
+  // Capability mask missing RENDER_EXT (0x800) fails closed.
+  expectCoreError(
+    () => createRenderPlanCoreAdapter({
+      exports: { ...V3_CORE.exports, air_core_capabilities: () => 0x68 },
+      memory: V3_CORE.memory,
+    }),
+    RENDER_PLAN_CORE_ERROR.CAPABILITY_UNSUPPORTED,
+    (err) => err.requiredBit === 0x800,
+  );
+  // Capability mask missing the RENDER bit fails closed.
+  expectCoreError(
+    () => createRenderPlanCoreAdapter({
+      exports: { ...V3_CORE.exports, air_core_capabilities: () => 0x800 },
+      memory: V3_CORE.memory,
+    }),
+    RENDER_PLAN_CORE_ERROR.CAPABILITY_UNSUPPORTED,
+    (err) => err.requiredBit === 0x8,
+  );
+  // Unknown capability bits / reserved bit rejected through capability-router.
+  for (const mask of [0x1ffe | (1 << 20), 0x1fff]) {
+    expectCoreError(
+      () => createRenderPlanCoreAdapter({
+        exports: { ...V3_CORE.exports, air_core_capabilities: () => mask },
+        memory: V3_CORE.memory,
+      }),
+      RENDER_PLAN_CORE_ERROR.CAPABILITIES_INVALID,
+    );
+  }
+  // Missing required render exports (abi-v2 surface required on Core ABI 2).
+  expectCoreError(
+    () => createRenderPlanCoreAdapter({
+      exports: { ...V2_CORE.exports, air_render_set_side_tables: undefined },
+      memory: V2_CORE.memory,
+    }),
+    RENDER_PLAN_CORE_ERROR.MISSING_EXPORTS,
+    (err) => err.missing.includes('air_render_set_side_tables') && err.coreAbiVersion === 2,
+  );
+  // Stride mismatch.
+  expectCoreError(
+    () => createRenderPlanCoreAdapter({
+      exports: { ...V3_CORE.exports, air_render_item_stride_floats: () => 71 },
+      memory: V3_CORE.memory,
+    }),
+    RENDER_PLAN_CORE_ERROR.STRIDE_MISMATCH,
+    (err) => err.stride === 'itemFloats' && err.actual === 71 && err.expected === 72,
+  );
+  // Render ABI version mismatch.
+  expectCoreError(
+    () => createRenderPlanCoreAdapter({
+      exports: { ...V3_CORE.exports, air_render_abi_version: () => 2 },
+      memory: V3_CORE.memory,
+    }),
+    RENDER_PLAN_CORE_ERROR.ABI_VERSION_MISMATCH,
+  );
+  // Memory missing / mismatch / invalid.
+  expectCoreError(
+    () => createRenderPlanCoreAdapter({
+      exports: (() => { const copy = { ...V3_CORE.exports }; delete copy.memory; return copy; })(),
+    }),
+    RENDER_PLAN_CORE_ERROR.MEMORY_INVALID,
+  );
+  expectCoreError(
+    () => createRenderPlanCoreAdapter({
+      exports: V3_CORE.exports,
+      memory: { buffer: new ArrayBuffer(16) },
+    }),
+    RENDER_PLAN_CORE_ERROR.MEMORY_MISMATCH,
+    (err) => err.reason === 'exports-vs-wrapper',
+  );
+  expectCoreError(
+    () => createRenderPlanCoreAdapter({ exports: V3_CORE.exports, memory: V2_CORE.memory }),
+    RENDER_PLAN_CORE_ERROR.MEMORY_MISMATCH,
+  );
+  expectCoreError(() => createRenderPlanCoreAdapter(null), RENDER_PLAN_CORE_ERROR.INVALID_OPTIONS);
+  expectCoreError(() => createRenderPlanCoreAdapter({}), RENDER_PLAN_CORE_ERROR.INVALID_EXPORTS);
+
+  // Disposal frees the session handle and fails closed afterwards.
+  const out = v3.buildPlan(syntheticInput(syntheticRow()));
+  assert.equal(out.itemCount, 1);
+  assert.equal(v3.buildCount, 1);
+  assert.equal(v3.dispose(), true);
+  assert.equal(v3.disposed, true);
+  assert.equal(v3.dispose(), false);
+  expectCoreError(() => v3.buildPlan(syntheticInput(syntheticRow())), RENDER_PLAN_CORE_ERROR.DISPOSED);
+  assert.equal(v2.buildPlan(syntheticInput(syntheticRow())).itemCount, 1);
+  assert.equal(v2.dispose(), true);
+});
+
+test('M259 resolveRuntimeRenderPlanCore: adapter/binding resolution and conflict fail-closed', () => {
+  const adapter = makeAdapter(V3_CORE);
+  assert.equal(resolveRuntimeRenderPlanCore(null), null);
+  assert.equal(resolveRuntimeRenderPlanCore({}), null);
+  assert.equal(resolveRuntimeRenderPlanCore({ renderPlanCore: adapter }), adapter);
+  const fromBinding = resolveRuntimeRenderPlanCore({ renderPlanCore: { exports: V3_CORE.exports, memory: V3_CORE.memory } });
+  assert.equal(isRenderPlanCoreAdapter(fromBinding), true);
+  assert.equal(fromBinding.coreAbiVersion, 3);
+  assert.equal(fromBinding.buildPlan(syntheticInput(syntheticRow())).itemCount, 1);
+  const fromUnified = resolveRuntimeRenderPlanCore({ unifiedCore: { exports: V3_CORE.exports, memory: V3_CORE.memory } });
+  assert.equal(isRenderPlanCoreAdapter(fromUnified), true);
+  expectCoreError(
+    () => resolveRuntimeRenderPlanCore({ renderPlanCore: adapter, unifiedCore: { exports: V3_CORE.exports, memory: V3_CORE.memory } }),
+    RENDER_PLAN_CORE_ERROR.INVALID_OPTIONS,
+    (err) => err.conflict.includes('renderPlanCore') && err.conflict.includes('unifiedCore'),
+  );
+  expectCoreError(
+    () => resolveRuntimeRenderPlanCore({ renderPlanCoreResolver: 'nope' }),
+    RENDER_PLAN_CORE_ERROR.INVALID_OPTIONS,
+  );
+  const disposed = makeAdapter(V3_CORE);
+  disposed.dispose();
+  expectCoreError(() => resolveRuntimeRenderPlanCore({ renderPlanCore: disposed }), RENDER_PLAN_CORE_ERROR.DISPOSED);
+  adapter.dispose();
+  fromBinding.dispose();
+  fromUnified.dispose();
+});
+
+// ---------------------------------------------------------------------------
+// Real resolver parity fixtures
+// ---------------------------------------------------------------------------
+
+test('M259 parity: plain box, border, radius, opacity, z-index (v3 + v2 rev1 downgrade)', () => {
+  const fixture = buildFixture([
+    { selector: '.root', declarations: { 'background-color': 'rgb(10, 20, 30)' } },
+    {
+      selector: '.card',
+      declarations: {
+        'background-color': 'rgba(200, 100, 50, 0.5)',
+        border: '2px solid rgb(10, 20, 30)',
+        'border-radius': '6px 4px 3px 2px',
+        opacity: '0.8',
+        'z-index': '3',
+      },
+    },
+  ]);
+  withAdapters(({ v3, v2 }) => {
+    const r3 = assertParity(v3, fixture.input, 'v3 plain');
+    const r2 = assertParity(v2, fixture.input, 'v2 plain');
+    assert.equal(r3.out.stats.rev1DowngradedRows, 0, 'Core ABI 3 stages rev1 rows unchanged');
+    assert.equal(r2.out.stats.rev1DowngradedRows, 2, 'Core ABI 2 downgrades rev1 -> rev0');
+    assert.deepEqual(Array.from(r2.out.instances), Array.from(r3.out.instances));
+    // The styled card carries rev1 rows from the resolver (word 0 = 1).
+    assert.equal(fixture.res.stylesV2.get(fixture.card)[0], STYLE_RECORD_V2_SCHEMA_REV_V1);
+  });
+});
+
+test('M259 parity: dashed/dotted per-side borders and box-shadow layers', () => {
+  const dashed = buildFixture([
+    { selector: '.card', declarations: { border: '2px dashed rgb(1, 2, 3)', 'border-left-width': '5px', 'background-color': 'rgb(9, 9, 9)' } },
+  ]);
+  withAdapters(({ v3 }) => assertParity(v3, dashed.input, 'dashed'));
+
+  const shadow = buildFixture([
+    {
+      selector: '.card',
+      declarations: {
+        'background-color': 'rgb(9, 9, 9)',
+        'box-shadow': '2px 3px 4px 1px rgba(0, 0, 0, 0.5), inset -1px -2px 0 rgb(255, 0, 0)',
+      },
+    },
+  ]);
+  withAdapters(({ v3 }) => {
+    const { out } = assertParity(v3, shadow.input, 'shadow');
+    assert.equal(out.items.filter((item) => item.role === 'shadow').length, 2);
+  });
+});
+
+test('M259 parity: transform + transform-origin matrix/origin table', () => {
+  const fixture = buildFixture([
+    {
+      selector: '.card',
+      declarations: {
+        'background-color': 'rgb(9, 9, 9)',
+        transform: 'translate(10px, 20px) rotate(30deg)',
+        'transform-origin': '25% 75%',
+      },
+    },
+  ]);
+  withAdapters(({ v3 }) => {
+    const { out } = assertParity(v3, fixture.input, 'transform');
+    assert.ok(out.itemMatrices.length >= 1);
+    assert.ok(out.itemMatrices[0].matrix[0] !== 1, 'rotation matrix carried');
+    assert.ok(arraysApprox(out.itemMatrices[0].origin, [25, 30]), 'origin resolved to px');
+    assert.ok(arraysApprox(out.items[0].originPx, [25, 30]), 'item originPx reattached');
+  });
+});
+
+test('M259 parity: legacy linear/radial gradients and backgroundLayers gradient gramaty', () => {
+  const linear = buildFixture([
+    { selector: '.card', declarations: { 'background-image': 'linear-gradient(90deg, rgb(255, 0, 0) 0%, rgb(0, 0, 255) 100%)' } },
+  ]);
+  withAdapters(({ v3 }) => {
+    const { out } = assertParity(v3, linear.input, 'legacy linear gradient');
+    assert.ok(out.gradTable !== null, 'legacy gradient interns stops');
+    assert.equal(out.items.some((item) => item.role === 'gradient'), true);
+  });
+  const radial = buildFixture([
+    { selector: '.card', declarations: { 'background-image': 'radial-gradient(rgb(255, 0, 0) 0%, rgb(0, 0, 255) 100%)' } },
+  ]);
+  withAdapters(({ v3 }) => assertParity(v3, radial.input, 'legacy radial gradient'));
+  const layers = buildFixture([
+    {
+      selector: '.card',
+      declarations: {
+        'background-image': 'linear-gradient(45deg, rgb(17, 34, 51) 0%, rgb(68, 85, 102) 100%)',
+        'background-color': 'rgb(1, 2, 3)',
+      },
+    },
+  ]);
+  withAdapters(({ v3 }) => assertParity(v3, layers.input, 'backgroundLayers gradient'));
+});
+
+test('M259 parity: blur filter and backdrop-filter blur composite items + draw map', () => {
+  const blur = buildFixture([{ selector: '.card', declarations: { 'background-color': 'rgb(9, 9, 9)', filter: 'blur(2px)' } }]);
+  withAdapters(({ v3 }) => {
+    const { out } = assertParity(v3, blur.input, 'blur filter');
+    assert.equal(out.items.some((item) => item.role === 'filter' && item.kind === 9), true);
+    assert.equal(out.drawItemCount, 1, 'filter composite marker excluded from draw view');
+    assert.equal(out.drawPlan.items.length, out.drawItemCount);
+    assert.equal(out.drawPacked.instanceCount, out.drawItemCount);
+    assert.equal(out.plan.filters.length, 1);
+    assert.equal(out.plan.filters[0].blur, 2);
+  });
+  const backdrop = buildFixture([{ selector: '.card', declarations: { 'background-color': 'rgb(9, 9, 9)', 'backdrop-filter': 'blur(3px)' } }]);
+  withAdapters(({ v3 }) => {
+    const { out } = assertParity(v3, backdrop.input, 'backdrop blur');
+    assert.equal(out.items.some((item) => item.role === 'backdrop-blur' && item.kind === 8), true);
+    assert.equal(out.drawItemCount, 1, 'backdrop composite marker excluded from draw view');
+    assert.equal(out.plan.backdropBlurs.length, 1);
+    assert.equal(out.plan.backdropBlurs[0].blur, 3);
+    assert.equal(out.drawPacked.instanceCount, 1);
+    assert.deepEqual(out.plan.backdropBlurs[0].rect, out.items.find((item) => item.role === 'backdrop-blur').rect);
+  });
+});
+
+test('M259 parity: text glyphs, glyph stroke, style text-extras, text-shadow table reattachment', () => {
+  const plainText = buildFixture([
+    { selector: '.card', declarations: { 'background-color': 'rgb(9, 9, 9)', color: 'rgb(255, 0, 0)' } },
+  ], { text: true });
+  withAdapters(({ v3 }) => {
+    plainText.input.textRunsProvider = TEXT_PROVIDER;
+    const { out } = assertParity(v3, plainText.input, 'text glyphs');
+    assert.equal(out.plan.textRuns.length, 1);
+    assert.equal(out.plan.textRuns[0].text, 'Hi');
+    assert.equal(out.plan.textRuns[0].nodeId, plainText.text.nodeId);
+    assert.equal(out.items.filter((item) => item.role === 'glyph').length, 2);
+  });
+
+  const glyphStroke = buildFixture([
+    { selector: '.card', declarations: { 'background-color': 'rgb(9, 9, 9)', '-webkit-text-stroke': '1px rgb(0, 0, 0)' } },
+  ], { text: true });
+  glyphStroke.input.textRunsProvider = () => ({
+    runs: [{
+      text: 'Hi',
+      rect: [12, 24, 60, 16],
+      glyphs: [{
+        rect: [12, 24, 10, 12],
+        uvs: [0, 0, 0.5, 0.5],
+        color: [1, 1, 1, 1],
+        textureRef: 2,
+        textStroke: { width: 2, color: [0, 0, 0, 1] },
+      }],
+    }],
+  });
+  withAdapters(({ v3 }) => {
+    const { out } = assertParity(v3, glyphStroke.input, 'glyph stroke');
+    const glyphItem = out.items.find((item) => item.role === 'glyph');
+    assert.ok(glyphItem.textStroke, 'glyph stroke carried');
+    assert.equal(glyphItem.textStroke.width, 2);
+  });
+
+  const textShadow = buildFixture([
+    { selector: '.card', declarations: { color: 'rgb(255, 255, 255)', 'text-shadow': '1px 2px 3px rgba(5, 6, 7, 0.75)' } },
+  ], { text: true });
+  textShadow.input.textRunsProvider = TEXT_PROVIDER;
+  withAdapters(({ v3 }) => {
+    const jsPlan = buildRenderPlan(textShadow.input);
+    const jsGlyph = jsPlan.items.find((item) => item.role === 'glyph');
+    assert.ok(Array.isArray(jsGlyph.textShadow) && jsGlyph.textShadow.length === 1, 'JS oracle attaches textShadow');
+    const out = v3.buildPlan(textShadow.input);
+    const glyphItem = out.items.find((item) => item.role === 'glyph');
+    assert.ok(Array.isArray(glyphItem.textShadow), 'kernel text-shadow table reattached');
+    assert.equal(glyphItem.textShadow.length, 1);
+    assert.ok(arraysApprox(glyphItem.textShadow[0].color, jsGlyph.textShadow[0].color));
+    assert.ok(approxEqual(glyphItem.textShadow[0].blur, jsGlyph.textShadow[0].blur));
+  });
+});
+
+test('M259 parity: clip-path polygon clip table, CLIP_PATH flags and composite resolvedClipPath', () => {
+  const fixture = buildFixture([
+    {
+      selector: '.card',
+      declarations: {
+        'background-color': 'rgb(9, 9, 9)',
+        'clip-path': 'polygon(0px 0px, 100px 0px, 100px 40px, 0px 40px)',
+        'backdrop-filter': 'blur(2px)',
+      },
+    },
+  ]);
+  // Resolver-emitted clipShapes rows are box-relative (ref box w/h); the
+  // kernel resolves them against the row ref box, so the expected clip table
+  // holds the box-relative vertices.
+  const expectedShape = {
+    type: 'polygon',
+    fillRule: 'nonzero',
+    points: [[0, 0], [100, 0], [100, 40], [0, 40]],
+  };
+  const builder = new ClipShapeTableBuilder();
+  const slot = builder.addShape(expectedShape);
+  assert.equal(slot, 0);
+  const expectedTable = builder.build();
+  withAdapters(({ v3 }) => {
+    const out = v3.buildPlan(fixture.input);
+    assert.ok(out.clipTable, 'clip table present');
+    assert.equal(out.clipTable.width, expectedTable.width);
+    assert.equal(out.clipTable.height, expectedTable.height);
+    assert.equal(out.clipTable.shapeCount, expectedTable.shapeCount);
+    assert.equal(out.clipTable.usedRows, expectedTable.usedRows);
+    const rowFloats = out.clipTable.width * out.clipTable.height * 4;
+    assert.equal(out.clipTable.data.length, rowFloats, 'compact clip table payload length');
+    for (let i = 0; i < rowFloats; i += 1) {
+      assert.ok(approxEqual(out.clipTable.data[i], expectedTable.data[i], 1e-6), `clip table payload float ${i}`);
+    }
+    assert.ok(out.packed.clipTable, 'packed carries clip table');
+    for (const item of out.items) {
+      assert.equal(item.flags & 128, 128, 'CLIP_PATH flag set');
+      assert.equal(Math.round(item.auxHandle), 0, 'clip slot in auxHandle');
+    }
+    const backdrop = out.items.find((item) => item.role === 'backdrop-blur');
+    assert.deepEqual(backdrop.resolvedClipPath, expectedShape, 'composite item resolvedClipPath reattached');
+    assert.deepEqual(out.plan.backdropBlurs[0].resolvedClipPath, expectedShape);
+    assert.ok(out.batches.every((batch) => batch.hasClipPath === true));
+  });
+});
+
+test('M259 host-owned words 115/116/118 stripped; word 119 images policy (M255)', () => {
+  const hostOwned = buildFixture([
+    {
+      selector: '.card',
+      declarations: {
+        display: 'grid',
+        'grid-template-columns': '1fr 1fr',
+        'table-layout': 'fixed',
+        animation: 'spin 1s linear infinite',
+        'background-color': 'rgb(9, 9, 9)',
+      },
+    },
+  ]);
+  const cardRow = hostOwned.res.stylesV2.get(hostOwned.card);
+  assert.ok(cardRow[115] !== 0 || cardRow[118] !== 0 || cardRow[116] !== 0, 'resolver emitted host-owned ref words or emitter kept them 0');
+  withAdapters(({ v3, v2 }) => {
+    const r3 = assertParity(v3, hostOwned.input, 'host-owned words stripped');
+    assert.ok(r3.out.stats.strippedHostOwnedWords >= 1, 'host-owned words stripped');
+    assertParity(v2, hostOwned.input, 'host-owned words stripped (v2)');
+  });
+
+  // Direct normalization contract: host-owned words zeroed; paint words kept.
+  const raw = syntheticRow({ 108: 0, 109: 0, 110: 0, 111: 0, 112: 0, 113: 0, 114: 0, 115: 1, 116: 2, 117: 0, 118: 3, 119: 0 });
+  const normalized = normalizeStyleRowForKernel(raw, 3, 7);
+  assert.equal(normalized.row[115], 0);
+  assert.equal(normalized.row[116], 0);
+  assert.equal(normalized.row[118], 0);
+  assert.equal(normalized.stripped, 3);
+  assert.equal(normalized.revDowngraded, false);
+  const paint = syntheticRow({ 108: 1, 109: 2, 110: 3, 111: 4, 112: 5, 113: 6, 114: 7, 117: 8, 119: 9 });
+  const kept = normalizeStyleRowForKernel(paint, 3, 7);
+  assert.deepEqual([kept.row[108], kept.row[109], kept.row[110], kept.row[111], kept.row[112], kept.row[113], kept.row[114], kept.row[117], kept.row[119]], [1, 2, 3, 4, 5, 6, 7, 8, 9]);
+  assert.equal(kept.stripped, 0);
+
+  // M255: non-default object-fit emits word 119 and reaches the kernel -> feature 12 (images).
+  const objectFit = buildFixture([
+    { selector: '.card', declarations: { 'background-color': 'rgb(9, 9, 9)', 'object-fit': 'cover' } },
+  ]);
+  assert.notEqual(objectFit.res.stylesV2.get(objectFit.card)[119], 0, 'M255 word 119 emitted for non-default object-fit');
+  withAdapters(({ v3 }) => {
+    expectCoreError(
+      () => v3.buildPlan(objectFit.input),
+      RENDER_PLAN_CORE_ERROR.KERNEL_UNSUPPORTED_FEATURE,
+      (err) => err.feature === RENDER_PLAN_CORE_FEATURE.IMAGES && err.nodeId === objectFit.card.nodeId,
+    );
+  });
+  // Boxes that only have shadows/transforms/clip-path keep word 119 == 0 (M255).
+  const noImages = buildFixture([
+    {
+      selector: '.card',
+      declarations: {
+        'background-color': 'rgb(9, 9, 9)',
+        'box-shadow': '1px 1px 2px rgb(0, 0, 0)',
+        transform: 'translate(2px, 3px)',
+        'clip-path': 'inset(2px)',
+        filter: 'blur(1px)',
+      },
+    },
+  ]);
+  assert.equal(noImages.res.stylesV2.get(noImages.card)[119], 0, 'unrelated computedBox relevance keeps word 119 at 0');
+  withAdapters(({ v3 }) => {
+    const out = v3.buildPlan(noImages.input);
+    assert.ok(out.itemCount > 0);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Kernel feature / protocol fail-closed matrix
+// ---------------------------------------------------------------------------
+
+test('M259 kernel feature matrix: side-ref words without staged side tables fail closed with kernel feature codes', () => {
+  const cases = [
+    [108, RENDER_PLAN_CORE_FEATURE.GRADIENT_TABLE],
+    [109, RENDER_PLAN_CORE_FEATURE.SHADOW_TABLE],
+    [110, RENDER_PLAN_CORE_FEATURE.TRANSFORM_TABLE],
+    [111, RENDER_PLAN_CORE_FEATURE.CLIP_SHAPE_TABLE],
+    [112, RENDER_PLAN_CORE_FEATURE.FILTER_CHAIN],
+    [113, RENDER_PLAN_CORE_FEATURE.BACKDROP_FILTER_CHAIN],
+    [114, RENDER_PLAN_CORE_FEATURE.BACKGROUND_LAYERS],
+    [119, RENDER_PLAN_CORE_FEATURE.IMAGES],
+  ];
+  withAdapters(({ v3 }) => {
+    for (const [word, feature] of cases) {
+      const row = syntheticRow({ [word]: 1 });
+      expectCoreError(
+        () => v3.buildPlan(syntheticInput(row, { sideTablesV2: null })),
+        RENDER_PLAN_CORE_ERROR.KERNEL_UNSUPPORTED_FEATURE,
+        (err) => err.feature === feature && err.nodeId === 1,
+      );
+    }
+    // 117 textExtras resolves through an element with text (feature 10 when no rows staged).
+    const row117 = syntheticRow({ 117: 1 });
+    const root = el('div', 'root');
+    const text = textNode('Hi');
+    text.parentNode = root;
+    root.childNodes.push(text);
+    expectCoreError(
+      () => v3.buildPlan({
+        root,
+        styleOf: () => ({ bgColor: [0.2, 0.3, 0.4, 1] }),
+        layoutOf: () => ({ x: 0, y: 0, width: 50, height: 50 }),
+        viewport: VP,
+        styleRecordV2Of: () => row117,
+        textRunsProvider: () => ({ runs: [{ text: 'Hi', rect: [0, 0, 10, 10], glyphs: [{ rect: [0, 0, 5, 5], uvs: [0, 0, 1, 1], textureRef: 1 }] }] }),
+      }),
+      RENDER_PLAN_CORE_ERROR.KERNEL_UNSUPPORTED_FEATURE,
+      (err) => err.feature === RENDER_PLAN_CORE_FEATURE.TEXT_EXTRAS,
+    );
+    // 115/116/118 are host-owned and stripped: the build succeeds (no features 8/9/11).
+    const hostRow = syntheticRow({ 115: 1, 116: 1, 118: 1 });
+    const ok = v3.buildPlan(syntheticInput(hostRow, { sideTablesV2: null }));
+    assert.equal(ok.itemCount, 1);
+    assert.equal(ok.stats.strippedHostOwnedWords, 3);
+  });
+});
+
+test('M259 kernel feature matrix: enum/border/visibility/filter/group codes and protocol errors', () => {
+  withAdapters(({ v3 }) => {
+    // non-px border width unit (word 35 unit = 3 em) -> feature 13
+    expectCoreError(
+      () => v3.buildPlan(syntheticInput(syntheticRow({ 35: 3 }))),
+      RENDER_PLAN_CORE_ERROR.KERNEL_UNSUPPORTED_FEATURE,
+      (err) => err.feature === RENDER_PLAN_CORE_FEATURE.BORDER_WIDTH_UNIT,
+    );
+    // unknown display enum (code 15) -> feature 14
+    expectCoreError(
+      () => v3.buildPlan(syntheticInput(syntheticRow({ 1: 15 }))),
+      RENDER_PLAN_CORE_ERROR.KERNEL_UNSUPPORTED_FEATURE,
+      (err) => err.feature === RENDER_PLAN_CORE_FEATURE.UNKNOWN_ENUM,
+    );
+    // visibility hidden (word 87 = 1) -> feature 15
+    expectCoreError(
+      () => v3.buildPlan(syntheticInput(syntheticRow({ 87: 1 }))),
+      RENDER_PLAN_CORE_ERROR.KERNEL_UNSUPPORTED_FEATURE,
+      (err) => err.feature === RENDER_PLAN_CORE_FEATURE.VISIBILITY,
+    );
+
+    // Resolver-driven sub-family codes: drop-shadow (17), url filter (16),
+    // non-identity filter composite (18), conic background layer (19),
+    // group isolation with opacity < 1 + filter (24).
+    const filterCases = [
+      ['filter: drop-shadow(1px 2px 3px rgb(10, 20, 30))', RENDER_PLAN_CORE_FEATURE.FILTER_DROP_SHADOW],
+      ['filter: url(#blur)', RENDER_PLAN_CORE_FEATURE.FILTER_URL],
+      ['filter: brightness(0.5)', RENDER_PLAN_CORE_FEATURE.FILTER_COMPOSITE],
+    ];
+    for (const [decl, feature] of filterCases) {
+      const fixture = buildFixture([{ selector: '.card', declarations: { 'background-color': 'rgb(9, 9, 9)', [decl.split(':')[0]]: decl.slice(decl.indexOf(':') + 1).trim() } }]);
+      expectCoreError(
+        () => v3.buildPlan(fixture.input),
+        RENDER_PLAN_CORE_ERROR.KERNEL_UNSUPPORTED_FEATURE,
+        (err) => err.feature === feature && err.nodeId === fixture.card.nodeId,
+      );
+    }
+    const conic = buildFixture([{ selector: '.card', declarations: { 'background-image': 'conic-gradient(rgb(255, 0, 0), rgb(0, 0, 255))' } }]);
+    expectCoreError(
+      () => v3.buildPlan(conic.input),
+      RENDER_PLAN_CORE_ERROR.KERNEL_UNSUPPORTED_FEATURE,
+      (err) => err.feature === RENDER_PLAN_CORE_FEATURE.BG_LAYER_CONIC,
+    );
+    const groupIsolation = buildFixture([{ selector: '.card', declarations: { 'background-color': 'rgb(9, 9, 9)', opacity: '0.5', filter: 'blur(2px)' } }]);
+    expectCoreError(
+      () => v3.buildPlan(groupIsolation.input),
+      RENDER_PLAN_CORE_ERROR.KERNEL_UNSUPPORTED_FEATURE,
+      (err) => err.feature === RENDER_PLAN_CORE_FEATURE.GROUP_ISOLATION,
+    );
+
+    // Protocol error: rev0 reserved word 120 non-zero -> kernel style-record-invalid.
+    expectCoreError(
+      () => v3.buildPlan(syntheticInput(syntheticRow({ 120: 1 }))),
+      RENDER_PLAN_CORE_ERROR.KERNEL_PROTOCOL_ERROR,
+      (err) => err.status === RENDER_PLAN_CORE_STATUS.PROTOCOL_ERROR && err.protocolError === 'style-record-invalid',
+    );
+    // rev >= 2 rejected by the adapter pre-scan (typed code + nodeId).
+    expectCoreError(
+      () => v3.buildPlan(syntheticInput(syntheticRow({ 0: 2 }))),
+      RENDER_PLAN_CORE_ERROR.STAGING_UNSUPPORTED_STYLE,
+      (err) => err.reason === 'schema-rev-unsupported' && err.nodeId === 1 && err.schemaRev === 2,
+    );
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Adapter pre-scan matrix
+// ---------------------------------------------------------------------------
+
+test('M259 pre-scan: pseudo elements, animation sampling inputs, resources fail closed', () => {
+  const fixture = buildFixture([{ selector: '.card', declarations: { 'background-color': 'rgb(9, 9, 9)' } }]);
+  withAdapters(({ v3 }) => {
+    assert.ok(v3.buildPlan({ ...fixture.input, pseudoElements: [] }).itemCount >= 1, 'empty pseudo list allowed');
+    expectCoreError(
+      () => v3.buildPlan({ ...fixture.input, pseudoElements: [{ originNode: fixture.card, pseudo: '::before', style: {} }] }),
+      RENDER_PLAN_CORE_ERROR.STAGING_UNSUPPORTED_PSEUDO,
+    );
+    expectCoreError(
+      () => v3.buildPlan({ ...fixture.input, pseudoElements: () => [] }),
+      RENDER_PLAN_CORE_ERROR.STAGING_UNSUPPORTED_PSEUDO,
+    );
+    // Provider functions wired unconditionally by the runtime (e.g.
+    // StyleResolver.getBackgroundLayers) are not pseudo usage on their own.
+    assert.ok(v3.buildPlan({ ...fixture.input, pseudoBackgroundLayersOf: () => null }).itemCount >= 1);
+    expectCoreError(
+      () => v3.buildPlan({ ...fixture.input, pseudoElements: new Map([[fixture.card, { pseudo: '::before' }]]) }),
+      RENDER_PLAN_CORE_ERROR.STAGING_UNSUPPORTED_PSEUDO,
+    );
+    // Active animation/transition sampling inputs only fail closed when the tree
+    // actually carries animation/transition side rows (word 116); static pages
+    // with a keyframes lookup available stay permitted.
+    assert.ok(v3.buildPlan({ ...fixture.input, keyframesOf: () => null, animationTimeMs: 100 }).itemCount >= 1);
+    const animated = buildFixture([{
+      selector: '.card',
+      declarations: { 'background-color': 'rgb(9, 9, 9)', animation: 'spin 1s linear infinite' },
+    }]);
+    assert.notEqual(animated.res.stylesV2.get(animated.card)[116], 0, 'resolver emits word 116 animations ref');
+    expectCoreError(
+      () => v3.buildPlan({ ...animated.input, keyframesOf: () => null, animationTimeMs: 100 }),
+      RENDER_PLAN_CORE_ERROR.STAGING_UNSUPPORTED_ANIMATION,
+      (err) => err.nodeId === animated.card.nodeId,
+    );
+    expectCoreError(
+      () => v3.buildPlan({ ...animated.input, transitionRegistry: { advance: () => null } }),
+      RENDER_PLAN_CORE_ERROR.STAGING_UNSUPPORTED_ANIMATION,
+    );
+    expectCoreError(
+      () => v3.buildPlan({ ...fixture.input, svgResourceOf: (node) => (node === fixture.card ? { key: 'svg-1' } : null) }),
+      RENDER_PLAN_CORE_ERROR.STAGING_UNSUPPORTED_RESOURCE,
+      (err) => err.nodeId === fixture.card.nodeId && err.reason === 'svg-resource',
+    );
+
+    // IMG nodes and background-image resources fail closed as resources.
+    resetIds();
+    const rootImg = el('div', 'root');
+    const img = el('img', '');
+    rootImg.childNodes.push(img);
+    img.parentNode = rootImg;
+    expectCoreError(
+      () => v3.buildPlan({
+        root: rootImg,
+        styleOf: () => ({ bgColor: [0, 0, 0, 0] }),
+        layoutOf: () => ({ x: 0, y: 0, width: 20, height: 20 }),
+        viewport: VP,
+        styleRecordV2Of: () => syntheticRow(),
+      }),
+      RENDER_PLAN_CORE_ERROR.STAGING_UNSUPPORTED_RESOURCE,
+      (err) => err.reason === 'img',
+    );
+    const imageBg = buildFixture([
+      { selector: '.card', declarations: { 'background-image': 'url("https://example.com/a.png")' } },
+    ]);
+    expectCoreError(
+      () => v3.buildPlan({ ...imageBg.input, resourceMap: { 'https://example.com/a.png': { page: 1 } } }),
+      RENDER_PLAN_CORE_ERROR.STAGING_UNSUPPORTED_RESOURCE,
+    );
+  });
+});
+
+test('M259 pre-scan: residual legacy paint extras fail closed (mix-blend, isolation, decoration, selection, clip-text, textGradient, outline)', () => {
+  const fixture = buildFixture([{ selector: '.card', declarations: { 'background-color': 'rgb(9, 9, 9)' } }]);
+  const extraCases = [
+    [{ mixBlendMode: 'multiply' }, 'mix-blend-mode'],
+    [{ isolation: 'isolate' }, 'isolation'],
+    [{ textDecoration: 'underline' }, 'text-decoration'],
+    [{ selectionStyle: { backgroundColor: [0, 0, 255, 1] } }, 'selectionStyle'],
+    [{ backgroundClip: 'text' }, 'background-clip:text'],
+    [{ textGradient: { kind: 'linear', stops: [] } }, 'textGradient'],
+    [{ outline: '1px solid rgb(255, 0, 0)' }, 'outline'],
+  ];
+  withAdapters(({ v3 }) => {
+    for (const [extras, field] of extraCases) {
+      expectCoreError(
+        () => v3.buildPlan({ ...fixture.input, boxExtrasOf: (node) => (node === fixture.card ? extras : null) }),
+        RENDER_PLAN_CORE_ERROR.STAGING_UNSUPPORTED_LEGACY_EXTRAS,
+        (err) => err.field === field && err.nodeId === fixture.card.nodeId,
+      );
+    }
+    // Resolver-declared mix-blend-mode (folded into extras by the runtime) also fails closed.
+    const blend = buildFixture([{ selector: '.card', declarations: { 'background-color': 'rgb(9, 9, 9)', 'mix-blend-mode': 'multiply' } }]);
+    expectCoreError(
+      () => v3.buildPlan({ ...blend.input, boxExtrasOf: (node) => (node === blend.card ? { mixBlendMode: 'multiply' } : null) }),
+      RENDER_PLAN_CORE_ERROR.STAGING_UNSUPPORTED_LEGACY_EXTRAS,
+      (err) => err.field === 'mix-blend-mode',
+    );
+    // text-decoration declared through the resolver style resolves decoration bars.
+    const deco = buildFixture([{ selector: '.card', declarations: { 'background-color': 'rgb(9, 9, 9)', 'text-decoration': 'underline' } }], { text: true });
+    deco.input.textRunsProvider = TEXT_PROVIDER;
+    expectCoreError(
+      () => v3.buildPlan({ ...deco.input, boxExtrasOf: (node) => (node === deco.card ? { textDecoration: 'underline' } : null) }),
+      RENDER_PLAN_CORE_ERROR.STAGING_UNSUPPORTED_LEGACY_EXTRAS,
+      (err) => err.field === 'text-decoration',
+    );
+  });
+});
+
+test('M259 pre-scan: text run/glyph features without row slots, ellipsis, baked transform, legacy channels and rev1 errors', () => {
+  const textFixture = buildFixture([
+    { selector: '.card', declarations: { 'background-color': 'rgb(9, 9, 9)', color: 'rgb(255, 255, 255)' } },
+  ], { text: true });
+  const runCases = [
+    [{ runs: [{ text: 'Hi', rect: [12, 24, 60, 16], textFillColor: [1, 0, 0, 1], glyphs: [{ rect: [12, 24, 10, 12], uvs: [0, 0, 1, 1], textureRef: 1 }] }] }, 'run-text-fill'],
+    [{ runs: [{ text: 'Hi', rect: [12, 24, 60, 16], textStroke: { width: 1, color: [0, 0, 0, 1] }, glyphs: [{ rect: [12, 24, 10, 12], uvs: [0, 0, 1, 1], textureRef: 1 }] }] }, 'run-text-stroke'],
+    [{ runs: [{ text: 'Hi', rect: [12, 24, 60, 16], textShadow: [{ x: 1, y: 1, blur: 1, color: [0, 0, 0, 1] }], glyphs: [{ rect: [12, 24, 10, 12], uvs: [0, 0, 1, 1], textureRef: 1 }] }] }, 'run-text-shadow'],
+    [{ runs: [{ text: 'Hi', rect: [12, 24, 60, 16], textDecoration: 'underline', glyphs: [{ rect: [12, 24, 10, 12], uvs: [0, 0, 1, 1], textureRef: 1 }] }] }, 'text-decoration'],
+    [{ runs: [{ text: 'Hi', rect: [12, 24, 60, 16], selectionRanges: [[0, 1]], glyphs: [{ rect: [12, 24, 10, 12], uvs: [0, 0, 1, 1], textureRef: 1 }] }] }, 'selection'],
+    [{ runs: [{ text: 'Hi', rect: [12, 24, 60, 16], glyphs: [{ rect: [12, 24, 10, 12], uvs: [0, 0, 1, 1], textureRef: 1, textShadow: [{ x: 1, y: 1, blur: 1, color: [0, 0, 0, 1] }] }] }] }, 'glyph-text-shadow'],
+    [{ runs: [{ text: 'Hi', rect: [12, 24, 60, 16], glyphs: [{ rect: [12, 24, 10, 12], uvs: [0, 0, 1, 1], textureRef: 1, textFillColor: [1, 0, 0, 1] }] }] }, 'glyph-text-fill'],
+  ];
+  withAdapters(({ v3 }) => {
+    for (const [providerOutput, reason] of runCases) {
+      expectCoreError(
+        () => v3.buildPlan({ ...textFixture.input, textRunsProvider: () => providerOutput }),
+        RENDER_PLAN_CORE_ERROR.STAGING_UNSUPPORTED_TEXT,
+        (err) => err.reason === reason && err.nodeId === textFixture.text.nodeId,
+      );
+    }
+    // layout ellipsis flag
+    expectCoreError(
+      () => v3.buildPlan({
+        ...textFixture.input,
+        textRunsProvider: TEXT_PROVIDER,
+        layoutOf: (node) => (node === textFixture.text
+          ? { x: 12, y: 24, width: 60, height: 16, ellipsis: true }
+          : textFixture.boxes.get(node) || null),
+      }),
+      RENDER_PLAN_CORE_ERROR.STAGING_UNSUPPORTED_TEXT,
+      (err) => err.reason === 'ellipsis',
+    );
+    // layout-baked transform shift
+    const baked = buildFixture([{ selector: '.card', declarations: { 'background-color': 'rgb(9, 9, 9)' } }]);
+    expectCoreError(
+      () => v3.buildPlan({
+        ...baked.input,
+        layoutOf: (node) => (node === baked.card
+          ? { x: 10, y: 20, width: 100, height: 40, resolvedTransform: [1, 0, 0, 1, 10, 0] }
+          : baked.boxes.get(node) || null),
+      }),
+      RENDER_PLAN_CORE_ERROR.STAGING_UNSUPPORTED_BAKED_TRANSFORM,
+      (err) => err.nodeId === baked.card.nodeId,
+    );
+    // legacy transform channel present but row word 110 == 0
+    resetIds();
+    const root = el('div', 'root');
+    expectCoreError(
+      () => v3.buildPlan({
+        root,
+        styleOf: () => ({ bgColor: [0, 0, 0, 1], transform: [1, 0, 0, 1, 5, 0] }),
+        layoutOf: () => ({ x: 0, y: 0, width: 50, height: 50 }),
+        viewport: VP,
+        styleRecordV2Of: () => syntheticRow(),
+      }),
+      RENDER_PLAN_CORE_ERROR.STAGING_UNSUPPORTED_STYLE,
+      (err) => err.reason === 'transform-not-in-row',
+    );
+    // missing v2 row
+    expectCoreError(
+      () => v3.buildPlan({
+        root,
+        styleOf: () => ({ bgColor: [0, 0, 0, 1] }),
+        layoutOf: () => ({ x: 0, y: 0, width: 50, height: 50 }),
+        viewport: VP,
+        styleRecordV2Of: () => null,
+      }),
+      RENDER_PLAN_CORE_ERROR.STAGING_UNSUPPORTED_STYLE,
+      (err) => err.reason === 'missing-style-record-v2',
+    );
+    // rev1 invalid payload on both cores (validated before the rev0 downgrade)
+    const invalidRev1 = syntheticRow({ 0: STYLE_RECORD_V2_SCHEMA_REV_V1, 120: 99 });
+    expectCoreError(
+      () => v3.buildPlan(syntheticInput(invalidRev1)),
+      RENDER_PLAN_CORE_ERROR.STAGING_UNSUPPORTED_STYLE,
+      (err) => err.reason === 'rev1-payload-invalid',
+    );
+    // non-aligned / malformed row shape
+    expectCoreError(
+      () => v3.buildPlan(syntheticInput(new Uint32Array(64))),
+      RENDER_PLAN_CORE_ERROR.STAGING_UNSUPPORTED_STYLE,
+      (err) => err.reason === 'style-row-shape',
+    );
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Core ABI v3 handoff segment path
+// ---------------------------------------------------------------------------
+
+const EMPTY_APR1 = Uint8Array.from([0x41, 0x50, 0x52, 0x31, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+
+function writeStyleBytes(core, bytes) {
+  const ptr = core.exports.air_style_input_ensure(bytes.length) >>> 0;
+  assert.notEqual(ptr, 0);
+  new Uint8Array(core.memory.buffer, ptr, bytes.length).set(bytes);
+  return ptr;
+}
+
+function publishStyleSegments(core, treeBytes, rulesBytes) {
+  const e = core.exports;
+  const handle = e.air_style_session_new() >>> 0;
+  assert.notEqual(handle, 0);
+  assert.equal(e.air_style_register_rules(handle, writeStyleBytes(core, rulesBytes), rulesBytes.length) >>> 0, 0);
+  assert.equal(e.air_style_set_tree(handle, writeStyleBytes(core, treeBytes), treeBytes.length) >>> 0, 0);
+  assert.equal(e.air_style_resolve(handle) >>> 0, 0);
+  const nodeCount = e.air_style_node_count(handle) >>> 0;
+  const stylesPtr = e.air_style_styles_ptr(handle) >>> 0;
+  const flat = new Uint32Array(core.memory.buffer, stylesPtr, nodeCount * 128).slice();
+  const rows = [];
+  for (let i = 0; i < nodeCount; i += 1) rows.push(flat.slice(i * 128, (i + 1) * 128));
+  assert.equal(e.air_style_publish_segments(handle) >>> 0, 0);
+  const rowsId = e.air_style_segment_id(handle, 1) >>> 0;
+  const ust1Id = e.air_style_segment_id(handle, 2) >>> 0;
+  assert.ok(rowsId > 0 && ust1Id > 0);
+  return { handle, nodeCount, rows, rowsId, ust1Id };
+}
+
+function buildSegmentScene() {
+  const ast = {
+    nodeType: 1,
+    tagName: 'DIV',
+    style: { width: '300px', 'background-color': '#123456' },
+    childNodes: [
+      { nodeType: 1, tagName: 'DIV', style: { height: '50px', 'background-color': '#abcdef' }, childNodes: [] },
+      { nodeType: 1, tagName: 'DIV', style: { height: '40px', 'background-color': '#fedcba' }, childNodes: [] },
+    ],
+  };
+  return { ast, treeBytes: encodeTreeV2(ast, { viewport: { width: 400, height: 300 } }) };
+}
+
+function makeLayoutDom(ast, records) {
+  let index = 0;
+  const build = (node) => {
+    const dom = {
+      nodeType: 1,
+      nodeId: index,
+      tagName: node.tagName,
+      childNodes: [],
+      children: [],
+      styleRecordV2: records[index],
+      style: node.style || {},
+    };
+    index += 1;
+    dom.childNodes = (node.childNodes || []).map(build);
+    return dom;
+  };
+  const root = build(ast);
+  const wire = (node) => {
+    node.children = node.childNodes.map((child) => {
+      wire(child);
+      return child;
+    });
+    return node;
+  };
+  wire(root);
+  return root;
+}
+
+test('M259 segment path (Core ABI v3): STYLE_ROWS/STYLE_UST1 + LAYOUT_TREE_LINKS/LAYOUT_CHILDREN parity with staged words; fail-closed handoff errors', () => {
+  const adapter = makeAdapter(V3_CORE);
+  const { ast, treeBytes } = buildSegmentScene();
+  const style = publishStyleSegments(V3_CORE, treeBytes, EMPTY_APR1);
+  const domRoot = makeLayoutDom(ast, style.rows);
+  const layoutEngine = createRustLayout({ layoutCore: V3_CORE });
+  const layoutStaged = layoutEngine.layoutTree(domRoot, { viewport: { width: 400, height: 300 } });
+  const layoutHandoff = layoutEngine.layoutTree(domRoot, {
+    viewport: { width: 400, height: 300 },
+    handoff: { styleRowsSegmentId: style.rowsId, styleUst1SegmentId: style.ust1Id, publishSegments: true },
+  });
+  assert.ok(layoutHandoff.segmentIds && layoutHandoff.segmentIds.treeLinksId > 0 && layoutHandoff.segmentIds.childrenId > 0);
+  const layoutOf = (node) => (layoutStaged.nodes ? layoutStaged.nodes.get(node) || null : null);
+  const baseInput = {
+    root: domRoot,
+    styleOf: () => null,
+    layoutOf,
+    viewport: { width: 400, height: 300 },
+    styleRecordV2Of: (node) => node.styleRecordV2 || null,
+  };
+  const stagedOut = adapter.buildPlan(baseInput);
+  assert.ok(stagedOut.itemCount >= 3, 'staged word path emits boxes');
+  const segmentOut = adapter.buildFromSegments(baseInput, {
+    stylesSegmentId: style.rowsId,
+    sideTablesSegmentId: style.ust1Id,
+    nodesSegmentId: layoutHandoff.segmentIds.treeLinksId,
+    childrenSegmentId: layoutHandoff.segmentIds.childrenId,
+  });
+  assert.equal(segmentOut.segmentBuild, true);
+  assert.equal(segmentOut.itemCount, stagedOut.itemCount);
+  assert.equal(segmentOut.instanceCount, stagedOut.instanceCount);
+  assert.equal(segmentOut.batchCount, stagedOut.batchCount);
+  assert.equal(segmentOut.items.length, stagedOut.items.length);
+  for (let i = 0; i < segmentOut.items.length; i += 1) {
+    assert.deepEqual(projectItem(segmentOut.items[i]), projectItem(stagedOut.items[i]), `segment item ${i}`);
+  }
+  assert.deepEqual(Array.from(segmentOut.instances), Array.from(stagedOut.instances));
+  assert.deepEqual(Array.from(segmentOut.itemWords), Array.from(stagedOut.itemWords));
+  assert.deepEqual(segmentOut.batches, stagedOut.batches);
+
+  // buildPlan({ segments }) routes through the same segment path.
+  const viaProperty = adapter.buildPlan({ ...baseInput, segments: {
+    stylesSegmentId: style.rowsId,
+    sideTablesSegmentId: style.ust1Id,
+    nodesSegmentId: layoutHandoff.segmentIds.treeLinksId,
+    childrenSegmentId: layoutHandoff.segmentIds.childrenId,
+  } });
+  assert.equal(viaProperty.segmentBuild, true);
+  assert.deepEqual(Array.from(viaProperty.instances), Array.from(stagedOut.instances));
+
+  // Invalid segment ids / wrong kinds map to HANDOFF_REJECTED typed errors.
+  expectCoreError(
+    () => adapter.setStylesFromSegment(0),
+    RENDER_PLAN_CORE_ERROR.INVALID_INPUT,
+  );
+  expectCoreError(
+    () => adapter.setStylesFromSegment(99999),
+    RENDER_PLAN_CORE_ERROR.HANDOFF_REJECTED,
+    (err) => err.protocolError === 'handoff-invalid-id' && err.segmentError === 1,
+  );
+  expectCoreError(
+    () => adapter.setStylesFromSegment(style.ust1Id),
+    RENDER_PLAN_CORE_ERROR.HANDOFF_REJECTED,
+    (err) => err.protocolError === 'handoff-kind' && err.segmentError === 2,
+  );
+  expectCoreError(
+    () => adapter.setSideTablesFromSegment(style.rowsId),
+    RENDER_PLAN_CORE_ERROR.HANDOFF_REJECTED,
+    (err) => err.protocolError === 'handoff-kind',
+  );
+  expectCoreError(
+    () => adapter.buildFromSegments(baseInput, { stylesSegmentId: 1, nodesSegmentId: 2 }),
+    RENDER_PLAN_CORE_ERROR.INVALID_INPUT,
+  );
+  expectCoreError(
+    () => adapter.buildFromSegments(baseInput, null),
+    RENDER_PLAN_CORE_ERROR.INVALID_INPUT,
+  );
+
+  // Session state after failed handoff calls: staged word build still works.
+  const recovered = adapter.buildPlan(baseInput);
+  assert.equal(recovered.itemCount, stagedOut.itemCount);
+  adapter.dispose();
+  V3_CORE.exports.air_style_session_free(style.handle);
+});
+
+test('M259 segment path: Core ABI 2 / capability-less cores fail closed with HANDOFF_UNAVAILABLE', () => {
+  const v2 = makeAdapter(V2_CORE);
+  expectCoreError(
+    () => v2.setStylesFromSegment(1),
+    RENDER_PLAN_CORE_ERROR.HANDOFF_UNAVAILABLE,
+    (err) => err.coreAbiVersion === 2,
+  );
+  expectCoreError(
+    () => v2.buildFromSegments(syntheticInput(syntheticRow()), { stylesSegmentId: 1, nodesSegmentId: 2, childrenSegmentId: 3 }),
+    RENDER_PLAN_CORE_ERROR.HANDOFF_UNAVAILABLE,
+  );
+  v2.dispose();
+
+  const noHandoff = makeAdapter({
+    exports: { ...V3_CORE.exports, air_core_capabilities: () => 0xffe },
+    memory: V3_CORE.memory,
+  });
+  assert.equal(noHandoff.handoffAvailable, false);
+  expectCoreError(
+    () => noHandoff.setTreeFromSegments(1, 2),
+    RENDER_PLAN_CORE_ERROR.HANDOFF_UNAVAILABLE,
+    (err) => err.requiredCapability === 0x1000,
+  );
+  noHandoff.dispose();
+});
