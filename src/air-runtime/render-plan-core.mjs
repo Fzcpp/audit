@@ -77,25 +77,29 @@
  *     fallback is the content box and run/glyph row meta words stay zero
  *     (kernel `allow_run_meta = false`). `background-clip: text` pseudo rows:
  *     any gradient source (textGradient, legacy gradRef, gradient background
- *     layers) sets bit 7 (feature 27) regardless of a solid fill; non-gradient
- *     background layers and a non-transparent background color fail closed in
- *     pre-scan (`background-clip-text-layers` /
- *     `background-clip-text-background-color`) because JS suppresses
- *     background paint under clip:text while the kernel box path cannot
- *     reproduce JS's transparent border box. A `display: none` pseudo row is
- *     staged for kernel style decode only and skips pre-scan, providers,
- *     flags, content runs and reattachment meta after normalization. A pseudo
- *     style textExtras row (word 117) whose fill would be applied by the
- *     kernel while the JS pseudo path ignores it (no `background-clip: text`)
- *     is masked: fill-only rows drop the staged ref word, stroke+fill rows
- *     fail closed (`STAGING_UNSUPPORTED_TEXT` `pseudo-text-fill-stroke`).
- *     Pseudo items decode with JS-compatible `pseudo` (`'::before'`/`'::after'`),
- *     `placeholder: true`, reattached placeholder text / fontSize /
- *     letterSpacing (duplicate same-origin+pseudo descriptors consume a
- *     per-content-rect FIFO list), `pseudo-content` box/textRuns/selection
- *     mirrors and pseudo-keyed text-shadow meta (keyed by opacity; conflicting
- *     duplicate descriptor layers mark the key ambiguous and fall back to the
- *     kernel text-shadow table row).
+ *     layers, or the staged row words 108 / 114 with a v2 backgroundLayers
+ *     gradient row) sets bit 7 (feature 27) regardless of a solid fill;
+ *     non-gradient background layers (incl. row 114 layers rows without a
+ *     gradient) and a non-transparent background color (JS normalized or
+ *     staged row word 92 alpha) fail closed in pre-scan
+ *     (`background-clip-text-layers` / `background-clip-text-background-color`)
+ *     because JS suppresses background paint under clip:text while the kernel
+ *     box path cannot reproduce JS's transparent border box. A `display: none`
+ *     pseudo row is staged for kernel style decode only and skips pre-scan,
+ *     providers, flags, content runs and reattachment meta after
+ *     normalization. A pseudo style textExtras row (word 117) whose fill would
+ *     be applied by the kernel while the JS pseudo path ignores it (no
+ *     `background-clip: text`) is masked: fill-only rows drop the staged ref
+ *     word, stroke+fill rows fail closed (`STAGING_UNSUPPORTED_TEXT`
+ *     `pseudo-text-fill-stroke`). Pseudo items decode with JS-compatible
+ *     `pseudo` (`'::before'`/`'::after'`), `placeholder: true`, reattached
+ *     placeholder text / fontSize / letterSpacing (duplicate same-origin+pseudo
+ *     descriptors queue meta only when they emit a placeholder — no run with
+ *     paintable glyphs and not culled by the descriptor clipRect — and consume
+ *     a per-content-rect FIFO list), `pseudo-content`
+ *     box/textRuns/selection mirrors and pseudo-keyed text-shadow meta (keyed
+ *     by opacity; conflicting duplicate descriptor layers mark the key
+ *     ambiguous and fall back to the kernel text-shadow table row).
  *   - M268 S2c text metadata: text decoration / selection / ellipsis /
  *     background-clip:text gradient fill are staged as descriptor rows
  *     appended to the styles input table (magic 0x53430000 | kind 1..5;
@@ -168,7 +172,7 @@ import {
   STYLE_RECORD_V2_STRIDE_WORDS,
   decodeStyleRecordV2Strict,
 } from '../air-contracts/style-record-v2.mjs';
-import { SIDE_TABLE_HOST_OWNED_WORDS } from '../air-contracts/style-side-tables-core.mjs';
+import { SIDE_TABLE_HOST_OWNED_WORDS, SIDE_V2_BG_LAYER_KIND } from '../air-contracts/style-side-tables-core.mjs';
 import { packUst1SideTables } from './anim-kernel-adapter.mjs';
 import {
   normalizeRect,
@@ -3113,6 +3117,31 @@ function layerListHasGradientAdapter(layers) {
   return false;
 }
 
+function v2BackgroundLayersRowHasGradient(tables, ref) {
+  if (!tables || typeof tables !== 'object') return false;
+  const rows = tables.backgroundLayers;
+  if (!Array.isArray(rows)) return false;
+  const row = rows[(ref >>> 0) - 1];
+  if (!row || !Array.isArray(row.layers)) return false;
+  for (const layer of row.layers) {
+    if (layer && (layer.kind >>> 0) === (SIDE_V2_BG_LAYER_KIND.gradient >>> 0)) return true;
+  }
+  return false;
+}
+
+function pseudoPlaceholderCulledByClip(contentRect, clipRect, viewport) {
+  if (!clipRect || !contentRect) return false;
+  const sx = contentRect.x - viewport.scrollX;
+  const sy = contentRect.y - viewport.scrollY;
+  const cx = clipRect.x - viewport.scrollX;
+  const cy = clipRect.y - viewport.scrollY;
+  const left = Math.max(sx, cx);
+  const top = Math.max(sy, cy);
+  const right = Math.min(sx + contentRect.w, cx + clipRect.w);
+  const bottom = Math.min(sy + contentRect.h, cy + clipRect.h);
+  return !(right > left && bottom > top);
+}
+
 function pseudoItemMetaKey(nodeId, pseudoCode, opacity, rect) {
   return `${nodeId}:${pseudoCode}:${f32Bits(opacity)}:${f32Bits(rect[0])}:${f32Bits(rect[1])}:${f32Bits(rect[2])}:${f32Bits(rect[3])}`;
 }
@@ -3888,12 +3917,21 @@ export function preparePlanInput(input, env = {}) {
     let pseudoFlags = 0;
     if (pseudoHasDecorationBars(normalizedStyle)) pseudoFlags |= 32;
     if (cloneSelectionRecord(normalizedStyle.selectionStyle) !== null) pseudoFlags |= 64;
+    // P1-1 residual: the kernel resolves the staged row words 108/114 (not the
+    // JS normalized style), so the clip:text decision also consults those
+    // words and the v2 backgroundLayers side row (gradient kind) the kernel
+    // would paint.
+    const row108 = styleInfo.row[108] >>> 0;
+    const row114 = styleInfo.row[114] >>> 0;
+    const row114Gradient = row114 !== 0 && v2BackgroundLayersRowHasGradient(tablesV2, row114);
     const gradientSource = Boolean(
       (normalizedStyle.textGradient && typeof normalizedStyle.textGradient === 'object')
       || (normalizedStyle.gradRef !== null && normalizedStyle.gradRef !== undefined)
       || layerListHasGradientAdapter(normalizedStyle.backgroundLayers)
       || layerListHasGradientAdapter(entry.backgroundLayers)
-      || layerListHasGradientAdapter(providerPseudoLayers),
+      || layerListHasGradientAdapter(providerPseudoLayers)
+      || row108 !== 0
+      || row114Gradient,
     );
     // P1-1: JS suppresses all background paint under background-clip:text
     // (background color, gradient layers, legacy gradient ref). Pseudo
@@ -3908,12 +3946,15 @@ export function preparePlanInput(input, env = {}) {
       } else {
         const hasLayers = (Array.isArray(normalizedStyle.backgroundLayers) && normalizedStyle.backgroundLayers.length > 0)
           || (Array.isArray(entry.backgroundLayers) && entry.backgroundLayers.length > 0)
-          || (Array.isArray(providerPseudoLayers) && providerPseudoLayers.length > 0);
+          || (Array.isArray(providerPseudoLayers) && providerPseudoLayers.length > 0)
+          || row114 !== 0;
         if (hasLayers) {
           failText(originNodeId, 'background-clip-text-layers', { pseudo });
         }
         const bgColor = Array.isArray(normalizedStyle.bgColor) ? normalizedStyle.bgColor : null;
-        if (bgColor && bgColor[3] > 0) {
+        // StyleRecord v2 paint word 92 = background-color alpha (staged row).
+        const stagedBgAlpha = bitsToF32(styleInfo.row[92] >>> 0);
+        if ((bgColor && bgColor[3] > 0) || stagedBgAlpha > 0) {
           failText(originNodeId, 'background-clip-text-background-color', { pseudo });
         }
       }
@@ -3924,6 +3965,7 @@ export function preparePlanInput(input, env = {}) {
     const hasContent = content !== '';
     const contentRect = rectValid ? pseudoContentBoxRect(baseRect, normalizedStyle) : null;
     let runRow = 0xffffffff;
+    let runsHaveGlyphs = false;
     if (rectValid && (hasContent || entry.runsRaw !== null)) {
       const synthetic = {
         nodeId: originNodeId,
@@ -3962,6 +4004,7 @@ export function preparePlanInput(input, env = {}) {
         checkRawRunFields(raw, originNodeId);
         runs = normalizeTextRuns(synthetic, raw, contentRect);
         checkNormalizedRuns(runs, originNodeId);
+        if (runs.some((run) => run.glyphs.length > 0)) runsHaveGlyphs = true;
       }
       if (runs.length > 0) {
         const runMeta = [];
@@ -4012,7 +4055,12 @@ export function preparePlanInput(input, env = {}) {
     };
     nodes.push(rec);
     stats.pseudoNodes += 1;
-    if (rectValid && hasContent && contentRect) {
+    // P2-1: queue placeholder reattachment meta only for descriptors that
+    // actually emit a placeholder (non-empty content, no run with paintable
+    // glyphs, content box not culled by the descriptor clipRect); glyph-run or
+    // clipped duplicate descriptors must not shift the FIFO for later ones.
+    if (rectValid && hasContent && contentRect && !runsHaveGlyphs
+      && !pseudoPlaceholderCulledByClip(contentRect, entry.clipRect, viewport)) {
       const screen = [
         contentRect.x - viewport.scrollX,
         contentRect.y - viewport.scrollY,

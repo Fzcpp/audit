@@ -1072,3 +1072,147 @@ test('M315 pseudo duplicate same-origin+pseudo descriptors keep per-descriptor p
     assert.deepEqual(out.plan.boxes.filter((box) => box.role === 'pseudo-content').map((box) => box.text), ['first', 'second']);
   });
 });
+
+test('M315 pseudo clip:text row-word guard: row 114 gradient layers and row 108 gradient refs fail closed (r2 P1-1)', () => {
+  withAdapters(({ v3 }) => {
+    // Multi-layer gradient background-image: v2 row carries word 114 (layers)
+    // only (word 108 = 0); no pseudoBackgroundLayersOf provider wired.
+    const multi = makeFixture([
+      { selector: '.card', declarations: { 'background-color': 'rgb(10, 20, 30)', width: '100px', height: '40px' } },
+      {
+        selector: '.card::before',
+        declarations: {
+          content: '"x"',
+          'background-image': 'linear-gradient(90deg, rgb(255, 0, 0), rgb(0, 0, 255)), linear-gradient(0deg, rgb(0, 255, 0), rgb(255, 255, 0))',
+          'background-clip': 'text',
+          '-webkit-text-fill-color': 'rgb(1, 2, 3)',
+        },
+      },
+    ], {
+      pseudoBoxes: { '2:::before': { x: 12, y: 22, width: 40, height: 20 } },
+      contents: { '2:::before': '"x"' },
+    });
+    const row = multi.resolver.getStyleRecordV2(multi.card, '::before');
+    assert.equal(row[108] >>> 0, 0, 'multi-layer row has word 108 = 0');
+    assert.notEqual(row[114] >>> 0, 0, 'multi-layer row carries word 114 layers ref');
+    assert.equal(multi.input.pseudoBackgroundLayersOf, undefined, 'provider not wired');
+    const jsMulti = buildRenderPlan(multi.input);
+    assert.deepEqual(jsMulti.items.filter((item) => item.pseudo).map((item) => item.role), ['pseudo-content']);
+    expectCoreError(
+      () => v3.buildPlan(multi.input),
+      RENDER_PLAN_CORE_ERROR.KERNEL_UNSUPPORTED_FEATURE,
+      (err) => err.feature === RENDER_PLAN_CORE_FEATURE.PSEUDO_TEXT_GRADIENT
+        && err.featureName === 'pseudo-text-gradient'
+        && err.nodeId === 2,
+    );
+    // Same fixture with the provider wired also fails closed feature 27.
+    expectCoreError(
+      () => v3.buildPlan({
+        ...multi.input,
+        pseudoBackgroundLayersOf: (node, pseudo) => multi.resolver.getBackgroundLayers(node, pseudo),
+      }),
+      RENDER_PLAN_CORE_ERROR.KERNEL_UNSUPPORTED_FEATURE,
+      (err) => err.feature === RENDER_PLAN_CORE_FEATURE.PSEUDO_TEXT_GRADIENT && err.nodeId === 2,
+    );
+
+    // Plain-style descriptor whose resolver row carries a gradient ref: JS
+    // ignores the v2 row for plain styles and emits only the placeholder.
+    const plain = makeFixture([
+      { selector: '.card', declarations: { width: '100px', height: '40px' } },
+      {
+        selector: '.card::before',
+        declarations: {
+          content: '"x"',
+          'background-image': 'linear-gradient(90deg, rgb(255, 0, 0), rgb(0, 0, 255))',
+          'background-clip': 'text',
+        },
+      },
+    ], { pseudoBoxes: {} });
+    plain.resolver.resolvePseudo(plain.card, '::before', { viewport: VP });
+    const plainRow = plain.resolver.getStyleRecordV2(plain.card, '::before');
+    assert.ok((plainRow[108] >>> 0) !== 0 || (plainRow[114] >>> 0) !== 0, 'plain descriptor resolver row carries a gradient ref');
+    const plainInput = {
+      ...plain.input,
+      pseudoElements: [{
+        originNode: plain.card,
+        pseudo: '::before',
+        style: { backgroundClip: 'text', color: [0, 0, 0, 1] },
+        layoutBox: { x: 12, y: 22, width: 40, height: 20 },
+        content: '"x"',
+        order: 0,
+      }],
+    };
+    const jsPlain = buildRenderPlan(plainInput);
+    assert.deepEqual(jsPlain.items.filter((item) => item.pseudo).map((item) => item.role), ['pseudo-content']);
+    expectCoreError(
+      () => v3.buildPlan(plainInput),
+      RENDER_PLAN_CORE_ERROR.KERNEL_UNSUPPORTED_FEATURE,
+      (err) => err.feature === RENDER_PLAN_CORE_FEATURE.PSEUDO_TEXT_GRADIENT && err.nodeId === 2,
+    );
+  });
+});
+
+test('M315 pseudo duplicate descriptors: glyph-run and clip-culled siblings do not shift placeholder text reattach (r2 P2-1)', () => {
+  const base = makeFixture([
+    { selector: '.card', declarations: { 'background-color': 'rgb(10, 20, 30)', width: '100px', height: '40px' } },
+    { selector: '.card::before', declarations: { content: '"none"', 'background-color': 'rgb(255, 0, 0)' } },
+  ], { pseudoBoxes: {} });
+  const record = base.resolver.resolvePseudo(base.card, '::before', { viewport: VP });
+  const box = { x: 12, y: 22, width: 20, height: 10 };
+  withAdapters(({ v3 }) => {
+    // First descriptor emits a glyph run (no placeholder); second emits the
+    // placeholder: reattach must pick the second descriptor's text.
+    const mixed = [
+      {
+        originNode: base.card,
+        pseudo: '::before',
+        style: record,
+        layoutBox: box,
+        content: '"first"',
+        order: 0,
+        runs: [{
+          text: 'f',
+          rect: [14, 24, 8, 12],
+          glyphs: [{ rect: [14, 24, 8, 12], uvs: [0, 0, 1, 1], textureRef: 2 }],
+        }],
+      },
+      {
+        originNode: base.card,
+        pseudo: '::before',
+        style: record,
+        layoutBox: box,
+        content: '"second"',
+        order: 1,
+      },
+    ];
+    const mixedResult = assertCoreParity(v3, { ...base.input, pseudoElements: mixed }, 'pseudo duplicate mixed glyph');
+    assert.equal(mixedResult.out.items.filter((item) => item.role === 'glyph').length, 1, 'first descriptor emits glyph only');
+    assert.deepEqual(mixedResult.out.items.filter((item) => item.role === 'pseudo-content').map((item) => item.text), ['second']);
+    assert.deepEqual(mixedResult.out.plan.boxes.filter((entry) => entry.role === 'pseudo-content').map((entry) => entry.text), ['second']);
+
+    // First descriptor's placeholder is culled by its clipRect; the second
+    // visible placeholder keeps its own text.
+    const clipped = [
+      {
+        originNode: base.card,
+        pseudo: '::before',
+        style: record,
+        layoutBox: box,
+        content: '"first"',
+        order: 0,
+        clipRect: { x: 200, y: 200, width: 5, height: 5 },
+      },
+      {
+        originNode: base.card,
+        pseudo: '::before',
+        style: record,
+        layoutBox: box,
+        content: '"second"',
+        order: 1,
+      },
+    ];
+    const clippedResult = assertCoreParity(v3, { ...base.input, pseudoElements: clipped }, 'pseudo duplicate clipped');
+    assert.deepEqual(clippedResult.out.items.filter((item) => item.role === 'pseudo-content').map((item) => item.text), ['second']);
+    assert.deepEqual(clippedResult.out.plan.boxes.filter((entry) => entry.role === 'pseudo-content').map((entry) => entry.text), ['second']);
+  });
+});
