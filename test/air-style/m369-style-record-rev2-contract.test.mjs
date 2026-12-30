@@ -393,8 +393,21 @@ test('M369 emitStyleRecordV2ForNode derives rev2 slots from the resolver effecti
   assert.equal(plainWords[0], STYLE_RECORD_V2_SCHEMA_REV_V1, 'plain node stays rev1');
   assert.equal(plainWords[STYLE_V2_REV2_WORD.EXTRAS_FLAGS], 0);
 
-  // The runtime resolver path (no extrasRev2 snapshot) stays rev1.
-  assert.equal(resolver.getStyleRecordV2(extras)[0], STYLE_RECORD_V2_SCHEMA_REV_V1);
+  // M429: the runtime resolver path now emits rev2 extras rows too.
+  const runtimeExtras = resolver.getStyleRecordV2(extras);
+  assert.equal(runtimeExtras[0], STYLE_RECORD_V2_SCHEMA_REV_V2);
+  assert.equal(runtimeExtras[STYLE_V2_REV2_WORD.EXTRAS_FLAGS], extrasWords[STYLE_V2_REV2_WORD.EXTRAS_FLAGS]);
+  assert.equal(runtimeExtras[STYLE_V2_REV2_WORD.EXTRAS_REF], extrasWords[STYLE_V2_REV2_WORD.EXTRAS_REF]);
+  const runtimeDecoded = decodeStyleRecordV2Strict(runtimeExtras, {
+    gradientRegistrySize: resolver.getStyleRecordV2SideTables().gradients.length,
+  });
+  assert.equal(runtimeDecoded.mixBlendModeKeyword, 'screen');
+  assert.equal(runtimeDecoded.isolationKeyword, 'isolate');
+  assert.equal(runtimeDecoded.textDecoration.keyword, 'line-through');
+  assert.equal(runtimeDecoded.outlineStyle, STYLE_V2_REV2_OUTLINE_STYLE.dashed);
+  assert.equal(runtimeDecoded.outlineWidthPresent, true);
+  assert.equal(runtimeDecoded.radiusPercent, STYLE_V2_REV2_RADIUS_CORNER.topLeft);
+  assert.notEqual(runtimeDecoded.textGradientRef, 0);
 });
 
 test('M369 ::selection pseudo rows carry the selectionStyle slot', () => {

@@ -371,6 +371,8 @@ import {
 import {
   buildStyleRecordV2FromResolved,
   createStyleRecordV2EmitContext,
+  extrasRev2FromEffective,
+  recordCurrentColor,
 } from './style-record-v2-emit.mjs';
 
 export { readStyleF32, readStyleI32, readStyleU32, resolveClipPath };
@@ -5549,6 +5551,8 @@ function emitEntryStyleRecordV2(resolver, entry, viewport) {
     background,
     textOverflow: effective && typeof effective.get === 'function' ? effective.get('text-overflow') : undefined,
     verticalAlign: effective && typeof effective.get === 'function' ? effective.get('vertical-align') : undefined,
+    extrasRev2: extrasRev2FromEffective(effective, entry.pseudoElement === '::selection'),
+    currentColor: recordCurrentColor(record),
     viewport,
   };
   try {
