@@ -157,6 +157,21 @@
  *     lastKernelFailClosed }` (`kernelFailClosedRate = kernelFailClosed / framesAttempted`,
  *     `kernelFailClosedBuildRate = kernelFailClosed / planBuilds`, 0 when the denominator is 0). Frame failure
  *     results carry structured `feature` / `featureName` / `nodeId` / `reason` / `stage` fields alongside `code`.
+ *     M363 S2h-4: in kernel mode the runtime owns a persistent host animation sampler
+ *     (`host-animation-sampler.mjs`, one anim kernel session bound to the render-plan core adapter) and
+ *     forwards its `hostSampledAnimation` contract as `planInput.hostSampledAnimation` on every kernel plan
+ *     build (never on cached render-only reuse): element/pseudo visits in JS walk order, frame clock
+ *     (`animationTimeMs` / `transitionTimeMs` = frame timestamp, origins `deps.animationStartMs` /
+ *     `deps.transitionStartMs`), keyframes lookup, per-visit pause/creation elapsed
+ *     (`advancePauseStateFor` when `animationAutoPlay` tracking is on) and the transition channel enabled by
+ *     the presence of `deps.transitionRegistry` (the kernel session owns transition state; the caller's
+ *     registry object is only stepped in JS mode). Sampling inactive (no keyframes provider and no
+ *     transition registry, or no finite frame clock) forwards a frozen inactive contract so staging strips
+ *     word 116 and paints static rows; a shared-clock origin mismatch between animation and transition
+ *     channels fails the frame closed with `HOST_SAMPLER_CLOCK_MISMATCH`. The sampler is disposed by
+ *     `stop()`, `setRenderPlanKernel()` and `disposeRenderPlanKernel()`; JS mode is unchanged. Reused
+ *     cached plans clone the non-enumerable `AIR_PLAN_ANIMATION_META` / `AIR_PLAN_TRANSITION_META` symbols
+ *     so reuse gating and post-frame `animState` scheduling keep reading them.
  *
  * Font-family lists: layout font descriptors (`layoutOptionsFor`) resolve the complete CSS family list from
  * normalized `fontFamilyCss` / `fontFamilyList`, `fontFamilyStrId` side tables, raw style and font base (in that
@@ -295,12 +310,14 @@ import {
   createGradientTableBuilder,
   createGlyphsUnavailableError,
   formatFontFamilyList,
+  normalizePseudoElementName,
   normalizeStyle,
   normalizeTextStrokeRecord,
   packRenderPlan,
   parseFontFamilyList,
   resolveFontFamilyCss,
 } from './render-plan.mjs';
+import { createHostAnimationSampler } from './host-animation-sampler.mjs';
 import { createFrameScheduler } from './scheduler.mjs';
 import {
   RENDER_PLAN_CORE_ERROR,
@@ -703,6 +720,9 @@ function hasSvgResourceResolver(resourceMap) {
 
 // M1400: shallow-copy a cached render plan for a frame that reuses it, giving every
 // top-level mirror array a fresh identity so consumers never alias a previous frame.
+// M363 S2h-4: the animation/transition meta symbols are non-enumerable, so the
+// object spread drops them; copy them explicitly so reused frames keep the meta
+// (plan reuse gating and post-frame animState scheduling read it from the clone).
 function cloneCachedPlanForFrame(base) {
   const clone = { ...base };
   if (Array.isArray(base.items)) clone.items = base.items.slice();
@@ -717,6 +737,17 @@ function cloneCachedPlanForFrame(base) {
   if (Array.isArray(base.selectionHighlights)) clone.selectionHighlights = base.selectionHighlights.slice();
   if (Array.isArray(base.backgroundClipText)) clone.backgroundClipText = base.backgroundClipText.slice();
   if (Array.isArray(base.texturePages)) clone.texturePages = base.texturePages.slice();
+  for (const symbol of [AIR_PLAN_ANIMATION_META, AIR_PLAN_TRANSITION_META]) {
+    const descriptor = Object.getOwnPropertyDescriptor(base, symbol);
+    if (descriptor && 'value' in descriptor) {
+      Object.defineProperty(clone, symbol, {
+        value: descriptor.value,
+        enumerable: false,
+        writable: false,
+        configurable: true,
+      });
+    }
+  }
   return clone;
 }
 
@@ -2059,6 +2090,274 @@ export function createAirRuntime(deps) {
     }
   }
   const trackTransitions = transitionRegistry !== null && deps.animationAutoPlay !== false;
+
+  // M363 S2h-4: kernel-mode host animation sampling. The render kernel has no
+  // animation semantics and never sees the host clock/keyframes/pause state, so
+  // in `renderPlanMode === 'kernel'` the runtime owns a persistent
+  // `host-animation-sampler` session (one anim kernel session across frames) and
+  // forwards its `hostSampledAnimation` contract as
+  // `planInput.hostSampledAnimation`: the sampler samples every element/pseudo
+  // visit of the frame with the frame clock, keyframes lookup, per-visit
+  // pause/creation elapsed (`advancePauseStateFor` when `trackAnimations`) and
+  // the transition channel, and `render-plan-core.mjs` stages the sampled rows
+  // plus the JS-equivalent `AIR_PLAN_ANIMATION_META` / `AIR_PLAN_TRANSITION_META`
+  // symbols. JS mode keeps the `buildRenderPlan` sampling path unchanged.
+  //
+  // Kernel-mode transition semantics: the presence of `deps.transitionRegistry`
+  // enables the transition channel (same gate as the JS path), but the sampler's
+  // persistent kernel session owns the transition state — the caller's registry
+  // object is only stepped by the JS plan walker and is not advanced in kernel
+  // mode. A single kernel sample carries ONE shared clock origin, so
+  // `deps.animationStartMs` and `deps.transitionStartMs` must match while both
+  // channels are active; a mismatch fails the frame closed with
+  // `HOST_SAMPLER_CLOCK_MISMATCH`.
+  let hostAnimationSampler = null;
+  let hostAnimationSamplerCore = null;
+
+  function disposeHostAnimationSampler() {
+    const sampler = hostAnimationSampler;
+    hostAnimationSampler = null;
+    hostAnimationSamplerCore = null;
+    if (!sampler || typeof sampler.dispose !== 'function') return false;
+    try {
+      return sampler.dispose() === true;
+    } catch (_hostSamplerDisposeError) {
+      return false;
+    }
+  }
+
+  function resolveHostAnimationSampler() {
+    if (renderPlanMode !== 'kernel') return null;
+    const adapter = kernelAdapter;
+    if (!adapter || adapter.disposed === true) {
+      disposeHostAnimationSampler();
+      return null;
+    }
+    const exportsObj = adapter.exports;
+    const memory = adapter.memory;
+    if (!exportsObj || !memory) return null;
+    if (hostAnimationSampler !== null
+      && hostAnimationSamplerCore !== null
+      && hostAnimationSamplerCore.exports === exportsObj
+      && hostAnimationSamplerCore.memory === memory
+      && hostAnimationSampler.disposed !== true) {
+      return hostAnimationSampler;
+    }
+    disposeHostAnimationSampler();
+    let sampler = null;
+    try {
+      sampler = createHostAnimationSampler({ core: { exports: exportsObj, memory } });
+    } catch (_hostSamplerCreateError) {
+      // A core without the anim namespace leaves the legacy fail-closed gate in
+      // charge (word 116 rows with sampling inputs still fail staging).
+      return null;
+    }
+    hostAnimationSampler = sampler;
+    hostAnimationSamplerCore = { exports: exportsObj, memory };
+    return sampler;
+  }
+
+  // Frozen inactive contract: kernel staging strips host-owned word 116 and
+  // paints static rows exactly like the JS path with no sampling inputs.
+  const HOST_SAMPLED_INACTIVE_CONTRACT = Object.freeze({
+    active: false,
+    rowOf: () => null,
+    sideTables: null,
+    animationMeta: null,
+    transitionMeta: null,
+    stats: Object.freeze({ inactive: 1, sampledRows: 0, overridesApplied: 0, metadataAvailable: 0 }),
+  });
+
+  const HOST_PSEUDO_DESCRIPTOR_KEYS = [
+    'originNode', 'origin', 'pseudo', 'pseudoElement', 'style', 'rawStyle', 'layoutBox', 'box', 'rect',
+    'content', 'text', 'order', 'runs', 'textRuns', 'contentRuns', 'glyphs', 'boxExtras', 'clipRect',
+    'backgroundLayers', 'styleRecordV2',
+  ];
+
+  function isHostSampledRowLike(row) {
+    if (row === null || row === undefined) return false;
+    if (row instanceof Uint32Array) return row.length === STYLE_RECORD_V2_STRIDE_WORDS;
+    if (Array.isArray(row) || ArrayBuffer.isView(row)) return row.length === STYLE_RECORD_V2_STRIDE_WORDS;
+    return false;
+  }
+
+  function normalizeHostPseudoDescriptors(raw, fallbackOrigin, fallbackPseudo, out) {
+    if (raw === null || raw === undefined) return;
+    if (Array.isArray(raw) || raw instanceof Set) {
+      for (const item of raw) normalizeHostPseudoDescriptors(item, fallbackOrigin, fallbackPseudo, out);
+      return;
+    }
+    if (raw instanceof Map) {
+      for (const [key, value] of raw) {
+        if (key && typeof key === 'object') {
+          normalizeHostPseudoDescriptors(value, key, fallbackPseudo, out);
+        } else {
+          const keyPseudo = normalizePseudoElementName(key);
+          if (keyPseudo !== null) normalizeHostPseudoDescriptors(value, fallbackOrigin, keyPseudo, out);
+          else normalizeHostPseudoDescriptors(value, fallbackOrigin, fallbackPseudo, out);
+        }
+      }
+      return;
+    }
+    if (typeof raw !== 'object') return;
+    let isDescriptor = false;
+    for (const key of HOST_PSEUDO_DESCRIPTOR_KEYS) {
+      if (Object.prototype.hasOwnProperty.call(raw, key)) {
+        isDescriptor = true;
+        break;
+      }
+    }
+    if (!isDescriptor) {
+      for (const key of Object.keys(raw)) {
+        const keyPseudo = normalizePseudoElementName(key);
+        if (keyPseudo === null) continue;
+        normalizeHostPseudoDescriptors(raw[key], fallbackOrigin, keyPseudo, out);
+      }
+      return;
+    }
+    const origin = raw.originNode !== undefined
+      ? raw.originNode
+      : (raw.origin !== undefined ? raw.origin : fallbackOrigin);
+    const pseudoRaw = raw.pseudo !== undefined
+      ? raw.pseudo
+      : (raw.pseudoElement !== undefined ? raw.pseudoElement : fallbackPseudo);
+    const pseudo = normalizePseudoElementName(pseudoRaw);
+    if (pseudo === null) return;
+    if (!origin || typeof origin !== 'object') return;
+    const style = raw.style !== undefined ? raw.style : (raw.rawStyle !== undefined ? raw.rawStyle : null);
+    out.push({
+      originNode: origin,
+      pseudo,
+      style: style && typeof style === 'object' ? style : null,
+      styleRecordV2: isHostSampledRowLike(raw.styleRecordV2) ? raw.styleRecordV2 : null,
+    });
+  }
+
+  // Pre-order visit collection mirroring the JS plan walker's sampling order:
+  // every element with a StyleRecord v2 row is sampled before its display:none
+  // check (a display:none element stops its subtree), pseudo visits are sampled
+  // before their own display check (::before ahead of children, ::after behind),
+  // and text nodes are never sampled.
+  function collectHostSampledVisits(tablesV2, sideTables) {
+    const visits = [];
+    if (!root || typeof root !== 'object') return visits;
+    const pseudoInput = deps.pseudoElements;
+    let pseudoResolver = null;
+    let pseudoByOrigin = null;
+    if (typeof pseudoInput === 'function') {
+      pseudoResolver = pseudoInput;
+    } else if (pseudoInput !== undefined && pseudoInput !== null) {
+      pseudoByOrigin = new Map();
+      const collected = [];
+      normalizeHostPseudoDescriptors(pseudoInput, null, null, collected);
+      for (const entry of collected) {
+        let list = pseudoByOrigin.get(entry.originNode);
+        if (!list) {
+          list = [];
+          pseudoByOrigin.set(entry.originNode, list);
+        }
+        list.push(entry);
+      }
+    }
+    const pseudoEntriesFor = (node) => {
+      if (pseudoResolver !== null) {
+        let produced = null;
+        try {
+          produced = pseudoResolver(node);
+        } catch (_hostPseudoResolveError) {
+          produced = null;
+        }
+        if (produced === null || produced === undefined) return null;
+        const collected = [];
+        normalizeHostPseudoDescriptors(produced, node, null, collected);
+        const own = collected.filter((entry) => entry.originNode === node);
+        return own.length > 0 ? own : null;
+      }
+      if (pseudoByOrigin !== null) {
+        const list = pseudoByOrigin.get(node);
+        return list && list.length > 0 ? list : null;
+      }
+      return null;
+    };
+    const pseudoRowFor = (node, entry) => {
+      const row = styleRecordV2Of(node, entry.pseudo);
+      if (isHostSampledRowLike(row)) return row;
+      if (isHostSampledRowLike(entry.styleRecordV2)) return entry.styleRecordV2;
+      return null;
+    };
+    const visitNode = (node) => {
+      if (!node || typeof node !== 'object') return;
+      if (looksLikeTextNode(node)) return;
+      const row = styleRecordV2Of(node, null);
+      const hasRow = isHostSampledRowLike(row);
+      if (hasRow) {
+        const style = styleOf(node);
+        visits.push({ node, pseudo: null, styleRecordV2: row, tables: tablesV2, style });
+        let displayNone = false;
+        try {
+          const normalized = normalizeStyle(style, sideTables, null, { words: row, tables: tablesV2 });
+          displayNone = Boolean(normalized && normalized.display === DISPLAY.NONE);
+        } catch (_hostSampledDisplayError) {
+          displayNone = false;
+        }
+        if (displayNone) return;
+      }
+      const entries = pseudoEntriesFor(node);
+      if (entries !== null) {
+        for (const entry of entries) {
+          if (entry.pseudo !== '::before') continue;
+          const pseudoRow = pseudoRowFor(node, entry);
+          if (pseudoRow !== null) {
+            visits.push({ node, pseudo: entry.pseudo, styleRecordV2: pseudoRow, tables: tablesV2, style: entry.style });
+          }
+        }
+      }
+      const children = childNodesOf(node);
+      if (children) {
+        for (let i = 0; i < children.length; i += 1) visitNode(children[i]);
+      }
+      if (entries !== null) {
+        for (const entry of entries) {
+          if (entry.pseudo !== '::after') continue;
+          const pseudoRow = pseudoRowFor(node, entry);
+          if (pseudoRow !== null) {
+            visits.push({ node, pseudo: entry.pseudo, styleRecordV2: pseudoRow, tables: tablesV2, style: entry.style });
+          }
+        }
+      }
+    };
+    visitNode(root);
+    return visits;
+  }
+
+  function buildHostSampledAnimationForFrame(planTimeMs, viewport, sideTables, sideTablesV2) {
+    if (renderPlanMode !== 'kernel') return null;
+    const sampler = resolveHostAnimationSampler();
+    if (sampler === null) return null;
+    const animationSamplingActive = keyframesProvider !== null && keyframesProvider !== undefined && planTimeMs !== null;
+    const transitionSamplingActive = transitionRegistry !== null && planTimeMs !== null;
+    if (!animationSamplingActive && !transitionSamplingActive) {
+      return HOST_SAMPLED_INACTIVE_CONTRACT;
+    }
+    const tablesV2 = sideTablesV2 !== undefined ? sideTablesV2 : null;
+    const visits = collectHostSampledVisits(tablesV2, sideTables);
+    const sampleInput = {
+      visits,
+      tables: tablesV2,
+      animationTimeMs: animationSamplingActive ? planTimeMs : undefined,
+      animationStartMs: deps.animationStartMs,
+      transitionTimeMs: transitionSamplingActive ? planTimeMs : undefined,
+      transitions: transitionSamplingActive,
+      transitionStartMs: deps.transitionStartMs,
+      viewport: { width: viewport.width, height: viewport.height },
+      rootFontSize: deps.rootFontSize,
+    };
+    if (animationSamplingActive) sampleInput.keyframesOf = keyframesProvider;
+    if (animationSamplingActive && trackAnimations) {
+      sampleInput.animationPauseEntryOf = (originNode, pseudo, effectiveStyle) => advancePauseStateFor(originNode, pseudo, effectiveStyle);
+    }
+    return sampler.sample(sampleInput);
+  }
 
   function makeAnimationState() {
     return {
@@ -4434,6 +4733,7 @@ export function createAirRuntime(deps) {
     if (value === null || value === undefined) {
       renderPlanKernel = null;
       if (renderPlanMode === 'kernel') kernelAdapter = null;
+      disposeHostAnimationSampler();
       clearCachedPlan();
       return null;
     }
@@ -4482,6 +4782,7 @@ export function createAirRuntime(deps) {
       }
       renderPlanKernel = adapter;
       kernelAdapter = adapter;
+      disposeHostAnimationSampler();
       clearCachedPlan();
       return renderPlanKernel;
     }
@@ -4518,6 +4819,7 @@ export function createAirRuntime(deps) {
     const kernel = renderPlanKernel;
     renderPlanKernel = null;
     if (renderPlanMode === 'kernel') kernelAdapter = null;
+    disposeHostAnimationSampler();
     if (typeof kernel.dispose !== 'function') return false;
     try {
       return kernel.dispose() === true;
@@ -5617,6 +5919,21 @@ export function createAirRuntime(deps) {
           viewport,
           gradTableBuilder: gradientTableBuilder,
         };
+        if (renderPlanMode === 'kernel') {
+          // M363 S2h-4: kernel-mode host sampling. The sampler runs once per
+          // kernel plan build (never on cached render-only reuse); the contract
+          // carries sampled rows, sampled output side tables and the JS-equivalent
+          // animation/transition meta that render-plan-core attaches to the plan.
+          const hostSampledAnimation = buildHostSampledAnimationForFrame(
+            planTimeMs,
+            viewport,
+            frameSideTables,
+            frameSideTablesV2,
+          );
+          if (hostSampledAnimation !== null) {
+            planInput.hostSampledAnimation = hostSampledAnimation;
+          }
+        }
         let usedKernelPlan = false;
         if (renderPlanMode === 'kernel') {
           if (!kernelAdapter) {
@@ -6218,6 +6535,7 @@ export function createAirRuntime(deps) {
 
   function stop() {
     releaseDocumentSideTables();
+    disposeHostAnimationSampler();
     if (typeof unsubscribeDirty === 'function') {
       try {
         unsubscribeDirty();

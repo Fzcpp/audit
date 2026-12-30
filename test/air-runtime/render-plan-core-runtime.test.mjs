@@ -4,9 +4,12 @@
 // Covers: default js mode unchanged; kernel mode via dist-v3/dist-v2 raw core
 // bindings with frame parity vs the JS oracle (draw input/packed/diagnostics);
 // render-only plan cache reuse; backdrop composite draw view; fail-closed
-// errors (no core, unsupported feature without fallback, disposed adapter,
-// active animation sampling) with diagnostics.error + previous-frame guard;
-// explicit fallback A/B; late setRenderPlanKernel wiring in kernel mode;
+// errors (no core, unsupported feature without fallback, disposed adapter)
+// with diagnostics.error + previous-frame guard; M363 S2h-4 host-sampled
+// animation/transition scenes in kernel mode (animated rows no longer hit the
+// legacy STAGING_UNSUPPORTED_ANIMATION gate; the host sampler owns sampling
+// and the caller transition registry is not stepped); explicit fallback A/B;
+// late setRenderPlanKernel wiring in kernel mode;
 // resolveRuntimeRenderPlanKernel adapter pass-through; option validation.
 
 import test from 'node:test';
@@ -326,8 +329,10 @@ test('M259 runtime: kernel mode fails closed without a core, on unsupported feat
   assert.equal(failRig.runtime.getStats().kernelFallbacks, 0);
   failRig.runtime.stop();
 
-  // Active animation sampling on an animated element is rejected by the adapter
-  // pre-scan (host sampling owns animation overrides before kernel staging).
+  // M363 S2h-4: active animation sampling on an animated element is host-sampled
+  // in kernel mode instead of failing the legacy pre-scan. The keyframes lookup
+  // resolves nothing here, so the sampled row is static while the plan still
+  // carries the JS-equivalent animation meta.
   const animatedRules = [{
     selector: '.card',
     declarations: { 'background-color': 'rgb(9, 9, 9)', animation: 'spin 1s linear infinite' },
@@ -338,22 +343,34 @@ test('M259 runtime: kernel mode fails closed without a core, on unsupported feat
     deps: { renderPlanCore: core, keyframesOf: () => null },
   });
   const animRes = renderRig(animRig);
-  assert.equal(animRes.rendered, false);
-  assert.equal(animRes.code, RENDER_PLAN_CORE_ERROR.STAGING_UNSUPPORTED_ANIMATION);
+  assert.equal(animRes.rendered, true, `host-sampled animation frame renders: ${animRes.error}`);
+  assert.equal(animRig.runtime.getStats().kernelPlanBuilds, 1);
+  assert.equal(animRig.runtime.getStats().kernelFallbacks, 0);
+  assert.equal(animRig.runtime.getStats().failedFrames, 0);
+  assert.equal(animRig.drawn.length, 1);
   animRig.runtime.stop();
 
-  // M345 S2h-3: the runtime forwards a finite transition clock with the
-  // transition registry, so a clocked registry on an animated node fails
-  // closed through the same legacy animation gate until S2h-4 wires the host
-  // sampler into the runtime.
+  // M363 S2h-4: a clocked transition registry enables the transition channel in
+  // kernel mode and the host sampler owns the transition state — the caller's
+  // registry object is only stepped by the JS plan walker.
+  let kernelRegistryAdvanceCalls = 0;
   const animRegistryRig = makeRig({
     rules: animatedRules,
     mode: 'kernel',
-    deps: { renderPlanCore: core, transitionRegistry: { advance: () => null } },
+    deps: {
+      renderPlanCore: core,
+      transitionRegistry: {
+        advance: () => {
+          kernelRegistryAdvanceCalls += 1;
+          return null;
+        },
+      },
+    },
   });
   const animRegistryRes = renderRig(animRegistryRig);
-  assert.equal(animRegistryRes.rendered, false);
-  assert.equal(animRegistryRes.code, RENDER_PLAN_CORE_ERROR.STAGING_UNSUPPORTED_ANIMATION);
+  assert.equal(animRegistryRes.rendered, true, `host-sampled transition frame renders: ${animRegistryRes.error}`);
+  assert.equal(animRegistryRig.runtime.getStats().kernelPlanBuilds, 1);
+  assert.equal(kernelRegistryAdvanceCalls, 0, 'kernel mode never steps the caller-owned JS transition registry');
   animRegistryRig.runtime.stop();
 
   // A static page (no word 116 animation side rows) stays permitted even when
