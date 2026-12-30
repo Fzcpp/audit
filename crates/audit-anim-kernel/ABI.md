@@ -5,6 +5,15 @@ Core capability bit: `CAP_ANIM = 0x400` (M199 §6). Namespace ABI version
 Standalone wasm exports: 12 functions + `memory` / `__data_end` /
 `__heap_base` = 15 exports, 0 imports.
 
+The opt-in, default-off Cargo feature `anim-v2` (M279) closes the animation
+kernel ABI gaps (viewport / rootFontSize context, per-record pause elapsed,
+started/retargeted/settled counters, active track inspection, and overrides
+whose sampled value equals the static row) by extending the existing
+`air_anim_sample` flags/inputs/outputs — it adds **no** exports and no crate
+dependencies, so the 12-function `air_anim_*` surface stays frozen for core
+v3. Without `anim-v2` flag bits 2/3 stay rejected with status 2 and the
+default behaviour is unchanged. See "Opt-in `anim-v2` extension" below.
+
 ## Exports
 
 | export | signature | returns |
@@ -180,7 +189,8 @@ coefficients), so the output row passes production
 
 `flags`: bit0 = enable CSS animations, bit1 = enable CSS transitions, bits
 2..31 must be 0 (otherwise status 2). `time_ms` must be finite; virtual clock
-origin `startMs = 0`.
+origin `startMs = 0` (the `anim-v2` feature adds bits 2/3 and a `startMs`
+context field — see the opt-in extension section below).
 
 Output:
 
@@ -202,6 +212,171 @@ Output:
   rows' words 109/110 point into this stream (or the untouched input rows
   when no side-table override occurred); rev1 output rows keep word 125
   consistent with the repointed transform row.
+
+## Opt-in `anim-v2` extension (Cargo feature `anim-v2`, default off)
+
+Build with `--features anim-v2` to enable two additive `air_anim_sample`
+flag bits. The feature adds no exports and no dependencies; builds with the
+feature off keep `SAMPLE_FLAGS_KNOWN = 0x3` and reject bits 2..31 with
+status 2 exactly as before.
+
+| flag | bit | meaning |
+|---|---:|---|
+| `SAMPLE_FLAG_CONTEXT` | 2 (`0x4`) | `nodes` is an `ANC1` context table: 16-word header + AnimNodeRows + trailing per-record pause elapsed entries |
+| `SAMPLE_FLAG_METADATA` | 3 (`0x8`) | append the `ANM1` metadata block after the sampled style rows |
+
+Bits 4..31 stay reserved (status 2). `node_word_count` remains a multiple of
+8 in both modes. `air_anim_abi_version()` stays `1`.
+
+### `SAMPLE_FLAG_CONTEXT`: `ANC1` context table
+
+The node table passed as `tree_ptr` / `node_word_count` becomes:
+
+```
+words 0..16                      ANC1 header (16 words)
+words 16..16+8*nodeCount         AnimNodeRow records (validated as usual)
+words 16+8*nodeCount..           pauseEntryCount * 8-word pause entries
+```
+
+Header (16 words):
+
+| word | field |
+|---:|---|
+| 0 | magic `0x31434E41` ("ANC1") |
+| 1 | version `1` |
+| 2 | headerWords `16` |
+| 3 | nodeCount (AnimNodeRow count) |
+| 4 | contextFlags: bit0 viewport, bit1 rootFontSize, bit2 startMs, bit3 pauseElapsed; bits 4..31 must be 0 |
+| 5 | pauseEntryCount |
+| 6..7 | reserved `0` |
+| 8..9 | viewportWidth f64 (lo word, hi word) — `0.0` when bit0 clear |
+| 10..11 | viewportHeight f64 — `0.0` when bit0 clear |
+| 12..13 | rootFontSize f64 — `16.0` when bit1 clear |
+| 14..15 | startMs f64 — `0.0` when bit2 clear |
+
+Pause entry (8 words each; strictly ascending by `(nodeRowIndex, recordIndex)`,
+no duplicates):
+
+| word | field |
+|---:|---|
+| 0 | nodeRowIndex (u32, `< nodeCount`) |
+| 1 | recordIndex (u32 index into that node's animation records: AnimationsRow entries of kind animation in row order) |
+| 2..3 | elapsedMs f64 (finite) |
+| 4..7 | reserved `0` |
+
+Validation is fail-closed: `node_word_count` must equal
+`16 + 8*nodeCount + 8*pauseEntryCount`; bad magic/version/headerWords/flags/
+reserved words, non-finite or negative viewport dims, non-finite or negative
+rootFontSize, non-finite startMs, non-zero pause reserved words, pause entries
+without flag bit3, out-of-range `nodeRowIndex`, non-finite elapsedMs or
+unsorted/duplicate pause pairs return `STATUS_INVALID_ARGUMENT` (2). Malformed
+AnimNodeRow records inside the table return `STATUS_INVALID_TREE` (7). A
+pause entry whose node has no animations ref, or whose `recordIndex` exceeds
+that node's animation record count, returns `STATUS_INVALID_ARGUMENT` (2).
+Failures are atomic (previous outputs/registry untouched).
+
+Semantics (matching `sampleAnimatedStyle` inputs):
+
+- viewport `{width, height}` feeds vw/vh length resolution and the
+  `percentBase = viewport.width || fontSize` rule (0 width falls back to the
+  element font size) for animated border widths / radii / shadows; the
+  transform context also receives the viewport. Defaults `{0, 0}`.
+- rootFontSize feeds rem resolution. Default `16`.
+- startMs shifts the animation clock: `elapsed = time_ms - startMs`; the
+  transition registry clock is also `now_ms = time_ms - startMs`. Default `0`.
+- a pause elapsed entry replaces that animation record's elapsed time
+  (`recordElapsedMs[recordIndex]`) whether the record is running or paused; a
+  record without an entry keeps the original rule (paused → elapsed 0,
+  running → `elapsed`).
+
+### `SAMPLE_FLAG_METADATA`: `ANM1` output metadata block
+
+When the flag is set, an `ANM1` block is appended to `styles_out` after the
+`nodeCount * 128` sampled style rows. `air_anim_styles_count` still returns
+`nodeCount`; callers read the block at `air_anim_styles_ptr +
+styles_count * 128` words (byte offset `styles_count * 512`). Without the
+flag `styles_out` is exactly `nodeCount * 128` words. Pointers follow the
+same lifetime rules as the rows. An empty tree with the flag emits the
+16-word header with `nodeCount 0` (`air_anim_styles_ptr` is non-null,
+`air_anim_styles_count` is 0).
+
+Header (16 words):
+
+| word | field |
+|---:|---|
+| 0 | magic `0x314D4E41` ("ANM1") |
+| 1 | version `1` |
+| 2 | headerWords `16` |
+| 3 | nodeCount |
+| 4 | nodeRecordWords `12` |
+| 5 | tracksOffsetWords (absolute word offset in the block; `0` when `tracksWordCount == 0`) |
+| 6 | tracksWordCount |
+| 7 | totalStartedCount (sum over node records of this call) |
+| 8 | totalRetargetedCount |
+| 9 | totalSettledCount |
+| 10 | totalRunningCount |
+| 11 | trackRecordCount |
+| 12 | metadataFlags (`0`) |
+| 13 | totalWords (`16 + nodeCount*12 + tracksWordCount`) |
+| 14..15 | reserved `0` |
+
+Per-node record (12 words each, at `16 + i*12` in node row order):
+
+| word | field |
+|---:|---|
+| 0 | overrideMask: bits 0 opacity, 1 transform, 2 color, 3 bgColor, 4 borderColor, 5 borderWidth, 6 borderStyle, 7 radius, 8 visibility, 9 shadow, 10 textShadow |
+| 1 | transitionMask: bits 0..9 = active transition override kinds of this visit (`TransKind` index order: 0 opacity, 1 transform, 2 color, 3 bgColor, 4 borderColor, 5 borderWidth, 6 borderStyle, 7 radius, 8 visibility, 9 shadow) |
+| 2 | startedCount |
+| 3 | retargetedCount |
+| 4 | settledCount |
+| 5 | trackCount (active tracks after the visit; `0` when flag bit1 is off) |
+| 6 | runningCount (`1` when `trackCount > 0`, else `0`) |
+| 7 | trackRecordOffset (absolute word offset in the block; `0` when `trackRecordCount == 0`) |
+| 8 | trackRecordCount |
+| 9 | nodeId (i32 bits) |
+| 10 | pseudo |
+| 11 | reserved `0` |
+
+`overrideMask` is the exact set of override kinds the kernel applied: a field
+is `Some` even when its sampled value equals the static row, so a discrete
+override that lands on the static value (or an animation whose endpoint
+equals the static value) still sets its bit where a row-diff decoder would
+undercount. `transitionMask` / counters mirror the JS oracle `advance()`
+stats for this visit (first visit: all counters 0; header totals are sums of
+the per-node records in this call only, not cumulative across calls).
+
+Active track records start at `tracksOffsetWords` (or the per-node
+`trackRecordOffset`), ordered by node record order then ascending `kind`:
+
+| word(s) | field |
+|---|---|
+| 0 | kind u32 (0..9, `TransKind` index order) |
+| 1 | recordWords (total words of this track record incl. prefix, from and to) |
+| 2..3 | startTimeMs f64 |
+| 4..5 | durationMs f64 |
+| 6..7 | delayMs f64 |
+| 8 | easingKind: 1 keyword, 2 cubic-bezier, 3 steps |
+| 9 | easingKeyword (1..7 for kind 1, else 0) |
+| 10..13 | bezierX1, bezierY1, bezierX2, bezierY2 (f32 bits; 0 otherwise) |
+| 14 | stepsCount (kind 3, else 0) |
+| 15 | stepsPosition (kind 3: 1 jump-start, 2 jump-end, 3 jump-none, 4 jump-both, 5 start, 6 end; else 0) |
+| 16.. | `from` value words, then `to` value words |
+
+Value encoding (all f64 are little-endian two-word lo/hi; sizes are words):
+
+| kind | value shape | words |
+|---|---|---:|
+| 0 opacity, 5 borderWidth | f64 | 2 |
+| 1 transform | 6 × f64 matrix | 12 |
+| 2 color, 3 bgColor, 4 borderColor | 4 × f64 RGBA | 8 |
+| 6 borderStyle | u32 | 1 |
+| 7 radius | 4 × f64 | 8 |
+| 8 visibility | u32 | 1 |
+| 9 shadow | layerCount u32, then per layer x,y,blur,spread (4 × f64), color r,g,b,a (4 × f64), inset u32 | 1 + 17·layers |
+
+Note the metadata block is informational output: callers that do not opt into
+`SAMPLE_FLAG_METADATA` see no change, and `air_anim_styles_ptr` consumers that
+read exactly `styles_count * 128` words are unaffected when it is set.
 
 ## Transition registry semantics
 
@@ -240,20 +415,37 @@ visit with transitions enabled (`flags` bit1):
 sorted names), `WASM_EXPORT_COUNT = 15`, `WASM_IMPORT_COUNT = 0`,
 `export_symbols()`, `init()` and `force_link()` (the latter reference all 12
 exports; `wasm-abi` feature gated, default on). `KernelSession` is the safe
-session-owned Rust API. No `static mut`, no `#[no_mangle]` in `core_embed`;
-state is thread-local.
+session-owned Rust API. The opt-in `anim-v2` feature is orthogonal: it keeps
+the same 12 export names and adds a `extension` module
+(`encode_context_table`, `parse_context_table`, `encode_metadata_block`,
+`overrides_mask`, `transition_overrides_mask`, the `ANC1`/`ANM1` constants)
+plus `KernelSession::sample` flag handling and
+`TransitionRegistry::tracks_snapshot`. No `static mut`, no `#[no_mangle]` in
+`core_embed`; state is thread-local.
 
 ## Build / provenance
 
 - `cargo test --offline --locked` runs the Rust unit tests (easing, KEY1,
   tree, style row, sampling, transitions, ABI, and the reused values parser
   tests).
+- `cargo test --offline --locked --features anim-v2` additionally runs the
+  `tests/extension.rs` gap-closure suite (context / metadata / validation),
+  and `cargo test --offline --locked --no-default-features --features anim-v2`
+  exercises the rlib embedding surface with the extension.
 - `cargo build --release --target wasm32-unknown-unknown --offline --locked`
   produces the standalone `dist/audit_anim_kernel.wasm` (15 exports / 0
   imports) deterministically for a given checkout path: two fresh
   `CARGO_TARGET_DIR` builds from this worktree are byte-identical.
-  M244 rebuild provenance (added the `grid.rs` path include needed by the
-  M236 `values.rs` grid shorthand expansion): 468,851 B, sha256
+  M279 rebuild provenance (default features, extension code compiled out
+  except the generalized default context path): 469,859 B, sha256
+  `d17954014dd009199fed5f0b6b7afa25ddd183114fea90d9bbde812aca64873d`
+  (built in-place from worktree wt-279; two fresh `CARGO_TARGET_DIR` builds
+  identical; export surface 15/12 unchanged; the feature build with
+  `--features anim-v2` is 480,334 B, sha256
+  `420a501cfa1dbced7f713454c95f926f6c359d6035d5a73c7ee6cebb5499cdde`,
+  same 15 exports / 0 imports, not committed).
+  Previous M244 rebuild provenance (added the `grid.rs` path include needed by
+  the M236 `values.rs` grid shorthand expansion): 468,851 B, sha256
   `214b1e0eab2d90e1e4071ca7d9cbd0f03768fc5d2f32d46b4d595a967b4713d6`;
   previous M224 rebuild provenance (renumbered audit-ust1 gridTracks mask):
   439,021 B, sha256

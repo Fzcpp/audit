@@ -8,6 +8,14 @@
 //!   air_anim_side_tables_ptr, air_anim_side_tables_word_count,
 //!   air_anim_last_status.
 //!
+//! The opt-in, default-off `anim-v2` Cargo feature (M279) extends the
+//! existing `air_anim_sample` flags without adding exports: bit2 carries a
+//! context input block (viewport / rootFontSize / startMs / per-record pause
+//! elapsed) in the node table and bit3 appends a metadata output block
+//! (override mask, transition counters, active track inspection) after the
+//! sampled rows. With the feature off both bits stay rejected as unknown and
+//! the default 12-function / 15-export surface behaves unchanged.
+//!
 //! Inputs:
 //! - UST1 v1 non-canonical side-table stream (`audit-ust1`) whose table 8
 //!   `animations` rows carry structured animation/transition entries and whose
@@ -49,6 +57,8 @@ pub mod grid;
 pub mod anim;
 pub mod core_embed;
 pub mod easing;
+#[cfg(feature = "anim-v2")]
+pub mod extension;
 pub mod key1;
 pub mod output;
 pub mod sample;

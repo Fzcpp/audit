@@ -36,6 +36,16 @@ surface and committed `dist/audit_anim_kernel.wasm`.
   override was applied, a complete non-canonical UST1 v1 stream
   (`air_anim_side_tables_ptr/word_count`) with the appended transform/shadow
   rows and repointed side-ref words (0 words when no side-table override).
+- The opt-in, default-off `anim-v2` Cargo feature (M279) closes the M225
+  review ABI gaps without adding exports: `SAMPLE_FLAG_CONTEXT` (bit2) takes
+  an `ANC1` context table (viewport / rootFontSize / startMs / per-record
+  pause elapsed), and `SAMPLE_FLAG_METADATA` (bit3) appends an `ANM1`
+  metadata block after the rows (per-node override masks including
+  static-equal overrides, transition started/retargeted/settled/track/running
+  counters, and active track records for `inspect().tracks`). With the
+  feature off both bits stay rejected with status 2 and the default surface
+  (15 wasm exports / 12 `air_anim_*` functions) is unchanged; with the
+  feature on the export surface is still 15/12.
 
 See [`ABI.md`](ABI.md) for the exact export signatures, row layouts, status
 codes and pointer-lifetime rules.
@@ -89,6 +99,7 @@ The CSS Easing Level 1 engine (`linear` / bezier keywords /
 | `sample.rs` | `sampleAnimatedStyle` port (pure per-time sampling) |
 | `transition.rs` | `createTransitionRegistry` / `sampleTransitionTrack` port |
 | `output.rs` | apply overrides to a 128-word row + maintain output UST1 tables |
+| `extension.rs` (feature `anim-v2`) | `ANC1` context header/parse + `ANM1` metadata block encoder, override masks, track value encoding |
 | `session.rs` | `KernelSession` (atomic mutating calls, output buffers, registry) |
 | `wasm_abi.rs` | 12 `air_anim_*` C ABI exports (feature `wasm-abi`, default on) |
 | `core_embed.rs` | rlib embedding surface (`EXPORT_FUNCTION_NAMES`, `init`, …) |
@@ -98,6 +109,9 @@ The CSS Easing Level 1 engine (`linear` / bezier keywords /
 ```bash
 # Rust unit tests (includes the reused values parser tests)
 cargo test --offline --locked --manifest-path crates/audit-anim-kernel/Cargo.toml
+
+# Rust tests with the opt-in anim-v2 ABI extension (context + metadata)
+cargo test --offline --locked --features anim-v2 --manifest-path crates/audit-anim-kernel/Cargo.toml
 
 # Standalone wasm (deterministic release build)
 cargo build --release --target wasm32-unknown-unknown --offline --locked \
@@ -112,15 +126,25 @@ node --test test/air-anim-kernel/
 Building without the default `wasm-abi` feature (`--no-default-features`)
 omits the `#[no_mangle]` exports and keeps only the Rust API / `core_embed`
 initializer for future linking into `audit-core` (`CAP_ANIM = 0x400`).
+`--features anim-v2` (default off) enables the extended `air_anim_sample`
+flags without changing the 12-function export surface; the default build
+rejects flag bits 2/3 as unknown.
 
 Committed dist provenance: `dist/audit_anim_kernel.wasm` 15 exports
 (12 functions + `memory` / `__data_end` / `__heap_base`), 0 imports,
-468,851 B, sha256
-`214b1e0eab2d90e1e4071ca7d9cbd0f03768fc5d2f32d46b4d595a967b4713d6`
-(M244 rebuild after adding the `grid.rs` path include required by the M236
-`values.rs` grid shorthand expansion; built in-place from this worktree with
-two fresh `CARGO_TARGET_DIR`s producing identical bytes; previous M224
-rebuild against the renumbered audit-ust1 gridTracks mask: 439,021 B, sha256
+469,859 B, sha256
+`d17954014dd009199fed5f0b6b7afa25ddd183114fea90d9bbde812aca64873d`
+(M279 rebuild with default features: extension code compiled out except the
+generalized default context path; built in-place from worktree wt-279 with
+two fresh `CARGO_TARGET_DIR`s producing identical bytes; the `anim-v2`
+feature build is 480,334 B, sha256
+`420a501cfa1dbced7f713454c95f926f6c359d6035d5a73c7ee6cebb5499cdde`, same
+15 exports / 0 imports, not committed; previous M244 rebuild after adding
+the `grid.rs` path include required by the M236 `values.rs` grid shorthand
+expansion: 468,851 B, sha256
+`214b1e0eab2d90e1e4071ca7d9cbd0f03768fc5d2f32d46b4d595a967b4713d6`;
+previous M224 rebuild against the renumbered audit-ust1 gridTracks mask:
+439,021 B, sha256
 `06ac74b2382396ef203b8dd2a1e96e7469fe5c2c4b1459d973b0ee57eefbce64`;
 previous M203 rework r1 provenance: 438,173 B, sha256
 `f61d8671343d989ac9e5117ec23fa480231e994a95f1a302f3b5aea12f202bb9`;
@@ -128,17 +152,28 @@ see ABI.md for the cross-checkout path caveat).
 
 ## Known scope limits (as delivered)
 
-- The ABI has no viewport / root-font-size input; sampling uses the JS
-  defaults (`viewport {0,0}`, `rootFontSize 16`, `percentBase = fontSize`)
-  exactly as `sampleAnimatedStyle` does when those inputs are omitted.
-- `recordElapsedMs` (runtime pause-tracking override) is not part of the ABI;
-  `playState: paused` samples at elapsed 0 (delay/fill still apply).
+- The default build has no viewport / root-font-size / startMs / pause-elapsed
+  context; sampling uses the JS defaults (`viewport {0,0}`, `rootFontSize 16`,
+  `startMs 0`, `percentBase = fontSize`) exactly as `sampleAnimatedStyle`
+  does when those inputs are omitted. With `--features anim-v2`,
+  `SAMPLE_FLAG_CONTEXT` carries all of these (see ABI.md).
+- The default build exposes no transition counters or active track list;
+  `inspect().tracks` needs the `anim-v2` `SAMPLE_FLAG_METADATA` block, and
+  overrides whose sampled value equals the static row are only recoverable
+  from its `overrideMask` (row diffing undercounts them).
 - Output side tables are emitted only when a transform/shadow/textShadow
   override was applied; the returned stream is a full re-encoding of the
   input document plus appended rows (input streams that cannot be
   re-encoded are rejected at `set_side_tables`).
 - `air_anim_sample` consumes two input tables from one staging allocation
   (`air_anim_input_ensure(styleBytes + nodeBytes)`; nodes at
-  `base + styleBytes`). See `ABI.md`.
+  `base + styleBytes`). With `SAMPLE_FLAG_CONTEXT`, the node table includes
+  the 16-word `ANC1` header and trailing pause entries in `nodeBytes`. See
+  `ABI.md`.
+- The JS production adapter (`src/air-runtime/anim-kernel-adapter.mjs`) and
+  JS tests (`test/air-anim-kernel/**`) do not consume the `anim-v2` flags
+  yet; wiring them is a follow-up outside this crate.
 - Not wired into `audit-core`/runtime yet (M199 Phase 6 cutover remains a
-  later mission).
+  later mission); `audit-core` links this crate with `default-features =
+  false` + `wasm-abi`, so core v3 keeps the frozen 12-function surface and
+  would need `anim-v2` added to its feature list to enable the extension.
