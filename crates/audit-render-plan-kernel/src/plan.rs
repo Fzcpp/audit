@@ -8,8 +8,8 @@
 //! to f32 once at the output boundary.
 
 use crate::gradient::{
-    decode_gradient, radial_geometry_of, GradientKind, GradientTable, GradientTableBuilder,
-    NormalizedGradient,
+    decode_gradient, gradient_color_at_frame_position, radial_geometry_of, GradientKind,
+    GradientStop, GradientTable, GradientTableBuilder, NormalizedGradient,
 };
 use crate::style::{
     decode_style, decode_z_index, DecodedStyle, StyleError, BORDER_STYLE_DASHED,
@@ -29,6 +29,14 @@ use crate::side_tables::{
 use crate::{
     clamp01, f32_bits_to_f64, finite_or, out_f32, DEFAULT_UV, GLYPH_STRIDE_U32,
     GRADIENT_STOP_STRIDE_U32, GRADIENT_STRIDE_U32, IDENTITY_MATRIX, INSTANCE_FLAG_GRADIENT_REPEAT,
+    DECO_LINE_LINE_THROUGH, DECO_LINE_OVERLINE, DECO_LINE_UNDERLINE, DECO_STYLE_DASHED,
+    DECO_STYLE_DOTTED, DECO_STYLE_DOUBLE, DECO_STYLE_SOLID, DECO_STYLE_WAVY, ITEM_OFF_TEXT_META,
+    ROLE_CODE_SELECTION, ROLE_CODE_TEXT_DECORATION, TEXT_GRADIENT_MAX_STOPS,
+    TEXT_GRADIENT_STOP_START, TEXT_GRADIENT_STOP_WORDS, TEXT_META_DECORATION,
+    TEXT_META_DECO_LINE_SHIFT, TEXT_META_DECO_STYLE_SHIFT, TEXT_META_ELLIPSIS,
+    TEXT_META_KIND_DECORATION, TEXT_META_KIND_ELLIPSIS, TEXT_META_KIND_SELECTION,
+    TEXT_META_KIND_TEXT_GRADIENT, TEXT_META_KIND_TEXT_PAINT, TEXT_META_MAGIC, TEXT_META_SELECTED, TEXT_META_SELECTION,
+    TEXT_META_TEXT_GRADIENT,
     ITEM_MATRIX_OFF_MATRIX, ITEM_MATRIX_OFF_ORIGIN, ITEM_MATRIX_STRIDE_FLOATS, ITEM_OFF_AUX_HANDLE,
     ITEM_OFF_A_EXTRA, ITEM_OFF_A_EXTRA_PRESENT, ITEM_OFF_BORDER_COLOR, ITEM_OFF_BORDER_STYLE,
     ITEM_OFF_BORDER_STYLE_PRESENT, ITEM_OFF_BORDER_WIDTH, ITEM_OFF_BORDER_WIDTHS,
@@ -115,6 +123,9 @@ pub struct Item {
     /// True for the pseudo content placeholder BOX item (role 8), serialized
     /// as 1 in item row word 69.
     pub placeholder: bool,
+    /// M268 S2c text metadata bitfield serialized in item row word 70 (see
+    /// `TEXT_META_*` in lib.rs).
+    pub text_meta: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -256,6 +267,417 @@ struct ResolvedTransform {
 
 fn pseudo_code_of(flags: u32) -> u32 {
     (flags & PSEUDO_FLAG_CODE_MASK) >> PSEUDO_FLAG_CODE_SHIFT
+}
+
+// ---------------------------------------------------------------------------
+// M268 S2c staged text metadata descriptors
+// ---------------------------------------------------------------------------
+
+const DEFAULT_SELECTION_BG: [f64; 4] = [0.2, 0.45, 0.85, 0.45];
+
+#[derive(Debug, Clone)]
+struct DecorationRecord {
+    /// bits: 1 underline, 2 overline, 4 line-through, 8 blink (paints nothing)
+    lines: u32,
+    /// 0 solid, 1 double, 2 dotted, 3 dashed, 4 wavy
+    style: u32,
+    thickness: Option<f64>,
+    offset: Option<f64>,
+    color: Option<[f64; 4]>,
+}
+
+#[derive(Debug, Clone)]
+struct SelectionRecord {
+    background: Option<[f64; 4]>,
+    foreground: Option<[f64; 4]>,
+}
+
+#[derive(Debug, Clone)]
+struct EllipsisRecord {
+    right_edge: f64,
+    advance: Option<f64>,
+    already_ellipsis_last: bool,
+    has_y: bool,
+    y_rel: f64,
+    w: f64,
+    h: f64,
+    uvs: [f64; 4],
+    texture_ref: f64,
+    color: Option<[f64; 4]>,
+    stroke: Option<Stroke>,
+    fill: Option<[f64; 4]>,
+    pinned_prefix: Option<usize>,
+}
+
+#[derive(Debug, Clone)]
+struct TextGradientRecord {
+    radial: bool,
+    repeating: bool,
+    angle: f64,
+    radius: Option<f64>,
+    rx: Option<f64>,
+    ry: Option<f64>,
+    center_x: Option<f64>,
+    center_y: Option<f64>,
+    frame: [f64; 4],
+    stops: Vec<GradientStop>,
+}
+
+/// Node-level S2c metadata threaded into `emit_run` (text nodes only; pseudo
+/// content passes empty meta and run words 13..15 must be zero).
+struct RunNodeMeta<'a> {
+    selection: Option<&'a SelectionRecord>,
+    text_gradient: Option<&'a TextGradientRecord>,
+}
+
+#[derive(Clone)]
+struct EllipsisGlyph {
+    rect: [f64; 4],
+    uvs: [f64; 4],
+    texture_ref: f64,
+    color: Option<[f64; 4]>,
+    fill: Option<[f64; 4]>,
+    stroke: Option<Stroke>,
+}
+
+#[derive(Clone)]
+enum GlyphEntry {
+    Row { offset: usize, rect: [f64; 4] },
+    Ellipsis(EllipsisGlyph),
+}
+
+impl GlyphEntry {
+    fn rect(&self) -> [f64; 4] {
+        match self {
+            GlyphEntry::Row { rect, .. } => *rect,
+            GlyphEntry::Ellipsis(g) => g.rect,
+        }
+    }
+}
+
+fn text_meta_row<'a>(
+    input: &'a PlanInput<'_>,
+    ref_id: u32,
+    kind: u32,
+) -> Result<&'a [u32], PlanError> {
+    let count = input.styles.len() / STYLE_STRIDE_U32;
+    if ref_id == 0 || (ref_id as usize) - 1 >= count {
+        return Err(PlanError::protocol("text-meta-ref-out-of-range"));
+    }
+    let index = (ref_id as usize) - 1;
+    let base = index * STYLE_STRIDE_U32;
+    let row = &input.styles[base..base + STYLE_STRIDE_U32];
+    if row[0] != (TEXT_META_MAGIC | kind) {
+        return Err(PlanError::protocol("text-meta-record-invalid"));
+    }
+    Ok(row)
+}
+
+fn parse_color_words(words: &[u32]) -> Result<[f64; 4], PlanError> {
+    let raw = [
+        f32_bits_to_f64(words[0]),
+        f32_bits_to_f64(words[1]),
+        f32_bits_to_f64(words[2]),
+        f32_bits_to_f64(words[3]),
+    ];
+    if !raw.iter().all(|v| v.is_finite()) {
+        return Err(PlanError::protocol("text-meta-record-invalid"));
+    }
+    Ok([
+        clamp01(raw[0]),
+        clamp01(raw[1]),
+        clamp01(raw[2]),
+        clamp01(raw[3]),
+    ])
+}
+
+fn parse_decoration_record(
+    input: &PlanInput<'_>,
+    ref_id: u32,
+) -> Result<DecorationRecord, PlanError> {
+    let row = text_meta_row(input, ref_id, TEXT_META_KIND_DECORATION)?;
+    let flags = row[1];
+    if flags & !0x3FF != 0 {
+        return Err(PlanError::protocol("text-meta-record-invalid"));
+    }
+    for &word in &row[8..STYLE_STRIDE_U32] {
+        if word != 0 {
+            return Err(PlanError::protocol("text-meta-record-invalid"));
+        }
+    }
+    let lines = flags & 0xF;
+    let style = (flags >> 4) & 0x7;
+    if style > 4 {
+        return Err(PlanError::protocol("text-meta-record-invalid"));
+    }
+    let thickness = if flags & (1 << 7) != 0 {
+        let v = f32_bits_to_f64(row[2]);
+        if !v.is_finite() {
+            return Err(PlanError::protocol("text-meta-record-invalid"));
+        }
+        Some(v)
+    } else {
+        None
+    };
+    let offset = if flags & (1 << 8) != 0 {
+        let v = f32_bits_to_f64(row[3]);
+        if !v.is_finite() {
+            return Err(PlanError::protocol("text-meta-record-invalid"));
+        }
+        Some(v)
+    } else {
+        None
+    };
+    let color = if flags & (1 << 9) != 0 {
+        Some(parse_color_words(&row[4..8])?)
+    } else {
+        None
+    };
+    Ok(DecorationRecord {
+        lines,
+        style,
+        thickness,
+        offset,
+        color,
+    })
+}
+
+fn parse_selection_record(
+    input: &PlanInput<'_>,
+    ref_id: u32,
+) -> Result<SelectionRecord, PlanError> {
+    let row = text_meta_row(input, ref_id, TEXT_META_KIND_SELECTION)?;
+    let flags = row[1];
+    if flags & !0x3 != 0 {
+        return Err(PlanError::protocol("text-meta-record-invalid"));
+    }
+    for &word in &row[10..STYLE_STRIDE_U32] {
+        if word != 0 {
+            return Err(PlanError::protocol("text-meta-record-invalid"));
+        }
+    }
+    let background = if flags & 1 != 0 {
+        Some(parse_color_words(&row[2..6])?)
+    } else {
+        None
+    };
+    let foreground = if flags & 2 != 0 {
+        Some(parse_color_words(&row[6..10])?)
+    } else {
+        None
+    };
+    Ok(SelectionRecord {
+        background,
+        foreground,
+    })
+}
+
+fn parse_ellipsis_record(input: &PlanInput<'_>, ref_id: u32) -> Result<EllipsisRecord, PlanError> {
+    let row = text_meta_row(input, ref_id, TEXT_META_KIND_ELLIPSIS)?;
+    let flags = row[1];
+    if flags & !0x1F != 0 {
+        return Err(PlanError::protocol("ellipsis-record-invalid"));
+    }
+    for &word in &row[26..STYLE_STRIDE_U32] {
+        if word != 0 {
+            return Err(PlanError::protocol("ellipsis-record-invalid"));
+        }
+    }
+    let right_edge = f32_bits_to_f64(row[2]);
+    if !right_edge.is_finite() {
+        return Err(PlanError::protocol("ellipsis-record-invalid"));
+    }
+    let advance_raw = f32_bits_to_f64(row[3]);
+    let advance = if advance_raw.is_finite() && advance_raw > 0.0 {
+        Some(advance_raw)
+    } else {
+        None
+    };
+    let already_ellipsis_last = (flags & 16) != 0;
+    if advance.is_none() && !already_ellipsis_last {
+        return Err(PlanError::protocol("ellipsis-record-invalid"));
+    }
+    let w = f32_bits_to_f64(row[5]);
+    let h = f32_bits_to_f64(row[6]);
+    let uvs = [
+        f32_bits_to_f64(row[7]),
+        f32_bits_to_f64(row[8]),
+        f32_bits_to_f64(row[9]),
+        f32_bits_to_f64(row[10]),
+    ];
+    let texture_ref = f32_bits_to_f64(row[11]);
+    if !(w.is_finite() && w > 0.0 && h.is_finite() && h > 0.0)
+        || !uvs.iter().all(|v| v.is_finite())
+        || !(texture_ref.is_finite() && texture_ref >= 0.0)
+    {
+        return Err(PlanError::protocol("ellipsis-record-invalid"));
+    }
+    let has_y = (flags & 4) != 0;
+    let y_rel = if has_y {
+        let v = f32_bits_to_f64(row[4]);
+        if !v.is_finite() {
+            return Err(PlanError::protocol("ellipsis-record-invalid"));
+        }
+        v
+    } else {
+        0.0
+    };
+    let color = if (flags & 1) != 0 {
+        Some(parse_color_words(&row[12..16])?)
+    } else {
+        None
+    };
+    let stroke = if (flags & 2) != 0 {
+        let width = f32_bits_to_f64(row[16]);
+        let sc = parse_color_words(&row[17..21])?;
+        if !(width.is_finite() && width > 0.0) || !(sc[3] > 0.0) {
+            return Err(PlanError::protocol("ellipsis-record-invalid"));
+        }
+        Some(Stroke { width, color: sc })
+    } else {
+        None
+    };
+    let fill = if (flags & 8) != 0 {
+        Some(parse_color_words(&row[21..25])?)
+    } else {
+        None
+    };
+    let pinned_raw = row[25];
+    let pinned_prefix = if pinned_raw == u32::MAX {
+        None
+    } else {
+        Some(pinned_raw as usize)
+    };
+    Ok(EllipsisRecord {
+        right_edge,
+        advance,
+        already_ellipsis_last,
+        has_y,
+        y_rel,
+        w,
+        h,
+        uvs,
+        texture_ref,
+        color,
+        stroke,
+        fill,
+        pinned_prefix,
+    })
+}
+
+fn parse_text_gradient_record(
+    input: &PlanInput<'_>,
+    ref_id: u32,
+    node_id: i32,
+) -> Result<TextGradientRecord, PlanError> {
+    let row = text_meta_row(input, ref_id, TEXT_META_KIND_TEXT_GRADIENT)?;
+    let flags = row[1];
+    if flags & !0x3 != 0 {
+        return Err(PlanError::protocol("text-gradient-record-invalid"));
+    }
+    if row[13] != 0 {
+        return Err(PlanError::protocol("text-gradient-record-invalid"));
+    }
+    let stop_count = row[12] as usize;
+    if stop_count > TEXT_GRADIENT_MAX_STOPS {
+        return Err(PlanError::Unsupported {
+            feature: crate::FEATURE_TEXT_GRADIENT_STOPS,
+            node: node_id,
+        });
+    }
+    let tail_start = TEXT_GRADIENT_STOP_START + stop_count * TEXT_GRADIENT_STOP_WORDS;
+    for &word in &row[tail_start..STYLE_STRIDE_U32] {
+        if word != 0 {
+            return Err(PlanError::protocol("text-gradient-record-invalid"));
+        }
+    }
+    let frame = [
+        f32_bits_to_f64(row[8]),
+        f32_bits_to_f64(row[9]),
+        f32_bits_to_f64(row[10]),
+        f32_bits_to_f64(row[11]),
+    ];
+    if !frame.iter().all(|v| v.is_finite()) {
+        return Err(PlanError::protocol("text-gradient-record-invalid"));
+    }
+    let opt = |word: usize| -> Option<f64> {
+        let v = f32_bits_to_f64(row[word]);
+        if v.is_finite() {
+            Some(v)
+        } else {
+            None
+        }
+    };
+    let angle_raw = f32_bits_to_f64(row[2]);
+    let angle = if angle_raw.is_finite() { angle_raw } else { 180.0 };
+    let mut stops = Vec::with_capacity(stop_count);
+    for i in 0..stop_count {
+        let base = TEXT_GRADIENT_STOP_START + i * TEXT_GRADIENT_STOP_WORDS;
+        let offset = f32_bits_to_f64(row[base]);
+        let color = [
+            f32_bits_to_f64(row[base + 1]),
+            f32_bits_to_f64(row[base + 2]),
+            f32_bits_to_f64(row[base + 3]),
+            f32_bits_to_f64(row[base + 4]),
+        ];
+        if !offset.is_finite() || !color.iter().all(|v| v.is_finite()) {
+            return Err(PlanError::protocol("text-gradient-record-invalid"));
+        }
+        stops.push(GradientStop {
+            offset,
+            color: [
+                clamp01(color[0]),
+                clamp01(color[1]),
+                clamp01(color[2]),
+                clamp01(color[3]),
+            ],
+        });
+    }
+    Ok(TextGradientRecord {
+        radial: (flags & 2) != 0,
+        repeating: (flags & 1) != 0,
+        angle,
+        radius: opt(3),
+        rx: opt(4),
+        ry: opt(5),
+        center_x: opt(6),
+        center_y: opt(7),
+        frame,
+        stops,
+    })
+}
+
+fn parse_text_paint_record(
+    input: &PlanInput<'_>,
+    ref_id: u32,
+    node_id: i32,
+) -> Result<(Option<SelectionRecord>, Option<TextGradientRecord>), PlanError> {
+    let row = text_meta_row(input, ref_id, TEXT_META_KIND_TEXT_PAINT)?;
+    let flags = row[1];
+    if flags & !0x3 != 0 {
+        return Err(PlanError::protocol("text-meta-record-invalid"));
+    }
+    for &word in &row[4..STYLE_STRIDE_U32] {
+        if word != 0 {
+            return Err(PlanError::protocol("text-meta-record-invalid"));
+        }
+    }
+    let selection = if flags & 1 != 0 {
+        Some(parse_selection_record(input, row[2])?)
+    } else {
+        None
+    };
+    let gradient = if flags & 2 != 0 {
+        let rec = parse_text_gradient_record(input, row[3], node_id)?;
+        if rec.stops.is_empty() {
+            None
+        } else {
+            Some(rec)
+        }
+    } else {
+        None
+    };
+    Ok((selection, gradient))
 }
 
 /// Attach the resolved clip shape to the items emitted by one element / pseudo
@@ -1568,12 +1990,18 @@ impl<'a> Walker<'a> {
                         glyphs_slice,
                         opacity,
                         base_style_color,
+                        style.font_size,
                         node_id,
                         clip_screen_opt,
                         run_extras,
                         matrix,
                         #[cfg(feature = "abi-v2")]
                         &mut self.text_shadows,
+                        &RunNodeMeta {
+                            selection: None,
+                            text_gradient: None,
+                        },
+                        false,
                     )?;
                     let next = run[RUN_NEXT_OFFSET];
                     if next == RUN_ROW_NONE {
@@ -1625,6 +2053,7 @@ impl<'a> Walker<'a> {
             clip_shape: None,
             pseudo: 0,
             placeholder: true,
+            text_meta: 0,
         });
         Ok(())
     }
@@ -1721,6 +2150,7 @@ impl<'a> Walker<'a> {
             clip_shape: None,
             pseudo: 0,
             placeholder: false,
+            text_meta: 0,
         });
     }
 
@@ -1792,6 +2222,7 @@ impl<'a> Walker<'a> {
             clip_shape: None,
             pseudo: 0,
             placeholder: false,
+            text_meta: 0,
         });
     }
 
@@ -1890,6 +2321,7 @@ impl<'a> Walker<'a> {
             clip_shape: None,
             pseudo: 0,
             placeholder: false,
+            text_meta: 0,
         });
     }
 
@@ -1940,6 +2372,7 @@ impl<'a> Walker<'a> {
             clip_shape: None,
             pseudo: 0,
             placeholder: false,
+            text_meta: 0,
         });
     }
 
@@ -2337,6 +2770,16 @@ impl<'a> Walker<'a> {
         let glyph_total = glyphs.len() / GLYPH_STRIDE_U32;
         let clip_screen_opt = clip_screen(&ctx.clip_layout, &input.viewport);
         let node_id = if node.node_id >= 0 { node.node_id } else { -1 };
+        let paint_ref = node.rect_flags >> 8;
+        let (selection_rec, text_gradient_rec) = if paint_ref != 0 {
+            parse_text_paint_record(input, paint_ref, node.node_id)?
+        } else {
+            (None, None)
+        };
+        let node_meta = RunNodeMeta {
+            selection: selection_rec.as_ref(),
+            text_gradient: text_gradient_rec.as_ref(),
+        };
         #[cfg(feature = "abi-v2")]
         let item_start = self.items.len();
         let mut cursor = node.run_row as usize;
@@ -2367,12 +2810,15 @@ impl<'a> Walker<'a> {
                 glyphs_slice,
                 opacity,
                 base_style_color,
+                style.font_size,
                 node_id,
                 &clip_screen_opt,
                 &run_extras,
                 &IDENTITY_MATRIX,
                 #[cfg(feature = "abi-v2")]
                 &mut self.text_shadows,
+                &node_meta,
+                true,
             )?;
             let next = run[RUN_NEXT_OFFSET];
             if next == RUN_ROW_NONE {
@@ -2467,6 +2913,224 @@ fn count_paintable_glyphs(glyphs_slice: &[u32]) -> usize {
     paintable
 }
 
+/// JS `truncateRunGlyphs` descriptor path (M268 S2c): cut the valid glyph
+/// list at `right_edge` (layout space), appending the staged ellipsis glyph
+/// descriptor. Mirrors the JS pen-advance fit rule, the already-present
+/// U+2026 keep-run branch and the optional layout-pinned prefix override.
+fn truncate_run_glyphs(
+    entries: Vec<GlyphEntry>,
+    run_rect: [f64; 4],
+    desc: &EllipsisRecord,
+) -> Result<(Vec<GlyphEntry>, bool), PlanError> {
+    if entries.is_empty() {
+        return Ok((entries, false));
+    }
+    const EPS: f64 = 0.01;
+    let len = entries.len();
+    let anchor = entries[0].rect()[0];
+    let pen_origin_x = run_rect[0];
+    let pen_origin_y = run_rect[1];
+    let pen_right = |count: usize| -> f64 {
+        if count == 0 {
+            return 0.0;
+        }
+        if count < len {
+            return entries[count].rect()[0] - anchor;
+        }
+        let last = entries[len - 1].rect();
+        last[0] + last[2] - anchor
+    };
+    if desc.already_ellipsis_last {
+        match desc.advance {
+            None => return Ok((entries, true)),
+            Some(adv) => {
+                let pen_end = pen_origin_x + pen_right(len - 1) + adv;
+                if pen_end <= desc.right_edge + EPS {
+                    return Ok((entries, true));
+                }
+            }
+        }
+    }
+    let mut overflow = false;
+    for i in 0..len {
+        if pen_origin_x + pen_right(i + 1) > desc.right_edge + EPS {
+            overflow = true;
+            break;
+        }
+    }
+    if !overflow {
+        return Ok((entries, false));
+    }
+    let Some(advance) = desc.advance else {
+        return Err(PlanError::protocol("ellipsis-record-invalid"));
+    };
+    let fits_with = |count: usize| pen_origin_x + pen_right(count) + advance <= desc.right_edge + EPS;
+    if !fits_with(0) {
+        return Ok((Vec::new(), true));
+    }
+    let mut prefix_count = 0usize;
+    for k in 1..=len {
+        if !fits_with(k) {
+            break;
+        }
+        prefix_count = k;
+    }
+    if let Some(pin) = desc.pinned_prefix {
+        if pin > len {
+            return Err(PlanError::protocol("ellipsis-record-invalid"));
+        }
+        if fits_with(pin) {
+            prefix_count = pin;
+        }
+    }
+    let ellipsis_x = anchor + pen_right(prefix_count);
+    let y = if desc.has_y {
+        pen_origin_y + desc.y_rel
+    } else {
+        entries[0].rect()[1]
+    };
+    let appended = EllipsisGlyph {
+        rect: [ellipsis_x, y, desc.w, desc.h],
+        uvs: desc.uvs,
+        texture_ref: desc.texture_ref,
+        color: desc.color,
+        fill: desc.fill,
+        stroke: desc.stroke.clone(),
+    };
+    let mut out: Vec<GlyphEntry> = entries[..prefix_count].to_vec();
+    out.push(GlyphEntry::Ellipsis(appended));
+    Ok((out, true))
+}
+
+/// JS `textDecorationBars` (M268 S2c): layout-space bars
+/// `{ rect: [x, y, w, thickness], line, style }` for one run's painted glyph
+/// rects. Blink paints nothing; auto thickness is `max(1, 5% font size)`;
+/// the baseline sits at 80% of the glyph line height.
+fn decoration_bars(
+    record: &DecorationRecord,
+    glyphs: &[[f64; 4]],
+    font_size: f64,
+) -> Vec<([f64; 4], u32, u32)> {
+    let mut bars: Vec<([f64; 4], u32, u32)> = Vec::new();
+    if record.lines == 0 || glyphs.is_empty() {
+        return bars;
+    }
+    let size_px = if font_size.is_finite() && font_size > 0.0 {
+        font_size
+    } else {
+        16.0
+    };
+    let thickness = match record.thickness {
+        Some(t) if t.is_finite() && t > 0.0 => t,
+        _ => (size_px * 0.05).max(1.0),
+    };
+    if !(thickness > 0.0) || !thickness.is_finite() {
+        return bars;
+    }
+    let style = if record.style <= DECO_STYLE_WAVY {
+        record.style
+    } else {
+        DECO_STYLE_SOLID
+    };
+    let offset = record.offset.filter(|v| v.is_finite());
+    let line_defs: [(u32, u32); 3] = [
+        (1, DECO_LINE_UNDERLINE),
+        (2, DECO_LINE_OVERLINE),
+        (4, DECO_LINE_LINE_THROUGH),
+    ];
+    for (line_bit, line_code) in line_defs {
+        if record.lines & line_bit == 0 {
+            continue;
+        }
+        let mut tops: Vec<f64> = Vec::with_capacity(glyphs.len());
+        for g in glyphs {
+            let line_height = g[3];
+            let ascent = line_height * 0.8;
+            let top = match line_code {
+                DECO_LINE_UNDERLINE => {
+                    g[1] + ascent + offset.unwrap_or(size_px * 0.1)
+                }
+                DECO_LINE_OVERLINE => {
+                    (g[1] + ((line_height - size_px) / 2.0).max(0.0) - offset.unwrap_or(0.0))
+                        .max(g[1])
+                }
+                _ => (g[1] + ascent - size_px * 0.5 + offset.unwrap_or(0.0)).max(g[1]),
+            };
+            tops.push(top);
+        }
+        if style == DECO_STYLE_DOTTED {
+            for (i, g) in glyphs.iter().enumerate() {
+                let mut x = g[0];
+                while x < g[0] + g[2] - 1e-9 {
+                    let w = thickness.min(g[0] + g[2] - x);
+                    bars.push(([x, tops[i], w, thickness], line_code, style));
+                    x += thickness * 2.0;
+                }
+            }
+            continue;
+        }
+        let mut segments: Vec<(f64, f64, f64, f64)> = Vec::new();
+        for (i, g) in glyphs.iter().enumerate() {
+            let top = tops[i];
+            if let Some(seg) = segments.last_mut() {
+                if (seg.2 - top).abs() <= 0.01 && (seg.3 - g[3]).abs() <= 0.01 {
+                    seg.1 = seg.1.max(g[0] + g[2]);
+                    continue;
+                }
+            }
+            segments.push((g[0], g[0] + g[2], top, g[3]));
+        }
+        for seg in segments {
+            let width = seg.1 - seg.0;
+            if !(width > 0.0) {
+                continue;
+            }
+            match style {
+                DECO_STYLE_DASHED => {
+                    let dash = (thickness * 2.0).max(size_px * 0.35);
+                    let mut x = seg.0;
+                    while x < seg.1 - 1e-9 {
+                        bars.push((
+                            [x, seg.2, dash.min(seg.1 - x), thickness],
+                            line_code,
+                            style,
+                        ));
+                        x += dash * 2.0;
+                    }
+                }
+                DECO_STYLE_DOUBLE => {
+                    bars.push(([seg.0, seg.2, width, thickness], line_code, style));
+                    bars.push((
+                        [seg.0, seg.2 + thickness * 2.0, width, thickness],
+                        line_code,
+                        style,
+                    ));
+                }
+                DECO_STYLE_WAVY => {
+                    let wavelength = size_px.max(thickness);
+                    let half = wavelength / 2.0;
+                    let mut x = seg.0;
+                    let mut seg_index = 0usize;
+                    while x < seg.1 - 1e-9 {
+                        let row_y = if seg_index % 2 == 0 {
+                            seg.2
+                        } else {
+                            seg.2 + thickness
+                        };
+                        bars.push(([x, row_y, half.min(seg.1 - x), thickness], line_code, style));
+                        x += half;
+                        seg_index += 1;
+                    }
+                }
+                _ => {
+                    bars.push(([seg.0, seg.2, width, thickness], line_code, style));
+                }
+            }
+        }
+    }
+    bars
+}
+
 /// Emit glyph items for one run row (mirrors one iteration of the JS
 /// `visitTextNode` / `emitPseudoContent` runs loop). Run rect resolution
 /// follows JS `normalizeTextRuns`: an explicit rect (flag bit 2) is
@@ -2474,6 +3138,13 @@ fn count_paintable_glyphs(glyphs_slice: &[u32]) -> usize {
 /// and the supplied fallback rect are fallbacks only when no explicit rect was
 /// supplied. `matrix` is the item matrix (`IDENTITY_MATRIX` for text nodes,
 /// the pseudo local matrix for pseudo content).
+///
+/// M268 S2c: text nodes resolve their per-run decoration (run word 13) and
+/// ellipsis (run word 14) descriptors plus the node-level selection / text
+/// gradient descriptors threaded through `node_meta`; selection highlight BOX
+/// items (role 10) emit before the run's glyphs and decoration BOX items
+/// (role 9) after the painted glyphs. Pseudo content passes `allow_run_meta =
+/// false` (run words 13..15 must be zero).
 #[allow(clippy::too_many_arguments)]
 fn emit_run(
     items: &mut Vec<Item>,
@@ -2483,16 +3154,43 @@ fn emit_run(
     glyphs_slice: &[u32],
     opacity: f64,
     base_style_color: [f64; 4],
+    base_style_font_size: f64,
     node_id: i32,
     clip_screen_opt: &Option<[f64; 4]>,
     extras: &EmitRunExtras<'_>,
     matrix: &Matrix6,
     #[cfg(feature = "abi-v2")] text_shadow_rows: &mut Vec<f32>,
+    node_meta: &RunNodeMeta<'_>,
+    allow_run_meta: bool,
 ) -> Result<(), PlanError> {
+    let deco_ref = run[13];
+    let ellipsis_ref = run[14];
+    let reserved15 = run[15];
+    if !allow_run_meta {
+        if deco_ref != 0 || ellipsis_ref != 0 || reserved15 != 0 {
+            return Err(PlanError::protocol("pseudo-run-meta-invalid"));
+        }
+    } else if reserved15 != 0 {
+        return Err(PlanError::protocol("run-meta-reserved-nonzero"));
+    }
+    let decoration = if allow_run_meta && deco_ref != 0 {
+        Some(parse_decoration_record(input, deco_ref)?)
+    } else {
+        None
+    };
+    let ellipsis = if allow_run_meta && ellipsis_ref != 0 {
+        Some(parse_ellipsis_record(input, ellipsis_ref)?)
+    } else {
+        None
+    };
+
     let run_flags = run[6];
     let Some(run_rect) = resolve_run_rect(run, glyphs_slice, fallback_rect)? else {
         return Ok(());
     };
+    if ellipsis.is_some() && (run_flags & RUN_FLAG_HAS_RECT) == 0 {
+        return Err(PlanError::protocol("ellipsis-run-rect-missing"));
+    }
     let run_screen = to_screen_rect(&run_rect, &input.viewport);
     if !rect_intersects_clip(&run_screen, clip_screen_opt) {
         return Ok(());
@@ -2518,6 +3216,7 @@ fn emit_run(
 
     let valid_rect = |r: &[f64; 4]| r.iter().all(|v| v.is_finite()) && r[2] > 0.0 && r[3] > 0.0;
     let glyph_count = glyphs_slice.len() / GLYPH_STRIDE_U32;
+    let mut entries: Vec<GlyphEntry> = Vec::with_capacity(glyph_count + 1);
     for g in 0..glyph_count {
         let gbase = g * GLYPH_STRIDE_U32;
         let grow = &glyphs_slice[gbase..gbase + GLYPH_STRIDE_U32];
@@ -2530,81 +3229,296 @@ fn emit_run(
         if !valid_rect(&glyph_rect) {
             continue;
         }
-        let glyph_screen = to_screen_rect(&glyph_rect, &input.viewport);
+        entries.push(GlyphEntry::Row {
+            offset: gbase,
+            rect: glyph_rect,
+        });
+    }
+    let mut truncated = false;
+    if let Some(desc) = ellipsis.as_ref() {
+        if !entries.is_empty() {
+            let (surviving, cut) = truncate_run_glyphs(entries, run_rect, desc)?;
+            entries = surviving;
+            truncated = cut;
+        }
+    }
+    if entries.is_empty() {
+        return Ok(());
+    }
+
+    // M871 selection: flags resolve over the surviving (post-truncation) glyph
+    // list; consecutive selected glyphs on the same baseline merge into one
+    // highlight segment emitted before the run's glyphs.
+    let (selection_bg, selection_fg) = match node_meta.selection {
+        Some(rec) => {
+            if rec.background.is_none() && rec.foreground.is_none() {
+                (None, None)
+            } else {
+                (
+                    Some(rec.background.unwrap_or(DEFAULT_SELECTION_BG)),
+                    rec.foreground,
+                )
+            }
+        }
+        None => (Some(DEFAULT_SELECTION_BG), None),
+    };
+    let mut sel_segments: Vec<(f64, f64, f64, f64, usize)> = Vec::new();
+    let mut any_selected = false;
+    for (i, entry) in entries.iter().enumerate() {
+        let selected = match entry {
+            GlyphEntry::Row { offset, .. } => {
+                let glyph_flags = glyphs_slice[*offset + 12];
+                if glyph_flags & !0x7 != 0 {
+                    return Err(PlanError::protocol("glyph-flags-invalid"));
+                }
+                (glyph_flags & 4) != 0
+            }
+            GlyphEntry::Ellipsis(_) => false,
+        };
+        if !selected {
+            continue;
+        }
+        any_selected = true;
+        let r = entry.rect();
+        if let Some(last) = sel_segments.last_mut() {
+            if last.4 + 1 == i
+                && (last.2 - r[1]).abs() <= 0.01
+                && (last.3 - r[3]).abs() <= 0.01
+            {
+                last.0 = last.0.min(r[0]);
+                last.1 = last.1.max(r[0] + r[2]);
+                last.4 = i;
+                continue;
+            }
+        }
+        sel_segments.push((r[0], r[0] + r[2], r[1], r[3], i));
+    }
+    if any_selected {
+        if let Some(bg) = selection_bg {
+            let mut bg_color = [
+                clamp01(bg[0]),
+                clamp01(bg[1]),
+                clamp01(bg[2]),
+                clamp01(bg[3]),
+            ];
+            bg_color[3] = clamp01(bg_color[3] * opacity);
+            if bg_color[3] > 0.0 {
+                for (x0, x1, y, h, _) in &sel_segments {
+                    let screen = to_screen_rect(&[*x0, *y, x1 - x0, *h], &input.viewport);
+                    if !rect_intersects_clip(&screen, clip_screen_opt) {
+                        continue;
+                    }
+                    items.push(Item {
+                        kind: KIND_BOX,
+                        role: ROLE_CODE_SELECTION,
+                        node_id,
+                        rect: screen,
+                        matrix: *matrix,
+                        transform_origin: None,
+                        radius: [0.0; 4],
+                        radius_y: None,
+                        color: bg_color,
+                        border_color: crate::TRANSPARENT,
+                        border_width: 0.0,
+                        clip_rect: *clip_screen_opt,
+                        texture_ref: None,
+                        tex_or_atlas_page: 0.0,
+                        glyph_uvs: None,
+                        uv_rect: None,
+                        aux_handle: -1.0,
+                        flags: 0,
+                        opacity,
+                        extra: [0.0; 4],
+                        border_widths: None,
+                        a_extra: None,
+                        border_style: None,
+                        text_stroke: None,
+                        #[cfg(feature = "abi-v2")]
+                        clip_shape: None,
+                        pseudo: 0,
+                        placeholder: false,
+                        text_meta: TEXT_META_SELECTION,
+                    });
+                }
+            }
+        }
+    }
+
+    let text_gradient_model: Option<NormalizedGradient> = node_meta.text_gradient.map(|tg| {
+        NormalizedGradient {
+            kind: if tg.radial {
+                GradientKind::Radial
+            } else {
+                GradientKind::Linear
+            },
+            stops: tg.stops.clone(),
+            angle: tg.angle,
+            descriptor: None,
+            radius: tg.radius,
+            rx: tg.rx,
+            ry: tg.ry,
+            center_x: tg.center_x,
+            center_y: tg.center_y,
+            repeating: tg.repeating,
+        }
+    });
+
+    let mut painted_layout: Vec<[f64; 4]> = Vec::new();
+    for entry in &entries {
+        let layout_rect = entry.rect();
+        let glyph_screen = to_screen_rect(&layout_rect, &input.viewport);
         if !rect_intersects_clip(&glyph_screen, clip_screen_opt) {
             continue;
         }
-        let glyph_flags = grow[12];
-        let glyph_color_raw = [
-            f32_bits_to_f64(grow[8]),
-            f32_bits_to_f64(grow[9]),
-            f32_bits_to_f64(grow[10]),
-            f32_bits_to_f64(grow[11]),
-        ];
-        let base = if let Some(fill) = extras.text_fill {
-            clamp_color4(fill)
-        } else if (glyph_flags & GLYPH_FLAG_HAS_COLOR) != 0
-            && glyph_color_raw.iter().all(|v| v.is_finite())
-        {
-            clamp_color4(glyph_color_raw)
+        let (uvs, texture_ref, color_opt, fill_opt, stroke_opt, stroke_no_fallback, selected) =
+            match entry {
+                GlyphEntry::Row { offset, .. } => {
+                    let grow = &glyphs_slice[*offset..*offset + GLYPH_STRIDE_U32];
+                    let glyph_flags = grow[12];
+                    let glyph_color_raw = [
+                        f32_bits_to_f64(grow[8]),
+                        f32_bits_to_f64(grow[9]),
+                        f32_bits_to_f64(grow[10]),
+                        f32_bits_to_f64(grow[11]),
+                    ];
+                    let color_opt = if (glyph_flags & GLYPH_FLAG_HAS_COLOR) != 0
+                        && glyph_color_raw.iter().all(|v| v.is_finite())
+                    {
+                        Some(clamp_color4(glyph_color_raw))
+                    } else {
+                        None
+                    };
+                    let texture_ref = if (glyph_flags & GLYPH_FLAG_HAS_TEXTURE) != 0 {
+                        f32_bits_to_f64(grow[13])
+                    } else if let Some(t) = run_texture {
+                        t
+                    } else {
+                        0.0
+                    };
+                    let uvs_raw = [
+                        f32_bits_to_f64(grow[4]),
+                        f32_bits_to_f64(grow[5]),
+                        f32_bits_to_f64(grow[6]),
+                        f32_bits_to_f64(grow[7]),
+                    ];
+                    let uvs = if uvs_raw.iter().all(|v| v.is_finite()) {
+                        uvs_raw
+                    } else {
+                        DEFAULT_UV
+                    };
+                    let stroke_width = f32_bits_to_f64(grow[14]);
+                    let stroke_color_raw = [
+                        f32_bits_to_f64(grow[15]),
+                        f32_bits_to_f64(grow[16]),
+                        f32_bits_to_f64(grow[17]),
+                        f32_bits_to_f64(grow[18]),
+                    ];
+                    let glyph_stroke = if stroke_width.is_finite()
+                        && stroke_width > 0.0
+                        && stroke_color_raw.iter().all(|v| v.is_finite())
+                    {
+                        let mut sc = [
+                            clamp01(stroke_color_raw[0]),
+                            clamp01(stroke_color_raw[1]),
+                            clamp01(stroke_color_raw[2]),
+                            clamp01(stroke_color_raw[3]),
+                        ];
+                        sc[3] = clamp01(sc[3] * opacity);
+                        if sc[3] > 0.0 {
+                            Some(Stroke {
+                                width: stroke_width,
+                                color: sc,
+                            })
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    (
+                        uvs,
+                        texture_ref,
+                        color_opt,
+                        None,
+                        glyph_stroke,
+                        false,
+                        (glyph_flags & 4) != 0,
+                    )
+                }
+                GlyphEntry::Ellipsis(g) => {
+                    let stroke_scaled = g.stroke.as_ref().map(|s| {
+                        let mut sc = [
+                            clamp01(s.color[0]),
+                            clamp01(s.color[1]),
+                            clamp01(s.color[2]),
+                            clamp01(s.color[3]),
+                        ];
+                        sc[3] = clamp01(sc[3] * opacity);
+                        Stroke {
+                            width: s.width,
+                            color: sc,
+                        }
+                    });
+                    let (stroke_opt, no_fallback) = match stroke_scaled {
+                        Some(s) if s.color[3] > 0.0 => (Some(s), true),
+                        Some(_) => (None, true),
+                        None => (None, false),
+                    };
+                    (
+                        g.uvs,
+                        g.texture_ref,
+                        g.color,
+                        g.fill,
+                        stroke_opt,
+                        no_fallback,
+                        false,
+                    )
+                }
+            };
+
+        let fill = fill_opt.or(extras.text_fill);
+        let gradient_fill = fill.is_none() && text_gradient_model.is_some();
+        let grad_color = if gradient_fill {
+            let model = text_gradient_model.as_ref().unwrap();
+            let tg = node_meta.text_gradient.unwrap();
+            Some(gradient_color_at_frame_position(
+                model,
+                None,
+                &tg.frame,
+                layout_rect[0] + layout_rect[2] / 2.0,
+                layout_rect[1] + layout_rect[3] / 2.0,
+            ))
+        } else {
+            None
+        };
+        let base = if let Some(f) = fill {
+            [clamp01(f[0]), clamp01(f[1]), clamp01(f[2]), clamp01(f[3])]
+        } else if let Some(gc) = grad_color {
+            [clamp01(gc[0]), clamp01(gc[1]), clamp01(gc[2]), clamp01(gc[3])]
+        } else if let Some(c) = color_opt {
+            c
         } else {
             base_color
         };
         let mut color = base;
+        if selected {
+            if let Some(fg) = selection_fg {
+                if fill.is_none() {
+                    color = [
+                        clamp01(fg[0]),
+                        clamp01(fg[1]),
+                        clamp01(fg[2]),
+                        clamp01(fg[3]),
+                    ];
+                }
+            }
+        }
         color[3] = clamp01(color[3] * opacity);
 
-        let texture_ref = if (glyph_flags & GLYPH_FLAG_HAS_TEXTURE) != 0 {
-            f32_bits_to_f64(grow[13])
-        } else if let Some(t) = run_texture {
-            t
-        } else {
-            0.0
-        };
         let tex_page = exact_int(texture_ref, 0.0).max(0.0);
-
-        let uvs_raw = [
-            f32_bits_to_f64(grow[4]),
-            f32_bits_to_f64(grow[5]),
-            f32_bits_to_f64(grow[6]),
-            f32_bits_to_f64(grow[7]),
-        ];
-        let uvs = if uvs_raw.iter().all(|v| v.is_finite()) {
-            uvs_raw
-        } else {
-            DEFAULT_UV
-        };
-
-        let stroke_width = f32_bits_to_f64(grow[14]);
-        let stroke_color_raw = [
-            f32_bits_to_f64(grow[15]),
-            f32_bits_to_f64(grow[16]),
-            f32_bits_to_f64(grow[17]),
-            f32_bits_to_f64(grow[18]),
-        ];
-        let glyph_stroke = if stroke_width.is_finite()
-            && stroke_width > 0.0
-            && stroke_color_raw.iter().all(|v| v.is_finite())
-        {
-            let mut sc = [
-                clamp01(stroke_color_raw[0]),
-                clamp01(stroke_color_raw[1]),
-                clamp01(stroke_color_raw[2]),
-                clamp01(stroke_color_raw[3]),
-            ];
-            sc[3] = clamp01(sc[3] * opacity);
-            if sc[3] > 0.0 {
-                Some(Stroke {
-                    width: stroke_width,
-                    color: sc,
-                })
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-        let text_stroke = match glyph_stroke {
+        let text_stroke = match stroke_opt {
             Some(stroke) => Some(stroke),
+            None if stroke_no_fallback => None,
             None => match extras.text_stroke.as_ref() {
                 Some(stroke)
                     if stroke.width.is_finite()
@@ -2625,6 +3539,16 @@ fn emit_run(
                 _ => None,
             },
         };
+        let mut text_meta = 0u32;
+        if selected {
+            text_meta |= TEXT_META_SELECTED;
+        }
+        if truncated {
+            text_meta |= TEXT_META_ELLIPSIS;
+        }
+        if gradient_fill {
+            text_meta |= TEXT_META_TEXT_GRADIENT;
+        }
 
         items.push(Item {
             kind: KIND_GLYPH,
@@ -2658,7 +3582,9 @@ fn emit_run(
             clip_shape: None,
             pseudo: 0,
             placeholder: false,
+            text_meta,
         });
+        painted_layout.push(layout_rect);
         #[cfg(feature = "abi-v2")]
         if !extras.text_shadow.is_empty() {
             let item_index = (items.len() - 1) as f64;
@@ -2677,6 +3603,72 @@ fn emit_run(
                     ] {
                         text_shadow_rows.push(out_f32(value));
                     }
+                }
+            }
+        }
+    }
+
+    if let Some(deco) = decoration.as_ref() {
+        if !painted_layout.is_empty() {
+            let base = match deco.color {
+                Some(c) => [clamp01(c[0]), clamp01(c[1]), clamp01(c[2]), clamp01(c[3])],
+                None => base_style_color,
+            };
+            let mut base_color = base;
+            base_color[3] = clamp01(base_color[3] * opacity);
+            if base_color[3] > 0.0 {
+                for (bar_rect, line_code, style_code) in
+                    decoration_bars(deco, &painted_layout, base_style_font_size)
+                {
+                    let mut screen = to_screen_rect(&bar_rect, &input.viewport);
+                    if !rect_intersects_clip(&screen, clip_screen_opt) {
+                        continue;
+                    }
+                    if let Some(clip) = clip_screen_opt {
+                        if clip[2] > 0.0 && clip[3] > 0.0 {
+                            let left = screen[0].max(clip[0]);
+                            let right = (screen[0] + screen[2]).min(clip[0] + clip[2]);
+                            let top = screen[1].max(clip[1]);
+                            let bottom = (screen[1] + screen[3]).min(clip[1] + clip[3]);
+                            if !(right > left && bottom > top) {
+                                continue;
+                            }
+                            screen = [left, top, right - left, bottom - top];
+                        }
+                    }
+                    items.push(Item {
+                        kind: KIND_BOX,
+                        role: ROLE_CODE_TEXT_DECORATION,
+                        node_id,
+                        rect: screen,
+                        matrix: *matrix,
+                        transform_origin: None,
+                        radius: [0.0; 4],
+                        radius_y: None,
+                        color: base_color,
+                        border_color: crate::TRANSPARENT,
+                        border_width: 0.0,
+                        clip_rect: *clip_screen_opt,
+                        texture_ref: None,
+                        tex_or_atlas_page: 0.0,
+                        glyph_uvs: None,
+                        uv_rect: None,
+                        aux_handle: -1.0,
+                        flags: 0,
+                        opacity,
+                        extra: [0.0; 4],
+                        border_widths: None,
+                        a_extra: None,
+                        border_style: None,
+                        text_stroke: None,
+                        #[cfg(feature = "abi-v2")]
+                        clip_shape: None,
+                        pseudo: 0,
+                        placeholder: false,
+                        text_meta: TEXT_META_DECORATION
+                            | (line_code << TEXT_META_DECO_LINE_SHIFT)
+                            | (style_code << TEXT_META_DECO_STYLE_SHIFT),
+                    });
                 }
             }
         }
@@ -2820,6 +3812,15 @@ fn build_plan_inner<'a>(
                 return Err(PlanError::protocol("pseudo-node-has-children"));
             }
             continue;
+        }
+        if row.kind == NODE_KIND_TEXT {
+            if row.rect_flags & 0xFE != 0 {
+                return Err(PlanError::protocol("text-node-flags-invalid"));
+            }
+            let paint_ref = row.rect_flags >> 8;
+            if paint_ref != 0 && paint_ref as usize > style_count {
+                return Err(PlanError::protocol("text-meta-ref-out-of-range"));
+            }
         }
         let start = row.child_start as u64;
         let end = start + row.child_count as u64;
@@ -3064,6 +4065,7 @@ pub fn write_item_row(item: &Item, out: &mut Vec<f32>) {
     }
     set(ITEM_OFF_PSEUDO, item.pseudo as f64);
     set(ITEM_OFF_PLACEHOLDER, if item.placeholder { 1.0 } else { 0.0 });
+    set(ITEM_OFF_TEXT_META, item.text_meta as f64);
 }
 
 /// Serialize one item's transform row into the per-item matrix output table

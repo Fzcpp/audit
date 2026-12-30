@@ -523,7 +523,11 @@ record or the already-resolved pure-translation matrix, and set
   borderWidths present+4, aExtra present+4, borderStyle present+code,
   textStroke present+width+color(4), radiusY present+4; word 68 pseudo code
   (0 non-pseudo, 1 `::before`, 2 `::after`), word 69 pseudo-content
-  placeholder marker (1 = placeholder BOX role 8), words 70..71 reserved 0.
+  placeholder marker (1 = placeholder BOX role 8), word 70 S2c text
+  metadata bitfield (M268; see "S2c" below; 0 for non-S2c items), word 71
+  reserved 0. Role codes: 1 background, 2 border, 3 glyph, 4 gradient, 5
+  shadow, 6 backdrop-blur, 7 filter, 8 pseudo-content, 9 text-decoration, 10
+  selection.
   The item transform matrix/origin is stored in the separate item matrix table
   below (the 72-float item row itself stays unchanged from v2).
 - `air_render_item_matrices_ptr(h)` — per-item transform table, f32, stride
@@ -598,13 +602,14 @@ slice; they are listed so no caller mistakes the prototype for full parity:
   table outside the `abi-v2` slice (legacy inputs carry no clip-shape rows so
   word 111 keeps its pre-slice feature 4 failure; under `abi-v2` table 3
   clipShapes resolve into the clip table — see Consumption; rectangular clips
-  remain per-instance `aClipRect` like JS), selection highlights, text decorations, ellipsis, text
-  fill / background-clip:text, text gradients, style-level
-  `-webkit-text-stroke` (only glyph row strokes are supported),
-  animations/transitions sampling, ellipsis. Pseudo elements are supported as
-  the M258 slice below; pseudo content decoration / selection /
-  background-clip:text gradient and the placeholder text string stay
-  fail-closed or adapter-side.
+  remain per-instance `aClipRect` like JS), style-level
+  `-webkit-text-stroke` (only glyph row strokes / textExtras word 117 are
+  supported), animations/transitions sampling. Text decoration / selection /
+  ellipsis / background-clip:text gradient fill are supported as the M268 S2c
+  slice below (text metadata descriptor rows); pseudo content decoration /
+  selection / background-clip:text gradient (features 25..27) and the
+  placeholder text string stay fail-closed or adapter-side, and run / glyph
+  level overrides of those channels remain adapter-pre-scan or fail-closed.
 - **Style inputs**: percent/em/rem/etc. border widths (fail closed with
   feature 13), percentage/raw border radius (numeric px only), `visibility:
   hidden/collapse` (feature 15), SideRef tables 115, 116, 118, 119 (features
@@ -628,19 +633,20 @@ slice; they are listed so no caller mistakes the prototype for full parity:
   backdrop blur RSS. textExtras rows (word 117 = row id + 1) supply the
   style-level glyph stroke/fill fallback.
 - **Text**: text-only runs without glyphs emit nothing; run text string is not
-  carried by the item row (the adapter owns it); `textDecorations`,
-  `selectionHighlights` mirrors are not produced (`textRuns` is reconstructible
-  from the staged runs + GLYPH item stream, see S2a); inherited style-level
+  carried by the item row (the adapter owns it); `textRuns` is reconstructible
+  from the staged runs + GLYPH item stream (see S2a); inherited style-level
   text stroke and run-level stroke are not modelled (only per-glyph stroke row
   field); a text node's own style row with `display:none` does not prune the
   text (JS `visitTextNode` never checks display on text nodes — pruning
   happens on the element ancestor). Multi-run text nodes are carried as a
-  `next_run` chain of run rows; fields with no row slot (run text, run
-  textStroke, run decorations, selection, ellipsis) remain outside the slice.
-  Pseudo content shares the same run/glyph rows; the placeholder `text`
-  string, glyph `text`, pseudo textDecoration / selectionStyle / textGradient
-  fields and per-glyph/run text-shadow overrides are not carried in the
-  72-float item row (see the Pseudo elements section).
+  `next_run` chain of run rows; text decoration / selection / ellipsis /
+  background-clip:text gradient fill are supported through the S2c descriptor
+  rows below; run text, run textStroke / textFillColor, glyph-level
+  decoration / text-gradient overrides remain outside the slice (adapter
+  pre-scan). Pseudo content shares the same run/glyph rows; the placeholder
+  `text` string, glyph `text`, pseudo textDecoration / selectionStyle /
+  textGradient fields and per-glyph/run text-shadow overrides are not carried
+  in the 72-float item row (see the Pseudo elements section).
 - **Mirrors/metadata**: `boxes`, `textRuns`, `backdropBlurs`, `filters` and
   `texturePages` are not separate output tables; they are reconstructed from
   the item rows, clip table, text-shadow table and staged run/glyph rows by
@@ -1785,3 +1791,237 @@ imports, 55 exports (52 functions); `abi-v3` 296,149 B, sha256
 imports, 58 exports (55 functions). Core rebuild (`crates/audit-core`
 `abi-v3` / `dist-v3`) follows after the S5 missions, out of this mission's
 scope.
+
+
+## S2c — text decoration / selection / ellipsis / text gradient (M268, default + abi-v2 + abi-v3 surface unchanged)
+
+M268 adds the S2c text paint slice. No export is added and no row stride
+changes: the feature-off artifact stays 43 functions / 46 exports, `abi-v2`
+52/55 and `abi-v3` 55/58; the 44-float instance contract and item row stride
+(72 f32) are unchanged. The slice works identically in the feature-off,
+`abi-v2` and `abi-v3` builds (descriptor rows are plain style-table input).
+
+### Staged input contract
+
+The 128-word StyleRecord v2 row has no decoration / selection / ellipsis /
+text-gradient slots, so S2c stages compact **text metadata descriptor rows**
+appended to the styles input table (stride 128 u32 words, same table as
+StyleRecords; a descriptor row is never referenced by a node `style_row`).
+Row word 0 is `TEXT_META_MAGIC | kind` (`TEXT_META_MAGIC = 0x53430000`; kind
+1 decoration, 2 selection, 3 ellipsis, 4 text gradient, 5 text paint).
+Descriptor rows are referenced by 1-based style-row id; 0 = none:
+
+- **Text node `rect_flags` (node row word 7)**: bit 0 stays `has_rect`, bits
+  1..7 must be zero (`text-node-flags-invalid`), bits 8..31 carry the 1-based
+  TEXT_PAINT descriptor id (`rect_flags >> 8`; 0 = none). A ref outside the
+  styles table (or a magic/kind mismatch) fails closed as
+  `text-meta-ref-out-of-range` / `text-meta-record-invalid`.
+- **Run row word 13**: 1-based DECORATION descriptor id (0 = none).
+- **Run row word 14**: 1-based ELLIPSIS descriptor id (0 = none).
+- **Run row word 15**: reserved zero (`run-meta-reserved-nonzero`). Pseudo
+  content runs (`allow_run_meta = false`) must keep run words 13..15 zero
+  (`pseudo-run-meta-invalid`); pseudo decoration / selection / text gradient
+  stay fail-closed with feature codes 25..27.
+- **Glyph row flags word 12**: bit 2 (`GLYPH_FLAG_SELECTED = 4`) marks a
+  selected glyph; flags bits 3..31 must be zero (`glyph-flags-invalid`).
+- Descriptor refs must point at rows of the expected kind; malformed rows
+  (unknown flags, reserved words non-zero, non-finite required floats) fail
+  closed with the kind-specific protocol code
+  (`text-meta-record-invalid`, `ellipsis-record-invalid`,
+  `text-gradient-record-invalid`).
+
+Descriptor row layouts (u32 words; float payloads are IEEE-754 f32 bits):
+
+- **kind 1 DECORATION** — `[0] magic|1, [1] flags, [2] thickness f32,
+  [3] offset f32, [4..7] color RGBA, [8..127] reserved 0`. Flags: bits 0..3
+  lines (`1 underline, 2 overline, 4 line-through, 8 blink`; blink paints
+  nothing like JS), bits 4..6 style (`0 solid, 1 double, 2 dotted, 3 dashed,
+  4 wavy`; > 4 fails), bit 7 thickness present (finite; `<= 0`/absent = auto
+  `max(1, 5% font size)`), bit 8 offset present (finite, may be negative),
+  bit 9 color present (absent = style color, JS currentColor `originColor`).
+  The geometry mirrors JS `textDecorationBars`: baseline at 0.8 * glyph line
+  height, auto underline offset 0.1em, overline/line-through max(y, ...)
+  clamps, dotted per-glyph bars step `thickness * 2`, segment merging across
+  consecutive glyphs on the same baseline (`|dy|, |dh| <= 0.01`), dashed
+  `dash = max(thickness * 2, 0.35 * size)`, double at `y` and `y + 2 *
+  thickness`, wavy half-wavelength zigzag `max(size, thickness) / 2`.
+  `font-size` is read from StyleRecord words 75/76 (kind 0 unset / non-finite
+  -> 16 px, kind > 1 -> feature 14).
+- **kind 2 SELECTION** — `[0] magic|2, [1] flags, [2..5] background RGBA,
+  [6..9] foreground RGBA, [10..127] reserved 0`. Flags: bit 0 background
+  present (absent -> platform default `[0.2, 0.45, 0.85, 0.45]`), bit 1
+  foreground present (declared `::selection` color recolors selected glyphs
+  when no solid text fill applies). A declared descriptor with both channels
+  absent suppresses highlights while selected glyph items still carry the
+  selected marker (JS `cloneSelectionStyle` null record behavior).
+- **kind 3 ELLIPSIS** — `[0] magic|3, [1] flags, [2] rightEdge f32,
+  [3] advance f32, [4] yRel f32, [5] w f32, [6] h f32, [7..10] uvs,
+  [11] textureRef f32, [12..15] color RGBA, [16] strokeWidth f32,
+  [17..20] strokeColor RGBA, [21..24] fill RGBA, [25] pinned prefix u32
+  (0xffffffff = none), [26..127] reserved 0`. Flags: bit 0 color, bit 1
+  stroke (width > 0, clamped alpha > 0), bit 2 yRel, bit 3 fill
+  (textFillColor), bit 4 last-glyph-already-U+2026. `advance` must be finite
+  > 0 unless bit 4 is set; `rightEdge` finite; w/h > 0, uvs finite,
+  textureRef finite >= 0 (else `ellipsis-record-invalid`). Truncation mirrors
+  JS `truncateRunGlyphs` (descriptor path): pen positions from glyph cell x
+  deltas, overflow test `penOriginX + penRight(i+1) > rightEdge + 0.01`,
+  already-present keep-run branch (`penEnd <= edge + 0.01` or missing advance
+  -> run kept, `truncated = true`), nothing-fits branch (advance alone past
+  the edge -> run paints nothing), prefix fit `penRight(k) + advance <=
+  rightEdge + 0.01`, optional pinned prefix override (when it fits), appended
+  ellipsis glyph rect `x = anchor + penRight(prefixCount)`, `y = runRect.y +
+  yRel` when bit 2 else first glyph y, `w/h` from the descriptor. The
+  adapter resolves the descriptor from the provider U+2026 probe or the JS
+  legacy UV proxy; the kernel only implements the descriptor path. Ellipsis
+  requires run flag bit 2 (`has_rect`) with a positive rect
+  (`ellipsis-run-rect-missing` otherwise); an ancestor clip edge intersection
+  is not representable and fails closed at the adapter (`ellipsis-clip`).
+- **kind 4 TEXT GRADIENT** — `[0] magic|4, [1] flags, [2] angle f32,
+  [3] radius f32, [4] rx f32, [5] ry f32, [6] centerX f32, [7] centerY f32,
+  [8..11] frame x,y,w,h f32, [12] stopCount, [13] reserved 0, stops from
+  word 14: 5 words each `[offset f32, r,g,b,a f32]`, tail reserved 0`.
+  Flags: bit 0 repeating, bit 1 radial; non-finite optional geometry words
+  encode "absent" (NaN). `stopCount > 22` (`TEXT_GRADIENT_MAX_STOPS`) fails
+  closed as **feature 29** (`FEATURE_TEXT_GRADIENT_STOPS`, node id); 0 stops
+  = no gradient. Stops are already resolved (the adapter applies the JS
+  repeated/regular offset resolution). Per emitted glyph the kernel samples
+  `gradientColorAtFramePosition` with the linear axis-aligned sin/cos formula
+  or default radial geometry `radial_geometry_of(gradient, frame)` at the
+  glyph layout-rect center and uses that color when no solid text fill wins.
+- **kind 5 TEXT PAINT** — `[0] magic|5, [1] flags, [2] selection ref,
+  [3] gradient ref, [4..127] reserved 0`. Flags: bit 0 selection descriptor
+  present, bit 1 text gradient descriptor present. Referenced only from the
+  text node `rect_flags >> 8`.
+
+### Semantics / emission order
+
+Per run, in item order: (1) selection highlight BOX items (role 10) for the
+merged selected glyph segments over the surviving post-truncation glyph list
+(consecutive selected glyphs on the same baseline, `|dy|,|dh| <= 0.01`, merged
+into `[min x, max(x+w), y, h]`); (2) GLYPH items (role 3); (3) decoration BOX
+items (role 9) computed over the painted glyph layout rects after glyphs
+(JS `emitTextDecorationBars` ordering). Selection item color is the selection
+background with `alpha = clamp01(a * opacity)` (skipped when alpha <= 0);
+selected glyph items recolor to the selection foreground (when present and no
+solid text fill) after gradient sampling. Decoration bar rects are converted
+to screen px, culled against the active clip and intersected with a positive
+clip rect exactly like JS; bar color is the decoration color (or style color)
+with alpha scaled by opacity, skipped when alpha <= 0. Every emitted glyph
+item of a truncated run carries the ellipsis marker; the appended ellipsis
+quad is never selected and takes its color / fill / stroke from the
+descriptor (stroke alpha scaled by opacity; a descriptor stroke with alpha
+<= 0 suppresses the stroke without falling back to the inherited style
+stroke).
+
+### Item row word 70 text metadata bitfield
+
+`ITEM_OFF_TEXT_META = 70` (f32-exact integer bitmask; word 71 stays reserved
+0): bit 0 selected glyph (`TEXT_META_SELECTED`), bit 1 ellipsis glyph
+(`TEXT_META_ELLIPSIS`, set on every glyph item of a truncated run), bit 2
+text-gradient fill sampled (`TEXT_META_TEXT_GRADIENT`), bit 3 decoration item
+(`TEXT_META_DECORATION`), bit 4 selection highlight item
+(`TEXT_META_SELECTION`), bits 5..7 decoration line code (1 underline,
+2 overline, 3 line-through), bits 8..10 decoration style code (0 solid,
+1 double, 2 dotted, 3 dashed, 4 wavy), bits 11..31 reserved zero. Role codes
+9 (`text-decoration`) and 10 (`selection`) are ordinary BOX-kind items for
+instance packing / batch grouping / draw map (both stay in the draw map; no
+marker exclusion). Glyph gradient fill does **not** change the packed
+instance flags — matching JS `packRenderPlan` (item color carries the sampled
+color, `item.flags` stays 0 for the plan item; the renderer/`batch.mjs`
+repack derives `GLYPH_GRADIENT_FILL` from the reattached `item.textGradient`).
+The kernel gradient table is not interned for text gradients (JS
+`buildRenderPlan` interns stops only for gradient items/layers).
+
+### Adapter mapping (`src/air-runtime/render-plan-core.mjs`)
+
+- Staging: element/text styles inherit decoration (nearest declared record,
+  `currentColor` resolved to the originating style color), `::selection`
+  record (nearest declared) and the element-published `background-clip: text`
+  gradient frame (`{normalized, frame}` from an explicit `textGradient`
+  object) through the walk; the text node stages the TEXT_PAINT row (selection
+  + gradient refs), per-run DECORATION rows (run-level `textDecoration`
+  overrides supported through `normalizeTextDecoration`) and ELLIPSIS rows
+  (layout `ellipsis: true` + nowrap effective `white-space`; edge = `contentX
+  + contentW` or `rect.x + rect.w`; provider probe / legacy proxy / already
+  present / pin prefix resolved mirroring JS) plus per-glyph selected flags
+  (`selectionFlagsForRun` semantics: glyph flags, run/node ranges and scalar
+  flags).
+- Decode: item rows decode `textMeta`/`textMeta2` and role names
+  `text-decoration` / `selection`; glyph items reattach `selected`,
+  `ellipsis` and `textGradient` (cloned normalized gradient object),
+  decoration items reattach `textDecoration: {line, style, color, thickness,
+  offset}`, selection items reattach `selectionStyle: {backgroundColor,
+  color}`; the `plan.textDecorations` (`{nodeId, itemIndex, line, style,
+  rect, color, thickness}`, `pseudo` when applicable) and
+  `plan.selectionHighlights` (`{nodeId, itemIndex, rect, color,
+  backgroundColor, foregroundColor?}`) mirrors are materialized and remapped
+  into the draw plan like `boxes`. Truncated `textRuns` rows are recovered
+  from the kernel ellipsis markers when no glyph of the run is clipped
+  (documented approximation: `glyphCount` = matched ellipsis-flagged items,
+  text = prefix + U+2026).
+- Adapter pre-scan fail-closed boundaries (`STAGING_UNSUPPORTED_TEXT`):
+  `background-clip-text-layers` (backgroundLayers source),
+  `background-clip-text-gradient-ref` (legacy gradient ref source),
+  `text-gradient-direction`, `text-gradient-stop-length`, `text-gradient-stops`
+  (> 22 stops), `ellipsis-clip` (ancestor overflow clip edge), `run-text-fill`,
+  `run-text-stroke`, `run-text-shadow`, `run-text-gradient`,
+  `glyph-text-shadow`, `glyph-text-fill`, `glyph-text-decoration`,
+  `glyph-text-gradient`.
+
+### Coverage (M268)
+
+- Rust `tests/s2c_text.rs` (15 tests): decoration solid underline bar
+  geometry / merged segments / word 70 meta, all line/style combinations
+  (dashed / dotted / double / wavy / overline / line-through / blink),
+  auto thickness + offset + color fallback + opacity alpha, alpha-zero skip,
+  selection highlight ordering / segment merge / glyph recolor / default and
+  null records, ellipsis truncation + appended glyph + selection flags,
+  already-present keep-run / fallthrough, no-overflow / nothing-fits, pinned
+  prefix override, linear/radial/repeating text gradient sampling, selection
+  foreground over gradient, feature 29 (> 22 stops), protocol negatives
+  (`text-node-flags-invalid`, `text-meta-ref-out-of-range`,
+  `text-meta-record-invalid`, `run-meta-reserved-nonzero`,
+  `glyph-flags-invalid`, `ellipsis-record-invalid`,
+  `ellipsis-run-rect-missing`, `text-gradient-record-invalid`,
+  `pseudo-run-meta-invalid`) and zero meta for non-S2c items.
+- JS `test/air-render-plan-kernel/s2c-text.test.mjs` (11 JS-oracle parity +
+  negative tests, feature-off committed dist): decoration solid underline,
+  15 line/style combinations, auto thickness/offset/color/opacity, selection
+  declared/default records, ellipsis probe-descriptor truncation,
+  already-present keep-run + fallthrough, legacy UV proxy descriptor, text
+  gradient linear/radial/repeating, selection foreground over gradient,
+  feature 29 + protocol negatives.
+- Adapter tests `test/air-runtime/render-plan-core.test.mjs`: staging contract
+  (descriptor rows, refs, glyph selected flags, `preparePlanInput`), M268
+  end-to-end parity vs JS oracle through the standalone abi-v3 render kernel
+  (`out/abi-v3/audit_render_plan_kernel.wasm`; skipped when not built) with
+  `textDecorations` / `selectionHighlights` mirror + draw-plan remap
+  assertions, updated pre-scan fail-closed matrix.
+- Run results at commit time: Rust feature-off 7 (core_embed) + 12
+  (fuzz_property) + 3 (mirrors_halo) + 21 (plan_slice) + 13 (pseudo) + 15
+  (s2c_text) passed; `abi-v2` Rust 28/29 (`js_encoded_ust1_fixture_decodes_and_resolves`
+  is the pre-existing stale UST1 fixture pin) + 7 + 12 + 3 + 21 + 15 + 13
+  passed; `abi-v3` Rust same pre-existing abi_v2 28/29 + 7 (handoff) + 7 + 12
+  + 3 + 21 + 13 + 15 passed; `node --test test/air-render-plan-kernel/*.test.mjs`
+  with `out/abi-v2` + `out/abi-v3` built: 102 tests / 100 pass / 2 fail (both
+  the pre-existing stale UST1 fixture pin in `abi-v2.test.mjs`) / 0 skipped;
+  `node --test test/air-runtime/render-plan-core*.test.mjs` 35/35 pass (with
+  `out/abi-v3` built for the standalone S2c adapter parity test).
+
+### Provenance (M268, 2026-12-30)
+
+The default-feature source changed (S2c text paths), so the committed
+feature-off `dist/audit_render_plan_kernel.wasm` was rebuilt from this tree:
+165,597 B, sha256
+`5c22d651e7224d9e87ad20032c7db5f0d7866e8bed3eb7083cd2d0ca7005848c`, 0
+imports, 46 exports (43 functions + `memory` / `__data_end` / `__heap_base`),
+byte-identical across two fresh `CARGO_TARGET_DIR` offline `--locked` release
+rebuilds (the pre-M268 M262 artifact was 134,954 B, sha256
+`32ee0409d8f6422287070bfd6dec5bbeceb0932ea379b255d61f8a0323f5ec4a`;
+size/sha are provenance only — no exact pin is asserted by tests).
+Feature-on parity artifacts (not committed): `abi-v2` 310,652 B, sha256
+`ef59020aa6dae20d58d76960fef74555f411da72725fccfb736e8b2b16227efe`, 0
+imports, 55 exports (52 functions); `abi-v3` 316,561 B, sha256
+`ca74fb6663cca35578c7c653acd550cb7b294123fa6191e73e98fe76e084700e`, 0
+imports, 58 exports (55 functions). Core rebuilds (`crates/audit-core`
+v1/v2/v3) follow in the core rebuild mission, out of this mission's scope.

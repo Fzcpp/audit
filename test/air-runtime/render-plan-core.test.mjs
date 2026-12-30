@@ -42,6 +42,7 @@ import {
   createRenderPlanCoreAdapter,
   isRenderPlanCoreAdapter,
   normalizeStyleRowForKernel,
+  preparePlanInput,
   resolveRuntimeRenderPlanCore,
 } from '../../src/air-runtime/render-plan-core.mjs';
 import { encodeStyleRecordV2 } from '../../src/air-contracts/style-record-v2.mjs';
@@ -941,15 +942,11 @@ test('M259 pre-scan: pseudo elements, animation sampling inputs, resources fail 
   });
 });
 
-test('M259 pre-scan: residual legacy paint extras fail closed (mix-blend, isolation, decoration, selection, clip-text, textGradient, outline)', () => {
+test('M259 pre-scan: residual legacy paint extras fail closed (mix-blend, isolation, outline) and S2c text sources fail closed', () => {
   const fixture = buildFixture([{ selector: '.card', declarations: { 'background-color': 'rgb(9, 9, 9)' } }]);
   const extraCases = [
     [{ mixBlendMode: 'multiply' }, 'mix-blend-mode'],
     [{ isolation: 'isolate' }, 'isolation'],
-    [{ textDecoration: 'underline' }, 'text-decoration'],
-    [{ selectionStyle: { backgroundColor: [0, 0, 255, 1] } }, 'selectionStyle'],
-    [{ backgroundClip: 'text' }, 'background-clip:text'],
-    [{ textGradient: { kind: 'linear', stops: [] } }, 'textGradient'],
     [{ outline: '1px solid rgb(255, 0, 0)' }, 'outline'],
   ];
   withAdapters(({ v3 }) => {
@@ -967,14 +964,27 @@ test('M259 pre-scan: residual legacy paint extras fail closed (mix-blend, isolat
       RENDER_PLAN_CORE_ERROR.STAGING_UNSUPPORTED_LEGACY_EXTRAS,
       (err) => err.field === 'mix-blend-mode',
     );
-    // text-decoration declared through the resolver style resolves decoration bars.
+    // M268 S2c: text-decoration now resolves decoration bars through text
+    // metadata descriptors instead of failing closed.
     const deco = buildFixture([{ selector: '.card', declarations: { 'background-color': 'rgb(9, 9, 9)', 'text-decoration': 'underline' } }], { text: true });
     deco.input.textRunsProvider = TEXT_PROVIDER;
-    expectCoreError(
-      () => v3.buildPlan({ ...deco.input, boxExtrasOf: (node) => (node === deco.card ? { textDecoration: 'underline' } : null) }),
-      RENDER_PLAN_CORE_ERROR.STAGING_UNSUPPORTED_LEGACY_EXTRAS,
-      (err) => err.field === 'text-decoration',
-    );
+    // (decoration bars themselves come from the rebuilt kernel; staging
+    // contract asserted in the M268 S2c adapter test below).
+    const decoOut = v3.buildPlan({ ...deco.input, boxExtrasOf: (node) => (node === deco.card ? { textDecoration: 'underline' } : null) });
+    assert.equal(decoOut.ok, true);
+    // Unsupported background-clip:text gradient sources / shapes stay typed fail-closed.
+    const clipCases = [
+      [{ backgroundClip: 'text', backgroundLayers: [{ type: 'gradient', gradient: { kind: 'linear', stops: [{ offset: 0, color: [1, 0, 0, 1] }, { offset: 1, color: [0, 0, 1, 1] }] } }] }, 'background-clip-text-layers'],
+      [{ backgroundClip: 'text', textGradient: { kind: 'linear', direction: 'to right', stops: [{ offset: 0, color: [1, 0, 0, 1] }, { offset: 1, color: [0, 0, 1, 1] }] } }, 'text-gradient-direction'],
+      [{ backgroundClip: 'text', textGradient: { kind: 'linear', stops: new Array(23).fill(0).map((_, i) => ({ offset: i / 22, color: [1, 1, 1, 1] })) } }, 'text-gradient-stops'],
+    ];
+    for (const [extras, reason] of clipCases) {
+      expectCoreError(
+        () => v3.buildPlan({ ...fixture.input, boxExtrasOf: (node) => (node === fixture.card ? extras : null) }),
+        RENDER_PLAN_CORE_ERROR.STAGING_UNSUPPORTED_TEXT,
+        (err) => err.reason === reason && err.nodeId === fixture.card.nodeId,
+      );
+    }
   });
 });
 
@@ -986,10 +996,11 @@ test('M259 pre-scan: text run/glyph features without row slots, ellipsis, baked 
     [{ runs: [{ text: 'Hi', rect: [12, 24, 60, 16], textFillColor: [1, 0, 0, 1], glyphs: [{ rect: [12, 24, 10, 12], uvs: [0, 0, 1, 1], textureRef: 1 }] }] }, 'run-text-fill'],
     [{ runs: [{ text: 'Hi', rect: [12, 24, 60, 16], textStroke: { width: 1, color: [0, 0, 0, 1] }, glyphs: [{ rect: [12, 24, 10, 12], uvs: [0, 0, 1, 1], textureRef: 1 }] }] }, 'run-text-stroke'],
     [{ runs: [{ text: 'Hi', rect: [12, 24, 60, 16], textShadow: [{ x: 1, y: 1, blur: 1, color: [0, 0, 0, 1] }], glyphs: [{ rect: [12, 24, 10, 12], uvs: [0, 0, 1, 1], textureRef: 1 }] }] }, 'run-text-shadow'],
-    [{ runs: [{ text: 'Hi', rect: [12, 24, 60, 16], textDecoration: 'underline', glyphs: [{ rect: [12, 24, 10, 12], uvs: [0, 0, 1, 1], textureRef: 1 }] }] }, 'text-decoration'],
-    [{ runs: [{ text: 'Hi', rect: [12, 24, 60, 16], selectionRanges: [[0, 1]], glyphs: [{ rect: [12, 24, 10, 12], uvs: [0, 0, 1, 1], textureRef: 1 }] }] }, 'selection'],
+    [{ runs: [{ text: 'Hi', rect: [12, 24, 60, 16], textGradient: { kind: 'linear', stops: [] }, glyphs: [{ rect: [12, 24, 10, 12], uvs: [0, 0, 1, 1], textureRef: 1 }] }] }, 'text-gradient'],
     [{ runs: [{ text: 'Hi', rect: [12, 24, 60, 16], glyphs: [{ rect: [12, 24, 10, 12], uvs: [0, 0, 1, 1], textureRef: 1, textShadow: [{ x: 1, y: 1, blur: 1, color: [0, 0, 0, 1] }] }] }] }, 'glyph-text-shadow'],
     [{ runs: [{ text: 'Hi', rect: [12, 24, 60, 16], glyphs: [{ rect: [12, 24, 10, 12], uvs: [0, 0, 1, 1], textureRef: 1, textFillColor: [1, 0, 0, 1] }] }] }, 'glyph-text-fill'],
+    [{ runs: [{ text: 'Hi', rect: [12, 24, 60, 16], glyphs: [{ rect: [12, 24, 10, 12], uvs: [0, 0, 1, 1], textureRef: 1, textDecoration: 'underline' }] }] }, 'glyph-text-decoration'],
+    [{ runs: [{ text: 'Hi', rect: [12, 24, 60, 16], glyphs: [{ rect: [12, 24, 10, 12], uvs: [0, 0, 1, 1], textureRef: 1, textGradient: { kind: 'linear', stops: [] } }] }] }, 'glyph-text-gradient'],
   ];
   withAdapters(({ v3 }) => {
     for (const [providerOutput, reason] of runCases) {
@@ -999,17 +1010,33 @@ test('M259 pre-scan: text run/glyph features without row slots, ellipsis, baked 
         (err) => err.reason === reason && err.nodeId === textFixture.text.nodeId,
       );
     }
-    // layout ellipsis flag
+    // M268 S2c: layout ellipsis flag is staged through the ellipsis descriptor
+    // contract; an ancestor overflow clip edge cannot be reproduced by the
+    // adapter and fails closed.
+    const ellipsisFixture = buildFixture([
+      { selector: '.card', declarations: { 'background-color': 'rgb(9, 9, 9)', color: 'rgb(255, 255, 255)', 'white-space': 'nowrap' } },
+    ], { text: true });
+    const ellipsisOk = v3.buildPlan({
+      ...ellipsisFixture.input,
+      textRunsProvider: TEXT_PROVIDER,
+      layoutOf: (node) => (node === ellipsisFixture.text
+        ? { x: 12, y: 24, width: 60, height: 16, ellipsis: true, contentW: 10, contentX: 12 }
+        : ellipsisFixture.boxes.get(node) || null),
+    });
+    assert.equal(ellipsisOk.ok, true);
+    const clippedFixture = buildFixture([
+      { selector: '.card', declarations: { 'background-color': 'rgb(9, 9, 9)', color: 'rgb(255, 255, 255)', 'white-space': 'nowrap', overflow: 'hidden' } },
+    ], { text: true });
     expectCoreError(
       () => v3.buildPlan({
-        ...textFixture.input,
+        ...clippedFixture.input,
         textRunsProvider: TEXT_PROVIDER,
-        layoutOf: (node) => (node === textFixture.text
-          ? { x: 12, y: 24, width: 60, height: 16, ellipsis: true }
-          : textFixture.boxes.get(node) || null),
+        layoutOf: (node) => (node === clippedFixture.text
+          ? { x: 12, y: 24, width: 60, height: 16, ellipsis: true, contentW: 30, contentX: 12 }
+          : clippedFixture.boxes.get(node) || null),
       }),
       RENDER_PLAN_CORE_ERROR.STAGING_UNSUPPORTED_TEXT,
-      (err) => err.reason === 'ellipsis',
+      (err) => err.reason === 'ellipsis-clip' && err.nodeId === clippedFixture.text.nodeId,
     );
     // layout-baked transform shift
     const baked = buildFixture([{ selector: '.card', declarations: { 'background-color': 'rgb(9, 9, 9)' } }]);
@@ -1487,4 +1514,255 @@ test('M259 P2: segment build with staged text runs/glyphs fails closed (STAGING_
   assert.ok(recovered.itemCount >= 3);
   adapter.dispose();
   V3_CORE.exports.air_style_session_free(style.handle);
+});
+
+
+test('M268 S2c staging contract: descriptor rows, run meta refs and text paint ref in rect_flags', () => {
+  resetIds();
+  const root = el('div', 'root');
+  const card = el('div', 'card');
+  const text = textNode('ABCD');
+  root.childNodes.push(card);
+  card.parentNode = root;
+  card.childNodes.push(text);
+  text.parentNode = card;
+  const cardStyle = {
+    display: 'block',
+    overflow: 'visible',
+    bgColor: [0, 0, 0, 0],
+    color: [0.25, 0.5, 0.75, 1],
+    fontSize: 16,
+    textDecoration: { lines: ['underline'], style: 'solid', color: null, thickness: 2, offset: null },
+    selectionStyle: { backgroundColor: [0, 0, 1, 0.5], color: [1, 1, 1, 1] },
+    backgroundClip: 'text',
+    textGradient: {
+      kind: 'linear',
+      angle: 90,
+      stops: [{ offset: 0, color: [1, 0, 0, 1] }, { offset: 1, color: [0, 0, 1, 1] }],
+    },
+  };
+  const textStyle = {
+    display: 'inline',
+    overflow: 'visible',
+    bgColor: [0, 0, 0, 0],
+    color: [0.25, 0.5, 0.75, 1],
+    fontSize: 16,
+    whiteSpace: 'nowrap',
+  };
+  const rowRoot = encodeStyleRecordV2({ display: 'block', overflow: 'visible' });
+  const rowCard = encodeStyleRecordV2({ display: 'block', overflow: 'visible' });
+  const rowText = encodeStyleRecordV2({ display: 'inline', overflow: 'visible' });
+  const layoutMap = new Map([
+    [root, { x: 0, y: 0, width: 300, height: 200 }],
+    [card, { x: 10, y: 20, width: 100, height: 20 }],
+    [text, { x: 10, y: 20, width: 40, height: 20, ellipsis: true, contentW: 35, contentX: 10 }],
+  ]);
+  const styleMap = new Map([[root, { display: 'block', overflow: 'visible', bgColor: [0, 0, 0, 0], color: [1, 1, 1, 1] }], [card, cardStyle], [text, textStyle]]);
+  const rowMap = new Map([[root, rowRoot], [card, rowCard], [text, rowText]]);
+  const provider = (node) => {
+    if (node && node.nodeType === 3 && node.textContent === '\u2026\u2026') {
+      return {
+        runs: [{
+          text: '\u2026\u2026',
+          rect: [10, 20, 20, 20],
+          glyphs: [
+            { rect: [10, 20, 8, 12], uvs: [0, 0, 1, 1], textureRef: 2, codePoint: 0x2026 },
+            { rect: [20, 20, 8, 12], uvs: [0, 0, 1, 1], textureRef: 2, codePoint: 0x2026 },
+          ],
+        }],
+      };
+    }
+    return {
+      runs: [{
+        text: 'ABCD',
+        rect: [10, 20, 40, 20],
+        glyphs: [
+          { rect: [10, 20, 10, 20], uvs: [0, 0, 1, 1], textureRef: 2, color: [0.25, 0.5, 0.75, 1], selection: true },
+          { rect: [20, 20, 10, 20], uvs: [0, 0, 1, 1], textureRef: 2, color: [0.25, 0.5, 0.75, 1] },
+          { rect: [30, 20, 10, 20], uvs: [0, 0, 1, 1], textureRef: 2, color: [0.25, 0.5, 0.75, 1] },
+          { rect: [40, 20, 10, 20], uvs: [0, 0, 1, 1], textureRef: 2, color: [0.25, 0.5, 0.75, 1], selection: true },
+        ],
+      }],
+    };
+  };
+  const input = {
+    root,
+    viewport: VP,
+    styleOf: (node) => styleMap.get(node) || null,
+    layoutOf: (node) => layoutMap.get(node) || null,
+    styleRecordV2Of: (node) => rowMap.get(node) || null,
+    textRunsProvider: provider,
+  };
+  const prepared = preparePlanInput(input, { coreAbiVersion: 3 });
+  // Text node index 2: rect_flags bits 8..31 carry the 1-based TEXT_PAINT row.
+  const textBase = 2 * 12;
+  const flags = prepared.nodeWords[textBase + 7] >>> 0;
+  assert.equal(flags & 0xff, 1, 'has_rect only in low bits');
+  const paintRef = flags >>> 8;
+  assert.ok(paintRef > 0, 'TEXT_PAINT ref staged');
+  const styleRowsCount = prepared.styleWords.length / 128;
+  const readRow = (ref) => Array.from(prepared.styleWords.subarray((ref - 1) * 128, ref * 128));
+  const paintRow = readRow(paintRef);
+  assert.equal(paintRow[0], 0x53430005, 'TEXT_PAINT magic|kind');
+  assert.equal(paintRow[1], 3, 'selection + gradient refs');
+  const selectionRow = readRow(paintRow[2]);
+  assert.equal(selectionRow[0], 0x53430002, 'SELECTION magic|kind');
+  assert.equal(selectionRow[1], 3, 'bg + fg flags');
+  const gradientRow = readRow(paintRow[3]);
+  assert.equal(gradientRow[0], 0x53430004, 'TEXT_GRADIENT magic|kind');
+  assert.equal(gradientRow[2], f32Bits(90), 'linear angle');
+  assert.equal(gradientRow[12], 2, '2 stops');
+  // Run row 0: decoration ref + ellipsis ref in words 13/14, word 15 zero.
+  const run = prepared.runWords.subarray(0, 16);
+  assert.ok(run[13] > 0, 'decoration descriptor ref');
+  assert.ok(run[14] > 0, 'ellipsis descriptor ref');
+  assert.equal(run[15], 0, 'reserved word');
+  const decoRow = readRow(run[13]);
+  assert.equal(decoRow[0], 0x53430001, 'DECORATION magic|kind');
+  // line bit 0 underline, style 0 solid, thickness bit + 2, color bit + style color.
+  assert.equal(decoRow[1], 1 | (1 << 7) | (1 << 9));
+  const ellRow = readRow(run[14]);
+  assert.equal(ellRow[0], 0x53430003, 'ELLIPSIS magic|kind');
+  assert.equal(ellRow[2], f32Bits(45), 'right edge contentX + contentW');
+  // Glyph rows: selected flags on glyphs 0 and 3.
+  assert.equal(prepared.glyphWords[0 * 20 + 12] & 4, 4);
+  assert.equal(prepared.glyphWords[1 * 20 + 12] & 4, 0);
+  assert.equal(prepared.glyphWords[3 * 20 + 12] & 4, 4);
+  assert.ok(styleRowsCount >= 5, 'node rows + descriptor rows staged');
+});
+
+test('M268 S2c adapter parity: decoration + selection + ellipsis + background-clip:text gradient (standalone abi-v3 kernel)', async (t) => {
+  let standalone = null;
+  try {
+    standalone = new Uint8Array(readFileSync(new URL('../../out/abi-v3/audit_render_plan_kernel.wasm', import.meta.url)));
+  } catch (_missing) {
+    standalone = null;
+  }
+  if (!standalone) {
+    t.skip('out/abi-v3/audit_render_plan_kernel.wasm not built (cargo build --release --target wasm32-unknown-unknown --features abi-v3, copy to out/abi-v3/)');
+    return;
+  }
+  const instance = new WebAssembly.Instance(new WebAssembly.Module(standalone), {});
+  const exportsObj = {};
+  for (const key of Object.keys(instance.exports)) {
+    if (key !== 'memory') exportsObj[key] = instance.exports[key];
+  }
+  exportsObj.memory = instance.exports.memory;
+  // Standalone render kernel + injected core probes = minimal Core ABI 3 binding.
+  exportsObj.air_core_abi_version = () => 3;
+  exportsObj.air_core_capabilities = () => 0x1ffe;
+  const adapter = createRenderPlanCoreAdapter({ exports: exportsObj, memory: instance.exports.memory });
+  try {
+    resetIds();
+    const root = el('div', 'root');
+    const card = el('div', 'card');
+    const text = textNode('ABCD');
+    root.childNodes.push(card);
+    card.parentNode = root;
+    card.childNodes.push(text);
+    text.parentNode = card;
+    const cardStyle = {
+      display: 'block',
+      overflow: 'visible',
+      bgColor: [0, 0, 0, 0],
+      color: [0.25, 0.5, 0.75, 1],
+      fontSize: 16,
+      textDecoration: { lines: ['underline'], style: 'solid', color: null, thickness: 2, offset: null },
+      selectionStyle: { backgroundColor: [0, 0, 1, 0.5], color: [1, 1, 1, 1] },
+      backgroundClip: 'text',
+      textGradient: {
+        kind: 'linear',
+        angle: 90,
+        stops: [{ offset: 0, color: [1, 0, 0, 1] }, { offset: 1, color: [0, 0, 1, 1] }],
+      },
+    };
+    const textStyle = {
+      display: 'inline',
+      overflow: 'visible',
+      bgColor: [0, 0, 0, 0],
+      color: [0.25, 0.5, 0.75, 1],
+      fontSize: 16,
+      whiteSpace: 'nowrap',
+    };
+    const rowRoot = encodeStyleRecordV2({ display: 'block', overflow: 'visible' });
+    const rowCard = encodeStyleRecordV2({ display: 'block', overflow: 'visible' });
+    const rowText = encodeStyleRecordV2({ display: 'inline', overflow: 'visible' });
+    for (const row of [rowRoot, rowCard, rowText]) {
+      for (let i = 0; i < 4; i += 1) row[93 + i] = f32Bits([0.25, 0.5, 0.75, 1][i]);
+    }
+    const layoutMap = new Map([
+      [root, { x: 0, y: 0, width: 300, height: 200 }],
+      [card, { x: 10, y: 20, width: 100, height: 20 }],
+      [text, { x: 10, y: 20, width: 40, height: 20, ellipsis: true, contentW: 35, contentX: 10 }],
+    ]);
+    const styleMap = new Map([[root, { display: 'block', overflow: 'visible', bgColor: [0, 0, 0, 0], color: [1, 1, 1, 1] }], [card, cardStyle], [text, textStyle]]);
+    const rowMap = new Map([[root, rowRoot], [card, rowCard], [text, rowText]]);
+    const provider = (node) => {
+      if (node && node.nodeType === 3 && node.textContent === '\u2026\u2026') {
+        return {
+          runs: [{
+            text: '\u2026\u2026',
+            rect: [10, 20, 20, 20],
+            glyphs: [
+              { rect: [10, 20, 8, 12], uvs: [0, 0, 1, 1], textureRef: 2, codePoint: 0x2026 },
+              { rect: [20, 20, 8, 12], uvs: [0, 0, 1, 1], textureRef: 2, codePoint: 0x2026 },
+            ],
+          }],
+        };
+      }
+      return {
+        runs: [{
+          text: 'ABCD',
+          rect: [10, 20, 40, 20],
+          glyphs: [
+            { rect: [10, 20, 10, 20], uvs: [0, 0, 1, 1], textureRef: 2, color: [0.25, 0.5, 0.75, 1], selection: true },
+            { rect: [20, 20, 10, 20], uvs: [0, 0, 1, 1], textureRef: 2, color: [0.25, 0.5, 0.75, 1] },
+            { rect: [30, 20, 10, 20], uvs: [0, 0, 1, 1], textureRef: 2, color: [0.25, 0.5, 0.75, 1] },
+            { rect: [40, 20, 10, 20], uvs: [0, 0, 1, 1], textureRef: 2, color: [0.25, 0.5, 0.75, 1], selection: true },
+          ],
+        }],
+      };
+    };
+    const input = {
+      root,
+      viewport: VP,
+      styleOf: (node) => styleMap.get(node) || null,
+      layoutOf: (node) => layoutMap.get(node) || null,
+      styleRecordV2Of: (node) => rowMap.get(node) || null,
+      textRunsProvider: provider,
+    };
+    const { out, jsPlan } = assertParity(adapter, input, 'S2c text decorations/selection/ellipsis/gradient');
+    assert.equal(out.plan.textDecorations.length, jsPlan.textDecorations.length, 'textDecorations mirror count');
+    assert.equal(out.plan.selectionHighlights.length, jsPlan.selectionHighlights.length, 'selectionHighlights mirror count');
+    for (let i = 0; i < jsPlan.textDecorations.length; i += 1) {
+      const got = out.plan.textDecorations[i];
+      const want = jsPlan.textDecorations[i];
+      assert.equal(got.nodeId, want.nodeId);
+      assert.equal(got.itemIndex, want.itemIndex);
+      assert.equal(got.line, want.line);
+      assert.equal(got.style, want.style);
+      assert.equal(F32(got.thickness), F32(want.thickness));
+      assert.ok(arraysApprox(got.rect, want.rect.map(F32)));
+      assert.ok(arraysApprox(got.color, want.color.map(F32)));
+    }
+    for (let i = 0; i < jsPlan.selectionHighlights.length; i += 1) {
+      const got = out.plan.selectionHighlights[i];
+      const want = jsPlan.selectionHighlights[i];
+      assert.equal(got.nodeId, want.nodeId);
+      assert.equal(got.itemIndex, want.itemIndex);
+      assert.ok(arraysApprox(got.rect, want.rect.map(F32)));
+      assert.ok(arraysApprox(got.color, want.color.map(F32)));
+    }
+    const glyphs = out.items.filter((item) => item.role === 'glyph');
+    assert.ok(glyphs.length >= 2);
+    assert.ok(glyphs.every((item) => item.ellipsis === true));
+    assert.ok(glyphs.every((item) => item.textGradient && item.textGradient.kind === 'linear'));
+    assert.ok(glyphs.some((item) => item.selected === true));
+    assert.ok(out.items.some((item) => item.role === 'selection' && item.selectionStyle));
+    assert.ok(out.items.some((item) => item.role === 'text-decoration' && item.textDecoration));
+    assert.equal(out.drawPlan.textDecorations.length, out.plan.textDecorations.length);
+    assert.equal(out.drawPlan.selectionHighlights.length, out.plan.selectionHighlights.length);
+  } finally {
+    adapter.dispose();
+  }
 });
