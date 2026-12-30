@@ -1746,6 +1746,50 @@ impl<'a> TypedStyleBuilder<'a> {
         }
     }
 
+    /// M462 `hooks-v1`: 把类型化 layout extras 行（JS hooks 原先注入的 margin-auto /
+    /// text style / lineHeightPx / math 分解）并入样式编译结果（同 `apply_side_overrides`
+    /// 的 raw 覆盖语义：`Field` 覆盖 + raw extra 键）。
+    #[cfg(feature = "hooks-v1")]
+    fn apply_layout_extras(&mut self, extras: &crate::layout::extras::LayoutExtrasStyle<'_>) {
+        use crate::layout::extras::{
+            math_field, synthesize_math_css, LAYOUT_EXTRAS_MARGIN_BOTTOM_AUTO,
+            LAYOUT_EXTRAS_MARGIN_LEFT_AUTO, LAYOUT_EXTRAS_MARGIN_RIGHT_AUTO,
+            LAYOUT_EXTRAS_MARGIN_TOP_AUTO,
+        };
+        if extras.margin_auto != 0 {
+            for (bit, field) in [
+                (LAYOUT_EXTRAS_MARGIN_TOP_AUTO, Field::MarginTop),
+                (LAYOUT_EXTRAS_MARGIN_RIGHT_AUTO, Field::MarginRight),
+                (LAYOUT_EXTRAS_MARGIN_BOTTOM_AUTO, Field::MarginBottom),
+                (LAYOUT_EXTRAS_MARGIN_LEFT_AUTO, Field::MarginLeft),
+            ] {
+                if extras.margin_auto & bit != 0 {
+                    self.override_field(field, "auto");
+                }
+            }
+        }
+        if let Some(value) = extras.font_style {
+            self.override_field(Field::FontStyle, value);
+        }
+        if let Some(value) = extras.word_break {
+            let raw = self.push_text(value);
+            self.emit_extra("wordBreak", raw);
+        }
+        if let Some(value) = extras.overflow_wrap {
+            let raw = self.push_text(value);
+            self.emit_extra("overflowWrap", raw);
+        }
+        if let Some(px) = extras.line_height_px {
+            let raw = self.push_f32_with_suffix(px, "px");
+            self.override_field_raw(Field::LineHeight, raw);
+        }
+        for math in extras.math {
+            if let (Some(field), Some(css)) = (math_field(math.prop), synthesize_math_css(math)) {
+                self.override_field(field, &css);
+            }
+        }
+    }
+
     fn finish(self) -> CompiledStyle {
         CompiledStyle::from_typed_entries(self.arena, self.fields, self.extras)
     }
@@ -1871,6 +1915,42 @@ pub(crate) fn style_from_typed_words_with_side(
             side_only.vertical_align = None;
         }
         builder.apply_side_overrides(&side_only);
+    }
+    Ok(builder.finish())
+}
+
+/// M462 `hooks-v1`: typed 解码 + 侧表覆盖 + 类型化 layout extras 行覆盖
+///（margin-auto / text style / lineHeightPx / math 分解）。extras 覆盖在侧表之后应用，
+/// 与 JS hooks 原先折进 style 字的优先级一致（hook 值优先于记录内同义字段）。
+#[cfg(feature = "hooks-v1")]
+pub(crate) fn style_from_typed_words_with_side_and_extras(
+    words: &[u32],
+    side: Option<&crate::layout::side_tables::V2SideStyle>,
+    apply_display_override: bool,
+    extras: Option<&crate::layout::extras::LayoutExtrasStyle<'_>>,
+) -> Result<CompiledStyle, TypedStyleError> {
+    let mut builder = typed_style_builder(words)?;
+    let rev1 = builder.rev1;
+    if let Some(rev1) = rev1 {
+        builder.apply_rev1_overrides(&rev1, apply_display_override);
+    }
+    if let Some(side) = side {
+        let mut side_only = side.clone();
+        if !apply_display_override
+            || rev1.is_some_and(|rev1| rev1.display_override_code != 0)
+        {
+            side_only.display_override = None;
+        }
+        if rev1.is_some_and(|rev1| rev1.text_overflow_code != TYPED_STYLE_TEXT_OVERFLOW_UNSET) {
+            side_only.text_overflow = None;
+        }
+        if rev1.is_some_and(|rev1| rev1.vertical_align_unit != TYPED_STYLE_UNIT_AUTO_NONE) {
+            side_only.vertical_align = None;
+        }
+        builder.apply_side_overrides(&side_only);
+    }
+    if let Some(extras) = extras {
+        builder.apply_layout_extras(extras);
     }
     Ok(builder.finish())
 }

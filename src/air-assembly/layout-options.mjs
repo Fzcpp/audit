@@ -1216,9 +1216,17 @@ export function createResolverLayoutHooks(resolver, options = {}) {
     if (!hasResolver || typeof resolver.getPseudoContent !== 'function') return undefined;
     if (!node || typeof node !== 'object' || !isPseudoNameSupported(pseudo)) return undefined;
     const vp = resolveViewport(viewport);
+    // The layout kernel's synthetic pseudo row node ({ pseudoOf, pseudo }) is
+    // not an element the resolver can resolve; resolve the pseudo on its
+    // originating element instead.
+    const synthetic = node.pseudoOf && typeof node.pseudoOf === 'object';
+    const target = synthetic ? node.pseudoOf : node;
+    const pseudoName = synthetic && typeof node.pseudo === 'string' && isPseudoNameSupported(node.pseudo)
+      ? normalizePseudoName(node.pseudo)
+      : normalizePseudoName(pseudo);
     let info;
     try {
-      info = resolver.getPseudoContent(node, normalizePseudoName(pseudo), vp ? { viewport: vp } : undefined);
+      info = resolver.getPseudoContent(target, pseudoName, vp ? { viewport: vp } : undefined);
     } catch (_pseudoContentError) {
       info = null;
     }
@@ -3868,4 +3876,424 @@ export function resolveAssemblyLayoutCoreOptions(options, userLayoutOptions) {
         sourceValue: chooseRuntimeCoreSource(bindingEntries),
       },
   };
+}
+
+// ---------------------------------------------------------------------------
+// M462 HOOKS-1 phase A: typed layout-extras rows (`hooks-v1` kernel table)
+//
+// The Rust layout kernel `hooks-v1` feature (default off) accepts a typed
+// per-style-row extras table via `air_layout_set_layout_extras(handle, ptr,
+// row_count)` (row stride `air_layout_layout_extras_stride_u32()` = 16 u32
+// words). The rows carry the hook outputs the JS adapter otherwise folds into
+// StyleRecord words / node columns: margin-auto bits, table span col/row,
+// text style codes (fontStyle / wordBreak / overflowWrap) + lineHeightPx,
+// math-length decomposition rows (flat table + per-row range) and pseudo
+// content string refs. `encodeLayoutExtrasStream` produces the exact
+// little-endian u32 word stream the kernel decodes
+// (`crates/audit-layout-kernel/src/layout/extras.rs`).
+// ---------------------------------------------------------------------------
+
+export const LAYOUT_EXTRAS_MAGIC = 0x52545845;
+export const LAYOUT_EXTRAS_VERSION = 1;
+export const LAYOUT_EXTRAS_HEADER_WORDS = 6;
+export const LAYOUT_EXTRAS_STRIDE_U32 = 16;
+export const LAYOUT_EXTRAS_MATH_STRIDE_U32 = 12;
+export const LAYOUT_EXTRAS_F32_UNSET = 0x7fc00000;
+export const LAYOUT_EXTRAS_FLAG = Object.freeze({
+  MARGIN_AUTO: 1,
+  TABLE_SPAN: 2,
+  TEXT_STYLE: 4,
+  MATH: 8,
+  PSEUDO_CONTENT: 16,
+});
+export const LAYOUT_EXTRAS_MARGIN_BIT = Object.freeze({ TOP: 1, RIGHT: 2, BOTTOM: 4, LEFT: 8 });
+export const LAYOUT_EXTRAS_FONT_STYLE_CODES = Object.freeze({ normal: 1, italic: 2, oblique: 3 });
+export const LAYOUT_EXTRAS_WORD_BREAK_CODES = Object.freeze({
+  normal: 1,
+  'break-all': 2,
+  'keep-all': 3,
+  'break-word': 4,
+});
+export const LAYOUT_EXTRAS_OVERFLOW_WRAP_CODES = Object.freeze({
+  normal: 1,
+  'break-word': 2,
+  anywhere: 3,
+});
+export const LAYOUT_EXTRAS_MATH_PROPS = Object.freeze({
+  width: 1,
+  height: 2,
+  minWidth: 3,
+  maxWidth: 4,
+  minHeight: 5,
+  maxHeight: 6,
+  left: 7,
+  right: 8,
+  top: 9,
+  bottom: 10,
+});
+export const LAYOUT_EXTRAS_MATH_TYPES = Object.freeze({ min: 1, max: 2, clamp: 3, calc: 4 });
+
+const LAYOUT_EXTRAS_F32 = new Float32Array(1);
+const LAYOUT_EXTRAS_U32 = new Uint32Array(LAYOUT_EXTRAS_F32.buffer);
+
+function extrasF32Bits(value) {
+  const number = Number(value);
+  if (!Number.isFinite(number)) return LAYOUT_EXTRAS_F32_UNSET;
+  LAYOUT_EXTRAS_F32[0] = number;
+  return LAYOUT_EXTRAS_U32[0] >>> 0;
+}
+
+function extrasKeyword(value) {
+  if (typeof value !== 'string') return undefined;
+  const cleaned = value.trim().toLowerCase().replace(/\s*!important\s*$/, '').trim();
+  return cleaned === '' ? undefined : cleaned;
+}
+
+function extrasMarginBits(value) {
+  let bits = 0;
+  const add = (side, raw) => {
+    if (raw === true) bits |= LAYOUT_EXTRAS_MARGIN_BIT[side];
+    else if (typeof raw === 'string' && raw.trim().toLowerCase() === 'auto') bits |= LAYOUT_EXTRAS_MARGIN_BIT[side];
+  };
+  if (value === true) return 15;
+  if (Array.isArray(value)) {
+    add('TOP', value[0]);
+    add('RIGHT', value[1] === undefined ? value[0] : value[1]);
+    add('BOTTOM', value[2] === undefined ? value[0] : value[2]);
+    add('LEFT', value[3] === undefined ? value[1] === undefined ? value[0] : value[1] : value[3]);
+    return bits;
+  }
+  if (typeof value === 'string') {
+    const tokens = value.trim().toLowerCase().split(/\s+/).filter(Boolean);
+    let expanded = [];
+    if (tokens.length === 1) expanded = [tokens[0], tokens[0], tokens[0], tokens[0]];
+    else if (tokens.length === 2) expanded = [tokens[0], tokens[1], tokens[0], tokens[1]];
+    else if (tokens.length === 3) expanded = [tokens[0], tokens[1], tokens[2], tokens[1]];
+    else if (tokens.length >= 4) expanded = tokens.slice(0, 4);
+    add('TOP', expanded[0]);
+    add('RIGHT', expanded[1]);
+    add('BOTTOM', expanded[2]);
+    add('LEFT', expanded[3]);
+    return bits;
+  }
+  if (value && typeof value === 'object') {
+    for (const side of ['TOP', 'RIGHT', 'BOTTOM', 'LEFT']) {
+      let raw;
+      try { raw = value[side.toLowerCase()]; } catch (_e) { raw = undefined; }
+      add(side, raw);
+    }
+  }
+  return bits;
+}
+
+function extrasTableSpan(value) {
+  let col = 0;
+  let row = 0;
+  const clampInt = (raw, max) => {
+    const n = Number(raw);
+    if (!Number.isFinite(n) || n < 1) return 0;
+    return Math.min(max, Math.max(1, Math.trunc(n)));
+  };
+  if (Array.isArray(value)) {
+    col = clampInt(value[0], 1000);
+    row = clampInt(value[1], 65535);
+  } else if (value && typeof value === 'object') {
+    let c;
+    let r;
+    try { c = value.colSpan !== undefined ? value.colSpan : value.colspan; } catch (_e) { c = undefined; }
+    try { r = value.rowSpan !== undefined ? value.rowSpan : value.rowspan; } catch (_e) { r = undefined; }
+    col = clampInt(c, 1000);
+    row = clampInt(r, 65535);
+  }
+  return { col, row };
+}
+
+function extrasTextStyle(value) {
+  let codes = 0;
+  let lineHeightBits = 0;
+  if (!value || typeof value !== 'object') return { codes, lineHeightBits };
+  let fontStyle;
+  let wordBreak;
+  let overflowWrap;
+  let lineHeightPx;
+  try { fontStyle = extrasKeyword(value.fontStyle); } catch (_e) { fontStyle = undefined; }
+  try { wordBreak = extrasKeyword(value.wordBreak); } catch (_e) { wordBreak = undefined; }
+  try { overflowWrap = extrasKeyword(value.overflowWrap); } catch (_e) { overflowWrap = undefined; }
+  try {
+    lineHeightPx = value.lineHeightPx !== undefined ? value.lineHeightPx : value.lineHeight;
+  } catch (_e) { lineHeightPx = undefined; }
+  const fontCode = fontStyle !== undefined ? LAYOUT_EXTRAS_FONT_STYLE_CODES[fontStyle] : undefined;
+  const wordCode = wordBreak !== undefined ? LAYOUT_EXTRAS_WORD_BREAK_CODES[wordBreak] : undefined;
+  const wrapCode = overflowWrap !== undefined ? LAYOUT_EXTRAS_OVERFLOW_WRAP_CODES[overflowWrap] : undefined;
+  codes = (fontCode || 0) | ((wordCode || 0) << 8) | ((wrapCode || 0) << 16);
+  if (lineHeightPx !== undefined && lineHeightPx !== null) {
+    const px = Number(lineHeightPx);
+    if (Number.isFinite(px) && px >= 0) lineHeightBits = extrasF32Bits(px);
+  }
+  return { codes: codes >>> 0, lineHeightBits: lineHeightBits >>> 0 };
+}
+
+function extrasMathRows(table) {
+  const rows = [];
+  if (!table || typeof table !== 'object') return rows;
+  const propEntries = [
+    ['width', 'width'],
+    ['height', 'height'],
+    ['minWidth', 'min-width'],
+    ['maxWidth', 'max-width'],
+    ['minHeight', 'min-height'],
+    ['maxHeight', 'max-height'],
+    ['left', 'left'],
+    ['right', 'right'],
+    ['top', 'top'],
+    ['bottom', 'bottom'],
+  ];
+  const seen = new Set();
+  for (const [camel, dashed] of propEntries) {
+    let entry;
+    try {
+      entry = table[camel] !== undefined ? table[camel] : table[dashed];
+    } catch (_e) { entry = undefined; }
+    if (!entry || typeof entry !== 'object') continue;
+    if (seen.has(camel)) continue;
+    seen.add(camel);
+    const propCode = LAYOUT_EXTRAS_MATH_PROPS[camel];
+    if (!propCode) continue;
+    let typeRaw;
+    try { typeRaw = extrasKeyword(entry.type); } catch (_e) { typeRaw = undefined; }
+    const typeCode = typeRaw !== undefined ? LAYOUT_EXTRAS_MATH_TYPES[typeRaw] : undefined;
+    if (!typeCode) continue;
+    let pxWord = LAYOUT_EXTRAS_F32_UNSET;
+    let pctWord = LAYOUT_EXTRAS_F32_UNSET;
+    try {
+      if (entry.px !== undefined && entry.px !== null && Number.isFinite(Number(entry.px))) pxWord = extrasF32Bits(Number(entry.px));
+      if (entry.pct !== undefined && entry.pct !== null && Number.isFinite(Number(entry.pct))) pctWord = extrasF32Bits(Number(entry.pct));
+    } catch (_e) { /* keep unset */ }
+    const branches = [];
+    try {
+      if (Array.isArray(entry.branches)) {
+        for (const branch of entry.branches.slice(0, 3)) {
+          if (!branch || typeof branch !== 'object') continue;
+          const bpx = Number(branch.px);
+          const bpct = Number(branch.pct);
+          branches.push([
+            Number.isFinite(bpx) ? extrasF32Bits(bpx) : extrasF32Bits(0),
+            Number.isFinite(bpct) ? extrasF32Bits(bpct) : extrasF32Bits(0),
+          ]);
+        }
+      }
+    } catch (_e) { branches.length = 0; }
+    if (typeCode === 1 || typeCode === 2) {
+      if (branches.length !== 2) continue;
+    } else if (typeCode === 3) {
+      if (branches.length !== 3) continue;
+    } else if (typeCode === 4) {
+      if (pxWord === LAYOUT_EXTRAS_F32_UNSET && pctWord === LAYOUT_EXTRAS_F32_UNSET) continue;
+      branches.length = 0;
+    }
+    rows.push({ prop: propCode, kind: typeCode, pxWord, pctWord, branches });
+  }
+  return rows;
+}
+
+function extrasPseudoText(info) {
+  const clean = (value) => {
+    if (typeof value !== 'string') return null;
+    const trimmed = value.trim();
+    if (trimmed === '' || trimmed.toLowerCase() === 'none') return null;
+    return value;
+  };
+  if (typeof info === 'string') return clean(info);
+  if (!info || typeof info !== 'object') return null;
+  let text;
+  try {
+    if (typeof info.content === 'string') text = info.content;
+    else if (typeof info.text === 'string') text = info.text;
+  } catch (_e) { text = undefined; }
+  return clean(text);
+}
+
+/**
+ * M462 `hooks-v1`: collect one node's typed layout-extras row from the resolver
+ * hooks (`getMarginAuto` / `getTableSpan` / `getTextStyle` /
+ * `getMathLengthDecomps` / `getPseudoContent`). Every hook call is guarded: a
+ * throwing or missing hook contributes the zero/unset value for its field, so
+ * the returned row is always a plain object the stream encoder accepts.
+ *
+ * @param {object} node
+ * @param {object} hooks layout hook context (engine `env` or `createResolverLayoutHooks` result)
+ * @param {object} [viewport]
+ * @param {object} [validation]
+ * @param {{ pseudoContent?: boolean }} [options] `pseudoContent: false` skips the
+ *   pseudo content hooks (real element rows carry pseudo refs on their pseudo
+ *   style rows instead; the adapter passes false for origin rows).
+ */
+export function collectLayoutExtrasRow(node, hooks, viewport, validation, options) {
+  const row = {
+    marginAuto: 0,
+    tableSpanCol: 0,
+    tableSpanRow: 0,
+    textStyle: 0,
+    lineHeightBits: 0,
+    math: [],
+    pseudoBefore: null,
+    pseudoAfter: null,
+  };
+  if (!node || typeof node !== 'object' || !hooks || typeof hooks !== 'object') return row;
+  if (typeof hooks.getMarginAuto === 'function') {
+    try { row.marginAuto = extrasMarginBits(hooks.getMarginAuto(node, viewport, validation)) >>> 0; } catch (_e) { /* unset */ }
+  }
+  if (typeof hooks.getTableSpan === 'function') {
+    try {
+      const span = extrasTableSpan(hooks.getTableSpan(node, viewport));
+      row.tableSpanCol = span.col;
+      row.tableSpanRow = span.row;
+    } catch (_e) { /* unset */ }
+  }
+  if (typeof hooks.getTextStyle === 'function') {
+    try {
+      const style = extrasTextStyle(hooks.getTextStyle(node, viewport, validation));
+      row.textStyle = style.codes;
+      row.lineHeightBits = style.lineHeightBits;
+    } catch (_e) { /* unset */ }
+  }
+  if (typeof hooks.getMathLengthDecomps === 'function') {
+    try {
+      row.math = extrasMathRows(hooks.getMathLengthDecomps(node, viewport, validation));
+    } catch (_e) { row.math = []; }
+  }
+  const collectPseudoContent = !options || options.pseudoContent !== false;
+  if (collectPseudoContent && typeof hooks.getPseudoContent === 'function') {
+    for (const pseudo of ['::before', '::after']) {
+      let info;
+      try { info = hooks.getPseudoContent(node, pseudo, viewport, validation); } catch (_e) { info = undefined; }
+      const text = extrasPseudoText(info);
+      if (pseudo === '::before') row.pseudoBefore = text;
+      else row.pseudoAfter = text;
+    }
+  }
+  return row;
+}
+
+/**
+ * M462 `hooks-v1`: encode typed layout-extras rows into the little-endian u32
+ * word stream `air_layout_set_layout_extras(handle, ptr, row_count)` consumes
+ * (header 6 words + rows × 16 + math rows × 12 + length-prefixed UTF-8 string
+ * pool). `rows[i]` is a `collectLayoutExtrasRow` result (or any object with the
+ * same fields); empty/undefined rows encode as zero rows.
+ *
+ * @param {Array<object>} rows
+ * @returns {Uint32Array}
+ */
+export function encodeLayoutExtrasStream(rows) {
+  const list = Array.isArray(rows) ? rows : [];
+  const rowCount = list.length;
+  const rowWords = new Uint32Array(rowCount * LAYOUT_EXTRAS_STRIDE_U32);
+  const mathRows = [];
+  const strings = [];
+  const stringRefs = new Map();
+  const intern = (text) => {
+    if (typeof text !== 'string' || text === '') return 0;
+    if (stringRefs.has(text)) return stringRefs.get(text);
+    const bytes = [];
+    for (let i = 0; i < text.length; i += 1) {
+      const code = text.charCodeAt(i);
+      if (code < 0x80) bytes.push(code);
+      else if (code < 0x800) bytes.push(0xc0 | (code >> 6), 0x80 | (code & 0x3f));
+      else if (code >= 0xd800 && code <= 0xdbff && i + 1 < text.length) {
+        const next = text.charCodeAt(i + 1);
+        if (next >= 0xdc00 && next <= 0xdfff) {
+          const cp = 0x10000 + ((code - 0xd800) << 10) + (next - 0xdc00);
+          bytes.push(0xf0 | (cp >> 18), 0x80 | ((cp >> 12) & 0x3f), 0x80 | ((cp >> 6) & 0x3f), 0x80 | (cp & 0x3f));
+          i += 1;
+          continue;
+        }
+        bytes.push(0xef, 0xbf, 0xbd);
+      } else if (code >= 0xd800 && code <= 0xdfff) bytes.push(0xef, 0xbf, 0xbd);
+      else bytes.push(0xe0 | (code >> 12), 0x80 | ((code >> 6) & 0x3f), 0x80 | (code & 0x3f));
+    }
+    const ref = strings.length + 1;
+    strings.push(bytes);
+    stringRefs.set(text, ref);
+    return ref;
+  };
+  for (let index = 0; index < rowCount; index += 1) {
+    const row = list[index] && typeof list[index] === 'object' ? list[index] : {};
+    const base = index * LAYOUT_EXTRAS_STRIDE_U32;
+    let flags = 0;
+    const marginAuto = Number(row.marginAuto) >>> 0;
+    if (marginAuto !== 0) flags |= LAYOUT_EXTRAS_FLAG.MARGIN_AUTO;
+    const spanCol = Number(row.tableSpanCol) >>> 0;
+    const spanRow = Number(row.tableSpanRow) >>> 0;
+    if (spanCol !== 0 || spanRow !== 0) flags |= LAYOUT_EXTRAS_FLAG.TABLE_SPAN;
+    const textStyle = Number(row.textStyle) >>> 0;
+    const lineHeightBits = Number(row.lineHeightBits) >>> 0;
+    if (textStyle !== 0 || lineHeightBits !== 0) flags |= LAYOUT_EXTRAS_FLAG.TEXT_STYLE;
+    const math = Array.isArray(row.math) ? row.math : [];
+    const mathStart = mathRows.length;
+    for (const entry of math) {
+      if (!entry || typeof entry !== 'object') continue;
+      const branches = Array.isArray(entry.branches) ? entry.branches.slice(0, 3) : [];
+      const words = new Array(LAYOUT_EXTRAS_MATH_STRIDE_U32).fill(0);
+      const encodeMathWord = (value) => {
+        if (value === undefined || value === null) return LAYOUT_EXTRAS_F32_UNSET;
+        const number = Number(value);
+        if (!Number.isFinite(number)) return LAYOUT_EXTRAS_F32_UNSET;
+        return number >>> 0;
+      };
+      words[0] = Number(entry.prop) >>> 0;
+      words[1] = Number(entry.kind) >>> 0;
+      words[2] = encodeMathWord(entry.pxWord);
+      words[3] = encodeMathWord(entry.pctWord);
+      words[4] = branches.length;
+      for (let slot = 0; slot < branches.length; slot += 1) {
+        const pair = branches[slot];
+        words[5 + slot * 2] = Number(pair[0]) >>> 0;
+        words[6 + slot * 2] = Number(pair[1]) >>> 0;
+      }
+      mathRows.push(words);
+    }
+    const mathCount = mathRows.length - mathStart;
+    if (mathCount > 0) flags |= LAYOUT_EXTRAS_FLAG.MATH;
+    const beforeRef = intern(row.pseudoBefore);
+    const afterRef = intern(row.pseudoAfter);
+    if (beforeRef !== 0 || afterRef !== 0) flags |= LAYOUT_EXTRAS_FLAG.PSEUDO_CONTENT;
+    rowWords[base + 0] = flags >>> 0;
+    rowWords[base + 1] = marginAuto;
+    rowWords[base + 2] = spanCol;
+    rowWords[base + 3] = spanRow;
+    rowWords[base + 4] = textStyle;
+    rowWords[base + 5] = lineHeightBits;
+    rowWords[base + 6] = mathCount > 0 ? mathStart : 0;
+    rowWords[base + 7] = mathCount;
+    rowWords[base + 8] = beforeRef;
+    rowWords[base + 9] = afterRef;
+  }
+  let stringWords = 0;
+  for (const bytes of strings) stringWords += 1 + bytes.length;
+  const total = LAYOUT_EXTRAS_HEADER_WORDS + rowWords.length
+    + mathRows.length * LAYOUT_EXTRAS_MATH_STRIDE_U32 + stringWords;
+  const out = new Uint32Array(total);
+  out[0] = LAYOUT_EXTRAS_MAGIC;
+  out[1] = LAYOUT_EXTRAS_VERSION;
+  out[2] = rowCount >>> 0;
+  out[3] = mathRows.length >>> 0;
+  out[4] = strings.length >>> 0;
+  out[5] = 0;
+  let cursor = LAYOUT_EXTRAS_HEADER_WORDS;
+  out.set(rowWords, cursor);
+  cursor += rowWords.length;
+  for (const words of mathRows) {
+    out.set(words, cursor);
+    cursor += LAYOUT_EXTRAS_MATH_STRIDE_U32;
+  }
+  for (const bytes of strings) {
+    out[cursor] = bytes.length >>> 0;
+    cursor += 1;
+    for (const byte of bytes) {
+      out[cursor] = byte;
+      cursor += 1;
+    }
+  }
+  return out;
 }

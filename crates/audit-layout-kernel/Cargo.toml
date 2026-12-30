@@ -35,6 +35,14 @@ text-layout-v1 = ["abi-v2"]
 # (does not imply it); default off so the committed default 34/37 artifact and
 # the abi-v2/abi-v3/text-layout-v1 surfaces stay unchanged.
 sticky-v1 = []
+# M462 HOOKS-1 phase A: typed per-style-row layout extras table (`air_layout_set_layout_extras`
+# + `air_layout_layout_extras_stride_u32`, 2 additive exports) carrying the per-node hook
+# outputs the JS adapter previously folded itself: margin-auto bits, table span col/row,
+# text style codes (fontStyle / wordBreak / overflowWrap) + lineHeightPx, math-length
+# decomposition rows (flat table + per-row range) and pseudo content string refs.
+# Independent of abi-v2; default off so the committed default 34/37 artifact and every
+# existing surface stay unchanged.
+hooks-v1 = []
 
 [lib]
 name = "audit_layout_kernel"

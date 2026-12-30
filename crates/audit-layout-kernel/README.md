@@ -16,16 +16,49 @@ default-feature source changes.
 | `--features abi-v2` | 40 | 43 | +6 M205 CAP_TEXT exports (`air_layout_set_text_options`, `air_layout_glyphs_*`, `air_layout_text_out_*`) |
 | `--features abi-v3` | 44 | 47 | implies `abi-v2`; +4 Stage 5 handoff exports (M242 consumers + M247 producers) |
 | `--features text-layout-v1` | 45 | 48 | implies `abi-v2`; +5 M389 TEXT-1 slice exports (`air_layout_text_abi_version`, `air_layout_text_cluster_boundaries`, `air_layout_text_break_opportunities`, `air_layout_text_kinsoku_intervals`, `air_layout_text_measure`) |
+| `--features hooks-v1` | 36 | 39 | independent of `abi-v2`; +2 M462 HOOKS-1 phase A exports (`air_layout_set_layout_extras`, `air_layout_layout_extras_stride_u32`): typed per-style-row layout extras table (margin-auto bits, table span col/row, text style codes + lineHeightPx, math decomposition rows, pseudo content string refs) |
 
 Combining `sticky-v1` with the other additive features adds +4 to each
 surface: `abi-v2` + `sticky-v1` = 44 / 47, `abi-v2` + `text-layout-v1` +
 `sticky-v1` = 49 / 52, `abi-v3` + `sticky-v1` = 48 / 51, `abi-v3` +
 `text-layout-v1` + `sticky-v1` = 53 / 56.
+`hooks-v1` adds +2 to every surface above (`default` 36 / 39, `sticky-v1` 40 / 43,
+`abi-v2` 42 / 45, `abi-v3` 46 / 49, `text-layout-v1` 47 / 50, `abi-v3` +
+`text-layout-v1` 51 / 54, and +2 on each `sticky-v1` combination).
 
-`abi-v2`, `abi-v3`, `text-layout-v1` and `sticky-v1` are default off, so the
-committed default `dist/` artifact and the core ABI v1/v2 profiles keep their
-34/37 export surface. `core_embed::EXPORTS` carries all ten feature-combination
-arms (M396 wired `text-layout-v1`; M423 added the `sticky-v1` arms).
+`abi-v2`, `abi-v3`, `text-layout-v1`, `sticky-v1` and `hooks-v1` are default
+off, so the committed default `dist/` artifact and the core ABI v1/v2 profiles
+keep their 34/37 export surface. `core_embed::EXPORTS` carries all twenty
+feature-combination arms (M396 wired `text-layout-v1`; M423 added the
+`sticky-v1` arms; M462 added the `hooks-v1` arms).
+
+### M462 `hooks-v1` typed layout extras (`air_layout_set_layout_extras`)
+
+- `air_layout_layout_extras_stride_u32() -> u32` — per-row stride in u32 words
+  (16 = 64 B per style row).
+- `air_layout_set_layout_extras(handle, words_ptr, row_count) -> u32` —
+  installs one typed extras row per style row (`row_count == 0` clears). The
+  arena-backed little-endian u32 stream is: 6-word header (`magic` `"EXTR"` =
+  `0x5254_5845`, `version` 1, `row_count`, `math_row_count`, `string_count`,
+  reserved 0) + `row_count * 16` row words + `math_row_count * 12` math words +
+  `string_count` length-prefixed UTF-8 strings (format in
+  `src/layout/extras.rs`). Row fields: flags, margin-auto bits (top/right/
+  bottom/left), table span col/row, text style codes (fontStyle / wordBreak /
+  overflowWrap) + `lineHeightPx` f32 bits, math range start/count, pseudo
+  `::before` / `::after` content string refs. Malformed streams return
+  `V2_ABI_ERR_INVALID_RECORD` (36) atomically (old table kept).
+
+The kernel decodes rows into internal side records merged at style compile /
+driver source-buffer time: margin-auto bits -> `CompiledStyle` margin-* `auto`
+fields; text style + `lineHeightPx` -> `CompiledStyle` `fontStyle` /
+`lineHeight` (+ `wordBreak` / `overflowWrap` raw extras); math decomposition
+rows -> `width` / `height` / `min-*` / `max-*` / `left` / `right` / `top` /
+`bottom` raw `min()/max()/clamp()/calc()` expressions resolved against the
+containing block; table span col/row -> node `col_span` / `row_span` source
+columns; pseudo content refs -> stored on the row side record. The JS adapter
+(`src/air-assembly/layout-options.mjs` + `src/air-layout/rust-layout.mjs`)
+feature-detects the exports and sends the typed rows; without them the
+existing JS hook folding stays the fallback path.
 
 ### M242 `abi-v3` handoff consumers (S5-2a)
 
@@ -141,7 +174,13 @@ node --test test/kernel/*.test.mjs test/air-layout/*.test.mjs
 
 Provenance (size/SHA-256 are informational, not pinned in tests):
 
-- Default `dist/audit_layout_kernel.wasm` (M438 rebuild after accepting
+- Default `dist/audit_layout_kernel.wasm` (M462 rebuild with `hooks-v1`
+  default-off: all `hooks-v1` code is cfg-gated, export surface unchanged
+  34 `air_layout_*` functions / 37 exports, 0 imports; rebuild size/sha recorded
+  in the M462 delivery report; a rebuild from a different worktree path has the
+  same size but a different SHA-256 because panic-location strings embed the
+  absolute path dependency paths).
+- Previous default `dist/audit_layout_kernel.wasm` (M438 rebuild after accepting
   StyleRecord v2 schema rev 2: `typed_style_rev1_fields` / `typed_style_builder`
   now accept rev 0/1/2, keeping words 120..125 as the rev 1 payload and
   validating the rev 2 word 126/127 extras payload fail-closed; rev 3+ stays

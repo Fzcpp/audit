@@ -141,6 +141,11 @@ import {
 import { resolveTransformPercentMatrix } from '../air-style/resolver.mjs';
 import { evaluateCalc } from '../air-style/values.mjs';
 import { getStyleRecordV2Interner } from '../air-style/style-record-v2-emit.mjs';
+import {
+  collectLayoutExtrasRow,
+  encodeLayoutExtrasStream,
+  LAYOUT_EXTRAS_STRIDE_U32,
+} from '../air-assembly/layout-options.mjs';
 import { encodeUst1 } from '../air-contracts/ust1-codec.mjs';
 import {
   SIDE_V2_BORDER_COLLAPSE,
@@ -5197,6 +5202,7 @@ export function createRustLayout(options = {}) {
       getSideTables: hook(co, 'getSideTables'),
       sideTables: safeGet(co, 'sideTables') !== undefined ? safeGet(co, 'sideTables') : safeGet(opts, 'sideTables'),
       getTextOverflow: hook(co, 'getTextOverflow'),
+      getTextStyle: hook(co, 'getTextStyle'),
       getMathLengthDecomps: hook(co, 'getMathLengthDecomps'),
       mathLengthDecomps: safeGet(co, 'mathLengthDecomps') !== undefined
         ? safeGet(co, 'mathLengthDecomps')
@@ -5774,6 +5780,17 @@ export function createRustLayout(options = {}) {
     const api = ensureWasm();
     const vp = resolveViewport(callOptions);
     const env = buildEnv(callOptions);
+    // M462 `hooks-v1`: typed layout-extras table support is feature-detected on
+    // the resolved kernel. The committed default dist (34/37 exports) has no
+    // `air_layout_set_layout_extras`, so the existing JS hook folding below stays
+    // the fallback path unchanged; a `hooks-v1` kernel receives the typed rows
+    // (marginAuto / tableSpan / textStyle / mathLengthDecomps / pseudoContent)
+    // and merges them into its internal side records.
+    const layoutExtrasStride = (typeof api.air_layout_set_layout_extras === 'function'
+      && typeof api.air_layout_layout_extras_stride_u32 === 'function')
+      ? (api.air_layout_layout_extras_stride_u32() >>> 0)
+      : 0;
+    const layoutExtrasEnabled = layoutExtrasStride === LAYOUT_EXTRAS_STRIDE_U32;
     const handoff = resolveLayoutHandoffOption(api, callOptions.handoff);
     const useStyleRowsSegment = handoff !== null;
     const useStyleUst1Segment = handoff !== null && handoff.styleUst1SegmentId !== null;
@@ -6515,6 +6532,7 @@ export function createRustLayout(options = {}) {
             displayNone: pseudoStyle.displayNone,
             text: spec.text,
             textRunId: NONE_TEXT_RUN,
+            syntheticPseudoNode: synthetic,
           };
           if (spec.text !== '') {
             const selectedAsset = selectFontAssetForRun(fontAssetPlan, env, pseudoStyle, originNode, spec.text);
@@ -6701,7 +6719,7 @@ export function createRustLayout(options = {}) {
     if (sessionHandle && !fontAssetPlanMatchesSession(fontAssetPlan)) {
       releaseSession();
     }
-    if (lastSubmission && n > 0 && !handoff) {
+    if (lastSubmission && n > 0 && !handoff && !layoutExtrasEnabled) {
       try {
         deltaApplied = tryApplyIncrementalDelta(api, submission, {
           width: vp.width,
@@ -6752,6 +6770,27 @@ export function createRustLayout(options = {}) {
     const styleTableOff = useStyleRowsSegment ? 0 : reserve(styleCount * STYLE_BYTES, 4);
     const pseudoDescOff = pseudoSpecs.length > 0 ? reserve(pseudoSpecs.length * PSEUDO_DESC_BYTES, 4) : 0;
     const sideWordsOff = sideTableWords.length > 0 && !useStyleUst1Segment ? reserve(sideTableWords.length * 4, 4) : 0;
+    let layoutExtrasWords = null;
+    if (layoutExtrasEnabled) {
+      try {
+        const rows = new Array(styleCount);
+        for (let row = 0; row < styleCount; row += 1) {
+          let rowNode = null;
+          if (row < n) rowNode = nodes[row];
+          else {
+            const spec = pseudoSpecs[row - n];
+            rowNode = spec && (spec.syntheticPseudoNode || spec.node) ? (spec.syntheticPseudoNode || spec.node) : null;
+          }
+          rows[row] = collectLayoutExtrasRow(rowNode, env, vp, null, { pseudoContent: row >= n });
+        }
+        layoutExtrasWords = encodeLayoutExtrasStream(rows);
+      } catch (_extrasEncodeError) {
+        layoutExtrasWords = null;
+      }
+    }
+    const layoutExtrasOff = layoutExtrasWords && layoutExtrasWords.length > 0
+      ? reserve(layoutExtrasWords.length * 4, 4)
+      : 0;
     const runDescOffs = new Array(runs.length);
     const runBytesOffs = new Array(runs.length);
     const runAdvancesOffs = new Array(runs.length);
@@ -6858,6 +6897,14 @@ export function createRustLayout(options = {}) {
       }
     }
 
+    // 10c. M462 `hooks-v1` typed layout-extras word stream (u32 words).
+    if (layoutExtrasOff) {
+      const extrasBase = abs(layoutExtrasOff);
+      for (let i = 0; i < layoutExtrasWords.length; i += 1) {
+        dv.setUint32(extrasBase + i * 4, layoutExtrasWords[i] >>> 0, true);
+      }
+    }
+
     // 11. Pseudo specs descriptors.
     for (let i = 0; i < pseudoSpecs.length; i += 1) {
       const spec = pseudoSpecs[i];
@@ -6922,6 +6969,14 @@ export function createRustLayout(options = {}) {
           sideTableWords.length,
         ) >>> 0;
         expectOk(sideStatus, 'side_tables', 'air_layout_set_side_tables');
+      }
+      if (layoutExtrasEnabled) {
+        const extrasStatus = api.air_layout_set_layout_extras(
+          handle,
+          layoutExtrasOff ? abs(layoutExtrasOff) : 0,
+          layoutExtrasOff ? styleCount : 0,
+        ) >>> 0;
+        expectOk(extrasStatus, 'layout_extras', 'air_layout_set_layout_extras');
       }
       for (let r = 0; r < runs.length; r += 1) {
         const status = api.air_layout_stage_text_run(handle, abs(runDescOffs[r])) >>> 0;

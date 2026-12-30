@@ -77,6 +77,8 @@ mod compiled_style;
 mod engine;
 mod flex;
 pub(crate) mod font_advance;
+#[cfg(feature = "hooks-v1")]
+pub(crate) mod extras;
 pub(crate) mod font_run_bridge;
 pub(crate) mod grapheme;
 mod grid;

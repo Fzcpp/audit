@@ -222,6 +222,8 @@ use crate::layout::pseudo_box::{
     PSEUDO_KIND_AFTER, PSEUDO_KIND_BEFORE, PSEUDO_KIND_NONE,
 };
 use crate::layout::side_tables::{parse_side_tables_words, V2SideTables};
+#[cfg(feature = "hooks-v1")]
+use crate::layout::extras::LayoutExtrasTable;
 use crate::layout::rich_output::{
     apply_sticky_rows, compute_clip_rect, intersect_rects, paint_order_key, solve_sticky_tree,
     sticky_inset_to_f32, RichLineRow, RichOutputRow, RichOutputTables, StickyEdges, StickyError,
@@ -2586,6 +2588,8 @@ struct OutputReuseKey {
     pseudo_active: bool,
     pseudo_specs_epoch: u64,
     side_tables_gen: u64,
+    #[cfg(feature = "hooks-v1")]
+    layout_extras_gen: u64,
     clip_shapes_epoch: u64,
     font_asset_gen: u64,
     text_cache_revision: u64,
@@ -2605,6 +2609,8 @@ struct DriverReuseKey {
     pseudo_specs_epoch: u64,
     viewport_bits: (u32, u32),
     side_tables_gen: u64,
+    #[cfg(feature = "hooks-v1")]
+    layout_extras_gen: u64,
     font_asset_gen: u64,
     text_cache_revision: u64,
     root_font_size_bits: u32,
@@ -3380,6 +3386,12 @@ pub struct V2AbiSession {
     pseudo_specs: Vec<OriginPseudoSpecs>,
     clip_shapes: BTreeMap<u32, SymbolicClipShape>,
     side_tables: V2SideTables,
+    /// M462 `hooks-v1`: decoded typed layout extras table (per style row; empty = no overrides).
+    #[cfg(feature = "hooks-v1")]
+    layout_extras: LayoutExtrasTable,
+    /// Layout extras content generation (bumped only when the decoded table changes).
+    #[cfg(feature = "hooks-v1")]
+    layout_extras_gen: u64,
     tables: RichOutputTables,
     margin_rows: Vec<Option<[f32; 4]>>,
     clip_rows: Vec<Option<[f32; 4]>>,
@@ -3486,6 +3498,10 @@ impl V2AbiSession {
             pseudo_specs: Vec::new(),
             clip_shapes: BTreeMap::new(),
             side_tables: V2SideTables::default(),
+            #[cfg(feature = "hooks-v1")]
+            layout_extras: LayoutExtrasTable::default(),
+            #[cfg(feature = "hooks-v1")]
+            layout_extras_gen: 0,
             tables: RichOutputTables {
                 rows: Vec::new(),
                 lines: Vec::new(),
@@ -3864,6 +3880,11 @@ impl V2AbiSession {
             hash_clip_shape(&mut hash, shape);
         }
         hash_u64(&mut hash, self.side_tables.state_hash());
+        #[cfg(feature = "hooks-v1")]
+        {
+            hash_u64(&mut hash, self.layout_extras.state_hash());
+            hash_u64(&mut hash, self.layout_extras_gen);
+        }
         #[cfg(feature = "abi-v2")]
         if self.text_options != 0 {
             fnv_update(&mut hash, b"v2-abi-text-options-v1");
@@ -4204,6 +4225,33 @@ impl V2AbiSession {
 
     pub(crate) fn side_tables(&self) -> &V2SideTables {
         &self.side_tables
+    }
+
+    // ---- M462 `hooks-v1` typed layout extras table ----
+
+    /// M462 `hooks-v1`: install a decoded layout extras table (atomic; bumps
+    /// `layout_extras_gen` only when the decoded content changes).
+    #[cfg(feature = "hooks-v1")]
+    pub fn set_layout_extras(&mut self, layout_extras: LayoutExtrasTable) {
+        if layout_extras != self.layout_extras {
+            self.layout_extras = layout_extras;
+            self.layout_extras_gen = self.layout_extras_gen.saturating_add(1);
+        }
+    }
+
+    /// M462 `hooks-v1`: clear the layout extras table (no-op when already empty).
+    #[cfg(feature = "hooks-v1")]
+    pub fn clear_layout_extras(&mut self) {
+        if !self.layout_extras.is_empty() {
+            self.layout_extras = LayoutExtrasTable::default();
+            self.layout_extras_gen = self.layout_extras_gen.saturating_add(1);
+        }
+    }
+
+    /// M462 `hooks-v1`: current layout extras table.
+    #[cfg(feature = "hooks-v1")]
+    pub fn layout_extras(&self) -> &LayoutExtrasTable {
+        &self.layout_extras
     }
 
     // ---- Text run staging ----
@@ -4651,6 +4699,8 @@ impl V2AbiSession {
             pseudo_specs_epoch: self.pseudo_specs_epoch,
             viewport_bits,
             side_tables_gen: self.side_tables_gen,
+            #[cfg(feature = "hooks-v1")]
+            layout_extras_gen: self.layout_extras_gen,
             font_asset_gen: self.font_asset_gen,
             text_cache_revision: self.text_cache_revision,
             root_font_size_bits: header.root_font_size.to_bits(),
@@ -4661,6 +4711,8 @@ impl V2AbiSession {
             pseudo_active,
             pseudo_specs_epoch: self.pseudo_specs_epoch,
             side_tables_gen: self.side_tables_gen,
+            #[cfg(feature = "hooks-v1")]
+            layout_extras_gen: self.layout_extras_gen,
             clip_shapes_epoch: self.clip_shapes_epoch,
             font_asset_gen: self.font_asset_gen,
             text_cache_revision: self.text_cache_revision,
@@ -4710,6 +4762,8 @@ impl V2AbiSession {
                 )?);
             } else {
                 self.driver.set_side_tables(&self.side_tables);
+                #[cfg(feature = "hooks-v1")]
+                self.driver.set_layout_extras(&self.layout_extras);
                 let layout_session = layout_session_ref(&self.pseudo_view, &self.session);
                 let view_columns = layout_session.columns();
                 let expanded_dirty: Vec<u32> = match &self.pseudo_view {
@@ -9105,6 +9159,139 @@ pub extern "C" fn air_layout_set_side_tables_ust1_from_segment(
             let words = borrow_ust1_side_tables_segment(segment_id)?;
             slot.session.set_side_tables_words(words)
         })
+    })
+}
+
+/// M462 `hooks-v1`: row stride (u32 words) of the typed layout extras table
+/// (`air_layout_set_layout_extras` rows; 16 words = 64 B per style row).
+#[cfg(feature = "hooks-v1")]
+#[no_mangle]
+pub extern "C" fn air_layout_layout_extras_stride_u32() -> u32 {
+    crate::layout::extras::LAYOUT_EXTRAS_STRIDE_U32
+}
+
+/// M462 `hooks-v1`: install the typed layout extras table (one row per style
+/// row) carrying the per-node hook outputs the JS layout adapter previously
+/// folded itself: margin-auto bits, table span col/row, text style codes
+/// (fontStyle / wordBreak / overflowWrap) + lineHeightPx, math-length
+/// decomposition rows (flat table + per-row range) and pseudo content string
+/// refs.
+///
+/// `words_ptr` points to a little-endian u32 word stream in the shared Layout
+/// slot arena: 6-word header (magic "EXTR" = `0x5254_5845`, version 1,
+/// row_count == argument, math_row_count, string_count, reserved 0) +
+/// `row_count * 16` row words + `math_row_count * 12` math words +
+/// `string_count` length-prefixed UTF-8 strings (format in
+/// [`crate::layout::extras`]). `row_count == 0` clears the table.
+///
+/// Status: `0` ok; `32` invalid handle; `29`/`30`/`43` null/misaligned/out-of-
+/// arena pointer; `31` capacity exceeded; `36` invalid record (`INVALID_RECORD`,
+/// atomic keep-old).
+#[cfg(feature = "hooks-v1")]
+#[no_mangle]
+pub extern "C" fn air_layout_set_layout_extras(
+    handle: u32,
+    words_ptr: *const u32,
+    row_count: u32,
+) -> u32 {
+    ffi_status(|| {
+        with_wasm_session(handle, |slot| {
+            invalidate_sticky_v1_session(handle, &mut slot.session);
+            #[cfg(feature = "abi-v3")]
+            invalidate_session_segments(handle, &mut slot.session);
+            if row_count == 0 {
+                slot.session.clear_layout_extras();
+                return Ok(());
+            }
+            let table = decode_layout_extras_from_arena(words_ptr, row_count)?;
+            slot.session.set_layout_extras(table);
+            Ok(())
+        })
+    })
+}
+
+/// M462 `hooks-v1`: decode the arena-backed layout extras stream (header +
+/// rows + math + string pool) with fail-closed length/bounds validation.
+#[cfg(feature = "hooks-v1")]
+fn decode_layout_extras_from_arena(
+    words_ptr: *const u32,
+    row_count: u32,
+) -> Result<LayoutExtrasTable, V2AbiError> {
+    use crate::layout::extras::{
+        decode_layout_extras_words, LayoutExtrasError, LAYOUT_EXTRAS_HEADER_WORDS,
+        LAYOUT_EXTRAS_MAGIC, LAYOUT_EXTRAS_MATH_STRIDE_WORDS, LAYOUT_EXTRAS_MAX_MATH_ROWS,
+        LAYOUT_EXTRAS_MAX_ROWS, LAYOUT_EXTRAS_MAX_STRINGS, LAYOUT_EXTRAS_MAX_STRING_BYTES,
+        LAYOUT_EXTRAS_STRIDE_WORDS, LAYOUT_EXTRAS_VERSION,
+    };
+    let invalid = |what: &'static str, value: u32| V2AbiError::InvalidRecord { what, value };
+    // SAFETY: 调用方保证 arena 切片存活期间不扩容；borrow_arena_slice 校验空/对齐/字节上限/槽窗口。
+    let header: &[u32] = unsafe {
+        borrow_arena_slice(
+            words_ptr,
+            LAYOUT_EXTRAS_HEADER_WORDS as u32,
+            "layout_extras.header",
+        )?
+    };
+    if header[0] != LAYOUT_EXTRAS_MAGIC {
+        return Err(invalid("layout_extras", 2));
+    }
+    if header[1] != LAYOUT_EXTRAS_VERSION {
+        return Err(invalid("layout_extras", 3));
+    }
+    if header[2] != row_count {
+        return Err(invalid("layout_extras", 4));
+    }
+    let math_row_count = header[3] as usize;
+    let string_count = header[4] as usize;
+    if row_count as usize > LAYOUT_EXTRAS_MAX_ROWS
+        || math_row_count > LAYOUT_EXTRAS_MAX_MATH_ROWS
+        || string_count > LAYOUT_EXTRAS_MAX_STRINGS
+    {
+        return Err(V2AbiError::CapacityExceeded {
+            what: "layout_extras",
+            requested: (row_count as usize).max(math_row_count).max(string_count),
+            limit: LAYOUT_EXTRAS_MAX_ROWS,
+        });
+    }
+    let mut total = LAYOUT_EXTRAS_HEADER_WORDS
+        .checked_add(row_count as usize * LAYOUT_EXTRAS_STRIDE_WORDS)
+        .and_then(|value| {
+            value.checked_add(math_row_count * LAYOUT_EXTRAS_MATH_STRIDE_WORDS)
+        })
+        .ok_or(V2AbiError::CapacityExceeded {
+            what: "layout_extras",
+            requested: usize::MAX,
+            limit: V2_ABI_MAX_BYTES,
+        })?;
+    let mut cursor = total;
+    for _ in 0..string_count {
+        let length_word: &[u32] =
+            unsafe { borrow_arena_slice(words_ptr.add(cursor), 1, "layout_extras.strings")? };
+        let byte_len = length_word[0] as usize;
+        if byte_len > LAYOUT_EXTRAS_MAX_STRING_BYTES {
+            return Err(invalid("layout_extras", 6));
+        }
+        cursor = cursor
+            .checked_add(1)
+            .and_then(|value| value.checked_add(byte_len))
+            .ok_or(V2AbiError::CapacityExceeded {
+                what: "layout_extras",
+                requested: usize::MAX,
+                limit: V2_ABI_MAX_BYTES,
+            })?;
+    }
+    total = cursor;
+    if total.checked_mul(4).map_or(true, |bytes| bytes > V2_ABI_MAX_BYTES) {
+        return Err(V2AbiError::CapacityExceeded {
+            what: "layout_extras",
+            requested: total.saturating_mul(4),
+            limit: V2_ABI_MAX_BYTES,
+        });
+    }
+    let words: &[u32] =
+        unsafe { borrow_arena_slice(words_ptr, total as u32, "layout_extras")? };
+    decode_layout_extras_words(words, row_count).map_err(|error: LayoutExtrasError| {
+        invalid("layout_extras", error.code())
     })
 }
 

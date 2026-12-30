@@ -56,6 +56,8 @@ use crate::input::{
     InlineEntry, LineBox, TextMetrics, Viewport,
 };
 use crate::layout::side_tables::V2SideTables;
+#[cfg(feature = "hooks-v1")]
+use crate::layout::extras::LayoutExtrasTable;
 use crate::layout::{
     run_layout_source, CacheScratch, CachedSubtree, CompiledStyle, LayoutCache, LayoutSource,
     TemplateMode, WASM_BODY10_FAST, WASM_BODY11_FAST,
@@ -394,6 +396,7 @@ impl V2StyleTableCache {
         flat_words: &[u32],
         style_gens: &[u64],
         side_tables: &V2SideTables,
+        #[cfg(feature = "hooks-v1")] layout_extras: &LayoutExtrasTable,
     ) -> Result<StyleSyncStats, V2LayoutDriverError> {
         let style_count = style_gens.len();
         let required = style_count
@@ -422,6 +425,13 @@ impl V2StyleTableCache {
             let hash = hash_style_words(words);
             hashes.push(hash);
             let side_hash = side_tables.style_hash(id as u32);
+            #[cfg(feature = "hooks-v1")]
+            let side_hash = {
+                let extras_hash = layout_extras.row_state_hash(id as u32);
+                let mut mixed = side_hash ^ 0x9e37_79b9_7f4a_7c15u64;
+                mixed = mixed.rotate_left(17) ^ extras_hash;
+                mixed
+            };
             side_hashes.push(side_hash);
             let cached = id < self.gens.len()
                 && id < styles.len()
@@ -433,6 +443,21 @@ impl V2StyleTableCache {
                 reused += 1;
             } else {
                 let side = side_tables.side_style_for_words(id as u32, words);
+                #[cfg(feature = "hooks-v1")]
+                let compiled = {
+                    let extras_style = layout_extras.style_for_row(id as u32);
+                    crate::style::style_from_typed_words_with_side_and_extras(
+                        words,
+                        side.as_ref(),
+                        true,
+                        extras_style.as_ref(),
+                    )
+                }
+                .map_err(|source| V2LayoutDriverError::StyleDecode {
+                    style_id: id as u32,
+                    source,
+                })?;
+                #[cfg(not(feature = "hooks-v1"))]
                 let compiled = style_from_typed_words_with_side(
                     words,
                     side.as_ref(),
@@ -680,6 +705,7 @@ impl V2SourceBuffers {
         style_indices: Vec<usize>,
         styles: &[CompiledStyle],
         texts: Vec<Option<V2RowText>>,
+        #[cfg(feature = "hooks-v1")] layout_extras: &LayoutExtrasTable,
     ) -> Self {
         let n = columns.parent_index.len();
         let live: Vec<usize> = (0..n).collect();
@@ -703,8 +729,28 @@ impl V2SourceBuffers {
             } else {
                 None
             });
-            col_spans.push(bounded_table_span(columns.col_span[row] as usize));
-            row_spans.push(bounded_table_span(columns.row_span[row] as usize));
+            #[cfg(feature = "hooks-v1")]
+            {
+                let mut col_span = columns.col_span[row];
+                let mut row_span = columns.row_span[row];
+                if let Some(extras_row) = layout_extras.row(row as u32) {
+                    if extras_row.has_flag(crate::layout::extras::LAYOUT_EXTRAS_FLAG_TABLE_SPAN) {
+                        if extras_row.table_span_col != 0 {
+                            col_span = extras_row.table_span_col as u16;
+                        }
+                        if extras_row.table_span_row != 0 {
+                            row_span = extras_row.table_span_row as u16;
+                        }
+                    }
+                }
+                col_spans.push(bounded_table_span(col_span as usize));
+                row_spans.push(bounded_table_span(row_span as usize));
+            }
+            #[cfg(not(feature = "hooks-v1"))]
+            {
+                col_spans.push(bounded_table_span(columns.col_span[row] as usize));
+                row_spans.push(bounded_table_span(columns.row_span[row] as usize));
+            }
             transform_cb.push(flags & V2NodeFlags::TRANSFORM_CB != 0);
             if styles[style_indices[row]].is_fixed() {
                 fixed_slots.push(row);
@@ -918,6 +964,10 @@ pub struct V2LayoutDriver {
     style_cache: V2StyleTableCache,
     /// 当前生效的 ABI v2 侧表（grid/table/display 覆盖）；驱动解码样式时按 style_id 合并。
     side_tables: V2SideTables,
+    /// M462 `hooks-v1` 类型化 layout extras 表（按 style 行索引）；驱动解码样式与 source
+    /// buffer 时并入内部 side record（空表 = 无覆盖，默认特性路径行为不变）。
+    #[cfg(feature = "hooks-v1")]
+    layout_extras: LayoutExtrasTable,
     /// 连续样式切片：`0..style_count` 为基础解码样式，尾部为 flags 覆盖样式。
     styles: Vec<CompiledStyle>,
     /// `(style_id, override_variant)` → `styles` 下标。
@@ -951,6 +1001,8 @@ impl V2LayoutDriver {
         Self {
             style_cache: V2StyleTableCache::new(),
             side_tables: V2SideTables::default(),
+            #[cfg(feature = "hooks-v1")]
+            layout_extras: LayoutExtrasTable::default(),
             styles: Vec::new(),
             override_map: FxHashMap::default(),
             override_decode_count: 0,
@@ -1005,6 +1057,30 @@ impl V2LayoutDriver {
         };
         self.side_tables = side_tables.clone();
         self.drop_override_slots_for_styles(&changed);
+    }
+
+    /// M462 `hooks-v1`: 更新类型化 layout extras 表；内容变化时按 style_id 粒度失效
+    /// （`V2StyleTableCache` 逐 style 比对行内容哈希，只重解码引用变化 style 的行及其祖先）。
+    #[cfg(feature = "hooks-v1")]
+    pub fn set_layout_extras(&mut self, layout_extras: &LayoutExtrasTable) {
+        if *layout_extras == self.layout_extras {
+            return;
+        }
+        let mut changed: Vec<u32> = Vec::new();
+        let max_rows = layout_extras.row_count().max(self.layout_extras.row_count());
+        for row in 0..max_rows as u32 {
+            if layout_extras.row_state_hash(row) != self.layout_extras.row_state_hash(row) {
+                changed.push(row);
+            }
+        }
+        self.layout_extras = layout_extras.clone();
+        self.drop_override_slots_for_styles(&changed);
+    }
+
+    /// 当前生效的类型化 layout extras 表。
+    #[cfg(feature = "hooks-v1")]
+    pub fn layout_extras(&self) -> &LayoutExtrasTable {
+        &self.layout_extras
     }
 
     /// 丢弃 `changed_style_ids` 的 flags 覆盖样式槽（其余覆盖槽按 `(style_id, variant)`
@@ -1155,6 +1231,15 @@ impl V2LayoutDriver {
             self.styles.truncate(prev_base.min(self.styles.len()));
             self.override_map.clear();
         }
+        #[cfg(feature = "hooks-v1")]
+        let sync_stats = self.style_cache.sync(
+            &mut self.styles,
+            flat_words,
+            style_gens,
+            &self.side_tables,
+            &self.layout_extras,
+        )?;
+        #[cfg(not(feature = "hooks-v1"))]
         let sync_stats = self
             .style_cache
             .sync(&mut self.styles, flat_words, style_gens, &self.side_tables)?;
@@ -1195,6 +1280,21 @@ impl V2LayoutDriver {
             // flags 覆盖样式：DISPLAY_NONE 变体必须压过侧表 raw display 覆盖，其余侧表
             // 字段（grid/table/position 等）照常生效。
             let side = self.side_tables.side_style_for_words(style_id, &words);
+            #[cfg(feature = "hooks-v1")]
+            let compiled = {
+                let extras_style = self.layout_extras.style_for_row(style_id);
+                crate::style::style_from_typed_words_with_side_and_extras(
+                    &words,
+                    side.as_ref(),
+                    variant & OVERRIDE_DISPLAY_NONE == 0,
+                    extras_style.as_ref(),
+                )
+            }
+            .map_err(|source| V2LayoutDriverError::StyleDecode {
+                style_id,
+                source,
+            })?;
+            #[cfg(not(feature = "hooks-v1"))]
             let compiled = style_from_typed_words_with_side(
                 &words,
                 side.as_ref(),
@@ -1321,6 +1421,8 @@ impl V2LayoutDriver {
             style_indices,
             &self.styles,
             texts,
+            #[cfg(feature = "hooks-v1")]
+            &self.layout_extras,
         );
         let source = V2Source {
             columns,
@@ -1467,6 +1569,23 @@ mod tests {
     use super::*;
     use crate::input::{Node, Response};
     use crate::layout::side_tables::*;
+
+    fn sync_cache(
+        cache: &mut V2StyleTableCache,
+        styles: &mut Vec<CompiledStyle>,
+        flat: &[u32],
+        gens: &[u64],
+        side: &V2SideTables,
+    ) -> Result<StyleSyncStats, V2LayoutDriverError> {
+        #[cfg(feature = "hooks-v1")]
+        {
+            cache.sync(styles, flat, gens, side, &LayoutExtrasTable::default())
+        }
+        #[cfg(not(feature = "hooks-v1"))]
+        {
+            cache.sync(styles, flat, gens, side)
+        }
+    }
     use crate::layout::Field;
     use crate::style::*;
     use crate::v2_session::{V2NodePatch, V2RowSelector, V2SessionDelta, V2SessionInput};
@@ -2743,7 +2862,7 @@ mod tests {
         let gens = [1u64, 1];
         let mut styles: Vec<CompiledStyle> = Vec::new();
         let mut cache = V2StyleTableCache::new();
-        let first = cache.sync(&mut styles, &flat, &gens, &V2SideTables::default()).expect("valid sync");
+        let first = sync_cache(&mut cache, &mut styles, &flat, &gens, &V2SideTables::default()).expect("valid sync");
         assert_eq!(first, StyleSyncStats { decoded: 2, reused: 0 });
         assert_eq!(cache.decode_count(), 2);
         assert_eq!(styles.len(), 2);
@@ -2751,8 +2870,7 @@ mod tests {
         assert_eq!(styles[1].get(Field::Width), "80px");
 
         // 只有尾部 word 数不对：长度校验失败，缓存与样式槽不变。
-        let err = cache
-            .sync(&mut styles, &flat[..200], &gens, &V2SideTables::default())
+        let err = sync_cache(&mut cache, &mut styles, &flat[..200], &gens, &V2SideTables::default())
             .expect_err("flat length mismatch");
         assert_eq!(
             err,
@@ -2769,8 +2887,7 @@ mod tests {
         let mut bad_b = block(80.0, 40.0);
         bad_b[TYPED_STYLE_WORD_DISPLAY] = 15;
         bad_flat.extend_from_slice(&bad_b);
-        let err = cache
-            .sync(&mut styles, &bad_flat, &[2, 2], &V2SideTables::default())
+        let err = sync_cache(&mut cache, &mut styles, &bad_flat, &[2, 2], &V2SideTables::default())
             .expect_err("invalid typed style word must fail closed");
         assert!(matches!(
             err,
@@ -2788,8 +2905,7 @@ mod tests {
         let mut next_valid = Vec::new();
         next_valid.extend_from_slice(&block(99.0, 40.0));
         next_valid.extend_from_slice(&style_b);
-        let next = cache
-            .sync(&mut styles, &next_valid, &[2, 1], &V2SideTables::default())
+        let next = sync_cache(&mut cache, &mut styles, &next_valid, &[2, 1], &V2SideTables::default())
             .expect("valid sync after failure");
         assert_eq!(next, StyleSyncStats { decoded: 1, reused: 1 });
         assert_eq!(cache.decode_count(), 3);
@@ -4045,4 +4161,128 @@ mod tests {
         assert_eq!(lines_end[0].soft_hyphen, None);
     }
 
+}
+
+
+#[cfg(all(test, feature = "hooks-v1"))]
+mod m462_extras_driver_tests {
+    use super::*;
+    use crate::layout::extras::{
+        decode_layout_extras_words, LAYOUT_EXTRAS_FLAG_MARGIN_AUTO, LAYOUT_EXTRAS_FLAG_TABLE_SPAN,
+        LAYOUT_EXTRAS_MAGIC, LAYOUT_EXTRAS_MARGIN_LEFT_AUTO,
+        LAYOUT_EXTRAS_MARGIN_RIGHT_AUTO, LAYOUT_EXTRAS_STRIDE_WORDS, LAYOUT_EXTRAS_VERSION,
+    };
+    use crate::v2_session::V2SessionInput;
+    use crate::style::{style_from_typed_words, TYPED_STYLE_STRIDE_WORDS};
+    use crate::v2_tree::{validate_and_build, V2OwnedTreeColumns, V2TreeOptions};
+
+    fn extras_stream(rows: &[[u32; LAYOUT_EXTRAS_STRIDE_WORDS]]) -> Vec<u32> {
+        let mut words = vec![
+            LAYOUT_EXTRAS_MAGIC,
+            LAYOUT_EXTRAS_VERSION,
+            rows.len() as u32,
+            0,
+            0,
+            0,
+        ];
+        for row in rows {
+            words.extend_from_slice(row);
+        }
+        words
+    }
+
+    #[test]
+    fn m462_extras_table_span_overrides_driver_source_columns() {
+        let mut columns = V2OwnedTreeColumns::initialized(2);
+        columns.parent_index[1] = 0;
+        columns.col_span[1] = 1;
+        columns.row_span[1] = 1;
+        let tree = validate_and_build(
+            &columns.as_columns(),
+            V2TreeOptions {
+                allow_empty: false,
+                allow_forest: false,
+                require_preorder: false,
+                style_count: Some(2),
+            },
+        )
+        .expect("valid tree");
+        let styles: Vec<CompiledStyle> = (0..2)
+            .map(|_| style_from_typed_words(&vec![0u32; TYPED_STYLE_STRIDE_WORDS]).unwrap())
+            .collect();
+        let texts: Vec<Option<V2RowText>> = vec![None, None];
+
+        let mut row = [0u32; LAYOUT_EXTRAS_STRIDE_WORDS];
+        row[0] = LAYOUT_EXTRAS_FLAG_TABLE_SPAN;
+        row[2] = 3;
+        row[3] = 2;
+        let table = decode_layout_extras_words(
+            &extras_stream(&[[0u32; LAYOUT_EXTRAS_STRIDE_WORDS], row]),
+            2,
+        )
+        .expect("extras decode");
+        let buffers = V2SourceBuffers::build(&columns, &tree, vec![0, 1], &styles, texts, &table);
+        assert_eq!(buffers.col_spans[0], 1, "row 0 has no span extras");
+        assert_eq!(buffers.row_spans[0], 1);
+        assert_eq!(buffers.col_spans[1], 3, "extras span col overrides node column");
+        assert_eq!(buffers.row_spans[1], 2, "extras span row overrides node column");
+    }
+
+    #[test]
+    fn m462_driver_compiles_margin_auto_extras_and_centers_child() {
+        // Root width 200, child width 50 with zero margins in the style record; the
+        // extras row supplies left+right auto margins -> child centers at x=75.
+        let mut style_root = vec![0u32; TYPED_STYLE_STRIDE_WORDS];
+        style_root[1] = 2; // display block
+        style_root[7] = 1; // width unit px
+        style_root[8] = 200.0f32.to_bits();
+        let mut style_child = vec![0u32; TYPED_STYLE_STRIDE_WORDS];
+        style_child[1] = 2;
+        style_child[7] = 1;
+        style_child[8] = 50.0f32.to_bits();
+        for (unit_word, value_word) in [(19usize, 20usize), (21, 22), (23, 24), (25, 26)] {
+            style_child[unit_word] = 1;
+            style_child[value_word] = 0.0f32.to_bits();
+        }
+        let mut columns = V2OwnedTreeColumns::initialized(2);
+        columns.parent_index[1] = 0;
+        columns.style_id[0] = 0;
+        columns.style_id[1] = 1;
+        let mut session = V2Session::new();
+        session
+            .set_full_tree(V2SessionInput {
+                columns,
+                styles: vec![style_root, style_child],
+                text_run_count: 0,
+            })
+            .expect("set tree");
+
+        let mut row = [0u32; LAYOUT_EXTRAS_STRIDE_WORDS];
+        row[0] = LAYOUT_EXTRAS_FLAG_MARGIN_AUTO;
+        row[1] = LAYOUT_EXTRAS_MARGIN_LEFT_AUTO | LAYOUT_EXTRAS_MARGIN_RIGHT_AUTO;
+        let table = decode_layout_extras_words(
+            &extras_stream(&[[0u32; LAYOUT_EXTRAS_STRIDE_WORDS], row]),
+            2,
+        )
+        .expect("extras decode");
+
+        let mut driver = V2LayoutDriver::new();
+        driver.set_layout_extras(&table);
+        let request = V2LayoutRequest::new(400.0, 300.0);
+        let out = driver.run(&session, &request).expect("layout run");
+        let root = out.boxes.iter().find(|b| b.external_node_id == 0).expect("root box");
+        let child = out.boxes.iter().find(|b| b.external_node_id == 1).expect("child box");
+        assert!(
+            (child.x - 75.0).abs() < 0.01,
+            "child x expected 75, got {} (root x={} w={}, child w={})",
+            child.x, root.x, root.w, child.w
+        );
+        assert!((child.w - 50.0).abs() < 0.01, "child w expected 50, got {}", child.w);
+
+        // Clearing extras re-runs the same session: the child returns to x=0.
+        driver.set_layout_extras(&Default::default());
+        let out2 = driver.run(&session, &request).expect("layout run after clear");
+        let child2 = out2.boxes.iter().find(|b| b.external_node_id == 1).expect("child box");
+        assert!(child2.x.abs() < 0.01, "child x expected 0, got {}", child2.x);
+    }
 }

@@ -87,7 +87,8 @@ fn standalone_wasm_keeps_37_exports_and_zero_imports() {
         if cfg!(feature = "text-layout-v1") { 45 } else { 40 }
     } else {
         34
-    } + if cfg!(feature = "sticky-v1") { 4 } else { 0 };
+    } + if cfg!(feature = "sticky-v1") { 4 } else { 0 }
+        + if cfg!(feature = "hooks-v1") { 2 } else { 0 };
     assert_eq!(core_embed::EXPORT_COUNT, expected_fn);
     assert_eq!(core_embed::EXPORTS.len(), expected_fn);
     assert_eq!(core_embed::STANDALONE_WASM_EXPORT_COUNT, expected_fn + 3);
@@ -194,7 +195,8 @@ fn core_embed_init_and_force_link_retain_all_exports() {
         if cfg!(feature = "text-layout-v1") { 45 } else { 40 }
     } else {
         34
-    } + if cfg!(feature = "sticky-v1") { 4 } else { 0 };
+    } + if cfg!(feature = "sticky-v1") { 4 } else { 0 }
+        + if cfg!(feature = "hooks-v1") { 2 } else { 0 };
     assert_eq!(core_embed::EXPORT_COUNT, expected_fn);
     assert_eq!(core_embed::EXPORTS.len(), core_embed::EXPORT_COUNT);
     assert_eq!(core_embed::export_names(), &core_embed::EXPORTS[..]);
@@ -371,6 +373,7 @@ fn crate_source_owns_no_memory_or_global_symbols() {
             let mut feature_gated_abi_v3 = false;
             let mut feature_gated_text_layout_v1 = false;
             let mut feature_gated_sticky_v1 = false;
+            let mut feature_gated_hooks_v1 = false;
             let mut back = line_no;
             while back > 0 {
                 let prev = lines[back - 1].trim();
@@ -391,6 +394,9 @@ fn crate_source_owns_no_memory_or_global_symbols() {
                     if prev == "#[cfg(feature = \"sticky-v1\")]" {
                         feature_gated_sticky_v1 = true;
                     }
+                    if prev == "#[cfg(feature = \"hooks-v1\")]" {
+                        feature_gated_hooks_v1 = true;
+                    }
                     back -= 1;
                     continue;
                 }
@@ -406,6 +412,9 @@ fn crate_source_owns_no_memory_or_global_symbols() {
                 continue;
             }
             if feature_gated_sticky_v1 && !cfg!(feature = "sticky-v1") {
+                continue;
+            }
+            if feature_gated_hooks_v1 && !cfg!(feature = "hooks-v1") {
                 continue;
             }
             exported_fns.push(name);
