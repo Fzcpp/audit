@@ -77,13 +77,13 @@ export function isNonCanonicalWasmPath(relPath) {
 // the canonical rule above is the only contract and reports this fixed marker.
 export const AUDIT_WASM_PLACEMENT_MODE = 'core';
 
-// M92/M196/M223/M232/M256/M289/M312: pinned final-form export surface for the
-// single unified core (ABI v3, 173 required / 178 allowed: 170 namespace
-// functions + 2 core ABI exports + memory; __data_end/__heap_base optional;
-// M289 adds the 3 style content-info exports air_style_content_count / _len /
-// _ptr as an optional all-or-nothing group — 175 base or 178 with the trio,
-// a partial trio fails closed). Mirrors src/platform/wx/wx-wasm-loader.mjs
-// (AUDIT_CORE_*_EXPORTS / AUDIT_CORE_OPTIONAL_EXPORTS) but stays a
+// M92/M196/M223/M232/M256/M289/M349: pinned final-form export surface for the
+// single unified core (ABI v3, 176 required / 178 allowed: 173 namespace
+// functions + 2 core ABI exports + memory required; __data_end/__heap_base
+// allowed but optional; M289 added the 3 style content-info exports
+// air_style_content_count / _len / _ptr and M349 promoted them to required
+// v3 namespace exports). Mirrors src/platform/wx/wx-wasm-loader.mjs
+// (AUDIT_CORE_*_EXPORTS) but stays a
 // self-contained literal: tools/ must not import src/ (the wx-build manifest
 // and this gate share the package paths above by literal pinning, and tests
 // pin the export lists to the loader profiles so drift fails loudly).
@@ -222,6 +222,9 @@ const AUDIT_CORE_NAMESPACE_EXPORT_NAMES = Object.freeze([
   'air_render_unsupported_feature',
   'air_render_unsupported_node',
   'air_style_abi_version',
+  'air_style_content_count',
+  'air_style_content_len',
+  'air_style_content_ptr',
   'air_style_errors_ptr',
   'air_style_input_ensure',
   'air_style_input_ptr',
@@ -264,17 +267,6 @@ const AUDIT_CORE_NAMESPACE_EXPORT_NAMES = Object.freeze([
   'fs_units_per_em',
 ]);
 
-// M289/M312: optional additive style content-info group (SCT1 table accessors
-// enabled by the core `abi-v3` feature): a v3 core may export none (175 base
-// exports) or all three (178 exports); a partial trio fails closed. Mirrors
-// wx-wasm-loader AUDIT_CORE_OPTIONAL_EXPORTS / core-loader
-// CORE_OPTIONAL_FUNCTION_EXPORTS_V3; allowed but not required.
-export const AUDIT_CORE_OPTIONAL_EXPORT_NAMES = Object.freeze([
-  'air_style_content_count',
-  'air_style_content_len',
-  'air_style_content_ptr',
-]);
-
 // M232/M256: unified core ABI v3 contract pinned at gate level (mirrors
 // wx-wasm-loader WX_WASM_CORE_ABI_VERSION / WX_WASM_CORE_CAPABILITY_MASK /
 // WX_WASM_CORE_REQUIRED_CAPABILITY_MASK; self-contained literal). Known mask
@@ -286,8 +278,8 @@ export const AUDIT_CORE_FINAL_FORM_REQUIRED_CAPABILITIES = 0x111e;
 
 // M256: under ABI v3 the two former optional additive render exports
 // (air_render_text_shadow_count / _ptr) are part of the required render
-// namespace. M289/M312: the only optional exports are the 3 style
-// content-info accessors (all-or-nothing group, allowed but not required).
+// namespace. M349: the 3 style content-info accessors are required v3
+// namespace exports (no optional export group remains).
 
 function pinnedExports(allNames, requiredNames, abiPin = null) {
   const required = new Set(requiredNames);
@@ -306,13 +298,12 @@ function pinnedExports(allNames, requiredNames, abiPin = null) {
 
 export const AUDIT_WASM_FINAL_FORM = Object.freeze({
   core: pinnedExports(
-    [...AUDIT_CORE_NAMESPACE_EXPORT_NAMES, ...AUDIT_CORE_OPTIONAL_EXPORT_NAMES, 'air_core_abi_version', 'air_core_capabilities', 'memory', '__data_end', '__heap_base'],
+    [...AUDIT_CORE_NAMESPACE_EXPORT_NAMES, 'air_core_abi_version', 'air_core_capabilities', 'memory', '__data_end', '__heap_base'],
     [...AUDIT_CORE_NAMESPACE_EXPORT_NAMES, 'air_core_abi_version', 'air_core_capabilities', 'memory'],
     {
       abiVersion: AUDIT_CORE_FINAL_FORM_ABI_VERSION,
       capabilities: AUDIT_CORE_FINAL_FORM_CAPABILITY_MASK,
       requiredCapabilitiesMask: AUDIT_CORE_FINAL_FORM_REQUIRED_CAPABILITIES,
-      optionalExports: AUDIT_CORE_OPTIONAL_EXPORT_NAMES,
     },
   ),
 });
@@ -410,7 +401,6 @@ export function resolveWasmFinalFormExpectation(logicalName, overrides) {
     allowedExports: Object.freeze(allowed),
     requiredNames: Object.freeze(required.map((r) => r.name)),
     allNames: pinned.allNames,
-    ...(pinned.optionalExports !== undefined ? { optionalExports: pinned.optionalExports } : {}),
     ...(pinned.abiVersion !== undefined ? { abiVersion: pinned.abiVersion } : {}),
     ...(pinned.capabilities !== undefined ? { capabilities: pinned.capabilities } : {}),
     ...(pinned.requiredCapabilitiesMask !== undefined ? { requiredCapabilitiesMask: pinned.requiredCapabilitiesMask } : {}),
@@ -523,25 +513,8 @@ export function validateWasmModuleFinalForm(bytes, expected = {}) {
   if (expectation.allowedExports !== undefined && expectation.allowedExports !== null && !Array.isArray(expectation.allowedExports)) {
     return fail('AUDIT_WASM_FINAL_FORM_INVALID_EXPECTATION', 'expected.allowedExports must be an array of export names (or null/undefined for no surface cap)');
   }
-  if (expectation.optionalExports !== undefined && expectation.optionalExports !== null && !Array.isArray(expectation.optionalExports)) {
-    return fail('AUDIT_WASM_FINAL_FORM_INVALID_EXPECTATION', 'expected.optionalExports must be an array of optional export names (all-or-nothing group)');
-  }
   const required = Array.isArray(expectation.requiredExports) ? expectation.requiredExports : [];
   const allowed = Array.isArray(expectation.allowedExports) ? new Set(expectation.allowedExports) : null;
-  const optionalEntries = [];
-  if (Array.isArray(expectation.optionalExports)) {
-    for (const opt of expectation.optionalExports) {
-      const name = typeof opt === 'string' ? opt : (opt && typeof opt === 'object' ? opt.name : null);
-      const kind = (opt && typeof opt === 'object' && opt.kind) ? opt.kind : 'function';
-      if (typeof name !== 'string' || !name) {
-        return fail(
-          'AUDIT_WASM_FINAL_FORM_INVALID_EXPECTATION',
-          `malformed optional-export entry ${JSON.stringify(opt) ?? String(opt)}: every optional export must name a non-empty string`,
-        );
-      }
-      optionalEntries.push({ name, kind });
-    }
-  }
   const byName = new Map(exportsList.map((e) => [e.name, e.kind]));
   const missing = [];
   const wrongKind = [];
@@ -562,50 +535,6 @@ export function validateWasmModuleFinalForm(bytes, expected = {}) {
   }
   if (wrongKind.length > 0) {
     return fail('AUDIT_WASM_FINAL_FORM_EXPORT_KIND_MISMATCH', `audit wasm export kind mismatch: ${wrongKind.join(', ')}`, { wrongKindExports: wrongKind });
-  }
-  // M312: optional export groups are all-or-nothing. None present (base 175)
-  // or every member present (178) both pass; a partial group fails closed
-  // with an explicit code so a half-linked content-info trio can never slip
-  // through as a generic pass, and present members must carry the expected
-  // kind (function for the content-info accessors).
-  let optionalSummary = null;
-  if (optionalEntries.length > 0) {
-    const presentNames = [];
-    const optionalMissing = [];
-    const optionalKindBad = [];
-    for (const opt of optionalEntries) {
-      if (!byName.has(opt.name)) {
-        optionalMissing.push(opt.name);
-        continue;
-      }
-      presentNames.push(opt.name);
-      const actualKind = byName.get(opt.name);
-      if (opt.kind && actualKind !== opt.kind) optionalKindBad.push(`${opt.name} (want ${opt.kind}, got ${actualKind})`);
-    }
-    const partial = presentNames.length > 0 && optionalMissing.length > 0;
-    optionalSummary = {
-      expectedNames: optionalEntries.map((o) => o.name),
-      presentNames,
-      missingNames: optionalMissing,
-      presentCount: presentNames.length,
-      expectedCount: optionalEntries.length,
-      present: presentNames.length === optionalEntries.length,
-      partial,
-    };
-    if (partial) {
-      return fail(
-        'AUDIT_WASM_FINAL_FORM_OPTIONAL_EXPORTS_PARTIAL',
-        `audit wasm optional export group must be all-or-nothing: present [${presentNames.join(', ')}], missing [${optionalMissing.join(', ')}]`,
-        { optionalExports: optionalSummary },
-      );
-    }
-    if (optionalKindBad.length > 0) {
-      return fail(
-        'AUDIT_WASM_FINAL_FORM_EXPORT_KIND_MISMATCH',
-        `audit wasm optional export kind mismatch: ${optionalKindBad.join(', ')}`,
-        { wrongKindExports: optionalKindBad, optionalExports: optionalSummary },
-      );
-    }
   }
   if (allowed) {
     const unexpected = exportsList.map((e) => e.name).filter((n) => !allowed.has(n));
@@ -682,7 +611,6 @@ export function validateWasmModuleFinalForm(bytes, expected = {}) {
     exportCount: exportsList.length,
     exportNames: exportsList.map((e) => e.name),
     importCount: 0,
-    optionalExports: optionalSummary,
   };
 }
 
@@ -2453,7 +2381,6 @@ export function evaluateWxPackageSizes(input, options = {}) {
             importCount: verdict.importCount ?? null,
             missingExports: verdict.missingExports || [],
             unexpectedExports: verdict.unexpectedExports || [],
-            optionalExports: verdict.optionalExports || null,
             declaredBytes: found.bytes,
             readableBytes: rawBytes.length,
           };
@@ -2578,7 +2505,6 @@ export function evaluateWxPackageSizes(input, options = {}) {
             importCount: verdict.importCount ?? null,
             missingExports: verdict.missingExports || [],
             unexpectedExports: verdict.unexpectedExports || [],
-            optionalExports: verdict.optionalExports || null,
             declaredBytes: found.bytes,
             readableBytes: rawBr.length,
           };

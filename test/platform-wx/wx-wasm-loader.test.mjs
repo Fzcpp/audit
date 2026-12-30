@@ -1,5 +1,5 @@
 // M424/M256/M336: wx wasm loader 单测（L1-static-host-shim 口径）。
-// 覆盖：统一 audit-core ABI v3 profile（170 命名空间 + 3 可选 content-info + 2 core ABI + memory + 2 globals = 178 allowed / 173 required）与 committed dist-v3 core 对拍、包路径守卫负例矩阵、
+// 覆盖：统一 audit-core ABI v3 profile（173 命名空间（含 content-info 三导出）+ 2 core ABI + memory + 2 globals = 178 allowed / 176 required）与 committed dist-v3 core 对拍、包路径守卫负例矩阵、
 // 假 WXWebAssembly 的 {instance}/直接 instance 两种返回形态（同步与 Promise）、
 // 注入宿主 path instantiate（测试侧 helper 负责用 Node WebAssembly + 读取 committed wasm 字节）、
 // 导出缺失/类型不符 fail-closed、明确错误码与 default host 适配。
@@ -62,16 +62,19 @@ function makeHost(impl) {
 
 const isLoaderError = (code) => (e) => e instanceof WxWasmLoaderError && e.code === code && e.errCode === code;
 
-test('export profiles: only the audit-core profile exists (178 allowed / 173 required) and it matches committed dist-v3 core export names', () => {
+test('export profiles: only the audit-core profile exists (178 allowed / 176 required) and it matches committed dist-v3 core export names', () => {
   assert.equal(WX_WASM_LOADER_SCHEMA_VERSION, 'audit-wx-wasm-loader/1');
   assert.equal(WX_WASM_LOADER_EVIDENCE_LAYER, 'L1-static-host-shim');
 
   assert.ok(Array.isArray(AUDIT_CORE_EXPORTS));
   assert.ok(Array.isArray(AUDIT_CORE_REQUIRED_EXPORTS));
-  assert.equal(AUDIT_CORE_EXPORTS.length, 178, 'unified core allowed surface: 170 namespace + 3 optional content-info + 2 core ABI + memory + 2 globals');
-  assert.equal(AUDIT_CORE_REQUIRED_EXPORTS.length, 173, '173 required (170 namespace + 2 core ABI + memory)');
+  assert.equal(AUDIT_CORE_EXPORTS.length, 178, 'unified core allowed surface: 173 namespace (incl. content-info trio) + 2 core ABI + memory + 2 globals');
+  assert.equal(AUDIT_CORE_REQUIRED_EXPORTS.length, 176, '176 required (173 namespace incl. content-info trio + 2 core ABI + memory)');
   assert.equal(new Set(AUDIT_CORE_EXPORTS).size, 178);
-  assert.equal(new Set(AUDIT_CORE_REQUIRED_EXPORTS).size, 173);
+  assert.equal(new Set(AUDIT_CORE_REQUIRED_EXPORTS).size, 176);
+  for (const name of ['air_style_content_count', 'air_style_content_len', 'air_style_content_ptr']) {
+    assert.ok(AUDIT_CORE_REQUIRED_EXPORTS.includes(name), `M349: ${name} is a required audit-core export`);
+  }
   for (const name of AUDIT_CORE_REQUIRED_EXPORTS) {
     assert.ok(AUDIT_CORE_EXPORTS.includes(name), `required export ${name} must be in full list`);
   }
@@ -85,8 +88,8 @@ test('export profiles: only the audit-core profile exists (178 allowed / 173 req
   assert.equal(coreProfile.exportNames, AUDIT_CORE_EXPORTS);
   assert.equal(coreProfile.requiredExports, AUDIT_CORE_REQUIRED_EXPORTS);
   assert.equal(coreProfile.expectedExportCount, 178);
-  assert.equal(coreProfile.requiredExportCount, 173);
-  assert.equal(coreProfile.optionalExports.length, 3);
+  assert.equal(coreProfile.requiredExportCount, 176);
+  assert.equal(Object.prototype.hasOwnProperty.call(coreProfile, 'optionalExports'), false);
   assert.equal(coreProfile.rejectUnexpectedExports, true);
   assert.equal(WASM_EXPORT_PROFILES['audit-layout-kernel'], undefined);
   assert.equal(WASM_EXPORT_PROFILES['audit-font-shaper'], undefined);
@@ -190,8 +193,8 @@ test('fake WXWebAssembly: {instance} and direct instance shapes (sync + Promise)
   assert.equal(res1.module, fakeModule);
   assert.equal(res1.validatedExports, true);
   assert.equal(res1.profile, 'audit-core');
-  assert.equal(res1.expectedExports.length, 173);
-  assert.equal(res1.exportCount, 173);
+  assert.equal(res1.expectedExports.length, 176);
+  assert.equal(res1.exportCount, 176);
   assert.deepEqual([...res1.exportNames].sort(), [...AUDIT_CORE_REQUIRED_EXPORTS].sort());
   assert.equal(res1.hostKind, 'injected');
   assert.equal(res1.hostSource, 'options.host');
@@ -219,7 +222,7 @@ test('fake WXWebAssembly: {instance} and direct instance shapes (sync + Promise)
   assert.equal(res4.instance, inner);
   assert.equal(asyncWrap.calls[0][1], imports);
 
-  // 178 allowed 完整列表（170 命名空间 + 3 可选 content-info + 2 core ABI + memory + 2 个内部 global）也要能作为 expectedExports 通过
+  // 178 allowed 完整列表（173 命名空间（含 content-info 三导出）+ 2 core ABI + memory + 2 个内部 global）也要能作为 expectedExports 通过
   const fullExports = makeFakeExports(AUDIT_CORE_EXPORTS);
   const fullHost = makeHost(() => ({ instance: { exports: fullExports } }));
   const res5 = await instantiateWxWasm('audit_layout_kernel.wasm', {

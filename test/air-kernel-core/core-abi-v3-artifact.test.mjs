@@ -1,13 +1,14 @@
-// M251/M289: live real-artifact profile tests for the JS kernel-core loaders
+// M251/M289/M349: live real-artifact profile tests for the JS kernel-core loaders
 // against the committed core ABI v3 wasm artifact
 // (crates/audit-core/dist-v3/audit_core.wasm, 178 exports = 175 functions +
 // memory / __data_end / __heap_base, abi 3, capabilities 0x1ffe; 19 additive
-// exports: 7 air_arena_* + 4 layout + 5 style [2 handoff + 3 optional
-// content-info] + 3 render).
+// exports: 7 air_arena_* + 4 layout + 5 style [2 handoff + 3 content-info] +
+// 3 render).
 //
 //   - core-loader loadCoreWasm({ abi: 3 }) accepts dist-v3 and validates its
-//     full 172 required function table + optional all-or-nothing content-info
-//     trio (175) + memory + abiVersion 3 + capabilities 0x1ffe
+//     full 175 required function table (incl. the M349-required content-info
+//     trio) + memory + abiVersion 3 + capabilities 0x1ffe; absent/partial
+//     content-info fails closed with MISSING_EXPORT
 //   - default abi 1 and abi 2 reject dist-v3 fail-closed (ABI_VERSION_MISMATCH)
 //   - v2 committed dist fails closed under abi 3 (MISSING_EXPORT, 16 short)
 //   - core-bootstrap bootstrapCore(core, { abi: 3 }) binds all eight
@@ -26,10 +27,11 @@ import {
   CORE_ABI_VERSION_V2,
   CORE_ABI_VERSION_V3,
   CORE_ARENA_EXPORTS,
+  CORE_FUNCTION_EXPORT_COUNT_V3,
   CORE_FUNCTION_EXPORTS_V3,
-  CORE_FUNCTION_EXPORTS_V3_WITH_OPTIONAL,
   CORE_LOADER_ERROR,
-  CORE_OPTIONAL_FUNCTION_EXPORTS_V3,
+  CORE_NAMESPACE_EXPORTS_V3,
+  CORE_REQUIRED_EXPORTS_V3,
   CORE_STYLE_CONTENT_INFO_EXPORTS,
   CORE_WASM_RELATIVE_PATH_V3,
   CoreLoaderError,
@@ -80,16 +82,28 @@ test('M251 core-loader: committed dist-v3 wasm loads under abi: 3 and is rejecte
   for (const name of CORE_FUNCTION_EXPORTS_V3) {
     assert.equal(typeof core.exports[name], 'function', `dist-v3 must export ${name}`);
   }
-  assert.equal(CORE_FUNCTION_EXPORTS_V3.length, 172);
-  assert.equal(CORE_OPTIONAL_FUNCTION_EXPORTS_V3.length, 3);
-  assert.equal(CORE_FUNCTION_EXPORTS_V3_WITH_OPTIONAL.length, 175);
-  assert.deepEqual(CORE_STYLE_CONTENT_INFO_EXPORTS, CORE_OPTIONAL_FUNCTION_EXPORTS_V3);
-  for (const name of CORE_OPTIONAL_FUNCTION_EXPORTS_V3) {
+  assert.equal(CORE_FUNCTION_EXPORTS_V3.length, 175);
+  assert.equal(CORE_FUNCTION_EXPORT_COUNT_V3, 175);
+  assert.equal(CORE_REQUIRED_EXPORTS_V3.length, 176);
+  assert.equal(CORE_REQUIRED_EXPORTS_V3[175], 'memory');
+  assert.equal(CORE_STYLE_CONTENT_INFO_EXPORTS.length, 3);
+  assert.deepEqual(CORE_STYLE_CONTENT_INFO_EXPORTS, [
+    'air_style_content_count',
+    'air_style_content_len',
+    'air_style_content_ptr',
+  ]);
+  for (const name of CORE_STYLE_CONTENT_INFO_EXPORTS) {
+    assert.ok(CORE_FUNCTION_EXPORTS_V3.includes(name), `M349: ${name} is a required v3 function export`);
+    assert.ok(CORE_NAMESPACE_EXPORTS_V3.style.includes(name), `M349: ${name} is in the v3 style namespace`);
     assert.equal(typeof core.exports[name], 'function', `dist-v3 must export ${name}`);
   }
-  assert.equal(CORE_ABI_PROFILES[3].optionalFunctionExportCount, 3);
+  assert.equal(CORE_NAMESPACE_EXPORTS_V3.style.length, 20);
+  assert.equal(CORE_ABI_PROFILES[3].optionalFunctionExportCount, 0);
+  assert.equal(CORE_ABI_PROFILES[3].optionalFunctionExports.length, 0);
+  assert.equal(CORE_ABI_PROFILES[3].functionExportCount, 175);
   assert.equal(CORE_ABI_PROFILES[3].functionExportCountWithOptional, 175);
-  assert.deepEqual(CORE_BOOTSTRAP_OPTIONAL_NAMESPACE_EXPORTS_V3.style, CORE_OPTIONAL_FUNCTION_EXPORTS_V3);
+  assert.deepEqual(CORE_ABI_PROFILES[3].functionExportsWithOptional, CORE_FUNCTION_EXPORTS_V3);
+  assert.deepEqual(CORE_BOOTSTRAP_OPTIONAL_NAMESPACE_EXPORTS_V3.style, CORE_STYLE_CONTENT_INFO_EXPORTS);
   for (const name of CORE_ARENA_EXPORTS) {
     assert.equal(typeof core.exports[name], 'function', `dist-v3 must export ${name}`);
   }
@@ -116,14 +130,14 @@ test('M251 core-loader: committed dist-v3 wasm loads under abi: 3 and is rejecte
   );
 });
 
-test('M251 core-loader: committed dist-v2 fails closed under abi 3 (16 handoff exports short)', () => {
+test('M251/M349 core-loader: committed dist-v2 fails closed under abi 3 (19 exports short)', () => {
   const v2Bytes = readBytes(CORE_V2_WASM_URL);
   assert.throws(
     () => loadCoreWasm({ wasmBytes: v2Bytes, abi: 3 }),
     (err) => err instanceof CoreLoaderError
       && err.code === CORE_LOADER_ERROR.MISSING_EXPORT
       && Array.isArray(err.missing)
-      && err.missing.length === 16,
+      && err.missing.length === 19,
   );
   const v1Bytes = readBytes(CORE_V1_WASM_URL);
   assert.throws(
@@ -131,7 +145,7 @@ test('M251 core-loader: committed dist-v2 fails closed under abi 3 (16 handoff e
     (err) => err instanceof CoreLoaderError
       && err.code === CORE_LOADER_ERROR.MISSING_EXPORT
       && Array.isArray(err.missing)
-      && err.missing.length === 63,
+      && err.missing.length === 66,
   );
 });
 
@@ -210,10 +224,10 @@ test('M251 core-bootstrap: real dist-v3 bootstraps all eight namespaces with liv
   assert.equal(boot.bindings.arena.sessions, null);
   assert.equal(boot.bindings.arena.exports, arena.exports);
 
-  // M289: the optional content-info trio is present in the style namespace
-  // view/binding of a 178-export core and responds live (0 before resolve).
+  // M349: the content-info trio is a required part of the style namespace
+  // view/binding of the 178-export core and responds live (0 before resolve).
   const styleView = boot.namespaces.style;
-  for (const name of CORE_OPTIONAL_FUNCTION_EXPORTS_V3) {
+  for (const name of CORE_STYLE_CONTENT_INFO_EXPORTS) {
     assert.equal(typeof styleView.exports[name], 'function', `style view must expose ${name}`);
     assert.equal(styleView.exports[name], core.exports[name]);
     assert.equal(boot.bindings.style.exports[name], core.exports[name]);
@@ -299,4 +313,52 @@ test('M251 router: committed dist-v3 capabilities route the arena namespace via 
   assert.deepEqual({ ...described.features }, {
     text: true, hitTest: true, svg: true, anim: true, renderExt: true, arenaHandoff: true,
   });
+});
+
+test('M349 core-loader: content-info trio is required under abi 3 (absent/partial/non-callable fail closed)', () => {
+  const bytes = readBytes(CORE_V3_WASM_URL);
+  const core = loadCoreWasm({ wasmBytes: bytes, abi: 3 });
+  const trio = [...CORE_STYLE_CONTENT_INFO_EXPORTS];
+
+  // Absent trio (legacy 175-export v3 surface) fails closed: all 3 listed missing.
+  const absent = { ...core.exports };
+  for (const name of trio) delete absent[name];
+  assert.throws(
+    () => validateCoreExports(absent, { abi: 3 }),
+    (err) => err instanceof CoreLoaderError
+      && err.code === CORE_LOADER_ERROR.MISSING_EXPORT
+      && Array.isArray(err.missing)
+      && err.missing.length === 3
+      && trio.every((name) => err.missing.includes(name)),
+  );
+
+  // Partial trio (1 or 2 present) fails closed listing only the missing names.
+  for (const keep of [1, 2]) {
+    const partial = { ...core.exports };
+    for (const name of trio.slice(keep)) delete partial[name];
+    assert.throws(
+      () => validateCoreExports(partial, { abi: 3 }),
+      (err) => err instanceof CoreLoaderError
+        && err.code === CORE_LOADER_ERROR.MISSING_EXPORT
+        && err.missing.length === 3 - keep
+        && err.missing.every((name) => trio.slice(keep).includes(name)),
+      `partial content-info trio keep=${keep} must fail closed`,
+    );
+  }
+
+  // Present but non-callable content-info export fails closed as wrong type.
+  for (const name of trio) {
+    const wrongType = { ...core.exports, [name]: 0 };
+    assert.throws(
+      () => validateCoreExports(wrongType, { abi: 3 }),
+      (err) => err instanceof CoreLoaderError
+        && err.code === CORE_LOADER_ERROR.INVALID_EXPORT_TYPE
+        && err.invalid.some((item) => item.name === name),
+      `${name} non-callable must fail closed`,
+    );
+  }
+
+  // The tightened v3 profile no longer exposes an optional-group error code.
+  assert.equal(Object.prototype.hasOwnProperty.call(CORE_LOADER_ERROR, 'OPTIONAL_EXPORT_GROUP'), false);
+  assert.equal(CORE_ABI_PROFILES[3].optionalFunctionExports.length, 0);
 });

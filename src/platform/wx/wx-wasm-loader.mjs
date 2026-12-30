@@ -14,11 +14,11 @@
 //   globalThis.WXWebAssembly 适配（微信小游戏最终宿主）。不保留环境性
 //   宿主字节兜底：WXWebAssembly.instantiate 只接受代码包内相对路径
 //   字符串，字节实例化只存在于测试侧注入宿主 helper（test/platform-wx/**）。
-// - 导出名列表校验（统一 audit-core ABI v3 profile：173 必需导出 = 170 命名空间
-//   函数 + 2 core ABI + memory；M289 起 3 个可选 content-info 导出
-//   air_style_content_count/_len/_ptr 全有或全无，允许 178，另允许
-//   __data_end/__heap_base（共 178 allowed），或调用方显式 expectedExports
-//   非空列表）；缺导出、类型不符、可选组只出现一部分、结果形状畸形或
+// - 导出名列表校验（统一 audit-core ABI v3 profile：176 必需导出 = 173 命名空间
+//   函数 + 2 core ABI + memory；M289 起 3 个 content-info 导出
+//   air_style_content_count/_len/_ptr 在 M349 提升为必需，允许面 178
+//   含 __data_end/__heap_base（共 178 allowed），或调用方显式 expectedExports
+//   非空列表）；缺导出、类型不符、结果形状畸形或
 //   audit-core profile 出现额外未声明导出一律抛 WxWasmLoaderError，绝不伪造成功。
 // - M186/M223/M232/M256 单核加载面：loadWxCoreWasm 以 audit-core profile 优先加载
 //   ABI v3 统一核心 audit_core.wasm（plain），宿主无法实例化时回退 .wasm.br
@@ -45,7 +45,6 @@ export const WX_WASM_ERROR_CODES = Object.freeze({
   EXPORTS_INVALID: 'WX_WASM_EXPORTS_INVALID',
   MISSING_EXPORTS: 'WX_WASM_MISSING_EXPORTS',
   UNEXPECTED_EXPORTS: 'WX_WASM_UNEXPECTED_EXPORTS',
-  OPTIONAL_EXPORTS_PARTIAL: 'WX_WASM_OPTIONAL_EXPORTS_PARTIAL',
   CORE_UNAVAILABLE: 'WX_WASM_CORE_UNAVAILABLE',
   CORE_ABI_INVALID: 'WX_WASM_CORE_ABI_INVALID',
   NON_CANONICAL_CORE_PATH: 'WX_WASM_NON_CANONICAL_CORE_PATH',
@@ -53,10 +52,10 @@ export const WX_WASM_ERROR_CODES = Object.freeze({
 
 export const WX_WASM_CORE_PROFILE = 'audit-core';
 // M256: unified core ABI v3 (crates/audit-core/dist-v3/audit_core.wasm):
-// abi 3, 173 required exports (170 namespace functions + 2 core ABI + memory),
-// 178 allowed names: 170 namespace + 3 optional content-info + 2 core ABI +
-// memory + __data_end/__heap_base; caps known mask 0x1ffe (bits 1..12 incl.
-// CAP_ARENA_HANDOFF 0x1000).
+// abi 3, 176 required exports (173 namespace functions + 2 core ABI + memory),
+// 178 allowed names: 173 namespace + 2 core ABI + memory + __data_end/__heap_base
+// (M349: the 3 content-info exports are required namespace exports); caps
+// known mask 0x1ffe (bits 1..12 incl. CAP_ARENA_HANDOFF 0x1000).
 export const WX_WASM_CORE_ABI_VERSION = 3;
 export const WX_WASM_CORE_CAPABILITY_MASK = 0x1ffe;
 export const WX_WASM_CORE_CAPABILITY_BITS = Object.freeze({
@@ -117,18 +116,18 @@ export class WxWasmLoaderError extends Error {
 }
 
 // 统一 audit-core ABI v3（P6 persistent core，crates/audit-core/dist-v3/audit_core.wasm）
-// 导出契约：八个命名空间共 170 个必需函数导出（44 air_layout_* + 17 air_style_* +
+// 导出契约：八个命名空间共 173 个必需函数导出（44 air_layout_* + 20 air_style_* +
 // 55 air_render_* + 15 fs_* + 11 air_hit_* + 9 air_svg_* + 12 air_anim_* +
 // 7 air_arena_*），加 air_core_abi_version / air_core_capabilities / memory /
-// __data_end / __heap_base 共 175 个基础导出名；必需列表 173 项（170 命名空间函数
+// __data_end / __heap_base 共 178 个导出名；必需列表 176 项（173 命名空间函数
 // + 2 core ABI + memory）不强制 __data_end/__heap_base。ABI v3 严格加性于 v2：
-// 新增 7 arena handoff registry 导出 + 4 layout + 2 style + 3 render handoff
-// 导出；v2 的 2 个附加 render 导出（air_render_text_shadow_count/_ptr）在 v3
-// 已并入必需命名空间集合。M289：audit-core 的 `abi-v3` feature 启用
-// style `content-info`，额外导出 3 个可选 content-info 函数
-// （air_style_content_count / _len / _ptr，SCT1 表访问器）；该可选组在
-// validateWasmExports 中强制全有或全无（0 或 3 个），允许面扩到 178 名，
-// 必需列表保持 173。其余任何未声明的额外导出仍然 fail-closed 拒绝。
+// 新增 7 arena handoff registry 导出 + 4 layout + 5 style（2 handoff + 3
+// content-info）+ 3 render 导出；v2 的 2 个附加 render 导出
+// （air_render_text_shadow_count/_ptr）在 v3 已并入必需命名空间集合。M289：
+// audit-core 的 `abi-v3` feature 启用 style `content-info`，额外导出 3 个
+// content-info 函数（air_style_content_count / _len / _ptr，SCT1 表访问器）；
+// M349 起该三导出为必需 v3 style 命名空间导出（不再有可选组，缺失即
+// MISSING_EXPORTS）。其余任何未声明的额外导出仍然 fail-closed 拒绝。
 export const AUDIT_CORE_NAMESPACE_EXPORTS = Object.freeze([
   'air_anim_abi_version',
   'air_anim_input_ensure',
@@ -260,6 +259,9 @@ export const AUDIT_CORE_NAMESPACE_EXPORTS = Object.freeze([
   'air_render_unsupported_feature',
   'air_render_unsupported_node',
   'air_style_abi_version',
+  'air_style_content_count',
+  'air_style_content_len',
+  'air_style_content_ptr',
   'air_style_errors_ptr',
   'air_style_input_ensure',
   'air_style_input_ptr',
@@ -306,18 +308,12 @@ export const AUDIT_CORE_FONT_EXPORTS = Object.freeze(AUDIT_CORE_NAMESPACE_EXPORT
 export const AUDIT_CORE_HIT_EXPORTS = Object.freeze(AUDIT_CORE_NAMESPACE_EXPORTS.filter((name) => name.startsWith('air_hit_')));
 // M256: under core ABI v3 the two former optional additive render exports
 // (air_render_text_shadow_count / _ptr) are part of the required 55-function
-// render namespace. M289: the 3 style content-info exports (enabled by the
-// core `abi-v3` feature) are an optional additive group — all 3 present or
-// none; a partial trio fails closed. They are allowed but not required.
-export const AUDIT_CORE_OPTIONAL_EXPORTS = Object.freeze([
-  'air_style_content_count',
-  'air_style_content_len',
-  'air_style_content_ptr',
-]);
-
+// render namespace. M349: the 3 style content-info exports (enabled by the
+// core `abi-v3` feature, M289) are required v3 namespace exports; there are
+// no optional exports left in the audit-core profile (173 namespace + 2 core
+// ABI + memory = 176 required; __data_end/__heap_base allowed but optional).
 export const AUDIT_CORE_EXPORTS = Object.freeze([
   ...AUDIT_CORE_NAMESPACE_EXPORTS,
-  ...AUDIT_CORE_OPTIONAL_EXPORTS,
   'air_core_abi_version',
   'air_core_capabilities',
   'memory',
@@ -337,7 +333,6 @@ export const WASM_EXPORT_PROFILES = Object.freeze({
     profile: 'audit-core',
     exportNames: AUDIT_CORE_EXPORTS,
     requiredExports: AUDIT_CORE_REQUIRED_EXPORTS,
-    optionalExports: AUDIT_CORE_OPTIONAL_EXPORTS,
     expectedExportCount: AUDIT_CORE_EXPORTS.length,
     requiredExportCount: AUDIT_CORE_REQUIRED_EXPORTS.length,
     rejectUnexpectedExports: true,
@@ -496,7 +491,6 @@ function resolveExpectedExports(options) {
   let expectedNames = null;
   let expectedSet = null;
   let allowedSet = null;
-  let optionalExports = null;
   let profileName = null;
   if (options.profile !== undefined) {
     if (typeof options.profile !== 'string' || !Object.prototype.hasOwnProperty.call(WASM_EXPORT_PROFILES, options.profile)) {
@@ -509,7 +503,6 @@ function resolveExpectedExports(options) {
     const profile = WASM_EXPORT_PROFILES[profileName];
     expectedNames = WASM_EXPORT_PROFILES[profileName].requiredExports;
     expectedSet = WASM_PROFILE_REQUIRED_SETS[profileName];
-    optionalExports = profile.optionalExports ?? null;
     if (profile.rejectUnexpectedExports === true) {
       allowedSet = WASM_PROFILE_ALLOWED_SETS[profileName];
     }
@@ -539,7 +532,7 @@ function resolveExpectedExports(options) {
       expectedSet = extra.seen;
     }
   }
-  return { expectedNames, profileName, allowedSet, optionalExports };
+  return { expectedNames, profileName, allowedSet };
 }
 
 function extractExportsObject(candidate) {
@@ -567,7 +560,7 @@ export function validateWasmExports(candidate, options = {}) {
       { phase: 'exports' },
     );
   }
-  const { expectedNames, profileName, allowedSet, optionalExports } = resolveExpectedExports(options);
+  const { expectedNames, profileName, allowedSet } = resolveExpectedExports(options);
   if (!expectedNames) return exportsObj;
 
   const missing = [];
@@ -610,43 +603,6 @@ export function validateWasmExports(candidate, options = {}) {
       WX_WASM_ERROR_CODES.EXPORTS_INVALID,
       { phase: 'exports', invalid },
     );
-  }
-  if (optionalExports && optionalExports.length > 0) {
-    const optionalPresent = [];
-    const optionalMissing = [];
-    const optionalInvalid = [];
-    for (const name of optionalExports) {
-      let present = false;
-      let value;
-      try {
-        present = name in exportsObj;
-        if (present) value = exportsObj[name];
-      } catch {
-        present = false;
-      }
-      if (!present || value === undefined) {
-        optionalMissing.push(name);
-        continue;
-      }
-      optionalPresent.push(name);
-      if (typeof value !== 'function') {
-        optionalInvalid.push({ name, reason: `optional export must be a function, got ${typeof value}` });
-      }
-    }
-    if (optionalInvalid.length > 0) {
-      throw new WxWasmLoaderError(
-        `validateWasmExports: invalid optional export(s) for ${label}: ${optionalInvalid.map((e) => `${e.name} (${e.reason})`).join(', ')}`,
-        WX_WASM_ERROR_CODES.EXPORTS_INVALID,
-        { phase: 'exports', invalid: optionalInvalid },
-      );
-    }
-    if (optionalPresent.length > 0 && optionalMissing.length > 0) {
-      throw new WxWasmLoaderError(
-        `validateWasmExports: optional export group must be all-or-nothing for ${label}: present [${optionalPresent.join(', ')}], missing [${optionalMissing.join(', ')}]`,
-        WX_WASM_ERROR_CODES.OPTIONAL_EXPORTS_PARTIAL,
-        { phase: 'exports', missing: optionalMissing },
-      );
-    }
   }
   if (allowedSet) {
     let ownNames;
@@ -807,8 +763,9 @@ export async function instantiateWxWasm(packagePath, options = {}) {
 }
 
 // M186/M223/M232/M256: single unified-core load path (audit_core.wasm / audit_core.wasm.br,
-// ABI v3 `audit-core` profile: 173 required exports = 170 namespace functions +
-// 2 core ABI + memory). Plain `.wasm` is attempted first; when the
+// ABI v3 `audit-core` profile: 176 required exports = 173 namespace functions +
+// 2 core ABI + memory, incl. the M349-required content-info trio). Plain
+// `.wasm` is attempted first; when the
 // host cannot instantiate it (missing file / compile failure in path mode) the
 // brotli twin `.wasm.br` is attempted once. Export/ABI validation failures are
 // never masked by the `.br` retry, and when both candidates fail the loader
@@ -882,9 +839,9 @@ export function verifyCoreWasmAbi(exportsObj, label = 'audit-core') {
 }
 
 // Load the unified persistent core through the wx wasm loader's `audit-core`
-// profile (173 required exports / 178 allowed: 170 namespace + 3 optional
-// content-info + 2 core ABI + memory + __data_end/__heap_base, abi 3, caps
-// 0x1ffe, strict unexpected-export rejection, ABI probe).
+// profile (176 required exports / 178 allowed: 173 namespace + 2 core ABI +
+// memory + __data_end/__heap_base, abi 3, caps 0x1ffe, strict
+// unexpected-export rejection, ABI probe).
 // Options:
 //   - options.packagePath (default WX_ENTRY_AUDIT_CORE_WASM_PATHS.core; only
 //     canonical audit-wasm/audit_core.wasm[.br] paths are accepted)
