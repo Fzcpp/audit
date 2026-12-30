@@ -19,7 +19,7 @@ function stripComments(text) {
 
 test('air-runtime source has the expected module files and keeps LF line endings', () => {
   const files = readdirSync(SRC_DIR).filter((f) => f.endsWith('.mjs')).sort();
-  assert.deepEqual(files, ['anim-kernel-adapter.mjs', 'diagnostics.mjs', 'index.mjs', 'render-anomaly-probe.mjs', 'render-plan-core.mjs', 'render-plan-kernel.mjs', 'render-plan.mjs', 'runtime.mjs', 'scheduler.mjs']);
+  assert.deepEqual(files, ['anim-kernel-adapter.mjs', 'diagnostics.mjs', 'index.mjs', 'render-anomaly-probe.mjs', 'render-plan-core.mjs', 'render-plan-kernel.mjs', 'render-plan.mjs', 'runtime.mjs', 'scheduler.mjs', 'style-record-v2-normalize.mjs']);
   for (const file of files) {
     const raw = readSource(file);
     assert.equal(raw.includes('\r'), false, `${file} must use LF line endings`);
