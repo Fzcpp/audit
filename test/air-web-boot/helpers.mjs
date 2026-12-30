@@ -1081,20 +1081,96 @@ export function createStubPresenterFactory(options = {}) {
 // this directory that exercise unrelated boot pipeline behavior use this
 // adapter: inline <style> texts / options.cssTexts are baked offline into a
 // precompiled rule table, a missing rules.apr1 + keyframes.json fetch is
-// synthesized from the fetched HTML, legacy options are stripped, and the
-// unified core wasm is injected for the real assembly. The fail-closed
-// contract itself is covered by web-prebake-default.test.mjs and
+// synthesized from the fetched HTML, legacy options are stripped, the
+// unified core wasm is injected for the real assembly, and a default baked
+// test FontAsset is injected for real-assembly boots (M313, see below). The
+// fail-closed contract itself is covered by web-prebake-default.test.mjs and
 // m76-web-boot-hotpath.test.mjs, which import the real factory.
 import {
   createAirGameBoot as createRealAirGameBoot,
 } from '../../src/air-web-boot/boot.mjs';
 import { bakeCssTextsToPrecompiledTable } from '../../tools/air-compiler/bake-rules.mjs';
+import { encodeFontAsset } from '../../src/air-font/font-asset.mjs';
 
 const LEGACY_BOOT_OPTION_KEYS = [
   'shaperWasmBytes', 'shaper', 'fontBytes', 'fontFaces', 'fontFamilies',
   'metricsProvider', 'rasterizeGlyph', 'rasterizeMissingGlyphs', 'legacyWasm',
   'allowCssTextCompile',
 ];
+
+// M313: the legacy 0.5em/1.2em deterministic metric fallback is gone (M273);
+// a real-assembly boot without a baked FontAsset fails closed in the assembly
+// font engine. Tests that exercise unrelated boot behavior get a default
+// baked test FontAsset mirroring the old fallback geometry (0.5em advance,
+// 0.8em/0.2em ascent/descent, no line gap) so generic text/layout boxes keep
+// their baseline values. Explicit fontAsset/fontAssets options win, and stub
+// assemblies (`deps.createAssembly`) keep the option surface verbatim for the
+// boot option-forwarding tests.
+const DEFAULT_TEST_FONT_ASSET_CACHE = new Map();
+
+function bootTestCollectFontCodePoints(sources) {
+  const seen = new Set();
+  // Printable ASCII is always covered: tests mutate textContent at runtime
+  // and fetched HTML is not known when the boot is created.
+  for (let cp = 0x20; cp <= 0x7e; cp += 1) seen.add(cp);
+  const addString = (value) => {
+    if (typeof value !== 'string') return;
+    for (const ch of value) {
+      const cp = ch.codePointAt(0);
+      if (!Number.isInteger(cp) || cp < 0x20 || (cp >= 0xd800 && cp <= 0xdfff)) continue;
+      seen.add(cp);
+    }
+  };
+  for (const source of sources) {
+    if (Array.isArray(source)) {
+      for (const item of source) addString(item);
+    } else if (typeof source === 'string') {
+      addString(source);
+    }
+  }
+  return Array.from(seen).sort((a, b) => a - b);
+}
+
+function bootTestDefaultFontAsset(sources) {
+  const codePoints = bootTestCollectFontCodePoints(sources);
+  const key = codePoints.join(',');
+  let bytes = DEFAULT_TEST_FONT_ASSET_CACHE.get(key);
+  if (!bytes) {
+    bytes = encodeFontAsset({
+      version: 2,
+      unitsPerEm: 1000,
+      fontSizePx: 1000,
+      ascenderUnits: 800,
+      descenderUnits: 200,
+      lineGapUnits: 0,
+      faceIndex: 0,
+      fontHash: 0x05ec1735,
+      codePoints,
+      advancesUnits: codePoints.map(() => 500),
+    });
+    DEFAULT_TEST_FONT_ASSET_CACHE.set(key, bytes);
+  }
+  return bytes;
+}
+
+function bootTestHasExplicitFontAsset(nextInput, nextOptions) {
+  for (const source of [nextInput, nextOptions]) {
+    if (!source || typeof source !== 'object') continue;
+    if (source.fontAsset !== undefined && source.fontAsset !== null) return true;
+    if (source.fontAssets !== undefined && source.fontAssets !== null) return true;
+    if (source.fontAssetFamily !== undefined && source.fontAssetFamily !== null) return true;
+    if (source.fontAssetUrl !== undefined && source.fontAssetUrl !== null) return true;
+    if (source.fontAssetsUrl !== undefined && source.fontAssetsUrl !== null) return true;
+  }
+  return false;
+}
+
+function bootTestInjectDefaultFontAsset(nextInput, nextOptions, sources) {
+  if (bootTestHasExplicitFontAsset(nextInput, nextOptions)) return;
+  const deps = nextOptions.deps && typeof nextOptions.deps === 'object' ? nextOptions.deps : null;
+  if (deps && typeof deps.createAssembly === 'function') return;
+  nextOptions.fontAsset = bootTestDefaultFontAsset(sources);
+}
 
 let cachedCoreWasm = null;
 function bootTestCoreWasm() {
@@ -1214,11 +1290,21 @@ export function createAirGameBoot(input = {}) {
   } catch {
     return createRealAirGameBoot(input);
   }
+  const extraCssTexts = [];
+  if (Array.isArray(opts.cssTexts)) {
+    for (const entry of opts.cssTexts) {
+      if (typeof entry === 'string' && entry.trim() !== '') extraCssTexts.push(entry);
+    }
+  }
   const hasExplicitRules = (opts.prebake !== undefined && opts.prebake !== null)
     || (opts.precompiledRules !== undefined && opts.precompiledRules !== null)
     || (opts.precompiledRulesUrl !== undefined && opts.precompiledRulesUrl !== null);
   if (hasExplicitRules) {
     const { nextInput, nextOptions } = bootTestCleanInput(input);
+    const explicitHtml = typeof nextOptions.html === 'string'
+      ? nextOptions.html
+      : (typeof nextInput.html === 'string' ? nextInput.html : null);
+    bootTestInjectDefaultFontAsset(nextInput, nextOptions, [explicitHtml, extraCssTexts]);
     nextInput.options = nextOptions;
     return createRealAirGameBoot(nextInput);
   }
@@ -1226,12 +1312,6 @@ export function createAirGameBoot(input = {}) {
     || (opts.keyframesUrl !== undefined && opts.keyframesUrl !== null)
     || (opts.keyframesOf !== undefined && opts.keyframesOf !== null)
     || (opts.getKeyframes !== undefined && opts.getKeyframes !== null);
-  const extraCssTexts = [];
-  if (Array.isArray(opts.cssTexts)) {
-    for (const entry of opts.cssTexts) {
-      if (typeof entry === 'string' && entry.trim() !== '') extraCssTexts.push(entry);
-    }
-  }
   const { nextInput, nextOptions } = bootTestCleanInput(input);
   delete nextOptions.cssTexts;
   delete nextInput.cssTexts;
@@ -1239,6 +1319,7 @@ export function createAirGameBoot(input = {}) {
   const inlineHtml = typeof nextOptions.html === 'string'
     ? nextOptions.html
     : (typeof nextInput.html === 'string' ? nextInput.html : null);
+  bootTestInjectDefaultFontAsset(nextInput, nextOptions, [inlineHtml, extraCssTexts]);
   let capturedHtml = inlineHtml;
   let cachedBaked = inlineHtml !== null ? bootTestBakedFor(inlineHtml, extraCssTexts) : null;
   const bakedForCaptured = () => {
