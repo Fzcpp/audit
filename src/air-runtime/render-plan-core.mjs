@@ -33,8 +33,9 @@
  *     adds the three handoff segment consumers); Core ABI 2 requires 52, Core
  *     ABI 3 / 4 / 5 require the 55-export base (the 43-export surface lacks
  *     RENDER_EXT and fails closed). The additive abi-v4 S2e exports (13),
- *     abi-v5 S2d exports (5), abi-v6 S2f exports (4), abi-v7 S2i exports (3)
- *     and abi-v8 GEOM-1 exports (2) are feature-detected, never required;
+ *     abi-v5 S2d exports (5), abi-v6 S2f exports (4), abi-v7 S2i exports (3),
+ *     abi-v8 GEOM-1 exports (2) and abi-v9 COMP-1 filter-matrix exports (3)
+ *     are feature-detected, never required;
  *   - every stride probe matches the ABI v3 row layouts (plus the probed
  *     S2e table strides when those exports are present).
  *
@@ -313,6 +314,27 @@
  *     `createDrawRenderPlan`. `plan.groups` / `plan.filters` stay full-plan
  *     indices on `drawPlan`.
  *
+ * M431 COMP-1 phase 2 composed filter-matrix table (kernel Cargo feature
+ * `abi-v9`, export feature-detection):
+ *   - Binding: when the bound core exports the 3 abi-v9 entry points
+ *     (`air_render_filter_matrix_count` / `_ptr` / `_stride_floats`, probed
+ *     to stride 20 f32) the adapter marks `filterMatrixAvailable`; a partial
+ *     surface (dist-v2/v3/v4/v5 cores or an abi-v8 kernel) leaves it false
+ *     and never calls the abi-v9 exports. A wrong stride fails closed with
+ *     `STRIDE_MISMATCH`, a throwing probe with `STRIDE_PROBE_FAILED`.
+ *   - Decode: when the matrix table is present it is read on the S2e path
+ *     (one 20-f32 row per filter-state descriptor row, same order):
+ *     `[itemIndex, matrix 9, offset 3, alpha, blurPx, flags, reserved x4]`.
+ *     Rows are validated fail-closed against the filter-state table (count,
+ *     itemIndex, alpha / blurPx / flags equality, finite matrix / offset,
+ *     zero reserved words). The descriptor's composed `matrix` / `offset` /
+ *     `alpha` / `blurPx` (and `colorMatrix` / `colorOffset` / `filterAlpha`
+ *     aliases) come straight from the kernel row; the per-step `steps`
+ *     matrices stay on the shared JS `filterMatrixFor` because the composite
+ *     filter-exec consumes descriptor step matrices directly. When the
+ *     exports are absent the descriptor falls back to the JS
+ *     `filterMatrixFor` / `composeFilterMatrices` re-derive path unchanged.
+ *
  * Core ABI v3 handoff segments: `buildFromSegments(input, segments)` (or
  * `buildPlan({ ...input, segments })`) consumes `STYLE_ROWS` (kind 1),
  * `STYLE_UST1` (kind 2) and `LAYOUT_TREE_LINKS` (11) + `LAYOUT_CHILDREN` (12)
@@ -539,6 +561,30 @@ export const RENDER_PLAN_CORE_S2I_EXPORTS = Object.freeze([
   'air_render_item_instance_range_count',
   'air_render_item_instance_range_ptr',
   'air_render_item_instance_range_stride_u32',
+]);
+// M431 COMP-1 phase 2 (kernel Cargo feature `abi-v9`, export
+// feature-detected): the kernel composes the per-filter-state 3x3 colour
+// matrix + 3-element offset from its resolved filter step rows and exposes
+// one 20-f32 row per filter-state descriptor row through
+// `air_render_filter_matrix_count` / `_ptr` / `_stride_floats`
+// (`[itemIndex, matrix 9, offset 3, alpha, blurPx, flags, reserved x4]`).
+// Lower cores (abi-v8 and below, including the committed dist-v4/v5 cores)
+// lack these exports and keep the JS `filterMatrixFor` /
+// `composeFilterMatrices` re-derive path.
+export const FILTER_MATRIX_STRIDE_FLOATS = 20;
+export const FILTER_MATRIX_OFF = Object.freeze({
+  ITEM_INDEX: 0,
+  MATRIX: 1,
+  OFFSET: 10,
+  ALPHA: 13,
+  BLUR_PX: 14,
+  FLAGS: 15,
+  RESERVED: 16,
+});
+export const RENDER_PLAN_CORE_ABI_V9_EXPORTS = Object.freeze([
+  'air_render_filter_matrix_count',
+  'air_render_filter_matrix_ptr',
+  'air_render_filter_matrix_stride_floats',
 ]);
 // Enumerable marker attached to `packed` / `drawPacked` when the kernel
 // itself expanded the instance stream (abi-v7 range table present). Consumers
@@ -1234,6 +1280,44 @@ export function validateRenderPlanCoreBinding(coreInput) {
     }
     s2iAvailable = true;
   }
+  // M431 COMP-1 phase 2: export feature-detection for the kernel abi-v9
+  // composed filter-matrix table. All 3 entry points must be functions and
+  // the row-stride probe must report 20 f32 words; a partial surface
+  // (dist-v2/v3/v4/v5 cores, or an abi-v8 kernel) leaves
+  // `filterMatrixAvailable` false so the adapter keeps the JS
+  // `filterMatrixFor` / `composeFilterMatrices` re-derive path and never
+  // calls the abi-v9 exports.
+  const filterMatrixFns = {};
+  let filterMatrixExportsPresent = true;
+  for (const name of RENDER_PLAN_CORE_ABI_V9_EXPORTS) {
+    const res = readProp(exportsObj, name);
+    if (!res.ok || typeof res.value !== 'function') {
+      filterMatrixExportsPresent = false;
+      break;
+    }
+    filterMatrixFns[name] = res.value;
+  }
+  let filterMatrixAvailable = false;
+  let filterMatrixStrideFloats = 0;
+  if (filterMatrixExportsPresent) {
+    try {
+      filterMatrixStrideFloats = filterMatrixFns.air_render_filter_matrix_stride_floats.call(exportsObj);
+    } catch (error) {
+      throw coreError(
+        `render-plan abi-v9 filter-matrix stride probe threw: ${errorText(error)}`,
+        RENDER_PLAN_CORE_ERROR.STRIDE_PROBE_FAILED,
+        { stride: 'filterMatrix', cause: error },
+      );
+    }
+    if (filterMatrixStrideFloats !== FILTER_MATRIX_STRIDE_FLOATS) {
+      throw coreError(
+        `render-plan abi-v9 filter-matrix stride mismatch: ${String(filterMatrixStrideFloats)} != ${FILTER_MATRIX_STRIDE_FLOATS}`,
+        RENDER_PLAN_CORE_ERROR.STRIDE_MISMATCH,
+        { stride: 'filterMatrixFloats', actual: filterMatrixStrideFloats, expected: FILTER_MATRIX_STRIDE_FLOATS },
+      );
+    }
+    filterMatrixAvailable = true;
+  }
   return Object.freeze({
     exports: exportsObj,
     memory,
@@ -1247,6 +1331,7 @@ export function validateRenderPlanCoreBinding(coreInput) {
     s2eAvailable,
     s2fAvailable,
     s2iAvailable,
+    filterMatrixAvailable,
     resourceStrideU32,
     imageItemStrideFloats,
     groupStrideFloats,
@@ -1255,6 +1340,7 @@ export function validateRenderPlanCoreBinding(coreInput) {
     filterFunctionStrideFloats,
     bgLayerInfoStrideFloats,
     itemInstanceRangeStrideU32,
+    filterMatrixStrideFloats,
   });
 }
 
@@ -1567,6 +1653,8 @@ export function createRenderPlanCoreAdapter(coreInput) {
     let filterSteps = new Float32Array(0);
     let filterFunctionCount = 0;
     let filterFunctions = new Float32Array(0);
+    let filterMatrixCount = 0;
+    let filterMatrices = new Float32Array(0);
     if (binding.s2eAvailable) {
       groupCount = e.air_render_group_count(handle) >>> 0;
       if (groupCount > 0) {
@@ -1611,6 +1699,23 @@ export function createRenderPlanCoreAdapter(coreInput) {
           Float32Array,
           { filterFunctionCount },
         );
+      }
+      // M431 COMP-1 phase 2: abi-v9 composed filter-matrix table (stride 20
+      // f32, one row per filter-state descriptor row in the same order).
+      // Only read when the bound core exposes the abi-v9 export surface; the
+      // committed dist-v4/v5 cores lack it and stay on the JS re-derive path.
+      if (binding.filterMatrixAvailable) {
+        filterMatrixCount = e.air_render_filter_matrix_count(handle) >>> 0;
+        if (filterMatrixCount > 0) {
+          filterMatrices = readOutputView(
+            'filterMatrices',
+            e.air_render_filter_matrix_ptr(handle) >>> 0,
+            filterMatrixCount,
+            FILTER_MATRIX_STRIDE_FLOATS,
+            Float32Array,
+            { filterMatrixCount },
+          );
+        }
       }
     }
     // M388 S2f: background-layer info table (stride 12 f32), present only on
@@ -1675,6 +1780,9 @@ export function createRenderPlanCoreAdapter(coreInput) {
       filterStepCount,
       filterFunctions,
       filterFunctionCount,
+      filterMatrices,
+      filterMatrixCount,
+      filterMatrixAvailable: binding.s2eAvailable && binding.filterMatrixAvailable,
       bgLayerInfo,
       bgLayerInfoCount,
       s2iAvailable: binding.s2iAvailable,
@@ -1908,6 +2016,9 @@ export function createRenderPlanCoreAdapter(coreInput) {
     // M394 S2i: same non-enumerable convention for the abi-v7 range-table
     // feature detection.
     Object.defineProperty(info, 's2iAvailable', { value: binding.s2iAvailable, enumerable: false });
+    // M431 COMP-1: same non-enumerable convention for the abi-v9 composed
+    // filter-matrix table feature detection.
+    Object.defineProperty(info, 'filterMatrixAvailable', { value: binding.filterMatrixAvailable, enumerable: false });
     return Object.freeze(info);
   }
 
@@ -1925,6 +2036,7 @@ export function createRenderPlanCoreAdapter(coreInput) {
     get s2eAvailable() { return binding.s2eAvailable; },
     get s2fAvailable() { return binding.s2fAvailable; },
     get s2iAvailable() { return binding.s2iAvailable; },
+    get filterMatrixAvailable() { return binding.filterMatrixAvailable; },
     get requiredExports() { return binding.requiredExports; },
     get disposed() { return state.disposed; },
     get handle() { return state.handle; },
@@ -6620,11 +6732,55 @@ function decodeFilterFunctionRows(filterFunctionWords) {
   return out;
 }
 
+// M431 COMP-1 phase 2: decode the abi-v9 composed filter-matrix table (one
+// 20-f32 row per filter-state descriptor row):
+// `[itemIndex, matrix 9, offset 3, alpha, blurPx, flags, reserved x4]`.
+function decodeFilterMatrixRows(filterMatrixWords) {
+  if (!(filterMatrixWords instanceof Float32Array) || filterMatrixWords.length === 0) return [];
+  const count = Math.floor(filterMatrixWords.length / FILTER_MATRIX_STRIDE_FLOATS);
+  const out = new Array(count);
+  for (let i = 0; i < count; i += 1) {
+    const base = i * FILTER_MATRIX_STRIDE_FLOATS;
+    const m = base + FILTER_MATRIX_OFF.MATRIX;
+    const o = base + FILTER_MATRIX_OFF.OFFSET;
+    out[i] = {
+      itemIndex: Math.round(filterMatrixWords[base + FILTER_MATRIX_OFF.ITEM_INDEX]),
+      matrix: [
+        filterMatrixWords[m],
+        filterMatrixWords[m + 1],
+        filterMatrixWords[m + 2],
+        filterMatrixWords[m + 3],
+        filterMatrixWords[m + 4],
+        filterMatrixWords[m + 5],
+        filterMatrixWords[m + 6],
+        filterMatrixWords[m + 7],
+        filterMatrixWords[m + 8],
+      ],
+      offset: [filterMatrixWords[o], filterMatrixWords[o + 1], filterMatrixWords[o + 2]],
+      alpha: filterMatrixWords[base + FILTER_MATRIX_OFF.ALPHA],
+      blurPx: filterMatrixWords[base + FILTER_MATRIX_OFF.BLUR_PX],
+      flags: Math.round(filterMatrixWords[base + FILTER_MATRIX_OFF.FLAGS]),
+      reserved: [
+        filterMatrixWords[base + FILTER_MATRIX_OFF.RESERVED],
+        filterMatrixWords[base + FILTER_MATRIX_OFF.RESERVED + 1],
+        filterMatrixWords[base + FILTER_MATRIX_OFF.RESERVED + 2],
+        filterMatrixWords[base + FILTER_MATRIX_OFF.RESERVED + 3],
+      ],
+    };
+  }
+  return out;
+}
+
 // Rebuild the JS `item.filterState` descriptor from the kernel descriptor
-// tables using the shared JS `filterMatrixFor` / `composeFilterMatrices` for
-// the f64 matrices / alpha (kernel owns the structural decisions; mirrors the
-// M297 parity contract and `buildElementFilterState` + `buildFilterState`).
-function reconstructFilterStateDescriptor(state, stepRows, functionRows, strings, itemIndex) {
+// tables. On abi-v9 cores the composed colour matrix / offset / alpha /
+// blurPx come straight from the kernel filter-matrix row (`matrixRow`); on
+// lower cores (or when the matrix row is absent) the f64 matrices / alpha
+// are re-derived through the shared JS `filterMatrixFor` /
+// `composeFilterMatrices` (mirrors the M297 parity contract and
+// `buildElementFilterState` + `buildFilterState`). The per-step `steps`
+// matrices stay on the shared JS `filterMatrixFor` in both paths because the
+// composite filter-exec consumes descriptor step matrices directly.
+function reconstructFilterStateDescriptor(state, stepRows, functionRows, strings, itemIndex, matrixRow) {
   const functions = functionRows
     .slice()
     .sort((a, b) => a.functionIndex - b.functionIndex)
@@ -6676,13 +6832,23 @@ function reconstructFilterStateDescriptor(state, stepRows, functionRows, strings
         alpha: 1,
       };
     });
-  let alpha = 1;
-  for (const fn of functions) {
-    if (fn.name === 'opacity') alpha *= filterMatrixFor('opacity', fn.value).alpha;
+  let alpha;
+  let blurPx;
+  let composed;
+  if (matrixRow) {
+    alpha = matrixRow.alpha;
+    blurPx = matrixRow.blurPx;
+    composed = { matrix: matrixRow.matrix, offset: matrixRow.offset };
+  } else {
+    alpha = 1;
+    for (const fn of functions) {
+      if (fn.name === 'opacity') alpha *= filterMatrixFor('opacity', fn.value).alpha;
+    }
+    composed = steps.length > 0
+      ? composeFilterMatrices(steps)
+      : { matrix: IDENTITY_FILTER_MATRIX.slice(), offset: [0, 0, 0], alpha: 1 };
+    blurPx = state.blurPx;
   }
-  const composed = steps.length > 0
-    ? composeFilterMatrices(steps)
-    : { matrix: IDENTITY_FILTER_MATRIX.slice(), offset: [0, 0, 0], alpha: 1 };
   const truncated = (state.flags & FILTER_STATE_FLAG.TRUNCATED) !== 0;
   const unsupported = [];
   for (const fn of functions) {
@@ -6703,7 +6869,7 @@ function reconstructFilterStateDescriptor(state, stepRows, functionRows, strings
     sepia: 0,
     invert: 0,
     hueRotateDeg: 0,
-    blurPx: state.blurPx,
+    blurPx,
     opacity: 1,
     supported: (state.flags & FILTER_STATE_FLAG.SUPPORTED) !== 0,
     unsupported,
@@ -6891,6 +7057,50 @@ function decodeKernelOutputs(out) {
   const filterStates = decodeFilterStateRows(out.filterStates);
   const filterSteps = decodeFilterStepRows(out.filterSteps);
   const filterFunctions = decodeFilterFunctionRows(out.filterFunctions);
+  // M431 COMP-1 phase 2: decode the abi-v9 composed filter-matrix table when
+  // the bound core exposes the exports. Contract: one row per filter-state
+  // row in the same order, with matching itemIndex / alpha / blurPx / flags
+  // and zero reserved words; any violation fails closed.
+  const filterMatrixAvailable = out.filterMatrixAvailable === true;
+  const filterMatrices = filterMatrixAvailable ? decodeFilterMatrixRows(out.filterMatrices) : [];
+  if (filterMatrixAvailable) {
+    if (filterMatrices.length !== filterStates.length) {
+      throw coreError(
+        `render-plan kernel filter-matrix table has ${filterMatrices.length} row(s) but the filter-state table has ${filterStates.length} row(s)`,
+        RENDER_PLAN_CORE_ERROR.INVALID_OUTPUT_RANGE,
+        { label: 'filterMatrices', matrixCount: filterMatrices.length, stateCount: filterStates.length },
+      );
+    }
+    for (let i = 0; i < filterStates.length; i += 1) {
+      const state = filterStates[i];
+      const row = filterMatrices[i];
+      if (row.itemIndex !== state.itemIndex) {
+        throw coreError(
+          `render-plan kernel filter-matrix row ${i} references item ${row.itemIndex} but filter-state row ${i} references item ${state.itemIndex}`,
+          RENDER_PLAN_CORE_ERROR.INVALID_OUTPUT_POINTER,
+          { label: 'filterMatrices', row: i, itemIndex: row.itemIndex, expectedItemIndex: state.itemIndex },
+        );
+      }
+      if (row.flags !== state.flags || !Object.is(row.alpha, state.alpha) || !Object.is(row.blurPx, state.blurPx)) {
+        throw coreError(
+          `render-plan kernel filter-matrix row ${i} (item ${row.itemIndex}) disagrees with its filter-state row (alpha ${row.alpha}/${state.alpha}, blurPx ${row.blurPx}/${state.blurPx}, flags ${row.flags}/${state.flags})`,
+          RENDER_PLAN_CORE_ERROR.INVALID_OUTPUT_RANGE,
+          { label: 'filterMatrices', row: i, itemIndex: row.itemIndex },
+        );
+      }
+      const finite = Number.isFinite(row.alpha) && Number.isFinite(row.blurPx)
+        && row.matrix.every((value) => Number.isFinite(value))
+        && row.offset.every((value) => Number.isFinite(value))
+        && row.reserved.every((word) => word === 0);
+      if (!finite) {
+        throw coreError(
+          `render-plan kernel filter-matrix row ${i} (item ${row.itemIndex}) carries a non-finite matrix/offset/alpha/blurPx or non-zero reserved word`,
+          RENDER_PLAN_CORE_ERROR.INVALID_OUTPUT_RANGE,
+          { label: 'filterMatrices', row: i, itemIndex: row.itemIndex },
+        );
+      }
+    }
+  }
   const filterStepsByItem = new Map();
   for (const row of filterSteps) {
     const list = filterStepsByItem.get(row.itemIndex);
@@ -6908,7 +7118,8 @@ function decodeKernelOutputs(out) {
     ? readUst1S2dInfo(preparedUst1)
     : null;
   const filterStrings = filterUst1Info ? filterUst1Info.strings : [];
-  for (const state of filterStates) {
+  for (let stateIndex = 0; stateIndex < filterStates.length; stateIndex += 1) {
+    const state = filterStates[stateIndex];
     const item = items[state.itemIndex];
     if (!item || item.role !== 'filter') {
       throw coreError(
@@ -6923,6 +7134,7 @@ function decodeKernelOutputs(out) {
       filterFunctionsByItem.get(state.itemIndex) || [],
       filterStrings,
       state.itemIndex,
+      filterMatrixAvailable ? filterMatrices[stateIndex] : null,
     );
     item.filterState = descriptor;
     item.filter = {
@@ -7695,6 +7907,8 @@ function decodeKernelOutputs(out) {
     filterStateCount: filterStates.length,
     filterStepCount: filterSteps.length,
     filterFunctionCount: filterFunctions.length,
+    filterMatrices,
+    filterMatrixCount: filterMatrices.length,
     gradTable: out.gradTable,
     clipTable: out.clipTable,
     itemInstanceRangeCount,
