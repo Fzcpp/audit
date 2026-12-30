@@ -210,9 +210,12 @@ function isBorderSpacingMathToken(token, expression, lengthCtx) {
   if (token.length > MAX_SPACING_CALC_LENGTH || token.includes('%')) return false;
   if (/(?:^|[^A-Za-z0-9_-])env\s*\(/i.test(token)) return false;
   if (!isSingleMathFunctionToken(token)) return false;
-  for (const m of token.matchAll(MATH_NUMBER_UNIT_RE)) {
-    const unit = m[1].toLowerCase();
+  const re = new RegExp(MATH_NUMBER_UNIT_RE.source, MATH_NUMBER_UNIT_RE.flags);
+  let match = re.exec(token);
+  while (match !== null) {
+    const unit = match[1].toLowerCase();
     if (unit !== '' && !SPACING_MATH_UNITS.has(unit)) return false;
+    match = re.exec(token);
   }
   return isNonNegativeCalc(expression, lengthCtx);
 }

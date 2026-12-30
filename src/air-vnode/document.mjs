@@ -79,7 +79,7 @@ function coerceDouble(value) {
 /** InvalidCharacterError 抛出：宿主有 DOMException 时用之，否则退化为同名 Error（wx 等无 DOMException 全局的环境）。 */
 function throwInvalidCharacterError(apiName, name) {
   const message = `Failed to execute '${apiName}' on 'Document': The string '${name}' is not a valid element name.`;
-  const HostDOMException = globalThis.DOMException;
+  const HostDOMException = typeof DOMException === 'function' ? DOMException : undefined;
   if (typeof HostDOMException === 'function') throw new HostDOMException(message, 'InvalidCharacterError');
   const err = new Error(message);
   err.name = 'InvalidCharacterError';
@@ -309,7 +309,7 @@ export class VirtualDocument extends VNode {
     }
     if (node.nodeType === 9) {
       const message = "Failed to execute 'importNode' on 'Document': The node provided is a document, which may not be imported.";
-      const HostDOMException = globalThis.DOMException;
+      const HostDOMException = typeof DOMException === 'function' ? DOMException : undefined;
       if (typeof HostDOMException === 'function') throw new HostDOMException(message, 'NotSupportedError');
       const err = new Error(message);
       err.name = 'NotSupportedError';

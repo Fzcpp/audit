@@ -116,14 +116,27 @@ export const STYLE_V2_REV2_RECORD_FIELDS = Object.freeze([
   'outline',
 ]);
 
+function objectFromEntries(entries) {
+  const out = {};
+  for (const [key, value] of entries) {
+    Object.defineProperty(out, key, {
+      value,
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
+  }
+  return out;
+}
+
 /** Kind -> table index in the binary stream (0..11). */
 export const SIDE_TABLE_INDEX = Object.freeze(
-  Object.fromEntries(SIDE_TABLE_KIND.map((kind, index) => [kind, index])),
+  objectFromEntries(SIDE_TABLE_KIND.map((kind, index) => [kind, index])),
 );
 
 /** Kind -> Rust `typed_style_v2` ref word (108..119), 0 = none semantics. */
 export const SIDE_TABLE_REF_WORD = Object.freeze(
-  Object.fromEntries(SIDE_TABLE_KIND.map((kind, index) => [kind, 108 + index])),
+  objectFromEntries(SIDE_TABLE_KIND.map((kind, index) => [kind, 108 + index])),
 );
 
 /**
@@ -971,7 +984,7 @@ function capturedFromCapture(value) {
 // ---------------------------------------------------------------------------
 
 const KIND_BY_REF_FIELD = Object.freeze(
-  Object.fromEntries(
+  objectFromEntries(
     Object.entries(REF_FIELD_BY_KIND)
       .filter(([, field]) => field !== null)
       .map(([kind, field]) => [field, kind]),

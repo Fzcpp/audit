@@ -715,12 +715,25 @@ export const KERNEL_EXPANDED_INSTANCE_STREAM = 'kernel-expanded';
 export const DEFAULT_ROOT_FONT_SIZE = 16;
 export const DEFAULT_MAX_GRADIENT_REPEAT_TILES = 512;
 export const MAX_GRADIENT_REPEAT_TILES = 4096;
+function objectFromEntries(entries) {
+  const out = {};
+  for (const [key, value] of entries) {
+    Object.defineProperty(out, key, {
+      value,
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
+  }
+  return out;
+}
+
 export const BLEND_CODE_BY_MODE = Object.freeze({
   ...LINEAR_BLEND_ID_BY_MODE,
   'plus-lighter': 16,
 });
 export const BLEND_MODE_BY_CODE = Object.freeze(
-  Object.fromEntries(Object.entries(BLEND_CODE_BY_MODE).map(([mode, code]) => [code, mode])),
+  objectFromEntries(Object.entries(BLEND_CODE_BY_MODE).map(([mode, code]) => [code, mode])),
 );
 export const ISOLATION_CODE_BY_KEYWORD = Object.freeze({ auto: 0, isolate: 1 });
 export const ISOLATION_KEYWORD_BY_CODE = Object.freeze(['auto', 'isolate']);

@@ -3057,8 +3057,21 @@ const DECODE_SCALAR_FIELDS = Object.freeze({
   opacity: 'OPACITY',
 });
 
+function objectFromEntries(entries) {
+  const out = {};
+  for (const [key, value] of entries) {
+    Object.defineProperty(out, key, {
+      value,
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
+  }
+  return out;
+}
+
 const SIDE_KIND_BY_WORD = Object.freeze(
-  Object.fromEntries(SIDE_TABLE_KIND.map((kind, index) => [SIDE_TABLE_REF_WORD[kind], kind])),
+  objectFromEntries(SIDE_TABLE_KIND.map((kind, index) => [SIDE_TABLE_REF_WORD[kind], kind])),
 );
 
 const DECODE_SIDE_FIELDS = Object.freeze({

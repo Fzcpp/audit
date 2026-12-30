@@ -294,7 +294,7 @@ function findBlockEnd(text, openIndex) {
 
 /** Split a `url(...)` argument into {href, rest}; returns null when `args` is not a bare url() token. */
 function extractUrlTarget(args) {
-  const rest = String(args == null ? '' : args).trimStart();
+  const rest = String(args == null ? '' : args).replace(/^[\s\uFEFF]+/, '');
   if (rest.length < 4 || rest.slice(0, 4).toLowerCase() !== 'url(') return null;
   let i = 4;
   while (i < rest.length && isSpaceChar(rest[i])) i += 1;

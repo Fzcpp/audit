@@ -66,6 +66,18 @@ function isPlainObject(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
+function settleAllPromises(promises) {
+  const settled = [];
+  for (const promise of promises) {
+    try {
+      settled.push(Promise.resolve(promise).then(() => undefined, () => undefined));
+    } catch {
+      settled.push(Promise.resolve());
+    }
+  }
+  return Promise.all(settled);
+}
+
 /**
  * Normalize `options.svg` into a frozen config, or `null` when inline-svg
  * wiring is disabled. Accepted shapes:
@@ -556,7 +568,7 @@ export function createAssemblySvgResources(options = {}) {
       const summary = loadSummary();
       return Promise.resolve({ ok: summary.error === 0 && !hasUploadFailure(), ...summary });
     }
-    return Promise.allSettled([...ensurePromises.values()]).then(() => {
+    return settleAllPromises([...ensurePromises.values()]).then(() => {
       if (disposed) return { ok: false, disposed: true, ...loadSummary() };
       syncDecodedEntries();
       const summary = loadSummary();

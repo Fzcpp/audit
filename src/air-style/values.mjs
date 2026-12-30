@@ -3799,7 +3799,7 @@ function normalizeTextOverflowToken(raw) {
     return null;
   }
   if (token.endsWith('!important')) {
-    token = token.slice(0, -10).trimEnd();
+    token = token.slice(0, -10).replace(/[\s\uFEFF]+$/, '');
   }
   return token === 'clip' ? 'clip' : (token === 'ellipsis' ? 'ellipsis' : null);
 }
@@ -3947,7 +3947,7 @@ function stripTrailingImportant(raw) {
   }
   if (!token) return null;
   if (token.endsWith('!important')) {
-    token = token.slice(0, -10).trimEnd();
+    token = token.slice(0, -10).replace(/[\s\uFEFF]+$/, '');
   }
   return token || null;
 }
