@@ -33,16 +33,10 @@ import { AirFontShaper } from '../../src/air-font/font-shaper.mjs';
 
 const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
 const AUDIT_ROOT = path.resolve(TEST_DIR, '..', '..');
-const FONT_WASM_PATH = path.join(AUDIT_ROOT, 'crates', 'audit-font-shaper', 'dist', 'audit_font_shaper.wasm');
 const CORE_WASM_PATH = path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist-v3', 'audit_core.wasm');
 const CORE_WASM_MODULE = new WebAssembly.Module(fs.readFileSync(CORE_WASM_PATH));
 const CORE_WASM_EXPORT_COUNT = WebAssembly.Module.exports(CORE_WASM_MODULE).length;
 const SRC_PATH = path.join(AUDIT_ROOT, 'src', 'platform', 'wx', 'wx-air-font.mjs');
-
-function readWasmBytes() {
-  const buf = fs.readFileSync(FONT_WASM_PATH);
-  return new Uint8Array(buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength));
-}
 
 function readCoreWasmBytes() {
   const buf = fs.readFileSync(CORE_WASM_PATH);
@@ -519,21 +513,45 @@ test('module hygiene: zero node imports, no eval/Function, no second font pipeli
 
 
 
-test('M223 loader cross-check: the retired standalone profile is rejected; the unified core profile passes on committed dist', async () => {
+test('M223/M329 loader cross-check: the retired standalone profile is rejected; the unified core profile passes on committed dist via an injected path host', async () => {
+  // M329/M336: readBytes/byte fallback are retired; host injection is the only
+  // loader seam. The retired standalone profile is rejected before any host call.
+  let hostCalls = 0;
   await assert.rejects(
     () => instantiateWxWasm('audit-wasm/audit_font_shaper.wasm', {
-      readBytes: () => readWasmBytes(),
       profile: 'audit-font-shaper',
+      host: {
+        instantiate() {
+          hostCalls += 1;
+          throw new Error('must not instantiate a retired standalone kernel');
+        },
+      },
     }),
     isLoaderError('WX_WASM_INVALID_OPTIONS'),
   );
+  assert.equal(hostCalls, 0, 'retired profile is rejected before any host instantiate');
+
+  const coreBytes = readCoreWasmBytes();
+  const loaded = [];
+  const host = {
+    instantiate(packagePath, imports) {
+      loaded.push(packagePath);
+      if (packagePath !== 'audit-wasm/audit_core.wasm') {
+        return Promise.reject(new Error(`unexpected package path ${packagePath}`));
+      }
+      return WebAssembly.instantiate(coreBytes, imports || {});
+    },
+  };
   const res = await instantiateWxWasm('audit-wasm/audit_core.wasm', {
-    readBytes: () => readCoreWasmBytes(),
+    host,
     profile: 'audit-core',
   });
+  assert.deepEqual(loaded, ['audit-wasm/audit_core.wasm']);
   assert.equal(res.profile, 'audit-core');
   assert.equal(res.exportCount, CORE_WASM_EXPORT_COUNT);
   assert.equal(res.validatedExports, true);
+  assert.equal(res.hostSource, 'options.host');
+  assert.equal(res.hostKind, 'injected');
 });
 
 test('M232/M256 P1 preloaded coreExports enforces the core ABI v3 / capability contract fail-closed', async () => {
