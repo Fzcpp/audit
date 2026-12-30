@@ -268,8 +268,7 @@ export const AUDIT_CORE_FINAL_FORM_REQUIRED_CAPABILITIES = 0x111e;
 
 // M256: under ABI v3 the two former optional additive render exports
 // (air_render_text_shadow_count / _ptr) are part of the required render
-// namespace, so the optional surface is empty.
-const AUDIT_CORE_OPTIONAL_EXPORT_NAMES = Object.freeze([]);
+// namespace, so the pinned surface has no optional exports.
 
 function pinnedExports(allNames, requiredNames, abiPin = null) {
   const required = new Set(requiredNames);
@@ -288,7 +287,7 @@ function pinnedExports(allNames, requiredNames, abiPin = null) {
 
 export const AUDIT_WASM_FINAL_FORM = Object.freeze({
   core: pinnedExports(
-    [...AUDIT_CORE_NAMESPACE_EXPORT_NAMES, ...AUDIT_CORE_OPTIONAL_EXPORT_NAMES, 'air_core_abi_version', 'air_core_capabilities', 'memory', '__data_end', '__heap_base'],
+    [...AUDIT_CORE_NAMESPACE_EXPORT_NAMES, 'air_core_abi_version', 'air_core_capabilities', 'memory', '__data_end', '__heap_base'],
     [...AUDIT_CORE_NAMESPACE_EXPORT_NAMES, 'air_core_abi_version', 'air_core_capabilities', 'memory'],
     {
       abiVersion: AUDIT_CORE_FINAL_FORM_ABI_VERSION,
@@ -414,9 +413,9 @@ function readWasmFileBytes(file) {
 }
 
 // ---------------------------------------------------------------------------
-// M92 final-form checks. The final form of a wx package ships the two audit
-// wasm modules either as plain .wasm or as brotli-compressed .wasm.br
-// artifacts (WXWebAssembly accepts both; docs/07 section 4), and carries
+// M92 final-form checks. The final form of a wx package ships the single
+// unified core as a plain .wasm and/or brotli-compressed .wasm.br twin
+// artifact (WXWebAssembly accepts both; docs/07 section 4), and carries
 // bundle-limits metadata declaring the platform byte limits it was built
 // against. The gate previously only checked plain-.wasm placement by path +
 // size: a zero-filled stub, a corrupt brotli stream, a wasm with the wrong
@@ -842,7 +841,7 @@ export function collectAuditWasmPlacement(files, subpackages) {
   const precompiledRulesInMain = precompiledRulesFiles.filter((f) => f.ownerType === 'main');
   // M92-R2: audit-named .wasm.br artifacts outside the canonical twin
   // paths. Legacy layout_kernel.wasm.br is already covered by the legacy
-  // list above; this collects only the two audit basenames misplaced.
+  // list above; this collects only the unified core basename misplaced.
   const strayWasmBrFiles = list
     .filter((f) => f && typeof f.path === 'string' && isStrayAuditWasmBrPath(f.path))
     .map((f) => ({
@@ -2469,8 +2468,8 @@ export function evaluateWxPackageSizes(input, options = {}) {
     }
     // M92/M196: .wasm.br final-form artifacts. A .br companion is valid only
     // as the brotli-compressed twin of the canonical wasm in the resolved
-    // mode (core-br -> core profile; legacy layout/font twins -> their own
-    // profiles): same subpackage placement, brotli-decompressible within
+    // mode (core-br -> core profile): same subpackage placement,
+    // brotli-decompressible within
     // budget, decompressed size above the same floor, and the inner module
     // must satisfy the pinned export surface. When the plain .wasm twin is
     // also present both must agree (the .br must decompress to the shipped

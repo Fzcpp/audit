@@ -35,7 +35,7 @@ function writeFile(filePath, content) {
   fs.writeFileSync(filePath, content);
 }
 
-test('M215 硬门阈值不可经编程 API limits 放宽（仅允许收紧；4MiB/30MiB/独立4MiB/普通预算4MiB 上限不可超）', () => {
+test('M215 硬门阈值不可经编程 API limits 放宽（仅允许收紧；4MiB/30MiB/独立4MiB 上限不可超；普通分包上限已按 ADR-029 移除）', () => {
   const overMainFiles = [
     { path: 'game.js', bytes: 5 * MiB },
   ];

@@ -66,7 +66,6 @@ import {
   cleanPackageWasmPath,
   instantiateWxWasm,
   loadWxCoreWasm,
-  selectCoreNamespaceExports,
   validateWasmExports,
   verifyCoreWasmAbi,
 } from '../../src/platform/wx/wx-wasm-loader.mjs';
@@ -148,7 +147,6 @@ export {
   cleanPackageWasmPath,
   instantiateWxWasm,
   loadWxCoreWasm,
-  selectCoreNamespaceExports,
   validateWasmExports,
   verifyCoreWasmAbi,
 };
