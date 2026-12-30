@@ -13,6 +13,10 @@ default = []
 # the additive layout/render abi-v2 exports and links the hit/svg/anim
 # namespaces (their `wasm-abi` C ABI modules). Off by default so the v1
 # artifact keeps its 112 exports / ABI 1 / capabilities 0x7e unchanged.
+# M307 (S2h-1): also enables `audit-anim-kernel/anim-v2` so the linked
+# `air_anim_sample` accepts flag bit2 (ANC1 context input) and bit3 (ANM1
+# metadata output); the 12 `air_anim_*` exports and capability mask stay
+# unchanged.
 abi-v2 = [
   "audit-layout-kernel/abi-v2",
   "audit-render-plan-kernel/abi-v2",
@@ -20,6 +24,7 @@ abi-v2 = [
   "audit-svg-kernel/wasm-abi",
   "audit-svg-kernel/core-embed",
   "audit-anim-kernel/wasm-abi",
+  "audit-anim-kernel/anim-v2",
 ]
 # M251/M289: core ABI v3 handoff profile. Implies abi-v2 and enables the
 # handoff-producer/consumer exports in the layout (44), style (20: 17 abi-v3

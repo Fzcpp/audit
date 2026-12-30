@@ -33,6 +33,12 @@
 // the audit-anim-kernel `contract.rs` path include for the M272 values.rs
 // `crate::contract::*` lookups): dist-v3 keeps the full content-info trio
 // (178 exports / 175 functions / style 20 / ABI 3 / 0x1ffe).
+// M307 enabled `audit-anim-kernel/anim-v2` in the core `abi-v2` feature
+// (inherited by `abi-v3`) and rebuilt `dist-v2`/`dist-v3` deterministically:
+// the linked `air_anim_sample` now accepts flag bits 2 (`ANC1` context) and
+// 3 (`ANM1` metadata); export surface unchanged (178 = 175 functions /
+// style 20 / ABI 3 / 0x1ffe, 12 `air_anim_*` functions). The v1 `dist/`
+// artifact is untouched.
 //
 // `tools/air-core-gate/core-gate.mjs` and `src/air-kernel-core/core-loader.mjs`
 // pin the same 175-export v3 surface, so the real-artifact gate evaluations

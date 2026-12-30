@@ -12,7 +12,11 @@ whose sampled value equals the static row) by extending the existing
 `air_anim_sample` flags/inputs/outputs — it adds **no** exports and no crate
 dependencies, so the 12-function `air_anim_*` surface stays frozen for core
 v3. Without `anim-v2` flag bits 2/3 stay rejected with status 2 and the
-default behaviour is unchanged. See "Opt-in `anim-v2` extension" below.
+default behaviour is unchanged. Since M307 the unified core's `abi-v2`
+feature (inherited by `abi-v3`) enables `audit-anim-kernel/anim-v2`, so the
+committed core `dist-v2`/`dist-v3` artifacts accept flag bits 2/3; the
+standalone `dist/audit_anim_kernel.wasm` stays a default-features build and
+still rejects them. See "Opt-in `anim-v2` extension" below.
 
 ## Exports
 
@@ -218,7 +222,10 @@ Output:
 Build with `--features anim-v2` to enable two additive `air_anim_sample`
 flag bits. The feature adds no exports and no dependencies; builds with the
 feature off keep `SAMPLE_FLAGS_KNOWN = 0x3` and reject bits 2..31 with
-status 2 exactly as before.
+status 2 exactly as before. The unified core's `abi-v2` profile (and
+`abi-v3`, which implies it) enables this feature since M307, so the
+`crates/audit-core/dist-v2` and `dist-v3` artifacts accept bits 2/3 with
+the frozen 12-function surface and unchanged capability masks.
 
 | flag | bit | meaning |
 |---|---:|---|
@@ -444,6 +451,16 @@ plus `KernelSession::sample` flag handling and
   identical; export surface 15 exports / 12 functions / 0 imports unchanged;
   same size as M279, sha differs because builds embed the checkout source
   path).
+  M307 (S2h-1) enabled `anim-v2` in the unified core's `abi-v2` feature
+  (inherited by `abi-v3`) and deterministically rebuilt
+  `crates/audit-core/dist-v2` (2,349,007 B, sha256
+  `7853331eb99bbc17695595654c2ce5aa40bf5a381c64f196cc3572fd82063b4c`) and
+  `dist-v3` (2,394,631 B, sha256
+  `2f1f3c8a41f81d2b9b00836ef5f12b589d404739bc524f92dc6439a4e7652e13`),
+  both still exporting the frozen 12 `air_anim_*` functions. No source in
+  this crate changed for M307, so the standalone `dist/audit_anim_kernel.wasm`
+  stays the M295 default-features artifact above (469,859 B /
+  `7791d311…`, flag bits 2/3 still rejected with status 2).
   M279 rebuild provenance (default features, extension code compiled out
   except the generalized default context path): 469,859 B, sha256
   `d17954014dd009199fed5f0b6b7afa25ddd183114fea90d9bbde812aca64873d`

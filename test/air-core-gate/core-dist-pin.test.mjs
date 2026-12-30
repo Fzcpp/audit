@@ -33,7 +33,9 @@
 //   the audit-anim-kernel `contract.rs` path include for the M272
 //   values.rs `crate::contract::*` lookups). Export surface stays 112 /
 //   abi 1 / 0x7e — size/sha are provenance in README/ABI/manifest, not
-//   pinned here).
+//   pinned here). M307 enabled `audit-anim-kernel/anim-v2` in the core
+//   `abi-v2` feature and rebuilt only `dist-v2`/`dist-v3`; this v1 artifact
+//   is unchanged (still 112 / abi 1 / 0x7e).
 //
 // The static pass proves the byte-level structure (magic/version, zero
 // imports, single memory32, exact 112-export pin, section order / index
