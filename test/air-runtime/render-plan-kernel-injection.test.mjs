@@ -370,9 +370,9 @@ test('M114 unified-core capability checks fail closed on missing, invalid or non
 
   // Core ABI version mismatch and probe throws.
   expectKernelError(
-    () => createRenderPlanKernel({ exports: unifiedExports(split, { abi: 4 }), memory: split.memory }),
+    () => createRenderPlanKernel({ exports: unifiedExports(split, { abi: 5 }), memory: split.memory }),
     RENDER_PLAN_KERNEL_ERROR.CORE_ABI_VERSION_MISMATCH,
-    (err) => err.abiVersion === 4 && err.expected === 2,
+    (err) => err.abiVersion === 5 && err.expected === 2,
   );
   expectKernelError(
     () => createRenderPlanKernel({
@@ -424,6 +424,32 @@ test('M114 unified-core capability checks fail closed on missing, invalid or non
     );
   }
   assert.equal(base.air_core_abi_version(), 2);
+
+  // Core ABI v4 (M376) is accepted with its 0x7ffe known mask; bits above
+  // 0x7ffe stay rejected and the RENDER bit is still required.
+  const v4Kernel = createRenderPlanKernel({
+    exports: unifiedExports(split, { abi: 4, caps: 0x7ffe }),
+    memory: split.memory,
+  });
+  assert.equal(v4Kernel.coreAbiVersion, 4);
+  assert.equal(v4Kernel.capabilities, 0x7ffe);
+  v4Kernel.dispose();
+  expectKernelError(
+    () => createRenderPlanKernel({
+      exports: unifiedExports(split, { abi: 4, caps: 0x7ffe | 0x8000 }),
+      memory: split.memory,
+    }),
+    RENDER_PLAN_KERNEL_ERROR.CAPABILITIES_INVALID,
+    (err) => err.reason === 'unknown-bits',
+  );
+  expectKernelError(
+    () => createRenderPlanKernel({
+      exports: unifiedExports(split, { abi: 4, caps: 0x7ffe & ~AIR_CORE_CAPABILITY.RENDER }),
+      memory: split.memory,
+    }),
+    RENDER_PLAN_KERNEL_ERROR.CAPABILITY_UNSUPPORTED,
+    (err) => err.namespace === 'render' && err.requiredBit === AIR_CORE_CAPABILITY.RENDER,
+  );
 
   // Memory disagreement between core wrapper and explicit option.
   const otherMemory = new WebAssembly.Memory({ initial: 1 });

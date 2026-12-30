@@ -1,12 +1,13 @@
 // M254: air-runtime bridge paths for Core ABI v3 handoff segments.
 //
 // Uses only air-runtime + air-kernel-core (the air-runtime source-scan
-// allowlist) with a standalone render kernel wasm wrapped in mock abi 2/3
+// allowlist) with a standalone render kernel wasm wrapped in mock abi 2/3/4
 // core probes:
 //   - render-plan-kernel.mjs: abi 3 profile constants (0x1ffe known mask,
-//     CAP_ARENA_HANDOFF 0x1000), kernel handoff surface gated on the three
-//     set_*_from_segment exports, buildFromSegments/setters pass-through,
-//     typed fail-closed on v2 / capability-less / bridge-mode kernels;
+//     CAP_ARENA_HANDOFF 0x1000) and abi 4 (0x7ffe known mask, M376), kernel
+//     handoff surface gated on the three set_*_from_segment exports,
+//     buildFromSegments/setters pass-through, typed fail-closed on v2 /
+//     capability-less / bridge-mode kernels;
 //   - runtime.mjs: invokeRenderPlanKernelFromSegments routes kernel handles and
 //     bare bridges, and fails closed (KERNEL_UNAVAILABLE) otherwise.
 
@@ -17,10 +18,12 @@ import { readFileSync } from 'node:fs';
 import {
   AIR_CORE_ABI_VERSION,
   AIR_CORE_ABI_VERSION_V3,
+  AIR_CORE_ABI_VERSION_V4,
   AIR_CORE_CAPABILITY,
   AIR_CORE_CAPABILITY_ARENA_HANDOFF,
   AIR_CORE_KNOWN_CAPABILITIES,
   AIR_CORE_KNOWN_CAPABILITIES_V3,
+  AIR_CORE_KNOWN_CAPABILITIES_V4,
   AIR_CORE_SUPPORTED_ABI_VERSIONS,
   RENDER_PLAN_KERNEL_ERROR,
   createRenderPlanKernel,
@@ -34,6 +37,7 @@ import {
 import {
   CORE_CAP_V3,
   CORE_KNOWN_MASK_V3,
+  CORE_KNOWN_MASK_V4,
 } from '../../src/air-kernel-core/capability-router.mjs';
 
 const RENDER_WASM_URL = new URL('../../crates/audit-render-plan-kernel/dist/audit_render_plan_kernel.wasm', import.meta.url);
@@ -100,10 +104,13 @@ function makeRuntime(extra = {}) {
 test('M254 render-plan kernel: abi 3 profile constants and handoff surface gated on exports/capability', () => {
   assert.equal(AIR_CORE_ABI_VERSION, 2);
   assert.equal(AIR_CORE_ABI_VERSION_V3, 3);
-  assert.deepEqual([...AIR_CORE_SUPPORTED_ABI_VERSIONS], [1, 2, 3]);
+  assert.equal(AIR_CORE_ABI_VERSION_V4, 4);
+  assert.deepEqual([...AIR_CORE_SUPPORTED_ABI_VERSIONS], [1, 2, 3, 4]);
   assert.equal(AIR_CORE_KNOWN_CAPABILITIES, 0xffe);
   assert.equal(AIR_CORE_KNOWN_CAPABILITIES_V3, 0x1ffe);
+  assert.equal(AIR_CORE_KNOWN_CAPABILITIES_V4, 0x7ffe);
   assert.equal(CORE_KNOWN_MASK_V3, 0x1ffe);
+  assert.equal(CORE_KNOWN_MASK_V4, 0x7ffe);
   assert.equal(CORE_CAP_V3.ARENA_HANDOFF, 0x1000);
   assert.equal(AIR_CORE_CAPABILITY_ARENA_HANDOFF, 0x1000);
   assert.ok((AIR_CORE_CAPABILITY.RENDER & 0x1ffe) !== 0);
@@ -188,15 +195,41 @@ test('M254 render-plan kernel: abi 3 profile constants and handoff surface gated
   assert.equal(v2Kernel.build({ viewport: { width: 10, height: 10 }, tables: {} }).itemCount, 0);
   v2Kernel.dispose();
 
-  // abi 3 unknown capability bit rejected; abi 4 rejected.
+  // abi 3 unknown capability bit rejected.
   expectKernelError(
     () => createRenderPlanKernel({ core: mockCore(split, { abi: 3, caps: 0x1ffe | (1 << 20) }) }),
     RENDER_PLAN_KERNEL_ERROR.CAPABILITIES_INVALID,
   );
+  // Core ABI v4 (M376) is accepted with its 0x7ffe known mask; the handoff
+  // surface stays gated on CAP_ARENA_HANDOFF + the three set_*_from_segment exports.
+  const v4Kernel = createRenderPlanKernel({ core: mockCore(split, { abi: 4, caps: 0x7ffe, handoff: true }) });
+  assert.equal(v4Kernel.coreAbiVersion, 4);
+  assert.equal(v4Kernel.capabilities, 0x7ffe);
+  assert.equal(v4Kernel.handoffAvailable, true);
+  assert.deepEqual({ ...v4Kernel.setTreeFromSegments(11, 12) }, {
+    ok: true, status: 0, nodesSegmentId: 11, childrenSegmentId: 12,
+  });
+  v4Kernel.dispose();
+  // v4 without CAP_ARENA_HANDOFF -> valid core, handoff unavailable.
+  const v4NoCap = createRenderPlanKernel({ core: mockCore(split, { abi: 4, caps: 0x6ffe, handoff: true }) });
+  assert.equal(v4NoCap.coreAbiVersion, 4);
+  assert.equal(v4NoCap.capabilities, 0x6ffe);
+  assert.equal(v4NoCap.handoffAvailable, false);
+  expectBridgeCode(
+    () => v4NoCap.setStylesFromSegment(1),
+    'HANDOFF_UNAVAILABLE',
+    (err) => err.requiredCapability === 0x1000,
+  );
+  v4NoCap.dispose();
+  // v4 rejects bits above 0x7ffe; v5 stays rejected as unsupported.
   expectKernelError(
-    () => createRenderPlanKernel({ core: mockCore(split, { abi: 4 }) }),
+    () => createRenderPlanKernel({ core: mockCore(split, { abi: 4, caps: 0x7ffe | 0x8000 }) }),
+    RENDER_PLAN_KERNEL_ERROR.CAPABILITIES_INVALID,
+  );
+  expectKernelError(
+    () => createRenderPlanKernel({ core: mockCore(split, { abi: 5 }) }),
     RENDER_PLAN_KERNEL_ERROR.CORE_ABI_VERSION_MISMATCH,
-    (err) => err.abiVersion === 4,
+    (err) => err.abiVersion === 5,
   );
   // abi 3 caps with only handoff feature bit but no RENDER bit still rejected.
   expectKernelError(
