@@ -145,6 +145,9 @@ export const DEFAULT_COLOR = '#000000';
 // helper on the JS oracle below; `configureSvgQueryKernel(adapter)` routes
 // the pure-compute helpers through `air_svg_query_*` exports
 // (`crates/audit-svg-kernel`, feature `svg-query`, `dist-query/` artifact).
+// M403: `configureSvgQueryKernelFromBinding(source)` feature-detects the
+// 6-export surface on a core binding / exports table / wasm instance and
+// installs the kernel only when present (absent -> JS oracle).
 let activeSvgQueryKernel = null;
 
 export const DROP_TAGS = new Set([
@@ -3846,6 +3849,10 @@ export function svgToDataUrl(markup) {
 // `activeSvgQueryKernel` stays null and every helper above runs its JS oracle
 // body. `configureSvgQueryKernel(adapter)` routes the pure-compute helpers
 // through the Rust exports; `clearSvgQueryKernel()` restores the oracle.
+// M403: `detectSvgQueryKernel` / `createSvgQueryKernelAdapterFromBinding` /
+// `configureSvgQueryKernelFromBinding` feature-detect the optional
+// `air_svg_query_*` surface on a unified-core binding, exports table or wasm
+// instance; absent -> null (JS fallback), partial or wrong ABI -> throw.
 // ---------------------------------------------------------------------------
 
 export const SVG_QUERY_KERNEL_ABI_VERSION = 1;
@@ -3892,6 +3899,8 @@ export const SVG_QUERY_KERNEL_REQUIRED_FUNCTIONS = Object.freeze([
   'air_svg_query_output_ptr',
   'air_svg_query_run',
 ]);
+
+const SVG_QUERY_KERNEL_ADAPTER_BRAND = Symbol('svgQueryKernelAdapter');
 
 function encodeSvgQueryUtf8(str) {
   const s = String(str);
@@ -4121,8 +4130,12 @@ function svgQueryOptionalString(value) {
  * missing exports / wrong ABI version throw a TypeError; non-OK op statuses
  * throw a RangeError (except the typed `UNRESOLVED` result of
  * `resolveVarTokenValue`, which returns null like the JS oracle).
+ *
+ * `memoryOverride` supplies the shared linear memory when the exports table
+ * does not carry `memory` itself (unified-core `{ exports, memory }` bindings
+ * keep the memory beside the exports table).
  */
-export function createSvgQueryKernelAdapter(wasmExports) {
+export function createSvgQueryKernelAdapter(wasmExports, memoryOverride = undefined) {
   if (!wasmExports || (typeof wasmExports !== 'object' && typeof wasmExports !== 'function')) {
     throw new TypeError('createSvgQueryKernelAdapter: wasmExports must be an object');
   }
@@ -4131,7 +4144,7 @@ export function createSvgQueryKernelAdapter(wasmExports) {
       throw new TypeError(`createSvgQueryKernelAdapter: missing export ${name}`);
     }
   }
-  const memory = wasmExports.memory;
+  const memory = memoryOverride === undefined ? wasmExports.memory : memoryOverride;
   if (!memory || !(memory.buffer instanceof ArrayBuffer)) {
     throw new TypeError('createSvgQueryKernelAdapter: missing wasm memory');
   }
@@ -4171,7 +4184,7 @@ export function createSvgQueryKernelAdapter(wasmExports) {
     return result.bytes;
   }
 
-  return {
+  const adapter = {
     abiVersion: abi,
     run,
     resolveVarTokens(value, scope, useFallback = false) {
@@ -4322,6 +4335,121 @@ export function createSvgQueryKernelAdapter(wasmExports) {
       return decodeSvgQueryUtf8(bytes);
     },
   };
+  Object.defineProperty(adapter, SVG_QUERY_KERNEL_ADAPTER_BRAND, { value: true, enumerable: false });
+  return Object.freeze(adapter);
+}
+
+/** True when `value` is an adapter built by `createSvgQueryKernelAdapter`. */
+export function isSvgQueryKernelAdapter(value) {
+  return Boolean(value)
+    && (typeof value === 'object' || typeof value === 'function')
+    && value[SVG_QUERY_KERNEL_ADAPTER_BRAND] === true;
+}
+
+function readSvgQueryBindingProperty(target, key) {
+  try {
+    return target[key];
+  } catch {
+    return undefined;
+  }
+}
+
+// Normalize the binding shapes accepted by feature detection into
+// `{ exports, memory }`: a raw exports table (with optional own `memory`), a
+// wasm `Instance` (`{ exports }`), a unified-core wrapper (`{ exports,
+// memory }`), or a created `svg-core-adapter` (which exposes both).
+function resolveSvgQueryKernelBinding(source) {
+  if (source === null || source === undefined) return null;
+  if (typeof source !== 'object' && typeof source !== 'function') return null;
+  const nested = readSvgQueryBindingProperty(source, 'exports');
+  if (nested !== null && nested !== undefined
+    && (typeof nested === 'object' || typeof nested === 'function')) {
+    const wrapperMemory = readSvgQueryBindingProperty(source, 'memory');
+    const memory = wrapperMemory !== null && wrapperMemory !== undefined
+      ? wrapperMemory
+      : readSvgQueryBindingProperty(nested, 'memory');
+    return { exports: nested, memory };
+  }
+  return { exports: source, memory: readSvgQueryBindingProperty(source, 'memory') };
+}
+
+/**
+ * Feature-detect the optional `air_svg_query_*` export surface on a core
+ * binding / exports table / wasm instance / svg-core-adapter:
+ *   - all 6 exports absent -> `{ available: false, adapter: null, ... }`
+ *     (the JS oracle stays in charge);
+ *   - all 6 present -> `{ available: true, adapter, ... }` (ABI version and
+ *     memory are validated by `createSvgQueryKernelAdapter`);
+ *   - a partial surface (1..5 exports) throws a TypeError (malformed core),
+ *     as does a wrong `air_svg_query_abi_version()`.
+ */
+export function detectSvgQueryKernel(source) {
+  if (isSvgQueryKernelAdapter(source)) {
+    return {
+      available: true,
+      adapter: source,
+      present: [...SVG_QUERY_KERNEL_REQUIRED_FUNCTIONS],
+      missing: [],
+    };
+  }
+  // A unified-core adapter that already feature-detected its query surface
+  // returns the same installed adapter object (stable identity).
+  const installed = readSvgQueryBindingProperty(source, 'queryKernel');
+  if (isSvgQueryKernelAdapter(installed)) {
+    return {
+      available: true,
+      adapter: installed,
+      present: [...SVG_QUERY_KERNEL_REQUIRED_FUNCTIONS],
+      missing: [],
+    };
+  }
+  const binding = resolveSvgQueryKernelBinding(source);
+  const present = [];
+  const missing = [];
+  if (binding !== null) {
+    for (const name of SVG_QUERY_KERNEL_REQUIRED_FUNCTIONS) {
+      if (typeof readSvgQueryBindingProperty(binding.exports, name) === 'function') {
+        present.push(name);
+      } else {
+        missing.push(name);
+      }
+    }
+  } else {
+    missing.push(...SVG_QUERY_KERNEL_REQUIRED_FUNCTIONS);
+  }
+  if (present.length === 0) {
+    return { available: false, adapter: null, present, missing };
+  }
+  if (missing.length > 0) {
+    throw new TypeError(
+      `detectSvgQueryKernel: incomplete air_svg_query_* export surface (missing ${missing.join(', ')})`,
+    );
+  }
+  const adapter = createSvgQueryKernelAdapter(binding.exports, binding.memory);
+  return { available: true, adapter, present, missing };
+}
+
+/**
+ * Build the query kernel adapter for a binding when the optional
+ * `air_svg_query_*` exports are present, else return null so callers stay on
+ * the JS oracle. Throws on a partial surface or a malformed ABI probe.
+ */
+export function createSvgQueryKernelAdapterFromBinding(source) {
+  if (isSvgQueryKernelAdapter(source)) return source;
+  return detectSvgQueryKernel(source).adapter;
+}
+
+/**
+ * Feature-detect and install the query kernel for a binding in one step:
+ * when the 6 `air_svg_query_*` exports are present the module-level helpers
+ * route through the kernel; when absent (or `source` is null) the active
+ * kernel is cleared and the JS oracle stays in charge. Returns the installed
+ * adapter, or null.
+ */
+export function configureSvgQueryKernelFromBinding(source) {
+  const adapter = createSvgQueryKernelAdapterFromBinding(source);
+  activeSvgQueryKernel = adapter;
+  return adapter;
 }
 
 /**
