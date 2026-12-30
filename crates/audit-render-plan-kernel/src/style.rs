@@ -23,6 +23,7 @@ pub const WORD_OVERFLOW_X: usize = 5;
 pub const WORD_OVERFLOW_Y: usize = 6;
 pub const WORD_BORDER_TOP_WIDTH_UNIT: usize = 35;
 pub const WORD_BORDER_TOP_WIDTH_VALUE: usize = 36;
+pub const WORD_PADDING_TOP_UNIT: usize = 27;
 pub const WORD_Z_INDEX_KIND: usize = 81;
 pub const WORD_Z_INDEX_VALUE: usize = 82;
 pub const WORD_OPACITY_KIND: usize = 83;
@@ -80,6 +81,12 @@ pub struct DecodedStyle {
     pub border_widths: [f64; 4],
     /// max of the four side widths (mirrors normalizeStyle / normalizeStyleRecord).
     pub border_width: f64,
+    /// [top, right, bottom, left] padding px (words 27..34 unit/value pairs, px
+    /// only; non-px units decode as 0 and set `padding_non_px`). Used by the
+    /// pseudo content-box computation (`contentBoxRect`).
+    pub padding_widths: [f64; 4],
+    /// True when any padding unit word is set to a non-px unit.
+    pub padding_non_px: bool,
     pub border_style: u32,
     pub bg_color: [f64; 4],
     pub color: [f64; 4],
@@ -198,6 +205,24 @@ pub fn decode_style(row: &[u32]) -> Result<DecodedStyle, StyleError> {
         .max(border_widths[2])
         .max(border_widths[3]);
 
+    let mut padding_widths = [0.0f64; 4];
+    let mut padding_non_px = false;
+    for (i, slot) in padding_widths.iter_mut().enumerate() {
+        let unit_word = WORD_PADDING_TOP_UNIT + i * 2;
+        let value_word = unit_word + 1;
+        match row[unit_word] {
+            UNIT_UNSET => *slot = 0.0,
+            UNIT_PX => {
+                let v = f32_bits_to_f64(row[value_word]);
+                *slot = finite_or(v, 0.0).max(0.0);
+            }
+            _ => {
+                padding_non_px = true;
+                *slot = 0.0;
+            }
+        }
+    }
+
     let border_style = decode_enum(row, WORD_BORDER_STYLE, BORDER_STYLE_DOTTED)?;
     if row[WORD_VISIBILITY] != 0 {
         return Err(StyleError::Unsupported(crate::FEATURE_VISIBILITY));
@@ -308,6 +333,8 @@ pub fn decode_style(row: &[u32]) -> Result<DecodedStyle, StyleError> {
         opacity,
         border_widths,
         border_width,
+        padding_widths,
+        padding_non_px,
         border_style,
         bg_color,
         color,

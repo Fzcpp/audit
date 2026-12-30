@@ -26,6 +26,10 @@ exports with `abi-v3` on; the 52/55 `abi-v2` surface stays unchanged) and
 StyleRecord v2 schema rev 1 acceptance under `abi-v3` — see "ABI v3" at the
 end of this document.
 
+M258 (2026-12-30) adds pseudo-element support (`::before` / `::after`) via
+tree node kind 2 without changing any export surface (43/46 feature-off,
+52/55 `abi-v2`, 55/58 `abi-v3`) — see "Pseudo elements (M258)" below.
+
 ## Reference JS parity targets
 
 All parity checks compare against the live JS implementation:
@@ -327,7 +331,12 @@ Handle table is a thread-local `RefCell<Vec<Option<RenderSession>>>`; handle
   layer (`FEATURE_BG_LAYER_REPEATING_TILED`), 23 = backgroundLayers repeating
   clipped cycle-window layer (`FEATURE_BG_LAYER_REPEATING_CLIPPED`),
   24 = element opacity < 1 with a filter/backdrop-filter isolation trigger
-  (`FEATURE_GROUP_ISOLATION`).
+  (`FEATURE_GROUP_ISOLATION`), 25 = pseudo content text-decoration
+  (`FEATURE_PSEUDO_DECORATION`), 26 = pseudo content selection highlight
+  (`FEATURE_PSEUDO_SELECTION`), 27 = pseudo content `background-clip: text`
+  gradient fill (`FEATURE_PSEUDO_TEXT_GRADIENT`), 28 = non-px padding unit on
+  a pseudo style row when the pseudo content box is computed
+  (`FEATURE_PSEUDO_CONTENT_BOX_UNIT`).
 - Protocol error codes added in v2: `gradient-ref-out-of-range`,
   `gradient-row-invalid`, `gradient-descriptor-invalid`,
   `gradient-stop-range-out-of-bounds`, `gradient-stop-row-invalid`.
@@ -336,6 +345,11 @@ Handle table is a thread-local `RefCell<Vec<Option<RenderSession>>>`; handle
   `transform-baked-shift-not-translation`.
 - Protocol error codes added under `abi-v2` (M231): `filter-ref-out-of-range`,
   `backdrop-filter-ref-out-of-range`, `text-extras-ref-out-of-range`.
+- Protocol error codes added by M258 (pseudo nodes): `pseudo-code-invalid`,
+  `pseudo-flags-invalid`, `pseudo-origin-invalid`,
+  `pseudo-origin-node-id-mismatch`, `pseudo-node-has-children`,
+  `pseudo-not-in-origin-children`, `pseudo-child-order-invalid`,
+  `pseudo-clip-out-of-bounds`, `pseudo-clip-non-finite`.
 
 ### Export list (43 functions; plus `memory`, `__data_end`, `__heap_base`)
 
@@ -402,9 +416,35 @@ Handle table is a thread-local `RefCell<Vec<Option<RenderSession>>>`; handle
 ### Input row layouts (all u32 words; float payloads are IEEE-754 f32 bits)
 
 Node row (stride 12): `[parent i32 (-1 root), child_start, child_count,
-node_id i32, style_row, run_row (0xffffffff = none), kind (0 element / 1 text),
-rect_flags (bit0 has_rect), rect x,y,w,h]`. Node 0 is the root (parent -1);
-children CSR preserves document order.
+node_id i32, style_row, run_row (0xffffffff = none), kind (0 element / 1 text
+/ 2 pseudo), rect_flags (bit0 has_rect), rect x,y,w,h]`. Node 0 is the root
+(parent -1, must be an element or text node); children CSR preserves document
+order.
+
+Pseudo node rows (kind 2, M258; see "Pseudo elements (M258)" below):
+- `parent` is the origin element node index (must be kind 0 and list this
+  pseudo index in its children CSR; the origin's `node_id` must equal the
+  pseudo row's `node_id`, which is the emitted item `nodeId`).
+- `node_id` is the origin node id (mirrors JS `item.nodeId` for pseudo items).
+- `style_row` is the pseudo's own StyleRecord v2 row; `run_row` is the pseudo
+  content run chain head (`0xffffffff` = no runs; same run/glyph row
+  encoding as text nodes, run rect fallback is the pseudo content box).
+- `rect_flags`: bit0 `has_rect` (absent = fall back to the origin layout
+  rect), bits 1..2 pseudo code (`1 = ::before`, `2 = ::after`; 0 / 3 fail
+  `pseudo-code-invalid`), bit3 content non-empty (placeholder eligible), bit4
+  `PSEUDO_FLAG_EXTRA_CLIP` (descriptor `clipRect`: `child_start` is the index
+  in the children CSR of 4 f32-bit words `[x, y, w, h]` and `child_count`
+  must be 4), bit5 decoration requested (feature 25), bit6 selection
+  requested (feature 26), bit7 text gradient requested (feature 27). Bits
+  8..31 must be zero (`pseudo-flags-invalid`). Without bit4, `child_start`
+  and `child_count` must be 0 (`pseudo-node-has-children`).
+- Pseudo ordering contract: the origin's children CSR lists all `::before`
+  pseudo nodes first (sorted by descriptor order), then real children in
+  document order, then `::after` pseudo nodes (sorted by descriptor order).
+  With that order the kernel's stable `(z-index, order-index)` sort matches
+  JS `orderPaintEntries` exactly (JS gives `::before` order
+  `i - beforeCount` and `::after` `children.length + i`, with `z` from the
+  pseudo style row); any other arrangement fails `pseudo-child-order-invalid`.
 
 Style row (stride 128): StyleRecord v2 as in `src/air-contracts/style-record-v2.mjs`
 plus paint words 86..106.
@@ -466,14 +506,16 @@ record or the already-resolved pure-translation matrix, and set
 - `air_render_item_count(h)`, `air_render_items_ptr(h)` — flat f32 rows, stride
   72; offsets are constants in `src/lib.rs` (`ITEM_OFF_*`) and mirrored in
   `test/air-render-plan-kernel/helpers.mjs`. Fields: kind, role (1 background,
-  2 border, 3 glyph, 4 gradient, 5 shadow, 6 backdrop-blur, 7 filter), nodeId,
-  rect(4), radius(4), color(4),
+  2 border, 3 glyph, 4 gradient, 5 shadow, 6 backdrop-blur, 7 filter, 8
+  pseudo-content placeholder), nodeId, rect(4), radius(4), color(4),
   borderColor(4),
   borderWidth, clip present+rect(4), textureRef (word 67 present flag; raw
   numeric value in word 25), texOrAtlasPage,
   glyphUvs present+4, uvRect present+4, auxHandle, flags, opacity, extra(4),
   borderWidths present+4, aExtra present+4, borderStyle present+code,
-  textStroke present+width+color(4), radiusY present+4; 68..71 reserved.
+  textStroke present+width+color(4), radiusY present+4; word 68 pseudo code
+  (0 non-pseudo, 1 `::before`, 2 `::after`), word 69 pseudo-content
+  placeholder marker (1 = placeholder BOX role 8), words 70..71 reserved 0.
   The item transform matrix/origin is stored in the separate item matrix table
   below (the 72-float item row itself stays unchanged from v2).
 - `air_render_item_matrices_ptr(h)` — per-item transform table, f32, stride
@@ -548,10 +590,13 @@ slice; they are listed so no caller mistakes the prototype for full parity:
   table outside the `abi-v2` slice (legacy inputs carry no clip-shape rows so
   word 111 keeps its pre-slice feature 4 failure; under `abi-v2` table 3
   clipShapes resolve into the clip table — see Consumption; rectangular clips
-  remain per-instance `aClipRect` like JS), pseudo elements, selection highlights, text decorations, ellipsis, text
+  remain per-instance `aClipRect` like JS), selection highlights, text decorations, ellipsis, text
   fill / background-clip:text, text gradients, style-level
   `-webkit-text-stroke` (only glyph row strokes are supported),
-  animations/transitions sampling, ellipsis.
+  animations/transitions sampling, ellipsis. Pseudo elements are supported as
+  the M258 slice below; pseudo content decoration / selection /
+  background-clip:text gradient and the placeholder text string stay
+  fail-closed or adapter-side.
 - **Style inputs**: percent/em/rem/etc. border widths (fail closed with
   feature 13), percentage/raw border radius (numeric px only), `visibility:
   hidden/collapse` (feature 15), SideRef tables 115, 116, 118, 119 (features
@@ -582,7 +627,11 @@ slice; they are listed so no caller mistakes the prototype for full parity:
   never checks display on text nodes — pruning happens on the element
   ancestor). Multi-run text nodes are carried as a `next_run` chain of run
   rows; fields with no row slot (run text, run textStroke, run decorations,
-  selection, ellipsis) remain outside the slice.
+  selection, ellipsis) remain outside the slice. Pseudo content shares the
+  same run/glyph rows; the placeholder `text` string, glyph `text`, pseudo
+  textDecoration / selectionStyle / textGradient fields and per-glyph/run
+  text-shadow overrides are not carried in the 72-float item row (see the
+  Pseudo elements section).
 - **Mirrors/metadata**: `boxes`, `textRuns`, `images`, `backdropBlurs`,
   `filters`, `groups`, `backgroundLayers`, `backgroundClipText`,
   `texturePages`, `nodeParentIds`, `nodeClipShapes` are not produced; the
@@ -1264,3 +1313,191 @@ bytes depend on source path/toolchain, size/sha are provenance only.) The
 0 imports, 58 exports (55 functions). Core rebuild (`crates/audit-core`
 `abi-v3` / `dist-v3`) follows after the S5-1/S5-2/S5-5 missions, out of this
 mission's scope.
+
+## Pseudo elements (M258, default + abi-v2 + abi-v3 surface unchanged)
+
+M258 extends the tree input with node kind 2 (`::before` / `::after`) and the
+output with pseudo / placeholder item markers, mirroring JS `visitPseudo` and
+`emitPseudoContent` (`src/air-runtime/render-plan.mjs`). No export is added:
+the feature-off artifact stays 43 functions / 46 exports, `abi-v2` 52/55 and
+`abi-v3` 55/58.
+
+### Semantics (per pseudo node)
+
+- **Origin binding / paint order**: the pseudo node's `parent` is its origin
+  element index and the origin's children CSR lists the pseudo node (see the
+  node row contract above). Because the CSR puts `::before` nodes first, real
+  children next and `::after` nodes last (each bucket in descriptor order),
+  the existing sibling sort (negative z ascending, z=0 document order,
+  positive z ascending, ties by order index) reproduces JS
+  `orderPaintEntries` exactly, including pseudo `zIndex` from the pseudo
+  style row. A `display:none` origin prunes the pseudo with the rest of its
+  subtree; a `display:none` pseudo style row is skipped after style decode
+  (and before the pseudo subcase / SideRef checks, mirroring JS
+  `visitPseudo` returning on `display:none`).
+- **Box rect**: `node.rect` when `rect_flags` bit0 is set, else the origin
+  node's layout rect (JS `entry.layoutBox ?? originRect`). A missing rect or
+  `w <= 0` / `h <= 0` paints nothing (JS returns before paint).
+- **Style / side tables**: the pseudo style row drives the same decode and
+  fail-closed checks as an element row (`display`, `overflow`, border widths,
+  z-index, opacity, border style, visibility, colors, radii, padding words
+  27..34 px, SideRef words 108..119). Side-table refs resolve with the same
+  rules as elements (legacy `set_gradients` / `set_transforms`, or the UST1
+  tables under `abi-v2`; shadows, clipShapes, backgroundLayers, filters,
+  backdropFilters, textExtras). Error precedence mirrors the element visit:
+  decode -> `display:none` prune -> pseudo subcase flags (25/26/27) ->
+  `side_ref_feature` -> side row resolution (gradient, transform, clip shape,
+  shadow, backgroundLayers, filters, backdropFilters, textExtras) -> opacity
+  < 1 own filter/backdrop group-isolation check (feature 24) -> rect validity
+  / zero-rect skip -> paint. Visited pseudo nodes therefore validate their
+  side rows fail-closed even when their rect is missing or zero-sized, like
+  elements.
+- **Opacity**: `clamp01(origin accumulated opacity * pseudo style opacity)`;
+  the pseudo's own paint items (box, gradient, shadows, composite items,
+  content glyphs, placeholder) carry that opacity and scaled colors.
+- **Transform**: word 110 resolves against the pseudo rect (percent translate
+  uses the pseudo box `w`/`h`; origin axes resolve against the pseudo box).
+  Mirroring JS `elementLocalTransform(originNode, style, rect, true)`, the
+  layout-baked pure-translation shift (transform row flag bit 1) is ignored
+  for pseudo nodes: the paint rect is never shifted by `baked_shift` (the
+  matrix still applies). Box items carry the resolved origin px; placeholder
+  items resolve their origin token against the content box (JS
+  `renderPlanItemToInstanceFields` uses the item rect, which is the content
+  box for placeholders); GLYPH items never carry an origin (JS `emitItem`
+  drops `transformOrigin` for GLYPH kind), keeping `[0, 0]` origin slots.
+- **Clip**: the origin's child clip (`ctx.clip_layout` -> screen px) further
+  intersected with the descriptor `clipRect` carried by
+  `PSEUDO_FLAG_EXTRA_CLIP` (children CSR 4 f32-bit words at `child_start`,
+  `child_count` = 4). Items of the pseudo carry that `clip_rect`; box /
+  shadow / glyph / placeholder culls use it.
+- **Box paint**: the element `paintBoxSurface` path runs with the pseudo
+  style, rect, matrix, origin, opacity and side-table extras (backdrop blur
+  before, outer shadows, background color / backgroundLayers gradient layers /
+  legacy gradient / border, inset shadows, filter after). Every item emitted
+  for the pseudo (including clip-path interned items and shadow/gradient
+  items) gets item row word 68 = pseudo code (1 before / 2 after).
+- **Content runs**: when `run_row != 0xffffffff`, the linked run chain is
+  walked like a text node's runs. Run rect resolution follows
+  `normalizeTextRuns` with the pseudo **content box** (`contentBoxRect`:
+  border box inset by border widths + padding words 27..34 px; falls back to
+  the border box when the insets would invert it) as the fallback rect.
+  JS `totalGlyphs` is mirrored by counting paintable glyphs (finite positive
+  glyph rect, JS `normalizeGlyph`) across runs whose rect resolves valid:
+  - if the count is `> 0`, each run emits GLYPH items through the element
+    glyph path (run/glyph culling, run color > glyph color > effective style
+    color, glyph UVs, texture ref / page, glyph-row stroke > pseudo style
+    textExtras stroke via word 117, text-shadow layers from pseudo style word
+    109 -> text-shadow output table). Pseudo content glyph items carry the
+    **pseudo local matrix** (JS `emitPseudoContent` passes `localMatrix`)
+    with `[0, 0]` origin slots, `clip_rect`, origin node id and pseudo code.
+    A run chain whose glyphs are all clipped still emits nothing and no
+    placeholder.
+  - if the count is `0`, a non-empty content (`PSEUDO_FLAG_CONTENT`) emits
+    one placeholder BOX item: `kind = 1`, `role = 8` (`pseudo-content`),
+    `nodeId` = origin node id, rect = content box in screen px, radius =
+    `resolveBoxRadii` against the pseudo border box (circular numeric radii;
+    same radii -> `radiusY` absent), `color` = pseudo textExtras fill override
+    (word 117, adapter contract: only when JS `background-clip: text` would
+    apply it) else the pseudo style `color`, alpha `clamp01(a * opacity)`,
+    transparent border / zero border width, pseudo matrix, origin px resolved
+    against the content box (or `[0, 0]`), `auxHandle = -1`, `flags = 0`,
+    word 68 = pseudo code, word 69 = 1 (`placeholder`). Empty content with no
+    glyphs paints no placeholder.
+  - The placeholder `text` string and glyph `text` are not carried by the
+    72-float item row (no string slot); the adapter already owns the
+    resolved content string.
+- **Pseudo subcase fail-closed codes** (status 3, offending origin node id):
+  - 25 `FEATURE_PSEUDO_DECORATION`: `rect_flags` bit 5 set (pseudo content
+    has a `text-decoration` record; the decoration record has no slot in the
+    128-word StyleRecord v2 row or the item row).
+  - 26 `FEATURE_PSEUDO_SELECTION`: bit 6 set (`selectionStyle` / selection
+    ranges not representable).
+  - 27 `FEATURE_PSEUDO_TEXT_GRADIENT`: bit 7 set (`background-clip: text`
+    gradient fill for pseudo content not representable; solid
+    `textFillColor` without a gradient can travel through textExtras word
+    117 per the adapter contract above).
+  - 28 `FEATURE_PSEUDO_CONTENT_BOX_UNIT`: a padding unit word (27/29/31/33)
+    on the pseudo style row is set to a non-px unit while the content box is
+    needed (content non-empty or a run chain is supplied); without content /
+    runs the padding unit is never inspected.
+  - Side-ref words keep their existing feature codes on pseudo rows
+    (gridTracks 8, animations 9, tableStyles 11, images 12, etc.); filter
+    isolation with pseudo opacity < 1 keeps feature 24.
+- **Adapter contract**: staging must (1) create a kind 2 node per descriptor
+  with the origin element index as `parent`, origin node id as `node_id`, the
+  pseudo's style row, and the descriptor layout box (bit0 clear when
+  `layoutBox` is absent so the origin rect is used); (2) insert pseudo node
+  indices into the origin's children CSR in descriptor order: `::before`
+  bucket first, real children, `::after` bucket last; (3) set bit3 only when
+  the normalized content string is non-empty (JS `normalizePseudoContent`
+  result) and write the pseudo's glyph runs (provider output) into the
+  shared run/glyph rows when available; (4) encode descriptor `clipRect` as
+  4 f32-bit words appended to the children CSR with
+  `PSEUDO_FLAG_EXTRA_CLIP`; (5) set bits 5/6/7 when the pseudo style
+  declares text-decoration / selectionStyle / background-clip:text gradient
+  so the kernel fails closed instead of silently dropping paint; (6) publish
+  style-level pseudo text shadow through shadow row word 109 (target 2/3
+  text layers) and style-level pseudo text stroke / text fill through
+  textExtras word 117, with text fill only when JS `background-clip: text`
+  would consume it.
+
+### Coverage (M258)
+
+- Rust `tests/pseudo.rs` (+`#[cfg(feature = "abi-v2")]` module; 13 default
+  tests + 2 abi-v2 tests): before/after paint order and item words 68/69,
+  z-index ordering of generated children, placeholder content box / radius /
+  color / opacity / fallback rect / content-box inversion, origin opacity and
+  display:none / zero-rect skips, content glyph runs (pseudo matrix, stroke,
+  color, UV/texture, all-clipped no-placeholder, zero-glyph run placeholder,
+  run rect fallback), transform baked-shift ignore + origin px, placeholder
+  origin against content box, extra clip intersection and culling, feature
+  codes 25..28 and SideRef fail-closed, protocol negatives (code 0/3, unknown
+  flags, origin id mismatch, children words, not-in-origin-children, pseudo
+  root / text origin, child order, clip count/range/non-finite, display:none
+  origin prune). The abi-v2 module resolves UST1 transform + shadow (box +
+  text layers) + textExtras stroke/fill on pseudo box, placeholder and glyph
+  items.
+- JS `test/air-render-plan-kernel/pseudo.test.mjs` (13 tests, feature-off
+  committed dist): JS-oracle parity via `assertParity` for before/after box
+  paint + opacity, z-index ordering, placeholder content box/radius/color,
+  CSS content string literal / counter() / none / empty content forms,
+  origin opacity accumulation + layout-box fallback + display:none origin /
+  pseudo, content glyph runs with transform origin/stroke/pseudo matrix,
+  all-glyphs-clipped vs zero-glyph run placeholder, extra descriptor clip
+  intersection/cull, baked-shift ignore + placeholder origin against content
+  box, legacy gradient pseudo box paint; plus negative tests for feature
+  codes 25/26/27/28 with cleared outputs, protocol errors
+  (`pseudo-code-invalid`, `pseudo-not-in-origin-children`,
+  `pseudo-origin-node-id-mismatch`, `pseudo-child-order-invalid`) and the
+  frozen 43/46 export surface.
+- `test/air-render-plan-kernel/helpers.mjs`: `ITEM_OFF.PSEUDO` /
+  `PLACEHOLDER`, `decodeItemRows` / `projectJsItem` pseudo markers,
+  `stylePair` padding support, `SceneBuilder.addPseudo` + pseudo element
+  descriptors (`pseudoElements`) + extra clip encoding.
+- Run results at commit time: feature-off Rust 7 (core_embed) + 12
+  (fuzz_property) + 21 (plan_slice) + 13 (pseudo) passed; `abi-v2` Rust 28/29
+  (`js_encoded_ust1_fixture_decodes_and_resolves` is the pre-existing stale
+  UST1 fixture pin documented in the ABI v3 section) + 7 + 12 + 21 + 15
+  (pseudo incl. 2 abi-v2) passed; `abi-v3` Rust 28/29 (same pre-existing
+  failure) + 7 (handoff) + 7 + 12 + 21 + 13 passed; `node --test
+  test/air-render-plan-kernel/*.test.mjs` with `out/abi-v2` and `out/abi-v3`
+  built: 83 tests / 81 pass / 2 fail (both the pre-existing stale UST1
+  fixture pin in `abi-v2.test.mjs`), without `out/` artifacts 83 tests / 59
+  pass / 1 fail (same fixture pin) / 23 skipped.
+
+### Provenance (M258, 2026-12-30)
+
+The default-feature source changed (pseudo node handling), so the committed
+feature-off `dist/audit_render_plan_kernel.wasm` was rebuilt from this tree:
+134,954 B, sha256
+`ce437a02ee854bab8edb4a72272ec68ae59656c07b5ed25b5fd52c53f8f7561b`, 0
+imports, 46 exports (43 functions + `memory` / `__data_end` / `__heap_base`),
+byte-identical across two fresh `CARGO_TARGET_DIR` offline `--locked` release
+rebuilds (the pre-M258 M243 artifact was 124,727 B, sha256
+`70f0d0544f54b6206a14d49ca44c64f27f508957f9595c17d35e82c7dc6ac35f`; size/sha
+are provenance only — no exact pin is asserted by tests). Feature-on parity
+artifacts (not committed): `abi-v2` 288,599 B, sha256
+`6e0f9fce4f66757a31ac3d0d0e5eeffff0c422e3f6e9f3e1102bbfa160ab87c1`, 0
+imports, 55 exports (52 functions); `abi-v3` 294,539 B, sha256
+`8c2a9ea653f02587bd438fcb51e9f7734797a0469163b8b24eede00d5ddc67b3`, 0
+imports, 58 exports (55 functions).

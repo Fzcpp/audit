@@ -131,6 +131,15 @@ const KNOWN_PROTOCOL_ERRORS: &[&str] = &[
     "run-chain-cycle",
     "glyph-range-out-of-bounds",
     "run-rect-non-finite",
+    "pseudo-code-invalid",
+    "pseudo-flags-invalid",
+    "pseudo-origin-invalid",
+    "pseudo-origin-node-id-mismatch",
+    "pseudo-node-has-children",
+    "pseudo-not-in-origin-children",
+    "pseudo-child-order-invalid",
+    "pseudo-clip-out-of-bounds",
+    "pseudo-clip-non-finite",
 ];
 
 fn assert_known_plan_error(err: &PlanError) {
@@ -143,7 +152,7 @@ fn assert_known_plan_error(err: &PlanError) {
         }
         PlanError::Unsupported { feature, .. } => {
             assert!(
-                (1..=15).contains(feature),
+                (1..=28).contains(feature),
                 "unexpected unsupported feature code {feature}"
             );
         }
@@ -1686,6 +1695,8 @@ fn random_item(rng: &mut Rng) -> Item {
         text_stroke,
         #[cfg(feature = "abi-v2")]
         clip_shape: None,
+        pseudo: 0,
+        placeholder: false,
     }
 }
 
@@ -1870,7 +1881,7 @@ fn fuzz_session_staging_fail_closed_and_versioning() {
                             assert_eq!(session.unsupported_feature, 0);
                             assert_eq!(session.unsupported_node, -1);
                         } else {
-                            assert!((1..=15).contains(&session.unsupported_feature));
+                            assert!((1..=28).contains(&session.unsupported_feature));
                             assert_eq!(session.protocol_error, "");
                         }
                         None
@@ -2004,9 +2015,9 @@ fn fuzz_plan_overflow_and_edge_cases_fail_closed() {
         PlanError::Protocol("style-row-out-of-range")
     );
     missing_style[4] = 0;
-    // Unknown node kind.
+    // Unknown node kind (2 is the pseudo node kind; 3 is unknown).
     let mut bad_kind = missing_style;
-    bad_kind[6] = 2;
+    bad_kind[6] = 3;
     assert_eq!(
         build_plan(&plan_input(viewport_default(), &bad_kind, &[], &styles, &[], &[], &[], &[], &[])).unwrap_err(),
         PlanError::Protocol("unknown-node-kind")
