@@ -288,3 +288,34 @@ test('M463 kernel-mode getComputedStyle lifts vertical-align/font-family and ful
   }
   assert.deepEqual(mismatches, []);
 });
+
+test('M463 r3: unset gap stays normal, pseudo does not inherit vertical-align, pseudo rule beats origin inline', () => {
+  const css = `
+    html, body { margin: 0; }
+    .plain { color: rgb(1, 2, 3); }
+    .host { vertical-align: middle; font-family: Arial; }
+    .p::before { content: "x"; color: rgb(255, 0, 0); margin-top: 3px; padding-top: 4px; }
+  `;
+  const { doc, jsService, kernelService } = makeServices(
+    css,
+    '<div id="plain" class="plain"></div><div id="h" class="host"></div><div id="p" class="p" style="color: rgb(0, 0, 255); margin-top: 9px; padding-top: 8px"></div>',
+  );
+  const plain = doc.getElementById('plain');
+  assert.equal(jsService.getComputedStyle(plain).getPropertyValue('gap'), 'normal');
+  assert.equal(kernelService.getComputedStyle(plain).getPropertyValue('gap'), 'normal');
+  assert.equal(kernelService.getComputedStyle(plain).getPropertyValue('column-gap'), 'normal');
+
+  const host = doc.getElementById('h');
+  assert.equal(jsService.getComputedStyle(host, '::before').getPropertyValue('vertical-align'), 'baseline');
+  assert.equal(kernelService.getComputedStyle(host, '::before').getPropertyValue('vertical-align'), 'baseline');
+
+  const p = doc.getElementById('p');
+  const jsPseudo = jsService.getComputedStyle(p, '::before');
+  const kernelPseudo = kernelService.getComputedStyle(p, '::before');
+  for (const prop of ['color', 'margin-top', 'padding-top']) {
+    assert.equal(kernelPseudo.getPropertyValue(prop), jsPseudo.getPropertyValue(prop), `pseudo ${prop}`);
+  }
+  assert.equal(kernelPseudo.getPropertyValue('color'), 'rgb(255, 0, 0)');
+  assert.equal(kernelPseudo.getPropertyValue('margin-top'), '3px');
+  assert.equal(kernelPseudo.getPropertyValue('padding-top'), '4px');
+});

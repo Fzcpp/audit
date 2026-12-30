@@ -1632,8 +1632,15 @@ function v2LengthTextMap(words, fontSize, viewport) {
   add('border-right-width', STYLE_V2_WORD.BORDER_RIGHT_WIDTH_UNIT, STYLE_V2_WORD.BORDER_RIGHT_WIDTH_VALUE);
   add('border-bottom-width', STYLE_V2_WORD.BORDER_BOTTOM_WIDTH_UNIT, STYLE_V2_WORD.BORDER_BOTTOM_WIDTH_VALUE);
   add('border-left-width', STYLE_V2_WORD.BORDER_LEFT_WIDTH_UNIT, STYLE_V2_WORD.BORDER_LEFT_WIDTH_VALUE);
-  add('column-gap', STYLE_V2_WORD.COLUMN_GAP_UNIT, STYLE_V2_WORD.COLUMN_GAP_VALUE);
-  add('row-gap', STYLE_V2_WORD.ROW_GAP_UNIT, STYLE_V2_WORD.ROW_GAP_VALUE);
+  // Gaps: the kernel emits px 0 for both unset and explicit 0, and the
+  // snapshot's `normal` fallback handles the unset case; only non-px units
+  // (percent/em/rem/vw/vh) are lifted here.
+  const addNonPx = (prop, unitWord, valueWord) => {
+    if ((words[unitWord] >>> 0) === STYLE_V2_UNIT.px) return;
+    add(prop, unitWord, valueWord);
+  };
+  addNonPx('column-gap', STYLE_V2_WORD.COLUMN_GAP_UNIT, STYLE_V2_WORD.COLUMN_GAP_VALUE);
+  addNonPx('row-gap', STYLE_V2_WORD.ROW_GAP_UNIT, STYLE_V2_WORD.ROW_GAP_VALUE);
   return out;
 }
 
@@ -1832,7 +1839,9 @@ function adaptV2ResolverEntry(entry, resolver, node, pseudoName, resolveOptions,
   const sideTables = mapV2SideTablesForSnapshot(rawSideTables);
   const next = {
     ...entry,
-    record: projectV2StyleRowToV1(words, viewport),
+    // A row rejected by the strict v2 contract fails closed: keep no record
+    // so the snapshot reports initial values instead of misreading words.
+    record: v2DecodeError === null ? projectV2StyleRowToV1(words, viewport) : null,
     sideTables,
     tables: sideTables,
     v2DecodeError,
@@ -3272,7 +3281,7 @@ export function createComputedStyleService(options = {}) {
     const entryView = entry.sideTables
       ? entry
       : { ...entry, sideTables, tables: resolverTables };
-    if (!entryView.effective && entryView.node) {
+    if (!pseudoName && !entryView.effective && entryView.node) {
       const inline = readInlineEffective(entryView.node);
       if (inline.size > 0 && !(entry instanceof Object && entry.effective instanceof Map)) {
         entryView.effective = inline;
@@ -3467,7 +3476,6 @@ export function createComputedStyleService(options = {}) {
         wordBreak: originEntry.wordBreak,
         overflowWrap: originEntry.overflowWrap,
         fontFamily: originEntry.fontFamily,
-        verticalAlign: originEntry.verticalAlign,
       };
     }
     return null;
