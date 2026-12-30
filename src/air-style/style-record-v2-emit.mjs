@@ -755,7 +755,33 @@ export function packStyleRecordV2Rev2Extras(extras, textGradientRef) {
   return { flags: flags >>> 0, textGradientRef: ref };
 }
 
-function recordCurrentColor(record) {
+/**
+ * Snapshot the rev2 extras-only fields from a resolver effective map (the
+ * same shape `buildStyleRecordV2FromResolved` reads). `selectionStyle` is
+ * true only for a `::selection` pseudo row. Returns null when `effective`
+ * does not expose `get` (no declarations to read).
+ */
+export function extrasRev2FromEffective(effective, selectionStyle) {
+  if (!effective || typeof effective.get !== 'function') return null;
+  return {
+    mixBlendMode: effective.get('mix-blend-mode'),
+    isolation: effective.get('isolation'),
+    textDecoration: effective.get('text-decoration'),
+    selectionStyle: selectionStyle === true,
+    textGradient: effective.get('text-gradient'),
+    radiusCorners: [
+      effective.get('border-top-left-radius'),
+      effective.get('border-top-right-radius'),
+      effective.get('border-bottom-right-radius'),
+      effective.get('border-bottom-left-radius'),
+    ],
+    outline: effective.get('outline'),
+    outlineStyle: effective.get('outline-style'),
+    outlineWidth: effective.get('outline-width'),
+  };
+}
+
+export function recordCurrentColor(record) {
   return [
     readStyleF32(record, STYLE_U32.COLOR_R),
     readStyleF32(record, STYLE_U32.COLOR_G),
@@ -2941,22 +2967,7 @@ export function emitStyleRecordV2ForNode(resolver, node, options = {}) {
     background,
     textOverflow: effective ? effective.get('text-overflow') : undefined,
     verticalAlign: effective ? effective.get('vertical-align') : undefined,
-    extrasRev2: effective ? {
-      mixBlendMode: effective.get('mix-blend-mode'),
-      isolation: effective.get('isolation'),
-      textDecoration: effective.get('text-decoration'),
-      selectionStyle: pseudoElement === '::selection',
-      textGradient: effective.get('text-gradient'),
-      radiusCorners: [
-        effective.get('border-top-left-radius'),
-        effective.get('border-top-right-radius'),
-        effective.get('border-bottom-right-radius'),
-        effective.get('border-bottom-left-radius'),
-      ],
-      outline: effective.get('outline'),
-      outlineStyle: effective.get('outline-style'),
-      outlineWidth: effective.get('outline-width'),
-    } : null,
+    extrasRev2: extrasRev2FromEffective(effective, pseudoElement === '::selection'),
     currentColor: recordCurrentColor(record),
     viewport: opts.viewport,
   };
