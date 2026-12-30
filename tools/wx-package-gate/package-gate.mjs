@@ -296,15 +296,69 @@ const AUDIT_CORE_NAMESPACE_EXPORT_NAMES = Object.freeze([
 // CAP_ARENA_HANDOFF 0x1000, CAP_RENDER_FILTERS_GROUPS 0x2000 and
 // CAP_RENDER_RESOURCES 0x4000); the required mask 0x711e covers
 // layout/style/render-plan/font/hit-test/arena-handoff plus the two ABI v4
-// render feature bits. M386: ABI v4 is the only pinned profile (the former
-// ABI v3 dual profile is retired; dist-v3 cores fail closed).
+// render feature bits.
 export const AUDIT_CORE_FINAL_FORM_ABI_VERSION = 4;
 export const AUDIT_CORE_FINAL_FORM_CAPABILITY_MASK = 0x7ffe;
 export const AUDIT_CORE_FINAL_FORM_REQUIRED_CAPABILITIES = 0x711e;
 
+// M396/M418: core ABI v5 final-form contract (mirrors wx-wasm-loader
+// WX_WASM_CORE_ABI_VERSION_V5 / WX_WASM_CORE_CAPABILITY_MASK_V5 /
+// WX_WASM_CORE_REQUIRED_CAPABILITY_MASK_V5; self-contained literal). ABI 5 is
+// strictly additive over v4: 222 namespace exports (the 191 v4 names + the 31
+// additive v5 slice exports) + 2 core ABI + memory = 225 required / 227
+// allowed; caps known/required 0x3ffffe (every linked v5 bit). The final form
+// now accepts ABI 4 OR ABI 5 cores selected by the air_core_abi_version()
+// probe; the default staged artifact stays dist-v4 (ABI 4), and ABI v3/v2/v1
+// cores still fail closed with AUDIT_WASM_FINAL_FORM_ABI_VERSION_MISMATCH.
+export const AUDIT_CORE_FINAL_FORM_ABI_VERSION_V5 = 5;
+export const AUDIT_CORE_FINAL_FORM_CAPABILITY_MASK_V5 = 0x3ffffe;
+export const AUDIT_CORE_FINAL_FORM_REQUIRED_CAPABILITIES_V5 = 0x3ffffe;
+
 // M256/M375: under ABI v4 the render namespace is 73 functions (55 v3 + 18
 // additive S2e/S2d exports). The 3 style content-info accessors are required
 // namespace exports (no optional export group remains).
+
+// M418: the 31 additive core ABI v5 slice exports (5 layout text-layout-v1,
+// 8 style selector-parse, 9 render S2f/S2i/GEOM-1, 6 SVG svg-query, 3
+// font-shaper atlas-plan).
+const AUDIT_CORE_V5_ADDITIVE_EXPORT_NAMES = Object.freeze([
+  'air_layout_text_abi_version',
+  'air_layout_text_break_opportunities',
+  'air_layout_text_cluster_boundaries',
+  'air_layout_text_kinsoku_intervals',
+  'air_layout_text_measure',
+  'air_style_selector_abi_version',
+  'air_style_selector_error_code',
+  'air_style_selector_error_message_len',
+  'air_style_selector_error_message_ptr',
+  'air_style_selector_error_position',
+  'air_style_selector_parse',
+  'air_style_selector_program_len',
+  'air_style_selector_program_ptr',
+  'air_render_bg_layer_info_count',
+  'air_render_bg_layer_info_ptr',
+  'air_render_bg_layer_info_stride_floats',
+  'air_render_clip_refbox_stride_u32',
+  'air_render_item_instance_range_count',
+  'air_render_item_instance_range_ptr',
+  'air_render_item_instance_range_stride_u32',
+  'air_render_set_clip_refbox',
+  'air_render_set_context',
+  'air_svg_query_abi_version',
+  'air_svg_query_input_ensure',
+  'air_svg_query_last_status',
+  'air_svg_query_output_len',
+  'air_svg_query_output_ptr',
+  'air_svg_query_run',
+  'fs_atlas_plan',
+  'fs_atlas_plan_output_len',
+  'fs_atlas_plan_output_ptr',
+]);
+
+const AUDIT_CORE_V5_NAMESPACE_EXPORT_NAMES = Object.freeze([
+  ...AUDIT_CORE_NAMESPACE_EXPORT_NAMES,
+  ...AUDIT_CORE_V5_ADDITIVE_EXPORT_NAMES,
+]);
 
 function pinnedExports(allNames, requiredNames, abiPin = null) {
   const required = new Set(requiredNames);
@@ -331,17 +385,30 @@ const AUDIT_CORE_FINAL_FORM_CORE_V4 = pinnedExports(
   },
 );
 
-// M386: single ABI v4 final-form profile (the probe-selected map keeps only
-// ABI 4; an ABI 3/v2/v1 core fails closed with
-// AUDIT_WASM_FINAL_FORM_ABI_VERSION_MISMATCH).
+// M418: ABI v5 final-form profile (222 namespace exports + 2 core ABI +
+// memory = 225 required / 227 allowed; caps known+required 0x3ffffe).
+const AUDIT_CORE_FINAL_FORM_CORE_V5 = pinnedExports(
+  [...AUDIT_CORE_V5_NAMESPACE_EXPORT_NAMES, 'air_core_abi_version', 'air_core_capabilities', 'memory', '__data_end', '__heap_base'],
+  [...AUDIT_CORE_V5_NAMESPACE_EXPORT_NAMES, 'air_core_abi_version', 'air_core_capabilities', 'memory'],
+  {
+    abiVersion: AUDIT_CORE_FINAL_FORM_ABI_VERSION_V5,
+    capabilities: AUDIT_CORE_FINAL_FORM_CAPABILITY_MASK_V5,
+    requiredCapabilitiesMask: AUDIT_CORE_FINAL_FORM_REQUIRED_CAPABILITIES_V5,
+  },
+);
+
+// M386/M418: probe-selected per-ABI final-form profiles — ABI 4 (default
+// dist-v4) and ABI 5 (dist-v5); an ABI 3/v2/v1 core fails closed with
+// AUDIT_WASM_FINAL_FORM_ABI_VERSION_MISMATCH.
 export const AUDIT_WASM_FINAL_FORM_CORE_PROFILES = Object.freeze({
   [AUDIT_CORE_FINAL_FORM_ABI_VERSION]: AUDIT_CORE_FINAL_FORM_CORE_V4,
+  [AUDIT_CORE_FINAL_FORM_ABI_VERSION_V5]: AUDIT_CORE_FINAL_FORM_CORE_V5,
 });
 
 export const AUDIT_WASM_FINAL_FORM = Object.freeze({
-  // ABI v4 final-form pin: top-level fields are the v4 pins and `abiProfiles`
-  // carries the single ABI 4 profile selected by the air_core_abi_version()
-  // probe inside validateWasmModuleFinalForm.
+  // ABI 4/5 final-form pin: top-level fields are the v4 default pins and
+  // `abiProfiles` carries both ABI 4 and ABI 5 profiles selected by the
+  // air_core_abi_version() probe inside validateWasmModuleFinalForm.
   core: Object.freeze({
     ...AUDIT_CORE_FINAL_FORM_CORE_V4,
     abiProfiles: AUDIT_WASM_FINAL_FORM_CORE_PROFILES,
@@ -563,12 +630,13 @@ export function validateWasmModuleFinalForm(bytes, expected = {}) {
     return fail('AUDIT_WASM_FINAL_FORM_INVALID_EXPECTATION', 'expected must be an object { requiredExports?, allowedExports? } when provided');
   }
   const rawExpectation = expected || {};
-  // M375/M386 ABI v4 final form: when the expectation carries `abiProfiles`
-  // (map of core ABI version -> pinned profile), the module is instantiated
-  // once and its air_core_abi_version() probe selects the exact profile.
-  // After the M386 S3a flip the map holds only ABI v4
-  // (194 required / 196 allowed / caps 0x7ffe / required 0x711e); any other
-  // ABI version (v3/v2/v1) fails closed.
+  // M375/M386/M418 ABI 4/5 final form: when the expectation carries
+  // `abiProfiles` (map of core ABI version -> pinned profile), the module is
+  // instantiated once and its air_core_abi_version() probe selects the exact
+  // profile. The map holds ABI 4 (194 required / 196 allowed / caps 0x7ffe /
+  // required 0x711e, the default dist-v4 artifact) and ABI 5 (225 required /
+  // 227 allowed / caps known+required 0x3ffffe, dist-v5); any other ABI
+  // version (v3/v2/v1) fails closed.
   const abiProfiles = rawExpectation.abiProfiles !== undefined && rawExpectation.abiProfiles !== null
     ? rawExpectation.abiProfiles
     : null;
@@ -603,7 +671,7 @@ export function validateWasmModuleFinalForm(bytes, expected = {}) {
         const expectedVersions = Object.keys(abiProfiles).join(' or ');
         return fail(
           'AUDIT_WASM_FINAL_FORM_ABI_VERSION_MISMATCH',
-          `air_core_abi_version() returned ${String(probedAbi)} (expected ${expectedVersions}; ABI v4 unified core required)`,
+          `air_core_abi_version() returned ${String(probedAbi)} (expected ${expectedVersions}; ABI 4 or 5 unified core required)`,
           { abiVersion: probedAbi, expectedAbiVersion: Object.keys(abiProfiles).map(Number) },
         );
       }
@@ -673,7 +741,7 @@ export function validateWasmModuleFinalForm(bytes, expected = {}) {
       if (abiVersion !== expectation.abiVersion) {
         return fail(
           'AUDIT_WASM_FINAL_FORM_ABI_VERSION_MISMATCH',
-          `air_core_abi_version() returned ${String(abiVersion)} (expected ${expectation.abiVersion}; ABI v4 unified core required)`,
+          `air_core_abi_version() returned ${String(abiVersion)} (expected ${expectation.abiVersion}; ABI 4 or 5 unified core required)`,
           { abiVersion, expectedAbiVersion: expectation.abiVersion },
         );
       }

@@ -6,7 +6,7 @@
 // for real by the real-assembly tests below. Stub-assembly capability-variant
 // and compact brotli fixtures use a synthetic ABI v3 bridge module (export
 // names derived from the core-loader v3 profile, never a hardcoded count) and
-// the real dist-v3 core exports; boot still accepts ABI [3, 4] candidates.
+// the real dist-v3 core exports; boot accepts ABI [3, 4, 5] candidates.
 // Brotli payloads are real (node:zlib) like M109.
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -166,14 +166,14 @@ function graftedCore(capabilities = 0x1ffe) {
 }
 
 // Injected core-loader seam: boot re-validates injected handles against the
-// ABI v3/v4 export contract (candidate profiles [3, 4]; the profile is
+// ABI v3/v4/v5 export contract (candidate profiles [3, 4, 5]; the profile is
 // selected from the handle's air_core_abi_version() probe).
 function coreLoaderStub(capabilities = 0x1ffe) {
   let calls = 0;
   const fn = (coreOptions) => {
     calls += 1;
     assert.equal(coreOptions.loadBytes, undefined, 'base stub must not see loadBytes');
-    assert.deepEqual(coreOptions.abi, [3, 4], 'boot requests the ABI v3/v4 core profile candidates');
+    assert.deepEqual(coreOptions.abi, [3, 4, 5], 'boot requests the ABI v3/v4/v5 core profile candidates');
     return graftedCore(capabilities);
   };
   fn.getCalls = () => calls;
@@ -476,6 +476,39 @@ test('M129 committed audit_core.wasm (default dist-v4) loads through the real co
     assert.equal(diag.url, CORE_PLAIN);
     assert.equal(diag.capabilities, 0x7ffe);
     assert.equal(diag.abiVersion, 4);
+    assert.equal(diag.decompressedBytes, coreBytes.byteLength);
+  } finally {
+    boot.dispose();
+  }
+  assert.equal(boot.core, null);
+});
+
+test('M418 committed audit_core.wasm dist-v5 (ABI v5 / caps 0x3ffffe) loads through the real core-loader contract', async () => {
+  const coreBytes = readDist('crates/audit-core/dist-v5/audit_core.wasm');
+  const stubAssembly = createStubAssemblyFactory();
+  const boot = createAirGameBoot({
+    env: createFakeEnv().env,
+    fetchBytes: (url) => (url === CORE_PLAIN ? Promise.resolve(coreBytes) : Promise.reject(new Error(`404 ${url}`))),
+    options: {
+      html: SIMPLE_HTML,
+      coreWasmUrl: CORE_PLAIN,
+      deps: { createAssembly: stubAssembly },
+    },
+  });
+  try {
+    await boot.init();
+    assert.equal(boot.core.capabilities, 0x3ffffe);
+    assert.equal(boot.core.exports.air_core_abi_version(), 5);
+    assert.equal(boot.core.exports.air_core_capabilities(), 0x3ffffe);
+    assert.ok(Object.keys(boot.core.exports).length >= 227, 'ABI v5 export surface (224 functions + memory + linker globals)');
+    assert.ok(boot.core.memory && typeof boot.core.memory.buffer.byteLength === 'number');
+    assert.equal(stubAssembly.instances[0].record.options.unifiedCore, boot.core);
+    const diag = boot.getDiagnostics().core;
+    assert.equal(diag.enabled, true);
+    assert.equal(diag.source, 'plain');
+    assert.equal(diag.url, CORE_PLAIN);
+    assert.equal(diag.capabilities, 0x3ffffe);
+    assert.equal(diag.abiVersion, 5);
     assert.equal(diag.decompressedBytes, coreBytes.byteLength);
   } finally {
     boot.dispose();

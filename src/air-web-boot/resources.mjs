@@ -63,10 +63,11 @@
  *   or a failed/oversized plain fetch are rethrown typed, nothing is
  *   invented. `maxBytes` caps the compressed payload first and the
  *   decompressed payload second; the wasm magic header is verified.
- * - `resolveCoreWasmUrlCandidates(baseUrl, override, envHref)` (M129/M386):
+ * - `resolveCoreWasmUrlCandidates(baseUrl, override, envHref)` (M129/M386/M418):
  *   unified-core candidate resolution mirroring `resolveLayoutKernelUrlCandidates`
- *   with `crates/audit-core/dist-v4/audit_core.wasm` (ABI v4, the S3a default
- *   core profile) as the default relative path; an explicit override is
+ *   with `crates/audit-core/dist-v4/audit_core.wasm` (ABI v4, the default core
+ *   artifact; ABI v5 cores are accepted by the loader, the default is not
+ *   flipped) as the default relative path; an explicit override is
  *   resolved against the bases only (no root/relative fallbacks), mirroring
  *   the layout override contract.
  */
@@ -921,11 +922,13 @@ export function createWasmLoader(config) {
   };
 }
 
-// ---- unified core candidate resolution (M129/M386) ----
+// ---- unified core candidate resolution (M129/M386/M418) ----
 // Mirrors `resolveLayoutKernelUrlCandidates` in boot.mjs exactly, with the
 // unified persistent core (`crates/audit-core/dist-v4/audit_core.wasm`, ABI
 // v4, ADR-030) as the default relative path (M386 S3a flip: dist-v3 ->
-// dist-v4; the boot core-loader still accepts ABI v3/v4 candidates [3, 4]).
+// dist-v4; M418 keeps the default at dist-v4 and adds ABI v5 acceptance: the
+// boot core-loader accepts ABI v3/v4/v5 candidates [3, 4, 5], selecting the
+// profile from the core's own air_core_abi_version() probe).
 // An explicit override is resolved against the bases only (no root/`rel`
 // fallbacks), mirroring the layout override contract.
 export const CORE_WASM_REL = 'crates/audit-core/dist-v4/audit_core.wasm';

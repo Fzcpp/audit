@@ -87,10 +87,16 @@ import {
 import {
   AUDIT_CORE_EXPORTS,
   AUDIT_CORE_REQUIRED_EXPORTS,
+  AUDIT_CORE_V5_EXPORTS,
+  AUDIT_CORE_V5_REQUIRED_EXPORTS,
   WX_WASM_CORE_ABI_VERSION,
+  WX_WASM_CORE_ABI_VERSION_V5,
   WX_WASM_CORE_CAPABILITY_MASK,
+  WX_WASM_CORE_CAPABILITY_MASK_V5,
   WX_WASM_CORE_PROFILE,
   WX_WASM_CORE_REQUIRED_CAPABILITY_MASK,
+  WX_WASM_CORE_REQUIRED_CAPABILITY_MASK_V5,
+  WX_WASM_CORE_SUPPORTED_ABI_VERSIONS,
 } from '../../src/platform/wx/wx-wasm-loader.mjs';
 import {
   bakeCssTextsToPrecompiledTable,
@@ -230,6 +236,31 @@ const CANONICAL_AUDIT_WASM_SOURCE_MAP = new Map([
   [path.posix.basename(WX_ENTRY_AUDIT_CORE_WASM_PATHS.coreBr), { dest: WX_ENTRY_AUDIT_CORE_WASM_PATHS.coreBr, logicalName: 'core-br', br: true }],
 ]);
 const AUDIT_CORE_ALLOWED_EXPORTS = new Set(AUDIT_CORE_EXPORTS);
+
+// M418: per-ABI audit-core build contracts. ABI 4 (dist-v4, default) =
+// 194 required / 196 allowed / caps 0x7ffe (required 0x711e); ABI 5 (dist-v5)
+// = 225 required / 227 allowed / caps known+required 0x3ffffe. The contract
+// is selected from the core's own air_core_abi_version() probe; a core that
+// does not probe a supported version falls back to the v4 contract so the
+// export-surface check reports the missing exports fail-closed.
+const AUDIT_CORE_ABI_CONTRACTS = Object.freeze({
+  [WX_WASM_CORE_ABI_VERSION]: Object.freeze({
+    profile: WX_WASM_CORE_PROFILE,
+    requiredExports: AUDIT_CORE_REQUIRED_EXPORTS,
+    allowedExports: AUDIT_CORE_ALLOWED_EXPORTS,
+    allowedCount: AUDIT_CORE_EXPORTS.length,
+    knownMask: WX_WASM_CORE_CAPABILITY_MASK,
+    requiredMask: WX_WASM_CORE_REQUIRED_CAPABILITY_MASK,
+  }),
+  [WX_WASM_CORE_ABI_VERSION_V5]: Object.freeze({
+    profile: 'audit-core-v5',
+    requiredExports: AUDIT_CORE_V5_REQUIRED_EXPORTS,
+    allowedExports: new Set(AUDIT_CORE_V5_EXPORTS),
+    allowedCount: AUDIT_CORE_V5_EXPORTS.length,
+    knownMask: WX_WASM_CORE_CAPABILITY_MASK_V5,
+    requiredMask: WX_WASM_CORE_REQUIRED_CAPABILITY_MASK_V5,
+  }),
+});
 
 export const EXIT_OK = 0;
 export const EXIT_BUILD_FAILED = 1;
@@ -2033,14 +2064,16 @@ function resolveCoreWasmOverride(options, key) {
   return null;
 }
 
-// M186/M232/M256/M386 fail-closed build-time validation of the unified core pair:
-//   - plain wasm compiles, 0 imports, ABI v4 audit-core profile (all 191 required
-//     namespace exports present, no exports outside the pinned allowed 196-name
-//     surface);
-//   - ABI probe: air_core_abi_version() === 4, air_core_capabilities() is a
-//     known mask (0x7ffe) carrying the required capability bits (layout 0x2,
-//     style 0x4, render-plan 0x8, font 0x10, hit-test 0x100, arena handoff
-//     0x1000, render filters/groups 0x2000, render resources 0x4000 = 0x711e);
+// M186/M232/M256/M386/M418 fail-closed build-time validation of the unified
+// core pair (candidate ABI [4, 5], selected by the air_core_abi_version()
+// probe; the default staged artifact stays dist-v4):
+//   - plain wasm compiles, 0 imports, audit-core profile surface for the
+//     probed ABI: ABI 4 = 194 required / 196 allowed (191 namespace exports,
+//     caps 0x7ffe / required 0x711e); ABI 5 = 225 required / 227 allowed
+//     (222 namespace exports incl. the 31 additive v5 slice exports, caps
+//     known+required 0x3ffffe);
+//   - ABI probe: air_core_abi_version() is 4 or 5 and air_core_capabilities()
+//     satisfies that ABI's known/required capability contract;
 //   - the committed .wasm.br twin brotli-decompresses to the exact plain bytes.
 export function validateAuditCoreArtifact(plainBytes, brBytes, label = 'audit_core.wasm') {
   const fail = (code, message) => { throw new WxBuildError(message, code); };
@@ -2062,35 +2095,42 @@ export function validateAuditCoreArtifact(plainBytes, brBytes, label = 'audit_co
   }
   const exportNames = WebAssembly.Module.exports(mod).map((entry) => entry.name);
   const exportNameSet = new Set(exportNames);
-  const missing = AUDIT_CORE_REQUIRED_EXPORTS.filter((name) => !exportNameSet.has(name));
-  if (missing.length > 0) {
-    fail('WX_BUILD_AUDIT_CORE_EXPORTS', `${label}: missing ${missing.length} required audit-core export(s): ${missing.slice(0, 8).join(', ')}${missing.length > 8 ? ', ...' : ''}`);
-  }
-  const unexpected = exportNames.filter((name) => !AUDIT_CORE_ALLOWED_EXPORTS.has(name));
-  if (unexpected.length > 0) {
-    fail('WX_BUILD_AUDIT_CORE_EXPORTS', `${label}: unexpected export(s) outside the pinned audit-core ABI v4 profile: ${unexpected.join(', ')}`);
-  }
-  let abiVersion;
+  let abiVersion = null;
   let capabilities;
   try {
     const instance = new WebAssembly.Instance(mod);
-    abiVersion = instance.exports.air_core_abi_version();
-    capabilities = instance.exports.air_core_capabilities();
+    if (typeof instance.exports.air_core_abi_version === 'function') {
+      abiVersion = instance.exports.air_core_abi_version();
+    }
+    if (typeof instance.exports.air_core_capabilities === 'function') {
+      capabilities = instance.exports.air_core_capabilities();
+    }
   } catch (e) {
     fail('WX_BUILD_AUDIT_CORE_ABI', `${label}: audit-core ABI probe failed: ${e && e.message ? e.message : String(e)}`);
   }
-  if (abiVersion !== WX_WASM_CORE_ABI_VERSION) {
-    fail('WX_BUILD_AUDIT_CORE_ABI', `${label}: air_core_abi_version() returned ${String(abiVersion)} (expected ${WX_WASM_CORE_ABI_VERSION})`);
+  const contract = abiVersion === WX_WASM_CORE_ABI_VERSION_V5
+    ? AUDIT_CORE_ABI_CONTRACTS[WX_WASM_CORE_ABI_VERSION_V5]
+    : AUDIT_CORE_ABI_CONTRACTS[WX_WASM_CORE_ABI_VERSION];
+  const missing = contract.requiredExports.filter((name) => !exportNameSet.has(name));
+  if (missing.length > 0) {
+    fail('WX_BUILD_AUDIT_CORE_EXPORTS', `${label}: missing ${missing.length} required audit-core export(s): ${missing.slice(0, 8).join(', ')}${missing.length > 8 ? ', ...' : ''}`);
+  }
+  const unexpected = exportNames.filter((name) => !contract.allowedExports.has(name));
+  if (unexpected.length > 0) {
+    fail('WX_BUILD_AUDIT_CORE_EXPORTS', `${label}: unexpected export(s) outside the pinned audit-core ${contract.profile} profile: ${unexpected.join(', ')}`);
+  }
+  if (abiVersion !== WX_WASM_CORE_ABI_VERSION && abiVersion !== WX_WASM_CORE_ABI_VERSION_V5) {
+    fail('WX_BUILD_AUDIT_CORE_ABI', `${label}: air_core_abi_version() returned ${String(abiVersion)} (expected ${WX_WASM_CORE_SUPPORTED_ABI_VERSIONS.join(' or ')})`);
   }
   if (typeof capabilities !== 'number' || !Number.isInteger(capabilities) || capabilities < 0 || capabilities > 0xffffffff) {
     fail('WX_BUILD_AUDIT_CORE_ABI', `${label}: air_core_capabilities() returned invalid mask ${String(capabilities)}`);
   }
   const mask = capabilities >>> 0;
-  if ((mask & 1) !== 0 || (mask & ~WX_WASM_CORE_CAPABILITY_MASK) !== 0) {
-    fail('WX_BUILD_AUDIT_CORE_ABI', `${label}: air_core_capabilities() mask ${mask} violates known mask 0x${WX_WASM_CORE_CAPABILITY_MASK.toString(16)}`);
+  if ((mask & 1) !== 0 || (mask & ~contract.knownMask) !== 0) {
+    fail('WX_BUILD_AUDIT_CORE_ABI', `${label}: air_core_capabilities() mask ${mask} violates known mask 0x${contract.knownMask.toString(16)}`);
   }
-  if ((mask & WX_WASM_CORE_REQUIRED_CAPABILITY_MASK) !== WX_WASM_CORE_REQUIRED_CAPABILITY_MASK) {
-    fail('WX_BUILD_AUDIT_CORE_ABI', `${label}: air_core_capabilities() mask ${mask} lacks required capability bits 0x${WX_WASM_CORE_REQUIRED_CAPABILITY_MASK.toString(16)} (layout/style/render-plan/font/hit-test/arena-handoff/render-filters-groups/render-resources)`);
+  if ((mask & contract.requiredMask) !== contract.requiredMask) {
+    fail('WX_BUILD_AUDIT_CORE_ABI', `${label}: air_core_capabilities() mask ${mask} lacks required capability bits 0x${contract.requiredMask.toString(16)}`);
   }
   let decompressed;
   try {
@@ -2103,9 +2143,9 @@ export function validateAuditCoreArtifact(plainBytes, brBytes, label = 'audit_co
     fail('WX_BUILD_AUDIT_CORE_BR_MISMATCH', `${label}.br does not decompress to the shipped plain ${label} bytes`);
   }
   return {
-    profile: WX_WASM_CORE_PROFILE,
+    profile: contract.profile,
     exportCount: exportNames.length,
-    expectedExportCount: AUDIT_CORE_EXPORTS.length,
+    expectedExportCount: contract.allowedCount,
     importCount: 0,
     abiVersion,
     capabilities: mask,
