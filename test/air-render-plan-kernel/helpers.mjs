@@ -342,6 +342,10 @@ export function stylePair(spec = {}) {
   // side and per-node blend rows (`air_render_set_blend`) on the kernel side.
   if (spec.mixBlendMode !== undefined) jsStyle.mixBlendMode = spec.mixBlendMode;
   if (spec.isolation !== undefined) jsStyle.isolation = spec.isolation;
+  // M335 abi-v5 S2d: object-fit / object-position / legacy background image.
+  if (spec.objectFit !== undefined) jsStyle.objectFit = spec.objectFit;
+  if (spec.objectPosition !== undefined) jsStyle.objectPosition = spec.objectPosition;
+  if (spec.bgImageResId !== undefined) jsStyle.bgImageResId = spec.bgImageResId;
 
   const fields = {
     display,
@@ -380,6 +384,7 @@ export function stylePair(spec = {}) {
   if (spec.backdropFilterRef !== undefined) row[113] = (spec.backdropFilterRef + 1) >>> 0;
   if (spec.textExtrasRef !== undefined) row[117] = (spec.textExtrasRef + 1) >>> 0;
   if (spec.clipShapeRef !== undefined) row[111] = (spec.clipShapeRef + 1) >>> 0;
+  if (spec.imagesRef !== undefined) row[119] = (spec.imagesRef + 1) >>> 0;
   return { jsStyle, row };
 }
 
@@ -456,6 +461,87 @@ export class SceneBuilder {
     this.transforms = [];
     this.transformRows = [];
     this.shadows = [];
+    // M335 abi-v5 S2d: UST1 string pool (index i = StringId i+1) and staged
+    // resource input rows (`air_render_set_resources`, stride 16 u32).
+    this.ust1Strings = [];
+    this.resources = [];
+  }
+
+  setStrings(strings) {
+    this.ust1Strings = Array.from(strings, (v) => String(v));
+  }
+
+  /**
+   * Intern one S2d resource row (stride 16 u32) and return its 1-based row id.
+   * `resourceId` is a 1-based UST1 StringId (0 = none); `nodeId` + `quadKind`
+   * (0 style-keyed, 1 IMG, 2 SVG) carry the node binding; `uvRect` sets the
+   * uv-present flag; `naturalWidth`/`naturalHeight` > 0 set the natural size.
+   */
+  addResource({
+    resourceId = 0,
+    nodeId = -1,
+    quadKind = 0,
+    textureRef = 0,
+    page = 0,
+    uvRect = null,
+    naturalWidth = 0,
+    naturalHeight = 0,
+  } = {}) {
+    this.resources.push({
+      resourceId: resourceId >>> 0,
+      nodeId: nodeId | 0,
+      quadKind: quadKind >>> 0,
+      textureRef: textureRef >>> 0,
+      page: page >>> 0,
+      uvRect: uvRect ? uvRect.map(fround) : null,
+      naturalWidth: fround(naturalWidth),
+      naturalHeight: fround(naturalHeight),
+    });
+    return this.resources.length;
+  }
+
+  encodeResources() {
+    const words = new Uint32Array(this.resources.length * 16);
+    for (let i = 0; i < this.resources.length; i += 1) {
+      const r = this.resources[i];
+      const base = i * 16;
+      words[base] = r.resourceId >>> 0;
+      words[base + 1] = (r.nodeId | 0) >>> 0;
+      words[base + 2] = r.quadKind >>> 0;
+      words[base + 3] = r.textureRef >>> 0;
+      words[base + 4] = r.page >>> 0;
+      if (r.uvRect) {
+        words[base + 11] = 1;
+        for (let k = 0; k < 4; k += 1) words[base + 5 + k] = f32Bits(r.uvRect[k]);
+      }
+      if (r.naturalWidth > 0 && r.naturalHeight > 0) {
+        words[base + 9] = f32Bits(r.naturalWidth);
+        words[base + 10] = f32Bits(r.naturalHeight);
+      }
+    }
+    return words;
+  }
+
+  buildResourceMap() {
+    const map = {};
+    for (const r of this.resources) {
+      if (r.resourceId === 0) continue;
+      const key = this.ust1Strings[r.resourceId - 1];
+      if (typeof key !== 'string' || key === '') continue;
+      const hasNatural = r.naturalWidth > 0 && r.naturalHeight > 0;
+      map[key] = {
+        resourceId: key,
+        textureRef: r.textureRef,
+        page: r.page,
+        uvRect: r.uvRect ? r.uvRect.slice() : null,
+        src: key,
+        width: hasNatural ? r.naturalWidth : null,
+        height: hasNatural ? r.naturalHeight : null,
+        naturalWidth: hasNatural ? r.naturalWidth : null,
+        naturalHeight: hasNatural ? r.naturalHeight : null,
+      };
+    }
+    return map;
   }
 
   /**
@@ -610,7 +696,7 @@ export class SceneBuilder {
     return handle;
   }
 
-  addElement({ nodeId, parent = -1, style = {}, rect = null, resolvedTransform = null }) {
+  addElement({ nodeId, parent = -1, style = {}, rect = null, resolvedTransform = null, tagName = 'DIV', attributes = null, svgKey = null }) {
     const index = this.nodes.length;
     const pair = stylePair(style);
     const styleRow = this.styleRows.length;
@@ -628,6 +714,9 @@ export class SceneBuilder {
       children: [],
       jsRun: null,
       textContent: '',
+      tagName,
+      attributes,
+      svgKey,
     };
     this.nodes.push(record);
     if (parent >= 0) this._insertRealChild(parent, index);
@@ -955,6 +1044,7 @@ export class SceneBuilder {
     const styleMap = new Map();
     const layoutMap = new Map();
     const runsMap = new Map();
+    const svgKeyMap = new Map();
     const objects = new Array(this.nodes.length).fill(null);
     const makeNode = (index) => {
       const rec = this.nodes[index];
@@ -970,9 +1060,15 @@ export class SceneBuilder {
       } else {
         object = {
           nodeId: rec.nodeId,
-          tagName: 'DIV',
+          tagName: rec.tagName || 'DIV',
           childNodes: rec.children.filter((c) => this.nodes[c].kind !== 2).map(makeNode),
         };
+        if (rec.attributes !== null && rec.attributes !== undefined) {
+          object.attributes = rec.attributes instanceof Map
+            ? rec.attributes
+            : new Map(Object.entries(rec.attributes));
+        }
+        if (typeof rec.svgKey === 'string' && rec.svgKey !== '') svgKeyMap.set(object, rec.svgKey);
       }
       objects[index] = object;
       styleMap.set(object, rec.jsStyle);
@@ -1026,6 +1122,9 @@ export class SceneBuilder {
         shadows: this.shadows,
       },
       blendRows,
+      resourceMap: this.buildResourceMap(),
+      resourcesWords: this.encodeResources(),
+      ...(svgKeyMap.size > 0 ? { svgResourceOf: (node) => svgKeyMap.get(node) ?? null } : {}),
       ...(pseudoElements.length > 0 ? { pseudoElements } : {}),
       tables,
     };
@@ -1127,6 +1226,13 @@ export function runKernelTables(kernel, viewport, tables, options = {}) {
     }
     const [blendPtr] = stageTables(kernel, [options.blendRows]);
     statuses.blend = e.air_render_set_blend(handle, blendPtr, options.blendRows.length / 2);
+  }
+  if (options.resourcesWords) {
+    if (typeof e.air_render_set_resources !== 'function') {
+      throw new Error('kernel wasm does not export air_render_set_resources (abi-v5 feature off)');
+    }
+    const [resPtr] = stageTables(kernel, [options.resourcesWords]);
+    statuses.resources = e.air_render_set_resources(handle, resPtr, options.resourcesWords.length / 16);
   }
   statuses.build = e.air_render_build(handle);
   const itemCount = e.air_render_item_count(handle);
@@ -1253,11 +1359,26 @@ export function runKernelTables(kernel, viewport, tables, options = {}) {
       filterFunctions = new Float32Array(e.memory.buffer, p, filterFunctionCount * filterFunctionStride).slice();
     }
   }
+  // M335 abi-v5 S2d image-item descriptor table (present only under abi-v5).
+  let imageItemCount = 0;
+  let imageItems = new Float32Array(0);
+  let imageItemStride = 0;
+  if (typeof e.air_render_image_item_count === 'function') {
+    imageItemCount = e.air_render_image_item_count(handle);
+    imageItemStride = e.air_render_image_item_stride_floats();
+    if (imageItemCount > 0) {
+      const p = e.air_render_image_item_ptr(handle);
+      imageItems = new Float32Array(e.memory.buffer, p, imageItemCount * imageItemStride).slice();
+    }
+  }
   return {
     handle,
     statuses,
     protocolError,
     status: statuses.build,
+    imageItemCount,
+    imageItems,
+    imageItemStride,
     itemCount,
     instanceCount,
     batchCount,
@@ -1371,7 +1492,7 @@ export function decodeBatchRows(batches) {
   return out;
 }
 
-const ROLE_BY_NAME = Object.freeze({ background: 1, border: 2, glyph: 3, gradient: 4, shadow: 5, 'backdrop-blur': 6, filter: 7, 'pseudo-content': 8, 'text-decoration': 9, selection: 10, 'group-open': 11, 'group-close': 12 });
+const ROLE_BY_NAME = Object.freeze({ background: 1, border: 2, glyph: 3, gradient: 4, shadow: 5, 'backdrop-blur': 6, filter: 7, 'pseudo-content': 8, 'text-decoration': 9, selection: 10, 'group-open': 11, 'group-close': 12, 'background-image': 13, image: 14, svg: 15 });
 
 /** M297 abi-v4 blend code table (JS `LINEAR_BLEND_ID_BY_MODE` order + plus-lighter 16). */
 export const BLEND_CODE_BY_MODE = Object.freeze({
@@ -1531,6 +1652,8 @@ export function buildReference(scene) {
     textRunsProvider: scene.textRunsProvider,
     sideTables: scene.sideTables,
     viewport: scene.viewport,
+    ...(scene.resourceMap && Object.keys(scene.resourceMap).length > 0 ? { resourceMap: scene.resourceMap } : {}),
+    ...(typeof scene.svgResourceOf === 'function' ? { svgResourceOf: scene.svgResourceOf } : {}),
     ...(scene.pseudoElements ? { pseudoElements: scene.pseudoElements } : {}),
   });
   const packed = packRenderPlan(plan);

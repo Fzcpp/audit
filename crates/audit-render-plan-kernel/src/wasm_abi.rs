@@ -1060,3 +1060,94 @@ pub extern "C" fn air_render_filter_function_ptr(handle: u32) -> *const f32 {
 pub extern "C" fn air_render_filter_function_stride_floats() -> u32 {
     crate::FILTER_FUNCTION_STRIDE_FLOATS as u32
 }
+
+// ---- Render ABI v5 S2d resource input + image-item output table (M335) ----
+//
+// Compiled only under Cargo feature `abi-v5 = ["abi-v4"]` (default off): the
+// v1 (43 functions / 46 exports), abi-v2 (52/55), abi-v3 (55/58) and abi-v4
+// (68/71) artifacts stay unchanged; abi-v5 adds 5 exports (73 functions /
+// 76 exports).
+
+/// S2d resource input row stride in u32 words (16).
+#[cfg(feature = "abi-v5")]
+#[no_mangle]
+pub extern "C" fn air_render_resource_stride_u32() -> u32 {
+    crate::s2d::RESOURCE_STRIDE_U32 as u32
+}
+
+/// Stage S2d resource rows (16 u32 words each). `row_count` rows replace the
+/// staged table atomically; `row_count = 0` clears it. Validation is
+/// fail-closed with `STATUS_PROTOCOL_ERROR` and a stable protocol error code
+/// (`resource-row-invalid`, `resource-duplicate`, `resource-limit-exceeded`);
+/// pointer/alignment/memory-range violations return `STATUS_INVALID_ARGUMENT`
+/// and an invalid handle `STATUS_INVALID_HANDLE`. Failed calls leave the
+/// previous rows untouched.
+#[cfg(feature = "abi-v5")]
+#[no_mangle]
+pub unsafe extern "C" fn air_render_set_resources(
+    handle: u32,
+    ptr: *const u32,
+    row_count: u32,
+) -> u32 {
+    let row_count = row_count as usize;
+    if row_count > crate::s2d::MAX_RESOURCES {
+        return match with_session(handle, |s| {
+            s.protocol_error = crate::s2d::ERR_RESOURCE_LIMIT;
+            crate::STATUS_PROTOCOL_ERROR
+        }) {
+            Some(status) => status,
+            None => STATUS_INVALID_HANDLE,
+        };
+    }
+    let words = match copy_u32_words(
+        ptr,
+        row_count * crate::s2d::RESOURCE_STRIDE_U32,
+        crate::s2d::MAX_RESOURCES * crate::s2d::RESOURCE_STRIDE_U32,
+    ) {
+        Ok(v) => v,
+        Err(status) => return status,
+    };
+    match with_session(handle, |s| s.set_resources(&words)) {
+        Some(status) => status,
+        None => STATUS_INVALID_HANDLE,
+    }
+}
+
+/// Image-item descriptor table row count (each row is
+/// `IMAGE_ITEM_STRIDE_FLOATS` = 12 f32 words, item-ordered).
+#[cfg(feature = "abi-v5")]
+#[no_mangle]
+pub extern "C" fn air_render_image_item_count(handle: u32) -> u32 {
+    read_session(handle, |s| {
+        (s.image_items.len() / crate::s2d::IMAGE_ITEM_STRIDE_FLOATS) as u32
+    })
+    .unwrap_or(0)
+}
+
+/// Image-item descriptor table payload pointer (f32; gate on
+/// `air_render_image_item_count`; valid until the next mutating call on the
+/// session).
+#[cfg(feature = "abi-v5")]
+#[no_mangle]
+pub extern "C" fn air_render_image_item_ptr(handle: u32) -> *const f32 {
+    SESSIONS.with(|cell| {
+        let table = cell.borrow();
+        if handle == 0 {
+            return std::ptr::null();
+        }
+        match table
+            .get((handle - 1) as usize)
+            .and_then(|slot| slot.as_ref())
+        {
+            Some(session) => session.image_items.as_ptr(),
+            None => std::ptr::null(),
+        }
+    })
+}
+
+/// Image-item descriptor table row stride in f32 words (12).
+#[cfg(feature = "abi-v5")]
+#[no_mangle]
+pub extern "C" fn air_render_image_item_stride_floats() -> u32 {
+    crate::s2d::IMAGE_ITEM_STRIDE_FLOATS as u32
+}

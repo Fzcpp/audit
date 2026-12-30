@@ -138,6 +138,12 @@ pub struct DecodedStyle {
     /// `None`.
     #[cfg(feature = "abi-v2")]
     pub text_extras_ref: Option<u32>,
+    /// StyleRecord v2 word 119 raw images side-ref id (1-based row id) under
+    /// Cargo feature `abi-v5`; 0 and `SIDE_REF_NONE` both decode to `None`.
+    /// When the feature is off word 119 stays in `side_ref_feature` and fails
+    /// closed with feature code 12.
+    #[cfg(feature = "abi-v5")]
+    pub images_ref: Option<u32>,
 }
 
 fn decode_enum(row: &[u32], word: usize, max_code: u32) -> Result<u32, StyleError> {
@@ -323,6 +329,12 @@ pub fn decode_style(row: &[u32]) -> Result<DecodedStyle, StyleError> {
         value => Some(value),
     };
 
+    #[cfg(feature = "abi-v5")]
+    let images_ref = match row[crate::WORD_IMAGES_REF] {
+        0 | crate::SIDE_REF_NONE => None,
+        value => Some(value),
+    };
+
     let mut side_ref_feature = None;
     for word in WORD_SIDE_REF_UNSUPPORTED_FIRST..=WORD_SIDE_REF_LAST {
         if word == WORD_TRANSFORM_REF {
@@ -336,6 +348,10 @@ pub fn decode_style(row: &[u32]) -> Result<DecodedStyle, StyleError> {
             || word == crate::WORD_BACKDROP_FILTER_REF
             || word == crate::WORD_TEXT_EXTRAS_REF
         {
+            continue;
+        }
+        #[cfg(feature = "abi-v5")]
+        if word == crate::WORD_IMAGES_REF {
             continue;
         }
         if row[word] != 0 {
@@ -375,6 +391,8 @@ pub fn decode_style(row: &[u32]) -> Result<DecodedStyle, StyleError> {
         backdrop_filter_ref,
         #[cfg(feature = "abi-v2")]
         text_extras_ref,
+        #[cfg(feature = "abi-v5")]
+        images_ref,
     })
 }
 
