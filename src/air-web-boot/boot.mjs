@@ -416,7 +416,12 @@
  * the layout auto-loader exemption); `options.renderPlanKernelResolver` and
  * pre-resolved `options.renderPlanKernel` / `renderPlanBridge` /
  * `renderPlanCore` are forwarded verbatim to the assembly so the runtime
- * render-plan kernel can resolve from the core. Explicit legacy layout wasm
+ * render-plan kernel can resolve from the core. M266: `options.renderPlanMode`
+ * (`'js'` default | `'kernel'` opt-in) and `options.renderPlanFallback`
+ * (`'js'` migration-only escape hatch | null default off) are validated at
+ * factory time (invalid values fail closed `AIR_WEB_BOOT_INVALID_OPTIONS`) and
+ * forwarded verbatim to the assembly options (unset keys stay absent, so the
+ * default assembly/runtime path is unchanged). Explicit legacy layout wasm
  * inputs keep the standalone path (boot fetches standalone
  * `audit_layout_kernel.wasm` only for an explicit `layoutWasmUrl`; explicit
  * bytes always win over the core inside the assembly). The `deps.loadCoreWasm` seam
@@ -940,6 +945,31 @@ function validateFactoryInput(input) {
   validateFn('getStyleOf', options.getStyleOf);
   validateFn('decodeImage', options.decodeImage);
   validateFn('renderPlanKernelResolver', options.renderPlanKernelResolver);
+  // M266: render-plan mode/fallback (M259 runtime deps) validated fail-closed
+  // here and forwarded verbatim to the assembly, which forwards them to the
+  // runtime (defaults: mode 'js', fallback off/null; unset keys stay absent).
+  const describeRenderPlanValue = (value) => {
+    try {
+      const json = JSON.stringify(value);
+      return json === undefined ? String(value) : json;
+    } catch (_stringifyError) {
+      return String(value);
+    }
+  };
+  if (options.renderPlanMode !== undefined && options.renderPlanMode !== null
+    && options.renderPlanMode !== 'js' && options.renderPlanMode !== 'kernel') {
+    throw airWebBootError(
+      CODES.INVALID_OPTIONS,
+      `createAirGameBoot: options.renderPlanMode must be 'js' or 'kernel' (received ${describeRenderPlanValue(options.renderPlanMode)})`,
+    );
+  }
+  if (options.renderPlanFallback !== undefined && options.renderPlanFallback !== null
+    && options.renderPlanFallback !== 'js') {
+    throw airWebBootError(
+      CODES.INVALID_OPTIONS,
+      `createAirGameBoot: options.renderPlanFallback only accepts 'js' (migration-only A/B escape hatch) or null (received ${describeRenderPlanValue(options.renderPlanFallback)})`,
+    );
+  }
   // M897: keyframes providers accept the shapes air-runtime's lookup accepts
   // (function `(name) => frames`, Map, plain `{ name: frames }` object, or a
   // `[{ name, frames }]` list); primitives fail closed.
@@ -8048,7 +8078,10 @@ export function createAirGameBoot(input = {}) {
       // M132: render-plan kernel sources / resolver reach runtime deps through
       // air-assembly (a raw RENDER-capable unifiedCore needs the resolver; a
       // pre-resolved kernel/bridge/core wins over raw forwarding).
+      // M266: render-plan mode / fallback ride the same path (validated at
+      // factory time; unset keys are not forwarded).
       'renderPlanKernel', 'renderPlanBridge', 'renderPlanCore', 'renderPlanKernelResolver',
+      'renderPlanMode', 'renderPlanFallback',
     ]) {
       if (options[key] !== undefined) assemblyOptions[key] = options[key];
     }
