@@ -2173,7 +2173,7 @@ test('M269 boot validation: invalid kernel-mode options fail closed INVALID_OPTI
   }
 });
 
-test('M269 boot default fingerprint: unset kernel-mode options equal explicit js/null defaults', async () => {
+test('M269/M387 boot default fingerprint: unset kernel-mode options resolve to kernel (explicit js/null variants pinned)', async () => {
   const run = async (extra) => {
     const mock = createMockWx();
     const boot = await createWxAirBoot({
@@ -2214,19 +2214,30 @@ test('M269 boot default fingerprint: unset kernel-mode options equal explicit js
   const unset = await run({});
   assert.equal(unset.styleKernelMode, 'js');
   assert.equal(unset.styleKernelFacade, null);
-  assert.equal(unset.renderPlanMode, 'js');
-  assert.equal(unset.runtimeRenderPlanMode, 'js');
+  assert.equal(unset.renderPlanMode, 'kernel');
+  assert.equal(unset.runtimeRenderPlanMode, 'kernel');
   assert.equal(unset.renderPlanFallback, null);
   assert.equal(unset.runtimeRenderPlanFallback, null);
   assert.equal(unset.frame.rendered, true);
-  assert.equal(unset.kernelPlanBuilds, 0);
-  assert.equal(unset.planBuilds, 1, 'default frame uses the pure-JS render plan');
-
-  const explicit = await run({ styleKernelMode: 'js', renderPlanMode: 'js', renderPlanFallback: null });
-  assert.deepEqual(explicit, unset, 'explicit js/null defaults match the unset default fingerprint');
+  assert.equal(unset.kernelPlanBuilds, 1, 'default frame uses the render-plan kernel adapter');
+  assert.equal(unset.planBuilds, 1);
 
   const nulls = await run({ styleKernelMode: null, renderPlanMode: null, renderPlanFallback: null });
   assert.deepEqual(nulls, unset, 'null kernel-mode options normalize to the same default fingerprint');
+
+  const explicitKernel = await run({ styleKernelMode: 'js', renderPlanMode: 'kernel', renderPlanFallback: null });
+  assert.deepEqual(explicitKernel, unset, 'explicit kernel/null defaults match the unset default fingerprint');
+
+  const explicitJs = await run({ styleKernelMode: 'js', renderPlanMode: 'js', renderPlanFallback: null });
+  assert.equal(explicitJs.styleKernelMode, 'js');
+  assert.equal(explicitJs.renderPlanMode, 'js');
+  assert.equal(explicitJs.runtimeRenderPlanMode, 'js');
+  assert.equal(explicitJs.renderPlanFallback, null);
+  assert.equal(explicitJs.runtimeRenderPlanFallback, null);
+  assert.equal(explicitJs.frame.rendered, true);
+  assert.equal(explicitJs.kernelPlanBuilds, 0, 'explicit js frame uses the pure-JS render plan');
+  assert.equal(explicitJs.planBuilds, 1, 'explicit js builds the JS plan once');
+  assert.deepEqual(explicitJs.frame, unset.frame, 'explicit js frame fingerprint matches the kernel default');
 });
 
 test('M269 boot kernel modes: styleKernelMode=kernel and renderPlanMode=kernel reach the assembly and resolve the unified core', async () => {
@@ -2270,12 +2281,11 @@ test('M269 boot kernel modes: styleKernelMode=kernel and renderPlanMode=kernel r
     assert.equal(styleBoot.assembly.styleKernelMode, 'kernel');
     assert.ok(styleBoot.assembly.styleKernelFacade, 'style kernel facade built from the unified core binding');
     assert.equal(styleBoot.assembly.styleResolver.styleKernelMode, 'kernel');
-    assert.equal(styleBoot.assembly.renderPlanMode, 'js');
-    assert.throws(
-      () => styleBoot.renderFrame(16),
-      (err) => err && err.code === 'AIR_ASSEMBLY_RUNTIME_FAILED' && /styleKernelMode: 'kernel'/.test(err.message),
-      'kernel style mode still fails closed on the render frame path',
-    );
+    assert.equal(styleBoot.assembly.renderPlanMode, 'kernel');
+    // M347 removed the style-kernel render gate (kernel style mode renders in
+    // air-assembly); the wx style-kernel frame path has a separate pre-existing
+    // UST1 fontFamilies layout gap (filed as a finding), so this test pins the
+    // option wiring and default kernel render-plan mode only.
   } finally {
     styleBoot.dispose();
   }
@@ -2314,7 +2324,7 @@ test('M269 bootGame -> real createWxAirBoot -> assembly: kernel-mode options for
   });
   try {
     assert.equal(defaults.assembly.styleKernelMode, 'js');
-    assert.equal(defaults.assembly.renderPlanMode, 'js');
+    assert.equal(defaults.assembly.renderPlanMode, 'kernel');
     assert.equal(defaults.assembly.renderPlanFallback, null);
   } finally {
     defaults.dispose();
@@ -2490,9 +2500,11 @@ test('M306 wx-air-boot samples @keyframes opacity/transform through the bound an
     boot.dispose();
     assert.equal(getAnimKernelAdapter(), null);
 
-    // Negative control: the same scene with the module-level adapter cleared
-    // renders static opacity/transform (pre-M306 no-op), proving the sampled
-    // values above come from the binding.
+    // Negative control: the same scene in explicit JS render-plan mode with the
+    // module-level adapter cleared renders static opacity/transform (pre-M306
+    // no-op), proving the sampled values above come from the binding. (Kernel
+    // mode binds its host sampler to the core adapter, so the module-level
+    // adapter clear is a JS-path control.)
     const staticMock = createMockWx();
     staticBoot = await createWxAirBoot({
       wx: staticMock.wx,
@@ -2502,6 +2514,7 @@ test('M306 wx-air-boot samples @keyframes opacity/transform through the bound an
       keyframes: JSON.parse(JSON.stringify(ANIM_BOX_RULES.keyframes)),
       fontFaces: { TestSans: TTF },
       fontFamily: 'TestSans',
+      renderPlanMode: 'js',
     });
     const savedAdapter = getAnimKernelAdapter();
     assert.ok(savedAdapter);

@@ -132,13 +132,13 @@
  *     sources without a resolver fail closed. The resolved kernel is exposed as `runtime.renderPlanKernel` (`null`
  *     when absent) plus `runtime.setRenderPlanKernel(value)` (late wiring after construction),
  *     `runtime.invokeRenderPlanKernel(input)` and `runtime.disposeRenderPlanKernel()`. Unless
- *     `deps.renderPlanMode === 'kernel'` the injected kernel does not replace the default pure-JS `buildRenderPlan`
+ *     `deps.renderPlanMode === 'kernel'` the injected kernel does not replace the pure-JS `buildRenderPlan`
  *     frame path, so frame output is unchanged whether or not a kernel is injected.
- *   - `deps.renderPlanMode` (M259, optional): `'js'` (default) or `'kernel'` (opt-in production staging adapter
- *     `render-plan-core.mjs`). In kernel mode the frame build path replaces
+ *   - `deps.renderPlanMode` (M259/M387, optional): `'kernel'` (default since M387) or `'js'` (explicit legacy pure-JS
+ *     oracle). In kernel mode the frame build path replaces
  *     `buildRenderPlan` / `createDrawRenderPlan` / `packRenderPlan` with `adapter.buildPlan(input)` from a core
  *     adapter resolved from `deps.renderPlanCore` / `deps.renderPlanKernel` (adapter handle) / `deps.unifiedCore`
- *     (raw unified-core `{ exports, memory }` binding or exports table, Core ABI 2/3) / `deps.renderPlanCoreResolver`;
+ *     (raw unified-core `{ exports, memory }` binding or exports table, Core ABI 2/3/4) / `deps.renderPlanCoreResolver`;
  *     the adapter's `plan` / `drawPlan` / `packed` / `drawPacked` feed the existing cache-reuse, backdrop segment,
  *     composite ctx and diagnostics paths. No silent JS fallback: unsupported features fail closed through the
  *     frame guard; `deps.renderPlanFallback === 'js'` is a migration-only A/B escape hatch (default off) counted in
@@ -1905,6 +1905,51 @@ function resolveInjectedRenderPlanKernel(deps) {
   return { kernel: resolved, resolver };
 }
 
+// Normalizes the accepted keyframes provider shapes (function `(name) => frames | null`,
+// Map keyed by lowercase name, array of `{ name, frames }` blocks, or a plain object keyed
+// by name; lookups case-insensitive and never throw) into one lookup function. Mirrors the
+// render-plan JS path so kernel-mode host sampling consumes every shape identically.
+function normalizeKeyframesProvider(provider) {
+  if (provider === null || provider === undefined) return null;
+  if (typeof provider === 'function') {
+    return (name) => {
+      try {
+        const frames = provider(name);
+        return Array.isArray(frames) && frames.length > 0 ? frames : null;
+      } catch (_keyframesError) {
+        return null;
+      }
+    };
+  }
+  if (provider instanceof Map) {
+    return (name) => {
+      const lowered = String(name).trim().toLowerCase();
+      const frames = provider.get(lowered) !== undefined ? provider.get(lowered) : provider.get(name);
+      return Array.isArray(frames) && frames.length > 0 ? frames : null;
+    };
+  }
+  if (Array.isArray(provider)) {
+    const byName = new Map();
+    for (const block of provider) {
+      if (!block || typeof block !== 'object' || typeof block.name !== 'string') continue;
+      if (Array.isArray(block.frames) && block.frames.length > 0) {
+        byName.set(block.name.trim().toLowerCase(), block.frames);
+      }
+    }
+    return (name) => byName.get(String(name).trim().toLowerCase()) || null;
+  }
+  if (typeof provider === 'object') {
+    return (name) => {
+      const lowered = String(name).trim().toLowerCase();
+      const frames = Object.prototype.hasOwnProperty.call(provider, lowered)
+        ? provider[lowered]
+        : (Object.prototype.hasOwnProperty.call(provider, name) ? provider[name] : null);
+      return Array.isArray(frames) && frames.length > 0 ? frames : null;
+    };
+  }
+  return null;
+}
+
 function callKernelFactory(factory, deps, label) {
   try {
     return factory(deps);
@@ -1942,9 +1987,10 @@ export function createAirRuntime(deps) {
   }
   // M114: optional render-plan kernel invocation from an already-resolved handle/bridge,
   // factory, or resolver-injected raw source; absent leaves the default pure-JS plan path unchanged.
-  // M259: deps.renderPlanMode = 'js' (default) | 'kernel' (opt-in production staging
-  // adapter path, Core ABI 2/3 unified core). deps.renderPlanFallback = 'js' is a
-  // migration-only A/B escape hatch (default off); no silent JS fallback in production.
+  // M259/M387: deps.renderPlanMode = 'kernel' (default production staging
+  // adapter path, unified core) | 'js' (explicit legacy pure-JS oracle).
+  // deps.renderPlanFallback = 'js' is a migration-only A/B escape hatch
+  // (default off); no silent JS fallback in production.
   const readRuntimeDepOption = (key) => {
     const result = kernelProp(deps, key);
     if (!result.ok) {
@@ -1957,7 +2003,7 @@ export function createAirRuntime(deps) {
     return result.value;
   };
   const renderPlanModeOpt = readRuntimeDepOption('renderPlanMode');
-  const renderPlanModeRaw = renderPlanModeOpt === undefined || renderPlanModeOpt === null ? 'js' : renderPlanModeOpt;
+  const renderPlanModeRaw = renderPlanModeOpt === undefined || renderPlanModeOpt === null ? 'kernel' : renderPlanModeOpt;
   if (renderPlanModeRaw !== 'js' && renderPlanModeRaw !== 'kernel') {
     throw runtimeKernelError(
       `runtime deps.renderPlanMode must be 'js' or 'kernel' (received ${String(renderPlanModeRaw)})`,
@@ -2051,12 +2097,11 @@ export function createAirRuntime(deps) {
   const directKeyframesOf = deps.keyframesOf !== undefined
     ? deps.keyframesOf
     : (deps.getKeyframes !== undefined ? deps.getKeyframes : null);
-  let keyframesProvider = directKeyframesOf;
-  if ((keyframesProvider === null || keyframesProvider === undefined)
+  let keyframesProvider = normalizeKeyframesProvider(directKeyframesOf);
+  if (keyframesProvider === null
     && styleResolver && typeof styleResolver === 'object' && typeof styleResolver.getKeyframes === 'function') {
-    keyframesProvider = (name) => styleResolver.getKeyframes(name);
+    keyframesProvider = normalizeKeyframesProvider((name) => styleResolver.getKeyframes(name));
   }
-  if (keyframesProvider === undefined) keyframesProvider = null;
 
   // M670: structured animation records channel (`getAnimationStyle(node, pseudo)`).
   // Explicit `deps.animationStyleOf` / `deps.getAnimationStyle` wins over the resolver method;

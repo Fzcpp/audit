@@ -1,11 +1,12 @@
 // M266: render-plan mode / fallback plumbing through air-web-boot
 // (`options.renderPlanMode` / `options.renderPlanFallback` -> assembly).
 //
-// Covers: unset options are not forwarded (legacy assembly option shape
-// unchanged), explicit values forward verbatim alongside the existing
+// Covers: unset options are not forwarded (assembly default kernel applies
+// since M387), explicit values forward verbatim alongside the existing
 // render-plan kernel sources, invalid values fail closed INVALID_OPTIONS at
 // factory time, and the real assembly path renders through the kernel adapter
-// with the dist-v3 core when boot selects `renderPlanMode: 'kernel'`.
+// with the dist-v3 core by default (and explicit `renderPlanMode: 'js'` keeps
+// the JS oracle).
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -128,7 +129,7 @@ test('M266 boot validation: invalid renderPlanMode / renderPlanFallback fail clo
   });
 });
 
-test('M266 real boot: renderPlanMode=kernel renders through the dist-v3 kernel adapter (end-to-end)', async () => {
+test('M266/M387 real boot: default renderPlanMode renders through the dist-v3 kernel adapter; explicit js keeps the oracle', async () => {
   const renderOnce = async (extraOptions) => {
     const gl = createMockGL2({});
     const envBundle = createFakeEnv({ gl });
@@ -154,12 +155,22 @@ test('M266 real boot: renderPlanMode=kernel renders through the dist-v3 kernel a
     }
   };
 
-  const jsRun = await renderOnce({});
+  const defaultRun = await renderOnce({});
+  assert.equal(defaultRun.renderPlanMode, 'kernel');
+  assert.equal(defaultRun.runtimeMode, 'kernel');
+  assert.equal(defaultRun.renderPlanFallback, null);
+  assert.equal(defaultRun.frame.rendered, true, `default boot renders: ${defaultRun.frame.error}`);
+  assert.ok(defaultRun.frame.assembly.instanceCount > 0, 'default boot drew instances');
+  assert.ok(defaultRun.draws >= 1, 'WebGL2 draw calls submitted in default kernel mode');
+  assert.equal(defaultRun.stats.kernelPlanBuilds, 1, 'default frame built through the kernel adapter');
+  assert.equal(defaultRun.stats.kernelFallbacks, 0, 'no silent JS fallback');
+  assert.equal(defaultRun.stats.planBuilds, 1);
+
+  const jsRun = await renderOnce({ renderPlanMode: 'js' });
   assert.equal(jsRun.renderPlanMode, 'js');
   assert.equal(jsRun.runtimeMode, 'js');
   assert.equal(jsRun.renderPlanFallback, null);
-  assert.equal(jsRun.frame.rendered, true, `default boot renders: ${jsRun.frame.error}`);
-  assert.ok(jsRun.frame.assembly.instanceCount > 0, 'default boot drew instances');
+  assert.equal(jsRun.frame.rendered, true, `explicit js boot renders: ${jsRun.frame.error}`);
   assert.equal(jsRun.stats.kernelPlanBuilds, 0);
   assert.equal(jsRun.stats.planBuilds, 1);
 
@@ -169,6 +180,7 @@ test('M266 real boot: renderPlanMode=kernel renders through the dist-v3 kernel a
   assert.equal(kernelRun.renderPlanFallback, null);
   assert.equal(kernelRun.frame.rendered, true, `kernel boot renders: ${kernelRun.frame.error}`);
   assert.equal(kernelRun.frame.assembly.instanceCount, jsRun.frame.assembly.instanceCount, 'instance count parity vs js boot');
+  assert.equal(kernelRun.frame.assembly.instanceCount, defaultRun.frame.assembly.instanceCount, 'instance count parity vs default kernel boot');
   assert.ok(kernelRun.draws >= 1, 'WebGL2 draw calls submitted in kernel mode');
   assert.equal(kernelRun.stats.kernelPlanBuilds, 1, 'frame built through the kernel adapter');
   assert.equal(kernelRun.stats.kernelFallbacks, 0, 'no silent JS fallback');
