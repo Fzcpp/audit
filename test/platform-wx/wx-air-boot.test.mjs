@@ -12,6 +12,7 @@ import { fileURLToPath } from 'node:url';
 import {
   WX_AIR_BOOT_ERROR_CODES,
   WX_AIR_BOOT_EVIDENCE_LAYER,
+  WX_AIR_BOOT_OPTION_KEYS,
   WX_AIR_BOOT_SCHEMA_VERSION,
   WX_AIR_CORE_WASM_PACKAGE_PATH,
   WxAirBootError,
@@ -1161,7 +1162,7 @@ test('missing baked FontAsset fails closed (no guessed 0.5em metrics)', async ()
   assert.equal(liveTouchListeners(facesOnlyMock.state), 0);
 });
 
-test('retired fontMetricsProvider/metricsProvider options fail closed WX_AIR_BOOT_INVALID_OPTIONS before host/wasm work', async () => {
+test('retired fontMetricsProvider/metricsProvider options fail closed as unknown options WX_AIR_BOOT_INVALID_OPTIONS before host/wasm work', async () => {
   const override = {
     hasKerning: false,
     getAdvance() { return 10; },
@@ -1191,8 +1192,9 @@ test('retired fontMetricsProvider/metricsProvider options fail closed WX_AIR_BOO
         (err) => err instanceof WxAirBootError
           && err.code === WX_AIR_BOOT_ERROR_CODES.INVALID_OPTIONS
           && err.errCode === WX_AIR_BOOT_ERROR_CODES.INVALID_OPTIONS
-          && new RegExp(key).test(err.message)
-          && /FontAsset/.test(err.message),
+          && /unknown option/.test(err.message)
+          && err.message.includes(key)
+          && /WX_AIR_BOOT_OPTION_KEYS/.test(err.message),
         `${key} withFontAsset=${withFontAsset}`,
       );
       assert.equal(mock.state.wasmCalls.length, 0, `${key} must fail before wasm instantiation`);
@@ -1274,8 +1276,8 @@ test('injected host path instantiate (test helper) loads the unified core withou
     boot.dispose();
   }
 
-  // Retired coreWasmBytes no longer instantiates bytes: without an injected
-  // host and without wx.WXWebAssembly the boot fails closed at the loader host.
+  // Retired coreWasmBytes is absent from the strict option allowlist and fails
+  // closed as an unknown option before any host/wasm work.
   const noHostMock = createMockWx({ noWasmHost: true });
   await assert.rejects(
     createWxAirBoot({
@@ -1287,14 +1289,31 @@ test('injected host path instantiate (test helper) loads the unified core withou
       coreWasmBytes: readCoreWasmBytes(),
     }),
     (err) => err instanceof WxAirBootError
+      && err.code === WX_AIR_BOOT_ERROR_CODES.INVALID_OPTIONS
+      && /unknown option/.test(err.message)
+      && err.message.includes('coreWasmBytes'),
+  );
+  assert.equal(liveTouchListeners(noHostMock.state), 0);
+
+  // Without an injected host and without wx.WXWebAssembly the loader host fails closed.
+  const hostlessMock = createMockWx({ noWasmHost: true });
+  await assert.rejects(
+    createWxAirBoot({
+      wx: hostlessMock.wx,
+      screenCanvas: hostlessMock.state.screenCanvas,
+      html: UI_HTML,
+      fontFaces: { TestSans: TTF },
+      fontFamily: 'TestSans',
+    }),
+    (err) => err instanceof WxAirBootError
       && err.code === WX_AIR_BOOT_ERROR_CODES.CORE_WASM_FAILED
       && err.cause instanceof Error
       && err.cause.code === 'WX_WASM_HOST_UNAVAILABLE',
   );
-  assert.equal(liveTouchListeners(noHostMock.state), 0);
+  assert.equal(liveTouchListeners(hostlessMock.state), 0);
 
-  // M223: legacy standalone two-wasm options are rejected fail-closed and
-  // never instantiate anything.
+  // M354: retired standalone two-wasm options are unknown keys under the
+  // strict allowlist and never instantiate anything.
   for (const legacyOpts of [
     { fontWasmBytes: WASM, layoutWasmBytes: readCoreWasmBytes() },
     { fontWasmPackagePath: 'audit-wasm/audit_font_shaper.wasm' },
@@ -1314,7 +1333,12 @@ test('injected host path instantiate (test helper) loads the unified core withou
         fontFamily: 'TestSans',
         ...legacyOpts,
       }),
-      (err) => err instanceof WxAirBootError && err.code === WX_AIR_BOOT_ERROR_CODES.LEGACY_WASM_UNSUPPORTED,
+      (err) => err instanceof WxAirBootError
+        && err.code === WX_AIR_BOOT_ERROR_CODES.INVALID_OPTIONS
+        && /unknown option/.test(err.message)
+        && Object.keys(legacyOpts)
+          .filter((key) => !WX_AIR_BOOT_OPTION_KEYS.includes(key))
+          .every((key) => err.message.includes(key)),
       JSON.stringify(Object.keys(legacyOpts)),
     );
     assert.equal(legacyMock.state.wasmCalls.length, 0, 'rejected legacy options must not instantiate wasm');
@@ -1578,8 +1602,8 @@ test('options validation and failure paths fail closed with structured errors an
   assert.equal(liveTouchListeners(failWasmMock.state), 0);
   assert.equal(failWasmMock.state.resizeHandlers.length, 0);
 
-  // M223: legacy two-wasm options fail closed before any instantiate or host
-  // subscription (no silent core-over-legacy precedence).
+  // M354: legacy two-wasm options are unknown keys under the strict allowlist
+  // and fail closed before any instantiate or host subscription.
   const legacyMock = createMockWx();
   for (const legacyOpts of [
     { fontWasmPackagePath: 'audit-wasm/audit_font_shaper.wasm' },
@@ -1596,7 +1620,12 @@ test('options validation and failure paths fail closed with structured errors an
         fontFamily: 'TestSans',
         ...legacyOpts,
       }),
-      (err) => err instanceof WxAirBootError && err.code === WX_AIR_BOOT_ERROR_CODES.LEGACY_WASM_UNSUPPORTED,
+      (err) => err instanceof WxAirBootError
+        && err.code === WX_AIR_BOOT_ERROR_CODES.INVALID_OPTIONS
+        && /unknown option/.test(err.message)
+        && Object.keys(legacyOpts)
+          .filter((key) => !WX_AIR_BOOT_OPTION_KEYS.includes(key))
+          .every((key) => err.message.includes(key)),
     );
   }
   assert.equal(legacyMock.state.wasmCalls.length, 0, 'legacy wasm options must not instantiate anything');
@@ -1640,6 +1669,115 @@ test('options validation and failure paths fail closed with structured errors an
   );
   assert.equal(liveTouchListeners(noFsMock.state), 0);
   assert.equal(noFsMock.state.resizeHandlers.length, 0);
+});
+
+// ---------------------------------------------------------------------------
+// M354: strict createWxAirBoot option allowlist
+// ---------------------------------------------------------------------------
+test('M354 strict option allowlist: unknown/retired keys fail closed INVALID_OPTIONS and documented forwarding keys still forward verbatim', async () => {
+  assert.equal(new Set(WX_AIR_BOOT_OPTION_KEYS).size, WX_AIR_BOOT_OPTION_KEYS.length, 'allowlist keys are unique');
+  const retiredKeys = [
+    'cssTexts',
+    'fontMetricsProvider',
+    'metricsProvider',
+    'strictFontAsset',
+    'legacyTwoWasm',
+    'fontWasmPackagePath',
+    'fontWasmBytes',
+    'packagePath',
+    'wasmBytes',
+    'layoutWasmPackagePath',
+    'layoutWasmBytes',
+    'layoutWasmModule',
+    'layoutWasmInstance',
+    'layoutInstance',
+    'layoutExports',
+    'layoutWasmExports',
+    'coreWasmBytes',
+  ];
+  for (const key of retiredKeys) {
+    assert.equal(WX_AIR_BOOT_OPTION_KEYS.includes(key), false, `${key} must not be allowlisted`);
+  }
+  for (const key of [
+    'wx', 'html', 'doc', 'window', 'runGameScripts', 'viewport', 'connectInput',
+    'precompiledRules', 'keyframes', 'keyframesOf', 'getKeyframes', 'fontFaces', 'faces',
+    'fontBytes', 'fontFamily', 'faceIndex', 'weight', 'style', 'fontDefaults', 'fontSizePx',
+    'defaultFontSizePx', 'fontAsset', 'fontAssets', 'fontAssetFamily', 'coreExports',
+    'coreInstance', 'coreWasmInstance', 'coreWasmModule', 'coreWasmPackagePath', 'host',
+    'wxWebAssembly', 'screenCanvas', 'fontShaperOptions', 'brPackagePath',
+    'instantiateWxWasmFn', 'styleKernelMode', 'renderPlanMode', 'renderPlanFallback',
+    'clickThresholdPx', 'getSideTables', 'scheduler', 'packOptions', 'atlasOptions',
+  ]) {
+    assert.equal(WX_AIR_BOOT_OPTION_KEYS.includes(key), true, `${key} must be allowlisted`);
+  }
+
+  // Unknown keys fail closed before any host/wasm work.
+  for (const unknown of [
+    { bogusOption: 1 },
+    { cssTexts: ['.a{}'] },
+    { strictFontAsset: false },
+    { zzzUnknown: 1, aaaUnknown: 2 },
+  ]) {
+    const mock = createMockWx();
+    await assert.rejects(
+      createWxAirBoot({
+        wx: mock.wx,
+        screenCanvas: mock.state.screenCanvas,
+        html: UI_HTML,
+        fontFaces: { TestSans: TTF },
+        fontFamily: 'TestSans',
+        ...unknown,
+      }),
+      (err) => err instanceof WxAirBootError
+        && err.code === WX_AIR_BOOT_ERROR_CODES.INVALID_OPTIONS
+        && err.errCode === WX_AIR_BOOT_ERROR_CODES.INVALID_OPTIONS
+        && /unknown option/.test(err.message)
+        && /WX_AIR_BOOT_OPTION_KEYS/.test(err.message)
+        && Object.keys(unknown).every((key) => err.message.includes(JSON.stringify(key))),
+      JSON.stringify(Object.keys(unknown)),
+    );
+    assert.equal(mock.state.wasmCalls.length, 0, 'unknown option must not instantiate wasm');
+    assert.equal(liveTouchListeners(mock.state), 0, 'unknown option must not subscribe touch');
+    assert.equal(mock.state.resizeHandlers.length, 0, 'unknown option must not subscribe resize');
+  }
+  {
+    const multiMock = createMockWx();
+    await assert.rejects(
+      createWxAirBoot({
+        wx: multiMock.wx,
+        screenCanvas: multiMock.state.screenCanvas,
+        html: UI_HTML,
+        fontFaces: { TestSans: TTF },
+        fontFamily: 'TestSans',
+        zzzUnknown: 1,
+        aaaUnknown: 2,
+      }),
+      (err) => err instanceof WxAirBootError
+        && err.code === WX_AIR_BOOT_ERROR_CODES.INVALID_OPTIONS
+        && err.message.includes('unknown options "aaaUnknown", "zzzUnknown"'),
+    );
+  }
+
+  // Documented forwarding keys still forward verbatim: pinned viewport reaches
+  // the assembly and connectInput:false suppresses the input bridge subscription.
+  const forwardMock = createMockWx();
+  const forwardBoot = await createWxAirBoot({
+    wx: forwardMock.wx,
+    screenCanvas: forwardMock.state.screenCanvas,
+    html: UI_HTML,
+    fontFaces: { TestSans: TTF },
+    fontFamily: 'TestSans',
+    viewport: { width: 320, height: 480, dpr: 1 },
+    connectInput: false,
+  });
+  try {
+    assert.deepEqual(forwardBoot.assembly.getStats().viewport, { width: 320, height: 480, dpr: 1 });
+    assert.equal(forwardBoot.inputBridge.getState().connected, false);
+    assert.equal(forwardBoot.stats.input.connects, 0);
+    assert.equal(forwardBoot.renderFrame(16).rendered, true);
+  } finally {
+    forwardBoot.dispose();
+  }
 });
 
 // ---------------------------------------------------------------------------
@@ -1795,7 +1933,10 @@ test('Phase F keyframes: options.keyframes alias drives an explicit assembly key
       fontFaces: { TestSans: TTF },
       fontFamily: 'TestSans',
     }),
-    (err) => err instanceof WxAirBootError && err.code === WX_AIR_BOOT_ERROR_CODES.CSS_TEXT_UNSUPPORTED,
+    (err) => err instanceof WxAirBootError
+      && err.code === WX_AIR_BOOT_ERROR_CODES.INVALID_OPTIONS
+      && /unknown option/.test(err.message)
+      && err.message.includes('cssTexts'),
   );
   await assert.rejects(
     rawCreateWxAirBoot({

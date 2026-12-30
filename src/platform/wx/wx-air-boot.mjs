@@ -9,10 +9,9 @@
  *     tree (Phase A) or built once from `options.html` through the pure JS
  *     `buildDocumentFromHtml` parser. Phase F final form: `options.precompiledRules`
  *     (APR1 bytes or decoded table; normalized here, non-APR1 bytes fail closed)
- *     is REQUIRED — CSS text collection/compilation is removed and
- *     `options.cssTexts` is rejected fail-closed; the assembly receives no CSS
- *     texts. `options.keyframes` injects an explicit keyframes provider alias
- *     (`keyframesOf`) for the packed `@keyframes` sidecar.
+ *     is REQUIRED — CSS text collection/compilation is removed; the assembly
+ *     receives no CSS texts. `options.keyframes` injects an explicit keyframes
+ *     provider alias (`keyframesOf`) for the packed `@keyframes` sidecar.
  *   - AirHostPlatform: `createWxAirHost` (13-method contract) is the platform
  *     passed to `createAir1RuntimeAssembly`; screen canvas / WebGL2 / touch /
  *     resize / font loading / image decoding / package reads all stay behind
@@ -21,12 +20,7 @@
  *     + `.wasm.br` twin, `audit-core` ABI v3 profile, 173 required exports) once through
  *     `loadWxCoreWasm`; the same exports feed the font adapter (shared
  *     `coreExports` -> `createWxFontShaper`, canonical font-core adapter) and
- *     the layout engine (assembly `layoutExports` = full validated core exports). The retired standalone
- *     two-wasm options (`fontWasmPackagePath` / `fontWasmBytes` / `packagePath` /
- *     `wasmBytes` / `legacyTwoWasm`) and standalone layout wasm options
- *     (`layoutWasmPackagePath` / `layoutWasmBytes` / `layoutWasmModule` /
- *     `layoutWasmInstance` / `layoutInstance` / `layoutExports` /
- *     `layoutWasmExports`) fail closed with WX_AIR_BOOT_LEGACY_WASM_UNSUPPORTED.
+ *     the layout engine (assembly `layoutExports` = full validated core exports).
  *     The core is loaded path-only through an injected host (`options.host` for
  *     tests) or `wx.WXWebAssembly`; ambient `WebAssembly` byte fallback and the
  *     retired loader/byte options are gone (byte injection is inert). Provenance
@@ -34,13 +28,17 @@
  *     reports only its `openedFaces`).
  *     Metrics require a baked FontAsset (`options.fontAsset` / `options.fontAssets`,
  *     e.g. games/<id>/font.faf1) — the sole metric authority (M273); without one
- *     the boot fails closed with WX_AIR_BOOT_FONT_REQUIRED. The retired explicit
- *     metrics provider options (`options.fontMetricsProvider` /
- *     `options.metricsProvider`) and the retired `options.strictFontAsset`
- *     switch fail closed with WX_AIR_BOOT_INVALID_OPTIONS.
+ *     the boot fails closed with WX_AIR_BOOT_FONT_REQUIRED.
  *     Raw .ttf face bytes (`fontFaces` / `faces` /
  *     `fontBytes`) only open raster/loadFont faces and never act as a metrics
  *     fallback (legacy ttf metrics path removed).
+ *   - Options (M354): every accepted option key is declared in the strict
+ *     `WX_AIR_BOOT_OPTION_KEYS` allowlist; any other key (retired standalone
+ *     two-wasm / standalone layout wasm names, `cssTexts`, the retired
+ *     `fontMetricsProvider` / `metricsProvider` / `strictFontAsset` options,
+ *     byte/loader options, or arbitrary typos) fails closed with
+ *     WX_AIR_BOOT_INVALID_OPTIONS before any host/wasm work. There are no
+ *     per-legacy-name rejection lists.
  *   - Runtime: `createAir1RuntimeAssembly({ doc, platform, shaper,
  *     cssTexts, ... })` runs style resolve -> layout ->
  *     render plan -> WebGL2 draw on that single tree. Every frame is driven by
@@ -109,23 +107,6 @@ export const WX_AIR_CORE_WASM_PACKAGE_PATH = WX_ENTRY_AUDIT_CORE_WASM_PATHS.core
 const CORE_LOADER_PASSTHROUGH_KEYS = Object.freeze([
   'hostKind', 'imports', 'instantiateWxWasmFn', 'brFallback', 'brPackagePath',
 ]);
-// M223: retired standalone two-wasm / standalone layout wasm options. Any
-// caller passing one fails closed instead of silently ignoring its wasm
-// source.
-const LEGACY_WASM_OPTION_KEYS = Object.freeze([
-  'legacyTwoWasm',
-  'fontWasmPackagePath',
-  'fontWasmBytes',
-  'packagePath',
-  'wasmBytes',
-  'layoutWasmPackagePath',
-  'layoutWasmBytes',
-  'layoutWasmModule',
-  'layoutWasmInstance',
-  'layoutInstance',
-  'layoutExports',
-  'layoutWasmExports',
-]);
 
 export const WX_AIR_BOOT_ERROR_CODES = Object.freeze({
   INVALID_OPTIONS: 'WX_AIR_BOOT_INVALID_OPTIONS',
@@ -135,10 +116,8 @@ export const WX_AIR_BOOT_ERROR_CODES = Object.freeze({
   FONT_SHAPER_FAILED: 'WX_AIR_BOOT_FONT_SHAPER_FAILED',
   CORE_WASM_FAILED: 'WX_AIR_BOOT_CORE_WASM_FAILED',
   ANIM_ADAPTER_FAILED: 'WX_AIR_BOOT_ANIM_ADAPTER_FAILED',
-  LEGACY_WASM_UNSUPPORTED: 'WX_AIR_BOOT_LEGACY_WASM_UNSUPPORTED',
   PRECOMPILED_RULES_REQUIRED: 'WX_AIR_BOOT_PRECOMPILED_RULES_REQUIRED',
   PRECOMPILED_RULES_INVALID: 'WX_AIR_BOOT_PRECOMPILED_RULES_INVALID',
-  CSS_TEXT_UNSUPPORTED: 'WX_AIR_BOOT_CSS_TEXT_UNSUPPORTED',
   KEYFRAMES_INVALID: 'WX_AIR_BOOT_KEYFRAMES_INVALID',
   ASSEMBLY_FAILED: 'WX_AIR_BOOT_ASSEMBLY_FAILED',
   READY_FAILED: 'WX_AIR_BOOT_READY_FAILED',
@@ -260,6 +239,63 @@ const INPUT_BRIDGE_OPTION_KEYS = Object.freeze([
   'preventScroll',
 ]);
 
+// M354 strict option allowlist (final form): every accepted createWxAirBoot
+// option key is declared here; any other key (retired standalone two-wasm /
+// layout wasm names, cssTexts, fontMetricsProvider / metricsProvider /
+// strictFontAsset, byte/loader options, or arbitrary typos) fails closed with
+// WX_AIR_BOOT_INVALID_OPTIONS before any host/wasm work. There are no
+// per-legacy-name rejection lists.
+export const WX_AIR_BOOT_OPTION_KEYS = Object.freeze([...new Set([
+  // Boot-owned options and test hooks (injected core variants, host/loader).
+  'wx',
+  'html',
+  'doc',
+  'window',
+  'runGameScripts',
+  'viewport',
+  'connectInput',
+  'precompiledRules',
+  'keyframes',
+  'keyframesOf',
+  'getKeyframes',
+  'fontFaces',
+  'faces',
+  'fontBytes',
+  'fontFamily',
+  'faceIndex',
+  'weight',
+  'style',
+  'fontDefaults',
+  'fontSizePx',
+  'fontAsset',
+  'fontAssets',
+  'fontAssetFamily',
+  'coreExports',
+  'coreInstance',
+  'coreWasmInstance',
+  'coreWasmModule',
+  'coreWasmPackagePath',
+  'host',
+  'wxWebAssembly',
+  ...HOST_OPTION_KEYS,
+  ...CORE_LOADER_PASSTHROUGH_KEYS,
+  ...FONT_SHAPER_OPTION_KEYS,
+  ...ASSEMBLY_OPTION_KEYS,
+  ...INPUT_BRIDGE_OPTION_KEYS,
+])]);
+const BOOT_OPTION_ALLOWLIST = new Set(WX_AIR_BOOT_OPTION_KEYS);
+
+function rejectUnknownOptions(options) {
+  const unknownKeys = Object.keys(options)
+    .filter((key) => !BOOT_OPTION_ALLOWLIST.has(key))
+    .sort();
+  if (unknownKeys.length > 0) {
+    throw optionError(
+      `unknown option${unknownKeys.length === 1 ? '' : 's'} ${unknownKeys.map((key) => JSON.stringify(key)).join(', ')} (createWxAirBoot options are strictly allowlisted in WX_AIR_BOOT_OPTION_KEYS)`,
+    );
+  }
+}
+
 function isPlainObject(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value) && !ArrayBuffer.isView(value);
 }
@@ -310,22 +346,6 @@ function validateKernelModeOptions(options) {
   if (options.renderPlanFallback !== undefined && options.renderPlanFallback !== null
     && options.renderPlanFallback !== 'js') {
     throw optionError(`options.renderPlanFallback only accepts 'js' (migration-only A/B escape hatch) or null (received ${describeKernelModeOptionValue(options.renderPlanFallback)})`);
-  }
-}
-
-function rejectCssTexts(raw) {
-  if (raw === undefined || raw === null) return;
-  if (!Array.isArray(raw)) throw optionError('options.cssTexts must be an array of CSS strings');
-  for (let i = 0; i < raw.length; i += 1) {
-    if (typeof raw[i] !== 'string') {
-      throw optionError(`options.cssTexts[${i}] must be a string`);
-    }
-  }
-  if (raw.length > 0) {
-    throw new WxAirBootError(
-      'createWxAirBoot: options.cssTexts is no longer supported (CSS text compilation fallback removed; pass options.precompiledRules baked as rules.apr1)',
-      WX_AIR_BOOT_ERROR_CODES.CSS_TEXT_UNSUPPORTED,
-    );
   }
 }
 
@@ -420,22 +440,8 @@ function normalizeFontFaces(raw, label) {
 
 // M273: the Rust FontAsset authority (options.fontAsset / options.fontAssets) is
 // the sole metric path and uncovered glyphs always fail closed. The retired
-// explicit metrics provider injection and strictFontAsset switch fail closed at
-// the wx level with WX_AIR_BOOT_INVALID_OPTIONS.
-function rejectRetiredFontOptions(options) {
-  const passedMetricsProviders = ['fontMetricsProvider', 'metricsProvider'].filter((key) => options[key] !== undefined);
-  if (passedMetricsProviders.length > 0) {
-    throw optionError(
-      `options.${passedMetricsProviders.join(' / options.')} is no longer supported (retired M273): the baked FontAsset (options.fontAsset / options.fontAssets) is the sole metrics authority`,
-    );
-  }
-  if (options.strictFontAsset !== undefined) {
-    throw optionError(
-      'options.strictFontAsset is no longer supported (retired M273): uncovered glyphs always fail closed against the FontAsset authority',
-    );
-  }
-}
-
+// explicit metrics provider injection and strictFontAsset switch are absent
+// from WX_AIR_BOOT_OPTION_KEYS and fail closed as unknown options.
 function positiveNumber(value) {
   return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : null;
 }
@@ -486,13 +492,7 @@ export async function createWxAirBoot(options = {}) {
   if (!isPlainObject(options)) {
     throw new TypeError('createWxAirBoot: options must be a plain object');
   }
-  const passedLegacyWasmKeys = LEGACY_WASM_OPTION_KEYS.filter((key) => options[key] !== undefined);
-  if (passedLegacyWasmKeys.length > 0) {
-    throw new WxAirBootError(
-      `createWxAirBoot: legacy standalone two-wasm options (${passedLegacyWasmKeys.join(', ')}) were retired (M223); the single unified core audit_core.wasm is the only wasm source (pass coreWasmPackagePath/coreExports for the core)`,
-      WX_AIR_BOOT_ERROR_CODES.LEGACY_WASM_UNSUPPORTED,
-    );
-  }
+  rejectUnknownOptions(options);
   const wx = options.wx !== undefined
     ? options.wx
     : (typeof globalThis !== 'undefined' && globalThis ? globalThis.wx : undefined);
@@ -503,7 +503,6 @@ export async function createWxAirBoot(options = {}) {
     );
   }
   validateKernelModeOptions(options);
-  rejectRetiredFontOptions(options);
   if (options.runGameScripts !== undefined && typeof options.runGameScripts !== 'function') {
     throw optionError('options.runGameScripts must be a function when provided');
   }
@@ -523,7 +522,6 @@ export async function createWxAirBoot(options = {}) {
       WX_AIR_BOOT_ERROR_CODES.DOCUMENT_REQUIRED,
     );
   }
-  rejectCssTexts(options.cssTexts);
   const precompiledRules = normalizePrecompiledRulesOption(options.precompiledRules);
   if (!(isPlainObject(precompiledRules) && Array.isArray(precompiledRules.rules))) {
     assertApr1ByteHeader(precompiledRules);
