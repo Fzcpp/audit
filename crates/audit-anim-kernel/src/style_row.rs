@@ -3,8 +3,9 @@
 //! Word layout mirrors `src/air-contracts/style-record-v2.mjs` /
 //! `src/air-style/style-record-v2-emit.mjs` (`STYLE_V2_PAINT_WORD`,
 //! `SIDE_TABLE_REF_WORD`) and the layout/render kernel decoders:
-//!   - word 0 schema rev (0/1; rev0 requires words 120..127 zero, rev1
-//!     requires words 126..127 zero);
+//!   - word 0 schema rev (0/1/2; rev0 requires words 120..127 zero, rev1
+//!     requires words 126..127 zero, rev2 keeps the rev1 payload and carries
+//!     the extras pack in words 126/127);
 //!   - words 35..42 border widths (unit,value pairs; px = unit 1);
 //!   - words 75/76 fontSize scalar (kind, value);
 //!   - words 83/84 opacity scalar (kind, value);
@@ -14,14 +15,20 @@
 //!   - words 101..104 border radius (f32 px);
 //!   - side refs: word 109 shadows, word 110 transforms, word 116 animations
 //!     (1-based row ids into the UST1 tables; 0 and `u32::MAX` = none);
-//!   - rev1 word 125 `transformPctFlags` must match the transforms side row
-//!     word 110 points to (0 when there is no transform ref).
+//!   - rev1/rev2 word 125 `transformPctFlags` must match the transforms side
+//!     row word 110 points to (0 when there is no transform ref);
+//!   - rev2 word 126 `extrasFlags` (known mask `0xFFFFF`, mixBlendMode 0..16,
+//!     isolation 0..1, outlineStyle 0..9) and word 127 `extrasRef`
+//!     (`textGradientRef`: presence bit 10 must equal `word 127 != 0`).
 
 use audit_ust1::{Length, ShadowLayer as UstShadowLayer, TransformRow, Ust1Document};
 
 pub const STYLE_STRIDE_WORDS: usize = 128;
 
 pub const WORD_SCHEMA_REV: usize = 0;
+pub const SCHEMA_REV_0: u32 = 0;
+pub const SCHEMA_REV_1: u32 = 1;
+pub const SCHEMA_REV_2: u32 = 2;
 pub const WORD_BORDER_TOP_WIDTH_UNIT: usize = 35;
 pub const WORD_FONT_SIZE_KIND: usize = 75;
 pub const WORD_FONT_SIZE_VALUE: usize = 76;
@@ -37,9 +44,24 @@ pub const WORD_SHADOW_REF: usize = 109;
 pub const WORD_TRANSFORM_REF: usize = 110;
 pub const WORD_ANIMATIONS_REF: usize = 116;
 pub const WORD_TRANSFORM_PCT_FLAGS: usize = 125;
+pub const WORD_EXTRAS_FLAGS: usize = 126;
+pub const WORD_EXTRAS_REF: usize = 127;
 
 pub const SIDE_REF_NONE: u32 = u32::MAX;
 pub const TRANSFORM_PCT_FLAGS_MASK: u32 = 0xF;
+/// Rev2 word 126 packed extras layout (mirrors JS `STYLE_V2_REV2_FLAG` and
+/// the render/style kernel validators).
+pub const EXTRAS_MIX_BLEND_SHIFT: u32 = 0;
+pub const EXTRAS_MIX_BLEND_MASK: u32 = 0x1F;
+pub const EXTRAS_ISOLATION_SHIFT: u32 = 5;
+pub const EXTRAS_ISOLATION_MASK: u32 = 0x3;
+pub const EXTRAS_TEXT_GRADIENT_BIT: u32 = 1 << 10;
+pub const EXTRAS_OUTLINE_STYLE_SHIFT: u32 = 15;
+pub const EXTRAS_OUTLINE_STYLE_MASK: u32 = 0xF;
+pub const EXTRAS_FLAGS_KNOWN_MASK: u32 = 0xFFFFF;
+pub const EXTRAS_BLEND_MAX: u32 = 16;
+pub const EXTRAS_ISOLATION_MAX: u32 = 1;
+pub const EXTRAS_OUTLINE_STYLE_MAX: u32 = 9;
 pub const TRANSFORM_PCT_TRANSLATE_X: u32 = 1;
 pub const TRANSFORM_PCT_TRANSLATE_Y: u32 = 2;
 pub const KIND_SCALAR_UNSET: u32 = 0;
@@ -172,6 +194,31 @@ pub fn transform_pct_flags_of(row: &TransformRow) -> u32 {
     flags & TRANSFORM_PCT_FLAGS_MASK
 }
 
+/// Rev2 word 126/127 extras payload (mirrors `crates/audit-style-kernel/src/rev1.rs`
+/// and the JS `decodeStyleRecordV2Strict` rev2 rules): reserved bits 20..31
+/// zero, mixBlendMode 0..16, isolation 0..1, outlineStyle 0..9, and the
+/// textGradient presence bit must equal `word 127 != 0`.
+fn validate_rev2_extras(row: &[u32]) -> Result<(), StyleError> {
+    let flags = row[WORD_EXTRAS_FLAGS];
+    if flags & !EXTRAS_FLAGS_KNOWN_MASK != 0 {
+        return Err(StyleError::new("InvalidExtrasFlags"));
+    }
+    if (flags >> EXTRAS_MIX_BLEND_SHIFT) & EXTRAS_MIX_BLEND_MASK > EXTRAS_BLEND_MAX {
+        return Err(StyleError::new("InvalidEnum"));
+    }
+    if (flags >> EXTRAS_ISOLATION_SHIFT) & EXTRAS_ISOLATION_MASK > EXTRAS_ISOLATION_MAX {
+        return Err(StyleError::new("InvalidEnum"));
+    }
+    if (flags >> EXTRAS_OUTLINE_STYLE_SHIFT) & EXTRAS_OUTLINE_STYLE_MASK > EXTRAS_OUTLINE_STYLE_MAX {
+        return Err(StyleError::new("InvalidEnum"));
+    }
+    let gradient_present = (flags & EXTRAS_TEXT_GRADIENT_BIT) != 0;
+    if gradient_present != (row[WORD_EXTRAS_REF] != 0) {
+        return Err(StyleError::new("ExtrasRefMismatch"));
+    }
+    Ok(())
+}
+
 /// Decode the paint/ref subset used by animation and transition sampling.
 /// Fails closed on malformed schema/kind/enum/non-finite values and
 /// out-of-range side refs.
@@ -181,17 +228,23 @@ pub fn decode_style_row(row: &[u32], doc: &Ust1Document) -> Result<StyleStatic, 
     }
     let schema_rev = row[WORD_SCHEMA_REV];
     match schema_rev {
-        0 => {
+        SCHEMA_REV_0 => {
             for &word in &row[120..128] {
                 if word != 0 {
                     return Err(StyleError::new("ReservedWordNonZero"));
                 }
             }
         }
-        1 => {
+        SCHEMA_REV_1 => {
             if row[126] != 0 || row[127] != 0 {
                 return Err(StyleError::new("ReservedWordNonZero"));
             }
+            if row[WORD_TRANSFORM_PCT_FLAGS] > TRANSFORM_PCT_FLAGS_MASK {
+                return Err(StyleError::new("InvalidTransformPctFlags"));
+            }
+        }
+        SCHEMA_REV_2 => {
+            validate_rev2_extras(row)?;
             if row[WORD_TRANSFORM_PCT_FLAGS] > TRANSFORM_PCT_FLAGS_MASK {
                 return Err(StyleError::new("InvalidTransformPctFlags"));
             }
@@ -284,10 +337,10 @@ pub fn decode_style_row(row: &[u32], doc: &Ust1Document) -> Result<StyleStatic, 
             }
             transform_origin = [trow.origin_x, trow.origin_y, trow.origin_z];
             transform_perspective = trow.perspective;
-            // Rev1 word 125 must agree with the transforms side row
+            // Rev1/rev2 word 125 must agree with the transforms side row
             // (production `v2WordsConsistentWithRecord` derives the expected
             // flags the same way and rejects mismatches).
-            if schema_rev == 1 && row[WORD_TRANSFORM_PCT_FLAGS] != transform_pct_flags_of(trow) {
+            if schema_rev >= SCHEMA_REV_1 && row[WORD_TRANSFORM_PCT_FLAGS] != transform_pct_flags_of(trow) {
                 return Err(StyleError::new("TransformPctFlagsMismatch"));
             }
             let tx = trow.translate_percent_x as f64;
@@ -303,7 +356,7 @@ pub fn decode_style_row(row: &[u32], doc: &Ust1Document) -> Result<StyleStatic, 
             }
         }
     };
-    if schema_rev == 1 && transform_ref.is_none() && row[WORD_TRANSFORM_PCT_FLAGS] != 0 {
+    if schema_rev >= SCHEMA_REV_1 && transform_ref.is_none() && row[WORD_TRANSFORM_PCT_FLAGS] != 0 {
         return Err(StyleError::new("TransformPctFlagsMismatch"));
     }
 
@@ -524,6 +577,78 @@ mod tests {
         assert_eq!(
             decode_style_row(&rev0, &doc_plain).unwrap_err().code,
             "ReservedWordNonZero"
+        );
+    }
+
+    #[test]
+    fn rev2_extras_payload_validated_fail_closed() {
+        let doc = doc_with_transform(10.0);
+        let mut row = base_row();
+        row[WORD_SCHEMA_REV] = SCHEMA_REV_2;
+        row[WORD_TRANSFORM_REF] = 1;
+        row[WORD_TRANSFORM_PCT_FLAGS] = TRANSFORM_PCT_TRANSLATE_X;
+        // mixBlendMode multiply (1), isolation isolate (1 << 5), textDecoration
+        // underline (1 << 7), textGradient present (1 << 10) + ref 3.
+        row[WORD_EXTRAS_FLAGS] = 1 | (1 << 5) | (1 << 7) | (1 << 10);
+        row[WORD_EXTRAS_REF] = 3;
+        let stat = decode_style_row(&row, &doc).unwrap();
+        assert_eq!(stat.transform_ref, Some(1));
+
+        // Reserved bits 20..31 must be zero.
+        let mut bad = row;
+        bad[WORD_EXTRAS_FLAGS] |= 1 << 20;
+        assert_eq!(
+            decode_style_row(&bad, &doc).unwrap_err().code,
+            "InvalidExtrasFlags"
+        );
+        // mixBlendMode 0..16, isolation 0..1, outlineStyle 0..9.
+        let mut bad = row;
+        bad[WORD_EXTRAS_FLAGS] = (bad[WORD_EXTRAS_FLAGS] & !EXTRAS_MIX_BLEND_MASK) | 17;
+        assert_eq!(decode_style_row(&bad, &doc).unwrap_err().code, "InvalidEnum");
+        let mut bad = row;
+        bad[WORD_EXTRAS_FLAGS] = (bad[WORD_EXTRAS_FLAGS] & !(EXTRAS_ISOLATION_MASK << EXTRAS_ISOLATION_SHIFT))
+            | (2 << EXTRAS_ISOLATION_SHIFT);
+        assert_eq!(decode_style_row(&bad, &doc).unwrap_err().code, "InvalidEnum");
+        let mut bad = row;
+        bad[WORD_EXTRAS_FLAGS] = (bad[WORD_EXTRAS_FLAGS] & !(EXTRAS_OUTLINE_STYLE_MASK << EXTRAS_OUTLINE_STYLE_SHIFT))
+            | (10 << EXTRAS_OUTLINE_STYLE_SHIFT);
+        assert_eq!(decode_style_row(&bad, &doc).unwrap_err().code, "InvalidEnum");
+        // textGradient presence bit must match word 127.
+        let mut bad = row;
+        bad[WORD_EXTRAS_REF] = 0;
+        assert_eq!(
+            decode_style_row(&bad, &doc).unwrap_err().code,
+            "ExtrasRefMismatch"
+        );
+        let mut bad = row;
+        bad[WORD_EXTRAS_FLAGS] &= !EXTRAS_TEXT_GRADIENT_BIT;
+        assert_eq!(
+            decode_style_row(&bad, &doc).unwrap_err().code,
+            "ExtrasRefMismatch"
+        );
+        // Rev2 keeps the rev1 word 125 rules (mask + transforms-row match).
+        let mut bad = row;
+        bad[WORD_TRANSFORM_PCT_FLAGS] = 0;
+        assert_eq!(
+            decode_style_row(&bad, &doc).unwrap_err().code,
+            "TransformPctFlagsMismatch"
+        );
+        let mut bad = row;
+        bad[WORD_TRANSFORM_PCT_FLAGS] = 16;
+        assert_eq!(
+            decode_style_row(&bad, &doc).unwrap_err().code,
+            "InvalidTransformPctFlags"
+        );
+        // All-zero rev2 payload is valid.
+        let mut plain = base_row();
+        plain[WORD_SCHEMA_REV] = SCHEMA_REV_2;
+        assert!(decode_style_row(&plain, &doc).is_ok());
+        // Unsupported revs still fail closed.
+        let mut rev3 = base_row();
+        rev3[WORD_SCHEMA_REV] = 3;
+        assert_eq!(
+            decode_style_row(&rev3, &doc).unwrap_err().code,
+            "UnsupportedSchemaRev"
         );
     }
 

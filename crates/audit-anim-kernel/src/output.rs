@@ -196,9 +196,9 @@ pub fn apply_overrides(
     if let Some(matrix) = overrides.transform {
         let idx = append_transform_row(doc, matrix, static_style)?;
         out[WORD_TRANSFORM_REF] = idx;
-        if out[WORD_SCHEMA_REV] == 1 {
-            // Rev1 word 125 must match the transform row word 110 now points
-            // to; kernel-emitted rows carry pct 0 -> flags 0.
+        if out[WORD_SCHEMA_REV] >= 1 {
+            // Rev1/rev2 word 125 must match the transform row word 110 now
+            // points to; kernel-emitted rows carry pct 0 -> flags 0.
             out[WORD_TRANSFORM_PCT_FLAGS] =
                 transform_pct_flags_of(&doc.tables.transforms[(idx - 1) as usize]);
         }

@@ -45,7 +45,7 @@ still rejects them. See "Opt-in `anim-v2` extension" below.
 | 3 | `STATUS_SIDE_TABLES_NOT_SET` | `sample` before a successful `set_side_tables` |
 | 4 | `STATUS_INVALID_SIDE_TABLES` | UST1 decode/validation failed, canonical stream (header flag bit0 set), semantically invalid `animations` row, or input not re-encodable for output side tables |
 | 5 | `STATUS_INVALID_KEYFRAMES` | KEY1 magic/version/flags/offsets/overlap/refs/UTF-8/duplicates/offset range/declaration syntax invalid |
-| 6 | `STATUS_INVALID_STYLE_ROWS` | 128-word StyleRecord v2 row invalid (schema rev, reserved words, rev1 word 125 mask/row mismatch, enum/kind, non-finite paint value, out-of-range side ref) |
+| 6 | `STATUS_INVALID_STYLE_ROWS` | 128-word StyleRecord v2 row invalid (schema rev, reserved words, rev1/rev2 word 125 mask/row mismatch, rev2 words 126/127 extras payload, enum/kind, non-finite paint value, out-of-range side ref) |
 | 7 | `STATUS_INVALID_TREE` | 8-word AnimNodeRow table invalid (bounds, pseudo, flags/reserved, parent cycle) |
 | 8 | `STATUS_INTERNAL_ERROR` | internal failure (e.g. output UST1 re-encode) |
 
@@ -158,7 +158,7 @@ The kernel reads the paint/ref subset used by sampling:
 
 | word(s) | field |
 |---|---|
-| 0 | schema rev: 0 (words 120..127 must be 0) or 1 (words 126..127 must be 0) |
+| 0 | schema rev: 0 (words 120..127 must be 0), 1 (words 126..127 must be 0) or 2 (rev1 payload + extras pack in words 126/127) |
 | 35..42 | border width `(unit, value f32 bits)` × 4 sides; unit 0 → 0, unit 1 (px) → max(0, value); other units decode to 0 |
 | 75/76 | fontSize scalar (kind 0 → 16, kind 1 → value; used as parentFontSize/percentBase) |
 | 83/84 | opacity scalar (kind 0 → 1, kind 1 → clamp01(value)) |
@@ -169,7 +169,9 @@ The kernel reads the paint/ref subset used by sampling:
 | 109 | shadows side-ref (1-based UST1 shadows row; 0 / `0xFFFFFFFF` = none) |
 | 110 | transforms side-ref (1-based UST1 transforms row; 0 / `0xFFFFFFFF` = none) |
 | 116 | animations side-ref (1-based UST1 animations row; 0 / `0xFFFFFFFF` = none) |
-| 125 | rev1 `transformPctFlags` (subset of mask `0xF`; must equal the flags derived from the transforms row word 110 points to, 0 when none) |
+| 125 | rev1/rev2 `transformPctFlags` (subset of mask `0xF`; must equal the flags derived from the transforms row word 110 points to, 0 when none) |
+| 126 | rev2 `extrasFlags` (known mask `0xFFFFF`: mixBlendMode bits 0..4 ≤ 16, isolation bits 5..6 ≤ 1, outlineStyle bits 15..18 ≤ 9, textGradient presence bit 10) |
+| 127 | rev2 `extrasRef` (`textGradientRef`, 1-based UST1 gradients row; presence bit 10 of word 126 must equal `word 127 != 0`) |
 
 Transform side rows resolve to the 6-float matrix (percentage translation
 coefficients resolve against a zero box, exactly like `normalizeMatrix` with
@@ -214,7 +216,7 @@ Output:
   static split; target box 1 / text 2 / combined 3; empty box+text sets the
   row ref word 109 to 0) reused when an equal row already exists. The output
   rows' words 109/110 point into this stream (or the untouched input rows
-  when no side-table override occurred); rev1 output rows keep word 125
+  when no side-table override occurred); rev1/rev2 output rows keep word 125
   consistent with the repointed transform row.
 
 ## Opt-in `anim-v2` extension (Cargo feature `anim-v2`, default off)
@@ -451,6 +453,23 @@ plus `KernelSession::sample` flag handling and
   identical; export surface 15 exports / 12 functions / 0 imports unchanged;
   same size as M279, sha differs because builds embed the checkout source
   path).
+  M435 (anim-kernel rev2 acceptance) extended `style_row.rs` to accept
+  StyleRecord v2 schema rev 2 rows (words 126/127 extras payload validated
+  against the rev2 known mask `0xFFFFF` + mixBlendMode/isolation/outlineStyle
+  enum ranges + textGradient presence bit, rev1/rev2 word 125 rule kept;
+  `output.rs` recomputes word 125 for `schema_rev >= 1`) and deterministically
+  rebuilt this standalone `dist/audit_anim_kernel.wasm` (470,077 B, sha256
+  `ab73945be05c03c8d318a10cfef3b21d56f8eddb1c5653fdaa49e90eca0dbc28`, 15
+  exports / 12 functions / 0 imports unchanged) plus the unified core
+  `crates/audit-core/dist-v2` (2,358,756 B, sha256
+  `be7ea66346f95b876a3f07a1dc2855a3701f4f62f741c146011b4bf3d7d5a74a`,
+  159 exports), `dist-v3` (2,404,605 B, sha256
+  `52a51cc0dfc1b820a7e654bb4179104a96d9ca6a6b81d91db8a59228e40a7530`,
+  178 exports), `dist-v4` (2,439,332 B, sha256
+  `73a56f79267c3ff667632b3794c72a4aa3da1068a5d0874ec6d5a6aedc2ebeb7`,
+  196 exports) and `dist-v5` (2,597,230 B, sha256
+  `19093ce6e69fc20adb23562949e674d71735141d56a2507a51aaf5869c30bf14`,
+  227 exports); v1 unchanged.
   M307 (S2h-1) enabled `anim-v2` in the unified core's `abi-v2` feature
   (inherited by `abi-v3`) and deterministically rebuilt
   `crates/audit-core/dist-v2` (2,349,007 B, sha256
