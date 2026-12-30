@@ -371,21 +371,37 @@ test('M129 prebuilt unifiedCore handle validates and forwards to the assembly', 
   }
 });
 
-test('M289 web-boot core validation: base 175-export and 178-export v3 cores load; partial content-info trio fails closed', async () => {
+test('M349 web-boot core validation: content-info trio is required; absent/partial trio fails closed, full 178-export v3 core loads', async () => {
   const CONTENT = ['air_style_content_count', 'air_style_content_len', 'air_style_content_ptr'];
   const full = graftedCore(0x1ffe);
   for (const name of CONTENT) assert.equal(typeof full.exports[name], 'function', `real dist-v3 exports ${name}`);
 
-  // Base 175-export v3 core (optional trio absent) stays accepted.
+  // Full 178-export v3 core loads through web boot.
+  const ok = stubBoot({ options: { unifiedCore: { exports: full.exports } } });
+  try {
+    await ok.boot.init();
+    assert.equal(ok.boot.core.capabilities, 0x1ffe);
+    assert.equal(ok.boot.core.exports.air_core_abi_version(), 3);
+    assert.equal(ok.stubAssembly.instances[0].record.options.unifiedCore, ok.boot.core);
+  } finally {
+    ok.boot.dispose();
+  }
+
+  // Trio absent (legacy 175-export base surface) fails closed before boot.
   const baseExports = { ...full.exports };
   for (const name of CONTENT) delete baseExports[name];
   assert.equal(Object.keys(baseExports).length, Object.keys(full.exports).length - 3);
   const base = stubBoot({ options: { unifiedCore: { exports: baseExports } } });
   try {
-    await base.boot.init();
-    assert.equal(base.boot.core.capabilities, 0x1ffe);
-    assert.equal(base.boot.core.exports.air_core_abi_version(), 3);
-    assert.equal(base.stubAssembly.instances[0].record.options.unifiedCore, base.boot.core);
+    await assert.rejects(base.boot.init(), (err) => {
+      assert.equal(isAirWebBootError(err), true);
+      assert.equal(err.code, CODES.CORE_WASM_LOAD_FAILED);
+      assert.equal(err.details && err.details.coreCode, 'CORE_LOADER_MISSING_EXPORT');
+      assert.equal(err.cause && err.cause.missing.length, 3);
+      return true;
+    });
+    assert.equal(base.boot.core, null);
+    assert.equal(base.boot.state, 'failed');
   } finally {
     base.boot.dispose();
   }
@@ -399,7 +415,8 @@ test('M289 web-boot core validation: base 175-export and 178-export v3 cores loa
       await assert.rejects(partial.boot.init(), (err) => {
         assert.equal(isAirWebBootError(err), true);
         assert.equal(err.code, CODES.CORE_WASM_LOAD_FAILED);
-        assert.equal(err.details && err.details.coreCode, 'CORE_LOADER_OPTIONAL_EXPORT_GROUP');
+        assert.equal(err.details && err.details.coreCode, 'CORE_LOADER_MISSING_EXPORT');
+        assert.equal(err.cause && err.cause.missing.length, 3 - keep);
         return true;
       });
       assert.equal(partial.boot.core, null);
@@ -448,7 +465,7 @@ test('M129 committed audit_core.wasm loads through the real core-loader contract
     assert.equal(boot.core.capabilities, 0x1ffe);
     assert.equal(boot.core.exports.air_core_abi_version(), 3);
     assert.equal(boot.core.exports.air_core_capabilities(), 0x1ffe);
-    assert.ok(Object.keys(boot.core.exports).length >= CORE_FUNCTION_EXPORTS.length + 1, 'ABI v3 export surface (functions + memory) plus optional extras');
+    assert.ok(Object.keys(boot.core.exports).length >= CORE_FUNCTION_EXPORTS.length + 1, 'ABI v3 export surface (175 functions incl. content-info trio + memory, plus linker globals)');
     assert.ok(boot.core.memory && typeof boot.core.memory.buffer.byteLength === 'number');
     assert.equal(stubAssembly.instances[0].record.options.unifiedCore, boot.core);
     const diag = boot.getDiagnostics().core;

@@ -341,17 +341,18 @@ export const CORE_NAMESPACE_CAPABILITY_V2 = Object.freeze({
 });
 
 // ---------------------------------------------------------------------------
-// Core ABI v3 export tables (M251, M289). v3 is strictly additive over v2:
-//   172 required function exports = core 2 + arena 7 (+7) + layout 44 (+4) +
-//   style 17 (+2) + render 55 (+3) + font 15 + hit 11 + svg 9 + anim 12; plus
-//   the single `memory` export = 173 required; memory / __data_end /
-//   __heap_base = 175 base total. M289: the `audit-style-kernel/content-info`
-//   feature is enabled in v3, adding the 3 optional content-info exports
-//   (`air_style_content_*`, SCT1 table accessors) as an all-or-nothing
-//   additive group: a v3 core may export none (175 base) or all three (175
-//   functions / 178 exports). Capability mask 0x1ffe (bits 1..12): bit 12
-//   ARENA_HANDOFF 0x1000 (a feature bit; the arena namespace routes through
-//   it).
+// Core ABI v3 export tables (M251, M289, M349). v3 is strictly additive over
+// v2:
+//   175 required function exports = core 2 + arena 7 (+7) + layout 44 (+4) +
+//   style 20 (+5: 2 handoff + 3 content-info) + render 55 (+3) + font 15 +
+//   hit 11 + svg 9 + anim 12; plus the single `memory` export = 176 required;
+//   with the two linker globals (__data_end / __heap_base) = 178 exports.
+//   M289 enabled the `audit-style-kernel/content-info` feature in v3, adding
+//   the 3 content-info exports (`air_style_content_*`, SCT1 table accessors);
+//   M349 promotes that trio from an optional all-or-nothing group to REQUIRED
+//   v3 style-namespace exports: a v3 core missing any of them fails closed.
+//   Capability mask 0x1ffe (bits 1..12): bit 12 ARENA_HANDOFF 0x1000 (a
+//   feature bit; the arena namespace routes through it).
 // ---------------------------------------------------------------------------
 export const CORE_WASM_RELATIVE_PATH_V3 = 'crates/audit-core/dist-v3/audit_core.wasm';
 export const CORE_ABI_VERSION_V3 = 3;
@@ -374,22 +375,21 @@ export const CORE_LAYOUT_EXPORTS_V3 = Object.freeze([
   'air_layout_set_tree_from_segments',
 ].sort());
 
-export const CORE_STYLE_EXPORTS_V3 = Object.freeze([
-  ...CORE_STYLE_EXPORTS,
-  'air_style_publish_segments',
-  'air_style_segment_id',
-].sort());
-
-// M289: optional additive content-info group enabled with core `abi-v3`
-// (`audit-style-kernel/content-info`): 3 SCT1 table accessor exports, all
-// present or all absent. The required v3 style table stays 17 exports.
+// M289/M349: SCT1 content-info table accessor exports enabled with core
+// `abi-v3` (`audit-style-kernel/content-info`). Required since M349: they are
+// part of the v3 style namespace (20 exports = 17 abi-v3 + 3 content-info).
 export const CORE_STYLE_CONTENT_INFO_EXPORTS = Object.freeze([
   'air_style_content_count',
   'air_style_content_len',
   'air_style_content_ptr',
 ].sort());
 
-export const CORE_OPTIONAL_FUNCTION_EXPORTS_V3 = CORE_STYLE_CONTENT_INFO_EXPORTS;
+export const CORE_STYLE_EXPORTS_V3 = Object.freeze([
+  ...CORE_STYLE_EXPORTS,
+  'air_style_publish_segments',
+  'air_style_segment_id',
+  ...CORE_STYLE_CONTENT_INFO_EXPORTS,
+].sort());
 
 export const CORE_RENDER_EXPORTS_V3 = Object.freeze([
   ...CORE_RENDER_EXPORTS_V2,
@@ -409,7 +409,7 @@ export const CORE_NAMESPACE_EXPORTS_V3 = Object.freeze({
   arena: CORE_ARENA_EXPORTS,
 });
 
-/** All 172 required v3 function exports. */
+/** All 175 required v3 function exports. */
 export const CORE_FUNCTION_EXPORTS_V3 = Object.freeze([
   ...CORE_CORE_EXPORTS,
   ...CORE_ARENA_EXPORTS,
@@ -422,21 +422,13 @@ export const CORE_FUNCTION_EXPORTS_V3 = Object.freeze([
   ...CORE_ANIM_EXPORTS,
 ]);
 
-export const CORE_FUNCTION_EXPORT_COUNT_V3 = 172;
+export const CORE_FUNCTION_EXPORT_COUNT_V3 = 175;
 
-/** The 172 v3 function exports plus the single required `memory` export (173). */
+/** The 175 v3 function exports plus the single required `memory` export (176). */
 export const CORE_REQUIRED_EXPORTS_V3 = Object.freeze([
   ...CORE_FUNCTION_EXPORTS_V3,
   CORE_MEMORY_EXPORT,
 ]);
-
-/** Full v3 function surface with the optional content-info trio (175). */
-export const CORE_FUNCTION_EXPORTS_V3_WITH_OPTIONAL = Object.freeze([
-  ...CORE_FUNCTION_EXPORTS_V3,
-  ...CORE_OPTIONAL_FUNCTION_EXPORTS_V3,
-].sort());
-
-export const CORE_FUNCTION_EXPORT_COUNT_V3_WITH_OPTIONAL = 175;
 
 export const CORE_CAPABILITY_BITS_V3 = Object.freeze({
   RESERVED: 1 << 0,
@@ -484,7 +476,6 @@ export const CORE_LOADER_ERROR = Object.freeze({
   ABI_VERSION_MISMATCH: 'CORE_LOADER_ABI_VERSION_MISMATCH',
   INVALID_CAPABILITIES: 'CORE_LOADER_INVALID_CAPABILITIES',
   EXPORT_CALL_FAILED: 'CORE_LOADER_EXPORT_CALL_FAILED',
-  OPTIONAL_EXPORT_GROUP: 'CORE_LOADER_OPTIONAL_EXPORT_GROUP',
 });
 
 export const CORE_ABI_PROFILES = Object.freeze({
@@ -522,10 +513,10 @@ export const CORE_ABI_PROFILES = Object.freeze({
     functionExports: CORE_FUNCTION_EXPORTS_V3,
     functionExportCount: CORE_FUNCTION_EXPORT_COUNT_V3,
     requiredExports: CORE_REQUIRED_EXPORTS_V3,
-    optionalFunctionExports: CORE_OPTIONAL_FUNCTION_EXPORTS_V3,
-    optionalFunctionExportCount: CORE_OPTIONAL_FUNCTION_EXPORTS_V3.length,
-    functionExportsWithOptional: CORE_FUNCTION_EXPORTS_V3_WITH_OPTIONAL,
-    functionExportCountWithOptional: CORE_FUNCTION_EXPORT_COUNT_V3_WITH_OPTIONAL,
+    optionalFunctionExports: Object.freeze([]),
+    optionalFunctionExportCount: 0,
+    functionExportsWithOptional: CORE_FUNCTION_EXPORTS_V3,
+    functionExportCountWithOptional: CORE_FUNCTION_EXPORT_COUNT_V3,
     capabilityBits: CORE_CAPABILITY_BITS_V3,
     namespaceExports: CORE_NAMESPACE_EXPORTS_V3,
     wasmRelativePath: CORE_WASM_RELATIVE_PATH_V3,
@@ -1090,36 +1081,6 @@ function validateModuleExportEntries(entries, profile = CORE_ABI_PROFILES[1]) {
       { invalid },
     );
   }
-  const optional = profile.optionalFunctionExports ?? [];
-  if (optional.length > 0) {
-    const present = [];
-    const missingOptional = [];
-    const invalidOptional = [];
-    for (const name of optional) {
-      if (!kinds.has(name)) {
-        missingOptional.push(name);
-        continue;
-      }
-      present.push(name);
-      if (kinds.get(name) !== 'function') {
-        invalidOptional.push({ name, reason: `expected export kind "function", got "${kinds.get(name)}"` });
-      }
-    }
-    if (invalidOptional.length > 0) {
-      fail(
-        CORE_LOADER_ERROR.INVALID_EXPORT_TYPE,
-        `core-loader: unified core module exports the wrong kind for ${invalidOptional.length} optional export(s): ${invalidOptional.map((item) => `${item.name} (${item.reason})`).join(', ')}`,
-        { invalid: invalidOptional },
-      );
-    }
-    if (present.length > 0 && missingOptional.length > 0) {
-      fail(
-        CORE_LOADER_ERROR.OPTIONAL_EXPORT_GROUP,
-        `core-loader: optional export group must be all-or-nothing: present [${present.join(', ')}], missing [${missingOptional.join(', ')}]`,
-        { missing: missingOptional },
-      );
-    }
-  }
   if (memories.length === 0) {
     fail(
       CORE_LOADER_ERROR.MISSING_MEMORY,
@@ -1156,8 +1117,8 @@ function validateModuleMetadataInternal(module, WA, profile = CORE_ABI_PROFILES[
  * instantiation and `validateCoreExports`.
  *
  * Options: `abi` selects the profile (1 default: 109 functions; 2: 156
- * functions; 3: 172 required functions plus the optional all-or-nothing
- * content-info trio -> 175). Returns the validated module for chaining;
+ * functions; 3: 175 required functions incl. the content-info trio).
+ * Returns the validated module for chaining;
  * throws `CoreLoaderError` (`MISSING_EXPORT`, `INVALID_EXPORT_TYPE`,
  * `MISSING_MEMORY`, `MULTIPLE_MEMORIES`, `INVALID_MODULE`).
  */
@@ -1281,9 +1242,8 @@ function callCoreExport(exportsObj, name) {
  * `air_core_capabilities()` bitmask under that profile's known mask.
  *
  * Options: `abi` selects the profile (1 default: 109 functions / abi 1 /
- * caps 0x7e; 2: 156 functions / abi 2 / caps 0xffe; 3: 172 required
- * functions + optional all-or-nothing content-info trio / abi 3 / caps
- * 0x1ffe).
+ * caps 0x7e; 2: 156 functions / abi 2 / caps 0xffe; 3: 175 required
+ * functions incl. the content-info trio / abi 3 / caps 0x1ffe).
  *
  * Returns `{ exports, memory, capabilities }`; throws `CoreLoaderError`.
  */
@@ -1331,47 +1291,6 @@ export function validateCoreExports(exportsObj, options = {}) {
       { invalid },
     );
   }
-  const optional = profile.optionalFunctionExports ?? [];
-  if (optional.length > 0) {
-    const present = [];
-    const missingOptional = [];
-    const invalidOptional = [];
-    for (const name of optional) {
-      let presentFlag = false;
-      let value;
-      try {
-        presentFlag = name in exportsObj;
-        if (presentFlag) value = exportsObj[name];
-      } catch (err) {
-        invalidOptional.push({ name, reason: `export read threw: ${errorMessage(err)}` });
-        present.push(name);
-        continue;
-      }
-      if (!presentFlag || value === undefined) {
-        missingOptional.push(name);
-        continue;
-      }
-      present.push(name);
-      if (typeof value !== 'function') {
-        invalidOptional.push({ name, reason: `expected function, got ${typeof value}` });
-      }
-    }
-    if (invalidOptional.length > 0) {
-      fail(
-        CORE_LOADER_ERROR.INVALID_EXPORT_TYPE,
-        `core-loader: unified core exports have the wrong type for ${invalidOptional.length} optional export(s): ${invalidOptional.map((item) => `${item.name} (${item.reason})`).join(', ')}`,
-        { invalid: invalidOptional },
-      );
-    }
-    if (present.length > 0 && missingOptional.length > 0) {
-      fail(
-        CORE_LOADER_ERROR.OPTIONAL_EXPORT_GROUP,
-        `core-loader: optional export group must be all-or-nothing: present [${present.join(', ')}], missing [${missingOptional.join(', ')}]`,
-        { missing: missingOptional },
-      );
-    }
-  }
-
   let hasMemory = false;
   let memoryValue;
   try {

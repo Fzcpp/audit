@@ -1,12 +1,12 @@
 // M106/M223/M232/M256: wx wasm loader unified audit-core ABI v3 profile tests (L1-static-host-shim).
-// Covers the unified core contract: 170 required namespace exports (incl. the 7
-// air_arena_* handoff registry functions and the 2 former optional render
-// exports promoted into the required render namespace) + 2 core ABI exports +
-// memory + 2 internal globals = 175 base names; M289 adds the 3 optional
-// content-info exports (air_style_content_count/_len/_ptr) all-or-nothing ->
-// 178 allowed names, required set of 173 (no internal globals), strict
-// fail-closed rejection of missing / extra / malformed / partial-optional
-// exports, copy-on-write safety for caller-supplied expectedExports, and that
+// Covers the unified core contract: 173 required namespace exports (incl. the 7
+// air_arena_* handoff registry functions, the 2 former optional render
+// exports promoted into the required render namespace and the M349-promoted
+// 3 content-info exports air_style_content_count/_len/_ptr) + 2 core ABI
+// exports + memory + 2 internal globals = 178 allowed names, required set of
+// 176 (no internal globals), strict fail-closed rejection of missing / extra /
+// malformed exports (a missing/partial content-info trio fails closed),
+// copy-on-write safety for caller-supplied expectedExports, and that
 // the retired legacy layout/font profiles are rejected fail-closed and only
 // the canonical core package paths (audit-wasm/audit_core.wasm[.br]) are
 // loadable (single unified core only, M329).
@@ -21,7 +21,6 @@ import { fileURLToPath } from 'node:url';
 import {
   AUDIT_CORE_EXPORTS,
   AUDIT_CORE_NAMESPACE_EXPORTS,
-  AUDIT_CORE_OPTIONAL_EXPORTS,
   AUDIT_CORE_REQUIRED_EXPORTS,
   CANONICAL_CORE_WASM_PACKAGE_PATHS,
   WASM_EXPORT_PROFILES,
@@ -88,31 +87,31 @@ function createBytePathHost(entries) {
 const isLoaderError = (code) => (e) => e instanceof WxWasmLoaderError
   && e.code === code && e.errCode === code;
 
-test('audit-core profile: 170 namespace + 3 optional content-info + 2 core ABI + memory + 2 globals = 178 allowed (173 required)', () => {
-  assert.equal(AUDIT_CORE_NAMESPACE_EXPORTS.length, 170);
-  assert.equal(AUDIT_CORE_OPTIONAL_EXPORTS.length, 3);
-  assert.deepEqual([...AUDIT_CORE_OPTIONAL_EXPORTS].sort(), [
-    'air_style_content_count',
-    'air_style_content_len',
-    'air_style_content_ptr',
-  ]);
-  assert.equal(AUDIT_CORE_REQUIRED_EXPORTS.length, 173);
+test('audit-core profile: 173 namespace (incl. content-info trio) + 2 core ABI + memory + 2 globals = 178 allowed (176 required)', () => {
+  const CONTENT_INFO = ['air_style_content_count', 'air_style_content_len', 'air_style_content_ptr'];
+  assert.equal(AUDIT_CORE_NAMESPACE_EXPORTS.length, 173);
+  assert.deepEqual(
+    AUDIT_CORE_NAMESPACE_EXPORTS.filter((n) => n.startsWith('air_style_content_')).sort(),
+    [...CONTENT_INFO].sort(),
+  );
+  assert.equal(AUDIT_CORE_REQUIRED_EXPORTS.length, 176);
   assert.equal(AUDIT_CORE_EXPORTS.length, 178);
-  assert.equal(new Set(AUDIT_CORE_NAMESPACE_EXPORTS).size, 170);
-  assert.equal(new Set(AUDIT_CORE_REQUIRED_EXPORTS).size, 173);
+  assert.equal(new Set(AUDIT_CORE_NAMESPACE_EXPORTS).size, 173);
+  assert.equal(new Set(AUDIT_CORE_REQUIRED_EXPORTS).size, 176);
   assert.equal(new Set(AUDIT_CORE_EXPORTS).size, 178);
   for (const name of ['air_render_text_shadow_count', 'air_render_text_shadow_ptr']) {
     assert.ok(AUDIT_CORE_NAMESPACE_EXPORTS.includes(name), `M256: ${name} is now a required render namespace export`);
     assert.ok(AUDIT_CORE_REQUIRED_EXPORTS.includes(name), `M256: ${name} is required`);
   }
-  for (const name of AUDIT_CORE_OPTIONAL_EXPORTS) {
-    assert.ok(AUDIT_CORE_EXPORTS.includes(name), 'allowed list includes optional additive export ' + name);
-    assert.equal(AUDIT_CORE_REQUIRED_EXPORTS.includes(name), false, 'optional additive export is not required: ' + name);
+  for (const name of CONTENT_INFO) {
+    assert.ok(AUDIT_CORE_NAMESPACE_EXPORTS.includes(name), `M349: ${name} is a required namespace export`);
+    assert.ok(AUDIT_CORE_REQUIRED_EXPORTS.includes(name), `M349: ${name} is required`);
+    assert.ok(AUDIT_CORE_EXPORTS.includes(name), `M349: ${name} is in the allowed surface`);
   }
 
   const groups = {
     'air_layout_': 44,
-    'air_style_': 17,
+    'air_style_': 20,
     'air_render_': 55,
     'fs_': 15,
     'air_hit_': 11,
@@ -126,7 +125,7 @@ test('audit-core profile: 170 namespace + 3 optional content-info + 2 core ABI +
   }
   assert.equal(
     Object.keys(groups).reduce((sum, prefix) => sum + AUDIT_CORE_NAMESPACE_EXPORTS.filter((n) => n.startsWith(prefix)).length, 0),
-    170,
+    173,
     'namespace list contains only air_layout_*/air_style_*/air_render_*/fs_*/air_hit_*/air_svg_*/air_anim_*/air_arena_*',
   );
 
@@ -145,8 +144,8 @@ test('audit-core profile: 170 namespace + 3 optional content-info + 2 core ABI +
   }
   assert.equal(
     AUDIT_CORE_EXPORTS.length - AUDIT_CORE_REQUIRED_EXPORTS.length,
-    5,
-    '3 optional content-info exports + __data_end/__heap_base are allowed but not required',
+    2,
+    'only __data_end/__heap_base are allowed but not required (no optional export group remains)',
   );
 
   const profile = WASM_EXPORT_PROFILES['audit-core'];
@@ -154,9 +153,9 @@ test('audit-core profile: 170 namespace + 3 optional content-info + 2 core ABI +
   assert.equal(profile.profile, 'audit-core');
   assert.equal(profile.exportNames, AUDIT_CORE_EXPORTS);
   assert.equal(profile.requiredExports, AUDIT_CORE_REQUIRED_EXPORTS);
-  assert.equal(profile.optionalExports, AUDIT_CORE_OPTIONAL_EXPORTS);
+  assert.equal(Object.prototype.hasOwnProperty.call(profile, 'optionalExports'), false);
   assert.equal(profile.expectedExportCount, 178);
-  assert.equal(profile.requiredExportCount, 173);
+  assert.equal(profile.requiredExportCount, 176);
   assert.equal(profile.rejectUnexpectedExports, true);
   assert.equal(Object.isFrozen(profile), true);
   assert.equal(Object.isFrozen(AUDIT_CORE_NAMESPACE_EXPORTS), true);
@@ -186,7 +185,7 @@ test('audit-core namespace list matches the committed ABI v3 core dist exports (
   assert.deepEqual([...namespaceNames].sort(), [...AUDIT_CORE_NAMESPACE_EXPORTS].sort());
   const groups = {
     'air_layout_': 44,
-    'air_style_': 17,
+    'air_style_': 20,
     'air_render_': 55,
     'fs_': 15,
     'air_hit_': 11,
@@ -198,8 +197,8 @@ test('audit-core namespace list matches the committed ABI v3 core dist exports (
     assert.equal(namespaceNames.filter((n) => n.startsWith(prefix)).length, count, `${prefix}* committed dist count`);
   }
   const union = namespaceNames;
-  assert.equal(union.length, 170);
-  assert.equal(new Set(union).size, 170, 'no duplicate function names across namespaces');
+  assert.equal(union.length, 173);
+  assert.equal(new Set(union).size, 173, 'no duplicate function names across namespaces');
   assert.deepEqual([...union].sort(), [...AUDIT_CORE_NAMESPACE_EXPORTS].sort());
   // Union functions never collide with the core ABI names.
   assert.equal(union.includes('air_core_abi_version'), false);
@@ -218,7 +217,7 @@ test('audit-core namespace list matches the committed ABI v3 core dist exports (
   }
 });
 
-test('audit-core profile accepts required-only (173), base 175, and full allowed (178) mock exports via all result shapes', async () => {
+test('audit-core profile accepts required-only (176) and full allowed (178) mock exports via all result shapes', async () => {
   const required = makeMockExports(AUDIT_CORE_REQUIRED_EXPORTS);
   assert.equal(validateWasmExports(required, { profile: 'audit-core' }), required);
   assert.equal(validateWasmExports({ exports: required }, { profile: 'audit-core' }), required);
@@ -239,8 +238,8 @@ test('audit-core profile accepts required-only (173), base 175, and full allowed
   assert.equal(hostCalls.length, 1);
   assert.equal(res.profile, 'audit-core');
   assert.equal(res.validatedExports, true);
-  assert.equal(res.expectedExports.length, 173);
-  assert.equal(res.exportCount, 173);
+  assert.equal(res.expectedExports.length, 176);
+  assert.equal(res.exportCount, 176);
   assert.equal(res.expectedExports.includes('__data_end'), false);
   assert.equal(res.expectedExports.includes('__heap_base'), false);
 
@@ -262,6 +261,9 @@ test('audit-core profile fails closed on missing exports (namespace, core ABI, m
     ['air_hit_test', AUDIT_CORE_REQUIRED_EXPORTS],
     ['air_svg_serialize', AUDIT_CORE_REQUIRED_EXPORTS],
     ['air_anim_sample', AUDIT_CORE_REQUIRED_EXPORTS],
+    ['air_style_content_count', AUDIT_CORE_REQUIRED_EXPORTS],
+    ['air_style_content_len', AUDIT_CORE_REQUIRED_EXPORTS],
+    ['air_style_content_ptr', AUDIT_CORE_REQUIRED_EXPORTS],
     ['air_core_abi_version', AUDIT_CORE_REQUIRED_EXPORTS],
     ['air_core_capabilities', AUDIT_CORE_REQUIRED_EXPORTS],
     ['memory', AUDIT_CORE_REQUIRED_EXPORTS],
@@ -756,35 +758,43 @@ test('M232/M256/M336 loadWxCoreWasm validates the committed ABI v3 audit_core.wa
   assert.ok(viaHost.exports.memory.buffer.byteLength > 0);
 });
 
-test('M289 audit-core optional content-info group: base 175 and full 178 accepted; partial trio fails closed', async () => {
-  const baseNames = [
-    ...AUDIT_CORE_REQUIRED_EXPORTS,
-    '__data_end',
-    '__heap_base',
-  ];
+test('M349 audit-core content-info trio is required: absent/partial trio fails closed, full 178 passes', async () => {
+  const CONTENT_INFO = ['air_style_content_count', 'air_style_content_len', 'air_style_content_ptr'];
+  // Legacy 175-export base surface (required set + linker globals, no trio) now fails closed.
+  const baseNames = [...AUDIT_CORE_REQUIRED_EXPORTS, '__data_end', '__heap_base']
+    .filter((name) => !CONTENT_INFO.includes(name));
   assert.equal(baseNames.length, 175);
   const base = makeMockExports(baseNames);
-  assert.equal(validateWasmExports(base, { profile: 'audit-core' }), base);
+  assert.throws(
+    () => validateWasmExports(base, { profile: 'audit-core' }),
+    (e) => isLoaderError('WX_WASM_MISSING_EXPORTS')(e)
+      && Array.isArray(e.missing)
+      && e.missing.length === 3
+      && CONTENT_INFO.every((name) => e.missing.includes(name))
+      && e.phase === 'exports',
+    'trio-less v3 base surface must fail closed',
+  );
 
+  // Full 178-export surface passes.
   const full = makeMockExports(AUDIT_CORE_EXPORTS);
   assert.equal(validateWasmExports(full, { profile: 'audit-core' }), full);
 
-  // Partial trio (1 or 2 present) fails closed with the dedicated code,
-  // even when the internal globals are present.
+  // Partial trio (1 or 2 present) fails closed listing only the missing names.
   for (const keep of [1, 2]) {
-    const partialNames = [...baseNames, ...AUDIT_CORE_OPTIONAL_EXPORTS.slice(0, keep)];
+    const partialNames = [...baseNames, ...CONTENT_INFO.slice(0, keep)];
     const partial = makeMockExports(partialNames);
     assert.throws(
       () => validateWasmExports(partial, { profile: 'audit-core' }),
-      (e) => isLoaderError('WX_WASM_OPTIONAL_EXPORTS_PARTIAL')(e)
+      (e) => isLoaderError('WX_WASM_MISSING_EXPORTS')(e)
         && Array.isArray(e.missing)
         && e.missing.length === 3 - keep
+        && e.missing.every((name) => CONTENT_INFO.slice(keep).includes(name))
         && e.phase === 'exports',
-      `partial optional group keep=${keep} must fail closed`,
+      `partial content-info trio keep=${keep} must fail closed`,
     );
   }
 
-  // Present optional export with a non-function value fails closed as invalid.
+  // Present content-info export with a non-function value fails closed as invalid.
   const wrongKind = { ...full, air_style_content_ptr: 0 };
   assert.throws(
     () => validateWasmExports(wrongKind, { profile: 'audit-core' }),
@@ -795,14 +805,17 @@ test('M289 audit-core optional content-info group: base 175 and full 178 accepte
 
   // Partial trio through instantiateWxWasm fails closed (retired byte options stay inert).
   let readCalls = 0;
-  const partialExports = makeMockExports([...baseNames, AUDIT_CORE_OPTIONAL_EXPORTS[0]]);
+  const partialExports = makeMockExports([...baseNames, CONTENT_INFO[0]]);
   await assert.rejects(
     instantiateWxWasm('audit_core.wasm', {
       host: { instantiate: () => ({ instance: { exports: partialExports } }) },
       profile: 'audit-core',
       readBytes: () => { readCalls += 1; return new Uint8Array([0]); },
     }),
-    isLoaderError('WX_WASM_OPTIONAL_EXPORTS_PARTIAL'),
+    isLoaderError('WX_WASM_MISSING_EXPORTS'),
   );
-  assert.equal(readCalls, 0, 'partial optional group fails closed (retired readBytes option is never consulted)');
+  assert.equal(readCalls, 0, 'partial content-info trio fails closed (retired readBytes option is never consulted)');
+
+  // The retired optional-group error code is gone.
+  assert.equal(WX_WASM_ERROR_CODES.OPTIONAL_EXPORTS_PARTIAL, undefined);
 });
