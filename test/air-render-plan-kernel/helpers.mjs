@@ -267,6 +267,25 @@ export function f32Bits(value) {
 const BORDER_STYLE_CODE = Object.freeze({ none: 0, solid: 1, dashed: 2, dotted: 3 });
 const BORDER_STYLE_NAME = ['none', 'solid', 'dashed', 'dotted'];
 
+const VISIBILITY_CODE = Object.freeze({ visible: 0, hidden: 1, collapse: 2 });
+
+/**
+ * Resolve a `visibility` spec (numeric enum code or CSS keyword) against the
+ * parent's computed visibility. The kernel row word 87 carries the *computed*
+ * visibility (the style resolver inherits it into every row), so the JS
+ * oracle style object is given the same explicit code (`visibilityExplicit`
+ * true, matching the StyleRecord v2 decode path).
+ */
+function visibilityCodeOf(value, inherited) {
+  if (value === undefined || value === null) return inherited;
+  if (typeof value === 'number' && Number.isFinite(value)) return value >>> 0;
+  if (typeof value === 'string') {
+    const key = value.trim().toLowerCase();
+    if (Object.prototype.hasOwnProperty.call(VISIBILITY_CODE, key)) return VISIBILITY_CODE[key];
+  }
+  return inherited;
+}
+
 export function writeWordF32(row, offset, value) {
   row[offset] = f32Bits(value);
 }
@@ -282,7 +301,7 @@ function bitsToF32(bits) {
  * paint words 86..106 written directly) for the Rust kernel. Every numeric
  * value is rounded to f32 so both sides start from identical numbers.
  */
-export function stylePair(spec = {}) {
+export function stylePair(spec = {}, inheritedVisibility = 0) {
   const borderWidths = (spec.borderWidths ?? [0, 0, 0, 0]).map(fround);
   const borderWidth = Math.max(...borderWidths);
   const borderStyleName = spec.borderStyle
@@ -295,6 +314,7 @@ export function stylePair(spec = {}) {
   const overflow = spec.overflow ?? 'visible';
   const zIndex = spec.zIndex ?? 0;
   const opacity = fround(spec.opacity ?? 1);
+  const visibility = visibilityCodeOf(spec.visibility, inheritedVisibility);
   const paddingWidths = spec.paddingWidths !== undefined
     ? spec.paddingWidths.map(fround)
     : null;
@@ -310,6 +330,7 @@ export function stylePair(spec = {}) {
     radius,
     zIndex,
     opacity,
+    visibility,
   };
   if (paddingWidths !== null) jsStyle.paddingWidths = paddingWidths;
   if (spec.overflowX !== undefined) jsStyle.overflowX = spec.overflowX;
@@ -368,6 +389,9 @@ export function stylePair(spec = {}) {
   if (spec.fontSize !== undefined) fields.fontSize = fround(spec.fontSize);
   const row = encodeStyleRecordV2(fields);
   row[86] = BORDER_STYLE_CODE[borderStyleName] ?? 0;
+  // M346 KG-vis: word 87 carries the computed visibility enum (0 visible,
+  // 1 hidden, 2 collapse) matching the resolver's inherited rows.
+  row[87] = visibility >>> 0;
   for (let i = 0; i < 4; i += 1) {
     row[89 + i] = f32Bits(bgColor[i]);
     row[93 + i] = f32Bits(color[i]);
@@ -698,7 +722,8 @@ export class SceneBuilder {
 
   addElement({ nodeId, parent = -1, style = {}, rect = null, resolvedTransform = null, tagName = 'DIV', attributes = null, svgKey = null }) {
     const index = this.nodes.length;
-    const pair = stylePair(style);
+    const inheritedVisibility = parent >= 0 ? this.nodes[parent].visibilityCode : 0;
+    const pair = stylePair(style, inheritedVisibility);
     const styleRow = this.styleRows.length;
     this.styleRows.push(pair.row);
     const record = {
@@ -706,6 +731,7 @@ export class SceneBuilder {
       nodeId,
       kind: 0,
       styleRow,
+      visibilityCode: pair.row[87],
       jsStyle: pair.jsStyle,
       blendPair: blendPairForStyle(style),
       runRow: 0xffffffff,
@@ -810,14 +836,18 @@ export class SceneBuilder {
     const index = this.nodes.length;
     let styleRow;
     let jsStyle;
+    let visibilityCode;
     if (shareParentStyle) {
       styleRow = this.nodes[parent].styleRow;
       jsStyle = this.nodes[parent].jsStyle;
+      visibilityCode = this.nodes[parent].visibilityCode;
     } else {
-      const pair = stylePair(style ?? {});
+      const inheritedVisibility = parent >= 0 ? this.nodes[parent].visibilityCode : 0;
+      const pair = stylePair(style ?? {}, inheritedVisibility);
       styleRow = this.styleRows.length;
       this.styleRows.push(pair.row);
       jsStyle = pair.jsStyle;
+      visibilityCode = pair.row[87];
     }
     const { runRow, jsRun } = this._encodeRuns(runs);
     const record = {
@@ -825,6 +855,7 @@ export class SceneBuilder {
       nodeId,
       kind: 1,
       styleRow,
+      visibilityCode,
       jsStyle,
       blendPair: shareParentStyle ? [0, 0] : blendPairForStyle(style ?? {}),
       runRow,
@@ -873,7 +904,8 @@ export class SceneBuilder {
     order = undefined,
   }) {
     const normalized = pseudo === '::after' || pseudo === 'after' ? '::after' : '::before';
-    const pair = stylePair(style);
+    const inheritedVisibility = parent >= 0 ? this.nodes[parent].visibilityCode : 0;
+    const pair = stylePair(style, inheritedVisibility);
     const styleRow = this.styleRows.length;
     this.styleRows.push(pair.row);
     const { runRow, jsRun } = this._encodeRuns(runs);
@@ -889,6 +921,7 @@ export class SceneBuilder {
       nodeId,
       kind: 2,
       styleRow,
+      visibilityCode: pair.row[87],
       jsStyle: pair.jsStyle,
       blendPair: blendPairForStyle(style ?? {}),
       runRow,

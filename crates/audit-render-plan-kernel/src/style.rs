@@ -3,7 +3,10 @@
 //! Word indices mirror `src/air-contracts/style-record-v2.mjs` and
 //! `crates/audit-layout-kernel/src/style.rs` `typed_style_v2`; paint/font words
 //! 86..107 mirror `STYLE_V2_PAINT_WORD` in
-//! `src/air-style/style-record-v2-emit.mjs`. Word 108 is the gradient side-ref
+//! `src/air-style/style-record-v2-emit.mjs`. Word 87 is the computed
+//! `visibility` enum (`src/air-contracts/style-contract.mjs` `VISIBILITY`:
+//! 0 visible, 1 hidden, 2 collapse; any non-zero code hides, codes > 2 fail
+//! closed as `FEATURE_UNKNOWN_ENUM`). Word 108 is the gradient side-ref
 //! id (`0` / `AUX_NONE` = none, otherwise a 1-based gradient row id, decoded
 //! into `gradient_ref`); word 110 is the transform side-ref id (same 1-based
 //! row id convention, decoded into `transform_ref`). Under Cargo feature
@@ -61,6 +64,10 @@ pub const UNIT_PX: u32 = 1;
 
 pub const DISPLAY_NONE_CODE: u32 = 1;
 pub const OVERFLOW_MAX_CODE: u32 = 5;
+/// `VISIBILITY` enum max code (`style-contract.mjs`: 0 visible, 1 hidden,
+/// 2 collapse). Any non-zero code hides the node's own paint; codes above 2
+/// fail closed as `FEATURE_UNKNOWN_ENUM`.
+pub const VISIBILITY_MAX_CODE: u32 = 2;
 
 pub const BORDER_STYLE_NONE: u32 = 0;
 pub const BORDER_STYLE_SOLID: u32 = 1;
@@ -78,6 +85,11 @@ pub enum StyleError {
 #[derive(Debug, Clone, PartialEq)]
 pub struct DecodedStyle {
     pub display_none: bool,
+    /// StyleRecord v2 word 87 computed `visibility` (0 visible, 1 hidden,
+    /// 2 collapse): true for any non-zero code. Hidden elements skip their
+    /// own paint but still walk children with clip / opacity / inherited text
+    /// context; hidden text and pseudo nodes return early.
+    pub visibility_hidden: bool,
     pub overflow_x_clips: bool,
     pub overflow_y_clips: bool,
     pub z_index: i32,
@@ -107,8 +119,16 @@ pub struct DecodedStyle {
     /// 0 and `AUX_NONE` both decode to `None`.
     pub transform_ref: Option<u32>,
     /// First non-zero SideRef word 109..119 mapped to a feature code (2..12),
-    /// if any.
+    /// if any. Used for visible-node attribution (unchanged).
     pub side_ref_feature: Option<u32>,
+    /// First non-zero *non-paint-only* unsupported SideRef word 109..119 mapped
+    /// to a feature code (2..12), if any. A visibility-hidden element skips
+    /// paint-only words 112/113/114/119 but rejects on this feature, so a
+    /// paint-only word earlier in the row (e.g. 114 backgroundLayers) can
+    /// never mask a later inherited-context / non-paint word (e.g. 117
+    /// textExtras -> feature 10). Under `abi-v2` the consumed words are
+    /// skipped by the same scan as `side_ref_feature`.
+    pub side_ref_non_paint_feature: Option<u32>,
     /// StyleRecord v2 word 111 raw clipShapes side-ref id (1-based row id)
     /// under Cargo feature `abi-v2`; 0 and `SIDE_REF_NONE` both decode to
     /// `None`. When the feature is off word 111 stays in `side_ref_feature`
@@ -163,6 +183,23 @@ fn overflow_code(row: &[u32], word: usize, fallback: u32) -> Result<u32, StyleEr
     Ok(code)
 }
 
+/// Paint-only SideRef words whose fail-closed rejection is skipped for a
+/// visibility-hidden element: `filters` (word 112 -> feature 5),
+/// `backdropFilters` (word 113 -> feature 6), `backgroundLayers` (word 114 ->
+/// feature 7) and `images` (word 119 -> feature 12). A hidden element emits no
+/// own paint (mirroring JS `visit` skipping `paintBoxSurface`), so these refs
+/// are never resolved; inherited-context words (109 shadows, 111 clipShapes,
+/// 117 textExtras) and non-paint words (115/116/118) keep failing closed.
+pub fn side_ref_feature_is_paint_only(feature: u32) -> bool {
+    matches!(
+        feature,
+        crate::FEATURE_FILTER_CHAIN
+            | crate::FEATURE_BACKDROP_FILTER_CHAIN
+            | crate::FEATURE_BACKGROUND_LAYERS
+            | crate::FEATURE_IMAGES
+    )
+}
+
 /// v2 overflow keyword codes: 0 unset, 1 visible .. 5 clip; anything but
 /// visible clips (matches `style.overflowX !== OVERFLOW.VISIBLE`).
 fn overflow_clips(code: u32) -> bool {
@@ -173,7 +210,9 @@ fn overflow_clips(code: u32) -> bool {
 /// `visibility`/`opacity`/`z-index` kinds are validated here; the gradient
 /// ref (word 108) is surfaced through `gradient_ref` and the remaining SideRef
 /// words (109..119) through `side_ref_feature` so the caller can prune
-/// `display:none` subtrees before failing closed.
+/// `display:none` subtrees before failing closed. Visibility is decoded as an
+/// enum (0 visible / 1 hidden / 2 collapse, >2 -> `FEATURE_UNKNOWN_ENUM`) and
+/// surfaced as `visibility_hidden`; it is not an unsupported feature.
 pub fn decode_style(row: &[u32]) -> Result<DecodedStyle, StyleError> {
     if row.len() < STYLE_V2_STRIDE_WORDS {
         return Err(StyleError::Protocol);
@@ -237,6 +276,8 @@ pub fn decode_style(row: &[u32]) -> Result<DecodedStyle, StyleError> {
     }
 
     let border_style = decode_enum(row, WORD_BORDER_STYLE, BORDER_STYLE_DOTTED)?;
+    let visibility_code = decode_enum(row, WORD_VISIBILITY, VISIBILITY_MAX_CODE)?;
+    let visibility_hidden = visibility_code != 0;
     let font_size = match row[WORD_FONT_SIZE_KIND] {
         0 => 16.0,
         1 => {
@@ -249,9 +290,6 @@ pub fn decode_style(row: &[u32]) -> Result<DecodedStyle, StyleError> {
         }
         _ => return Err(StyleError::Unsupported(crate::FEATURE_UNKNOWN_ENUM)),
     };
-    if row[WORD_VISIBILITY] != 0 {
-        return Err(StyleError::Unsupported(crate::FEATURE_VISIBILITY));
-    }
 
     let color_at = |start: usize| -> [f64; 4] {
         [
@@ -336,6 +374,7 @@ pub fn decode_style(row: &[u32]) -> Result<DecodedStyle, StyleError> {
     };
 
     let mut side_ref_feature = None;
+    let mut side_ref_non_paint_feature = None;
     for word in WORD_SIDE_REF_UNSUPPORTED_FIRST..=WORD_SIDE_REF_LAST {
         if word == WORD_TRANSFORM_REF {
             continue;
@@ -355,13 +394,21 @@ pub fn decode_style(row: &[u32]) -> Result<DecodedStyle, StyleError> {
             continue;
         }
         if row[word] != 0 {
-            side_ref_feature = Some((word - WORD_SIDE_REF_FIRST + 1) as u32);
-            break;
+            let feature = (word - WORD_SIDE_REF_FIRST + 1) as u32;
+            if side_ref_feature.is_none() {
+                side_ref_feature = Some(feature);
+            }
+            if side_ref_non_paint_feature.is_none()
+                && !side_ref_feature_is_paint_only(feature)
+            {
+                side_ref_non_paint_feature = Some(feature);
+            }
         }
     }
 
     Ok(DecodedStyle {
         display_none,
+        visibility_hidden,
         overflow_x_clips: overflow_clips(overflow_x),
         overflow_y_clips: overflow_clips(overflow_y),
         z_index,
@@ -379,6 +426,7 @@ pub fn decode_style(row: &[u32]) -> Result<DecodedStyle, StyleError> {
         gradient_ref,
         transform_ref,
         side_ref_feature,
+        side_ref_non_paint_feature,
         #[cfg(feature = "abi-v2")]
         clip_shape_ref,
         #[cfg(feature = "abi-v2")]

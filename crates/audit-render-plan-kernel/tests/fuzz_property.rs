@@ -19,7 +19,9 @@ use audit_render_plan_kernel::plan::{
     build_plan, write_item_matrix_row, write_item_row, Item, PlanError, PlanInput, Viewport,
 };
 use audit_render_plan_kernel::session::RenderSession;
-use audit_render_plan_kernel::style::{decode_style, decode_z_index, StyleError};
+use audit_render_plan_kernel::style::{
+    decode_style, decode_z_index, side_ref_feature_is_paint_only, StyleError,
+};
 use audit_render_plan_kernel::transform::{decode_transform, Matrix6};
 use audit_render_plan_kernel::{
     GLYPH_STRIDE_U32, GRADIENT_STOP_STRIDE_U32, GRADIENT_STRIDE_U32, INSTANCE_STRIDE_FLOATS,
@@ -390,6 +392,24 @@ fn fuzz_style_decode_classifies_errors_and_upholds_invariants() {
                     let word = feature as usize + 108 - 1;
                     assert_ne!(row[word], 0);
                 }
+                // M346: the first non-paint-only unsupported SideRef word is
+                // tracked separately so a paint-only word (112/113/114/119)
+                // can never mask a later inherited-context / non-paint word.
+                if let Some(feature) = style.side_ref_non_paint_feature {
+                    assert!((2..=12).contains(&feature));
+                    assert_ne!(feature, 3, "word 110 is the supported transform ref");
+                    assert!(
+                        !side_ref_feature_is_paint_only(feature),
+                        "side_ref_non_paint_feature must not be paint-only"
+                    );
+                    let word = feature as usize + 108 - 1;
+                    assert_ne!(row[word], 0);
+                }
+                if let (Some(first), Some(non_paint)) =
+                    (style.side_ref_feature, style.side_ref_non_paint_feature)
+                {
+                    assert!(non_paint >= first, "non-paint feature is first or later");
+                }
                 if style.gradient_ref.is_some() {
                     assert_ne!(row[108], 0);
                     assert_ne!(row[108], u32::MAX);
@@ -410,12 +430,11 @@ fn fuzz_style_decode_classifies_errors_and_upholds_invariants() {
             Err(StyleError::Unsupported(feature)) => {
                 unsupported_count += 1;
                 assert!(
-                    matches!(feature, 13 | 14 | 15),
+                    matches!(feature, 13 | 14),
                     "unexpected style feature code {feature}"
                 );
                 match feature {
                     13 => assert!((0..4).any(|i| ![0u32, 1].contains(&row[35 + i * 2]))),
-                    15 => assert_ne!(row[87], 0),
                     14 => {
                         assert!(
                             row[1] > 14
@@ -426,6 +445,7 @@ fn fuzz_style_decode_classifies_errors_and_upholds_invariants() {
                                 || row[81] > 2
                                 || row[83] > 1
                                 || row[86] > 3
+                                || row[87] > 2
                         );
                     }
                     _ => unreachable!(),
@@ -514,10 +534,16 @@ fn style_decode_edge_cases_fail_closed() {
     let mut row = valid_style_row();
     row[83] = 2;
     assert_eq!(decode_style(&row), Err(StyleError::Unsupported(14)));
-    // visibility != 0 -> feature 15
+    // M346 KG-vis: visibility word 87 enum 0/1/2 accepted; > 2 -> feature 14.
+    for code in [0u32, 1, 2] {
+        let mut row = valid_style_row();
+        row[87] = code;
+        let decoded = decode_style(&row).expect("visibility 0/1/2 decodes");
+        assert_eq!(decoded.visibility_hidden, code != 0);
+    }
     let mut row = valid_style_row();
-    row[87] = 1;
-    assert_eq!(decode_style(&row), Err(StyleError::Unsupported(15)));
+    row[87] = 3;
+    assert_eq!(decode_style(&row), Err(StyleError::Unsupported(14)));
     for w in [109usize, 111, 112, 113, 114, 115, 116, 117, 118, 119] {
         let mut row = valid_style_row();
         row[w] = 7;

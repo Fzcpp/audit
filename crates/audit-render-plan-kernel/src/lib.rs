@@ -49,6 +49,20 @@
 //! (decoration, selection, background-clip:text text gradients, non-px
 //! padding for the content box) fail closed with feature codes 25..28.
 //!
+//! M346 KG-vis adds StyleRecord v2 word 87 `visibility` support on every
+//! feature profile (no export or stride change): word 87 decodes as the
+//! `VISIBILITY` enum (0 visible, 1 hidden, 2 collapse; > 2 fails closed as
+//! `FEATURE_UNKNOWN_ENUM`). A hidden element skips its own paint (and the
+//! paint-only resolutions: gradient, transform, backgroundLayers, filters,
+//! backdropFilters, images; paint-only SideRef words 112/113/114/119 also stop
+//! failing closed) while still walking children with the hidden element's
+//! content clip, accumulated opacity and inherited text-shadow / textExtras /
+//! clip-shape context (mirroring JS `visit`), so explicit `visibility: visible`
+//! descendants paint. Hidden text nodes and hidden pseudo nodes return early
+//! before their side-ref / run resolution (mirroring JS `visitTextNode` /
+//! `visitPseudo`). `display:none` still prunes the subtree first after style
+//! decode. Feature code 15 (`FEATURE_VISIBILITY`) is retired / reserved.
+//!
 //! Cargo feature `abi-v2` (default off, M199 §3 Phase 4) adds 7 exports
 //! without changing the v1 43-export surface: `air_render_set_side_tables`
 //! decodes a non-canonical UST1 v1 stream (12 tables + pool) and wires the
@@ -222,6 +236,10 @@ pub const FEATURE_TABLE_STYLE: u32 = 11;
 pub const FEATURE_IMAGES: u32 = 12;
 pub const FEATURE_BORDER_WIDTH_UNIT: u32 = 13;
 pub const FEATURE_UNKNOWN_ENUM: u32 = 14;
+/// Retired / reserved feature code (M346 KG-vis): StyleRecord v2 word 87
+/// `visibility` (0 visible, 1 hidden, 2 collapse) is now decoded and applied
+/// (`DecodedStyle::visibility_hidden`); codes above 2 fail closed as
+/// `FEATURE_UNKNOWN_ENUM` (14). This code is never returned.
 pub const FEATURE_VISIBILITY: u32 = 15;
 /// Filter / backdropFilter chain contains `url()` (host resource map is outside
 /// the item-row slice). Feature `abi-v2`.
