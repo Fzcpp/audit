@@ -95,6 +95,18 @@
  * (`GradientRefOutOfRange`). Rev0 and rev1 keep their exact previous rules
  * (rev1 still requires words 126..127 zero).
  *
+ * Schema rev 3 (M441, background-clip:text slot; opt-in, rev0/rev1/rev2 bytes
+ * unchanged): word 0 = STYLE_RECORD_V2_SCHEMA_REV_V3 (3); words 120..125
+ * carry the exact rev1 payload; word 126 carries the exact rev2 extras flags
+ * plus bit 20 = EXTRAS_BACKGROUND_CLIP_TEXT (1 iff the node's own effective
+ * `background-clip` is the single keyword `text`; CSS background-clip is not
+ * inherited and pseudo rows carry their own bit); word 127 keeps the rev2
+ * textGradientRef with the same presence cross-word rule. Bits 21..31 stay
+ * reserved zero (`STYLE_V2_REV3_FLAG.KNOWN_MASK = 0x1fffff`); rev2 keeps its
+ * own `STYLE_V2_REV2_FLAG.KNOWN_MASK = 0xfffff` and still rejects bit 20 with
+ * `InvalidExtrasFlags`. Decoded rev3 views add `backgroundClipText` and
+ * `backgroundClipKeyword` (`'text'` or null).
+ *
  * Length input grammar (`width`, `marginTop`, `flexBasis`, ...):
  *   - `undefined` / `null` -> unit tag 0 (unset), value word 0;
  *   - `"auto"` -> unit tag 7 literal `auto` (auto-capable slots only; other
@@ -415,10 +427,13 @@ export const STYLE_V2_SIDE_REF = Object.freeze({
  */
 export const STYLE_RECORD_V2_SCHEMA_REV_V1 = 1;
 export const STYLE_RECORD_V2_SCHEMA_REV_V2 = 2;
+/** Schema rev 3 (M441): rev2 payload plus word 126 bit 20 background-clip:text. */
+export const STYLE_RECORD_V2_SCHEMA_REV_V3 = 3;
 export const STYLE_RECORD_V2_SUPPORTED_SCHEMA_REVS = Object.freeze([
   STYLE_RECORD_V2_SCHEMA_REV,
   STYLE_RECORD_V2_SCHEMA_REV_V1,
   STYLE_RECORD_V2_SCHEMA_REV_V2,
+  STYLE_RECORD_V2_SCHEMA_REV_V3,
 ]);
 export const STYLE_V2_REV0_RESERVED_WORDS = Object.freeze([120, 121, 122, 123, 124, 125, 126, 127]);
 export const STYLE_V2_REV1_RESERVED_WORDS = Object.freeze([126, 127]);
@@ -529,6 +544,18 @@ export const STYLE_V2_REV2_FLAG = Object.freeze({
   OUTLINE_WIDTH_PRESENT_SHIFT: 19,
   OUTLINE_WIDTH_PRESENT_BIT: 1 << 19,
   KNOWN_MASK: 0xfffff,
+});
+
+/**
+ * Schema rev 3 (M441) word 126 bit layout: the rev2 fields plus bit 20
+ * `backgroundClipText` (1 iff the node's own effective `background-clip` is
+ * the single keyword `text`). Bits 21..31 stay reserved zero.
+ */
+export const STYLE_V2_REV3_WORD = STYLE_V2_REV2_WORD;
+export const STYLE_V2_REV3_FLAG = Object.freeze({
+  BACKGROUND_CLIP_TEXT_SHIFT: 20,
+  BACKGROUND_CLIP_TEXT_BIT: 1 << 20,
+  KNOWN_MASK: 0x1fffff,
 });
 
 /**
@@ -1045,7 +1072,7 @@ function f32ValueFromBits(bits, field) {
 }
 
 /**
- * Strict StyleRecord v2 decoder supporting schema rev 0, rev 1 and rev 2.
+ * Strict StyleRecord v2 decoder supporting schema rev 0, rev 1, rev 2 and rev 3.
  *
  * Fail-closed rules:
  *   - `words` must be a Uint32Array of exactly STYLE_RECORD_V2_STRIDE_WORDS;
@@ -1060,13 +1087,16 @@ function f32ValueFromBits(bits, field) {
  *     mixBlendMode 0..16, isolation 0..1, outlineStyle 0..9, the
  *     textGradient presence bit must equal (word 127 != 0), and word 127 is
  *     bounded by `options.gradientRegistrySize` when given;
- *   - any schema rev other than 0, 1 or 2 is rejected;
+ *   - rev 3 keeps the exact rev2 payload rules and assigns word 126 bit 20
+ *     to `backgroundClipText` (bits 21..31 stay reserved zero, known mask
+ *     0x1fffff); rev2 still rejects bit 20;
+ *   - any schema rev other than 0, 1, 2 or 3 is rejected;
  *   - `options.expectedTransformPctFlags` (derived from the transforms side
  *     row by the caller) must equal word 125 (or 0 for rev0).
  *
  * @param {Uint32Array} words 128-word StyleRecord v2
  * @param {{ fontChainRegistrySize?: number, expectedTransformPctFlags?: number, gradientRegistrySize?: number }} [options]
- * @returns {Readonly<object>} decoded rev1/rev2 overlay view (zeroed for rev0)
+ * @returns {Readonly<object>} decoded rev1/rev2/rev3 overlay view (zeroed for rev0)
  */
 export function decodeStyleRecordV2Strict(words, options) {
   if (!(words instanceof Uint32Array)) {
@@ -1108,10 +1138,14 @@ export function decodeStyleRecordV2Strict(words, options) {
     });
   }
 
-  if (schemaRev !== STYLE_RECORD_V2_SCHEMA_REV_V1 && schemaRev !== STYLE_RECORD_V2_SCHEMA_REV_V2) {
+  if (
+    schemaRev !== STYLE_RECORD_V2_SCHEMA_REV_V1
+    && schemaRev !== STYLE_RECORD_V2_SCHEMA_REV_V2
+    && schemaRev !== STYLE_RECORD_V2_SCHEMA_REV_V3
+  ) {
     throw new StyleRecordV2DecodeError(
       'UnsupportedSchemaRev',
-      `unsupported schema rev ${schemaRev} (supported: 0, 1, 2)`,
+      `unsupported schema rev ${schemaRev} (supported: 0, 1, 2, 3)`,
       STYLE_V2_WORD.SCHEMA_REV,
       schemaRev,
     );
@@ -1137,7 +1171,16 @@ export function decodeStyleRecordV2Strict(words, options) {
     });
   }
 
-  const rev2 = decodeRev2Payload(words, opts);
+  if (schemaRev === STYLE_RECORD_V2_SCHEMA_REV_V3) {
+    const rev3 = decodeRev2Payload(words, opts, STYLE_V2_REV3_FLAG.KNOWN_MASK, 'rev3');
+    return Object.freeze({
+      schemaRev: STYLE_RECORD_V2_SCHEMA_REV_V3,
+      ...rev1,
+      ...rev3,
+    });
+  }
+
+  const rev2 = decodeRev2Payload(words, opts, STYLE_V2_REV2_FLAG.KNOWN_MASK, 'rev2');
   return Object.freeze({
     schemaRev: STYLE_RECORD_V2_SCHEMA_REV_V2,
     ...rev1,
@@ -1178,6 +1221,8 @@ const ZERO_REV2_PAYLOAD = Object.freeze({
   outlineStyle: 0,
   outlineStyleKeyword: null,
   outlineWidthPresent: false,
+  backgroundClipText: false,
+  backgroundClipKeyword: null,
 });
 
 function decodeRev1Payload(words, opts) {
@@ -1291,12 +1336,14 @@ function decodeRev1Payload(words, opts) {
   };
 }
 
-function decodeRev2Payload(words, opts) {
+function decodeRev2Payload(words, opts, knownMask, revLabel) {
+  const mask = knownMask === undefined ? STYLE_V2_REV2_FLAG.KNOWN_MASK : knownMask;
+  const label = revLabel === undefined ? 'rev2' : revLabel;
   const flags = words[STYLE_V2_REV2_WORD.EXTRAS_FLAGS] >>> 0;
-  if ((flags & ~STYLE_V2_REV2_FLAG.KNOWN_MASK) !== 0) {
+  if ((flags & ~mask) !== 0) {
     throw new StyleRecordV2DecodeError(
       'InvalidExtrasFlags',
-      `rev2 extrasFlags 0x${flags.toString(16)} at word ${STYLE_V2_REV2_WORD.EXTRAS_FLAGS} has bits outside mask 0x${STYLE_V2_REV2_FLAG.KNOWN_MASK.toString(16)}`,
+      `${label} extrasFlags 0x${flags.toString(16)} at word ${STYLE_V2_REV2_WORD.EXTRAS_FLAGS} has bits outside mask 0x${mask.toString(16)}`,
       STYLE_V2_REV2_WORD.EXTRAS_FLAGS,
       flags,
       'extrasFlags',
@@ -1337,6 +1384,7 @@ function decodeRev2Payload(words, opts) {
   const textGradientPresent = ((flags >>> STYLE_V2_REV2_FLAG.TEXT_GRADIENT_SHIFT) & 1) !== 0;
   const radiusPercent = (flags >>> STYLE_V2_REV2_FLAG.RADIUS_PERCENT_SHIFT) & STYLE_V2_REV2_FLAG.RADIUS_PERCENT_MASK;
   const outlineWidthPresent = ((flags >>> STYLE_V2_REV2_FLAG.OUTLINE_WIDTH_PRESENT_SHIFT) & 1) !== 0;
+  const backgroundClipText = ((flags >>> STYLE_V2_REV3_FLAG.BACKGROUND_CLIP_TEXT_SHIFT) & 1) !== 0;
   const textGradientRef = words[STYLE_V2_REV2_WORD.EXTRAS_REF] >>> 0;
   if (textGradientPresent !== (textGradientRef !== 0)) {
     throw new StyleRecordV2DecodeError(
@@ -1374,5 +1422,7 @@ function decodeRev2Payload(words, opts) {
     outlineStyle,
     outlineStyleKeyword: outlineStyle === 0 ? null : REV2_OUTLINE_STYLE_KEYWORDS[outlineStyle],
     outlineWidthPresent,
+    backgroundClipText,
+    backgroundClipKeyword: backgroundClipText ? 'text' : null,
   };
 }

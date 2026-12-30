@@ -11,6 +11,7 @@
 export const STYLE_SCHEMA_REV_V0 = 0;
 export const STYLE_SCHEMA_REV_V1 = 1;
 export const STYLE_SCHEMA_REV_V2 = 2;
+export const STYLE_SCHEMA_REV_V3 = 3;
 
 export const REV1_WORD = Object.freeze({
   DISPLAY_OVERRIDE: 120,
@@ -44,6 +45,13 @@ export const REV2_FLAG = Object.freeze({
   OUTLINE_STYLE_MASK: 0xf,
   OUTLINE_WIDTH_PRESENT_BIT: 1 << 19,
   KNOWN_MASK: 0xfffff,
+});
+
+/** M441 rev3 word 126 bit layout (rev2 fields + bit 20 backgroundClipText). */
+export const REV3_FLAG = Object.freeze({
+  BACKGROUND_CLIP_TEXT_SHIFT: 20,
+  BACKGROUND_CLIP_TEXT_BIT: 1 << 20,
+  KNOWN_MASK: 0x1fffff,
 });
 
 export const REV2_BLEND_KEYWORDS = Object.freeze([
@@ -210,13 +218,19 @@ export function validateStyleRecord(words, options = {}) {
       verticalAlign: Object.freeze({ unit: 0, unitName: 'none', valueBits: 0, value: 0 }),
       fontChainId: 0,
       transformPctFlags: 0,
+      backgroundClipText: false,
+      backgroundClipKeyword: null,
     });
   }
 
-  if (schemaRev !== STYLE_SCHEMA_REV_V1 && schemaRev !== STYLE_SCHEMA_REV_V2) {
+  if (
+    schemaRev !== STYLE_SCHEMA_REV_V1
+    && schemaRev !== STYLE_SCHEMA_REV_V2
+    && schemaRev !== STYLE_SCHEMA_REV_V3
+  ) {
     throw new Rev1ValidationError(
       'UnsupportedSchemaRev',
-      `unsupported schema rev ${schemaRev} (supported: 0, 1, 2)`,
+      `unsupported schema rev ${schemaRev} (supported: 0, 1, 2, 3)`,
       0,
       schemaRev,
     );
@@ -335,13 +349,20 @@ export function validateStyleRecord(words, options = {}) {
     transformPctFlags,
   };
   if (schemaRev === STYLE_SCHEMA_REV_V1) {
-    return Object.freeze({ schemaRev: STYLE_SCHEMA_REV_V1, ...rev1Overlay });
+    return Object.freeze({
+      schemaRev: STYLE_SCHEMA_REV_V1,
+      ...rev1Overlay,
+      backgroundClipText: false,
+      backgroundClipKeyword: null,
+    });
   }
+  const rev2OrRev3 = schemaRev === STYLE_SCHEMA_REV_V3;
+  const knownMask = rev2OrRev3 ? REV3_FLAG.KNOWN_MASK : REV2_FLAG.KNOWN_MASK;
   const flags = w(REV2_WORD.EXTRAS_FLAGS);
-  if ((flags & ~REV2_FLAG.KNOWN_MASK) !== 0) {
+  if ((flags & ~knownMask) !== 0) {
     throw new Rev1ValidationError(
       'InvalidExtrasFlags',
-      `rev2 extrasFlags 0x${flags.toString(16)} has bits outside mask 0x${REV2_FLAG.KNOWN_MASK.toString(16)}`,
+      `${rev2OrRev3 ? 'rev3' : 'rev2'} extrasFlags 0x${flags.toString(16)} has bits outside mask 0x${knownMask.toString(16)}`,
       REV2_WORD.EXTRAS_FLAGS,
       flags,
       'extrasFlags',
@@ -398,8 +419,9 @@ export function validateStyleRecord(words, options = {}) {
     );
   }
   const textDecorationBits = (flags >>> REV2_FLAG.TEXT_DECORATION_SHIFT) & REV2_FLAG.TEXT_DECORATION_MASK;
+  const backgroundClipText = rev2OrRev3 && (flags & REV3_FLAG.BACKGROUND_CLIP_TEXT_BIT) !== 0;
   return Object.freeze({
-    schemaRev: STYLE_SCHEMA_REV_V2,
+    schemaRev: rev2OrRev3 ? STYLE_SCHEMA_REV_V3 : STYLE_SCHEMA_REV_V2,
     ...rev1Overlay,
     extrasFlags: flags,
     mixBlendMode,
@@ -413,6 +435,8 @@ export function validateStyleRecord(words, options = {}) {
     outlineStyle,
     outlineStyleKeyword: outlineStyle === 0 ? null : REV2_OUTLINE_STYLE_KEYWORDS[outlineStyle],
     outlineWidthPresent: (flags & REV2_FLAG.OUTLINE_WIDTH_PRESENT_BIT) !== 0,
+    backgroundClipText,
+    backgroundClipKeyword: backgroundClipText ? 'text' : null,
   });
 }
 

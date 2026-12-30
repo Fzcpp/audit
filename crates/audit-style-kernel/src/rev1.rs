@@ -1,7 +1,7 @@
-//! StyleRecord v2 schema rev 1/2 (`M112`/`M369`): words 120..127 validation + helpers.
+//! StyleRecord v2 schema rev 1/2/3 (`M112`/`M369`/`M441`): words 120..127 validation + helpers.
 //!
 //! Mirrors the JS contract decoder `decodeStyleRecordV2Strict` in
-//! `src/air-contracts/style-record-v2.mjs` (M136/M369) and the layout kernel
+//! `src/air-contracts/style-record-v2.mjs` (M136/M369/M441) and the layout kernel
 //! `SIDE_DISPLAY_*` / `TRANSFORM_PCT_*` enum tables:
 //!
 //! | word | field | encoding |
@@ -12,8 +12,8 @@
 //! | 123 | verticalAlign value | f32 bits; must be 0 when unit is 0 |
 //! | 124 | fontChainId | u32, 0 unset (style kernel emits 0 placeholder) |
 //! | 125 | transformPctFlags | subset of `TRANSFORM_PCT_MASK` (bits 0..3) |
-//! | 126 | extrasFlags (rev2) | packed extras-only slots (see below) |
-//! | 127 | extrasRef (rev2) | textGradientRef, 1-based gradients row id |
+//! | 126 | extrasFlags (rev2/rev3) | packed extras-only slots (see below) |
+//! | 127 | extrasRef (rev2/rev3) | textGradientRef, 1-based gradients row id |
 //!
 //! rev 0 records must keep every word 120..127 zero; rev 1 records keep words
 //! 126..127 zero. rev 2 (M369 W3.5 S4b) reuses the exact rev1 payload in
@@ -25,9 +25,14 @@
 //!     outlineWidthPresent, bits 20..31 reserved zero;
 //!   - word 127 textGradientRef; bit 10 of word 126 must equal
 //!     (word 127 != 0).
-//! Any other schema rev is rejected. The decoder supports rev 0, rev 1 and
-//! rev 2 strictly (no silent rev0 payload with rev1/rev2 bits and no rev1/rev2
-//! payload with a rev0 header).
+//! rev 3 (M441) reuses the exact rev2 payload and assigns word 126 bit 20
+//! (`EXTRAS_BACKGROUND_CLIP_TEXT_BIT`) to the node's own effective
+//! `background-clip: text` single-keyword flag; bits 21..31 stay reserved
+//! zero (`EXTRAS_FLAGS_KNOWN_MASK_V3` = 0x1fffff). rev 2 records still reject
+//! bit 20 (`EXTRAS_FLAGS_KNOWN_MASK` = 0xfffff).
+//! Any other schema rev is rejected. The decoder supports rev 0, rev 1, rev 2
+//! and rev 3 strictly (no silent rev0 payload with rev1/rev2/rev3 bits and no
+//! rev1/rev2/rev3 payload with a rev0 header).
 
 use crate::contract::*;
 use crate::side_tables::TransformRow;
@@ -52,6 +57,9 @@ pub struct ValidatedRecord {
     pub radius_percent: u32,
     pub outline_style: u32,
     pub outline_width_present: bool,
+    /// Rev3 word 126 bit 20: own effective `background-clip` is the single
+    /// keyword `text` (false for rev0/rev1/rev2).
+    pub background_clip_text: bool,
 }
 
 /// Fail-closed validation error; `code()` strings match the JS contract
@@ -179,7 +187,7 @@ pub struct ValidateOptions {
     pub gradient_registry_size: Option<u32>,
 }
 
-/// Strictly validate a 128-word StyleRecord v2 against schema rev 0, 1 or 2.
+/// Strictly validate a 128-word StyleRecord v2 against schema rev 0, 1, 2 or 3.
 pub fn validate_style_record(
     words: &[u32; 128],
     options: &ValidateOptions,
@@ -202,7 +210,7 @@ pub fn validate_style_record(
         }
         return Ok(ValidatedRecord::default());
     }
-    if schema_rev != STYLE_SCHEMA_REV_1 && schema_rev != STYLE_SCHEMA_REV_2 {
+    if schema_rev != STYLE_SCHEMA_REV_1 && schema_rev != STYLE_SCHEMA_REV_2 && schema_rev != STYLE_SCHEMA_REV_3 {
         return Err(RecordValidationError::UnsupportedSchemaRev(schema_rev));
     }
     if schema_rev == STYLE_SCHEMA_REV_1 {
@@ -272,9 +280,14 @@ pub fn validate_style_record(
         transform_pct_flags,
         ..ValidatedRecord::default()
     };
-    if schema_rev == STYLE_SCHEMA_REV_2 {
+    if schema_rev == STYLE_SCHEMA_REV_2 || schema_rev == STYLE_SCHEMA_REV_3 {
         let flags = words[W_EXTRAS_FLAGS];
-        if (flags & !EXTRAS_FLAGS_KNOWN_MASK) != 0 {
+        let known_mask = if schema_rev == STYLE_SCHEMA_REV_3 {
+            EXTRAS_FLAGS_KNOWN_MASK_V3
+        } else {
+            EXTRAS_FLAGS_KNOWN_MASK
+        };
+        if (flags & !known_mask) != 0 {
             return Err(RecordValidationError::InvalidExtrasFlags {
                 word: W_EXTRAS_FLAGS,
                 value: flags,
@@ -326,6 +339,8 @@ pub fn validate_style_record(
         out.radius_percent = (flags >> EXTRAS_RADIUS_PERCENT_SHIFT) & EXTRAS_RADIUS_PERCENT_MASK;
         out.outline_style = outline_style;
         out.outline_width_present = (flags & EXTRAS_OUTLINE_WIDTH_PRESENT_BIT) != 0;
+        out.background_clip_text = schema_rev == STYLE_SCHEMA_REV_3
+            && (flags & EXTRAS_BACKGROUND_CLIP_TEXT_BIT) != 0;
     }
     Ok(out)
 }
@@ -582,7 +597,7 @@ mod tests {
     #[test]
     fn rev1_rejects_unsupported_rev_and_reserved_words() {
         let mut unsupported = rev1_words();
-        unsupported[W_SCHEMA_REV] = 3;
+        unsupported[W_SCHEMA_REV] = 4;
         assert_eq!(code(&unsupported, &ValidateOptions::default()), "UnsupportedSchemaRev");
         for word in [W_RESERVED_126, W_RESERVED_127] {
             let mut bad = rev1_words();
@@ -591,6 +606,60 @@ mod tests {
             assert_eq!(err.code(), "ReservedWordNonZero");
             assert_eq!(err.word(), Some(word));
         }
+    }
+
+    fn rev3_words() -> [u32; 128] {
+        let mut words = rev2_words();
+        words[W_SCHEMA_REV] = STYLE_SCHEMA_REV_3;
+        words[W_EXTRAS_FLAGS] |= EXTRAS_BACKGROUND_CLIP_TEXT_BIT;
+        words
+    }
+
+    #[test]
+    fn rev3_decodes_background_clip_text_and_keeps_rev2_fields() {
+        let words = rev3_words();
+        let out = validate_style_record(&words, &ValidateOptions::default()).unwrap();
+        assert_eq!(out.schema_rev, 3);
+        assert!(out.background_clip_text, "rev3 bit 20 decodes background-clip:text");
+        // Rev1 + rev2 payload words keep their exact decoding.
+        assert_eq!(out.display_override, SIDE_DISPLAY_TABLE_ROW);
+        assert_eq!(out.text_overflow, TEXT_OVERFLOW_ELLIPSIS);
+        assert_eq!(out.transform_pct_flags, TRANSFORM_PCT_TRANSLATE_X);
+        assert_eq!(out.mix_blend_mode, BLEND_CODE_MULTIPLY);
+        assert_eq!(out.isolation, ISOLATION_CODE_ISOLATE);
+        assert_eq!(out.text_decoration_bits, TEXT_DECORATION_UNDERLINE | TEXT_DECORATION_LINE_THROUGH);
+        assert!(out.selection_style);
+        assert_eq!(out.text_gradient_ref, 3);
+        assert_eq!(out.radius_percent, RADIUS_PERCENT_TOP_LEFT | RADIUS_PERCENT_BOTTOM_RIGHT);
+        assert_eq!(out.outline_style, OUTLINE_STYLE_SOLID);
+        assert!(out.outline_width_present);
+        // All-zero rev3 payload is valid with the clip bit clear.
+        let mut empty = [0u32; 128];
+        empty[W_SCHEMA_REV] = STYLE_SCHEMA_REV_3;
+        let out = validate_style_record(&empty, &ValidateOptions::default()).unwrap();
+        assert_eq!(out.schema_rev, 3);
+        assert!(!out.background_clip_text);
+        // rev2 records still reject bit 20; rev3 rejects bits 21..31.
+        let mut rev2_bit20 = rev2_words();
+        rev2_bit20[W_EXTRAS_FLAGS] |= EXTRAS_BACKGROUND_CLIP_TEXT_BIT;
+        let err = validate_style_record(&rev2_bit20, &ValidateOptions::default()).unwrap_err();
+        assert_eq!(err.code(), "InvalidExtrasFlags");
+        assert_eq!(err.word(), Some(W_EXTRAS_FLAGS));
+        for bit in 21..32u32 {
+            let mut bad = rev3_words();
+            bad[W_EXTRAS_FLAGS] |= 1 << bit;
+            let err = validate_style_record(&bad, &ValidateOptions::default()).unwrap_err();
+            assert_eq!(err.code(), "InvalidExtrasFlags", "rev3 bit {bit}");
+        }
+        // rev3 keeps the rev2 enum/ref cross-word rules.
+        let mut bad = rev3_words();
+        bad[W_EXTRAS_REF] = 0;
+        let err = validate_style_record(&bad, &ValidateOptions::default()).unwrap_err();
+        assert_eq!(err.code(), "ExtrasRefMismatch");
+        // rev 4+ stays unsupported.
+        let mut unsupported = rev3_words();
+        unsupported[W_SCHEMA_REV] = 4;
+        assert_eq!(code(&unsupported, &ValidateOptions::default()), "UnsupportedSchemaRev");
     }
 
     #[test]

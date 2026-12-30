@@ -175,7 +175,7 @@ test('M141 rev1 validation: strict rev0/rev1 negative matrix (mirrors M136 decod
     }, 'ReservedWordNonZero', {}, null);
   }
   // rev1-only rules
-  expectCode((words) => { words[0] = 3; }, 'UnsupportedSchemaRev');
+  expectCode((words) => { words[0] = 4; }, 'UnsupportedSchemaRev');
   expectCode((words) => { words[REV1_WORD.RESERVED_126] = 1; }, 'ReservedWordNonZero');
   expectCode((words) => { words[REV1_WORD.RESERVED_127] = 1; }, 'ReservedWordNonZero');
   expectCode((words) => { words[REV1_WORD.DISPLAY_OVERRIDE] = 22; }, 'InvalidEnum', {}, 'displayOverride');
@@ -287,5 +287,6 @@ test('M141 rev1 edge normalization: vertical-align/text-overflow/transform flags
 
 test('M141 tree encoder rejects invalid schemaRev values', () => {
   const root = doc([el('div', { className: 'x' })]);
-  assert.throws(() => encodeTree(root, { viewport: VIEWPORT, schemaRev: 3 }), /schemaRev must be 0, 1 or 2/);
+  assert.throws(() => encodeTree(root, { viewport: VIEWPORT, schemaRev: 4 }), /schemaRev must be 0, 1, 2 or 3/);
+  assert.throws(() => encodeTree(root, { viewport: VIEWPORT, schemaRev: -1 }), /schemaRev must be 0, 1, 2 or 3/);
 });

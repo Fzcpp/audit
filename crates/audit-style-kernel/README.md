@@ -1529,6 +1529,34 @@ node --test test/air-style/selector-parse-rust-parity.test.mjs test/air-vnode/qu
     the new style-kernel bytes (no behavior change); linking the selector
     exports into the unified core requires a future default-off `abi-v4`
     profile + `CAP_SELECTOR` per M357 survey §4/§9 S4.
+- M441 wasm artifacts (StyleRecord v2 schema rev 3, `background-clip: text` slot;
+  AST1 header `TREE_FLAG_SCHEMA_REV3 = 1 << 5`, word 0 = 3, word 126 bit 20
+  `EXTRAS_BACKGROUND_CLIP_TEXT`, rev3 known mask `0x1fffff`; rev0/rev1/rev2
+  rows stay byte-identical and keep failing `background-clip: text` closed;
+  all six profiles rebuilt in the same commit, +508 B each, export surfaces
+  unchanged, 0 imports, deterministic clean-target rebuild verified):
+  - `dist/audit_style_kernel.wasm`: 702,357 B, sha256
+    `8d9c5a21ddd725e2db651679a1a522f185d0a52bc21d3fd185b4d9f78eced810`
+    (default, 15 `air_style_*` / 18 exports).
+  - `dist-v3/audit_style_kernel.wasm`: 708,968 B, sha256
+    `27dc3da8b9a2644ded41e7d737171d3460df5c693ce1469b5cdbc70867a6100b`
+    (`--features abi-v3`, 17 / 20).
+  - `dist-content/audit_style_kernel.wasm`: 727,853 B, sha256
+    `8db555676725ec43114c6e3594c81ac78170f90e194727bbaa515424975506d0`
+    (`--features content-info`, 18 / 21).
+  - `dist-content-v3/audit_style_kernel.wasm`: 734,462 B, sha256
+    `f1afb4ac2a06733d096ba39a8235a9c76a3bcda3f68ee9012179356ce98b148d`
+    (`--features abi-v3,content-info`, 20 / 23).
+  - `dist-selector/audit_style_kernel.wasm`: 769,450 B, sha256
+    `06537abbfab36b04d4a2940461b9dba9eb1366e5311713a32b2d2228e987e4b1`
+    (`--features selector-parse`, 23 / 26).
+  - `dist-selector-query/audit_style_kernel.wasm`: 804,376 B, sha256
+    `0acb519ad0372e68597cb20673aa6f1ac3fd5fbc99bf105a5954fba3bf7f881a`
+    (`--features selector-query`, 28 / 31).
+  - Follow-ups (out of M441 scope, reported): unified `audit-core` dists embed
+    the pre-M441 style kernel; JS emit rev3 (`style-record-v2-emit.mjs`),
+    `render-plan-core.mjs` rev3 staging gate, render kernel rev3 decode and
+    the runtime normalizer rev3 bit 20 are separate slices.
 - `node --test test/air-kernel-bridge/style-kernel-bridge.test.mjs`: 29
   passed / 3 failed at M182 — the 3 out-of-scope failures still assert the
   pre-M182 SST1 v2 header/f64 side rows on the standalone wasm bytes and need

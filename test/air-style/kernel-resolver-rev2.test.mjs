@@ -1,18 +1,22 @@
 /**
- * M420 s3b-b2 kernel rev2 wiring: the style-kernel resolver facade emits
- * schema rev 2 (`STYLE_KERNEL_RESOLVER_SCHEMA_REV = 2`, AST1 header
- * `TREE_FLAG_SCHEMA_REV1 | TREE_FLAG_SCHEMA_REV2`) so the kernel carries the
- * extras-only declarations in StyleRecord v2 words 126/127 instead of failing
- * closed: `text-decoration`, `mix-blend-mode`, `isolation`, `outline*`,
- * percentage `border-radius`, `text-gradient` and `::selection` pseudo rows.
+ * M420 s3b-b2 kernel rev2 wiring + M441 rev3 negotiation: the style-kernel
+ * resolver facade prefers schema rev 3 (`STYLE_KERNEL_RESOLVER_SCHEMA_REV = 3`,
+ * AST1 header `TREE_FLAG_SCHEMA_REV1 | TREE_FLAG_SCHEMA_REV2 |
+ * TREE_FLAG_SCHEMA_REV3`) and negotiates down to rev 2 when the kernel binding
+ * rejects AST1 bit5. With the rebuilt standalone kernel it emits rev3 rows
+ * (rev2 extras payload words 126/127 plus word 126 bit 20 background-clip:text)
+ * so extras-only declarations and `background-clip: text` resolve instead of
+ * failing closed.
  *
  * Pins:
- *   - resolver report/constant schema rev 2 and full 128-word parity with the
- *     JS emitter (`emitStyleRecordV2ForNode`) for every extras-only field;
+ *   - resolver report/constant schema rev 3 (negotiated) and full 128-word
+ *     parity with the JS emitter (`emitStyleRecordV2ForNode`) for every
+ *     extras-only field except word 0 (kernel emits rev3, JS emitter still
+ *     emits rev2 until the JS emit slice lands);
  *   - extras-free rows stay byte-identical rev1 (word 0 = 1, words 126/127 = 0);
- *   - `::selection` resolves with the rev2 selectionStyle bit;
- *   - `background-clip: text` stays fail-closed (row error 2 UNSUPPORTED) in
- *     every schema rev (no rev2 slot).
+ *   - `::selection` resolves with the rev2 selectionStyle bit under rev3;
+ *   - `background-clip: text` resolves with word 126 bit 20 under rev3 and
+ *     stays fail-closed on rev0/rev1/rev2 kernel trees (air-style-kernel).
  */
 
 import test from 'node:test';
@@ -36,8 +40,10 @@ import {
 import {
   STYLE_RECORD_V2_SCHEMA_REV_V1,
   STYLE_RECORD_V2_SCHEMA_REV_V2,
+  STYLE_RECORD_V2_SCHEMA_REV_V3,
   STYLE_V2_REV2_FLAG,
   STYLE_V2_REV2_WORD,
+  STYLE_V2_REV3_FLAG,
   STYLE_V2_WORD,
   decodeStyleRecordV2Strict,
 } from '../../src/air-contracts/style-record-v2.mjs';
@@ -121,11 +127,11 @@ const EXTRAS_RULES = [
 
 const EXTRAS_CLASSES = ['all', 'deco', 'blend', 'iso', 'outline', 'radius', 'grad'];
 
-test('M420 resolver emits schema rev 2 and rev2 extras rows match the JS emitter', () => {
-  assert.equal(STYLE_KERNEL_RESOLVER_SCHEMA_REV, 2);
+test('M441 resolver negotiates schema rev 3 and rev3 rows match the JS emitter outside word 0', () => {
+  assert.equal(STYLE_KERNEL_RESOLVER_SCHEMA_REV, 3);
   const rulesBytes = apr1FromRules(EXTRAS_RULES);
   const facade = createStyleKernelResolver({ wasmBytes: wasmBytes(), precompiledRules: rulesBytes });
-  assert.equal(facade.report().schemaRev, 2);
+  assert.equal(facade.report().schemaRev, 3);
 
   const nodes = [...EXTRAS_CLASSES, 'plain'].map((className) => el('div', { className }));
   const sel = el('div', { className: 'sel' });
@@ -135,7 +141,7 @@ test('M420 resolver emits schema rev 2 and rev2 extras rows match the JS emitter
   const context = createStyleRecordV2EmitContext({ viewport: VIEWPORT });
   const result = facade.resolveTree(root, { viewport: VIEWPORT });
 
-  assert.equal(result.nodeErrors.length, 0, 'extras-only declarations no longer fail closed under rev2');
+  assert.equal(result.nodeErrors.length, 0, 'extras-only declarations no longer fail closed under rev3');
   assert.equal(result.stylesV2.size, nodes.length + 1);
   const sideTables = facade.getStyleRecordV2SideTables();
   const gradientCount = Array.isArray(sideTables.gradients) ? sideTables.gradients.length : 0;
@@ -145,20 +151,26 @@ test('M420 resolver emits schema rev 2 and rev2 extras rows match the JS emitter
     assert.ok(facadeRow instanceof Uint32Array, `${node.className}: row`);
     const jsRow = jsRowFor(jsResolver, node, context);
     assert.ok(jsRow instanceof Uint32Array, `${node.className}: JS row`);
-    assert.deepEqual(Array.from(facadeRow), Array.from(jsRow), `${node.className}: 128-word rev2 row parity`);
     const decoded = decodeStyleRecordV2Strict(facadeRow, { gradientRegistrySize: gradientCount });
     assert.equal(decoded.schemaRev, facadeRow[STYLE_V2_WORD.SCHEMA_REV]);
     if (EXTRAS_CLASSES.includes(node.className)) {
-      assert.equal(facadeRow[0], STYLE_RECORD_V2_SCHEMA_REV_V2, `${node.className}: extras row is rev2`);
+      assert.equal(facadeRow[0], STYLE_RECORD_V2_SCHEMA_REV_V3, `${node.className}: extras row is rev3`);
       assert.equal(
         facadeRow[STYLE_V2_REV2_WORD.EXTRAS_FLAGS] !== 0 || facadeRow[STYLE_V2_REV2_WORD.EXTRAS_REF] !== 0,
         true,
         `${node.className}: rev2 extras words carry the payload`,
       );
+      // Words 1..127 equal the JS emitter row (rev2); word 0 is rev3 vs rev2
+      // until the JS emit rev3 slice lands.
+      assert.equal(jsRow[0], STYLE_RECORD_V2_SCHEMA_REV_V2, `${node.className}: JS emitter still rev2`);
+      for (let word = 1; word < 128; word += 1) {
+        assert.equal(facadeRow[word], jsRow[word], `${node.className}: word ${word} parity with JS emitter`);
+      }
     } else {
       assert.equal(facadeRow[0], STYLE_RECORD_V2_SCHEMA_REV_V1, `${node.className}: extras-free row stays rev1`);
       assert.equal(facadeRow[STYLE_V2_REV2_WORD.EXTRAS_FLAGS], 0);
       assert.equal(facadeRow[STYLE_V2_REV2_WORD.EXTRAS_REF], 0);
+      assert.deepEqual(Array.from(facadeRow), Array.from(jsRow), `${node.className}: rev1 row parity`);
     }
   }
 
@@ -191,49 +203,58 @@ test('M420 resolver emits schema rev 2 and rev2 extras rows match the JS emitter
   assert.equal((byClass.get('grad')[STYLE_V2_REV2_WORD.EXTRAS_FLAGS] & STYLE_V2_REV2_FLAG.TEXT_GRADIENT_BIT) !== 0, true);
 });
 
-test('M420 ::selection pseudo row resolves under rev2 with the selectionStyle bit', () => {
+test('M420 ::selection pseudo row resolves with the selectionStyle bit under negotiated rev3', () => {
   const rulesBytes = apr1FromRules(EXTRAS_RULES);
   const facade = createStyleKernelResolver({ wasmBytes: wasmBytes(), precompiledRules: rulesBytes });
   assert.deepEqual(facade.pseudoElementNames, ['::selection']);
   const sel = el('div', { className: 'sel' });
   const root = doc([sel]);
   const result = facade.resolveTree(root, { viewport: VIEWPORT });
-  assert.equal(result.nodeErrors.length, 0, '::selection resolves under rev2');
+  assert.equal(result.nodeErrors.length, 0, '::selection resolves under rev3');
   const row = facade.getStyleRecordV2(sel, '::selection');
   assert.ok(row instanceof Uint32Array, '::selection row present');
-  assert.equal(row[0], STYLE_RECORD_V2_SCHEMA_REV_V2);
+  assert.equal(row[0], STYLE_RECORD_V2_SCHEMA_REV_V3);
   assert.equal((row[STYLE_V2_REV2_WORD.EXTRAS_FLAGS] & STYLE_V2_REV2_FLAG.SELECTION_STYLE_BIT) !== 0, true);
   assert.equal(facade.getStyleRecordV2Error(sel, '::selection'), null);
   const decoded = decodeStyleRecordV2Strict(row, {
     gradientRegistrySize: facade.getStyleRecordV2SideTables().gradients.length,
   });
   assert.equal(decoded.selectionStyle, true);
+  assert.equal(decoded.backgroundClipText, false);
   // Selection colors ride the normal paint words: red text / yellow background.
   assert.equal(row[93], 0x3f800000, 'selection color R = 1');
   assert.equal(row[89], 0x3f800000, 'selection background R = 1');
 
-  // Full-row parity with the JS emitter pseudo row.
+  // Row parity with the JS emitter pseudo row outside word 0 (rev3 vs rev2).
   const jsResolver = jsResolverFor(rulesBytes);
   jsResolver.resolveTree(root, { viewport: VIEWPORT });
   const context = createStyleRecordV2EmitContext({ viewport: VIEWPORT });
   const jsRow = jsRowFor(jsResolver, sel, context, '::selection');
-  assert.deepEqual(Array.from(row), Array.from(jsRow), '::selection rev2 row parity with JS emitter');
+  assert.equal(jsRow[0], STYLE_RECORD_V2_SCHEMA_REV_V2);
+  for (let word = 1; word < 128; word += 1) {
+    assert.equal(row[word], jsRow[word], `::selection word ${word} parity with JS emitter`);
+  }
 });
 
-test('M420 background-clip:text stays fail-closed in rev2 (no extras slot)', () => {
+test('M441 background-clip:text resolves under negotiated rev3 with word 126 bit 20', () => {
   const facade = makeFacade([{ selector: '.clip', declarations: { 'background-clip': 'text' } }]);
   const clip = el('div', { className: 'clip' });
   const root = doc([clip]);
-  assert.throws(
-    () => facade.resolveTree(root, { viewport: VIEWPORT }),
-    (err) => err && err.code === STYLE_KERNEL_RESOLVER_ERROR.NODE_UNSUPPORTED,
-    'background-clip:text throws NODE_UNSUPPORTED by default',
-  );
-  const soft = facade.resolveTree(root, { viewport: VIEWPORT, allowNodeErrors: true });
-  assert.equal(soft.stylesV2.get(clip), null, 'background-clip:text maps to a null row');
-  const error = facade.getStyleRecordV2Error(clip);
-  assert.ok(error, 'typed row error exposed');
-  assert.equal(error.code, 2);
-  assert.equal(error.name, 'UNSUPPORTED');
-  assert.equal(error.errorCode, STYLE_KERNEL_RESOLVER_ERROR.NODE_UNSUPPORTED);
+  assert.equal(facade.report().schemaRev, 3, 'standalone kernel negotiates rev3');
+  const result = facade.resolveTree(root, { viewport: VIEWPORT });
+  assert.equal(result.nodeErrors.length, 0, 'background-clip:text resolves under rev3');
+  const row = facade.getStyleRecordV2(clip);
+  assert.ok(row instanceof Uint32Array, 'clip row present');
+  assert.equal(row[0], STYLE_RECORD_V2_SCHEMA_REV_V3);
+  assert.equal((row[STYLE_V2_REV2_WORD.EXTRAS_FLAGS] & STYLE_V2_REV3_FLAG.BACKGROUND_CLIP_TEXT_BIT) !== 0, true);
+  assert.equal(facade.getStyleRecordV2Error(clip), null);
+  const decoded = decodeStyleRecordV2Strict(row);
+  assert.equal(decoded.backgroundClipText, true);
+  assert.equal(decoded.backgroundClipKeyword, 'text');
+  assert.equal(facade.getComputedBox(clip).backgroundClip, 'text');
+  // Non-clip nodes keep the computed box shape without backgroundClip.
+  const plainFacade = makeFacade([{ selector: '.plain', declarations: { color: '#112233' } }]);
+  const plain = el('div', { className: 'plain' });
+  plainFacade.resolveTree(doc([plain]), { viewport: VIEWPORT });
+  assert.equal('backgroundClip' in plainFacade.getComputedBox(plain), false);
 });

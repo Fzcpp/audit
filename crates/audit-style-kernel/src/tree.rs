@@ -12,7 +12,8 @@
 //!       schema rev 1 words 120..125; bit1 clear keeps rev0 records
 //!       byte-identical to the pre-rev1 emitter; bit4 = emit schema rev 2
 //!       (rev1 words 120..125 + extras pack words 126/127, M369; wins over
-//!       bit1); bit2 = four f64 safe-area
+//!       bit1); bit5 = emit schema rev 3 (rev2 payload plus word 126 bit 20
+//!       background-clip:text, M441; wins over bit4 and bit1); bit2 = four f64 safe-area
 //!       insets (top, right, bottom, left) follow the flags word before the
 //!       nodes; bit2 clear keeps the pre-M236 byte layout and defaults the
 //!       insets to 0; bit3 = media-context + global pseudo-state block, see
@@ -80,13 +81,18 @@ pub const TREE_FLAG_MEDIA_CONTEXT: u32 = 1 << 3;
 /// 126/127. Clear keeps the pre-M369 byte layout (bit1 -> rev1, neither ->
 /// rev0); when both bit1 and bit4 are set, bit4 wins (schema rev 2).
 pub const TREE_FLAG_SCHEMA_REV2: u32 = 1 << 4;
+/// Header `flags` bit5: emit StyleRecord v2 schema rev 3 (M441): the rev2
+/// payload words 120..127 plus the `background-clip: text` flag in word 126
+/// bit 20. Wins over bit4 and bit1 (schema rev 3); clear keeps rev2/rev1/rev0.
+pub const TREE_FLAG_SCHEMA_REV3: u32 = 1 << 5;
 /// All header flag bits known to this decoder; any other bit fails closed
 /// with `TREE_ERR_BAD_FLAG`.
 pub const TREE_FLAG_KNOWN_MASK: u32 = TREE_FLAG_UA_DEFAULTS
     | TREE_FLAG_SCHEMA_REV1
     | TREE_FLAG_SAFE_AREA_INSETS
     | TREE_FLAG_MEDIA_CONTEXT
-    | TREE_FLAG_SCHEMA_REV2;
+    | TREE_FLAG_SCHEMA_REV2
+    | TREE_FLAG_SCHEMA_REV3;
 
 /// Wire codes of the `pointer` / `any-pointer` media-context word.
 pub const MEDIA_POINTER_UNSET: u32 = 0;
@@ -233,7 +239,8 @@ pub struct Tree {
     pub default_font_size: f64,
     pub ua_defaults: bool,
     /// Emitted StyleRecord schema rev (0 default, 1 when
-    /// `TREE_FLAG_SCHEMA_REV1` is set in the AST1 header flags).
+    /// `TREE_FLAG_SCHEMA_REV1` is set in the AST1 header flags; 2 for
+    /// `TREE_FLAG_SCHEMA_REV2`; 3 for `TREE_FLAG_SCHEMA_REV3`).
     pub schema_rev: u32,
     /// Safe-area insets in the fixed `[top, right, bottom, left]` order
     /// (M236). Zero when the header flag bit is clear; non-negative finite
@@ -523,7 +530,9 @@ pub fn decode_tree(bytes: &[u8]) -> Result<Tree, u32> {
         viewport_h,
         default_font_size,
         ua_defaults: (flags & TREE_FLAG_UA_DEFAULTS) != 0,
-        schema_rev: if (flags & TREE_FLAG_SCHEMA_REV2) != 0 {
+        schema_rev: if (flags & TREE_FLAG_SCHEMA_REV3) != 0 {
+            3
+        } else if (flags & TREE_FLAG_SCHEMA_REV2) != 0 {
             2
         } else if (flags & TREE_FLAG_SCHEMA_REV1) != 0 {
             1
@@ -888,6 +897,24 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(rev2_both.schema_rev, 2, "bit4 wins over bit1");
+        let rev3 = decode_tree(&encode_tree_with_flags_for_test(
+            10.0,
+            10.0,
+            16.0,
+            TREE_FLAG_UA_DEFAULTS | TREE_FLAG_SCHEMA_REV3,
+            &nodes,
+        ))
+        .unwrap();
+        assert_eq!(rev3.schema_rev, 3);
+        let rev3_all = decode_tree(&encode_tree_with_flags_for_test(
+            10.0,
+            10.0,
+            16.0,
+            TREE_FLAG_UA_DEFAULTS | TREE_FLAG_SCHEMA_REV1 | TREE_FLAG_SCHEMA_REV2 | TREE_FLAG_SCHEMA_REV3,
+            &nodes,
+        ))
+        .unwrap();
+        assert_eq!(rev3_all.schema_rev, 3, "bit5 wins over bit4 and bit1");
     }
 
     #[test]
@@ -1103,13 +1130,14 @@ mod tests {
             1000.0,
             800.0,
             16.0,
-            TREE_FLAG_UA_DEFAULTS | (1 << 5),
+            TREE_FLAG_UA_DEFAULTS | (1 << 6),
             &nodes,
         );
         assert_eq!(decode_tree(&unknown_flag).unwrap_err(), TREE_ERR_BAD_FLAG);
         assert_eq!(TREE_FLAG_MEDIA_CONTEXT, 1 << 3);
         assert_eq!(TREE_FLAG_SCHEMA_REV2, 1 << 4);
-        assert_eq!(TREE_FLAG_KNOWN_MASK & !(0x1f), 0);
+        assert_eq!(TREE_FLAG_SCHEMA_REV3, 1 << 5);
+        assert_eq!(TREE_FLAG_KNOWN_MASK & !(0x3f), 0);
     }
 
     #[test]
