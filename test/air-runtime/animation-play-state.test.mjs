@@ -1,15 +1,50 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 
 import { evaluateTimingFunction } from '../../src/air-style/values.mjs';
+import { loadCoreWasm } from '../../src/air-kernel-core/core-loader.mjs';
+import { createAnimKernelAdapter } from '../../src/air-runtime/anim-kernel-adapter.mjs';
 import {
   buildRenderPlan,
+  getAnimKernelAdapter,
   sampleAnimatedStyle,
+  setAnimKernelAdapter,
 } from '../../src/air-runtime/render-plan.mjs';
 import { createAirRuntime } from '../../src/air-runtime/runtime.mjs';
+import { StyleResolver } from '../../src/air-style/resolver.mjs';
 
 function close(actual, expected, eps = 1e-6, msg) {
   assert.ok(Math.abs(actual - expected) <= eps, msg || `expected ${actual} ~= ${expected}`);
+}
+
+const VP = { width: 400, height: 300 };
+const CORE_WASM_PATH = new URL('../../crates/audit-core/dist-v3/audit_core.wasm', import.meta.url);
+let cachedCore = null;
+let cachedAnimAdapter = null;
+function realAdapter() {
+  if (cachedAnimAdapter === null) {
+    if (cachedCore === null) cachedCore = loadCoreWasm({ wasmBytes: readFileSync(CORE_WASM_PATH), abi: 3 });
+    cachedAnimAdapter = createAnimKernelAdapter({ core: cachedCore });
+  }
+  return cachedAnimAdapter;
+}
+function resolverSampling(resolver, res) {
+  return {
+    styleRecordV2Of: (node, pseudo) => resolver.getStyleRecordV2(node, pseudo),
+    styleRecordV2SideTables: res.sideTablesV2,
+    keyframesOf: (name) => resolver.getKeyframes(name),
+    animKernel: realAdapter(),
+  };
+}
+function makeResolver(rules, frames) {
+  const resolver = new StyleResolver();
+  resolver.setRules(rules);
+  if (frames !== undefined && frames !== null) {
+    const entries = frames instanceof Map ? [...frames.entries()] : Object.entries(frames);
+    resolver.setKeyframes(entries.map(([name, list]) => ({ name, frames: list })));
+  }
+  return resolver;
 }
 
 const FADE_FRAMES = [
@@ -277,8 +312,9 @@ test('M655 steps: jump-start first jump applies at t=0, jump-end stays at the st
 });
 
 function makeScene(styleOverrides = {}) {
-  const child = { nodeId: 2, tagName: 'DIV', childNodes: [] };
-  const root = { nodeId: 1, tagName: 'DIV', childNodes: [child] };
+  const child = { nodeId: 2, tagName: 'DIV', className: 'child', childNodes: [], parentNode: null };
+  const root = { nodeId: 1, tagName: 'DIV', className: 'root', childNodes: [child], parentNode: null };
+  child.parentNode = root;
   const rects = new Map([
     [root, { x: 0, y: 0, width: 100, height: 80 }],
     [child, { x: 10, y: 10, width: 40, height: 20 }],
@@ -301,18 +337,37 @@ function boxItemsFor(plan, nodeId) {
 
 test('M655 buildRenderPlan: paused freezes element and pseudo opacity across clocks', () => {
   const scene = makeScene({ animation: 'fade 2s linear paused' });
+  const resolver = makeResolver([
+    { selector: '.root', declarations: { 'background-color': 'rgb(255, 0, 0)' } },
+    {
+      selector: '.child',
+      declarations: { 'background-color': 'rgb(0, 0, 255)', opacity: '1', animation: 'fade 2s linear paused' },
+    },
+    {
+      selector: '.child::before',
+      declarations: {
+        content: '""',
+        'background-color': 'rgb(0, 255, 0)',
+        opacity: '1',
+        animation: 'fade 2s linear paused',
+      },
+    },
+  ], FRAMES_BY_NAME);
+  const res = resolver.resolveTree(scene.root, { viewport: VP });
+  resolver.resolvePseudo(scene.child, '::before', { viewport: VP });
+  const sampling = resolverSampling(resolver, res);
   const early = buildRenderPlan({
     root: scene.root,
     styleOf: scene.styleOf,
     layoutOf: scene.layoutOf,
-    keyframesOf: FRAMES_BY_NAME,
+    ...sampling,
     animationTimeMs: 1000,
   });
   const late = buildRenderPlan({
     root: scene.root,
     styleOf: scene.styleOf,
     layoutOf: scene.layoutOf,
-    keyframesOf: FRAMES_BY_NAME,
+    ...sampling,
     animationTimeMs: 5000,
   });
   close(boxItemsFor(early, 2)[0].opacity, 0, 1e-9, 'paused element frozen at the origin');
@@ -321,7 +376,7 @@ test('M655 buildRenderPlan: paused freezes element and pseudo opacity across clo
     root: scene.root,
     styleOf: scene.styleOf,
     layoutOf: scene.layoutOf,
-    keyframesOf: FRAMES_BY_NAME,
+    ...sampling,
     animationTimeMs: 1500,
     pseudoElements: new Map([[scene.child, [{
       pseudo: '::before',
@@ -337,40 +392,50 @@ test('M655 buildRenderPlan: paused freezes element and pseudo opacity across clo
 });
 
 test('M655 runtime: paused animation stays frozen end to end across frames', () => {
-  const child = { nodeId: 2, tagName: 'DIV', childNodes: [] };
-  const root = { nodeId: 1, tagName: 'DIV', childNodes: [child] };
-  const styles = new Map([
-    [root, { bgColor: [1, 0, 0, 1] }],
-    [child, { bgColor: [0, 0, 1, 1], opacity: 1, animation: 'fade 2s linear paused' }],
-  ]);
+  const child = { nodeId: 2, tagName: 'DIV', className: 'child', childNodes: [], parentNode: null };
+  const root = { nodeId: 1, tagName: 'DIV', className: 'root', childNodes: [child], parentNode: null };
+  child.parentNode = root;
+  const resolver = makeResolver([
+    { selector: '.root', declarations: { 'background-color': 'rgb(255, 0, 0)' } },
+    {
+      selector: '.child',
+      declarations: { 'background-color': 'rgb(0, 0, 255)', opacity: '1', animation: 'fade 2s linear paused' },
+    },
+  ], FRAMES_BY_NAME);
   const boxes = new Map([
     [root, { x: 0, y: 0, width: 100, height: 80 }],
     [child, { x: 10, y: 10, width: 40, height: 20 }],
   ]);
   const drawn = [];
-  const runtime = createAirRuntime({
-    styleResolver: { styleOf: (node) => styles.get(node) || null },
-    layoutEngine: { layoutTree: () => ({ layoutOf: (node) => boxes.get(node) || null }) },
-    keyframesOf: FRAMES_BY_NAME,
-    renderer: {
-      drawPlan(plan) {
-        drawn.push(plan);
-        return { drawCalls: 1, textureUploads: 0 };
+  const previousAdapter = getAnimKernelAdapter();
+  setAnimKernelAdapter(realAdapter());
+  try {
+    const runtime = createAirRuntime({
+      styleResolver: resolver,
+      layoutEngine: { layoutTree: () => ({ layoutOf: (node) => boxes.get(node) || null }) },
+      keyframesOf: FRAMES_BY_NAME,
+      renderer: {
+        drawPlan(plan) {
+          drawn.push(plan);
+          return { drawCalls: 1, textureUploads: 0 };
+        },
       },
-    },
-  });
-  runtime.init({ root });
-  const first = runtime.renderFrame(500);
-  assert.equal(first.rendered, true);
-  close(drawn[drawn.length - 1].items.find((item) => item.nodeId === 2).opacity, 0, 1e-9);
-  runtime.handleDirty(child);
-  const second = runtime.renderFrame(1500);
-  assert.equal(second.rendered, true);
-  close(
-    drawn[drawn.length - 1].items.find((item) => item.nodeId === 2).opacity,
-    0,
-    1e-9,
-    'paused opacity does not advance between frames (teeth: dropping the freeze reddens this)',
-  );
-  runtime.stop();
+    });
+    runtime.init({ root });
+    const first = runtime.renderFrame(500);
+    assert.equal(first.rendered, true);
+    close(drawn[drawn.length - 1].items.find((item) => item.nodeId === 2).opacity, 0, 1e-9);
+    runtime.handleDirty(child);
+    const second = runtime.renderFrame(1500);
+    assert.equal(second.rendered, true);
+    close(
+      drawn[drawn.length - 1].items.find((item) => item.nodeId === 2).opacity,
+      0,
+      1e-9,
+      'paused opacity does not advance between frames (teeth: dropping the freeze reddens this)',
+    );
+    runtime.stop();
+  } finally {
+    setAnimKernelAdapter(previousAdapter);
+  }
 });

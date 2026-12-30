@@ -1,7 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 
 import { BORDER_STYLE, VISIBILITY } from '../../src/air-contracts/index.mjs';
+import { loadCoreWasm } from '../../src/air-kernel-core/core-loader.mjs';
+import { createAnimKernelAdapter } from '../../src/air-runtime/anim-kernel-adapter.mjs';
 import {
   AIR_PLAN_TRANSITION_META,
   INSTANCE_FLAGS,
@@ -11,6 +14,7 @@ import {
   sampleAnimatedStyle,
 } from '../../src/air-runtime/render-plan.mjs';
 import { createAirRuntime } from '../../src/air-runtime/runtime.mjs';
+import { StyleResolver } from '../../src/air-style/resolver.mjs';
 import { evaluateTimingFunction } from '../../src/air-style/values.mjs';
 
 function close(actual, expected, eps = 1e-6, msg) {
@@ -26,6 +30,35 @@ function closeArray(actual, expected, eps = 1e-6, msg) {
   for (let i = 0; i < expected.length; i += 1) {
     close(actual[i], expected[i], eps, msg ? `${msg} [${i}]` : `index ${i}: ${actual[i]} ~= ${expected[i]}`);
   }
+}
+
+const VP = { width: 100, height: 100 };
+const CORE_WASM_PATH = new URL('../../crates/audit-core/dist-v3/audit_core.wasm', import.meta.url);
+let cachedCore = null;
+let cachedAnimAdapter = null;
+function realAdapter() {
+  if (cachedAnimAdapter === null) {
+    if (cachedCore === null) cachedCore = loadCoreWasm({ wasmBytes: readFileSync(CORE_WASM_PATH), abi: 3 });
+    cachedAnimAdapter = createAnimKernelAdapter({ core: cachedCore });
+  }
+  return cachedAnimAdapter;
+}
+function resolverSampling(resolver, res) {
+  return {
+    styleRecordV2Of: (node, pseudo) => resolver.getStyleRecordV2(node, pseudo),
+    styleRecordV2SideTables: res.sideTablesV2,
+    keyframesOf: (name) => resolver.getKeyframes(name),
+    animKernel: realAdapter(),
+  };
+}
+function makeResolver(rules, frames) {
+  const resolver = new StyleResolver();
+  resolver.setRules(rules);
+  if (frames !== undefined && frames !== null) {
+    const entries = frames instanceof Map ? [...frames.entries()] : Object.entries(frames);
+    resolver.setKeyframes(entries.map(([name, list]) => ({ name, frames: list })));
+  }
+  return resolver;
 }
 
 function rect(x, y, w, h = w) {
@@ -522,20 +555,25 @@ test('M699 transition over animation: running transition overrides the animation
     animation: 'a 1s linear',
     transition: 'opacity 1s linear',
   });
+  scene.node.className = 'anim';
+  const resolver = makeResolver([
+    { selector: '.anim', declarations: { animation: 'a 1s linear' } },
+  ], { a: pair({ opacity: 0.3 }, { opacity: 0.3 }) });
+  const res = resolver.resolveTree(scene.root, { viewport: VP });
+  const sampling = resolverSampling(resolver, res);
   const registry = createTransitionRegistry();
-  const keyframes = { a: pair({ opacity: 0.3 }, { opacity: 0.3 }) };
   const build = (t) => buildRenderPlan({
     root: scene.root,
     styleOf: (n) => (n === scene.node ? scene.current.style : { bgColor: [1, 1, 1, 1] }),
     layoutOf: () => rect(0, 0, 50),
-    viewport: { width: 100, height: 100 },
-    keyframesOf: keyframes,
+    viewport: VP,
+    ...sampling,
     animationTimeMs: t,
     transitionRegistry: registry,
     transitionTimeMs: t,
   });
   const base = build(100);
-  close(scene.itemOf(base).opacity, 0.3, 1e-9, 'animation drives baseline (no transition change yet)');
+  close(scene.itemOf(base).opacity, 0.3, 1e-6, 'animation drives baseline (no transition change yet)');
   scene.current.style = {
     bgColor: [1, 0, 0, 1],
     opacity: 0.2,
@@ -608,10 +646,39 @@ test('M699 F10 two-pass currentColor under buildRenderPlan isolates animated col
   const nodeRed = el(2);
   const nodeBlue = el(3);
   const root = el(1, [nodeRed, nodeBlue]);
+  nodeRed.className = 'red';
+  nodeBlue.className = 'green';
+  nodeRed.parentNode = root;
+  nodeBlue.parentNode = root;
   const frames = {
     c: pair({ color: 'currentColor' }, { color: 'rgb(0, 0, 255)' }),
     b: pair({ 'border-color': 'currentColor' }, { 'border-color': 'currentColor' }),
   };
+  const resolver = makeResolver([
+    {
+      selector: '.red',
+      declarations: {
+        color: 'rgb(255, 0, 0)',
+        'border-color': 'rgb(0, 0, 0)',
+        'border-width': '2px',
+        'border-style': 'solid',
+        'background-color': 'rgba(0, 0, 0, 0)',
+        animation: 'c 1s linear, b 1s linear',
+      },
+    },
+    {
+      selector: '.green',
+      declarations: {
+        color: 'rgb(0, 255, 0)',
+        'border-color': 'rgb(0, 0, 0)',
+        'border-width': '2px',
+        'border-style': 'solid',
+        'background-color': 'rgba(0, 0, 0, 0)',
+        animation: 'c 1s linear, b 1s linear',
+      },
+    },
+  ], frames);
+  const res = resolver.resolveTree(root, { viewport: VP });
   const base = { borderColor: [0, 0, 0, 1], borderWidth: 2, borderStyle: BORDER_STYLE.SOLID, bgColor: [0, 0, 0, 0], animation: 'c 1s linear, b 1s linear' };
   const styleOf = (n) => {
     if (n === nodeRed) return { ...base, color: [1, 0, 0, 1] };
@@ -622,8 +689,8 @@ test('M699 F10 two-pass currentColor under buildRenderPlan isolates animated col
     root,
     styleOf,
     layoutOf: () => rect(0, 0, 50),
-    viewport: { width: 100, height: 100 },
-    keyframesOf: frames,
+    viewport: VP,
+    ...resolverSampling(resolver, res),
     animationTimeMs: 500,
   });
   const borderRed = plan.items.find((i) => i.nodeId === 2 && i.role === 'border');
