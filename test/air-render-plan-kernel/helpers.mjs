@@ -1267,6 +1267,16 @@ export function runKernelTables(kernel, viewport, tables, options = {}) {
     const [resPtr] = stageTables(kernel, [options.resourcesWords]);
     statuses.resources = e.air_render_set_resources(handle, resPtr, options.resourcesWords.length / 16);
   }
+  if (options.context) {
+    if (typeof e.air_render_set_context !== 'function') {
+      throw new Error('kernel wasm does not export air_render_set_context (abi-v6 feature off)');
+    }
+    statuses.context = e.air_render_set_context(
+      handle,
+      options.context.rootFontSize ?? 16,
+      options.context.maxGradientRepeatTiles ?? 512,
+    );
+  }
   statuses.build = e.air_render_build(handle);
   const itemCount = e.air_render_item_count(handle);
   const instanceCount = e.air_render_instance_count(handle);
@@ -1392,6 +1402,18 @@ export function runKernelTables(kernel, viewport, tables, options = {}) {
       filterFunctions = new Float32Array(e.memory.buffer, p, filterFunctionCount * filterFunctionStride).slice();
     }
   }
+  // M378 abi-v6 background-layer info table (present only under abi-v6).
+  let bgLayerInfoCount = 0;
+  let bgLayerInfo = new Float32Array(0);
+  let bgLayerInfoStride = 0;
+  if (typeof e.air_render_bg_layer_info_count === 'function') {
+    bgLayerInfoCount = e.air_render_bg_layer_info_count(handle);
+    bgLayerInfoStride = e.air_render_bg_layer_info_stride_floats();
+    if (bgLayerInfoCount > 0) {
+      const p = e.air_render_bg_layer_info_ptr(handle);
+      bgLayerInfo = new Float32Array(e.memory.buffer, p, bgLayerInfoCount * bgLayerInfoStride).slice();
+    }
+  }
   // M335 abi-v5 S2d image-item descriptor table (present only under abi-v5).
   let imageItemCount = 0;
   let imageItems = new Float32Array(0);
@@ -1409,6 +1431,9 @@ export function runKernelTables(kernel, viewport, tables, options = {}) {
     statuses,
     protocolError,
     status: statuses.build,
+    bgLayerInfoCount,
+    bgLayerInfo,
+    bgLayerInfoStride,
     imageItemCount,
     imageItems,
     imageItemStride,
@@ -1688,6 +1713,8 @@ export function buildReference(scene) {
     ...(scene.resourceMap && Object.keys(scene.resourceMap).length > 0 ? { resourceMap: scene.resourceMap } : {}),
     ...(typeof scene.svgResourceOf === 'function' ? { svgResourceOf: scene.svgResourceOf } : {}),
     ...(scene.pseudoElements ? { pseudoElements: scene.pseudoElements } : {}),
+    ...(scene.rootFontSize !== undefined ? { rootFontSize: scene.rootFontSize } : {}),
+    ...(scene.maxGradientRepeatTiles !== undefined ? { maxGradientRepeatTiles: scene.maxGradientRepeatTiles } : {}),
   });
   const packed = packRenderPlan(plan);
   const grouped = groupInstances(packed.buffer, packed.instanceCount);

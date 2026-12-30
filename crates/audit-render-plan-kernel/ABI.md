@@ -78,6 +78,17 @@ return early before side-ref / run resolution. `display:none` still prunes
 first after decode validation — see "Visibility hidden / collapse (M346
 KG-vis)" at the end of this document.
 
+M378 (2026-12-30) adds the default-off Cargo feature `abi-v6 = ["abi-v5"]`
+with the S2f conic / repeating tiled-clipped / unit-context slice on top of
+the `abi-v5` line (77 functions / 80 exports with `abi-v6` on; the 43/46,
+52/55, 55/58, 68/71 and 73/76 lower-profile surfaces stay unchanged):
+conic gradients emit `KIND_CONIC_GRAD` (10) items, repeating backgroundLayers
+tiled / clipped branches are implemented (features 19 / 22 / 23 retired),
+layer stop lengths resolve em / rem / vw / vh through `air_render_set_context`
+plus the element font size / viewport, and the background-layer info table
+(`air_render_bg_layer_info_*`, stride 12 f32) reports per-item mirror
+metadata — see "ABI v6" at the end of this document.
+
 ## Reference JS parity targets
 
 All parity checks compare against the live JS implementation:
@@ -2947,3 +2958,204 @@ SideRef word) and the hidden-element mixed-row rejection. `core_embed` export
 counts are unchanged (43/52/55/68/73 functions, 46/55/58/71/76 exports), so
 `crates/audit-core` is not touched by this mission (the core rebuild that
 embeds this kernel into `dist-v2` / `dist-v3` is a follow-up).
+
+## ABI v6 — S2f conic / repeating tiled-clipped / unit context (Cargo feature `abi-v6`, M378)
+
+M378 (2026-12-30) adds the default-off Cargo feature `abi-v6 = ["abi-v5"]`
+on top of the `abi-v5` S2d line: the S2f kernel slice (conic gradients,
+repeating tiled / clipped backgroundLayers branches, gradient unit / context
+resolution, background-layer info output table). Lower-profile surfaces and
+behavior stay unchanged: 43/46 (default), 52/55 (`abi-v2`), 55/58 (`abi-v3`),
+68/71 (`abi-v4`), 73/76 (`abi-v5`); `air_render_abi_version()` stays 3. With
+`abi-v6` on the namespace adds 4 exports (77 functions / 80 exports).
+Item row stride stays 72 f32; item words 70/71 stay untouched.
+
+### New exports (4)
+
+- `air_render_set_context(handle: u32, root_font_size: f32, max_gradient_repeat_tiles: u32) -> u32`
+  — stages the build-wide gradient context. `root_font_size` is CSS px and
+  must be finite and `>= 0` (NaN / infinite / negative fails closed with
+  `STATUS_INVALID_ARGUMENT` and leaves the previous context untouched);
+  `max_gradient_repeat_tiles = 0` restores the default 512, values above 4096
+  clamp to 4096 (JS `normalizeRepeatTileLimit`). Invalid handle returns
+  `STATUS_INVALID_HANDLE`. Session defaults: `root_font_size = 16`
+  (`DEFAULT_ROOT_FONT_SIZE`), `max_gradient_repeat_tiles = 512`
+  (`DEFAULT_GRADIENT_REPEAT_MAX_TILES`). The element font size comes from
+  style words 75/76 (`DecodedStyle::font_size`, default 16) and the viewport
+  from `air_render_set_viewport`.
+- `air_render_bg_layer_info_count(handle: u32) -> u32`,
+  `air_render_bg_layer_info_ptr(handle: u32) -> *const f32`,
+  `air_render_bg_layer_info_stride_floats() -> u32` (= 12) — the
+  background-layer info output table, one row per emitted backgroundLayers
+  gradient item in item order (cleared on failed builds; valid until the next
+  mutating call).
+
+### Background-layer info table (stride 12 f32)
+
+`[itemIndex, nodeId, layerIndex, layerCount, paintCode, repeatCode,
+fallbackCode, tileIndex, tileCount, pseudoCode, layerTypeCode, 0]`
+
+- `paintCode`: 1 single, 2 tiles, 3 fallback, 4 scaled (JS mirror `paint`).
+- `repeatCode`: 0 none (non-repeating), 1 single (`inBoxOrdered` repeating
+  single item), 2 clipped, 3 tiles, 4 fallback, 5 scaled (JS mirror
+  `gradientRepeat`).
+- `fallbackCode`: 0 none, 1 length-stop-unresolved, 2 zero-period,
+  3 cycle-phase, 4 angled-repeating, 5 rounded-corners, 6 tile-budget (JS
+  mirror `gradientFallback`).
+- `tileIndex` / `tileCount`: tiled repeating items (0/0 for single items).
+- `pseudoCode`: 0 non-pseudo, 1 `::before`, 2 `::after`.
+- `layerTypeCode`: 1 gradient (url / image layers keep reporting through the
+  abi-v5 image-item table).
+
+`layerIndex` is the 0-based CSS layer index (0 = topmost / first listed);
+items are emitted in reverse layer order (last listed layer first), so rows
+appear in item order with descending `layerIndex` for multi-layer rows.
+
+### Conic gradients (UST1 gradient kinds 3 / 6 -> item kind 10 `CONIC_GRAD`)
+
+Conic rows resolve on the backgroundLayers path and emit one `KIND_CONIC_GRAD`
+(10) item with role 4 (`gradient`), `extra = [fromAngleDeg, centerX_px,
+centerY_px, 0]`, `uvRect = [stopBase, stopCount, 0, 0]` (radial slot
+discipline), `flags = 0`, box radii, and the single-layer aux handle
+(`numericHandle(style.gradRef)`) or -1 for multi-layer rows.
+
+- `fromAngleDeg`: authored `from` angle in degrees, raw (negative preserved);
+  `0` when the row angle is unset. Non-deg / non-unset angle units fail closed
+  feature 7.
+- Center: `center_x` / `center_y` UST1 lengths resolved against the box axis:
+  unset -> 50% of axis; percent(2) -> `v/100 * axis`; px(1) -> `v`; em(3) ->
+  `v * fontSize`; rem(4) -> `v * rootFontSize`; vw(5) / vh(6) ->
+  `v/100 * viewport`; ch(9) -> `v * 0.5 * fontSize`; linear(8) ->
+  `v/100 * axis + pxTerm`; autoKeyword(7) -> feature 7; unknown units ->
+  protocol `gradient-row-invalid`. Non-zero shape / sizeKind / sizeX / sizeY
+  on a conic row fails closed feature 7.
+- Stops: only `%` positions (unit 2) fold to fractions; every length unit
+  (px / em / rem / vw / vh / linear / ch) stays an omitted position, matching
+  JS `conicStopOffset`; then the non-repeating `resolveGradientStopOffsets`
+  fixup applies (omitted runs interpolated, forward clamp, clamped to
+  `[0, 1]`), matching the JS M974 runtime item (`conicPlanItemFromLinear`
+  reads the normalized item stops, not `fixupConicStops`).
+- Repeating-conic (kind 6) uses the M974 approximation: `repeating` cleared,
+  one single sweep (`flags = 0`).
+- The legacy word 108 `GRAD_REF` path keeps its behavior: a conic row there
+  still fails closed feature 1.
+
+### Repeating tiled / clipped layers (features 22 / 23 retired)
+
+Repeating backgroundLayers rows mirror JS `normalizeLayerGradient` +
+`emitPreparedGradientLayer` branch order:
+
+1. `length_unresolved` (ch / linear stop length or unusable px scale) ->
+   single fallback item `flags = 8` (`fallbackCode = 1`).
+2. `!(period > 0)` -> zero-period fallback (`flags = 8`, `fallbackCode = 2`).
+3. `inBoxOrdered` (first >= -1e-9, last <= 1+1e-9, period >= 1-1e-9) -> single
+   repeating item `flags = 8`; stops clamped to `[0, 1]` unless exact 0..1
+   (`repeatCode = 1`).
+4. `period >= 1 - 1e-9` -> clipped cycle window (`sliceCycleWindow` port:
+   authored cycle order, endpoint colors at the CSS cycle phase, float32-ulp
+   join nudge): one item `flags = 0`, `repeatCode = 2`.
+5. radial (period < 1): cycle-relative stops `(offset - pFirst) / period`
+   snapped at 1e-9, geometry `rx/ry * period` (min 0.0001), `flags = 8`;
+   `|pFirst| > 1e-9` -> cycle-phase fallback (`fallbackCode = 3`), else
+   scaled (`paintCode = 4`, `repeatCode = 5`).
+6. linear (period < 1): non-axis-aligned angle -> angled-repeating fallback
+   (`fallbackCode = 4`); positive box radius -> rounded-corners fallback
+   (`fallbackCode = 5`); otherwise `planRepeatingGradientTiles` port (head
+   partial tile for phase-in-cycle, full period tiles, remainder tile; budget
+   = `max_gradient_repeat_tiles`, over budget -> tile-budget fallback
+   `fallbackCode = 6`). Per-tile stops = `sliceCycleWindow`, or the shared
+   cycle-relative `fullStops` when `cycleAligned`. Tile items: kind 2
+   `LINEAR_GRAD`, rect = tile rect, screen = tile - scroll, radius zero,
+   `auxHandle = -1`, `flags = 0`, `extra = [angle, stopBase, stopCount, 0]`.
+
+### Unit / context resolution (layer stop lengths)
+
+`normalizeLayerGradient` stop units: percent(2) -> `v/100`; px(1) -> `v`;
+em(3) -> `v * fontSize`; rem(4) -> `v * rootFontSize`; vw(5) / vh(6) ->
+`v/100 * viewport`; unset(0) -> omitted; ch(9) and linear(8) -> unresolved
+(JS `resolveGradientLengthPx` returns null; the v2 row decoder falls back to
+the extras resolver which also yields null) -> `length_unresolved = true` and
+an omitted offset (repeating -> single length-stop-unresolved fallback
+`flags = 8`; non-repeating -> omitted position interpolated by the fixup);
+autoKeyword(7) -> feature 7; unknown units -> protocol
+`gradient-row-invalid`. Resolved px lengths scale by `1 / linearGradientLineLength(angle, w, h)`
+(linear) or `1 / radialGeometryOf(...).rx` (radial) exactly like the abi-v2
+slice. The legacy word 108 path is unchanged.
+
+### Export surface / embedding under `abi-v6`
+
+`core_embed::EXPORT_FUNCTION_COUNT` = 77, `WASM_EXPORT_COUNT` = 80,
+`EXPORT_FUNCTION_NAMES` / `export_symbols()` include the 4 new names sorted;
+cfg splits are 43/46 (default), 52/55 (`abi-v2` only), 55/58 (`abi-v3`
+without `abi-v4`), 68/71 (`abi-v4` without `abi-v5`), 73/76 (`abi-v5`
+without `abi-v6`), 77/80 (`abi-v6`). `crates/audit-core` is NOT touched by
+M378; the core profile wiring (enabling `audit-render-plan-kernel/abi-v6` in
+a core abi-v4 profile and updating the pinned export tables) is a follow-up
+rebuild.
+
+### Build / test (M378)
+
+```bash
+cargo test --offline --locked --manifest-path crates/audit-render-plan-kernel/Cargo.toml
+cargo test --offline --locked --features abi-v2 --manifest-path crates/audit-render-plan-kernel/Cargo.toml
+cargo test --offline --locked --features abi-v3 --manifest-path crates/audit-render-plan-kernel/Cargo.toml
+cargo test --offline --locked --features abi-v4 --manifest-path crates/audit-render-plan-kernel/Cargo.toml
+cargo test --offline --locked --features abi-v5 --manifest-path crates/audit-render-plan-kernel/Cargo.toml
+cargo test --offline --locked --features abi-v6 --manifest-path crates/audit-render-plan-kernel/Cargo.toml
+cargo build --offline --locked --release --target wasm32-unknown-unknown --features abi-v6 \
+  --manifest-path crates/audit-render-plan-kernel/Cargo.toml
+mkdir -p out/abi-v6 && cp crates/audit-render-plan-kernel/target/wasm32-unknown-unknown/release/audit_render_plan_kernel.wasm out/abi-v6/
+node --test test/air-render-plan-kernel/*.test.mjs
+```
+
+M378 coverage: Rust `tests/abi_v6.rs` (13 tests): export surface / stride
+probes; `air_render_set_context` validation and defaults; conic kind 10 item
+shape / grad table / flags / aux; repeating-conic kind 6 single sweep; conic
+center unit matrix (unset / percent / px / em / rem / vw / vh / ch / linear)
+and angle / shape / autoKeyword / legacy word 108 negatives; repeating tiled
+linear vectors (`red 20% blue 60%` 3 tiles, px 10/50 4 tiles, `-20%/30%` join
+nudge, `90%/130%` 4 tiles); clipped `50%/150%`; fallbacks (tile budget 2,
+angled, zero-period, rounded corners, radial cycle-phase, length-unresolved);
+layer stop unit matrix (em / rem / vw / vh resolved, ch / linear unresolved);
+multi-layer order / aux handle / bg-layer-info rows and clear-on-fail; conic
+instance packing (aParams kind 10, aExtra, aUVRect, batch kind 10); direct
+`s2f::plan_repeating_gradient_tiles` / `s2f::slice_cycle_window` vectors.
+M369 rev2 test-debt updates in `tests/fuzz_property.rs`, `tests/plan_slice.rs`,
+`tests/handoff.rs` (rev2 accepted under `abi-v3` with valid extras; rev2
+reserved bits / textGradient mismatch / rev >= 3 still fail closed).
+JS `test/air-render-plan-kernel/abi-v6-s2f.test.mjs` (9 tests, skips unless
+`out/abi-v6/audit_render_plan_kernel.wasm` is built): 77/80 export surface +
+stride 12; conic parity vs JS `applyBackgroundGeometryToPlan`; conic center
+units and repeating-conic; repeating tiled / clipped / fallback parity via
+`assertParity`; em/rem/vw/vh stop parity and ch unresolved; retired-feature /
+legacy word 108 / context-validation negatives; conic instance packing
+parity. `helpers.mjs` gains `options.context` staging in `runKernelTables`,
+`bgLayerInfo*` result decoding and `rootFontSize` / `maxGradientRepeatTiles`
+forwarding in `buildReference`.
+
+Run results at M378 commit time: `cargo test` default profile all suites pass;
+`abi-v2` / `abi-v3` / `abi-v4` / `abi-v5` / `abi-v6` pass all suites except
+the pre-existing stale `abi_v2.rs` `js_encoded_ust1_fixture_decodes_and_resolves`
+pin (documented at M243/M297/M335/M346); `abi_v6.rs` 13/13. `node --test
+test/air-render-plan-kernel/*.test.mjs`: 134 tests / 90 pass / 43 feature-on
+artifact skips / only the pre-existing stale `abi-v2.test.mjs` UST1 fixture
+pin failing.
+
+### Provenance (M378, 2026-12-30)
+
+Committed feature-off `dist/audit_render_plan_kernel.wasm` rebuilt from this
+tree: **165,900 B**, sha256
+`f3288340069da56c3cf8c1ce2a16b12103742c9a63634f29ffebfd63ba32bd1d`, 0 imports,
+46 exports (43 functions + `memory` / `__data_end` / `__heap_base`); two fresh
+`CARGO_TARGET_DIR` offline `--locked` release rebuilds were byte-identical
+(same sha256). The pre-M378 committed artifact was 165,900 B, sha256
+`55eb42490083ecb4998b962d5101765d066b405d86787d8ec494b8f8013703f6`; the
+rebuilt bytes differ in 77 bytes of function indices (the
+`emit_gradient_item -> usize` return and the abi-v6 cfg-gated code shift
+indices) with identical size / exports / behavior. Size / sha are provenance
+only — no exact pin is asserted by tests (M429 policy). The `abi-v6`
+feature-on artifact built for the JS suite (not committed, no new wasm dist
+added): **377,829 B**, 0 imports, 80 exports (77 functions), sha256
+`ddaaf0685ee5701fc06e51fe05cd48798ec67514421cd181b6a4b56a40284e9a`, built with
+`--offline --locked --release --target wasm32-unknown-unknown --features
+abi-v6` from this tree.

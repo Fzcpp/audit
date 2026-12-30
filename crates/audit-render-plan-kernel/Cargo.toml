@@ -17,6 +17,7 @@ abi-v2 = ["dep:audit-ust1"]
 abi-v3 = ["abi-v2"]
 abi-v4 = ["abi-v3"]
 abi-v5 = ["abi-v4"]
+abi-v6 = ["abi-v5"]
 
 [dependencies]
 audit-arena = { path = "../audit-arena" }

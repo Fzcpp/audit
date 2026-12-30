@@ -369,8 +369,16 @@ fn export_surface_and_stride_probes() {
         wasm_abi::air_render_image_item_stride_floats() as usize,
         IMAGE_ITEM_STRIDE_FLOATS
     );
-    assert_eq!(kernel::core_embed::EXPORT_FUNCTION_COUNT, 73);
-    assert_eq!(kernel::core_embed::WASM_EXPORT_COUNT, 76);
+    #[cfg(not(feature = "abi-v6"))]
+    {
+        assert_eq!(kernel::core_embed::EXPORT_FUNCTION_COUNT, 73);
+        assert_eq!(kernel::core_embed::WASM_EXPORT_COUNT, 76);
+    }
+    #[cfg(feature = "abi-v6")]
+    {
+        assert_eq!(kernel::core_embed::EXPORT_FUNCTION_COUNT, 77);
+        assert_eq!(kernel::core_embed::WASM_EXPORT_COUNT, 80);
+    }
     for name in [
         "air_render_set_resources",
         "air_render_resource_stride_u32",

@@ -12,8 +12,10 @@ use crate::plan::{build_plan, write_item_matrix_row, write_item_row, PlanError, 
 use crate::plan::{build_plan_with_side, write_item_matrix_row, write_item_row, PlanError, PlanInput, SideTableView, Viewport};
 #[cfg(all(feature = "abi-v4", not(feature = "abi-v5")))]
 use crate::plan::{build_plan_v4, write_item_matrix_row, write_item_row, PlanError, PlanInput, SideTableView, V4Input, Viewport};
-#[cfg(feature = "abi-v5")]
+#[cfg(all(feature = "abi-v5", not(feature = "abi-v6")))]
 use crate::plan::{build_plan_v5, write_item_matrix_row, write_item_row, PlanError, PlanInput, SideTableView, V4Input, V5Input, Viewport};
+#[cfg(feature = "abi-v6")]
+use crate::plan::{build_plan_v6, write_item_matrix_row, write_item_row, PlanError, PlanInput, SideTableView, V4Input, V5Input, V6Input, Viewport};
 #[cfg(feature = "abi-v2")]
 use crate::side_tables::{decode_side_tables, SideTableSet};
 use crate::{
@@ -120,6 +122,18 @@ pub struct RenderSession {
     /// 12 f32 words) of the last successful build (feature `abi-v5`).
     #[cfg(feature = "abi-v5")]
     pub image_items: Vec<f32>,
+    /// Build-wide root font size staged by `air_render_set_context` (feature
+    /// `abi-v6`); default 16 px (JS `DEFAULT_ROOT_FONT_SIZE`).
+    #[cfg(feature = "abi-v6")]
+    pub root_font_size: f32,
+    /// Repeating-gradient tile budget staged by `air_render_set_context`
+    /// (feature `abi-v6`); default 512, clamped 1..=4096.
+    #[cfg(feature = "abi-v6")]
+    pub max_gradient_repeat_tiles: u32,
+    /// Background-layer info rows (stride `s2f::BG_LAYER_INFO_STRIDE_FLOATS`
+    /// = 12 f32 words) of the last successful build (feature `abi-v6`).
+    #[cfg(feature = "abi-v6")]
+    pub bg_layer_info: Vec<f32>,
 }
 
 impl Default for RenderSession {
@@ -192,6 +206,12 @@ impl RenderSession {
             resources: Vec::new(),
             #[cfg(feature = "abi-v5")]
             image_items: Vec::new(),
+            #[cfg(feature = "abi-v6")]
+            root_font_size: crate::s2f::DEFAULT_ROOT_FONT_SIZE as f32,
+            #[cfg(feature = "abi-v6")]
+            max_gradient_repeat_tiles: crate::s2f::DEFAULT_MAX_GRADIENT_REPEAT_TILES,
+            #[cfg(feature = "abi-v6")]
+            bg_layer_info: Vec::new(),
         }
     }
 
@@ -321,6 +341,27 @@ impl RenderSession {
         }
     }
 
+    /// Stage the build-wide gradient context (feature `abi-v6`):
+    /// `root_font_size` (CSS px; finite and `>= 0`, otherwise
+    /// `STATUS_INVALID_ARGUMENT` with the previous context untouched) and
+    /// `max_gradient_repeat_tiles` (`0` restores the default 512; values
+    /// above 4096 clamp to 4096). The element font size comes from the style
+    /// row and the viewport from `air_render_set_viewport`.
+    #[cfg(feature = "abi-v6")]
+    pub fn set_context(&mut self, root_font_size: f32, max_gradient_repeat_tiles: u32) -> u32 {
+        if !root_font_size.is_finite() || root_font_size < 0.0 {
+            return STATUS_INVALID_ARGUMENT;
+        }
+        let tiles = if max_gradient_repeat_tiles == 0 {
+            crate::s2f::DEFAULT_MAX_GRADIENT_REPEAT_TILES
+        } else {
+            max_gradient_repeat_tiles.min(crate::s2f::MAX_GRADIENT_REPEAT_TILES)
+        };
+        self.root_font_size = root_font_size;
+        self.max_gradient_repeat_tiles = tiles;
+        STATUS_OK
+    }
+
     /// Stage per-node-row `[blendCode, isolationCode]` blend rows (feature
     /// `abi-v4`). `rows` must hold `node_count` pairs (or be empty to clear);
     /// a mismatched row count fails closed with `blend-row-count-invalid`,
@@ -405,6 +446,10 @@ impl RenderSession {
         {
             self.image_items.clear();
         }
+        #[cfg(feature = "abi-v6")]
+        {
+            self.bg_layer_info.clear();
+        }
         self.last_status = status;
         self.unsupported_feature = feature;
         self.unsupported_node = node;
@@ -446,7 +491,7 @@ impl RenderSession {
             };
             build_plan_v4(&input, side_view.as_ref(), Some(&v4))
         };
-        #[cfg(feature = "abi-v5")]
+        #[cfg(all(feature = "abi-v5", not(feature = "abi-v6")))]
         let build_result = {
             let side_view = self.side_tables.as_ref().map(|tables| SideTableView {
                 ust1: tables,
@@ -460,6 +505,25 @@ impl RenderSession {
                 resources: &self.resources,
             };
             build_plan_v5(&input, side_view.as_ref(), Some(&v4), Some(&v5))
+        };
+        #[cfg(feature = "abi-v6")]
+        let build_result = {
+            let side_view = self.side_tables.as_ref().map(|tables| SideTableView {
+                ust1: tables,
+                use_ust1_gradients: !self.legacy_gradients_set,
+                use_ust1_transforms: !self.legacy_transforms_set,
+            });
+            let v4 = V4Input {
+                blend_rows: &self.blend_rows,
+            };
+            let v5 = V5Input {
+                resources: &self.resources,
+            };
+            let v6 = V6Input {
+                root_font_size: self.root_font_size as f64,
+                max_gradient_repeat_tiles: self.max_gradient_repeat_tiles,
+            };
+            build_plan_v6(&input, side_view.as_ref(), Some(&v4), Some(&v5), Some(&v6))
         };
         #[cfg(all(feature = "abi-v2", not(feature = "abi-v4")))]
         let build_result = {
@@ -497,6 +561,8 @@ impl RenderSession {
         let filter_functions = output.filter_functions;
         #[cfg(feature = "abi-v5")]
         let image_items = output.image_items;
+        #[cfg(feature = "abi-v6")]
+        let bg_layer_info = output.bg_layer_info;
         let items = output.items;
 
         let mut item_table: Vec<f32> = Vec::with_capacity(items.len() * ITEM_STRIDE_FLOATS);
@@ -561,6 +627,10 @@ impl RenderSession {
         #[cfg(feature = "abi-v5")]
         {
             self.image_items = image_items;
+        }
+        #[cfg(feature = "abi-v6")]
+        {
+            self.bg_layer_info = bg_layer_info;
         }
         self.plan_version = self.plan_version.wrapping_add(1);
         self.last_status = STATUS_OK;
