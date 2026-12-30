@@ -32,11 +32,9 @@ import {
 import { createFontCoreAdapter } from '../../air-font/font-core-adapter.mjs';
 import { WX_ENTRY_AUDIT_CORE_WASM_PATHS } from './wx-entry.mjs';
 import {
-  AUDIT_CORE_FONT_EXPORTS,
   WASM_EXPORT_PROFILES,
   cleanPackageWasmPath,
   loadWxCoreWasm,
-  selectCoreNamespaceExports,
   validateWasmExports,
   verifyCoreWasmAbi,
 } from './wx-wasm-loader.mjs';
@@ -459,28 +457,16 @@ export async function createWxFontShaper(options = {}) {
 
   // M232/M256 P1: enforce the core-level ABI v3 / capability contract on BOTH
   // paths (preloaded coreExports and loadWxCoreWasm — idempotent for the
-  // loader path). Previously the preloaded branch only ran export-name
-  // validation and relied on the canonical adapter's own probe, which pins
-  // v1 and is skipped once the fs_* namespace projection is passed instead.
+  // loader path).
   verifyCoreWasmAbi(wasmExports, 'wx-air-font-core');
 
   let shaper;
-  // The canonical font-core adapter still pins its optional unified-core
-  // probe to v1, so it consumes the validated fs_* namespace projection
-  // (15 fs_* functions + shared memory); the core-probe surface stays on the
-  // wx loader/verifyCoreWasmAbi above, never re-litigated with a v1 pin here.
-  let fontNamespaceExports;
+  // The canonical font-core adapter consumes the full validated ABI v3 core
+  // exports table directly: it re-probes air_core_abi_version /
+  // air_core_capabilities itself (abi 3, caps 0x1ffe, font namespace bit) and
+  // reads the fs_* namespace + shared memory from the same exports table.
   try {
-    fontNamespaceExports = selectCoreNamespaceExports(wasmExports, AUDIT_CORE_FONT_EXPORTS, 'wx-font-namespace');
-  } catch (e) {
-    throw new WxAirFontError(
-      `createWxFontShaper: failed to project the font namespace from the unified core exports: ${errorMessage(e)}`,
-      WX_AIR_FONT_ERROR_CODES.SHAPER_INVALID,
-      { phase: 'shaper-wrap', path: cleanPath, cause: e },
-    );
-  }
-  try {
-    const adapter = createFontCoreAdapter({ fontExports: fontNamespaceExports });
+    const adapter = createFontCoreAdapter({ fontExports: wasmExports });
     shaper = createFontShaper({ ...fontShaperOptions, adapter });
   } catch (e) {
     throw new WxAirFontError(
@@ -552,7 +538,6 @@ export async function createWxFontShaper(options = {}) {
     shaper,
     fontMetricsProvider,
     wasmExports,
-    fontNamespaceExports,
     profile: WASM_EXPORT_PROFILES[profileName].profile,
     path: typeof rawObj.path === 'string' ? rawObj.path : (rawObj.corePath || cleanPath),
     mode: typeof rawObj.mode === 'string' ? rawObj.mode : null,

@@ -207,10 +207,11 @@ test('happy path: real loadWxCoreWasm + mock WXWebAssembly bridge yields genuine
   assert.equal(typeof result.shaper.getAdvance, 'function');
   assert.equal(typeof result.shaper.getKern, 'function');
   assert.equal(typeof result.shaper.getMetrics, 'function');
-  assert.equal(result.shaper.adapter.mode, 'standalone', 'canonical adapter wraps the projected fs_* namespace (core probes stay on the wx loader)');
-  assert.equal(result.shaper.exports, result.fontNamespaceExports);
-  assert.equal(result.shaper.adapter.exports, result.fontNamespaceExports);
-  assert.equal(Object.keys(result.fontNamespaceExports).length, 16, '15 fs_* functions + memory');
+  assert.equal(result.shaper.adapter.mode, 'unified-core', 'canonical adapter consumes the full validated ABI v3 core exports directly');
+  assert.equal(result.shaper.adapter.coreAbiVersion, 3);
+  assert.equal(result.shaper.adapter.capabilities, 0x1ffe);
+  assert.equal(result.shaper.exports, result.wasmExports);
+  assert.equal(result.shaper.adapter.exports, result.wasmExports);
   assert.equal(result.wasmExports.air_core_abi_version(), 3);
   assert.equal(result.wasmExports.air_core_capabilities(), 0x1ffe);
 
@@ -554,7 +555,8 @@ test('module hygiene: zero node imports, no eval/Function, no second font pipeli
   assert.ok(raw.includes('loadWxCoreWasm'), 'must load the unified core through loadWxCoreWasm');
   assert.ok(raw.includes('instantiateWxWasmFn'), 'must keep the instantiateWxWasmFn injection seam');
   assert.ok(raw.includes('validateWasmExports'), 'must validate wasm exports');
-  assert.ok(raw.includes('selectCoreNamespaceExports'), 'must project the fs_* namespace for the canonical adapter');
+  assert.equal(raw.includes('selectCoreNamespaceExports'), false, 'must not project the fs_* namespace; the canonical adapter consumes the full v3 core exports');
+  assert.equal(raw.includes('fontNamespaceExports'), false, 'no projected font namespace surface');
 });
 
 

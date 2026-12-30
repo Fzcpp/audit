@@ -832,6 +832,8 @@ test('hygiene: wx-air-boot source is pure ESM, LF-only, zero legacy-chain tokens
     '../../air-web-boot/layout.mjs',
   ]);
   assert.equal(/\bimport\s*\(/.test(source), false, 'no dynamic import');
+  assert.equal(source.includes('selectCoreNamespaceExports'), false, 'must not project the layout namespace; assembly receives the full v3 core exports');
+  assert.equal(source.includes('AUDIT_CORE_LAYOUT_EXPORTS'), false, 'no layout namespace projection list');
 });
 
 // ---------------------------------------------------------------------------
@@ -864,6 +866,19 @@ test('options.html boots on one VirtualDocument with real AirFontShaper/provider
     // (shared exports -> createWxFontShaper({ coreExports })) and layout.
     assert.equal(boot.shaper instanceof AirFontShaper, true);
     assert.equal(boot.assembly.shaper, boot.shaper);
+    // M265: full validated v3 core exports go straight to the canonical
+    // adapters (no namespace projections); both re-probe the core contract.
+    assert.equal(boot.shaper.adapter.mode, 'unified-core');
+    assert.equal(boot.shaper.adapter.coreAbiVersion, 3);
+    assert.equal(boot.shaper.adapter.capabilities, 0x1ffe);
+    const layoutCaps = boot.assembly.layoutEngine.getCapabilities();
+    assert.equal(layoutCaps.wasm.available, true);
+    assert.equal(layoutCaps.wasm.injected, true);
+    assert.deepEqual(layoutCaps.wasm.missingExports, []);
+    assert.ok(layoutCaps.wasm.exports.includes('air_core_abi_version'), 'layout engine binding carries the full core exports');
+    assert.ok(layoutCaps.wasm.exports.includes('air_core_capabilities'));
+    assert.ok(layoutCaps.wasm.exports.includes('fs_parse_face'));
+    assert.ok(layoutCaps.wasm.exports.includes('air_layout_set_tree'));
     assert.equal(boot.assembly.fontEngine.metricsProvider, boot.fontMetricsProvider);
     assert.deepEqual(mock.state.wasmCalls, [WX_AIR_CORE_WASM_PACKAGE_PATH]);
     assert.equal(boot.coreWasm.profile, 'audit-core');
