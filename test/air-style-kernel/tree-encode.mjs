@@ -99,6 +99,10 @@ export const TREE_FLAG_MEDIA_CONTEXT = 1 << 3;
 // (rev1 payload words 120..125 + extras pack words 126/127). Mirrors
 // `TREE_FLAG_SCHEMA_REV2` in crates/audit-style-kernel/src/tree.rs.
 export const TREE_FLAG_SCHEMA_REV2 = 1 << 4;
+// M441: header flag bit5 opts into StyleRecord v2 schema rev 3 (rev2 payload
+// plus word 126 bit 20 background-clip:text). Mirrors
+// `TREE_FLAG_SCHEMA_REV3` in crates/audit-style-kernel/src/tree.rs.
+export const TREE_FLAG_SCHEMA_REV3 = 1 << 5;
 
 const MEDIA_POINTER_CODES = Object.freeze({ unset: 0, fine: 1, coarse: 2, none: 3 });
 const MEDIA_HOVER_CODES = Object.freeze({ unset: 0, hover: 1, none: 2 });
@@ -290,7 +294,7 @@ export function treeNodeCount(root) {
  * origin element index, normalized pseudo name string) appended after all
  * normal nodes.
  * @param {object} root
- * @param {{viewport?:{width:number,height:number}, defaultFontSize?:number, uaDefaults?:boolean, schemaRev?:0|1, safeAreaInsets?:{top?:number,right?:number,bottom?:number,left?:number}|number[], media?:object, pseudoStates?:Iterable<string>|string|object, globalPseudoStates?:Iterable<string>|string|object}} options
+ * @param {{viewport?:{width:number,height:number}, defaultFontSize?:number, uaDefaults?:boolean, schemaRev?:0|1|2|3, safeAreaInsets?:{top?:number,right?:number,bottom?:number,left?:number}|number[], media?:object, pseudoStates?:Iterable<string>|string|object, globalPseudoStates?:Iterable<string>|string|object}} options
  *   `schemaRev: 1` sets `TREE_FLAG_SCHEMA_REV1` so the style kernel emits
  *   StyleRecord v2 rev1 words 120-125; default (0 / omitted) keeps rev0.
  *   `safeAreaInsets` (M236) sets `TREE_FLAG_SAFE_AREA_INSETS` and writes four
@@ -313,8 +317,8 @@ export function encodeTree(root, options) {
   const vp = options.viewport || { width: 0, height: 0 };
   const defaultFontSize = options.defaultFontSize === undefined ? 16 : options.defaultFontSize;
   const schemaRev = options.schemaRev === undefined ? 0 : options.schemaRev;
-  if (schemaRev !== 0 && schemaRev !== 1 && schemaRev !== 2) {
-    throw new RangeError(`encodeTree: schemaRev must be 0, 1 or 2, got ${String(options.schemaRev)}`);
+  if (schemaRev !== 0 && schemaRev !== 1 && schemaRev !== 2 && schemaRev !== 3) {
+    throw new RangeError(`encodeTree: schemaRev must be 0, 1, 2 or 3, got ${String(options.schemaRev)}`);
   }
   let safeArea = null;
   if (options.safeAreaInsets !== undefined && options.safeAreaInsets !== null) {
@@ -353,6 +357,7 @@ export function encodeTree(root, options) {
   const flags = (options.uaDefaults === false ? 0 : TREE_FLAG_UA_DEFAULTS)
     | (schemaRev === 1 ? TREE_FLAG_SCHEMA_REV1 : 0)
     | (schemaRev === 2 ? TREE_FLAG_SCHEMA_REV1 | TREE_FLAG_SCHEMA_REV2 : 0)
+    | (schemaRev === 3 ? TREE_FLAG_SCHEMA_REV1 | TREE_FLAG_SCHEMA_REV2 | TREE_FLAG_SCHEMA_REV3 : 0)
     | (safeArea !== null ? TREE_FLAG_SAFE_AREA_INSETS : 0)
     | (mediaBlock !== null ? TREE_FLAG_MEDIA_CONTEXT : 0);
   const entries = collectNodes(root);

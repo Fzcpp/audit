@@ -24,6 +24,7 @@ import {
   STYLE_RECORD_V2_SCHEMA_REV,
   STYLE_RECORD_V2_SCHEMA_REV_V1,
   STYLE_RECORD_V2_SCHEMA_REV_V2,
+  STYLE_RECORD_V2_SCHEMA_REV_V3,
   STYLE_RECORD_V2_SUPPORTED_SCHEMA_REVS,
   STYLE_V2_REV2_BLEND,
   STYLE_V2_REV2_FLAG,
@@ -32,6 +33,8 @@ import {
   STYLE_V2_REV2_RADIUS_CORNER,
   STYLE_V2_REV2_TEXT_DECORATION,
   STYLE_V2_REV2_WORD,
+  STYLE_V2_REV3_FLAG,
+  STYLE_V2_REV3_WORD,
   StyleRecordV2DecodeError,
   decodeStyleRecordV2Strict,
 } from '../../src/air-contracts/style-record-v2.mjs';
@@ -87,11 +90,18 @@ function packField(flags, shift, mask) {
   return (flags >>> shift) & mask;
 }
 
-test('M369 rev2 contract constants and tables (frozen, schema revs 0/1/2)', () => {
+test('M369 rev2 contract constants and tables (frozen, schema revs 0/1/2/3)', () => {
   assert.equal(STYLE_RECORD_V2_SCHEMA_REV, 0);
   assert.equal(STYLE_RECORD_V2_SCHEMA_REV_V1, 1);
   assert.equal(STYLE_RECORD_V2_SCHEMA_REV_V2, 2);
-  assert.deepEqual([...STYLE_RECORD_V2_SUPPORTED_SCHEMA_REVS], [0, 1, 2]);
+  assert.equal(STYLE_RECORD_V2_SCHEMA_REV_V3, 3);
+  assert.deepEqual([...STYLE_RECORD_V2_SUPPORTED_SCHEMA_REVS], [0, 1, 2, 3]);
+  assert.equal(Object.isFrozen(STYLE_V2_REV3_FLAG), true);
+  assert.equal(STYLE_V2_REV3_FLAG.BACKGROUND_CLIP_TEXT_SHIFT, 20);
+  assert.equal(STYLE_V2_REV3_FLAG.BACKGROUND_CLIP_TEXT_BIT, 1 << 20);
+  assert.equal(STYLE_V2_REV3_FLAG.KNOWN_MASK, 0x1fffff);
+  assert.equal(STYLE_V2_REV3_WORD.EXTRAS_FLAGS, 126);
+  assert.equal(STYLE_V2_REV3_WORD.EXTRAS_REF, 127);
   assert.equal(STYLE_V2_REV2_WORD.EXTRAS_FLAGS, 126);
   assert.equal(STYLE_V2_REV2_WORD.EXTRAS_REF, 127);
   assert.equal(Object.isFrozen(STYLE_V2_REV2_WORD), true);
@@ -150,7 +160,7 @@ test('M369 rev0/rev1 records keep their exact decode rules (rev2 is opt-in)', ()
     );
   }
   const unsupported = new Uint32Array(128);
-  unsupported[0] = 3;
+  unsupported[0] = 4;
   assert.throws(
     () => decodeStyleRecordV2Strict(unsupported),
     (err) => err instanceof StyleRecordV2DecodeError && err.code === 'UnsupportedSchemaRev',
@@ -158,6 +168,8 @@ test('M369 rev0/rev1 records keep their exact decode rules (rev2 is opt-in)', ()
   const rev0Decoded = decodeStyleRecordV2Strict(rev0);
   assert.equal(rev0Decoded.schemaRev, 0);
   assert.equal(rev0Decoded.extrasFlags, 0);
+  assert.equal(rev0Decoded.backgroundClipText, false);
+  assert.equal(rev0Decoded.backgroundClipKeyword, null);
 });
 
 test('M369 rev2 decoder accepts the packed extras payload and all-zero payload', () => {
@@ -239,6 +251,60 @@ test('M369 rev2 decoder strict negatives (reserved bits, enums, refs, rev)', () 
   bad[0] = 4;
   assert.throws(
     () => decodeStyleRecordV2Strict(bad),
+    (err) => err instanceof StyleRecordV2DecodeError && err.code === 'UnsupportedSchemaRev',
+  );
+});
+
+test('M441 rev3 decoder: word 126 bit 20 background-clip:text, rev2 rejects it, unknown bits fail closed', () => {
+  const rev3Words = (flags, ref) => {
+    const words = rev2Words(flags, ref);
+    words[0] = STYLE_RECORD_V2_SCHEMA_REV_V3;
+    return words;
+  };
+  // Rev3 accepts bit 20 and keeps the rev2 payload decoding.
+  let flags = STYLE_V2_REV3_FLAG.BACKGROUND_CLIP_TEXT_BIT;
+  flags |= STYLE_V2_REV2_BLEND.multiply;
+  flags |= STYLE_V2_REV2_ISOLATION.isolate << STYLE_V2_REV2_FLAG.ISOLATION_SHIFT;
+  flags |= STYLE_V2_REV2_FLAG.TEXT_GRADIENT_BIT;
+  const decoded = decodeStyleRecordV2Strict(rev3Words(flags, 2), { gradientRegistrySize: 2 });
+  assert.equal(decoded.schemaRev, STYLE_RECORD_V2_SCHEMA_REV_V3);
+  assert.equal(decoded.backgroundClipText, true);
+  assert.equal(decoded.backgroundClipKeyword, 'text');
+  assert.equal(decoded.mixBlendModeKeyword, 'multiply');
+  assert.equal(decoded.isolationKeyword, 'isolate');
+  assert.equal(decoded.textGradientRef, 2);
+  // Rev3 with bit 20 clear decodes backgroundClipText false.
+  const plain = decodeStyleRecordV2Strict(rev3Words(0, 0));
+  assert.equal(plain.schemaRev, STYLE_RECORD_V2_SCHEMA_REV_V3);
+  assert.equal(plain.backgroundClipText, false);
+  assert.equal(plain.backgroundClipKeyword, null);
+  // Rev2 still rejects bit 20 (InvalidExtrasFlags).
+  assert.throws(
+    () => decodeStyleRecordV2Strict(rev2Words(STYLE_V2_REV3_FLAG.BACKGROUND_CLIP_TEXT_BIT, 0)),
+    (err) => err instanceof StyleRecordV2DecodeError && err.code === 'InvalidExtrasFlags' && err.word === 126,
+  );
+  // Rev3 rejects reserved bits 21..31.
+  for (const bit of [21, 22, 31]) {
+    assert.throws(
+      () => decodeStyleRecordV2Strict(rev3Words(1 << bit, 0)),
+      (err) => err instanceof StyleRecordV2DecodeError && err.code === 'InvalidExtrasFlags',
+      `rev3 bit ${bit}`,
+    );
+  }
+  assert.throws(
+    () => decodeStyleRecordV2Strict(rev3Words(0xffffffff, 0)),
+    (err) => err instanceof StyleRecordV2DecodeError && err.code === 'InvalidExtrasFlags',
+  );
+  // Rev3 keeps the rev2 textGradient presence/ref cross-word rule.
+  assert.throws(
+    () => decodeStyleRecordV2Strict(rev3Words(STYLE_V2_REV3_FLAG.BACKGROUND_CLIP_TEXT_BIT | STYLE_V2_REV2_FLAG.TEXT_GRADIENT_BIT, 0)),
+    (err) => err instanceof StyleRecordV2DecodeError && err.code === 'ExtrasRefMismatch',
+  );
+  // Rev4+ stays unsupported.
+  const rev4 = rev2Words(0, 0);
+  rev4[0] = 4;
+  assert.throws(
+    () => decodeStyleRecordV2Strict(rev4),
     (err) => err instanceof StyleRecordV2DecodeError && err.code === 'UnsupportedSchemaRev',
   );
 });

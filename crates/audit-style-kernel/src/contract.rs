@@ -133,6 +133,10 @@ pub const STYLE_SCHEMA_REV_1: u32 = 1;
 /// Schema rev 2 (M369 W3.5 S4b): rev1 payload words 120..125 + extras pack
 /// in words 126/127 (see `rev1.rs` rev2 validation).
 pub const STYLE_SCHEMA_REV_2: u32 = 2;
+/// Schema rev 3 (M441): rev2 payload words 120..127 plus the
+/// `background-clip: text` flag in word 126 bit 20 (see `rev1.rs` rev3
+/// validation). Rev2 records stay byte-identical and keep rejecting bit 20.
+pub const STYLE_SCHEMA_REV_3: u32 = 3;
 pub const W_DISPLAY_OVERRIDE: usize = 120;
 pub const W_TEXT_OVERFLOW: usize = 121;
 pub const W_VERTICAL_ALIGN_UNIT: usize = 122;
@@ -147,7 +151,8 @@ pub const W_EXTRAS_FLAGS: usize = 126;
 pub const W_EXTRAS_REF: usize = 127;
 
 // Rev2 word 126 packed extras flags (mirror STYLE_V2_REV2_FLAG in
-// src/air-contracts/style-record-v2.mjs).
+// src/air-contracts/style-record-v2.mjs); rev3 reuses the word and adds
+// bit 20 (mirror STYLE_V2_REV3_FLAG).
 pub const EXTRAS_MIX_BLEND_SHIFT: u32 = 0;
 pub const EXTRAS_MIX_BLEND_MASK: u32 = 0x1f;
 pub const EXTRAS_ISOLATION_SHIFT: u32 = 5;
@@ -164,7 +169,14 @@ pub const EXTRAS_OUTLINE_STYLE_SHIFT: u32 = 15;
 pub const EXTRAS_OUTLINE_STYLE_MASK: u32 = 0xf;
 pub const EXTRAS_OUTLINE_WIDTH_PRESENT_SHIFT: u32 = 19;
 pub const EXTRAS_OUTLINE_WIDTH_PRESENT_BIT: u32 = 1 << 19;
+/// Rev2 word 126 known mask (bits 20..31 reserved zero).
 pub const EXTRAS_FLAGS_KNOWN_MASK: u32 = 0xfffff;
+/// Rev3 word 126 bit 20: the node's own effective `background-clip` is the
+/// single keyword `text` (M441). Bits 21..31 stay reserved zero.
+pub const EXTRAS_BACKGROUND_CLIP_TEXT_SHIFT: u32 = 20;
+pub const EXTRAS_BACKGROUND_CLIP_TEXT_BIT: u32 = 1 << 20;
+/// Rev3 word 126 known mask: the rev2 mask plus bit 20.
+pub const EXTRAS_FLAGS_KNOWN_MASK_V3: u32 = 0x1fffff;
 
 // Rev2 mix-blend-mode codes (mirror render kernel BLEND_CODE_* and JS
 // STYLE_V2_REV2_BLEND: 0 normal, 1 multiply .. 15 luminosity, 16 plus-lighter).

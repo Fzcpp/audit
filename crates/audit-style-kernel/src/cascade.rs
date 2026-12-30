@@ -839,7 +839,11 @@ fn is_valid_text_decoration_value(low: &str) -> bool {
 /// percentage `border-radius`, `text-gradient`, `::selection`) are carried
 /// by the rev2 words 126/127 payload (`emit::rev2_extras`), so their
 /// fail-closed gate is lifted. `background-clip: text` stays outside the rev2
-/// payload and keeps failing closed in every schema rev.
+/// payload and keeps failing closed in rev0/rev1/rev2.
+///
+/// M441: under schema rev 3 the single-keyword `background-clip: text` is
+/// carried by word 126 bit 20 (`EXTRAS_BACKGROUND_CLIP_TEXT_BIT`), so its
+/// gate is lifted for rev3 only; comma-list forms keep failing closed.
 fn extras_only_unsupported(effective: &BTreeMap<String, String>, schema_rev: u32) -> bool {
     if schema_rev < STYLE_SCHEMA_REV_2 {
         if let Some(raw) = effective.get("mix-blend-mode") {
@@ -897,11 +901,18 @@ fn extras_only_unsupported(effective: &BTreeMap<String, String>, schema_rev: u32
         }
     }
     if let Some(raw) = effective.get("background-clip") {
-        if raw
+        let has_text_part = raw
             .split(',')
-            .any(|part| trim_ws(part).eq_ignore_ascii_case("text"))
-        {
-            return true;
+            .any(|part| trim_ws(part).eq_ignore_ascii_case("text"));
+        if has_text_part {
+            if schema_rev < STYLE_SCHEMA_REV_3 {
+                return true;
+            }
+            // Rev3 carries only the single-keyword `text` form (word 126
+            // bit 20); list forms stay fail-closed.
+            if !trim_ws(raw).eq_ignore_ascii_case("text") {
+                return true;
+            }
         }
     }
     false
@@ -961,8 +972,14 @@ fn rev2_outline_markers(effective: &BTreeMap<String, String>) -> (u32, bool) {
 
 /// Pack the rev2 words 126/127 payload from the effective map (mirrors JS
 /// `packStyleRecordV2Rev2Extras`). Returns `ExtrasRev2` with `text_gradient`
-/// parsed (its row ref is assigned by the emitter during interning).
-fn pack_extras_rev2(effective: &BTreeMap<String, String>, current_color: Color) -> ExtrasRev2 {
+/// parsed (its row ref is assigned by the emitter during interning). Under
+/// schema rev 3 the single-keyword `background-clip: text` sets word 126
+/// bit 20 (`EXTRAS_BACKGROUND_CLIP_TEXT_BIT`, M441).
+fn pack_extras_rev2(
+    effective: &BTreeMap<String, String>,
+    current_color: Color,
+    schema_rev: u32,
+) -> ExtrasRev2 {
     let mut flags = 0u32;
     if let Some(raw) = effective.get("mix-blend-mode") {
         let low = trim_ws(raw).to_lowercase();
@@ -1012,6 +1029,13 @@ fn pack_extras_rev2(effective: &BTreeMap<String, String>, current_color: Color) 
     }
     if text_gradient.is_some() {
         flags |= EXTRAS_TEXT_GRADIENT_BIT;
+    }
+    if schema_rev >= STYLE_SCHEMA_REV_3 {
+        if let Some(raw) = effective.get("background-clip") {
+            if trim_ws(raw).eq_ignore_ascii_case("text") {
+                flags |= EXTRAS_BACKGROUND_CLIP_TEXT_BIT;
+            }
+        }
     }
     ExtrasRev2 {
         flags,
@@ -2911,7 +2935,7 @@ fn resolve_node(input: ResolveNodeInput<'_, '_>) -> Option<ComputedEntry> {
     entry.is_selection_pseudo =
         matches!(source, PseudoSource::Pseudo { name, .. } if name == "::selection");
     if tree.schema_rev >= STYLE_SCHEMA_REV_2 {
-        entry.extras_rev2 = pack_extras_rev2(&entry.effective, entry.color);
+        entry.extras_rev2 = pack_extras_rev2(&entry.effective, entry.color, tree.schema_rev);
     }
     if unsupported_value {
         entry.error = Some(NodeError::unsupported());
@@ -2972,7 +2996,8 @@ mod tests {
     use crate::tree::{
         decode_tree, encode_tree_for_test, encode_tree_with_flags_for_test,
         encode_tree_with_pseudos_for_test, encode_tree_with_safe_area_for_test, KIND_DOCUMENT,
-        KIND_ELEMENT, TREE_FLAG_SCHEMA_REV1, TREE_FLAG_UA_DEFAULTS,
+        KIND_ELEMENT, TREE_FLAG_SCHEMA_REV1, TREE_FLAG_SCHEMA_REV2, TREE_FLAG_SCHEMA_REV3,
+        TREE_FLAG_UA_DEFAULTS,
     };
 
     fn enc_str(w: &mut Vec<u8>, s: &str) {
@@ -3708,6 +3733,69 @@ mod tests {
         assert_eq!(out.errors[21], NODE_ERR_UNSUPPORTED, "text-gradient fails closed");
         assert!(out.records[21].iter().all(|&w| w == 0), "errored row 21 stays zeroed");
         assert_eq!(out.resolved_nodes, 8);
+    }
+
+    #[test]
+    fn rev3_lifts_background_clip_text_into_word_126_bit_20() {
+        let rules = table(&[
+            class_rule("clip", &[("background-clip", "text")], 0.0),
+            class_rule(
+                "clip-fill",
+                &[("background-clip", "text"), ("text-fill-color", "#112233")],
+                1.0,
+            ),
+            class_rule("plain", &[("color", "#445566")], 2.0),
+        ]);
+        let nodes = [
+            (-1, KIND_DOCUMENT, 0, 0, "#DOCUMENT", "", "", vec![], vec![]),
+            (0, KIND_ELEMENT, 0, 0, "DIV", "", "clip", vec![], vec![]),
+            (0, KIND_ELEMENT, 0, 0, "DIV", "", "clip-fill", vec![], vec![]),
+            (0, KIND_ELEMENT, 0, 0, "DIV", "", "plain", vec![], vec![]),
+        ];
+        let rev3_tree = decode_tree(&encode_tree_with_flags_for_test(
+            1000.0,
+            800.0,
+            16.0,
+            TREE_FLAG_UA_DEFAULTS | TREE_FLAG_SCHEMA_REV1 | TREE_FLAG_SCHEMA_REV2 | TREE_FLAG_SCHEMA_REV3,
+            &nodes,
+        ))
+        .unwrap();
+        assert_eq!(rev3_tree.schema_rev, 3);
+        let out = resolve_all(&rules, &rev3_tree);
+        assert_eq!(out.errors, vec![NODE_ERR_NONE; 4], "rev3 resolves background-clip:text");
+        let clip = &out.records[1];
+        assert_eq!(clip[W_SCHEMA_REV], STYLE_SCHEMA_REV_3, "clip row emits rev3");
+        assert_ne!(clip[W_EXTRAS_FLAGS] & EXTRAS_BACKGROUND_CLIP_TEXT_BIT, 0, "bit 20 set");
+        assert_eq!(clip[W_EXTRAS_REF], 0, "no textGradient ref");
+        let clip_fill = &out.records[2];
+        assert_eq!(clip_fill[W_SCHEMA_REV], STYLE_SCHEMA_REV_3);
+        assert_ne!(clip_fill[W_EXTRAS_FLAGS] & EXTRAS_BACKGROUND_CLIP_TEXT_BIT, 0);
+        // Extras-free rows under a rev3 tree stay byte-identical rev1.
+        let plain = &out.records[3];
+        assert_eq!(plain[W_SCHEMA_REV], STYLE_SCHEMA_REV_1, "plain row stays rev1");
+        assert_eq!(plain[W_EXTRAS_FLAGS], 0);
+        assert_eq!(plain[W_EXTRAS_REF], 0);
+        let opts = ValidateOptions { gradient_registry_size: Some(0), ..ValidateOptions::default() };
+        let decoded = validate_style_record(clip, &opts).expect("rev3 row validates");
+        assert_eq!(decoded.schema_rev, 3);
+        assert!(decoded.background_clip_text);
+        let decoded_plain = validate_style_record(plain, &opts).expect("rev1 row validates");
+        assert_eq!(decoded_plain.schema_rev, 1);
+        assert!(!decoded_plain.background_clip_text);
+
+        // Rev2 keeps failing closed: same fixture under a rev2 tree.
+        let rev2_tree = decode_tree(&encode_tree_with_flags_for_test(
+            1000.0,
+            800.0,
+            16.0,
+            TREE_FLAG_UA_DEFAULTS | TREE_FLAG_SCHEMA_REV1 | TREE_FLAG_SCHEMA_REV2,
+            &nodes,
+        ))
+        .unwrap();
+        let out2 = resolve_all(&rules, &rev2_tree);
+        assert_eq!(out2.errors[1], NODE_ERR_UNSUPPORTED, "rev2 background-clip:text stays fail-closed");
+        assert!(out2.records[1].iter().all(|&w| w == 0), "rev2 clip row zeroed");
+        assert_eq!(out2.errors[3], NODE_ERR_NONE);
     }
 
     #[test]

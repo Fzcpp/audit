@@ -15,7 +15,8 @@
  * APR1 v1 bytes registered once on a persistent kernel session; the
  * `BASE_HIDE_RULES` entry is merged into the rule table at the rule-record
  * level (see `kernel-rules.mjs`). Every resolve builds a fresh AST1 v2 tree
- * (schema rev 2 (`STYLE_KERNEL_RESOLVER_SCHEMA_REV`), safe-area +
+ * (negotiated schema rev 3 (`STYLE_KERNEL_RESOLVER_SCHEMA_REV`) when the
+ * kernel accepts AST1 header bit5, else rev 2; safe-area +
  * media/pseudo-state header blocks, rule-derived `KIND_PSEUDO` nodes) and
  * runs the kernel's full-tree resolve.
  *
@@ -47,13 +48,16 @@
  *   65-70), getAspectRatio (words 73/74), getTextStyle (record/paint words +
  *   textExtras row; `wordSpacing` is an unrepresented residual with no slot),
  *   getComputedBox (representable subset from record words + side rows;
- *   `animation` / `transition` / `backgroundClip` have no existing slot and
- *   are omitted). Under schema rev 2 the kernel carries the extras-only
+ *   `animation` / `transition` have no existing slot and are omitted;
+ *   `backgroundClip: 'text'` is surfaced from rev3 word 126 bit 20 when
+ *   set). Under schema rev 2 the kernel carries the extras-only
  *   fields in StyleRecord v2 words 126/127 (`mix-blend-mode`, `isolation`,
  *   `text-decoration`, `outline*`, percentage `border-radius`,
  *   `text-gradient`, `::selection` pseudo rows) instead of failing closed;
- *   `background-clip: text` has no slot and stays fail-closed (row error 2
- *   `NODE_ERR_UNSUPPORTED`) in every schema rev.
+ *   under schema rev 3 (M441) the single-keyword `background-clip: text`
+ *   is carried by word 126 bit 20 (`EXTRAS_BACKGROUND_CLIP_TEXT`) and
+ *   resolves with row error 0; rev0/rev1/rev2 kernels keep failing it
+ *   closed (row error 2 `NODE_ERR_UNSUPPORTED`).
  *
  * Unsupported (fail-closed `StyleKernelResolverError` UNSUPPORTED_METHOD):
  *   v1 80-word records (`resolveTree().styles` is null), v1 side tables
@@ -172,13 +176,17 @@ import {
   STYLE_V2_REV1_TEXT_OVERFLOW,
   STYLE_V2_REV1_VERTICAL_ALIGN_UNIT,
   STYLE_V2_REV1_WORD,
+  STYLE_V2_REV3_FLAG,
+  STYLE_V2_REV3_WORD,
   STYLE_V2_UNIT,
   STYLE_V2_WORD,
 } from '../air-contracts/style-record-v2.mjs';
 import { DIRTY_MASK, mergeDirtyMask } from '../air-contracts/vnode-contract.mjs';
 
 export const STYLE_KERNEL_RESOLVER_FACADE = STYLE_KERNEL_RESOLVER_NAME;
-export const STYLE_KERNEL_RESOLVER_SCHEMA_REV = 2;
+/** Preferred (highest) schema rev the facade emits; negotiated down to 2 at
+ * construction when the kernel binding rejects AST1 header bit5. */
+export const STYLE_KERNEL_RESOLVER_SCHEMA_REV = 3;
 /** Marker exposed by `createStyleKernelResolverView` (`view.styleKernelMode`). */
 export const STYLE_KERNEL_RESOLVER_VIEW_MODE = 'kernel';
 
@@ -995,6 +1003,7 @@ function reconstructComputedBox(row, sideTables) {
   }
   const shadows = reconstructShadows(row, sideTables);
   const backgroundLayers = reconstructBackgroundLayers(row, sideTables);
+  const backgroundClipText = ((row[STYLE_V2_REV3_WORD.EXTRAS_FLAGS] >>> 0) & STYLE_V2_REV3_FLAG.BACKGROUND_CLIP_TEXT_BIT) !== 0;
   const relevant = clipPath !== null
     || filter.length > 0
     || backdropFilter.length > 0
@@ -1004,6 +1013,7 @@ function reconstructComputedBox(row, sideTables) {
     || shadows.boxShadow.length > 0
     || shadows.textShadow.length > 0
     || backgroundLayers !== null
+    || backgroundClipText
     || objectFit !== 'fill'
     || objectPosition !== '50% 50%'
     || fontStyle !== 'normal'
@@ -1029,6 +1039,7 @@ function reconstructComputedBox(row, sideTables) {
     boxShadow: shadows.boxShadow,
     textShadow: shadows.textShadow,
     backgroundLayers,
+    ...(backgroundClipText ? { backgroundClip: 'text' } : {}),
   };
 }
 
@@ -1318,12 +1329,16 @@ function buildFacade(options, binding) {
   }
   // ABI capability probe: the facade always emits AST1 v2 header blocks
   // (safe-area insets bit2, media/pseudo-state block bit3, plus the schema
-  // rev flag: bit1 for rev1, bit1 | bit4 for rev2). The probe stays at schema
-  // rev1 (the ABI floor) so a kernel that only understands rev1 header blocks
-  // is still probed compatibly here; a kernel that predates M248 rejects the
-  // media-context block and fails closed below. Resolves emit
-  // `STYLE_KERNEL_RESOLVER_SCHEMA_REV` (rev2) and a kernel without bit4
-  // support rejects the tree fail-closed at setTree.
+  // rev flags: bit1 for rev1, bit1 | bit4 for rev2, bit1 | bit4 | bit5 for
+  // rev3). The first probe stays at schema rev1 (the ABI floor) so a kernel
+  // that only understands rev1 header blocks is still probed compatibly here;
+  // a kernel that predates M248 rejects the media-context block and fails
+  // closed below. A second probe requests schema rev 3 (M441): a kernel
+  // without TREE_FLAG_SCHEMA_REV3 (bit5) rejects it at setTree and the facade
+  // negotiates down to rev 2 (`STYLE_KERNEL_RESOLVER_SCHEMA_REV - 1`), which
+  // is what pre-M441 kernels support; rev2-only kernels then keep resolving
+  // exactly as before. Resolves emit the negotiated rev and a kernel without
+  // bit4 support rejects the rev2 tree fail-closed at setTree.
   const probeTreeBytes = encodeTreeV2(
     { tagName: '#DOCUMENT', nodeType: 9, childNodes: [] },
     {
@@ -1352,6 +1367,33 @@ function buildFacade(options, binding) {
       { operation: 'probe', required: 'ast1-v2-header-blocks' },
     );
   }
+  let negotiatedSchemaRev = STYLE_KERNEL_RESOLVER_SCHEMA_REV - 1;
+  if (STYLE_KERNEL_RESOLVER_SCHEMA_REV >= 3) {
+    const rev3ProbeBytes = encodeTreeV2(
+      { tagName: '#DOCUMENT', nodeType: 9, childNodes: [] },
+      {
+        viewport: { width: 1, height: 1 },
+        schemaRev: 3,
+        uaDefaults: true,
+        safeAreaInsets: { top: 0, right: 0, bottom: 0, left: 0 },
+        media: {
+          pointer: 'fine',
+          hover: 'hover',
+          anyPointer: 'fine',
+          anyHover: 'hover',
+          prefersReducedMotion: 'no-preference',
+          aspectRatio: 0,
+        },
+      },
+    );
+    try {
+      session.setTree(rev3ProbeBytes);
+      negotiatedSchemaRev = 3;
+    } catch {
+      // Kernel lacks TREE_FLAG_SCHEMA_REV3 (bit5): stay on rev 2.
+      negotiatedSchemaRev = 2;
+    }
+  }
   try {
     session.registerRules(merged.bytes);
   } catch (err) {
@@ -1362,6 +1404,9 @@ function buildFacade(options, binding) {
   const state = {
     disposed: false,
     session,
+    // Negotiated at construction: 3 when the kernel accepts AST1 bit5
+    // (M441 rev3 rows with word 126 bit 20), else 2 (pre-M441 kernels).
+    schemaRev: negotiatedSchemaRev,
     lastRoot: null,
     snapshot: null,
     prevElementRows: null,
@@ -1568,7 +1613,7 @@ function buildFacade(options, binding) {
       viewport: { width: normalized.width, height: normalized.height },
       defaultFontSize,
       uaDefaults,
-      schemaRev: STYLE_KERNEL_RESOLVER_SCHEMA_REV,
+      schemaRev: state.schemaRev,
       safeAreaInsets: normalized.safeArea,
       media: normalized.media,
       pseudoElements: rulePseudoElements,
@@ -2412,7 +2457,7 @@ function buildFacade(options, binding) {
         disposed: state.disposed,
         abiVersion: 1,
         recordWords: 128,
-        schemaRev: STYLE_KERNEL_RESOLVER_SCHEMA_REV,
+        schemaRev: state.schemaRev,
         ruleCount: merged.ruleCount,
         authorRuleCount: merged.authorRuleCount,
         appendedRuleCount: merged.appendedRuleCount,

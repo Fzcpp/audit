@@ -2453,11 +2453,14 @@ pub(crate) fn emit_node(
     // Rev2 (M369 W3.5 S4b) extras-only pack: computed first so a rev2 tree
     // whose node uses no extras slots emits exactly the byte-identical rev1
     // record (matching the JS emitter, which only flips word 0 to rev2 when
-    // the packed extras are non-zero).
+    // the packed extras are non-zero). Rev3 (M441) reuses the same payload
+    // and adds word 126 bit 20 (`background-clip: text`); under a rev3 tree
+    // rows that use any extras slot (including bit 20) emit schema rev 3 and
+    // extras-free rows stay byte-identical rev1.
     let mut rev2_flags = 0u32;
     let mut rev2_ref = 0u32;
     let mut gradient_registry_size = None;
-    if schema_rev == STYLE_SCHEMA_REV_2 {
+    if schema_rev >= STYLE_SCHEMA_REV_2 {
         let extras = &entry.extras_rev2;
         rev2_flags = extras.flags;
         if let Some(gradient) = &extras.text_gradient {
@@ -2473,14 +2476,22 @@ pub(crate) fn emit_node(
         }
         gradient_registry_size = Some(side_tables.gradients.len() as u32);
     }
-    let use_rev2 = schema_rev == STYLE_SCHEMA_REV_2 && (rev2_flags != 0 || rev2_ref != 0);
-    let emitted_rev = if use_rev2 { STYLE_SCHEMA_REV_2 } else if schema_rev >= STYLE_SCHEMA_REV_1 { STYLE_SCHEMA_REV_1 } else { STYLE_SCHEMA_REV_0 };
+    let has_extras = rev2_flags != 0 || rev2_ref != 0;
+    let emitted_rev = if schema_rev == STYLE_SCHEMA_REV_3 && has_extras {
+        STYLE_SCHEMA_REV_3
+    } else if schema_rev == STYLE_SCHEMA_REV_2 && has_extras {
+        STYLE_SCHEMA_REV_2
+    } else if schema_rev >= STYLE_SCHEMA_REV_1 {
+        STYLE_SCHEMA_REV_1
+    } else {
+        STYLE_SCHEMA_REV_0
+    };
 
     // Rev1 extension words 120..125. Rev0 inputs leave them zero and keep
     // word 0 == 0 so the legacy 128-word record stays byte-identical.
-    // Rev2 reuses the exact rev1 payload and adds the extras-only pack in
+    // Rev2/rev3 reuse the exact rev1 payload and add the extras-only pack in
     // words 126/127.
-    if emitted_rev == STYLE_SCHEMA_REV_1 || emitted_rev == STYLE_SCHEMA_REV_2 {
+    if emitted_rev >= STYLE_SCHEMA_REV_1 {
         words[W_SCHEMA_REV] = emitted_rev;
         words[W_DISPLAY_OVERRIDE] = side_display_code(raw_display).ok_or_else(err_non_rep)?;
         words[W_TEXT_OVERFLOW] = text_overflow_code(entry);
@@ -2491,13 +2502,14 @@ pub(crate) fn emit_node(
         words[W_FONT_CHAIN_ID] = 0;
         words[W_TRANSFORM_PCT_FLAGS] = transform_pct_flags;
     }
-    if use_rev2 {
+    if emitted_rev == STYLE_SCHEMA_REV_2 || emitted_rev == STYLE_SCHEMA_REV_3 {
         words[W_EXTRAS_FLAGS] = rev2_flags;
         words[W_EXTRAS_REF] = rev2_ref;
     }
-    // Release fail-closed self-check: an invalid rev0/rev1/rev2 record would
-    // fail the row (error 1 + side-table rollback) instead of being emitted.
-    let validation = if emitted_rev == STYLE_SCHEMA_REV_1 || emitted_rev == STYLE_SCHEMA_REV_2 {
+    // Release fail-closed self-check: an invalid rev0/rev1/rev2/rev3 record
+    // would fail the row (error 1 + side-table rollback) instead of being
+    // emitted.
+    let validation = if emitted_rev >= STYLE_SCHEMA_REV_1 {
         crate::rev1::validate_style_record(
             &words,
             &crate::rev1::ValidateOptions {

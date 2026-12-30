@@ -17,7 +17,9 @@
  *     bit3 media context (6 x u32 + f64: pointer, hover, anyPointer, anyHover,
  *     prefersReducedMotion, global pseudo-state bits, aspect ratio), bit4
  *     schema rev2 (`schemaRev: 2` sets bit1 | bit4; the kernel's bit4 wins
- *     over bit1 and emits StyleRecord v2 rev2 extras words 126/127).
+ *     over bit1 and emits StyleRecord v2 rev2 extras words 126/127), bit5
+ *     schema rev3 (`schemaRev: 3` sets bit1 | bit4 | bit5; the kernel's bit5
+ *     wins and emits rev3 rows carrying word 126 bit 20 background-clip:text).
  *   - Pseudo-element nodes (`KIND_PSEUDO`) are appended after the normal
  *     nodes in pre-order: either from each element's `__pseudoElements`
  *     array (test harness convention) or from `options.pseudoElements`
@@ -40,6 +42,7 @@ export const TREE_FLAG_SCHEMA_REV1 = 1 << 1;
 export const TREE_FLAG_SAFE_AREA_INSETS = 1 << 2;
 export const TREE_FLAG_MEDIA_CONTEXT = 1 << 3;
 export const TREE_FLAG_SCHEMA_REV2 = 1 << 4;
+export const TREE_FLAG_SCHEMA_REV3 = 1 << 5;
 
 export const KIND_ELEMENT = 0;
 export const KIND_TEXT = 1;
@@ -696,7 +699,7 @@ export function treeNodeCount(root, options = {}) {
  * @param {{width?:number,height?:number}} [options.viewport]
  * @param {number} [options.defaultFontSize]
  * @param {boolean} [options.uaDefaults]
- * @param {0|1|2} [options.schemaRev]
+ * @param {0|1|2|3} [options.schemaRev]
  * @param {{top?:number,right?:number,bottom?:number,left?:number}|number[]} [options.safeAreaInsets]
  * @param {object} [options.media] media-context input (M248 grammar)
  * @param {*} [options.pseudoStates] global or per-node pseudo-state source
@@ -710,8 +713,8 @@ export function encodeTreeV2(root, options = {}) {
   const viewport = opts.viewport || { width: 0, height: 0 };
   const defaultFontSize = opts.defaultFontSize === undefined ? 16 : opts.defaultFontSize;
   const schemaRev = opts.schemaRev === undefined ? 0 : opts.schemaRev;
-  if (schemaRev !== 0 && schemaRev !== 1 && schemaRev !== 2) {
-    throw treeError('schemaRev must be 0, 1 or 2', { schemaRev: opts.schemaRev });
+  if (schemaRev !== 0 && schemaRev !== 1 && schemaRev !== 2 && schemaRev !== 3) {
+    throw treeError('schemaRev must be 0, 1, 2 or 3', { schemaRev: opts.schemaRev });
   }
   let safeArea = null;
   if (opts.safeAreaInsets !== undefined && opts.safeAreaInsets !== null) {
@@ -764,9 +767,11 @@ export function encodeTreeV2(root, options = {}) {
     };
   }
   const flags = (opts.uaDefaults === false ? 0 : TREE_FLAG_UA_DEFAULTS)
-    | (schemaRev === 2
-      ? TREE_FLAG_SCHEMA_REV1 | TREE_FLAG_SCHEMA_REV2
-      : (schemaRev === 1 ? TREE_FLAG_SCHEMA_REV1 : 0))
+    | (schemaRev === 3
+      ? TREE_FLAG_SCHEMA_REV1 | TREE_FLAG_SCHEMA_REV2 | TREE_FLAG_SCHEMA_REV3
+      : (schemaRev === 2
+        ? TREE_FLAG_SCHEMA_REV1 | TREE_FLAG_SCHEMA_REV2
+        : (schemaRev === 1 ? TREE_FLAG_SCHEMA_REV1 : 0)))
     | (safeArea !== null ? TREE_FLAG_SAFE_AREA_INSETS : 0)
     | (mediaBlock !== null ? TREE_FLAG_MEDIA_CONTEXT : 0);
   const { entries, pseudoEntries } = collectTreeEntries(root, opts);
