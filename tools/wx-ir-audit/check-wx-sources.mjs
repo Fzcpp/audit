@@ -77,6 +77,12 @@ const RULE_DEFS = [
     label: 'no runtime inflate / pako decompression hot path on JS main thread',
     docs: 'docs/07-WEIXIN-PLATFORM-CONSTRAINTS.md:130-132,538',
   },
+  {
+    rule: 'no-es2019-builtins',
+    severity: 'error',
+    label: 'ES2018 wx JSVM runtime lacks ES2019+ builtins; the ES2018 syntax gate lowers syntax only',
+    docs: 'docs/07-WEIXIN-PLATFORM-CONSTRAINTS.md:104,143-148',
+  },
 ];
 
 export const RULE_INFO = Object.freeze(RULE_DEFS.map((r) => Object.freeze({ ...r })));
@@ -302,6 +308,81 @@ function isPropertyKeyOrLabelIdentifier(node, parent, inParamBinding = false) {
 const INFLATE_NAME_SET = new Set(['inflateSync', 'pako', 'inflateGzip']);
 const STREAMING_NAME_SET = new Set(['compileStreaming', 'instantiateStreaming']);
 
+const ES2019_PLUS_GLOBAL_NAMES = new Set([
+  'globalThis',
+  'BigInt',
+  'BigInt64Array',
+  'BigUint64Array',
+  'AggregateError',
+  'WeakRef',
+  'FinalizationRegistry',
+  'structuredClone',
+]);
+
+const ES2019_PLUS_STATIC_MEMBERS = new Map([
+  ['Object', new Set(['fromEntries', 'hasOwn', 'groupBy'])],
+  ['Promise', new Set(['allSettled', 'any', 'withResolvers', 'try'])],
+  ['Array', new Set(['fromAsync'])],
+  ['Map', new Set(['groupBy'])],
+  ['RegExp', new Set(['escape'])],
+  ['Math', new Set(['f16round'])],
+  ['Atomics', new Set(['waitAsync'])],
+  ['Iterator', new Set(['from', 'concat'])],
+]);
+
+const ES2019_PLUS_METHOD_NAMES = new Set([
+  'flat',
+  'flatMap',
+  'trimStart',
+  'trimEnd',
+  'matchAll',
+  'replaceAll',
+  'at',
+  'findLast',
+  'findLastIndex',
+  'toReversed',
+  'toSorted',
+  'toSpliced',
+  'with',
+  'isWellFormed',
+  'toWellFormed',
+  'union',
+  'intersection',
+  'difference',
+  'symmetricDifference',
+  'isSubsetOf',
+  'isSupersetOf',
+  'isDisjointFrom',
+]);
+
+const BUILTIN_PROTOTYPE_OWNERS = new Set([
+  'Array',
+  'String',
+  'Object',
+  'Promise',
+  'Map',
+  'Set',
+  'RegExp',
+  'BigInt',
+  'Number',
+  'Symbol',
+  'ArrayBuffer',
+  'SharedArrayBuffer',
+  'DataView',
+  'Int8Array',
+  'Uint8Array',
+  'Uint8ClampedArray',
+  'Int16Array',
+  'Uint16Array',
+  'Int32Array',
+  'Uint32Array',
+  'Float16Array',
+  'Float32Array',
+  'Float64Array',
+  'BigInt64Array',
+  'BigUint64Array',
+]);
+
 function staticKeyExpressionName(expr) {
   if (!expr) return null;
   if (expr.type === 'Literal' && typeof expr.value === 'string') return expr.value;
@@ -341,10 +422,13 @@ function ruleForHolderMember(holderName, memberName) {
     if (memberName === TD_NAME) return 'no-text-decoder';
     if (memberName === TE_NAME) return 'no-text-encoder';
     if (INFLATE_NAME_SET.has(memberName)) return 'no-runtime-inflate';
+    if (ES2019_PLUS_GLOBAL_NAMES.has(memberName)) return 'no-es2019-builtins';
     return null;
   }
   if (holderName === 'WebAssembly' && STREAMING_NAME_SET.has(memberName)) return 'no-wasm-streaming';
   if (holderName === 'zlib' && memberName === 'inflate') return 'no-runtime-inflate';
+  const staticMembers = ES2019_PLUS_STATIC_MEMBERS.get(holderName);
+  if (staticMembers && staticMembers.has(memberName)) return 'no-es2019-builtins';
   return null;
 }
 
@@ -352,7 +436,7 @@ function reportDestructuredBindings(holderIdentifier, pattern, collector) {
   if (!holderIdentifier || holderIdentifier.type !== 'Identifier') return;
   if (!pattern || pattern.type !== 'ObjectPattern') return;
   const holderName = holderIdentifier.name;
-  if (!GLOBAL_HOLDER_NAMES.has(holderName) && holderName !== 'WebAssembly' && holderName !== 'zlib') return;
+  if (!GLOBAL_HOLDER_NAMES.has(holderName) && holderName !== 'WebAssembly' && holderName !== 'zlib' && !ES2019_PLUS_STATIC_MEMBERS.has(holderName)) return;
   for (const prop of pattern.properties || []) {
     const name = staticPropertyKeyName(prop);
     const rule = ruleForHolderMember(holderName, name);
@@ -360,6 +444,15 @@ function reportDestructuredBindings(holderIdentifier, pattern, collector) {
     const keyNode = prop.key;
     collector.push(rule, keyNode.loc.start.line, keyNode.loc.start.column + 1, keyNode.start);
   }
+}
+
+function isBuiltinPrototypeMember(member) {
+  if (!member || member.type !== 'MemberExpression') return false;
+  const object = member.object;
+  if (!object || object.type !== 'MemberExpression') return false;
+  if (staticMemberName(object) !== 'prototype') return false;
+  if (!object.object || object.object.type !== 'Identifier') return false;
+  return BUILTIN_PROTOTYPE_OWNERS.has(object.object.name);
 }
 
 function computeLineOffsets(source) {
@@ -519,14 +612,24 @@ function walkAst(root, policies, collector) {
       collector.push('no-dynamic-import', node.loc.start.line, node.loc.start.column + 1, node.start);
     } else if (node.type === 'MemberExpression') {
       const propName = staticMemberName(node);
-      if (propName && node.object && node.object.type === 'Identifier' && GLOBAL_HOLDER_NAMES.has(node.object.name)) {
-        const rule = ruleForHolderMember(node.object.name, propName);
-        if (rule) {
-          const prop = node.property;
-          const isNewCallee = parent && parent.type === 'NewExpression' && parent.callee === node;
-          if (!(isNewCallee && rule === 'no-new-function')) {
-            collector.push(rule, prop.loc.start.line, prop.loc.start.column + 1, prop.start);
+      if (propName && node.object && node.object.type === 'Identifier') {
+        const holderName = node.object.name;
+        if (GLOBAL_HOLDER_NAMES.has(holderName) || ES2019_PLUS_STATIC_MEMBERS.has(holderName)) {
+          const rule = ruleForHolderMember(holderName, propName);
+          if (rule) {
+            const prop = node.property;
+            const isNewCallee = parent && parent.type === 'NewExpression' && parent.callee === node;
+            if (!(isNewCallee && rule === 'no-new-function')) {
+              collector.push(rule, prop.loc.start.line, prop.loc.start.column + 1, prop.start);
+            }
           }
+        }
+      }
+      if (propName && ES2019_PLUS_METHOD_NAMES.has(propName)) {
+        const isCallCallee = parent && parent.type === 'CallExpression' && parent.callee === node;
+        if (isCallCallee || isBuiltinPrototypeMember(node)) {
+          const prop = node.property;
+          collector.push('no-es2019-builtins', prop.loc.start.line, prop.loc.start.column + 1, prop.start);
         }
       }
     } else if (node.type === 'VariableDeclarator') {
@@ -553,6 +656,8 @@ function walkAst(root, policies, collector) {
           collector.push('no-text-encoder', node.loc.start.line, node.loc.start.column + 1, node.start);
         } else if (INFLATE_NAME_SET.has(name)) {
           collector.push('no-runtime-inflate', node.loc.start.line, node.loc.start.column + 1, node.start);
+        } else if (ES2019_PLUS_GLOBAL_NAMES.has(name)) {
+          collector.push('no-es2019-builtins', node.loc.start.line, node.loc.start.column + 1, node.start);
         }
       }
     } else if (node.type === 'Property' && parent && parent.type === 'ObjectExpression' && !node.computed && node.shorthand && node.key.type === 'Identifier') {
@@ -954,7 +1059,10 @@ function readStaticMemberAfter(tokens, i) {
   }
   if (isDotToken(next)) {
     const prop = tokens[i + 2];
-    if (prop && prop.type === tt.name) return { name: String(prop.value), propIndex: i + 2, endIndex: i + 2 };
+    if (prop && (prop.type === tt.name || (prop.type && typeof prop.type.keyword === 'string'))) {
+      const name = prop.type === tt.name ? String(prop.value) : prop.type.keyword;
+      return { name, propIndex: i + 2, endIndex: i + 2 };
+    }
   }
   return null;
 }
@@ -996,6 +1104,21 @@ function walkTokens(tokens, policies, collector, source) {
             }
           }
         }
+        if (name === 'globalThis' && !isMethodOrPropertyKeyToken(tokens, i, contextAt) && !isParameterBindingToken(tokens, i, contextAt)) {
+          collector.pushAtOffset('no-es2019-builtins', t.start);
+        }
+        continue;
+      }
+
+      if (!afterDot && ES2019_PLUS_STATIC_MEMBERS.has(name)) {
+        const member = readStaticMemberAfter(tokens, i);
+        if (member) {
+          const rule = ruleForHolderMember(name, member.name);
+          if (rule) {
+            consumed.add(member.propIndex);
+            collector.pushAtOffset(rule, tokens[member.propIndex].start);
+          }
+        }
         continue;
       }
 
@@ -1013,6 +1136,22 @@ function walkTokens(tokens, policies, collector, source) {
             }
           }
         }
+        continue;
+      }
+
+      if (afterDot && name === 'prototype' && i >= 2) {
+        const owner = tokens[i - 2];
+        if (owner && owner.type === tt.name && BUILTIN_PROTOTYPE_OWNERS.has(String(owner.value))) {
+          const member = readStaticMemberAfter(tokens, i);
+          if (member && ES2019_PLUS_METHOD_NAMES.has(member.name)) {
+            consumed.add(member.propIndex);
+            collector.pushAtOffset('no-es2019-builtins', tokens[member.propIndex].start);
+          }
+        }
+      }
+
+      if (afterDot && ES2019_PLUS_METHOD_NAMES.has(name) && isCallStartAt(tokens, i + 1)) {
+        collector.pushAtOffset('no-es2019-builtins', t.start);
         continue;
       }
 
@@ -1045,6 +1184,16 @@ function walkTokens(tokens, policies, collector, source) {
         if (afterDot || isMethodOrPropertyKeyToken(tokens, i, contextAt) || isParameterBindingToken(tokens, i, contextAt)) continue;
         collector.pushAtOffset('no-runtime-inflate', t.start);
         continue;
+      }
+
+      if (ES2019_PLUS_GLOBAL_NAMES.has(name)) {
+        if (afterDot || isMethodOrPropertyKeyToken(tokens, i, contextAt) || isParameterBindingToken(tokens, i, contextAt)) continue;
+        collector.pushAtOffset('no-es2019-builtins', t.start);
+        continue;
+      }
+    } else if (t.type && typeof t.type.keyword === 'string' && isDotToken(prev)) {
+      if (ES2019_PLUS_METHOD_NAMES.has(t.type.keyword) && isCallStartAt(tokens, i + 1)) {
+        collector.pushAtOffset('no-es2019-builtins', t.start);
       }
     }
 
