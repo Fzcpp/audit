@@ -27,6 +27,11 @@
  *     (`layoutWasmPackagePath` / `layoutWasmBytes` / `layoutWasmModule` /
  *     `layoutWasmInstance` / `layoutInstance` / `layoutExports` /
  *     `layoutWasmExports`) fail closed with WX_AIR_BOOT_LEGACY_WASM_UNSUPPORTED.
+ *     The core is loaded path-only through an injected host (`options.host` for
+ *     tests) or `wx.WXWebAssembly`; ambient `WebAssembly` byte fallback and the
+ *     retired loader/byte options are gone (byte injection is inert). Provenance
+ *     is reported once as the single `core` / `coreWasm` record (the font shaper
+ *     reports only its `openedFaces`).
  *     Metrics require a baked FontAsset (`options.fontAsset` / `options.fontAssets`,
  *     e.g. games/<id>/font.faf1) — the sole metric authority (M273); without one
  *     the boot fails closed with WX_AIR_BOOT_FONT_REQUIRED. The retired explicit
@@ -98,9 +103,11 @@ export const WX_AIR_BOOT_EVIDENCE_LAYER = 'L1-static-host-shim';
 // 173 required exports = 170 namespace functions + 2 core ABI + memory).
 // Standalone layout/font shaper loading was retired.
 export const WX_AIR_CORE_WASM_PACKAGE_PATH = WX_ENTRY_AUDIT_CORE_WASM_PATHS.core;
+// Only live loader options are forwarded to loadWxCoreWasm. `host` is resolved
+// separately (options.host > options.wxWebAssembly > wx.WXWebAssembly); the
+// retired byte/fallback/mode options and `expectedExports` are gone.
 const CORE_LOADER_PASSTHROUGH_KEYS = Object.freeze([
-  'byteHost', 'mode', 'imports', 'readBytes', 'fetch', 'allowByteFallback', 'expectedExports', 'hostKind',
-  'brFallback', 'brPackagePath',
+  'hostKind', 'imports', 'instantiateWxWasmFn', 'brFallback', 'brPackagePath',
 ]);
 // M223: retired standalone two-wasm / standalone layout wasm options. Any
 // caller passing one fails closed instead of silently ignoring its wasm
@@ -167,19 +174,11 @@ const HOST_OPTION_KEYS = Object.freeze([
   'reuseCanvas',
 ]);
 
+// M336: the font shaper consumes only the preloaded validated core exports; the
+// retired loader/self-load keys are gone, so only the live shaper options
+// object is forwarded (faces/family/faceIndex/weight/style/defaults are built
+// explicitly in buildFontShaperOptions).
 const FONT_SHAPER_OPTION_KEYS = Object.freeze([
-  'byteHost',
-  'mode',
-  'imports',
-  'readBytes',
-  'fetch',
-  'allowByteFallback',
-  'expectedExports',
-  'host',
-  'wxWebAssembly',
-  'WXWebAssembly',
-  'hostKind',
-  'instantiateWxWasmFn',
   'fontShaperOptions',
 ]);
 
@@ -490,7 +489,7 @@ export async function createWxAirBoot(options = {}) {
   const passedLegacyWasmKeys = LEGACY_WASM_OPTION_KEYS.filter((key) => options[key] !== undefined);
   if (passedLegacyWasmKeys.length > 0) {
     throw new WxAirBootError(
-      `createWxAirBoot: legacy standalone two-wasm options (${passedLegacyWasmKeys.join(', ')}) were retired (M223); the single unified core audit_core.wasm is the only wasm source (pass coreWasmPackagePath/coreWasmBytes/coreExports for the core)`,
+      `createWxAirBoot: legacy standalone two-wasm options (${passedLegacyWasmKeys.join(', ')}) were retired (M223); the single unified core audit_core.wasm is the only wasm source (pass coreWasmPackagePath/coreExports for the core)`,
       WX_AIR_BOOT_ERROR_CODES.LEGACY_WASM_UNSUPPORTED,
     );
   }
@@ -649,7 +648,6 @@ export async function createWxAirBoot(options = {}) {
           mode: 'injected',
           hostKind: null,
           hostSource: null,
-          usedByteFallback: false,
           usedBrFallback: false,
           exportCount: Object.keys(coreExports).length,
           expectedExportCount: WASM_EXPORT_PROFILES['audit-core'].expectedExportCount,
@@ -664,12 +662,9 @@ export async function createWxAirBoot(options = {}) {
         if (options.host !== undefined) coreLoaderOptions.host = options.host;
         else if (options.wxWebAssembly !== undefined) coreLoaderOptions.host = options.wxWebAssembly;
         else if (wx && wx.WXWebAssembly !== undefined) coreLoaderOptions.host = wx.WXWebAssembly;
-        else if (wx && wx.WebAssembly !== undefined) coreLoaderOptions.host = wx.WebAssembly;
         for (const key of CORE_LOADER_PASSTHROUGH_KEYS) {
           if (options[key] !== undefined) coreLoaderOptions[key] = options[key];
         }
-        if (options.coreWasmBytes !== undefined) coreLoaderOptions.bytes = options.coreWasmBytes;
-        if (options.instantiateWxWasmFn !== undefined) coreLoaderOptions.instantiateWxWasmFn = options.instantiateWxWasmFn;
         let coreResult;
         try {
           coreResult = await loadWxCoreWasm(coreLoaderOptions);
@@ -687,10 +682,9 @@ export async function createWxAirBoot(options = {}) {
           injected: false,
           path: typeof coreResult.corePath === 'string' ? coreResult.corePath : pkgPath,
           requestedPath: pkgPath,
-          mode: typeof coreResult.mode === 'string' ? coreResult.mode : null,
+          mode: 'wx-path',
           hostKind: typeof coreResult.hostKind === 'string' ? coreResult.hostKind : null,
           hostSource: typeof coreResult.hostSource === 'string' ? coreResult.hostSource : null,
-          usedByteFallback: coreResult.usedByteFallback === true,
           usedBrFallback: coreResult.coreBrFallback === true,
           attemptedPaths: Array.isArray(coreResult.attemptedPaths) ? coreResult.attemptedPaths.slice() : [pkgPath],
           exportCount: Object.keys(coreExports).length,
@@ -770,19 +764,11 @@ export async function createWxAirBoot(options = {}) {
       );
     }
     const shaper = fontResult.shaper;
-    // The single core load (path/mode/host/br fallback) is the font wasm
-    // provenance.
-    const fontWasmMeta = {
-      profile: 'audit-core',
-      path: coreWasmMeta.path,
-      mode: coreWasmMeta.mode,
-      hostKind: coreWasmMeta.hostKind,
-      hostSource: coreWasmMeta.hostSource,
-      usedByteFallback: coreWasmMeta.usedByteFallback,
-      usedBrFallback: coreWasmMeta.usedBrFallback,
-      exportCount: fontResult.exportCount,
-      openedFaces: Array.isArray(fontResult.openedFaces) ? fontResult.openedFaces.map((entry) => ({ ...entry })) : [],
-    };
+    // The single unified core load is reported once as `core` / `coreWasm`;
+    // the font shaper contributes only the faces it opened from that core.
+    const fontOpenedFaces = Array.isArray(fontResult.openedFaces)
+      ? fontResult.openedFaces.map((entry) => ({ ...entry }))
+      : [];
     // M273: the baked FontAsset is the sole metric authority; the assembly
     // builds its FontAsset metrics provider from the forwarded options (a
     // FontAsset was required above, and explicit provider injection fails closed).
@@ -1051,8 +1037,7 @@ export async function createWxAirBoot(options = {}) {
           ? { ...animAdapterMeta, bound: animKernelAdapter !== null }
           : { bound: false },
         font: {
-          ...fontWasmMeta,
-          openedFaces: fontWasmMeta.openedFaces.map((entry) => ({ ...entry })),
+          openedFaces: fontOpenedFaces.map((entry) => ({ ...entry })),
         },
         assembly: assemblyStats,
         input: inputStats,
@@ -1072,10 +1057,6 @@ export async function createWxAirBoot(options = {}) {
       coreWasm: coreWasmMeta
         ? { ...coreWasmMeta, attemptedPaths: coreWasmMeta.attemptedPaths ? coreWasmMeta.attemptedPaths.slice() : undefined }
         : null,
-      fontWasm: {
-        ...fontWasmMeta,
-        openedFaces: fontWasmMeta.openedFaces.map((entry) => ({ ...entry })),
-      },
       assembly,
       runtime: assembly.runtime,
       inputBridge,

@@ -10,10 +10,10 @@
 //   路径守卫 fail-closed：拒绝 ..、前导 /、盘符/scheme、?/# 查询串与片段、
 //   反斜杠、字节源对象等；绝不静默吞掉查询串（docs/07 §4.3 的 ?v= 踩坑）。
 // - 兼容宿主返回 { instance, module } 或直接 instance 两种形状（同步或 Promise）。
-// - 宿主可注入（options.host / byteHost / readBytes / fetch / bytes），默认按
-//   globalThis.WXWebAssembly → WebAssembly 适配；标准 WebAssembly 或不支持路径
-//   字符串（或路径 instantiate 失败）时走 arrayBuffer + instantiate 兜底
-//   （不使用流式编译，也不隐式发起远程下载）。
+// - 宿主可注入（options.host，测试用模拟 WXWebAssembly）；默认仅按
+//   globalThis.WXWebAssembly 适配（微信小游戏最终宿主）。不保留环境性
+//   宿主字节兜底：WXWebAssembly.instantiate 只接受代码包内相对路径
+//   字符串，字节实例化只存在于测试侧注入宿主 helper（test/platform-wx/**）。
 // - 导出名列表校验（统一 audit-core ABI v3 profile：173 必需导出 = 170 命名空间
 //   函数 + 2 core ABI + memory；M289 起 3 个可选 content-info 导出
 //   air_style_content_count/_len/_ptr 全有或全无，允许 178，另允许
@@ -46,8 +46,6 @@ export const WX_WASM_ERROR_CODES = Object.freeze({
   MISSING_EXPORTS: 'WX_WASM_MISSING_EXPORTS',
   UNEXPECTED_EXPORTS: 'WX_WASM_UNEXPECTED_EXPORTS',
   OPTIONAL_EXPORTS_PARTIAL: 'WX_WASM_OPTIONAL_EXPORTS_PARTIAL',
-  FALLBACK_UNAVAILABLE: 'WX_WASM_FALLBACK_UNAVAILABLE',
-  FALLBACK_FAILED: 'WX_WASM_FALLBACK_FAILED',
   CORE_UNAVAILABLE: 'WX_WASM_CORE_UNAVAILABLE',
   CORE_ABI_INVALID: 'WX_WASM_CORE_ABI_INVALID',
   NON_CANONICAL_CORE_PATH: 'WX_WASM_NON_CANONICAL_CORE_PATH',
@@ -372,17 +370,9 @@ const WASM_PROFILE_ALLOWED_SETS = Object.freeze(
 
 const HOST_KINDS = Object.freeze(['wxwebassembly', 'webassembly', 'injected']);
 const HOST_KIND_SET = new Set(HOST_KINDS);
-const LOADER_MODES = Object.freeze(['auto', 'wx-path', 'bytes']);
-const LOADER_MODE_SET = new Set(LOADER_MODES);
 
 function isPlainObject(v) {
   return v !== null && typeof v === 'object' && !Array.isArray(v);
-}
-
-function isByteSource(v) {
-  return v instanceof ArrayBuffer
-    || (typeof SharedArrayBuffer !== 'undefined' && v instanceof SharedArrayBuffer)
-    || ArrayBuffer.isView(v);
 }
 
 function describeValue(v) {
@@ -689,7 +679,6 @@ function hasInstantiate(host) {
 }
 
 function inferHostKind(host) {
-  if (typeof WebAssembly !== 'undefined' && WebAssembly && host === WebAssembly) return 'webassembly';
   if (typeof WXWebAssembly !== 'undefined' && WXWebAssembly && host === WXWebAssembly) return 'wxwebassembly';
   if (typeof host.Module === 'function' && typeof host.Instance === 'function' && typeof host.Memory === 'function') {
     return 'webassembly';
@@ -720,33 +709,11 @@ function resolveHost(options) {
   if (typeof WXWebAssembly !== 'undefined' && hasInstantiate(WXWebAssembly)) {
     return { host: WXWebAssembly, hostKind: 'wxwebassembly', hostSource: 'WXWebAssembly' };
   }
-  if (typeof WebAssembly !== 'undefined' && hasInstantiate(WebAssembly)) {
-    return { host: WebAssembly, hostKind: 'webassembly', hostSource: 'WebAssembly' };
-  }
   throw new WxWasmLoaderError(
-    'instantiateWxWasm: no wasm host available (WXWebAssembly/WebAssembly are undefined and options.host was not provided)',
+    'instantiateWxWasm: no wasm host available (WXWebAssembly is undefined and options.host was not provided)',
     WX_WASM_ERROR_CODES.HOST_UNAVAILABLE,
     { phase: 'host' },
   );
-}
-
-function resolveByteHost(options, hostInfo, purpose) {
-  if (Object.prototype.hasOwnProperty.call(options, 'byteHost') && options.byteHost !== undefined) {
-    if (!hasInstantiate(options.byteHost)) {
-      throw new WxWasmLoaderError(
-        'options.byteHost must expose instantiate(ArrayBuffer|ArrayBufferView, imports)',
-        WX_WASM_ERROR_CODES.FALLBACK_UNAVAILABLE,
-        { phase: 'bytes-host' },
-      );
-    }
-    return { host: options.byteHost, hostKind: inferHostKind(options.byteHost), hostSource: 'options.byteHost' };
-  }
-  if (hostInfo.hostKind === 'webassembly') return hostInfo;
-  if (purpose === 'primary' && hostInfo.hostKind === 'injected') return hostInfo;
-  if (typeof WebAssembly !== 'undefined' && hasInstantiate(WebAssembly) && WebAssembly !== hostInfo.host) {
-    return { host: WebAssembly, hostKind: 'webassembly', hostSource: 'WebAssembly' };
-  }
-  return null;
 }
 
 function normalizeInstantiateResult(raw, cleanPath, phase) {
@@ -777,69 +744,6 @@ function normalizeInstantiateResult(raw, cleanPath, phase) {
   return { instance: candidate, exports: exportsObj, module: moduleObj };
 }
 
-async function fetchWasmBytes(fetchFn, cleanPath) {
-  const res = await fetchFn(cleanPath);
-  if (!res) throw new Error(`fetch(${cleanPath}) returned ${describeValue(res)}`);
-  let buf;
-  if (typeof res.arrayBuffer === 'function') {
-    // 小游戏 fetch 不是标准 Response：不读 ok/status，也不走流式编译，只认 arrayBuffer()。
-    buf = await res.arrayBuffer();
-  } else if (isByteSource(res)) {
-    buf = res;
-  } else {
-    throw new Error(`fetch(${cleanPath}) response must expose arrayBuffer() (non-standard wx fetch still provides arrayBuffer; streaming compile is not used)`);
-  }
-  if (!isByteSource(buf)) {
-    throw new Error(`fetch(${cleanPath}).arrayBuffer() must resolve to an ArrayBuffer or ArrayBufferView, got ${describeValue(buf)}`);
-  }
-  return buf;
-}
-
-async function readWasmBytes(options, cleanPath) {
-  if (options.bytes !== undefined) return options.bytes;
-  let source = null;
-  try {
-    if (typeof options.readBytes === 'function') {
-      source = 'options.readBytes';
-      const out = await options.readBytes(cleanPath);
-      if (!isByteSource(out)) {
-        throw new Error(`readBytes(${cleanPath}) must return an ArrayBuffer or ArrayBufferView, got ${describeValue(out)}`);
-      }
-      return out;
-    }
-    if (typeof options.fetch === 'function') {
-      source = 'options.fetch';
-      return await fetchWasmBytes(options.fetch, cleanPath);
-    }
-  } catch (e) {
-    throw new WxWasmLoaderError(
-      `instantiateWxWasm(${cleanPath}): failed to load wasm bytes via ${source}: ${errorMessage(e)}`,
-      WX_WASM_ERROR_CODES.FALLBACK_FAILED,
-      { phase: 'bytes-source', path: cleanPath, cause: e },
-    );
-  }
-  throw new WxWasmLoaderError(
-    `instantiateWxWasm(${cleanPath}): no wasm bytes source configured (provide options.bytes, options.readBytes(path), or options.fetch(path))`,
-    WX_WASM_ERROR_CODES.FALLBACK_UNAVAILABLE,
-    { phase: 'bytes-source', path: cleanPath },
-  );
-}
-
-async function loadViaBytes(byteHostInfo, options, cleanPath, imports, phase) {
-  const bytes = await readWasmBytes(options, cleanPath);
-  let raw;
-  try {
-    raw = await byteHostInfo.host.instantiate(bytes, imports);
-  } catch (e) {
-    throw new WxWasmLoaderError(
-      `instantiateWxWasm(${cleanPath}): byte instantiate failed: ${errorMessage(e)}`,
-      WX_WASM_ERROR_CODES.FALLBACK_FAILED,
-      { phase: `${phase}-instantiate`, path: cleanPath, cause: e, hostKind: byteHostInfo.hostKind },
-    );
-  }
-  return normalizeInstantiateResult(raw, cleanPath, `${phase}-instantiate`);
-}
-
 function validateLoadedExports(norm, options, cleanPath) {
   try {
     norm.exports = validateWasmExports(norm.exports, options);
@@ -851,14 +755,12 @@ function validateLoadedExports(norm, options, cleanPath) {
 }
 
 function buildResult(entry) {
-  const { cleanPath, hostInfo, mode, usedByteFallback, norm, expected, fallbackReason } = entry;
+  const { cleanPath, hostInfo, norm, expected } = entry;
   const exportNames = Object.keys(norm.exports);
   return {
     path: cleanPath,
     hostSource: hostInfo.hostSource,
     hostKind: hostInfo.hostKind,
-    mode,
-    usedByteFallback,
     validatedExports: expected.expectedNames !== null,
     profile: expected.profileName,
     // Fresh copy: callers may mutate the result without touching the frozen
@@ -869,136 +771,39 @@ function buildResult(entry) {
     instance: norm.instance,
     module: norm.module,
     exports: norm.exports,
-    fallbackReason: fallbackReason === undefined ? null : fallbackReason,
   };
 }
 
-function hasFallbackBytesSource(options) {
-  return options.bytes !== undefined || typeof options.readBytes === 'function' || typeof options.fetch === 'function';
-}
-
-// 加载并实例化包内 wasm。
+// 加载并实例化包内 wasm（path-only：WXWebAssembly.instantiate 只接受包内路径字符串）。
 // 签名：instantiateWxWasm(packagePath, options = {}) → Promise<结果对象>
-// 结果对象字段：path、hostSource、hostKind、mode（'wx-path'|'bytes'|'bytes-fallback'）、
-// usedByteFallback、validatedExports、profile、expectedExports、exportCount、
-// exportNames、instance、module、exports、fallbackReason。
-// options：host/hostKind/mode/imports/profile/expectedExports/bytes/readBytes/fetch/
-// byteHost/allowByteFallback。失败抛 WxWasmLoaderError（code/errCode 见
-// WX_WASM_ERROR_CODES），绝不把失败伪装为成功。
+// 结果对象字段：path、hostSource、hostKind、validatedExports、profile、
+// expectedExports、exportCount、exportNames、instance、module、exports。
+// options：host/hostKind/imports/profile/expectedExports。失败抛 WxWasmLoaderError
+// （code/errCode 见 WX_WASM_ERROR_CODES），绝不把失败伪装为成功。
 export async function instantiateWxWasm(packagePath, options = {}) {
   if (!isPlainObject(options)) throw new TypeError('instantiateWxWasm: options must be a plain object');
   const cleanPath = cleanPackageWasmPath(packagePath);
 
-  const mode = options.mode === undefined ? 'auto' : options.mode;
-  if (typeof mode !== 'string' || !LOADER_MODE_SET.has(mode)) {
-    throw optionError(`options.mode must be one of ${LOADER_MODES.join(', ')}, got ${describeValue(options.mode)}`);
-  }
   if (options.imports !== undefined && !isPlainObject(options.imports)) {
     throw optionError('options.imports must be a plain object');
-  }
-  if (options.readBytes !== undefined && typeof options.readBytes !== 'function') {
-    throw optionError('options.readBytes must be a function');
-  }
-  if (options.fetch !== undefined && typeof options.fetch !== 'function') {
-    throw optionError('options.fetch must be a function');
-  }
-  if (options.bytes !== undefined && !isByteSource(options.bytes)) {
-    throw optionError(`options.bytes must be an ArrayBuffer or ArrayBufferView, got ${describeValue(options.bytes)}`);
-  }
-  if (options.allowByteFallback !== undefined && typeof options.allowByteFallback !== 'boolean') {
-    throw optionError('options.allowByteFallback must be a boolean');
   }
   const expected = resolveExpectedExports(options);
   const imports = options.imports === undefined ? {} : options.imports;
   const hostInfo = resolveHost(options);
-  const effectiveMode = mode === 'auto'
-    ? (hostInfo.hostKind === 'webassembly' ? 'bytes' : 'wx-path')
-    : mode;
 
-  if (effectiveMode === 'bytes') {
-    const byteHostInfo = resolveByteHost(options, hostInfo, 'primary');
-    if (!byteHostInfo) {
-      throw new WxWasmLoaderError(
-        `instantiateWxWasm(${cleanPath}): byte instantiate requested but no byte-capable WebAssembly host is available`,
-        WX_WASM_ERROR_CODES.FALLBACK_UNAVAILABLE,
-        { phase: 'bytes-host', path: cleanPath },
-      );
-    }
-    const norm = validateLoadedExports(await loadViaBytes(byteHostInfo, options, cleanPath, imports, 'bytes'), options, cleanPath);
-    return buildResult({ cleanPath, hostInfo: byteHostInfo, mode: 'bytes', usedByteFallback: false, norm, expected });
-  }
-
-  let pathError = null;
+  let raw;
   try {
-    const raw = await hostInfo.host.instantiate(cleanPath, imports);
-    const norm = validateLoadedExports(normalizeInstantiateResult(raw, cleanPath, 'wx-path'), options, cleanPath);
-    return buildResult({ cleanPath, hostInfo, mode: 'wx-path', usedByteFallback: false, norm, expected });
+    raw = await hostInfo.host.instantiate(cleanPath, imports);
   } catch (e) {
-    if (e instanceof WxWasmLoaderError
-      && (e.code === WX_WASM_ERROR_CODES.INVALID_RESULT
-        || e.code === WX_WASM_ERROR_CODES.MISSING_EXPORTS
-        || e.code === WX_WASM_ERROR_CODES.EXPORTS_INVALID
-        || e.code === WX_WASM_ERROR_CODES.UNEXPECTED_EXPORTS
-        || e.code === WX_WASM_ERROR_CODES.OPTIONAL_EXPORTS_PARTIAL)) {
-      // 结果形状/导出 ABI 失败不得用字节兜底掩盖（fail-closed）。
-      throw e;
-    }
-    if (e instanceof WxWasmLoaderError && e.code === WX_WASM_ERROR_CODES.INSTANTIATE_FAILED) {
-      pathError = e;
-    } else {
-      pathError = new WxWasmLoaderError(
-        `instantiateWxWasm(${cleanPath}): WXWebAssembly.instantiate(path) failed: ${errorMessage(e)}`,
-        WX_WASM_ERROR_CODES.INSTANTIATE_FAILED,
-        { phase: 'wx-path', path: cleanPath, cause: e, hostKind: hostInfo.hostKind },
-      );
-    }
-  }
-
-  if (!hasFallbackBytesSource(options) || options.allowByteFallback === false) throw pathError;
-
-  let byteHostInfo = null;
-  try {
-    byteHostInfo = resolveByteHost(options, hostInfo, 'fallback');
-  } catch (e) {
-    if (e instanceof WxWasmLoaderError) {
-      if (e.path === undefined) e.path = cleanPath;
-      if (e.primaryError === undefined) e.primaryError = pathError;
-    }
-    throw e;
-  }
-  if (!byteHostInfo) {
+    if (e instanceof WxWasmLoaderError && e.code === WX_WASM_ERROR_CODES.INSTANTIATE_FAILED) throw e;
     throw new WxWasmLoaderError(
-      `instantiateWxWasm(${cleanPath}): path instantiate failed (${errorMessage(pathError)}) and no byte-capable WebAssembly host is available for fallback`,
-      WX_WASM_ERROR_CODES.FALLBACK_UNAVAILABLE,
-      { phase: 'bytes-host', path: cleanPath, cause: pathError, primaryError: pathError },
+      `instantiateWxWasm(${cleanPath}): WXWebAssembly.instantiate(path) failed: ${errorMessage(e)}`,
+      WX_WASM_ERROR_CODES.INSTANTIATE_FAILED,
+      { phase: 'wx-path', path: cleanPath, cause: e, hostKind: hostInfo.hostKind },
     );
   }
-
-  let norm;
-  try {
-    norm = await loadViaBytes(byteHostInfo, options, cleanPath, imports, 'bytes-fallback');
-  } catch (e) {
-    if (e instanceof WxWasmLoaderError) {
-      if (e.path === undefined) e.path = cleanPath;
-      if (e.primaryError === undefined) e.primaryError = pathError;
-      throw e;
-    }
-    throw new WxWasmLoaderError(
-      `instantiateWxWasm(${cleanPath}): byte fallback failed: ${errorMessage(e)}`,
-      WX_WASM_ERROR_CODES.FALLBACK_FAILED,
-      { phase: 'bytes-fallback', path: cleanPath, cause: e, primaryError: pathError },
-    );
-  }
-  validateLoadedExports(norm, options, cleanPath);
-  return buildResult({
-    cleanPath,
-    hostInfo: byteHostInfo,
-    mode: 'bytes-fallback',
-    usedByteFallback: true,
-    norm,
-    expected,
-    fallbackReason: errorMessage(pathError),
-  });
+  const norm = validateLoadedExports(normalizeInstantiateResult(raw, cleanPath, 'wx-path'), options, cleanPath);
+  return buildResult({ cleanPath, hostInfo, norm, expected });
 }
 
 // M186/M223/M232/M256: single unified-core load path (audit_core.wasm / audit_core.wasm.br,
@@ -1010,8 +815,6 @@ export async function instantiateWxWasm(packagePath, options = {}) {
 // throws a typed WX_WASM_CORE_UNAVAILABLE error listing every attempt.
 const CORE_RETRYABLE_ERROR_CODES = new Set([
   WX_WASM_ERROR_CODES.INSTANTIATE_FAILED,
-  WX_WASM_ERROR_CODES.FALLBACK_FAILED,
-  WX_WASM_ERROR_CODES.FALLBACK_UNAVAILABLE,
 ]);
 
 export function coreWasmBrPath(cleanPath) {
@@ -1082,14 +885,15 @@ export function verifyCoreWasmAbi(exportsObj, label = 'audit-core') {
 // profile (173 required exports / 178 allowed: 170 namespace + 3 optional
 // content-info + 2 core ABI + memory + __data_end/__heap_base, abi 3, caps
 // 0x1ffe, strict unexpected-export rejection, ABI probe).
-// Signature mirrors instantiateWxWasm's options object plus:
+// Options:
 //   - options.packagePath (default WX_ENTRY_AUDIT_CORE_WASM_PATHS.core; only
 //     canonical audit-wasm/audit_core.wasm[.br] paths are accepted)
 //   - options.brPackagePath (explicit .wasm.br twin; default `${path}.br`;
 //     only canonical audit-wasm/audit_core.wasm[.br] paths are accepted)
-//   - options.brFallback (default true; skipped for explicit `.wasm.br` input,
-//     `bytes` input or `mode: 'bytes'`; an injected instantiateWxWasmFn
-//     receives both candidate paths)
+//   - options.brFallback (default true; skipped for explicit `.wasm.br` input;
+//     an injected instantiateWxWasmFn receives both candidate paths)
+//   - options.host / options.hostKind / options.imports (path instantiate host
+//     injection for tests; default host is WXWebAssembly)
 //   - options.instantiateWxWasmFn (test/integration injection)
 // Every non-canonical package path fails closed with
 // WX_WASM_NON_CANONICAL_CORE_PATH before any instantiate attempt.
@@ -1130,14 +934,12 @@ export async function loadWxCoreWasm(options = {}) {
     throw optionError(`options.instantiateWxWasmFn must be a function, got ${describeValue(options.instantiateWxWasmFn)}`);
   }
   const loaderOptions = { profile: WX_WASM_CORE_PROFILE };
-  for (const key of ['host', 'hostKind', 'byteHost', 'mode', 'imports', 'readBytes', 'fetch', 'bytes', 'allowByteFallback']) {
+  for (const key of ['host', 'hostKind', 'imports']) {
     if (options[key] !== undefined) loaderOptions[key] = options[key];
   }
   const brFallbackEnabled = options.brFallback !== false
     && brCandidate !== null
-    && brCandidate !== cleanPath
-    && options.bytes === undefined
-    && options.mode !== 'bytes';
+    && brCandidate !== cleanPath;
 
   const attempt = async (candidatePath) => {
     const raw = await instantiateFn(candidatePath, { ...loaderOptions });

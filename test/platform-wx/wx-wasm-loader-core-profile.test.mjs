@@ -66,6 +66,25 @@ function makeMockExports(names) {
   return out;
 }
 
+// M336 test helper: byte instantiate lives in tests (the production loader is
+// path-only). Maps canonical package paths to committed wasm bytes and lets
+// Node's WebAssembly do the byte compile behind an injected path host.
+function createBytePathHost(entries) {
+  const calls = [];
+  return {
+    calls,
+    host: {
+      instantiate(packagePath, imports) {
+        calls.push(packagePath);
+        if (!Object.prototype.hasOwnProperty.call(entries, packagePath) || entries[packagePath] === null) {
+          return Promise.reject(new Error(`missing ${packagePath}`));
+        }
+        return WebAssembly.instantiate(entries[packagePath], imports || {});
+      },
+    },
+  };
+}
+
 const isLoaderError = (code) => (e) => e instanceof WxWasmLoaderError
   && e.code === code && e.errCode === code;
 
@@ -278,7 +297,7 @@ test('audit-core profile fails closed on missing exports (namespace, core ABI, m
     }),
     isLoaderError('WX_WASM_MISSING_EXPORTS'),
   );
-  assert.equal(readCalls, 0, 'missing exports must not be masked by byte fallback');
+  assert.equal(readCalls, 0, 'missing exports fail closed (retired readBytes option is never consulted)');
 });
 
 test('audit-core profile rejects unexpected extra exports fail-closed', async () => {
@@ -311,7 +330,7 @@ test('audit-core profile rejects unexpected extra exports fail-closed', async ()
       && e.unexpected.includes('bogus_a') && e.unexpected.includes('bogus_b'),
   );
 
-  // instantiateWxWasm: extra exports reject and never trigger byte fallback.
+  // instantiateWxWasm: extra exports reject fail-closed (retired byte-source options stay inert).
   let readCalls = 0;
   await assert.rejects(
     instantiateWxWasm('audit_core.wasm', {
@@ -321,7 +340,7 @@ test('audit-core profile rejects unexpected extra exports fail-closed', async ()
     }),
     isLoaderError('WX_WASM_UNEXPECTED_EXPORTS'),
   );
-  assert.equal(readCalls, 0, 'unexpected exports must not be masked by byte fallback');
+  assert.equal(readCalls, 0, 'unexpected exports fail closed (retired readBytes option is never consulted)');
 });
 
 test('audit-core profile rejects malformed exports objects and wrong export types', async () => {
@@ -698,43 +717,39 @@ test('M186 loadWxCoreWasm loads plain, falls back to .wasm.br once, and fails cl
   assert.deepEqual(disabledCalls, ['audit-wasm/audit_core.wasm']);
 });
 
-test('M232/M256 loadWxCoreWasm validates the committed ABI v3 audit_core.wasm and its .br twin bytes end-to-end', async () => {
+test('M232/M256/M336 loadWxCoreWasm validates the committed ABI v3 audit_core.wasm and its .br twin through an injected path host (byte instantiate lives in the test helper)', async () => {
   const corePath = path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist-v3', 'audit_core.wasm');
   const coreBrPath = `${corePath}.br`;
   const plain = new Uint8Array(fs.readFileSync(corePath));
   const br = new Uint8Array(fs.readFileSync(coreBrPath));
   const decompressed = new Uint8Array(brotliDecompressSync(br));
-
-  const fromPlain = await loadWxCoreWasm({ bytes: plain });
-  assert.equal(fromPlain.profile, 'audit-core');
   const committedCount = distExports(WASM_DISTS.coreV3).length;
   assert.equal(committedCount, 178);
+
+  const plainHost = createBytePathHost({ 'audit-wasm/audit_core.wasm': plain });
+  const fromPlain = await loadWxCoreWasm({ host: plainHost.host });
+  assert.deepEqual(plainHost.calls, ['audit-wasm/audit_core.wasm']);
+  assert.equal(fromPlain.profile, 'audit-core');
   assert.equal(fromPlain.exportCount, committedCount);
   assert.equal(fromPlain.coreAbiVersion, 3);
   assert.equal(fromPlain.capabilities, 0x1ffe);
-  assert.equal(fromPlain.mode, 'bytes');
+  assert.equal(fromPlain.coreBrFallback, false);
+  assert.equal(fromPlain.mode, undefined, 'retired loader byte mode field is gone');
 
   // M256 negative: the retired ABI v2 dist-v2 bytes fail closed (missing v3 exports).
   const v2Plain = new Uint8Array(fs.readFileSync(WASM_DISTS.coreV2));
+  const v2Host = createBytePathHost({ 'audit-wasm/audit_core.wasm': v2Plain });
   await assert.rejects(
-    () => loadWxCoreWasm({ bytes: v2Plain, brFallback: false }),
+    () => loadWxCoreWasm({ host: v2Host.host, brFallback: false }),
     (e) => e instanceof WxWasmLoaderError && e.code === WX_WASM_ERROR_CODES.MISSING_EXPORTS,
   );
+  assert.deepEqual(v2Host.calls, ['audit-wasm/audit_core.wasm']);
 
-  const fromBrBytes = await loadWxCoreWasm({ bytes: decompressed });
-  assert.equal(fromBrBytes.exportCount, committedCount);
-
-  // Mock WXWebAssembly path host serving only the committed .br twin.
-  const served = [];
-  const host = {
-    instantiate(p, imports) {
-      served.push(p);
-      if (p === 'audit-wasm/audit_core.wasm.br') return WebAssembly.instantiate(decompressed, imports || {});
-      return Promise.reject(new Error(`missing ${p}`));
-    },
-  };
-  const viaHost = await loadWxCoreWasm({ host });
-  assert.deepEqual(served, ['audit-wasm/audit_core.wasm', 'audit-wasm/audit_core.wasm.br']);
+  // Mock WXWebAssembly path host serving only the committed .br twin: plain
+  // misses and the .br retry succeeds with the decompressed bytes.
+  const brHost = createBytePathHost({ 'audit-wasm/audit_core.wasm.br': decompressed });
+  const viaHost = await loadWxCoreWasm({ host: brHost.host });
+  assert.deepEqual(brHost.calls, ['audit-wasm/audit_core.wasm', 'audit-wasm/audit_core.wasm.br']);
   assert.equal(viaHost.coreBrFallback, true);
   assert.equal(viaHost.corePath, 'audit-wasm/audit_core.wasm.br');
   assert.equal(viaHost.exportCount, committedCount);
@@ -778,7 +793,7 @@ test('M289 audit-core optional content-info group: base 175 and full 178 accepte
       && e.invalid.some((item) => item.name === 'air_style_content_ptr'),
   );
 
-  // Partial trio through instantiateWxWasm never triggers byte fallback.
+  // Partial trio through instantiateWxWasm fails closed (retired byte options stay inert).
   let readCalls = 0;
   const partialExports = makeMockExports([...baseNames, AUDIT_CORE_OPTIONAL_EXPORTS[0]]);
   await assert.rejects(
@@ -789,5 +804,5 @@ test('M289 audit-core optional content-info group: base 175 and full 178 accepte
     }),
     isLoaderError('WX_WASM_OPTIONAL_EXPORTS_PARTIAL'),
   );
-  assert.equal(readCalls, 0, 'partial optional group must not be masked by byte fallback');
+  assert.equal(readCalls, 0, 'partial optional group fails closed (retired readBytes option is never consulted)');
 });
