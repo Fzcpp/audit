@@ -39,6 +39,13 @@
  *     `SVG_CORE_ADAPTER_CAPABILITY_MISSING` before any SVG export is called;
  *   - all 9 `air_svg_*` exports must be callable and
  *     `air_svg_abi_version() === 1`;
+ *   - the optional M393 `air_svg_query_*` surface (Cargo feature `svg-query`)
+ *     is feature-detected: all 6 exports absent -> `adapter.queryKernel` is
+ *     null and the SVG query helpers stay on the JS oracle; all 6 present ->
+ *     `adapter.queryKernel` carries the query adapter (ABI version 1);
+ *     a partial surface or a wrong `air_svg_query_abi_version()` fails
+ *     closed with a typed `QUERY_EXPORTS_INVALID` /
+ *     `QUERY_ABI_VERSION_MISMATCH` / `QUERY_PROBE_FAILED` error;
  *   - every export call is guarded (traps -> `EXPORT_CALL_FAILED`; malformed
  *     status/pointer/length results -> typed errors), pointers are re-read
  *     from the live memory buffer after every call that may grow memory and
@@ -51,14 +58,25 @@
  * the loaded core once for production entry points (`serializeSvgNode` from
  * `index.mjs`, `createSvgRasterCache`, `createSvgResourceRegistry`); explicit
  * per-call / per-factory `svgCore` / `core` / `unifiedCore` options win over
- * the configured default. With no binding available every production entry
- * fails closed with `SVG_CORE_ADAPTER_CORE_REQUIRED`.
+ * the configured default. `configureSvgCore` also feature-detects the
+ * optional `air_svg_query_*` exports and installs the SVG query kernel when
+ * the core carries them (absent -> the JS oracle stays in charge; see
+ * `svg-query.mjs` `configureSvgQueryKernelFromBinding`). With no binding
+ * available every production entry fails closed with
+ * `SVG_CORE_ADAPTER_CORE_REQUIRED`.
  *
  * Pure JS + WebAssembly only: no Node built-ins, no host globals, no
  * dynamic code generation, LF endings.
  */
 
 import { decodeUtf8Strict, packSvg1 } from './svg1-packer.mjs';
+import {
+  SVG_QUERY_KERNEL_ABI_VERSION,
+  SVG_QUERY_KERNEL_REQUIRED_FUNCTIONS,
+  configureSvgQueryKernel,
+  createSvgQueryKernelAdapter,
+  getSvgQueryKernel,
+} from './svg-query.mjs';
 
 export const SVG_CORE_ADAPTER_NAME = 'svg-core-adapter';
 export const SVG_CORE_NAMESPACE = 'svg';
@@ -123,6 +141,16 @@ export const SVG_CORE_REQUIRED_FUNCTIONS = Object.freeze([
 export const SVG_CORE_REQUIRED_EXPORTS = Object.freeze([
   'memory',
   ...SVG_CORE_REQUIRED_FUNCTIONS,
+]);
+
+// M403: optional SVG-1 query kernel surface (`air_svg_query_*`, Cargo feature
+// `svg-query`, M393). Feature-detected on the unified core exports: absent ->
+// the JS oracle stays in charge (`adapter.queryKernel === null`); present ->
+// `adapter.queryKernel` carries the query adapter; a partial surface or a
+// wrong `air_svg_query_abi_version()` fails closed.
+export const SVG_CORE_QUERY_ABI_VERSION = SVG_QUERY_KERNEL_ABI_VERSION;
+export const SVG_CORE_QUERY_REQUIRED_FUNCTIONS = Object.freeze([
+  ...SVG_QUERY_KERNEL_REQUIRED_FUNCTIONS,
 ]);
 
 export const SVG_CORE_STATUS = Object.freeze({
@@ -201,6 +229,9 @@ export const SVG_CORE_ERROR = Object.freeze({
   SERIALIZE_FAILED: 'SVG_CORE_ADAPTER_SERIALIZE_FAILED',
   MALFORMED_OUTPUT: 'SVG_CORE_ADAPTER_MALFORMED_OUTPUT',
   INVALID_UTF8: 'SVG_CORE_ADAPTER_INVALID_UTF8',
+  QUERY_EXPORTS_INVALID: 'SVG_CORE_ADAPTER_QUERY_EXPORTS_INVALID',
+  QUERY_PROBE_FAILED: 'SVG_CORE_ADAPTER_QUERY_PROBE_FAILED',
+  QUERY_ABI_VERSION_MISMATCH: 'SVG_CORE_ADAPTER_QUERY_ABI_VERSION_MISMATCH',
 });
 
 export const SVG_CORE_OPTION_KEYS = Object.freeze([
@@ -672,6 +703,69 @@ function probeSvgExports(exportsObj) {
   }
 }
 
+function probeSvgQuerySurface(exportsObj, memory) {
+  const present = [];
+  const missing = [];
+  const fns = {};
+  for (const name of SVG_CORE_QUERY_REQUIRED_FUNCTIONS) {
+    const res = safeRead(exportsObj, name);
+    if (!res.ok) {
+      fail(
+        `svg-core-adapter: reading exports.${name} threw: ${errorText(res.error)}`,
+        SVG_CORE_ERROR.INVALID_EXPORTS,
+        { exportName: name, cause: res.error },
+      );
+    }
+    if (typeof res.value === 'function') {
+      present.push(name);
+      fns[name] = res.value;
+    } else {
+      missing.push(name);
+    }
+  }
+  if (present.length === 0) return null;
+  if (missing.length > 0) {
+    fail(
+      `svg-core-adapter: core exposes an incomplete air_svg_query_* surface (missing ${missing.join(', ')})`,
+      SVG_CORE_ERROR.QUERY_EXPORTS_INVALID,
+      { missing, namespace: 'svg' },
+    );
+  }
+  let abiVersion;
+  try {
+    abiVersion = fns.air_svg_query_abi_version.call(exportsObj);
+  } catch (error) {
+    fail(
+      `svg-core-adapter: air_svg_query_abi_version() threw: ${errorText(error)}`,
+      SVG_CORE_ERROR.QUERY_PROBE_FAILED,
+      { exportName: 'air_svg_query_abi_version', cause: error },
+    );
+  }
+  if (typeof abiVersion !== 'number' || !Number.isInteger(abiVersion)
+    || abiVersion !== SVG_CORE_QUERY_ABI_VERSION) {
+    fail(
+      `svg-core-adapter: unsupported SVG query ABI version ${describeValue(abiVersion)} (expected ${SVG_CORE_QUERY_ABI_VERSION})`,
+      SVG_CORE_ERROR.QUERY_ABI_VERSION_MISMATCH,
+      {
+        exportName: 'air_svg_query_abi_version',
+        expected: SVG_CORE_QUERY_ABI_VERSION,
+        actual: abiVersion,
+        abiVersion,
+      },
+    );
+  }
+  try {
+    return createSvgQueryKernelAdapter(exportsObj, memory);
+  } catch (error) {
+    fail(
+      `svg-core-adapter: air_svg_query_* exports are unusable: ${errorText(error)}`,
+      SVG_CORE_ERROR.QUERY_EXPORTS_INVALID,
+      { namespace: 'svg', cause: error },
+    );
+  }
+  return null;
+}
+
 function selectMemory(exportsObj, candidates, memoryEntries) {
   const memories = [];
   const push = (source, value) => {
@@ -822,7 +916,7 @@ export function isSvgCoreAdapter(value) {
   return Boolean(value) && typeof value === 'object' && value[ADAPTER_BRAND] === true;
 }
 
-function createAdapter(exportsObj, memory, capabilities, coreAbiVersion) {
+function createAdapter(exportsObj, memory, capabilities, coreAbiVersion, queryKernel = null) {
   let disposed = false;
   const callExport = (name, args) => {
     const res = safeRead(exportsObj, name);
@@ -1042,6 +1136,9 @@ function createAdapter(exportsObj, memory, capabilities, coreAbiVersion) {
     capabilities,
     exports: exportsObj,
     memory,
+    queryKernel,
+    hasQueryKernel: queryKernel !== null,
+    queryAbiVersion: queryKernel === null ? null : queryKernel.abiVersion,
     serializeWords,
     serializeSvg1(words) {
       return serializeWords(words).markup;
@@ -1063,6 +1160,8 @@ function createAdapter(exportsObj, memory, capabilities, coreAbiVersion) {
         capabilities,
         requiredBit: SVG_CORE_CAP_SVG,
         exports: SVG_CORE_REQUIRED_FUNCTIONS.length,
+        queryKernel: queryKernel !== null,
+        queryAbiVersion: queryKernel === null ? null : queryKernel.abiVersion,
         disposed,
       });
     },
@@ -1141,7 +1240,14 @@ export function createSvgCoreAdapter(options) {
   const probe = probeCapabilities(exportsObj, wrapperCapabilities);
   probeSvgExports(exportsObj);
   const memory = selectMemory(exportsObj, candidates, memoryEntries);
-  return createAdapter(exportsObj, memory, probe.capabilities, probe.coreAbiVersion);
+  const queryKernel = probeSvgQuerySurface(exportsObj, memory);
+  return createAdapter(
+    exportsObj,
+    memory,
+    probe.capabilities,
+    probe.coreAbiVersion,
+    queryKernel,
+  );
 }
 
 function extractCoreOptionValues(options) {
@@ -1174,11 +1280,19 @@ export function extractSvgCoreOptions(options) {
 }
 
 let configuredAdapter = null;
+let configuredQueryKernel = null;
 
-/** Install the default unified-core binding used by production entry points. */
+/**
+ * Install the default unified-core binding used by production entry points.
+ * The optional `air_svg_query_*` surface is feature-detected: when the core
+ * carries it, the SVG query helpers route through the kernel; when absent
+ * the JS oracle stays in charge (the active query kernel is cleared).
+ */
 export function configureSvgCore(source) {
   const adapter = createSvgCoreAdapter(source);
   configuredAdapter = adapter;
+  configuredQueryKernel = adapter.queryKernel;
+  configureSvgQueryKernel(configuredQueryKernel);
   return adapter;
 }
 
@@ -1188,6 +1302,10 @@ export function getConfiguredSvgCore() {
 
 export function clearConfiguredSvgCore() {
   configuredAdapter = null;
+  if (configuredQueryKernel !== null && getSvgQueryKernel() === configuredQueryKernel) {
+    configureSvgQueryKernel(null);
+  }
+  configuredQueryKernel = null;
 }
 
 /**
