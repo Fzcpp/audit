@@ -6,9 +6,16 @@
 //   各分包 game.js 通过 require("../../shared/audit-engine.js") 共享同一模块缓存。
 // - ES2018 降级：使用仓库 vendored acorn（tools/wx-ir-audit/vendor/acorn/acorn.mjs）
 //   解析 AST，按节点源范围对 `??`（空值合并）、`?.`（可选链，含调用 this 绑定与
-//   整链短路）、可选 catch 绑定（ES2019）与 BigInt 字面量（ES2020 语法，降级为
-//   BigInt("...") 调用，不改变运行时语义）做等价降级；临时变量按最近
+//   整链短路）与可选 catch 绑定（ES2019）做等价降级；临时变量按最近
 //   function/module 作用域声明（作用域感知），不生成 eval/new Function。
+// - M359 BigInt 策略（fail-closed 禁止，不降级）：BigInt 字面量（ES2020 语法）与
+//   BigInt/BigInt64Array 运行时全局同属 no-es2019-builtins 禁止面；ES2018 JSVM 没有
+//   BigInt 内建，降级为 BigInt("...") 调用既违反静态扫描也必在目标运行时
+//   ReferenceError，静默改写为 Number/String 又会篡改语义。因此遇到 BigInt 字面量
+//   一律抛 WX_BUILD_ENGINE_UNSUPPORTED_SYNTAX，bundle 不发射任何 BigInt 引用；
+//   downgrades.bigintLiteral 恒为 0（字段保留供 build-wx 日志形状）。
+// - M359 attach shim：只写 WeChat 的 GameGlobal（不再回退/双写 globalThis），非 wx
+//   宿主只走 module.exports；bundle 自身不发射任何 globalThis/BigInt 引用。
 // - 输出前对每个模块体与最终 bundle 用 acorn ecmaVersion 2018 复解析；任何残留
 //   ES2018 不兼容语法（动态 import、import.meta、class fields、逻辑赋值等）或
 //   非相对导入/缺失模块都 fail-closed 抛错，绝不静默产出不可编译包。
@@ -692,9 +699,12 @@ function transformModule(record, cyclicDepIds) {
     counts.optionalCatchBinding += 1;
   };
 
-  const transformBigInt = (node) => {
-    editor.addReplace(node.start, node.end, `BigInt(${JSON.stringify(node.bigint)})`);
-    counts.bigintLiteral += 1;
+  const rejectBigIntLiteral = (node) => {
+    throw new EngineBundleError(
+      `BigInt literal is not supported in the wx engine bundle (${relPath}): ES2018 JSVM has no BigInt builtin and no BigInt(...) lowering is emitted`,
+      'WX_BUILD_ENGINE_UNSUPPORTED_SYNTAX',
+      { file: relPath, bigint: node.bigint },
+    );
   };
 
   const transformChain = (chainNode, scope) => {
@@ -836,7 +846,7 @@ function transformModule(record, cyclicDepIds) {
         if (!node.param) transformOptionalCatch(node);
         return;
       case 'Literal':
-        if (typeof node.bigint === 'string') transformBigInt(node);
+        if (typeof node.bigint === 'string') rejectBigIntLiteral(node);
         return;
       default:
         for (const key of Object.keys(node)) {
@@ -1691,11 +1701,7 @@ export function bundleEngine(options = {}) {
     '    module.exports = __entry;',
     '  }',
     ...(attachGlobalKey === null ? [] : [
-      `  var __auditGlobal = (typeof GameGlobal !== 'undefined' && GameGlobal) ? GameGlobal : (typeof globalThis !== 'undefined' ? globalThis : null);`,
-      `  if (__auditGlobal) { __auditGlobal[${JSON.stringify(attachGlobalKey)}] = __entry; }`,
-      `  if (typeof GameGlobal !== 'undefined' && GameGlobal && typeof globalThis !== 'undefined' && globalThis && globalThis !== GameGlobal) {`,
-      `    globalThis[${JSON.stringify(attachGlobalKey)}] = __entry;`,
-      '  }',
+      `  if (typeof GameGlobal !== 'undefined' && GameGlobal) { GameGlobal[${JSON.stringify(attachGlobalKey)}] = __entry; }`,
     ]),
     '})();',
     '',
