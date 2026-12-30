@@ -58,6 +58,19 @@
  * slicing rows or decoding UST1 to JS; v1/v2/standalone bindings fail closed
  * with `HANDOFF_UNAVAILABLE`. `resolve()` / `readOutputs()` stay the JS-output
  * path.
+ *
+ * M264 content-info: a standalone style kernel built with the default-off
+ * `content-info` cargo feature (M252) exposes three extra exports
+ * (`air_style_content_count` / `air_style_content_ptr` /
+ * `air_style_content_len`) carrying a per-node `SCT1` v1 content table
+ * (`decodeSct1ContentTable`). When all three exports are present,
+ * `readOutputs()` decodes the table fail-closed and adds `contentRows`
+ * (array aligned with the AST1 node index: `null` for absent rows, otherwise
+ * `{ kind, raw, text, unsupported }`), `contentTable` and `contentBytes`;
+ * when none are present these fields are `undefined` (not an error). A
+ * partial export surface fails closed with `MISSING_EXPORT`. The committed
+ * default / `abi-v3` dist and the unified-core profiles do not enable
+ * `content-info`, so their bindings keep `contentInfoAvailable === false`.
  */
 
 import { SIDE_TABLE_KIND } from '../air-contracts/style-side-tables-core.mjs';
@@ -99,6 +112,39 @@ export const STYLE_KERNEL_SST1_GRID_LINE_NAMES_POOL = 'gridLineNames';
 export const STYLE_KERNEL_SST1_STRING_POOL_COUNT_WITH_GRID_LINE_NAMES = STYLE_KERNEL_SST1_STRING_POOL_COUNT + 1;
 export const STYLE_KERNEL_UST1_MAGIC = 'UST1';
 export const STYLE_KERNEL_UST1_VERSION = 1;
+export const STYLE_KERNEL_SCT1_MAGIC = 'SCT1';
+export const STYLE_KERNEL_SCT1_VERSION = 1;
+export const STYLE_KERNEL_SCT1_HEADER_BYTES = 24;
+export const STYLE_KERNEL_SCT1_ROW_BYTES = 16;
+export const STYLE_KERNEL_SCT1_FLAGS_KNOWN = 0;
+export const STYLE_KERNEL_CONTENT_KIND = Object.freeze({
+  ABSENT: 0,
+  STRING: 1,
+  NONE: 2,
+  NORMAL: 3,
+  UNSUPPORTED: 4,
+});
+export const STYLE_KERNEL_CONTENT_KIND_NAMES = Object.freeze({
+  1: 'string',
+  2: 'none',
+  3: 'normal',
+  4: 'unsupported',
+});
+export const STYLE_KERNEL_CONTENT_UNSUPPORTED_CODE_NAMES = Object.freeze({
+  1: 'attr',
+  2: 'counter',
+  3: 'counters',
+  4: 'url',
+  5: 'open-quote',
+  6: 'close-quote',
+  7: 'no-open-quote',
+  8: 'no-close-quote',
+});
+export const STYLE_KERNEL_CONTENT_EXPORTS = Object.freeze([
+  'air_style_content_count',
+  'air_style_content_ptr',
+  'air_style_content_len',
+]);
 
 export const TREE_FLAG_UA_DEFAULTS = 1 << 0;
 export const TREE_FLAG_SCHEMA_REV1 = 1 << 1;
@@ -186,6 +232,7 @@ export const STYLE_KERNEL_ERROR = Object.freeze({
   DISPOSED: 'STYLE_KERNEL_DISPOSED',
   SST1_INVALID: 'STYLE_KERNEL_SST1_INVALID',
   UST1_INVALID: 'STYLE_KERNEL_UST1_INVALID',
+  SCT1_INVALID: 'STYLE_KERNEL_SCT1_INVALID',
   SIDE_ENCODE_FAILED: 'STYLE_KERNEL_SIDE_ENCODE_FAILED',
   ABI_VIOLATION: 'STYLE_KERNEL_ABI_VIOLATION',
   INJECTION_CONFLICT: 'STYLE_KERNEL_INJECTION_CONFLICT',
@@ -891,6 +938,7 @@ function validateStyleKernelExports(exportsObj) {
     );
   }
   inspectStyleKernelCoreContract(exportsObj);
+  inspectStyleKernelContentExports(exportsObj);
   return exportsObj;
 }
 
@@ -2238,6 +2286,417 @@ export function decodeSideTables(bytes) {
 }
 
 // ---------------------------------------------------------------------------
+// SCT1 content-table decoder (content-info feature, M252 / M264)
+// ---------------------------------------------------------------------------
+
+function sct1Error(message, details = {}) {
+  return new StyleKernelError(`style kernel SCT1 content table invalid: ${message}`, STYLE_KERNEL_ERROR.SCT1_INVALID, details);
+}
+
+/**
+ * Strict UTF-8 decode of `bytes[start..start+length)` (RFC 3629 well-formed
+ * byte sequences, no BOM stripping, no replacement characters). Any invalid
+ * lead byte, truncated sequence, bad continuation, overlong encoding,
+ * surrogate code point or code point above U+10FFFF throws `SCT1_INVALID`.
+ */
+function decodeSct1Utf8(bytes, start, length) {
+  const end = start + length;
+  const chunks = [];
+  let i = start;
+  while (i < end) {
+    const b0 = bytes[i];
+    if (b0 < 0x80) {
+      chunks.push(String.fromCharCode(b0));
+      i += 1;
+      continue;
+    }
+    let cp;
+    let need;
+    let min;
+    if (b0 >= 0xc2 && b0 <= 0xdf) {
+      cp = b0 & 0x1f;
+      need = 1;
+      min = 0x80;
+    } else if (b0 >= 0xe0 && b0 <= 0xef) {
+      cp = b0 & 0x0f;
+      need = 2;
+      min = 0x800;
+    } else if (b0 >= 0xf0 && b0 <= 0xf4) {
+      cp = b0 & 0x07;
+      need = 3;
+      min = 0x10000;
+    } else {
+      throw sct1Error(`bad UTF-8 lead byte 0x${b0.toString(16)} at string offset ${i - start}`, {
+        offset: i,
+        stringOffset: i - start,
+        reason: 'utf8-lead',
+      });
+    }
+    if (i + need >= end) {
+      throw sct1Error(`truncated UTF-8 sequence at string offset ${i - start}`, {
+        offset: i,
+        stringOffset: i - start,
+        reason: 'utf8-truncated',
+      });
+    }
+    for (let k = 1; k <= need; k += 1) {
+      const b = bytes[i + k];
+      if ((b & 0xc0) !== 0x80) {
+        throw sct1Error(`invalid UTF-8 continuation byte at string offset ${i - start + k}`, {
+          offset: i + k,
+          stringOffset: i - start + k,
+          reason: 'utf8-continuation',
+        });
+      }
+      cp = (cp << 6) | (b & 0x3f);
+    }
+    if (cp < min) {
+      throw sct1Error(`overlong UTF-8 sequence at string offset ${i - start}`, {
+        offset: i,
+        stringOffset: i - start,
+        reason: 'utf8-overlong',
+      });
+    }
+    if (cp > 0x10ffff) {
+      throw sct1Error(`UTF-8 code point out of range at string offset ${i - start}`, {
+        offset: i,
+        stringOffset: i - start,
+        reason: 'utf8-range',
+      });
+    }
+    if (cp >= 0xd800 && cp <= 0xdfff) {
+      throw sct1Error(`UTF-8 surrogate code point at string offset ${i - start}`, {
+        offset: i,
+        stringOffset: i - start,
+        reason: 'utf8-surrogate',
+      });
+    }
+    if (cp <= 0xffff) {
+      chunks.push(String.fromCharCode(cp));
+    } else {
+      const value = cp - 0x10000;
+      chunks.push(String.fromCharCode(0xd800 + (value >> 10), 0xdc00 + (value & 0x3ff)));
+    }
+    i += need + 1;
+  }
+  return chunks.join('');
+}
+
+/**
+ * Decode an `SCT1` v1 content table (mirrors `decode_content_table` in
+ * `crates/audit-style-kernel/src/content.rs`) into per-node ContentInfo rows.
+ *
+ * Wire layout (little-endian):
+ *   header (24 B): magic `SCT1`, version u32 = 1, node_count u32,
+ *     string_count u32, pool_bytes u32, flags u32 (0; unknown bits fail),
+ *   pool: `string_count` entries of `u32 byte_len` + UTF-8 bytes, 1-based ids
+ *     in encounter order (id 0 is the empty string),
+ *   rows: `node_count` x 16 B (`kind`, `raw_id`, `text_id`,
+ *     `unsupported_codes` nibbles, lowest nibble first, 0 terminates).
+ *
+ * Fail-closed: bad magic/version/flags, truncated or mismatched pool/row
+ * sections, trailing bytes, unknown row kinds (only 0..4), out-of-range string
+ * ids, invalid UTF-8 and bad unsupported-code nibbles throw `SCT1_INVALID`
+ * (non-byte input throws `INVALID_BYTES`).
+ *
+ * @param {Uint8Array|ArrayBuffer|ArrayBufferView} bytes
+ * @returns {{version:number, flags:number, nodeCount:number, stringCount:number, poolBytes:number, rows:Array<null|{kind:string, raw:string, text:string, unsupported:string[]}>}}
+ */
+export function decodeSct1ContentTable(bytes) {
+  const input = normalizeInputBytes(bytes, 'contentBytes');
+  if (input.length < STYLE_KERNEL_SCT1_HEADER_BYTES) {
+    throw sct1Error(`truncated header (${input.length} bytes, need ${STYLE_KERNEL_SCT1_HEADER_BYTES})`, {
+      byteLength: input.length,
+      need: STYLE_KERNEL_SCT1_HEADER_BYTES,
+      reason: 'truncated-header',
+    });
+  }
+  const view = new DataView(input.buffer, input.byteOffset, input.byteLength);
+  const magic = String.fromCharCode(input[0], input[1], input[2], input[3]);
+  if (magic !== STYLE_KERNEL_SCT1_MAGIC) {
+    throw sct1Error(`bad magic ${JSON.stringify(magic)}`, {
+      offset: 0,
+      magic,
+      expectedMagic: STYLE_KERNEL_SCT1_MAGIC,
+      reason: 'bad-magic',
+    });
+  }
+  const version = view.getUint32(4, true);
+  if (version !== STYLE_KERNEL_SCT1_VERSION) {
+    throw sct1Error(`unsupported SCT1 version ${version} (expected ${STYLE_KERNEL_SCT1_VERSION})`, {
+      offset: 4,
+      version,
+      expectedVersion: STYLE_KERNEL_SCT1_VERSION,
+      reason: 'bad-version',
+    });
+  }
+  const nodeCount = view.getUint32(8, true);
+  const stringCount = view.getUint32(12, true);
+  const poolBytes = view.getUint32(16, true);
+  const flags = view.getUint32(20, true);
+  if ((flags & ~STYLE_KERNEL_SCT1_FLAGS_KNOWN) !== 0) {
+    throw sct1Error(`unknown SCT1 flags 0x${(flags >>> 0).toString(16)}`, {
+      offset: 20,
+      flags,
+      reason: 'unknown-flags',
+    });
+  }
+  if (stringCount > (poolBytes >>> 2)) {
+    throw sct1Error(`string count ${stringCount} exceeds pool bytes ${poolBytes}`, {
+      offset: 12,
+      stringCount,
+      poolBytes,
+      reason: 'string-count',
+    });
+  }
+  const poolEnd = STYLE_KERNEL_SCT1_HEADER_BYTES + poolBytes;
+  if (!Number.isSafeInteger(poolEnd) || poolEnd > input.length) {
+    throw sct1Error(`truncated string pool (pool_bytes=${poolBytes}, need ${poolEnd}, have ${input.length})`, {
+      offset: STYLE_KERNEL_SCT1_HEADER_BYTES,
+      poolBytes,
+      poolEnd,
+      byteLength: input.length,
+      reason: 'truncated-pool',
+    });
+  }
+  const pool = new Array(stringCount + 1);
+  pool[0] = '';
+  let offset = STYLE_KERNEL_SCT1_HEADER_BYTES;
+  for (let i = 0; i < stringCount; i += 1) {
+    if (offset + 4 > poolEnd) {
+      throw sct1Error(`truncated string length ${i + 1} at offset ${offset}`, {
+        offset,
+        index: i + 1,
+        reason: 'truncated-pool-length',
+      });
+    }
+    const len = view.getUint32(offset, true);
+    offset += 4;
+    if (offset + len > poolEnd) {
+      throw sct1Error(`truncated string ${i + 1} at offset ${offset}`, {
+        offset,
+        index: i + 1,
+        length: len,
+        poolEnd,
+        reason: 'truncated-pool-entry',
+      });
+    }
+    pool[i + 1] = decodeSct1Utf8(input, offset, len);
+    offset += len;
+  }
+  if (offset !== poolEnd) {
+    throw sct1Error(`pool length mismatch: consumed ${offset - STYLE_KERNEL_SCT1_HEADER_BYTES} of ${poolBytes} bytes`, {
+      offset,
+      poolEnd,
+      poolBytes,
+      reason: 'pool-length',
+    });
+  }
+  const rowBytes = nodeCount * STYLE_KERNEL_SCT1_ROW_BYTES;
+  const rowsEnd = poolEnd + rowBytes;
+  if (!Number.isSafeInteger(rowBytes) || !Number.isSafeInteger(rowsEnd) || rowsEnd !== input.length) {
+    throw sct1Error(`row bytes mismatch: expected ${rowsEnd} bytes, have ${input.length}`, {
+      offset: poolEnd,
+      nodeCount,
+      expectedEnd: rowsEnd,
+      byteLength: input.length,
+      reason: 'row-bytes',
+    });
+  }
+  const rows = new Array(nodeCount);
+  let pos = poolEnd;
+  for (let i = 0; i < nodeCount; i += 1) {
+    const rowOffset = pos;
+    const kind = view.getUint32(pos, true);
+    const rawId = view.getUint32(pos + 4, true);
+    const textId = view.getUint32(pos + 8, true);
+    let codes = view.getUint32(pos + 12, true);
+    pos += STYLE_KERNEL_SCT1_ROW_BYTES;
+    if (kind > STYLE_KERNEL_CONTENT_KIND.UNSUPPORTED) {
+      throw sct1Error(`unknown content row kind ${kind} at row ${i}`, {
+        offset: rowOffset,
+        row: i,
+        kind,
+        reason: 'row-kind',
+      });
+    }
+    if (rawId > stringCount) {
+      throw sct1Error(`row ${i} raw_id ${rawId} exceeds string count ${stringCount}`, {
+        offset: rowOffset + 4,
+        row: i,
+        rawId,
+        stringCount,
+        reason: 'string-id',
+      });
+    }
+    if (textId > stringCount) {
+      throw sct1Error(`row ${i} text_id ${textId} exceeds string count ${stringCount}`, {
+        offset: rowOffset + 8,
+        row: i,
+        textId,
+        stringCount,
+        reason: 'string-id',
+      });
+    }
+    const unsupported = [];
+    while (codes !== 0) {
+      const code = codes & 0xf;
+      const name = STYLE_KERNEL_CONTENT_UNSUPPORTED_CODE_NAMES[code];
+      if (code === 0 || name === undefined) {
+        throw sct1Error(`row ${i} has bad unsupported code nibble ${code}`, {
+          offset: rowOffset + 12,
+          row: i,
+          code,
+          reason: 'unsupported-code',
+        });
+      }
+      unsupported.push(name);
+      codes >>>= 4;
+    }
+    if (kind === STYLE_KERNEL_CONTENT_KIND.ABSENT) {
+      rows[i] = null;
+    } else {
+      rows[i] = {
+        kind: STYLE_KERNEL_CONTENT_KIND_NAMES[kind],
+        raw: pool[rawId],
+        text: pool[textId],
+        unsupported,
+      };
+    }
+  }
+  return {
+    version,
+    flags,
+    nodeCount,
+    stringCount,
+    poolBytes,
+    rows,
+  };
+}
+
+/**
+ * Inspect the optional `content-info` exports (`air_style_content_count`,
+ * `air_style_content_ptr`, `air_style_content_len`). Returns a frozen
+ * `{ available, missing }` descriptor: `available: false` when none of the
+ * three exports exist (default / `abi-v3` / unified-core profiles),
+ * `available: true` when all three are callable, and throws
+ * `MISSING_EXPORT` on a partial or non-callable surface (fail-closed).
+ */
+export function inspectStyleKernelContentExports(exportsObj) {
+  if (!isObjectLike(exportsObj)) {
+    throw new StyleKernelError(
+      'style kernel exports object is missing',
+      STYLE_KERNEL_ERROR.INVALID_WASM_SOURCE,
+      { operation: 'validate' },
+    );
+  }
+  let defined = 0;
+  const missing = [];
+  for (const name of STYLE_KERNEL_CONTENT_EXPORTS) {
+    const value = exportsObj[name];
+    if (value === undefined || value === null) {
+      missing.push(name);
+    } else if (typeof value !== 'function') {
+      defined += 1;
+      missing.push(name);
+    } else {
+      defined += 1;
+    }
+  }
+  if (defined === 0) {
+    return Object.freeze({ available: false, missing: Object.freeze([]) });
+  }
+  if (missing.length > 0) {
+    throw new StyleKernelError(
+      `style kernel content-info exports are incomplete (missing or non-callable: ${missing.join(', ')})`,
+      STYLE_KERNEL_ERROR.MISSING_EXPORT,
+      { operation: 'validate', missing, exportGroup: 'content-info', partial: true },
+    );
+  }
+  return Object.freeze({ available: true, missing: Object.freeze([]) });
+}
+
+/**
+ * Read and decode the session-owned `SCT1` v1 content table through the
+ * `air_style_content_count` / `air_style_content_ptr` / `air_style_content_len`
+ * exports. Returns `undefined` when the binding does not expose the
+ * `content-info` exports (not an error). When the exports are present,
+ * pointer/length/count anomalies fail closed with typed errors
+ * (`ABI_VIOLATION` / `SCT1_INVALID` / `MEMORY_INVALID`).
+ *
+ * @param {object} exportsObj style kernel exports table (or adapter exports)
+ * @param {number} handle live session handle
+ * @param {{buffer:ArrayBuffer}} [memory] optional shared memory override
+ * @returns {undefined|{bytes:Uint8Array, version:number, flags:number, nodeCount:number, stringCount:number, poolBytes:number, rows:Array<null|{kind:string, raw:string, text:string, unsupported:string[]}>}}
+ */
+export function readStyleKernelContentTable(exportsObj, handle, memory = undefined) {
+  const contract = inspectStyleKernelContentExports(exportsObj);
+  if (!contract.available) return undefined;
+  const callU32 = (name, ...args) => {
+    let raw;
+    try {
+      raw = exportsObj[name].call(exportsObj, ...args);
+    } catch (err) {
+      throw abiViolation(`${name}() threw: ${errorMessage(err)}`, { exportName: name, cause: err });
+    }
+    if (typeof raw !== 'number' || !Number.isInteger(raw)) {
+      throw abiViolation(
+        `${name}() returned non-integer value ${typeof raw === 'number' ? String(raw) : typeof raw}`,
+        { exportName: name, actual: raw },
+      );
+    }
+    return raw >>> 0;
+  };
+  const count = callU32('air_style_content_count', handle);
+  const ptr = callU32('air_style_content_ptr', handle);
+  const len = callU32('air_style_content_len', handle);
+  if (len === 0) {
+    throw abiViolation(
+      'air_style_content_len returned 0 for a content-info kernel after resolve (expected a 24-byte SCT1 header)',
+      { operation: 'readOutputs', ptr, length: len, count },
+    );
+  }
+  if (ptr === 0) {
+    throw abiViolation(
+      'air_style_content_ptr returned 0 with non-empty SCT1 content bytes',
+      { operation: 'readOutputs', ptr, length: len, count },
+    );
+  }
+  const mem = memory !== undefined && memory !== null ? memory : exportsObj.memory;
+  if (!isObjectLike(mem) || !('buffer' in mem)) {
+    throw new StyleKernelError(
+      'style kernel SCT1 content table requires a wasm memory with a buffer',
+      STYLE_KERNEL_ERROR.MEMORY_INVALID,
+      { operation: 'readOutputs', reason: 'content-memory-missing' },
+    );
+  }
+  const buffer = mem.buffer;
+  if (!buffer || typeof buffer.byteLength !== 'number' || !Number.isSafeInteger(ptr + len) || ptr + len > buffer.byteLength) {
+    throw abiViolation(
+      'SCT1 content table exceeds wasm memory',
+      { operation: 'readOutputs', ptr, length: len, memoryBytes: buffer && typeof buffer.byteLength === 'number' ? buffer.byteLength : null },
+    );
+  }
+  const bytes = new Uint8Array(buffer, ptr, len).slice();
+  const decoded = decodeSct1ContentTable(bytes);
+  if (decoded.nodeCount !== count) {
+    throw abiViolation(
+      `air_style_content_count ${count} does not match SCT1 header node_count ${decoded.nodeCount}`,
+      { operation: 'readOutputs', count, nodeCount: decoded.nodeCount },
+    );
+  }
+  return {
+    bytes,
+    version: decoded.version,
+    flags: decoded.flags,
+    nodeCount: decoded.nodeCount,
+    stringCount: decoded.stringCount,
+    poolBytes: decoded.poolBytes,
+    rows: decoded.rows,
+  };
+}
+
+// ---------------------------------------------------------------------------
 // Session / bridge
 // ---------------------------------------------------------------------------
 
@@ -2339,6 +2798,17 @@ function readSessionOutputs(exportsObj, handle) {
     }));
   }
 
+  // M264: content-info feature kernels expose air_style_content_*. Absent
+  // exports leave the content fields undefined (not an error); a present
+  // surface is decoded fail-closed and must align with air_style_node_count.
+  const contentTable = readStyleKernelContentTable(exportsObj, handle);
+  if (contentTable !== undefined && contentTable.nodeCount !== nodeCount) {
+    throw abiViolation(
+      `SCT1 content row count ${contentTable.nodeCount} does not match node count ${nodeCount}`,
+      { operation: 'readOutputs', nodeCount, contentNodeCount: contentTable.nodeCount },
+    );
+  }
+
   return {
     status: 0,
     rulesStatus: 0,
@@ -2354,6 +2824,9 @@ function readSessionOutputs(exportsObj, handle) {
     sideBytes,
     sideTables,
     sideRowCounts,
+    contentBytes: contentTable === undefined ? undefined : contentTable.bytes,
+    contentTable,
+    contentRows: contentTable === undefined ? undefined : contentTable.rows,
   };
 }
 
@@ -2431,6 +2904,10 @@ export class StyleKernelSession {
 
   get resolved() {
     return this._resolved && !this._disposed;
+  }
+
+  get contentInfoAvailable() {
+    return inspectStyleKernelContentExports(this._exports).available;
   }
 
   _contract() {
@@ -2699,6 +3176,7 @@ export class StyleKernelBridge {
       : loadStyleKernelExportsSync(opts);
     this._exports = validateStyleKernelExports(exportsObj);
     this._coreContract = inspectStyleKernelCoreContract(this._exports);
+    this._contentContract = inspectStyleKernelContentExports(this._exports);
     if (opts.handoffRequired === true && !this._coreContract.handoffAvailable) {
       throw new StyleKernelError(
         `style kernel handoff segments are required but unavailable (core ABI ${String(this._coreContract.abiVersion)}, capabilities ${String(this._coreContract.capabilities)})`,
@@ -2735,6 +3213,10 @@ export class StyleKernelBridge {
 
   get handoffAvailable() {
     return this._coreContract.handoffAvailable;
+  }
+
+  get contentInfoAvailable() {
+    return this._contentContract.available;
   }
 
   createSession() {

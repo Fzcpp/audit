@@ -30,8 +30,9 @@
  *   getRootFontSize, getTextOverflow, getVerticalAlign (numeric values only:
  *   the kernel encodes numeric `vertical-align` in rev1 words 122/123 and
  *   emits no keyword channel, so keyword `vertical-align` reads as undefined),
- *   getFlexBasis, getTableStyle, getPseudoRules, getPseudoContent (JS
- *   delegate only), invalidate, invalidateAll, invalidatePseudoState,
+ *   getFlexBasis, getTableStyle, getPseudoRules, getContentInfo (kernel
+ *   SCT1 rows only), getPseudoContent (kernel SCT1 rows with JS delegate
+ *   fallback), invalidate, invalidateAll, invalidatePseudoState,
  *   resetStats, dispose.
  *
  * Unsupported (fail-closed `StyleKernelResolverError` UNSUPPORTED_METHOD):
@@ -45,11 +46,23 @@
  *   absent: the kernel has no keyframe frame data, so the host sidecar
  *   (`options.keyframesOf` / `getKeyframes`) stays authoritative.
  *
- * Content / counters: the kernel emits no ContentInfo or counter stack.
- * `getPseudoContent(node, pseudo, options)` delegates to
+ * Content / counters (M264 status): the content rows come from the kernel's
+ * per-node `SCT1` v1 content table (`air_style_content_count` /
+ * `air_style_content_ptr` / `air_style_content_len`, decoded by the bridge)
+ * when the kernel binding was built with the default-off `content-info`
+ * cargo feature (M252). Standalone `crates/audit-style-kernel/dist-content*`
+ * artifacts expose it; the committed default / `abi-v3` standalone dist and
+ * the unified-core profiles (audit-core v1/v2/v3) do NOT enable
+ * `content-info` yet, so on those bindings `hasKernelContent` is false and
+ * `getContentInfo` returns `undefined`. `getPseudoContent(node, pseudo,
+ * options)` reads the resolved pseudo (`KIND_PSEUDO`) SCT1 row, which already
+ * carries counter-resolved text; when the kernel has no content-info surface
+ * (or a pseudo row failed with a typed node error) it falls back to
  * `options.contentDelegate` (function or resolver-like with
- * `getPseudoContent`) when provided; without a delegate it fails closed with
- * `CONTENT_UNSUPPORTED`.
+ * `getPseudoContent`) when provided, and otherwise fails closed with
+ * `CONTENT_UNSUPPORTED`. `getContentInfo(node)` / `getContentInfo(node,
+ * pseudo)` expose the raw per-node SCT1 row (`{kind, raw, text,
+ * unsupported}` or `null` for absent) keyed by node / pseudo.
  *
  * `createStyleKernelResolverView(facade, { omit })` builds the frozen,
  * resolver-shaped view consumers hand to `typeof resolver.x === 'function'`
@@ -83,6 +96,8 @@ import {
   createStyleKernelBridge,
   createStyleKernelBridgeAsync,
   decodeSideTables,
+  inspectStyleKernelContentExports,
+  readStyleKernelContentTable,
 } from '../air-kernel-bridge/style-kernel-bridge.mjs';
 import {
   createStyleCoreAdapter,
@@ -465,6 +480,30 @@ function buildFacade(options, binding) {
   }
   const defaultAllowNodeErrors = opts.allowNodeErrors === true;
   const contentDelegate = normalizeContentDelegate(opts);
+  // M264: a kernel binding built with the `content-info` feature exposes the
+  // air_style_content_* exports and a per-node SCT1 content table. Probe the
+  // surface once (partial/non-callable surfaces fail closed). Default/abi-v3
+  // standalone dists and the unified core profiles expose none, so content
+  // lookups keep the JS delegate fallback. A fake bridge without the getter
+  // stays `null` (unknown until outputs are read).
+  let kernelContentAvailable;
+  if (binding.kind === 'adapter') {
+    let contentContract;
+    try {
+      contentContract = inspectStyleKernelContentExports(binding.adapter.exports);
+    } catch (err) {
+      throw wrapKernelError(
+        err,
+        STYLE_KERNEL_RESOLVER_ERROR.KERNEL_ABI_UNSUPPORTED,
+        'style kernel resolver: kernel binding exposes an incomplete content-info export surface',
+      );
+    }
+    kernelContentAvailable = contentContract.available;
+  } else if (typeof binding.bridge.contentInfoAvailable === 'boolean') {
+    kernelContentAvailable = binding.bridge.contentInfoAvailable;
+  } else {
+    kernelContentAvailable = null;
+  }
 
   let session;
   try {
@@ -564,6 +603,49 @@ function buildFacade(options, binding) {
     }
   }
 
+  function normalizeBridgeContentRows(out) {
+    if (out.contentRows !== undefined) return out.contentRows;
+    if (out.contentTable !== undefined) {
+      if (!isObjectLike(out.contentTable) || !Array.isArray(out.contentTable.rows)) {
+        throw resolverError(
+          'style kernel resolver: kernel returned a malformed SCT1 content table',
+          STYLE_KERNEL_RESOLVER_ERROR.RESOLVE_FAILED,
+          { operation: 'readOutputs' },
+        );
+      }
+      return out.contentTable.rows;
+    }
+    return undefined;
+  }
+
+  function validateContentRows(rows, nodeCount) {
+    if (rows === undefined) return undefined;
+    if (!Array.isArray(rows) || rows.length !== nodeCount) {
+      throw resolverError(
+        `style kernel resolver: SCT1 content rows (${Array.isArray(rows) ? rows.length : 'none'}) do not match node count ${nodeCount}`,
+        STYLE_KERNEL_RESOLVER_ERROR.RESOLVE_FAILED,
+        { operation: 'readOutputs', nodeCount, contentRows: Array.isArray(rows) ? rows.length : null },
+      );
+    }
+    for (let i = 0; i < nodeCount; i += 1) {
+      const row = rows[i];
+      if (row === null) continue;
+      if (!isObjectLike(row)
+        || typeof row.kind !== 'string'
+        || typeof row.raw !== 'string'
+        || typeof row.text !== 'string'
+        || !Array.isArray(row.unsupported)
+        || row.unsupported.some((name) => typeof name !== 'string')) {
+        throw resolverError(
+          `style kernel resolver: SCT1 content row ${i} is malformed`,
+          STYLE_KERNEL_RESOLVER_ERROR.RESOLVE_FAILED,
+          { operation: 'readOutputs', rowIndex: i },
+        );
+      }
+    }
+    return rows;
+  }
+
   function readOutputsFromSession() {
     let out;
     try {
@@ -585,7 +667,38 @@ function buildFacade(options, binding) {
       sideTables = createEmptySideTables();
     }
     verifySideRowCounts(sideTables, out.sideRowCounts);
-    return { out, sideTables };
+    let contentRows;
+    if (binding.kind === 'bridge') {
+      contentRows = normalizeBridgeContentRows(out);
+    } else {
+      let contentTable;
+      try {
+        contentTable = readStyleKernelContentTable(
+          binding.adapter.exports,
+          state.session.handle,
+          binding.adapter.memory,
+        );
+      } catch (err) {
+        throw wrapKernelError(err, STYLE_KERNEL_RESOLVER_ERROR.RESOLVE_FAILED, 'style kernel resolver: failed to read the SCT1 content table');
+      }
+      contentRows = contentTable === undefined ? undefined : contentTable.rows;
+    }
+    contentRows = validateContentRows(contentRows, out.nodeCount);
+    if (kernelContentAvailable === false && contentRows !== undefined) {
+      throw resolverError(
+        'style kernel resolver: kernel returned SCT1 content rows although its exports do not advertise content-info',
+        STYLE_KERNEL_RESOLVER_ERROR.RESOLVE_FAILED,
+        { operation: 'readOutputs' },
+      );
+    }
+    if (kernelContentAvailable === true && contentRows === undefined) {
+      throw resolverError(
+        'style kernel resolver: kernel advertises content-info exports but returned no SCT1 content rows',
+        STYLE_KERNEL_RESOLVER_ERROR.RESOLVE_FAILED,
+        { operation: 'readOutputs' },
+      );
+    }
+    return { out, sideTables, contentRows };
   }
 
   function rootForNode(node) {
@@ -668,7 +781,7 @@ function buildFacade(options, binding) {
     } catch (err) {
       throw wrapKernelError(err, STYLE_KERNEL_RESOLVER_ERROR.RESOLVE_FAILED, 'style kernel resolver: kernel resolve failed');
     }
-    const { out, sideTables } = readOutputsFromSession();
+    const { out, sideTables, contentRows } = readOutputsFromSession();
     const { entries, pseudoEntries } = collectTreeEntries(root, { pseudoElements: rulePseudoElements });
     const expectedNodeCount = entries.length + pseudoEntries.length;
     if (out.nodeCount !== expectedNodeCount) {
@@ -787,6 +900,7 @@ function buildFacade(options, binding) {
       elementInfo,
       pseudoByNode,
       sideTables,
+      contentRows,
       nodeErrors: Object.freeze(nodeErrors.slice()),
       viewportWidth: normalized.width,
       viewportHeight: normalized.height,
@@ -805,6 +919,7 @@ function buildFacade(options, binding) {
       stylesV2,
       sideTables: null,
       sideTablesV2: sideTables,
+      contentRows,
       recomputedNodes,
       recomputedCount: recomputedNodes.length,
       cacheHitCount,
@@ -890,6 +1005,34 @@ function buildFacade(options, binding) {
     );
   }
 
+  function kernelContentAvailableNow() {
+    if (kernelContentAvailable !== null) return kernelContentAvailable;
+    return state.snapshot !== null && state.snapshot.contentRows !== undefined;
+  }
+
+  function delegateContent(node, pseudoElement, options) {
+    if (contentDelegate === null) {
+      throw resolverError(
+        'style kernel resolver: getPseudoContent requires a kernel built with the content-info feature (air_style_content_*) or a JS contentDelegate (the default kernel profiles emit no content/counter data)',
+        STYLE_KERNEL_RESOLVER_ERROR.CONTENT_UNSUPPORTED,
+        { method: 'getPseudoContent', node, pseudo: pseudoElement, hasKernelContent: false },
+      );
+    }
+    return contentDelegate(node, pseudoElement, options);
+  }
+
+  function kernelPseudoContentResult(snap, node, wanted, pseudoElement, options) {
+    const info = lookupPseudoInfo(node, wanted);
+    if (!info) return null;
+    if (info.error !== 0) {
+      if (contentDelegate !== null) return contentDelegate(node, pseudoElement, options);
+      return null;
+    }
+    if (!info.resolved) return null;
+    const row = snap.contentRows[info.index];
+    return row === undefined || row === null ? null : row;
+  }
+
   const facade = {
     get name() { return STYLE_KERNEL_RESOLVER_NAME; },
     get mode() { return binding.mode; },
@@ -913,6 +1056,7 @@ function buildFacade(options, binding) {
       });
     },
     get hasContentDelegate() { return contentDelegate !== null; },
+    get hasKernelContent() { return kernelContentAvailableNow(); },
 
     resolveTree(root, options = {}) {
       return resolveSnapshot(root, options);
@@ -1185,15 +1329,109 @@ function buildFacade(options, binding) {
       return out;
     },
 
-    getPseudoContent(node, pseudoElement, options) {
-      if (contentDelegate === null) {
-        throw resolverError(
-          'style kernel resolver: getPseudoContent requires a JS contentDelegate (the kernel emits no content/counter data)',
-          STYLE_KERNEL_RESOLVER_ERROR.CONTENT_UNSUPPORTED,
-          { method: 'getPseudoContent', node, pseudo: pseudoElement },
-        );
+    getContentInfo(node, pseudoElementOrOptions, options) {
+      if (kernelContentAvailable === false) return undefined;
+      if (!isObjectLike(node) || !isElementNodeLike(node)) return null;
+      let pseudo = null;
+      let resolveOpts;
+      if (typeof pseudoElementOrOptions === 'string') {
+        pseudo = normalizePseudoElement(pseudoElementOrOptions);
+        if (pseudo === null) return null;
+        if (!rulePseudoElements.includes(pseudo)) return null;
+        if (options !== undefined && options !== null) {
+          if (typeof options !== 'object' || Array.isArray(options)) {
+            throw resolverError(
+              'style kernel resolver: getContentInfo options must be an object',
+              STYLE_KERNEL_RESOLVER_ERROR.INVALID_OPTIONS,
+              { method: 'getContentInfo', key: 'options' },
+            );
+          }
+          resolveOpts = options;
+        }
+      } else if (pseudoElementOrOptions !== undefined && pseudoElementOrOptions !== null) {
+        if (typeof pseudoElementOrOptions !== 'object' || Array.isArray(pseudoElementOrOptions)) {
+          throw resolverError(
+            'style kernel resolver: getContentInfo second argument must be a pseudo-element name or an options object',
+            STYLE_KERNEL_RESOLVER_ERROR.INVALID_OPTIONS,
+            { method: 'getContentInfo' },
+          );
+        }
+        if (options !== undefined && options !== null) {
+          throw resolverError(
+            'style kernel resolver: getContentInfo options must be passed once (as the second argument for element rows or the third argument with a pseudo-element name)',
+            STYLE_KERNEL_RESOLVER_ERROR.INVALID_OPTIONS,
+            { method: 'getContentInfo', key: 'options' },
+          );
+        }
+        resolveOpts = pseudoElementOrOptions;
+      } else if (options !== undefined && options !== null) {
+        if (typeof options !== 'object' || Array.isArray(options)) {
+          throw resolverError(
+            'style kernel resolver: getContentInfo options must be an object',
+            STYLE_KERNEL_RESOLVER_ERROR.INVALID_OPTIONS,
+            { method: 'getContentInfo', key: 'options' },
+          );
+        }
+        resolveOpts = options;
       }
-      return contentDelegate(node, pseudoElement, options);
+      const snap = ensureSnapshotForNode(node, resolveOpts);
+      if (!snap) return null;
+      if (snap.contentRows === undefined) {
+        if (kernelContentAvailable === true) {
+          throw resolverError(
+            'style kernel resolver: kernel advertises content-info exports but returned no SCT1 content rows',
+            STYLE_KERNEL_RESOLVER_ERROR.RESOLVE_FAILED,
+            { operation: 'getContentInfo', pseudo },
+          );
+        }
+        return undefined;
+      }
+      if (pseudo !== null) {
+        const info = lookupPseudoInfo(node, pseudo);
+        if (!info || info.error !== 0 || !info.resolved) return null;
+        const row = snap.contentRows[info.index];
+        return row === undefined ? null : row;
+      }
+      const info = lookupElementInfo(node);
+      if (!info || info.error !== 0) return null;
+      const row = snap.contentRows[info.index];
+      return row === undefined ? null : row;
+    },
+
+    getPseudoContent(node, pseudoElement, options) {
+      if (kernelContentAvailable === false) return delegateContent(node, pseudoElement, options);
+      const elementLike = isObjectLike(node) && isElementNodeLike(node);
+      const wanted = elementLike ? normalizePseudoElement(pseudoElement) : null;
+      const pseudoSupported = wanted !== null && rulePseudoElements.includes(wanted);
+      if (kernelContentAvailable === true) {
+        if (!elementLike || !pseudoSupported) return null;
+        const snap = ensureSnapshotForNode(node, options === undefined || options === null ? undefined : options);
+        if (!snap) return null;
+        if (snap.contentRows === undefined) {
+          throw resolverError(
+            'style kernel resolver: kernel advertises content-info exports but returned no SCT1 content rows',
+            STYLE_KERNEL_RESOLVER_ERROR.RESOLVE_FAILED,
+            { operation: 'getPseudoContent', pseudo: wanted },
+          );
+        }
+        return kernelPseudoContentResult(snap, node, wanted, pseudoElement, options);
+      }
+      // Unknown kernel content surface (fake bridge without the
+      // contentInfoAvailable getter): discover SCT1 rows from a resolved
+      // snapshot when possible, otherwise keep the delegate path.
+      if (elementLike && pseudoSupported) {
+        let snap = null;
+        try {
+          snap = ensureSnapshotForNode(node, options === undefined || options === null ? undefined : options);
+        } catch (err) {
+          if (contentDelegate !== null) return contentDelegate(node, pseudoElement, options);
+          throw err;
+        }
+        if (snap && snap.contentRows !== undefined) {
+          return kernelPseudoContentResult(snap, node, wanted, pseudoElement, options);
+        }
+      }
+      return delegateContent(node, pseudoElement, options);
     },
 
     getComputedBox() { throw unsupported('getComputedBox'); },
@@ -1252,6 +1490,10 @@ function buildFacade(options, binding) {
         defaultFontSize,
         uaDefaults,
         hasContentDelegate: contentDelegate !== null,
+        hasKernelContent: kernelContentAvailableNow(),
+        contentSource: kernelContentAvailableNow()
+          ? 'kernel'
+          : (contentDelegate !== null ? 'delegate' : 'none'),
         generation: state.generation,
         resolved: state.snapshot !== null,
         stats: Object.freeze({ ...state.stats }),
