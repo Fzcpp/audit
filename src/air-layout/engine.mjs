@@ -230,7 +230,38 @@ export function createLayoutEngine(options = {}) {
     return v == null || v === '' ? null : scalarValue(v, 3);
   }
 
+  // Raw 128-word StyleRecord v2 view (null for 80-word v1 records). v1
+  // readers cannot index past word 79 and v2 layout/paint words do not line
+  // up with v1 slots, so v2 rows are fingerprinted/compared by raw u32 words.
+  function rawV2Words(record) {
+    try {
+      if (record instanceof ArrayBuffer || Object.prototype.toString.call(record) === '[object ArrayBuffer]') {
+        if (record.byteLength >= V2_WORDS * 4) return new Uint32Array(record, 0, V2_WORDS);
+        return null;
+      }
+      if (ArrayBuffer.isView(record)) {
+        if (record.byteLength >= V2_WORDS * 4) {
+          return new Uint32Array(record.buffer, record.byteOffset, V2_WORDS);
+        }
+        return null;
+      }
+      if (record.buffer instanceof ArrayBuffer && (!record.u32 || !record.f32)) {
+        if (record.buffer.byteLength >= V2_WORDS * 4) return new Uint32Array(record.buffer, 0, V2_WORDS);
+        return null;
+      }
+      if (record.u32 && typeof record.u32.length === 'number' && record.u32.length >= V2_WORDS) {
+        return record.u32;
+      }
+    } catch (_e) { /* ignore */ }
+    return null;
+  }
   function recordBitsText(record) {
+    const v2 = rawV2Words(record);
+    if (v2) {
+      let s = '';
+      for (let i = 0; i < V2_WORDS; i++) s += (v2[i] >>> 0).toString(36) + '.';
+      return s;
+    }
     try {
       let s = '';
       for (let i = 0; i < 80; i++) s += readStyleU32(record, i).toString(36) + '.';
@@ -257,7 +288,7 @@ export function createLayoutEngine(options = {}) {
       return s;
     }
     if (v instanceof ArrayBuffer || Object.prototype.toString.call(v) === '[object ArrayBuffer]') {
-      return 'AB:' + new Uint32Array(v, 0, Math.min(80, Math.floor(v.byteLength / 4))).join(',');
+      return 'AB:' + new Uint32Array(v, 0, Math.min(V2_WORDS, Math.floor(v.byteLength / 4))).join(',');
     }
     if (depth <= 0) return 'obj';
     if (Array.isArray(v)) {
@@ -757,10 +788,15 @@ export function createLayoutEngine(options = {}) {
       fields[i] = styleFieldsOfNode(node, rec);
       const kids = childListOf(node);
       childShapes[i] = kids ? kids.length : -1;
-      const ref = words[i * 80 + STYLE_U32.TRANSFORM_REF];
-      if (recOk[i] && ref !== AUX_NONE && !seenRef.has(ref)) {
-        seenRef.add(ref);
-        transformRefs.push(ref);
+      // v1 TRANSFORM_REF scan only applies to 80-word records; on a 128-word
+      // v2 row word 76 is FONT_SIZE_VALUE (v2 transform refs ride word 110 and
+      // are covered by typedRefs below).
+      if (recOk[i] && !rawV2Words(rec)) {
+        const ref = words[i * 80 + STYLE_U32.TRANSFORM_REF];
+        if (ref !== AUX_NONE && !seenRef.has(ref)) {
+          seenRef.add(ref);
+          transformRefs.push(ref);
+        }
       }
       const pair = v2RecordFor(node, v2Getter, words.subarray(i * 80, i * 80 + 80), recOk[i], rec);
       for (let s = 0; s < 2; s++) {
@@ -900,8 +936,17 @@ export function createLayoutEngine(options = {}) {
     if (typeof a === 'number' && typeof b === 'number' && Number.isNaN(a) && Number.isNaN(b)) return true;
     if (!a || !b || typeof a !== 'object' || typeof b !== 'object') return false;
     if (isStyleRecordLike(a) && isStyleRecordLike(b)) {
-      for (let i = 0; i < 80; i++) {
-        try { if (readStyleU32(a, i) !== readStyleU32(b, i)) return false; } catch (_e) { return false; }
+      const a2 = rawV2Words(a);
+      const b2 = rawV2Words(b);
+      if (a2 || b2) {
+        if (!a2 || !b2) return false;
+        for (let i = 0; i < V2_WORDS; i++) {
+          if ((a2[i] >>> 0) !== (b2[i] >>> 0)) return false;
+        }
+      } else {
+        for (let i = 0; i < 80; i++) {
+          try { if (readStyleU32(a, i) !== readStyleU32(b, i)) return false; } catch (_e) { return false; }
+        }
       }
       const pa = [];
       const pb = [];

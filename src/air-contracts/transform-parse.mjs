@@ -30,6 +30,9 @@
  */
 
 import { AUX_NONE, STYLE_STRIDE_U32, STYLE_U32, readStyleU32 } from './style-contract.mjs';
+import {
+  STYLE_RECORD_V2_STRIDE_WORDS, STYLE_V2_SIDE_REF,
+} from './style-record-v2.mjs';
 
 export const CSS_TRANSFORM_IDENTITY = Object.freeze([1, 0, 0, 1, 0, 0]);
 export const CSS_TRANSFORM_DETERMINANT_EPSILON = 1e-12;
@@ -971,6 +974,90 @@ function isStyleRecordLike(style) {
   }
 }
 
+// StyleRecord v2 (128-word) rows: the transform side-table id is word 110
+// (`STYLE_V2_SIDE_REF.transformTableId`, 1-based, 0 = none). Reading the v1
+// `TRANSFORM_REF` slot (word 76) off a v2 row hits FONT_SIZE_VALUE and
+// resolves a bogus side-table handle.
+function styleWordLengthOf(style) {
+  try {
+    if (style instanceof ArrayBuffer) return Math.floor(style.byteLength / 4);
+    if (ArrayBuffer.isView(style)) {
+      return typeof style.length === 'number' ? style.length : Math.floor(style.byteLength / 4);
+    }
+    if (style && typeof style === 'object' && style.u32 && typeof style.u32.length === 'number') {
+      return style.u32.length;
+    }
+  } catch {
+    return 0;
+  }
+  return 0;
+}
+
+function isV2StyleRecordLike(style) {
+  return !!style && typeof style === 'object'
+    && styleWordLengthOf(style) >= STYLE_RECORD_V2_STRIDE_WORDS;
+}
+
+function v2WordsOf(style) {
+  try {
+    if (style instanceof ArrayBuffer) {
+      if (style.byteLength < STYLE_RECORD_V2_STRIDE_WORDS * 4) return null;
+      return new Uint32Array(style, 0, STYLE_RECORD_V2_STRIDE_WORDS);
+    }
+    if (ArrayBuffer.isView(style)) {
+      if (style instanceof Uint32Array) {
+        return style.length >= STYLE_RECORD_V2_STRIDE_WORDS
+          ? style.subarray(0, STYLE_RECORD_V2_STRIDE_WORDS) : null;
+      }
+      if (style.byteLength >= STYLE_RECORD_V2_STRIDE_WORDS * 4) {
+        return new Uint32Array(style.buffer, style.byteOffset, STYLE_RECORD_V2_STRIDE_WORDS);
+      }
+      return null;
+    }
+    if (style && typeof style === 'object' && style.u32 && typeof style.u32.length === 'number'
+      && style.u32.length >= STYLE_RECORD_V2_STRIDE_WORDS) {
+      return style.u32;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+// v2 transform rows (typed side tables) are objects
+// `{ matrix, translatePercentX, translatePercentY, translatePercentCrossX,
+//   translatePercentCrossY, ... }`; convert them to the parser's matrix
+// input shape (`{ matrix, pctW, pctH }` when percent coefficients are
+// non-zero), mirroring hit1-pack resolveV2StyleTransform.
+function v2TransformRowInput(row) {
+  if (!row || typeof row !== 'object') return null;
+  if (Array.isArray(row) || ArrayBuffer.isView(row)) return row;
+  if (row.matrix === undefined || row.matrix === null) return row;
+  const tx = Number(row.translatePercentX) || 0;
+  const ty = Number(row.translatePercentY) || 0;
+  const cx = Number(row.translatePercentCrossX) || 0;
+  const cy = Number(row.translatePercentCrossY) || 0;
+  if (tx === 0 && ty === 0 && cx === 0 && cy === 0) return row.matrix;
+  return { matrix: row.matrix, pctW: [tx, cy], pctH: [cx, ty] };
+}
+
+function resolveV2TransformRef(sideTables, ref, options) {
+  if (!sideTables || typeof sideTables !== 'object') return null;
+  if (typeof ref !== 'number' || !Number.isFinite(ref) || ref <= 0 || ref === AUX_NONE) return null;
+  let table;
+  try {
+    table = safeGet(sideTables, 'transforms');
+    if (table === undefined || table === null) table = safeGet(sideTables, 'transform');
+  } catch {
+    table = undefined;
+  }
+  const row = lookupSideTable(table, ref - 1);
+  if (row === undefined || row === null) return null;
+  const input = v2TransformRowInput(row);
+  if (!input) return null;
+  return normalizeCssTransformMatrix(input, options);
+}
+
 function normalizeMatrixInner(raw, resolvedOptions, depth, seen) {
   if (raw === null || raw === undefined) return null;
   if (depth > 16 || seen.has(raw)) return null;
@@ -1458,6 +1545,24 @@ export function readCssStyleTransform(style, sideTables, options = {}) {
   if (!style || typeof style !== 'object') return null;
   const opts = options && typeof options === 'object' ? options : {};
   try {
+    if (isV2StyleRecordLike(style)) {
+      const words = v2WordsOf(style);
+      let matrix = null;
+      if (words) {
+        const ref = words[STYLE_V2_SIDE_REF.transformTableId] >>> 0;
+        if (ref !== 0 && ref !== AUX_NONE) {
+          matrix = resolveV2TransformRef(sideTables, ref, opts);
+        }
+      }
+      if (!matrix && style.transform !== undefined && style.transform !== null) {
+        matrix = readStyleTransformValue(style.transform, sideTables, opts);
+      }
+      if (!matrix && style.transformRef !== undefined && style.transformRef !== null) {
+        matrix = resolveCssTransformRef(sideTables, style.transformRef, opts);
+      }
+      if (!matrix) return null;
+      return { matrix, origin: readCssTransformOriginField(style) };
+    }
     if (isStyleRecordLike(style)) {
       const ref = readStyleU32(style, STYLE_U32.TRANSFORM_REF);
       let matrix = null;

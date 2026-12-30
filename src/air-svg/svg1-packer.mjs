@@ -51,6 +51,9 @@ import {
   textDataOf,
 } from './svg-query.mjs';
 import { STYLE_U32, readStyleF32 } from '../air-contracts/style-contract.mjs';
+import {
+  STYLE_RECORD_V2_STRIDE_WORDS, STYLE_V2_KIND, STYLE_V2_WORD,
+} from '../air-contracts/style-record-v2.mjs';
 
 export const SVG1_MAGIC = 0x31475653; // "SVG1" little-endian
 export const SVG1_VERSION = 1;
@@ -224,8 +227,103 @@ export function decodeUtf8Strict(bytes) {
   return out;
 }
 
+// StyleRecord v2 (128-word) paint words (STYLE_V2_PAINT_WORD in
+// style-record-v2-emit.mjs): color RGBA payload at words 93..96. Opacity is
+// the layout scalar slot (words 83 kind / 84 f32 bits, STYLE_V2_WORD).
+const V2_PAINT_COLOR_R = 93;
+const V2_PAINT_COLOR_G = 94;
+const V2_PAINT_COLOR_B = 95;
+const V2_PAINT_COLOR_A = 96;
+
+const V2_F32_SCRATCH = new Float32Array(1);
+const V2_U32_SCRATCH = new Uint32Array(V2_F32_SCRATCH.buffer);
+
+function readV2F32(words, index) {
+  V2_U32_SCRATCH[0] = words[index] >>> 0;
+  return V2_F32_SCRATCH[0];
+}
+
+function styleWordLengthOf(raw) {
+  try {
+    if (raw instanceof ArrayBuffer) return Math.floor(raw.byteLength / 4);
+    if (ArrayBuffer.isView(raw)) {
+      return typeof raw.length === 'number' ? raw.length : Math.floor(raw.byteLength / 4);
+    }
+    if (raw && typeof raw === 'object' && raw.u32 && typeof raw.u32.length === 'number') {
+      return raw.u32.length;
+    }
+  } catch { return 0; }
+  return 0;
+}
+
+function isV2StyleRecord(raw) {
+  return !!raw && typeof raw === 'object'
+    && styleWordLengthOf(raw) >= STYLE_RECORD_V2_STRIDE_WORDS;
+}
+
+function v2WordsOf(raw) {
+  try {
+    if (raw instanceof ArrayBuffer) {
+      if (raw.byteLength < STYLE_RECORD_V2_STRIDE_WORDS * 4) return null;
+      return new Uint32Array(raw, 0, STYLE_RECORD_V2_STRIDE_WORDS);
+    }
+    if (ArrayBuffer.isView(raw)) {
+      if (raw instanceof Uint32Array) {
+        return raw.length >= STYLE_RECORD_V2_STRIDE_WORDS
+          ? raw.subarray(0, STYLE_RECORD_V2_STRIDE_WORDS) : null;
+      }
+      if (raw.byteLength >= STYLE_RECORD_V2_STRIDE_WORDS * 4) {
+        return new Uint32Array(raw.buffer, raw.byteOffset, STYLE_RECORD_V2_STRIDE_WORDS);
+      }
+      return null;
+    }
+    if (raw && typeof raw === 'object' && raw.u32 && typeof raw.u32.length === 'number'
+      && raw.u32.length >= STYLE_RECORD_V2_STRIDE_WORDS) {
+      return raw.u32;
+    }
+  } catch { return null; }
+  return null;
+}
+
+// Mirrors svg-query formatRecordColor for the v2 paint color words.
+function formatV2RecordColor(words) {
+  const chan = (word) => {
+    const v = readV2F32(words, word);
+    return Number.isFinite(v) ? Math.round(clamp01(v) * 255) : 0;
+  };
+  const r = chan(V2_PAINT_COLOR_R);
+  const g = chan(V2_PAINT_COLOR_G);
+  const b = chan(V2_PAINT_COLOR_B);
+  let a = readV2F32(words, V2_PAINT_COLOR_A);
+  a = Number.isFinite(a) ? clamp01(a) : 1;
+  if (a >= 0.9995) return `rgb(${r}, ${g}, ${b})`;
+  return `rgba(${r}, ${g}, ${b}, ${fmtNum(a)})`;
+}
+
+// ES2018-safe Map -> plain object copy (the ES2019 fromEntries builtin is
+// forbidden in runtime sources).
+function mapToPlainObject(map) {
+  const out = {};
+  for (const entry of map) {
+    out[entry[0]] = entry[1];
+  }
+  return out;
+}
+
 function normalizeResolvedPlain(raw) {
   if (raw === null || raw === undefined) return null;
+  if (isV2StyleRecord(raw)) {
+    const words = v2WordsOf(raw);
+    if (words) {
+      const color = formatV2RecordColor(words);
+      let op = 1;
+      if ((words[STYLE_V2_WORD.OPACITY_KIND] >>> 0) === STYLE_V2_KIND.scalar.value) {
+        const v = readV2F32(words, STYLE_V2_WORD.OPACITY_VALUE);
+        if (typeof v === 'number' && Number.isFinite(v)) op = clamp01(v);
+      }
+      return { record: true, recordOpacityCascade: false, direct: null, props: [['color', color], ['opacity', fmtNum(op)]], custom: [] };
+    }
+  }
   if (isStyleRecord(raw)) {
     const color = formatRecordColor(raw);
     let op = 1;
@@ -237,7 +335,7 @@ function normalizeResolvedPlain(raw) {
     }
     return { record: true, recordOpacityCascade: false, direct: null, props: [['color', color], ['opacity', fmtNum(op)]], custom: [] };
   }
-  const source = raw instanceof Map ? Object.fromEntries(raw) : raw;
+  const source = raw instanceof Map ? mapToPlainObject(raw) : raw;
   if (!source || typeof source !== 'object') return null;
   const props = [];
   for (let pi = 0; pi < PRESENTATION_PLUS_EXTRA_PROPS.length; pi += 1) {

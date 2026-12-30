@@ -60,6 +60,11 @@ import {
   STYLE_U32,
   readStyleU32,
 } from '../air-contracts/style-contract.mjs';
+import {
+  STYLE_RECORD_V2_STRIDE_WORDS,
+  STYLE_V2_REV1_WORD,
+  STYLE_V2_WORD,
+} from '../air-contracts/style-record-v2.mjs';
 
 // M926: side-channel layoutOption hooks that carry computed values with no
 // StyleRecord slot. The assembly wrapper injects these per frame render;
@@ -158,9 +163,72 @@ function isStyleRecordLikeForPosition(raw) {
   return Boolean(raw.f32 && raw.u32 && typeof raw.f32.length === 'number');
 }
 
+// StyleRecord v2 (128-word) rows: position lives at v2 word 2 as a 1-based
+// enum code (0 unset, static=1..sticky=5) and display at word 1 (rev1+ word
+// 120 displayOverride). Reading the v1 slots (position word 1, display word
+// 0 = schemaRev) off a 128-word row misclassifies every node.
+function styleRecordWordLength(raw) {
+  try {
+    if (raw instanceof ArrayBuffer) return Math.floor(raw.byteLength / 4);
+    if (ArrayBuffer.isView(raw)) {
+      return typeof raw.length === 'number' ? raw.length : Math.floor(raw.byteLength / 4);
+    }
+    if (raw && typeof raw === 'object' && raw.u32 && typeof raw.u32.length === 'number') {
+      return raw.u32.length;
+    }
+  } catch { return 0; }
+  return 0;
+}
+
+function isV2StyleRecord(raw) {
+  return !!raw && typeof raw === 'object'
+    && styleRecordWordLength(raw) >= STYLE_RECORD_V2_STRIDE_WORDS;
+}
+
+function v2WordsOf(raw) {
+  try {
+    if (raw instanceof ArrayBuffer) {
+      if (raw.byteLength < STYLE_RECORD_V2_STRIDE_WORDS * 4) return null;
+      return new Uint32Array(raw, 0, STYLE_RECORD_V2_STRIDE_WORDS);
+    }
+    if (ArrayBuffer.isView(raw)) {
+      if (raw instanceof Uint32Array) {
+        return raw.length >= STYLE_RECORD_V2_STRIDE_WORDS
+          ? raw.subarray(0, STYLE_RECORD_V2_STRIDE_WORDS) : null;
+      }
+      if (raw.byteLength >= STYLE_RECORD_V2_STRIDE_WORDS * 4) {
+        return new Uint32Array(raw.buffer, raw.byteOffset, STYLE_RECORD_V2_STRIDE_WORDS);
+      }
+      return null;
+    }
+    if (raw && typeof raw === 'object' && raw.u32 && typeof raw.u32.length === 'number'
+      && raw.u32.length >= STYLE_RECORD_V2_STRIDE_WORDS) {
+      return raw.u32;
+    }
+  } catch { return null; }
+  return null;
+}
+
+function v2PositionKeyword(words) {
+  const code = words[STYLE_V2_WORD.POSITION] >>> 0;
+  if (code === 0) return 'static';
+  if (code > 5) return null;
+  return positionKeywordOfValue(code - 1);
+}
+
+function v2DisplayIsNone(words) {
+  const rev = words[STYLE_V2_WORD.SCHEMA_REV] >>> 0;
+  if (rev >= 1 && rev <= 3 && (words[STYLE_V2_REV1_WORD.DISPLAY_OVERRIDE] >>> 0) === 1) return true;
+  return (words[STYLE_V2_WORD.DISPLAY] >>> 0) === 1;
+}
+
 function recordPositionKeyword(record) {
   if (!record || typeof record !== 'object') return null;
   if (isStyleRecordLikeForPosition(record)) {
+    if (isV2StyleRecord(record)) {
+      const words = v2WordsOf(record);
+      if (words) return v2PositionKeyword(words);
+    }
     try {
       return positionKeywordOfValue(readStyleU32(record, STYLE_U32.POSITION));
     } catch {
@@ -184,7 +252,8 @@ function nodeDirectPositionKeyword(node) {
     const direct = positionKeywordOfValue(node.computedPosition)
       || positionKeywordOfValue(node._position);
     if (direct) return direct;
-    const fromRecord = recordPositionKeyword(node.styleRecord)
+    const fromRecord = recordPositionKeyword(node.styleRecordV2)
+      || recordPositionKeyword(node.styleRecord)
       || recordPositionKeyword(node._styleRecord)
       || recordPositionKeyword(node.record);
     if (fromRecord) return fromRecord;
@@ -409,11 +478,16 @@ function hasHiddenMarker(node) {
 
 function nodeSelfDisplayNone(node) {
   if (hasHiddenMarker(node)) return true;
-  for (const candidate of [node.styleRecord, node._styleRecord, node.record]) {
+  for (const candidate of [node.styleRecordV2, node.styleRecord, node._styleRecord, node.record]) {
     if (!candidate || typeof candidate !== 'object') continue;
     if (isStyleRecordLikeForPosition(candidate)) {
       try {
-        if (readStyleU32(candidate, STYLE_U32.DISPLAY) === DISPLAY.NONE) return true;
+        if (isV2StyleRecord(candidate)) {
+          const words = v2WordsOf(candidate);
+          if (words && v2DisplayIsNone(words)) return true;
+        } else if (readStyleU32(candidate, STYLE_U32.DISPLAY) === DISPLAY.NONE) {
+          return true;
+        }
       } catch {
         // Ignore malformed records.
       }

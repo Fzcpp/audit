@@ -98,6 +98,12 @@ import {
   DISPLAY, OVERFLOW, POSITION, POINTER_EVENTS, STYLE_STRIDE_U32, STYLE_U32, VISIBILITY,
   readStyleF32, readStyleI32, readStyleU32,
 } from '../air-contracts/style-contract.mjs';
+import {
+  STYLE_RECORD_V2_STRIDE_WORDS,
+  STYLE_V2_KIND,
+  STYLE_V2_REV1_WORD,
+  STYLE_V2_WORD,
+} from '../air-contracts/style-record-v2.mjs';
 import { VStyleDeclaration } from '../air-vnode/style.mjs';
 import {
   compareStackKeys, intersectRects, normalizeLayoutBox,
@@ -366,6 +372,110 @@ function isStyleRecordLike(style) {
   return !!(style.f32 && style.u32 && typeof style.u32.length === 'number' && style.u32.length >= STYLE_STRIDE_U32);
 }
 
+// StyleRecord v2 (128-word) readers: v1 80-word slots do not line up with v2
+// layout/paint/ref words (word 0 is schemaRev, word 1 is the v2 display enum,
+// visibility/pointer-events are paint words 87/88, transform ref is side-ref
+// word 110). A 128-word row must never be read through the v1 slot table.
+const V2_PAINT_VISIBILITY = 87;
+const V2_PAINT_POINTER_EVENTS = 88;
+const V2_SIDE_REF_TRANSFORM = 110;
+
+// v2 display enum word (STYLE_V2_ENUM.display) -> legacy DISPLAY code. v2
+// keywords without a legacy slot (list-item, flow-root) degrade to BLOCK.
+const V2_DISPLAY_TO_LEGACY = Object.freeze([
+  DISPLAY.BLOCK, DISPLAY.NONE, DISPLAY.BLOCK, DISPLAY.INLINE, DISPLAY.INLINE_BLOCK,
+  DISPLAY.FLEX, DISPLAY.INLINE_FLEX, DISPLAY.GRID, DISPLAY.INLINE_GRID, DISPLAY.TABLE,
+  DISPLAY.BLOCK, DISPLAY.CONTENTS, DISPLAY.INLINE_TABLE, DISPLAY.TABLE_CELL, DISPLAY.BLOCK,
+]);
+// rev1+ word 120 displayOverride (STYLE_V2_REV1_DISPLAY_OVERRIDE) -> legacy DISPLAY code.
+const V2_DISPLAY_OVERRIDE_TO_LEGACY = Object.freeze([
+  DISPLAY.BLOCK, DISPLAY.NONE, DISPLAY.BLOCK, DISPLAY.INLINE, DISPLAY.INLINE_BLOCK,
+  DISPLAY.FLEX, DISPLAY.INLINE_FLEX, DISPLAY.GRID, DISPLAY.INLINE_GRID, DISPLAY.TABLE,
+  DISPLAY.INLINE_TABLE, DISPLAY.BLOCK, DISPLAY.CONTENTS, DISPLAY.BLOCK,
+  DISPLAY.TABLE_ROW, DISPLAY.TABLE_ROW_GROUP, DISPLAY.TABLE_HEADER_GROUP,
+  DISPLAY.TABLE_FOOTER_GROUP, DISPLAY.TABLE_CAPTION, DISPLAY.TABLE_COLUMN,
+  DISPLAY.TABLE_COLUMN_GROUP, DISPLAY.TABLE_CELL,
+]);
+// v2 position / overflow enum words are 1-based (0 = unset sentinel) and share
+// the legacy enum order (position static..sticky, overflow visible..clip).
+const V2_POSITION_TO_LEGACY = Object.freeze([
+  POSITION.STATIC, POSITION.STATIC, POSITION.RELATIVE, POSITION.ABSOLUTE, POSITION.FIXED, POSITION.STICKY,
+]);
+const V2_OVERFLOW_TO_LEGACY = Object.freeze([
+  OVERFLOW.VISIBLE, OVERFLOW.VISIBLE, OVERFLOW.HIDDEN, OVERFLOW.SCROLL, OVERFLOW.AUTO, OVERFLOW.CLIP,
+]);
+
+const V2_F32_SCRATCH = new Float32Array(1);
+const V2_U32_SCRATCH = new Uint32Array(V2_F32_SCRATCH.buffer);
+
+function readV2F32(words, index) {
+  V2_U32_SCRATCH[0] = words[index] >>> 0;
+  return V2_F32_SCRATCH[0];
+}
+
+function styleWordLength(style) {
+  try {
+    if (style instanceof ArrayBuffer) return Math.floor(style.byteLength / 4);
+    if (ArrayBuffer.isView(style)) {
+      return typeof style.length === 'number' ? style.length : Math.floor(style.byteLength / 4);
+    }
+    if (style && typeof style === 'object' && style.u32 && typeof style.u32.length === 'number') {
+      return style.u32.length;
+    }
+  } catch { return 0; }
+  return 0;
+}
+
+function isV2StyleRecordLike(style) {
+  return !!style && typeof style === 'object' && styleWordLength(style) >= STYLE_RECORD_V2_STRIDE_WORDS;
+}
+
+function v2WordsOf(style) {
+  try {
+    if (style instanceof ArrayBuffer) {
+      if (style.byteLength < STYLE_RECORD_V2_STRIDE_WORDS * 4) return null;
+      return new Uint32Array(style, 0, STYLE_RECORD_V2_STRIDE_WORDS);
+    }
+    if (ArrayBuffer.isView(style)) {
+      if (style instanceof Uint32Array) {
+        return style.length >= STYLE_RECORD_V2_STRIDE_WORDS
+          ? style.subarray(0, STYLE_RECORD_V2_STRIDE_WORDS) : null;
+      }
+      if (style.byteLength >= STYLE_RECORD_V2_STRIDE_WORDS * 4) {
+        return new Uint32Array(style.buffer, style.byteOffset, STYLE_RECORD_V2_STRIDE_WORDS);
+      }
+      return null;
+    }
+    if (style && typeof style === 'object' && style.u32 && typeof style.u32.length === 'number'
+      && style.u32.length >= STYLE_RECORD_V2_STRIDE_WORDS) {
+      return style.u32;
+    }
+  } catch { return null; }
+  return null;
+}
+
+function v2DisplayCodeOf(words) {
+  const rev = words[STYLE_V2_WORD.SCHEMA_REV] >>> 0;
+  if (rev >= 1 && rev <= 3) {
+    const override = words[STYLE_V2_REV1_WORD.DISPLAY_OVERRIDE] >>> 0;
+    if (override !== 0) {
+      const mapped = V2_DISPLAY_OVERRIDE_TO_LEGACY[override];
+      return mapped === undefined ? DISPLAY.BLOCK : mapped;
+    }
+  }
+  const base = words[STYLE_V2_WORD.DISPLAY] >>> 0;
+  const mapped = V2_DISPLAY_TO_LEGACY[base];
+  return mapped === undefined ? DISPLAY.BLOCK : mapped;
+}
+
+function styleDisplayCodeOf(style) {
+  if (isV2StyleRecordLike(style)) {
+    const words = v2WordsOf(style);
+    if (words) return v2DisplayCodeOf(words);
+  }
+  return readStyleU32(style, STYLE_U32.DISPLAY);
+}
+
 function zIndexApplies(positionValue, displayValue, hasPositionField) {
   // 显式 static 时 zIndex 不适用（CSS）；缺字段时保持旧行为直接生效；
   // flex/grid 容器项（display flex/grid 家族）同样适用。StyleRecord 恒有 POSITION
@@ -389,7 +499,7 @@ function isFlexGridContainerStyle(style) {
   if (!style || typeof style !== 'object') return false;
   try {
     if (isStyleRecordLike(style)) {
-      const display = readStyleU32(style, STYLE_U32.DISPLAY);
+      const display = styleDisplayCodeOf(style);
       return display === DISPLAY.FLEX || display === DISPLAY.INLINE_FLEX
         || display === DISPLAY.GRID || display === DISPLAY.INLINE_GRID;
     }
@@ -433,7 +543,51 @@ function resolveEffectiveZ(rawStyle, info, parentIsFlexGrid) {
   return info.effectiveZ || 0;
 }
 
+function readV2RecordStyleInfo(words) {
+  const display = v2DisplayCodeOf(words);
+  const visibility = words[V2_PAINT_VISIBILITY] >>> 0;
+  const pointerEvents = words[V2_PAINT_POINTER_EVENTS] >>> 0;
+  const zIndexKind = words[STYLE_V2_WORD.Z_INDEX_KIND] >>> 0;
+  const zIndex = zIndexKind === STYLE_V2_KIND.zIndex.integer
+    ? (words[STYLE_V2_WORD.Z_INDEX_VALUE] | 0) : 0;
+  const positionCode = words[STYLE_V2_WORD.POSITION] >>> 0;
+  const position = positionCode <= 5 ? V2_POSITION_TO_LEGACY[positionCode] : POSITION.STATIC;
+  const visibilityState = (visibility === VISIBILITY.HIDDEN || visibility === VISIBILITY.COLLAPSE)
+    ? 'hidden' : 'visible';
+  const pointerState = pointerEvents === POINTER_EVENTS.NONE ? 'none' : 'auto';
+  const oxCode = words[STYLE_V2_WORD.OVERFLOW_X] >>> 0;
+  const oyCode = words[STYLE_V2_WORD.OVERFLOW_Y] >>> 0;
+  const ox = oxCode <= 5 ? V2_OVERFLOW_TO_LEGACY[oxCode] : OVERFLOW.VISIBLE;
+  const oy = oyCode <= 5 ? V2_OVERFLOW_TO_LEGACY[oyCode] : OVERFLOW.VISIBLE;
+  const clipAxis = (v) => v === OVERFLOW.HIDDEN || v === OVERFLOW.CLIP
+    || v === OVERFLOW.SCROLL || v === OVERFLOW.AUTO;
+  const overflowClipX = clipAxis(ox);
+  const overflowClipY = clipAxis(oy);
+  const effectiveZ = zIndexApplies(position, display, position !== POSITION.STATIC) ? zIndex : 0;
+  let opacity = 1;
+  if ((words[STYLE_V2_WORD.OPACITY_KIND] >>> 0) === STYLE_V2_KIND.scalar.value) {
+    const op = readV2F32(words, STYLE_V2_WORD.OPACITY_VALUE);
+    if (typeof op === 'number' && Number.isFinite(op)) opacity = op;
+  }
+  const ref = words[V2_SIDE_REF_TRANSFORM] >>> 0;
+  const hasTransform = ref !== 0 && ref !== 0xffffffff;
+  const stackingContext = effectiveZ !== 0 || opacity < 1 || hasTransform;
+  return defineStateAccessors({
+    displayNone: display === DISPLAY.NONE,
+    visibilityHidden: visibilityState === 'hidden',
+    pointerEventsNone: pointerState === 'none',
+    zIndex,
+    effectiveZ,
+    stackingContext,
+  }, visibilityState, pointerState, overflowClipX, overflowClipY, positionStringFromCode(position),
+  true, display === DISPLAY.CONTENTS);
+}
+
 function readRecordStyleInfo(style) {
+  if (isV2StyleRecordLike(style)) {
+    const words = v2WordsOf(style);
+    if (words) return readV2RecordStyleInfo(words);
+  }
   const display = readStyleU32(style, STYLE_U32.DISPLAY);
   const visibility = readStyleU32(style, STYLE_U32.VISIBILITY);
   const pointerEvents = readStyleU32(style, STYLE_U32.POINTER_EVENTS);
@@ -1193,6 +1347,7 @@ export function readStyleInfo(style) {
  */
 export function defaultStyleOfNode(node) {
   if (!node || typeof node !== 'object') return null;
+  if (node.styleRecordV2 !== undefined && node.styleRecordV2 !== null) return node.styleRecordV2;
   if (node.styleRecord !== undefined && node.styleRecord !== null) return node.styleRecord;
   if (node.style && typeof node.style === 'object') return node.style;
   return null;
