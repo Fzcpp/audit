@@ -499,6 +499,22 @@ export const BG_LAYER_FALLBACK_BY_CODE = Object.freeze({
 });
 export const BG_LAYER_TYPE_GRADIENT = 1;
 export const BG_LAYER_REPEAT_TILES = 3;
+// M394 S2i Stage B (kernel Cargo feature `abi-v7`, export feature-detected):
+// per-item instance-range output table (`air_render_item_instance_range_*`,
+// u32 stride 2 rows `[instanceStart, instanceCount]`, one row per item row)
+// describing the kernel-expanded instance stream. Lower cores (abi-v6 and
+// below) lack these exports and keep the 1:1 item<->instance behavior.
+export const ITEM_INSTANCE_RANGE_STRIDE_U32 = 2;
+export const RENDER_PLAN_CORE_S2I_EXPORTS = Object.freeze([
+  'air_render_item_instance_range_count',
+  'air_render_item_instance_range_ptr',
+  'air_render_item_instance_range_stride_u32',
+]);
+// Enumerable marker attached to `packed` / `drawPacked` when the kernel
+// itself expanded the instance stream (abi-v7 range table present). Consumers
+// use it to skip JS renderer repack; enumerable so spread/clone wrappers keep
+// it (M304 §3.3/§3.4).
+export const KERNEL_EXPANDED_INSTANCE_STREAM = 'kernel-expanded';
 export const DEFAULT_ROOT_FONT_SIZE = 16;
 export const DEFAULT_MAX_GRADIENT_REPEAT_TILES = 512;
 export const MAX_GRADIENT_REPEAT_TILES = 4096;
@@ -695,6 +711,7 @@ export const RENDER_PLAN_CORE_ERROR = Object.freeze({
   INVALID_VIEWPORT: 'INVALID_VIEWPORT',
   STAGING_CAPACITY_EXCEEDED: 'STAGING_CAPACITY_EXCEEDED',
   INVALID_OUTPUT_POINTER: 'INVALID_OUTPUT_POINTER',
+  INVALID_OUTPUT_RANGE: 'INVALID_OUTPUT_RANGE',
   KERNEL_INVALID_HANDLE: 'KERNEL_INVALID_HANDLE',
   KERNEL_PROTOCOL_ERROR: 'KERNEL_PROTOCOL_ERROR',
   KERNEL_UNSUPPORTED_FEATURE: 'KERNEL_UNSUPPORTED_FEATURE',
@@ -1143,6 +1160,43 @@ export function validateRenderPlanCoreBinding(coreInput) {
     }
     s2fAvailable = true;
   }
+  // M394 S2i Stage B: export feature-detection for the kernel abi-v7
+  // instance-expansion slice. All 3 entry points must be functions and the
+  // range-row stride probe must report 2; a partial surface (dist-v2/v3/v4
+  // cores, or an abi-v6 kernel) leaves `s2iAvailable` false so the adapter
+  // keeps the 1:1 item<->instance behavior and never attaches the
+  // kernel-expanded instance-stream marker.
+  const s2iFns = {};
+  let s2iExportsPresent = true;
+  for (const name of RENDER_PLAN_CORE_S2I_EXPORTS) {
+    const res = readProp(exportsObj, name);
+    if (!res.ok || typeof res.value !== 'function') {
+      s2iExportsPresent = false;
+      break;
+    }
+    s2iFns[name] = res.value;
+  }
+  let s2iAvailable = false;
+  let itemInstanceRangeStrideU32 = 0;
+  if (s2iExportsPresent) {
+    try {
+      itemInstanceRangeStrideU32 = s2iFns.air_render_item_instance_range_stride_u32.call(exportsObj);
+    } catch (error) {
+      throw coreError(
+        `render-plan S2i stride probe threw: ${errorText(error)}`,
+        RENDER_PLAN_CORE_ERROR.STRIDE_PROBE_FAILED,
+        { stride: 's2i', cause: error },
+      );
+    }
+    if (itemInstanceRangeStrideU32 !== ITEM_INSTANCE_RANGE_STRIDE_U32) {
+      throw coreError(
+        `render-plan S2i instance-range stride mismatch: ${String(itemInstanceRangeStrideU32)} != ${ITEM_INSTANCE_RANGE_STRIDE_U32}`,
+        RENDER_PLAN_CORE_ERROR.STRIDE_MISMATCH,
+        { stride: 'itemInstanceRangeStrideU32', actual: itemInstanceRangeStrideU32, expected: ITEM_INSTANCE_RANGE_STRIDE_U32 },
+      );
+    }
+    s2iAvailable = true;
+  }
   return Object.freeze({
     exports: exportsObj,
     memory,
@@ -1155,6 +1209,7 @@ export function validateRenderPlanCoreBinding(coreInput) {
     s2dAvailable,
     s2eAvailable,
     s2fAvailable,
+    s2iAvailable,
     resourceStrideU32,
     imageItemStrideFloats,
     groupStrideFloats,
@@ -1162,6 +1217,7 @@ export function validateRenderPlanCoreBinding(coreInput) {
     filterStepStrideFloats,
     filterFunctionStrideFloats,
     bgLayerInfoStrideFloats,
+    itemInstanceRangeStrideU32,
   });
 }
 
@@ -1539,6 +1595,26 @@ export function createRenderPlanCoreAdapter(coreInput) {
         );
       }
     }
+    // M394 S2i Stage B: per-item instance-range output table (u32 stride 2),
+    // present only on abi-v7 cores. Rows are item-ordered `[instanceStart,
+    // instanceCount]` describing the kernel-expanded instance stream.
+    let itemInstanceRangeCount = 0;
+    let itemInstanceRanges = new Uint32Array(0);
+    let itemInstanceRangeStride = 0;
+    if (binding.s2iAvailable) {
+      itemInstanceRangeCount = e.air_render_item_instance_range_count(handle) >>> 0;
+      itemInstanceRangeStride = binding.itemInstanceRangeStrideU32;
+      if (itemInstanceRangeCount > 0) {
+        itemInstanceRanges = readOutputView(
+          'itemInstanceRanges',
+          e.air_render_item_instance_range_ptr(handle) >>> 0,
+          itemInstanceRangeCount,
+          ITEM_INSTANCE_RANGE_STRIDE_U32,
+          Uint32Array,
+          { itemInstanceRangeCount },
+        );
+      }
+    }
     return decodeKernelOutputs({
       planVersion,
       itemCount,
@@ -1564,6 +1640,10 @@ export function createRenderPlanCoreAdapter(coreInput) {
       filterFunctionCount,
       bgLayerInfo,
       bgLayerInfoCount,
+      s2iAvailable: binding.s2iAvailable,
+      itemInstanceRanges,
+      itemInstanceRangeCount,
+      itemInstanceRangeStride,
       prepared,
     });
   }
@@ -1788,6 +1868,9 @@ export function createRenderPlanCoreAdapter(coreInput) {
     // exact-shape `{ ...describe() }` consumers keep their key set while
     // callers can still probe `describe().s2fAvailable`.
     Object.defineProperty(info, 's2fAvailable', { value: binding.s2fAvailable, enumerable: false });
+    // M394 S2i: same non-enumerable convention for the abi-v7 range-table
+    // feature detection.
+    Object.defineProperty(info, 's2iAvailable', { value: binding.s2iAvailable, enumerable: false });
     return Object.freeze(info);
   }
 
@@ -1804,6 +1887,7 @@ export function createRenderPlanCoreAdapter(coreInput) {
     get s2dAvailable() { return binding.s2dAvailable; },
     get s2eAvailable() { return binding.s2eAvailable; },
     get s2fAvailable() { return binding.s2fAvailable; },
+    get s2iAvailable() { return binding.s2iAvailable; },
     get requiredExports() { return binding.requiredExports; },
     get disposed() { return state.disposed; },
     get handle() { return state.handle; },
@@ -7245,6 +7329,59 @@ function decodeKernelOutputs(out) {
       enumerable: false,
     });
   }
+  // M394 S2i Stage B: decode and validate the per-item instance-range table
+  // on abi-v7 cores. Invariants (ABI v7): one row per item row, count >= 1,
+  // start[0] = 0, start[i+1] = start[i] + count[i], sum(count) ==
+  // instanceCount. Any violation fails closed with INVALID_OUTPUT_RANGE.
+  const s2iAvailable = out.s2iAvailable === true;
+  const itemInstanceRanges = s2iAvailable && out.itemInstanceRanges instanceof Uint32Array
+    ? out.itemInstanceRanges
+    : new Uint32Array(0);
+  const itemInstanceRangeCount = s2iAvailable ? (out.itemInstanceRangeCount >>> 0) : 0;
+  const itemInstanceRangeStride = s2iAvailable ? (out.itemInstanceRangeStride >>> 0) : 0;
+  if (s2iAvailable) {
+    if (itemInstanceRangeCount !== items.length) {
+      throw coreError(
+        `render-plan kernel instance-range table has ${itemInstanceRangeCount} row(s) but the item stream has ${items.length} item(s)`,
+        RENDER_PLAN_CORE_ERROR.INVALID_OUTPUT_RANGE,
+        { label: 'itemInstanceRanges', rangeCount: itemInstanceRangeCount, itemCount: items.length },
+      );
+    }
+    if (itemInstanceRanges.length < itemInstanceRangeCount * ITEM_INSTANCE_RANGE_STRIDE_U32) {
+      throw coreError(
+        `render-plan kernel instance-range table has ${itemInstanceRanges.length} u32 word(s), short of ${itemInstanceRangeCount} row(s) x ${ITEM_INSTANCE_RANGE_STRIDE_U32}`,
+        RENDER_PLAN_CORE_ERROR.INVALID_OUTPUT_RANGE,
+        { label: 'itemInstanceRanges', rangeCount: itemInstanceRangeCount, words: itemInstanceRanges.length },
+      );
+    }
+    let expectedStart = 0;
+    for (let i = 0; i < itemInstanceRangeCount; i += 1) {
+      const start = itemInstanceRanges[i * ITEM_INSTANCE_RANGE_STRIDE_U32] >>> 0;
+      const count = itemInstanceRanges[i * ITEM_INSTANCE_RANGE_STRIDE_U32 + 1] >>> 0;
+      if (count < 1) {
+        throw coreError(
+          `render-plan kernel instance-range row ${i} has instance count ${count} (expected >= 1)`,
+          RENDER_PLAN_CORE_ERROR.INVALID_OUTPUT_RANGE,
+          { label: 'itemInstanceRanges', row: i, start, count },
+        );
+      }
+      if (start !== expectedStart) {
+        throw coreError(
+          `render-plan kernel instance-range row ${i} starts at ${start}, expected contiguous start ${expectedStart}`,
+          RENDER_PLAN_CORE_ERROR.INVALID_OUTPUT_RANGE,
+          { label: 'itemInstanceRanges', row: i, start, expectedStart, count },
+        );
+      }
+      expectedStart += count;
+    }
+    if (expectedStart !== out.instanceCount) {
+      throw coreError(
+        `render-plan kernel instance-range table sums to ${expectedStart} instance(s), but the instance stream has ${out.instanceCount}`,
+        RENDER_PLAN_CORE_ERROR.INVALID_OUTPUT_RANGE,
+        { label: 'itemInstanceRanges', rangeSum: expectedStart, instanceCount: out.instanceCount },
+      );
+    }
+  }
   const fullFloatLength = out.instanceCount * INSTANCE_STRIDE_FLOATS;
   const packed = {
     buffer: out.instances,
@@ -7255,6 +7392,11 @@ function decodeKernelOutputs(out) {
     gradTable: out.gradTable,
   };
   if (out.clipTable) packed.clipTable = out.clipTable;
+  if (s2iAvailable) {
+    packed.instanceStream = KERNEL_EXPANDED_INSTANCE_STREAM;
+    packed.itemInstanceRanges = itemInstanceRanges;
+    packed.itemInstanceRangeCount = itemInstanceRangeCount;
+  }
 
   const identityDrawMap = out.drawItems.length === items.length
     && out.drawItems.every((value, index) => value === index);
@@ -7263,11 +7405,13 @@ function decodeKernelOutputs(out) {
   if (!identityDrawMap) {
     const indexMap = new Int32Array(items.length).fill(-1);
     const drawItemsList = [];
+    const drawSources = [];
     for (let d = 0; d < out.drawItems.length; d += 1) {
       const src = out.drawItems[d];
       if (src < 0 || src >= items.length) continue;
       indexMap[src] = drawItemsList.length;
       drawItemsList.push(items[src]);
+      drawSources.push(src);
     }
     const remapEntry = (entry, key) => {
       if (!entry || !Number.isInteger(entry[key])) return entry;
@@ -7299,7 +7443,28 @@ function decodeKernelOutputs(out) {
       texturePages: [...drawPageSet].sort((a, b) => a - b),
     };
     let drawInstances = out.instances;
-    if (out.instanceCount === items.length) {
+    if (s2iAvailable) {
+      // M394 S2i: the kernel-expanded stream is compacted for the draw view by
+      // concatenating each draw item's instance range in draw-map order.
+      let drawInstanceTotal = 0;
+      for (const src of drawSources) {
+        drawInstanceTotal += itemInstanceRanges[src * ITEM_INSTANCE_RANGE_STRIDE_U32 + 1] >>> 0;
+      }
+      drawInstances = new Float32Array(drawInstanceTotal * INSTANCE_STRIDE_FLOATS);
+      let drawCursor = 0;
+      for (const src of drawSources) {
+        const start = itemInstanceRanges[src * ITEM_INSTANCE_RANGE_STRIDE_U32] >>> 0;
+        const count = itemInstanceRanges[src * ITEM_INSTANCE_RANGE_STRIDE_U32 + 1] >>> 0;
+        drawInstances.set(
+          out.instances.subarray(
+            start * INSTANCE_STRIDE_FLOATS,
+            (start + count) * INSTANCE_STRIDE_FLOATS,
+          ),
+          drawCursor,
+        );
+        drawCursor += count * INSTANCE_STRIDE_FLOATS;
+      }
+    } else if (out.instanceCount === items.length) {
       drawInstances = new Float32Array(drawItemsList.length * INSTANCE_STRIDE_FLOATS);
       for (let d = 0; d < drawItemsList.length; d += 1) {
         const src = out.drawItems[d];
@@ -7318,6 +7483,7 @@ function decodeKernelOutputs(out) {
       gradTable: out.gradTable,
     };
     if (out.clipTable) drawPacked.clipTable = out.clipTable;
+    if (s2iAvailable) drawPacked.instanceStream = KERNEL_EXPANDED_INSTANCE_STREAM;
   }
   const batches = decodeBatchRows(out.batchWords);
   return {
@@ -7352,6 +7518,9 @@ function decodeKernelOutputs(out) {
     filterFunctionCount: filterFunctions.length,
     gradTable: out.gradTable,
     clipTable: out.clipTable,
+    itemInstanceRangeCount,
+    itemInstanceRanges,
+    itemInstanceRangeStride,
     plan,
     drawPlan,
     drawPacked,

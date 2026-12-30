@@ -332,6 +332,11 @@ test('M259 core binding validation: Core ABI 2/3 profiles, capability mask, memo
   // backgroundLayers keep failing closed with kernel features 19 / 22 / 23).
   assert.equal(v3.s2fAvailable, false);
   assert.equal(v3.describe().s2fAvailable, false);
+  // M394 S2i: dist-v3 core has no abi-v7 exports -> per-item instance-range
+  // decode and the kernel-expanded instance stream stay feature-detected off
+  // (the 1:1 item<->instance behavior is kept; see render-plan-core-s2i.test.mjs).
+  assert.equal(v3.s2iAvailable, false);
+  assert.equal(v3.describe().s2iAvailable, false);
   assert.equal(v3.requiredExports.length, 55);
   assert.equal(v3.disposed, false);
   assert.ok(Object.isFrozen(v3.describe()));
@@ -360,6 +365,7 @@ test('M259 core binding validation: Core ABI 2/3 profiles, capability mask, memo
   assert.equal(v2.s2dAvailable, false);
   assert.equal(v2.s2eAvailable, false);
   assert.equal(v2.s2fAvailable, false);
+  assert.equal(v2.s2iAvailable, false);
   assert.equal(v2.hasCapability(RENDER_PLAN_CORE_CAPABILITY.RENDER_EXT), true);
 
   // Core ABI 1 (caps 0x7e) is rejected: render kernel staging requires ABI 2 or 3.
