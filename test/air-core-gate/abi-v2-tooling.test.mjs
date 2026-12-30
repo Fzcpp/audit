@@ -33,6 +33,11 @@
 // deterministically: the linked `air_anim_sample` accepts flag bits 2/3
 // (`ANC1`/`ANM1`) with no export or capability change; `dist/` (v1) stays
 // the M295 artifact.
+// M331 rebuilt only `dist-v2`/`dist-v3` deterministically against the merged
+// M309 style kernel (extras-only fail-closed + facade getters, existing
+// outputs only): export surfaces again unchanged (v2 159 / 156 / abi 2 /
+// 0xffe; v3 178 = 175 functions / abi 3 / 0x1ffe); `dist/` (v1) stays the
+// M295 artifact.
 // M289 enables `audit-style-kernel/content-info` inside core `abi-v3`: the 3
 // `air_style_content_*` exports are a tolerated optional additive group
 // (base 172 functions / 175 exports OR full trio 175 functions / 178

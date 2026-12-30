@@ -11,6 +11,8 @@
 // behaviour (flags 0/1/2/3, no trailing block) is unchanged. Export surfaces
 // stay 159 (v2) / 178 (v3) with the frozen 12 `air_anim_*` exports and
 // capability masks 0xffe / 0x1ffe; the v1 artifact links no anim namespace.
+// M331 rebuilt `dist-v2`/`dist-v3` deterministically against the M309 style
+// kernel, keeping the anim-v2 extension flags linked with no export change.
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
