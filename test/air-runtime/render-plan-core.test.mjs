@@ -1071,7 +1071,8 @@ test('M259 pre-scan: text run/glyph features without row slots, ellipsis, baked 
       RENDER_PLAN_CORE_ERROR.STAGING_UNSUPPORTED_TEXT,
       (err) => err.reason === 'ellipsis-clip' && err.nodeId === clippedFixture.text.nodeId,
     );
-    // layout-baked transform shift
+    // AD-baked: a painted layout resolvedTransform without a staged transform
+    // row ref (word 110) fails closed with the typed pre-scan reason.
     const baked = buildFixture([{ selector: '.card', declarations: { 'background-color': 'rgb(9, 9, 9)' } }]);
     expectCoreError(
       () => v3.buildPlan({
@@ -1080,8 +1081,8 @@ test('M259 pre-scan: text run/glyph features without row slots, ellipsis, baked 
           ? { x: 10, y: 20, width: 100, height: 40, resolvedTransform: [1, 0, 0, 1, 10, 0] }
           : baked.boxes.get(node) || null),
       }),
-      RENDER_PLAN_CORE_ERROR.STAGING_UNSUPPORTED_BAKED_TRANSFORM,
-      (err) => err.nodeId === baked.card.nodeId,
+      RENDER_PLAN_CORE_ERROR.STAGING_UNSUPPORTED_STYLE,
+      (err) => err.nodeId === baked.card.nodeId && err.reason === 'resolved-transform-without-row',
     );
     // legacy transform channel present but row word 110 == 0
     resetIds();
