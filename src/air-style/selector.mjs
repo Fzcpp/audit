@@ -1943,3 +1943,1001 @@ export function matches(vnode, astOrText, pseudoStates = null) {
     return false;
   }
 }
+
+// ---------------------------------------------------------------------------
+// VNODE-1b: optional kernel selector parser (feature-detect + JS fallback)
+// ---------------------------------------------------------------------------
+//
+// `crates/audit-style-kernel` exposes 8 `air_style_selector_*` functions behind
+// the default-off `selector-parse` Cargo feature (M392, dist-selector). Hosts
+// that inject a kernel carrying those exports can parse through the Rust
+// parser; when the exports are absent (default / abi-v3 / content-info dists
+// and the unified core without the feature) the JS oracle `parseSelectorList`
+// stays in charge. Parse results are deterministic CSP1 programs (format in
+// `selector_parse.rs`), decoded here into the exact AST shape the oracle
+// returns; parse failures throw `SelectorError` with the oracle message and
+// UTF-16 position parity (`.selector` carries the parsed input text — the ABI
+// returns message + position only, so nested `:has()` inner context strings are
+// not recoverable).
+
+export const SELECTOR_KERNEL_ABI_VERSION = 1;
+export const SELECTOR_KERNEL_DIALECT = Object.freeze({ STYLE: 0, QUERY: 1 });
+export const SELECTOR_KERNEL_NO_POSITION = 0xffffffff;
+export const SELECTOR_KERNEL_FUNCTION_EXPORTS = Object.freeze([
+  'air_style_selector_abi_version',
+  'air_style_selector_parse',
+  'air_style_selector_program_ptr',
+  'air_style_selector_program_len',
+  'air_style_selector_error_code',
+  'air_style_selector_error_position',
+  'air_style_selector_error_message_ptr',
+  'air_style_selector_error_message_len',
+]);
+export const SELECTOR_KERNEL_STATUS = Object.freeze({
+  OK: 0,
+  SYNTAX: 1,
+  LIMIT: 2,
+  UNSUPPORTED_PSEUDO: 3,
+  UNTERMINATED: 4,
+  ESCAPE: 5,
+  NTH: 6,
+  ATTRIBUTE: 7,
+  EMPTY: 8,
+  BAD_INPUT: 9,
+  OUT_OF_BOUNDS: 11,
+  MISALIGNED: 12,
+});
+export const SELECTOR_KERNEL_ERROR = Object.freeze({
+  INVALID_OPTIONS: 'SELECTOR_KERNEL_INVALID_OPTIONS',
+  INVALID_SOURCE: 'SELECTOR_KERNEL_INVALID_SOURCE',
+  INVALID_EXPORTS: 'SELECTOR_KERNEL_INVALID_EXPORTS',
+  MISSING_EXPORTS: 'SELECTOR_KERNEL_MISSING_EXPORTS',
+  INVALID_MEMORY: 'SELECTOR_KERNEL_INVALID_MEMORY',
+  ABI_VERSION_MISMATCH: 'SELECTOR_KERNEL_ABI_VERSION_MISMATCH',
+  EXPORT_CALL_FAILED: 'SELECTOR_KERNEL_EXPORT_CALL_FAILED',
+  ABI_VIOLATION: 'SELECTOR_KERNEL_ABI_VIOLATION',
+  OUT_OF_BOUNDS: 'SELECTOR_KERNEL_OUT_OF_BOUNDS',
+  PROGRAM_INVALID: 'SELECTOR_KERNEL_PROGRAM_INVALID',
+  DIALECT_UNSUPPORTED: 'SELECTOR_KERNEL_DIALECT_UNSUPPORTED',
+});
+
+const SELECTOR_KERNEL_DETAIL_KEYS = Object.freeze([
+  'exportName',
+  'status',
+  'dialect',
+  'expected',
+  'actual',
+  'abiVersion',
+  'missing',
+  'ptr',
+  'length',
+  'memoryBytes',
+  'reason',
+]);
+
+export class SelectorKernelError extends Error {
+  constructor(message, code, details = {}) {
+    super(message);
+    this.name = 'SelectorKernelError';
+    this.code = code;
+    const detailObject = details && typeof details === 'object' ? { ...details } : {};
+    this.details = Object.freeze(detailObject);
+    for (const key of SELECTOR_KERNEL_DETAIL_KEYS) {
+      if (detailObject[key] !== undefined) this[key] = detailObject[key];
+    }
+    if (detailObject.cause !== undefined) this.cause = detailObject.cause;
+  }
+}
+
+function selectorErrorText(error) {
+  return error && error.message ? String(error.message) : String(error);
+}
+
+function isSelectorObject(value) {
+  return value !== null && (typeof value === 'object' || typeof value === 'function');
+}
+
+function readSelectorProp(target, key) {
+  try {
+    return { ok: true, value: target[key] };
+  } catch (error) {
+    return { ok: false, error };
+  }
+}
+
+function isSelectorArrayBuffer(buffer) {
+  if (!buffer || typeof buffer !== 'object') return false;
+  try {
+    const tag = Object.prototype.toString.call(buffer);
+    if (tag !== '[object ArrayBuffer]' && tag !== '[object SharedArrayBuffer]') return false;
+    const length = buffer.byteLength;
+    return typeof length === 'number' && Number.isFinite(length) && length > 0;
+  } catch {
+    return false;
+  }
+}
+
+function selectorMemoryBuffer(memory) {
+  if (!isSelectorObject(memory)
+    || (typeof ArrayBuffer !== 'undefined' && ArrayBuffer.isView(memory))
+    || isSelectorArrayBuffer(memory)) {
+    throw new SelectorKernelError(
+      'selector kernel: memory must be a WebAssembly memory-like object exposing .buffer',
+      SELECTOR_KERNEL_ERROR.INVALID_MEMORY,
+      { reason: 'not-memory' },
+    );
+  }
+  const res = readSelectorProp(memory, 'buffer');
+  if (!res.ok) {
+    throw new SelectorKernelError(
+      `selector kernel: memory.buffer getter threw: ${selectorErrorText(res.error)}`,
+      SELECTOR_KERNEL_ERROR.INVALID_MEMORY,
+      { reason: 'buffer-getter', cause: res.error },
+    );
+  }
+  if (!isSelectorArrayBuffer(res.value)) {
+    throw new SelectorKernelError(
+      'selector kernel: memory.buffer must be a non-empty ArrayBuffer',
+      SELECTOR_KERNEL_ERROR.INVALID_MEMORY,
+      { reason: 'invalid-buffer' },
+    );
+  }
+  return res.value;
+}
+
+function encodeSelectorUtf8(text) {
+  const s = String(text);
+  const out = [];
+  for (let i = 0; i < s.length; i += 1) {
+    let code = s.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = i + 1 < s.length ? s.charCodeAt(i + 1) : 0;
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        code = 0x10000 + ((code - 0xd800) << 10) + (next - 0xdc00);
+        i += 1;
+      } else {
+        code = 0xfffd;
+      }
+    } else if (code >= 0xdc00 && code <= 0xdfff) {
+      code = 0xfffd;
+    }
+    if (code < 0x80) {
+      out.push(code);
+    } else if (code < 0x800) {
+      out.push(0xc0 | (code >> 6), 0x80 | (code & 0x3f));
+    } else if (code < 0x10000) {
+      out.push(0xe0 | (code >> 12), 0x80 | ((code >> 6) & 0x3f), 0x80 | (code & 0x3f));
+    } else {
+      out.push(
+        0xf0 | (code >> 18),
+        0x80 | ((code >> 12) & 0x3f),
+        0x80 | ((code >> 6) & 0x3f),
+        0x80 | (code & 0x3f),
+      );
+    }
+  }
+  return Uint8Array.from(out);
+}
+
+function decodeSelectorUtf16Le(bytes) {
+  const units = [];
+  for (let i = 0; i + 1 < bytes.length; i += 2) units.push(bytes[i] | (bytes[i + 1] << 8));
+  let out = '';
+  for (let i = 0; i < units.length; i += 4096) {
+    out += String.fromCharCode.apply(null, units.slice(i, i + 4096));
+  }
+  return out;
+}
+
+const CSP1_MAGIC = 'CSP1';
+const CSP1_VERSION = 1;
+const CSP1_DIALECT_STYLE = 0;
+const CSP1_DIALECT_QUERY = 1;
+const CSP1_COMBINATOR_CHARS = Object.freeze([' ', '>', '+', '~']);
+const CSP1_QUERY_COMBINATORS = Object.freeze([null, ' ', '>', '+', '~']);
+const CSP1_ATTR_OPS = Object.freeze([null, '=', '~=', '|=', '^=', '$=', '*=']);
+
+function selectorProgramError(message, details = {}) {
+  return new SelectorKernelError(
+    `selector kernel program invalid: ${message}`,
+    SELECTOR_KERNEL_ERROR.PROGRAM_INVALID,
+    details,
+  );
+}
+
+class Csp1Reader {
+  constructor(bytes) {
+    this.bytes = bytes;
+    this.view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    this.offset = 0;
+  }
+
+  ensure(n) {
+    if (!Number.isSafeInteger(n) || n < 0 || this.offset + n > this.bytes.length) {
+      throw selectorProgramError(`truncated at ${this.offset} (need ${n} bytes)`);
+    }
+  }
+
+  u8() {
+    this.ensure(1);
+    const value = this.bytes[this.offset];
+    this.offset += 1;
+    return value;
+  }
+
+  u32() {
+    this.ensure(4);
+    const value = this.view.getUint32(this.offset, true);
+    this.offset += 4;
+    return value;
+  }
+
+  f64() {
+    this.ensure(8);
+    const value = this.view.getFloat64(this.offset, true);
+    this.offset += 8;
+    return value;
+  }
+
+  count(label) {
+    const value = this.u32();
+    const remaining = this.bytes.length - this.offset;
+    if (value > remaining) {
+      throw selectorProgramError(`${label} count ${value} exceeds the remaining program bytes`);
+    }
+    return value;
+  }
+
+  string() {
+    const count = this.u32();
+    const remaining = this.bytes.length - this.offset;
+    if (count > Math.floor(remaining / 2)) {
+      throw selectorProgramError(`string length ${count} exceeds the remaining program bytes`);
+    }
+    this.ensure(count * 2);
+    const units = new Array(count);
+    for (let i = 0; i < count; i += 1) {
+      units[i] = this.view.getUint16(this.offset, true);
+      this.offset += 2;
+    }
+    let out = '';
+    for (let i = 0; i < units.length; i += 4096) {
+      out += String.fromCharCode.apply(null, units.slice(i, i + 4096));
+    }
+    return out;
+  }
+
+  optString() {
+    const present = this.u8();
+    if (present === 0) return null;
+    if (present !== 1) throw selectorProgramError(`bad optional-string tag ${present}`);
+    return this.string();
+  }
+
+  spec() {
+    return [this.u32(), this.u32(), this.u32()];
+  }
+}
+
+function readCsp1StyleComplexList(r) {
+  const count = r.count('selector');
+  const out = [];
+  for (let i = 0; i < count; i += 1) out.push(readCsp1StyleComplex(r));
+  return out;
+}
+
+function readCsp1StyleComplex(r) {
+  const specificity = r.spec();
+  const pseudoElement = r.optString();
+  const partCount = r.count('part');
+  const parts = [];
+  for (let i = 0; i < partCount; i += 1) parts.push(readCsp1StyleCompound(r));
+  const combinatorCount = r.count('combinator');
+  const combinators = [];
+  for (let i = 0; i < combinatorCount; i += 1) {
+    const code = r.u8();
+    if (code >= CSP1_COMBINATOR_CHARS.length) throw selectorProgramError(`bad combinator code ${code}`);
+    combinators.push(CSP1_COMBINATOR_CHARS[code]);
+  }
+  if (combinators.length !== parts.length - 1) {
+    throw selectorProgramError(`complex has ${parts.length} part(s) but ${combinators.length} combinator(s)`);
+  }
+  return { kind: 'complex', parts, combinators, specificity, pseudoElement };
+}
+
+function readCsp1StyleCompound(r) {
+  const specificity = r.spec();
+  const pseudoElement = r.optString();
+  const simpleCount = r.count('simple');
+  const simples = [];
+  for (let i = 0; i < simpleCount; i += 1) simples.push(readCsp1StyleSimple(r));
+  return { kind: 'compound', simples, pseudoElement, specificity };
+}
+
+function readCsp1StyleSimple(r) {
+  const kind = r.u8();
+  const specificity = r.spec();
+  if (kind === 1) return { kind: 'type', name: r.string(), specificity };
+  if (kind === 2) return { kind: 'universal', specificity };
+  if (kind === 3) return { kind: 'id', name: r.string(), specificity };
+  if (kind === 4) return { kind: 'class', name: r.string(), specificity };
+  if (kind === 5) {
+    const name = r.string();
+    const opCode = r.u8();
+    if (opCode >= CSP1_ATTR_OPS.length) throw selectorProgramError(`bad attribute operator code ${opCode}`);
+    const value = r.optString();
+    const ci = r.u8();
+    if (ci !== 0 && ci !== 1) throw selectorProgramError(`bad attribute case flag ${ci}`);
+    return { kind: 'attr', name, op: CSP1_ATTR_OPS[opCode], value, caseInsensitive: ci === 1, specificity };
+  }
+  if (kind === 6) {
+    const name = r.string();
+    const variant = r.u8();
+    if (variant === 0) return { kind: 'pseudo', name, specificity };
+    if (variant === 1) {
+      const selectors = readCsp1StyleComplexList(r);
+      return { kind: 'pseudo', name, selectors, specificity };
+    }
+    if (variant === 2) {
+      const count = r.count('relative');
+      const relatives = [];
+      for (let i = 0; i < count; i += 1) {
+        const anchorCode = r.u8();
+        if (anchorCode >= CSP1_COMBINATOR_CHARS.length) throw selectorProgramError(`bad :has() anchor code ${anchorCode}`);
+        relatives.push({ anchor: CSP1_COMBINATOR_CHARS[anchorCode], selector: readCsp1StyleComplex(r) });
+      }
+      return {
+        kind: 'pseudo',
+        name,
+        relatives,
+        selectors: relatives.map((rel) => rel.selector),
+        specificity,
+      };
+    }
+    if (variant === 3) {
+      const a = r.f64();
+      const b = r.f64();
+      const arg = r.string();
+      const hasOf = r.u8();
+      const out = { kind: 'pseudo', name, a, b, arg, specificity };
+      if (hasOf === 1) {
+        out.of = readCsp1StyleComplexList(r);
+      } else if (hasOf !== 0) {
+        throw selectorProgramError(`bad :nth-*() of flag ${hasOf}`);
+      }
+      return out;
+    }
+    throw selectorProgramError(`bad style pseudo variant ${variant}`);
+  }
+  throw selectorProgramError(`bad style simple kind ${kind}`);
+}
+
+function readCsp1QueryComplexList(r) {
+  const count = r.count('complex');
+  const out = [];
+  for (let i = 0; i < count; i += 1) out.push(readCsp1QueryComplex(r));
+  return out;
+}
+
+function readCsp1QueryComplex(r) {
+  const partCount = r.count('part');
+  const parts = [];
+  for (let i = 0; i < partCount; i += 1) {
+    const combinatorCode = r.u8();
+    if (combinatorCode >= CSP1_QUERY_COMBINATORS.length) {
+      throw selectorProgramError(`bad query combinator code ${combinatorCode}`);
+    }
+    parts.push({ combinator: CSP1_QUERY_COMBINATORS[combinatorCode], compound: readCsp1QueryCompound(r) });
+  }
+  return parts;
+}
+
+function readCsp1QueryCompound(r) {
+  const tag = r.optString();
+  const id = r.optString();
+  const classCount = r.count('class');
+  const classes = [];
+  for (let i = 0; i < classCount; i += 1) classes.push(r.string());
+  const attrCount = r.count('attr');
+  const attrs = [];
+  for (let i = 0; i < attrCount; i += 1) {
+    const name = r.string();
+    const opCode = r.u8();
+    if (opCode >= CSP1_ATTR_OPS.length) throw selectorProgramError(`bad query attribute operator code ${opCode}`);
+    const value = r.optString();
+    const ci = r.u8();
+    if (ci !== 0 && ci !== 1) throw selectorProgramError(`bad query attribute case flag ${ci}`);
+    attrs.push({ name, op: CSP1_ATTR_OPS[opCode], value, caseInsensitive: ci === 1 });
+  }
+  const pseudoCount = r.count('pseudo');
+  const pseudos = [];
+  for (let i = 0; i < pseudoCount; i += 1) {
+    const name = r.string();
+    const variant = r.u8();
+    if (variant === 0) {
+      pseudos.push({ name });
+    } else if (variant === 1) {
+      pseudos.push({ name, groups: readCsp1QueryComplexList(r) });
+    } else if (variant === 2) {
+      const count = r.count('relative');
+      const rels = [];
+      for (let j = 0; j < count; j += 1) {
+        const combinatorCode = r.u8();
+        if (combinatorCode === 0 || combinatorCode >= CSP1_QUERY_COMBINATORS.length) {
+          throw selectorProgramError(`bad query :has() combinator code ${combinatorCode}`);
+        }
+        rels.push({ combinator: CSP1_QUERY_COMBINATORS[combinatorCode], parts: readCsp1QueryComplex(r) });
+      }
+      pseudos.push({ name, rels });
+    } else if (variant === 3) {
+      pseudos.push({ name, arg: r.string() });
+    } else if (variant === 4) {
+      pseudos.push({ name, a: r.f64(), b: r.f64() });
+    } else if (variant === 5) {
+      const a = r.f64();
+      const b = r.f64();
+      pseudos.push({ name, a, b, ofGroups: readCsp1QueryComplexList(r) });
+    } else {
+      throw selectorProgramError(`bad query pseudo variant ${variant}`);
+    }
+  }
+  const unsupportedByte = r.u8();
+  if (unsupportedByte !== 0 && unsupportedByte !== 1) {
+    throw selectorProgramError(`bad query unsupported flag ${unsupportedByte}`);
+  }
+  return { tag, id, classes, attrs, pseudos, unsupported: unsupportedByte === 1 };
+}
+
+/**
+ * Decode a CSP1 selector program (emitted by the Rust selector parser) into
+ * the dialect-shaped AST: `{ dialect: 'style', ast }` where `ast` deep-equals
+ * the `parseSelectorList` result, or `{ dialect: 'query', ast }` where `ast`
+ * deep-equals the query parser's `parseSelectorGroup` result. Throws
+ * `SelectorKernelError` (code `SELECTOR_KERNEL_PROGRAM_INVALID`) on malformed
+ * or truncated programs.
+ *
+ * @param {Uint8Array|ArrayBuffer} bytes
+ * @returns {{dialect: 'style'|'query', ast: object}}
+ */
+export function decodeSelectorKernelProgram(bytes) {
+  let view = null;
+  if (typeof Uint8Array !== 'undefined' && bytes instanceof Uint8Array) {
+    view = bytes;
+  } else if (typeof ArrayBuffer !== 'undefined' && ArrayBuffer.isView(bytes)) {
+    view = new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  } else if (bytes && Object.prototype.toString.call(bytes) === '[object ArrayBuffer]') {
+    view = new Uint8Array(bytes);
+  } else {
+    throw new SelectorKernelError(
+      `selector kernel program must be a Uint8Array or ArrayBuffer (received ${typeof bytes})`,
+      SELECTOR_KERNEL_ERROR.INVALID_OPTIONS,
+      { type: typeof bytes },
+    );
+  }
+  if (view.length < 20) throw selectorProgramError(`short header (${view.length} bytes)`);
+  const magic = String.fromCharCode(view[0], view[1], view[2], view[3]);
+  if (magic !== CSP1_MAGIC) throw selectorProgramError(`bad magic ${JSON.stringify(magic)}`);
+  const r = new Csp1Reader(view);
+  r.offset = 4;
+  const version = r.u32();
+  if (version !== CSP1_VERSION) throw selectorProgramError(`unsupported version ${version}`);
+  const dialect = r.u32();
+  const flags = r.u32();
+  if (flags !== 0) throw selectorProgramError(`unexpected flags ${flags}`);
+  const selectorCount = r.count('selector');
+  let ast;
+  if (dialect === CSP1_DIALECT_STYLE) {
+    const text = r.string();
+    const specificity = r.spec();
+    const selectors = [];
+    for (let i = 0; i < selectorCount; i += 1) selectors.push(readCsp1StyleComplex(r));
+    ast = { kind: 'list', selectors, specificity, text };
+  } else if (dialect === CSP1_DIALECT_QUERY) {
+    const selectors = [];
+    for (let i = 0; i < selectorCount; i += 1) selectors.push(readCsp1QueryComplex(r));
+    ast = selectors;
+  } else {
+    throw selectorProgramError(`bad dialect ${dialect}`);
+  }
+  if (r.offset !== view.length) {
+    throw selectorProgramError(`trailing bytes: consumed ${r.offset} of ${view.length}`);
+  }
+  return Object.freeze({
+    dialect: dialect === CSP1_DIALECT_STYLE ? 'style' : 'query',
+    ast,
+  });
+}
+
+function inspectSelectorKernelExports(exportsObj) {
+  if (!isSelectorObject(exportsObj)) {
+    throw new SelectorKernelError(
+      `selector kernel: exports must be an object (received ${typeof exportsObj})`,
+      SELECTOR_KERNEL_ERROR.INVALID_EXPORTS,
+      { reason: 'not-object' },
+    );
+  }
+  const functions = {};
+  const missing = [];
+  for (const name of SELECTOR_KERNEL_FUNCTION_EXPORTS) {
+    const res = readSelectorProp(exportsObj, name);
+    if (!res.ok) {
+      throw new SelectorKernelError(
+        `selector kernel: reading exports.${name} threw: ${selectorErrorText(res.error)}`,
+        SELECTOR_KERNEL_ERROR.INVALID_EXPORTS,
+        { exportName: name, cause: res.error },
+      );
+    }
+    if (typeof res.value !== 'function') missing.push(name);
+    else functions[name] = res.value;
+  }
+  return { present: missing.length === 0, missing, functions };
+}
+
+/**
+ * Feature-detect the optional `selector-parse` exports (all 8
+ * `air_style_selector_*` functions callable). Returns false for any missing
+ * export, non-object input or throwing getter.
+ *
+ * @param {object} exportsObj
+ * @returns {boolean}
+ */
+export function hasSelectorKernelExports(exportsObj) {
+  if (!isSelectorObject(exportsObj)) return false;
+  try {
+    return inspectSelectorKernelExports(exportsObj).present;
+  } catch {
+    return false;
+  }
+}
+
+const SELECTOR_KERNEL_BINDING_WRAPPER_KEYS = Object.freeze(['core', 'unifiedCore', 'styleCore']);
+
+function readSelectorKernelBinding(options) {
+  if (!isSelectorObject(options)) {
+    throw new SelectorKernelError(
+      `selector parser options must be an object (received ${typeof options})`,
+      SELECTOR_KERNEL_ERROR.INVALID_OPTIONS,
+      { type: typeof options },
+    );
+  }
+  let container = options;
+  let source = 'rawExports';
+  let exportsRes = readSelectorProp(container, 'exports');
+  if (!exportsRes.ok) {
+    throw new SelectorKernelError(
+      `selector parser: options.exports getter threw: ${selectorErrorText(exportsRes.error)}`,
+      SELECTOR_KERNEL_ERROR.INVALID_OPTIONS,
+      { key: 'exports', cause: exportsRes.error },
+    );
+  }
+  if (exportsRes.value !== undefined) {
+    source = 'exports';
+  }
+  if (exportsRes.value === undefined) {
+    for (const key of SELECTOR_KERNEL_BINDING_WRAPPER_KEYS) {
+      const res = readSelectorProp(container, key);
+      if (!res.ok) {
+        throw new SelectorKernelError(
+          `selector parser: options.${key} getter threw: ${selectorErrorText(res.error)}`,
+          SELECTOR_KERNEL_ERROR.INVALID_OPTIONS,
+          { key, cause: res.error },
+        );
+      }
+      if (res.value !== undefined) {
+        if (!isSelectorObject(res.value)) {
+          throw new SelectorKernelError(
+            `selector parser: options.${key} must be an object (received ${typeof res.value})`,
+            SELECTOR_KERNEL_ERROR.INVALID_OPTIONS,
+            { key },
+          );
+        }
+        container = res.value;
+        source = key;
+        exportsRes = readSelectorProp(container, 'exports');
+        if (!exportsRes.ok) {
+          throw new SelectorKernelError(
+            `selector parser: options.${key}.exports getter threw: ${selectorErrorText(exportsRes.error)}`,
+            SELECTOR_KERNEL_ERROR.INVALID_OPTIONS,
+            { key: `${key}.exports`, cause: exportsRes.error },
+          );
+        }
+        break;
+      }
+    }
+  }
+  let exportsObj;
+  if (exportsRes.value !== undefined) {
+    if (!isSelectorObject(exportsRes.value)) {
+      throw new SelectorKernelError(
+        `selector parser: exports must be an object (received ${typeof exportsRes.value})`,
+        SELECTOR_KERNEL_ERROR.INVALID_EXPORTS,
+        { reason: 'not-object' },
+      );
+    }
+    exportsObj = exportsRes.value;
+  } else {
+    exportsObj = container;
+  }
+  const memRes = readSelectorProp(container, 'memory');
+  if (!memRes.ok) {
+    throw new SelectorKernelError(
+      `selector parser: memory getter threw: ${selectorErrorText(memRes.error)}`,
+      SELECTOR_KERNEL_ERROR.INVALID_MEMORY,
+      { reason: 'memory-getter', cause: memRes.error },
+    );
+  }
+  let memory = memRes.value;
+  if (memory === undefined && exportsObj !== container) {
+    const exportsMemRes = readSelectorProp(exportsObj, 'memory');
+    if (!exportsMemRes.ok) {
+      throw new SelectorKernelError(
+        `selector parser: exports.memory getter threw: ${selectorErrorText(exportsMemRes.error)}`,
+        SELECTOR_KERNEL_ERROR.INVALID_MEMORY,
+        { reason: 'exports-memory-getter', cause: exportsMemRes.error },
+      );
+    }
+    memory = exportsMemRes.value;
+  }
+  return { exports: exportsObj, memory, source };
+}
+
+const SELECTOR_PARSER_INSTANCES = new WeakSet();
+
+function makeJsSelectorParser(reason, source, missing) {
+  const parser = {
+    mode: 'js',
+    available: false,
+    fallback: true,
+    reason,
+    source,
+    abiVersion: null,
+    missing: Object.freeze(missing.slice()),
+    parse(text, dialect = SELECTOR_KERNEL_DIALECT.STYLE) {
+      const dialectCode = dialect === undefined ? SELECTOR_KERNEL_DIALECT.STYLE : dialect;
+      if (dialectCode === SELECTOR_KERNEL_DIALECT.STYLE) {
+        return Object.freeze({
+          ok: true,
+          status: SELECTOR_KERNEL_STATUS.OK,
+          dialect: 'style',
+          ast: parseSelectorList(text),
+          program: null,
+        });
+      }
+      if (dialectCode === SELECTOR_KERNEL_DIALECT.QUERY) {
+        throw new SelectorKernelError(
+          'selector parser: query-dialect parsing requires the selector kernel (selector-parse feature)',
+          SELECTOR_KERNEL_ERROR.DIALECT_UNSUPPORTED,
+          { dialect: dialectCode },
+        );
+      }
+      throw new SelectorKernelError(
+        `selector parser: unknown selector dialect ${String(dialect)}`,
+        SELECTOR_KERNEL_ERROR.INVALID_OPTIONS,
+        { dialect },
+      );
+    },
+    parseSelectorList(text) {
+      return parseSelectorList(text);
+    },
+    parseSelectorGroup() {
+      throw new SelectorKernelError(
+        'selector parser: query-dialect parsing requires the selector kernel (selector-parse feature)',
+        SELECTOR_KERNEL_ERROR.DIALECT_UNSUPPORTED,
+        { dialect: SELECTOR_KERNEL_DIALECT.QUERY },
+      );
+    },
+  };
+  Object.freeze(parser);
+  SELECTOR_PARSER_INSTANCES.add(parser);
+  return parser;
+}
+
+function makeSelectorKernelParser(exportsObj, memory, source) {
+  const inspected = inspectSelectorKernelExports(exportsObj);
+  if (!inspected.present) {
+    throw new SelectorKernelError(
+      `selector kernel: wasm is missing selector-parse exports: ${inspected.missing.join(', ')}`,
+      SELECTOR_KERNEL_ERROR.MISSING_EXPORTS,
+      { missing: inspected.missing },
+    );
+  }
+  const fns = inspected.functions;
+  // The selector parser borrows its UTF-8 input from the shared audit-arena
+  // Style slot through the same staging pair as register_rules/set_tree.
+  const missingStaging = [];
+  for (const name of ['air_style_input_ensure', 'air_style_input_ptr']) {
+    const res = readSelectorProp(exportsObj, name);
+    if (!res.ok) {
+      throw new SelectorKernelError(
+        `selector kernel: reading exports.${name} threw: ${selectorErrorText(res.error)}`,
+        SELECTOR_KERNEL_ERROR.INVALID_EXPORTS,
+        { exportName: name, cause: res.error },
+      );
+    }
+    if (typeof res.value !== 'function') missingStaging.push(name);
+    else fns[name] = res.value;
+  }
+  if (missingStaging.length > 0) {
+    throw new SelectorKernelError(
+      `selector kernel: wasm is missing input staging exports: ${missingStaging.join(', ')}`,
+      SELECTOR_KERNEL_ERROR.MISSING_EXPORTS,
+      { missing: missingStaging },
+    );
+  }
+  selectorMemoryBuffer(memory);
+  let abiVersion;
+  try {
+    abiVersion = fns.air_style_selector_abi_version.call(exportsObj);
+  } catch (error) {
+    throw new SelectorKernelError(
+      `selector kernel: air_style_selector_abi_version() threw: ${selectorErrorText(error)}`,
+      SELECTOR_KERNEL_ERROR.EXPORT_CALL_FAILED,
+      { exportName: 'air_style_selector_abi_version', cause: error },
+    );
+  }
+  if (typeof abiVersion !== 'number' || !Number.isInteger(abiVersion) || abiVersion !== SELECTOR_KERNEL_ABI_VERSION) {
+    throw new SelectorKernelError(
+      `selector kernel: unsupported selector ABI version ${String(abiVersion)} (expected ${SELECTOR_KERNEL_ABI_VERSION})`,
+      SELECTOR_KERNEL_ERROR.ABI_VERSION_MISMATCH,
+      { abiVersion, expected: SELECTOR_KERNEL_ABI_VERSION },
+    );
+  }
+
+  function invokeU32(name, args) {
+    let raw;
+    try {
+      raw = fns[name].apply(exportsObj, args);
+    } catch (error) {
+      throw new SelectorKernelError(
+        `selector kernel: ${name}() threw: ${selectorErrorText(error)}`,
+        SELECTOR_KERNEL_ERROR.EXPORT_CALL_FAILED,
+        { exportName: name, cause: error },
+      );
+    }
+    if (typeof raw !== 'number' || !Number.isInteger(raw)) {
+      throw new SelectorKernelError(
+        `selector kernel: ${name}() returned non-integer value ${typeof raw === 'number' ? String(raw) : typeof raw}`,
+        SELECTOR_KERNEL_ERROR.ABI_VIOLATION,
+        { exportName: name, actual: raw },
+      );
+    }
+    return raw >>> 0;
+  }
+
+  function parse(text, dialect = SELECTOR_KERNEL_DIALECT.STYLE) {
+    if (typeof text !== 'string') throw new SelectorError('Selector text must be a string');
+    const dialectCode = dialect === undefined ? SELECTOR_KERNEL_DIALECT.STYLE : dialect;
+    if (dialectCode !== SELECTOR_KERNEL_DIALECT.STYLE && dialectCode !== SELECTOR_KERNEL_DIALECT.QUERY) {
+      throw new SelectorKernelError(
+        `selector kernel: unknown selector dialect ${String(dialect)}`,
+        SELECTOR_KERNEL_ERROR.INVALID_OPTIONS,
+        { dialect },
+      );
+    }
+    const input = encodeSelectorUtf8(text);
+    const ptr = invokeU32('air_style_input_ensure', [input.length]);
+    if (ptr === 0) {
+      throw new SelectorKernelError(
+        `selector kernel: air_style_input_ensure(${input.length}) returned pointer 0 (staging failed closed)`,
+        SELECTOR_KERNEL_ERROR.ABI_VIOLATION,
+        { exportName: 'air_style_input_ensure', ptr, length: input.length, reason: 'input-ensure-failed' },
+      );
+    }
+    const inputPtr = invokeU32('air_style_input_ptr', []);
+    if (inputPtr !== ptr) {
+      throw new SelectorKernelError(
+        `selector kernel: air_style_input_ptr() returned ${inputPtr} after air_style_input_ensure(${input.length}) returned ${ptr}`,
+        SELECTOR_KERNEL_ERROR.ABI_VIOLATION,
+        { exportName: 'air_style_input_ptr', ptr, inputPtr, length: input.length },
+      );
+    }
+    if (input.length > 0) {
+      const buffer = selectorMemoryBuffer(memory);
+      if (!Number.isSafeInteger(ptr + input.length) || ptr + input.length > buffer.byteLength) {
+        throw new SelectorKernelError(
+          `selector kernel: input scratch (ptr=${ptr}, len=${input.length}) exceeds wasm memory (${buffer.byteLength} bytes)`,
+          SELECTOR_KERNEL_ERROR.ABI_VIOLATION,
+          { ptr, length: input.length, memoryBytes: buffer.byteLength },
+        );
+      }
+      try {
+        new Uint8Array(buffer, ptr, input.length).set(input);
+      } catch (error) {
+        throw new SelectorKernelError(
+          'selector kernel: input scratch view could not be created',
+          SELECTOR_KERNEL_ERROR.ABI_VIOLATION,
+          { ptr, length: input.length, cause: error },
+        );
+      }
+    }
+    const status = invokeU32('air_style_selector_parse', [ptr, input.length, dialectCode]);
+    if (status === SELECTOR_KERNEL_STATUS.OK) {
+      const programPtr = invokeU32('air_style_selector_program_ptr', []);
+      const programLen = invokeU32('air_style_selector_program_len', []);
+      if (programPtr === 0 || programLen === 0) {
+        throw new SelectorKernelError(
+          `selector kernel: air_style_selector_parse succeeded but the program buffer is empty (ptr=${programPtr}, len=${programLen})`,
+          SELECTOR_KERNEL_ERROR.ABI_VIOLATION,
+          { exportName: 'air_style_selector_program_ptr', ptr: programPtr, length: programLen },
+        );
+      }
+      const buffer = selectorMemoryBuffer(memory);
+      if (!Number.isSafeInteger(programPtr + programLen) || programPtr + programLen > buffer.byteLength) {
+        throw new SelectorKernelError(
+          `selector kernel: program buffer (ptr=${programPtr}, len=${programLen}) exceeds wasm memory (${buffer.byteLength} bytes)`,
+          SELECTOR_KERNEL_ERROR.ABI_VIOLATION,
+          { ptr: programPtr, length: programLen, memoryBytes: buffer.byteLength },
+        );
+      }
+      let program;
+      try {
+        program = new Uint8Array(buffer, programPtr, programLen).slice();
+      } catch (error) {
+        throw new SelectorKernelError(
+          'selector kernel: program view could not be created',
+          SELECTOR_KERNEL_ERROR.ABI_VIOLATION,
+          { ptr: programPtr, length: programLen, cause: error },
+        );
+      }
+      const decoded = decodeSelectorKernelProgram(program);
+      const expected = dialectCode === SELECTOR_KERNEL_DIALECT.STYLE ? 'style' : 'query';
+      if (decoded.dialect !== expected) {
+        throw new SelectorKernelError(
+          `selector kernel: program dialect ${decoded.dialect} does not match requested dialect ${expected}`,
+          SELECTOR_KERNEL_ERROR.ABI_VIOLATION,
+          { dialect: dialectCode },
+        );
+      }
+      return Object.freeze({
+        ok: true,
+        status: SELECTOR_KERNEL_STATUS.OK,
+        dialect: decoded.dialect,
+        ast: decoded.ast,
+        program,
+      });
+    }
+    if (status >= SELECTOR_KERNEL_STATUS.SYNTAX && status <= SELECTOR_KERNEL_STATUS.BAD_INPUT) {
+      const errorCode = invokeU32('air_style_selector_error_code', []);
+      const errorPosition = invokeU32('air_style_selector_error_position', []);
+      const messagePtr = invokeU32('air_style_selector_error_message_ptr', []);
+      const messageLen = invokeU32('air_style_selector_error_message_len', []);
+      if (errorCode !== status) {
+        throw new SelectorKernelError(
+          `selector kernel: air_style_selector_error_code() returned ${errorCode} after parse status ${status}`,
+          SELECTOR_KERNEL_ERROR.ABI_VIOLATION,
+          { exportName: 'air_style_selector_error_code', status, actual: errorCode },
+        );
+      }
+      if ((messageLen & 1) !== 0) {
+        throw new SelectorKernelError(
+          `selector kernel: error message byte length ${messageLen} is not a UTF-16 multiple of 2`,
+          SELECTOR_KERNEL_ERROR.ABI_VIOLATION,
+          { exportName: 'air_style_selector_error_message_len', length: messageLen },
+        );
+      }
+      let message = '';
+      if (messageLen > 0) {
+        if (messagePtr === 0) {
+          throw new SelectorKernelError(
+            'selector kernel: error message pointer is 0 with a non-zero message length',
+            SELECTOR_KERNEL_ERROR.ABI_VIOLATION,
+            { exportName: 'air_style_selector_error_message_ptr', length: messageLen },
+          );
+        }
+        const buffer = selectorMemoryBuffer(memory);
+        if (!Number.isSafeInteger(messagePtr + messageLen) || messagePtr + messageLen > buffer.byteLength) {
+          throw new SelectorKernelError(
+            `selector kernel: error message (ptr=${messagePtr}, len=${messageLen}) exceeds wasm memory (${buffer.byteLength} bytes)`,
+            SELECTOR_KERNEL_ERROR.ABI_VIOLATION,
+            { ptr: messagePtr, length: messageLen, memoryBytes: buffer.byteLength },
+          );
+        }
+        message = decodeSelectorUtf16Le(new Uint8Array(buffer, messagePtr, messageLen));
+      }
+      const info = { selector: text };
+      if (errorPosition !== SELECTOR_KERNEL_NO_POSITION) info.position = errorPosition;
+      const error = new SelectorError(message, info);
+      if (dialectCode === SELECTOR_KERNEL_DIALECT.QUERY) {
+        error.name = 'SelectorSyntaxError';
+        error.code = 'ERR_SELECTOR_SYNTAX';
+      }
+      error.kernelStatus = status;
+      error.kernelCode = errorCode;
+      error.kernelPosition = errorPosition;
+      throw error;
+    }
+    if (status === SELECTOR_KERNEL_STATUS.OUT_OF_BOUNDS) {
+      throw new SelectorKernelError(
+        'selector kernel: air_style_selector_parse rejected out-of-bounds input (status 11)',
+        SELECTOR_KERNEL_ERROR.OUT_OF_BOUNDS,
+        { status },
+      );
+    }
+    if (status === SELECTOR_KERNEL_STATUS.MISALIGNED) {
+      throw new SelectorKernelError(
+        'selector kernel: air_style_selector_parse rejected misaligned input (status 12)',
+        SELECTOR_KERNEL_ERROR.ABI_VIOLATION,
+        { status },
+      );
+    }
+    throw new SelectorKernelError(
+      `selector kernel: air_style_selector_parse failed with unexpected status ${status}`,
+      SELECTOR_KERNEL_ERROR.ABI_VIOLATION,
+      { status },
+    );
+  }
+
+  const parser = {
+    mode: 'kernel',
+    available: true,
+    fallback: false,
+    reason: null,
+    source,
+    abiVersion,
+    missing: Object.freeze([]),
+    parse,
+    parseSelectorList(text) {
+      return parse(text, SELECTOR_KERNEL_DIALECT.STYLE).ast;
+    },
+    parseSelectorGroup(text) {
+      return parse(text, SELECTOR_KERNEL_DIALECT.QUERY).ast;
+    },
+  };
+  Object.freeze(parser);
+  SELECTOR_PARSER_INSTANCES.add(parser);
+  return parser;
+}
+
+/**
+ * Create a fail-closed selector kernel parser over an injected
+ * `{ exports, memory }` binding, a raw selector-parse wasm exports table, or a
+ * wrapper `{ core | unifiedCore | styleCore: { exports, memory } }`. Throws
+ * `SelectorKernelError` when the 8 `air_style_selector_*` exports are missing,
+ * the memory is invalid or `air_style_selector_abi_version()` is not 1.
+ *
+ * @param {object} options
+ * @returns {object} frozen parser `{ mode: 'kernel', abiVersion, parse, parseSelectorList, parseSelectorGroup }`
+ */
+export function createSelectorKernelParser(options) {
+  if (options === undefined || options === null) {
+    throw new SelectorKernelError(
+      'selector kernel parser source is required (injected { exports, memory } or raw selector-parse wasm exports)',
+      SELECTOR_KERNEL_ERROR.INVALID_SOURCE,
+    );
+  }
+  if (isSelectorObject(options) && SELECTOR_PARSER_INSTANCES.has(options)) {
+    if (options.mode !== 'kernel') {
+      throw new SelectorKernelError(
+        'selector kernel parser source is a JS fallback parser (no selector-parse exports)',
+        SELECTOR_KERNEL_ERROR.MISSING_EXPORTS,
+        { missing: options.missing.slice() },
+      );
+    }
+    return options;
+  }
+  const binding = readSelectorKernelBinding(options);
+  return makeSelectorKernelParser(binding.exports, binding.memory, binding.source);
+}
+
+/**
+ * Feature-detecting selector parser facade. Returns the kernel parser when the
+ * injected source carries all 8 `air_style_selector_*` exports, otherwise a JS
+ * fallback parser backed by the oracle `parseSelectorList` (style dialect).
+ * With no source at all the JS fallback is returned (`reason: 'no-source'`),
+ * so callers can always `createSelectorParser(options).parseSelectorList(text)`.
+ *
+ * @param {object} [options]
+ * @returns {object} frozen parser `{ mode: 'kernel'|'js', available, fallback, reason, source, abiVersion, missing, parse, parseSelectorList, parseSelectorGroup }`
+ */
+export function createSelectorParser(options) {
+  if (options === undefined || options === null) {
+    return makeJsSelectorParser('no-source', null, []);
+  }
+  if (isSelectorObject(options) && SELECTOR_PARSER_INSTANCES.has(options)) return options;
+  const binding = readSelectorKernelBinding(options);
+  const inspected = inspectSelectorKernelExports(binding.exports);
+  if (!inspected.present) {
+    return makeJsSelectorParser('missing-exports', binding.source, inspected.missing);
+  }
+  return makeSelectorKernelParser(binding.exports, binding.memory, binding.source);
+}

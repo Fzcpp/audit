@@ -12,6 +12,17 @@
  *   styles_ptr / errors_ptr / recomputed_count / side_bytes_ptr /
  *   side_bytes_len / side_row_count.
  *
+ * Optional `selector-parse` surface (VNODE-1b, M392): when the injected
+ * exports also carry all 8 `air_style_selector_*` functions (Cargo feature
+ * `selector-parse`, `dist-selector/audit_style_kernel.wasm`) and
+ * `air_style_selector_abi_version()` returns 1, the adapter exposes a
+ * kernel-backed selector parser (`selectorParser` / `parseSelector` /
+ * `parseSelectorList`, see `selector.mjs`). When the 8 exports are absent
+ * (default / abi-v3 / content-info dists and the unified core) the adapter
+ * keeps the JS oracle `parseSelectorList` fallback for the style dialect; a
+ * partial surface is treated as absent, while a full surface with a wrong
+ * selector ABI version or a throwing probe fails closed.
+ *
  * Session lifecycle: `createSession()` allocates a style session handle and
  * returns a fail-closed session object with `registerRules(bytes)`,
  * `setTree(bytes)`, `resolve()`, readers (`readOutputs`, `readRecords`,
@@ -54,6 +65,16 @@
 
 import { STYLE_RECORD_V2_STRIDE_WORDS } from '../air-contracts/style-record-v2.mjs';
 import { SIDE_TABLE_KIND } from '../air-contracts/style-side-tables-core.mjs';
+import {
+  SELECTOR_KERNEL_ABI_VERSION,
+  SELECTOR_KERNEL_DIALECT,
+  SELECTOR_KERNEL_ERROR,
+  SELECTOR_KERNEL_FUNCTION_EXPORTS,
+  SelectorError,
+  SelectorKernelError,
+  createSelectorParser as createSelectorKernelFacade,
+  parseSelectorList as parseSelectorListOracle,
+} from './selector.mjs';
 
 export const STYLE_CORE_ADAPTER_NAME = 'style-core-adapter';
 export const STYLE_CORE_NAMESPACE = 'style';
@@ -159,6 +180,17 @@ export const STYLE_CORE_REQUIRED_EXPORTS = Object.freeze([
   ...STYLE_CORE_FUNCTION_EXPORTS,
 ]);
 
+/**
+ * Optional `selector-parse` feature exports (VNODE-1b, M392): the 8
+ * `air_style_selector_*` functions. Feature-detected on the injected exports;
+ * not required, never part of STYLE_CORE_FUNCTION_EXPORTS / REQUIRED_EXPORTS.
+ */
+export const STYLE_CORE_SELECTOR_FUNCTION_EXPORTS = SELECTOR_KERNEL_FUNCTION_EXPORTS;
+/** `air_style_selector_abi_version()` expected value. */
+export const STYLE_CORE_SELECTOR_ABI_VERSION = SELECTOR_KERNEL_ABI_VERSION;
+/** Selector dialect codes (`0` style, `1` query). */
+export const STYLE_CORE_SELECTOR_DIALECT = SELECTOR_KERNEL_DIALECT;
+
 export const STYLE_CORE_STATUS = Object.freeze({
   OK: 0,
   BAD_HANDLE: 10,
@@ -209,6 +241,9 @@ export const STYLE_CORE_ADAPTER_ERROR = Object.freeze({
   NOT_RESOLVED: 'STYLE_CORE_ADAPTER_NOT_RESOLVED',
   DISPOSED: 'STYLE_CORE_ADAPTER_DISPOSED',
   LIVE_SESSIONS: 'STYLE_CORE_ADAPTER_LIVE_SESSIONS',
+  SELECTOR_ABI_VERSION_MISMATCH: 'STYLE_CORE_ADAPTER_SELECTOR_ABI_VERSION_MISMATCH',
+  SELECTOR_PROBE_FAILED: 'STYLE_CORE_ADAPTER_SELECTOR_PROBE_FAILED',
+  SELECTOR_DIALECT_UNSUPPORTED: 'STYLE_CORE_ADAPTER_SELECTOR_DIALECT_UNSUPPORTED',
 });
 
 const FLATTENED_DETAIL_KEYS = Object.freeze([
@@ -248,6 +283,7 @@ const FLATTENED_DETAIL_KEYS = Object.freeze([
   'explicitCore',
   'type',
   'key',
+  'dialect',
 ]);
 
 export class StyleCoreAdapterError extends Error {
@@ -871,6 +907,58 @@ function resolveMemoryBinding(optionEntries, exportsObj, candidates) {
   return { memory: chosen.value, source: chosen.source };
 }
 
+// ---------------------------------------------------------------------------
+// Optional selector-parse surface (VNODE-1b, M392)
+// ---------------------------------------------------------------------------
+
+function detectSelectorSurface(exportsObj, memory) {
+  let parser;
+  try {
+    parser = createSelectorKernelFacade({ exports: exportsObj, memory });
+  } catch (error) {
+    if (error instanceof SelectorKernelError) {
+      if (error.code === SELECTOR_KERNEL_ERROR.ABI_VERSION_MISMATCH) {
+        throw new StyleCoreAdapterError(
+          `style core adapter: unsupported selector ABI version ${String(error.abiVersion)} (expected ${error.expected})`,
+          STYLE_CORE_ADAPTER_ERROR.SELECTOR_ABI_VERSION_MISMATCH,
+          { abiVersion: error.abiVersion, expected: error.expected, cause: error },
+        );
+      }
+      if (error.code === SELECTOR_KERNEL_ERROR.EXPORT_CALL_FAILED) {
+        throw new StyleCoreAdapterError(
+          `style core adapter: ${error.message}`,
+          STYLE_CORE_ADAPTER_ERROR.SELECTOR_PROBE_FAILED,
+          { operation: error.exportName, exportName: error.exportName, cause: error.cause || error },
+        );
+      }
+      if (error.code === SELECTOR_KERNEL_ERROR.INVALID_EXPORTS) {
+        throw new StyleCoreAdapterError(
+          `style core adapter: ${error.message}`,
+          STYLE_CORE_ADAPTER_ERROR.INVALID_EXPORTS,
+          { exportName: error.exportName, cause: error.cause || error },
+        );
+      }
+      if (error.code === SELECTOR_KERNEL_ERROR.INVALID_MEMORY) {
+        throw new StyleCoreAdapterError(
+          `style core adapter: ${error.message}`,
+          STYLE_CORE_ADAPTER_ERROR.MEMORY_INVALID,
+          { cause: error },
+        );
+      }
+      throw new StyleCoreAdapterError(
+        `style core adapter: selector parser detection failed: ${error.message}`,
+        STYLE_CORE_ADAPTER_ERROR.ABI_VIOLATION,
+        { cause: error },
+      );
+    }
+    throw error;
+  }
+  if (parser.mode === 'kernel') {
+    return { available: true, parser, abiVersion: parser.abiVersion, missing: Object.freeze([]) };
+  }
+  return { available: false, parser: null, abiVersion: null, missing: parser.missing };
+}
+
 function buildAdapterFromClassification(classified) {
   let optionEntries = {};
   let rawCandidates;
@@ -929,6 +1017,7 @@ function buildAdapterFromClassification(classified) {
   checkStyleAbiVersion(exportsObj, fns);
   const explicitCore = candidates.some((entry) => entry.explicitCore);
   const coreContract = validateUnifiedCoreContract(exportsObj, candidates, explicitCore, optionEntries);
+  const selector = detectSelectorSurface(exportsObj, memoryBinding.memory);
   return makeStyleCoreAdapter({
     exports: exportsObj,
     functions: fns,
@@ -937,6 +1026,7 @@ function buildAdapterFromClassification(classified) {
     mode: coreContract.mode,
     coreAbiVersion: coreContract.coreAbiVersion,
     capabilities: coreContract.capabilities,
+    selector,
     source: primary.key,
   });
 }
@@ -1081,6 +1171,7 @@ function makeStyleCoreAdapter(binding) {
   const exportsObj = binding.exports;
   const fns = binding.functions;
   const memory = binding.memory;
+  const selector = binding.selector;
   const live = new Map();
   let disposed = false;
   let totalAllocated = 0;
@@ -1422,6 +1513,67 @@ function makeStyleCoreAdapter(binding) {
     return session;
   }
 
+  function selectorParserError(error, operation) {
+    if (error instanceof SelectorError) return error;
+    if (error instanceof SelectorKernelError) {
+      let code = STYLE_CORE_ADAPTER_ERROR.ABI_VIOLATION;
+      if (error.code === SELECTOR_KERNEL_ERROR.EXPORT_CALL_FAILED) code = STYLE_CORE_ADAPTER_ERROR.EXPORT_CALL_FAILED;
+      else if (error.code === SELECTOR_KERNEL_ERROR.OUT_OF_BOUNDS) code = STYLE_CORE_ADAPTER_ERROR.OUT_OF_BOUNDS;
+      else if (error.code === SELECTOR_KERNEL_ERROR.INVALID_MEMORY) code = STYLE_CORE_ADAPTER_ERROR.MEMORY_INVALID;
+      else if (error.code === SELECTOR_KERNEL_ERROR.INVALID_EXPORTS) code = STYLE_CORE_ADAPTER_ERROR.INVALID_EXPORTS;
+      else if (error.code === SELECTOR_KERNEL_ERROR.MISSING_EXPORTS) code = STYLE_CORE_ADAPTER_ERROR.MISSING_EXPORTS;
+      else if (error.code === SELECTOR_KERNEL_ERROR.INVALID_OPTIONS) code = STYLE_CORE_ADAPTER_ERROR.INVALID_OPTIONS;
+      else if (error.code === SELECTOR_KERNEL_ERROR.DIALECT_UNSUPPORTED) code = STYLE_CORE_ADAPTER_ERROR.SELECTOR_DIALECT_UNSUPPORTED;
+      const details = { operation, cause: error, selectorCode: error.code };
+      for (const key of ['exportName', 'status', 'dialect', 'ptr', 'length', 'memoryBytes', 'missing']) {
+        if (error[key] !== undefined) details[key] = error[key];
+      }
+      return new StyleCoreAdapterError(
+        `style core adapter: ${operation} failed: ${error.message}`,
+        code,
+        details,
+      );
+    }
+    return error;
+  }
+
+  function parseSelector(text, dialect = SELECTOR_KERNEL_DIALECT.STYLE) {
+    assertOpen('parseSelector');
+    const dialectCode = dialect === undefined ? SELECTOR_KERNEL_DIALECT.STYLE : dialect;
+    if (selector.parser !== null) {
+      try {
+        return selector.parser.parse(text, dialectCode);
+      } catch (error) {
+        throw selectorParserError(error, 'parseSelector');
+      }
+    }
+    if (dialectCode === SELECTOR_KERNEL_DIALECT.STYLE) {
+      return Object.freeze({
+        ok: true,
+        status: 0,
+        dialect: 'style',
+        ast: parseSelectorListOracle(text),
+        program: null,
+      });
+    }
+    if (dialectCode === SELECTOR_KERNEL_DIALECT.QUERY) {
+      throw new StyleCoreAdapterError(
+        'style core adapter: query-dialect selector parsing requires the selector-parse kernel exports (the JS fallback covers the style dialect only)',
+        STYLE_CORE_ADAPTER_ERROR.SELECTOR_DIALECT_UNSUPPORTED,
+        { operation: 'parseSelector', dialect: dialectCode },
+      );
+    }
+    throw new StyleCoreAdapterError(
+      `style core adapter: unknown selector dialect ${String(dialect)}`,
+      STYLE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
+      { operation: 'parseSelector', dialect },
+    );
+  }
+
+  function parseSelectorList(text) {
+    return parseSelector(text, SELECTOR_KERNEL_DIALECT.STYLE).ast;
+  }
+
   function parseResolveArgs(input, maybeTree, maybeOptions) {
     if (isBytesLike(input)) {
       const options = isObjectLike(maybeOptions) ? maybeOptions : {};
@@ -1540,7 +1692,7 @@ function makeStyleCoreAdapter(binding) {
       memoryBytes = bufferRes.value.byteLength;
     }
     const capabilities = binding.capabilities;
-    return Object.freeze({
+    const reportObject = {
       namespace: STYLE_CORE_NAMESPACE,
       adapter: STYLE_CORE_ADAPTER_NAME,
       available: true,
@@ -1561,7 +1713,15 @@ function makeStyleCoreAdapter(binding) {
       memoryBytes,
       sessions: Object.freeze({ live: live.size, totalAllocated, totalFreed }),
       disposed,
+    };
+    // Non-enumerable (like render-plan-core's feature probes) so exact-shape
+    // `{ ...report }` consumers keep their key set while callers can still
+    // read `report.selectorParseAvailable`.
+    Object.defineProperty(reportObject, 'selectorParseAvailable', {
+      value: selector.available,
+      enumerable: false,
     });
+    return Object.freeze(reportObject);
   }
 
   function dispose(disposeOptions) {
@@ -1619,9 +1779,13 @@ function makeStyleCoreAdapter(binding) {
     get exports() { return exportsObj; },
     get memory() { return memory; },
     get disposed() { return disposed; },
+    get selectorParseAvailable() { return selector.available; },
+    get selectorParser() { return disposed ? null : selector.parser; },
     hasCapability,
     createSession,
     resolve: resolveOneShot,
+    parseSelector,
+    parseSelectorList,
     stats,
     report,
     describe: report,
@@ -1637,7 +1801,7 @@ function makeStyleCoreAdapter(binding) {
 // ---------------------------------------------------------------------------
 
 function makeFallbackReport() {
-  return Object.freeze({
+  const reportObject = {
     namespace: STYLE_CORE_NAMESPACE,
     adapter: STYLE_CORE_ADAPTER_NAME,
     available: false,
@@ -1657,7 +1821,12 @@ function makeFallbackReport() {
     memoryBytes: 0,
     sessions: Object.freeze({ live: 0, totalAllocated: 0, totalFreed: 0 }),
     disposed: false,
+  };
+  Object.defineProperty(reportObject, 'selectorParseAvailable', {
+    value: false,
+    enumerable: false,
   });
+  return Object.freeze(reportObject);
 }
 
 /**
