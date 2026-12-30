@@ -183,7 +183,8 @@ fn content_rows(session: &KernelSession) -> Vec<audit_style_kernel::content::Dec
 #[test]
 fn export_surface_counts_per_feature_combination() {
     let expected_len = if cfg!(feature = "abi-v3") { 20 } else { 18 }
-        + if cfg!(feature = "selector-parse") { 8 } else { 0 };
+        + if cfg!(feature = "selector-parse") { 8 } else { 0 }
+        + if cfg!(feature = "selector-query") { 5 } else { 0 };
     assert_eq!(ABI_FUNCTION_EXPORTS.len(), expected_len);
     assert!(ABI_FUNCTION_EXPORTS.contains(&"air_style_content_count"));
     assert!(ABI_FUNCTION_EXPORTS.contains(&"air_style_content_ptr"));

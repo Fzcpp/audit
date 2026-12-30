@@ -27,6 +27,13 @@ content-info = []
 # stay frozen (23 `air_style_*` functions / 26 wasm exports with
 # `selector-parse` alone; 28 / 31 combined with abi-v3 + content-info).
 selector-parse = []
+# M432: VNODE-1b selector query kernel slice — adds the 5
+# `air_style_selector_query_*` exports (abi_version, program_ensure, query,
+# result_count, result_ptr) backed by `src/selector_query.rs` (CSP1 query
+# decoder + VQ1 snapshot decoder + matcher). Implies `selector-parse`; off by
+# default so the committed dists stay byte-identical (28 `air_style_*`
+# functions / 31 wasm exports with `selector-query` alone).
+selector-query = ["selector-parse"]
 
 [lib]
 name = "audit_style_kernel"

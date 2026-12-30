@@ -474,6 +474,8 @@ pub(crate) fn touch_state() {
     let _ = audit_arena::slot_layout();
     #[cfg(feature = "selector-parse")]
     crate::selector_parse::abi_state::touch_state();
+    #[cfg(feature = "selector-query")]
+    crate::selector_query::abi_state::touch_state();
 }
 
 #[no_mangle]
@@ -849,6 +851,140 @@ pub extern "C" fn air_style_selector_error_message_ptr() -> u32 {
 #[no_mangle]
 pub extern "C" fn air_style_selector_error_message_len() -> u32 {
     crate::selector_parse::abi_state::error_message_len()
+}
+
+/// VNODE-1b selector query kernel ABI version (`1`).
+#[cfg(feature = "selector-query")]
+#[no_mangle]
+pub extern "C" fn air_style_selector_query_abi_version() -> u32 {
+    crate::selector_query::SELECTOR_QUERY_ABI_VERSION
+}
+
+/// Stage a `len`-byte CSP1 query program buffer in the thread-local query
+/// state and return its 4-byte-aligned base pointer (`0` fail-closed for
+/// `len == 0`, oversized requests or allocation failure). Resets the previous
+/// program and result buffer; the pointer is valid until the next
+/// `program_ensure` / `air_style_selector_query` call.
+#[cfg(feature = "selector-query")]
+#[no_mangle]
+pub extern "C" fn air_style_selector_query_program_ensure(len: u32) -> u32 {
+    crate::selector_query::abi_state::program_ensure(len as usize) as u32
+}
+
+/// Run a CSP1 query program over a VQ1 snapshot (VNODE-1b, M432).
+///
+/// `snapshot_ptr`/`snapshot_len` borrow a VQ1 snapshot staged in the shared
+/// `audit-arena` Style slot (`air_style_input_ensure`); `program_ptr`/
+/// `program_len` borrow a CSP1 query program from either the last
+/// `air_style_selector_parse(dialect = 1)` program buffer or a buffer staged
+/// by `air_style_selector_query_program_ensure`. `mode`: `0` ALL (walk
+/// `walkRoots` pre-order, template-inert), `1` FIRST, `2` MATCHES (evaluate
+/// `target_index` with `scope_index`), `3` CLOSEST (walk `target_index`
+/// parent chain). `scope_index == 0xffffffff` means a non-element query scope
+/// (document/fragment), so `:scope` never matches. On success the matched
+/// node indices are stored in the thread-local result buffer (`result_count`
+/// / `result_ptr`); any failure clears the result buffer fail-closed.
+///
+/// Status: `0` ok; `1` invalid snapshot; `2` invalid snapshot graph; `3`
+/// invalid program; `4` invalid mode; `5` invalid target index; `6` invalid
+/// scope index; `7` result overflow; `8` empty program (`program_len == 0`);
+/// `11` out-of-bounds pointer/len; `12` misaligned pointer. The pointer/usize
+/// analogue of [`air_style_selector_query`] used by Rust callers and tests.
+#[cfg(feature = "selector-query")]
+pub fn selector_query_arena(
+    snapshot_ptr: *const u8,
+    snapshot_len: usize,
+    program_ptr: *const u8,
+    program_len: usize,
+    mode: u32,
+    target_index: u32,
+    scope_index: u32,
+) -> u32 {
+    use crate::selector_query::abi_state;
+    use crate::selector_query::{
+        decode_query_program, decode_snapshot, run_query, STATUS_EMPTY_PROGRAM,
+        STATUS_INVALID_MODE, STATUS_INVALID_SNAPSHOT,
+    };
+    abi_state::clear_results();
+    if mode > 3 {
+        return STATUS_INVALID_MODE;
+    }
+    if snapshot_len == 0 {
+        return STATUS_INVALID_SNAPSHOT;
+    }
+    let snapshot_bytes: &[u8] = match borrow_style_input(snapshot_ptr, snapshot_len) {
+        Ok(bytes) => bytes,
+        Err(err) => return err.status(),
+    };
+    if program_len == 0 {
+        return STATUS_EMPTY_PROGRAM;
+    }
+    let program_bytes: Vec<u8> =
+        match crate::selector_parse::abi_state::program_copy_span(program_ptr as usize, program_len)
+        {
+            Ok(Some(bytes)) => bytes,
+            Err(status) => return status,
+            Ok(None) => match abi_state::program_copy_span(program_ptr as usize, program_len) {
+                Ok(Some(bytes)) => bytes,
+                Err(status) => return status,
+                Ok(None) => return crate::STATUS_OUT_OF_BOUNDS,
+            },
+        };
+    let program = match decode_query_program(&program_bytes) {
+        Ok(program) => program,
+        Err(status) => return status,
+    };
+    let snapshot = match decode_snapshot(snapshot_bytes) {
+        Ok(snapshot) => snapshot,
+        Err(status) => return status,
+    };
+    match run_query(&snapshot, &program, mode, target_index, scope_index) {
+        Ok(results) => {
+            abi_state::set_results(results);
+            crate::STATUS_OK
+        }
+        Err(status) => status,
+    }
+}
+
+/// Run a CSP1 query program over a VQ1 snapshot staged in the shared Style
+/// slot (wasm `u32` pointer ABI; see [`selector_query_arena`]).
+#[cfg(feature = "selector-query")]
+#[no_mangle]
+pub extern "C" fn air_style_selector_query(
+    snapshot_ptr: u32,
+    snapshot_len: u32,
+    program_ptr: u32,
+    program_len: u32,
+    mode: u32,
+    target_index: u32,
+    scope_index: u32,
+) -> u32 {
+    selector_query_arena(
+        snapshot_ptr as usize as *const u8,
+        snapshot_len as usize,
+        program_ptr as usize as *const u8,
+        program_len as usize,
+        mode,
+        target_index,
+        scope_index,
+    )
+}
+
+/// Number of matched node indices from the last successful
+/// `air_style_selector_query` (`0` after a failure or before any query).
+#[cfg(feature = "selector-query")]
+#[no_mangle]
+pub extern "C" fn air_style_selector_query_result_count() -> u32 {
+    crate::selector_query::abi_state::result_count()
+}
+
+/// Pointer to the `u32` node-index result array (`0` when empty); valid
+/// until the next `air_style_selector_query` / `program_ensure` call.
+#[cfg(feature = "selector-query")]
+#[no_mangle]
+pub extern "C" fn air_style_selector_query_result_ptr() -> u32 {
+    crate::selector_query::abi_state::result_ptr()
 }
 
 #[cfg(test)]

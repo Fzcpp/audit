@@ -152,11 +152,21 @@ fn init_is_idempotent_and_preserves_abi_contract() {
             "air_style_selector_error_message_len",
         ]);
     }
+    if cfg!(feature = "selector-query") {
+        expected.extend([
+            "air_style_selector_query_abi_version",
+            "air_style_selector_query_program_ensure",
+            "air_style_selector_query",
+            "air_style_selector_query_result_count",
+            "air_style_selector_query_result_ptr",
+        ]);
+    }
     assert_eq!(ABI_FUNCTION_EXPORTS.as_slice(), expected.as_slice());
     assert_eq!(ABI_FUNCTION_EXPORTS.len(), 15
         + if cfg!(feature = "abi-v3") { 2 } else { 0 }
         + if cfg!(feature = "content-info") { 3 } else { 0 }
-        + if cfg!(feature = "selector-parse") { 8 } else { 0 });
+        + if cfg!(feature = "selector-parse") { 8 } else { 0 }
+        + if cfg!(feature = "selector-query") { 5 } else { 0 });
 
     for _ in 0..3 {
         core_embed::init();
@@ -440,6 +450,7 @@ fn crate_sources_have_no_mutable_static_globals() {
         ("lib.rs", include_str!("../src/lib.rs")),
         ("selector.rs", include_str!("../src/selector.rs")),
         ("selector_parse.rs", include_str!("../src/selector_parse.rs")),
+        ("selector_query.rs", include_str!("../src/selector_query.rs")),
         ("side_tables.rs", include_str!("../src/side_tables.rs")),
         ("tree.rs", include_str!("../src/tree.rs")),
         ("values.rs", include_str!("../src/values.rs")),

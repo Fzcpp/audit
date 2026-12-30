@@ -7,6 +7,9 @@
 //!   - selector-string parsing for both runtime dialects (`selector_parse`,
 //!     VNODE-1a M392; ABI exports behind the default-off `selector-parse`
 //!     feature),
+//!   - VNODE-1b selector query kernel (`selector_query`, M432: CSP1 query
+//!     program decode + VQ1 snapshot decode + DOM selector matcher; ABI
+//!     exports behind the default-off `selector-query` feature),
 //!   - cascade / custom properties / shorthand / inheritance / legacy record
 //!     computation (`cascade`),
 //!   - StyleRecord v2 128-word emit + typed side tables (`emit`,
@@ -29,6 +32,8 @@ pub mod grid;
 pub mod rev1;
 pub mod selector;
 pub mod selector_parse;
+#[cfg(feature = "selector-query")]
+pub mod selector_query;
 pub mod side_tables;
 pub mod tree;
 pub mod ust1;

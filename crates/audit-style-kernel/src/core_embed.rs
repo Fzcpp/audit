@@ -34,12 +34,14 @@ use crate::abi;
 
 /// Number of `air_style_*` functions exported by the standalone wasm module
 /// for the active Cargo feature set (default 15; `content-info` +3;
-/// `abi-v3` +2; `selector-parse` +8). The other 3 module exports (`memory`,
-/// `__data_end`, `__heap_base`) are emitted by the wasm linker.
+/// `abi-v3` +2; `selector-parse` +8; `selector-query` +5). The other 3 module
+/// exports (`memory`, `__data_end`, `__heap_base`) are emitted by the wasm
+/// linker.
 pub const ABI_FUNCTION_EXPORT_COUNT: usize = 15
     + if cfg!(feature = "content-info") { 3 } else { 0 }
     + if cfg!(feature = "abi-v3") { 2 } else { 0 }
-    + if cfg!(feature = "selector-parse") { 8 } else { 0 };
+    + if cfg!(feature = "selector-parse") { 8 } else { 0 }
+    + if cfg!(feature = "selector-query") { 5 } else { 0 };
 
 const fn build_abi_function_exports<const N: usize>() -> [&'static str; N] {
     const BASE: [&'static str; 15] = [
@@ -75,6 +77,13 @@ const fn build_abi_function_exports<const N: usize>() -> [&'static str; N] {
         "air_style_selector_error_message_ptr",
         "air_style_selector_error_message_len",
     ];
+    const SELECTOR_QUERY: [&'static str; 5] = [
+        "air_style_selector_query_abi_version",
+        "air_style_selector_query_program_ensure",
+        "air_style_selector_query",
+        "air_style_selector_query_result_count",
+        "air_style_selector_query_result_ptr",
+    ];
     let mut out = [""; N];
     let mut n = 0usize;
     let mut i = 0usize;
@@ -107,6 +116,14 @@ const fn build_abi_function_exports<const N: usize>() -> [&'static str; N] {
             i += 1;
         }
     }
+    if cfg!(feature = "selector-query") {
+        let mut i = 0usize;
+        while i < SELECTOR_QUERY.len() {
+            out[n] = SELECTOR_QUERY[i];
+            n += 1;
+            i += 1;
+        }
+    }
     out
 }
 
@@ -124,7 +141,12 @@ const fn build_abi_function_exports<const N: usize>() -> [&'static str; N] {
 /// `air_style_selector_program_ptr`, `air_style_selector_program_len`,
 /// `air_style_selector_error_code`, `air_style_selector_error_position`,
 /// `air_style_selector_error_message_ptr`,
-/// `air_style_selector_error_message_len`).
+/// `air_style_selector_error_message_len`). With the default-off
+/// `selector-query` feature (M432, implies `selector-parse`): +5
+/// (`air_style_selector_query_abi_version`,
+/// `air_style_selector_query_program_ensure`, `air_style_selector_query`,
+/// `air_style_selector_query_result_count`,
+/// `air_style_selector_query_result_ptr`).
 pub const ABI_FUNCTION_EXPORTS: [&'static str; ABI_FUNCTION_EXPORT_COUNT] =
     build_abi_function_exports::<ABI_FUNCTION_EXPORT_COUNT>();
 
@@ -188,6 +210,17 @@ pub fn force_link() {
             abi::air_style_selector_error_position as *const () as usize,
             abi::air_style_selector_error_message_ptr as *const () as usize,
             abi::air_style_selector_error_message_len as *const () as usize,
+        ];
+        let _ = core::hint::black_box(extra);
+    }
+    #[cfg(feature = "selector-query")]
+    {
+        let extra: [usize; 5] = [
+            abi::air_style_selector_query_abi_version as *const () as usize,
+            abi::air_style_selector_query_program_ensure as *const () as usize,
+            abi::air_style_selector_query as *const () as usize,
+            abi::air_style_selector_query_result_count as *const () as usize,
+            abi::air_style_selector_query_result_ptr as *const () as usize,
         ];
         let _ = core::hint::black_box(extra);
     }
