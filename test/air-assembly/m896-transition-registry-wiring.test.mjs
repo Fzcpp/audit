@@ -1,4 +1,4 @@
-import test from 'node:test';
+import test, { after, before } from 'node:test';
 import assert from 'node:assert/strict';
 
 import { createAir1RuntimeAssembly } from './helpers.mjs';
@@ -11,8 +11,21 @@ import {
   decodeDrawInstances,
   decodeNewInstances,
 } from './helpers.mjs';
+import { installAnimKernelAdapterForTest } from './real-core-test-helper.mjs';
 
 const WASM = readFontShaperWasm();
+
+// M225/M318: transition and @keyframes sampling route through the unified
+// core (`air_anim_*`); the assembly-owned registry and buildRenderPlan both
+// resolve the module-level adapter (no JS fallback). Bind the committed
+// dist-v3 core for these assembly tests like air-web-boot / wx-air-boot do.
+let releaseAnimKernelAdapter = null;
+before(() => {
+  releaseAnimKernelAdapter = installAnimKernelAdapterForTest();
+});
+after(() => {
+  if (typeof releaseAnimKernelAdapter === 'function') releaseAnimKernelAdapter();
+});
 
 // The registry compares normalized paint values keyed by node identity. It
 // exposes no before/after shorthand strings, so the only observable

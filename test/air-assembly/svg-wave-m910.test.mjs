@@ -5,6 +5,11 @@ import { serializeSvgNode, svgViewportTransform } from '../../src/air-svg/index.
 import {
   normalizeSvgOptions, createAssemblySvgResources, SVG_PAGE_BASE,
 } from '../../src/air-assembly/svg-resources.mjs';
+import { installSvgCoreForTest } from './real-core-test-helper.mjs';
+
+// M214/M318: serializeSvgNode routes through the unified core `air_svg_*`
+// namespace; bind the committed dist-v3 core like boot.mjs.
+installSvgCoreForTest();
 
 function parseFirst(doc, html) {
   const host = doc.createElement('div');

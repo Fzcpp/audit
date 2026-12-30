@@ -13,6 +13,7 @@ import {
   setDefaultLayoutWasmSource,
 } from '../../src/air-layout/rust-layout.mjs';
 import { createWxAirBoot } from '../../src/platform/wx/wx-air-boot.mjs';
+import { encodeFontAsset } from '../../src/air-font/font-asset.mjs';
 import {
   createFakePlatform,
   createMockGL2,
@@ -20,6 +21,7 @@ import {
   readLayoutWasm,
 } from './helpers.mjs';
 import { createAir1RuntimeAssembly } from './helpers.mjs';
+import { loadTestUnifiedCoreV3, readTestCoreV3WasmBytes } from './real-core-test-helper.mjs';
 
 const FONT_WASM = readFontShaperWasm();
 const EMPTY_RULES = { version: 1, rules: [] };
@@ -309,7 +311,7 @@ test('M132 wx-air-boot instance wiring shape (layoutExports alongside layoutInst
   });
 });
 
-test('M132 real createWxAirBoot forwards layoutInstance/layoutWasmInstance through the assembly without the wx layout loader', async () => {
+test('M132 real createWxAirBoot forwards the injected unified core through the assembly without any wx wasm loader', async () => {
   const gl = createMockGL2({});
   const screenCanvas = {
     width: 390,
@@ -334,28 +336,47 @@ test('M132 real createWxAirBoot forwards layoutInstance/layoutWasmInstance throu
     requestAnimationFrame() { return 1; },
     cancelAnimationFrame() {},
   };
-  const metricsProvider = {
-    getAdvance: () => 10,
-    getMetrics: () => ({ unitsPerEm: 1000, ascent: 800, descent: 200, lineGap: 0 }),
-  };
+  // M223/M273 retired the standalone layout/font wasm options and the metrics
+  // provider injection; the single unified core is the only wasm source and
+  // the baked FontAsset is the metrics authority. The Box fixture has no text,
+  // so an ASCII-covering FontAsset is sufficient.
+  const codePoints = Array.from({ length: 0x5f }, (_, i) => 0x20 + i);
+  const fontAsset = encodeFontAsset({
+    version: 2,
+    unitsPerEm: 1000,
+    fontSizePx: 1000,
+    ascenderUnits: 800,
+    descenderUnits: 200,
+    lineGapUnits: 0,
+    faceIndex: 0,
+    fontHash: 0x05ec1735,
+    codePoints,
+    advancesUnits: codePoints.map(() => 500),
+  });
+  const coreBytes = readTestCoreV3WasmBytes();
   const cases = [
-    ['layoutInstance', (instance) => ({ layoutInstance: instance })],
-    ['layoutWasmInstance', (instance) => ({ layoutWasmInstance: instance })],
+    ['coreExports', () => ({ coreExports: loadTestUnifiedCoreV3().exports })],
+    ['coreInstance', () => ({
+      coreInstance: new WebAssembly.Instance(new WebAssembly.Module(coreBytes), {}),
+    })],
+    ['coreWasmInstance', () => ({
+      coreWasmInstance: new WebAssembly.Instance(new WebAssembly.Module(coreBytes), {}),
+    })],
   ];
   clearDefaultLayoutWasmExports();
   try {
-    for (const [label, layoutOption] of cases) {
-      const instance = new WebAssembly.Instance(new WebAssembly.Module(LAYOUT_WASM));
+    for (const [label, coreOption] of cases) {
       const boot = await createWxAirBoot({
         wx,
         screenCanvas,
         html: BOX_HTML,
-        fontWasmBytes: FONT_WASM,
-        fontMetricsProvider: metricsProvider,
+        fontAsset,
         precompiledRules: EMPTY_RULES,
-        ...layoutOption(instance),
+        ...coreOption(),
       });
       try {
+        assert.equal(boot.coreWasm && boot.coreWasm.injected, true, `${label}: injected core provenance`);
+        assert.equal(boot.coreWasm && boot.coreWasm.mode, 'injected', `${label}: no wx wasm loader path`);
         const frame = boot.renderFrame(16);
         assert.equal(frame.rendered, true, `${label}: frame rendered`);
         const box = boot.runtime.getLayoutBox(boot.doc.getElementById('box'));
