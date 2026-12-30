@@ -442,7 +442,7 @@ test('Phase F F-4: missing glyph coverage, invalid font bytes, option conflicts 
   });
 });
 
-test('Phase F F-3: bootGame requires packaged font.faf1 fail-closed (fontAsset/fontAssetFamily; strictFontAsset rejected), supports explicit paths, rejects corrupt/missing and removed legacy .ttf options', async () => {
+test('Phase F F-3: bootGame requires packaged font.faf1 fail-closed (fontAsset/fontAssetFamily; strictFontAsset rejected by the M323 strict allowlist), supports explicit paths, rejects corrupt/missing and removed legacy .ttf options', async () => {
   const ttf = makeCoveringTtf();
   const faf1 = await bakeFixtureFont(ttf);
 
@@ -461,13 +461,14 @@ test('Phase F F-3: bootGame requires packaged font.faf1 fail-closed (fontAsset/f
   }
 
   // Caller overrides: fontFamily binds asset family; explicit family wins;
-  // retired strictFontAsset is rejected fail-closed and never forwarded.
+  // retired strictFontAsset is rejected fail-closed by the M323 strict
+  // bootGame option allowlist and never forwarded.
   {
     const { entry, captured } = makeEntryWithFiles(bootFiles({ fontAssetBytes: faf1 }));
     await entry.loadSubpackage('audit-smoke');
     await assert.rejects(
       entry.bootGame('audit-smoke', { fontFamily: 'GameSans', strictFontAsset: false }),
-      (e) => e.code === 'WX_ENTRY_STRICT_FONT_ASSET_UNSUPPORTED',
+      (e) => e.code === 'WX_ENTRY_INVALID_OPTIONS' && /strictFontAsset/.test(e.message),
     );
     assert.equal(captured.length, 0, 'retired strictFontAsset must never call createAirBoot');
     await entry.bootGame('audit-smoke', { fontFamily: 'GameSans' });
@@ -532,7 +533,8 @@ test('Phase F F-3: bootGame requires packaged font.faf1 fail-closed (fontAsset/f
     }
   }
 
-  // Legacy .ttf font source options are removed fail-closed (never a metrics source).
+  // Legacy .ttf font source options are rejected fail-closed by the M323
+  // strict allowlist (never a metrics source, never forwarded).
   {
     const { entry, captured } = makeEntryWithFiles(bootFiles({ fontAssetBytes: faf1 }));
     await entry.loadSubpackage('audit-smoke');
@@ -541,9 +543,10 @@ test('Phase F F-3: bootGame requires packaged font.faf1 fail-closed (fontAsset/f
       { fontFaces: [{ family: 'X', bytes: new Uint8Array([1, 2, 3]) }] },
       { fontBytes: new Uint8Array([1, 2, 3]) },
     ]) {
+      const key = Object.keys(bootOptions)[0];
       await assert.rejects(
         entry.bootGame('audit-smoke', bootOptions),
-        (e) => e.code === 'WX_ENTRY_LEGACY_FONT_UNSUPPORTED',
+        (e) => e.code === 'WX_ENTRY_INVALID_OPTIONS' && e.message.includes(`unknown option ${JSON.stringify(key)}`),
         JSON.stringify(Object.keys(bootOptions)),
       );
     }
@@ -567,7 +570,7 @@ test('Phase F F-3: bootGame requires packaged font.faf1 fail-closed (fontAsset/f
   }
 });
 
-test('M160 wx-entry isValidFaf1 accepts FAF1 v1+v2 packaged assets and rejects unknown versions fail-closed', async () => {
+test('M160/M323 wx-entry isValidFaf1 accepts FAF1 v2 packaged assets and rejects retired v1 / unknown versions fail-closed', async () => {
   // Smallest valid assets, hand-built for both codec versions.
   const shared = {
     unitsPerEm: 1000,
@@ -598,17 +601,17 @@ test('M160 wx-entry isValidFaf1 accepts FAF1 v1+v2 packaged assets and rejects u
   assert.equal(versionOf(v1), 1, 'pinned v1 asset carries version 1');
   assert.equal(versionOf(v2), 2, 'bare-default asset carries version 2');
 
-  // Both versions pass the entry gate and reach createAirBoot unchanged.
-  for (const [label, bytes] of [['v1', v1], ['v2', v2]]) {
-    const { entry, captured } = makeEntryWithFiles(bootFiles({ fontAssetBytes: bytes }));
+  // M323: only FAF1 v2 passes the entry gate and reaches createAirBoot unchanged.
+  {
+    const { entry, captured } = makeEntryWithFiles(bootFiles({ fontAssetBytes: v2 }));
     await entry.loadSubpackage('audit-smoke');
     await entry.bootGame('audit-smoke', {});
-    assert.equal(captured.length, 1, `${label} packaged FAF1 is accepted at the entry`);
-    assert.deepEqual(new Uint8Array(captured[0].fontAsset), bytes, `${label} bytes forwarded unchanged`);
+    assert.equal(captured.length, 1, 'v2 packaged FAF1 is accepted at the entry');
+    assert.deepEqual(new Uint8Array(captured[0].fontAsset), v2, 'v2 bytes forwarded unchanged');
   }
 
-  // Unknown versions and per-version checksum corruption fail closed even
-  // when the surrounding bytes are otherwise a valid v2 asset.
+  // M323 FAF1 v2-only: the retired v1 format fails closed at the entry gate,
+  // as do unknown versions and per-version checksum corruption.
   const unknownVersion = new Uint8Array(v2);
   new DataView(unknownVersion.buffer, unknownVersion.byteOffset, unknownVersion.byteLength)
     .setUint32(4, 3, true);
@@ -617,6 +620,7 @@ test('M160 wx-entry isValidFaf1 accepts FAF1 v1+v2 packaged assets and rejects u
   const v2ChecksumFlip = new Uint8Array(v2);
   v2ChecksumFlip[v2ChecksumFlip.length - 1] ^= 0xff;
   for (const [label, bytes] of [
+    ['retired v1 format', v1],
     ['unknown version 3', unknownVersion],
     ['v1 payload checksum flip', v1ChecksumFlip],
     ['v2 whole-buffer checksum flip', v2ChecksumFlip],

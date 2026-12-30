@@ -1,9 +1,10 @@
-// M171/M186/M223/M256/M265: wx canonical font bridge parity — createWxFontShaper
-// builds the canonical font-core adapter from the validated wasm exports and
-// hands it to the canonical AirFontShaper wrapper. The single unified
-// audit_core.wasm (`audit-core` ABI v3 175-export profile) is passed in full to
-// the canonical adapter (no fs_* namespace projection; the adapter re-probes
-// abi 3 / caps 0x1ffe / font bit itself). The retired standalone
+// M171/M186/M223/M256/M265/M324/M336: wx canonical font bridge parity —
+// createWxFontShaper consumes caller-preloaded, validated unified core exports
+// (options.coreExports; M324 retired self-load) and wires the canonical
+// font-core adapter into the canonical AirFontShaper wrapper. The single
+// unified audit_core.wasm (`audit-core` ABI v3 178-export profile) is passed
+// in full to the canonical adapter (no fs_* namespace projection; the adapter
+// re-probes abi 3 / caps 0x1ffe / font bit itself). The retired standalone
 // audit_font_shaper.wasm profile is rejected fail-closed.
 // L1-static-host-shim only (pure Node, real committed dist wasm).
 import test from 'node:test';
@@ -34,10 +35,11 @@ function readWasmBytes(filePath) {
   return new Uint8Array(buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength));
 }
 
-test('M186 createWxFontShaper default uses the unified audit_core exports and wires the canonical font-core adapter', async () => {
+test('M186/M324 createWxFontShaper consumes preloaded unified audit_core coreExports and wires the canonical font-core adapter', async () => {
   const ttf = buildMinimalTtf({ includeKern: true });
+  const coreExports = new WebAssembly.Instance(new WebAssembly.Module(readWasmBytes(CORE_WASM_PATH))).exports;
   const result = await createWxFontShaper({
-    bytes: readWasmBytes(CORE_WASM_PATH),
+    coreExports,
     fontBytes: ttf,
     family: 'TestSans',
     fontSizePx: 20,
@@ -80,22 +82,28 @@ test('M186 createWxFontShaper default uses the unified audit_core exports and wi
 
 test('M223 retired audit-font-shaper profile is rejected fail-closed (single unified core only)', async () => {
   const ttf = buildMinimalTtf({ includeKern: true });
+  const coreExports = new WebAssembly.Instance(new WebAssembly.Module(readWasmBytes(CORE_WASM_PATH))).exports;
   await assert.rejects(
     () => createWxFontShaper({
+      coreExports,
       profile: 'audit-font-shaper',
       fontBytes: ttf,
       family: 'TestSans',
       fontSizePx: 20,
     }),
     (err) => err instanceof WxAirFontError
-      && err.code === WX_AIR_FONT_ERROR_CODES.LEGACY_PROFILE_UNSUPPORTED
+      && err.code === WX_AIR_FONT_ERROR_CODES.INVALID_OPTIONS
+      && /audit-core/.test(err.message)
       && /audit-font-shaper/.test(err.message),
   );
-  // The canonical path itself is core-only: pointing packagePath at the
-  // retired standalone font shaper basename fails closed inside the core loader.
+  // The bridge never self-loads wasm (M324/M336): a retired standalone package
+  // path without coreExports fails closed on the coreExports requirement and
+  // never touches a wasm host.
+  let hostCalls = 0;
   const fakeWx = {
     WXWebAssembly: {
       instantiate() {
+        hostCalls += 1;
         throw new Error('must not instantiate a retired standalone kernel');
       },
     },
@@ -106,8 +114,11 @@ test('M223 retired audit-font-shaper profile is rejected fail-closed (single uni
       packagePath: 'audit-wasm/audit_font_shaper.wasm',
       fontBytes: ttf,
     }),
-    (err) => err && err.code === 'WX_WASM_LEGACY_KERNEL_PATH',
+    (err) => err instanceof WxAirFontError
+      && err.code === WX_AIR_FONT_ERROR_CODES.INVALID_OPTIONS
+      && /coreExports/.test(err.message),
   );
+  assert.equal(hostCalls, 0, 'retired self-load path must never touch a wasm host');
 });
 
 test('M171 wx bridge rejects fontShaperOptions.adapter override because wasm exports are always injected from the loader', async () => {
