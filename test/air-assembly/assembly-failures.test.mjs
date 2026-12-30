@@ -7,13 +7,13 @@ import path from 'node:path';
 import { validateDiagnosticsSnapshot } from '../../src/air-contracts/diagnostics-contract.mjs';
 import { createBrowserHost } from '../../src/air-platform/browser-host.mjs';
 import {
-  createAir1RuntimeAssembly,
   browserBootstrapAir1,
   AIR_ASSEMBLY_ERROR,
   parseCssTextToRules,
 } from '../../src/air-assembly/index.mjs';
 import * as airAssembly from '../../src/air-assembly/index.mjs';
 import {
+  createAir1RuntimeAssembly,
   createFakePlatform,
   createFakeBrowserEnv,
   createMockGL2,

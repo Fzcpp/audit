@@ -103,7 +103,8 @@ test('shaper-backed measureText uses real TTF metrics and kerning', async () => 
     await handle.ready;
     const measured = handle.fontEngine.measureText('AV', { fontSize: 20, fontFamily: 'TestSans' });
     assertClose(assert, measured.width, 23.4, 1e-3, 'A 12px + V (12.4 - 1 kern) = 23.4px');
-    assertClose(assert, measured.height, 24, 1e-3, 'lineHeight = 20 * 1.2');
+    // M273: measureText height comes from provider metrics (ascent 16 + descent 4), not 1.2em.
+    assertClose(assert, measured.height, 20, 1e-3, 'lineHeight = ascent 16 + descent 4 (no 1.2em heuristic)');
     assert.equal(measured.lines.length, 1);
     assert.ok(measured.lines[0].w > 0 && measured.lines[0].h > 0);
     const metrics = handle.fontEngine.metricsProvider.getMetrics({ family: 'TestSans', sizePx: 20 });

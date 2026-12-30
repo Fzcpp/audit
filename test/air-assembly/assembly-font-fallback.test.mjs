@@ -541,7 +541,8 @@ test('assembly multi-face measureText and metrics provider report per-face advan
     await handle.ready;
     const measured = handle.fontEngine.measureText('A\u4e00', { fontFamily: 'LatinFace', fontSize: 20 });
     assertClose(assert, measured.width, 32, 1e-6);
-    assertClose(assert, measured.height, 24, 1e-6);
+    // M273: measureText height comes from provider metrics (ascent 16 + descent 4), not 1.2em.
+    assertClose(assert, measured.height, 20, 1e-6);
     assert.equal(handle.fontEngine.metricsProvider.getAdvance({ family: 'LatinFace', sizePx: 20 }, 65), 12);
     assert.equal(handle.fontEngine.metricsProvider.getAdvance({ family: 'LatinFace', sizePx: 20 }, 0x4e00), 20);
     const metrics = handle.fontEngine.metricsProvider.getMetrics({ family: 'LatinFace', sizePx: 20 });

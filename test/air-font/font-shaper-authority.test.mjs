@@ -4,6 +4,7 @@ import fs from 'node:fs';
 
 import {
   AIR_CORE_ABI_VERSION,
+  AIR_CORE_SUPPORTED_ABI_VERSIONS,
   AIR_CORE_CAPABILITY,
   AIR_CORE_KNOWN_CAPABILITIES,
   FONT_AUTHORITY_ABI_VERSION,
@@ -287,7 +288,10 @@ test('source hygiene: pure JS, only the canonical local adapter import, no node 
 
 test('module contract: constants, required export surface, error table and default export', () => {
   assert.equal(defaultExport, createFontShaperAuthority);
-  assert.equal(AIR_CORE_ABI_VERSION, 1);
+  // M273: canonical core adapter constants (core ABI v3 / caps 0x1ffe) replace the stale
+  // v1 profile duplicated here before font-core-adapter accepted ABI 1|2|3 (M233 finding #3).
+  assert.equal(AIR_CORE_ABI_VERSION, 3);
+  assert.deepEqual(AIR_CORE_SUPPORTED_ABI_VERSIONS, Object.freeze([1, 2, 3]));
   assert.deepEqual(AIR_CORE_CAPABILITY, Object.freeze({
     RESERVED: 1,
     LAYOUT: 2,
@@ -296,8 +300,14 @@ test('module contract: constants, required export surface, error table and defau
     FONT: 16,
     SHARED_MEMORY: 32,
     ZERO_COPY_ARENA: 64,
+    TEXT: 0x80,
+    HIT_TEST: 0x100,
+    SVG: 0x200,
+    ANIM: 0x400,
+    RENDER_EXT: 0x800,
+    ARENA_HANDOFF: 0x1000,
   }));
-  assert.equal(AIR_CORE_KNOWN_CAPABILITIES, 0b1111110);
+  assert.equal(AIR_CORE_KNOWN_CAPABILITIES, 0x1ffe);
   assert.equal(FONT_AUTHORITY_ABI_VERSION, 1);
   assert.equal(FONT_AUTHORITY_METRIC_ALGO_VERSION, 1);
   assert.equal(FONT_AUTHORITY_NAMESPACE, 'font');

@@ -132,7 +132,7 @@ test('M192: font engine sources drive the Rust layout FontChain end-to-end', () 
   }
 });
 
-test('M192: an engine without FontAsset options reports an empty source list', () => {
+test('M192/M273: an engine without FontAsset options reports an empty source list and fails closed on metrics', () => {
   const fakeShaper = {
     getAdvance: () => 8,
     getMetrics: () => ({ unitsPerEm: 1000, ascent: 12, descent: 4, lineGap: 0 }),
@@ -142,6 +142,13 @@ test('M192: an engine without FontAsset options reports an empty source list', (
   try {
     assert.deepEqual(engine.getFontAssetSources(), []);
     assert.equal(engine.getStats().fontAssetCount, 0);
+    assert.equal(engine.getStats().metricsSource, 'missing-font-asset');
+    assert.throws(
+      () => engine.metricsProvider.getAdvance({ family: 'Any', sizePx: 16 }, 0x41),
+      (err) => err && err.code === 'AIR_ASSEMBLY_INVALID_OPTIONS'
+        && err.details && err.details.reason === 'FONT_ASSET_REQUIRED',
+      'missing FontAsset fails closed instead of the deleted 0.5em heuristic',
+    );
   } finally {
     engine.dispose();
   }

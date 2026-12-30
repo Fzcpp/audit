@@ -1,7 +1,8 @@
 /**
  * M1498: FontAsset (FAF1) advance/metrics provider in the assembly font engine.
  *
- * Locks the additive FontAsset metrics mode of createAssemblyFontEngine:
+ * Locks the FontAsset metrics authority of createAssemblyFontEngine (sole metric
+ * authority since M273):
  *   1. FAF1 stores advances/kerns/metrics in px at the baked `fontSizePx`
  *      (see src/air-font/font-asset.mjs header + bake-font-asset.mjs); a
  *      requested `sizePx` scales by `sizePx / asset.fontSizePx`, while the
@@ -10,20 +11,23 @@
  *      + lineGap (lineGap may be negative, matching the shaper).
  *   2. Raw FAF1 bytes, decoded objects and encode-shape objects (including
  *      unsorted sparse tables) all resolve identically.
- *   3. Missing glyphs never return the legacy `sizePx * 0.5` guess: the
- *      supplied FontAsset fallback chain is walked first, then strict mode
- *      (default) throws FontAssetMissingAdvanceError naming the code point
- *      and family. Coverage intervals exclude baked .notdef advances.
+ *   3. Missing glyphs never return a guessed width: the supplied FontAsset
+ *      fallback chain is walked first, then FontAssetMissingAdvanceError names
+ *      the code point and family. `strictFontAsset: false` is deleted (M273);
+ *      coverage intervals exclude baked .notdef advances.
  *   4. Integration: measureText/layoutText widths equal the sum of scaled
- *      advances + scaled kerns within 1e-4.
- *   5. Legacy no-face / shaper behavior is byte-for-byte unchanged, and an
- *      optional system-font baker check skips cleanly when no TTF is present
- *      (the synthetic codec tests never skip).
+ *      advances + scaled kerns within 1e-4; line height comes from the provider
+ *      metrics (the 1.2em guess is deleted).
+ *   5. M273: the legacy no-face deterministic fallback (0.5em advance / 1.2em
+ *      line height) and explicit metricsProvider injection are deleted — an
+ *      engine without FontAsset and without explicit shaper face metrics fails
+ *      closed (FONT_ASSET_REQUIRED). An optional system-font baker check skips
+ *      cleanly when no TTF is present (the synthetic codec tests never skip).
  *   6. Phase F F-1 assembly passthrough: `createAir1RuntimeAssembly` forwards
- *      `fontAsset`/`fontAssets`/`fontAssetFamily`/`strictFontAsset` verbatim to
- *      `createAssemblyFontEngine`, so the same FontAsset provider, strict
- *      missing-advance errors and fail-closed validation are reachable from the
- *      assembly layer (no duplicate validation in assembly.mjs).
+ *      `fontAsset`/`fontAssets`/`fontAssetFamily` verbatim to
+ *      `createAssemblyFontEngine`, so the same FontAsset provider, missing-advance
+ *      errors and fail-closed validation are reachable from the assembly layer
+ *      (no duplicate validation in assembly.mjs).
  */
 
 import test from 'node:test';
@@ -585,7 +589,7 @@ test('M1498 fallback chain: primary miss resolves a real advance from options.fo
   }
 });
 
-test('M1498 strictFontAsset: false delegates uncovered glyphs to real shaper metrics only, never the 0.5em fallback', () => {
+test('M273 strictFontAsset: false is deleted; uncovered glyphs fail closed even with an open shaper face', () => {
   const relaxed = createAssemblyFontEngine({
     shaper: createStubShaper(),
     fontBytes: new Uint8Array([1, 2, 3, 4]),
@@ -598,20 +602,28 @@ test('M1498 strictFontAsset: false delegates uncovered glyphs to real shaper met
     const provider = relaxed.metricsProvider;
     assert.equal(relaxed.faceOpened, true);
     assert.equal(relaxed.fontAssetBacked, true);
+    assert.equal(relaxed.getStats().metricsSource, 'font-asset');
     assert.equal(provider.getAdvance(face, 0x41), 12.4, 'covered glyph stays FontAsset truth');
-    assert.equal(provider.getAdvance(face, 0x9999), 7, 'uncovered glyph delegates to shaper real advance');
-    assert.notEqual(provider.getAdvance(face, 0x9999), 10, 'never the 0.5em guess');
-    assert.equal(provider.getKern(face, 0x41, 0x9999), 1.5, 'uncovered kern delegates to shaper');
-    const fallbackResolved = provider.getAdvanceForCodePoint(face, 0x9999);
-    assert.equal(fallbackResolved.advance, 7);
-    assert.equal(fallbackResolved.covered, false);
-    assert.equal(fallbackResolved.fontAsset, false);
-
-    const measured = relaxed.measureText('A\u9999', { family: 'TestSans', sizePx: 20, whiteSpace: 'nowrap' });
-    // A (FontAsset 12.4) + U+9999 (shaper fallback 7) + delegated shaper kern 1.5:
-    // both glyphs resolve the same family fontId, so the shaper kern applies.
-    closeTo(measured.width, 12.4 + 7 + 1.5, 1e-9, 'mixed covered + shaper-fallback width');
-    closeTo(measured.height, 20.8, 1e-9, 'FontAsset real metrics still drive line height');
+    // The old relaxed mode delegated uncovered glyphs to shaper metrics (7 / kern 1.5).
+    // M273 deletes that escape hatch: missing coverage throws FontAssetMissingAdvanceError.
+    const errAdvance = captureMissingAdvance(
+      () => provider.getAdvance(face, 0x9999),
+      'strict=false with open shaper face still fails closed on uncovered advance',
+    );
+    assert.equal(errAdvance.codePoint, 0x9999);
+    const errKern = captureMissingAdvance(
+      () => provider.getKern(face, 0x41, 0x9999),
+      'strict=false with open shaper face still fails closed on uncovered kern',
+    );
+    assert.equal(errKern.codePoint, 0x9999);
+    captureMissingAdvance(
+      () => provider.getAdvanceForCodePoint(face, 0x9999),
+      'strict=false: getAdvanceForCodePoint fails closed',
+    );
+    captureMissingAdvance(
+      () => relaxed.measureText('A香', { family: 'TestSans', sizePx: 20, whiteSpace: 'nowrap' }),
+      'strict=false: measureText propagates the missing-advance error',
+    );
   } finally {
     relaxed.dispose();
   }
@@ -635,7 +647,7 @@ test('M1498 strictFontAsset: false delegates uncovered glyphs to real shaper met
   }
 });
 
-test('M1498 explicit options.metricsProvider override still wins over FontAsset (documented precedence)', () => {
+test('M273 explicit options.metricsProvider injection is rejected (FontAsset is the only metric authority)', () => {
   const customProvider = {
     hasKerning: false,
     getAdvance() {
@@ -648,47 +660,51 @@ test('M1498 explicit options.metricsProvider override still wins over FontAsset 
       return { unitsPerEm: 1000, ascent: 10, descent: 2, lineGap: 0 };
     },
   };
-  const engine = createAssemblyFontEngine({ metricsProvider: customProvider, fontAsset: SIMPLE_BYTES });
-  try {
-    assert.equal(engine.metricsProvider, customProvider);
-    assert.equal(engine.fontAssetBacked, false);
-    assert.equal(engine.getStats().metricsSource, 'explicit');
-    assert.equal(engine.getStats().fontAssetCount, 1, 'supplied FontAsset is still validated and counted');
-    assert.equal(engine.metricsProvider.getAdvance({ family: 'Any', sizePx: 20 }, 0x41), 7);
-    const measured = engine.measureText('abc', { family: 'Any', fontSize: 20, whiteSpace: 'nowrap' });
-    assert.equal(measured.width, 21);
-    assert.equal(measured.height, 24, 'explicit provider keeps legacy 1.2em measureText line height');
-  } finally {
-    engine.dispose();
+  for (const options of [
+    { metricsProvider: customProvider, fontAsset: SIMPLE_BYTES },
+    { metricsProvider: customProvider },
+  ]) {
+    assert.throws(
+      () => createAssemblyFontEngine(options),
+      (err) => err && err.name === 'AirAssemblyError'
+        && err.code === AIR_ASSEMBLY_ERROR.INVALID_OPTIONS
+        && err.details && err.details.reason === 'METRICS_PROVIDER_UNSUPPORTED'
+        && /metricsProvider is no longer supported/.test(err.message),
+      'explicit JS metricsProvider override fails closed',
+    );
   }
 });
 
-test('M1498 default no-face no-FontAsset engine keeps the legacy deterministic fallback unchanged', () => {
+test('M273 no-FontAsset engine without shaper face metrics fails closed (0.5em/1.2em legacy fallback deleted)', () => {
   const legacy = createAssemblyFontEngine({ shaper: createStubShaper() });
   try {
     assert.equal(legacy.fontAssetBacked, false);
     assert.equal(legacy.faceOpened, false);
-    assert.equal(legacy.getStats().metricsSource, 'fallback');
+    assert.equal(legacy.getStats().metricsSource, 'missing-font-asset');
     assert.equal(legacy.getStats().fontAssetCount, 0);
     assert.deepEqual(legacy.getStats().fontAssetFamilies, []);
 
+    const expectMissing = (fn, label) => {
+      let thrown = null;
+      try {
+        fn();
+      } catch (err) {
+        thrown = err;
+      }
+      assert.ok(thrown, `${label}: expected an error`);
+      assert.equal(thrown.name, 'AirAssemblyError', `${label}: error type`);
+      assert.equal(thrown.code, AIR_ASSEMBLY_ERROR.INVALID_OPTIONS, `${label}: code`);
+      assert.equal(thrown.details && thrown.details.reason, 'FONT_ASSET_REQUIRED', `${label}: reason`);
+    };
     const face = { family: 'Any', sizePx: 20 };
-    assert.equal(legacy.metricsProvider.getAdvance(face, 0x41), 10, 'legacy 0.5em fallback intact');
-    assert.equal(legacy.metricsProvider.getKern(face, 0x41, 0x56), 0);
-    assert.deepEqual(legacy.metricsProvider.getMetrics(face), {
-      unitsPerEm: 1000,
-      ascent: 16,
-      descent: 4,
-      lineGap: 0,
-      ascentPx: 16,
-      descentPx: 4,
-      lineGapPx: 0,
-      lineHeightPx: 20,
-      sizePx: 20,
-    });
-    const measured = legacy.measureText('abc', { fontSize: 20, whiteSpace: 'nowrap' });
-    assert.equal(measured.width, 30);
-    assert.equal(measured.height, 24, 'legacy no-face measureText keeps 1.2em (20 * 1.2)');
+    expectMissing(() => legacy.metricsProvider.getAdvance(face, 0x41), 'getAdvance without FontAsset');
+    expectMissing(() => legacy.metricsProvider.getKern(face, 0x41, 0x56), 'getKern without FontAsset');
+    expectMissing(() => legacy.metricsProvider.getMetrics(face), 'getMetrics without FontAsset');
+    expectMissing(() => legacy.metricsProvider.getAdvanceForCodePoint(face, 0x41), 'getAdvanceForCodePoint without FontAsset');
+    expectMissing(() => legacy.metricsProvider.resolveForCodePoint(face, 0x41), 'resolveForCodePoint without FontAsset');
+    expectMissing(() => legacy.metricsProvider.getFontId(face, 0x41), 'getFontId without FontAsset');
+    expectMissing(() => legacy.measureText('abc', { fontSize: 20, whiteSpace: 'nowrap' }), 'measureText without FontAsset');
+    expectMissing(() => legacy.layoutText({ text: 'abc', font: { sizePx: 20 } }), 'layoutText without FontAsset');
   } finally {
     legacy.dispose();
   }
@@ -701,7 +717,7 @@ test('M1498 default no-face no-FontAsset engine keeps the legacy deterministic f
   );
 });
 
-test('M1498 real shaper wasm + TTF fixture: baked metrics/advances/kern drive layout; legacy shaper mode keeps 1.2em', () => {
+test('M1498 real shaper wasm + TTF fixture: baked metrics/advances/kern drive layout; shaper mode uses provider metrics', () => {
   const wasmBytes = new Uint8Array(readFileSync(FONT_SHAPER_WASM_URL));
   const ttf = buildTestTtf(); // A=600, V=620, U+4E00=1000 units; kern (A,V) -50; ascent 800 / descent -200
   const shaper = createFontShaper({ wasmBytes });
@@ -779,13 +795,14 @@ test('M1498 real shaper wasm + TTF fixture: baked metrics/advances/kern drive la
       engine.dispose();
     }
 
-    // Contrast: the same real shaper + TTF without FontAsset keeps the legacy
-    // 1.2em measureText default pinned by existing unmodified tests.
+    // Contrast (M273): the same real shaper + TTF without FontAsset no longer falls back to
+    // 1.2em; measureText height comes from the shaper's real metrics (ascent 16 + descent 4).
     const legacyEngine = createAssemblyFontEngine({ shaperWasmBytes: wasmBytes, fontBytes: ttf, fontFamily: 'TestSans' });
     try {
       const legacyMeasured = legacyEngine.measureText('AV', { fontSize: 20, fontFamily: 'TestSans', whiteSpace: 'nowrap' });
       closeTo(legacyMeasured.width, 23.4, 1e-4);
-      closeTo(legacyMeasured.height, 24, 1e-4, 'legacy shaper mode keeps 1.2em (20 * 1.2)');
+      closeTo(legacyMeasured.height, 20, 1e-4, 'shaper mode uses provider metrics (16 + 4), not the 1.2em guess');
+      closeTo(legacyEngine.metricsProvider.getMetrics({ family: 'TestSans', sizePx: 20 }).ascent, 16, 1e-4);
     } finally {
       legacyEngine.dispose();
     }
@@ -1107,7 +1124,7 @@ test('F-1 assembly: strict mode (default) throws FontAssetMissingAdvanceError fo
   }
 });
 
-test('F-1 assembly: strictFontAsset false forwards to font-engine (still never 0.5em without shaper face)', () => {
+test('F-1 assembly: strictFontAsset false is ignored — uncovered glyphs fail closed through the assembly', () => {
   const handle = createAssemblyFontAssetHandle({
     fontAsset: PARTIAL_BYTES,
     fontFamily: 'Partial',
@@ -1115,9 +1132,10 @@ test('F-1 assembly: strictFontAsset false forwards to font-engine (still never 0
   });
   try {
     assert.equal(handle.fontEngine.fontAssetBacked, true);
+    assert.equal(handle.getStats().font.metricsSource, 'font-asset');
     const err = captureMissingAdvance(
       () => handle.fontEngine.metricsProvider.getAdvance({ family: 'Partial', sizePx: 20 }, 0x42),
-      'assembly strict=false without shaper face still fails closed',
+      'assembly strict=false is ignored and still fails closed',
     );
     assert.equal(err.codePoint, 0x42);
   } finally {

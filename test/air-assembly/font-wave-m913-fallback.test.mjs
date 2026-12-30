@@ -18,29 +18,41 @@ function fakeFaces() {
   return null;
 }
 
-test('M913 assembly: injected fallback provider glyphs carry fontId and runs', () => {
-  const wasmBytes = new Uint8Array(readFileSync(new URL(
-    '../../crates/audit-font-shaper/dist/audit_font_shaper.wasm', import.meta.url,
-  )));
-  const provider = {
-    hasKerning: true,
-    getAdvance(face, cp) {
-      if (cp === 0x20) return 4;
-      return cp >= 0x4e00 ? 16 : 10;
+test('M913 assembly: FontAsset family chain glyphs carry fontId and runs (injected metricsProvider removed)', () => {
+  // M273: the injected metricsProvider escape hatch is removed; the same per-code-point
+  // fontId/runs contract now comes from the sole Rust FontAsset authority (two family-bound
+  // FontAssets baked at fontSizePx 16 -> 1000 unitsPerEm: LAT 10px advances, CJK 16px).
+  const engine = createAssemblyFontEngine({
+    fontAsset: {
+      family: 'LAT',
+      asset: {
+        version: 2,
+        unitsPerEm: 1000,
+        fontSizePx: 16,
+        ascenderUnits: 750,
+        descenderUnits: 250,
+        lineGapUnits: 0,
+        faceIndex: 0,
+        fontHash: 0x10101010,
+        codePoints: [0x20, 0x61, 0x62],
+        advancesUnits: [250, 625, 625],
+      },
     },
-    getKern() { return 0; },
-    getMetrics() { return { ascent: 12, descent: 4, lineGap: 0 }; },
-    resolveForCodePoint(face, cp) {
-      const cjk = cp >= 0x4e00;
-      return {
-        codePoint: cp,
-        face: cjk ? 'CJK' : 'LAT',
-        fontId: cjk ? 'CJK|400|normal|0' : 'LAT|400|normal|0',
-        covered: true,
-      };
+    fontAssets: {
+      CJK: {
+        version: 2,
+        unitsPerEm: 1000,
+        fontSizePx: 16,
+        ascenderUnits: 750,
+        descenderUnits: 250,
+        lineGapUnits: 0,
+        faceIndex: 0,
+        fontHash: 0x20202020,
+        codePoints: [0x6700],
+        advancesUnits: [1000],
+      },
     },
-  };
-  const engine = createAssemblyFontEngine({ shaperWasmBytes: wasmBytes, metricsProvider: provider });
+  });
   try {
     const r = engine.layoutText({
       text: 'ab最',
@@ -51,9 +63,23 @@ test('M913 assembly: injected fallback provider glyphs carry fontId and runs', (
     ]);
     assert.deepEqual(r.runs.map((run) => run.text), ['ab', '最']);
     assert.equal(engine.measureText('ab最', { familyList: ['LAT', 'CJK'], sizePx: 16 }).width, 36);
+    assert.equal(engine.getStats().metricsSource, 'font-asset');
   } finally {
     engine.dispose();
   }
+});
+
+test('M913 assembly: options.metricsProvider injection fails closed (FontAsset is the only metric authority)', () => {
+  const provider = {
+    getAdvance() { return 10; },
+    getMetrics() { return { ascent: 12, descent: 4, lineGap: 0 }; },
+  };
+  assert.throws(
+    () => createAssemblyFontEngine({ metricsProvider: provider }),
+    (err) => err && err.code === 'AIR_ASSEMBLY_INVALID_OPTIONS'
+      && err.details && err.details.reason === 'METRICS_PROVIDER_UNSUPPORTED',
+    'explicit JS metricsProvider injection is rejected',
+  );
 });
 
 test('M913 assembly real fonts (skipped without Windows fonts): multi-face fontId runs', { skip: !hasRealFonts }, () => {
