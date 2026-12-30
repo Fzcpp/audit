@@ -84,16 +84,19 @@ test('inlined AIR1 container builder is byte-deterministic and matches pre-inlin
   ]);
 });
 
-test('synthetic build writes main+subpackage layout and passes package gate', () => {
+test('probe-only build (--probe-only) writes main+subpackage layout and passes package gate', () => {
   withTempDir('audit-wx-build-', (tmp) => {
     const { buildInfo, gate } = buildWxPackage({
       cwd: tmp,
       synthetic: true,
       gameId: 'audit-smoke',
       outDir: 'out/wx',
+      probeOnly: true,
     });
     assert.equal(buildInfo.schemaVersion, WX_BUILD_SCHEMA_VERSION);
     assert.equal(buildInfo.markerFile, WX_BUILD_MARKER_FILE);
+    assert.equal(buildInfo.buildMode, 'probe-only');
+    assert.equal(buildInfo.probeOnly, true);
     assert.equal(gate.pass, true, `gate must pass, failures=${JSON.stringify(gate.failures)}`);
     assert.equal(gate.exitCode, 0);
 
@@ -130,6 +133,7 @@ test('--ir build copies a real AIR1 file into its subpackage', () => {
       cwd: tmp,
       ir: [air1Path],
       outDir: 'out/wx2',
+      probeOnly: true,
     });
     assert.equal(gate.pass, true);
     assert.equal(buildInfo.air1[0].gameId, 'my-game');
@@ -143,12 +147,12 @@ test('invalid AIR1 input is rejected before writing (outDir stays absent)', () =
     const badPath = path.join(tmp, 'bad.air1');
     fs.writeFileSync(badPath, Uint8Array.from([0x00, 0x01, 0x02, 0x03]));
     assert.throws(
-      () => buildWxPackage({ cwd: tmp, ir: [badPath], outDir: 'out/bad' }),
+      () => buildWxPackage({ cwd: tmp, ir: [badPath], outDir: 'out/bad', probeOnly: true }),
       (e) => e instanceof WxBuildError && e.code === 'WX_BUILD_INVALID_AIR1',
     );
     const outDir = path.join(tmp, 'out', 'bad');
     assert.equal(fs.existsSync(outDir), false, 'no partial artifacts may be written on invalid AIR1');
-    const code = runCli(['--ir', badPath, '--out', 'out/bad'], {
+    const code = runCli(['--ir', badPath, '--probe-only', '--out', 'out/bad'], {
       stdout: { write: () => undefined },
       stderr: { write: () => undefined },
       cwd: tmp,
@@ -160,9 +164,9 @@ test('invalid AIR1 input is rejected before writing (outDir stays absent)', () =
 
 test('rebuild into same outDir clears stale subpackages', () => {
   withTempDir('audit-wx-build-rebuild-', (tmp) => {
-    buildWxPackage({ cwd: tmp, synthetic: true, gameId: 'first-game', outDir: 'out/re' });
+    buildWxPackage({ cwd: tmp, synthetic: true, gameId: 'first-game', outDir: 'out/re', probeOnly: true });
     assert.ok(fs.existsSync(path.join(tmp, 'out', 're', 'games', 'first-game', 'package.bin')));
-    const second = buildWxPackage({ cwd: tmp, synthetic: true, gameId: 'second-game', outDir: 'out/re' });
+    const second = buildWxPackage({ cwd: tmp, synthetic: true, gameId: 'second-game', outDir: 'out/re', probeOnly: true });
     assert.equal(second.gate.pass, true);
     assert.equal(fs.existsSync(path.join(tmp, 'out', 're', 'games', 'first-game')), false, 'stale subpackage must be removed');
     assert.ok(fs.existsSync(path.join(tmp, 'out', 're', 'games', 'second-game', 'package.bin')));
@@ -174,7 +178,7 @@ test('rebuild into same outDir clears stale subpackages', () => {
 
 test('launcher runs in a wx-only vm sandbox without ReferenceError and triggers loadSubpackage', () => {
   withTempDir('audit-wx-build-launcher-', (tmp) => {
-    buildWxPackage({ cwd: tmp, synthetic: true, gameId: 'audit-smoke', outDir: 'out/vm' });
+    buildWxPackage({ cwd: tmp, synthetic: true, gameId: 'audit-smoke', outDir: 'out/vm', probeOnly: true });
     const src = fs.readFileSync(path.join(tmp, 'out', 'vm', 'game.js'), 'utf8');
     const calls = [];
     const sandbox = {
@@ -210,15 +214,15 @@ test('P2-1 negative controls: dangerous --out values are refused and nothing is 
     const isInvalidOutDir = (e) => e instanceof WxBuildError && e.code === 'WX_BUILD_INVALID_OUT_DIR';
 
     assert.throws(
-      () => buildWxPackage({ cwd: tmp, synthetic: true, gameId: 'probe', outDir: '.' }),
+      () => buildWxPackage({ cwd: tmp, synthetic: true, gameId: 'probe', outDir: '.', probeOnly: true }),
       isInvalidOutDir,
     );
     assert.throws(
-      () => buildWxPackage({ cwd: tmp, synthetic: true, gameId: 'probe', outDir: '..' }),
+      () => buildWxPackage({ cwd: tmp, synthetic: true, gameId: 'probe', outDir: '..', probeOnly: true }),
       isInvalidOutDir,
     );
     assert.throws(
-      () => buildWxPackage({ cwd: tmp, synthetic: true, gameId: 'probe', outDir: path.parse(tmp).root }),
+      () => buildWxPackage({ cwd: tmp, synthetic: true, gameId: 'probe', outDir: path.parse(tmp).root, probeOnly: true }),
       isInvalidOutDir,
     );
     assert.equal(fs.readFileSync(keepFile, 'utf8'), 'keep', 'keep-me.txt must survive refused --out .');
@@ -230,7 +234,7 @@ test('P2-1 negative controls: dangerous --out values are refused and nothing is 
     fs.mkdirSync(path.dirname(air1Path), { recursive: true });
     fs.writeFileSync(air1Path, buildMinimalAir1BytesForTest());
     assert.throws(
-      () => buildWxPackage({ cwd: tmp, ir: [air1Path], outDir: path.dirname(air1Path) }),
+      () => buildWxPackage({ cwd: tmp, ir: [air1Path], outDir: path.dirname(air1Path), probeOnly: true }),
       isInvalidOutDir,
     );
     assert.ok(fs.existsSync(air1Path), 'template input must survive refused --out at its directory');
@@ -240,8 +244,8 @@ test('P2-1 negative controls: dangerous --out values are refused and nothing is 
       stderr: { write: () => undefined },
       cwd: tmp,
     };
-    assert.equal(runCli(['--synthetic', '--game', 'probe', '--out', '.'], silent), 2);
-    assert.equal(runCli(['--synthetic', '--game', 'probe', '--out', '..'], silent), 2);
+    assert.equal(runCli(['--synthetic', '--game', 'probe', '--probe-only', '--out', '.'], silent), 2);
+    assert.equal(runCli(['--synthetic', '--game', 'probe', '--probe-only', '--out', '..'], silent), 2);
     assert.equal(fs.readFileSync(keepFile, 'utf8'), 'keep', 'CLI refused --out must not delete files either');
   });
 });
@@ -255,19 +259,19 @@ test('non-empty unmarked outDir is refused; --force reuses it but preserves unkn
     const isInvalidOutDir = (e) => e instanceof WxBuildError && e.code === 'WX_BUILD_INVALID_OUT_DIR';
 
     assert.throws(
-      () => buildWxPackage({ cwd: tmp, synthetic: true, gameId: 'audit-smoke', outDir: outRel }),
+      () => buildWxPackage({ cwd: tmp, synthetic: true, gameId: 'audit-smoke', outDir: outRel, probeOnly: true }),
       isInvalidOutDir,
     );
     assert.equal(fs.readFileSync(path.join(outAbs, 'user-data.txt'), 'utf8'), 'do-not-delete', 'refused non-empty dir must keep user files');
     assert.equal(fs.existsSync(path.join(outAbs, 'game.json')), false, 'refused build must not write into the directory');
 
-    const forced = buildWxPackage({ cwd: tmp, synthetic: true, gameId: 'audit-smoke', outDir: outRel, force: true });
+    const forced = buildWxPackage({ cwd: tmp, synthetic: true, gameId: 'audit-smoke', outDir: outRel, force: true, probeOnly: true });
     assert.equal(forced.gate.pass, true);
     assert.equal(fs.readFileSync(path.join(outAbs, 'user-data.txt'), 'utf8'), 'do-not-delete', '--force must preserve unknown files (only known generated entries refresh)');
     assert.ok(fs.existsSync(path.join(outAbs, WX_BUILD_MARKER_FILE)), '--force build must write the marker');
 
     // 标记后普通重建直接放行，且仍不删未知文件。
-    const again = buildWxPackage({ cwd: tmp, synthetic: true, gameId: 'second-game', outDir: outRel });
+    const again = buildWxPackage({ cwd: tmp, synthetic: true, gameId: 'second-game', outDir: outRel, probeOnly: true });
     assert.equal(again.gate.pass, true);
     assert.equal(fs.readFileSync(path.join(outAbs, 'user-data.txt'), 'utf8'), 'do-not-delete', 'marked rebuild must still preserve unknown files');
   });
@@ -275,7 +279,7 @@ test('non-empty unmarked outDir is refused; --force reuses it but preserves unkn
 
 test('empty ir array counts as not provided (direct API callers)', () => {
   withTempDir('audit-wx-build-emptyir-', (tmp) => {
-    const { gate } = buildWxPackage({ cwd: tmp, ir: [], synthetic: true, gameId: 'audit-smoke', outDir: 'out/empty-ir' });
+    const { gate } = buildWxPackage({ cwd: tmp, ir: [], synthetic: true, gameId: 'audit-smoke', outDir: 'out/empty-ir', probeOnly: true });
     assert.equal(gate.pass, true);
     assert.throws(
       () => buildWxPackage({ cwd: tmp, ir: ['x.air1'], synthetic: true }),
@@ -309,7 +313,7 @@ test('plan rejects empty input and duplicate game ids', () => {
   });
 });
 
-test('CLI synthetic run exits 0 and unknown option exits 2', () => {
+test('CLI default build is the real engine-bundle + canonical core build; unknown option exits 2', () => {
   withTempDir('audit-wx-build-cli-', (tmp) => {
     const chunks = [];
     const streams = {
@@ -318,10 +322,35 @@ test('CLI synthetic run exits 0 and unknown option exits 2', () => {
     };
     const code = runCli(['--synthetic', '--game', 'audit-smoke', '--out', 'out/cli'], { ...streams, cwd: tmp });
     assert.equal(code, 0);
-    assert.match(chunks.join(''), /PASS/);
-    assert.ok(fs.existsSync(path.join(tmp, 'out', 'cli', 'games', 'audit-smoke', 'package.bin')));
+    const out = chunks.join('');
+    assert.match(out, /PASS/);
+    assert.ok(out.includes('build mode: engine-bundle (engine bundle + canonical core)'), out);
+    const outDir = path.join(tmp, 'out', 'cli');
+    assert.ok(fs.existsSync(path.join(outDir, 'games', 'audit-smoke', 'package.bin')));
+    assert.ok(fs.existsSync(path.join(outDir, 'audit-engine', 'game.js')), 'default CLI build bundles the engine');
+    assert.equal(fs.existsSync(path.join(outDir, 'audit-wasm', 'audit_core.wasm')), true, 'default CLI build stages the canonical core');
+    assert.equal(fs.existsSync(path.join(outDir, 'audit-wasm', 'audit_core.wasm.br')), true, 'default CLI build stages the canonical core brotli twin');
     const bad = runCli(['--nonsense'], { ...streams, cwd: tmp });
     assert.equal(bad, 2);
+  });
+});
+
+test('CLI --probe-only runs an explicit evidence/test probe build without engine bundle or wasm staging', () => {
+  withTempDir('audit-wx-build-cli-probe-', (tmp) => {
+    const chunks = [];
+    const streams = {
+      stdout: { write: (s) => chunks.push(String(s)) },
+      stderr: { write: (s) => chunks.push(String(s)) },
+    };
+    const code = runCli(['--synthetic', '--game', 'audit-smoke', '--probe-only', '--out', 'out/cli-probe'], { ...streams, cwd: tmp });
+    assert.equal(code, 0);
+    const out = chunks.join('');
+    assert.match(out, /PASS/);
+    assert.ok(out.includes('build mode: probe-only (explicit evidence/test probe-only build: no engine bundle)'), out);
+    const outDir = path.join(tmp, 'out', 'cli-probe');
+    assert.equal(fs.existsSync(path.join(outDir, 'audit-engine')), false, 'probe-only build stages no audit-engine subpackage');
+    assert.equal(fs.existsSync(path.join(outDir, 'audit-wasm')), false, 'probe-only build stages no audit-wasm subpackage by default');
+    assert.ok(fs.existsSync(path.join(outDir, 'games', 'audit-smoke', 'package.bin')));
   });
 });
 
@@ -330,14 +359,23 @@ test('parseBuildWxArgs handles = forms and repeated singleton rejection', () => 
   assert.equal(opts.outDir, 'out/x');
   assert.throws(() => parseBuildWxArgs(['--out', 'a', '--out', 'b']), /only once/);
   assert.throws(() => parseBuildWxArgs(['--bogus']), /unknown option/);
-  // M326: --wasm stays repeatable for the canonical core pair; single-value
-  // string fields stay for a single --wasm/--wasm-out (allowlist enforced in plan).
+  // M341: only the array fields wasmSources/wasmUrls remain; the M288
+  // single-value wasmSource/wasmUrl compat aliases are retired.
   const dualWasm = parseBuildWxArgs(['--wasm', 'audit_core.wasm', '--wasm', 'audit_core.wasm.br']);
   assert.deepEqual(dualWasm.wasmSources, ['audit_core.wasm', 'audit_core.wasm.br']);
-  assert.equal(dualWasm.wasmSource, null);
   const singleWasm = parseBuildWxArgs(['--wasm', 'audit_core.wasm', '--wasm-out', 'audit-wasm/audit_core.wasm']);
-  assert.equal(singleWasm.wasmSource, 'audit_core.wasm');
-  assert.equal(singleWasm.wasmUrl, 'audit-wasm/audit_core.wasm');
+  assert.deepEqual(singleWasm.wasmSources, ['audit_core.wasm']);
+  assert.deepEqual(singleWasm.wasmUrls, ['audit-wasm/audit_core.wasm']);
+  for (const gone of ['wasmSource', 'wasmUrl']) {
+    assert.equal(Object.prototype.hasOwnProperty.call(singleWasm, gone), false, `M288 compat field ${gone} must be retired`);
+  }
+  // M341: explicit evidence/test probe-only flag parses to probeOnly:true;
+  // default stays false (real engine-bundle + canonical core build) and the
+  // flag cannot be combined with engine bundle options.
+  assert.equal(parseBuildWxArgs(['--synthetic']).probeOnly, false);
+  assert.equal(parseBuildWxArgs(['--synthetic', '--probe-only']).probeOnly, true);
+  assert.throws(() => parseBuildWxArgs(['--synthetic', '--probe-only', '--engine-bundle']), /--probe-only.*cannot be combined/);
+  assert.throws(() => parseBuildWxArgs(['--synthetic', '--probe-only', '--engine-entry', 'a.mjs']), /--probe-only.*cannot be combined/);
 });
 
 test('M326 strict canonical wasm staging allowlist and help text (no legacy two-wasm machinery)', () => {
@@ -366,6 +404,7 @@ test('M326 strict canonical wasm staging allowlist and help text (no legacy two-
   assert.ok(usage.includes('audit-wasm/audit_core.wasm.br'));
   assert.ok(usage.includes('WX_BUILD_INVALID_WASM_URL'));
   assert.ok(usage.includes('strict allowlist'));
+  assert.ok(usage.includes('--probe-only'));
   for (const gone of ['--legacy-two-wasm', 'audit_layout_kernel.wasm', 'audit_font_shaper.wasm', 'layout_kernel.wasm']) {
     assert.equal(usage.includes(gone), false, `usage must not mention retired wasm machinery: ${gone}`);
   }
@@ -374,19 +413,25 @@ test('M326 strict canonical wasm staging allowlist and help text (no legacy two-
     const legacy = path.join(tmp, 'layout_kernel.wasm');
     fs.writeFileSync(legacy, Uint8Array.from([0, 0x61, 0x73, 0x6d, 1, 0, 0, 0]));
     assert.throws(
-      () => buildWxPackage({ cwd: tmp, synthetic: true, gameId: 'audit-smoke', outDir: 'out/x', wasmSource: legacy }),
+      () => buildWxPackage({ cwd: tmp, synthetic: true, gameId: 'audit-smoke', outDir: 'out/x', probeOnly: true, wasmSources: [legacy] }),
       isCode('WX_BUILD_INVALID_WASM_URL'),
     );
     assert.equal(fs.existsSync(path.join(tmp, 'out', 'x')), false, 'rejected non-canonical wasm source must not create output');
-    assert.throws(
-      () => buildWxPackage({ cwd: tmp, synthetic: true, gameId: 'audit-smoke', outDir: 'out/x', wasmUrl: 'kernel.wasm.br' }),
-      isCode('WX_BUILD_INVALID_WASM_URL'),
-    );
+    // M341: retired single-value M288 compat fields are rejected as unknown wasm options.
+    for (const legacyOpts of [{ wasmSource: legacy }, { wasmUrl: 'kernel.wasm.br' }]) {
+      assert.throws(
+        () => buildWxPackage({ cwd: tmp, synthetic: true, gameId: 'audit-smoke', outDir: 'out/x', ...legacyOpts }),
+        isCode('WX_BUILD_INVALID_AUDIT_WASM'),
+        JSON.stringify(Object.keys(legacyOpts)),
+      );
+    }
+    assert.equal(fs.existsSync(path.join(tmp, 'out', 'x')), false, 'rejected wasm options must not create output');
     const built = buildWxPackage({
       cwd: tmp,
       synthetic: true,
       gameId: 'audit-smoke',
       outDir: 'out/canonical',
+      probeOnly: true,
       stageAuditWasm: true,
     });
     assert.equal(built.gate.pass, true, JSON.stringify(built.gate.failures));
@@ -395,6 +440,7 @@ test('M326 strict canonical wasm staging allowlist and help text (no legacy two-
       ['audit-wasm/audit_core.wasm', 'audit-wasm/audit_core.wasm.br'],
     );
     assert.equal(built.buildInfo.auditWasm.stagingMode, 'core');
+    assert.equal(built.buildInfo.buildMode, 'probe-only');
     assert.deepEqual(Object.keys(built.buildInfo.auditWasm).sort(), ['corePaths', 'stageAuditWasm', 'stagingMode']);
     assert.equal(fs.existsSync(path.join(built.outDir, 'layout_kernel.wasm')), false);
   });
@@ -411,7 +457,6 @@ test('M326 P2-1: generated subpackage factory strips factory-only engine key bef
       gameId: 'audit-smoke',
       outDir: 'out/factory',
       engineEntry: path.join(tmp, 'engine', 'main.mjs'),
-      stageAuditWasm: false,
     });
     const subSrc = fs.readFileSync(path.join(outDir, 'games', 'audit-smoke', 'game.js'), 'utf8');
     const sandbox = { module: { exports: {} }, exports: {} };
@@ -462,15 +507,20 @@ test('M326 P2-1: generated subpackage factory strips factory-only engine key bef
   }
 });
 
-test('M437: launcher without --engine-bundle keeps M288 probe-only behavior (no engine boot/require wiring)', () => {
+test('M437/M341: probe-only evidence build (--probe-only) keeps probe-only behavior (no engine boot/require wiring)', () => {
   withTempDir('audit-wx-build-no-engine-', (tmp) => {
-    buildWxPackage({ cwd: tmp, synthetic: true, gameId: 'audit-smoke', outDir: 'out/no-engine' });
+    buildWxPackage({ cwd: tmp, synthetic: true, gameId: 'audit-smoke', outDir: 'out/no-engine', probeOnly: true });
     const outDir = path.join(tmp, 'out', 'no-engine');
     const launcherSrc = fs.readFileSync(path.join(outDir, 'game.js'), 'utf8');
     assert.ok(!launcherSrc.includes('shared/audit-engine.js'), 'no engine bundle path may be referenced');
-    assert.ok(!launcherSrc.includes('audit-wx-engine'), 'no engine boot log wiring without --engine-bundle');
+    assert.ok(!launcherSrc.includes('audit-wx-engine'), 'no engine boot log wiring in probe-only builds');
     assert.ok(!launcherSrc.includes('bootWxAuditEngine'));
     assert.ok(!launcherSrc.includes('require('), 'launcher must not require anything without engine bundle');
+    assert.ok(!launcherSrc.includes('globalThis'), 'generated launcher must not reference ES2020 globalThis');
+    assert.equal(/\bWebAssembly\b/.test(launcherSrc), false, 'launcher probe must not fall back to the WebAssembly global');
+    assert.ok(launcherSrc.includes('WXWebAssembly'), 'launcher probe uses the WeChat WXWebAssembly host only');
+    assert.equal(fs.existsSync(path.join(outDir, 'audit-engine')), false, 'probe-only build ships no audit-engine subpackage');
+    assert.equal(fs.existsSync(path.join(outDir, 'audit-wasm')), false, 'probe-only build stages no audit-wasm subpackage by default');
     const requireCalls = [];
     const loadCalls = [];
     const sandbox = {
@@ -492,10 +542,66 @@ test('M437: launcher without --engine-bundle keeps M288 probe-only behavior (no 
   });
 });
 
+test('M341: default build is the only real build — engine bundle + canonical core (probe-only retired as production default)', () => {
+  withTempDir('audit-wx-build-default-real-', (tmp) => {
+    const built = buildWxPackage({ cwd: tmp, synthetic: true, gameId: 'audit-smoke', outDir: 'out/real' });
+    assert.equal(built.gate.pass, true, JSON.stringify(built.gate.failures));
+    assert.equal(built.buildInfo.buildMode, 'engine-bundle');
+    assert.equal(built.buildInfo.probeOnly, false);
+    assert.equal(built.buildInfo.engineBundle.dest, 'audit-engine/game.js');
+    assert.deepEqual(built.buildInfo.subpackages.map((s) => s.name), ['audit-smoke', 'audit-engine', 'audit-wasm']);
+    assert.equal(built.buildInfo.auditWasm.stageAuditWasm, true);
+    assert.equal(built.buildInfo.auditWasm.stagingMode, 'core');
+    assert.deepEqual(
+      built.buildInfo.wasmFiles.map((f) => f.packagePath).sort(),
+      ['audit-wasm/audit_core.wasm', 'audit-wasm/audit_core.wasm.br'],
+    );
+    assert.equal(built.buildInfo.auditCore.validated, true);
+    const launcherSrc = fs.readFileSync(path.join(built.outDir, 'game.js'), 'utf8');
+    assert.ok(launcherSrc.includes('audit-engine'));
+    assert.ok(launcherSrc.includes('bootWxAuditEngine'));
+    assert.ok(launcherSrc.includes('[audit-wx-build]'), 'L3 evidence probe lines remain in the default launcher');
+    assert.equal(launcherSrc.includes('globalThis'), false, 'launcher must stay ES2018 without globalThis');
+    assert.equal(/\bWebAssembly\b/.test(launcherSrc), false, 'launcher probe must use WXWebAssembly only');
+    const subSrc = fs.readFileSync(path.join(built.outDir, 'games', 'audit-smoke', 'game.js'), 'utf8');
+    assert.ok(subSrc.includes('__AUDIT_WX_AIR_ENGINE__'));
+    assert.equal(subSrc.includes('globalThis'), false, 'subpackage factory must stay ES2018 without globalThis');
+    assert.ok(fs.existsSync(path.join(built.outDir, 'audit-engine', 'game.js')));
+  });
+});
+
+test('M341 build mode guards: probe-only is explicit only; incompatible options fail closed before writing', () => {
+  withTempDir('audit-wx-build-mode-guards-', (tmp) => {
+    const isMode = (e) => e instanceof WxBuildError && e.code === 'WX_BUILD_INVALID_BUILD_MODE';
+    const isWasm = (e) => e instanceof WxBuildError && e.code === 'WX_BUILD_INVALID_AUDIT_WASM';
+    for (const [extra, check] of [
+      [{ probeOnly: true, engineBundle: true }, isMode],
+      [{ probeOnly: true, engineEntry: 'engine/main.mjs' }, isMode],
+      [{ engineBundle: false }, isMode],
+      [{ probeOnly: 'yes' }, isMode],
+      [{ stageAuditWasm: false }, isWasm],
+      [{ stageAuditWasm: 'never' }, isWasm],
+      [{ engineBundle: true, stageAuditWasm: false }, isWasm],
+      [{ wasmSource: 'host/audit_core.wasm' }, isWasm],
+      [{ wasmUrl: 'audit-wasm/audit_core.wasm' }, isWasm],
+    ]) {
+      assert.throws(
+        () => buildWxPackage({ cwd: tmp, synthetic: true, gameId: 'audit-smoke', outDir: 'out/guarded', ...extra }),
+        check,
+        JSON.stringify(extra),
+      );
+      assert.equal(fs.existsSync(path.join(tmp, 'out', 'guarded')), false, `rejected options ${JSON.stringify(extra)} must not create output`);
+    }
+    const streams = { stdout: { write: () => undefined }, stderr: { write: () => undefined } };
+    assert.equal(runCli(['--synthetic', '--probe-only', '--engine-bundle'], { ...streams, cwd: tmp }), 2);
+    assert.equal(fs.existsSync(path.join(tmp, 'out')), false);
+  });
+});
+
 test('package budget: normal subpackage is uncapped (5 MiB passes) and total >30 MiB fails the gate (ADR-029)', () => {
   withTempDir('audit-wx-build-big-', (tmp) => {
     const { outDir } = (() => {
-      const r = buildWxPackage({ cwd: tmp, synthetic: true, gameId: 'audit-smoke', outDir: 'out/big' });
+      const r = buildWxPackage({ cwd: tmp, synthetic: true, gameId: 'audit-smoke', outDir: 'out/big', probeOnly: true });
       return { outDir: r.outDir };
     })();
     const pad = path.join(outDir, 'games', 'audit-smoke', 'pad.bin');

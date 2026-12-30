@@ -20,19 +20,24 @@
 //   显式 options.precompiledRules 烘焙）+ keyframes.json（@keyframes 旁路，
 //   保证切到预编译规则后动画不静默丢失；bootGame 缺产物 fail-closed）
 //   + 可选字体资产（--subpackage-font / FontAsset）。
-// - 主包字体（--font / --probe-font minimal -> fonts/*）与探针字体（--font/--font-out）
-//   保留 M288 探针语义。wasm 采用严格规范 staging 白名单（M326）：build-wx 只会产出
+// - 主包字体（--font / --probe-font minimal -> fonts/*）与分包字体（--subpackage-font）
+//   保留探针/资产语义。wasm 采用严格规范 staging 白名单（M326）：build-wx 只会产出
 //   统一核心对 audit-wasm/audit_core.wasm + audit-wasm/audit_core.wasm.br，来源为
 //   crates/audit-core/dist-v3 或显式核心覆盖（auditWasmOverrides / coreWasmPath /
 //   coreBrWasmPath）；--wasm 仅可指向 audit_core.wasm[.br] 且 --wasm-out 必须匹配
 //   规范路径，任何其他 wasm source/dest/wasmUrl 一律 fail-closed 拒绝
 //   （WX_BUILD_INVALID_WASM_URL）。plan 阶段校验 ABI v3 exports（173 必需）/ 0
 //   imports / core ABI / br 孪生逐字节一致。
+// - 默认（唯一真实构建，M341）：始终打包引擎 bundle（默认入口
+//   tools/wx-build/engine-entry.mjs；也可 --engine-entry/--engine-bundle 指定）
+//   并强制 stage 规范统一核心对；不允许无 wasm 的真实构建。探针-only 构建
+//   （无引擎 bundle、无 wasm staging、桩子包工厂、纯探针启动器）已从生产默认
+//   退役，只保留在显式证据/测试开关 options.probeOnly / --probe-only 之下。
 // - 带引擎 bundle 时游戏分包加载成功回调里经 engine.createWxEntry(...).bootGame()
 //   走共享 AIR1 单文档树栈（读取 bakery template.html + 可选包内字体），渲染首帧并
 //   输出 `[audit-wx-engine] air boot ok game=<id> drawCalls=... stack=air1`，失败
 //   输出结构化 air boot failed 行（绝不伪造 ok，且不阻断后续 legacy [audit-wx-build]
-//   探针行）。无 --engine-bundle 时仍走 M288 纯探针启动器（行为不变）。
+//   探针行）。--probe-only 证据/测试构建走纯探针启动器（不含引擎 boot 接线）。
 // - 引擎 bundle（--engine-entry <host.mjs> / --engine-bundle [<host.mjs>]，默认入口
 //   tools/wx-build/engine-entry.mjs）：plan 阶段静态打包为 ES2018/CommonJS，
 //   写到 audit-engine/game.js 并挂全局槽；入口/相对导入缺失、非相对导入、动态
@@ -683,7 +688,7 @@ function resolveTemplateHtmlAsset(options, templates, cwdAbs) {
 //   3. the resolved template HTML: host templateHtmlSource bakes its directory
 //      entry; inline/synthetic HTML bakes its inline <style> texts (external
 //      links require options.siteDir and fail closed otherwise).
-//   4. no template/site/rules -> no artifact (legacy probe-only builds).
+//   4. no template/site/rules -> no artifact (probe-only builds without template/rules).
 function normalizeSidecarKeyframes(raw) {
   if (raw === undefined || raw === null) return [];
   if (!Array.isArray(raw)) {
@@ -1042,14 +1047,15 @@ export function launcherGameJs(plan) {
   // 项）验 sections/bytes，再按冻结区段表（docs/07 §9.2，SEC_STRINGS=0x0002
   // elementStride=0）校验字符串池（池头 stringCount 与目录 elementCount
   // 一致，与 wx-entry 自带只读 AIR1 解码口径一致），并尽力触达 WXWebAssembly.instantiate
-  // （仅当构建时宿主 wasm 已拷入包内对应 plan.wasmUrls；M425 支持 2 份 wasm，
-  // 逐份按包内路径探针，单 --wasm 语义与 M288 相同）/
+  // （仅当构建时宿主 wasm 已拷入包内对应 plan.wasmUrls；M326 只允许规范核心对
+  // audit-wasm/audit_core.wasm + .wasm.br 两份，逐份按包内路径探针；M341 起探针
+  // 主机只用 WXWebAssembly，不再回退 WebAssembly 全局）/
   // wx.loadFont（仅当 options.fontSource 字体已拷入包内对应 plan.fontPath，
   // R2 P2-3：无字体资产时只打 skipped 行，绝不凭空路径触发模拟器 ENOENT
   // error 行）/2D canvas 能力，各打一行结构化日志。探针纯同步、零依赖、绝不抛错中断
   // 启动器（能力缺失/读取失败都只记日志），且只用 ES5 语法以兼容模拟器
   // 编译（仓库文件零 node: 导入、零 eval/Function，check-wx-sources 门）。
-  // 零/单文件 vm 沙箱（仅 console/module/exports/wx）可直接执行本脚本；
+  // 零/单文件 vm 沙箱（console/module/exports/wx/WXWebAssembly/GameGlobal）可直接执行本脚本；
   // Node 侧等价逻辑在 src/platform/wx/wx-entry.mjs runL3Probe（L1 可测）。
   const names = (plan && plan.templates ? plan.templates : []).map((t) => t.gameId);
   const rawWasmUrls = [];
@@ -1093,11 +1099,11 @@ export function launcherGameJs(plan) {
     subpackageFonts[sfGameId] = cleanDest;
   }
   const hasSubpackageFonts = Object.keys(subpackageFonts).length > 0;
-  // M437：带引擎 bundle 时主包 launcher 先 require 共享引擎并完成 boot 预热，
-  // 成功后才触发 loadSubpackage；无 bundle 时保持 M288 探针-only 启动器不变。
-  // 真实 wx 宿主 game.js 是 CommonJS（require 可用），boot/require/export 失败
-  // 一律 fail-closed；仅在无 require 的非 CommonJS 宿主（M425 launcher vm 沙箱
-  // 形态）退化为旧探针路径并只记 skipped 行，绝不输出 ok。
+  // M437/M341：带引擎 bundle 时主包 launcher 先 require 共享引擎并完成 boot 预热，
+  // 成功后才触发 loadSubpackage；--probe-only 显式证据/测试构建（无引擎 bundle）
+  // 使用纯探针启动器（不含引擎 boot 接线）。真实 wx 宿主 game.js 是 CommonJS（require 可用），
+  // boot/require/export 失败一律 fail-closed；仅在无 require 的非 CommonJS 宿主
+  // （M425 launcher vm 沙箱形态）退化为旧探针路径并只记 skipped 行，绝不输出 ok。
   const hasEngineBundle = Boolean(plan && plan.engineBundle);
   const engineDest = plan && plan.engineBundle && typeof plan.engineBundle.dest === 'string'
     ? plan.engineBundle.dest
@@ -1215,9 +1221,6 @@ export function launcherGameJs(plan) {
     '  function readEngineGlobal() {',
     '    try {',
     '      if (typeof GameGlobal !== \'undefined\' && GameGlobal && GameGlobal[ENGINE_GLOBAL_KEY]) return GameGlobal[ENGINE_GLOBAL_KEY];',
-    '    } catch (e) {}',
-    '    try {',
-    '      if (typeof globalThis !== \'undefined\' && globalThis && globalThis[ENGINE_GLOBAL_KEY]) return globalThis[ENGINE_GLOBAL_KEY];',
     '    } catch (e) {}',
     '    return null;',
     '  }',
@@ -1537,7 +1540,7 @@ export function launcherGameJs(plan) {
     '  }',
     '  function probeWasmUrl(clean) {',
     '    try {',
-    '      var host = (typeof WXWebAssembly !== \'undefined\' && WXWebAssembly) ? WXWebAssembly : (typeof WebAssembly !== \'undefined\' ? WebAssembly : null);',
+    '      var host = (typeof WXWebAssembly !== \'undefined\' && WXWebAssembly) ? WXWebAssembly : null;',
     "      if (!host || typeof host.instantiate !== 'function') {",
     "        probeLog('probe wasm unavailable: no instantiate host');",
     '        return;',
@@ -1560,7 +1563,7 @@ export function launcherGameJs(plan) {
     '  }',
     '  function probeWasm() {',
     '    try {',
-    '      var host = (typeof WXWebAssembly !== \'undefined\' && WXWebAssembly) ? WXWebAssembly : (typeof WebAssembly !== \'undefined\' ? WebAssembly : null);',
+    '      var host = (typeof WXWebAssembly !== \'undefined\' && WXWebAssembly) ? WXWebAssembly : null;',
     "      if (!host || typeof host.instantiate !== 'function') {",
     "        probeLog('probe wasm unavailable: no instantiate host');",
     '        return;',
@@ -1621,16 +1624,16 @@ export function launcherGameJs(plan) {
   ].join('\n');
 }
 
-// Phase E（M1491）子包 game.js 工厂：无 engine bundle 时输出 M288/M425 桩
-// 工厂（逐字节不变）；带 engine bundle 时生成 AIR1 薄工厂：顶层零 require、
-// 零 canvas/GL/rAF/全局访问，工厂调用时从全局槽 __AUDIT_WX_AIR_ENGINE__（或
-// 注入的 options.engine）惰性解析共享引擎，经 engine.createWxEntry(...) 暴露
-// loadSubpackage / boot / createGame（三者 merge factory/game/call 选项并经
-// bootGame(gameId, options) 启动单一 VirtualDocument 上的 AIR1 运行时）；
-// M326 P2-1：factory-only 键（engine）在 createEntry/bootWithLayers 前剥离，
-// 绝不混入 bootGame 选项（wx-entry bootGame 严格白名单会以
-// WX_ENTRY_INVALID_OPTIONS 拒绝未知键）；其余选项原样透传，仍由 bootGame 的
-// 严格白名单 fail-closed 校验。
+// Phase E（M1491）子包 game.js 工厂：真实构建（引擎 bundle）输出 AIR1 薄工厂：
+// 顶层零 require、零 canvas/GL/rAF/全局访问，工厂调用时从全局槽
+// __AUDIT_WX_AIR_ENGINE__（GameGlobal[GLOBAL_KEY] 或注入的 options.engine）惰性
+// 解析共享引擎，经 engine.createWxEntry(...) 暴露 loadSubpackage / boot /
+// createGame（三者 merge factory/game/call 选项并经 bootGame(gameId, options)
+// 启动单一 VirtualDocument 上的 AIR1 运行时）；M326 P2-1：factory-only 键（engine）
+// 在 createEntry/bootWithLayers 前剥离，绝不混入 bootGame 选项（wx-entry bootGame
+// 严格白名单会以 WX_ENTRY_INVALID_OPTIONS 拒绝未知键）；其余选项原样透传，仍由
+// bootGame 的严格白名单 fail-closed 校验。仅显式 probeOnly 证据/测试构建输出
+// 无引擎的 M288 桩工厂（不再有任何生产默认路径）。
 // 旧 mount/mountEntries/计时/渲染器门面已按蓝图 §6.5 删除，不做双轨保留。
 function subpackageGameJs(gameId, hasEngineBundle) {
   const header = [
@@ -1678,9 +1681,6 @@ module.exports = function startAuditWxSubpackage(factoryOptions) {
   function readEngineGlobal() {
     try {
       if (typeof GameGlobal !== 'undefined' && GameGlobal && GameGlobal[ENGINE_GLOBAL_KEY]) return GameGlobal[ENGINE_GLOBAL_KEY];
-    } catch (e) {}
-    try {
-      if (typeof globalThis !== 'undefined' && globalThis && globalThis[ENGINE_GLOBAL_KEY]) return globalThis[ENGINE_GLOBAL_KEY];
     } catch (e) {}
     return null;
   }
@@ -1796,16 +1796,16 @@ module.exports = function startAuditWxSubpackage(factoryOptions) {
 const AUDIT_ROOT_ABS = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 const DEFAULT_ENGINE_ENTRY_ABS = path.join(path.dirname(fileURLToPath(import.meta.url)), 'engine-entry.mjs');
 
-// M326 strict canonical wasm staging allowlist (final form). The only wasm
-// assets build-wx stages are the canonical unified core pair at
+// M326 strict canonical wasm staging allowlist + M341 array-only options. The
+// only wasm assets build-wx stages are the canonical unified core pair at
 // audit-wasm/audit_core.wasm[.br], sourced from crates/audit-core/dist-v3 or
 // an explicit core override (auditWasmOverrides {core, coreBr} /
-// coreWasmPath / coreBrWasmPath). There are no per-legacy-name lists: any
-// other wasm option key, source, destination or wasmUrl is rejected.
+// coreWasmPath / coreBrWasmPath). The legacy single-value M288 compat aliases
+// (`wasmSource` / `wasmUrl`) are retired: only the `wasmSources` / `wasmUrls`
+// arrays remain. Any other wasm option key, source, destination or wasmUrl is
+// rejected fail-closed.
 const WX_BUILD_WASM_OPTION_KEYS = Object.freeze([
-  'wasmSource',
   'wasmSources',
-  'wasmUrl',
   'wasmUrls',
   'stageAuditWasm',
   'auditWasmOverrides',
@@ -1850,6 +1850,39 @@ function hasEngineBundleIntent(options) {
     || (options.engineBundle !== undefined && options.engineBundle !== null && options.engineBundle !== false);
 }
 
+// M341 build modes (probe-only retired as production default):
+//   'engine-bundle' – the ONLY real build (default when no mode flag is given):
+//                     engine bundle (default entry tools/wx-build/engine-entry.mjs
+//                     unless engineEntry/engineBundle overrides) + canonical
+//                     unified core pair staged from crates/audit-core/dist-v3.
+//   'probe-only'    – explicit evidence/test flag options.probeOnly / --probe-only:
+//                     no engine bundle, stub subpackage factory, probe-only
+//                     launcher, wasm-free unless the canonical core is explicitly
+//                     requested. Kept behind the explicit flag only.
+function resolveBuildMode(options = {}) {
+  const probeOnly = options.probeOnly;
+  if (probeOnly !== undefined && probeOnly !== null && typeof probeOnly !== 'boolean') {
+    throw new WxBuildError(
+      `options.probeOnly must be a boolean (true = explicit evidence/test probe-only build), got ${JSON.stringify(probeOnly)}`,
+      'WX_BUILD_INVALID_BUILD_MODE',
+    );
+  }
+  const wantsProbeOnly = probeOnly === true;
+  if (wantsProbeOnly && hasEngineBundleIntent(options)) {
+    throw new WxBuildError(
+      'options.probeOnly (--probe-only) evidence/test builds cannot be combined with engine bundle options (engineBundle/engineEntry); pick exactly one build mode',
+      'WX_BUILD_INVALID_BUILD_MODE',
+    );
+  }
+  if (!wantsProbeOnly && options.engineBundle === false) {
+    throw new WxBuildError(
+      'options.engineBundle:false no longer selects a probe-only build: engine-bundle + canonical core is the default (and only real) build and probe-only evidence/test builds require explicit options.probeOnly:true (--probe-only)',
+      'WX_BUILD_INVALID_BUILD_MODE',
+    );
+  }
+  return wantsProbeOnly ? 'probe-only' : 'engine-bundle';
+}
+
 function hasCoreAuditWasmOverride(options) {
   if (options.auditWasmOverrides && typeof options.auditWasmOverrides === 'object' && !Array.isArray(options.auditWasmOverrides)) {
     if (options.auditWasmOverrides.core !== undefined || options.auditWasmOverrides.coreBr !== undefined) return true;
@@ -1859,19 +1892,19 @@ function hasCoreAuditWasmOverride(options) {
 }
 
 function normalizeWasmSourceList(options) {
-  return Array.isArray(options.wasmSources)
-    ? options.wasmSources.slice()
-    : (Array.isArray(options.wasmSource)
-      ? options.wasmSource.slice()
-      : (options.wasmSource ? [options.wasmSource] : []));
+  if (options.wasmSources === undefined || options.wasmSources === null) return [];
+  if (!Array.isArray(options.wasmSources)) {
+    throw new WxBuildError('options.wasmSources must be an array of canonical audit core host paths (the single-value wasmSource alias is retired)', 'WX_BUILD_INVALID_WASM_URL');
+  }
+  return options.wasmSources.slice();
 }
 
 function normalizeWasmDestList(options) {
-  return Array.isArray(options.wasmUrls)
-    ? options.wasmUrls.slice()
-    : (Array.isArray(options.wasmUrl)
-      ? options.wasmUrl.slice()
-      : (options.wasmUrl ? [options.wasmUrl] : []));
+  if (options.wasmUrls === undefined || options.wasmUrls === null) return [];
+  if (!Array.isArray(options.wasmUrls)) {
+    throw new WxBuildError('options.wasmUrls must be an array of canonical audit wasm package paths (the single-value wasmUrl alias is retired)', 'WX_BUILD_INVALID_WASM_URL');
+  }
+  return options.wasmUrls.slice();
 }
 
 function canonicalAuditWasmSourceFor(src) {
@@ -1879,7 +1912,7 @@ function canonicalAuditWasmSourceFor(src) {
   return CANONICAL_AUDIT_WASM_SOURCE_MAP.get(basename) || null;
 }
 
-function assertCanonicalAuditWasmSource(src, label = 'options.wasmSource (--wasm)') {
+function assertCanonicalAuditWasmSource(src, label = 'options.wasmSources (--wasm)') {
   const canonical = canonicalAuditWasmSourceFor(src);
   if (!canonical) {
     throw new WxBuildError(
@@ -1933,22 +1966,29 @@ function validateStageAuditWasmOption(options) {
   );
 }
 
-// M326 staging policy modes (the canonical core pair is the only wasm):
-//   'core' – canonical unified audit_core.wasm + .wasm.br twin (default)
-//   'none' – probe-only builds (no engine bundle, no explicit request)
-// Default core staging triggers for engine-bundle builds (engine-entry AIR1
-// prewarm + wx-entry bootGame load the single core after audit-wasm subpackage
-// load), explicit stageAuditWasm:true / 'core', canonical audit_core.wasm(.br)
-// --wasm sources and explicit core override options.
-// Explicit opt-out: stageAuditWasm === false (or 'never').
+// M341 staging policy (canonical core pair is the only wasm):
+//   engine-bundle (default real build) – ALWAYS 'core'; stageAuditWasm:false/'never'
+//     is rejected because the real build is engine bundle + canonical core.
+//   probe-only (explicit options.probeOnly / --probe-only evidence/test build) –
+//     'core' only when explicitly requested (stageAuditWasm:true/'core', canonical
+//     core override, canonical --wasm sources); 'none' otherwise.
 function computeAuditWasmStagingMode(options) {
   const { rawSources } = validateWasmStagingInputs(options);
   const stage = validateStageAuditWasmOption(options);
+  const mode = resolveBuildMode(options);
+  if (mode === 'engine-bundle') {
+    if (stage === 'none') {
+      throw new WxBuildError(
+        "options.stageAuditWasm:false/'never' is not available in the engine-bundle build: the canonical unified core pair is always staged; use options.probeOnly:true (--probe-only) for a wasm-free evidence/test probe build",
+        'WX_BUILD_INVALID_AUDIT_WASM',
+      );
+    }
+    return 'core';
+  }
   if (stage === 'none') return 'none';
   if (stage === 'core') return 'core';
   if (hasCoreAuditWasmOverride(options)) return 'core';
   if (rawSources.some((src) => canonicalAuditWasmSourceFor(src) !== null)) return 'core';
-  if (hasEngineBundleIntent(options)) return 'core';
   return 'none';
 }
 
@@ -2292,10 +2332,13 @@ function collectWasmAssets(options, cwdAbs) {
   };
 }
 
-// M425：引擎 bundle plan 阶段完成（读源 + 模块图 + 降级 + ES2018 复解析 + ES2018
+// M425/M341：引擎 bundle plan 阶段完成（读源 + 模块图 + 降级 + ES2018 复解析 + ES2018
 // 校验）；任何缺失/非法输入都在 cleanWxBuildOutDir 之前抛错，旧产物与未标记
-// 目录不留半成品。
+// 目录不留半成品。引擎 bundle 是唯一真实构建形态：未指定 entry 时使用默认入口
+// tools/wx-build/engine-entry.mjs；只有显式 probeOnly 证据/测试构建返回 null。
 function resolveEngineBundlePlan(options, cwdAbs) {
+  const mode = resolveBuildMode(options);
+  if (mode === 'probe-only') return null;
   const hasEntry = options.engineEntry !== undefined && options.engineEntry !== null;
   const hasBundleOpt = options.engineBundle !== undefined && options.engineBundle !== null && options.engineBundle !== false;
   if (hasEntry && (typeof options.engineEntry !== 'string' || !options.engineEntry.trim())) {
@@ -2307,7 +2350,6 @@ function resolveEngineBundlePlan(options, cwdAbs) {
   if (hasEntry && hasBundleOpt) {
     throw new WxBuildError('specify only one of options.engineEntry (--engine-entry) and options.engineBundle (--engine-bundle)', 'WX_BUILD_INVALID_ENGINE_ENTRY');
   }
-  if (!hasEntry && !hasBundleOpt) return null;
   let entryAbs;
   let rootDir;
   if (hasEntry) {
@@ -2356,6 +2398,8 @@ function assertUniqueAssetDestinations(entries) {
 export function planWxBuild(options = {}) {
   const cwdAbs = path.resolve(options.cwd || process.cwd());
   const outDir = path.resolve(cwdAbs, options.outDir || DEFAULT_OUT_DIR);
+  const buildMode = resolveBuildMode(options);
+  const probeOnly = buildMode === 'probe-only';
   const templates = collectTemplateInputs(options);
   if (templates.length === 0) {
     throw new WxBuildError('no template inputs (pass --ir <path.air1>, --templates <dir>, or --synthetic)', 'WX_BUILD_NO_INPUT');
@@ -2491,6 +2535,8 @@ export function planWxBuild(options = {}) {
     auditWasmMode: wasmPlan.auditWasmMode,
     auditCore: wasmPlan.auditCoreMeta,
     engineBundle,
+    buildMode,
+    probeOnly,
     templates,
     runGate: options.runGate !== false,
     force: options.force === true,
@@ -2776,6 +2822,10 @@ export function buildWxPackage(options = {}) {
     wasmFiles,
     fontAssets: fontAssetManifest,
     auditCore: plan.auditCore ? { ...plan.auditCore } : null,
+    // M341: the only real build is engine-bundle + canonical core; probe-only
+    // builds (evidence/test) are gated behind explicit options.probeOnly.
+    buildMode: plan.buildMode,
+    probeOnly: plan.probeOnly === true,
     auditWasm: {
       stageAuditWasm: plan.stageAuditWasm === true,
       stagingMode: plan.auditWasmMode,
@@ -2911,8 +2961,7 @@ export function parseBuildWxArgs(argv) {
     noGate: false,
     force: false,
     help: false,
-    wasmSource: null,
-    wasmUrl: null,
+    probeOnly: false,
     wasmSources: [],
     wasmUrls: [],
     fontSource: null,
@@ -2938,6 +2987,7 @@ export function parseBuildWxArgs(argv) {
     if (typeof arg !== 'string') throw new Error(`CLI argument at index ${i} must be a string`);
     if (arg === '--help' || arg === '-h') { options.help = true; continue; }
     if (arg === '--synthetic') { options.synthetic = true; continue; }
+    if (arg === '--probe-only') { options.probeOnly = true; continue; }
     if (arg === '--no-gate') { options.noGate = true; continue; }
     if (arg === '--force') { options.force = true; continue; }
     if (arg === '--font-asset-bake') {
@@ -3049,22 +3099,34 @@ export function parseBuildWxArgs(argv) {
   if (options.engineEntry && options.engineBundle !== false) {
     throw new Error('specify only one of --engine-entry and --engine-bundle');
   }
+  if (options.probeOnly && (options.engineEntry || options.engineBundle !== false)) {
+    throw new Error('option --probe-only (explicit evidence/test probe-only build) cannot be combined with --engine-entry or --engine-bundle');
+  }
   if (options.wasmUrls.length > 0 && options.wasmSources.length > 0 && options.wasmUrls.length !== options.wasmSources.length) {
     throw new Error(`option --wasm-out must be given once per --wasm (got ${options.wasmUrls.length} destination(s) for ${options.wasmSources.length} source(s))`);
   }
-  // M288 兼容字段：单 --wasm / --wasm-out 仍暴露字符串 wasmSource / wasmUrl；
-  // 多值时以 wasmSources / wasmUrls 数组为准（wasmSource/wasmUrl 为 null）。
-  if (options.wasmSources.length === 1) options.wasmSource = options.wasmSources[0];
-  if (options.wasmUrls.length === 1) options.wasmUrl = options.wasmUrls[0];
+  // M341: the M288 single-value wasmSource/wasmUrl compat aliases are retired;
+  // only the array forms wasmSources/wasmUrls are exposed.
   return options;
 }
 
 export function usageText() {
   return [
     'Usage:',
-    '  node tools/wx-build/build-wx.mjs --ir <path.air1> [--game <id>] [--out <dir>] [--appid <id>] [--wasm <audit_core.wasm[.br]> [--wasm-out <audit-wasm/audit_core.wasm[.br]>]]... [--font <host.ttf> | --probe-font minimal] [--font-out <pkg.ttf>] [--subpackage-font <games/<id>/fonts/<name>.ttf> (--subpackage-font-source <host.ttf> | --subpackage-probe-font minimal)] [--template-html <host.html>] [--site <dir>] [--engine-entry <host.mjs> | --engine-bundle [<host.mjs>]] [--force]',
-    '  node tools/wx-build/build-wx.mjs --templates <dir> [--out <dir>] [--force]',
-    '  node tools/wx-build/build-wx.mjs --synthetic [--game <id>] [--out <dir>] [--force]',
+    '  node tools/wx-build/build-wx.mjs --ir <path.air1> [--game <id>] [--out <dir>] [--appid <id>] [--wasm <audit_core.wasm[.br]> [--wasm-out <audit-wasm/audit_core.wasm[.br]>]]... [--font <host.ttf> | --probe-font minimal] [--font-out <pkg.ttf>] [--subpackage-font <games/<id>/fonts/<name>.ttf> (--subpackage-font-source <host.ttf> | --subpackage-probe-font minimal)] [--template-html <host.html>] [--site <dir>] [--engine-entry <host.mjs> | --engine-bundle [<host.mjs>]] [--probe-only] [--force]',
+    '  node tools/wx-build/build-wx.mjs --templates <dir> [--out <dir>] [--probe-only] [--force]',
+    '  node tools/wx-build/build-wx.mjs --synthetic [--game <id>] [--out <dir>] [--probe-only] [--force]',
+    '',
+    'Build modes (M341): the DEFAULT build is the ONLY real build: engine bundle',
+    '(audit-engine/game.js, default entry tools/wx-build/engine-entry.mjs) + the',
+    'canonical unified core pair (audit-wasm/audit_core.wasm + .wasm.br).',
+    'Probe-only builds (no engine bundle, stub subpackage factory, probe-only',
+    'launcher, wasm-free unless canonical core explicitly requested) are retired',
+    'as the production default and exist only behind the explicit evidence/test',
+    'flag --probe-only (options.probeOnly:true). --probe-only cannot be combined',
+    'with --engine-entry/--engine-bundle; options.engineBundle:false and',
+    'stageAuditWasm:false are rejected (use --probe-only for a probe build).',
+    'buildInfo.buildMode is "engine-bundle" or "probe-only" (buildInfo.probeOnly).',
     '',
     'project.config.json appid: --appid injects the given id verbatim.',
     'Default (no --appid) keeps the placeholder audit-wx-build and never',
@@ -3081,9 +3143,12 @@ export function usageText() {
     'loader paths audit-wasm/audit_core.wasm + audit-wasm/audit_core.wasm.br,',
     'sourced from crates/audit-core/dist-v3 or an explicit core override',
     '(options.auditWasmOverrides {core, coreBr} / coreWasmPath / coreBrWasmPath).',
-    'Engine-bundle builds auto-stage ONLY that pair and validate the ABI v3',
-    'export surface (173 required) / 0 imports / core ABI / byte-identical',
-    '.wasm.br twin fail-closed in plan. --wasm <host-file> may only name the',
+    'Every default real build (engine bundle) always stages ONLY that pair and',
+    'validates the ABI v3 export surface (173 required) / 0 imports / core ABI /',
+    'byte-identical .wasm.br twin fail-closed in plan; stageAuditWasm:false is',
+    'rejected in real builds. --probe-only evidence/test builds stage no wasm',
+    'unless the canonical core is explicitly requested (stageAuditWasm:true, a',
+    'core override, or canonical --wasm sources). --wasm <host-file> may only name the',
     'canonical core artifacts (basenames audit_core.wasm / audit_core.wasm.br);',
     '--wasm may be REPEATED for the plain + .br pair and --wasm-out must match',
     'the canonical destination for each source (omitting --wasm-out maps the',
@@ -3143,13 +3208,14 @@ export function usageText() {
     'respective asset was placed in the package; without one it logs',
     '"probe wasm skipped"/"probe loadFont skipped" and never triggers a',
     'simulator ENOENT error line. A missing host asset file is rejected',
-    'before anything is written. (Direct options: wasmSource/wasmSources are',
-    'canonical audit core host paths; wasmUrl/wasmUrls must be the canonical',
-    'audit wasm package paths; fontSource is a host path; fontPath is a',
+    'before anything is written. (Direct options: wasmSources is an array of',
+    'canonical audit core host paths and wasmUrls an array of canonical',
+    'audit wasm package paths; the single-value wasmSource/wasmUrl M288 compat',
+    'aliases are retired. fontSource is a host path; fontPath is a',
     'package destination.)',
     '',
-    'Engine bundle (M425/M1491 Phase E AIR1 cutover): --engine-entry',
-    '<host.mjs> (or --engine-bundle [<host.mjs>], default entry',
+    'Engine bundle (M425/M1491 Phase E AIR1 cutover; default real build M341):',
+    '--engine-entry <host.mjs> (or --engine-bundle [<host.mjs>], default entry',
     'tools/wx-build/engine-entry.mjs) statically bundles the ESM module',
     'graph into the audit-engine subpackage root at audit-engine/game.js as',
     'a CommonJS-compatible ES2018 script (zero third-party deps; ??,',
@@ -3157,7 +3223,7 @@ export function usageText() {
     'lowered, the output is re-parsed as ES2018, pure re-export barrels are',
     'pruned to the used names and cyclic ESM bindings are applied lazily).',
     'The bundle attaches its export namespace at global slot',
-    '__AUDIT_WX_AIR_ENGINE__ (GameGlobal/globalThis) so the tiny',
+    '__AUDIT_WX_AIR_ENGINE__ (GameGlobal) so the tiny',
     'main-package launcher can reach createWxEntry/createWxAirBoot without',
     'any require across subpackages. Missing engine entry/imports, non-',
     'relative imports, dynamic import()/import.meta and unsupported',
@@ -3182,14 +3248,17 @@ export function usageText() {
     'Subpackage games/<id>/game.js exports a thin AIR1 factory',
     '(gameId/root/engine/createEntry/loadSubpackage/boot/createGame) that',
     'resolves the engine from the global slot lazily and never requires',
-    'across subpackages. Without an engine bundle the launcher keeps the',
-    'M288 probe-only path.',
+    'across subpackages. The engine bundle + audit-wasm subpackage are the',
+    'default for every build; only the explicit --probe-only evidence/test',
+    'build emits the probe-only launcher and stub factory (M288 probe lines',
+    'still run inside the default launcher for L3 evidence).',
     'Output layout (default out/wx-build/, gitignored; Phase E M1491):',
     '  game.json / project.config.json / game.js (tiny main package launcher) +',
     '  wx-build.marker.json (marks a directory as a wx-build output)',
-    '  audit-engine/game.js (only with --engine-entry/--engine-bundle; shared',
-    '  AIR1 engine bundle, auto-executed on wx.loadSubpackage)',
-    '  audit-wasm/audit_core.wasm + audit-wasm/audit_core.wasm.br',
+    '  audit-engine/game.js (default real build; shared AIR1 engine bundle,',
+    '  auto-executed on wx.loadSubpackage; absent only with --probe-only)',
+    '  audit-wasm/audit_core.wasm + audit-wasm/audit_core.wasm.br (default real',
+    '  build; probe-only stages the pair only on explicit canonical core request)',
     '  (+ audit-wasm/game.js marker; the only allowed wasm paths, never main)',
     '  games/<id>/package.bin (AIR1 bytes, uncompressed) + games/<id>/game.js +',
     '  games/<id>/template.html (baked AIR1 HTML document; synthetic default or',
@@ -3243,8 +3312,7 @@ export function runCli(argv, io = {}) {
       synthetic: opts.synthetic,
       gameId: opts.gameId,
       appId: opts.appId,
-      wasmSource: opts.wasmSource,
-      wasmUrl: opts.wasmUrl,
+      probeOnly: opts.probeOnly === true ? true : undefined,
       wasmSources: opts.wasmSources.length ? opts.wasmSources : undefined,
       wasmUrls: opts.wasmUrls.length ? opts.wasmUrls : undefined,
       fontSource: opts.fontSource,
@@ -3264,6 +3332,7 @@ export function runCli(argv, io = {}) {
       runGate: !opts.noGate,
     });
     stdout.write(`[wx-build] wrote ${buildInfo.files.length} file(s) to ${buildInfo.outDir}\n`);
+    stdout.write(`  build mode: ${buildInfo.buildMode}${buildInfo.probeOnly ? ' (explicit evidence/test probe-only build: no engine bundle)' : ' (engine bundle + canonical core)'}\n`);
     for (const f of buildInfo.air1) {
       stdout.write(`  air1 ${f.gameId}: ${f.bytes} B -> ${f.relPath} (source: ${f.source})\n`);
     }

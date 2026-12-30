@@ -1,12 +1,14 @@
-// M468 -> M1491 Phase E cutover: launcher L3 probe wiring on the AIR1 stack.
+// M468 -> M1491 Phase E cutover (M341: probe-only retired as production default):
 // The M468 mount probe (mountPipeline.createWxMountPipeline in the main-package
 // launcher) was retired with the mountPipeline chain. The generated launcher
-// now wires: audit-engine subpackage (auto-executed bundle attaches the global
-// slot) -> audit-wasm subpackage (canonical audit wasm paths) -> AIR1 zero-
-// template boot prewarm -> game subpackages -> AIR1 bootGame (baked
-// template.html + packaged font) -> legacy [audit-wx-build] probe lines.
-// Failures stay fail-closed (structured [audit-wx-engine] error line, never a
-// forged ok) and never block the legacy probe lines that follow.
+// of the default real build (engine bundle + canonical core) wires:
+// audit-engine subpackage (auto-executed bundle attaches the global slot) ->
+// audit-wasm subpackage (canonical audit wasm paths) -> AIR1 zero-template boot
+// prewarm -> game subpackages -> AIR1 bootGame (baked template.html + packaged
+// font) -> legacy [audit-wx-build] probe lines. Explicit --probe-only
+// evidence/test builds emit the probe-only launcher (stub factory, no engine
+// boot wiring). Failures stay fail-closed (structured [audit-wx-engine] error
+// line, never a forged ok) and never block the legacy probe lines that follow.
 // Pure Node (L1-static-file-bytes-only / L1-static-host-shim); no Chrome, no
 // WeChat DevTools.
 import test from 'node:test';
@@ -130,6 +132,7 @@ async function runLauncher({
     exports: {},
     wx,
     WXWebAssembly: wx.WXWebAssembly,
+    GameGlobal: {},
   };
   const ctx = vm.createContext(sandbox, { codeGeneration: { strings: false, wasm: true } });
   vm.runInContext(launcherSrc, ctx, { filename: 'game.js' });
@@ -151,7 +154,7 @@ async function runLauncher({
           vm.runInContext(engineGlobal, ctx, { filename: 'audit-engine/game.js' });
           engineLoaded = true;
         } else if (engineGlobal !== undefined && engineGlobal !== null) {
-          sandbox[ENGINE_BUNDLE_GLOBAL_KEY] = engineGlobal;
+          sandbox.GameGlobal[ENGINE_BUNDLE_GLOBAL_KEY] = engineGlobal;
           engineLoaded = true;
         }
       }
@@ -183,8 +186,8 @@ function looseFiles() {
   const files = new Map();
   files.set('games/audit-smoke/package.bin', new Uint8Array(buildMinimalAir1BytesForTest()));
   files.set('games/audit-smoke/template.html', new TextEncoder().encode('<html><body><div id="x">L3</div></body></html>'));
-  files.set('audit-wasm/audit_layout_kernel.wasm', new Uint8Array([0, 0x61, 0x73, 0x6d]));
-  files.set('audit-wasm/audit_font_shaper.wasm', new Uint8Array([0, 0x61, 0x73, 0x6d]));
+  files.set('audit-wasm/audit_core.wasm', new Uint8Array([0, 0x61, 0x73, 0x6d]));
+  files.set('audit-wasm/audit_core.wasm.br', new Uint8Array([0, 0x61, 0x73, 0x6d]));
   files.set('fonts/minimal.ttf', new Uint8Array([0, 1, 0, 0]));
   return files;
 }
@@ -192,7 +195,7 @@ function looseFiles() {
 // ---------------------------------------------------------------------------
 // 1. Static launcher wiring
 // ---------------------------------------------------------------------------
-test('M1491 launcher hygiene: ES5/ES2018/scan clean; AIR1 wiring only with engine bundle; no-engine stays M288 probe-only', () => {
+test('M1491/M341 launcher hygiene: ES5/ES2018/scan clean, no globalThis/WebAssembly fallback; engine wiring only with engine bundle, probe-only plan stays probe-only', () => {
   const withEngine = launcherGameJs(loosePlan());
   parseScriptKinds(withEngine, 'engine launcher');
   assert.ok(withEngine.includes('audit-engine'));
@@ -202,6 +205,8 @@ test('M1491 launcher hygiene: ES5/ES2018/scan clean; AIR1 wiring only with engin
   assert.ok(withEngine.includes('createWxEntry'));
   assert.ok(withEngine.includes('air boot ok'));
   assert.ok(withEngine.includes('air boot failed'));
+  assert.equal(withEngine.includes('globalThis'), false, 'engine launcher must not reference ES2020 globalThis');
+  assert.equal(/\bWebAssembly\b/.test(withEngine), false, 'engine launcher probe must use WXWebAssembly only');
   for (const forbidden of ['require(', 'shared/audit-engine.js', 'mountPipeline', 'mount game=', 'mount failed', 'syncMs=', 'frameMsStatus', 'kernelEmptyStepMs']) {
     assert.equal(withEngine.includes(forbidden), false, `engine launcher must not contain legacy token ${forbidden}`);
   }
@@ -209,6 +214,7 @@ test('M1491 launcher hygiene: ES5/ES2018/scan clean; AIR1 wiring only with engin
   const noEnginePlan = { templates: [{ gameId: 'audit-smoke' }], wasmUrls: [], fontPath: null };
   const noEngine = launcherGameJs(noEnginePlan);
   parseScriptKinds(noEngine, 'no-engine launcher');
+  assert.equal(noEngine.includes('globalThis'), false, 'probe-only launcher must not reference ES2020 globalThis');
   for (const forbidden of ['audit-engine', 'audit-wasm', ENGINE_BUNDLE_GLOBAL_KEY, 'bootWxAuditEngine', 'createWxEntry', 'air boot', 'require(', 'mountPipeline']) {
     assert.equal(noEngine.includes(forbidden), false, `no-engine launcher must stay probe-only (found ${forbidden})`);
   }
@@ -267,7 +273,7 @@ test('M1491 real default bundle launcher: prewarm ok, game subpackage loads, AIR
         && logs.some((l) => l.text.includes('probe canvas2d')),
     });
     const { logs, text, state, sandbox } = harness;
-    assert.equal(sandbox[ENGINE_BUNDLE_GLOBAL_KEY], sandbox.module.exports);
+    assert.equal(sandbox.GameGlobal[ENGINE_BUNDLE_GLOBAL_KEY], sandbox.module.exports);
     assert.deepEqual(state.loaded.slice(0, 3), ['audit-engine', 'audit-wasm', 'audit-smoke']);
     assert.equal(text.includes('boot prewarm failed'), false);
     assert.ok(logs.some((l) => BOOT_OK_RE.test(l.text)), `prewarm ok line missing: ${text}`);
@@ -392,16 +398,18 @@ test('M1491 launcher: game subpackage load failure after prewarm ok logs structu
   assert.equal(harness.text.includes('boot prewarm failed'), false);
 });
 
-test('M1491 no-engine build launcher: probe-only flow unchanged (loadSubpackage + air1/wasm/font/canvas2d probes, no AIR1 lines)', async () => {
+test('M1491/M341 no-engine explicit probe-only build launcher: probe-only flow unchanged (loadSubpackage + air1/wasm/font/canvas2d probes, no AIR1 lines)', async () => {
   await withTempDir('audit-wx-air-l3-noengine-', async (tmp) => {
     const built = buildWxPackage({
       cwd: tmp,
       synthetic: true,
       gameId: 'audit-smoke',
       outDir: 'out/noengine',
-      stageAuditWasm: false,
+      probeOnly: true,
     });
     assert.equal(built.gate.pass, true);
+    assert.equal(built.buildInfo.buildMode, 'probe-only');
+    assert.equal(built.buildInfo.probeOnly, true);
     assert.equal(built.buildInfo.engineBundle, undefined);
     const outDir = built.outDir;
     const launcherSrc = fs.readFileSync(path.join(outDir, 'game.js'), 'utf8');
