@@ -15,6 +15,11 @@
 // render-plan pseudo-element slice (node kind 2 ::before/::after, item
 // words 68/69, role 8, feature codes 25..28; render stays 55 `air_render_*`
 // under `abi-v3`): no export drift (175 / 172 / ABI 3 / 0x1ffe).
+// M267 rebuilt all three profiles deterministically against the M262
+// render-plan S2a kernel (mirror reattach contract, halo semantics and
+// feature-gated cfg(abi-v2) clip-shape attachment to pseudo/text/descendant
+// items via WalkCtx.inherited_clip_shape; render stays 55 `air_render_*`
+// under `abi-v3`): no export drift (175 / 172 / ABI 3 / 0x1ffe).
 //
 // `tools/air-core-gate/core-gate.mjs` and `src/air-kernel-core/core-loader.mjs`
 // pin the same 175-export v3 surface, so the real-artifact gate evaluations

@@ -20,11 +20,14 @@
 //   (v1 stays 112 exports / abi 1 / 0x7e), by M257 against the
 //   M252 style kernel (content/counter resolution + always-on validation;
 //   the default-off `content-info` feature adds no exports to the core,
-//   style still 15 `air_style_*`), and by M261 against the M258
+//   style still 15 `air_style_*`), by M261 against the M258
 //   render-plan pseudo-element slice (node kind 2 ::before/::after, item
 //   words 68/69, role 8, feature codes 25..28; render still 43
-//   `air_render_*` — size/sha are provenance in README/ABI/manifest, not
-//   pinned here).
+//   `air_render_*`), and by M267 against the M262 render-plan S2a kernel
+//   (mirror reattach contract, halo semantics and feature-gated cfg(abi-v2)
+//   clip-shape attachment to pseudo/text/descendant items via
+//   WalkCtx.inherited_clip_shape; render still 43 `air_render_*` —
+//   size/sha are provenance in README/ABI/manifest, not pinned here).
 //
 // The static pass proves the byte-level structure (magic/version, zero
 // imports, single memory32, exact 112-export pin, section order / index
