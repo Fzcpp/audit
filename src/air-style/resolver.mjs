@@ -6913,6 +6913,11 @@ export class StyleResolver {
   constructor(options = {}) {
     this._defaultFontSize = typeof options.defaultFontSize === 'number' && options.defaultFontSize > 0 ? options.defaultFontSize : 16;
     this._uaDefaults = options.uaDefaults !== false;
+    // M477: optional injected selector parser (kernel selector-parse parser or
+    // a JS parser facade). `null` keeps the oracle `parseSelectorList` path.
+    this._selectorParser = normalizeSelectorParser(options.selectorParser);
+    this._selectorParserCache = new Map();
+    this._ruleSources = null;
     this._rules = [];
     this._pseudoRules = [];
     this._ruleIndex = null;
@@ -7002,6 +7007,39 @@ export class StyleResolver {
   }
 
   /**
+   * M477: inject the selector parser used by `setRules` for string rule
+   * selectors (the kernel selector-parse parser or a JS parser facade).
+   * `null` restores the default JS oracle `parseSelectorList` path. When a
+   * rule set is already installed it is re-parsed with the new parser so the
+   * cascade sees the injected ASTs immediately.
+   * @param {object|null} parser object exposing `parseSelectorList(text)`
+   */
+  setSelectorParser(parser) {
+    const normalized = normalizeSelectorParser(parser);
+    if (normalized === this._selectorParser) return this;
+    this._selectorParser = normalized;
+    this._selectorParserCache = new Map();
+    if (this._ruleSources !== null) this.setRules(this._ruleSources);
+    return this;
+  }
+
+  /** M477: the injected selector parser (`null` when the JS oracle is used). */
+  get selectorParser() {
+    return this._selectorParser;
+  }
+
+  _parseSelectorListCached(text) {
+    const parser = this._selectorParser;
+    if (parser === null) return parseSelectorListCached(text);
+    const cache = this._selectorParserCache;
+    if (cache.has(text)) return cache.get(text);
+    const ast = deepFreezeSelectorAst(parser.parseSelectorList(text));
+    if (cache.size >= 500) cache.clear();
+    cache.set(text, ast);
+    return ast;
+  }
+
+  /**
    * Replace the rule set. Selector lists are split into element selectors and
    * pseudo-element selectors (`::before`, `::after`, legacy `:before`, ...);
    * pseudo-element rules are captured in a side table and never cause the
@@ -7015,7 +7053,7 @@ export class StyleResolver {
     for (let i = 0; i < rules.length; i++) {
       const rule = rules[i];
       if (!rule || typeof rule !== 'object') throw new TypeError('each rule must be an object');
-      const ast = typeof rule.selector === 'string' ? parseSelectorListCached(rule.selector) : rule.selector;
+      const ast = typeof rule.selector === 'string' ? this._parseSelectorListCached(rule.selector) : rule.selector;
       const declarations = normalizeDeclarations(rule.declarations);
       const order = typeof rule.order === 'number' ? rule.order : i;
       const media = rule.media === undefined ? null : rule.media;
@@ -7116,6 +7154,7 @@ export class StyleResolver {
     for (const rule of pseudoParsed) trackMedia(rule.media);
     this._objectMediaFp = this._computeObjectMediaFp();
     this._bumpGeneration();
+    this._ruleSources = rules.slice();
     return this;
   }
 
@@ -8838,6 +8877,22 @@ function parseSelectorListCached(text) {
   if (selectorAstCache.size >= 500) selectorAstCache.clear();
   selectorAstCache.set(text, ast);
   return ast;
+}
+function normalizeSelectorParser(parser) {
+  if (parser === undefined || parser === null) return null;
+  if (typeof parser !== 'object' && typeof parser !== 'function') {
+    throw new TypeError('StyleResolver: selectorParser must expose parseSelectorList(text)');
+  }
+  let parseFn;
+  try {
+    parseFn = parser.parseSelectorList;
+  } catch {
+    parseFn = undefined;
+  }
+  if (typeof parseFn !== 'function') {
+    throw new TypeError('StyleResolver: selectorParser must expose parseSelectorList(text)');
+  }
+  return parser;
 }
 
 function isAncestorOf(maybeAncestor, node) {

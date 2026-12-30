@@ -73,7 +73,9 @@ import {
   SELECTOR_KERNEL_FUNCTION_EXPORTS,
   SelectorError,
   SelectorKernelError,
+  createSelectorKernelParser,
   createSelectorParser as createSelectorKernelFacade,
+  hasSelectorKernelExports,
   parseSelectorList as parseSelectorListOracle,
 } from './selector.mjs';
 
@@ -925,9 +927,17 @@ function resolveMemoryBinding(optionEntries, exportsObj, candidates) {
 // ---------------------------------------------------------------------------
 
 function detectSelectorSurface(exportsObj, memory) {
+  // M477: explicit feature detection via hasSelectorKernelExports; a full
+  // surface goes through createSelectorKernelParser, everything else keeps
+  // the JS oracle fallback. The facade supplies the missing-export
+  // diagnostics and still fails closed on a throwing export getter.
   let parser;
   try {
-    parser = createSelectorKernelFacade({ exports: exportsObj, memory });
+    if (hasSelectorKernelExports(exportsObj)) {
+      parser = createSelectorKernelParser({ exports: exportsObj, memory });
+    } else {
+      parser = createSelectorKernelFacade({ exports: exportsObj, memory });
+    }
   } catch (error) {
     if (error instanceof SelectorKernelError) {
       if (error.code === SELECTOR_KERNEL_ERROR.ABI_VERSION_MISMATCH) {
@@ -970,6 +980,42 @@ function detectSelectorSurface(exportsObj, memory) {
     return { available: true, parser, abiVersion: parser.abiVersion, missing: Object.freeze([]) };
   }
   return { available: false, parser: null, abiVersion: null, missing: parser.missing };
+}
+
+/**
+ * Resolve the M402 kernel selector parser for a unified-core handle
+ * (`{ exports, memory }`) or raw wasm exports table so hosts can inject it
+ * into the JS `StyleResolver` (M477). Returns the kernel parser when the
+ * binding advertises all 8 `air_style_selector_*` exports with selector ABI
+ * 1; returns null when the selector-parse surface is absent (partial
+ * surfaces included) so the JS oracle fallback stays in effect. A complete
+ * surface with a wrong selector ABI version or a throwing probe fails closed
+ * with `StyleCoreAdapterError` (same mapping as `createStyleCoreAdapter`).
+ *
+ * @param {object|null|undefined} source core handle, adapter, or raw exports
+ * @returns {object|null} frozen kernel parser or null
+ */
+export function resolveStyleCoreSelectorParser(source) {
+  if (!isObjectLike(source)) return null;
+  let exportsObj = null;
+  const exportsRes = readProp(source, 'exports');
+  if (exportsRes.ok && isObjectLike(exportsRes.value)) {
+    exportsObj = exportsRes.value;
+  } else if (hasSelectorKernelExports(source)) {
+    exportsObj = source;
+  } else {
+    return null;
+  }
+  if (!hasSelectorKernelExports(exportsObj)) return null;
+  let memory;
+  const memRes = readProp(source, 'memory');
+  if (memRes.ok && memRes.value !== undefined) memory = memRes.value;
+  if (memory === undefined) {
+    const exportsMemRes = readProp(exportsObj, 'memory');
+    if (exportsMemRes.ok) memory = exportsMemRes.value;
+  }
+  const surface = detectSelectorSurface(exportsObj, memory);
+  return surface.available ? surface.parser : null;
 }
 
 function buildAdapterFromClassification(classified) {
