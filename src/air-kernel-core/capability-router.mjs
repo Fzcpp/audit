@@ -151,15 +151,6 @@ export const CORE_NAMESPACE_PREFIX_V3 = Object.freeze({
   arena: 'air_arena_',
 });
 
-// M289: optional additive namespace exports enabled with core `abi-v3`
-// (`audit-style-kernel/content-info`): the 3 style content-info exports
-// (`SCT1` table accessors) are all-or-nothing and never required. The
-// required v3 namespace tables (`CORE_NAMESPACE_EXPORTS_V3`) stay 17 style
-// exports so routing and handoff surfaces are unchanged.
-export const CORE_OPTIONAL_NAMESPACE_EXPORTS_V3 = Object.freeze({
-  style: Object.freeze(['air_style_content_count', 'air_style_content_len', 'air_style_content_ptr']),
-});
-
 export const CORE_CAPABILITY_PROFILES = Object.freeze({
   1: Object.freeze({
     abi: 1,
@@ -184,7 +175,6 @@ export const CORE_CAPABILITY_PROFILES = Object.freeze({
     namespaceCap: CORE_NAMESPACE_CAP_V3,
     namespaces: CORE_NAMESPACES_V3,
     namespacePrefix: CORE_NAMESPACE_PREFIX_V3,
-    optionalNamespaceExports: CORE_OPTIONAL_NAMESPACE_EXPORTS_V3,
   }),
 });
 

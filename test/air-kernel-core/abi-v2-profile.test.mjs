@@ -23,16 +23,13 @@ import {
   CORE_FUNCTION_EXPORTS,
   CORE_FUNCTION_EXPORTS_V2,
   CORE_FUNCTION_EXPORTS_V3,
-  CORE_FUNCTION_EXPORTS_V3_WITH_OPTIONAL,
   CORE_FUNCTION_EXPORT_COUNT,
   CORE_FUNCTION_EXPORT_COUNT_V2,
   CORE_FUNCTION_EXPORT_COUNT_V3,
-  CORE_FUNCTION_EXPORT_COUNT_V3_WITH_OPTIONAL,
   CORE_NAMESPACE_CAPABILITY_V2,
   CORE_NAMESPACE_CAPABILITY_V3,
   CORE_NAMESPACE_EXPORTS_V2,
   CORE_NAMESPACE_EXPORTS_V3,
-  CORE_OPTIONAL_FUNCTION_EXPORTS_V3,
   CORE_REQUIRED_EXPORTS_V2,
   CORE_REQUIRED_EXPORTS_V3,
   CORE_STYLE_CONTENT_INFO_EXPORTS,
@@ -62,7 +59,6 @@ import {
   CORE_NAMESPACE_PREFIX,
   CORE_NAMESPACE_PREFIX_V2,
   CORE_NAMESPACE_PREFIX_V3,
-  CORE_OPTIONAL_NAMESPACE_EXPORTS_V3,
   CapabilityRouterError,
   canUseCore,
   capabilityForNamespace,
@@ -85,7 +81,7 @@ import {
   CORE_NAMESPACE_ABI_EXPORT_V3,
   CORE_NAMESPACE_SESSION_V2,
   CORE_NAMESPACE_SESSION_V3,
-  CORE_BOOTSTRAP_OPTIONAL_NAMESPACE_EXPORTS_V3,
+  CORE_BOOTSTRAP_ERROR,
   CoreBootstrapError,
   bootstrapCore,
   resolveBootstrapAbiProfile,
@@ -327,7 +323,7 @@ test('M204 core-loader: v2 export validation and loadCoreWasm(abi: 2) while defa
   );
   assert.throws(
     () => loadCoreWasm({ exports: coreV2.exports, abi: 3 }),
-    (err) => err.code === CORE_LOADER_ERROR.MISSING_EXPORT && err.missing.length === 16,
+    (err) => err.code === CORE_LOADER_ERROR.MISSING_EXPORT && err.missing.length === 19,
   );
   assert.throws(
     () => loadCoreWasm({ exports: coreV2.exports, abi: 4 }),
@@ -637,24 +633,35 @@ function coreV2MinimalOk() {
 }
 
 // ---------------------------------------------------------------------------
-// Core ABI v3 profile (M251): 172 functions / 0x1ffe / arena namespace
+// Core ABI v3 profile (M251/M349): 175 required functions / 0x1ffe / arena
 // ---------------------------------------------------------------------------
 
-test('M251 v3 tables: 172 functions, 0x1ffe known mask, arena namespace at bit 12, v1/v2 unchanged', () => {
+test('M251/M349 v3 tables: 175 required functions (incl. content-info trio), 0x1ffe known mask, arena namespace at bit 12, v1/v2 unchanged', () => {
   assert.equal(CORE_ABI_VERSION_V3, 3);
-  assert.equal(CORE_FUNCTION_EXPORT_COUNT_V3, 172);
-  assert.equal(CORE_FUNCTION_EXPORTS_V3.length, 172);
-  assert.equal(new Set(CORE_FUNCTION_EXPORTS_V3).size, 172);
-  assert.equal(CORE_REQUIRED_EXPORTS_V3.length, 173);
-  assert.equal(CORE_REQUIRED_EXPORTS_V3[172], 'memory');
+  assert.equal(CORE_FUNCTION_EXPORT_COUNT_V3, 175);
+  assert.equal(CORE_FUNCTION_EXPORTS_V3.length, 175);
+  assert.equal(new Set(CORE_FUNCTION_EXPORTS_V3).size, 175);
+  assert.equal(CORE_REQUIRED_EXPORTS_V3.length, 176);
+  assert.equal(CORE_REQUIRED_EXPORTS_V3[175], 'memory');
   for (const name of CORE_FUNCTION_EXPORTS_V2) assert.ok(CORE_FUNCTION_EXPORTS_V3.includes(name), name);
-  assert.equal(CORE_FUNCTION_EXPORTS_V3.length - CORE_FUNCTION_EXPORTS_V2.length, 16);
+  assert.equal(CORE_FUNCTION_EXPORTS_V3.length - CORE_FUNCTION_EXPORTS_V2.length, 19);
+  assert.equal(CORE_STYLE_CONTENT_INFO_EXPORTS.length, 3);
+  assert.deepEqual(CORE_STYLE_CONTENT_INFO_EXPORTS, [
+    'air_style_content_count',
+    'air_style_content_len',
+    'air_style_content_ptr',
+  ]);
+  for (const name of CORE_STYLE_CONTENT_INFO_EXPORTS) {
+    assert.ok(CORE_FUNCTION_EXPORTS_V3.includes(name), `M349: ${name} is a required v3 function export`);
+    assert.ok(CORE_REQUIRED_EXPORTS_V3.includes(name), `M349: ${name} is a required v3 export`);
+    assert.ok(CORE_NAMESPACE_EXPORTS_V3.style.includes(name), `M349: ${name} is in the v3 style namespace`);
+  }
   assert.deepEqual(
     Object.keys(CORE_NAMESPACE_EXPORTS_V3).sort(),
     ['anim', 'arena', 'font', 'hit', 'layout', 'render', 'style', 'svg'],
   );
   assert.equal(CORE_NAMESPACE_EXPORTS_V3.layout.length, 44);
-  assert.equal(CORE_NAMESPACE_EXPORTS_V3.style.length, 17);
+  assert.equal(CORE_NAMESPACE_EXPORTS_V3.style.length, 20);
   assert.equal(CORE_NAMESPACE_EXPORTS_V3.render.length, 55);
   assert.equal(CORE_NAMESPACE_EXPORTS_V3.arena.length, 7);
   assert.equal(CORE_NAMESPACE_EXPORTS_V3.font.length, 15);
@@ -676,7 +683,12 @@ test('M251 v3 tables: 172 functions, 0x1ffe known mask, arena namespace at bit 1
     ],
   );
   assert.equal(CORE_ABI_PROFILES[3].abiVersion, 3);
-  assert.equal(CORE_ABI_PROFILES[3].functionExportCount, 172);
+  assert.equal(CORE_ABI_PROFILES[3].functionExportCount, 175);
+  assert.equal(CORE_ABI_PROFILES[3].functionExportCountWithOptional, 175);
+  assert.equal(CORE_ABI_PROFILES[3].optionalFunctionExportCount, 0);
+  assert.equal(CORE_ABI_PROFILES[3].optionalFunctionExports.length, 0);
+  assert.deepEqual(CORE_ABI_PROFILES[3].functionExportsWithOptional, CORE_FUNCTION_EXPORTS_V3);
+  assert.equal(CORE_ABI_PROFILES[3].requiredExports.length, 176);
   assert.equal(resolveCoreAbiProfile(3), CORE_ABI_PROFILES[3]);
   assert.equal(CORE_ABI_PROFILES[3].wasmRelativePath, 'crates/audit-core/dist-v3/audit_core.wasm');
 
@@ -743,7 +755,7 @@ test('M251 core-loader abi 3: accepts 0x1ffe, rejects bit 12 under abi 2, loads 
   assert.equal(asyncLoaded.capabilities, 0x1ffe);
 
   // abi 2 on v3 exports fails the ABI version probe; abi 3 on v2 exports
-  // fails closed on the 16 missing handoff exports.
+  // fails closed on the 19 missing required exports (incl. the content-info trio).
   assert.throws(
     () => validateCoreExports(coreV3.exports, { abi: 2 }),
     (err) => err instanceof CoreLoaderError
@@ -756,7 +768,7 @@ test('M251 core-loader abi 3: accepts 0x1ffe, rejects bit 12 under abi 2, loads 
     () => validateCoreExports(coreV2.exports, { abi: 3 }),
     (err) => err instanceof CoreLoaderError
       && err.code === CORE_LOADER_ERROR.MISSING_EXPORT
-      && err.missing.length === 16
+      && err.missing.length === 19
       && err.missing.includes('air_arena_segment_desc')
       && err.missing.includes('air_layout_publish_segments')
       && err.missing.includes('air_style_publish_segments')
@@ -958,106 +970,93 @@ test('M251 core-bootstrap abi 3: binds 8 namespaces with arena handoff registry;
 });
 
 // ---------------------------------------------------------------------------
-// Core ABI v3 optional content-info group (M289): all-or-nothing trio
+// Core ABI v3 content-info trio (M349): required part of the v3 surface; the
+// router/bootstrap optional-export tables and optional error codes are gone.
 // ---------------------------------------------------------------------------
 
-test('M289 v3 optional content-info tables: core-loader, router and bootstrap expose the same 3-name group', () => {
-  assert.equal(CORE_OPTIONAL_FUNCTION_EXPORTS_V3.length, 3);
-  assert.deepEqual(
-    [...CORE_OPTIONAL_FUNCTION_EXPORTS_V3].sort(),
-    ['air_style_content_count', 'air_style_content_len', 'air_style_content_ptr'],
-  );
-  assert.deepEqual(CORE_STYLE_CONTENT_INFO_EXPORTS, CORE_OPTIONAL_FUNCTION_EXPORTS_V3);
-  assert.equal(CORE_FUNCTION_EXPORTS_V3_WITH_OPTIONAL.length, 175);
-  assert.equal(CORE_FUNCTION_EXPORT_COUNT_V3_WITH_OPTIONAL, 175);
-  for (const name of CORE_OPTIONAL_FUNCTION_EXPORTS_V3) {
-    assert.ok(CORE_FUNCTION_EXPORTS_V3_WITH_OPTIONAL.includes(name));
-    assert.equal(CORE_FUNCTION_EXPORTS_V3.includes(name), false, 'optional trio is not part of the required table');
-    assert.equal(CORE_NAMESPACE_EXPORTS_V3.style.includes(name), false);
+test('M349 v3 required content-info tables: core-loader profile carries no optional group; router and bootstrap expose no optional tables', () => {
+  assert.equal(CORE_STYLE_CONTENT_INFO_EXPORTS.length, 3);
+  assert.deepEqual(CORE_STYLE_CONTENT_INFO_EXPORTS, [
+    'air_style_content_count',
+    'air_style_content_len',
+    'air_style_content_ptr',
+  ]);
+  assert.equal(CORE_FUNCTION_EXPORT_COUNT_V3, CORE_FUNCTION_EXPORT_COUNT_V2 + 19);
+  for (const ns of ['layout', 'style', 'render', 'font']) {
+    assert.equal(CORE_NAMESPACE_CAPABILITY_V3[ns], CORE_NAMESPACE_CAPABILITY_V2[ns]);
   }
-  assert.equal(CORE_FUNCTION_EXPORTS_V3_WITH_OPTIONAL.length - CORE_FUNCTION_EXPORTS_V3.length, 3);
-  assert.equal(CORE_ABI_PROFILES[3].functionExportCount, 172);
-  assert.equal(CORE_ABI_PROFILES[3].optionalFunctionExportCount, 3);
-  assert.equal(CORE_ABI_PROFILES[3].functionExportCountWithOptional, 175);
-  assert.equal(CORE_ABI_PROFILES[3].optionalFunctionExports, CORE_OPTIONAL_FUNCTION_EXPORTS_V3);
-  assert.deepEqual(CORE_ABI_PROFILES[3].functionExportsWithOptional, CORE_FUNCTION_EXPORTS_V3_WITH_OPTIONAL);
-  assert.equal(CORE_ABI_PROFILES[1].optionalFunctionExports.length, 0);
-  assert.equal(CORE_ABI_PROFILES[2].optionalFunctionExports.length, 0);
-
-  assert.deepEqual(CORE_OPTIONAL_NAMESPACE_EXPORTS_V3.style, CORE_OPTIONAL_FUNCTION_EXPORTS_V3);
-  assert.deepEqual(CORE_CAPABILITY_PROFILES[3].optionalNamespaceExports.style, CORE_OPTIONAL_FUNCTION_EXPORTS_V3);
-  assert.deepEqual(CORE_BOOTSTRAP_OPTIONAL_NAMESPACE_EXPORTS_V3.style, CORE_OPTIONAL_FUNCTION_EXPORTS_V3);
-  assert.deepEqual(CORE_BOOTSTRAP_ABI_PROFILES[3].optionalNamespaceExports.style, CORE_OPTIONAL_FUNCTION_EXPORTS_V3);
+  for (const name of CORE_STYLE_CONTENT_INFO_EXPORTS) {
+    assert.ok(CORE_NAMESPACE_EXPORTS_V3.style.includes(name));
+    assert.equal(CORE_NAMESPACE_EXPORTS_V2.style.includes(name), false);
+  }
+  const v3 = validateCoreExports(buildCoreExports({ abi: 3, mask: 0x1ffe }).exports, { abi: 3 });
+  assert.equal(v3.capabilities, 0x1ffe);
 });
 
-test('M289 core-loader v3: 178-export core with full content-info trio loads; partial or non-callable trio fails closed', () => {
-  const base = buildCoreExports({ abi: 3, mask: 0x1ffe });
-  assert.equal(validateCoreExports(base.exports, { abi: 3 }).capabilities, 0x1ffe);
-
-  const withContent = { ...base.exports };
-  for (const name of CORE_OPTIONAL_FUNCTION_EXPORTS_V3) withContent[name] = () => 0;
-  const loaded = validateCoreExports(withContent, { abi: 3 });
-  assert.equal(loaded.exports, withContent);
-  const asyncLoaded = validateCoreExports(withContent, { abi: 3 });
-  assert.equal(asyncLoaded.capabilities, 0x1ffe);
-
-  // Partial trio (1 or 2 present) fails closed with the dedicated code.
-  for (const keep of [1, 2]) {
-    const partial = { ...base.exports };
-    for (const name of CORE_OPTIONAL_FUNCTION_EXPORTS_V3.slice(0, keep)) partial[name] = () => 0;
+test('M349 core-loader v3: missing required content-info trio fails closed', () => {
+  const base = { exports: buildCoreExports({ abi: 3, mask: 0x1ffe }).exports, memory: new WebAssembly.Memory({ initial: 1 }), capabilities: 0x1ffe };
+  for (let keep = 0; keep < CORE_STYLE_CONTENT_INFO_EXPORTS.length; keep++) {
+    const stripped = { ...base.exports };
+    for (const name of CORE_STYLE_CONTENT_INFO_EXPORTS.slice(keep)) delete stripped[name];
     assert.throws(
-      () => validateCoreExports(partial, { abi: 3 }),
+      () => validateCoreExports(stripped, { abi: 3 }),
       (err) => err instanceof CoreLoaderError
-        && err.code === CORE_LOADER_ERROR.OPTIONAL_EXPORT_GROUP
-        && err.missing.length === 3 - keep,
+        && err.code === CORE_LOADER_ERROR.MISSING_EXPORT
+        && err.missing.length === CORE_STYLE_CONTENT_INFO_EXPORTS.length - keep
+        && err.missing.every((name) => CORE_STYLE_CONTENT_INFO_EXPORTS.slice(keep).includes(name)),
     );
   }
 
-  // A present non-function optional export fails closed.
-  const wrongKind = { ...withContent, air_style_content_ptr: 0 };
-  assert.throws(
-    () => validateCoreExports(wrongKind, { abi: 3 }),
-    (err) => err instanceof CoreLoaderError && err.code === CORE_LOADER_ERROR.INVALID_EXPORT_TYPE,
-  );
+  // A non-callable required content-info export fails closed as wrong type.
+  for (const name of CORE_STYLE_CONTENT_INFO_EXPORTS) {
+    const wrongKind = { ...base.exports, [name]: 0 };
+    assert.throws(
+      () => validateCoreExports(wrongKind, { abi: 3 }),
+      (err) => err instanceof CoreLoaderError
+        && err.code === CORE_LOADER_ERROR.INVALID_EXPORT_TYPE
+        && err.invalid.some((item) => item.name === name),
+    );
+  }
 
-  // Base 172-function core (trio absent) stays valid; lower profiles ignore
-  // the group (required tables are unchanged).
-  assert.equal(validateCoreExports(base.exports, { abi: 3 }).capabilities, 0x1ffe);
+  // Lower profiles ignore the trio (v2 required tables are unchanged).
+  const coreV2 = buildCoreExports({ abi: 2, mask: 0xffe });
+  assert.equal(validateCoreExports(coreV2.exports, { abi: 2 }).capabilities, 0xffe);
 });
 
-test('M289 core-bootstrap v3: full content-info trio joins the style view; partial trio fails closed', () => {
+test('M349 core-bootstrap v3: required content-info trio is part of the style view/binding; absent trio fails closed', () => {
   const base = buildCoreExports({ abi: 3, mask: 0x1ffe });
-  const withContent = { ...base.exports };
-  for (const name of CORE_OPTIONAL_FUNCTION_EXPORTS_V3) withContent[name] = () => 0;
-  const core = { exports: withContent, memory: base.memory, capabilities: 0x1ffe };
-
-  const boot = bootstrapCore(core, { abi: 3 });
+  const boot = bootstrapCore(base, { abi: 3 });
   const styleView = boot.namespaces.style.exports;
-  for (const name of CORE_OPTIONAL_FUNCTION_EXPORTS_V3) {
-    assert.equal(typeof styleView[name], 'function', `style view exposes ${name}`);
-    assert.equal(styleView[name], withContent[name]);
-    assert.equal(boot.bindings.style.exports[name], withContent[name]);
+  for (const name of CORE_STYLE_CONTENT_INFO_EXPORTS) {
+    assert.equal(typeof styleView[name], 'function');
+    assert.equal(styleView[name], base.exports[name]);
+    assert.equal(boot.bindings.style.exports[name], base.exports[name]);
   }
   assert.equal(styleView.air_style_content_count(), 0);
-  // Required namespace export list stays 17 (optional trio is additive).
-  assert.equal(boot.namespaces.style.requiredExports.length, 17);
-  assert.equal(boot.namespaces.style.requiredExports.includes('air_style_content_count'), false);
+  assert.equal(boot.namespaces.style.requiredExports.length, 20);
+  assert.ok(boot.namespaces.style.requiredExports.includes('air_style_content_count'));
 
-  // Partial trio in the raw core fails closed in the style namespace.
-  const partialExports = { ...base.exports, air_style_content_count: () => 0 };
-  const partialCore = { exports: partialExports, memory: base.memory, capabilities: 0x1ffe };
-  assert.throws(
-    () => bootstrapCore(partialCore, { abi: 3 }),
-    (err) => err instanceof CoreBootstrapError
-      && err.code === 'CORE_BOOTSTRAP_OPTIONAL_EXPORTS_PARTIAL'
-      && err.namespace === 'style'
-      && err.missing.length === 2,
-  );
+  // Absent or partial trio in the raw core fails closed on the style namespace.
+  for (const missingNames of [
+    ['air_style_content_count'],
+    ['air_style_content_len', 'air_style_content_ptr'],
+    [...CORE_STYLE_CONTENT_INFO_EXPORTS],
+  ]) {
+    const stripped = { ...base.exports };
+    for (const name of missingNames) delete stripped[name];
+    assert.throws(
+      () => bootstrapCore({ exports: stripped, memory: base.memory, capabilities: 0x1ffe }, { abi: 3 }),
+      (err) => err instanceof CoreBootstrapError
+        && err.code === CORE_BOOTSTRAP_ERROR.NAMESPACE_EXPORTS_MISSING
+        && err.namespace === 'style'
+        && missingNames.every((name) => err.missing.includes(name)),
+    );
+  }
 
-  // Base 175-export core (trio absent): view keeps only the 17 required
-  // style exports.
-  const baseBoot = bootstrapCore(base, { abi: 3 });
-  for (const name of CORE_OPTIONAL_FUNCTION_EXPORTS_V3) {
-    assert.equal(name in baseBoot.namespaces.style.exports, false);
+  // Base v1/v2 cores keep their 17-export style namespace (trio absent).
+  const bootV2 = bootstrapCore(buildCoreExports({ abi: 2, mask: 0xffe }), { abi: 2 });
+  assert.equal(bootV2.namespaces.style.requiredExports.length, CORE_NAMESPACE_EXPORTS_V2.style.length);
+  for (const name of CORE_STYLE_CONTENT_INFO_EXPORTS) {
+    assert.equal(bootV2.namespaces.style.requiredExports.includes(name), false);
   }
 });
