@@ -111,6 +111,16 @@
  * `air_layout_set_side_tables` path stays the documented path without a
  * handoff option.
  *
+ * M401 text-layout-v1 (TEXT-1 adapter): `engine.getTextLayoutCapabilities()`
+ * feature-detects the 5 additive `air_layout_text_*` exports on the resolved
+ * layout wasm (`crates/audit-layout-kernel`, default-off Cargo feature
+ * `text-layout-v1 = ["abi-v2"]`, standalone-only — not in core_embed; the
+ * committed 34-export dist reports `available: false`), and
+ * `engine.createTextLayoutKernel({ fontAssetBytes, ... })` builds a kernel
+ * facade over the same wasm exports/memory via `createTextLayoutKernel` from
+ * `src/air-font/text-layout.mjs`. The JS text-layout oracle path stays the
+ * default; kernel use is opt-in per facade.
+ *
  * Pure JS + WebAssembly only: no Node built-ins, no host DOM globals, no
  * TextEncoder/TextDecoder, no dynamic code generation, LF endings.
  */
@@ -157,6 +167,11 @@ import {
   decodeFontAsset,
   encodeFontAsset,
 } from '../air-font/font-asset.mjs';
+import {
+  TEXT_LAYOUT_KERNEL_ABI,
+  createTextLayoutKernel as createTextLayoutKernelAdapter,
+  detectTextLayoutKernel,
+} from '../air-font/text-layout.mjs';
 
 export const RUST_LAYOUT_SOURCE = 'wasm';
 export const RUST_LAYOUT_ENGINE_NAME = 'air-layout';
@@ -3981,6 +3996,51 @@ export function createRustLayout(options = {}) {
     return layoutHandoffContract(api);
   }
 
+  // ---- M401: TEXT-1 `text-layout-v1` kernel capability (default-off feature) --
+  // Feature-detect the 5 additive `air_layout_text_*` exports on the resolved
+  // layout wasm binding (standalone-only; not in core_embed). The committed
+  // default dist (34 air_layout_* exports) reports `available: false` with the
+  // 5 missing export names, so hosts can keep the pure-JS text-layout oracle.
+  function getTextLayoutCapabilities() {
+    let binding = wasmBinding;
+    let error = wasmError;
+    if (!binding && !error) {
+      const refreshed = resolveWasmBinding(opts);
+      binding = refreshed.binding;
+      error = refreshed.error;
+    }
+    if (!error && binding && binding.api) {
+      error = binding === wasmBinding ? ensureValidatedBinding() : validateWasmBinding(binding);
+    }
+    const api = binding ? binding.api : null;
+    if (!api || error) {
+      return Object.freeze({
+        available: false,
+        abiVersion: null,
+        missing: TEXT_LAYOUT_KERNEL_ABI.FUNCTIONS.slice(),
+        missingSessionExports: TEXT_LAYOUT_KERNEL_ABI.SESSION_FUNCTIONS.slice(),
+        reason: error ? 'layout-binding-unavailable' : 'wasm-unavailable',
+        error: error ? { code: error.code || 'RUST_LAYOUT_ERROR', message: error.message } : null,
+      });
+    }
+    const detection = detectTextLayoutKernel({ exports: api, memory: api.memory });
+    return Object.freeze({ ...detection, layoutBindingAvailable: true });
+  }
+
+  /**
+   * Create a `text-layout-v1` kernel facade (M401) over this engine's resolved
+   * layout wasm exports/memory. Validates the layout binding first (the same
+   * fail-closed ABI/capability checks as `layoutTree`), then delegates to
+   * `createTextLayoutKernel` from `src/air-font/text-layout.mjs`; pass
+   * `{ fontAssetBytes, fontAssetId?, sessionHandle? }` in `kernelOptions`.
+   * Fails closed with `TextLayoutKernelError` (`MISSING_EXPORTS`) when the
+   * loaded wasm lacks the `text-layout-v1` feature exports.
+   */
+  function createTextLayoutKernel(kernelOptions = {}) {
+    const api = ensureWasm();
+    return createTextLayoutKernelAdapter({ exports: api, memory: api.memory }, kernelOptions);
+  }
+
   /**
    * Publish the session output rows as the 9 ABI v3 layout handoff segments
    * (kinds 3,4,5,6,8,9,10,11,12) through `air_layout_publish_segments` and
@@ -7123,6 +7183,8 @@ export function createRustLayout(options = {}) {
     resetStats,
     dispose,
     getHandoffCapabilities,
+    getTextLayoutCapabilities,
+    createTextLayoutKernel,
     publishSegments,
     segmentId,
     getCapabilities() {
