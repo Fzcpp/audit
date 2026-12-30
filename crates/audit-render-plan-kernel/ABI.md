@@ -64,6 +64,20 @@ item words 70/71 stay as defined (word 70 = M268 text metadata bitfield, word
 71 reserved 0); roles 13/14/15 append to the M268 / M297 roles 9..12 — see
 "ABI v5" at the end of this document.
 
+M346 (2026-12-30) implements the KG-vis visibility slice on every feature
+profile (no export or stride change; 43/46, 52/55, 55/58, 68/71, 73/76 surfaces
+unchanged): StyleRecord v2 word 87 decodes as the `VISIBILITY` enum (0 visible,
+1 hidden, 2 collapse; > 2 fails closed as `FEATURE_UNKNOWN_ENUM` 14; feature
+15 is retired / reserved). A hidden element skips its own paint and the
+paint-only side-row resolutions (gradient, transform, backgroundLayers,
+filters, backdropFilters, images; paint-only SideRef words 112/113/114/119 no
+longer fail closed for a hidden node) while still walking children with the
+hidden element's content clip, accumulated opacity and inherited text-shadow /
+textExtras / clip-shape context. Hidden text nodes and hidden pseudo nodes
+return early before side-ref / run resolution. `display:none` still prunes
+first after decode validation — see "Visibility hidden / collapse (M346
+KG-vis)" at the end of this document.
+
 ## Reference JS parity targets
 
 All parity checks compare against the live JS implementation:
@@ -122,7 +136,9 @@ the plan interns no stops). The parity harness maps a 0-based JS
    - z-index (words 81 kind / 82 i32; kind 0/2 => 0),
    - opacity (words 83 kind / 84 f32; kind 0 => 1),
    - border style (word 86: 0 none, 1 solid, 2 dashed, 3 dotted),
-   - visibility (word 87 must be 0; hidden/collapse is out of slice),
+   - visibility (word 87, `VISIBILITY` enum: 0 visible, 1 hidden, 2 collapse;
+     any non-zero code hides the node's own paint, > 2 fails closed as unknown
+     enum 14 — see "Visibility hidden / collapse (M346 KG-vis)"),
    - paint colors (words 89..92 background, 93..96 color, 97..100 border),
    - corner radii (words 101..104, numeric px).
    Words 120..127 must be 0. Word 108 is the gradient side-ref id (item 2b)
@@ -132,8 +148,12 @@ the plan interns no stops). The parity harness maps a 0-based JS
    feature 2 and 4..12, offending node id) when the node is painted — element
    rows and text-node own style rows alike. `display:none` defers only the
    SideRef check for elements; the other paint-row validations (non-px border
-   width unit 13, unknown enum 14, visibility 15) still fail closed during
-   decode before the subtree is pruned.
+   width unit 13, unknown enum 14) still fail closed during decode before the
+   subtree is pruned. For a visibility-hidden element, paint-only SideRef words
+   112 (filters), 113 (backdropFilters), 114 (backgroundLayers) and 119
+   (images) are skipped instead of failing closed (own paint emits nothing);
+   inherited-context words 109/111/117 and non-paint words 115/116/118 keep
+   failing closed.
 2b. **Legacy single gradient** (`GRAD_REF`, style word 108, `paintBoxSurface`
    legacy `if (!backgroundEmitted)` branch):
    - word 108 = 0 or `0xffffffff` (`AUX_NONE`) => no gradient. Any other value
@@ -354,7 +374,8 @@ Handle table is a thread-local `RefCell<Vec<Option<RenderSession>>>`; handle
   repeating single-item branches are supported under `abi-v2`), 8..12 =
   SideRef words 115..119 (gridTracks, animations, textExtras, tableStyle,
   images; words 112/113/117 are consumed under `abi-v2`), 13 = non-px border
-  width unit, 14 = unknown enum/kind, 15 = visibility hidden/collapse.
+  width unit, 14 = unknown enum/kind, 15 = retired / reserved (`FEATURE_VISIBILITY`;
+  visibility hidden/collapse is decoded, never returned).
   `abi-v2` explicit sub-family codes: 16 = filter/backdropFilter `url()` step
   (`FEATURE_FILTER_URL`), 17 = `drop-shadow()` step
   (`FEATURE_FILTER_DROP_SHADOW`), 18 = non-identity color-matrix / opacity
@@ -661,8 +682,8 @@ slice; they are listed so no caller mistakes the prototype for full parity:
   placeholder text string stay fail-closed or adapter-side, and run / glyph
   level overrides of those channels remain adapter-pre-scan or fail-closed.
 - **Style inputs**: percent/em/rem/etc. border widths (fail closed with
-  feature 13), percentage/raw border radius (numeric px only), `visibility:
-  hidden/collapse` (feature 15), SideRef tables 115, 116, 118 (features
+  feature 13), percentage/raw border radius (numeric px only), SideRef tables
+  115, 116, 118 (features
   8, 9, 11); word 119 keeps feature 12 outside `abi-v5` and is consumed as
   the UST1 images row under `abi-v5` (under `abi-v2` words 108 gradient, 109
   shadow, 110 transform, 111 clipShapes, 112 filters, 113 backdropFilters,
@@ -1444,10 +1465,12 @@ the feature-off artifact stays 43 functions / 46 exports, `abi-v2` 52/55 and
   rules as elements (legacy `set_gradients` / `set_transforms`, or the UST1
   tables under `abi-v2`; shadows, clipShapes, backgroundLayers, filters,
   backdropFilters, textExtras). Error precedence mirrors the element visit:
-  decode -> `display:none` prune -> pseudo subcase flags (25/26/27) ->
-  `side_ref_feature` -> side row resolution (gradient, transform, clip shape,
-  shadow, backgroundLayers, filters, backdropFilters, textExtras) -> opacity
-  < 1 own filter/backdrop group-isolation check (feature 24) -> rect validity
+  decode -> `display:none` prune -> visibility-hidden early return (M346;
+  mirroring JS `visitPseudo`'s early return before the pseudo subcase checks)
+  -> pseudo subcase flags (25/26/27) -> `side_ref_feature` -> side row
+  resolution (gradient, transform, clip shape, shadow, backgroundLayers,
+  filters, backdropFilters, textExtras) -> opacity < 1 own filter/backdrop
+  group-isolation check (feature 24) -> rect validity
   / zero-rect skip -> paint. Visited pseudo nodes therefore validate their
   side rows fail-closed even when their rect is missing or zero-sized, like
   elements.
@@ -2205,8 +2228,10 @@ Under `abi-v4` the walk mirrors JS `visit` / `visitPseudo` M1474 group rules:
   children and pseudo nodes (text nodes skipped), memoized per node, using the
   same resolved trigger predicate (and reads blend rows by node index).
 - `formsGroup = ownBlendGroup || opacityGroup`; `groupEmitted = formsGroup &&
-  rect present && rect.w > 0 && rect.h > 0` (independent of
-  `rectIntersectsClip`; `visibility` is always visible in this slice).
+  visible && rect present && rect.w > 0 && rect.h > 0` (independent of
+  `rectIntersectsClip`; M346: `visible = !style.visibility_hidden`, so a
+  hidden element emits no group boundary and keeps the legacy per-item opacity
+  multiply for its descendants).
 - `opacity = groupEmitted ? 1 : clamp01(ctx.opacity * style.opacity)`;
   `groupOpacity = groupEmitted ? clamp01(ctx.opacity * style.opacity) :
   opacity`. When a group is emitted, all items inside paint at opacity 1 and
@@ -2724,3 +2749,142 @@ committed, no new wasm dist added): 354,910 B, 0 imports, 76 exports (73
 functions), built with `--offline --locked --release
 --target wasm32-unknown-unknown --features abi-v5` from this tree. wasm bytes
 are path / toolchain provenance, not behavior (same caveat as M243/M297).
+
+## Visibility hidden / collapse (M346 KG-vis, default + abi-v2 + abi-v3 + abi-v4 + abi-v5 surface unchanged)
+
+M346 (2026-12-30) replaces the `FEATURE_VISIBILITY` (15) fail-closed reject
+with the JS oracle's `visibility` semantics on every feature profile. No
+export, stride or ABI version changes: the committed feature-off artifact
+stays 43 functions / 46 exports / 0 imports, `abi-v2` 52/55, `abi-v3` 55/58,
+`abi-v4` 68/71, `abi-v5` 73/76.
+
+### Input contract (StyleRecord v2 word 87)
+
+- Word 87 is the computed `VISIBILITY` enum (`src/air-contracts/style-contract.mjs`:
+  0 visible, 1 hidden, 2 collapse). The style resolver inherits visibility into
+  each computed row, so a child row carries word 87 = 1/2 unless an explicit
+  `visibility: visible` row sets 0.
+- Decode: 0/1/2 are accepted and set `DecodedStyle::visibility_hidden =
+  (code != 0)`; any code > 2 fails closed with `STATUS_UNSUPPORTED_FEATURE`
+  feature 14 (`FEATURE_UNKNOWN_ENUM`). Feature 15 (`FEATURE_VISIBILITY`) is
+  retired / reserved and never returned. This strict enum validation is a
+  documented deviation from the JS raw-style fallback (`normalizeStyle` v2
+  path compares `=== VISIBLE`, so any non-zero numeric hides; the kernel
+  rejects > 2 instead).
+- Decode still runs before the `display:none` prune: a `display:none` row with
+  word 87 = 3 fails closed as feature 14; `display:none` with 0/1/2 prunes the
+  subtree as before (no SideRef / visibility work for the pruned subtree).
+
+### Element semantics (`visit_element`, mirrors JS `visit`)
+
+- `visible = !style.visibility_hidden`.
+- A hidden element emits no own paint: the own box / border / gradient /
+  backgroundLayers / shadow / filter / backdrop / images block, the SVG
+  subtree shortcut, `stamp_clip_shape` and the abi-v4 group boundary are
+  skipped. Paint-only resolutions are skipped as well (`resolve_gradient`,
+  `resolve_transform_box`, `resolve_background_layers`, `resolve_filters` /
+  `resolve_filters_state`, `resolve_backdrop_filters`, `resolve_images_row`),
+  and paint-only SideRef words 112 (filters, feature 5), 113
+  (backdropFilters, 6), 114 (backgroundLayers, 7) and 119 (images, 12) no
+  longer fail closed for a hidden element even when no side rows are staged.
+- The hidden element still walks its children with the full context: content
+  clip from the post-layout rect (`content_clip_rect`), accumulated opacity
+  `clamp01(ctx.opacity * style.opacity)` (no group is emitted, so the hidden
+  element's own opacity multiplies descendants, JS M1474 rule), inherited
+  text-shadow (word 109), textExtras (word 117) and clip-shape (word 111)
+  resolution, ordered children recursion. An explicit `visibility: visible`
+  descendant therefore paints with the hidden ancestor's clip, opacity
+  multiplier and inherited text properties; a plain descendant whose computed
+  row carries word 87 = 1 stays hidden.
+- Inherited-context / non-paint SideRef words stay fail-closed for a hidden
+  element: shadows 109 (feature 2), clipShapes 111 (4), textExtras 117 (10),
+  gridTracks 115 (8), animations 116 (9), tableStyle 118 (11). Missing side
+  rows for 109/111/117 still fail closed (documented limitation vs the JS
+  oracle's no-op).
+- abi-v2 (not abi-v4) group-isolation check (`FEATURE_GROUP_ISOLATION` 24) is
+  gated on `visible`: a hidden `opacity < 1` element with its own filter no
+  longer errors. The descendant trigger scan (`subtree_has_filter_trigger`) is
+  visibility-agnostic (JS `subtreeHasOpacityIsolationTrigger` reads descendant
+  styles regardless of visibility), so a visible `opacity < 1` ancestor with a
+  hidden filter descendant still fails closed at the ancestor.
+- abi-v4: `groupEmitted = formsGroup && visible && rect.w > 0 && rect.h > 0`
+  (JS `visit` :11718). A hidden blend / opacity element emits no group-open /
+  group-close markers and no group-table row; a visible `opacity < 1` ancestor
+  still forms a group when a hidden descendant carries an isolation trigger
+  (`subtree_has_isolation_trigger_v4` is visibility-agnostic).
+
+### Text node semantics (`visit_text_node`, mirrors JS `visitTextNode`)
+
+- After style decode, a text node whose row has `visibility_hidden` returns
+  early before `side_ref_feature`, shadow / textExtras / clip-shape / images
+  resolution and run emission (no glyph items, no textRuns). A text node
+  sharing its hidden parent's style row carries the parent's computed hidden
+  word 87; a text node with an own row word 87 = 0 under a hidden ancestor
+  paints.
+
+### Pseudo node semantics (`visit_pseudo`, mirrors JS `visitPseudo`)
+
+- After decode and the `display:none` prune, a hidden pseudo row returns early
+  before the pseudo subcase flags (decoration 25 / selection 26 / text
+  gradient 27), `side_ref_feature` and side-row resolution. The pseudo row
+  word 87 is computed visibility (inherits the origin's hidden state unless
+  an explicit visible row); an explicit visible pseudo under a hidden origin
+  paints, a hidden pseudo emits nothing.
+
+### Coverage (M346)
+
+- Rust `crates/audit-render-plan-kernel/tests/visibility.rs` (7 default tests,
+  10 with `abi-v2`/`abi-v3`, 11 with `abi-v4`/`abi-v5`): enum decode 0/1/2 and
+  >2 -> 14; hidden / collapse root emits no items; hidden ancestor + visible
+  child keeps content clip and opacity (and hidden intermediate + visible
+  grandchild); hidden text suppressed (shared parent row and own hidden row)
+  and explicit visible text reappears; hidden text skips word 109 while the
+  visible control fails closed feature 2; hidden pseudo suppressed, explicit
+  visible pseudo paints placeholder role 8, hidden pseudo returns before the
+  decoration flag while visible pseudo fails closed feature 25; paint-only
+  SideRef 112/113/114/119 and gradient/transform refs skip for hidden and keep
+  features 5/6/7/12/1/3 for visible; inherited-context words 109/111/117/
+  115/116/118 stay fail-closed when hidden; `display:none` prune ordering;
+  abi-v2 hidden element inherits shadow text layers + textExtras stroke to a
+  visible child glyph (text-shadow output row alpha scaled by opacity 0.5);
+  abi-v2 filter/backdrop/backgroundLayers skip and inherited-context
+  fail-closed; abi-v2 group-isolation gating and visibility-agnostic subtree
+  scan; abi-v4 hidden blend emits no group, hidden filter triggers visible
+  ancestor group, hidden filter emits no item. Updated
+  `tests/plan_slice.rs` and `tests/fuzz_property.rs` visibility pins.
+- JS `test/air-render-plan-kernel/visibility.test.mjs` (7 tests, feature-off
+  `dist/` wasm + JS oracle `buildRenderPlan` parity): hidden/collapse root
+  emits no items vs visible control; hidden ancestor + explicit visible
+  child/grandchild clip + opacity parity; hidden text suppressed and explicit
+  visible text reappears (textRuns parity); hidden pseudo suppressed and
+  explicit visible pseudo paints; wasm ABI fail-closed negatives (word 87 = 3
+  -> feature 14, hidden paint-only 112/114/119 skip vs visible features
+  5/7/12, hidden 109 still feature 2, `display:none` decode-before-prune);
+  hidden pseudo returns before decoration flag (visible -> feature 25); item
+  stride 72 / instance stride 44 unchanged. `helpers.mjs` `stylePair` /
+  `SceneBuilder` now propagate computed visibility into word 87 and the JS
+  oracle style object. Updated `test/air-render-plan-kernel/abi.test.mjs`
+  visibility block (hidden root leaves the explicit-visible text child
+  painting; collapse + hidden text row yields 0 items; word 87 = 3 -> feature
+  14).
+- Run results at M346 commit time: default `cargo test` all suites pass;
+  `abi-v2` / `abi-v3` / `abi-v4` / `abi-v5` pass all suites except the
+  pre-existing stale `abi_v2.rs` `js_encoded_ust1_fixture_decodes_and_resolves`
+  pin (also fails at base 4bf92825, documented at M243/M297/M335);
+  `node --test test/air-render-plan-kernel/*.test.mjs` passes 80 tests with 43
+  feature-on artifact skips and only the pre-existing stale
+  `abi-v2.test.mjs` UST1 fixture pin failing (also fails at base).
+
+### Provenance (M346, 2026-12-30)
+
+Committed feature-off `dist/audit_render_plan_kernel.wasm` rebuilt from this
+tree: **165,427 B**, sha256
+`57ec39d08f4992158035292a9b7e810201844b689d84512683a006666ae69ecc`, 0 imports,
+46 exports (43 functions + `memory` / `__data_end` / `__heap_base`); two fresh
+`CARGO_TARGET_DIR` offline `--locked` release rebuilds were byte-identical
+(same sha256; the pre-M346 artifact was 165,656 B, sha256
+`1c47c53e096ee535a9f9b9ee36140e03e84c39b9a1468a67e6c255a51dfb7ef2`; size/sha
+are provenance only — no exact pin is asserted by tests). `core_embed` export
+counts are unchanged (43/52/55/68/73 functions, 46/55/58/71/76 exports), so
+`crates/audit-core` is not touched by this mission (the core rebuild that
+embeds this kernel into `dist-v2` / `dist-v3` is a follow-up).

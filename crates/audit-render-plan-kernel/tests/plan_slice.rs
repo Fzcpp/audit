@@ -15,7 +15,7 @@ use kernel::transform::{
 };
 use kernel::{
     FEATURE_BACKGROUND_LAYERS, FEATURE_BORDER_WIDTH_UNIT, FEATURE_GRADIENT_TABLE,
-    FEATURE_SHADOW_TABLE, FEATURE_TRANSFORM_TABLE, FEATURE_UNKNOWN_ENUM, FEATURE_VISIBILITY,
+    FEATURE_SHADOW_TABLE, FEATURE_TRANSFORM_TABLE, FEATURE_UNKNOWN_ENUM,
     GLYPH_STRIDE_U32, GRADIENT_STRIDE_U32, INSTANCE_FLAG_GLYPH_STROKE,
     INSTANCE_FLAG_GRADIENT_REPEAT, INSTANCE_STRIDE_FLOATS, ITEM_MATRIX_OFF_MATRIX,
     ITEM_MATRIX_OFF_ORIGIN, ITEM_MATRIX_STRIDE_FLOATS, ITEM_STRIDE_FLOATS, NODE_STRIDE_U32,
@@ -309,11 +309,20 @@ fn style_decode_defaults_and_paint_words() {
         decode_style(&bad),
         Err(StyleError::Unsupported(FEATURE_BORDER_WIDTH_UNIT))
     );
+    // M346 KG-vis: visibility (word 87) is a decoded enum (0 visible, 1 hidden,
+    // 2 collapse); any non-zero code hides the node's own paint, > 2 fails
+    // closed as unknown enum (feature 14). Feature 15 is retired.
+    for (code, hidden) in [(0u32, false), (1, true), (2, true)] {
+        let mut row = style_row();
+        row[87] = code;
+        let decoded = decode_style(&row).unwrap();
+        assert_eq!(decoded.visibility_hidden, hidden, "visibility code {code}");
+    }
     let mut bad = style_row();
-    bad[87] = 1;
+    bad[87] = 3;
     assert_eq!(
         decode_style(&bad),
-        Err(StyleError::Unsupported(FEATURE_VISIBILITY))
+        Err(StyleError::Unsupported(FEATURE_UNKNOWN_ENUM))
     );
     let mut row = with_border(style_row(), [1.0; 4], 1, [1.0; 4]);
     row[109] = 1;

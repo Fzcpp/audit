@@ -328,12 +328,32 @@ test('unsupported features fail closed with feature code + node, display:none pr
   assert.equal(r.unsupportedNode, 1);
   kernel.wasm.air_render_session_free(r.handle);
 
-  // visibility hidden (word 87) is outside the slice
+  // M346 KG-vis: visibility hidden (word 87) is decoded; feature 15 is
+  // retired. The hidden root's own box is suppressed; the text child has its
+  // own visible row (word 87 = 0), so its glyph still paints.
   tables = cloneTables(base.tables);
   tables.styles[styleRowOffset(tables, 0) + 87] = 1;
   r = runKernelTables(kernel, base.viewport, tables);
+  assert.equal(r.status, STATUS_OK);
+  assert.equal(r.itemCount, 1);
+  kernel.wasm.air_render_session_free(r.handle);
+
+  // collapse (word 87 = 2) hides identically; hiding the text row too yields
+  // an empty plan.
+  tables = cloneTables(base.tables);
+  tables.styles[styleRowOffset(tables, 0) + 87] = 2;
+  tables.styles[styleRowOffset(tables, 1) + 87] = 2;
+  r = runKernelTables(kernel, base.viewport, tables);
+  assert.equal(r.status, STATUS_OK);
+  assert.equal(r.itemCount, 0);
+  kernel.wasm.air_render_session_free(r.handle);
+
+  // unknown visibility enum (> 2) fails closed as unknown enum feature 14
+  tables = cloneTables(base.tables);
+  tables.styles[styleRowOffset(tables, 0) + 87] = 3;
+  r = runKernelTables(kernel, base.viewport, tables);
   assert.equal(r.status, STATUS_UNSUPPORTED_FEATURE);
-  assert.equal(r.unsupportedFeature, 15);
+  assert.equal(r.unsupportedFeature, 14);
   assert.equal(r.unsupportedNode, 1);
   kernel.wasm.air_render_session_free(r.handle);
 

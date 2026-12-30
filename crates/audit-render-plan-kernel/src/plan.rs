@@ -2001,15 +2001,32 @@ impl<'a> Walker<'a> {
         if style.display_none {
             return Ok(());
         }
+        // M346 KG-vis: visibility is a computed row property (the style
+        // resolver inherits it into word 87); a hidden element skips its own
+        // paint but still walks children with clip / opacity / inherited text
+        // context, mirroring JS `visit`. Paint-only SideRef words (filters,
+        // backdropFilters, backgroundLayers, images) stop failing closed for a
+        // hidden node; inherited-context words keep failing closed.
+        let visible = !style.visibility_hidden;
         if let Some(feature) = style.side_ref_feature {
-            return Err(PlanError::Unsupported {
-                feature,
-                node: node.node_id,
-            });
+            if visible || !crate::style::side_ref_feature_is_paint_only(feature) {
+                return Err(PlanError::Unsupported {
+                    feature,
+                    node: node.node_id,
+                });
+            }
         }
-        let gradient = self.resolve_gradient(node, &style)?;
+        let gradient = if visible {
+            self.resolve_gradient(node, &style)?
+        } else {
+            None
+        };
         #[cfg(feature = "abi-v5")]
-        let images_row = self.resolve_images_row(node, &style)?;
+        let images_row = if visible {
+            self.resolve_images_row(node, &style)?
+        } else {
+            None
+        };
         #[cfg(feature = "abi-v5")]
         let legacy_bg_image = images_row.as_ref().and_then(|images| {
             if images.resource_id == 0 {
@@ -2022,28 +2039,60 @@ impl<'a> Walker<'a> {
             }
         });
         #[cfg(feature = "abi-v5")]
-        let img_resource = self.resource_by_node(node.node_id, s2d::QUAD_KIND_IMG);
+        let img_resource = if visible {
+            self.resource_by_node(node.node_id, s2d::QUAD_KIND_IMG)
+        } else {
+            None
+        };
         #[cfg(feature = "abi-v5")]
-        let svg_resource = self.resource_by_node(node.node_id, s2d::QUAD_KIND_SVG);
-        let transform = self.resolve_transform_box(node, &style, node.rect, false)?;
+        let svg_resource = if visible {
+            self.resource_by_node(node.node_id, s2d::QUAD_KIND_SVG)
+        } else {
+            None
+        };
+        let transform = if visible {
+            self.resolve_transform_box(node, &style, node.rect, false)?
+        } else {
+            None
+        };
         #[cfg(feature = "abi-v2")]
         let clip_shape = self.resolve_clip_shape(node, &style)?;
         #[cfg(feature = "abi-v2")]
         let shadow = self.resolve_shadow(node, &style)?;
         #[cfg(feature = "abi-v2")]
-        let background_layers = self.resolve_background_layers(node, &style)?;
+        let background_layers = if visible {
+            self.resolve_background_layers(node, &style)?
+        } else {
+            None
+        };
         #[cfg(all(feature = "abi-v2", not(feature = "abi-v4")))]
-        let filter_blur = self.resolve_filters(node, &style)?;
+        let filter_blur = if visible {
+            self.resolve_filters(node, &style)?
+        } else {
+            None
+        };
         #[cfg(all(feature = "abi-v2", not(feature = "abi-v4")))]
-        let backdrop_blur = self.resolve_backdrop_filters(node, &style)?;
+        let backdrop_blur = if visible {
+            self.resolve_backdrop_filters(node, &style)?
+        } else {
+            None
+        };
         #[cfg(feature = "abi-v4")]
-        let filter_state = self.resolve_filters_state(node, &style)?;
+        let filter_state = if visible {
+            self.resolve_filters_state(node, &style)?
+        } else {
+            None
+        };
         #[cfg(feature = "abi-v4")]
-        let backdrop_blur = self.resolve_backdrop_filters_v4(node, &style)?;
+        let backdrop_blur = if visible {
+            self.resolve_backdrop_filters_v4(node, &style)?
+        } else {
+            None
+        };
         #[cfg(feature = "abi-v2")]
         let text_extras = self.resolve_text_extras(node, &style)?;
         #[cfg(all(feature = "abi-v2", not(feature = "abi-v4")))]
-        if style.opacity < 1.0 {
+        if visible && style.opacity < 1.0 {
             let emits_group = matches!(node.rect, Some(r) if r[2] > 0.0 && r[3] > 0.0);
             if emits_group {
                 let own_trigger = filter_blur.is_some() || backdrop_blur.is_some();
@@ -2079,8 +2128,11 @@ impl<'a> Walker<'a> {
             && (own_isolation_trigger || self.subtree_has_isolation_trigger_v4(node_index));
         #[cfg(feature = "abi-v4")]
         let forms_group = own_blend_group || opacity_group;
+        // JS `groupEmitted = formsGroup && visible && rect && rect.w > 0 &&
+        // rect.h > 0`: a hidden element emits no group boundary and keeps the
+        // legacy per-item opacity multiply for its descendants.
         #[cfg(feature = "abi-v4")]
-        let group_emitted = forms_group && rect_positive;
+        let group_emitted = forms_group && visible && rect_positive;
         #[cfg(feature = "abi-v4")]
         let opacity = if group_emitted {
             1.0
@@ -2121,71 +2173,73 @@ impl<'a> Walker<'a> {
             }
         }
 
-        if let Some(rect) = rect {
-            if rect[2] > 0.0 && rect[3] > 0.0 {
-                let screen = to_screen_rect(&rect, &self.input.viewport);
-                if rect_intersects_clip(&screen, &clip_screen_opt) {
-                    // M947: a layout-baked pure-translation transform pairs its
-                    // resolved matrix with the pre-bake rect so the shader
-                    // applies the translation exactly once. The child clip below
-                    // keeps the post-bake rect, matching JS.
-                    let (paint_rect, paint_screen) = match transform.as_ref().and_then(|t| t.baked_shift) {
-                        Some(shift) if shift[0] != 0.0 || shift[1] != 0.0 => {
-                            let shifted = [rect[0] - shift[0], rect[1] - shift[1], rect[2], rect[3]];
-                            (shifted, to_screen_rect(&shifted, &self.input.viewport))
-                        }
-                        _ => (rect, screen),
-                    };
-                    #[cfg(feature = "abi-v2")]
-                    let paint_item_start = self.items.len();
-                    #[cfg(feature = "abi-v4")]
-                    let extras = PaintExtras {
-                        shadows: shadow.as_ref().map(|(sref, row)| {
-                            (row.box_layers.as_slice(), (*sref - 1) as f64)
-                        }),
-                        bg_layers: background_layers.as_ref().map(|(_, layers)| layers.as_slice()),
-                        backdrop_blur,
-                        filter_state: filter_state.as_ref(),
-                        #[cfg(feature = "abi-v5")]
-                        images: images_row.as_ref(),
-                        #[cfg(feature = "abi-v5")]
-                        legacy_bg_image,
-                        #[cfg(feature = "abi-v5")]
-                        img_resource,
-                        #[cfg(feature = "abi-v5")]
-                        svg_resource,
-                    };
-                    #[cfg(all(feature = "abi-v2", not(feature = "abi-v4")))]
-                    let extras = PaintExtras {
-                        shadows: shadow.as_ref().map(|(sref, row)| {
-                            (row.box_layers.as_slice(), (*sref - 1) as f64)
-                        }),
-                        bg_layers: background_layers.as_ref().map(|(_, layers)| layers.as_slice()),
-                        backdrop_blur,
-                        filter_blur,
-                    };
-                    #[cfg(not(feature = "abi-v2"))]
-                    let extras = PaintExtras {
-                        _marker: core::marker::PhantomData,
-                    };
-                    self.paint_box_surface(
-                        node_id,
-                        &style,
-                        &paint_rect,
-                        &paint_screen,
-                        &clip_screen_opt,
-                        opacity,
-                        gradient.as_ref(),
-                        &matrix,
-                        transform_origin,
-                        &extras,
-                    );
-                    #[cfg(feature = "abi-v2")]
-                    stamp_clip_shape(
-                        &mut self.items[paint_item_start..],
-                        clip_shape.as_ref(),
-                        ctx.inherited_clip_shape.as_ref(),
-                    );
+        if visible {
+            if let Some(rect) = rect {
+                if rect[2] > 0.0 && rect[3] > 0.0 {
+                    let screen = to_screen_rect(&rect, &self.input.viewport);
+                    if rect_intersects_clip(&screen, &clip_screen_opt) {
+                        // M947: a layout-baked pure-translation transform pairs its
+                        // resolved matrix with the pre-bake rect so the shader
+                        // applies the translation exactly once. The child clip below
+                        // keeps the post-bake rect, matching JS.
+                        let (paint_rect, paint_screen) = match transform.as_ref().and_then(|t| t.baked_shift) {
+                            Some(shift) if shift[0] != 0.0 || shift[1] != 0.0 => {
+                                let shifted = [rect[0] - shift[0], rect[1] - shift[1], rect[2], rect[3]];
+                                (shifted, to_screen_rect(&shifted, &self.input.viewport))
+                            }
+                            _ => (rect, screen),
+                        };
+                        #[cfg(feature = "abi-v2")]
+                        let paint_item_start = self.items.len();
+                        #[cfg(feature = "abi-v4")]
+                        let extras = PaintExtras {
+                            shadows: shadow.as_ref().map(|(sref, row)| {
+                                (row.box_layers.as_slice(), (*sref - 1) as f64)
+                            }),
+                            bg_layers: background_layers.as_ref().map(|(_, layers)| layers.as_slice()),
+                            backdrop_blur,
+                            filter_state: filter_state.as_ref(),
+                            #[cfg(feature = "abi-v5")]
+                            images: images_row.as_ref(),
+                            #[cfg(feature = "abi-v5")]
+                            legacy_bg_image,
+                            #[cfg(feature = "abi-v5")]
+                            img_resource,
+                            #[cfg(feature = "abi-v5")]
+                            svg_resource,
+                        };
+                        #[cfg(all(feature = "abi-v2", not(feature = "abi-v4")))]
+                        let extras = PaintExtras {
+                            shadows: shadow.as_ref().map(|(sref, row)| {
+                                (row.box_layers.as_slice(), (*sref - 1) as f64)
+                            }),
+                            bg_layers: background_layers.as_ref().map(|(_, layers)| layers.as_slice()),
+                            backdrop_blur,
+                            filter_blur,
+                        };
+                        #[cfg(not(feature = "abi-v2"))]
+                        let extras = PaintExtras {
+                            _marker: core::marker::PhantomData,
+                        };
+                        self.paint_box_surface(
+                            node_id,
+                            &style,
+                            &paint_rect,
+                            &paint_screen,
+                            &clip_screen_opt,
+                            opacity,
+                            gradient.as_ref(),
+                            &matrix,
+                            transform_origin,
+                            &extras,
+                        );
+                        #[cfg(feature = "abi-v2")]
+                        stamp_clip_shape(
+                            &mut self.items[paint_item_start..],
+                            clip_shape.as_ref(),
+                            ctx.inherited_clip_shape.as_ref(),
+                        );
+                    }
                 }
             }
         }
@@ -2203,7 +2257,8 @@ impl<'a> Walker<'a> {
         };
 
         #[cfg(feature = "abi-v5")]
-        let skip_subtree = svg_resource.is_some()
+        let skip_subtree = visible
+            && svg_resource.is_some()
             && matches!(rect, Some(r) if r[2] > 0.0 && r[3] > 0.0);
         #[cfg(not(feature = "abi-v5"))]
         let skip_subtree = false;
@@ -2286,6 +2341,13 @@ impl<'a> Walker<'a> {
     fn visit_pseudo(&mut self, node: &NodeRow, ctx: &WalkCtx) -> Result<(), PlanError> {
         let style = self.decode_node_style(node)?;
         if style.display_none {
+            return Ok(());
+        }
+        // M346 KG-vis: mirror JS `visitPseudo`'s early return on a hidden
+        // computed visibility (before pseudo subcase flags and side-ref
+        // resolution). The pseudo row word 87 is computed visibility
+        // (inherits the origin's hidden state unless an explicit visible row).
+        if style.visibility_hidden {
             return Ok(());
         }
         let flags = node.rect_flags;
@@ -4044,6 +4106,14 @@ impl<'a> Walker<'a> {
             return Ok(());
         }
         let style = self.decode_node_style(node)?;
+        // M346 KG-vis: mirror JS `visitTextNode`'s early return on a hidden
+        // computed visibility (before side-ref / shadow / textExtras / clip
+        // resolution and run emission). A text node sharing its hidden parent's
+        // style row carries the parent's computed hidden word 87; an own
+        // visible row (word 87 = 0) paints.
+        if style.visibility_hidden {
+            return Ok(());
+        }
         if let Some(feature) = style.side_ref_feature {
             return Err(PlanError::Unsupported {
                 feature,

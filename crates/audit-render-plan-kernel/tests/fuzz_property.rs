@@ -410,12 +410,11 @@ fn fuzz_style_decode_classifies_errors_and_upholds_invariants() {
             Err(StyleError::Unsupported(feature)) => {
                 unsupported_count += 1;
                 assert!(
-                    matches!(feature, 13 | 14 | 15),
+                    matches!(feature, 13 | 14),
                     "unexpected style feature code {feature}"
                 );
                 match feature {
                     13 => assert!((0..4).any(|i| ![0u32, 1].contains(&row[35 + i * 2]))),
-                    15 => assert_ne!(row[87], 0),
                     14 => {
                         assert!(
                             row[1] > 14
@@ -426,6 +425,7 @@ fn fuzz_style_decode_classifies_errors_and_upholds_invariants() {
                                 || row[81] > 2
                                 || row[83] > 1
                                 || row[86] > 3
+                                || row[87] > 2
                         );
                     }
                     _ => unreachable!(),
@@ -514,10 +514,16 @@ fn style_decode_edge_cases_fail_closed() {
     let mut row = valid_style_row();
     row[83] = 2;
     assert_eq!(decode_style(&row), Err(StyleError::Unsupported(14)));
-    // visibility != 0 -> feature 15
+    // M346 KG-vis: visibility word 87 enum 0/1/2 accepted; > 2 -> feature 14.
+    for code in [0u32, 1, 2] {
+        let mut row = valid_style_row();
+        row[87] = code;
+        let decoded = decode_style(&row).expect("visibility 0/1/2 decodes");
+        assert_eq!(decoded.visibility_hidden, code != 0);
+    }
     let mut row = valid_style_row();
-    row[87] = 1;
-    assert_eq!(decode_style(&row), Err(StyleError::Unsupported(15)));
+    row[87] = 3;
+    assert_eq!(decode_style(&row), Err(StyleError::Unsupported(14)));
     for w in [109usize, 111, 112, 113, 114, 115, 116, 117, 118, 119] {
         let mut row = valid_style_row();
         row[w] = 7;
