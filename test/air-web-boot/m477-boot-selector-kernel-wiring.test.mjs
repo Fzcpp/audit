@@ -14,10 +14,9 @@
  *     through the kernel parser and resolves/renders identically to the
  *     dist-v4 JS-oracle fallback.
  *
- * The committed dist-v5 core advertises capabilities 0x3fffffe; the M464 pin
- * sync is a sibling task, so the fixtures wrap its exports with the ABI v5
- * mask this base's core-loader accepts (0xfffffe) while keeping every real
- * wasm function (and shared memory) intact.
+ * The committed dist-v5 core advertises capabilities 0x3fffffe (M464 pin
+ * sync); the fixtures wrap its exports with that ABI v5 mask while keeping
+ * every real wasm function (and shared memory) intact.
  */
 
 import test from 'node:test';
@@ -69,7 +68,7 @@ function wrapExports(realExports, counts, capabilities) {
 }
 
 function coreV5Handle(counts) {
-  const capabilities = 0xfffffe;
+  const capabilities = 0x3fffffe;
   const exportsObj = wrapExports(coreV5, counts, capabilities);
   return { exports: exportsObj, memory: coreV5.memory, capabilities };
 }
@@ -114,7 +113,7 @@ test('M477 boot wires setQueryCoreProvider and document queries use the kernel q
     await boot.init();
     assert.equal(boot.state, 'ready');
     assert.ok(boot.core, 'core handle resolved');
-    assert.equal(boot.core.capabilities, 0xfffffe);
+    assert.equal(boot.core.capabilities, 0x3fffffe);
     assert.equal(typeof boot.doc._queryCoreProvider, 'function', 'boot wired the document query core provider');
 
     const beforeAll = counts.queries;

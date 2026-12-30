@@ -7017,9 +7017,19 @@ export class StyleResolver {
   setSelectorParser(parser) {
     const normalized = normalizeSelectorParser(parser);
     if (normalized === this._selectorParser) return this;
+    const previousParser = this._selectorParser;
+    const previousCache = this._selectorParserCache;
     this._selectorParser = normalized;
     this._selectorParserCache = new Map();
-    if (this._ruleSources !== null) this.setRules(this._ruleSources);
+    if (this._ruleSources !== null) {
+      try {
+        this.setRules(this._ruleSources);
+      } catch (err) {
+        this._selectorParser = previousParser;
+        this._selectorParserCache = previousCache;
+        throw err;
+      }
+    }
     return this;
   }
 

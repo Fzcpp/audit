@@ -34,7 +34,7 @@ import {
   resolveStyleCoreSelectorParser,
 } from '../../src/air-style/style-core-adapter.mjs';
 import { STYLE_U32, readStyleU32 } from '../../src/air-contracts/style-contract.mjs';
-import { append, doc, el, resetIds } from './helpers.mjs';
+import { append, el, resetIds } from './helpers.mjs';
 
 const SELECTOR_WASM_PATH = fileURLToPath(
   new URL('../../crates/audit-style-kernel/dist-selector/audit_style_kernel.wasm', import.meta.url),
