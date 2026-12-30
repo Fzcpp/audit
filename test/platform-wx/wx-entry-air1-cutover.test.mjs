@@ -1208,6 +1208,10 @@ test('M1491 (b2) generated launcher loads audit-engine + audit-wasm, prewarms, b
       module: { exports: {} },
       exports: {},
       wx: env.wx,
+      // M341: generated launcher/engine-entry resolve the engine namespace from
+      // the WeChat game global `GameGlobal` (no globalThis fallback; globalThis
+      // is ES2020 and banned by the wx ES2018 source rules).
+      GameGlobal: {},
     };
     const ctx = vm.createContext(sandbox, { codeGeneration: { strings: false, wasm: true } });
     prepareVmContext(sandbox, ctx, env);
@@ -1307,6 +1311,7 @@ test('M1491 (b3) launcher prewarm failure is fail-closed: one structured error l
       module: { exports: {} },
       exports: {},
       wx: env.wx,
+      GameGlobal: {},
     };
     const ctx = vm.createContext(sandbox, { codeGeneration: { strings: false, wasm: true } });
     prepareVmContext(sandbox, ctx, env);
@@ -1318,7 +1323,7 @@ test('M1491 (b3) launcher prewarm failure is fail-closed: one structured error l
         const req = env.state.pendingSubpackages.shift();
         if (req.name === 'audit-engine' && engineSrc === null) {
           // Minimal stub engine: exposes bootWxAuditEngine only (no createWxEntry).
-          engineSrc = 'globalThis.__AUDIT_WX_AIR_ENGINE__ = { bootWxAuditEngine: function (opts) { return opts; } };';
+          engineSrc = 'GameGlobal.__AUDIT_WX_AIR_ENGINE__ = { bootWxAuditEngine: function (opts) { return opts; } };';
           sandbox.__stubBoot = null;
           vm.runInContext(engineSrc, ctx);
         }
@@ -1350,6 +1355,7 @@ test('M1491 (b4) subpackage factory boots AIR1 via global engine slot without cr
       module: { exports: {} },
       exports: {},
       wx: env.wx,
+      GameGlobal: {},
     };
     const ctx = vm.createContext(sandbox, { codeGeneration: { strings: false, wasm: true } });
     prepareVmContext(sandbox, ctx, env);

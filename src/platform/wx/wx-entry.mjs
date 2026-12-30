@@ -375,9 +375,14 @@ function isValidFaf1(bytes) {
   return (hash >>> 0) === readU32LE(bytes, 104);
 }
 
-// Minimal read-only AIR1 container reader (28B fixed header + 20B directory
-// entries; little endian). Pure data decoding with no legacy runtime imports.
-export function openAir1Container(source) {
+// Canonical read-only AIR1 container reader (28B fixed header + 20B directory
+// entries; little endian). Single source of truth: tools/wx-build/air1-container.mjs
+// imports this function and wraps it in IrContainer, so the wx runtime and the
+// build tools share one header/directory parser. This module stays import-free
+// (it is bundled into the wx engine bundle). Pure data decoding: header,
+// directory bounds, 4-byte alignment, stride/count consistency and overlap.
+export function openAir1Container(source, options = {}) {
+  const opts = options && typeof options === 'object' ? options : {};
   const bytes = source instanceof Uint8Array
     ? source
     : (source instanceof ArrayBuffer
@@ -392,11 +397,23 @@ export function openAir1Container(source) {
     throw new Error('openAir1Container: bad magic (expected AIR1)');
   }
   const formatVersion = readU16LE(bytes, 4);
+  const expectedVersion = opts.expectedVersion === undefined ? 1 : opts.expectedVersion;
+  if (formatVersion !== expectedVersion) {
+    throw new Error(`openAir1Container: unsupported formatVersion ${formatVersion} (expected ${expectedVersion})`);
+  }
   const headerSize = readU16LE(bytes, 6);
   if (headerSize % 4 !== 0 || headerSize < AIR1_FIXED_HEADER_SIZE || headerSize > bytes.byteLength) {
     throw new Error(`openAir1Container: invalid headerSize ${headerSize} (file ${bytes.byteLength} B)`);
   }
+  const flags = readU32LE(bytes, 8);
+  const schemaHash = readU32LE(bytes, 12);
+  const engineHash = readU32LE(bytes, 16);
+  const fontProfileHash = readU32LE(bytes, 20);
   const sectionCount = readU16LE(bytes, 24);
+  const reserved = readU16LE(bytes, 26);
+  if (reserved !== 0) {
+    throw new Error(`openAir1Container: reserved header field at offset 26 must be 0, got ${reserved}`);
+  }
   const directoryEnd = AIR1_FIXED_HEADER_SIZE + sectionCount * AIR1_DIRECTORY_ENTRY_SIZE;
   if (directoryEnd > headerSize) {
     throw new Error(`openAir1Container: section directory (${directoryEnd} B) exceeds headerSize ${headerSize}`);
@@ -413,19 +430,50 @@ export function openAir1Container(source) {
       byteOffset: readU32LE(bytes, dir + 12),
       byteLength: readU32LE(bytes, dir + 16),
     };
-    if (section.byteOffset < headerSize || section.byteOffset + section.byteLength > bytes.byteLength) {
+    if (section.byteOffset % 4 !== 0) {
+      throw new Error(`openAir1Container: section ${i} byteOffset ${section.byteOffset} is not 4-byte aligned`);
+    }
+    if (section.byteOffset < headerSize) {
+      throw new Error(`openAir1Container: section ${i} byteOffset ${section.byteOffset} overlaps header/directory`);
+    }
+    if (section.byteOffset > bytes.byteLength || section.byteLength > bytes.byteLength - section.byteOffset) {
       throw new Error(`openAir1Container: section ${i} range [${section.byteOffset}, ${section.byteOffset + section.byteLength}) out of bounds`);
     }
+    // Stride/count mismatch is deferred to the deeper section layer for the
+    // string pool (nonzero stride means a pool reader owns the layout) and for
+    // the 0x0011..0x0013 side-table section kinds.
+    const deferToDeeperLayer = section.sectionType === AIR1_SECTION_STRINGS
+      ? section.elementStride !== 0
+      : section.sectionType >= 0x0011 && section.sectionType <= 0x0013;
+    if (
+      section.elementStride > 0
+      && section.elementCount * section.elementStride !== section.byteLength
+      && !deferToDeeperLayer
+      && opts.allowInconsistentStrideCount !== true
+      && opts.validateStrideCount !== false
+    ) {
+      throw new Error(
+        `openAir1Container: section ${i} elementStride (${section.elementStride}) * elementCount (${section.elementCount}) = ${section.elementCount * section.elementStride} does not match byteLength ${section.byteLength}`,
+      );
+    }
     sections.push(section);
+  }
+  const nonEmpty = sections.filter((s) => s.byteLength > 0).slice().sort((a, b) => a.byteOffset - b.byteOffset);
+  for (let i = 1; i < nonEmpty.length; i += 1) {
+    const prev = nonEmpty[i - 1];
+    const cur = nonEmpty[i];
+    if (prev.byteOffset + prev.byteLength > cur.byteOffset) {
+      throw new Error(`openAir1Container: overlapping sections at byteOffset ${cur.byteOffset} (previous section ends at ${prev.byteOffset + prev.byteLength})`);
+    }
   }
   return {
     magic: 'AIR1',
     formatVersion,
     headerSize,
-    flags: readU32LE(bytes, 8),
-    schemaHash: readU32LE(bytes, 12),
-    engineHash: readU32LE(bytes, 16),
-    fontProfileHash: readU32LE(bytes, 20),
+    flags,
+    schemaHash,
+    engineHash,
+    fontProfileHash,
     sectionCount,
     sections,
     bytes,
