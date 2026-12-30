@@ -2602,7 +2602,7 @@ export function createComputedFieldBag() {
     letterSpacing: 0,
     fontWeight: 400,
     opacity: 1,
-    zIndex: 0,
+    zIndex: 'auto',
     backdropBlur: 0,
     color: { r: 0, g: 0, b: 0, a: 1 },
     backgroundColor: { r: 0, g: 0, b: 0, a: 0 },
@@ -2684,7 +2684,19 @@ function computedBagFromResolved(resolved) {
   bag.letterSpacing = readStyleF32(record, STYLE_U32.LETTER_SPACING);
   bag.fontWeight = readStyleF32(record, STYLE_U32.FONT_WEIGHT);
   bag.opacity = readStyleF32(record, STYLE_U32.OPACITY);
-  bag.zIndex = readStyleI32(record, STYLE_U32.Z_INDEX);
+  if (resolved && resolved.zIndexRaw !== undefined) {
+    const zRaw = String(resolved.zIndexRaw === null ? '' : resolved.zIndexRaw).trim().toLowerCase();
+    if (zRaw === '' || zRaw === 'auto' || zRaw === 'initial' || zRaw === 'unset' || zRaw === 'inherit') {
+      bag.zIndex = 'auto';
+    } else if (/^[+-]?\d+$/.test(zRaw)) {
+      bag.zIndex = parseInt(zRaw, 10) | 0;
+    } else {
+      bag.zIndex = 'auto';
+    }
+  } else {
+    const z = readStyleI32(record, STYLE_U32.Z_INDEX);
+    bag.zIndex = z === 0 ? 'auto' : z;
+  }
   bag.backdropBlur = readStyleF32(record, STYLE_U32.BACKDROP_BLUR);
   bag.color = {
     r: readStyleF32(record, STYLE_U32.COLOR_R),
@@ -2843,7 +2855,7 @@ function buildLayoutFields(bag, ctx) {
   fields.fontSize = finiteNumber(f32(bag.fontSizeSlot), 'fontSize');
   fields.lineHeight = { unit: 'px', value: finiteNumber(f32(bag.lineHeight), 'lineHeight') };
   fields.opacity = finiteNumber(f32(bag.opacity), 'opacity');
-  fields.zIndex = bag.zIndex | 0;
+  fields.zIndex = bag.zIndex === 'auto' ? 'auto' : (bag.zIndex | 0);
 
   const flexBasisClass = classifyFlexBasis(bag.flexBasis, bag, ctx);
   if (flexBasisClass.record !== undefined) fields.flexBasis = flexBasisClass.record;
@@ -3237,6 +3249,7 @@ export function emitStyleRecordV2ForNode(resolver, node, options = {}) {
     background,
     textOverflow: effective ? effective.get('text-overflow') : undefined,
     verticalAlign: effective ? effective.get('vertical-align') : undefined,
+    zIndexRaw: effective ? effective.get('z-index') : undefined,
     extrasRev2: extrasRev2FromEffective(effective, pseudoElement === '::selection'),
     currentColor: recordCurrentColor(record),
     viewport: opts.viewport,

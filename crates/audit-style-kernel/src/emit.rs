@@ -349,8 +349,8 @@ fn write_layout_fields(words: &mut [u32; 128], entry: &ComputedEntry) -> Result<
     // line-height (always px kind)
     words[W_LINE_HEIGHT_KIND] = LINE_KIND_PX;
     words[W_LINE_HEIGHT_VALUE] = f32_bits(rec.read_f32(L_LINE_HEIGHT) as f64)?;
-    // z-index (always integer kind)
-    words[W_Z_INDEX_KIND] = Z_KIND_INTEGER;
+    // z-index: kind auto for unset/auto, integer only for explicit integer declarations (M479)
+    words[W_Z_INDEX_KIND] = entry.z_index_kind;
     words[W_Z_INDEX_VALUE] = rec.read_i32(L_Z_INDEX) as u32;
     // order / aspect-ratio / vertical-align are not written by the JS emitter.
     Ok(display_name)

@@ -1352,8 +1352,15 @@ const COVERAGE_MANIFEST = (() => {
     deepNear(ctx.decoded.lineHeight.value, g, 'record.lineHeight');
   });
   m['record.zIndex'] = word('words.Z_INDEX_KIND/VALUE (i32)', (g, ctx) => {
-    assert.equal(ctx.decoded.zIndex.kind, STYLE_V2_KIND.zIndex.integer);
-    assert.equal(ctx.decoded.zIndex.value, g, 'record.zIndex');
+    // M479: v2 word 81 kind is auto for unset/auto (a v1 record slot value of 0
+    // is the unset/auto slot) and integer only for explicit integer values.
+    if (g === 0) {
+      assert.equal(ctx.decoded.zIndex.kind, STYLE_V2_KIND.zIndex.auto);
+      assert.equal(ctx.decoded.zIndex.value, 0, 'record.zIndex');
+    } else {
+      assert.equal(ctx.decoded.zIndex.kind, STYLE_V2_KIND.zIndex.integer);
+      assert.equal(ctx.decoded.zIndex.value, g, 'record.zIndex');
+    }
   });
   m['record.letterSpacing'] = word(`words[${STYLE_V2_PAINT_WORD.LETTER_SPACING}] paint f32`, (g, ctx) => {
     deepNear(ctx.decoded.paint.letterSpacing, g, 'record.letterSpacing');

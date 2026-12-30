@@ -1061,8 +1061,13 @@ function v2WordsConsistentWithRecord(words, record, sideTables, extras, tables) 
       || !sameV2Number(readV2F32(words, STYLE_V2_WORD.LINE_HEIGHT_VALUE), readStyleF32(record, STYLE_U32.LINE_HEIGHT))) return false;
     if (!sameV2Number(v2ScalarWordValue(words, STYLE_V2_WORD.FONT_SIZE_KIND, STYLE_V2_WORD.FONT_SIZE_VALUE), readStyleF32(record, STYLE_U32.FONT_SIZE))) return false;
     if (!sameV2Number(v2ScalarWordValue(words, STYLE_V2_WORD.OPACITY_KIND, STYLE_V2_WORD.OPACITY_VALUE), readStyleF32(record, STYLE_U32.OPACITY))) return false;
-    if ((words[STYLE_V2_WORD.Z_INDEX_KIND] >>> 0) !== STYLE_V2_KIND.zIndex.integer
-      || (words[STYLE_V2_WORD.Z_INDEX_VALUE] | 0) !== readStyleI32(record, STYLE_U32.Z_INDEX)) return false;
+    // M479: the v2 z-index kind is auto for unset/auto declarations (legacy
+    // Z_INDEX slot 0) and integer only for explicit integer declarations.
+    const zKind = words[STYLE_V2_WORD.Z_INDEX_KIND] >>> 0;
+    const zValue = words[STYLE_V2_WORD.Z_INDEX_VALUE] | 0;
+    const legacyZ = readStyleI32(record, STYLE_U32.Z_INDEX);
+    if (!((zKind === STYLE_V2_KIND.zIndex.integer && zValue === legacyZ)
+      || ((zKind === STYLE_V2_KIND.zIndex.auto || zKind === 0) && zValue === 0 && legacyZ === 0))) return false;
     if ((words[STYLE_V2_PAINT_WORD.BORDER_STYLE] >>> 0) !== readStyleU32(record, STYLE_U32.BORDER_STYLE)) return false;
     if ((words[STYLE_V2_PAINT_WORD.VISIBILITY] >>> 0) !== readStyleU32(record, STYLE_U32.VISIBILITY)) return false;
     if ((words[STYLE_V2_PAINT_WORD.TEXT_TRANSFORM] >>> 0) !== readStyleU32(record, STYLE_U32.TEXT_TRANSFORM)) return false;
