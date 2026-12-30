@@ -573,6 +573,123 @@ JS / consumer follow-ups (no `src/` edits in M252):
   cascade validation (valid-input records/side bytes unchanged) and, if
   desired, the default-off `content-info` feature.
 
+### Selector parser exports (`selector-parse` feature, default off, M392)
+
+Cargo feature `selector-parse = []` (default features stay empty; not part of
+`abi-v3` / `content-info`) adds the VNODE-1a selector parser slice from the
+M357 survey: a Rust port of both runtime selector parsers —
+`src/air-style/selector.mjs` `parseSelectorList` (style dialect, dialect `0`)
+and `src/air-vnode/query.mjs` `parseSelectorGroup` / `parseComplexSelector` /
+`parseCompound` / `parseAttrSelector` / `parseNth` (query dialect, dialect
+`1`) — implemented in `src/selector_parse.rs` (always compiled for Rust
+callers and tests; the `air_style_selector_*` wasm exports are
+`#[cfg(feature = "selector-parse")]`). The JS oracle parsers stay untouched
+(no runtime wiring in this slice; the default JS resolver / query paths keep
+their parsers until the core profile flip).
+
+Export counts per feature combination (all 0 imports, ABI version 1; the new
+selector exports use the existing `air_style_*` namespace, no new capability
+bit):
+
+| features | `air_style_*` functions | wasm exports | artifact |
+| --- | --- | --- | --- |
+| default | 15 | 18 | `dist/audit_style_kernel.wasm` |
+| `abi-v3` | 17 | 20 | `dist-v3/audit_style_kernel.wasm` |
+| `content-info` | 18 | 21 | `dist-content/audit_style_kernel.wasm` |
+| `abi-v3,content-info` | 20 | 23 | `dist-content-v3/audit_style_kernel.wasm` |
+| `selector-parse` | 23 | 26 | `dist-selector/audit_style_kernel.wasm` |
+| `abi-v3,content-info,selector-parse` | 28 | 31 | (not committed; build on demand) |
+
+Exports (stateless, thread-local last-program / last-error slot; the input
+selector text is borrowed from the shared `audit-arena` Style slot window
+exactly like `air_style_register_rules`, `len == 0` accepted at any pointer,
+status `11` out-of-bounds / `12` misaligned on bad spans):
+
+- `air_style_selector_abi_version() -> 1`
+- `air_style_selector_parse(ptr, len, dialect) -> status`: `0` ok; `1..=9`
+  parse error categories (`1` generic syntax, `2` limit — nesting depth > 64
+  or complex chain > 256 parts, `3` unsupported pseudo (style), `4`
+  unterminated bracket/paren/string, `5` dangling escape, `6` invalid
+  `:nth-*()` argument, `7` invalid attribute selector, `8` empty selector /
+  missing argument, `9` invalid UTF-8 or unknown dialect); `11`/`12` pointer
+  validation as above. On success the CSP1 program replaces the thread-local
+  program buffer and the error slot is cleared; on failure the program buffer
+  is cleared fail-closed (no stale program can be read) and the error slot
+  stores code / position / message. `dialect`: `0` style, `1` query.
+- `air_style_selector_program_ptr() -> u32` (CSP1 program bytes; `0` when no
+  successful parse is stored; valid until the next selector parse)
+- `air_style_selector_program_len() -> u32`
+- `air_style_selector_error_code() -> u32` (`0` after a successful parse)
+- `air_style_selector_error_position() -> u32` (UTF-16 code-unit offset
+  matching the JS `SelectorError.position`; `0xffffffff` when the JS error
+  carries no position — all query-dialect errors — or after success)
+- `air_style_selector_error_message_ptr() -> u32` / `_len() -> u32`
+  (UTF-16LE message text, byte length = units * 2; `0`/`0` when empty). The
+  message matches the JS oracle message text verbatim (e.g.
+  `Unsupported pseudo-class ':unknown'`, `Dangling combinator '>'`,
+  `invalid :nth-child() argument "foo"`).
+
+CSP1 program layout (little-endian, deterministic by construction; strings
+are UTF-16 code units so JS string semantics — including lone surrogates
+produced by query-dialect hex escapes — round-trip exactly):
+
+```text
+header  : "CSP1" | u32 version=1 | u32 dialect (0 style, 1 query) |
+          u32 flags=0 | u32 selector_count
+string  : u32 utf16_unit_count | unit_count * u16 LE
+optstr  : u8 present (0/1) | [string]
+spec    : u32[3]  (id, classAttrPseudo, type)
+```
+
+Style payload (after the header): `text:string`, `spec`, then each complex
+selector: `spec`, `pseudoElement:optstr`, `u32 part_count`, `part_count *
+compound`, `u32 combinator_count`, `combinator_count * u8` (`0 ' ' 1 '>' 2
+'+' 3 '~'`). Compound: `spec`, `pseudoElement:optstr`, `u32 simple_count`,
+`simple_count * simple`. Simple: `u8 kind` (`1 type, 2 universal, 3 id,
+4 class, 5 attr, 6 pseudo`) + `spec` + payload: type/id/class = `name:string`;
+attr = `name:string, u8 op (0 none, 1 '=', 2 '~=', 3 '|=', 4 '^=', 5 '$=',
+6 '*='), value:optstr, u8 ci`; pseudo = `name:string, u8 variant`: `0` simple
+(no payload), `1` selectors (`u32 count`, complexes), `2` has (`u32 count`,
+each `u8 anchor (0 ' ' 1 '>' 2 '+' 3 '~')` + complex), `3` nth (`f64 a, f64
+b, arg:string, of:u8 present [+ u32 count, complexes]`).
+
+Query payload (after the header): `u32 selector_count`, then each complex
+selector (the `parseComplexSelector` array): `u32 part_count`, each part `u8
+combinator (0 null, 1 ' ', 2 '>', 3 '+', 4 '~')` + compound. Compound:
+`tag:optstr, id:optstr, u32 class_count, classes, u32 attr_count, attrs
+(name:string, u8 op, value:optstr, u8 ci), u32 pseudo_count, pseudos, u8
+unsupported`. Pseudo: `name:string, u8 variant`: `0` plain, `1` groups (`u32
+count`, complexes), `2` has (`u32 count`, each `u8 combinator (1..4)` +
+complex), `3` arg (`string`), `4` nth (`f64 a, f64 b`), `5` nth-of (`f64 a,
+f64 b, u32 count`, complexes).
+
+Parity / limits (all verified by Rust unit + integration tests and the JS
+parity suites `test/air-style/selector-parse-rust-parity.test.mjs` /
+`test/air-vnode/query-selector-parse-rust-parity.test.mjs` against the JS
+oracles, including differential fuzz):
+
+- Style dialect: namespaces (`ns|E`, `*|E`, `|E`), legacy pseudo-elements,
+  `::pseudo(args)` normalization, user-action pseudo-classes after a
+  pseudo-element, `:not/:is/:where` (specificity = inner list max, `:where`
+  zero), `:has` relative anchors, `:nth-*(An+B of S)` (safe-integer check,
+  `of` list specificity), specificity triples, `MAX_SELECTOR_DEPTH = 64`,
+  `MAX_COMPLEX_PARTS = 256`, `SelectorError` message + UTF-16 position parity
+  (nested selector lists carry the inner text as `.selector`, same as JS).
+- Query dialect: 26 state pseudos, structural pseudos, `:lang()/:dir()`,
+  `:is/:where/:matches/:not` complex groups, `:has` relative lists,
+  `:nth-*(of S)`, pseudo-elements and unknown pseudos set `unsupported = true`
+  without throwing, attribute names keep case, query escapes preserve lone
+  surrogates (`\d800`) and map 0 / > 0x10ffff to U+FFFD exactly like
+  `query.mjs` `readCssEscape`, `SelectorSyntaxError` message parity (no
+  positions, like JS).
+- UTF-8 ABI boundary: raw input bytes are UTF-8, so a lone surrogate cannot
+  appear in the raw input (only through an escape sequence inside the text);
+  Rust unit tests exercise the internal `&[u16]` API with lone surrogates.
+- Out of scope for this slice (M357 survey §9): the VNODE-1b vnode query
+  matcher / VQ1 snapshot, inline-style parsing (PARSE-1), linking the
+  selector parser into `audit-core` (a future default-off `abi-v4` profile +
+  `CAP_SELECTOR`), JS-side adapter wiring, and retiring the JS parser bodies.
+
 ### Handoff producer exports (`abi-v3` feature, default off, M245)
 
 Cargo feature `abi-v3 = []` (default features stay empty) adds two
@@ -882,6 +999,8 @@ CARGO_TARGET_DIR=target cargo test --offline --locked            # Rust unit tes
 CARGO_TARGET_DIR=target cargo test --offline --locked --features abi-v3   # + handoff producer
 CARGO_TARGET_DIR=target cargo test --offline --locked --features content-info   # + content-info
 CARGO_TARGET_DIR=target cargo test --offline --locked --features abi-v3,content-info   # both
+CARGO_TARGET_DIR=target cargo test --offline --locked --features selector-parse   # + selector parser (M392)
+CARGO_TARGET_DIR=target cargo test --offline --locked --features abi-v3,content-info,selector-parse   # all
 CARGO_TARGET_DIR=target cargo build --release --offline --locked --target wasm32-unknown-unknown
 cp target/wasm32-unknown-unknown/release/audit_style_kernel.wasm dist/audit_style_kernel.wasm
 CARGO_TARGET_DIR=target cargo build --release --offline --locked --features abi-v3 --target wasm32-unknown-unknown
@@ -890,8 +1009,11 @@ CARGO_TARGET_DIR=target cargo build --release --offline --locked --features cont
 cp target/wasm32-unknown-unknown/release/audit_style_kernel.wasm dist-content/audit_style_kernel.wasm
 CARGO_TARGET_DIR=target cargo build --release --offline --locked --features abi-v3,content-info --target wasm32-unknown-unknown
 cp target/wasm32-unknown-unknown/release/audit_style_kernel.wasm dist-content-v3/audit_style_kernel.wasm
+CARGO_TARGET_DIR=target cargo build --release --offline --locked --features selector-parse --target wasm32-unknown-unknown
+cp target/wasm32-unknown-unknown/release/audit_style_kernel.wasm dist-selector/audit_style_kernel.wasm
 cd ../..
 node --test test/air-style-kernel/*.test.mjs
+node --test test/air-style/selector-parse-rust-parity.test.mjs test/air-vnode/query-selector-parse-rust-parity.test.mjs
 ```
 
 (Note: Node 24's `node --test` takes file/glob arguments; pass
@@ -1373,6 +1495,40 @@ node --test test/air-style-kernel/*.test.mjs
   `d61b4308d20e700081cd23bdb86e6ecb39fceec70f55b4a7ac5ad1ece67d4abb`) keeps
   its 11 `ust1_*` exports for the M168 parity harness; the M182 feature gate
   changed its bytes while preserving size/exports/imports.
+- M392 wasm artifacts (VNODE-1a selector parser slice; all rebuilt in the
+  same commit because adding `src/selector_parse.rs` shifts the wasm string
+  pool layout even with the feature off, and the embedded absolute source
+  paths moved from the M369 `wt-369` worktree to `wt-392`; valid-input
+  records/side bytes and every export surface are unchanged, and every
+  artifact was rebuilt twice in clean temp `CARGO_TARGET_DIR`s with
+  byte-identical results):
+  - `dist/audit_style_kernel.wasm`: 701,849 B, sha256
+    `e495302af2d977b58120ad8248e03c49f70eaf35f88e91987a611d256c4adfbd`
+    (default features, 0 imports, 15 `air_style_*` / 18 exports; M369
+    provenance was 701,849 B / `2d789f57…b6d749b9`).
+  - `dist-v3/audit_style_kernel.wasm`: 708,460 B, sha256
+    `8f68c7b5435dd3a33a89e8da73fa783e00ed6f6130166ee544648d62dc957b60`
+    (`--features abi-v3`, 17 / 20; M369 provenance 708,460 B /
+    `0d22de8f…1f4249c`).
+  - `dist-content/audit_style_kernel.wasm`: 727,345 B, sha256
+    `68d17d6cebb959e6920506a619dbd9575a93e77ef1027941e809b112ac81c738`
+    (`--features content-info`, 18 / 21; M369 provenance 727,353 B /
+    `a1ac0d0c…09bc93`; the −8 B is the string-pool re-layout, not a code
+    change).
+  - `dist-content-v3/audit_style_kernel.wasm`: 733,954 B, sha256
+    `4d4b403a50d653163cf2379ac841b8943205476ca6503d56ea14ef54572cb31c`
+    (`--features abi-v3,content-info`, 20 / 23; M369 provenance 733,954 B /
+    `692afdfd…375457a`).
+  - `dist-selector/audit_style_kernel.wasm` (new, M392):
+    `--features selector-parse`, 768,942 B, sha256
+    `da73d94d2fd7d279bf4f6f907aefeab6b81d12946aa8b06c9e6a896b621f5e33`,
+    0 imports, 26 exports (`memory`, 23 `air_style_*` = 15 default + 8
+    `air_style_selector_*`, `__data_end`, `__heap_base`), ABI version 1.
+  - Core rebuild needed (out of scope, reported): `crates/audit-core` dists
+    embed the pre-M392 style kernel and need their next rebuild to pick up
+    the new style-kernel bytes (no behavior change); linking the selector
+    exports into the unified core requires a future default-off `abi-v4`
+    profile + `CAP_SELECTOR` per M357 survey §4/§9 S4.
 - `node --test test/air-kernel-bridge/style-kernel-bridge.test.mjs`: 29
   passed / 3 failed at M182 — the 3 out-of-scope failures still assert the
   pre-M182 SST1 v2 header/f64 side rows on the standalone wasm bytes and need

@@ -20,6 +20,13 @@ abi-v3 = []
 # abi-v3). Off by default so the standalone default dist keeps 15 / 18 and
 # the abi-v3 dist keeps 17 / 20.
 content-info = []
+# M392: VNODE-1a selector parser slice — adds the `air_style_selector_*`
+# exports (8 functions: abi_version, parse, program_ptr/len, error_code,
+# error_position, error_message_ptr/len) backed by `src/selector_parse.rs`.
+# Off by default so the committed default / abi-v3 / content-info surfaces
+# stay frozen (23 `air_style_*` functions / 26 wasm exports with
+# `selector-parse` alone; 28 / 31 combined with abi-v3 + content-info).
+selector-parse = []
 
 [lib]
 name = "audit_style_kernel"

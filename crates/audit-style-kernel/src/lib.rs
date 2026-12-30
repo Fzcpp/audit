@@ -4,6 +4,9 @@
 //! Standalone crate (can later fold into `audit-layout-kernel`). Implements:
 //!   - native APR1 v1 decode (`apr1`),
 //!   - bucket-indexed selector matching + media evaluation (`selector`),
+//!   - selector-string parsing for both runtime dialects (`selector_parse`,
+//!     VNODE-1a M392; ABI exports behind the default-off `selector-parse`
+//!     feature),
 //!   - cascade / custom properties / shorthand / inheritance / legacy record
 //!     computation (`cascade`),
 //!   - StyleRecord v2 128-word emit + typed side tables (`emit`,
@@ -25,6 +28,7 @@ pub mod emit;
 pub mod grid;
 pub mod rev1;
 pub mod selector;
+pub mod selector_parse;
 pub mod side_tables;
 pub mod tree;
 pub mod ust1;
