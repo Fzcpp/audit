@@ -109,7 +109,6 @@ test('M1491 engine-entry exports the AIR1 wx engine surface and drops the retire
     'createWxAirBoot',
     'createWxAirHost',
     'createWxFontShaper',
-    'createWxFontMetricsProvider',
     'bootWxAuditEngine',
     'createWxAuditEngineBoot',
     'instantiateWxWasm',
@@ -121,7 +120,8 @@ test('M1491 engine-entry exports the AIR1 wx engine surface and drops the retire
   assert.equal(engineEntryModule.createWxAirBoot, createWxAirBoot);
   assert.equal(engineEntryModule.createWxAirHost, wxAirHostModule.createWxAirHost);
   assert.equal(engineEntryModule.createWxFontShaper, wxAirFontModule.createWxFontShaper);
-  assert.equal(engineEntryModule.createWxFontMetricsProvider, wxAirFontModule.createWxFontMetricsProvider);
+  assert.equal(Object.prototype.hasOwnProperty.call(engineEntryModule, 'createWxFontMetricsProvider'), false, 'retired createWxFontMetricsProvider re-export must be gone');
+  assert.equal(Object.prototype.hasOwnProperty.call(wxAirFontModule, 'createWxFontMetricsProvider'), false);
   assert.equal(engineEntryModule.instantiateWxWasm, wxWasmLoaderModule.instantiateWxWasm);
   assert.equal(engineEntryModule.validateWasmExports, wxWasmLoaderModule.validateWasmExports);
   assert.equal(engineEntryModule.WX_AIR_BOOT_SCHEMA_VERSION, WX_AIR_BOOT_SCHEMA_VERSION);

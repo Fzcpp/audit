@@ -565,7 +565,6 @@ test('M475 vm parity: minified real bundle exports match unminified bundle and r
     'createWxAirBoot',
     'createWxAirHost',
     'createWxFontShaper',
-    'createWxFontMetricsProvider',
     'bootWxAuditEngine',
     'createWxAuditEngineBoot',
     'instantiateWxWasm',

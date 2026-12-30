@@ -65,7 +65,6 @@ const AIR1_EXPORT_NAMES = [
   'createWxAirBoot',
   'createWxAirHost',
   'createWxFontShaper',
-  'createWxFontMetricsProvider',
   'bootWxAuditEngine',
   'createWxAuditEngineBoot',
   'instantiateWxWasm',
