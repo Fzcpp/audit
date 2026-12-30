@@ -418,6 +418,82 @@ fn hidden_inherited_context_refs_stay_fail_closed() {
 }
 
 #[test]
+fn hidden_mixed_side_ref_words_reject_on_first_non_paint_word() {
+    // M346 r1: a paint-only word (112/113/114/119) must not mask a later
+    // inherited-context / non-paint word on a hidden element. The hidden path
+    // rejects on the first non-paint-only unsupported SideRef word while the
+    // visible path keeps its first-word attribution unchanged.
+    let rect = Some([0.0, 0.0, 40.0, 20.0]);
+    let nodes = [node(-1, 0, 0, 1, 0, u32::MAX, NODE_KIND_ELEMENT, rect)];
+
+    let hidden_row = |words: &[usize]| {
+        let mut row = with_bg(with_visibility(style_row(), 1), [1.0, 0.0, 0.0, 1.0]);
+        for &word in words {
+            row[word] = 1;
+        }
+        row
+    };
+    let visible_row = |words: &[usize]| {
+        let mut row = with_bg(style_row(), [1.0, 0.0, 0.0, 1.0]);
+        for &word in words {
+            row[word] = 1;
+        }
+        row
+    };
+
+    // hidden 114 (backgroundLayers, paint-only 7) + 117 (textExtras, 10)
+    // -> feature 10, not silently accepted.
+    let err = build(&nodes, &[], &[hidden_row(&[114, 117])], &[], &[]).unwrap_err();
+    assert_eq!(err, PlanError::Unsupported { feature: 10, node: 1 });
+    // hidden 112 (filters 5) + 115 (gridTracks 8) -> feature 8.
+    let err = build(&nodes, &[], &[hidden_row(&[112, 115])], &[], &[]).unwrap_err();
+    assert_eq!(err, PlanError::Unsupported { feature: 8, node: 1 });
+    // hidden 113 (backdropFilters 6) + 118 (tableStyle 11) -> feature 11.
+    let err = build(&nodes, &[], &[hidden_row(&[113, 118])], &[], &[]).unwrap_err();
+    assert_eq!(err, PlanError::Unsupported { feature: 11, node: 1 });
+    // hidden 112 + 119: both paint-only -> accepted, no items.
+    let items = build(&nodes, &[], &[hidden_row(&[112, 119])], &[], &[]).unwrap();
+    assert!(items.is_empty());
+    // Visible control keeps first-word attribution: 114 + 117 -> feature 7.
+    let err = build(&nodes, &[], &[visible_row(&[114, 117])], &[], &[]).unwrap_err();
+    assert_eq!(err, PlanError::Unsupported { feature: 7, node: 1 });
+
+    // Feature-off decode exposes both features: first unsupported (7) and
+    // first non-paint-only (10).
+    #[cfg(not(feature = "abi-v2"))]
+    {
+        let decoded = decode_style(&hidden_row(&[114, 117])).unwrap();
+        assert_eq!(decoded.side_ref_feature, Some(7));
+        assert_eq!(decoded.side_ref_non_paint_feature, Some(10));
+        let decoded = decode_style(&hidden_row(&[112, 119])).unwrap();
+        assert_eq!(decoded.side_ref_feature, Some(5));
+        assert_eq!(decoded.side_ref_non_paint_feature, None);
+    }
+    // Under abi-v2 the consumed words (112/113/114/117) decode into refs; the
+    // first non-paint unsupported word is still tracked separately.
+    #[cfg(feature = "abi-v2")]
+    {
+        let decoded = decode_style(&hidden_row(&[114, 117])).unwrap();
+        assert_eq!(decoded.side_ref_feature, None);
+        assert_eq!(decoded.side_ref_non_paint_feature, None);
+        let decoded = decode_style(&hidden_row(&[112, 115])).unwrap();
+        assert_eq!(decoded.side_ref_feature, Some(8));
+        assert_eq!(decoded.side_ref_non_paint_feature, Some(8));
+        let decoded = decode_style(&hidden_row(&[112, 119])).unwrap();
+        #[cfg(not(feature = "abi-v5"))]
+        {
+            assert_eq!(decoded.side_ref_feature, Some(12));
+            assert_eq!(decoded.side_ref_non_paint_feature, None);
+        }
+        #[cfg(feature = "abi-v5")]
+        {
+            assert_eq!(decoded.side_ref_feature, None);
+            assert_eq!(decoded.side_ref_non_paint_feature, None);
+        }
+    }
+}
+
+#[test]
 fn display_none_prunes_before_visibility_and_side_refs() {
     let rect = Some([0.0, 0.0, 40.0, 20.0]);
     // display:none + hidden + paint-only side ref -> pruned, no error.

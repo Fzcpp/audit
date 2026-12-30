@@ -2008,13 +2008,21 @@ impl<'a> Walker<'a> {
         // backdropFilters, backgroundLayers, images) stop failing closed for a
         // hidden node; inherited-context words keep failing closed.
         let visible = !style.visibility_hidden;
-        if let Some(feature) = style.side_ref_feature {
-            if visible || !crate::style::side_ref_feature_is_paint_only(feature) {
-                return Err(PlanError::Unsupported {
-                    feature,
-                    node: node.node_id,
-                });
-            }
+        // Visible nodes report the first unsupported SideRef word (unchanged
+        // attribution). Hidden nodes skip paint-only words 112/113/114/119 but
+        // still reject the first non-paint-only unsupported word, so a
+        // paint-only word earlier in the row cannot mask a later
+        // inherited-context / non-paint word (e.g. 114 + 117 -> feature 10).
+        let side_ref_feature = if visible {
+            style.side_ref_feature
+        } else {
+            style.side_ref_non_paint_feature
+        };
+        if let Some(feature) = side_ref_feature {
+            return Err(PlanError::Unsupported {
+                feature,
+                node: node.node_id,
+            });
         }
         let gradient = if visible {
             self.resolve_gradient(node, &style)?

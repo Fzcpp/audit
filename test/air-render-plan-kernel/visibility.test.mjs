@@ -344,6 +344,53 @@ test('visibility kernel fail-closed negatives and paint-only skip through the wa
   kernel.wasm.air_render_session_free(r.handle);
 });
 
+test('visibility hidden mixed SideRef words reject on first non-paint word', async () => {
+  const kernel = await kernelPromise;
+  const b = new SceneBuilder({ width: 100, height: 80 });
+  b.addElement({ nodeId: 1, rect: [0, 0, 100, 80], style: { bgColor: [0.2, 0.3, 0.4, 1] } });
+  const viewport = { width: 100, height: 80, dpr: 1, scrollX: 0, scrollY: 0 };
+  const base = b.encode();
+  const runWords = (hidden, words) => {
+    const tables = cloneTables(base);
+    if (hidden) tables.styles[styleRowOffset(tables, 0) + 87] = 1;
+    for (const word of words) tables.styles[styleRowOffset(tables, 0) + word] = 1;
+    return runKernelTables(kernel, viewport, tables);
+  };
+
+  // A paint-only word earlier in the row must never mask a later non-paint /
+  // inherited-context word on a hidden element.
+  let r = runWords(true, [114, 117]);
+  assert.equal(r.status, STATUS_UNSUPPORTED_FEATURE);
+  assert.equal(r.unsupportedFeature, 10);
+  assert.equal(r.unsupportedNode, 1);
+  kernel.wasm.air_render_session_free(r.handle);
+
+  r = runWords(true, [112, 115]);
+  assert.equal(r.status, STATUS_UNSUPPORTED_FEATURE);
+  assert.equal(r.unsupportedFeature, 8);
+  assert.equal(r.unsupportedNode, 1);
+  kernel.wasm.air_render_session_free(r.handle);
+
+  r = runWords(true, [113, 118]);
+  assert.equal(r.status, STATUS_UNSUPPORTED_FEATURE);
+  assert.equal(r.unsupportedFeature, 11);
+  assert.equal(r.unsupportedNode, 1);
+  kernel.wasm.air_render_session_free(r.handle);
+
+  // Both words paint-only (filters 112 + images 119) -> accepted, no items.
+  r = runWords(true, [112, 119]);
+  assert.equal(r.status, STATUS_OK);
+  assert.equal(r.itemCount, 0);
+  kernel.wasm.air_render_session_free(r.handle);
+
+  // Visible control keeps first-word attribution unchanged: 114 + 117 -> 7.
+  r = runWords(false, [114, 117]);
+  assert.equal(r.status, STATUS_UNSUPPORTED_FEATURE);
+  assert.equal(r.unsupportedFeature, 7);
+  assert.equal(r.unsupportedNode, 1);
+  kernel.wasm.air_render_session_free(r.handle);
+});
+
 test('visibility hidden pseudo returns before pseudo subcase flags (decoration fails closed only when visible)', async () => {
   const kernel = await kernelPromise;
   const viewport = { width: 100, height: 80, dpr: 1, scrollX: 0, scrollY: 0 };

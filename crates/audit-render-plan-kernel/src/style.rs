@@ -119,8 +119,16 @@ pub struct DecodedStyle {
     /// 0 and `AUX_NONE` both decode to `None`.
     pub transform_ref: Option<u32>,
     /// First non-zero SideRef word 109..119 mapped to a feature code (2..12),
-    /// if any.
+    /// if any. Used for visible-node attribution (unchanged).
     pub side_ref_feature: Option<u32>,
+    /// First non-zero *non-paint-only* unsupported SideRef word 109..119 mapped
+    /// to a feature code (2..12), if any. A visibility-hidden element skips
+    /// paint-only words 112/113/114/119 but rejects on this feature, so a
+    /// paint-only word earlier in the row (e.g. 114 backgroundLayers) can
+    /// never mask a later inherited-context / non-paint word (e.g. 117
+    /// textExtras -> feature 10). Under `abi-v2` the consumed words are
+    /// skipped by the same scan as `side_ref_feature`.
+    pub side_ref_non_paint_feature: Option<u32>,
     /// StyleRecord v2 word 111 raw clipShapes side-ref id (1-based row id)
     /// under Cargo feature `abi-v2`; 0 and `SIDE_REF_NONE` both decode to
     /// `None`. When the feature is off word 111 stays in `side_ref_feature`
@@ -366,6 +374,7 @@ pub fn decode_style(row: &[u32]) -> Result<DecodedStyle, StyleError> {
     };
 
     let mut side_ref_feature = None;
+    let mut side_ref_non_paint_feature = None;
     for word in WORD_SIDE_REF_UNSUPPORTED_FIRST..=WORD_SIDE_REF_LAST {
         if word == WORD_TRANSFORM_REF {
             continue;
@@ -385,8 +394,15 @@ pub fn decode_style(row: &[u32]) -> Result<DecodedStyle, StyleError> {
             continue;
         }
         if row[word] != 0 {
-            side_ref_feature = Some((word - WORD_SIDE_REF_FIRST + 1) as u32);
-            break;
+            let feature = (word - WORD_SIDE_REF_FIRST + 1) as u32;
+            if side_ref_feature.is_none() {
+                side_ref_feature = Some(feature);
+            }
+            if side_ref_non_paint_feature.is_none()
+                && !side_ref_feature_is_paint_only(feature)
+            {
+                side_ref_non_paint_feature = Some(feature);
+            }
         }
     }
 
@@ -410,6 +426,7 @@ pub fn decode_style(row: &[u32]) -> Result<DecodedStyle, StyleError> {
         gradient_ref,
         transform_ref,
         side_ref_feature,
+        side_ref_non_paint_feature,
         #[cfg(feature = "abi-v2")]
         clip_shape_ref,
         #[cfg(feature = "abi-v2")]

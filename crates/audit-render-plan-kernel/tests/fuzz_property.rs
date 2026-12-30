@@ -19,7 +19,9 @@ use audit_render_plan_kernel::plan::{
     build_plan, write_item_matrix_row, write_item_row, Item, PlanError, PlanInput, Viewport,
 };
 use audit_render_plan_kernel::session::RenderSession;
-use audit_render_plan_kernel::style::{decode_style, decode_z_index, StyleError};
+use audit_render_plan_kernel::style::{
+    decode_style, decode_z_index, side_ref_feature_is_paint_only, StyleError,
+};
 use audit_render_plan_kernel::transform::{decode_transform, Matrix6};
 use audit_render_plan_kernel::{
     GLYPH_STRIDE_U32, GRADIENT_STOP_STRIDE_U32, GRADIENT_STRIDE_U32, INSTANCE_STRIDE_FLOATS,
@@ -389,6 +391,24 @@ fn fuzz_style_decode_classifies_errors_and_upholds_invariants() {
                     assert_ne!(feature, 3, "word 110 is the supported transform ref");
                     let word = feature as usize + 108 - 1;
                     assert_ne!(row[word], 0);
+                }
+                // M346: the first non-paint-only unsupported SideRef word is
+                // tracked separately so a paint-only word (112/113/114/119)
+                // can never mask a later inherited-context / non-paint word.
+                if let Some(feature) = style.side_ref_non_paint_feature {
+                    assert!((2..=12).contains(&feature));
+                    assert_ne!(feature, 3, "word 110 is the supported transform ref");
+                    assert!(
+                        !side_ref_feature_is_paint_only(feature),
+                        "side_ref_non_paint_feature must not be paint-only"
+                    );
+                    let word = feature as usize + 108 - 1;
+                    assert_ne!(row[word], 0);
+                }
+                if let (Some(first), Some(non_paint)) =
+                    (style.side_ref_feature, style.side_ref_non_paint_feature)
+                {
+                    assert!(non_paint >= first, "non-paint feature is first or later");
                 }
                 if style.gradient_ref.is_some() {
                     assert_ne!(row[108], 0);

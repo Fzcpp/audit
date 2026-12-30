@@ -151,9 +151,13 @@ the plan interns no stops). The parity harness maps a 0-based JS
    width unit 13, unknown enum 14) still fail closed during decode before the
    subtree is pruned. For a visibility-hidden element, paint-only SideRef words
    112 (filters), 113 (backdropFilters), 114 (backgroundLayers) and 119
-   (images) are skipped instead of failing closed (own paint emits nothing);
-   inherited-context words 109/111/117 and non-paint words 115/116/118 keep
-   failing closed.
+   (images) are skipped instead of failing closed (own paint emits nothing),
+   while the first non-paint-only unsupported word still fails closed — a
+   paint-only word earlier in the row never masks a later inherited-context /
+   non-paint word (e.g. hidden 114 + 117 -> feature 10, hidden 112 + 115 ->
+   feature 8, hidden 113 + 118 -> feature 11; hidden 112 + 119 -> accepted).
+   Visible-node attribution stays the first unsupported SideRef word
+   (`side_ref_feature`); hidden nodes use `side_ref_non_paint_feature`.
 2b. **Legacy single gradient** (`GRAD_REF`, style word 108, `paintBoxSurface`
    legacy `if (!backgroundEmitted)` branch):
    - word 108 = 0 or `0xffffffff` (`AUX_NONE`) => no gradient. Any other value
@@ -2787,6 +2791,12 @@ stays 43 functions / 46 exports / 0 imports, `abi-v2` 52/55, `abi-v3` 55/58,
   and paint-only SideRef words 112 (filters, feature 5), 113
   (backdropFilters, 6), 114 (backgroundLayers, 7) and 119 (images, 12) no
   longer fail closed for a hidden element even when no side rows are staged.
+  A hidden element still rejects the first non-paint-only unsupported SideRef
+  word (`DecodedStyle::side_ref_non_paint_feature`), so a paint-only word
+  earlier in the row cannot mask a later inherited-context / non-paint word
+  (e.g. hidden 114 + 117 -> feature 10, 112 + 115 -> feature 8, 113 + 118 ->
+  feature 11; 112 + 119 -> accepted). Visible nodes keep first-word
+  attribution (`side_ref_feature`).
 - The hidden element still walks its children with the full context: content
   clip from the post-layout rect (`content_clip_rect`), accumulated opacity
   `clamp01(ctx.opacity * style.opacity)` (no group is emitted, so the hidden
@@ -2798,9 +2808,10 @@ stays 43 functions / 46 exports / 0 imports, `abi-v2` 52/55, `abi-v3` 55/58,
   row carries word 87 = 1 stays hidden.
 - Inherited-context / non-paint SideRef words stay fail-closed for a hidden
   element: shadows 109 (feature 2), clipShapes 111 (4), textExtras 117 (10),
-  gridTracks 115 (8), animations 116 (9), tableStyle 118 (11). Missing side
-  rows for 109/111/117 still fail closed (documented limitation vs the JS
-  oracle's no-op).
+  gridTracks 115 (8), animations 116 (9), tableStyle 118 (11) — including
+  mixed rows where a paint-only word precedes them. Missing side rows for
+  109/111/117 still fail closed (documented limitation vs the JS oracle's
+  no-op).
 - abi-v2 (not abi-v4) group-isolation check (`FEATURE_GROUP_ISOLATION` 24) is
   gated on `visible`: a hidden `opacity < 1` element with its own filter no
   longer errors. The descendant trigger scan (`subtree_has_filter_trigger`) is
@@ -2833,8 +2844,8 @@ stays 43 functions / 46 exports / 0 imports, `abi-v2` 52/55, `abi-v3` 55/58,
 
 ### Coverage (M346)
 
-- Rust `crates/audit-render-plan-kernel/tests/visibility.rs` (7 default tests,
-  10 with `abi-v2`/`abi-v3`, 11 with `abi-v4`/`abi-v5`): enum decode 0/1/2 and
+- Rust `crates/audit-render-plan-kernel/tests/visibility.rs` (8 default tests,
+  11 with `abi-v2`/`abi-v3`, 12 with `abi-v4`/`abi-v5`): enum decode 0/1/2 and
   >2 -> 14; hidden / collapse root emits no items; hidden ancestor + visible
   child keeps content clip and opacity (and hidden intermediate + visible
   grandchild); hidden text suppressed (shared parent row and own hidden row)
@@ -2850,9 +2861,11 @@ stays 43 functions / 46 exports / 0 imports, `abi-v2` 52/55, `abi-v3` 55/58,
   abi-v2 filter/backdrop/backgroundLayers skip and inherited-context
   fail-closed; abi-v2 group-isolation gating and visibility-agnostic subtree
   scan; abi-v4 hidden blend emits no group, hidden filter triggers visible
-  ancestor group, hidden filter emits no item. Updated
+  ancestor group, hidden filter emits no item; hidden mixed SideRef rows
+  reject on the first non-paint word (114+117 -> feature 10, 112+115 -> 8,
+  113+118 -> 11; 112+119 -> OK; visible 114+117 -> feature 7). Updated
   `tests/plan_slice.rs` and `tests/fuzz_property.rs` visibility pins.
-- JS `test/air-render-plan-kernel/visibility.test.mjs` (7 tests, feature-off
+- JS `test/air-render-plan-kernel/visibility.test.mjs` (8 tests, feature-off
   `dist/` wasm + JS oracle `buildRenderPlan` parity): hidden/collapse root
   emits no items vs visible control; hidden ancestor + explicit visible
   child/grandchild clip + opacity parity; hidden text suppressed and explicit
@@ -2860,31 +2873,39 @@ stays 43 functions / 46 exports / 0 imports, `abi-v2` 52/55, `abi-v3` 55/58,
   explicit visible pseudo paints; wasm ABI fail-closed negatives (word 87 = 3
   -> feature 14, hidden paint-only 112/114/119 skip vs visible features
   5/7/12, hidden 109 still feature 2, `display:none` decode-before-prune);
-  hidden pseudo returns before decoration flag (visible -> feature 25); item
-  stride 72 / instance stride 44 unchanged. `helpers.mjs` `stylePair` /
+  hidden pseudo returns before decoration flag (visible -> feature 25);
+  hidden mixed SideRef rows reject on the first non-paint word (114+117 ->
+  feature 10, 112+115 -> 8, 113+118 -> 11; 112+119 -> OK; visible 114+117 ->
+  feature 7); item stride 72 / instance stride 44 unchanged. `helpers.mjs`
+  `stylePair` /
   `SceneBuilder` now propagate computed visibility into word 87 and the JS
   oracle style object. Updated `test/air-render-plan-kernel/abi.test.mjs`
   visibility block (hidden root leaves the explicit-visible text child
   painting; collapse + hidden text row yields 0 items; word 87 = 3 -> feature
   14).
-- Run results at M346 commit time: default `cargo test` all suites pass;
-  `abi-v2` / `abi-v3` / `abi-v4` / `abi-v5` pass all suites except the
-  pre-existing stale `abi_v2.rs` `js_encoded_ust1_fixture_decodes_and_resolves`
-  pin (also fails at base 4bf92825, documented at M243/M297/M335);
-  `node --test test/air-render-plan-kernel/*.test.mjs` passes 80 tests with 43
-  feature-on artifact skips and only the pre-existing stale
-  `abi-v2.test.mjs` UST1 fixture pin failing (also fails at base).
+- Run results at M346 commit time (r1 rework included): default `cargo test` all
+  suites pass; `abi-v2` / `abi-v3` / `abi-v4` / `abi-v5` pass all suites except
+  the pre-existing stale `abi_v2.rs`
+  `js_encoded_ust1_fixture_decodes_and_resolves` pin (also fails at base
+  4bf92825, documented at M243/M297/M335); `node --test
+  test/air-render-plan-kernel/*.test.mjs` passes 81 tests with 43 feature-on
+  artifact skips and only the pre-existing stale `abi-v2.test.mjs` UST1
+  fixture pin failing (also fails at base).
 
-### Provenance (M346, 2026-12-30)
+### Provenance (M346, 2026-12-30; r1 rework)
 
 Committed feature-off `dist/audit_render_plan_kernel.wasm` rebuilt from this
-tree: **165,427 B**, sha256
-`57ec39d08f4992158035292a9b7e810201844b689d84512683a006666ae69ecc`, 0 imports,
+tree: **165,864 B**, sha256
+`dd5ee027a6d52fc0cde5bc0dec34b99465204b9b4585f3f3be9998a265c6c2e1`, 0 imports,
 46 exports (43 functions + `memory` / `__data_end` / `__heap_base`); two fresh
 `CARGO_TARGET_DIR` offline `--locked` release rebuilds were byte-identical
-(same sha256; the pre-M346 artifact was 165,656 B, sha256
+(same sha256). The r1 first-cut artifact was 165,427 B, sha256
+`57ec39d08f4992158035292a9b7e810201844b689d84512683a006666ae69ecc`; the
+pre-M346 artifact was 165,656 B, sha256
 `1c47c53e096ee535a9f9b9ee36140e03e84c39b9a1468a67e6c255a51dfb7ef2`; size/sha
-are provenance only — no exact pin is asserted by tests). `core_embed` export
+are provenance only — no exact pin is asserted by tests. The r1 rework adds
+`DecodedStyle::side_ref_non_paint_feature` (first non-paint-only unsupported
+SideRef word) and the hidden-element mixed-row rejection. `core_embed` export
 counts are unchanged (43/52/55/68/73 functions, 46/55/58/71/76 exports), so
 `crates/audit-core` is not touched by this mission (the core rebuild that
 embeds this kernel into `dist-v2` / `dist-v3` is a follow-up).
