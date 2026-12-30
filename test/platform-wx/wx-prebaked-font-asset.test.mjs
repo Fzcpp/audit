@@ -1,6 +1,7 @@
 // Phase F F-4/F-5/F-3: wx-build auto-bakes a FontAsset (FAF1) into
 // games/<id>/font.faf1 with the real shaper wasm (site charset + host TTF),
-// bootGame injects it by default (fontAsset/fontAssetFamily/strictFontAsset)
+// bootGame injects it by default (fontAsset/fontAssetFamily; retired
+// strictFontAsset is rejected fail-closed)
 // and keeps the explicit .ttf path mutually exclusive. Pure Node
 // (L1-static-file-bytes-only / L1-static-host-shim).
 import test from 'node:test';
@@ -441,7 +442,7 @@ test('Phase F F-4: missing glyph coverage, invalid font bytes, option conflicts 
   });
 });
 
-test('Phase F F-3: bootGame requires packaged font.faf1 fail-closed (fontAsset/fontAssetFamily/strictFontAsset), supports explicit paths, rejects corrupt/missing and removed legacy .ttf options', async () => {
+test('Phase F F-3: bootGame requires packaged font.faf1 fail-closed (fontAsset/fontAssetFamily; strictFontAsset rejected), supports explicit paths, rejects corrupt/missing and removed legacy .ttf options', async () => {
   const ttf = makeCoveringTtf();
   const faf1 = await bakeFixtureFont(ttf);
 
@@ -454,21 +455,27 @@ test('Phase F F-3: bootGame requires packaged font.faf1 fail-closed (fontAsset/f
     const opts = captured[0];
     assert.deepEqual(new Uint8Array(opts.fontAsset), faf1);
     assert.equal(opts.fontAssetFamily, 'audit-wx-font');
-    assert.equal(opts.strictFontAsset, true);
+    assert.equal(Object.prototype.hasOwnProperty.call(opts, 'strictFontAsset'), false, 'retired strictFontAsset is not injected');
     assert.equal(Object.prototype.hasOwnProperty.call(opts, 'fontFaces'), false);
     assert.equal(Object.prototype.hasOwnProperty.call(opts, 'fontAssetPath'), false, 'entry-only fontAssetPath must not leak');
   }
 
-  // Caller overrides: fontFamily binds asset family; explicit family/strict win.
+  // Caller overrides: fontFamily binds asset family; explicit family wins;
+  // retired strictFontAsset is rejected fail-closed and never forwarded.
   {
     const { entry, captured } = makeEntryWithFiles(bootFiles({ fontAssetBytes: faf1 }));
     await entry.loadSubpackage('audit-smoke');
-    await entry.bootGame('audit-smoke', { fontFamily: 'GameSans', strictFontAsset: false });
+    await assert.rejects(
+      entry.bootGame('audit-smoke', { fontFamily: 'GameSans', strictFontAsset: false }),
+      (e) => e.code === 'WX_ENTRY_STRICT_FONT_ASSET_UNSUPPORTED',
+    );
+    assert.equal(captured.length, 0, 'retired strictFontAsset must never call createAirBoot');
+    await entry.bootGame('audit-smoke', { fontFamily: 'GameSans' });
     assert.equal(captured[0].fontAssetFamily, 'GameSans');
-    assert.equal(captured[0].strictFontAsset, false);
+    assert.equal(Object.prototype.hasOwnProperty.call(captured[0], 'strictFontAsset'), false);
     await entry.bootGame('audit-smoke', { fontFamily: 'GameSans', fontAssetFamily: 'BoundFamily' });
     assert.equal(captured[1].fontAssetFamily, 'BoundFamily');
-    assert.equal(captured[1].strictFontAsset, true);
+    assert.equal(Object.prototype.hasOwnProperty.call(captured[1], 'strictFontAsset'), false);
   }
 
   // Explicit fontAssetPath reads the named subpackage file; missing/invalid fail closed.

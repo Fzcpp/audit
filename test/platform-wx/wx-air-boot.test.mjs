@@ -943,7 +943,7 @@ test('options.html boots on one VirtualDocument with real AirFontShaper/provider
     assert.deepEqual(stats.viewport, { width: 390, height: 844, dpr: 2 });
     assert.ok(stats.assembly && stats.assembly.css && stats.assembly.css.ruleCount >= 4);
     assert.ok(stats.input && stats.input.connects === 1);
-    assert.equal(stats.font.metricsProviderOverridden, false);
+    assert.equal(stats.font.metricsProviderOverridden, undefined, 'retired metrics override telemetry is removed');
     assert.deepEqual(boot.getStats().font.openedFaces, boot.stats.font.openedFaces);
   } finally {
     boot.dispose();
@@ -1115,9 +1115,9 @@ test('html <script> text is never executed; only the injected native runGameScri
 });
 
 // ---------------------------------------------------------------------------
-// (c) font config strictness + metrics override + byte-mode shaper load
+// (c) font config strictness + retired metrics provider options + byte-mode shaper load
 // ---------------------------------------------------------------------------
-test('missing font faces and missing metrics override fail closed (no guessed 0.5em metrics)', async () => {
+test('missing baked FontAsset fails closed (no guessed 0.5em metrics)', async () => {
   const mock = createMockWx();
   await assert.rejects(
     createWxAirBoot({ wx: mock.wx, screenCanvas: mock.state.screenCanvas, html: UI_HTML }),
@@ -1129,57 +1129,75 @@ test('missing font faces and missing metrics override fail closed (no guessed 0.
   assert.equal(mock.state.resizeHandlers.length, 0);
   assert.equal(mock.state.rafLog.length, 0);
 
+  // Raw .ttf faces alone never satisfy the metric authority requirement.
+  const facesOnlyMock = createMockWx();
+  await assert.rejects(
+    rawCreateWxAirBoot({
+      wx: facesOnlyMock.wx,
+      screenCanvas: facesOnlyMock.state.screenCanvas,
+      html: UI_HTML,
+      precompiledRules: UI_RULES_BYTES,
+      fontFaces: { TestSans: TTF },
+      fontFamily: 'TestSans',
+    }),
+    (err) => err instanceof WxAirBootError && err.code === WX_AIR_BOOT_ERROR_CODES.FONT_REQUIRED,
+  );
+  assert.equal(facesOnlyMock.state.wasmCalls.length, 0, 'missing FontAsset must reject before wasm work');
+  assert.equal(liveTouchListeners(facesOnlyMock.state), 0);
+});
+
+test('retired fontMetricsProvider/metricsProvider options fail closed WX_AIR_BOOT_INVALID_OPTIONS before host/wasm work', async () => {
+  const override = {
+    hasKerning: false,
+    getAdvance() { return 10; },
+    getKern() { return 0; },
+    getMetrics() {
+      return { unitsPerEm: 1000, ascent: 12, descent: 3, lineGap: 0, ascentPx: 12, descentPx: 3, lineGapPx: 0, lineHeightPx: 16, sizePx: 16 };
+    },
+  };
+  for (const key of ['fontMetricsProvider', 'metricsProvider']) {
+    for (const withFontAsset of [false, true]) {
+      const mock = createMockWx();
+      const opts = {
+        wx: mock.wx,
+        screenCanvas: mock.state.screenCanvas,
+        html: UI_HTML,
+        precompiledRules: UI_RULES_BYTES,
+        fontFaces: { TestSans: TTF },
+        fontFamily: 'TestSans',
+        [key]: override,
+      };
+      if (withFontAsset) {
+        opts.fontAsset = TEST_FONT_ASSET_BYTES;
+        opts.fontAssetFamily = 'TestSans';
+      }
+      await assert.rejects(
+        rawCreateWxAirBoot(opts),
+        (err) => err instanceof WxAirBootError
+          && err.code === WX_AIR_BOOT_ERROR_CODES.INVALID_OPTIONS
+          && err.errCode === WX_AIR_BOOT_ERROR_CODES.INVALID_OPTIONS
+          && new RegExp(key).test(err.message)
+          && /FontAsset/.test(err.message),
+        `${key} withFontAsset=${withFontAsset}`,
+      );
+      assert.equal(mock.state.wasmCalls.length, 0, `${key} must fail before wasm instantiation`);
+      assert.equal(liveTouchListeners(mock.state), 0, `${key} must fail before host subscription`);
+      assert.equal(mock.state.resizeHandlers.length, 0, `${key} must fail before host subscription`);
+    }
+  }
+
   const malformedMock = createMockWx();
   await assert.rejects(
-    createWxAirBoot({
+    rawCreateWxAirBoot({
       wx: malformedMock.wx,
       screenCanvas: malformedMock.state.screenCanvas,
       html: UI_HTML,
+      precompiledRules: UI_RULES_BYTES,
       fontMetricsProvider: { getAdvance() { return 8; } },
     }),
     (err) => err instanceof WxAirBootError && err.code === WX_AIR_BOOT_ERROR_CODES.INVALID_OPTIONS,
   );
   assert.equal(liveTouchListeners(malformedMock.state), 0);
-});
-
-test('documented fontMetricsProvider override drives deterministic metrics while shaper wasm still loads', async () => {
-  const mock = createMockWx();
-  let providerCalls = 0;
-  const override = {
-    hasKerning: false,
-    getAdvance(face, codePoint) {
-      providerCalls += 1;
-      assert.ok(codePoint === 65 || codePoint === 86);
-      return 10;
-    },
-    getKern() { return 0; },
-    getMetrics() {
-      providerCalls += 1;
-      return { unitsPerEm: 1000, ascent: 12, descent: 3, lineGap: 0, ascentPx: 12, descentPx: 3, lineGapPx: 0, lineHeightPx: 16, sizePx: 16 };
-    },
-  };
-  const boot = await createWxAirBoot({
-    wx: mock.wx,
-    screenCanvas: mock.state.screenCanvas,
-    html: '<html><body style="margin:0"><div id="t" style="width:200px;height:40px;font-family:Mystery;font-size:16px">AAAA</div></body></html>',
-    fontMetricsProvider: override,
-  });
-  try {
-    assert.equal(boot.fontMetricsProvider, override);
-    assert.equal(boot.assembly.fontEngine.metricsProvider, override);
-    assert.equal(boot.fontWasm.mode, 'wx-path');
-    assert.equal(boot.fontWasm.profile, 'audit-core');
-    assert.equal(boot.fontWasm.exportCount, CORE_WASM_EXPORT_COUNT);
-    assert.deepEqual(boot.fontWasm.openedFaces, []);
-    assert.equal(boot.stats.font.metricsProviderOverridden, true);
-    const frame = boot.renderFrame(16);
-    assert.equal(frame.rendered, true);
-    assert.equal(frame.drawnGlyphs, 4);
-    assert.ok(providerCalls > 0, 'assembly layout/measure consulted the injected metrics provider');
-    assert.ok(mock.state.gl.state.draws.length >= 1);
-  } finally {
-    boot.dispose();
-  }
 });
 
 test('options.fontFaces also accepts assembly-style descriptor arrays and derives the default family', async () => {
@@ -1751,9 +1769,9 @@ test('Phase F keyframes: options.keyframes alias drives an explicit assembly key
 
 
 // Phase F F-3: FontAsset options forwarded through ASSEMBLY_OPTION_KEYS reach
-// the assembly FontAsset provider (no shaper-backed metricsProvider shadowing
-// it); strict mode stays the default and missing coverage fails closed.
-test('Phase F F-3 FontAsset: options.fontAsset/fontAssetFamily/strictFontAsset activate the FontAsset metrics provider through createWxAirBoot', async () => {
+// the assembly FontAsset provider; strict FontAsset coverage always fails
+// closed and the retired strictFontAsset switch is rejected fail-closed.
+test('Phase F F-3 FontAsset: options.fontAsset/fontAssetFamily activate the FontAsset metrics provider through createWxAirBoot', async () => {
   const baked = await bakeFontAsset({
     fontBytes: TTF,
     wasmBytes: WASM,
@@ -1783,7 +1801,7 @@ test('Phase F F-3 FontAsset: options.fontAsset/fontAssetFamily/strictFontAsset a
     assert.throws(
       () => boot.fontMetricsProvider.getAdvance({ family: 'TestSans', sizePx: 16 }, 66),
       (err) => err && err.code === 'AIR_FONT_ASSET_MISSING_ADVANCE',
-      'strictFontAsset default throws for uncovered code points',
+      'uncovered code points always fail closed (no relaxed strictFontAsset mode)',
     );
     const frame = boot.renderFrame(16);
     assert.equal(frame.rendered, true);
@@ -1793,25 +1811,26 @@ test('Phase F F-3 FontAsset: options.fontAsset/fontAssetFamily/strictFontAsset a
     boot.dispose();
   }
 
-  // strictFontAsset:false is forwarded (still fails closed without a shaper face).
-  const relaxedMock = createMockWx();
-  const relaxed = await createWxAirBoot({
-    wx: relaxedMock.wx,
-    screenCanvas: relaxedMock.state.screenCanvas,
-    html: UI_HTML,
-    fontAsset: baked.bytes,
-    fontAssetFamily: 'TestSans',
-    fontFamily: 'TestSans',
-    strictFontAsset: false,
-  });
-  try {
-    assert.equal(relaxed.assembly.fontEngine.fontAssetBacked, true);
-    assert.throws(
-      () => relaxed.fontMetricsProvider.getAdvance({ family: 'TestSans', sizePx: 16 }, 66),
-      (err) => err && err.code === 'AIR_FONT_ASSET_MISSING_ADVANCE',
+  // M273 retired strictFontAsset: both true and false fail closed at the wx level.
+  for (const strictFontAsset of [true, false]) {
+    const retiredMock = createMockWx();
+    await assert.rejects(
+      createWxAirBoot({
+        wx: retiredMock.wx,
+        screenCanvas: retiredMock.state.screenCanvas,
+        html: UI_HTML,
+        fontAsset: baked.bytes,
+        fontAssetFamily: 'TestSans',
+        fontFamily: 'TestSans',
+        strictFontAsset,
+      }),
+      (err) => err instanceof WxAirBootError
+        && err.code === WX_AIR_BOOT_ERROR_CODES.INVALID_OPTIONS
+        && /strictFontAsset/.test(err.message),
+      `strictFontAsset=${strictFontAsset}`,
     );
-  } finally {
-    relaxed.dispose();
+    assert.equal(retiredMock.state.wasmCalls.length, 0, 'strictFontAsset must fail before wasm instantiation');
+    assert.equal(liveTouchListeners(retiredMock.state), 0, 'strictFontAsset must fail before host subscription');
   }
 });
 
