@@ -23,6 +23,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::apr1::RuleTable;
+use crate::content::{parse_counter_list, parse_css_content};
 use crate::contract::*;
 use crate::emit::emit_node;
 use crate::selector::{get_attribute, node_id, pseudo_bit_for_name, MediaEnv, SelectorIndex};
@@ -892,6 +893,10 @@ fn is_valid_side_value(prop: &str, text: &str, opts: &FilterOpts) -> bool {
             }
             true
         }
+        "content" => parse_css_content(t).is_some(),
+        "counter-reset" | "counter-set" | "counter-increment" => {
+            parse_counter_list(t, prop).is_some()
+        }
         _ => true,
     }
 }
@@ -1447,6 +1452,10 @@ pub struct ResolveOutput {
     pub errors: Vec<u32>,
     pub side_tables: SideTables,
     pub resolved_nodes: u32,
+    /// Per-node ContentInfo rows (aligned with `records`); only built under
+    /// the default-off `content-info` feature (M252).
+    #[cfg(feature = "content-info")]
+    pub content_rows: Vec<Option<crate::content::ContentInfo>>,
 }
 
 pub fn resolve_all(table: &RuleTable, tree: &Tree) -> ResolveOutput {
@@ -1458,6 +1467,8 @@ pub fn resolve_all(table: &RuleTable, tree: &Tree) -> ResolveOutput {
         errors: vec![0u32; node_count],
         side_tables: SideTables::default(),
         resolved_nodes: 0,
+        #[cfg(feature = "content-info")]
+        content_rows: Vec::new(),
     };
     let mut entries: Vec<Option<ComputedEntry>> = vec![None; node_count];
     for node_index in 0..node_count {
@@ -1509,6 +1520,10 @@ pub fn resolve_all(table: &RuleTable, tree: &Tree) -> ResolveOutput {
             out.errors[node_index] = err.0;
         }
         entries[node_index] = Some(entry);
+    }
+    #[cfg(feature = "content-info")]
+    {
+        out.content_rows = crate::content::build_content_rows(tree, &entries);
     }
     out
 }
