@@ -66,7 +66,7 @@
  *     walker enters its animation block (`hasShorthand || structured`, i.e.
  *     row/provider/shorthand animation input exists) while animation sampling
  *     is active; `runningCount` = visits where `hasRunningAnimationRecord`
- *     (exported from `render-plan.mjs`) is true;
+ *     (exported from `render-plan-anim-records.mjs`) is true;
  *   - transition meta mirrors the JS walker: `count` = visits sampled while
  *     transition sampling is active; `runningCount` / `trackCount` /
  *     `startedCount` / `retargetedCount` / `settledCount` sum the kernel's
@@ -95,7 +95,7 @@ import {
   hasRunningAnimationRecord,
   resolveAnimationRecordsForStyle,
   resolveTransitionRecordsForStyle,
-} from './render-plan.mjs';
+} from './render-plan-anim-records.mjs';
 import {
   styleV2MetaOf,
   v2AnimationStyleFromRow,

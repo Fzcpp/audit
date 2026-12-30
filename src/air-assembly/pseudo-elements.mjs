@@ -53,7 +53,7 @@
  * Pure JS, browser-safe: no Node builtins, no host globals, no eval, LF endings.
  */
 
-import { normalizePseudoElementName, preparePseudoElements } from '../air-runtime/render-plan.mjs';
+import { normalizePseudoElementName, preparePseudoElements } from '../air-runtime/render-plan-pseudo.mjs';
 import { lookupPseudoBox } from '../air-layout/rust-layout.mjs';
 import {
   DISPLAY,
