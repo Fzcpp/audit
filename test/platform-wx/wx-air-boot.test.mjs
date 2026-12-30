@@ -836,6 +836,19 @@ test('hygiene: wx-air-boot source is pure ESM, LF-only, zero legacy-chain tokens
   assert.equal(/\bimport\s*\(/.test(source), false, 'no dynamic import');
   assert.equal(source.includes('selectCoreNamespaceExports'), false, 'must not project the layout namespace; assembly receives the full v3 core exports');
   assert.equal(source.includes('AUDIT_CORE_LAYOUT_EXPORTS'), false, 'no layout namespace projection list');
+  // M336: byte fallback / loader passthrough retirement + single core provenance.
+  for (const retired of [
+    'byteHost',
+    'allowByteFallback',
+    'readBytes',
+    'coreWasmBytes',
+    'fontWasmMeta',
+    'usedByteFallback',
+    'wx.WebAssembly',
+  ]) {
+    assert.equal(source.includes(retired), false, `retired boot surface ${retired} must be gone from source`);
+  }
+  assert.equal(/\bfontWasm\b/.test(source), false, 'duplicate fontWasm provenance is collapsed into the single core record');
 });
 
 // ---------------------------------------------------------------------------
@@ -885,19 +898,19 @@ test('options.html boots on one VirtualDocument with real AirFontShaper/provider
     assert.deepEqual(mock.state.wasmCalls, [WX_AIR_CORE_WASM_PACKAGE_PATH]);
     assert.equal(boot.coreWasm.profile, 'audit-core');
     assert.equal(boot.coreWasm.path, WX_AIR_CORE_WASM_PACKAGE_PATH);
+    assert.equal(boot.coreWasm.mode, 'wx-path');
     assert.equal(boot.coreWasm.exportCount, CORE_WASM_EXPORT_COUNT);
     assert.equal(boot.coreWasm.expectedExportCount, AUDIT_CORE_EXPORTS.length);
     assert.equal(boot.coreWasm.abiVersion, 3);
     assert.equal(boot.coreWasm.capabilities, 0x1ffe);
     assert.equal(boot.coreWasm.usedBrFallback, false);
     assert.deepEqual(boot.coreWasm.attemptedPaths, [WX_AIR_CORE_WASM_PACKAGE_PATH]);
-    assert.equal(boot.fontWasm.profile, 'audit-core');
-    assert.equal(boot.fontWasm.path, WX_AIR_CORE_WASM_PACKAGE_PATH);
-    assert.equal(boot.fontWasm.mode, 'wx-path');
-    assert.equal(boot.fontWasm.usedByteFallback, false);
-    assert.equal(boot.fontWasm.exportCount, CORE_WASM_EXPORT_COUNT);
-    assert.equal(boot.fontWasm.openedFaces.length, 1);
-    assert.equal(boot.fontWasm.openedFaces[0].family, 'TestSans');
+    // M336: single core provenance — no duplicate fontWasm record; the font
+    // shaper contributes only openedFaces.
+    assert.equal(Object.prototype.hasOwnProperty.call(boot, 'fontWasm'), false, 'no duplicate fontWasm provenance');
+    assert.deepEqual(Object.keys(boot.stats.font), ['openedFaces']);
+    assert.equal(boot.stats.font.openedFaces.length, 1);
+    assert.equal(boot.stats.font.openedFaces[0].family, 'TestSans');
     assert.ok(Math.abs(boot.fontMetricsProvider.getAdvance({ family: 'TestSans', sizePx: 20 }, 65) - 12) < 1e-6);
 
     // Font bytes flowed through the wx host loadFont path (file materialized under __audit_fonts).
@@ -1117,7 +1130,7 @@ test('html <script> text is never executed; only the injected native runGameScri
 });
 
 // ---------------------------------------------------------------------------
-// (c) font config strictness + retired metrics provider options + byte-mode shaper load
+// (c) font config strictness + retired metrics provider options + injected host path load
 // ---------------------------------------------------------------------------
 test('missing baked FontAsset fails closed (no guessed 0.5em metrics)', async () => {
   const mock = createMockWx();
@@ -1211,8 +1224,8 @@ test('options.fontFaces also accepts assembly-style descriptor arrays and derive
     fontFaces: [{ family: 'TestSans', bytes: TTF, weight: 400, style: 'normal' }],
   });
   try {
-    assert.equal(boot.fontWasm.openedFaces.length, 1);
-    assert.equal(boot.fontWasm.openedFaces[0].family, 'TestSans');
+    assert.equal(boot.stats.font.openedFaces.length, 1);
+    assert.equal(boot.stats.font.openedFaces[0].family, 'TestSans');
     assert.ok(Math.abs(boot.fontMetricsProvider.getAdvance({ family: 'TestSans', sizePx: 20 }, 86) - 12.4) < 1e-3);
     const frame = boot.renderFrame(16);
     assert.equal(frame.rendered, true);
@@ -1223,7 +1236,17 @@ test('options.fontFaces also accepts assembly-style descriptor arrays and derive
   }
 });
 
-test('preloaded coreWasmBytes uses the byte instantiate path without wx.WXWebAssembly', async () => {
+test('injected host path instantiate (test helper) loads the unified core without wx.WXWebAssembly; coreWasmBytes byte injection is retired', async () => {
+  const byteHostCalls = [];
+  const byteHost = {
+    async instantiate(packagePath, imports) {
+      byteHostCalls.push(packagePath);
+      if (packagePath === WX_AIR_CORE_WASM_PACKAGE_PATH || packagePath === `${WX_AIR_CORE_WASM_PACKAGE_PATH}.br`) {
+        return WebAssembly.instantiate(CORE_WASM, imports || {});
+      }
+      throw new Error(`unexpected wasm package path: ${packagePath}`);
+    },
+  };
   const mock = createMockWx({ noWasmHost: true });
   const boot = await createWxAirBoot({
     wx: mock.wx,
@@ -1231,24 +1254,44 @@ test('preloaded coreWasmBytes uses the byte instantiate path without wx.WXWebAss
     html: UI_HTML,
     fontFaces: { TestSans: TTF },
     fontFamily: 'TestSans',
-    coreWasmBytes: readCoreWasmBytes(),
+    host: byteHost,
   });
   try {
     assert.equal(boot.shaper instanceof AirFontShaper, true);
     assert.equal(boot.coreWasm.injected, false);
-    assert.equal(boot.coreWasm.mode, 'bytes');
+    assert.equal(boot.coreWasm.mode, 'wx-path');
     assert.equal(boot.coreWasm.path, WX_AIR_CORE_WASM_PACKAGE_PATH);
+    assert.equal(boot.coreWasm.hostSource, 'options.host');
     assert.equal(boot.coreWasm.exportCount, CORE_WASM_EXPORT_COUNT);
-    assert.equal(boot.fontWasm.mode, 'bytes');
-    assert.equal(boot.fontWasm.path, WX_AIR_CORE_WASM_PACKAGE_PATH);
-    assert.equal(boot.fontWasm.profile, 'audit-core');
-    assert.equal(boot.fontWasm.usedByteFallback, false);
-    assert.equal(boot.fontWasm.exportCount, CORE_WASM_EXPORT_COUNT);
+    assert.equal(boot.coreWasm.usedBrFallback, false);
+    assert.deepEqual(boot.coreWasm.attemptedPaths, [WX_AIR_CORE_WASM_PACKAGE_PATH]);
+    assert.deepEqual(byteHostCalls, [WX_AIR_CORE_WASM_PACKAGE_PATH]);
+    assert.deepEqual(Object.keys(boot.stats.font), ['openedFaces']);
+    assert.equal(boot.stats.font.openedFaces.length, 1);
     assert.equal(boot.renderFrame(16).rendered, true);
     assert.ok(mock.state.gl.state.draws.length >= 1);
   } finally {
     boot.dispose();
   }
+
+  // Retired coreWasmBytes no longer instantiates bytes: without an injected
+  // host and without wx.WXWebAssembly the boot fails closed at the loader host.
+  const noHostMock = createMockWx({ noWasmHost: true });
+  await assert.rejects(
+    createWxAirBoot({
+      wx: noHostMock.wx,
+      screenCanvas: noHostMock.state.screenCanvas,
+      html: UI_HTML,
+      fontFaces: { TestSans: TTF },
+      fontFamily: 'TestSans',
+      coreWasmBytes: readCoreWasmBytes(),
+    }),
+    (err) => err instanceof WxAirBootError
+      && err.code === WX_AIR_BOOT_ERROR_CODES.CORE_WASM_FAILED
+      && err.cause instanceof Error
+      && err.cause.code === 'WX_WASM_HOST_UNAVAILABLE',
+  );
+  assert.equal(liveTouchListeners(noHostMock.state), 0);
 
   // M223: legacy standalone two-wasm options are rejected fail-closed and
   // never instantiate anything.
@@ -1798,7 +1841,7 @@ test('Phase F F-3 FontAsset: options.fontAsset/fontAssetFamily activate the Font
     assert.equal(fontStats.metricsSource, 'font-asset');
     assert.equal(fontStats.fontAssetCount, 1);
     assert.deepEqual(fontStats.fontAssetFamilies, ['TestSans']);
-    assert.deepEqual(boot.fontWasm.openedFaces, [], 'FontAsset mode opens no raw shaper face');
+    assert.deepEqual(boot.stats.font.openedFaces, [], 'FontAsset mode opens no raw shaper face');
     const advA = boot.fontMetricsProvider.getAdvance({ family: 'TestSans', sizePx: 16 }, 65);
     assert.ok(Math.abs(advA - 9.6) < 1e-6, `baked A advance at 16px = 9.6, got ${advA}`);
     assert.throws(

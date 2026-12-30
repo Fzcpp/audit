@@ -1,8 +1,10 @@
-// M424/M256: wx wasm loader 单测（L1-static-host-shim 口径）。
+// M424/M256/M336: wx wasm loader 单测（L1-static-host-shim 口径）。
 // 覆盖：统一 audit-core ABI v3 profile（170 命名空间 + 3 可选 content-info + 2 core ABI + memory + 2 globals = 178 allowed / 173 required）与 committed dist-v3 core 对拍、包路径守卫负例矩阵、
 // 假 WXWebAssembly 的 {instance}/直接 instance 两种返回形态（同步与 Promise）、
-// arrayBuffer + instantiate 字节兜底（非标准 wx fetch 只认 arrayBuffer()）、
+// 注入宿主 path instantiate（测试侧 helper 负责用 Node WebAssembly + 读取 committed wasm 字节）、
 // 导出缺失/类型不符 fail-closed、明确错误码与 default host 适配。
+// M336: 环境性 WebAssembly 字节兜底及 fetch/readBytes/mode/allowByteFallback/byteHost
+// 选项已退役（这些选项传入后完全惰性，不再触发任何字节实例化）。
 // 纯 Node 单测，不启动模拟器、不启浏览器、不改 build-wx。
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -183,8 +185,6 @@ test('fake WXWebAssembly: {instance} and direct instance shapes (sync + Promise)
   assert.equal(syncWrap.calls[0][0], 'audit_layout_kernel.wasm', './ prefix normalized before host call');
   assert.equal(syncWrap.calls[0][1], imports, 'imports object forwarded unchanged');
   assert.equal(res1.path, 'audit_layout_kernel.wasm');
-  assert.equal(res1.mode, 'wx-path');
-  assert.equal(res1.usedByteFallback, false);
   assert.equal(res1.exports, exportsObj);
   assert.equal(res1.instance.exports, exportsObj);
   assert.equal(res1.module, fakeModule);
@@ -195,7 +195,9 @@ test('fake WXWebAssembly: {instance} and direct instance shapes (sync + Promise)
   assert.deepEqual([...res1.exportNames].sort(), [...AUDIT_CORE_REQUIRED_EXPORTS].sort());
   assert.equal(res1.hostKind, 'injected');
   assert.equal(res1.hostSource, 'options.host');
-  assert.equal(res1.fallbackReason, null);
+  for (const retired of ['mode', 'usedByteFallback', 'fallbackReason']) {
+    assert.equal(Object.prototype.hasOwnProperty.call(res1, retired), false, `result must not carry retired field ${retired}`);
+  }
 
   // 同步直接 instance
   const directInstance = { exports: exportsObj };
@@ -203,7 +205,6 @@ test('fake WXWebAssembly: {instance} and direct instance shapes (sync + Promise)
   const res2 = await instantiateWxWasm('k.wasm', { host: syncDirect.host, profile: 'audit-core' });
   assert.equal(res2.instance, directInstance);
   assert.equal(res2.exports, exportsObj);
-  assert.equal(res2.mode, 'wx-path');
 
   // Promise 直接 instance
   const asyncDirect = makeHost(async () => directInstance);
@@ -232,11 +233,11 @@ test('fake WXWebAssembly: {instance} and direct instance shapes (sync + Promise)
   assert.equal(res5.expectedExports.length, 178);
 });
 
-test('default host adaptation prefers WXWebAssembly and uses WebAssembly byte mode when only standard host exists', async () => {
+test('default host adaptation binds WXWebAssembly only; no ambient WebAssembly host discovery or byte fallback', async () => {
   const hadWx = Object.prototype.hasOwnProperty.call(globalThis, 'WXWebAssembly');
   const prevWx = globalThis.WXWebAssembly;
+  const exportsObj = makeFakeExports(AUDIT_CORE_REQUIRED_EXPORTS);
   try {
-    const exportsObj = makeFakeExports(AUDIT_CORE_REQUIRED_EXPORTS);
     const calls = [];
     globalThis.WXWebAssembly = {
       instantiate(p, i) {
@@ -249,200 +250,156 @@ test('default host adaptation prefers WXWebAssembly and uses WebAssembly byte mo
     assert.equal(calls[0][0], 'audit_layout_kernel.wasm');
     assert.equal(res.hostSource, 'WXWebAssembly');
     assert.equal(res.hostKind, 'wxwebassembly');
-    assert.equal(res.mode, 'wx-path');
     assert.equal(res.exports, exportsObj);
   } finally {
     if (hadWx) globalThis.WXWebAssembly = prevWx;
     else delete globalThis.WXWebAssembly;
   }
 
-  // Node 默认无 WXWebAssembly：适配到标准 WebAssembly（字节模式，需显式字节源）
-  let readPath = null;
-  const res = await instantiateWxWasm('./audit_layout_kernel.wasm', {
-    profile: 'audit-core',
-    readBytes(p) {
-      readPath = p;
-      return fs.readFileSync(CORE_WASM_PATH);
-    },
-  });
-  assert.equal(readPath, 'audit_layout_kernel.wasm');
-  assert.equal(res.hostSource, 'WebAssembly');
-  assert.equal(res.hostKind, 'webassembly');
-  assert.equal(res.mode, 'bytes');
-  assert.equal(res.usedByteFallback, false);
-  assert.equal(res.validatedExports, true);
-  assert.equal(res.exportCount, CORE_WASM_EXPORT_COUNT);
-  assert.equal(typeof res.exports.air_layout_relayout, 'function');
-  assert.ok(res.exports.memory.buffer.byteLength > 0);
-
+  // No WXWebAssembly: fail closed with WX_WASM_HOST_UNAVAILABLE even though
+  // Node's WebAssembly exists. Ambient WebAssembly is never used as a host or
+  // byte fallback; retired byte-source options are inert.
+  let sourceCalls = 0;
   await assert.rejects(
     instantiateWxWasm('audit_layout_kernel.wasm', { profile: 'audit-core' }),
-    (e) => e instanceof WxWasmLoaderError && e.code === 'WX_WASM_FALLBACK_UNAVAILABLE',
+    isLoaderError('WX_WASM_HOST_UNAVAILABLE'),
   );
+  await assert.rejects(
+    instantiateWxWasm('audit_layout_kernel.wasm', {
+      profile: 'audit-core',
+      readBytes: () => { sourceCalls += 1; return fs.readFileSync(CORE_WASM_PATH); },
+      fetch: async () => { sourceCalls += 1; return { arrayBuffer: async () => fs.readFileSync(CORE_WASM_PATH) }; },
+      bytes: fs.readFileSync(CORE_WASM_PATH),
+      byteHost: { instantiate: () => { sourceCalls += 1; throw new Error('byteHost must not be used'); } },
+      allowByteFallback: true,
+      mode: 'bytes',
+    }),
+    isLoaderError('WX_WASM_HOST_UNAVAILABLE'),
+  );
+  assert.equal(sourceCalls, 0, 'retired byte options must never be consulted');
 
-  // 显式注入非法 host 时 fail-closed，绝不偷偷回落到全局 WebAssembly
+  // Explicitly injected invalid host fails closed, never falling back to ambient WebAssembly.
   for (const host of [null, {}, { instantiate: 42 }]) {
     await assert.rejects(
-      instantiateWxWasm('audit_layout_kernel.wasm', {
-        host,
-        profile: 'audit-core',
-        readBytes: () => fs.readFileSync(CORE_WASM_PATH),
-      }),
+      instantiateWxWasm('audit_layout_kernel.wasm', { host, profile: 'audit-core' }),
       isLoaderError('WX_WASM_HOST_UNAVAILABLE'),
     );
   }
 });
 
-test('no wasm host at all fails with WX_WASM_HOST_UNAVAILABLE', async () => {
-  const wasmDesc = Object.getOwnPropertyDescriptor(globalThis, 'WebAssembly');
+test('injected host path instantiate (test helper) runs the committed core wasm through Node WebAssembly', async () => {
+  const calls = [];
+  const byteHost = {
+    async instantiate(packagePath, imports) {
+      calls.push(packagePath);
+      if (packagePath === 'audit_layout_kernel.wasm' || packagePath === 'audit-wasm/audit_core.wasm') {
+        return WebAssembly.instantiate(fs.readFileSync(CORE_WASM_PATH), imports || {});
+      }
+      throw new Error(`unexpected wasm path ${packagePath}`);
+    },
+  };
+  const res = await instantiateWxWasm('./audit_layout_kernel.wasm', {
+    host: byteHost,
+    profile: 'audit-core',
+  });
+  assert.deepEqual(calls, ['audit_layout_kernel.wasm']);
+  assert.equal(res.hostSource, 'options.host');
+  assert.equal(res.hostKind, 'injected');
+  assert.equal(res.validatedExports, true);
+  assert.equal(res.exportCount, CORE_WASM_EXPORT_COUNT);
+  assert.equal(typeof res.exports.air_layout_relayout, 'function');
+  assert.ok(res.exports.memory.buffer.byteLength > 0);
+});
+
+test('no WXWebAssembly host fails with WX_WASM_HOST_UNAVAILABLE (no ambient WebAssembly fallback)', async () => {
   const hadWx = Object.prototype.hasOwnProperty.call(globalThis, 'WXWebAssembly');
   const prevWx = globalThis.WXWebAssembly;
   try {
     delete globalThis.WXWebAssembly;
-    Object.defineProperty(globalThis, 'WebAssembly', { value: undefined, configurable: true, writable: true });
+    assert.equal(typeof WebAssembly, 'object', 'Node WebAssembly global stays available but must not be used');
     await assert.rejects(
       instantiateWxWasm('k.wasm', { profile: 'audit-core' }),
       isLoaderError('WX_WASM_HOST_UNAVAILABLE'),
     );
   } finally {
-    Object.defineProperty(globalThis, 'WebAssembly', wasmDesc);
     if (hadWx) globalThis.WXWebAssembly = prevWx;
     else delete globalThis.WXWebAssembly;
   }
 });
 
-test('byte fallback: path failure falls back to arrayBuffer+instantiate via fetch or readBytes', async () => {
+test('retired byte fallback: path failure never falls back to fetch/readBytes/bytes/byteHost', async () => {
   const layoutExports = makeFakeExports(AUDIT_CORE_REQUIRED_EXPORTS);
   const imports = { env: {} };
   const fakeBytes = Uint8Array.from([0, 97, 115, 109]).buffer;
 
-  // (a) 同步抛错的 path host + 非标准 wx fetch 响应（无 ok/status）+ 注入 byteHost
+  // Synchronous path host failure: retired byte-source options are inert.
   const pathHost = makeHost(() => {
     throw new Error('WXWebAssembly.instantiate: only support file type .wasm or .wasm.br');
   });
-  const fetchCalls = [];
-  let arrayBufferCalls = 0;
+  let sourceCalls = 0;
   const byteCalls = [];
-  const byteHost = {
-    instantiate(buf, imp) {
-      byteCalls.push([buf, imp]);
-      return { instance: { exports: layoutExports } };
-    },
-  };
-  const res = await instantiateWxWasm('./audit_layout_kernel.wasm', {
-    host: pathHost.host,
-    profile: 'audit-core',
-    imports,
-    fetch: async (p) => {
-      fetchCalls.push(p);
-      return { arrayBuffer: async () => { arrayBufferCalls += 1; return fakeBytes; } };
-    },
-    byteHost,
-  });
+  await assert.rejects(
+    instantiateWxWasm('./audit_layout_kernel.wasm', {
+      host: pathHost.host,
+      profile: 'audit-core',
+      imports,
+      fetch: async () => { sourceCalls += 1; return { arrayBuffer: async () => fakeBytes }; },
+      readBytes: () => { sourceCalls += 1; return new Uint8Array([1, 2, 3, 4]); },
+      bytes: fakeBytes,
+      byteHost: {
+        instantiate(buf, imp) {
+          byteCalls.push([buf, imp]);
+          return { instance: { exports: layoutExports } };
+        },
+      },
+      allowByteFallback: true,
+      mode: 'bytes',
+    }),
+    (e) => e instanceof WxWasmLoaderError && e.code === 'WX_WASM_INSTANTIATE_FAILED'
+      && e.errCode === 'WX_WASM_INSTANTIATE_FAILED' && e.cause instanceof Error
+      && /only support file type/.test(e.cause.message) && e.path === 'audit_layout_kernel.wasm',
+  );
   assert.equal(pathHost.calls.length, 1);
   assert.equal(pathHost.calls[0][0], 'audit_layout_kernel.wasm');
-  assert.deepEqual(fetchCalls, ['audit_layout_kernel.wasm']);
-  assert.equal(arrayBufferCalls, 1);
-  assert.equal(byteCalls.length, 1);
-  assert.equal(byteCalls[0][0], fakeBytes);
-  assert.equal(byteCalls[0][1], imports);
-  assert.equal(res.mode, 'bytes-fallback');
-  assert.equal(res.usedByteFallback, true);
-  assert.equal(res.hostSource, 'options.byteHost');
-  assert.equal(res.hostKind, 'injected');
-  assert.equal(res.exports, layoutExports);
-  assert.equal(res.validatedExports, true);
-  assert.match(res.fallbackReason, /only support file type/);
+  assert.equal(sourceCalls, 0, 'retired byte sources must never be called');
+  assert.equal(byteCalls.length, 0, 'retired byteHost must never be called');
 
-  // (b) Promise reject 的 path host + readBytes（Uint8Array）+ 直接 instance 的 byteHost
-  const readPaths = [];
-  const byteInputs = [];
-  const bytesView = new Uint8Array([1, 2, 3, 4]);
-  const directByteHost = {
-    instantiate(buf) {
-      byteInputs.push(buf);
-      return { exports: layoutExports };
-    },
-  };
-  const res2 = await instantiateWxWasm('audit_layout_kernel.wasm', {
-    host: { instantiate: async () => { throw new Error('path mode unsupported'); } },
-    profile: 'audit-core',
-    readBytes(p) {
-      readPaths.push(p);
-      return bytesView;
-    },
-    byteHost: directByteHost,
-  });
-  assert.deepEqual(readPaths, ['audit_layout_kernel.wasm']);
-  assert.equal(byteInputs[0], bytesView);
-  assert.equal(res2.mode, 'bytes-fallback');
-  assert.equal(res2.instance.exports, layoutExports);
+  // Promise-rejecting path host: same fail-closed INSTANTIATE_FAILED result.
+  await assert.rejects(
+    instantiateWxWasm('audit_layout_kernel.wasm', {
+      host: { instantiate: async () => { throw new Error('path mode unsupported'); } },
+      profile: 'audit-core',
+      readBytes: () => new Uint8Array([1, 2, 3, 4]),
+      byteHost: { instantiate: () => ({ exports: layoutExports }) },
+    }),
+    (e) => e instanceof WxWasmLoaderError && e.code === 'WX_WASM_INSTANTIATE_FAILED'
+      && e.cause instanceof Error && e.cause.message === 'path mode unsupported',
+  );
 
-  // (c) 真实回退：假 path host 失败 + 真实字体 wasm 字节 + 真实 WebAssembly.instantiate
-  const res3 = await instantiateWxWasm('audit_font_shaper.wasm', {
-    host: { instantiate: () => Promise.reject(new Error('only support file type')) },
-    profile: 'audit-core',
-    readBytes: () => fs.readFileSync(CORE_WASM_PATH),
-  });
-  assert.equal(res3.mode, 'bytes-fallback');
-  assert.equal(res3.usedByteFallback, true);
-  assert.equal(res3.hostSource, 'WebAssembly');
-  assert.equal(res3.hostKind, 'webassembly');
-  assert.equal(res3.exportCount, CORE_WASM_EXPORT_COUNT);
-  assert.equal(typeof res3.exports.fs_parse_face, 'function');
-  assert.equal(res3.validatedExports, true);
-
-  // (d) options.bytes 优先于 readBytes/fetch（后者不得被调用）
-  let otherSourcesCalled = 0;
-  const byteInputs2 = [];
-  const res4 = await instantiateWxWasm('k.wasm', {
-    host: pathHost.host,
-    profile: 'audit-core',
-    bytes: fakeBytes,
-    readBytes: () => { otherSourcesCalled += 1; return fakeBytes; },
-    fetch: () => { otherSourcesCalled += 1; return { arrayBuffer: async () => fakeBytes }; },
-    byteHost: {
-      instantiate(buf) {
-        byteInputs2.push(buf);
-        return { instance: { exports: layoutExports } };
-      },
-    },
-  });
-  assert.equal(otherSourcesCalled, 0);
-  assert.equal(byteInputs2[0], fakeBytes);
-  assert.equal(res4.mode, 'bytes-fallback');
-
-  // (e) 标准 WebAssembly-like 宿主（Module/Instance/Memory 齐全）自动走字节主模式
+  // A standard WebAssembly-like injected host is called with the normalized
+  // package path string (never with bytes).
   const fakeWaCalls = [];
   const fakeWa = {
     Module: function FakeModule() {},
     Instance: function FakeInstance() {},
     Memory: function FakeMemory() {},
-    instantiate(buf, imp) {
-      fakeWaCalls.push([buf, imp]);
+    instantiate(input, imp) {
+      fakeWaCalls.push([input, imp]);
       return { instance: { exports: layoutExports } };
     },
   };
-  const res5 = await instantiateWxWasm('k.wasm', { host: fakeWa, profile: 'audit-core', bytes: bytesView });
+  const res = await instantiateWxWasm('k.wasm', { host: fakeWa, profile: 'audit-core', bytes: fakeBytes });
   assert.equal(fakeWaCalls.length, 1);
-  assert.equal(fakeWaCalls[0][0], bytesView);
-  assert.equal(res5.mode, 'bytes');
-  assert.equal(res5.usedByteFallback, false);
-  assert.equal(res5.hostKind, 'webassembly');
+  assert.equal(fakeWaCalls[0][0], 'k.wasm', 'injected host receives the normalized package path, not bytes');
+  assert.equal(res.hostKind, 'webassembly');
+  assert.equal(res.validatedExports, true);
 });
 
-test('byte fallback failure modes are explicit and never fake success', async () => {
+test('retired byte fallback error codes are gone and path failures stay explicit', async () => {
+  assert.equal(WX_WASM_ERROR_CODES.FALLBACK_UNAVAILABLE, undefined);
+  assert.equal(WX_WASM_ERROR_CODES.FALLBACK_FAILED, undefined);
+
   const rejecting = { instantiate: () => { throw new Error('only support file type'); } };
-
-  // 无字节源：路径失败直接 INSTANTIATE_FAILED（不假装进过 fallback）
-  await assert.rejects(
-    instantiateWxWasm('k.wasm', { host: rejecting, profile: 'audit-core' }),
-    (e) => e instanceof WxWasmLoaderError && e.code === 'WX_WASM_INSTANTIATE_FAILED'
-      && e.errCode === 'WX_WASM_INSTANTIATE_FAILED' && e.cause instanceof Error
-      && /only support file type/.test(e.cause.message) && e.path === 'k.wasm',
-  );
-
-  // allowByteFallback=false：即使有字节源也不调用 readBytes
   let readCalls = 0;
   await assert.rejects(
     instantiateWxWasm('k.wasm', {
@@ -450,66 +407,25 @@ test('byte fallback failure modes are explicit and never fake success', async ()
       profile: 'audit-core',
       allowByteFallback: false,
       readBytes: () => { readCalls += 1; return fs.readFileSync(CORE_WASM_PATH); },
+      fetch: async () => { readCalls += 1; return { arrayBuffer: async () => fs.readFileSync(CORE_WASM_PATH) }; },
     }),
-    isLoaderError('WX_WASM_INSTANTIATE_FAILED'),
+    (e) => e instanceof WxWasmLoaderError && e.code === 'WX_WASM_INSTANTIATE_FAILED'
+      && e.errCode === 'WX_WASM_INSTANTIATE_FAILED' && e.cause instanceof Error
+      && /only support file type/.test(e.cause.message) && e.path === 'k.wasm',
   );
-  assert.equal(readCalls, 0);
+  assert.equal(readCalls, 0, 'retired byte sources are never invoked');
 
-  // 显式非法 byteHost → FALLBACK_UNAVAILABLE（带 primaryError）
-  await assert.rejects(
-    instantiateWxWasm('k.wasm', { host: rejecting, readBytes: () => new Uint8Array(1), byteHost: {} }),
-    (e) => e instanceof WxWasmLoaderError && e.code === 'WX_WASM_FALLBACK_UNAVAILABLE'
-      && e.primaryError && e.primaryError.code === 'WX_WASM_INSTANTIATE_FAILED',
-  );
-
-  // 垃圾字节源 → FALLBACK_FAILED（真实 WebAssembly.instantiate 拒绝），保留 cause/primaryError
-  await assert.rejects(
-    instantiateWxWasm('k.wasm', { host: rejecting, readBytes: () => new Uint8Array([1, 2, 3]) }),
-    (e) => e instanceof WxWasmLoaderError && e.code === 'WX_WASM_FALLBACK_FAILED'
-      && e.cause instanceof Error && e.primaryError && e.primaryError.code === 'WX_WASM_INSTANTIATE_FAILED'
-      && e.path === 'k.wasm',
-  );
-
-  // fetch 抛错 / 响应缺 arrayBuffer() / arrayBuffer 返回非字节 → FALLBACK_FAILED
-  await assert.rejects(
-    instantiateWxWasm('k.wasm', { host: rejecting, fetch: async () => { throw new Error('network down'); } }),
-    (e) => e.code === 'WX_WASM_FALLBACK_FAILED' && /network down/.test(e.message),
-  );
-  await assert.rejects(
-    instantiateWxWasm('k.wasm', { host: rejecting, fetch: async () => ({ ok: true }) }),
-    (e) => e.code === 'WX_WASM_FALLBACK_FAILED' && /arrayBuffer/.test(e.message),
-  );
-  await assert.rejects(
-    instantiateWxWasm('k.wasm', { host: rejecting, fetch: async () => ({ arrayBuffer: async () => 'not bytes' }) }),
-    (e) => e.code === 'WX_WASM_FALLBACK_FAILED',
-  );
-  await assert.rejects(
-    instantiateWxWasm('k.wasm', { host: rejecting, readBytes: () => 'nope' }),
-    (e) => e.code === 'WX_WASM_FALLBACK_FAILED',
-  );
-  await assert.rejects(
-    instantiateWxWasm('k.wasm', {
-      host: rejecting,
-      bytes: new Uint8Array([0]),
-      byteHost: { instantiate: async () => { throw new Error('bad bytes'); } },
-    }),
-    (e) => e.code === 'WX_WASM_FALLBACK_FAILED' && /bad bytes/.test(e.message),
-  );
-
-  // 字节主模式：缺字节源 → FALLBACK_UNAVAILABLE；字节 instantiate 抛错 → FALLBACK_FAILED
+  // A standard WebAssembly-like host that rejects path strings surfaces
+  // INSTANTIATE_FAILED (never a byte fallback).
   const fakeWa = {
     Module: function FakeModule() {},
     Instance: function FakeInstance() {},
     Memory: function FakeMemory() {},
-    instantiate: () => { throw new Error('primary bytes boom'); },
+    instantiate: () => { throw new Error('primary path boom'); },
   };
   await assert.rejects(
     instantiateWxWasm('k.wasm', { host: fakeWa, profile: 'audit-core' }),
-    isLoaderError('WX_WASM_FALLBACK_UNAVAILABLE'),
-  );
-  await assert.rejects(
-    instantiateWxWasm('k.wasm', { host: fakeWa, readBytes: () => new Uint8Array([0, 97, 115, 109]) }),
-    (e) => e.code === 'WX_WASM_FALLBACK_FAILED' && /primary bytes boom/.test(e.message),
+    (e) => e.code === 'WX_WASM_INSTANTIATE_FAILED' && /primary path boom/.test(e.message),
   );
 });
 
@@ -528,7 +444,7 @@ test('export validation fails closed on missing or wrong-type exports and never 
       && Array.isArray(e.missing) && e.missing.includes('air_layout_relayout') && e.path === 'audit_layout_kernel.wasm',
   );
   assert.equal(ctx.calls.length, 1);
-  assert.equal(readCalls, 0, 'ABI failure must not be masked by byte fallback');
+  assert.equal(readCalls, 0, 'retired readBytes must never be called (no byte fallback)');
 
   const missingFont = makeFakeExports(AUDIT_CORE_REQUIRED_EXPORTS);
   delete missingFont.fs_parse_face;
@@ -622,13 +538,8 @@ test('instantiateWxWasm validates options, host results, and error class shape f
   await assert.rejects(instantiateWxWasm('k.wasm', []), TypeError);
 
   const optionCases = [
-    [{ host: okHost, mode: 'bogus' }, 'WX_WASM_INVALID_OPTIONS'],
     [{ host: okHost, imports: [] }, 'WX_WASM_INVALID_OPTIONS'],
     [{ host: okHost, imports: null }, 'WX_WASM_INVALID_OPTIONS'],
-    [{ host: okHost, readBytes: 'no' }, 'WX_WASM_INVALID_OPTIONS'],
-    [{ host: okHost, fetch: 1 }, 'WX_WASM_INVALID_OPTIONS'],
-    [{ host: okHost, bytes: 'not-bytes' }, 'WX_WASM_INVALID_OPTIONS'],
-    [{ host: okHost, allowByteFallback: 'yes' }, 'WX_WASM_INVALID_OPTIONS'],
     [{ host: okHost, hostKind: 'bogus' }, 'WX_WASM_INVALID_OPTIONS'],
     [{ hostKind: 'webassembly' }, 'WX_WASM_INVALID_OPTIONS'],
     [{ host: okHost, expectedExports: [] }, 'WX_WASM_INVALID_OPTIONS'],
@@ -687,10 +598,26 @@ test('loader source hygiene and platform index re-export are intact', () => {
   assert.equal(/\binstantiateStreaming\b/.test(raw), false, 'no streaming instantiate');
   assert.equal(/\b(?:window|document)\b/.test(raw), false, 'no window/document globals');
   assert.ok(raw.includes("typeof WXWebAssembly !== 'undefined'"), 'WXWebAssembly default host must be typeof-guarded');
+  assert.equal(/(?<![A-Za-z0-9_])WebAssembly\b/.test(raw), false, 'no ambient WebAssembly host discovery or byte fallback');
   for (const retiredSurface of [
     'LEGACY_STANDALONE_KERNEL_WASM_BASENAMES',
     'isLegacyStandaloneKernelWasmPath',
     'selectCoreNamespaceExports',
+    'LOADER_MODES',
+    'resolveByteHost',
+    'fetchWasmBytes',
+    'readWasmBytes',
+    'loadViaBytes',
+    'byteHost',
+    'allowByteFallback',
+    'FALLBACK_UNAVAILABLE',
+    'FALLBACK_FAILED',
+    'usedByteFallback',
+    'fallbackReason',
+    'options.fetch',
+    'options.readBytes',
+    'options.bytes',
+    'options.mode',
   ]) {
     assert.equal(raw.includes(retiredSurface), false, `retired loader surface ${retiredSurface} must be gone from source`);
   }
@@ -703,6 +630,8 @@ test('loader source hygiene and platform index re-export are intact', () => {
   assert.equal(indexExports.AUDIT_CORE_EXPORTS, AUDIT_CORE_EXPORTS);
   assert.equal(indexExports.WASM_EXPORT_PROFILES, WASM_EXPORT_PROFILES);
   assert.equal(Object.prototype.hasOwnProperty.call(WX_WASM_ERROR_CODES, 'LEGACY_KERNEL_PATH'), false, 'retired legacy path error code must be gone');
+  assert.equal(Object.prototype.hasOwnProperty.call(WX_WASM_ERROR_CODES, 'FALLBACK_UNAVAILABLE'), false, 'retired byte fallback error code must be gone');
+  assert.equal(Object.prototype.hasOwnProperty.call(WX_WASM_ERROR_CODES, 'FALLBACK_FAILED'), false, 'retired byte fallback error code must be gone');
   assert.equal(WX_WASM_ERROR_CODES.NON_CANONICAL_CORE_PATH, 'WX_WASM_NON_CANONICAL_CORE_PATH');
   for (const retired of [
     'AUDIT_LAYOUT_KERNEL_EXPORTS',
