@@ -44,7 +44,7 @@
  *   getStyleShadows (shadows row), getAnimationStyle (animations row),
  *   getFlexStyle / getAlignSelf / getAlignContent / getFlexOrder (words
  *   65-70), getAspectRatio (words 73/74), getTextStyle (record/paint words +
- *   textExtras row; `wordSpacing` is a documented residual with no slot),
+ *   textExtras row; `wordSpacing` is an unrepresented residual with no slot),
  *   getComputedBox (representable subset from record words + side rows;
  *   `animation` / `transition` / `backgroundClip` have no existing slot and
  *   are omitted). Extras-only residual fields fail closed at the kernel with
@@ -84,8 +84,19 @@
  * gating (assembly providers, layout hooks, runtime extras): the
  * `STYLE_KERNEL_RESOLVER_UNSUPPORTED_METHODS` members are omitted entirely so
  * unsupported features read as unavailable, and `omit` can hide additional
- * supported members for consumers that still read v1 StyleRecord slots
- * (e.g. `resolveNode` for layout hooks until they consume v2 rows).
+ * supported members. M347 (W3.5 S3): the assembly layout hooks are v2-native
+ * through the M309 facade getters, so the assembly view only omits
+ * `resolveNode` (the remaining v1-slot readers — `svg-resources` style
+ * resolution and the layout-options `resolveNode` fallbacks — then stay on
+ * their fail-soft unavailable paths instead of reading a 128-word v2 row as a
+ * v1 record). `resolveNode` / `resolvePseudo` return the 128-word v2 row.
+ *
+ * Snapshot reuse (M340/M347): getters, `resolveNode` and `resolvePseudo`
+ * reuse the last resolved snapshot when the caller's normalized context key
+ * (viewport + safe area + media/pseudo states + font size) is cacheable and
+ * equals the snapshot's; an opaque pseudo-state source, a changed viewport or
+ * a different root re-resolves. In-place tree mutations still require
+ * `resolveTree` / `resolveDirty` first.
  *
  * Pure ESM leaf: no host built-ins, no DOM, no host encoding globals, LF.
  */
@@ -1743,14 +1754,26 @@ function buildFacade(options, binding) {
       // last resolved snapshot (and the pseudo-state source is enumerable),
       // reuse the snapshot instead of re-encoding + re-resolving the full
       // tree per getter call. Callers that mutated the tree in place must run
-      // resolveTree/resolveDirty first (same contract as getStyleRecordV2);
-      // resolveNode/resolvePseudo always re-resolve when options are given.
+      // resolveTree/resolveDirty first (same contract as getStyleRecordV2).
       const normalized = normalizeResolverViewport(options);
       const contextKey = contextKeyOf(normalized, options);
       if (contextKey.cacheable && snap.contextCacheable && snap.contextKey === contextKey.key) return snap;
       return resolveSnapshot(root, options);
     }
     return resolveSnapshot(root, options === undefined ? {} : options);
+  }
+
+  // M347: snapshot reuse for `resolveNode` / `resolvePseudo` when the caller
+  // passes options whose normalized context key equals the resolved snapshot's
+  // (same cacheability rule as the getters above). The assembly layout/paint
+  // paths call these per node and per pseudo with `{ viewport }`; without reuse
+  // every call would re-encode + re-resolve the whole tree.
+  function snapshotReusableFor(root, options) {
+    const snap = state.snapshot;
+    if (!snap || snap.root !== root) return false;
+    const normalized = normalizeResolverViewport(options);
+    const contextKey = contextKeyOf(normalized, options);
+    return contextKey.cacheable && snap.contextCacheable === true && snap.contextKey === contextKey.key;
   }
 
   function rowForNodeOrPseudo(node, pseudoOrOptions) {
@@ -1928,13 +1951,17 @@ function buildFacade(options, binding) {
       const root = rootForNode(node);
       const allow = opts.allowNodeErrors === true ? true : undefined;
       const snap = state.snapshot;
-      const needsResolve = !snap || snap.root !== root || !snap.elementInfo.has(node)
-        || Object.keys(opts).length > 0;
-      if (needsResolve) resolveSnapshot(root, opts, allow);
+      const hasOpts = Object.keys(opts).length > 0;
+      const reusable = hasOpts && snap && snap.root === root && snap.elementInfo.has(node)
+        && snapshotReusableFor(root, opts);
+      if (!reusable && (hasOpts || !snap || snap.root !== root || !snap.elementInfo.has(node))) {
+        resolveSnapshot(root, opts, allow);
+      }
       const info = lookupElementInfo(node);
       if (!info) return null;
       if (info.error !== 0) {
         if (allow || defaultAllowNodeErrors) return null;
+        if (reusable) resolveSnapshot(root, opts, allow);
         const described = describeRowError(info.error);
         throw resolverError(
           `style kernel resolver: node row error ${info.code} (${described.name})`,
@@ -1955,13 +1982,17 @@ function buildFacade(options, binding) {
       const root = rootForNode(node);
       const allow = opts.allowNodeErrors === true ? true : undefined;
       const snap = state.snapshot;
-      const needsResolve = !snap || snap.root !== root || !snap.elementInfo.has(node)
-        || Object.keys(opts).length > 0;
-      if (needsResolve) resolveSnapshot(root, opts, allow);
+      const hasOpts = Object.keys(opts).length > 0;
+      const reusable = hasOpts && snap && snap.root === root && snap.elementInfo.has(node)
+        && snapshotReusableFor(root, opts);
+      if (!reusable && (hasOpts || !snap || snap.root !== root || !snap.elementInfo.has(node))) {
+        resolveSnapshot(root, opts, allow);
+      }
       const info = lookupPseudoInfo(node, wanted);
       if (!info) return null;
       if (info.error !== 0) {
         if (allow || defaultAllowNodeErrors) return null;
+        if (reusable) resolveSnapshot(root, opts, allow);
         const described = describeRowError(info.error);
         throw resolverError(
           `style kernel resolver: pseudo row error ${info.code} (${described.name})`,
@@ -2507,8 +2538,10 @@ export const STYLE_KERNEL_RESOLVER_UNSUPPORTED_METHODS = Object.freeze(Object.ke
  *
  * `options.omit` hides additional supported members for consumers that still
  * read v1 80-word StyleRecord slots from `resolveNode`/`resolvePseudo` results
- * (the facade returns 128-word v2 rows): the assembly passes `['resolveNode']`
- * for its layout-hook and svg views until those consumers consume v2 rows.
+ * (the facade returns 128-word v2 rows). M347: the assembly passes
+ * `['resolveNode']` for its layout-hook view because the hooks are v2-native
+ * through the M309 facade getters while `svg-resources` style resolution and
+ * the layout-options `resolveNode` fallbacks still read v1 slots.
  *
  * @param {object} facade value returned by `createStyleKernelResolver`
  * @param {{ omit?: string[] }} [options]

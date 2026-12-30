@@ -170,12 +170,19 @@ test('M275 real boot: styleKernelMode=kernel reaches the real assembly and diagn
       await boot.init();
       const handle = boot.runtimeHandle;
       assert.ok(handle, 'real assembly handle exposed');
+      // M347 (W3.5 S3): kernel style mode renders; the frame result and the
+      // diagnostics still report the kernel mode from the handle.
+      const frame = handle.renderFrame(16);
       return {
         styleKernelMode: handle.styleKernelMode,
         hasFacade: handle.styleKernelFacade !== null && handle.styleKernelFacade !== undefined,
         resolverMode: handle.styleResolver && handle.styleResolver.styleKernelMode,
         resolverName: handle.styleResolver && handle.styleResolver.name,
         diagnosticsMode: boot.getDiagnostics().styleKernelMode,
+        renderPlanMode: boot.getDiagnostics().renderPlanMode,
+        frameRendered: frame && frame.rendered,
+        frameInstanceCount: frame && frame.instanceCount,
+        frameError: frame && frame.error,
       };
     } finally {
       boot.dispose();
@@ -187,6 +194,8 @@ test('M275 real boot: styleKernelMode=kernel reaches the real assembly and diagn
   assert.equal(jsRun.hasFacade, false);
   assert.equal(jsRun.resolverMode, undefined);
   assert.equal(jsRun.diagnosticsMode, 'js');
+  assert.equal(jsRun.frameRendered, true, 'JS mode renders the fixture');
+  assert.equal(jsRun.frameError, undefined);
 
   const kernelRun = await runOnce({ styleKernelMode: 'kernel' });
   assert.equal(kernelRun.styleKernelMode, 'kernel', 'boot forwards styleKernelMode into the real assembly');
@@ -194,4 +203,12 @@ test('M275 real boot: styleKernelMode=kernel reaches the real assembly and diagn
   assert.equal(kernelRun.resolverMode, 'kernel', 'assembly style resolver is the kernel view');
   assert.equal(kernelRun.resolverName, 'style-kernel-resolver');
   assert.equal(kernelRun.diagnosticsMode, 'kernel', 'diagnostics report the kernel mode from the handle');
+  assert.equal(kernelRun.renderPlanMode, 'js', 'render plan mode stays the js default');
+  assert.equal(kernelRun.frameRendered, true, 'kernel mode renders through the real boot path');
+  assert.equal(kernelRun.frameError, undefined, 'kernel frame reports no error');
+  assert.equal(
+    kernelRun.frameInstanceCount,
+    jsRun.frameInstanceCount,
+    'kernel frame instance count matches JS mode',
+  );
 });

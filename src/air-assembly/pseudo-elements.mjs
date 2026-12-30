@@ -61,6 +61,14 @@ import {
   readStyleF32,
   readStyleU32,
 } from '../air-contracts/style-contract.mjs';
+import {
+  STYLE_RECORD_V2_STRIDE_WORDS,
+  STYLE_V2_KIND,
+  STYLE_V2_REV1_DISPLAY_OVERRIDE,
+  STYLE_V2_REV1_WORD,
+  STYLE_V2_WORD,
+} from '../air-contracts/style-record-v2.mjs';
+import { STYLE_V2_PAINT_WORD } from '../air-style/style-record-v2-emit.mjs';
 
 export const PSEUDO_LAYOUT_ELEMENTS = Object.freeze(['::before', '::after']);
 
@@ -246,6 +254,81 @@ function isStyleRecordShape(value) {
   return value.buffer instanceof ArrayBuffer && Boolean(value.f32 || value.u32);
 }
 
+// StyleRecord v2: 128-word rows. The kernel facade returns them from
+// `resolvePseudo` / `resolveNode` / `getStyleRecordV2`; they are NOT v1 80-word
+// records (v1 slot reads land on unrelated words), so every v1 branch below
+// must be skipped for them.
+function isStyleRecordV2Shape(value) {
+  if (!value || typeof value !== 'object') return false;
+  if (value instanceof Uint32Array) return value.length >= STYLE_RECORD_V2_STRIDE_WORDS;
+  if (value.u32 && typeof value.u32.length === 'number') {
+    return value.u32.length >= STYLE_RECORD_V2_STRIDE_WORDS;
+  }
+  if (value instanceof ArrayBuffer) return value.byteLength >= STYLE_RECORD_V2_STRIDE_WORDS * 4;
+  if (ArrayBuffer.isView(value) && !(value instanceof Float32Array)) {
+    return value.byteLength >= STYLE_RECORD_V2_STRIDE_WORDS * 4;
+  }
+  return false;
+}
+
+function styleRecordV2WordsOf(value) {
+  if (!value || typeof value !== 'object') return null;
+  if (value instanceof Uint32Array && value.length >= STYLE_RECORD_V2_STRIDE_WORDS) return value;
+  if (value.u32 && typeof value.u32.length === 'number' && value.u32.length >= STYLE_RECORD_V2_STRIDE_WORDS) {
+    return value.u32;
+  }
+  if (value instanceof ArrayBuffer && value.byteLength >= STYLE_RECORD_V2_STRIDE_WORDS * 4) {
+    return new Uint32Array(value, 0, STYLE_RECORD_V2_STRIDE_WORDS);
+  }
+  if (ArrayBuffer.isView(value) && !(value instanceof Float32Array)
+    && value.byteLength >= STYLE_RECORD_V2_STRIDE_WORDS * 4) {
+    return new Uint32Array(value.buffer, value.byteOffset, STYLE_RECORD_V2_STRIDE_WORDS);
+  }
+  return null;
+}
+
+const V2_F32_SCRATCH = new Float32Array(1);
+const V2_U32_SCRATCH = new Uint32Array(V2_F32_SCRATCH.buffer);
+function readV2F32Word(words, index) {
+  V2_U32_SCRATCH[0] = words[index] >>> 0;
+  const value = V2_F32_SCRATCH[0];
+  return Number.isFinite(value) ? (value === 0 ? 0 : value) : NaN;
+}
+
+// Clone a v2 pseudo row with the CSS `display: inline` default (pseudo-elements
+// are inline unless the author declares display). Never writes word 0 (schema
+// rev): word 1 carries the layout display and rev1 word 120 the displayOverride
+// (both must agree; rev0 rows stay rev0 and only rewrite word 1 when it is
+// unset/block, keeping words 120..127 zero). Returns the input unchanged when
+// the row already resolves to inline or cannot be rewritten safely.
+function cloneStyleRecordV2WithInlineDisplay(value) {
+  const words = styleRecordV2WordsOf(value);
+  if (!words) return value;
+  const rev = words[STYLE_V2_WORD.SCHEMA_REV] >>> 0;
+  const inlineCode = STYLE_V2_REV1_DISPLAY_OVERRIDE.inline;
+  if ((words[STYLE_V2_WORD.DISPLAY] >>> 0) === inlineCode
+    && (rev !== 1 || (words[STYLE_V2_REV1_WORD.DISPLAY_OVERRIDE] >>> 0) === inlineCode)) {
+    return value;
+  }
+  try {
+    const copy = new Uint32Array(words.length);
+    copy.set(words);
+    copy[STYLE_V2_WORD.DISPLAY] = inlineCode;
+    if (rev === 1) {
+      copy[STYLE_V2_REV1_WORD.DISPLAY_OVERRIDE] = inlineCode;
+    } else if (rev === 0) {
+      // Rev0 rows require words 120..127 zero; only the layout display word
+      // can carry the inline default (the rev1 override word is unavailable).
+      if (copy[STYLE_V2_REV1_WORD.DISPLAY_OVERRIDE] !== 0) return value;
+    } else {
+      return value;
+    }
+    return copy;
+  } catch (_v2CloneError) {
+    return value;
+  }
+}
+
 function cloneStyleRecordWithDisplay(record, display) {
   try {
     let buffer = null;
@@ -333,14 +416,35 @@ function originInheritedStyle(resolver, node, options) {
   }
   if (record && typeof record === 'object') {
     try {
-      base.color = [
-        readStyleF32(record, STYLE_U32.COLOR_R),
-        readStyleF32(record, STYLE_U32.COLOR_G),
-        readStyleF32(record, STYLE_U32.COLOR_B),
-        readStyleF32(record, STYLE_U32.COLOR_A),
-      ];
-      base.fontSize = readStyleF32(record, STYLE_U32.FONT_SIZE);
-      base.fontWeight = readStyleF32(record, STYLE_U32.FONT_WEIGHT);
+      if (isStyleRecordV2Shape(record)) {
+        // M347: a 128-word v2 row from a kernel-style resolver is not a v1
+        // record; read the v2 color/font words instead of v1 slots.
+        const words = styleRecordV2WordsOf(record);
+        if (words) {
+          const r = readV2F32Word(words, STYLE_V2_PAINT_WORD.COLOR_R);
+          const g = readV2F32Word(words, STYLE_V2_PAINT_WORD.COLOR_G);
+          const b = readV2F32Word(words, STYLE_V2_PAINT_WORD.COLOR_B);
+          const a = readV2F32Word(words, STYLE_V2_PAINT_WORD.COLOR_A);
+          if (Number.isFinite(r) && Number.isFinite(g) && Number.isFinite(b) && Number.isFinite(a)) {
+            base.color = [r, g, b, a];
+          }
+          if ((words[STYLE_V2_WORD.FONT_SIZE_KIND] >>> 0) === STYLE_V2_KIND.scalar.value) {
+            const fontSize = readV2F32Word(words, STYLE_V2_WORD.FONT_SIZE_VALUE);
+            if (Number.isFinite(fontSize) && fontSize > 0) base.fontSize = fontSize;
+          }
+          const fontWeight = readV2F32Word(words, STYLE_V2_PAINT_WORD.FONT_WEIGHT);
+          if (Number.isFinite(fontWeight) && fontWeight > 0) base.fontWeight = fontWeight;
+        }
+      } else {
+        base.color = [
+          readStyleF32(record, STYLE_U32.COLOR_R),
+          readStyleF32(record, STYLE_U32.COLOR_G),
+          readStyleF32(record, STYLE_U32.COLOR_B),
+          readStyleF32(record, STYLE_U32.COLOR_A),
+        ];
+        base.fontSize = readStyleF32(record, STYLE_U32.FONT_SIZE);
+        base.fontWeight = readStyleF32(record, STYLE_U32.FONT_WEIGHT);
+      }
     } catch (_recordReadError) {
       // Non-contract record: rely on resolver entry fields below.
     }
@@ -389,6 +493,10 @@ function inheritPlainPseudoStyle(style, resolver, node, options) {
 // fill the inline default directly.
 function normalizePseudoStyleValue(value, resolver, node, name, options) {
   if (!value || typeof value !== 'object') return value;
+  if (isStyleRecordV2Shape(value)) {
+    if (pseudoDeclaredDisplay(resolver, node, name) !== false) return value;
+    return cloneStyleRecordV2WithInlineDisplay(value);
+  }
   if (isStyleRecordShape(value)) {
     if (pseudoDeclaredDisplay(resolver, node, name) !== false) return value;
     try {
@@ -403,7 +511,11 @@ function normalizePseudoStyleValue(value, resolver, node, name, options) {
     try { inner = value[key]; } catch (_innerReadError) { continue; }
     if (!inner || typeof inner !== 'object') continue;
     let normalized;
-    if (isStyleRecordShape(inner)) {
+    if (isStyleRecordV2Shape(inner)) {
+      normalized = pseudoDeclaredDisplay(resolver, node, name) === false
+        ? cloneStyleRecordV2WithInlineDisplay(inner)
+        : inner;
+    } else if (isStyleRecordShape(inner)) {
       normalized = pseudoDeclaredDisplay(resolver, node, name) === false
         ? cloneStyleRecordWithDisplay(inner, DISPLAY.INLINE)
         : inner;
@@ -413,6 +525,28 @@ function normalizePseudoStyleValue(value, resolver, node, name, options) {
     return { ...value, style: normalized };
   }
   return inheritPlainPseudoStyle(value, resolver, node, options);
+}
+
+// M347: carry the v2 row explicitly on the paint descriptor so
+// `preparePseudoElements` copies `descriptor.styleRecordV2` and the render
+// plan's `pseudoStyleFor` normalizes the exact row the resolver returned
+// (instead of re-querying the provider for it).
+function withPseudoV2Descriptor(value) {
+  if (!value || typeof value !== 'object') return value;
+  if (isStyleRecordV2Shape(value)) {
+    const words = styleRecordV2WordsOf(value);
+    if (words) return { style: value, styleRecordV2: words };
+  }
+  for (const key of ['style', 'styleRecord', 'record']) {
+    let inner;
+    try { inner = value[key]; } catch (_innerReadError) { continue; }
+    if (!inner || typeof inner !== 'object') continue;
+    if (isStyleRecordV2Shape(inner)) {
+      const words = styleRecordV2WordsOf(inner);
+      if (words) return { ...value, style: inner, styleRecordV2: words };
+    }
+  }
+  return value;
 }
 
 /**
@@ -493,12 +627,14 @@ export function createPseudoElementsFromLayout(input = {}) {
     const name = normalizePseudoElementName(pseudo);
     if (name === null) return null;
     if (pseudoHooks) {
-      return normalizePseudoStyleValue(resolveHookStyle(node, name), resolver, node, name, options);
+      return withPseudoV2Descriptor(
+        normalizePseudoStyleValue(resolveHookStyle(node, name), resolver, node, name, options),
+      );
     }
     try {
       const record = resolver.resolvePseudo(node, name, options);
       return record && typeof record === 'object'
-        ? normalizePseudoStyleValue(record, resolver, node, name, options)
+        ? withPseudoV2Descriptor(normalizePseudoStyleValue(record, resolver, node, name, options))
         : null;
     } catch (_pseudoResolveError) {
       return null;

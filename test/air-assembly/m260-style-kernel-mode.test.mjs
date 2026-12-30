@@ -32,18 +32,24 @@ import {
 import { buildDocumentFromHtml } from '../../src/air-vnode/html-builder.mjs';
 import { DIRTY } from '../../src/air-contracts/vnode-contract.mjs';
 import { bakeCssTextsToPrecompiledTable } from '../../tools/air-compiler/bake-rules.mjs';
-import { createFakePlatform, createMockGL2, readLayoutWasm } from './helpers.mjs';
+import { createFakePlatform, createMockGL2, decodeDrawInstances, readLayoutWasm } from './helpers.mjs';
 import { applyGapWords } from './style-gap-oracle.mjs';
 
 const CORE_WASM_PATH = new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url);
+const CORE_V3_WASM_PATH = new URL('../../crates/audit-core/dist-v3/audit_core.wasm', import.meta.url);
 const STYLE_WASM_PATH = new URL('../../crates/audit-style-kernel/dist/audit_style_kernel.wasm', import.meta.url);
 const DEFAULT_VIEWPORT = { width: 800, height: 600, dpr: 1 };
 
 let coreModuleCache = null;
+let coreV3ModuleCache = null;
 let styleModuleCache = null;
 function coreModule() {
   if (coreModuleCache === null) coreModuleCache = new WebAssembly.Module(fs.readFileSync(CORE_WASM_PATH));
   return coreModuleCache;
+}
+function coreV3Module() {
+  if (coreV3ModuleCache === null) coreV3ModuleCache = new WebAssembly.Module(fs.readFileSync(CORE_V3_WASM_PATH));
+  return coreV3ModuleCache;
 }
 function styleModule() {
   if (styleModuleCache === null) styleModuleCache = new WebAssembly.Module(fs.readFileSync(STYLE_WASM_PATH));
@@ -51,6 +57,13 @@ function styleModule() {
 }
 function makeCoreBinding() {
   const instance = new WebAssembly.Instance(coreModule(), {});
+  return { exports: instance.exports, memory: instance.exports.memory };
+}
+// M347: the runtime default core is the ABI v3 profile (web/wx default); the
+// v3 style kernel carries the M309 extras-only fail-closed rows the v1 core
+// predates.
+function makeCoreV3Binding() {
+  const instance = new WebAssembly.Instance(coreV3Module(), {});
   return { exports: instance.exports, memory: instance.exports.memory };
 }
 
@@ -64,7 +77,8 @@ function buildAssembly({
   extra = {},
 }) {
   const baked = bakeCssTextsToPrecompiledTable(cssTexts);
-  const platform = createFakePlatform({ gl: createMockGL2({}), viewport });
+  const gl = createMockGL2({});
+  const platform = createFakePlatform({ gl, viewport });
   const doc = buildDocumentFromHtml(html);
   const options = {
     platform,
@@ -78,7 +92,7 @@ function buildAssembly({
   if (unifiedCore !== null) options.unifiedCore = unifiedCore;
   if (mode !== undefined) options.styleKernelMode = mode;
   const handle = createAir1RuntimeAssembly(options);
-  return { handle, doc, baked, platform };
+  return { handle, doc, baked, platform, gl };
 }
 
 function collectElements(root) {
@@ -858,10 +872,10 @@ test('M260 kernel mode: resolveDirty row-diff, resolveNode, expandDirty and inva
 });
 
 // ---------------------------------------------------------------------------
-// 4. Kernel-mode layout parity + render-frame fail-closed guard
+// 4. Kernel-mode layout parity + render-frame rendering (M347 W3.5 S3 unlock)
 // ---------------------------------------------------------------------------
 
-test('M260 kernel mode: layout boxes match JS mode; renderFrame fails closed', () => {
+test('M260 kernel mode: layout boxes match JS mode; renderFrame renders', () => {
   const cssTexts = [
     '.box { width: 120px; height: 40px; }',
     '.row { display: flex; gap: 4px; }',
@@ -898,25 +912,135 @@ test('M260 kernel mode: layout boxes match JS mode; renderFrame fails closed', (
     assert.equal(kernel.handle.runtime.getLayoutBox(kernel.doc.getElementById('g1')).w, 50);
     assert.equal(kernel.handle.runtime.getLayoutBox(kernel.doc.getElementById('g2')).w, 100);
 
-    // Render plan still consumes v1 records (W3.5 pending): frames fail closed.
-    assert.throws(
-      () => kernel.handle.renderFrame(16),
-      (err) => err && err.name === 'AirAssemblyError'
-        && err.code === AIR_ASSEMBLY_ERROR.RUNTIME_FAILED
-        && /styleKernelMode: 'kernel'/.test(err.message)
-        && /renderFrame is unavailable/.test(err.message),
-      'handle.renderFrame fails closed in kernel mode',
-    );
-    assert.throws(
-      () => kernel.handle.runtime.renderFrame(16),
-      (err) => err && err.name === 'AirAssemblyError' && err.code === AIR_ASSEMBLY_ERROR.RUNTIME_FAILED,
-      'direct runtime.renderFrame fails closed in kernel mode',
-    );
-    // JS mode frames are untouched.
+    // M347 (W3.5 S3): the fail-closed render gate is gone — kernel mode renders
+    // from the v2 rows + UST1 side tables with the same frame counters as JS.
     const jsFrame = js.handle.renderFrame(16);
+    const kernelFrame = kernel.handle.renderFrame(16);
     assert.equal(jsFrame.rendered, true);
+    assert.equal(kernelFrame.rendered, true, 'handle.renderFrame renders in kernel mode');
+    assert.equal(kernelFrame.instanceCount, jsFrame.instanceCount, 'kernel instance count parity');
+    assert.equal(kernelFrame.drawCalls, jsFrame.drawCalls, 'kernel draw call parity');
+    assert.equal(kernelFrame.drawnBoxes, jsFrame.drawnBoxes, 'kernel drawn box parity');
+    assert.equal(kernelFrame.drawnTextRuns, jsFrame.drawnTextRuns);
+    assert.equal(kernelFrame.drawnGlyphs, jsFrame.drawnGlyphs);
+    // Direct `handle.runtime.renderFrame()` is no longer wrapped with a throwing
+    // guard: the frame succeeds (clean reuse or rebuild) instead of throwing.
+    const directKernelFrame = kernel.handle.runtime.renderFrame(16);
+    assert.notEqual(directKernelFrame.rendered, undefined);
+    assert.equal(directKernelFrame.error, undefined);
   } finally {
     js.handle.dispose();
+    kernel.handle.dispose();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 4b. M347 (W3.5 S3) render-plan parity: kernel style mode vs JS style mode
+// ---------------------------------------------------------------------------
+
+const M347_PARITY_CSS = [
+  '.box { width: 120px; height: 40px; background: #ff0000; border: 2px solid #00ff00; border-radius: 6px; }',
+  '.auto { width: 60px; height: 20px; margin: 0 auto; background: #010203; }',
+  '.row { display: flex; gap: 4px; align-items: flex-start; }',
+  '.item { width: 50px; height: 20px; background: #0000ff; }',
+  '.item2 { width: 50px; height: 20px; align-self: flex-end; background: #00ffff; }',
+  '.ar { width: 40px; aspect-ratio: 2 / 1; background: #ff00ff; }',
+  '.badge::before { content: ""; display: inline-block; width: 12px; height: 12px; background: #123456; }',
+  '.badge::after { content: ""; width: 8px; height: 8px; background: #654321; }',
+  '.g { display: grid; grid-template-columns: 1fr 2fr; width: 150px; }',
+  '.gi { height: 20px; background: #abcdef; }',
+];
+const M347_PARITY_HTML = [
+  '<div id="box" class="box"></div>',
+  '<div id="auto" class="auto"></div>',
+  '<div id="row" class="row"><div id="i1" class="item"></div><div id="i2" class="item2"></div></div>',
+  '<div id="ar" class="ar"></div>',
+  '<div id="badge" class="badge"></div>',
+  '<div id="g" class="g"><div id="g1" class="gi"></div><div id="g2" class="gi"></div></div>',
+].join('');
+const M347_PARITY_IDS = ['box', 'auto', 'row', 'i1', 'i2', 'ar', 'badge', 'g', 'g1', 'g2'];
+
+function f32InstanceFields(instances) {
+  return instances.map((entry) => {
+    const out = {};
+    for (const key of Object.keys(entry)) {
+      const value = entry[key];
+      out[key] = Array.isArray(value)
+        ? value.map((v) => Math.round(Math.fround(v) * 1e4) / 1e4)
+        : value;
+    }
+    return out;
+  });
+}
+
+test('M347 style kernel mode: render plan parity vs JS mode (pseudo/flex/grid/margin-auto/aspect-ratio/radius)', () => {
+  const js = buildAssembly({ mode: 'js', html: M347_PARITY_HTML, cssTexts: M347_PARITY_CSS });
+  const kernel = buildAssembly({ mode: 'kernel', html: M347_PARITY_HTML, cssTexts: M347_PARITY_CSS });
+  try {
+    for (const built of [js, kernel]) {
+      built.handle.runtime.handleDirty([{ node: built.handle.root, mask: null }]);
+      assert.equal(built.handle.runtime.ensureLayoutCurrent().updated, true);
+    }
+    // Layout box parity across every fixture node (margin auto, flex
+    // align-self, aspect-ratio, grid tracks, pseudo-expanded badge height).
+    for (const id of M347_PARITY_IDS) {
+      const jsBox = js.handle.runtime.getLayoutBox(js.doc.getElementById(id));
+      const kernelBox = kernel.handle.runtime.getLayoutBox(kernel.doc.getElementById(id));
+      assert.ok(jsBox && kernelBox, `layout box for #${id}`);
+      assert.deepEqual(
+        { x: kernelBox.x, y: kernelBox.y, w: kernelBox.w, h: kernelBox.h },
+        { x: jsBox.x, y: jsBox.y, w: jsBox.w, h: jsBox.h },
+        `M347 layout box parity for #${id}`,
+      );
+    }
+    const jsFrame = js.handle.renderFrame(16);
+    const kernelFrame = kernel.handle.renderFrame(16);
+    assert.equal(jsFrame.rendered, true);
+    assert.equal(kernelFrame.rendered, true, 'kernel mode renders the fixture');
+    for (const key of ['instanceCount', 'drawCalls', 'drawnBoxes', 'drawnTextRuns', 'drawnGlyphs']) {
+      assert.equal(kernelFrame[key], jsFrame[key], `M347 frame ${key} parity`);
+    }
+    // 8 element boxes + ::before (inline-block 12x12) + ::after (inline 8x8
+    // without background at zero-height line box): 9 drawn instances, the
+    // same set JS mode draws.
+    assert.equal(jsFrame.instanceCount, 9, 'fixture draws 8 elements + ::before');
+    assert.equal(kernelFrame.instanceCount, 9);
+    // Drawn instance attributes (geometry, colors, radii, border, clip, uv)
+    // are identical to the JS-mode plan instance-for-instance.
+    const jsInstances = f32InstanceFields(decodeDrawInstances(js.gl));
+    const kernelInstances = f32InstanceFields(decodeDrawInstances(kernel.gl));
+    assert.equal(kernelInstances.length, jsInstances.length, 'instance count parity');
+    for (let i = 0; i < jsInstances.length; i += 1) {
+      assert.deepEqual(kernelInstances[i], jsInstances[i], `instance ${i} attribute parity`);
+    }
+  } finally {
+    js.handle.dispose();
+    kernel.handle.dispose();
+  }
+});
+
+test('M347 style kernel mode: extras-only declaration fails closed on the v3 core (no silent drop)', () => {
+  // The v3 core carries the M309 extras-only fail-closed row error: a
+  // declaration the kernel cannot represent (mix-blend-mode) surfaces a typed
+  // STYLE_KERNEL_RESOLVER_NODE_UNSUPPORTED error instead of a silently
+  // defaulted frame.
+  const cssTexts = ['.bad { width: 10px; height: 10px; background: #ff0000; mix-blend-mode: multiply; }'];
+  const kernel = buildAssembly({
+    mode: 'kernel',
+    html: '<div class="bad"></div>',
+    cssTexts,
+    unifiedCore: makeCoreV3Binding(),
+  });
+  try {
+    kernel.handle.runtime.handleDirty([{ node: kernel.handle.root, mask: null }]);
+    const layout = kernel.handle.runtime.ensureLayoutCurrent();
+    assert.equal(layout.updated, false);
+    assert.equal(layout.reason, 'error');
+    assert.match(String(layout.error), /style kernel resolve produced 1 typed node error/);
+    const frame = kernel.handle.renderFrame(16);
+    assert.equal(frame.rendered, false);
+    assert.equal(frame.code, 'STYLE_KERNEL_RESOLVER_NODE_UNSUPPORTED');
+  } finally {
     kernel.handle.dispose();
   }
 });
