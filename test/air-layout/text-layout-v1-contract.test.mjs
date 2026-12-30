@@ -99,20 +99,27 @@ test('M389 src/text_layout.rs gates the 5 additive exports behind text-layout-v1
   assert.match(textLayout, /use crate::layout::font_run_bridge::\{/);
   assert.match(textLayout, /use crate::layout::grapheme::cluster_boundaries as grapheme_cluster_boundaries;/);
 
-  // v2_abi.rs stays at 44 unique air_layout_* functions (34 + 6 abi-v2 + 4 abi-v3);
-  // core_embed keeps the 34 / 40 / 44 cfg split untouched.
+  // v2_abi.rs keeps 50 unique air_layout_* functions (34 base + 6 abi-v2 + 4 abi-v3
+  // + 4 sticky-v1 + 2 hooks-v1); core_embed keeps the 34 / 40 / 44 cfg split (plus the
+  // additive sticky-v1 / hooks-v1 arms) through its `define_exports!` table.
   const v2Abi = readCrateFile('src/v2_abi.rs');
   const unique = new Set(
     [...v2Abi.matchAll(/pub extern "C" fn (air_layout_[a-z0-9_]+)/g)].map((m) => m[1]),
   );
-  assert.equal(unique.size, 44, 'v2_abi.rs stays at 44 air_layout_* functions');
+  assert.equal(unique.size, 50, 'v2_abi.rs stays at 50 air_layout_* functions');
   const coreEmbed = readCrateFile('src/core_embed.rs');
-  assert.match(coreEmbed, /#\[cfg\(not\(feature = "abi-v2"\)\)\]\npub const EXPORT_COUNT: usize = 34;/);
   assert.match(
     coreEmbed,
-    /#\[cfg\(all\(feature = "abi-v2", not\(feature = "abi-v3"\)\)\)\]\npub const EXPORT_COUNT: usize = 40;/,
+    /#\[cfg\(all\(not\(feature = "abi-v2"\), not\(feature = "sticky-v1"\), not\(feature = "hooks-v1"\)\)\)\]\n\/\/ default\ndefine_exports!\(34, \[/,
   );
-  assert.match(coreEmbed, /#\[cfg\(feature = "abi-v3"\)\]\npub const EXPORT_COUNT: usize = 44;/);
+  assert.match(
+    coreEmbed,
+    /#\[cfg\(all\(feature = "abi-v2", not\(feature = "abi-v3"\), not\(feature = "text-layout-v1"\), not\(feature = "sticky-v1"\), not\(feature = "hooks-v1"\)\)\)\]\n\/\/ abi-v2\ndefine_exports!\(40, \[/,
+  );
+  assert.match(
+    coreEmbed,
+    /#\[cfg\(all\(feature = "abi-v2", feature = "abi-v3", not\(feature = "text-layout-v1"\), not\(feature = "sticky-v1"\), not\(feature = "hooks-v1"\)\)\)\]\n\/\/ abi-v3\ndefine_exports!\(44, \[/,
+  );
 });
 
 test('M389 committed FAF1 fixture + parity corpus equal a fresh JS-oracle computation', () => {

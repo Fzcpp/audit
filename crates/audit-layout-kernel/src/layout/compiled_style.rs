@@ -3391,3 +3391,128 @@ mod tests {
         }
     }
 }
+
+
+#[cfg(all(test, feature = "hooks-v1"))]
+mod m462_extras_tests {
+    use super::*;
+    use crate::style::TYPED_STYLE_STRIDE_WORDS;
+    use crate::layout::extras::{
+        LayoutExtrasBranch, LayoutExtrasMathRow, LayoutExtrasStyle, LAYOUT_EXTRAS_MARGIN_BOTTOM_AUTO,
+        LAYOUT_EXTRAS_MARGIN_LEFT_AUTO, LAYOUT_EXTRAS_MARGIN_RIGHT_AUTO,
+        LAYOUT_EXTRAS_MARGIN_TOP_AUTO, LAYOUT_EXTRAS_MATH_PROP_HEIGHT,
+        LAYOUT_EXTRAS_MATH_PROP_MAX_WIDTH, LAYOUT_EXTRAS_MATH_PROP_WIDTH,
+        LAYOUT_EXTRAS_MATH_TYPE_CALC, LAYOUT_EXTRAS_MATH_TYPE_CLAMP,
+        LAYOUT_EXTRAS_MATH_TYPE_MAX, LAYOUT_EXTRAS_MATH_TYPE_MIN,
+    };
+
+    #[test]
+    fn m462_layout_extras_merge_into_compiled_style_side_records() {
+        let words = vec![0u32; TYPED_STYLE_STRIDE_WORDS];
+        let math = [
+            LayoutExtrasMathRow {
+                prop: LAYOUT_EXTRAS_MATH_PROP_WIDTH,
+                kind: LAYOUT_EXTRAS_MATH_TYPE_MIN,
+                px: None,
+                pct: None,
+                branch_count: 2,
+                branches: [
+                    LayoutExtrasBranch { px: 10.0, pct: 50.0 },
+                    LayoutExtrasBranch { px: 300.0, pct: 0.0 },
+                    LayoutExtrasBranch { px: 0.0, pct: 0.0 },
+                ],
+            },
+            LayoutExtrasMathRow {
+                prop: LAYOUT_EXTRAS_MATH_PROP_MAX_WIDTH,
+                kind: LAYOUT_EXTRAS_MATH_TYPE_MAX,
+                px: None,
+                pct: None,
+                branch_count: 2,
+                branches: [
+                    LayoutExtrasBranch { px: 20.0, pct: 0.0 },
+                    LayoutExtrasBranch { px: 400.0, pct: 0.0 },
+                    LayoutExtrasBranch { px: 0.0, pct: 0.0 },
+                ],
+            },
+            LayoutExtrasMathRow {
+                prop: LAYOUT_EXTRAS_MATH_PROP_HEIGHT,
+                kind: LAYOUT_EXTRAS_MATH_TYPE_CLAMP,
+                px: None,
+                pct: None,
+                branch_count: 3,
+                branches: [
+                    LayoutExtrasBranch { px: 10.0, pct: 0.0 },
+                    LayoutExtrasBranch { px: 0.0, pct: 50.0 },
+                    LayoutExtrasBranch { px: 200.0, pct: 0.0 },
+                ],
+            },
+        ];
+        let extras = LayoutExtrasStyle {
+            margin_auto: LAYOUT_EXTRAS_MARGIN_TOP_AUTO
+                | LAYOUT_EXTRAS_MARGIN_RIGHT_AUTO
+                | LAYOUT_EXTRAS_MARGIN_BOTTOM_AUTO
+                | LAYOUT_EXTRAS_MARGIN_LEFT_AUTO,
+            font_style: Some("italic"),
+            word_break: Some("break-all"),
+            overflow_wrap: Some("anywhere"),
+            line_height_px: Some(24.0),
+            math: &math,
+        };
+        let style = crate::style::style_from_typed_words_with_side_and_extras(
+            &words,
+            None,
+            true,
+            Some(&extras),
+        )
+        .expect("extras compile");
+        assert_eq!(style.raw("marginTop"), "auto");
+        assert_eq!(style.raw("marginRight"), "auto");
+        assert_eq!(style.raw("marginBottom"), "auto");
+        assert_eq!(style.raw("marginLeft"), "auto");
+        assert_eq!(style.raw("fontStyle"), "italic");
+        assert_eq!(style.raw("lineHeight"), "24px");
+        assert_eq!(style.raw("wordBreak"), "break-all");
+        assert_eq!(style.raw("overflowWrap"), "anywhere");
+        assert_eq!(style.raw("width"), "min(calc(50% + 10px), 300px)");
+        assert_eq!(style.raw("maxWidth"), "max(20px, 400px)");
+        assert_eq!(style.raw("height"), "clamp(10px, 50%, 200px)");
+        // Margin auto flags feed the compiled layout flags (auto margin distribution).
+        assert_ne!(style.compute_layout_flags() & LF_MARGIN_LEFT_AUTO, 0);
+
+        // Without extras the same record keeps zero margins / no font style.
+        let plain = crate::style::style_from_typed_words_with_side_and_extras(&words, None, true, None)
+            .expect("plain compile");
+        assert_eq!(plain.raw("marginLeft"), "");
+        assert_eq!(plain.raw("fontStyle"), "");
+        assert_eq!(plain.raw("width"), "");
+    }
+
+    #[test]
+    fn m462_math_calc_type_uses_linear_pct_px_branch() {
+        let words = vec![0u32; TYPED_STYLE_STRIDE_WORDS];
+        let math = [LayoutExtrasMathRow {
+            prop: LAYOUT_EXTRAS_MATH_PROP_WIDTH,
+            kind: LAYOUT_EXTRAS_MATH_TYPE_CALC,
+            px: Some(-4.0),
+            pct: Some(25.0),
+            branch_count: 0,
+            branches: [LayoutExtrasBranch { px: 0.0, pct: 0.0 }; 3],
+        }];
+        let extras = LayoutExtrasStyle {
+            margin_auto: 0,
+            font_style: None,
+            word_break: None,
+            overflow_wrap: None,
+            line_height_px: None,
+            math: &math,
+        };
+        let style = crate::style::style_from_typed_words_with_side_and_extras(
+            &words,
+            None,
+            true,
+            Some(&extras),
+        )
+        .expect("calc compile");
+        assert_eq!(style.raw("width"), "calc(25% - 4px)");
+    }
+}
