@@ -1079,32 +1079,35 @@ function readV1Words(record) {
   }
 }
 
-// StyleRecord v2 schema revs (M112/M136 contract, mirrored by the Rust
-// layout kernel `typed_style_rev1_fields` and `decodeStyleRecordV2Strict`):
+// StyleRecord v2 schema revs (M112/M136/M369 contract, mirrored by the Rust
+// layout kernel `typed_style_rev1_fields` / `typed_style_builder` and
+// `decodeStyleRecordV2Strict`):
 // word 0 is the schema rev. Rev 0 keeps words 120..127 zero. Rev 1 enables
 // words 120..125 — displayOverride (0 unset, 1..21 = SIDE_DISPLAY_*),
 // textOverflow (0 unset, 1 clip, 2 ellipsis), verticalAlign unit
 // (0 none, 1 px, 2 %, 3 em, 4 rem, 5 vw, 6 vh) + f32-bits value, fontChainId
 // (any u32; wording/registry bounds are not the bridge's to judge), and
 // transformPctFlags (subset of mask 0b1111) — while words 126..127 stay
-// reserved zero. Any other rev, or a rev1 word outside its grammar, is
-// rejected fail-closed (null) so the caller falls back to the v1 conversion
-// instead of feeding a record the kernel would refuse atomically.
+// reserved zero. Rev 2 (M369 W3.5 S4b) keeps the exact rev 1 payload in
+// words 120..125 and packs the extras-only payload in words 126/127:
+// word 126 extrasFlags (known mask 0xfffff; bits 20..31 zero; mixBlendMode
+// 0..16, isolation 0..1, outlineStyle 0..9) and word 127 textGradientRef
+// (presence bit 10 must equal `word 127 != 0`). Any other rev, or a rev1/rev2
+// word outside its grammar, is rejected fail-closed (null) so the caller
+// falls back to the v1 conversion instead of feeding a record the kernel
+// would refuse atomically.
 const V2_SCHEMA_REV_V1 = 1;
+const V2_SCHEMA_REV_V2 = 2;
 const V2_REV1_DISPLAY_OVERRIDE_MAX = 21;
 const V2_REV1_TEXT_OVERFLOW_ELLIPSIS = 2;
 const V2_REV1_VERTICAL_ALIGN_UNIT_MAX = 6;
 const V2_REV1_TRANSFORM_PCT_MASK = 0xf;
-function v2WordsSchemaValid(words) {
-  const rev = words[0] >>> 0;
-  if (rev === 0) {
-    for (let w = 120; w < 128; w += 1) {
-      if ((words[w] >>> 0) !== 0) return false;
-    }
-    return true;
-  }
-  if (rev !== V2_SCHEMA_REV_V1) return false;
-  if ((words[126] >>> 0) !== 0 || (words[127] >>> 0) !== 0) return false;
+const V2_REV2_EXTRAS_KNOWN_MASK = 0xfffff;
+const V2_REV2_MIX_BLEND_MAX = 16;
+const V2_REV2_ISOLATION_MAX = 1;
+const V2_REV2_OUTLINE_STYLE_MAX = 9;
+const V2_REV2_TEXT_GRADIENT_BIT = 1 << 10;
+function v2Rev1PayloadValid(words) {
   const displayOverride = words[120] >>> 0;
   if (displayOverride > V2_REV1_DISPLAY_OVERRIDE_MAX) return false;
   if ((words[121] >>> 0) > V2_REV1_TEXT_OVERFLOW_ELLIPSIS) return false;
@@ -1118,6 +1121,32 @@ function v2WordsSchemaValid(words) {
   }
   if ((words[125] >>> 0) & ~V2_REV1_TRANSFORM_PCT_MASK) return false;
   return true;
+}
+function v2Rev2ExtrasValid(words) {
+  const flags = words[126] >>> 0;
+  if ((flags & ~V2_REV2_EXTRAS_KNOWN_MASK) !== 0) return false;
+  if ((flags & 0x1f) > V2_REV2_MIX_BLEND_MAX) return false;
+  if (((flags >>> 5) & 0x3) > V2_REV2_ISOLATION_MAX) return false;
+  if (((flags >>> 15) & 0xf) > V2_REV2_OUTLINE_STYLE_MAX) return false;
+  if (((flags & V2_REV2_TEXT_GRADIENT_BIT) !== 0) !== ((words[127] >>> 0) !== 0)) return false;
+  return true;
+}
+function v2WordsSchemaValid(words) {
+  const rev = words[0] >>> 0;
+  if (rev === 0) {
+    for (let w = 120; w < 128; w += 1) {
+      if ((words[w] >>> 0) !== 0) return false;
+    }
+    return true;
+  }
+  if (rev === V2_SCHEMA_REV_V1) {
+    if ((words[126] >>> 0) !== 0 || (words[127] >>> 0) !== 0) return false;
+    return v2Rev1PayloadValid(words);
+  }
+  if (rev === V2_SCHEMA_REV_V2) {
+    return v2Rev1PayloadValid(words) && v2Rev2ExtrasValid(words);
+  }
+  return false;
 }
 
 function readV2Words(record) {
@@ -5983,10 +6012,12 @@ export function createRustLayout(options = {}) {
           return words;
         };
         // Upgrade a rev0 consumer copy to rev1 before writing extension words
-        // 120..125 (rev0 records must keep all 120..127 zero; rev1 keeps 126..127 zero).
+        // 120..125 (rev0 records must keep all 120..127 zero; rev1 keeps 126..127
+        // zero; rev2 keeps its rev2 payload — words 120..125 are writable and
+        // words 126/127 extras are preserved).
         const bumpRev1 = () => {
           const rev = words[0] >>> 0;
-          if (rev === V2_SCHEMA_REV_V1) return true;
+          if (rev === V2_SCHEMA_REV_V1 || rev === V2_SCHEMA_REV_V2) return true;
           if (rev !== 0) return false;
           for (let i = 120; i < 128; i += 1) {
             if ((words[i] >>> 0) !== 0) return false;

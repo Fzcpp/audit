@@ -141,7 +141,15 @@ node --test test/kernel/*.test.mjs test/air-layout/*.test.mjs
 
 Provenance (size/SHA-256 are informational, not pinned in tests):
 
-- Default `dist/audit_layout_kernel.wasm` (M423 rebuild after adding the
+- Default `dist/audit_layout_kernel.wasm` (M438 rebuild after accepting
+  StyleRecord v2 schema rev 2: `typed_style_rev1_fields` / `typed_style_builder`
+  now accept rev 0/1/2, keeping words 120..125 as the rev 1 payload and
+  validating the rev 2 word 126/127 extras payload fail-closed; rev 3+ stays
+  `UnsupportedSchemaRev`. Export surface unchanged 34 `air_layout_*` functions /
+  37 exports, 0 imports): `1,023,507 B`, SHA-256
+  `c458372b5e913cdd09b87359bb1433c2b6b197b976667dfbd784349ac4fc5133`,
+  0 imports, 34 `air_layout_*` functions / 37 exports.
+- Previous default `dist/audit_layout_kernel.wasm` (M423 rebuild after adding the
   default-off `sticky-v1` slice: all new code is cfg-gated so the default
   feature set keeps its 34 functions / 37 exports and the same
   `1,021,679 B` size as the M389 artifact; the SHA-256 differs only because
@@ -305,3 +313,28 @@ Scope notes: the JS runtime/adapter (`src/air-runtime/runtime.mjs`,
 `src/air-layout/rust-layout.mjs`) and `crates/audit-core` are untouched; wiring
 the displacement table into the JS paint path and the unified core profile is a
 follow-up slice.
+
+## M438 StyleRecord v2 schema rev 2 acceptance
+
+`style.rs` `typed_style_rev1_fields` and `typed_style_builder` accept word 0
+schema rev 0, 1 and 2 (rev 3+ → `TypedStyleError::UnsupportedSchemaRev`).
+Rev 2 keeps the exact rev 1 payload in words 120..125 (displayOverride,
+textOverflow, numeric verticalAlign, fontChainId, transformPctFlags) and
+carries the extras-only payload in words 126/127, validated fail-closed like
+the style/animation kernels and the JS `decodeStyleRecordV2Strict`:
+
+- word 126 `extrasFlags`: known mask `1048575` (bits 20..31 must be zero),
+  mixBlendMode 0..=16, isolation 0..=1, outlineStyle 0..=9 (out-of-range →
+  `UnknownEnumCode`, reserved bits → `InvalidRev2Flags`);
+- word 127 `extrasRef` (`textGradientRef`): presence bit 10 of word 126 must
+  equal `word 127 != 0` (mismatch → `InconsistentRev2`).
+
+The layout decoder only consumes words 0..86 plus the rev 1 payload in words
+120..125; rev 2 extras are validated and ignored. The JS bridge
+(`src/air-layout/rust-layout.mjs` `v2WordsSchemaValid`) mirrors the same
+rev 0/1/2 grammar so rev 2 rows no longer fall back to the v1 conversion.
+
+Tests: `style.rs` `rev2_keeps_rev1_payload_and_validates_extras_fail_closed`
+plus `test/air-layout/m438-style-record-rev2-bridge.test.mjs` (rev 2 layout
+parity with rev 1 for display-override / vertical-align / textOverflow /
+extras rows; rev 2 extras and rev 3 fail-closed matrix).
