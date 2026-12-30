@@ -38,9 +38,9 @@
  *     ABI 3 / 4 / 5 require the 55-export base (the 43-export surface lacks
  *     RENDER_EXT and fails closed). The additive abi-v4 S2e exports (13),
  *     abi-v5 S2d exports (5), abi-v6 S2f exports (4), abi-v7 S2i exports (3),
- *     abi-v8 GEOM-1 exports (2), abi-v9 COMP-1 filter-matrix exports (3) and
- *     abi-v10 GEOM-2 bg-geometry exports (3) are feature-detected, never
- *     required;
+ *     abi-v8 GEOM-1 exports (2), abi-v9 COMP-1 filter-matrix exports (3),
+ *     abi-v10 GEOM-2 bg-geometry exports (3) and abi-v11 COMP-1a per-step
+ *     filter-matrix exports (3) are feature-detected, never required;
  *   - every stride probe matches the ABI v3 row layouts (plus the probed
  *     S2e table strides when those exports are present).
  *
@@ -369,6 +369,25 @@
  *     records with code names and flag booleans). When the exports are absent
  *     the mirror stays empty and the JS `applyBackgroundGeometryToPlan`
  *     re-derive path is unchanged.
+ *
+ * M478 COMP-1a per-step filter-matrix table (kernel Cargo feature `abi-v11`,
+ * export feature-detection):
+ *   - Binding: when the bound core exports the 3 abi-v11 entry points
+ *     (`air_render_filter_step_matrix_count` / `_ptr` / `_stride_floats`,
+ *     probed to stride 16 f32) the adapter marks `filterStepMatrixAvailable`;
+ *     a partial surface (every committed core or an abi-v10 kernel) leaves it
+ *     false and the adapter never calls the abi-v11 exports. A wrong stride
+ *     fails closed with `STRIDE_MISMATCH`, a throwing probe with
+ *     `STRIDE_PROBE_FAILED`.
+ *   - Decode: when the table is present it is read on the S2e path (one
+ *     16-f32 row per filter-step descriptor row, same order):
+ *     `[itemIndex, stepIndex, matrix 9, offset 3, reserved x2]`. Rows are
+ *     validated fail-closed against the filter-step table (count, itemIndex /
+ *     stepIndex equality, finite matrix / offset, zero reserved words) and
+ *     materialize `out.filterStepMatrices` / `out.filterStepMatrixCount`.
+ *     The descriptor's per-step `steps[].matrix` / `steps[].offset` then come
+ *     straight from the kernel rows; when the exports are absent they stay on
+ *     the shared JS `filterMatrixFor` re-derive path unchanged.
  *
  * Core ABI v3 handoff segments: `buildFromSegments(input, segments)` (or
  * `buildPlan({ ...input, segments })`) consumes `STYLE_ROWS` (kind 1),
@@ -712,6 +731,27 @@ export const RENDER_PLAN_CORE_ABI_V10_EXPORTS = Object.freeze([
   'air_render_bg_geometry_count',
   'air_render_bg_geometry_ptr',
   'air_render_bg_geometry_stride_floats',
+]);
+// M478 COMP-1a (kernel Cargo feature `abi-v11`, export feature-detected):
+// alongside the 4-f32 filter-step table the kernel emits one 16-f32 row per
+// resolved colour-matrix filter step holding that step's own 3x3 colour
+// matrix + 3 offset through `air_render_filter_step_matrix_count` / `_ptr` /
+// `_stride_floats` (`[itemIndex, stepIndex, matrix 9, offset 3, reserved x2]`).
+// Lower cores (abi-v10 and below) lack these exports and keep the JS
+// `filterMatrixFor` re-derive path for descriptor step matrices; no
+// committed core carries the abi-v11 exports yet.
+export const FILTER_STEP_MATRIX_STRIDE_FLOATS = 16;
+export const FILTER_STEP_MATRIX_OFF = Object.freeze({
+  ITEM_INDEX: 0,
+  STEP_INDEX: 1,
+  MATRIX: 2,
+  OFFSET: 11,
+  RESERVED: 14,
+});
+export const RENDER_PLAN_CORE_ABI_V11_EXPORTS = Object.freeze([
+  'air_render_filter_step_matrix_count',
+  'air_render_filter_step_matrix_ptr',
+  'air_render_filter_step_matrix_stride_floats',
 ]);
 // Enumerable marker attached to `packed` / `drawPacked` when the kernel
 // itself expanded the instance stream (abi-v7 range table present). Consumers
@@ -1499,6 +1539,43 @@ export function validateRenderPlanCoreBinding(coreInput) {
     }
     bgGeometryAvailable = true;
   }
+  // M478 COMP-1a: export feature-detection for the kernel abi-v11 per-step
+  // filter-matrix table. All 3 entry points must be functions and the
+  // row-stride probe must report 16 f32 words; a partial surface (every
+  // committed core, or an abi-v10 kernel) leaves `filterStepMatrixAvailable`
+  // false so the adapter keeps the JS `filterMatrixFor` re-derive path for
+  // descriptor step matrices and never calls the abi-v11 exports.
+  const filterStepMatrixFns = {};
+  let filterStepMatrixExportsPresent = true;
+  for (const name of RENDER_PLAN_CORE_ABI_V11_EXPORTS) {
+    const res = readProp(exportsObj, name);
+    if (!res.ok || typeof res.value !== 'function') {
+      filterStepMatrixExportsPresent = false;
+      break;
+    }
+    filterStepMatrixFns[name] = res.value;
+  }
+  let filterStepMatrixAvailable = false;
+  let filterStepMatrixStrideFloats = 0;
+  if (filterStepMatrixExportsPresent) {
+    try {
+      filterStepMatrixStrideFloats = filterStepMatrixFns.air_render_filter_step_matrix_stride_floats.call(exportsObj);
+    } catch (error) {
+      throw coreError(
+        `render-plan abi-v11 filter-step-matrix stride probe threw: ${errorText(error)}`,
+        RENDER_PLAN_CORE_ERROR.STRIDE_PROBE_FAILED,
+        { stride: 'filterStepMatrix', cause: error },
+      );
+    }
+    if (filterStepMatrixStrideFloats !== FILTER_STEP_MATRIX_STRIDE_FLOATS) {
+      throw coreError(
+        `render-plan abi-v11 filter-step-matrix stride mismatch: ${String(filterStepMatrixStrideFloats)} != ${FILTER_STEP_MATRIX_STRIDE_FLOATS}`,
+        RENDER_PLAN_CORE_ERROR.STRIDE_MISMATCH,
+        { stride: 'filterStepMatrixFloats', actual: filterStepMatrixStrideFloats, expected: FILTER_STEP_MATRIX_STRIDE_FLOATS },
+      );
+    }
+    filterStepMatrixAvailable = true;
+  }
   return Object.freeze({
     exports: exportsObj,
     memory,
@@ -1514,6 +1591,7 @@ export function validateRenderPlanCoreBinding(coreInput) {
     s2iAvailable,
     filterMatrixAvailable,
     bgGeometryAvailable,
+    filterStepMatrixAvailable,
     resourceStrideU32,
     imageItemStrideFloats,
     groupStrideFloats,
@@ -1524,6 +1602,7 @@ export function validateRenderPlanCoreBinding(coreInput) {
     itemInstanceRangeStrideU32,
     filterMatrixStrideFloats,
     bgGeometryStrideFloats,
+    filterStepMatrixStrideFloats,
   });
 }
 
@@ -1838,6 +1917,8 @@ export function createRenderPlanCoreAdapter(coreInput) {
     let filterFunctions = new Float32Array(0);
     let filterMatrixCount = 0;
     let filterMatrices = new Float32Array(0);
+    let filterStepMatrixCount = 0;
+    let filterStepMatrices = new Float32Array(0);
     if (binding.s2eAvailable) {
       groupCount = e.air_render_group_count(handle) >>> 0;
       if (groupCount > 0) {
@@ -1898,6 +1979,23 @@ export function createRenderPlanCoreAdapter(coreInput) {
             FILTER_MATRIX_STRIDE_FLOATS,
             Float32Array,
             { filterMatrixCount },
+          );
+        }
+      }
+      // M478 COMP-1a: abi-v11 per-step filter-matrix table (stride 16 f32,
+      // one row per filter-step descriptor row in the same order). Only read
+      // when the bound core exposes the abi-v11 export surface; every
+      // committed core lacks it and keeps the JS `filterMatrixFor` path.
+      if (binding.filterStepMatrixAvailable) {
+        filterStepMatrixCount = e.air_render_filter_step_matrix_count(handle) >>> 0;
+        if (filterStepMatrixCount > 0) {
+          filterStepMatrices = readOutputView(
+            'filterStepMatrices',
+            e.air_render_filter_step_matrix_ptr(handle) >>> 0,
+            filterStepMatrixCount,
+            FILTER_STEP_MATRIX_STRIDE_FLOATS,
+            Float32Array,
+            { filterStepMatrixCount },
           );
         }
       }
@@ -1985,6 +2083,9 @@ export function createRenderPlanCoreAdapter(coreInput) {
       filterMatrices,
       filterMatrixCount,
       filterMatrixAvailable: binding.s2eAvailable && binding.filterMatrixAvailable,
+      filterStepMatrices,
+      filterStepMatrixCount,
+      filterStepMatrixAvailable: binding.s2eAvailable && binding.filterStepMatrixAvailable,
       bgLayerInfo,
       bgLayerInfoCount,
       s2iAvailable: binding.s2iAvailable,
@@ -2227,6 +2328,9 @@ export function createRenderPlanCoreAdapter(coreInput) {
     // M452 GEOM-2: same non-enumerable convention for the abi-v10
     // background-layer geometry table feature detection.
     Object.defineProperty(info, 'bgGeometryAvailable', { value: binding.bgGeometryAvailable, enumerable: false });
+    // M478 COMP-1a: same non-enumerable convention for the abi-v11 per-step
+    // filter-matrix table feature detection.
+    Object.defineProperty(info, 'filterStepMatrixAvailable', { value: binding.filterStepMatrixAvailable, enumerable: false });
     return Object.freeze(info);
   }
 
@@ -2246,6 +2350,7 @@ export function createRenderPlanCoreAdapter(coreInput) {
     get s2iAvailable() { return binding.s2iAvailable; },
     get filterMatrixAvailable() { return binding.filterMatrixAvailable; },
     get bgGeometryAvailable() { return binding.bgGeometryAvailable; },
+    get filterStepMatrixAvailable() { return binding.filterStepMatrixAvailable; },
     get requiredExports() { return binding.requiredExports; },
     get disposed() { return state.disposed; },
     get handle() { return state.handle; },
@@ -7142,16 +7247,57 @@ function decodeFilterMatrixRows(filterMatrixWords) {
   return out;
 }
 
+// M478 COMP-1a: decode the abi-v11 per-step filter-matrix table (one 16-f32
+// row per filter-step descriptor row):
+// `[itemIndex, stepIndex, matrix 9, offset 3, reserved x2]`.
+function decodeFilterStepMatrixRows(filterStepMatrixWords) {
+  if (!(filterStepMatrixWords instanceof Float32Array) || filterStepMatrixWords.length === 0) return [];
+  const count = Math.floor(filterStepMatrixWords.length / FILTER_STEP_MATRIX_STRIDE_FLOATS);
+  const out = new Array(count);
+  for (let i = 0; i < count; i += 1) {
+    const base = i * FILTER_STEP_MATRIX_STRIDE_FLOATS;
+    const m = base + FILTER_STEP_MATRIX_OFF.MATRIX;
+    const o = base + FILTER_STEP_MATRIX_OFF.OFFSET;
+    out[i] = {
+      itemIndex: Math.round(filterStepMatrixWords[base + FILTER_STEP_MATRIX_OFF.ITEM_INDEX]),
+      stepIndex: Math.round(filterStepMatrixWords[base + FILTER_STEP_MATRIX_OFF.STEP_INDEX]),
+      matrix: [
+        filterStepMatrixWords[m],
+        filterStepMatrixWords[m + 1],
+        filterStepMatrixWords[m + 2],
+        filterStepMatrixWords[m + 3],
+        filterStepMatrixWords[m + 4],
+        filterStepMatrixWords[m + 5],
+        filterStepMatrixWords[m + 6],
+        filterStepMatrixWords[m + 7],
+        filterStepMatrixWords[m + 8],
+      ],
+      offset: [
+        filterStepMatrixWords[o],
+        filterStepMatrixWords[o + 1],
+        filterStepMatrixWords[o + 2],
+      ],
+      reserved: [
+        filterStepMatrixWords[base + FILTER_STEP_MATRIX_OFF.RESERVED],
+        filterStepMatrixWords[base + FILTER_STEP_MATRIX_OFF.RESERVED + 1],
+      ],
+    };
+  }
+  return out;
+}
+
 // Rebuild the JS `item.filterState` descriptor from the kernel descriptor
 // tables. On abi-v9 cores the composed colour matrix / offset / alpha /
 // blurPx come straight from the kernel filter-matrix row (`matrixRow`); on
 // lower cores (or when the matrix row is absent) the f64 matrices / alpha
 // are re-derived through the shared JS `filterMatrixFor` /
 // `composeFilterMatrices` (mirrors the M297 parity contract and
-// `buildElementFilterState` + `buildFilterState`). The per-step `steps`
-// matrices stay on the shared JS `filterMatrixFor` in both paths because the
-// composite filter-exec consumes descriptor step matrices directly.
-function reconstructFilterStateDescriptor(state, stepRows, functionRows, strings, itemIndex, matrixRow) {
+// `buildElementFilterState` + `buildFilterState`). Per-step `steps`
+// matrices come from the abi-v11 per-step filter-matrix rows (`stepMatrixByKey`)
+// when the bound core exposes them, otherwise from the shared JS
+// `filterMatrixFor`; the composite filter-exec consumes descriptor step
+// matrices directly.
+function reconstructFilterStateDescriptor(state, stepRows, functionRows, strings, itemIndex, matrixRow, stepMatrixByKey) {
   const functions = functionRows
     .slice()
     .sort((a, b) => a.functionIndex - b.functionIndex)
@@ -7194,7 +7340,12 @@ function reconstructFilterStateDescriptor(state, stepRows, functionRows, strings
           { label: 'filterSteps', kind: row.kind, itemIndex },
         );
       }
-      const computed = filterMatrixFor(name, row.value);
+      const stepMatrixRow = stepMatrixByKey
+        ? stepMatrixByKey.get(`${row.itemIndex}:${row.stepIndex}`)
+        : null;
+      const computed = stepMatrixRow
+        ? { matrix: stepMatrixRow.matrix, offset: stepMatrixRow.offset }
+        : filterMatrixFor(name, row.value);
       return {
         name,
         value: row.value,
@@ -7478,6 +7629,53 @@ function decodeKernelOutputs(out) {
     if (list) list.push(row);
     else filterStepsByItem.set(row.itemIndex, [row]);
   }
+  // M478 COMP-1a: decode the abi-v11 per-step filter-matrix table when the
+  // bound core exposes the exports. Contract: one row per filter-step row in
+  // the same order with matching itemIndex / stepIndex, finite matrix /
+  // offset and zero reserved words; any violation fails closed.
+  const filterStepMatrixAvailable = out.filterStepMatrixAvailable === true;
+  const filterStepMatrices = filterStepMatrixAvailable
+    ? decodeFilterStepMatrixRows(out.filterStepMatrices)
+    : [];
+  const filterStepMatrixByKey = new Map();
+  if (filterStepMatrixAvailable) {
+    if (filterStepMatrices.length !== filterSteps.length) {
+      throw coreError(
+        `render-plan kernel filter-step-matrix table has ${filterStepMatrices.length} row(s) but the filter-step table has ${filterSteps.length} row(s)`,
+        RENDER_PLAN_CORE_ERROR.INVALID_OUTPUT_RANGE,
+        { label: 'filterStepMatrices', matrixCount: filterStepMatrices.length, stepCount: filterSteps.length },
+      );
+    }
+    for (let i = 0; i < filterSteps.length; i += 1) {
+      const step = filterSteps[i];
+      const row = filterStepMatrices[i];
+      if (row.itemIndex !== step.itemIndex || row.stepIndex !== step.stepIndex) {
+        throw coreError(
+          `render-plan kernel filter-step-matrix row ${i} references item ${row.itemIndex} step ${row.stepIndex} but filter-step row ${i} references item ${step.itemIndex} step ${step.stepIndex}`,
+          RENDER_PLAN_CORE_ERROR.INVALID_OUTPUT_POINTER,
+          {
+            label: 'filterStepMatrices',
+            row: i,
+            itemIndex: row.itemIndex,
+            stepIndex: row.stepIndex,
+            expectedItemIndex: step.itemIndex,
+            expectedStepIndex: step.stepIndex,
+          },
+        );
+      }
+      const finite = row.matrix.every((value) => Number.isFinite(value))
+        && row.offset.every((value) => Number.isFinite(value))
+        && row.reserved.every((word) => word === 0);
+      if (!finite) {
+        throw coreError(
+          `render-plan kernel filter-step-matrix row ${i} (item ${row.itemIndex} step ${row.stepIndex}) carries a non-finite matrix/offset or non-zero reserved word`,
+          RENDER_PLAN_CORE_ERROR.INVALID_OUTPUT_RANGE,
+          { label: 'filterStepMatrices', row: i, itemIndex: row.itemIndex, stepIndex: row.stepIndex },
+        );
+      }
+      filterStepMatrixByKey.set(`${row.itemIndex}:${row.stepIndex}`, row);
+    }
+  }
   const filterFunctionsByItem = new Map();
   for (const row of filterFunctions) {
     const list = filterFunctionsByItem.get(row.itemIndex);
@@ -7506,6 +7704,7 @@ function decodeKernelOutputs(out) {
       filterStrings,
       state.itemIndex,
       filterMatrixAvailable ? filterMatrices[stateIndex] : null,
+      filterStepMatrixAvailable ? filterStepMatrixByKey : null,
     );
     item.filterState = descriptor;
     item.filter = {
@@ -8292,6 +8491,8 @@ function decodeKernelOutputs(out) {
     filterFunctionCount: filterFunctions.length,
     filterMatrices,
     filterMatrixCount: filterMatrices.length,
+    filterStepMatrices,
+    filterStepMatrixCount: filterStepMatrices.length,
     gradTable: out.gradTable,
     clipTable: out.clipTable,
     itemInstanceRangeCount,
