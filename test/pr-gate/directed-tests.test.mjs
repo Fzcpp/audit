@@ -1,12 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { existsSync, readdirSync, statSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import {
   CRATE_TEST_MAP,
+  PATH_TEST_MAP,
   resolveCargoTests,
   resolveDirectedTests,
   runCargoTests,
@@ -316,4 +318,268 @@ test('runCargoTests：注入 spawn 按 crate 顺序执行并透传退出码，�
   assert.equal(failed.code, 7);
   assert.equal(failed.failedCrate, 'audit-arena');
   assert.equal(failedCalls.length, 1);
+});
+
+test('PATH_TEST_MAP 完整性（M282）：key 与目标全部指向仓库真实路径，无死路径/重复/越界目标【代码实证】', () => {
+  const keys = Object.keys(PATH_TEST_MAP);
+  assert.ok(keys.length > 0, 'PATH_TEST_MAP 不应为空');
+  for (const key of keys) {
+    const targets = PATH_TEST_MAP[key];
+    assert.ok(Array.isArray(targets) && targets.length > 0, `${key} 应有测试目标`);
+    assert.equal(new Set(targets).size, targets.length, `${key} 目标不得重复`);
+    if (key.endsWith('/**')) {
+      const dir = join(auditRoot, key.slice(0, -3));
+      assert.ok(existsSync(dir) && statSync(dir).isDirectory(), `${key} 的目录前缀不存在（死路径）`);
+    } else {
+      const source = join(auditRoot, key);
+      assert.ok(existsSync(source) && statSync(source).isFile(), `${key} 的源文件不存在（死路径）`);
+    }
+    for (const target of targets) {
+      assert.equal(typeof target, 'string', `${key} 目标应为字符串`);
+      assert.equal(target.startsWith('/'), false, `${key} 目标不得为绝对路径：${target}`);
+      assert.equal(target.split('/').includes('..'), false, `${key} 目标不得越出 test/ 根：${target}`);
+      if (target.endsWith('.test.mjs')) {
+        const full = join(auditRoot, 'test', target);
+        assert.ok(existsSync(full) && statSync(full).isFile(), `${key} 目标测试文件不存在（死路径）：test/${target}`);
+      } else {
+        const dir = join(auditRoot, 'test', target);
+        assert.ok(existsSync(dir) && statSync(dir).isDirectory(), `${key} 目标测试目录不存在（死路径）：test/${target}`);
+        assert.ok(listTestFilesIn(target).length > 0, `${key} 目标测试目录无 *.test.mjs：test/${target}`);
+      }
+    }
+  }
+});
+
+test('跨模块映射（M282）：src/air-kernel-core/handoff-segments.mjs 默认跑 air-kernel-core 并追加 bridge/layout handoff 消费测试【代码实证】', () => {
+  const result = resolveDirectedTests({ changedFiles: ['src/air-kernel-core/handoff-segments.mjs'] });
+  assert.deepEqual(result.mapped, ['air-kernel-core']);
+  assert.equal(result.fallback, false);
+  assert.deepEqual(result.unmapped, []);
+  assert.deepEqual(result.pathMapped, ['src/air-kernel-core/handoff-segments.mjs']);
+  assert.deepEqual(result.extraTestFiles, [
+    join(auditRoot, 'test', 'air-kernel-bridge', 'handoff-segments.test.mjs'),
+    join(auditRoot, 'test', 'air-layout', 'handoff-segments.test.mjs'),
+  ]);
+  for (const expected of [
+    join('test', 'air-kernel-core', 'handoff-segments.test.mjs'),
+    join('test', 'air-kernel-bridge', 'handoff-segments.test.mjs'),
+    join('test', 'air-layout', 'handoff-segments.test.mjs'),
+  ]) {
+    assert.ok(result.testFiles.some((f) => f.endsWith(expected)), `应覆盖 ${expected}`);
+  }
+  assert.equal(new Set(result.testFiles).size, result.testFiles.length);
+  assert.ok(result.testFiles.every((f) => existsSync(f)));
+
+  // audit/ 前缀与根相对清单得到同一映射（PATH_TEST_MAP 同样走 stripAuditPrefix 归一化）。
+  const prefixed = resolveDirectedTests({ changedFiles: ['audit/src/air-kernel-core/handoff-segments.mjs'] });
+  assert.deepEqual(prefixed.testFiles, result.testFiles);
+
+  // 同一测试文件既来自目录映射又来自 PATH_TEST_MAP 文件目标时去重。
+  const overlap = resolveDirectedTests({
+    changedFiles: ['src/air-kernel-core/handoff-segments.mjs', 'test/air-kernel-bridge/handoff-segments.test.mjs'],
+  });
+  assert.ok(overlap.mapped.includes('air-kernel-bridge'));
+  assert.ok(overlap.mapped.includes('air-kernel-core'));
+  assert.equal(new Set(overlap.testFiles).size, overlap.testFiles.length);
+  assert.ok(overlap.testFiles.every((f) => existsSync(f)));
+});
+
+test('跨模块映射（M282）：render-plan-core 覆盖 render-plan-core 测试与 assembly M266 消费方；anim-kernel-adapter 覆盖 air-anim-kernel/adapter【代码实证】', () => {
+  const core = resolveDirectedTests({ changedFiles: ['src/air-runtime/render-plan-core.mjs'] });
+  assert.deepEqual(core.mapped, ['air-runtime']);
+  assert.equal(core.fallback, false);
+  assert.deepEqual(core.unmapped, []);
+  assert.deepEqual(core.pathMapped, ['src/air-runtime/render-plan-core.mjs']);
+  for (const expected of [
+    join('test', 'air-runtime', 'render-plan-core.test.mjs'),
+    join('test', 'air-runtime', 'render-plan-core-runtime.test.mjs'),
+    join('test', 'air-assembly', 'm266-render-plan-mode.test.mjs'),
+  ]) {
+    assert.ok(core.testFiles.some((f) => f.endsWith(expected)), `render-plan-core 应覆盖 ${expected}`);
+  }
+  assert.ok(core.testFiles.every((f) => existsSync(f)));
+
+  const adapter = resolveDirectedTests({ changedFiles: ['src/air-runtime/anim-kernel-adapter.mjs'] });
+  assert.deepEqual(adapter.mapped, ['air-runtime']);
+  assert.equal(adapter.fallback, false);
+  assert.deepEqual(adapter.unmapped, []);
+  assert.ok(adapter.testFiles.some((f) => f.endsWith(join('test', 'air-anim-kernel', 'adapter.test.mjs'))));
+  assert.ok(adapter.testFiles.some((f) => f.endsWith(join('test', 'air-runtime', 'anim-kernel-production.test.mjs'))));
+  assert.ok(adapter.testFiles.every((f) => existsSync(f)));
+});
+
+test('跨模块映射（M282）：统一核心命名空间适配器（hit/svg/style-core）追加各自 *-kernel 测试目录的适配器/输入 staging 测试【代码实证】', () => {
+  const cases = [
+    ['src/air-input/hit-core-adapter.mjs', 'air-input', join('test', 'air-hit-kernel', 'production-adapter-parity.test.mjs')],
+    ['src/air-svg/svg-core-adapter.mjs', 'air-svg', join('test', 'air-svg-kernel', 'adapter.test.mjs')],
+    ['src/air-style/style-core-adapter.mjs', 'air-style', join('test', 'air-style-kernel', 'input-staging.test.mjs')],
+  ];
+  for (const [file, dir, expected] of cases) {
+    const result = resolveDirectedTests({ changedFiles: [file] });
+    assert.deepEqual(result.mapped, [dir], file);
+    assert.equal(result.fallback, false, file);
+    assert.deepEqual(result.unmapped, [], file);
+    assert.ok(result.testFiles.some((f) => f.endsWith(expected)), `${file} 应覆盖 ${expected}`);
+    assert.ok(result.testFiles.every((f) => existsSync(f)), file);
+  }
+});
+
+test('跨模块映射（M282）：air-style/kernel-*.mjs 默认跑 test/air-style（kernel-*.test.mjs），并追加 assembly M260 与 air-runtime 消费测试【代码实证】', () => {
+  for (const [file, expectedExtra] of [
+    ['src/air-style/kernel-common.mjs', join('test', 'air-assembly', 'm260-style-kernel-mode.test.mjs')],
+    ['src/air-style/kernel-resolver.mjs', join('test', 'air-assembly', 'm260-style-kernel-mode.test.mjs')],
+    ['src/air-style/kernel-tree-encode.mjs', join('test', 'air-runtime', 'render-plan-core.test.mjs')],
+  ]) {
+    const result = resolveDirectedTests({ changedFiles: [file] });
+    assert.deepEqual(result.mapped, ['air-style'], file);
+    assert.equal(result.fallback, false, file);
+    assert.deepEqual(result.unmapped, [], file);
+    assert.ok(result.testFiles.some((f) => f.endsWith(expectedExtra)), `${file} 应覆盖 ${expectedExtra}`);
+    for (const own of ['kernel-resolver.test.mjs', 'kernel-rules.test.mjs', 'kernel-tree-encode.test.mjs']) {
+      assert.ok(result.testFiles.some((f) => f.endsWith(join('test', 'air-style', own))), `${file} 应覆盖 air-style/${own}`);
+    }
+    assert.ok(result.testFiles.every((f) => existsSync(f)), file);
+  }
+});
+
+test('缺口补齐（M282）：tools/wx-build（无 test/wx-build 目录）与 src/platform/wx/** 映射到 test/platform-wx，不再落 smoke 兜底【代码实证】', () => {
+  const build = resolveDirectedTests({ changedFiles: ['tools/wx-build/build-wx.mjs'] });
+  assert.deepEqual(build.mapped, ['platform-wx']);
+  assert.equal(build.fallback, false);
+  assert.deepEqual(build.unmapped, []);
+  assert.deepEqual(build.pathMapped, ['tools/wx-build/**']);
+  assert.ok(build.testFiles.some((f) => f.endsWith(join('test', 'platform-wx', 'wx-build.test.mjs'))));
+  assert.ok(build.testFiles.every((f) => existsSync(f)));
+
+  const host = resolveDirectedTests({ changedFiles: ['src/platform/wx/wx-wasm-loader.mjs'] });
+  assert.deepEqual(host.mapped, ['platform', 'platform-wx']);
+  assert.equal(host.fallback, false);
+  assert.deepEqual(host.unmapped, []);
+  assert.deepEqual(host.pathMapped, ['src/platform/wx/**']);
+  assert.ok(host.testFiles.some((f) => f.endsWith(join('test', 'platform-wx', 'wx-wasm-loader.test.mjs'))));
+  assert.ok(host.testFiles.some((f) => f.endsWith(join('test', 'platform', 'audit-wx-env-invariant-1.test.mjs'))));
+  assert.ok(host.testFiles.every((f) => existsSync(f)));
+});
+
+test('缺口补齐（M282）：tools/mountir（无 test/mountir 目录）映射到 formal-gate 消费测试（额外 test 文件，不走 smoke）【代码实证】', () => {
+  const result = resolveDirectedTests({ changedFiles: ['tools/mountir/boot-prewarm-manifest.mjs'] });
+  assert.deepEqual(result.mapped, []);
+  assert.deepEqual(result.pathMapped, ['tools/mountir/**']);
+  assert.equal(result.fallback, false);
+  assert.deepEqual(result.unmapped, []);
+  assert.deepEqual(result.extraTestFiles, [
+    join(auditRoot, 'test', 'm1-gate', 'm373-formal-window-drivers.test.mjs'),
+    join(auditRoot, 'test', 'm1-gate', 'm470-boot-prewarm-bundle.test.mjs'),
+    join(auditRoot, 'test', 'm2', 'm361-remote-worker-pageerror.test.mjs'),
+  ]);
+  assert.equal(result.testFiles.length, 3);
+  assert.ok(result.testFiles.every((f) => existsSync(f)));
+});
+
+test('crates/audit-core dist-v3 与 scripts 映射（M282 复核）：覆盖 core-v3 pins + kernel-core ABI v3 artifact + tooling 测试，无需新增 crate 条目【代码实证】', () => {
+  for (const file of ['crates/audit-core/dist-v3/audit_core.wasm', 'crates/audit-core/scripts/verify-wasm.mjs']) {
+    const result = resolveDirectedTests({ changedFiles: [file] });
+    assert.deepEqual(result.mapped, ['air-core-gate', 'air-kernel-core', 'air-render-plan-kernel', 'air-style-kernel'], file);
+    assert.equal(result.fallback, false, file);
+    assert.deepEqual(result.unmapped, [], file);
+    assert.deepEqual(result.crates, ['audit-core'], file);
+    assert.deepEqual(result.pathMapped, [], file);
+    for (const expected of [
+      join('test', 'air-core-gate', 'core-v3-dist-pin.test.mjs'),
+      join('test', 'air-core-gate', 'core-v2-dist-pin.test.mjs'),
+      join('test', 'air-core-gate', 'abi-v2-tooling.test.mjs'),
+      join('test', 'air-kernel-core', 'core-abi-v3-artifact.test.mjs'),
+      join('test', 'air-kernel-core', 'handoff-segments.test.mjs'),
+    ]) {
+      assert.ok(result.testFiles.some((f) => f.endsWith(expected)), `${file} 应覆盖 ${expected}`);
+    }
+    assert.ok(result.testFiles.every((f) => existsSync(f)), file);
+  }
+});
+
+test('新测试归属（M282 复核）：style-kernel dist-v3、layout-kernel abi-v3、render-plan-kernel pseudo、air-style kernel-* 均落到各自 crate/目录映射【代码实证】', () => {
+  const style = resolveDirectedTests({ changedFiles: ['crates/audit-style-kernel/dist-v3/audit_style_kernel.wasm'] });
+  assert.deepEqual(style.mapped, ['air-style-kernel']);
+  assert.equal(style.fallback, false);
+  assert.ok(style.testFiles.some((f) => f.endsWith(join('test', 'air-style-kernel', 'abi-v3-handoff.test.mjs'))));
+
+  const layout = resolveDirectedTests({ changedFiles: ['crates/audit-layout-kernel/Cargo.toml'] });
+  assert.deepEqual(layout.mapped, ['air-layout', 'kernel']);
+  assert.equal(layout.fallback, false);
+  for (const expected of [
+    join('test', 'kernel', 'abi-v3-handoff-consumer.test.mjs'),
+    join('test', 'kernel', 'abi-v3-handoff-producer.test.mjs'),
+    join('test', 'air-layout', 'handoff-segments.test.mjs'),
+  ]) {
+    assert.ok(layout.testFiles.some((f) => f.endsWith(expected)), `audit-layout-kernel 应覆盖 ${expected}`);
+  }
+
+  const render = resolveDirectedTests({ changedFiles: ['crates/audit-render-plan-kernel/src/lib.rs'] });
+  assert.deepEqual(render.mapped, ['air-render-plan-kernel']);
+  assert.equal(render.fallback, false);
+  assert.ok(render.testFiles.some((f) => f.endsWith(join('test', 'air-render-plan-kernel', 'pseudo.test.mjs'))));
+
+  const styleJs = resolveDirectedTests({ changedFiles: ['src/air-style/kernel-resolver.mjs'] });
+  assert.deepEqual(styleJs.mapped, ['air-style']);
+  for (const own of ['kernel-resolver.test.mjs', 'kernel-resolver-content.test.mjs', 'kernel-resolver-view.test.mjs', 'kernel-resolver-negative.test.mjs']) {
+    assert.ok(styleJs.testFiles.some((f) => f.endsWith(join('test', 'air-style', own))), `应覆盖 air-style/${own}`);
+  }
+});
+
+test('PATH_TEST_MAP 死路径 fail-closed：目标测试在 testRoot 中缺失时 resolveDirectedTests 直接抛错，不静默跳过【代码实证】', () => {
+  const tempRoot = mkdtempSync(join(tmpdir(), 'pr-gate-pathmap-'));
+  try {
+    mkdirSync(join(tempRoot, 'air-kernel-core'), { recursive: true });
+    writeFileSync(join(tempRoot, 'air-kernel-core', 'handoff-segments.test.mjs'), '// stub\n');
+    assert.throws(
+      () => resolveDirectedTests({ changedFiles: ['src/air-kernel-core/handoff-segments.mjs'], testRoot: tempRoot }),
+      (err) => /PATH_TEST_MAP/.test(err.message) && /air-kernel-bridge\/handoff-segments\.test\.mjs/.test(err.message),
+    );
+    mkdirSync(join(tempRoot, 'air-kernel-bridge'), { recursive: true });
+    mkdirSync(join(tempRoot, 'air-layout'), { recursive: true });
+    writeFileSync(join(tempRoot, 'air-kernel-bridge', 'handoff-segments.test.mjs'), '// stub\n');
+    writeFileSync(join(tempRoot, 'air-layout', 'handoff-segments.test.mjs'), '// stub\n');
+    const ok = resolveDirectedTests({ changedFiles: ['src/air-kernel-core/handoff-segments.mjs'], testRoot: tempRoot });
+    assert.equal(ok.fallback, false);
+    assert.equal(ok.unmapped.length, 0);
+    assert.equal(ok.testFiles.length, 3);
+  } finally {
+    rmSync(tempRoot, { recursive: true, force: true });
+  }
+});
+
+const firstModuleFile = (dir) => {
+  const entries = readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
+  for (const entry of entries) {
+    const full = join(dir, entry.name);
+    if (entry.isFile() && entry.name.endsWith('.mjs')) return full;
+    if (entry.isDirectory()) {
+      const nested = firstModuleFile(full);
+      if (nested) return nested;
+    }
+  }
+  return null;
+};
+
+test('目录覆盖审计（M282）：src/<name> 与 tools/<name> 每个顶层模块目录的代表源文件都解析到真实测试文件（默认同名目录或 PATH_TEST_MAP 显式补充），不静默落 smoke【代码实证】', () => {
+  const auditRootPosix = auditRoot.split('\\').join('/');
+  const sourceRoots = ['src', 'tools'].flatMap((top) =>
+    readdirSync(join(auditRoot, top))
+      .filter((name) => statSync(join(auditRoot, top, name)).isDirectory())
+      .sort()
+      .map((name) => `${top}/${name}`));
+  assert.ok(sourceRoots.length >= 50, `应覆盖 src/ 与 tools/ 全部模块目录，实际 ${sourceRoots.length}`);
+  for (const topDir of sourceRoots) {
+    const representative = firstModuleFile(join(auditRoot, topDir));
+    assert.ok(representative, `${topDir} 应有代表 .mjs 源文件`);
+    const fullPosix = representative.split('\\').join('/');
+    assert.ok(fullPosix.startsWith(`${auditRootPosix}/`), representative);
+    const rel = fullPosix.slice(auditRootPosix.length + 1);
+    const result = resolveDirectedTests({ changedFiles: [rel] });
+    assert.equal(result.fallback, false, `${rel} 不得静默落入 smoke 兜底`);
+    assert.deepEqual(result.unmapped, [], rel);
+    assert.ok(result.testFiles.length > 0, rel);
+    assert.ok(result.testFiles.every((f) => existsSync(f)), rel);
+    assert.ok(result.mapped.length > 0 || result.extraTestFiles.length > 0, rel);
+  }
 });

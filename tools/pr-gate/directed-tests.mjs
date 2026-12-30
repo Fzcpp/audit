@@ -3,6 +3,11 @@
 // 映射规则：
 // - src/<name>/**、tools/<name>/**  ->  test/<name>/*.test.mjs
 // - test/<name>/**                  ->  test/<name>/*.test.mjs
+// - PATH_TEST_MAP 精确补充（M282）：默认同名目录映射覆盖不到的跨模块消费方/契约测试。
+//                                    key 是仓库根相对精确源文件路径或目录前缀（`.../**`），
+//                                    value 是 test/ 下相对路径（目录名展开为全部 *.test.mjs，
+//                                    或具体 *.test.mjs 文件）；与默认映射叠加（不替换）。
+//                                    配置目标缺失时直接抛错（死路径 fail-closed，不静默跳过）。
 // - crates/<crate>/**               ->  CRATE_TEST_MAP 显式表：Node 测试目录 + 该 crate 的
 //                                      cargo test 命令（M217 补全全部 crate 的逐项映射，取代旧
 //                                      「其余 crates/** 一律 kernel + air-layout」兜底）。
@@ -80,6 +85,55 @@ export const CRATE_TEST_MAP = Object.freeze({
   }),
 });
 
+// 跨模块定向补充映射（M282）：默认目录映射只按源/工具目录同名解析测试目录，跨目录消费方与
+// 契约测试（如 Core ABI v3 handoff 注册表被 bridge/layout 测试直接 import、统一核心命名空间
+// 适配器在 *-kernel 测试目录、wx 宿主源码测试集中在 test/platform-wx、无同名测试目录的
+// tools/wx-build 与 tools/mountir）会漏跑。本表按精确源文件路径或目录前缀（`.../**`）追加
+// 额外测试目标（test/ 下相对路径：目录名或具体 *.test.mjs 文件），与默认映射取并集。
+// 所有 key 与目标必须指向仓库真实路径（test/pr-gate 单测逐项核对）；命中条目但目标缺失时
+// resolveDirectedTests 直接抛错（fail-closed，防止重命名后静默跳过测试）。
+export const PATH_TEST_MAP = Object.freeze({
+  'src/air-kernel-core/handoff-segments.mjs': Object.freeze([
+    'air-kernel-bridge/handoff-segments.test.mjs',
+    'air-layout/handoff-segments.test.mjs',
+  ]),
+  'src/air-runtime/render-plan-core.mjs': Object.freeze([
+    'air-assembly/m266-render-plan-mode.test.mjs',
+  ]),
+  'src/air-runtime/anim-kernel-adapter.mjs': Object.freeze([
+    'air-anim-kernel/adapter.test.mjs',
+  ]),
+  'src/air-input/hit-core-adapter.mjs': Object.freeze([
+    'air-hit-kernel/production-adapter-parity.test.mjs',
+  ]),
+  'src/air-svg/svg-core-adapter.mjs': Object.freeze([
+    'air-svg-kernel/adapter.test.mjs',
+  ]),
+  'src/air-style/style-core-adapter.mjs': Object.freeze([
+    'air-style-kernel/input-staging.test.mjs',
+  ]),
+  'src/air-style/kernel-common.mjs': Object.freeze([
+    'air-assembly/m260-style-kernel-mode.test.mjs',
+  ]),
+  'src/air-style/kernel-resolver.mjs': Object.freeze([
+    'air-assembly/m260-style-kernel-mode.test.mjs',
+  ]),
+  'src/air-style/kernel-tree-encode.mjs': Object.freeze([
+    'air-runtime/render-plan-core.test.mjs',
+  ]),
+  'src/platform/wx/**': Object.freeze([
+    'platform-wx',
+  ]),
+  'tools/wx-build/**': Object.freeze([
+    'platform-wx',
+  ]),
+  'tools/mountir/**': Object.freeze([
+    'm1-gate/m373-formal-window-drivers.test.mjs',
+    'm1-gate/m470-boot-prewarm-bundle.test.mjs',
+    'm2/m361-remote-worker-pageerror.test.mjs',
+  ]),
+});
+
 const stripAuditPrefix = (p) => {
   const normalized = String(p ?? '').replace(/\\/g, '/').replace(/^\.\//, '').replace(/\/{2,}/g, '/').trim();
   // 外层仓调用时文件清单可能带 audit/ 前缀；内层仓根相对路径不带。两种形态统一归一化。
@@ -120,18 +174,53 @@ export const resolveCargoTests = ({ changedFiles = [] } = {}) => {
   return cargoTestsForCrates(crates);
 };
 
+const pathMapMatches = (key, file) => {
+  if (!key.endsWith('/**')) return file === key;
+  const prefix = key.slice(0, -3);
+  return file === prefix || file.startsWith(`${prefix}/`);
+};
+
+const deadPathMapTargetMessage = (key, target) =>
+  `dead PATH_TEST_MAP target for ${key}: test/${target} 不存在或不含 *.test.mjs（请同步修正 tools/pr-gate/directed-tests.mjs 的 PATH_TEST_MAP）`;
+
+const resolvePathTestTargets = (root, key, targets) => {
+  const dirs = [];
+  const files = [];
+  for (const target of targets) {
+    const clean = String(target).replace(/\\/g, '/').replace(/^\.\//, '');
+    const parts = clean.split('/');
+    if (!clean || clean.startsWith('/') || parts.includes('..')) {
+      throw new Error(deadPathMapTargetMessage(key, target));
+    }
+    if (clean.endsWith('.test.mjs')) {
+      const full = join(root, clean);
+      if (!existsSync(full) || !statSync(full).isFile()) throw new Error(deadPathMapTargetMessage(key, target));
+      files.push(full);
+    } else {
+      const list = listTestFiles(join(root, clean));
+      if (list.length === 0) throw new Error(deadPathMapTargetMessage(key, target));
+      dirs.push(clean);
+    }
+  }
+  return { dirs, files };
+};
+
 // 纯函数：由改动文件清单解析定向测试集。
-// 返回 { testFiles, mapped, unmapped, fallback, unknownCrates, crates, cargoTests }：
-// - mapped: 命中映射的 test 子目录名（排序去重）
+// 返回 { testFiles, mapped, unmapped, fallback, unknownCrates, crates, cargoTests, pathMapped, extraTestFiles }：
+// - mapped: 命中映射的 test 子目录名（排序去重；含默认同名目录与 PATH_TEST_MAP 目录目标）
 // - unmapped: 未命中映射的改动路径（原样保留在归一化后的仓库根相对形式）
 // - fallback: 无任何映射时为 true，testFiles 改用仓库 smoke 兜底
 // - crates: 改动命中的已登记 crate 名（排序去重）；cargoTests: 对应 cargo test 命令建模
 // - unknownCrates: 恒为空数组（未登记 crate 直接抛错，不返回静默跳过结果）
+// - pathMapped: 命中的 PATH_TEST_MAP key（排序去重）
+// - extraTestFiles: PATH_TEST_MAP 追加的具体 *.test.mjs 文件（绝对路径，排序去重）
 export const resolveDirectedTests = ({ changedFiles = [], testRoot } = {}) => {
   const root = testRoot ?? join(auditRoot, 'test');
   const mapped = new Set();
   const mappedCrates = new Set();
   const unknownCrates = new Set();
+  const pathMapped = new Set();
+  const extraFiles = new Set();
   const unmapped = [];
   for (const raw of changedFiles) {
     const file = stripAuditPrefix(raw);
@@ -143,48 +232,58 @@ export const resolveDirectedTests = ({ changedFiles = [], testRoot } = {}) => {
       candidateNames = [second];
     } else if (head === 'crates' && second) {
       // crates/README.md 之类的根级散文件（带扩展名）按普通未映射路径处理；其余一律按 crate 名查表。
-      if (second.includes('.')) {
-        unmapped.push(file);
-        continue;
+      if (!second.includes('.')) {
+        if (!Object.hasOwn(CRATE_TEST_MAP, second)) {
+          unknownCrates.add(second);
+        } else {
+          candidateNames = CRATE_TEST_MAP[second].testDirs;
+          mappedCrates.add(second);
+        }
       }
-      if (!Object.hasOwn(CRATE_TEST_MAP, second)) {
-        unknownCrates.add(second);
-        unmapped.push(file);
-        continue;
-      }
-      candidateNames = CRATE_TEST_MAP[second].testDirs;
-      mappedCrates.add(second);
-    }
-    if (!candidateNames) {
-      unmapped.push(file);
-      continue;
     }
     let hit = false;
-    for (const moduleName of candidateNames) {
-      const dir = join(root, moduleName);
-      if (existsSync(dir) && listTestFiles(dir).length > 0) {
-        mapped.add(moduleName);
+    if (candidateNames) {
+      for (const moduleName of candidateNames) {
+        const dir = join(root, moduleName);
+        if (existsSync(dir) && listTestFiles(dir).length > 0) {
+          mapped.add(moduleName);
+          hit = true;
+        }
+      }
+    }
+    for (const [key, targets] of Object.entries(PATH_TEST_MAP)) {
+      if (!pathMapMatches(key, file)) continue;
+      const resolvedTargets = resolvePathTestTargets(root, key, targets);
+      pathMapped.add(key);
+      for (const dirName of resolvedTargets.dirs) {
+        mapped.add(dirName);
+        hit = true;
+      }
+      for (const full of resolvedTargets.files) {
+        extraFiles.add(full);
         hit = true;
       }
     }
-    if (!hit) {
-      unmapped.push(file);
-    }
+    if (!hit) unmapped.push(file);
   }
   if (unknownCrates.size) throw new Error(unknownCrateMessage(unknownCrates));
   const mappedList = [...mapped].sort();
   const mappedFiles = mappedList.flatMap((name) => listTestFiles(join(root, name)));
-  const fallback = mappedFiles.length === 0;
+  const extraList = [...extraFiles].sort();
+  const testFiles = [...new Set([...mappedFiles, ...extraList])];
+  const fallback = testFiles.length === 0;
   const smoke = join(root, 'smoke.test.mjs');
-  const testFiles = fallback ? (existsSync(smoke) ? [smoke] : []) : mappedFiles;
+  const finalFiles = fallback ? (existsSync(smoke) ? [smoke] : []) : testFiles;
   return {
-    testFiles,
+    testFiles: finalFiles,
     mapped: mappedList,
     unmapped,
     fallback,
     unknownCrates: [],
     crates: [...mappedCrates].sort(),
     cargoTests: cargoTestsForCrates(mappedCrates),
+    pathMapped: [...pathMapped].sort(),
+    extraTestFiles: extraList,
   };
 };
 
@@ -238,6 +337,7 @@ const main = () => {
   }
   console.log('[pr-gate] directed-tests');
   console.log(`[pr-gate] changedFiles=${changedFiles.length} mapped=${resolved.mapped.join(',') || '(none)'} fallback=${resolved.fallback}`);
+  if (resolved.pathMapped.length) console.log(`[pr-gate] pathMapped=${resolved.pathMapped.join(',')}`);
   if (resolved.unmapped.length) console.log(`[pr-gate] unmapped=${resolved.unmapped.join(',')}`);
   for (const cargoTest of resolved.cargoTests) {
     console.log(`[pr-gate] cargoTest(${cargoTest.crate})=${cargoTest.command}`);
