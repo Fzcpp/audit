@@ -33,6 +33,14 @@
  *   rectangles, conic mirror layers gain `procedural` params, and
  *   conic-only nodes gain a mirror entry. Item indexes in boxes/images/
  *   textRuns/mirror are remapped; the caller repacks.
+ * - `applyKernelBackgroundGeometryToPlan(plan, opts)` (M460) is the
+ *   kernel-row consumer: when the draw view carries the render-plan
+ *   `abi-v10` `plan.bgGeometry` rows (M452, stride 24 f32), it validates
+ *   them fail-closed and rewrites tile items + mirror from the kernel
+ *   tileRect / areaRect / imageRect / repeat / clip / origin rows instead
+ *   of re-deriving geometry from the style resolver. Conic procedural
+ *   params still come from `infoByKey.conic`; malformed or ambiguous rows
+ *   return `invalid` / `fallback` so the caller keeps the JS oracle path.
  *
  * M935 (spec-math wave): exported pure helpers `resolveBackgroundSizePx`
  * (cover/contain aspect-preserving scale; single-value size means width
@@ -77,6 +85,13 @@ import {
   splitTopLevel,
   splitValueTokens,
 } from '../air-style/values.mjs';
+import {
+  SIDE_V2_BG_CLIP,
+  SIDE_V2_BG_LAYER_KIND,
+  SIDE_V2_BG_ORIGIN,
+  SIDE_V2_BG_REPEAT,
+  SIDE_V2_BG_SIZE_KIND,
+} from '../air-contracts/style-side-tables-core.mjs';
 
 export const MAX_BACKGROUND_TILES = 1024;
 
@@ -1907,5 +1922,647 @@ export function applyBackgroundGeometryToPlan(plan, infoByKey, opts = {}) {
     };
   } catch {
     return { changed: false, plan };
+  }
+}
+
+// ---------------------------------------------------------------------------
+// M460: kernel abi-v10 bg-geometry rows consumer (assembly draw boundary)
+// ---------------------------------------------------------------------------
+//
+// `plan.bgGeometry` carries the kernel-decoded rows of the render-plan
+// `abi-v10` table (M452, stride 24 f32, one row per concrete tile or one
+// summary row per layer with `tileCount = 0` and the `BG_GEOMETRY_FLAG`
+// outcome bits). `applyKernelBackgroundGeometryToPlan` is the assembly-side
+// consumer: it validates the rows fail-closed, matches each layer group to
+// the plan's `backgroundLayers` mirror, and rewrites tile items + mirror from
+// the kernel's tileRect / areaRect / imageRect / repeat / clip / origin rows
+// instead of re-deriving `resolveLayerTileRects` / `resolveLayerImageGeometry`
+// from the style resolver. Conic procedural params (not carried by the rows)
+// still come from the resolver-backed `infoByKey.conic`; the JS oracle path
+// (`applyBackgroundGeometryToPlan`) stays the fallback when rows are absent,
+// malformed, or ambiguous (e.g. element + pseudo rows sharing one node id).
+
+export const KERNEL_BG_GEOMETRY_SOURCE = 'kernel-bg-geometry';
+
+const KERNEL_BG_LAYER_KIND_BY_CODE = Object.freeze({
+  [SIDE_V2_BG_LAYER_KIND.color]: 'color',
+  [SIDE_V2_BG_LAYER_KIND.gradient]: 'gradient',
+  [SIDE_V2_BG_LAYER_KIND.image]: 'image',
+  [SIDE_V2_BG_LAYER_KIND.text]: 'text',
+});
+const KERNEL_BG_SIZE_KIND_BY_CODE = Object.freeze({
+  [SIDE_V2_BG_SIZE_KIND.unset]: 'unset',
+  [SIDE_V2_BG_SIZE_KIND.auto]: 'auto',
+  [SIDE_V2_BG_SIZE_KIND.cover]: 'cover',
+  [SIDE_V2_BG_SIZE_KIND.contain]: 'contain',
+  [SIDE_V2_BG_SIZE_KIND.explicit]: 'explicit',
+});
+const KERNEL_BG_REPEAT_BY_CODE = Object.freeze({
+  [SIDE_V2_BG_REPEAT.unset]: 'unset',
+  [SIDE_V2_BG_REPEAT.repeat]: 'repeat',
+  [SIDE_V2_BG_REPEAT.noRepeat]: 'no-repeat',
+  [SIDE_V2_BG_REPEAT.space]: 'space',
+  [SIDE_V2_BG_REPEAT.round]: 'round',
+});
+const KERNEL_BG_CLIP_BY_CODE = Object.freeze({
+  [SIDE_V2_BG_CLIP.unset]: 'unset',
+  [SIDE_V2_BG_CLIP.borderBox]: 'border-box',
+  [SIDE_V2_BG_CLIP.paddingBox]: 'padding-box',
+  [SIDE_V2_BG_CLIP.contentBox]: 'content-box',
+  [SIDE_V2_BG_CLIP.text]: 'text',
+});
+const KERNEL_BG_ORIGIN_BY_CODE = Object.freeze({
+  [SIDE_V2_BG_ORIGIN.unset]: 'unset',
+  [SIDE_V2_BG_ORIGIN.borderBox]: 'border-box',
+  [SIDE_V2_BG_ORIGIN.paddingBox]: 'padding-box',
+  [SIDE_V2_BG_ORIGIN.contentBox]: 'content-box',
+});
+const KERNEL_BG_FLAG = Object.freeze({
+  KEEP_LEGACY: 1 << 0,
+  EMPTY: 1 << 1,
+  TILE_BUDGET: 1 << 2,
+  CLIP_TEXT: 1 << 3,
+});
+const KERNEL_BG_FLAG_KNOWN_MASK = 0xf;
+const KERNEL_BG_GROUP_FIELDS = Object.freeze([
+  'nodeId', 'layerIndex', 'layerCount', 'tileCount',
+  'layerKind', 'layerKindName', 'sizeKind', 'sizeKindName',
+  'repeatX', 'repeatXName', 'repeatY', 'repeatYName',
+  'clip', 'clipName', 'origin', 'originName', 'flags',
+]);
+
+function kernelBgInt(value) {
+  return typeof value === 'number' && Number.isInteger(value) ? value : null;
+}
+
+function kernelBgRect(value) {
+  if (!Array.isArray(value) || value.length !== 4) return null;
+  for (let i = 0; i < 4; i += 1) {
+    if (typeof value[i] !== 'number' || !Number.isFinite(value[i])) return null;
+  }
+  return value;
+}
+
+function kernelBgRectsEqual(a, b) {
+  return a[0] === b[0] && a[1] === b[1] && a[2] === b[2] && a[3] === b[3];
+}
+
+// Fail-closed validator mirroring the render-plan-core decode contract
+// (M452): integer fields, enum codes/names, flag bits and booleans, finite
+// rects, per-layer group contiguity (`tileIndex` 0..tileCount-1, identical
+// group metadata) and per-node layer sets 0..layerCount-1. Returns
+// `{ ok: true, setsByNode }` or `{ ok: false, reason, row, field }`.
+function validateKernelBgGeometryRows(rows) {
+  if (!Array.isArray(rows)) return { ok: false, reason: 'rows-not-array', row: -1, field: null };
+  const fail = (reason, row, field) => ({ ok: false, reason, row, field });
+  const groups = [];
+  let group = null;
+  const closeGroup = () => {
+    if (!group) return null;
+    const expected = group.tileCount > 0 ? group.tileCount : 1;
+    if (group.rows !== expected) return fail('layer-group-row-count', group.startRow, 'tileCount');
+    groups.push(group);
+    group = null;
+    return null;
+  };
+  for (let i = 0; i < rows.length; i += 1) {
+    const row = rows[i];
+    if (!row || typeof row !== 'object' || Array.isArray(row)) return fail('row-not-object', i, null);
+    const nodeId = kernelBgInt(row.nodeId);
+    const layerIndex = kernelBgInt(row.layerIndex);
+    const layerCount = kernelBgInt(row.layerCount);
+    const tileIndex = kernelBgInt(row.tileIndex);
+    const tileCount = kernelBgInt(row.tileCount);
+    const layerKind = kernelBgInt(row.layerKind);
+    const sizeKind = kernelBgInt(row.sizeKind);
+    const repeatX = kernelBgInt(row.repeatX);
+    const repeatY = kernelBgInt(row.repeatY);
+    const clip = kernelBgInt(row.clip);
+    const origin = kernelBgInt(row.origin);
+    const flags = kernelBgInt(row.flags);
+    if (nodeId === null || layerIndex === null || layerCount === null
+      || tileIndex === null || tileCount === null || layerKind === null
+      || sizeKind === null || repeatX === null || repeatY === null
+      || clip === null || origin === null || flags === null) {
+      return fail('integer-field-invalid', i, null);
+    }
+    if (layerIndex < 0 || layerCount < 1 || layerIndex >= layerCount) return fail('layer-index-invalid', i, 'layerIndex');
+    if (tileIndex < 0 || tileCount < 0) return fail('tile-count-invalid', i, 'tileCount');
+    if (KERNEL_BG_LAYER_KIND_BY_CODE[layerKind] !== row.layerKindName) return fail('layer-kind-invalid', i, 'layerKind');
+    if (KERNEL_BG_SIZE_KIND_BY_CODE[sizeKind] !== row.sizeKindName) return fail('size-kind-invalid', i, 'sizeKind');
+    if (KERNEL_BG_REPEAT_BY_CODE[repeatX] !== row.repeatXName) return fail('repeat-x-invalid', i, 'repeatX');
+    if (KERNEL_BG_REPEAT_BY_CODE[repeatY] !== row.repeatYName) return fail('repeat-y-invalid', i, 'repeatY');
+    if (KERNEL_BG_CLIP_BY_CODE[clip] !== row.clipName) return fail('clip-invalid', i, 'clip');
+    if (KERNEL_BG_ORIGIN_BY_CODE[origin] !== row.originName) return fail('origin-invalid', i, 'origin');
+    if ((flags & ~KERNEL_BG_FLAG_KNOWN_MASK) !== 0) return fail('flags-invalid', i, 'flags');
+    const keepLegacy = (flags & KERNEL_BG_FLAG.KEEP_LEGACY) !== 0;
+    const empty = (flags & KERNEL_BG_FLAG.EMPTY) !== 0;
+    const tileBudget = (flags & KERNEL_BG_FLAG.TILE_BUDGET) !== 0;
+    const clipText = (flags & KERNEL_BG_FLAG.CLIP_TEXT) !== 0;
+    if (row.keepLegacy !== keepLegacy || row.empty !== empty
+      || row.tileBudget !== tileBudget || row.clipText !== clipText) {
+      return fail('flags-boolean-mismatch', i, 'flags');
+    }
+    if (keepLegacy && empty) return fail('keep-legacy-and-empty', i, 'flags');
+    if (tileBudget && !keepLegacy) return fail('tile-budget-without-keep-legacy', i, 'flags');
+    if (clipText !== (clip === SIDE_V2_BG_CLIP.text)) return fail('clip-text-flag-mismatch', i, 'flags');
+    const tileRect = kernelBgRect(row.tileRect);
+    const areaRect = kernelBgRect(row.areaRect);
+    const imageRect = kernelBgRect(row.imageRect);
+    if (!tileRect) return fail('tile-rect-invalid', i, 'tileRect');
+    if (!areaRect) return fail('area-rect-invalid', i, 'areaRect');
+    if (!imageRect) return fail('image-rect-invalid', i, 'imageRect');
+    if (tileCount === 0) {
+      if (tileIndex !== 0) return fail('summary-tile-index', i, 'tileIndex');
+      if (!keepLegacy && !empty) return fail('summary-without-outcome', i, 'flags');
+      if (tileRect[0] !== 0 || tileRect[1] !== 0 || tileRect[2] !== 0 || tileRect[3] !== 0) {
+        return fail('summary-tile-rect-nonzero', i, 'tileRect');
+      }
+    } else {
+      if (keepLegacy || empty || tileBudget) return fail('tile-row-with-outcome-flag', i, 'flags');
+      if (tileIndex >= tileCount) return fail('tile-index-out-of-range', i, 'tileIndex');
+    }
+    if (group && (group.nodeId !== nodeId || group.layerIndex !== layerIndex)) {
+      const groupError = closeGroup();
+      if (groupError) return groupError;
+    }
+    if (!group) {
+      group = {
+        nodeId,
+        layerIndex,
+        layerCount,
+        tileCount,
+        layerKind,
+        layerKindName: row.layerKindName,
+        sizeKind,
+        sizeKindName: row.sizeKindName,
+        repeatX,
+        repeatXName: row.repeatXName,
+        repeatY,
+        repeatYName: row.repeatYName,
+        clip,
+        clipName: row.clipName,
+        origin,
+        originName: row.originName,
+        flags,
+        keepLegacy,
+        empty,
+        tileBudget,
+        clipText,
+        areaRect: [areaRect[0], areaRect[1], areaRect[2], areaRect[3]],
+        imageRect: [imageRect[0], imageRect[1], imageRect[2], imageRect[3]],
+        startRow: i,
+        rows: 0,
+        tileRects: [],
+      };
+    } else {
+      for (const field of KERNEL_BG_GROUP_FIELDS) {
+        if (row[field] !== group[field]) return fail('layer-group-metadata-mismatch', i, field);
+      }
+      if (!kernelBgRectsEqual(areaRect, group.areaRect)) return fail('layer-group-metadata-mismatch', i, 'areaRect');
+      if (!kernelBgRectsEqual(imageRect, group.imageRect)) return fail('layer-group-metadata-mismatch', i, 'imageRect');
+      if (tileIndex !== group.rows) return fail('layer-group-tile-index-gap', i, 'tileIndex');
+    }
+    group.rows += 1;
+    if (tileCount > 0) group.tileRects.push([tileRect[0], tileRect[1], tileRect[2], tileRect[3]]);
+  }
+  const lastGroupError = closeGroup();
+  if (lastGroupError) return lastGroupError;
+  // Kernel rows are emitted per painted node/pseudo in walk order; a node id
+  // reused by a pseudo restarts at layerIndex 0 (two sets -> caller falls back
+  // to the JS oracle rather than guessing which entry owns the rows).
+  const setsByNode = new Map();
+  let set = null;
+  const closeSet = () => {
+    if (!set) return null;
+    if (set.layers.length !== set.layerCount) return fail('layer-set-incomplete', set.startRow, 'layerIndex');
+    let list = setsByNode.get(set.nodeId);
+    if (!list) {
+      list = [];
+      setsByNode.set(set.nodeId, list);
+    }
+    list.push(set);
+    set = null;
+    return null;
+  };
+  for (const g of groups) {
+    if (set && (set.nodeId !== g.nodeId || g.layerIndex === 0)) {
+      const setError = closeSet();
+      if (setError) return setError;
+    }
+    if (!set) set = { nodeId: g.nodeId, layerCount: g.layerCount, startRow: g.startRow, layers: [] };
+    if (g.layerCount !== set.layerCount) return fail('layer-count-mismatch', g.startRow, 'layerCount');
+    if (g.layerIndex !== set.layers.length) return fail('layer-index-sequence', g.startRow, 'layerIndex');
+    set.layers.push(g);
+  }
+  const lastSetError = closeSet();
+  if (lastSetError) return lastSetError;
+  return { ok: true, setsByNode };
+}
+
+function kernelBgRepeatEntry(group) {
+  const axis = (name) => (name === 'unset' ? 'repeat' : name);
+  return { x: axis(group.repeatXName), y: axis(group.repeatYName) };
+}
+
+function kernelBgGeometryStamp(group) {
+  return {
+    source: KERNEL_BG_GEOMETRY_SOURCE,
+    layerKind: group.layerKindName,
+    sizeKind: group.sizeKindName,
+    repeat: kernelBgRepeatEntry(group),
+    clip: group.clipName === 'unset' ? null : group.clipName,
+    origin: group.originName === 'unset' ? null : group.originName,
+    areaRect: group.areaRect.slice(),
+    imageRect: group.imageRect.slice(),
+  };
+}
+
+function kernelBgRepeatMode(name) {
+  if (name === 'no-repeat') return 'no-repeat';
+  if (name === 'space') return 'space';
+  if (name === 'round') return 'round';
+  return 'repeat';
+}
+
+// Sub-rectangle of a url tile inside the positioned image, derived from the
+// kernel row's areaRect / imageRect (positioned origin + image size) and
+// repeat axis modes. Mirrors `cloneTileUv` without re-resolving CSS.
+function kernelBgTileUv(uvRect, group, tile) {
+  try {
+    const [u0, v0, u1, v1] = uvRect;
+    if (![u0, v0, u1, v1].every((n) => typeof n === 'number' && Number.isFinite(n))) return null;
+    const areaX = group.areaRect[0];
+    const areaY = group.areaRect[1];
+    const areaW = group.areaRect[2];
+    const areaH = group.areaRect[3];
+    const imageX = group.imageRect[0];
+    const imageY = group.imageRect[1];
+    const imageW = group.imageRect[2];
+    const imageH = group.imageRect[3];
+    if (!(areaW > 0) || !(areaH > 0) || !(imageW > 0) || !(imageH > 0)) return null;
+    const xIntervals = tileAxisIntervals(areaX, areaW, imageW, imageX, kernelBgRepeatMode(group.repeatXName));
+    const yIntervals = tileAxisIntervals(areaY, areaH, imageH, imageY, kernelBgRepeatMode(group.repeatYName));
+    const placement = (intervals, start, size) => {
+      for (const interval of intervals) {
+        if (start >= interval.start - 1e-9 && start + size <= interval.start + interval.size + 1e-9) return interval;
+      }
+      return null;
+    };
+    const xPlacement = placement(xIntervals, tile[0], tile[2]);
+    const yPlacement = placement(yIntervals, tile[1], tile[3]);
+    if (!xPlacement || !yPlacement) return null;
+    const fx0 = (tile[0] - xPlacement.start) / xPlacement.size;
+    const fx1 = (tile[0] + tile[2] - xPlacement.start) / xPlacement.size;
+    const fy0 = (tile[1] - yPlacement.start) / yPlacement.size;
+    const fy1 = (tile[1] + tile[3] - yPlacement.start) / yPlacement.size;
+    const clamp01 = (n) => Math.min(1, Math.max(0, n));
+    return [
+      u0 + clamp01(fx0) * (u1 - u0),
+      v0 + clamp01(fy0) * (v1 - v0),
+      u0 + clamp01(fx1) * (u1 - u0),
+      v0 + clamp01(fy1) * (v1 - v0),
+    ];
+  } catch {
+    return null;
+  }
+}
+
+// Conic item for one rect: delegates to the JS converter for items that
+// carry a gradient stop list, and rebuilds the per-tile center `extra` for
+// kernel-emitted kind-10 items (which carry `extra`/`uvRect` but no stop
+// list). Returns null when the item cannot be converted.
+function kernelBgConicItemForRect(item, procedural, rect) {
+  try {
+    if (!item || typeof item !== 'object' || !procedural || typeof procedural !== 'object') return null;
+    const converted = conicPlanItemFromLinear({ ...item, rect: [rect[0], rect[1], rect[2], rect[3]] }, procedural);
+    if (converted) return converted;
+    const kindRes = safeGet(item, 'kind');
+    if (!kindRes.ok || kindRes.value !== 10) return null;
+    const w = finiteNumber(rect[2]);
+    const h = finiteNumber(rect[3]);
+    if (w === null || h === null || !(w > 0) || !(h > 0)) return null;
+    const fromRes = safeGet(procedural, 'fromAngleDeg');
+    const fromAngleDeg = fromRes.ok ? finiteNumber(fromRes.value) : null;
+    const angleRes = safeGet(procedural, 'angleDeg');
+    const angleDeg = angleRes.ok ? finiteNumber(angleRes.value) : null;
+    const effectiveFrom = fromAngleDeg !== null ? fromAngleDeg : (angleDeg !== null ? angleDeg : 0);
+    const centerRes = safeGet(procedural, 'center');
+    const center = centerRes.ok && centerRes.value && typeof centerRes.value === 'object' ? centerRes.value : null;
+    let cx = w * 0.5;
+    let cy = h * 0.5;
+    if (center) {
+      const px = conicCenterAxisPx(safeGet(center, 'x').value, w);
+      const py = conicCenterAxisPx(safeGet(center, 'y').value, h);
+      if (px !== null) cx = px;
+      if (py !== null) cy = py;
+    }
+    const extraRes = safeGet(item, 'extra');
+    const bw = extraRes.ok && Array.isArray(extraRes.value) && extraRes.value.length >= 4
+      ? Math.max(0, finiteNumber(extraRes.value[3]) ?? 0) : 0;
+    return { ...item, kind: 10, extra: [effectiveFrom, cx, cy, bw] };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Consume the kernel-decoded `plan.bgGeometry` rows (render-plan abi-v10,
+ * M452) at the assembly draw boundary. Rewrites tile items and the
+ * `backgroundLayers` mirror from the kernel row tile/area/image rects and
+ * repeat/clip/origin outcome flags; never re-resolves CSS geometry. Falls
+ * back to the caller when the rows are absent, malformed (`invalid: true`)
+ * or cannot be matched unambiguously to the mirror (`fallback: true`).
+ *
+ * Returns `{ changed, plan, applied, invalid?, fallback?, reason? }`.
+ * Never throws; the input plan is never mutated.
+ *
+ * @param {object} plan render plan / draw view with `bgGeometry` rows
+ * @param {{infoByKey?: Map<string, {geometry?: object|null, conic?: Map<number, object>|null}>}} [opts]
+ * @returns {{changed:boolean, plan:object, applied:boolean, invalid?:boolean, fallback?:boolean, reason?:string}}
+ */
+export function applyKernelBackgroundGeometryToPlan(plan, opts = {}) {
+  try {
+    if (!plan || typeof plan !== 'object' || !Array.isArray(plan.items)) {
+      return { changed: false, plan, applied: false };
+    }
+    const rows = plan.bgGeometry;
+    if (!Array.isArray(rows) || rows.length === 0) {
+      return { changed: false, plan, applied: false };
+    }
+    const validated = validateKernelBgGeometryRows(rows);
+    if (!validated.ok) {
+      return {
+        changed: false,
+        plan,
+        applied: false,
+        invalid: true,
+        reason: validated.reason,
+        row: validated.row,
+        field: validated.field,
+      };
+    }
+    const infoByKey = opts && opts.infoByKey && typeof opts.infoByKey.get === 'function' ? opts.infoByKey : null;
+    const mirror = Array.isArray(plan.backgroundLayers) ? plan.backgroundLayers : [];
+    const mirrorByKey = new Map();
+    const entriesByNode = new Map();
+    for (const entry of mirror) {
+      if (!entry || typeof entry !== 'object' || !Array.isArray(entry.layers)) continue;
+      mirrorByKey.set(mirrorKey(entry.nodeId, entry.pseudo), entry);
+      let list = entriesByNode.get(entry.nodeId);
+      if (!list) {
+        list = [];
+        entriesByNode.set(entry.nodeId, list);
+      }
+      list.push(entry);
+    }
+    // JS apply synthesizes conic-only mirror entries; keep the JS oracle for
+    // that case instead of partially applying kernel rows.
+    if (infoByKey) {
+      for (const [key, info] of infoByKey) {
+        if (info && info.conic && typeof info.conic.size === 'number' && info.conic.size > 0 && !mirrorByKey.has(key)) {
+          return { changed: false, plan, applied: false, fallback: true, reason: 'conic-only-mirror-unsupported' };
+        }
+      }
+    }
+    const setsByNode = validated.setsByNode;
+    const nodeIds = new Set();
+    for (const nodeId of entriesByNode.keys()) nodeIds.add(nodeId);
+    for (const nodeId of setsByNode.keys()) nodeIds.add(nodeId);
+    for (const nodeId of nodeIds) {
+      const entries = entriesByNode.get(nodeId) || [];
+      const sets = setsByNode.get(nodeId) || [];
+      if (sets.length > 0 && (entries.length > 1 || sets.length > 1)) {
+        return { changed: false, plan, applied: false, fallback: true, reason: 'ambiguous-node-rows' };
+      }
+      if (sets.length === 0) {
+        for (const entry of entries) {
+          if (entry.layers.some((l) => l && Number.isInteger(l.itemIndex) && Number.isInteger(l.itemCount) && l.itemCount > 0)) {
+            return { changed: false, plan, applied: false, fallback: true, reason: 'missing-node-rows' };
+          }
+        }
+        continue;
+      }
+      if (entries.length === 0) {
+        if (sets[0].layers.some((g) => g.tileCount > 0)) {
+          return { changed: false, plan, applied: false, fallback: true, reason: 'rows-without-mirror' };
+        }
+        continue;
+      }
+      const entry = entries[0];
+      const set = sets[0];
+      if (entry.layerCount !== set.layerCount) {
+        return { changed: false, plan, applied: false, fallback: true, reason: 'layer-count-mismatch' };
+      }
+      for (const layer of entry.layers) {
+        if (!layer || typeof layer !== 'object') continue;
+        const group = Number.isInteger(layer.index) ? set.layers[layer.index] : undefined;
+        if (!group) {
+          if (Number.isInteger(layer.itemIndex) && Number.isInteger(layer.itemCount) && layer.itemCount > 0) {
+            return { changed: false, plan, applied: false, fallback: true, reason: 'missing-layer-rows' };
+          }
+          continue;
+        }
+        const expectedKind = layer.type === 'url' ? 'image'
+          : (layer.type === 'gradient' || layer.type === 'conic-gradient') ? 'gradient' : null;
+        if (expectedKind !== null && group.layerKindName !== expectedKind) {
+          return { changed: false, plan, applied: false, fallback: true, reason: 'layer-kind-mismatch' };
+        }
+      }
+    }
+    const items = plan.items;
+    const replacements = new Map();
+    const mirrorUpdates = new Map();
+    let changed = false;
+    const noteLayer = (entry, index, patch) => {
+      if (!mirrorUpdates.has(entry)) mirrorUpdates.set(entry, new Map());
+      mirrorUpdates.get(entry).set(index, { ...(mirrorUpdates.get(entry).get(index) || {}), ...patch });
+      changed = true;
+    };
+    for (const entry of mirror) {
+      if (!entry || typeof entry !== 'object' || !Array.isArray(entry.layers)) continue;
+      const sets = setsByNode.get(entry.nodeId);
+      if (!sets || sets.length !== 1) continue;
+      const set = sets[0];
+      if (entry.layerCount !== set.layerCount) continue;
+      const info = infoByKey ? infoByKey.get(mirrorKey(entry.nodeId, entry.pseudo)) : null;
+      const conic = info && info.conic && typeof info.conic.get === 'function' ? info.conic : null;
+      const geometryDeclared = Boolean(info && info.geometry);
+      for (const layer of entry.layers) {
+        if (!layer || typeof layer !== 'object') continue;
+        const index = layer.index;
+        const group = Number.isInteger(index) ? set.layers[index] : undefined;
+        if (!group) continue;
+        const concrete = group.tileCount > 0 || group.empty;
+        const declared = concrete || geometryDeclared;
+        const stamp = declared ? kernelBgGeometryStamp(group) : null;
+        const repeatEntry = kernelBgRepeatEntry(group);
+        const conicProcedural = conic && conic.has(index) ? conic.get(index) : null;
+        if (layer.type === 'conic-gradient' && conicProcedural) {
+          noteLayer(entry, index, {
+            procedural: conicProcedural,
+            ...(stamp ? { backgroundGeometry: stamp, backgroundRepeat: repeatEntry } : {}),
+          });
+          continue;
+        }
+        if (conicProcedural && layer.type === 'gradient' && layer.paint === 'single'
+          && Number.isInteger(layer.itemIndex) && Number.isInteger(layer.itemCount)
+          && layer.itemCount === 1 && !declared) {
+          const sourceItem = items[layer.itemIndex];
+          const converted = sourceItem && Array.isArray(sourceItem.rect)
+            ? kernelBgConicItemForRect(sourceItem, conicProcedural, sourceItem.rect) : null;
+          if (converted) {
+            replacements.set(layer.itemIndex, { count: 1, items: [converted] });
+            noteLayer(entry, index, { procedural: conicProcedural, paint: 'single' });
+          } else {
+            replacements.set(layer.itemIndex, { count: 1, items: [] });
+            noteLayer(entry, index, {
+              procedural: conicProcedural,
+              paint: 'metadata-only',
+              reason: 'conic-unresolved',
+              itemCount: 0,
+            });
+          }
+          continue;
+        }
+        if (!declared) continue;
+        const paint = layer.paint;
+        const tileable = (paint === 'single' && layer.type === 'gradient')
+          || (paint === 'image' && layer.type === 'url');
+        if (!tileable) {
+          noteLayer(entry, index, { backgroundGeometry: stamp, backgroundRepeat: repeatEntry });
+          continue;
+        }
+        if (!Number.isInteger(layer.itemIndex) || !Number.isInteger(layer.itemCount) || layer.itemCount < 1) continue;
+        const source = items[layer.itemIndex];
+        if (!source || !Array.isArray(source.rect)) continue;
+        if (group.tileCount > 0) {
+          const clones = group.tileRects.map((tile) => {
+            const clone = { ...source, rect: [tile[0], tile[1], tile[2], tile[3]] };
+            if (source.gradient) clone.gradient = cloneGradientForTile(source.gradient);
+            if (conicProcedural && layer.type === 'gradient') {
+              const reConic = kernelBgConicItemForRect(clone, conicProcedural, tile);
+              if (reConic) {
+                clone.kind = reConic.kind;
+                if (reConic.gradient !== undefined) clone.gradient = reConic.gradient;
+                clone.extra = reConic.extra;
+                if (reConic.uvRect !== undefined) clone.uvRect = reConic.uvRect;
+              }
+            }
+            if (layer.type === 'url' && Array.isArray(source.uvRect) && source.uvRect.length >= 4) {
+              const uv = kernelBgTileUv(source.uvRect, group, tile);
+              if (uv) clone.uvRect = uv;
+            }
+            return clone;
+          });
+          replacements.set(layer.itemIndex, { count: layer.itemCount, items: clones });
+          noteLayer(entry, index, {
+            backgroundGeometry: stamp,
+            backgroundRepeat: repeatEntry,
+            ...(conicProcedural ? { procedural: conicProcedural } : {}),
+            ...(paint === 'single' ? { paint: 'tiles' } : {}),
+            tileCount: clones.length,
+            itemCount: clones.length,
+            backgroundTiles: clones.length,
+          });
+          continue;
+        }
+        if (group.empty) {
+          replacements.set(layer.itemIndex, { count: layer.itemCount, items: [] });
+          noteLayer(entry, index, {
+            backgroundGeometry: stamp,
+            backgroundRepeat: repeatEntry,
+            paint: 'metadata-only',
+            reason: 'background-empty',
+            itemCount: 0,
+          });
+          continue;
+        }
+        // Keep-legacy summary row: the legacy full-box paint is already the
+        // resolved outcome; a conic layer still converts to its exact M900
+        // item shape.
+        if (conicProcedural && layer.type === 'gradient' && layer.paint === 'single' && layer.itemCount === 1) {
+          const converted = kernelBgConicItemForRect(source, conicProcedural, source.rect);
+          if (converted) {
+            replacements.set(layer.itemIndex, { count: 1, items: [converted] });
+            noteLayer(entry, index, {
+              procedural: conicProcedural,
+              paint: 'single',
+              backgroundGeometry: stamp,
+              backgroundRepeat: repeatEntry,
+            });
+            continue;
+          }
+          replacements.set(layer.itemIndex, { count: 1, items: [] });
+          noteLayer(entry, index, {
+            procedural: conicProcedural,
+            paint: 'metadata-only',
+            reason: 'conic-unresolved',
+            itemCount: 0,
+            backgroundGeometry: stamp,
+            backgroundRepeat: repeatEntry,
+          });
+          continue;
+        }
+        noteLayer(entry, index, { backgroundGeometry: stamp, backgroundRepeat: repeatEntry });
+      }
+    }
+    if (!changed && replacements.size === 0) {
+      return { changed: false, plan, applied: true };
+    }
+    const newItems = [];
+    const remap = new Array(items.length);
+    let cursor = 0;
+    while (cursor < items.length) {
+      const replacement = replacements.get(cursor);
+      if (replacement) {
+        remap[cursor] = newItems.length;
+        for (const clone of replacement.items) newItems.push(clone);
+        cursor += replacement.count;
+        continue;
+      }
+      remap[cursor] = newItems.length;
+      newItems.push(items[cursor]);
+      cursor += 1;
+    }
+    const remapIndex = (value) => (Number.isInteger(value) && remap[value] !== undefined ? remap[value] : value);
+    const newBoxes = Array.isArray(plan.boxes)
+      ? plan.boxes.map((box) => (box && Number.isInteger(box.itemIndex) ? { ...box, itemIndex: remapIndex(box.itemIndex) } : box))
+      : plan.boxes;
+    const newImages = Array.isArray(plan.images)
+      ? plan.images.map((image) => (image && Number.isInteger(image.itemIndex) ? { ...image, itemIndex: remapIndex(image.itemIndex) } : image))
+      : plan.images;
+    const newTextRuns = Array.isArray(plan.textRuns)
+      ? plan.textRuns.map((run) => (run && Number.isInteger(run.instanceIndex) ? { ...run, instanceIndex: remapIndex(run.instanceIndex) } : run))
+      : plan.textRuns;
+    const newMirror = mirror.map((entry) => {
+      if (!entry || typeof entry !== 'object' || !Array.isArray(entry.layers)) return entry;
+      const patches = mirrorUpdates.get(entry);
+      const layers = entry.layers.map((layer) => {
+        if (!layer || typeof layer !== 'object') return layer;
+        const patch = patches ? patches.get(layer.index) : null;
+        const remapped = Number.isInteger(layer.itemIndex) ? { ...layer, itemIndex: remapIndex(layer.itemIndex) } : layer;
+        return patch ? { ...remapped, ...patch } : remapped;
+      });
+      return layers === entry.layers && !patches ? entry : { ...entry, layers };
+    });
+    const pageSet = new Set();
+    for (const item of newItems) pageSet.add(item.texOrAtlasPage);
+    return {
+      changed: true,
+      applied: true,
+      plan: {
+        ...plan,
+        items: newItems,
+        boxes: newBoxes,
+        images: newImages,
+        textRuns: newTextRuns,
+        backgroundLayers: newMirror,
+        itemCount: newItems.length,
+        texturePages: [...pageSet].sort((a, b) => a - b),
+      },
+    };
+  } catch {
+    return { changed: false, plan, applied: false, invalid: true, reason: 'exception' };
   }
 }

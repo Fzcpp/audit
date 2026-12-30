@@ -356,6 +356,7 @@ import {
 import { adaptBackgroundLayersForPaint, adaptBoxExtrasForPaint } from './background-layers-adapter.mjs';
 import {
   applyBackgroundGeometryToPlan,
+  applyKernelBackgroundGeometryToPlan,
   backgroundGeometryForNode,
   conicProceduralParams,
 } from './background-geometry.mjs';
@@ -3103,7 +3104,11 @@ export function createAir1RuntimeAssembly(options = {}) {
         let drawPlan = planArg;
         let drawPacked = packedArg;
         try {
-          if (backgroundInfoByKey.size > 0) {
+          // M460: prefer the kernel abi-v10 bg-geometry rows when the draw
+          // view carries them (render-plan-core dist-v5); the JS oracle
+          // re-derive stays the fallback when rows are absent or rejected.
+          const kernelBgRows = Boolean(planArg && Array.isArray(planArg.bgGeometry) && planArg.bgGeometry.length > 0);
+          if (kernelBgRows || backgroundInfoByKey.size > 0) {
             const ctxSegment = ctxArg && typeof ctxArg === 'object' ? ctxArg.segmentIndex : undefined;
             const isSegment = ctxSegment !== undefined && ctxSegment !== null;
             // Backdrop-segment draws replay cumulative packs built by the
@@ -3111,9 +3116,23 @@ export function createAir1RuntimeAssembly(options = {}) {
             // Segment frames keep the legacy full-box paint (iterative
             // follow-up), non-segment frames retile below.
             if (!isSegment) {
-              const applied = applyBackgroundGeometryToPlan(planArg, backgroundInfoByKey, {
-                naturalSizeOf: naturalSizeFromMap,
-              });
+              let applied;
+              if (kernelBgRows) {
+                const kernelApplied = applyKernelBackgroundGeometryToPlan(planArg, {
+                  infoByKey: backgroundInfoByKey,
+                });
+                if (kernelApplied.invalid || kernelApplied.fallback) {
+                  applied = backgroundInfoByKey.size > 0
+                    ? applyBackgroundGeometryToPlan(planArg, backgroundInfoByKey, { naturalSizeOf: naturalSizeFromMap })
+                    : { changed: false, plan: planArg };
+                } else {
+                  applied = kernelApplied;
+                }
+              } else {
+                applied = applyBackgroundGeometryToPlan(planArg, backgroundInfoByKey, {
+                  naturalSizeOf: naturalSizeFromMap,
+                });
+              }
               if (applied.changed && packedArg && packedArg.buffer instanceof Float32Array) {
                 // Repack the retiled items into the caller's instance
                 // buffer when it fits (the runtime reads count/instances
