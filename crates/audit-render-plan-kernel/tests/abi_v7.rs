@@ -378,8 +378,16 @@ fn export_surface_and_stride_probes() {
     assert_eq!(wasm_abi::air_render_abi_version(), 3);
     assert_eq!(wasm_abi::air_render_item_instance_range_stride_u32(), 2);
     assert_eq!(s2i::ITEM_INSTANCE_RANGE_STRIDE_U32, 2);
-    assert_eq!(kernel::core_embed::EXPORT_FUNCTION_COUNT, 80);
-    assert_eq!(kernel::core_embed::WASM_EXPORT_COUNT, 83);
+    #[cfg(not(feature = "abi-v8"))]
+    {
+        assert_eq!(kernel::core_embed::EXPORT_FUNCTION_COUNT, 80);
+        assert_eq!(kernel::core_embed::WASM_EXPORT_COUNT, 83);
+    }
+    #[cfg(feature = "abi-v8")]
+    {
+        assert_eq!(kernel::core_embed::EXPORT_FUNCTION_COUNT, 82);
+        assert_eq!(kernel::core_embed::WASM_EXPORT_COUNT, 85);
+    }
     assert_eq!(kernel::core_embed::V1_EXPORT_FUNCTION_NAMES.len(), 43);
     for added in [
         "air_render_item_instance_range_count",

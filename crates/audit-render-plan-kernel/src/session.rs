@@ -16,8 +16,10 @@ use crate::plan::{build_plan_with_side, write_item_matrix_row, write_item_row, P
 use crate::plan::{build_plan_v4, write_item_matrix_row, write_item_row, PlanError, PlanInput, SideTableView, V4Input, Viewport};
 #[cfg(all(feature = "abi-v5", not(feature = "abi-v6")))]
 use crate::plan::{build_plan_v5, write_item_matrix_row, write_item_row, PlanError, PlanInput, SideTableView, V4Input, V5Input, Viewport};
-#[cfg(feature = "abi-v6")]
+#[cfg(all(feature = "abi-v6", not(feature = "abi-v8")))]
 use crate::plan::{build_plan_v6, write_item_matrix_row, write_item_row, PlanError, PlanInput, SideTableView, V4Input, V5Input, V6Input, Viewport};
+#[cfg(feature = "abi-v8")]
+use crate::plan::{build_plan_v8, write_item_matrix_row, write_item_row, PlanError, PlanInput, SideTableView, V4Input, V5Input, V6Input, Viewport, V8Input};
 #[cfg(feature = "abi-v2")]
 use crate::side_tables::{decode_side_tables, SideTableSet};
 use crate::{
@@ -141,6 +143,12 @@ pub struct RenderSession {
     /// instanceCount]`) of the last successful build (feature `abi-v7`).
     #[cfg(feature = "abi-v7")]
     pub item_instance_ranges: Vec<u32>,
+    /// Per-node clip reference box / insets input rows staged by
+    /// `air_render_set_clip_refbox` (feature `abi-v8`, stride
+    /// `side_tables::CLIP_REFBOX_STRIDE_U32` = 16 u32 words); empty = every
+    /// node keeps the clip row's stored `refBox`.
+    #[cfg(feature = "abi-v8")]
+    pub clip_refbox_rows: Vec<u32>,
 }
 
 impl Default for RenderSession {
@@ -221,6 +229,8 @@ impl RenderSession {
             bg_layer_info: Vec::new(),
             #[cfg(feature = "abi-v7")]
             item_instance_ranges: Vec::new(),
+            #[cfg(feature = "abi-v8")]
+            clip_refbox_rows: Vec::new(),
         }
     }
 
@@ -418,6 +428,28 @@ impl RenderSession {
         STATUS_OK
     }
 
+    /// Stage per-node clip reference box / insets rows (stride
+    /// `side_tables::CLIP_REFBOX_STRIDE_U32` = 16 u32 words; feature
+    /// `abi-v8`). `rows` must hold `node_count` rows (or be empty to clear);
+    /// each row is `[kind, borderBox x/y/w/h, border insets t/r/b/l, padding
+    /// insets t/r/b/l, reserved x3]` with floats as f32 bit patterns. A
+    /// mismatched row count fails closed with `clip-refbox-row-count-invalid`;
+    /// an unknown kind (`> 5`), non-zero reserved word or non-finite float
+    /// fails closed with `clip-refbox-invalid` (`STATUS_PROTOCOL_ERROR`,
+    /// previous rows untouched). Rows are re-validated at build time.
+    #[cfg(feature = "abi-v8")]
+    pub fn set_clip_refbox(&mut self, rows: &[u32]) -> u32 {
+        let node_count = self.nodes.len() / NODE_STRIDE_U32;
+        if let Err(code) = crate::side_tables::validate_clip_refbox_rows(rows, node_count) {
+            self.protocol_error = code;
+            return STATUS_PROTOCOL_ERROR;
+        }
+        self.clip_refbox_rows.clear();
+        self.clip_refbox_rows.extend_from_slice(rows);
+        self.protocol_error = "";
+        STATUS_OK
+    }
+
     fn clear_grad_table(&mut self) {
         self.grad_table.clear();
         self.grad_table_present = false;
@@ -519,7 +551,7 @@ impl RenderSession {
             };
             build_plan_v5(&input, side_view.as_ref(), Some(&v4), Some(&v5))
         };
-        #[cfg(feature = "abi-v6")]
+        #[cfg(all(feature = "abi-v6", not(feature = "abi-v8")))]
         let build_result = {
             let side_view = self.side_tables.as_ref().map(|tables| SideTableView {
                 ust1: tables,
@@ -537,6 +569,35 @@ impl RenderSession {
                 max_gradient_repeat_tiles: self.max_gradient_repeat_tiles,
             };
             build_plan_v6(&input, side_view.as_ref(), Some(&v4), Some(&v5), Some(&v6))
+        };
+        #[cfg(feature = "abi-v8")]
+        let build_result = {
+            let side_view = self.side_tables.as_ref().map(|tables| SideTableView {
+                ust1: tables,
+                use_ust1_gradients: !self.legacy_gradients_set,
+                use_ust1_transforms: !self.legacy_transforms_set,
+            });
+            let v4 = V4Input {
+                blend_rows: &self.blend_rows,
+            };
+            let v5 = V5Input {
+                resources: &self.resources,
+            };
+            let v6 = V6Input {
+                root_font_size: self.root_font_size as f64,
+                max_gradient_repeat_tiles: self.max_gradient_repeat_tiles,
+            };
+            let v8 = V8Input {
+                clip_refbox_rows: &self.clip_refbox_rows,
+            };
+            build_plan_v8(
+                &input,
+                side_view.as_ref(),
+                Some(&v4),
+                Some(&v5),
+                Some(&v6),
+                Some(&v8),
+            )
         };
         #[cfg(all(feature = "abi-v2", not(feature = "abi-v4")))]
         let build_result = {

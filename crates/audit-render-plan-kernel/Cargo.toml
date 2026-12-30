@@ -19,6 +19,15 @@ abi-v4 = ["abi-v3"]
 abi-v5 = ["abi-v4"]
 abi-v6 = ["abi-v5"]
 abi-v7 = ["abi-v6"]
+# M390 GEOM-1: first clip-path resolution slice on top of the abi-v7 surface
+# (82 functions / 85 exports with abi-v8 on; lower-profile surfaces stay
+# unchanged): UST1 clipShapes kinds 5 (rect) / 6 (xywh) resolve to inset
+# geometry, clip length units em(3) / rem(4) / vw(5) / vh(6) / ch(9) resolve
+# through the element font size, session root font size and viewport, and the
+# per-node clip reference box / border / padding insets staged through
+# `air_render_set_clip_refbox` replace the row's stored refBox for
+# padding-box / content-box reference boxes.
+abi-v8 = ["abi-v7"]
 
 [dependencies]
 audit-arena = { path = "../audit-arena" }

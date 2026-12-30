@@ -22,11 +22,12 @@ use crate::transform::{
 use crate::side_tables::{resolve_ust1_background_layers, BackgroundGradientLayer};
 #[cfg(feature = "abi-v2")]
 use crate::side_tables::{
-    resolve_ust1_clip_shape, resolve_ust1_gradient,
-    resolve_ust1_shadow, resolve_ust1_text_extras, resolve_ust1_transform,
-    ClipTable, ClipTableBuilder, ResolvedClipShape, ResolvedShadowLayer,
+    resolve_ust1_gradient, resolve_ust1_shadow, resolve_ust1_text_extras,
+    resolve_ust1_transform, ClipTable, ClipTableBuilder, ResolvedClipShape, ResolvedShadowLayer,
     ResolvedShadowRow, ResolvedTextExtras, ResolvedTextShadowLayer, RowResolveError, SideTableSet,
 };
+#[cfg(all(feature = "abi-v2", not(feature = "abi-v8")))]
+use crate::side_tables::resolve_ust1_clip_shape;
 #[cfg(all(feature = "abi-v5", not(feature = "abi-v6")))]
 use crate::side_tables::{
     resolve_ust1_background_layers_v5, BackgroundLayerPlan,
@@ -261,6 +262,16 @@ pub struct V4Input<'a> {
     pub blend_rows: &'a [u32],
 }
 
+/// `abi-v8` build inputs beyond the shared tables: per-node-row clip
+/// reference box / border / padding insets staged through
+/// `air_render_set_clip_refbox` (stride `CLIP_REFBOX_STRIDE_U32` = 16 u32
+/// words). Empty = every node keeps the clip row's stored `refBox`.
+#[cfg(feature = "abi-v8")]
+#[derive(Clone, Copy)]
+pub struct V8Input<'a> {
+    pub clip_refbox_rows: &'a [u32],
+}
+
 /// UST1 side-table view handed to `build_plan_with_side` (feature `abi-v2`):
 /// decoded non-canonical UST1 tables plus which of the gradient/transform
 /// slices still come from UST1 rather than a later legacy `set_gradients` /
@@ -282,6 +293,8 @@ struct SideCtx<'a> {
     v5: Option<&'a V5Input<'a>>,
     #[cfg(feature = "abi-v6")]
     v6: Option<&'a V6Input>,
+    #[cfg(feature = "abi-v8")]
+    v8: Option<&'a V8Input<'a>>,
     #[cfg(not(feature = "abi-v2"))]
     _marker: core::marker::PhantomData<&'a ()>,
 }
@@ -316,6 +329,8 @@ impl<'a> SideCtx<'a> {
             v4,
             v5: None,
             v6: None,
+            #[cfg(feature = "abi-v8")]
+            v8: None,
         }
     }
 
@@ -339,10 +354,12 @@ impl<'a> SideCtx<'a> {
             v4,
             v5,
             v6: None,
+            #[cfg(feature = "abi-v8")]
+            v8: None,
         }
     }
 
-    #[cfg(feature = "abi-v6")]
+    #[cfg(all(feature = "abi-v6", not(feature = "abi-v8")))]
     fn with_v6(
         view: Option<&'a SideTableView<'a>>,
         v4: Option<&'a V4Input<'a>>,
@@ -350,6 +367,17 @@ impl<'a> SideCtx<'a> {
         v6: Option<&'a V6Input>,
     ) -> Self {
         SideCtx { view, v4, v5, v6 }
+    }
+
+    #[cfg(feature = "abi-v8")]
+    fn with_v8(
+        view: Option<&'a SideTableView<'a>>,
+        v4: Option<&'a V4Input<'a>>,
+        v5: Option<&'a V5Input<'a>>,
+        v6: Option<&'a V6Input>,
+        v8: Option<&'a V8Input<'a>>,
+    ) -> Self {
+        SideCtx { view, v4, v5, v6, v8 }
     }
 }
 
@@ -1309,18 +1337,18 @@ impl<'a> Walker<'a> {
             return Err(PlanError::protocol("tree-cycle-or-duplicate-child"));
         }
         self.visited[node_index] = true;
+        // Track the current node row index for the per-node input tables
+        // (`abi-v4` blend rows, `abi-v8` clip reference box rows).
+        #[cfg(feature = "abi-v4")]
+        {
+            self.current_node_index = node_index;
+        }
 
         let node = self.node_row(node_index)?;
         match node.kind {
             NODE_KIND_ELEMENT => self.visit_element(node_index, &node, ctx),
             NODE_KIND_TEXT => self.visit_text_node(&node, ctx),
-            #[cfg(not(feature = "abi-v4"))]
             NODE_KIND_PSEUDO => self.visit_pseudo(&node, ctx),
-            #[cfg(feature = "abi-v4")]
-            NODE_KIND_PSEUDO => {
-                self.current_node_index = node_index;
-                self.visit_pseudo(&node, ctx)
-            }
             _ => Err(PlanError::protocol("unknown-node-kind")),
         }
     }
@@ -1479,7 +1507,23 @@ impl<'a> Walker<'a> {
         let Some(row) = rows.get(index) else {
             return Err(PlanError::protocol("clip-shape-ref-out-of-range"));
         };
-        match resolve_ust1_clip_shape(row) {
+        #[cfg(feature = "abi-v8")]
+        let resolved = {
+            let ctx = self
+                .clip_context(style)
+                .map_err(|err| match err {
+                    RowResolveError::Protocol(msg) => PlanError::protocol(msg),
+                    RowResolveError::Unsupported
+                    | RowResolveError::UnsupportedCode(_) => PlanError::Unsupported {
+                        feature: crate::FEATURE_CLIP_SHAPE_TABLE,
+                        node: node.node_id,
+                    },
+                })?;
+            crate::side_tables::resolve_ust1_clip_shape_with_context(row, &ctx)
+        };
+        #[cfg(not(feature = "abi-v8"))]
+        let resolved = resolve_ust1_clip_shape(row);
+        match resolved {
             Ok(shape) => Ok(Some(shape)),
             Err(RowResolveError::Unsupported)
             | Err(RowResolveError::UnsupportedCode(_)) => Err(PlanError::Unsupported {
@@ -1488,6 +1532,38 @@ impl<'a> Walker<'a> {
             }),
             Err(RowResolveError::Protocol(msg)) => Err(PlanError::protocol(msg)),
         }
+    }
+
+    /// `abi-v8` clip resolution context: element font size from style words
+    /// 75/76, session root font size (`air_render_set_context`), session
+    /// viewport (`air_render_set_viewport`), and the per-node clip reference
+    /// box computed from the staged `air_render_set_clip_refbox` row
+    /// (`kind` 0 / absent row keeps the clip row's stored `refBox`).
+    #[cfg(feature = "abi-v8")]
+    fn clip_context(
+        &self,
+        style: &DecodedStyle,
+    ) -> Result<crate::side_tables::ClipContext, RowResolveError> {
+        let root_font_size = self
+            .side
+            .v6
+            .map(|v| v.root_font_size)
+            .unwrap_or(crate::s2f::DEFAULT_ROOT_FONT_SIZE);
+        let mut ctx = crate::side_tables::ClipContext {
+            font_size: style.font_size,
+            root_font_size,
+            viewport_w: self.input.viewport.width,
+            viewport_h: self.input.viewport.height,
+            ref_box: None,
+        };
+        if let Some(v8) = self.side.v8 {
+            let base = self.current_node_index * crate::CLIP_REFBOX_STRIDE_U32;
+            if base + crate::CLIP_REFBOX_STRIDE_U32 <= v8.clip_refbox_rows.len() {
+                let words = &v8.clip_refbox_rows[base..base + crate::CLIP_REFBOX_STRIDE_U32];
+                ctx.ref_box = crate::side_tables::resolve_clip_refbox_words(words)?;
+            }
+        }
+        Ok(ctx)
     }
 
     /// Resolve the element's shadows side row (word 109) under feature
@@ -5711,7 +5787,7 @@ pub fn build_plan_v5<'a>(
 /// (`V6Input`: session root font size and repeating-gradient tile budget) on
 /// top of the `abi-v5` S2d resource input. A `None` `v6` uses the JS defaults
 /// (`rootFontSize = 16`, `maxGradientRepeatTiles = 512`).
-#[cfg(feature = "abi-v6")]
+#[cfg(all(feature = "abi-v6", not(feature = "abi-v8")))]
 pub fn build_plan_v6<'a>(
     input: &'a PlanInput<'a>,
     side: Option<&'a SideTableView<'a>>,
@@ -5720,6 +5796,22 @@ pub fn build_plan_v6<'a>(
     v6: Option<&'a V6Input>,
 ) -> Result<PlanOutput, PlanError> {
     build_plan_inner(input, SideCtx::with_v6(side, v4, v5, v6))
+}
+
+/// Build plan items under feature `abi-v8` (GEOM-1 clip-path resolution
+/// slice) with the per-node clip reference box / insets input (`V8Input`) on
+/// top of the `abi-v6` gradient context and `abi-v5` S2d resource input. A
+/// `None` `v8` (or an empty row table) keeps every clip row's stored `refBox`.
+#[cfg(feature = "abi-v8")]
+pub fn build_plan_v8<'a>(
+    input: &'a PlanInput<'a>,
+    side: Option<&'a SideTableView<'a>>,
+    v4: Option<&'a V4Input<'a>>,
+    v5: Option<&'a V5Input<'a>>,
+    v6: Option<&'a V6Input>,
+    v8: Option<&'a V8Input<'a>>,
+) -> Result<PlanOutput, PlanError> {
+    build_plan_inner(input, SideCtx::with_v8(side, v4, v5, v6, v8))
 }
 
 fn build_plan_inner<'a>(
@@ -5761,6 +5853,11 @@ fn build_plan_inner<'a>(
                 return Err(PlanError::protocol("blend-row-invalid"));
             }
         }
+    }
+    #[cfg(feature = "abi-v8")]
+    if let Some(v8) = side.v8 {
+        crate::side_tables::validate_clip_refbox_rows(v8.clip_refbox_rows, node_count)
+            .map_err(PlanError::protocol)?;
     }
     #[cfg(feature = "abi-v5")]
     let resource_table: Option<s2d::ResourceTable> = match side.v5 {

@@ -1277,6 +1277,17 @@ export function runKernelTables(kernel, viewport, tables, options = {}) {
       options.context.maxGradientRepeatTiles ?? 512,
     );
   }
+  if (options.clipRefboxRows) {
+    if (typeof e.air_render_set_clip_refbox !== 'function') {
+      throw new Error('kernel wasm does not export air_render_set_clip_refbox (abi-v8 feature off)');
+    }
+    const [refboxPtr] = stageTables(kernel, [options.clipRefboxRows]);
+    statuses.clipRefbox = e.air_render_set_clip_refbox(
+      handle,
+      refboxPtr,
+      options.clipRefboxRows.length / 16,
+    );
+  }
   statuses.build = e.air_render_build(handle);
   const itemCount = e.air_render_item_count(handle);
   const instanceCount = e.air_render_instance_count(handle);

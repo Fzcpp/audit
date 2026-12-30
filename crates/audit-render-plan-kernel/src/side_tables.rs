@@ -1645,8 +1645,64 @@ const CLIP_KIND_POLYGON: u32 = 1;
 const CLIP_KIND_INSET: u32 = 2;
 const CLIP_KIND_CIRCLE: u32 = 3;
 const CLIP_KIND_ELLIPSE: u32 = 4;
+/// UST1 clipShapes kind 5 (`rect()`): inset fields hold the canonical
+/// inset-converted offsets; crossed edges clamp to zero extent.
+#[cfg(feature = "abi-v8")]
+const CLIP_KIND_RECT: u32 = 5;
+/// UST1 clipShapes kind 6 (`xywh()`): inset fields hold the canonical
+/// inset-converted offsets; a negative resolved extent fails closed.
+#[cfg(feature = "abi-v8")]
+const CLIP_KIND_XYWH: u32 = 6;
 const MAX_CLIP_POLYGON_POINTS: usize = 4096;
 const DEFAULT_CLIP_POLYGON_CAPACITY: usize = 64;
+
+/// Per-node clip reference box / insets input row stride in u32 words
+/// (feature `abi-v8`, staged through `air_render_set_clip_refbox`):
+/// `[kind, borderBox x, y, w, h, border top/right/bottom/left, padding
+/// top/right/bottom/left, reserved x3]`. Floats ride as f32 bit patterns;
+/// `kind` 0 = none (use the row's stored `refBox`), 1 = border-box,
+/// 2 = padding-box, 3 = content-box, 4 = fill-box, 5 = stroke-box.
+#[cfg(feature = "abi-v8")]
+pub const CLIP_REFBOX_STRIDE_U32: usize = 16;
+#[cfg(feature = "abi-v8")]
+const CLIP_REFBOX_KIND_NONE: u32 = 0;
+#[cfg(feature = "abi-v8")]
+const CLIP_REFBOX_KIND_BORDER_BOX: u32 = 1;
+#[cfg(feature = "abi-v8")]
+const CLIP_REFBOX_KIND_PADDING_BOX: u32 = 2;
+#[cfg(feature = "abi-v8")]
+const CLIP_REFBOX_KIND_CONTENT_BOX: u32 = 3;
+#[cfg(feature = "abi-v8")]
+const CLIP_REFBOX_KIND_FILL_BOX: u32 = 4;
+#[cfg(feature = "abi-v8")]
+const CLIP_REFBOX_KIND_STROKE_BOX: u32 = 5;
+#[cfg(feature = "abi-v8")]
+const CLIP_REFBOX_KIND_MAX: u32 = 5;
+
+/// Clip length resolution context (feature `abi-v8`): element font size
+/// (style words 75/76), session root font size (`air_render_set_context`),
+/// session viewport (`air_render_set_viewport`), and the per-node reference
+/// box override staged through `air_render_set_clip_refbox`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ClipContext {
+    pub font_size: f64,
+    pub root_font_size: f64,
+    pub viewport_w: f64,
+    pub viewport_h: f64,
+    pub ref_box: Option<[f64; 4]>,
+}
+
+impl Default for ClipContext {
+    fn default() -> Self {
+        ClipContext {
+            font_size: 16.0,
+            root_font_size: 16.0,
+            viewport_w: 0.0,
+            viewport_h: 0.0,
+            ref_box: None,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum ClipLen {
@@ -1655,7 +1711,14 @@ enum ClipLen {
     Linear { pct: f64, px: f64 },
 }
 
-fn clip_len(unit: u32, value: f32, px_term: f32) -> Result<ClipLen, RowResolveError> {
+fn clip_len(
+    unit: u32,
+    value: f32,
+    px_term: f32,
+    ctx: &ClipContext,
+) -> Result<ClipLen, RowResolveError> {
+    #[cfg(not(feature = "abi-v8"))]
+    let _ = ctx;
     let value = value as f64;
     let px_term = px_term as f64;
     match unit {
@@ -1665,16 +1728,35 @@ fn clip_len(unit: u32, value: f32, px_term: f32) -> Result<ClipLen, RowResolveEr
             pct: value,
             px: px_term,
         }),
-        // unset(0) has no concrete geometry; em/rem/vw/vh/autoKeyword/ch
-        // (3..=7, 9) need font metrics/viewport context this slice does not
-        // carry, so both fail closed as unsupported feature 4.
-        0 | 3 | 4 | 5 | 6 | 7 | 9 => Err(RowResolveError::Unsupported),
+        // `em`/`rem`/`vw`/`vh`/`ch` resolve through the abi-v8 clip context:
+        // `em` -> value * element font size, `rem` -> value * root font size,
+        // `vw`/`vh` -> value / 100 * viewport, `ch` -> value * 0.5 * font size
+        // (JS `resolveChBase` fallback when no measured ch advance exists).
+        #[cfg(feature = "abi-v8")]
+        3 => Ok(ClipLen::Px(value * ctx.font_size)),
+        #[cfg(feature = "abi-v8")]
+        4 => Ok(ClipLen::Px(value * ctx.root_font_size)),
+        #[cfg(feature = "abi-v8")]
+        5 => Ok(ClipLen::Px(value * ctx.viewport_w / 100.0)),
+        #[cfg(feature = "abi-v8")]
+        6 => Ok(ClipLen::Px(value * ctx.viewport_h / 100.0)),
+        #[cfg(feature = "abi-v8")]
+        9 => Ok(ClipLen::Px(value * 0.5 * ctx.font_size)),
+        #[cfg(not(feature = "abi-v8"))]
+        // unset(0) has no concrete geometry; em/rem/vw/vh/ch (3..=6, 9) need
+        // font metrics/viewport context this slice does not carry, so they
+        // fail closed as unsupported feature 4.
+        3 | 4 | 5 | 6 | 9 => Err(RowResolveError::Unsupported),
+        // unset(0) and autoKeyword(7) have no concrete clip geometry (the
+        // canonical parser rejects `auto` in clip lengths; `rect()` auto
+        // edges are normalized at parse time), so they fail closed.
+        0 | 7 => Err(RowResolveError::Unsupported),
         _ => Err(RowResolveError::Protocol("clip-shape-invalid")),
     }
 }
 
-fn clip_len_group(len: &Length) -> Result<ClipLen, RowResolveError> {
-    clip_len(len.unit, len.value, len.px_term)
+fn clip_len_group(len: &Length, ctx: &ClipContext) -> Result<ClipLen, RowResolveError> {
+    clip_len(len.unit, len.value, len.px_term, ctx)
 }
 
 fn resolve_clip_len_px(len: &ClipLen, axis_base: f64) -> Result<f64, RowResolveError> {
@@ -1748,16 +1830,21 @@ fn axis_keyword_position(
     }
 }
 
-fn clip_position_px(axis: &Axis, base: f64, is_x: bool) -> Result<f64, RowResolveError> {
+fn clip_position_px(
+    axis: &Axis,
+    base: f64,
+    is_x: bool,
+    ctx: &ClipContext,
+) -> Result<f64, RowResolveError> {
     match axis.kind {
         0 => Err(RowResolveError::Unsupported),
         1 => axis_keyword_position(axis.keyword, base, is_x),
         2 => {
-            let len = clip_len(axis.unit, axis.value, axis.px_term)?;
+            let len = clip_len(axis.unit, axis.value, axis.px_term, ctx)?;
             resolve_clip_len_px(&len, base)
         }
         3 => {
-            let len = clip_len(axis.unit, axis.value, axis.px_term)?;
+            let len = clip_len(axis.unit, axis.value, axis.px_term, ctx)?;
             let off = resolve_clip_len_px(&len, base)?;
             match axis.keyword {
                 1 => {
@@ -1852,10 +1939,11 @@ fn circle_radius_px(
     cy: f64,
     w: f64,
     h: f64,
+    ctx: &ClipContext,
 ) -> Result<f64, RowResolveError> {
     match axis.kind {
         1 => {
-            let len = clip_len(axis.unit, axis.value, axis.px_term)?;
+            let len = clip_len(axis.unit, axis.value, axis.px_term, ctx)?;
             let base = if clip_len_uses_diagonal(&len) {
                 (w * w + h * h).sqrt() / std::f64::consts::SQRT_2
             } else {
@@ -1879,10 +1967,11 @@ fn ellipse_radius_px(
     w: f64,
     h: f64,
     is_x: bool,
+    ctx: &ClipContext,
 ) -> Result<f64, RowResolveError> {
     match axis.kind {
         1 => {
-            let len = clip_len(axis.unit, axis.value, axis.px_term)?;
+            let len = clip_len(axis.unit, axis.value, axis.px_term, ctx)?;
             let base = if is_x { w } else { h };
             let px = resolve_clip_len_px(&len, base)?;
             Ok(px.max(0.0))
@@ -1931,16 +2020,45 @@ fn round_clip_radii(
 /// `clipPathFromV2Row` + `resolveClipPath` + `convertResolved*` +
 /// `normalizeResolvedClipShape`.
 ///
-/// Supported kinds: polygon(1), inset(2), circle(3), ellipse(4). `rect`(5) /
-/// `xywh`(6) are not representable in the JS v2 clip row decoder and fail
-/// closed as unsupported feature 4. Length units px(1), percent(2) and
-/// linear(8) are resolved against the stored reference box; em/rem/vw/vh/
-/// autoKeyword/ch fail closed as unsupported feature 4.
+/// Supported kinds: polygon(1), inset(2), circle(3), ellipse(4); with Cargo
+/// feature `abi-v8` also rect(5) / xywh(6), resolved to the same `Inset`
+/// geometry as `inset()` with the CSS Shapes kind rules (rect clamps crossed
+/// edges to zero extent, xywh fails closed on a negative extent). Length
+/// units px(1), percent(2) and linear(8) are resolved against the stored
+/// reference box; with `abi-v8` em(3) / rem(4) / vw(5) / vh(6) / ch(9) resolve
+/// through the default clip context (16 px font and root font size, zero
+/// viewport), otherwise em/rem/vw/vh/autoKeyword/ch fail closed as
+/// unsupported feature 4.
 pub fn resolve_ust1_clip_shape(row: &ClipShapeRow) -> Result<ResolvedClipShape, RowResolveError> {
-    let x = row.ref_box_x as f64;
-    let y = row.ref_box_y as f64;
-    let w = row.ref_box_w as f64;
-    let h = row.ref_box_h as f64;
+    resolve_ust1_clip_shape_ctx(row, &ClipContext::default())
+}
+
+/// `abi-v8` context-aware clip resolver: resolves the row against
+/// `ctx.ref_box` when supplied (per-node border-box / padding-box /
+/// content-box reference box staged through `air_render_set_clip_refbox`) and
+/// resolves em / rem / vw / vh / ch lengths through the element font size,
+/// session root font size and viewport.
+#[cfg(feature = "abi-v8")]
+pub fn resolve_ust1_clip_shape_with_context(
+    row: &ClipShapeRow,
+    ctx: &ClipContext,
+) -> Result<ResolvedClipShape, RowResolveError> {
+    resolve_ust1_clip_shape_ctx(row, ctx)
+}
+
+fn resolve_ust1_clip_shape_ctx(
+    row: &ClipShapeRow,
+    ctx: &ClipContext,
+) -> Result<ResolvedClipShape, RowResolveError> {
+    let [x, y, w, h] = match ctx.ref_box {
+        Some(rect) => rect,
+        None => [
+            row.ref_box_x as f64,
+            row.ref_box_y as f64,
+            row.ref_box_w as f64,
+            row.ref_box_h as f64,
+        ],
+    };
     if !(x.is_finite() && y.is_finite() && w.is_finite() && h.is_finite()) || !(w > 0.0) || !(h > 0.0)
     {
         return Err(RowResolveError::Protocol("clip-shape-invalid"));
@@ -1952,8 +2070,8 @@ pub fn resolve_ust1_clip_shape(row: &ClipShapeRow) -> Result<ResolvedClipShape, 
             }
             let mut points = Vec::with_capacity(row.points.len());
             for point in &row.points {
-                let px = resolve_clip_len_px(&clip_len_group(&point.x)?, w)?;
-                let py = resolve_clip_len_px(&clip_len_group(&point.y)?, h)?;
+                let px = resolve_clip_len_px(&clip_len_group(&point.x, ctx)?, w)?;
+                let py = resolve_clip_len_px(&clip_len_group(&point.y, ctx)?, h)?;
                 let ax = x + px;
                 let ay = y + py;
                 if !ax.is_finite() || !ay.is_finite() {
@@ -1966,56 +2084,13 @@ pub fn resolve_ust1_clip_shape(row: &ClipShapeRow) -> Result<ResolvedClipShape, 
                 points,
             })
         }
-        CLIP_KIND_INSET => {
-            let top = resolve_clip_len_px(&clip_len_group(&row.inset_top)?, h)?;
-            let right = resolve_clip_len_px(&clip_len_group(&row.inset_right)?, w)?;
-            let bottom = resolve_clip_len_px(&clip_len_group(&row.inset_bottom)?, h)?;
-            let left = resolve_clip_len_px(&clip_len_group(&row.inset_left)?, w)?;
-            let mut horizontal = [0.0f64; 4];
-            let mut vertical = [0.0f64; 4];
-            if row.round_horizontal.len() == 4 {
-                for (i, len) in row.round_horizontal.iter().enumerate() {
-                    let px = resolve_clip_len_px(&clip_len_group(len)?, w)?;
-                    horizontal[i] = px.max(0.0);
-                }
-                if row.round_vertical.len() == 4 {
-                    for (i, len) in row.round_vertical.iter().enumerate() {
-                        let px = resolve_clip_len_px(&clip_len_group(len)?, h)?;
-                        vertical[i] = px.max(0.0);
-                    }
-                } else {
-                    for (i, len) in row.round_horizontal.iter().enumerate() {
-                        let px = resolve_clip_len_px(&clip_len_group(len)?, h)?;
-                        vertical[i] = px.max(0.0);
-                    }
-                }
-                let inner_w = (w - left - right).max(0.0);
-                let inner_h = (h - top - bottom).max(0.0);
-                round_clip_radii(&mut horizontal, &mut vertical, inner_w, inner_h);
-            }
-            let rect = [x + left, y + top, w - left - right, h - top - bottom];
-            if !rect.iter().all(|v| v.is_finite()) {
-                return Err(RowResolveError::Protocol("clip-shape-invalid"));
-            }
-            if rect[2] < 0.0 || rect[3] < 0.0 {
-                return Ok(empty_clip_shape());
-            }
-            round_clip_radii(&mut horizontal, &mut vertical, rect[2], rect[3]);
-            Ok(ResolvedClipShape::Inset {
-                rect: [
-                    clean_zero(rect[0]),
-                    clean_zero(rect[1]),
-                    clean_zero(rect[2]),
-                    clean_zero(rect[3]),
-                ],
-                horizontal: horizontal.map(clean_zero),
-                vertical: vertical.map(clean_zero),
-            })
-        }
+        CLIP_KIND_INSET => resolve_inset_like(row, x, y, w, h, ctx),
+        #[cfg(feature = "abi-v8")]
+        CLIP_KIND_RECT | CLIP_KIND_XYWH => resolve_inset_like(row, x, y, w, h, ctx),
         CLIP_KIND_CIRCLE => {
-            let cx = clip_position_px(&row.position_x, w, true)?;
-            let cy = clip_position_px(&row.position_y, h, false)?;
-            let radius = circle_radius_px(&row.radius, cx, cy, w, h)?;
+            let cx = clip_position_px(&row.position_x, w, true, ctx)?;
+            let cy = clip_position_px(&row.position_y, h, false, ctx)?;
+            let radius = circle_radius_px(&row.radius, cx, cy, w, h, ctx)?;
             if radius == 0.0 {
                 return Ok(empty_clip_shape());
             }
@@ -2026,10 +2101,10 @@ pub fn resolve_ust1_clip_shape(row: &ClipShapeRow) -> Result<ResolvedClipShape, 
             Ok(ResolvedClipShape::Circle { center, radius })
         }
         CLIP_KIND_ELLIPSE => {
-            let cx = clip_position_px(&row.position_x, w, true)?;
-            let cy = clip_position_px(&row.position_y, h, false)?;
-            let radius_x = ellipse_radius_px(&row.radius_x, cx, cy, w, h, true)?;
-            let radius_y = ellipse_radius_px(&row.radius_y, cx, cy, w, h, false)?;
+            let cx = clip_position_px(&row.position_x, w, true, ctx)?;
+            let cy = clip_position_px(&row.position_y, h, false, ctx)?;
+            let radius_x = ellipse_radius_px(&row.radius_x, cx, cy, w, h, true, ctx)?;
+            let radius_y = ellipse_radius_px(&row.radius_y, cx, cy, w, h, false, ctx)?;
             if radius_x == 0.0 || radius_y == 0.0 {
                 return Ok(empty_clip_shape());
             }
@@ -2045,6 +2120,176 @@ pub fn resolve_ust1_clip_shape(row: &ClipShapeRow) -> Result<ResolvedClipShape, 
         }
         _ => Err(RowResolveError::Unsupported),
     }
+}
+
+/// Shared `inset()` / `rect()` / `xywh()` resolution: resolve the four inset
+/// offsets and the optional `round` radii against the reference box, then
+/// apply the CSS Shapes kind rules (`rect` clamps crossed edges to zero
+/// extent, `xywh` fails closed when the resolved extent is negative) and
+/// emit the canonical `Inset` geometry.
+fn resolve_inset_like(
+    row: &ClipShapeRow,
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    ctx: &ClipContext,
+) -> Result<ResolvedClipShape, RowResolveError> {
+    let top = resolve_clip_len_px(&clip_len_group(&row.inset_top, ctx)?, h)?;
+    let right = resolve_clip_len_px(&clip_len_group(&row.inset_right, ctx)?, w)?;
+    let bottom = resolve_clip_len_px(&clip_len_group(&row.inset_bottom, ctx)?, h)?;
+    let left = resolve_clip_len_px(&clip_len_group(&row.inset_left, ctx)?, w)?;
+    #[cfg(feature = "abi-v8")]
+    let (right, bottom) = match row.kind {
+        CLIP_KIND_RECT => {
+            // CSS Shapes rect(): right/bottom crossed past the opposite edge
+            // clamp to zero extent (JS `convertResolvedInset`).
+            let r = if right > w - left { w - left } else { right };
+            let b = if bottom > h - top { h - top } else { bottom };
+            (r, b)
+        }
+        CLIP_KIND_XYWH => {
+            let expected_w = w - left - right;
+            let expected_h = h - top - bottom;
+            if !(expected_w >= 0.0) || !(expected_h >= 0.0) {
+                return Err(RowResolveError::Protocol("clip-shape-invalid"));
+            }
+            (right, bottom)
+        }
+        _ => (right, bottom),
+    };
+    let mut horizontal = [0.0f64; 4];
+    let mut vertical = [0.0f64; 4];
+    if row.round_horizontal.len() == 4 {
+        for (i, len) in row.round_horizontal.iter().enumerate() {
+            let px = resolve_clip_len_px(&clip_len_group(len, ctx)?, w)?;
+            horizontal[i] = px.max(0.0);
+        }
+        if row.round_vertical.len() == 4 {
+            for (i, len) in row.round_vertical.iter().enumerate() {
+                let px = resolve_clip_len_px(&clip_len_group(len, ctx)?, h)?;
+                vertical[i] = px.max(0.0);
+            }
+        } else {
+            for (i, len) in row.round_horizontal.iter().enumerate() {
+                let px = resolve_clip_len_px(&clip_len_group(len, ctx)?, h)?;
+                vertical[i] = px.max(0.0);
+            }
+        }
+        let inner_w = (w - left - right).max(0.0);
+        let inner_h = (h - top - bottom).max(0.0);
+        round_clip_radii(&mut horizontal, &mut vertical, inner_w, inner_h);
+    }
+    let rect = [x + left, y + top, w - left - right, h - top - bottom];
+    if !rect.iter().all(|v| v.is_finite()) {
+        return Err(RowResolveError::Protocol("clip-shape-invalid"));
+    }
+    if rect[2] < 0.0 || rect[3] < 0.0 {
+        return Ok(empty_clip_shape());
+    }
+    round_clip_radii(&mut horizontal, &mut vertical, rect[2], rect[3]);
+    Ok(ResolvedClipShape::Inset {
+        rect: [
+            clean_zero(rect[0]),
+            clean_zero(rect[1]),
+            clean_zero(rect[2]),
+            clean_zero(rect[3]),
+        ],
+        horizontal: horizontal.map(clean_zero),
+        vertical: vertical.map(clean_zero),
+    })
+}
+
+/// Validate staged per-node clip reference box rows (feature `abi-v8`):
+/// stride-aligned, row count 0 or `node_count`, kind <= 5, reserved words
+/// zero and every float word finite. Returns the protocol error code on
+/// failure.
+#[cfg(feature = "abi-v8")]
+pub fn validate_clip_refbox_rows(rows: &[u32], node_count: usize) -> Result<(), &'static str> {
+    if rows.len() % CLIP_REFBOX_STRIDE_U32 != 0 {
+        return Err("clip-refbox-row-count-invalid");
+    }
+    let row_count = rows.len() / CLIP_REFBOX_STRIDE_U32;
+    if row_count != 0 && row_count != node_count {
+        return Err("clip-refbox-row-count-invalid");
+    }
+    for row in rows.chunks_exact(CLIP_REFBOX_STRIDE_U32) {
+        if row[0] > CLIP_REFBOX_KIND_MAX || row[13] != 0 || row[14] != 0 || row[15] != 0 {
+            return Err("clip-refbox-invalid");
+        }
+        for word in &row[1..13] {
+            if !f32::from_bits(*word).is_finite() {
+                return Err("clip-refbox-invalid");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Resolve one staged per-node clip reference box row (feature `abi-v8`,
+/// stride `CLIP_REFBOX_STRIDE_U32`): `kind` 0 = none (returns `Ok(None)`,
+/// the caller keeps the row's stored `refBox`); 1 border-box / 2 padding-box
+/// / 3 content-box compute the effective reference box from the staged
+/// border box and border/padding insets (negative insets clamp to 0, matching
+/// JS `insetSide`; a non-positive computed extent fails closed as
+/// `clip-shape-invalid`); 4 fill-box / 5 stroke-box fail closed as
+/// unsupported feature 4. Malformed rows (unknown kind, non-zero reserved
+/// words, non-finite floats) fail closed as `clip-refbox-invalid`.
+#[cfg(feature = "abi-v8")]
+pub fn resolve_clip_refbox_words(words: &[u32]) -> Result<Option<[f64; 4]>, RowResolveError> {
+    if words.len() != CLIP_REFBOX_STRIDE_U32 {
+        return Err(RowResolveError::Protocol("clip-refbox-invalid"));
+    }
+    let kind = words[0];
+    if kind > CLIP_REFBOX_KIND_MAX {
+        return Err(RowResolveError::Protocol("clip-refbox-invalid"));
+    }
+    if words[13] != 0 || words[14] != 0 || words[15] != 0 {
+        return Err(RowResolveError::Protocol("clip-refbox-invalid"));
+    }
+    if kind == CLIP_REFBOX_KIND_NONE {
+        return Ok(None);
+    }
+    let mut values = [0.0f64; 12];
+    for (i, slot) in values.iter_mut().enumerate() {
+        let v = f32::from_bits(words[1 + i]) as f64;
+        if !v.is_finite() {
+            return Err(RowResolveError::Protocol("clip-refbox-invalid"));
+        }
+        *slot = v;
+    }
+    let [x, y, w, h, border_t, border_r, border_b, border_l, pad_t, pad_r, pad_b, pad_l] = values;
+    let inset = |v: f64| if v > 0.0 { v } else { 0.0 };
+    let (left, top, right, bottom) = match kind {
+        CLIP_REFBOX_KIND_BORDER_BOX => (0.0, 0.0, 0.0, 0.0),
+        CLIP_REFBOX_KIND_PADDING_BOX => (
+            inset(border_l),
+            inset(border_t),
+            inset(border_r),
+            inset(border_b),
+        ),
+        CLIP_REFBOX_KIND_CONTENT_BOX => (
+            inset(border_l) + inset(pad_l),
+            inset(border_t) + inset(pad_t),
+            inset(border_r) + inset(pad_r),
+            inset(border_b) + inset(pad_b),
+        ),
+        CLIP_REFBOX_KIND_FILL_BOX | CLIP_REFBOX_KIND_STROKE_BOX => {
+            return Err(RowResolveError::Unsupported)
+        }
+        _ => return Err(RowResolveError::Protocol("clip-refbox-invalid")),
+    };
+    let eff_x = x + left;
+    let eff_y = y + top;
+    let eff_w = w - left - right;
+    let eff_h = h - top - bottom;
+    if !(eff_x.is_finite() && eff_y.is_finite() && eff_w.is_finite() && eff_h.is_finite())
+        || !(eff_w > 0.0)
+        || !(eff_h > 0.0)
+    {
+        return Err(RowResolveError::Protocol("clip-shape-invalid"));
+    }
+    Ok(Some([eff_x, eff_y, eff_w, eff_h]))
 }
 
 /// `clipTableWidthTexelsForMaxPoints` from `src/air-render/shaders.mjs`:
