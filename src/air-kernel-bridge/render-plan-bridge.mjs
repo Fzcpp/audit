@@ -311,6 +311,10 @@ export const ITEM_OFF = Object.freeze({
   RADIUS_Y_PRESENT: 62,
   RADIUS_Y: 63,
   TEXTURE_REF_PRESENT: 67,
+  PSEUDO: 68,
+  PLACEHOLDER: 69,
+  TEXT_META: 70,
+  TEXT_META2: 71,
 });
 
 /** Batch output row field offsets (u32 words). */
@@ -858,6 +862,10 @@ export function decodeItemRows(itemWords) {
           color: slice4(row, ITEM_OFF.TEXT_STROKE_COLOR),
         }
         : null,
+      pseudo: row[ITEM_OFF.PSEUDO],
+      placeholder: row[ITEM_OFF.PLACEHOLDER],
+      textMeta: row[ITEM_OFF.TEXT_META],
+      textMeta2: row[ITEM_OFF.TEXT_META2],
     };
   }
   return out;
