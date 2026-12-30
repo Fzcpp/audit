@@ -468,6 +468,7 @@ import { createCanvasTexturePresenter } from '../air-canvas-host/texture-present
 import { createCompositePipeline } from '../air-composite/composite-pipeline.mjs';
 import { collectBackdropBlurItems, isBackdropBlurItem } from '../air-composite/backdrop-blur-pass.mjs';
 import { createAirInputBridge } from '../air-input/bridge.mjs';
+import { resolveStyleCoreSelectorParser } from '../air-style/style-core-adapter.mjs';
 import { createAir1RuntimeAssembly, normalizePrecompiledRulesOption as decodePrecompiledRuleTable } from '../air-assembly/assembly.mjs';
 import { setAnimKernelAdapter, getAnimKernelAdapter } from '../air-runtime/render-plan.mjs';
 import { normalizeSafeAreaInsetsInput } from '../viewport-env/safe-area.mjs';
@@ -6436,6 +6437,11 @@ export function createAirGameBoot(input = {}) {
     if (doc && typeof doc.setHitCoreProvider === 'function') {
       try { doc.setHitCoreProvider(null); } catch { /* best-effort */ }
     }
+    // M477: detach the selector-query core provider for the same reason; the
+    // live doc then falls back to the JS matcher oracle.
+    if (doc && typeof doc.setQueryCoreProvider === 'function') {
+      try { doc.setQueryCoreProvider(null); } catch { /* best-effort */ }
+    }
     // Unwind boot phase-timing wrappers first (outermost last installed) so
     // layoutFeedback / resolverEnvWrap / assembly restore in LIFO order.
     restorePhaseTimingHooks();
@@ -6733,6 +6739,15 @@ export function createAirGameBoot(input = {}) {
     // then, so document hit queries fail closed without a core.
     if (typeof doc.setHitCoreProvider === 'function') {
       try { doc.setHitCoreProvider(() => (boot && (boot.core || boot.unifiedCore)) || null); } catch { /* host document */ }
+    }
+    // M477: route document querySelector/querySelectorAll/matches/closest
+    // through the unified core selector-query adapter (CAP_STYLE_SELECTOR_QUERY)
+    // with the same lazy provider shape as the hit-test binding. The core
+    // loads later in init; the provider resolves boot.core per query and
+    // returns null before then (and for cores without the query exports), so
+    // the JS matcher oracle stays in effect.
+    if (typeof doc.setQueryCoreProvider === 'function') {
+      try { doc.setQueryCoreProvider(() => (boot && (boot.core || boot.unifiedCore)) || null); } catch { /* host document */ }
     }
     if (typeof doc.setFrameScheduler === 'function') {
       try { doc.setFrameScheduler(QUIET_DOC_DIRTY_SCHEDULER); } catch { /* host document keeps its scheduler */ }
@@ -7696,6 +7711,23 @@ export function createAirGameBoot(input = {}) {
       }
       checkDisposed('core-wasm');
     }
+    // M477: when the unified core advertises the selector-parse surface
+    // (dist-v5), build the kernel selector parser once and hand it to the
+    // assembly's JS StyleResolver after creation (below). Cores without the
+    // surface (dist-v3/v4) keep the JS oracle parseSelectorList fallback.
+    let styleSelectorParser = null;
+    if (resolvedCore !== null) {
+      try {
+        styleSelectorParser = resolveStyleCoreSelectorParser(resolvedCore);
+      } catch (err) {
+        styleSelectorParser = null;
+        pushError({
+          phase: 'style-selector-core',
+          message: errorMessage(err),
+          ...(err && err.code ? { code: err.code } : {}),
+        });
+      }
+    }
     // Layout kernel wasm (legacy standalone path only): explicit
     // bytes/module/instance/exports win; otherwise the standalone
     // `audit_layout_kernel.wasm` is fetched only for an explicit
@@ -8226,6 +8258,27 @@ export function createAirGameBoot(input = {}) {
       if (isAirWebBootError(err)) throw err;
       const code = err && err.code === 'AIR_ASSEMBLY_SHAPER_REQUIRED' ? CODES.SHAPER_REQUIRED : CODES.ASSEMBLY_FAILED;
       throw airWebBootError(code, `air-web-boot: AIR1 runtime assembly creation failed: ${errorMessage(err)}`, { cause: err, assemblyCode: err && err.code ? err.code : null });
+    }
+    // M477: inject the kernel selector parser into the JS StyleResolver when
+    // the core exposes selector-parse. StyleResolver.setSelectorParser
+    // re-parses the installed rule set with the kernel parser; resolvers
+    // without the setter (kernel-mode view, stub) are left untouched and the
+    // JS oracle fallback stays in effect.
+    if (styleSelectorParser !== null) {
+      const selectorResolver = created && created.styleResolver && typeof created.styleResolver === 'object'
+        ? created.styleResolver
+        : null;
+      if (selectorResolver && typeof selectorResolver.setSelectorParser === 'function') {
+        try {
+          selectorResolver.setSelectorParser(styleSelectorParser);
+        } catch (err) {
+          pushError({
+            phase: 'style-selector',
+            message: errorMessage(err),
+            ...(err && err.code ? { code: err.code } : {}),
+          });
+        }
+      }
     }
     // M897: record the animation channel actually wired into the assembly so
     // diagnostics can prove @keyframes sampling is reachable on the boot path.

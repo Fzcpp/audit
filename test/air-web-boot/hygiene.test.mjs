@@ -113,6 +113,7 @@ test('air-web-boot sources stay browser-safe: zero node: imports, host globals, 
         || spec.startsWith('../air-canvas-host/')
         || spec.startsWith('../air-input/')
         || spec.startsWith('../air-assembly/')
+        || spec.startsWith('../air-style/')
         || spec.startsWith('../air-kernel-core/')
         || spec.startsWith('../air-audio/')
         || spec.startsWith('../air-composite/')
