@@ -43,16 +43,47 @@
  *     StyleRecord v2 rows and 8-word AnimNodeRow records.
  *
  * Output decoding:
- *   - `decodeRowOverrides(inputRow, outputRow, tables)` diffs an output row
- *     against its input row and returns the override object in the shape the
- *     production sampler returns (`opacity`, `transform`, colors,
- *     `borderWidths`/`borderWidth`, `borderStyle`, `radius`, `visibility`,
- *     `shadowRef`, `textShadowRef`), resolving transform/shadow refs through
- *     the decoded output UST1 tables; malformed output rows throw
- *     `MALFORMED_OUTPUT`;
+ *   - `decodeRowOverrides(inputRow, outputRow, tables, overrideMask?)` diffs
+ *     an output row against its input row and returns the override object in
+ *     the shape the production sampler returns (`opacity`, `transform`,
+ *     colors, `borderWidths`/`borderWidth`, `borderStyle`, `radius`,
+ *     `visibility`, `shadowRef`, `textShadowRef`), resolving transform/shadow
+ *     refs through the decoded output UST1 tables; malformed output rows
+ *     throw `MALFORMED_OUTPUT`. When an `ANM1` `overrideMask` is supplied
+ *     (number or `{ overrideMask }`), every set bit emits its override even
+ *     when the sampled value equals the static row (discrete overrides), and
+ *     row-diff changes are still unioned in;
  *   - `decodeSampleRowFields(row, tables)` decodes the full sampled paint
  *     fields (used by parity tests and the transition registry);
  *   - `decodeOutputSideTables(words)` decodes the output UST1 stream.
+ *
+ * Opt-in `anim-v2` extension (`SAMPLE_FLAG_CONTEXT = 4` ANC1 context input,
+ * `SAMPLE_FLAG_METADATA = 8` ANM1 metadata output; `crates/audit-anim-kernel`
+ * Cargo feature `anim-v2`, core `ABI.md`):
+ *   - the adapter feature-probes the bound core on a fresh session with
+ *     `air_anim_sample(handle, 0, 0, 0, 0, 0, 8)`: an `anim-v2` core accepts
+ *     the flag and returns `SIDE_TABLES_NOT_SET` (3), a default core rejects
+ *     it with `INVALID_ARGUMENT` (2). The result is cached on the adapter as
+ *     `animV2Supported` / `animV2ProbeStatus` (also `report()` and
+ *     `probeAnimV2Support(source)`);
+ *   - `encodeAnimContextTable(context, nodeRows)` builds the 16-word ANC1
+ *     header (magic `0x31434E41`, version 1, nodeCount, contextFlags bit0
+ *     viewport / bit1 rootFontSize / bit2 startMs / bit3 pauseElapsed,
+ *     pauseEntryCount, f64 viewport width/height, rootFontSize, startMs) +
+ *     AnimNodeRows + sorted 8-word pause entries (`{ nodeRow, recordIndex,
+ *     elapsedMs }`, strictly ascending by `(nodeRow, recordIndex)`), with
+ *     fail-closed validation mirroring `extension.rs::parse_context_table`;
+ *   - `sample({ context, metadata })` / flags bits 2/3 stage the ANC1 table as
+ *     the node table and decode the ANM1 block appended after the sampled
+ *     rows (`styles_ptr + styles_count * 128` words, including the empty-tree
+ *     header case) into `result.metadata` (`{ totals, nodes, tracks }`);
+ *   - on a core without `anim-v2` the supported flags mask stays `0x3`
+ *     (bits 2/3 raise `INVALID_FLAGS` with `animV2Supported: false`), and
+ *     explicit `context` / `metadata: true` requests raise the typed
+ *     `ANIM_V2_UNAVAILABLE` error (fail-closed);
+ *   - `decodeAnimMetadataBlock(words, { expectedNodeCount? })` validates and
+ *     decodes an ANM1 block (header totals, per-node 12-word records, active
+ *     track records with easing/from/to values) fail-closed.
  *
  * `createAnimTransitionRegistry(options)` returns an adapter-backed
  * transition registry with the production registry surface (`advance`,
@@ -60,9 +91,13 @@
  * kernel session holds the persistent registry, the static computed paint is
  * packed into a synthetic StyleRecord v2 row, transition records are packed
  * into a UST1 `animations` row, and `air_anim_sample` (flags bit1) produces
- * the interpolated row. The kernel ABI does not expose started/retargeted/
- * settled counters, so `advance()` reports `trackCount` (active override
- * kinds) and `runningCount` and zeroes for those three counters.
+ * the interpolated row. When the bound core supports `anim-v2`, `advance()`
+ * samples with flags `2 | 8` (transitions + metadata) and reports the real
+ * ANM1 counters (`startedCount`/`retargetedCount`/`settledCount`/
+ * `trackCount`/`runningCount`), per-node override masks (discrete overrides)
+ * and `inspect().tracks`; on a default (anim-v1) core it falls back to flags
+ * `2`, derives `trackCount` from the sampled override fields, and reports
+ * zeroes for the three transition counters and `tracks: []`.
  *
  * Pure JS + WebAssembly only: no host module imports, no host globals, no
  * dynamic code generation, LF endings. Safe for Node, browser and WeChat
@@ -138,6 +173,82 @@ export const ANIM_KERNEL_REQUIRED_EXPORTS = CORE_NAMESPACE_EXPORTS_V3.anim;
 export const ANIM_KERNEL_STYLE_STRIDE_WORDS = STYLE_RECORD_V2_STRIDE_WORDS;
 export const ANIM_KERNEL_NODE_STRIDE_WORDS = 8;
 
+/** `air_anim_sample` flag bits (base 0..1; bits 2/3 are the opt-in anim-v2 extension). */
+export const ANIM_KERNEL_SAMPLE_FLAGS = Object.freeze({
+  ANIMATIONS: 1 << 0,
+  TRANSITIONS: 1 << 1,
+  CONTEXT: 1 << 2,
+  METADATA: 1 << 3,
+});
+export const ANIM_KERNEL_SAMPLE_FLAGS_BASE = 0x3;
+export const ANIM_KERNEL_SAMPLE_FLAGS_ANIM_V2 = 0xf;
+export const ANIM_KERNEL_ANIM_V2_PROBE_FLAGS = ANIM_KERNEL_SAMPLE_FLAGS.METADATA;
+
+/** `ANC1` context input block (SAMPLE_FLAG_CONTEXT), mirroring extension.rs. */
+export const ANIM_KERNEL_CONTEXT = Object.freeze({
+  MAGIC: 0x31434e41,
+  VERSION: 1,
+  HEADER_WORDS: 16,
+  FLAG_VIEWPORT: 1 << 0,
+  FLAG_ROOT_FONT_SIZE: 1 << 1,
+  FLAG_START_MS: 1 << 2,
+  FLAG_PAUSE_ELAPSED: 1 << 3,
+  FLAGS_KNOWN: 0xf,
+  PAUSE_ENTRY_WORDS: 8,
+  DEFAULT_ROOT_FONT_SIZE: 16,
+});
+
+/** `ANM1` metadata output block (SAMPLE_FLAG_METADATA), mirroring extension.rs. */
+export const ANIM_KERNEL_METADATA = Object.freeze({
+  MAGIC: 0x314d4e41,
+  VERSION: 1,
+  HEADER_WORDS: 16,
+  NODE_RECORD_WORDS: 12,
+  TRACK_RECORD_PREFIX_WORDS: 16,
+  TRACK_KIND_COUNT: 10,
+});
+
+/** `ANM1` per-node overrideMask bits (and the row-diff override kinds they cover). */
+export const ANIM_KERNEL_OVERRIDE_BITS = Object.freeze({
+  OPACITY: 1 << 0,
+  TRANSFORM: 1 << 1,
+  COLOR: 1 << 2,
+  BG_COLOR: 1 << 3,
+  BORDER_COLOR: 1 << 4,
+  BORDER_WIDTH: 1 << 5,
+  BORDER_STYLE: 1 << 6,
+  RADIUS: 1 << 7,
+  VISIBILITY: 1 << 8,
+  SHADOW: 1 << 9,
+  TEXT_SHADOW: 1 << 10,
+});
+export const ANIM_KERNEL_OVERRIDE_MASK_KNOWN = 0x7ff;
+export const ANIM_KERNEL_TRANSITION_MASK_KNOWN = 0x3ff;
+
+/** Transition override kinds in `TransKind::index()` order. */
+export const ANIM_KERNEL_TRANSITION_KINDS = Object.freeze([
+  'opacity', 'transform', 'color', 'bgColor', 'borderColor', 'borderWidth', 'borderStyle', 'radius', 'visibility', 'shadow',
+]);
+
+const ANIM_KERNEL_EASING_KEYWORDS = Object.freeze({
+  1: 'linear',
+  2: 'ease',
+  3: 'ease-in',
+  4: 'ease-out',
+  5: 'ease-in-out',
+  6: 'step-start',
+  7: 'step-end',
+});
+
+const ANIM_KERNEL_STEPS_POSITIONS = Object.freeze({
+  1: 'jump-start',
+  2: 'jump-end',
+  3: 'jump-none',
+  4: 'jump-both',
+  5: 'start',
+  6: 'end',
+});
+
 /** Status codes returned by the `air_anim_*` exports (mirror ABI.md). */
 export const ANIM_KERNEL_STATUS = Object.freeze({
   OK: 0,
@@ -192,6 +303,8 @@ export const ANIM_KERNEL_ERROR = Object.freeze({
   SIDE_TABLES_NOT_SET: 'ANIM_KERNEL_ADAPTER_SIDE_TABLES_NOT_SET',
   INTERNAL_ERROR: 'ANIM_KERNEL_ADAPTER_INTERNAL_ERROR',
   CORE_REQUIRED: 'ANIM_KERNEL_ADAPTER_CORE_REQUIRED',
+  ANIM_V2_UNAVAILABLE: 'ANIM_KERNEL_ADAPTER_ANIM_V2_UNAVAILABLE',
+  INVALID_CONTEXT: 'ANIM_KERNEL_ADAPTER_INVALID_CONTEXT',
 });
 
 const FLATTENED_DETAIL_KEYS = Object.freeze([
@@ -258,6 +371,24 @@ function f32Bits(value) {
 function f32Value(bits) {
   U32_SCRATCH[0] = bits >>> 0;
   return F32_SCRATCH[0];
+}
+
+const F64_SCRATCH = new DataView(new ArrayBuffer(8));
+
+function pushF64Words(out, index, value) {
+  F64_SCRATCH.setFloat64(0, value, true);
+  out[index] = F64_SCRATCH.getUint32(0, true) >>> 0;
+  out[index + 1] = F64_SCRATCH.getUint32(4, true) >>> 0;
+}
+
+function f64FromWords(words, index) {
+  F64_SCRATCH.setUint32(0, words[index] >>> 0, true);
+  F64_SCRATCH.setUint32(4, words[index + 1] >>> 0, true);
+  return F64_SCRATCH.getFloat64(0, true);
+}
+
+function cleanZero(value) {
+  return value === 0 ? 0 : value;
 }
 
 function clamp01(value) {
@@ -327,6 +458,22 @@ function invalidInputError(message, details = {}) {
   return adapterError(
     `anim-kernel: ${message}`,
     ANIM_KERNEL_ERROR.INVALID_INPUT,
+    { namespace: ANIM_KERNEL_NAMESPACE, ...details },
+  );
+}
+
+function invalidContextError(message, details = {}) {
+  return adapterError(
+    `anim-kernel: invalid anim-v2 context: ${message}`,
+    ANIM_KERNEL_ERROR.INVALID_CONTEXT,
+    { namespace: ANIM_KERNEL_NAMESPACE, ...details },
+  );
+}
+
+function metadataFail(message, details = {}) {
+  return adapterError(
+    `anim-kernel: malformed ANM1 metadata: ${message}`,
+    ANIM_KERNEL_ERROR.MALFORMED_OUTPUT,
     { namespace: ANIM_KERNEL_NAMESPACE, ...details },
   );
 }
@@ -1313,6 +1460,578 @@ export function packNodeRows(nodes) {
 }
 
 // ---------------------------------------------------------------------------
+// anim-v2: ANC1 context input / ANM1 metadata output
+// ---------------------------------------------------------------------------
+
+function contextNumber(obj, key, fallback, label) {
+  const raw = readProp(obj, key).value;
+  if (raw === undefined || raw === null) return fallback;
+  const n = Number(raw);
+  if (!Number.isFinite(n)) {
+    throw invalidContextError(`${label} must be a finite number, got ${describeValue(raw)}`, { label });
+  }
+  return n;
+}
+
+/**
+ * Encode the `ANC1` context node table (`SAMPLE_FLAG_CONTEXT`, bit 2): the
+ * 16-word header, the 8-word AnimNodeRows, and the trailing 8-word pause
+ * entries. `context` fields:
+ *   - `viewport` `{ width, height }` (or `viewportWidth` / `viewportHeight`),
+ *     finite and non-negative, default `0, 0`;
+ *   - `rootFontSize`, finite and non-negative, default `16`;
+ *   - `startMs`, finite, default `0`;
+ *   - `pauseElapsed` array of `{ nodeRow | nodeRowIndex, recordIndex,
+ *     elapsedMs }` sorted strictly ascending by `(nodeRow, recordIndex)` with
+ *     `nodeRow < nodeRows.length`;
+ *   - optional `contextFlags` / `flags` explicit presence mask (0..15); when
+ *     omitted the presence bits derive from non-default values exactly like
+ *     `extension.rs::encode_context_table`. Non-default values whose flag bit
+ *     is clear are rejected fail-closed.
+ * `nodeRows` accepts the same shapes as `packNodeRows` (descriptor array or
+ * flat u32 words).
+ */
+export function encodeAnimContextTable(contextInput, nodeRows) {
+  const nodeWords = packNodeRows(nodeRows);
+  const nodeCount = nodeWords.length / ANIM_KERNEL_NODE_STRIDE_WORDS;
+  const context = contextInput === undefined || contextInput === null ? {} : contextInput;
+  if (!isObjectLike(context) || Array.isArray(context)) {
+    throw invalidContextError(`context must be an object, got ${describeValue(contextInput)}`);
+  }
+  let viewportWidth = 0;
+  let viewportHeight = 0;
+  const viewportRaw = readProp(context, 'viewport').value;
+  if (viewportRaw !== undefined && viewportRaw !== null) {
+    if (!isObjectLike(viewportRaw) || Array.isArray(viewportRaw)) {
+      throw invalidContextError(`context.viewport must be an object, got ${describeValue(viewportRaw)}`);
+    }
+    viewportWidth = contextNumber(viewportRaw, 'width', 0, 'viewport.width');
+    viewportHeight = contextNumber(viewportRaw, 'height', 0, 'viewport.height');
+  }
+  viewportWidth = contextNumber(context, 'viewportWidth', viewportWidth, 'viewportWidth');
+  viewportHeight = contextNumber(context, 'viewportHeight', viewportHeight, 'viewportHeight');
+  if (viewportWidth < 0 || viewportHeight < 0) {
+    throw invalidContextError('viewport dimensions must be non-negative', { viewportWidth, viewportHeight });
+  }
+  viewportWidth = cleanZero(viewportWidth);
+  viewportHeight = cleanZero(viewportHeight);
+  let rootFontSize = contextNumber(context, 'rootFontSize', ANIM_KERNEL_CONTEXT.DEFAULT_ROOT_FONT_SIZE, 'rootFontSize');
+  if (rootFontSize < 0) {
+    throw invalidContextError('rootFontSize must be non-negative', { rootFontSize });
+  }
+  rootFontSize = cleanZero(rootFontSize);
+  const startMs = cleanZero(contextNumber(context, 'startMs', 0, 'startMs'));
+  const pauseRaw = readProp(context, 'pauseElapsed').value;
+  const pauseEntries = [];
+  if (pauseRaw !== undefined && pauseRaw !== null) {
+    if (!Array.isArray(pauseRaw)) {
+      throw invalidContextError(`pauseElapsed must be an array, got ${describeValue(pauseRaw)}`);
+    }
+    let previous = null;
+    for (let i = 0; i < pauseRaw.length; i += 1) {
+      const entry = pauseRaw[i];
+      if (!isObjectLike(entry) || Array.isArray(entry)) {
+        throw invalidContextError(`pause entry ${i} must be an object`, { index: i });
+      }
+      const nodeRowRaw = readProp(entry, 'nodeRow').value;
+      const nodeRowValue = nodeRowRaw === undefined || nodeRowRaw === null
+        ? readProp(entry, 'nodeRowIndex').value
+        : nodeRowRaw;
+      const nodeRow = Number(nodeRowValue);
+      if (!Number.isInteger(nodeRow) || nodeRow < 0 || nodeRow > MAX_U32) {
+        throw invalidContextError(`pause entry ${i} nodeRow must be a u32 integer, got ${describeValue(nodeRowValue)}`, { index: i });
+      }
+      if (nodeRow >= nodeCount) {
+        throw invalidContextError(
+          `pause entry ${i} nodeRow ${nodeRow} is out of range (nodeCount ${nodeCount})`,
+          { index: i, nodeRow, expected: nodeCount },
+        );
+      }
+      const recordIndexRaw = readProp(entry, 'recordIndex').value;
+      const recordIndex = Number(recordIndexRaw);
+      if (!Number.isInteger(recordIndex) || recordIndex < 0 || recordIndex > MAX_U32) {
+        throw invalidContextError(`pause entry ${i} recordIndex must be a u32 integer, got ${describeValue(recordIndexRaw)}`, { index: i });
+      }
+      const elapsedRaw = readProp(entry, 'elapsedMs').value;
+      const elapsedMs = Number(elapsedRaw);
+      if (elapsedRaw === undefined || elapsedRaw === null || !Number.isFinite(elapsedMs)) {
+        throw invalidContextError(`pause entry ${i} elapsedMs must be a finite number, got ${describeValue(elapsedRaw)}`, { index: i });
+      }
+      if (previous !== null && (nodeRow < previous[0] || (nodeRow === previous[0] && recordIndex <= previous[1]))) {
+        throw invalidContextError(
+          'pause entries must be strictly ascending by (nodeRow, recordIndex) with no duplicates',
+          { index: i, nodeRow, recordIndex },
+        );
+      }
+      previous = [nodeRow, recordIndex];
+      pauseEntries.push({ nodeRow, recordIndex, elapsedMs: cleanZero(elapsedMs) });
+    }
+  }
+  const explicitRaw = OWN.call(context, 'contextFlags')
+    ? readProp(context, 'contextFlags').value
+    : readProp(context, 'flags').value;
+  let flags = 0;
+  if (explicitRaw !== undefined && explicitRaw !== null) {
+    const n = Number(explicitRaw);
+    if (!Number.isInteger(n) || n < 0 || (n & ~ANIM_KERNEL_CONTEXT.FLAGS_KNOWN) !== 0) {
+      throw invalidContextError(
+        `contextFlags must be within 0..${ANIM_KERNEL_CONTEXT.FLAGS_KNOWN}, got ${describeValue(explicitRaw)}`,
+      );
+    }
+    flags = n >>> 0;
+  } else {
+    if (viewportWidth !== 0 || viewportHeight !== 0) flags |= ANIM_KERNEL_CONTEXT.FLAG_VIEWPORT;
+    if (rootFontSize !== ANIM_KERNEL_CONTEXT.DEFAULT_ROOT_FONT_SIZE) flags |= ANIM_KERNEL_CONTEXT.FLAG_ROOT_FONT_SIZE;
+    if (startMs !== 0) flags |= ANIM_KERNEL_CONTEXT.FLAG_START_MS;
+    if (pauseEntries.length > 0) flags |= ANIM_KERNEL_CONTEXT.FLAG_PAUSE_ELAPSED;
+  }
+  if ((flags & ANIM_KERNEL_CONTEXT.FLAG_PAUSE_ELAPSED) === 0 && pauseEntries.length > 0) {
+    throw invalidContextError('pause entries require the pauseElapsed context flag (bit 3)');
+  }
+  if ((flags & ANIM_KERNEL_CONTEXT.FLAG_VIEWPORT) === 0 && (viewportWidth !== 0 || viewportHeight !== 0)) {
+    throw invalidContextError('non-zero viewport values require the viewport context flag (bit 0)', { viewportWidth, viewportHeight });
+  }
+  if ((flags & ANIM_KERNEL_CONTEXT.FLAG_ROOT_FONT_SIZE) === 0 && rootFontSize !== ANIM_KERNEL_CONTEXT.DEFAULT_ROOT_FONT_SIZE) {
+    throw invalidContextError('non-default rootFontSize requires the rootFontSize context flag (bit 1)', { rootFontSize });
+  }
+  if ((flags & ANIM_KERNEL_CONTEXT.FLAG_START_MS) === 0 && startMs !== 0) {
+    throw invalidContextError('non-zero startMs requires the startMs context flag (bit 2)', { startMs });
+  }
+  const total = ANIM_KERNEL_CONTEXT.HEADER_WORDS + nodeWords.length + pauseEntries.length * ANIM_KERNEL_CONTEXT.PAUSE_ENTRY_WORDS;
+  if (nodeCount > MAX_U32 || pauseEntries.length > MAX_U32 || total > MAX_U32) {
+    throw invalidContextError('context table exceeds u32 limits');
+  }
+  const out = new Uint32Array(total);
+  out[0] = ANIM_KERNEL_CONTEXT.MAGIC;
+  out[1] = ANIM_KERNEL_CONTEXT.VERSION;
+  out[2] = ANIM_KERNEL_CONTEXT.HEADER_WORDS;
+  out[3] = nodeCount;
+  out[4] = flags;
+  out[5] = pauseEntries.length;
+  out[6] = 0;
+  out[7] = 0;
+  pushF64Words(out, 8, viewportWidth);
+  pushF64Words(out, 10, viewportHeight);
+  pushF64Words(out, 12, rootFontSize);
+  pushF64Words(out, 14, startMs);
+  out.set(nodeWords, ANIM_KERNEL_CONTEXT.HEADER_WORDS);
+  let pos = ANIM_KERNEL_CONTEXT.HEADER_WORDS + nodeWords.length;
+  for (const entry of pauseEntries) {
+    out[pos] = entry.nodeRow;
+    out[pos + 1] = entry.recordIndex;
+    pushF64Words(out, pos + 2, entry.elapsedMs);
+    out[pos + 4] = 0;
+    out[pos + 5] = 0;
+    out[pos + 6] = 0;
+    out[pos + 7] = 0;
+    pos += ANIM_KERNEL_CONTEXT.PAUSE_ENTRY_WORDS;
+  }
+  return out;
+}
+
+function metadataWords(input) {
+  if (input instanceof Uint32Array) return input;
+  if (Array.isArray(input)) {
+    const out = new Uint32Array(input.length);
+    for (let i = 0; i < input.length; i += 1) {
+      const word = Number(input[i]);
+      if (!Number.isInteger(word) || word < 0 || word > MAX_U32) {
+        throw metadataFail(`word ${i} must be a u32 integer, got ${describeValue(input[i])}`, { index: i });
+      }
+      out[i] = word >>> 0;
+    }
+    return out;
+  }
+  if (input instanceof Uint8Array || input instanceof ArrayBuffer || ArrayBuffer.isView(input)) {
+    if (input.byteLength % 4 !== 0) {
+      throw metadataFail(`byte length ${input.byteLength} must be 4-byte aligned`);
+    }
+    return bytesToWordsLittleEndian(input, 'metadata words');
+  }
+  throw metadataFail(`expected a u32 word table, got ${describeValue(input)}`);
+}
+
+function decodeTrackEasing(words, pos) {
+  const kind = words[pos] >>> 0;
+  const keyword = words[pos + 1] >>> 0;
+  const bezierBits = [words[pos + 2] >>> 0, words[pos + 3] >>> 0, words[pos + 4] >>> 0, words[pos + 5] >>> 0];
+  const stepsCount = words[pos + 6] >>> 0;
+  const stepsPosition = words[pos + 7] >>> 0;
+  if (kind === 1) {
+    if (keyword < 1 || keyword > 7 || bezierBits.some((b) => b !== 0) || stepsCount !== 0 || stepsPosition !== 0) {
+      throw metadataFail('invalid keyword easing record', { pos });
+    }
+    return {
+      kind: 1,
+      keyword,
+      bezierX1: 0,
+      bezierY1: 0,
+      bezierX2: 0,
+      bezierY2: 0,
+      stepsCount: 0,
+      stepsPosition: 0,
+      timingFunction: ANIM_KERNEL_EASING_KEYWORDS[keyword],
+    };
+  }
+  if (kind === 2) {
+    const x1 = f32Value(bezierBits[0]);
+    const y1 = f32Value(bezierBits[1]);
+    const x2 = f32Value(bezierBits[2]);
+    const y2 = f32Value(bezierBits[3]);
+    if (![x1, y1, x2, y2].every(Number.isFinite)) throw metadataFail('non-finite cubic-bezier easing', { pos });
+    if (x1 < 0 || x1 > 1 || x2 < 0 || x2 > 1) throw metadataFail('cubic-bezier x control points must be in [0, 1]', { pos });
+    if (keyword !== 0 || stepsCount !== 0 || stepsPosition !== 0) throw metadataFail('invalid cubic-bezier easing record', { pos });
+    return {
+      kind: 2,
+      keyword: 0,
+      bezierX1: x1,
+      bezierY1: y1,
+      bezierX2: x2,
+      bezierY2: y2,
+      stepsCount: 0,
+      stepsPosition: 0,
+      timingFunction: `cubic-bezier(${x1}, ${y1}, ${x2}, ${y2})`,
+    };
+  }
+  if (kind === 3) {
+    if (keyword !== 0 || bezierBits.some((b) => b !== 0)) throw metadataFail('invalid steps easing record', { pos });
+    if (stepsCount < 1) throw metadataFail('steps easing count must be >= 1', { pos });
+    if (stepsPosition < 1 || stepsPosition > 6) throw metadataFail('steps easing position is invalid', { pos });
+    if (stepsPosition === 3 && stepsCount < 2) throw metadataFail('jump-none steps easing requires count >= 2', { pos });
+    return {
+      kind: 3,
+      keyword: 0,
+      bezierX1: 0,
+      bezierY1: 0,
+      bezierX2: 0,
+      bezierY2: 0,
+      stepsCount,
+      stepsPosition,
+      timingFunction: `steps(${stepsCount}, ${ANIM_KERNEL_STEPS_POSITIONS[stepsPosition]})`,
+    };
+  }
+  throw metadataFail(`unknown easing kind ${kind}`, { pos, kind });
+}
+
+function decodeTrackValue(kind, words, pos, end) {
+  if (kind === 0 || kind === 5) {
+    if (pos + 2 > end) throw metadataFail('truncated scalar track value', { pos });
+    const value = f64FromWords(words, pos);
+    if (!Number.isFinite(value)) throw metadataFail('non-finite scalar track value', { pos });
+    return { value, next: pos + 2 };
+  }
+  if (kind === 1) {
+    if (pos + 12 > end) throw metadataFail('truncated transform track value', { pos });
+    const value = [];
+    for (let i = 0; i < 6; i += 1) {
+      const v = f64FromWords(words, pos + i * 2);
+      if (!Number.isFinite(v)) throw metadataFail('non-finite transform track value', { pos });
+      value.push(v);
+    }
+    return { value, next: pos + 12 };
+  }
+  if (kind === 2 || kind === 3 || kind === 4) {
+    if (pos + 8 > end) throw metadataFail('truncated color track value', { pos });
+    const value = [];
+    for (let i = 0; i < 4; i += 1) {
+      const v = f64FromWords(words, pos + i * 2);
+      if (!Number.isFinite(v)) throw metadataFail('non-finite color track value', { pos });
+      value.push(v);
+    }
+    return { value, next: pos + 8 };
+  }
+  if (kind === 6 || kind === 8) {
+    if (pos + 1 > end) throw metadataFail('truncated discrete track value', { pos });
+    return { value: words[pos] >>> 0, next: pos + 1 };
+  }
+  if (kind === 7) {
+    if (pos + 8 > end) throw metadataFail('truncated radius track value', { pos });
+    const value = [];
+    for (let i = 0; i < 4; i += 1) {
+      const v = f64FromWords(words, pos + i * 2);
+      if (!Number.isFinite(v)) throw metadataFail('non-finite radius track value', { pos });
+      value.push(v);
+    }
+    return { value, next: pos + 8 };
+  }
+  if (kind === 9) {
+    if (pos + 1 > end) throw metadataFail('truncated shadow track value', { pos });
+    const layerCount = words[pos] >>> 0;
+    let cursor = pos + 1;
+    if (layerCount > Math.floor((end - cursor) / 17)) {
+      throw metadataFail('shadow track layer count exceeds record bounds', { pos, layerCount });
+    }
+    const layers = [];
+    for (let i = 0; i < layerCount; i += 1) {
+      const readNumber = (offset) => {
+        const v = f64FromWords(words, cursor + offset);
+        if (!Number.isFinite(v)) throw metadataFail('non-finite shadow track layer value', { pos });
+        return v;
+      };
+      const x = readNumber(0);
+      const y = readNumber(2);
+      const blur = readNumber(4);
+      const spread = readNumber(6);
+      const color = [readNumber(8), readNumber(10), readNumber(12), readNumber(14)];
+      const insetWord = words[cursor + 16] >>> 0;
+      if (insetWord !== 0 && insetWord !== 1) throw metadataFail('shadow track layer inset must be 0 or 1', { pos });
+      layers.push({ x, y, blur, spread, color, inset: insetWord === 1 });
+      cursor += 17;
+    }
+    return { value: layers, next: cursor };
+  }
+  throw metadataFail(`unknown track kind ${kind}`, { pos, kind });
+}
+
+function decodeTrackRecord(words, pos, end, nodeIndex) {
+  if (pos + ANIM_KERNEL_METADATA.TRACK_RECORD_PREFIX_WORDS > end) {
+    throw metadataFail('truncated track record prefix', { pos, nodeIndex });
+  }
+  const kind = words[pos] >>> 0;
+  if (kind >= ANIM_KERNEL_METADATA.TRACK_KIND_COUNT) {
+    throw metadataFail(`invalid track kind ${kind}`, { pos, nodeIndex, kind });
+  }
+  const recordWords = words[pos + 1] >>> 0;
+  if (recordWords < ANIM_KERNEL_METADATA.TRACK_RECORD_PREFIX_WORDS || pos + recordWords > end) {
+    throw metadataFail('track recordWords exceeds metadata block bounds', { pos, nodeIndex, recordWords });
+  }
+  const recordEnd = pos + recordWords;
+  const startTimeMs = f64FromWords(words, pos + 2);
+  const durationMs = f64FromWords(words, pos + 4);
+  const delayMs = f64FromWords(words, pos + 6);
+  if (![startTimeMs, durationMs, delayMs].every(Number.isFinite)) {
+    throw metadataFail('non-finite track timing', { pos, nodeIndex });
+  }
+  const easing = decodeTrackEasing(words, pos + 8);
+  const fromDecoded = decodeTrackValue(kind, words, pos + 16, recordEnd);
+  const toDecoded = decodeTrackValue(kind, words, fromDecoded.next, recordEnd);
+  if (toDecoded.next !== recordEnd) {
+    throw metadataFail(
+      'track recordWords does not match the decoded value sizes',
+      { pos, nodeIndex, recordWords, expected: toDecoded.next - pos },
+    );
+  }
+  return {
+    track: {
+      kind,
+      property: ANIM_KERNEL_TRANSITION_KINDS[kind],
+      from: fromDecoded.value,
+      to: toDecoded.value,
+      startTimeMs,
+      durationMs,
+      delayMs,
+      easing: {
+        kind: easing.kind,
+        keyword: easing.keyword,
+        bezierX1: easing.bezierX1,
+        bezierY1: easing.bezierY1,
+        bezierX2: easing.bezierX2,
+        bezierY2: easing.bezierY2,
+        stepsCount: easing.stepsCount,
+        stepsPosition: easing.stepsPosition,
+      },
+      timingFunction: easing.timingFunction,
+      recordWords,
+    },
+    next: recordEnd,
+  };
+}
+
+/**
+ * Decode + validate an `ANM1` metadata block (`SAMPLE_FLAG_METADATA`, bit 3;
+ * 16-word header + per-node 12-word records + active track records, mirroring
+ * `extension.rs::encode_metadata_block`). Fail-closed: bad magic/version/
+ * lengths/reserved words, non-sequential track offsets, unknown mask bits,
+ * malformed easing/track records or mismatched header totals throw
+ * `MALFORMED_OUTPUT`. Options: `{ expectedNodeCount }` cross-checks the
+ * header node count against the sampled row count.
+ */
+export function decodeAnimMetadataBlock(input, options = {}) {
+  const words = metadataWords(input);
+  const headerWords = ANIM_KERNEL_METADATA.HEADER_WORDS;
+  if (words.length < headerWords) {
+    throw metadataFail(`block length ${words.length} is shorter than the ${headerWords}-word header`, { actual: words.length });
+  }
+  if ((words[0] >>> 0) !== ANIM_KERNEL_METADATA.MAGIC) {
+    throw metadataFail(`magic 0x${(words[0] >>> 0).toString(16)} is not ANM1 (0x${ANIM_KERNEL_METADATA.MAGIC.toString(16)})`, { actual: words[0] >>> 0 });
+  }
+  if ((words[1] >>> 0) !== ANIM_KERNEL_METADATA.VERSION) {
+    throw metadataFail(`unsupported metadata version ${words[1] >>> 0}`, { actual: words[1] >>> 0 });
+  }
+  if ((words[2] >>> 0) !== headerWords) {
+    throw metadataFail(`headerWords ${words[2] >>> 0} must be ${headerWords}`, { actual: words[2] >>> 0 });
+  }
+  if ((words[4] >>> 0) !== ANIM_KERNEL_METADATA.NODE_RECORD_WORDS) {
+    throw metadataFail(`nodeRecordWords ${words[4] >>> 0} must be ${ANIM_KERNEL_METADATA.NODE_RECORD_WORDS}`, { actual: words[4] >>> 0 });
+  }
+  if ((words[12] >>> 0) !== 0) {
+    throw metadataFail(`metadataFlags 0x${(words[12] >>> 0).toString(16)} must be 0`, { actual: words[12] >>> 0 });
+  }
+  if ((words[14] >>> 0) !== 0 || (words[15] >>> 0) !== 0) {
+    throw metadataFail('reserved header words 14..15 must be 0');
+  }
+  const nodeCount = words[3] >>> 0;
+  const tracksOffsetWords = words[5] >>> 0;
+  const tracksWordCount = words[6] >>> 0;
+  const totalStartedCount = words[7] >>> 0;
+  const totalRetargetedCount = words[8] >>> 0;
+  const totalSettledCount = words[9] >>> 0;
+  const totalRunningCount = words[10] >>> 0;
+  const trackRecordCount = words[11] >>> 0;
+  const totalWords = words[13] >>> 0;
+  const expectedTotal = headerWords + nodeCount * ANIM_KERNEL_METADATA.NODE_RECORD_WORDS + tracksWordCount;
+  if (totalWords !== expectedTotal) {
+    throw metadataFail(
+      `totalWords ${totalWords} does not match 16 + nodeCount*12 + tracksWordCount (${expectedTotal})`,
+      { expected: expectedTotal, actual: totalWords },
+    );
+  }
+  if (words.length !== totalWords) {
+    throw metadataFail(`block length ${words.length} does not match totalWords ${totalWords}`, { expected: totalWords, actual: words.length });
+  }
+  const recordsEnd = headerWords + nodeCount * ANIM_KERNEL_METADATA.NODE_RECORD_WORDS;
+  if (tracksWordCount === 0) {
+    if (tracksOffsetWords !== 0) {
+      throw metadataFail(`tracksOffsetWords must be 0 when tracksWordCount is 0, got ${tracksOffsetWords}`, { actual: tracksOffsetWords });
+    }
+  } else if (tracksOffsetWords !== recordsEnd) {
+    throw metadataFail(`tracksOffsetWords ${tracksOffsetWords} must be ${recordsEnd}`, { expected: recordsEnd, actual: tracksOffsetWords });
+  }
+  const expectedNodeCount = options && options.expectedNodeCount !== undefined && options.expectedNodeCount !== null
+    ? Number(options.expectedNodeCount)
+    : null;
+  if (expectedNodeCount !== null && nodeCount !== expectedNodeCount) {
+    throw metadataFail(
+      `header nodeCount ${nodeCount} does not match sampled row count ${expectedNodeCount}`,
+      { expected: expectedNodeCount, actual: nodeCount },
+    );
+  }
+  const nodes = [];
+  const allTracks = [];
+  let trackCursor = tracksWordCount === 0 ? recordsEnd : tracksOffsetWords;
+  let sumStarted = 0;
+  let sumRetargeted = 0;
+  let sumSettled = 0;
+  let sumRunning = 0;
+  let sumTrackRecords = 0;
+  let sumTrackWords = 0;
+  for (let i = 0; i < nodeCount; i += 1) {
+    const base = headerWords + i * ANIM_KERNEL_METADATA.NODE_RECORD_WORDS;
+    const overrideMask = words[base] >>> 0;
+    if ((overrideMask & ~ANIM_KERNEL_OVERRIDE_MASK_KNOWN) !== 0) {
+      throw metadataFail(`node ${i} overrideMask 0x${overrideMask.toString(16)} has unknown bits`, { index: i, overrideMask });
+    }
+    const transitionMask = words[base + 1] >>> 0;
+    if ((transitionMask & ~ANIM_KERNEL_TRANSITION_MASK_KNOWN) !== 0) {
+      throw metadataFail(`node ${i} transitionMask 0x${transitionMask.toString(16)} has unknown bits`, { index: i, transitionMask });
+    }
+    const startedCount = words[base + 2] >>> 0;
+    const retargetedCount = words[base + 3] >>> 0;
+    const settledCount = words[base + 4] >>> 0;
+    const trackCount = words[base + 5] >>> 0;
+    const runningCount = words[base + 6] >>> 0;
+    const trackRecordOffset = words[base + 7] >>> 0;
+    const nodeTrackRecordCount = words[base + 8] >>> 0;
+    const nodeId = words[base + 9] | 0;
+    const pseudo = words[base + 10] >>> 0;
+    if (pseudo > 2) throw metadataFail(`node ${i} pseudo ${pseudo} is invalid`, { index: i, pseudo });
+    if ((words[base + 11] >>> 0) !== 0) throw metadataFail(`node ${i} reserved word must be 0`, { index: i });
+    if (runningCount > 1) throw metadataFail(`node ${i} runningCount ${runningCount} must be 0 or 1`, { index: i });
+    if (runningCount !== (trackCount > 0 ? 1 : 0)) {
+      throw metadataFail(`node ${i} runningCount ${runningCount} disagrees with trackCount ${trackCount}`, { index: i });
+    }
+    const tracks = [];
+    if (nodeTrackRecordCount === 0) {
+      if (trackRecordOffset !== 0) {
+        throw metadataFail(`node ${i} trackRecordOffset must be 0 when trackRecordCount is 0`, { index: i });
+      }
+    } else {
+      if (trackRecordOffset !== trackCursor) {
+        throw metadataFail(
+          `node ${i} trackRecordOffset ${trackRecordOffset} is not sequential (expected ${trackCursor})`,
+          { index: i, expected: trackCursor, actual: trackRecordOffset },
+        );
+      }
+      for (let j = 0; j < nodeTrackRecordCount; j += 1) {
+        const decoded = decodeTrackRecord(words, trackCursor, totalWords, i);
+        tracks.push(decoded.track);
+        allTracks.push(decoded.track);
+        trackCursor = decoded.next;
+        sumTrackWords = (sumTrackWords + decoded.track.recordWords) >>> 0;
+      }
+    }
+    if (tracks.length !== trackCount) {
+      throw metadataFail(`node ${i} trackCount ${trackCount} does not match ${tracks.length} encoded track(s)`, { index: i });
+    }
+    sumStarted = (sumStarted + startedCount) >>> 0;
+    sumRetargeted = (sumRetargeted + retargetedCount) >>> 0;
+    sumSettled = (sumSettled + settledCount) >>> 0;
+    sumRunning = (sumRunning + runningCount) >>> 0;
+    sumTrackRecords = (sumTrackRecords + nodeTrackRecordCount) >>> 0;
+    nodes.push({
+      nodeId,
+      pseudo,
+      overrideMask,
+      transitionMask,
+      startedCount,
+      retargetedCount,
+      settledCount,
+      trackCount,
+      runningCount,
+      trackRecordOffset,
+      trackRecordCount: nodeTrackRecordCount,
+      tracks,
+    });
+  }
+  if (trackCursor !== recordsEnd + tracksWordCount) {
+    throw metadataFail('track records do not consume tracksWordCount', { expected: recordsEnd + tracksWordCount, actual: trackCursor });
+  }
+  if (sumTrackWords !== tracksWordCount) {
+    throw metadataFail(`sum of track recordWords ${sumTrackWords} does not match tracksWordCount ${tracksWordCount}`);
+  }
+  if (sumTrackRecords !== trackRecordCount) {
+    throw metadataFail(`header trackRecordCount ${trackRecordCount} does not match per-node total ${sumTrackRecords}`);
+  }
+  if (sumStarted !== totalStartedCount) {
+    throw metadataFail(`header totalStartedCount ${totalStartedCount} does not match per-node total ${sumStarted}`);
+  }
+  if (sumRetargeted !== totalRetargetedCount) {
+    throw metadataFail(`header totalRetargetedCount ${totalRetargetedCount} does not match per-node total ${sumRetargeted}`);
+  }
+  if (sumSettled !== totalSettledCount) {
+    throw metadataFail(`header totalSettledCount ${totalSettledCount} does not match per-node total ${sumSettled}`);
+  }
+  if (sumRunning !== totalRunningCount) {
+    throw metadataFail(`header totalRunningCount ${totalRunningCount} does not match per-node total ${sumRunning}`);
+  }
+  return {
+    magic: ANIM_KERNEL_METADATA.MAGIC,
+    version: ANIM_KERNEL_METADATA.VERSION,
+    headerWords,
+    nodeCount,
+    nodeRecordWords: ANIM_KERNEL_METADATA.NODE_RECORD_WORDS,
+    tracksOffsetWords,
+    tracksWordCount,
+    totalStartedCount,
+    totalRetargetedCount,
+    totalSettledCount,
+    totalRunningCount,
+    trackRecordCount,
+    metadataFlags: 0,
+    totalWords,
+    totals: {
+      startedCount: totalStartedCount,
+      retargetedCount: totalRetargetedCount,
+      settledCount: totalSettledCount,
+      runningCount: totalRunningCount,
+      trackRecordCount,
+    },
+    nodes,
+    tracks: allTracks,
+  };
+}
+
+// ---------------------------------------------------------------------------
 // Output decoding
 // ---------------------------------------------------------------------------
 
@@ -1555,45 +2274,79 @@ export function decodeSampleRowFields(rowInput, tablesOrDoc) {
 /**
  * Diff an output row against its input row and return the override object in
  * the production sampler's shape (`{}` fields omitted), or `null` when no
- * sampled field changed.
+ * sampled field changed. An optional `overrideMask` (u32 within `0x7ff`, or
+ * `{ overrideMask }`) is the `ANM1` per-node mask of override kinds the
+ * kernel applied: every set bit emits its override even when the sampled
+ * value equals the static row (discrete overrides), and row-diff changes are
+ * still unioned in so a missing mask bit never drops a changed field.
  */
-export function decodeRowOverrides(inputRowInput, outputRowInput, tablesOrDoc) {
+export function decodeRowOverrides(inputRowInput, outputRowInput, tablesOrDoc, overrideMaskInput) {
   const inputRow = asRowWords(inputRowInput, 'input row');
   const outputRow = asRowWords(outputRowInput, 'output row');
   const tables = tablesView(tablesOrDoc);
   const overrides = {};
+  let maskRaw = overrideMaskInput;
+  if (isObjectLike(maskRaw) && !Array.isArray(maskRaw) && !ArrayBuffer.isView(maskRaw)) {
+    maskRaw = readProp(maskRaw, 'overrideMask').value;
+  }
+  let mask = null;
+  if (maskRaw !== undefined && maskRaw !== null) {
+    const n = Number(maskRaw);
+    if (!Number.isInteger(n) || n < 0 || (n & ~ANIM_KERNEL_OVERRIDE_MASK_KNOWN) !== 0) {
+      throw invalidInputError(
+        `overrideMask must be a u32 within 0x${ANIM_KERNEL_OVERRIDE_MASK_KNOWN.toString(16)}, got ${describeValue(overrideMaskInput)}`,
+      );
+    }
+    mask = n >>> 0;
+  }
+  const masked = (bit) => mask !== null && (mask & bit) !== 0;
 
   const inOpacityKind = inputRow[WORD_OPACITY_KIND] >>> 0;
   const outOpacityKind = outputRow[WORD_OPACITY_KIND] >>> 0;
-  if (inOpacityKind !== outOpacityKind || inputRow[WORD_OPACITY_VALUE] !== outputRow[WORD_OPACITY_VALUE]) {
+  if (masked(ANIM_KERNEL_OVERRIDE_BITS.OPACITY)
+    || inOpacityKind !== outOpacityKind || inputRow[WORD_OPACITY_VALUE] !== outputRow[WORD_OPACITY_VALUE]) {
     overrides.opacity = decodeOpacityWord(outOpacityKind, outputRow[WORD_OPACITY_VALUE], 'opacity');
   }
   const colorStart = WORD_COLOR_R;
-  for (let i = 0; i < 4; i += 1) {
-    if (inputRow[colorStart + i] !== outputRow[colorStart + i]) {
-      overrides.color = decodeColorWords(outputRow, colorStart, 'color');
-      break;
+  let colorChanged = masked(ANIM_KERNEL_OVERRIDE_BITS.COLOR);
+  if (!colorChanged) {
+    for (let i = 0; i < 4; i += 1) {
+      if (inputRow[colorStart + i] !== outputRow[colorStart + i]) {
+        colorChanged = true;
+        break;
+      }
     }
   }
+  if (colorChanged) overrides.color = decodeColorWords(outputRow, colorStart, 'color');
   const bgStart = WORD_BG_COLOR_R;
-  for (let i = 0; i < 4; i += 1) {
-    if (inputRow[bgStart + i] !== outputRow[bgStart + i]) {
-      overrides.bgColor = decodeColorWords(outputRow, bgStart, 'bgColor');
-      break;
+  let bgChanged = masked(ANIM_KERNEL_OVERRIDE_BITS.BG_COLOR);
+  if (!bgChanged) {
+    for (let i = 0; i < 4; i += 1) {
+      if (inputRow[bgStart + i] !== outputRow[bgStart + i]) {
+        bgChanged = true;
+        break;
+      }
     }
   }
+  if (bgChanged) overrides.bgColor = decodeColorWords(outputRow, bgStart, 'bgColor');
   const borderColorStart = WORD_BORDER_COLOR_R;
-  for (let i = 0; i < 4; i += 1) {
-    if (inputRow[borderColorStart + i] !== outputRow[borderColorStart + i]) {
-      overrides.borderColor = decodeColorWords(outputRow, borderColorStart, 'borderColor');
-      break;
+  let borderColorChanged = masked(ANIM_KERNEL_OVERRIDE_BITS.BORDER_COLOR);
+  if (!borderColorChanged) {
+    for (let i = 0; i < 4; i += 1) {
+      if (inputRow[borderColorStart + i] !== outputRow[borderColorStart + i]) {
+        borderColorChanged = true;
+        break;
+      }
     }
   }
-  let borderChanged = false;
-  for (let i = 0; i < 8; i += 1) {
-    if (inputRow[WORD_BORDER_TOP_WIDTH_UNIT + i] !== outputRow[WORD_BORDER_TOP_WIDTH_UNIT + i]) {
-      borderChanged = true;
-      break;
+  if (borderColorChanged) overrides.borderColor = decodeColorWords(outputRow, borderColorStart, 'borderColor');
+  let borderChanged = masked(ANIM_KERNEL_OVERRIDE_BITS.BORDER_WIDTH);
+  if (!borderChanged) {
+    for (let i = 0; i < 8; i += 1) {
+      if (inputRow[WORD_BORDER_TOP_WIDTH_UNIT + i] !== outputRow[WORD_BORDER_TOP_WIDTH_UNIT + i]) {
+        borderChanged = true;
+        break;
+      }
     }
   }
   if (borderChanged) {
@@ -1601,33 +2354,38 @@ export function decodeRowOverrides(inputRowInput, outputRowInput, tablesOrDoc) {
     overrides.borderWidths = borderWidths;
     overrides.borderWidth = Math.max(borderWidths[0], borderWidths[1], borderWidths[2], borderWidths[3]);
   }
-  if (inputRow[WORD_BORDER_STYLE] !== outputRow[WORD_BORDER_STYLE]) {
+  if (masked(ANIM_KERNEL_OVERRIDE_BITS.BORDER_STYLE)
+    || inputRow[WORD_BORDER_STYLE] !== outputRow[WORD_BORDER_STYLE]) {
     overrides.borderStyle = validateEnumOutput(outputRow[WORD_BORDER_STYLE] >>> 0, 3, 'borderStyle');
   }
-  let radiusChanged = false;
-  for (let i = 0; i < 4; i += 1) {
-    if (inputRow[WORD_RADIUS_TL + i] !== outputRow[WORD_RADIUS_TL + i]) {
-      radiusChanged = true;
-      break;
+  let radiusChanged = masked(ANIM_KERNEL_OVERRIDE_BITS.RADIUS);
+  if (!radiusChanged) {
+    for (let i = 0; i < 4; i += 1) {
+      if (inputRow[WORD_RADIUS_TL + i] !== outputRow[WORD_RADIUS_TL + i]) {
+        radiusChanged = true;
+        break;
+      }
     }
   }
-  if (radiusChanged) {
-    overrides.radius = decodeRadiusWords(outputRow, 'radius');
-  }
-  if (inputRow[WORD_VISIBILITY] !== outputRow[WORD_VISIBILITY]) {
+  if (radiusChanged) overrides.radius = decodeRadiusWords(outputRow, 'radius');
+  if (masked(ANIM_KERNEL_OVERRIDE_BITS.VISIBILITY)
+    || inputRow[WORD_VISIBILITY] !== outputRow[WORD_VISIBILITY]) {
     overrides.visibility = validateEnumOutput(outputRow[WORD_VISIBILITY] >>> 0, 2, 'visibility');
   }
   const inTransformRef = sideRefOf(inputRow[WORD_TRANSFORM_REF]);
   const outTransformRef = sideRefOf(outputRow[WORD_TRANSFORM_REF]);
-  if (inTransformRef !== outTransformRef) {
+  if (masked(ANIM_KERNEL_OVERRIDE_BITS.TRANSFORM) || inTransformRef !== outTransformRef) {
     overrides.transform = decodeTransformRow(tables, outTransformRef, 'transform');
   }
   const inShadowRef = sideRefOf(inputRow[WORD_SHADOW_REF]);
   const outShadowRef = sideRefOf(outputRow[WORD_SHADOW_REF]);
-  if (inShadowRef !== outShadowRef) {
+  const shadowBit = masked(ANIM_KERNEL_OVERRIDE_BITS.SHADOW);
+  const textShadowBit = masked(ANIM_KERNEL_OVERRIDE_BITS.TEXT_SHADOW);
+  const shadowRefChanged = inShadowRef !== outShadowRef;
+  if (shadowBit || textShadowBit || shadowRefChanged) {
     const layers = decodeShadowRowLayers(tables, outShadowRef, 'shadow');
-    overrides.shadowRef = layers.box;
-    overrides.textShadowRef = layers.text;
+    if (mask === null || shadowBit || shadowRefChanged) overrides.shadowRef = layers.box;
+    if (mask === null || textShadowBit || shadowRefChanged) overrides.textShadowRef = layers.text;
   }
   return Object.keys(overrides).length > 0 ? overrides : null;
 }
@@ -1653,8 +2411,9 @@ function checkRange(buffer, ptr, bytes, label) {
   }
 }
 
-function createSessionObject(binding) {
+function createSessionObject(binding, animV2Supported = false) {
   const { exports: exportsObj, memory, fns } = binding;
+  const supportedFlags = animV2Supported ? ANIM_KERNEL_SAMPLE_FLAGS_ANIM_V2 : ANIM_KERNEL_SAMPLE_FLAGS_BASE;
   const ensureOpen = () => {
     if (disposed) {
       throw adapterError('anim-kernel: session has been disposed', ANIM_KERNEL_ERROR.DISPOSED, { namespace: ANIM_KERNEL_NAMESPACE });
@@ -1715,6 +2474,12 @@ function createSessionObject(binding) {
     get handle() {
       return handle;
     },
+    get animV2Supported() {
+      return animV2Supported === true;
+    },
+    get supportedFlags() {
+      return supportedFlags;
+    },
     lastStatus() {
       return lastStatus;
     },
@@ -1751,16 +2516,57 @@ function createSessionObject(binding) {
         );
       }
       const rawFlags = readProp(input, 'flags').value;
-      const flags = rawFlags === undefined ? 3 : Number(rawFlags);
-      if (!Number.isInteger(flags) || flags < 0 || (flags & ~3) !== 0) {
+      const parsedFlags = rawFlags === undefined ? ANIM_KERNEL_SAMPLE_FLAGS_BASE : Number(rawFlags);
+      if (!Number.isInteger(parsedFlags) || parsedFlags < 0 || (parsedFlags & ~supportedFlags) !== 0) {
+        const flagsNum = Number(parsedFlags);
+        const flagsValue = Number.isFinite(flagsNum) ? flagsNum : undefined;
+        const wantsAnimV2Bits = Number.isInteger(flagsNum) && (flagsNum & (ANIM_KERNEL_SAMPLE_FLAGS.CONTEXT | ANIM_KERNEL_SAMPLE_FLAGS.METADATA)) !== 0;
         throw adapterError(
-          `anim-kernel: sample flags must be 0..3, got ${describeValue(rawFlags)}`,
+          `anim-kernel: sample flags must be within 0..0x${supportedFlags.toString(16)} (got ${describeValue(rawFlags)}${wantsAnimV2Bits && !animV2Supported ? '; anim-v2 is not enabled in this core' : ''})`,
           ANIM_KERNEL_ERROR.INVALID_FLAGS,
-          { namespace: ANIM_KERNEL_NAMESPACE },
+          {
+            namespace: ANIM_KERNEL_NAMESPACE,
+            flags: flagsValue,
+            supportedFlags,
+            animV2Supported: animV2Supported === true,
+            reason: wantsAnimV2Bits && !animV2Supported ? 'anim-v2-unavailable' : 'unknown-flag-bits',
+          },
         );
       }
+      const metadataRaw = readProp(input, 'metadata').value;
+      if (metadataRaw !== undefined && metadataRaw !== null && typeof metadataRaw !== 'boolean') {
+        throw invalidInputError('sample metadata option must be a boolean');
+      }
+      const metadataRequested = metadataRaw === true;
+      const contextRaw = readProp(input, 'context').value;
+      const contextProvided = contextRaw !== undefined && contextRaw !== null;
+      if (contextProvided && (!isObjectLike(contextRaw) || Array.isArray(contextRaw))) {
+        throw invalidContextError(`sample context must be an object, got ${describeValue(contextRaw)}`);
+      }
+      if ((contextProvided || metadataRequested) && !animV2Supported) {
+        throw adapterError(
+          `anim-kernel: anim-v2 is unavailable on this core (${contextProvided ? 'context' : ''}${contextProvided && metadataRequested ? ' + ' : ''}${metadataRequested ? 'metadata' : ''} requested; probe status ${ANIM_KERNEL_STATUS.INVALID_ARGUMENT})`,
+          ANIM_KERNEL_ERROR.ANIM_V2_UNAVAILABLE,
+          {
+            namespace: ANIM_KERNEL_NAMESPACE,
+            animV2Supported: false,
+            probeStatus: ANIM_KERNEL_STATUS.INVALID_ARGUMENT,
+            contextRequested: contextProvided,
+            metadataRequested,
+          },
+        );
+      }
+      let flags = parsedFlags;
+      if (contextProvided) flags |= ANIM_KERNEL_SAMPLE_FLAGS.CONTEXT;
+      if (metadataRequested) flags |= ANIM_KERNEL_SAMPLE_FLAGS.METADATA;
       const styleWords = packStyleRows(readProp(input, 'styleRows').value);
-      const nodeWords = packNodeRows(readProp(input, 'nodeRows').value);
+      const packedNodeRows = packNodeRows(readProp(input, 'nodeRows').value);
+      const expectedRows = packedNodeRows.length / ANIM_KERNEL_NODE_STRIDE_WORDS;
+      const wantsContext = (flags & ANIM_KERNEL_SAMPLE_FLAGS.CONTEXT) !== 0;
+      const wantsMetadata = (flags & ANIM_KERNEL_SAMPLE_FLAGS.METADATA) !== 0;
+      const nodeWords = wantsContext
+        ? encodeAnimContextTable(contextProvided ? contextRaw : {}, packedNodeRows)
+        : packedNodeRows;
       const styleBytes = styleWords.length * 4;
       const nodeBytes = nodeWords.length * 4;
       const totalBytes = styleBytes + nodeBytes;
@@ -1792,9 +2598,8 @@ function createSessionObject(binding) {
         'sample',
       );
       lastStatus = status;
-      if (status !== 0) throw statusError('sample', status);
+      if (status !== 0) throw statusError('sample', status, { flags });
 
-      const expectedRows = nodeWords.length / ANIM_KERNEL_NODE_STRIDE_WORDS;
       const count = callExportFn(fns.stylesCount, exportsObj, [handle], 'air_anim_styles_count', 'read output');
       if (count !== expectedRows) {
         throw adapterError(
@@ -1804,22 +2609,49 @@ function createSessionObject(binding) {
         );
       }
       let rows = [];
-      if (count > 0) {
+      let metadata = null;
+      if (count > 0 || wantsMetadata) {
         const stylesPtrOut = callExportFn(fns.stylesPtr, exportsObj, [handle], 'air_anim_styles_ptr', 'read output');
         if (stylesPtrOut === 0) {
           throw adapterError(
-            'anim-kernel: malformed output: air_anim_styles_ptr returned 0 for a non-empty row table',
+            `anim-kernel: malformed output: air_anim_styles_ptr returned 0 for ${count > 0 ? 'a non-empty row table' : 'a metadata block'}`,
             ANIM_KERNEL_ERROR.MALFORMED_OUTPUT,
             { namespace: ANIM_KERNEL_NAMESPACE },
           );
         }
         const buffer = requireMemory();
-        const wordCount = count * STYLE_RECORD_V2_STRIDE_WORDS;
-        checkRange(buffer, stylesPtrOut, wordCount * 4, 'air_anim_styles_ptr');
-        const flat = new Uint32Array(buffer, stylesPtrOut, wordCount).slice();
-        rows = [];
-        for (let i = 0; i < count; i += 1) {
-          rows.push(flat.slice(i * STYLE_RECORD_V2_STRIDE_WORDS, (i + 1) * STYLE_RECORD_V2_STRIDE_WORDS));
+        const rowWordCount = count * STYLE_RECORD_V2_STRIDE_WORDS;
+        if (count > 0) {
+          checkRange(buffer, stylesPtrOut, rowWordCount * 4, 'air_anim_styles_ptr');
+          const flat = new Uint32Array(buffer, stylesPtrOut, rowWordCount).slice();
+          rows = [];
+          for (let i = 0; i < count; i += 1) {
+            rows.push(flat.slice(i * STYLE_RECORD_V2_STRIDE_WORDS, (i + 1) * STYLE_RECORD_V2_STRIDE_WORDS));
+          }
+        }
+        if (wantsMetadata) {
+          const metaPtr = stylesPtrOut + rowWordCount * 4;
+          checkRange(buffer, metaPtr, ANIM_KERNEL_METADATA.HEADER_WORDS * 4, 'air_anim_styles_ptr metadata header');
+          const headerView = new Uint32Array(buffer, metaPtr, ANIM_KERNEL_METADATA.HEADER_WORDS).slice();
+          if (headerView[0] !== ANIM_KERNEL_METADATA.MAGIC) {
+            throw metadataFail(`magic 0x${(headerView[0] >>> 0).toString(16)} is not ANM1 after the sampled rows`);
+          }
+          if (headerView[1] !== ANIM_KERNEL_METADATA.VERSION) {
+            throw metadataFail(`unsupported metadata version ${headerView[1] >>> 0} after the sampled rows`);
+          }
+          if (headerView[2] !== ANIM_KERNEL_METADATA.HEADER_WORDS) {
+            throw metadataFail(`headerWords ${headerView[2] >>> 0} must be ${ANIM_KERNEL_METADATA.HEADER_WORDS}`);
+          }
+          if (headerView[3] !== count) {
+            throw metadataFail(`header nodeCount ${headerView[3] >>> 0} does not match sampled row count ${count}`);
+          }
+          const totalWords = headerView[13] >>> 0;
+          if (totalWords < ANIM_KERNEL_METADATA.HEADER_WORDS) {
+            throw metadataFail(`totalWords ${totalWords} is smaller than the 16-word header`);
+          }
+          checkRange(buffer, metaPtr, totalWords * 4, 'air_anim_styles_ptr metadata');
+          const metaWords = new Uint32Array(buffer, metaPtr, totalWords).slice();
+          metadata = decodeAnimMetadataBlock(metaWords, { expectedNodeCount: count });
         }
       }
       const sideCount = callExportFn(fns.sideTablesWordCount, exportsObj, [handle], 'air_anim_side_tables_word_count', 'read output');
@@ -1853,6 +2685,7 @@ function createSessionObject(binding) {
         rows,
         sideTablesWords: sideWords,
         sideTables,
+        metadata,
         lastStatus: last,
       };
     },
@@ -1878,8 +2711,68 @@ export function isAnimKernelAdapter(value) {
   return isObjectLike(value) && ANIM_KERNEL_ADAPTERS.has(value);
 }
 
+function runAnimV2Probe(binding) {
+  const { exports: exportsObj, fns } = binding;
+  const handle = callExportFn(fns.sessionNew, exportsObj, [], 'air_anim_session_new', 'probe anim-v2');
+  if (handle === 0) {
+    throw adapterError(
+      'anim-kernel: air_anim_session_new() returned 0 while probing anim-v2 support (session allocation failed)',
+      ANIM_KERNEL_ERROR.SESSION_ALLOC_FAILED,
+      { namespace: ANIM_KERNEL_NAMESPACE, exportName: 'air_anim_session_new' },
+    );
+  }
+  let status;
+  try {
+    status = callExportFn(
+      fns.sample,
+      exportsObj,
+      [handle, 0, 0, 0, 0, 0, ANIM_KERNEL_ANIM_V2_PROBE_FLAGS],
+      'air_anim_sample',
+      'probe anim-v2',
+    );
+  } finally {
+    try {
+      callExportFn(fns.sessionFree, exportsObj, [handle], 'air_anim_session_free', 'probe anim-v2');
+    } catch {
+      // best-effort release of the probe session
+    }
+  }
+  if (status === ANIM_KERNEL_STATUS.SIDE_TABLES_NOT_SET) {
+    return Object.freeze({ supported: true, status, flags: ANIM_KERNEL_ANIM_V2_PROBE_FLAGS });
+  }
+  if (status === ANIM_KERNEL_STATUS.INVALID_ARGUMENT) {
+    return Object.freeze({ supported: false, status, flags: ANIM_KERNEL_ANIM_V2_PROBE_FLAGS });
+  }
+  throw adapterError(
+    `anim-kernel: anim-v2 probe air_anim_sample(flags=${ANIM_KERNEL_ANIM_V2_PROBE_FLAGS}) returned unexpected status ${status} (expected 3 accepted or 2 rejected)`,
+    ANIM_KERNEL_ERROR.MALFORMED_OUTPUT,
+    { namespace: ANIM_KERNEL_NAMESPACE, exportName: 'air_anim_sample', operation: 'probe anim-v2', status },
+  );
+}
+
+/**
+ * Feature-probe a unified-core source (or adapter) for the opt-in `anim-v2`
+ * extension: runs `air_anim_sample(handle, 0, 0, 0, 0, 0, 8)` on a fresh
+ * session (no side tables) where an `anim-v2` core returns status 3
+ * (`SIDE_TABLES_NOT_SET`, flags accepted) and a default core returns status 2
+ * (`INVALID_ARGUMENT`, flags rejected). Returns `{ supported, status, flags }`.
+ */
+export function probeAnimV2Support(options) {
+  const adapter = resolveAnimKernelAdapter(options);
+  if (adapter === null) {
+    throw invalidSourceError('probeAnimV2Support requires a unified-core source');
+  }
+  return Object.freeze({
+    supported: adapter.animV2Supported === true,
+    status: adapter.animV2ProbeStatus,
+    flags: ANIM_KERNEL_ANIM_V2_PROBE_FLAGS,
+  });
+}
+
 function buildAdapter(binding) {
   const { memory } = binding;
+  const probe = runAnimV2Probe(binding);
+  const animV2Supported = probe.supported === true;
   const adapter = {
     schema: ANIM_KERNEL_ADAPTER_SCHEMA,
     namespace: ANIM_KERNEL_NAMESPACE,
@@ -1887,15 +2780,17 @@ function buildAdapter(binding) {
     coreAbiVersion: binding.coreAbiVersion,
     capabilityBit: ANIM_KERNEL_CAPABILITY,
     capabilities: binding.capabilities,
+    animV2Supported,
+    animV2ProbeStatus: probe.status,
     memory,
     createSession() {
-      return createSessionObject(binding);
+      return createSessionObject(binding, animV2Supported);
     },
     sampleOnce(input = {}) {
       if (!isObjectLike(input) || Array.isArray(input)) {
         throw invalidInputError('sampleOnce input must be an object');
       }
-      const session = createSessionObject(binding);
+      const session = createSessionObject(binding, animV2Supported);
       try {
         const ust1 = readProp(input, 'ust1').value;
         if (ust1 !== undefined && ust1 !== null) session.setSideTables(ust1);
@@ -1906,6 +2801,8 @@ function buildAdapter(binding) {
           styleRows: readProp(input, 'styleRows').value,
           nodeRows: readProp(input, 'nodeRows').value,
           flags: readProp(input, 'flags').value,
+          context: readProp(input, 'context').value,
+          metadata: readProp(input, 'metadata').value,
         });
       } finally {
         session.dispose();
@@ -1922,6 +2819,8 @@ function buildAdapter(binding) {
         coreAbiVersion: binding.coreAbiVersion,
         capabilities: binding.capabilities,
         capabilityBit: ANIM_KERNEL_CAPABILITY,
+        animV2Supported,
+        animV2ProbeStatus: probe.status,
         memoryByteLength: memory.buffer.byteLength,
       });
     },
@@ -2194,12 +3093,37 @@ function buildTransitionInputs(computedInput, transitionRecords) {
   return { row, tables, strings, signature };
 }
 
+function cloneTrackValue(value) {
+  if (Array.isArray(value)) {
+    return value.map((item) => (isObjectLike(item) && !Array.isArray(item)
+      ? { ...item, color: Array.isArray(item.color) ? item.color.slice() : item.color }
+      : item));
+  }
+  return value;
+}
+
+function cloneTrackSnapshot(track) {
+  return {
+    kind: track.kind,
+    property: track.property,
+    from: cloneTrackValue(track.from),
+    to: cloneTrackValue(track.to),
+    startTimeMs: track.startTimeMs,
+    durationMs: track.durationMs,
+    delayMs: track.delayMs,
+    easing: { ...track.easing },
+    timingFunction: track.timingFunction,
+    recordWords: track.recordWords,
+  };
+}
+
 function createTransitionEntryState(adapter) {
   return {
     session: adapter.createSession(),
     signature: null,
     decodedTables: null,
     computed: null,
+    tracks: [],
   };
 }
 
@@ -2304,15 +3228,31 @@ export function createAnimTransitionRegistry(options = {}) {
       entry.signature = signature;
       entry.decodedTables = { tables, strings };
     }
+    const animV2 = adapter.animV2Supported === true;
     const res = entry.session.sample({
       timeMs: nowMs,
       styleRows: [row],
       nodeRows: [{ nodeId: 1, styleRow: 0, pseudo: 0 }],
-      flags: 2,
+      flags: animV2
+        ? (ANIM_KERNEL_SAMPLE_FLAGS.TRANSITIONS | ANIM_KERNEL_SAMPLE_FLAGS.METADATA)
+        : ANIM_KERNEL_SAMPLE_FLAGS.TRANSITIONS,
     });
     entry.computed = cloneComputedSnapshot(computed);
+    let nodeMeta = null;
+    if (animV2) {
+      const metadata = res.metadata;
+      if (!metadata || !Array.isArray(metadata.nodes) || metadata.nodes.length !== 1
+        || metadata.nodes[0].nodeId !== 1 || metadata.nodes[0].pseudo !== 0) {
+        throw adapterError(
+          'anim-kernel: malformed output: ANM1 metadata missing or not for the sampled registry node (nodeId 1, pseudo 0)',
+          ANIM_KERNEL_ERROR.MALFORMED_OUTPUT,
+          { namespace: ANIM_KERNEL_NAMESPACE, operation: 'transition_registry' },
+        );
+      }
+      nodeMeta = metadata.nodes[0];
+    }
     const outTables = res.sideTables ? res.sideTables.tables : entry.decodedTables;
-    const rowOverrides = decodeRowOverrides(row, res.rows[0], outTables);
+    const rowOverrides = decodeRowOverrides(row, res.rows[0], outTables, nodeMeta ? nodeMeta.overrideMask : undefined);
     let overrides = null;
     if (rowOverrides) {
       overrides = {};
@@ -2330,6 +3270,18 @@ export function createAnimTransitionRegistry(options = {}) {
       }
       if (Object.keys(overrides).length === 0) overrides = null;
     }
+    if (nodeMeta) {
+      entry.tracks = nodeMeta.tracks.map(cloneTrackSnapshot);
+      return {
+        overrides,
+        runningCount: nodeMeta.runningCount,
+        trackCount: nodeMeta.trackCount,
+        startedCount: nodeMeta.startedCount,
+        retargetedCount: nodeMeta.retargetedCount,
+        settledCount: nodeMeta.settledCount,
+      };
+    }
+    entry.tracks = [];
     const trackCount = overrides ? Object.keys(overrides).length : 0;
     return transitionResult(overrides, trackCount);
   }
@@ -2343,7 +3295,7 @@ export function createAnimTransitionRegistry(options = {}) {
     if (!entry) return null;
     return {
       computed: entry.computed ? cloneComputedSnapshot(entry.computed) : null,
-      tracks: [],
+      tracks: Array.isArray(entry.tracks) ? entry.tracks.map(cloneTrackSnapshot) : [],
     };
   }
 
