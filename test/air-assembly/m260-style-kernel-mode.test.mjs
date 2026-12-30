@@ -371,12 +371,18 @@ test('M260 default js mode is untouched and kernel mode constructs the facade', 
     assert.equal(report.schemaRev, 1);
     assert.equal(report.includeBaseHideRules, true);
     assert.equal(report.hasContentDelegate, true);
-    // Facade gaps are omitted from the view so consumers gate on `typeof`.
+    // M309 facade getters are forwarded as functions; the remaining unsupported
+    // members and JS-private internals stay omitted so consumers gate on `typeof`.
     for (const name of [
-      'getBoxExtras', 'getComputedBox', 'getMarginAuto', 'getGridStyle', 'getBackgroundLayers',
-      'getStyleShadows', 'getAnimationStyle', 'getTableSpan', 'getTextStyle', 'getFlexStyle',
-      'getAlignSelf', 'getAlignContent', 'getFlexOrder', 'getAspectRatio', 'getCalcLengths',
-      'getMathLengthDecomps', 'getSideTables', 'setRules', '_lookupSideEntry', '_tables', '_cache',
+      'getMarginAuto', 'getGridStyle', 'getBackgroundLayers', 'getStyleShadows',
+      'getAnimationStyle', 'getFlexStyle', 'getAlignSelf', 'getAlignContent',
+      'getFlexOrder', 'getAspectRatio', 'getTextStyle', 'getComputedBox',
+    ]) {
+      assert.equal(typeof view[name], 'function', `kernel resolver view exposes ${name}`);
+    }
+    for (const name of [
+      'getBoxExtras', 'getTableSpan', 'getCalcLengths', 'getMathLengthDecomps',
+      'getSideTables', 'setRules', '_lookupSideEntry', '_tables', '_cache',
     ]) {
       assert.equal(typeof view[name], 'undefined', `kernel resolver view omits ${name}`);
     }
@@ -736,11 +742,21 @@ test('M260 parity: table styles, box extras side rows and computedBox-facing get
     for (const side of ['shadow', 'backgroundLayers', 'transform', 'animations', 'clipShape']) {
       assert.ok(richFields.side[side], `.rich side row ref ${side} resolves`);
     }
-    // Kernel facade getters omitted by the view gate off the assembly providers.
-    assert.equal('getBoxExtras' in kernelResolver, false);
-    assert.equal('getGridStyle' in kernelResolver, false);
-    assert.equal('getMarginAuto' in kernelResolver, false);
-    assert.equal('getBackgroundLayers' in kernelResolver, false);
+    // M309 getters are exposed on the view as functions; the remaining
+    // unsupported members stay omitted so consumers gate on `typeof`.
+    for (const name of [
+      'getMarginAuto', 'getGridStyle', 'getBackgroundLayers', 'getStyleShadows',
+      'getAnimationStyle', 'getFlexStyle', 'getAlignSelf', 'getAlignContent',
+      'getFlexOrder', 'getAspectRatio', 'getTextStyle', 'getComputedBox',
+    ]) {
+      assert.equal(typeof kernelResolver[name], 'function', `kernel resolver view exposes ${name}`);
+    }
+    for (const name of [
+      'getBoxExtras', 'getTableSpan', 'getCalcLengths', 'getMathLengthDecomps',
+      'getSideTables', 'setRules',
+    ]) {
+      assert.equal(name in kernelResolver, false, `kernel resolver view omits ${name}`);
+    }
   } finally {
     parity.dispose();
   }
