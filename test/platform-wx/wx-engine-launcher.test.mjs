@@ -477,6 +477,9 @@ test('M1491 real engine bundle launcher: loads audit-engine + audit-wasm, prewar
       exports: {},
       wx,
       WXWebAssembly: wx.WXWebAssembly,
+      // M341: the launcher resolves the engine namespace from GameGlobal only
+      // (globalThis fallback removed); WeChat game context always exposes it.
+      GameGlobal: {},
     };
     const ctx = vm.createContext(sandbox, { codeGeneration: { strings: false, wasm: true } });
     vm.runInContext(launcherSrc, ctx, { filename: 'game.js' });
@@ -536,6 +539,7 @@ test('M1491 real engine bundle launcher: loads audit-engine + audit-wasm, prewar
       assert.ok(a >= 0 && b >= 0 && a < b, `order violation: ${label} (${a} vs ${b})`);
     }
     assert.equal(sandbox[ENGINE_BUNDLE_GLOBAL_KEY], sandbox.module.exports);
+    assert.equal(sandbox.GameGlobal[ENGINE_BUNDLE_GLOBAL_KEY], sandbox.module.exports, 'engine namespace must attach at GameGlobal (M341 launcher lookup slot)');
     // Prewarm + AIR1 shaper attempt + probe all instantiate the canonical subpackage wasm paths.
     assert.ok(state.wasmCalls.includes(WX_ENTRY_AUDIT_CORE_WASM_PATHS.core));
     assert.equal(
@@ -582,6 +586,8 @@ async function runLooseLauncher({
     },
     module: { exports: {} },
     exports: {},
+    // M341: the launcher resolves the engine namespace from GameGlobal only.
+    GameGlobal: {},
     wx: {
       loadSubpackage(opts) {
         events.push(`load:${opts.name}`);
@@ -612,7 +618,7 @@ async function runLooseLauncher({
         if (engineSrc !== undefined && engineSrc !== null) {
           state.engineRuns += 1;
           if (typeof engineSrc === 'string') vm.runInContext(engineSrc, ctx, { filename: 'audit-engine/game.js' });
-          else sandbox[ENGINE_BUNDLE_GLOBAL_KEY] = engineSrc;
+          else sandbox.GameGlobal[ENGINE_BUNDLE_GLOBAL_KEY] = engineSrc;
         }
       }
       if (typeof req.success === 'function') req.success({});

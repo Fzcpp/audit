@@ -306,13 +306,15 @@ test('M475 default minify: real engine bundle is minified deterministically with
   assert.equal(mini.targetEcmaVersion, 2018);
   assert.equal(mini.moduleCount, raw.moduleCount);
   // Phase E closure with Phase B runtime v2 emission (emitter + record-v2 +
-  // side-tables-core in graph; validate/codec/schema excluded):
-  // M256 re-pin: 107 loaded modules, 3 pure-barrel-only modules pruned
-  // (104 bundled) — closure growth already present on base 7ebb348 (M250
-  // style resolver facade + kernel bridge modules), verified identical on base.
-  assert.equal(mini.loadedModuleCount, 107);
+  // side-tables-core in graph; rust-layout reaches ust1-codec, which pulls the
+  // side-table validate + codec modules into the graph; the facade + schema
+  // stay out):
+  // M355 re-pin against the current M326/M341 build output: 116 loaded modules
+  // / 3 pure-barrel-only pruned / 113 bundled (M256 was 107/3/104; the graph
+  // growth comes from later src/** modules on this base, not from these tests).
+  assert.equal(mini.loadedModuleCount, 116);
   assert.equal(mini.prunedModuleCount, 3);
-  assert.equal(mini.moduleCount, 104);
+  assert.equal(mini.moduleCount, 113);
   assert.deepEqual(mini.downgrades, raw.downgrades);
   assert.deepEqual(mini.modules, raw.modules);
 
