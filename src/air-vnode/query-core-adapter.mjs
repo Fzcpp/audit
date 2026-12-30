@@ -61,9 +61,18 @@ export const QUERY_CORE_STATUS = Object.freeze({
   MISALIGNED: 12,
 });
 
-const STATUS_NAMES = Object.freeze(Object.fromEntries(
-  Object.entries(QUERY_CORE_STATUS).map(([name, code]) => [code, name]),
-));
+const STATUS_NAMES = (() => {
+  const names = {};
+  for (const [name, code] of Object.entries(QUERY_CORE_STATUS)) {
+    Object.defineProperty(names, code, {
+      value: name,
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
+  }
+  return Object.freeze(names);
+})();
 
 export const QUERY_CORE_REQUIRED_EXPORTS = Object.freeze([
   'air_style_input_ensure',

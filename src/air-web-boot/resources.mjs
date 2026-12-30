@@ -1,7 +1,8 @@
 /**
  * Resource loading and VirtualDocument inspection helpers for air-web-boot.
  *
- * Pure JS with no ambient host globals: all fetching goes through injected
+ * Pure JS with no ambient host globals beyond the ES2018-safe host-global
+ * lookup used for optional readiness timer bounds: all fetching goes through injected
  * `fetchText` / `fetchBytes` functions or the injected `env.fetch`; byte decoding
  * reuses the pure JS UTF-8 decoder from air-webhost.
  *
@@ -1718,13 +1719,26 @@ function assertFontWithinLimit(bytes, url, maxBytes) {
   return bytes;
 }
 
-// M1291: readiness budgets use real host timers via `globalThis`, mirroring
+// ES2018-safe host global lookup: WeChat exposes GameGlobal and lacks the
+// ES2019+ global-object builtin; browser hosts expose window/self and Node
+// exposes global. Never reference the ES2019+ builtin here.
+function resolveHostGlobal() {
+  if (typeof GameGlobal !== 'undefined' && GameGlobal) return GameGlobal;
+  if (typeof window !== 'undefined' && window) return window;
+  if (typeof self !== 'undefined' && self) return self;
+  if (typeof global !== 'undefined' && global) return global;
+  return null;
+}
+
+const HOST_GLOBAL = resolveHostGlobal();
+
+// M1291: readiness budgets use real host timers, mirroring
 // images.mjs `raceLegTimeout` / boot's decode race — an injected virtual
 // clock could stall while media is gated, defeating the bound exactly when
 // needed. A host without timers simply gets no timeout bound.
 function scheduleBoundTimer(callback, timeoutMs) {
   try {
-    const timer = globalThis.setTimeout(callback, timeoutMs);
+    const timer = HOST_GLOBAL.setTimeout(callback, timeoutMs);
     if (timer && typeof timer.unref === 'function') timer.unref();
     return timer;
   } catch {
@@ -1734,7 +1748,7 @@ function scheduleBoundTimer(callback, timeoutMs) {
 
 function cancelBoundTimer(timer) {
   if (timer === null || timer === undefined) return;
-  try { globalThis.clearTimeout(timer); } catch { /* ignore */ }
+  try { HOST_GLOBAL.clearTimeout(timer); } catch { /* ignore */ }
 }
 
 function batchTimeoutMs(opts) {

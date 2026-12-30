@@ -204,7 +204,19 @@ function viewportFieldsDiffer(prev, next) {
   return false;
 }
 
-const RealDate = globalThis.Date;
+// ES2018-safe host global lookup: WeChat exposes GameGlobal and lacks the
+// ES2019+ global-object builtin; browser hosts expose window/self and Node
+// exposes global. Never reference the ES2019+ builtin here.
+function resolveHostGlobal() {
+  if (typeof GameGlobal !== 'undefined' && GameGlobal) return GameGlobal;
+  if (typeof window !== 'undefined' && window) return window;
+  if (typeof self !== 'undefined' && self) return self;
+  if (typeof global !== 'undefined' && global) return global;
+  return null;
+}
+
+const HOST_GLOBAL = resolveHostGlobal();
+const RealDate = HOST_GLOBAL && HOST_GLOBAL.Date ? HOST_GLOBAL.Date : Date;
 const DEFAULT_VIRTUAL_TIME_ORIGIN = 1767225600000;
 
 // M983: realm Web platform globals captured once by reference and installed
@@ -217,14 +229,20 @@ const WEB_GLOBAL_NAMES = Object.freeze([
   'URL', 'URLSearchParams', 'TextEncoder', 'TextDecoder',
   'AbortController', 'AbortSignal', 'atob', 'btoa',
 ]);
-const REALM_WEB_GLOBALS = Object.freeze(Object.fromEntries(
-  WEB_GLOBAL_NAMES
-    .map((name) => {
-      let value;
-      try { value = globalThis[name]; } catch { value = undefined; }
-      return [name, value];
-    }),
-));
+const REALM_WEB_GLOBALS = (() => {
+  const out = {};
+  for (const name of WEB_GLOBAL_NAMES) {
+    let value;
+    try { value = HOST_GLOBAL ? HOST_GLOBAL[name] : undefined; } catch { value = undefined; }
+    Object.defineProperty(out, name, {
+      value,
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
+  }
+  return Object.freeze(out);
+})();
 
 function resolveWebGlobalCtor(options, env, key) {
   const fromOptions = safeProperty(options, key);
