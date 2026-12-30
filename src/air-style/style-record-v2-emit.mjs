@@ -65,6 +65,15 @@
  *     word 124 fontChainId placeholder 0, word 125 transformPctFlags (percentage
  *     translate coefficients of the transforms side row). Words 126..127 stay
  *     reserved-zero. Words 1..119 keep the exact rev0 layout/paint/ref words.
+ *   - Schema rev 2 (M369 W3.5 S4b, opt-in via `resolved.extrasRev2`): word 0
+ *     becomes STYLE_RECORD_V2_SCHEMA_REV_V2 (2), words 120..125 keep the exact
+ *     rev1 payload, and words 126/127 carry the extras-only pack
+ *     (`packStyleRecordV2Rev2Extras`): word 126 packs mixBlendMode code,
+ *     isolation code, textDecoration line bits, selectionStyle flag,
+ *     textGradient presence bit, per-corner radiusPercent mask, outline style
+ *     code and outline width-present flag; word 127 is the 1-based gradients
+ *     side-table row id of an explicit `text-gradient` declaration. A record
+ *     whose extras pack is all zero stays byte-identical schema rev 1.
  *
  * Side tables built via `addSideRowRuntime` from
  * `style-side-tables-core.mjs` (deduplicated, canonical 1-based ids; rows
@@ -129,12 +138,23 @@
 
 import {
   STYLE_RECORD_V2_SCHEMA_REV_V1,
+  STYLE_RECORD_V2_SCHEMA_REV_V2,
   STYLE_V2_ENUM,
   STYLE_V2_REV1_DISPLAY_OVERRIDE,
   STYLE_V2_REV1_TEXT_OVERFLOW,
   STYLE_V2_REV1_TRANSFORM_PCT,
   STYLE_V2_REV1_VERTICAL_ALIGN_UNIT,
   STYLE_V2_REV1_WORD,
+  STYLE_V2_REV2_BLEND,
+  STYLE_V2_REV2_BLEND_MAX,
+  STYLE_V2_REV2_FLAG,
+  STYLE_V2_REV2_ISOLATION,
+  STYLE_V2_REV2_ISOLATION_MAX,
+  STYLE_V2_REV2_OUTLINE_STYLE,
+  STYLE_V2_REV2_OUTLINE_STYLE_MAX,
+  STYLE_V2_REV2_RADIUS_CORNER,
+  STYLE_V2_REV2_TEXT_DECORATION,
+  STYLE_V2_REV2_WORD,
   STYLE_V2_WORD,
   decodeStyleRecordV2Strict,
 } from '../air-contracts/style-record-v2.mjs';
@@ -197,6 +217,7 @@ import {
   evaluateCalc,
   parseBackgroundPosition,
   parseBackgroundSize,
+  parseGradient,
   parseLength,
   parseObjectPosition,
   splitTopLevel,
@@ -572,6 +593,175 @@ function rev1TransformPctFlagsFromRow(row) {
   if (tx !== 0 || cx !== 0) flags |= STYLE_V2_REV1_TRANSFORM_PCT.translateX;
   if (ty !== 0 || cy !== 0) flags |= STYLE_V2_REV1_TRANSFORM_PCT.translateY;
   return flags & STYLE_V2_REV1_TRANSFORM_PCT.mask;
+}
+
+// ---------------------------------------------------------------------------
+// Schema rev 2 (M369 W3.5 S4b) extras-only slots (words 126/127)
+// ---------------------------------------------------------------------------
+
+const REV2_OUTLINE_STYLE_BY_KEYWORD = Object.freeze({
+  auto: STYLE_V2_REV2_OUTLINE_STYLE.auto,
+  dotted: STYLE_V2_REV2_OUTLINE_STYLE.dotted,
+  dashed: STYLE_V2_REV2_OUTLINE_STYLE.dashed,
+  solid: STYLE_V2_REV2_OUTLINE_STYLE.solid,
+  double: STYLE_V2_REV2_OUTLINE_STYLE.double,
+  groove: STYLE_V2_REV2_OUTLINE_STYLE.groove,
+  ridge: STYLE_V2_REV2_OUTLINE_STYLE.ridge,
+  inset: STYLE_V2_REV2_OUTLINE_STYLE.inset,
+  outset: STYLE_V2_REV2_OUTLINE_STYLE.outset,
+});
+const REV2_OUTLINE_WIDTH_KEYWORDS = new Set(['thin', 'medium', 'thick']);
+// `plus-lighter` (code 16) is a render-plan group keyword only; the style
+// cascade validator accepts the 16 MIX_BLEND_MODE_KEYWORDS (codes 0..15).
+const REV2_BLEND_EMITTABLE_MAX = STYLE_V2_REV2_BLEND_MAX - 1;
+
+function rev2TrimToken(raw) {
+  if (typeof raw !== 'string') return null;
+  const text = raw.trim().replace(/\s*!important\s*$/i, '').trim().toLowerCase();
+  return text === '' ? null : text;
+}
+
+/** Rev2 word 126 bits 0..4: mix-blend-mode keyword -> BLEND code (0..15). */
+export function rev2MixBlendModeCode(raw) {
+  const token = rev2TrimToken(raw);
+  if (token === null) return 0;
+  if (!Object.prototype.hasOwnProperty.call(STYLE_V2_REV2_BLEND, token)) return 0;
+  const code = STYLE_V2_REV2_BLEND[token];
+  if (typeof code !== 'number' || code > REV2_BLEND_EMITTABLE_MAX) return 0;
+  return code;
+}
+
+/** Rev2 word 126 bits 5..6: `isolation: isolate` -> 1, auto/invalid -> 0. */
+export function rev2IsolationCode(raw) {
+  const token = rev2TrimToken(raw);
+  if (token === 'isolate') return STYLE_V2_REV2_ISOLATION.isolate;
+  return 0;
+}
+
+/** Rev2 word 126 bits 7..8: `underline` / `line-through` line bits. */
+export function rev2TextDecorationBits(raw) {
+  const token = rev2TrimToken(raw);
+  if (token === null || token === 'none') return 0;
+  const parts = token.split(/\s+/);
+  if (parts.length < 1 || parts.length > 2) return 0;
+  let bits = 0;
+  for (const part of parts) {
+    if (part === 'underline') {
+      if ((bits & STYLE_V2_REV2_TEXT_DECORATION.underline) !== 0) return 0;
+      bits |= STYLE_V2_REV2_TEXT_DECORATION.underline;
+    } else if (part === 'line-through') {
+      if ((bits & STYLE_V2_REV2_TEXT_DECORATION.lineThrough) !== 0) return 0;
+      bits |= STYLE_V2_REV2_TEXT_DECORATION.lineThrough;
+    } else {
+      return 0;
+    }
+  }
+  return bits;
+}
+
+/**
+ * Rev2 word 126 bits 11..14: per-corner `%` presence mask. `corners` is the
+ * four effective radius longhand strings `[tl, tr, br, bl]` (or an object
+ * with those keys); any corner carrying a `%` term (including calc()) sets
+ * its bit because the px radius words 101..104 cannot hold percentages.
+ */
+export function rev2RadiusPercentMask(corners) {
+  if (corners === null || typeof corners !== 'object') return 0;
+  const list = Array.isArray(corners)
+    ? corners
+    : [corners.topLeft, corners.topRight, corners.bottomRight, corners.bottomLeft];
+  const bits = [
+    STYLE_V2_REV2_RADIUS_CORNER.topLeft,
+    STYLE_V2_REV2_RADIUS_CORNER.topRight,
+    STYLE_V2_REV2_RADIUS_CORNER.bottomRight,
+    STYLE_V2_REV2_RADIUS_CORNER.bottomLeft,
+  ];
+  let mask = 0;
+  for (let i = 0; i < 4; i += 1) {
+    const raw = list[i];
+    if (typeof raw === 'string' && raw.includes('%')) mask |= bits[i];
+  }
+  return mask & STYLE_V2_REV2_RADIUS_CORNER.mask;
+}
+
+function rev2OutlineTokenWidth(token) {
+  if (REV2_OUTLINE_WIDTH_KEYWORDS.has(token)) return true;
+  const len = parseLength(token);
+  if (len === null || len === undefined) return undefined;
+  if (len.unit === 'px' && Number.isFinite(len.value)) return len.value > 0;
+  return undefined;
+}
+
+function rev2OutlineFromRaw(extras) {
+  let style = 0;
+  let widthPresent = false;
+  const shorthand = rev2TrimToken(extras.outline);
+  if (shorthand !== null) {
+    for (const tok of shorthand.split(/\s+/)) {
+      if (tok === 'none' || tok === 'hidden') {
+        style = 0;
+        continue;
+      }
+      if (Object.prototype.hasOwnProperty.call(REV2_OUTLINE_STYLE_BY_KEYWORD, tok)) {
+        style = REV2_OUTLINE_STYLE_BY_KEYWORD[tok];
+        continue;
+      }
+      const width = rev2OutlineTokenWidth(tok);
+      if (width !== undefined) widthPresent = width;
+    }
+  }
+  const styleRaw = rev2TrimToken(extras.outlineStyle);
+  if (styleRaw !== null) {
+    if (Object.prototype.hasOwnProperty.call(REV2_OUTLINE_STYLE_BY_KEYWORD, styleRaw)) {
+      style = REV2_OUTLINE_STYLE_BY_KEYWORD[styleRaw];
+    } else {
+      style = 0;
+    }
+  }
+  const widthRaw = rev2TrimToken(extras.outlineWidth);
+  if (widthRaw !== null) widthPresent = rev2OutlineTokenWidth(widthRaw) === true;
+  if (style > STYLE_V2_REV2_OUTLINE_STYLE_MAX) style = 0;
+  return { style, widthPresent };
+}
+
+/**
+ * Pack the rev2 words 126/127 payload from raw effective extras-only values
+ * (pure; no side-table access). `extras` shape:
+ *   { mixBlendMode, isolation, textDecoration, selectionStyle, textGradient,
+ *     radiusCorners: [tl, tr, br, bl], outline, outlineStyle, outlineWidth }
+ * Returns `{ flags, textGradientRef }`; `textGradientRef` is the caller's
+ * 1-based gradients side-table row id (0 = none). Both zero means "no rev2
+ * slots in use" and the record stays byte-identical schema rev 1.
+ */
+export function packStyleRecordV2Rev2Extras(extras, textGradientRef) {
+  if (extras === null || typeof extras !== 'object' || Array.isArray(extras)) {
+    return { flags: 0, textGradientRef: 0 };
+  }
+  const ref = Number.isInteger(textGradientRef) && textGradientRef > 0 ? textGradientRef : 0;
+  const blend = rev2MixBlendModeCode(extras.mixBlendMode);
+  const isolation = rev2IsolationCode(extras.isolation);
+  const deco = rev2TextDecorationBits(extras.textDecoration);
+  const radiusPercent = rev2RadiusPercentMask(extras.radiusCorners);
+  const outline = rev2OutlineFromRaw(extras);
+  let flags = 0;
+  flags |= (blend & STYLE_V2_REV2_FLAG.MIX_BLEND_MASK) << STYLE_V2_REV2_FLAG.MIX_BLEND_SHIFT;
+  flags |= (isolation & STYLE_V2_REV2_FLAG.ISOLATION_MASK) << STYLE_V2_REV2_FLAG.ISOLATION_SHIFT;
+  flags |= (deco & STYLE_V2_REV2_FLAG.TEXT_DECORATION_MASK) << STYLE_V2_REV2_FLAG.TEXT_DECORATION_SHIFT;
+  if (extras.selectionStyle === true) flags |= STYLE_V2_REV2_FLAG.SELECTION_STYLE_BIT;
+  if (ref !== 0) flags |= STYLE_V2_REV2_FLAG.TEXT_GRADIENT_BIT;
+  flags |= (radiusPercent & STYLE_V2_REV2_FLAG.RADIUS_PERCENT_MASK) << STYLE_V2_REV2_FLAG.RADIUS_PERCENT_SHIFT;
+  flags |= (outline.style & STYLE_V2_REV2_FLAG.OUTLINE_STYLE_MASK) << STYLE_V2_REV2_FLAG.OUTLINE_STYLE_SHIFT;
+  if (outline.widthPresent) flags |= STYLE_V2_REV2_FLAG.OUTLINE_WIDTH_PRESENT_BIT;
+  return { flags: flags >>> 0, textGradientRef: ref };
+}
+
+function recordCurrentColor(record) {
+  return [
+    readStyleF32(record, STYLE_U32.COLOR_R),
+    readStyleF32(record, STYLE_U32.COLOR_G),
+    readStyleF32(record, STYLE_U32.COLOR_B),
+    readStyleF32(record, STYLE_U32.COLOR_A),
+  ];
 }
 
 const LEGACY_LENGTH_SLOTS = Object.freeze([
@@ -2599,10 +2789,35 @@ export function buildStyleRecordV2FromResolved(resolved, context) {
   words[STYLE_V2_PAINT_WORD.POINTER_EVENTS] = readStyleU32(record, STYLE_U32.POINTER_EVENTS) >>> 0;
   words[STYLE_V2_PAINT_WORD.TEXT_TRANSFORM] = readStyleU32(record, STYLE_U32.TEXT_TRANSFORM) >>> 0;
 
+  // Schema rev 2 (M369 W3.5 S4b) extras-only slots: words 126/127 carry the
+  // packed extras payload only when `resolved.extrasRev2` yields a non-zero
+  // slot; otherwise the record stays byte-identical schema rev 1.
+  const extrasRev2 = resolved.extrasRev2 !== null && typeof resolved.extrasRev2 === 'object'
+    && !Array.isArray(resolved.extrasRev2)
+    ? resolved.extrasRev2
+    : null;
+  let rev2TextGradientRef = 0;
+  if (extrasRev2 !== null) {
+    const rawTextGradient = rev2TrimToken(extrasRev2.textGradient);
+    if (rawTextGradient !== null && rawTextGradient !== 'none') {
+      const currentColor = Array.isArray(resolved.currentColor) && resolved.currentColor.length === 4
+        ? resolved.currentColor
+        : recordCurrentColor(record);
+      const parsed = parseGradient(String(extrasRev2.textGradient), { currentColor });
+      if (parsed !== null && Array.isArray(parsed.stops) && parsed.stops.length > 0) {
+        const row = gradientRowFromParsed(parsed, resolved, ctx);
+        rev2TextGradientRef = internSideRow(tables, 'gradients', row);
+      }
+    }
+  }
+  const rev2Pack = packStyleRecordV2Rev2Extras(extrasRev2, rev2TextGradientRef);
+  const useRev2 = rev2Pack.flags !== 0 || rev2Pack.textGradientRef !== 0;
+
   // Schema rev 1 (M112/M136/M141) extension words 120..125; words 1..119 above
-  // keep the exact rev0 semantics and 126..127 stay reserved-zero.
+  // keep the exact rev0 semantics. Rev2 reuses the exact rev1 payload in
+  // words 120..125 and adds words 126/127.
   const verticalAlign = rev1VerticalAlignPayload(resolved.verticalAlign);
-  words[STYLE_V2_WORD.SCHEMA_REV] = STYLE_RECORD_V2_SCHEMA_REV_V1;
+  words[STYLE_V2_WORD.SCHEMA_REV] = useRev2 ? STYLE_RECORD_V2_SCHEMA_REV_V2 : STYLE_RECORD_V2_SCHEMA_REV_V1;
   words[STYLE_V2_REV1_WORD.DISPLAY_OVERRIDE] = rev1DisplayOverrideCode(displayKeyword);
   words[STYLE_V2_REV1_WORD.TEXT_OVERFLOW] = rev1TextOverflowCode(resolved.textOverflow);
   words[STYLE_V2_REV1_WORD.VERTICAL_ALIGN_UNIT] = verticalAlign.unit;
@@ -2610,9 +2825,18 @@ export function buildStyleRecordV2FromResolved(resolved, context) {
   // Placeholder until the font chain registry comes online (M112).
   words[STYLE_V2_REV1_WORD.FONT_CHAIN_ID] = 0;
   words[STYLE_V2_REV1_WORD.TRANSFORM_PCT_FLAGS] = transformPctFlags;
+  if (useRev2) {
+    words[STYLE_V2_REV2_WORD.EXTRAS_FLAGS] = rev2Pack.flags;
+    words[STYLE_V2_REV2_WORD.EXTRAS_REF] = rev2Pack.textGradientRef;
+  }
   // Release fail-closed self-check mirroring the M141 Rust style kernel emit:
-  // a record the M136 rev1 grammar rejects throws instead of being emitted.
-  decodeStyleRecordV2Strict(words, { expectedTransformPctFlags: transformPctFlags });
+  // a record the M136 rev1 / M369 rev2 grammar rejects throws instead of
+  // being emitted.
+  const gradientRegistrySize = Array.isArray(tables.gradients) ? tables.gradients.length : 0;
+  decodeStyleRecordV2Strict(words, {
+    expectedTransformPctFlags: transformPctFlags,
+    gradientRegistrySize,
+  });
 
   return words;
 }
@@ -2717,6 +2941,23 @@ export function emitStyleRecordV2ForNode(resolver, node, options = {}) {
     background,
     textOverflow: effective ? effective.get('text-overflow') : undefined,
     verticalAlign: effective ? effective.get('vertical-align') : undefined,
+    extrasRev2: effective ? {
+      mixBlendMode: effective.get('mix-blend-mode'),
+      isolation: effective.get('isolation'),
+      textDecoration: effective.get('text-decoration'),
+      selectionStyle: pseudoElement === '::selection',
+      textGradient: effective.get('text-gradient'),
+      radiusCorners: [
+        effective.get('border-top-left-radius'),
+        effective.get('border-top-right-radius'),
+        effective.get('border-bottom-right-radius'),
+        effective.get('border-bottom-left-radius'),
+      ],
+      outline: effective.get('outline'),
+      outlineStyle: effective.get('outline-style'),
+      outlineWidth: effective.get('outline-width'),
+    } : null,
+    currentColor: recordCurrentColor(record),
     viewport: opts.viewport,
   };
   const context = opts.context || createStyleRecordV2EmitContext({

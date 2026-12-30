@@ -10,6 +10,7 @@
 
 export const STYLE_SCHEMA_REV_V0 = 0;
 export const STYLE_SCHEMA_REV_V1 = 1;
+export const STYLE_SCHEMA_REV_V2 = 2;
 
 export const REV1_WORD = Object.freeze({
   DISPLAY_OVERRIDE: 120,
@@ -21,6 +22,43 @@ export const REV1_WORD = Object.freeze({
   RESERVED_126: 126,
   RESERVED_127: 127,
 });
+
+export const REV2_WORD = Object.freeze({
+  EXTRAS_FLAGS: 126,
+  EXTRAS_REF: 127,
+});
+
+export const REV2_FLAG = Object.freeze({
+  MIX_BLEND_SHIFT: 0,
+  MIX_BLEND_MASK: 0x1f,
+  ISOLATION_SHIFT: 5,
+  ISOLATION_MASK: 0x3,
+  TEXT_DECORATION_SHIFT: 7,
+  TEXT_DECORATION_MASK: 0x3,
+  SELECTION_STYLE_BIT: 1 << 9,
+  TEXT_GRADIENT_SHIFT: 10,
+  TEXT_GRADIENT_BIT: 1 << 10,
+  RADIUS_PERCENT_SHIFT: 11,
+  RADIUS_PERCENT_MASK: 0xf,
+  OUTLINE_STYLE_SHIFT: 15,
+  OUTLINE_STYLE_MASK: 0xf,
+  OUTLINE_WIDTH_PRESENT_BIT: 1 << 19,
+  KNOWN_MASK: 0xfffff,
+});
+
+export const REV2_BLEND_KEYWORDS = Object.freeze([
+  'normal', 'multiply', 'screen', 'overlay', 'darken', 'lighten',
+  'color-dodge', 'color-burn', 'hard-light', 'soft-light', 'difference',
+  'exclusion', 'hue', 'saturation', 'color', 'luminosity', 'plus-lighter',
+]);
+export const REV2_BLEND_MAX = 16;
+export const REV2_ISOLATION_KEYWORDS = Object.freeze(['auto', 'isolate']);
+export const REV2_ISOLATION_MAX = 1;
+export const REV2_OUTLINE_STYLE_KEYWORDS = Object.freeze([
+  'none', 'auto', 'dotted', 'dashed', 'solid', 'double', 'groove', 'ridge',
+  'inset', 'outset',
+]);
+export const REV2_OUTLINE_STYLE_MAX = 9;
 
 export const SIDE_DISPLAY_OVERRIDE = Object.freeze({
   none: 1,
@@ -109,7 +147,11 @@ export function validateStyleRecord(words, options = {}) {
     throw new TypeError('validateStyleRecord: options must be a plain object');
   }
   for (const key of Object.keys(opts)) {
-    if (key !== 'fontChainRegistrySize' && key !== 'expectedTransformPctFlags') {
+    if (
+      key !== 'fontChainRegistrySize'
+      && key !== 'expectedTransformPctFlags'
+      && key !== 'gradientRegistrySize'
+    ) {
       throw new TypeError(`validateStyleRecord: unknown option "${key}"`);
     }
   }
@@ -119,6 +161,10 @@ export function validateStyleRecord(words, options = {}) {
     : opts.expectedTransformPctFlags;
   if (fontChainRegistrySize !== null && (!Number.isInteger(fontChainRegistrySize) || fontChainRegistrySize < 0)) {
     throw new TypeError('validateStyleRecord: fontChainRegistrySize must be an unsigned integer');
+  }
+  const gradientRegistrySize = opts.gradientRegistrySize === undefined ? null : opts.gradientRegistrySize;
+  if (gradientRegistrySize !== null && (!Number.isInteger(gradientRegistrySize) || gradientRegistrySize < 0)) {
+    throw new TypeError('validateStyleRecord: gradientRegistrySize must be an unsigned integer');
   }
   if (
     expectedTransformPctFlags !== null
@@ -167,23 +213,25 @@ export function validateStyleRecord(words, options = {}) {
     });
   }
 
-  if (schemaRev !== STYLE_SCHEMA_REV_V1) {
+  if (schemaRev !== STYLE_SCHEMA_REV_V1 && schemaRev !== STYLE_SCHEMA_REV_V2) {
     throw new Rev1ValidationError(
       'UnsupportedSchemaRev',
-      `unsupported schema rev ${schemaRev} (supported: 0, 1)`,
+      `unsupported schema rev ${schemaRev} (supported: 0, 1, 2)`,
       0,
       schemaRev,
     );
   }
-  for (const word of [REV1_WORD.RESERVED_126, REV1_WORD.RESERVED_127]) {
-    const value = w(word);
-    if (value !== 0) {
-      throw new Rev1ValidationError(
-        'ReservedWordNonZero',
-        `rev1 reserved word ${word} must be zero, got 0x${value.toString(16)}`,
-        word,
-        value,
-      );
+  if (schemaRev === STYLE_SCHEMA_REV_V1) {
+    for (const word of [REV1_WORD.RESERVED_126, REV1_WORD.RESERVED_127]) {
+      const value = w(word);
+      if (value !== 0) {
+        throw new Rev1ValidationError(
+          'ReservedWordNonZero',
+          `rev1 reserved word ${word} must be zero, got 0x${value.toString(16)}`,
+          word,
+          value,
+        );
+      }
     }
   }
   const displayOverride = w(REV1_WORD.DISPLAY_OVERRIDE);
@@ -270,8 +318,7 @@ export function validateStyleRecord(words, options = {}) {
       'transformPctFlags',
     );
   }
-  return Object.freeze({
-    schemaRev: STYLE_SCHEMA_REV_V1,
+  const rev1Overlay = {
     displayOverride,
     displayOverrideKeyword: displayOverride === 0 ? null : DISPLAY_KEYWORDS[displayOverride],
     textOverflow,
@@ -286,6 +333,86 @@ export function validateStyleRecord(words, options = {}) {
     }),
     fontChainId,
     transformPctFlags,
+  };
+  if (schemaRev === STYLE_SCHEMA_REV_V1) {
+    return Object.freeze({ schemaRev: STYLE_SCHEMA_REV_V1, ...rev1Overlay });
+  }
+  const flags = w(REV2_WORD.EXTRAS_FLAGS);
+  if ((flags & ~REV2_FLAG.KNOWN_MASK) !== 0) {
+    throw new Rev1ValidationError(
+      'InvalidExtrasFlags',
+      `rev2 extrasFlags 0x${flags.toString(16)} has bits outside mask 0x${REV2_FLAG.KNOWN_MASK.toString(16)}`,
+      REV2_WORD.EXTRAS_FLAGS,
+      flags,
+      'extrasFlags',
+    );
+  }
+  const mixBlendMode = (flags >>> REV2_FLAG.MIX_BLEND_SHIFT) & REV2_FLAG.MIX_BLEND_MASK;
+  if (mixBlendMode > REV2_BLEND_MAX) {
+    throw new Rev1ValidationError(
+      'InvalidEnum',
+      `rev2 mixBlendMode code ${mixBlendMode} is invalid`,
+      REV2_WORD.EXTRAS_FLAGS,
+      mixBlendMode,
+      'mixBlendMode',
+    );
+  }
+  const isolation = (flags >>> REV2_FLAG.ISOLATION_SHIFT) & REV2_FLAG.ISOLATION_MASK;
+  if (isolation > REV2_ISOLATION_MAX) {
+    throw new Rev1ValidationError(
+      'InvalidEnum',
+      `rev2 isolation code ${isolation} is invalid`,
+      REV2_WORD.EXTRAS_FLAGS,
+      isolation,
+      'isolation',
+    );
+  }
+  const outlineStyle = (flags >>> REV2_FLAG.OUTLINE_STYLE_SHIFT) & REV2_FLAG.OUTLINE_STYLE_MASK;
+  if (outlineStyle > REV2_OUTLINE_STYLE_MAX) {
+    throw new Rev1ValidationError(
+      'InvalidEnum',
+      `rev2 outlineStyle code ${outlineStyle} is invalid`,
+      REV2_WORD.EXTRAS_FLAGS,
+      outlineStyle,
+      'outlineStyle',
+    );
+  }
+  const textGradientPresent = (flags & REV2_FLAG.TEXT_GRADIENT_BIT) !== 0;
+  const textGradientRef = w(REV2_WORD.EXTRAS_REF);
+  if (textGradientPresent !== (textGradientRef !== 0)) {
+    throw new Rev1ValidationError(
+      'ExtrasRefMismatch',
+      `rev2 textGradient presence bit (${textGradientPresent}) must match word 127 (0x${textGradientRef.toString(16)})`,
+      REV2_WORD.EXTRAS_REF,
+      textGradientRef,
+      'textGradient',
+    );
+  }
+  if (gradientRegistrySize !== null && textGradientRef > gradientRegistrySize) {
+    throw new Rev1ValidationError(
+      'GradientRefOutOfRange',
+      `rev2 textGradientRef ${textGradientRef} exceeds registry size ${gradientRegistrySize}`,
+      REV2_WORD.EXTRAS_REF,
+      textGradientRef,
+      'textGradientRef',
+    );
+  }
+  const textDecorationBits = (flags >>> REV2_FLAG.TEXT_DECORATION_SHIFT) & REV2_FLAG.TEXT_DECORATION_MASK;
+  return Object.freeze({
+    schemaRev: STYLE_SCHEMA_REV_V2,
+    ...rev1Overlay,
+    extrasFlags: flags,
+    mixBlendMode,
+    mixBlendModeKeyword: mixBlendMode === 0 ? null : REV2_BLEND_KEYWORDS[mixBlendMode],
+    isolation,
+    isolationKeyword: isolation === 0 ? null : REV2_ISOLATION_KEYWORDS[isolation],
+    textDecorationBits,
+    selectionStyle: (flags & REV2_FLAG.SELECTION_STYLE_BIT) !== 0,
+    textGradientRef,
+    radiusPercent: (flags >>> REV2_FLAG.RADIUS_PERCENT_SHIFT) & REV2_FLAG.RADIUS_PERCENT_MASK,
+    outlineStyle,
+    outlineStyleKeyword: outlineStyle === 0 ? null : REV2_OUTLINE_STYLE_KEYWORDS[outlineStyle],
+    outlineWidthPresent: (flags & REV2_FLAG.OUTLINE_WIDTH_PRESENT_BIT) !== 0,
   });
 }
 

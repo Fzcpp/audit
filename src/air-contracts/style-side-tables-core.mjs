@@ -95,6 +95,27 @@ export const FLEX_EXTRAS_RECORD_FIELDS = Object.freeze([
   'objectPosition',
 ]);
 
+/**
+ * M369 W3.5 S4b: extras-only fields that now ride the StyleRecord v2 schema
+ * rev 2 words 126/127 instead of the plain-style/computed fallback channel
+ * (see `style-record-v2.mjs` `STYLE_V2_REV2_WORD` / `STYLE_V2_REV2_FLAG`):
+ * `textDecoration`, `selectionStyle`, `textGradient`, `mixBlendMode`,
+ * `isolation`, `radiusRaw` (per-corner `%` marker) and `outline` (style enum
+ * + width-present marker). Documentation only; the packed encoding lives in
+ * the contract module and the JS/Rust emitters. `background-clip: text`
+ * stays outside the rev2 payload and keeps failing closed in the style
+ * kernel (no slot).
+ */
+export const STYLE_V2_REV2_RECORD_FIELDS = Object.freeze([
+  'textDecoration',
+  'selectionStyle',
+  'textGradient',
+  'mixBlendMode',
+  'isolation',
+  'radiusRaw',
+  'outline',
+]);
+
 /** Kind -> table index in the binary stream (0..11). */
 export const SIDE_TABLE_INDEX = Object.freeze(
   Object.fromEntries(SIDE_TABLE_KIND.map((kind, index) => [kind, index])),

@@ -2450,10 +2450,38 @@ pub(crate) fn emit_node(
         words[*word] = f32_bits(value)?;
     }
 
+    // Rev2 (M369 W3.5 S4b) extras-only pack: computed first so a rev2 tree
+    // whose node uses no extras slots emits exactly the byte-identical rev1
+    // record (matching the JS emitter, which only flips word 0 to rev2 when
+    // the packed extras are non-zero).
+    let mut rev2_flags = 0u32;
+    let mut rev2_ref = 0u32;
+    let mut gradient_registry_size = None;
+    if schema_rev == STYLE_SCHEMA_REV_2 {
+        let extras = &entry.extras_rev2;
+        rev2_flags = extras.flags;
+        if let Some(gradient) = &extras.text_gradient {
+            let row = gradient_row(entry, gradient, viewport_w, viewport_h)?;
+            rev2_ref = side_tables.intern_gradient(row);
+            rev2_flags |= EXTRAS_TEXT_GRADIENT_BIT;
+        } else {
+            rev2_flags &= !EXTRAS_TEXT_GRADIENT_BIT;
+        }
+        // `::selection` pseudo rows carry the selectionStyle slot bit.
+        if entry.is_selection_pseudo {
+            rev2_flags |= EXTRAS_SELECTION_STYLE_BIT;
+        }
+        gradient_registry_size = Some(side_tables.gradients.len() as u32);
+    }
+    let use_rev2 = schema_rev == STYLE_SCHEMA_REV_2 && (rev2_flags != 0 || rev2_ref != 0);
+    let emitted_rev = if use_rev2 { STYLE_SCHEMA_REV_2 } else if schema_rev >= STYLE_SCHEMA_REV_1 { STYLE_SCHEMA_REV_1 } else { STYLE_SCHEMA_REV_0 };
+
     // Rev1 extension words 120..125. Rev0 inputs leave them zero and keep
     // word 0 == 0 so the legacy 128-word record stays byte-identical.
-    if schema_rev == STYLE_SCHEMA_REV_1 {
-        words[W_SCHEMA_REV] = STYLE_SCHEMA_REV_1;
+    // Rev2 reuses the exact rev1 payload and adds the extras-only pack in
+    // words 126/127.
+    if emitted_rev == STYLE_SCHEMA_REV_1 || emitted_rev == STYLE_SCHEMA_REV_2 {
+        words[W_SCHEMA_REV] = emitted_rev;
         words[W_DISPLAY_OVERRIDE] = side_display_code(raw_display).ok_or_else(err_non_rep)?;
         words[W_TEXT_OVERFLOW] = text_overflow_code(entry);
         let (va_unit, va_value_bits) = vertical_align_numeric(entry);
@@ -2463,14 +2491,19 @@ pub(crate) fn emit_node(
         words[W_FONT_CHAIN_ID] = 0;
         words[W_TRANSFORM_PCT_FLAGS] = transform_pct_flags;
     }
-    // Release fail-closed self-check: an invalid rev0/rev1 record would fail
-    // the row (error 1 + side-table rollback) instead of being emitted.
-    let validation = if schema_rev == STYLE_SCHEMA_REV_1 {
+    if use_rev2 {
+        words[W_EXTRAS_FLAGS] = rev2_flags;
+        words[W_EXTRAS_REF] = rev2_ref;
+    }
+    // Release fail-closed self-check: an invalid rev0/rev1/rev2 record would
+    // fail the row (error 1 + side-table rollback) instead of being emitted.
+    let validation = if emitted_rev == STYLE_SCHEMA_REV_1 || emitted_rev == STYLE_SCHEMA_REV_2 {
         crate::rev1::validate_style_record(
             &words,
             &crate::rev1::ValidateOptions {
                 font_chain_registry_size: None,
                 expected_transform_pct_flags: Some(transform_pct_flags),
+                gradient_registry_size,
             },
         )
     } else {

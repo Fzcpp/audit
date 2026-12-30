@@ -130,14 +130,92 @@ pub const W_IMAGE_REF: usize = 119;
 // Schema rev marker (word 0) + rev1 extension words 120..127 (M112).
 pub const STYLE_SCHEMA_REV_0: u32 = 0;
 pub const STYLE_SCHEMA_REV_1: u32 = 1;
+/// Schema rev 2 (M369 W3.5 S4b): rev1 payload words 120..125 + extras pack
+/// in words 126/127 (see `rev1.rs` rev2 validation).
+pub const STYLE_SCHEMA_REV_2: u32 = 2;
 pub const W_DISPLAY_OVERRIDE: usize = 120;
 pub const W_TEXT_OVERFLOW: usize = 121;
 pub const W_VERTICAL_ALIGN_UNIT: usize = 122;
 pub const W_VERTICAL_ALIGN_VALUE: usize = 123;
 pub const W_FONT_CHAIN_ID: usize = 124;
 pub const W_TRANSFORM_PCT_FLAGS: usize = 125;
+/// Rev0/rev1 reserved zero; rev2 extras flags word (M369).
 pub const W_RESERVED_126: usize = 126;
+/// Rev0/rev1 reserved zero; rev2 extras ref word (M369).
 pub const W_RESERVED_127: usize = 127;
+pub const W_EXTRAS_FLAGS: usize = 126;
+pub const W_EXTRAS_REF: usize = 127;
+
+// Rev2 word 126 packed extras flags (mirror STYLE_V2_REV2_FLAG in
+// src/air-contracts/style-record-v2.mjs).
+pub const EXTRAS_MIX_BLEND_SHIFT: u32 = 0;
+pub const EXTRAS_MIX_BLEND_MASK: u32 = 0x1f;
+pub const EXTRAS_ISOLATION_SHIFT: u32 = 5;
+pub const EXTRAS_ISOLATION_MASK: u32 = 0x3;
+pub const EXTRAS_TEXT_DECORATION_SHIFT: u32 = 7;
+pub const EXTRAS_TEXT_DECORATION_MASK: u32 = 0x3;
+pub const EXTRAS_SELECTION_STYLE_SHIFT: u32 = 9;
+pub const EXTRAS_SELECTION_STYLE_BIT: u32 = 1 << 9;
+pub const EXTRAS_TEXT_GRADIENT_SHIFT: u32 = 10;
+pub const EXTRAS_TEXT_GRADIENT_BIT: u32 = 1 << 10;
+pub const EXTRAS_RADIUS_PERCENT_SHIFT: u32 = 11;
+pub const EXTRAS_RADIUS_PERCENT_MASK: u32 = 0xf;
+pub const EXTRAS_OUTLINE_STYLE_SHIFT: u32 = 15;
+pub const EXTRAS_OUTLINE_STYLE_MASK: u32 = 0xf;
+pub const EXTRAS_OUTLINE_WIDTH_PRESENT_SHIFT: u32 = 19;
+pub const EXTRAS_OUTLINE_WIDTH_PRESENT_BIT: u32 = 1 << 19;
+pub const EXTRAS_FLAGS_KNOWN_MASK: u32 = 0xfffff;
+
+// Rev2 mix-blend-mode codes (mirror render kernel BLEND_CODE_* and JS
+// STYLE_V2_REV2_BLEND: 0 normal, 1 multiply .. 15 luminosity, 16 plus-lighter).
+pub const BLEND_CODE_NORMAL: u32 = 0;
+pub const BLEND_CODE_MULTIPLY: u32 = 1;
+pub const BLEND_CODE_SCREEN: u32 = 2;
+pub const BLEND_CODE_OVERLAY: u32 = 3;
+pub const BLEND_CODE_DARKEN: u32 = 4;
+pub const BLEND_CODE_LIGHTEN: u32 = 5;
+pub const BLEND_CODE_COLOR_DODGE: u32 = 6;
+pub const BLEND_CODE_COLOR_BURN: u32 = 7;
+pub const BLEND_CODE_HARD_LIGHT: u32 = 8;
+pub const BLEND_CODE_SOFT_LIGHT: u32 = 9;
+pub const BLEND_CODE_DIFFERENCE: u32 = 10;
+pub const BLEND_CODE_EXCLUSION: u32 = 11;
+pub const BLEND_CODE_HUE: u32 = 12;
+pub const BLEND_CODE_SATURATION: u32 = 13;
+pub const BLEND_CODE_COLOR: u32 = 14;
+pub const BLEND_CODE_LUMINOSITY: u32 = 15;
+pub const BLEND_CODE_PLUS_LIGHTER: u32 = 16;
+pub const BLEND_CODE_MAX: u32 = 16;
+
+// Rev2 isolation codes.
+pub const ISOLATION_CODE_AUTO: u32 = 0;
+pub const ISOLATION_CODE_ISOLATE: u32 = 1;
+pub const ISOLATION_CODE_MAX: u32 = 1;
+
+// Rev2 textDecoration line bits (word 126 bits 7..8).
+pub const TEXT_DECORATION_UNDERLINE: u32 = 1 << 0;
+pub const TEXT_DECORATION_LINE_THROUGH: u32 = 1 << 1;
+pub const TEXT_DECORATION_MASK: u32 = 0b11;
+
+// Rev2 radiusPercent per-corner bits (word 126 bits 11..14).
+pub const RADIUS_PERCENT_TOP_LEFT: u32 = 1 << 0;
+pub const RADIUS_PERCENT_TOP_RIGHT: u32 = 1 << 1;
+pub const RADIUS_PERCENT_BOTTOM_RIGHT: u32 = 1 << 2;
+pub const RADIUS_PERCENT_BOTTOM_LEFT: u32 = 1 << 3;
+pub const RADIUS_PERCENT_MASK: u32 = 0b1111;
+
+// Rev2 outlineStyle codes (word 126 bits 15..18; 0 = none/unset).
+pub const OUTLINE_STYLE_NONE: u32 = 0;
+pub const OUTLINE_STYLE_AUTO: u32 = 1;
+pub const OUTLINE_STYLE_DOTTED: u32 = 2;
+pub const OUTLINE_STYLE_DASHED: u32 = 3;
+pub const OUTLINE_STYLE_SOLID: u32 = 4;
+pub const OUTLINE_STYLE_DOUBLE: u32 = 5;
+pub const OUTLINE_STYLE_GROOVE: u32 = 6;
+pub const OUTLINE_STYLE_RIDGE: u32 = 7;
+pub const OUTLINE_STYLE_INSET: u32 = 8;
+pub const OUTLINE_STYLE_OUTSET: u32 = 9;
+pub const OUTLINE_STYLE_MAX: u32 = 9;
 
 // Rev1 word 120 displayOverride codes (mirror layout SIDE_DISPLAY_*).
 pub const SIDE_DISPLAY_UNSET: u32 = 0;

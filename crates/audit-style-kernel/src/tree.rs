@@ -10,7 +10,9 @@
 //!   f64 default_font_size
 //!   u32 flags (bit0 = UA default rules enabled, bit1 = emit StyleRecord v2
 //!       schema rev 1 words 120..125; bit1 clear keeps rev0 records
-//!       byte-identical to the pre-rev1 emitter; bit2 = four f64 safe-area
+//!       byte-identical to the pre-rev1 emitter; bit4 = emit schema rev 2
+//!       (rev1 words 120..125 + extras pack words 126/127, M369; wins over
+//!       bit1); bit2 = four f64 safe-area
 //!       insets (top, right, bottom, left) follow the flags word before the
 //!       nodes; bit2 clear keeps the pre-M236 byte layout and defaults the
 //!       insets to 0; bit3 = media-context + global pseudo-state block, see
@@ -73,10 +75,18 @@ pub const TREE_FLAG_SAFE_AREA_INSETS: u32 = 1 << 2;
 /// the pre-M248 byte layout and every media input falls back to the JS
 /// `normalizeViewport` defaults.
 pub const TREE_FLAG_MEDIA_CONTEXT: u32 = 1 << 3;
+/// Header `flags` bit4: emit StyleRecord v2 schema rev 2 (M369 W3.5 S4b):
+/// the rev1 payload words 120..125 plus the extras-only pack in words
+/// 126/127. Clear keeps the pre-M369 byte layout (bit1 -> rev1, neither ->
+/// rev0); when both bit1 and bit4 are set, bit4 wins (schema rev 2).
+pub const TREE_FLAG_SCHEMA_REV2: u32 = 1 << 4;
 /// All header flag bits known to this decoder; any other bit fails closed
 /// with `TREE_ERR_BAD_FLAG`.
-pub const TREE_FLAG_KNOWN_MASK: u32 =
-    TREE_FLAG_UA_DEFAULTS | TREE_FLAG_SCHEMA_REV1 | TREE_FLAG_SAFE_AREA_INSETS | TREE_FLAG_MEDIA_CONTEXT;
+pub const TREE_FLAG_KNOWN_MASK: u32 = TREE_FLAG_UA_DEFAULTS
+    | TREE_FLAG_SCHEMA_REV1
+    | TREE_FLAG_SAFE_AREA_INSETS
+    | TREE_FLAG_MEDIA_CONTEXT
+    | TREE_FLAG_SCHEMA_REV2;
 
 /// Wire codes of the `pointer` / `any-pointer` media-context word.
 pub const MEDIA_POINTER_UNSET: u32 = 0;
@@ -513,7 +523,13 @@ pub fn decode_tree(bytes: &[u8]) -> Result<Tree, u32> {
         viewport_h,
         default_font_size,
         ua_defaults: (flags & TREE_FLAG_UA_DEFAULTS) != 0,
-        schema_rev: if (flags & TREE_FLAG_SCHEMA_REV1) != 0 { 1 } else { 0 },
+        schema_rev: if (flags & TREE_FLAG_SCHEMA_REV2) != 0 {
+            2
+        } else if (flags & TREE_FLAG_SCHEMA_REV1) != 0 {
+            1
+        } else {
+            0
+        },
         safe_area,
         media,
         global_pseudo_state_bits,
@@ -854,6 +870,24 @@ mod tests {
         .unwrap();
         assert_eq!(rev1_only.schema_rev, 1);
         assert!(!rev1_only.ua_defaults);
+        let rev2 = decode_tree(&encode_tree_with_flags_for_test(
+            10.0,
+            10.0,
+            16.0,
+            TREE_FLAG_UA_DEFAULTS | TREE_FLAG_SCHEMA_REV2,
+            &nodes,
+        ))
+        .unwrap();
+        assert_eq!(rev2.schema_rev, 2);
+        let rev2_both = decode_tree(&encode_tree_with_flags_for_test(
+            10.0,
+            10.0,
+            16.0,
+            TREE_FLAG_SCHEMA_REV1 | TREE_FLAG_SCHEMA_REV2,
+            &nodes,
+        ))
+        .unwrap();
+        assert_eq!(rev2_both.schema_rev, 2, "bit4 wins over bit1");
     }
 
     #[test]
@@ -1069,12 +1103,13 @@ mod tests {
             1000.0,
             800.0,
             16.0,
-            TREE_FLAG_UA_DEFAULTS | (1 << 4),
+            TREE_FLAG_UA_DEFAULTS | (1 << 5),
             &nodes,
         );
         assert_eq!(decode_tree(&unknown_flag).unwrap_err(), TREE_ERR_BAD_FLAG);
         assert_eq!(TREE_FLAG_MEDIA_CONTEXT, 1 << 3);
-        assert_eq!(TREE_FLAG_KNOWN_MASK & !(0x0f), 0);
+        assert_eq!(TREE_FLAG_SCHEMA_REV2, 1 << 4);
+        assert_eq!(TREE_FLAG_KNOWN_MASK & !(0x1f), 0);
     }
 
     #[test]
