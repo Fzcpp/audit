@@ -3,8 +3,10 @@
  *
  * Bridges the merged air-font pieces into the object shape expected by `air-runtime`:
  *   - font shaper from `audit_font_shaper.wasm` (or an injected prebuilt shaper),
- *   - metrics provider (shaper-backed when a face was opened via `fontBytes`, deterministic
- *     size-based fallback otherwise so glyph rasterization can work from platform bytes alone),
+ *   - metrics provider: the Rust FontAsset authority (`options.fontAsset` / `options.fontAssets`)
+ *     is the only production metric path (M273). Explicit shaper face inputs (`fontBytes` /
+ *     `fontFaces`) keep their Rust `fs_*` wasm-backed metrics for rasterization tests; an
+ *     engine with neither fails closed on every metric query (no heuristic fallback),
  *   - glyph atlas (`createGlyphAtlas`) filled on demand by `air-runtime` through
  *     `platform.rasterizeGlyph` + `atlas.addGlyphFromPlatform`,
  *   - `layoutText(options)` (air-font text layout), `emitGlyphQuads(options)` (air-font quads),
@@ -33,7 +35,8 @@
  *   - limits: no complex shaping (GSUB), no lazy byte loading, and host `platform.loadFont` has
  *     no weight/style parameters (see font-faces.mjs header).
  *
- * FontAsset metrics mode (M1498, additive; runtime read-only truth from air-font/font-asset.mjs):
+ * FontAsset metrics authority (M1498, sole metric authority since M273; runtime read-only truth
+ * from air-font/font-asset.mjs):
  *   - `options.fontAsset` (decoded FontAsset object, encode-shape object, descriptor
  *     `{ family?, asset | fontAsset | bytes }`, or raw FAF1 Uint8Array/ArrayBuffer) and
  *     `options.fontAssets` (family -> asset map, Map, ordered array, or a single asset) supply
@@ -58,21 +61,24 @@
  *     reported verbatim. Descent is a positive magnitude like the shaper contract, so
  *     `lineHeightPx = ascentPx + descentPx + lineGapPx` (FAF1 lineGap may be negative, matching
  *     shaper's `lineHeight - (ascent + descent)` convention).
- *   - Provider precedence: explicit `options.metricsProvider` override > FontAsset provider >
- *     shaper-backed provider (`fontFaces`/`fontBytes`) > legacy deterministic fallback.
- *     FontAsset mode does not require a wasm shaper when no raw face bytes are opened.
+ *   - Sole metric authority (M273): the baked FontAsset (`options.fontAsset` /
+ *     `options.fontAssets`) is the only production metric path. The explicit
+ *     `options.metricsProvider` injection is rejected (METRICS_PROVIDER_UNSUPPORTED), the
+ *     legacy deterministic fallback (`0.5em` advance / `0.8em`+`0.2em` ascent/descent) and the
+ *     `1.2em` measureText line-height guess are deleted. A FontAsset-less engine without
+ *     explicit shaper face metrics fails closed with `AIR_ASSEMBLY_INVALID_OPTIONS`
+ *     (`details.reason = 'FONT_ASSET_REQUIRED'`) on every metric query. Shaper-backed metrics
+ *     (Rust `fs_*` wasm) remain only for explicit `fontBytes`/`fontFaces` face inputs and
+ *     fail closed when the shaper returns invalid metrics (no synthetic em guess).
+ *     FontAsset mode does not require a wasm shaper when no raw face bytes are opened
+ *     (a shaper is still created for `fontBytes`/`fontFaces` rasterization only).
  *   - Coverage is never guessed: an asset covers a code point only when
  *     `advanceForCodePoint(asset, cp)` is a finite number AND (when the asset carries a
  *     non-empty `coverageIntervals` table) `codePointInIntervals(asset.coverageIntervals, cp)`
  *     is true. Uncovered code points walk the supplied FontAsset fallback chain; when every
- *     supplied asset lacks the glyph, strict mode (default `strictFontAsset: true`) throws a
- *     `FontAssetMissingAdvanceError` (RangeError carrying codePoint/family) instead of the
- *     legacy `sizePx * 0.5` guess. `strictFontAsset: false` opts into shaper-backed real
- *     metrics for uncovered glyphs when a shaper face is open; it still never returns the
- *     deterministic `0.5em` fallback.
- *   - In FontAsset mode `measureText` uses the baked real line height instead of the legacy
- *     `1.2em` guess; shaper/fake-provider/no-face modes keep their legacy defaults (pinned by
- *     existing assembly tests).
+ *     supplied asset lacks the glyph, a `FontAssetMissingAdvanceError` (RangeError carrying
+ *     codePoint/family) is thrown. There is no relaxed mode (`strictFontAsset: false` deleted)
+ *     and no fallback to shaper metrics or any heuristic when a FontAsset is supplied.
  *   - M192: `fontEngine.getFontAssetSources()` exposes the ordered FontAsset entries with
  *     their canonical FAF1 bytes (`{ family, familyKey, primary, label, bytes }`, shared
  *     read-only Uint8Array) so the Rust layout kernel registers them via
@@ -849,20 +855,15 @@ export function fontDescriptorFromStyle(style, defaultFamily = 'font', defaultSi
  * @param {Array<string|string[]|object>} [options.fontFamilies] fallback chain descriptors
  * @param {string} [options.fontFamily]
  * @param {number} [options.defaultFontSizePx]
- * @param {object} [options.metricsProvider] explicit override { getAdvance, getMetrics, getKern? }
- *   (wins over FontAsset and shaper metrics; FontAsset options are still validated)
- * @param {object|Uint8Array|ArrayBuffer} [options.fontAsset] FontAsset (decoded object, encode-shape
- *   object, `{ family?, asset|fontAsset|bytes }` descriptor, or raw FAF1 bytes) backing the
- *   metrics provider in FontAsset mode (M1498). Plain objects need an explicit `version` or
+ * @param {object|Uint8Array|ArrayBuffer} [options.fontAsset] REQUIRED FontAsset (decoded object,
+ *   encode-shape object, `{ family?, asset|fontAsset|bytes }` descriptor, or raw FAF1 bytes)
+ *   backing the metrics provider (M1498/M273). Plain objects need an explicit `version` or
  *   v2 units fields (version-less legacy px-shaped objects fail closed; see file header)
  * @param {object|Array|Map} [options.fontAssets] additional FontAssets for family lookup and the
  *   missing-glyph fallback chain: `{ family: assetOrBytes }` map, Map, ordered array, or a single
- *   asset; when every supplied asset lacks a code point strict mode throws
- *   `FontAssetMissingAdvanceError` instead of guessing `0.5em`
+ *   asset; when every supplied asset lacks a code point `FontAssetMissingAdvanceError` is thrown
+ *   instead of guessing `0.5em`
  * @param {string} [options.fontAssetFamily] explicit family binding for `options.fontAsset`
- * @param {boolean} [options.strictFontAsset=true] when true (default whenever a FontAsset is
- *   supplied) uncovered code points throw instead of delegating; false opts into shaper-backed
- *   real metrics for uncovered glyphs when a shaper face is open (never the 0.5em fallback)
  * @param {function} [options.resolveFontFamilyList] StyleResolver font-family intern lookup
  *   `(ref) => raw CSS font-family string | null`; lets style records carrying `fontFamilyStrId`
  *   resolve their complete family list
@@ -874,6 +875,17 @@ export function fontDescriptorFromStyle(style, defaultFamily = 'font', defaultSi
 export function createAssemblyFontEngine(options = {}) {
   if (!options || typeof options !== 'object' || Array.isArray(options)) {
     throw airAssemblyError(AIR_ASSEMBLY_ERROR.INVALID_OPTIONS, 'createAssemblyFontEngine: options object is required');
+  }
+  // M273: explicit options.metricsProvider injection is removed — the Rust FontAsset
+  // authority is the only metric path. Callers must supply a baked FontAsset (web/wx
+  // boot already reject metricsProvider; wx's explicit fontMetricsProvider path now
+  // fails closed at assembly creation instead of injecting JS metric sources).
+  if (options.metricsProvider !== undefined && options.metricsProvider !== null) {
+    throw airAssemblyError(
+      AIR_ASSEMBLY_ERROR.INVALID_OPTIONS,
+      'createAssemblyFontEngine: options.metricsProvider is no longer supported; the Rust FontAsset authority is the only metric path (supply options.fontAsset/options.fontAssets)',
+      { reason: 'METRICS_PROVIDER_UNSUPPORTED' },
+    );
   }
   const defaultSizePx = positiveNumber(
     options.defaultFontSizePx !== undefined ? options.defaultFontSizePx : options.fontSizePx,
@@ -931,9 +943,19 @@ export function createAssemblyFontEngine(options = {}) {
       } else {
         try {
           bytes = encodeFontAsset(asset);
-        } catch (_encodeError) {
-          bytes = null;
+        } catch (err) {
+          throw airAssemblyError(
+            AIR_ASSEMBLY_ERROR.INVALID_OPTIONS,
+            `createAssemblyFontEngine: ${label} could not be encoded to canonical FAF1 bytes: ${errorMessage(err)}`,
+            { cause: err },
+          );
         }
+      }
+      if (!bytes || bytes.byteLength === 0) {
+        throw airAssemblyError(
+          AIR_ASSEMBLY_ERROR.INVALID_OPTIONS,
+          `createAssemblyFontEngine: ${label} resolved to empty FAF1 bytes`,
+        );
       }
       const entry = {
         family: explicit,
@@ -994,8 +1016,6 @@ export function createAssemblyFontEngine(options = {}) {
     label: entry.label,
     bytes: entry.bytes,
   })));
-  // Default TRUE whenever a FontAsset is supplied: no guessed 0.5em fallback branch.
-  const strictFontAsset = options.strictFontAsset === undefined ? true : Boolean(options.strictFontAsset);
 
   let shaper = options.shaper && typeof options.shaper === 'object'
     && typeof options.shaper.getAdvance === 'function'
@@ -1539,15 +1559,9 @@ export function createAssemblyFontEngine(options = {}) {
     return rasterCopy({ family, sizePx: resolvedSizePx });
   }
 
-  // Metrics provider precedence (M1498): explicit options.metricsProvider > FontAsset
-  // (options.fontAsset / options.fontAssets) > shaper-backed (multi-face or opened face)
-  // > legacy deterministic fallback. FontAsset mode never returns the 0.5em guess.
-  const explicitMetricsProvider = options.metricsProvider && typeof options.metricsProvider === 'object'
-    && typeof options.metricsProvider.getAdvance === 'function'
-    && typeof options.metricsProvider.getMetrics === 'function'
-    ? options.metricsProvider
-    : null;
-
+  // Shaper-backed metrics (Rust fs_* wasm through the injected shaper) stay reachable
+  // only for explicit shaper face inputs (multi-face fontFaces / opened fontBytes);
+  // they inherit real Rust metrics and NEVER fall back to synthetic em guesses.
   let shaperBackedMetricsProvider = null;
   if (multiResolver) {
     shaperBackedMetricsProvider = {
@@ -1637,7 +1651,13 @@ export function createAssemblyFontEngine(options = {}) {
         const m = chain.length > 0
           ? shaper.getMetrics(multiResolver.descriptorOf(chain[0], spec.sizePx))
           : shaper.getMetrics(resolveFaceSpec(face));
-        return m && typeof m === 'object' ? { ...m } : { unitsPerEm: 1000, ascent: defaultSizePx * 0.8, descent: defaultSizePx * 0.2, lineGap: 0 };
+        if (!m || typeof m !== 'object') {
+          throw airAssemblyError(
+            AIR_ASSEMBLY_ERROR.INVALID_OPTIONS,
+            'createAssemblyFontEngine: shaper returned invalid metrics (synthetic em fallback removed)',
+          );
+        }
+        return { ...m };
       },
     };
   } else if (faceOpened) {
@@ -1653,44 +1673,45 @@ export function createAssemblyFontEngine(options = {}) {
       },
       getMetrics(face) {
         const m = shaper.getMetrics(resolveFaceSpec(face));
-        return m && typeof m === 'object' ? { ...m } : { unitsPerEm: 1000, ascent: defaultSizePx * 0.8, descent: defaultSizePx * 0.2, lineGap: 0 };
+        if (!m || typeof m !== 'object') {
+          throw airAssemblyError(
+            AIR_ASSEMBLY_ERROR.INVALID_OPTIONS,
+            'createAssemblyFontEngine: shaper returned invalid metrics (synthetic em fallback removed)',
+          );
+        }
+        return { ...m };
       },
     };
   }
 
-  // Deterministic size-based fallback metrics when no face bytes were provided. Declared with
-  // two parameters so air-font's metric reader detects the (face, codePoint) calling convention.
-  const legacyFallbackMetricsProvider = {
-    hasKerning: false,
-    getAdvance(face, _codePoint) {
-      const spec = fontDescriptorFromStyle(face, defaultFamily, defaultSizePx);
-      return spec.sizePx * 0.5;
-    },
-    getKern(_face, _leftCodePoint, _rightCodePoint) {
-      return 0;
-    },
-    getMetrics(face) {
-      const spec = fontDescriptorFromStyle(face, defaultFamily, defaultSizePx);
-      const ascent = spec.sizePx * 0.8;
-      const descent = spec.sizePx * 0.2;
-      return {
-        unitsPerEm: 1000,
-        ascent,
-        descent,
-        lineGap: 0,
-        ascentPx: ascent,
-        descentPx: descent,
-        lineGapPx: 0,
-        lineHeightPx: spec.sizePx,
-        sizePx: spec.sizePx,
-      };
-    },
-  };
+  // Sole metric authority (M273): in production the FontAsset provider is the only metrics
+  // source. The former legacy deterministic fallback (0.5em advance, 0.8em/0.2em
+  // ascent/descent) and the 1.2em measureText line-height guess are deleted; when neither a
+  // FontAsset nor explicit shaper face metrics exist every metric query fails closed.
+  function fontAssetRequiredError() {
+    return airAssemblyError(
+      AIR_ASSEMBLY_ERROR.INVALID_OPTIONS,
+      'createAssemblyFontEngine: a baked FontAsset (options.fontAsset / options.fontAssets) is required; the Rust FontAsset authority is the only metric path (JS legacy/0.5em/1.2em metric fallbacks are removed)',
+      { reason: 'FONT_ASSET_REQUIRED' },
+    );
+  }
 
-  function createFontAssetMetricsProvider(realFallbackProvider) {
+  function createMissingFontAssetMetricsProvider() {
+    return {
+      hasKerning: false,
+      fontAssetBacked: false,
+      getAdvance() { throw fontAssetRequiredError(); },
+      getAdvanceForCodePoint() { throw fontAssetRequiredError(); },
+      resolveForCodePoint() { throw fontAssetRequiredError(); },
+      getFontId() { throw fontAssetRequiredError(); },
+      getKern() { throw fontAssetRequiredError(); },
+      getMetrics() { throw fontAssetRequiredError(); },
+    };
+  }
+
+  function createFontAssetMetricsProvider() {
     const entries = fontAssetEntries;
     const primaryEntry = fontAssetPrimaryEntry;
-    const strict = strictFontAsset;
 
     function requestedFamilyNames(face) {
       const names = [];
@@ -1813,9 +1834,6 @@ export function createAssemblyFontEngine(options = {}) {
           const found = findCoveringEntry(candidates, cp);
           if (found) return found.advance * (spec.sizePx / found.entry.asset.fontSizePx);
         }
-        if (!strict && realFallbackProvider) {
-          return realFallbackProvider.getAdvance(face, codePoint);
-        }
         throw missingAdvanceError(face, codePoint, names, candidates);
       },
       getAdvanceForCodePoint(face, codePoint) {
@@ -1835,31 +1853,6 @@ export function createAssemblyFontEngine(options = {}) {
             };
           }
         }
-        if (!strict && realFallbackProvider) {
-          if (typeof realFallbackProvider.getAdvanceForCodePoint === 'function') {
-            return realFallbackProvider.getAdvanceForCodePoint(face, codePoint);
-          }
-          const advance = realFallbackProvider.getAdvance(face, codePoint);
-          let fallbackFace = names.length > 0 ? names[0] : defaultFamily;
-          let fallbackFontId = fontIdOfFace({ family: fallbackFace, weight: spec.weight, style: spec.style, faceIndex: 0 });
-          let fallbackCovered = false;
-          if (typeof realFallbackProvider.resolveForCodePoint === 'function') {
-            const resolution = realFallbackProvider.resolveForCodePoint(face, cp !== null ? cp : codePoint);
-            if (resolution && typeof resolution === 'object') {
-              if (typeof resolution.face === 'string' && resolution.face) fallbackFace = resolution.face;
-              if (resolution.fontId !== undefined) fallbackFontId = resolution.fontId;
-              fallbackCovered = resolution.covered === true;
-            }
-          }
-          return {
-            codePoint: cp !== null ? cp : codePoint,
-            advance,
-            face: fallbackFace,
-            fontId: fallbackFontId,
-            covered: fallbackCovered,
-            fontAsset: false,
-          };
-        }
         throw missingAdvanceError(face, codePoint, names, candidates);
       },
       resolveForCodePoint(face, codePoint) {
@@ -1878,19 +1871,6 @@ export function createAssemblyFontEngine(options = {}) {
             };
           }
         }
-        if (!strict && realFallbackProvider) {
-          if (typeof realFallbackProvider.resolveForCodePoint === 'function') {
-            return realFallbackProvider.resolveForCodePoint(face, cp !== null ? cp : codePoint);
-          }
-          const fallbackFace = names.length > 0 ? names[0] : defaultFamily;
-          return {
-            codePoint: cp !== null ? cp : codePoint,
-            face: fallbackFace,
-            fontId: fontIdOfFace({ family: fallbackFace, weight: spec.weight, style: spec.style, faceIndex: 0 }),
-            covered: false,
-            fontAsset: false,
-          };
-        }
         throw missingAdvanceError(face, codePoint, names, candidates);
       },
       getFontId(face, codePoint) {
@@ -1900,10 +1880,6 @@ export function createAssemblyFontEngine(options = {}) {
         if (cp !== null) {
           const found = findCoveringEntry(candidates, cp);
           if (found) return entryFontId(found.entry, spec, names);
-        }
-        if (!strict && realFallbackProvider) {
-          if (typeof realFallbackProvider.getFontId === 'function') return realFallbackProvider.getFontId(face, codePoint);
-          return null;
         }
         throw missingAdvanceError(face, codePoint, names, candidates);
       },
@@ -1923,10 +1899,6 @@ export function createAssemblyFontEngine(options = {}) {
           // Left glyph belongs to this asset; a right glyph covered by another supplied asset
           // is a cross-asset pair and kerning never crosses fonts (shaper multi-face parity).
           if (findCoveringEntry(candidates, rightCp)) return 0;
-        }
-        if (!strict && realFallbackProvider && typeof realFallbackProvider.getKern === 'function') {
-          const k = realFallbackProvider.getKern(face, leftCodePoint, rightCodePoint);
-          return Number.isFinite(k) ? k : 0;
         }
         if (leftCp === null || !leftFound) {
           throw missingAdvanceError(face, leftCodePoint, names, candidates);
@@ -1975,18 +1947,8 @@ export function createAssemblyFontEngine(options = {}) {
     };
   }
 
-  let metricsProvider = null;
-  let fontAssetProvider = null;
-  if (explicitMetricsProvider) {
-    metricsProvider = explicitMetricsProvider;
-  } else if (fontAssetMode) {
-    fontAssetProvider = createFontAssetMetricsProvider(shaperBackedMetricsProvider);
-    metricsProvider = fontAssetProvider;
-  } else if (shaperBackedMetricsProvider) {
-    metricsProvider = shaperBackedMetricsProvider;
-  } else {
-    metricsProvider = legacyFallbackMetricsProvider;
-  }
+  const fontAssetProvider = fontAssetMode ? createFontAssetMetricsProvider() : null;
+  const metricsProvider = fontAssetProvider || shaperBackedMetricsProvider || createMissingFontAssetMetricsProvider();
 
   const baseFont = Object.freeze({ family: defaultFamily, weight: defaultWeight, style: defaultStyle, sizePx: defaultSizePx });
   let disposed = false;
@@ -2031,19 +1993,34 @@ export function createAssemblyFontEngine(options = {}) {
     };
   }
 
-  // FontAsset layout truth (M1498): baked real line height replaces the legacy 1.2em guess
-  // in measureText when the FontAsset provider is active. Shaper/explicit-provider/no-face
-  // modes keep their legacy 1.2em default (pinned by existing unmodified tests).
-  function fontAssetMetricsLineHeightPx(fontSpec) {
-    if (!fontAssetProvider) return null;
-    try {
-      const metrics = fontAssetProvider.getMetrics(fontSpec);
-      if (!metrics || typeof metrics !== 'object') return null;
-      const lineHeight = Number(metrics.lineHeightPx);
-      return Number.isFinite(lineHeight) && lineHeight > 0 ? lineHeight : null;
-    } catch (_metricsError) {
-      return null;
+  // Layout truth (M1498/M273): measureText line height comes from explicit style truth or
+  // the active Rust metrics provider (FontAsset metrics or shaper metrics). The former
+  // 1.2em guess is deleted; a provider without a finite line height fails closed.
+  function metricsLineHeightPx(fontSpec) {
+    const metrics = metricsProvider.getMetrics(fontSpec);
+    if (!metrics || typeof metrics !== 'object') {
+      throw airAssemblyError(
+        AIR_ASSEMBLY_ERROR.INVALID_OPTIONS,
+        'font-engine measureText: metrics provider did not return metrics (the 1.2em heuristic is removed)',
+      );
     }
+    const rawLineHeight = metrics.lineHeightPx !== undefined ? metrics.lineHeightPx : metrics.lineHeight;
+    const lineHeight = Number(rawLineHeight);
+    if (Number.isFinite(lineHeight) && lineHeight > 0) return lineHeight;
+    const rawAscent = metrics.ascent !== undefined ? metrics.ascent
+      : (metrics.ascentPx !== undefined ? metrics.ascentPx : metrics.ascenderPx);
+    const rawDescent = metrics.descent !== undefined ? metrics.descent
+      : (metrics.descentPx !== undefined ? metrics.descentPx : metrics.descenderPx);
+    const rawLineGap = metrics.lineGap !== undefined ? metrics.lineGap : metrics.lineGapPx;
+    const ascent = Math.abs(Number(rawAscent));
+    const descent = Math.abs(Number(rawDescent));
+    const lineGap = Number(rawLineGap);
+    const natural = ascent + descent + (Number.isFinite(lineGap) && lineGap > 0 ? lineGap : 0);
+    if (Number.isFinite(natural) && natural > 0) return natural;
+    throw airAssemblyError(
+      AIR_ASSEMBLY_ERROR.INVALID_OPTIONS,
+      'font-engine measureText: metrics provider did not provide a finite line height (the 1.2em heuristic is removed)',
+    );
   }
 
   const fontEngine = {
@@ -2091,10 +2068,6 @@ export function createAssemblyFontEngine(options = {}) {
         ? (rawFont && typeof rawFont === 'object' ? safePlainCopy(rawFont) : rawFont)
         : (style || undefined);
       const font = layoutFontSpec(fontInput);
-      const metricsCandidate = safeGet(rawOpts, 'metricsProvider', null);
-      const metrics = metricsCandidate && typeof metricsCandidate === 'object'
-        ? metricsCandidate
-        : metricsProvider;
       const topWordSpacing = safeGet(rawOpts, 'wordSpacing', undefined);
       const rawWordSpacing = topWordSpacing !== undefined
         ? topWordSpacing
@@ -2117,7 +2090,7 @@ export function createAssemblyFontEngine(options = {}) {
           ? opts.letterSpacing
           : safeNumber(opts.letterSpacing, 0);
       }
-      return layoutTextImpl({ ...opts, font, metricsProvider: metrics, wordSpacing });
+      return layoutTextImpl({ ...opts, font, metricsProvider, wordSpacing });
     },
     /**
      * Layout-engine measure callback: returns `{ width, height, lines:[{x,y,w,h}] }`.
@@ -2139,14 +2112,9 @@ export function createAssemblyFontEngine(options = {}) {
         && Number.isFinite(Number(font.lineHeightPx)) && Number(font.lineHeightPx) > 0
         ? Number(font.lineHeightPx)
         : null;
-      const fontAssetLineHeightPx = fontAssetProvider !== null
-        ? fontAssetMetricsLineHeightPx(font)
-        : null;
       const lineHeightPx = Number.isFinite(rawLineHeight) && rawLineHeight > 0
         ? rawLineHeight
-        : (fontLineHeightPx !== null
-          ? fontLineHeightPx
-          : (fontAssetLineHeightPx !== null ? fontAssetLineHeightPx : fontSizePx * 1.2));
+        : (fontLineHeightPx !== null ? fontLineHeightPx : metricsLineHeightPx(font));
       const letterSpacing = safeNumber(s.letterSpacing, 0);
       const wordSpacing = wordSpacingPx(s.wordSpacing, fontSizePx);
       const rawWhiteSpace = s.whiteSpace;
@@ -2208,11 +2176,9 @@ export function createAssemblyFontEngine(options = {}) {
           : null,
         fontAssetCount: fontAssetEntries.length,
         fontAssetFamilies: fontAssetEntries.map((entry) => entry.family || null),
-        metricsSource: explicitMetricsProvider
-          ? 'explicit'
-          : (fontAssetProvider !== null && metricsProvider === fontAssetProvider
-            ? 'font-asset'
-            : (shaperBackedMetricsProvider !== null && metricsProvider === shaperBackedMetricsProvider ? 'shaper' : 'fallback')),
+        metricsSource: fontAssetProvider !== null
+          ? 'font-asset'
+          : (shaperBackedMetricsProvider !== null && metricsProvider === shaperBackedMetricsProvider ? 'shaper' : 'missing-font-asset'),
       };
     },
     dispose() {

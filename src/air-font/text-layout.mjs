@@ -118,10 +118,8 @@
  *   抛 TextLayoutError（name='TextLayoutError'，code/errorCode 见 TEXT_LAYOUT_ERROR），
  *   不再静默回退到 0.8em/0.2em 合成度量或 0 宽/0 kern 猜测；provider 自身抛出的异常
  *   （含 authority 的 FontShaperAuthorityError）原样向外传播。
- * - 仅当显式传入 options.metricsOracle（true 或 { ascentEm, descentEm } 有限非负数）时才允许在
- *   provider 缺少 ascent/descent 时使用合成 em 比例（测试 oracle）；此时结果带
- *   syntheticMetrics: true 与 syntheticMetricsOracle 记录所用比例。provider 自带真实
- *   ascent/descent 时 oracle 不生效也不出现在结果中。
+ * - M273：metricsOracle（0.8em/0.2em 合成 em 比例）已删除，缺失 ascent/descent 一律
+ *   fail-closed 抛 METRICS_UNAVAILABLE。
  */
 
 import { WHITE_SPACE, TEXT_ALIGN, TEXT_TRANSFORM } from '../air-contracts/style-contract.mjs';
@@ -137,11 +135,8 @@ export const TEXT_LAYOUT_ERROR = Object.freeze({
   METRICS_PROVIDER_REQUIRED: 'METRICS_PROVIDER_REQUIRED',
   METRICS_UNAVAILABLE: 'METRICS_UNAVAILABLE',
   METRICS_SOURCE_CONFLICT: 'METRICS_SOURCE_CONFLICT',
-  METRICS_ORACLE_INVALID: 'METRICS_ORACLE_INVALID',
   INVALID_FONT_AUTHORITY: 'INVALID_FONT_AUTHORITY',
 });
-
-export const LEGACY_SYNTHETIC_METRICS_ORACLE = Object.freeze({ ascentEm: 0.8, descentEm: 0.2 });
 
 export class TextLayoutError extends Error {
   constructor(message, code, details = undefined) {
@@ -1528,25 +1523,6 @@ function isFontShaperAuthorityLike(value) {
   }
 }
 
-function resolveMetricsOracle(raw) {
-  if (raw === undefined || raw === null || raw === false) return null;
-  if (raw === true) {
-    return { ascentEm: LEGACY_SYNTHETIC_METRICS_ORACLE.ascentEm, descentEm: LEGACY_SYNTHETIC_METRICS_ORACLE.descentEm };
-  }
-  if (typeof raw === 'object') {
-    const ascentEm = safeFiniteNumber(safeGet(raw, 'ascentEm'));
-    const descentEm = safeFiniteNumber(safeGet(raw, 'descentEm'));
-    if (Number.isFinite(ascentEm) && ascentEm >= 0 && Number.isFinite(descentEm) && descentEm >= 0) {
-      return { ascentEm, descentEm };
-    }
-  }
-  throw layoutError(
-    'layoutText metricsOracle must be true or { ascentEm, descentEm } with finite non-negative numbers',
-    TEXT_LAYOUT_ERROR.METRICS_ORACLE_INVALID,
-    { oracleType: typeof raw },
-  );
-}
-
 function resolveLayoutMetricsProvider(opts) {
   const provider = opts.metricsProvider;
   const authorities = [];
@@ -1589,7 +1565,7 @@ function resolveLayoutMetricsProvider(opts) {
   );
 }
 
-function makeMetricReader(metricsProviderInput, fontSpec, options = {}) {
+function makeMetricReader(metricsProviderInput, fontSpec) {
   // A FontShaperAuthority is normalized through its own provider adapter so
   // its face-size guard, NO_FACE / DISPOSED / ENGINE_STATE_CONFLICT errors and
   // parsed-face metrics reach layoutText unchanged (fail-closed).
@@ -1607,10 +1583,6 @@ function makeMetricReader(metricsProviderInput, fontSpec, options = {}) {
       },
     );
   }
-  const metricsOracle = options.metricsOracle && typeof options.metricsOracle === 'object'
-    ? options.metricsOracle
-    : null;
-
   const family = fontSpec.family !== undefined ? fontSpec.family : fontSpec.fontFamily;
   const rawWeight = fontSpec.weight !== undefined ? fontSpec.weight : fontSpec.fontWeight;
   const weight = typeof rawWeight === 'string' && rawWeight.trim().toLowerCase() === 'bold'
@@ -1796,28 +1768,19 @@ function makeMetricReader(metricsProviderInput, fontSpec, options = {}) {
     && Math.abs(ascentValue) > fontSizePx * 2.5;
   const unitScale = looksLikeFontUnits ? (Number.isFinite(rawMetricsSize) && rawMetricsSize > 0 ? rawMetricsSize : fontSizePx) / upem : 1;
 
-  // Fail-closed missing-metric policy: ascent/descent come from the provider.
-  // The legacy 0.8em/0.2em synthetic guess is only ever used when the caller
-  // explicitly passes a metricsOracle (test oracle) and the provider has no
-  // usable values. Never mix provider values with oracle ratios.
+  // Fail-closed missing-metric policy (M143/M273): ascent/descent come only from the
+  // provider. The legacy 0.8em/0.2em synthetic em guess (metricsOracle) is deleted.
   let ascentPx;
   let descentPx;
-  let syntheticMetrics = false;
-  let syntheticMetricsOracle = null;
   if (haveAscent && haveDescent) {
     ascentPx = Math.abs(ascentValue) * unitScale;
     descentPx = Math.abs(descentValue) * unitScale; // 支持 provider 返回正的幅值或 hhea 负 descender
-  } else if (metricsOracle) {
-    ascentPx = fontSizePx * metricsOracle.ascentEm;
-    descentPx = fontSizePx * metricsOracle.descentEm;
-    syntheticMetrics = true;
-    syntheticMetricsOracle = { ascentEm: metricsOracle.ascentEm, descentEm: metricsOracle.descentEm };
   } else {
     const missing = [];
     if (!haveAscent) missing.push('ascent');
     if (!haveDescent) missing.push('descent');
     throw layoutError(
-      `layoutText metricsProvider.getMetrics(face) did not provide finite ${missing.join('/')}: refusing the synthetic em fallback (supply provider metrics or an explicit metricsOracle test oracle)`,
+      `layoutText metricsProvider.getMetrics(face) did not provide finite ${missing.join('/')}: refusing the synthetic em fallback (supply provider metrics with finite ascent/descent)`,
       TEXT_LAYOUT_ERROR.METRICS_UNAVAILABLE,
       {
         missing,
@@ -1846,8 +1809,6 @@ function makeMetricReader(metricsProviderInput, fontSpec, options = {}) {
     descentPx,
     lineGapPx,
     naturalLineHeightPx,
-    syntheticMetrics,
-    syntheticMetricsOracle,
   };
 }
 
@@ -1866,8 +1827,7 @@ export function layoutText(options = {}) {
     || (typeof fontKerningOpt === 'string' && fontKerningOpt.trim().toLowerCase() === 'none');
   const includeKerning = !fontKerningDisabled && opts.includeKerning !== false && opts.kerning !== false;
 
-  const metricsOracle = resolveMetricsOracle(opts.metricsOracle);
-  const reader = makeMetricReader(resolveLayoutMetricsProvider(opts), { ...font, sizePx: fontSizePx }, { metricsOracle });
+  const reader = makeMetricReader(resolveLayoutMetricsProvider(opts), { ...font, sizePx: fontSizePx });
   const ascentPx = reader.ascentPx;
   const descentPx = reader.descentPx;
   // lineHeightPx 严格按像素（不把 (0,4) 小数当倍数）；无单位倍数只用于 opts.lineHeight。
@@ -2261,9 +2221,6 @@ export function layoutText(options = {}) {
     letterSpacing,
     wordSpacing,
     ...(tabStops ? { tabSize: tabSizePx } : {}),
-    ...(reader.syntheticMetrics
-      ? { syntheticMetrics: true, syntheticMetricsOracle: reader.syntheticMetricsOracle }
-      : {}),
   };
 }
 

@@ -28,8 +28,9 @@ function stubShaper() {
     getKern() {
       return 0;
     },
-    getMetrics() {
-      return { unitsPerEm: 1000, ascent: 16, descent: 4, lineGap: 0 };
+    getMetrics(face) {
+      const sizePx = face && Number.isFinite(face.sizePx) && face.sizePx > 0 ? face.sizePx : 16;
+      return { unitsPerEm: 1000, ascent: sizePx * 0.8, descent: sizePx * 0.2, lineGap: 0 };
     },
   };
 }
@@ -323,7 +324,9 @@ test('M1005 layout/measure honor the shorthand (family chain + line-height)', ()
 
     const measured = engine.measureText('AV', { font: '700 12px Cascadia Code, Consolas, monospace' });
     assert.ok(measured.width > 0);
-    assert.ok(Math.abs(measured.height - 14.4) < 1e-9, 'no shorthand line-height keeps the default 1.2 box (12px * 1.2)');
+    // M273: the 1.2em heuristic is deleted; without shorthand line-height the
+    // line box comes from the metrics provider (12px * 0.8 ascent + 12px * 0.2 descent).
+    assert.ok(Math.abs(measured.height - 12) < 1e-9, 'no shorthand line-height uses provider metrics (12px), not 1.2em');
   } finally {
     engine.dispose();
   }

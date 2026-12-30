@@ -709,6 +709,65 @@ import {
   createAir1RuntimeAssembly as createRealAir1RuntimeAssembly,
 } from '../../src/air-assembly/assembly.mjs';
 import { bakeCssTextsToPrecompiledTable } from '../../tools/air-compiler/bake-rules.mjs';
+import { encodeFontAsset } from '../../src/air-font/font-asset.mjs';
+
+// M273: the legacy 0.5em/1.2em deterministic metric fallback is gone; assembly tests
+// that only pass shaper bytes get a baked FontAsset covering the code points in their
+// markup. Metrics mirror the old legacy fallback geometry (0.5em advance, 0.8em/0.2em
+// ascent/descent) so generic render/layout tests keep their baseline boxes.
+const DEFAULT_TEST_FONT_ASSET_CACHE = new Map();
+
+function collectCodePointsForDefaultTestFontAsset(sources) {
+  const seen = new Set();
+  // Cover printable ASCII up front: tests mutate textContent at runtime (A -> AB)
+  // after the initial HTML was scanned.
+  for (let cp = 0x20; cp <= 0x7e; cp += 1) seen.add(cp);
+  const addString = (value) => {
+    if (typeof value !== 'string') return;
+    for (const ch of value) {
+      const cp = ch.codePointAt(0);
+      if (!Number.isInteger(cp) || cp < 0x20 || (cp >= 0xd800 && cp <= 0xdfff)) continue;
+      seen.add(cp);
+    }
+  };
+  for (const source of sources) {
+    if (Array.isArray(source)) {
+      for (const item of source) addString(item);
+    } else if (typeof source === 'string') {
+      addString(source);
+    } else if (source && typeof source === 'object') {
+      try {
+        addString(JSON.stringify(source));
+      } catch {
+        // ignore unserializable test documents
+      }
+    }
+  }
+  return Array.from(seen).sort((a, b) => a - b);
+}
+
+function defaultTestFontAssetFor(sources) {
+  const codePoints = collectCodePointsForDefaultTestFontAsset(sources);
+  if (codePoints.length === 0) return null;
+  const key = codePoints.join(',');
+  let bytes = DEFAULT_TEST_FONT_ASSET_CACHE.get(key);
+  if (!bytes) {
+    bytes = encodeFontAsset({
+      version: 2,
+      unitsPerEm: 1000,
+      fontSizePx: 1000,
+      ascenderUnits: 800,
+      descenderUnits: 200,
+      lineGapUnits: 0,
+      faceIndex: 0,
+      fontHash: 0x05ec1735,
+      codePoints,
+      advancesUnits: codePoints.map(() => 500),
+    });
+    DEFAULT_TEST_FONT_ASSET_CACHE.set(key, bytes);
+  }
+  return bytes;
+}
 
 function collectInlineStyleTextsFromHtml(html) {
   const out = [];
@@ -719,15 +778,30 @@ function collectInlineStyleTextsFromHtml(html) {
   return out;
 }
 
+function shouldInjectDefaultTestFontAsset(options) {
+  const hasFontSource = (options.fontAsset !== undefined && options.fontAsset !== null)
+    || (options.fontAssets !== undefined && options.fontAssets !== null)
+    || (options.fontBytes !== undefined && options.fontBytes !== null)
+    || (options.fontFaces !== undefined && options.fontFaces !== null)
+    || (options.fontFamilies !== undefined && options.fontFamilies !== null)
+    || (options.metricsProvider !== undefined && options.metricsProvider !== null);
+  const shaperBytes = options.shaperWasmBytes;
+  const hasShaperBytes = shaperBytes !== undefined && shaperBytes !== null
+    && (shaperBytes.byteLength === undefined || shaperBytes.byteLength > 0);
+  const hasShaperSource = hasShaperBytes
+    || (options.shaper !== undefined && options.shaper !== null)
+    || (options.shaperExports !== undefined && options.shaperExports !== null);
+  return !hasFontSource && hasShaperSource;
+}
+
 export function createAir1RuntimeAssembly(options = {}) {
-  if (!options || typeof options !== 'object') return createRealAir1RuntimeAssembly(options);
+  if (!options || typeof options !== 'object' || Array.isArray(options)) return createRealAir1RuntimeAssembly(options);
   let precompiledRules;
   let cssTexts;
   let html;
   let doc;
   try {
     precompiledRules = options.precompiledRules;
-    if (precompiledRules !== undefined) return createRealAir1RuntimeAssembly(options);
     cssTexts = options.cssTexts;
     html = options.html;
     doc = options.doc;
@@ -738,6 +812,21 @@ export function createAir1RuntimeAssembly(options = {}) {
     if (!Array.isArray(cssTexts) || !cssTexts.every((entry) => typeof entry === 'string')) {
       return createRealAir1RuntimeAssembly(options);
     }
+  }
+  if (precompiledRules !== undefined) {
+    if (!shouldInjectDefaultTestFontAsset(options)) return createRealAir1RuntimeAssembly(options);
+    const defaultAsset = defaultTestFontAssetFor([html, cssTexts, doc]);
+    if (!defaultAsset) return createRealAir1RuntimeAssembly(options);
+    const restPre = {};
+    for (const key of Object.keys(options)) {
+      try {
+        restPre[key] = options[key];
+      } catch {
+        return createRealAir1RuntimeAssembly(options);
+      }
+    }
+    restPre.fontAsset = defaultAsset;
+    return createRealAir1RuntimeAssembly(restPre);
   }
   const injected = Array.isArray(cssTexts) ? cssTexts : [];
   const derived = doc !== undefined && doc !== null
@@ -755,6 +844,10 @@ export function createAir1RuntimeAssembly(options = {}) {
     } catch {
       return createRealAir1RuntimeAssembly(options);
     }
+  }
+  if (shouldInjectDefaultTestFontAsset(options)) {
+    const defaultAsset = defaultTestFontAssetFor([html, texts, doc]);
+    if (defaultAsset) rest.fontAsset = defaultAsset;
   }
   const handle = createRealAir1RuntimeAssembly({ ...rest, precompiledRules: baked.table });
   if (baked.keyframes.length > 0 && handle && handle.styleResolver && typeof handle.styleResolver.setKeyframes === 'function') {

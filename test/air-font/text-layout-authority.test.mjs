@@ -8,7 +8,6 @@ import {
   tabularNumericAdvancePx,
   TextLayoutError,
   TEXT_LAYOUT_ERROR,
-  LEGACY_SYNTHETIC_METRICS_ORACLE,
 } from '../../src/air-font/text-layout.mjs';
 import {
   createFontShaperAuthority,
@@ -294,7 +293,7 @@ test('M143: missing ascent/descent metrics fail closed with typed METRICS_UNAVAI
       assert.deepEqual(error.missing, ['ascent', 'descent']);
       assert.equal(error.ascentPresent, false);
       assert.equal(error.descentPresent, false);
-      assert.match(error.message, /metricsOracle/);
+      assert.match(error.message, /refusing the synthetic em fallback/);
     },
   );
   layoutError(
@@ -406,98 +405,39 @@ test('M143: non-finite advance/kern from the provider fail closed instead of sil
 });
 
 // ---------------------------------------------------------------------------
-// Explicit test oracle (legacy em ratios only when opted in)
+// M273: metricsOracle synthetic em fallback is deleted (fail closed)
 // ---------------------------------------------------------------------------
 
-test('M143: explicit metricsOracle restores the legacy em ratios only when opted in', () => {
+test('M273: metricsOracle is deleted; missing ascent/descent fails closed even when the option is passed', () => {
   const noMetrics = makeProvider({ getMetrics: () => ({}) });
-
-  const legacy = layoutText({
-    text: 'AB',
-    font: { sizePx: 20 },
-    metricsProvider: noMetrics,
-    metricsOracle: true,
-  });
-  assert.equal(legacy.syntheticMetrics, true);
-  assert.deepEqual(legacy.syntheticMetricsOracle, { ...LEGACY_SYNTHETIC_METRICS_ORACLE });
-  assert.deepEqual(legacy.syntheticMetricsOracle, { ascentEm: 0.8, descentEm: 0.2 });
-  assert.equal(legacy.ascentPx, 16);
-  assert.equal(legacy.descentPx, 4);
-  assert.equal(legacy.lineHeightPx, 20);
-  closeTo(legacy.lines[0].baselineY, (20 - 20) / 2 + 16, 1e-9, 'legacy oracle baselineY');
-
-  const custom = layoutText({
-    text: 'AB',
-    font: { sizePx: 20 },
-    metricsProvider: noMetrics,
-    metricsOracle: { ascentEm: 0.75, descentEm: 0.25 },
-  });
-  assert.equal(custom.syntheticMetrics, true);
-  assert.deepEqual(custom.syntheticMetricsOracle, { ascentEm: 0.75, descentEm: 0.25 });
-  assert.equal(custom.ascentPx, 15);
-  assert.equal(custom.descentPx, 5);
-  assert.equal(custom.lineHeightPx, 20);
-
-  // Partial provider metrics are never mixed with oracle ratios: the oracle provides both.
-  const ascentOnly = makeProvider({ getMetrics: () => ({ ascent: 99 }) });
-  const mixed = layoutText({
-    text: 'A',
-    font: { sizePx: 20 },
-    metricsProvider: ascentOnly,
-    metricsOracle: true,
-  });
-  assert.equal(mixed.ascentPx, 16);
-  assert.equal(mixed.descentPx, 4);
-  assert.equal(mixed.syntheticMetrics, true);
-
-  // Real provider metrics always win: the oracle is unused and unmarked.
-  const real = makeProvider();
-  const realLayout = layoutText({
-    text: 'AB',
-    font: { sizePx: 20 },
-    metricsProvider: real,
-    metricsOracle: true,
-  });
-  assert.equal(realLayout.ascentPx, 12);
-  assert.equal(realLayout.descentPx, 4);
-  assert.equal(realLayout.lineHeightPx, 16);
-  assert.equal('syntheticMetrics' in realLayout, false);
-  assert.equal('syntheticMetricsOracle' in realLayout, false);
-
-  const oracleOff = layoutText({
-    text: 'A',
-    font: { sizePx: 20 },
-    metricsProvider: real,
-    metricsOracle: false,
-  });
-  assert.equal('syntheticMetrics' in oracleOff, false);
-});
-
-test('M143: invalid metricsOracle fails closed with METRICS_ORACLE_INVALID; oracle never replaces a provider', () => {
-  const noMetrics = makeProvider({ getMetrics: () => ({}) });
-  const invalidOracles = [
-    'yes',
-    1,
-    {},
-    { ascentEm: 0.8 },
-    { ascentEm: -0.1, descentEm: 0.2 },
-    { ascentEm: Number.NaN, descentEm: 0.2 },
-    { ascentEm: Number.POSITIVE_INFINITY, descentEm: 0.2 },
-  ];
-  for (const oracle of invalidOracles) {
+  for (const oracle of [true, { ascentEm: 0.75, descentEm: 0.25 }, false]) {
     layoutError(
-      () => layoutText({ text: 'A', font: { sizePx: 20 }, metricsProvider: noMetrics, metricsOracle: oracle }),
-      TEXT_LAYOUT_ERROR.METRICS_ORACLE_INVALID,
+      () => layoutText({ text: 'AB', font: { sizePx: 20 }, metricsProvider: noMetrics, metricsOracle: oracle }),
+      TEXT_LAYOUT_ERROR.METRICS_UNAVAILABLE,
       (error) => {
-        assert.equal(error.oracleType, typeof oracle);
+        assert.deepEqual(error.missing, ['ascent', 'descent']);
+        assert.match(error.message, /refusing the synthetic em fallback/);
       },
     );
   }
-  // The oracle only supplies synthetic ascent/descent; a provider is still required.
+  // Passing metricsOracle never replaces a required provider either.
   layoutError(
     () => layoutText({ text: 'A', font: { sizePx: 20 }, metricsOracle: true }),
     TEXT_LAYOUT_ERROR.METRICS_PROVIDER_REQUIRED,
   );
+  // Real provider metrics keep working and carry no synthetic marker fields.
+  const real = layoutText({
+    text: 'AB',
+    font: { sizePx: 20 },
+    metricsProvider: makeProvider(),
+    metricsOracle: true,
+  });
+  assert.equal(real.ascentPx, 12);
+  assert.equal(real.descentPx, 4);
+  assert.equal(real.lineHeightPx, 16);
+  assert.equal('syntheticMetrics' in real, false);
+  assert.equal('syntheticMetricsOracle' in real, false);
+  assert.equal('metricsOracle' in TEXT_LAYOUT_ERROR, false);
 });
 
 // ---------------------------------------------------------------------------
