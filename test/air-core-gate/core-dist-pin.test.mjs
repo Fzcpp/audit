@@ -17,11 +17,14 @@
 //   M236 style kernel (gridTracks + env() safe-area, 15 `air_style_*`
 //   unchanged) after the tower-approved audit-anim-kernel `grid.rs` path
 //   include fix, by M251 for the additive core ABI v3 handoff profile
-//   (v1 stays 112 exports / abi 1 / 0x7e), and by M257 against the
+//   (v1 stays 112 exports / abi 1 / 0x7e), by M257 against the
 //   M252 style kernel (content/counter resolution + always-on validation;
 //   the default-off `content-info` feature adds no exports to the core,
-//   style still 15 `air_style_*` — size/sha are provenance in
-//   README/ABI/manifest, not pinned here).
+//   style still 15 `air_style_*`), and by M261 against the M258
+//   render-plan pseudo-element slice (node kind 2 ::before/::after, item
+//   words 68/69, role 8, feature codes 25..28; render still 43
+//   `air_render_*` — size/sha are provenance in README/ABI/manifest, not
+//   pinned here).
 //
 // The static pass proves the byte-level structure (magic/version, zero
 // imports, single memory32, exact 112-export pin, section order / index
