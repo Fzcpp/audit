@@ -1817,6 +1817,15 @@ export function createImageResourceUploader(options = {}) {
         const code = safeErrorCode(err);
         errorCodeCounts.set(code, (errorCodeCounts.get(code) || 0) + 1);
       }
+      const errorCodes = {};
+      for (const [code, count] of errorCodeCounts) {
+        Object.defineProperty(errorCodes, code, {
+          value: count,
+          enumerable: true,
+          writable: true,
+          configurable: true,
+        });
+      }
       return {
         entries: entries.size,
         pages: Array.from(entries.values()).map((entry) => entry.page).sort((a, b) => a - b),
@@ -1824,7 +1833,7 @@ export function createImageResourceUploader(options = {}) {
         maxEntries,
         maxTextureBytes: maxTextureBytes === undefined ? null : maxTextureBytes,
         errors: errors.size,
-        errorCodes: Object.fromEntries(errorCodeCounts),
+        errorCodes,
         bytes,
         uploads: uploadCount,
         uploadBytes: uploadBytesTotal,

@@ -876,13 +876,22 @@ export function createImageRegistry(options = {}) {
           errorCodeCounts.set(code, (errorCodeCounts.get(code) || 0) + 1);
         }
       }
+      const errorCodes = {};
+      for (const [code, count] of errorCodeCounts) {
+        Object.defineProperty(errorCodes, code, {
+          value: count,
+          enumerable: true,
+          writable: true,
+          configurable: true,
+        });
+      }
       return {
         resources: resources.size,
         states,
         loads: loadCount,
         loadErrors: loadErrorCount,
         releases: releaseCount,
-        errorCodes: Object.fromEntries(errorCodeCounts),
+        errorCodes,
       };
     },
   };

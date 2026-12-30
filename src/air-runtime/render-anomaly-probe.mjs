@@ -829,9 +829,14 @@ function scanDuplicateText(boxes, textRuns, options, anomalies, itemCount = 0) {
         }
       }
       if (group.length < options.duplicateMinCount) continue;
-      const indices = group.flatMap((entry) => entry.indices)
-        .filter((index) => Number.isInteger(index) && index >= 0)
-        .sort((x, y) => x - y);
+      const indices = [];
+      for (const entry of group) {
+        const entryIndices = Array.isArray(entry.indices) ? entry.indices : [entry.indices];
+        for (const index of entryIndices) {
+          if (Number.isInteger(index) && index >= 0) indices.push(index);
+        }
+      }
+      indices.sort((x, y) => x - y);
       anomalies.push({
         code: ANOMALY_CODES.DUPLICATE_TEXT,
         detail: `text ${JSON.stringify(normalized)} painted ${group.length} times at overlapping positions`,

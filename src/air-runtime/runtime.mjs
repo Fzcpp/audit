@@ -567,6 +567,19 @@ function finiteOr(value, fallback) {
   return typeof value === 'number' && Number.isFinite(value) ? value : fallback;
 }
 
+function mapEntriesToObject(map) {
+  const out = {};
+  for (const [key, value] of map) {
+    Object.defineProperty(out, key, {
+      value,
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
+  }
+  return out;
+}
+
 function normalizeViewportInput(raw) {
   const v = raw && typeof raw === 'object' ? raw : {};
   return {
@@ -914,25 +927,27 @@ export function createSegmentDrawPlan(plan, segment, fullIndexToDrawIndex) {
   const boxes = remapList(plan.boxes, 'itemIndex');
   const textRuns = remapList(plan.textRuns, 'instanceIndex');
   const images = remapList(plan.images, 'itemIndex');
-  const backgroundLayers = Array.isArray(plan.backgroundLayers)
-    ? plan.backgroundLayers.flatMap((entry) => {
-      if (!entry || typeof entry !== 'object' || !Array.isArray(entry.layers)) return [];
+  let backgroundLayers = plan.backgroundLayers;
+  if (Array.isArray(plan.backgroundLayers)) {
+    backgroundLayers = [];
+    for (const entry of plan.backgroundLayers) {
+      if (!entry || typeof entry !== 'object' || !Array.isArray(entry.layers)) continue;
       const layers = [];
       for (const layer of entry.layers) {
         if (!layer || typeof layer !== 'object' || !Number.isInteger(layer.itemIndex)) continue;
         const mapped = remapLocal(layer.itemIndex);
         if (mapped >= 0) layers.push({ ...layer, itemIndex: mapped });
       }
-      if (layers.length === 0) return [];
+      if (layers.length === 0) continue;
       const mappedEntry = { ...entry, layers };
       if (Number.isInteger(entry.itemIndex)) {
         const mapped = remapLocal(entry.itemIndex);
         if (mapped >= 0) mappedEntry.itemIndex = mapped;
         else delete mappedEntry.itemIndex;
       }
-      return [mappedEntry];
-    })
-    : plan.backgroundLayers;
+      backgroundLayers.push(mappedEntry);
+    }
+  }
   const segmentBackdropBlurs = Array.isArray(segment.backdropItems)
     ? segment.backdropItems.map((b) => ({ ...b.item, itemIndex: b.itemIndex }))
     : [];
@@ -6317,8 +6332,8 @@ export function createAirRuntime(deps) {
         kernelFallbacks,
         kernelFailClosedRate,
         kernelFailClosedBuildRate,
-        kernelFailClosedByCode: Object.fromEntries(kernelFailClosedByCode),
-        kernelFailClosedByFeature: Object.fromEntries(kernelFailClosedByFeature),
+        kernelFailClosedByCode: mapEntriesToObject(kernelFailClosedByCode),
+        kernelFailClosedByFeature: mapEntriesToObject(kernelFailClosedByFeature),
         lastKernelFailClosed: lastKernelFailClosed ? { ...lastKernelFailClosed } : null,
       },
       stickyScrollRequests,

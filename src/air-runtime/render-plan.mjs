@@ -5387,8 +5387,12 @@ export function buildRenderPlan(input = {}) {
   // resolved clip-path geometry, so clip-free plans keep their exact prior
   // field set (byte-identical JSON / snapshots).
   if (sawResolvedClip) {
-    plan.nodeParentIds = Object.fromEntries(nodeParentIds);
-    plan.nodeClipShapes = Object.fromEntries(nodeClipShapes);
+    const parentIds = {};
+    for (const [nodeId, parentId] of nodeParentIds) parentIds[nodeId] = parentId;
+    const clipShapes = {};
+    for (const [nodeId, shape] of nodeClipShapes) clipShapes[nodeId] = shape;
+    plan.nodeParentIds = parentIds;
+    plan.nodeClipShapes = clipShapes;
   }
   if (animationSamplingActive && animationSampleCount > 0) {
     Object.defineProperty(plan, AIR_PLAN_ANIMATION_META, {

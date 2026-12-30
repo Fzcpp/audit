@@ -96,7 +96,20 @@ export const HIT_CORE_STATUS = Object.freeze({
   HIT1_NON_FINITE_GEOMETRY: 16,
 });
 
-const STATUS_NAMES = Object.freeze(Object.fromEntries(
+function objectFromEntries(entries) {
+  const out = {};
+  for (const [key, value] of entries) {
+    Object.defineProperty(out, key, {
+      value,
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
+  }
+  return out;
+}
+
+const STATUS_NAMES = Object.freeze(objectFromEntries(
   Object.entries(HIT_CORE_STATUS).map(([name, code]) => [code, name]),
 ));
 

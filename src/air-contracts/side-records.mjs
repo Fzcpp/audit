@@ -274,9 +274,15 @@ const ANIMATION_NAME_RE = /^-?[A-Za-z_][A-Za-z0-9_-]*$/;
 const NUMBER_TEXT_RE = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$/i;
 const LINEAR_STOP_RE = /^[+-]?(?:\d+\.?\d*|\.\d+)%?(?:\s+[+-]?(?:\d+\.?\d*|\.\d+)%?)?$/;
 
-export const GRID_TRACK_KIND_NAMES = Object.freeze(Object.fromEntries(
-  Object.entries(GRID_TRACK_KIND).map(([name, value]) => [name.toLowerCase().replace(/_/g, '-'), value]),
-));
+function gridTrackKindNamesOf(kinds) {
+  const out = {};
+  for (const name of Object.keys(kinds)) {
+    out[name.toLowerCase().replace(/_/g, '-')] = kinds[name];
+  }
+  return Object.freeze(out);
+}
+
+export const GRID_TRACK_KIND_NAMES = gridTrackKindNamesOf(GRID_TRACK_KIND);
 const TRACK_KINDS = Object.freeze(Object.keys(GRID_TRACK_KIND_NAMES));
 const TRACK_LENGTH_UNITS = Object.freeze(['px', '%', 'em', 'rem', 'vw', 'vh', 'calc']);
 const TRACK_FIELDS_BY_TYPE = Object.freeze({
