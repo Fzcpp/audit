@@ -60,14 +60,18 @@ export const HIT_CORE_NAMESPACE = 'hit';
 // exactly as before (per-ABI known capability masks: v2 0xffe / v3 0x1ffe;
 // v1 cores never carried the hit namespace and stay rejected as
 // CORE_ABI_VERSION_MISMATCH). M376: core ABI v4 (aggregated render profile,
-// caps 0x7ffe) is accepted as v3-or-better.
+// caps 0x7ffe) is accepted as v3-or-better. M444: core ABI v5 (caps
+// 0xfffffe) is accepted as v3-or-better too.
 export const HIT_CORE_ABI_VERSION = CORE_ABI_VERSION_V3;
 export const HIT_CORE_ABI_VERSION_V4 = 4;
+export const HIT_CORE_ABI_VERSION_V5 = 5;
 export const HIT_CORE_KNOWN_CAPABILITIES_V4 = 0x7ffe;
+export const HIT_CORE_KNOWN_CAPABILITIES_V5 = 0xfffffe;
 export const HIT_CORE_SUPPORTED_ABI_VERSIONS = Object.freeze([
   CORE_ABI_VERSION_V2,
   CORE_ABI_VERSION_V3,
   HIT_CORE_ABI_VERSION_V4,
+  HIT_CORE_ABI_VERSION_V5,
 ]);
 export const HIT_KERNEL_ABI_VERSION = 1;
 export const HIT_CORE_CAPABILITY_HIT_TEST = CORE_CAPABILITY_BITS_V3.HIT_TEST;
@@ -186,12 +190,18 @@ function errorMessage(error) {
 
 // M376: core ABI v4 (aggregated render profile) known mask 0x7ffe (v3 bits
 // plus CAP_RENDER_FILTERS_GROUPS 0x2000 and CAP_RENDER_RESOURCES 0x4000).
-// v2/v3 keep delegating to the capability router; v4 is checked here with the
-// same fail-closed rules (u32, reserved bit 0 clear, no unknown bits).
+// M444: core ABI v5 known mask 0xfffffe (v4 bits plus bits 15..21 and bit 22
+// CAP_RENDER_FILTER_MATRIX 0x400000 / bit 23 CAP_RENDER_BG_GEOMETRY
+// 0x800000). v2/v3 keep delegating to the capability router; v4/v5 are
+// checked here with the same fail-closed rules (u32, reserved bit 0 clear, no
+// unknown bits).
 function validateHitCapabilitiesForAbi(raw, abiVersion) {
-  if (abiVersion !== HIT_CORE_ABI_VERSION_V4) {
+  if (abiVersion !== HIT_CORE_ABI_VERSION_V4 && abiVersion !== HIT_CORE_ABI_VERSION_V5) {
     return validateCapabilities(raw, { abi: abiVersion });
   }
+  const knownMask = abiVersion === HIT_CORE_ABI_VERSION_V5
+    ? HIT_CORE_KNOWN_CAPABILITIES_V5
+    : HIT_CORE_KNOWN_CAPABILITIES_V4;
   if (typeof raw !== 'number' || !Number.isInteger(raw) || raw < 0 || raw > 0xffffffff) {
     throw new Error(`air_core_capabilities must be a uint32 integer, got ${String(raw)}`);
   }
@@ -199,7 +209,7 @@ function validateHitCapabilitiesForAbi(raw, abiVersion) {
   if ((mask & 1) !== 0) {
     throw new Error(`air_core_capabilities sets the reserved bit 0 (mask ${mask}); reserved bits must be 0`);
   }
-  const unknown = (mask & ~HIT_CORE_KNOWN_CAPABILITIES_V4) >>> 0;
+  const unknown = (mask & ~knownMask) >>> 0;
   if (unknown !== 0) {
     throw new Error(`air_core_capabilities carries unknown bits ${unknown.toString(16)} (mask ${mask}); refusing to route on an unrecognised mask`);
   }

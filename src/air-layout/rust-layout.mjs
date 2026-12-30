@@ -178,21 +178,26 @@ export const RUST_LAYOUT_ENGINE_NAME = 'air-layout';
 
 const V2_VERSION = 2;
 // Unified persistent core contract (crates/audit-core, ADR-030 / ABI v2 §10,
-// ABI v3 §11, ABI v4 §12): `air_core_abi_version() -> 1|2|3|4` (M254: ABI v3
-// core handles accepted; M376: ABI v4 accepted as v3-or-better),
+// ABI v3 §11, ABI v4 §12, ABI v5 §13): `air_core_abi_version() -> 1|2|3|4|5`
+// (M254: ABI v3 core handles accepted; M376: ABI v4 accepted as v3-or-better;
+// M444: ABI v5 accepted as v3-or-better),
 // `air_core_capabilities() -> u32` bitmask with the layout namespace bit set
 // (reserved bit 0 = 0; known bits 1..11 = 0xffe for v1/v2; v3 adds bit 12
 // CAP_ARENA_HANDOFF 0x1000 -> 0x1ffe; v4 adds bit 13 CAP_RENDER_FILTERS_GROUPS
-// 0x2000 and bit 14 CAP_RENDER_RESOURCES 0x4000 -> 0x7ffe). Mirrors
+// 0x2000 and bit 14 CAP_RENDER_RESOURCES 0x4000 -> 0x7ffe; v5 adds bits 15..23
+// incl. bit 22 CAP_RENDER_FILTER_MATRIX 0x400000 and bit 23
+// CAP_RENDER_BG_GEOMETRY 0x800000 -> 0xfffffe). Mirrors
 // src/air-kernel-core/capability-router.mjs.
-const CORE_ABI_VERSIONS = Object.freeze([1, 2, 3, 4]);
+const CORE_ABI_VERSIONS = Object.freeze([1, 2, 3, 4, 5]);
 const CORE_ABI_V3 = 3;
 const CORE_ABI_V4 = 4;
+const CORE_ABI_V5 = 5;
 const CORE_CAP_LAYOUT = 1 << 1;
 const CORE_CAP_ARENA_HANDOFF = 1 << 12;
 const CORE_KNOWN_MASK = 0xffe;
 const CORE_KNOWN_MASK_V3 = 0x1ffe;
 const CORE_KNOWN_MASK_V4 = 0x7ffe;
+const CORE_KNOWN_MASK_V5 = 0xfffffe;
 const CORE_ABI_EXPORT = 'air_core_abi_version';
 const CORE_CAP_EXPORT = 'air_core_capabilities';
 // air-layout ABI v3 handoff segment kinds (ABI §11.6).
@@ -860,9 +865,11 @@ function validateCapabilityMask(raw, source, coreVersion = null) {
       { stage: 'init', source, mask },
     );
   }
-  const knownMask = coreVersion === CORE_ABI_V4
-    ? CORE_KNOWN_MASK_V4
-    : coreVersion === CORE_ABI_V3 ? CORE_KNOWN_MASK_V3 : CORE_KNOWN_MASK;
+  const knownMask = coreVersion === CORE_ABI_V5
+    ? CORE_KNOWN_MASK_V5
+    : coreVersion === CORE_ABI_V4
+      ? CORE_KNOWN_MASK_V4
+      : coreVersion === CORE_ABI_V3 ? CORE_KNOWN_MASK_V3 : CORE_KNOWN_MASK;
   const unknown = (mask & ~knownMask) >>> 0;
   if (unknown !== 0) {
     throw new RustLayoutError(
@@ -3797,7 +3804,8 @@ function layoutHandoffContract(api) {
       capabilities = null;
     }
   }
-  const feature = coreProbes && (coreAbiVersion === CORE_ABI_V3 || coreAbiVersion === CORE_ABI_V4)
+  const feature = coreProbes
+    && (coreAbiVersion === CORE_ABI_V3 || coreAbiVersion === CORE_ABI_V4 || coreAbiVersion === CORE_ABI_V5)
     && capabilities !== null && (capabilities & CORE_CAP_ARENA_HANDOFF) !== 0;
   const hasExport = (name) => typeof safeGet(api, name) === 'function';
   const producer = feature

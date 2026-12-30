@@ -79,12 +79,14 @@ import {
 export const STYLE_CORE_ADAPTER_NAME = 'style-core-adapter';
 export const STYLE_CORE_NAMESPACE = 'style';
 export const STYLE_CORE_DEFAULT_RESOLVER = 'js';
-/** `air_core_abi_version()` current value (v1/v2/v3/v4 stay accepted, see SUPPORTED). */
+/** `air_core_abi_version()` current value (v1/v2/v3/v4/v5 stay accepted, see SUPPORTED). */
 export const STYLE_CORE_ABI_VERSION = 3;
 /** Core ABI version v4 (M376): aggregated render profile, caps 0x7ffe. */
 export const STYLE_CORE_ABI_VERSION_V4 = 4;
-/** Core ABI versions this adapter accepts: v1, v2, v3 and v4 (M256/M376). */
-export const STYLE_CORE_SUPPORTED_ABI_VERSIONS = Object.freeze([1, 2, 3, 4]);
+/** Core ABI version v5 (M444): adds bits 22/23, caps 0xfffffe. */
+export const STYLE_CORE_ABI_VERSION_V5 = 5;
+/** Core ABI versions this adapter accepts: v1, v2, v3, v4 and v5 (M256/M376/M444). */
+export const STYLE_CORE_SUPPORTED_ABI_VERSIONS = Object.freeze([1, 2, 3, 4, 5]);
 /** `air_style_abi_version()` expected value. */
 export const STYLE_KERNEL_ABI_VERSION = 1;
 /** StyleRecord v2 words per node row (128). */
@@ -110,20 +112,26 @@ export const STYLE_CORE_CAPABILITY = Object.freeze({
   ARENA_HANDOFF: 0x1000,
   RENDER_FILTERS_GROUPS: 0x2000,
   RENDER_RESOURCES: 0x4000,
+  RENDER_FILTER_MATRIX: 0x400000,
+  RENDER_BG_GEOMETRY: 0x800000,
 });
 
 // M256: core ABI v3 known mask (bits 1..12 incl. CAP_ARENA_HANDOFF 0x1000);
 // ABI 1 (0x7e) / ABI 2 (0xffe) handles stay accepted with their per-ABI known
 // masks (see STYLE_CORE_KNOWN_CAPABILITIES_BY_ABI). M376: core ABI v4 adds
 // bit 13 CAP_RENDER_FILTERS_GROUPS 0x2000 and bit 14 CAP_RENDER_RESOURCES
-// 0x4000 -> known mask 0x7ffe.
+// 0x4000 -> known mask 0x7ffe. M444: core ABI v5 adds bits 15..21 plus bit 22
+// CAP_RENDER_FILTER_MATRIX 0x400000 and bit 23 CAP_RENDER_BG_GEOMETRY
+// 0x800000 -> known mask 0xfffffe.
 export const STYLE_CORE_KNOWN_CAPABILITIES = 0x1ffe;
 export const STYLE_CORE_KNOWN_CAPABILITIES_V4 = 0x7ffe;
+export const STYLE_CORE_KNOWN_CAPABILITIES_V5 = 0xfffffe;
 const STYLE_CORE_KNOWN_CAPABILITIES_BY_ABI = Object.freeze({
   1: 0x7e,
   2: 0xffe,
   3: 0x1ffe,
   4: 0x7ffe,
+  5: 0xfffffe,
 });
 
 function knownCapabilitiesForAbi(abiVersion) {

@@ -20,12 +20,14 @@
  *     version 3. Core ABI 4 (M377) accepts the v4 known mask `0x7ffe` (bits
  *     13/14 `CAP_RENDER_FILTERS_GROUPS` 0x2000 / `CAP_RENDER_RESOURCES`
  *     0x4000 validated locally because the router profile list predates v4);
- *     Core ABI 5 (M417) accepts the v5 known mask `0x3ffffe` (the v4 bits plus
- *     additive feature bits 15..21: `CAP_RENDER_S2F_CONTEXT` 0x8000,
+ *     Core ABI 5 (M417) accepts the v5 known mask `0xfffffe` (the v4 bits plus
+ *     additive feature bits 15..23: `CAP_RENDER_S2F_CONTEXT` 0x8000,
  *     `CAP_RENDER_S2I_INSTANCE_RANGE` 0x10000, `CAP_RENDER_GEOM_CLIP` 0x20000,
  *     `CAP_LAYOUT_TEXT` 0x40000, `CAP_STYLE_SELECTOR_PARSE` 0x80000,
- *     `CAP_SVG_QUERY` 0x100000, `CAP_FONT_ATLAS_PLAN` 0x200000; the router
- *     profile list predates v5 as well, so the mask is validated locally);
+ *     `CAP_SVG_QUERY` 0x100000, `CAP_FONT_ATLAS_PLAN` 0x200000,
+ *     `CAP_RENDER_FILTER_MATRIX` 0x400000 and `CAP_RENDER_BG_GEOMETRY`
+ *     0x800000, the last two added by M439 / M444; the router profile list
+ *     predates v5 as well, so the mask is validated locally);
  *   - required render exports per profile: 43 v1 exports
  *     (`CORE_RENDER_EXPORTS`), 52 under Core ABI 2 (`CORE_RENDER_EXPORTS_V2`,
  *     includes `air_render_set_side_tables`, text-shadow, clip-table and draw
@@ -34,8 +36,9 @@
  *     ABI 3 / 4 / 5 require the 55-export base (the 43-export surface lacks
  *     RENDER_EXT and fails closed). The additive abi-v4 S2e exports (13),
  *     abi-v5 S2d exports (5), abi-v6 S2f exports (4), abi-v7 S2i exports (3),
- *     abi-v8 GEOM-1 exports (2) and abi-v9 COMP-1 filter-matrix exports (3)
- *     are feature-detected, never required;
+ *     abi-v8 GEOM-1 exports (2), abi-v9 COMP-1 filter-matrix exports (3) and
+ *     abi-v10 GEOM-2 bg-geometry exports (3) are feature-detected, never
+ *     required;
  *   - every stride probe matches the ABI v3 row layouts (plus the probed
  *     S2e table strides when those exports are present).
  *
@@ -319,7 +322,8 @@
  *   - Binding: when the bound core exports the 3 abi-v9 entry points
  *     (`air_render_filter_matrix_count` / `_ptr` / `_stride_floats`, probed
  *     to stride 20 f32) the adapter marks `filterMatrixAvailable`; a partial
- *     surface (dist-v2/v3/v4/v5 cores or an abi-v8 kernel) leaves it false
+ *     surface (dist-v2/v3/v4 cores or an abi-v8 kernel; dist-v5 carries the
+ *     abi-v9 exports) leaves it false
  *     and never calls the abi-v9 exports. A wrong stride fails closed with
  *     `STRIDE_MISMATCH`, a throwing probe with `STRIDE_PROBE_FAILED`.
  *   - Decode: when the matrix table is present it is read on the S2e path
@@ -423,10 +427,13 @@ export const RENDER_PLAN_CORE_CAPABILITY_V4 = Object.freeze({
   RENDER_RESOURCES: 0x4000,
   KNOWN_MASK: 0x7ffe,
 });
-// Core ABI v5 capability bits (M396 / crates/audit-core ABI.md §13.3): the v4
-// bits 1..14 plus seven additive feature bits 15..21. capability-router.mjs
-// predates v5 as well, so the v5 mask is validated locally against this known
-// mask until the router profile accepts abi 5.
+// Core ABI v5 capability bits (M396 / crates/audit-core ABI.md §13.3, M439
+// 0xfffffe): the v4 bits 1..14 plus additive feature bits 15..21 and bits 22
+// CAP_RENDER_FILTER_MATRIX 0x400000 (abi-v9 COMP-1 aggregated into dist-v5)
+// and 23 CAP_RENDER_BG_GEOMETRY 0x800000 (abi-v10 GEOM-2 aggregated into
+// dist-v5). capability-router.mjs predates v5 as well, so the v5 mask is
+// validated locally against this known mask until the router profile accepts
+// abi 5.
 export const RENDER_PLAN_CORE_CAPABILITY_V5 = Object.freeze({
   RENDER_S2F_CONTEXT: 0x8000,
   RENDER_S2I_INSTANCE_RANGE: 0x10000,
@@ -435,7 +442,9 @@ export const RENDER_PLAN_CORE_CAPABILITY_V5 = Object.freeze({
   STYLE_SELECTOR_PARSE: 0x80000,
   SVG_QUERY: 0x100000,
   FONT_ATLAS_PLAN: 0x200000,
-  KNOWN_MASK: 0x3ffffe,
+  RENDER_FILTER_MATRIX: 0x400000,
+  RENDER_BG_GEOMETRY: 0x800000,
+  KNOWN_MASK: 0xfffffe,
 });
 export const RENDER_PLAN_CORE_REQUIRED_CAPABILITIES = Object.freeze(
   CORE_CAP_V2.RENDER | CORE_CAP_V2.RENDER_EXT,
@@ -568,9 +577,9 @@ export const RENDER_PLAN_CORE_S2I_EXPORTS = Object.freeze([
 // one 20-f32 row per filter-state descriptor row through
 // `air_render_filter_matrix_count` / `_ptr` / `_stride_floats`
 // (`[itemIndex, matrix 9, offset 3, alpha, blurPx, flags, reserved x4]`).
-// Lower cores (abi-v8 and below, including the committed dist-v4/v5 cores)
-// lack these exports and keep the JS `filterMatrixFor` /
-// `composeFilterMatrices` re-derive path.
+// Lower cores (abi-v8 and below, including the committed dist-v4 core) lack
+// these exports and keep the JS `filterMatrixFor` /
+// `composeFilterMatrices` re-derive path; dist-v5 carries them (M439).
 export const FILTER_MATRIX_STRIDE_FLOATS = 20;
 export const FILTER_MATRIX_OFF = Object.freeze({
   ITEM_INDEX: 0,
@@ -1283,7 +1292,8 @@ export function validateRenderPlanCoreBinding(coreInput) {
   // M431 COMP-1 phase 2: export feature-detection for the kernel abi-v9
   // composed filter-matrix table. All 3 entry points must be functions and
   // the row-stride probe must report 20 f32 words; a partial surface
-  // (dist-v2/v3/v4/v5 cores, or an abi-v8 kernel) leaves
+  // (dist-v2/v3/v4 cores, or an abi-v8 kernel; dist-v5 carries the abi-v9
+  // exports) leaves
   // `filterMatrixAvailable` false so the adapter keeps the JS
   // `filterMatrixFor` / `composeFilterMatrices` re-derive path and never
   // calls the abi-v9 exports.
@@ -1703,7 +1713,8 @@ export function createRenderPlanCoreAdapter(coreInput) {
       // M431 COMP-1 phase 2: abi-v9 composed filter-matrix table (stride 20
       // f32, one row per filter-state descriptor row in the same order).
       // Only read when the bound core exposes the abi-v9 export surface; the
-      // committed dist-v4/v5 cores lack it and stay on the JS re-derive path.
+      // committed dist-v4 core lacks it and stays on the JS re-derive path
+      // (dist-v5 carries it, M439).
       if (binding.filterMatrixAvailable) {
         filterMatrixCount = e.air_render_filter_matrix_count(handle) >>> 0;
         if (filterMatrixCount > 0) {

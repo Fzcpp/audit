@@ -7,9 +7,11 @@ import fs from 'node:fs';
 import {
   FONT_CORE_ABI_VERSION,
   FONT_CORE_ABI_VERSION_V4,
+  FONT_CORE_ABI_VERSION_V5,
   FONT_CORE_CAPABILITY,
   FONT_CORE_KNOWN_CAPABILITIES,
   FONT_CORE_KNOWN_CAPABILITIES_V4,
+  FONT_CORE_KNOWN_CAPABILITIES_V5,
   FONT_CORE_SUPPORTED_ABI_VERSIONS,
   FONT_CORE_REQUIRED_FUNCTIONS,
   FONT_CORE_REQUIRED_EXPORTS,
@@ -196,14 +198,18 @@ test('M131 exports the font-shaper namespace contract constants', () => {
   assert.equal(defaultExport, createFontCoreAdapter);
   assert.equal(FONT_CORE_ABI_VERSION, 3);
   assert.equal(FONT_CORE_ABI_VERSION_V4, 4);
+  assert.equal(FONT_CORE_ABI_VERSION_V5, 5);
   assert.equal(FONT_CORE_CAPABILITY.FONT, 0x10);
   assert.equal(FONT_CORE_CAPABILITY.SHARED_MEMORY, 0x20);
   assert.equal(FONT_CORE_CAPABILITY.ARENA_HANDOFF, 0x1000);
   assert.equal(FONT_CORE_CAPABILITY.RENDER_FILTERS_GROUPS, 0x2000);
   assert.equal(FONT_CORE_CAPABILITY.RENDER_RESOURCES, 0x4000);
+  assert.equal(FONT_CORE_CAPABILITY.RENDER_FILTER_MATRIX, 0x400000);
+  assert.equal(FONT_CORE_CAPABILITY.RENDER_BG_GEOMETRY, 0x800000);
   assert.equal(FONT_CORE_KNOWN_CAPABILITIES, 0x1ffe);
   assert.equal(FONT_CORE_KNOWN_CAPABILITIES_V4, 0x7ffe);
-  assert.deepEqual([...FONT_CORE_SUPPORTED_ABI_VERSIONS], [1, 2, 3, 4]);
+  assert.equal(FONT_CORE_KNOWN_CAPABILITIES_V5, 0xfffffe);
+  assert.deepEqual([...FONT_CORE_SUPPORTED_ABI_VERSIONS], [1, 2, 3, 4, 5]);
   assert.equal(FONT_CORE_REQUIRED_FUNCTIONS.length, 15);
   assert.equal(FONT_CORE_REQUIRED_EXPORTS.length, 16);
   assert.equal(FONT_CORE_REQUIRED_EXPORTS[0], 'memory');
@@ -587,10 +593,10 @@ test('M131 unified core probes: incomplete, throwing, wrong version and foreign 
     assert.deepEqual(err.missing, ['air_core_capabilities']);
   });
 
-  for (const badAbi of [0, 5, -1, 1.5, '1', null, NaN, Infinity, 0x100000001]) {
+  for (const badAbi of [0, 6, -1, 1.5, '1', null, NaN, Infinity, 0x100000001]) {
     expectError(make({ abi: () => badAbi, caps: () => 0x7e }), FONT_CORE_ERROR.CORE_ABI_VERSION_MISMATCH, (err) => {
       assert.equal(err.expected, 3);
-      assert.deepEqual([...err.supported], [1, 2, 3, 4]);
+      assert.deepEqual([...err.supported], [1, 2, 3, 4, 5]);
     });
   }
 
@@ -1472,6 +1478,34 @@ test('M131 real audit_font_shaper.wasm glyphBBox outlines and unified-core wrapp
     }),
     FONT_CORE_ERROR.CAPABILITIES_INVALID,
     (err) => err.reason === 'unknown-bits' && err.unknownBits === 0x8000,
+  );
+
+  // M444: core ABI v5 handles with the 0xfffffe known mask (bits 1..23 incl.
+  // CAP_RENDER_FILTER_MATRIX 0x400000 and CAP_RENDER_BG_GEOMETRY 0x800000)
+  // are accepted; v4 still rejects bits above 0x7ffe.
+  const wrappedV5 = withCoreProbes(funcsOnly(instance.exports), {
+    abi: () => 5,
+    caps: () => 0xfffffe,
+  });
+  const adapterV5 = createFontCoreAdapter({ exports: wrappedV5, memory: instance.exports.memory });
+  assert.equal(adapterV5.mode, 'unified-core');
+  assert.equal(adapterV5.coreAbiVersion, 5);
+  assert.equal(adapterV5.capabilities, 0xfffffe);
+  expectError(
+    () => createFontCoreAdapter({
+      exports: withCoreProbes(funcsOnly(instance.exports), { abi: () => 4, caps: () => 0xfffffe }),
+      memory: instance.exports.memory,
+    }),
+    FONT_CORE_ERROR.CAPABILITIES_INVALID,
+    (err) => err.reason === 'unknown-bits' && err.unknownBits === 0xff8000,
+  );
+  expectError(
+    () => createFontCoreAdapter({
+      exports: withCoreProbes(funcsOnly(instance.exports), { abi: () => 5, caps: () => 0x1fffffe }),
+      memory: instance.exports.memory,
+    }),
+    FONT_CORE_ERROR.CAPABILITIES_INVALID,
+    (err) => err.reason === 'unknown-bits' && err.unknownBits === 0x1000000,
   );
 
   const font = buildCustomTtf({

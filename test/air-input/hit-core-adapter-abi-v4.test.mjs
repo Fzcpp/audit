@@ -11,7 +11,9 @@ import {
   HitCoreAdapterError,
   HIT_CORE_ADAPTER_ERROR,
   HIT_CORE_ABI_VERSION_V4,
+  HIT_CORE_ABI_VERSION_V5,
   HIT_CORE_KNOWN_CAPABILITIES_V4,
+  HIT_CORE_KNOWN_CAPABILITIES_V5,
   HIT_CORE_SUPPORTED_ABI_VERSIONS,
 } from '../../src/air-input/hit-core-adapter.mjs';
 
@@ -28,7 +30,9 @@ function coreWithProbes(abi, caps) {
 test('M376 hit-core-adapter accepts core ABI v4 with caps 0x7ffe', () => {
   assert.equal(HIT_CORE_ABI_VERSION_V4, 4);
   assert.equal(HIT_CORE_KNOWN_CAPABILITIES_V4, 0x7ffe);
-  assert.deepEqual([...HIT_CORE_SUPPORTED_ABI_VERSIONS], [2, 3, 4]);
+  assert.equal(HIT_CORE_ABI_VERSION_V5, 5);
+  assert.equal(HIT_CORE_KNOWN_CAPABILITIES_V5, 0xfffffe);
+  assert.deepEqual([...HIT_CORE_SUPPORTED_ABI_VERSIONS], [2, 3, 4, 5]);
 
   const v4 = validateHitCore({ core: coreWithProbes(4, 0x7ffe) });
   assert.equal(v4.abiVersion, 4);
@@ -39,6 +43,16 @@ test('M376 hit-core-adapter accepts core ABI v4 with caps 0x7ffe', () => {
   assert.equal(adapter.abiVersion, 4);
   assert.equal(adapter.capabilities, 0x7ffe);
   assert.equal(adapter.dispose(), true);
+
+  // M444: core ABI v5 (caps 0xfffffe) is accepted as v3-or-better.
+  const v5 = validateHitCore({ core: coreWithProbes(5, 0xfffffe) });
+  assert.equal(v5.abiVersion, 5);
+  assert.equal(v5.capabilities, 0xfffffe);
+  assert.equal(v5.hasHitTest, true);
+  const adapterV5 = createHitCoreAdapter({ core: coreWithProbes(5, 0xfffffe) });
+  assert.equal(adapterV5.abiVersion, 5);
+  assert.equal(adapterV5.capabilities, 0xfffffe);
+  assert.equal(adapterV5.dispose(), true);
 
   // v3 stays unchanged: 0x1ffe accepted, 0x7ffe rejected as unknown bits.
   const v3 = validateHitCore({ core: coreWithProbes(3, 0x1ffe) });
@@ -69,8 +83,20 @@ test('M376 hit-core-adapter accepts core ABI v4 with caps 0x7ffe', () => {
     (err) => err instanceof HitCoreAdapterError
       && err.code === HIT_CORE_ADAPTER_ERROR.CAPABILITY_MISSING,
   );
-  // v5 and v1 stay rejected as CORE_ABI_VERSION_MISMATCH.
-  for (const abi of [5, 1]) {
+  // v5 rejects bits above 0xfffffe and reserved bit 0, and requires CAP_HIT_TEST.
+  assert.throws(
+    () => validateHitCore({ core: coreWithProbes(5, 0x1fffffe) }),
+    (err) => err instanceof HitCoreAdapterError
+      && err.code === HIT_CORE_ADAPTER_ERROR.CAPABILITIES_INVALID
+      && /unknown bits/.test(err.message),
+  );
+  assert.throws(
+    () => validateHitCore({ core: coreWithProbes(5, 0xfffffe & ~0x100) }),
+    (err) => err instanceof HitCoreAdapterError
+      && err.code === HIT_CORE_ADAPTER_ERROR.CAPABILITY_MISSING,
+  );
+  // abi 6 and v1 stay rejected as CORE_ABI_VERSION_MISMATCH.
+  for (const abi of [6, 1]) {
     assert.throws(
       () => validateHitCore({ core: coreWithProbes(abi, 0x7ffe) }),
       (err) => err instanceof HitCoreAdapterError
