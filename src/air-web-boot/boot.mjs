@@ -470,7 +470,7 @@ import { collectBackdropBlurItems, isBackdropBlurItem } from '../air-composite/b
 import { createAirInputBridge } from '../air-input/bridge.mjs';
 import { resolveStyleCoreSelectorParser } from '../air-style/style-core-adapter.mjs';
 import { createAir1RuntimeAssembly, normalizePrecompiledRulesOption as decodePrecompiledRuleTable } from '../air-assembly/assembly.mjs';
-import { setAnimKernelAdapter, getAnimKernelAdapter } from '../air-runtime/render-plan.mjs';
+import { setAnimKernelAdapter, getAnimKernelAdapter } from '../air-runtime/render-plan-anim-records.mjs';
 import { normalizeSafeAreaInsetsInput } from '../viewport-env/safe-area.mjs';
 import { normalizeImageDescriptors, IMAGE_PAGE_BASE } from '../air-assembly/image-resources.mjs';
 import { createAudioShim } from '../air-audio/index.mjs';

@@ -455,12 +455,14 @@ import {
 import {
   AIR_PLAN_ANIMATION_META,
   AIR_PLAN_TRANSITION_META,
-  normalizeRect,
+} from './render-plan-view.mjs';
+import { normalizeRect } from './render-plan-base.mjs';
+import {
   normalizeStyle,
   normalizeTextDecoration,
   normalizeTextRuns,
   normalizeViewport,
-} from './render-plan.mjs';
+} from './render-plan-style.mjs';
 
 export const RENDER_PLAN_CORE_SCHEMA = 'render-plan-core/1';
 export const RENDER_PLAN_CORE_RENDER_ABI_VERSION = 3;

@@ -25,7 +25,7 @@ import {
 import { AirFontShaper } from '../../src/air-font/font-shaper.mjs';
 import { buildDocumentFromHtml } from '../../src/air-vnode/html-builder.mjs';
 import { validatePlatform } from '../../src/air-contracts/platform-contract.mjs';
-import { getAnimKernelAdapter, sampleAnimatedStyle, setAnimKernelAdapter } from '../../src/air-runtime/render-plan.mjs';
+import { getAnimKernelAdapter, sampleAnimatedStyle, setAnimKernelAdapter } from '../../src/air-runtime/render-plan-anim-records.mjs';
 import { bakeCssTextsToPrecompiledTable } from '../../tools/air-compiler/bake-rules.mjs';
 import { bakeFontAsset } from '../../tools/font-asset-bake/bake-font-asset.mjs';
 import { createWxEntry } from '../../src/platform/wx/wx-entry.mjs';
@@ -830,7 +830,7 @@ test('hygiene: wx-air-boot source is pure ESM, LF-only, zero legacy-chain tokens
     '../../air-vnode/html-builder.mjs',
     '../../air-assembly/assembly.mjs',
     '../../air-runtime/anim-kernel-adapter.mjs',
-    '../../air-runtime/render-plan.mjs',
+    '../../air-runtime/render-plan-anim-records.mjs',
     '../../air-input/bridge.mjs',
     '../../air-web-boot/layout.mjs',
   ]);

@@ -360,7 +360,8 @@ import {
   backgroundGeometryForNode,
   conicProceduralParams,
 } from './background-geometry.mjs';
-import { createTransitionRegistry, packRenderPlan } from '../air-runtime/render-plan.mjs';
+import { createTransitionRegistry } from '../air-runtime/render-plan-anim-records.mjs';
+import { packRenderPlan } from '../air-runtime/render-plan-pack.mjs';
 import { createImageResourceLoader, normalizeImageDescriptors } from './image-resources.mjs';
 import {
   createAssemblySvgResources,

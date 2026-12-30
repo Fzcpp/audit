@@ -93,7 +93,7 @@ import { WX_ENTRY_AUDIT_CORE_WASM_PATHS } from './wx-entry.mjs';
 import { buildDocumentFromHtml } from '../../air-vnode/html-builder.mjs';
 import { createAir1RuntimeAssembly } from '../../air-assembly/assembly.mjs';
 import { createAnimKernelAdapter } from '../../air-runtime/anim-kernel-adapter.mjs';
-import { getAnimKernelAdapter, setAnimKernelAdapter } from '../../air-runtime/render-plan.mjs';
+import { getAnimKernelAdapter, setAnimKernelAdapter } from '../../air-runtime/render-plan-anim-records.mjs';
 import { createAirInputBridge } from '../../air-input/bridge.mjs';
 import { createLayoutFeedback } from '../../air-web-boot/layout.mjs';
 

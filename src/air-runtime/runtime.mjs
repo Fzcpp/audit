@@ -294,21 +294,22 @@ import { createDiagnosticsCollector } from './diagnostics.mjs';
 import {
   AIR_PLAN_ANIMATION_META,
   AIR_PLAN_TRANSITION_META,
-  buildRenderPlan,
   createDrawRenderPlan,
+  createGlyphsUnavailableError,
   isBackdropBlurRenderItem,
   isFilterRenderItem,
   isGroupRenderItem,
-  createGradientTableBuilder,
-  createGlyphsUnavailableError,
+} from './render-plan-view.mjs';
+import {
   formatFontFamilyList,
-  normalizePseudoElementName,
   normalizeStyle,
   normalizeTextStrokeRecord,
-  packRenderPlan,
   parseFontFamilyList,
   resolveFontFamilyCss,
-} from './render-plan.mjs';
+} from './render-plan-style.mjs';
+import { normalizePseudoElementName } from './render-plan-pseudo.mjs';
+import { packRenderPlan } from './render-plan-pack.mjs';
+import { buildRenderPlan, createGradientTableBuilder } from './render-plan.mjs';
 import { createHostAnimationSampler } from './host-animation-sampler.mjs';
 import { createFrameScheduler } from './scheduler.mjs';
 import {
