@@ -234,6 +234,14 @@ struct WalkCtx {
     inherited_text_fill: Option<[f64; 4]>,
     #[cfg(feature = "abi-v2")]
     inherited_text_shadow: Vec<ResolvedTextShadowLayer>,
+    /// M1415 tree clip context (feature `abi-v2`): the nearest own-or-
+    /// ancestor resolved clip shape, following `clipChainFor` (own shape wins,
+    /// else inherited). Stamped onto every item emitted in the clipped subtree
+    /// (own shape overrides inherited for the node's own subtree), matching JS
+    /// `packRenderPlan` tree ancestry inheritance (`nodeParentIds` /
+    /// `nodeClipShapes`) plus JS `emitItem` M1415 composite-item metadata.
+    #[cfg(feature = "abi-v2")]
+    inherited_clip_shape: Option<ResolvedClipShape>,
 }
 
 /// Resolved element transform: the f64 matrix, the optional origin axes / px
@@ -248,6 +256,28 @@ struct ResolvedTransform {
 
 fn pseudo_code_of(flags: u32) -> u32 {
     (flags & PSEUDO_FLAG_CODE_MASK) >> PSEUDO_FLAG_CODE_SHIFT
+}
+
+/// Attach the resolved clip shape to the items emitted by one element / pseudo
+/// / text-node visit. An own style clip shape applies to every item (JS
+/// `styleExtras` is spread into every `emitItem` call of the visit). The
+/// inherited shape is the nearest own-or-ancestor shape (`clipChainFor`);
+/// JS `emitItem` stamps it onto composite item metadata, and JS
+/// `packRenderPlan` applies the same tree-inherited shape to every descendant
+/// draw item through `nodeParentIds` / `nodeClipShapes`. The kernel has no
+/// separate pack-time ancestry pass, so the inherited shape is stamped on
+/// every item emitted in the clipped subtree (own shape wins over inherited).
+#[cfg(feature = "abi-v2")]
+fn stamp_clip_shape(
+    items: &mut [Item],
+    own: Option<&ResolvedClipShape>,
+    inherited: Option<&ResolvedClipShape>,
+) {
+    if let Some(shape) = own.or(inherited) {
+        for item in items.iter_mut() {
+            item.clip_shape = Some(shape.clone());
+        }
+    }
 }
 
 fn read_node_row(input: &PlanInput, index: usize) -> Result<NodeRow, PlanError> {
@@ -1209,11 +1239,11 @@ impl<'a> Walker<'a> {
                         &extras,
                     );
                     #[cfg(feature = "abi-v2")]
-                    if let Some(shape) = clip_shape.as_ref() {
-                        for item in &mut self.items[paint_item_start..] {
-                            item.clip_shape = Some(shape.clone());
-                        }
-                    }
+                    stamp_clip_shape(
+                        &mut self.items[paint_item_start..],
+                        clip_shape.as_ref(),
+                        ctx.inherited_clip_shape.as_ref(),
+                    );
                 }
             }
         }
@@ -1247,6 +1277,10 @@ impl<'a> Walker<'a> {
             .map(|(_, row)| row.text_layers.clone())
             .filter(|layers| !layers.is_empty())
             .unwrap_or_else(|| ctx.inherited_text_shadow.clone());
+        #[cfg(feature = "abi-v2")]
+        let inherited_clip_shape = clip_shape
+            .clone()
+            .or_else(|| ctx.inherited_clip_shape.clone());
         let child_ctx = WalkCtx {
             clip_layout: child_clip,
             opacity,
@@ -1259,6 +1293,8 @@ impl<'a> Walker<'a> {
             inherited_text_fill,
             #[cfg(feature = "abi-v2")]
             inherited_text_shadow,
+            #[cfg(feature = "abi-v2")]
+            inherited_clip_shape,
         };
         for child_index in ordered {
             self.visit(child_index, &child_ctx)?;
@@ -1360,8 +1396,6 @@ impl<'a> Walker<'a> {
         let item_start = self.items.len();
         if rect_intersects_clip(&screen, &clip_screen_opt) {
             #[cfg(feature = "abi-v2")]
-            let paint_item_start = self.items.len();
-            #[cfg(feature = "abi-v2")]
             let extras = PaintExtras {
                 shadows: shadow.as_ref().map(|(sref, row)| {
                     (row.box_layers.as_slice(), (*sref - 1) as f64)
@@ -1386,12 +1420,6 @@ impl<'a> Walker<'a> {
                 transform_origin,
                 &extras,
             );
-            #[cfg(feature = "abi-v2")]
-            if let Some(shape) = clip_shape.as_ref() {
-                for item in &mut self.items[paint_item_start..] {
-                    item.clip_shape = Some(shape.clone());
-                }
-            }
         }
         let has_content = (flags & PSEUDO_FLAG_CONTENT) != 0;
         let has_runs = node.run_row != RUN_ROW_NONE;
@@ -1426,6 +1454,18 @@ impl<'a> Walker<'a> {
                 has_content,
             )?;
         }
+        // JS `visitPseudo` spreads `styleExtras` (including the resolved clip
+        // geometry) into every emitItem call for the pseudo: own box paint,
+        // content glyph items and the placeholder all carry the pseudo style's
+        // own resolved clip shape; without an own shape the inherited nearest
+        // ancestor shape applies (JS pack tree ancestry; JS `emitItem` also
+        // copies it onto composite item metadata).
+        #[cfg(feature = "abi-v2")]
+        stamp_clip_shape(
+            &mut self.items[item_start..],
+            clip_shape.as_ref(),
+            ctx.inherited_clip_shape.as_ref(),
+        );
         for item in &mut self.items[item_start..] {
             item.pseudo = code;
         }
@@ -2238,12 +2278,18 @@ impl<'a> Walker<'a> {
         // A gradient ref on a text node's own style row is ignored: JS
         // `visitTextNode` never reads `gradRef`, and a text node sharing its
         // gradient-parent's row must still paint its glyphs. The same holds
-        // for backgroundLayers (word 114), clipShapes (word 111) and the
-        // filter / backdropFilter chains (words 112/113; JS visitTextNode
-        // never emits composite items for text nodes). A shadow ref (word 109)
-        // resolves the text-shadow half for glyph items; word 117 textExtras
-        // resolves the style-level glyph stroke / fill fallback.
+        // for backgroundLayers (word 114) and the filter / backdropFilter
+        // chains (words 112/113; JS visitTextNode never emits composite items
+        // for text nodes). A shadow ref (word 109) resolves the text-shadow
+        // half for glyph items; word 117 textExtras resolves the style-level
+        // glyph stroke / fill fallback. Word 111 (clipShapes) resolves the
+        // effective style's resolved clip geometry: JS `visitTextNode` spreads
+        // `extrasItemFields(effectiveStyle)` onto every glyph item, so glyph
+        // items carry the style's `resolvedClipPath` (shared-style text nodes
+        // stage their parent element's row, own-style rows carry their own).
         let distinct_own = ctx.parent_style_row != Some(node.style_row as usize);
+        #[cfg(feature = "abi-v2")]
+        let clip_shape = self.resolve_clip_shape(node, &style)?;
         #[cfg(feature = "abi-v2")]
         let own_shadow_text: Vec<ResolvedTextShadowLayer> = if style.shadow_ref.is_some() {
             self.resolve_shadow(node, &style)?
@@ -2291,6 +2337,8 @@ impl<'a> Walker<'a> {
         let glyph_total = glyphs.len() / GLYPH_STRIDE_U32;
         let clip_screen_opt = clip_screen(&ctx.clip_layout, &input.viewport);
         let node_id = if node.node_id >= 0 { node.node_id } else { -1 };
+        #[cfg(feature = "abi-v2")]
+        let item_start = self.items.len();
         let mut cursor = node.run_row as usize;
         let mut steps = 0usize;
         loop {
@@ -2332,6 +2380,16 @@ impl<'a> Walker<'a> {
             }
             cursor = next as usize;
         }
+        // JS `extrasItemFields(effectiveStyle)` includes `resolvedClipPath`,
+        // which `visitTextNode` spreads onto every glyph item; descendants
+        // without an own shape inherit the nearest clipped ancestor's shape at
+        // pack time (tree ancestry), so the text visit stamps own-or-inherited.
+        #[cfg(feature = "abi-v2")]
+        stamp_clip_shape(
+            &mut self.items[item_start..],
+            clip_shape.as_ref(),
+            ctx.inherited_clip_shape.as_ref(),
+        );
         Ok(())
     }
 }
@@ -2836,6 +2894,8 @@ fn build_plan_inner<'a>(
         inherited_text_fill: None,
         #[cfg(feature = "abi-v2")]
         inherited_text_shadow: Vec::new(),
+        #[cfg(feature = "abi-v2")]
+        inherited_clip_shape: None,
     };
     walker.visit(0, &root_ctx)?;
     let grad_table = walker.grad_table.build();

@@ -179,6 +179,12 @@ export function stylePair(spec = {}) {
   if (spec.textShadowRef !== undefined) jsStyle.textShadowRef = spec.textShadowRef;
   if (spec.textStroke !== undefined) jsStyle.textStroke = spec.textStroke;
   if (spec.textFillColor !== undefined) jsStyle.textFillColor = spec.textFillColor;
+  // M262 S2a clip-shape fixtures: `buildRenderPlan` only keeps a resolved
+  // clip geometry when the symbolic `clipPath` object rides along
+  // (`mergeBoxExtrasFields` clears orphan resolvedClipPath). Both fields are
+  // the normalized JS style channel; the kernel side reads word 111.
+  if (spec.clipPath !== undefined) jsStyle.clipPath = spec.clipPath;
+  if (spec.resolvedClipPath !== undefined) jsStyle.resolvedClipPath = spec.resolvedClipPath;
 
   const fields = {
     display,
@@ -215,6 +221,7 @@ export function stylePair(spec = {}) {
   if (spec.filterRef !== undefined) row[112] = (spec.filterRef + 1) >>> 0;
   if (spec.backdropFilterRef !== undefined) row[113] = (spec.backdropFilterRef + 1) >>> 0;
   if (spec.textExtrasRef !== undefined) row[117] = (spec.textExtrasRef + 1) >>> 0;
+  if (spec.clipShapeRef !== undefined) row[111] = (spec.clipShapeRef + 1) >>> 0;
   return { jsStyle, row };
 }
 
@@ -966,6 +973,19 @@ export function runKernelTables(kernel, viewport, tables, options = {}) {
       drawItems = new Uint32Array(e.memory.buffer, dPtr, drawItemCount).slice();
     }
   }
+  let clipTable = null;
+  if (typeof e.air_render_clip_table_len === 'function') {
+    const clipLen = e.air_render_clip_table_len(handle);
+    if (clipLen > 0) {
+      const cPtr = e.air_render_clip_table_ptr(handle);
+      clipTable = {
+        len: clipLen,
+        width: e.air_render_clip_table_width(handle),
+        height: e.air_render_clip_table_height(handle),
+        data: new Float32Array(e.memory.buffer, cPtr, clipLen).slice(),
+      };
+    }
+  }
   let protocolError = '';
   const peLen = e.air_render_protocol_error_len(handle);
   if (peLen > 0) {
@@ -989,6 +1009,7 @@ export function runKernelTables(kernel, viewport, tables, options = {}) {
     textShadows,
     drawItemCount,
     drawItems,
+    clipTable,
     planVersion: e.air_render_plan_version(handle),
     lastStatus: e.air_render_last_status(handle),
     unsupportedFeature: e.air_render_unsupported_feature(handle),

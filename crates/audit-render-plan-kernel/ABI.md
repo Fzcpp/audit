@@ -30,6 +30,14 @@ M258 (2026-12-30) adds pseudo-element support (`::before` / `::after`) via
 tree node kind 2 without changing any export surface (43/46 feature-off,
 52/55 `abi-v2`, 55/58 `abi-v3`) — see "Pseudo elements (M258)" below.
 
+M262 (2026-12-30) defines the S2a mirror / item-extra reattachment contract
+and text-shadow halo / glyph-stroke expansion semantics against the frozen
+export surfaces (43/46 feature-off, 52/55 `abi-v2`, 55/58 `abi-v3`, no new
+exports or mirror tables), and closes three clip-shape attachment gaps
+(pseudo content/placeholder own shape, shared-style text glyph shape,
+tree-inherited ancestor shape on all descendant items) — see "S2a" at the end
+of this document.
+
 ## Reference JS parity targets
 
 All parity checks compare against the live JS implementation:
@@ -619,29 +627,35 @@ slice; they are listed so no caller mistakes the prototype for full parity:
   identity steps; backdropFilters rows (word 113 = row id + 1) derive the
   backdrop blur RSS. textExtras rows (word 117 = row id + 1) supply the
   style-level glyph stroke/fill fallback.
-- **Text**: text-only runs without glyphs emit nothing; `textRuns`,
-  `textDecorations`, `selectionHighlights` mirrors are not produced; run text
-  string is not carried; inherited style-level text stroke and run-level
-  stroke are not modelled (only per-glyph stroke row field); a text node's own
-  style row with `display:none` does not prune the text (JS `visitTextNode`
-  never checks display on text nodes — pruning happens on the element
-  ancestor). Multi-run text nodes are carried as a `next_run` chain of run
-  rows; fields with no row slot (run text, run textStroke, run decorations,
-  selection, ellipsis) remain outside the slice. Pseudo content shares the
-  same run/glyph rows; the placeholder `text` string, glyph `text`, pseudo
-  textDecoration / selectionStyle / textGradient fields and per-glyph/run
-  text-shadow overrides are not carried in the 72-float item row (see the
-  Pseudo elements section).
-- **Mirrors/metadata**: `boxes`, `textRuns`, `images`, `backdropBlurs`,
-  `filters`, `groups`, `backgroundLayers`, `backgroundClipText`,
-  `texturePages`, `nodeParentIds`, `nodeClipShapes` are not produced; the
-  gradient table IS produced (`air_render_grad_table_*`), the per-item
-  transform matrix/origin table IS produced (`air_render_item_matrices_ptr`,
-  mirroring `aMatLoc1` / `aMatLoc2`), and the text-shadow layer table IS
-  produced (`air_render_text_shadow_count` / `_ptr`, mirroring glyph
-  `item.textShadow`), while `boxes` mirrors and `plan.gradTable` metadata
-  beyond data/width/stopCount/usedTexels/version (e.g. builder reuse across
-  frames) are not modelled.
+- **Text**: text-only runs without glyphs emit nothing; run text string is not
+  carried by the item row (the adapter owns it); `textDecorations`,
+  `selectionHighlights` mirrors are not produced (`textRuns` is reconstructible
+  from the staged runs + GLYPH item stream, see S2a); inherited style-level
+  text stroke and run-level stroke are not modelled (only per-glyph stroke row
+  field); a text node's own style row with `display:none` does not prune the
+  text (JS `visitTextNode` never checks display on text nodes — pruning
+  happens on the element ancestor). Multi-run text nodes are carried as a
+  `next_run` chain of run rows; fields with no row slot (run text, run
+  textStroke, run decorations, selection, ellipsis) remain outside the slice.
+  Pseudo content shares the same run/glyph rows; the placeholder `text`
+  string, glyph `text`, pseudo textDecoration / selectionStyle / textGradient
+  fields and per-glyph/run text-shadow overrides are not carried in the
+  72-float item row (see the Pseudo elements section).
+- **Mirrors/metadata**: `boxes`, `textRuns`, `backdropBlurs`, `filters` and
+  `texturePages` are not separate output tables; they are reconstructed from
+  the item rows, clip table, text-shadow table and staged run/glyph rows by
+  the documented adapter mapping in "S2a" below (verified against the JS
+  oracle by parity tests). `images`, `groups`, `backgroundLayers`,
+  `backgroundClipText`, `textDecorations`, `selectionHighlights`,
+  `nodeParentIds`, `nodeClipShapes` are not produced (their features fail
+  closed or stay adapter-pre-scan; clip ancestry is already stamped on items
+  by the kernel). The gradient table IS produced (`air_render_grad_table_*`),
+  the per-item transform matrix/origin table IS produced
+  (`air_render_item_matrices_ptr`, mirroring `aMatLoc1` / `aMatLoc2`), and the
+  text-shadow layer table IS produced (`air_render_text_shadow_count` / `_ptr`,
+  mirroring glyph `item.textShadow`); `plan.gradTable` metadata beyond
+  data/width/stopCount/usedTexels/version (e.g. builder reuse across frames)
+  is not modelled.
 - **Instance/batch prep**: no clip table outside `abi-v2` (legacy rows carry
   `clipRect` only; under `abi-v2` the clip table is produced from word 111
   clipShapes — see Consumption), no draw-plan filtering
@@ -905,8 +919,18 @@ text-shadow output exports), 52 functions / 55 exports total:
   clip row decoder) fail closed as feature 4; out-of-range refs are
   `clip-shape-ref-out-of-range`; a clip ref with no staged UST1 clipShapes
   keeps the pre-slice feature 4 failure.
-  Each box/gradient item emitted by the element carries the resolved shape;
-  at the end of a successful build shapes are interned in item order (deduped
+  Each item emitted in the clipped subtree carries the resolved shape
+  (M262 S2a): the element / pseudo / text-node style row's own clip shape
+  (word 111) applies to every item emitted by that visit — including pseudo
+  content glyphs and the placeholder, and shared-style text-node glyphs
+  (JS `visitTextNode` spreads `extrasItemFields(effectiveStyle)` onto glyph
+  items); the nearest own-or-ancestor shape (`clipChainFor`) is inherited by
+  every item of descendant visits (JS `emitItem` M1415 stamps it on composite
+  item metadata and `packRenderPlan` applies the same tree ancestry shape to
+  every descendant draw item through `nodeParentIds` / `nodeClipShapes`; the
+  kernel has no separate pack pass, so the inherited shape is stamped on all
+  descendant items and own shapes win over inherited ones).
+  At the end of a successful build shapes are interned in item order (deduped
   by normalized geometry) into the clip table payload matching
   `ClipShapeTableBuilder.addShape`: row texel 0 = `[kind, fillRule,
   pointCount, 0]` (kind 1 polygon / 2 inset / 3 circle / 4 ellipse; fillRule
@@ -916,6 +940,11 @@ text-shadow output exports), 52 functions / 55 exports total:
   unused columns zero. The owning items get `auxHandle = slot` (overwriting
   the gradient row handle like `packRenderPlan`) and `INSTANCE_FLAGS.CLIP_PATH`
   (bit 7 = 128), so instance `aParams.z/w` and batch `has_clip_path` follow.
+  Item row `flags` / `auxHandle` are therefore post-clip-table (matching the
+  packed instance `aParams[2..3]`), while the JS plan item pre-pack
+  `flags` / `auxHandle` are 0 / -1 (or the gradient handle); the clip table
+  plus per-item slot is the reattachment source for `item.resolvedClipPath`
+  (see "S2a" below).
 - **Remaining unported families fail closed with existing codes**: gridTracks
   (word 115 -> feature 8), animations (116 -> 9), tableStyles (118 -> 11),
   images (119 -> 12), with the offending node id in `unsupported_node`.
@@ -923,8 +952,10 @@ text-shadow output exports), 52 functions / 55 exports total:
   114 (backgroundLayers), 117 (textExtras) are consumed under `abi-v2` and
   keep their pre-slice fail-closed codes (2 / 4 / 5 / 6 / 7 / 10) when no side
   tables are staged or the referenced UST1 table is empty. Text-node own style
-  rows ignore words 108/111/112/113/114 (JS `visitTextNode` never reads them
-  and emits no box/composite items for text nodes); an own style row with word
+  rows ignore words 108/112/113/114 (JS `visitTextNode` never reads them and
+  emits no box/composite items for text nodes); word 111 resolves the
+  effective style's clip geometry for glyph items (a shared-style text node
+  stages its parent element's row, see S2a below); an own style row with word
   109 resolves the shadow row's text half, and word 117 resolves textExtras
   stroke/fill fallbacks.
 - **Shadows (table 1, word 109)**: a 1-based shadow row id resolves through
@@ -1501,3 +1532,256 @@ artifacts (not committed): `abi-v2` 288,599 B, sha256
 imports, 55 exports (52 functions); `abi-v3` 294,539 B, sha256
 `8c2a9ea653f02587bd438fcb51e9f7734797a0469163b8b24eede00d5ddc67b3`, 0
 imports, 58 exports (55 functions).
+
+## S2a — mirror / item-extra reattachment contract and text-shadow halo semantics (M262)
+
+M262 (2026-12-30) defines the S2a contract for the M259 production adapter
+(`src/air-runtime/render-plan-core.mjs`): **no new exports and no new mirror
+output tables**. The frozen surfaces stay 43 functions / 46 exports
+(feature-off), 52/55 (`abi-v2`) and 55/58 (`abi-v3`). The JS plan mirrors and
+item extras consumed by the renderer / composite passes are derived from the
+existing kernel outputs by the mapping below, and the renderer's halo /
+glyph-stroke expansion is reproduced from the reattached items through the JS
+pack path (`expandShadowSpecs` / `writeInstanceWithTextShadow`). Kernel changes
+in M262 are limited to the three clip-shape attachment fixes listed under
+"Clip shape attachment" (cfg `abi-v2`, no surface change).
+
+### Item row -> plan.items / item extras reattachment
+
+- Decode `air_render_items_ptr` (72 f32 rows) and
+  `air_render_item_matrices_ptr` (8 f32 rows: matrix `[a,b,c,d,tx,ty]` +
+  resolved origin px); item `matrix` comes from the matrix table and
+  `originPx` from the origin pair when non-zero (zero origin packs `[0, 0]`).
+- Role codes map to JS role names: `1 background`, `2 border`, `3 glyph`,
+  `4 gradient`, `5 shadow`, `6 backdrop-blur`, `7 filter`, `8 pseudo-content`.
+  `kind` is the numeric `RENDER_KIND`. `pseudo` word 68 maps to
+  `'::before'` / `'::after'`, placeholder word 69 to `placeholder: true`.
+- **Item row `flags` / `auxHandle` are post-clip-table values**: when an item
+  carries a clip shape (own or tree-inherited, see below) the kernel overwrites
+  `auxHandle` with the clip table slot and sets flags bit 7 (128) — exactly
+  the packed instance `aParams[2..3]` values `packRenderPlan` writes for the
+  same plan. A JS plan item before packing has `flags` 0 / `auxHandle` -1 (or
+  the gradient handle); the adapter either keeps the kernel post-pack values
+  (renderer consumes kernel instances directly) or maps them from the packed
+  instance fields. `resolvedClipPath` reattaches by decoding the clip table row
+  at `round(auxHandle)` whenever bit 7 is set (same normalized shape object as
+  JS `normalizeResolvedClipShape`: polygon `{type, fillRule, points:[[x,y]]}`,
+  inset `{type, rect:[x,y,w,h], round:{horizontal,vertical}}`, circle
+  `{type, center, radius}`, ellipse `{type, center, radiusX, radiusY}`;
+  see the clip table encoding above).
+- **`textShadow` reattachment**: rows of `air_render_text_shadow_ptr`
+  (stride 8: `[itemIndex, x, y, blur, r, g, b, a]`) are grouped by
+  `itemIndex` (f32-exact integer for < 2^24 items) in table order and attached
+  as `item.textShadow = [{ x, y, blur, color: [r, g, b, a] }]`. Rows mirror JS
+  `scaledTextShadows`: authored layer order, `alpha = clamp01(color.a * glyph
+  item opacity)`, layers with `alpha <= 0` dropped, `blur` normalized `>= 0`
+  without an upper clamp (JS `scaledTextShadows` uses the render-plan
+  normalizer; the 256 px cap applies only inside the halo expansion below),
+  and `r,g,b` equal the layer color channels. Pseudo content glyphs emit rows
+  with the pseudo glyph's item index.
+- Item fields with no kernel row slot stay adapter-owned (never invented from
+  the kernel): `text`, `fontSize`, `letterSpacing`, `gradient` / `shadow`
+  normalized objects (shader slots `extra` / `uvRect` / `flags` / `auxHandle`
+  and the gradient table are authoritative), `filterState` / `filter`
+  descriptors, `clipPath` symbolic token, `bounds` / `blur` (derive
+  `bounds = rect`, `blur = extra[0]` for composite items), resource
+  `resourceId` / `src`, `mixBlendMode` / `isolation` / group markers.
+
+### Mirrors reconstructed from kernel outputs (adapter mapping)
+
+- **`boxes`**: BOX items (`kind = 1`) with role `background` (1), `border` (2)
+  or `pseudo-content` (8), in item order. Row fields: `nodeId`, `itemIndex`,
+  `role` name, `rect`, `radius`, optional `radiusY` (word 62 present), `color`,
+  `borderColor`, `borderWidth`, optional `pseudo`, and for placeholders
+  `placeholder: true` + `text` (adapter-owned content string). Gradient (4),
+  shadow (5), backdrop-blur (6) and filter (7) items are not in `boxes`
+  (JS pushes only those three roles). The legacy-gradient border-only box and
+  backgroundLayers color box are ordinary role 1/2 items.
+- **`backdropBlurs`**: BACKDROP_BLUR items (`kind = 8`), in item order. Row:
+  `nodeId`, `itemIndex`, `bounds` = `rect`, `rect`, `radius`, optional
+  `radiusY`, `blur = extra[0]`, `opacity`, optional `pseudo`, optional
+  `resolvedClipPath` (decoded from the clip table when bit 7 is set; JS
+  M1415 copies the composite item's concrete clip shape onto the mirror).
+- **`filters`**: LAYER_QUAD items (`kind = 9`) with role `filter` (7), in item
+  order. Row: `nodeId`, `itemIndex`, `bounds` = `rect`, `rect`, `radius`,
+  optional `radiusY`, `blur = extra[0]`, `opacity`, `filterAlpha = 1`,
+  `alpha = 1`, `supported = true`, `needsOffscreenPass = blur > 0`, optional
+  `pseudo`. Those four descriptor fields are exact for the supported subset
+  (blur steps + exact-identity matrix/opacity steps: `buildElementFilterState`
+  yields `filterAlpha = alpha = 1`, `supported = true`, and blur forces
+  `needsOffscreenPass = true`; identity-only chains emit no item/mirror
+  because `buildElementFilterState` returns null). `filters` rows carry no
+  `resolvedClipPath` (JS mirror shape). `item.filterState` / `item.filter`
+  are not reconstructed from the item row (only `blurPx = extra[0]` is
+  carried); an adapter that needs `steps` can rebuild the descriptor from the
+  staged UST1 filters row via JS `buildFilterState`.
+- **`textRuns`**: reconstructed from the staged run/glyph rows plus the
+  kernel GLYPH item stream. Emission-order contract: GLYPH items of a node are
+  a subsequence of its staged run-chain / glyph-row order (run chain via
+  `next_run`, glyph rows `glyph_start..glyph_start + glyph_count`), skipping
+  glyphs with non-finite/non-positive rect or outside the active clip; each
+  emitted item carries the node's `nodeId`, the glyph screen rect
+  (`glyph rect - scroll`), and the pseudo code. The adapter walks the kernel
+  GLYPH items in order against its staged glyphs per node (`nodeId`, pseudo
+  code, screen rect f32 match): the first item matched to a run gives
+  `instanceIndex` (= item row index); runs with no matched glyph emit no row.
+  Row fields: `text` (staged string), `rect` (run screen rect),
+  `glyphCount` (staged run glyph count), `source: 'air'`, `instanceIndex`;
+  pseudo runs additionally carry `nodeId` and `pseudo` (text-node rows carry
+  neither, matching JS `textRuns.push` shapes). Ambiguity only arises when two
+  staged glyphs share the exact same screen rect across runs; the adapter's
+  sequential match resolves to the earliest unmatched glyph.
+- **`texturePages`**: sorted unique `texOrAtlasPage` values across items.
+- **Not reconstructed (stay empty / adapter pre-scan)**: `images`,
+  `backgroundLayers`, `backgroundClipText`, `groups`, `textDecorations`,
+  `selectionHighlights` (their features fail closed or are adapter-pre-scan),
+  `nodeParentIds` / `nodeClipShapes` (the kernel stamps clip shapes directly on
+  items, see below, so pack/repack needs no ancestry pass), and `gradTable`
+  beyond the exported data/width/stopCount/usedTexels/version fields.
+
+### Clip shape attachment (kernel change under `abi-v2`)
+
+- **Own shape**: an element, pseudo or text-node style row's word 111 resolves
+  the clip shape and stamps it on every item emitted by that visit — element
+  box / gradient / shadow / backdrop / filter items, pseudo box + content
+  glyphs + placeholder, and text-node glyph items. JS mirrors this by
+  spreading `styleExtras` (`resolvedClipPath`) into every `emitItem` call of
+  the element / pseudo visit and `extrasItemFields(effectiveStyle)` into text
+  node glyph items; a shared-style text node reuses the parent element's row
+  (including its word 111) and therefore its clip shape.
+- **Inherited shape**: the nearest own-or-ancestor clip shape (`clipChainFor`)
+  is carried in the walk context and stamped on every item emitted by
+  descendant visits, with an own shape on a descendant replacing the inherited
+  one for that descendant's subtree. This matches JS `packRenderPlan` tree
+  ancestry inheritance (`nodeParentIds` / `nodeClipShapes`: every descendant
+  draw item without an own shape/slot gets the nearest clipped ancestor's
+  shape slot) and JS `emitItem` M1415 (composite items copy the inherited
+  shape onto item metadata). Items outside the clipped subtree stay unclipped.
+  The clip table is interned in item order (deduped by normalized geometry),
+  so slots and `has_clip_path` match the JS packed clip table / batches.
+- Reattachment: decode `resolvedClipPath` from the clip table for every item
+  with `flags & 128`; `auxHandle` is the slot. For items whose JS plan item
+  metadata is own/inherited-composite (`item.resolvedClipPath` set in JS) the
+  decoded shape equals that object; ordinary descendant items are
+  metadata-free in JS and only carry the packed clip slot (the kernel item row
+  exposes the same slot). Require non-negative unique `node_id`s on staged
+  nodes when clip ancestry matters (JS ancestry maps are keyed by `nodeId`).
+- Negatives unchanged: out-of-range ref is protocol `clip-shape-ref-out-of-range`;
+  empty clipShapes table keeps feature 4; `clip-shape-invalid` for malformed
+  resolved geometry.
+
+### Text-shadow halo / glyph-stroke expansion semantics (renderer pack contract)
+
+The kernel `instances` / `batches` tables mirror `packRenderPlan(plan)` one
+instance per item (no shadow/stroke expansion; `air_render_instance_count ==
+air_render_item_count`). The renderer's expanded instance buffer
+(`WebGL2InstancedRenderer._repackLegacyPlanItems` /
+`writeInstanceWithTextShadow`) is reproduced by reattaching `item.textShadow`
+from the text-shadow table and running the JS pack functions
+(`expandShadowSpecs` / `writeInstanceWithTextShadow` in
+`src/air-render/batch.mjs`) on the item; kernel-side expansion is S2i scope.
+Exact semantics pinned by the M262 parity tests:
+
+- **Text-shadow halo** (`expandGlyphTextShadowSpecs`): GLYPH items only; layers
+  drawn in reverse authored order (`i = layers.length - 1 .. 0`) beneath the
+  fill, fill spec unchanged last. Per layer, `textShadowGaussianTaps(blur,
+  layerAlpha)` normalizes `blur = clamp(blur, 0, 256)` (`MAX_TEXT_SHADOW_BLUR_PX`
+  — the kernel table keeps authored blur, the pack clamps) and `a =
+  clamp01(layerAlpha)`: `blur < 0.5` or `a <= 0` yields one sharp tap
+  `{dx: 0, dy: 0, alphaFactor: a}`; otherwise 24 deterministic taps
+  (`TEXT_SHADOW_SPLAT_TAPS`, three D4-symmetric polar rings of 4 / 8 / 12 taps
+  at radius 0.5 / 1.1 / 2.0 x sigma, phase 45 / 0 / 15 degrees, sigma = blur / 2,
+  weights `exp(-(ux^2+uy^2)/2)` normalized to sum 1), each with
+  `alphaFactor = 1 - (1 - a)^w` so full-overlap source-over compositing is
+  exactly `a`. `layerAlpha = layer.color[3] * haloFactor`, where `haloFactor =
+  clamp01(item.color[3])` when the fill is visible (`> 0`) else `1` (plan items
+  already fold item opacity into `color.a`; a hollow fill with a paintable
+  stroke keeps the full layer alpha; a fill with alpha 0 and no stroke is the
+  identity no-expansion path). Each tap copy is the fill item at
+  `rect + (layer.x + dx, layer.y + dy)` with the same width/height and UV rect,
+  `color = [layer.r, layer.g, layer.b, clamp01(alphaFactor)]`, stroke/gradient
+  bits and payloads stripped (`flags & ~(64|256|8)`, `aExtra` /
+  `aBorderColor` / `aRadius` / `aRadiusY` zeroed). Layers with `alpha <= 0`
+  are already absent from the kernel table. Box-shadow layers are emitted by
+  the kernel as explicit role-5 BOX items and are not expanded again.
+- **Glyph stroke** (`expandGlyphStrokeSpecs`, used when a GLYPH item carries
+  no text-shadow layers): a glyph with a paintable stroke (`textStroke.width >
+  0`, alpha-scaled color alpha > 0) and visible fill (`clamp01(color.a) > 0`)
+  expands to `[hollow copy, fill]` — the hollow copy keeps the stroke encoding
+  with `color = [0, 0, 0, 0]` and gradient bits cleared. Hollow fill (alpha
+  `<= 0`) or no stroke stays a single instance; with text-shadow layers present
+  the stroke stays on the single fill instance (no split).
+- **Precision contract**: the text-shadow table stores `alpha` as f32. The
+  reattached layers therefore carry f32 alpha; running the expansion in f64
+  over the reattached values matches the JS oracle byte-for-byte whenever
+  `color.a * opacity` is exactly representable in f32 (e.g. opacity 1 or alpha
+  1 — verified), and differs by at most 1 f32 ulp (observed max 3.7e-9 on
+  `0.75 x 0.8`) from the unrounded JS plan otherwise. An adapter that needs
+  byte identity for arbitrary opacity can recompute alpha in f64 from the
+  staged shadow row and glyph item opacity; the kernel test parity compares
+  f32-rounded reattached alpha and asserts the bounded drift against the
+  unrounded oracle.
+
+### Coverage (M262)
+
+- Rust `tests/mirrors_halo.rs` (default 3 tests + `abi-v2` module 5 tests):
+  box mirror fields (background/border/pseudo placeholder words 68/69) and
+  textRuns emission-order contract; glyph stroke item row words 56..61 and
+  instance packing (`flags |= 64`, `aExtra = [width, 1.5, 0, 0]`,
+  `aBorderColor = stroke color`, hollow fill keeps stroke, zero-width /
+  transparent strokes drop); feature-off word 109/111 fail-closed codes;
+  `abi-v2` text-shadow table rows for combined target 3 (authored order,
+  opacity-scaled alpha f32, transparent layer dropped, blur 300 unclamped) and
+  pseudo content glyph indices; clip-shape attachment matrix (own element /
+  shared-style text glyph / pseudo box / pseudo content glyph / pseudo
+  placeholder / two-level inherited descendant / descendant with own override
+  / unclipped sibling) with clip table slots, payload kinds and negative
+  `clip-shape-ref-out-of-range` / feature 4; backdrop + filter composite item
+  order, RSS / blur slots, mirror invariants, draw map exclusion and the
+  filter/backdrop negative matrix (16/17/18, out-of-range refs, empty tables
+  5/6, shadow-ref out of range).
+- JS `test/air-render-plan-kernel/mirrors-halo.test.mjs` (3 feature-off tests
+  + 5 `abi-v2` tests skipping without `out/abi-v2`): boxes / textRuns /
+  texturePages reconstruction vs `buildRenderPlan`; glyph stroke expansion vs
+  `expandShadowSpecs` byte parity; feature-off fail-closed codes; text-shadow
+  targets 2/3 reattachment + halo expansion byte parity (f32-rounded alpha)
+  and bounded drift vs unrounded oracle; transparent-layer drop / blur 300
+  table + 256 pack clamp; clip-shape reattachment with byte-identical
+  `packRenderPlan` instances and clip table prefix plus packed clip slot
+  comparison for every item; backdropBlurs / filters mirror parity and draw
+  map; negative matrix (clip ref out of range, empty clip table, shadow ref
+  out of range, filter steps 16/17/18).
+- `test/air-render-plan-kernel/helpers.mjs`: `stylePair` optional
+  `clipPath` / `resolvedClipPath` JS style fields and `clipShapeRef` word 111
+  encoding; `runKernelTables` now also decodes the clip table descriptor.
+- Run results at commit time: feature-off Rust 7 (core_embed) + 12
+  (fuzz_property) + 21 (plan_slice) + 13 (pseudo) + 3 (mirrors_halo) passed;
+  `abi-v2` Rust 28/29 (`js_encoded_ust1_fixture_decodes_and_resolves` is the
+  pre-existing stale UST1 fixture pin documented above) + 7 (core_embed) + 12
+  (fuzz_property) + 21 (plan_slice) + 15 (pseudo incl. 2 abi-v2) + 8
+  (mirrors_halo incl. 5 abi-v2) passed; `abi-v3` Rust same pre-existing
+  abi_v2 28/29 + 7 (core_embed) + 12 (fuzz_property) + 7 (handoff) + 8
+  (mirrors_halo) + 21 (plan_slice) + 15 (pseudo) passed; `node --test
+  test/air-render-plan-kernel/*.test.mjs` with `out/abi-v2` and `out/abi-v3`
+  built: 91 tests / 89 pass / 2 fail (both the pre-existing stale UST1 fixture
+  pin in `abi-v2.test.mjs`) / 0 skipped.
+
+### Provenance (M262, 2026-12-30)
+
+The default-feature source changed (cfg-gated clip attachment paths and cfg
+gating of the text-node item-start bookkeeping in `plan.rs`), so the committed
+feature-off `dist/audit_render_plan_kernel.wasm` was rebuilt from this tree:
+134,954 B, sha256
+`32ee0409d8f6422287070bfd6dec5bbeceb0932ea379b255d61f8a0323f5ec4a`, 0
+imports, 46 exports (43 functions + `memory` / `__data_end` / `__heap_base`),
+byte-identical across two fresh `CARGO_TARGET_DIR` offline `--locked` release
+rebuilds (the pre-M262 M258 artifact was 134,954 B, sha256
+`ce437a02ee854bab8edb4a72272ec68ae59656c07b5ed25b5fd52c53f8f7561b`; size/sha
+are provenance only — no exact pin is asserted by tests). Feature-on parity
+artifacts (not committed): `abi-v2` 290,209 B, sha256
+`f022923d863b6003397134eb1a576dbcac0d2fa84eb4d74738f32d0154b94ac5`, 0
+imports, 55 exports (52 functions); `abi-v3` 296,149 B, sha256
+`7cbbce3a1f3e7e51b859c670c2d6d4277b355106257195248fda216963893b40`, 0
+imports, 58 exports (55 functions). Core rebuild (`crates/audit-core`
+`abi-v3` / `dist-v3`) follows after the S5 missions, out of this mission's
+scope.
