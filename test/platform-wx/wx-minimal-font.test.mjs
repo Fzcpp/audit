@@ -157,6 +157,7 @@ test('M478 --probe-font minimal writes the generated TTF, records copiedAssets k
       synthetic: true,
       gameId: 'audit-smoke',
       outDir: 'out/probe-font',
+      probeOnly: true,
       probeFont: 'minimal',
     });
     assert.equal(built.gate.pass, true, `gate must pass: ${JSON.stringify(built.gate.failures)}`);
@@ -198,6 +199,7 @@ test('M478 --probe-font minimal writes the generated TTF, records copiedAssets k
       synthetic: true,
       gameId: 'audit-smoke',
       outDir: 'out/probe-font-custom',
+      probeOnly: true,
       probeFont: 'minimal',
       fontPath: 'fonts/custom.ttf',
     });
@@ -210,7 +212,7 @@ test('M478 --probe-font minimal writes the generated TTF, records copiedAssets k
   });
 });
 
-test('M478 default off regression: no generated font without --probe-font; --font host copy semantics unchanged', () => {
+test('M478 default off regression (explicit probe-only build): no generated font without --probe-font; --font host copy semantics unchanged', () => {
   assert.equal(parseBuildWxArgs(['--synthetic']).probeFont, null, 'default off');
   const parsed = parseBuildWxArgs(['--synthetic', '--probe-font', 'minimal']);
   assert.equal(parsed.probeFont, 'minimal');
@@ -219,7 +221,7 @@ test('M478 default off regression: no generated font without --probe-font; --fon
   assert.match(usageText(), /--probe-font minimal/);
 
   withTempDir('audit-wx-probe-minimal-font-default-', (tmp) => {
-    const def = buildWxPackage({ cwd: tmp, synthetic: true, gameId: 'audit-smoke', outDir: 'out/default' });
+    const def = buildWxPackage({ cwd: tmp, synthetic: true, gameId: 'audit-smoke', outDir: 'out/default', probeOnly: true });
     assert.equal(def.gate.pass, true);
     assert.equal(fs.existsSync(path.join(tmp, 'out', 'default', 'fonts')), false, 'default build must not create any font asset');
     assert.deepEqual(def.buildInfo.assets, []);
@@ -233,7 +235,7 @@ test('M478 default off regression: no generated font without --probe-font; --fon
     // 既有 --font 宿主拷入语义不变：FONT_PATH=包内路径、copiedAssets 记相对宿主路径。
     const host = path.join(tmp, 'probe.ttf');
     fs.writeFileSync(host, Uint8Array.from([0x00, 0x01, 0x00, 0x00, 0x42]));
-    const withHost = buildWxPackage({ cwd: tmp, synthetic: true, gameId: 'audit-smoke', outDir: 'out/host-font', fontSource: host });
+    const withHost = buildWxPackage({ cwd: tmp, synthetic: true, gameId: 'audit-smoke', outDir: 'out/host-font', probeOnly: true, fontSource: host });
     assert.equal(withHost.gate.pass, true);
     assert.deepEqual(withHost.buildInfo.assets, [{ kind: 'font', source: 'probe.ttf', dest: 'fonts/probe.ttf', bytes: 5 }]);
     assert.equal(withHost.buildInfo.probeFont, undefined);
@@ -251,7 +253,7 @@ test('M478 --probe-font conflicts with --font, rejects unknown variants and path
   withTempDir('audit-wx-probe-minimal-font-guards-', (tmp) => {
     const outRel = 'out/keep';
     const outAbs = path.join(tmp, 'out', 'keep');
-    const first = buildWxPackage({ cwd: tmp, synthetic: true, gameId: 'audit-smoke', outDir: outRel });
+    const first = buildWxPackage({ cwd: tmp, synthetic: true, gameId: 'audit-smoke', outDir: outRel, probeOnly: true });
     assert.equal(first.gate.pass, true);
     const snap = {
       'game.js': fs.readFileSync(path.join(outAbs, 'game.js'), 'utf8'),

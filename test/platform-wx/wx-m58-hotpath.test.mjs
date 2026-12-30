@@ -35,6 +35,8 @@ const AUDIT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '.
 const LOADER_SRC = fs.readFileSync(path.join(AUDIT_ROOT, 'src', 'platform', 'wx', 'wx-wasm-loader.mjs'), 'utf8');
 const BUILD_SRC = fs.readFileSync(path.join(AUDIT_ROOT, 'tools', 'wx-build', 'build-wx.mjs'), 'utf8');
 const BUNDLE_SRC = fs.readFileSync(path.join(AUDIT_ROOT, 'tools', 'wx-build', 'engine-bundle.mjs'), 'utf8');
+const CORE_WASM_PATH = path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist-v3', 'audit_core.wasm');
+const CORE_BR_WASM_PATH = path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist-v3', 'audit_core.wasm.br');
 
 function fakeExports(names) {
   const out = {};
@@ -192,26 +194,33 @@ test('M58: buildWxPackage resolves cwd once — manifest source paths unchanged 
   assert.equal(BUILD_SRC.includes('path.relative(path.resolve(options.cwd'), false, 'per-site cwd re-resolve is gone');
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'audit-m58-build-'));
   try {
-    // synthetic build: air1 source is '(synthetic)', no host copies.
-    const synth = buildWxPackage({ cwd: tmp, synthetic: true, gameId: 'audit-smoke', outDir: 'out/synth' });
+    // synthetic build (explicit probe-only evidence build): air1 source is '(synthetic)', no host copies.
+    const synth = buildWxPackage({ cwd: tmp, synthetic: true, gameId: 'audit-smoke', outDir: 'out/synth', probeOnly: true });
     assert.equal(synth.buildInfo.air1[0].source, '(synthetic)');
-    // host wasm copy: copiedAssets + wasmFiles source must be cwd-relative posix.
-    const wasmSrc = path.join(tmp, 'probe.wasm');
-    fs.writeFileSync(wasmSrc, Buffer.from([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]));
+    // M341/M326 host wasm copy: only the canonical unified core pair may be
+    // staged; copiedAssets + wasmFiles source must be cwd-relative posix.
+    const coreSrc = path.join(tmp, 'audit_core.wasm');
+    const coreBrSrc = path.join(tmp, 'audit_core.wasm.br');
+    const coreBytes = fs.readFileSync(CORE_WASM_PATH);
+    const coreBrBytes = fs.readFileSync(CORE_BR_WASM_PATH);
+    fs.writeFileSync(coreSrc, coreBytes);
+    fs.writeFileSync(coreBrSrc, coreBrBytes);
     const built = buildWxPackage({
       cwd: tmp, synthetic: true, gameId: 'audit-smoke', outDir: 'out/hostwasm',
-      wasmSources: [wasmSrc], wasmUrls: ['probe.wasm'], runGate: false,
+      probeOnly: true,
+      wasmSources: [coreSrc, coreBrSrc],
+      runGate: false,
     });
     const copied = built.buildInfo.assets.find((a) => a.kind === 'wasm');
     assert.ok(copied, 'wasm copied asset recorded');
-    assert.equal(copied.source, 'probe.wasm');
-    assert.equal(copied.dest, 'probe.wasm');
-    const wf = built.buildInfo.wasmFiles.find((w) => w.dest === 'probe.wasm');
-    assert.equal(wf.source, 'probe.wasm');
-    assert.equal(wf.bytes, 8);
-    assert.equal(wf.sha256, createHash('sha256').update(Buffer.from([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00])).digest('hex'));
+    assert.equal(copied.source, 'audit_core.wasm');
+    assert.equal(copied.dest, 'audit-wasm/audit_core.wasm');
+    const wf = built.buildInfo.wasmFiles.find((w) => w.dest === 'audit-wasm/audit_core.wasm');
+    assert.equal(wf.source, 'audit_core.wasm');
+    assert.equal(wf.bytes, coreBytes.byteLength);
+    assert.equal(wf.sha256, createHash('sha256').update(coreBytes).digest('hex'));
     // second build into same outDir (marker present) still succeeds via clean path
-    const again = buildWxPackage({ cwd: tmp, synthetic: true, gameId: 'audit-smoke', outDir: 'out/hostwasm', runGate: false });
+    const again = buildWxPackage({ cwd: tmp, synthetic: true, gameId: 'audit-smoke', outDir: 'out/hostwasm', probeOnly: true, runGate: false });
     assert.equal(again.buildInfo.wasmFiles.length, 0);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
@@ -251,7 +260,7 @@ test('M58: loadTemplateBytes validates the read buffer directly (single copy, by
     const { buildTestAir1 } = { buildTestAir1: null };
     void buildTestAir1;
     // Build a real AIR1 via buildWxPackage synthetic output package.bin, then re-load it.
-    const built = buildWxPackage({ cwd: tmp, synthetic: true, gameId: 'audit-smoke', outDir: 'out/t' });
+    const built = buildWxPackage({ cwd: tmp, synthetic: true, gameId: 'audit-smoke', outDir: 'out/t', probeOnly: true });
     const binPath = path.join(tmp, 'out', 't', 'games', 'audit-smoke', 'package.bin');
     const onDisk = fs.readFileSync(binPath);
     const loaded = loadTemplateBytes({ gameId: 'audit-smoke', sourcePath: binPath });

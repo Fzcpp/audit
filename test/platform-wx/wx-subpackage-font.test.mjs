@@ -27,6 +27,7 @@ import { parse } from '../../tools/wx-ir-audit/vendor/acorn/acorn.mjs';
 import { scanSourceText } from '../../tools/wx-ir-audit/check-wx-sources.mjs';
 import { buildMinimalTtf } from '../../tools/wx-build/minimal-font.mjs';
 import { ENGINE_BUNDLE_GLOBAL_KEY } from '../../tools/wx-build/engine-bundle.mjs';
+import { WX_ENTRY_AUDIT_CORE_WASM_PATHS } from '../../src/platform/wx/wx-entry.mjs';
 import {
   WX_BUILD_MARKER_FILE,
   WxBuildError,
@@ -294,13 +295,14 @@ test('M482 positive host source: copies font into games/<id>/fonts/<name>.ttf, r
     const host = path.join(tmp, 'host.ttf');
     fs.writeFileSync(host, HOST_FONT_BYTES);
 
-    const baseline = buildWxPackage({ cwd: tmp, synthetic: true, gameId: 'audit-smoke', outDir: 'out/base' });
+    const baseline = buildWxPackage({ cwd: tmp, synthetic: true, gameId: 'audit-smoke', outDir: 'out/base', probeOnly: true });
     assert.equal(baseline.gate.pass, true);
     const built = buildWxPackage({
       cwd: tmp,
       synthetic: true,
       gameId: 'audit-smoke',
       outDir: 'out/host-sub',
+      probeOnly: true,
       subpackageFontPath: VALID_SUB_DEST,
       subpackageFontSource: host,
     });
@@ -364,10 +366,12 @@ test('M482 positive generated minimal font: deterministic 400 B TTF written into
     const dest = 'games/audit-smoke/fonts/noto-sc.ttf';
     const a = buildWxPackage({
       cwd: tmp, synthetic: true, gameId: 'audit-smoke', outDir: 'out/gen-a',
+      probeOnly: true,
       subpackageFontPath: dest, subpackageProbeFont: 'minimal',
     });
     const b = buildWxPackage({
       cwd: tmp, synthetic: true, gameId: 'audit-smoke', outDir: 'out/gen-b',
+      probeOnly: true,
       subpackageFontPath: dest, subpackageProbeFont: 'minimal',
     });
     assert.equal(a.gate.pass, true, `gate must pass: ${JSON.stringify(a.gate.failures)}`);
@@ -397,6 +401,7 @@ test('M482 positive generated minimal font: deterministic 400 B TTF written into
     // 主包 --probe-font minimal 与分包生成字体共存：两条资产互不覆盖、launcher 同时接线。
     const both = buildWxPackage({
       cwd: tmp, synthetic: true, gameId: 'audit-smoke', outDir: 'out/both',
+      probeOnly: true,
       probeFont: 'minimal', subpackageFontPath: dest, subpackageProbeFont: 'minimal',
     });
     assert.equal(both.gate.pass, true, `gate must pass: ${JSON.stringify(both.gate.failures)}`);
@@ -419,6 +424,7 @@ test('M482 positive generated minimal font: deterministic 400 B TTF written into
     fs.writeFileSync(subHost, HOST_FONT_BYTES);
     const combo = buildWxPackage({
       cwd: tmp, synthetic: true, gameId: 'audit-smoke', outDir: 'out/combo',
+      probeOnly: true,
       fontSource: mainHost, fontPath: 'fonts/main.ttf',
       subpackageFontPath: VALID_SUB_DEST, subpackageFontSource: subHost,
     });
@@ -446,7 +452,7 @@ test('M482 negative matrix: invalid paths/sources/conflicts fail closed in plan 
 
     const outRel = 'out/keep';
     const outAbs = path.join(tmp, outRel);
-    const baseline = buildWxPackage({ cwd: tmp, synthetic: true, gameId: 'audit-smoke', outDir: outRel });
+    const baseline = buildWxPackage({ cwd: tmp, synthetic: true, gameId: 'audit-smoke', outDir: outRel, probeOnly: true });
     assert.equal(baseline.gate.pass, true);
     const snap = new Map();
     for (const rel of ['game.js', 'game.json', 'project.config.json', WX_BUILD_MARKER_FILE, 'games/audit-smoke/package.bin', 'games/audit-smoke/game.js']) {
@@ -566,7 +572,7 @@ test('M482 CLI: valid host/generated builds exit 0 and write font; invalid optio
     };
 
     const okHost = run([
-      '--synthetic', '--game', 'audit-smoke', '--out', 'out/cli-host',
+      '--synthetic', '--game', 'audit-smoke', '--probe-only', '--out', 'out/cli-host',
       '--subpackage-font', VALID_SUB_DEST, '--subpackage-font-source', host,
     ]);
     assert.equal(okHost.code, 0, okHost.output);
@@ -574,7 +580,7 @@ test('M482 CLI: valid host/generated builds exit 0 and write font; invalid optio
     assert.deepEqual(fs.readFileSync(path.join(tmp, 'out', 'cli-host', 'games', 'audit-smoke', 'fonts', 'ui.ttf')), Buffer.from(HOST_FONT_BYTES));
 
     const okGen = run([
-      '--synthetic', '--game', 'audit-smoke', '--out', 'out/cli-gen',
+      '--synthetic', '--game', 'audit-smoke', '--probe-only', '--out', 'out/cli-gen',
       '--subpackage-font', VALID_SUB_DEST, '--subpackage-probe-font', 'minimal',
     ]);
     assert.equal(okGen.code, 0, okGen.output);
@@ -633,6 +639,7 @@ test('M482 launcher timing: wx.loadFont(subpackage path) runs only after the mat
       cwd: tmp,
       templatesDir: 'templates',
       outDir: 'out/timing',
+      probeOnly: true,
       subpackageFontPath: fontDest,
       subpackageFontSource: host,
     });
@@ -746,6 +753,7 @@ test('M482 launcher main+subpackage fonts coexist: main FONT_PATH probe keeps it
       synthetic: true,
       gameId: 'audit-smoke',
       outDir: 'out/coexist',
+      probeOnly: true,
       fontSource: mainHost,
       fontPath: 'fonts/main.ttf',
       subpackageFontPath: VALID_SUB_DEST,
@@ -783,6 +791,15 @@ test('M482/M1491 engine-bundle launcher: audit-engine + audit-wasm load -> AIR1 
       engineEntry: 'engine/main.mjs',
     });
     assert.equal(built.gate.pass, true, `gate must pass: ${JSON.stringify(built.gate.failures)}`);
+    // M341: default engine-bundle build stages audit-engine + the canonical
+    // unified core pair in audit-wasm alongside the game subpackage.
+    assert.equal(built.buildInfo.buildMode, 'engine-bundle');
+    assert.deepEqual(built.buildInfo.subpackages.map((s) => s.name), ['audit-smoke', 'audit-engine', 'audit-wasm']);
+    assert.deepEqual(built.buildInfo.assets.map((a) => a.dest), [
+      WX_ENTRY_AUDIT_CORE_WASM_PATHS.core,
+      WX_ENTRY_AUDIT_CORE_WASM_PATHS.coreBr,
+      VALID_SUB_DEST,
+    ]);
     const outDir = path.join(tmp, 'out', 'engine-sub');
     const src = fs.readFileSync(path.join(outDir, 'game.js'), 'utf8');
     assert.ok(src.includes('  var SUBPACKAGE_FONTS = {"audit-smoke":"games/audit-smoke/fonts/ui.ttf"};'));
@@ -807,7 +824,7 @@ test('M482/M1491 engine-bundle launcher: audit-engine + audit-wasm load -> AIR1 
     const sandbox = makeLauncherSandbox(src, {
       air1Files: readAir1Map(outDir, ['audit-smoke']),
       loadFontImpl: () => 'engine-sub-family',
-      globals: { [ENGINE_BUNDLE_GLOBAL_KEY]: engine },
+      globals: { GameGlobal: { [ENGINE_BUNDLE_GLOBAL_KEY]: engine } },
     });
     assert.deepEqual(sandbox.subpackageRequests.map((r) => r.name), ['audit-engine']);
     assert.equal(bootCalls.length, 0, 'prewarm must wait for audit-engine + audit-wasm load success');
@@ -831,7 +848,7 @@ test('M482/M1491 engine-bundle launcher: audit-engine + audit-wasm load -> AIR1 
     const failSandbox = makeLauncherSandbox(src, {
       air1Files: readAir1Map(outDir, ['audit-smoke']),
       loadFontImpl: () => 'should-not-happen',
-      globals: { [ENGINE_BUNDLE_GLOBAL_KEY]: engine },
+      globals: { GameGlobal: { [ENGINE_BUNDLE_GLOBAL_KEY]: engine } },
     });
     failSandbox.trigger('audit-engine', 'success', {});
     failSandbox.trigger('audit-wasm', 'success', {});
@@ -844,7 +861,7 @@ test('M482/M1491 engine-bundle launcher: audit-engine + audit-wasm load -> AIR1 
     const bootFail = makeLauncherSandbox(src, {
       air1Files: readAir1Map(outDir, ['audit-smoke']),
       loadFontImpl: () => 'never',
-      globals: { [ENGINE_BUNDLE_GLOBAL_KEY]: bootFailEngine },
+      globals: { GameGlobal: { [ENGINE_BUNDLE_GLOBAL_KEY]: bootFailEngine } },
     });
     bootFail.trigger('audit-engine', 'success', {});
     bootFail.trigger('audit-wasm', 'success', {});
@@ -857,7 +874,7 @@ test('M482/M1491 engine-bundle launcher: audit-engine + audit-wasm load -> AIR1 
     const bootThrow = makeLauncherSandbox(src, {
       air1Files: readAir1Map(outDir, ['audit-smoke']),
       loadFontImpl: () => 'never',
-      globals: { [ENGINE_BUNDLE_GLOBAL_KEY]: bootThrowEngine },
+      globals: { GameGlobal: { [ENGINE_BUNDLE_GLOBAL_KEY]: bootThrowEngine } },
     });
     bootThrow.trigger('audit-engine', 'success', {});
     bootThrow.trigger('audit-wasm', 'success', {});
@@ -867,26 +884,27 @@ test('M482/M1491 engine-bundle launcher: audit-engine + audit-wasm load -> AIR1 
   });
 });
 
-test('M482 lifecycle: rebuild cleans stale subpackage font; default build launcher stays byte-identical and free of subpackage wiring', () => {
+test('M482 lifecycle: rebuild cleans stale subpackage font; no-subpackage-font launcher stays byte-identical and free of subpackage wiring', () => {
   withTempDir('audit-wx-subpkg-font-lifecycle-', (tmp) => {
     const outRel = 'out/life';
     const outAbs = path.join(tmp, outRel);
     const built = buildWxPackage({
       cwd: tmp, synthetic: true, gameId: 'audit-smoke', outDir: outRel,
+      probeOnly: true,
       subpackageFontPath: VALID_SUB_DEST, subpackageProbeFont: 'minimal',
     });
     assert.equal(built.gate.pass, true);
     assert.ok(fs.existsSync(path.join(outAbs, VALID_SUB_DEST)));
 
     // Rebuild with no subpackage font: stale font (and fonts dir) must be removed.
-    const rebuilt = buildWxPackage({ cwd: tmp, synthetic: true, gameId: 'audit-smoke', outDir: outRel });
+    const rebuilt = buildWxPackage({ cwd: tmp, synthetic: true, gameId: 'audit-smoke', outDir: outRel, probeOnly: true });
     assert.equal(rebuilt.gate.pass, true);
     assert.equal(fs.existsSync(path.join(outAbs, 'games', 'audit-smoke', 'fonts')), false, 'stale subpackage fonts dir must be cleaned on rebuild');
     assert.equal(rebuilt.buildInfo.subpackageFont, undefined);
     assert.deepEqual(rebuilt.buildInfo.assets, []);
     const fresh = fs.mkdtempSync(path.join(os.tmpdir(), 'audit-wx-subpkg-font-fresh-'));
     try {
-      buildWxPackage({ cwd: fresh, synthetic: true, gameId: 'audit-smoke', outDir: 'out/default' });
+      buildWxPackage({ cwd: fresh, synthetic: true, gameId: 'audit-smoke', outDir: 'out/default', probeOnly: true });
       const freshLauncher = fs.readFileSync(path.join(fresh, 'out', 'default', 'game.js'), 'utf8');
       const rebuiltLauncher = fs.readFileSync(path.join(outAbs, 'game.js'), 'utf8');
       assert.equal(rebuiltLauncher, freshLauncher, 'default launcher must be byte-identical to a fresh default build');
@@ -903,6 +921,7 @@ test('M482 lifecycle: rebuild cleans stale subpackage font; default build launch
     const altDest = 'games/audit-smoke/fonts/alt.ttf';
     const alt = buildWxPackage({
       cwd: tmp, synthetic: true, gameId: 'audit-smoke', outDir: outRel,
+      probeOnly: true,
       subpackageFontPath: altDest, subpackageFontSource: host,
     });
     assert.equal(alt.gate.pass, true);

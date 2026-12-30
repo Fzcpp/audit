@@ -54,8 +54,11 @@ function buildFactoryFixture(tmp, options = {}) {
     synthetic: true,
     gameId: 'audit-smoke',
     outDir: options.outDir || 'out/factory',
-    stageAuditWasm: false,
-    engineEntry: options.noEngine ? undefined : path.join(tmp, 'engine-fixture.mjs'),
+    // M341: the engine-bundle + canonical core build is the only real build;
+    // the engine-less M288 stub factory only comes from explicit probeOnly.
+    ...(options.noEngine
+      ? { probeOnly: true }
+      : { engineEntry: path.join(tmp, 'engine-fixture.mjs') }),
   });
   const subSrc = fs.readFileSync(path.join(built.outDir, 'games', 'audit-smoke', 'game.js'), 'utf8');
   const subCtx = { module: { exports: {} }, exports: {} };
@@ -146,7 +149,7 @@ test('M1491 generated subpackage factory: AIR1 shape only (no mount/mountEntries
       assert.equal(legacyKey in created, false, `createGame must not expose legacy ${legacyKey}`);
     }
 
-    // No engine bundle: generated subpackage entry stays the M288 stub (byte-stable contract).
+    // No engine bundle (explicit probe-only build): generated subpackage entry stays the M288 stub (byte-stable contract).
     const noEngine = buildFactoryFixture(tmp, { outDir: 'out/no-engine', noEngine: true });
     assert.equal(noEngine.subSrc, [
       "'use strict';",
@@ -193,8 +196,9 @@ test('M1491 factory boot: resolves engine from global slot lazily, injects wx ho
     const { factory, sandbox, ctx } = buildFactoryFixture(tmp);
     const { engine, calls, controller } = makeFakeEngine();
     const wxHost = { marker: 'wx-host' };
-    // Global slot attach (globalThis in the vm context).
-    sandbox[ENGINE_BUNDLE_GLOBAL_KEY] = engine;
+    // Global slot attach (M341: the factory reads the GameGlobal slot only, never globalThis).
+    sandbox.GameGlobal = {};
+    sandbox.GameGlobal[ENGINE_BUNDLE_GLOBAL_KEY] = engine;
 
     const started = factory({ wx: wxHost, fontFamily: 'BaseFamily' });
     assert.equal(started.engine, engine);
