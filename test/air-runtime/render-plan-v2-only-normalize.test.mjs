@@ -13,7 +13,9 @@
 //     are not consulted when no v1 record is paired);
 //   - fail-closed typed errors for invalid rows / refs / tables / values;
 //   - kernel-decoded side-table string pools (`tables.fontFamilies` etc.) and
-//     rev0/rev1 acceptance.
+//     rev0/rev1/rev2 acceptance (rev2 extras words 126/127 are strict-validated
+//     and decoded by `decodeStyleRecordV2Strict`; the v2-only normalizer keeps
+//     extras-only fields at their documented defaults).
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
@@ -33,15 +35,27 @@ import {
 import {
   STYLE_RECORD_V2_SCHEMA_REV,
   STYLE_RECORD_V2_SCHEMA_REV_V1,
+  STYLE_RECORD_V2_SCHEMA_REV_V2,
   STYLE_V2_ENUM,
   STYLE_V2_REV1_TEXT_OVERFLOW,
   STYLE_V2_REV1_WORD,
+  STYLE_V2_REV2_BLEND,
+  STYLE_V2_REV2_BLEND_MAX,
+  STYLE_V2_REV2_FLAG,
+  STYLE_V2_REV2_ISOLATION,
+  STYLE_V2_REV2_OUTLINE_STYLE,
+  STYLE_V2_REV2_WORD,
   STYLE_V2_UNIT,
   STYLE_V2_WORD,
   decodeStyleRecordV2Strict,
 } from '../../src/air-contracts/style-record-v2.mjs';
 import { SIDE_TABLE_REF_WORD } from '../../src/air-contracts/style-side-tables-core.mjs';
-import { getStyleRecordV2Interner, STYLE_V2_PAINT_WORD } from '../../src/air-style/style-record-v2-emit.mjs';
+import {
+  createStyleRecordV2EmitContext,
+  emitStyleRecordV2ForNode,
+  getStyleRecordV2Interner,
+  STYLE_V2_PAINT_WORD,
+} from '../../src/air-style/style-record-v2-emit.mjs';
 import {
   parseAnimationShorthand,
   parseTransitionShorthand,
@@ -870,7 +884,7 @@ test('M308 v2-only fails closed typed on invalid rows, refs, tables and values',
   };
 
   // Row-level strict validation (wrapped decodeStyleRecordV2Strict errors).
-  let err = expectTyped(() => run(mutate(words, (w) => { w[0] = 2; }), tables), 'INVALID_STYLE_RECORD_V2', 'schema rev 2');
+  let err = expectTyped(() => run(mutate(words, (w) => { w[0] = 3; }), tables), 'INVALID_STYLE_RECORD_V2', 'unsupported schema rev 3');
   assert.equal(err.causeCode, 'UnsupportedSchemaRev');
   err = expectTyped(() => run(mutate(words, (w) => { w[STYLE_V2_REV1_WORD.DISPLAY_OVERRIDE] = 22; }), tables), 'INVALID_STYLE_RECORD_V2', 'displayOverride out of range');
   assert.equal(err.causeCode, 'InvalidEnum');
@@ -886,6 +900,57 @@ test('M308 v2-only fails closed typed on invalid rows, refs, tables and values',
   assert.doesNotThrow(() => run(rev0Words, tables), 'valid rev0 row accepted');
   err = expectTyped(() => run(mutate(rev0Words, (w) => { w[124] = 1; }), tables), 'INVALID_STYLE_RECORD_V2', 'rev0 reserved 124');
   assert.equal(err.causeCode, 'ReservedWordNonZero');
+  // Rev2 rows are accepted; rev2 extras words 126/127 fail closed strictly.
+  const rev2Words = mutate(words, (w) => { w[0] = STYLE_RECORD_V2_SCHEMA_REV_V2; });
+  assert.doesNotThrow(() => run(rev2Words, tables), 'valid rev2 row accepted');
+  err = expectTyped(
+    () => run(mutate(rev2Words, (w) => { w[STYLE_V2_REV2_WORD.EXTRAS_FLAGS] = 1 << 20; }), tables),
+    'INVALID_STYLE_RECORD_V2',
+    'rev2 reserved extras flag bit',
+  );
+  assert.equal(err.causeCode, 'InvalidExtrasFlags');
+  assert.equal(err.field, 'extrasFlags');
+  err = expectTyped(
+    () => run(mutate(rev2Words, (w) => { w[STYLE_V2_REV2_WORD.EXTRAS_FLAGS] = STYLE_V2_REV2_BLEND_MAX + 1; }), tables),
+    'INVALID_STYLE_RECORD_V2',
+    'rev2 mixBlendMode out of range',
+  );
+  assert.equal(err.causeCode, 'InvalidEnum');
+  assert.equal(err.field, 'mixBlendMode');
+  err = expectTyped(
+    () => run(mutate(rev2Words, (w) => {
+      w[STYLE_V2_REV2_WORD.EXTRAS_FLAGS] = 2 << STYLE_V2_REV2_FLAG.ISOLATION_SHIFT;
+    }), tables),
+    'INVALID_STYLE_RECORD_V2',
+    'rev2 isolation out of range',
+  );
+  assert.equal(err.causeCode, 'InvalidEnum');
+  assert.equal(err.field, 'isolation');
+  err = expectTyped(
+    () => run(mutate(rev2Words, (w) => {
+      w[STYLE_V2_REV2_WORD.EXTRAS_FLAGS] = 10 << STYLE_V2_REV2_FLAG.OUTLINE_STYLE_SHIFT;
+    }), tables),
+    'INVALID_STYLE_RECORD_V2',
+    'rev2 outlineStyle out of range',
+  );
+  assert.equal(err.causeCode, 'InvalidEnum');
+  assert.equal(err.field, 'outlineStyle');
+  err = expectTyped(
+    () => run(mutate(rev2Words, (w) => {
+      w[STYLE_V2_REV2_WORD.EXTRAS_FLAGS] = STYLE_V2_REV2_FLAG.TEXT_GRADIENT_BIT;
+    }), tables),
+    'INVALID_STYLE_RECORD_V2',
+    'rev2 textGradient presence without ref',
+  );
+  assert.equal(err.causeCode, 'ExtrasRefMismatch');
+  assert.equal(err.field, 'textGradient');
+  err = expectTyped(
+    () => run(mutate(rev2Words, (w) => { w[STYLE_V2_REV2_WORD.EXTRAS_REF] = 1; }), tables),
+    'INVALID_STYLE_RECORD_V2',
+    'rev2 textGradient ref without presence bit',
+  );
+  assert.equal(err.causeCode, 'ExtrasRefMismatch');
+  assert.equal(err.field, 'textGradient');
   // rev1 transformPctFlags must match the transforms row.
   const pctWords = pct.styleRecordV2;
   assert.ok(pctWords, 'pct node carries a v2 row');
@@ -960,11 +1025,11 @@ test('M308 v2-only fails closed typed on invalid rows, refs, tables and values',
     'NaN color channel',
   );
   // Raw v2 row form goes through the same strict path.
-  const badRevRow = mutate(words, (w) => { w[0] = 2; });
+  const badRevRow = mutate(words, (w) => { w[0] = 3; });
   expectTyped(
     () => normalizeStyle(badRevRow, null, null, { words: badRevRow, tables }),
     'INVALID_STYLE_RECORD_V2',
-    'raw row schema rev 2',
+    'raw row schema rev 3',
   );
   expectTyped(
     () => normalizeStyle(words, null, null, null),
@@ -1180,4 +1245,114 @@ test('M308 v2-only rev1 textOverflow and displayOverride decode from the row', (
   const { textOverflow: _rev0TextOverflow, ...rev0Rest } = rev0Style;
   const { textOverflow: _rev1TextOverflow, ...rev1Rest } = v2Only;
   assert.deepEqual(rev0Rest, rev1Rest, 'rev0 and zero-overlay rev1 normalize identically outside textOverflow');
+});
+
+test('M369 v2-only rev2: schema rev 2 rows are accepted and emitted rev2 extras decode/validate strictly', () => {
+  const { nodes, res } = setup();
+  const tables = res.sideTablesV2;
+
+  // A zero-extras rev2 row normalizes exactly like its rev1 counterpart.
+  for (const name of ELEMENTS) {
+    const rev1Words = nodes[name].styleRecordV2;
+    const rev2Words = new Uint32Array(rev1Words);
+    rev2Words[STYLE_V2_WORD.SCHEMA_REV] = STYLE_RECORD_V2_SCHEMA_REV_V2;
+    const rev1Style = normalizeStyle(null, null, null, { styleRecordV2: rev1Words, sideTablesV2: tables });
+    const rev2Style = normalizeStyle(null, null, null, { styleRecordV2: rev2Words, sideTablesV2: tables });
+    assert.deepEqual(rev2Style, rev1Style, `${name}: zero-extras rev2 equals rev1`);
+    assert.deepEqual(
+      normalizeStyleRecordV2Only({ words: rev2Words, tables }),
+      rev2Style,
+      `${name}: direct rev2 entry equals normalizeStyle`,
+    );
+  }
+
+  // A rev2 row carrying the packed extras payload is accepted; the strict
+  // decoder surfaces the decoded extras and the v2-only normalizer does not
+  // consult extras records (extras-only fields stay at their defaults).
+  const cardWords = nodes.card.styleRecordV2;
+  const extrasFlags = (
+    STYLE_V2_REV2_BLEND.screen
+    | (STYLE_V2_REV2_ISOLATION.isolate << STYLE_V2_REV2_FLAG.ISOLATION_SHIFT)
+    | ((1 | 2) << STYLE_V2_REV2_FLAG.TEXT_DECORATION_SHIFT)
+    | STYLE_V2_REV2_FLAG.SELECTION_STYLE_BIT
+    | STYLE_V2_REV2_FLAG.OUTLINE_WIDTH_PRESENT_BIT
+    | (1 << STYLE_V2_REV2_FLAG.RADIUS_PERCENT_SHIFT)
+    | (STYLE_V2_REV2_OUTLINE_STYLE.dashed << STYLE_V2_REV2_FLAG.OUTLINE_STYLE_SHIFT)
+  ) >>> 0;
+  const rev2Extras = new Uint32Array(cardWords);
+  rev2Extras[STYLE_V2_WORD.SCHEMA_REV] = STYLE_RECORD_V2_SCHEMA_REV_V2;
+  rev2Extras[STYLE_V2_REV2_WORD.EXTRAS_FLAGS] = extrasFlags;
+  rev2Extras[STYLE_V2_REV2_WORD.EXTRAS_REF] = 0;
+  const decodedExtras = decodeStyleRecordV2Strict(rev2Extras);
+  assert.equal(decodedExtras.schemaRev, STYLE_RECORD_V2_SCHEMA_REV_V2);
+  assert.equal(decodedExtras.mixBlendModeKeyword, 'screen');
+  assert.equal(decodedExtras.isolationKeyword, 'isolate');
+  assert.equal(decodedExtras.textDecoration.keyword, 'underline line-through');
+  assert.equal(decodedExtras.selectionStyle, true);
+  assert.equal(decodedExtras.radiusPercent, 1);
+  assert.equal(decodedExtras.outlineStyleKeyword, 'dashed');
+  assert.equal(decodedExtras.outlineWidthPresent, true);
+  const rev2Style = normalizeStyle(null, null, null, { styleRecordV2: rev2Extras, sideTablesV2: tables });
+  assert.notEqual(metaOf(rev2Style), null, 'rev2 extras row keeps the v2 meta');
+  assert.equal(rev2Style.textOverflow, 'ellipsis', 'rev1 payload words still drive textOverflow');
+  const rev2RawRow = normalizeStyle(rev2Extras, null, null, { words: rev2Extras, tables });
+  assert.deepEqual(rev2RawRow, rev2Style, 'raw rev2 row form equals null-raw form');
+
+  // Emit path: emitStyleRecordV2ForNode writes schema rev 2 rows for extras
+  // declarations; they strict-decode and normalize through the v2-only path.
+  const emitRules = [
+    {
+      selector: '.extras',
+      declarations: {
+        'mix-blend-mode': 'multiply',
+        isolation: 'isolate',
+        'text-decoration': 'line-through',
+        outline: '2px dashed red',
+        'border-top-left-radius': '50%',
+        'text-gradient': 'linear-gradient(red, blue)',
+      },
+    },
+    { selector: '.plain', declarations: { 'min-height': '1px' } },
+  ];
+  const extrasNode = el('div', { className: 'extras' });
+  const plainNode = el('div', { className: 'plain' });
+  const emitRoot = doc([extrasNode, plainNode]);
+  const emitResolver = new StyleResolver();
+  emitResolver.setRules(emitRules);
+  emitResolver.resolveTree(emitRoot, { viewport: VP });
+  const context = createStyleRecordV2EmitContext({ viewport: VP });
+  const emittedRev2 = emitStyleRecordV2ForNode(emitResolver, extrasNode, { viewport: VP, context });
+  assert.equal(emittedRev2[STYLE_V2_WORD.SCHEMA_REV], STYLE_RECORD_V2_SCHEMA_REV_V2);
+  assert.notEqual(emittedRev2[STYLE_V2_REV2_WORD.EXTRAS_FLAGS], 0);
+  assert.notEqual(emittedRev2[STYLE_V2_REV2_WORD.EXTRAS_REF], 0);
+  const decodedEmitted = decodeStyleRecordV2Strict(emittedRev2, {
+    gradientRegistrySize: context.tables.gradients.length,
+  });
+  assert.equal(decodedEmitted.schemaRev, STYLE_RECORD_V2_SCHEMA_REV_V2);
+  assert.equal(decodedEmitted.mixBlendModeKeyword, 'multiply');
+  assert.equal(decodedEmitted.isolationKeyword, 'isolate');
+  assert.equal(decodedEmitted.textDecoration.keyword, 'line-through');
+  assert.equal(decodedEmitted.outlineStyleKeyword, 'dashed');
+  assert.equal(decodedEmitted.outlineWidthPresent, true);
+  assert.equal(decodedEmitted.radiusPercent, 1);
+  assert.equal(decodedEmitted.textGradientRef, emittedRev2[STYLE_V2_REV2_WORD.EXTRAS_REF]);
+  const emittedStyle = normalizeStyle(null, null, null, {
+    styleRecordV2: emittedRev2,
+    sideTablesV2: context.tables,
+  });
+  assert.notEqual(metaOf(emittedStyle), null, 'emitted rev2 row normalizes on the v2-only path');
+  assert.deepEqual(
+    normalizeStyleRecordV2Only({ words: emittedRev2, tables: context.tables }),
+    emittedStyle,
+    'direct entry equals normalizeStyle for the emitted rev2 row',
+  );
+  // A node with no extras stays byte-identical schema rev 1.
+  const emittedRev1 = emitStyleRecordV2ForNode(emitResolver, plainNode, { viewport: VP, context });
+  assert.equal(emittedRev1[STYLE_V2_WORD.SCHEMA_REV], STYLE_RECORD_V2_SCHEMA_REV_V1);
+  assert.equal(emittedRev1[STYLE_V2_REV2_WORD.EXTRAS_FLAGS], 0);
+  assert.equal(emittedRev1[STYLE_V2_REV2_WORD.EXTRAS_REF], 0);
+  assert.doesNotThrow(() => normalizeStyle(null, null, null, {
+    styleRecordV2: emittedRev1,
+    sideTablesV2: context.tables,
+  }));
 });

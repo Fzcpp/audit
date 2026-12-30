@@ -6,6 +6,7 @@ import {
   STYLE_RECORD_V2_LAYOUT_WORDS,
   STYLE_RECORD_V2_SCHEMA_REV,
   STYLE_RECORD_V2_SCHEMA_REV_V1,
+  STYLE_RECORD_V2_SCHEMA_REV_V2,
   STYLE_RECORD_V2_STRIDE_WORDS,
   STYLE_RECORD_V2_SUPPORTED_SCHEMA_REVS,
   STYLE_V2_ENUM,
@@ -16,6 +17,16 @@ import {
   STYLE_V2_REV1_TRANSFORM_PCT,
   STYLE_V2_REV1_VERTICAL_ALIGN_UNIT,
   STYLE_V2_REV1_WORD,
+  STYLE_V2_REV2_BLEND,
+  STYLE_V2_REV2_BLEND_MAX,
+  STYLE_V2_REV2_FLAG,
+  STYLE_V2_REV2_ISOLATION,
+  STYLE_V2_REV2_ISOLATION_MAX,
+  STYLE_V2_REV2_OUTLINE_STYLE,
+  STYLE_V2_REV2_OUTLINE_STYLE_MAX,
+  STYLE_V2_REV2_RADIUS_CORNER,
+  STYLE_V2_REV2_TEXT_DECORATION,
+  STYLE_V2_REV2_WORD,
   STYLE_V2_SIDE_REF,
   STYLE_V2_WORD,
   StyleRecordV2DecodeError,
@@ -34,6 +45,10 @@ const sideTablesRsText = readFileSync(
 ).replace(/\r\n?/g, '\n');
 const richOutputRsText = readFileSync(
   new URL('../../crates/audit-layout-kernel/src/layout/rich_output.rs', import.meta.url),
+  'utf8',
+).replace(/\r\n?/g, '\n');
+const styleKernelContractRsText = readFileSync(
+  new URL('../../crates/audit-style-kernel/src/contract.rs', import.meta.url),
   'utf8',
 ).replace(/\r\n?/g, '\n');
 
@@ -78,6 +93,57 @@ function makeRev1Record(fields = {}) {
   const record = new Uint32Array(STYLE_RECORD_V2_STRIDE_WORDS);
   record[STYLE_V2_WORD.SCHEMA_REV] = STYLE_RECORD_V2_SCHEMA_REV_V1;
   return applyRev1(record, fields);
+}
+
+function rev2Flags(fields = {}) {
+  let flags = 0;
+  if (fields.mixBlendMode !== undefined) {
+    flags |= (fields.mixBlendMode & STYLE_V2_REV2_FLAG.MIX_BLEND_MASK) << STYLE_V2_REV2_FLAG.MIX_BLEND_SHIFT;
+  }
+  if (fields.isolation !== undefined) {
+    flags |= (fields.isolation & STYLE_V2_REV2_FLAG.ISOLATION_MASK) << STYLE_V2_REV2_FLAG.ISOLATION_SHIFT;
+  }
+  if (fields.textDecoration !== undefined) {
+    flags |= (fields.textDecoration & STYLE_V2_REV2_FLAG.TEXT_DECORATION_MASK) << STYLE_V2_REV2_FLAG.TEXT_DECORATION_SHIFT;
+  }
+  if (fields.selectionStyle === true) flags |= STYLE_V2_REV2_FLAG.SELECTION_STYLE_BIT;
+  if (fields.textGradientPresent === true) flags |= STYLE_V2_REV2_FLAG.TEXT_GRADIENT_BIT;
+  if (fields.radiusPercent !== undefined) {
+    flags |= (fields.radiusPercent & STYLE_V2_REV2_FLAG.RADIUS_PERCENT_MASK) << STYLE_V2_REV2_FLAG.RADIUS_PERCENT_SHIFT;
+  }
+  if (fields.outlineStyle !== undefined) {
+    flags |= (fields.outlineStyle & STYLE_V2_REV2_FLAG.OUTLINE_STYLE_MASK) << STYLE_V2_REV2_FLAG.OUTLINE_STYLE_SHIFT;
+  }
+  if (fields.outlineWidthPresent === true) flags |= STYLE_V2_REV2_FLAG.OUTLINE_WIDTH_PRESENT_BIT;
+  return flags >>> 0;
+}
+
+function makeRev2Record(fields = {}) {
+  const record = makeRev1Record(fields);
+  record[STYLE_V2_WORD.SCHEMA_REV] = STYLE_RECORD_V2_SCHEMA_REV_V2;
+  const flags = fields.extrasFlags !== undefined ? fields.extrasFlags : rev2Flags(fields);
+  record[STYLE_V2_REV2_WORD.EXTRAS_FLAGS] = flags >>> 0;
+  record[STYLE_V2_REV2_WORD.EXTRAS_REF] = (fields.extrasRef === undefined ? 0 : fields.extrasRef) >>> 0;
+  return record;
+}
+
+function parseRustInt(raw) {
+  const text = raw.trim();
+  let match = /^0x([0-9a-fA-F]+)$/.exec(text);
+  if (match) return Number.parseInt(match[1], 16) >>> 0;
+  match = /^0b([01]+)$/.exec(text);
+  if (match) return Number.parseInt(match[1], 2) >>> 0;
+  match = /^1\s*<<\s*(\d+)$/.exec(text);
+  if (match) return (1 << Number(match[1])) >>> 0;
+  match = /^(\d+)$/.exec(text);
+  if (match) return Number(match[1]) >>> 0;
+  throw new Error(`unsupported Rust integer literal: ${text}`);
+}
+
+function rustIntConst(source, name, type = 'u32') {
+  const match = new RegExp(`pub\\s+const\\s+${name}\\s*:\\s*${type}\\s*=\\s*([^;]+);`).exec(source);
+  assert.ok(match, `contract.rs must declare ${name}`);
+  return parseRustInt(match[1]);
 }
 
 function expectDecodeError(fn, code, expected = {}) {
@@ -141,7 +207,8 @@ const FULL_REV0_FIELDS = {
 test('M136 rev1 constants: schema rev 1, words 120..125 and reserved words match Rust kernel constants', () => {
   assert.equal(STYLE_RECORD_V2_SCHEMA_REV, 0, 'rev0 constant must stay unchanged');
   assert.equal(STYLE_RECORD_V2_SCHEMA_REV_V1, 1);
-  assert.deepEqual([...STYLE_RECORD_V2_SUPPORTED_SCHEMA_REVS], [0, 1]);
+  assert.equal(STYLE_RECORD_V2_SCHEMA_REV_V2, 2);
+  assert.deepEqual([...STYLE_RECORD_V2_SUPPORTED_SCHEMA_REVS], [0, 1, 2]);
   assert.equal(Object.isFrozen(STYLE_RECORD_V2_SUPPORTED_SCHEMA_REVS), true);
   assert.equal(STYLE_RECORD_V2_STRIDE_WORDS, 128);
   assert.equal(STYLE_RECORD_V2_LAYOUT_WORDS, 86);
@@ -552,7 +619,7 @@ test('M136 rev1 decoder: fontChainId registry bound and transformPctFlags mask/e
   );
 });
 
-test('M136 rev1 decoder: reserved words 126..127 must be zero and unknown revs are rejected', () => {
+test('M136 rev1 decoder: reserved words 126..127 must be zero and unsupported revs are rejected', () => {
   const valid = makeRev1Record({
     displayOverride: 21,
     textOverflow: 2,
@@ -582,7 +649,7 @@ test('M136 rev1 decoder: reserved words 126..127 must be zero and unknown revs a
       );
     }
   }
-  for (const rev of [2, 3, 127, 0x80000000, 0xffffffff]) {
+  for (const rev of [3, 4, 127, 0x80000000, 0xffffffff]) {
     const record = new Uint32Array(STYLE_RECORD_V2_STRIDE_WORDS);
     record[STYLE_V2_WORD.SCHEMA_REV] = rev;
     expectDecodeError(
@@ -660,4 +727,424 @@ test('M136 rev1 migration: rev0 words 0..119 stay byte-identical, rev1 overlay i
   assert.equal(bareDecoded.textOverflow, rev0Decoded.textOverflow);
   assert.equal(bareDecoded.fontChainId, rev0Decoded.fontChainId);
   assert.equal(bareDecoded.transformPctFlags, rev0Decoded.transformPctFlags);
+});
+
+test('M369 rev2 contract: schema rev 2 extras words 126/127, flag layout and enums match the style kernel contract', () => {
+  assert.equal(STYLE_RECORD_V2_SCHEMA_REV_V2, 2);
+  assert.deepEqual([...STYLE_RECORD_V2_SUPPORTED_SCHEMA_REVS], [0, 1, 2]);
+  assert.deepEqual({ ...STYLE_V2_REV2_WORD }, { EXTRAS_FLAGS: 126, EXTRAS_REF: 127 });
+  assert.deepEqual({ ...STYLE_V2_REV2_FLAG }, {
+    MIX_BLEND_SHIFT: 0,
+    MIX_BLEND_MASK: 0x1f,
+    ISOLATION_SHIFT: 5,
+    ISOLATION_MASK: 0x3,
+    TEXT_DECORATION_SHIFT: 7,
+    TEXT_DECORATION_MASK: 0x3,
+    SELECTION_STYLE_SHIFT: 9,
+    SELECTION_STYLE_BIT: 1 << 9,
+    TEXT_GRADIENT_SHIFT: 10,
+    TEXT_GRADIENT_BIT: 1 << 10,
+    RADIUS_PERCENT_SHIFT: 11,
+    RADIUS_PERCENT_MASK: 0xf,
+    OUTLINE_STYLE_SHIFT: 15,
+    OUTLINE_STYLE_MASK: 0xf,
+    OUTLINE_WIDTH_PRESENT_SHIFT: 19,
+    OUTLINE_WIDTH_PRESENT_BIT: 1 << 19,
+    KNOWN_MASK: 0xfffff,
+  });
+  assert.deepEqual({ ...STYLE_V2_REV2_BLEND }, {
+    normal: 0,
+    multiply: 1,
+    screen: 2,
+    overlay: 3,
+    darken: 4,
+    lighten: 5,
+    'color-dodge': 6,
+    'color-burn': 7,
+    'hard-light': 8,
+    'soft-light': 9,
+    difference: 10,
+    exclusion: 11,
+    hue: 12,
+    saturation: 13,
+    color: 14,
+    luminosity: 15,
+    'plus-lighter': 16,
+  });
+  assert.equal(STYLE_V2_REV2_BLEND_MAX, 16);
+  assert.deepEqual({ ...STYLE_V2_REV2_ISOLATION }, { auto: 0, isolate: 1 });
+  assert.equal(STYLE_V2_REV2_ISOLATION_MAX, 1);
+  assert.deepEqual({ ...STYLE_V2_REV2_TEXT_DECORATION }, { underline: 1, lineThrough: 2, mask: 0b11 });
+  assert.deepEqual({ ...STYLE_V2_REV2_OUTLINE_STYLE }, {
+    none: 0,
+    auto: 1,
+    dotted: 2,
+    dashed: 3,
+    solid: 4,
+    double: 5,
+    groove: 6,
+    ridge: 7,
+    inset: 8,
+    outset: 9,
+  });
+  assert.equal(STYLE_V2_REV2_OUTLINE_STYLE_MAX, 9);
+  assert.deepEqual({ ...STYLE_V2_REV2_RADIUS_CORNER }, {
+    topLeft: 1,
+    topRight: 2,
+    bottomRight: 4,
+    bottomLeft: 8,
+    mask: 0b1111,
+  });
+
+  for (const [name, table] of [
+    ['STYLE_V2_REV2_WORD', STYLE_V2_REV2_WORD],
+    ['STYLE_V2_REV2_FLAG', STYLE_V2_REV2_FLAG],
+    ['STYLE_V2_REV2_BLEND', STYLE_V2_REV2_BLEND],
+    ['STYLE_V2_REV2_ISOLATION', STYLE_V2_REV2_ISOLATION],
+    ['STYLE_V2_REV2_TEXT_DECORATION', STYLE_V2_REV2_TEXT_DECORATION],
+    ['STYLE_V2_REV2_OUTLINE_STYLE', STYLE_V2_REV2_OUTLINE_STYLE],
+    ['STYLE_V2_REV2_RADIUS_CORNER', STYLE_V2_REV2_RADIUS_CORNER],
+  ]) {
+    assert.equal(Object.isFrozen(table), true, `${name} must be frozen`);
+  }
+  assert.throws(() => { STYLE_V2_REV2_WORD.EXTRAS_FLAGS = 120; }, TypeError);
+  assert.throws(() => { STYLE_V2_REV2_FLAG.KNOWN_MASK = 0; }, TypeError);
+  assert.throws(() => { STYLE_V2_REV2_BLEND.multiply = 99; }, TypeError);
+  assert.throws(() => { STYLE_V2_REV2_ISOLATION.isolate = 99; }, TypeError);
+  assert.throws(() => { STYLE_V2_REV2_TEXT_DECORATION.underline = 99; }, TypeError);
+  assert.throws(() => { STYLE_V2_REV2_OUTLINE_STYLE.solid = 99; }, TypeError);
+  assert.throws(() => { STYLE_V2_REV2_RADIUS_CORNER.topLeft = 99; }, TypeError);
+
+  const rev1Words = new Set(Object.values(STYLE_V2_REV1_WORD));
+  for (const word of Object.values(STYLE_V2_REV2_WORD)) {
+    assert.equal(rev1Words.has(word), false, `rev2 word ${word} must not collide with rev1 words 120..125`);
+    assert.equal(STYLE_V2_REV0_RESERVED_WORDS.includes(word), true, `rev2 word ${word} stays reserved in rev0`);
+  }
+
+  // Cross-pin to crates/audit-style-kernel/src/contract.rs.
+  assert.equal(rustIntConst(styleKernelContractRsText, 'STYLE_SCHEMA_REV_2'), STYLE_RECORD_V2_SCHEMA_REV_V2);
+  assert.equal(rustIntConst(styleKernelContractRsText, 'W_EXTRAS_FLAGS', 'usize'), STYLE_V2_REV2_WORD.EXTRAS_FLAGS);
+  assert.equal(rustIntConst(styleKernelContractRsText, 'W_EXTRAS_REF', 'usize'), STYLE_V2_REV2_WORD.EXTRAS_REF);
+  assert.equal(rustIntConst(styleKernelContractRsText, 'EXTRAS_MIX_BLEND_SHIFT'), STYLE_V2_REV2_FLAG.MIX_BLEND_SHIFT);
+  assert.equal(rustIntConst(styleKernelContractRsText, 'EXTRAS_MIX_BLEND_MASK'), STYLE_V2_REV2_FLAG.MIX_BLEND_MASK);
+  assert.equal(rustIntConst(styleKernelContractRsText, 'EXTRAS_ISOLATION_SHIFT'), STYLE_V2_REV2_FLAG.ISOLATION_SHIFT);
+  assert.equal(rustIntConst(styleKernelContractRsText, 'EXTRAS_ISOLATION_MASK'), STYLE_V2_REV2_FLAG.ISOLATION_MASK);
+  assert.equal(rustIntConst(styleKernelContractRsText, 'EXTRAS_TEXT_DECORATION_SHIFT'), STYLE_V2_REV2_FLAG.TEXT_DECORATION_SHIFT);
+  assert.equal(rustIntConst(styleKernelContractRsText, 'EXTRAS_TEXT_DECORATION_MASK'), STYLE_V2_REV2_FLAG.TEXT_DECORATION_MASK);
+  assert.equal(rustIntConst(styleKernelContractRsText, 'EXTRAS_SELECTION_STYLE_SHIFT'), STYLE_V2_REV2_FLAG.SELECTION_STYLE_SHIFT);
+  assert.equal(rustIntConst(styleKernelContractRsText, 'EXTRAS_SELECTION_STYLE_BIT'), STYLE_V2_REV2_FLAG.SELECTION_STYLE_BIT);
+  assert.equal(rustIntConst(styleKernelContractRsText, 'EXTRAS_TEXT_GRADIENT_SHIFT'), STYLE_V2_REV2_FLAG.TEXT_GRADIENT_SHIFT);
+  assert.equal(rustIntConst(styleKernelContractRsText, 'EXTRAS_TEXT_GRADIENT_BIT'), STYLE_V2_REV2_FLAG.TEXT_GRADIENT_BIT);
+  assert.equal(rustIntConst(styleKernelContractRsText, 'EXTRAS_RADIUS_PERCENT_SHIFT'), STYLE_V2_REV2_FLAG.RADIUS_PERCENT_SHIFT);
+  assert.equal(rustIntConst(styleKernelContractRsText, 'EXTRAS_RADIUS_PERCENT_MASK'), STYLE_V2_REV2_FLAG.RADIUS_PERCENT_MASK);
+  assert.equal(rustIntConst(styleKernelContractRsText, 'EXTRAS_OUTLINE_STYLE_SHIFT'), STYLE_V2_REV2_FLAG.OUTLINE_STYLE_SHIFT);
+  assert.equal(rustIntConst(styleKernelContractRsText, 'EXTRAS_OUTLINE_STYLE_MASK'), STYLE_V2_REV2_FLAG.OUTLINE_STYLE_MASK);
+  assert.equal(rustIntConst(styleKernelContractRsText, 'EXTRAS_OUTLINE_WIDTH_PRESENT_SHIFT'), STYLE_V2_REV2_FLAG.OUTLINE_WIDTH_PRESENT_SHIFT);
+  assert.equal(rustIntConst(styleKernelContractRsText, 'EXTRAS_OUTLINE_WIDTH_PRESENT_BIT'), STYLE_V2_REV2_FLAG.OUTLINE_WIDTH_PRESENT_BIT);
+  assert.equal(rustIntConst(styleKernelContractRsText, 'EXTRAS_FLAGS_KNOWN_MASK'), STYLE_V2_REV2_FLAG.KNOWN_MASK);
+  const rustBlend = new Map();
+  for (const match of styleKernelContractRsText.matchAll(/pub\s+const\s+BLEND_CODE_([A-Z_]+)\s*:\s*u32\s*=\s*(\d+)\s*;/g)) {
+    if (match[1] === 'MAX') continue;
+    rustBlend.set(match[1].toLowerCase().replace(/_/g, '-'), Number(match[2]));
+  }
+  assert.equal(rustBlend.size, 17, 'contract.rs must declare 17 BLEND_CODE_* entries');
+  assert.deepEqual(
+    [...rustBlend.entries()].sort(([a], [b]) => a.localeCompare(b)),
+    Object.entries(STYLE_V2_REV2_BLEND).sort(([a], [b]) => a.localeCompare(b)),
+    'STYLE_V2_REV2_BLEND must match Rust BLEND_CODE_*',
+  );
+  assert.equal(rustIntConst(styleKernelContractRsText, 'BLEND_CODE_MAX'), STYLE_V2_REV2_BLEND_MAX);
+  assert.equal(rustIntConst(styleKernelContractRsText, 'ISOLATION_CODE_AUTO'), STYLE_V2_REV2_ISOLATION.auto);
+  assert.equal(rustIntConst(styleKernelContractRsText, 'ISOLATION_CODE_ISOLATE'), STYLE_V2_REV2_ISOLATION.isolate);
+  assert.equal(rustIntConst(styleKernelContractRsText, 'ISOLATION_CODE_MAX'), STYLE_V2_REV2_ISOLATION_MAX);
+  assert.equal(rustIntConst(styleKernelContractRsText, 'TEXT_DECORATION_UNDERLINE'), STYLE_V2_REV2_TEXT_DECORATION.underline);
+  assert.equal(rustIntConst(styleKernelContractRsText, 'TEXT_DECORATION_LINE_THROUGH'), STYLE_V2_REV2_TEXT_DECORATION.lineThrough);
+  assert.equal(rustIntConst(styleKernelContractRsText, 'TEXT_DECORATION_MASK'), STYLE_V2_REV2_TEXT_DECORATION.mask);
+  assert.equal(rustIntConst(styleKernelContractRsText, 'RADIUS_PERCENT_TOP_LEFT'), STYLE_V2_REV2_RADIUS_CORNER.topLeft);
+  assert.equal(rustIntConst(styleKernelContractRsText, 'RADIUS_PERCENT_TOP_RIGHT'), STYLE_V2_REV2_RADIUS_CORNER.topRight);
+  assert.equal(rustIntConst(styleKernelContractRsText, 'RADIUS_PERCENT_BOTTOM_RIGHT'), STYLE_V2_REV2_RADIUS_CORNER.bottomRight);
+  assert.equal(rustIntConst(styleKernelContractRsText, 'RADIUS_PERCENT_BOTTOM_LEFT'), STYLE_V2_REV2_RADIUS_CORNER.bottomLeft);
+  assert.equal(rustIntConst(styleKernelContractRsText, 'RADIUS_PERCENT_MASK'), STYLE_V2_REV2_RADIUS_CORNER.mask);
+  for (const [rustSuffix, jsKey, expected] of [
+    ['NONE', 'none', 0],
+    ['AUTO', 'auto', 1],
+    ['DOTTED', 'dotted', 2],
+    ['DASHED', 'dashed', 3],
+    ['SOLID', 'solid', 4],
+    ['DOUBLE', 'double', 5],
+    ['GROOVE', 'groove', 6],
+    ['RIDGE', 'ridge', 7],
+    ['INSET', 'inset', 8],
+    ['OUTSET', 'outset', 9],
+  ]) {
+    assert.equal(rustIntConst(styleKernelContractRsText, `OUTLINE_STYLE_${rustSuffix}`), expected);
+    assert.equal(STYLE_V2_REV2_OUTLINE_STYLE[jsKey], expected);
+  }
+  assert.equal(rustIntConst(styleKernelContractRsText, 'OUTLINE_STYLE_MAX'), STYLE_V2_REV2_OUTLINE_STYLE_MAX);
+});
+
+test('M369 rev2 decoder: rev2 payload decodes rev1 words and the packed extras payload', () => {
+  const empty = decodeStyleRecordV2Strict(makeRev2Record());
+  assert.equal(empty.schemaRev, STYLE_RECORD_V2_SCHEMA_REV_V2);
+  assert.equal(empty.extrasFlags, 0);
+  assert.equal(empty.mixBlendMode, 0);
+  assert.equal(empty.mixBlendModeKeyword, null);
+  assert.equal(empty.isolation, 0);
+  assert.equal(empty.isolationKeyword, null);
+  assert.deepEqual({ ...empty.textDecoration }, { bits: 0, underline: false, lineThrough: false, keyword: null });
+  assert.equal(empty.selectionStyle, false);
+  assert.equal(empty.textGradientRef, 0);
+  assert.equal(empty.radiusPercent, 0);
+  assert.equal(empty.outlineStyle, 0);
+  assert.equal(empty.outlineStyleKeyword, null);
+  assert.equal(empty.outlineWidthPresent, false);
+  assert.equal(empty.displayOverride, 0);
+  assert.equal(empty.textOverflow, 0);
+  assert.deepEqual({ ...empty.verticalAlign }, { unit: 0, unitName: 'none', valueBits: 0, value: 0 });
+  assert.equal(empty.fontChainId, 0);
+  assert.equal(empty.transformPctFlags, 0);
+  assert.equal(Object.isFrozen(empty), true);
+  assert.equal(Object.isFrozen(empty.textDecoration), true);
+
+  // Full packed payload across every extras field.
+  const flags = rev2Flags({
+    mixBlendMode: STYLE_V2_REV2_BLEND.screen,
+    isolation: STYLE_V2_REV2_ISOLATION.isolate,
+    textDecoration: STYLE_V2_REV2_TEXT_DECORATION.underline | STYLE_V2_REV2_TEXT_DECORATION.lineThrough,
+    selectionStyle: true,
+    textGradientPresent: true,
+    radiusPercent: STYLE_V2_REV2_RADIUS_CORNER.topLeft | STYLE_V2_REV2_RADIUS_CORNER.bottomRight,
+    outlineStyle: STYLE_V2_REV2_OUTLINE_STYLE.dashed,
+    outlineWidthPresent: true,
+  });
+  const record = makeRev2Record({ extrasFlags: flags, extrasRef: 5 });
+  const snapshot = record.slice();
+  const decoded = decodeStyleRecordV2Strict(record, { gradientRegistrySize: 5 });
+  assert.deepEqual(record, snapshot, 'decode must not mutate the rev2 input');
+  assert.equal(decoded.schemaRev, STYLE_RECORD_V2_SCHEMA_REV_V2);
+  assert.equal(decoded.extrasFlags, flags);
+  assert.equal(decoded.mixBlendMode, STYLE_V2_REV2_BLEND.screen);
+  assert.equal(decoded.mixBlendModeKeyword, 'screen');
+  assert.equal(decoded.isolation, STYLE_V2_REV2_ISOLATION.isolate);
+  assert.equal(decoded.isolationKeyword, 'isolate');
+  assert.deepEqual({ ...decoded.textDecoration }, {
+    bits: 0b11,
+    underline: true,
+    lineThrough: true,
+    keyword: 'underline line-through',
+  });
+  assert.equal(decoded.selectionStyle, true);
+  assert.equal(decoded.textGradientRef, 5);
+  assert.equal(decoded.radiusPercent, STYLE_V2_REV2_RADIUS_CORNER.topLeft | STYLE_V2_REV2_RADIUS_CORNER.bottomRight);
+  assert.equal(decoded.outlineStyle, STYLE_V2_REV2_OUTLINE_STYLE.dashed);
+  assert.equal(decoded.outlineStyleKeyword, 'dashed');
+  assert.equal(decoded.outlineWidthPresent, true);
+
+  // Every mix-blend-mode code 0..16 round-trips (16 plus-lighter included).
+  const blendKeywords = [null];
+  for (const [keyword, code] of Object.entries(STYLE_V2_REV2_BLEND)) {
+    if (code !== 0) blendKeywords[code] = keyword;
+  }
+  assert.equal(blendKeywords[16], 'plus-lighter');
+  for (let code = 0; code <= STYLE_V2_REV2_BLEND_MAX; code += 1) {
+    const out = decodeStyleRecordV2Strict(makeRev2Record({ extrasFlags: code }));
+    assert.equal(out.mixBlendMode, code);
+    assert.equal(out.mixBlendModeKeyword, blendKeywords[code], `mixBlendMode code ${code}`);
+  }
+
+  // isolation 0..1, outlineStyle 0..9, textDecoration bits 0..3, radiusPercent 0..15.
+  for (let code = 0; code <= STYLE_V2_REV2_ISOLATION_MAX; code += 1) {
+    const out = decodeStyleRecordV2Strict(makeRev2Record({
+      extrasFlags: code << STYLE_V2_REV2_FLAG.ISOLATION_SHIFT,
+    }));
+    assert.equal(out.isolation, code);
+    assert.equal(out.isolationKeyword, code === 0 ? null : 'isolate');
+  }
+  const outlineKeywords = [null, 'auto', 'dotted', 'dashed', 'solid', 'double', 'groove', 'ridge', 'inset', 'outset'];
+  for (let code = 0; code <= STYLE_V2_REV2_OUTLINE_STYLE_MAX; code += 1) {
+    const out = decodeStyleRecordV2Strict(makeRev2Record({
+      extrasFlags: code << STYLE_V2_REV2_FLAG.OUTLINE_STYLE_SHIFT,
+    }));
+    assert.equal(out.outlineStyle, code);
+    assert.equal(out.outlineStyleKeyword, outlineKeywords[code]);
+  }
+  const decoKeywords = [null, 'underline', 'line-through', 'underline line-through'];
+  for (let bits = 0; bits <= STYLE_V2_REV2_TEXT_DECORATION.mask; bits += 1) {
+    const out = decodeStyleRecordV2Strict(makeRev2Record({
+      extrasFlags: bits << STYLE_V2_REV2_FLAG.TEXT_DECORATION_SHIFT,
+    }));
+    assert.equal(out.textDecoration.bits, bits);
+    assert.equal(out.textDecoration.underline, (bits & 1) !== 0);
+    assert.equal(out.textDecoration.lineThrough, (bits & 2) !== 0);
+    assert.equal(out.textDecoration.keyword, decoKeywords[bits]);
+  }
+  for (let mask = 0; mask <= STYLE_V2_REV2_RADIUS_CORNER.mask; mask += 1) {
+    const out = decodeStyleRecordV2Strict(makeRev2Record({
+      extrasFlags: mask << STYLE_V2_REV2_FLAG.RADIUS_PERCENT_SHIFT,
+    }));
+    assert.equal(out.radiusPercent, mask);
+  }
+  for (const present of [false, true]) {
+    const out = decodeStyleRecordV2Strict(makeRev2Record({
+      extrasFlags: present ? STYLE_V2_REV2_FLAG.OUTLINE_WIDTH_PRESENT_BIT : 0,
+    }));
+    assert.equal(out.outlineWidthPresent, present);
+  }
+  for (const selection of [false, true]) {
+    const out = decodeStyleRecordV2Strict(makeRev2Record({
+      extrasFlags: selection ? STYLE_V2_REV2_FLAG.SELECTION_STYLE_BIT : 0,
+    }));
+    assert.equal(out.selectionStyle, selection);
+  }
+
+  // Rev2 keeps the exact rev1 payload rules for words 120..125.
+  const withRev1 = makeRev2Record({
+    displayOverride: STYLE_V2_REV1_DISPLAY_OVERRIDE['table-cell'],
+    textOverflow: STYLE_V2_REV1_TEXT_OVERFLOW.ellipsis,
+    verticalAlignUnit: STYLE_V2_REV1_VERTICAL_ALIGN_UNIT.percent,
+    verticalAlignValueBits: f32Bits(12.5),
+    fontChainId: 2,
+    transformPctFlags: 9,
+  });
+  const decodedRev1 = decodeStyleRecordV2Strict(withRev1, {
+    fontChainRegistrySize: 2,
+    expectedTransformPctFlags: 9,
+    gradientRegistrySize: 0,
+  });
+  assert.equal(decodedRev1.schemaRev, STYLE_RECORD_V2_SCHEMA_REV_V2);
+  assert.equal(decodedRev1.displayOverrideKeyword, 'table-cell');
+  assert.equal(decodedRev1.textOverflowKeyword, 'ellipsis');
+  assert.equal(decodedRev1.verticalAlign.unitName, 'percent');
+  assert.equal(decodedRev1.verticalAlign.value, Math.fround(12.5));
+  assert.equal(decodedRev1.fontChainId, 2);
+  assert.equal(decodedRev1.transformPctFlags, 9);
+  assert.equal(decodedRev1.extrasFlags, 0);
+
+  // Rev2 keeps rev1 strictness for words 120..125 and decoder options.
+  expectDecodeError(
+    () => decodeStyleRecordV2Strict(makeRev2Record({ displayOverride: 22 })),
+    'InvalidEnum',
+    { word: 120, value: 22, field: 'displayOverride' },
+  );
+  expectDecodeError(
+    () => decodeStyleRecordV2Strict(makeRev2Record({ verticalAlignUnit: 0, verticalAlignValueBits: f32Bits(1.5) })),
+    'UnitValueMismatch',
+    { word: 123, value: f32Bits(1.5), field: 'verticalAlign' },
+  );
+  expectDecodeError(
+    () => decodeStyleRecordV2Strict(makeRev2Record({ transformPctFlags: 16 })),
+    'InvalidTransformPctFlags',
+    { word: 125, value: 16, field: 'transformPctFlags' },
+  );
+  expectDecodeError(
+    () => decodeStyleRecordV2Strict(makeRev2Record({ transformPctFlags: 9 }), { expectedTransformPctFlags: 1 }),
+    'TransformPctFlagsMismatch',
+    { word: 125, value: 9, field: 'transformPctFlags' },
+  );
+  expectDecodeError(
+    () => decodeStyleRecordV2Strict(makeRev2Record({ fontChainId: 4 }), { fontChainRegistrySize: 3 }),
+    'FontChainOutOfRange',
+    { word: 124, value: 4, field: 'fontChainId' },
+  );
+});
+
+test('M369 rev2 strict negatives: reserved flag bits, enum ranges and textGradient refs fail closed', () => {
+  // Reserved bits 20..31 of word 126.
+  for (let bit = 20; bit <= 31; bit += 1) {
+    const flags = (1 << bit) >>> 0;
+    expectDecodeError(
+      () => decodeStyleRecordV2Strict(makeRev2Record({ extrasFlags: flags })),
+      'InvalidExtrasFlags',
+      { word: 126, value: flags, field: 'extrasFlags' },
+    );
+  }
+  for (const flags of [0xffffffff, 0x80000000, (STYLE_V2_REV2_FLAG.KNOWN_MASK | (1 << 20)) >>> 0]) {
+    expectDecodeError(
+      () => decodeStyleRecordV2Strict(makeRev2Record({ extrasFlags: flags })),
+      'InvalidExtrasFlags',
+      { word: 126, value: flags, field: 'extrasFlags' },
+    );
+  }
+  // mixBlendMode codes 17..31.
+  for (const code of [17, 18, 31]) {
+    expectDecodeError(
+      () => decodeStyleRecordV2Strict(makeRev2Record({ extrasFlags: code })),
+      'InvalidEnum',
+      { word: 126, value: code, field: 'mixBlendMode' },
+    );
+  }
+  // isolation codes 2..3.
+  for (const code of [2, 3]) {
+    const flags = (code << STYLE_V2_REV2_FLAG.ISOLATION_SHIFT) >>> 0;
+    expectDecodeError(
+      () => decodeStyleRecordV2Strict(makeRev2Record({ extrasFlags: flags })),
+      'InvalidEnum',
+      { word: 126, value: code, field: 'isolation' },
+    );
+  }
+  // outlineStyle codes 10..15.
+  for (const code of [10, 11, 15]) {
+    const flags = (code << STYLE_V2_REV2_FLAG.OUTLINE_STYLE_SHIFT) >>> 0;
+    expectDecodeError(
+      () => decodeStyleRecordV2Strict(makeRev2Record({ extrasFlags: flags })),
+      'InvalidEnum',
+      { word: 126, value: code, field: 'outlineStyle' },
+    );
+  }
+  // textGradient presence bit must match word 127 != 0, both directions.
+  expectDecodeError(
+    () => decodeStyleRecordV2Strict(makeRev2Record({ extrasFlags: STYLE_V2_REV2_FLAG.TEXT_GRADIENT_BIT, extrasRef: 0 })),
+    'ExtrasRefMismatch',
+    { word: 127, value: 0, field: 'textGradient' },
+  );
+  for (const ref of [1, 4, 0xffffffff]) {
+    expectDecodeError(
+      () => decodeStyleRecordV2Strict(makeRev2Record({ extrasFlags: 0, extrasRef: ref })),
+      'ExtrasRefMismatch',
+      { word: 127, value: ref, field: 'textGradient' },
+    );
+  }
+  // gradientRegistrySize bounds word 127 when supplied; null is treated like absent.
+  const gradientRef = (ref) => makeRev2Record({
+    extrasFlags: STYLE_V2_REV2_FLAG.TEXT_GRADIENT_BIT,
+    extrasRef: ref,
+  });
+  assert.equal(decodeStyleRecordV2Strict(gradientRef(3), { gradientRegistrySize: 3 }).textGradientRef, 3);
+  assert.equal(decodeStyleRecordV2Strict(gradientRef(4), { gradientRegistrySize: 4 }).textGradientRef, 4);
+  assert.equal(decodeStyleRecordV2Strict(gradientRef(4), { gradientRegistrySize: null }).textGradientRef, 4);
+  assert.equal(decodeStyleRecordV2Strict(gradientRef(4)).textGradientRef, 4);
+  for (const [ref, size] of [[4, 3], [1, 0], [100, 3], [0xffffffff, 0]]) {
+    expectDecodeError(
+      () => decodeStyleRecordV2Strict(gradientRef(ref), { gradientRegistrySize: size }),
+      'GradientRefOutOfRange',
+      { word: 127, value: ref, field: 'textGradientRef' },
+    );
+  }
+  // gradientRegistrySize option validation mirrors fontChainRegistrySize.
+  for (const bad of [-1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, 0x100000000]) {
+    assert.throws(
+      () => decodeStyleRecordV2Strict(makeRev2Record(), { gradientRegistrySize: bad }),
+      RangeError,
+      `gradientRegistrySize ${String(bad)}`,
+    );
+  }
+  for (const bad of ['3', true]) {
+    assert.throws(
+      () => decodeStyleRecordV2Strict(makeRev2Record(), { gradientRegistrySize: bad }),
+      TypeError,
+      `gradientRegistrySize ${String(bad)}`,
+    );
+  }
+  // Rev0/rev1 reserved rules stay unchanged for words 126/127.
+  const rev1WithExtras = new Uint32Array(STYLE_RECORD_V2_STRIDE_WORDS);
+  rev1WithExtras[STYLE_V2_WORD.SCHEMA_REV] = STYLE_RECORD_V2_SCHEMA_REV_V1;
+  for (const word of [126, 127]) {
+    const mutated = new Uint32Array(rev1WithExtras);
+    mutated[word] = 1;
+    expectDecodeError(
+      () => decodeStyleRecordV2Strict(mutated),
+      'ReservedWordNonZero',
+      { word, value: 1, field: null },
+    );
+  }
 });
