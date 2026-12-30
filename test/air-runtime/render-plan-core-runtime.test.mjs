@@ -342,6 +342,20 @@ test('M259 runtime: kernel mode fails closed without a core, on unsupported feat
   assert.equal(animRes.code, RENDER_PLAN_CORE_ERROR.STAGING_UNSUPPORTED_ANIMATION);
   animRig.runtime.stop();
 
+  // M345 S2h-3: the runtime forwards a finite transition clock with the
+  // transition registry, so a clocked registry on an animated node fails
+  // closed through the same legacy animation gate until S2h-4 wires the host
+  // sampler into the runtime.
+  const animRegistryRig = makeRig({
+    rules: animatedRules,
+    mode: 'kernel',
+    deps: { renderPlanCore: core, transitionRegistry: { advance: () => null } },
+  });
+  const animRegistryRes = renderRig(animRegistryRig);
+  assert.equal(animRegistryRes.rendered, false);
+  assert.equal(animRegistryRes.code, RENDER_PLAN_CORE_ERROR.STAGING_UNSUPPORTED_ANIMATION);
+  animRegistryRig.runtime.stop();
+
   // A static page (no word 116 animation side rows) stays permitted even when
   // the runtime exposes a keyframes lookup + clock.
   const staticRig = makeRig({ mode: 'kernel', deps: { renderPlanCore: core, keyframesOf: () => null } });

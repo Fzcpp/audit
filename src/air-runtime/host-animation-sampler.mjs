@@ -1,0 +1,664 @@
+/**
+ * M345 S2h-3: host-side animation/transition sampler for the render-plan
+ * kernel path.
+ *
+ * The render kernel (`air_render_*`) has no animation semantics: word 116
+ * (animations / transitions side row) is host-owned and stripped during
+ * staging. The JS plan walker samples animations and transitions through the
+ * anim kernel (`air_anim_*`) per visit and applies the overrides to the JS
+ * normalized style. This module owns the kernel-mode counterpart: ONE
+ * persistent anim kernel session (across frames) that samples every element
+ * and pseudo visit of a frame in a single `air_anim_sample` call (flags
+ * `ANIMATIONS | TRANSITIONS | CONTEXT | METADATA` = `3 | 4 | 8`) and returns
+ * the `hostSampledAnimation` contract consumed by `render-plan-core.mjs`:
+ *
+ *   {
+ *     active: boolean,
+ *     rowOf(node, pseudo) -> { row: Uint32Array(128) } | null,
+ *     sideTables: Uint32Array | null,          // output UST1 words when dirty
+ *     animationMeta: { count, runningCount, timeMs } | null,
+ *     transitionMeta: { count, runningCount, trackCount, startedCount,
+ *                       retargetedCount, settledCount, timeMs, originMs } | null,
+ *     stats: { sampledRows, overridesApplied, metadataAvailable, ... }
+ *   }
+ *
+ * Per frame the caller supplies `visits` (element nodes in the JS plan walk
+ * order, plus pseudo visits) with each visit's StyleRecord v2 row + side
+ * tables, the keyframes lookup, the animation / transition clocks, viewport,
+ * rootFontSize and optional per-visit pause elapsed (`animationPauseEntryOf`).
+ *
+ * Contract decisions (pinned by tests in
+ * `test/air-runtime/s2h-host-sampled-animation.test.mjs`):
+ *   - row-derived records only: animation/transition records come from the
+ *     row's word 116 animations row (`v2AnimationStyleFromRow`); provider-only
+ *     structured records (`animationStyleOf` / `transitionStyleOf` / plain
+ *     style shorthand without a row) are not sampled by the kernel and must be
+ *     closed by S2h-6;
+ *   - one shared clock: the ANC1 context carries ONE `startMs` used by both the
+ *     animation clock and the transition registry clock. When animation and
+ *     transition sampling are both active with different `animationTimeMs` /
+ *     `transitionTimeMs` or `animationStartMs` / `transitionStartMs`, `sample()`
+ *     fails closed with the typed `HOST_SAMPLER_ERROR.CLOCK_MISMATCH`;
+ *   - sampled rows are returned with word 116 zeroed (the render kernel must
+ *     never see an animations ref on a staged row); every other word is the
+ *     kernel output row verbatim;
+ *   - animation meta mirrors the JS walker: `count` = visits whose row carries
+ *     an animations/transitions row (`v2AnimationStyleFromRow` non-null) while
+ *     animation sampling is active; `runningCount` = visits where
+ *     `hasRunningAnimationRecord` (exported from `render-plan.mjs`) is true;
+ *   - transition meta mirrors the JS walker: `count` = visits sampled while
+ *     transition sampling is active; `runningCount` / `trackCount` /
+ *     `startedCount` / `retargetedCount` / `settledCount` sum the kernel's
+ *     ANM1 per-node transition counters;
+ *   - `active: false` (neither animation nor transition sampling active)
+ *     returns a contract that stages the static resolver rows (word 116
+ *     stripped by `render-plan-core.mjs`) and leaves the session untouched.
+ *
+ * Pure JS + WebAssembly only: no host module imports, no host globals, no
+ * dynamic code generation, LF endings. Safe for Node, browser and WeChat
+ * mini-game bundles.
+ */
+
+import {
+  createAnimKernelAdapter,
+  decodeRowOverrides,
+  keyframesFromLookup,
+  encodeKey1Keyframes,
+  packUst1SideTables,
+  ANIM_KERNEL_SAMPLE_FLAGS,
+  ANIM_KERNEL_STATUS,
+  AnimKernelAdapterError,
+} from './anim-kernel-adapter.mjs';
+import {
+  hasRunningAnimationRecord,
+} from './render-plan.mjs';
+import {
+  v2AnimationStyleFromRow,
+  v2RowState,
+} from './style-record-v2-normalize.mjs';
+
+export const HOST_ANIMATION_SAMPLER_SCHEMA = 'host-animation-sampler/1';
+
+export const HOST_SAMPLER_ERROR = Object.freeze({
+  INVALID_INPUT: 'HOST_SAMPLER_INVALID_INPUT',
+  INVALID_VISIT: 'HOST_SAMPLER_INVALID_VISIT',
+  INVALID_ROW: 'HOST_SAMPLER_INVALID_ROW',
+  INVALID_KEYFRAMES: 'HOST_SAMPLER_INVALID_KEYFRAMES',
+  CLOCK_MISMATCH: 'HOST_SAMPLER_CLOCK_MISMATCH',
+  ANIM_V2_UNAVAILABLE: 'HOST_SAMPLER_ANIM_V2_UNAVAILABLE',
+  DISPOSED: 'HOST_SAMPLER_DISPOSED',
+  KERNEL: 'HOST_SAMPLER_KERNEL',
+});
+
+export class HostAnimationSamplerError extends Error {
+  constructor(message, code, details = {}) {
+    super(message);
+    this.name = 'HostAnimationSamplerError';
+    this.code = code;
+    if (details && typeof details === 'object') {
+      for (const key of Object.keys(details)) {
+        if (details[key] !== undefined) this[key] = details[key];
+      }
+    }
+  }
+}
+
+export function isHostAnimationSamplerError(error) {
+  return error instanceof HostAnimationSamplerError
+    || Boolean(error && error.name === 'HostAnimationSamplerError' && typeof error.code === 'string');
+}
+
+const STYLE_STRIDE_WORDS = 128;
+const WORD_ANIMATIONS_REF = 116;
+const SAMPLE_FLAGS_FULL = ANIM_KERNEL_SAMPLE_FLAGS.ANIMATIONS
+  | ANIM_KERNEL_SAMPLE_FLAGS.TRANSITIONS
+  | ANIM_KERNEL_SAMPLE_FLAGS.CONTEXT
+  | ANIM_KERNEL_SAMPLE_FLAGS.METADATA;
+const SAMPLE_FLAGS_BASE = ANIM_KERNEL_SAMPLE_FLAGS.ANIMATIONS
+  | ANIM_KERNEL_SAMPLE_FLAGS.TRANSITIONS;
+
+function invalidInput(message, details = {}) {
+  return new HostAnimationSamplerError(message, HOST_SAMPLER_ERROR.INVALID_INPUT, details);
+}
+
+function invalidVisit(message, details = {}) {
+  return new HostAnimationSamplerError(message, HOST_SAMPLER_ERROR.INVALID_VISIT, details);
+}
+
+function invalidRow(message, details = {}) {
+  return new HostAnimationSamplerError(message, HOST_SAMPLER_ERROR.INVALID_ROW, details);
+}
+
+function isObjectLike(value) {
+  return Boolean(value) && (typeof value === 'object' || typeof value === 'function');
+}
+
+function isPlainRecord(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function finiteNumber(value) {
+  if (value === undefined || value === null) return null;
+  const n = Number(value);
+  return Number.isFinite(n) ? n : null;
+}
+
+function coerceRowWords(row, visitIndex, label) {
+  let out = null;
+  if (row instanceof Uint32Array) {
+    if (row.length !== STYLE_STRIDE_WORDS) {
+      throw invalidRow(`${label} must be a 128-word StyleRecord v2 row, got ${row.length} words`, { visitIndex, label });
+    }
+    out = row.slice();
+  } else if (Array.isArray(row) || ArrayBuffer.isView(row)) {
+    if (row.length !== STYLE_STRIDE_WORDS) {
+      throw invalidRow(`${label} must be a 128-word StyleRecord v2 row, got ${row.length} words`, { visitIndex, label });
+    }
+    out = new Uint32Array(STYLE_STRIDE_WORDS);
+    for (let i = 0; i < STYLE_STRIDE_WORDS; i += 1) {
+      const n = Number(row[i]);
+      if (!Number.isFinite(n)) {
+        throw invalidRow(`${label} word ${i} must be a finite number`, { visitIndex, label, index: i });
+      }
+      out[i] = n >>> 0;
+    }
+  } else {
+    throw invalidRow(`${label} must be a 128-word StyleRecord v2 row`, { visitIndex, label });
+  }
+  return out;
+}
+
+function normalizePseudo(pseudo) {
+  if (pseudo === undefined || pseudo === null || pseudo === '') return null;
+  if (typeof pseudo !== 'string') {
+    throw invalidVisit(`visit pseudo must be a string or null, got ${typeof pseudo}`);
+  }
+  return pseudo;
+}
+
+function decodeVisitAnimationStyle(row, tables) {
+  if ((row[WORD_ANIMATIONS_REF] >>> 0) === 0) return null;
+  const state = v2RowState({ words: row, tables }, 'animations');
+  if (!state || !state.available || !state.row) return null;
+  return v2AnimationStyleFromRow(state.row, tables);
+}
+
+function createHostAnimationSamplerInternal(adapter, options = {}) {
+  const animV2Supported = adapter.animV2Supported === true;
+  const session = adapter.createSession();
+  const keyframesCache = new Map();
+  const ust1Cache = new WeakMap();
+  let lastKeyframesLookup = null;
+  let sessionTables = null;
+  let sessionKeyframes = null;
+  let sessionKeyframesSignature = null;
+  let disposed = false;
+  let frameCount = 0;
+  const lifetimeStats = {
+    frames: 0,
+    sampledRows: 0,
+    overridesApplied: 0,
+    metadataAvailable: 0,
+    fallbackBaseFlags: 0,
+  };
+
+  function ensureOpen() {
+    if (disposed) {
+      throw new HostAnimationSamplerError('host animation sampler has been disposed', HOST_SAMPLER_ERROR.DISPOSED);
+    }
+  }
+
+  function ust1WordsFor(tables) {
+    if (tables === null || tables === undefined) return packUst1SideTables(null);
+    if (isObjectLike(tables)) {
+      if (ust1Cache.has(tables)) return ust1Cache.get(tables);
+      const words = packUst1SideTables(tables);
+      ust1Cache.set(tables, words);
+      return words;
+    }
+    return packUst1SideTables(tables);
+  }
+
+  function resetKeyframesCacheIfLookupChanged(lookup) {
+    if (lookup !== lastKeyframesLookup) {
+      keyframesCache.clear();
+      lastKeyframesLookup = lookup;
+    }
+  }
+
+  function keyframesWordsFor(lookup, names) {
+    const signature = names.map((name) => name.toLowerCase()).sort().join('\u0000');
+    if (keyframesCache.has(signature)) return keyframesCache.get(signature);
+    const spec = keyframesFromLookup(lookup, names);
+    const words = spec.keyframes.length === 0 ? null : encodeKey1Keyframes(spec);
+    keyframesCache.set(signature, words);
+    return words;
+  }
+
+  function sample(frameInput) {
+    ensureOpen();
+    if (!isPlainRecord(frameInput)) {
+      throw invalidInput('host animation sampler sample() requires a frame input object');
+    }
+    const visitsRaw = frameInput.visits;
+    if (!Array.isArray(visitsRaw)) {
+      throw invalidInput('host animation sampler sample() requires visits[]');
+    }
+    const tables = frameInput.tables !== undefined && frameInput.tables !== null
+      ? frameInput.tables
+      : null;
+    const keyframesLookup = typeof frameInput.keyframesOf === 'function'
+      ? frameInput.keyframesOf
+      : (typeof frameInput.getKeyframes === 'function' ? frameInput.getKeyframes : null);
+    const animationTimeMs = finiteNumber(frameInput.animationTimeMs !== undefined ? frameInput.animationTimeMs : frameInput.timeMs);
+    const transitionTimeMs = finiteNumber(frameInput.transitionTimeMs !== undefined ? frameInput.transitionTimeMs : frameInput.timeMs);
+    const animationStartMs = finiteNumber(frameInput.animationStartMs) ?? 0;
+    const transitionStartMs = finiteNumber(frameInput.transitionStartMs) ?? 0;
+    const animationSamplingActive = keyframesLookup !== null && animationTimeMs !== null;
+    const transitionSamplingActive = frameInput.transitions === false
+      ? false
+      : transitionTimeMs !== null;
+    const pauseEntryOf = typeof frameInput.animationPauseEntryOf === 'function'
+      ? frameInput.animationPauseEntryOf
+      : null;
+    const viewportRaw = frameInput.viewport;
+    const viewport = isPlainRecord(viewportRaw)
+      ? {
+        width: finiteNumber(viewportRaw.width) ?? 0,
+        height: finiteNumber(viewportRaw.height) ?? 0,
+      }
+      : { width: 0, height: 0 };
+    const rootFontSize = finiteNumber(frameInput.rootFontSize) ?? 16;
+
+    if (!animationSamplingActive && !transitionSamplingActive) {
+      return makeInactiveContract(visitsRaw.length);
+    }
+    if (animationSamplingActive && transitionSamplingActive
+      && (animationTimeMs !== transitionTimeMs || animationStartMs !== transitionStartMs)) {
+      throw new HostAnimationSamplerError(
+        `host animation sampler requires one shared clock for animations and transitions (animation ${animationTimeMs}ms@${animationStartMs} vs transition ${transitionTimeMs}ms@${transitionStartMs}); split the clocks or disable one channel`,
+        HOST_SAMPLER_ERROR.CLOCK_MISMATCH,
+        {
+          animationTimeMs,
+          transitionTimeMs,
+          animationStartMs,
+          transitionStartMs,
+        },
+      );
+    }
+    if (animationSamplingActive && !animV2Supported) {
+      throw new HostAnimationSamplerError(
+        'host animation sampler requires an anim-v2 core (ANC1 context / ANM1 metadata); the bound core rejects flags bits 2/3',
+        HOST_SAMPLER_ERROR.ANIM_V2_UNAVAILABLE,
+        { animV2Supported: false },
+      );
+    }
+
+    const clockTimeMs = animationSamplingActive ? animationTimeMs : transitionTimeMs;
+    const clockStartMs = animationSamplingActive ? animationStartMs : transitionStartMs;
+    const effectiveTables = tables;
+    if (animationSamplingActive && keyframesLookup !== null) resetKeyframesCacheIfLookupChanged(keyframesLookup);
+
+    // Normalize visits (rows + animation style decode + pause entries).
+    const rows = [];
+    const nodeRows = [];
+    const visitStates = [];
+    const pauseElapsed = [];
+    const keyframeNames = new Set();
+    for (let i = 0; i < visitsRaw.length; i += 1) {
+      const visit = visitsRaw[i];
+      if (!isPlainRecord(visit)) {
+        throw invalidVisit(`visit ${i} must be an object { node, pseudo?, styleRecordV2, tables? }`, { visitIndex: i });
+      }
+      const pseudo = normalizePseudo(visit.pseudo);
+      const rawRow = visit.styleRecordV2 !== undefined ? visit.styleRecordV2 : visit.row;
+      if (rawRow === undefined || rawRow === null) {
+        throw invalidVisit(`visit ${i} requires styleRecordV2 (128-word row)`, { visitIndex: i });
+      }
+      const row = coerceRowWords(rawRow, i, `visit[${i}].styleRecordV2`);
+      const visitTables = visit.tables !== undefined && visit.tables !== null ? visit.tables : effectiveTables;
+      const animStyle = decodeVisitAnimationStyle(row, visitTables);
+      const animationRecords = animStyle && Array.isArray(animStyle.animations) ? animStyle.animations : [];
+      if (animationRecords.length > 0) {
+        for (const record of animationRecords) {
+          const name = record && typeof record.name === 'string' ? record.name.trim() : '';
+          if (name) keyframeNames.add(name);
+        }
+      }
+      let pauseEntry = null;
+      if (pauseEntryOf !== null) {
+        try {
+          pauseEntry = pauseEntryOf(visit.node, pseudo, visit.style);
+        } catch (_pauseError) {
+          pauseEntry = null;
+        }
+      }
+      const recordElapsed = pauseEntry && Array.isArray(pauseEntry.recordElapsedMs)
+        ? pauseEntry.recordElapsedMs
+        : null;
+      if (recordElapsed !== null && animationRecords.length > 0) {
+        // ANC1 pause entries must reference a record of this node's animation
+        // row (the kernel rejects entries for nodes without an animations ref
+        // or with an out-of-range record index); ignore trailing runtime
+        // bookkeeping slots beyond the row's record count.
+        const limit = Math.min(recordElapsed.length, animationRecords.length);
+        for (let r = 0; r < limit; r += 1) {
+          if (Number.isFinite(recordElapsed[r])) {
+            pauseElapsed.push({ nodeRow: i, recordIndex: r, elapsedMs: recordElapsed[r] });
+          }
+        }
+      }
+      rows.push(row);
+      nodeRows.push({
+        nodeId: visit.nodeId !== undefined && Number.isInteger(visit.nodeId)
+          ? visit.nodeId
+          : (visit.node && Number.isInteger(visit.node.nodeId) ? visit.node.nodeId : i + 1),
+        styleRow: i,
+        pseudo,
+      });
+      visitStates.push({
+        node: visit.node,
+        pseudo,
+        animStyle,
+        animationRecords,
+        recordElapsed,
+        hasAnimationStyle: animStyle !== null,
+      });
+    }
+
+    // Keyframes: set only when the referenced name set changes (mirrors the JS
+    // per-plan KEY1 cache, but persistent across frames while the lookup
+    // function identity is unchanged).
+    let keyframesWords = null;
+    if (animationSamplingActive) {
+      const names = [...keyframeNames];
+      keyframesWords = names.length === 0 ? null : keyframesWordsFor(keyframesLookup, names);
+      const signature = names.slice().sort().join('\u0000');
+      if (keyframesWords !== sessionKeyframes || signature !== sessionKeyframesSignature) {
+        if (keyframesWords !== null) session.setKeyframes(keyframesWords);
+        sessionKeyframes = keyframesWords;
+        sessionKeyframesSignature = signature;
+      }
+    }
+
+    // Side tables: UST1 words for the row's animations refs (cached by table
+    // identity when callers reuse the same ASV2 tables object).
+    const ust1Words = ust1WordsFor(effectiveTables);
+    if (sessionTables !== ust1Words) {
+      session.setSideTables(ust1Words);
+      sessionTables = ust1Words;
+    }
+
+    let flags = SAMPLE_FLAGS_FULL;
+    const useMetadata = animV2Supported;
+    if (!useMetadata) flags = SAMPLE_FLAGS_BASE;
+    const sampleInput = {
+      timeMs: clockTimeMs,
+      styleRows: rows,
+      nodeRows,
+      flags,
+    };
+    if (animV2Supported) {
+      sampleInput.context = {
+        viewport,
+        rootFontSize,
+        startMs: clockStartMs,
+        pauseElapsed: pauseElapsed.length > 0 ? pauseElapsed : undefined,
+      };
+      sampleInput.metadata = true;
+    }
+    let result;
+    try {
+      result = session.sample(sampleInput);
+    } catch (error) {
+      if (error instanceof AnimKernelAdapterError) {
+        throw new HostAnimationSamplerError(
+          `host animation sampler kernel sample failed: ${error.message}`,
+          HOST_SAMPLER_ERROR.KERNEL,
+          { cause: error, adapterCode: error.code },
+        );
+      }
+      throw error;
+    }
+    if (result.metadata === null && animV2Supported) {
+      throw new HostAnimationSamplerError(
+        'host animation sampler kernel returned no ANM1 metadata block',
+        HOST_SAMPLER_ERROR.KERNEL,
+      );
+    }
+
+    const sampledRows = result.rows;
+    if (!Array.isArray(sampledRows) || sampledRows.length !== rows.length) {
+      throw new HostAnimationSamplerError(
+        `host animation sampler kernel returned ${Array.isArray(sampledRows) ? sampledRows.length : 'no'} rows for ${rows.length} visits`,
+        HOST_SAMPLER_ERROR.KERNEL,
+      );
+    }
+
+    // Output side tables: non-empty UST1 words only when the kernel appended
+    // transform/shadow rows (dirty); otherwise null so render-plan-core stages
+    // the resolver tables unchanged.
+    const outputSideTables = result.sideTablesWords && result.sideTablesWords.length > 0
+      ? result.sideTablesWords
+      : null;
+    const decodeTables = result.sideTables !== null && result.sideTables !== undefined
+      ? result.sideTables
+      : effectiveTables;
+
+    // Rows handed to render-plan-core: kernel output row with word 116 zeroed
+    // (the render kernel strips host-owned words, but the contract requires
+    // sampled rows to arrive already free of the animations ref).
+    const rowByNode = new Map();
+    const rowByNodeId = new Map();
+    let overridesApplied = 0;
+    for (let i = 0; i < sampledRows.length; i += 1) {
+      const outRow = sampledRows[i] instanceof Uint32Array
+        ? sampledRows[i].slice()
+        : Uint32Array.from(sampledRows[i]);
+      if (outRow.length !== STYLE_STRIDE_WORDS) {
+        throw new HostAnimationSamplerError(
+          `host animation sampler kernel returned a ${outRow.length}-word row for visit ${i}`,
+          HOST_SAMPLER_ERROR.KERNEL,
+        );
+      }
+      const metadataNode = result.metadata && result.metadata.nodes ? result.metadata.nodes[i] : null;
+      const overrideMask = metadataNode ? metadataNode.overrideMask : 0;
+      let overrides = null;
+      if (overrideMask !== 0) {
+        try {
+          overrides = decodeRowOverrides(rows[i], outRow, decodeTables, overrideMask);
+        } catch (_decodeError) {
+          overrides = null;
+        }
+        if (overrides !== null) overridesApplied += 1;
+      }
+      outRow[WORD_ANIMATIONS_REF] = 0;
+      const state = visitStates[i];
+      if (state.node !== undefined && state.node !== null) {
+        let byPseudo = rowByNode.get(state.node);
+        if (!byPseudo) {
+          byPseudo = new Map();
+          rowByNode.set(state.node, byPseudo);
+        }
+        byPseudo.set(state.pseudo === null ? '' : state.pseudo, outRow);
+      }
+      const nodeId = nodeRows[i].nodeId;
+      let byPseudoId = rowByNodeId.get(nodeId);
+      if (!byPseudoId) {
+        byPseudoId = new Map();
+        rowByNodeId.set(nodeId, byPseudoId);
+      }
+      byPseudoId.set(state.pseudo === null ? '' : state.pseudo, outRow);
+    }
+
+    // Animation meta parity with the JS walker (`sampledStyleFor`).
+    let animationMeta = null;
+    if (animationSamplingActive) {
+      let count = 0;
+      let runningCount = 0;
+      const elapsedMs = animationTimeMs - animationStartMs;
+      for (let i = 0; i < visitStates.length; i += 1) {
+        const state = visitStates[i];
+        if (!state.hasAnimationStyle) continue;
+        count += 1;
+        if (hasRunningAnimationRecord({ animations: state.animationRecords }, keyframesLookup, elapsedMs, state.recordElapsed)) {
+          runningCount += 1;
+        }
+      }
+      if (count > 0) {
+        animationMeta = Object.freeze({
+          count,
+          runningCount,
+          timeMs: animationTimeMs,
+        });
+      }
+    }
+
+    // Transition meta parity with the JS walker: counts sum the kernel ANM1
+    // per-node transition counters; `count` is the number of visits sampled
+    // while the transition channel is active.
+    let transitionMeta = null;
+    if (transitionSamplingActive) {
+      const nodes = result.metadata && Array.isArray(result.metadata.nodes) ? result.metadata.nodes : [];
+      let runningCount = 0;
+      let trackCount = 0;
+      let startedCount = 0;
+      let retargetedCount = 0;
+      let settledCount = 0;
+      for (const node of nodes) {
+        if (node.runningCount > 0) runningCount += 1;
+        trackCount += node.trackCount;
+        startedCount += node.startedCount;
+        retargetedCount += node.retargetedCount;
+        settledCount += node.settledCount;
+      }
+      transitionMeta = Object.freeze({
+        count: visitStates.length,
+        runningCount,
+        trackCount,
+        startedCount,
+        retargetedCount,
+        settledCount,
+        timeMs: transitionTimeMs,
+        originMs: transitionStartMs,
+      });
+    }
+
+    frameCount += 1;
+    lifetimeStats.frames += 1;
+    lifetimeStats.sampledRows += rows.length;
+    lifetimeStats.overridesApplied += overridesApplied;
+    if (result.metadata !== null) lifetimeStats.metadataAvailable += 1;
+
+    const frameStats = Object.freeze({
+      sampledRows: rows.length,
+      overridesApplied,
+      metadataAvailable: result.metadata !== null ? 1 : 0,
+      animationMetaPresent: animationMeta !== null ? 1 : 0,
+      transitionMetaPresent: transitionMeta !== null ? 1 : 0,
+      flags,
+      timeMs: clockTimeMs,
+      startMs: clockStartMs,
+    });
+
+    function rowOf(node, pseudo) {
+      const pseudoKey = pseudo === undefined || pseudo === null || pseudo === '' ? '' : pseudo;
+      let row = null;
+      if (node !== undefined && node !== null) {
+        const byPseudo = rowByNode.get(node);
+        if (byPseudo) row = byPseudo.get(pseudoKey) || null;
+        if (row === null) {
+          const nodeId = node && Number.isInteger(node.nodeId) ? node.nodeId : null;
+          if (nodeId !== null) {
+            const byPseudoId = rowByNodeId.get(nodeId);
+            if (byPseudoId) row = byPseudoId.get(pseudoKey) || null;
+          }
+        }
+      }
+      if (row === null) return null;
+      return { row };
+    }
+
+    return {
+      active: true,
+      rowOf,
+      sideTables: outputSideTables,
+      animationMeta,
+      transitionMeta,
+      stats: frameStats,
+    };
+  }
+
+  function makeInactiveContract(visitCount) {
+    frameCount += 1;
+    lifetimeStats.frames += 1;
+    return {
+      active: false,
+      rowOf: () => null,
+      sideTables: null,
+      animationMeta: null,
+      transitionMeta: null,
+      stats: Object.freeze({
+        sampledRows: 0,
+        overridesApplied: 0,
+        metadataAvailable: 0,
+        animationMetaPresent: 0,
+        transitionMetaPresent: 0,
+        flags: 0,
+        visits: visitCount,
+        inactive: 1,
+      }),
+    };
+  }
+
+  function dispose() {
+    if (disposed) return false;
+    disposed = true;
+    try {
+      return session.dispose();
+    } catch (_disposeError) {
+      return false;
+    }
+  }
+
+  function report() {
+    return Object.freeze({
+      schema: HOST_ANIMATION_SAMPLER_SCHEMA,
+      animV2Supported,
+      disposed,
+      frames: frameCount,
+      stats: Object.freeze({ ...lifetimeStats }),
+      adapter: typeof adapter.report === 'function' ? adapter.report() : null,
+    });
+  }
+
+  return {
+    schema: HOST_ANIMATION_SAMPLER_SCHEMA,
+    animV2Supported,
+    get disposed() {
+      return disposed;
+    },
+    get frames() {
+      return frameCount;
+    },
+    sample,
+    dispose,
+    report,
+  };
+}
+
+/**
+ * Create a host animation sampler owning one persistent anim kernel session.
+ * `options` accepts any `createAnimKernelAdapter` core source (`core`,
+ * `unifiedCore`, `animKernel`, `animKernelAdapter`, `exports`+`memory`,
+ * `wasmBytes`, or an existing adapter).
+ */
+export function createHostAnimationSampler(options = {}) {
+  if (!isObjectLike(options)) {
+    throw invalidInput('createHostAnimationSampler requires an options object with a unified-core source');
+  }
+  const adapter = createAnimKernelAdapter(options);
+  return createHostAnimationSamplerInternal(adapter, options);
+}
+
+export default createHostAnimationSampler;

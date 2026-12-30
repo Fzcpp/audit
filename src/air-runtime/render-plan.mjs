@@ -4685,7 +4685,7 @@ function normalizePlayStateToken(value) {
 //    (preserves keyword-colliding names like `paused` that the shorthand string cannot carry).
 // 2. Explicit `style.animationPlayState` / `style['animation-play-state']` (string or comma list,
 //    cycling modulo record count per CSS list rules) overrides per-record playState.
-function resolveAnimationRecordsForStyle(style) {
+export function resolveAnimationRecordsForStyle(style) {
   if (!style || typeof style !== 'object') return null;
   let records = structuredAnimationRecords(style);
   if (!records) {
@@ -4709,6 +4709,49 @@ function resolveAnimationRecordsForStyle(style) {
     records = records.map((r, i) => ({ ...r, playState: states[i % states.length] }));
   }
   return records;
+}
+
+/**
+ * Pure: true when one resolved animation record is still time-dependent at
+ * `elapsedMs` (delay phase, active iteration span, or zero-duration infinite
+ * fill — mirrors the JS plan's frame-driving rule). Records whose name has no
+ * keyframes in `keyframesOf(name)` and paused records never count.
+ * `overrideElapsed` (optional array indexed by record) replaces the frame
+ * elapsed for that record (runtime pause bookkeeping).
+ */
+export function animationRecordIsRunning(spec, keyframesOf, elapsedMs, overrideElapsed, index = 0) {
+  if (!spec || typeof spec !== 'object') return false;
+  const name = typeof spec.name === 'string' ? spec.name.trim() : '';
+  if (!name) return false;
+  const frames = typeof keyframesOf === 'function' ? keyframesOf(name) : null;
+  if (!frames) return false;
+  const paused = typeof spec.playState === 'string' && spec.playState.toLowerCase() === 'paused';
+  if (paused) return false;
+  const isOverridden = Array.isArray(overrideElapsed) && Number.isFinite(overrideElapsed[index]);
+  const sampleTime = isOverridden ? overrideElapsed[index] : elapsedMs;
+  const durMs = Number(spec.duration) * 1000;
+  const iterations = spec.iterationCount === 'infinite' ? Infinity : Number(spec.iterationCount === undefined ? 1 : spec.iterationCount);
+  const delayMs = Number(spec.delay || 0) * 1000;
+  const localMs = sampleTime - delayMs;
+  if (localMs < 0) return true;
+  if (Number.isFinite(durMs) && durMs > 0 && (!Number.isFinite(iterations) || localMs < durMs * iterations - 1e-6)) return true;
+  if (Number.isFinite(durMs) && durMs === 0 && !Number.isFinite(iterations)) return true;
+  return false;
+}
+
+/**
+ * Pure: true when any animation record resolved from `style` (structured
+ * `animations` records win over the `animation` shorthand) is still
+ * time-dependent at `elapsedMs`. Shared by the JS plan walker and the host
+ * animation sampler (`host-animation-sampler.mjs`) so `animationMeta.runningCount`
+ * stays identical across both plan paths.
+ */
+export function hasRunningAnimationRecord(style, keyframesOf, elapsedMs, overrideElapsed) {
+  const records = resolveAnimationRecordsForStyle(style) || [];
+  for (let i = 0; i < records.length; i += 1) {
+    if (animationRecordIsRunning(records[i], keyframesOf, elapsedMs, overrideElapsed, i)) return true;
+  }
+  return false;
 }
 
 function sampleRecordAtElapsed(spec, elapsedMs) {
@@ -5143,7 +5186,7 @@ function transitionValueEqual(kind, a, b) {
 
 // Capture the paint-relevant computed values of a normalized style. Every endpoint is a fresh
 // value so registry snapshots never alias caller style objects.
-function captureTransitionComputed(style, sideTables) {
+export function captureTransitionComputed(style, sideTables) {
   if (!style || typeof style !== 'object') return null;
   const opacityRaw = Number(style.opacity);
   const opacity = Number.isFinite(opacityRaw) ? clamp01(opacityRaw) : 1;
@@ -5313,7 +5356,7 @@ function normalizeTransitionRecordList(raw) {
   return out;
 }
 
-function resolveTransitionRecordsForStyle(style, structured) {
+export function resolveTransitionRecordsForStyle(style, structured) {
   let rawStructured = null;
   if (structured !== null && structured !== undefined) {
     if (Array.isArray(structured)) rawStructured = structured;
@@ -5349,7 +5392,7 @@ function resolveTransitionRecordsForStyle(style, structured) {
   return list.filter((record) => record && typeof record === 'object').map((record) => ({ ...record }));
 }
 
-function applyTransitionStyleOverrides(baseStyle, overrides) {
+export function applyTransitionStyleOverrides(baseStyle, overrides) {
   if (!overrides || typeof overrides !== 'object') return baseStyle;
   if (Object.keys(overrides).length === 0) return baseStyle;
   const out = copyStyleV2Meta(baseStyle, { ...baseStyle });
@@ -8721,28 +8764,7 @@ export function buildRenderPlan(input = {}) {
   let transitionRetargetedCount = 0;
   let transitionSettledCount = 0;
   function hasRunningRecord(style, elapsedMs, overrideElapsed) {
-    const records = resolveAnimationRecordsForStyle(style) || [];
-    for (let i = 0; i < records.length; i += 1) {
-      const spec = records[i];
-      if (!spec || typeof spec !== 'object') continue;
-      const name = typeof spec.name === 'string' ? spec.name.trim() : '';
-      if (!name) continue;
-      const frames = animationKeyframesLookup(name);
-      if (!frames) continue;
-      const paused = typeof spec.playState === 'string' && spec.playState.toLowerCase() === 'paused';
-      if (paused) continue;
-      const isOverridden = Array.isArray(overrideElapsed) && Number.isFinite(overrideElapsed[i]);
-      const sampleTime = isOverridden ? overrideElapsed[i] : elapsedMs;
-      const durMs = Number(spec.duration) * 1000;
-      const iterations = spec.iterationCount === 'infinite' ? Infinity : Number(spec.iterationCount === undefined ? 1 : spec.iterationCount);
-      const delayMs = Number(spec.delay || 0) * 1000;
-      const localMs = sampleTime - delayMs;
-      // M684 (F1): a zero-duration infinite animation never enters the sampler's active
-      // phase, but it is still time-dependent for frame driving (its forwards-fill value
-      // must be re-evaluated on explicit frames instead of sticking at `clean` forever).
-      if (localMs < 0 || (Number.isFinite(durMs) && durMs > 0 && (!Number.isFinite(iterations) || localMs < durMs * iterations - 1e-6)) || (Number.isFinite(durMs) && durMs === 0 && !Number.isFinite(iterations))) return true;
-    }
-    return false;
+    return hasRunningAnimationRecord(style, animationKeyframesLookup, elapsedMs, overrideElapsed);
   }
   const pseudoByNode = new Map();
   const pseudoByNodeId = new Map();
@@ -12603,6 +12625,12 @@ export const RENDER_PLAN_EXPORTS = Object.freeze({
   normalizeTransformOriginRecord,
   resolveTransformOriginPx,
   sampleAnimatedStyle,
+  resolveAnimationRecordsForStyle,
+  animationRecordIsRunning,
+  hasRunningAnimationRecord,
+  captureTransitionComputed,
+  resolveTransitionRecordsForStyle,
+  applyTransitionStyleOverrides,
   backdropBlurFromFilterChain,
   normalizeRect,
   normalizeColor4,
