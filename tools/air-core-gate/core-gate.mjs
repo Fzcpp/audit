@@ -4,10 +4,10 @@
 //   1. header magic `\0asm` + version 1
 //   2. zero imports (any kind, incl. imported memories/functions/globals/tables)
 //   3. exactly one memory in total (imported + defined), memory32, not shared
-//   4. exact expected export set: the 112 names pinned in EXPECTED_EXPORTS
-//      (107 function exports already shipped by the four current kernels,
-//      deduplicated, plus air_core_abi_version / air_core_capabilities,
-//      plus the host exports memory / __data_end / __heap_base), compared
+//   4. exact expected export set: the selected core ABI profile's pinned names
+//      in EXPECTED_EXPORTS (v1: 112 entries / abi 1 / caps 0x7e),
+//      EXPECTED_EXPORTS_V2 (v2: 159 entries / abi 2 / caps 0xffe) or
+//      EXPECTED_EXPORTS_V3 (v3: 175 entries / abi 3 / caps 0x1ffe), compared
 //      by name AND kind; missing / extra / kind-mismatch / duplicates all fail
 //   5. static structure -- a bounded subset of loader validation, see Scope
 //      below: canonical section order (custom sections anywhere; datacount
@@ -99,6 +99,7 @@ const EXPORT_KIND_SET = new Set(EXPORT_KIND_NAMES);
 function namespaceOf(name) {
   if (name === 'memory' || name === '__data_end' || name === '__heap_base') return 'host';
   if (name.startsWith('air_core_')) return 'core';
+  if (name.startsWith('air_arena_')) return 'arena';
   if (name.startsWith('air_layout_')) return 'layout';
   if (name.startsWith('air_style_')) return 'style';
   if (name.startsWith('air_render_')) return 'render';
@@ -329,6 +330,49 @@ export const EXPECTED_EXPORTS_V2 = Object.freeze([
 
 export const EXPECTED_EXPORT_COUNT_V2 = EXPECTED_EXPORTS_V2.length; // 159
 
+// ---------------------------------------------------------------------------
+// Core ABI v3 profile (M251). Additive over v2: every v2 export stays
+// verbatim and 16 handoff exports are added (7 `air_arena_*` registry
+// exports, 4 layout, 2 style, 3 render-plan) -> 172 functions + memory /
+// __data_end / __heap_base = 175 exports. Capability mask 0x1ffe (bits
+// 1..12): bit 12 CAP_ARENA_HANDOFF 0x1000. CAP_ARENA_HANDOFF is a feature
+// bit, not a namespace bit (NAMESPACE_CAPABILITIES stays 0x71e).
+// ---------------------------------------------------------------------------
+export const CAP_ARENA_HANDOFF = 0x1000;
+export const KNOWN_CAPABILITIES_V3 = 0x1ffe;
+
+const V3_ADDED_FUNCTION_EXPORTS = Object.freeze([
+  'air_arena_handoff_abi_version',
+  'air_arena_segment_count',
+  'air_arena_segment_desc',
+  'air_arena_segment_ptr',
+  'air_arena_segment_validate',
+  'air_arena_segment_release',
+  'air_arena_segment_epoch',
+  'air_layout_publish_segments',
+  'air_layout_segment_id',
+  'air_layout_set_side_tables_ust1_from_segment',
+  'air_layout_set_tree_from_segments',
+  'air_style_publish_segments',
+  'air_style_segment_id',
+  'air_render_set_side_tables_from_segment',
+  'air_render_set_styles_from_segment',
+  'air_render_set_tree_from_segments',
+]);
+
+export const EXPECTED_EXPORTS_V3 = Object.freeze([
+  ...EXPECTED_EXPORTS_V2.filter((entry) => entry.kind === 'function').map((entry) => ({
+    name: entry.name,
+    kind: 'function',
+  })),
+  ...fnEntries(V3_ADDED_FUNCTION_EXPORTS),
+  Object.freeze({ name: 'memory', kind: 'memory' }),
+  Object.freeze({ name: '__data_end', kind: 'global' }),
+  Object.freeze({ name: '__heap_base', kind: 'global' }),
+].map((e) => Object.freeze({ name: e.name, kind: e.kind, namespace: namespaceOf(e.name) })));
+
+export const EXPECTED_EXPORT_COUNT_V3 = EXPECTED_EXPORTS_V3.length; // 175
+
 export const ABI_PROFILES = Object.freeze({
   1: Object.freeze({
     abi: 1,
@@ -348,12 +392,21 @@ export const ABI_PROFILES = Object.freeze({
     exportCount: EXPECTED_EXPORT_COUNT_V2,
     functionCount: EXPECTED_EXPORTS_V2.filter((entry) => entry.kind === 'function').length,
   }),
+  3: Object.freeze({
+    abi: 3,
+    abiVersion: 3,
+    capabilities: KNOWN_CAPABILITIES_V3,
+    knownCapabilities: KNOWN_CAPABILITIES_V3,
+    exports: EXPECTED_EXPORTS_V3,
+    exportCount: EXPECTED_EXPORT_COUNT_V3,
+    functionCount: EXPECTED_EXPORTS_V3.filter((entry) => entry.kind === 'function').length,
+  }),
 });
 
 export function resolveAbiProfile(abi) {
   const key = abi === undefined || abi === null ? 1 : abi;
-  if (key !== 1 && key !== 2) {
-    throw new TypeError(`abi 必须是 1 或 2，收到：${String(abi)}`);
+  if (key !== 1 && key !== 2 && key !== 3) {
+    throw new TypeError(`abi 必须是 1、2 或 3，收到：${String(abi)}`);
   }
   return ABI_PROFILES[key];
 }
@@ -1347,9 +1400,10 @@ async function runAbiProbe(bytes, parsedExports, profile) {
 }
 
 // Evaluate the full gate. Options:
-//   abi        core ABI profile: 1 (default, 112 exports / abi 1 / caps 0x7e)
-//              or 2 (159 exports / abi 2 / caps 0xffe); selects the default
-//              expected export table and the ABI probe expectations
+//   abi        core ABI profile: 1 (default, 112 exports / abi 1 / caps 0x7e),
+//              2 (159 exports / abi 2 / caps 0xffe) or 3 (175 exports / abi 3
+//              / caps 0x1ffe); selects the default expected export table and
+//              the ABI probe expectations
 //   expected   normalized expected list (default: profile's pinned table)
 //   inputLabel short label stored in the report (default 'input.wasm')
 //   brMode     'auto' | 'required' | 'off' (default 'auto')

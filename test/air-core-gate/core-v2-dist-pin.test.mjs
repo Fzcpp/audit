@@ -35,7 +35,9 @@ import { fileURLToPath } from 'node:url';
 
 import {
   EXPECTED_EXPORTS_V2,
+  EXPECTED_EXPORTS_V3,
   EXPECTED_EXPORT_COUNT_V2,
+  EXPECTED_EXPORT_COUNT_V3,
   GATE_SCHEMA,
   evaluateCoreGate,
   formatReport,
@@ -441,4 +443,29 @@ test('M211/M234 v1 dist unchanged: committed v1 artifact still pins 112 exports 
     assert.ok(v2FunctionNames.has(name), `v2 artifact must preserve v1 export ${name}`);
   }
   assert.equal(v2FunctionNames.size - v1FunctionNames.size, 47);
+});
+
+test('M251 core ABI v2 dist pin: dist-v2 is rejected under --abi 3 and the v3 table stays strictly additive', async () => {
+  const bytes = readBytes(CORE_V2_DIST, 'committed dist-v2 wasm');
+  assert.equal(EXPECTED_EXPORT_COUNT_V3, 175);
+  assert.equal(EXPECTED_EXPORTS_V3.length, 175);
+  assert.equal(EXPECTED_EXPORTS_V3.filter((e) => e.kind === 'function').length, 172);
+
+  // v2 is a strict subset of v3: 16 added handoff exports.
+  const v2Names = new Set(EXPECTED_EXPORTS_V2.map((e) => e.name));
+  const v3Names = new Set(EXPECTED_EXPORTS_V3.map((e) => e.name));
+  for (const name of v2Names) assert.ok(v3Names.has(name), `v3 must keep v2 export ${name}`);
+  assert.equal(v3Names.size - v2Names.size, 16);
+
+  const asV3 = await evaluateCoreGate(bytes, { abi: 3, probeAbi: true });
+  assert.equal(asV3.pass, false);
+  assert.ok(asV3.failures.some((f) => f.code === 'exports-missing'));
+  assert.equal(asV3.exports.missing.length, 16);
+  assert.equal(asV3.abiProbe.status, 'abi-mismatch');
+  assert.throws(() => verifyCoreWasm(bytes, { abi: 3 }), /function export mismatch: expected 172, got 156/);
+
+  // v2 stays green under --abi 2 (159 exports / abi 2 / 0xffe).
+  const asV2 = await evaluateCoreGate(bytes, { abi: 2, probeAbi: true });
+  assert.equal(asV2.pass, true, JSON.stringify(asV2.failures));
+  assert.deepEqual(asV2.abiProfile, { abi: 2, abiVersion: 2, capabilities: 0xffe });
 });

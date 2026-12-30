@@ -10,6 +10,8 @@ use audit_core::{
 use audit_core::{
     anim, hit, svg, CAP_ANIM, CAP_HIT_TEST, CAP_RENDER_EXT, CAP_SVG, CAP_TEXT,
 };
+#[cfg(feature = "abi-v3")]
+use audit_core::{arena_handoff, CAP_ARENA_HANDOFF};
 
 const ABI_MD: &str = include_str!("../ABI.md");
 const README_MD: &str = include_str!("../README.md");
@@ -31,6 +33,13 @@ fn all_contract_exports() -> Vec<&'static str> {
     names.retain(|name| {
         !ABI_V2_ADDED_LAYOUT_EXPORTS.contains(name)
             && !ABI_V2_ADDED_RENDER_EXPORTS.contains(name)
+    });
+    #[cfg(feature = "abi-v3")]
+    names.retain(|name| {
+        !ABI_V3_ADDED_LAYOUT_EXPORTS.contains(name)
+            && !ABI_V3_ADDED_STYLE_EXPORTS.contains(name)
+            && !ABI_V3_ADDED_RENDER_EXPORTS.contains(name)
+            && !ABI_V3_ADDED_ARENA_EXPORTS.contains(name)
     });
     names
 }
@@ -258,9 +267,10 @@ fn abi_md_documents_every_contract_export() {
 
 #[test]
 fn abi_md_mentions_only_known_export_identifiers() {
-    let known: BTreeSet<&str> = abi_v2_function_exports().into_iter().collect();
+    let known: BTreeSet<&str> = abi_v3_function_exports().into_iter().collect();
     let prefixes = [
         "air_core_",
+        "air_arena_",
         "air_layout_",
         "air_style_",
         "air_render_",
@@ -277,7 +287,7 @@ fn abi_md_mentions_only_known_export_identifiers() {
             if token.starts_with(prefix) && token.len() > prefix.len() {
                 assert!(
                     known.contains(token),
-                    "ABI.md mentions export-like identifier `{token}` outside the 156-function v1+v2 contract"
+                    "ABI.md mentions export-like identifier `{token}` outside the 172-function v1+v2+v3 contract"
                 );
                 break;
             }
@@ -609,7 +619,7 @@ fn abi_md_and_readme_document_v2_profile() {
 // v1 tests above authoritative.
 // ---------------------------------------------------------------------------
 
-#[cfg(feature = "abi-v2")]
+#[cfg(all(feature = "abi-v2", not(feature = "abi-v3")))]
 mod abi_v2_linked {
     use super::*;
 
@@ -814,5 +824,557 @@ mod abi_v2_linked {
             audit_anim_kernel::wasm_abi::air_anim_session_free(anim_handle),
             0
         );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Core ABI v3 expected tables (M251): the 156 v2 functions plus 16 handoff
+// exports (7 arena + 4 layout + 2 style + 3 render) = 172 functions + memory /
+// __data_end / __heap_base = 175 exports; capabilities 0x1ffe (bit 12
+// CAP_ARENA_HANDOFF 0x1000); NAMESPACE_CAPABILITIES stays 0x71e.
+// ---------------------------------------------------------------------------
+
+const ABI_V3_ADDED_ARENA_EXPORTS: [&str; 7] = [
+    "air_arena_handoff_abi_version",
+    "air_arena_segment_count",
+    "air_arena_segment_desc",
+    "air_arena_segment_ptr",
+    "air_arena_segment_validate",
+    "air_arena_segment_release",
+    "air_arena_segment_epoch",
+];
+
+const ABI_V3_ADDED_LAYOUT_EXPORTS: [&str; 4] = [
+    "air_layout_publish_segments",
+    "air_layout_segment_id",
+    "air_layout_set_side_tables_ust1_from_segment",
+    "air_layout_set_tree_from_segments",
+];
+
+const ABI_V3_ADDED_STYLE_EXPORTS: [&str; 2] = [
+    "air_style_publish_segments",
+    "air_style_segment_id",
+];
+
+const ABI_V3_ADDED_RENDER_EXPORTS: [&str; 3] = [
+    "air_render_set_side_tables_from_segment",
+    "air_render_set_styles_from_segment",
+    "air_render_set_tree_from_segments",
+];
+
+const ABI_V3_CAP_ARENA_HANDOFF: u32 = 0x1000;
+const ABI_V3_KNOWN_CAPABILITIES: u32 = 0x1ffe;
+const ABI_V3_EXPECTED_FUNCTION_EXPORTS: usize = 172;
+const ABI_V3_EXPECTED_EXPORTS: usize = 175;
+
+fn abi_v3_function_exports() -> Vec<&'static str> {
+    let mut names = abi_v2_function_exports();
+    names.extend_from_slice(&ABI_V3_ADDED_ARENA_EXPORTS);
+    names.extend_from_slice(&ABI_V3_ADDED_LAYOUT_EXPORTS);
+    names.extend_from_slice(&ABI_V3_ADDED_STYLE_EXPORTS);
+    names.extend_from_slice(&ABI_V3_ADDED_RENDER_EXPORTS);
+    names
+}
+
+#[test]
+fn abi_v3_expected_tables_are_additive_and_counts_match_survey() {
+    let v2 = abi_v2_function_exports();
+    let v3 = abi_v3_function_exports();
+    assert_eq!(v2.len(), ABI_V2_EXPECTED_FUNCTION_EXPORTS);
+    assert_eq!(v3.len(), ABI_V3_EXPECTED_FUNCTION_EXPORTS);
+    assert_eq!(
+        ABI_V3_EXPECTED_EXPORTS,
+        ABI_V3_EXPECTED_FUNCTION_EXPORTS + 3,
+        "172 functions + memory/__data_end/__heap_base = 175 exports"
+    );
+    assert_eq!(
+        v3.len() - v2.len(),
+        16,
+        "v3 adds 7 arena + 4 layout + 2 style + 3 render = 16 functions"
+    );
+
+    let unique: BTreeSet<&str> = v3.iter().copied().collect();
+    assert_eq!(unique.len(), ABI_V3_EXPECTED_FUNCTION_EXPORTS, "duplicate v3 export name");
+    for name in &v2 {
+        assert!(unique.contains(name), "v3 must keep v2 export `{name}` verbatim");
+    }
+
+    let count = |prefix: &str| v3.iter().filter(|name| name.starts_with(prefix)).count();
+    assert_eq!(count("air_core_"), 2);
+    assert_eq!(count("air_arena_"), 7);
+    assert_eq!(count("air_layout_"), 44);
+    assert_eq!(count("air_style_"), 17);
+    assert_eq!(count("air_render_"), 55);
+    assert_eq!(count("fs_"), 15);
+    assert_eq!(count("air_hit_"), 11);
+    assert_eq!(count("air_svg_"), 9);
+    assert_eq!(count("air_anim_"), 12);
+    assert_eq!(
+        count("air_core_")
+            + count("air_arena_")
+            + count("air_layout_")
+            + count("air_style_")
+            + count("air_render_")
+            + count("fs_")
+            + count("air_hit_")
+            + count("air_svg_")
+            + count("air_anim_"),
+        ABI_V3_EXPECTED_FUNCTION_EXPORTS
+    );
+
+    assert_eq!(ABI_V3_ADDED_ARENA_EXPORTS.len(), 7);
+    assert_eq!(ABI_V3_ADDED_LAYOUT_EXPORTS.len(), 4);
+    assert_eq!(ABI_V3_ADDED_STYLE_EXPORTS.len(), 2);
+    assert_eq!(ABI_V3_ADDED_RENDER_EXPORTS.len(), 3);
+    for name in ABI_V3_ADDED_ARENA_EXPORTS {
+        assert!(name.starts_with("air_arena_"), "arena export `{name}` prefix");
+    }
+    for name in ABI_V3_ADDED_STYLE_EXPORTS {
+        assert!(name.starts_with("air_style_"), "style export `{name}` prefix");
+    }
+    for name in ABI_V3_ADDED_RENDER_EXPORTS {
+        assert!(name.starts_with("air_render_"), "render export `{name}` prefix");
+    }
+    for name in ABI_V3_ADDED_LAYOUT_EXPORTS {
+        assert!(name.starts_with("air_layout_"), "layout export `{name}` prefix");
+    }
+}
+
+#[test]
+fn abi_v3_capability_mask_is_bits_one_through_twelve() {
+    let v2_mask = ABI_V2_KNOWN_CAPABILITIES;
+    assert_eq!(v2_mask, 0xffe);
+    assert_eq!(ABI_V3_CAP_ARENA_HANDOFF, 0x1000);
+    assert_eq!(ABI_V3_CAP_ARENA_HANDOFF.count_ones(), 1);
+    assert_eq!(ABI_V3_KNOWN_CAPABILITIES, 0x1ffe);
+    assert_eq!(ABI_V3_KNOWN_CAPABILITIES.count_ones(), 12);
+    assert_eq!(ABI_V3_KNOWN_CAPABILITIES & CAP_RESERVED_BIT0, 0, "bit 0 stays reserved");
+    assert_eq!(ABI_V3_KNOWN_CAPABILITIES & !0x1ffe, 0, "bits 13..31 stay reserved");
+    assert_eq!(v2_mask & !ABI_V3_KNOWN_CAPABILITIES, 0, "v2 mask is a subset of v3");
+    assert_eq!(v2_mask | ABI_V3_CAP_ARENA_HANDOFF, ABI_V3_KNOWN_CAPABILITIES);
+
+    // CAP_ARENA_HANDOFF is a feature bit, not a namespace bit: the seven
+    // namespace bits stay 0x71e under v3.
+    let v3_namespace_bits = CAP_LAYOUT
+        | CAP_STYLE
+        | CAP_RENDER_PLAN
+        | CAP_FONT
+        | ABI_V2_CAP_HIT_TEST
+        | ABI_V2_CAP_SVG
+        | ABI_V2_CAP_ANIM;
+    assert_eq!(v3_namespace_bits, 0x71e);
+    assert_eq!(v3_namespace_bits.count_ones(), 7);
+    assert_eq!(v3_namespace_bits & ABI_V3_CAP_ARENA_HANDOFF, 0);
+    assert_eq!(
+        v3_namespace_bits
+            | CAP_SHARED_MEMORY
+            | CAP_ZERO_COPY_ARENA
+            | ABI_V2_CAP_TEXT
+            | ABI_V2_CAP_RENDER_EXT
+            | ABI_V3_CAP_ARENA_HANDOFF,
+        ABI_V3_KNOWN_CAPABILITIES
+    );
+}
+
+#[test]
+fn cargo_feature_abi_v3_is_default_off_implies_abi_v2_and_wires_kernel_features() {
+    assert!(CARGO_TOML.contains("default = []"), "abi-v3 must stay default off");
+    assert!(CARGO_TOML.contains("abi-v3 = ["), "abi-v3 feature must be declared");
+    for needle in [
+        "\"abi-v2\"",
+        "\"audit-layout-kernel/abi-v3\"",
+        "\"audit-render-plan-kernel/abi-v3\"",
+        "\"audit-style-kernel/abi-v3\"",
+    ] {
+        assert!(
+            CARGO_TOML.contains(needle),
+            "Cargo.toml abi-v3 feature must enable {needle}"
+        );
+    }
+}
+
+#[test]
+fn abi_md_and_readme_document_v3_profile() {
+    for name in abi_v3_function_exports() {
+        let call = format!("{name}(");
+        assert!(
+            ABI_MD.contains(&call),
+            "ABI.md must document v3 export `{name}` with its signature"
+        );
+    }
+    for needle in [
+        "172",
+        "175",
+        "0x1ffe",
+        "0x1000",
+        "CAP_ARENA_HANDOFF",
+        "KNOWN_CAPABILITIES",
+        "abi-v3",
+        "dist-v3",
+        "air_arena_handoff_abi_version",
+        "air_arena_segment_count",
+        "air_arena_segment_desc",
+        "air_arena_segment_ptr",
+        "air_arena_segment_validate",
+        "air_arena_segment_release",
+        "air_arena_segment_epoch",
+        "SegmentDesc",
+        "SegmentError",
+        "STYLE_ROWS",
+        "STYLE_UST1",
+        "LAYOUT_ROWS",
+        "LAYOUT_LINES",
+        "LAYOUT_GLYPHS",
+        "LAYOUT_TEXT_OUT",
+        "FONT_ADVANCES",
+        "LAYOUT_STICKY",
+        "LAYOUT_PSEUDO",
+        "LAYOUT_CLIP_WORDS",
+        "LAYOUT_TREE_LINKS",
+        "LAYOUT_CHILDREN",
+        "INVALID_ID",
+        "KIND_MISMATCH",
+        "LEN_MISMATCH",
+        "MISALIGNED",
+        "STALE_GENERATION",
+        "STALE_EPOCH",
+        "TABLE_FULL_OR_OOM",
+        "INVALID_OWNER",
+        "INVALID_ARGUMENT",
+        "UNSUPPORTED",
+    ] {
+        assert!(ABI_MD.contains(needle), "ABI.md must document v3 token {needle}");
+    }
+    for needle in ["abi-v3", "dist-v3", "172", "175", "0x1ffe"] {
+        assert!(README_MD.contains(needle), "README.md must mention v3 token {needle}");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Core ABI v3 live linkage (Cargo feature `abi-v3`, implies `abi-v2`).
+// ---------------------------------------------------------------------------
+
+#[cfg(feature = "abi-v3")]
+mod abi_v3_linked {
+    use super::*;
+
+    #[test]
+    fn abi_v3_core_exports_report_version_three_and_capabilities_0x1ffe() {
+        assert_eq!(ABI_VERSION, 3);
+        assert_eq!(air_core_abi_version(), 3);
+        assert_eq!(air_core_capabilities(), 0x1ffe);
+        assert_eq!(LINKED_CAPABILITIES, 0x1ffe);
+        assert_eq!(KNOWN_CAPABILITIES, 0x1ffe);
+        assert_eq!(LINKED_CAPABILITIES, KNOWN_CAPABILITIES);
+        assert_eq!(LINKED_CAPABILITIES, ABI_V3_KNOWN_CAPABILITIES);
+        assert_eq!(LINKED_CAPABILITIES & CAP_RESERVED_BIT0, 0, "bit 0 is reserved");
+        assert_eq!(LINKED_CAPABILITIES & !KNOWN_CAPABILITIES, 0);
+        assert_eq!(KNOWN_CAPABILITIES.count_ones(), 12);
+        assert_eq!(CAP_ARENA_HANDOFF, ABI_V3_CAP_ARENA_HANDOFF);
+        assert_eq!(CAP_ARENA_HANDOFF, 0x1000);
+        assert_eq!(CAP_TEXT, ABI_V2_CAP_TEXT);
+        assert_eq!(CAP_HIT_TEST, ABI_V2_CAP_HIT_TEST);
+        assert_eq!(CAP_SVG, ABI_V2_CAP_SVG);
+        assert_eq!(CAP_ANIM, ABI_V2_CAP_ANIM);
+        assert_eq!(CAP_RENDER_EXT, ABI_V2_CAP_RENDER_EXT);
+        assert_eq!(
+            NAMESPACE_CAPABILITIES,
+            CAP_LAYOUT | CAP_STYLE | CAP_RENDER_PLAN | CAP_FONT | CAP_HIT_TEST | CAP_SVG | CAP_ANIM
+        );
+        assert_eq!(NAMESPACE_CAPABILITIES, 0x71e);
+        assert_eq!(NAMESPACE_CAPABILITIES.count_ones(), 7);
+        assert_eq!(
+            NAMESPACE_CAPABILITIES & CAP_ARENA_HANDOFF,
+            0,
+            "arena handoff is a feature bit, not a namespace bit"
+        );
+        assert_eq!(
+            LINKED_CAPABILITIES,
+            CAP_LAYOUT
+                | CAP_STYLE
+                | CAP_RENDER_PLAN
+                | CAP_FONT
+                | CAP_SHARED_MEMORY
+                | CAP_ZERO_COPY_ARENA
+                | CAP_TEXT
+                | CAP_HIT_TEST
+                | CAP_SVG
+                | CAP_ANIM
+                | CAP_RENDER_EXT
+                | CAP_ARENA_HANDOFF
+        );
+    }
+
+    #[test]
+    fn abi_v3_namespace_tables_match_linked_kernels_and_union_is_172() {
+        let set = |names: &[&'static str]| names.iter().copied().collect::<BTreeSet<_>>();
+        assert_eq!(set(layout::EXPORT_NAMES), set(&layout::core_embed::EXPORTS));
+        assert_eq!(
+            set(style::EXPORT_NAMES),
+            set(&style::core_embed::ABI_FUNCTION_EXPORTS)
+        );
+        assert_eq!(
+            set(render_plan::EXPORT_NAMES),
+            set(&render_plan::core_embed::EXPORT_FUNCTION_NAMES)
+        );
+        assert_eq!(set(font::EXPORT_NAMES), set(&font::core_embed::EXPORTS));
+        assert_eq!(
+            set(hit::EXPORT_NAMES),
+            set(&hit::core_embed::EXPORT_FUNCTION_NAMES)
+        );
+        assert_eq!(
+            set(svg::EXPORT_NAMES),
+            set(&svg::core_embed::EXPORT_FUNCTION_NAMES)
+        );
+        assert_eq!(
+            set(anim::EXPORT_NAMES),
+            set(&anim::core_embed::EXPORT_FUNCTION_NAMES)
+        );
+        assert_eq!(set(&arena_handoff::EXPORT_NAMES), set(&ABI_V3_ADDED_ARENA_EXPORTS));
+
+        assert_eq!(layout::EXPORT_NAMES.len(), 44);
+        assert_eq!(style::EXPORT_NAMES.len(), 17);
+        assert_eq!(render_plan::EXPORT_NAMES.len(), 55);
+        assert_eq!(font::EXPORT_NAMES.len(), 15);
+        assert_eq!(hit::EXPORT_NAMES.len(), 11);
+        assert_eq!(svg::EXPORT_NAMES.len(), 9);
+        assert_eq!(anim::EXPORT_NAMES.len(), 12);
+        assert_eq!(arena_handoff::EXPORT_NAMES.len(), 7);
+        assert_eq!(layout::core_embed::EXPORTS.len(), 44);
+        assert_eq!(style::core_embed::ABI_FUNCTION_EXPORTS.len(), 17);
+        assert_eq!(render_plan::core_embed::EXPORT_FUNCTION_NAMES.len(), 55);
+        assert_eq!(font::core_embed::EXPORTS.len(), 15);
+        assert_eq!(hit::core_embed::EXPORT_FUNCTION_NAMES.len(), 11);
+        assert_eq!(svg::core_embed::EXPORT_FUNCTION_NAMES.len(), 9);
+        assert_eq!(anim::core_embed::EXPORT_FUNCTION_NAMES.len(), 12);
+
+        let mut union: Vec<&'static str> = Vec::with_capacity(ABI_V3_EXPECTED_FUNCTION_EXPORTS);
+        union.extend_from_slice(&CORE_EXPORT_NAMES);
+        union.extend_from_slice(layout::EXPORT_NAMES);
+        union.extend_from_slice(style::EXPORT_NAMES);
+        union.extend_from_slice(render_plan::EXPORT_NAMES);
+        union.extend_from_slice(font::EXPORT_NAMES);
+        union.extend_from_slice(hit::EXPORT_NAMES);
+        union.extend_from_slice(svg::EXPORT_NAMES);
+        union.extend_from_slice(anim::EXPORT_NAMES);
+        union.extend_from_slice(&arena_handoff::EXPORT_NAMES);
+        assert_eq!(union.len(), ABI_V3_EXPECTED_FUNCTION_EXPORTS);
+        let unique: BTreeSet<&str> = union.iter().copied().collect();
+        assert_eq!(unique.len(), ABI_V3_EXPECTED_FUNCTION_EXPORTS);
+        assert_eq!(set(&union), set(&abi_v3_function_exports()));
+
+        for name in &arena_handoff::EXPORT_NAMES {
+            assert!(name.starts_with("air_arena_"), "arena export {name} prefix");
+        }
+        assert_eq!(arena_handoff::HANDOFF_ABI_VERSION, 1);
+    }
+
+    #[test]
+    fn abi_v3_namespace_init_force_link_and_live_exports() {
+        assert_eq!(layout::force_link(), layout::EXPORT_NAMES.len());
+        assert_eq!(layout::force_link(), 44);
+        assert_eq!(layout::init(), layout::core_embed::V2_ABI_VERSION);
+        assert_eq!(layout::init(), 2);
+
+        style::force_link();
+        style::force_link();
+        style::init();
+        style::init();
+        assert_eq!(style::core_embed::abi_version(), 1);
+
+        assert_eq!(render_plan::init(), 0);
+        assert_eq!(render_plan::init(), 0);
+        let render_symbols = render_plan::core_embed::export_symbols();
+        assert_eq!(render_symbols.len(), 55);
+        let render_addresses: BTreeSet<usize> =
+            render_symbols.iter().map(|s| s.address).collect();
+        assert_eq!(render_addresses.len(), 55, "render exports must be distinct");
+        assert!(render_addresses.iter().all(|&address| address != 0));
+
+        font::init();
+        font::init();
+
+        assert_eq!(hit::init(), 0);
+        assert_eq!(hit::init(), 0);
+        let hit_symbols = hit::core_embed::export_symbols();
+        assert_eq!(hit_symbols.len(), 11);
+        svg::init();
+        svg::init();
+        assert_eq!(anim::init(), 0);
+        assert_eq!(anim::init(), 0);
+        let anim_symbols = anim::core_embed::export_symbols();
+        assert_eq!(anim_symbols.len(), 12);
+
+        assert_eq!(arena_handoff::force_link(), 7);
+        arena_handoff::force_link();
+        arena_handoff::init();
+        arena_handoff::init();
+
+        assert_eq!(air_core_abi_version(), 3);
+        assert_eq!(air_core_capabilities(), 0x1ffe);
+
+        // Namespace ABI versions through the linked exports.
+        assert_eq!(layout::core_embed::abi_version(), 2);
+        assert_eq!(style::core_embed::abi_version(), 1);
+        assert_eq!(render_plan::core_embed::ABI_VERSION, 3);
+        assert_eq!(audit_hit_kernel::wasm_abi::air_hit_abi_version(), 1);
+        assert_eq!(audit_svg_kernel::wasm_abi::air_svg_abi_version(), 1);
+        assert_eq!(audit_anim_kernel::wasm_abi::air_anim_abi_version(), 1);
+        assert_eq!(arena_handoff::air_arena_handoff_abi_version(), 1);
+    }
+
+    #[test]
+    fn abi_v3_arena_exports_live_smoke_and_publish_roundtrip() {
+        use audit_core::arena::handoff::{self, KIND_STYLE_ROWS, KIND_STYLE_UST1, OWNER_NS_STYLE};
+        use audit_core::arena::ArenaSlot;
+
+        handoff::reset_thread_for_test();
+
+        assert_eq!(arena_handoff::air_arena_handoff_abi_version(), 1);
+        assert_eq!(arena_handoff::air_arena_segment_count(), 0);
+        assert_eq!(arena_handoff::air_arena_segment_epoch(), 0);
+
+        let mut out = [0u32; 8];
+        assert_eq!(arena_handoff::air_arena_segment_desc(0, out.as_mut_ptr()), 1);
+        assert_eq!(out, [0u32; 8], "invalid id must not write the descriptor buffer");
+        assert_eq!(arena_handoff::air_arena_segment_validate(1, 1, 0, 4), 1);
+        assert_eq!(arena_handoff::air_arena_segment_release(0), 1);
+        assert_eq!(arena_handoff::air_arena_segment_release(1), 1);
+        assert!(arena_handoff::air_arena_segment_ptr(1).is_null());
+        assert_eq!(
+            arena_handoff::air_arena_segment_desc(1, std::ptr::null_mut()),
+            9
+        );
+        let mut raw = [0u8; 40];
+        let misaligned = unsafe { raw.as_mut_ptr().add(1) } as *mut u32;
+        assert_eq!(arena_handoff::air_arena_segment_desc(1, misaligned), 4);
+
+        // Publish a 2-row STYLE_ROWS segment directly through the Rust
+        // registry API and read it back through the 7 core exports.
+        let rows = [[0u32; 128], [0u32; 128]];
+        let row_ptr = rows.as_ptr() as *const u8;
+        let row_len = (rows.len() * 512) as u32;
+        let id = handoff::publish(
+            ArenaSlot::Style,
+            OWNER_NS_STYLE,
+            7,
+            1,
+            KIND_STYLE_ROWS,
+            row_ptr,
+            row_len,
+            4,
+        )
+        .expect("publish STYLE_ROWS segment");
+        assert_eq!(id, 1);
+        assert_eq!(arena_handoff::air_arena_segment_count(), 1);
+        assert_eq!(arena_handoff::air_arena_segment_epoch(), 1);
+
+        let mut desc = [0u32; 8];
+        assert_eq!(arena_handoff::air_arena_segment_desc(id, desc.as_mut_ptr()), 0);
+        assert_eq!(
+            desc,
+            [
+                id,
+                KIND_STYLE_ROWS,
+                ArenaSlot::Style.index() as u32,
+                7,
+                1,
+                row_ptr as usize as u32,
+                row_len,
+                4,
+            ]
+        );
+        assert_eq!(arena_handoff::air_arena_segment_ptr(id), row_ptr);
+        assert_eq!(
+            arena_handoff::air_arena_segment_validate(id, KIND_STYLE_ROWS, row_len, 4),
+            0
+        );
+        assert_eq!(arena_handoff::air_arena_segment_validate(id, 2, row_len, 4), 2);
+        assert_eq!(
+            arena_handoff::air_arena_segment_validate(id, KIND_STYLE_ROWS, row_len + 4, 4),
+            3
+        );
+        assert_eq!(
+            arena_handoff::air_arena_segment_validate(id, KIND_STYLE_ROWS, row_len, 8),
+            4
+        );
+
+        // Empty segment (null pointer, zero length) of another kind for the
+        // same owner stays live alongside the rows segment.
+        let empty_id = handoff::publish(
+            ArenaSlot::Style,
+            OWNER_NS_STYLE,
+            7,
+            1,
+            KIND_STYLE_UST1,
+            std::ptr::null(),
+            0,
+            4,
+        )
+        .expect("publish empty segment");
+        assert_eq!(empty_id, 2);
+        assert_eq!(arena_handoff::air_arena_segment_count(), 2);
+        assert!(arena_handoff::air_arena_segment_ptr(empty_id).is_null());
+        assert_eq!(
+            arena_handoff::air_arena_segment_validate(empty_id, KIND_STYLE_UST1, 0, 4),
+            0
+        );
+        assert_eq!(
+            arena_handoff::air_arena_segment_desc(empty_id, desc.as_mut_ptr()),
+            0
+        );
+        assert_eq!(
+            desc,
+            [
+                empty_id,
+                KIND_STYLE_UST1,
+                ArenaSlot::Style.index() as u32,
+                7,
+                1,
+                0,
+                0,
+                4,
+            ]
+        );
+
+        // Release is single-use: the id is gone afterwards.
+        assert_eq!(arena_handoff::air_arena_segment_release(id), 0);
+        assert_eq!(arena_handoff::air_arena_segment_count(), 1);
+        assert_eq!(arena_handoff::air_arena_segment_desc(id, desc.as_mut_ptr()), 1);
+        assert!(arena_handoff::air_arena_segment_ptr(id).is_null());
+        assert_eq!(arena_handoff::air_arena_segment_release(id), 1);
+        assert_eq!(
+            arena_handoff::air_arena_segment_validate(id, KIND_STYLE_ROWS, row_len, 4),
+            1
+        );
+
+        // A newer owner generation retires the older live segment as stale.
+        let id3 = handoff::publish(
+            ArenaSlot::Style,
+            OWNER_NS_STYLE,
+            7,
+            2,
+            KIND_STYLE_ROWS,
+            row_ptr,
+            row_len,
+            4,
+        )
+        .expect("publish generation 2");
+        assert_eq!(id3, 3);
+        assert_eq!(
+            arena_handoff::air_arena_segment_desc(empty_id, desc.as_mut_ptr()),
+            5
+        );
+        assert!(arena_handoff::air_arena_segment_ptr(empty_id).is_null());
+        assert_eq!(
+            arena_handoff::air_arena_segment_validate(empty_id, KIND_STYLE_UST1, 0, 4),
+            5
+        );
+        assert_eq!(arena_handoff::air_arena_segment_release(empty_id), 5);
+        assert_eq!(arena_handoff::air_arena_segment_count(), 1);
+        assert_eq!(arena_handoff::air_arena_segment_desc(id3, desc.as_mut_ptr()), 0);
+        assert_eq!(arena_handoff::air_arena_segment_release(id3), 0);
+        assert_eq!(arena_handoff::air_arena_segment_count(), 0);
+        assert_eq!(arena_handoff::air_arena_segment_epoch(), 5);
     }
 }

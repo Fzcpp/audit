@@ -242,6 +242,64 @@ export const EXPECTED_FUNCTION_EXPORTS_V2 = Object.freeze([
   ...ANIM_FUNCTION_EXPORTS,
 ]);
 
+// ---------------------------------------------------------------------------
+// Core ABI v3 expected surface (M251). v3 keeps every v2 export verbatim and
+// is strictly additive: 16 handoff exports (7 `air_arena_*` registry exports
+// in the core, 4 layout consumers/producers, 2 style producers, 3 render-plan
+// consumers) -> 172 function exports = core 2 + arena 7 + layout 44 + style
+// 17 + render 55 + font 15 + hit 11 + svg 9 + anim 12; plus memory /
+// __data_end / __heap_base = 175 exports. Capability mask 0x1ffe (bits
+// 1..12): bit 12 CAP_ARENA_HANDOFF 0x1000. NAMESPACE_CAPABILITIES stays
+// 0x71e (CAP_ARENA_HANDOFF is a feature bit, not a namespace bit).
+// ---------------------------------------------------------------------------
+export const CAP_ARENA_HANDOFF = 0x1000;
+export const KNOWN_CAPABILITIES_V3 = 0x1ffe;
+export const EXPECTED_CAPABILITIES_V3 = KNOWN_CAPABILITIES_V3;
+export const EXPECTED_ABI_VERSION_V3 = 3;
+
+export const ARENA_FUNCTION_EXPORTS = Object.freeze([
+  'air_arena_handoff_abi_version',
+  'air_arena_segment_count',
+  'air_arena_segment_desc',
+  'air_arena_segment_ptr',
+  'air_arena_segment_validate',
+  'air_arena_segment_release',
+  'air_arena_segment_epoch',
+]);
+
+export const LAYOUT_FUNCTION_EXPORTS_V3 = Object.freeze([
+  ...LAYOUT_FUNCTION_EXPORTS_V2,
+  'air_layout_publish_segments',
+  'air_layout_segment_id',
+  'air_layout_set_side_tables_ust1_from_segment',
+  'air_layout_set_tree_from_segments',
+].sort());
+
+export const STYLE_FUNCTION_EXPORTS_V3 = Object.freeze([
+  ...STYLE_FUNCTION_EXPORTS,
+  'air_style_publish_segments',
+  'air_style_segment_id',
+].sort());
+
+export const RENDER_FUNCTION_EXPORTS_V3 = Object.freeze([
+  ...RENDER_FUNCTION_EXPORTS_V2,
+  'air_render_set_side_tables_from_segment',
+  'air_render_set_styles_from_segment',
+  'air_render_set_tree_from_segments',
+].sort());
+
+export const EXPECTED_FUNCTION_EXPORTS_V3 = Object.freeze([
+  ...CORE_FUNCTION_EXPORTS,
+  ...ARENA_FUNCTION_EXPORTS,
+  ...LAYOUT_FUNCTION_EXPORTS_V3,
+  ...STYLE_FUNCTION_EXPORTS_V3,
+  ...RENDER_FUNCTION_EXPORTS_V3,
+  ...FONT_FUNCTION_EXPORTS,
+  ...HIT_FUNCTION_EXPORTS,
+  ...SVG_FUNCTION_EXPORTS,
+  ...ANIM_FUNCTION_EXPORTS,
+]);
+
 export const ABI_PROFILES = Object.freeze({
   1: Object.freeze({
     abi: 1,
@@ -261,12 +319,21 @@ export const ABI_PROFILES = Object.freeze({
     functionCount: EXPECTED_FUNCTION_EXPORTS_V2.length,
     exportCount: EXPECTED_FUNCTION_EXPORTS_V2.length + REQUIRED_LINKER_EXPORTS.length,
   }),
+  3: Object.freeze({
+    abi: 3,
+    abiVersion: EXPECTED_ABI_VERSION_V3,
+    capabilities: EXPECTED_CAPABILITIES_V3,
+    knownCapabilities: KNOWN_CAPABILITIES_V3,
+    functionExports: EXPECTED_FUNCTION_EXPORTS_V3,
+    functionCount: EXPECTED_FUNCTION_EXPORTS_V3.length,
+    exportCount: EXPECTED_FUNCTION_EXPORTS_V3.length + REQUIRED_LINKER_EXPORTS.length,
+  }),
 });
 
 export function resolveAbiProfile(abi) {
   const key = abi === undefined || abi === null ? 1 : abi;
-  if (key !== 1 && key !== 2) {
-    throw new Error(`unsupported core ABI profile ${String(abi)} (expected 1 or 2)`);
+  if (key !== 1 && key !== 2 && key !== 3) {
+    throw new Error(`unsupported core ABI profile ${String(abi)} (expected 1, 2 or 3)`);
   }
   return ABI_PROFILES[key];
 }
@@ -481,6 +548,7 @@ export function verifyCoreWasm(input, options = {}) {
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_DIST_V1 = path.resolve(HERE, '..', 'dist', 'audit_core.wasm');
 const DEFAULT_DIST_V2 = path.resolve(HERE, '..', 'dist-v2', 'audit_core.wasm');
+const DEFAULT_DIST_V3 = path.resolve(HERE, '..', 'dist-v3', 'audit_core.wasm');
 export const DEFAULT_DIST = DEFAULT_DIST_V1;
 
 export function parseVerifyArgs(argv) {
@@ -493,8 +561,8 @@ export function parseVerifyArgs(argv) {
       if (abiExplicit) throw new Error('--abi 重复指定');
       abiExplicit = true;
       const value = arg === '--abi' ? argv[++i] : arg.slice('--abi='.length);
-      if (value !== '1' && value !== '2') {
-        throw new Error(`--abi 必须是 1 或 2，收到：${String(value)}`);
+      if (value !== '1' && value !== '2' && value !== '3') {
+        throw new Error(`--abi 必须是 1、2 或 3，收到：${String(value)}`);
       }
       args.abi = Number(value);
       continue;
@@ -503,7 +571,9 @@ export function parseVerifyArgs(argv) {
     if (args.input !== null) throw new Error(`位置参数只能指定一个 wasm 输入：${arg}`);
     args.input = arg;
   }
-  if (args.input === null) args.input = args.abi === 2 ? DEFAULT_DIST_V2 : DEFAULT_DIST_V1;
+  if (args.input === null) {
+    args.input = args.abi === 3 ? DEFAULT_DIST_V3 : args.abi === 2 ? DEFAULT_DIST_V2 : DEFAULT_DIST_V1;
+  }
   return args;
 }
 
@@ -511,7 +581,7 @@ if (process.argv[1] && pathToFileURL(path.resolve(process.argv[1])).href === imp
   try {
     const args = parseVerifyArgs(process.argv.slice(2));
     if (args.help) {
-      console.log('Usage: node crates/audit-core/scripts/verify-wasm.mjs [--abi 1|2] [<core.wasm>]');
+      console.log('Usage: node crates/audit-core/scripts/verify-wasm.mjs [--abi 1|2|3] [<core.wasm>]');
     } else {
       const target = path.resolve(args.input);
       const summary = verifyCoreWasm(readFileSync(target), { abi: args.abi });

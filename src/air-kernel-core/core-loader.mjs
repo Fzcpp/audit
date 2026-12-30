@@ -340,6 +340,108 @@ export const CORE_NAMESPACE_CAPABILITY_V2 = Object.freeze({
   anim: CORE_CAPABILITY_BITS_V2.ANIM,
 });
 
+// ---------------------------------------------------------------------------
+// Core ABI v3 export tables (M251). v3 is strictly additive over v2:
+//   172 function exports = core 2 + arena 7 (+7) + layout 44 (+4) + style
+//   17 (+2) + render 55 (+3) + font 15 + hit 11 + svg 9 + anim 12; plus the
+//   single `memory` export = 173 required; memory / __data_end / __heap_base
+//   = 175 total. Capability mask 0x1ffe (bits 1..12): bit 12 ARENA_HANDOFF
+//   0x1000 (a feature bit; the arena namespace routes through it).
+// ---------------------------------------------------------------------------
+export const CORE_WASM_RELATIVE_PATH_V3 = 'crates/audit-core/dist-v3/audit_core.wasm';
+export const CORE_ABI_VERSION_V3 = 3;
+
+export const CORE_ARENA_EXPORTS = Object.freeze([
+  'air_arena_handoff_abi_version',
+  'air_arena_segment_count',
+  'air_arena_segment_desc',
+  'air_arena_segment_ptr',
+  'air_arena_segment_validate',
+  'air_arena_segment_release',
+  'air_arena_segment_epoch',
+]);
+
+export const CORE_LAYOUT_EXPORTS_V3 = Object.freeze([
+  ...CORE_LAYOUT_EXPORTS_V2,
+  'air_layout_publish_segments',
+  'air_layout_segment_id',
+  'air_layout_set_side_tables_ust1_from_segment',
+  'air_layout_set_tree_from_segments',
+].sort());
+
+export const CORE_STYLE_EXPORTS_V3 = Object.freeze([
+  ...CORE_STYLE_EXPORTS,
+  'air_style_publish_segments',
+  'air_style_segment_id',
+].sort());
+
+export const CORE_RENDER_EXPORTS_V3 = Object.freeze([
+  ...CORE_RENDER_EXPORTS_V2,
+  'air_render_set_side_tables_from_segment',
+  'air_render_set_styles_from_segment',
+  'air_render_set_tree_from_segments',
+].sort());
+
+export const CORE_NAMESPACE_EXPORTS_V3 = Object.freeze({
+  layout: CORE_LAYOUT_EXPORTS_V3,
+  style: CORE_STYLE_EXPORTS_V3,
+  render: CORE_RENDER_EXPORTS_V3,
+  font: CORE_FONT_EXPORTS,
+  hit: CORE_HIT_EXPORTS,
+  svg: CORE_SVG_EXPORTS,
+  anim: CORE_ANIM_EXPORTS,
+  arena: CORE_ARENA_EXPORTS,
+});
+
+/** All 172 required v3 function exports. */
+export const CORE_FUNCTION_EXPORTS_V3 = Object.freeze([
+  ...CORE_CORE_EXPORTS,
+  ...CORE_ARENA_EXPORTS,
+  ...CORE_LAYOUT_EXPORTS_V3,
+  ...CORE_STYLE_EXPORTS_V3,
+  ...CORE_RENDER_EXPORTS_V3,
+  ...CORE_FONT_EXPORTS,
+  ...CORE_HIT_EXPORTS,
+  ...CORE_SVG_EXPORTS,
+  ...CORE_ANIM_EXPORTS,
+]);
+
+export const CORE_FUNCTION_EXPORT_COUNT_V3 = 172;
+
+/** The 172 v3 function exports plus the single required `memory` export (173). */
+export const CORE_REQUIRED_EXPORTS_V3 = Object.freeze([
+  ...CORE_FUNCTION_EXPORTS_V3,
+  CORE_MEMORY_EXPORT,
+]);
+
+export const CORE_CAPABILITY_BITS_V3 = Object.freeze({
+  RESERVED: 1 << 0,
+  LAYOUT: 1 << 1,
+  STYLE: 1 << 2,
+  RENDER: 1 << 3,
+  FONT: 1 << 4,
+  SHARED_MEMORY: 1 << 5,
+  ZERO_COPY_ARENA: 1 << 6,
+  TEXT: 0x80,
+  HIT_TEST: 0x100,
+  SVG: 0x200,
+  ANIM: 0x400,
+  RENDER_EXT: 0x800,
+  ARENA_HANDOFF: 0x1000,
+  KNOWN_MASK: 0x1ffe,
+});
+
+export const CORE_NAMESPACE_CAPABILITY_V3 = Object.freeze({
+  layout: CORE_CAPABILITY_BITS_V3.LAYOUT,
+  style: CORE_CAPABILITY_BITS_V3.STYLE,
+  render: CORE_CAPABILITY_BITS_V3.RENDER,
+  font: CORE_CAPABILITY_BITS_V3.FONT,
+  hit: CORE_CAPABILITY_BITS_V3.HIT_TEST,
+  svg: CORE_CAPABILITY_BITS_V3.SVG,
+  anim: CORE_CAPABILITY_BITS_V3.ANIM,
+  arena: CORE_CAPABILITY_BITS_V3.ARENA_HANDOFF,
+});
+
 export const CORE_LOADER_ERROR = Object.freeze({
   INVALID_OPTIONS: 'CORE_LOADER_INVALID_OPTIONS',
   INVALID_WASM_SOURCE: 'CORE_LOADER_INVALID_WASM_SOURCE',
@@ -381,14 +483,24 @@ export const CORE_ABI_PROFILES = Object.freeze({
     namespaceExports: CORE_NAMESPACE_EXPORTS_V2,
     wasmRelativePath: CORE_WASM_RELATIVE_PATH_V2,
   }),
+  3: Object.freeze({
+    abi: 3,
+    abiVersion: CORE_ABI_VERSION_V3,
+    functionExports: CORE_FUNCTION_EXPORTS_V3,
+    functionExportCount: CORE_FUNCTION_EXPORT_COUNT_V3,
+    requiredExports: CORE_REQUIRED_EXPORTS_V3,
+    capabilityBits: CORE_CAPABILITY_BITS_V3,
+    namespaceExports: CORE_NAMESPACE_EXPORTS_V3,
+    wasmRelativePath: CORE_WASM_RELATIVE_PATH_V3,
+  }),
 });
 
 export function resolveCoreAbiProfile(abi) {
   const key = abi === undefined || abi === null ? 1 : abi;
-  if (key !== 1 && key !== 2) {
+  if (key !== 1 && key !== 2 && key !== 3) {
     fail(
       CORE_LOADER_ERROR.INVALID_OPTIONS,
-      `core-loader: unsupported core ABI profile ${describeValue(abi)} (expected 1 or 2)`,
+      `core-loader: unsupported core ABI profile ${describeValue(abi)} (expected 1, 2 or 3)`,
     );
   }
   return CORE_ABI_PROFILES[key];
@@ -487,10 +599,10 @@ function assertOptions(options) {
       `core-loader: options.instantiate must be a function, got ${describeValue(options.instantiate)}`,
     );
   }
-  if (options.abi !== undefined && options.abi !== 1 && options.abi !== 2) {
+  if (options.abi !== undefined && options.abi !== 1 && options.abi !== 2 && options.abi !== 3) {
     fail(
       CORE_LOADER_ERROR.INVALID_OPTIONS,
-      `core-loader: options.abi must be 1 or 2, got ${describeValue(options.abi)}`,
+      `core-loader: options.abi must be 1, 2 or 3, got ${describeValue(options.abi)}`,
     );
   }
   return options;
@@ -566,6 +678,7 @@ function looksLikeCoreExports(value) {
       || 'air_hit_session_new' in value
       || 'air_svg_session_new' in value
       || 'air_anim_session_new' in value
+      || 'air_arena_handoff_abi_version' in value
       || 'fs_parse_face' in value;
   } catch {
     return false;
@@ -976,8 +1089,8 @@ function validateModuleMetadataInternal(module, WA, profile = CORE_ABI_PROFILES[
  * instantiation and `validateCoreExports`.
  *
  * Options: `abi` selects the profile (1 default: 109 functions; 2: 156
- * functions). Returns the validated module for chaining; throws
- * `CoreLoaderError` (`MISSING_EXPORT`, `INVALID_EXPORT_TYPE`,
+ * functions; 3: 172 functions). Returns the validated module for chaining;
+ * throws `CoreLoaderError` (`MISSING_EXPORT`, `INVALID_EXPORT_TYPE`,
  * `MISSING_MEMORY`, `MULTIPLE_MEMORIES`, `INVALID_MODULE`).
  */
 export function validateCoreModule(module, options = {}) {
@@ -1029,8 +1142,8 @@ function isMemoryLike(value) {
  * Validate an `air_core_capabilities()` u32 bitmask. Mirrors the capability
  * router contract: must be a uint32 integer, bit 0 (reserved) must be 0 and
  * no bits outside the profile's known mask may be set. `options.abi`
- * selects the profile (1 default: 0x7e; 2: 0xffe). Returns the normalized
- * unsigned mask.
+ * selects the profile (1 default: 0x7e; 2: 0xffe; 3: 0x1ffe). Returns the
+ * normalized unsigned mask.
  */
 export function validateCoreCapabilities(value, options = {}) {
   const opts = assertOptions(options);
@@ -1100,7 +1213,8 @@ function callCoreExport(exportsObj, name) {
  * `air_core_capabilities()` bitmask under that profile's known mask.
  *
  * Options: `abi` selects the profile (1 default: 109 functions / abi 1 /
- * caps 0x7e; 2: 156 functions / abi 2 / caps 0xffe).
+ * caps 0x7e; 2: 156 functions / abi 2 / caps 0xffe; 3: 172 functions /
+ * abi 3 / caps 0x1ffe).
  *
  * Returns `{ exports, memory, capabilities }`; throws `CoreLoaderError`.
  */

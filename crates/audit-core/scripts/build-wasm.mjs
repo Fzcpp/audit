@@ -18,10 +18,12 @@ const MANIFEST = path.join(CRATE_DIR, 'Cargo.toml');
 const DEFAULT_TARGET_DIR = path.join(CRATE_DIR, 'target');
 const WASM_REL = path.join('wasm32-unknown-unknown', 'release', 'audit_core.wasm');
 const ABI_V2_CARGO_FEATURE = 'abi-v2';
+const ABI_V3_CARGO_FEATURE = 'abi-v3';
 
 export const DEFAULT_OUT_DIRS = Object.freeze({
   1: path.join(CRATE_DIR, 'dist'),
   2: path.join(CRATE_DIR, 'dist-v2'),
+  3: path.join(CRATE_DIR, 'dist-v3'),
 });
 
 export function parseBuildArgs(argv) {
@@ -51,8 +53,8 @@ export function parseBuildArgs(argv) {
       if (abiExplicit) throw new Error('--abi 重复指定');
       abiExplicit = true;
       const value = arg === '--abi' ? argv[++i] : arg.slice('--abi='.length);
-      if (value !== '1' && value !== '2') {
-        throw new Error(`--abi 必须是 1 或 2，收到：${String(value)}`);
+      if (value !== '1' && value !== '2' && value !== '3') {
+        throw new Error(`--abi 必须是 1、2 或 3，收到：${String(value)}`);
       }
       args.abi = Number(value);
       continue;
@@ -77,7 +79,7 @@ export function parseBuildArgs(argv) {
 }
 
 export function buildCargoArgs({ abi = 1, manifestPath = MANIFEST } = {}) {
-  if (abi !== 1 && abi !== 2) throw new Error(`unsupported core ABI profile ${String(abi)}`);
+  if (abi !== 1 && abi !== 2 && abi !== 3) throw new Error(`unsupported core ABI profile ${String(abi)}`);
   const args = [
     'build',
     '--release',
@@ -89,6 +91,7 @@ export function buildCargoArgs({ abi = 1, manifestPath = MANIFEST } = {}) {
     manifestPath,
   ];
   if (abi === 2) args.push('--features', ABI_V2_CARGO_FEATURE);
+  else if (abi === 3) args.push('--features', ABI_V3_CARGO_FEATURE);
   return args;
 }
 
@@ -178,7 +181,7 @@ function verifyOnly(outDir, abi) {
 export function main(argv = process.argv.slice(2)) {
   const args = parseBuildArgs(argv);
   if (args.help) {
-    console.log('Usage: node crates/audit-core/scripts/build-wasm.mjs [--abi 1|2] [--out-dir <dir>] [--deterministic | --verify-only]');
+    console.log('Usage: node crates/audit-core/scripts/build-wasm.mjs [--abi 1|2|3] [--out-dir <dir>] [--deterministic | --verify-only]');
     return { mode: 'help' };
   }
   const target = distPath(args.outDir);

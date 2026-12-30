@@ -124,6 +124,33 @@ export const CORE_NAMESPACE_PREFIX_V2 = Object.freeze({
   anim: 'air_anim_',
 });
 
+// ---------------------------------------------------------------------------
+// Core ABI v3 capability profile (M251). Additive over v2: bit 12
+// CAP_ARENA_HANDOFF 0x1000 (`0x1ffe` known mask) gates the 7 `air_arena_*`
+// handoff registry exports as the `arena` namespace (prefix `air_arena_`).
+// ---------------------------------------------------------------------------
+export const CORE_CAP_V3 = Object.freeze({
+  ...CORE_CAP_V2,
+  ARENA_HANDOFF: 0x1000,
+});
+
+/** Every bit the v3 router profile understands (bits 1..12 = 0x1ffe). */
+export const CORE_KNOWN_MASK_V3 = 0x1ffe;
+
+/** Namespace -> capability bit that gates it under core ABI v3. */
+export const CORE_NAMESPACE_CAP_V3 = Object.freeze({
+  ...CORE_NAMESPACE_CAP_V2,
+  arena: CORE_CAP_V3.ARENA_HANDOFF,
+});
+
+export const CORE_NAMESPACES_V3 = Object.freeze(Object.keys(CORE_NAMESPACE_CAP_V3));
+
+/** Namespace -> wasm export prefix under core ABI v3. */
+export const CORE_NAMESPACE_PREFIX_V3 = Object.freeze({
+  ...CORE_NAMESPACE_PREFIX_V2,
+  arena: 'air_arena_',
+});
+
 export const CORE_CAPABILITY_PROFILES = Object.freeze({
   1: Object.freeze({
     abi: 1,
@@ -141,13 +168,21 @@ export const CORE_CAPABILITY_PROFILES = Object.freeze({
     namespaces: CORE_NAMESPACES_V2,
     namespacePrefix: CORE_NAMESPACE_PREFIX_V2,
   }),
+  3: Object.freeze({
+    abi: 3,
+    cap: CORE_CAP_V3,
+    knownMask: CORE_KNOWN_MASK_V3,
+    namespaceCap: CORE_NAMESPACE_CAP_V3,
+    namespaces: CORE_NAMESPACES_V3,
+    namespacePrefix: CORE_NAMESPACE_PREFIX_V3,
+  }),
 });
 
 export function resolveCapabilityProfile(abi) {
   const key = abi === undefined || abi === null ? 1 : abi;
-  if (key !== 1 && key !== 2) {
+  if (key !== 1 && key !== 2 && key !== 3) {
     throw new CapabilityRouterError(
-      `unsupported capability profile abi ${describeValue(abi)} (expected 1 or 2)`,
+      `unsupported capability profile abi ${describeValue(abi)} (expected 1, 2 or 3)`,
       CAPABILITY_ROUTER_ERROR.INVALID_OPTIONS,
       { abi },
     );
@@ -473,6 +508,7 @@ export function describeCapabilities(capabilities, options = {}) {
       svg: featureBit('SVG'),
       anim: featureBit('ANIM'),
       renderExt: featureBit('RENDER_EXT'),
+      arenaHandoff: featureBit('ARENA_HANDOFF'),
     }),
     sharedMemory: (mask & profile.cap.SHARED_MEMORY) !== 0,
     zeroCopyArena: (mask & profile.cap.ZERO_COPY_ARENA) !== 0,
@@ -567,8 +603,9 @@ function normalizeTables(value, label, profile = CORE_CAPABILITY_PROFILES[1]) {
  *   tests: `{ layout: 'core'|'legacy'|true|false, ... }`. `true`/`'core'`
  *   still requires the namespace bit (fail-closed); `false`/`'legacy'`
  *   always routes legacy. Unknown namespaces are rejected at construction.
- * @param {1|2} [options.abi] core ABI capability profile (default 1: known
- *   mask 0x7e, 4 namespaces; 2: known mask 0xffe, adds hit/svg/anim).
+ * @param {1|2|3} [options.abi] core ABI capability profile (default 1: known
+ *   mask 0x7e, 4 namespaces; 2: known mask 0xffe, adds hit/svg/anim; 3:
+ *   known mask 0x1ffe, adds arena via CAP_ARENA_HANDOFF 0x1000).
  */
 export function createCapabilityRouter(optionsInput) {
   const options = assertPlainOptions(optionsInput, 'createCapabilityRouter options');

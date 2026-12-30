@@ -33,10 +33,14 @@ import { fileURLToPath } from 'node:url';
 
 import {
   ABI_PROFILES,
+  CAP_ARENA_HANDOFF,
   EXPECTED_EXPORTS,
   EXPECTED_EXPORTS_V2,
+  EXPECTED_EXPORTS_V3,
   EXPECTED_EXPORT_COUNT,
   EXPECTED_EXPORT_COUNT_V2,
+  EXPECTED_EXPORT_COUNT_V3,
+  KNOWN_CAPABILITIES_V3,
   evaluateCoreGate,
   namespaceOf,
   resolveAbiProfile,
@@ -45,20 +49,28 @@ import { parseArgs as parseGateArgs } from '../../tools/air-core-gate/check-core
 import {
   ANIM_FUNCTION_EXPORTS,
   ABI_PROFILES as VERIFY_ABI_PROFILES,
+  ARENA_FUNCTION_EXPORTS,
   CAP_ANIM,
+  CAP_ARENA_HANDOFF as VERIFY_CAP_ARENA_HANDOFF,
   CAP_HIT_TEST,
   CAP_RENDER_EXT,
   CAP_SVG,
   CAP_TEXT,
   EXPECTED_ABI_VERSION,
   EXPECTED_ABI_VERSION_V2,
+  EXPECTED_ABI_VERSION_V3,
   EXPECTED_FUNCTION_EXPORTS,
   EXPECTED_FUNCTION_EXPORTS_V2,
+  EXPECTED_FUNCTION_EXPORTS_V3,
   HIT_FUNCTION_EXPORTS,
   KNOWN_CAPABILITIES,
   KNOWN_CAPABILITIES_V2,
+  KNOWN_CAPABILITIES_V3 as VERIFY_KNOWN_CAPABILITIES_V3,
   LAYOUT_FUNCTION_EXPORTS_V2,
+  LAYOUT_FUNCTION_EXPORTS_V3,
   RENDER_FUNCTION_EXPORTS_V2,
+  RENDER_FUNCTION_EXPORTS_V3,
+  STYLE_FUNCTION_EXPORTS_V3,
   SVG_FUNCTION_EXPORTS,
   resolveAbiProfile as resolveVerifyProfile,
   verifyCoreWasm,
@@ -70,16 +82,24 @@ import {
 import {
   CORE_ABI_PROFILES as LOADER_ABI_PROFILES,
   CORE_CAPABILITY_BITS_V2,
+  CORE_CAPABILITY_BITS_V3,
   CORE_FUNCTION_EXPORTS,
   CORE_FUNCTION_EXPORTS_V2,
+  CORE_FUNCTION_EXPORTS_V3,
+  CORE_NAMESPACE_EXPORTS_V3,
   CORE_REQUIRED_EXPORTS_V2,
+  CORE_REQUIRED_EXPORTS_V3,
   resolveCoreAbiProfile,
 } from '../../src/air-kernel-core/core-loader.mjs';
 import {
   CORE_CAP_V2,
+  CORE_CAP_V3,
   CORE_KNOWN_MASK_V2,
+  CORE_KNOWN_MASK_V3,
   CORE_NAMESPACE_CAP_V2,
+  CORE_NAMESPACE_CAP_V3,
   CORE_NAMESPACE_PREFIX_V2,
+  CORE_NAMESPACE_PREFIX_V3,
 } from '../../src/air-kernel-core/capability-router.mjs';
 import { buildWasm, signedConstReturnBody } from './fixtures.mjs';
 
@@ -145,6 +165,47 @@ function v2VerifyWasm(overrides = {}) {
   });
 }
 
+function v3PassingWasm(overrides = {}) {
+  const exports = (overrides.exports ?? EXPECTED_EXPORTS_V3).map((e) => ({ name: e.name, kind: e.kind }));
+  const funcs = exports.filter((e) => e.kind === 'function');
+  const abiVersion = overrides.abiVersion ?? 3;
+  const capabilities = overrides.capabilities ?? 0x1ffe;
+  return buildWasm({
+    exports,
+    globals: 2,
+    valueReturningExports: ['air_core_abi_version', 'air_core_capabilities'],
+    functionBodies: funcs.map((e) => {
+      if (e.name === 'air_core_abi_version') return signedConstReturnBody(abiVersion);
+      if (e.name === 'air_core_capabilities') return signedConstReturnBody(capabilities);
+      return [0x0b];
+    }),
+  });
+}
+
+// Synthetic 175-export module built from the verify-wasm v3 table (172
+// functions + host triple), used to exercise verify-wasm / build-wasm.
+function v3VerifyWasm(overrides = {}) {
+  const exports = (overrides.exports ?? [
+    ...EXPECTED_FUNCTION_EXPORTS_V3.map((name) => ({ name, kind: 'function' })),
+    { name: 'memory', kind: 'memory' },
+    { name: '__data_end', kind: 'global' },
+    { name: '__heap_base', kind: 'global' },
+  ]).map((e) => ({ name: e.name, kind: e.kind }));
+  const funcs = exports.filter((e) => e.kind === 'function');
+  const abiVersion = overrides.abiVersion ?? 3;
+  const capabilities = overrides.capabilities ?? 0x1ffe;
+  return buildWasm({
+    exports,
+    globals: 2,
+    valueReturningExports: ['air_core_abi_version', 'air_core_capabilities'],
+    functionBodies: funcs.map((e) => {
+      if (e.name === 'air_core_abi_version') return signedConstReturnBody(abiVersion);
+      if (e.name === 'air_core_capabilities') return signedConstReturnBody(capabilities);
+      return [0x0b];
+    }),
+  });
+}
+
 function readV1Dist() {
   assert.equal(fs.existsSync(V1_CORE_DIST), true, `committed v1 dist must exist: ${V1_CORE_DIST}`);
   return fs.readFileSync(V1_CORE_DIST);
@@ -184,8 +245,9 @@ test('M204/M234 v2 expected tables: core-gate 156+3=159, verify-wasm 156+3=159, 
   assert.equal(ABI_PROFILES[2].exportCount, 159);
   assert.equal(resolveAbiProfile(1), ABI_PROFILES[1]);
   assert.equal(resolveAbiProfile(2), ABI_PROFILES[2]);
+  assert.equal(resolveAbiProfile(3), ABI_PROFILES[3]);
   assert.equal(resolveAbiProfile(undefined), ABI_PROFILES[1]);
-  assert.throws(() => resolveAbiProfile(3), /abi/);
+  assert.throws(() => resolveAbiProfile(4), /abi/);
 
   // verify-wasm tables
   assert.equal(EXPECTED_ABI_VERSION, 1);
@@ -386,7 +448,10 @@ test('M204 verify-wasm CLI --abi selects v1/v2 profile', () => {
     assert.match(wrongProfile.stderr, /function export mismatch/);
     const wrongV1OnV2 = runNode(VERIFY_CLI, ['--abi', '1', v2Path]);
     assert.equal(wrongV1OnV2.status, 1);
-    const badAbi = runNode(VERIFY_CLI, ['--abi', '3', V1_CORE_DIST]);
+    const v3OnV1 = runNode(VERIFY_CLI, ['--abi', '3', V1_CORE_DIST]);
+    assert.equal(v3OnV1.status, 1);
+    assert.match(v3OnV1.stderr, /function export mismatch/);
+    const badAbi = runNode(VERIFY_CLI, ['--abi', '4', V1_CORE_DIST]);
     assert.equal(badAbi.status, 1);
     assert.match(badAbi.stderr, /--abi/);
     assert.ok(v1Dist.length > 0);
@@ -424,11 +489,11 @@ test('M204 build-wasm args: --abi 2 selects dist-v2, --features abi-v2 and defau
   assert.ok(featureIdx >= 0);
   assert.equal(v2Args[featureIdx + 1], 'abi-v2');
 
-  assert.throws(() => parseBuildArgs(['--abi', '3']), /--abi/);
+  assert.throws(() => parseBuildArgs(['--abi', '4']), /--abi/);
   assert.throws(() => parseBuildArgs(['--deterministic', '--verify-only']), /mutually exclusive/);
   assert.throws(() => parseBuildArgs(['--out-dir']), /--out-dir/);
   assert.throws(() => parseBuildArgs(['--bogus']), /未知/);
-  assert.throws(() => buildCargoArgs({ abi: 3 }), /ABI profile/);
+  assert.throws(() => buildCargoArgs({ abi: 4 }), /ABI profile/);
 });
 
 test('M204 build-wasm CLI --verify-only --abi/--out-dir verifies the right profile without cargo', () => {
@@ -571,13 +636,377 @@ test('M204 check-core CLI --abi 2: exit codes, report profile and parseArgs', ()
     assert.match(wrong.stdout, /FAIL exports-missing/);
 
     // Invalid --abi is a structural error (exit 2).
-    const bad = runNode(CHECK_CORE_CLI, [v2Path, '--abi', '3']);
+    const bad = runNode(CHECK_CORE_CLI, [v2Path, '--abi', '4']);
     assert.equal(bad.status, 2, bad.stderr);
   });
 
   assert.equal(parseGateArgs(['x.wasm']).abi, 1);
   assert.equal(parseGateArgs(['x.wasm', '--abi', '2']).abi, 2);
   assert.equal(parseGateArgs(['--abi=2', 'x.wasm']).abi, 2);
-  assert.throws(() => parseGateArgs(['x.wasm', '--abi', '3']), /--abi/);
+  assert.equal(parseGateArgs(['x.wasm', '--abi', '3']).abi, 3);
+  assert.equal(parseGateArgs(['--abi=3', 'x.wasm']).abi, 3);
+  assert.throws(() => parseGateArgs(['x.wasm', '--abi', '4']), /--abi/);
   assert.throws(() => parseGateArgs(['x.wasm', '--abi', '2', '--abi', '1']), /重复/);
+});
+
+// ---------------------------------------------------------------------------
+// Core ABI v3 (M251): 172 functions + 3 linker = 175 exports / abi 3 / caps
+// 0x1ffe (bit 12 CAP_ARENA_HANDOFF 0x1000); 16 additive handoff exports.
+// ---------------------------------------------------------------------------
+
+test('M251 v3 expected tables: core-gate 172+3=175, verify-wasm 172+3=175, caps 0x1ffe', () => {
+  assert.equal(EXPECTED_EXPORT_COUNT_V3, 175);
+  assert.equal(EXPECTED_EXPORTS_V3.length, 175);
+  assert.equal(new Set(EXPECTED_EXPORTS_V3.map((e) => e.name)).size, 175);
+  const counts = {};
+  for (const entry of EXPECTED_EXPORTS_V3) counts[entry.namespace] = (counts[entry.namespace] ?? 0) + 1;
+  assert.deepEqual(counts, {
+    anim: 12,
+    arena: 7,
+    core: 2,
+    font: 15,
+    hit: 11,
+    host: 3,
+    layout: 44,
+    render: 55,
+    style: 17,
+    svg: 9,
+  });
+  assert.equal(EXPECTED_EXPORTS_V3.filter((e) => e.kind === 'function').length, 172);
+  assert.deepEqual(
+    EXPECTED_EXPORTS_V3.filter((e) => e.kind !== 'function').map((e) => `${e.name}:${e.namespace}`),
+    ['memory:host', '__data_end:host', '__heap_base:host'],
+  );
+  assert.equal(CAP_ARENA_HANDOFF, 0x1000);
+  assert.equal(KNOWN_CAPABILITIES_V3, 0x1ffe);
+  assert.deepEqual(ABI_PROFILES[3].capabilities, 0x1ffe);
+  assert.deepEqual(ABI_PROFILES[3].knownCapabilities, 0x1ffe);
+  assert.equal(ABI_PROFILES[3].abiVersion, 3);
+  assert.equal(ABI_PROFILES[3].functionCount, 172);
+  assert.equal(ABI_PROFILES[3].exportCount, 175);
+
+  // verify-wasm tables
+  assert.equal(EXPECTED_ABI_VERSION_V3, 3);
+  assert.equal(VERIFY_KNOWN_CAPABILITIES_V3, 0x1ffe);
+  assert.equal(VERIFY_CAP_ARENA_HANDOFF, 0x1000);
+  assert.equal(EXPECTED_FUNCTION_EXPORTS_V3.length, 172);
+  assert.equal(LAYOUT_FUNCTION_EXPORTS_V3.length, 44);
+  assert.equal(STYLE_FUNCTION_EXPORTS_V3.length, 17);
+  assert.equal(RENDER_FUNCTION_EXPORTS_V3.length, 55);
+  assert.equal(ARENA_FUNCTION_EXPORTS.length, 7);
+  assert.equal(VERIFY_ABI_PROFILES[3].exportCount, 175);
+  assert.equal(VERIFY_ABI_PROFILES[3].functionCount, 172);
+  assert.equal(VERIFY_ABI_PROFILES[3].abiVersion, 3);
+  assert.equal(VERIFY_ABI_PROFILES[3].capabilities, 0x1ffe);
+  assert.equal(resolveVerifyProfile(3).abiVersion, 3);
+  assert.throws(() => resolveVerifyProfile(4), /ABI profile/);
+
+  // v3 is strictly additive over v2: 16 added names (7 arena + 4 layout +
+  // 2 style + 3 render), all prefix-classified.
+  const v2Names = new Set(EXPECTED_EXPORTS_V2.map((e) => e.name));
+  const v3Names = new Set(EXPECTED_EXPORTS_V3.map((e) => e.name));
+  for (const name of v2Names) assert.ok(v3Names.has(name), `v3 must keep v2 export ${name}`);
+  const added = [...v3Names].filter((name) => !v2Names.has(name)).sort();
+  assert.equal(added.length, 16);
+  assert.deepEqual(
+    added.filter((name) => name.startsWith('air_arena_')),
+    [
+      'air_arena_handoff_abi_version',
+      'air_arena_segment_count',
+      'air_arena_segment_desc',
+      'air_arena_segment_epoch',
+      'air_arena_segment_ptr',
+      'air_arena_segment_release',
+      'air_arena_segment_validate',
+    ],
+  );
+  for (const name of added) {
+    assert.ok(
+      name.startsWith('air_arena_')
+        || name.startsWith('air_layout_')
+        || name.startsWith('air_style_')
+        || name.startsWith('air_render_'),
+      `unexpected added export ${name}`,
+    );
+  }
+  const verifyV2Names = new Set(EXPECTED_FUNCTION_EXPORTS_V2);
+  const verifyAdded = EXPECTED_FUNCTION_EXPORTS_V3.filter((name) => !verifyV2Names.has(name)).sort();
+  assert.equal(verifyAdded.length, 16);
+  assert.deepEqual(verifyAdded.filter((name) => name.startsWith('air_style_')), [
+    'air_style_publish_segments',
+    'air_style_segment_id',
+  ]);
+  assert.deepEqual(verifyAdded.filter((name) => name.startsWith('air_layout_')), [
+    'air_layout_publish_segments',
+    'air_layout_segment_id',
+    'air_layout_set_side_tables_ust1_from_segment',
+    'air_layout_set_tree_from_segments',
+  ]);
+  assert.deepEqual(verifyAdded.filter((name) => name.startsWith('air_render_')), [
+    'air_render_set_side_tables_from_segment',
+    'air_render_set_styles_from_segment',
+    'air_render_set_tree_from_segments',
+  ]);
+});
+
+test('M251 cross-tool v3 expected tables agree (verify-wasm = core-gate = core-loader = router, 175-export v3 surface)', () => {
+  const sorted = (list) => [...list].sort();
+  const gateFn = (exports) => sorted(exports.filter((e) => e.kind === 'function').map((e) => e.name));
+  const gateHost = (exports) => sorted(exports.filter((e) => e.namespace === 'host').map((e) => e.name));
+
+  assert.deepEqual(gateFn(EXPECTED_EXPORTS_V3), sorted(CORE_FUNCTION_EXPORTS_V3));
+  assert.deepEqual(gateHost(EXPECTED_EXPORTS_V3), ['__data_end', '__heap_base', 'memory']);
+  assert.equal(CORE_FUNCTION_EXPORTS_V3.length, 172);
+  assert.equal(CORE_REQUIRED_EXPORTS_V3.length, 173);
+  assert.equal(CORE_REQUIRED_EXPORTS_V3[172], 'memory');
+  assert.deepEqual(sorted(EXPECTED_FUNCTION_EXPORTS_V3), sorted(CORE_FUNCTION_EXPORTS_V3));
+
+  for (const [ns, list] of Object.entries(CORE_NAMESPACE_EXPORTS_V3)) {
+    for (const name of list) assert.equal(namespaceOf(name), ns, `${name} namespace`);
+  }
+  const loaderNamespaceCounts = {};
+  for (const [ns, list] of Object.entries(LOADER_ABI_PROFILES[3].namespaceExports)) {
+    loaderNamespaceCounts[ns] = list.length;
+  }
+  assert.deepEqual(loaderNamespaceCounts, {
+    layout: 44,
+    style: 17,
+    render: 55,
+    font: 15,
+    hit: 11,
+    svg: 9,
+    anim: 12,
+    arena: 7,
+  });
+  assert.equal(LOADER_ABI_PROFILES[3].functionExportCount, 172);
+  assert.equal(LOADER_ABI_PROFILES[3].abiVersion, 3);
+  assert.equal(resolveCoreAbiProfile(3), LOADER_ABI_PROFILES[3]);
+
+  // Capability constants agree across loader, router and verify-wasm.
+  assert.equal(CORE_CAPABILITY_BITS_V3.KNOWN_MASK, 0x1ffe);
+  assert.equal(CORE_CAPABILITY_BITS_V3.ARENA_HANDOFF, 0x1000);
+  assert.equal(CORE_CAP_V3.ARENA_HANDOFF, CAP_ARENA_HANDOFF);
+  assert.equal(CORE_KNOWN_MASK_V3, 0x1ffe);
+  assert.equal(CORE_NAMESPACE_CAP_V3.arena, 0x1000);
+  assert.equal(CORE_NAMESPACE_PREFIX_V3.arena, 'air_arena_');
+  // v2 shapes keep no arena namespace/prefix.
+  assert.equal(CORE_NAMESPACE_CAP_V2.arena, undefined);
+  assert.equal(CORE_NAMESPACE_PREFIX_V2.arena, undefined);
+  assert.equal(CORE_CAP_V2.ARENA_HANDOFF, undefined);
+});
+
+test('M251 verifyCoreWasm v3 profile accepts a 175-export abi 3 / 0x1ffe module and rejects v1/v2 on v3', () => {
+  const v3Wasm = v3VerifyWasm();
+  const v3 = verifyCoreWasm(v3Wasm, { abi: 3 });
+  assert.equal(v3.abi, 3);
+  assert.equal(v3.exportCount, 175);
+  assert.equal(v3.functions.length, 172);
+  assert.equal(v3.abiVersion, 3);
+  assert.equal(v3.capabilities, 0x1ffe);
+  assert.deepEqual(v3.exports.slice(-3), ['memory:memory', '__data_end:global', '__heap_base:global']);
+
+  assert.throws(() => verifyCoreWasm(v3Wasm, { abi: 1 }), /function export mismatch: expected 109, got 172/);
+  assert.throws(() => verifyCoreWasm(v3Wasm, { abi: 2 }), /function export mismatch: expected 156, got 172/);
+
+  const v1Dist = readV1Dist();
+  assert.throws(() => verifyCoreWasm(v1Dist, { abi: 3 }), /function export mismatch: expected 172, got 109/);
+
+  const wrongAbi = v3VerifyWasm({ abiVersion: 2 });
+  assert.throws(() => verifyCoreWasm(wrongAbi, { abi: 3 }), /air_core_abi_version\(\)=2, expected 3/);
+  const wrongCaps = v3VerifyWasm({ capabilities: 0xffe });
+  assert.throws(() => verifyCoreWasm(wrongCaps, { abi: 3 }), /air_core_capabilities\(\)=4094, expected 8190/);
+});
+
+test('M251 verify-wasm CLI --abi 3 selects the v3 profile', () => {
+  withTempDir('m251-verify-cli-', (dir) => {
+    const v3Path = path.join(dir, 'audit_core.wasm');
+    fs.writeFileSync(v3Path, v3VerifyWasm());
+    const okV3 = runNode(VERIFY_CLI, ['--abi=3', v3Path]);
+    assert.equal(okV3.status, 0, okV3.stderr);
+    const v3Json = JSON.parse(okV3.stdout);
+    assert.equal(v3Json.abi, 3);
+    assert.equal(v3Json.exportCount, 175);
+    assert.equal(v3Json.abiVersion, 3);
+    assert.equal(v3Json.capabilities, 0x1ffe);
+
+    const wrongV2OnV3 = runNode(VERIFY_CLI, ['--abi', '2', v3Path]);
+    assert.equal(wrongV2OnV3.status, 1);
+    assert.match(wrongV2OnV3.stderr, /function export mismatch/);
+    const wrongV3OnV1 = runNode(VERIFY_CLI, ['--abi', '3', V1_CORE_DIST]);
+    assert.equal(wrongV3OnV1.status, 1);
+    assert.match(wrongV3OnV1.stderr, /function export mismatch/);
+    const badAbi = runNode(VERIFY_CLI, ['--abi', '4', v3Path]);
+    assert.equal(badAbi.status, 1);
+    assert.match(badAbi.stderr, /--abi/);
+  });
+});
+
+test('M251 build-wasm args: --abi 3 selects dist-v3 and --features abi-v3', () => {
+  const v3 = parseBuildArgs(['--abi', '3']);
+  assert.equal(v3.abi, 3);
+  assert.ok(v3.outDir.endsWith(path.join('crates', 'audit-core', 'dist-v3')));
+  const defaultV3 = parseBuildArgs(['--abi=3', '--deterministic']);
+  assert.equal(defaultV3.deterministic, true);
+  assert.ok(defaultV3.outDir.endsWith(path.join('crates', 'audit-core', 'dist-v3')));
+  const v1 = parseBuildArgs([]);
+  const v2 = parseBuildArgs(['--abi', '2']);
+  assert.notEqual(defaultV3.outDir, v1.outDir);
+  assert.notEqual(defaultV3.outDir, v2.outDir);
+
+  const v3Args = buildCargoArgs({ abi: 3 });
+  const featureIdx = v3Args.indexOf('--features');
+  assert.ok(featureIdx >= 0);
+  assert.equal(v3Args[featureIdx + 1], 'abi-v3');
+  assert.ok(v3Args.includes('--locked'));
+  assert.ok(v3Args.includes('--offline'));
+});
+
+test('M251 build-wasm CLI --verify-only --abi 3 verifies the v3 profile without cargo', () => {
+  withTempDir('m251-build-verify-', (dir) => {
+    fs.writeFileSync(path.join(dir, 'audit_core.wasm'), v3VerifyWasm());
+    const v3Ok = runNode(BUILD_CLI, ['--verify-only', '--abi', '3', '--out-dir', dir]);
+    assert.equal(v3Ok.status, 0, `${v3Ok.stdout}\n${v3Ok.stderr}`);
+    const parsed = JSON.parse(v3Ok.stdout);
+    assert.equal(parsed.mode, 'verify-only');
+    assert.equal(parsed.abi, 3);
+    assert.equal(parsed.exportCount, 175);
+    assert.equal(parsed.abiVersion, 3);
+    assert.equal(parsed.capabilities, 0x1ffe);
+
+    const wrongProfile = runNode(BUILD_CLI, ['--verify-only', '--abi', '2', '--out-dir', dir]);
+    assert.equal(wrongProfile.status, 1);
+    assert.match(wrongProfile.stderr, /function export mismatch/);
+  });
+});
+
+test('M251 core-gate --abi 3 profile passes the synthetic 175-export v3 module and asserts abi/caps', async () => {
+  const v3Wasm = v3PassingWasm();
+  const report = await evaluateCoreGate(v3Wasm, { abi: 3, probeAbi: true });
+  assert.equal(report.pass, true, JSON.stringify(report.failures));
+  assert.deepEqual(report.failures, []);
+  assert.deepEqual(report.abiProfile, { abi: 3, abiVersion: 3, capabilities: 0x1ffe });
+  assert.equal(report.exports.expectedCount, 175);
+  assert.equal(report.exports.actualCount, 175);
+  assert.deepEqual(report.exports.missing, []);
+  assert.deepEqual(report.exports.extra, []);
+  assert.deepEqual(report.exports.namespaces, {
+    anim: { expected: 12, present: 12 },
+    arena: { expected: 7, present: 7 },
+    core: { expected: 2, present: 2 },
+    font: { expected: 15, present: 15 },
+    hit: { expected: 11, present: 11 },
+    host: { expected: 3, present: 3 },
+    layout: { expected: 44, present: 44 },
+    render: { expected: 55, present: 55 },
+    style: { expected: 17, present: 17 },
+    svg: { expected: 9, present: 9 },
+  });
+  assert.deepEqual(report.abiProbe, {
+    status: 'ok',
+    abiVersion: 3,
+    capabilities: 0x1ffe,
+    error: null,
+  });
+
+  // Lower profiles reject the v3 module.
+  const asV1 = await evaluateCoreGate(v3Wasm, { probeAbi: true });
+  assert.equal(asV1.pass, false);
+  assert.ok(asV1.failures.some((f) => f.code === 'exports-extra'));
+  assert.equal(asV1.exports.extra.length, 63);
+  assert.equal(asV1.abiProbe.status, 'abi-mismatch');
+
+  const asV2 = await evaluateCoreGate(v3Wasm, { abi: 2, probeAbi: true });
+  assert.equal(asV2.pass, false);
+  assert.ok(asV2.failures.some((f) => f.code === 'exports-extra'));
+  assert.equal(asV2.exports.extra.length, 16);
+  assert.equal(asV2.abiProbe.status, 'abi-mismatch');
+
+  // v1 committed dist stays green under v1/v2; --abi 3 rejects it (missing).
+  const v1Dist = readV1Dist();
+  const v1AsV3 = await evaluateCoreGate(v1Dist, { abi: 3, probeAbi: true });
+  assert.equal(v1AsV3.pass, false);
+  assert.ok(v1AsV3.failures.some((f) => f.code === 'exports-missing'));
+  assert.equal(v1AsV3.exports.missing.length, 63);
+  assert.equal(v1AsV3.abiProbe.status, 'abi-mismatch');
+});
+
+test('M251 core-gate v3 negatives: missing added exports, extra export, abi/caps mismatch', async () => {
+  for (const omit of [
+    'air_arena_handoff_abi_version',
+    'air_arena_segment_count',
+    'air_arena_segment_desc',
+    'air_arena_segment_ptr',
+    'air_arena_segment_validate',
+    'air_arena_segment_release',
+    'air_arena_segment_epoch',
+    'air_layout_publish_segments',
+    'air_layout_segment_id',
+    'air_layout_set_side_tables_ust1_from_segment',
+    'air_layout_set_tree_from_segments',
+    'air_style_publish_segments',
+    'air_style_segment_id',
+    'air_render_set_side_tables_from_segment',
+    'air_render_set_styles_from_segment',
+    'air_render_set_tree_from_segments',
+  ]) {
+    const exports = EXPECTED_EXPORTS_V3.filter((e) => e.name !== omit);
+    const wasm = v3PassingWasm({ exports });
+    const report = await evaluateCoreGate(wasm, { abi: 3 });
+    assert.equal(report.pass, false, `omitting ${omit} must fail`);
+    assert.deepEqual(report.exports.missing, [omit]);
+    assert.ok(report.failures.some((f) => f.code === 'exports-missing'));
+  }
+
+  const extra = [...EXPECTED_EXPORTS_V3, { name: 'air_core_extra_probe', kind: 'function' }];
+  const extraReport = await evaluateCoreGate(v3PassingWasm({ exports: extra }), { abi: 3 });
+  assert.equal(extraReport.pass, false);
+  assert.deepEqual(extraReport.exports.extra, ['air_core_extra_probe']);
+
+  const wrongCaps = await evaluateCoreGate(v3PassingWasm({ capabilities: 0xffe }), {
+    abi: 3,
+    probeAbi: true,
+  });
+  assert.equal(wrongCaps.pass, false);
+  assert.equal(wrongCaps.abiProbe.status, 'abi-mismatch');
+  assert.ok(wrongCaps.failures.some((f) => f.code === 'abi-probe:abi-mismatch'));
+
+  const wrongAbi = await evaluateCoreGate(v3PassingWasm({ abiVersion: 2 }), {
+    abi: 3,
+    probeAbi: true,
+  });
+  assert.equal(wrongAbi.pass, false);
+  assert.equal(wrongAbi.abiProbe.status, 'abi-mismatch');
+});
+
+test('M251 check-core CLI --abi 3: exit codes, report profile and 175-export pin', () => {
+  withTempDir('m251-check-core-', (dir) => {
+    const v3Path = path.join(dir, 'core_v3.wasm');
+    fs.writeFileSync(v3Path, v3PassingWasm());
+    const jsonOut = path.join(dir, 'report.json');
+    const ok = runNode(CHECK_CORE_CLI, [v3Path, '--abi', '3', '--probe-abi', '--br-off', '--json-out', jsonOut]);
+    assert.equal(ok.status, 0, `${ok.stdout}\n${ok.stderr}`);
+    assert.match(ok.stdout, /abiProfile abi=3 abiVersion=3 capabilities=8190/);
+    assert.match(ok.stdout, /exports expected=175 actual=175/);
+    assert.match(ok.stdout, /abiProbe status=ok abiVersion=3 capabilities=8190/);
+    const report = JSON.parse(fs.readFileSync(jsonOut, 'utf8'));
+    assert.equal(report.pass, true);
+    assert.deepEqual(report.abiProfile, { abi: 3, abiVersion: 3, capabilities: 0x1ffe });
+    assert.equal(report.exports.namespaces.arena.expected, 7);
+
+    // A v2 module fails under --abi 3 (missing 16 exports).
+    const v2Path = path.join(dir, 'core_v2.wasm');
+    fs.writeFileSync(v2Path, v2PassingWasm());
+    const v2AsV3 = runNode(CHECK_CORE_CLI, [v2Path, '--abi', '3', '--br-off']);
+    assert.equal(v2AsV3.status, 1, `${v2AsV3.stdout}\n${v2AsV3.stderr}`);
+    assert.match(v2AsV3.stdout, /FAIL exports-missing/);
+
+    // The v3 module fails under --abi 2 (16 extra exports).
+    const v3AsV2 = runNode(CHECK_CORE_CLI, [v3Path, '--abi', '2', '--br-off']);
+    assert.equal(v3AsV2.status, 1, `${v3AsV2.stdout}\n${v3AsV2.stderr}`);
+    assert.match(v3AsV2.stdout, /FAIL exports-extra/);
+
+    // Invalid --abi is a structural error (exit 2).
+    const bad = runNode(CHECK_CORE_CLI, [v3Path, '--abi', '4']);
+    assert.equal(bad.status, 2, bad.stderr);
+  });
 });

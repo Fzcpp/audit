@@ -16,15 +16,22 @@ import {
   CORE_ABI_PROFILES,
   CORE_ABI_VERSION,
   CORE_ABI_VERSION_V2,
+  CORE_ABI_VERSION_V3,
   CORE_CAPABILITY_BITS,
   CORE_CAPABILITY_BITS_V2,
+  CORE_CAPABILITY_BITS_V3,
   CORE_FUNCTION_EXPORTS,
   CORE_FUNCTION_EXPORTS_V2,
+  CORE_FUNCTION_EXPORTS_V3,
   CORE_FUNCTION_EXPORT_COUNT,
   CORE_FUNCTION_EXPORT_COUNT_V2,
+  CORE_FUNCTION_EXPORT_COUNT_V3,
   CORE_NAMESPACE_CAPABILITY_V2,
+  CORE_NAMESPACE_CAPABILITY_V3,
   CORE_NAMESPACE_EXPORTS_V2,
+  CORE_NAMESPACE_EXPORTS_V3,
   CORE_REQUIRED_EXPORTS_V2,
+  CORE_REQUIRED_EXPORTS_V3,
   CORE_LOADER_ERROR,
   CoreLoaderError,
   loadCoreWasm,
@@ -37,15 +44,20 @@ import {
   CAPABILITY_ROUTER_ERROR,
   CORE_CAP,
   CORE_CAP_V2,
+  CORE_CAP_V3,
   CORE_CAPABILITY_PROFILES,
   CORE_KNOWN_MASK,
   CORE_KNOWN_MASK_V2,
+  CORE_KNOWN_MASK_V3,
   CORE_NAMESPACES,
   CORE_NAMESPACES_V2,
+  CORE_NAMESPACES_V3,
   CORE_NAMESPACE_CAP,
   CORE_NAMESPACE_CAP_V2,
+  CORE_NAMESPACE_CAP_V3,
   CORE_NAMESPACE_PREFIX,
   CORE_NAMESPACE_PREFIX_V2,
+  CORE_NAMESPACE_PREFIX_V3,
   CapabilityRouterError,
   canUseCore,
   capabilityForNamespace,
@@ -60,10 +72,14 @@ import {
   CORE_BOOTSTRAP_ABI_PROFILES,
   CORE_BOOTSTRAP_NAMESPACES,
   CORE_BOOTSTRAP_NAMESPACES_V2,
+  CORE_BOOTSTRAP_NAMESPACES_V3,
   CORE_NAMESPACE_ABI_VERSION,
   CORE_NAMESPACE_ABI_VERSION_V2,
+  CORE_NAMESPACE_ABI_VERSION_V3,
   CORE_NAMESPACE_ABI_EXPORT_V2,
+  CORE_NAMESPACE_ABI_EXPORT_V3,
   CORE_NAMESPACE_SESSION_V2,
+  CORE_NAMESPACE_SESSION_V3,
   CoreBootstrapError,
   bootstrapCore,
   resolveBootstrapAbiProfile,
@@ -73,19 +89,24 @@ import {
 function buildCoreExports({ abi = 2, mask = 0xffe, overrides = {}, omit = [] } = {}) {
   const memory = new WebAssembly.Memory({ initial: 1 });
   const exportsObj = {};
-  const functionNames = abi === 2 ? CORE_FUNCTION_EXPORTS_V2 : CORE_FUNCTION_EXPORTS;
+  const functionNames = abi === 3
+    ? CORE_FUNCTION_EXPORTS_V3
+    : abi === 2 ? CORE_FUNCTION_EXPORTS_V2 : CORE_FUNCTION_EXPORTS;
   for (const name of functionNames) exportsObj[name] = () => 0;
   exportsObj.air_layout_abi_version = () => 2;
   exportsObj.air_style_abi_version = () => 1;
   exportsObj.air_render_abi_version = () => 3;
-  if (abi === 2) {
+  if (abi >= 2) {
     exportsObj.air_hit_abi_version = () => 1;
     exportsObj.air_svg_abi_version = () => 1;
     exportsObj.air_anim_abi_version = () => 1;
   }
+  if (abi === 3) {
+    exportsObj.air_arena_handoff_abi_version = () => 1;
+  }
   let nextSession = 1;
   const sessionPrefixes = ['air_layout', 'air_style', 'air_render'];
-  if (abi === 2) sessionPrefixes.push('air_hit', 'air_svg', 'air_anim');
+  if (abi >= 2) sessionPrefixes.push('air_hit', 'air_svg', 'air_anim');
   for (const prefix of sessionPrefixes) {
     exportsObj[`${prefix}_session_new`] = () => nextSession++;
     exportsObj[`${prefix}_session_free`] = () => 0;
@@ -147,8 +168,9 @@ test('M204 v1 defaults stay unchanged while v2 tables add 47 functions / caps 0x
   assert.equal(CORE_ABI_PROFILES[1].abiVersion, 1);
   assert.equal(CORE_ABI_PROFILES[2].abiVersion, 2);
   assert.equal(resolveCoreAbiProfile(2), CORE_ABI_PROFILES[2]);
+  assert.equal(resolveCoreAbiProfile(3), CORE_ABI_PROFILES[3]);
   assert.throws(
-    () => resolveCoreAbiProfile(3),
+    () => resolveCoreAbiProfile(4),
     (err) => err instanceof CoreLoaderError && err.code === CORE_LOADER_ERROR.INVALID_OPTIONS,
   );
 
@@ -174,8 +196,9 @@ test('M204 v1 defaults stay unchanged while v2 tables add 47 functions / caps 0x
   assert.equal(CORE_NAMESPACE_PREFIX.hit, undefined);
   assert.equal(CORE_NAMESPACE_CAP.hit, undefined);
   assert.equal(resolveCapabilityProfile(2), CORE_CAPABILITY_PROFILES[2]);
+  assert.equal(resolveCapabilityProfile(3), CORE_CAPABILITY_PROFILES[3]);
   assert.throws(
-    () => resolveCapabilityProfile(3),
+    () => resolveCapabilityProfile(4),
     (err) => err instanceof CapabilityRouterError && err.code === CAPABILITY_ROUTER_ERROR.INVALID_OPTIONS,
   );
 
@@ -199,8 +222,9 @@ test('M204 v1 defaults stay unchanged while v2 tables add 47 functions / caps 0x
   assert.equal(CORE_NAMESPACE_SESSION_V2.anim.freeExport, 'air_anim_session_free');
   assert.equal(CORE_BOOTSTRAP_ABI_PROFILES[2].abiVersion, 2);
   assert.equal(resolveBootstrapAbiProfile(2), CORE_BOOTSTRAP_ABI_PROFILES[2]);
+  assert.equal(resolveBootstrapAbiProfile(3), CORE_BOOTSTRAP_ABI_PROFILES[3]);
   assert.throws(
-    () => resolveBootstrapAbiProfile(3),
+    () => resolveBootstrapAbiProfile(4),
     (err) => err instanceof CoreBootstrapError && err.code === 'CORE_BOOTSTRAP_INVALID_OPTIONS',
   );
 });
@@ -237,8 +261,14 @@ test('M204 core-loader: v1 capability validation stays strict; abi 2 accepts 0xf
     (err) => err instanceof CoreLoaderError && err.reservedBit === true,
   );
   assert.throws(
-    () => validateCoreCapabilities(0xffe, { abi: 3 }),
+    () => validateCoreCapabilities(0xffe, { abi: 4 }),
     (err) => err instanceof CoreLoaderError && err.code === CORE_LOADER_ERROR.INVALID_OPTIONS,
+  );
+  // abi 3 accepts 0x1ffe (bit 12) and still rejects bit 13.
+  assert.equal(validateCoreCapabilities(0x1ffe, { abi: 3 }), 0x1ffe);
+  assert.throws(
+    () => validateCoreCapabilities(0x2000, { abi: 3 }),
+    (err) => err instanceof CoreLoaderError && err.unknownBits === 0x2000,
   );
 });
 
@@ -291,6 +321,10 @@ test('M204 core-loader: v2 export validation and loadCoreWasm(abi: 2) while defa
   );
   assert.throws(
     () => loadCoreWasm({ exports: coreV2.exports, abi: 3 }),
+    (err) => err.code === CORE_LOADER_ERROR.MISSING_EXPORT && err.missing.length === 16,
+  );
+  assert.throws(
+    () => loadCoreWasm({ exports: coreV2.exports, abi: 4 }),
     (err) => err.code === CORE_LOADER_ERROR.INVALID_OPTIONS,
   );
 
@@ -336,8 +370,14 @@ test('M204 capability-router: abi 2 accepts 0xffe and routes hit/svg/anim; v1 de
     (err) => err.details.reservedBit === true,
   );
   assert.throws(
-    () => validateCapabilities(0xffe, { abi: 3 }),
+    () => validateCapabilities(0xffe, { abi: 4 }),
     (err) => err instanceof CapabilityRouterError && err.code === CAPABILITY_ROUTER_ERROR.INVALID_OPTIONS,
+  );
+  // abi 3 accepts bit 12 (0x1ffe) and rejects bit 13.
+  assert.equal(validateCapabilities(0x1ffe, { abi: 3 }), 0x1ffe);
+  assert.throws(
+    () => validateCapabilities(0x2000, { abi: 3 }),
+    (err) => err instanceof CapabilityRouterError && err.details.unknownBits === 0x2000,
   );
 
   const full = describeCapabilities(0xffe, { abi: 2 });
@@ -346,7 +386,7 @@ test('M204 capability-router: abi 2 accepts 0xffe and routes hit/svg/anim; v1 de
     layout: true, style: true, render: true, font: true, hit: true, svg: true, anim: true,
   });
   assert.deepEqual({ ...full.features }, {
-    text: true, hitTest: true, svg: true, anim: true, renderExt: true,
+    text: true, hitTest: true, svg: true, anim: true, renderExt: true, arenaHandoff: false,
   });
   const v1BitsOnly = describeCapabilities(0x7e, { abi: 2 });
   assert.equal(v1BitsOnly.namespaces.hit, false);
@@ -356,7 +396,7 @@ test('M204 capability-router: abi 2 accepts 0xffe and routes hit/svg/anim; v1 de
   const v1Full = describeCapabilities(0x7e);
   assert.deepEqual({ ...v1Full.namespaces }, { layout: true, style: true, render: true, font: true });
   assert.deepEqual({ ...v1Full.features }, {
-    text: false, hitTest: false, svg: false, anim: false, renderExt: false,
+    text: false, hitTest: false, svg: false, anim: false, renderExt: false, arenaHandoff: false,
   });
 
   assert.equal(isKnownNamespace('hit', { abi: 2 }), true);
@@ -449,6 +489,13 @@ test('M204 core-bootstrap: v2 profile binds 7 namespaces with hit/svg/anim sessi
   );
   assert.throws(
     () => bootstrapCore(coreV2, { abi: 3 }),
+    (err) => err instanceof CoreBootstrapError
+      && err.code === 'CORE_BOOTSTRAP_ABI_VERSION_MISMATCH'
+      && err.expected === 3
+      && err.actual === 2,
+  );
+  assert.throws(
+    () => bootstrapCore(coreV2, { abi: 4 }),
     (err) => err.code === 'CORE_BOOTSTRAP_INVALID_OPTIONS' && err.key === 'abi',
   );
 
@@ -582,3 +629,324 @@ test('M204 core-bootstrap v2 negatives: partial masks, missing exports, namespac
 function coreV2MinimalOk() {
   return buildCoreExports({ abi: 2, mask: 0xffe });
 }
+
+// ---------------------------------------------------------------------------
+// Core ABI v3 profile (M251): 172 functions / 0x1ffe / arena namespace
+// ---------------------------------------------------------------------------
+
+test('M251 v3 tables: 172 functions, 0x1ffe known mask, arena namespace at bit 12, v1/v2 unchanged', () => {
+  assert.equal(CORE_ABI_VERSION_V3, 3);
+  assert.equal(CORE_FUNCTION_EXPORT_COUNT_V3, 172);
+  assert.equal(CORE_FUNCTION_EXPORTS_V3.length, 172);
+  assert.equal(new Set(CORE_FUNCTION_EXPORTS_V3).size, 172);
+  assert.equal(CORE_REQUIRED_EXPORTS_V3.length, 173);
+  assert.equal(CORE_REQUIRED_EXPORTS_V3[172], 'memory');
+  for (const name of CORE_FUNCTION_EXPORTS_V2) assert.ok(CORE_FUNCTION_EXPORTS_V3.includes(name), name);
+  assert.equal(CORE_FUNCTION_EXPORTS_V3.length - CORE_FUNCTION_EXPORTS_V2.length, 16);
+  assert.deepEqual(
+    Object.keys(CORE_NAMESPACE_EXPORTS_V3).sort(),
+    ['anim', 'arena', 'font', 'hit', 'layout', 'render', 'style', 'svg'],
+  );
+  assert.equal(CORE_NAMESPACE_EXPORTS_V3.layout.length, 44);
+  assert.equal(CORE_NAMESPACE_EXPORTS_V3.style.length, 17);
+  assert.equal(CORE_NAMESPACE_EXPORTS_V3.render.length, 55);
+  assert.equal(CORE_NAMESPACE_EXPORTS_V3.arena.length, 7);
+  assert.equal(CORE_NAMESPACE_EXPORTS_V3.font.length, 15);
+  assert.equal(CORE_NAMESPACE_EXPORTS_V3.hit.length, 11);
+  assert.equal(CORE_NAMESPACE_EXPORTS_V3.svg.length, 9);
+  assert.equal(CORE_NAMESPACE_EXPORTS_V3.anim.length, 12);
+  for (const name of CORE_NAMESPACE_EXPORTS_V3.arena) {
+    assert.ok(name.startsWith('air_arena_'), name);
+  }
+
+  assert.equal(CORE_CAPABILITY_BITS_V3.KNOWN_MASK, 0x1ffe);
+  assert.equal(CORE_CAPABILITY_BITS_V3.ARENA_HANDOFF, 0x1000);
+  assert.equal(CORE_CAPABILITY_BITS_V3.RENDER_EXT, 0x800);
+  assert.deepEqual(
+    Object.entries(CORE_NAMESPACE_CAPABILITY_V3),
+    [
+      ['layout', 2], ['style', 4], ['render', 8], ['font', 16],
+      ['hit', 0x100], ['svg', 0x200], ['anim', 0x400], ['arena', 0x1000],
+    ],
+  );
+  assert.equal(CORE_ABI_PROFILES[3].abiVersion, 3);
+  assert.equal(CORE_ABI_PROFILES[3].functionExportCount, 172);
+  assert.equal(resolveCoreAbiProfile(3), CORE_ABI_PROFILES[3]);
+  assert.equal(CORE_ABI_PROFILES[3].wasmRelativePath, 'crates/audit-core/dist-v3/audit_core.wasm');
+
+  // router v3 constants
+  assert.equal(CORE_CAP_V3.ARENA_HANDOFF, 0x1000);
+  assert.equal(CORE_CAP_V2.ARENA_HANDOFF, undefined);
+  assert.equal(CORE_KNOWN_MASK_V3, 0x1ffe);
+  assert.deepEqual(CORE_NAMESPACES_V3, [
+    'layout', 'style', 'render', 'font', 'hit', 'svg', 'anim', 'arena',
+  ]);
+  assert.equal(CORE_NAMESPACE_CAP_V3.arena, 0x1000);
+  assert.equal(CORE_NAMESPACE_CAP_V2.arena, undefined);
+  assert.equal(CORE_NAMESPACE_PREFIX_V3.arena, 'air_arena_');
+  assert.equal(CORE_NAMESPACE_PREFIX_V2.arena, undefined);
+  assert.equal(resolveCapabilityProfile(3), CORE_CAPABILITY_PROFILES[3]);
+
+  // bootstrap v3 constants
+  assert.deepEqual(CORE_BOOTSTRAP_NAMESPACES_V3, [
+    'layout', 'style', 'render', 'font', 'hit', 'svg', 'anim', 'arena',
+  ]);
+  assert.deepEqual(CORE_NAMESPACE_ABI_VERSION_V3, {
+    layout: 2, style: 1, render: 3, font: null, hit: 1, svg: 1, anim: 1, arena: 1,
+  });
+  assert.deepEqual(CORE_NAMESPACE_ABI_EXPORT_V3, {
+    layout: 'air_layout_abi_version',
+    style: 'air_style_abi_version',
+    render: 'air_render_abi_version',
+    font: null,
+    hit: 'air_hit_abi_version',
+    svg: 'air_svg_abi_version',
+    anim: 'air_anim_abi_version',
+    arena: 'air_arena_handoff_abi_version',
+  });
+  assert.equal(CORE_NAMESPACE_SESSION_V3.arena, null);
+  assert.equal(CORE_NAMESPACE_SESSION_V3.hit, CORE_NAMESPACE_SESSION_V2.hit);
+  assert.equal(CORE_BOOTSTRAP_ABI_PROFILES[3].abiVersion, 3);
+  assert.equal(resolveBootstrapAbiProfile(3), CORE_BOOTSTRAP_ABI_PROFILES[3]);
+});
+
+test('M251 core-loader abi 3: accepts 0x1ffe, rejects bit 12 under abi 2, loads v3 exports', async () => {
+  assert.equal(validateCoreCapabilities(0x1ffe, { abi: 3 }), 0x1ffe);
+  assert.equal(validateCoreCapabilities(0x1000, { abi: 3 }), 0x1000);
+  assert.throws(
+    () => validateCoreCapabilities(0x1000, { abi: 2 }),
+    (err) => err instanceof CoreLoaderError && err.unknownBits === 0x1000,
+  );
+  assert.throws(
+    () => validateCoreCapabilities(0x2000, { abi: 3 }),
+    (err) => err instanceof CoreLoaderError && err.unknownBits === 0x2000,
+  );
+  assert.throws(
+    () => validateCoreCapabilities(0x1fff, { abi: 3 }),
+    (err) => err instanceof CoreLoaderError && err.reservedBit === true,
+  );
+
+  const coreV3 = buildCoreExports({ abi: 3, mask: 0x1ffe });
+  const loaded = validateCoreExports(coreV3.exports, { abi: 3 });
+  assert.equal(loaded.capabilities, 0x1ffe);
+  assert.equal(loaded.exports.air_core_abi_version(), 3);
+  assert.equal(loaded.exports.air_arena_handoff_abi_version(), 1);
+  const sync = loadCoreWasm({ exports: coreV3.exports, abi: 3 });
+  assert.equal(sync.capabilities, 0x1ffe);
+  const asyncLoaded = await loadCoreWasmAsync({ exports: coreV3.exports, abi: 3 });
+  assert.equal(asyncLoaded.capabilities, 0x1ffe);
+
+  // abi 2 on v3 exports fails the ABI version probe; abi 3 on v2 exports
+  // fails closed on the 16 missing handoff exports.
+  assert.throws(
+    () => validateCoreExports(coreV3.exports, { abi: 2 }),
+    (err) => err instanceof CoreLoaderError
+      && err.code === CORE_LOADER_ERROR.ABI_VERSION_MISMATCH
+      && err.abiVersion === 3
+      && err.expected === 2,
+  );
+  const coreV2 = buildCoreExports({ abi: 2, mask: 0xffe });
+  assert.throws(
+    () => validateCoreExports(coreV2.exports, { abi: 3 }),
+    (err) => err instanceof CoreLoaderError
+      && err.code === CORE_LOADER_ERROR.MISSING_EXPORT
+      && err.missing.length === 16
+      && err.missing.includes('air_arena_segment_desc')
+      && err.missing.includes('air_layout_publish_segments')
+      && err.missing.includes('air_style_publish_segments')
+      && err.missing.includes('air_render_set_tree_from_segments'),
+  );
+  assert.throws(
+    () => loadCoreWasm({ exports: coreV3.exports, abi: 4 }),
+    (err) => err.code === CORE_LOADER_ERROR.INVALID_OPTIONS,
+  );
+});
+
+test('M251 capability-router abi 3: 0x1ffe routes arena via bit 12; v1/v2 reject bit 12', () => {
+  assert.throws(
+    () => validateCapabilities(0x1000, { abi: 2 }),
+    (err) => err instanceof CapabilityRouterError && err.details.unknownBits === 0x1000,
+  );
+  assert.throws(
+    () => validateCapabilities(0x1ffe),
+    (err) => err instanceof CapabilityRouterError && err.details.unknownBits === 0x1f80,
+  );
+  assert.equal(validateCapabilities(0x1ffe, { abi: 3 }), 0x1ffe);
+  assert.equal(validateCapabilities(0xffe, { abi: 3 }), 0xffe);
+  assert.throws(
+    () => validateCapabilities(0x2000, { abi: 3 }),
+    (err) => err instanceof CapabilityRouterError && err.details.unknownBits === 0x2000,
+  );
+
+  const full = describeCapabilities(0x1ffe, { abi: 3 });
+  assert.equal(full.abi, 3);
+  assert.deepEqual({ ...full.namespaces }, {
+    layout: true, style: true, render: true, font: true,
+    hit: true, svg: true, anim: true, arena: true,
+  });
+  assert.deepEqual({ ...full.features }, {
+    text: true, hitTest: true, svg: true, anim: true, renderExt: true, arenaHandoff: true,
+  });
+  const v2Bits = describeCapabilities(0xffe, { abi: 3 });
+  assert.equal(v2Bits.namespaces.arena, false);
+  assert.equal(v2Bits.features.arenaHandoff, false);
+
+  assert.equal(isKnownNamespace('arena', { abi: 3 }), true);
+  assert.equal(isKnownNamespace('arena', { abi: 2 }), false);
+  assert.equal(capabilityForNamespace('arena', { abi: 3 }), 0x1000);
+  assert.equal(canUseCore(0x1ffe, 'arena', { abi: 3 }), true);
+  assert.equal(canUseCore(0xffe, 'arena', { abi: 3 }), false);
+  assert.equal(canUseCore(0x1000, 'arena', { abi: 3 }), true);
+  assert.equal(canUseCore(0xffe, 'arena', { abi: 2 }), false);
+  assert.throws(
+    () => canUseCore(0x1ffe, 'arena', { abi: 2 }),
+    (err) => err instanceof CapabilityRouterError && err.details.unknownBits === 0x1000,
+  );
+
+  const coreTables = { arena: { route: 'core-arena' }, layout: { route: 'core-layout' } };
+  const router = createCapabilityRouter({
+    abi: 3,
+    capabilities: 0x1ffe,
+    coreTables,
+    legacyTables: {},
+    force: { arena: 'core' },
+  });
+  assert.equal(router.abi, 3);
+  assert.equal(router.route('arena'), coreTables.arena);
+  assert.equal(router.route('layout'), coreTables.layout);
+  assert.equal(router.hasCoreTable('arena'), true);
+  assert.equal(router.decide('arena').capabilityBit, 0x1000);
+  assert.equal(router.decide('arena').useCore, true);
+  assert.equal(router.decide('arena').reason, 'forced-core');
+  assert.equal(router.describe().abi, 3);
+  assert.equal(router.describe().namespaces.arena, true);
+  assert.equal(decideRoute(0x1ffe, 'arena', { abi: 3 }).useCore, true);
+  assert.equal(decideRoute(0xffe, 'arena', { abi: 3 }).useCore, false);
+});
+
+test('M251 core-bootstrap abi 3: binds 8 namespaces with arena handoff registry; negatives fail closed', () => {
+  const coreV3 = buildCoreExports({ abi: 3, mask: 0x1ffe });
+
+  // Lower profiles cannot accept a v3 core.
+  assert.throws(
+    () => bootstrapCore(coreV3),
+    (err) => err instanceof CoreBootstrapError && err.code === 'CORE_BOOTSTRAP_CAPABILITIES_INVALID',
+  );
+  assert.throws(
+    () => bootstrapCore(coreV3, { abi: 2 }),
+    (err) => err instanceof CoreBootstrapError && err.code === 'CORE_BOOTSTRAP_CAPABILITIES_INVALID',
+  );
+  // A v3 core advertising only v2 bits loads with no arena namespace.
+  const coreV3V2Mask = buildCoreExports({ abi: 3, mask: 0xffe });
+  const bootV2Mask = bootstrapCore(coreV3V2Mask, { abi: 3 });
+  assert.equal(bootV2Mask.namespaces.arena.claimed, false);
+  assert.equal(bootV2Mask.namespaces.arena.available, false);
+  assert.equal(bootV2Mask.bindings.arena, null);
+  assert.equal(bootV2Mask.canUse('arena'), false);
+  assert.throws(
+    () => bootstrapCore(coreV3V2Mask, { abi: 3, require: ['arena'] }),
+    (err) => err.code === 'CORE_BOOTSTRAP_CAPABILITY_MISSING'
+      && err.namespace === 'arena'
+      && err.capabilityBit === 0x1000
+      && err.capabilities === 0xffe,
+  );
+
+  const boot = bootstrapCore(coreV3, {
+    abi: 3,
+    require: ['layout', 'style', 'render', 'font', 'hit', 'svg', 'anim', 'arena'],
+  });
+  assert.equal(boot.abiVersion, 3);
+  assert.equal(boot.capabilities, 0x1ffe);
+  assert.equal(boot.capabilitiesInfo.abi, 3);
+  assert.equal(boot.capabilitiesInfo.features.arenaHandoff, true);
+  assert.deepEqual({ ...boot.capabilitiesInfo.namespaces }, {
+    layout: true, style: true, render: true, font: true,
+    hit: true, svg: true, anim: true, arena: true,
+  });
+  assert.deepEqual(Object.keys(boot.namespaces), [
+    'layout', 'style', 'render', 'font', 'hit', 'svg', 'anim', 'arena',
+  ]);
+
+  const expectedAbi = {
+    layout: 2, style: 1, render: 3, font: null, hit: 1, svg: 1, anim: 1, arena: 1,
+  };
+  for (const ns of CORE_BOOTSTRAP_NAMESPACES_V3) {
+    const descriptor = boot.namespaces[ns];
+    assert.equal(descriptor.claimed, true, `${ns}.claimed`);
+    assert.equal(descriptor.available, true, `${ns}.available`);
+    assert.equal(descriptor.abiVersionActual, expectedAbi[ns], `${ns}.abiVersionActual`);
+    assert.equal(boot.canUse(ns), true, `${ns}.canUse`);
+    assert.equal(boot.isAvailable(ns), true, `${ns}.isAvailable`);
+    assert.ok(descriptor.exports, `${ns}.exports`);
+    assert.equal(descriptor.exports.memory, coreV3.memory);
+    assert.equal(descriptor.exports.air_core_abi_version(), 3);
+    assert.equal(descriptor.exports.air_core_capabilities(), 0x1ffe);
+    assert.ok(descriptor.binding, `${ns}.binding`);
+    assert.equal(boot.requireBinding(ns), descriptor.binding);
+    if (ns === 'font' || ns === 'arena') assert.equal(descriptor.sessions, null);
+    else assert.ok(descriptor.sessions, `${ns}.sessions`);
+  }
+  // Arena namespace descriptor: no session handle, 7 air_arena_* exports.
+  assert.equal(boot.namespaces.arena.abiVersion, 1);
+  assert.equal(boot.namespaces.arena.abiVersionExport, 'air_arena_handoff_abi_version');
+  assert.equal(boot.namespaces.arena.prefix, 'air_arena_');
+  assert.equal(boot.namespaces.arena.requiredExports.length, 7);
+  for (const name of CORE_NAMESPACE_EXPORTS_V3.arena) {
+    assert.equal(typeof boot.namespaces.arena.exports[name], 'function', name);
+  }
+  assert.equal(boot.namespaces.arena.exports.air_arena_handoff_abi_version(), 1);
+
+  assert.equal(boot.bindings.arena.namespace, 'arena');
+  assert.equal(boot.bindings.arena.sessionNamespace, null);
+  assert.equal(boot.bindings.arena.sessions, null);
+  assert.equal(boot.bindings.arena.exports, boot.namespaces.arena.exports);
+  assert.equal(boot.namespaces.arena.binding, boot.bindings.arena);
+  assert.deepEqual(boot.describe().bindings, {
+    layout: true,
+    style: true,
+    renderPlan: true,
+    runtime: true,
+    font: true,
+    hit: true,
+    svg: true,
+    anim: true,
+    arena: true,
+  });
+  assert.equal(boot.describe().abiVersion, 3);
+  assert.deepEqual(Object.keys(boot.describe().namespaces), [
+    'layout', 'style', 'render', 'font', 'hit', 'svg', 'anim', 'arena',
+  ]);
+
+  const validated = validateBootstrapCore(coreV3, { abi: 3 });
+  assert.equal(validated.capabilities, 0x1ffe);
+  assert.equal(validateBootstrapCore(coreV3V2Mask, { abi: 3 }).capabilities, 0xffe);
+
+  // Missing arena export while the bit is set fails closed on the arena namespace.
+  const missingArena = buildCoreExports({ abi: 3, mask: 0x1ffe, omit: ['air_arena_segment_desc'] });
+  assert.throws(
+    () => bootstrapCore(missingArena, { abi: 3 }),
+    (err) => err.code === 'CORE_BOOTSTRAP_NAMESPACE_EXPORTS_MISSING'
+      && err.namespace === 'arena'
+      && err.missing.includes('air_arena_segment_desc'),
+  );
+
+  // Wrong arena handoff ABI version fails closed.
+  const badArenaAbi = buildCoreExports({
+    abi: 3,
+    mask: 0x1ffe,
+    overrides: { air_arena_handoff_abi_version: () => 2 },
+  });
+  assert.throws(
+    () => bootstrapCore(badArenaAbi, { abi: 3 }),
+    (err) => err.code === 'CORE_BOOTSTRAP_NAMESPACE_ABI_VERSION_MISMATCH'
+      && err.namespace === 'arena'
+      && err.expected === 1
+      && err.actual === 2,
+  );
+
+  // Unknown namespace names still fail closed under abi 3.
+  assert.throws(
+    () => bootstrapCore(coreV3, { abi: 3, require: ['bogus'] }),
+    (err) => err.code === 'CORE_BOOTSTRAP_UNKNOWN_NAMESPACE',
+  );
+});

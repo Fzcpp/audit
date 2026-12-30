@@ -19,6 +19,16 @@ build; §10 specifies the additive v2 surface and its committed artifact
 `dist-v2/audit_core.wasm`. The default v1 artifact `dist/audit_core.wasm`
 stays at 112 exports / ABI 1 / capabilities `0x7e` unchanged by M211.
 
+Core ABI version 3 (M251; handoff segments from M230/M241/M242/M243/M245/
+M247) is an opt-in Cargo feature `abi-v3` (default off; implies `abi-v2`):
+it links the 7 `air_arena_*` handoff registry exports plus the 16 kernel
+handoff segment exports (layout +4, style +2, render-plan +3), producing
+**172 function exports + 3 linker exports = 175 exports**,
+`air_core_abi_version() == 3` and `air_core_capabilities() == 0x1ffe`
+(bit 12 `CAP_ARENA_HANDOFF 0x1000`). §11 specifies the additive v3 surface
+and its committed artifact `dist-v3/audit_core.wasm`; the v1 and v2
+artifacts and contracts stay unchanged.
+
 ## 1. Module-level contract
 
 ### 1.1 Artifact and target
@@ -373,13 +383,34 @@ cargo test --offline --locked --features abi-v2 --manifest-path crates/audit-cor
 surface, including the two text-shadow output exports; no `--expect-file`
 override is needed).
 
+Core ABI v3 artifact (Cargo feature `abi-v3`, committed under `dist-v3/`):
+
+```bash
+node crates/audit-core/scripts/build-wasm.mjs --abi 3 --deterministic
+node crates/audit-core/scripts/verify-wasm.mjs --abi 3 crates/audit-core/dist-v3/audit_core.wasm
+node crates/audit-core/scripts/build-wasm.mjs --verify-only --abi 3
+node tools/air-core-gate/check-core.mjs crates/audit-core/dist-v3/audit_core.wasm --abi 3 --br-required --probe-abi
+node tools/wasm-pack/pack-wasm-br.mjs --core --in crates/audit-core/dist-v3/audit_core.wasm --out crates/audit-core/dist-v3
+cargo test --offline --locked --features abi-v3 --manifest-path crates/audit-core/Cargo.toml
+```
+
+`build-wasm.mjs --abi 3` appends `--features abi-v3` (which implies
+`abi-v2`); `verify-wasm.mjs --abi 3` and `check-core.mjs --abi 3` select the
+175-export / ABI 3 / `0x1ffe` profile (the gate's pinned default v3 table in
+`tools/air-core-gate/core-gate.mjs` carries the full 175-export v3 surface;
+no `--expect-file` override is needed).
+
 ## 9. Provenance and limitations
 
-- Committed `dist/audit_core.wasm`: **1707811 B**, sha256
-  `a75d7d164dbb392e7322199283f515a79270f7d0b715c6bf45f8720cab8bc46f`,
+- Committed `dist/audit_core.wasm` (M251 rebuild): **1712640 B**, sha256
+  `3ce31d8cfcb29f638815b1262e280901fb1efb84e8ef45189a186359799ea74f`,
   0 imports, 1 memory, 112 exports = the 109 function exports above +
   `memory` + `__data_end` + `__heap_base`; `air_core_abi_version() == 1`,
-  `air_core_capabilities() == 0x7e`. The linked style namespace emits the
+  `air_core_capabilities() == 0x7e`. Rebuilt deterministically by M251
+  together with `dist-v2` and `dist-v3` from the current merged kernels
+  (M241 arena `publish_batch`, M242/M247 layout abi-v3, M243 render abi-v3,
+  M245 style abi-v3, M248 style AST1 media/state context; export surface
+  unchanged; previous M244 build: 1707811 B / `a75d7d16…`). The linked style namespace emits the
   non-canonical UST1 v1 side-table stream (12 side tables + one merged
   string pool; the bridge reconstructs the four category pools) and the
   linked font namespace stages inputs through the `audit-arena` Font slot
@@ -436,13 +467,13 @@ override is needed).
   `688341291553b3ba0c4e237476a4679d1273a7249cdf460030260bff1fa7d673`;
   M116 build: 1498628 B /
   `087db090b399dc4b368be3c86f0be1c3a5ded6f58da604a28a1af5c3355cfd03`).
-- Committed `dist/audit_core.wasm.br`: **462449 B**, sha256
-  `36c3c4bb9170572dabd262a9019509a13352df02368aa03850a0b543bdf2a423`
-  (brotli quality 11 / lgwin 22 / generic, ratio 0.2708 vs the 1707811 B
+- Committed `dist/audit_core.wasm.br`: **464285 B**, sha256
+  `db4c3a50d151d301b5b09f45fe99133d2bb2dc08ca505c31bcb7a1c7867d8bfa`
+  (brotli quality 11 / lgwin 22 / generic, ratio 0.2711 vs the 1712640 B
   raw wasm; the twin first committed in M173, refreshed by M179, refreshed
   by M195, refreshed by M227, refreshed by M224, refreshed by M234,
-  refreshed by M239 and refreshed by M244 together with the wasm above;
-  previous M239 twin: 449732 B /
+  refreshed by M239, refreshed by M244 and refreshed by M251 together with the wasm above;
+  previous M244 twin: 462449 B / `36c3c4bb…`; previous M239 twin: 449732 B /
   `32deb9e8a402a9b26009e3afc7bc51dd39d88ad0afc1371150a3e849e9d5a67d`;
   previous M234 twin: 436546 B /
   `8c45dc8111bd6a7499428c0808a131a24aab4220e18349eaffcc40d74239982b`;
@@ -459,14 +490,19 @@ override is needed).
   byte-level compressed copy of the wasm above.
 - Size and sha256 are provenance only; no size budget is asserted by tests
   or scripts.
-- **Core ABI v2 artifact (M211, refreshed by M227, refreshed by M224, refreshed by M234, refreshed by M239, refreshed by M244), `crates/audit-core/dist-v2/`**:
-  - `dist-v2/audit_core.wasm`: **2278696 B**, sha256
-    `1ad647b431f93dadf61cd3eea990d0cafa0b9679eb33dabe92982a4f3afe0efc`,
+- **Core ABI v2 artifact (M211, refreshed by M227, refreshed by M224, refreshed by M234, refreshed by M239, refreshed by M244, refreshed by M251), `crates/audit-core/dist-v2/`**:
+  - `dist-v2/audit_core.wasm`: **2283360 B**, sha256
+    `3ef816c909366bc73fad93c5ae70965af37aa83518fd33ca0a684c72f1bb6fda`,
     0 imports, 1 memory, 159 exports = the 156 function exports of §10 +
     `memory` + `__data_end` + `__heap_base`; `air_core_abi_version() == 2`,
-    `air_core_capabilities() == 0xffe`. Rebuilt deterministically by M244 via
+    `air_core_capabilities() == 0xffe`. Rebuilt deterministically by M251 via
     `node crates/audit-core/scripts/build-wasm.mjs --abi 2 --deterministic`
     (two fresh-target offline `--locked` builds byte-identical, both sha256
+    `3ef816c909366bc73fad93c5ae70965af37aa83518fd33ca0a684c72f1bb6fda`)
+    together with `dist`/`dist-v3` from the current merged kernels
+    (M241/M242/M243/M245/M247/M248; export surface unchanged). The previous
+    M244 rebuild was deterministically via `build-wasm.mjs --abi 2
+    --deterministic` (2278696 B, sha256
     `1ad647b431f93dadf61cd3eea990d0cafa0b9679eb33dabe92982a4f3afe0efc`)
     against M236 style (gridTracks + env() safe-area, 15 functions) / M229
     layout (UST1 side-table consumer, 40 functions) / M224 ust1 / M231
@@ -485,10 +521,10 @@ override is needed).
     linking `audit-hit-kernel` (`wasm-abi`), `audit-svg-kernel`
     (`wasm-abi` + `core-embed`), `audit-anim-kernel` (`wasm-abi`) and the
     layout / render-plan `abi-v2` features.
-  - `dist-v2/audit_core.wasm.br`: **573037 B**, sha256
-    `10e6a6895a301d021cd1bfd9e9e54adcc71ef9e793d2ecaca3418f202c79eace`
-    (brotli quality 11 / lgwin 22 / generic, ratio 0.2515 vs the 2278696 B
-    raw wasm; previous M239 twin: 558910 B /
+  - `dist-v2/audit_core.wasm.br`: **572942 B**, sha256
+    `b39208a3eeadbb2248b2685586db17d6a4c4c4595e9e013b15b34680aa623bdf`
+    (brotli quality 11 / lgwin 22 / generic, ratio 0.2509 vs the 2283360 B
+    raw wasm; previous M244 twin: 573037 B / `10e6a689…`; previous M239 twin: 558910 B /
     `3ade25dd81cf7f4610e9deb4a9752bfc810af0c5035be776c46e267c6e6ab11b`;
     previous M234 twin: 553761 B /
     `2a9759808cf5144560c81c75c091e8ab008d01de9cde7beb744c984f7a8610c5`;
@@ -501,11 +537,13 @@ override is needed).
     `dist-v2/audit_core.wasm`; `test/air-core-gate/core-v2-dist-pin.test.mjs`
     pins presence, round-trip in `auto` and `required` modes, the manifest,
     the live ABI probe and the CLI gates.
-  - The committed v1 artifact `dist/audit_core.wasm` (1707811 B, sha256
-    `a75d7d164dbb392e7322199283f515a79270f7d0b715c6bf45f8720cab8bc46f`)
-    and its twin `dist/audit_core.wasm.br` (462449 B, sha256
-    `36c3c4bb9170572dabd262a9019509a13352df02368aa03850a0b543bdf2a423`)
-    were rebuilt together with the v2 artifact by M244 (M239 previously at
+  - The committed v1 artifact `dist/audit_core.wasm` (1712640 B, sha256
+    `3ce31d8cfcb29f638815b1262e280901fb1efb84e8ef45189a186359799ea74f`)
+    and its twin `dist/audit_core.wasm.br` (464285 B, sha256
+    `db4c3a50d151d301b5b09f45fe99133d2bb2dc08ca505c31bcb7a1c7867d8bfa`)
+    were rebuilt together with the v2 and v3 artifacts by M251 (M244
+    previously at 1707811 B / `a75d7d16…` and 462449 B / `36c3c4bb…`;
+    M239 previously at
     1655589 B / `580754ae…` and 2197205 B / `2f8df939…`; M234 at 1596009 B /
     `3b1b445d…` and 2177994 B / `874e370c…`; M224 at 1591946 B /
     `9a72c3e4…` and 2157087 B / `a11b901e…`; M227 at 1592061 B /
@@ -717,20 +755,22 @@ node tools/wasm-pack/pack-wasm-br.mjs --core --in crates/audit-core/dist-v2/audi
 ```
 
 Committed `dist-v2/audit_core.wasm` (M211, refreshed by M227, refreshed by
-M224, refreshed by M234, refreshed by M239, refreshed by M244): **2278696 B**,
-sha256 `1ad647b431f93dadf61cd3eea990d0cafa0b9679eb33dabe92982a4f3afe0efc`,
+M224, refreshed by M234, refreshed by M239, refreshed by M244, refreshed by
+M251): **2283360 B**, sha256
+`3ef816c909366bc73fad93c5ae70965af37aa83518fd33ca0a684c72f1bb6fda`,
 0 imports, 1 memory, 159 exports (156 functions + 3 linker exports),
 `air_core_abi_version() == 2`, `air_core_capabilities() == 0xffe`;
 deterministic two-build rebuild via `build-wasm.mjs --abi 2 --deterministic`
-(both builds byte-identical). `dist-v2/audit_core.wasm.br`: **573037 B**,
-sha256 `10e6a6895a301d021cd1bfd9e9e54adcc71ef9e793d2ecaca3418f202c79eace`
-(brotli quality 11 / lgwin 22 / generic, ratio 0.2515), with manifest
+(both builds byte-identical). `dist-v2/audit_core.wasm.br`: **572942 B**,
+sha256 `b39208a3eeadbb2248b2685586db17d6a4c4c4595e9e013b15b34680aa623bdf`
+(brotli quality 11 / lgwin 22 / generic, ratio 0.2509), with manifest
 `dist-v2/wasm-core-pack.manifest.json` (schema `audit-wasm-core-pack/1`).
-The committed v1 `dist/audit_core.wasm` (1707811 B, sha256
-`a75d7d164dbb392e7322199283f515a79270f7d0b715c6bf45f8720cab8bc46f`) and its
-twin (462449 B, sha256
-`36c3c4bb9170572dabd262a9019509a13352df02368aa03850a0b543bdf2a423`) were
-rebuilt together with the v2 artifact by M244 (M236 style gridTracks +
+The committed v1 `dist/audit_core.wasm` (1712640 B, sha256
+`3ce31d8cfcb29f638815b1262e280901fb1efb84e8ef45189a186359799ea74f`) and its
+twin (464285 B, sha256
+`db4c3a50d151d301b5b09f45fe99133d2bb2dc08ca505c31bcb7a1c7867d8bfa`) were
+rebuilt together with the v2 and v3 artifacts by M251 (M244 previously at
+1707811 B / `a75d7d16…` and 462449 B / `36c3c4bb…`; M236 style gridTracks +
 env() safe-area kernel; style still 15 `air_style_*` functions; previous
 M239: 1655589 B / `580754ae…`, 2197205 B / `2f8df939…`; previous M234:
 1596009 B / `3b1b445d…`, 2177994 B / `874e370c…`; previous M224: 1591946 B
@@ -739,3 +779,273 @@ M239: 1655589 B / `580754ae…`, 2197205 B / `2f8df939…`; previous M234:
 exports / ABI 1 / `0x7e` and the v2 profile 159 exports / ABI 2 / `0xffe`.
 Size and sha256 are provenance only; byte-identical rebuilds hold for the
 same source path (cross-path builds embed source paths, see §9).
+
+## 11. Core ABI v3 (Cargo feature `abi-v3`, default off; M251)
+
+Core ABI version 3 is a strictly additive profile selected at compile time
+by Cargo feature `abi-v3` (default off; `default = []`; `abi-v3` implies
+`abi-v2`). `ABI_VERSION` is `3`, `air_core_abi_version()` returns `3`, and
+`air_core_capabilities()` returns `0x1ffe` (bits 1..12). The v1 (§1–§9)
+and v2 (§10) contracts stay authoritative for their profiles and their
+committed artifacts stay byte-identical.
+
+### 11.1 Cargo feature wiring
+
+`crates/audit-core/Cargo.toml`:
+
+```toml
+abi-v3 = [
+  "abi-v2",
+  "audit-layout-kernel/abi-v3",
+  "audit-render-plan-kernel/abi-v3",
+  "audit-style-kernel/abi-v3",
+]
+```
+
+`abi-v3` implies `abi-v2`, so the hit-test, SVG and animation namespaces and
+the v2 layout/render-plan exports are linked as well. The three kernel
+`abi-v3` features are default off, so the standalone kernel artifacts keep
+their default export surfaces (layout 34, style 15, render-plan 43).
+
+### 11.2 Union export count under `abi-v3` (172 functions)
+
+| Namespace | Prefix | Functions | Capability | Source |
+| --- | --- | --- | --- | --- |
+| Core | `air_core_` | 2 | — | `src/lib.rs` |
+| Arena handoff registry | `air_arena_` | 7 (+7) | `0x1000` (`CAP_ARENA_HANDOFF`) | `src/arena_handoff.rs` |
+| Layout | `air_layout_` | 44 (+4) | `0x02` + `0x80` (`CAP_TEXT`) | `crates/audit-layout-kernel/src/v2_abi.rs` (`abi-v3`) |
+| Style | `air_style_` | 17 (+2) | `0x04` | `crates/audit-style-kernel/src/abi.rs` (`abi-v3`) |
+| Render-plan | `air_render_` | 55 (+3) | `0x08` + `0x800` (`CAP_RENDER_EXT`) | `crates/audit-render-plan-kernel/src/wasm_abi.rs` (`abi-v3`) |
+| Font-shaper | `fs_` | 15 | `0x10` | `crates/audit-font-shaper/src/lib.rs` |
+| Hit-test | `air_hit_` | 11 | `0x100` (`CAP_HIT_TEST`) | `crates/audit-hit-kernel/src/wasm_abi.rs` |
+| SVG | `air_svg_` | 9 | `0x200` (`CAP_SVG`) | `crates/audit-svg-kernel/src/wasm_abi.rs` |
+| Animation | `air_anim_` | 12 | `0x400` (`CAP_ANIM`) | `crates/audit-anim-kernel/src/wasm_abi.rs` |
+| **Total** | | **172** | | 2 + 7 + 44 + 17 + 55 + 15 + 11 + 9 + 12 |
+
+175 combined exports in the integrated v3 module = 172 functions +
+`memory` + `__data_end` + `__heap_base`. The 16 additive v3 function
+exports are:
+
+- arena handoff registry (7): `air_arena_handoff_abi_version`,
+  `air_arena_segment_count`, `air_arena_segment_desc`,
+  `air_arena_segment_ptr`, `air_arena_segment_validate`,
+  `air_arena_segment_release`, `air_arena_segment_epoch`;
+- layout (4): `air_layout_set_tree_from_segments`,
+  `air_layout_set_side_tables_ust1_from_segment`,
+  `air_layout_publish_segments`, `air_layout_segment_id`;
+- style (2): `air_style_publish_segments`, `air_style_segment_id`;
+- render-plan (3): `air_render_set_styles_from_segment`,
+  `air_render_set_side_tables_from_segment`,
+  `air_render_set_tree_from_segments`.
+
+### 11.3 Capability bitmask under `abi-v3` (`air_core_capabilities`)
+
+| Bit | Mask | Constant | Meaning |
+| --- | --- | --- | --- |
+| 0 | `0x01` | reserved | RESERVED under core ABI version 3; must always be `0` |
+| 1..11 | `0x02`..`0x800` | v2 bits | same as §10.3 (layout, style, render-plan, font, shared memory, zero-copy arena, `CAP_TEXT`, `CAP_HIT_TEST`, `CAP_SVG`, `CAP_ANIM`, `CAP_RENDER_EXT`) |
+| 12 | `0x1000` | `CAP_ARENA_HANDOFF` | 7 `air_arena_*` registry exports + 9 kernel handoff segment exports are linked |
+| 13..31 | — | reserved | Must be `0` under core ABI version 3 |
+
+- Known mask (`KNOWN_CAPABILITIES`): `0x1ffe` (bits 1..12). Bit 0 is
+  reserved; bits 13..31 are reserved and must be `0`.
+- This build: `LINKED_CAPABILITIES == KNOWN_CAPABILITIES == 0x1ffe`.
+- `NAMESPACE_CAPABILITIES` stays `0x71e` (layout, style, render-plan, font,
+  hit-test, SVG, animation): `CAP_ARENA_HANDOFF` is a feature bit, not a
+  namespace bit.
+
+### 11.4 Namespace ABI versions under `abi-v3`
+
+| Namespace | Version export | Value |
+| --- | --- | --- |
+| Core | `air_core_abi_version()` | `3` |
+| Layout | `air_layout_abi_version()` | `2` |
+| Style | `air_style_abi_version()` | `1` |
+| Render-plan | `air_render_abi_version()` | `3` |
+| Font-shaper | none | no version export among the 15 `fs_*` functions |
+| Hit-test | `air_hit_abi_version()` | `1` |
+| SVG | `air_svg_abi_version()` | `1` |
+| Animation | `air_anim_abi_version()` | `1` |
+| Arena handoff registry | `air_arena_handoff_abi_version()` | `1` |
+
+### 11.5 Handoff registry namespace (7 functions, `CAP_ARENA_HANDOFF`)
+
+Source: `crates/audit-core/src/arena_handoff.rs` over the thread-local
+`audit_arena::handoff` registry (M230/M241). All seven exports operate on the
+calling thread's registry; `wasm32-unknown-unknown` is single-threaded, so
+every producer and consumer namespace shares one registry. Native Rust tests
+must publish and resolve on the same thread (fresh threads start empty).
+
+- `air_arena_handoff_abi_version() -> u32` — registry ABI version, always `1`.
+- `air_arena_segment_count() -> u32` — number of live segments in the calling
+  thread's registry.
+- `air_arena_segment_desc(id: u32, out_ptr: *mut u32) -> u32` — write the
+  32-byte `SegmentDesc` (`8 x LE u32`) of live segment `id` to `out_ptr`.
+  `out_ptr` is validated first: null or `[out_ptr, out_ptr + 32)` outside
+  the wasm32 linear memory returns `9` (`INVALID_ARGUMENT`); a non-4-byte
+  aligned pointer returns `4` (`MISALIGNED`). Then `id` is looked up: an
+  unknown, released or zero id returns `1` (`INVALID_ID`), stale segments
+  return `5`/`6`. On any error `out_ptr` is never written. There is no
+  dedicated staging export: hosts pass a 4-byte-aligned 32 B scratch
+  pointer inside linear memory (for example from
+  `air_render_input_ensure_capacity(8)`), noting that such a call resets
+  that slot's cursor.
+- `air_arena_segment_ptr(id: u32) -> *const u8` — raw pointer of live
+  segment `id`; null for zero-length, invalid, stale or released segments.
+- `air_arena_segment_validate(id: u32, kind: u32, expected_len: u32, align: u32) -> u32`
+  — validate a live segment without borrowing its bytes; returns `0` or a
+  `SegmentError` code (check order: id/staleness, kind, expected length,
+  alignment).
+- `air_arena_segment_release(id: u32) -> u32` — release a live segment
+  (single-use); returns `0` or a `SegmentError` code (a second release
+  returns `1` `INVALID_ID`; stale entries return `5`/`6`).
+- `air_arena_segment_epoch() -> u32` — current registry epoch (`0` on a
+  fresh thread; bumped by every state-changing publish, release or
+  invalidation).
+
+`SegmentDesc` byte layout (32 B, `repr(C)`, align 4; `8 x LE u32`):
+
+| Offset | Field | Meaning |
+| --- | --- | --- |
+| 0 | `id` | 1-based monotonic segment id (never reused; `0` invalid) |
+| 4 | `kind` | segment kind (`STYLE_ROWS`..`LAYOUT_CHILDREN`, see §11.6) |
+| 8 | `slot` | producer slot (`0` Font, `1` Style, `2` Layout, `3` Render) |
+| 12 | `owner_handle` | producer session handle (`0` only for the font engine) |
+| 16 | `owner_generation` | producer output/session generation |
+| 20 | `ptr` | linear-memory byte offset (`0` when `len == 0`) |
+| 24 | `len` | segment length in bytes (`0` allowed) |
+| 28 | `align` | declared element alignment in `1..=64`, power of two |
+
+`SegmentError` codes (`0..=10`):
+
+| Code | Name | Meaning |
+| --- | --- | --- |
+| 0 | `OK` | success |
+| 1 | `INVALID_ID` | unknown, zero, released or out-of-thread segment id |
+| 2 | `KIND_MISMATCH` | requested kind does not match the descriptor |
+| 3 | `LEN_MISMATCH` | requested expected length does not match `len` |
+| 4 | `MISALIGNED` | bad alignment or pointer not aligned as declared |
+| 5 | `STALE_GENERATION` | segment superseded or invalidated by its owner |
+| 6 | `STALE_EPOCH` | segment invalidated with its slot |
+| 7 | `TABLE_FULL_OR_OOM` | 64-entry table full, id exhausted or OOM |
+| 8 | `INVALID_OWNER` | owner namespace or handle invalid for the slot |
+| 9 | `INVALID_ARGUMENT` | invalid argument (kind, length/pointer, out_ptr) |
+| 10 | `UNSUPPORTED` | reserved by the Stage 5 ABI plan |
+
+### 11.6 Segment kinds
+
+| Kind | Name | Producer | Row size / payload | Declared align |
+| --- | --- | --- | --- | --- |
+| 1 | `STYLE_ROWS` | style | 128-word rows (512 B) | 4 |
+| 2 | `STYLE_UST1` | style | non-canonical UST1 v1 side-table words | 4 |
+| 3 | `LAYOUT_ROWS` | layout | `RichOutputRow` 136 B rows | 8 |
+| 4 | `LAYOUT_LINES` | layout | `RichLineRow` 40 B rows | 4 |
+| 5 | `LAYOUT_GLYPHS` | layout | `LayoutGlyphRow` 64 B rows | 8 |
+| 6 | `LAYOUT_TEXT_OUT` | layout | normalized visual UTF-8 bytes | 1 |
+| 7 | `FONT_ADVANCES` | font | f32 advance words | 4 |
+| 8 | `LAYOUT_STICKY` | layout | 64 B rows | 4 |
+| 9 | `LAYOUT_PSEUDO` | layout | 12 B rows | 4 |
+| 10 | `LAYOUT_CLIP_WORDS` | layout | u32 words | 4 |
+| 11 | `LAYOUT_TREE_LINKS` | layout | 12 u32 = 48 B render node rows | 4 |
+| 12 | `LAYOUT_CHILDREN` | layout | u32 children CSR | 4 |
+
+Empty buffers are published with a null pointer and length `0`; zero-length
+segments never dereference `ptr`.
+
+### 11.7 Layout handoff exports under `abi-v3` (4, `CAP_ARENA_HANDOFF`)
+
+Source: `crates/audit-layout-kernel/src/v2_abi.rs` (`--features abi-v3`).
+Handoff errors map to status `44 + SegmentError::code()` (`45..=54`; the
+`V2_ABI_ERR_HANDOFF_BASE` constant is `44`); an invalid handle returns `32`,
+publish with no relayout output yet returns `33` (`SESSION_NOT_READY`).
+
+- `air_layout_set_tree_from_segments(handle: u32, header_ptr: *const u32, parent_index: *const i32, style_id: *const u32, flags: *const u32, text_run_id: *const u32, intrinsic_w: *const f32, intrinsic_h: *const f32, col_span: *const u16, row_span: *const u16, external_node_id: *const u32, style_segment_id: u32) -> u32`
+  — stage the node tree from the Layout slot staging window as in
+  `air_layout_set_tree`, but read the `style_count * 512` B style rows from
+  the `STYLE_ROWS` (kind 1) segment `style_segment_id` instead of the
+  staged flat-style buffer.
+- `air_layout_set_side_tables_ust1_from_segment(handle: u32, segment_id: u32) -> u32`
+  — stage a non-canonical UST1 v1 side-table stream from the `STYLE_UST1`
+  (kind 2) segment `segment_id` (malformed records fail closed with `36`,
+  keeping the previous side tables).
+- `air_layout_publish_segments(handle: u32) -> u32` — publish the session's
+  9 output segments atomically under `(Layout, handle, output_generation)`:
+  `LAYOUT_ROWS` (3), `LAYOUT_LINES` (4), `LAYOUT_GLYPHS` (5),
+  `LAYOUT_TEXT_OUT` (6), `LAYOUT_STICKY` (8), `LAYOUT_PSEUDO` (9),
+  `LAYOUT_CLIP_WORDS` (10), `LAYOUT_TREE_LINKS` (11) and `LAYOUT_CHILDREN`
+  (12). Empty buffers publish null pointers with length `0`.
+- `air_layout_segment_id(handle: u32, kind: u32) -> u32` — current live
+  segment id for `handle` and `kind` (`3..=6`, `8..=12`); `0` when none was
+  published, the stored segment is stale/released/not owned by this handle,
+  or the handle/kind is invalid.
+
+### 11.8 Style handoff exports under `abi-v3` (2, `CAP_ARENA_HANDOFF`)
+
+Source: `crates/audit-style-kernel/src/abi.rs` (`--features abi-v3`).
+Handoff errors map to status `31 + SegmentError::code()` (`31..=41`; the
+`STATUS_HANDOFF_ERROR_BASE` constant is `31`); an invalid handle returns
+`10`, publish before a successful resolve returns `22`
+(`STATUS_OUTPUT_NOT_RESOLVED`).
+
+- `air_style_publish_segments(handle: u32) -> u32` — publish the session's
+  `STYLE_ROWS` (kind 1, `node_count * 512` B, align 4) and `STYLE_UST1`
+  (kind 2, align 4) segments under `(Style, handle, output_generation)`.
+  Empty buffers publish null pointers with length `0`. If the second publish
+  fails, every live segment of this owner is invalidated and the stored ids
+  are cleared (fail-closed).
+- `air_style_segment_id(handle: u32, kind: u32) -> u32` — current live
+  segment id for `kind` `1` (`STYLE_ROWS`) or `2` (`STYLE_UST1`); `0` when
+  none/stale/released/invalid.
+
+### 11.9 Render-plan handoff exports under `abi-v3` (3, `CAP_ARENA_HANDOFF`)
+
+Source: `crates/audit-render-plan-kernel/src/wasm_abi.rs` (`--features
+abi-v3`). Handoff failures return `STATUS_PROTOCOL_ERROR` (`2`) and set the
+protocol error string to `handoff-invalid-id`, `handoff-kind`,
+`handoff-len`, `handoff-misaligned`, `handoff-stale`, `handoff-capacity`,
+`handoff-owner`, `handoff-argument` or `handoff-unsupported`; an invalid
+handle returns `1` (`STATUS_INVALID_HANDLE`). Failed calls leave session
+state unchanged.
+
+- `air_render_set_styles_from_segment(handle: u32, segment_id: u32) -> u32`
+  — copy the `STYLE_ROWS` (kind 1) segment rows into the session style table
+  in one copy.
+- `air_render_set_side_tables_from_segment(handle: u32, segment_id: u32) -> u32`
+  — copy the non-canonical UST1 v1 side-table stream from the `STYLE_UST1`
+  (kind 2) segment; canonical/empty streams fail closed.
+- `air_render_set_tree_from_segments(handle: u32, nodes_segment_id: u32, children_segment_id: u32) -> u32`
+  — copy the render node rows from the `LAYOUT_TREE_LINKS` (kind 11)
+  segment and the children CSR from the `LAYOUT_CHILDREN` (kind 12) segment.
+
+### 11.10 Shared-memory, lifetime and fail-closed rules
+
+All v3 namespaces share the single `memory` export and follow §1.5, §1.7
+and §10.10. Handoff segments point at producer session-owned heap buffers
+inside the same linear memory: producers invalidate their live segments
+before mutating or freeing outputs, and consumers copy the borrowed bytes
+once inside the call. `release` is single-use; stale or released ids report
+`1`/`5`/`6` and never dereference memory. Segment ids are thread-local; the
+`wasm32-unknown-unknown` module is single-threaded so producers and
+consumers share one registry. Zero-length segments use a null pointer and
+length `0` and never dereference `ptr`.
+
+### 11.11 Build, verification and committed v3 artifact
+
+```bash
+cargo test --offline --locked --features abi-v3 --manifest-path crates/audit-core/Cargo.toml
+node crates/audit-core/scripts/build-wasm.mjs --abi 3 --deterministic
+node crates/audit-core/scripts/verify-wasm.mjs --abi 3 crates/audit-core/dist-v3/audit_core.wasm
+node crates/audit-core/scripts/build-wasm.mjs --verify-only --abi 3
+node tools/air-core-gate/check-core.mjs crates/audit-core/dist-v3/audit_core.wasm --abi 3 --br-required --probe-abi
+node tools/wasm-pack/pack-wasm-br.mjs --core --in crates/audit-core/dist-v3/audit_core.wasm --out crates/audit-core/dist-v3
+```
+
+Committed `dist-v3/audit_core.wasm` (M251): **2306129 B**, sha256
+`ca754a9ac5caca0486de95e318cc7c6c9bfd7c117ed8e6940214ba01a7305c97`, 0 imports, 1 memory, 175 exports (172 functions + 3 linker
+exports), `air_core_abi_version() == 3`, `air_core_capabilities() ==
+0x1ffe`; deterministic two-build rebuild via `build-wasm.mjs --abi 3
+--deterministic` (both builds byte-identical). `dist-v3/audit_core.wasm.br`:
+**578777 B**, sha256 `76baa2a3ca65b5978407ae8b73b2db0fd7086054f4d09f410e4450ac37e60c9d` (brotli quality 11 / lgwin 22
+/ generic), with manifest `dist-v3/wasm-core-pack.manifest.json` (schema
+`audit-wasm-core-pack/1`). Size and sha256 are provenance only; tests gate
+the export surface, ABI probe, brotli round-trip and manifest.
