@@ -676,10 +676,12 @@ import {
   v2FilterChainFromRow,
   v2ImagesRowDecoded,
   v2InternerValue,
+  v2NumberClose,
   v2Rev1TransformPctFlagsFromRow,
   v2RowState,
   v2ShadowLayerSplit,
   v2TextExtrasRowDecoded,
+  v2TransformCanonical,
   v2TransformIsIdentity,
   v2TransformOriginFromRow,
   v2TransformRecordFromRow,
@@ -1597,11 +1599,6 @@ function v2ScalarWordValue(words, kindWord, valueWord) {
   return readV2F32(words, valueWord);
 }
 
-function v2NumberClose(a, b) {
-  return typeof a === 'number' && typeof b === 'number' && Number.isFinite(a) && Number.isFinite(b)
-    && (a === b || Math.abs(a - b) <= 1e-6);
-}
-
 function v2ColorKey(color) {
   const arr = normalizeColor4(color, null);
   if (!arr) return null;
@@ -1713,24 +1710,6 @@ function v2BackgroundLayersAgree(a, b) {
     } else return false;
   }
   return true;
-}
-
-function v2TransformCanonical(record) {
-  if (!record) return null;
-  let matrix = null;
-  let pctW = [0, 0];
-  let pctH = [0, 0];
-  if (Array.isArray(record) || ArrayBuffer.isView(record)) {
-    if (record.length !== 6) return null;
-    matrix = Array.from(record, (v) => Number(v));
-  } else if (typeof record === 'object') {
-    if (!Array.isArray(record.matrix) || record.matrix.length !== 6) return null;
-    matrix = record.matrix.map((v) => Number(v));
-    if (Array.isArray(record.pctW)) pctW = [Number(record.pctW[0] || 0), Number(record.pctW[1] || 0)];
-    if (Array.isArray(record.pctH)) pctH = [Number(record.pctH[0] || 0), Number(record.pctH[1] || 0)];
-  } else return null;
-  if (!matrix.every(Number.isFinite) || !pctW.every(Number.isFinite) || !pctH.every(Number.isFinite)) return null;
-  return { matrix, pctW, pctH };
 }
 
 function v2TransformsAgree(a, b) {
@@ -8605,6 +8584,11 @@ export function buildRenderPlan(input = {}) {
         raw = null;
       }
       if (!isStyleRecord(raw)) return null;
+      // A 128-word v2 row returned by styleOf is a provider row, never a v1
+      // record paired with a stamp: ignore any node.styleRecordV2 stamp so an
+      // untrusted/differing stamp cannot abort plan construction with
+      // V2_ROW_CONFLICT. getStyleOptional wires the raw row + tables instead.
+      if (raw instanceof Uint32Array && raw.length >= STYLE_RECORD_V2_STRIDE_WORDS) return null;
       try {
         words = node.styleRecordV2;
       } catch (_v2NodeError) {

@@ -9,12 +9,20 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { StyleResolver } from '../../src/air-style/resolver.mjs';
+import {
+  AUX_NONE,
+  STYLE_U32,
+  readStyleU32,
+} from '../../src/air-contracts/style-contract.mjs';
 import { SIDE_TABLE_REF_WORD } from '../../src/air-contracts/style-side-tables-core.mjs';
 import {
   buildRenderPlan,
   normalizeStyle,
 } from '../../src/air-runtime/render-plan.mjs';
-import { StyleRecordV2NormalizeError } from '../../src/air-runtime/style-record-v2-normalize.mjs';
+import {
+  StyleRecordV2NormalizeError,
+  v2TransformIsIdentity,
+} from '../../src/air-runtime/style-record-v2-normalize.mjs';
 
 let nextId = 1;
 
@@ -904,4 +912,105 @@ test('M308 pure v2-only corrupt rows fail closed typed (no silent empty fields)'
     'INVALID_GRADIENT_ROW',
     'undecodable custom radial gradient row',
   );
+});
+
+test('M308 r1 regression: transform-origin-only mixed record keeps v2 meta and row-owned fields', () => {
+  // A transform-origin declaration without transform emits a v2 transforms row
+  // (identity matrix + origin) while the v1 TRANSFORM_REF slot stays AUX_NONE.
+  // v2WordsConsistentWithRecord must accept that row (v2TransformIsIdentity and
+  // its v2TransformCanonical/v2NumberClose helpers live in the v2 leaf module)
+  // instead of throwing a ReferenceError that silently drops the v2 context.
+  const node = el('div', { className: 'originOnly' });
+  const root = doc([node]);
+  const resolver = new StyleResolver();
+  resolver.setRules([{
+    selector: '.originOnly',
+    declarations: {
+      width: '40px',
+      height: '30px',
+      'transform-origin': '10px 20px',
+      'clip-path': 'inset(1px 2px 3px 4px)',
+      'box-shadow': '1px 2px 3px rgba(0, 0, 0, 0.5)',
+      filter: 'blur(1px) brightness(90%)',
+      'background-image': 'linear-gradient(45deg, rgb(1, 2, 3) 0%, rgb(4, 5, 6) 100%)',
+      'background-color': 'rgb(7, 8, 9)',
+    },
+  }]);
+  const res = resolver.resolveTree(root, { viewport: VP });
+  const record = res.styles.get(node);
+  const words = node.styleRecordV2;
+  const tables = res.sideTablesV2;
+  assert.ok(words instanceof Uint32Array, 'origin-only node carries v2 words');
+  assert.equal(readStyleU32(record, STYLE_U32.TRANSFORM_REF), AUX_NONE, 'v1 record has no transform handle');
+  assert.notEqual(words[SIDE_TABLE_REF_WORD.transforms] >>> 0, 0, 'v2 row carries an origin-only transforms row');
+
+  const extras = resolver.getBoxExtras(node);
+  const legacy = normalizeStyle(record, res.sideTables, extras);
+  const mixedWithExtras = normalizeStyle(record, res.sideTables, extras, {
+    styleRecordV2: words,
+    sideTablesV2: tables,
+  });
+  assert.ok(hasV2Meta(mixedWithExtras), 'mixed origin-only record keeps the v2 context/meta');
+  assert.deepEqual(mixedWithExtras, legacy, 'mixed origin-only normalization equals the legacy oracle');
+
+  // Mixed inputs with NO extras/side tables: row-owned fields must still come
+  // from the v2 rows (before the fix the v2 context was silently dropped and
+  // these fields were lost).
+  const mixedRowOnly = normalizeStyle(record, null, null, {
+    styleRecordV2: words,
+    sideTablesV2: tables,
+  });
+  assert.ok(hasV2Meta(mixedRowOnly), 'mixed (extras=null) keeps the v2 context/meta');
+  const meta = mixedRowOnly[Object.getOwnPropertySymbols(mixedRowOnly)[0]];
+  assert.equal(meta.transform.available, true);
+  assert.ok(meta.transform.record, 'transform meta record decoded from the origin-only row');
+  assert.ok(meta.shadow && meta.shadow.boxLayers.length === 1, 'shadow row owned on the mixed path');
+  assert.ok(meta.gradient && meta.gradient.raw, 'gradient row owned on the mixed path');
+  assert.ok(Array.isArray(mixedRowOnly.filter) && mixedRowOnly.filter.length === 2, 'filter row owned on the mixed path');
+  assert.ok(mixedRowOnly.clipPath && mixedRowOnly.clipPath.type === 'inset', 'clipShapes row owned on the mixed path');
+  assert.deepEqual(mixedRowOnly.transformOrigin, legacy.transformOrigin, 'transformOrigin matches the legacy oracle');
+  assert.deepEqual(mixedRowOnly.clipPath, legacy.clipPath, 'clipPath matches the legacy oracle');
+
+  const v2Only = normalizeStyle(null, null, null, { styleRecordV2: words, sideTablesV2: tables });
+  assert.deepEqual(mixedRowOnly.clipPath, v2Only.clipPath);
+  assert.deepEqual(mixedRowOnly.transformOrigin, v2Only.transformOrigin);
+  assert.deepEqual(mixedRowOnly.filter, v2Only.filter);
+  assert.deepEqual(mixedRowOnly.backdropFilter, v2Only.backdropFilter);
+
+  // Plan parity for the origin-only node (v1 record+extras vs raw v2 row).
+  const rects = new Map([
+    [root, { x: 0, y: 0, width: 400, height: 300 }],
+    [node, { x: 10, y: 10, width: 40, height: 30 }],
+  ]);
+  const baseArgs = {
+    root,
+    layoutOf: (n) => rects.get(n) || null,
+    viewport: VP,
+    textRunsProvider: () => null,
+    resourceMap: {},
+  };
+  const legacyPlan = buildRenderPlan({
+    ...baseArgs,
+    styleOf: (n) => res.styles.get(n) || null,
+    sideTables: res.sideTables,
+    boxExtrasOf: (n) => resolver.getBoxExtras(n),
+    backgroundLayersOf: (n) => resolver.getBackgroundLayers(n),
+  });
+  const v2Plan = buildRenderPlan({
+    ...baseArgs,
+    styleOf: (n) => (n === node ? words : null),
+    sideTables: null,
+    styleRecordV2SideTables: tables,
+  });
+  assert.equal(JSON.stringify(v2Plan), JSON.stringify(legacyPlan), 'origin-only plan JSON is byte-identical');
+  assert.ok(v2Plan.items.some((item) => item.nodeId === node.nodeId && item.role === 'shadow'));
+  assert.ok(v2Plan.items.some((item) => item.nodeId === node.nodeId && item.clipPath && item.clipPath.type === 'inset'));
+
+  // Direct verification of the leaf helper that threw ReferenceError before
+  // the helpers moved into style-record-v2-normalize.mjs.
+  assert.equal(v2TransformIsIdentity([1, 0, 0, 1, 0, 0]), true);
+  assert.equal(v2TransformIsIdentity({ matrix: [1, 0, 0, 1, 0, 0] }), true);
+  assert.equal(v2TransformIsIdentity([1, 0, 0, 1, 10, 0]), false);
+  assert.equal(v2TransformIsIdentity({ matrix: [1, 0, 0, 1, 0, 0], pctW: [0.5, 0], pctH: [0, 0] }), false);
+  assert.equal(v2TransformIsIdentity(null), false);
 });

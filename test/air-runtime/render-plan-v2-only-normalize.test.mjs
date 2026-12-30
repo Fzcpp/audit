@@ -833,6 +833,22 @@ test('M308 v2-only path trusts provider rows only; node.styleRecordV2 stamps are
     styleOf: (node) => (node === plain ? res.styles.get(plain) : null),
   });
   assert.equal(mixedPlan.items.filter((item) => item.nodeId === plain.nodeId && item.role === 'shadow').length, 1);
+
+  // M308 r1: a raw v2 row returned by styleOf is a provider row; a differing
+  // untrusted node.styleRecordV2 stamp must not be read (no V2_ROW_CONFLICT
+  // abort) and must not override the raw row.
+  const stamp = new Uint32Array(words);
+  stamp[STYLE_V2_PAINT_WORD.BACKGROUND_COLOR_R] = f32Bits(0.5);
+  plain.styleRecordV2 = stamp;
+  try {
+    const rawRowWithStamp = buildRenderPlan({ ...baseArgs, styleOf: (node) => (node === plain ? words : null) });
+    const bgItem = rawRowWithStamp.items.find((item) => item.nodeId === plain.nodeId && item.role === 'background');
+    assert.ok(bgItem, 'background item emitted from the raw v2 row despite a differing node stamp');
+    assert.ok(Math.abs(bgItem.color[0] - 21 / 255) < 1e-6, `raw row color wins over the untrusted stamp (got ${bgItem.color[0]})`);
+    assert.equal(JSON.stringify(rawRowWithStamp), JSON.stringify(rawRowPlan), 'differing node stamp does not change the raw-row plan');
+  } finally {
+    plain.styleRecordV2 = words;
+  }
 });
 
 test('M308 v2-only fails closed typed on invalid rows, refs, tables and values', () => {

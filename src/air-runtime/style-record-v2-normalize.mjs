@@ -936,6 +936,29 @@ export const LEGACY_OVERFLOW_NAME_BY_CODE = (() => {
 
 export const V2_DISPLAY_KEYWORD_SET = new Set(V2_DISPLAY_NAME.values());
 
+export function v2NumberClose(a, b) {
+  return typeof a === 'number' && typeof b === 'number' && Number.isFinite(a) && Number.isFinite(b)
+    && (a === b || Math.abs(a - b) <= 1e-6);
+}
+
+export function v2TransformCanonical(record) {
+  if (!record) return null;
+  let matrix = null;
+  let pctW = [0, 0];
+  let pctH = [0, 0];
+  if (Array.isArray(record) || ArrayBuffer.isView(record)) {
+    if (record.length !== 6) return null;
+    matrix = Array.from(record, (v) => Number(v));
+  } else if (typeof record === 'object') {
+    if (!Array.isArray(record.matrix) || record.matrix.length !== 6) return null;
+    matrix = record.matrix.map((v) => Number(v));
+    if (Array.isArray(record.pctW)) pctW = [Number(record.pctW[0] || 0), Number(record.pctW[1] || 0)];
+    if (Array.isArray(record.pctH)) pctH = [Number(record.pctH[0] || 0), Number(record.pctH[1] || 0)];
+  } else return null;
+  if (!matrix.every(Number.isFinite) || !pctW.every(Number.isFinite) || !pctH.every(Number.isFinite)) return null;
+  return { matrix, pctW, pctH };
+}
+
 export function v2TransformIsIdentity(record) {
   const c = v2TransformCanonical(record);
   if (!c) return false;
