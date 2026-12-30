@@ -346,6 +346,28 @@
  *     exports are absent the descriptor falls back to the JS
  *     `filterMatrixFor` / `composeFilterMatrices` re-derive path unchanged.
  *
+ * M452 GEOM-2 background-layer geometry table (kernel Cargo feature
+ * `abi-v10`, export feature-detection):
+ *   - Binding: when the bound core exports the 3 abi-v10 entry points
+ *     (`air_render_bg_geometry_count` / `_ptr` / `_stride_floats`, probed to
+ *     stride 24 f32) the adapter marks `bgGeometryAvailable`; a partial
+ *     surface (dist-v2/v3/v4 cores or an abi-v9 kernel; dist-v5 carries the
+ *     abi-v10 exports) leaves it false and the adapter never calls the
+ *     abi-v10 exports. A wrong stride fails closed with `STRIDE_MISMATCH`, a
+ *     throwing probe with `STRIDE_PROBE_FAILED`.
+ *   - Decode: one 24-f32 row per concrete tile, or one summary row per layer
+ *     (`tileCount = 0`) carrying the `BG_GEOMETRY_FLAG` outcome bits:
+ *     `[nodeId, layerIndex, layerCount, tileIndex, tileCount, layerKind,
+ *     sizeKind, repeatX, repeatY, clip, origin, flags, tileRect x/y/w/h,
+ *     areaRect x/y/w/h, imageRect x/y/w/h]`. Rows are validated fail-closed
+ *     (integer header fields, enum codes, known flag bits, flag outcome
+ *     consistency, finite rects, contiguous `tileIndex` 0..tileCount-1 row
+ *     groups with identical layer metadata, summary rows with zero tileRect)
+ *     and materialize `plan.bgGeometry` / `out.bgGeometryRows` (decoded
+ *     records with code names and flag booleans). When the exports are absent
+ *     the mirror stays empty and the JS `applyBackgroundGeometryToPlan`
+ *     re-derive path is unchanged.
+ *
  * Core ABI v3 handoff segments: `buildFromSegments(input, segments)` (or
  * `buildPlan({ ...input, segments })`) consumes `STYLE_ROWS` (kind 1),
  * `STYLE_UST1` (kind 2) and `LAYOUT_TREE_LINKS` (11) + `LAYOUT_CHILDREN` (12)
@@ -388,7 +410,15 @@ import {
   STYLE_RECORD_V2_STRIDE_WORDS,
   decodeStyleRecordV2Strict,
 } from '../air-contracts/style-record-v2.mjs';
-import { SIDE_TABLE_HOST_OWNED_WORDS, SIDE_TABLE_KIND, SIDE_V2_BG_LAYER_KIND } from '../air-contracts/style-side-tables-core.mjs';
+import {
+  SIDE_TABLE_HOST_OWNED_WORDS,
+  SIDE_TABLE_KIND,
+  SIDE_V2_BG_CLIP,
+  SIDE_V2_BG_LAYER_KIND,
+  SIDE_V2_BG_ORIGIN,
+  SIDE_V2_BG_REPEAT,
+  SIDE_V2_BG_SIZE_KIND,
+} from '../air-contracts/style-side-tables-core.mjs';
 import { NODE_FLAGS } from '../air-contracts/abi.mjs';
 import { SVG_NS } from '../air-vnode/helpers.mjs';
 import { decodeUst1 } from '../air-contracts/ust1-codec.mjs';
@@ -603,6 +633,80 @@ export const RENDER_PLAN_CORE_ABI_V9_EXPORTS = Object.freeze([
   'air_render_filter_matrix_ptr',
   'air_render_filter_matrix_stride_floats',
 ]);
+// M452 GEOM-2 G2-b (kernel Cargo feature `abi-v10`, export feature-detected):
+// the kernel resolves the UST1 `backgroundLayers` per-layer geometry fields
+// (size / position / repeat / clip / origin) into a 24-f32 row table through
+// `air_render_bg_geometry_count` / `_ptr` / `_stride_floats`:
+// `[nodeId, layerIndex, layerCount, tileIndex, tileCount, layerKind, sizeKind,
+// repeatX, repeatY, clip, origin, flags, tileRect x/y/w/h, areaRect x/y/w/h,
+// imageRect x/y/w/h]`. One row per concrete tile, or one summary row per
+// layer (`tileCount = 0`) carrying the `BG_GEOMETRY_FLAG` outcome bits.
+// Lower cores (abi-v9 and below, including the committed dist-v4 core) lack
+// these exports and keep an empty mirror plus the JS
+// `applyBackgroundGeometryToPlan` re-derive path; dist-v5 carries them (M439).
+export const BG_GEOMETRY_STRIDE_FLOATS = 24;
+export const BG_GEOMETRY_OFF = Object.freeze({
+  NODE_ID: 0,
+  LAYER_INDEX: 1,
+  LAYER_COUNT: 2,
+  TILE_INDEX: 3,
+  TILE_COUNT: 4,
+  LAYER_KIND: 5,
+  SIZE_KIND: 6,
+  REPEAT_X: 7,
+  REPEAT_Y: 8,
+  CLIP: 9,
+  ORIGIN: 10,
+  FLAGS: 11,
+  TILE_RECT: 12,
+  AREA_RECT: 16,
+  IMAGE_RECT: 20,
+});
+export const BG_GEOMETRY_FLAG = Object.freeze({
+  KEEP_LEGACY: 1 << 0,
+  EMPTY: 1 << 1,
+  TILE_BUDGET: 1 << 2,
+  CLIP_TEXT: 1 << 3,
+});
+export const BG_GEOMETRY_FLAG_KNOWN_MASK = 0xf;
+export const BG_GEOMETRY_LAYER_KIND_BY_CODE = Object.freeze({
+  [SIDE_V2_BG_LAYER_KIND.color]: 'color',
+  [SIDE_V2_BG_LAYER_KIND.gradient]: 'gradient',
+  [SIDE_V2_BG_LAYER_KIND.image]: 'image',
+  [SIDE_V2_BG_LAYER_KIND.text]: 'text',
+});
+export const BG_GEOMETRY_SIZE_KIND_BY_CODE = Object.freeze({
+  [SIDE_V2_BG_SIZE_KIND.unset]: 'unset',
+  [SIDE_V2_BG_SIZE_KIND.auto]: 'auto',
+  [SIDE_V2_BG_SIZE_KIND.cover]: 'cover',
+  [SIDE_V2_BG_SIZE_KIND.contain]: 'contain',
+  [SIDE_V2_BG_SIZE_KIND.explicit]: 'explicit',
+});
+export const BG_GEOMETRY_REPEAT_BY_CODE = Object.freeze({
+  [SIDE_V2_BG_REPEAT.unset]: 'unset',
+  [SIDE_V2_BG_REPEAT.repeat]: 'repeat',
+  [SIDE_V2_BG_REPEAT.noRepeat]: 'no-repeat',
+  [SIDE_V2_BG_REPEAT.space]: 'space',
+  [SIDE_V2_BG_REPEAT.round]: 'round',
+});
+export const BG_GEOMETRY_CLIP_BY_CODE = Object.freeze({
+  [SIDE_V2_BG_CLIP.unset]: 'unset',
+  [SIDE_V2_BG_CLIP.borderBox]: 'border-box',
+  [SIDE_V2_BG_CLIP.paddingBox]: 'padding-box',
+  [SIDE_V2_BG_CLIP.contentBox]: 'content-box',
+  [SIDE_V2_BG_CLIP.text]: 'text',
+});
+export const BG_GEOMETRY_ORIGIN_BY_CODE = Object.freeze({
+  [SIDE_V2_BG_ORIGIN.unset]: 'unset',
+  [SIDE_V2_BG_ORIGIN.borderBox]: 'border-box',
+  [SIDE_V2_BG_ORIGIN.paddingBox]: 'padding-box',
+  [SIDE_V2_BG_ORIGIN.contentBox]: 'content-box',
+});
+export const RENDER_PLAN_CORE_ABI_V10_EXPORTS = Object.freeze([
+  'air_render_bg_geometry_count',
+  'air_render_bg_geometry_ptr',
+  'air_render_bg_geometry_stride_floats',
+]);
 // Enumerable marker attached to `packed` / `drawPacked` when the kernel
 // itself expanded the instance stream (abi-v7 range table present). Consumers
 // use it to skip JS renderer repack; enumerable so spread/clone wrappers keep
@@ -748,6 +852,7 @@ export const RENDER_PLAN_CORE_FEATURE = Object.freeze({
   PSEUDO_TEXT_GRADIENT: 27,
   PSEUDO_CONTENT_BOX_UNIT: 28,
   TEXT_GRADIENT_STOPS: 29,
+  BG_GEOMETRY_PADDING_UNIT: 30,
 });
 
 export const RENDER_PLAN_CORE_FEATURE_NAME = Object.freeze({
@@ -780,6 +885,7 @@ export const RENDER_PLAN_CORE_FEATURE_NAME = Object.freeze({
   27: 'pseudo-text-gradient',
   28: 'pseudo-content-box-unit',
   29: 'text-gradient-stops',
+  30: 'bg-geometry-padding-unit',
 });
 
 export const RENDER_PLAN_CORE_ERROR = Object.freeze({
@@ -1336,6 +1442,44 @@ export function validateRenderPlanCoreBinding(coreInput) {
     }
     filterMatrixAvailable = true;
   }
+  // M452 GEOM-2: export feature-detection for the kernel abi-v10
+  // background-layer geometry table. All 3 entry points must be functions and
+  // the row-stride probe must report 24 f32 words; a partial surface
+  // (dist-v2/v3/v4 cores, or an abi-v9 kernel; dist-v5 carries the abi-v10
+  // exports) leaves `bgGeometryAvailable` false so the adapter keeps an empty
+  // mirror, never calls the abi-v10 exports and leaves the JS
+  // `applyBackgroundGeometryToPlan` re-derive path untouched.
+  const bgGeometryFns = {};
+  let bgGeometryExportsPresent = true;
+  for (const name of RENDER_PLAN_CORE_ABI_V10_EXPORTS) {
+    const res = readProp(exportsObj, name);
+    if (!res.ok || typeof res.value !== 'function') {
+      bgGeometryExportsPresent = false;
+      break;
+    }
+    bgGeometryFns[name] = res.value;
+  }
+  let bgGeometryAvailable = false;
+  let bgGeometryStrideFloats = 0;
+  if (bgGeometryExportsPresent) {
+    try {
+      bgGeometryStrideFloats = bgGeometryFns.air_render_bg_geometry_stride_floats.call(exportsObj);
+    } catch (error) {
+      throw coreError(
+        `render-plan abi-v10 bg-geometry stride probe threw: ${errorText(error)}`,
+        RENDER_PLAN_CORE_ERROR.STRIDE_PROBE_FAILED,
+        { stride: 'bgGeometry', cause: error },
+      );
+    }
+    if (bgGeometryStrideFloats !== BG_GEOMETRY_STRIDE_FLOATS) {
+      throw coreError(
+        `render-plan abi-v10 bg-geometry stride mismatch: ${String(bgGeometryStrideFloats)} != ${BG_GEOMETRY_STRIDE_FLOATS}`,
+        RENDER_PLAN_CORE_ERROR.STRIDE_MISMATCH,
+        { stride: 'bgGeometryFloats', actual: bgGeometryStrideFloats, expected: BG_GEOMETRY_STRIDE_FLOATS },
+      );
+    }
+    bgGeometryAvailable = true;
+  }
   return Object.freeze({
     exports: exportsObj,
     memory,
@@ -1350,6 +1494,7 @@ export function validateRenderPlanCoreBinding(coreInput) {
     s2fAvailable,
     s2iAvailable,
     filterMatrixAvailable,
+    bgGeometryAvailable,
     resourceStrideU32,
     imageItemStrideFloats,
     groupStrideFloats,
@@ -1359,6 +1504,7 @@ export function validateRenderPlanCoreBinding(coreInput) {
     bgLayerInfoStrideFloats,
     itemInstanceRangeStrideU32,
     filterMatrixStrideFloats,
+    bgGeometryStrideFloats,
   });
 }
 
@@ -1776,6 +1922,24 @@ export function createRenderPlanCoreAdapter(coreInput) {
         );
       }
     }
+    // M452 GEOM-2: background-layer geometry table (stride 24 f32), present
+    // only on abi-v10 cores. Rows are one per concrete tile, or one summary
+    // row per layer (`tileCount = 0`) carrying `BG_GEOMETRY_FLAG` outcome bits.
+    let bgGeometryCount = 0;
+    let bgGeometry = new Float32Array(0);
+    if (binding.bgGeometryAvailable) {
+      bgGeometryCount = e.air_render_bg_geometry_count(handle) >>> 0;
+      if (bgGeometryCount > 0) {
+        bgGeometry = readOutputView(
+          'bgGeometry',
+          e.air_render_bg_geometry_ptr(handle) >>> 0,
+          bgGeometryCount,
+          BG_GEOMETRY_STRIDE_FLOATS,
+          Float32Array,
+          { bgGeometryCount },
+        );
+      }
+    }
     return decodeKernelOutputs({
       planVersion,
       itemCount,
@@ -1808,6 +1972,9 @@ export function createRenderPlanCoreAdapter(coreInput) {
       itemInstanceRanges,
       itemInstanceRangeCount,
       itemInstanceRangeStride,
+      bgGeometry,
+      bgGeometryCount,
+      bgGeometryAvailable: binding.bgGeometryAvailable,
       prepared,
     });
   }
@@ -2038,6 +2205,9 @@ export function createRenderPlanCoreAdapter(coreInput) {
     // M431 COMP-1: same non-enumerable convention for the abi-v9 composed
     // filter-matrix table feature detection.
     Object.defineProperty(info, 'filterMatrixAvailable', { value: binding.filterMatrixAvailable, enumerable: false });
+    // M452 GEOM-2: same non-enumerable convention for the abi-v10
+    // background-layer geometry table feature detection.
+    Object.defineProperty(info, 'bgGeometryAvailable', { value: binding.bgGeometryAvailable, enumerable: false });
     return Object.freeze(info);
   }
 
@@ -2056,6 +2226,7 @@ export function createRenderPlanCoreAdapter(coreInput) {
     get s2fAvailable() { return binding.s2fAvailable; },
     get s2iAvailable() { return binding.s2iAvailable; },
     get filterMatrixAvailable() { return binding.filterMatrixAvailable; },
+    get bgGeometryAvailable() { return binding.bgGeometryAvailable; },
     get requiredExports() { return binding.requiredExports; },
     get disposed() { return state.disposed; },
     get handle() { return state.handle; },
@@ -2917,6 +3088,164 @@ function decodeBgLayerInfoRows(bgLayerInfo) {
       layerType: Math.round(bgLayerInfo[base + BG_LAYER_INFO_OFF.LAYER_TYPE]),
     };
   }
+  return out;
+}
+
+// M452 GEOM-2: decode and validate the abi-v10 background-layer geometry
+// table (stride 24 f32, one row per concrete tile or one summary row per
+// layer with `tileCount = 0`). Fail-closed: every integer field, enum code,
+// flag bit, rect and the per-layer row grouping (contiguous rows starting at
+// `tileIndex = 0` with identical layer metadata, `tileCount` rows for a tile
+// layer or exactly one summary row) is validated; any violation throws
+// INVALID_OUTPUT_RANGE with `label: 'bgGeometry'`.
+function decodeBgGeometryRows(words, rowCount) {
+  if (rowCount === 0) return [];
+  const expectedWords = rowCount * BG_GEOMETRY_STRIDE_FLOATS;
+  if (!(words instanceof Float32Array) || words.length !== expectedWords) {
+    throw coreError(
+      `render-plan kernel bg-geometry table has ${words instanceof Float32Array ? words.length : 0} f32 word(s), expected ${expectedWords} for ${rowCount} row(s) x ${BG_GEOMETRY_STRIDE_FLOATS}`,
+      RENDER_PLAN_CORE_ERROR.INVALID_OUTPUT_RANGE,
+      { label: 'bgGeometry', rowCount, words: words instanceof Float32Array ? words.length : 0 },
+    );
+  }
+  const out = new Array(rowCount);
+  let group = null;
+  const fail = (row, field, value, extra = {}) => {
+    throw coreError(
+      `render-plan kernel bg-geometry row ${row} has an invalid ${field} (${String(value)})`,
+      RENDER_PLAN_CORE_ERROR.INVALID_OUTPUT_RANGE,
+      { label: 'bgGeometry', row, field, value, ...extra },
+    );
+  };
+  const closeGroup = (row) => {
+    if (!group) return;
+    const expected = group.tileCount > 0 ? group.tileCount : 1;
+    if (group.observed !== expected) {
+      throw coreError(
+        `render-plan kernel bg-geometry layer group (node ${group.nodeId}, layer ${group.layerIndex}) has ${group.observed} row(s), expected ${expected}`,
+        RENDER_PLAN_CORE_ERROR.INVALID_OUTPUT_RANGE,
+        { label: 'bgGeometry', row, nodeId: group.nodeId, layerIndex: group.layerIndex, observed: group.observed, expected },
+      );
+    }
+    group = null;
+  };
+  const groupFields = ['nodeId', 'layerIndex', 'layerCount', 'tileCount', 'layerKind', 'sizeKind', 'repeatX', 'repeatY', 'clip', 'origin', 'flags'];
+  for (let i = 0; i < rowCount; i += 1) {
+    const base = i * BG_GEOMETRY_STRIDE_FLOATS;
+    const intField = (off, field) => {
+      const value = words[base + off];
+      if (!Number.isFinite(value) || !Number.isInteger(value)) fail(i, field, value);
+      return value;
+    };
+    const nodeId = intField(BG_GEOMETRY_OFF.NODE_ID, 'nodeId');
+    const layerIndex = intField(BG_GEOMETRY_OFF.LAYER_INDEX, 'layerIndex');
+    const layerCount = intField(BG_GEOMETRY_OFF.LAYER_COUNT, 'layerCount');
+    const tileIndex = intField(BG_GEOMETRY_OFF.TILE_INDEX, 'tileIndex');
+    const tileCount = intField(BG_GEOMETRY_OFF.TILE_COUNT, 'tileCount');
+    const layerKind = intField(BG_GEOMETRY_OFF.LAYER_KIND, 'layerKind');
+    const sizeKind = intField(BG_GEOMETRY_OFF.SIZE_KIND, 'sizeKind');
+    const repeatX = intField(BG_GEOMETRY_OFF.REPEAT_X, 'repeatX');
+    const repeatY = intField(BG_GEOMETRY_OFF.REPEAT_Y, 'repeatY');
+    const clip = intField(BG_GEOMETRY_OFF.CLIP, 'clip');
+    const origin = intField(BG_GEOMETRY_OFF.ORIGIN, 'origin');
+    const flags = intField(BG_GEOMETRY_OFF.FLAGS, 'flags');
+    if (layerIndex < 0 || layerCount < 1 || layerIndex >= layerCount) {
+      fail(i, 'layerIndex', layerIndex, { layerCount });
+    }
+    if (tileIndex < 0 || tileCount < 0) fail(i, 'tileCount', tileCount, { tileIndex });
+    if (BG_GEOMETRY_LAYER_KIND_BY_CODE[layerKind] === undefined) fail(i, 'layerKind', layerKind);
+    if (BG_GEOMETRY_SIZE_KIND_BY_CODE[sizeKind] === undefined) fail(i, 'sizeKind', sizeKind);
+    if (BG_GEOMETRY_REPEAT_BY_CODE[repeatX] === undefined) fail(i, 'repeatX', repeatX);
+    if (BG_GEOMETRY_REPEAT_BY_CODE[repeatY] === undefined) fail(i, 'repeatY', repeatY);
+    if (BG_GEOMETRY_CLIP_BY_CODE[clip] === undefined) fail(i, 'clip', clip);
+    if (BG_GEOMETRY_ORIGIN_BY_CODE[origin] === undefined) fail(i, 'origin', origin);
+    if ((flags & ~BG_GEOMETRY_FLAG_KNOWN_MASK) !== 0) fail(i, 'flags', flags, { reason: 'unknown-flag-bit' });
+    const keepLegacy = (flags & BG_GEOMETRY_FLAG.KEEP_LEGACY) !== 0;
+    const empty = (flags & BG_GEOMETRY_FLAG.EMPTY) !== 0;
+    const tileBudget = (flags & BG_GEOMETRY_FLAG.TILE_BUDGET) !== 0;
+    const clipText = (flags & BG_GEOMETRY_FLAG.CLIP_TEXT) !== 0;
+    if (keepLegacy && empty) fail(i, 'flags', flags, { reason: 'keep-legacy-and-empty' });
+    if (tileBudget && !keepLegacy) fail(i, 'flags', flags, { reason: 'tile-budget-without-keep-legacy' });
+    if (clipText !== (clip === SIDE_V2_BG_CLIP.text)) {
+      fail(i, 'flags', flags, { reason: 'clip-text-flag-mismatch', clip });
+    }
+    if (tileCount === 0) {
+      if (tileIndex !== 0) fail(i, 'tileIndex', tileIndex, { tileCount });
+      if (!keepLegacy && !empty) fail(i, 'flags', flags, { reason: 'summary-row-without-outcome' });
+    } else {
+      if (keepLegacy || empty || tileBudget) fail(i, 'flags', flags, { reason: 'tile-row-with-outcome-flag', tileCount });
+      if (tileIndex >= tileCount) fail(i, 'tileIndex', tileIndex, { tileCount });
+    }
+    const rectAt = (off, field) => {
+      const rect = [words[base + off], words[base + off + 1], words[base + off + 2], words[base + off + 3]];
+      for (let k = 0; k < 4; k += 1) {
+        if (!Number.isFinite(rect[k])) fail(i, `${field}[${k}]`, rect[k]);
+      }
+      return rect;
+    };
+    const tileRect = rectAt(BG_GEOMETRY_OFF.TILE_RECT, 'tileRect');
+    const areaRect = rectAt(BG_GEOMETRY_OFF.AREA_RECT, 'areaRect');
+    const imageRect = rectAt(BG_GEOMETRY_OFF.IMAGE_RECT, 'imageRect');
+    if (tileCount === 0 && (tileRect[0] !== 0 || tileRect[1] !== 0 || tileRect[2] !== 0 || tileRect[3] !== 0)) {
+      fail(i, 'tileRect', tileRect, { reason: 'summary-row-tile-rect-nonzero' });
+    }
+    if (tileIndex === 0) closeGroup(i);
+    if (!group) {
+      group = {
+        nodeId,
+        layerIndex,
+        layerCount,
+        tileCount,
+        layerKind,
+        sizeKind,
+        repeatX,
+        repeatY,
+        clip,
+        origin,
+        flags,
+        observed: 0,
+      };
+    } else {
+      const values = { nodeId, layerIndex, layerCount, tileCount, layerKind, sizeKind, repeatX, repeatY, clip, origin, flags };
+      for (const field of groupFields) {
+        if (values[field] !== group[field]) {
+          fail(i, field, values[field], { expected: group[field], reason: 'layer-group-metadata-mismatch' });
+        }
+      }
+      if (tileIndex !== group.observed) {
+        fail(i, 'tileIndex', tileIndex, { expected: group.observed, reason: 'layer-group-tile-index-gap' });
+      }
+    }
+    group.observed += 1;
+    out[i] = {
+      nodeId,
+      layerIndex,
+      layerCount,
+      tileIndex,
+      tileCount,
+      layerKind,
+      layerKindName: BG_GEOMETRY_LAYER_KIND_BY_CODE[layerKind],
+      sizeKind,
+      sizeKindName: BG_GEOMETRY_SIZE_KIND_BY_CODE[sizeKind],
+      repeatX,
+      repeatY,
+      repeatXName: BG_GEOMETRY_REPEAT_BY_CODE[repeatX],
+      repeatYName: BG_GEOMETRY_REPEAT_BY_CODE[repeatY],
+      clip,
+      clipName: BG_GEOMETRY_CLIP_BY_CODE[clip],
+      origin,
+      originName: BG_GEOMETRY_ORIGIN_BY_CODE[origin],
+      flags,
+      keepLegacy,
+      empty,
+      tileBudget,
+      clipText,
+      tileRect,
+      areaRect,
+      imageRect,
+    };
+  }
+  closeGroup(rowCount);
   return out;
 }
 
@@ -7701,6 +8030,15 @@ function decodeKernelOutputs(out) {
     layerEntries.sort((a, b) => a.order - b.order);
     for (const entry of layerEntries) backgroundLayers.push(entry.entry);
   }
+  // M452 GEOM-2: decode the abi-v10 background-layer geometry table when the
+  // bound core exposes the exports (dist-v5). Lower cores keep an empty
+  // mirror and never call the abi-v10 exports; the JS
+  // `applyBackgroundGeometryToPlan` re-derive path stays untouched there.
+  const bgGeometryAvailable = out.bgGeometryAvailable === true;
+  const bgGeometryCount = bgGeometryAvailable ? (out.bgGeometryCount >>> 0) : 0;
+  const bgGeometryRows = bgGeometryAvailable
+    ? decodeBgGeometryRows(out.bgGeometry, bgGeometryCount)
+    : [];
   const plan = {
     items,
     boxes,
@@ -7710,6 +8048,7 @@ function decodeKernelOutputs(out) {
     filters,
     groups,
     backgroundLayers,
+    bgGeometry: bgGeometryRows,
     backgroundClipText: [],
     textDecorations,
     selectionHighlights,
@@ -7922,6 +8261,8 @@ function decodeKernelOutputs(out) {
     imageItemCount: imageRecords.length,
     bgLayerInfoRows: bgLayerInfoRecords,
     bgLayerInfoCount: bgLayerInfoRecords.length,
+    bgGeometryRows,
+    bgGeometryCount: bgGeometryRows.length,
     groups,
     groupCount: groups.length,
     filterStates,
