@@ -125,9 +125,21 @@ import {
   UNIT,
   VISIBILITY,
   WHITE_SPACE,
+  createStyleRecord,
   readStyleF32,
   readStyleU32,
 } from '../air-contracts/style-contract.mjs';
+import {
+  STYLE_RECORD_V2_STRIDE_WORDS,
+  STYLE_V2_ENUM,
+  STYLE_V2_KIND,
+  STYLE_V2_REV1_DISPLAY_OVERRIDE,
+  STYLE_V2_REV1_WORD,
+  STYLE_V2_UNIT,
+  STYLE_V2_WORD,
+} from '../air-contracts/style-record-v2.mjs';
+import { SIDE_TABLE_REF_WORD } from '../air-contracts/style-side-tables-core.mjs';
+import { STYLE_V2_PAINT_WORD } from '../air-style/style-record-v2-emit.mjs';
 import { toCamelStyleProp } from '../air-vnode/helpers.mjs';
 
 function reverseEnum(enumObject, overrides = {}) {
@@ -485,6 +497,29 @@ function fmtPx(value) {
 
 function fmtSeconds(value) {
   return `${fmtNum(value)}s`;
+}
+
+// Kernel v2 side-table rows store durations as float32 (0.3 reads back as
+// 0.30000001192092896); round the ~7 significant digits the same way fmtNum
+// does before handing records to the CSS shorthand serializers.
+function roundTimeSeconds(value) {
+  const n = Number(value);
+  if (!Number.isFinite(n) || n === 0) return 0;
+  const abs = Math.abs(n);
+  const decimals = Math.max(0, Math.min(12, 6 - Math.floor(Math.log10(abs))));
+  return Number(n.toFixed(decimals));
+}
+
+function roundRecordTimes(records) {
+  const list = normalizeRecords(records);
+  if (!list) return records;
+  return list.map((rec) => (rec && typeof rec === 'object'
+    ? {
+      ...rec,
+      duration: roundTimeSeconds(rec.duration === undefined ? 0 : rec.duration),
+      delay: roundTimeSeconds(rec.delay === undefined ? 0 : rec.delay),
+    }
+    : rec));
 }
 
 const BORDER_STYLE_ONLY_KEYWORDS = new Set([
@@ -1443,6 +1478,379 @@ class ComputedStyleSnapshot {
 
 export { ComputedStyleSnapshot };
 
+// ---------------------------------------------------------------------------
+// StyleRecord v2 (128-word) support.
+//
+// Under the default kernel style mode the resolver view's `resolveNode` /
+// `resolvePseudo` return 128-word StyleRecord v2 rows (layout words 0..85,
+// paint/font words 86..107, side-table refs 108..119). The snapshot builder
+// below reads the legacy 80-word layout, so a v2 row is projected once per
+// query into an equivalent v1 record, while the v2-native side channels
+// (computed box, shadows, animation, grid/table, text extras) feed the entry
+// fields the JS resolver used to supply. The JS resolver's effective-map
+// path stays authoritative whenever it is present (explicit 'js' mode).
+// ---------------------------------------------------------------------------
+
+const V2_F32_SCRATCH = new Float32Array(1);
+const V2_U32_SCRATCH = new Uint32Array(V2_F32_SCRATCH.buffer);
+
+function isStyleRecordV2Row(record) {
+  return record instanceof Uint32Array && record.length >= STYLE_RECORD_V2_STRIDE_WORDS;
+}
+
+function readV2F32Word(words, index) {
+  V2_U32_SCRATCH[0] = words[index] >>> 0;
+  const value = V2_F32_SCRATCH[0];
+  return Number.isFinite(value) ? (value === 0 ? 0 : value) : 0;
+}
+
+function reverseV2KeywordTable(table) {
+  const out = {};
+  for (const key of Object.keys(table)) out[table[key]] = key;
+  return out;
+}
+
+function legacyKeywordCodeTable(namesByCode) {
+  const out = {};
+  for (const key of Object.keys(namesByCode)) out[namesByCode[key]] = Number(key);
+  return out;
+}
+
+const V2_DISPLAY_KEYWORD = reverseV2KeywordTable(STYLE_V2_ENUM.display);
+const V2_POSITION_KEYWORD = reverseV2KeywordTable(STYLE_V2_ENUM.position);
+const V2_BOX_SIZING_KEYWORD = reverseV2KeywordTable(STYLE_V2_ENUM.boxSizing);
+const V2_OVERFLOW_KEYWORD = reverseV2KeywordTable(STYLE_V2_ENUM.overflow);
+const V2_FLEX_DIRECTION_KEYWORD = reverseV2KeywordTable(STYLE_V2_ENUM.flexDirection);
+const V2_FLEX_WRAP_KEYWORD = reverseV2KeywordTable(STYLE_V2_ENUM.flexWrap);
+const V2_ALIGNMENT_KEYWORD = reverseV2KeywordTable(STYLE_V2_ENUM.alignment);
+const V2_TEXT_ALIGN_KEYWORD = reverseV2KeywordTable(STYLE_V2_ENUM.textAlign);
+const V2_WHITE_SPACE_KEYWORD = reverseV2KeywordTable(STYLE_V2_ENUM.whiteSpace);
+const V2_DISPLAY_OVERRIDE_KEYWORD = reverseV2KeywordTable(STYLE_V2_REV1_DISPLAY_OVERRIDE);
+
+const LEGACY_DISPLAY_CODE = legacyKeywordCodeTable(DISPLAY_NAMES);
+const LEGACY_POSITION_CODE = legacyKeywordCodeTable(POSITION_NAMES);
+const LEGACY_BOX_SIZING_CODE = legacyKeywordCodeTable(BOX_SIZING_NAMES);
+const LEGACY_OVERFLOW_CODE = legacyKeywordCodeTable(OVERFLOW_NAMES);
+const LEGACY_FLEX_DIRECTION_CODE = legacyKeywordCodeTable(FLEX_DIRECTION_NAMES);
+const LEGACY_FLEX_WRAP_CODE = legacyKeywordCodeTable(FLEX_WRAP_NAMES);
+const LEGACY_ALIGN_CODE = legacyKeywordCodeTable(ALIGN_NAMES);
+const LEGACY_JUSTIFY_CODE = legacyKeywordCodeTable(JUSTIFY_NAMES);
+const LEGACY_TEXT_ALIGN_CODE = legacyKeywordCodeTable(TEXT_ALIGN_NAMES);
+const LEGACY_WHITE_SPACE_CODE = legacyKeywordCodeTable(WHITE_SPACE_NAMES);
+
+const V2_UNIT_TO_V1_UNIT = Object.freeze({
+  [STYLE_V2_UNIT.px]: UNIT.PX,
+  [STYLE_V2_UNIT.percent]: UNIT.PCT,
+  [STYLE_V2_UNIT.em]: UNIT.EM,
+  [STYLE_V2_UNIT.rem]: UNIT.REM,
+  [STYLE_V2_UNIT.vw]: UNIT.VW,
+  [STYLE_V2_UNIT.vh]: UNIT.VH,
+  [STYLE_V2_UNIT.autoKeyword]: UNIT.AUTO,
+});
+
+const V2_UNIT_SLOT_SPECS = Object.freeze([
+  Object.freeze({ unitWord: STYLE_V2_WORD.LEFT_UNIT, valueWord: STYLE_V2_WORD.LEFT_VALUE, v1Slot: STYLE_U32.LEFT_U, noneDefault: false }),
+  Object.freeze({ unitWord: STYLE_V2_WORD.TOP_UNIT, valueWord: STYLE_V2_WORD.TOP_VALUE, v1Slot: STYLE_U32.TOP_U, noneDefault: false }),
+  Object.freeze({ unitWord: STYLE_V2_WORD.RIGHT_UNIT, valueWord: STYLE_V2_WORD.RIGHT_VALUE, v1Slot: STYLE_U32.RIGHT_U, noneDefault: false }),
+  Object.freeze({ unitWord: STYLE_V2_WORD.BOTTOM_UNIT, valueWord: STYLE_V2_WORD.BOTTOM_VALUE, v1Slot: STYLE_U32.BOTTOM_U, noneDefault: false }),
+  Object.freeze({ unitWord: STYLE_V2_WORD.WIDTH_UNIT, valueWord: STYLE_V2_WORD.WIDTH_VALUE, v1Slot: STYLE_U32.WIDTH_U, noneDefault: false }),
+  Object.freeze({ unitWord: STYLE_V2_WORD.HEIGHT_UNIT, valueWord: STYLE_V2_WORD.HEIGHT_VALUE, v1Slot: STYLE_U32.HEIGHT_U, noneDefault: false }),
+  Object.freeze({ unitWord: STYLE_V2_WORD.MIN_WIDTH_UNIT, valueWord: STYLE_V2_WORD.MIN_WIDTH_VALUE, v1Slot: STYLE_U32.MIN_W_U, noneDefault: false }),
+  Object.freeze({ unitWord: STYLE_V2_WORD.MAX_WIDTH_UNIT, valueWord: STYLE_V2_WORD.MAX_WIDTH_VALUE, v1Slot: STYLE_U32.MAX_W_U, noneDefault: true }),
+  Object.freeze({ unitWord: STYLE_V2_WORD.MIN_HEIGHT_UNIT, valueWord: STYLE_V2_WORD.MIN_HEIGHT_VALUE, v1Slot: STYLE_U32.MIN_H_U, noneDefault: false }),
+  Object.freeze({ unitWord: STYLE_V2_WORD.MAX_HEIGHT_UNIT, valueWord: STYLE_V2_WORD.MAX_HEIGHT_VALUE, v1Slot: STYLE_U32.MAX_H_U, noneDefault: true }),
+]);
+
+const V2_PX_SLOT_SPECS = Object.freeze([
+  Object.freeze({ unitWord: STYLE_V2_WORD.MARGIN_TOP_UNIT, valueWord: STYLE_V2_WORD.MARGIN_TOP_VALUE, v1Slot: STYLE_U32.MT, percentBase: 'width' }),
+  Object.freeze({ unitWord: STYLE_V2_WORD.MARGIN_LEFT_UNIT, valueWord: STYLE_V2_WORD.MARGIN_LEFT_VALUE, v1Slot: STYLE_U32.ML, percentBase: 'width' }),
+  Object.freeze({ unitWord: STYLE_V2_WORD.MARGIN_RIGHT_UNIT, valueWord: STYLE_V2_WORD.MARGIN_RIGHT_VALUE, v1Slot: STYLE_U32.MR, percentBase: 'width' }),
+  Object.freeze({ unitWord: STYLE_V2_WORD.MARGIN_BOTTOM_UNIT, valueWord: STYLE_V2_WORD.MARGIN_BOTTOM_VALUE, v1Slot: STYLE_U32.MB, percentBase: 'width' }),
+  Object.freeze({ unitWord: STYLE_V2_WORD.PADDING_TOP_UNIT, valueWord: STYLE_V2_WORD.PADDING_TOP_VALUE, v1Slot: STYLE_U32.PT, percentBase: 'width' }),
+  Object.freeze({ unitWord: STYLE_V2_WORD.PADDING_LEFT_UNIT, valueWord: STYLE_V2_WORD.PADDING_LEFT_VALUE, v1Slot: STYLE_U32.PL, percentBase: 'width' }),
+  Object.freeze({ unitWord: STYLE_V2_WORD.PADDING_RIGHT_UNIT, valueWord: STYLE_V2_WORD.PADDING_RIGHT_VALUE, v1Slot: STYLE_U32.PR, percentBase: 'width' }),
+  Object.freeze({ unitWord: STYLE_V2_WORD.PADDING_BOTTOM_UNIT, valueWord: STYLE_V2_WORD.PADDING_BOTTOM_VALUE, v1Slot: STYLE_U32.PB, percentBase: 'width' }),
+  Object.freeze({ unitWord: STYLE_V2_WORD.BORDER_TOP_WIDTH_UNIT, valueWord: STYLE_V2_WORD.BORDER_TOP_WIDTH_VALUE, v1Slot: STYLE_U32.BT, percentBase: 'width' }),
+  Object.freeze({ unitWord: STYLE_V2_WORD.BORDER_LEFT_WIDTH_UNIT, valueWord: STYLE_V2_WORD.BORDER_LEFT_WIDTH_VALUE, v1Slot: STYLE_U32.BL, percentBase: 'width' }),
+  Object.freeze({ unitWord: STYLE_V2_WORD.BORDER_RIGHT_WIDTH_UNIT, valueWord: STYLE_V2_WORD.BORDER_RIGHT_WIDTH_VALUE, v1Slot: STYLE_U32.BR, percentBase: 'width' }),
+  Object.freeze({ unitWord: STYLE_V2_WORD.BORDER_BOTTOM_WIDTH_UNIT, valueWord: STYLE_V2_WORD.BORDER_BOTTOM_WIDTH_VALUE, v1Slot: STYLE_U32.BB, percentBase: 'width' }),
+  Object.freeze({ unitWord: STYLE_V2_WORD.COLUMN_GAP_UNIT, valueWord: STYLE_V2_WORD.COLUMN_GAP_VALUE, v1Slot: STYLE_U32.GAP_X, percentBase: 'width' }),
+  Object.freeze({ unitWord: STYLE_V2_WORD.ROW_GAP_UNIT, valueWord: STYLE_V2_WORD.ROW_GAP_VALUE, v1Slot: STYLE_U32.GAP_Y, percentBase: 'height' }),
+]);
+
+function v2LengthToPx(words, spec, fontSize, viewport) {
+  const unit = words[spec.unitWord] >>> 0;
+  if (unit === STYLE_V2_UNIT.autoNone || unit === STYLE_V2_UNIT.autoKeyword) return 0;
+  const value = readV2F32Word(words, spec.valueWord);
+  switch (unit) {
+    case STYLE_V2_UNIT.px: return value;
+    case STYLE_V2_UNIT.percent: {
+      const base = spec.percentBase === 'height' ? viewport.height : viewport.width;
+      return (value / 100) * (Number.isFinite(base) ? base : 0);
+    }
+    case STYLE_V2_UNIT.em: return value * fontSize;
+    case STYLE_V2_UNIT.rem: return value * 16;
+    case STYLE_V2_UNIT.vw: return (value / 100) * (Number.isFinite(viewport.width) ? viewport.width : 0);
+    case STYLE_V2_UNIT.vh: return (value / 100) * (Number.isFinite(viewport.height) ? viewport.height : 0);
+    default: return 0;
+  }
+}
+
+function projectV2StyleRowToV1(words, viewport) {
+  const rec = createStyleRecord();
+  const u32 = rec.u32;
+  const f32 = rec.f32;
+  const vp = viewport && typeof viewport === 'object'
+    ? {
+      width: Number.isFinite(viewport.width) ? viewport.width : 0,
+      height: Number.isFinite(viewport.height) ? viewport.height : 0,
+    }
+    : { width: 0, height: 0 };
+
+  const fontSizeKind = words[STYLE_V2_WORD.FONT_SIZE_KIND] >>> 0;
+  const fontSize = fontSizeKind === STYLE_V2_KIND.scalar.value
+    ? readV2F32Word(words, STYLE_V2_WORD.FONT_SIZE_VALUE)
+    : 16;
+  f32[STYLE_U32.FONT_SIZE] = fontSize;
+
+  let displayCode = null;
+  const overrideCode = words[STYLE_V2_REV1_WORD.DISPLAY_OVERRIDE] >>> 0;
+  if (overrideCode !== 0) {
+    const keyword = V2_DISPLAY_OVERRIDE_KEYWORD[overrideCode];
+    if (keyword !== undefined && LEGACY_DISPLAY_CODE[keyword] !== undefined) {
+      displayCode = LEGACY_DISPLAY_CODE[keyword];
+    }
+  }
+  if (displayCode === null) {
+    const keyword = V2_DISPLAY_KEYWORD[words[STYLE_V2_WORD.DISPLAY] >>> 0];
+    if (keyword !== undefined && LEGACY_DISPLAY_CODE[keyword] !== undefined) {
+      displayCode = LEGACY_DISPLAY_CODE[keyword];
+    }
+  }
+  u32[STYLE_U32.DISPLAY] = (displayCode === null ? DISPLAY.BLOCK : displayCode) >>> 0;
+
+  const setEnumSlot = (v2Word, keywordTable, legacyCodes, v1Slot, fallback) => {
+    const keyword = keywordTable[words[v2Word] >>> 0];
+    const code = keyword !== undefined ? legacyCodes[keyword] : undefined;
+    u32[v1Slot] = (code === undefined ? fallback : code) >>> 0;
+  };
+  setEnumSlot(STYLE_V2_WORD.POSITION, V2_POSITION_KEYWORD, LEGACY_POSITION_CODE, STYLE_U32.POSITION, POSITION.STATIC);
+  setEnumSlot(STYLE_V2_WORD.BOX_SIZING, V2_BOX_SIZING_KEYWORD, LEGACY_BOX_SIZING_CODE, STYLE_U32.BOX_SIZING, BOX_SIZING.CONTENT_BOX);
+  setEnumSlot(STYLE_V2_WORD.OVERFLOW_X, V2_OVERFLOW_KEYWORD, LEGACY_OVERFLOW_CODE, STYLE_U32.OVERFLOW_X, OVERFLOW.VISIBLE);
+  setEnumSlot(STYLE_V2_WORD.OVERFLOW_Y, V2_OVERFLOW_KEYWORD, LEGACY_OVERFLOW_CODE, STYLE_U32.OVERFLOW_Y, OVERFLOW.VISIBLE);
+  setEnumSlot(STYLE_V2_WORD.FLEX_DIRECTION, V2_FLEX_DIRECTION_KEYWORD, LEGACY_FLEX_DIRECTION_CODE, STYLE_U32.FLEX_DIR, FLEX_DIRECTION.ROW);
+  setEnumSlot(STYLE_V2_WORD.FLEX_WRAP, V2_FLEX_WRAP_KEYWORD, LEGACY_FLEX_WRAP_CODE, STYLE_U32.FLEX_WRAP, FLEX_WRAP.NOWRAP);
+  setEnumSlot(STYLE_V2_WORD.ALIGN_ITEMS, V2_ALIGNMENT_KEYWORD, LEGACY_ALIGN_CODE, STYLE_U32.ALIGN_ITEMS, ALIGN.STRETCH);
+  setEnumSlot(STYLE_V2_WORD.JUSTIFY_CONTENT, V2_ALIGNMENT_KEYWORD, LEGACY_JUSTIFY_CODE, STYLE_U32.JUSTIFY, JUSTIFY.FLEX_START);
+  setEnumSlot(STYLE_V2_WORD.TEXT_ALIGN, V2_TEXT_ALIGN_KEYWORD, LEGACY_TEXT_ALIGN_CODE, STYLE_U32.TEXT_ALIGN, TEXT_ALIGN.LEFT);
+  setEnumSlot(STYLE_V2_WORD.WHITE_SPACE, V2_WHITE_SPACE_KEYWORD, LEGACY_WHITE_SPACE_CODE, STYLE_U32.WHITE_SPACE, WHITE_SPACE.NORMAL);
+
+  for (const spec of V2_UNIT_SLOT_SPECS) {
+    const unitCode = words[spec.unitWord] >>> 0;
+    if (unitCode === STYLE_V2_UNIT.autoNone) {
+      u32[spec.v1Slot] = (spec.noneDefault ? UNIT.NONE : UNIT.AUTO) >>> 0;
+      f32[spec.v1Slot + 1] = 0;
+      continue;
+    }
+    const legacyUnit = V2_UNIT_TO_V1_UNIT[unitCode];
+    if (legacyUnit === undefined) continue;
+    u32[spec.v1Slot] = legacyUnit >>> 0;
+    f32[spec.v1Slot + 1] = readV2F32Word(words, spec.valueWord);
+  }
+
+  for (const spec of V2_PX_SLOT_SPECS) {
+    f32[spec.v1Slot] = v2LengthToPx(words, spec, fontSize, vp);
+  }
+
+  const flexGrowKind = words[STYLE_V2_WORD.FLEX_GROW_KIND] >>> 0;
+  f32[STYLE_U32.FLEX_GROW] = flexGrowKind === STYLE_V2_KIND.scalar.value
+    ? readV2F32Word(words, STYLE_V2_WORD.FLEX_GROW_VALUE)
+    : 0;
+  const flexShrinkKind = words[STYLE_V2_WORD.FLEX_SHRINK_KIND] >>> 0;
+  f32[STYLE_U32.FLEX_SHRINK] = flexShrinkKind === STYLE_V2_KIND.scalar.value
+    ? readV2F32Word(words, STYLE_V2_WORD.FLEX_SHRINK_VALUE)
+    : 1;
+  const opacityKind = words[STYLE_V2_WORD.OPACITY_KIND] >>> 0;
+  f32[STYLE_U32.OPACITY] = opacityKind === STYLE_V2_KIND.scalar.value
+    ? readV2F32Word(words, STYLE_V2_WORD.OPACITY_VALUE)
+    : 1;
+  const zIndexKind = words[STYLE_V2_WORD.Z_INDEX_KIND] >>> 0;
+  rec.i32[STYLE_U32.Z_INDEX] = zIndexKind === STYLE_V2_KIND.zIndex.integer
+    ? (words[STYLE_V2_WORD.Z_INDEX_VALUE] | 0)
+    : 0;
+
+  const lineHeightKind = words[STYLE_V2_WORD.LINE_HEIGHT_KIND] >>> 0;
+  if (lineHeightKind === STYLE_V2_KIND.lineHeight.unitless) {
+    f32[STYLE_U32.LINE_HEIGHT] = readV2F32Word(words, STYLE_V2_WORD.LINE_HEIGHT_VALUE) * fontSize;
+  } else if (lineHeightKind === STYLE_V2_KIND.lineHeight.px) {
+    f32[STYLE_U32.LINE_HEIGHT] = readV2F32Word(words, STYLE_V2_WORD.LINE_HEIGHT_VALUE);
+  } else {
+    f32[STYLE_U32.LINE_HEIGHT] = fontSize * 1.2;
+  }
+
+  f32[STYLE_U32.BG_COLOR_R] = readV2F32Word(words, STYLE_V2_PAINT_WORD.BACKGROUND_COLOR_R);
+  f32[STYLE_U32.BG_COLOR_G] = readV2F32Word(words, STYLE_V2_PAINT_WORD.BACKGROUND_COLOR_G);
+  f32[STYLE_U32.BG_COLOR_B] = readV2F32Word(words, STYLE_V2_PAINT_WORD.BACKGROUND_COLOR_B);
+  f32[STYLE_U32.BG_COLOR_A] = readV2F32Word(words, STYLE_V2_PAINT_WORD.BACKGROUND_COLOR_A);
+  f32[STYLE_U32.COLOR_R] = readV2F32Word(words, STYLE_V2_PAINT_WORD.COLOR_R);
+  f32[STYLE_U32.COLOR_G] = readV2F32Word(words, STYLE_V2_PAINT_WORD.COLOR_G);
+  f32[STYLE_U32.COLOR_B] = readV2F32Word(words, STYLE_V2_PAINT_WORD.COLOR_B);
+  f32[STYLE_U32.COLOR_A] = readV2F32Word(words, STYLE_V2_PAINT_WORD.COLOR_A);
+  f32[STYLE_U32.BORDER_COLOR_R] = readV2F32Word(words, STYLE_V2_PAINT_WORD.BORDER_COLOR_R);
+  f32[STYLE_U32.BORDER_COLOR_G] = readV2F32Word(words, STYLE_V2_PAINT_WORD.BORDER_COLOR_G);
+  f32[STYLE_U32.BORDER_COLOR_B] = readV2F32Word(words, STYLE_V2_PAINT_WORD.BORDER_COLOR_B);
+  f32[STYLE_U32.BORDER_COLOR_A] = readV2F32Word(words, STYLE_V2_PAINT_WORD.BORDER_COLOR_A);
+  f32[STYLE_U32.RADIUS_TL] = readV2F32Word(words, STYLE_V2_PAINT_WORD.BORDER_RADIUS_TOP_LEFT);
+  f32[STYLE_U32.RADIUS_TR] = readV2F32Word(words, STYLE_V2_PAINT_WORD.BORDER_RADIUS_TOP_RIGHT);
+  f32[STYLE_U32.RADIUS_BR] = readV2F32Word(words, STYLE_V2_PAINT_WORD.BORDER_RADIUS_BOTTOM_RIGHT);
+  f32[STYLE_U32.RADIUS_BL] = readV2F32Word(words, STYLE_V2_PAINT_WORD.BORDER_RADIUS_BOTTOM_LEFT);
+  f32[STYLE_U32.LETTER_SPACING] = readV2F32Word(words, STYLE_V2_PAINT_WORD.LETTER_SPACING);
+  f32[STYLE_U32.FONT_WEIGHT] = readV2F32Word(words, STYLE_V2_PAINT_WORD.FONT_WEIGHT);
+  u32[STYLE_U32.BORDER_STYLE] = words[STYLE_V2_PAINT_WORD.BORDER_STYLE] >>> 0;
+  u32[STYLE_U32.VISIBILITY] = words[STYLE_V2_PAINT_WORD.VISIBILITY] >>> 0;
+  u32[STYLE_U32.POINTER_EVENTS] = words[STYLE_V2_PAINT_WORD.POINTER_EVENTS] >>> 0;
+  u32[STYLE_U32.TEXT_TRANSFORM] = words[STYLE_V2_PAINT_WORD.TEXT_TRANSFORM] >>> 0;
+
+  const sideRef = (kind, v1Slot) => {
+    const id = words[SIDE_TABLE_REF_WORD[kind]] >>> 0;
+    u32[v1Slot] = id === 0 ? AUX_NONE : (id - 1) >>> 0;
+  };
+  sideRef('gradients', STYLE_U32.GRAD_REF);
+  sideRef('shadows', STYLE_U32.AUX_SHADOW_REF);
+  sideRef('transforms', STYLE_U32.TRANSFORM_REF);
+  sideRef('images', STYLE_U32.BG_IMAGE_RES_ID);
+
+  return rec;
+}
+
+function mapV2SideTablesForSnapshot(sideTables) {
+  if (!sideTables || typeof sideTables !== 'object') return null;
+  if (!Array.isArray(sideTables.transforms)) return sideTables;
+  const transforms = sideTables.transforms.map((row) => {
+    if (!row || typeof row !== 'object' || !Array.isArray(row.matrix) || row.matrix.length !== 6) return row;
+    const tx = Number(row.translatePercentX) || 0;
+    const ty = Number(row.translatePercentY) || 0;
+    const cx = Number(row.translatePercentCrossX) || 0;
+    const cy = Number(row.translatePercentCrossY) || 0;
+    if (tx === 0 && ty === 0 && cx === 0 && cy === 0) return row.matrix;
+    return { matrix: row.matrix, pctW: [tx, cy], pctH: [cx, ty] };
+  });
+  return { ...sideTables, transforms };
+}
+
+function adaptV2ResolverEntry(entry, resolver, node, pseudoName, resolveOptions, viewport) {
+  if (!entry || !isStyleRecordV2Row(entry.record)) return entry;
+  const words = entry.record;
+  let rawSideTables = null;
+  try {
+    if (resolver && typeof resolver.getStyleRecordV2SideTables === 'function') {
+      rawSideTables = resolver.getStyleRecordV2SideTables();
+    }
+  } catch {
+    rawSideTables = null;
+  }
+  const sideTables = mapV2SideTablesForSnapshot(rawSideTables);
+  const next = {
+    ...entry,
+    record: projectV2StyleRowToV1(words, viewport),
+    sideTables,
+    tables: sideTables,
+  };
+  const call = (name, ...args) => {
+    if (!resolver || typeof resolver[name] !== 'function') return undefined;
+    try {
+      return resolver[name](...args);
+    } catch {
+      return undefined;
+    }
+  };
+  const pseudoArg = pseudoName ? pseudoName : resolveOptions;
+
+  next.color = {
+    r: readV2F32Word(words, STYLE_V2_PAINT_WORD.COLOR_R),
+    g: readV2F32Word(words, STYLE_V2_PAINT_WORD.COLOR_G),
+    b: readV2F32Word(words, STYLE_V2_PAINT_WORD.COLOR_B),
+    a: readV2F32Word(words, STYLE_V2_PAINT_WORD.COLOR_A),
+  };
+  const fontSizeKind = words[STYLE_V2_WORD.FONT_SIZE_KIND] >>> 0;
+  if (fontSizeKind === STYLE_V2_KIND.scalar.value) {
+    next.fontSize = readV2F32Word(words, STYLE_V2_WORD.FONT_SIZE_VALUE);
+  }
+  const rootFontSize = call('getRootFontSize', node, resolveOptions);
+  if (Number.isFinite(rootFontSize)) next.rootFontSizeForChildren = rootFontSize;
+
+  const textStyle = call('getTextStyle', node, pseudoArg);
+  if (textStyle && typeof textStyle === 'object') {
+    if (typeof textStyle.whiteSpace === 'string') next.whiteSpace = textStyle.whiteSpace;
+    if (typeof textStyle.wordBreak === 'string') next.wordBreak = textStyle.wordBreak;
+    if (typeof textStyle.overflowWrap === 'string') next.overflowWrap = textStyle.overflowWrap;
+  }
+
+  const shadows = call('getStyleShadows', node, pseudoArg);
+  if (shadows && typeof shadows === 'object') {
+    if (Array.isArray(shadows.boxShadow)) next.boxShadow = shadows.boxShadow;
+    if (Array.isArray(shadows.textShadow)) next.textShadow = shadows.textShadow;
+  }
+
+  const marginAuto = call('getMarginAuto', node, pseudoArg);
+  if (marginAuto && typeof marginAuto === 'object') next.marginAuto = marginAuto;
+
+  const zIndexKind = words[STYLE_V2_WORD.Z_INDEX_KIND] >>> 0;
+  if (zIndexKind === STYLE_V2_KIND.zIndex.integer) {
+    next.v2ZIndex = String(words[STYLE_V2_WORD.Z_INDEX_VALUE] | 0);
+  } else {
+    next.v2ZIndex = 'auto';
+  }
+
+  const computedBox = call('getComputedBox', node, pseudoName || undefined);
+  const animationStyle = call('getAnimationStyle', node, pseudoName || undefined);
+  if (animationStyle && typeof animationStyle === 'object') next.animationStyle = animationStyle;
+
+  if (computedBox && typeof computedBox === 'object') {
+    const boxExtras = {
+      objectFit: computedBox.objectFit,
+      objectPosition: computedBox.objectPosition,
+      clipPath: computedBox.clipPath === undefined ? null : computedBox.clipPath,
+      filter: Array.isArray(computedBox.filter) ? computedBox.filter : [],
+      backdropFilter: Array.isArray(computedBox.backdropFilter) ? computedBox.backdropFilter : [],
+      fontVariantNumeric: computedBox.fontVariantNumeric,
+      fontStyle: computedBox.fontStyle,
+      whiteSpace: computedBox.whiteSpace,
+      wordBreak: computedBox.wordBreak,
+      overflowWrap: computedBox.overflowWrap,
+      animation: animationStyle && animationStyle.animationText !== undefined ? animationStyle.animationText : null,
+      transition: animationStyle && animationStyle.transitionText !== undefined ? animationStyle.transitionText : null,
+      backgroundClip: computedBox.backgroundClip || null,
+      textFillColor: computedBox.textFillColor === undefined ? null : computedBox.textFillColor,
+      transformOrigin: computedBox.transformOrigin || null,
+      textStroke: computedBox.textStroke || null,
+    };
+    if (Array.isArray(computedBox.boxShadow) && computedBox.boxShadow.length > 0) boxExtras.boxShadow = computedBox.boxShadow;
+    if (Array.isArray(computedBox.textShadow) && computedBox.textShadow.length > 0) boxExtras.textShadow = computedBox.textShadow;
+    if (computedBox.textStroke) next.textStroke = computedBox.textStroke;
+    const relevant = computedBox.relevant === true
+      || boxExtras.clipPath !== null
+      || boxExtras.filter.length > 0
+      || boxExtras.backdropFilter.length > 0
+      || boxExtras.transformOrigin !== null
+      || boxExtras.textStroke !== null
+      || (Array.isArray(boxExtras.boxShadow) && boxExtras.boxShadow.length > 0)
+      || (Array.isArray(boxExtras.textShadow) && boxExtras.textShadow.length > 0)
+      || boxExtras.backgroundClip !== null
+      || (typeof boxExtras.fontStyle === 'string' && boxExtras.fontStyle !== 'normal');
+    next.boxExtras = relevant ? boxExtras : null;
+  }
+
+  const tableStyle = call('getTableStyle', node, pseudoArg);
+  if (tableStyle && typeof tableStyle === 'object') next.tableStyle = tableStyle;
+  const gridStyle = call('getGridStyle', node, pseudoName || undefined);
+  if (gridStyle && typeof gridStyle === 'object') next.gridStyle = gridStyle;
+  const flexBasis = call('getFlexBasis', node, pseudoArg);
+  if (flexBasis !== undefined && flexBasis !== null) next.flexBasis = flexBasis;
+
+  return next;
+}
+
 function buildSnapshotValues(input) {
   const {
     entry,
@@ -1538,6 +1946,12 @@ function buildSnapshotValues(input) {
       const prop = FLOAT_PX_SLOT_KEYS[i];
       values[prop] = fmtPx(readStyleF32(record, FLOAT_PX_SLOTS[prop]));
     }
+    // Kernel mode: auto margins are a v2 unit tag, not a px value.
+    if (entry && entry.marginAuto && typeof entry.marginAuto === 'object') {
+      for (const side of ['top', 'right', 'bottom', 'left']) {
+        if (entry.marginAuto[side] === true) values[`margin-${side}`] = 'auto';
+      }
+    }
     values['border-style'] = collapse4([
       BORDER_STYLE_NAMES[readStyleU32(record, STYLE_U32.BORDER_STYLE)] || 'none',
       BORDER_STYLE_NAMES[readStyleU32(record, STYLE_U32.BORDER_STYLE)] || 'none',
@@ -1593,7 +2007,7 @@ function buildSnapshotValues(input) {
     const zRaw = effTrim('z-index');
     values['z-index'] = zRaw !== undefined && /^[+-]?\d+$/.test(zRaw)
       ? String(parseInt(zRaw, 10))
-      : 'auto';
+      : (entry && typeof entry.v2ZIndex === 'string' ? entry.v2ZIndex : 'auto');
     values['overflow-x'] = OVERFLOW_NAMES[readStyleU32(record, STYLE_U32.OVERFLOW_X)] || 'visible';
     values['overflow-y'] = OVERFLOW_NAMES[readStyleU32(record, STYLE_U32.OVERFLOW_Y)] || 'visible';
     values.overflow = values['overflow-x'] === values['overflow-y']
@@ -1946,7 +2360,7 @@ function buildSnapshotValues(input) {
     if (recordsAllDefault(animations, isDefaultAnimationRecord)) {
       animationText = '';
     } else {
-      const serialized = serializeAnimationShorthand(animations);
+      const serialized = serializeAnimationShorthand(roundRecordTimes(animations));
       animationText = serialized || '';
     }
   }
@@ -1954,7 +2368,7 @@ function buildSnapshotValues(input) {
     if (recordsAllDefault(transitions, isDefaultTransitionRecord)) {
       transitionText = '';
     } else {
-      const serialized = serializeTransitionShorthand(transitions);
+      const serialized = serializeTransitionShorthand(roundRecordTimes(transitions));
       transitionText = serialized || '';
     }
   }
@@ -2652,6 +3066,47 @@ export function createComputedStyleService(options = {}) {
         entry.rawCustom = rawCustom;
       }
       originEntry = entry;
+    }
+
+    // Default kernel style mode: the resolver view returns 128-word
+    // StyleRecord v2 rows; project them to the legacy v1 record and lift the
+    // v2 side channels onto the entry the snapshot builder consumes.
+    if (entry && isStyleRecordV2Row(entry.record)) {
+      entry = adaptV2ResolverEntry(entry, resolver, targetNode, pseudoName, resolveOptions, viewport);
+      if (pseudoName) {
+        if (!originEntry || !originEntry.record) {
+          let originRecord = null;
+          try {
+            originRecord = resolver && typeof resolver.resolveNode === 'function'
+              ? resolver.resolveNode(targetNode, resolveOptions)
+              : null;
+          } catch {
+            originRecord = null;
+          }
+          if (originRecord) {
+            originEntry = adaptV2ResolverEntry(
+              { node: targetNode, record: originRecord, effective: null, rawCustom: null },
+              resolver,
+              targetNode,
+              null,
+              resolveOptions,
+              viewport,
+            );
+          }
+        } else if (isStyleRecordV2Row(originEntry.record)) {
+          originEntry = adaptV2ResolverEntry(originEntry, resolver, targetNode, null, resolveOptions, viewport);
+        }
+        if (originEntry) {
+          if (!entry.rawCustom) entry = { ...entry, rawCustom: originEntry.rawCustom };
+          if (!Number.isFinite(entry.fontSize)) entry = { ...entry, fontSize: originEntry.fontSize };
+          if (!Number.isFinite(entry.rootFontSizeForChildren)) {
+            entry = { ...entry, rootFontSizeForChildren: originEntry.rootFontSizeForChildren };
+          }
+          if (!entry.color) entry = { ...entry, color: originEntry.color };
+        }
+      } else {
+        originEntry = entry;
+      }
     }
 
     const resolverTables = resolver && resolver._tables ? resolver._tables : null;
