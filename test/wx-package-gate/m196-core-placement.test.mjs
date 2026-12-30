@@ -46,12 +46,13 @@ import {
   AUDIT_CORE_V4_EXPORTS,
   AUDIT_CORE_V4_NAMESPACE_EXPORTS,
   AUDIT_CORE_V4_REQUIRED_EXPORTS,
+  AUDIT_CORE_V5_EXPORTS,
 } from '../../src/platform/wx/wx-wasm-loader.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const AUDIT_ROOT = path.resolve(HERE, '..', '..');
-const CORE_DIST = path.join(AUDIT_ROOT, 'crates/audit-core/dist-v4/audit_core.wasm');
-const CORE_BR_DIST = path.join(AUDIT_ROOT, 'crates/audit-core/dist-v4/audit_core.wasm.br');
+const CORE_DIST = path.join(AUDIT_ROOT, 'crates/audit-core/dist-v5/audit_core.wasm');
+const CORE_BR_DIST = path.join(AUDIT_ROOT, 'crates/audit-core/dist-v5/audit_core.wasm.br');
 const CORE_DIST_V3 = path.join(AUDIT_ROOT, 'crates/audit-core/dist-v3/audit_core.wasm');
 const CORE_BR_DIST_V3 = path.join(AUDIT_ROOT, 'crates/audit-core/dist-v3/audit_core.wasm.br');
 const COMMITTED_CORE_EXPORT_COUNT_V3 = WebAssembly.Module.exports(new WebAssembly.Module(fs.readFileSync(CORE_DIST_V3))).length;
@@ -231,8 +232,8 @@ test('M196/M223/M232/M256/M289/M349/M375/M386 core constants, ABI v4 final-form 
   assert.ok(AUDIT_WASM_FINAL_FORM.core.allNames.includes('air_render_text_shadow_ptr'));
   assert.equal(AUDIT_WASM_FINAL_FORM.core.requiredNames.includes('air_render_text_shadow_count'), true, 'M256: promoted to required in ABI v3');
   assert.equal(AUDIT_WASM_FINAL_FORM.core.requiredNames.includes('air_arena_handoff_abi_version'), true, 'M256: arena handoff registry required');
-  assert.equal(COMMITTED_CORE_EXPORT_COUNT, 196, "committed dist-v4 core carries 196 exports (193 functions + memory + 2 linker globals), got " + COMMITTED_CORE_EXPORT_COUNT);
-  assert.equal(COMMITTED_CORE_EXPORT_COUNT, AUDIT_CORE_EXPORTS.length);
+  assert.equal(COMMITTED_CORE_EXPORT_COUNT, 233, "committed dist-v5 core carries 233 exports (230 functions + memory + 2 linker globals), got " + COMMITTED_CORE_EXPORT_COUNT);
+  assert.equal(COMMITTED_CORE_EXPORT_COUNT, AUDIT_CORE_V5_EXPORTS.length);
   assert.equal(COMMITTED_CORE_EXPORT_COUNT_V3, 178, "committed dist-v3 core carries 178 exports (175 functions + memory + 2 linker globals)");
   assert.equal(AUDIT_WASM_FINAL_FORM.core.abiVersion, 4);
   assert.equal(AUDIT_WASM_FINAL_FORM.core.capabilities, 0x7ffe);
@@ -396,7 +397,7 @@ test('M196 collectAuditWasmPlacement surfaces core / core-br with subpackage att
   assert.equal(placement.nonCanonicalWasmFiles.length, 0);
 });
 
-test('M196 core default: core-only package passes with requireAuditWasm (final-form ABI v4 exports, core-br twin)', () => {
+test('M196 core default: core-only package passes with requireAuditWasm (final-form probe-selected ABI v5 exports, core-br twin)', () => {
   const { core, coreBr } = loadDist();
   const gate = evaluateWxPackageSizes(
     inspectWxPackageFiles(goodCoreFiles(core, coreBr), { manifest: MANIFEST }),
