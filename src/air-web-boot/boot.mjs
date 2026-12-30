@@ -427,7 +427,12 @@
  * (`'js'` default | `'kernel'` M260 assembly opt-in) is validated at factory
  * time the same way (invalid values fail closed `AIR_WEB_BOOT_INVALID_OPTIONS`)
  * and forwarded verbatim to the assembly options (unset keys stay absent); the
- * effective mode is reported in diagnostics `styleKernelMode`. Explicit legacy layout wasm
+ * effective mode is reported in diagnostics `styleKernelMode`. M320: diagnostics
+ * also reports the effective `renderPlanMode` and the render-plan fail-closed
+ * telemetry aggregate `renderPlan` (assembly stats); frame failure records in
+ * `boot.errors` / diagnostics `errors` and frame results carry structured
+ * `feature` / `featureName` / `nodeId` / `reason` / `stage` fields from typed
+ * RenderPlanCoreError failures. Explicit legacy layout wasm
  * inputs keep the standalone path (boot fetches standalone
  * `audit_layout_kernel.wasm` only for an explicit `layoutWasmUrl`; explicit
  * bytes always win over the core inside the assembly). The `deps.loadCoreWasm` seam
@@ -1924,8 +1929,27 @@ export function createAirGameBoot(input = {}) {
     timing: null,
   };
 
+  // M320: structured render-plan failure fields (from typed RenderPlanCoreError
+  // frame failures) copied onto boot error records and frame failure results.
+  const STRUCTURED_FAILURE_FIELDS = Object.freeze(['feature', 'featureName', 'nodeId', 'reason', 'stage']);
+  function structuredFailureFields(source) {
+    if (!source || typeof source !== 'object') return null;
+    let found = false;
+    const out = {};
+    for (const key of STRUCTURED_FAILURE_FIELDS) {
+      if (!Object.prototype.hasOwnProperty.call(source, key)) continue;
+      const value = source[key];
+      if (value === undefined) continue;
+      out[key] = value;
+      found = true;
+    }
+    return found ? out : null;
+  }
+
   function pushError(entry) {
     const record = { phase: entry && entry.phase ? entry.phase : 'boot', message: entry && entry.message ? String(entry.message) : String(entry), code: entry && entry.code ? entry.code : null, timestamp: entry && entry.timestamp !== undefined ? entry.timestamp : null };
+    const structured = structuredFailureFields(entry);
+    if (structured) Object.assign(record, structured);
     boot.errors.push(record);
     if (boot.errors.length > MAX_RECORDED_ERRORS) boot.errors.shift();
     return record;
@@ -6307,7 +6331,13 @@ export function createAirGameBoot(input = {}) {
           }
         }
       } else if (assemblyResult && assemblyResult.error) {
-        pushError({ phase: 'assembly-frame', message: String(assemblyResult.error), code: assemblyResult.code || null, timestamp: ts });
+        pushError({
+          phase: 'assembly-frame',
+          message: String(assemblyResult.error),
+          code: assemblyResult.code || null,
+          timestamp: ts,
+          ...(structuredFailureFields(assemblyResult) || {}),
+        });
       }
       const result = {
         rendered,
@@ -6351,7 +6381,7 @@ export function createAirGameBoot(input = {}) {
         const aborted = buildAbortedFrameResult(frameIndex, ts, drain.invoked, uploadResult, 'disposed');
         return publishLastFrame(aborted, null, tickStartMs);
       }
-      pushError({ phase: 'frame', message: wrapped.message, code: wrapped.code, timestamp: ts });
+      pushError({ phase: 'frame', message: wrapped.message, code: wrapped.code, timestamp: ts, ...(structuredFailureFields(err) || structuredFailureFields(wrapped) || {}) });
       const failure = {
         rendered: false,
         frameIndex,
@@ -6363,6 +6393,8 @@ export function createAirGameBoot(input = {}) {
         error: wrapped.message,
         code: wrapped.code,
       };
+      const failureStructured = structuredFailureFields(err) || structuredFailureFields(wrapped);
+      if (failureStructured) Object.assign(failure, failureStructured);
       publishLastFrame(failure, null, tickStartMs);
       if (options.throwOnFrameError === true) throw wrapped;
       return failure;
@@ -8648,6 +8680,23 @@ export function createAirGameBoot(input = {}) {
       && (activeHandle.styleKernelMode === 'js' || activeHandle.styleKernelMode === 'kernel')
       ? activeHandle.styleKernelMode
       : (cfg.styleKernelMode === 'kernel' ? 'kernel' : 'js');
+    // M320: effective render-plan mode and fail-closed telemetry aggregate.
+    // Mirrors styleKernelMode; the aggregate comes from assembly getStats
+    // (runtime renderStats.renderPlan spread through the assembly) and is null
+    // when the active handle does not expose it (stub factories).
+    const renderPlanMode = activeHandle
+      && (activeHandle.renderPlanMode === 'js' || activeHandle.renderPlanMode === 'kernel')
+      ? activeHandle.renderPlanMode
+      : (options.renderPlanMode === 'kernel' ? 'kernel' : 'js');
+    const activeAssemblyStats = activeHandle && typeof activeHandle.getStats === 'function'
+      ? enrichAssemblyBlock(safeCall(() => activeHandle.getStats(), null))
+      : null;
+    const activeAssemblyDiagnostics = activeHandle && typeof activeHandle.diagnostics === 'function'
+      ? enrichAssemblyBlock(safeCall(() => activeHandle.diagnostics(), null))
+      : null;
+    const renderPlan = activeAssemblyStats && activeAssemblyStats.renderPlan && typeof activeAssemblyStats.renderPlan === 'object'
+      ? activeAssemblyStats.renderPlan
+      : null;
     return {
       version: AIR_WEB_BOOT_VERSION,
       state,
@@ -8655,6 +8704,8 @@ export function createAirGameBoot(input = {}) {
       disposed,
       mode: boot.mode || null,
       styleKernelMode,
+      renderPlanMode,
+      renderPlan,
       detectedMode: PIPELINE_MODE,
       noClearMode: boot.noClearMode === true,
       clearColor: boot.clearColor ? boot.clearColor.slice() : null,
@@ -8773,14 +8824,9 @@ export function createAirGameBoot(input = {}) {
       assembly: activeHandle ? {
         version: activeHandle.version !== undefined ? activeHandle.version : null,
         fontState: activeHandle.fontState !== undefined ? activeHandle.fontState : null,
-        stats: typeof activeHandle.getStats === 'function' ? enrichAssemblyBlock(safeCall(() => activeHandle.getStats(), null)) : null,
-        diagnostics: typeof activeHandle.diagnostics === 'function' ? enrichAssemblyBlock(safeCall(() => activeHandle.diagnostics(), null)) : null,
-      } : (boot.runtimeHandle ? {
-        version: boot.runtimeHandle.version !== undefined ? boot.runtimeHandle.version : null,
-        fontState: boot.runtimeHandle.fontState !== undefined ? boot.runtimeHandle.fontState : null,
-        stats: typeof boot.runtimeHandle.getStats === 'function' ? enrichAssemblyBlock(safeCall(() => boot.runtimeHandle.getStats(), null)) : null,
-        diagnostics: typeof boot.runtimeHandle.diagnostics === 'function' ? enrichAssemblyBlock(safeCall(() => boot.runtimeHandle.diagnostics(), null)) : null,
-      } : null),
+        stats: activeAssemblyStats,
+        diagnostics: activeAssemblyDiagnostics,
+      } : null,
       timing: buildTimingSummary(null),
       errors: boot.errors.slice(),
       teardownErrors: teardownErrors.slice(),

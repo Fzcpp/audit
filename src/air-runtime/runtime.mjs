@@ -140,7 +140,17 @@
  *     `runtime.setRenderPlanKernel(value)` accepts an adapter or raw core binding in kernel mode. M254:
  *     `runtime.invokeRenderPlanKernelFromSegments(input, segments)` routes Core ABI v3 handoff builds through the
  *     kernel/bridge `buildFromSegments` and fails closed with `KERNEL_UNAVAILABLE` when the kernel is absent or
- *     cannot consume segments.
+ *     cannot consume segments. M320 S3a fail-closed telemetry: typed `RenderPlanCoreError` failures from
+ *     `adapter.buildPlan` increment `kernelFailClosed` (counted even when `renderPlanFallback === 'js'` rescues the
+ *     frame), `kernelFailClosedByCode` (error code -> count), `kernelFailClosedByFeature` (stable feature label:
+ *     resolved kernel feature name for `KERNEL_UNSUPPORTED_FEATURE`, including local labels for kernel codes 25..29,
+ *     or the adapter reason/feature string for pre-scan failures) and `lastKernelFailClosed` (`{ code, feature,
+ *     featureName, nodeId, reason, stage, protocolError, phase, frameIndex, message }`); `getStats().renderPlan`
+ *     aggregates `{ mode, fallback, framesAttempted, planBuilds, kernelPlanBuilds, kernelFailClosed, kernelFallbacks,
+ *     kernelFailClosedRate, kernelFailClosedBuildRate, kernelFailClosedByCode, kernelFailClosedByFeature,
+ *     lastKernelFailClosed }` (`kernelFailClosedRate = kernelFailClosed / framesAttempted`,
+ *     `kernelFailClosedBuildRate = kernelFailClosed / planBuilds`, 0 when the denominator is 0). Frame failure
+ *     results carry structured `feature` / `featureName` / `nodeId` / `reason` / `stage` fields alongside `code`.
  *
  * Font-family lists: layout font descriptors (`layoutOptionsFor`) resolve the complete CSS family list from
  * normalized `fontFamilyCss` / `fontFamilyList`, `fontFamilyStrId` side tables, raw style and font base (in that
@@ -1520,6 +1530,77 @@ function isKernelTypedError(error) {
 
 function isCoreTypedError(error) {
   return error instanceof Error && error.name === 'RenderPlanCoreError' && typeof error.code === 'string';
+}
+
+// M320 S3a: local kernel feature labels. The adapter RENDER_PLAN_CORE_FEATURE_NAME
+// table covers codes 1..24 only; kernel codes 25..29 are labelled here so
+// fail-closed telemetry stays stable without editing render-plan-core.mjs.
+const KERNEL_FEATURE_LABEL_BY_CODE = Object.freeze({
+  1: 'gradient-ref-without-table',
+  2: 'shadow-table',
+  3: 'transform-table',
+  4: 'clip-shape-table',
+  5: 'filter-chain',
+  6: 'backdrop-filter-chain',
+  7: 'background-layers',
+  8: 'grid-tracks',
+  9: 'animations',
+  10: 'text-extras',
+  11: 'table-style',
+  12: 'images',
+  13: 'border-width-unit',
+  14: 'unknown-enum',
+  15: 'visibility',
+  16: 'filter-url',
+  17: 'filter-drop-shadow',
+  18: 'filter-composite',
+  19: 'bg-layer-conic',
+  20: 'bg-layer-image',
+  21: 'bg-layer-color',
+  22: 'bg-layer-repeating-tiled',
+  23: 'bg-layer-repeating-clipped',
+  24: 'group-isolation',
+  25: 'pseudo-decoration',
+  26: 'pseudo-selection',
+  27: 'pseudo-text-gradient',
+  28: 'pseudo-content-box-unit',
+  29: 'text-gradient-stops',
+});
+
+function kernelFeatureLabel(error) {
+  if (!error || typeof error !== 'object') return null;
+  const feature = error.feature;
+  if (typeof feature === 'number' && Number.isInteger(feature) && feature > 0) {
+    const local = KERNEL_FEATURE_LABEL_BY_CODE[feature];
+    if (local) return local;
+    if (typeof error.featureName === 'string' && error.featureName.length > 0) return error.featureName;
+    return `feature-${feature}`;
+  }
+  if (typeof error.featureName === 'string' && error.featureName.length > 0) return error.featureName;
+  if (typeof feature === 'string' && feature.length > 0) return feature;
+  if (typeof error.reason === 'string' && error.reason.length > 0) return error.reason;
+  return null;
+}
+
+// Structured failure fields copied from a typed core (or structured) error onto
+// frame failure results and fail-closed telemetry records.
+function describeCoreFailureFields(error) {
+  if (!error || typeof error !== 'object') return null;
+  const isCore = isCoreTypedError(error);
+  const hasStructured = Object.prototype.hasOwnProperty.call(error, 'feature')
+    || Object.prototype.hasOwnProperty.call(error, 'featureName')
+    || Object.prototype.hasOwnProperty.call(error, 'nodeId')
+    || Object.prototype.hasOwnProperty.call(error, 'reason')
+    || Object.prototype.hasOwnProperty.call(error, 'stage');
+  if (!isCore && !hasStructured) return null;
+  const featureRaw = error.feature;
+  return {
+    feature: typeof featureRaw === 'number' || typeof featureRaw === 'string' ? featureRaw : null,
+    featureName: kernelFeatureLabel(error),
+    nodeId: typeof error.nodeId === 'number' && Number.isInteger(error.nodeId) ? error.nodeId : null,
+    reason: typeof error.reason === 'string' && error.reason.length > 0 ? error.reason : null,
+    stage: typeof error.stage === 'string' && error.stage.length > 0 ? error.stage : null,
+  };
 }
 
 // M259: kernel-mode core adapter resolution (deps.renderPlanMode === 'kernel').
@@ -4164,6 +4245,12 @@ export function createAirRuntime(deps) {
   let planReuses = 0;
   let kernelPlanBuilds = 0;
   let kernelFallbacks = 0;
+  // M320 S3a: kernel fail-closed telemetry (typed RenderPlanCoreError from
+  // adapter.buildPlan in kernel mode, counted regardless of renderPlanFallback).
+  let kernelFailClosed = 0;
+  const kernelFailClosedByCode = new Map();
+  const kernelFailClosedByFeature = new Map();
+  let lastKernelFailClosed = null;
   // M745: this frame's viewport + adopted pseudo boxes for clip resolution
   // (readBoxExtras runs inside buildRenderPlan, after layout adoption).
   let frameClipViewport = null;
@@ -5160,6 +5247,33 @@ export function createAirRuntime(deps) {
     }
   }
 
+  function recordKernelFailClosed(error, phase) {
+    if (!isCoreTypedError(error)) return null;
+    kernelFailClosed += 1;
+    const code = typeof error.code === 'string' && error.code.length > 0 ? error.code : 'UNKNOWN';
+    kernelFailClosedByCode.set(code, (kernelFailClosedByCode.get(code) || 0) + 1);
+    const fields = describeCoreFailureFields(error) || {
+      feature: null, featureName: null, nodeId: null, reason: null, stage: null,
+    };
+    if (typeof fields.featureName === 'string' && fields.featureName.length > 0) {
+      kernelFailClosedByFeature.set(fields.featureName, (kernelFailClosedByFeature.get(fields.featureName) || 0) + 1);
+    }
+    const record = {
+      code,
+      feature: fields.feature,
+      featureName: fields.featureName,
+      nodeId: fields.nodeId,
+      reason: fields.reason,
+      stage: fields.stage,
+      protocolError: typeof error.protocolError === 'string' && error.protocolError.length > 0 ? error.protocolError : null,
+      phase: typeof phase === 'string' && phase.length > 0 ? phase : null,
+      frameIndex: framesAttempted,
+      message: error && typeof error.message === 'string' ? error.message : String(error),
+    };
+    lastKernelFailClosed = record;
+    return record;
+  }
+
   function renderFrame(timestamp) {
     framesAttempted += 1;
     if (!mounted || !root) return { rendered: false, reason: 'not-mounted' };
@@ -5375,10 +5489,15 @@ export function createAirRuntime(deps) {
           try {
             kernelResult = kernelAdapter.buildPlan(planInput);
           } catch (error) {
-            if (renderPlanFallback === 'js' && isCoreTypedError(error)) {
-              // Migration-only A/B escape hatch (deps.renderPlanFallback === 'js');
-              // default off so unsupported features fail closed in production.
-              kernelFallbacks += 1;
+            if (isCoreTypedError(error)) {
+              recordKernelFailClosed(error, phase);
+              if (renderPlanFallback === 'js') {
+                // Migration-only A/B escape hatch (deps.renderPlanFallback === 'js');
+                // default off so unsupported features fail closed in production.
+                kernelFallbacks += 1;
+              } else {
+                throw error;
+              }
             } else {
               throw error;
             }
@@ -5883,6 +6002,8 @@ export function createAirRuntime(deps) {
       }
       const failure = { rendered: false, error: message, phase };
       if (error && typeof error.code === 'string' && error.code.length > 0) failure.code = error.code;
+      const coreFields = describeCoreFailureFields(error);
+      if (coreFields) Object.assign(failure, coreFields);
       return failure;
     } finally {
       frameActive = false;
@@ -5891,6 +6012,8 @@ export function createAirRuntime(deps) {
 
   function getStats() {
     const snap = diagnostics.snapshot();
+    const kernelFailClosedRate = framesAttempted > 0 ? kernelFailClosed / framesAttempted : 0;
+    const kernelFailClosedBuildRate = planBuilds > 0 ? kernelFailClosed / planBuilds : 0;
     return {
       mounted,
       ready: snap.ready,
@@ -5911,6 +6034,20 @@ export function createAirRuntime(deps) {
       planReuses,
       kernelPlanBuilds,
       kernelFallbacks,
+      renderPlan: {
+        mode: renderPlanMode,
+        fallback: renderPlanFallback,
+        framesAttempted,
+        planBuilds,
+        kernelPlanBuilds,
+        kernelFailClosed,
+        kernelFallbacks,
+        kernelFailClosedRate,
+        kernelFailClosedBuildRate,
+        kernelFailClosedByCode: Object.fromEntries(kernelFailClosedByCode),
+        kernelFailClosedByFeature: Object.fromEntries(kernelFailClosedByFeature),
+        lastKernelFailClosed: lastKernelFailClosed ? { ...lastKernelFailClosed } : null,
+      },
       stickyScrollRequests,
       stickyFramesApplied,
       stickyDisplacedNodes: stickyModelSnapshot ? stickyModelSnapshot.size : 0,

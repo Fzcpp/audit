@@ -66,7 +66,10 @@
  *     Invalid values fail closed with `WX_AIR_BOOT_INVALID_OPTIONS` before any
  *     host/wasm work; valid values are forwarded verbatim to the assembly via
  *     `ASSEMBLY_OPTION_KEYS`, and unset keys stay absent so the default
- *     assembly/runtime path is unchanged.
+ *     assembly/runtime path is unchanged. M320: `getStats()` reports
+ *     `renderedFrames`, `failedFrames` and `lastFailure` (frameIndex, code,
+ *     error, phase + structured feature/featureName/nodeId/reason/stage) for the
+ *     most recent `{ rendered: false }` fail-closed frame result.
  *
  * Evidence layer: L1-static-host-shim (pure Node mocks; not run on L3/L4).
  */
@@ -903,8 +906,11 @@ export async function createWxAirBoot(options = {}) {
     let running = false;
     let pendingFrameId = null;
     let frameCount = 0;
+    let renderedFrameCount = 0;
+    let failedFrames = 0;
     let lastFrame = null;
     let lastError = null;
+    let lastFailure = null;
 
     function renderFrame(timestamp) {
       if (disposed) return { rendered: false, reason: 'disposed' };
@@ -917,6 +923,23 @@ export async function createWxAirBoot(options = {}) {
       }
       frameCount += 1;
       lastFrame = result;
+      // M320: capture rendered:false fail-closed results (runtime frame failure
+      // objects carry code + structured feature fields) for getStats telemetry.
+      if (result && result.rendered === true) {
+        renderedFrameCount += 1;
+      } else if (result && (typeof result.code === 'string' || typeof result.error === 'string')) {
+        failedFrames += 1;
+        const failure = {
+          frameIndex: frameCount - 1,
+          code: typeof result.code === 'string' && result.code.length > 0 ? result.code : null,
+          error: typeof result.error === 'string' ? result.error : null,
+          phase: typeof result.phase === 'string' ? result.phase : null,
+        };
+        for (const key of ['feature', 'featureName', 'nodeId', 'reason', 'stage']) {
+          if (result[key] !== undefined && result[key] !== null) failure[key] = result[key];
+        }
+        lastFailure = failure;
+      }
       return result;
     }
 
@@ -1017,7 +1040,10 @@ export async function createWxAirBoot(options = {}) {
         disposed,
         running,
         frames: frameCount,
+        renderedFrames: renderedFrameCount,
+        failedFrames,
         lastFrame,
+        lastFailure,
         lastError: lastError ? errorMessage(lastError) : null,
         viewport,
         core: coreWasmMeta ? { ...coreWasmMeta, attemptedPaths: coreWasmMeta.attemptedPaths ? coreWasmMeta.attemptedPaths.slice() : undefined } : null,
