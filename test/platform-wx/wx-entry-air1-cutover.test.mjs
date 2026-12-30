@@ -62,8 +62,8 @@ const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
 const AUDIT_ROOT = path.resolve(TEST_DIR, '..', '..');
 const LAYOUT_WASM_PATH = path.join(AUDIT_ROOT, 'crates', 'audit-layout-kernel', 'dist', 'audit_layout_kernel.wasm');
 const FONT_WASM_PATH = path.join(AUDIT_ROOT, 'crates', 'audit-font-shaper', 'dist', 'audit_font_shaper.wasm');
-const CORE_WASM_PATH = path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist-v3', 'audit_core.wasm');
-const CORE_BR_WASM_PATH = path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist-v3', 'audit_core.wasm.br');
+const CORE_WASM_PATH = path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist-v4', 'audit_core.wasm');
+const CORE_BR_WASM_PATH = path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist-v4', 'audit_core.wasm.br');
 const CORE_WASM_EXPORT_COUNT = WebAssembly.Module.exports(new WebAssembly.Module(fs.readFileSync(CORE_WASM_PATH))).length;
 const WX_ENTRY_SRC_PATH = path.join(AUDIT_ROOT, 'src', 'platform', 'wx', 'wx-entry.mjs');
 
@@ -1096,13 +1096,16 @@ test('M1491 (b) engine bundle + createWxEntry().bootGame() renders AIR1 frames i
       module: { exports: {} },
       exports: {},
       wx: env.wx,
+      // M359: the bundle attach shim targets the WeChat GameGlobal only (no
+      // globalThis fallback); the export namespace is also on module.exports.
+      GameGlobal: {},
     };
     const ctx = vm.createContext(sandbox, { codeGeneration: { strings: false, wasm: true } });
     prepareVmContext(sandbox, ctx, env);
     vm.runInContext(bundleSrc, ctx, { filename: 'audit-engine/game.js' });
 
-    const engine = sandbox[ENGINE_BUNDLE_GLOBAL_KEY];
-    assert.equal(engine, sandbox.module.exports, 'bundle must attach its export namespace to the documented global slot');
+    const engine = sandbox.module.exports;
+    assert.equal(sandbox.GameGlobal[ENGINE_BUNDLE_GLOBAL_KEY], engine, 'bundle must attach its export namespace to the documented GameGlobal slot');
     assert.equal(typeof engine.createWxAirBoot, 'function');
     assert.equal(typeof engine.createWxEntry, 'function');
     assert.equal(typeof engine.bootWxAuditEngine, 'function');
@@ -1283,8 +1286,8 @@ test('M1491 (b2) generated launcher loads audit-engine + audit-wasm, prewarms, b
       `unexpected wasm calls: ${JSON.stringify(env.state.wasmCalls)}`,
     );
 
-    // Engine bundle attached its namespace at the documented global slot.
-    assert.equal(sandbox[ENGINE_BUNDLE_GLOBAL_KEY], sandbox.module.exports);
+    // M359: engine bundle attached its namespace at the documented GameGlobal slot.
+    assert.equal(sandbox.GameGlobal[ENGINE_BUNDLE_GLOBAL_KEY], sandbox.module.exports);
 
     // Launcher's AIR1 probe disposed its controller: host listeners cleaned up.
     assert.equal(liveTouchListeners(env.state), 0);
@@ -1368,7 +1371,7 @@ test('M1491 (b4) subpackage factory boots AIR1 via global engine slot without cr
     const started = factory({ wx: env.wx });
     assert.equal(started.gameId, 'audit-smoke');
     assert.equal(started.root, 'games/audit-smoke');
-    assert.equal(started.engine, sandbox[ENGINE_BUNDLE_GLOBAL_KEY]);
+    assert.equal(started.engine, sandbox.GameGlobal[ENGINE_BUNDLE_GLOBAL_KEY]);
     const controller = await started.boot({});
     try {
       const frame = controller.renderFrame(0);
@@ -1399,11 +1402,12 @@ test('M223 (b5) retired legacy fontWasmPackagePath is rejected fail-closed throu
       module: { exports: {} },
       exports: {},
       wx: env.wx,
+      GameGlobal: {},
     };
     const ctx = vm.createContext(sandbox, { codeGeneration: { strings: false, wasm: true } });
     prepareVmContext(sandbox, ctx, env);
     vm.runInContext(bundleSrc, ctx, { filename: 'audit-engine/game.js' });
-    const engine = sandbox[ENGINE_BUNDLE_GLOBAL_KEY];
+    const engine = sandbox.GameGlobal[ENGINE_BUNDLE_GLOBAL_KEY];
     const entry = engine.createWxEntry({
       wx: env.wx,
       subpackages: [{ name: 'audit-smoke', root: 'games/audit-smoke' }],

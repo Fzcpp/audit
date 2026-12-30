@@ -78,8 +78,8 @@ function makeFakeExports(names) {
   for (const name of names) {
     if (name === 'memory') out.memory = { buffer: new ArrayBuffer(64) };
     else if (name.startsWith('__')) out[name] = 0;
-    else if (name === 'air_core_abi_version') out[name] = () => 3;
-    else if (name === 'air_core_capabilities') out[name] = () => 0x1ffe;
+    else if (name === 'air_core_abi_version') out[name] = () => 4;
+    else if (name === 'air_core_capabilities') out[name] = () => 0x7ffe;
     else out[name] = () => 0;
   }
   return out;
@@ -239,7 +239,7 @@ test('M186 AIR1 prewarm bootWxAuditEngine instantiates the single unified core v
   assert.equal(result.core.expectedExportCount, wxWasmLoaderModule.WASM_EXPORT_PROFILES['audit-core'].expectedExportCount);
   assert.equal(result.core.hostKind, 'injected');
   assert.equal(result.core.usedBrFallback, false);
-  assert.equal(result.coreExports.air_core_abi_version(), 3);
+  assert.equal(result.coreExports.air_core_abi_version(), 4);
   assert.equal(typeof result.bootPrewarmMs, 'number');
   assert.ok(result.bootPrewarmMs >= 0);
   assert.equal(typeof result.wasmCoreMs, 'number');

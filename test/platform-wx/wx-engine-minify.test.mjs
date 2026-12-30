@@ -309,12 +309,13 @@ test('M475 default minify: real engine bundle is minified deterministically with
   // side-tables-core in graph; rust-layout reaches ust1-codec, which pulls the
   // side-table validate + codec modules into the graph; the facade + schema
   // stay out):
-  // M355 re-pin against the current M326/M341 build output: 116 loaded modules
-  // / 3 pure-barrel-only pruned / 113 bundled (M256 was 107/3/104; the graph
-  // growth comes from later src/** modules on this base, not from these tests).
-  assert.equal(mini.loadedModuleCount, 116);
+  // M409 re-pin against the current base (225ee052) build output: 117 loaded
+  // modules / 3 pure-barrel-only pruned / 114 bundled (M355 was 116/3/113; the
+  // graph growth comes from later src/** modules on this base, not from these
+  // tests).
+  assert.equal(mini.loadedModuleCount, 117);
   assert.equal(mini.prunedModuleCount, 3);
-  assert.equal(mini.moduleCount, 113);
+  assert.equal(mini.moduleCount, 114);
   assert.deepEqual(mini.downgrades, raw.downgrades);
   assert.deepEqual(mini.modules, raw.modules);
 
@@ -611,8 +612,8 @@ test('M475 vm parity: minified real bundle exports match unminified bundle and r
   assert.equal(miniExports.wxAirBoot.createWxAirBoot, miniExports.createWxAirBoot);
   assert.equal(miniExports.wxWasmLoader.instantiateWxWasm, miniExports.instantiateWxWasm);
   assert.equal(miniExports.WASM_EXPORT_PROFILES['audit-core'].expectedExportCount, miniExports.AUDIT_CORE_EXPORTS.length);
-  // M349: the 3 style content-info exports are required -> 176 required / 178 allowed.
-  assert.equal(miniExports.AUDIT_CORE_REQUIRED_EXPORTS.length, 176);
+  // M386/M409: core ABI v4 audit-core profile -> 194 required / 196 allowed.
+  assert.equal(miniExports.AUDIT_CORE_REQUIRED_EXPORTS.length, 194);
   assert.equal(miniExports.WASM_EXPORT_PROFILES['audit-layout-kernel'], undefined);
   assert.equal(miniExports.WASM_EXPORT_PROFILES['audit-font-shaper'], undefined);
   // Real calls on the minified bundle (not read-only imports): path guard + profile table work.

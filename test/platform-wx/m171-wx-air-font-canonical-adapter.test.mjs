@@ -2,9 +2,9 @@
 // createWxFontShaper consumes caller-preloaded, validated unified core exports
 // (options.coreExports; M324 retired self-load) and wires the canonical
 // font-core adapter into the canonical AirFontShaper wrapper. The single
-// unified audit_core.wasm (`audit-core` ABI v3 178-export profile) is passed
+// unified audit_core.wasm (`audit-core` ABI v4 196-export profile) is passed
 // in full to the canonical adapter (no fs_* namespace projection; the adapter
-// re-probes abi 3 / caps 0x1ffe / font bit itself). The retired standalone
+// re-probes abi 4 / caps 0x7ffe / font bit itself). The retired standalone
 // audit_font_shaper.wasm profile is rejected fail-closed.
 // L1-static-host-shim only (pure Node, real committed dist wasm).
 import test from 'node:test';
@@ -27,7 +27,7 @@ import { buildMinimalTtf } from '../air-font/fixture.mjs';
 
 const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
 const AUDIT_ROOT = path.resolve(TEST_DIR, '..', '..');
-const CORE_WASM_PATH = path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist-v3', 'audit_core.wasm');
+const CORE_WASM_PATH = path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist-v4', 'audit_core.wasm');
 const CORE_WASM_EXPORT_COUNT = WebAssembly.Module.exports(new WebAssembly.Module(fs.readFileSync(CORE_WASM_PATH))).length;
 
 function readWasmBytes(filePath) {
@@ -46,13 +46,13 @@ test('M186/M324 createWxFontShaper consumes preloaded unified audit_core coreExp
   });
   assert.ok(result.shaper instanceof AirFontShaper);
   assert.equal(isFontCoreAdapter(result.shaper.adapter), true, 'wx shaper exposes the canonical adapter');
-  assert.equal(result.shaper.adapter.mode, 'unified-core', 'adapter consumes the full validated ABI v3 core exports and re-probes it');
-  assert.equal(result.shaper.adapter.coreAbiVersion, 3);
-  assert.equal(result.shaper.adapter.capabilities, 0x1ffe);
+  assert.equal(result.shaper.adapter.mode, 'unified-core', 'adapter consumes the full validated ABI v4 core exports and re-probes it');
+  assert.equal(result.shaper.adapter.coreAbiVersion, 4);
+  assert.equal(result.shaper.adapter.capabilities, 0x7ffe);
   assert.equal(result.shaper.adapter.exports, result.wasmExports, 'adapter wraps the full unified core exports');
   assert.equal(result.shaper.exports, result.wasmExports);
-  assert.equal(result.wasmExports.air_core_abi_version(), 3);
-  assert.equal(result.wasmExports.air_core_capabilities(), 0x1ffe);
+  assert.equal(result.wasmExports.air_core_abi_version(), 4);
+  assert.equal(result.wasmExports.air_core_capabilities(), 0x7ffe);
   assert.equal(result.profile, 'audit-core');
   assert.equal(result.exportCount, CORE_WASM_EXPORT_COUNT);
 
