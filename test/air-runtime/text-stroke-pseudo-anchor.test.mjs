@@ -200,23 +200,27 @@ test('M625 runtime forwards style textStroke into real emitGlyphQuads (expanded 
   writeStyleF32(cardRec, STYLE_U32.COLOR_G, 0.25);
   writeStyleF32(cardRec, STYLE_U32.COLOR_B, 1);
   writeStyleF32(cardRec, STYLE_U32.COLOR_A, 1);
-  // Real assembly font engine (allowed import path) with a stub shaper and fixed
-  // metrics; glyphs are seeded under the strict canonical keys the runtime resolves
-  // for family "font", weight 400, style normal, sizePx 24.
-  const stubShaper = {
-    openFace() { return { family: 'font' }; },
-    getAdvance(_face, cp) { return cp === 66 ? 20 : 22; },
-    getMetrics() { return { ascent: 20, descent: 8 }; },
-    getKern() { return 0; },
-  };
+  // Real assembly font engine (allowed import path) with a baked FAF1 v2
+  // FontAsset carrying the fixed metrics (no metricsProvider, no shaper): at
+  // sizePx 24 the 1200-upem asset scales 1100/1000 units to A=22px / B=20px
+  // and 1000/400 units to ascent 20 / descent 8. Glyphs are seeded under the
+  // strict canonical keys the runtime resolves for family "font", weight 400,
+  // style normal, sizePx 24.
   const fontEngine = createAssemblyFontEngine({
-    shaper: stubShaper,
     fontFamily: 'font',
     defaultFontSizePx: 24,
     atlasOptions: { maxWidth: 256, maxHeight: 128, padding: 4 },
-    metricsProvider: {
-      getAdvance(_face, cp) { return cp === 66 ? 20 : 22; },
-      getMetrics() { return { ascent: 20, descent: 8 }; },
+    fontAsset: {
+      version: 2,
+      unitsPerEm: 1200,
+      fontSizePx: 1200,
+      ascenderUnits: 1000,
+      descenderUnits: 400,
+      lineGapUnits: 0,
+      faceIndex: 0,
+      fontHash: 0x05ec1735,
+      codePoints: [65, 66],
+      advancesUnits: [1100, 1000],
     },
   });
   fontEngine.atlas.addGlyph({ key: 'font|400|normal|24|65', codePoint: 65, char: 'A', width: 20, height: 24, bearingX: 1, baselineY: 20, advancePx: 22 });
