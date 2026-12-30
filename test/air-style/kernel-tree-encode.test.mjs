@@ -13,10 +13,13 @@ import {
   TREE_FLAG_MEDIA_CONTEXT,
   TREE_FLAG_SAFE_AREA_INSETS,
   TREE_FLAG_SCHEMA_REV1,
+  TREE_FLAG_SCHEMA_REV2,
 } from '../air-style-kernel/tree-encode.mjs';
 import {
   KIND_PSEUDO,
   TREE_FLAG_UA_DEFAULTS,
+  TREE_FLAG_SCHEMA_REV1 as PROD_TREE_FLAG_SCHEMA_REV1,
+  TREE_FLAG_SCHEMA_REV2 as PROD_TREE_FLAG_SCHEMA_REV2,
   collectTreeEntries,
   encodeTreeV2,
   normalizeResolverViewport,
@@ -252,9 +255,42 @@ test('M250 normalizeResolverViewport mirrors resolver media/safe-area defaults',
   assert.equal(noViewport.media.aspectRatio, 0);
 });
 
+test('M420 schemaRev 2 sets TREE_FLAG_SCHEMA_REV1 | TREE_FLAG_SCHEMA_REV2 and matches harness bytes', () => {
+  assert.equal(PROD_TREE_FLAG_SCHEMA_REV1, 1 << 1);
+  assert.equal(PROD_TREE_FLAG_SCHEMA_REV2, 1 << 4);
+  const root = sharedFixture();
+  const rev2Options = { viewport: VIEWPORT, defaultFontSize: 18, uaDefaults: true, schemaRev: 2, safeAreaInsets: INSETS, media: MEDIA };
+  const rev2 = encodeTreeV2(root, rev2Options);
+  assertBytesEqual(rev2, harnessEncodeTree(root, rev2Options), 'rev2 tree parity with harness');
+  const rev2Flags = new DataView(rev2.buffer, rev2.byteOffset, rev2.byteLength).getUint32(36, true);
+  assert.equal(rev2Flags & TREE_FLAG_SCHEMA_REV1, TREE_FLAG_SCHEMA_REV1, 'rev2 keeps rev1 bit1');
+  assert.equal(rev2Flags & TREE_FLAG_SCHEMA_REV2, TREE_FLAG_SCHEMA_REV2, 'rev2 sets bit4');
+  assert.equal(rev2Flags & TREE_FLAG_SAFE_AREA_INSETS, TREE_FLAG_SAFE_AREA_INSETS);
+  assert.equal(rev2Flags & TREE_FLAG_MEDIA_CONTEXT, TREE_FLAG_MEDIA_CONTEXT);
+
+  // rev1 and rev2 differ only in the flags word (bit4); node bytes are identical.
+  const rev1Options = { ...rev2Options, schemaRev: 1 };
+  const rev1 = encodeTreeV2(root, rev1Options);
+  assert.equal(rev1.length, rev2.length, 'rev1/rev2 byte length');
+  for (let i = 0; i < rev1.length; i += 1) {
+    if (i >= 36 && i < 40) continue;
+    assert.equal(rev2[i], rev1[i], `rev1/rev2 differ outside flags at offset ${i}`);
+  }
+  const rev1Flags = new DataView(rev1.buffer, rev1.byteOffset, rev1.byteLength).getUint32(36, true);
+  assert.equal(rev1Flags & TREE_FLAG_SCHEMA_REV2, 0, 'rev1 leaves bit4 clear');
+  assert.equal((rev2Flags ^ rev1Flags) >>> 0, TREE_FLAG_SCHEMA_REV2, 'only bit4 differs between rev1 and rev2 flags');
+
+  // rev2 without optional header blocks (uaDefaults off) also matches the harness.
+  const bareRev2 = { viewport: VIEWPORT, uaDefaults: false, schemaRev: 2 };
+  assertBytesEqual(encodeTreeV2(root, bareRev2), harnessEncodeTree(root, bareRev2), 'bare rev2 tree');
+});
+
 test('M250 encoder fails closed on invalid media/schema inputs', () => {
   const root = doc([el('div')]);
-  assert.throws(() => encodeTreeV2(root, { schemaRev: 2 }), RangeError);
+  assert.throws(() => encodeTreeV2(root, { schemaRev: 3 }), RangeError);
+  assert.throws(() => encodeTreeV2(root, { schemaRev: -1 }), RangeError);
+  assert.throws(() => encodeTreeV2(root, { schemaRev: 1.5 }), RangeError);
+  assert.throws(() => encodeTreeV2(root, { schemaRev: '2' }), RangeError);
   assert.throws(() => encodeTreeV2(root, { media: 'coarse' }), RangeError);
   assert.throws(() => encodeTreeV2(root, { media: { pointer: 'bogus' } }), RangeError);
   assert.throws(() => encodeTreeV2(root, { media: { hover: 'maybe' } }), RangeError);

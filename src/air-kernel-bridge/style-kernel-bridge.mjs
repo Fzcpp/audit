@@ -153,6 +153,7 @@ export const STYLE_KERNEL_CONTENT_EXPORTS = Object.freeze([
 export const TREE_FLAG_UA_DEFAULTS = 1 << 0;
 export const TREE_FLAG_SCHEMA_REV1 = 1 << 1;
 export const TREE_FLAG_SAFE_AREA_INSETS = 1 << 2;
+export const TREE_FLAG_SCHEMA_REV2 = 1 << 4;
 
 export const STYLE_KERNEL_REQUIRED_EXPORTS = Object.freeze([
   'memory',
@@ -1314,9 +1315,13 @@ function pseudoBitsOf(node) {
  * test harness (`test/air-style-kernel/tree-encode.mjs`).
  *
  * @param {object} root
- * @param {{viewport?:{width:number,height:number}, defaultFontSize?:number, uaDefaults?:boolean, schemaRev?:0|1, safeAreaInsets?:{top?:number,right?:number,bottom?:number,left?:number}|number[]}} [options]
+ * @param {{viewport?:{width:number,height:number}, defaultFontSize?:number, uaDefaults?:boolean, schemaRev?:0|1|2, safeAreaInsets?:{top?:number,right?:number,bottom?:number,left?:number}|number[]}} [options]
  *   `schemaRev: 1` sets `TREE_FLAG_SCHEMA_REV1` so the style kernel emits
- *   StyleRecord v2 rev1 words 120-125; default (0 / omitted) keeps rev0.
+ *   StyleRecord v2 rev1 words 120-125; `schemaRev: 2` sets
+ *   `TREE_FLAG_SCHEMA_REV1 | TREE_FLAG_SCHEMA_REV2` (bit4 wins over bit1 in
+ *   the kernel) so rows with extras-only declarations emit rev2 words 126/127
+ *   (extras-free rows stay byte-identical rev1); default (0 / omitted) keeps
+ *   rev0.
  *   `safeAreaInsets` (M236) sets `TREE_FLAG_SAFE_AREA_INSETS` and appends the
  *   four f64 insets (top, right, bottom, left) right after the header flags;
  *   omitted keeps the pre-M236 flag-clear byte layout (zero insets).
@@ -1330,8 +1335,8 @@ export function encodeTree(root, options = {}) {
   const viewport = opts.viewport || { width: 0, height: 0 };
   const defaultFontSize = opts.defaultFontSize === undefined ? 16 : opts.defaultFontSize;
   const schemaRev = opts.schemaRev === undefined ? 0 : opts.schemaRev;
-  if (schemaRev !== 0 && schemaRev !== 1) {
-    throw treeEncodeError('schemaRev must be 0 or 1', { schemaRev: opts.schemaRev });
+  if (schemaRev !== 0 && schemaRev !== 1 && schemaRev !== 2) {
+    throw treeEncodeError('schemaRev must be 0, 1 or 2', { schemaRev: opts.schemaRev });
   }
   let safeArea = null;
   if (opts.safeAreaInsets !== undefined && opts.safeAreaInsets !== null) {
@@ -1348,7 +1353,9 @@ export function encodeTree(root, options = {}) {
     safeArea = [readInset('top', 0), readInset('right', 1), readInset('bottom', 2), readInset('left', 3)];
   }
   const flags = (opts.uaDefaults === false ? 0 : TREE_FLAG_UA_DEFAULTS)
-    | (schemaRev === 1 ? TREE_FLAG_SCHEMA_REV1 : 0)
+    | (schemaRev === 2
+      ? TREE_FLAG_SCHEMA_REV1 | TREE_FLAG_SCHEMA_REV2
+      : (schemaRev === 1 ? TREE_FLAG_SCHEMA_REV1 : 0))
     | (safeArea !== null ? TREE_FLAG_SAFE_AREA_INSETS : 0);
   const entries = collectTreeEntries(root);
   const writer = new ByteWriter(64 + entries.length * 64);
