@@ -6,17 +6,20 @@
  * gate on "v2 decoded back to a JS object equals the v1 golden field by
  * field").
  *
- * Production path (Phase B runtime emission): `StyleResolver` calls
- * `buildStyleRecordV2FromResolved` once per computed cache entry (see
+ * Production path (Phase B runtime emission): `StyleResolver` builds a
+ * computed-field bag (`createComputedFieldBag`) while it computes each cache
+ * entry and calls `buildStyleRecordV2FromComputed` once per entry (see
  * `emitEntryStyleRecordV2` in `resolver.mjs`), caching the words on the
  * entry and stamping `node.styleRecordV2`; consumers read
  * `resolver.getStyleRecordV2(node)`, `resolver.getStyleRecordV2Error(node)`
  * and `resolver.getStyleRecordV2SideTables()` (or the `stylesV2` /
- * `sideTablesV2` resolve results). `emitStyleRecordV2ForNode` below stays
- * as the bridge/standalone entry (parity tests, stock-resolver emission)
- * and builds byte-identical words for the same inputs. The legacy 80-word
- * record and side getters stay authoritative until the Phase C/D consumer
- * switch; an emitter-unrepresentable computed style is reported per-entry
+ * `sideTablesV2` resolve results). `emitStyleRecordV2ForNode` and
+ * `buildStyleRecordV2FromResolved` below stay as the bridge / legacy oracle
+ * entry (parity tests, stock-resolver emission): they normalize the legacy
+ * 80-word record into the same bag shape and emit byte-identical words for
+ * the same inputs. The legacy 80-word record and side getters stay
+ * authoritative until the Phase C/D consumer switch; an
+ * emitter-unrepresentable computed style is reported per-entry
  * (`styleRecordV2Error`), never by failing the v1 resolve.
  *
  * Pure ESM leaf (browser / WeChat mini-game safe): zero Node built-ins, zero
@@ -212,9 +215,23 @@ import {
   createSideTables,
 } from '../air-contracts/style-side-tables-core.mjs';
 import {
+  ALIGN,
   AUX_NONE,
+  BOX_SIZING,
+  BORDER_STYLE,
+  DISPLAY,
+  FLEX_DIRECTION,
+  FLEX_WRAP,
+  JUSTIFY,
+  OVERFLOW,
+  POINTER_EVENTS,
+  POSITION,
   STYLE_U32,
+  TEXT_ALIGN,
+  TEXT_TRANSFORM,
   UNIT,
+  VISIBILITY,
+  WHITE_SPACE,
   readStyleF32,
   readStyleI32,
   readStyleU32,
@@ -817,25 +834,6 @@ const LEGACY_LENGTH_SLOTS = Object.freeze([
   Object.freeze({ field: 'minHeight', unitSlot: STYLE_U32.MIN_H_U, allowAuto: true }),
   Object.freeze({ field: 'maxHeight', unitSlot: STYLE_U32.MAX_H_U, allowAuto: false }),
 ]);
-
-function legacyLengthToFieldInput(record, slot, allowAuto, label) {
-  const unit = readStyleU32(record, slot);
-  const value = readStyleF32(record, slot + 1);
-  switch (unit) {
-    case UNIT.PX: return finiteNumber(value, label);
-    case UNIT.PCT: return { value: finiteNumber(value, label), unit: '%' };
-    case UNIT.AUTO:
-      if (!allowAuto) throw new RangeError(`style-record-v2-emit: ${label}: auto unit is not representable on this slot`);
-      return 'auto';
-    case UNIT.EM: return { value: finiteNumber(value, label), unit: 'em' };
-    case UNIT.REM: return { value: finiteNumber(value, label), unit: 'rem' };
-    case UNIT.VW: return { value: finiteNumber(value, label), unit: 'vw' };
-    case UNIT.VH: return { value: finiteNumber(value, label), unit: 'vh' };
-    case UNIT.NONE: return 'none';
-    default:
-      throw new RangeError(`style-record-v2-emit: ${label}: unknown legacy unit code ${unit}`);
-  }
-}
 
 const NO_MARGIN_AUTO = Object.freeze({ top: false, right: false, bottom: false, left: false });
 const MARGIN_SLOTS = Object.freeze([
@@ -2529,14 +2527,233 @@ const TABLE_INTERNAL_DISPLAYS = new Set([
   'table-row', 'table-column-group', 'table-column', 'table-caption',
 ]);
 
-function buildLayoutFields(resolved, ctx) {
-  const record = resolved.record;
-  const fields = {};
-  const u32 = (slot) => readStyleU32(record, slot);
-  const f32 = (slot) => readStyleF32(record, slot);
-  const i32 = (slot) => readStyleI32(record, slot);
+/**
+ * Create an empty computed-field bag: the resolver's computed style values
+ * keyed by semantic field name (not by legacy 80-word slot index) plus the
+ * side handles the v2 emitter consumes. Defaults mirror `createStyleRecord()`
+ * (`writeStyleDefaultsToViews`) for every field the v2 builder reads, so a
+ * resolver entry that leaves a property unset produces the same words as the
+ * legacy v1 record path.
+ *
+ * Layout/paint fields hold the resolver's computed values (frozen legacy
+ * enum codes for the enum fields, `{ unit, value }` for the ten length
+ * fields, px numbers for margins/padding/border/radii, `{ r, g, b, a }`
+ * colors). Side handles carry the resolved side channels (`computedBox`,
+ * `gridStyle`, `tableStyle`, `flexBasis`, `marginAuto`, `animationStyle`,
+ * `backgroundLayers`, `styleShadows`, interned `transformRecord` /
+ * `gradient` / `image` / `fontFamily` entries, and the effective-derived
+ * `background` / `textOverflow` / `verticalAlign` / `extrasRev2` /
+ * `currentColor` strings and viewport).
+ *
+ * @returns {object} fresh computed-field bag
+ */
+export function createComputedFieldBag() {
+  return {
+    display: DISPLAY.BLOCK,
+    position: POSITION.STATIC,
+    boxSizing: BOX_SIZING.CONTENT_BOX,
+    overflowX: OVERFLOW.VISIBLE,
+    overflowY: OVERFLOW.VISIBLE,
+    flexDirection: FLEX_DIRECTION.ROW,
+    flexWrap: FLEX_WRAP.NOWRAP,
+    alignItems: ALIGN.STRETCH,
+    justifyContent: JUSTIFY.FLEX_START,
+    textAlign: TEXT_ALIGN.LEFT,
+    whiteSpace: WHITE_SPACE.NORMAL,
+    textTransform: TEXT_TRANSFORM.NONE,
+    visibility: VISIBILITY.VISIBLE,
+    pointerEvents: POINTER_EVENTS.AUTO,
+    borderStyle: BORDER_STYLE.NONE,
+    lengths: {
+      left: { unit: UNIT.AUTO, value: 0 },
+      top: { unit: UNIT.AUTO, value: 0 },
+      right: { unit: UNIT.AUTO, value: 0 },
+      bottom: { unit: UNIT.AUTO, value: 0 },
+      width: { unit: UNIT.AUTO, value: 0 },
+      height: { unit: UNIT.AUTO, value: 0 },
+      minWidth: { unit: UNIT.AUTO, value: 0 },
+      maxWidth: { unit: UNIT.NONE, value: 0 },
+      minHeight: { unit: UNIT.AUTO, value: 0 },
+      maxHeight: { unit: UNIT.NONE, value: 0 },
+    },
+    marginTop: 0,
+    marginRight: 0,
+    marginBottom: 0,
+    marginLeft: 0,
+    paddingTop: 0,
+    paddingRight: 0,
+    paddingBottom: 0,
+    paddingLeft: 0,
+    borderTopWidth: 0,
+    borderRightWidth: 0,
+    borderBottomWidth: 0,
+    borderLeftWidth: 0,
+    borderTopLeftRadius: 0,
+    borderTopRightRadius: 0,
+    borderBottomRightRadius: 0,
+    borderBottomLeftRadius: 0,
+    rowGap: 0,
+    columnGap: 0,
+    flexGrow: 0,
+    flexShrink: 1,
+    fontSize: 16,
+    fontSizeSlot: 16,
+    lineHeight: 19.2,
+    letterSpacing: 0,
+    fontWeight: 400,
+    opacity: 1,
+    zIndex: 0,
+    backdropBlur: 0,
+    color: { r: 0, g: 0, b: 0, a: 1 },
+    backgroundColor: { r: 0, g: 0, b: 0, a: 0 },
+    borderColor: { r: 0, g: 0, b: 0, a: 1 },
+    transformRecord: null,
+    gradient: null,
+    image: null,
+    fontFamily: null,
+    computedBox: null,
+    gridStyle: null,
+    tableStyle: null,
+    flexBasis: null,
+    marginAuto: null,
+    animationStyle: null,
+    backgroundLayers: null,
+    styleShadows: null,
+    rootFontSize: 16,
+    background: null,
+    textOverflow: undefined,
+    verticalAlign: undefined,
+    extrasRev2: null,
+    currentColor: [0, 0, 0, 1],
+    viewport: undefined,
+  };
+}
 
-  const display = legacyEnumName(LEGACY_DISPLAY, u32(STYLE_U32.DISPLAY), 'display');
+/**
+ * Normalize a legacy resolved snapshot (one carrying the 80-word v1 record)
+ * into the computed-field bag shape. Reads exactly the v1 slots the emitter
+ * has always read; `buildStyleRecordV2FromResolved` keeps this path as the
+ * legacy oracle while the resolver emits directly from its computed bag.
+ */
+function computedBagFromResolved(resolved) {
+  const record = resolved.record;
+  const bag = createComputedFieldBag();
+  bag.display = readStyleU32(record, STYLE_U32.DISPLAY);
+  bag.position = readStyleU32(record, STYLE_U32.POSITION);
+  bag.boxSizing = readStyleU32(record, STYLE_U32.BOX_SIZING);
+  bag.overflowX = readStyleU32(record, STYLE_U32.OVERFLOW_X);
+  bag.overflowY = readStyleU32(record, STYLE_U32.OVERFLOW_Y);
+  bag.flexDirection = readStyleU32(record, STYLE_U32.FLEX_DIR);
+  bag.flexWrap = readStyleU32(record, STYLE_U32.FLEX_WRAP);
+  bag.alignItems = readStyleU32(record, STYLE_U32.ALIGN_ITEMS);
+  bag.justifyContent = readStyleU32(record, STYLE_U32.JUSTIFY);
+  bag.textAlign = readStyleU32(record, STYLE_U32.TEXT_ALIGN);
+  bag.whiteSpace = readStyleU32(record, STYLE_U32.WHITE_SPACE);
+  bag.textTransform = readStyleU32(record, STYLE_U32.TEXT_TRANSFORM);
+  bag.visibility = readStyleU32(record, STYLE_U32.VISIBILITY);
+  bag.pointerEvents = readStyleU32(record, STYLE_U32.POINTER_EVENTS);
+  bag.borderStyle = readStyleU32(record, STYLE_U32.BORDER_STYLE);
+  for (const slot of LEGACY_LENGTH_SLOTS) {
+    bag.lengths[slot.field] = {
+      unit: readStyleU32(record, slot.unitSlot),
+      value: readStyleF32(record, slot.unitSlot + 1),
+    };
+  }
+  bag.marginTop = readStyleF32(record, STYLE_U32.MT);
+  bag.marginRight = readStyleF32(record, STYLE_U32.MR);
+  bag.marginBottom = readStyleF32(record, STYLE_U32.MB);
+  bag.marginLeft = readStyleF32(record, STYLE_U32.ML);
+  bag.paddingTop = readStyleF32(record, STYLE_U32.PT);
+  bag.paddingRight = readStyleF32(record, STYLE_U32.PR);
+  bag.paddingBottom = readStyleF32(record, STYLE_U32.PB);
+  bag.paddingLeft = readStyleF32(record, STYLE_U32.PL);
+  bag.borderTopWidth = readStyleF32(record, STYLE_U32.BT);
+  bag.borderRightWidth = readStyleF32(record, STYLE_U32.BR);
+  bag.borderBottomWidth = readStyleF32(record, STYLE_U32.BB);
+  bag.borderLeftWidth = readStyleF32(record, STYLE_U32.BL);
+  bag.borderTopLeftRadius = readStyleF32(record, STYLE_U32.RADIUS_TL);
+  bag.borderTopRightRadius = readStyleF32(record, STYLE_U32.RADIUS_TR);
+  bag.borderBottomRightRadius = readStyleF32(record, STYLE_U32.RADIUS_BR);
+  bag.borderBottomLeftRadius = readStyleF32(record, STYLE_U32.RADIUS_BL);
+  bag.rowGap = readStyleF32(record, STYLE_U32.GAP_Y);
+  bag.columnGap = readStyleF32(record, STYLE_U32.GAP_X);
+  bag.flexGrow = readStyleF32(record, STYLE_U32.FLEX_GROW);
+  bag.flexShrink = readStyleF32(record, STYLE_U32.FLEX_SHRINK);
+  bag.fontSizeSlot = readStyleF32(record, STYLE_U32.FONT_SIZE);
+  bag.lineHeight = readStyleF32(record, STYLE_U32.LINE_HEIGHT);
+  bag.letterSpacing = readStyleF32(record, STYLE_U32.LETTER_SPACING);
+  bag.fontWeight = readStyleF32(record, STYLE_U32.FONT_WEIGHT);
+  bag.opacity = readStyleF32(record, STYLE_U32.OPACITY);
+  bag.zIndex = readStyleI32(record, STYLE_U32.Z_INDEX);
+  bag.backdropBlur = readStyleF32(record, STYLE_U32.BACKDROP_BLUR);
+  bag.color = {
+    r: readStyleF32(record, STYLE_U32.COLOR_R),
+    g: readStyleF32(record, STYLE_U32.COLOR_G),
+    b: readStyleF32(record, STYLE_U32.COLOR_B),
+    a: readStyleF32(record, STYLE_U32.COLOR_A),
+  };
+  bag.backgroundColor = {
+    r: readStyleF32(record, STYLE_U32.BG_COLOR_R),
+    g: readStyleF32(record, STYLE_U32.BG_COLOR_G),
+    b: readStyleF32(record, STYLE_U32.BG_COLOR_B),
+    a: readStyleF32(record, STYLE_U32.BG_COLOR_A),
+  };
+  bag.borderColor = {
+    r: readStyleF32(record, STYLE_U32.BORDER_COLOR_R),
+    g: readStyleF32(record, STYLE_U32.BORDER_COLOR_G),
+    b: readStyleF32(record, STYLE_U32.BORDER_COLOR_B),
+    a: readStyleF32(record, STYLE_U32.BORDER_COLOR_A),
+  };
+  bag.computedBox = resolved.computedBox === undefined ? null : resolved.computedBox;
+  bag.gridStyle = resolved.gridStyle === undefined ? null : resolved.gridStyle;
+  bag.tableStyle = resolved.tableStyle === undefined ? null : resolved.tableStyle;
+  bag.flexBasis = resolved.flexBasis === undefined ? null : resolved.flexBasis;
+  bag.marginAuto = resolved.marginAuto === undefined ? null : resolved.marginAuto;
+  bag.animationStyle = resolved.animationStyle === undefined ? null : resolved.animationStyle;
+  bag.backgroundLayers = resolved.backgroundLayers === undefined ? null : resolved.backgroundLayers;
+  bag.styleShadows = resolved.styleShadows === undefined ? null : resolved.styleShadows;
+  bag.transformRecord = resolved.transformRecord === undefined ? null : resolved.transformRecord;
+  bag.gradient = resolved.gradient === undefined ? null : resolved.gradient;
+  bag.image = resolved.image === undefined ? null : resolved.image;
+  bag.fontFamily = resolved.fontFamily === undefined ? null : resolved.fontFamily;
+  bag.fontSize = resolved.fontSize;
+  bag.rootFontSize = resolved.rootFontSize;
+  bag.background = resolved.background === undefined ? null : resolved.background;
+  bag.textOverflow = resolved.textOverflow;
+  bag.verticalAlign = resolved.verticalAlign;
+  bag.extrasRev2 = resolved.extrasRev2;
+  bag.currentColor = Array.isArray(resolved.currentColor) && resolved.currentColor.length === 4
+    ? resolved.currentColor
+    : recordCurrentColor(record);
+  bag.viewport = resolved.viewport;
+  return bag;
+}
+
+function bagLengthToFieldInput(length, allowAuto, label) {
+  const unit = length && typeof length === 'object' ? (length.unit >>> 0) : NaN;
+  const value = length && typeof length === 'object' ? Math.fround(length.value) : NaN;
+  switch (unit) {
+    case UNIT.PX: return finiteNumber(value, label);
+    case UNIT.PCT: return { value: finiteNumber(value, label), unit: '%' };
+    case UNIT.AUTO:
+      if (!allowAuto) throw new RangeError(`style-record-v2-emit: ${label}: auto unit is not representable on this slot`);
+      return 'auto';
+    case UNIT.EM: return { value: finiteNumber(value, label), unit: 'em' };
+    case UNIT.REM: return { value: finiteNumber(value, label), unit: 'rem' };
+    case UNIT.VW: return { value: finiteNumber(value, label), unit: 'vw' };
+    case UNIT.VH: return { value: finiteNumber(value, label), unit: 'vh' };
+    case UNIT.NONE: return 'none';
+    default:
+      throw new RangeError(`style-record-v2-emit: ${label}: unknown legacy unit code ${unit}`);
+  }
+}
+
+function buildLayoutFields(bag, ctx) {
+  const fields = {};
+  const u32 = (value) => value >>> 0;
+  const f32 = (value) => Math.fround(value);
+
+  const display = legacyEnumName(LEGACY_DISPLAY, u32(bag.display), 'display');
   if (!OWN.call(STYLE_V2_ENUM.display, display)) {
     // Frozen Rust display table has no table-internal keywords; like the
     // v1/air-layout degradation, emit block in the layout word. Table
@@ -2550,97 +2767,330 @@ function buildLayoutFields(resolved, ctx) {
     fields.display = display;
   }
 
-  const position = legacyEnumName(LEGACY_POSITION, u32(STYLE_U32.POSITION), 'position');
+  const position = legacyEnumName(LEGACY_POSITION, u32(bag.position), 'position');
   fields.position = optionalEnumKeyword(STYLE_V2_ENUM.position, position, 'position');
 
-  const boxSizing = legacyEnumName(LEGACY_BOX_SIZING, u32(STYLE_U32.BOX_SIZING), 'box-sizing');
+  const boxSizing = legacyEnumName(LEGACY_BOX_SIZING, u32(bag.boxSizing), 'box-sizing');
   fields.boxSizing = optionalEnumKeyword(STYLE_V2_ENUM.boxSizing, boxSizing, 'boxSizing');
 
-  const overflowX = legacyEnumName(LEGACY_OVERFLOW, u32(STYLE_U32.OVERFLOW_X), 'overflow-x');
-  const overflowY = legacyEnumName(LEGACY_OVERFLOW, u32(STYLE_U32.OVERFLOW_Y), 'overflow-y');
+  const overflowX = legacyEnumName(LEGACY_OVERFLOW, u32(bag.overflowX), 'overflow-x');
+  const overflowY = legacyEnumName(LEGACY_OVERFLOW, u32(bag.overflowY), 'overflow-y');
   fields.overflowX = optionalEnumKeyword(STYLE_V2_ENUM.overflow, overflowX, 'overflowX');
   fields.overflowY = optionalEnumKeyword(STYLE_V2_ENUM.overflow, overflowY, 'overflowY');
   if (overflowX === overflowY) fields.overflow = overflowX;
 
   fields.flexDirection = optionalEnumKeyword(
     STYLE_V2_ENUM.flexDirection,
-    legacyEnumName(LEGACY_FLEX_DIRECTION, u32(STYLE_U32.FLEX_DIR), 'flex-direction'),
+    legacyEnumName(LEGACY_FLEX_DIRECTION, u32(bag.flexDirection), 'flex-direction'),
     'flexDirection',
   );
   fields.flexWrap = optionalEnumKeyword(
     STYLE_V2_ENUM.flexWrap,
-    legacyEnumName(LEGACY_FLEX_WRAP, u32(STYLE_U32.FLEX_WRAP), 'flex-wrap'),
+    legacyEnumName(LEGACY_FLEX_WRAP, u32(bag.flexWrap), 'flex-wrap'),
     'flexWrap',
   );
   fields.alignItems = optionalEnumKeyword(
     STYLE_V2_ENUM.alignment,
-    legacyEnumName(LEGACY_ALIGN, u32(STYLE_U32.ALIGN_ITEMS), 'align-items'),
+    legacyEnumName(LEGACY_ALIGN, u32(bag.alignItems), 'align-items'),
     'alignItems',
   );
   fields.justifyContent = optionalEnumKeyword(
     STYLE_V2_ENUM.alignment,
-    legacyEnumName(LEGACY_JUSTIFY, u32(STYLE_U32.JUSTIFY), 'justify-content'),
+    legacyEnumName(LEGACY_JUSTIFY, u32(bag.justifyContent), 'justify-content'),
     'justifyContent',
   );
 
-  const gridStyle = resolved.gridStyle;
+  const gridStyle = bag.gridStyle;
   if (gridStyle) {
     fields.alignSelf = optionalEnumKeyword(STYLE_V2_ENUM.alignment, String(gridStyle.alignSelf).toLowerCase(), 'alignSelf');
     fields.justifyItems = optionalEnumKeyword(STYLE_V2_ENUM.alignment, String(gridStyle.justifyItems).toLowerCase(), 'justifyItems');
     fields.justifySelf = optionalEnumKeyword(STYLE_V2_ENUM.alignment, String(gridStyle.justifySelf).toLowerCase(), 'justifySelf');
   }
 
-  const textAlign = legacyEnumName(LEGACY_TEXT_ALIGN, u32(STYLE_U32.TEXT_ALIGN), 'text-align');
+  const textAlign = legacyEnumName(LEGACY_TEXT_ALIGN, u32(bag.textAlign), 'text-align');
   fields.textAlign = optionalEnumKeyword(STYLE_V2_ENUM.textAlign, textAlign, 'textAlign');
 
-  const legacyWhiteSpace = legacyEnumName(LEGACY_WHITE_SPACE, u32(STYLE_U32.WHITE_SPACE), 'white-space');
-  const computedWhiteSpace = resolved.computedBox
-    && resolved.computedBox.relevant !== false
-    && typeof resolved.computedBox.whiteSpace === 'string'
-    ? resolved.computedBox.whiteSpace
+  const legacyWhiteSpace = legacyEnumName(LEGACY_WHITE_SPACE, u32(bag.whiteSpace), 'white-space');
+  const computedWhiteSpace = bag.computedBox
+    && bag.computedBox.relevant !== false
+    && typeof bag.computedBox.whiteSpace === 'string'
+    ? bag.computedBox.whiteSpace
     : legacyWhiteSpace;
   fields.whiteSpace = optionalEnumKeyword(STYLE_V2_ENUM.whiteSpace, computedWhiteSpace, 'whiteSpace');
 
   for (const slot of LEGACY_LENGTH_SLOTS) {
-    fields[slot.field] = legacyLengthToFieldInput(record, slot.unitSlot, slot.allowAuto, slot.field);
+    fields[slot.field] = bagLengthToFieldInput(bag.lengths[slot.field], slot.allowAuto, slot.field);
   }
 
-  const marginAuto = resolved.marginAuto || NO_MARGIN_AUTO;
+  const marginAuto = bag.marginAuto || NO_MARGIN_AUTO;
   for (const margin of MARGIN_SLOTS) {
     if (marginAuto[margin.side]) fields[margin.field] = 'auto';
-    else fields[margin.field] = finiteNumber(f32(margin.slot), margin.field);
+    else fields[margin.field] = finiteNumber(f32(bag[margin.field]), margin.field);
   }
-  fields.paddingTop = finiteNumber(f32(STYLE_U32.PT), 'paddingTop');
-  fields.paddingRight = finiteNumber(f32(STYLE_U32.PR), 'paddingRight');
-  fields.paddingBottom = finiteNumber(f32(STYLE_U32.PB), 'paddingBottom');
-  fields.paddingLeft = finiteNumber(f32(STYLE_U32.PL), 'paddingLeft');
-  fields.borderTopWidth = finiteNumber(f32(STYLE_U32.BT), 'borderTopWidth');
-  fields.borderRightWidth = finiteNumber(f32(STYLE_U32.BR), 'borderRightWidth');
-  fields.borderBottomWidth = finiteNumber(f32(STYLE_U32.BB), 'borderBottomWidth');
-  fields.borderLeftWidth = finiteNumber(f32(STYLE_U32.BL), 'borderLeftWidth');
+  fields.paddingTop = finiteNumber(f32(bag.paddingTop), 'paddingTop');
+  fields.paddingRight = finiteNumber(f32(bag.paddingRight), 'paddingRight');
+  fields.paddingBottom = finiteNumber(f32(bag.paddingBottom), 'paddingBottom');
+  fields.paddingLeft = finiteNumber(f32(bag.paddingLeft), 'paddingLeft');
+  fields.borderTopWidth = finiteNumber(f32(bag.borderTopWidth), 'borderTopWidth');
+  fields.borderRightWidth = finiteNumber(f32(bag.borderRightWidth), 'borderRightWidth');
+  fields.borderBottomWidth = finiteNumber(f32(bag.borderBottomWidth), 'borderBottomWidth');
+  fields.borderLeftWidth = finiteNumber(f32(bag.borderLeftWidth), 'borderLeftWidth');
 
-  fields.rowGap = finiteNumber(f32(STYLE_U32.GAP_Y), 'rowGap');
-  fields.columnGap = finiteNumber(f32(STYLE_U32.GAP_X), 'columnGap');
-  fields.flexGrow = finiteNumber(f32(STYLE_U32.FLEX_GROW), 'flexGrow');
-  fields.flexShrink = finiteNumber(f32(STYLE_U32.FLEX_SHRINK), 'flexShrink');
-  fields.fontSize = finiteNumber(f32(STYLE_U32.FONT_SIZE), 'fontSize');
-  fields.lineHeight = { unit: 'px', value: finiteNumber(f32(STYLE_U32.LINE_HEIGHT), 'lineHeight') };
-  fields.opacity = finiteNumber(f32(STYLE_U32.OPACITY), 'opacity');
-  fields.zIndex = i32(STYLE_U32.Z_INDEX);
+  fields.rowGap = finiteNumber(f32(bag.rowGap), 'rowGap');
+  fields.columnGap = finiteNumber(f32(bag.columnGap), 'columnGap');
+  fields.flexGrow = finiteNumber(f32(bag.flexGrow), 'flexGrow');
+  fields.flexShrink = finiteNumber(f32(bag.flexShrink), 'flexShrink');
+  fields.fontSize = finiteNumber(f32(bag.fontSizeSlot), 'fontSize');
+  fields.lineHeight = { unit: 'px', value: finiteNumber(f32(bag.lineHeight), 'lineHeight') };
+  fields.opacity = finiteNumber(f32(bag.opacity), 'opacity');
+  fields.zIndex = bag.zIndex | 0;
 
-  const flexBasisClass = classifyFlexBasis(resolved.flexBasis, resolved, ctx);
+  const flexBasisClass = classifyFlexBasis(bag.flexBasis, bag, ctx);
   if (flexBasisClass.record !== undefined) fields.flexBasis = flexBasisClass.record;
 
   return { fields, computedWhiteSpace, flexBasisInfo: flexBasisClass, displayKeyword: display };
 }
 
 // ---------------------------------------------------------------------------
-// buildStyleRecordV2FromResolved
+// buildStyleRecordV2FromComputed / buildStyleRecordV2FromResolved
 // ---------------------------------------------------------------------------
 
 /**
+ * Build one StyleRecord v2 (Uint32Array(128)) + typed side-table rows
+ * directly from a computed-field bag (`createComputedFieldBag()`): the
+ * resolver's computed layout/paint values keyed by semantic field name plus
+ * the resolved side handles. No legacy 80-word record is read — every word
+ * and side row derives from the bag, and the resolver emits its cached
+ * per-entry v2 row through this path.
+ *
+ * Emitted records are schema rev 1 (word 0 = STYLE_RECORD_V2_SCHEMA_REV_V1):
+ * words 120..125 derive from the bag values as described in the module
+ * header (displayOverride from the legacy display keyword, textOverflow /
+ * verticalAlign from the raw effective strings, transformPctFlags from the
+ * transforms row, fontChainId placeholder 0); rev 2 / rev 3 extras flip word
+ * 0 and words 126/127 when the bag carries non-default extras. Every emitted
+ * record is validated with `decodeStyleRecordV2Strict` (M136) before
+ * returning; a record the contract rejects throws RangeError instead of
+ * being emitted (the resolver records it on `styleRecordV2Error`).
+ *
+ * @param {object} bag computed-field bag from createComputedFieldBag()
+ * @param {object} [context] from createStyleRecordV2EmitContext()
+ * @returns {Uint32Array} 128-word StyleRecord v2 (shared context tables mutated)
+ */
+export function buildStyleRecordV2FromComputed(bag, context) {
+  if (!bag || typeof bag !== 'object') {
+    throw new TypeError('buildStyleRecordV2FromComputed: computed field bag must be an object');
+  }
+  const ctx = context || createStyleRecordV2EmitContext({ viewport: bag.viewport });
+  if (!ctx.tables || typeof ctx.tables !== 'object') {
+    throw new TypeError('buildStyleRecordV2FromComputed: context.tables must be a side-tables container');
+  }
+  const tables = ctx.tables;
+  const state = tablesState(tables);
+  const computedBox = bag.computedBox === undefined ? null : bag.computedBox;
+  const boxPresent = computedBox !== null && computedBox.relevant !== false;
+  const refs = {};
+
+  const { fields, computedWhiteSpace, flexBasisInfo, displayKeyword } = buildLayoutFields(bag, ctx);
+
+  // gradients: record-level GRAD_REF handle (word 108) — also interned by bgLayers.
+  if (bag.gradient !== null && bag.gradient !== undefined) {
+    const row = gradientRowFromParsed(bag.gradient, bag, ctx);
+    refs.gradients = internSideRow(tables, 'gradients', row);
+  }
+
+  // shadows: single-target rows, or one combined row when both are present.
+  const styleShadows = bag.styleShadows || null;
+  const boxShadow = styleShadows && Array.isArray(styleShadows.boxShadow) ? styleShadows.boxShadow : [];
+  const textShadow = styleShadows && Array.isArray(styleShadows.textShadow) ? styleShadows.textShadow : [];
+  if (boxShadow.length > 0 && textShadow.length > 0) {
+    refs.shadows = internSideRow(tables, 'shadows', combinedShadowsRow(boxShadow, textShadow));
+  } else if (boxShadow.length > 0) {
+    refs.shadows = internSideRow(tables, 'shadows', shadowsRowFromLayers(SIDE_V2_SHADOW_TARGET.box, boxShadow, 'boxShadow'));
+  } else if (textShadow.length > 0) {
+    refs.shadows = internSideRow(tables, 'shadows', shadowsRowFromLayers(SIDE_V2_SHADOW_TARGET.text, textShadow, 'textShadow'));
+  }
+
+  // transforms (word 110)
+  const transformRow = transformRowFromResolved(bag, computedBox, ctx);
+  if (transformRow !== null) refs.transforms = internSideRow(tables, 'transforms', transformRow);
+  const transformPctFlags = transformRow !== null ? rev1TransformPctFlagsFromRow(transformRow) : 0;
+
+  // clipShapes (word 111)
+  if (boxPresent && computedBox.clipPath !== null && computedBox.clipPath !== undefined) {
+    const clipRow = clipShapeRowFromPath(computedBox.clipPath, bag, ctx);
+    refs.clipShapes = internSideRow(tables, 'clipShapes', clipRow);
+  }
+
+  // filters / backdropFilters (words 112, 113)
+  if (boxPresent && Array.isArray(computedBox.filter) && computedBox.filter.length > 0) {
+    const row = filterRowFromChain(computedBox.filter, state, 'filter');
+    refs.filters = internSideRow(tables, 'filters', row);
+  }
+  if (boxPresent && Array.isArray(computedBox.backdropFilter) && computedBox.backdropFilter.length > 0) {
+    const row = filterRowFromChain(computedBox.backdropFilter, state, 'backdropFilter');
+    refs.backdropFilters = internSideRow(tables, 'backdropFilters', row);
+  }
+
+  // images (word 119): paint-relevant row only — a real single image resource
+  // url, a non-default object-fit (not `fill`) or a non-default object-position
+  // (not `50% 50%` / center). Boxes made relevant by shadows / transforms /
+  // clip-path / filters / text extras / animation keep word 119 == 0 and
+  // intern no images row; the render-plan kernel maps a non-zero word 119 to
+  // FEATURE_IMAGES (12) and fails closed. Per-url layer rows for
+  // background-image url layers are interned by buildBackgroundLayersRow below.
+  const layers = Array.isArray(bag.backgroundLayers) && bag.backgroundLayers.length > 0
+    ? bag.backgroundLayers
+    : null;
+  const layerImageIds = layers ? new Array(layers.length).fill(0) : [];
+  const singleUrl = typeof bag.image === 'string' && bag.image !== '' ? bag.image : null;
+  let imagesWordId = 0;
+  if (boxPresent || singleUrl !== null) {
+    const fitCode = boxPresent ? objectFitCode(computedBox.objectFit) : SIDE_V2_OBJECT_FIT.unset;
+    const pos = boxPresent ? objectPositionAxes(computedBox.objectPosition, bag, ctx) : { x: unsetAxis(), y: unsetAxis() };
+    const fitNonDefault = boxPresent && computedBox.objectFit !== 'fill';
+    const positionNonDefault = boxPresent
+      && !(isDefaultObjectPositionAxis(pos.x) && isDefaultObjectPositionAxis(pos.y));
+    if (singleUrl !== null || fitNonDefault || positionNonDefault) {
+      const row = {
+        resourceId: singleUrl !== null ? internId(state.resources, singleUrl, 'image') : 0,
+        intrinsicWidth: 0,
+        intrinsicHeight: 0,
+        objectFit: fitCode,
+        objectPositionX: pos.x,
+        objectPositionY: pos.y,
+      };
+      imagesWordId = internSideRow(tables, 'images', row);
+      if (singleUrl !== null && layers) {
+        for (let i = 0; i < layers.length; i += 1) {
+          if (layers[i] && layers[i].type === 'url' && layers[i].url === singleUrl) layerImageIds[i] = imagesWordId;
+        }
+      }
+    }
+  }
+
+  // backgroundLayers (word 114) — may intern gradients/images rows.
+  if (layers) {
+    const { rowId } = buildBackgroundLayersRow(bag, layers, state, tables, layerImageIds, ctx);
+    if (rowId !== 0) refs.backgroundLayers = rowId;
+  }
+  if (imagesWordId !== 0) refs.images = imagesWordId;
+
+  // gridTracks (word 115)
+  const gridRow = gridTracksRowFromStyle(bag.gridStyle, bag, ctx, state);
+  if (gridRow !== null) refs.gridTracks = internSideRow(tables, 'gridTracks', gridRow);
+
+  // animations (word 116)
+  const animRow = animationsRowFromStyle(bag.animationStyle, state);
+  if (animRow !== null) refs.animations = internSideRow(tables, 'animations', animRow);
+
+  // textExtras (word 117); flex-basis overflow kinds ride this row.
+  const textRow = textExtrasRowFromResolved(bag, state, computedWhiteSpace, flexBasisInfo);
+  if (textRow !== null) refs.textExtras = internSideRow(tables, 'textExtras', textRow);
+
+  // tableStyles (word 118)
+  const tableRow = tableStylesRowFromStyle(bag.tableStyle, bag, ctx);
+  if (tableRow !== null) refs.tableStyles = internSideRow(tables, 'tableStyles', tableRow);
+
+  const words = buildStyleRecordV2WithSideRefs(fields, refs);
+
+  // Paint/font f32 payload words (Rust typed_style_v2 words 89..106). Values
+  // pass through Math.fround first so a raw computed double lands on the same
+  // IEEE-754 f32 bit pattern the legacy 80-word record held.
+  const paintF32 = (word, value, label) => {
+    words[word] = f32Bits(Math.fround(value), label);
+  };
+  paintF32(STYLE_V2_PAINT_WORD.BACKGROUND_COLOR_R, bag.backgroundColor.r, 'background-color.r');
+  paintF32(STYLE_V2_PAINT_WORD.BACKGROUND_COLOR_G, bag.backgroundColor.g, 'background-color.g');
+  paintF32(STYLE_V2_PAINT_WORD.BACKGROUND_COLOR_B, bag.backgroundColor.b, 'background-color.b');
+  paintF32(STYLE_V2_PAINT_WORD.BACKGROUND_COLOR_A, bag.backgroundColor.a, 'background-color.a');
+  paintF32(STYLE_V2_PAINT_WORD.COLOR_R, bag.color.r, 'color.r');
+  paintF32(STYLE_V2_PAINT_WORD.COLOR_G, bag.color.g, 'color.g');
+  paintF32(STYLE_V2_PAINT_WORD.COLOR_B, bag.color.b, 'color.b');
+  paintF32(STYLE_V2_PAINT_WORD.COLOR_A, bag.color.a, 'color.a');
+  paintF32(STYLE_V2_PAINT_WORD.BORDER_COLOR_R, bag.borderColor.r, 'border-color.r');
+  paintF32(STYLE_V2_PAINT_WORD.BORDER_COLOR_G, bag.borderColor.g, 'border-color.g');
+  paintF32(STYLE_V2_PAINT_WORD.BORDER_COLOR_B, bag.borderColor.b, 'border-color.b');
+  paintF32(STYLE_V2_PAINT_WORD.BORDER_COLOR_A, bag.borderColor.a, 'border-color.a');
+  paintF32(STYLE_V2_PAINT_WORD.BORDER_RADIUS_TOP_LEFT, bag.borderTopLeftRadius, 'border-top-left-radius');
+  paintF32(STYLE_V2_PAINT_WORD.BORDER_RADIUS_TOP_RIGHT, bag.borderTopRightRadius, 'border-top-right-radius');
+  paintF32(STYLE_V2_PAINT_WORD.BORDER_RADIUS_BOTTOM_RIGHT, bag.borderBottomRightRadius, 'border-bottom-right-radius');
+  paintF32(STYLE_V2_PAINT_WORD.BORDER_RADIUS_BOTTOM_LEFT, bag.borderBottomLeftRadius, 'border-bottom-left-radius');
+  paintF32(STYLE_V2_PAINT_WORD.LETTER_SPACING, bag.letterSpacing, 'letter-spacing');
+  paintF32(STYLE_V2_PAINT_WORD.FONT_WEIGHT, bag.fontWeight, 'font-weight');
+  // Paint/font enum words 86..88, 107: typed_style_v2 declares them as enum
+  // words without a keyword table, so they carry the frozen legacy enum code
+  // (style-contract.mjs BORDER_STYLE / VISIBILITY / POINTER_EVENTS /
+  // TEXT_TRANSFORM) verbatim, keeping v1/v2 parity exact.
+  words[STYLE_V2_PAINT_WORD.BORDER_STYLE] = bag.borderStyle >>> 0;
+  words[STYLE_V2_PAINT_WORD.VISIBILITY] = bag.visibility >>> 0;
+  words[STYLE_V2_PAINT_WORD.POINTER_EVENTS] = bag.pointerEvents >>> 0;
+  words[STYLE_V2_PAINT_WORD.TEXT_TRANSFORM] = bag.textTransform >>> 0;
+
+  // Schema rev 2 (M369 W3.5 S4b) extras-only slots: words 126/127 carry the
+  // packed extras payload only when `bag.extrasRev2` yields a non-zero
+  // slot; otherwise the record stays byte-identical schema rev 1.
+  const extrasRev2 = bag.extrasRev2 !== null && typeof bag.extrasRev2 === 'object'
+    && !Array.isArray(bag.extrasRev2)
+    ? bag.extrasRev2
+    : null;
+  let rev2TextGradientRef = 0;
+  if (extrasRev2 !== null) {
+    const rawTextGradient = rev2TrimToken(extrasRev2.textGradient);
+    if (rawTextGradient !== null && rawTextGradient !== 'none') {
+      const currentColor = Array.isArray(bag.currentColor) && bag.currentColor.length === 4
+        ? bag.currentColor
+        : [
+          Math.fround(bag.color.r),
+          Math.fround(bag.color.g),
+          Math.fround(bag.color.b),
+          Math.fround(bag.color.a),
+        ];
+      const parsed = parseGradient(String(extrasRev2.textGradient), { currentColor });
+      if (parsed !== null && Array.isArray(parsed.stops) && parsed.stops.length > 0) {
+        const row = gradientRowFromParsed(parsed, bag, ctx);
+        rev2TextGradientRef = internSideRow(tables, 'gradients', row);
+      }
+    }
+  }
+  const rev2Pack = packStyleRecordV2Rev2Extras(extrasRev2, rev2TextGradientRef);
+  const useRev3 = (rev2Pack.flags & STYLE_V2_REV3_FLAG.BACKGROUND_CLIP_TEXT_BIT) !== 0;
+  const useRev2 = useRev3 || rev2Pack.flags !== 0 || rev2Pack.textGradientRef !== 0;
+
+  // Schema rev 1 (M112/M136/M141) extension words 120..125; words 1..119 above
+  // keep the exact rev0 semantics. Rev2 reuses the exact rev1 payload in
+  // words 120..125 and adds words 126/127. Rev3 (M441) reuses the rev2 payload
+  // and adds word 126 bit 20 (`background-clip: text`).
+  const verticalAlign = rev1VerticalAlignPayload(bag.verticalAlign);
+  words[STYLE_V2_WORD.SCHEMA_REV] = useRev3
+    ? STYLE_RECORD_V2_SCHEMA_REV_V3
+    : (useRev2 ? STYLE_RECORD_V2_SCHEMA_REV_V2 : STYLE_RECORD_V2_SCHEMA_REV_V1);
+  words[STYLE_V2_REV1_WORD.DISPLAY_OVERRIDE] = rev1DisplayOverrideCode(displayKeyword);
+  words[STYLE_V2_REV1_WORD.TEXT_OVERFLOW] = rev1TextOverflowCode(bag.textOverflow);
+  words[STYLE_V2_REV1_WORD.VERTICAL_ALIGN_UNIT] = verticalAlign.unit;
+  words[STYLE_V2_REV1_WORD.VERTICAL_ALIGN_VALUE] = verticalAlign.valueBits;
+  // Placeholder until the font chain registry comes online (M112).
+  words[STYLE_V2_REV1_WORD.FONT_CHAIN_ID] = 0;
+  words[STYLE_V2_REV1_WORD.TRANSFORM_PCT_FLAGS] = transformPctFlags;
+  if (useRev2) {
+    words[STYLE_V2_REV2_WORD.EXTRAS_FLAGS] = rev2Pack.flags;
+    words[STYLE_V2_REV2_WORD.EXTRAS_REF] = rev2Pack.textGradientRef;
+  }
+  // Release fail-closed self-check mirroring the M141 Rust style kernel emit:
+  // a record the M136 rev1 / M369 rev2 grammar rejects throws instead of
+  // being emitted.
+  const gradientRegistrySize = Array.isArray(tables.gradients) ? tables.gradients.length : 0;
+  decodeStyleRecordV2Strict(words, {
+    expectedTransformPctFlags: transformPctFlags,
+    gradientRegistrySize,
+  });
+
+  return words;
+}
+
+/**
  * Build one StyleRecord v2 (Uint32Array(128)) + typed side-table rows from a
- * resolver resolved snapshot.
+ * resolver resolved snapshot carrying the legacy 80-word record.
  *
  * `resolved` shape (all values are the resolver's existing public/getter
  * output; no strings are copied into the record):
@@ -2665,14 +3115,9 @@ function buildLayoutFields(resolved, ctx) {
  *     verticalAlign,     // optional raw effective `vertical-align` string (rev1 words 122/123)
  *   }
  *
- * Emitted records are schema rev 1 (word 0 = STYLE_RECORD_V2_SCHEMA_REV_V1):
- * words 120..125 derive from the resolved values as described in the module
- * header (displayOverride from the legacy display keyword, textOverflow /
- * verticalAlign from the raw effective strings, transformPctFlags from the
- * transforms row, fontChainId placeholder 0) and words 126..127 stay zero.
- * Every emitted record is validated with `decodeStyleRecordV2Strict` (M136)
- * before returning; a record the contract rejects throws RangeError instead
- * of being emitted (the resolver records it on `styleRecordV2Error`).
+ * This is the legacy oracle path: it normalizes the 80-word record into the
+ * computed-field bag (`computedBagFromResolved`) and delegates to
+ * `buildStyleRecordV2FromComputed`, so both paths emit byte-identical rows.
  *
  * @param {object} resolved resolved snapshot
  * @param {object} [context] from createStyleRecordV2EmitContext()
@@ -2689,201 +3134,7 @@ export function buildStyleRecordV2FromResolved(resolved, context) {
   if (!ctx.tables || typeof ctx.tables !== 'object') {
     throw new TypeError('buildStyleRecordV2FromResolved: context.tables must be a side-tables container');
   }
-  const tables = ctx.tables;
-  const state = tablesState(tables);
-  const computedBox = resolved.computedBox === undefined ? null : resolved.computedBox;
-  const boxPresent = computedBox !== null && computedBox.relevant !== false;
-  const refs = {};
-
-  const { fields, computedWhiteSpace, flexBasisInfo, displayKeyword } = buildLayoutFields(resolved, ctx);
-
-  // gradients: record-level GRAD_REF handle (word 108) — also interned by bgLayers.
-  if (resolved.gradient !== null && resolved.gradient !== undefined) {
-    const row = gradientRowFromParsed(resolved.gradient, resolved, ctx);
-    refs.gradients = internSideRow(tables, 'gradients', row);
-  }
-
-  // shadows: single-target rows, or one combined row when both are present.
-  const styleShadows = resolved.styleShadows || null;
-  const boxShadow = styleShadows && Array.isArray(styleShadows.boxShadow) ? styleShadows.boxShadow : [];
-  const textShadow = styleShadows && Array.isArray(styleShadows.textShadow) ? styleShadows.textShadow : [];
-  if (boxShadow.length > 0 && textShadow.length > 0) {
-    refs.shadows = internSideRow(tables, 'shadows', combinedShadowsRow(boxShadow, textShadow));
-  } else if (boxShadow.length > 0) {
-    refs.shadows = internSideRow(tables, 'shadows', shadowsRowFromLayers(SIDE_V2_SHADOW_TARGET.box, boxShadow, 'boxShadow'));
-  } else if (textShadow.length > 0) {
-    refs.shadows = internSideRow(tables, 'shadows', shadowsRowFromLayers(SIDE_V2_SHADOW_TARGET.text, textShadow, 'textShadow'));
-  }
-
-  // transforms (word 110)
-  const transformRow = transformRowFromResolved(resolved, computedBox, ctx);
-  if (transformRow !== null) refs.transforms = internSideRow(tables, 'transforms', transformRow);
-  const transformPctFlags = transformRow !== null ? rev1TransformPctFlagsFromRow(transformRow) : 0;
-
-  // clipShapes (word 111)
-  if (boxPresent && computedBox.clipPath !== null && computedBox.clipPath !== undefined) {
-    const clipRow = clipShapeRowFromPath(computedBox.clipPath, resolved, ctx);
-    refs.clipShapes = internSideRow(tables, 'clipShapes', clipRow);
-  }
-
-  // filters / backdropFilters (words 112, 113)
-  if (boxPresent && Array.isArray(computedBox.filter) && computedBox.filter.length > 0) {
-    const row = filterRowFromChain(computedBox.filter, state, 'filter');
-    refs.filters = internSideRow(tables, 'filters', row);
-  }
-  if (boxPresent && Array.isArray(computedBox.backdropFilter) && computedBox.backdropFilter.length > 0) {
-    const row = filterRowFromChain(computedBox.backdropFilter, state, 'backdropFilter');
-    refs.backdropFilters = internSideRow(tables, 'backdropFilters', row);
-  }
-
-  // images (word 119): paint-relevant row only — a real single image resource
-  // url, a non-default object-fit (not `fill`) or a non-default object-position
-  // (not `50% 50%` / center). Boxes made relevant by shadows / transforms /
-  // clip-path / filters / text extras / animation keep word 119 == 0 and
-  // intern no images row; the render-plan kernel maps a non-zero word 119 to
-  // FEATURE_IMAGES (12) and fails closed. Per-url layer rows for
-  // background-image url layers are interned by buildBackgroundLayersRow below.
-  const layers = Array.isArray(resolved.backgroundLayers) && resolved.backgroundLayers.length > 0
-    ? resolved.backgroundLayers
-    : null;
-  const layerImageIds = layers ? new Array(layers.length).fill(0) : [];
-  const singleUrl = typeof resolved.image === 'string' && resolved.image !== '' ? resolved.image : null;
-  let imagesWordId = 0;
-  if (boxPresent || singleUrl !== null) {
-    const fitCode = boxPresent ? objectFitCode(computedBox.objectFit) : SIDE_V2_OBJECT_FIT.unset;
-    const pos = boxPresent ? objectPositionAxes(computedBox.objectPosition, resolved, ctx) : { x: unsetAxis(), y: unsetAxis() };
-    const fitNonDefault = boxPresent && computedBox.objectFit !== 'fill';
-    const positionNonDefault = boxPresent
-      && !(isDefaultObjectPositionAxis(pos.x) && isDefaultObjectPositionAxis(pos.y));
-    if (singleUrl !== null || fitNonDefault || positionNonDefault) {
-      const row = {
-        resourceId: singleUrl !== null ? internId(state.resources, singleUrl, 'image') : 0,
-        intrinsicWidth: 0,
-        intrinsicHeight: 0,
-        objectFit: fitCode,
-        objectPositionX: pos.x,
-        objectPositionY: pos.y,
-      };
-      imagesWordId = internSideRow(tables, 'images', row);
-      if (singleUrl !== null && layers) {
-        for (let i = 0; i < layers.length; i += 1) {
-          if (layers[i] && layers[i].type === 'url' && layers[i].url === singleUrl) layerImageIds[i] = imagesWordId;
-        }
-      }
-    }
-  }
-
-  // backgroundLayers (word 114) — may intern gradients/images rows.
-  if (layers) {
-    const { rowId } = buildBackgroundLayersRow(resolved, layers, state, tables, layerImageIds, ctx);
-    if (rowId !== 0) refs.backgroundLayers = rowId;
-  }
-  if (imagesWordId !== 0) refs.images = imagesWordId;
-
-  // gridTracks (word 115)
-  const gridRow = gridTracksRowFromStyle(resolved.gridStyle, resolved, ctx, state);
-  if (gridRow !== null) refs.gridTracks = internSideRow(tables, 'gridTracks', gridRow);
-
-  // animations (word 116)
-  const animRow = animationsRowFromStyle(resolved.animationStyle, state);
-  if (animRow !== null) refs.animations = internSideRow(tables, 'animations', animRow);
-
-  // textExtras (word 117); flex-basis overflow kinds ride this row.
-  const textRow = textExtrasRowFromResolved(resolved, state, computedWhiteSpace, flexBasisInfo);
-  if (textRow !== null) refs.textExtras = internSideRow(tables, 'textExtras', textRow);
-
-  // tableStyles (word 118)
-  const tableRow = tableStylesRowFromStyle(resolved.tableStyle, resolved, ctx);
-  if (tableRow !== null) refs.tableStyles = internSideRow(tables, 'tableStyles', tableRow);
-
-  const words = buildStyleRecordV2WithSideRefs(fields, refs);
-
-  // Paint/font f32 payload words (Rust typed_style_v2 words 89..106).
-  const record = resolved.record;
-  const paintF32 = (word, value, label) => {
-    words[word] = f32Bits(value, label);
-  };
-  paintF32(STYLE_V2_PAINT_WORD.BACKGROUND_COLOR_R, readStyleF32(record, STYLE_U32.BG_COLOR_R), 'background-color.r');
-  paintF32(STYLE_V2_PAINT_WORD.BACKGROUND_COLOR_G, readStyleF32(record, STYLE_U32.BG_COLOR_G), 'background-color.g');
-  paintF32(STYLE_V2_PAINT_WORD.BACKGROUND_COLOR_B, readStyleF32(record, STYLE_U32.BG_COLOR_B), 'background-color.b');
-  paintF32(STYLE_V2_PAINT_WORD.BACKGROUND_COLOR_A, readStyleF32(record, STYLE_U32.BG_COLOR_A), 'background-color.a');
-  paintF32(STYLE_V2_PAINT_WORD.COLOR_R, readStyleF32(record, STYLE_U32.COLOR_R), 'color.r');
-  paintF32(STYLE_V2_PAINT_WORD.COLOR_G, readStyleF32(record, STYLE_U32.COLOR_G), 'color.g');
-  paintF32(STYLE_V2_PAINT_WORD.COLOR_B, readStyleF32(record, STYLE_U32.COLOR_B), 'color.b');
-  paintF32(STYLE_V2_PAINT_WORD.COLOR_A, readStyleF32(record, STYLE_U32.COLOR_A), 'color.a');
-  paintF32(STYLE_V2_PAINT_WORD.BORDER_COLOR_R, readStyleF32(record, STYLE_U32.BORDER_COLOR_R), 'border-color.r');
-  paintF32(STYLE_V2_PAINT_WORD.BORDER_COLOR_G, readStyleF32(record, STYLE_U32.BORDER_COLOR_G), 'border-color.g');
-  paintF32(STYLE_V2_PAINT_WORD.BORDER_COLOR_B, readStyleF32(record, STYLE_U32.BORDER_COLOR_B), 'border-color.b');
-  paintF32(STYLE_V2_PAINT_WORD.BORDER_COLOR_A, readStyleF32(record, STYLE_U32.BORDER_COLOR_A), 'border-color.a');
-  paintF32(STYLE_V2_PAINT_WORD.BORDER_RADIUS_TOP_LEFT, readStyleF32(record, STYLE_U32.RADIUS_TL), 'border-top-left-radius');
-  paintF32(STYLE_V2_PAINT_WORD.BORDER_RADIUS_TOP_RIGHT, readStyleF32(record, STYLE_U32.RADIUS_TR), 'border-top-right-radius');
-  paintF32(STYLE_V2_PAINT_WORD.BORDER_RADIUS_BOTTOM_RIGHT, readStyleF32(record, STYLE_U32.RADIUS_BR), 'border-bottom-right-radius');
-  paintF32(STYLE_V2_PAINT_WORD.BORDER_RADIUS_BOTTOM_LEFT, readStyleF32(record, STYLE_U32.RADIUS_BL), 'border-bottom-left-radius');
-  paintF32(STYLE_V2_PAINT_WORD.LETTER_SPACING, readStyleF32(record, STYLE_U32.LETTER_SPACING), 'letter-spacing');
-  paintF32(STYLE_V2_PAINT_WORD.FONT_WEIGHT, readStyleF32(record, STYLE_U32.FONT_WEIGHT), 'font-weight');
-  // Paint/font enum words 86..88, 107: typed_style_v2 declares them as enum
-  // words without a keyword table, so they carry the frozen legacy enum code
-  // (style-contract.mjs BORDER_STYLE / VISIBILITY / POINTER_EVENTS /
-  // TEXT_TRANSFORM) verbatim, keeping v1/v2 parity exact.
-  words[STYLE_V2_PAINT_WORD.BORDER_STYLE] = readStyleU32(record, STYLE_U32.BORDER_STYLE) >>> 0;
-  words[STYLE_V2_PAINT_WORD.VISIBILITY] = readStyleU32(record, STYLE_U32.VISIBILITY) >>> 0;
-  words[STYLE_V2_PAINT_WORD.POINTER_EVENTS] = readStyleU32(record, STYLE_U32.POINTER_EVENTS) >>> 0;
-  words[STYLE_V2_PAINT_WORD.TEXT_TRANSFORM] = readStyleU32(record, STYLE_U32.TEXT_TRANSFORM) >>> 0;
-
-  // Schema rev 2 (M369 W3.5 S4b) extras-only slots: words 126/127 carry the
-  // packed extras payload only when `resolved.extrasRev2` yields a non-zero
-  // slot; otherwise the record stays byte-identical schema rev 1.
-  const extrasRev2 = resolved.extrasRev2 !== null && typeof resolved.extrasRev2 === 'object'
-    && !Array.isArray(resolved.extrasRev2)
-    ? resolved.extrasRev2
-    : null;
-  let rev2TextGradientRef = 0;
-  if (extrasRev2 !== null) {
-    const rawTextGradient = rev2TrimToken(extrasRev2.textGradient);
-    if (rawTextGradient !== null && rawTextGradient !== 'none') {
-      const currentColor = Array.isArray(resolved.currentColor) && resolved.currentColor.length === 4
-        ? resolved.currentColor
-        : recordCurrentColor(record);
-      const parsed = parseGradient(String(extrasRev2.textGradient), { currentColor });
-      if (parsed !== null && Array.isArray(parsed.stops) && parsed.stops.length > 0) {
-        const row = gradientRowFromParsed(parsed, resolved, ctx);
-        rev2TextGradientRef = internSideRow(tables, 'gradients', row);
-      }
-    }
-  }
-  const rev2Pack = packStyleRecordV2Rev2Extras(extrasRev2, rev2TextGradientRef);
-  const useRev3 = (rev2Pack.flags & STYLE_V2_REV3_FLAG.BACKGROUND_CLIP_TEXT_BIT) !== 0;
-  const useRev2 = useRev3 || rev2Pack.flags !== 0 || rev2Pack.textGradientRef !== 0;
-
-  // Schema rev 1 (M112/M136/M141) extension words 120..125; words 1..119 above
-  // keep the exact rev0 semantics. Rev2 reuses the exact rev1 payload in
-  // words 120..125 and adds words 126/127. Rev3 (M441) reuses the rev2 payload
-  // and adds word 126 bit 20 (`background-clip: text`).
-  const verticalAlign = rev1VerticalAlignPayload(resolved.verticalAlign);
-  words[STYLE_V2_WORD.SCHEMA_REV] = useRev3
-    ? STYLE_RECORD_V2_SCHEMA_REV_V3
-    : (useRev2 ? STYLE_RECORD_V2_SCHEMA_REV_V2 : STYLE_RECORD_V2_SCHEMA_REV_V1);
-  words[STYLE_V2_REV1_WORD.DISPLAY_OVERRIDE] = rev1DisplayOverrideCode(displayKeyword);
-  words[STYLE_V2_REV1_WORD.TEXT_OVERFLOW] = rev1TextOverflowCode(resolved.textOverflow);
-  words[STYLE_V2_REV1_WORD.VERTICAL_ALIGN_UNIT] = verticalAlign.unit;
-  words[STYLE_V2_REV1_WORD.VERTICAL_ALIGN_VALUE] = verticalAlign.valueBits;
-  // Placeholder until the font chain registry comes online (M112).
-  words[STYLE_V2_REV1_WORD.FONT_CHAIN_ID] = 0;
-  words[STYLE_V2_REV1_WORD.TRANSFORM_PCT_FLAGS] = transformPctFlags;
-  if (useRev2) {
-    words[STYLE_V2_REV2_WORD.EXTRAS_FLAGS] = rev2Pack.flags;
-    words[STYLE_V2_REV2_WORD.EXTRAS_REF] = rev2Pack.textGradientRef;
-  }
-  // Release fail-closed self-check mirroring the M141 Rust style kernel emit:
-  // a record the M136 rev1 / M369 rev2 grammar rejects throws instead of
-  // being emitted.
-  const gradientRegistrySize = Array.isArray(tables.gradients) ? tables.gradients.length : 0;
-  decodeStyleRecordV2Strict(words, {
-    expectedTransformPctFlags: transformPctFlags,
-    gradientRegistrySize,
-  });
-
-  return words;
+  return buildStyleRecordV2FromComputed(computedBagFromResolved(resolved), ctx);
 }
 
 // ---------------------------------------------------------------------------

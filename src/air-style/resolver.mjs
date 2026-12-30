@@ -7,9 +7,10 @@
  * Phase B: every computed entry also emits a StyleRecord v2 (128 u32 words)
  * plus typed side-table rows at compute time (see `getStyleRecordV2`,
  * `getStyleRecordV2SideTables`, and the `stylesV2` / `sideTablesV2`
- * resolve results) — a pure function of the entry's v1 record and side
- * getters, cached with the entry, so cache hits never re-emit and the
- * 80-word record / side getters keep working unchanged.
+ * resolve results) — built directly from the entry's computed-field bag
+ * (the resolver's computed values plus side handles), cached with the entry,
+ * so cache hits never re-emit and the 80-word record / side getters keep
+ * working unchanged.
  *
  * Pure JS (browser / Node compatible): no host builtin module imports, no host global
  * access. Viewport, pseudo states and inline style are passed in via arguments.
@@ -281,7 +282,6 @@
 
 import {
   ALIGN,
-  AUX_NONE,
   BOX_SIZING,
   BORDER_STYLE,
   DISPLAY,
@@ -369,10 +369,10 @@ import {
   isValidTableStyleValue,
 } from './table-style.mjs';
 import {
-  buildStyleRecordV2FromResolved,
+  buildStyleRecordV2FromComputed,
+  createComputedFieldBag,
   createStyleRecordV2EmitContext,
   extrasRev2FromEffective,
-  recordCurrentColor,
 } from './style-record-v2-emit.mjs';
 
 export { readStyleF32, readStyleI32, readStyleU32, resolveClipPath };
@@ -677,6 +677,62 @@ const FLEX_FACTOR_SLOTS = Object.freeze([
   ['flex-grow', STYLE_U32.FLEX_GROW],
   ['flex-shrink', STYLE_U32.FLEX_SHRINK],
 ]);
+
+// S6-5b computed-field bag field names for the resolver's slot tables. The
+// bag is keyed by semantic field (not by legacy 80-word slot index); these
+// maps let the existing write loops populate it alongside the v1 record.
+const ENUM_BAG_FIELDS = Object.freeze({
+  display: 'display',
+  position: 'position',
+  'box-sizing': 'boxSizing',
+  'overflow-x': 'overflowX',
+  'overflow-y': 'overflowY',
+  'flex-direction': 'flexDirection',
+  'flex-wrap': 'flexWrap',
+  'align-items': 'alignItems',
+  'justify-content': 'justifyContent',
+});
+const INHERITED_ENUM_BAG_FIELDS = Object.freeze({
+  'text-align': 'textAlign',
+  'white-space': 'whiteSpace',
+  'text-transform': 'textTransform',
+  visibility: 'visibility',
+  'pointer-events': 'pointerEvents',
+});
+const UNIT_BAG_FIELDS = Object.freeze({
+  left: 'left',
+  top: 'top',
+  right: 'right',
+  bottom: 'bottom',
+  width: 'width',
+  height: 'height',
+  'min-width': 'minWidth',
+  'max-width': 'maxWidth',
+  'min-height': 'minHeight',
+  'max-height': 'maxHeight',
+});
+const FLOAT_PX_BAG_FIELDS = Object.freeze({
+  'margin-top': 'marginTop',
+  'margin-left': 'marginLeft',
+  'margin-right': 'marginRight',
+  'margin-bottom': 'marginBottom',
+  'padding-top': 'paddingTop',
+  'padding-left': 'paddingLeft',
+  'padding-right': 'paddingRight',
+  'padding-bottom': 'paddingBottom',
+  'border-top-width': 'borderTopWidth',
+  'border-left-width': 'borderLeftWidth',
+  'border-right-width': 'borderRightWidth',
+  'border-bottom-width': 'borderBottomWidth',
+  'border-top-left-radius': 'borderTopLeftRadius',
+  'border-top-right-radius': 'borderTopRightRadius',
+  'border-bottom-right-radius': 'borderBottomRightRadius',
+  'border-bottom-left-radius': 'borderBottomLeftRadius',
+});
+const FLEX_FACTOR_BAG_FIELDS = Object.freeze({
+  'flex-grow': 'flexGrow',
+  'flex-shrink': 'flexShrink',
+});
 
 function freezeUaRule(selector, declarations) {
   return Object.freeze({ selector, declarations: Object.freeze(declarations) });
@@ -5491,72 +5547,15 @@ function nodePseudoKeyFast(pseudoStates, node, ctx) {
   return key;
 }
 
-// Phase B runtime emission: snapshot one computed entry into the field
-// shape `buildStyleRecordV2FromResolved` reads (the same objects the
-// public side getters return), then emit its 128-word StyleRecord v2 into
-// the resolver's typed side-tables container. Runs exactly once per
-// computed entry — cache hits reuse the words. An unrepresentable computed
-// style yields null words plus the emitter error on the entry;
-// it never fails the v1 resolve.
+// Phase B runtime emission: build the 128-word StyleRecord v2 directly from
+// the entry's computed-field bag (the resolver's computed values plus side
+// handles) into the resolver's typed side-tables container. No v1 record is
+// read. Runs exactly once per computed entry — cache hits reuse the words.
+// An unrepresentable computed style yields null words plus the emitter error
+// on the entry; it never fails the v1 resolve.
 function emitEntryStyleRecordV2(resolver, entry, viewport) {
-  const record = entry.record;
-  const gradRef = readStyleU32(record, STYLE_U32.GRAD_REF);
-  const imageRef = readStyleU32(record, STYLE_U32.BG_IMAGE_RES_ID);
-  const fontRef = readStyleU32(record, STYLE_U32.FONT_FAMILY_STR_ID);
-  const transformRef = readStyleU32(record, STYLE_U32.TRANSFORM_REF);
-  const table = resolver._tables;
-  const effective = entry.effective;
-  let background = null;
-  if (effective && typeof effective.get === 'function'
-    && (effective.has('background-size') || effective.has('background-position')
-      || effective.has('background-repeat') || effective.has('background-clip')
-      || effective.has('background-origin') || effective.has('background-attachment'))) {
-    background = {
-      size: effective.get('background-size') ?? null,
-      position: effective.get('background-position') ?? null,
-      repeat: effective.get('background-repeat') ?? null,
-      clip: effective.get('background-clip') ?? null,
-      origin: effective.get('background-origin') ?? null,
-      attachment: effective.get('background-attachment') ?? null,
-    };
-  }
-  const resolved = {
-    record,
-    computedBox: entry.computedBox,
-    gridStyle: entry.gridStyle,
-    tableStyle: entry.tableStyle,
-    flexBasis: entry.flexBasis === undefined ? null : entry.flexBasis,
-    marginAuto: entry.marginAuto,
-    animationStyle: entry.animationStyle,
-    backgroundLayers: entry.backgroundLayers,
-    styleShadows: {
-      boxShadow: entry.boxShadow || EMPTY_SHADOWS,
-      textShadow: entry.textShadow || EMPTY_SHADOWS,
-      shadowRef: entry.shadowRef === null || entry.shadowRef === undefined ? 0xffffffff : entry.shadowRef,
-    },
-    transformRecord: transformRef !== AUX_NONE
-      ? (table.transforms[transformRef] ?? null)
-      : null,
-    gradient: gradRef !== AUX_NONE
-      ? (table.gradients[gradRef] ?? null)
-      : null,
-    image: imageRef !== AUX_NONE
-      ? (table.images[imageRef] ?? null)
-      : null,
-    fontFamily: fontRef !== AUX_NONE
-      ? (table.fontFamilies[fontRef] ?? null)
-      : null,
-    fontSize: entry.fontSize,
-    rootFontSize: entry.rootFontSizeForChildren,
-    background,
-    textOverflow: effective && typeof effective.get === 'function' ? effective.get('text-overflow') : undefined,
-    verticalAlign: effective && typeof effective.get === 'function' ? effective.get('vertical-align') : undefined,
-    extrasRev2: extrasRev2FromEffective(effective, entry.pseudoElement === '::selection'),
-    currentColor: recordCurrentColor(record),
-    viewport,
-  };
   try {
-    entry.styleRecordV2 = buildStyleRecordV2FromResolved(resolved, resolver._styleRecordV2Context);
+    entry.styleRecordV2 = buildStyleRecordV2FromComputed(entry.computedBag, resolver._styleRecordV2Context);
     entry.styleRecordV2Error = null;
   } catch (err) {
     entry.styleRecordV2 = null;
@@ -5569,6 +5568,7 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
   const viewport = ctx.viewport;
   const table = resolver._tables;
   const rec = createStyleRecord();
+  const computedBag = createComputedFieldBag();
 
   const decls = [];
   if (pseudoElement === null) {
@@ -5818,6 +5818,8 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
   }
 
   writeStyleF32(rec, STYLE_U32.FONT_SIZE, fontSize);
+  computedBag.fontSize = fontSize;
+  computedBag.fontSizeSlot = fontSize;
 
   let color = initialSet.has('color') ? { r: 0, g: 0, b: 0, a: 1 } : { r: parentColor.r, g: parentColor.g, b: parentColor.b, a: parentColor.a };
   const colorRaw = effective.get('color');
@@ -5826,23 +5828,39 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
     if (c) color = c;
   }
   writeColor(rec, STYLE_U32.COLOR_R, color);
+  computedBag.color = { r: color.r, g: color.g, b: color.b, a: color.a };
+  computedBag.currentColor = [
+    Math.fround(color.r),
+    Math.fround(color.g),
+    Math.fround(color.b),
+    Math.fround(color.a),
+  ];
 
   const bgRaw = effective.get('background-color');
   if (bgRaw !== undefined) {
     const c = parseColor(bgRaw, color);
-    if (c) writeColor(rec, STYLE_U32.BG_COLOR_R, c);
+    if (c) {
+      writeColor(rec, STYLE_U32.BG_COLOR_R, c);
+      computedBag.backgroundColor = { r: c.r, g: c.g, b: c.b, a: c.a };
+    }
   }
 
   const borderColorRaw = firstDefined(effective, BORDER_COLOR_EFFECTIVE_PROPS);
   if (borderColorRaw !== undefined) {
     const c = parseColor(borderColorRaw, color);
-    if (c) writeColor(rec, STYLE_U32.BORDER_COLOR_R, c);
+    if (c) {
+      writeColor(rec, STYLE_U32.BORDER_COLOR_R, c);
+      computedBag.borderColor = { r: c.r, g: c.g, b: c.b, a: c.a };
+    }
   }
 
   const borderStyleRaw = firstDefined(effective, BORDER_STYLE_EFFECTIVE_PROPS);
   if (borderStyleRaw !== undefined) {
     const e = BORDER_STYLE_MAP[borderStyleRaw.trim().toLowerCase()];
-    if (e !== undefined) writeStyleU32(rec, STYLE_U32.BORDER_STYLE, e);
+    if (e !== undefined) {
+      writeStyleU32(rec, STYLE_U32.BORDER_STYLE, e);
+      computedBag.borderStyle = e;
+    }
   }
 
   let fontWeight = parentEntry ? parentEntry.fontWeight : 400;
@@ -5856,6 +5874,7 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
     }
   }
   writeStyleF32(rec, STYLE_U32.FONT_WEIGHT, fontWeight);
+  computedBag.fontWeight = fontWeight;
 
   let lineHeight = fontSize * 1.2;
   const lhRaw = effective.get('line-height');
@@ -5864,6 +5883,7 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
     if (lh !== null) lineHeight = lh;
   }
   writeStyleF32(rec, STYLE_U32.LINE_HEIGHT, lineHeight);
+  computedBag.lineHeight = lineHeight;
 
   let letterSpacing = initialSet.has('letter-spacing') ? 0 : (parentEntry ? parentEntry.letterSpacing : 0);
   const lsRaw = effective.get('letter-spacing');
@@ -5876,6 +5896,7 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
     }
   }
   writeStyleF32(rec, STYLE_U32.LETTER_SPACING, letterSpacing);
+  computedBag.letterSpacing = letterSpacing;
 
   const enumComputed = {};
   for (const [prop, slot, map, fallback] of INHERITED_ENUM_SLOTS) {
@@ -5891,6 +5912,7 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
     }
     enumComputed[prop] = value;
     writeStyleU32(rec, slot, value);
+    computedBag[INHERITED_ENUM_BAG_FIELDS[prop]] = value;
   }
 
   for (const prop of ENUM_SLOT_PROPS) {
@@ -5898,13 +5920,18 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
     if (raw === undefined) continue;
     const [slot, map] = ENUM_SLOTS[prop];
     const mapped = map[raw.trim().toLowerCase()];
-    if (mapped !== undefined) writeStyleU32(rec, slot, mapped);
+    if (mapped !== undefined) {
+      writeStyleU32(rec, slot, mapped);
+      computedBag[ENUM_BAG_FIELDS[prop]] = mapped;
+    }
   }
 
   const ffRaw = effective.get('font-family');
   if (ffRaw !== undefined) {
-    const id = internFontFamily(table, ffRaw.trim());
+    const family = ffRaw.trim();
+    const id = internFontFamily(table, family);
     writeStyleU32(rec, STYLE_U32.FONT_FAMILY_STR_ID, id);
+    computedBag.fontFamily = table.fontFamilies[id] ?? null;
   }
 
   const shadowCtx = {
@@ -5936,6 +5963,11 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
     shadowRef = internShadow(table, shadowGroup);
     writeStyleU32(rec, STYLE_U32.AUX_SHADOW_REF, shadowRef);
   }
+  computedBag.styleShadows = {
+    boxShadow: boxShadow || EMPTY_SHADOWS,
+    textShadow: textShadow || EMPTY_SHADOWS,
+    shadowRef: shadowRef === null || shadowRef === undefined ? 0xffffffff : shadowRef,
+  };
   // M819 computed typography strings. white-space mirrors the u32 slot written
   // above from enumComputed, except unmapped keywords (break-spaces) survive
   // verbatim; word-break / overflow-wrap resolve through the effective
@@ -5956,6 +5988,7 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
       if (matrix) {
         const handle = internTransform(table, matrix);
         writeStyleU32(rec, STYLE_U32.TRANSFORM_REF, handle);
+        computedBag.transformRecord = table.transforms[handle] ?? null;
       }
     }
   }
@@ -5975,14 +6008,17 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
           if (!hasLengthStop && grad.type !== 'conic') {
             const handle = internGradient(table, grad);
             writeStyleU32(rec, STYLE_U32.GRAD_REF, handle);
+            computedBag.gradient = table.gradients[handle] ?? null;
           }
         } else if (layer.type === 'url') {
           const handle = internImage(table, layer.url);
           writeStyleU32(rec, STYLE_U32.BG_IMAGE_RES_ID, handle);
+          computedBag.image = table.images[handle] ?? null;
         }
       }
     }
   }
+  computedBag.backgroundLayers = backgroundLayers;
 
   const calcLengths = {};
   let hasCalcLengths = false;
@@ -5991,12 +6027,14 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
     const raw = effective.get(prop);
     if (raw === undefined) continue;
     const slot = UNIT_SLOTS[prop];
+    const bagLength = UNIT_BAG_FIELDS[prop];
     if (typeof raw === 'string' && SAFE_AREA_ENV_CALL_RE.test(raw)) {
       const percentBase = PROP_HEIGHT_BASE.has(prop) ? viewport.height : viewport.width;
       const px = resolveEnvLengthPx(raw, parentFontSize, remBase, viewport, percentBase);
       if (px === null || !Number.isFinite(px)) continue;
       writeStyleU32(rec, slot, UNIT.PX);
       writeStyleF32(rec, slot + 1, px);
+      computedBag.lengths[bagLength] = { unit: UNIT.PX, value: px };
       continue;
     }
     const len = parseLengthMemo(raw);
@@ -6005,6 +6043,7 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
       if (prop !== 'max-width' && prop !== 'max-height') continue;
       writeStyleU32(rec, slot, UNIT.NONE);
       writeStyleF32(rec, slot + 1, 0);
+      computedBag.lengths[bagLength] = { unit: UNIT.NONE, value: 0 };
       continue;
     }
     if (len.unit === 'calc') {
@@ -6025,6 +6064,7 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
             hasCalcLengths = true;
             writeStyleU32(rec, slot, UNIT.PCT);
             writeStyleF32(rec, slot + 1, decomp.pct);
+            computedBag.lengths[bagLength] = { unit: UNIT.PCT, value: decomp.pct };
             continue;
           }
         }
@@ -6033,6 +6073,7 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
       if (px === null || !Number.isFinite(px)) continue;
       writeStyleU32(rec, slot, UNIT.PX);
       writeStyleF32(rec, slot + 1, px);
+      computedBag.lengths[bagLength] = { unit: UNIT.PX, value: px };
       const constraintKey = MATH_CONSTRAINT_KEYS[prop];
       if (constraintKey) {
         const decomp = decomposeConstraintMath(len.expression, { parentFontSize, rootFontSize: remBase, viewport });
@@ -6047,6 +6088,7 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
       if (prop === 'max-width' || prop === 'max-height') continue;
       writeStyleU32(rec, slot, UNIT.AUTO);
       writeStyleF32(rec, slot + 1, 0);
+      computedBag.lengths[bagLength] = { unit: UNIT.AUTO, value: 0 };
       continue;
     }
     let unitEnum;
@@ -6063,6 +6105,7 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
     if (unitEnum === null) continue;
     writeStyleU32(rec, slot, unitEnum);
     writeStyleF32(rec, slot + 1, v);
+    computedBag.lengths[bagLength] = { unit: unitEnum, value: v };
   }
   if (constraintMath) {
     for (const key of Object.keys(constraintMath)) {
@@ -6093,7 +6136,10 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
     } else {
       px = resolvePxValue(raw, parentFontSize, remBase, viewport);
     }
-    if (px !== null) writeStyleF32(rec, FLOAT_PX_SLOTS[prop], px);
+    if (px !== null) {
+      writeStyleF32(rec, FLOAT_PX_SLOTS[prop], px);
+      computedBag[FLOAT_PX_BAG_FIELDS[prop]] = px;
+    }
   }
   // M898: fold the constant term of a decomposed percentage calc() inset into
   // the corresponding margin slot (see the UNIT_SLOTS loop above). Runs after
@@ -6102,55 +6148,83 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
   for (const prop of Object.keys(calcLengths)) {
     const marginSlot = FLOAT_PX_SLOTS[`margin-${prop}`];
     if (marginSlot === undefined) continue;
-    const current = readStyleF32(rec, marginSlot);
-    const base = Number.isFinite(current) ? current : 0;
-    writeStyleF32(rec, marginSlot, base + calcLengths[prop].px);
+    const marginField = FLOAT_PX_BAG_FIELDS[`margin-${prop}`];
+    const bagValue = Math.fround(computedBag[marginField]);
+    const base = Number.isFinite(bagValue) ? bagValue : 0;
+    const folded = base + calcLengths[prop].px;
+    writeStyleF32(rec, marginSlot, folded);
+    computedBag[marginField] = folded;
   }
 
   const rowGapRaw = effective.get('row-gap');
   if (rowGapRaw !== undefined && rowGapRaw.trim().toLowerCase() !== 'normal') {
     const px = resolvePxValue(rowGapRaw, fontSize, remBase, viewport, viewport.height);
-    if (px !== null && Number.isFinite(px) && px >= 0) writeStyleF32(rec, STYLE_U32.GAP_Y, px);
+    if (px !== null && Number.isFinite(px) && px >= 0) {
+      writeStyleF32(rec, STYLE_U32.GAP_Y, px);
+      computedBag.rowGap = px;
+    }
   }
   const colGapRaw = effective.get('column-gap');
   if (colGapRaw !== undefined && colGapRaw.trim().toLowerCase() !== 'normal') {
     const px = resolvePxValue(colGapRaw, fontSize, remBase, viewport, viewport.width);
-    if (px !== null && Number.isFinite(px) && px >= 0) writeStyleF32(rec, STYLE_U32.GAP_X, px);
+    if (px !== null && Number.isFinite(px) && px >= 0) {
+      writeStyleF32(rec, STYLE_U32.GAP_X, px);
+      computedBag.columnGap = px;
+    }
   }
 
   const opacityRaw = effective.get('opacity');
   if (opacityRaw !== undefined) {
     const v = parseNumberOrPercent(opacityRaw, { parentFontSize, rootFontSize: remBase, viewport });
-    if (v !== null) writeStyleF32(rec, STYLE_U32.OPACITY, Math.min(1, Math.max(0, v)));
+    if (v !== null) {
+      const opacity = Math.min(1, Math.max(0, v));
+      writeStyleF32(rec, STYLE_U32.OPACITY, opacity);
+      computedBag.opacity = opacity;
+    }
   }
 
   const zIndexRaw = effective.get('z-index');
   if (zIndexRaw !== undefined) {
     const s = zIndexRaw.trim().toLowerCase();
-    if (s === 'auto') writeStyleI32(rec, STYLE_U32.Z_INDEX, 0);
-    else if (/^[+-]?\d+$/.test(s)) writeStyleI32(rec, STYLE_U32.Z_INDEX, parseInt(s, 10));
+    if (s === 'auto') {
+      writeStyleI32(rec, STYLE_U32.Z_INDEX, 0);
+      computedBag.zIndex = 0;
+    } else if (/^[+-]?\d+$/.test(s)) {
+      const z = parseInt(s, 10);
+      writeStyleI32(rec, STYLE_U32.Z_INDEX, z);
+      computedBag.zIndex = z | 0;
+    }
   }
 
   for (const [prop, slot] of FLEX_FACTOR_SLOTS) {
     const raw = effective.get(prop);
     if (raw === undefined) continue;
+    const bagField = FLEX_FACTOR_BAG_FIELDS[prop];
     const s = raw.trim();
     const lower = s.toLowerCase();
     if (lower.startsWith('calc(') || lower.startsWith('clamp(') || lower.startsWith('min(') || lower.startsWith('max(')) {
       const res = evaluateCalc(s, { parentFontSize, rootFontSize: remBase, viewport });
-      if (res && res.unit === 'number' && Number.isFinite(res.value) && res.value >= 0) writeStyleF32(rec, slot, res.value);
+      if (res && res.unit === 'number' && Number.isFinite(res.value) && res.value >= 0) {
+        writeStyleF32(rec, slot, res.value);
+        computedBag[bagField] = res.value;
+      }
       continue;
     }
     if (!NUMBER_RE.test(s)) continue;
     const n = Number(s);
-    if (Number.isFinite(n) && n >= 0) writeStyleF32(rec, slot, n);
+    if (Number.isFinite(n) && n >= 0) {
+      writeStyleF32(rec, slot, n);
+      computedBag[bagField] = n;
+    }
   }
 
   const backdropRaw = effective.get('backdrop-filter');
   if (backdropRaw !== undefined) {
     const s = backdropRaw.trim().toLowerCase();
-    if (s === 'none') writeStyleF32(rec, STYLE_U32.BACKDROP_BLUR, 0);
-    else {
+    if (s === 'none') {
+      writeStyleF32(rec, STYLE_U32.BACKDROP_BLUR, 0);
+      computedBag.backdropBlur = 0;
+    } else {
       const blurMatch = /blur\(/i.exec(backdropRaw);
       if (blurMatch) {
         const argStart = blurMatch.index + blurMatch[0].length;
@@ -6165,7 +6239,11 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
         }
         if (argEnd >= 0) {
           const px = resolvePxValue(backdropRaw.slice(argStart, argEnd).trim(), parentFontSize, remBase, viewport);
-          if (px !== null) writeStyleF32(rec, STYLE_U32.BACKDROP_BLUR, Math.max(0, px));
+          if (px !== null) {
+            const blur = Math.max(0, px);
+            writeStyleF32(rec, STYLE_U32.BACKDROP_BLUR, blur);
+            computedBag.backdropBlur = blur;
+          }
         }
       }
     }
@@ -6301,9 +6379,39 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
     + ',"tbl":' + tableStyleJson
     + '}';
 
+  // S6-5b: complete the computed-field bag with the resolver's side handles
+  // and effective-derived strings so the direct v2 builder never reads the
+  // legacy 80-word record.
+  computedBag.computedBox = computedBox;
+  computedBag.gridStyle = gridStyle;
+  computedBag.tableStyle = tableStyle;
+  computedBag.flexBasis = flexBasis === undefined ? null : flexBasis;
+  computedBag.marginAuto = marginAuto;
+  computedBag.animationStyle = animationStyle;
+  computedBag.rootFontSize = rootFontSizeForChildren;
+  computedBag.viewport = viewport;
+  computedBag.textOverflow = effective.get('text-overflow');
+  computedBag.verticalAlign = effective.get('vertical-align');
+  computedBag.extrasRev2 = extrasRev2FromEffective(effective, pseudoElement === '::selection');
+  if (effective.has('background-size') || effective.has('background-position')
+    || effective.has('background-repeat') || effective.has('background-clip')
+    || effective.has('background-origin') || effective.has('background-attachment')) {
+    computedBag.background = {
+      size: effective.get('background-size') ?? null,
+      position: effective.get('background-position') ?? null,
+      repeat: effective.get('background-repeat') ?? null,
+      clip: effective.get('background-clip') ?? null,
+      origin: effective.get('background-origin') ?? null,
+      attachment: effective.get('background-attachment') ?? null,
+    };
+  } else {
+    computedBag.background = null;
+  }
+
   const entry = {
     node,
     record: rec,
+    computedBag,
     contextKey: ctx.contextKey,
     pseudoKey,
     depPseudoKey,
