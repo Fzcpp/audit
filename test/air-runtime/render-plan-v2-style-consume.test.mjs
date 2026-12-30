@@ -5,9 +5,15 @@
 // descriptors with authored center/size).
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 
 import { StyleResolver } from '../../src/air-style/resolver.mjs';
-import { STYLE_V2_PAINT_WORD } from '../../src/air-style/style-record-v2-emit.mjs';
+import { loadCoreWasm } from '../../src/air-kernel-core/core-loader.mjs';
+import { createAnimKernelAdapter } from '../../src/air-runtime/anim-kernel-adapter.mjs';
+import {
+  STYLE_V2_PAINT_WORD,
+  getStyleRecordV2Interner,
+} from '../../src/air-style/style-record-v2-emit.mjs';
 import {
   STYLE_U32,
   createStyleRecord,
@@ -83,6 +89,16 @@ function doc(children) {
 
 const VP = { width: 400, height: 300 };
 const IMG_SRC = 'https://example.com/a.png';
+const CORE_WASM_PATH = new URL('../../crates/audit-core/dist-v3/audit_core.wasm', import.meta.url);
+let cachedCore = null;
+let cachedAnimAdapter = null;
+function realAdapter() {
+  if (cachedAnimAdapter === null) {
+    if (cachedCore === null) cachedCore = loadCoreWasm({ wasmBytes: readFileSync(CORE_WASM_PATH), abi: 3 });
+    cachedAnimAdapter = createAnimKernelAdapter({ core: cachedCore });
+  }
+  return cachedAnimAdapter;
+}
 
 const RULES = [
   {
@@ -291,6 +307,8 @@ function legacyPlanArgs(resolver, scene, res, extra = {}) {
     animationStyleOf: (node, pseudo) => resolver.getAnimationStyle(node, pseudo),
     keyframesOf: (name) => resolver.getKeyframes(name),
     animationTimeMs: 500,
+    styleRecordV2SideTables: res.sideTablesV2,
+    animKernel: realAdapter(),
     viewport: VP,
     ...extra,
   };
@@ -306,6 +324,7 @@ function v2PlanArgs(resolver, scene, res, extra = {}) {
     keyframesOf: (name) => resolver.getKeyframes(name),
     animationTimeMs: 500,
     styleRecordV2SideTables: res.sideTablesV2,
+    animKernel: realAdapter(),
     viewport: VP,
     ...extra,
   };
@@ -328,7 +347,20 @@ function cloneRecord(record) {
 
 function cloneTableRow(tables, kind, id) {
   const row = JSON.parse(JSON.stringify(tables[kind][id - 1]));
-  return { row, container: { ...tables, [kind]: tables[kind].slice() } };
+  const container = { ...tables, [kind]: tables[kind].slice() };
+  // The ASV2 container interner lives in a WeakMap keyed by the container
+  // object; the spread clone needs the same string pools copied so v2 row
+  // decoding (animation/keyframe names) and UST1 packing still work for
+  // core-path sampling driven by the cloned container.
+  const sourceInterner = getStyleRecordV2Interner(tables);
+  const targetInterner = getStyleRecordV2Interner(container);
+  for (const bucket of Object.keys(sourceInterner)) {
+    const source = sourceInterner[bucket];
+    const target = targetInterner[bucket];
+    if (!(source instanceof Map) || !(target instanceof Map)) continue;
+    for (const [key, value] of source) target.set(key, value);
+  }
+  return { row, container };
 }
 
 test('normalizeStyle parity: v2 words + side rows reproduce the legacy normalized style', () => {
@@ -369,7 +401,9 @@ test('buildRenderPlan parity: resolver-backed styleRecordV2Of / styleRecordV2Sid
     delete node.styleRecordV2;
   }
   try {
-    const legacy = buildRenderPlan(legacyPlanArgs(resolver, scene, res));
+    const legacy = buildRenderPlan(legacyPlanArgs(resolver, scene, res, {
+      styleRecordV2Of: (node, pseudo) => resolver.getStyleRecordV2(node, pseudo),
+    }));
     const v2 = buildRenderPlan(v2PlanArgs(resolver, scene, res, {
       sideTables: null,
       styleRecordV2Of: (node, pseudo) => resolver.getStyleRecordV2(node, pseudo),
@@ -397,7 +431,7 @@ test('v2-null node falls back to legacy style reads (no v2 meta, legacy plan unc
   try {
     const legacyPlan = buildRenderPlan(legacyPlanArgs(resolver, scene, res));
     const fallbackPlan = buildRenderPlan(v2PlanArgs(resolver, scene, res, {
-      styleRecordV2Of: () => null,
+      styleRecordV2Of: (node, pseudo) => (node === card ? null : resolver.getStyleRecordV2(node, pseudo)),
       animationStyleOf: (node, pseudo) => resolver.getAnimationStyle(node, pseudo),
       boxExtrasOf: (node) => resolver.getBoxExtras(node),
       backgroundLayersOf: (node) => resolver.getBackgroundLayers(node),
@@ -898,6 +932,7 @@ test('P1: animated box-shadow samples the v2 animations row over the static v2 s
     layoutOf: (n) => rects.get(n) || null,
     keyframesOf: (name) => resolver.getKeyframes(name),
     animationTimeMs: timeMs,
+    animKernel: realAdapter(),
     viewport: VP,
   });
   const legacy = (timeMs) => buildRenderPlan({
@@ -905,6 +940,7 @@ test('P1: animated box-shadow samples the v2 animations row over the static v2 s
     sideTables: res.sideTables,
     boxExtrasOf: (n) => resolver.getBoxExtras(n),
     animationStyleOf: (n, pseudo) => resolver.getAnimationStyle(n, pseudo),
+    styleRecordV2SideTables: res.sideTablesV2,
   });
   const v2 = (timeMs) => buildRenderPlan({
     ...base(timeMs),
@@ -1269,6 +1305,7 @@ test('P2: foreign v2 animations row is rejected when extras carry no animation, 
     layoutOf: (n) => rects.get(n) || null,
     keyframesOf: (name) => resolver.getKeyframes(name),
     animationTimeMs: 1000,
+    animKernel: realAdapter(),
     viewport: VP,
   };
   const legacyPlan = buildRenderPlan({
@@ -1276,6 +1313,7 @@ test('P2: foreign v2 animations row is rejected when extras carry no animation, 
     sideTables: res.sideTables,
     boxExtrasOf: (n) => resolver.getBoxExtras(n),
     animationStyleOf: (n, pseudo) => resolver.getAnimationStyle(n, pseudo),
+    styleRecordV2SideTables: res.sideTablesV2,
   });
   const foreignPlan = buildRenderPlan({
     ...planBase,
@@ -1407,6 +1445,11 @@ test('P2: foreign v2 animations/transitions rows disagreeing with the target own
     layoutOf: (n) => rects.get(n) || null,
     keyframesOf: (name) => resolver.getKeyframes(name),
     animationTimeMs: 500,
+    animKernel: realAdapter(),
+    // The foreign resolver overwrote target.styleRecordV2 above; core-path
+    // sampling reads the accepted v2 row, so supply the main resolver's own
+    // record (the rejection of the foreign stamp is asserted on foreignNorm).
+    styleRecordV2Of: (node, pseudo) => resolver.getStyleRecordV2(node, pseudo),
     viewport: VP,
   };
   const legacyPlan = buildRenderPlan({
@@ -1414,6 +1457,7 @@ test('P2: foreign v2 animations/transitions rows disagreeing with the target own
     sideTables: res.sideTables,
     boxExtrasOf: (n) => resolver.getBoxExtras(n),
     animationStyleOf: (n, pseudo) => resolver.getAnimationStyle(n, pseudo),
+    styleRecordV2SideTables: res.sideTablesV2,
   });
   const foreignPlan = buildRenderPlan({
     ...planBase,
