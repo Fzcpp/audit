@@ -43,9 +43,9 @@
  *   - injected unified-core surfaces (`air_core_abi_version` /
  *     `air_core_capabilities`, any `air_core_*` or foreign namespace key, or a
  *     wrapper-declared capability mask) must report a supported core ABI
- *     version (4, or legacy 1/2/3), a valid capability mask (reserved bit 0
+ *     version (5, 4, or legacy 1/2/3), a valid capability mask (reserved bit 0
  *     clear, no bits outside the per-ABI known mask: v1 0x7e / v2 0xffe /
- *     v3 0x1ffe / v4 0x7ffe) carrying the font namespace bit (0x10),
+ *     v3 0x1ffe / v4 0x7ffe / v5 0x3fffffe) carrying the font namespace bit (0x10),
  *     and wrapper masks must agree with export masks;
  *   - every export call is wrapped: traps become EXPORT_CALL_FAILED, malformed
  *     result types/ranges become INVALID_RESULT, and native failure statuses map
@@ -99,16 +99,18 @@ export const FONT_CORE_CAPABILITY = Object.freeze({
 // adds bit 13 CAP_RENDER_FILTERS_GROUPS 0x2000 and bit 14 CAP_RENDER_RESOURCES
 // 0x4000 -> known mask 0x7ffe. M444: core ABI v5 adds bits 15..21 plus bit 22
 // CAP_RENDER_FILTER_MATRIX 0x400000 and bit 23 CAP_RENDER_BG_GEOMETRY
-// 0x800000 -> known mask 0xfffffe.
+// 0x800000. M456: dist-v5 links layout sticky-v1 and style selector-query,
+// adding bit 24 CAP_LAYOUT_STICKY_V1 0x1000000 and bit 25
+// CAP_STYLE_SELECTOR_QUERY 0x2000000 -> known mask 0x3fffffe.
 export const FONT_CORE_KNOWN_CAPABILITIES = 0x1ffe;
 export const FONT_CORE_KNOWN_CAPABILITIES_V4 = 0x7ffe;
-export const FONT_CORE_KNOWN_CAPABILITIES_V5 = 0xfffffe;
+export const FONT_CORE_KNOWN_CAPABILITIES_V5 = 0x3fffffe;
 const FONT_CORE_KNOWN_CAPABILITIES_BY_ABI = Object.freeze({
   1: 0x7e,
   2: 0xffe,
   3: 0x1ffe,
   4: 0x7ffe,
-  5: 0xfffffe,
+  5: 0x3fffffe,
 });
 
 function knownCapabilitiesForAbi(abiVersion) {

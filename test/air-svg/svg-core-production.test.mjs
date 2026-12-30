@@ -181,18 +181,21 @@ test('M376 svg-core-adapter accepts core ABI v4 (caps 0x7ffe) and keeps v3 at 0x
     (err) => err instanceof SvgCoreAdapterError
       && err.code === SVG_CORE_ERROR.CAPABILITY_MISSING,
   );
-  // M444: core ABI v5 (known mask 0xfffffe) is accepted; v4 rejects bits
-  // above 0x7ffe and v5 rejects bits above 0xfffffe.
-  const v5 = createSvgCoreAdapter(mk(5, 0xfffffe));
+  // M444/M456: core ABI v5 (known mask 0x3fffffe) is accepted; v4 rejects bits
+  // above 0x7ffe and v5 rejects bits above 0x3fffffe.
+  const v5 = createSvgCoreAdapter(mk(5, 0x3fffffe));
   assert.equal(v5.coreAbiVersion, 5);
-  assert.equal(v5.capabilities, 0xfffffe);
+  assert.equal(v5.capabilities, 0x3fffffe);
+  const v5Subset = createSvgCoreAdapter(mk(5, 0xfffffe));
+  assert.equal(v5Subset.coreAbiVersion, 5);
+  assert.equal(v5Subset.capabilities, 0xfffffe);
   assert.throws(
     () => createSvgCoreAdapter(mk(4, 0xfffffe)),
     (err) => err instanceof SvgCoreAdapterError
       && err.code === SVG_CORE_ERROR.CAPABILITIES_INVALID,
   );
   assert.throws(
-    () => createSvgCoreAdapter(mk(5, 0x1fffffe)),
+    () => createSvgCoreAdapter(mk(5, 0x7fffffe)),
     (err) => err instanceof SvgCoreAdapterError
       && err.code === SVG_CORE_ERROR.CAPABILITIES_INVALID,
   );
@@ -201,4 +204,17 @@ test('M376 svg-core-adapter accepts core ABI v4 (caps 0x7ffe) and keeps v3 at 0x
     (err) => err instanceof SvgCoreAdapterError
       && err.code === SVG_CORE_ERROR.CORE_ABI_VERSION_MISMATCH,
   );
+});
+
+test('M471 svg-core-adapter accepts the committed dist-v5 (abi 5 / caps 0x3fffffe)', () => {
+  const bytes = readFileSync(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url));
+  const instance = new WebAssembly.Instance(new WebAssembly.Module(new Uint8Array(bytes)));
+  const adapter = createSvgCoreAdapter({ exports: instance.exports, memory: instance.exports.memory });
+  try {
+    assert.equal(adapter.coreAbiVersion, 5);
+    assert.equal(adapter.capabilities, 0x3fffffe);
+    assert.equal((adapter.capabilities & SVG_CORE_CAP_SVG) === SVG_CORE_CAP_SVG, true);
+  } finally {
+    adapter.dispose();
+  }
 });

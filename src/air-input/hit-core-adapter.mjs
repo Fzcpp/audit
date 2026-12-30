@@ -7,13 +7,13 @@
  * capabilities }` (or the core exports object) validated through the existing
  * `src/air-kernel-core` loader/capability contract:
  *
- *   - `air_core_abi_version()` is a supported core ABI version (2, 3 or 4;
+ *   - `air_core_abi_version()` is a supported core ABI version (2, 3, 4 or 5;
  *     current `HIT_CORE_ABI_VERSION = 3`, CORE_ABI_VERSION_V3);
  *   - `air_core_capabilities()` is a valid mask for that ABI profile
  *     (reserved bit 0 clear, no unknown bits — v1 0x7e / v2 0xffe / v3 0x1ffe
- *     / v4 0x7ffe; v2/v3 delegate to the capability router
- *     `validateCapabilities({ abi })`, v4 uses the same rules against the
- *     0x7ffe known mask) and agrees with the supplied `capabilities` when both
+ *     / v4 0x7ffe / v5 0x3fffffe; v2/v3 delegate to the capability router
+ *     `validateCapabilities({ abi })`, v4/v5 use the same rules against their
+ *     known masks) and agrees with the supplied `capabilities` when both
  *     are present;
  *   - the HIT_TEST capability bit (`0x100`) must be set — a core without it
  *     fails closed with `HIT_CORE_ADAPTER_CAPABILITY_MISSING`;
@@ -61,12 +61,12 @@ export const HIT_CORE_NAMESPACE = 'hit';
 // v1 cores never carried the hit namespace and stay rejected as
 // CORE_ABI_VERSION_MISMATCH). M376: core ABI v4 (aggregated render profile,
 // caps 0x7ffe) is accepted as v3-or-better. M444: core ABI v5 (caps
-// 0xfffffe) is accepted as v3-or-better too.
+// 0x3fffffe) is accepted as v3-or-better too.
 export const HIT_CORE_ABI_VERSION = CORE_ABI_VERSION_V3;
 export const HIT_CORE_ABI_VERSION_V4 = 4;
 export const HIT_CORE_ABI_VERSION_V5 = 5;
 export const HIT_CORE_KNOWN_CAPABILITIES_V4 = 0x7ffe;
-export const HIT_CORE_KNOWN_CAPABILITIES_V5 = 0xfffffe;
+export const HIT_CORE_KNOWN_CAPABILITIES_V5 = 0x3fffffe;
 export const HIT_CORE_SUPPORTED_ABI_VERSIONS = Object.freeze([
   CORE_ABI_VERSION_V2,
   CORE_ABI_VERSION_V3,
@@ -205,7 +205,10 @@ function errorMessage(error) {
 // plus CAP_RENDER_FILTERS_GROUPS 0x2000 and CAP_RENDER_RESOURCES 0x4000).
 // M444: core ABI v5 known mask 0xfffffe (v4 bits plus bits 15..21 and bit 22
 // CAP_RENDER_FILTER_MATRIX 0x400000 / bit 23 CAP_RENDER_BG_GEOMETRY
-// 0x800000). v2/v3 keep delegating to the capability router; v4/v5 are
+// 0x800000). M456: dist-v5 also links layout sticky-v1 and style
+// selector-query, adding bit 24 CAP_LAYOUT_STICKY_V1 0x1000000 and bit 25
+// CAP_STYLE_SELECTOR_QUERY 0x2000000 -> known mask 0x3fffffe. v2/v3 keep
+// delegating to the capability router; v4/v5 are
 // checked here with the same fail-closed rules (u32, reserved bit 0 clear, no
 // unknown bits).
 function validateHitCapabilitiesForAbi(raw, abiVersion) {

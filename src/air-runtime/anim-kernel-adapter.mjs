@@ -20,8 +20,9 @@
  *     reserved bit 0 clear, no bits outside the per-ABI known mask: v2 `0xffe`
  *     / v3 `0x1ffe` incl. `CAP_ARENA_HANDOFF 0x1000` / v4 `0x7ffe` incl.
  *     `CAP_RENDER_FILTERS_GROUPS 0x2000` and `CAP_RENDER_RESOURCES 0x4000` /
- *     v5 `0xfffffe` incl. bits 22/23 `CAP_RENDER_FILTER_MATRIX 0x400000` and
- *     `CAP_RENDER_BG_GEOMETRY 0x800000`);
+ *     v5 `0x3fffffe` incl. bits 22/23 `CAP_RENDER_FILTER_MATRIX 0x400000` and
+ *     `CAP_RENDER_BG_GEOMETRY 0x800000` plus bits 24/25
+ *     `CAP_LAYOUT_STICKY_V1 0x1000000` and `CAP_STYLE_SELECTOR_QUERY 0x2000000`);
  *     a wrapper-supplied mask must agree with the probe;
  *   - `canUseCore(mask, 'anim', { abi: coreAbiVersion })` must be true: a
  *     core without `CAP_ANIM` (0x400) throws `CAPABILITY_MISSING`
@@ -180,7 +181,7 @@ export const ANIM_KERNEL_SUPPORTED_CORE_ABI_VERSIONS = Object.freeze([
 export const ANIM_KERNEL_CAPABILITY = CORE_CAP_V3.ANIM;
 export const ANIM_KERNEL_KNOWN_CAPABILITIES = CORE_KNOWN_MASK_V3;
 export const ANIM_KERNEL_KNOWN_CAPABILITIES_V4 = 0x7ffe;
-export const ANIM_KERNEL_KNOWN_CAPABILITIES_V5 = 0xfffffe;
+export const ANIM_KERNEL_KNOWN_CAPABILITIES_V5 = 0x3fffffe;
 export const ANIM_KERNEL_KNOWN_CAPABILITIES_BY_ABI = Object.freeze({
   [CORE_ABI_VERSION_V2]: CORE_KNOWN_MASK_V2,
   [CORE_ABI_VERSION_V3]: CORE_KNOWN_MASK_V3,
@@ -601,9 +602,9 @@ function wordsToBytes(words) {
 
 function readValidatedCapabilities(raw, source, abiVersion) {
   if (abiVersion === ANIM_KERNEL_CORE_ABI_VERSION_V4 || abiVersion === ANIM_KERNEL_CORE_ABI_VERSION_V5) {
-    // M376/M444: core ABI v4 known mask 0x7ffe, v5 known mask 0xfffffe; same
-    // fail-closed rules as the capability router profile (u32, reserved bit
-    // 0 clear, no unknown bits).
+    // M376/M444/M456: core ABI v4 known mask 0x7ffe, v5 known mask 0x3fffffe
+    // (M456 added bits 24/25); same fail-closed rules as the capability router
+    // profile (u32, reserved bit 0 clear, no unknown bits).
     let mask;
     if (typeof raw !== 'number' || !Number.isInteger(raw) || raw < 0 || raw > 0xffffffff) {
       throw adapterError(
@@ -767,9 +768,9 @@ export function validateAnimKernelCore(core) {
   }
   let animAllowed = false;
   if (coreAbi === ANIM_KERNEL_CORE_ABI_VERSION_V4 || coreAbi === ANIM_KERNEL_CORE_ABI_VERSION_V5) {
-    // M376/M444: core ABI v4/v5 are v3-or-better; the anim namespace bit is
+    // M376/M444/M456: core ABI v4/v5 are v3-or-better; the anim namespace bit is
     // CAP_ANIM (0x400) and the mask was already validated against the
-    // 0x7ffe / 0xfffffe known mask.
+    // 0x7ffe / 0x3fffffe known mask.
     animAllowed = (mask & ANIM_KERNEL_CAPABILITY) !== 0;
   } else {
     try {

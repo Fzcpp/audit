@@ -329,11 +329,11 @@ test('M113 layout and unified-core ABI/capability checks fail closed', () => {
     const real = freshExports();
     const funcs = funcsOnly(real);
     expectLayoutError(
-      createRustLayout({ layoutExports: { exports: withCore(funcs, () => 5, () => 0x02), memory: real.memory } }),
+      createRustLayout({ layoutExports: { exports: withCore(funcs, () => 6, () => 0x02), memory: real.memory } }),
       'AIR_LAYOUT_CORE_ABI_VERSION',
       (err) => {
         assert.equal(err.details.expected, 3);
-        assert.equal(err.details.actual, 5);
+        assert.equal(err.details.actual, 6);
       },
     );
     expectLayoutError(
@@ -544,7 +544,7 @@ test('M113 getCapabilities surfaces cached ABI/capability validation failures', 
   {
     const real = freshExports();
     const engine = createRustLayout({
-      layoutExports: { exports: withCore(funcsOnly(real), () => 5, () => 0x02), memory: real.memory },
+      layoutExports: { exports: withCore(funcsOnly(real), () => 6, () => 0x02), memory: real.memory },
     });
     expectLayoutError(engine, 'AIR_LAYOUT_CORE_ABI_VERSION');
     const caps = engine.getCapabilities();

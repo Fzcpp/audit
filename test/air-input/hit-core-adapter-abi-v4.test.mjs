@@ -31,7 +31,7 @@ test('M376 hit-core-adapter accepts core ABI v4 with caps 0x7ffe', () => {
   assert.equal(HIT_CORE_ABI_VERSION_V4, 4);
   assert.equal(HIT_CORE_KNOWN_CAPABILITIES_V4, 0x7ffe);
   assert.equal(HIT_CORE_ABI_VERSION_V5, 5);
-  assert.equal(HIT_CORE_KNOWN_CAPABILITIES_V5, 0xfffffe);
+  assert.equal(HIT_CORE_KNOWN_CAPABILITIES_V5, 0x3fffffe);
   assert.deepEqual([...HIT_CORE_SUPPORTED_ABI_VERSIONS], [2, 3, 4, 5]);
 
   const v4 = validateHitCore({ core: coreWithProbes(4, 0x7ffe) });
@@ -44,15 +44,19 @@ test('M376 hit-core-adapter accepts core ABI v4 with caps 0x7ffe', () => {
   assert.equal(adapter.capabilities, 0x7ffe);
   assert.equal(adapter.dispose(), true);
 
-  // M444: core ABI v5 (caps 0xfffffe) is accepted as v3-or-better.
-  const v5 = validateHitCore({ core: coreWithProbes(5, 0xfffffe) });
+  // M444/M456: core ABI v5 (caps 0x3fffffe) is accepted as v3-or-better.
+  const v5 = validateHitCore({ core: coreWithProbes(5, 0x3fffffe) });
   assert.equal(v5.abiVersion, 5);
-  assert.equal(v5.capabilities, 0xfffffe);
+  assert.equal(v5.capabilities, 0x3fffffe);
   assert.equal(v5.hasHitTest, true);
-  const adapterV5 = createHitCoreAdapter({ core: coreWithProbes(5, 0xfffffe) });
+  const adapterV5 = createHitCoreAdapter({ core: coreWithProbes(5, 0x3fffffe) });
   assert.equal(adapterV5.abiVersion, 5);
-  assert.equal(adapterV5.capabilities, 0xfffffe);
+  assert.equal(adapterV5.capabilities, 0x3fffffe);
   assert.equal(adapterV5.dispose(), true);
+  // Subset masks inside the v5 known mask stay accepted (0xfffffe pre-M456).
+  const v5Subset = validateHitCore({ core: coreWithProbes(5, 0xfffffe) });
+  assert.equal(v5Subset.abiVersion, 5);
+  assert.equal(v5Subset.capabilities, 0xfffffe);
 
   // v3 stays unchanged: 0x1ffe accepted, 0x7ffe rejected as unknown bits.
   const v3 = validateHitCore({ core: coreWithProbes(3, 0x1ffe) });
@@ -83,15 +87,15 @@ test('M376 hit-core-adapter accepts core ABI v4 with caps 0x7ffe', () => {
     (err) => err instanceof HitCoreAdapterError
       && err.code === HIT_CORE_ADAPTER_ERROR.CAPABILITY_MISSING,
   );
-  // v5 rejects bits above 0xfffffe and reserved bit 0, and requires CAP_HIT_TEST.
+  // v5 rejects bits above 0x3fffffe and reserved bit 0, and requires CAP_HIT_TEST.
   assert.throws(
-    () => validateHitCore({ core: coreWithProbes(5, 0x1fffffe) }),
+    () => validateHitCore({ core: coreWithProbes(5, 0x7fffffe) }),
     (err) => err instanceof HitCoreAdapterError
       && err.code === HIT_CORE_ADAPTER_ERROR.CAPABILITIES_INVALID
       && /unknown bits/.test(err.message),
   );
   assert.throws(
-    () => validateHitCore({ core: coreWithProbes(5, 0xfffffe & ~0x100) }),
+    () => validateHitCore({ core: coreWithProbes(5, 0x3fffffe & ~0x100) }),
     (err) => err instanceof HitCoreAdapterError
       && err.code === HIT_CORE_ADAPTER_ERROR.CAPABILITY_MISSING,
   );
@@ -102,5 +106,27 @@ test('M376 hit-core-adapter accepts core ABI v4 with caps 0x7ffe', () => {
       (err) => err instanceof HitCoreAdapterError
         && err.code === HIT_CORE_ADAPTER_ERROR.CORE_ABI_VERSION_MISMATCH,
     );
+  }
+});
+
+test('M471 hit-core-adapter accepts the committed dist-v5 (abi 5 / caps 0x3fffffe)', () => {
+  const bytes = readFileSync(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url));
+  const instance = new WebAssembly.Instance(new WebAssembly.Module(new Uint8Array(bytes)));
+  const core = {
+    exports: instance.exports,
+    memory: instance.exports.memory,
+    capabilities: instance.exports.air_core_capabilities(),
+  };
+  assert.equal(core.capabilities, 0x3fffffe);
+  const validated = validateHitCore({ core });
+  assert.equal(validated.abiVersion, 5);
+  assert.equal(validated.capabilities, 0x3fffffe);
+  assert.equal(validated.hasHitTest, true);
+  const adapter = createHitCoreAdapter({ core });
+  try {
+    assert.equal(adapter.abiVersion, 5);
+    assert.equal(adapter.capabilities, 0x3fffffe);
+  } finally {
+    assert.equal(adapter.dispose(), true);
   }
 });

@@ -2,10 +2,10 @@
 //
 // Covers:
 //   - Core ABI 5 binding acceptance with the committed `dist-v5` unified core
-//     (abi 5 / caps 0xfffffe, 233 exports): 55-export abi-v3 base required set,
+//     (abi 5 / caps 0x3fffffe, 242 exports): 55-export abi-v3 base required set,
 //     handoff + S2d/S2e/S2f/S2i/filterMatrix feature detection all on,
 //     describe() exact shape unchanged, buildPlan parity with dist-v4;
-//   - ABI 5 capability mask validation (known mask 0xfffffe, reserved bit 0,
+//   - ABI 5 capability mask validation (known mask 0x3fffffe, reserved bit 0,
 //     unknown bits, non-integer, missing RENDER / RENDER_EXT, missing base
 //     export, caps without CAP_ARENA_HANDOFF, ABI 6 rejected, ABI 5 subset
 //     masks accepted, synthetic ABI 5 probes on a dist-v4 export surface keep
@@ -179,14 +179,14 @@ function rev2ExtrasRow(extraFlags, extrasRef = 0) {
   });
 }
 
-test('M417 Core ABI 5 binding: dist-v5 accepted (abi 5 / caps 0xfffffe, 233 exports), feature detection all on', () => {
-  assert.equal(Object.keys(V5_CORE.exports).length, 233, 'committed dist-v5 core exposes 233 exports');
+test('M417 Core ABI 5 binding: dist-v5 accepted (abi 5 / caps 0x3fffffe, 242 exports), feature detection all on', () => {
+  assert.equal(Object.keys(V5_CORE.exports).length, 242, 'committed dist-v5 core exposes 242 exports');
   const adapter = createRenderPlanCoreAdapter(V5_CORE);
   try {
     assert.equal(adapter.coreAbiVersion, 5);
     assert.equal(adapter.coreAbiVersion, RENDER_PLAN_CORE_CORE_ABI_VERSION_V5);
     assert.equal(adapter.abiVersion, 3, 'render namespace ABI stays 3 under core ABI 5');
-    assert.equal(adapter.capabilities, 0xfffffe);
+    assert.equal(adapter.capabilities, 0x3fffffe);
     assert.equal(adapter.capabilities, RENDER_PLAN_CORE_CAPABILITY_V5.KNOWN_MASK);
     assert.equal(adapter.requiredExports.length, 55, 'abi-v3 55-export base is the required set');
     assert.equal(adapter.handoffAvailable, true);
@@ -204,7 +204,7 @@ test('M417 Core ABI 5 binding: dist-v5 accepted (abi 5 / caps 0xfffffe, 233 expo
       namespace: 'render',
       abiVersion: 3,
       coreAbiVersion: 5,
-      capabilities: 0xfffffe,
+      capabilities: 0x3fffffe,
       handoffAvailable: true,
       s2dAvailable: true,
       s2eAvailable: true,
@@ -221,10 +221,12 @@ test('M417 Core ABI 5 binding: dist-v5 accepted (abi 5 / caps 0xfffffe, 233 expo
       RENDER_PLAN_CORE_CAPABILITY_V5.FONT_ATLAS_PLAN,
       RENDER_PLAN_CORE_CAPABILITY_V5.RENDER_FILTER_MATRIX,
       RENDER_PLAN_CORE_CAPABILITY_V5.RENDER_BG_GEOMETRY,
+      RENDER_PLAN_CORE_CAPABILITY_V5.LAYOUT_STICKY_V1,
+      RENDER_PLAN_CORE_CAPABILITY_V5.STYLE_SELECTOR_QUERY,
     ]) {
       assert.equal(adapter.hasCapability(bit), true, `capability bit 0x${bit.toString(16)}`);
     }
-    assert.equal(adapter.hasCapability(1 << 24), false, 'bit 24 is outside the v5 known mask');
+    assert.equal(adapter.hasCapability(1 << 26), false, 'bit 26 is outside the v5 known mask');
     // A simple build works end-to-end on the committed dist-v5 core.
     const out = adapter.buildPlan(syntheticInput(syntheticRow()));
     assert.equal(out.ok, true);
@@ -243,7 +245,7 @@ test('M417 Core ABI 5 capability mask validation, missing exports and unsupporte
   });
   // Valid subset masks are accepted (binding requires RENDER + RENDER_EXT;
   // additive feature availability is export feature-detected).
-  for (const mask of [0x1ffe, 0x7ffe, 0x3ffffe, 0xfffffe]) {
+  for (const mask of [0x1ffe, 0x7ffe, 0x3ffffe, 0xfffffe, 0x3fffffe]) {
     const adapter = withCaps(mask);
     assert.equal(adapter.coreAbiVersion, 5);
     assert.equal(adapter.capabilities, mask);
@@ -251,8 +253,8 @@ test('M417 Core ABI 5 capability mask validation, missing exports and unsupporte
     assert.equal(adapter.s2iAvailable, true, 'S2i availability is export feature-detected, not cap-gated');
     adapter.dispose();
   }
-  // Reserved bit 0 / unknown bits outside the v5 known mask 0xfffffe fail closed.
-  for (const mask of [0xfffffe | (1 << 24), 0xfffffff, 0xffffffff]) {
+  // Reserved bit 0 / unknown bits outside the v5 known mask 0x3fffffe fail closed.
+  for (const mask of [0x3fffffe | (1 << 26), 0xfffffff, 0xffffffff]) {
     expectCoreError(
       () => withCaps(mask),
       RENDER_PLAN_CORE_ERROR.CAPABILITIES_INVALID,
@@ -260,16 +262,16 @@ test('M417 Core ABI 5 capability mask validation, missing exports and unsupporte
     );
   }
   expectCoreError(() => withCaps(0.5), RENDER_PLAN_CORE_ERROR.CAPABILITIES_INVALID);
-  expectCoreError(() => withCaps(0xfffffe + 0.5), RENDER_PLAN_CORE_ERROR.CAPABILITIES_INVALID);
+  expectCoreError(() => withCaps(0x3fffffe + 0.5), RENDER_PLAN_CORE_ERROR.CAPABILITIES_INVALID);
   // Missing RENDER namespace bit (0x8).
   expectCoreError(
-    () => withCaps(0xfffffe & ~0x8),
+    () => withCaps(0x3fffffe & ~0x8),
     RENDER_PLAN_CORE_ERROR.CAPABILITY_UNSUPPORTED,
     (err) => err.requiredBit === 0x8,
   );
   // Missing CAP_RENDER_EXT (0x800).
   expectCoreError(
-    () => withCaps(0xfffffe & ~0x800),
+    () => withCaps(0x3fffffe & ~0x800),
     RENDER_PLAN_CORE_ERROR.CAPABILITY_UNSUPPORTED,
     (err) => err.requiredBit === 0x800 && err.reason === 'render-ext-missing',
   );
@@ -294,7 +296,7 @@ test('M417 Core ABI 5 capability mask validation, missing exports and unsupporte
     (err) => err.abiVersion === 6 && err.supported.includes(5),
   );
   // Caps without CAP_ARENA_HANDOFF bind but keep the handoff segment path closed.
-  const noHandoff = withCaps(0xfffffe & ~0x1000);
+  const noHandoff = withCaps(0x3fffffe & ~0x1000);
   try {
     assert.equal(noHandoff.handoffAvailable, false);
     expectCoreError(
@@ -320,13 +322,13 @@ test('M417 Core ABI 5 capability mask validation, missing exports and unsupporte
     exports: {
       ...V4_CORE.exports,
       air_core_abi_version: () => 5,
-      air_core_capabilities: () => 0xfffffe,
+      air_core_capabilities: () => 0x3fffffe,
     },
     memory: V4_CORE.memory,
   });
   try {
     assert.equal(synthetic.coreAbiVersion, 5);
-    assert.equal(synthetic.capabilities, 0xfffffe);
+    assert.equal(synthetic.capabilities, 0x3fffffe);
     assert.equal(synthetic.handoffAvailable, true);
     assert.equal(synthetic.s2dAvailable, true);
     assert.equal(synthetic.s2eAvailable, true);
