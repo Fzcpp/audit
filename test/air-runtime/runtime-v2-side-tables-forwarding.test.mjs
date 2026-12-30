@@ -55,7 +55,7 @@ function makeRuntime(options = {}) {
     [scene.card1, { x: 10, y: 20, width: 100, height: 40 }],
     [scene.card2, { x: 10, y: 80, width: 100, height: 40 }],
   ]);
-  const log = { resolveTree: 0, resolveDirty: 0, plans: [], results: [] };
+  const log = { resolveTree: 0, resolveDirty: 0, plans: [], results: [], layoutOptions: [] };
   let lastResult = null;
   const styleResolver = {
     styleOf(node) {
@@ -99,7 +99,8 @@ function makeRuntime(options = {}) {
     );
   }
   const layoutEngine = {
-    layoutTree() {
+    layoutTree(rootNode, options) {
+      log.layoutOptions.push(options);
       return { layoutOf: (node) => boxes.get(node) || null };
     },
   };
@@ -402,4 +403,85 @@ test('full resolve omitting sideTablesV2 clears the previously adopted v2 side t
   const third = h.runtime.renderFrame(48);
   assert.equal(third.rendered, true, third.error || 'phase 3 frame rendered');
   assert.equal(shadowItems(lastPlan(h.log)).length, 2, 'phase 3 adopting sideTablesV2 again restores v2 shadows');
+});
+
+test('layoutOptions always receive resolver getStyleRecordV2 + getStyleRecordV2SideTables on every layout pass (M340)', () => {
+  const h = makeRuntime({
+    resolverExtras: (baseResolver) => ({
+      getStyleRecordV2: (node, pseudo) => baseResolver.getStyleRecordV2(node, pseudo),
+      getStyleRecordV2SideTables: () => baseResolver.getStyleRecordV2SideTables(),
+    }),
+  });
+  assert.equal(h.runtime.init({ root: h.scene.root }).mounted, true);
+  assert.equal(h.runtime.renderFrame(16).rendered, true);
+  assert.equal(h.log.layoutOptions.length, 1, 'mount frame ran one layout pass');
+  const mountOptions = h.log.layoutOptions[0];
+  assert.equal(typeof mountOptions.getStyleRecordV2, 'function', 'layoutOptions.getStyleRecordV2 injected');
+  assert.equal(typeof mountOptions.getStyleRecordV2SideTables, 'function', 'layoutOptions.getStyleRecordV2SideTables injected');
+  const row = mountOptions.getStyleRecordV2(h.scene.card1, null);
+  assert.ok(row instanceof Uint32Array && row.length === 128, 'layout v2 hook returns the 128-word row');
+  assert.deepEqual(Array.from(row), Array.from(h.baseResolver.getStyleRecordV2(h.scene.card1)));
+  assert.equal(mountOptions.getStyleRecordV2SideTables(), h.baseResolver.getStyleRecordV2SideTables());
+
+  // Dirty pass re-runs layout and still carries both hooks.
+  h.runtime.handleDirty([{ node: h.scene.card1, mask: DIRTY.STYLE }]);
+  assert.equal(h.runtime.renderFrame(32).rendered, true);
+  assert.ok(h.log.layoutOptions.length >= 2, 'dirty frame ran another layout pass');
+  for (const options of h.log.layoutOptions) {
+    assert.equal(typeof options.getStyleRecordV2, 'function');
+    assert.equal(typeof options.getStyleRecordV2SideTables, 'function');
+  }
+});
+
+test('layoutOptions exposes adopted v2 records/side tables for runtime-only hosts and merges a resolver side-table hook (M340)', () => {
+  // No resolver v2 hooks: the runtime adopts stylesV2/sideTablesV2 from the
+  // resolve result and must still expose them to layout.
+  const adopted = makeRuntime({
+    wrapResult: (via, result) => ({
+      styles: result.styles,
+      sideTables: result.sideTables,
+      stylesV2: result.stylesV2,
+      sideTablesV2: result.sideTablesV2,
+    }),
+  });
+  assert.equal(adopted.runtime.init({ root: adopted.scene.root }).mounted, true);
+  assert.equal(adopted.runtime.renderFrame(16).rendered, true);
+  const adoptedOptions = adopted.log.layoutOptions[0];
+  assert.equal(typeof adoptedOptions.getStyleRecordV2, 'function', 'adopted stylesV2 map backs the layout v2 hook');
+  assert.equal(typeof adoptedOptions.getStyleRecordV2SideTables, 'function', 'adopted sideTablesV2 backs the layout table hook');
+  assert.deepEqual(
+    Array.from(adoptedOptions.getStyleRecordV2(adopted.scene.card1, null)),
+    Array.from(adopted.log.results[0].stylesV2.get(adopted.scene.card1)),
+  );
+  assert.deepEqual(adoptedOptions.getStyleRecordV2SideTables(), adopted.log.results[0].sideTablesV2);
+
+  // Resolver hook returns {} while the adopted result carries the shadow row:
+  // the layout table hook must expose the merged container, not the empty hook.
+  const merged = makeRuntime({
+    resolverExtras: { getStyleRecordV2SideTables: () => ({}) },
+    wrapResult: (via, result) => ({
+      styles: result.styles,
+      sideTables: { ...result.sideTables, shadows: [] },
+      stylesV2: result.stylesV2,
+      sideTablesV2: result.sideTablesV2,
+    }),
+  });
+  assert.equal(merged.runtime.init({ root: merged.scene.root }).mounted, true);
+  assert.equal(merged.runtime.renderFrame(16).rendered, true);
+  const mergedTables = merged.log.layoutOptions[0].getStyleRecordV2SideTables();
+  assert.ok(Array.isArray(mergedTables.shadows) && mergedTables.shadows.length === 1, 'adopted sideTablesV2 survives an empty resolver hook');
+});
+
+test('resolver without v2 hooks or v2 results leaves layoutOptions free of v2 hooks (M340 control)', () => {
+  const h = makeRuntime({
+    wrapResult: (via, result) => ({
+      styles: result.styles,
+      sideTables: result.sideTables,
+    }),
+  });
+  assert.equal(h.runtime.init({ root: h.scene.root }).mounted, true);
+  assert.equal(h.runtime.renderFrame(16).rendered, true);
+  const options = h.log.layoutOptions[0];
+  assert.equal(options.getStyleRecordV2, undefined, 'no v2 hook injected without a v2 source');
+  assert.equal(options.getStyleRecordV2SideTables, undefined, 'no v2 table hook injected without a v2 source');
 });
