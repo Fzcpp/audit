@@ -55,6 +55,11 @@
  * oracle（唯一实现 `src/air-input/hit-test.mjs` 仅测试使用；air-vnode 不再
  * 保留再导出模块，M274 退役）；视口尺寸读取使用 `./helpers.mjs` 的
  * `readViewportSize`。
+ *
+ * 选择器查询（M451）：querySelector/querySelectorAll/matches/closest 经
+ * `setQueryCoreProvider(core | () => core)` 注入统一核心 selector-query 适配器
+ * （`query-core-adapter.mjs`）；无 query 导出时回退 `query.mjs` 的 JS 匹配器
+ * oracle，ABI 不匹配则 fail-closed 抛 QueryCoreAdapterError。
  */
 import { DIRTY, mergeDirtyMask } from '../air-contracts/index.mjs';
 import { VNode, VElement, VText, VComment, VFragment, VCDataSection, adoptInto, formElementsOf } from './nodes.mjs';
@@ -64,6 +69,7 @@ import { parseHtmlFragment } from './html-parser.mjs';
 import { serializeNode } from './serialize.mjs';
 import { SVG_NS, compareTreeOrder, classTokensMatch, tagUpperMatches, readViewportSize } from './helpers.mjs';
 import { createHitCoreAdapter } from '../air-input/hit-core-adapter.mjs';
+import { createQueryCoreAdapter } from './query-core-adapter.mjs';
 
 /** WebIDL double 转换：Number(v)；抛错的 valueOf/Symbol.toPrimitive 一律降级为 NaN。 */
 function coerceDouble(value) {
@@ -140,6 +146,10 @@ export class VirtualDocument extends VNode {
     this._hitCoreProvider = null;
     this._hitCoreAdapter = null;
     this._hitCoreAdapterSource = null;
+    this._queryCoreProvider = null;
+    this._queryCoreAdapter = null;
+    this._queryCoreAdapterSource = null;
+    this._queryCoreAdapterError = null;
     this._animations = [];
     this._animationClock = null;
     this._canvasBackend = null;
@@ -412,6 +422,67 @@ export class VirtualDocument extends VNode {
       }
     }
     return this._hitCoreAdapter;
+  }
+  /**
+   * M451: inject the unified-core selector-query binding for
+   * querySelector/querySelectorAll/matches/closest. Accepts a core handle
+   * `{ exports, memory }`, a raw wasm exports object, or a provider function
+   * resolved lazily on every query (web boot loads the core after document
+   * creation), or null to clear. Without the query exports the selector
+   * entry points keep the JS matcher oracle (feature detect); a present but
+   * mismatched kernel surface fails closed with QueryCoreAdapterError.
+   */
+  setQueryCoreProvider(provider) {
+    this._disposeQueryCoreAdapter();
+    this._queryCoreProvider = typeof provider === 'function'
+      || (provider !== null && typeof provider === 'object')
+      ? provider
+      : null;
+    return this;
+  }
+  _disposeQueryCoreAdapter() {
+    const adapter = this._queryCoreAdapter;
+    this._queryCoreAdapter = null;
+    this._queryCoreAdapterSource = null;
+    this._queryCoreAdapterError = null;
+    if (adapter && typeof adapter.dispose === 'function') {
+      try { adapter.dispose(); } catch { /* best-effort release */ }
+    }
+  }
+  _queryCoreAdapterFor() {
+    const provider = this._queryCoreProvider;
+    if (!provider) {
+      if (this._queryCoreAdapter !== null || this._queryCoreAdapterSource !== null
+        || this._queryCoreAdapterError !== null) this._disposeQueryCoreAdapter();
+      return null;
+    }
+    let source = provider;
+    if (typeof provider === 'function') {
+      try {
+        source = provider();
+      } catch {
+        this._disposeQueryCoreAdapter();
+        return null;
+      }
+    }
+    if (!source || typeof source !== 'object') {
+      this._disposeQueryCoreAdapter();
+      return null;
+    }
+    if (source !== this._queryCoreAdapterSource) {
+      this._disposeQueryCoreAdapter();
+      this._queryCoreAdapterSource = source;
+      try {
+        this._queryCoreAdapter = createQueryCoreAdapter({ core: source });
+      } catch (err) {
+        this._queryCoreAdapter = null;
+        this._queryCoreAdapterError = err;
+        throw err;
+      }
+    } else if (this._queryCoreAdapterError) {
+      throw this._queryCoreAdapterError;
+    }
+    return this._queryCoreAdapter;
   }
   _hitPoints(x, y) {
     const px = coerceDouble(x);
