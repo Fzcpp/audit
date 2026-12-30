@@ -35,6 +35,8 @@ use crate::side_tables::{
 use crate::s2d::{self, DecodedImagesRow, ImageItemRecord, ResolvedResource};
 #[cfg(feature = "abi-v6")]
 use crate::s2f;
+#[cfg(feature = "abi-v7")]
+use crate::s2i::{S2iGlyphGradient, S2iHaloLayer, S2iSideData};
 #[cfg(all(feature = "abi-v2", not(feature = "abi-v4")))]
 use crate::side_tables::{resolve_ust1_backdrop_filter, resolve_ust1_filter};
 #[cfg(feature = "abi-v4")]
@@ -224,6 +226,11 @@ pub struct PlanOutput {
     /// backgroundLayers gradient items (feature `abi-v6`).
     #[cfg(feature = "abi-v6")]
     pub bg_layer_info: Vec<f32>,
+    /// S2i Stage B side-channel data (feature `abi-v7`): glyph text-shadow
+    /// halo layers (f64 alpha) and glyph text-gradient payloads keyed by item
+    /// row index; consumed by `crate::s2i::expand_stream`.
+    #[cfg(feature = "abi-v7")]
+    pub s2i: S2iSideData,
 }
 
 /// `abi-v5` build inputs beyond the shared tables: raw S2d resource rows
@@ -1139,6 +1146,9 @@ struct Walker<'a> {
     /// Emitted background-layer info records (feature `abi-v6`).
     #[cfg(feature = "abi-v6")]
     bg_layer_info: Vec<s2f::BgLayerInfoRecord>,
+    /// S2i Stage B side-channel capture (feature `abi-v7`).
+    #[cfg(feature = "abi-v7")]
+    s2i: S2iSideData,
 }
 
 /// Emitted group boundary record (feature `abi-v4`), serialized to the group
@@ -2873,6 +2883,8 @@ impl<'a> Walker<'a> {
                         matrix,
                         #[cfg(feature = "abi-v2")]
                         &mut self.text_shadows,
+                        #[cfg(feature = "abi-v7")]
+                        &mut self.s2i,
                         &RunNodeMeta {
                             selection: None,
                             text_gradient: None,
@@ -4697,6 +4709,8 @@ impl<'a> Walker<'a> {
                 &IDENTITY_MATRIX,
                 #[cfg(feature = "abi-v2")]
                 &mut self.text_shadows,
+                #[cfg(feature = "abi-v7")]
+                &mut self.s2i,
                 &node_meta,
                 true,
             )?;
@@ -5040,6 +5054,7 @@ fn emit_run(
     extras: &EmitRunExtras<'_>,
     matrix: &Matrix6,
     #[cfg(feature = "abi-v2")] text_shadow_rows: &mut Vec<f32>,
+    #[cfg(feature = "abi-v7")] s2i: &mut S2iSideData,
     node_meta: &RunNodeMeta<'_>,
     allow_run_meta: bool,
 ) -> Result<(), PlanError> {
@@ -5458,6 +5473,45 @@ fn emit_run(
             placeholder: false,
             text_meta,
         });
+        #[cfg(feature = "abi-v7")]
+        {
+            let item_index = items.len() - 1;
+            if !extras.text_shadow.is_empty() {
+                let mut layers: Vec<S2iHaloLayer> = Vec::new();
+                for layer in extras.text_shadow {
+                    let alpha = clamp01(layer.color[3] * opacity);
+                    if alpha > 0.0 {
+                        layers.push(S2iHaloLayer {
+                            x: layer.x,
+                            y: layer.y,
+                            blur: layer.blur,
+                            color: [layer.color[0], layer.color[1], layer.color[2], alpha],
+                        });
+                    }
+                }
+                if !layers.is_empty() {
+                    s2i.halo.push((item_index, layers));
+                }
+            }
+            if gradient_fill {
+                if let Some(model) = text_gradient_model.as_ref() {
+                    s2i.glyph_gradients.push((
+                        item_index,
+                        S2iGlyphGradient {
+                            radial: matches!(model.kind, crate::gradient::GradientKind::Radial),
+                            repeating: model.repeating,
+                            angle: model.angle,
+                            radius: model.radius,
+                            rx: model.rx,
+                            ry: model.ry,
+                            center_x: model.center_x,
+                            center_y: model.center_y,
+                            stops: model.stops.clone(),
+                        },
+                    ));
+                }
+            }
+        }
         painted_layout.push(layout_rect);
         #[cfg(feature = "abi-v2")]
         if !extras.text_shadow.is_empty() {
@@ -5752,6 +5806,8 @@ fn build_plan_inner<'a>(
             image_items: Vec::new(),
             #[cfg(feature = "abi-v6")]
             bg_layer_info: Vec::new(),
+            #[cfg(feature = "abi-v7")]
+            s2i: S2iSideData::default(),
         });
     }
     // Pass 1: per-row structural validation (node kind, ranges, pseudo flag
@@ -5885,6 +5941,8 @@ fn build_plan_inner<'a>(
         image_items: Vec::new(),
         #[cfg(feature = "abi-v6")]
         bg_layer_info: Vec::new(),
+        #[cfg(feature = "abi-v7")]
+        s2i: S2iSideData::default(),
     };
     let root_ctx = WalkCtx {
         clip_layout: None,
@@ -6001,6 +6059,8 @@ fn build_plan_inner<'a>(
         image_items,
         #[cfg(feature = "abi-v6")]
         bg_layer_info,
+        #[cfg(feature = "abi-v7")]
+        s2i: walker.s2i,
     })
 }
 

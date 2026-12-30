@@ -5,7 +5,9 @@
 //! `instances`, `batches`) live in the session and are exposed by pointer
 //! until the next mutating call.
 
-use crate::pack::{compute_batches, serialize_batches, write_instance};
+use crate::pack::{compute_batches, serialize_batches};
+#[cfg(not(feature = "abi-v7"))]
+use crate::pack::write_instance;
 #[cfg(not(feature = "abi-v2"))]
 use crate::plan::{build_plan, write_item_matrix_row, write_item_row, PlanError, PlanInput, Viewport};
 #[cfg(all(feature = "abi-v2", not(feature = "abi-v4")))]
@@ -134,6 +136,11 @@ pub struct RenderSession {
     /// = 12 f32 words) of the last successful build (feature `abi-v6`).
     #[cfg(feature = "abi-v6")]
     pub bg_layer_info: Vec<f32>,
+    /// Per-item instance-range table rows (u32 stride
+    /// `s2i::ITEM_INSTANCE_RANGE_STRIDE_U32` = 2: `[instanceStart,
+    /// instanceCount]`) of the last successful build (feature `abi-v7`).
+    #[cfg(feature = "abi-v7")]
+    pub item_instance_ranges: Vec<u32>,
 }
 
 impl Default for RenderSession {
@@ -212,6 +219,8 @@ impl RenderSession {
             max_gradient_repeat_tiles: crate::s2f::DEFAULT_MAX_GRADIENT_REPEAT_TILES,
             #[cfg(feature = "abi-v6")]
             bg_layer_info: Vec::new(),
+            #[cfg(feature = "abi-v7")]
+            item_instance_ranges: Vec::new(),
         }
     }
 
@@ -450,6 +459,10 @@ impl RenderSession {
         {
             self.bg_layer_info.clear();
         }
+        #[cfg(feature = "abi-v7")]
+        {
+            self.item_instance_ranges.clear();
+        }
         self.last_status = status;
         self.unsupported_feature = feature;
         self.unsupported_node = node;
@@ -573,10 +586,22 @@ impl RenderSession {
             write_item_matrix_row(item, &mut matrix_table);
         }
 
-        let mut instances: Vec<f32> = vec![0.0; items.len() * INSTANCE_STRIDE_FLOATS];
-        for (i, item) in items.iter().enumerate() {
-            write_instance(&mut instances, i, item);
-        }
+        #[cfg(feature = "abi-v7")]
+        let s2i_stream = crate::s2i::expand_stream(
+            &items,
+            output.grad_table.as_ref(),
+            &output.s2i,
+        );
+        #[cfg(feature = "abi-v7")]
+        let instances: Vec<f32> = s2i_stream.instances;
+        #[cfg(not(feature = "abi-v7"))]
+        let instances: Vec<f32> = {
+            let mut buffer = vec![0.0; items.len() * INSTANCE_STRIDE_FLOATS];
+            for (i, item) in items.iter().enumerate() {
+                write_instance(&mut buffer, i, item);
+            }
+            buffer
+        };
 
         let batches = compute_batches(&instances);
         let mut batch_table: Vec<u32> = Vec::with_capacity(batches.len() * crate::BATCH_STRIDE_U32);
@@ -584,12 +609,20 @@ impl RenderSession {
 
         self.items = item_table;
         self.item_matrices = matrix_table;
+        self.instance_count = (instances.len() / INSTANCE_STRIDE_FLOATS) as u32;
         self.instances = instances;
         self.batches = batch_table;
         self.item_count = items.len() as u32;
-        self.instance_count = items.len() as u32;
         self.batch_count = batches.len() as u32;
-        match output.grad_table {
+        #[cfg(feature = "abi-v7")]
+        {
+            self.item_instance_ranges = s2i_stream.ranges;
+        }
+        #[cfg(feature = "abi-v7")]
+        let grad_table_out = s2i_stream.grad_table;
+        #[cfg(not(feature = "abi-v7"))]
+        let grad_table_out = output.grad_table;
+        match grad_table_out {
             Some(table) => {
                 self.grad_table = table.data;
                 self.grad_table_present = true;
