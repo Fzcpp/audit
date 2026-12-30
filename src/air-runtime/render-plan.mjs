@@ -298,15 +298,15 @@
  *
  * `normalizeStyle(raw, sideTables, extras, v2?)` accepts an optional pre-fetched extras record directly.
  * `v2` is a StyleRecord v2 `Uint32Array(128)` or `{ styleRecordV2, sideTablesV2 }`; schema rev 0,
- * rev 1 and rev 2 records are accepted (rev > 2 rejects the stamp). Rev 1 words 120..125 and the
- * rev 2 words 126/127 extras payload are validated fail-closed
+ * rev 1, rev 2 and rev 3 records are accepted (rev > 3 rejects the stamp). Rev 1 words 120..125 and the
+ * rev 2/rev 3 words 126/127 extras payload are validated fail-closed
  * (`displayOverride`/`textOverflow` enum ranges, `verticalAlign` unit/value consistency,
- * `transformPctFlags` mask and transforms-row agreement, rev1 reserved words 126..127 zero, rev2
+ * `transformPctFlags` mask and transforms-row agreement, rev1 reserved words 126..127 zero, rev2/rev3
  * extras flags/enums and the word 127 gradient registry bound) and must not
  * contradict the paired legacy display / extras `text-overflow`; any violation rejects the stamp and
- * takes the legacy path. A rev 2 row also supplies the extras-only fields (mix-blend-mode, isolation,
+ * takes the legacy path. A rev 2/rev 3 row also supplies the extras-only fields (mix-blend-mode, isolation,
  * text-decoration lines, selectionStyle, textGradient, percentage radius, outline) when the payload
- * carries a non-default value. For a legacy
+ * carries a non-default value, and rev 3 word 126 bit 20 supplies `backgroundClip: 'text'` (M441/M447). For a legacy
  * StyleRecord whose v2 words/rows agree with it (colour/font/spacing/geometry/opacity/z-index
  * words, display/overflow/text-align/white-space enums, shadow presence, and side-row payloads
  * checked against paired legacy handles/extras — including structured animation/transition
@@ -587,6 +587,7 @@ import {
 import {
   STYLE_RECORD_V2_SCHEMA_REV_V1,
   STYLE_RECORD_V2_SCHEMA_REV_V2,
+  STYLE_RECORD_V2_SCHEMA_REV_V3,
   STYLE_RECORD_V2_STRIDE_WORDS,
   STYLE_V2_KIND,
   STYLE_V2_REV0_RESERVED_WORDS,
@@ -1794,10 +1795,11 @@ function v2NormalizePositionText(value) {
 // decoded entries disagree with the parsed shorthand, rejects the stamp. When
 // the extras record itself is absent (v2-only inputs), the animations row is
 // trusted as the sole source, like every other side row.
-// Schema rev 1 and rev 2 records (M112/M141/M369/M429) are accepted after
-// fail-closed validation: rev1 reserved words 126..127 must be zero, rev2
-// validates the words 126/127 extras payload (and bounds word 127 against the
-// gradients table), enum/unit ranges and verticalAlign unit/value bits are
+// Schema rev 1, rev 2 and rev 3 records (M112/M141/M369/M429/M441/M447) are
+// accepted after fail-closed validation: rev1 reserved words 126..127 must be
+// zero, rev2/rev3 validate the words 126/127 extras payload (rev3 adds word
+// 126 bit 20 background-clip:text; and bounds word 127 against the gradients
+// table), enum/unit ranges and verticalAlign unit/value bits are
 // checked by decodeStyleRecordV2Strict, transformPctFlags must match the
 // transforms side row (when present), and non-zero displayOverride /
 // textOverflow words must not contradict the legacy display slot / extras
@@ -1814,7 +1816,9 @@ function v2WordsConsistentWithRecord(words, record, sideTables, extras, tables) 
       for (const word of STYLE_V2_REV0_RESERVED_WORDS) {
         if ((words[word] >>> 0) !== 0) return false;
       }
-    } else if (schemaRev === STYLE_RECORD_V2_SCHEMA_REV_V1 || schemaRev === STYLE_RECORD_V2_SCHEMA_REV_V2) {
+    } else if (schemaRev === STYLE_RECORD_V2_SCHEMA_REV_V1
+      || schemaRev === STYLE_RECORD_V2_SCHEMA_REV_V2
+      || schemaRev === STYLE_RECORD_V2_SCHEMA_REV_V3) {
       let expectedTransformPctFlags = null;
       if (tables && typeof tables === 'object' && Array.isArray(tables.transforms)) {
         const transformRef = words[SIDE_TABLE_REF_WORD.transforms] >>> 0;
@@ -1824,7 +1828,7 @@ function v2WordsConsistentWithRecord(words, record, sideTables, extras, tables) 
       }
       const decodeOptions = {};
       if (expectedTransformPctFlags !== null) decodeOptions.expectedTransformPctFlags = expectedTransformPctFlags;
-      if (schemaRev === STYLE_RECORD_V2_SCHEMA_REV_V2
+      if ((schemaRev === STYLE_RECORD_V2_SCHEMA_REV_V2 || schemaRev === STYLE_RECORD_V2_SCHEMA_REV_V3)
         && tables && typeof tables === 'object' && Array.isArray(tables.gradients)) {
         decodeOptions.gradientRegistrySize = tables.gradients.length;
       }
@@ -2693,11 +2697,13 @@ function normalizeStyleRecord(record, sideTables, extras, v2) {
     textAlign,
     textTransform: enumKeyName(textTransformCode, TEXT_TRANSFORM, 'none'),
   };
-  // Rev2 words 126/127 are the single v2 source for the extras-only fields;
-  // when the payload carries a non-default value it wins over the legacy
-  // extras fallback. A zero-extras rev2 row keeps the legacy values so the
-  // mixed path stays byte-equal to the legacy oracle.
-  if (v2ctx && (vw[STYLE_V2_WORD.SCHEMA_REV] >>> 0) === STYLE_RECORD_V2_SCHEMA_REV_V2) {
+  // Rev2/rev3 words 126/127 are the single v2 source for the extras-only
+  // fields; when the payload carries a non-default value it wins over the
+  // legacy extras fallback. A zero-extras rev2/rev3 row keeps the legacy
+  // values so the mixed path stays byte-equal to the legacy oracle. Rev3
+  // word 126 bit 20 supplies background-clip:text (M441/M447).
+  if (v2ctx && ((vw[STYLE_V2_WORD.SCHEMA_REV] >>> 0) === STYLE_RECORD_V2_SCHEMA_REV_V2
+    || (vw[STYLE_V2_WORD.SCHEMA_REV] >>> 0) === STYLE_RECORD_V2_SCHEMA_REV_V3)) {
     const rev2Decoded = decodeStyleRecordV2Strict(
       vw,
       vt && Array.isArray(vt.gradients) ? { gradientRegistrySize: vt.gradients.length } : undefined,
@@ -2713,6 +2719,7 @@ function normalizeStyleRecord(record, sideTables, extras, v2) {
     if (rev2Fields.selectionStyle !== null) style.selectionStyle = rev2Fields.selectionStyle;
     if (rev2Fields.textGradient !== null) style.textGradient = rev2Fields.textGradient;
     if (rev2Fields.radiusRaw !== null) style.radiusRaw = rev2Fields.radiusRaw;
+    if (rev2Fields.backgroundClipText) style.backgroundClip = 'text';
   }
   if (v2ctx) {
     attachStyleV2Meta(style, {

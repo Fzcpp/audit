@@ -927,14 +927,27 @@ fn rev1_style_records_accepted_under_abi_v3_with_rev2_extras_and_reserved_reject
     assert_eq!(decoded_rev1, decoded_rev0, "rev1 payload words are not reinterpreted");
 
     // Rev 2 (M369 W3.5 S4b) keeps the rev1 payload and decodes the extras
-    // pack words 126/127; rev >= 3 fails closed.
+    // pack words 126/127; rev 3 (M441) keeps that payload and adds word 126
+    // bit 20 background-clip:text; rev >= 4 fails closed.
     let mut rev2 = rev0.clone();
     rev2[0] = 2;
     let decoded_rev2 = decode_style(&rev2).expect("rev2 accepted under abi-v3");
     assert_eq!(decoded_rev2.display_none, decoded_rev0.display_none);
     assert_eq!(decoded_rev2.bg_color, decoded_rev0.bg_color);
     assert_eq!(decoded_rev2.mix_blend_mode, 0);
-    for rev in [3u32, u32::MAX] {
+    assert!(!decoded_rev2.background_clip_text);
+    let mut rev3 = rev0.clone();
+    rev3[0] = 3;
+    let decoded_rev3 = decode_style(&rev3).expect("rev3 accepted under abi-v3");
+    assert_eq!(decoded_rev3.display_none, decoded_rev0.display_none);
+    assert_eq!(decoded_rev3.bg_color, decoded_rev0.bg_color);
+    assert!(!decoded_rev3.background_clip_text, "zero-extras rev3 has no clip bit");
+    let mut rev3_clip = rev3.clone();
+    rev3_clip[126] = 1 << 20;
+    let decoded_rev3_clip = decode_style(&rev3_clip).expect("rev3 background-clip:text bit accepted");
+    assert!(decoded_rev3_clip.background_clip_text);
+    assert_eq!(decoded_rev3_clip.mix_blend_mode, 0);
+    for rev in [4u32, u32::MAX] {
         let mut row = rev0.clone();
         row[0] = rev;
         assert_eq!(decode_style(&row), Err(StyleError::Protocol), "rev {rev}");
@@ -947,6 +960,10 @@ fn rev1_style_records_accepted_under_abi_v3_with_rev2_extras_and_reserved_reject
     let mut bad_rev2 = rev2.clone();
     bad_rev2[126] = 1 << 10;
     assert_eq!(decode_style(&bad_rev2), Err(StyleError::Protocol), "rev2 textGradient mismatch");
+    // Rev3 keeps the rev2 reserved-bit rule for bits 21..31.
+    let mut bad_rev3 = rev3.clone();
+    bad_rev3[126] = 1 << 21;
+    assert_eq!(decode_style(&bad_rev3), Err(StyleError::Protocol), "rev3 reserved bit");
 
     // Rev1 reserved words 126/127 must stay zero.
     for w in [126usize, 127] {
@@ -962,13 +979,15 @@ fn rev1_style_records_accepted_under_abi_v3_with_rev2_extras_and_reserved_reject
         assert_eq!(decode_style(&row), Err(StyleError::Protocol), "rev0 word {w}");
     }
 
-    // decode_z_index mirrors the schema rev gate (rev 2 accepted, rev 3 not).
+    // decode_z_index mirrors the schema rev gate (rev 2/3 accepted, rev 4 not).
     assert_eq!(decode_z_index(&rev1), Ok(0));
     let mut z1 = with_z_index(rev1.clone(), -7);
     assert_eq!(decode_z_index(&z1), Ok(-7));
     z1[0] = 2;
     assert_eq!(decode_z_index(&z1), Ok(-7));
     z1[0] = 3;
+    assert_eq!(decode_z_index(&z1), Ok(-7));
+    z1[0] = 4;
     assert_eq!(decode_z_index(&z1), Err(StyleError::Protocol));
 }
 
@@ -1000,7 +1019,8 @@ fn rev1_style_rows_build_identically_and_fail_closed_through_session() {
         .collect();
     assert_eq!(node_ids, vec![1, 3, 2]);
 
-    // Rev2 (valid extras) builds identically to rev0/rev1.
+    // Rev2 (valid extras) builds identically to rev0/rev1; rev3 (M441, with
+    // the background-clip:text bit) builds identically too.
     {
         let mut rev2_styles = styles_rev1.clone();
         rev2_styles[0] = 2;
@@ -1011,14 +1031,30 @@ fn rev1_style_rows_build_identically_and_fail_closed_through_session() {
         assert_eq!(snapshot(h2), snap0, "rev2 row builds identically");
         assert_eq!(wasm_abi::air_render_session_free(h2), 1);
     }
+    {
+        let mut rev3_styles = styles_rev1.clone();
+        rev3_styles[0] = 3;
+        rev3_styles[126] = 1 << 20;
+        let h3 = new_session();
+        set_basic(h3, &nodes, &children, &rev3_styles);
+        assert_eq!(wasm_abi::air_render_build(h3), STATUS_OK);
+        assert_eq!(protocol_error(h3), "");
+        assert_eq!(snapshot(h3), snap0, "rev3 row builds identically");
+        assert_eq!(wasm_abi::air_render_session_free(h3), 1);
+    }
 
-    // Rev2-invalid / rev1-reserved / rev0-reserved style rows fail the build closed.
+    // Rev2-invalid / rev3-invalid / rev4 / rev1-reserved / rev0-reserved style
+    // rows fail the build closed.
     for (label, mutate) in [
         ("rev2 reserved bit", (|row: &mut [u32]| {
             row[0] = 2;
             row[126] = 1 << 20;
         }) as fn(&mut [u32])),
-        ("rev3", |row: &mut [u32]| row[0] = 3),
+        ("rev3 reserved bit", |row: &mut [u32]| {
+            row[0] = 3;
+            row[126] = 1 << 21;
+        }),
+        ("rev4", |row: &mut [u32]| row[0] = 4),
         ("rev1 word126", |row: &mut [u32]| {
             row[0] = 1;
             row[126] = 1;
