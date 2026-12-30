@@ -24,16 +24,19 @@
 //     builds in the persistent session, and a word-119 row without staged
 //     UST1 side tables keeps kernel feature 12.
 //
-// The parity suite binds the standalone abi-v5 render kernel wasm
-// (`cargo build --offline --locked --release --target wasm32-unknown-unknown
-// --features abi-v5 --manifest-path crates/audit-render-plan-kernel/Cargo.toml`
-// copied to `out/abi-v5/audit_render_plan_kernel.wasm`, or
-// `AUDIT_RENDER_ABI_V5_WASM`) behind synthetic unified-core probes
-// (`air_core_abi_version = 3`, `air_core_capabilities = 0x1ffe`), because the
-// committed core dist-v3 does not export the abi-v5 surface yet (core
-// dist-v4 is being built by M367; the end-to-end unified-core check is
-// deferred until a core profile exports abi-v5). Parity tests skip when the
-// local artifact is absent.
+// The parity suite binds the committed unified core `dist-v4`
+// (`crates/audit-core/dist-v4/audit_core.wasm`: Core ABI 4 / caps 0x7ffe,
+// 196 exports) end-to-end; that core profile aggregates the render abi-v5
+// surface (S2d 5 exports + S2e 13), so the adapter detects `s2dAvailable`
+// from the real `air_core_abi_version` / `air_core_capabilities` probes.
+// When dist-v4 is absent the suite falls back to the optional standalone
+// abi-v5 render kernel wasm (`cargo build --offline --locked --release
+// --target wasm32-unknown-unknown --features abi-v5 --manifest-path
+// crates/audit-render-plan-kernel/Cargo.toml` copied to
+// `out/abi-v5/audit_render_plan_kernel.wasm`, or `AUDIT_RENDER_ABI_V5_WASM`)
+// behind synthetic unified-core probes (`air_core_abi_version = 3`,
+// `air_core_capabilities = 0x1ffe`). Parity tests skip only when neither
+// source is available.
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -61,13 +64,18 @@ import {
 import { groupInstances } from '../../src/air-render/batch.mjs';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
+const V4_WASM_URL = new URL('../../crates/audit-core/dist-v4/audit_core.wasm', import.meta.url);
+const V4_WASM = existsSync(V4_WASM_URL) ? new Uint8Array(readFileSync(V4_WASM_URL)) : null;
 const V3_WASM = new Uint8Array(readFileSync(new URL('../../crates/audit-core/dist-v3/audit_core.wasm', import.meta.url)));
 const V2_WASM = new Uint8Array(readFileSync(new URL('../../crates/audit-core/dist-v2/audit_core.wasm', import.meta.url)));
 const ABI_V5_WASM_PATH = process.env.AUDIT_RENDER_ABI_V5_WASM
   || path.join(REPO_ROOT, 'out', 'abi-v5', 'audit_render_plan_kernel.wasm');
-const ABI_V5_SKIP = existsSync(ABI_V5_WASM_PATH)
+const S2D_SKIP = V4_WASM !== null || existsSync(ABI_V5_WASM_PATH)
   ? false
-  : `abi-v5 render kernel wasm not built at ${ABI_V5_WASM_PATH} (cargo build --offline --locked --release --target wasm32-unknown-unknown --features abi-v5 --manifest-path crates/audit-render-plan-kernel/Cargo.toml, copy to out/abi-v5/audit_render_plan_kernel.wasm)`;
+  : `no S2d-capable core wasm: committed dist-v4 missing at ${fileURLToPath(V4_WASM_URL)} and standalone abi-v5 render kernel wasm not built at ${ABI_V5_WASM_PATH} (cargo build --offline --locked --release --target wasm32-unknown-unknown --features abi-v5 --manifest-path crates/audit-render-plan-kernel/Cargo.toml, copy to out/abi-v5/audit_render_plan_kernel.wasm)`;
+const DIST_V4_SKIP = V4_WASM === null
+  ? `committed core dist-v4 wasm not found at ${fileURLToPath(V4_WASM_URL)}`
+  : false;
 
 const VP = Object.freeze({ width: 300, height: 200 });
 const F32 = Math.fround;
@@ -85,20 +93,24 @@ function instantiate(bytes) {
 const V3_CORE = instantiate(V3_WASM);
 const V2_CORE = instantiate(V2_WASM);
 
-let abiV5Core = null;
-function getAbiV5Core() {
-  if (abiV5Core === null) {
-    const core = instantiate(new Uint8Array(readFileSync(ABI_V5_WASM_PATH)));
-    abiV5Core = {
-      exports: {
-        ...core.exports,
-        air_core_abi_version: () => 3,
-        air_core_capabilities: () => 0x1ffe,
-      },
-      memory: core.memory,
-    };
+let s2dCore = null;
+function getS2dCore() {
+  if (s2dCore === null) {
+    if (V4_WASM !== null) {
+      s2dCore = instantiate(V4_WASM);
+    } else {
+      const core = instantiate(new Uint8Array(readFileSync(ABI_V5_WASM_PATH)));
+      s2dCore = {
+        exports: {
+          ...core.exports,
+          air_core_abi_version: () => 3,
+          air_core_capabilities: () => 0x1ffe,
+        },
+        memory: core.memory,
+      };
+    }
   }
-  return abiV5Core;
+  return s2dCore;
 }
 
 let nextNodeId = 1;
@@ -408,11 +420,49 @@ test('M368 S2d feature detection: partial export surfaces stay off; strides are 
 });
 
 // ---------------------------------------------------------------------------
-// 2. abi-v5 parity suite (skips when the local abi-v5 artifact is absent)
+// 1b. Committed dist-v4 binding (end-to-end unified core, no synthetic probes)
 // ---------------------------------------------------------------------------
 
-function withAbiV5Adapter(fn) {
-  const adapter = createRenderPlanCoreAdapter(getAbiV5Core());
+test('M397 S2d binding: committed dist-v4 core binds end-to-end with real probes and s2dAvailable true', { skip: DIST_V4_SKIP }, () => {
+  const v4 = instantiate(V4_WASM);
+  for (const name of RENDER_PLAN_CORE_S2D_EXPORTS) {
+    assert.equal(typeof v4.exports[name], 'function', `dist-v4 exports ${name}`);
+  }
+  const adapter = createRenderPlanCoreAdapter(v4);
+  try {
+    assert.equal(adapter.coreAbiVersion, 4);
+    assert.equal(adapter.capabilities, 0x7ffe);
+    assert.equal(adapter.abiVersion, 3);
+    assert.equal(adapter.requiredExports.length, 55);
+    assert.equal(adapter.handoffAvailable, true);
+    assert.equal(adapter.s2dAvailable, true);
+    assert.equal(adapter.s2eAvailable, true);
+    assert.ok(Object.isFrozen(adapter.describe()));
+    assert.deepEqual({ ...adapter.describe() }, {
+      schema: 'render-plan-core/1',
+      mode: 'core',
+      namespace: 'render',
+      abiVersion: 3,
+      coreAbiVersion: 4,
+      capabilities: 0x7ffe,
+      handoffAvailable: true,
+      s2dAvailable: true,
+      s2eAvailable: true,
+      requiredExportCount: 55,
+      disposed: false,
+    });
+  } finally {
+    adapter.dispose();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 2. S2d parity suite (dist-v4 end-to-end, standalone abi-v5 fallback; skips
+//    only when neither source is available)
+// ---------------------------------------------------------------------------
+
+function withS2dAdapter(fn) {
+  const adapter = createRenderPlanCoreAdapter(getS2dCore());
   try {
     return fn(adapter);
   } finally {
@@ -420,8 +470,8 @@ function withAbiV5Adapter(fn) {
   }
 }
 
-test('M368 S2d parity: IMG object-fit / object-position matrix, borders, node natural fallback, legacy quad, missing resource', { skip: ABI_V5_SKIP }, () => {
-  withAbiV5Adapter((adapter) => {
+test('M368 S2d parity: IMG object-fit / object-position matrix, borders, node natural fallback, legacy quad, missing resource', { skip: S2D_SKIP }, () => {
+  withS2dAdapter((adapter) => {
     assert.equal(adapter.s2dAvailable, true);
     const resourceMap = {
       'a.png': { page: 65536, textureRef: 65536, naturalWidth: 80, naturalHeight: 40, src: 'a.png' },
@@ -520,8 +570,8 @@ test('M368 S2d parity: IMG object-fit / object-position matrix, borders, node na
   });
 });
 
-test('M368 S2d parity: inline SVG quads, subtree suppression, no-bridge / missing-resource legacy walk', { skip: ABI_V5_SKIP }, () => {
-  withAbiV5Adapter((adapter) => {
+test('M368 S2d parity: inline SVG quads, subtree suppression, no-bridge / missing-resource legacy walk', { skip: S2D_SKIP }, () => {
+  withS2dAdapter((adapter) => {
     const svgResourceMap = {
       'svg:k1': { page: 131072, textureRef: 131072, src: 'svg:k1' },
       'svg:k2': { page: 131073, textureRef: 131073, uvRect: [0, 0, 0.5, 1], src: 'svg:k2' },
@@ -594,8 +644,8 @@ test('M368 S2d parity: inline SVG quads, subtree suppression, no-bridge / missin
   });
 });
 
-test('M368 S2d parity: background url layers (single legacy, multi reverse, mixed gradient+url, unresolved metadata-only, all-unresolved fallback)', { skip: ABI_V5_SKIP }, () => {
-  withAbiV5Adapter((adapter) => {
+test('M368 S2d parity: background url layers (single legacy, multi reverse, mixed gradient+url, unresolved metadata-only, all-unresolved fallback)', { skip: S2D_SKIP }, () => {
+  withS2dAdapter((adapter) => {
     const resourceMap = {
       'a.png': { page: 65536, textureRef: 65536, uvRect: [0, 0, 0.5, 1], src: 'a.png' },
       'b.png': { page: 65537, textureRef: 65537, uvRect: [0.5, 0, 1, 1], src: 'b.png' },
@@ -674,8 +724,8 @@ test('M368 S2d parity: background url layers (single legacy, multi reverse, mixe
   });
 });
 
-test('M368 S2d parity: legacy background-image resolved / placeholder / mixed gradient layer / pseudo', { skip: ABI_V5_SKIP }, () => {
-  withAbiV5Adapter((adapter) => {
+test('M368 S2d parity: legacy background-image resolved / placeholder / mixed gradient layer / pseudo', { skip: S2D_SKIP }, () => {
+  withS2dAdapter((adapter) => {
     const resourceMap = { 'a.png': { page: 65536, textureRef: 65536, uvRect: [0.25, 0.1, 0.75, 0.9], src: 'a.png' } };
     {
       const fixture = makeFixture([{ selector: '.card', declarations: { 'background-image': 'url("a.png")', 'background-color': 'rgb(16, 32, 48)' } }], { buildTree: () => null });
@@ -756,8 +806,8 @@ test('M368 S2d parity: legacy background-image resolved / placeholder / mixed gr
   });
 });
 
-test('M368 S2d parity: resourceMap shapes, multi-node ordering, packed instances / batches and drawPlan remap', { skip: ABI_V5_SKIP }, () => {
-  withAbiV5Adapter((adapter) => {
+test('M368 S2d parity: resourceMap shapes, multi-node ordering, packed instances / batches and drawPlan remap', { skip: S2D_SKIP }, () => {
+  withS2dAdapter((adapter) => {
     const entry = { page: 65536, textureRef: 65536, src: 'a.png' };
     function bgFixture(resourceMap) {
       const fixture = makeFixture([{ selector: '.card', declarations: { 'background-image': 'url("a.png")' } }], { buildTree: () => null });
@@ -819,8 +869,8 @@ test('M368 S2d parity: resourceMap shapes, multi-node ordering, packed instances
   });
 });
 
-test('M368 S2d resource absence fail-closed: stale rows cleared across builds; word 119 without UST1 keeps feature 12', { skip: ABI_V5_SKIP }, () => {
-  withAbiV5Adapter((adapter) => {
+test('M368 S2d resource absence fail-closed: stale rows cleared across builds; word 119 without UST1 keeps feature 12', { skip: S2D_SKIP }, () => {
+  withS2dAdapter((adapter) => {
     const fixture = makeFixture([{ selector: '.card', declarations: { 'background-image': 'url("a.png")' } }], { buildTree: () => null });
     const withResource = adapter.buildPlan({
       ...fixture.input,
