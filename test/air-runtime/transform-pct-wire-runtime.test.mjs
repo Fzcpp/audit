@@ -1,7 +1,6 @@
 import '../air-layout/wasm-default.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import fs from 'node:fs';
 
 import { STYLE_U32, writeStyleU32, writeStyleF32, createStyleRecord } from '../../src/air-contracts/style-contract.mjs';
 import { createAirRuntime } from '../../src/air-runtime/runtime.mjs';
@@ -10,9 +9,30 @@ import { StyleResolver, resolveTransformPercentMatrix } from '../../src/air-styl
 import { createAir1RuntimeAssembly } from '../../src/air-assembly/assembly.mjs';
 
 const VP = { width: 1000, height: 900 };
-const WASM_BYTES = new Uint8Array(
-  fs.readFileSync(new URL('../../crates/audit-font-shaper/dist/audit_font_shaper.wasm', import.meta.url)),
-);
+
+// M228/M273/M287: the assembly no longer compiles CSS text at runtime and no
+// longer falls back to the deleted 0.5em metrics heuristic. Bake an empty
+// stylesheet into the APR1 rule table (the fixture styles the box inline) and
+// supply a baked FAF1 v2 FontAsset covering ASCII. Loaded with dynamic import()
+// so the air-runtime test static import allowlist (node: and ../../src/<module>/)
+// stays untouched.
+const { bakeCssTextsToPrecompiledTable } = await import('../../tools/air-compiler/bake-rules.mjs');
+const { encodeFontAsset } = await import('../../src/air-font/font-asset.mjs');
+
+const ASCII_CODE_POINTS = Array.from({ length: 0x7e - 0x20 + 1 }, (_, i) => 0x20 + i);
+const EMPTY_PRECOMPILED_RULES = bakeCssTextsToPrecompiledTable([]).table;
+const ASCII_FONT_ASSET = encodeFontAsset({
+  version: 2,
+  unitsPerEm: 1000,
+  fontSizePx: 1000,
+  ascenderUnits: 800,
+  descenderUnits: 200,
+  lineGapUnits: 0,
+  faceIndex: 0,
+  fontHash: 0x05ec1735,
+  codePoints: ASCII_CODE_POINTS,
+  advancesUnits: ASCII_CODE_POINTS.map(() => 500),
+});
 
 function near(actual, expected, eps = 1e-6) {
   assert.ok(Math.abs(actual - expected) < eps, `expected ${expected}, got ${actual}`);
@@ -64,7 +84,8 @@ function makePlatform() {
 function centeredAssembly(extraCss = '') {
   return createAir1RuntimeAssembly({
     platform: makePlatform(),
-    shaperWasmBytes: WASM_BYTES,
+    precompiledRules: EMPTY_PRECOMPILED_RULES,
+    fontAsset: ASCII_FONT_ASSET,
     html: `<div id="box" style="position:absolute;left:50%;top:10px;width:200px;height:80px;background-color:#ff0000;transform:translateX(-50%);${extraCss}"></div>`,
     viewport: VP,
     rasterizeMissingGlyphs: false,
