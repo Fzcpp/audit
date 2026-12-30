@@ -128,6 +128,13 @@
  */
 
 import { STYLE_U32, UNIT, readStyleF32, readStyleU32 } from '../air-contracts/style-contract.mjs';
+import {
+  STYLE_RECORD_V2_STRIDE_WORDS,
+  STYLE_V2_KIND,
+  STYLE_V2_UNIT,
+  STYLE_V2_WORD,
+} from '../air-contracts/style-record-v2.mjs';
+import { STYLE_V2_PAINT_WORD } from '../air-style/style-record-v2-emit.mjs';
 import { matchSelector } from '../air-style/selector.mjs';
 import { matchesMedia } from '../air-style/resolver.mjs';
 import {
@@ -2482,13 +2489,73 @@ export function parseOpacityValue(v) {
   return Number.isFinite(n) ? clamp01(n) : null;
 }
 
+// M466: StyleRecord v2 (128-word rows from the kernel-style resolver
+// `resolveNode` / `resolvePseudo` / `getStyleRecordV2`) is never a v1 80-word
+// record: v1 slot reads on a v2 row land on unrelated words. Accept every v2
+// row shape the contract emits (Uint32Array, ArrayBuffer, non-f32 views and
+// `{ buffer, f32, u32 }` wrappers whose u32 holds >= 128 words) and keep the
+// v1 slot readers strictly on 80-word records.
+function styleRecordV2WordsOf(value) {
+  if (!value || typeof value !== 'object') return null;
+  try {
+    if (value instanceof Uint32Array) {
+      return value.length >= STYLE_RECORD_V2_STRIDE_WORDS
+        ? value.subarray(0, STYLE_RECORD_V2_STRIDE_WORDS)
+        : null;
+    }
+    if (value.u32 && typeof value.u32.length === 'number') {
+      return value.u32.length >= STYLE_RECORD_V2_STRIDE_WORDS ? value.u32 : null;
+    }
+    if (value instanceof ArrayBuffer) {
+      return value.byteLength >= STYLE_RECORD_V2_STRIDE_WORDS * 4
+        ? new Uint32Array(value, 0, STYLE_RECORD_V2_STRIDE_WORDS)
+        : null;
+    }
+    if (ArrayBuffer.isView(value) && !(value instanceof Float32Array)) {
+      return value.byteLength >= STYLE_RECORD_V2_STRIDE_WORDS * 4
+        ? new Uint32Array(value.buffer, value.byteOffset, STYLE_RECORD_V2_STRIDE_WORDS)
+        : null;
+    }
+  } catch (_v2WordsError) {
+    return null;
+  }
+  return null;
+}
+
+const V2_F32_SCRATCH = new Float32Array(1);
+const V2_U32_SCRATCH = new Uint32Array(V2_F32_SCRATCH.buffer);
+function readV2F32Word(words, index) {
+  V2_U32_SCRATCH[0] = words[index] >>> 0;
+  const value = V2_F32_SCRATCH[0];
+  return Number.isFinite(value) ? (value === 0 ? 0 : value) : NaN;
+}
+
+export function isStyleRecordV2(v) {
+  return styleRecordV2WordsOf(v) !== null;
+}
+
 export function isStyleRecord(v) {
-  return Boolean(v) && typeof v === 'object'
-    && v.buffer instanceof ArrayBuffer
+  if (!v || typeof v !== 'object') return false;
+  if (styleRecordV2WordsOf(v) !== null) return false;
+  return v.buffer instanceof ArrayBuffer
     && Boolean(v.f32) && Boolean(v.u32);
 }
 
 export function formatRecordColor(rec) {
+  const words = styleRecordV2WordsOf(rec);
+  if (words) {
+    const chan = (word) => {
+      const v = readV2F32Word(words, word);
+      return Number.isFinite(v) ? Math.round(clamp01(v) * 255) : 0;
+    };
+    const r = chan(STYLE_V2_PAINT_WORD.COLOR_R);
+    const g = chan(STYLE_V2_PAINT_WORD.COLOR_G);
+    const b = chan(STYLE_V2_PAINT_WORD.COLOR_B);
+    let a = readV2F32Word(words, STYLE_V2_PAINT_WORD.COLOR_A);
+    a = Number.isFinite(a) ? clamp01(a) : 1;
+    if (a >= 0.9995) return `rgb(${r}, ${g}, ${b})`;
+    return `rgba(${r}, ${g}, ${b}, ${fmtNum(a)})`;
+  }
   const chan = (slot) => {
     const v = readStyleF32(rec, slot);
     return Number.isFinite(v) ? Math.round(clamp01(v) * 255) : 0;
@@ -2500,6 +2567,15 @@ export function formatRecordColor(rec) {
   a = Number.isFinite(a) ? clamp01(a) : 1;
   if (a >= 0.9995) return `rgb(${r}, ${g}, ${b})`;
   return `rgba(${r}, ${g}, ${b}, ${fmtNum(a)})`;
+}
+
+// ES2018-safe Map -> plain object copy (M466).
+function mapToPlainObject(map) {
+  const out = {};
+  map.forEach((value, key) => {
+    out[key] = value;
+  });
+  return out;
 }
 
 export const CUSTOM_PROP_NAME_RE = /^--[A-Za-z0-9_-]+$/;
@@ -2668,14 +2744,22 @@ export function resolvedCustomScopeFor(node, resolveStyle) {
 
 export function normalizeResolved(raw) {
   if (raw === null || raw === undefined) return null;
-  if (isStyleRecord(raw)) {
+  const v2Words = styleRecordV2WordsOf(raw);
+  if (v2Words || isStyleRecord(raw)) {
     const out = { color: formatRecordColor(raw) };
-    const op = readStyleF32(raw, STYLE_U32.OPACITY);
+    let op;
+    if (v2Words) {
+      op = (v2Words[STYLE_V2_WORD.OPACITY_KIND] >>> 0) === STYLE_V2_KIND.scalar.value
+        ? readV2F32Word(v2Words, STYLE_V2_WORD.OPACITY_VALUE)
+        : 1;
+    } else {
+      op = readStyleF32(raw, STYLE_U32.OPACITY);
+    }
     out.opacity = fmtNum(clamp01(Number.isFinite(op) ? op : 1));
     out[RECORD_NORMALIZED] = true;
     return out;
   }
-  const source = raw instanceof Map ? Object.fromEntries(raw) : raw;
+  const source = raw instanceof Map ? mapToPlainObject(raw) : raw;
   if (!source || typeof source !== 'object') return null;
   const out = {};
   for (let pi = 0; pi < PRESENTATION_PLUS_EXTRA_PROPS.length; pi += 1) {
@@ -2957,7 +3041,7 @@ export function resolveStyleFor(node, resolveStyle, knownInlineDecls) {
       // entries map to assembly nodes whose rawCustom holds tokens).
       const scope = new Map();
       for (const [k, v] of entry.rawCustom) scope.set(String(k), String(v ?? ''));
-      merged[CUSTOM_PROPS] = Object.fromEntries(scope);
+      merged[CUSTOM_PROPS] = mapToPlainObject(scope);
     }
     if (direct !== null) {
       if (!merged) merged = {};
@@ -3367,6 +3451,11 @@ function recordLengthPxFromUnit(unit, value, rootFontSize) {
 }
 
 export function recordLengthPx(record, unitSlot, rootFontSize) {
+  if (styleRecordV2WordsOf(record) !== null) {
+    // M466: v2 rows address lengths by named word pairs; a v1 slot index has
+    // no v2 meaning, so fail soft instead of reading unrelated words.
+    return null;
+  }
   let unit;
   let value;
   try {
@@ -3376,12 +3465,48 @@ export function recordLengthPx(record, unitSlot, rootFontSize) {
   return recordLengthPxFromUnit(unit, value, rootFontSize);
 }
 
+// M466: v2 length unit tags (STYLE_V2_UNIT) -> legacy v1 UNIT codes so the
+// shared recordLengthPxFromUnit and kernel channel logic keep one unit space.
+// autoNone (unset) and autoKeyword both behave like the v1 AUTO default for
+// width (skip the channel); unknown tags stay out of range and report
+// unconvertible like an unknown v1 unit.
+function legacyUnitFromV2Unit(unit) {
+  switch (unit >>> 0) {
+    case STYLE_V2_UNIT.autoNone: return UNIT.AUTO;
+    case STYLE_V2_UNIT.px: return UNIT.PX;
+    case STYLE_V2_UNIT.percent: return UNIT.PCT;
+    case STYLE_V2_UNIT.em: return UNIT.EM;
+    case STYLE_V2_UNIT.rem: return UNIT.REM;
+    case STYLE_V2_UNIT.vw: return UNIT.VW;
+    case STYLE_V2_UNIT.vh: return UNIT.VH;
+    case STYLE_V2_UNIT.autoKeyword: return UNIT.AUTO;
+    default: return unit >>> 0;
+  }
+}
+
+function widthUnitValueOf(record) {
+  const words = styleRecordV2WordsOf(record);
+  if (words) {
+    return {
+      unit: legacyUnitFromV2Unit(words[STYLE_V2_WORD.WIDTH_UNIT]),
+      value: readV2F32Word(words, STYLE_V2_WORD.WIDTH_VALUE),
+    };
+  }
+  let unit;
+  let value;
+  try {
+    unit = readStyleU32(record, STYLE_U32.WIDTH_U);
+    value = readStyleF32(record, STYLE_U32.WIDTH_U + 1);
+  } catch { return null; }
+  return { unit, value };
+}
+
 export function cssWidthFromRaw(raw, rootFontSize) {
-  if (isStyleRecord(raw)) {
-    let unit = null;
-    try { unit = readStyleU32(raw, STYLE_U32.WIDTH_U); } catch { return null; }
-    if (unit === UNIT.AUTO || unit === UNIT.NONE) return null;
-    const px = recordLengthPx(raw, STYLE_U32.WIDTH_U, rootFontSize);
+  if (styleRecordV2WordsOf(raw) !== null || isStyleRecord(raw)) {
+    const width = widthUnitValueOf(raw);
+    if (!width) return null;
+    if (width.unit === UNIT.AUTO || width.unit === UNIT.NONE) return null;
+    const px = recordLengthPxFromUnit(width.unit, width.value, rootFontSize);
     return px !== null
       ? { kind: 'px', value: px }
       : { kind: 'unconvertible', value: null };
@@ -3430,13 +3555,9 @@ function evaluateCssWidthChannel(channel, rootFontSize) {
 }
 
 function cssWidthRecordChannel(record) {
-  let unit;
-  let value;
-  try {
-    unit = readStyleU32(record, STYLE_U32.WIDTH_U);
-    value = readStyleF32(record, STYLE_U32.WIDTH_U + 1);
-  } catch { return null; }
-  return { kind: 'record', unit, value };
+  const width = widthUnitValueOf(record);
+  if (!width) return null;
+  return { kind: 'record', unit: width.unit, value: width.value };
 }
 
 function pushRawWidthChannels(channels, raw) {
@@ -3462,7 +3583,7 @@ export function svgCssWidthPxOf(node, options = {}) {
     try {
       if (typeof resolveStyle === 'function') {
         raw = resolveStyle(node);
-        if (isStyleRecord(raw)) {
+        if (isStyleRecord(raw) || isStyleRecordV2(raw)) {
           const ch = cssWidthRecordChannel(raw);
           if (ch) channels.push(ch);
         } else if (raw && typeof raw === 'object') {
@@ -3482,7 +3603,7 @@ export function svgCssWidthPxOf(node, options = {}) {
               channels.push({ kind: 'string', value: v });
             }
           }
-        } else if (isStyleRecord(raw)) {
+        } else if (isStyleRecord(raw) || isStyleRecordV2(raw)) {
           const ch = cssWidthRecordChannel(raw);
           if (ch) channels.push(ch);
         } else if (raw && typeof raw === 'object') {
@@ -3490,7 +3611,7 @@ export function svgCssWidthPxOf(node, options = {}) {
         }
       } else if (typeof resolveStyle.get === 'function') {
         raw = resolveStyle.get(node);
-        if (isStyleRecord(raw)) {
+        if (isStyleRecord(raw) || isStyleRecordV2(raw)) {
           const ch = cssWidthRecordChannel(raw);
           if (ch) channels.push(ch);
         }

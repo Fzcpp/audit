@@ -62,6 +62,9 @@ import {
   readStyleU32,
 } from '../air-contracts/style-contract.mjs';
 import {
+  STYLE_RECORD_V2_SCHEMA_REV_V1,
+  STYLE_RECORD_V2_SCHEMA_REV_V2,
+  STYLE_RECORD_V2_SCHEMA_REV_V3,
   STYLE_RECORD_V2_STRIDE_WORDS,
   STYLE_V2_KIND,
   STYLE_V2_REV1_DISPLAY_OVERRIDE,
@@ -247,6 +250,8 @@ const INHERITED_RAW_STYLE_PROPS = [
 
 function isStyleRecordShape(value) {
   if (!value || typeof value !== 'object') return false;
+  // M466: a 128-word StyleRecord v2 row is never a v1 80-word record.
+  if (isStyleRecordV2Shape(value)) return false;
   if (value instanceof ArrayBuffer || ArrayBuffer.isView(value)) return true;
   if (value.f32 && value.u32 && typeof value.f32.length === 'number' && typeof value.u32.length === 'number') {
     return true;
@@ -299,22 +304,27 @@ function readV2F32Word(words, index) {
 // are inline unless the author declares display). Never writes word 0 (schema
 // rev): word 1 carries the layout display and rev1 word 120 the displayOverride
 // (both must agree; rev0 rows stay rev0 and only rewrite word 1 when it is
-// unset/block, keeping words 120..127 zero). Returns the input unchanged when
-// the row already resolves to inline or cannot be rewritten safely.
+// unset/block, keeping words 120..127 zero). Rev2/rev3 rows keep the rev1
+// payload at words 120..125 and carry extras at 126/127, so they rewrite word
+// 1 + word 120 exactly like rev1. Returns the input unchanged when the row
+// already resolves to inline or cannot be rewritten safely.
 function cloneStyleRecordV2WithInlineDisplay(value) {
   const words = styleRecordV2WordsOf(value);
   if (!words) return value;
   const rev = words[STYLE_V2_WORD.SCHEMA_REV] >>> 0;
   const inlineCode = STYLE_V2_REV1_DISPLAY_OVERRIDE.inline;
+  const hasRev1Override = rev === STYLE_RECORD_V2_SCHEMA_REV_V1
+    || rev === STYLE_RECORD_V2_SCHEMA_REV_V2
+    || rev === STYLE_RECORD_V2_SCHEMA_REV_V3;
   if ((words[STYLE_V2_WORD.DISPLAY] >>> 0) === inlineCode
-    && (rev !== 1 || (words[STYLE_V2_REV1_WORD.DISPLAY_OVERRIDE] >>> 0) === inlineCode)) {
+    && (!hasRev1Override || (words[STYLE_V2_REV1_WORD.DISPLAY_OVERRIDE] >>> 0) === inlineCode)) {
     return value;
   }
   try {
     const copy = new Uint32Array(words.length);
     copy.set(words);
     copy[STYLE_V2_WORD.DISPLAY] = inlineCode;
-    if (rev === 1) {
+    if (hasRev1Override) {
       copy[STYLE_V2_REV1_WORD.DISPLAY_OVERRIDE] = inlineCode;
     } else if (rev === 0) {
       // Rev0 rows require words 120..127 zero; only the layout display word
@@ -397,6 +407,49 @@ function pseudoDeclaredDisplay(resolver, node, name) {
   return null;
 }
 
+// M466: read the inheritable color / font-size / font-weight of a resolver
+// record. 128-word StyleRecord v2 rows carry color (paint words 93..96) and
+// font-weight (word 106) as f32 payloads and font-size in the scalar slot
+// (kind 75 / value 76); 80-word v1 rows keep the legacy slots. Returns null
+// for any other shape.
+function recordInheritedStyleFields(record) {
+  if (!record || typeof record !== 'object') return null;
+  if (isStyleRecordV2Shape(record)) {
+    const words = styleRecordV2WordsOf(record);
+    if (!words) return null;
+    const fields = {};
+    const r = readV2F32Word(words, STYLE_V2_PAINT_WORD.COLOR_R);
+    const g = readV2F32Word(words, STYLE_V2_PAINT_WORD.COLOR_G);
+    const b = readV2F32Word(words, STYLE_V2_PAINT_WORD.COLOR_B);
+    const a = readV2F32Word(words, STYLE_V2_PAINT_WORD.COLOR_A);
+    if (Number.isFinite(r) && Number.isFinite(g) && Number.isFinite(b) && Number.isFinite(a)) {
+      fields.color = [r, g, b, a];
+    }
+    if ((words[STYLE_V2_WORD.FONT_SIZE_KIND] >>> 0) === STYLE_V2_KIND.scalar.value) {
+      const fontSize = readV2F32Word(words, STYLE_V2_WORD.FONT_SIZE_VALUE);
+      if (Number.isFinite(fontSize) && fontSize > 0) fields.fontSize = fontSize;
+    }
+    const fontWeight = readV2F32Word(words, STYLE_V2_PAINT_WORD.FONT_WEIGHT);
+    if (Number.isFinite(fontWeight) && fontWeight > 0) fields.fontWeight = fontWeight;
+    return fields;
+  }
+  if (!isStyleRecordShape(record)) return null;
+  try {
+    return {
+      color: [
+        readStyleF32(record, STYLE_U32.COLOR_R),
+        readStyleF32(record, STYLE_U32.COLOR_G),
+        readStyleF32(record, STYLE_U32.COLOR_B),
+        readStyleF32(record, STYLE_U32.COLOR_A),
+      ],
+      fontSize: readStyleF32(record, STYLE_U32.FONT_SIZE),
+      fontWeight: readStyleF32(record, STYLE_U32.FONT_WEIGHT),
+    };
+  } catch (_recordReadError) {
+    return null;
+  }
+}
+
 // Build the inheritable plain-style fields of the originating element so pseudo styles returned as
 // plain objects (custom hooks / custom resolvers) inherit color, typography and text properties
 // instead of falling back to black 16px paint defaults.
@@ -416,34 +469,11 @@ function originInheritedStyle(resolver, node, options) {
   }
   if (record && typeof record === 'object') {
     try {
-      if (isStyleRecordV2Shape(record)) {
-        // M347: a 128-word v2 row from a kernel-style resolver is not a v1
-        // record; read the v2 color/font words instead of v1 slots.
-        const words = styleRecordV2WordsOf(record);
-        if (words) {
-          const r = readV2F32Word(words, STYLE_V2_PAINT_WORD.COLOR_R);
-          const g = readV2F32Word(words, STYLE_V2_PAINT_WORD.COLOR_G);
-          const b = readV2F32Word(words, STYLE_V2_PAINT_WORD.COLOR_B);
-          const a = readV2F32Word(words, STYLE_V2_PAINT_WORD.COLOR_A);
-          if (Number.isFinite(r) && Number.isFinite(g) && Number.isFinite(b) && Number.isFinite(a)) {
-            base.color = [r, g, b, a];
-          }
-          if ((words[STYLE_V2_WORD.FONT_SIZE_KIND] >>> 0) === STYLE_V2_KIND.scalar.value) {
-            const fontSize = readV2F32Word(words, STYLE_V2_WORD.FONT_SIZE_VALUE);
-            if (Number.isFinite(fontSize) && fontSize > 0) base.fontSize = fontSize;
-          }
-          const fontWeight = readV2F32Word(words, STYLE_V2_PAINT_WORD.FONT_WEIGHT);
-          if (Number.isFinite(fontWeight) && fontWeight > 0) base.fontWeight = fontWeight;
-        }
-      } else {
-        base.color = [
-          readStyleF32(record, STYLE_U32.COLOR_R),
-          readStyleF32(record, STYLE_U32.COLOR_G),
-          readStyleF32(record, STYLE_U32.COLOR_B),
-          readStyleF32(record, STYLE_U32.COLOR_A),
-        ];
-        base.fontSize = readStyleF32(record, STYLE_U32.FONT_SIZE);
-        base.fontWeight = readStyleF32(record, STYLE_U32.FONT_WEIGHT);
+      const fields = recordInheritedStyleFields(record);
+      if (fields) {
+        if (fields.color !== undefined) base.color = fields.color;
+        if (fields.fontSize !== undefined) base.fontSize = fields.fontSize;
+        if (fields.fontWeight !== undefined) base.fontWeight = fields.fontWeight;
       }
     } catch (_recordReadError) {
       // Non-contract record: rely on resolver entry fields below.
