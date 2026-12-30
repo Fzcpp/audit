@@ -27,9 +27,10 @@
  * Supported surface (all from kernel rows / decoded UST1 side tables):
  *   resolveTree, resolveDirty, resolveNode, resolvePseudo, expandDirty,
  *   getStyleRecordV2, getStyleRecordV2Error, getStyleRecordV2SideTables,
- *   getRootFontSize, getTextOverflow, getVerticalAlign (numeric values only:
- *   the kernel encodes numeric `vertical-align` in rev1 words 122/123 and
- *   emits no keyword channel, so keyword `vertical-align` reads as undefined),
+ *   getRootFontSize, getTextOverflow, getVerticalAlign (numeric values from
+ *   rev1 words 122/123; keyword values from word 85, which the M272 kernel
+ *   gap closure fills with `STYLE_V2_ENUM.verticalAlign` codes and which
+ *   leaves the rev1 numeric words unset),
  *   getFlexBasis, getTableStyle, getPseudoRules, getContentInfo (kernel
  *   SCT1 rows only), getPseudoContent (kernel SCT1 rows with JS delegate
  *   fallback), invalidate, invalidateAll, invalidatePseudoState,

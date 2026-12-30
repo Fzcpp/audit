@@ -82,6 +82,7 @@ import {
   loadWasmBytes,
 } from '../air-style-kernel/wasm.mjs';
 import { doc, el, textNode } from '../air-style/helpers.mjs';
+import { applyGapWords } from '../air-style-kernel/gap-oracle.mjs';
 
 const BRIDGE_SOURCE_PATH = fileURLToPath(
   new URL('../../src/air-kernel-bridge/style-kernel-bridge.mjs', import.meta.url),
@@ -175,6 +176,18 @@ function expectedFromJs(rulesBytes, failClosed = new Set()) {
       context,
     });
     assert.ok(words instanceof Uint32Array, 'JS emitter must return a 128-word record');
+    // M272: the kernel fills the StyleRecord v2 gap words (order 65/66,
+    // align-content 70, aspect-ratio 73/74, vertical-align keyword 85) from
+    // its computed effective declarations while the JS emitter leaves them
+    // unset; overlay the JS layout-bridge gap oracle (gap-oracle.mjs) derived
+    // from the JS resolver effective map, matching the kernel parity suite.
+    const sideEntry = typeof resolver._lookupSideEntry === 'function'
+      ? resolver._lookupSideEntry(node)
+      : null;
+    const effective = sideEntry && sideEntry.effective && typeof sideEntry.effective.get === 'function'
+      ? sideEntry.effective
+      : null;
+    applyGapWords(words, effective);
     records.set(node, words);
   }
   return { root, indexed, records, failClosedJs, tables: context.tables };
@@ -834,6 +847,19 @@ test('M67 corpus parity: 128-word records, typed row errors, UST1 side tables an
   assert.equal(card[STYLE_V2_WORD.WIDTH_VALUE], 0x43700000);
   assert.equal(card[STYLE_V2_WORD.Z_INDEX_KIND], 1);
   assert.equal(card[STYLE_V2_WORD.Z_INDEX_VALUE], 5);
+  // M272 gap word: keyword vertical-align fills word 85 (2 = middle) while the
+  // rev1 numeric words 122/123 stay unset; numeric vertical-align keeps the
+  // reverse split.
+  const valignKeywordIdx = byIndex.get('<div.rv1-valign-keyword>');
+  assert.ok(valignKeywordIdx !== undefined);
+  assert.equal(
+    run.records[valignKeywordIdx][STYLE_V2_WORD.VERTICAL_ALIGN],
+    2,
+    'keyword vertical-align word 85 = middle',
+  );
+  const valignPxIdx = byIndex.get('<div.rv1-valign-px>');
+  assert.ok(valignPxIdx !== undefined);
+  assert.equal(run.records[valignPxIdx][STYLE_V2_WORD.VERTICAL_ALIGN], 0, 'numeric vertical-align stays off word 85');
   const cardDecoded = decodeStyleRecordV2Fields(card, run.sideTables);
   assert.deepEqual(cardDecoded.paint.color, [
     Math.fround(17 / 255),
@@ -1331,6 +1357,23 @@ test('M67 rev1 corpus parity: schemaRev 1 tree matches the JS rev1 records, side
       `rev1 decoded view mismatch for ${describeNode(node)}`,
     );
   }
+  // M272 gap words hold in rev0 and rev1 trees; numeric vertical-align keeps
+  // the rev1 words 122/123 payload while keyword vertical-align fills word 85.
+  const valignByClass = new Map(expected.indexed.map(({ node, index }) => [String(node.className || ''), index]));
+  const kwIdx = valignByClass.get('rv1-valign-keyword');
+  const pxIdx = valignByClass.get('rv1-valign-px');
+  assert.ok(kwIdx !== undefined && pxIdx !== undefined);
+  assert.equal(run.records[kwIdx][STYLE_V2_WORD.VERTICAL_ALIGN], 2, 'rev1 keyword vertical-align word 85 = middle');
+  assert.equal(run.records[kwIdx][STYLE_V2_REV1_WORD.VERTICAL_ALIGN_UNIT], 0, 'rev1 keyword vertical-align unit unset');
+  assert.equal(run.records[kwIdx][STYLE_V2_REV1_WORD.VERTICAL_ALIGN_VALUE], 0, 'rev1 keyword vertical-align value unset');
+  assert.equal(run.records[pxIdx][STYLE_V2_WORD.VERTICAL_ALIGN], 0, 'rev1 numeric vertical-align stays off word 85');
+  assert.equal(run.records[pxIdx][STYLE_V2_REV1_WORD.VERTICAL_ALIGN_UNIT], 1, 'rev1 numeric vertical-align px unit');
+  assert.equal(run.records[pxIdx][STYLE_V2_REV1_WORD.VERTICAL_ALIGN_VALUE], 0x40000000, 'rev1 numeric vertical-align 2px value');
+  assert.deepEqual(
+    Array.from(rev0Run.records[kwIdx]),
+    Array.from(run.records[kwIdx].map((word, wordIndex) => (wordIndex === 0 ? 0 : wordIndex >= 120 ? 0 : word))),
+    'M272 gap words are identical across rev0 and rev1 records',
+  );
 });
 
 test('M67 parity assertions have teeth: a single mutated word or rule change is detected', () => {
