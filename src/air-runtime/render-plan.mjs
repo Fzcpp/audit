@@ -583,46 +583,16 @@ import {
 import {
   STYLE_RECORD_V2_SCHEMA_REV_V1,
   STYLE_RECORD_V2_STRIDE_WORDS,
-  STYLE_V2_ENUM,
   STYLE_V2_KIND,
   STYLE_V2_REV0_RESERVED_WORDS,
   STYLE_V2_REV1_DISPLAY_OVERRIDE,
   STYLE_V2_REV1_TEXT_OVERFLOW,
-  STYLE_V2_REV1_TRANSFORM_PCT,
   STYLE_V2_UNIT,
   STYLE_V2_WORD,
   decodeStyleRecordV2Strict,
 } from '../air-contracts/style-record-v2.mjs';
-import {
-  SIDE_TABLE_REF_WORD,
-  SIDE_V2_ANIMATION_DIRECTION,
-  SIDE_V2_ANIMATION_ENTRY_KIND,
-  SIDE_V2_ANGLE_UNIT,
-  SIDE_V2_AXIS_KIND,
-  SIDE_V2_BG_LAYER_KIND,
-  SIDE_V2_CLIP_KIND,
-  SIDE_V2_CLIP_RADIUS_KEYWORD,
-  SIDE_V2_EASING_KEYWORD,
-  SIDE_V2_EASING_KIND,
-  SIDE_V2_FILL_MODE,
-  SIDE_V2_FILTER_KIND,
-  SIDE_V2_FILL_RULE,
-  SIDE_V2_FONT_STYLE,
-  SIDE_V2_FONT_VARIANT_NUMERIC_BITS,
-  SIDE_V2_GRADIENT_KIND,
-  SIDE_V2_GRADIENT_SHAPE,
-  SIDE_V2_GRADIENT_SIZE,
-  SIDE_V2_ITERATION_KIND,
-  SIDE_V2_OBJECT_FIT,
-  SIDE_V2_OVERFLOW_WRAP,
-  SIDE_V2_PLAY_STATE,
-  SIDE_V2_POSITION_KEYWORD,
-  SIDE_V2_SHADOW_TARGET,
-  SIDE_V2_STEPS_POSITION,
-  SIDE_V2_UNIT,
-  SIDE_V2_WORD_BREAK,
-} from '../air-contracts/style-side-tables-core.mjs';
-import { STYLE_V2_PAINT_WORD, getStyleRecordV2Interner } from '../air-style/style-record-v2-emit.mjs';
+import { SIDE_TABLE_REF_WORD } from '../air-contracts/style-side-tables-core.mjs';
+import { STYLE_V2_PAINT_WORD } from '../air-style/style-record-v2-emit.mjs';
 import {
   createAnimTransitionRegistry,
   decodeRowOverrides,
@@ -641,7 +611,6 @@ import {
   writeInstance,
 } from '../air-contracts/instance-layout.mjs';
 import { ClipShapeTableBuilder } from '../air-render/batch.mjs';
-import { parseFontFamilyList as parseCssFontFamilyList } from '../air-font-stack/index.mjs';
 import { SVG_NS } from '../air-vnode/helpers.mjs';
 import {
   OVERFLOW_WRAP_KEYWORDS,
@@ -655,7 +624,6 @@ import {
   parseLength,
   parseShadowList,
   parseTransitionShorthand,
-  resolveClipPath,
   resolveLength,
   sampleAnimationProgress,
   serializeAnimationShorthand,
@@ -670,6 +638,63 @@ import {
 import { buildFilterState } from '../air-composite/filters.mjs';
 import { classifyLayerBlendMode, LINEAR_BLEND_MODES } from '../air-composite/group-layer.mjs';
 import { RenderContractError } from '../air-contracts/scene-validate.mjs';
+import {
+  LEGACY_DISPLAY_NAME_BY_CODE,
+  LEGACY_OVERFLOW_NAME_BY_CODE,
+  LEGACY_TEXT_ALIGN_CODE_BY_NAME,
+  LEGACY_WHITE_SPACE_CODE_BY_NAME,
+  OBJECT_FIT,
+  V2_DISPLAY_KEYWORD_SET,
+  V2_DISPLAY_NAME,
+  V2_OVERFLOW_NAME,
+  V2_TEXT_ALIGN_NAME,
+  V2_WHITE_SPACE_NAME,
+  StyleRecordV2NormalizeError,
+  attachStyleV2Meta,
+  backdropBlurFromFilterChain,
+  clamp01,
+  clipPathFromV2Row,
+  copyStyleV2Meta,
+  finiteOr,
+  formatFontFamilyList,
+  isStyleRecordV2Row,
+  isStyleRecordV2Words,
+  legacyBackgroundLayersFromV2Row,
+  legacyGradientFromV2Row,
+  meaningfulFontVariantNumeric,
+  normalizeColor4,
+  normalizeFontWeight,
+  normalizeObjectFit,
+  normalizeStyleRecordV2Only,
+  normalizeStyleV2Context,
+  parseFontFamilyList,
+  parseFontFamilyName,
+  readV2F32,
+  styleV2MetaOf,
+  v2AnimationStyleFromRow,
+  v2ClipPathsAgree,
+  v2FilterChainFromRow,
+  v2ImagesRowDecoded,
+  v2InternerValue,
+  v2NumberClose,
+  v2Rev1TransformPctFlagsFromRow,
+  v2RowState,
+  v2ShadowLayerSplit,
+  v2TextExtrasRowDecoded,
+  v2TransformCanonical,
+  v2TransformIsIdentity,
+  v2TransformOriginFromRow,
+  v2TransformRecordFromRow,
+} from './style-record-v2-normalize.mjs';
+
+export {
+  OBJECT_FIT,
+  backdropBlurFromFilterChain,
+  formatFontFamilyList,
+  normalizeColor4,
+  parseFontFamilyList,
+  parseFontFamilyName,
+};
 
 // M1474: CSS `mix-blend-mode` / `isolation` group isolation. The accepted
 // keyword set is the 15 CSS Compositing and Blending Level 1 blend keywords
@@ -981,29 +1006,6 @@ const BORDER_STYLE_BY_NAME = Object.freeze({
   dotted: BORDER_STYLE.DOTTED,
 });
 
-export const OBJECT_FIT = Object.freeze({
-  FILL: 'fill',
-  CONTAIN: 'contain',
-  COVER: 'cover',
-  NONE: 'none',
-  SCALE_DOWN: 'scale-down',
-});
-
-const OBJECT_FIT_BY_NAME = Object.freeze({
-  fill: OBJECT_FIT.FILL,
-  contain: OBJECT_FIT.CONTAIN,
-  cover: OBJECT_FIT.COVER,
-  none: OBJECT_FIT.NONE,
-  'scale-down': OBJECT_FIT.SCALE_DOWN,
-  scaledown: OBJECT_FIT.SCALE_DOWN,
-});
-
-function normalizeObjectFit(value) {
-  if (typeof value !== 'string') return null;
-  const key = value.trim().toLowerCase();
-  return Object.prototype.hasOwnProperty.call(OBJECT_FIT_BY_NAME, key) ? OBJECT_FIT_BY_NAME[key] : null;
-}
-
 const WHITE_SPACE_KEYWORD_SET = new Set(WHITE_SPACE_KEYWORDS);
 const WORD_BREAK_KEYWORD_SET = new Set(WORD_BREAK_KEYWORDS);
 const OVERFLOW_WRAP_KEYWORD_SET = new Set(OVERFLOW_WRAP_KEYWORDS);
@@ -1041,17 +1043,6 @@ function normalizeBoxTypographyFields(raw) {
   };
 }
 
-function finiteOr(value, fallback) {
-  return typeof value === 'number' && Number.isFinite(value) ? value : fallback;
-}
-
-function clamp01(value) {
-  if (!(typeof value === 'number') || Number.isNaN(value)) return 0;
-  if (value < 0) return 0;
-  if (value > 1) return 1;
-  return value;
-}
-
 function enumFrom(value, map, fallback) {
   if (typeof value === 'number' && Number.isFinite(value)) return value;
   if (typeof value === 'string') {
@@ -1078,19 +1069,6 @@ function enumKeyName(value, enumTable, fallback) {
     }
   }
   return fallback;
-}
-
-function normalizeFontWeight(value) {
-  if (typeof value === 'number' && Number.isFinite(value) && value > 0) return value;
-  if (typeof value === 'string') {
-    const t = value.trim().toLowerCase();
-    if (t === 'normal') return 400;
-    if (t === 'bold' || t === 'bolder') return 700;
-    if (t === 'lighter') return 300;
-    const n = Number(t);
-    if (Number.isFinite(n) && n > 0) return n;
-  }
-  return 400;
 }
 
 function parseLineHeightValue(value, fontSize) {
@@ -1145,31 +1123,6 @@ export function normalizeRect(raw) {
     return { x, y, w, h };
   }
   return null;
-}
-
-/** Pure: normalize an RGBA color (arrays/typed views of 3-4 numbers or `{r,g,b,a}`) into clamped [r,g,b,a]. */
-export function normalizeColor4(raw, fallback = null) {
-  if (raw === null || raw === undefined) return fallback ? fallback.slice() : null;
-  if (Array.isArray(raw) || ArrayBuffer.isView(raw)) {
-    if (raw.length < 3) return fallback ? fallback.slice() : null;
-    const r = Number(raw[0]);
-    const g = Number(raw[1]);
-    const b = Number(raw[2]);
-    const a = raw.length >= 4 ? Number(raw[3]) : 1;
-    if (![r, g, b, a].every(Number.isFinite)) return fallback ? fallback.slice() : null;
-    return [clamp01(r), clamp01(g), clamp01(b), clamp01(a)];
-  }
-  if (typeof raw === 'object') {
-    const r = raw.r !== undefined ? raw.r : raw.R;
-    const g = raw.g !== undefined ? raw.g : raw.G;
-    const b = raw.b !== undefined ? raw.b : raw.B;
-    const a = raw.a !== undefined ? raw.a : (raw.A !== undefined ? raw.A : (raw.alpha !== undefined ? raw.alpha : 1));
-    if (![r, g, b, a].every((n) => typeof n === 'number' && Number.isFinite(n))) {
-      return fallback ? fallback.slice() : null;
-    }
-    return [clamp01(r), clamp01(g), clamp01(b), clamp01(a)];
-  }
-  return fallback ? fallback.slice() : null;
 }
 
 function normalizeUv(raw) {
@@ -1471,518 +1424,6 @@ function normalizeMatrix(raw, boxWidth, boxHeight, depth = 0) {
   }
 }
 
-const STYLE_V2_META = Symbol('airRuntimeStyleV2');
-
-const V2_F32_SCRATCH = new Float32Array(1);
-const V2_U32_SCRATCH = new Uint32Array(V2_F32_SCRATCH.buffer);
-
-function isStyleRecordV2Words(value) {
-  return value instanceof Uint32Array && value.length >= 128;
-}
-
-function readV2F32(words, index) {
-  V2_U32_SCRATCH[0] = words[index] >>> 0;
-  const value = V2_F32_SCRATCH[0];
-  if (!Number.isFinite(value)) return NaN;
-  return value === 0 ? 0 : value;
-}
-
-function reverseEnumTable(table) {
-  const out = new Map();
-  for (const key of Object.keys(table)) out.set(table[key], key);
-  return out;
-}
-
-const V2_DISPLAY_NAME = reverseEnumTable(STYLE_V2_ENUM.display);
-const V2_OVERFLOW_NAME = reverseEnumTable(STYLE_V2_ENUM.overflow);
-const V2_TEXT_ALIGN_NAME = reverseEnumTable(STYLE_V2_ENUM.textAlign);
-const V2_WHITE_SPACE_NAME = reverseEnumTable(STYLE_V2_ENUM.whiteSpace);
-const V2_OBJECT_FIT_NAME = reverseEnumTable(SIDE_V2_OBJECT_FIT);
-const V2_FONT_STYLE_NAME = new Map([
-  [SIDE_V2_FONT_STYLE.normal, 'normal'],
-  [SIDE_V2_FONT_STYLE.italic, 'italic'],
-  [SIDE_V2_FONT_STYLE.oblique, 'oblique'],
-]);
-const V2_WORD_BREAK_NAME = new Map([
-  [SIDE_V2_WORD_BREAK.normal, 'normal'],
-  [SIDE_V2_WORD_BREAK.breakAll, 'break-all'],
-  [SIDE_V2_WORD_BREAK.keepAll, 'keep-all'],
-  [SIDE_V2_WORD_BREAK.breakWord, 'break-word'],
-]);
-const V2_OVERFLOW_WRAP_NAME = new Map([
-  [SIDE_V2_OVERFLOW_WRAP.normal, 'normal'],
-  [SIDE_V2_OVERFLOW_WRAP.breakWord, 'break-word'],
-  [SIDE_V2_OVERFLOW_WRAP.anywhere, 'anywhere'],
-]);
-const V2_POSITION_KEYWORD_NAME = reverseEnumTable(SIDE_V2_POSITION_KEYWORD);
-const V2_EASING_KEYWORD_TOKEN = new Map([
-  [SIDE_V2_EASING_KEYWORD.linear, 'linear'],
-  [SIDE_V2_EASING_KEYWORD.ease, 'ease'],
-  [SIDE_V2_EASING_KEYWORD.easeIn, 'ease-in'],
-  [SIDE_V2_EASING_KEYWORD.easeOut, 'ease-out'],
-  [SIDE_V2_EASING_KEYWORD.easeInOut, 'ease-in-out'],
-  [SIDE_V2_EASING_KEYWORD.stepStart, 'step-start'],
-  [SIDE_V2_EASING_KEYWORD.stepEnd, 'step-end'],
-]);
-const V2_STEPS_POSITION_TOKEN = new Map([
-  [SIDE_V2_STEPS_POSITION.jumpStart, 'jump-start'],
-  [SIDE_V2_STEPS_POSITION.jumpEnd, 'jump-end'],
-  [SIDE_V2_STEPS_POSITION.jumpNone, 'jump-none'],
-  [SIDE_V2_STEPS_POSITION.jumpBoth, 'jump-both'],
-  [SIDE_V2_STEPS_POSITION.start, 'start'],
-  [SIDE_V2_STEPS_POSITION.end, 'end'],
-]);
-const V2_ANIMATION_DIRECTION_NAME = new Map([
-  [SIDE_V2_ANIMATION_DIRECTION.normal, 'normal'],
-  [SIDE_V2_ANIMATION_DIRECTION.reverse, 'reverse'],
-  [SIDE_V2_ANIMATION_DIRECTION.alternate, 'alternate'],
-  [SIDE_V2_ANIMATION_DIRECTION.alternateReverse, 'alternate-reverse'],
-]);
-const V2_FILL_MODE_NAME = new Map([
-  [SIDE_V2_FILL_MODE.none, 'none'],
-  [SIDE_V2_FILL_MODE.forwards, 'forwards'],
-  [SIDE_V2_FILL_MODE.backwards, 'backwards'],
-  [SIDE_V2_FILL_MODE.both, 'both'],
-]);
-const V2_PLAY_STATE_NAME = new Map([
-  [SIDE_V2_PLAY_STATE.running, 'running'],
-  [SIDE_V2_PLAY_STATE.paused, 'paused'],
-]);
-const V2_FONT_VARIANT_KEYWORDS = [
-  [SIDE_V2_FONT_VARIANT_NUMERIC_BITS.normal, 'normal'],
-  [SIDE_V2_FONT_VARIANT_NUMERIC_BITS.liningNums, 'lining-nums'],
-  [SIDE_V2_FONT_VARIANT_NUMERIC_BITS.oldstyleNums, 'oldstyle-nums'],
-  [SIDE_V2_FONT_VARIANT_NUMERIC_BITS.proportionalNums, 'proportional-nums'],
-  [SIDE_V2_FONT_VARIANT_NUMERIC_BITS.tabularNums, 'tabular-nums'],
-  [SIDE_V2_FONT_VARIANT_NUMERIC_BITS.diagonalFractions, 'diagonal-fractions'],
-  [SIDE_V2_FONT_VARIANT_NUMERIC_BITS.stackedFractions, 'stacked-fractions'],
-  [SIDE_V2_FONT_VARIANT_NUMERIC_BITS.ordinal, 'ordinal'],
-  [SIDE_V2_FONT_VARIANT_NUMERIC_BITS.slashedZero, 'slashed-zero'],
-];
-const V2_LENGTH_UNIT_NAME = new Map([
-  [SIDE_V2_UNIT.px, 'px'],
-  [SIDE_V2_UNIT.percent, '%'],
-  [SIDE_V2_UNIT.em, 'em'],
-  [SIDE_V2_UNIT.rem, 'rem'],
-  [SIDE_V2_UNIT.vw, 'vw'],
-  [SIDE_V2_UNIT.vh, 'vh'],
-  [SIDE_V2_UNIT.ch, 'ch'],
-]);
-const V2_FILTER_TYPE_NAME = new Map([
-  [SIDE_V2_FILTER_KIND.blur, 'blur'],
-  [SIDE_V2_FILTER_KIND.brightness, 'brightness'],
-  [SIDE_V2_FILTER_KIND.contrast, 'contrast'],
-  [SIDE_V2_FILTER_KIND.grayscale, 'grayscale'],
-  [SIDE_V2_FILTER_KIND.invert, 'invert'],
-  [SIDE_V2_FILTER_KIND.opacity, 'opacity'],
-  [SIDE_V2_FILTER_KIND.saturate, 'saturate'],
-  [SIDE_V2_FILTER_KIND.sepia, 'sepia'],
-  [SIDE_V2_FILTER_KIND.hueRotate, 'hue-rotate'],
-  [SIDE_V2_FILTER_KIND.url, 'url'],
-  [SIDE_V2_FILTER_KIND.dropShadow, 'drop-shadow'],
-]);
-const V2_CLIP_KIND_NAME = new Map([
-  [SIDE_V2_CLIP_KIND.polygon, 'polygon'],
-  [SIDE_V2_CLIP_KIND.inset, 'inset'],
-  [SIDE_V2_CLIP_KIND.circle, 'circle'],
-  [SIDE_V2_CLIP_KIND.ellipse, 'ellipse'],
-]);
-const V2_CLIP_RADIUS_KEYWORD_NAME = new Map([
-  [SIDE_V2_CLIP_RADIUS_KEYWORD.closestSide, 'closest-side'],
-  [SIDE_V2_CLIP_RADIUS_KEYWORD.farthestSide, 'farthest-side'],
-  [SIDE_V2_CLIP_RADIUS_KEYWORD.closestCorner, 'closest-corner'],
-  [SIDE_V2_CLIP_RADIUS_KEYWORD.farthestCorner, 'farthest-corner'],
-]);
-const LEGACY_TEXT_ALIGN_CODE_BY_NAME = Object.freeze({
-  left: 0, center: 1, right: 2, justify: 3, start: 4, end: 5,
-});
-const LEGACY_WHITE_SPACE_CODE_BY_NAME = Object.freeze({
-  normal: 0, nowrap: 1, pre: 2, 'pre-wrap': 3, 'pre-line': 4,
-});
-
-function styleV2MetaOf(style) {
-  return style && typeof style === 'object' ? style[STYLE_V2_META] || null : null;
-}
-
-function attachStyleV2Meta(style, meta) {
-  if (!style || typeof style !== 'object' || !meta) return style;
-  Object.defineProperty(style, STYLE_V2_META, {
-    value: meta, enumerable: false, configurable: true, writable: true,
-  });
-  return style;
-}
-
-function copyStyleV2Meta(from, to) {
-  const meta = styleV2MetaOf(from);
-  if (meta) attachStyleV2Meta(to, meta);
-  return to;
-}
-
-function normalizeStyleV2Context(v2) {
-  if (!v2) return null;
-  let words = null;
-  let tables = null;
-  if (isStyleRecordV2Words(v2)) {
-    words = v2;
-  } else if (typeof v2 === 'object') {
-    const w = v2.words !== undefined ? v2.words
-      : (v2.styleRecordV2 !== undefined ? v2.styleRecordV2 : v2.record);
-    if (isStyleRecordV2Words(w)) words = w;
-    const t = v2.tables !== undefined ? v2.tables
-      : (v2.sideTablesV2 !== undefined ? v2.sideTablesV2
-        : v2.styleRecordV2SideTables);
-    if (t && typeof t === 'object') tables = t;
-  }
-  if (!words) return null;
-  return { words, tables };
-}
-
-function v2RowState(ctx, kind) {
-  if (!ctx || !ctx.words) return null;
-  const wordIndex = SIDE_TABLE_REF_WORD[kind];
-  if (wordIndex === undefined) return null;
-  const id = ctx.words[wordIndex] >>> 0;
-  if (id === 0) return { available: true, row: null };
-  const tables = ctx.tables;
-  if (!tables || typeof tables !== 'object') return { available: false, row: null };
-  const table = tables[kind];
-  if (!Array.isArray(table) || id > table.length) return { available: false, row: null };
-  const row = table[id - 1];
-  return row && typeof row === 'object' ? { available: true, row } : { available: false, row: null };
-}
-
-function v2InternerValue(tables, bucket, id) {
-  if (!tables || typeof tables !== 'object' || !(id > 0)) return null;
-  let interner;
-  try {
-    interner = getStyleRecordV2Interner(tables);
-  } catch (_internerError) {
-    return null;
-  }
-  const map = interner && interner[bucket];
-  if (!(map instanceof Map)) return null;
-  for (const [value, internedId] of map) {
-    if (internedId === id) return value;
-  }
-  return null;
-}
-
-function v2ColorObjectFromRow(color) {
-  if (Array.isArray(color)) {
-    const r = Number(color[0]);
-    const g = Number(color[1]);
-    const b = Number(color[2]);
-    const a = color.length >= 4 ? Number(color[3]) : 1;
-    if (![r, g, b, a].every(Number.isFinite)) return null;
-    return { r: clamp01(r), g: clamp01(g), b: clamp01(b), a: clamp01(a) };
-  }
-  if (color && typeof color === 'object') {
-    return v2ColorObjectFromRow([color.r, color.g, color.b, color.a === undefined ? 1 : color.a]);
-  }
-  return null;
-}
-
-function v2LengthTokenFromRow(length) {
-  if (!length || typeof length !== 'object') return null;
-  const unit = length.unit >>> 0;
-  if (unit === SIDE_V2_UNIT.unset) return null;
-  const value = Number(length.value);
-  if (!Number.isFinite(value)) return undefined;
-  const unitName = V2_LENGTH_UNIT_NAME.get(unit);
-  if (unitName === undefined) return undefined;
-  return `${value === 0 ? 0 : value}${unitName}`;
-}
-
-function v2AxisToken(axis) {
-  if (!axis || typeof axis !== 'object') return null;
-  const kind = axis.kind >>> 0;
-  if (kind === SIDE_V2_AXIS_KIND.unset) return null;
-  if (kind === SIDE_V2_AXIS_KIND.keyword) {
-    const name = V2_POSITION_KEYWORD_NAME.get(axis.keyword >>> 0);
-    return name === undefined || name === 'unset' ? undefined : name;
-  }
-  if (kind === SIDE_V2_AXIS_KIND.length) {
-    const token = v2LengthTokenFromRow(axis);
-    return token === null ? undefined : token;
-  }
-  if (kind === SIDE_V2_AXIS_KIND.edgeOffset) {
-    const name = V2_POSITION_KEYWORD_NAME.get(axis.keyword >>> 0);
-    const offset = v2LengthTokenFromRow(axis);
-    if (name === undefined || name === 'unset' || offset === null || offset === undefined) return undefined;
-    return `${name} ${offset}`;
-  }
-  return undefined;
-}
-
-function v2ObjectPositionText(xAxis, yAxis) {
-  const x = v2AxisToken(xAxis);
-  const y = v2AxisToken(yAxis);
-  if (x === undefined || y === undefined) return undefined;
-  if (x === null && y === null) return null;
-  if (x === null || y === null) return undefined;
-  return `${x} ${y}`;
-}
-
-// M184: decode an `images` row (word 119) into the object-fit/object-position
-// fields it owns. Returns null when the row is malformed (out-of-range enum or
-// undecodable axis) so callers fall back to the legacy extras path.
-function v2ImagesRowDecoded(row) {
-  if (!row || typeof row !== 'object' || Array.isArray(row)) return null;
-  try {
-    const fitCode = row.objectFit === undefined ? 0 : row.objectFit;
-    if (!Number.isInteger(fitCode) || fitCode < 0) return null;
-    let fitName = 'unset';
-    if (fitCode !== 0) {
-      fitName = V2_OBJECT_FIT_NAME.get(fitCode);
-      if (fitName === undefined) return null;
-    }
-    let fit = null;
-    if (fitName !== 'unset') {
-      fit = normalizeObjectFit(fitName);
-      if (fit === null) return null;
-    }
-    const positionText = v2ObjectPositionText(row.objectPositionX, row.objectPositionY);
-    if (positionText === undefined) return null;
-    return { fit, position: positionText };
-  } catch (_imagesDecodeError) {
-    return null;
-  }
-}
-
-function v2TextExtrasEnumName(code, table) {
-  if (code === undefined || code === null) return { ok: true, name: null };
-  if (!Number.isInteger(code) || code < 0) return { ok: false, name: null };
-  if (code === 0) return { ok: true, name: null };
-  const name = table.get(code);
-  return name === undefined ? { ok: false, name: null } : { ok: true, name };
-}
-
-// M184: decode a `textExtras` row (word 117) into the typography fields it
-// owns. Returns null when the row is malformed so callers keep the legacy
-// BoxExtras fallback.
-function v2TextExtrasRowDecoded(row) {
-  if (!row || typeof row !== 'object' || Array.isArray(row)) return null;
-  try {
-    const fontStyle = v2TextExtrasEnumName(row.fontStyle, V2_FONT_STYLE_NAME);
-    if (!fontStyle.ok) return null;
-    const whiteSpace = v2TextExtrasEnumName(row.whiteSpace, V2_WHITE_SPACE_NAME);
-    if (!whiteSpace.ok) return null;
-    const wordBreak = v2TextExtrasEnumName(row.wordBreak, V2_WORD_BREAK_NAME);
-    if (!wordBreak.ok) return null;
-    const overflowWrap = v2TextExtrasEnumName(row.overflowWrap, V2_OVERFLOW_WRAP_NAME);
-    if (!overflowWrap.ok) return null;
-    const hasTextStroke = row.hasTextStroke === undefined ? false : row.hasTextStroke;
-    if (typeof hasTextStroke !== 'boolean') return null;
-    let textStroke = null;
-    if (hasTextStroke) {
-      const width = Number(row.textStrokeWidth);
-      const color = normalizeColor4(row.textStrokeColor, null);
-      if (!Number.isFinite(width) || width <= 0 || !color || color[3] <= 0) return null;
-      textStroke = { width, color };
-    }
-    const hasTextFillColor = row.hasTextFillColor === undefined ? false : row.hasTextFillColor;
-    if (typeof hasTextFillColor !== 'boolean') return null;
-    let textFillColor = null;
-    if (hasTextFillColor) {
-      const fill = normalizeColor4(row.textFillColor, null);
-      if (!fill) return null;
-      textFillColor = fill;
-    }
-    const mask = row.fontVariantNumericMask === undefined ? 0 : row.fontVariantNumericMask;
-    if (!Number.isInteger(mask) || mask < 0) return null;
-    return {
-      fontStyle: fontStyle.name,
-      whiteSpace: whiteSpace.name,
-      wordBreak: wordBreak.name,
-      overflowWrap: overflowWrap.name,
-      textStroke,
-      textFillColor,
-      fontVariantNumeric: meaningfulFontVariantNumeric(v2FontVariantKeywords(mask)),
-    };
-  } catch (_textExtrasDecodeError) {
-    return null;
-  }
-}
-
-function v2TransformOriginFromRow(row) {
-  const x = v2LengthTokenFromRow(row.originX);
-  const y = v2LengthTokenFromRow(row.originY);
-  const z = v2LengthTokenFromRow(row.originZ);
-  if (x === undefined || y === undefined || z === undefined) return undefined;
-  if (x === null && y === null && z === null) return null;
-  if (x === null || y === null) return undefined;
-  return { x, y, z };
-}
-
-function v2TransformRecordFromRow(row) {
-  const matrix = Array.isArray(row.matrix) ? row.matrix.map((v) => Number(v)) : null;
-  if (!matrix || matrix.length !== 6 || !matrix.every(Number.isFinite)) return undefined;
-  const tx = finiteOr(Number(row.translatePercentX), 0);
-  const ty = finiteOr(Number(row.translatePercentY), 0);
-  const cx = finiteOr(Number(row.translatePercentCrossX), 0);
-  const cy = finiteOr(Number(row.translatePercentCrossY), 0);
-  if (tx === 0 && ty === 0 && cx === 0 && cy === 0) return matrix;
-  return { matrix, pctW: [tx, cy], pctH: [cx, ty] };
-}
-
-function v2ClipLengthToken(length) {
-  if (!length || typeof length !== 'object') return null;
-  const unit = length.unit >>> 0;
-  if (unit === SIDE_V2_UNIT.unset) return null;
-  if (unit === SIDE_V2_UNIT.linear) {
-    const pct = Number(length.value);
-    const px = Number(length.pxTerm);
-    if (!Number.isFinite(pct) || !Number.isFinite(px)) return undefined;
-    if (px === 0) return { type: 'length', value: pct, unit: '%' };
-    if (pct === 0) return { type: 'length', value: px, unit: 'px' };
-    const sign = px < 0 ? '-' : '+';
-    return { type: 'length', value: 0, unit: 'calc', expression: `calc(${pct}% ${sign} ${Math.abs(px)}px)` };
-  }
-  const unitName = V2_LENGTH_UNIT_NAME.get(unit);
-  if (unitName === undefined) return undefined;
-  const value = Number(length.value);
-  if (!Number.isFinite(value)) return undefined;
-  return { type: 'length', value, unit: unitName };
-}
-
-function v2ClipRadiusToken(row) {
-  if (!row || typeof row !== 'object') return undefined;
-  const kind = row.kind >>> 0;
-  if (kind === 1) return v2ClipLengthToken(row);
-  if (kind === 2) {
-    const keyword = V2_CLIP_RADIUS_KEYWORD_NAME.get(row.keyword >>> 0);
-    return keyword === undefined ? undefined : { type: 'keyword', value: keyword };
-  }
-  return null;
-}
-
-function v2ClipPositionToken(axis) {
-  if (!axis || typeof axis !== 'object') return undefined;
-  const kind = axis.kind >>> 0;
-  if (kind === SIDE_V2_AXIS_KIND.unset) return undefined;
-  if (kind === SIDE_V2_AXIS_KIND.keyword) {
-    const keyword = V2_POSITION_KEYWORD_NAME.get(axis.keyword >>> 0);
-    return keyword === undefined || keyword === 'unset' ? undefined : { type: 'keyword', value: keyword };
-  }
-  if (kind === SIDE_V2_AXIS_KIND.length) return v2ClipLengthToken(axis);
-  if (kind === SIDE_V2_AXIS_KIND.edgeOffset) {
-    const keyword = V2_POSITION_KEYWORD_NAME.get(axis.keyword >>> 0);
-    const offset = v2ClipLengthToken(axis);
-    if (keyword === undefined || keyword === 'unset' || offset === null || offset === undefined) return undefined;
-    return { type: 'offset', keyword, offset };
-  }
-  return undefined;
-}
-
-function clipPathFromV2Row(row) {
-  try {
-    if (!row || typeof row !== 'object') return undefined;
-    const kind = V2_CLIP_KIND_NAME.get(row.kind >>> 0);
-    if (kind === 'polygon') {
-      if (!Array.isArray(row.points) || row.points.length < 3) return undefined;
-      const points = [];
-      for (const point of row.points) {
-        if (!point || typeof point !== 'object') return undefined;
-        const x = v2ClipLengthToken(point.x);
-        const y = v2ClipLengthToken(point.y);
-        if (!x || !y) return undefined;
-        points.push({ x, y });
-      }
-      const fillRuleCode = row.fillRule >>> 0;
-      const fillRule = fillRuleCode === SIDE_V2_FILL_RULE.evenodd ? 'evenodd' : 'nonzero';
-      return { type: 'polygon', fillRule, points };
-    }
-    if (kind === 'inset') {
-      const top = v2ClipLengthToken(row.insetTop);
-      const right = v2ClipLengthToken(row.insetRight);
-      const bottom = v2ClipLengthToken(row.insetBottom);
-      const left = v2ClipLengthToken(row.insetLeft);
-      if (!top || !right || !bottom || !left) return undefined;
-      let round = null;
-      const horizontalRaw = Array.isArray(row.roundHorizontal) ? row.roundHorizontal : [];
-      const verticalRaw = Array.isArray(row.roundVertical) ? row.roundVertical : [];
-      if (horizontalRaw.length !== 0 && horizontalRaw.length !== 4) return undefined;
-      if (verticalRaw.length !== 0 && verticalRaw.length !== 4) return undefined;
-      if (horizontalRaw.length === 4) {
-        const horizontal = horizontalRaw.map((item) => v2ClipLengthToken(item));
-        if (horizontal.some((item) => !item)) return undefined;
-        let vertical = null;
-        if (verticalRaw.length === 4) {
-          vertical = verticalRaw.map((item) => v2ClipLengthToken(item));
-          if (vertical.some((item) => !item)) return undefined;
-        }
-        round = { horizontal, vertical };
-      }
-      return { type: 'inset', top, right, bottom, left, round };
-    }
-    if (kind === 'circle' || kind === 'ellipse') {
-      const positionX = v2ClipPositionToken(row.positionX);
-      const positionY = v2ClipPositionToken(row.positionY);
-      if (!positionX || !positionY) return undefined;
-      if (kind === 'circle') {
-        const radius = v2ClipRadiusToken(row.radius);
-        if (!radius) return undefined;
-        return { type: 'circle', radius, position: { x: positionX, y: positionY } };
-      }
-      const radiusX = v2ClipRadiusToken(row.radiusX);
-      const radiusY = v2ClipRadiusToken(row.radiusY);
-      if (!radiusX || !radiusY) return undefined;
-      return { type: 'ellipse', radiusX, radiusY, position: { x: positionX, y: positionY } };
-    }
-    return undefined;
-  } catch (_clipDecodeError) {
-    return undefined;
-  }
-}
-
-function v2ClipResolvedEqual(a, b) {
-  if (a === b) return true;
-  if (typeof a === 'number' || typeof b === 'number') {
-    return Number.isFinite(a) && Number.isFinite(b) && Math.abs(a - b) <= 1e-6;
-  }
-  if (!a || !b || typeof a !== 'object' || typeof b !== 'object') return false;
-  if (Array.isArray(a) || Array.isArray(b)) {
-    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
-    for (let i = 0; i < a.length; i += 1) {
-      if (!v2ClipResolvedEqual(a[i], b[i])) return false;
-    }
-    return true;
-  }
-  const keysA = Object.keys(a);
-  const keysB = Object.keys(b);
-  if (keysA.length !== keysB.length) return false;
-  for (const key of keysA) {
-    if (!Object.prototype.hasOwnProperty.call(b, key)) return false;
-    if (!v2ClipResolvedEqual(a[key], b[key])) return false;
-  }
-  return true;
-}
-
-function v2ClipPathsAgree(v2Shape, legacyShape) {
-  if (v2Shape === null || v2Shape === undefined) return legacyShape === null || legacyShape === undefined;
-  if (legacyShape === null || legacyShape === undefined) return false;
-  try {
-    if (JSON.stringify(v2Shape) === JSON.stringify(legacyShape)) return true;
-  } catch (_clipJsonError) {
-    // Fall through to geometric comparison.
-  }
-  try {
-    const box = {
-      width: 200,
-      height: 100,
-      viewport: { width: 200, height: 100 },
-      parentFontSize: 16,
-      rootFontSize: 16,
-    };
-    const a = resolveClipPath(v2Shape, box);
-    const b = resolveClipPath(legacyShape, box);
-    if (!a || !b) return false;
-    return v2ClipResolvedEqual(a, b);
-  } catch (_clipCompareError) {
-    return false;
-  }
-}
-
 function resolveStyleTransformSide(style, sideTables) {
   const ref = style ? style.transformRef : null;
   // An object ref (matrix / `{ matrix, pctW, pctH }` override written by a
@@ -2038,232 +1479,6 @@ function resolveStyleBackgroundImage(style, meta, resourceMap, sideTables) {
     return { resourceId: url, textureRef: 0, page: 0, uvRect: null, src: url };
   }
   return resolveBackgroundImage(style ? style.bgImageResId : null, resourceMap, sideTables);
-}
-
-function v2ShadowLayerSplit(row) {
-  if (!row || typeof row !== 'object') return { box: [], text: [] };
-  const layers = Array.isArray(row.layers) ? row.layers : [];
-  const target = row.target >>> 0;
-  if (target === SIDE_V2_SHADOW_TARGET.box) return { box: layers, text: [] };
-  if (target === SIDE_V2_SHADOW_TARGET.text) return { box: [], text: layers };
-  if (target === SIDE_V2_SHADOW_TARGET.combined) {
-    const boxCount = Math.max(0, row.boxLayers >>> 0);
-    const textCount = Math.max(0, row.textLayers >>> 0);
-    return { box: layers.slice(0, boxCount), text: layers.slice(boxCount, boxCount + textCount) };
-  }
-  return { box: [], text: [] };
-}
-
-function v2FilterChainFromRow(row, tables) {
-  if (!row || !Array.isArray(row.steps)) return null;
-  const chain = [];
-  for (const step of row.steps) {
-    if (!step || typeof step !== 'object') return null;
-    const type = V2_FILTER_TYPE_NAME.get(step.kind >>> 0);
-    if (type === undefined) return null;
-    if (type === 'url') {
-      const url = v2InternerValue(tables, 'resources', step.resourceId >>> 0);
-      if (typeof url !== 'string' || url === '') return null;
-      chain.push({ type: 'url', url });
-      continue;
-    }
-    if (type === 'drop-shadow') {
-      const color = v2ColorObjectFromRow(step.color);
-      if (!color) return null;
-      chain.push({
-        type: 'drop-shadow',
-        offsetX: finiteOr(Number(step.offsetX), 0),
-        offsetY: finiteOr(Number(step.offsetY), 0),
-        blur: Math.max(0, finiteOr(Number(step.blur), 0)),
-        color,
-      });
-      continue;
-    }
-    chain.push({ type, value: finiteOr(Number(step.value), 0) });
-  }
-  return chain;
-}
-
-function v2FontVariantKeywords(mask) {
-  const bits = mask >>> 0;
-  if (bits === 0) return [];
-  const out = [];
-  for (const [bit, keyword] of V2_FONT_VARIANT_KEYWORDS) {
-    if ((bits & bit) !== 0) out.push(keyword);
-  }
-  return out;
-}
-
-function v2GradientStopOffset(offset) {
-  if (!offset || typeof offset !== 'object') return { position: null };
-  const unit = offset.unit >>> 0;
-  if (unit === SIDE_V2_UNIT.unset) return { position: null };
-  const value = Number(offset.value);
-  if (!Number.isFinite(value)) return { invalid: true };
-  if (unit === SIDE_V2_UNIT.percent) return { position: value / 100 };
-  const unitName = V2_LENGTH_UNIT_NAME.get(unit);
-  if (unitName === undefined || unitName === '%') return { invalid: true };
-  return { position: null, length: { value, unit: unitName } };
-}
-
-function v2GradientAngleDegrees(angle) {
-  if (!angle || typeof angle !== 'object') return null;
-  const unit = angle.unit >>> 0;
-  if (unit === 0) return null;
-  const value = Number(angle.value);
-  if (!Number.isFinite(value)) return undefined;
-  if (unit === SIDE_V2_ANGLE_UNIT.deg) return value;
-  return undefined;
-}
-
-function v2LengthIsPercent(length, expected) {
-  return Boolean(length) && (length.unit >>> 0) === SIDE_V2_UNIT.percent && Number(length.value) === expected;
-}
-
-function v2LengthIsUnset(length) {
-  return !length || (length.unit >>> 0) === SIDE_V2_UNIT.unset;
-}
-
-function v2RadialGradientIsDefault(row) {
-  const center = row.center && typeof row.center === 'object' ? row.center : null;
-  const sizeX = row.sizeX && typeof row.sizeX === 'object' ? row.sizeX : null;
-  const sizeY = row.sizeY && typeof row.sizeY === 'object' ? row.sizeY : null;
-  if (!center || !v2LengthIsPercent(center.x, 50) || !v2LengthIsPercent(center.y, 50)) return false;
-  if ((row.shape >>> 0) !== SIDE_V2_GRADIENT_SHAPE.ellipse) return false;
-  if ((row.sizeKind >>> 0) !== SIDE_V2_GRADIENT_SIZE.farthestCorner) return false;
-  if (!v2LengthIsUnset(sizeX) || !v2LengthIsUnset(sizeY)) return false;
-  return true;
-}
-
-function legacyGradientFromV2Row(row) {
-  if (!row || typeof row !== 'object') return undefined;
-  const kind = row.kind >>> 0;
-  const repeating = kind === SIDE_V2_GRADIENT_KIND.repeatingLinear
-    || kind === SIDE_V2_GRADIENT_KIND.repeatingRadial
-    || kind === SIDE_V2_GRADIENT_KIND.repeatingConic;
-  const baseKind = repeating ? kind - 3 : kind;
-  if (baseKind !== SIDE_V2_GRADIENT_KIND.linear && baseKind !== SIDE_V2_GRADIENT_KIND.radial) return undefined;
-  if (!Array.isArray(row.stops) || row.stops.length === 0) return undefined;
-  const stops = [];
-  for (const stop of row.stops) {
-    if (!stop || typeof stop !== 'object') return undefined;
-    const color = v2ColorObjectFromRow(stop.color);
-    if (!color) return undefined;
-    const parsedOffset = v2GradientStopOffset(stop.offset);
-    if (parsedOffset.invalid) return undefined;
-    stops.push({
-      color,
-      position: parsedOffset.position,
-      ...(parsedOffset.length ? { length: parsedOffset.length } : {}),
-    });
-  }
-  if (baseKind === SIDE_V2_GRADIENT_KIND.linear) {
-    const angle = v2GradientAngleDegrees(row.angle);
-    if (angle === undefined) return undefined;
-    return repeating ? { type: 'linear', repeating: true, angle, stops } : { type: 'linear', angle, stops };
-  }
-  if (!v2RadialGradientIsDefault(row)) return undefined;
-  return repeating
-    ? { type: 'radial', repeating: true, descriptor: null, stops }
-    : { type: 'radial', descriptor: null, stops };
-}
-
-function legacyBackgroundLayersFromV2Row(row, tables) {
-  if (!row || !Array.isArray(row.layers)) return undefined;
-  if (row.layers.length === 0) return null;
-  const out = [];
-  for (const layer of row.layers) {
-    if (!layer || typeof layer !== 'object') return undefined;
-    const kind = layer.kind >>> 0;
-    if (kind === SIDE_V2_BG_LAYER_KIND.gradient) {
-      const gradientId = layer.gradientRef >>> 0;
-      if (!gradientId || !tables || !Array.isArray(tables.gradients) || gradientId > tables.gradients.length) return undefined;
-      const gradient = legacyGradientFromV2Row(tables.gradients[gradientId - 1]);
-      if (gradient === undefined) return undefined;
-      out.push({ type: 'gradient', gradient });
-      continue;
-    }
-    if (kind === SIDE_V2_BG_LAYER_KIND.image) {
-      const imageId = layer.imageRef >>> 0;
-      if (!imageId || !tables || !Array.isArray(tables.images) || imageId > tables.images.length) return undefined;
-      const imageRow = tables.images[imageId - 1];
-      const resourceId = imageRow && imageRow.resourceId !== undefined ? (imageRow.resourceId >>> 0) : 0;
-      const url = v2InternerValue(tables, 'resources', resourceId);
-      if (typeof url !== 'string' || url === '') return undefined;
-      out.push({ type: 'url', url });
-      continue;
-    }
-    return undefined;
-  }
-  return out;
-}
-
-function v2EasingTimingString(entry) {
-  const kind = entry.easingKind >>> 0;
-  if (kind === SIDE_V2_EASING_KIND.keyword) {
-    const token = V2_EASING_KEYWORD_TOKEN.get(entry.easingKeyword >>> 0);
-    return token !== undefined ? token : null;
-  }
-  if (kind === SIDE_V2_EASING_KIND.cubicBezier) {
-    const x1 = Number(entry.bezierX1);
-    const y1 = Number(entry.bezierY1);
-    const x2 = Number(entry.bezierX2);
-    const y2 = Number(entry.bezierY2);
-    if (![x1, y1, x2, y2].every(Number.isFinite)) return null;
-    return `cubic-bezier(${x1}, ${y1}, ${x2}, ${y2})`;
-  }
-  if (kind === SIDE_V2_EASING_KIND.steps) {
-    const count = Number(entry.stepsCount);
-    const position = V2_STEPS_POSITION_TOKEN.get(entry.stepsPosition >>> 0);
-    if (!Number.isInteger(count) || count < 1 || position === undefined) return null;
-    return `steps(${count}, ${position})`;
-  }
-  return null;
-}
-
-function v2AnimationStyleFromRow(row, tables) {
-  if (!row || !Array.isArray(row.entries)) return null;
-  const animations = [];
-  const transitions = [];
-  for (const entry of row.entries) {
-    if (!entry || typeof entry !== 'object') return null;
-    const timingFunction = v2EasingTimingString(entry);
-    if (timingFunction === null) return null;
-    const duration = Number(entry.duration);
-    const delay = Number(entry.delay);
-    if (!Number.isFinite(duration) || !Number.isFinite(delay)) return null;
-    const entryKind = entry.entryKind >>> 0;
-    if (entryKind === SIDE_V2_ANIMATION_ENTRY_KIND.animation) {
-      let name = null;
-      const keyframesId = entry.keyframesRef >>> 0;
-      if (keyframesId !== 0) {
-        name = v2InternerValue(tables, 'keyframes', keyframesId);
-        if (typeof name !== 'string') return null;
-      }
-      const direction = V2_ANIMATION_DIRECTION_NAME.get(entry.direction >>> 0);
-      const fillMode = V2_FILL_MODE_NAME.get(entry.fillMode >>> 0);
-      const playState = V2_PLAY_STATE_NAME.get(entry.playState >>> 0);
-      if (!direction || !fillMode || !playState) return null;
-      const iterationKind = entry.iterationKind >>> 0;
-      let iterationCount;
-      if (iterationKind === SIDE_V2_ITERATION_KIND.infinite) iterationCount = 'infinite';
-      else if (iterationKind === SIDE_V2_ITERATION_KIND.finite) {
-        iterationCount = Number(entry.iterationCount);
-        if (!Number.isFinite(iterationCount) || !(iterationCount > 0)) return null;
-      } else return null;
-      animations.push({ name, duration, delay, timingFunction, iterationCount, direction, fillMode, playState });
-    } else if (entryKind === SIDE_V2_ANIMATION_ENTRY_KIND.transition) {
-      let property = 'all';
-      const propertyId = entry.propertyId >>> 0;
-      if (propertyId !== 0) {
-        property = v2InternerValue(tables, 'properties', propertyId);
-        if (typeof property !== 'string') return null;
-      }
-      transitions.push({ property, duration, delay, timingFunction });
-    } else return null;
-  }
-  if (animations.length === 0 && transitions.length === 0) return null;
-  return { animations, transitions };
 }
 
 const V2_EASING_KEYWORD_KEYS = new Set([
@@ -2384,31 +1599,6 @@ function v2ScalarWordValue(words, kindWord, valueWord) {
   return readV2F32(words, valueWord);
 }
 
-const LEGACY_DISPLAY_NAME_BY_CODE = (() => {
-  const out = new Map();
-  for (const key of Object.keys(DISPLAY)) {
-    const code = DISPLAY[key];
-    if (typeof code === 'number') out.set(code, key.toLowerCase().replace(/_/g, '-'));
-  }
-  return out;
-})();
-
-const LEGACY_OVERFLOW_NAME_BY_CODE = (() => {
-  const out = new Map();
-  for (const key of Object.keys(OVERFLOW)) {
-    const code = OVERFLOW[key];
-    if (typeof code === 'number') out.set(code, key.toLowerCase().replace(/_/g, '-'));
-  }
-  return out;
-})();
-
-const V2_DISPLAY_KEYWORD_SET = new Set(V2_DISPLAY_NAME.values());
-
-function v2NumberClose(a, b) {
-  return typeof a === 'number' && typeof b === 'number' && Number.isFinite(a) && Number.isFinite(b)
-    && (a === b || Math.abs(a - b) <= 1e-6);
-}
-
 function v2ColorKey(color) {
   const arr = normalizeColor4(color, null);
   if (!arr) return null;
@@ -2522,24 +1712,6 @@ function v2BackgroundLayersAgree(a, b) {
   return true;
 }
 
-function v2TransformCanonical(record) {
-  if (!record) return null;
-  let matrix = null;
-  let pctW = [0, 0];
-  let pctH = [0, 0];
-  if (Array.isArray(record) || ArrayBuffer.isView(record)) {
-    if (record.length !== 6) return null;
-    matrix = Array.from(record, (v) => Number(v));
-  } else if (typeof record === 'object') {
-    if (!Array.isArray(record.matrix) || record.matrix.length !== 6) return null;
-    matrix = record.matrix.map((v) => Number(v));
-    if (Array.isArray(record.pctW)) pctW = [Number(record.pctW[0] || 0), Number(record.pctW[1] || 0)];
-    if (Array.isArray(record.pctH)) pctH = [Number(record.pctH[0] || 0), Number(record.pctH[1] || 0)];
-  } else return null;
-  if (!matrix.every(Number.isFinite) || !pctW.every(Number.isFinite) || !pctH.every(Number.isFinite)) return null;
-  return { matrix, pctW, pctH };
-}
-
 function v2TransformsAgree(a, b) {
   const ca = v2TransformCanonical(a);
   const cb = v2TransformCanonical(b);
@@ -2552,17 +1724,6 @@ function v2TransformsAgree(a, b) {
     if (!v2NumberClose(ca.pctH[i], cb.pctH[i])) return false;
   }
   return true;
-}
-
-function v2TransformIsIdentity(record) {
-  const c = v2TransformCanonical(record);
-  if (!c) return false;
-  const identity = [1, 0, 0, 1, 0, 0];
-  for (let i = 0; i < 6; i += 1) {
-    if (!v2NumberClose(c.matrix[i], identity[i])) return false;
-  }
-  return v2NumberClose(c.pctW[0], 0) && v2NumberClose(c.pctW[1], 0)
-    && v2NumberClose(c.pctH[0], 0) && v2NumberClose(c.pctH[1], 0);
 }
 
 function v2OriginsAgree(a, b) {
@@ -2636,22 +1797,6 @@ function v2NormalizePositionText(value) {
 // same parser the consumer uses, so `!important` / cssText / object extras shapes
 // agree with it). Rev 0 records keep words 120..127 zero. Any failure rejects
 // the v2 ctx and the caller falls back to the legacy record.
-function v2Rev1TransformPctFlagsFromRow(row) {
-  if (!row || typeof row !== 'object' || Array.isArray(row)) return null;
-  const matrix = row.matrix;
-  if (!Array.isArray(matrix) || matrix.length !== 6) return null;
-  for (let i = 0; i < 6; i += 1) {
-    if (!Number.isFinite(Number(matrix[i]))) return null;
-  }
-  const tx = finiteOr(Number(row.translatePercentX), 0);
-  const ty = finiteOr(Number(row.translatePercentY), 0);
-  const cx = finiteOr(Number(row.translatePercentCrossX), 0);
-  const cy = finiteOr(Number(row.translatePercentCrossY), 0);
-  let flags = 0;
-  if (tx !== 0 || cx !== 0) flags |= STYLE_V2_REV1_TRANSFORM_PCT.translateX;
-  if (ty !== 0 || cy !== 0) flags |= STYLE_V2_REV1_TRANSFORM_PCT.translateY;
-  return flags & STYLE_V2_REV1_TRANSFORM_PCT.mask;
-}
 
 function v2WordsConsistentWithRecord(words, record, sideTables, extras, tables) {
   try {
@@ -3547,97 +2692,6 @@ function normalizeStyleRecord(record, sideTables, extras, v2) {
   return style;
 }
 
-/**
- * Pure: normalize a plain resolved style object or a style contract record into a uniform descriptor.
- */
-/**
- * Extracts the first family from a CSS `font-family` value (`"Times New Roman", serif` -> `Times New Roman`).
- * Single-name helper kept compatible; use `parseFontFamilyList` for the complete chain.
- */
-export function parseFontFamilyName(value) {
-  const names = parseFontFamilyList(value);
-  return names && names.length > 0 ? names[0] : null;
-}
-
-function parseFontFamilyListLenient(text) {
-  const names = [];
-  let out = '';
-  let quote = null;
-  let tokenQuoted = false;
-  const push = () => {
-    const name = tokenQuoted ? out.trim() : out.replace(/\s+/g, ' ').trim();
-    if (name.length > 0) names.push(name);
-    out = '';
-    tokenQuoted = false;
-  };
-  for (let i = 0; i < text.length; i++) {
-    const ch = text[i];
-    if (quote !== null) {
-      if (ch === '\\' && i + 1 < text.length) {
-        out += text[i + 1];
-        i += 1;
-        continue;
-      }
-      if (ch === quote) {
-        quote = null;
-        continue;
-      }
-      out += ch;
-      continue;
-    }
-    if (ch === '"' || ch === "'") {
-      quote = ch;
-      tokenQuoted = true;
-      continue;
-    }
-    if (ch === ',') {
-      push();
-      continue;
-    }
-    out += ch;
-  }
-  push();
-  return names.length > 0 ? names : null;
-}
-
-/**
- * Pure: parse a CSS `font-family` list into ordered family names, handling quoted names (commas and
- * escapes inside quotes are preserved) and collapsing unquoted whitespace. Delegates to the air-font-stack
- * CSS parser (CSS escapes such as `\26` decode) and falls back to the lenient scanner for malformed
- * values so previously accepted inputs keep parsing. Returns null for non-strings or empty lists.
- */
-export function parseFontFamilyList(value) {
-  if (typeof value !== 'string') return null;
-  const text = value.trim();
-  if (!text) return null;
-  try {
-    const parsed = parseCssFontFamilyList(text);
-    if (Array.isArray(parsed) && parsed.length > 0) return parsed.slice();
-  } catch (_parseError) {
-    // Fall through to the lenient scanner for malformed CSS values.
-  }
-  return parseFontFamilyListLenient(text);
-}
-
-function formatFontFamilyToken(name) {
-  const value = String(name).trim();
-  if (/^[A-Za-z_\u00A0-\uFFFF][A-Za-z0-9_\u00A0-\uFFFF-]*(?: [A-Za-z0-9_\u00A0-\uFFFF-]+)*$/.test(value)) return value;
-  return `"${value.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
-}
-
-// Canonical CSS font-family list string from a list of names (or a raw CSS string).
-export function formatFontFamilyList(names) {
-  if (Array.isArray(names)) {
-    const list = names
-      .filter((name) => typeof name === 'string' && name.trim() !== '')
-      .map((name) => formatFontFamilyToken(name));
-    return list.length > 0 ? list.join(', ') : null;
-  }
-  const parsed = parseFontFamilyList(names);
-  if (!parsed || parsed.length === 0) return null;
-  return parsed.map(formatFontFamilyToken).join(', ');
-}
-
 function lookupFontFamilyValue(sideTables, ref) {
   if (!sideTables || typeof sideTables !== 'object') return undefined;
   for (const key of ['fontFamilies', 'fontFamily', 'families']) {
@@ -3997,26 +3051,6 @@ function normalizeFilterChain(raw) {
     return [];
   }
   return out;
-}
-
-/**
- * Pure: derive a backdrop blur radius (px) from a parsed CSS filter/backdrop-filter function chain
- * (`{ type: 'blur', value }` entries from air-style). Successive Gaussian blurs compose in variance,
- * so the equivalent single radius is the root sum of squares of the blur radii; non-blur entries are
- * ignored and an absent/non-blur chain yields 0.
- */
-export function backdropBlurFromFilterChain(chain) {
-  if (!Array.isArray(chain)) return 0;
-  let sumSquares = 0;
-  for (const fn of chain) {
-    if (!fn || typeof fn !== 'object') continue;
-    const type = fn.type !== undefined ? fn.type : fn.name;
-    if (typeof type !== 'string' || type.trim().toLowerCase() !== 'blur') continue;
-    const raw = fn.value !== undefined ? fn.value : (fn.radius !== undefined ? fn.radius : fn.px);
-    const radius = typeof raw === 'number' && Number.isFinite(raw) && raw > 0 ? raw : 0;
-    sumSquares += radius * radius;
-  }
-  return sumSquares > 0 ? Math.sqrt(sumSquares) : 0;
 }
 
 const ELLIPSIS_CHAR = '…';
@@ -6635,20 +5669,6 @@ function extrasDeclaresObjectFit(box) {
   return box.objectPosition !== null && box.objectPosition !== DEFAULT_OBJECT_POSITION;
 }
 
-// Default-only `font-variant-numeric: normal` is the resolver default, not a meaningful declaration.
-function meaningfulFontVariantNumeric(value) {
-  if (!Array.isArray(value)) return null;
-  const keywords = [];
-  for (const keyword of value) {
-    if (typeof keyword !== 'string') continue;
-    const trimmed = keyword.trim();
-    if (trimmed !== '') keywords.push(trimmed);
-  }
-  if (keywords.length === 0) return null;
-  if (keywords.length === 1 && keywords[0] === 'normal') return null;
-  return keywords;
-}
-
 function mergeBoxExtrasFields(explicit, extras, options) {
   const skip = options && options.skipV2OwnedFields && typeof options.skipV2OwnedFields === 'object'
     ? options.skipV2OwnedFields : null;
@@ -6895,8 +5915,41 @@ function explicitBoxFieldsFromStyle(s) {
   };
 }
 
+function v2RecordWordsEqual(a, b) {
+  if (a === b) return true;
+  if (!(a instanceof Uint32Array) || !(b instanceof Uint32Array) || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if ((a[i] >>> 0) !== (b[i] >>> 0)) return false;
+  }
+  return true;
+}
+
+// M308 (W3.5 S1): a 128-word StyleRecord v2 row passed as `raw` (kernel-mode
+// styleOf returns the v2 row directly) normalizes through the v2-only path
+// with record=null. An explicit v2 context may only contribute its tables; if
+// it carries different words the input is ambiguous and fails closed.
+function normalizeStyleV2RowRaw(rawRow, v2) {
+  const v2ctx = normalizeStyleV2Context(v2);
+  if (v2ctx && !v2RecordWordsEqual(v2ctx.words, rawRow)) {
+    throw new StyleRecordV2NormalizeError(
+      'V2_ROW_CONFLICT',
+      'styleOf() returned a v2 row that differs from the explicit v2 context words',
+      { field: 'words' },
+    );
+  }
+  return normalizeStyleRecordV2Only({ words: rawRow, tables: v2ctx ? v2ctx.tables : null });
+}
+
 export function normalizeStyle(raw, sideTables, extras, v2) {
+  if (raw instanceof Uint32Array && raw.length >= STYLE_RECORD_V2_STRIDE_WORDS) {
+    return normalizeStyleV2RowRaw(raw, v2);
+  }
   if (!raw || typeof raw !== 'object') {
+    // M308: raw==null + valid v2 context normalizes from v2 alone (v2-only
+    // provider path); an invalid v2 row/ref fails closed typed instead of
+    // silently returning defaults.
+    const v2ctx = normalizeStyleV2Context(v2);
+    if (v2ctx) return normalizeStyleRecordV2Only(v2ctx);
     const base = defaultNormalizedStyle();
     if (extras === undefined || extras === null) return base;
     const fields = mergeBoxExtrasFields({
@@ -9518,7 +8571,24 @@ export function buildRenderPlan(input = {}) {
       if (!isStyleRecordV2Words(words)) return null;
       return planV2Tables ? { words, tables: planV2Tables } : { words, tables: null };
     }
-    if (!isStyleRecordV2Words(words) && !pseudo) {
+    if (!isStyleRecordV2Words(words)) {
+      // M308: `node.styleRecordV2` is an untrusted stamp. It is only used on
+      // the mixed v1+v2 path, paired with a v1 80-word record (where
+      // v2WordsConsistentWithRecord rejects foreign stamps). The pure v2-only
+      // path trusts provider rows only.
+      if (pseudo) return null;
+      let raw = null;
+      try {
+        raw = getRawStyle(node);
+      } catch (_rawForV2Error) {
+        raw = null;
+      }
+      if (!isStyleRecord(raw)) return null;
+      // A 128-word v2 row returned by styleOf is a provider row, never a v1
+      // record paired with a stamp: ignore any node.styleRecordV2 stamp so an
+      // untrusted/differing stamp cannot abort plan construction with
+      // V2_ROW_CONFLICT. getStyleOptional wires the raw row + tables instead.
+      if (raw instanceof Uint32Array && raw.length >= STYLE_RECORD_V2_STRIDE_WORDS) return null;
       try {
         words = node.styleRecordV2;
       } catch (_v2NodeError) {
@@ -9881,15 +8951,25 @@ export function buildRenderPlan(input = {}) {
       if (styleCache.has(node)) return styleCache.get(node);
       const raw = getRawStyle(node);
       const extras = getBoxExtrasOptional(node);
-      const v2 = isTextNode(node) ? styleRecordV2ForTextNode(node) : styleRecordV2ForNode(node, null);
-      const normalized = raw && typeof raw === 'object' ? normalizeStyle(raw, sideTables, extras, v2) : null;
+      let v2 = isTextNode(node) ? styleRecordV2ForTextNode(node) : styleRecordV2ForNode(node, null);
+      if (v2 === null && planV2Tables && isStyleRecordV2Row(raw)) {
+        v2 = { words: raw, tables: planV2Tables };
+      }
+      const normalized = (raw && typeof raw === 'object') || v2 !== null
+        ? normalizeStyle(raw, sideTables, extras, v2)
+        : null;
       styleCache.set(node, normalized);
       return normalized;
     }
     const raw = getRawStyle(node);
     const extras = getBoxExtrasOptional(node);
-    const v2 = isTextNode(node) ? styleRecordV2ForTextNode(node) : styleRecordV2ForNode(node, null);
-    return raw && typeof raw === 'object' ? normalizeStyle(raw, sideTables, extras, v2) : null;
+    let v2 = isTextNode(node) ? styleRecordV2ForTextNode(node) : styleRecordV2ForNode(node, null);
+    if (v2 === null && planV2Tables && isStyleRecordV2Row(raw)) {
+      v2 = { words: raw, tables: planV2Tables };
+    }
+    return (raw && typeof raw === 'object') || v2 !== null
+      ? normalizeStyle(raw, sideTables, extras, v2)
+      : null;
   }
 
   function getStyle(node) {
@@ -9954,7 +9034,18 @@ export function buildRenderPlan(input = {}) {
         // per-record pause-elapsed parameters; `recordElapsedMs` /
         // `__pauseElapsedOverride` stay runtime-side pause bookkeeping only
         // (documented migration gap, no JS fallback sampler here).
-        const v2SampleContext = styleRecordV2ForNode(originNode, pseudo);
+        let v2SampleContext = styleRecordV2ForNode(originNode, pseudo);
+        if (v2SampleContext === null && planV2Tables && originNode && typeof originNode === 'object') {
+          let sampleRaw = null;
+          try {
+            sampleRaw = getRawStyle(originNode);
+          } catch (_sampleRawError) {
+            sampleRaw = null;
+          }
+          if (isStyleRecordV2Row(sampleRaw)) {
+            v2SampleContext = { words: sampleRaw, tables: planV2Tables };
+          }
+        }
         if (v2SampleContext && v2SampleContext.words && v2SampleContext.tables) {
           try {
             animated = sampleAnimatedStyleViaCore(v2SampleContext, originNode, pseudo);
@@ -10927,11 +10018,14 @@ export function buildRenderPlan(input = {}) {
       }
     }
     const descriptorWords = entry.descriptor && entry.descriptor !== null ? entry.descriptor.styleRecordV2 : undefined;
-    const v2Pseudo = styleRecordV2ForNode(
+    let v2Pseudo = styleRecordV2ForNode(
       entry.originNode,
       entry.pseudo,
       isStyleRecordV2Words(descriptorWords) ? descriptorWords : undefined,
     );
+    if (v2Pseudo === null && planV2Tables && isStyleRecordV2Row(entry.rawStyle)) {
+      v2Pseudo = { words: entry.rawStyle, tables: planV2Tables };
+    }
     entry.normalizedStyle = normalizeStyle(entry.rawStyle, sideTables, extras, v2Pseudo);
     if (Array.isArray(entry.backgroundLayers)) {
       const nextStyle = copyStyleV2Meta(entry.normalizedStyle, { ...entry.normalizedStyle, backgroundLayers: entry.backgroundLayers });

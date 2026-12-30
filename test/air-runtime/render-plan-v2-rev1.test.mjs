@@ -8,20 +8,24 @@ import assert from 'node:assert/strict';
 import { StyleResolver } from '../../src/air-style/resolver.mjs';
 import { buildRenderPlan, normalizeStyle } from '../../src/air-runtime/render-plan.mjs';
 import {
+  DISPLAY,
   STYLE_U32,
   readStyleU32,
 } from '../../src/air-contracts/style-contract.mjs';
 import {
   STYLE_RECORD_V2_SCHEMA_REV,
   STYLE_RECORD_V2_SCHEMA_REV_V1,
+  STYLE_V2_ENUM,
   STYLE_V2_REV1_DISPLAY_OVERRIDE,
   STYLE_V2_REV1_TEXT_OVERFLOW,
   STYLE_V2_REV1_TRANSFORM_PCT,
   STYLE_V2_REV1_VERTICAL_ALIGN_UNIT,
   STYLE_V2_REV1_WORD,
+  STYLE_V2_WORD,
   decodeStyleRecordV2Strict,
 } from '../../src/air-contracts/style-record-v2.mjs';
 import { SIDE_TABLE_REF_WORD } from '../../src/air-contracts/style-side-tables-core.mjs';
+import { StyleRecordV2NormalizeError } from '../../src/air-runtime/style-record-v2-normalize.mjs';
 
 const VP = { width: 400, height: 300, dpr: 1 };
 const LEGACY_DISPLAY_KEYWORDS = [
@@ -332,4 +336,153 @@ test('rev1 textOverflow cross-check normalizes extras shapes like the consumer (
     assert.equal(hasV2Meta(style), false, `${label}: contradictory textOverflow rejects the rev1 record`);
     assert.deepEqual(style, normalizeStyle(record, null, extras, null), `${label}: legacy normalization wins`);
   }
+});
+
+function expectV2Typed(fn, code, label) {
+  let error = null;
+  try {
+    fn();
+  } catch (err) {
+    error = err;
+  }
+  assert.ok(error, `${label}: expected typed throw, got none`);
+  assert.ok(error instanceof StyleRecordV2NormalizeError, `${label}: expected StyleRecordV2NormalizeError, got ${error && error.name}`);
+  assert.equal(error.code, code, `${label}: error code (${error.message})`);
+  return error;
+}
+
+test('M308 v2-only rev1 (record=null): displayOverride/textOverflow/side rows decode, rev0 accepted', () => {
+  const { resolver, scene, res } = setup();
+  const card = scene.card;
+  const record = res.styles.get(card);
+  const rev1 = rev1WordsFor(card, res, {
+    [STYLE_V2_REV1_WORD.TEXT_OVERFLOW]: STYLE_V2_REV1_TEXT_OVERFLOW.ellipsis,
+    [STYLE_V2_REV1_WORD.VERTICAL_ALIGN_UNIT]: STYLE_V2_REV1_VERTICAL_ALIGN_UNIT.px,
+    [STYLE_V2_REV1_WORD.VERTICAL_ALIGN_VALUE]: F32_2PX_BITS,
+  });
+  const v2Only = normalizeStyle(null, null, null, {
+    styleRecordV2: rev1,
+    sideTablesV2: res.sideTablesV2,
+  });
+  assert.equal(hasV2Meta(v2Only), true, 'v2-only rev1 keeps v2 meta');
+  assert.equal(v2Only.display, DISPLAY.BLOCK, 'display from rev1 displayOverride/word');
+  assert.equal(v2Only.textOverflow, 'ellipsis', 'textOverflow decoded from rev1 word 121');
+  assert.equal(v2Only.textShadowRef.length, 0, 'text-shadow half empty for box-only shadow');
+  const meta = v2Only[Object.getOwnPropertySymbols(v2Only)[0]];
+  assert.equal(meta.shadow.boxLayers.length, 1, 'v2 shadows row drives box shadows');
+  assert.equal(meta.shadow.boxLayers[0].blur, 4);
+
+  // Raw-row form equals the explicit-context form.
+  const rawRow = normalizeStyle(rev1, null, null, { words: rev1, sideTablesV2: res.sideTablesV2 });
+  assert.deepEqual(rawRow, v2Only, 'raw v2 row rev1 equals null-raw form');
+
+  // The legacy oracle agrees on every field except textOverflow: the v1
+  // record oracle only carries text-overflow through extras, while the v2-only
+  // path decodes it from rev1 word 121.
+  const legacy = normalizeStyle(record, res.sideTables, resolver.getBoxExtras(card));
+  const { textOverflow: _v2TextOverflow, ...v2Rest } = v2Only;
+  const { textOverflow: _legacyTextOverflow, ...legacyRest } = legacy;
+  assert.deepEqual(v2Rest, legacyRest, 'v2-only rev1 equals the legacy oracle outside textOverflow');
+
+  // Table-internal display: layout word is `block`, rev1 displayOverride wins.
+  const tableCell = new Uint32Array(rev1);
+  tableCell[STYLE_V2_WORD.DISPLAY] = STYLE_V2_ENUM.display.block;
+  tableCell[STYLE_V2_REV1_WORD.DISPLAY_OVERRIDE] = 21; // STYLE_V2_REV1_DISPLAY_OVERRIDE['table-cell']
+  const tableCellStyle = normalizeStyle(null, null, null, {
+    styleRecordV2: tableCell,
+    sideTablesV2: res.sideTablesV2,
+  });
+  assert.equal(tableCellStyle.display, DISPLAY.TABLE_CELL, 'rev1 displayOverride carries table-cell');
+  assert.equal(tableCellStyle.textOverflow, 'ellipsis');
+
+  // Rev0 (zeroed 120..127) is accepted by the v2-only path: no textOverflow,
+  // display from word 1, same side-row output.
+  const rev0 = new Uint32Array(rev1);
+  rev0[STYLE_RECORD_V2_SCHEMA_REV] = STYLE_RECORD_V2_SCHEMA_REV;
+  for (let word = STYLE_V2_REV1_WORD.DISPLAY_OVERRIDE; word < 128; word += 1) rev0[word] = 0;
+  const rev0Style = normalizeStyle(null, null, null, {
+    styleRecordV2: rev0,
+    sideTablesV2: res.sideTablesV2,
+  });
+  assert.equal(hasV2Meta(rev0Style), true, 'rev0 v2-only keeps v2 meta');
+  assert.equal(rev0Style.textOverflow, null, 'rev0 carries no textOverflow overlay');
+  assert.equal(rev0Style.display, DISPLAY.BLOCK);
+  const { textOverflow: _rev0TextOverflow, ...rev0Rest } = rev0Style;
+  assert.deepEqual(rev0Rest, v2Rest, 'rev0 and rev1-only-overlay fields agree outside textOverflow');
+
+  // Plan: styleOf returning the rev1 v2 row drives the v2 shadows row without
+  // any provider or v1 side tables.
+  const v2Plan = planWithV2(scene, res, (node) => {
+    if (node === card) return rev1;
+    return node && node.styleRecordV2 ? node.styleRecordV2 : null;
+  }, {
+    sideTables: null,
+    styleRecordV2SideTables: res.sideTablesV2,
+  });
+  const v2Shadows = shadowItems(v2Plan);
+  assert.equal(v2Shadows.length, 1, 'rev1 raw-row plan emits the v2 shadow');
+  assert.equal(v2Shadows[0].nodeId, card.nodeId);
+  assert.equal(v2Shadows[0].extra[0], 4, 'shadow blur from the v2 shadows row');
+});
+
+test('M308 v2-only rev1 invalid rows fail closed typed (no legacy/default fallback)', () => {
+  const { scene, res } = setup();
+  const card = scene.card;
+  const pct = scene.pct;
+  const validCard = rev1WordsFor(card, res);
+  const tables = res.sideTablesV2;
+  const run = (words) => normalizeStyle(null, null, null, { styleRecordV2: words, sideTablesV2: tables });
+
+  let err = expectV2Typed(
+    () => run((() => { const w = new Uint32Array(validCard); w[0] = 2; return w; })()),
+    'INVALID_STYLE_RECORD_V2',
+    'unsupported rev',
+  );
+  assert.equal(err.causeCode, 'UnsupportedSchemaRev');
+  err = expectV2Typed(
+    () => run((() => { const w = new Uint32Array(validCard); w[126] = 1; return w; })()),
+    'INVALID_STYLE_RECORD_V2',
+    'rev1 reserved word 126',
+  );
+  assert.equal(err.causeCode, 'ReservedWordNonZero');
+  err = expectV2Typed(
+    () => run((() => {
+      const w = new Uint32Array(validCard);
+      w[STYLE_V2_REV1_WORD.TEXT_OVERFLOW] = 3;
+      return w;
+    })()),
+    'INVALID_STYLE_RECORD_V2',
+    'rev1 textOverflow out of range',
+  );
+  assert.equal(err.causeCode, 'InvalidEnum');
+  err = expectV2Typed(
+    () => run((() => {
+      const w = new Uint32Array(validCard);
+      w[STYLE_V2_REV1_WORD.DISPLAY_OVERRIDE] = 22;
+      return w;
+    })()),
+    'INVALID_STYLE_RECORD_V2',
+    'rev1 displayOverride out of range',
+  );
+  assert.equal(err.causeCode, 'InvalidEnum');
+  err = expectV2Typed(
+    () => run((() => {
+      const w = new Uint32Array(rev1WordsFor(pct, res));
+      w[STYLE_V2_REV1_WORD.TRANSFORM_PCT_FLAGS] = 0;
+      return w;
+    })()),
+    'INVALID_STYLE_RECORD_V2',
+    'rev1 transformPctFlags disagrees with transforms row',
+  );
+  assert.equal(err.causeCode, 'TransformPctFlagsMismatch');
+  // Raw-row form takes the same path.
+  expectV2Typed(
+    () => {
+      const w = new Uint32Array(validCard);
+      w[0] = 2;
+      return normalizeStyle(w, null, null, { words: w, tables });
+    },
+    'INVALID_STYLE_RECORD_V2',
+    'raw-row unsupported rev',
+  );
 });
