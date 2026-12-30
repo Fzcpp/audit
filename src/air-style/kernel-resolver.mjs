@@ -109,11 +109,14 @@ const WASM_SOURCE_KEYS = Object.freeze([
   'bytes',
   'wasm',
   'wasmModule',
+  'styleKernelWasmModule',
+  'module',
   'loadBytes',
   'loadWasmBytes',
 ]);
 const BINDING_KEYS = Object.freeze([
   'core',
+  'styleCore',
   'styleKernelCore',
   'unifiedCore',
   'exports',
@@ -583,10 +586,34 @@ function buildFacade(options, binding) {
     return top;
   }
 
+  // Enumerable global pseudo-state sources can be folded into a cache key;
+  // node-aware / opaque sources (function, Map, WeakMap, per-node object) get
+  // null so callers never reuse a snapshot across an opaque source.
+  function globalPseudoStatesKey(pseudoStates) {
+    if (pseudoStates === undefined || pseudoStates === null) return 'default';
+    if (typeof pseudoStates === 'string') return `g:${pseudoStates.toLowerCase()}`;
+    if (pseudoStates instanceof Set || Array.isArray(pseudoStates)) {
+      const list = Array.from(pseudoStates, (s) => (typeof s === 'string' ? s : String(s)).toLowerCase()).sort();
+      return `g:${list.join('')}`;
+    }
+    if (typeof pseudoStates === 'object'
+      && !(pseudoStates instanceof Map)
+      && !(typeof WeakMap !== 'undefined' && pseudoStates instanceof WeakMap)) {
+      const keys = Object.keys(pseudoStates);
+      if (keys.every((k) => typeof pseudoStates[k] === 'boolean')) {
+        return `g:${keys.filter((k) => pseudoStates[k]).map((k) => k.toLowerCase()).sort().join('')}`;
+      }
+    }
+    return null;
+  }
+
   function contextKeyOf(normalized, optionsObject) {
     const opts = optionsObject && typeof optionsObject === 'object' ? optionsObject : {};
-    const ps = opts.pseudoStates === undefined || opts.pseudoStates === null ? 'none' : String(typeof opts.pseudoStates);
-    return `${normalized.width}x${normalized.height}|${normalized.safeArea.top},${normalized.safeArea.right},${normalized.safeArea.bottom},${normalized.safeArea.left}|${normalized.pointer}|${normalized.hover}|${normalized.anyPointer}|${normalized.anyHover}|${normalized.prefersReducedMotion}|${normalized.aspectRatio}|${defaultFontSize}|${uaDefaults ? 1 : 0}|${ps}`;
+    const psKey = globalPseudoStatesKey(opts.pseudoStates);
+    return {
+      cacheable: psKey !== null,
+      key: `${normalized.width}x${normalized.height}|${normalized.safeArea.top},${normalized.safeArea.right},${normalized.safeArea.bottom},${normalized.safeArea.left}|${normalized.pointer}|${normalized.hover}|${normalized.anyPointer}|${normalized.anyHover}|${normalized.prefersReducedMotion}|${normalized.aspectRatio}|${defaultFontSize}|${uaDefaults ? 1 : 0}|${psKey === null ? 'opaque' : psKey}`,
+    };
   }
 
   function resolveSnapshot(root, options, allowOverride) {
@@ -597,8 +624,8 @@ function buildFacade(options, binding) {
     const opts = options && typeof options === 'object' ? options : {};
     const normalized = normalizeResolverViewport(opts);
     const contextKey = contextKeyOf(normalized, opts);
-    if (state.lastContextKey !== null && state.lastContextKey !== contextKey) state.generation += 1;
-    state.lastContextKey = contextKey;
+    if (state.lastContextKey !== null && state.lastContextKey !== contextKey.key) state.generation += 1;
+    state.lastContextKey = contextKey.key;
 
     const treeOptions = {
       viewport: { width: normalized.width, height: normalized.height },
@@ -745,6 +772,8 @@ function buildFacade(options, binding) {
       nodeErrors: Object.freeze(nodeErrors.slice()),
       viewportWidth: normalized.width,
       viewportHeight: normalized.height,
+      contextKey: contextKey.key,
+      contextCacheable: contextKey.cacheable,
     };
     state.prevElementRows = nextPrev;
     state.lastRoot = root;
@@ -785,12 +814,20 @@ function buildFacade(options, binding) {
     if (!isObjectLike(node)) return null;
     const root = rootForNode(node);
     const snap = state.snapshot;
-    if (snap && snap.root === root && options === undefined) return snap;
-    if (options === undefined) {
-      // Cached snapshot for another tree (or none yet): resolve this node's tree.
-      return resolveSnapshot(root, {});
+    if (snap && snap.root === root) {
+      if (options === undefined) return snap;
+      // Getter snapshot reuse: when the normalized context key matches the
+      // last resolved snapshot (and the pseudo-state source is enumerable),
+      // reuse the snapshot instead of re-encoding + re-resolving the full
+      // tree per getter call. Callers that mutated the tree in place must run
+      // resolveTree/resolveDirty first (same contract as getStyleRecordV2);
+      // resolveNode/resolvePseudo always re-resolve when options are given.
+      const normalized = normalizeResolverViewport(options);
+      const contextKey = contextKeyOf(normalized, options);
+      if (contextKey.cacheable && snap.contextCacheable && snap.contextKey === contextKey.key) return snap;
+      return resolveSnapshot(root, options);
     }
-    return resolveSnapshot(root, options);
+    return resolveSnapshot(root, options === undefined ? {} : options);
   }
 
   function rowForNodeOrPseudo(node, pseudoOrOptions) {

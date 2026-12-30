@@ -63,10 +63,10 @@ export const BASE_HIDE_RULES_APR1_HEX = '415052310100000000000000010000000100000
 
 let baseHideBytesCache = null;
 
-/** Decoded bytes of the embedded BASE_HIDE_RULES APR1 table. */
+/** Decoded bytes of the embedded BASE_HIDE_RULES APR1 table (fresh copy). */
 export function getBaseHideRulesApr1Bytes() {
   if (baseHideBytesCache === null) baseHideBytesCache = hexToBytes(BASE_HIDE_RULES_APR1_HEX);
-  return baseHideBytesCache;
+  return baseHideBytesCache.slice();
 }
 
 function rulesError(message, details = {}) {

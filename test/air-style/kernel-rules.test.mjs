@@ -63,6 +63,12 @@ test('M250 BASE_HIDE_RULES APR1 constant decodes to the exact BASE_HIDE_RULES en
   const decoded = decodePrecompiledRules(bytes);
   assert.equal(decoded.rules.length, 1);
   assert.deepEqual(decoded.rules[0], expectedBaseRule());
+  // Returned bytes are a fresh copy: mutating them cannot poison later merges.
+  const bytesCopy = getBaseHideRulesApr1Bytes();
+  assert.notEqual(bytesCopy, bytes);
+  bytesCopy[0] = 0x00;
+  assert.equal(getBaseHideRulesApr1Bytes()[0], 0x41, 'cache not poisoned by caller mutation');
+  assert.equal(scanApr1Table(getBaseHideRulesApr1Bytes()).ruleCount, 1);
   const scan = scanApr1Table(bytes);
   assert.equal(scan.ruleCount, 1);
   assert.equal(scan.flags, 0);

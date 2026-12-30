@@ -764,7 +764,45 @@ test('M250 resolveDirty = full-tree resolve + row diff producing recomputedNodes
 // 8. unified core binding + async loader
 // ---------------------------------------------------------------------------
 
-test('M250 kernel binding paths: standalone adapter + async loader, stale unified core fails closed', async () => {
+test('M250 getter snapshot reuse by normalized context key', () => {
+  const rules = [
+    { selector: '.a', declarations: { color: '#112233', 'flex-basis': '10px' } },
+    { selector: '.a:hover', declarations: { color: '#445566' } },
+  ];
+  const facade = makeFacade(rules);
+  const node = el('div', { className: 'a' });
+  const root = doc([node]);
+  const viewport = { width: 1000, height: 800 };
+  facade.resolveTree(root, { viewport });
+  const rowBefore = facade.getStyleRecordV2(node);
+  assert.ok(rowBefore instanceof Uint32Array);
+  facade.getTextOverflow(node, { viewport });
+  facade.getVerticalAlign(node, { viewport });
+  facade.getRootFontSize(node, { viewport });
+  facade.getFlexBasis(node, { viewport });
+  facade.getTableStyle(node, { viewport });
+  assert.equal(facade.getStyleRecordV2(node), rowBefore, 'same normalized context key reuses the resolved snapshot');
+
+  facade.getRootFontSize(node, { viewport: { width: 500, height: 400 } });
+  assert.notEqual(facade.getStyleRecordV2(node), rowBefore, 'a changed resolved viewport re-resolves the snapshot');
+  const rowAfterViewport = facade.getStyleRecordV2(node);
+
+  // Node-aware pseudo-state sources are opaque and never cache-reused.
+  facade.getRootFontSize(node, { viewport: { width: 500, height: 400 }, pseudoStates: () => [] });
+  assert.notEqual(facade.getStyleRecordV2(node), rowAfterViewport, 'opaque pseudoStates source re-resolves');
+  const rowAfterOpaque = facade.getStyleRecordV2(node);
+
+  // Enumerable global pseudo-state sources are part of the cache key.
+  facade.getRootFontSize(node, { viewport: { width: 500, height: 400 }, pseudoStates: ['hover'] });
+  const rowAfterHover = facade.getStyleRecordV2(node);
+  facade.getRootFontSize(node, { viewport: { width: 500, height: 400 }, pseudoStates: ['hover'] });
+  assert.equal(facade.getStyleRecordV2(node), rowAfterHover, 'identical global pseudoStates reuse the snapshot');
+  assert.notEqual(rowAfterHover, rowAfterOpaque);
+  facade.getRootFontSize(node, { viewport: { width: 500, height: 400 }, pseudoStates: ['focus'] });
+  assert.notEqual(facade.getStyleRecordV2(node), rowAfterHover, 'changed global pseudoStates re-resolve');
+});
+
+test('M250 kernel binding paths: standalone adapter + async loader + unified core parity', async () => {
   const rulesBytes = apr1FromRules([{ selector: '.card', declarations: { color: '#112233', display: 'flex' } }]);
   const root = doc([el('div', { className: 'card' })]);
   const viewport = { width: 1000, height: 800 };
@@ -790,6 +828,21 @@ test('M250 kernel binding paths: standalone adapter + async loader, stale unifie
   );
   assert.deepEqual(exportsResult.sideTablesV2, standaloneResult.sideTablesV2);
 
+  // Module source aliases accepted by the style-kernel bridge (`module` /
+  // `styleKernelWasmModule`).
+  const compiledModule = await WebAssembly.compile(wasmBytes());
+  for (const key of ['module', 'styleKernelWasmModule']) {
+    const facade = createStyleKernelResolver({ [key]: compiledModule, precompiledRules: rulesBytes });
+    assert.equal(facade.report().kernelKind, 'bridge', `${key} resolves through the bridge`);
+    const res = facade.resolveTree(root, { viewport });
+    assert.deepEqual(
+      Array.from(res.stylesV2.get(root.childNodes[0])),
+      Array.from(standaloneResult.stylesV2.get(root.childNodes[0])),
+      `${key} row parity`,
+    );
+    assert.deepEqual(res.sideTablesV2, standaloneResult.sideTablesV2, `${key} side-table parity`);
+  }
+
   // Async loader path.
   const asyncFacade = await createStyleKernelResolverAsync({
     loadBytes: async () => wasmBytes(),
@@ -801,20 +854,30 @@ test('M250 kernel binding paths: standalone adapter + async loader, stale unifie
     Array.from(standaloneResult.stylesV2.get(root.childNodes[0])),
   );
 
-  // Unified core v1 dist predates M248 (media-context header bit3): the
-  // capability probe fails closed instead of silently diverging on media
-  // queries / aspect-ratio matching.
+  // Unified core (current artifact rebuilt with the M248 media-context style
+  // kernel) accepts the AST1 v2 probe and resolves identically to the
+  // standalone kernel; the `styleCore` alias routes through the same adapter.
   const coreBytes = new Uint8Array(readFileSync(CORE_WASM_PATH));
   const { instance: coreInstance } = await WebAssembly.instantiate(coreBytes, {});
-  assert.throws(
-    () => createStyleKernelResolver({
-      core: { exports: coreInstance.exports, memory: coreInstance.exports.memory },
-      precompiledRules: rulesBytes,
-    }),
-    (err) => err instanceof StyleKernelResolverError
-      && err.code === STYLE_KERNEL_RESOLVER_ERROR.KERNEL_ABI_UNSUPPORTED
-      && /AST1 v2/.test(err.message),
-  );
+  const coreBinding = { exports: coreInstance.exports, memory: coreInstance.exports.memory };
+  for (const [label, options] of [
+    ['core', { core: coreBinding }],
+    ['styleCore', { styleCore: coreBinding }],
+  ]) {
+    const coreFacade = createStyleKernelResolver({ ...options, precompiledRules: rulesBytes });
+    assert.equal(coreFacade.mode, 'unified-core', `${label} adapter mode`);
+    assert.equal(coreFacade.report().kernelKind, 'adapter', `${label} kernel kind`);
+    const coreResult = coreFacade.resolveTree(root, { viewport });
+    assert.equal(coreResult.nodeErrors.length, 0, `${label} no row errors`);
+    assert.deepEqual(
+      Array.from(coreResult.stylesV2.get(root.childNodes[0])),
+      Array.from(standaloneResult.stylesV2.get(root.childNodes[0])),
+      `${label} row parity`,
+    );
+    assert.deepEqual(coreResult.sideTablesV2, standaloneResult.sideTablesV2, `${label} side-table parity`);
+  }
+  // A stale kernel artifact whose AST1 decoder predates M248 is rejected by
+  // the construction probe (covered with a fake bridge in the negative suite).
 
   // Unified-core capability validation (STYLE bit missing) fails closed through
   // the shared style-core-adapter before any session exists.
