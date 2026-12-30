@@ -165,13 +165,14 @@ function graftedCore(capabilities = 0x1ffe) {
 }
 
 // Injected core-loader seam: boot re-validates injected handles against the
-// ABI v3 export contract (abi 3, full v3 export surface, memory, capabilities).
+// ABI v3/v4 export contract (candidate profiles [3, 4]; the profile is
+// selected from the handle's air_core_abi_version() probe).
 function coreLoaderStub(capabilities = 0x1ffe) {
   let calls = 0;
   const fn = (coreOptions) => {
     calls += 1;
     assert.equal(coreOptions.loadBytes, undefined, 'base stub must not see loadBytes');
-    assert.equal(coreOptions.abi, 3, 'boot requests the ABI v3 core profile');
+    assert.deepEqual(coreOptions.abi, [3, 4], 'boot requests the ABI v3/v4 core profile candidates');
     return graftedCore(capabilities);
   };
   fn.getCalls = () => calls;
@@ -931,4 +932,74 @@ test('M132/M233/M256 real assembly core-only boot rejects a core lacking the ful
   } finally {
     boot.dispose();
   }
+});
+
+
+test('M375 web-boot accepts the committed ABI v4 dist-v4 core (abi 4, caps 0x7ffe, 193 functions) and keeps the dist-v3 default path', async () => {
+  const v4Bytes = readDist('crates/audit-core/dist-v4/audit_core.wasm');
+  const stubAssembly = createStubAssemblyFactory();
+  const boot = createAirGameBoot({
+    env: createFakeEnv().env,
+    fetchBytes: (url) => (url === CORE_PLAIN ? Promise.resolve(v4Bytes) : Promise.reject(new Error('404 ' + url))),
+    options: {
+      html: SIMPLE_HTML,
+      coreWasmUrl: CORE_PLAIN,
+      deps: { createAssembly: stubAssembly },
+    },
+  });
+  try {
+    await boot.init();
+    assert.equal(boot.core.exports.air_core_abi_version(), 4);
+    assert.equal(boot.core.capabilities, 0x7ffe);
+    assert.equal(boot.core.exports.air_core_capabilities(), 0x7ffe);
+    assert.equal(typeof boot.core.exports.air_render_set_blend, 'function');
+    assert.equal(typeof boot.core.exports.air_render_set_resources, 'function');
+    assert.equal(stubAssembly.instances[0].record.options.unifiedCore, boot.core);
+    const diag = boot.getDiagnostics().core;
+    assert.equal(diag.enabled, true);
+    assert.equal(diag.source, 'plain');
+    assert.equal(diag.url, CORE_PLAIN);
+    assert.equal(diag.capabilities, 0x7ffe);
+    assert.equal(diag.abiVersion, 4);
+    assert.equal(diag.decompressedBytes, v4Bytes.byteLength);
+  } finally {
+    boot.dispose();
+  }
+  assert.equal(boot.core, null);
+});
+
+test('M375 web-boot ABI v4 core requires the complete 0x7ffe capability mask (0x1ffe fails closed)', async () => {
+  const v4Instance = new WebAssembly.Instance(
+    new WebAssembly.Module(readDist('crates/audit-core/dist-v4/audit_core.wasm')),
+  );
+  const exportsObj = {};
+  for (const key of Object.keys(v4Instance.exports)) exportsObj[key] = v4Instance.exports[key];
+  exportsObj.air_core_capabilities = () => 0x1ffe;
+  const boot = createAirGameBoot({
+    env: createFakeEnv().env,
+    options: { html: SIMPLE_HTML, coreWasm: { exports: exportsObj } },
+  });
+  try {
+    await assert.rejects(boot.init(), (err) => {
+      assert.equal(isAirWebBootError(err), true);
+      assert.equal(err.code, CODES.CORE_WASM_INVALID);
+      assert.equal(err.details.capabilities, 0x1ffe);
+      assert.equal(err.details.required, 0x7ffe);
+      assert.equal(err.details.known, 0x7ffe);
+      assert.equal(err.details.missing, 0x6000);
+      return true;
+    });
+    assert.equal(boot.core, null);
+  } finally {
+    boot.dispose();
+  }
+});
+
+test('M375 web-boot rejects the retired ABI v3 dist-v3 core when validated against the ABI v4 profile (direct loadCoreWasm contract)', async () => {
+  const { loadCoreWasm } = await import('../../src/air-kernel-core/core-loader.mjs');
+  const v3Bytes = readDist('crates/audit-core/dist-v3/audit_core.wasm');
+  assert.throws(
+    () => loadCoreWasm({ wasmBytes: v3Bytes, abi: 4 }),
+    (err) => err && err.code === 'CORE_LOADER_MISSING_EXPORT' && Array.isArray(err.missing) && err.missing.length === 18,
+  );
 });

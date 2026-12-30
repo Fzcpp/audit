@@ -57,12 +57,15 @@ import {
   CORE_NAMESPACES,
   CORE_NAMESPACES_V2,
   CORE_NAMESPACES_V3,
+  CORE_NAMESPACES_V4,
   CORE_NAMESPACE_CAP,
   CORE_NAMESPACE_CAP_V2,
   CORE_NAMESPACE_CAP_V3,
+  CORE_NAMESPACE_CAP_V4,
   CORE_NAMESPACE_PREFIX,
   CORE_NAMESPACE_PREFIX_V2,
   CORE_NAMESPACE_PREFIX_V3,
+  CORE_NAMESPACE_PREFIX_V4,
   describeCapabilities,
   isKnownNamespace,
   validateCapabilities,
@@ -71,9 +74,11 @@ import {
   CORE_ABI_VERSION,
   CORE_ABI_VERSION_V2,
   CORE_ABI_VERSION_V3,
+  CORE_ABI_VERSION_V4,
   CORE_NAMESPACE_EXPORTS,
   CORE_NAMESPACE_EXPORTS_V2,
   CORE_NAMESPACE_EXPORTS_V3,
+  CORE_NAMESPACE_EXPORTS_V4,
 } from './core-loader.mjs';
 import { createSessionLifecycle } from './session-lifecycle.mjs';
 import {
@@ -217,6 +222,48 @@ export const CORE_NAMESPACE_SESSION_V3 = Object.freeze({
   arena: null,
 });
 
+// ---------------------------------------------------------------------------
+// Core ABI v4 bootstrap profile (M367, M375, M348 survey). Additive over v3:
+// keeps every v3 namespace ABI version and the eight namespaces (including
+// arena); the 18 aggregated render exports (73 render functions total) and
+// the CAP_RENDER_FILTERS_GROUPS 0x2000 / CAP_RENDER_RESOURCES 0x4000 feature
+// bits ride on the same namespaces. No new namespace is added.
+// ---------------------------------------------------------------------------
+export const CORE_BOOTSTRAP_NAMESPACES_V4 = CORE_NAMESPACES_V4;
+
+export const CORE_NAMESPACE_ABI_VERSION_V4 = Object.freeze({
+  layout: 2,
+  style: 1,
+  render: 3,
+  font: null,
+  hit: 1,
+  svg: 1,
+  anim: 1,
+  arena: 1,
+});
+
+export const CORE_NAMESPACE_ABI_EXPORT_V4 = Object.freeze({
+  layout: 'air_layout_abi_version',
+  style: 'air_style_abi_version',
+  render: 'air_render_abi_version',
+  font: null,
+  hit: 'air_hit_abi_version',
+  svg: 'air_svg_abi_version',
+  anim: 'air_anim_abi_version',
+  arena: 'air_arena_handoff_abi_version',
+});
+
+export const CORE_NAMESPACE_SESSION_V4 = Object.freeze({
+  layout: CORE_NAMESPACE_SESSION_V3.layout,
+  style: CORE_NAMESPACE_SESSION_V3.style,
+  render: CORE_NAMESPACE_SESSION_V3.render,
+  font: null,
+  hit: CORE_NAMESPACE_SESSION_V3.hit,
+  svg: CORE_NAMESPACE_SESSION_V3.svg,
+  anim: CORE_NAMESPACE_SESSION_V3.anim,
+  arena: null,
+});
+
 export const CORE_BOOTSTRAP_ABI_PROFILES = Object.freeze({
   1: Object.freeze({
     abi: 1,
@@ -251,14 +298,25 @@ export const CORE_BOOTSTRAP_ABI_PROFILES = Object.freeze({
     namespaceAbiExport: CORE_NAMESPACE_ABI_EXPORT_V3,
     namespaceSession: CORE_NAMESPACE_SESSION_V3,
   }),
+  4: Object.freeze({
+    abi: 4,
+    abiVersion: CORE_ABI_VERSION_V4,
+    namespaces: CORE_NAMESPACES_V4,
+    namespaceCap: CORE_NAMESPACE_CAP_V4,
+    namespacePrefix: CORE_NAMESPACE_PREFIX_V4,
+    namespaceExports: CORE_NAMESPACE_EXPORTS_V4,
+    namespaceAbiVersion: CORE_NAMESPACE_ABI_VERSION_V4,
+    namespaceAbiExport: CORE_NAMESPACE_ABI_EXPORT_V4,
+    namespaceSession: CORE_NAMESPACE_SESSION_V4,
+  }),
 });
 
 export function resolveBootstrapAbiProfile(abi) {
   const key = abi === undefined || abi === null ? 1 : abi;
-  if (key !== 1 && key !== 2 && key !== 3) {
+  if (key !== 1 && key !== 2 && key !== 3 && key !== 4) {
     fail(
       CORE_BOOTSTRAP_ERROR.INVALID_OPTIONS,
-      `core-bootstrap: unsupported core ABI profile ${describeValue(abi)} (expected 1, 2 or 3)`,
+      `core-bootstrap: unsupported core ABI profile ${describeValue(abi)} (expected 1, 2, 3 or 4)`,
       { key: 'abi' },
     );
   }
@@ -787,9 +845,10 @@ function unavailableDescriptor(namespace, profile) {
  * the core-level contract (ABI version probe, capability mask self-consistency
  * with `air_core_capabilities()`, shared memory identity). Returns a frozen
  * `{ exports, memory, capabilities }`; throws `CoreBootstrapError`.
- * Options: `{ abi: 1|2|3 }` (default 1: abi 1 / caps 0x7e; 2: abi 2 /
- * 0xffe; 3: abi 3 / 0x1ffe; the M349-required content-info trio is part of
- * the v3 style namespace exports and gated like every other required export).
+ * Options: `{ abi: 1|2|3|4 }` (default 1: abi 1 / caps 0x7e; 2: abi 2 /
+ * 0xffe; 3: abi 3 / 0x1ffe; 4: abi 4 / 0x7ffe; the M349-required
+ * content-info trio is part of the v3/v4 style namespace exports and gated
+ * like every other required export).
  */
 export function validateBootstrapCore(core, options) {
   const opts = normalizeOptions(options);
@@ -806,7 +865,7 @@ export function validateBootstrapCore(core, options) {
  * Bootstrap binding payloads for a loaded unified core.
  *
  * @param {{ exports: object, memory: object, capabilities: number }} core
- * @param {{ require?: string | string[], abi?: 1|2|3 }} [options]
+ * @param {{ require?: string | string[], abi?: 1|2|3|4 }} [options]
  * @returns {Readonly<object>} bootstrap object with per-namespace descriptors
  *   and M113/M114 injection bindings.
  */

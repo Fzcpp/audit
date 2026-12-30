@@ -372,9 +372,15 @@
  * `presentCalls` counts every present attempt (hook/drawFn/renderer/built-in, M626);
  * `presentedFrames` counts successes only and throwing attempts count into `presentErrors`.
  *
- * Unified core wasm (M129/M183/M233/M256, default): the real AIR1 runtime
+ * Unified core wasm (M129/M183/M233/M256/M375, default): the real AIR1 runtime
  * assembly boots the single ABI v3 `audit_core.wasm` by default
- * (`crates/audit-core/dist-v3/audit_core.wasm`, abi 3, capabilities `0x1ffe`).
+ * (`crates/audit-core/dist-v3/audit_core.wasm`, abi 3, capabilities `0x1ffe`;
+ * the default path stays dist-v3 until the S3a flip). The boot core path also
+ * accepts the aggregated ABI v4 core (`crates/audit-core/dist-v4/audit_core.wasm`,
+ * abi 4, capabilities `0x7ffe`, 193 functions / 196 exports) when supplied
+ * through an explicit core form: core-loader is called with the candidate
+ * profiles `[3, 4]` and selects the profile from the core's own
+ * `air_core_abi_version()` probe.
  * Explicit sources
  * `options.coreWasmUrl` / `input.coreWasmUrl` (or `options.unifiedCore` /
  * `input.unifiedCore`, or `options.coreWasm` / `input.coreWasm`) stay
@@ -393,22 +399,25 @@
  * `allowWasmBr` or an injected decompressor opts in, 64 MiB `maxBytes` cap,
  * magic checked) or the legacy plain `fetchBytes` + unwrap path otherwise,
  * then instantiates and validates via `src/air-kernel-core/core-loader.mjs`
- * `loadCoreWasmAsync({ abi: 3 })` (ABI version 3, capability mask, the ABI v3
- * function export surface + `memory`; M349: the 3 style content-info exports
- * `air_style_content_count/_len/_ptr` are a required part of the v3 style
- * namespace — 175 required functions / 176 required exports incl. `memory`
- * (178 allowed with the two linker globals), so an absent, partial or
- * non-callable trio fails closed). A prebuilt `coreWasm` (bytes /
+ * `loadCoreWasmAsync({ abi: [3, 4] })` (ABI version 3 or 4, capability mask,
+ * the ABI v3/v4 function export surface + `memory`; M349: the 3 style
+ * content-info exports `air_style_content_count/_len/_ptr` are a required
+ * part of the v3/v4 style namespace — 175 required functions / 176 required
+ * exports incl. `memory` (178 allowed) for v3, 193 required functions / 194
+ * required exports (196 allowed) for v4, so an absent, partial or non-callable
+ * trio fails closed). A prebuilt `coreWasm` (bytes /
  * `WebAssembly.Module` / instance / exports / injected loader function) skips
  * fetching entirely; injected loader handles are re-validated against the
- * same ABI v3 export contract. The boot-owned capability check additionally
- * requires the complete linked v3 capability mask (`0x1ffe`: layout, style,
- * render, font, shared memory, zero-copy arena, text, hit-test, SVG, anim,
- * render-ext, arena handoff) with reserved bit 0 clear and no unknown bits.
+ * same ABI v3/v4 export contract. The boot-owned capability check additionally
+ * requires the complete linked capability mask for the core's ABI version
+ * (v3 `0x1ffe`: layout, style, render, font, shared memory, zero-copy arena,
+ * text, hit-test, SVG, anim, render-ext, arena handoff; v4 `0x7ffe`: the v3
+ * bits plus render filters/groups `0x2000` and render resources `0x4000`)
+ * with reserved bit 0 clear and no unknown bits.
  * Every failure fails closed: `AIR_WEB_BOOT_CORE_WASM_FETCH_FAILED` (no
  * candidate yielded bytes), `AIR_WEB_BOOT_CORE_WASM_LOAD_FAILED` (core-loader
  * rejection), or `AIR_WEB_BOOT_CORE_WASM_INVALID` (capability mask that does
- * not satisfy the ABI v3 contract) — never a silent standalone fallback. v2
+ * not satisfy the ABI v3/v4 contract) — never a silent standalone fallback. v2
  * (abi 2 / 0xffe) and v1 cores fail closed on revalidation. On success the
  * validated `{ exports, memory, capabilities }` handle is exposed as
  * `boot.core` (with `boot.unifiedCore` as an alias), forwarded verbatim to
@@ -493,7 +502,7 @@ import {
   resolveDocumentBaseUrl,
   tagLowerOf,
 } from './resources.mjs';
-import { loadCoreWasmAsync, validateCoreExports, CORE_ABI_VERSION_V3, CORE_CAPABILITY_BITS_V3 } from '../air-kernel-core/core-loader.mjs';
+import { loadCoreWasmAsync, validateCoreExports, CORE_ABI_VERSION_V3, CORE_ABI_VERSION_V4, CORE_CAPABILITY_BITS_V3, CORE_CAPABILITY_BITS_V4 } from '../air-kernel-core/core-loader.mjs';
 import { createLayoutFeedback } from './layout.mjs';
 import { installGlSourceUnwrap } from './gl-sources.mjs';
 import { INSTANCE_STRIDE_FLOATS } from '../air-contracts/instance-layout.mjs';
@@ -1315,8 +1324,10 @@ function validateFactoryInput(input) {
   const decompressBr = typeof options.decompressBr === 'function' ? options.decompressBr : null;
   const wasmBrEnabled = wasmBrRaw === true || decompressBrotli !== null || decompressBr !== null;
 
-  // M183/M233/M256 unified-core default (see the module header): the ABI v3
-  // `audit_core.wasm` (`dist-v3`) is the default real-assembly boot source. Explicit URL
+  // M183/M233/M256/M375 unified-core default (see the module header): the ABI v3
+  // `audit_core.wasm` (`dist-v3`) is the default real-assembly boot source
+  // until the S3a flip; an explicit core form may supply the aggregated ABI v4
+  // core (`dist-v4`), which boot validates against the v4 contract. Explicit URL
   // (`coreWasmUrl`), a prebuilt `unifiedCore` handle, or a `coreWasm` source
   // (bytes / module / instance / exports / loader function) are still
   // accepted; the three explicit forms remain mutually exclusive. Absent all
@@ -7465,6 +7476,12 @@ export function createAirGameBoot(input = {}) {
     // `AIR_WEB_BOOT_CORE_WASM_*` code — never a silent standalone fallback.
     let resolvedCore = null;
     if (cfg.coreEnabled) {
+      // M375: the boot core path accepts both the committed ABI v3 core
+      // (dist-v3, the default path until the S3a flip) and the aggregated
+      // ABI v4 core (dist-v4). The candidate list is passed to the
+      // core-loader, which selects the profile from the core's own
+      // air_core_abi_version() probe; anything else fails closed.
+      const CORE_ACCEPTED_ABI_VERSIONS = Object.freeze([CORE_ABI_VERSION_V3, CORE_ABI_VERSION_V4]);
       const loadCore = async (coreOptions) => {
         if (cfg.loadCoreWasmFn) {
           let loaded;
@@ -7484,15 +7501,17 @@ export function createAirGameBoot(input = {}) {
               {},
             );
           }
-          // M233/M256: re-validate injected handles against the ABI v3 export
-          // contract (abi 3, full v3 function surface, memory, capabilities).
+          // M233/M256/M375: re-validate injected handles against the ABI v3/v4
+          // export contract (candidate profiles [3, 4]; the profile is selected
+          // from the handle's air_core_abi_version() probe, full function
+          // surface, memory, capabilities).
           let validated;
           try {
-            validated = validateCoreExports(loaded.exports, { abi: CORE_ABI_VERSION_V3 });
+            validated = validateCoreExports(loaded.exports, { abi: [...CORE_ACCEPTED_ABI_VERSIONS] });
           } catch (err) {
             throw airWebBootError(
               CODES.CORE_WASM_LOAD_FAILED,
-              `air-web-boot: injected core loader returned an invalid ABI v3 core: ${errorMessage(err)}`,
+              `air-web-boot: injected core loader returned an invalid ABI v3/v4 core: ${errorMessage(err)}`,
               { cause: err, coreCode: err && err.code ? err.code : null },
             );
           }
@@ -7519,31 +7538,70 @@ export function createAirGameBoot(input = {}) {
         }
       };
       const coreOptionsFor = (extra) => {
-        const coreOptions = { ...extra, abi: CORE_ABI_VERSION_V3 };
+        const coreOptions = { ...extra, abi: [...CORE_ACCEPTED_ABI_VERSIONS] };
         if (cfg.coreWebAssembly !== undefined) coreOptions.WebAssembly = cfg.coreWebAssembly;
         return coreOptions;
       };
-      // ABI v3 core contract (M233/M256): the boot path consumes the complete
-      // linked namespace set from the unified core (layout, style, render,
-      // font, shared memory, zero-copy arena, text, hit-test, SVG, anim,
-      // render-ext, arena handoff). Reserved bit 0 must stay clear; unknown
-      // bits fail closed.
-      const CORE_CAP_RESERVED = CORE_CAPABILITY_BITS_V3.RESERVED;
-      const CORE_KNOWN_MASK = CORE_CAPABILITY_BITS_V3.KNOWN_MASK;
-      const CORE_REQUIRED_MASK = CORE_KNOWN_MASK;
-      const assertCoreCapabilities = (handleObj) => {
+      // ABI v3/v4 core contract (M233/M256/M375): the boot path consumes the
+      // complete linked namespace set from the unified core (layout, style,
+      // render, font, shared memory, zero-copy arena, text, hit-test, SVG,
+      // anim, render-ext, arena handoff; ABI v4 additionally requires the
+      // render filters/groups 0x2000 and render resources 0x4000 feature
+      // bits). Reserved bit 0 must stay clear; unknown bits fail closed. The
+      // default core path stays the committed dist-v3 (ABI 3, 0x1ffe) artifact
+      // until the S3a flip; an explicit ABI v4 core (dist-v4) is accepted and
+      // validated against the v4 contract (0x7ffe).
+      const CORE_CAPABILITY_CONTRACTS = Object.freeze({
+        [CORE_ABI_VERSION_V3]: Object.freeze({
+          label: 'ABI v3',
+          reserved: CORE_CAPABILITY_BITS_V3.RESERVED,
+          known: CORE_CAPABILITY_BITS_V3.KNOWN_MASK,
+          required: CORE_CAPABILITY_BITS_V3.KNOWN_MASK,
+        }),
+        [CORE_ABI_VERSION_V4]: Object.freeze({
+          label: 'ABI v4',
+          reserved: CORE_CAPABILITY_BITS_V4.RESERVED,
+          known: CORE_CAPABILITY_BITS_V4.KNOWN_MASK,
+          required: CORE_CAPABILITY_BITS_V4.KNOWN_MASK,
+        }),
+      });
+      const coreAbiVersionOf = (handleObj) => {
+        let fn;
+        try {
+          fn = handleObj && handleObj.exports ? handleObj.exports.air_core_abi_version : undefined;
+        } catch {
+          fn = undefined;
+        }
+        if (typeof fn !== 'function') return null;
+        let value;
+        try {
+          value = fn.call(handleObj.exports);
+        } catch {
+          return null;
+        }
+        return typeof value === 'number' && Number.isInteger(value) ? value : null;
+      };
+      const assertCoreCapabilities = (handleObj, abiVersion) => {
+        const contract = CORE_CAPABILITY_CONTRACTS[abiVersion];
+        if (!contract) {
+          throw airWebBootError(
+            CODES.CORE_WASM_INVALID,
+            `air-web-boot: unified core ABI version ${String(abiVersion)} is unsupported (expected ${CORE_ACCEPTED_ABI_VERSIONS.join(' or ')})`,
+            { abiVersion, supported: [...CORE_ACCEPTED_ABI_VERSIONS] },
+          );
+        }
         const capabilities = handleObj && typeof handleObj.capabilities === 'number' ? handleObj.capabilities >>> 0 : null;
-        const missing = capabilities === null ? CORE_REQUIRED_MASK : (CORE_REQUIRED_MASK & ~capabilities) >>> 0;
-        const unknown = capabilities === null ? 0 : (capabilities & ~CORE_KNOWN_MASK) >>> 0;
+        const missing = capabilities === null ? contract.required : (contract.required & ~capabilities) >>> 0;
+        const unknown = capabilities === null ? 0 : (capabilities & ~contract.known) >>> 0;
         const invalid = capabilities === null
-          || (capabilities & CORE_CAP_RESERVED) !== 0
+          || (capabilities & contract.reserved) !== 0
           || unknown !== 0
           || missing !== 0;
         if (invalid) {
           throw airWebBootError(
             CODES.CORE_WASM_INVALID,
-            `air-web-boot: unified core capabilities ${capabilities} do not satisfy the ABI v3 contract (required/known mask 0x${CORE_KNOWN_MASK.toString(16)}, reserved bit 0 = 0, missing 0x${missing.toString(16)}, unknown 0x${unknown.toString(16)})`,
-            { capabilities, required: CORE_REQUIRED_MASK, known: CORE_KNOWN_MASK, missing, unknown },
+            `air-web-boot: unified core capabilities ${capabilities} do not satisfy the ${contract.label} contract (required/known mask 0x${contract.known.toString(16)}, reserved bit 0 = 0, missing 0x${missing.toString(16)}, unknown 0x${unknown.toString(16)})`,
+            { capabilities, required: contract.required, known: contract.known, missing, unknown },
           );
         }
       };
@@ -7555,12 +7613,14 @@ export function createAirGameBoot(input = {}) {
           ? cfg.unifiedCore.exports
           : cfg.unifiedCore;
         resolvedCore = await loadCore(coreOptionsFor({ exports: prebuiltExports }));
-        assertCoreCapabilities(resolvedCore);
-        coreInfo = { source: 'prebuilt', url: null, capabilities: resolvedCore.capabilities >>> 0, abiVersion: CORE_ABI_VERSION_V3 };
+        const prebuiltAbi = coreAbiVersionOf(resolvedCore);
+        assertCoreCapabilities(resolvedCore, prebuiltAbi);
+        coreInfo = { source: 'prebuilt', url: null, capabilities: resolvedCore.capabilities >>> 0, abiVersion: prebuiltAbi };
       } else if (cfg.coreWasm !== null) {
         resolvedCore = await loadCore(coreOptionsFor({ loadBytes: cfg.coreWasm }));
-        assertCoreCapabilities(resolvedCore);
-        coreInfo = { source: 'prebuilt', url: null, capabilities: resolvedCore.capabilities >>> 0, abiVersion: CORE_ABI_VERSION_V3 };
+        const coreWasmAbi = coreAbiVersionOf(resolvedCore);
+        assertCoreCapabilities(resolvedCore, coreWasmAbi);
+        coreInfo = { source: 'prebuilt', url: null, capabilities: resolvedCore.capabilities >>> 0, abiVersion: coreWasmAbi };
       } else {
         const coreEnvHref = env && env.location && typeof env.location.href === 'string' && env.location.href.length > 0
           ? env.location.href
@@ -7597,12 +7657,13 @@ export function createAirGameBoot(input = {}) {
         }
         checkDisposed('core-wasm');
         resolvedCore = await loadCore(coreOptionsFor({ wasmBytes: fetchedCore.bytes }));
-        assertCoreCapabilities(resolvedCore);
+        const fetchedAbi = coreAbiVersionOf(resolvedCore);
+        assertCoreCapabilities(resolvedCore, fetchedAbi);
         coreInfo = {
           source: fetchedCore.source || 'plain',
           url: lastCoreUrl,
           capabilities: resolvedCore.capabilities >>> 0,
-          abiVersion: CORE_ABI_VERSION_V3,
+          abiVersion: fetchedAbi,
           compressedBytes: typeof fetchedCore.compressedBytes === 'number' ? fetchedCore.compressedBytes : null,
           decompressedBytes: typeof fetchedCore.decompressedBytes === 'number' ? fetchedCore.decompressedBytes : fetchedCore.bytes.byteLength,
         };

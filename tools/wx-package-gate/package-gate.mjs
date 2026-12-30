@@ -77,12 +77,14 @@ export function isNonCanonicalWasmPath(relPath) {
 // the canonical rule above is the only contract and reports this fixed marker.
 export const AUDIT_WASM_PLACEMENT_MODE = 'core';
 
-// M92/M196/M223/M232/M256/M289/M349: pinned final-form export surface for the
-// single unified core (ABI v3, 176 required / 178 allowed: 173 namespace
-// functions + 2 core ABI exports + memory required; __data_end/__heap_base
-// allowed but optional; M289 added the 3 style content-info exports
-// air_style_content_count / _len / _ptr and M349 promoted them to required
-// v3 namespace exports). Mirrors src/platform/wx/wx-wasm-loader.mjs
+// M92/M196/M223/M232/M256/M289/M349/M367/M375: pinned final-form export
+// surface for the single unified core (ABI v4, 194 required / 196 allowed:
+// 191 namespace functions + 2 core ABI exports + memory required;
+// __data_end/__heap_base allowed but optional; the 3 style content-info
+// exports air_style_content_count / _len / _ptr are required namespace
+// exports; ABI v4 aggregates the 18 additive S2e/S2d render exports over v3,
+// render namespace 73 = 55 v3 + 13 filters/groups + 5 resources/image-item).
+// Mirrors src/platform/wx/wx-wasm-loader.mjs
 // (AUDIT_CORE_*_EXPORTS) but stays a
 // self-contained literal: tools/ must not import src/ (the wx-build manifest
 // and this gate share the package paths above by literal pinning, and tests
@@ -177,6 +179,15 @@ const AUDIT_CORE_NAMESPACE_EXPORT_NAMES = Object.freeze([
   'air_render_clip_table_width',
   'air_render_draw_item_count',
   'air_render_draw_items_ptr',
+  'air_render_filter_function_count',
+  'air_render_filter_function_ptr',
+  'air_render_filter_function_stride_floats',
+  'air_render_filter_state_count',
+  'air_render_filter_state_ptr',
+  'air_render_filter_state_stride_floats',
+  'air_render_filter_step_count',
+  'air_render_filter_step_ptr',
+  'air_render_filter_step_stride_floats',
   'air_render_glyph_stride_u32',
   'air_render_grad_table_len',
   'air_render_grad_table_present',
@@ -187,6 +198,12 @@ const AUDIT_CORE_NAMESPACE_EXPORT_NAMES = Object.freeze([
   'air_render_grad_table_width',
   'air_render_gradient_stop_stride_u32',
   'air_render_gradient_stride_u32',
+  'air_render_group_count',
+  'air_render_group_ptr',
+  'air_render_group_stride_floats',
+  'air_render_image_item_count',
+  'air_render_image_item_ptr',
+  'air_render_image_item_stride_floats',
   'air_render_input_capacity_u32',
   'air_render_input_ensure_capacity',
   'air_render_instance_count',
@@ -202,10 +219,13 @@ const AUDIT_CORE_NAMESPACE_EXPORT_NAMES = Object.freeze([
   'air_render_plan_version',
   'air_render_protocol_error_len',
   'air_render_protocol_error_ptr',
+  'air_render_resource_stride_u32',
   'air_render_run_stride_u32',
   'air_render_session_free',
   'air_render_session_new',
+  'air_render_set_blend',
   'air_render_set_gradients',
+  'air_render_set_resources',
   'air_render_set_side_tables',
   'air_render_set_side_tables_from_segment',
   'air_render_set_styles',
@@ -267,18 +287,20 @@ const AUDIT_CORE_NAMESPACE_EXPORT_NAMES = Object.freeze([
   'fs_units_per_em',
 ]);
 
-// M232/M256: unified core ABI v3 contract pinned at gate level (mirrors
-// wx-wasm-loader WX_WASM_CORE_ABI_VERSION / WX_WASM_CORE_CAPABILITY_MASK /
-// WX_WASM_CORE_REQUIRED_CAPABILITY_MASK; self-contained literal). Known mask
-// 0x1ffe (bits 1..12 incl. CAP_ARENA_HANDOFF 0x1000); the required mask
-// 0x111e covers layout/style/render-plan/font/hit-test/arena-handoff.
-export const AUDIT_CORE_FINAL_FORM_ABI_VERSION = 3;
-export const AUDIT_CORE_FINAL_FORM_CAPABILITY_MASK = 0x1ffe;
-export const AUDIT_CORE_FINAL_FORM_REQUIRED_CAPABILITIES = 0x111e;
+// M232/M256/M367/M375: unified core ABI v4 contract pinned at gate level
+// (mirrors wx-wasm-loader WX_WASM_CORE_ABI_VERSION /
+// WX_WASM_CORE_CAPABILITY_MASK / WX_WASM_CORE_REQUIRED_CAPABILITY_MASK;
+// self-contained literal). Known mask 0x7ffe (bits 1..14 incl.
+// CAP_ARENA_HANDOFF 0x1000, CAP_RENDER_FILTERS_GROUPS 0x2000 and
+// CAP_RENDER_RESOURCES 0x4000); the required mask 0x711e covers
+// layout/style/render-plan/font/hit-test/arena-handoff plus the two ABI v4
+// render feature bits.
+export const AUDIT_CORE_FINAL_FORM_ABI_VERSION = 4;
+export const AUDIT_CORE_FINAL_FORM_CAPABILITY_MASK = 0x7ffe;
+export const AUDIT_CORE_FINAL_FORM_REQUIRED_CAPABILITIES = 0x711e;
 
-// M256: under ABI v3 the two former optional additive render exports
-// (air_render_text_shadow_count / _ptr) are part of the required render
-// namespace. M349: the 3 style content-info accessors are required v3
+// M256/M375: under ABI v4 the render namespace is 73 functions (55 v3 + 18
+// additive S2e/S2d exports). The 3 style content-info accessors are required
 // namespace exports (no optional export group remains).
 
 function pinnedExports(allNames, requiredNames, abiPin = null) {
@@ -568,7 +590,7 @@ export function validateWasmModuleFinalForm(bytes, expected = {}) {
       if (abiVersion !== expectation.abiVersion) {
         return fail(
           'AUDIT_WASM_FINAL_FORM_ABI_VERSION_MISMATCH',
-          `air_core_abi_version() returned ${String(abiVersion)} (expected ${expectation.abiVersion}; ABI v3 unified core required)`,
+          `air_core_abi_version() returned ${String(abiVersion)} (expected ${expectation.abiVersion}; ABI v4 unified core required)`,
           { abiVersion, expectedAbiVersion: expectation.abiVersion },
         );
       }

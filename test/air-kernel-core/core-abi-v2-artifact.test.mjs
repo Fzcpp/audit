@@ -122,6 +122,12 @@ test('M211 core-bootstrap: real dist-v2 bootstraps all seven namespaces with liv
   );
   assert.throws(
     () => bootstrapCore(core, { abi: 4 }),
+    (err) => err.code === 'CORE_BOOTSTRAP_ABI_VERSION_MISMATCH'
+      && err.expected === 4
+      && err.actual === 2,
+  );
+  assert.throws(
+    () => bootstrapCore(core, { abi: 5 }),
     (err) => err.code === 'CORE_BOOTSTRAP_INVALID_OPTIONS' && err.key === 'abi',
   );
 
@@ -212,13 +218,13 @@ test('M251 v2 artifact separation: dist-v2 is rejected under abi 3 and v1 dist i
     () => loadCoreWasm({ wasmBytes: v2Bytes, abi: 3 }),
     (err) => err instanceof CoreLoaderError
       && err.code === CORE_LOADER_ERROR.MISSING_EXPORT
-      && err.missing.length === 16,
+      && err.missing.length === 19,
   );
   const v1Bytes = readBytes(CORE_V1_WASM_URL);
   assert.throws(
     () => loadCoreWasm({ wasmBytes: v1Bytes, abi: 3 }),
     (err) => err instanceof CoreLoaderError
       && err.code === CORE_LOADER_ERROR.MISSING_EXPORT
-      && err.missing.length === 63,
+      && err.missing.length === 66,
   );
 });

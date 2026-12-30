@@ -40,8 +40,8 @@ import {
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const AUDIT_ROOT = path.resolve(HERE, '..', '..');
-const CORE_DIST = path.join(AUDIT_ROOT, 'crates/audit-core/dist-v3/audit_core.wasm');
-const CORE_BR_DIST = path.join(AUDIT_ROOT, 'crates/audit-core/dist-v3/audit_core.wasm.br');
+const CORE_DIST = path.join(AUDIT_ROOT, 'crates/audit-core/dist-v4/audit_core.wasm');
+const CORE_BR_DIST = path.join(AUDIT_ROOT, 'crates/audit-core/dist-v4/audit_core.wasm.br');
 
 const MANIFEST = {
   subpackages: [
@@ -133,8 +133,8 @@ test('M92/M223 pinned final-form surface mirrors the wx-wasm-loader audit-core p
   assert.deepEqual(Object.keys(AUDIT_WASM_FINAL_FORM), ['core']);
   assert.deepEqual([...AUDIT_WASM_FINAL_FORM.core.allNames], [...AUDIT_CORE_EXPORTS]);
   assert.deepEqual([...AUDIT_WASM_FINAL_FORM.core.requiredNames], [...AUDIT_CORE_REQUIRED_EXPORTS]);
-  assert.equal(AUDIT_CORE_REQUIRED_EXPORTS.length, 176);
-  assert.equal(AUDIT_WASM_FINAL_FORM.core.allowedExports.length, 178);
+  assert.equal(AUDIT_CORE_REQUIRED_EXPORTS.length, 194);
+  assert.equal(AUDIT_WASM_FINAL_FORM.core.allowedExports.length, 196);
   assert.equal(Object.prototype.hasOwnProperty.call(AUDIT_WASM_FINAL_FORM.core, 'optionalExports'), false);
   for (const name of ['air_style_content_count', 'air_style_content_len', 'air_style_content_ptr']) {
     assert.equal(AUDIT_WASM_FINAL_FORM.core.requiredNames.includes(name), true, `M349: ${name} is required`);
@@ -330,7 +330,7 @@ test('M349 content-info trio is required: absent/partial trio fails closed, full
   const fullWasm = minimalWasm({ exportsList: [...baseNames.map(fnExport), memoryExport] });
   const fullVerdict = validateWasmModuleFinalForm(fullWasm, expectation);
   assert.equal(fullVerdict.pass, true, fullVerdict.message);
-  assert.equal(fullVerdict.exportCount, 176);
+  assert.equal(fullVerdict.exportCount, 194);
   assert.equal(Object.prototype.hasOwnProperty.call(fullVerdict, 'optionalExports'), false);
 
   // Trio-less surface (legacy 175-export base) fails closed with all 3 missing.
@@ -365,7 +365,7 @@ test('M349 content-info trio is required: absent/partial trio fails closed, full
   assert.equal(wrongKindVerdict.pass, false);
   assert.equal(wrongKindVerdict.code, 'AUDIT_WASM_FINAL_FORM_EXPORT_KIND_MISMATCH');
 
-  // Allowed surface is not widened: full 178 + a rogue export fails closed.
+  // Allowed surface is not widened: full 196 + a rogue export fails closed.
   const rogueWasm = minimalWasm({
     exportsList: [...baseNames.map(fnExport), fnExport('rogue_export'), memoryExport],
   });
