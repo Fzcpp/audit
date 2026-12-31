@@ -45,7 +45,14 @@ import {
   renderProtocolErrorToSegmentError,
   styleStatusToSegmentError,
 } from '../../src/air-kernel-core/handoff-segments.mjs';
-import { CORE_LOADER_ERROR, loadCoreWasm } from '../../src/air-kernel-core/core-loader.mjs';
+import {
+  CORE_ARENA_EXPORTS,
+  CORE_LAYOUT_EXPORTS_V5,
+  CORE_LOADER_ERROR,
+  CORE_RENDER_EXPORTS_V5,
+  CORE_STYLE_EXPORTS_V5,
+  loadCoreWasm,
+} from '../../src/air-kernel-core/core-loader.mjs';
 
 const V5_WASM = new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url);
 
@@ -78,6 +85,9 @@ function descWords(overrides = {}) {
   return [base.id, base.kind, base.slot, base.ownerHandle, base.ownerGeneration, base.ptr, base.len, base.align];
 }
 
+const V5_EXPORT_NAMES = WebAssembly.Module.exports(new WebAssembly.Module(readFileSync(V5_WASM)))
+  .map((entry) => entry.name);
+
 test('M254 handoff-segments constants mirror ABI §11.5/§11.6 kinds, slots, errors and status bands', () => {
   assert.equal(CORE_HANDOFF_ABI_VERSION, 1);
   assert.equal(CORE_HANDOFF_DESC_WORDS, 8);
@@ -92,10 +102,30 @@ test('M254 handoff-segments constants mirror ABI §11.5/§11.6 kinds, slots, err
   assert.equal(CORE_HANDOFF_NAMESPACE_EXPORTS.style.length, 2);
   assert.equal(CORE_HANDOFF_NAMESPACE_EXPORTS.layout.length, 4);
   assert.equal(CORE_HANDOFF_NAMESPACE_EXPORTS.render.length, 3);
-  assert.equal(CORE_HANDOFF_V3_SURFACE.layout.length, 53);
-  assert.equal(CORE_HANDOFF_V3_SURFACE.style.length, 69);
-  assert.equal(CORE_HANDOFF_V3_SURFACE.render.length, 101);
-  assert.equal(CORE_HANDOFF_V3_SURFACE.arena.length, 7);
+
+  // The re-exported ABI 5 surfaces are the exact core-loader dist-v5 tables and
+  // every name is exported by the committed dist-v5 wasm (ABI §13.2: layout 54
+  // incl. math-expr-v1, style 101 incl. VALABI, render 101, arena 7).
+  assert.equal(CORE_HANDOFF_V3_SURFACE.layout, CORE_LAYOUT_EXPORTS_V5);
+  assert.equal(CORE_HANDOFF_V3_SURFACE.style, CORE_STYLE_EXPORTS_V5);
+  assert.equal(CORE_HANDOFF_V3_SURFACE.render, CORE_RENDER_EXPORTS_V5);
+  assert.equal(CORE_HANDOFF_V3_SURFACE.arena, CORE_ARENA_EXPORTS);
+  const wasmExports = new Set(V5_EXPORT_NAMES);
+  for (const [namespace, count] of Object.entries({ layout: 54, style: 101, render: 101, arena: 7 })) {
+    const names = CORE_HANDOFF_V3_SURFACE[namespace];
+    assert.equal(names.length, count, `${namespace} surface length`);
+    assert.equal(new Set(names).size, count, `${namespace} surface entries unique`);
+    const inWasm = V5_EXPORT_NAMES.filter((name) => name.startsWith(`air_${namespace}_`)).sort();
+    assert.deepEqual([...names].sort(), inWasm, `${namespace} surface equals the dist-v5 exports`);
+  }
+  for (const [namespace, names] of Object.entries(CORE_HANDOFF_NAMESPACE_EXPORTS)) {
+    for (const name of names) {
+      assert.ok(CORE_HANDOFF_V3_SURFACE[namespace].includes(name), `${namespace} surface exposes ${name}`);
+    }
+  }
+  for (const name of CORE_HANDOFF_ALL_EXPORTS) {
+    assert.ok(wasmExports.has(name), `dist-v5 exports handoff function ${name}`);
+  }
 
   assert.deepEqual({ ...SEGMENT_KIND }, {
     STYLE_ROWS: 1,
@@ -111,19 +141,98 @@ test('M254 handoff-segments constants mirror ABI §11.5/§11.6 kinds, slots, err
     LAYOUT_TREE_LINKS: 11,
     LAYOUT_CHILDREN: 12,
   });
+  assert.deepEqual({ ...SEGMENT_KIND_NAME }, {
+    1: 'STYLE_ROWS',
+    2: 'STYLE_UST1',
+    3: 'LAYOUT_ROWS',
+    4: 'LAYOUT_LINES',
+    5: 'LAYOUT_GLYPHS',
+    6: 'LAYOUT_TEXT_OUT',
+    7: 'FONT_ADVANCES',
+    8: 'LAYOUT_STICKY',
+    9: 'LAYOUT_PSEUDO',
+    10: 'LAYOUT_CLIP_WORDS',
+    11: 'LAYOUT_TREE_LINKS',
+    12: 'LAYOUT_CHILDREN',
+  });
+  assert.deepEqual({ ...SEGMENT_KIND_INFO }, {
+    1: { kind: 1, name: 'STYLE_ROWS', producer: 'style', rowBytes: 512, align: 4 },
+    2: { kind: 2, name: 'STYLE_UST1', producer: 'style', rowBytes: 0, align: 4 },
+    3: { kind: 3, name: 'LAYOUT_ROWS', producer: 'layout', rowBytes: 136, align: 8 },
+    4: { kind: 4, name: 'LAYOUT_LINES', producer: 'layout', rowBytes: 40, align: 4 },
+    5: { kind: 5, name: 'LAYOUT_GLYPHS', producer: 'layout', rowBytes: 64, align: 8 },
+    6: { kind: 6, name: 'LAYOUT_TEXT_OUT', producer: 'layout', rowBytes: 0, align: 1 },
+    7: { kind: 7, name: 'FONT_ADVANCES', producer: 'font', rowBytes: 4, align: 4 },
+    8: { kind: 8, name: 'LAYOUT_STICKY', producer: 'layout', rowBytes: 64, align: 4 },
+    9: { kind: 9, name: 'LAYOUT_PSEUDO', producer: 'layout', rowBytes: 12, align: 4 },
+    10: { kind: 10, name: 'LAYOUT_CLIP_WORDS', producer: 'layout', rowBytes: 4, align: 4 },
+    11: { kind: 11, name: 'LAYOUT_TREE_LINKS', producer: 'layout', rowBytes: 48, align: 4 },
+    12: { kind: 12, name: 'LAYOUT_CHILDREN', producer: 'layout', rowBytes: 4, align: 4 },
+  });
   for (let kind = 1; kind <= 12; kind += 1) {
-    assert.equal(SEGMENT_KIND_NAME[kind], SEGMENT_KIND_INFO[kind].name);
+    const name = SEGMENT_KIND_NAME[kind];
+    assert.equal(SEGMENT_KIND[name], kind, `SEGMENT_KIND.${name}`);
+    assert.equal(SEGMENT_KIND_INFO[kind].kind, kind, `SEGMENT_KIND_INFO[${kind}].kind`);
+    assert.equal(SEGMENT_KIND_INFO[kind].name, name, `SEGMENT_KIND_INFO[${kind}].name`);
     assert.ok(SEGMENT_KIND_INFO[kind].align >= 1 && SEGMENT_KIND_INFO[kind].align <= 64);
+    assert.equal(normalizeSegmentKind(name), kind, `normalizeSegmentKind(${name})`);
+    assert.equal(normalizeSegmentKind(kind), kind, `normalizeSegmentKind(${kind})`);
   }
   assert.deepEqual({ ...SEGMENT_SLOT }, { FONT: 0, STYLE: 1, LAYOUT: 2, RENDER: 3 });
-  assert.equal(SEGMENT_SLOT_NAME[1], 'STYLE');
-  assert.equal(SEGMENT_ERROR.UNSUPPORTED, 10);
-  assert.equal(SEGMENT_ERROR_NAME[10], 'UNSUPPORTED');
+  assert.deepEqual({ ...SEGMENT_SLOT_NAME }, { 0: 'FONT', 1: 'STYLE', 2: 'LAYOUT', 3: 'RENDER' });
+  for (const [name, slot] of Object.entries(SEGMENT_SLOT)) {
+    assert.equal(SEGMENT_SLOT_NAME[slot], name, `SEGMENT_SLOT_NAME[${slot}]`);
+  }
+  assert.deepEqual({ ...SEGMENT_ERROR }, {
+    OK: 0,
+    INVALID_ID: 1,
+    KIND_MISMATCH: 2,
+    LEN_MISMATCH: 3,
+    MISALIGNED: 4,
+    STALE_GENERATION: 5,
+    STALE_EPOCH: 6,
+    TABLE_FULL_OR_OOM: 7,
+    INVALID_OWNER: 8,
+    INVALID_ARGUMENT: 9,
+    UNSUPPORTED: 10,
+  });
+  assert.deepEqual({ ...SEGMENT_ERROR_NAME }, {
+    0: 'OK',
+    1: 'INVALID_ID',
+    2: 'KIND_MISMATCH',
+    3: 'LEN_MISMATCH',
+    4: 'MISALIGNED',
+    5: 'STALE_GENERATION',
+    6: 'STALE_EPOCH',
+    7: 'TABLE_FULL_OR_OOM',
+    8: 'INVALID_OWNER',
+    9: 'INVALID_ARGUMENT',
+    10: 'UNSUPPORTED',
+  });
+  for (const [name, code] of Object.entries(SEGMENT_ERROR)) {
+    assert.equal(SEGMENT_ERROR_NAME[code], name, `SEGMENT_ERROR_NAME[${code}]`);
+  }
   assert.equal(STYLE_HANDOFF_ERROR_BASE, 31);
   assert.equal(STYLE_HANDOFF_OUTPUT_NOT_RESOLVED, 22);
   assert.equal(LAYOUT_HANDOFF_ERROR_BASE, 44);
   assert.equal(LAYOUT_HANDOFF_SESSION_NOT_READY, 33);
+  for (let code = 0; code <= 10; code += 1) {
+    const name = SEGMENT_ERROR_NAME[code];
+    assert.deepEqual({ ...styleStatusToSegmentError(STYLE_HANDOFF_ERROR_BASE + code) }, { code, name });
+    assert.deepEqual({ ...layoutStatusToSegmentError(LAYOUT_HANDOFF_ERROR_BASE + code) }, { code, name });
+  }
   assert.equal(Object.keys(RENDER_HANDOFF_PROTOCOL_ERRORS).length, 9);
+  assert.deepEqual({ ...RENDER_HANDOFF_PROTOCOL_ERRORS }, {
+    'handoff-invalid-id': SEGMENT_ERROR.INVALID_ID,
+    'handoff-kind': SEGMENT_ERROR.KIND_MISMATCH,
+    'handoff-len': SEGMENT_ERROR.LEN_MISMATCH,
+    'handoff-misaligned': SEGMENT_ERROR.MISALIGNED,
+    'handoff-stale': SEGMENT_ERROR.STALE_GENERATION,
+    'handoff-capacity': SEGMENT_ERROR.TABLE_FULL_OR_OOM,
+    'handoff-owner': SEGMENT_ERROR.INVALID_OWNER,
+    'handoff-argument': SEGMENT_ERROR.INVALID_ARGUMENT,
+    'handoff-unsupported': SEGMENT_ERROR.UNSUPPORTED,
+  });
   assert.equal(normalizeSegmentKind('STYLE_ROWS'), 1);
   assert.equal(normalizeSegmentKind('layout_tree_links'), 11);
   assert.equal(normalizeSegmentKind(12), 12);
