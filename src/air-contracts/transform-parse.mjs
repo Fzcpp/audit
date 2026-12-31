@@ -1168,6 +1168,22 @@ export function multiplyCssTransformMatrices(m1, m2) {
 }
 
 /**
+ * Multiply two 2D affine matrices `[a, b, c, d, tx, ty]` (m1 applied after m2).
+ * @param {number[]} m1
+ * @param {number[]} m2
+ * @returns {number[]}
+ */
+export function multiplyMatrices(m1, m2) {
+  const a = m1[0] * m2[0] + m1[2] * m2[1];
+  const b = m1[1] * m2[0] + m1[3] * m2[1];
+  const c = m1[0] * m2[2] + m1[2] * m2[3];
+  const d = m1[1] * m2[2] + m1[3] * m2[3];
+  const tx = m1[0] * m2[4] + m1[2] * m2[5] + m1[4];
+  const ty = m1[1] * m2[4] + m1[3] * m2[5] + m1[5];
+  return [a, b, c, d, tx, ty];
+}
+
+/**
  * Whether a 6-number matrix is exactly the identity `[1, 0, 0, 1, 0, 0]`.
  *
  * @param {any} matrix
