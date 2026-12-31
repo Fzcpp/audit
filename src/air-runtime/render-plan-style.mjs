@@ -31,7 +31,7 @@ import {
   splitTopLevel,
   splitValueTokens,
 } from '../air-style/values.mjs';
-import { resolveValueCoreAdapter } from '../air-style/value-core-adapter.mjs';
+import { ValueCoreAdapterError, resolveValueCoreAdapter } from '../air-style/value-core-adapter.mjs';
 import {
   buildFilterState,
 } from '../air-composite/filters.mjs';
@@ -267,8 +267,12 @@ function parseTextShadowCssString(raw) {
   if (!text || text.toLowerCase() === 'none') return [];
   let parsed = null;
   try {
-    parsed = parseShadowList(text, { currentColor: { r: 0, g: 0, b: 0, a: 1 } });
-  } catch (_e) {
+    const adapter = resolveValueCoreAdapter();
+    parsed = adapter !== null
+      ? adapter.parseShadowList(text, { currentColor: { r: 0, g: 0, b: 0, a: 1 } })
+      : parseShadowList(text, { currentColor: { r: 0, g: 0, b: 0, a: 1 } });
+  } catch (error) {
+    if (error instanceof ValueCoreAdapterError) throw error;
     return [];
   }
   if (!Array.isArray(parsed) || shadowHasPercentageLength(text)) return [];
@@ -324,18 +328,23 @@ export function normalizeTextShadowLayers(raw) {
       if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(blur)) return null;
       let color = null;
       if (colorRaw !== undefined && colorRaw !== null) {
-        try { color = normalizeColor4(colorRaw, null); } catch (_e) { color = null; }
+        try { color = normalizeColor4(colorRaw, null); } catch (error) {
+          if (error instanceof ValueCoreAdapterError) throw error;
+          color = null;
+        }
       }
       if (!color) color = [0, 0, 0, 1];
       if (!(color[3] > 0)) return null;
       return { x, y, blur, color };
-    } catch (_e) {
+    } catch (error) {
+      if (error instanceof ValueCoreAdapterError) throw error;
       return null;
     }
   };
   try {
     if (Array.isArray(raw.textShadow)) return normalizeTextShadowLayers(raw.textShadow);
-  } catch (_e) {
+  } catch (error) {
+    if (error instanceof ValueCoreAdapterError) throw error;
     return [];
   }
   let list;
@@ -380,7 +389,8 @@ function normalizeBoxFontStyle(value) {
   if (typeof value !== 'string') return null;
   const low = value.trim().toLowerCase();
   if (low === 'normal' || low === 'italic' || low === 'oblique') return low;
-  const parsed = parseFontStyle(value);
+  const adapter = resolveValueCoreAdapter();
+  const parsed = adapter !== null ? adapter.parseFontStyle(value) : parseFontStyle(value);
   return parsed === 'normal' || parsed === 'italic' || parsed === 'oblique' ? parsed : null;
 }
 
@@ -2728,7 +2738,8 @@ export function normalizeStyle(raw, sideTables, extras, v2) {
           s.textShadowRef !== undefined ? s.textShadowRef
             : (s.textShadow !== undefined ? s.textShadow : s.textShadows),
         );
-      } catch (_e) {
+      } catch (error) {
+        if (error instanceof ValueCoreAdapterError) throw error;
         fields = [];
       }
       if (fields.length === 0) {
@@ -2737,7 +2748,8 @@ export function normalizeStyle(raw, sideTables, extras, v2) {
           if (grouped && Array.isArray(grouped.textShadow)) {
             fields = normalizeTextShadowLayers(grouped.textShadow);
           }
-        } catch (_e) {
+        } catch (error) {
+          if (error instanceof ValueCoreAdapterError) throw error;
           // keep explicit fields ([]) — hostile side tables degrade to none
         }
       }
