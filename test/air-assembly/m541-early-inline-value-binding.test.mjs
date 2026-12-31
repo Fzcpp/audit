@@ -43,7 +43,6 @@ import {
   getValueCoreAdapterProvider,
   setValueCoreAdapterProvider,
 } from '../../src/air-style/value-core-adapter.mjs';
-import { parseLength } from '../../src/air-style/values.mjs';
 
 const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
 const AUDIT_ROOT = path.resolve(TEST_DIR, '..', '..');
@@ -193,9 +192,14 @@ test('M541 explicit inlineCore runs the inline kernel during HTML style attribut
     });
     assert.deepEqual(box.style._entriesArray(), oracle.parseCssText(HTML_STYLE_VALUE));
 
-    // Value adapter installed early resolves against the value kernel surface.
+    // Value adapter installed early resolves against the value kernel surface
+    // (CSS `12px` is the kernel length record { value: 12, unit: 'px' }).
     const valueAdapter = createValueCoreAdapter(getValueCoreAdapterProvider());
-    assert.deepEqual(valueAdapter.parseLength('12px'), parseLength('12px'));
+    assert.deepEqual(
+      valueAdapter.parseLength('12px'),
+      { value: 12, unit: 'px' },
+      'early-bound value adapter parses the CSS 12px literal',
+    );
   } finally {
     closeHandle(handle);
   }
