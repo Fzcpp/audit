@@ -16,7 +16,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 
-import { StyleResolver } from '../../src/air-style/resolver.mjs';
+import { createKernelTestHarness } from '../air-style/helpers/kernel-test-harness.mjs';
 import { createAirRuntime } from '../../src/air-runtime/runtime.mjs';
 import { RENDER_PLAN_CORE_ERROR } from '../../src/air-runtime/render-plan-core.mjs';
 
@@ -91,8 +91,7 @@ function makeRig(options = {}) {
   const card = el('div', 'card');
   root.childNodes.push(card);
   card.parentNode = root;
-  const baseResolver = new StyleResolver();
-  baseResolver.setRules(options.rules || BASE_RULES);
+  const baseResolver = createKernelTestHarness(options.rules || BASE_RULES);
   const boxes = new Map([
     [root, { x: 0, y: 0, width: 400, height: 300 }],
     [card, { x: 10, y: 20, width: 100, height: 40 }],
@@ -100,7 +99,7 @@ function makeRig(options = {}) {
   let lastResult = null;
   const styleResolver = {
     styleOf(node) {
-      return lastResult && lastResult.styles ? lastResult.styles.get(node) || null : null;
+      return lastResult && lastResult.stylesV2 ? lastResult.stylesV2.get(node) || null : null;
     },
     resolveTree(rootNode, ctx) {
       lastResult = baseResolver.resolveTree(rootNode, { viewport: ctx && ctx.viewport });
