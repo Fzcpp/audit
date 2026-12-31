@@ -20,7 +20,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 
-import { StyleResolver } from '../../src/air-style/resolver.mjs';
+import { createKernelTestHarness } from '../air-style/helpers/kernel-test-harness.mjs';
 import {
   FILTER_MATRIX_STRIDE_FLOATS,
   FILTER_STEP_MATRIX_STRIDE_FLOATS,
@@ -627,23 +627,23 @@ function buildCssConicPlan(cssText, mutateConic) {
     [root, { x: 0, y: 0, width: VP.width, height: VP.height }],
     [card, { x: 10, y: 20, width: 100, height: 60 }],
   ]);
-  const resolver = new StyleResolver();
-  resolver.setRules([{ selector: '.card', declarations: { 'background-image': cssText } }]);
+  const resolver = createKernelTestHarness([{ selector: '.card', declarations: { 'background-image': cssText } }]);
   const res = resolver.resolveTree(root, { viewport: VP });
   const adapter = createRenderPlanCoreAdapter(wrapped);
   try {
     const result = adapter.buildPlan({
       root,
       viewport: VP,
-      styleOf: (node) => res.styles.get(node) || null,
+      styleOf: (node) => res.stylesV2.get(node) || null,
       layoutOf: (node) => boxes.get(node) || null,
       styleRecordV2Of: (node, pseudoName) => resolver.getStyleRecordV2(node, pseudoName === undefined ? null : pseudoName),
       styleRecordV2SideTables: res.sideTablesV2,
-      boxExtrasOf: (node) => resolver.getBoxExtras(node),
+      boxExtrasOf: (node) => resolver.getComputedBox(node),
     });
     return { result, rawHeaders, card, core };
   } finally {
     adapter.dispose();
+    resolver.dispose();
   }
 }
 

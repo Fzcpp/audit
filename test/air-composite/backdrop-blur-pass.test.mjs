@@ -7,7 +7,7 @@ import { RENDER_KIND } from '../../src/air-contracts/instance-layout.mjs';
 import { readFileSync } from 'node:fs';
 
 import { createRenderPlanCoreAdapter } from '../../src/air-runtime/render-plan-core.mjs';
-import { StyleResolver } from '../../src/air-style/resolver.mjs';
+import { createKernelTestHarness } from '../air-style/helpers/kernel-test-harness.mjs';
 
 const RENDER_PLAN_CORE_BYTES = new Uint8Array(
   readFileSync(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url)),
@@ -425,7 +425,7 @@ test('end-to-end render plan integration: kernel BACKDROP_BLUR items applied aft
   root.className = 'root';
   child.className = 'child';
   child.parentNode = root;
-  const resolver = new StyleResolver().setRules([
+  const resolver = createKernelTestHarness([
     { selector: '.root', declarations: { 'background-color': 'rgb(255, 0, 0)', 'backdrop-filter': 'blur(8px)', 'border-radius': '6px', opacity: '0.5', width: '100px', height: '80px' } },
     { selector: '.child', declarations: { 'background-color': 'rgb(0, 0, 255)', width: '20px', height: '20px' } },
   ]);
@@ -439,10 +439,11 @@ test('end-to-end render plan integration: kernel BACKDROP_BLUR items applied aft
     styleOf: (n) => styleRes.stylesV2.get(n) || null,
     styleRecordV2Of: (n) => styleRes.stylesV2.get(n) || null,
     styleRecordV2SideTables: styleRes.sideTablesV2,
-    boxExtrasOf: (n) => resolver.getBoxExtras(n),
+    boxExtrasOf: (n) => resolver.getComputedBox(n),
     layoutOf: (n) => rects.get(n) || null,
     viewport: { width: 300, height: 200, dpr: 1 },
   });
+  resolver.dispose();
   // M1474 (§4.2): backdrop-filter + opacity<1 is an isolation trigger, so the
   // element now composites through a group boundary:
   // [group-open, backdrop-blur, background(root), background(child), group-close]
@@ -846,7 +847,7 @@ test('integration with air-runtime createAirRuntime: pass used directly as deps.
   const overlay = { nodeType: 1, nodeId: 2, tagName: 'DIV', className: 'overlay', childNodes: [] };
   const root = { nodeType: 1, nodeId: 1, tagName: 'DIV', className: 'root', childNodes: [overlay] };
   overlay.parentNode = root;
-  const baseResolver = new StyleResolver().setRules([
+  const baseResolver = createKernelTestHarness([
     { selector: '.root', declarations: { 'background-color': 'rgba(0.2, 0.3, 0.4, 1)', width: '200px', height: '150px' } },
     { selector: '.overlay', declarations: { 'backdrop-filter': 'blur(10px)', 'border-radius': '8px', opacity: '0.6', width: '80px', height: '50px' } },
   ]);
@@ -859,7 +860,7 @@ test('integration with air-runtime createAirRuntime: pass used directly as deps.
     styleOf: (n) => res.stylesV2.get(n) || null,
     getStyleRecordV2: (n) => res.stylesV2.get(n) || null,
     getStyleRecordV2SideTables: () => res.sideTablesV2,
-    getBoxExtras: (n) => baseResolver.getBoxExtras(n),
+    getBoxExtras: (n) => baseResolver.getComputedBox(n),
     resolveTree: () => res,
     resolveDirty: () => res,
   };

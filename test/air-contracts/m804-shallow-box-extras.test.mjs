@@ -25,7 +25,7 @@ import {
   validateObjectPositionRecord,
 } from '../../src/air-contracts/side-records.mjs';
 import { validateSideRecordContracts } from '../../src/air-contracts/validate.mjs';
-import { StyleResolver } from '../../src/air-style/resolver.mjs';
+import { createKernelTestHarness } from '../air-style/helpers/kernel-test-harness.mjs';
 import { parseFilterList, parseObjectPosition } from '../../src/air-style/values.mjs';
 import { normalizeBoxExtras } from '../../src/air-runtime/render-plan-style.mjs';
 import { doc, el } from '../air-style/helpers.mjs';
@@ -210,7 +210,7 @@ test('M804 fontVariantNumeric accepts validated keyword arrays and rejects raw/c
   assert.equal(validateFontVariantNumericRecord(new Map()).ok, false);
 });
 
-test('M804 real resolver getBoxExtras and normalizeBoxExtras outputs validate in strict mode', () => {
+test('M804 real kernel computedBox and normalizeBoxExtras outputs validate in strict mode', () => {
   const declarationsList = [
     { 'object-fit': 'cover' },
     { 'object-fit': 'potato' },
@@ -231,13 +231,26 @@ test('M804 real resolver getBoxExtras and normalizeBoxExtras outputs validate in
   ];
   for (const declarations of declarationsList) {
     const node = el('div', { className: 'x' });
-    const resolver = new StyleResolver();
-    resolver.setRules([{ selector: '.x', declarations }]);
-    resolver.resolveTree(doc([node]), { viewport: VP });
-    const raw = resolver.getBoxExtras(node);
-    assert.ok(raw, `resolver must emit extras for ${JSON.stringify(declarations)}`);
-    assert.deepEqual(validateBoxExtrasRecord(raw, { strict: true }), { ok: true, errors: [] }, JSON.stringify(declarations));
-    assert.deepEqual(validateBoxExtrasRecord(normalizeBoxExtras(raw), { strict: true }), { ok: true, errors: [] }, `normalized ${JSON.stringify(declarations)}`);
+    const h = createKernelTestHarness([{ selector: '.x', declarations }]);
+    try {
+      const res = h.resolveTree(doc([node]), { viewport: VP });
+      assert.equal(res.nodeErrors.length, 0, `kernel resolves ${JSON.stringify(declarations)}`);
+      const box = h.getComputedBox(node);
+      assert.ok(box, `kernel emits a computed box for ${JSON.stringify(declarations)}`);
+      const raw = {
+        objectFit: box.objectFit,
+        objectPosition: box.objectPosition,
+        clipPath: box.clipPath,
+        filter: box.filter,
+        backdropFilter: box.backdropFilter,
+        fontVariantNumeric: box.fontVariantNumeric,
+        fontStyle: box.fontStyle,
+      };
+      assert.deepEqual(validateBoxExtrasRecord(raw, { strict: true }), { ok: true, errors: [] }, JSON.stringify(declarations));
+      assert.deepEqual(validateBoxExtrasRecord(normalizeBoxExtras(raw), { strict: true }), { ok: true, errors: [] }, `normalized ${JSON.stringify(declarations)}`);
+    } finally {
+      h.dispose();
+    }
   }
 });
 

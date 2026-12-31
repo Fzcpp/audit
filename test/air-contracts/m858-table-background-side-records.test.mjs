@@ -43,7 +43,7 @@ import {
 } from '../../src/air-vnode/inline-core-adapter.mjs';
 import { isValidLonghandValue } from '../../src/air-vnode/style-grammar.mjs';
 import { parseLength } from '../../src/air-style/values.mjs';
-import { StyleResolver } from '../../src/air-style/resolver.mjs';
+import { createKernelTestHarness } from '../air-style/helpers/kernel-test-harness.mjs';
 import { normalizeBoxExtras } from '../../src/air-runtime/render-plan-style.mjs';
 import { doc, el } from '../air-style/helpers.mjs';
 
@@ -235,34 +235,41 @@ test('M858 real CSSStyleDeclaration longhand values validate on their side recor
   assert.equal(validateBackgroundPositionRecord('auto auto').ok, false);
 });
 
-test('M858 real resolver records stay strict-valid and normalize channel drops the seven fields', () => {
-  const r = new StyleResolver();
-  r.setRules([
+test('M858 real kernel records stay strict-valid and normalize channel drops the seven fields', () => {
+  const r = createKernelTestHarness([
     { selector: '.t', declarations: { display: 'table', tableLayout: 'fixed', borderCollapse: 'collapse', borderSpacing: '2px 4px', captionSide: 'bottom', emptyCells: 'hide', backgroundSize: 'cover', backgroundPosition: 'center top', backgroundImage: 'url(a.png)' } },
     { selector: '.plain', declarations: { backgroundImage: 'url(a.png)' } },
   ]);
-  const t = el('table', { className: 't' });
-  const plain = el('div', { className: 'plain' });
-  r.resolveTree(doc([t, plain]), { viewport: VP });
-  // getBoxExtras returns null for both (resolver emits none of the seven); the
-  // table record rides getTableStyle and the background layers ride
-  // getBackgroundLayers instead.
-  assert.equal(r.getBoxExtras(t), null, 'resolver does not emit the table/background tokens through BoxExtras');
-  assert.deepEqual(r.getBackgroundLayers(t), [{ type: 'url', url: 'a.png' }]);
-  assert.deepEqual(validateBoxExtrasRecord({ backgroundLayers: r.getBackgroundLayers(t) }, { strict: true }), { ok: true, errors: [] });
-  assert.deepEqual(validateBoxExtrasRecord(r.getBoxExtras(plain), { strict: true }), { ok: true, errors: [] });
-  const tableRecord = r.getTableStyle(t);
-  assert.ok(tableRecord && tableRecord.tableLayout === 'fixed', 'resolver getTableStyle delivers the table record');
-  assert.deepEqual(validateTableStyleRecord(tableRecord, { strict: true }), { ok: true, errors: [] });
-  // A legacy BoxExtras record carrying the author values fails strict validation,
-  // and normalizeBoxExtras (air-runtime) drops all seven without emitting them.
-  const slot = { tableLayout: 'fixed', borderCollapse: 'collapse', borderSpacing: '2px 4px', captionSide: 'bottom', emptyCells: 'hide', backgroundSize: 'cover', backgroundPosition: 'center top' };
-  assert.equal(validateBoxExtrasRecord(slot, { strict: true }).ok, false, 'retired slot record fails strict validation');
-  const normalized = normalizeBoxExtras(slot);
-  for (const field of RETIRED_SEVEN) {
-    assert.equal(normalized[field], undefined, `normalizeBoxExtras drops retired ${field}`);
+  try {
+    const t = el('table', { className: 't' });
+    const plain = el('div', { className: 'plain' });
+    const res = r.resolveTree(doc([t, plain]), { viewport: VP });
+    assert.equal(res.nodeErrors.length, 0, 'kernel resolves table/background declarations');
+    // The kernel computed box carries neither the seven retired tokens nor a
+    // BoxExtras record: the table record rides getTableStyle and the background
+    // layers ride getBackgroundLayers instead.
+    const computedT = r.getComputedBox(t);
+    assert.equal(computedT.backgroundLayers.length, 1);
+    assert.equal(computedT.backgroundLayers[0].type, 'url');
+    assert.deepEqual(r.getBackgroundLayers(t), [{ type: 'url', url: 'a.png' }]);
+    assert.deepEqual(validateBoxExtrasRecord({ backgroundLayers: r.getBackgroundLayers(t) }, { strict: true }), { ok: true, errors: [] });
+    const computedPlain = r.getComputedBox(plain);
+    assert.deepEqual(validateBoxExtrasRecord({ backgroundLayers: computedPlain.backgroundLayers }, { strict: true }), { ok: true, errors: [] });
+    const tableRecord = r.getTableStyle(t);
+    assert.ok(tableRecord && tableRecord.tableLayout === 'fixed', 'kernel getTableStyle delivers the table record');
+    assert.deepEqual(validateTableStyleRecord(tableRecord, { strict: true }), { ok: true, errors: [] });
+    // A legacy BoxExtras record carrying the author values fails strict validation,
+    // and normalizeBoxExtras (air-runtime) drops all seven without emitting them.
+    const slot = { tableLayout: 'fixed', borderCollapse: 'collapse', borderSpacing: '2px 4px', captionSide: 'bottom', emptyCells: 'hide', backgroundSize: 'cover', backgroundPosition: 'center top' };
+    assert.equal(validateBoxExtrasRecord(slot, { strict: true }).ok, false, 'retired slot record fails strict validation');
+    const normalized = normalizeBoxExtras(slot);
+    for (const field of RETIRED_SEVEN) {
+      assert.equal(normalized[field], undefined, `normalizeBoxExtras drops retired ${field}`);
+    }
+    assert.deepEqual(validateBoxExtrasRecord(normalized, { strict: true }), { ok: true, errors: [] });
+  } finally {
+    r.dispose();
   }
-  assert.deepEqual(validateBoxExtrasRecord(normalized, { strict: true }), { ok: true, errors: [] });
 });
 
 test('M858 mutation teeth: re-declaring a retired field or breaking a canonical check turns the self-check red', () => {
