@@ -1,25 +1,16 @@
-// M307 (S2h-1) core anim-v2 test: the rebuilt core ABI v2/v3 artifacts
-// (`crates/audit-core/dist-v2/audit_core.wasm` and `dist-v3/audit_core.wasm`)
-// link `audit-anim-kernel/anim-v2` (enabled from the core `abi-v2` Cargo
-// feature, inherited by `abi-v3`). `air_anim_sample` therefore accepts the two
-// additive flag bits without any export or capability change:
+// M307 (S2h-1) core anim-v2 test on the committed ABI v5 artifact
+// (`crates/audit-core/dist-v5/audit_core.wasm`, resolved via `CORE_WASM_RELATIVE_PATH`
+// from `src/air-kernel-core/core-loader.mjs`), which links `audit-anim-kernel/anim-v2`.
+// `air_anim_sample` accepts the two additive flag bits:
 //   - bit2 (0x4) `SAMPLE_FLAG_CONTEXT`: node table is an `ANC1` context
 //     table (16-word header + AnimNodeRows + trailing 8-word pause entries);
 //   - bit3 (0x8) `SAMPLE_FLAG_METADATA`: `ANM1` metadata block appended
 //     after the `nodeCount * 128` sampled rows.
 // Bits 4..31 stay rejected with status 2 and the default `air_anim_sample`
-// behaviour (flags 0/1/2/3, no trailing block) is unchanged. Export surfaces
-// stay 159 (v2) / 178 (v3) with the frozen 12 `air_anim_*` exports and
-// capability masks 0xffe / 0x1ffe; the v1 artifact links no anim namespace.
-// M331 rebuilt `dist-v2`/`dist-v3` deterministically against the M309 style
-// kernel, keeping the anim-v2 extension flags linked with no export change.
-// M374 rebuilt `dist-v2`/`dist-v3`/`dist-v4` deterministically against the
-// merged M346 render-plan KG-vis visibility slice and M369 style kernel,
-// keeping the anim-v2 extension flags linked with no export change.
-// M382 rebuilt `dist-v2`/`dist-v3`/`dist-v4` deterministically against the
-// merged M378 render-plan S2f conic/repeating/unit-context slice (render
-// abi-v6 default-off in the core), keeping the anim-v2 extension flags
-// linked with no export change.
+// behaviour (flags 0/1/2/3, no trailing block) is unchanged. The dist-v5
+// export surface is 291 entries (288 functions + 3 linker exports) with the
+// frozen 12 `air_anim_*` functions, core ABI 5, anim namespace ABI 1 and
+// capability mask 0x7ffffffe.
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -27,6 +18,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+import { CORE_WASM_RELATIVE_PATH } from '../../src/air-kernel-core/core-loader.mjs';
 import {
   STATUS_INVALID_ARGUMENT,
   STATUS_INVALID_TREE,
@@ -48,20 +40,12 @@ const AUDIT_DIR = path.resolve(TEST_DIR, '..', '..');
 
 const CORE_PROFILES = Object.freeze([
   {
-    abi: 2,
-    label: 'dist-v2',
-    wasmPath: path.join(AUDIT_DIR, 'crates', 'audit-core', 'dist-v2', 'audit_core.wasm'),
-    expectedAbiVersion: 2,
-    expectedCapabilities: 0xffe,
-    expectedExports: 159,
-  },
-  {
-    abi: 3,
-    label: 'dist-v3',
-    wasmPath: path.join(AUDIT_DIR, 'crates', 'audit-core', 'dist-v3', 'audit_core.wasm'),
-    expectedAbiVersion: 3,
-    expectedCapabilities: 0x1ffe,
-    expectedExports: 178,
+    abi: 5,
+    label: 'dist-v5',
+    wasmPath: path.join(AUDIT_DIR, CORE_WASM_RELATIVE_PATH),
+    expectedAbiVersion: 5,
+    expectedCapabilities: 0x7ffffffe,
+    expectedExports: 291,
   },
 ]);
 
@@ -302,7 +286,7 @@ function contextTable({ header, nodes, pauses = [] }) {
   return concatRows([header, ...nodes, ...pauses]);
 }
 
-test('M307 rebuilt core abi 2/3 accepts anim-v2 flags 4/8 and rejects bits 4..31', async () => {
+test('M307 core ABI 5 (dist-v5) accepts anim-v2 flags 4/8 and rejects bits 4..31', async () => {
   for (const profile of CORE_PROFILES) {
     const core = await loadCore(profile);
     const exports = core.exports;
@@ -350,7 +334,7 @@ test('M307 rebuilt core abi 2/3 accepts anim-v2 flags 4/8 and rejects bits 4..31
   }
 });
 
-test('M307 rebuilt core keeps default sampling behavior intact without flags 4/8', async () => {
+test('M307 core ABI 5 keeps default sampling behavior intact without flags 4/8', async () => {
   for (const profile of CORE_PROFILES) {
     const core = await loadCore(profile);
     const { doc, keyframes, styleRow, node } = fadeFixture();
@@ -400,7 +384,7 @@ test('M307 rebuilt core keeps default sampling behavior intact without flags 4/8
   }
 });
 
-test('M307 SAMPLE_FLAG_METADATA appends the ANM1 block on the rebuilt core', async () => {
+test('M307 SAMPLE_FLAG_METADATA appends the ANM1 block on core ABI 5', async () => {
   for (const profile of CORE_PROFILES) {
     const core = await loadCore(profile);
     const { doc, keyframes, styleRow, node } = fadeFixture();
@@ -630,7 +614,7 @@ test('M307 SAMPLE_FLAG_CONTEXT parses ANC1 startMs and pause elapsed and fails c
   }
 });
 
-test('M307 SAMPLE_FLAG_METADATA reports transition counters and track records on the rebuilt core', async () => {
+test('M307 SAMPLE_FLAG_METADATA reports transition counters and track records on core ABI 5', async () => {
   for (const profile of CORE_PROFILES) {
     const core = await loadCore(profile);
     const { doc, node } = transitionFixture();
