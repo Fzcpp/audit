@@ -239,6 +239,8 @@ export const STYLE_KERNEL_ERROR = Object.freeze({
   SST1_INVALID: 'STYLE_KERNEL_SST1_INVALID',
   UST1_INVALID: 'STYLE_KERNEL_UST1_INVALID',
   SCT1_INVALID: 'STYLE_KERNEL_SCT1_INVALID',
+  SCX1_INVALID: 'STYLE_KERNEL_SCX1_INVALID',
+  SCR1_INVALID: 'STYLE_KERNEL_SCR1_INVALID',
   SIDE_ENCODE_FAILED: 'STYLE_KERNEL_SIDE_ENCODE_FAILED',
   ABI_VIOLATION: 'STYLE_KERNEL_ABI_VIOLATION',
   INJECTION_CONFLICT: 'STYLE_KERNEL_INJECTION_CONFLICT',
@@ -2715,6 +2717,982 @@ export function readStyleKernelContentTable(exportsObj, handle, memory = undefin
 }
 
 // ---------------------------------------------------------------------------
+// SCX1 computed-extras / SCR1 raw custom-property tables (M591 producer, M112)
+// ---------------------------------------------------------------------------
+//
+// Wire formats mirror `crates/audit-style-kernel/src/computed_extras.rs`
+// (`encode_scx1_table` / `encode_scr1_table` and the strict Rust decoders).
+//
+// SCX1 v1 (little-endian):
+//   header 24 B: [0] magic b"SCX1" (0x31584353), [1] version = 1,
+//     [2] nodeCount, [3] stringCount, [4] poolBytes (unpacked byte length of
+//     the string pool = sum of 4 + utf8Len), [5] header flags = 0;
+//   pool at byte 24: stringCount records of [u32 byteLen][UTF-8 bytes] packed
+//     with no padding; string id 0 is the empty string (never stored), ids
+//     1..=stringCount are the interned strings;
+//   rows start at rowsOffset = 24 + align4(poolBytes) (the 0..3 padding bytes
+//     between pool end and rowsOffset must be 0); nodeCount rows of 48 u32
+//     words (192 B each), total length = rowsOffset + nodeCount * 192 exactly.
+
+export const STYLE_KERNEL_SCX1_MAGIC = 'SCX1';
+export const STYLE_KERNEL_SCX1_MAGIC_U32 = 0x31584353;
+export const STYLE_KERNEL_SCX1_VERSION = 1;
+export const STYLE_KERNEL_SCX1_HEADER_BYTES = 24;
+export const STYLE_KERNEL_SCX1_STRIDE_U32 = 48;
+export const STYLE_KERNEL_SCX1_ROW_BYTES = STYLE_KERNEL_SCX1_STRIDE_U32 * 4;
+export const STYLE_KERNEL_SCX1_FLAG = Object.freeze({
+  TRANSLATE_RAW: 1 << 0,
+  ROTATE_RAW: 1 << 1,
+  SCALE_RAW: 1 << 2,
+  PERSPECTIVE_RAW: 1 << 3,
+  OUTLINE_COLOR_SPECIFIED: 1 << 4,
+  OUTLINE_WIDTH_SPECIFIED: 1 << 5,
+});
+export const STYLE_KERNEL_SCX1_FLAGS_KNOWN = 0x3f;
+/** Frozen cursor keyword table: code 1..=36 maps to index code - 1; 0/1 = 'auto'. */
+export const STYLE_KERNEL_SCX1_CURSOR_KEYWORDS = Object.freeze([
+  'auto', 'default', 'none', 'context-menu', 'help', 'pointer', 'progress', 'wait',
+  'cell', 'crosshair', 'text', 'vertical-text', 'alias', 'copy', 'move', 'no-drop',
+  'not-allowed', 'e-resize', 'n-resize', 'ne-resize', 'nw-resize', 's-resize',
+  'se-resize', 'sw-resize', 'w-resize', 'ew-resize', 'ns-resize', 'nesw-resize',
+  'nwse-resize', 'col-resize', 'row-resize', 'all-scroll', 'zoom-in', 'zoom-out',
+  'grab', 'grabbing',
+]);
+export const STYLE_KERNEL_SCX1_DIRECTION_NAMES = Object.freeze({ 0: 'ltr', 1: 'ltr', 2: 'rtl' });
+export const STYLE_KERNEL_SCX1_WRITING_MODE_NAMES = Object.freeze({
+  0: 'horizontal-tb', 1: 'horizontal-tb', 2: 'vertical-rl', 3: 'vertical-lr',
+  4: 'sideways-rl', 5: 'sideways-lr',
+});
+export const STYLE_KERNEL_SCX1_WORD_SPACING_KINDS = Object.freeze({ 0: 'normal', 1: 'px', 2: 'percent' });
+export const STYLE_KERNEL_SCX1_OUTLINE_COLOR_MODES = Object.freeze({ 0: 'rgba', 1: 'currentcolor' });
+export const STYLE_KERNEL_SCX1_TRANSLATE_KINDS = Object.freeze({ 0: 'none', 1: 'xy', 2: 'xyz' });
+export const STYLE_KERNEL_SCX1_ROTATE_KINDS = Object.freeze({ 0: 'none', 1: 'angle' });
+export const STYLE_KERNEL_SCX1_SCALE_KINDS = Object.freeze({ 0: 'none', 1: 'x', 2: 'xy', 3: 'xyz' });
+export const STYLE_KERNEL_SCX1_PERSPECTIVE_KINDS = Object.freeze({ 0: 'none', 1: 'px' });
+/** SCX1 words `[32..41]` math-string order (camelCase consumer keys). */
+export const STYLE_KERNEL_SCX1_MATH_PROPERTIES = Object.freeze([
+  'width', 'height', 'minWidth', 'maxWidth', 'minHeight', 'maxHeight', 'left', 'right', 'top', 'bottom',
+]);
+export const STYLE_KERNEL_EXTRAS_EXPORTS = Object.freeze([
+  'air_style_extras_count',
+  'air_style_extras_ptr',
+  'air_style_extras_len',
+]);
+export const STYLE_KERNEL_EXTRAS_STRIDE_EXPORT = 'air_style_extras_stride_u32';
+
+// SCR1 v1 (little-endian):
+//   header 20 B: [0] magic b"SCR1" (0x31524353), [1] version = 1,
+//     [2] entryCount E, [3] stringCount, [4] poolByteLen (unpacked);
+//   entries at byte 20: E records of 5 u32 words ([rowIndex, nameStringId,
+//     valueStringId, flags = 0, reserved = 0]); name ids are 1..=stringCount
+//     with a '--' prefix and length >= 3; value id 0 is the empty string;
+//     rowIndex is strictly non-decreasing and < node count;
+//   pool at poolOffset = 20 + E * 20: same packed [u32 len][UTF-8] records;
+//   total length = poolOffset + poolByteLen exactly.
+
+export const STYLE_KERNEL_SCR1_MAGIC = 'SCR1';
+export const STYLE_KERNEL_SCR1_MAGIC_U32 = 0x31524353;
+export const STYLE_KERNEL_SCR1_VERSION = 1;
+export const STYLE_KERNEL_SCR1_HEADER_BYTES = 20;
+export const STYLE_KERNEL_SCR1_STRIDE_U32 = 5;
+export const STYLE_KERNEL_SCR1_ENTRY_BYTES = STYLE_KERNEL_SCR1_STRIDE_U32 * 4;
+export const STYLE_KERNEL_CUSTOM_PROPS_EXPORTS = Object.freeze([
+  'air_style_custom_props_count',
+  'air_style_custom_props_ptr',
+  'air_style_custom_props_len',
+]);
+export const STYLE_KERNEL_CUSTOM_PROPS_STRIDE_EXPORT = 'air_style_custom_props_stride_u32';
+
+function scx1Error(message, details = {}) {
+  return new StyleKernelError(`style kernel SCX1 computed-extras table invalid: ${message}`, STYLE_KERNEL_ERROR.SCX1_INVALID, details);
+}
+
+function scr1Error(message, details = {}) {
+  return new StyleKernelError(`style kernel SCR1 raw custom-props table invalid: ${message}`, STYLE_KERNEL_ERROR.SCR1_INVALID, details);
+}
+
+/**
+ * Strict UTF-8 decode of `bytes[start..start+length)` with an injectable error
+ * factory (same RFC 3629 rules as `decodeSct1Utf8`: no BOM stripping, no
+ * replacement characters; overlongs, surrogates, truncated sequences and code
+ * points above U+10FFFF fail closed).
+ */
+function decodeScxUtf8(bytes, start, length, errorFactory) {
+  const end = start + length;
+  const chunks = [];
+  let i = start;
+  while (i < end) {
+    const b0 = bytes[i];
+    if (b0 < 0x80) {
+      chunks.push(String.fromCharCode(b0));
+      i += 1;
+      continue;
+    }
+    let cp;
+    let need;
+    let min;
+    if (b0 >= 0xc2 && b0 <= 0xdf) {
+      cp = b0 & 0x1f;
+      need = 1;
+      min = 0x80;
+    } else if (b0 >= 0xe0 && b0 <= 0xef) {
+      cp = b0 & 0x0f;
+      need = 2;
+      min = 0x800;
+    } else if (b0 >= 0xf0 && b0 <= 0xf4) {
+      cp = b0 & 0x07;
+      need = 3;
+      min = 0x10000;
+    } else {
+      throw errorFactory(`bad UTF-8 lead byte 0x${b0.toString(16)} at string offset ${i - start}`, {
+        offset: i,
+        stringOffset: i - start,
+        reason: 'utf8-lead',
+      });
+    }
+    if (i + need >= end) {
+      throw errorFactory(`truncated UTF-8 sequence at string offset ${i - start}`, {
+        offset: i,
+        stringOffset: i - start,
+        reason: 'utf8-truncated',
+      });
+    }
+    for (let k = 1; k <= need; k += 1) {
+      const b = bytes[i + k];
+      if ((b & 0xc0) !== 0x80) {
+        throw errorFactory(`invalid UTF-8 continuation byte at string offset ${i - start + k}`, {
+          offset: i + k,
+          stringOffset: i - start + k,
+          reason: 'utf8-continuation',
+        });
+      }
+      cp = (cp << 6) | (b & 0x3f);
+    }
+    if (cp < min) {
+      throw errorFactory(`overlong UTF-8 sequence at string offset ${i - start}`, {
+        offset: i,
+        stringOffset: i - start,
+        reason: 'utf8-overlong',
+      });
+    }
+    if (cp > 0x10ffff) {
+      throw errorFactory(`UTF-8 code point out of range at string offset ${i - start}`, {
+        offset: i,
+        stringOffset: i - start,
+        reason: 'utf8-range',
+      });
+    }
+    if (cp >= 0xd800 && cp <= 0xdfff) {
+      throw errorFactory(`UTF-8 surrogate code point at string offset ${i - start}`, {
+        offset: i,
+        stringOffset: i - start,
+        reason: 'utf8-surrogate',
+      });
+    }
+    if (cp <= 0xffff) {
+      chunks.push(String.fromCharCode(cp));
+    } else {
+      const value = cp - 0x10000;
+      chunks.push(String.fromCharCode(0xd800 + (value >> 10), 0xdc00 + (value & 0x3ff)));
+    }
+    i += need + 1;
+  }
+  return chunks.join('');
+}
+
+/**
+ * Decode the packed SCX1/SCR1 string pool: `stringCount` records of
+ * `[u32 byteLen][UTF-8 bytes]` starting at `start`, consuming exactly
+ * `poolBytes` bytes. Returns a 1-based lookup array where `strings[0] === ''`
+ * and `strings[id]` is the decoded string for id `1..=stringCount`.
+ */
+function decodeScxPool(bytes, view, start, stringCount, poolBytes, errorFactory, label) {
+  const poolEnd = start + poolBytes;
+  if (!Number.isSafeInteger(poolEnd) || poolEnd > bytes.length) {
+    throw errorFactory(`truncated ${label} string pool (poolBytes=${poolBytes}, need ${poolEnd}, have ${bytes.length})`, {
+      offset: start,
+      poolBytes,
+      poolEnd,
+      byteLength: bytes.length,
+      reason: 'truncated-pool',
+    });
+  }
+  if (stringCount > (poolBytes >>> 2)) {
+    throw errorFactory(`string count ${stringCount} exceeds pool bytes ${poolBytes}`, {
+      offset: start,
+      stringCount,
+      poolBytes,
+      reason: 'string-count',
+    });
+  }
+  const strings = new Array(stringCount + 1);
+  strings[0] = '';
+  let offset = start;
+  for (let i = 0; i < stringCount; i += 1) {
+    if (offset + 4 > poolEnd) {
+      throw errorFactory(`truncated string length ${i + 1} at offset ${offset}`, {
+        offset,
+        index: i + 1,
+        reason: 'truncated-pool-length',
+      });
+    }
+    const len = view.getUint32(offset, true);
+    offset += 4;
+    if (offset + len > poolEnd) {
+      throw errorFactory(`truncated string ${i + 1} at offset ${offset}`, {
+        offset,
+        index: i + 1,
+        length: len,
+        poolEnd,
+        reason: 'truncated-pool-entry',
+      });
+    }
+    strings[i + 1] = decodeScxUtf8(bytes, offset, len, errorFactory);
+    offset += len;
+  }
+  if (offset !== poolEnd) {
+    throw errorFactory(`pool length mismatch: consumed ${offset - start} of ${poolBytes} bytes`, {
+      offset,
+      poolEnd,
+      poolBytes,
+      reason: 'pool-length',
+    });
+  }
+  return { strings, poolEnd };
+}
+
+function scxStringAt(strings, id, errorFactory, context) {
+  if (id === 0) return '';
+  if (id >= strings.length) {
+    throw errorFactory(`string id ${id} out of range (stringCount ${strings.length - 1}) at ${context}`, {
+      context,
+      stringId: id,
+      stringCount: strings.length - 1,
+      reason: 'string-id',
+    });
+  }
+  return strings[id];
+}
+
+function readScxFiniteF32(view, offset, errorFactory, context) {
+  const value = view.getFloat32(offset, true);
+  if (!Number.isFinite(value)) {
+    throw errorFactory(`non-finite f32 value at ${context}`, { context, reason: 'non-finite' });
+  }
+  return value;
+}
+
+/**
+ * Strict SCX1 v1 computed-extras decoder (mirrors `decode_scx1_table` in
+ * `crates/audit-style-kernel/src/computed_extras.rs`).
+ *
+ * Fail-closed (`SCX1_INVALID`): bad magic/version/header flags, truncated or
+ * mismatched pool, nonzero pool padding, wrong total byte length, unknown row
+ * flag bits, out-of-range enum codes / color channels, out-of-range string
+ * ids, cursor URL prefix not ending in `", "`, nonzero reserved words,
+ * non-finite f32 slots and invalid UTF-8. Non-byte input throws `INVALID_BYTES`.
+ *
+ * Row shape (frozen, camelCase):
+ *   `{ flags, translateRaw, rotateRaw, scaleRaw, perspectiveRaw,
+ *      outlineColorSpecified, outlineWidthSpecified, cursorCode, cursorKeyword,
+ *      cursorUrlPrefix, cursor, directionCode, direction, writingModeCode,
+ *      writingMode, wordSpacingKind, wordSpacingKindName, wordSpacingValue,
+ *      outlineWidthPx, outlineOffsetPx, outlineColor: {r,g,b,a},
+ *      outlineColorMode, outlineColorModeName,
+ *      translate: {kind, kindName, x, y, z, raw},
+ *      rotate: {kind, kindName, deg, raw},
+ *      scale: {kind, kindName, x, y, z, raw},
+ *      perspective: {kind, kindName, px, raw},
+ *      math: {width, height, minWidth, maxWidth, minHeight, maxHeight,
+ *             left, right, top, bottom},  // string or null when stringId 0
+ *      mathStrings: [10 x (string|null)],
+ *      origMarginPx: [top, right, bottom, left], marginAutoMask,
+ *      marginAuto: {top, right, bottom, left} }`
+ * `cursor` is the CSS `cursor` value: `cursorUrlPrefix + cursorKeyword`
+ * (empty prefix for keyword-only cursors; a non-empty prefix always ends with
+ * `", "`). `strings` is the decoded pool with `strings[0] === ''` and
+ * `strings[id]` for 1-based ids.
+ *
+ * @param {Uint8Array|ArrayBuffer|ArrayBufferView} bytes
+ * @returns {{version:number, flags:number, nodeCount:number, stringCount:number, poolBytes:number, rowsOffset:number, strings:string[], rows:object[]}}
+ */
+export function decodeStyleExtrasTable(bytes) {
+  const input = normalizeInputBytes(bytes, 'extrasBytes');
+  if (input.length < STYLE_KERNEL_SCX1_HEADER_BYTES) {
+    throw scx1Error(`truncated header (${input.length} bytes, need ${STYLE_KERNEL_SCX1_HEADER_BYTES})`, {
+      byteLength: input.length,
+      need: STYLE_KERNEL_SCX1_HEADER_BYTES,
+      reason: 'truncated-header',
+    });
+  }
+  const view = new DataView(input.buffer, input.byteOffset, input.byteLength);
+  const magic = String.fromCharCode(input[0], input[1], input[2], input[3]);
+  if (magic !== STYLE_KERNEL_SCX1_MAGIC) {
+    throw scx1Error(`bad magic ${JSON.stringify(magic)}`, {
+      offset: 0,
+      magic,
+      expectedMagic: STYLE_KERNEL_SCX1_MAGIC,
+      reason: 'bad-magic',
+    });
+  }
+  const version = view.getUint32(4, true);
+  if (version !== STYLE_KERNEL_SCX1_VERSION) {
+    throw scx1Error(`unsupported SCX1 version ${version} (expected ${STYLE_KERNEL_SCX1_VERSION})`, {
+      offset: 4,
+      version,
+      expectedVersion: STYLE_KERNEL_SCX1_VERSION,
+      reason: 'bad-version',
+    });
+  }
+  const nodeCount = view.getUint32(8, true);
+  const stringCount = view.getUint32(12, true);
+  const poolBytes = view.getUint32(16, true);
+  const headerFlags = view.getUint32(20, true);
+  if (headerFlags !== 0) {
+    throw scx1Error(`nonzero header flags 0x${headerFlags.toString(16)}`, {
+      offset: 20,
+      flags: headerFlags,
+      reason: 'header-flags',
+    });
+  }
+  const { strings, poolEnd } = decodeScxPool(
+    input,
+    view,
+    STYLE_KERNEL_SCX1_HEADER_BYTES,
+    stringCount,
+    poolBytes,
+    scx1Error,
+    'SCX1',
+  );
+  const rowsOffset = STYLE_KERNEL_SCX1_HEADER_BYTES + Math.ceil(poolBytes / 4) * 4;
+  if (!Number.isSafeInteger(rowsOffset) || rowsOffset < poolEnd || rowsOffset > input.length) {
+    throw scx1Error(`bad rows offset ${rowsOffset} (pool end ${poolEnd}, byte length ${input.length})`, {
+      rowsOffset,
+      poolEnd,
+      byteLength: input.length,
+      reason: 'rows-offset',
+    });
+  }
+  for (let p = poolEnd; p < rowsOffset; p += 1) {
+    if (input[p] !== 0) {
+      throw scx1Error(`nonzero pool padding byte 0x${input[p].toString(16)} at offset ${p}`, {
+        offset: p,
+        value: input[p],
+        reason: 'pool-padding',
+      });
+    }
+  }
+  const rowBytes = nodeCount * STYLE_KERNEL_SCX1_ROW_BYTES;
+  const expectedLen = rowsOffset + rowBytes;
+  if (!Number.isSafeInteger(rowBytes) || !Number.isSafeInteger(expectedLen) || expectedLen !== input.length) {
+    throw scx1Error(`total length mismatch: expected ${expectedLen} bytes, have ${input.length}`, {
+      rowsOffset,
+      nodeCount,
+      expectedLen,
+      byteLength: input.length,
+      reason: 'total-length',
+    });
+  }
+
+  const rows = new Array(nodeCount);
+  const f32Offsets = [6, 7, 8, 15, 16, 17, 21, 25, 26, 28, 30, 42, 43, 44, 45];
+  for (let i = 0; i < nodeCount; i += 1) {
+    const base = rowsOffset + i * STYLE_KERNEL_SCX1_ROW_BYTES;
+    const w = new Array(STYLE_KERNEL_SCX1_STRIDE_U32);
+    for (let k = 0; k < STYLE_KERNEL_SCX1_STRIDE_U32; k += 1) w[k] = view.getUint32(base + k * 4, true);
+    if ((w[0] & ~STYLE_KERNEL_SCX1_FLAGS_KNOWN) !== 0) {
+      throw scx1Error(`row ${i} has unknown flag bits 0x${w[0].toString(16)}`, {
+        row: i,
+        flags: w[0],
+        knownMask: STYLE_KERNEL_SCX1_FLAGS_KNOWN,
+        reason: 'row-flags',
+      });
+    }
+    if (w[1] > 36 || w[3] > 2 || w[4] > 5 || w[5] > 2 || w[13] > 1) {
+      throw scx1Error(`row ${i} has an out-of-range enum code`, {
+        row: i,
+        cursorCode: w[1],
+        directionCode: w[3],
+        writingModeCode: w[4],
+        wordSpacingKind: w[5],
+        outlineColorMode: w[13],
+        reason: 'enum-range',
+      });
+    }
+    if (w[14] > 2 || w[20] > 1 || w[24] > 3 || w[29] > 1) {
+      throw scx1Error(`row ${i} has an out-of-range transform kind`, {
+        row: i,
+        translateKind: w[14],
+        rotateKind: w[20],
+        scaleKind: w[24],
+        perspectiveKind: w[29],
+        reason: 'enum-range',
+      });
+    }
+    for (let c = 0; c < 4; c += 1) {
+      if (w[9 + c] > 255) {
+        throw scx1Error(`row ${i} color channel ${c} ${w[9 + c]} exceeds 255`, {
+          row: i,
+          channel: c,
+          value: w[9 + c],
+          reason: 'color-range',
+        });
+      }
+    }
+    if (w[18] !== 0 || w[22] !== 0 || w[47] !== 0) {
+      throw scx1Error(`row ${i} reserved word is nonzero`, {
+        row: i,
+        words: { 18: w[18], 22: w[22], 47: w[47] },
+        reason: 'reserved-nonzero',
+      });
+    }
+    if ((w[46] & ~0xf) !== 0) {
+      throw scx1Error(`row ${i} marginAutoMask 0x${w[46].toString(16)} sets reserved bits`, {
+        row: i,
+        marginAutoMask: w[46],
+        reason: 'reserved-nonzero',
+      });
+    }
+    for (const slot of f32Offsets) {
+      if (!Number.isFinite(view.getFloat32(base + slot * 4, true))) {
+        throw scx1Error(`row ${i} non-finite f32 at word ${slot}`, {
+          row: i,
+          word: slot,
+          reason: 'non-finite',
+        });
+      }
+    }
+    const cursorUrlPrefix = scxStringAt(strings, w[2], scx1Error, `row ${i} cursorUrlPrefix`);
+    if (cursorUrlPrefix !== '' && !cursorUrlPrefix.endsWith(', ')) {
+      throw scx1Error(`row ${i} cursor URL prefix must end with ', '`, {
+        row: i,
+        stringId: w[2],
+        value: cursorUrlPrefix,
+        reason: 'cursor-prefix',
+      });
+    }
+    const rawStrings = {
+      translate: scxStringAt(strings, w[19], scx1Error, `row ${i} translateRaw`),
+      rotate: scxStringAt(strings, w[23], scx1Error, `row ${i} rotateRaw`),
+      scale: scxStringAt(strings, w[27], scx1Error, `row ${i} scaleRaw`),
+      perspective: scxStringAt(strings, w[31], scx1Error, `row ${i} perspectiveRaw`),
+    };
+    const math = {};
+    const mathStrings = new Array(STYLE_KERNEL_SCX1_MATH_PROPERTIES.length);
+    for (let m = 0; m < STYLE_KERNEL_SCX1_MATH_PROPERTIES.length; m += 1) {
+      const id = w[32 + m];
+      const text = scxStringAt(strings, id, scx1Error, `row ${i} math ${STYLE_KERNEL_SCX1_MATH_PROPERTIES[m]}`);
+      const value = id === 0 ? null : text;
+      math[STYLE_KERNEL_SCX1_MATH_PROPERTIES[m]] = value;
+      mathStrings[m] = value;
+    }
+    const flags = w[0];
+    const cursorCode = w[1];
+    const cursorKeyword = STYLE_KERNEL_SCX1_CURSOR_KEYWORDS[Math.max(cursorCode, 1) - 1];
+    const directionCode = w[3];
+    const writingModeCode = w[4];
+    const wordSpacingKind = w[5];
+    const outlineColorMode = w[13];
+    const translateKind = w[14];
+    const rotateKind = w[20];
+    const scaleKind = w[24];
+    const perspectiveKind = w[29];
+    const marginAutoMask = w[46];
+    rows[i] = Object.freeze({
+      flags,
+      translateRaw: (flags & STYLE_KERNEL_SCX1_FLAG.TRANSLATE_RAW) !== 0,
+      rotateRaw: (flags & STYLE_KERNEL_SCX1_FLAG.ROTATE_RAW) !== 0,
+      scaleRaw: (flags & STYLE_KERNEL_SCX1_FLAG.SCALE_RAW) !== 0,
+      perspectiveRaw: (flags & STYLE_KERNEL_SCX1_FLAG.PERSPECTIVE_RAW) !== 0,
+      outlineColorSpecified: (flags & STYLE_KERNEL_SCX1_FLAG.OUTLINE_COLOR_SPECIFIED) !== 0,
+      outlineWidthSpecified: (flags & STYLE_KERNEL_SCX1_FLAG.OUTLINE_WIDTH_SPECIFIED) !== 0,
+      cursorCode,
+      cursorKeyword,
+      cursorUrlPrefix,
+      cursor: cursorUrlPrefix + cursorKeyword,
+      directionCode,
+      direction: STYLE_KERNEL_SCX1_DIRECTION_NAMES[directionCode],
+      writingModeCode,
+      writingMode: STYLE_KERNEL_SCX1_WRITING_MODE_NAMES[writingModeCode],
+      wordSpacingKind,
+      wordSpacingKindName: STYLE_KERNEL_SCX1_WORD_SPACING_KINDS[wordSpacingKind],
+      wordSpacingValue: readScxFiniteF32(view, base + 6 * 4, scx1Error, `row ${i} wordSpacingValue`),
+      outlineWidthPx: readScxFiniteF32(view, base + 7 * 4, scx1Error, `row ${i} outlineWidthPx`),
+      outlineOffsetPx: readScxFiniteF32(view, base + 8 * 4, scx1Error, `row ${i} outlineOffsetPx`),
+      outlineColor: Object.freeze({ r: w[9], g: w[10], b: w[11], a: w[12] }),
+      outlineColorMode,
+      outlineColorModeName: STYLE_KERNEL_SCX1_OUTLINE_COLOR_MODES[outlineColorMode],
+      translate: Object.freeze({
+        kind: translateKind,
+        kindName: STYLE_KERNEL_SCX1_TRANSLATE_KINDS[translateKind],
+        x: readScxFiniteF32(view, base + 15 * 4, scx1Error, `row ${i} translateX`),
+        y: readScxFiniteF32(view, base + 16 * 4, scx1Error, `row ${i} translateY`),
+        z: readScxFiniteF32(view, base + 17 * 4, scx1Error, `row ${i} translateZ`),
+        raw: rawStrings.translate,
+      }),
+      rotate: Object.freeze({
+        kind: rotateKind,
+        kindName: STYLE_KERNEL_SCX1_ROTATE_KINDS[rotateKind],
+        deg: readScxFiniteF32(view, base + 21 * 4, scx1Error, `row ${i} rotateDeg`),
+        raw: rawStrings.rotate,
+      }),
+      scale: Object.freeze({
+        kind: scaleKind,
+        kindName: STYLE_KERNEL_SCX1_SCALE_KINDS[scaleKind],
+        x: readScxFiniteF32(view, base + 25 * 4, scx1Error, `row ${i} scaleX`),
+        y: readScxFiniteF32(view, base + 26 * 4, scx1Error, `row ${i} scaleY`),
+        z: readScxFiniteF32(view, base + 28 * 4, scx1Error, `row ${i} scaleZ`),
+        raw: rawStrings.scale,
+      }),
+      perspective: Object.freeze({
+        kind: perspectiveKind,
+        kindName: STYLE_KERNEL_SCX1_PERSPECTIVE_KINDS[perspectiveKind],
+        px: readScxFiniteF32(view, base + 30 * 4, scx1Error, `row ${i} perspectivePx`),
+        raw: rawStrings.perspective,
+      }),
+      math: Object.freeze(math),
+      mathStrings: Object.freeze(mathStrings),
+      origMarginPx: Object.freeze([
+        readScxFiniteF32(view, base + 42 * 4, scx1Error, `row ${i} origMarginTop`),
+        readScxFiniteF32(view, base + 43 * 4, scx1Error, `row ${i} origMarginRight`),
+        readScxFiniteF32(view, base + 44 * 4, scx1Error, `row ${i} origMarginBottom`),
+        readScxFiniteF32(view, base + 45 * 4, scx1Error, `row ${i} origMarginLeft`),
+      ]),
+      marginAutoMask,
+      marginAuto: Object.freeze({
+        top: (marginAutoMask & 1) !== 0,
+        right: (marginAutoMask & 2) !== 0,
+        bottom: (marginAutoMask & 4) !== 0,
+        left: (marginAutoMask & 8) !== 0,
+      }),
+    });
+  }
+  return {
+    version,
+    flags: headerFlags,
+    nodeCount,
+    stringCount,
+    poolBytes,
+    rowsOffset,
+    strings: Object.freeze(strings),
+    rows: Object.freeze(rows),
+  };
+}
+
+/**
+ * Strict SCR1 v1 raw custom-property decoder (mirrors `decode_scr1_table` in
+ * `crates/audit-style-kernel/src/computed_extras.rs`).
+ *
+ * Fail-closed (`SCR1_INVALID`): bad magic/version, truncated header/pool,
+ * wrong total byte length, nonzero entry flags/reserved word, non-monotonic
+ * rowIndex, rowIndex >= `expectedNodeCount` (when supplied), name id 0 or out
+ * of range, name not starting with `'--'` / shorter than 3 chars, value id out
+ * of range and invalid UTF-8. Non-byte input throws `INVALID_BYTES`.
+ *
+ * Returns `{ version, entryCount, stringCount, poolBytes, poolOffset,
+ * strings, entries, byRow }` where `strings[0] === ''` (1-based ids),
+ * `entries` is a frozen flat array of frozen `{ rowIndex, name, value, flags }`
+ * records in wire order, and `byRow` is a `Map<rowIndex, Map<name, value>>`
+ * (rows without entries are absent from the map).
+ *
+ * @param {Uint8Array|ArrayBuffer|ArrayBufferView} bytes
+ * @param {number} [expectedNodeCount] when provided, every entry rowIndex must be `< expectedNodeCount`
+ */
+export function decodeStyleCustomPropsTable(bytes, expectedNodeCount = undefined) {
+  const input = normalizeInputBytes(bytes, 'customPropsBytes');
+  if (expectedNodeCount !== undefined
+    && (typeof expectedNodeCount !== 'number' || !Number.isInteger(expectedNodeCount) || expectedNodeCount < 0)) {
+    throw scr1Error(`expectedNodeCount must be a non-negative integer (got ${String(expectedNodeCount)})`, {
+      expectedNodeCount,
+      reason: 'expected-node-count',
+    });
+  }
+  if (input.length < STYLE_KERNEL_SCR1_HEADER_BYTES) {
+    throw scr1Error(`truncated header (${input.length} bytes, need ${STYLE_KERNEL_SCR1_HEADER_BYTES})`, {
+      byteLength: input.length,
+      need: STYLE_KERNEL_SCR1_HEADER_BYTES,
+      reason: 'truncated-header',
+    });
+  }
+  const view = new DataView(input.buffer, input.byteOffset, input.byteLength);
+  const magic = String.fromCharCode(input[0], input[1], input[2], input[3]);
+  if (magic !== STYLE_KERNEL_SCR1_MAGIC) {
+    throw scr1Error(`bad magic ${JSON.stringify(magic)}`, {
+      offset: 0,
+      magic,
+      expectedMagic: STYLE_KERNEL_SCR1_MAGIC,
+      reason: 'bad-magic',
+    });
+  }
+  const version = view.getUint32(4, true);
+  if (version !== STYLE_KERNEL_SCR1_VERSION) {
+    throw scr1Error(`unsupported SCR1 version ${version} (expected ${STYLE_KERNEL_SCR1_VERSION})`, {
+      offset: 4,
+      version,
+      expectedVersion: STYLE_KERNEL_SCR1_VERSION,
+      reason: 'bad-version',
+    });
+  }
+  const entryCount = view.getUint32(8, true);
+  const stringCount = view.getUint32(12, true);
+  const poolBytes = view.getUint32(16, true);
+  const poolOffset = STYLE_KERNEL_SCR1_HEADER_BYTES + entryCount * STYLE_KERNEL_SCR1_ENTRY_BYTES;
+  const expectedLen = poolOffset + poolBytes;
+  if (!Number.isSafeInteger(poolOffset) || !Number.isSafeInteger(expectedLen) || expectedLen !== input.length) {
+    throw scr1Error(`total length mismatch: expected ${expectedLen} bytes, have ${input.length}`, {
+      entryCount,
+      poolOffset,
+      poolBytes,
+      expectedLen,
+      byteLength: input.length,
+      reason: 'total-length',
+    });
+  }
+  const { strings, poolEnd } = decodeScxPool(
+    input,
+    view,
+    poolOffset,
+    stringCount,
+    poolBytes,
+    scr1Error,
+    'SCR1',
+  );
+  if (poolEnd !== input.length) {
+    throw scr1Error(`pool end ${poolEnd} does not match byte length ${input.length}`, {
+      poolEnd,
+      byteLength: input.length,
+      reason: 'pool-length',
+    });
+  }
+  const entries = new Array(entryCount);
+  const byRow = new Map();
+  let prevRow = null;
+  for (let i = 0; i < entryCount; i += 1) {
+    const base = STYLE_KERNEL_SCR1_HEADER_BYTES + i * STYLE_KERNEL_SCR1_ENTRY_BYTES;
+    const rowIndex = view.getUint32(base, true);
+    const nameId = view.getUint32(base + 4, true);
+    const valueId = view.getUint32(base + 8, true);
+    const flags = view.getUint32(base + 12, true);
+    const reserved = view.getUint32(base + 16, true);
+    if (flags !== 0 || reserved !== 0) {
+      throw scr1Error(`entry ${i} flags/reserved word is nonzero`, {
+        entry: i,
+        flags,
+        reserved,
+        reason: 'entry-reserved',
+      });
+    }
+    if (expectedNodeCount !== undefined && rowIndex >= expectedNodeCount) {
+      throw scr1Error(`entry ${i} rowIndex ${rowIndex} is outside node count ${expectedNodeCount}`, {
+        entry: i,
+        rowIndex,
+        nodeCount: expectedNodeCount,
+        reason: 'row-index',
+      });
+    }
+    if (prevRow !== null && rowIndex < prevRow) {
+      throw scr1Error(`entry ${i} rowIndex ${rowIndex} decreases from ${prevRow}`, {
+        entry: i,
+        rowIndex,
+        previousRowIndex: prevRow,
+        reason: 'row-order',
+      });
+    }
+    prevRow = rowIndex;
+    if (nameId === 0 || nameId > stringCount) {
+      throw scr1Error(`entry ${i} name string id ${nameId} out of range (stringCount ${stringCount})`, {
+        entry: i,
+        stringId: nameId,
+        stringCount,
+        reason: 'name-string-id',
+      });
+    }
+    const name = strings[nameId];
+    if (!name.startsWith('--') || name.length < 3) {
+      throw scr1Error(`entry ${i} custom property name ${JSON.stringify(name)} must start with '--' and have length >= 3`, {
+        entry: i,
+        name,
+        reason: 'name-format',
+      });
+    }
+    if (valueId > stringCount) {
+      throw scr1Error(`entry ${i} value string id ${valueId} out of range (stringCount ${stringCount})`, {
+        entry: i,
+        stringId: valueId,
+        stringCount,
+        reason: 'value-string-id',
+      });
+    }
+    const value = valueId === 0 ? '' : strings[valueId];
+    entries[i] = Object.freeze({ rowIndex, name, value, flags });
+    let rowMap = byRow.get(rowIndex);
+    if (rowMap === undefined) {
+      rowMap = new Map();
+      byRow.set(rowIndex, rowMap);
+    }
+    rowMap.set(name, value);
+  }
+  return {
+    version,
+    entryCount,
+    stringCount,
+    poolBytes,
+    poolOffset,
+    strings: Object.freeze(strings),
+    entries: Object.freeze(entries),
+    byRow,
+  };
+}
+
+function inspectStyleKernelOptionalExportGroup(exportsObj, requiredNames, strideExport, exportGroup) {
+  if (!isObjectLike(exportsObj)) {
+    throw new StyleKernelError(
+      'style kernel exports object is missing',
+      STYLE_KERNEL_ERROR.INVALID_WASM_SOURCE,
+      { operation: 'validate' },
+    );
+  }
+  let defined = 0;
+  const missing = [];
+  for (const name of requiredNames) {
+    const value = exportsObj[name];
+    if (value === undefined || value === null) {
+      missing.push(name);
+    } else if (typeof value !== 'function') {
+      defined += 1;
+      missing.push(name);
+    } else {
+      defined += 1;
+    }
+  }
+  if (strideExport !== undefined) {
+    const stride = exportsObj[strideExport];
+    if (stride !== undefined && stride !== null) {
+      defined += 1;
+      if (typeof stride !== 'function') missing.push(strideExport);
+    }
+  }
+  if (defined === 0) {
+    return Object.freeze({ available: false, missing: Object.freeze([]) });
+  }
+  if (missing.length > 0) {
+    throw new StyleKernelError(
+      `style kernel ${exportGroup} exports are incomplete (missing or non-callable: ${missing.join(', ')})`,
+      STYLE_KERNEL_ERROR.MISSING_EXPORT,
+      { operation: 'validate', missing, exportGroup, partial: true },
+    );
+  }
+  return Object.freeze({ available: true, missing: Object.freeze([]) });
+}
+
+/**
+ * Inspect the optional `computed-extras` exports (`air_style_extras_count`,
+ * `air_style_extras_ptr`, `air_style_extras_len`, optional
+ * `air_style_extras_stride_u32`). Mirrors `inspectStyleKernelContentExports`:
+ * `{ available: false }` when none are present, `{ available: true }` when the
+ * trio is callable, `MISSING_EXPORT` (details.partial === true,
+ * details.exportGroup === 'computed-extras') on a partial/non-callable surface.
+ */
+export function inspectStyleKernelExtrasExports(exportsObj) {
+  return inspectStyleKernelOptionalExportGroup(
+    exportsObj,
+    STYLE_KERNEL_EXTRAS_EXPORTS,
+    STYLE_KERNEL_EXTRAS_STRIDE_EXPORT,
+    'computed-extras',
+  );
+}
+
+/**
+ * Inspect the optional raw custom-property exports
+ * (`air_style_custom_props_count`, `air_style_custom_props_ptr`,
+ * `air_style_custom_props_len`, optional `air_style_custom_props_stride_u32`).
+ * Same contract as `inspectStyleKernelExtrasExports` with exportGroup
+ * `'custom-props'`.
+ */
+export function inspectStyleKernelCustomPropsExports(exportsObj) {
+  return inspectStyleKernelOptionalExportGroup(
+    exportsObj,
+    STYLE_KERNEL_CUSTOM_PROPS_EXPORTS,
+    STYLE_KERNEL_CUSTOM_PROPS_STRIDE_EXPORT,
+    'custom-props',
+  );
+}
+
+function makeU32ExportCaller(exportsObj, groupLabel) {
+  return (name, ...args) => {
+    let raw;
+    try {
+      raw = exportsObj[name].call(exportsObj, ...args);
+    } catch (err) {
+      throw abiViolation(`${name}() threw: ${errorMessage(err)}`, { exportName: name, cause: err });
+    }
+    if (typeof raw !== 'number' || !Number.isInteger(raw)) {
+      throw abiViolation(
+        `${name}() returned non-integer value ${typeof raw === 'number' ? String(raw) : typeof raw}`,
+        { exportName: name, actual: raw, exportGroup: groupLabel },
+      );
+    }
+    return raw >>> 0;
+  };
+}
+
+function sliceSessionTableBytes(exportsObj, memory, ptr, len, label, groupLabel) {
+  if (len === 0) {
+    throw abiViolation(
+      `${label} returned 0 for a ${groupLabel} kernel after resolve`,
+      { operation: 'readOutputs', ptr, length: len, exportGroup: groupLabel },
+    );
+  }
+  if (ptr === 0) {
+    throw abiViolation(
+      `${label} returned 0 with non-empty ${groupLabel} bytes`,
+      { operation: 'readOutputs', ptr, length: len, exportGroup: groupLabel },
+    );
+  }
+  const mem = memory !== undefined && memory !== null ? memory : exportsObj.memory;
+  if (!isObjectLike(mem) || !('buffer' in mem)) {
+    throw new StyleKernelError(
+      `style kernel ${groupLabel} table requires a wasm memory with a buffer`,
+      STYLE_KERNEL_ERROR.MEMORY_INVALID,
+      { operation: 'readOutputs', reason: `${groupLabel}-memory-missing` },
+    );
+  }
+  const buffer = mem.buffer;
+  if (!buffer || typeof buffer.byteLength !== 'number' || !Number.isSafeInteger(ptr + len) || ptr + len > buffer.byteLength) {
+    throw abiViolation(
+      `${groupLabel} table exceeds wasm memory`,
+      {
+        operation: 'readOutputs',
+        ptr,
+        length: len,
+        memoryBytes: buffer && typeof buffer.byteLength === 'number' ? buffer.byteLength : null,
+        exportGroup: groupLabel,
+      },
+    );
+  }
+  return new Uint8Array(buffer, ptr, len).slice();
+}
+
+/**
+ * Read and decode the session-owned `SCX1` v1 computed-extras table through
+ * the `air_style_extras_count` / `air_style_extras_ptr` /
+ * `air_style_extras_len` exports (plus the optional
+ * `air_style_extras_stride_u32` accessor, required to return 48 when present).
+ * Returns `undefined` when the binding does not expose the `computed-extras`
+ * exports (not an error). When present, pointer/length/count/stride anomalies
+ * fail closed with typed `ABI_VIOLATION` / `SCX1_INVALID` / `MEMORY_INVALID`.
+ *
+ * Note: the producer stores the table in a `Vec<u8>`, so `ptr` is only
+ * byte-aligned; the table is copied out with `Uint8Array.slice` and read with
+ * `DataView`, so no 4-byte pointer alignment is required.
+ *
+ * @param {object} exportsObj style kernel exports table (or adapter exports)
+ * @param {number} handle live session handle
+ * @param {{buffer:ArrayBuffer}} [memory] optional shared memory override
+ * @returns {undefined|{bytes:Uint8Array, version:number, flags:number, nodeCount:number, stringCount:number, poolBytes:number, rowsOffset:number, strings:string[], rows:object[]}}
+ */
+export function readStyleKernelExtrasTable(exportsObj, handle, memory = undefined) {
+  const contract = inspectStyleKernelExtrasExports(exportsObj);
+  if (!contract.available) return undefined;
+  const callU32 = makeU32ExportCaller(exportsObj, 'computed-extras');
+  if (typeof exportsObj.air_style_extras_stride_u32 === 'function') {
+    const stride = callU32('air_style_extras_stride_u32');
+    if (stride !== STYLE_KERNEL_SCX1_STRIDE_U32) {
+      throw abiViolation(
+        `air_style_extras_stride_u32 returned ${stride} (expected ${STYLE_KERNEL_SCX1_STRIDE_U32})`,
+        { operation: 'readOutputs', exportName: 'air_style_extras_stride_u32', stride },
+      );
+    }
+  }
+  const count = callU32('air_style_extras_count', handle);
+  const ptr = callU32('air_style_extras_ptr', handle);
+  const len = callU32('air_style_extras_len', handle);
+  if (typeof exportsObj.air_style_node_count === 'function') {
+    const nodeCount = callU32('air_style_node_count', handle);
+    if (count !== nodeCount) {
+      throw abiViolation(
+        `air_style_extras_count ${count} does not match air_style_node_count ${nodeCount}`,
+        { operation: 'readOutputs', count, nodeCount },
+      );
+    }
+  }
+  const bytes = sliceSessionTableBytes(exportsObj, memory, ptr, len, 'air_style_extras_len', 'computed-extras');
+  const decoded = decodeStyleExtrasTable(bytes);
+  if (decoded.nodeCount !== count) {
+    throw abiViolation(
+      `air_style_extras_count ${count} does not match SCX1 header node_count ${decoded.nodeCount}`,
+      { operation: 'readOutputs', count, nodeCount: decoded.nodeCount },
+    );
+  }
+  return {
+    bytes,
+    version: decoded.version,
+    flags: decoded.flags,
+    nodeCount: decoded.nodeCount,
+    stringCount: decoded.stringCount,
+    poolBytes: decoded.poolBytes,
+    rowsOffset: decoded.rowsOffset,
+    strings: decoded.strings,
+    rows: decoded.rows,
+  };
+}
+
+/**
+ * Read and decode the session-owned `SCR1` v1 raw custom-property table
+ * through the `air_style_custom_props_count` / `air_style_custom_props_ptr` /
+ * `air_style_custom_props_len` exports (plus the optional
+ * `air_style_custom_props_stride_u32` accessor, required to return 5 when
+ * present). Returns `undefined` when the binding does not expose the
+ * `custom-props` exports (not an error), otherwise a fresh
+ * `Map<rowIndex, Map<name, rawValueString>>` (rows without custom properties
+ * are absent; an empty table is an empty Map). Pointer/length/count/stride
+ * anomalies and malformed SCR1 bytes fail closed with typed errors.
+ *
+ * @param {object} exportsObj style kernel exports table (or adapter exports)
+ * @param {number} handle live session handle
+ * @param {{buffer:ArrayBuffer}} [memory] optional shared memory override
+ * @param {number} [expectedNodeCount] node count bound for entry rowIndex (defaults to `air_style_node_count(handle)` when exported)
+ * @returns {undefined|Map<number, Map<string, string>>}
+ */
+export function readStyleKernelCustomPropsTable(exportsObj, handle, memory = undefined, expectedNodeCount = undefined) {
+  const contract = inspectStyleKernelCustomPropsExports(exportsObj);
+  if (!contract.available) return undefined;
+  const callU32 = makeU32ExportCaller(exportsObj, 'custom-props');
+  if (typeof exportsObj.air_style_custom_props_stride_u32 === 'function') {
+    const stride = callU32('air_style_custom_props_stride_u32');
+    if (stride !== STYLE_KERNEL_SCR1_STRIDE_U32) {
+      throw abiViolation(
+        `air_style_custom_props_stride_u32 returned ${stride} (expected ${STYLE_KERNEL_SCR1_STRIDE_U32})`,
+        { operation: 'readOutputs', exportName: 'air_style_custom_props_stride_u32', stride },
+      );
+    }
+  }
+  const count = callU32('air_style_custom_props_count', handle);
+  const ptr = callU32('air_style_custom_props_ptr', handle);
+  const len = callU32('air_style_custom_props_len', handle);
+  let nodeBound = expectedNodeCount;
+  if (nodeBound === undefined && typeof exportsObj.air_style_node_count === 'function') {
+    nodeBound = callU32('air_style_node_count', handle);
+  }
+  const bytes = sliceSessionTableBytes(
+    exportsObj,
+    memory,
+    ptr,
+    len,
+    'air_style_custom_props_len',
+    'custom-props',
+  );
+  const decoded = decodeStyleCustomPropsTable(bytes, nodeBound);
+  if (decoded.entryCount !== count) {
+    throw abiViolation(
+      `air_style_custom_props_count ${count} does not match SCR1 header entryCount ${decoded.entryCount}`,
+      { operation: 'readOutputs', count, entryCount: decoded.entryCount },
+    );
+  }
+  return decoded.byRow;
+}
+
+// ---------------------------------------------------------------------------
 // Session / bridge
 // ---------------------------------------------------------------------------
 
@@ -2926,6 +3904,18 @@ export class StyleKernelSession {
 
   get contentInfoAvailable() {
     return inspectStyleKernelContentExports(this._exports).available;
+  }
+
+  get extrasInfoAvailable() {
+    return inspectStyleKernelExtrasExports(this._exports).available;
+  }
+
+  get customPropsAvailable() {
+    return inspectStyleKernelCustomPropsExports(this._exports).available;
+  }
+
+  get exports() {
+    return this._exports;
   }
 
   _contract() {
@@ -3195,6 +4185,8 @@ export class StyleKernelBridge {
     this._exports = validateStyleKernelExports(exportsObj);
     this._coreContract = inspectStyleKernelCoreContract(this._exports);
     this._contentContract = inspectStyleKernelContentExports(this._exports);
+    this._extrasContract = inspectStyleKernelExtrasExports(this._exports);
+    this._customPropsContract = inspectStyleKernelCustomPropsExports(this._exports);
     if (opts.handoffRequired === true && !this._coreContract.handoffAvailable) {
       throw new StyleKernelError(
         `style kernel handoff segments are required but unavailable (core ABI ${String(this._coreContract.abiVersion)}, capabilities ${String(this._coreContract.capabilities)})`,
@@ -3235,6 +4227,18 @@ export class StyleKernelBridge {
 
   get contentInfoAvailable() {
     return this._contentContract.available;
+  }
+
+  get extrasInfoAvailable() {
+    return this._extrasContract.available;
+  }
+
+  get customPropsAvailable() {
+    return this._customPropsContract.available;
+  }
+
+  get exports() {
+    return this._exports;
   }
 
   createSession() {

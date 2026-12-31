@@ -35,8 +35,9 @@
  *   leaves the rev1 numeric words unset),
  *   getFlexBasis, getTableStyle, getPseudoRules, getContentInfo (kernel
  *   SCT1 rows only), getPseudoContent (kernel SCT1 rows with JS delegate
- *   fallback), invalidate, invalidateAll, invalidatePseudoState,
- *   resetStats, dispose.
+ *   fallback), getComputedExtraStyle (kernel SCX1 computed-extras row),
+ *   getRawCustom (kernel SCR1 raw `--custom` properties Map), invalidate,
+ *   invalidateAll, invalidatePseudoState, resetStats, dispose.
  *
  * M309 facade getters over existing M272 kernel outputs (no wire/schema
  * change; all derived from record words + decoded UST1 rows):
@@ -98,6 +99,20 @@
  * per-node SCT1 row (`{kind, raw, text, unsupported}` or `null` for absent)
  * keyed by node / pseudo.
  *
+ * Computed extras / raw custom properties (M112, M591 producer): a kernel
+ * built with the `computed-extras` feature exposes `air_style_extras_*`
+ * (`SCX1` v1, 48-word rows: cursor, direction, writing-mode, word-spacing,
+ * outline width/offset/color, translate/rotate/scale/perspective, 10 layout
+ * math strings, original margin px + auto mask) and `air_style_custom_props_*`
+ * (`SCR1` v1, 5-word entries: rowIndex, `--name` stringId, value stringId).
+ * `getComputedExtraStyle(node, pseudoOrOptions, options)` returns the decoded
+ * SCX1 row and `getRawCustom(node, pseudoOrOptions, options)` returns a fresh
+ * `Map<string, string>` of `--custom` declarations, both keyed by the same
+ * row-index lookup as `getContentInfo`. On bindings without those exports
+ * (`hasKernelExtras` / `hasKernelCustomProps` false) the getters return `null`.
+ * The SCX1/SCR1 buffers are decoded lazily once per resolved snapshot and
+ * re-read after every resolve / invalidate.
+ *
  * `createStyleKernelResolverView(facade, { omit })` builds the frozen,
  * resolver-shaped view consumers hand to `typeof resolver.x === 'function'`
  * gating (assembly providers, layout hooks, runtime extras): the
@@ -144,7 +159,11 @@ import {
   createStyleKernelBridgeAsync,
   decodeSideTables,
   inspectStyleKernelContentExports,
+  inspectStyleKernelCustomPropsExports,
+  inspectStyleKernelExtrasExports,
   readStyleKernelContentTable,
+  readStyleKernelCustomPropsTable,
+  readStyleKernelExtrasTable,
 } from '../air-kernel-bridge/style-kernel-bridge.mjs';
 import {
   createStyleCoreAdapter,
@@ -1345,6 +1364,44 @@ function buildFacade(options, binding) {
     kernelContentAvailable = null;
   }
 
+  // M112: the M591 `computed-extras` feature adds two per-node side tables:
+  // SCX1 (48-word computed-extras rows) and SCR1 (raw `--custom` properties).
+  // Probe both surfaces once with the same tri-state convention as
+  // content-info: true when all exports are callable, false when none exist
+  // (default / abi-v3 profiles and mock bridges), null for fake bridges whose
+  // availability is unknown until outputs are read. Partial export surfaces
+  // fail closed at construction (KERNEL_ABI_UNSUPPORTED).
+  let kernelExtrasAvailable;
+  let kernelCustomPropsAvailable;
+  const probeOptionalExports = (getterName, inspectFn, label) => {
+    if (binding.kind === 'adapter') {
+      try {
+        return inspectFn(binding.adapter.exports).available;
+      } catch (err) {
+        throw wrapKernelError(
+          err,
+          STYLE_KERNEL_RESOLVER_ERROR.KERNEL_ABI_UNSUPPORTED,
+          `style kernel resolver: kernel binding exposes an incomplete ${label} export surface`,
+        );
+      }
+    }
+    if (binding.kind === 'bridge' && binding.bridge && binding.bridge.exports) {
+      try {
+        return inspectFn(binding.bridge.exports).available;
+      } catch (err) {
+        throw wrapKernelError(
+          err,
+          STYLE_KERNEL_RESOLVER_ERROR.KERNEL_ABI_UNSUPPORTED,
+          `style kernel resolver: kernel binding exposes an incomplete ${label} export surface`,
+        );
+      }
+    }
+    if (typeof binding.bridge[getterName] === 'boolean') return binding.bridge[getterName];
+    return null;
+  };
+  kernelExtrasAvailable = probeOptionalExports('extrasInfoAvailable', inspectStyleKernelExtrasExports, 'computed-extras');
+  kernelCustomPropsAvailable = probeOptionalExports('customPropsAvailable', inspectStyleKernelCustomPropsExports, 'custom-props');
+
   let session;
   try {
     session = binding.kind === 'adapter'
@@ -1578,6 +1635,148 @@ function buildFacade(options, binding) {
     return { out, sideTables, contentRows };
   }
 
+  // -------------------------------------------------------------------------
+  // M112: SCX1 computed-extras / SCR1 raw custom properties (lazy decode)
+  // -------------------------------------------------------------------------
+
+  // The raw SCX1/SCR1 tables are session-owned and read through the kernel
+  // binding's exports table. Adapter bindings expose `binding.adapter.exports`
+  // + `.memory`; bridge bindings expose `binding.bridge.exports` (the validated
+  // exports table), or a fake bridge may surface decoded tables directly on
+  // `out` (`out.extrasTable` / `out.customPropsByRow`). `exportsObject()` /
+  // `memoryObject()` return null when the binding has no exports surface (fake
+  // bridge mocks), in which case the feature reads as unavailable rather than
+  // throwing.
+  function exportsObject() {
+    if (binding.kind === 'adapter') return binding.adapter.exports;
+    if (binding.kind === 'bridge' && binding.bridge && binding.bridge.exports) return binding.bridge.exports;
+    return null;
+  }
+
+  function memoryObject() {
+    if (binding.kind === 'adapter') return binding.adapter.memory;
+    return undefined;
+  }
+
+  function kernelExtrasAvailableNow() {
+    if (kernelExtrasAvailable !== null) return kernelExtrasAvailable;
+    return state.snapshot !== null && state.snapshot.extrasTable !== undefined;
+  }
+
+  function kernelCustomPropsAvailableNow() {
+    if (kernelCustomPropsAvailable !== null) return kernelCustomPropsAvailable;
+    return state.snapshot !== null && state.snapshot.customPropsByRow !== undefined;
+  }
+
+  function decodeExtrasForSnapshot(snap) {
+    if (snap.extrasTable !== undefined) return snap.extrasTable;
+    if (kernelExtrasAvailable === false) return null;
+    if (snap.extrasDecoded !== undefined) return snap.extrasDecoded;
+    const exportsObj = exportsObject();
+    if (exportsObj === null) {
+      snap.extrasDecoded = null;
+      return null;
+    }
+    let table;
+    try {
+      table = readStyleKernelExtrasTable(exportsObj, state.session.handle, memoryObject());
+    } catch (err) {
+      throw wrapKernelError(err, STYLE_KERNEL_RESOLVER_ERROR.RESOLVE_FAILED, 'style kernel resolver: failed to read the SCX1 computed-extras table');
+    }
+    snap.extrasDecoded = table === undefined ? null : table;
+    return snap.extrasDecoded;
+  }
+
+  function decodeCustomPropsForSnapshot(snap, nodeCount) {
+    if (snap.customPropsByRow !== undefined) return snap.customPropsByRow;
+    if (kernelCustomPropsAvailable === false) return null;
+    if (snap.customPropsDecoded !== undefined) return snap.customPropsDecoded;
+    const exportsObj = exportsObject();
+    if (exportsObj === null) {
+      snap.customPropsDecoded = null;
+      return null;
+    }
+    let byRow;
+    try {
+      byRow = readStyleKernelCustomPropsTable(exportsObj, state.session.handle, memoryObject(), nodeCount);
+    } catch (err) {
+      throw wrapKernelError(err, STYLE_KERNEL_RESOLVER_ERROR.RESOLVE_FAILED, 'style kernel resolver: failed to read the SCR1 raw custom-props table');
+    }
+    snap.customPropsDecoded = byRow === undefined ? null : byRow;
+    return snap.customPropsDecoded;
+  }
+
+  // Shared `(node, pseudoElementOrOptions, options)` argument normalization
+  // for the SCX1/SCR1 getters (same accepted shapes as `getContentInfo`: a
+  // pseudo-element name string as the second argument, an options object as
+  // the second argument for element rows, or a pseudo name + options object as
+  // the third argument).
+  function normalizePseudoRowArgs(method, pseudoElementOrOptions, options) {
+    let pseudo = null;
+    let resolveOpts;
+    if (typeof pseudoElementOrOptions === 'string') {
+      pseudo = normalizePseudoElement(pseudoElementOrOptions);
+      if (pseudo === null) return { invalidPseudo: true };
+      if (!rulePseudoElements.includes(pseudo)) return { unknownPseudo: true };
+      if (options !== undefined && options !== null) {
+        if (typeof options !== 'object' || Array.isArray(options)) {
+          throw resolverError(
+            `style kernel resolver: ${method} options must be an object`,
+            STYLE_KERNEL_RESOLVER_ERROR.INVALID_OPTIONS,
+            { method, key: 'options' },
+          );
+        }
+        resolveOpts = options;
+      }
+    } else if (pseudoElementOrOptions !== undefined && pseudoElementOrOptions !== null) {
+      if (typeof pseudoElementOrOptions !== 'object' || Array.isArray(pseudoElementOrOptions)) {
+        throw resolverError(
+          `style kernel resolver: ${method} second argument must be a pseudo-element name or an options object`,
+          STYLE_KERNEL_RESOLVER_ERROR.INVALID_OPTIONS,
+          { method },
+        );
+      }
+      if (options !== undefined && options !== null) {
+        throw resolverError(
+          `style kernel resolver: ${method} options must be passed once (as the second argument for element rows or the third argument with a pseudo-element name)`,
+          STYLE_KERNEL_RESOLVER_ERROR.INVALID_OPTIONS,
+          { method, key: 'options' },
+        );
+      }
+      resolveOpts = pseudoElementOrOptions;
+    } else if (options !== undefined && options !== null) {
+      if (typeof options !== 'object' || Array.isArray(options)) {
+        throw resolverError(
+          `style kernel resolver: ${method} options must be an object`,
+          STYLE_KERNEL_RESOLVER_ERROR.INVALID_OPTIONS,
+          { method, key: 'options' },
+        );
+      }
+      resolveOpts = options;
+    }
+    return { pseudo, resolveOpts };
+  }
+
+  // Resolve `(node, pseudo)` to the AST1 row index using the exact same
+  // lookup as `getContentInfo` (element info / pseudo info `index`). Returns
+  // null when the node is not element-like, unresolved, has a typed row error
+  // or the pseudo row is absent.
+  function lookupRowIndexForExtra(method, node, pseudoElementOrOptions, options) {
+    if (!isObjectLike(node) || !isElementNodeLike(node)) return { status: 'absent' };
+    const args = normalizePseudoRowArgs(method, pseudoElementOrOptions, options);
+    if (args.invalidPseudo || args.unknownPseudo) return { status: 'absent' };
+    const snap = ensureSnapshotForNode(node, args.resolveOpts);
+    if (!snap) return { status: 'absent' };
+    if (args.pseudo !== null) {
+      const info = lookupPseudoInfo(node, args.pseudo);
+      if (!info || info.error !== 0 || !info.resolved) return { status: 'absent', snap };
+      return { status: 'ok', snap, index: info.index };
+    }
+    const info = lookupElementInfo(node);
+    if (!info || info.error !== 0) return { status: 'absent', snap };
+    return { status: 'ok', snap, index: info.index };
+  }
+
   function rootForNode(node) {
     if (!isObjectLike(node)) return state.lastRoot;
     let cur = node;
@@ -1778,6 +1977,9 @@ function buildFacade(options, binding) {
       pseudoByNode,
       sideTables,
       contentRows,
+      nodeCount: out.nodeCount,
+      ...(out.extrasTable !== undefined ? { extrasTable: out.extrasTable } : {}),
+      ...(out.customPropsByRow !== undefined ? { customPropsByRow: out.customPropsByRow } : {}),
       nodeErrors: Object.freeze(nodeErrors.slice()),
       viewportWidth: normalized.width,
       viewportHeight: normalized.height,
@@ -1950,6 +2152,8 @@ function buildFacade(options, binding) {
     },
     get hasContentDelegate() { return contentDelegate !== null; },
     get hasKernelContent() { return kernelContentAvailableNow(); },
+    get hasKernelExtras() { return kernelExtrasAvailableNow(); },
+    get hasKernelCustomProps() { return kernelCustomPropsAvailableNow(); },
 
     resolveTree(root, options = {}) {
       return resolveSnapshot(root, options);
@@ -2342,6 +2546,64 @@ function buildFacade(options, binding) {
       return delegateContent(node, pseudoElement, options);
     },
 
+    /**
+     * M112: decoded `SCX1` v1 computed-extras row for `node` (or `node` +
+     * pseudo-element), sourced from the kernel's `computed-extras` surface
+     * (`air_style_extras_*`, M591). Row index resolution is identical to
+     * `getContentInfo` (same AST1 element/pseudo row lookup).
+     *
+     * Returns the frozen decoded row object (see `decodeStyleExtrasTable` for
+     * the exact field list: cursor, direction, writingMode, wordSpacing,
+     * outline width/offset/color, translate, rotate, scale, perspective, math,
+     * origMarginPx, marginAutoMask) or
+     * `null` when the kernel binding lacks the `computed-extras` exports (e.g.
+     * the default standalone dist or mock bindings), the node is not an
+     * element, the node/pseudo is unresolved or errored, or no row exists.
+     * Never throws for missing exports; malformed SCX1 bytes from a kernel that
+     * does advertise the exports fail closed with a typed resolver error.
+     *
+     * @param {object} node element node
+     * @param {string|object} [pseudoElementOrOptions] pseudo-element name or options object
+     * @param {object} [options] resolve options (viewport, pseudoStates, ...) when a pseudo name is passed second
+     * @returns {object|null}
+     */
+    getComputedExtraStyle(node, pseudoElementOrOptions, options) {
+      if (kernelExtrasAvailable === false) return null;
+      const lookup = lookupRowIndexForExtra('getComputedExtraStyle', node, pseudoElementOrOptions, options);
+      if (lookup.status !== 'ok') return null;
+      const table = decodeExtrasForSnapshot(lookup.snap);
+      if (table === null || table === undefined) return null;
+      const row = table.rows[lookup.index];
+      return row === undefined ? null : row;
+    },
+
+    /**
+     * M112: raw `--custom` property declarations for `node` (or `node` +
+     * pseudo-element) from the kernel's `SCR1` v1 raw custom-property table
+     * (`air_style_custom_props_*`, M591). Row index resolution is identical to
+     * `getContentInfo`.
+     *
+     * Returns a fresh `Map<string, string>` of `name -> rawValueString` (empty
+     * Map when the row has no custom properties; the Map is copied per call so
+     * callers cannot mutate resolver state), or `null` when the kernel binding
+     * lacks the `custom-props` exports, the node is not an element, or the
+     * node/pseudo is unresolved or errored. Never throws for missing exports.
+     *
+     * @param {object} node element node
+     * @param {string|object} [pseudoElementOrOptions] pseudo-element name or options object
+     * @param {object} [options] resolve options when a pseudo name is passed second
+     * @returns {Map<string, string>|null}
+     */
+    getRawCustom(node, pseudoElementOrOptions, options) {
+      if (kernelCustomPropsAvailable === false) return null;
+      const lookup = lookupRowIndexForExtra('getRawCustom', node, pseudoElementOrOptions, options);
+      if (lookup.status !== 'ok') return null;
+      const byRow = decodeCustomPropsForSnapshot(lookup.snap, lookup.snap.nodeCount);
+      if (byRow === null || byRow === undefined) return null;
+      const rowMap = byRow.get(lookup.index);
+      return rowMap === undefined ? new Map() : new Map(rowMap);
+    },
+
     getMarginAuto(node, pseudoOrOptions) {
       const row = rowForNodeOrPseudo(node, pseudoOrOptions);
       if (!row) return null;
@@ -2472,7 +2734,6 @@ function buildFacade(options, binding) {
       state.generation += 1;
       return undefined;
     },
-
     invalidatePseudoState() {
       state.generation += 1;
       return 0;
@@ -2503,6 +2764,8 @@ function buildFacade(options, binding) {
         contentSource: kernelContentAvailableNow()
           ? 'kernel'
           : (contentDelegate !== null ? 'delegate' : 'none'),
+        hasKernelExtras: kernelExtrasAvailableNow(),
+        hasKernelCustomProps: kernelCustomPropsAvailableNow(),
         generation: state.generation,
         resolved: state.snapshot !== null,
         stats: Object.freeze({ ...state.stats }),
