@@ -2804,9 +2804,19 @@ function reconstructKernelEmptyShape(prepared, refPlan, fontSize, rootFontSize, 
   };
   const kind = prepared.kind;
   if (kind === 'circle') {
-    const cx = ref.x + axisPx(prepared.row.positionX, ref.w, true);
-    const cy = ref.y + axisPx(prepared.row.positionY, ref.h, false);
-    return { type: 'circle', center: { x: cleanZeroNumber(cx), y: cleanZeroNumber(cy) }, radius: 0 };
+    const cx = axisPx(prepared.row.positionX, ref.w, true);
+    const cy = axisPx(prepared.row.positionY, ref.h, false);
+    // JS oracle contract: circle closest-side with a center outside the box
+    // fails closed to null (kernel clamps side distance to 0 -> sentinel).
+    if (prepared.row.radius.kind === 2 && prepared.row.radius.keyword === 1
+      && (cx < 0 || cx > ref.w || cy < 0 || cy > ref.h)) {
+      return null;
+    }
+    return {
+      type: 'circle',
+      center: { x: cleanZeroNumber(ref.x + cx), y: cleanZeroNumber(ref.y + cy) },
+      radius: 0,
+    };
   }
   if (kind === 'ellipse') {
     const px = axisPx(prepared.row.positionX, ref.w, true);
@@ -3357,14 +3367,17 @@ export function createClipPathKernelAdapter(source) {
       return result.shape;
     }
     if (result.kind === 'empty') {
-      try { plan.context.refBoxUsed = plan.refPlan.effective; } catch { /* probe stays empty */ }
-      return reconstructKernelEmptyShape(
+      const reconstructed = reconstructKernelEmptyShape(
         { ...plan.prepared, row: plan.clipRow },
         { effective: plan.refPlan.effective },
         plan.fontSize,
         plan.rootFontSize,
         plan.viewport,
       );
+      if (reconstructed !== null) {
+        try { plan.context.refBoxUsed = plan.refPlan.effective; } catch { /* probe stays empty */ }
+      }
+      return reconstructed;
     }
     if (result.kind === 'input-rejected') {
       return null;
