@@ -28,6 +28,11 @@ import {
   isConicGradientLayer,
 } from '../../src/air-assembly/background-layers-adapter.mjs';
 import { applyBackgroundGeometryToPlan, conicProceduralParams } from '../../src/air-assembly/background-geometry.mjs';
+import {
+  createValueCoreAdapter,
+  getValueCoreAdapterProvider,
+  setValueCoreAdapterProvider,
+} from '../../src/air-style/value-core-adapter.mjs';
 import { createInstanceFields, GradientTableBuilder } from '../../src/air-render/batch.mjs';
 import { CONIC_GRAD_KIND, conicGradientT } from '../../src/air-render/shaders.mjs';
 import {
@@ -49,6 +54,24 @@ function unifiedCore() {
   }
   return unifiedCoreCache;
 }
+
+const CORE_V5_INSTANCE = new WebAssembly.Instance(
+  new WebAssembly.Module(CORE_WASM_BYTES),
+  {},
+);
+const VALUE_CORE_ADAPTER = createValueCoreAdapter({
+  exports: CORE_V5_INSTANCE.exports,
+  memory: CORE_V5_INSTANCE.exports.memory,
+});
+const PRIOR_VALUE_CORE_PROVIDER = getValueCoreAdapterProvider();
+
+test.before(() => {
+  setValueCoreAdapterProvider(VALUE_CORE_ADAPTER);
+});
+
+test.after(() => {
+  setValueCoreAdapterProvider(PRIOR_VALUE_CORE_PROVIDER ?? null);
+});
 
 function build(options = {}) {
   const gl = options.gl || createMockGL2({});
