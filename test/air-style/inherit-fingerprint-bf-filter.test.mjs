@@ -128,16 +128,16 @@ test('inherit-fingerprint: sibling without inherit is not dirtied when parent fi
   const root = doc([parent]);
   const resolver = setup(rules);
   const initial = resolver.resolveTree(root, { viewport: VP });
-  const siblingRecord = initial.styles.get(sibling);
-  const childRecord = initial.styles.get(child);
+  const siblingRecord = initial.stylesV2.get(sibling);
+  const childRecord = initial.stylesV2.get(child);
 
   // Inline `width` is not part of the inherited fingerprint (no inherited
   // property changed), so children stay cache hits.
   parent.style.width = '50px';
   const dirty = resolver.resolveDirty([{ node: parent, mask: DIRTY.STYLE }], { viewport: VP });
   assert.ok(dirty.recomputedNodes.includes(parent), 'parent itself recomputed');
-  assert.equal(dirty.styles.get(sibling), siblingRecord, 'sibling without inherit keeps record identity');
-  assert.equal(dirty.styles.get(child), childRecord, 'inherit child keeps record identity when fingerprint unchanged');
+  assert.equal(dirty.stylesV2.get(sibling), siblingRecord, 'sibling without inherit keeps record identity');
+  assert.equal(dirty.stylesV2.get(child), childRecord, 'inherit child keeps record identity when fingerprint unchanged');
   assert.ok(!dirty.recomputedNodes.includes(sibling), 'sibling not recomputed');
   assert.ok(!dirty.recomputedNodes.includes(child), 'child not recomputed');
 });

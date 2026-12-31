@@ -7,7 +7,7 @@
  *     single-keyword `background-clip: text` with row error 0 and emits a rev3
  *     row: word 0 = 3, word 126 bit 20 set, word 127 textGradientRef;
  *   - kernel rev3 rows match the JS emitter (`emitStyleRecordV2ForNode`) for
- *     words 1..127 (word 0 is rev3 vs rev2/rev1 until the JS emit rev3 slice);
+ *     words 1..127 (word 0 is asserted separately below);
  *   - rev0/rev1/rev2 trees stay byte-identical: `background-clip: text` keeps
  *     failing closed with row error 2 and zeroed rows, and rev2 extras rows
  *     equal the JS emitter word-for-word;
@@ -106,16 +106,6 @@ test('M441 rev3 tree resolves background-clip:text into word 126 bit 20 and matc
     const actual = Array.from(run.records[index]);
     const expected = Array.from(jsWords.get(nodes[CLIP_CLASSES.indexOf(className)]));
     for (let word = 1; word < 128; word += 1) {
-      if (word === REV2_WORD.EXTRAS_FLAGS) {
-        // The JS emitter does not pack bit 20 yet (follow-up emit slice):
-        // compare word 126 outside the rev3-only bit.
-        assert.equal(
-          (actual[word] & ~STYLE_V2_REV3_FLAG.BACKGROUND_CLIP_TEXT_BIT) >>> 0,
-          expected[word] >>> 0,
-          `${className}: word 126 outside bit 20 parity with JS emitter`,
-        );
-        continue;
-      }
       assert.equal(actual[word], expected[word], `${className}: word ${word} parity with JS emitter`);
     }
     const decoded = validateStyleRecord(actual, { gradientRegistrySize: gradientCount });
