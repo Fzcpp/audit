@@ -59,7 +59,9 @@
  * 选择器查询（M451）：querySelector/querySelectorAll/matches/closest 经
  * `setQueryCoreProvider(core | () => core)` 注入统一核心 selector-query 适配器
  * （`query-core-adapter.mjs`）；无 query 导出时回退 `query.mjs` 的 JS 匹配器
- * oracle，ABI 不匹配则 fail-closed 抛 QueryCoreAdapterError。
+ * oracle，ABI 不匹配则 fail-closed 抛 QueryCoreAdapterError。M497：同一
+ * provider 句柄同时缓存内核选择器解析器（`_querySelectorParserFor`），绑定
+ * 路径的选择器解析由 Rust 选择器解析器（dialect 1）产出。
  */
 import { DIRTY, mergeDirtyMask } from '../air-contracts/index.mjs';
 import { VNode, VElement, VText, VComment, VFragment, VCDataSection, adoptInto, formElementsOf } from './nodes.mjs';
@@ -150,6 +152,9 @@ export class VirtualDocument extends VNode {
     this._queryCoreAdapter = null;
     this._queryCoreAdapterSource = null;
     this._queryCoreAdapterError = null;
+    this._querySelectorParser = null;
+    this._querySelectorParserSource = null;
+    this._querySelectorParserError = null;
     this._animations = [];
     this._animationClock = null;
     this._canvasBackend = null;
@@ -483,6 +488,17 @@ export class VirtualDocument extends VNode {
       throw this._queryCoreAdapterError;
     }
     return this._queryCoreAdapter;
+  }
+  /**
+   * M497: resolve the kernel selector parser for this document's core handle
+   * (cached on the adapter instance, so one parser per core handle). Returns
+   * null when no adapter is bound or the core lacks the selector-parse
+   * surface; a present but invalid selector surface fails closed.
+   */
+  _querySelectorParserFor() {
+    const adapter = this._queryCoreAdapterFor();
+    if (!adapter || typeof adapter.selectorKernelParser !== 'function') return null;
+    return adapter.selectorKernelParser();
   }
   _hitPoints(x, y) {
     const px = coerceDouble(x);
