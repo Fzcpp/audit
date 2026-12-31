@@ -77,7 +77,7 @@ function expectError(fn, code, check) {
   });
 }
 
-function unifiedExports(baseExports, { abi = 1, caps = 0x7e, abiFn, capsFn, extra } = {}) {
+function unifiedExports(baseExports, { abi = 5, caps = 0x7e, abiFn, capsFn, extra } = {}) {
   const out = { ...baseExports };
   if (abiFn !== undefined) out.air_core_abi_version = abiFn;
   else if (abi !== undefined) out.air_core_abi_version = () => abi;
@@ -290,11 +290,11 @@ test('source hygiene: pure JS, only the canonical local adapter import, no node 
 
 test('module contract: constants, required export surface, error table and default export', () => {
   assert.equal(defaultExport, createFontShaperAuthority);
-  // M273: canonical core adapter constants (core ABI v3 / caps 0x1ffe) replace the stale
-  // v1 profile duplicated here before font-core-adapter accepted ABI 1|2|3 (M233 finding #3).
-  assert.equal(AIR_CORE_ABI_VERSION, 3);
+  // M484 (S5-7b): canonical core adapter constants bind core ABI v5 only and
+  // the dist-v5 known capability mask 0x7ffffffe.
+  assert.equal(AIR_CORE_ABI_VERSION, 5);
   assert.equal(AIR_CORE_ABI_VERSION_V4, 4);
-  assert.deepEqual(AIR_CORE_SUPPORTED_ABI_VERSIONS, Object.freeze([1, 2, 3, 4, 5]));
+  assert.deepEqual(AIR_CORE_SUPPORTED_ABI_VERSIONS, Object.freeze([5]));
   assert.deepEqual(AIR_CORE_CAPABILITY, Object.freeze({
     RESERVED: 1,
     LAYOUT: 2,
@@ -314,7 +314,7 @@ test('module contract: constants, required export surface, error table and defau
     RENDER_FILTER_MATRIX: 0x400000,
     RENDER_BG_GEOMETRY: 0x800000,
   }));
-  assert.equal(AIR_CORE_KNOWN_CAPABILITIES, 0x1ffe);
+  assert.equal(AIR_CORE_KNOWN_CAPABILITIES, 0x7ffffffe);
   assert.equal(AIR_CORE_KNOWN_CAPABILITIES_V4, 0x7ffe);
   assert.equal(FONT_AUTHORITY_ABI_VERSION, 1);
   assert.equal(FONT_AUTHORITY_METRIC_ALGO_VERSION, 1);
@@ -1255,7 +1255,7 @@ test('unified core: valid probes/capabilities accepted in all aliases', () => {
   for (const make of variants) {
     const authority = make();
     assert.equal(authority.mode, 'unified-core');
-    assert.equal(authority.coreAbiVersion, 1);
+    assert.equal(authority.coreAbiVersion, 5);
     assert.equal(authority.getCapabilities().unifiedCore, true);
     assert.ok((authority.capabilities & 0x10) !== 0);
     authority.parseFace(Uint8Array.from([1, 2, 3]), { fontSizePx: 20 });
@@ -1307,62 +1307,43 @@ test('unified core: missing probes and capability/version mismatches fail closed
   const capsWithoutProbes = createMockCore();
   expectError(() => createFontShaperAuthority({ fontExports: capsWithoutProbes.funcsOnly, memory: capsWithoutProbes.memory, capabilities: 0x7e }), FONT_AUTHORITY_ERROR.CORE_PROBES_MISSING);
 
-  for (const abi of [6, 0, '1', 1.5, Number.NaN, null]) {
+  for (const abi of [6, 4, 3, 2, 1, 0, '1', 1.5, Number.NaN, null]) {
     const m = createMockCore();
     expectError(() => createFontShaperAuthority(unifiedExports(m.exports, { abi })), FONT_AUTHORITY_ERROR.CORE_ABI_VERSION_MISMATCH, (error) => {
-      assert.equal(error.expected, 3);
-      assert.deepEqual([...error.details.supported], [1, 2, 3, 4, 5]);
+      assert.equal(error.expected, 5);
+      assert.deepEqual([...error.details.supported], [5]);
     });
   }
-  // M256: core ABI v3 (known mask 0x1ffe incl. CAP_ARENA_HANDOFF) is accepted
-  // through the shared font-core-adapter kernel; ABI 1/2 remain accepted.
-  {
+  // M484 (S5-7b): only core ABI v5 is accepted through the shared
+  // font-core-adapter kernel; ABI 1..4 fail closed with CORE_ABI_VERSION_MISMATCH.
+  for (const legacyAbi of [4, 3, 2, 1]) {
     const m = createMockCore();
-    const v3 = createFontShaperAuthority(unifiedExports(m.exports, { abi: 3, caps: 0x1ffe }));
-    assert.equal(v3.coreAbiVersion, 3);
-    assert.equal(v3.capabilities, 0x1ffe);
-    v3.dispose();
-    const v2 = createFontShaperAuthority(unifiedExports(m.exports, { abi: 2, caps: 0xffe }));
-    assert.equal(v2.coreAbiVersion, 2);
-    assert.equal(v2.capabilities, 0xffe);
-    v2.dispose();
-  }
-  // M376: core ABI v4 (known mask 0x7ffe) is accepted; v3 keeps rejecting
-  // bits above 0x1ffe and v4 rejects bits above 0x7ffe.
-  {
-    const m = createMockCore();
-    const v4 = createFontShaperAuthority(unifiedExports(m.exports, { abi: 4, caps: 0x7ffe }));
-    assert.equal(v4.coreAbiVersion, 4);
-    assert.equal(v4.capabilities, 0x7ffe);
-    v4.dispose();
     expectError(
-      () => createFontShaperAuthority(unifiedExports(m.exports, { abi: 3, caps: 0x7ffe })),
-      FONT_AUTHORITY_ERROR.CAPABILITIES_INVALID,
-      (error) => error.reason === 'unknown-bits' && error.unknownBits === 0x6000,
-    );
-    expectError(
-      () => createFontShaperAuthority(unifiedExports(m.exports, { abi: 4, caps: 0xfffe })),
-      FONT_AUTHORITY_ERROR.CAPABILITIES_INVALID,
-      (error) => error.reason === 'unknown-bits' && error.unknownBits === 0x8000,
+      () => createFontShaperAuthority(unifiedExports(m.exports, { abi: legacyAbi, caps: 0x7e })),
+      FONT_AUTHORITY_ERROR.CORE_ABI_VERSION_MISMATCH,
+      (error) => {
+        assert.equal(error.expected, 5);
+        assert.deepEqual([...error.details.supported], [5]);
+      },
     );
   }
-  // M444/M456: core ABI v5 (known mask 0x3fffffe) is accepted; v4 rejects bits
-  // above 0x7ffe and v5 rejects bits above 0x3fffffe.
+  // M484: the dist-v5 known mask is 0x7ffffffe (bits 1..30); reserved bit 0
+  // and any bit above bit 30 stay rejected.
   {
     const m = createMockCore();
-    const v5 = createFontShaperAuthority(unifiedExports(m.exports, { abi: 5, caps: 0x3fffffe }));
+    const v5 = createFontShaperAuthority(unifiedExports(m.exports, { abi: 5, caps: 0x7ffffffe }));
     assert.equal(v5.coreAbiVersion, 5);
-    assert.equal(v5.capabilities, 0x3fffffe);
+    assert.equal(v5.capabilities, 0x7ffffffe);
     v5.dispose();
     expectError(
-      () => createFontShaperAuthority(unifiedExports(m.exports, { abi: 4, caps: 0xfffffe })),
+      () => createFontShaperAuthority(unifiedExports(m.exports, { abi: 5, caps: 0x80000010 })),
       FONT_AUTHORITY_ERROR.CAPABILITIES_INVALID,
-      (error) => error.reason === 'unknown-bits' && error.unknownBits === 0xff8000,
+      (error) => error.reason === 'unknown-bits' && error.unknownBits === 0x80000000,
     );
     expectError(
-      () => createFontShaperAuthority(unifiedExports(m.exports, { abi: 5, caps: 0x7fffffe })),
+      () => createFontShaperAuthority(unifiedExports(m.exports, { abi: 5, caps: 0x11 })),
       FONT_AUTHORITY_ERROR.CAPABILITIES_INVALID,
-      (error) => error.reason === 'unknown-bits' && error.unknownBits === 0x4000000,
+      (error) => error.reason === 'reserved-bit',
     );
   }
   {
@@ -1383,8 +1364,8 @@ test('unified core: missing probes and capability/version mismatches fail closed
     '126',
     Number.NaN,
     0x7f, // reserved bit 0
-    0x10fe, // unknown bit 12
-    0x1ff,
+    0x80000010, // unknown bit 31
+    0x80000000, // unknown bit 31 only
   ];
   for (const caps of invalidMasks) {
     const m = createMockCore();
