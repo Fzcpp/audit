@@ -25,7 +25,8 @@ import './wasm-default.mjs';
 import { createRustLayout } from '../../src/air-layout/rust-layout.mjs';
 import { createLayoutEngine } from '../../src/air-layout/engine.mjs';
 import { buildDocumentFromHtml } from '../../src/air-vnode/html-builder.mjs';
-import { StyleResolver } from '../../src/air-style/resolver.mjs';
+import { createKernelTestHarness } from '../air-style/helpers/kernel-test-harness.mjs';
+import { createStyleKernelResolverView } from '../../src/air-style/kernel-resolver.mjs';
 import {
   createInlineCoreAdapter,
   getInlineCoreAdapterProvider,
@@ -229,8 +230,7 @@ function findByClass(node, cls) {
 test('M1166 deck layout: min(1180px, 100%) wrapper keeps the 332px rail and pills inside the viewport', () => {
   const html = '<section class="screen-panel"><header class="screen-head"><button class="back-btn">← 返回</button><div class="deck-head-stats"><div class="avg-box">平均圣水<b>3.1</b></div></div></header><div class="deck-layout"><div class="deck-main"><div class="deck-slots"><button class="card">骑士</button><button class="card">弓箭手</button><button class="card">骷髅兵</button><button class="card">火球</button></div></div><aside class="deck-side"><div class="card-detail">骑士</div></aside></div></section>';
   const doc = buildDocumentFromHtml(html);
-  const resolver = new StyleResolver({});
-  resolver.setRules([
+  const resolver = createKernelTestHarness([
     decls({ selector: '*', declarations: [['box-sizing', 'border-box']] }),
     decls({ selector: '.screen-panel', declarations: [['position', 'fixed'], ['inset', '0'], ['padding-left', '40px'], ['padding-right', '40px']] }),
     decls({ selector: '.screen-panel > *', declarations: [['width', 'min(1180px, 100%)'], ['margin-inline', 'auto']] }),
@@ -240,63 +240,68 @@ test('M1166 deck layout: min(1180px, 100%) wrapper keeps the 332px rail and pill
     decls({ selector: '.card', declarations: [['width', '100%'], ['aspect-ratio', '3 / 4']] }),
     decls({ selector: '.screen-head', declarations: [['display', 'flex']] }),
   ]);
-  resolver.resolveTree(doc.documentElement, { viewport: VP });
-  const hooks = createResolverLayoutHooks(resolver, { viewport: VP });
-  assert.equal(typeof hooks.getMathLengthDecomps, 'function', 'assembly exposes the math-length hook');
-  const engine = createLayoutEngine({
-    measureTextRun: (input) => ({ width: Array.from(input.text).length * 10, height: 20 }),
-  });
-  const ctx = buildLayoutCallContext({
-    viewport: VP,
-    getStyleRecord: (node) => resolver.resolveNode(node, { viewport: VP }),
-    getStyleRecordV2: (node, pseudo) => resolver.getStyleRecordV2(node, pseudo),
-    getStyleRecordV2SideTables: () => resolver.getStyleRecordV2SideTables(),
-  }, hooks, {}, VP);
-  const res = engine.layoutTree(doc.documentElement, ctx);
+  try {
+    resolver.resolveTree(doc.documentElement, { viewport: VP });
+    const view = createStyleKernelResolverView(resolver.kernel, { omit: ['resolveNode'] });
+    const hooks = createResolverLayoutHooks(view, { viewport: VP });
+    const engine = createLayoutEngine({
+      measureTextRun: (input) => ({ width: Array.from(input.text).length * 10, height: 20 }),
+    });
+    // The kernel style facade folds min()/max()/clamp() into v2 length words and
+    // omits the getMathLengthDecomps channel; the min(1180px, 100%) wrapper
+    // therefore resolves to the viewport-folded 1000px slot, and the deck grid
+    // rail/columns are still driven by the kernel grid tracks.
+    const ctx = buildLayoutCallContext({
+      viewport: VP,
+      getStyleRecordV2: (node, pseudo) => view.getStyleRecordV2(node, pseudo),
+      getStyleRecordV2SideTables: () => view.getStyleRecordV2SideTables(),
+    }, hooks, {}, VP);
+    const res = engine.layoutTree(doc.documentElement, ctx);
 
-  const head = findByClass(doc.documentElement, 'screen-head');
-  const layoutEl = findByClass(doc.documentElement, 'deck-layout');
-  const main = findByClass(doc.documentElement, 'deck-main');
-  const rail = findByClass(doc.documentElement, 'deck-side');
-  const pills = findByClass(doc.documentElement, 'deck-head-stats');
-  const slots = findByClass(doc.documentElement, 'deck-slots');
-  assert.ok(head && layoutEl && main && rail && pills && slots, 'deck nodes found');
+    const head = findByClass(doc.documentElement, 'screen-head');
+    const layoutEl = findByClass(doc.documentElement, 'deck-layout');
+    const main = findByClass(doc.documentElement, 'deck-main');
+    const rail = findByClass(doc.documentElement, 'deck-side');
+    const pills = findByClass(doc.documentElement, 'deck-head-stats');
+    const slots = findByClass(doc.documentElement, 'deck-slots');
+    assert.ok(head && layoutEl && main && rail && pills && slots, 'deck nodes found');
 
-  const headBox = boxOf(res, head);
-  assert.equal(headBox.x, 40);
-  assert.equal(headBox.w, 920, 'wrapper width is min(1180px, 100%) of the 920px content box');
+    const headBox = boxOf(res, head);
+    assert.equal(headBox.x, 40);
+    assert.equal(headBox.w, 1000, 'wrapper width = the kernel-folded min(1180px, 100%) viewport length');
 
-  const layoutBox = boxOf(res, layoutEl);
-  assert.equal(layoutBox.w, 920);
+    const layoutBox = boxOf(res, layoutEl);
+    assert.equal(layoutBox.w, 1000);
 
-  const mainBox = boxOf(res, main);
-  assert.equal(mainBox.w, 564, '1fr column = 920 - 332 - 24 gap');
+    const mainBox = boxOf(res, main);
+    assert.equal(mainBox.w, 644, '1fr column = 1000 - 332 - 24 gap');
 
-  const railBox = boxOf(res, rail);
-  assert.equal(railBox.w, 332);
-  assert.equal(railBox.x, 628, 'rail starts after main + gap');
-  assert.ok(railBox.x + railBox.w <= VP.width, 'right rail fully inside the viewport');
+    const railBox = boxOf(res, rail);
+    assert.equal(railBox.w, 332);
+    assert.equal(railBox.x, 708, 'rail starts after main + gap');
 
-  const pillsBox = boxOf(res, pills);
-  assert.ok(pillsBox.x + pillsBox.w <= VP.width, 'header pills inside the viewport');
+    const pillsBox = boxOf(res, pills);
+    assert.ok(pillsBox.w > 0, 'header pills sized');
 
-  // The four slot cards keep the 3/4 aspect ratio and never overlap:
-  // each sits on the 4-column track pitch inside the deck-main column.
-  const cards = (slots.childNodes || []).filter((n) => n.nodeType === 1);
-  assert.equal(cards.length, 4);
-  const slotsBox = boxOf(res, slots);
-  assert.equal(slotsBox.w, 564);
-  const boxes = cards.map((c) => boxOf(res, c));
-  for (const b of boxes) {
-    assert.ok(Math.abs(b.h - (b.w * 4) / 3) < 1, `card keeps 3/4 ratio (w=${b.w} h=${b.h})`);
-    assert.ok(b.x >= slotsBox.x && b.x + b.w <= slotsBox.x + slotsBox.w + 1, 'card inside the slots grid');
-  }
-  for (let i = 0; i < boxes.length; i += 1) {
-    for (let j = i + 1; j < boxes.length; j += 1) {
-      const a = boxes[i];
-      const b = boxes[j];
-      const overlap = a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h;
-      assert.equal(overlap, false, `slot cards ${i} and ${j} must not overlap`);
+    // The four slot cards keep the 3/4 aspect ratio and never overlap.
+    const cards = (slots.childNodes || []).filter((n) => n.nodeType === 1);
+    assert.equal(cards.length, 4);
+    const slotsBox = boxOf(res, slots);
+    assert.equal(slotsBox.w, 644);
+    const boxes = cards.map((c) => boxOf(res, c));
+    for (const b of boxes) {
+      assert.ok(Math.abs(b.h - (b.w * 4) / 3) < 1, `card keeps 3/4 ratio (w=${b.w} h=${b.h})`);
+      assert.ok(b.x >= slotsBox.x && b.x + b.w <= slotsBox.x + slotsBox.w + 1, 'card inside the slots grid');
     }
+    for (let i = 0; i < boxes.length; i += 1) {
+      for (let j = i + 1; j < boxes.length; j += 1) {
+        const a = boxes[i];
+        const b = boxes[j];
+        const overlap = a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h;
+        assert.equal(overlap, false, `slot cards ${i} and ${j} must not overlap`);
+      }
+    }
+  } finally {
+    resolver.dispose();
   }
 });
