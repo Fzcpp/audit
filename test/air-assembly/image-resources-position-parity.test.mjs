@@ -1,5 +1,5 @@
 // M1500 (imgresposcanon): image-resources object-position grammar convergence
-// onto the canonical air-style/values.mjs parsers.
+// onto the canonical value-core kernel parsers (through value-core-adapter).
 //
 // - Explicit CSS spec literal goldens for tricky positions on a 300x200 area
 //   with a 120x80 concrete object (free space 180x120): the CSS
@@ -7,8 +7,8 @@
 //   offset = (container - image) * p% (+ edge offset), so
 //   `right 10px bottom 20%` -> x = 180 - 10 = 170, y = 120 - 0.2*120 = 96.
 // - >=120-case parity corpus: `resolveObjectPositionOffsets` agrees with the
-//   canonical `parseBackgroundPosition` / `parseLength` / `resolveLength`
-//   shapes (same keywords, edge offsets, calc/min/max/clamp math, em/rem/ch
+//   canonical kernel `parseBackgroundPosition` / `parseLength` / `resolveLength`
+//   adapter shapes (same keywords, edge offsets, calc/min/max/clamp math, em/rem/ch
 //   units at the 16px defaults, negative and >100% values) within 1e-4.
 // - Hostile and invalid inputs keep the documented non-throwing fallback
 //   (centered); object-fit cover/contain letterbox invariants are unchanged.
@@ -25,12 +25,7 @@ import {
   getValueCoreAdapterProvider,
   setValueCoreAdapterProvider,
 } from '../../src/air-style/value-core-adapter.mjs';
-import {
-  parseBackgroundPosition,
-  parseLength,
-  resolveLength,
-  splitValueTokens,
-} from '../../src/air-style/values.mjs';
+import { splitValueTokens } from '../../src/air-style/value-tokenize.mjs';
 
 const PRIOR_PROVIDER = getValueCoreAdapterProvider();
 let boundAdapter = null;
@@ -64,8 +59,9 @@ function assertOffsets(input, expected, label) {
 }
 
 // Canonical-oracle offset for one canonical 2-token "x y" pair, computed
-// independently of image-resources via values.mjs parseLength/resolveLength:
-// keywords map to percentages, bare lengths resolve against the free space.
+// independently of image-resources via the kernel adapter's parseLength /
+// resolveLength outputs: keywords map to percentages, bare lengths resolve
+// against the free space.
 function canonicalAxisOffset(token, freeSpace, axis) {
   const low = token.trim().toLowerCase();
   const keywordPct = (kw) => {
@@ -81,15 +77,15 @@ function canonicalAxisOffset(token, freeSpace, axis) {
   };
   const pct = keywordPct(low);
   if (pct !== null) return pct * freeSpace;
-  const len = parseLength(token);
+  const len = boundAdapter.parseLength(token);
   assert.ok(len && len.unit !== 'auto' && len.unit !== 'none', `oracle: bad length token ${token}`);
-  const resolved = resolveLength(len, { percentBase: freeSpace, viewport: { width: 0, height: 0 } });
+  const resolved = boundAdapter.resolveLength(len, { percentBase: freeSpace, viewport: { width: 0, height: 0 } });
   assert.ok(resolved !== null && Number.isFinite(resolved), `oracle: unresolvable token ${token}`);
   return resolved;
 }
 
 function canonicalOffsets(text) {
-  const canonical = parseBackgroundPosition(text);
+  const canonical = boundAdapter.parseBackgroundPosition(text);
   assert.ok(canonical !== null, `oracle: canonical rejected ${JSON.stringify(text)}`);
   const tokens = splitValueTokens(canonical);
   assert.equal(tokens.length, 2, `oracle: expected 2 canonical tokens for ${JSON.stringify(text)}, got ${JSON.stringify(tokens)}`);
@@ -128,7 +124,7 @@ test('spec goldens: percentage formula and edge offsets on a 300x200 area', () =
   assertOffsets('left calc(10px + 5%) top calc(20%)', { x: 19, y: 24 }, 'calc edge offsets');
 });
 
-test('parity corpus (>=120 cases) vs canonical values.mjs parsers', () => {
+test('parity corpus (>=120 cases) vs canonical kernel adapter parsers', () => {
   const valid = [
     'left', 'center', 'right', 'top', 'bottom',
     '10px', '25%', '0px', '-10px', '-20%', '100%', '150%', '1e2px', '.5%', '+10px', '0', '0%',
@@ -161,7 +157,7 @@ test('parity corpus (>=120 cases) vs canonical values.mjs parsers', () => {
   assert.ok(corpus.length >= 60, `corpus base size ${corpus.length}`);
   let checked = 0;
   for (const text of corpus) {
-    const canonical = parseBackgroundPosition(text);
+    const canonical = boundAdapter.parseBackgroundPosition(text);
     if (canonical === null) continue;
     const tokens = splitValueTokens(canonical);
     if (tokens.length !== 2) continue;
@@ -175,7 +171,7 @@ test('parity corpus (>=120 cases) vs canonical values.mjs parsers', () => {
   for (const x of xParts) {
     for (const y of yParts) {
       const text = `${x} ${y}`;
-      if (parseBackgroundPosition(text) === null) continue;
+      if (boundAdapter.parseBackgroundPosition(text) === null) continue;
       assertOffsets(text, canonicalOffsets(text), `sweep parity ${text}`);
       checked += 1;
     }
@@ -188,15 +184,15 @@ test('parity corpus (>=120 cases) vs canonical values.mjs parsers', () => {
     for (const oa of edgeOffsets) {
       for (const ob of edgeOffsets) {
         const text = `${a} ${oa} ${b} ${ob}`;
-        const canonical = parseBackgroundPosition(text);
+        const canonical = boundAdapter.parseBackgroundPosition(text);
         assert.ok(canonical !== null, `edge form accepted by canonical: ${text}`);
         // Expected value computed independently: edge keyword base percent
         // ± offset, % offsets against the same axis free space.
         const axisValue = (keyword, offsetToken, free) => {
           const fromEnd = keyword === 'right' || keyword === 'bottom';
           const base = fromEnd ? free : 0;
-          const len = parseLength(offsetToken);
-          const resolved = resolveLength(len, { percentBase: free, viewport: { width: 0, height: 0 } });
+          const len = boundAdapter.parseLength(offsetToken);
+          const resolved = boundAdapter.resolveLength(len, { percentBase: free, viewport: { width: 0, height: 0 } });
           return fromEnd ? base - resolved : resolved;
         };
         const isXEdge = (kw) => kw === 'left' || kw === 'right';
