@@ -182,15 +182,15 @@ test('retired ABI 1, 2, 3 and 4 profiles fail closed with CoreBootstrapError INV
   }
 });
 
-test('real committed dist-v5 audit-core (abi 5, caps 0x7ffffffe, 300 exports) validates with all bindings and no default switch', () => {
+test('real committed dist-v5 audit-core (abi 5, caps 0x7ffffffe, 322 exports = 321 fn + 1 memory) validates with all bindings and no default switch', () => {
   const loaded = loadCoreWasm({ wasmBytes: readFileSync(DIST_V5_URL) });
   const real = loaded.exports;
   assert.equal(real.air_core_abi_version(), 5);
   assert.equal(real.air_core_capabilities(), ABI5_CAPS);
   assert.equal(real.air_core_capabilities(), CORE_KNOWN_MASK);
-  assert.equal(Object.keys(real).length, 298);
+  assert.equal(Object.keys(real).length, 322);
   assert.equal(Object.keys(real).filter((k) => typeof real[k] === 'function').length, CORE_FUNCTION_EXPORT_COUNT);
-  assert.equal(CORE_FUNCTION_EXPORT_COUNT, 297);
+  assert.equal(CORE_FUNCTION_EXPORT_COUNT, 321);
   assert.equal(real.air_layout_abi_version(), 2);
   assert.equal(real.air_style_abi_version(), 1);
   assert.equal(real.air_render_abi_version(), 3);
