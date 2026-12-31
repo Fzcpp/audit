@@ -12,11 +12,42 @@
 // settled line extent instead of the container width. Lone / host-aligned
 // text (frames offset inside a container-wide box) and M994 flex items keep
 // their existing widths. Pure Node; no Chrome.
+//
+// Kernel-only runtime: the fixture binds the committed unified core
+// `crates/audit-core/dist-v5/audit_core.wasm` (ABI 5) as `renderPlanCore` and
+// serves 128-word StyleRecord v2 rows through the resolver.
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 
 import { RENDER_KIND } from '../../src/air-contracts/index.mjs';
+import { encodeStyleRecordV2 } from '../../src/air-contracts/style-record-v2.mjs';
+import { createSideTables, STYLE_V2_PAINT_WORD } from '../../src/air-contracts/style-side-tables-core.mjs';
 import { createAirRuntime } from '../../src/air-runtime/runtime.mjs';
+
+const CORE_WASM = new Uint8Array(readFileSync(
+  new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url),
+));
+const CORE_INSTANCE = new WebAssembly.Instance(new WebAssembly.Module(CORE_WASM), {});
+const CORE_BINDING = { exports: CORE_INSTANCE.exports, memory: CORE_INSTANCE.exports.memory };
+
+function f32Word(value) {
+  const buffer = new ArrayBuffer(4);
+  new Float32Array(buffer)[0] = value;
+  return new Uint32Array(buffer)[0] >>> 0;
+}
+
+function paintRow(fields, { color, letterSpacing } = {}) {
+  const row = encodeStyleRecordV2(fields);
+  if (color) {
+    row[STYLE_V2_PAINT_WORD.COLOR_R] = f32Word(color[0]);
+    row[STYLE_V2_PAINT_WORD.COLOR_G] = f32Word(color[1]);
+    row[STYLE_V2_PAINT_WORD.COLOR_B] = f32Word(color[2]);
+    row[STYLE_V2_PAINT_WORD.COLOR_A] = f32Word(color[3]);
+  }
+  if (letterSpacing !== undefined) row[STYLE_V2_PAINT_WORD.LETTER_SPACING] = f32Word(letterSpacing);
+  return row;
+}
 
 // --- minimal atlas + honest font engine (same contract as the M994 test):
 // wraps at maxWidth, aligns glyph.x against `width`, 10px advances at
@@ -60,12 +91,6 @@ function layoutTextHonest(options) {
   metrics.getMetrics(font);
   const lineHeightPx = options.lineHeightPx && options.lineHeightPx > 0 ? options.lineHeightPx : font.sizePx * 1.2;
   const ls = Number.isFinite(options.letterSpacing) ? options.letterSpacing : 0;
-  // The runtime fallback metrics provider measures single chars through the
-  // scene `measureText` (which already returns the letter-spaced advance)
-  // when that hook carries spacing; detect the folded step from the probe
-  // the provider itself used so `getAdvance + ls` never double-counts it:
-  // glyph advance = provider advance, plus ls only when the provider
-  // reports the bare (unspaced) advance.
   const advanceFor = (cp) => {
     const raw = metrics.getAdvance.length >= 2 ? metrics.getAdvance(font, cp) : metrics.getAdvance(cp);
     const n = Number(raw);
@@ -171,26 +196,26 @@ function createFontEngine(atlas, log) {
 // settled widths in the specs must equal text.length * advance.
 function makeScene({ align, letterSpacing = 0, containerX, containerW, blockY = 100, children }) {
   const advance = 10 + letterSpacing;
-  const blockStyle = {
-    color: [1, 1, 1, 1], fontFamily: 'Arial', fontSize: 20, lineHeight: 24,
-    textAlign: align, display: 'block', letterSpacing,
-  };
+  const blockRow = paintRow(
+    { display: 'block', width: containerW, height: 40, textAlign: align, fontSize: 20, lineHeight: '24px' },
+    { color: [1, 1, 1, 1], letterSpacing },
+  );
   const nodes = [];
   const boxes = new Map();
-  const styles = new Map();
+  const rows = new Map();
   const texts = new Map(); // role -> { node, text, advance }
   const atlasGlyphs = {};
   const addGlyphs = (s) => {
     for (const ch of new Set(s)) {
       const cp = ch.codePointAt(0);
-      atlasGlyphs[`Arial|400|normal|20|${cp}`] = {
+      atlasGlyphs[`font|400|normal|20|${cp}`] = {
         codePoint: cp, u0: 0.02, v0: 0.1, u1: 0.03, v1: 0.2,
         width: 10, height: 24, penOffsetX: 0, baselineY: 18,
       };
     }
   };
   const block = { nodeId: 900, tagName: 'DIV', childNodes: [] };
-  styles.set(block, blockStyle);
+  rows.set(block, blockRow);
   boxes.set(block, {
     x: containerX, y: blockY, w: containerW, h: 40,
     contentX: containerX, contentY: blockY, contentW: containerW, contentH: 40,
@@ -205,6 +230,7 @@ function makeScene({ align, letterSpacing = 0, containerX, containerW, blockY = 
         x: spec.x, y: blockY + 4, w: spec.w, h: spec.h ?? 7,
         contentX: spec.x, contentY: blockY + 4, contentW: spec.w, contentH: spec.h ?? 7,
       });
+      rows.set(el, blockRow);
       texts.set(spec.role, { node: el, x: spec.x, w: spec.w });
     } else if (spec.kind === 'badge') {
       const el = { nodeId: spec.id, tagName: 'SPAN', childNodes: [] };
@@ -226,7 +252,7 @@ function makeScene({ align, letterSpacing = 0, containerX, containerW, blockY = 
         contentX, contentY: blockY, contentW, contentH: 24,
         lines: [{ x: contentX, y: blockY, w: contentW, h: 24 }],
       });
-      styles.set(el, { ...blockStyle });
+      rows.set(el, blockRow);
       texts.set(spec.role, { node: el, x: spec.x, w: spec.w });
       texts.set(`${spec.role}Text`, { node: t, text: spec.text, x: contentX, w: contentW });
     } else if (spec.kind === 'bold') {
@@ -248,7 +274,7 @@ function makeScene({ align, letterSpacing = 0, containerX, containerW, blockY = 
         contentX: spec.x, contentY: blockY, contentW: w, contentH: 24,
         lines: [{ x: spec.lineX ?? spec.x, y: blockY, w: spec.lineW ?? w, h: 24 }],
       });
-      styles.set(el, { ...blockStyle });
+      rows.set(el, blockRow);
       texts.set(spec.role, { node: t, text: spec.text, x: spec.x, w });
     } else {
       const t = { nodeType: 3, nodeId: spec.id, textContent: spec.text };
@@ -269,21 +295,38 @@ function makeScene({ align, letterSpacing = 0, containerX, containerW, blockY = 
   const root = { nodeId: 898, tagName: 'DIV', childNodes: [wrapper] };
   block.parentNode = wrapper;
   wrapper.parentNode = root;
-  styles.set(wrapper, {});
-  styles.set(root, {});
+  const rootRow = encodeStyleRecordV2({ display: 'block', width: 1000, height: 900 });
+  rows.set(wrapper, rootRow);
+  rows.set(root, rootRow);
   boxes.set(wrapper, { x: 0, y: 0, w: 1000, h: 900, contentX: 0, contentY: 0, contentW: 1000, contentH: 900 });
   boxes.set(root, { x: 0, y: 0, w: 1000, h: 900, contentX: 0, contentY: 0, contentW: 1000, contentH: 900 });
+
+  const tables = createSideTables();
+  const styleResolver = {
+    styleOf: (node) => rows.get(node) || (node.nodeType === 3 ? rows.get(node.parentNode) || null : null),
+    resolveTree: () => ({ styles: null, stylesV2: rows, sideTables: tables, sideTablesV2: tables }),
+    resolveDirty: (dirtyNodes) => ({
+      styles: null,
+      stylesV2: rows,
+      sideTables: tables,
+      sideTablesV2: tables,
+      recomputedNodes: Array.isArray(dirtyNodes) ? dirtyNodes : [...rows.keys()],
+      recomputedCount: rows.size,
+    }),
+    getStyleRecordV2: (node, pseudo) => {
+      if (pseudo !== undefined && pseudo !== null) return null;
+      return rows.get(node) || (node.nodeType === 3 ? rows.get(node.parentNode) || null : null);
+    },
+    getStyleRecordV2SideTables: () => tables,
+  };
 
   const atlas = createAtlas(atlasGlyphs);
   const log = { layoutCalls: [], emitCalls: [] };
   const fontEngine = createFontEngine(atlas, log);
   const frames = [];
   const runtime = createAirRuntime({
-    renderPlanMode: 'js',
-    styleResolver: {
-      resolveTree: () => ({ styles, sideTables: { fontFamilies: ['Arial'] } }),
-      resolveNode: (node) => (node.nodeType === 3 ? (styles.get(node.parentNode) || styles.get(node) || null) : styles.get(node) || null),
-    },
+    renderPlanCore: CORE_BINDING,
+    styleResolver,
     layoutEngine: {
       layoutTree: () => ({ nodes: boxes }),
       layoutOf: (n) => boxes.get(n) || null,
