@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { el, text, layout, makeStyle } from './helpers.mjs';
-import { STYLE_U32, TEXT_ALIGN, writeStyleU32 } from '../../src/air-contracts/style-contract.mjs';
+import { STYLE_U32, TEXT_ALIGN, writeStyleU32 } from '../air-contracts/oracle/v1-style-contract-oracle.mjs';
 import { layoutText } from '../../src/air-font/text-layout.mjs';
 
 // M1437: deterministic real layoutText measurer (space 0.28em, lowercase

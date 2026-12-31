@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { StyleResolver, readStyleF32 } from '../../src/air-style/resolver.mjs';
 import { matchSelector, matches, parseSelectorList } from '../../src/air-style/selector.mjs';
 import { expandShorthand, parseColor, resolveVars, shorthandLonghands } from '../../src/air-style/values.mjs';
-import { STYLE_U32 } from '../../src/air-contracts/style-contract.mjs';
+import { STYLE_U32 } from '../air-contracts/oracle/v1-style-contract-oracle.mjs';
 import { SIDE_TABLE_REF_WORD, createSideTables } from '../../src/air-contracts/style-side-tables.mjs';
 import { addSideRowRuntime } from '../../src/air-contracts/style-side-tables-core.mjs';
 import {

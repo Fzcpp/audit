@@ -16,7 +16,7 @@ import {
   writeStyleDefaults,
   writeStyleF32,
   writeStyleU32,
-} from '../../src/air-contracts/style-contract.mjs';
+} from './oracle/v1-style-contract-oracle.mjs';
 import {
   INSTANCE_ATTRIBS,
   INSTANCE_STRIDE_FLOATS,

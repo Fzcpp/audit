@@ -20,7 +20,7 @@ import {
   AUX_NONE,
   STYLE_U32,
   writeStyleU32,
-} from '../../src/air-contracts/style-contract.mjs';
+} from '../air-contracts/oracle/v1-style-contract-oracle.mjs';
 import { el, text, layout, charMeasurer } from './helpers.mjs';
 
 const WASM_BYTES = new Uint8Array(

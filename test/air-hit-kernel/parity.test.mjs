@@ -25,7 +25,7 @@ import {
   POSITION,
   writeStyleF32,
   writeStyleU32,
-} from '../../src/air-contracts/style-contract.mjs';
+} from '../air-contracts/oracle/v1-style-contract-oracle.mjs';
 import { collectHitElementsAtPoint, hitTestDocument } from '../../src/air-input/hit-test.mjs';
 
 const kernelPromise = loadKernel().then((loaded) => {

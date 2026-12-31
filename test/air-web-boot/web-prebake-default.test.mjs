@@ -7,7 +7,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { createAirGameBoot, AIR_WEB_BOOT_ERROR as CODES } from '../../src/air-web-boot/index.mjs';
-import { STYLE_U32, readStyleF32 } from '../../src/air-contracts/style-contract.mjs';
+import { STYLE_U32, readStyleF32 } from '../air-contracts/oracle/v1-style-contract-oracle.mjs';
 import { bakeCssTextsToPrecompiled } from '../../tools/air-compiler/bake-rules.mjs';
 import {
   createFakeEnv,

@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { StyleResolver, matchesMedia } from '../../src/air-style/resolver.mjs';
-import { DISPLAY, STYLE_U32, readStyleU32 } from '../../src/air-contracts/style-contract.mjs';
+import { DISPLAY, STYLE_U32, readStyleU32 } from '../air-contracts/oracle/v1-style-contract-oracle.mjs';
 import { createEnvState } from '../../src/viewport-env/env-state.mjs';
 import { doc, el } from './helpers.mjs';
 

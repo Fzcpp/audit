@@ -10,7 +10,7 @@ import {
 } from '../../src/air-contracts/transform-parse.mjs';
 import {
   AUX_NONE, STYLE_U32, createStyleRecord, writeStyleU32,
-} from '../../src/air-contracts/style-contract.mjs';
+} from './oracle/v1-style-contract-oracle.mjs';
 import {
   STYLE_RECORD_V2_STRIDE_WORDS, STYLE_V2_SIDE_REF, STYLE_V2_WORD,
 } from '../../src/air-contracts/style-record-v2.mjs';

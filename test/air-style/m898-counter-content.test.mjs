@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { StyleResolver } from '../../src/air-style/resolver.mjs';
-import { UNIT, createStyleRecord, readStyleF32, readStyleU32, STYLE_U32 } from '../../src/air-contracts/style-contract.mjs';
+import { UNIT, createStyleRecord, readStyleF32, readStyleU32, STYLE_U32 } from '../air-contracts/oracle/v1-style-contract-oracle.mjs';
 import { el, doc } from './helpers.mjs';
 
 const VP = { width: 1000, height: 800 };

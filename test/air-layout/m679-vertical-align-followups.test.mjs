@@ -13,7 +13,7 @@ import {
   STYLE_U32,
   createStyleRecord,
   writeStyleU32,
-} from '../../src/air-contracts/style-contract.mjs';
+} from '../air-contracts/oracle/v1-style-contract-oracle.mjs';
 
 function lineWithTextAndIb(va, ibExtra = {}, runOpts = {}, ibSpec = {}) {
   const t = text('hi');

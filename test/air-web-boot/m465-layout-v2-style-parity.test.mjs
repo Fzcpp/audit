@@ -9,7 +9,7 @@ import { createLayoutFeedback } from '../../src/air-web-boot/layout.mjs';
 import { buildDocumentFromHtml } from '../../src/air-vnode/html-builder.mjs';
 import {
   DISPLAY, POSITION, STYLE_U32, createStyleRecord, writeStyleU32,
-} from '../../src/air-contracts/style-contract.mjs';
+} from '../air-contracts/oracle/v1-style-contract-oracle.mjs';
 import {
   STYLE_RECORD_V2_STRIDE_WORDS, STYLE_V2_REV1_WORD, STYLE_V2_WORD,
   encodeStyleRecordV2,

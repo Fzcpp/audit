@@ -5,7 +5,7 @@ import { collectTabOrder, createAirInputBridge as createAirInputBridgeCore, isAc
 import { hitTestDocument, readStyleInfo } from '../../src/air-input/hit-test.mjs';
 import {
   DISPLAY, STYLE_U32, createStyleRecord, writeStyleU32,
-} from '../../src/air-contracts/style-contract.mjs';
+} from '../air-contracts/oracle/v1-style-contract-oracle.mjs';
 import { createVirtualDocument } from '../../src/air-vnode/index.mjs';
 import { ev, makeHarness, rect } from './helpers.mjs';
 import { getHitCore } from './helpers.mjs';

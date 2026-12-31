@@ -43,7 +43,7 @@ import {
   STYLE_U32,
   POSITION,
   UNIT,
-} from '../../src/air-contracts/style-contract.mjs';
+} from '../air-contracts/oracle/v1-style-contract-oracle.mjs';
 import {
   STYLE_RECORD_V2_STRIDE_WORDS,
   STYLE_V2_WORD,

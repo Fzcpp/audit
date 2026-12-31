@@ -17,7 +17,7 @@ import { matchesMedia } from '../../src/air-style/resolver.mjs';
 import { parseSelectorList } from '../../src/air-style/selector.mjs';
 import { parseColor } from '../../src/air-style/values.mjs';
 import { StyleResolver } from '../../src/air-style/resolver.mjs';
-import { STYLE_U32, readStyleF32, readStyleI32 } from '../../src/air-contracts/style-contract.mjs';
+import { STYLE_U32, readStyleF32, readStyleI32 } from '../air-contracts/oracle/v1-style-contract-oracle.mjs';
 import { extractRulesFromPage } from '../../tools/air-compiler/css-extract.mjs';
 import {
   adaptExtractorResult,

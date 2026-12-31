@@ -12,7 +12,7 @@ import {
   resolveClipPath,
   splitValueTokens,
 } from '../../src/air-style/values.mjs';
-import { readStyleF32, readStyleU32, STYLE_U32 } from '../../src/air-contracts/style-contract.mjs';
+import { readStyleF32, readStyleU32, STYLE_U32 } from '../air-contracts/oracle/v1-style-contract-oracle.mjs';
 import { doc, el } from './helpers.mjs';
 
 const VP = { width: 1000, height: 800 };

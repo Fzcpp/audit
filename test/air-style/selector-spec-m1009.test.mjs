@@ -10,7 +10,7 @@ import {
   specificityOf,
 } from '../../src/air-style/selector.mjs';
 import { StyleResolver } from '../../src/air-style/resolver.mjs';
-import { readStyleF32, STYLE_U32 } from '../../src/air-contracts/style-contract.mjs';
+import { readStyleF32, STYLE_U32 } from '../air-contracts/oracle/v1-style-contract-oracle.mjs';
 import { append, el } from './helpers.mjs';
 
 const manyClasses = (n) => Array.from({ length: n }, (_, i) => `.c${i}`).join('');

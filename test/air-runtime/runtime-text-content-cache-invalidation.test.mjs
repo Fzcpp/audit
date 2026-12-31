@@ -20,7 +20,7 @@ import {
   readStyleU32,
   writeStyleF32,
   writeStyleU32,
-} from '../../src/air-contracts/style-contract.mjs';
+} from '../air-contracts/oracle/v1-style-contract-oracle.mjs';
 import { createAirRuntime } from '../../src/air-runtime/runtime.mjs';
 
 const CHAR_ADVANCE = 10;

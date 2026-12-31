@@ -7,7 +7,7 @@ import { el, text, charMeasurer } from './helpers.mjs';
 import { createRustLayout } from '../../src/air-layout/rust-layout.mjs';
 import { createLayoutEngine } from '../../src/air-layout/engine.mjs';
 import { encodeStyleRecordV2 } from '../../src/air-contracts/style-record-v2.mjs';
-import { STYLE_U32, readStyleU32, writeStyleF32 } from '../../src/air-contracts/style-contract.mjs';
+import { STYLE_U32, readStyleU32, writeStyleF32 } from '../air-contracts/oracle/v1-style-contract-oracle.mjs';
 import { StyleResolver } from '../../src/air-style/resolver.mjs';
 import { buildDocumentFromHtml } from '../../src/air-vnode/html-builder.mjs';
 import { doc as styleDoc, el as styleEl } from '../air-style/helpers.mjs';

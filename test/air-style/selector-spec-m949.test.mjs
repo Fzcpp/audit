@@ -15,7 +15,7 @@ import {
   specificityToString,
 } from '../../src/air-style/selector.mjs';
 import { StyleResolver } from '../../src/air-style/resolver.mjs';
-import { readStyleF32, STYLE_U32 } from '../../src/air-contracts/style-contract.mjs';
+import { readStyleF32, STYLE_U32 } from '../air-contracts/oracle/v1-style-contract-oracle.mjs';
 import { createDocument } from '../../src/air-vnode/document.mjs';
 import { append, doc, el, removeChild, textNode } from './helpers.mjs';
 

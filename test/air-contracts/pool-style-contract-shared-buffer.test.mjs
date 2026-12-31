@@ -12,7 +12,7 @@ import {
   readStyleU32,
   writeStyleF32,
   writeStyleU32,
-} from '../../src/air-contracts/style-contract.mjs';
+} from './oracle/v1-style-contract-oracle.mjs';
 
 test('M1096: split-buffer wrapper (f32 buffer A, u32 buffer B) is rejected', () => {
   const bA = new ArrayBuffer(320);

@@ -58,7 +58,7 @@ import {
   OVERFLOW,
   STYLE_U32,
   VISIBILITY,
-} from '../../src/air-contracts/style-contract.mjs';
+} from '../air-contracts/oracle/v1-style-contract-oracle.mjs';
 import { resolveGamesRoot } from '../../tools/m0/paths.mjs';
 
 const VIEWPORTS = Object.freeze([

@@ -33,7 +33,7 @@ import {
   StyleCoreAdapterError,
   resolveStyleCoreSelectorParser,
 } from '../../src/air-style/style-core-adapter.mjs';
-import { STYLE_U32, readStyleU32 } from '../../src/air-contracts/style-contract.mjs';
+import { STYLE_U32, readStyleU32 } from '../air-contracts/oracle/v1-style-contract-oracle.mjs';
 import { append, el, resetIds } from './helpers.mjs';
 
 const SELECTOR_WASM_PATH = fileURLToPath(

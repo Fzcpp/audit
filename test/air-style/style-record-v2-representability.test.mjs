@@ -32,7 +32,7 @@ import {
   createStyleRecord,
   readStyleU32,
   writeStyleU32,
-} from '../../src/air-contracts/style-contract.mjs';
+} from '../air-contracts/oracle/v1-style-contract-oracle.mjs';
 import {
   STYLE_RECORD_V2_SCHEMA_REV_V1,
   STYLE_V2_REV1_DISPLAY_OVERRIDE,

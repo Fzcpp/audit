@@ -11,7 +11,7 @@ import {
 } from '../../src/viewport-env/safe-area.mjs';
 import { createEnvState } from '../../src/viewport-env/env-state.mjs';
 import { StyleResolver, readStyleF32 } from '../../src/air-style/resolver.mjs';
-import { STYLE_U32 } from '../../src/air-contracts/style-contract.mjs';
+import { STYLE_U32 } from '../air-contracts/oracle/v1-style-contract-oracle.mjs';
 import { el } from '../air-style/helpers.mjs';
 
 const EDGES = ['top', 'right', 'bottom', 'left'];

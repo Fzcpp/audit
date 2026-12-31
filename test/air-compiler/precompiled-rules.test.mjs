@@ -20,7 +20,7 @@ import { mapCompilerSelectorAstToResolverAst } from '../../tools/air-compiler/ru
 import { compileSelector } from '../../tools/air-compiler/selector-compile.mjs';
 import { parseSelectorList } from '../../src/air-style/selector.mjs';
 import { StyleResolver } from '../../src/air-style/resolver.mjs';
-import { STYLE_U32, readStyleF32 } from '../../src/air-contracts/style-contract.mjs';
+import { STYLE_U32, readStyleF32 } from '../air-contracts/oracle/v1-style-contract-oracle.mjs';
 
 function mappedAst(selectorText) {
   if (selectorText === '::before') return parseSelectorList(selectorText);

@@ -9,7 +9,7 @@ import {
   inverseTransformPoint,
   composeTransformMatrix,
 } from '../../src/air-input/transform.mjs';
-import { STYLE_U32 } from '../../src/air-contracts/style-contract.mjs';
+import { STYLE_U32 } from '../air-contracts/oracle/v1-style-contract-oracle.mjs';
 import { hitTestDocument, defaultStyleOfNode } from '../../src/air-input/hit-test.mjs';
 import { layoutTree } from '../air-layout/helpers.mjs';
 import { StyleResolver } from '../../src/air-style/resolver.mjs';

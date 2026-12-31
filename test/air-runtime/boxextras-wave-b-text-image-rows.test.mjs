@@ -22,7 +22,7 @@ import {
   STYLE_U32,
   createStyleRecord,
   writeStyleF32,
-} from '../../src/air-contracts/style-contract.mjs';
+} from '../air-contracts/oracle/v1-style-contract-oracle.mjs';
 import {
   buildRenderPlan,
   normalizeBoxExtras,

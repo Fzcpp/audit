@@ -16,7 +16,7 @@ import {
   AUX_NONE,
   STYLE_U32,
   readStyleU32,
-} from '../../src/air-contracts/style-contract.mjs';
+} from '../air-contracts/oracle/v1-style-contract-oracle.mjs';
 import { SIDE_TABLE_REF_WORD } from '../../src/air-contracts/style-side-tables-core.mjs';
 import {
   buildRenderPlan,

@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { StyleResolver, readStyleF32 } from '../../src/air-style/resolver.mjs';
-import { STYLE_U32 } from '../../src/air-contracts/style-contract.mjs';
+import { STYLE_U32 } from '../air-contracts/oracle/v1-style-contract-oracle.mjs';
 import { compileCssTextsToRules } from '../air-compiler/css-text-test-helper.mjs';
 import { append, el, textNode } from './helpers.mjs';
 

@@ -24,7 +24,7 @@ import {
   decodeUtf8Strict,
 } from '../../src/air-svg/index.mjs';
 import { serializeSvgNode as oracleSerialize } from '../../src/air-svg/serialize.mjs';
-import { STYLE_U32 } from '../../src/air-contracts/style-contract.mjs';
+import { STYLE_U32 } from '../air-contracts/oracle/v1-style-contract-oracle.mjs';
 import { wasmExports as svgKernelExports } from './svg-kernel-wasm.mjs';
 
 const encoder = new TextEncoder();

@@ -17,7 +17,7 @@ import assert from 'node:assert/strict';
 
 import { buildDocumentFromHtml } from '../../src/air-vnode/html-builder.mjs';
 import { StyleResolver } from '../../src/air-style/resolver.mjs';
-import { createStyleRecord, writeStyleF32, STYLE_U32 } from '../../src/air-contracts/style-contract.mjs';
+import { createStyleRecord, writeStyleF32, STYLE_U32 } from '../air-contracts/oracle/v1-style-contract-oracle.mjs';
 import { createAssemblyFontEngine } from '../../src/air-assembly/font-engine.mjs';
 import {
   buildLayoutCallContext,

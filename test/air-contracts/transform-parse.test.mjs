@@ -26,7 +26,7 @@ import {
   STYLE_U32,
   createStyleRecord,
   writeStyleU32,
-} from '../../src/air-contracts/style-contract.mjs';
+} from './oracle/v1-style-contract-oracle.mjs';
 
 function assertClose(actual, expected, eps = 1e-9, msg = 'value') {
   assert.ok(

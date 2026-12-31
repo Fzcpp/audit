@@ -6,6 +6,9 @@ import {
   INSTANCE_ATTRIBS,
   INSTANCE_STRIDE_FLOATS,
   writeInstance,
+  NODE_FLAGS,
+} from '../../src/air-contracts/index.mjs';
+import {
   createStyleRecord,
   writeStyleDefaults,
   writeStyleF32,
@@ -14,8 +17,7 @@ import {
   DISPLAY,
   OVERFLOW,
   STYLE_U32,
-  NODE_FLAGS,
-} from '../../src/air-contracts/index.mjs';
+} from '../air-contracts/oracle/v1-style-contract-oracle.mjs';
 import { StyleResolver } from '../../src/air-style/resolver.mjs';
 import { SIDE_TABLE_REF_WORD } from '../../src/air-contracts/style-side-tables-core.mjs';
 import {

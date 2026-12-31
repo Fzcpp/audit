@@ -7,7 +7,7 @@ import fs from 'node:fs';
 import { createAssemblyFontEngine } from '../../src/air-assembly/font-engine.mjs';
 import { encodeFontAsset, decodeFontAsset } from '../../src/air-font/font-asset.mjs';
 import { createRustLayout, setDefaultLayoutWasmSource } from '../../src/air-layout/rust-layout.mjs';
-import { createStyleRecord } from '../../src/air-contracts/style-contract.mjs';
+import { createStyleRecord } from '../air-contracts/oracle/v1-style-contract-oracle.mjs';
 
 setDefaultLayoutWasmSource(new Uint8Array(
   fs.readFileSync(new URL('../../crates/audit-layout-kernel/dist/audit_layout_kernel.wasm', import.meta.url)),

@@ -6,7 +6,7 @@ import { readStyleInfo } from '../../src/air-input/hit-test.mjs';
 import { buildDocumentFromHtml } from '../../src/air-vnode/html-builder.mjs';
 import { StyleResolver } from '../../src/air-style/resolver.mjs';
 import { compileCssTextsToRules } from '../air-compiler/css-text-test-helper.mjs';
-import { STYLE_U32, readStyleF32 } from '../../src/air-contracts/style-contract.mjs';
+import { STYLE_U32, readStyleF32 } from '../air-contracts/oracle/v1-style-contract-oracle.mjs';
 import {
   createFakeEnv,
   createFakeHost,

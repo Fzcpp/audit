@@ -9,6 +9,8 @@ import {
   writeInstance,
   INSTANCE_ATTRIBS,
   INSTANCE_STRIDE_FLOATS,
+} from '../../src/air-contracts/index.mjs';
+import {
   createStyleRecord,
   readStyleF32,
   writeStyleF32,
@@ -16,7 +18,7 @@ import {
   STYLE_U32,
   BORDER_STYLE,
   VISIBILITY,
-} from '../../src/air-contracts/index.mjs';
+} from '../air-contracts/oracle/v1-style-contract-oracle.mjs';
 import { createAirRuntime } from '../../src/air-runtime/runtime.mjs';
 import { INSTANCE_FLAGS } from './oracle/render-plan-oracle.mjs';
 import * as airRuntime from '../../src/air-runtime/index.mjs';

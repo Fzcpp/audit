@@ -30,7 +30,7 @@ import assert from 'node:assert/strict';
 
 import { buildDocumentFromHtml } from '../../src/air-vnode/html-builder.mjs';
 import { StyleResolver } from '../../src/air-style/resolver.mjs';
-import { createStyleRecord, writeStyleF32, writeStyleU32, STYLE_U32, TEXT_ALIGN, WHITE_SPACE } from '../../src/air-contracts/style-contract.mjs';
+import { createStyleRecord, writeStyleF32, writeStyleU32, STYLE_U32, TEXT_ALIGN, WHITE_SPACE } from '../air-contracts/oracle/v1-style-contract-oracle.mjs';
 import {
   buildLayoutCallContext,
   createResolverLayoutHooks,

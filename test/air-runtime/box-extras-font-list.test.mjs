@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 
 import { StyleResolver } from '../../src/air-style/resolver.mjs';
 import { DIRTY } from '../../src/air-contracts/vnode-contract.mjs';
-import { STYLE_U32, createStyleRecord, writeStyleF32, writeStyleU32 } from '../../src/air-contracts/style-contract.mjs';
+import { STYLE_U32, createStyleRecord, writeStyleF32, writeStyleU32 } from '../air-contracts/oracle/v1-style-contract-oracle.mjs';
 import { RENDER_KIND } from '../../src/air-contracts/instance-layout.mjs';
 import {
   backdropBlurFromFilterChain,

@@ -10,7 +10,7 @@ import { el, layout } from './helpers.mjs';
 import { buildDocumentFromHtml } from '../../src/air-vnode/html-builder.mjs';
 import { StyleResolver } from '../../src/air-style/resolver.mjs';
 import { createLayoutEngine } from '../../src/air-layout/engine.mjs';
-import { STYLE_U32, UNIT, readStyleU32 } from '../../src/air-contracts/style-contract.mjs';
+import { STYLE_U32, UNIT, readStyleU32 } from '../air-contracts/oracle/v1-style-contract-oracle.mjs';
 
 const VP = { width: 1000, height: 900, dpr: 1 };
 

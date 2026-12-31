@@ -19,7 +19,7 @@ import {
   parseTextOverflow,
   textOverflowToEnum,
 } from '../../src/air-style/values.mjs';
-import { STYLE_U32, writeStyleF32, writeStyleU32 } from '../../src/air-contracts/style-contract.mjs';
+import { STYLE_U32, writeStyleF32, writeStyleU32 } from '../air-contracts/oracle/v1-style-contract-oracle.mjs';
 import { buildDocumentFromHtml } from '../../src/air-vnode/html-builder.mjs';
 import { StyleResolver } from '../../src/air-style/resolver.mjs';
 import { createLayoutEngine } from '../../src/air-layout/engine.mjs';

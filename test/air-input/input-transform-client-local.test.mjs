@@ -21,7 +21,7 @@ import { getHitRect, normalizeTransformMatrix, readStyleTransform } from '../../
 import { createVirtualDocument } from '../../src/air-vnode/index.mjs';
 import { parseTransform, resolveTransformPercentMatrix, StyleResolver } from '../../src/air-style/resolver.mjs';
 import { layoutTree } from '../air-layout/helpers.mjs';
-import { STYLE_U32 } from '../../src/air-contracts/style-contract.mjs';
+import { STYLE_U32 } from '../air-contracts/oracle/v1-style-contract-oracle.mjs';
 import { doc, el } from '../air-style/helpers.mjs';
 
 function assertClose(actual, expected, eps = 1e-9, msg = 'value') {

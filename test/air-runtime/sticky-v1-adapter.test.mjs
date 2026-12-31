@@ -18,6 +18,7 @@ import { readFileSync, existsSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createAirRuntime, normalizeStickyMeta, computeStickyDisplacement } from '../../src/air-runtime/runtime.mjs';
+import { RENDER_KIND } from '../../src/air-contracts/index.mjs';
 import {
   createStyleRecord,
   writeStyleF32,
@@ -25,8 +26,7 @@ import {
   STYLE_U32,
   POSITION,
   OVERFLOW,
-  RENDER_KIND,
-} from '../../src/air-contracts/index.mjs';
+} from '../air-contracts/oracle/v1-style-contract-oracle.mjs';
 import { createRustLayout } from '../../src/air-layout/rust-layout.mjs';
 import { createLayoutEngine } from '../../src/air-layout/engine.mjs';
 

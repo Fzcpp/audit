@@ -10,7 +10,7 @@ import {
   STYLE_U32,
   readStyleF32,
   readStyleU32,
-} from '../../src/air-contracts/style-contract.mjs';
+} from '../air-contracts/oracle/v1-style-contract-oracle.mjs';
 import { append, doc, el, textNode } from './helpers.mjs';
 
 const VP = { width: 1000, height: 800 };

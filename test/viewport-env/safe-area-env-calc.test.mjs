@@ -31,7 +31,7 @@ import {
   StyleResolver,
   readStyleF32,
 } from '../../src/air-style/resolver.mjs';
-import { STYLE_U32 } from '../../src/air-contracts/style-contract.mjs';
+import { STYLE_U32 } from '../air-contracts/oracle/v1-style-contract-oracle.mjs';
 import { el } from '../air-style/helpers.mjs';
 
 const INSETS = { top: 47, right: 21, bottom: 34, left: 13 };

@@ -2,15 +2,14 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { StyleResolver } from '../../src/air-style/index.mjs';
+import { RENDER_KIND, INSTANCE_STRIDE_FLOATS } from '../../src/air-contracts/index.mjs';
 import {
-  RENDER_KIND,
-  INSTANCE_STRIDE_FLOATS,
   createStyleRecord,
   BORDER_STYLE,
   STYLE_U32,
   writeStyleF32,
   writeStyleI32,
-} from '../../src/air-contracts/index.mjs';
+} from '../air-contracts/oracle/v1-style-contract-oracle.mjs';
 import {
   INSTANCE_FLAGS,
   buildRenderPlan,

@@ -7,7 +7,7 @@ import {
   svgAspectRatioOf,
   svgCssWidthPxOf,
 } from '../../src/air-svg/index.mjs';
-import { createStyleRecord, writeStyleU32, writeStyleF32, STYLE_U32, UNIT } from '../../src/air-contracts/style-contract.mjs';
+import { createStyleRecord, writeStyleU32, writeStyleF32, STYLE_U32, UNIT } from '../air-contracts/oracle/v1-style-contract-oracle.mjs';
 import { makeDoc, parseSvg, fakeDecoder } from './helpers.mjs';
 
 // M841: rasterize inline SVG at its layout/display size instead of the

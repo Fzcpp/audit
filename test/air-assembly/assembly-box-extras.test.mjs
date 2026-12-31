@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 
 import { RENDER_KIND } from '../../src/air-contracts/instance-layout.mjs';
 import { DIRTY } from '../../src/air-contracts/vnode-contract.mjs';
-import { STYLE_U32 } from '../../src/air-contracts/style-contract.mjs';
+import { STYLE_U32 } from '../air-contracts/oracle/v1-style-contract-oracle.mjs';
 import { createAir1RuntimeAssembly } from './helpers.mjs';
 import { createBackdropBlurPass } from '../../src/air-composite/backdrop-blur-pass.mjs';
 import {
