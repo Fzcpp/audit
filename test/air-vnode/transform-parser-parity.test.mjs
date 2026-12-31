@@ -12,11 +12,10 @@ import {
   collectHitElementsAtPoint,
   parseHitTestTransformMatrix,
 } from '../../src/air-input/hit-test.mjs';
-import { computeCssTransformMatrix } from '../../src/air-contracts/transform-parse.mjs';
 import {
-  computeCssTransformMatrix as computeFromValues,
-  parseCssTransformList as listFromValues,
-} from '../../src/air-style/values.mjs';
+  computeCssTransformMatrix,
+  parseCssTransformList,
+} from '../../src/air-contracts/transform-parse.mjs';
 
 const BOX = { width: 200, height: 100 };
 const AIR_INPUT_OPTS = { boxWidth: BOX.width, boxHeight: BOX.height };
@@ -400,14 +399,21 @@ test('(d2) singular transforms are unhittable and have no inverse in both pipeli
   assert.equal(hitTestAtPoint(box, { transform: 'matrix(2, 4, 1, 2, 0, 0)' }, 50, 50), false, 'singular matrix never hits');
 });
 
-test('values.mjs re-exports the canonical parser for air-style consumers', () => {
-  assert.equal(computeFromValues, computeCssTransformMatrix);
+test('canonical transform parser: parsed record percent coefficients and composed matrices match CSS spec literals', () => {
+  // The retired air-style JS value module re-exported this canonical parser
+  // with === identity; the canonical module is now the only import site.
   assert.deepEqual(
-    computeFromValues('translate(10px, 20px) rotate(90deg)', CANONICAL_OPTS),
+    computeCssTransformMatrix('translate(10px, 20px) rotate(90deg)', CANONICAL_OPTS),
     [0, 1, -1, 0, 10, 20],
   );
-  const parsed = listFromValues('translate(50%, 0) scale(2)');
+  const parsed = parseCssTransformList('translate(50%, 0) scale(2)');
   assert.ok(parsed);
+  // 50% stays symbolic in pctW (percent coefficient = 50) so callers can
+  // resolve it against any box; the static matrix carries the scale only.
   assert.deepEqual(parsed.pctW, [50, 0]);
-  assert.deepEqual(computeFromValues('translate(50%, 0) scale(2)', CANONICAL_OPTS), [2, 0, 0, 2, 100, 0]);
+  assert.deepEqual(parsed.pctH, [0, 0]);
+  assert.deepEqual(parsed.matrix, [2, 0, 0, 2, 0, 0]);
+  // Against a 200x100 box: translate 50% = 100px, then scale(2) doubles the
+  // translation term -> [2, 0, 0, 2, 100, 0].
+  assert.deepEqual(computeCssTransformMatrix('translate(50%, 0) scale(2)', CANONICAL_OPTS), [2, 0, 0, 2, 100, 0]);
 });
