@@ -20,13 +20,36 @@
 //     (numeric or `em`) normalize against that same px fontSize.
 //
 // Pure Node, self-contained helpers (no shared fixtures, no Chrome).
-import test from 'node:test';
+import test, { after, before } from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 
 import { buildDocumentFromHtml } from '../../src/air-vnode/html-builder.mjs';
 import { StyleResolver } from '../../src/air-style/resolver.mjs';
 import { createResolverLayoutHooks } from '../../src/air-assembly/layout-options.mjs';
 import { STYLE_V2_WORD } from '../../src/air-contracts/style-record-v2.mjs';
+import {
+  createInlineCoreAdapter,
+  getInlineCoreAdapterProvider,
+  setInlineCoreAdapterProvider,
+} from '../../src/air-vnode/inline-core-adapter.mjs';
+
+const priorInlineProvider = getInlineCoreAdapterProvider();
+const coreInstance = new WebAssembly.Instance(
+  new WebAssembly.Module(new Uint8Array(fs.readFileSync(
+    new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url),
+  ))),
+  {},
+);
+const inlineAdapter = createInlineCoreAdapter({ exports: coreInstance.exports, memory: coreInstance.exports.memory });
+
+before(() => {
+  setInlineCoreAdapterProvider(inlineAdapter);
+});
+
+after(() => {
+  setInlineCoreAdapterProvider(priorInlineProvider);
+});
 
 const VP = { width: 800, height: 600 };
 const ELEMENT = { nodeType: 1, tagName: 'DIV' };

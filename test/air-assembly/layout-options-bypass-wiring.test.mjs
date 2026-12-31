@@ -18,8 +18,9 @@
 // Resolver-less / accessor-less shapes keep the legacy hook surface
 // (absent hooks, `undefined` answers) and every read fails safe.
 import '../air-layout/wasm-default.mjs';
-import test from 'node:test';
+import test, { after, before } from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 
 import { buildDocumentFromHtml } from '../../src/air-vnode/html-builder.mjs';
 import { StyleResolver } from '../../src/air-style/resolver.mjs';
@@ -28,6 +29,28 @@ import {
   buildLayoutCallContext,
   createResolverLayoutHooks,
 } from '../../src/air-assembly/layout-options.mjs';
+import {
+  createInlineCoreAdapter,
+  getInlineCoreAdapterProvider,
+  setInlineCoreAdapterProvider,
+} from '../../src/air-vnode/inline-core-adapter.mjs';
+
+const priorInlineProvider = getInlineCoreAdapterProvider();
+const coreInstance = new WebAssembly.Instance(
+  new WebAssembly.Module(new Uint8Array(fs.readFileSync(
+    new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url),
+  ))),
+  {},
+);
+const inlineAdapter = createInlineCoreAdapter({ exports: coreInstance.exports, memory: coreInstance.exports.memory });
+
+before(() => {
+  setInlineCoreAdapterProvider(inlineAdapter);
+});
+
+after(() => {
+  setInlineCoreAdapterProvider(priorInlineProvider);
+});
 
 const VP = { width: 400, height: 300 };
 
@@ -245,7 +268,10 @@ test('M926 vertical-align baseline reaches js-layout: inline-block aligns its bo
   const box = res.nodes.get(ib);
   assert.ok(box, 'inline-block box exists');
   assert.equal(box.h, 10);
-  assert.equal(box.y, 10, 'explicit baseline: y = lineHeight(20) - boxHeight(10)');
+  // The layout kernel places the line baseline at the strut ascent (14.8px for
+  // the default 16px font, as pinned by the 2em case below), so the 10px box
+  // bottom-aligned to the baseline sits at 14.8 - 10 = 4.8.
+  assert.ok(Math.abs(box.y - 4.8) < 1e-3, `explicit baseline: y = line baseline(14.8) - boxHeight(10), got ${box.y}`);
 });
 
 test('M926 vertical-align length declaration reaches js-layout as an AIRS numeric side slot (M117 review r1 P2)', () => {
