@@ -31,9 +31,9 @@
  *   transform (stride 48, 1 record):  [m0..m5, pctW0, pctW1, pctH0, pctH1,
  *                                      hasPercent, reserved]
  *
- * Return shapes mirror the JS oracle `src/air-style/values.mjs` /
- * `src/air-style/resolver.mjs` exactly (the adapter has no JS parser fallback;
- * consumers get either the decoded kernel value or a typed error):
+ * Return shapes mirror the retired legacy JS value parser / resolver oracle
+ * exactly (the adapter has no JS parser fallback; consumers get either the
+ * decoded kernel value or a typed error):
  *
  *   parseLength(text, options?) ->
  *     `{ value, unit }` with unit `px | em | rem | ch | % | vw | vh | auto | none`,
@@ -219,9 +219,9 @@ const VALUE_CORE_EXT_CLIP_REFBOX_CODES = Object.freeze([
 const VALUE_CORE_EXT_CLIP_RADIUS_KEYWORDS = Object.freeze([6, 7, 8, 9]);
 // Circle/ellipse `at <position>` accepts the edge/center keywords (codes 1..5).
 const VALUE_CORE_EXT_CLIP_POSITION_KEYWORDS = Object.freeze([1, 2, 3, 4, 5]);
-// Viewport safe-area keys read by the values.mjs `resolveEnvLengthPxSafe`
-// contract; the kernel LengthCtx carries zero insets, so non-zero values fail
-// closed as INVALID_OPTIONS.
+// Viewport safe-area keys read by the retired legacy JS value parser's
+// `resolveEnvLengthPxSafe` contract; the kernel LengthCtx carries zero insets,
+// so non-zero values fail closed as INVALID_OPTIONS.
 const VALUE_CORE_EXT_SAFE_AREA_KEYS = Object.freeze([
   'safeAreaInsetTop', 'safeAreaInsetRight', 'safeAreaInsetBottom', 'safeAreaInsetLeft',
   'safe-area-inset-top', 'safe-area-inset-right', 'safe-area-inset-bottom', 'safe-area-inset-left',
@@ -528,7 +528,7 @@ function structuralError(operation, reason, details = {}) {
   );
 }
 
-/** Mirror values.mjs `splitValueTokens` (whitespace split at top level). */
+/** Mirror the retired legacy JS value parser `splitValueTokens` (whitespace split at top level). */
 function splitTopLevelValueTokens(text) {
   if (typeof text !== 'string') return [];
   const tokens = [];
@@ -575,7 +575,7 @@ function splitTopLevelValueTokens(text) {
   return tokens;
 }
 
-/** Mirror values.mjs `splitTopLevel(text, sep)` (single-char separator). */
+/** Mirror the retired legacy JS value parser `splitTopLevel(text, sep)` (single-char separator). */
 function splitTopLevelValue(text, sep) {
   if (typeof text !== 'string') return [];
   const out = [];

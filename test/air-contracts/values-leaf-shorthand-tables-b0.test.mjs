@@ -7,7 +7,6 @@ const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
 
 const PATHS = Object.freeze({
   sideRecords: join(ROOT, 'src', 'air-contracts', 'side-records.mjs'),
-  values: join(ROOT, 'src', 'air-style', 'values.mjs'),
 });
 
 const NEW_EXPORTS = Object.freeze([
@@ -119,11 +118,8 @@ const TEXT_OVERFLOW_CASES = Object.freeze([
 ]);
 
 async function loadModules() {
-  const [sideRecords, values] = await Promise.all([
-    import(pathToFileURL(PATHS.sideRecords).href),
-    import(pathToFileURL(PATHS.values).href),
-  ]);
-  return { sideRecords, values };
+  const sideRecords = await import(pathToFileURL(PATHS.sideRecords).href);
+  return { sideRecords };
 }
 
 test('(a) side-records.mjs exposes the 5 VB0 shorthand/text-overflow leaf exports with correct shapes', async () => {
@@ -165,7 +161,7 @@ test('(b) shorthandLonghands/isShorthand match exact literal expectations across
   }
 
   // isShorthand is case-insensitive for strings and String()-coerces non-strings
-  // exactly like values.mjs.
+  // exactly like the retired legacy JS value parser did.
   assert.equal(sideRecords.isShorthand('MARGIN'), true);
   assert.equal(sideRecords.isShorthand('Padding'), true);
   assert.equal(sideRecords.isShorthand('TRANSITION'), true);
@@ -188,11 +184,11 @@ test('(c) parseTextOverflow normalizes trim/lowercase/!important and fails close
   assert.equal(sideRecords.parseTextOverflow(''), null);
 });
 
-test('(d) cross-check: side-records leaf matches values.mjs exactly (30+ sampled props + helpers)', async () => {
-  const { sideRecords, values } = await loadModules();
+test('(d) leaf structural invariants on sampled properties and helpers', async () => {
+  const { sideRecords } = await loadModules();
 
-  // Sample 30 props: all 31 shorthands + unknowns/longhands.
-  const sampleProps = [
+  // 31 shorthands + 5 longhands/unknown/custom props.
+  const shorthandProps = [
     'margin', 'padding', 'inset', 'margin-inline', 'margin-block',
     'padding-inline', 'padding-block', 'inset-inline', 'inset-block',
     'border-width', 'border-radius', 'border', 'border-top', 'border-right',
@@ -200,42 +196,83 @@ test('(d) cross-check: side-records leaf matches values.mjs exactly (30+ sampled
     'background', 'text-stroke', 'overflow', 'place-items', 'place-self',
     'grid-column', 'grid-row', 'grid-area', 'grid-template', 'animation',
     'transition',
-    'color', '--custom', 'margin-top', 'border-top-width', 'background-color',
   ];
-  assert.ok(sampleProps.length >= 30, 'sample covers at least 30 props');
-  for (const prop of sampleProps) {
-    assert.deepEqual(
+  const longhandProps = ['color', '--custom', 'margin-top', 'border-top-width', 'background-color'];
+  assert.ok(shorthandProps.length >= 30, 'sample covers at least 30 shorthand props');
+
+  for (const prop of shorthandProps) {
+    assert.equal(sideRecords.isShorthand(prop), true, `isShorthand(${prop}) is true`);
+    const longhands = sideRecords.shorthandLonghands(prop);
+    assert.ok(Array.isArray(longhands), `shorthandLonghands(${prop}) is an array`);
+    assert.ok(longhands.length >= 2, `shorthandLonghands(${prop}) expands to at least 2 longhands`);
+    assert.equal(new Set(longhands).size, longhands.length, `shorthandLonghands(${prop}) has no duplicates`);
+    for (const longhand of longhands) {
+      assert.equal(typeof longhand, 'string', `shorthandLonghands(${prop}) entry is a string`);
+      assert.ok(longhand.length > 0, `shorthandLonghands(${prop}) entry is non-empty`);
+      assert.notEqual(longhand, prop, `shorthandLonghands(${prop}) never contains itself`);
+      assert.equal(
+        sideRecords.isShorthand(longhand),
+        false,
+        `longhand ${longhand} of ${prop} is not itself a shorthand`,
+      );
+    }
+    assert.notEqual(
       sideRecords.shorthandLonghands(prop),
-      values.shorthandLonghands(prop),
-      `shorthandLonghands(${prop}) matches values.mjs`,
-    );
-    assert.equal(
-      sideRecords.isShorthand(prop),
-      values.isShorthand(prop),
-      `isShorthand(${prop}) matches values.mjs`,
+      longhands,
+      `shorthandLonghands(${prop}) returns a fresh copy even on cache hits`,
     );
   }
 
-  // Case-insensitive / non-string coercion cross-check.
+  for (const prop of longhandProps) {
+    assert.equal(sideRecords.isShorthand(prop), false, `isShorthand(${prop}) is false`);
+    assert.deepEqual(sideRecords.shorthandLonghands(prop), [prop], `shorthandLonghands(${prop}) is [prop]`);
+  }
+
+  // The two longhand tables are exactly what the animation/transition shorthands expand to.
+  assert.deepEqual(sideRecords.shorthandLonghands('animation'), [...sideRecords.ANIMATION_LONGHAND_PROPS]);
+  assert.deepEqual(sideRecords.shorthandLonghands('transition'), [...sideRecords.TRANSITION_LONGHAND_PROPS]);
+
+  // Non-string probes are String()-coerced (or fail closed) and never throw.
   for (const probe of ['MARGIN', 'Padding', 'TRANSITION', 'COLOR', ' margin ', null, undefined, 42]) {
     assert.equal(
-      sideRecords.isShorthand(probe),
-      values.isShorthand(probe),
-      `isShorthand(${JSON.stringify(probe)}) matches values.mjs`,
+      typeof sideRecords.isShorthand(probe),
+      'boolean',
+      `isShorthand(${JSON.stringify(probe)}) returns a boolean`,
     );
   }
-  assert.deepEqual(sideRecords.ANIMATION_LONGHAND_PROPS, values.ANIMATION_LONGHAND_PROPS);
-  assert.deepEqual(sideRecords.TRANSITION_LONGHAND_PROPS, values.TRANSITION_LONGHAND_PROPS);
+  assert.equal(sideRecords.isShorthand('MARGIN'), true);
+  assert.equal(sideRecords.isShorthand(' margin '), false);
+  assert.equal(sideRecords.isShorthand(null), false);
+  assert.equal(sideRecords.isShorthand(42), false);
 
+  // parseTextOverflow: output domain is exactly 'clip' | 'ellipsis' | null, the
+  // normalizer is idempotent, and a normalized keyword re-parses to itself even
+  // when re-decorated with case and trailing !important.
+  let parsedKeywords = 0;
   for (const [input] of TEXT_OVERFLOW_CASES) {
-    assert.equal(
-      sideRecords.parseTextOverflow(input),
-      values.parseTextOverflow(input),
-      `parseTextOverflow(${JSON.stringify(input)}) matches values.mjs`,
+    const parsed = sideRecords.parseTextOverflow(input);
+    assert.ok(
+      parsed === 'clip' || parsed === 'ellipsis' || parsed === null,
+      `parseTextOverflow(${JSON.stringify(input)}) returns clip/ellipsis/null`,
     );
+    assert.equal(
+      sideRecords.parseTextOverflow(parsed),
+      parsed,
+      `parseTextOverflow is idempotent on ${JSON.stringify(parsed)}`,
+    );
+    if (parsed !== null) {
+      parsedKeywords += 1;
+      assert.equal(
+        sideRecords.parseTextOverflow(`  ${parsed.toUpperCase()} !important `),
+        parsed,
+        `parseTextOverflow(${JSON.stringify(parsed)}) survives case and !important decoration`,
+      );
+    }
   }
+  assert.ok(parsedKeywords > 0, 'the table exercises at least one accepted text-overflow keyword');
+  assert.equal(sideRecords.parseTextOverflow(Symbol('clip')), null, 'symbol input fails closed to null');
 
-  // The leaf must not import values.mjs (pure side-records dependency direction).
+  // The leaf must not import the retired legacy JS value parser (pure side-records dependency direction).
   const sideSource = await import('node:fs').then((fs) => fs.readFileSync(PATHS.sideRecords, 'utf8'));
   assert.equal(sideSource.includes('values.mjs'), false, 'side-records.mjs has zero values.mjs references');
 });

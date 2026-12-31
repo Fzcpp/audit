@@ -79,8 +79,9 @@ function containsForbiddenToken(text, token) {
 
 // index.mjs (barrel) and resolver.mjs (retired JS engine) are scheduled for
 // removal in a separate cleanup wave, so they are intentionally absent from
-// this required-files list; the owning leaves below stay pinned.
-const expectedFiles = ['selector.mjs', LEGACY_VALUES_FILE, 'kernel-resolver.mjs'];
+// this required-files list; the owning leaves below stay pinned. The retired
+// legacy JS values module is already deleted and is pinned absent below.
+const expectedFiles = ['selector.mjs', 'kernel-resolver.mjs'];
 
 // Public API pinned on the real source modules each symbol is owned by (no
 // barrel re-export import: consumers import the owning leaf directly).
@@ -126,6 +127,7 @@ const EXPECTED_ADAPTER_METHODS = Object.freeze([
 test('air-style source files exist and are LF normalized', () => {
   const names = readdirSync(srcDir).filter((n) => n.endsWith('.mjs')).sort();
   for (const f of expectedFiles) assert.ok(names.includes(f), `missing ${f}`);
+  assert.equal(names.includes(LEGACY_VALUES_FILE), false, 'legacy JS values module must stay deleted');
   for (const f of names) {
     const text = readFileSync(join(srcDir, f), 'utf8');
     assert.equal(text.includes('\r'), false, `${f} must use LF line endings`);
@@ -149,7 +151,9 @@ test('air-style source stays host-neutral (no node imports, no host globals, no 
       // string literals before this scan (same approach as air-vnode hygiene)
       // so keyword data does not trip the global-usage ban while bare global
       // references still fail.
-      const code = f === LEGACY_VALUES_FILE || f === VALUE_TABLES_FILE
+      // The retired legacy JS values module is deleted, so only the
+      // value-tables leaf needs the quoted-literal strip.
+      const code = f === VALUE_TABLES_FILE
         ? text.replace(/'(\\.|[^'\\\n])*'/g, "''").replace(/"(\\.|[^"\\\n])*"/g, '""')
         : text;
       assert.equal(containsForbiddenToken(code, bad), false, `${f} contains forbidden token ${JSON.stringify(bad)}`);
