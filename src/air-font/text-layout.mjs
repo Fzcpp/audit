@@ -122,8 +122,10 @@
  *   fail-closed 抛 METRICS_UNAVAILABLE。
  * - M401：`text-layout-v1` kernel 适配层（模块末尾）：`hasTextLayoutKernelExports` /
  *   `detectTextLayoutKernel` / `createTextLayoutKernel` 特性探测并封装布局内核的 5 个
- *   `air_layout_text_*` 加法导出（Cargo feature `text-layout-v1` 默认关闭；统一核心 ABI 5
- *   `dist-v5` 已链接进 core_embed，`air_core_capabilities()` bit18 `CAP_LAYOUT_TEXT` 置位，
+ *   `air_layout_text_*` 加法导出（Cargo feature `text-layout-v1` 默认关闭，由 `crates/audit-core`
+ *   链接；统一核心 ABI 5 `audit_core.wasm` 已链接进 core_embed，路径由 `core-loader.mjs`
+ *   `CORE_WASM_RELATIVE_PATH` 钉住、导出面由 `CORE_FUNCTION_EXPORTS_V5` /
+ *   `CORE_REQUIRED_EXPORTS_V5` 钉住，`air_core_capabilities()` bit18 `CAP_LAYOUT_TEXT` 置位，
  *   独立 `audit_layout_kernel.wasm` 默认 dist 仍无此面）；`clusterBoundaries`
  *   / `breakOpportunities` / `buildLineBreakProhibitIntervals` / `measureTextRun` 在注入
  *   kernel facade（或 `setDefaultTextLayoutKernel`）时走内核路径，否则保持本文既有纯 JS
@@ -2345,16 +2347,18 @@ function buildRawLine(items, start, contentEnd, letterSpacing, wordSpacing, read
 
 // ---------------------------------------------------------------------------
 // M401 TEXT-1 kernel adapter: `text-layout-v1` (crates/audit-layout-kernel/
-// src/text_layout.rs, default-off Cargo feature `text-layout-v1 = ["abi-v2"]`,
-// 5 additive `air_layout_text_*` exports, 0 imports; linked into unified core
-// ABI 5 `dist-v5` via `core_embed` — standalone layout dist still excludes
-// them). The JS implementation above stays the oracle and the default path;
-// the kernel path is used when a host injects a facade created by
-// `createTextLayoutKernel(...)` (or registers a default via
-// `setDefaultTextLayoutKernel`; font-engine does so by default when its
+// src/text_layout.rs, Cargo feature `text-layout-v1 = ["abi-v2"]`, 5 additive
+// `air_layout_text_*` exports, 0 imports; linked into the single unified core
+// `crates/audit-core` ABI 5 wasm via `core_embed` — wasm path pinned by
+// `CORE_WASM_RELATIVE_PATH` in `core-loader.mjs`, export surface pinned by
+// `CORE_FUNCTION_EXPORTS_V5` / `CORE_REQUIRED_EXPORTS_V5`; the standalone
+// layout kernel dist does not carry them). The JS implementation above stays
+// the oracle and the default path; the kernel path is used when a host injects
+// a facade created by `createTextLayoutKernel(...)` (or registers a default
+// via `setDefaultTextLayoutKernel`; font-engine does so by default when its
 // unified-core exports carry the surface). A wasm build without the additive
-// surface (e.g. dist-v4) is detected as unavailable and every entry point
-// keeps its pure-JS behavior.
+// surface is detected as unavailable and every entry point keeps its pure-JS
+// behavior.
 //
 // ABI contract (crates/audit-layout-kernel/README.md §M389):
 //   - `air_layout_text_abi_version()` -> 1;

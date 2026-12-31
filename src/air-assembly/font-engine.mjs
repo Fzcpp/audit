@@ -2076,13 +2076,16 @@ export function createAssemblyFontEngine(options = {}) {
   let disposed = false;
 
   // ---- Default Rust text-layout kernel (text-layout-v1, unified core ABI 5) ----------------------
-  // The committed dist-v5 unified core links the 5 additive `air_layout_text_*` exports plus the
-  // layout session/arena exports. The facade created here (lazily once, cached, disposed with the
-  // engine) is the authority for text run advances and line-box metrics (`air_layout_text_measure`)
-  // and structural soft-break opportunities (`air_layout_text_break_opportunities`); the JS
-  // `layoutText` oracle stays the line-layout orchestrator. A caller-supplied
-  // `options.textLayoutKernel` wins (and `null`/`false` explicitly disables kernel consumption).
-  // When the exports table carries no text-layout surface (e.g. dist-v4 or a font-shaper-only wasm)
+  // The single `crates/audit-core` ABI 5 unified core wasm (path pinned by
+  // `CORE_WASM_RELATIVE_PATH` in `core-loader.mjs`, export surface pinned by
+  // `CORE_FUNCTION_EXPORTS_V5` / `CORE_REQUIRED_EXPORTS_V5`) links the 5 additive
+  // `air_layout_text_*` exports plus the layout session/arena exports. The facade created here
+  // (lazily once, cached, disposed with the engine) is the authority for text run advances and
+  // line-box metrics (`air_layout_text_measure`) and structural soft-break opportunities
+  // (`air_layout_text_break_opportunities`); the JS `layoutText` oracle stays the line-layout
+  // orchestrator. A caller-supplied `options.textLayoutKernel` wins (and `null`/`false`
+  // explicitly disables kernel consumption). When the exports table carries no text-layout
+  // surface (e.g. a font-shaper-only wasm or a build without the `air_layout_text_*` exports)
   // the engine keeps the unbound JS oracle path. When the surface IS present but facade creation
   // fails, the typed TextLayoutKernelError propagates (fail closed, never a silent JS fallback).
   let textLayoutKernelFacade = null;

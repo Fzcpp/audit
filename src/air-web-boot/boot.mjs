@@ -52,7 +52,7 @@
  * Boot sequence (`init()`):
  *   1. Resolve the host platform (`options.host` or air-platform BrowserHost over `env`).
  *   2. Fetch the game HTML from `baseUrl` (or use `options.html`). When the unified
- *      core is enabled, load/validate ABI v5 `audit_core.wasm` (dist-v5) and install
+ *      core is enabled, load/validate the single ABI v5 `audit_core.wasm` unified core and install
  *      its inline + value core adapters on the module providers BEFORE building the
  *      live VirtualDocument with air-vnode `buildDocumentFromHtml` and before
  *      `runScripts`, so kernel-only `VStyleDeclaration` and value consumers work
@@ -378,14 +378,14 @@
  * `presentCalls` counts every present attempt (hook/drawFn/renderer/built-in, M626);
  * `presentedFrames` counts successes only and throwing attempts count into `presentErrors`.
  *
- * Unified core wasm (M129/M183/M233/M256/M375/M386/M418/M446/M503, default): the real
- * AIR1 runtime assembly boots the committed ABI v5 `audit_core.wasm` by
- * default (`crates/audit-core/dist-v5/audit_core.wasm`, abi 5, capabilities
- * `0x7ffffffe`, 288 functions / 291 exports; M446 flipped the default from
- * dist-v4 to dist-v5). M503: the boot core path is strictly ABI v5 only —
+ * Unified core wasm (default): the real AIR1 runtime assembly boots the single
+ * `crates/audit-core` unified ABI 5 `audit_core.wasm` by default (wasm path
+ * pinned by `CORE_WASM_RELATIVE_PATH` in `core-loader.mjs`, export surface
+ * pinned by `CORE_FUNCTION_EXPORTS_V5` / `CORE_REQUIRED_EXPORTS_V5`,
+ * capabilities `0x7ffffffe`). The boot core path is strictly ABI v5 only —
  * core-loader is called with the single candidate profile `[5]` and the
- * core's own `air_core_abi_version()` probe must report 5; retired ABI v3/v4
- * cores fail closed on revalidation.
+ * core's own `air_core_abi_version()` probe must report 5; any non-ABI 5 core
+ * fails closed on revalidation.
  * Explicit sources
  * `options.coreWasmUrl` / `input.coreWasmUrl` (or `options.unifiedCore` /
  * `input.unifiedCore`, or `options.coreWasm` / `input.coreWasm`) stay
@@ -397,8 +397,8 @@
  * `AIR_WEB_BOOT_INVALID_OPTIONS`). Custom
  * `deps.createAssembly` factories keep the legacy opt-in behavior (pass an
  * explicit core form to forward a core to a custom factory). Init resolves
- * candidates via `resolveCoreWasmUrlCandidates` (default
- * `crates/audit-core/dist-v5/audit_core.wasm` relative to the game base,
+ * candidates via `resolveCoreWasmUrlCandidates` (default relative path from
+ * `CORE_WASM_RELATIVE_PATH` relative to the game base,
  * root-relative and bare-relative fallbacks; an explicit URL resolves
  * against the bases only), fetches each candidate through `loader.fetchWasm`
  * (plain preferred, `.wasm.br` fallback per M109 when `wasmBr`/
@@ -406,23 +406,23 @@
  * magic checked) or the legacy plain `fetchBytes` + unwrap path otherwise,
  * then instantiates and validates via `src/air-kernel-core/core-loader.mjs`
  * `loadCoreWasmAsync({ abi: [5] })` (ABI version 5 only, capability
- * mask, the ABI v5 function export surface + `memory`; M349: the 3 style
+ * mask, the live ABI v5 function export pins `CORE_FUNCTION_EXPORTS_V5` +
+ * `CORE_REQUIRED_EXPORTS_V5`; the 3 style
  * content-info exports `air_style_content_count/_len/_ptr` are a required
- * part of the v5 style namespace — 288 required functions / 289 required
- * exports incl. `memory` (291 allowed) for v5, so an absent, partial or
- * non-callable trio fails closed). A prebuilt `coreWasm` (bytes /
+ * part of the v5 style namespace — part of `CORE_FUNCTION_EXPORTS_V5`, so an
+ * absent, partial or non-callable trio fails closed). A prebuilt `coreWasm` (bytes /
  * `WebAssembly.Module` / instance / exports / injected loader function) skips
  * fetching entirely; injected loader handles are re-validated against the
  * same ABI v5 export contract. The boot-owned capability check
  * additionally requires the complete linked capability mask for ABI v5
- * (`0x7ffffffe`: the v4 bits plus the sixteen v5 slice feature bits
- * `0x8000`..`0x40000000`) with reserved bit 0 clear and no unknown bits.
+ * (`0x7ffffffe`, `CORE_CAPABILITY_BITS_V5.KNOWN_MASK`) with reserved bit 0
+ * clear and no unknown bits.
  * Every failure fails closed: `AIR_WEB_BOOT_CORE_WASM_FETCH_FAILED` (no
  * candidate yielded bytes), `AIR_WEB_BOOT_CORE_WASM_LOAD_FAILED` (core-loader
  * rejection), or `AIR_WEB_BOOT_CORE_WASM_INVALID` (capability mask that does
- * not satisfy the ABI v5 contract) — never a silent standalone fallback. ABI v3
- * (abi 3 / 0x1ffe), v2 (abi 2 / 0xffe) and v1 cores fail closed on
- * revalidation (M503: core ABI 1-4 profiles are retired). On success the
+ * not satisfy the ABI v5 contract) — never a silent standalone fallback. Any
+ * non-ABI 5 core fails closed on
+ * revalidation (core ABI 1-4 profiles are retired). On success the
  * validated `{ exports, memory, capabilities }` handle is exposed as
  * `boot.core` (with `boot.unifiedCore` as an alias), forwarded verbatim to
  * the assembly as `options.unifiedCore`, and reported (capabilities + the
@@ -1346,16 +1346,17 @@ function validateFactoryInput(input) {
   const decompressBr = typeof options.decompressBr === 'function' ? options.decompressBr : null;
   const wasmBrEnabled = wasmBrRaw === true || decompressBrotli !== null || decompressBr !== null;
 
-  // M183/M233/M256/M375/M386/M418/M446/M503 unified-core default (see the
-  // module header): the aggregated ABI v5 `audit_core.wasm` (`dist-v5`, M446
-  // flip) is the only accepted boot core source — the boot path is strictly
-  // ABI v5 only (M503), so an explicit core form supplying a retired ABI v3/v4
-  // core (`dist-v3`/`dist-v4`) fails closed. Explicit URL
+  // Unified-core default (see the
+  // module header): the single unified ABI v5 `audit_core.wasm` (path pinned by
+  // `CORE_WASM_RELATIVE_PATH`, exports by `CORE_FUNCTION_EXPORTS_V5` /
+  // `CORE_REQUIRED_EXPORTS_V5` in `core-loader.mjs`) is the only accepted boot
+  // core source — the boot path is strictly ABI v5 only, so an explicit core
+  // form supplying any non-ABI 5 core fails closed. Explicit URL
   // (`coreWasmUrl`), a prebuilt `unifiedCore` handle, or a `coreWasm` source
   // (bytes / module / instance / exports / loader function) are still
   // accepted; the three explicit forms remain mutually exclusive. Absent all
   // three, the real AIR1 assembly resolves the default
-  // `crates/audit-core/dist-v5/audit_core.wasm` candidates unless the caller
+  // `CORE_WASM_RELATIVE_PATH` candidates unless the caller
   // supplied explicit layout wasm inputs (layout bytes, exports, instances or
   // modules; `layoutWasmUrl` is retired and fails closed above). A custom
   // `deps.createAssembly` factory never receives the implicit default core
@@ -6756,12 +6757,13 @@ export function createAirGameBoot(input = {}) {
   async function loadUnifiedCoreEarly() {
     let resolvedCore = null;
     if (cfg.coreEnabled) {
-      // M375/M418/M442/M446/M503: the boot core path is strictly ABI v5 only:
-      // the aggregated ABI v5 core (dist-v5, 288 functions / 291 exports, caps
-      // 0x7ffffffe, the default path since the M446 flip) is the single
+      // The boot core path is strictly ABI v5 only:
+      // the single unified ABI v5 core (path pinned by `CORE_WASM_RELATIVE_PATH`,
+      // export surface by `CORE_FUNCTION_EXPORTS_V5` / `CORE_REQUIRED_EXPORTS_V5`,
+      // caps `0x7ffffffe`) is the single
       // accepted candidate. The candidate list is passed to the core-loader,
       // which selects the profile from the core's own air_core_abi_version()
-      // probe; anything else (retired ABI v1..v4 cores) fails closed.
+      // probe; anything else (any non-ABI 5 core) fails closed.
       const CORE_ACCEPTED_ABI_VERSIONS = Object.freeze([CORE_ABI_VERSION_V5]);
       const loadCore = async (coreOptions) => {
         if (cfg.loadCoreWasmFn) {
@@ -6823,14 +6825,14 @@ export function createAirGameBoot(input = {}) {
         if (cfg.coreWebAssembly !== undefined) coreOptions.WebAssembly = cfg.coreWebAssembly;
         return coreOptions;
       };
-      // ABI v5 core contract (M233/M256/M375/M418/M442/M503): the boot path
+      // ABI v5 core contract: the boot path
       // consumes the complete linked namespace set from the unified core
       // (layout, style, render, font, shared memory, zero-copy arena, text,
       // hit-test, SVG, anim, render-ext, arena handoff; ABI v5 additionally
-      // requires the eleven v5 slice feature bits 0x8000..0x2000000). Reserved
+      // requires the v5 slice feature bits). Reserved
       // bit 0 must stay clear; unknown bits fail closed. The only accepted
-      // core is the committed dist-v5 (ABI 5, 0x7ffffffe) artifact; retired ABI
-      // v3/v4 cores (0x1ffe / 0x7ffe) fail closed.
+      // core is the unified ABI 5 core (caps `0x7ffffffe`); any non-ABI 5 core
+      // fails closed.
       const CORE_CAPABILITY_CONTRACTS = Object.freeze({
         [CORE_ABI_VERSION_V5]: Object.freeze({
           label: 'ABI v5',
@@ -7038,7 +7040,7 @@ export function createAirGameBoot(input = {}) {
     //     InlineCoreAdapterError; value parsing in canvas/layout helpers fails
     //     closed without a bound value adapter), while assembly creation runs
     //     after HTML DOM parsing, webhost creation and runScripts. Load and
-    //     validate the ABI v5 dist-v5 unified core and install its inline/value
+    //     validate the unified ABI v5 core and install its inline/value
     //     adapters BEFORE buildDocumentFromHtml, applyScreenCanvasSizing's DOM
     //     consumers, createAirWebHost and runScripts. Boot's providers stay
     //     alive for the boot lifetime (assembly's M541 binding nests over them
@@ -7821,8 +7823,8 @@ export function createAirGameBoot(input = {}) {
     if (usingRealAssembly && !cfg.coreEnabled && !fontAssetOnlyMetrics) {
       throw airWebBootError(CODES.SHAPER_REQUIRED, 'air-web-boot: a FontAsset (options.fontAsset/options.fontAssets or their URL forms) or the unified core is required for the AIR1 runtime assembly (legacy shaperWasmBytes/shaper options are removed)', {});
     }
-    // M477: when the unified core advertises the selector-parse surface
-    // (dist-v5), build the kernel selector parser once and hand it to the
+    // M477: when the unified core advertises the selector-parse surface,
+    // build the kernel selector parser once and hand it to the
     // assembly's style resolver view after creation (below). Cores without the
     // surface keep the parseSelectorList fallback.
     let styleSelectorParser = null;

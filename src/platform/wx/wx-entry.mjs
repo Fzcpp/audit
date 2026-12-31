@@ -47,9 +47,9 @@ export const WX_ENTRY_EVIDENCE_LAYER = 'L1-static-host-shim';
 export const WX_ENTRY_AUDIT_ENGINE_SUBPACKAGE = 'audit-engine';
 export const WX_ENTRY_AUDIT_WASM_SUBPACKAGE = 'audit-wasm';
 export const WX_ENTRY_ENGINE_GLOBAL_KEY = '__AUDIT_WX_AIR_ENGINE__';
-// M186/M232/M256/M446 final form: the single unified persistent core
-// (`audit-core` family profile: M446 default ABI v5 dist-v5 = 231 required /
-// 233 allowed exports; ABI 4 dist-v4 = 194 required / 196 allowed; selected by
+// The single unified persistent core
+// (`audit-core` family profile: the only ABI v5 export surface, live-pinned by
+// the wx-wasm-loader `AUDIT_CORE_*` constants and selected by
 // the core's own air_core_abi_version() probe) is the only default wasm the wx
 // package stages and loads. `audit-wasm/` carries the plain module plus its
 // brotli twin; the loader prefers the plain path and falls back to `.wasm.br`
