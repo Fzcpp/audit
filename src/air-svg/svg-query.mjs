@@ -140,9 +140,9 @@ import {
   STYLE_V2_UNIT,
   STYLE_V2_WORD,
 } from '../air-contracts/style-record-v2.mjs';
-import { STYLE_V2_PAINT_WORD } from '../air-style/style-record-v2-emit.mjs';
+import { STYLE_V2_PAINT_WORD } from '../air-contracts/style-side-tables-core.mjs';
 import { matchSelector } from '../air-style/selector.mjs';
-import { matchesMedia } from '../air-style/resolver.mjs';
+import { matchesMedia } from '../air-style/media-query.mjs';
 import {
   SVG_NS,
   canonicalAttrName,

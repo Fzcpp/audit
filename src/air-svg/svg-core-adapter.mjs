@@ -84,7 +84,6 @@ export const SVG_CORE_BACKEND = 'unified-core';
 export const SVG_CORE_ABI_VERSION = 1;
 // S5-7b (M484): the SVG adapter binds unified core ABI v5 only (dist-v5).
 export const SVG_CORE_CORE_ABI_VERSION = 5;
-export const SVG_CORE_CORE_ABI_VERSION_V4 = 4;
 export const SVG_CORE_CORE_ABI_VERSION_V5 = 5;
 export const SVG_CORE_CORE_SUPPORTED_ABI_VERSIONS = Object.freeze([5]);
 export const SVG_CORE_CAP_SVG = 0x200;
