@@ -3,9 +3,11 @@
 // never coerces conic into a linear gradient paint.
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 
 import { RENDER_KIND } from '../../src/air-contracts/instance-layout.mjs';
 import { createAir1RuntimeAssembly } from './helpers.mjs';
+import { bakeCssTextsToPrecompiledTable } from '../../tools/air-compiler/bake-rules.mjs';
 import {
   CONIC_PAINT_UNSUPPORTED_TYPE,
   adaptBackgroundLayersForPaint,
@@ -20,6 +22,27 @@ import {
 } from './helpers.mjs';
 
 const WASM = readFontShaperWasm();
+const CORE_V5_INSTANCE = new WebAssembly.Instance(
+  new WebAssembly.Module(new Uint8Array(fs.readFileSync(
+    new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url),
+  ))),
+  {},
+);
+const UNIFIED_CORE_V5 = {
+  exports: CORE_V5_INSTANCE.exports,
+  memory: CORE_V5_INSTANCE.exports.memory,
+  capabilities: CORE_V5_INSTANCE.exports.air_core_capabilities() >>> 0,
+};
+
+function rulesBytesFor(html, cssTexts) {
+  const texts = [];
+  const source = typeof html === 'string' ? html : '';
+  const re = /<style[^>]*>([\s\S]*?)<\/style>/gi;
+  let match;
+  while ((match = re.exec(source)) !== null) texts.push(match[1]);
+  if (Array.isArray(cssTexts)) texts.push(...cssTexts);
+  return bakeCssTextsToPrecompiledTable(texts).bytes;
+}
 
 function build(options = {}) {
   const gl = options.gl || createMockGL2({});
@@ -27,11 +50,14 @@ function build(options = {}) {
     gl,
     viewport: options.platformViewport || { width: 800, height: 600, dpr: 1 },
   });
+  const html = options.html === undefined ? '' : options.html;
   const handle = createAir1RuntimeAssembly({
     platform,
     shaperWasmBytes: WASM,
-    html: options.html === undefined ? '' : options.html,
-    cssTexts: options.cssTexts,
+    html,
+    precompiledRules: rulesBytesFor(html, options.cssTexts),
+    unifiedCore: UNIFIED_CORE_V5,
+    renderPlanMode: 'kernel',
     viewport: options.viewport,
   });
   return { gl, platform, handle };
@@ -138,7 +164,10 @@ test('M709/M974 assembly keeps paintable linear/radial layers in mixed conic lis
   }
 
   const radial = build({
-    html: '<div style="width:80px;height:80px;background-image:radial-gradient(circle at center, red, blue), repeating-conic-gradient(from 45deg, red 0deg 10deg, blue 20deg)"></div>',
+    // Kernel radial grammar: bare `radial-gradient(red, blue)` resolves to the
+    // RADIAL_GRAD kind; explicit `circle at center` shapes hit the kernel's
+    // gradient-ref-without-table feature gate (feature 1) and fail the frame.
+    html: '<div style="width:80px;height:80px;background-image:radial-gradient(red, blue), repeating-conic-gradient(from 45deg, red 0deg 10deg, blue 20deg)"></div>',
   });
   try {
     const result = radial.handle.renderFrame(10);

@@ -33,8 +33,9 @@
 //
 // Pure Node, deterministic: assertions use deep equality and exact
 // values — never wall-clock timings.
-import test from 'node:test';
+import test, { after, before } from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 
 import {
   parseCssDeclarations,
@@ -50,7 +51,32 @@ import { resolveObjectPositionOffsets } from '../../src/air-assembly/image-resou
 import { resolveClipPathForBox } from '../../src/air-assembly/clip-path.mjs';
 import { createResolverLayoutHooks } from '../../src/air-assembly/layout-options.mjs';
 import { createAssemblyFontEngine } from '../../src/air-assembly/font-engine.mjs';
+import {
+  createValueCoreAdapter,
+  getValueCoreAdapterProvider,
+  setValueCoreAdapterProvider,
+} from '../../src/air-style/value-core-adapter.mjs';
 import { buildTestTtf } from './helpers.mjs';
+
+const priorValueProvider = getValueCoreAdapterProvider();
+const valueCoreInstance = new WebAssembly.Instance(
+  new WebAssembly.Module(new Uint8Array(fs.readFileSync(
+    new URL('../../crates/audit-style-kernel/dist-values-ext/audit_style_kernel.wasm', import.meta.url),
+  ))),
+  {},
+);
+const valueCoreAdapter = createValueCoreAdapter({
+  exports: valueCoreInstance.exports,
+  memory: valueCoreInstance.exports.memory,
+});
+
+before(() => {
+  setValueCoreAdapterProvider(valueCoreAdapter);
+});
+
+after(() => {
+  setValueCoreAdapterProvider(priorValueProvider);
+});
 
 const VIEWPORT = { width: 800, height: 600 };
 
