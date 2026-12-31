@@ -228,7 +228,7 @@ test('CSF: getStyleRecordV2SideTables kernel failure propagates out of readSideT
 
 test('CSF: getPseudoContent kernel failure propagates out of readPseudoContent', () => {
   const { doc, facade, view } = makeKernelEnv();
-  const error = kernelError(STYLE_KERNEL_RESOLVER_ERROR.CONTENT_UNSUPPORTED, 'pseudo content failed');
+  const error = kernelError(STYLE_KERNEL_RESOLVER_ERROR.NODE_ERROR, 'pseudo content failed');
   const service = createComputedStyleService({
     doc,
     getViewport: () => VIEWPORT,
@@ -239,6 +239,23 @@ test('CSF: getPseudoContent kernel failure propagates out of readPseudoContent',
       () => service.getComputedStyle(doc.getElementById('card'), '::before'),
       (err) => err === error,
     );
+  } finally {
+    service.dispose();
+    facade.dispose();
+  }
+});
+
+test('CSF: getPseudoContent CONTENT_UNSUPPORTED is treated as absent content, not kernel fault', () => {
+  const { doc, facade, view } = makeKernelEnv();
+  const error = kernelError(STYLE_KERNEL_RESOLVER_ERROR.CONTENT_UNSUPPORTED, 'content profile unsupported');
+  const service = createComputedStyleService({
+    doc,
+    getViewport: () => VIEWPORT,
+    resolver: viewThrowingAt(view, 'getPseudoContent', error),
+  });
+  try {
+    const snap = service.getComputedStyle(doc.getElementById('card'), '::before');
+    assert.ok(snap && typeof snap.getPropertyValue === 'function', 'pseudo computed snapshot returned');
   } finally {
     service.dispose();
     facade.dispose();

@@ -2790,7 +2790,7 @@ export function createComputedStyleService(options = {}) {
       const info = resolver.getPseudoContent(node, pseudoName, resolveOptions);
       return info && typeof info === 'object' ? info : null;
     } catch (error) {
-      if (isStyleKernelResolverError(error)) throw error;
+      if (isStyleKernelResolverError(error) && (!error || error.code !== 'STYLE_KERNEL_RESOLVER_CONTENT_UNSUPPORTED')) throw error;
       return null;
     }
   }
