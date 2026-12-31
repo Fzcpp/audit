@@ -222,7 +222,8 @@ function parseAnimatedLengthPx(raw, lengthCtx) {
   if (typeof raw !== 'string') return null;
   const t = raw.trim().toLowerCase();
   if (Object.prototype.hasOwnProperty.call(BORDER_WIDTH_KEYWORDS_PX, t)) return BORDER_WIDTH_KEYWORDS_PX[t];
-  const len = parseLength(t);
+  const adapter = resolveValueCoreAdapter();
+  const len = adapter !== null ? adapter.parseLength(t) : parseLength(t);
   if (!len) return null;
   const px = resolveLength(len, lengthCtx || {});
   return px !== null && Number.isFinite(px) ? Math.max(0, px) : null;
@@ -474,6 +475,21 @@ function parseAnimatedOpacity(raw) {
 }
 
 
+function adapterCurrentColorOption(currentColor) {
+  if (currentColor === null || currentColor === undefined) return null;
+  if (typeof currentColor === 'string') return currentColor;
+  if (typeof currentColor === 'object' && !Array.isArray(currentColor) && !ArrayBuffer.isView(currentColor)) {
+    const r = currentColor.r;
+    const g = currentColor.g;
+    const b = currentColor.b;
+    const a = currentColor.a === undefined ? 1 : currentColor.a;
+    if ([r, g, b, a].every((v) => typeof v === 'number' && Number.isFinite(v))) {
+      return { r, g, b, a };
+    }
+  }
+  return null;
+}
+
 function parseAnimatedColor(raw, currentColor) {
   if (raw === null || raw === undefined) return null;
   if (typeof raw !== 'string') {
@@ -482,8 +498,14 @@ function parseAnimatedColor(raw, currentColor) {
   }
   let parsed = null;
   try {
-    parsed = parseColor(raw, currentColor || null);
-  } catch (_colorError) {
+    const adapter = resolveValueCoreAdapter();
+    if (adapter !== null) {
+      parsed = adapter.parseColor(raw, { currentColor: adapterCurrentColorOption(currentColor) });
+    } else {
+      parsed = parseColor(raw, currentColor || null);
+    }
+  } catch (colorError) {
+    if (colorError instanceof ValueCoreAdapterError) throw colorError;
     return null;
   }
   if (!parsed || typeof parsed !== 'object') return null;
