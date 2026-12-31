@@ -1074,7 +1074,7 @@ test('M1491 (c/d) legacy mountir chain has zero references in bundle, module lis
       assert.equal(typeof exportsObj[name], 'function', `AIR1 export ${name} must be present`);
     }
     assert.equal(Object.prototype.hasOwnProperty.call(exportsObj, 'createWxFontMetricsProvider'), false, 'retired createWxFontMetricsProvider must be gone');
-    // Scan via wx source rules (bundle uses only __require internal helper).
+    // Scan via wx source rules (bundle uses only short internal module-loader helpers).
     assert.deepEqual(scanSourceText(bundleSrc, 'audit-engine/game.js'), []);
   });
 });

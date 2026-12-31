@@ -2,8 +2,8 @@
 // - 输入：一个 ESM 入口文件（host 路径）；沿相对 import/re-export 构建模块图
 //   （DFS 源序去重，支持循环依赖与重复依赖；每个模块只实例化一次）。
 // - 输出：单个 CommonJS 兼容 IIFE bundle（module.exports = 入口命名空间），
-//   模块工厂注册表 + 缓存 __require；供主包 shared/audit-engine.js 使用，
-//   各分包 game.js 通过 require("../../shared/audit-engine.js") 共享同一模块缓存。
+//   模块工厂注册表 + 缓存 require 辅助；当前产物为 `audit-engine/game.js`
+//   共享引擎分包（M1491），工厂/辅助标识符取最短安全短名以压低包体。
 // - ES2018 降级：使用仓库 vendored acorn（tools/wx-ir-audit/vendor/acorn/acorn.mjs）
 //   解析 AST，按节点源范围对 `??`（空值合并）、`?.`（可选链，含调用 this 绑定与
 //   整链短路）与可选 catch 绑定（ES2019）做等价降级；临时变量按最近
@@ -23,7 +23,8 @@
 // - M475：确定性纯 JS 空白/注释压缩（vendored acorn tokenizer 逐 token 原文切片，
 //   只删 token 间空白与注释，不改写任何标识符/字面量/正则/模板原文；失败闭合
 //   token 重放 + ES2018 复解析）。bundleEngine 默认开启，minifyWhitespace: false
-//   可显式关闭（关闭时 code/bytes/sha256 与 M464 前逐字节一致）；返回增量字段
+//   可显式关闭（关闭时 code/bytes/sha256 与当前未压缩工厂格式逐字节一致，
+//   M214 重钉）；返回增量字段
 //   minified / minify / unminifiedBytes / unminifiedSha256。sourceURL/
 //   sourceMappingURL 指令与 license/@preserve/`/*!` 注释 fail-closed 拒绝。
 // 证据层级：L1-static-file-bytes-only（构建期静态字节/语法门，不证明 L3/L4）。
