@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 
 import {
   ENV_W,
@@ -20,7 +21,6 @@ import {
   safeAreaEdgeForEnvName,
 } from '../../src/viewport-env/env-state.mjs';
 import { EnvDependencyRegistry } from '../../src/viewport-env/dependency-tracker.mjs';
-import { readFileSync } from 'node:fs';
 import { createValueCoreAdapter } from '../../src/air-style/value-core-adapter.mjs';
 
 // ADR-030/033: value math evaluation now runs on the real Rust value kernel
