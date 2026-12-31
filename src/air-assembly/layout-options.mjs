@@ -176,7 +176,7 @@
  *     `getGridStyle` consumes raw CSS declaration objects (structured `{ type }` track objects
  *     are ignored by its parser). Units are validated through the bound value core adapter's
  *     `parseLength` (fail-closed when unbound) and numbers are exponent-free, so parse -> serialize -> parse is the identity for every shape
- *     `values.mjs parseGridTrackList` emits (M1494).
+ *     `parseGridTrackList` emits (M1494).
  *   - Named grid lines (`[name]`), custom line identifiers and `span N name` forms are preserved
  *     in the serialized track-list string only for line names; air-layout ignores line names and
  *     treats unknown line tokens as `auto`.
@@ -228,13 +228,12 @@ import {
   OVERFLOW_WRAP_KEYWORDS as CANONICAL_OVERFLOW_WRAP_KEYWORDS,
   WHITE_SPACE_KEYWORDS as CANONICAL_WHITE_SPACE_KEYWORDS,
   WORD_BREAK_KEYWORDS as CANONICAL_WORD_BREAK_KEYWORDS,
-  evaluateCalc,
-  expandShorthand,
+} from '../air-contracts/style-contract.mjs';
+import {
   isShorthand,
   parseTextOverflow,
-  resolveVars,
   shorthandLonghands,
-} from '../air-style/values.mjs';
+} from '../air-contracts/side-records.mjs';
 import {
   VALUE_CORE_ADAPTER_ERROR,
   ValueCoreAdapterError,
@@ -406,7 +405,7 @@ function finite(value) {
 }
 
 // Format a non-negative finite CSS number without exponent notation. The
-// canonical values.mjs `fr` grammar and air-layout's track parser accept only
+// canonical `fr` grammar and air-layout's track parser accept only
 // plain decimal literals, so `String(1e-7)` ("1e-7") would fail to re-parse.
 function formatTrackNumber(value) {
   if (!Number.isFinite(value) || value < 0) return null;
@@ -460,6 +459,93 @@ function parseFontStyleValue(text) {
   return adapter.parseFontStyle(text);
 }
 
+function requireValueCoreAdapter(operation) {
+  const adapter = resolveValueCoreAdapter();
+  if (adapter === null || adapter === undefined) {
+    throw new ValueCoreAdapterError(
+      `value core adapter: ${operation} requires a bound value core adapter (no JS fallback)`,
+      VALUE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
+      { operation, reason: 'adapter-unbound' },
+    );
+  }
+  return adapter;
+}
+
+function finiteOrNull(value) {
+  if (typeof value === 'number') return Number.isFinite(value) ? value : null;
+  if (typeof value === 'string' && value.trim() !== '') {
+    const numeric = Number(value);
+    return Number.isFinite(numeric) ? numeric : null;
+  }
+  return null;
+}
+
+// Evaluate a CSS math expression through the bound value core kernel. The
+// kernel length context carries finite parent/root font sizes, viewport dims
+// and an optional percent base; unbound adapters fail closed with a typed
+// ValueCoreAdapterError (no JS math evaluator fallback).
+function evaluateCalcViaValueCore(text, ctx) {
+  const adapter = requireValueCoreAdapter('evaluateCalc');
+  const options = { parentFontSize: 16, rootFontSize: 16 };
+  if (ctx && typeof ctx === 'object') {
+    const parent = finiteOrNull(ctx.parentFontSize);
+    if (parent !== null && parent >= 0) options.parentFontSize = parent;
+    const root = finiteOrNull(ctx.rootFontSize);
+    if (root !== null && root >= 0) options.rootFontSize = root;
+    const vp = ctx.viewport;
+    if (vp && typeof vp === 'object') {
+      const width = finiteOrNull(vp.width);
+      const height = finiteOrNull(vp.height);
+      options.viewport = {
+        width: width !== null && width >= 0 ? width : 0,
+        height: height !== null && height >= 0 ? height : 0,
+      };
+    }
+    const percentBase = finiteOrNull(ctx.percentBase);
+    if (percentBase !== null) options.percentBase = percentBase;
+  }
+  return adapter.evaluateCalc(text, options);
+}
+
+function expandShorthandViaValueCore(prop, value) {
+  return requireValueCoreAdapter('expandShorthand').expandShorthand(prop, value);
+}
+
+// The kernel `resolveVars` takes a Map / plain object / [k, v] entries (no
+// callback lookup); materialize the resolver's custom-property carrier once
+// per declaration set so `var()` resolution stays a single kernel call shape.
+function customPropertyEntries(rawCustom) {
+  const entries = new Map();
+  if (!rawCustom || typeof rawCustom !== 'object') return entries;
+  try {
+    if (rawCustom instanceof Map) {
+      for (const [name, value] of rawCustom) {
+        if (typeof name !== 'string') continue;
+        if (typeof value === 'string') entries.set(name, value);
+        else if (typeof value === 'number' && Number.isFinite(value)) entries.set(name, String(value));
+      }
+      return entries;
+    }
+    for (const name of Object.keys(rawCustom)) {
+      let value;
+      try {
+        value = rawCustom[name];
+      } catch (_customGetterError) {
+        continue;
+      }
+      if (typeof value === 'string') entries.set(name, value);
+      else if (typeof value === 'number' && Number.isFinite(value)) entries.set(name, String(value));
+    }
+  } catch (_customCarrierError) {
+    // Hostile carrier: unresolved custom properties fall back to inline var() fallbacks.
+  }
+  return entries;
+}
+
+function resolveVarsViaValueCore(text, vars) {
+  return requireValueCoreAdapter('resolveVars').resolveVars(text, vars);
+}
+
 const CANONICAL_TRACK_UNITS = new Set(['px', '%', 'em', 'rem', 'vw', 'vh', 'ch']);
 function canonicalTrackUnit(unit) {
   if (typeof unit !== 'string') return null;
@@ -494,7 +580,7 @@ function serializeLengthTrack(track, context) {
     if (!expression || expression.includes('%')) return 'auto';
     const calc = calcContextFor(context);
     if (!calc) return 'auto';
-    const evaluated = evaluateCalc(expression, calc);
+    const evaluated = evaluateCalcViaValueCore(expression, calc);
     if (!evaluated || !finite(evaluated.value)) return 'auto';
     const value = formatTrackNumber(Math.max(0, evaluated.value));
     return value === null ? 'auto' : `${value}px`;
@@ -509,7 +595,7 @@ function serializeLengthTrack(track, context) {
 const SIMPLE_TRACK_TYPES = new Set(['length', 'fr', 'auto', 'min-content', 'max-content']);
 
 /**
- * Serialize one structured grid track (air-style values.mjs `parseGridTrackList` shape) back into
+ * Serialize one structured grid track (air-style `parseGridTrackList` shape) back into
  * canonical CSS track syntax for air-layout's `parseTrackList`. The string is transport only:
  * air-layout's `getGridStyle` consumes raw CSS declaration objects and ignores structured track
  * objects (`{ type, ... }`), so the serializer must emit syntax its parser understands. Output is
@@ -537,7 +623,7 @@ export function serializeGridTrack(track, context = null) {
     case 'max-content':
       return track.type;
     case 'minmax': {
-      // values.mjs parseSingleTrack rejects nested functions and a flex-factor
+      // parseSingleTrack rejects nested functions and a flex-factor
       // minimum inside minmax(); keep malformed structured input from emitting
       // unparsable CSS.
       if (
@@ -903,7 +989,7 @@ export function createResolverLayoutHooks(resolver, options = {}) {
   }
 
   // M790: normalize a raw `text-overflow` value to the engine keyword. The
-  // terminal string normalization delegates to canonical values.mjs
+  // terminal string normalization delegates to the side-records
   // `parseTextOverflow` (same case/whitespace/`!important` folding as the
   // resolver and air-layout); its `null` ("no declaration") maps to
   // `undefined` so the engine keeps its default instead of caching a spurious
@@ -977,9 +1063,10 @@ export function createResolverLayoutHooks(resolver, options = {}) {
       : calcContextForNode(node, viewport);
     const evalExpr = (expr, percentBase) => {
       try {
-        const res = evaluateCalc(expr, { ...ctx, percentBase: percentBase == null ? 0 : percentBase });
+        const res = evaluateCalcViaValueCore(expr, { ...ctx, percentBase: percentBase == null ? 0 : percentBase });
         return res && res.unit === 'px' && Number.isFinite(res.value) ? res.value : null;
       } catch (_mathEvalError) {
+        rethrowKernelFailure(_mathEvalError);
         return null;
       }
     };
@@ -1341,11 +1428,30 @@ export function createResolverLayoutHooks(resolver, options = {}) {
     }
   }
 
+  // Synthetic pseudo layout nodes (`{ pseudoOf, pseudo }`, created by
+  // air-layout's `createPseudoNode`) are not elements the resolver can
+  // resolve: forwarding them verbatim reaches the kernel resolver's
+  // `rowForNodeOrPseudo`, which rejects the synthetic node as a root element
+  // (BAD_PARENT status 105). Route the accessor call to the originating
+  // element plus the normalized pseudo name instead, resolving the pseudo
+  // side record first when the resolver exposes `resolvePseudo`.
   function callResolverAccessor(name, node, viewport) {
     const fn = resolver[name];
     if (typeof fn !== 'function') return { present: false, value: undefined };
     const vp = resolveViewport(viewport);
     try {
+      if (isPseudoLayoutNode(node)) {
+        const origin = node.pseudoOf;
+        const pseudoName = normalizePseudoName(node.pseudo) || node.pseudo;
+        if (typeof resolver.resolvePseudo === 'function' && vp) {
+          try {
+            resolver.resolvePseudo(origin, pseudoName, { viewport: vp });
+          } catch (_pseudoResolveError) {
+            rethrowKernelFailure(_pseudoResolveError);
+          }
+        }
+        return { present: true, value: fn.call(resolver, origin, pseudoName) };
+      }
       return { present: true, value: vp ? fn.call(resolver, node, { viewport: vp }) : fn.call(resolver, node) };
     } catch (_accessorError) {
       rethrowKernelFailure(_accessorError);
@@ -2091,11 +2197,11 @@ export function createResolverLayoutHooks(resolver, options = {}) {
   }
 
   function buildOwnLonghands(sortedDecls, rawCustom) {
-    const lookup = (name) => (rawCustom.has(name) ? rawCustom.get(name) : undefined);
+    const customVars = customPropertyEntries(rawCustom);
     const longhands = new Map();
     for (const d of sortedDecls) {
       if (d.prop === 'all') {
-        const allValue = resolveVars(d.value, lookup);
+        const allValue = resolveVarsViaValueCore(d.value, customVars);
         if (allValue === null || allValue === undefined) continue;
         const t = allValue.trim().toLowerCase();
         if (t === 'initial' || t === 'inherit' || t === 'unset' || t === 'revert' || t === 'revert-layer') {
@@ -2104,7 +2210,7 @@ export function createResolverLayoutHooks(resolver, options = {}) {
         continue;
       }
       if (d.prop.startsWith('--')) continue;
-      const resolved = resolveVars(d.value, lookup);
+      const resolved = resolveVarsViaValueCore(d.value, customVars);
       if (resolved === null || resolved === undefined) continue;
       const value = resolved.trim();
       if (!value) continue;
@@ -2125,7 +2231,7 @@ export function createResolverLayoutHooks(resolver, options = {}) {
         continue;
       }
       if (isShorthand(d.prop)) {
-        const expanded = expandShorthand(d.prop, value);
+        const expanded = expandShorthandViaValueCore(d.prop, value);
         if (!expanded) continue;
         for (const lp of Object.keys(expanded)) {
           if (TEXT_OWN_PROPS.has(lp)) longhands.set(lp, { value: expanded[lp] });

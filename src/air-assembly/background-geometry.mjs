@@ -55,46 +55,38 @@
  * for paintable, conic, and synthesized conic-only layers alike.
  *
  * M1456 (geometry convergence wave): the `<bg-position>` / `<bg-size>`
- * grammar and conic `at <position>` center parsing delegate to the
- * canonical parsers in `air-style/values.mjs` (`parseBackgroundPosition`,
- * `parseBackgroundSize`, `parseBackgroundImageLayers`, `parseGradient`,
- * `parseLength`, `resolveVars`). The entry parsers (`parseBackgroundSizeEntry`,
+ * grammar and conic `at <position>` center parsing delegate to the bound
+ * value core adapter (`parseBackgroundPosition`, `parseBackgroundSize`,
+ * `parseBackgroundImageLayers`, `parseLength`, `resolveLength`,
+ * `resolveVars`). The entry parsers (`parseBackgroundSizeEntry`,
  * `parseBackgroundPositionEntry`, `parsePositionToken`) and the conic center
- * converter only translate the canonical return shapes into the symbolic
+ * converter only translate the adapter return shapes into the symbolic
  * `{ size, position }` record shapes this module has always exported; no
  * independent keyword/offset/calc grammar lives here. `parseBackgroundRepeatEntry`
- * and `parseBackgroundBoxList` remain thin helpers because values.mjs has no
- * exported repeat/visual-box list parser. The CSS Backgrounds 3 §2.9
+ * and `parseBackgroundBoxList` remain thin helpers because the value core
+ * exposes no exported repeat/visual-box list parser. The CSS Backgrounds 3 §2.9
  * non-negative bound for `<bg-size>` lengths is enforced in the bridge
- * because canonical `parseBackgroundSize` currently accepts negative lengths.
+ * because kernel `parseBackgroundSize` currently accepts negative lengths.
  *
- * All helpers are fail-safe and never throw on CSS input: unresolvable
- * declarations degrade to the documented defaults (auto size, 0% 0% position,
- * repeat) or to legacy full-box tiling, mirroring the hostile-input discipline
- * of `background-layers-adapter.mjs`. Exception: when a value core adapter is
- * bound via `value-core-adapter.mjs`, `background-size` / `background-position`
- * / length parsing routes through the adapter (falling back to `values.mjs`
- * only when unbound) and typed `ValueCoreAdapterError` kernel faults propagate
- * out of the geometry and conic helpers instead of degrading to defaults or
- * empty conic maps.
+ * All helpers are fail-safe on hostile CSS input: unresolvable declarations
+ * degrade to the documented defaults (auto size, 0% 0% position, repeat) or
+ * to legacy full-box tiling, mirroring the hostile-input discipline of
+ * `background-layers-adapter.mjs`. Exception: value parsing routes through
+ * the bound value core adapter with no JS fallback (ADR-030/033) — an unbound
+ * adapter fails closed with a typed `ValueCoreAdapterError`, and typed kernel
+ * faults propagate out of the geometry and conic helpers instead of degrading
+ * to defaults or empty conic maps.
  * Pure JS, browser-safe: no Node builtins, no host globals.
  */
 
-import {
-  parseBackgroundImageLayers,
-  parseBackgroundPosition,
-  parseBackgroundSize,
-  parseLength,
-  resolveLength,
-  resolveVars,
-} from '../air-style/values.mjs';
 import {
   splitTopLevel,
   splitValueTokens,
 } from '../air-style/value-tokenize.mjs';
 import {
-  resolveValueCoreAdapter,
+  VALUE_CORE_ADAPTER_ERROR,
   ValueCoreAdapterError,
+  resolveValueCoreAdapter,
 } from '../air-style/value-core-adapter.mjs';
 import {
   SIDE_V2_BG_CLIP,
@@ -115,26 +107,80 @@ function rethrowValueCoreAdapterError(error) {
   if (error instanceof ValueCoreAdapterError) throw error;
 }
 
-function parseBackgroundSizeViaValueCore(text, adapter = resolveValueCoreAdapter()) {
-  if (adapter !== null) return adapter.parseBackgroundSize(text);
-  return parseBackgroundSize(text);
+function requireValueCoreAdapter(operation) {
+  const adapter = resolveValueCoreAdapter();
+  if (adapter === null || adapter === undefined) {
+    throw new ValueCoreAdapterError(
+      `value core adapter: ${operation} requires a bound value core adapter (no JS fallback)`,
+      VALUE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
+      { operation, reason: 'adapter-unbound' },
+    );
+  }
+  return adapter;
 }
 
-function parseBackgroundPositionViaValueCore(text, adapter = resolveValueCoreAdapter()) {
-  if (adapter !== null) return adapter.parseBackgroundPosition(text);
-  return parseBackgroundPosition(text);
+function parseBackgroundSizeViaValueCore(text, adapter) {
+  return (adapter || requireValueCoreAdapter('parseBackgroundSize')).parseBackgroundSize(text);
+}
+
+function parseBackgroundPositionViaValueCore(text, adapter) {
+  return (adapter || requireValueCoreAdapter('parseBackgroundPosition')).parseBackgroundPosition(text);
 }
 
 function parseLengthViaValueCore(text) {
-  const adapter = resolveValueCoreAdapter();
-  if (adapter !== null) {
-    const parsed = adapter.parseLength(text);
-    if (parsed === null || parsed === undefined) return null;
-    const out = { value: parsed.value, unit: parsed.unit };
-    if (parsed.expression !== undefined) out.expression = parsed.expression;
-    return out;
+  const parsed = requireValueCoreAdapter('parseLength').parseLength(text);
+  if (parsed === null || parsed === undefined) return null;
+  const out = { value: parsed.value, unit: parsed.unit };
+  if (parsed.expression !== undefined) out.expression = parsed.expression;
+  return out;
+}
+
+// Resolve one parsed `{ value, unit[, expression] }` length through the bound
+// value core kernel. The kernel length context carries finite font-size bases,
+// viewport dims and the percentage base; the adapter returns null for
+// `auto`/`none`/invalid units, and an unbound adapter fails closed with a
+// typed ValueCoreAdapterError (no JS length resolver fallback).
+function resolveLengthViaValueCore(len, ctx) {
+  const adapter = requireValueCoreAdapter('resolveLength');
+  if (!len || typeof len !== 'object' || Array.isArray(len)) return null;
+  const unit = safeGet(len, 'unit').value;
+  if (typeof unit !== 'string') return null;
+  const unitCode = unit.toLowerCase();
+  if (unitCode === 'auto' || unitCode === 'none') return null;
+  const out = { unit: unitCode, value: 0 };
+  if (unitCode === 'calc') {
+    const expression = safeGet(len, 'expression').value;
+    if (typeof expression !== 'string') return null;
+    out.expression = expression;
+  } else {
+    const value = finiteNumber(safeGet(len, 'value').value);
+    if (value === null) return null;
+    out.value = value;
   }
-  return parseLength(text);
+  const options = {
+    parentFontSize: 16,
+    rootFontSize: 16,
+    viewport: { width: 0, height: 0 },
+  };
+  if (ctx && typeof ctx === 'object') {
+    const parent = finiteNumber(safeGet(ctx, 'parentFontSize').value);
+    if (parent !== null && parent >= 0) options.parentFontSize = parent;
+    const root = finiteNumber(safeGet(ctx, 'rootFontSize').value);
+    if (root !== null && root >= 0) options.rootFontSize = root;
+    const viewport = safeGet(ctx, 'viewport').value;
+    if (viewport && typeof viewport === 'object') {
+      const width = finiteNumber(safeGet(viewport, 'width').value);
+      const height = finiteNumber(safeGet(viewport, 'height').value);
+      options.viewport = {
+        width: width !== null && width >= 0 ? width : 0,
+        height: height !== null && height >= 0 ? height : 0,
+      };
+    }
+    const percentBase = finiteNumber(safeGet(ctx, 'percentBase').value);
+    if (percentBase !== null) options.percentBase = percentBase;
+  }
+  const px = adapter.resolveLength(out, options);
+  return typeof px === 'number' && Number.isFinite(px) ? px : null;
 }
 
 function safeGet(obj, key) {
@@ -214,45 +260,22 @@ function keywordToken(keyword) {
   return { type: 'keyword', keyword, offset: null };
 }
 
-// M43: memo for the canonical re-parse inside the entry parsers below.
-// `parseBackgroundSizeEntry` / `parseBackgroundPositionEntry` delegate to
-// the canonical air-style parsers, which re-split and re-tokenize the full
-// text on every call — and `resolveBackgroundGeometry` re-parses the same
-// longhand strings for every node carrying a background, every frame.
-// Inputs are bounded declaration strings (a `<bg-size>`/`<bg-position>`
-// entry), so a small LRU-free map with a hard cap (cleared wholesale at the
-// cap, mirroring the assembly parse caches) bounds memory to a few hundred
-// short strings. The cached values are the *canonical strings* (or null)
-// the parsers return — never record objects — so callers keep receiving
-// fresh records per call and a mutation of one result cannot poison later
-// ones. Non-string input skips the cache exactly as before.
-const BG_ENTRY_CANONICAL_CACHE_LIMIT = 512;
-const bgSizeCanonicalCache = new Map();
-const bgPositionCanonicalCache = new Map();
+// M162 (ADR-033): the entry parsers below route every canonical re-parse
+// through the bound value core adapter (`parseBackgroundSize` /
+// `parseBackgroundPosition`). There is no JS parser fallback and no canonical
+// memo: an unbound adapter fails closed with a typed `ValueCoreAdapterError`,
+// and a bound call always reflects the kernel's verdict (the adapter returns
+// the canonical text or null; callers still receive fresh records per call).
 function cachedCanonicalSize(text) {
-  const adapter = resolveValueCoreAdapter();
-  if (adapter !== null) return parseBackgroundSizeViaValueCore(text, adapter);
-  const hit = bgSizeCanonicalCache.get(text);
-  if (hit !== undefined) return hit;
-  const value = parseBackgroundSizeViaValueCore(text, null);
-  if (bgSizeCanonicalCache.size >= BG_ENTRY_CANONICAL_CACHE_LIMIT) bgSizeCanonicalCache.clear();
-  bgSizeCanonicalCache.set(text, value);
-  return value;
+  return parseBackgroundSizeViaValueCore(text, null);
 }
 function cachedCanonicalPosition(text) {
-  const adapter = resolveValueCoreAdapter();
-  if (adapter !== null) return parseBackgroundPositionViaValueCore(text, adapter);
-  const hit = bgPositionCanonicalCache.get(text);
-  if (hit !== undefined) return hit;
-  const value = parseBackgroundPositionViaValueCore(text, null);
-  if (bgPositionCanonicalCache.size >= BG_ENTRY_CANONICAL_CACHE_LIMIT) bgPositionCanonicalCache.clear();
-  bgPositionCanonicalCache.set(text, value);
-  return value;
+  return parseBackgroundPositionViaValueCore(text, null);
 }
 
 // M62: `parseConicCenter` reaches the same canonical position parser for
 // every `conic-gradient(... at ...)` descriptor — per node, per frame —
-// so it shares the position memo above. The cached value is the canonical
+// so it shares the position parser above. The returned value is the canonical
 // string (or null), and `entryFromCanonicalPosition` re-derives FRESH axis
 // records per call, so a caller mutating one center result cannot poison
 // later ones.
@@ -382,7 +405,7 @@ export function parseBackgroundPositionEntry(text) {
 }
 
 // One background-repeat entry -> { x, y } axis keywords. Retained as a thin
-// helper because `air-style/values.mjs` exports no standalone repeat parser
+// helper because the value core exposes no standalone repeat parser
 // (its repeat handling is private to the `background` shorthand expander).
 export function parseBackgroundRepeatEntry(text) {
   // M88: lowercase in place instead of allocating a second token array
@@ -403,7 +426,7 @@ export function parseBackgroundRepeatEntry(text) {
   return { x: 'repeat', y: 'repeat' };
 }
 
-// Retained as a thin helper: `air-style/values.mjs` has no exported
+// Retained as a thin helper: the value core has no exported
 // `<visual-box>` list parser (box keywords are validated inside the private
 // `background` shorthand expander).
 function parseBackgroundBoxList(raw, allowed) {
@@ -459,7 +482,7 @@ function resolveInsets(effective, prefix, ctx) {
   }
   const resolveOne = (len, axisSize) => {
     if (!len) return 0;
-    const px = resolveLength(len, {
+    const px = resolveLengthViaValueCore(len, {
       parentFontSize: ctx.fontSize,
       rootFontSize: ctx.rootFontSize,
       viewport: ctx.viewport,
@@ -662,7 +685,7 @@ function resolveOriginArea(box, origin, geometry) {
 
 function resolveSizeLengthPx(len, areaSize, ctx) {
   if (!len) return null;
-  const px = resolveLength(len, {
+  const px = resolveLengthViaValueCore(len, {
     parentFontSize: ctx.fontSize,
     rootFontSize: ctx.rootFontSize,
     viewport: ctx.viewport,
@@ -707,7 +730,7 @@ function resolvePositionAxisPx(token, areaStart, areaSize, imageSize, ctx) {
   if (!token || typeof token !== 'object') return areaStart;
   const span = areaSize - imageSize;
   if (token.type === 'length') {
-    const px = resolveLength(token.length, {
+    const px = resolveLengthViaValueCore(token.length, {
       parentFontSize: ctx.fontSize,
       rootFontSize: ctx.rootFontSize,
       viewport: ctx.viewport,
@@ -718,7 +741,7 @@ function resolvePositionAxisPx(token, areaStart, areaSize, imageSize, ctx) {
   if (token.type === 'keyword') {
     const keyword = token.keyword;
     const offset = token.offset
-      ? resolveLength(token.offset, {
+      ? resolveLengthViaValueCore(token.offset, {
         parentFontSize: ctx.fontSize,
         rootFontSize: ctx.rootFontSize,
         viewport: ctx.viewport,
@@ -1095,39 +1118,67 @@ function parseConicCenter(descriptor) {
 }
 
 // Normalize a vars carrier (Map, plain object, or lookup function) into the
-// `lookup(name)` callback canonical `resolveVars` expects. Never throws.
-function varsLookup(vars) {
-  if (typeof vars === 'function') {
-    return (name) => {
-      try {
-        return vars(name);
-      } catch {
-        return undefined;
-      }
-    };
-  }
-  return (name) => {
-    try {
-      if (vars instanceof Map) return vars.has(name) ? vars.get(name) : undefined;
-      if (vars && typeof vars === 'object') return vars[name];
-    } catch {
-      return undefined;
+// Map the bound value core adapter's `resolveVars` consumes (it accepts
+// Map / plain object / [k, v] entries, never a callback). Custom-property
+// names are collected from the declaration text (and transitively from the
+// resolved values, so nested `--a: var(--b)` chains resolve), each lookup is
+// guarded so hostile getters/iterators degrade to the inline `var()`
+// fallback, and the result is bounded by the CSS custom-property name set.
+// Never throws on hostile input.
+const VAR_NAME_RE = /--[A-Za-z0-9_-]+/g;
+const VAR_MATERIALIZE_LIMIT = 256;
+
+function materializeVarsForText(text, vars) {
+  const entries = new Map();
+  if (typeof text !== 'string' || text.indexOf('--') < 0) return entries;
+  const pending = [];
+  const seen = new Set();
+  const enqueue = (source) => {
+    VAR_NAME_RE.lastIndex = 0;
+    let match;
+    while ((match = VAR_NAME_RE.exec(source)) !== null) {
+      const name = match[0];
+      if (seen.has(name)) continue;
+      seen.add(name);
+      pending.push(name);
     }
-    return undefined;
   };
+  enqueue(text);
+  while (pending.length > 0 && entries.size < VAR_MATERIALIZE_LIMIT) {
+    const name = pending.shift();
+    let raw;
+    try {
+      if (typeof vars === 'function') raw = vars(name);
+      else if (vars instanceof Map) raw = vars.has(name) ? vars.get(name) : undefined;
+      else if (vars && typeof vars === 'object') raw = vars[name];
+      else raw = undefined;
+    } catch (_varLookupError) {
+      raw = undefined;
+    }
+    if (raw === undefined || raw === null) continue;
+    let value;
+    try {
+      value = String(raw);
+    } catch (_varValueError) {
+      continue;
+    }
+    entries.set(name, value);
+    enqueue(value);
+  }
+  return entries;
 }
 
 // M899: resolve a raw `var(--name[, fallback])` stop-position token (string
 // form, as produced when a gradient record reaches this module without the
-// resolver's var() substitution) through canonical `resolveVars`. Returns
-// the substituted token text, or null when it is not a bare var(), the
-// variable is unset without a fallback, or substitution would recurse.
-// Plain values pass through unchanged. Never throws.
-function substituteVarToken(token, lookup) {
+// resolver's var() substitution) through the bound value core adapter's
+// `resolveVars`. Returns the substituted token text, or null when it is not a
+// bare var(), the variable is unset without a fallback, or substitution would
+// recurse. Plain values pass through unchanged.
+function substituteVarToken(token, vars) {
   if (typeof token !== 'string') return null;
   const text = token.trim();
   if (!/^var\(/i.test(text)) return text;
-  const resolved = resolveVars(text, lookup);
+  const resolved = requireValueCoreAdapter('resolveVars').resolveVars(text, materializeVarsForText(text, vars));
   return typeof resolved === 'string' ? resolved.trim() : null;
 }
 
@@ -1138,7 +1189,7 @@ function substituteVarToken(token, lookup) {
 // turn -> degrees/360); or a length stop whose unit is '%'/'deg' etc.
 // Returns null when nothing concrete can be derived (the CSS fixup then
 // treats the stop as omitted, exactly like an unpositioned stop).
-function conicStopOffset(stop, lookup) {
+function conicStopOffset(stop, vars) {
   const numeric = (value) => (typeof value === 'number' && Number.isFinite(value) ? value : null);
   const fromLengthObject = (len) => {
     if (!len || typeof len !== 'object') return null;
@@ -1154,7 +1205,7 @@ function conicStopOffset(stop, lookup) {
   };
   const fromToken = (token) => {
     if (typeof token !== 'string') return null;
-    const substituted = substituteVarToken(token, lookup);
+    const substituted = substituteVarToken(token, vars);
     if (substituted === null || substituted === '') return null;
     const text = substituted.trim().toLowerCase();
     if (text.endsWith('%')) {
@@ -1279,13 +1330,12 @@ function fixupConicStops(stops) {
 export function conicProceduralParams(gradient, vars) {
   if (!gradient || typeof gradient !== 'object') return null;
   try {
-    const lookup = varsLookup(vars);
     let angleRaw = finiteNumber(safeGet(gradient, 'angle').value);
     if (angleRaw === null) angleRaw = finiteNumber(safeGet(gradient, 'fromAngleDeg').value);
     if (angleRaw === null) {
       const fromRaw = safeGet(gradient, 'from').value;
       if (typeof fromRaw === 'string') {
-        const substituted = substituteVarToken(fromRaw, lookup);
+        const substituted = substituteVarToken(fromRaw, vars);
         const match = substituted === null ? null : /^([+-]?(?:\d+\.?\d*|\.\d+))(deg|rad|grad|turn)$/i.exec(substituted.trim());
         if (match) {
           const value = Number(match[1]);
@@ -1310,7 +1360,7 @@ export function conicProceduralParams(gradient, vars) {
     const stops = [];
     for (const stop of rawStops) {
       if (!stop || typeof stop !== 'object') continue;
-      const offset = conicStopOffset(stop, lookup);
+      const offset = conicStopOffset(stop, vars);
       const lengthRes = safeGet(stop, 'length');
       let length = null;
       if (lengthRes.ok && lengthRes.value && typeof lengthRes.value === 'object') {
@@ -1396,9 +1446,8 @@ export function conicParamsFromBackgroundImage(backgroundImageText, vars, opts =
   const out = new Map();
   if (typeof backgroundImageText !== 'string' || !backgroundImageText.trim()) return out;
   try {
-    const lookup = varsLookup(vars);
-    // parseGradient rejects raw var() tokens, so resolve var() first via
-    // canonical `resolveVars` — including inside stop lists
+    // The kernel rejects raw var() tokens, so resolve var() first through the
+    // bound value core adapter's `resolveVars` — including inside stop lists
     // (`color var(--charge, 0%)`). Unresolvable tokens (no value, no
     // fallback) fail closed to null and the re-parse yields an empty map
     // (CSS likewise invalidates the declaration at computed-value time).
@@ -1406,11 +1455,12 @@ export function conicParamsFromBackgroundImage(backgroundImageText, vars, opts =
     // Strip a leading `background-image:` declaration wrapper if present.
     const declMatch = /background-image\s*:\s*([\s\S]+)$/i.exec(text.trim());
     if (declMatch) text = declMatch[1].trim().replace(/;\s*$/, '');
-    const resolvedText = resolveVars(text, lookup);
+    const resolvedText = requireValueCoreAdapter('resolveVars')
+      .resolveVars(text, materializeVarsForText(text, vars));
     if (typeof resolvedText !== 'string') return out;
     let layers = null;
     try {
-      layers = parseBackgroundImageLayers(resolvedText, opts);
+      layers = requireValueCoreAdapter('parseBackgroundImageLayers').parseBackgroundImageLayers(resolvedText, opts);
     } catch (error) {
       rethrowValueCoreAdapterError(error);
       layers = null;
@@ -1420,7 +1470,7 @@ export function conicParamsFromBackgroundImage(backgroundImageText, vars, opts =
       const layer = layers[i];
       if (!layer || layer.type !== 'gradient' || !layer.gradient) continue;
       if (layer.gradient.type !== 'conic') continue;
-      const params = conicProceduralParams(layer.gradient, lookup);
+      const params = conicProceduralParams(layer.gradient, vars);
       if (params) out.set(i, params);
     }
   } catch (error) {
@@ -1439,8 +1489,8 @@ function mirrorKey(nodeId, pseudo) {
 }
 
 // M1456: px length of a conic center axis component against one
-// gradient-box axis. Delegates to canonical `resolveLength` with the axis
-// as percentage base (the gradient box has no image-size span; the conic
+// gradient-box axis. Resolves through the bound value core adapter with the
+// axis as percentage base (the gradient box has no image-size span; the conic
 // plan item carries no font context, so em/rem use 16px defaults).
 function conicCenterLengthPx(length, axisSize) {
   if (!length || typeof length !== 'object') return null;
@@ -1448,7 +1498,7 @@ function conicCenterLengthPx(length, axisSize) {
   if (unit === '') {
     return finiteNumber(safeGet(length, 'value').value);
   }
-  const px = resolveLength(length, {
+  const px = resolveLengthViaValueCore(length, {
     parentFontSize: 16,
     rootFontSize: 16,
     viewport: { width: 0, height: 0 },
