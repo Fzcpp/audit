@@ -1755,7 +1755,10 @@ function mathDecompForRow(env, node, record) {
   const asTable = (value) => (value && typeof value === 'object' && !Array.isArray(value) ? value : null);
   let table = null;
   if (env && typeof env.getMathLengthDecomps === 'function') {
-    try { table = asTable(env.getMathLengthDecomps(node, null)); } catch (_mathHookErr) { table = null; }
+    try { table = asTable(env.getMathLengthDecomps(node, null)); } catch (_mathHookErr) {
+      if (isStyleKernelResolverError(_mathHookErr)) throw _mathHookErr;
+      table = null;
+    }
   }
   if (!table && env && env.mathLengthDecomps) {
     const src = env.mathLengthDecomps;
@@ -1765,7 +1768,10 @@ function mathDecompForRow(env, node, record) {
       else if (typeof src.get === 'function') raw = src.get(node);
       else if (src && typeof src === 'object') raw = src[node];
       table = asTable(raw);
-    } catch (_mathTableErr) { table = null; }
+    } catch (_mathTableErr) {
+      if (isStyleKernelResolverError(_mathTableErr)) throw _mathTableErr;
+      table = null;
+    }
   }
   if (!table && record && typeof record === 'object') {
     try {
@@ -1879,7 +1885,10 @@ function applySideChannelOverrides(words, node, env, pseudoDescriptor, record, f
       marginAuthoritative = pseudoDescriptor.marginAuto !== null && pseudoDescriptor.marginAuto !== undefined;
     } else if (synthetic && typeof env.getMarginAuto === 'function') {
       let ma;
-      try { ma = env.getMarginAuto(synthetic, null); } catch (_mErr) { ma = null; }
+      try { ma = env.getMarginAuto(synthetic, null); } catch (_mErr) {
+        if (isStyleKernelResolverError(_mErr)) throw _mErr;
+        ma = null;
+      }
       mergeMarginAutoSides(marginSides, marginAutoSidesFromValue(ma));
       marginAuthoritative = ma !== null && ma !== undefined;
     } else {
@@ -1893,7 +1902,10 @@ function applySideChannelOverrides(words, node, env, pseudoDescriptor, record, f
     }
   } else if (typeof env.getMarginAuto === 'function') {
     let ma;
-    try { ma = env.getMarginAuto(node, null); } catch (_mErr) { ma = null; }
+    try { ma = env.getMarginAuto(node, null); } catch (_mErr) {
+      if (isStyleKernelResolverError(_mErr)) throw _mErr;
+      ma = null;
+    }
     mergeMarginAutoSides(marginSides, marginAutoSidesFromValue(ma));
     marginAuthoritative = true;
   } else {
@@ -1968,7 +1980,9 @@ function applySideChannelOverrides(words, node, env, pseudoDescriptor, record, f
       try {
         const hooked = env.getVerticalAlign(hookNode, null);
         if (cleanVerticalAlignString(hooked)) verticalAlign = hooked;
-      } catch (_vErr) { /* ignore */ }
+      } catch (_vErr) {
+        if (isStyleKernelResolverError(_vErr)) throw _vErr;
+      }
     }
   }
   if (needVerticalAlign && verticalAlign !== null) {
@@ -2008,7 +2022,9 @@ function applySideChannelOverrides(words, node, env, pseudoDescriptor, record, f
       try {
         const hooked = env.getAspectRatio(hookNode, null);
         if (hooked !== undefined && hooked !== null && hooked !== '') aspectRatio = hooked;
-      } catch (_aErr) { /* ignore */ }
+      } catch (_aErr) {
+        if (isStyleKernelResolverError(_aErr)) throw _aErr;
+      }
     }
     if (aspectRatio !== null) applyAspectRatio(words, aspectRatio);
   }
@@ -2016,7 +2032,10 @@ function applySideChannelOverrides(words, node, env, pseudoDescriptor, record, f
   const needFlexBasis = !onlyMissing || (words[V2W.FLEX_BASIS_UNIT] >>> 0) === 0;
   if (needFlexBasis && typeof env.getFlexBasis === 'function') {
     let basis;
-    try { basis = env.getFlexBasis(node, null); } catch (_bErr) { basis = undefined; }
+    try { basis = env.getFlexBasis(node, null); } catch (_bErr) {
+      if (isStyleKernelResolverError(_bErr)) throw _bErr;
+      basis = undefined;
+    }
     if (basis !== undefined && basis !== null && words[V2W.FLEX_BASIS_UNIT] === 0) applyFlexBasis(words, basis);
   }
 
@@ -2026,19 +2045,31 @@ function applySideChannelOverrides(words, node, env, pseudoDescriptor, record, f
   if (needAlignSelf || needAlignContent || needOrder) {
     let flexStyle = null;
     if (typeof env.getFlexStyle === 'function') {
-      try { flexStyle = env.getFlexStyle(node, null); } catch (_fErr) { flexStyle = null; }
+      try { flexStyle = env.getFlexStyle(node, null); } catch (_fErr) {
+        if (isStyleKernelResolverError(_fErr)) throw _fErr;
+        flexStyle = null;
+      }
     }
     let alignSelf = flexStyle && typeof flexStyle === 'object' ? safeGet(flexStyle, 'alignSelf') : undefined;
     let alignContent = flexStyle && typeof flexStyle === 'object' ? safeGet(flexStyle, 'alignContent') : undefined;
     let order = flexStyle && typeof flexStyle === 'object' ? safeGet(flexStyle, 'order') : undefined;
     if (alignSelf === undefined && needAlignSelf && typeof env.getAlignSelf === 'function') {
-      try { alignSelf = env.getAlignSelf(node, null); } catch (_sErr) { alignSelf = undefined; }
+      try { alignSelf = env.getAlignSelf(node, null); } catch (_sErr) {
+        if (isStyleKernelResolverError(_sErr)) throw _sErr;
+        alignSelf = undefined;
+      }
     }
     if (alignContent === undefined && needAlignContent && typeof env.getAlignContent === 'function') {
-      try { alignContent = env.getAlignContent(node, null); } catch (_cErr) { alignContent = undefined; }
+      try { alignContent = env.getAlignContent(node, null); } catch (_cErr) {
+        if (isStyleKernelResolverError(_cErr)) throw _cErr;
+        alignContent = undefined;
+      }
     }
     if (order === undefined && needOrder && typeof env.getFlexOrder === 'function') {
-      try { order = env.getFlexOrder(node, null); } catch (_oErr) { order = undefined; }
+      try { order = env.getFlexOrder(node, null); } catch (_oErr) {
+        if (isStyleKernelResolverError(_oErr)) throw _oErr;
+        order = undefined;
+      }
     }
     if (alignSelf === undefined && needAlignSelf && node && typeof node === 'object') {
       alignSelf = safeGet(node, 'alignSelf') !== undefined ? safeGet(node, 'alignSelf') : safeGet(node, 'align-self');
@@ -2274,7 +2305,10 @@ function readPseudoSpecFor(env, origin, pseudo) {
   let boxAuthoritative = false;
   if (typeof env.getPseudoBox === 'function') {
     let value = null;
-    try { value = env.getPseudoBox(origin, pseudo); } catch (_pseudoBoxError) { value = null; }
+    try { value = env.getPseudoBox(origin, pseudo); } catch (_pseudoBoxError) {
+      if (isStyleKernelResolverError(_pseudoBoxError)) throw _pseudoBoxError;
+      value = null;
+    }
     if (value != null) {
       let recordLike = false;
       try { recordLike = isStyleRecordLike(value); } catch (_recordCheckError) { recordLike = false; }
@@ -2296,7 +2330,10 @@ function readPseudoSpecFor(env, origin, pseudo) {
   }
   if (!boxAuthoritative && state.style == null && typeof env.getPseudoStyle === 'function') {
     let value = null;
-    try { value = env.getPseudoStyle(origin, pseudo); } catch (_pseudoStyleError) { value = null; }
+    try { value = env.getPseudoStyle(origin, pseudo); } catch (_pseudoStyleError) {
+      if (isStyleKernelResolverError(_pseudoStyleError)) throw _pseudoStyleError;
+      value = null;
+    }
     let unwrapped = null;
     try { unwrapped = unwrapPseudoStyleValue(value); } catch (_pseudoStyleUnwrapError) { unwrapped = null; }
     if (unwrapped) {
@@ -2311,7 +2348,10 @@ function readPseudoSpecFor(env, origin, pseudo) {
   if (state.skipped || state.style == null) return null;
   if (typeof env.getPseudoContent === 'function') {
     let value;
-    try { value = env.getPseudoContent(origin, pseudo); } catch (_pseudoContentError) { value = undefined; }
+    try { value = env.getPseudoContent(origin, pseudo); } catch (_pseudoContentError) {
+      if (isStyleKernelResolverError(_pseudoContentError)) throw _pseudoContentError;
+      value = undefined;
+    }
     if (value !== undefined && value !== null) state.contentRaw = value;
   }
   let content;
@@ -2324,7 +2364,10 @@ function readPseudoSpecFor(env, origin, pseudo) {
   // yields no pseudo box.
   let v2 = readV2Words(state.style);
   if (!v2 && typeof env.getStyleRecordV2 === 'function') {
-    try { v2 = readV2Words(env.getStyleRecordV2(origin, pseudo)); } catch (_pseudoV2Err) { v2 = null; }
+    try { v2 = readV2Words(env.getStyleRecordV2(origin, pseudo)); } catch (_pseudoV2Err) {
+      if (isStyleKernelResolverError(_pseudoV2Err)) throw _pseudoV2Err;
+      v2 = null;
+    }
   }
   if (!v2) return null;
   const displayWord = v2[V2W.DISPLAY] >>> 0;
@@ -2375,6 +2418,17 @@ export class RustLayoutError extends Error {
       if (details.cause !== undefined) this.cause = details.cause;
     }
   }
+}
+
+// Style-kernel resolver faults (StyleKernelResolverError from
+// `air-style/kernel-common.mjs`) cross the layout env-hook channel: a kernel
+// row/ABI failure must fail the layout pass, never degrade to a default value
+// (e.g. "margin auto = false"). Name/code check keeps this leaf dependency-free
+// (rust-layout.mjs imports no air-style kernel modules).
+function isStyleKernelResolverError(error) {
+  if (!error || typeof error !== 'object') return false;
+  if (error.name === 'StyleKernelResolverError') return true;
+  return typeof error.code === 'string' && error.code.startsWith('STYLE_KERNEL_');
 }
 
 const ABI_STATUS_NAMES = Object.freeze({
@@ -3239,7 +3293,9 @@ function collectUst1TableHookRow(node, record, env, ctx) {
         const inner = safeGet(hooked, 'tableStyle');
         applySource(inner && typeof inner === 'object' ? inner : hooked);
       }
-    } catch (_tableHookErr) { /* ignore throwing hooks */ }
+    } catch (_tableHookErr) {
+      if (isStyleKernelResolverError(_tableHookErr)) throw _tableHookErr;
+    }
   }
   if (state.tableLayout === null && state.borderCollapse === null && state.borderSpacing === null
     && state.captionSide === null && state.emptyCells === null) return null;
@@ -4217,7 +4273,9 @@ export function createRustLayout(options = {}) {
         const hooked = env.resolveFontFamilyList(info ? info.snapshot : null, info ? info.record : null, node);
         const names = parseFontFamilyNames(hooked);
         if (names.length > 0) return names;
-      } catch (_familyHookError) { /* fall through to style fields */ }
+      } catch (_familyHookError) {
+        if (isStyleKernelResolverError(_familyHookError)) throw _familyHookError;
+      }
     }
     const sources = [info ? info.snapshot : null, info ? info.record : null, node];
     for (let i = 0; i < sources.length; i += 1) {
@@ -4857,7 +4915,9 @@ export function createRustLayout(options = {}) {
       try {
         const hooked = Number(env.getRootFontSize(rootNode, null));
         if (Number.isFinite(hooked) && hooked > 0) return hooked;
-      } catch (_rootFontError) { /* fall through */ }
+      } catch (_rootFontError) {
+        if (isStyleKernelResolverError(_rootFontError)) throw _rootFontError;
+      }
     }
     if (rootMeta && rootMeta.snapshot && Number.isFinite(rootMeta.snapshot.fontSize) && rootMeta.snapshot.fontSize > 0) {
       return rootMeta.snapshot.fontSize;
@@ -4879,12 +4939,18 @@ export function createRustLayout(options = {}) {
   function resolveV2SideTables(env) {
     let tables = null;
     if (env && typeof env.getStyleRecordV2SideTables === 'function') {
-      try { tables = env.getStyleRecordV2SideTables(); } catch (_tablesErr) { tables = null; }
+      try { tables = env.getStyleRecordV2SideTables(); } catch (_tablesErr) {
+        if (isStyleKernelResolverError(_tablesErr)) throw _tablesErr;
+        tables = null;
+      }
     }
     if ((!tables || typeof tables !== 'object') && env && env.styleRecordV2SideTables) {
       const raw = env.styleRecordV2SideTables;
       if (typeof raw === 'function') {
-        try { tables = raw(); } catch (_tablesFnErr) { tables = null; }
+        try { tables = raw(); } catch (_tablesFnErr) {
+          if (isStyleKernelResolverError(_tablesFnErr)) throw _tablesFnErr;
+          tables = null;
+        }
       } else {
         tables = raw;
       }
@@ -4941,7 +5007,10 @@ export function createRustLayout(options = {}) {
     let record = null;
     if (!pseudoName) {
       if (env.getStyleRecord) {
-        try { record = env.getStyleRecord(node); } catch (_getErr) { record = null; }
+        try { record = env.getStyleRecord(node); } catch (_getErr) {
+          if (isStyleKernelResolverError(_getErr)) throw _getErr;
+          record = null;
+        }
       }
       if (record === undefined || record === null) record = defaultRecordOf(node);
     } else if (pseudoSpec) {
@@ -4955,7 +5024,10 @@ export function createRustLayout(options = {}) {
     if (v2 === null) {
       let hookedV2 = null;
       if (env.getStyleRecordV2) {
-        try { hookedV2 = readV2Words(env.getStyleRecordV2(node, pseudoName || null)); } catch (_v2Err) { hookedV2 = null; }
+        try { hookedV2 = readV2Words(env.getStyleRecordV2(node, pseudoName || null)); } catch (_v2Err) {
+          if (isStyleKernelResolverError(_v2Err)) throw _v2Err;
+          hookedV2 = null;
+        }
       }
       if (hookedV2) {
         v2 = hookedV2;
@@ -5275,7 +5347,10 @@ export function createRustLayout(options = {}) {
           w = Number(size.width !== undefined ? size.width : size.w);
           h = Number(size.height !== undefined ? size.height : size.h);
         }
-      } catch (_intrinsicError) { w = 0; h = 0; }
+      } catch (_intrinsicError) {
+        if (isStyleKernelResolverError(_intrinsicError)) throw _intrinsicError;
+        w = 0; h = 0;
+      }
     }
     if (!(w > 0 && h > 0) && node && typeof node === 'object') {
       const nw = Number(safeGet(node, 'naturalWidth'));
@@ -5305,7 +5380,10 @@ export function createRustLayout(options = {}) {
           if (c !== undefined) { colSpan = Number(c); handled = true; }
           if (r !== undefined) { rowSpan = Number(r); handled = true; }
         }
-      } catch (_spanError) { handled = false; }
+      } catch (_spanError) {
+        if (isStyleKernelResolverError(_spanError)) throw _spanError;
+        handled = false;
+      }
     }
     if (!handled && node && typeof node === 'object') {
       const c = safeGet(node, 'colSpan') !== undefined ? safeGet(node, 'colSpan') : safeGet(node, 'colspan');
@@ -5742,7 +5820,10 @@ export function createRustLayout(options = {}) {
         const rowNode = nodes[row];
         if (value === null && typeof env.getTextOverflow === 'function') {
           let raw;
-          try { raw = env.getTextOverflow(rowNode, null); } catch (_tfErr) { raw = undefined; }
+          try { raw = env.getTextOverflow(rowNode, null); } catch (_tfErr) {
+            if (isStyleKernelResolverError(_tfErr)) throw _tfErr;
+            raw = undefined;
+          }
           value = normalizeSideTextOverflow(raw);
         }
         if (value === null) {
@@ -5830,7 +5911,10 @@ export function createRustLayout(options = {}) {
         const isGridChild = parentRow >= 0 && isGridContainerRow(parentRow);
         if ((isContainer || isGridChild) && typeof env.getGridStyle === 'function') {
           let gs = null;
-          try { gs = env.getGridStyle(node); } catch (_gridHookErr) { gs = null; }
+          try { gs = env.getGridStyle(node); } catch (_gridHookErr) {
+            if (isStyleKernelResolverError(_gridHookErr)) throw _gridHookErr;
+            gs = null;
+          }
           if (gs && typeof gs === 'object' && !Array.isArray(gs)) {
             const gridInfo = buildGridHookRow(gs, isContainer, ust1);
             // Explicit/hook grid data wins over a resolver side-table row (base
@@ -6012,7 +6096,10 @@ export function createRustLayout(options = {}) {
           const synthetic = { nodeType: 1, tag: pseudoName, pseudoOf: originNode, pseudo: pseudoName };
           let pseudoMarginAuto = spec.marginAuto;
           if (pseudoMarginAuto === undefined && typeof env.getMarginAuto === 'function') {
-            try { pseudoMarginAuto = env.getMarginAuto(synthetic, null); } catch (_pmErr) { pseudoMarginAuto = undefined; }
+            try { pseudoMarginAuto = env.getMarginAuto(synthetic, null); } catch (_pmErr) {
+              if (isStyleKernelResolverError(_pmErr)) throw _pmErr;
+              pseudoMarginAuto = undefined;
+            }
           }
           const pseudoStyle = resolveStyleFor(originNode, env, pseudoName, {
             style: spec.style,
@@ -6300,6 +6387,7 @@ export function createRustLayout(options = {}) {
         }
         layoutExtrasWords = encodeLayoutExtrasStream(rows);
       } catch (_extrasEncodeError) {
+        if (isStyleKernelResolverError(_extrasEncodeError)) throw _extrasEncodeError;
         layoutExtrasWords = null;
       }
     }
@@ -6823,7 +6911,10 @@ export function createRustLayout(options = {}) {
             if (rev1Mode !== null) { overflowMode = rev1Mode; break; }
             if (typeof env.getTextOverflow === 'function') {
               let raw;
-              try { raw = env.getTextOverflow(nodes[cursor], null); } catch (_tfErr) { raw = undefined; }
+              try { raw = env.getTextOverflow(nodes[cursor], null); } catch (_tfErr) {
+                if (isStyleKernelResolverError(_tfErr)) throw _tfErr;
+                raw = undefined;
+              }
               const norm = normalizeOverflowValue(raw);
               if (norm !== null) { overflowMode = norm; break; }
             }

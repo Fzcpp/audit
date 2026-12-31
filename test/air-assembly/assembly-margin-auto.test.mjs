@@ -1,12 +1,17 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 
 import { createAir1RuntimeAssembly } from './helpers.mjs';
+import { createAir1RuntimeAssembly as createRealAir1RuntimeAssembly } from '../../src/air-assembly/assembly.mjs';
+import { bakeCssTextsToPrecompiledTable } from '../../tools/air-compiler/bake-rules.mjs';
+import { loadCoreWasm } from '../../src/air-kernel-core/core-loader.mjs';
 import {
   buildLayoutCallContext,
   createResolverLayoutHooks,
 } from '../../src/air-assembly/layout-options.mjs';
 import { RENDER_KIND } from '../../src/air-contracts/instance-layout.mjs';
+import { STYLE_KERNEL_RESOLVER_ERROR, StyleKernelResolverError } from '../../src/air-style/kernel-common.mjs';
 import {
   assertClose,
   colorMatches,
@@ -19,6 +24,14 @@ import {
 } from './helpers.mjs';
 
 const WASM = readFontShaperWasm();
+const CORE_WASM_BYTES = new Uint8Array(
+  fs.readFileSync(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url)),
+);
+let unifiedCoreCache = null;
+function unifiedCore() {
+  if (unifiedCoreCache === null) unifiedCoreCache = loadCoreWasm({ wasmBytes: CORE_WASM_BYTES, abi: 5 });
+  return unifiedCoreCache;
+}
 
 function build(options = {}) {
   const gl = options.gl || createMockGL2({});
@@ -497,4 +510,46 @@ test('buildLayoutCallContext injects margin/pseudo hooks with explicit-hook prec
   assert.equal(legacy.getMarginAuto, undefined);
   assert.equal(legacy.getPseudoStyle, undefined);
   assert.equal(legacy.getPseudoContent, undefined);
+});
+
+test('CSB2: StyleKernelResolverError from a layout env hook propagates through the assembly layout engine instead of degrading to zero margins', async () => {
+  const gl = createMockGL2({});
+  const platform = createFakePlatform({ gl, viewport: { width: 300, height: 200, dpr: 1 } });
+  const baked = bakeCssTextsToPrecompiledTable(['.c { width: 80px; height: 20px; margin: 0 auto; background: #ff0000; }']);
+  const handle = createRealAir1RuntimeAssembly({
+    platform,
+    shaperWasmBytes: WASM,
+    html: '<div class="c"></div>',
+    precompiledRules: baked.bytes,
+    renderPlanMode: 'kernel',
+    unifiedCore: unifiedCore(),
+  });
+  try {
+    await handle.ready;
+    const viewport = { width: 300, height: 200 };
+    const getStyleRecord = (node) => handle.styleResolver.resolveNode(node, { viewport });
+    const kernelError = new StyleKernelResolverError(
+      'kernel row unsupported',
+      STYLE_KERNEL_RESOLVER_ERROR.NODE_UNSUPPORTED,
+      {},
+    );
+    assert.throws(
+      () => handle.layoutEngine.layoutTree(handle.root, {
+        viewport,
+        getStyleRecord,
+        getMarginAuto: () => { throw kernelError; },
+      }),
+      (err) => err instanceof StyleKernelResolverError
+        && err.code === STYLE_KERNEL_RESOLVER_ERROR.NODE_UNSUPPORTED,
+      'kernel resolver error must not be swallowed into a zero-margin layout',
+    );
+
+    // The normal resolver-driven auto margin path still centers the box.
+    const result = handle.renderFrame(10);
+    assert.equal(result.rendered, true, result.error || 'frame failed');
+    const box = boxByColor(decodeDrawInstances(gl), [1, 0, 0, 1]);
+    assertClose(assert, box.posSize[0], 110, 1e-4, 'resolver-driven auto margin still centers');
+  } finally {
+    closeHandle(handle);
+  }
 });
