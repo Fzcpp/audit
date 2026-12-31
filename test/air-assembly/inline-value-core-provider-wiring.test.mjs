@@ -239,8 +239,8 @@ test('M520 sentinel providers are preserved across explicit wiring and explicit 
   const inlineBinding = { exports: inlineExports, memory: inlineExports.memory };
   const valueBinding = { exports: valueExports, memory: valueExports.memory };
 
-  const sentinelInline = { sentinel: 'inline-provider' };
-  const sentinelValue = { sentinel: 'value-provider' };
+  const sentinelInline = (() => { const e = loadInlineExports(); return { exports: e, memory: e.memory }; })();
+  const sentinelValue = (() => { const e = loadValueExports(); return { exports: e, memory: e.memory }; })();
   setInlineCoreAdapterProvider(sentinelInline);
   setValueCoreAdapterProvider(sentinelValue);
 
@@ -278,7 +278,7 @@ test('M520 sentinel providers are preserved across explicit wiring and explicit 
 test('M520 nested assemblies restore in LIFO order without clobbering the outer provider', async () => {
   const core = loadUnifiedCore();
   const inlineExports = loadInlineExports();
-  const sentinelInline = { sentinel: 'outer-inline' };
+  const sentinelInline = (() => { const e = loadInlineExports(); return { exports: e, memory: e.memory }; })();
   setInlineCoreAdapterProvider(sentinelInline);
 
   const outerProvider = createInlineCoreAdapter({ exports: inlineExports, memory: inlineExports.memory });
@@ -307,8 +307,8 @@ test('M520 a construction failure after provider install rolls the previous prov
   const core = loadUnifiedCore();
   const inlineExports = loadInlineExports();
   const inlineBinding = { exports: inlineExports, memory: inlineExports.memory };
-  const sentinelInline = { sentinel: 'rollback-inline' };
-  const sentinelValue = { sentinel: 'rollback-value' };
+  const sentinelInline = (() => { const e = loadInlineExports(); return { exports: e, memory: e.memory }; })();
+  const sentinelValue = (() => { const e = loadValueExports(); return { exports: e, memory: e.memory }; })();
   setInlineCoreAdapterProvider(sentinelInline);
   setValueCoreAdapterProvider(sentinelValue);
 
@@ -333,8 +333,8 @@ test('M520 unified-core auto-bind leaves providers untouched when the export sur
   const hasInlineExports = typeof core.exports.air_style_inline_parse_css_text === 'function';
   const hasValueExports = typeof core.exports.air_style_value_parse_length === 'function';
 
-  const sentinelInline = { sentinel: 'auto-inline' };
-  const sentinelValue = { sentinel: 'auto-value' };
+  const sentinelInline = (() => { const e = loadInlineExports(); return { exports: e, memory: e.memory }; })();
+  const sentinelValue = (() => { const e = loadValueExports(); return { exports: e, memory: e.memory }; })();
   setInlineCoreAdapterProvider(sentinelInline);
   setValueCoreAdapterProvider(sentinelValue);
 
