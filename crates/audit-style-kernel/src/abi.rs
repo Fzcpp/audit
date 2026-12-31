@@ -987,6 +987,229 @@ pub extern "C" fn air_style_selector_query_result_ptr() -> u32 {
     crate::selector_query::abi_state::result_ptr()
 }
 
+#[cfg(feature = "values-parse")]
+fn value_input_text<'a>(ptr: *const u8, len: usize) -> Result<&'a str, u32> {
+    let bytes: &[u8] = match borrow_style_input(ptr, len) {
+        Ok(bytes) => bytes,
+        Err(err) => return Err(err.status()),
+    };
+    std::str::from_utf8(bytes).map_err(|_| crate::values_parse::VALUE_ERR_BAD_INPUT)
+}
+
+/// `air_style_value_abi_version()` (`values-parse` feature, M489).
+#[cfg(feature = "values-parse")]
+#[no_mangle]
+pub extern "C" fn air_style_value_abi_version() -> u32 {
+    crate::values_parse::VALUE_ABI_VERSION
+}
+
+/// Parse CSS length text borrowed from the shared Style-slot input window
+/// into the thread-local values record buffer (`values-parse`, M489).
+/// Pointer/usize analogue of [`air_style_value_parse_length`].
+#[cfg(feature = "values-parse")]
+pub fn values_parse_length_arena(ptr: *const u8, len: usize) -> u32 {
+    match value_input_text(ptr, len) {
+        Ok(text) => crate::values_parse::parse_length_record(text),
+        Err(status) => {
+            crate::values_parse::abi_state::set_err(status);
+            status
+        }
+    }
+}
+
+/// Parse CSS length text staged in the shared Style-slot input window
+/// (`air_style_input_ensure`) into one 16-byte record in the thread-local
+/// values buffer (`values-parse`, M489).
+#[cfg(feature = "values-parse")]
+#[no_mangle]
+pub extern "C" fn air_style_value_parse_length(ptr: u32, len: u32) -> u32 {
+    values_parse_length_arena(ptr as usize as *const u8, len as usize)
+}
+
+/// Pointer/usize analogue of [`air_style_value_parse_color`] (`values-parse`,
+/// M489).
+#[cfg(feature = "values-parse")]
+pub fn values_parse_color_arena(
+    ptr: *const u8,
+    len: usize,
+    current: Option<crate::values::Color>,
+) -> u32 {
+    match value_input_text(ptr, len) {
+        Ok(text) => crate::values_parse::parse_color_record(text, current),
+        Err(status) => {
+            crate::values_parse::abi_state::set_err(status);
+            status
+        }
+    }
+}
+
+/// Parse CSS color text staged in the shared Style-slot input window into
+/// one 16-byte RGBA f32 record in the thread-local values buffer
+/// (`values-parse`, M489). `has_current != 0` supplies the `currentcolor`
+/// resolution color from the `r/g/b/a` f32 arguments.
+#[cfg(feature = "values-parse")]
+#[no_mangle]
+pub extern "C" fn air_style_value_parse_color(
+    ptr: u32,
+    len: u32,
+    has_current: u32,
+    r: f32,
+    g: f32,
+    b: f32,
+    a: f32,
+) -> u32 {
+    let current = if has_current != 0 {
+        Some(crate::values::Color {
+            r: r as f64,
+            g: g as f64,
+            b: b as f64,
+            a: a as f64,
+        })
+    } else {
+        None
+    };
+    values_parse_color_arena(ptr as usize as *const u8, len as usize, current)
+}
+
+/// Pointer/usize analogue of [`air_style_value_parse_filter`] (`values-parse`,
+/// M489).
+#[cfg(feature = "values-parse")]
+pub fn values_parse_filter_arena(
+    ptr: *const u8,
+    len: usize,
+    current: crate::values::Color,
+    ctx: &crate::values::LengthCtx,
+) -> u32 {
+    match value_input_text(ptr, len) {
+        Ok(text) => crate::values_parse::parse_filter_list_record(text, current, ctx),
+        Err(status) => {
+            crate::values_parse::abi_state::set_err(status);
+            status
+        }
+    }
+}
+
+/// Parse a `filter` / `backdrop-filter` function chain staged in the shared
+/// Style-slot input window into 44-byte step records in the thread-local
+/// values buffer (`values-parse`, M489).
+#[cfg(feature = "values-parse")]
+#[no_mangle]
+pub extern "C" fn air_style_value_parse_filter(
+    ptr: u32,
+    len: u32,
+    cur_r: f32,
+    cur_g: f32,
+    cur_b: f32,
+    cur_a: f32,
+    parent_font_size: f32,
+    root_font_size: f32,
+    viewport_w: f32,
+    viewport_h: f32,
+) -> u32 {
+    let current = crate::values::Color {
+        r: cur_r as f64,
+        g: cur_g as f64,
+        b: cur_b as f64,
+        a: cur_a as f64,
+    };
+    let ctx = crate::values::LengthCtx::new(
+        parent_font_size as f64,
+        root_font_size as f64,
+        viewport_w as f64,
+        viewport_h as f64,
+    );
+    values_parse_filter_arena(ptr as usize as *const u8, len as usize, current, &ctx)
+}
+
+/// Pointer/usize analogue of [`air_style_value_parse_transform`]
+/// (`values-parse`, M489).
+#[cfg(feature = "values-parse")]
+pub fn values_parse_transform_arena(
+    ptr: *const u8,
+    len: usize,
+    ctx: &crate::values::LengthCtx,
+) -> u32 {
+    match value_input_text(ptr, len) {
+        Ok(text) => crate::values_parse::parse_transform_record(text, ctx),
+        Err(status) => {
+            crate::values_parse::abi_state::set_err(status);
+            status
+        }
+    }
+}
+
+/// Parse a CSS transform list staged in the shared Style-slot input window
+/// into one 48-byte matrix/percent-coefficient record in the thread-local
+/// values buffer (`values-parse`, M489).
+#[cfg(feature = "values-parse")]
+#[no_mangle]
+pub extern "C" fn air_style_value_parse_transform(
+    ptr: u32,
+    len: u32,
+    parent_font_size: f32,
+    root_font_size: f32,
+    viewport_w: f32,
+    viewport_h: f32,
+) -> u32 {
+    let ctx = crate::values::LengthCtx::new(
+        parent_font_size as f64,
+        root_font_size as f64,
+        viewport_w as f64,
+        viewport_h as f64,
+    );
+    values_parse_transform_arena(ptr as usize as *const u8, len as usize, &ctx)
+}
+
+/// Pointer to the thread-local values record buffer (`0` when empty; valid
+/// until the next `air_style_value_parse_*` call) (`values-parse`, M489).
+#[cfg(feature = "values-parse")]
+#[no_mangle]
+pub extern "C" fn air_style_value_result_ptr() -> u32 {
+    crate::values_parse::abi_state::result_ptr()
+}
+
+/// Record count from the last successful values parse (`0` after a failure or
+/// before any parse) (`values-parse`, M489).
+#[cfg(feature = "values-parse")]
+#[no_mangle]
+pub extern "C" fn air_style_value_result_count() -> u32 {
+    crate::values_parse::abi_state::result_count()
+}
+
+/// Byte stride of the records in the values result buffer (`16` length/color,
+/// `44` filter step, `48` transform; `0` after a failure or before any parse)
+/// (`values-parse`, M489).
+#[cfg(feature = "values-parse")]
+#[no_mangle]
+pub extern "C" fn air_style_value_result_stride() -> u32 {
+    crate::values_parse::abi_state::result_stride()
+}
+
+/// Pointer to the thread-local auxiliary text buffer (calc expressions and
+/// filter `url()` strings; `0` when empty; valid until the next
+/// `air_style_value_parse_*` call) (`values-parse`, M489).
+#[cfg(feature = "values-parse")]
+#[no_mangle]
+pub extern "C" fn air_style_value_text_ptr() -> u32 {
+    crate::values_parse::abi_state::text_ptr()
+}
+
+/// Byte length of the auxiliary text buffer (`0` when empty)
+/// (`values-parse`, M489).
+#[cfg(feature = "values-parse")]
+#[no_mangle]
+pub extern "C" fn air_style_value_text_len() -> u32 {
+    crate::values_parse::abi_state::text_len()
+}
+
+/// Status code of the last values parse (`0` after success)
+/// (`values-parse`, M489).
+#[cfg(feature = "values-parse")]
+#[no_mangle]
+pub extern "C" fn air_style_value_error_code() -> u32 {
+    crate::values_parse::abi_state::error_code()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1198,4 +1421,12 @@ mod abi_v3_tests {
             assert_eq!(handoff::count(), 0);
         });
     }
+}
+
+/// Materialize the `values-parse` thread-local state (embedder `init` hook;
+/// `values-parse` feature, M489). Appended at end-of-file so the
+/// default-profile source line layout stays byte-stable.
+#[cfg(feature = "values-parse")]
+pub(crate) fn values_touch_state() {
+    crate::values_parse::abi_state::touch_state();
 }

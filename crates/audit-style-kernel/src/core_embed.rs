@@ -34,14 +34,15 @@ use crate::abi;
 
 /// Number of `air_style_*` functions exported by the standalone wasm module
 /// for the active Cargo feature set (default 15; `content-info` +3;
-/// `abi-v3` +2; `selector-parse` +8; `selector-query` +5). The other 3 module
-/// exports (`memory`, `__data_end`, `__heap_base`) are emitted by the wasm
-/// linker.
+/// `abi-v3` +2; `selector-parse` +8; `selector-query` +5; `values-parse`
+/// +11). The other 3 module exports (`memory`, `__data_end`, `__heap_base`)
+/// are emitted by the wasm linker.
 pub const ABI_FUNCTION_EXPORT_COUNT: usize = 15
     + if cfg!(feature = "content-info") { 3 } else { 0 }
     + if cfg!(feature = "abi-v3") { 2 } else { 0 }
     + if cfg!(feature = "selector-parse") { 8 } else { 0 }
-    + if cfg!(feature = "selector-query") { 5 } else { 0 };
+    + if cfg!(feature = "selector-query") { 5 } else { 0 }
+    + if cfg!(feature = "values-parse") { 11 } else { 0 };
 
 const fn build_abi_function_exports<const N: usize>() -> [&'static str; N] {
     const BASE: [&'static str; 15] = [
@@ -84,6 +85,19 @@ const fn build_abi_function_exports<const N: usize>() -> [&'static str; N] {
         "air_style_selector_query_result_count",
         "air_style_selector_query_result_ptr",
     ];
+    const VALUES_PARSE: [&'static str; 11] = [
+        "air_style_value_abi_version",
+        "air_style_value_parse_length",
+        "air_style_value_parse_color",
+        "air_style_value_parse_filter",
+        "air_style_value_parse_transform",
+        "air_style_value_result_ptr",
+        "air_style_value_result_count",
+        "air_style_value_result_stride",
+        "air_style_value_text_ptr",
+        "air_style_value_text_len",
+        "air_style_value_error_code",
+    ];
     let mut out = [""; N];
     let mut n = 0usize;
     let mut i = 0usize;
@@ -124,6 +138,14 @@ const fn build_abi_function_exports<const N: usize>() -> [&'static str; N] {
             i += 1;
         }
     }
+    if cfg!(feature = "values-parse") {
+        let mut i = 0usize;
+        while i < VALUES_PARSE.len() {
+            out[n] = VALUES_PARSE[i];
+            n += 1;
+            i += 1;
+        }
+    }
     out
 }
 
@@ -146,7 +168,13 @@ const fn build_abi_function_exports<const N: usize>() -> [&'static str; N] {
 /// (`air_style_selector_query_abi_version`,
 /// `air_style_selector_query_program_ensure`, `air_style_selector_query`,
 /// `air_style_selector_query_result_count`,
-/// `air_style_selector_query_result_ptr`).
+/// `air_style_selector_query_result_ptr`). With the default-off
+/// `values-parse` feature (M489): +11 (`air_style_value_abi_version`,
+/// `air_style_value_parse_length`, `air_style_value_parse_color`,
+/// `air_style_value_parse_filter`, `air_style_value_parse_transform`,
+/// `air_style_value_result_ptr`, `air_style_value_result_count`,
+/// `air_style_value_result_stride`, `air_style_value_text_ptr`,
+/// `air_style_value_text_len`, `air_style_value_error_code`).
 pub const ABI_FUNCTION_EXPORTS: [&'static str; ABI_FUNCTION_EXPORT_COUNT] =
     build_abi_function_exports::<ABI_FUNCTION_EXPORT_COUNT>();
 
@@ -157,6 +185,8 @@ pub const ABI_FUNCTION_EXPORTS: [&'static str; ABI_FUNCTION_EXPORT_COUNT] =
 /// gets its own session table and input scratch.
 pub fn init() {
     abi::touch_state();
+    #[cfg(feature = "values-parse")]
+    abi::values_touch_state();
     force_link();
 }
 
@@ -221,6 +251,23 @@ pub fn force_link() {
             abi::air_style_selector_query as *const () as usize,
             abi::air_style_selector_query_result_count as *const () as usize,
             abi::air_style_selector_query_result_ptr as *const () as usize,
+        ];
+        let _ = core::hint::black_box(extra);
+    }
+    #[cfg(feature = "values-parse")]
+    {
+        let extra: [usize; 11] = [
+            abi::air_style_value_abi_version as *const () as usize,
+            abi::air_style_value_parse_length as *const () as usize,
+            abi::air_style_value_parse_color as *const () as usize,
+            abi::air_style_value_parse_filter as *const () as usize,
+            abi::air_style_value_parse_transform as *const () as usize,
+            abi::air_style_value_result_ptr as *const () as usize,
+            abi::air_style_value_result_count as *const () as usize,
+            abi::air_style_value_result_stride as *const () as usize,
+            abi::air_style_value_text_ptr as *const () as usize,
+            abi::air_style_value_text_len as *const () as usize,
+            abi::air_style_value_error_code as *const () as usize,
         ];
         let _ = core::hint::black_box(extra);
     }

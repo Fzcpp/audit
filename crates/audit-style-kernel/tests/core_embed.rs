@@ -161,12 +161,28 @@ fn init_is_idempotent_and_preserves_abi_contract() {
             "air_style_selector_query_result_ptr",
         ]);
     }
+    if cfg!(feature = "values-parse") {
+        expected.extend([
+            "air_style_value_abi_version",
+            "air_style_value_parse_length",
+            "air_style_value_parse_color",
+            "air_style_value_parse_filter",
+            "air_style_value_parse_transform",
+            "air_style_value_result_ptr",
+            "air_style_value_result_count",
+            "air_style_value_result_stride",
+            "air_style_value_text_ptr",
+            "air_style_value_text_len",
+            "air_style_value_error_code",
+        ]);
+    }
     assert_eq!(ABI_FUNCTION_EXPORTS.as_slice(), expected.as_slice());
     assert_eq!(ABI_FUNCTION_EXPORTS.len(), 15
         + if cfg!(feature = "abi-v3") { 2 } else { 0 }
         + if cfg!(feature = "content-info") { 3 } else { 0 }
         + if cfg!(feature = "selector-parse") { 8 } else { 0 }
-        + if cfg!(feature = "selector-query") { 5 } else { 0 });
+        + if cfg!(feature = "selector-query") { 5 } else { 0 }
+        + if cfg!(feature = "values-parse") { 11 } else { 0 });
 
     for _ in 0..3 {
         core_embed::init();
@@ -454,6 +470,7 @@ fn crate_sources_have_no_mutable_static_globals() {
         ("side_tables.rs", include_str!("../src/side_tables.rs")),
         ("tree.rs", include_str!("../src/tree.rs")),
         ("values.rs", include_str!("../src/values.rs")),
+        ("values_parse.rs", include_str!("../src/values_parse.rs")),
     ];
     for (name, src) in sources {
         assert!(!src.contains(forbidden), "{name} must not declare a mutable static");
