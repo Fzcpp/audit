@@ -42,6 +42,16 @@ selector-query = ["selector-parse"]
 # byte-identical (26 `air_style_*` functions / 29 wasm exports with
 # `values-parse` alone).
 values-parse = []
+# M501: PARSE-1c inline CSSOM parse + shorthand expansion slice — adds the
+# 11 `air_style_inline_*` exports (abi_version, parse_css_text, set_property,
+# validate_longhand, is_dynamic, entry_count, entry_stride_u32, entry_ptr,
+# text_pool_ptr, text_pool_len, error_code) backed by `src/inline.rs` +
+# `src/inline_grammar.rs` (bounded C ABI port of `src/air-vnode/style.mjs`
+# inline parsing / SHORTHAND_LONGHANDS expansion and the
+# `src/air-vnode/style-grammar.mjs` longhand validators). Off by default so
+# the existing committed dists stay byte-identical (26 `air_style_*`
+# functions / 29 wasm exports with `inline-parse` alone).
+inline-parse = []
 
 [lib]
 name = "audit_style_kernel"

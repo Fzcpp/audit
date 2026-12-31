@@ -200,3 +200,12 @@ impl KernelSession {
 // default-profile source line layout stays byte-stable).
 #[cfg(feature = "values-parse")]
 pub mod values_parse;
+
+// M501 PARSE-1c: bounded inline CSSOM parse + shorthand expansion ABI over
+// `style.mjs` / `style-grammar.mjs` semantics behind the default-off
+// `inline-parse` feature (appended at end-of-file so the default-profile
+// source line layout stays byte-stable).
+#[cfg(feature = "inline-parse")]
+pub mod inline;
+#[cfg(feature = "inline-parse")]
+pub mod inline_grammar;
