@@ -97,6 +97,7 @@ import {
   SIDE_V2_STEPS_POSITION,
   SIDE_V2_UNIT,
   SIDE_V2_WORD_BREAK,
+  getClipShapeRefBoxMeta,
 } from '../air-contracts/style-side-tables-core.mjs';
 import { STYLE_V2_PAINT_WORD, getStyleRecordV2Interner } from '../air-style/style-record-v2-emit.mjs';
 import {
@@ -586,7 +587,13 @@ export function v2ClipPositionToken(axis) {
   return undefined;
 }
 
-export function clipPathFromV2Row(row) {
+export function clipPathFromV2Row(row, refBox) {
+  const withRefBox = (shape) => {
+    if (typeof refBox === 'string' && refBox.length > 0) {
+      try { shape.refBox = refBox; } catch (_clipRefBoxError) { /* frozen record */ }
+    }
+    return shape;
+  };
   try {
     if (!row || typeof row !== 'object') return undefined;
     const kind = V2_CLIP_KIND_NAME.get(row.kind >>> 0);
@@ -602,7 +609,7 @@ export function clipPathFromV2Row(row) {
       }
       const fillRuleCode = row.fillRule >>> 0;
       const fillRule = fillRuleCode === SIDE_V2_FILL_RULE.evenodd ? 'evenodd' : 'nonzero';
-      return { type: 'polygon', fillRule, points };
+      return withRefBox({ type: 'polygon', fillRule, points });
     }
     if (kind === 'inset') {
       const top = v2ClipLengthToken(row.insetTop);
@@ -625,7 +632,7 @@ export function clipPathFromV2Row(row) {
         }
         round = { horizontal, vertical };
       }
-      return { type: 'inset', top, right, bottom, left, round };
+      return withRefBox({ type: 'inset', top, right, bottom, left, round });
     }
     if (kind === 'circle' || kind === 'ellipse') {
       const positionX = v2ClipPositionToken(row.positionX);
@@ -634,12 +641,12 @@ export function clipPathFromV2Row(row) {
       if (kind === 'circle') {
         const radius = v2ClipRadiusToken(row.radius);
         if (!radius) return undefined;
-        return { type: 'circle', radius, position: { x: positionX, y: positionY } };
+        return withRefBox({ type: 'circle', radius, position: { x: positionX, y: positionY } });
       }
       const radiusX = v2ClipRadiusToken(row.radiusX);
       const radiusY = v2ClipRadiusToken(row.radiusY);
       if (!radiusX || !radiusY) return undefined;
-      return { type: 'ellipse', radiusX, radiusY, position: { x: positionX, y: positionY } };
+      return withRefBox({ type: 'ellipse', radiusX, radiusY, position: { x: positionX, y: positionY } });
     }
     return undefined;
   } catch (_clipDecodeError) {
@@ -1866,7 +1873,8 @@ export function normalizeStyleRecordV2Only(v2ctxInput) {
   const clipState = rows.clipShapes;
   let clipPath = null;
   if (clipState.id !== 0) {
-    const decoded = clipPathFromV2Row(clipState.row);
+    const clipRefBox = getClipShapeRefBoxMeta(tables, clipState.id);
+    const decoded = clipPathFromV2Row(clipState.row, clipRefBox);
     if (decoded === undefined) {
       throw new StyleRecordV2NormalizeError(
         'INVALID_CLIP_ROW',

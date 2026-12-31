@@ -215,6 +215,7 @@ import {
   addSideRowRuntime,
   buildStyleRecordV2WithSideRefs,
   createSideTables,
+  setClipShapeRefBoxMeta,
 } from '../air-contracts/style-side-tables-core.mjs';
 import {
   ALIGN,
@@ -2880,6 +2881,10 @@ export function buildStyleRecordV2FromComputed(bag, context) {
   if (boxPresent && computedBox.clipPath !== null && computedBox.clipPath !== undefined) {
     const clipRow = clipShapeRowFromPath(computedBox.clipPath, bag, ctx);
     refs.clipShapes = internSideRow(tables, 'clipShapes', clipRow);
+    const clipRefBox = computedBox.clipPath.refBox;
+    if (typeof clipRefBox === 'string' && clipRefBox.length > 0) {
+      setClipShapeRefBoxMeta(tables, refs.clipShapes, clipRefBox);
+    }
   }
 
   // filters / backdropFilters (words 112, 113)

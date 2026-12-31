@@ -623,6 +623,44 @@ export function createSideTables() {
   return tables;
 }
 
+// M502: CSS `clip-path` `<geometry-box>` keyword side channel for JS-side
+// clipShapes rows. The UST1 clipShapes row field set is frozen (refBoxX/Y/W/H
+// stay the stored fallback rect), so the explicit geometry-box keyword rides a
+// WeakMap keyed by the side-tables container + 1-based row id and is read back
+// by `clipPathFromV2Row` / render-plan refbox staging. Rows decoded from a
+// kernel or binary UST1 stream carry no entry (default CSS border-box).
+const CLIP_SHAPE_REFBOX_META = new WeakMap();
+const CLIP_SHAPE_REFBOX_KEYWORDS = new Set([
+  'border-box', 'padding-box', 'content-box', 'margin-box',
+  'fill-box', 'stroke-box', 'view-box',
+]);
+
+/** Attach the explicit geometry-box keyword to a clipShapes row id. */
+export function setClipShapeRefBoxMeta(tables, rowId, keyword) {
+  if (!tables || typeof tables !== 'object') return false;
+  if (!Number.isInteger(rowId) || rowId <= 0) return false;
+  if (typeof keyword !== 'string') return false;
+  const low = keyword.trim().toLowerCase();
+  if (!CLIP_SHAPE_REFBOX_KEYWORDS.has(low)) return false;
+  let byRow = CLIP_SHAPE_REFBOX_META.get(tables);
+  if (!byRow) {
+    byRow = new Map();
+    CLIP_SHAPE_REFBOX_META.set(tables, byRow);
+  }
+  byRow.set(rowId, low);
+  return true;
+}
+
+/** Read the geometry-box keyword attached to a clipShapes row id. */
+export function getClipShapeRefBoxMeta(tables, rowId) {
+  if (!tables || typeof tables !== 'object') return null;
+  if (!Number.isInteger(rowId) || rowId <= 0) return null;
+  const byRow = CLIP_SHAPE_REFBOX_META.get(tables);
+  if (!byRow) return null;
+  const value = byRow.get(rowId);
+  return typeof value === 'string' ? value : null;
+}
+
 /**
  * One shared canonical capture traversal for the exact key and the
  * fingerprint witness (M89 r2 rework for review r1 P2-2). Every object

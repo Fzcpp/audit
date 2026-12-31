@@ -2864,19 +2864,21 @@ function blendCodeForKeyword(keyword) {
 }
 
 // M502 GEOM-1: per-node clip reference-box staging (`air_render_set_clip_refbox`,
-// stride 16 u32). A node whose clipShapes ref (word 111) is non-zero and whose
-// clip shape carried an explicit CSS `<geometry-box>` keyword gets a row with
-// kind 1 border-box / 2 padding-box / 3 content-box plus the laid-out border box
-// and border/padding insets; `fill-box`/`stroke-box` are kernel-declined
-// (feature 4) and stay kind 0. Kind 0 keeps the UST1 clip row's stored refBox.
+// stride 16 u32). Every clipped element (clipShapes ref word 111 non-zero) gets
+// the CSS reference box for its geometry-box keyword resolved against its laid
+// out border box: the default (no keyword) and `border-box` map to kind 1,
+// `padding-box` to kind 2, `content-box` to kind 3; `margin-box` / `view-box`
+// follow the JS oracle fallback to the border box (kind 1). `fill-box` /
+// `stroke-box` are kernel-declined (feature 4) and stay kind 0 so the UST1 clip
+// row's stored refBox remains the fallback. Non-clipped node rows stay kind 0.
 const CLIP_REFBOX_STYLE_KEYWORD_TO_KIND = Object.freeze({
   'border-box': CLIP_REFBOX_KIND.BORDER_BOX,
   'padding-box': CLIP_REFBOX_KIND.PADDING_BOX,
   'content-box': CLIP_REFBOX_KIND.CONTENT_BOX,
+  'margin-box': CLIP_REFBOX_KIND.BORDER_BOX,
+  'view-box': CLIP_REFBOX_KIND.BORDER_BOX,
   'fill-box': CLIP_REFBOX_KIND.NONE,
   'stroke-box': CLIP_REFBOX_KIND.NONE,
-  'margin-box': CLIP_REFBOX_KIND.NONE,
-  'view-box': CLIP_REFBOX_KIND.NONE,
 });
 
 function clipRefBoxKeywordOf(rec) {
@@ -2896,10 +2898,11 @@ function clipRefBoxKeywordOf(rec) {
 function clipRefboxKindForRecord(rec) {
   if (!rec || rec.kind !== 0) return CLIP_REFBOX_KIND.NONE;
   if (!rec.stagedRow || (rec.stagedRow[111] >>> 0) === 0) return CLIP_REFBOX_KIND.NONE;
-  if (!rec.rect) return CLIP_REFBOX_KIND.NONE;
+  if (!rec.rect || !(rec.rect.w > 0) || !(rec.rect.h > 0)) return CLIP_REFBOX_KIND.NONE;
   const keyword = clipRefBoxKeywordOf(rec);
+  if (keyword === '') return CLIP_REFBOX_KIND.BORDER_BOX;
   const kind = CLIP_REFBOX_STYLE_KEYWORD_TO_KIND[keyword];
-  return kind === undefined ? CLIP_REFBOX_KIND.NONE : kind;
+  return kind === undefined ? CLIP_REFBOX_KIND.BORDER_BOX : kind;
 }
 
 function clipRefboxPlanForRecord(rec) {
