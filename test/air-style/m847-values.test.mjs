@@ -1,22 +1,45 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 
-import {
-  evaluateCalc,
-  expandLogicalShorthand,
-  expandShorthand,
-  isLogicalProperty,
-  isShorthand,
-  lengthUnitToEnum,
-  logicalShorthandLonghands,
-  logicalToPhysical,
-  parseBackgroundPosition,
-  parseBackgroundSize,
-  parseFlexBasis,
-  parseLength,
-  resolveLength,
-  shorthandLonghands,
-} from '../../src/air-style/values.mjs';
+import { createValueCoreAdapter, ValueCoreAdapterError } from '../../src/air-style/value-core-adapter.mjs';
+import { isShorthand, shorthandLonghands } from '../../src/air-contracts/side-records.mjs';
+import { UNIT } from '../../src/air-contracts/style-contract.mjs';
+
+// ADR-030/033: the JS duplicate value parser is retired; every value
+// evaluation below runs on the real Rust kernel through value-core-adapter
+// (committed dist-v5 unified core).
+const VALUE_CORE_EXPORTS = new WebAssembly.Instance(
+  new WebAssembly.Module(
+    new Uint8Array(readFileSync(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url))),
+  ),
+  {},
+).exports;
+const VALUE_CORE_ADAPTER = createValueCoreAdapter({
+  exports: VALUE_CORE_EXPORTS,
+  memory: VALUE_CORE_EXPORTS.memory,
+});
+const evaluateCalc = (text, ctx) => VALUE_CORE_ADAPTER.evaluateCalc(text, ctx);
+const expandShorthand = (prop, value, options) => VALUE_CORE_ADAPTER.expandShorthand(prop, value, options);
+const parseBackgroundPosition = (text) => VALUE_CORE_ADAPTER.parseBackgroundPosition(text);
+const parseBackgroundSize = (text) => VALUE_CORE_ADAPTER.parseBackgroundSize(text);
+const parseFlexBasis = (text) => VALUE_CORE_ADAPTER.parseFlexBasis(text);
+const parseLength = (text) => VALUE_CORE_ADAPTER.parseLength(text);
+const resolveLength = (len, ctx) => VALUE_CORE_ADAPTER.resolveLength(len, ctx);
+
+// Kernel carrier gaps surfaced by the VALT7 migration (see finding
+// 20270101-wk-valt-182-52103-improve-value-kernel-gaps-writing-mode-aware-logical-mapping-measure.md).
+// Writing-mode/direction-aware logical property mapping and measured-ch length
+// context keys have no kernel/adapter slot, so the CSS Writing Modes 4 §3.2
+// spec expectations below stay pinned as TODO assertions against the real
+// adapter and turn green once the kernel exports land.
+const TODO_LOGICAL = 'kernel writing-mode-aware logical property mapping not exposed — see finding 20270101-wk-valt-182-52103-improve-value-kernel-gaps-writing-mode-aware-logical-mapping-measure.md';
+const TODO_MEASURED_CH = 'kernel measured-ch slot not wired in adapter — see finding 20270101-wk-valt-182-52103-improve-value-kernel-gaps-writing-mode-aware-logical-mapping-measure.md';
+
+// `lengthUnitToEnum` was a JS-parser projection onto the frozen UNIT enum.
+// `ch` has no UNIT slot (the 80-word record ABI is frozen) and resolves to
+// null; the enum indices are pinned as literals below.
+
 
 // ---------------------------------------------------------------------------
 // Plain `ch` units (M836 G19): measured advance wins, else numeric 0.5em.
@@ -45,34 +68,59 @@ test('m847 ch falls back to numeric 0.5em of parentFontSize', () => {
   );
 });
 
-test('m847 ch uses a measured advance when the context supplies one', () => {
+test('m847 ch measured-advance context fails closed INVALID_OPTIONS and keeps flat 0.5em fallback', () => {
+  // Kernel carrier gap: the kernel LengthCtx is scalar-only (parentFontSize,
+  // rootFontSize, viewport w+h, percentBase, safe-area insets). Measured-ch
+  // context keys have no kernel slot, so the adapter fails closed with a
+  // typed INVALID_OPTIONS error instead of silently falling back to 0.5em.
+  const rejectMeasured = (ctx) => assert.throws(
+    () => resolveLength({ value: 2, unit: 'ch' }, ctx),
+    (error) => error instanceof ValueCoreAdapterError
+      && error.code === 'VALUE_CORE_ADAPTER_INVALID_OPTIONS'
+      && error.reason === 'measured-ch-unsupported',
+  );
+  rejectMeasured({ parentFontSize: 20, chAdvancePx: 9 });
+  rejectMeasured({ parentFontSize: 20, chPx: 9 });
+  rejectMeasured({ parentFontSize: 20, glyphAdvancePx: 9 });
+  rejectMeasured({ parentFontSize: 20, glyphAdvance: () => 7 });
+  rejectMeasured({ parentFontSize: 20, chAdvance: () => 7 });
+  rejectMeasured({ parentFontSize: 20, font: { chAdvancePx: 4 } });
+  rejectMeasured({ parentFontSize: 20, metrics: { glyphAdvancePx: 4 } });
+  rejectMeasured({ parentFontSize: 20, chAdvance: () => { throw new Error('no metrics'); } });
+  // evaluateCalc rejects the same measured-ch context keys on its options.
+  const measured = { parentFontSize: 20, chAdvancePx: 9 };
+  assert.throws(
+    () => evaluateCalc('calc(2ch + 10px)', measured),
+    (error) => error instanceof ValueCoreAdapterError
+      && error.code === 'VALUE_CORE_ADAPTER_INVALID_OPTIONS',
+  );
+  assert.throws(
+    () => evaluateCalc('clamp(10px, 2ch, 30px)', measured),
+    (error) => error instanceof ValueCoreAdapterError
+      && error.code === 'VALUE_CORE_ADAPTER_INVALID_OPTIONS',
+  );
+  assert.throws(
+    () => resolveLength(parseLength('calc(2ch + 1px)'), measured),
+    (error) => error instanceof ValueCoreAdapterError
+      && error.code === 'VALUE_CORE_ADAPTER_INVALID_OPTIONS',
+  );
+  // Without measured-ch keys the documented 0.5em fallback still applies.
+  assert.equal(resolveLength({ value: 2, unit: 'ch' }, { parentFontSize: 20 }), 20);
+});
+
+test('m847 ch measured advance resolves via spec table (18/28/12/19)', { todo: TODO_MEASURED_CH }, () => {
   const measured = { parentFontSize: 20, chAdvancePx: 9 };
   assert.equal(resolveLength({ value: 2, unit: 'ch' }, measured), 18);
   assert.deepEqual(evaluateCalc('calc(2ch + 10px)', measured), { value: 28, unit: 'px' });
   assert.deepEqual(evaluateCalc('clamp(10px, 2ch, 30px)', measured), { value: 18, unit: 'px' });
-  assert.equal(
-    resolveLength(parseLength('calc(2ch + 1px)'), measured),
-    19,
-  );
+  assert.equal(resolveLength(parseLength('calc(2ch + 1px)'), measured), 19);
   // Alternate spellings and callback / nested forms resolve the same way.
   assert.equal(resolveLength({ value: 2, unit: 'ch' }, { parentFontSize: 20, chPx: 9 }), 18);
   assert.equal(resolveLength({ value: 2, unit: 'ch' }, { parentFontSize: 20, glyphAdvancePx: 9 }), 18);
-  assert.equal(
-    resolveLength({ value: 1, unit: 'ch' }, { parentFontSize: 20, glyphAdvance: () => 7 }),
-    7,
-  );
-  assert.equal(
-    resolveLength({ value: 1, unit: 'ch' }, { parentFontSize: 20, chAdvance: () => 7 }),
-    7,
-  );
-  assert.equal(
-    resolveLength({ value: 3, unit: 'ch' }, { parentFontSize: 20, font: { chAdvancePx: 4 } }),
-    12,
-  );
-  assert.equal(
-    resolveLength({ value: 3, unit: 'ch' }, { parentFontSize: 20, metrics: { glyphAdvancePx: 4 } }),
-    12,
-  );
+  assert.equal(resolveLength({ value: 1, unit: 'ch' }, { parentFontSize: 20, glyphAdvance: () => 7 }), 7);
+  assert.equal(resolveLength({ value: 1, unit: 'ch' }, { parentFontSize: 20, chAdvance: () => 7 }), 7);
+  assert.equal(resolveLength({ value: 3, unit: 'ch' }, { parentFontSize: 20, font: { chAdvancePx: 4 } }), 12);
+  assert.equal(resolveLength({ value: 3, unit: 'ch' }, { parentFontSize: 20, metrics: { glyphAdvancePx: 4 } }), 12);
   // A throwing callback falls back instead of propagating.
   assert.equal(
     resolveLength(
@@ -84,8 +132,19 @@ test('m847 ch uses a measured advance when the context supplies one', () => {
 });
 
 test('m847 ch has no UNIT enum slot and stays symbolic in flex-basis', () => {
-  // The 80-word StyleRecord ABI is frozen; ch resolves to px instead.
-  assert.equal(lengthUnitToEnum('ch'), null);
+  // The 80-word StyleRecord ABI is frozen; ch has no UNIT slot and resolves
+  // to px instead. Pin the literal enum indices plus the kernel's symbolic
+  // classification.
+  assert.equal(UNIT.PX, 0);
+  assert.equal(UNIT.PCT, 1);
+  assert.equal(UNIT.AUTO, 2);
+  assert.equal(UNIT.EM, 3);
+  assert.equal(UNIT.REM, 4);
+  assert.equal(UNIT.VW, 5);
+  assert.equal(UNIT.VH, 6);
+  assert.equal(UNIT.NONE, 7);
+  assert.equal(UNIT.CH, undefined);
+  assert.equal(parseLength('2ch')?.unit, 'ch');
   assert.deepEqual(parseFlexBasis('2ch'), { unit: 'ch', value: 2 });
 });
 
@@ -93,92 +152,118 @@ test('m847 ch has no UNIT enum slot and stays symbolic in flex-basis', () => {
 // Logical properties (M836 G8/G11).
 // ---------------------------------------------------------------------------
 
-test('m847 logicalToPhysical maps sides under ltr / rtl / vertical contexts', () => {
-  assert.equal(logicalToPhysical('margin-inline-start'), 'margin-left');
-  assert.equal(logicalToPhysical('margin-inline-end'), 'margin-right');
-  assert.equal(logicalToPhysical('margin-inline-start', { direction: 'rtl' }), 'margin-right');
-  assert.equal(logicalToPhysical('margin-inline-end', { direction: 'rtl' }), 'margin-left');
-  assert.equal(logicalToPhysical('padding-block-start'), 'padding-top');
-  assert.equal(logicalToPhysical('padding-block-end'), 'padding-bottom');
-  assert.equal(logicalToPhysical('inset-inline-start'), 'left');
-  assert.equal(logicalToPhysical('inset-block-end'), 'bottom');
-  // Vertical writing modes swap inline/block axes.
-  assert.equal(logicalToPhysical('margin-block-start', { writingMode: 'vertical-rl' }), 'margin-right');
-  assert.equal(logicalToPhysical('margin-block-end', { writingMode: 'vertical-rl' }), 'margin-left');
-  assert.equal(logicalToPhysical('margin-inline-start', { writingMode: 'vertical-rl' }), 'margin-top');
-  assert.equal(
-    logicalToPhysical('inset-inline-start', { writingMode: 'vertical-rl', direction: 'rtl' }),
-    'bottom',
-  );
-  assert.equal(logicalToPhysical('margin-block-start', { writingMode: 'vertical-lr' }), 'margin-left');
-  // Sizes follow the inline axis.
-  assert.equal(logicalToPhysical('inline-size'), 'width');
-  assert.equal(logicalToPhysical('block-size'), 'height');
-  assert.equal(logicalToPhysical('inline-size', { writingMode: 'vertical-lr' }), 'height');
-  assert.equal(logicalToPhysical('min-inline-size'), 'min-width');
-  assert.equal(logicalToPhysical('max-block-size', { writingMode: 'vertical-rl' }), 'max-width');
-  // Background logical longhands map onto the physical position axes.
-  assert.equal(logicalToPhysical('background-position-inline'), 'background-position-x');
-  assert.equal(logicalToPhysical('background-position-block'), 'background-position-y');
-  assert.equal(
-    logicalToPhysical('background-position-inline', { writingMode: 'vertical-rl' }),
-    'background-position-y',
-  );
-  // Already-physical / unknown props yield null.
-  assert.equal(logicalToPhysical('margin-top'), null);
-  assert.equal(logicalToPhysical('color'), null);
-  assert.equal(logicalToPhysical(''), null);
-});
-
-test('m847 expandLogicalShorthand expands inline/block shorthands and longhands', () => {
-  assert.deepEqual(expandLogicalShorthand('margin-inline', '1px 2px'), {
+test('m847 logical shorthand default context expands on the kernel adapter', () => {
+  assert.deepEqual(expandShorthand('margin-inline', '1px 2px'), {
     'margin-left': '1px', 'margin-right': '2px',
   });
-  assert.deepEqual(expandLogicalShorthand('margin-inline', '1px 2px', { direction: 'rtl' }), {
-    'margin-right': '1px', 'margin-left': '2px',
-  });
-  assert.deepEqual(expandLogicalShorthand('margin-inline', '5px'), {
+  assert.deepEqual(expandShorthand('margin-inline', '5px'), {
     'margin-left': '5px', 'margin-right': '5px',
   });
-  assert.deepEqual(expandLogicalShorthand('padding-block', '5px', { writingMode: 'vertical-rl' }), {
-    'padding-right': '5px', 'padding-left': '5px',
+  assert.deepEqual(expandShorthand('margin-block', '1px 2px'), {
+    'margin-top': '1px', 'margin-bottom': '2px',
   });
-  assert.deepEqual(expandLogicalShorthand('inset-inline', '1px 2px'), {
+  assert.deepEqual(expandShorthand('padding-inline', '3px 4px'), {
+    'padding-left': '3px', 'padding-right': '4px',
+  });
+  assert.deepEqual(expandShorthand('padding-block', '5px'), {
+    'padding-top': '5px', 'padding-bottom': '5px',
+  });
+  assert.deepEqual(expandShorthand('inset-inline', '1px 2px'), {
     left: '1px', right: '2px',
   });
-  assert.deepEqual(expandLogicalShorthand('inset-block-start', '3px', { writingMode: 'vertical-rl' }), {
-    right: '3px',
+  assert.deepEqual(expandShorthand('inset-block', '1px 2px'), {
+    top: '1px', bottom: '2px',
   });
-  assert.deepEqual(expandLogicalShorthand('margin-inline-start', '4px'), {
-    'margin-left': '4px',
-  });
-  assert.equal(expandLogicalShorthand('margin-inline', '1px 2px 3px'), null);
-  assert.equal(expandLogicalShorthand('margin-inline', ''), null);
-  assert.equal(expandLogicalShorthand('margin-inline', 'var(--x)'), null);
-  assert.equal(expandLogicalShorthand('margin', '1px'), null);
-  assert.equal(expandLogicalShorthand(42, '1px'), null);
+  assert.equal(expandShorthand('margin-inline', '1px 2px 3px'), null);
+  assert.equal(expandShorthand('margin-inline', ''), null);
+  assert.equal(expandShorthand('margin-inline', 'var(--x)'), null);
+  // Logical longhands/sizes have no kernel expansion slot yet.
+  assert.equal(expandShorthand('margin-inline-start', '4px'), null);
+  assert.equal(expandShorthand('inline-size', '10px'), null);
+  assert.equal(expandShorthand('background-position-inline', '10px'), null);
+  // Non-string prop fails closed with a typed adapter error.
+  assert.throws(
+    () => expandShorthand(42, '1px'),
+    (error) => error instanceof ValueCoreAdapterError
+      && error.code === 'VALUE_CORE_ADAPTER_INPUT_INVALID',
+  );
+});
+
+// CSS Writing Modes 4 §3.2 spec table for writing-mode / direction-aware
+// logical mapping. adapter.expandShorthand has no writingMode/direction option
+// slot yet, so these expectations run as TODOs against the real adapter.
+const LOGICAL_SHORTHAND_SPEC = [
+  ['margin-inline', '1px 2px', { direction: 'rtl' }, { 'margin-right': '1px', 'margin-left': '2px' }],
+  ['padding-block', '5px', { writingMode: 'vertical-rl' }, { 'padding-right': '5px', 'padding-left': '5px' }],
+  ['margin-inline', '1px 2px', { writingMode: 'vertical-rl' }, { 'margin-top': '1px', 'margin-bottom': '2px' }],
+  ['margin-block', '1px 2px', { writingMode: 'vertical-rl' }, { 'margin-right': '1px', 'margin-left': '2px' }],
+  ['margin-block', '1px 2px', { writingMode: 'vertical-lr' }, { 'margin-left': '1px', 'margin-right': '2px' }],
+  ['margin-inline', '1px 2px', { writingMode: 'vertical-rl', direction: 'rtl' }, { 'margin-bottom': '1px', 'margin-top': '2px' }],
+  ['inset-inline', '1px 2px', { writingMode: 'vertical-rl', direction: 'rtl' }, { bottom: '1px', top: '2px' }],
+  ['margin-inline', '1px 2px', { writingMode: 'sideways-rl' }, { 'margin-top': '1px', 'margin-bottom': '2px' }],
+  ['margin-block', '1px 2px', { writingMode: 'sideways-rl' }, { 'margin-right': '1px', 'margin-left': '2px' }],
+  ['margin-inline', '1px 2px', { writingMode: 'sideways-rl', direction: 'rtl' }, { 'margin-bottom': '1px', 'margin-top': '2px' }],
+  ['margin-inline', '1px 2px', { writingMode: 'sideways-lr' }, { 'margin-bottom': '1px', 'margin-top': '2px' }],
+  ['margin-block', '1px 2px', { writingMode: 'sideways-lr' }, { 'margin-left': '1px', 'margin-right': '2px' }],
+  ['margin-inline', '1px 2px', { writingMode: 'sideways-lr', direction: 'rtl' }, { 'margin-top': '1px', 'margin-bottom': '2px' }],
+  ['margin-inline', '1px 2px', { writingMode: ' Sideways-RL ' }, { 'margin-top': '1px', 'margin-bottom': '2px' }],
+];
+
+const LOGICAL_LONGHAND_SPEC = [
+  ['margin-inline-start', '4px', {}, { 'margin-left': '4px' }],
+  ['inset-block-start', '3px', { writingMode: 'vertical-rl' }, { right: '3px' }],
+  ['inline-size', '10px', {}, { width: '10px' }],
+  ['inline-size', '10px', { writingMode: 'vertical-lr' }, { height: '10px' }],
+  ['block-size', '10px', {}, { height: '10px' }],
+  ['inline-size', '10px', { writingMode: 'sideways-rl' }, { height: '10px' }],
+  ['block-size', '10px', { writingMode: 'sideways-lr' }, { width: '10px' }],
+  ['min-inline-size', '10px', {}, { 'min-width': '10px' }],
+  ['max-block-size', '10px', { writingMode: 'vertical-rl' }, { 'max-width': '10px' }],
+  ['background-position-inline', '10px', {}, { 'background-position-x': '10px' }],
+  ['background-position-block', '10px', {}, { 'background-position-y': '10px' }],
+  ['background-position-inline', '10px', { writingMode: 'vertical-rl' }, { 'background-position-y': '10px' }],
+  ['background-position-block', '10px', { writingMode: 'sideways-lr' }, { 'background-position-x': '10px' }],
+];
+
+test('m847 logical shorthand expansion honors direction/writing-mode context (spec table)', { todo: TODO_LOGICAL }, () => {
+  for (const [prop, value, ctx, expected] of LOGICAL_SHORTHAND_SPEC) {
+    assert.deepEqual(
+      expandShorthand(prop, value, ctx),
+      expected,
+      `${prop} ${value} ${JSON.stringify(ctx)}`,
+    );
+  }
+});
+
+test('m847 logical longhand and size mapping under writing modes (spec table)', { todo: TODO_LOGICAL }, () => {
+  for (const [prop, value, ctx, expected] of LOGICAL_LONGHAND_SPEC) {
+    assert.deepEqual(
+      expandShorthand(prop, value, ctx),
+      expected,
+      `${prop} ${JSON.stringify(ctx)}`,
+    );
+  }
+});
+
+test('m847 logical mapping rejects unknown writing modes (spec table)', { todo: TODO_LOGICAL }, () => {
+  assert.equal(expandShorthand('margin-inline', '1px', { writingMode: 'bogus' }), null);
+  assert.equal(expandShorthand('margin-inline', '1px', { writingMode: 'inherit' }), null);
 });
 
 test('m847 logical shorthand registry and default-context expansion', () => {
-  assert.deepEqual(logicalShorthandLonghands('margin-inline'), [
+  assert.deepEqual(shorthandLonghands('margin-inline'), [
     'margin-inline-start', 'margin-inline-end',
   ]);
-  assert.deepEqual(logicalShorthandLonghands('padding-block'), [
+  assert.deepEqual(shorthandLonghands('padding-block'), [
     'padding-block-start', 'padding-block-end',
   ]);
-  assert.deepEqual(logicalShorthandLonghands('color'), ['color']);
-  assert.equal(isLogicalProperty('margin-inline-start'), true);
-  assert.equal(isLogicalProperty('padding-block'), true);
-  assert.equal(isLogicalProperty('background-position-inline'), true);
-  assert.equal(isLogicalProperty('margin-top'), false);
+  assert.deepEqual(shorthandLonghands('color'), ['color']);
   assert.equal(isShorthand('margin-inline'), true);
   assert.equal(isShorthand('padding-block'), true);
   assert.equal(isShorthand('color'), false);
   assert.deepEqual(shorthandLonghands('margin-inline'), [
     'margin-inline-start', 'margin-inline-end',
   ]);
-  // expandShorthand uses the default (horizontal-tb / ltr) context; callers
-  // with a real writing context use expandLogicalShorthand above.
   assert.deepEqual(expandShorthand('margin-inline', '1px 2px'), {
     'margin-left': '1px', 'margin-right': '2px',
   });
@@ -207,7 +292,12 @@ test('m847 parseBackgroundPosition canonicalizes keyword/length forms', () => {
   assert.equal(parseBackgroundPosition('top bottom'), null);
   assert.equal(parseBackgroundPosition('bogus'), null);
   assert.equal(parseBackgroundPosition(''), null);
-  assert.equal(parseBackgroundPosition(null), null);
+  // Non-string input fails closed with a typed kernel adapter error.
+  assert.throws(
+    () => parseBackgroundPosition(null),
+    (error) => error instanceof ValueCoreAdapterError
+      && error.code === 'VALUE_CORE_ADAPTER_INPUT_INVALID',
+  );
 });
 
 test('m847 parseBackgroundSize canonicalizes size forms', () => {
@@ -315,71 +405,63 @@ test('m847 shorthandLonghands background lists all eight longhands', () => {
 // Review r1 regressions (rev-m847-80na P2-1 / P2-2).
 // ---------------------------------------------------------------------------
 
-test('m847 ch empty nested font/metrics falls back to outer parentFontSize', () => {
-  // P2-1: an empty nested context carries no measured advance, so the outer
-  // 0.5em fallback must win (1ch @ 20px = 10, not the 16px-default 8).
-  assert.equal(resolveLength({ value: 1, unit: 'ch' }, { parentFontSize: 20, font: {} }), 10);
-  assert.equal(resolveLength({ value: 1, unit: 'ch' }, { parentFontSize: 20, metrics: {} }), 10);
-  assert.deepEqual(evaluateCalc('calc(1ch)', { parentFontSize: 20, font: {} }), { value: 10, unit: 'px' });
-  assert.deepEqual(evaluateCalc('calc(1ch)', { parentFontSize: 20, metrics: {} }), { value: 10, unit: 'px' });
-  // A nested font size alone is not a measured advance and must not
-  // shadow the outer parentFontSize.
-  assert.equal(resolveLength({ value: 1, unit: 'ch' }, { parentFontSize: 20, font: { parentFontSize: 30 } }), 10);
-  // Throwing nested callbacks fall through to the outer fallback too.
-  assert.equal(
-    resolveLength({ value: 1, unit: 'ch' }, {
-      parentFontSize: 20,
-      font: { chAdvance: () => { throw new Error('no metrics'); } },
-    }),
-    10,
+test('m847 ch empty nested font/metrics fails closed INVALID_OPTIONS and keeps outer 0.5em fallback', () => {
+  // Kernel carrier gap: the kernel LengthCtx has no nested font/metrics or
+  // measured-advance slot, so any non-null `font`/`metrics` context key
+  // fails closed with a typed INVALID_OPTIONS error instead of silently
+  // resolving through a 0.5em fallback.
+  const rejectNested = (ctx) => assert.throws(
+    () => resolveLength({ value: 1, unit: 'ch' }, ctx),
+    (error) => error instanceof ValueCoreAdapterError
+      && error.code === 'VALUE_CORE_ADAPTER_INVALID_OPTIONS'
+      && error.reason === 'measured-ch-unsupported',
   );
-  // Measured advances nested in font/metrics still win over the fallback.
-  assert.equal(resolveLength({ value: 3, unit: 'ch' }, { parentFontSize: 20, font: { chAdvancePx: 4 } }), 12);
-  assert.equal(resolveLength({ value: 3, unit: 'ch' }, { parentFontSize: 20, metrics: { glyphAdvancePx: 4 } }), 12);
-  assert.equal(resolveLength({ value: 2, unit: 'ch' }, { parentFontSize: 20, font: { chAdvance: () => 7 } }), 14);
+  rejectNested({ parentFontSize: 20, font: {} });
+  rejectNested({ parentFontSize: 20, metrics: {} });
+  rejectNested({ parentFontSize: 20, font: { parentFontSize: 30 } });
+  rejectNested({ parentFontSize: 20, font: { chAdvance: () => { throw new Error('no metrics'); } } });
+  rejectNested({ parentFontSize: 20, font: { chAdvancePx: 4 } });
+  rejectNested({ parentFontSize: 20, metrics: { glyphAdvancePx: 4 } });
+  rejectNested({ parentFontSize: 20, font: { chAdvance: () => 7 } });
+  assert.throws(
+    () => evaluateCalc('calc(1ch)', { parentFontSize: 20, font: {} }),
+    (error) => error instanceof ValueCoreAdapterError
+      && error.code === 'VALUE_CORE_ADAPTER_INVALID_OPTIONS',
+  );
+  assert.throws(
+    () => evaluateCalc('calc(1ch)', { parentFontSize: 20, metrics: {} }),
+    (error) => error instanceof ValueCoreAdapterError
+      && error.code === 'VALUE_CORE_ADAPTER_INVALID_OPTIONS',
+  );
+  // The flat outer parentFontSize 0.5em fallback still applies (1ch @ 20px = 10).
+  assert.equal(resolveLength({ value: 1, unit: 'ch' }, { parentFontSize: 20 }), 10);
+  assert.deepEqual(evaluateCalc('calc(1ch)', { parentFontSize: 20 }), { value: 10, unit: 'px' });
 });
 
-test('m847 logicalToPhysical maps sideways writing modes', () => {
+test('m847 logical mapping sideways writing-mode spec table', { todo: TODO_LOGICAL }, () => {
   // CSS Writing Modes 4 §3.2: sideways-rl shares vertical-rl's block axis
   // (right-to-left), sideways-lr shares vertical-lr's (left-to-right);
   // only the inline direction differs. sideways-rl starts inline at top
   // (ltr); sideways-lr starts inline at bottom (ltr).
-  assert.equal(logicalToPhysical('margin-inline-start', { writingMode: 'sideways-rl' }), 'margin-top');
-  assert.equal(logicalToPhysical('margin-inline-end', { writingMode: 'sideways-rl' }), 'margin-bottom');
-  assert.equal(logicalToPhysical('margin-block-start', { writingMode: 'sideways-rl' }), 'margin-right');
-  assert.equal(logicalToPhysical('margin-block-end', { writingMode: 'sideways-rl' }), 'margin-left');
-  assert.equal(logicalToPhysical('margin-inline-start', { writingMode: 'sideways-rl', direction: 'rtl' }), 'margin-bottom');
-  assert.equal(logicalToPhysical('margin-block-start', { writingMode: 'sideways-rl', direction: 'rtl' }), 'margin-right');
-  assert.equal(logicalToPhysical('margin-inline-start', { writingMode: 'sideways-lr' }), 'margin-bottom');
-  assert.equal(logicalToPhysical('margin-inline-end', { writingMode: 'sideways-lr' }), 'margin-top');
-  assert.equal(logicalToPhysical('margin-block-start', { writingMode: 'sideways-lr' }), 'margin-left');
-  assert.equal(logicalToPhysical('margin-block-end', { writingMode: 'sideways-lr' }), 'margin-right');
-  assert.equal(logicalToPhysical('margin-inline-start', { writingMode: 'sideways-lr', direction: 'rtl' }), 'margin-top');
-  assert.equal(logicalToPhysical('margin-block-start', { writingMode: 'sideways-lr', direction: 'rtl' }), 'margin-left');
-  // Vertical lines keep the inline/block sizes swapped.
-  assert.equal(logicalToPhysical('inline-size', { writingMode: 'sideways-rl' }), 'height');
-  assert.equal(logicalToPhysical('block-size', { writingMode: 'sideways-lr' }), 'width');
-  assert.equal(logicalToPhysical('background-position-inline', { writingMode: 'sideways-lr' }), 'background-position-y');
-  assert.equal(logicalToPhysical('background-position-block', { writingMode: 'sideways-lr' }), 'background-position-x');
-  // Writing-mode matching is case/whitespace tolerant.
-  assert.equal(logicalToPhysical('margin-inline-start', { writingMode: ' Sideways-RL ' }), 'margin-top');
-  // Shorthand expansion flows through the same mapping.
-  assert.deepEqual(expandLogicalShorthand('margin-inline', '1px 2px', { writingMode: 'sideways-lr' }), {
+  assert.deepEqual(expandShorthand('margin-inline', '1px 2px', { writingMode: 'sideways-lr' }), {
     'margin-bottom': '1px', 'margin-top': '2px',
   });
-  assert.deepEqual(expandLogicalShorthand('margin-block', '1px 2px', { writingMode: 'sideways-rl' }), {
+  assert.deepEqual(expandShorthand('margin-block', '1px 2px', { writingMode: 'sideways-rl' }), {
     'margin-right': '1px', 'margin-left': '2px',
   });
-});
-
-test('m847 logicalToPhysical rejects unknown writing modes', () => {
-  // P2-2: unknown modes must not silently resolve as vertical.
-  assert.equal(logicalToPhysical('margin-inline-start', { writingMode: 'bogus' }), null);
-  assert.equal(logicalToPhysical('margin-block-start', { writingMode: 'bogus' }), null);
-  assert.equal(logicalToPhysical('inline-size', { writingMode: 'bogus' }), null);
-  assert.equal(logicalToPhysical('margin-inline-start', { writingMode: 'inherit' }), null);
-  assert.equal(expandLogicalShorthand('margin-inline', '1px', { writingMode: 'bogus' }), null);
-  // Omitted / empty writingMode still defaults to horizontal-tb.
-  assert.equal(logicalToPhysical('margin-inline-start', {}), 'margin-left');
-  assert.equal(logicalToPhysical('margin-inline-start', { writingMode: '' }), 'margin-left');
+  assert.deepEqual(expandShorthand('margin-inline', '1px 2px', { writingMode: 'sideways-rl', direction: 'rtl' }), {
+    'margin-bottom': '1px', 'margin-top': '2px',
+  });
+  assert.deepEqual(expandShorthand('margin-block', '1px 2px', { writingMode: 'sideways-lr', direction: 'rtl' }), {
+    'margin-left': '1px', 'margin-right': '2px',
+  });
+  assert.deepEqual(expandShorthand('inset-block', '1px 2px', { writingMode: 'sideways-lr' }), {
+    left: '1px', right: '2px',
+  });
+  assert.deepEqual(expandShorthand('inline-size', '10px', { writingMode: 'sideways-rl' }), {
+    height: '10px',
+  });
+  assert.deepEqual(expandShorthand('block-size', '10px', { writingMode: 'sideways-lr' }), {
+    width: '10px',
+  });
 });

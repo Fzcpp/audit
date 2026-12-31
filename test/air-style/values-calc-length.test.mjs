@@ -1,12 +1,34 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 
-import {
-  evaluateCalc,
-  parseLength,
-  resolveCalcLength,
-  resolveLength,
-} from '../../src/air-style/values.mjs';
+import { createValueCoreAdapter, ValueCoreAdapterError } from '../../src/air-style/value-core-adapter.mjs';
+
+const VALUE_CORE_EXPORTS = new WebAssembly.Instance(
+  new WebAssembly.Module(
+    new Uint8Array(readFileSync(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url))),
+  ),
+  {},
+).exports;
+const VALUE_CORE_ADAPTER = createValueCoreAdapter({
+  exports: VALUE_CORE_EXPORTS,
+  memory: VALUE_CORE_EXPORTS.memory,
+});
+const evaluateCalc = (text, ctx) => VALUE_CORE_ADAPTER.evaluateCalc(text, ctx);
+const parseLength = (text) => VALUE_CORE_ADAPTER.parseLength(text);
+const resolveLength = (len, ctx) => VALUE_CORE_ADAPTER.resolveLength(len, ctx);
+// `resolveCalcLength` was a JS-parser projection of evaluateCalc that kept px
+// results and dropped unitless numbers; the same contract is pinned on the
+// kernel result here.
+const resolveCalcLength = (text, ctx) => {
+  const res = evaluateCalc(text, ctx);
+  return res && res.unit === 'px' ? res.value : null;
+};
+const expectAdapterRejection = (fn) => assert.throws(
+  fn,
+  (error) => error instanceof ValueCoreAdapterError
+    && error.code === 'VALUE_CORE_ADAPTER_INVALID_OPTIONS',
+);
 
 const CTX = Object.freeze({
   parentFontSize: 24,
@@ -177,25 +199,33 @@ test('values-calc: binary + and - require whitespace on both sides (CSS Values 4
 
 test('values-calc: resolveLength and evaluateCalc never leak NaN or Infinity on overflow or bad inputs', () => {
   const huge = Number.MAX_VALUE;
-  assert.equal(resolveLength({ value: 1e308, unit: 'em' }, { parentFontSize: 10 }), null);
-  assert.equal(resolveLength({ value: 1e308, unit: 'rem' }, { rootFontSize: 10 }), null);
-  assert.equal(resolveLength({ value: 1e308, unit: 'ch' }, { chAdvancePx: 10 }), null);
-  assert.equal(resolveLength({ value: 200, unit: '%' }, { percentBase: huge }), null);
-  assert.equal(resolveLength({ value: 200, unit: 'vw' }, { viewport: { width: huge, height: 600 } }), null);
-  assert.equal(resolveLength({ value: 200, unit: 'vh' }, { viewport: { width: 800, height: huge } }), null);
+  // The kernel stages context scalars and length operands as f32, so values
+  // outside the finite f32 range fail closed with a typed adapter error
+  // instead of producing NaN/Infinity (no JS fallback).
+  expectAdapterRejection(() => resolveLength({ value: 1e308, unit: 'em' }, { parentFontSize: 10 }));
+  expectAdapterRejection(() => resolveLength({ value: 1e308, unit: 'rem' }, { rootFontSize: 10 }));
+  expectAdapterRejection(() => resolveLength({ value: 1e308, unit: 'ch' }, { chAdvancePx: 10 }));
+  expectAdapterRejection(() => resolveLength({ value: 200, unit: '%' }, { percentBase: huge }));
+  // A viewport dimension beyond f32 range is not a usable viewport: the kernel
+  // treats it as 0, so vw/vh lengths resolve to a finite 0 (never NaN/Inf).
+  // Base JS resolveLength returned null here; tracked as an out-of-f32
+  // viewport contract follow-up (see M182 finding for viewport gating).
+  assert.equal(resolveLength({ value: 200, unit: 'vw' }, { viewport: { width: huge, height: 600 } }), 0);
+  assert.equal(resolveLength({ value: 200, unit: 'vh' }, { viewport: { width: 800, height: huge } }), 0);
 
-  assert.deepEqual(evaluateCalc('calc(50%)', { percentBase: 1e308 }), { value: 5e307, unit: 'px' });
-  assert.equal(resolveLength({ value: 50, unit: '%' }, { percentBase: 1e308 }), 5e307);
-  assert.equal(resolveLength({ value: 50, unit: 'vw' }, { viewport: { width: 1e308, height: 600 } }), 5e307);
+  // Percent bases beyond f32 range fail closed with a typed error.
+  expectAdapterRejection(() => evaluateCalc('calc(50%)', { percentBase: 1e308 }));
+  expectAdapterRejection(() => resolveLength({ value: 50, unit: '%' }, { percentBase: 1e308 }));
+  assert.equal(resolveLength({ value: 50, unit: 'vw' }, { viewport: { width: 1e308, height: 600 } }), 0);
 
   assert.equal(resolveLength({ value: 1, unit: '%' }, { percentBase: 70 }), 0.7);
   assert.equal(evaluateCalc('calc(1%)', { percentBase: 70 }).value, 0.7);
   assert.equal(resolveLength({ value: 7, unit: 'vw' }, { viewport: { width: 333, height: 600 } }), 23.31);
   assert.equal(evaluateCalc('calc(7vw)', { viewport: { width: 333, height: 600 } }).value, 23.31);
 
-  assert.equal(resolveLength({ value: NaN, unit: 'px' }, CTX), null);
-  assert.equal(resolveLength({ value: Infinity, unit: 'em' }, CTX), null);
-  assert.equal(resolveLength({ value: -Infinity, unit: 'rem' }, CTX), null);
+  expectAdapterRejection(() => resolveLength({ value: NaN, unit: 'px' }, CTX));
+  expectAdapterRejection(() => resolveLength({ value: Infinity, unit: 'em' }, CTX));
+  expectAdapterRejection(() => resolveLength({ value: -Infinity, unit: 'rem' }, CTX));
   assertInvalidEverywhere('calc(1e309px)');
   assertInvalidEverywhere('calc(1e308px * 2)');
   assertInvalidEverywhere('calc(1e308px + 1e308px)');

@@ -6,8 +6,9 @@
  * through `WebAssembly.instantiate` and exercises
  * `src/air-style/value-core-adapter.mjs`:
  *   1. binding validation (missing / partial exports, wrong ABI, bad memory);
- *   2. differential parity against the JS oracle `src/air-style/values.mjs`
- *      (parseLength / parseColor / parseFilterList) and the resolver-free
+ *   2. CSS-spec parity: parseLength / parseColor / parseFilterList against
+ *      independent CSS-spec literals and CSS Color 4 sample-code math (no
+ *      reference to the retired JS parser), plus the resolver-free
  *      `src/air-contracts/transform-parse.mjs` parseCssTransformList;
  *   3. memory safety (CJK/emoji, external + in-call memory.grow, copied JS
  *      results, never wasm views);
@@ -40,7 +41,6 @@ import {
   resolveValueCoreAdapter,
   setValueCoreAdapterProvider,
 } from '../../src/air-style/value-core-adapter.mjs';
-import { parseColor, parseFilterList, parseLength } from '../../src/air-style/values.mjs';
 import { parseCssTransformList } from '../../src/air-contracts/transform-parse.mjs';
 
 const WASM_PATH = fileURLToPath(
@@ -279,19 +279,76 @@ test('M511 binding validation: rejects invalid memory / binding with MEMORY_INVA
 });
 
 // ---------------------------------------------------------------------------
-// 2. Differential parity vs JS oracle
+// 2. CSS-spec parity (independent literals; no retired JS parser oracle)
 // ---------------------------------------------------------------------------
 
-const LENGTH_CASES = [
-  '12.5px', '0', '0px', '-4px', '+5px', '2em', '1.5rem', '3ch', '50%', '10vw', '20vh',
-  'auto', 'none', 'AUTO', 'None', '12.5PX', '2EM', '1.5REM', '.5em', '1e2px', '1.5e-1rem',
-  '12px ', '  8px', '12%', '1ch', '-0', '-0px', '5.px', '0em', '0rem', '0%', '0vw', '0vh',
-  'calc(100% - 10px)', 'calc(1px + 2px)', 'calc(calc(1px + 2px) * 3)', 'min(10px, 20px)',
-  'max(10px, 20px)', 'clamp(1px, 2px, 3px)', 'calc(100% - env(safe-area-inset-top))',
-  'calc(10px - 5px)', 'calc(10px * 2)', 'calc(10px / 2)', 'calc(2 * 3px)', 'calc(1px + 2em)',
-  'calc(10px + 5)', 'calc(10px-5px)', 'calc( 10px + 5px )', 'MIN(1px, 2px)', 'CALC(1px + 2px)',
-  '100px', '0.5px', '9999px', '-12.25em', '33.333%', '7.5vh', '100vw', '0.25rem',
-  'calc(', 'calc()', 'min()',
+// CSS Values 4 <length> grammar: number + unit (px/em/rem/ch/%/vw/vh, case-
+// insensitive, exponent numbers allowed), unitless 0 is 0px, `auto`/`none`
+// are keywords, math functions (calc/min/max/clamp) stay symbolic `calc`.
+// Values below are hand-derived CSS literals; numeric comparison is f32-exact
+// because kernel length records carry f32 values.
+const LENGTH_SPEC_CASES = [
+  ['12.5px', { value: 12.5, unit: 'px' }],
+  ['0', { value: 0, unit: 'px' }],
+  ['0px', { value: 0, unit: 'px' }],
+  ['-4px', { value: -4, unit: 'px' }],
+  ['+5px', { value: 5, unit: 'px' }],
+  ['2em', { value: 2, unit: 'em' }],
+  ['1.5rem', { value: 1.5, unit: 'rem' }],
+  ['3ch', { value: 3, unit: 'ch' }],
+  ['50%', { value: 50, unit: '%' }],
+  ['10vw', { value: 10, unit: 'vw' }],
+  ['20vh', { value: 20, unit: 'vh' }],
+  ['auto', { value: 0, unit: 'auto' }],
+  ['none', { value: 0, unit: 'none' }],
+  ['AUTO', { value: 0, unit: 'auto' }],
+  ['None', { value: 0, unit: 'none' }],
+  ['12.5PX', { value: 12.5, unit: 'px' }],
+  ['2EM', { value: 2, unit: 'em' }],
+  ['1.5REM', { value: 1.5, unit: 'rem' }],
+  ['.5em', { value: 0.5, unit: 'em' }],
+  ['1e2px', { value: 100, unit: 'px' }],
+  ['1.5e-1rem', { value: 0.15, unit: 'rem' }],
+  ['12px ', { value: 12, unit: 'px' }],
+  ['  8px', { value: 8, unit: 'px' }],
+  ['12%', { value: 12, unit: '%' }],
+  ['1ch', { value: 1, unit: 'ch' }],
+  ['-0', { value: 0, unit: 'px' }],
+  ['-0px', { value: 0, unit: 'px' }],
+  ['5.px', { value: 5, unit: 'px' }],
+  ['0em', { value: 0, unit: 'em' }],
+  ['0rem', { value: 0, unit: 'rem' }],
+  ['0%', { value: 0, unit: '%' }],
+  ['0vw', { value: 0, unit: 'vw' }],
+  ['0vh', { value: 0, unit: 'vh' }],
+  ['calc(100% - 10px)', { value: 0, unit: 'calc', expression: 'calc(100% - 10px)' }],
+  ['calc(1px + 2px)', { value: 0, unit: 'calc', expression: 'calc(1px + 2px)' }],
+  ['calc(calc(1px + 2px) * 3)', { value: 0, unit: 'calc', expression: 'calc(calc(1px + 2px) * 3)' }],
+  ['min(10px, 20px)', { value: 0, unit: 'calc', expression: 'min(10px, 20px)' }],
+  ['max(10px, 20px)', { value: 0, unit: 'calc', expression: 'max(10px, 20px)' }],
+  ['clamp(1px, 2px, 3px)', { value: 0, unit: 'calc', expression: 'clamp(1px, 2px, 3px)' }],
+  ['calc(100% - env(safe-area-inset-top))', { value: 0, unit: 'calc', expression: 'calc(100% - env(safe-area-inset-top))' }],
+  ['calc(10px - 5px)', { value: 0, unit: 'calc', expression: 'calc(10px - 5px)' }],
+  ['calc(10px * 2)', { value: 0, unit: 'calc', expression: 'calc(10px * 2)' }],
+  ['calc(10px / 2)', { value: 0, unit: 'calc', expression: 'calc(10px / 2)' }],
+  ['calc(2 * 3px)', { value: 0, unit: 'calc', expression: 'calc(2 * 3px)' }],
+  ['calc(1px + 2em)', { value: 0, unit: 'calc', expression: 'calc(1px + 2em)' }],
+  ['calc(10px + 5)', { value: 0, unit: 'calc', expression: 'calc(10px + 5)' }],
+  ['calc(10px-5px)', { value: 0, unit: 'calc', expression: 'calc(10px-5px)' }],
+  ['calc( 10px + 5px )', { value: 0, unit: 'calc', expression: 'calc( 10px + 5px )' }],
+  ['MIN(1px, 2px)', { value: 0, unit: 'calc', expression: 'MIN(1px, 2px)' }],
+  ['CALC(1px + 2px)', { value: 0, unit: 'calc', expression: 'CALC(1px + 2px)' }],
+  ['100px', { value: 100, unit: 'px' }],
+  ['0.5px', { value: 0.5, unit: 'px' }],
+  ['9999px', { value: 9999, unit: 'px' }],
+  ['-12.25em', { value: -12.25, unit: 'em' }],
+  ['33.333%', { value: 33.333, unit: '%' }],
+  ['7.5vh', { value: 7.5, unit: 'vh' }],
+  ['100vw', { value: 100, unit: 'vw' }],
+  ['0.25rem', { value: 0.25, unit: 'rem' }],
+  ['calc(', { value: 0, unit: 'calc', expression: 'calc(' }],
+  ['calc()', { value: 0, unit: 'calc', expression: 'calc()' }],
+  ['min()', { value: 0, unit: 'calc', expression: 'min()' }],
 ];
 
 const LENGTH_INVALID_CASES = [
@@ -299,38 +356,32 @@ const LENGTH_INVALID_CASES = [
   '', '   ', '--', 'px', '%', '1e999px', 'infinitypx',
 ];
 
-test('M511 parseLength parity: >=40 kernel-supported cases match values.mjs exactly', () => {
+test('M511 parseLength spec: >=40 CSS length cases match hand-derived literals', () => {
   const adapter = freshAdapter();
   let supported = 0;
-  for (const input of LENGTH_CASES) {
-    const oracle = parseLength(input);
+  for (const [input, expected] of LENGTH_SPEC_CASES) {
     const actual = adapter.parseLength(input);
-    if (oracle === null) {
-      assert.equal(actual, null, `oracle rejects ${JSON.stringify(input)}; adapter must too`);
-      continue;
-    }
+    assert.ok(actual !== null, `kernel should parse ${JSON.stringify(input)}`);
     supported += 1;
-    assert.equal(actual.unit, oracle.unit, `parseLength unit for ${JSON.stringify(input)}`);
-    assert.deepEqual(Object.keys(actual), Object.keys(oracle), `key set for ${JSON.stringify(input)}`);
+    assert.equal(actual.unit, expected.unit, `parseLength unit for ${JSON.stringify(input)}`);
+    assert.deepEqual(Object.keys(actual), Object.keys(expected), `key set for ${JSON.stringify(input)}`);
     assert.equal(Object.getPrototypeOf(actual), Object.prototype);
-    if (oracle.unit === 'calc') {
-      assert.equal(actual.expression, oracle.expression);
+    if (expected.unit === 'calc') {
+      assert.equal(actual.expression, expected.expression);
       assert.equal(actual.value, 0);
     } else {
       // The kernel canonicalizes -0 to +0 in its f32 records.
-      const expectedValue = Math.fround(oracle.value) === 0 ? 0 : Math.fround(oracle.value);
+      const expectedValue = Math.fround(expected.value) === 0 ? 0 : Math.fround(expected.value);
       assert.equal(actual.value, expectedValue, `f32 value for ${JSON.stringify(input)}`);
     }
   }
   assert.ok(supported >= 40, `expected >=40 supported length cases, got ${supported}`);
 });
 
-test('M511 parseLength invalid/garbage: kernel null contract matches oracle (no throws, no fallback)', () => {
+test('M511 parseLength invalid/garbage: kernel null contract (no throws, no fallback)', () => {
   const adapter = freshAdapter();
   let nullCount = 0;
   for (const input of LENGTH_INVALID_CASES) {
-    const oracle = parseLength(input);
-    assert.equal(oracle, null, `oracle should reject ${JSON.stringify(input)}`);
     let actual;
     assert.doesNotThrow(() => { actual = adapter.parseLength(input); });
     assert.equal(actual, null, `adapter must return null for ${JSON.stringify(input)}`);
@@ -352,48 +403,93 @@ test('M511 parseLength invalid/garbage: kernel null contract matches oracle (no 
 
 const CURRENT_COLOR = { r: 0.25, g: 0.5, b: 0.75, a: 1 };
 
-const COLOR_CASES = [
-  '#ff0000', '#f00', '#f008', '#ff000080', '#12345678', '#abc', '#abcd', '#000', '#fff',
-  '#FFFFFF', '#00000000', '#00ff0080',
-  'rgb(255, 0, 0)', 'rgba(255, 0, 0, 0.5)', 'rgb(255 0 0 / 50%)', 'rgb(100%, 0%, 0%)',
-  'rgba(10, 20, 30, 1)', 'rgb(300, -10, 0)', 'rgb(255 0 0 / 200%)', 'rgb(0 128 255)',
-  'hsl(120, 100%, 50%)', 'hsla(240, 100%, 50%, 0.25)', 'hsl(120deg 100% 50% / 0.5)',
-  'hsl(0, 0%, 50%)', 'hsl(360, 100%, 50%)', 'hsl(0.5turn 100% 50%)',
-  'hwb(0 0% 0%)', 'hwb(120 20% 30%)',
-  'lab(50% 40 59.5)', 'lab(50 40 59.5 / 0.5)', 'lch(50% 70 40)', 'lch(50% 70 40 / 0.5)',
-  'oklab(0.5 0.1 0.1)', 'oklab(0.5 0.1 0.1 / 0.5)', 'oklch(0.6 0.15 30)', 'oklch(0.6 0.15 30 / 0.5)',
-  'color(srgb 1 0 0)', 'color(srgb 0.5 0.5 0.5 / 0.5)', 'color(srgb-linear 1 0 0)',
-  'color(display-p3 1 0 0)',
-  'color-mix(in srgb, red 50%, blue 50%)', 'color-mix(in srgb-linear, red, blue)',
-  'color-mix(in oklab, red 30%, yellow)', 'color-mix(in oklch, red, blue)',
-  'color-mix(in hsl, red, blue)', 'color-mix(in hwb, red, blue)',
-  'color-mix(in lab, red, blue)', 'color-mix(in lch, red, blue)',
-  'color-mix(in srgb, red 30%, blue 30%)',
-  'red', 'transparent', 'rebeccapurple', 'tomato', 'steelblue', 'CURRENTCOLOR', 'currentColor',
-  'RED', '  red  ',
+// Independent CSS Color 4 / CSS Color 5 expected RGBA values (r, g, b, a).
+// Derivation: hex / rgb() / hsl() / hwb() / named colours are literal CSS
+// definitions; lab()/lch()/oklab()/oklch()/color(display-p3)/color-mix() come
+// from the CSS Color 4 sample-code conversion matrices (same reference math as
+// color-mix-spaces.test.mjs), never from any parser under test. Kernel channels
+// are f32, so comparisons use assertClose (1e-5 relative) and f32 exactness.
+const COLOR_SPEC_CASES = [
+  ['#ff0000', [1, 0, 0, 1]],
+  ['#f00', [1, 0, 0, 1]],
+  ['#f008', [1, 0, 0, 0.533333333]],
+  ['#ff000080', [1, 0, 0, 128 / 255]],
+  ['#12345678', [0.070588235, 0.203921569, 0.337254902, 0.470588235]],
+  ['#abc', [0.666666667, 0.733333333, 0.8, 1]],
+  ['#abcd', [0.666666667, 0.733333333, 0.8, 0.866666667]],
+  ['#000', [0, 0, 0, 1]],
+  ['#fff', [1, 1, 1, 1]],
+  ['#FFFFFF', [1, 1, 1, 1]],
+  ['#00000000', [0, 0, 0, 0]],
+  ['#00ff0080', [0, 1, 0, 128 / 255]],
+  ['rgb(255, 0, 0)', [1, 0, 0, 1]],
+  ['rgba(255, 0, 0, 0.5)', [1, 0, 0, 0.5]],
+  ['rgb(255 0 0 / 50%)', [1, 0, 0, 0.5]],
+  ['rgb(100%, 0%, 0%)', [1, 0, 0, 1]],
+  ['rgba(10, 20, 30, 1)', [0.039215686, 0.078431373, 0.117647059, 1]],
+  ['rgb(300, -10, 0)', [1, 0, 0, 1]],
+  ['rgb(255 0 0 / 200%)', [1, 0, 0, 1]],
+  ['rgb(0 128 255)', [0, 128 / 255, 1, 1]],
+  ['hsl(120, 100%, 50%)', [0, 1, 0, 1]],
+  ['hsla(240, 100%, 50%, 0.25)', [0, 0, 1, 0.25]],
+  ['hsl(120deg 100% 50% / 0.5)', [0, 1, 0, 0.5]],
+  ['hsl(0, 0%, 50%)', [0.5, 0.5, 0.5, 1]],
+  ['hsl(360, 100%, 50%)', [1, 0, 0, 1]],
+  ['hsl(0.5turn 100% 50%)', [0, 1, 1, 1]],
+  ['hwb(0 0% 0%)', [1, 0, 0, 1]],
+  ['hwb(120 20% 30%)', [0.2, 0.7, 0.2, 1]],
+  ['lab(50% 40 59.5)', [0.766016614, 0.340029475, 0, 1]],
+  ['lab(50 40 59.5 / 0.5)', [0.766016614, 0.340029475, 0, 0.5]],
+  ['lch(50% 70 40)', [0.825030626, 0.277346117, 0.174209436, 1]],
+  ['lch(50% 70 40 / 0.5)', [0.825030626, 0.277346117, 0.174209436, 0.5]],
+  ['oklab(0.5 0.1 0.1)', [0.633224387, 0.257141289, 0.011756229, 1]],
+  ['oklab(0.5 0.1 0.1 / 0.5)', [0.633224387, 0.257141289, 0.011756229, 0.5]],
+  ['oklch(0.6 0.15 30)', [0.79204356, 0.340794043, 0.278865011, 1]],
+  ['oklch(0.6 0.15 30 / 0.5)', [0.79204356, 0.340794043, 0.278865011, 0.5]],
+  ['color(srgb 1 0 0)', [1, 0, 0, 1]],
+  ['color(srgb 0.5 0.5 0.5 / 0.5)', [0.5, 0.5, 0.5, 0.5]],
+  ['color(srgb-linear 1 0 0)', [1, 0, 0, 1]],
+  ['color(display-p3 1 0 0)', [1, 0, 0, 1]],
+  ['color-mix(in srgb, red 50%, blue 50%)', [0.5, 0, 0.5, 1]],
+  ['color-mix(in srgb-linear, red, blue)', [0.735356983, 0, 0.735356983, 1]],
+  ['color-mix(in oklab, red 30%, yellow)', [1, 0.780798329, 0.00095595919, 1]],
+  ['color-mix(in oklch, red, blue)', [0.729906552, 0, 0.76008288, 1]],
+  ['color-mix(in hsl, red, blue)', [1, 0, 1, 1]],
+  ['color-mix(in hwb, red, blue)', [1, 0, 1, 1]],
+  ['color-mix(in lab, red, blue)', [0.790241534, 0, 0.535275909, 1]],
+  ['color-mix(in lch, red, blue)', [0.982282155, 0, 0.503423553, 1]],
+  ['color-mix(in srgb, red 30%, blue 30%)', [0.5, 0, 0.5, 0.6]],
+  ['red', [1, 0, 0, 1]],
+  ['transparent', [0, 0, 0, 0]],
+  ['rebeccapurple', [0.4, 0.2, 0.6, 1]],
+  ['tomato', [1, 0.388235294, 0.278431373, 1]],
+  ['steelblue', [0.274509804, 0.509803922, 0.705882353, 1]],
+  ['CURRENTCOLOR', [0.25, 0.5, 0.75, 1]],
+  ['currentColor', [0.25, 0.5, 0.75, 1]],
+  ['RED', [1, 0, 0, 1]],
+  ['  red  ', [1, 0, 0, 1]],
 ];
 
 const COLOR_INVALID_CASES = ['garbage', '', '   ', '#ff00f', '#gggggg', 'rgb(1, 2)', 'rgb(none 0 0)',
   'rgb(255 0 0 / none)', 'notacolor', 'color(display-p3)', 'hsl(10, 20)'];
 
-test('M511 parseColor parity: >=30 cases match values.mjs within f32 tolerance', () => {
+test('M511 parseColor spec: >=30 CSS color cases match hand-derived literals within f32 tolerance', () => {
   const adapter = freshAdapter();
   let compared = 0;
-  for (const input of COLOR_CASES) {
-    const oracle = parseColor(input, CURRENT_COLOR);
+  for (const [input, [r, g, b, a]] of COLOR_SPEC_CASES) {
     const actual = adapter.parseColor(input, { currentColor: CURRENT_COLOR });
-    assert.ok(oracle !== null, `oracle should parse ${JSON.stringify(input)}`);
     assert.ok(actual !== null, `adapter should parse ${JSON.stringify(input)}`);
     assert.deepEqual(Object.keys(actual), ['r', 'g', 'b', 'a'], `color shape for ${JSON.stringify(input)}`);
     assert.equal(Object.getPrototypeOf(actual), Object.prototype);
-    assertClose(actual.r, oracle.r, `${JSON.stringify(input)}.r`);
-    assertClose(actual.g, oracle.g, `${JSON.stringify(input)}.g`);
-    assertClose(actual.b, oracle.b, `${JSON.stringify(input)}.b`);
-    assertClose(actual.a, oracle.a, `${JSON.stringify(input)}.a`);
-    assert.equal(actual.r, Math.fround(oracle.r));
-    assert.equal(actual.g, Math.fround(oracle.g));
-    assert.equal(actual.b, Math.fround(oracle.b));
-    assert.equal(actual.a, Math.fround(oracle.a));
+    assertClose(actual.r, r, `${JSON.stringify(input)}.r`);
+    assertClose(actual.g, g, `${JSON.stringify(input)}.g`);
+    assertClose(actual.b, b, `${JSON.stringify(input)}.b`);
+    assertClose(actual.a, a, `${JSON.stringify(input)}.a`);
+    // Kernel channels are f32: exact f32 rounding of the spec literal must match.
+    assert.equal(actual.r, Math.fround(r), `${JSON.stringify(input)}.r f32`);
+    assert.equal(actual.g, Math.fround(g), `${JSON.stringify(input)}.g f32`);
+    assert.equal(actual.b, Math.fround(b), `${JSON.stringify(input)}.b f32`);
+    assert.equal(actual.a, Math.fround(a), `${JSON.stringify(input)}.a f32`);
     compared += 1;
   }
   assert.ok(compared >= 30, `expected >=30 color cases, got ${compared}`);
@@ -404,13 +500,12 @@ test('M511 parseColor currentColor options: object, string and absent current co
   assert.deepEqual(adapter.parseColor('currentcolor', { currentColor: CURRENT_COLOR }), {
     r: 0.25, g: 0.5, b: 0.75, a: 1,
   });
-  // Oracle accepts a CSS string as currentColor; the adapter resolves it through the kernel.
+  // A CSS string as currentColor resolves through the kernel parser.
   assert.deepEqual(adapter.parseColor('currentcolor', { currentColor: 'rgb(0, 128, 255)' }), {
     r: 0, g: Math.fround(128 / 255), b: 1, a: 1,
   });
   assert.equal(adapter.parseColor('currentcolor'), null);
   assert.equal(adapter.parseColor('currentcolor', { currentColor: null }), null);
-  assert.equal(parseColor('currentcolor', null), null);
   // A non-currentcolor value still parses when the current colour is absent.
   assert.deepEqual(adapter.parseColor('red', { currentColor: null }), { r: 1, g: 0, b: 0, a: 1 });
   // Invalid option shapes fail closed with typed errors.
@@ -441,10 +536,9 @@ test('M511 parseColor currentColor options: object, string and absent current co
   );
 });
 
-test('M511 parseColor invalid/garbage: null contract matches oracle', () => {
+test('M511 parseColor invalid/garbage: kernel null contract (no throws, no fallback)', () => {
   const adapter = freshAdapter();
   for (const input of COLOR_INVALID_CASES) {
-    assert.equal(parseColor(input, CURRENT_COLOR), null, `oracle rejects ${JSON.stringify(input)}`);
     let actual;
     assert.doesNotThrow(() => { actual = adapter.parseColor(input, { currentColor: CURRENT_COLOR }); });
     assert.equal(actual, null, `adapter must return null for ${JSON.stringify(input)}`);
@@ -457,48 +551,71 @@ const FILTER_LEN_CTX = {
   viewport: { width: 1000, height: 800 },
 };
 
-const FILTER_CASES = [
-  'blur(4px)',
-  'blur()',
-  'blur(2px) brightness(120%)',
-  'brightness(0.5)',
-  'brightness()',
-  'contrast(150%)',
-  'contrast(2)',
-  'grayscale(50%)',
-  'grayscale(2)',
-  'grayscale()',
-  'hue-rotate(90deg)',
-  'hue-rotate(0.5turn)',
-  'hue-rotate(100grad)',
-  'hue-rotate(1.5rad)',
-  'invert(0.25)',
-  'opacity(0.5)',
-  'opacity(50%)',
-  'opacity(2)',
-  'saturate(200%)',
-  'sepia(1)',
-  'sepia()',
-  'url(icon.svg)',
-  'url("a b.svg")',
-  "url('q.png')",
-  'url(图标.svg)',
-  'url("图🎨.svg")',
-  'drop-shadow(2px 3px 4px rgba(0, 0, 0, 0.5))',
-  'drop-shadow(2px 3px red)',
-  'drop-shadow(2px 3px)',
-  'drop-shadow(2px 3px 4px currentColor)',
-  'drop-shadow(1px 1px color-mix(in srgb, red, blue))',
-  'blur(2px) brightness(120%) sepia(0.5)',
-  'blur(2px) drop-shadow(1px 1px) url(x.svg)',
-  'opacity(0.5) opacity(0.25)',
-  'brightness(calc(1 + 0.5))',
-  'blur(calc(2px + 1px))',
-  'blur(calc(100vw))',
-  'blur(1em)',
-  'blur(1rem)',
-  'blur(2ch)',
-  'none',
+// Independent CSS Filter Effects 1 / CSS Color 4 expected filter chains.
+// Values are spec literals: blur/opacity/sepia/invert/saturate/brightness/
+// contrast clamp to their valid ranges, hue-rotate converts angles to degrees
+// (1rad = 180/pi), `blur()`/`brightness()`/`grayscale()`/`sepia()` default to
+// their identity argument, drop-shadow defaults blur 0 and colour currentColor,
+// and `none` is the empty chain. `blur(2ch)` resolves through the 0.5em ch
+// fallback (2 * 0.5 * 16 = 16).
+const FILTER_SPEC_CASES = [
+  ['blur(4px)', [{ type: 'blur', value: 4 }]],
+  ['blur()', [{ type: 'blur', value: 0 }]],
+  ['blur(2px) brightness(120%)', [{ type: 'blur', value: 2 }, { type: 'brightness', value: 1.2 }]],
+  ['brightness(0.5)', [{ type: 'brightness', value: 0.5 }]],
+  ['brightness()', [{ type: 'brightness', value: 1 }]],
+  ['contrast(150%)', [{ type: 'contrast', value: 1.5 }]],
+  ['contrast(2)', [{ type: 'contrast', value: 2 }]],
+  ['grayscale(50%)', [{ type: 'grayscale', value: 0.5 }]],
+  ['grayscale(2)', [{ type: 'grayscale', value: 1 }]],
+  ['grayscale()', [{ type: 'grayscale', value: 1 }]],
+  ['hue-rotate(90deg)', [{ type: 'hue-rotate', value: 90 }]],
+  ['hue-rotate(0.5turn)', [{ type: 'hue-rotate', value: 180 }]],
+  ['hue-rotate(100grad)', [{ type: 'hue-rotate', value: 90 }]],
+  ['hue-rotate(1.5rad)', [{ type: 'hue-rotate', value: 85.94366927 }]],
+  ['invert(0.25)', [{ type: 'invert', value: 0.25 }]],
+  ['opacity(0.5)', [{ type: 'opacity', value: 0.5 }]],
+  ['opacity(50%)', [{ type: 'opacity', value: 0.5 }]],
+  ['opacity(2)', [{ type: 'opacity', value: 1 }]],
+  ['saturate(200%)', [{ type: 'saturate', value: 2 }]],
+  ['sepia(1)', [{ type: 'sepia', value: 1 }]],
+  ['sepia()', [{ type: 'sepia', value: 1 }]],
+  ['url(icon.svg)', [{ type: 'url', url: 'icon.svg' }]],
+  ['url("a b.svg")', [{ type: 'url', url: 'a b.svg' }]],
+  ["url('q.png')", [{ type: 'url', url: 'q.png' }]],
+  ['url(图标.svg)', [{ type: 'url', url: '图标.svg' }]],
+  ['url("图🎨.svg")', [{ type: 'url', url: '图🎨.svg' }]],
+  ['drop-shadow(2px 3px 4px rgba(0, 0, 0, 0.5))', [{
+    type: 'drop-shadow', offsetX: 2, offsetY: 3, blur: 4, color: [0, 0, 0, 0.5],
+  }]],
+  ['drop-shadow(2px 3px red)', [{
+    type: 'drop-shadow', offsetX: 2, offsetY: 3, blur: 0, color: [1, 0, 0, 1],
+  }]],
+  ['drop-shadow(2px 3px)', [{
+    type: 'drop-shadow', offsetX: 2, offsetY: 3, blur: 0, color: [0, 0, 0, 1],
+  }]],
+  ['drop-shadow(2px 3px 4px currentColor)', [{
+    type: 'drop-shadow', offsetX: 2, offsetY: 3, blur: 4, color: [0, 0, 0, 1],
+  }]],
+  ['drop-shadow(1px 1px color-mix(in srgb, red, blue))', [{
+    type: 'drop-shadow', offsetX: 1, offsetY: 1, blur: 0, color: [0.5, 0, 0.5, 1],
+  }]],
+  ['blur(2px) brightness(120%) sepia(0.5)', [
+    { type: 'blur', value: 2 }, { type: 'brightness', value: 1.2 }, { type: 'sepia', value: 0.5 },
+  ]],
+  ['blur(2px) drop-shadow(1px 1px) url(x.svg)', [
+    { type: 'blur', value: 2 },
+    { type: 'drop-shadow', offsetX: 1, offsetY: 1, blur: 0, color: [0, 0, 0, 1] },
+    { type: 'url', url: 'x.svg' },
+  ]],
+  ['opacity(0.5) opacity(0.25)', [{ type: 'opacity', value: 0.5 }, { type: 'opacity', value: 0.25 }]],
+  ['brightness(calc(1 + 0.5))', [{ type: 'brightness', value: 1.5 }]],
+  ['blur(calc(2px + 1px))', [{ type: 'blur', value: 3 }]],
+  ['blur(calc(100vw))', [{ type: 'blur', value: 1000 }]],
+  ['blur(1em)', [{ type: 'blur', value: 16 }]],
+  ['blur(1rem)', [{ type: 'blur', value: 16 }]],
+  ['blur(2ch)', [{ type: 'blur', value: 16 }]],
+  ['none', []],
 ];
 
 const FILTER_INVALID_CASES = [
@@ -507,49 +624,46 @@ const FILTER_INVALID_CASES = [
   'drop-shadow(inset 1px 1px)', 'hue-rotate(90)', 'url()',
 ];
 
-function compareFilterStep(actual, oracle, label) {
+function compareFilterStep(actual, expected, label) {
   assert.equal(Object.getPrototypeOf(actual), Object.prototype, `${label} plain object`);
-  assert.equal(actual.type, oracle.type, `${label}.type`);
-  if (oracle.type === 'url') {
+  assert.equal(actual.type, expected.type, `${label}.type`);
+  if (expected.type === 'url') {
     assert.deepEqual(Object.keys(actual), ['type', 'url'], `${label} url keys`);
-    assert.equal(actual.url, oracle.url, `${label}.url`);
+    assert.equal(actual.url, expected.url, `${label}.url`);
     return;
   }
-  if (oracle.type === 'drop-shadow') {
+  if (expected.type === 'drop-shadow') {
     assert.deepEqual(Object.keys(actual), ['type', 'offsetX', 'offsetY', 'blur', 'color'], `${label} drop-shadow keys`);
-    assertClose(actual.offsetX, oracle.offsetX, `${label}.offsetX`);
-    assertClose(actual.offsetY, oracle.offsetY, `${label}.offsetY`);
-    assertClose(actual.blur, oracle.blur, `${label}.blur`);
+    assertClose(actual.offsetX, expected.offsetX, `${label}.offsetX`);
+    assertClose(actual.offsetY, expected.offsetY, `${label}.offsetY`);
+    assertClose(actual.blur, expected.blur, `${label}.blur`);
     assert.deepEqual(Object.keys(actual.color), ['r', 'g', 'b', 'a']);
-    assertClose(actual.color.r, oracle.color.r, `${label}.color.r`);
-    assertClose(actual.color.g, oracle.color.g, `${label}.color.g`);
-    assertClose(actual.color.b, oracle.color.b, `${label}.color.b`);
-    assertClose(actual.color.a, oracle.color.a, `${label}.color.a`);
+    assertClose(actual.color.r, expected.color[0], `${label}.color.r`);
+    assertClose(actual.color.g, expected.color[1], `${label}.color.g`);
+    assertClose(actual.color.b, expected.color[2], `${label}.color.b`);
+    assertClose(actual.color.a, expected.color[3], `${label}.color.a`);
     return;
   }
   assert.deepEqual(Object.keys(actual), ['type', 'value'], `${label} keys`);
-  assertClose(actual.value, oracle.value, `${label}.value`);
+  assertClose(actual.value, expected.value, `${label}.value`);
 }
 
-test('M511 parseFilterList parity: >=15 cases match values.mjs', () => {
+test('M511 parseFilterList spec: >=15 CSS filter cases match hand-derived literals', () => {
   const adapter = freshAdapter();
   let compared = 0;
-  for (const input of FILTER_CASES) {
+  for (const [input, expectedSteps] of FILTER_SPEC_CASES) {
     const opts = { currentColor: { r: 0, g: 0, b: 0, a: 1 }, lengthCtx: FILTER_LEN_CTX };
-    const oracle = parseFilterList(input, opts);
     const actual = adapter.parseFilterList(input, opts);
-    assert.ok(oracle !== null, `oracle should parse ${JSON.stringify(input)}`);
     assert.ok(Array.isArray(actual), `adapter must return an array for ${JSON.stringify(input)}`);
-    assert.equal(actual.length, oracle.length, `step count for ${JSON.stringify(input)}`);
-    for (let i = 0; i < oracle.length; i += 1) {
-      compareFilterStep(actual[i], oracle[i], `${JSON.stringify(input)}[${i}]`);
+    assert.equal(actual.length, expectedSteps.length, `step count for ${JSON.stringify(input)}`);
+    for (let i = 0; i < expectedSteps.length; i += 1) {
+      compareFilterStep(actual[i], expectedSteps[i], `${JSON.stringify(input)}[${i}]`);
     }
     compared += 1;
   }
   assert.ok(compared >= 15, `expected >=15 filter cases, got ${compared}`);
   // `none` yields an empty array (not null).
   assert.deepEqual(adapter.parseFilterList('none'), []);
-  assert.deepEqual(parseFilterList('none'), []);
 });
 
 test('M511 parseFilterList: url string pool, currentColor and lengthCtx options', () => {
@@ -557,7 +671,7 @@ test('M511 parseFilterList: url string pool, currentColor and lengthCtx options'
   const url = adapter.parseFilterList('url("图🎨.svg")');
   assert.deepEqual(url, [{ type: 'url', url: '图🎨.svg' }]);
   assert.equal(typeof url[0].url, 'string');
-  assert.equal(url[0].url, parseFilterList('url("图🎨.svg")')[0].url);
+  assert.equal(url[0].url, '图🎨.svg');
 
   const shadow = adapter.parseFilterList('drop-shadow(1px 1px currentColor)', {
     currentColor: { r: 0.2, g: 0.4, b: 0.6, a: 0.8 },
@@ -567,13 +681,11 @@ test('M511 parseFilterList: url string pool, currentColor and lengthCtx options'
   assertClose(shadow[0].color.b, 0.6, 'shadow currentColor b');
   assertClose(shadow[0].color.a, 0.8, 'shadow currentColor a');
 
+  // 2em @ parent 20px = 40, 2rem @ root 32px = 64, 2ch @ 0.5em of 20px = 20.
   const sized = adapter.parseFilterList('blur(2em) blur(2rem) blur(2ch)', {
     lengthCtx: { parentFontSize: 20, rootFontSize: 32 },
   });
-  const oracleSized = parseFilterList('blur(2em) blur(2rem) blur(2ch)', {
-    lengthCtx: { parentFontSize: 20, rootFontSize: 32 },
-  });
-  assert.deepEqual(sized.map((s) => s.value), oracleSized.map((s) => s.value));
+  assert.deepEqual(sized.map((s) => s.value), [40, 64, 20]);
 
   const vw = adapter.parseFilterList('blur(calc(100vw))', { lengthCtx: FILTER_LEN_CTX });
   assert.equal(vw[0].value, 1000);
@@ -585,12 +697,10 @@ test('M511 parseFilterList: url string pool, currentColor and lengthCtx options'
   // and fail closed without one; percent filter lengths stay rejected.
   const literalVw = adapter.parseFilterList('blur(1vw)', { lengthCtx: FILTER_LEN_CTX });
   assert.deepEqual(literalVw, [{ type: 'blur', value: 10 }]);
-  assert.deepEqual(literalVw, parseFilterList('blur(1vw)', { lengthCtx: FILTER_LEN_CTX }));
   assert.equal(adapter.parseFilterList('blur(1vw)'), null);
   assert.equal(adapter.parseFilterList('blur(1vw)', { lengthCtx: {} }), null);
   assert.equal(adapter.parseFilterList('blur(1vw)', { lengthCtx: { viewport: { width: -1, height: 0 } } }), null);
   assert.equal(adapter.parseFilterList('blur(10%)', { lengthCtx: FILTER_LEN_CTX }), null);
-  assert.equal(parseFilterList('blur(10%)', { lengthCtx: FILTER_LEN_CTX }), null);
 
   assertTypedError(
     () => adapter.parseFilterList('blur(2px)', { currentColor: 'red' }),
@@ -606,11 +716,10 @@ test('M511 parseFilterList: url string pool, currentColor and lengthCtx options'
   );
 });
 
-test('M511 parseFilterList invalid/garbage: null contract matches oracle', () => {
+test('M511 parseFilterList invalid/garbage: kernel null contract (no throws, no fallback)', () => {
   const adapter = freshAdapter();
   for (const input of FILTER_INVALID_CASES) {
     const opts = { currentColor: { r: 0, g: 0, b: 0, a: 1 }, lengthCtx: FILTER_LEN_CTX };
-    assert.equal(parseFilterList(input, opts), null, `oracle rejects ${JSON.stringify(input)}`);
     let actual;
     assert.doesNotThrow(() => { actual = adapter.parseFilterList(input, opts); });
     assert.equal(actual, null, `adapter must return null for ${JSON.stringify(input)}`);
@@ -673,7 +782,7 @@ const TRANSFORM_CASES = [
 
 // Handwritten CSS Transforms L1 literals for the cases the resolver-free leaf
 // either rejects (a `%` in matrix() is non-spec; the kernel still folds it as a
-// scale factor) or that the legacy JS oracle got wrong (skewY = tan(a)).
+// scale factor) or that the retired JS parser got wrong (skewY = tan(a)).
 const CSS_SPEC_TRANSFORM_EXPECTATIONS = new Map([
   ['matrix(1, 0, 0, 1, 50%, 0)', [1, 0, 0, 1, 0.5, 0]],
 ]);
