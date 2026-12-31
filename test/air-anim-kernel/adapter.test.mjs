@@ -1,7 +1,8 @@
 /**
  * M225 adapter tests: the unified-core animation kernel adapter
  * (`src/air-runtime/anim-kernel-adapter.mjs`) against the real unified core
- * (`crates/audit-core/dist-v2/audit_core.wasm`, core ABI v2, CAP_ANIM 0x400)
+ * (`crates/audit-core/dist-v5/audit_core.wasm`, core ABI v5, caps 0x7ffffffe,
+ * CAP_ANIM 0x400)
  * and the JS parity oracle (`./oracle.mjs`: production JS `sampleAnimatedStyle`
  * + `createTransitionRegistryOracle`).
  *
@@ -29,7 +30,7 @@ import {
   ANIM_KERNEL_ABI_VERSION,
   ANIM_KERNEL_CAPABILITY,
   ANIM_KERNEL_CORE_ABI_VERSION,
-  ANIM_KERNEL_CORE_ABI_VERSION_V4,
+  ANIM_KERNEL_CORE_ABI_VERSION_V5,
   ANIM_KERNEL_ERROR,
   ANIM_KERNEL_KNOWN_CAPABILITIES,
   ANIM_KERNEL_KNOWN_CAPABILITIES_V4,
@@ -53,6 +54,10 @@ import {
   resolveAnimKernelAdapter,
 } from '../../src/air-runtime/anim-kernel-adapter.mjs';
 import { createSideTables } from '../../src/air-contracts/style-side-tables-core.mjs';
+import {
+  setValueCoreAdapterProvider,
+  getValueCoreAdapterProvider,
+} from '../../src/air-style/value-core-adapter.mjs';
 import { getStyleRecordV2Interner } from '../../src/air-style/style-record-v2-emit.mjs';
 import {
   AnimKernel,
@@ -84,17 +89,24 @@ import {
 } from './oracle.mjs';
 
 const CORE_WASM_PATH = fileURLToPath(
-  new URL('../../crates/audit-core/dist-v2/audit_core.wasm', import.meta.url),
+  new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url),
 );
 
 let cachedCore = null;
+const initialValueCoreProvider = getValueCoreAdapterProvider();
 
 function loadRealCore() {
   if (cachedCore === null) {
-    cachedCore = loadCoreWasm({ wasmBytes: readFileSync(CORE_WASM_PATH), abi: 2 });
+    const core = loadCoreWasm({ wasmBytes: readFileSync(CORE_WASM_PATH), abi: 5 });
+    cachedCore = core;
+    setValueCoreAdapterProvider({ exports: core.exports, memory: core.memory });
   }
   return cachedCore;
 }
+
+test.after(() => {
+  setValueCoreAdapterProvider(initialValueCoreProvider);
+});
 
 function realAdapter() {
   return createAnimKernelAdapter({ core: loadRealCore() });
@@ -147,51 +159,55 @@ function keyframesForJs(keyframes) {
 // Validation / capability fail-closed
 // ---------------------------------------------------------------------------
 
-test('adapter validates the real unified core and reports CAP_ANIM v2 binding', () => {
+test('adapter validates the real unified core and reports CAP_ANIM ABI v5 binding', () => {
   const adapter = realAdapter();
   assert.equal(isAnimKernelAdapter(adapter), true);
   assert.equal(adapter.schema, 'anim-kernel-adapter/1');
   assert.equal(adapter.namespace, 'anim');
   assert.equal(adapter.abiVersion, ANIM_KERNEL_ABI_VERSION);
-  assert.equal(adapter.coreAbiVersion, 2);
+  assert.equal(adapter.coreAbiVersion, 5);
   assert.equal(adapter.capabilityBit, ANIM_KERNEL_CAPABILITY);
   assert.equal(ANIM_KERNEL_CAPABILITY, 0x400);
-  assert.equal(ANIM_KERNEL_CORE_ABI_VERSION, 3);
-  assert.equal(ANIM_KERNEL_CORE_ABI_VERSION_V4, 4);
-  assert.deepEqual([...ANIM_KERNEL_SUPPORTED_CORE_ABI_VERSIONS], [2, 3, 4]);
-  assert.equal(ANIM_KERNEL_KNOWN_CAPABILITIES, 0x1ffe);
-  assert.equal(ANIM_KERNEL_KNOWN_CAPABILITIES_V4, 0x7ffe);
-  assert.deepEqual({ ...ANIM_KERNEL_KNOWN_CAPABILITIES_BY_ABI }, { 2: 0xffe, 3: 0x1ffe, 4: 0x7ffe });
+  assert.equal(ANIM_KERNEL_CORE_ABI_VERSION, 5);
+  assert.equal(ANIM_KERNEL_CORE_ABI_VERSION_V5, 5);
+  assert.deepEqual([...ANIM_KERNEL_SUPPORTED_CORE_ABI_VERSIONS], [5]);
+  assert.equal(ANIM_KERNEL_KNOWN_CAPABILITIES, 0x7ffffffe);
+  assert.deepEqual({ ...ANIM_KERNEL_KNOWN_CAPABILITIES_BY_ABI }, { 5: 0x7ffffffe });
   assert.equal(ANIM_KERNEL_REQUIRED_EXPORTS.length, 12);
+  assert.equal(loadRealCore().exports.air_core_abi_version(), 5);
   const report = adapter.report();
+  assert.equal(report.coreAbiVersion, 5);
+  assert.equal(report.capabilities, 0x7ffffffe);
   assert.equal(report.capabilities & ANIM_KERNEL_CAPABILITY, ANIM_KERNEL_CAPABILITY);
   assert.ok(report.memoryByteLength > 0);
   assert.equal(adapter.hasCapability(), true);
   assert.equal(adapter.report().capabilities, loadRealCore().capabilities);
 });
 
-test('core ABI v4 (caps 0x7ffe) is accepted alongside v2/v3', () => {
-  const adapter = createAnimKernelAdapter({ core: fakeCore({ coreAbi: 4, coreCaps: 0x7ffe }) });
-  assert.equal(adapter.coreAbiVersion, 4);
-  assert.equal(adapter.capabilities, 0x7ffe);
+test('core ABI v5 (caps 0x7ffffffe) is accepted and retired ABI 1-4 versions are rejected fail-closed', () => {
+  const adapter = createAnimKernelAdapter({ core: fakeCore({ coreAbi: 5, coreCaps: 0x7ffffffe }) });
+  assert.equal(adapter.coreAbiVersion, 5);
+  assert.equal(adapter.capabilities, 0x7ffffffe);
   assert.equal(adapter.hasCapability(), true);
-  const minimal = createAnimKernelAdapter({ core: fakeCore({ coreAbi: 4, coreCaps: 0x400 }) });
-  assert.equal(minimal.coreAbiVersion, 4);
+  const minimal = createAnimKernelAdapter({ core: fakeCore({ coreAbi: 5, coreCaps: 0x400 }) });
+  assert.equal(minimal.coreAbiVersion, 5);
   assert.equal(minimal.capabilities, 0x400);
-  expectError(() => createAnimKernelAdapter({ core: fakeCore({ coreAbi: 4, coreCaps: 0xfffe }) }),
-    ANIM_KERNEL_ERROR.CAPABILITIES_INVALID, 'v4 unknown bits');
-  expectError(() => createAnimKernelAdapter({ core: fakeCore({ coreAbi: 4, coreCaps: 0x7bfe }) }),
-    ANIM_KERNEL_ERROR.CAPABILITY_MISSING, 'v4 missing CAP_ANIM');
-  // v3 stays on its 0x1ffe known mask: v4-only bits are unknown on v3.
-  expectError(() => createAnimKernelAdapter({ core: fakeCore({ coreAbi: 3, coreCaps: 0x7ffe }) }),
-    ANIM_KERNEL_ERROR.CAPABILITIES_INVALID, 'v3 rejects 0x7ffe');
+  for (const retiredAbi of [1, 2, 3, 4]) {
+    const mask = { 1: 0x7e, 2: 0xffe, 3: 0x1ffe, 4: 0x7ffe }[retiredAbi];
+    expectError(() => createAnimKernelAdapter({ core: fakeCore({ coreAbi: retiredAbi, coreCaps: mask }) }),
+      ANIM_KERNEL_ERROR.CORE_ABI_VERSION_MISMATCH, `retired core abi ${retiredAbi}`);
+  }
+  expectError(() => createAnimKernelAdapter({ core: fakeCore({ coreAbi: 5, coreCaps: 0x80000400 }) }),
+    ANIM_KERNEL_ERROR.CAPABILITIES_INVALID, 'v5 unknown bit 31');
+  expectError(() => createAnimKernelAdapter({ core: fakeCore({ coreAbi: 5, coreCaps: 0x7ffffbfe }) }),
+    ANIM_KERNEL_ERROR.CAPABILITY_MISSING, 'v5 missing CAP_ANIM');
 });
 
 test('adapter source resolution: core, unifiedCore, exports+memory, bootstrap, wasmBytes, adapter passthrough', () => {
   const core = loadRealCore();
   assert.equal(resolveAnimKernelAdapter(null), null);
   assert.equal(resolveAnimKernelAdapter(undefined), null);
-  const boot = bootstrapCore(core, { abi: 2, require: ['anim'] });
+  const boot = bootstrapCore(core, { abi: 5, require: ['anim'] });
   const a = resolveAnimKernelAdapter({ core });
   assert.equal(isAnimKernelAdapter(a), true);
   assert.equal(resolveAnimKernelAdapter(a), a, 'adapter passthrough');
@@ -228,7 +244,7 @@ test('capability check is fail-closed: core without CAP_ANIM throws CAPABILITY_M
   })();
   assert.ok(adapter);
   // bootstrap result without the anim namespace binding is rejected too.
-  const boot = bootstrapCore(loadRealCore(), { abi: 2 });
+  const boot = bootstrapCore(loadRealCore(), { abi: 5 });
   const noAnimBoot = { ...boot, bindings: { ...boot.bindings, anim: null } };
   expectError(() => createAnimKernelAdapter({ bootstrap: noAnimBoot }), ANIM_KERNEL_ERROR.CAPABILITY_MISSING, 'bootstrap without anim');
 });
@@ -239,9 +255,11 @@ test('validation rejects missing probes, ABI mismatch, invalid masks, export gap
   noProbes.exports.memory = loadRealCore().memory;
   expectError(() => createAnimKernelAdapter({ core: { exports: noProbes.exports, memory: loadRealCore().memory } }),
     ANIM_KERNEL_ERROR.CORE_PROBES_MISSING, 'missing probes');
-  expectError(() => createAnimKernelAdapter({ core: fakeCore({ coreAbi: 1 }) }),
-    ANIM_KERNEL_ERROR.CORE_ABI_VERSION_MISMATCH, 'core abi 1');
-  expectError(() => createAnimKernelAdapter({ core: fakeCore({ coreCaps: 0x1000 }) }),
+  for (const badAbi of [1, 2, 3, 4]) {
+    expectError(() => createAnimKernelAdapter({ core: fakeCore({ coreAbi: badAbi }) }),
+      ANIM_KERNEL_ERROR.CORE_ABI_VERSION_MISMATCH, `core abi ${badAbi}`);
+  }
+  expectError(() => createAnimKernelAdapter({ core: fakeCore({ coreCaps: 0x80000000 }) }),
     ANIM_KERNEL_ERROR.CAPABILITIES_INVALID, 'unknown capability bit');
   expectError(() => createAnimKernelAdapter({ core: fakeCore({ coreCaps: 0xfff }) }),
     ANIM_KERNEL_ERROR.CAPABILITIES_INVALID, 'reserved bit set');
@@ -992,23 +1010,23 @@ test('session lifecycle and kernel status errors map to typed adapter errors', (
   // invalid keyframes: offset out of range is rejected by our packer before the kernel
   expectError(() => session.setKeyframes(encodeKey1({ keyframes: [{ name: 'fade', frames: [{ offset: 2, declarations: { opacity: '0' } }] }] })),
     ANIM_KERNEL_ERROR.INVALID_KEYFRAMES, 'kernel rejects bad KEY1');
-  // anim-v2 core: sample flag bit2 (ANC1 context) is accepted with the default context.
+  // Sample flag bit2 (ANC1 context) is accepted with the default context.
   const ctxSample = session.sample({ timeMs: 0, styleRows: [row], nodeRows: [node], flags: 4 });
   assert.equal(ctxSample.status, 0);
   assert.equal(ctxSample.flags, 4);
   assert.equal(ctxSample.rows.length, 1);
   assert.equal(ctxSample.metadata, null);
-  // anim-v2 core: sample flag bit3 appends the ANM1 metadata block.
+  // Sample flag bit3 appends the ANM1 metadata block.
   const metaSample = session.sample({ timeMs: 0, styleRows: [row], nodeRows: [node], flags: 1 | 8 });
   assert.equal(metaSample.metadata.nodeCount, 1);
   assert.equal(metaSample.metadata.nodes[0].nodeId, 1);
-  // Unknown flag bits (4..31) stay rejected.
+  // Unknown flag bits (5..31) stay rejected (bit 2 is CONTEXT).
   expectError(() => session.sample({ timeMs: 0, styleRows: [row], nodeRows: [node], flags: 16 }),
     ANIM_KERNEL_ERROR.INVALID_FLAGS, 'bad flags');
   expectError(() => session.sample({ timeMs: Number.NaN, styleRows: [row], nodeRows: [node], flags: 1 }),
     ANIM_KERNEL_ERROR.INVALID_TIME, 'non-finite time');
   const badRow = makeStyleRow({ animationsRef: 1 });
-  badRow[0] = 2;
+  badRow[0] = 4;
   expectError(() => session.sample({ timeMs: 0, styleRows: [badRow], nodeRows: [node], flags: 1 }),
     ANIM_KERNEL_ERROR.INVALID_STYLE_ROWS, 'bad schema rev');
   const badNodes = new Uint32Array([0xffffffff, 0, 0, 1, 0, 3, 0, 0]);

@@ -1,18 +1,17 @@
 /**
- * M270 acceptance: `anim-kernel-adapter.mjs` accepts the unified core ABI v3
- * (`crates/audit-core/dist-v3/audit_core.wasm`, caps 0x1ffe incl. CAP_ANIM
- * 0x400) while keeping ABI v2 (`crates/audit-core/dist-v2/audit_core.wasm`,
- * caps 0xffe) handles working. M376/M384: core ABI v4
- * (`crates/audit-core/dist-v4/audit_core.wasm`, caps 0x7ffe) is accepted as
- * v3-or-better. Covers:
- *   - real dist-v3/dist-v4 core binding through core handle, wasmBytes, wasmModule,
- *     exports+memory and bootstrap;
- *   - fail-closed negatives: unsupported core ABI versions, per-ABI known
- *     capability masks (v2 0xffe / v3 0x1ffe / v4 0x7ffe), reserved/unknown bits,
- *     missing CAP_ANIM, wrapper/probe mask disagreement, export gaps and memory
- *     conflicts;
- *   - parity: v3 adapter sampling and transition registry output equals the
- *     v2 adapter and the JS oracle on the same corpus fixtures.
+ * Terminal ABI5 acceptance (ADR-033): `anim-kernel-adapter.mjs` accepts only
+ * unified core ABI v5 (`crates/audit-core/dist-v5/audit_core.wasm`, caps
+ * 0x7ffffffe, CAP_ANIM 0x400) and rejects retired ABI 1-4 profiles fail-closed.
+ * Covers:
+ *   - real dist-v5 core binding through core handle, alias keys, wasmBytes,
+ *     wasmModule, Uint8Array, exports+memory and bootstrap (abi 5);
+ *   - fail-closed negatives: non-ABI5 core ABI versions via synthetic probe
+ *     values (never loading retired artifacts), retired `options.abi` loader
+ *     profiles, ABI5 known capability mask 0x7ffffffe, reserved/unknown bits,
+ *     missing CAP_ANIM, wrapper/probe mask disagreement, export gaps and
+ *     memory conflicts;
+ *   - parity: ABI5 adapter sampling and transition registry output match the
+ *     JS oracle and are deterministic across two independent core instances.
  */
 
 import test from 'node:test';
@@ -20,16 +19,20 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
-import { loadCoreWasm } from '../../src/air-kernel-core/core-loader.mjs';
+import { loadCoreWasm, CORE_ABI_VERSION } from '../../src/air-kernel-core/core-loader.mjs';
 import { bootstrapCore } from '../../src/air-kernel-core/core-bootstrap.mjs';
+import {
+  setValueCoreAdapterProvider,
+  getValueCoreAdapterProvider,
+} from '../../src/air-style/value-core-adapter.mjs';
 import {
   ANIM_KERNEL_ABI_VERSION,
   ANIM_KERNEL_CAPABILITY,
   ANIM_KERNEL_CORE_ABI_VERSION,
-  ANIM_KERNEL_CORE_ABI_VERSION_V4,
+  ANIM_KERNEL_CORE_ABI_VERSION_V5,
   ANIM_KERNEL_ERROR,
   ANIM_KERNEL_KNOWN_CAPABILITIES,
-  ANIM_KERNEL_KNOWN_CAPABILITIES_V4,
+  ANIM_KERNEL_KNOWN_CAPABILITIES_V5,
   ANIM_KERNEL_KNOWN_CAPABILITIES_BY_ABI,
   ANIM_KERNEL_REQUIRED_EXPORTS,
   ANIM_KERNEL_SUPPORTED_CORE_ABI_VERSIONS,
@@ -48,8 +51,6 @@ import {
   animationEntry,
   transitionEntry,
   transformRow,
-  shadowLayer,
-  shadowRow,
   encodeUst1Doc,
   decodeUst1Doc,
   makeStyleRow,
@@ -65,52 +66,28 @@ import {
   assertStrictDecode,
 } from './oracle.mjs';
 
-const CORE_V2_WASM_PATH = fileURLToPath(
-  new URL('../../crates/audit-core/dist-v2/audit_core.wasm', import.meta.url),
-);
-const CORE_V3_WASM_PATH = fileURLToPath(
-  new URL('../../crates/audit-core/dist-v3/audit_core.wasm', import.meta.url),
-);
-const CORE_V4_WASM_PATH = fileURLToPath(
-  new URL('../../crates/audit-core/dist-v4/audit_core.wasm', import.meta.url),
+const CORE_V5_WASM_PATH = fileURLToPath(
+  new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url),
 );
 
-let cachedV2Core = null;
-let cachedV3Core = null;
-let cachedV4Core = null;
+let cachedCore = null;
+const initialValueCoreProvider = getValueCoreAdapterProvider();
 
-function loadV2Core() {
-  if (cachedV2Core === null) {
-    cachedV2Core = loadCoreWasm({ wasmBytes: readFileSync(CORE_V2_WASM_PATH), abi: 2 });
+function loadCoreV5() {
+  if (cachedCore === null) {
+    cachedCore = loadCoreWasm({ wasmBytes: readFileSync(CORE_V5_WASM_PATH), abi: 5 });
+    setValueCoreAdapterProvider({ exports: cachedCore.exports, memory: cachedCore.memory });
   }
-  return cachedV2Core;
+  return cachedCore;
 }
 
-function loadV3Core() {
-  if (cachedV3Core === null) {
-    cachedV3Core = loadCoreWasm({ wasmBytes: readFileSync(CORE_V3_WASM_PATH), abi: 3 });
-  }
-  return cachedV3Core;
-}
+test.after(() => {
+  setValueCoreAdapterProvider(initialValueCoreProvider);
+});
 
-function loadV4Core() {
-  if (cachedV4Core === null) {
-    cachedV4Core = loadCoreWasm({ wasmBytes: readFileSync(CORE_V4_WASM_PATH), abi: 4 });
-  }
-  return cachedV4Core;
-}
-
-function v2Adapter() {
-  return createAnimKernelAdapter({ core: loadV2Core() });
-}
-
-function v3Adapter() {
-  return createAnimKernelAdapter({ core: loadV3Core() });
-}
-
-/** Build a fake unified-core wrapper around a real core's anim exports. */
-function fakeCore(realCore, options = {}) {
-  const base = realCore.exports;
+/** Build a synthetic core wrapper around real dist-v5 anim exports. */
+function fakeCore(options = {}) {
+  const base = loadCoreV5().exports;
   const exportsObj = { memory: base.memory };
   for (const name of ANIM_KERNEL_REQUIRED_EXPORTS) exportsObj[name] = base[name];
   exportsObj.air_core_abi_version = options.coreAbi !== undefined
@@ -123,7 +100,7 @@ function fakeCore(realCore, options = {}) {
   if (options.removeExport) delete exportsObj[options.removeExport];
   const capabilities = options.wrapperCaps !== undefined
     ? options.wrapperCaps
-    : (options.coreCaps !== undefined ? options.coreCaps : realCore.capabilities);
+    : (options.coreCaps !== undefined ? options.coreCaps : loadCoreV5().capabilities);
   return {
     exports: exportsObj,
     memory: options.memory !== undefined ? options.memory : base.memory,
@@ -131,16 +108,8 @@ function fakeCore(realCore, options = {}) {
   };
 }
 
-function fakeV3(options = {}) {
-  return fakeCore(loadV3Core(), options);
-}
-
-function fakeV2(options = {}) {
-  return fakeCore(loadV2Core(), options);
-}
-
-function fakeV4(options = {}) {
-  return fakeCore(loadV4Core(), options);
+function fakeV5(options = {}) {
+  return fakeCore(options);
 }
 
 function expectError(fn, code, label, check) {
@@ -203,27 +172,28 @@ function applyRegistryOverridesToStaticFields(staticFields, overrides) {
 // Exported contract
 // ---------------------------------------------------------------------------
 
-test('exported contract: v3 is current core ABI, supported [2,3,4], per-ABI known caps 0xffe/0x1ffe/0x7ffe', () => {
+test('exported contract: ABI v5 is the only supported core ABI with known mask 0x7ffffffe', () => {
+  assert.equal(CORE_ABI_VERSION, 5);
   assert.equal(ANIM_KERNEL_ABI_VERSION, 1);
-  assert.equal(ANIM_KERNEL_CORE_ABI_VERSION, 3);
-  assert.equal(ANIM_KERNEL_CORE_ABI_VERSION_V4, 4);
-  assert.deepEqual([...ANIM_KERNEL_SUPPORTED_CORE_ABI_VERSIONS], [2, 3, 4]);
+  assert.equal(ANIM_KERNEL_CORE_ABI_VERSION, 5);
+  assert.equal(ANIM_KERNEL_CORE_ABI_VERSION_V5, 5);
+  assert.deepEqual([...ANIM_KERNEL_SUPPORTED_CORE_ABI_VERSIONS], [5]);
   assert.equal(ANIM_KERNEL_CAPABILITY, 0x400);
-  assert.equal(ANIM_KERNEL_KNOWN_CAPABILITIES, 0x1ffe);
-  assert.equal(ANIM_KERNEL_KNOWN_CAPABILITIES_V4, 0x7ffe);
-  assert.deepEqual({ ...ANIM_KERNEL_KNOWN_CAPABILITIES_BY_ABI }, { 2: 0xffe, 3: 0x1ffe, 4: 0x7ffe });
+  assert.equal(ANIM_KERNEL_KNOWN_CAPABILITIES, 0x7ffffffe);
+  assert.equal(ANIM_KERNEL_KNOWN_CAPABILITIES_V5, 0x7ffffffe);
+  assert.deepEqual({ ...ANIM_KERNEL_KNOWN_CAPABILITIES_BY_ABI }, { 5: 0x7ffffffe });
   assert.equal(ANIM_KERNEL_REQUIRED_EXPORTS.length, 12);
 });
 
 // ---------------------------------------------------------------------------
-// Positive acceptance: real dist-v3 core
+// Positive acceptance: real dist-v5 core
 // ---------------------------------------------------------------------------
 
-test('accepts the real dist-v3 unified core (abi 3, caps 0x1ffe) through every source shape', () => {
-  const core = loadV3Core();
-  assert.equal(core.exports.air_core_abi_version(), 3);
+test('accepts the real dist-v5 unified core (abi 5, caps 0x7ffffffe) through every source shape', () => {
+  const core = loadCoreV5();
+  assert.equal(core.exports.air_core_abi_version(), 5);
   assert.equal(core.exports.air_anim_abi_version(), 1);
-  assert.equal(core.capabilities, 0x1ffe);
+  assert.equal(core.capabilities, 0x7ffffffe);
   assert.equal(core.exports.air_core_capabilities(), core.capabilities);
 
   const adapter = createAnimKernelAdapter({ core });
@@ -231,274 +201,183 @@ test('accepts the real dist-v3 unified core (abi 3, caps 0x1ffe) through every s
   assert.equal(adapter.schema, 'anim-kernel-adapter/1');
   assert.equal(adapter.namespace, 'anim');
   assert.equal(adapter.abiVersion, 1);
-  assert.equal(adapter.coreAbiVersion, 3);
+  assert.equal(adapter.coreAbiVersion, 5);
   assert.equal(adapter.capabilities, core.capabilities);
   assert.equal(adapter.capabilities & ANIM_KERNEL_CAPABILITY, ANIM_KERNEL_CAPABILITY);
   assert.equal(adapter.capabilityBit, 0x400);
   assert.equal(adapter.hasCapability(), true);
   const report = adapter.report();
-  assert.equal(report.coreAbiVersion, 3);
+  assert.equal(report.coreAbiVersion, 5);
   assert.equal(report.capabilities, core.capabilities);
   assert.equal(report.abiVersion, 1);
   assert.ok(report.memoryByteLength > 0);
 
-  // Alias keys and adapter passthrough.
   assert.equal(resolveAnimKernelAdapter(adapter), adapter);
   for (const key of ['core', 'unifiedCore', 'animCore', 'binding']) {
     const resolved = resolveAnimKernelAdapter({ [key]: core });
     assert.equal(isAnimKernelAdapter(resolved), true, key);
-    assert.equal(resolved.coreAbiVersion, 3, key);
+    assert.equal(resolved.coreAbiVersion, 5, key);
   }
   const viaExports = resolveAnimKernelAdapter({ exports: core.exports, memory: core.memory });
-  assert.equal(viaExports.coreAbiVersion, 3);
+  assert.equal(viaExports.coreAbiVersion, 5);
   assert.equal(viaExports.capabilities, core.capabilities);
 
-  // Raw wasm bytes / module / direct byte source go through loadCoreWasm (v3 profile).
-  const v3Bytes = readFileSync(CORE_V3_WASM_PATH);
-  assert.equal(createAnimKernelAdapter({ wasmBytes: v3Bytes }).coreAbiVersion, 3);
-  assert.equal(createAnimKernelAdapter({ wasmModule: new WebAssembly.Module(v3Bytes) }).coreAbiVersion, 3);
-  assert.equal(resolveAnimKernelAdapter(new Uint8Array(v3Bytes)).coreAbiVersion, 3);
+  const v5Bytes = readFileSync(CORE_V5_WASM_PATH);
+  assert.equal(createAnimKernelAdapter({ wasmBytes: v5Bytes }).coreAbiVersion, 5);
+  assert.equal(createAnimKernelAdapter({ wasmModule: new WebAssembly.Module(v5Bytes) }).coreAbiVersion, 5);
+  assert.equal(resolveAnimKernelAdapter(new Uint8Array(v5Bytes)).coreAbiVersion, 5);
 
-  // Bootstrap result (abi 3) carrying the anim namespace binding.
-  const boot = bootstrapCore(core, { abi: 3, require: ['anim'] });
+  const boot = bootstrapCore(core, { abi: 5, require: ['anim'] });
   const viaBoot = createAnimKernelAdapter({ bootstrap: boot });
-  assert.equal(viaBoot.coreAbiVersion, 3);
+  assert.equal(viaBoot.coreAbiVersion, 5);
   assert.equal(viaBoot.capabilities, core.capabilities);
 
-  // Transition registry binds the v3 core eagerly.
   const registry = createAnimTransitionRegistry({ core });
   assert.equal(registry.size, 0);
   registry.dispose();
-});
-
-test('ABI v2 handles stay accepted alongside v3 (0xffe known mask)', () => {
-  const core = loadV2Core();
-  assert.equal(core.exports.air_core_abi_version(), 2);
-  assert.equal(core.exports.air_anim_abi_version(), 1);
-  assert.equal(core.capabilities, 0xffe);
-  const adapter = createAnimKernelAdapter({ core });
-  assert.equal(adapter.coreAbiVersion, 2);
-  assert.equal(adapter.capabilities, 0xffe);
-  assert.equal(createAnimKernelAdapter({ wasmBytes: readFileSync(CORE_V2_WASM_PATH) }).coreAbiVersion, 2);
-  assert.equal(resolveAnimKernelAdapter(new Uint8Array(readFileSync(CORE_V2_WASM_PATH))).coreAbiVersion, 2);
-  const boot = bootstrapCore(core, { abi: 2, require: ['anim'] });
-  assert.equal(createAnimKernelAdapter({ bootstrap: boot }).coreAbiVersion, 2);
-  // Minimal v2 mask carrying only CAP_ANIM is accepted.
-  const minimal = createAnimKernelAdapter({ core: fakeV2({ coreCaps: 0x400 }) });
-  assert.equal(minimal.capabilities, 0x400);
-  assert.equal(minimal.coreAbiVersion, 2);
-});
-
-test('accepts the real dist-v4 unified core (abi 4, caps 0x7ffe) and keeps per-ABI masks', () => {
-  const core = loadV4Core();
-  assert.equal(core.exports.air_core_abi_version(), 4);
-  assert.equal(core.exports.air_anim_abi_version(), 1);
-  assert.equal(core.capabilities, 0x7ffe);
-  assert.equal(core.exports.air_core_capabilities(), core.capabilities);
-
-  const adapter = createAnimKernelAdapter({ core });
-  assert.equal(isAnimKernelAdapter(adapter), true);
-  assert.equal(adapter.schema, 'anim-kernel-adapter/1');
-  assert.equal(adapter.namespace, 'anim');
-  assert.equal(adapter.abiVersion, 1);
-  assert.equal(adapter.coreAbiVersion, 4);
-  assert.equal(adapter.capabilities, 0x7ffe);
-  assert.equal(adapter.capabilities & ANIM_KERNEL_CAPABILITY, ANIM_KERNEL_CAPABILITY);
-  assert.equal(adapter.capabilityBit, 0x400);
-  assert.equal(adapter.hasCapability(), true);
-  const report = adapter.report();
-  assert.equal(report.coreAbiVersion, 4);
-  assert.equal(report.capabilities, 0x7ffe);
-  assert.equal(report.abiVersion, 1);
-  assert.ok(report.memoryByteLength > 0);
-
-  // Raw wasm bytes go through the dual-ABI core loader (v4 profile first).
-  const v4Bytes = readFileSync(CORE_V4_WASM_PATH);
-  assert.equal(createAnimKernelAdapter({ wasmBytes: v4Bytes }).coreAbiVersion, 4);
-  assert.equal(createAnimKernelAdapter({ wasmModule: new WebAssembly.Module(v4Bytes) }).coreAbiVersion, 4);
-  assert.equal(resolveAnimKernelAdapter(new Uint8Array(v4Bytes)).coreAbiVersion, 4);
-
-  // Bootstrap result (abi 4) carrying the anim namespace binding.
-  const boot = bootstrapCore(core, { abi: 4, require: ['anim'] });
-  const viaBoot = createAnimKernelAdapter({ bootstrap: boot });
-  assert.equal(viaBoot.coreAbiVersion, 4);
-  assert.equal(viaBoot.capabilities, 0x7ffe);
-
-  // v4 minimal mask carrying only CAP_ANIM is accepted; full 0x7ffe accepted.
-  const minimal = createAnimKernelAdapter({ core: fakeV4({ coreCaps: 0x400 }) });
-  assert.equal(minimal.coreAbiVersion, 4);
-  assert.equal(minimal.capabilities, 0x400);
-  const full = createAnimKernelAdapter({ core: fakeV4({ coreCaps: 0x7ffe }) });
-  assert.equal(full.coreAbiVersion, 4);
-  assert.equal(full.capabilities, 0x7ffe);
-
-  // v3 stays on its 0x1ffe known mask: v4-only bits are unknown on v3.
-  expectError(
-    () => createAnimKernelAdapter({ core: fakeV3({ coreCaps: 0x7ffe }) }),
-    ANIM_KERNEL_ERROR.CAPABILITIES_INVALID,
-    'v3 rejects 0x7ffe',
-  );
-  // v4 rejects bits above 0x7ffe and masks lacking CAP_ANIM.
-  expectError(
-    () => createAnimKernelAdapter({ core: fakeV4({ coreCaps: 0xfffe }) }),
-    ANIM_KERNEL_ERROR.CAPABILITIES_INVALID,
-    'v4 unknown bits',
-  );
-  expectError(
-    () => createAnimKernelAdapter({ core: fakeV4({ coreCaps: 0x7bfe }) }),
-    ANIM_KERNEL_ERROR.CAPABILITY_MISSING,
-    'v4 missing CAP_ANIM',
-    (error) => {
-      assert.equal(error.capabilityBit, 0x400);
-      assert.equal(error.capabilities, 0x7bfe);
-    },
-  );
 });
 
 // ---------------------------------------------------------------------------
 // Fail-closed negatives
 // ---------------------------------------------------------------------------
 
-test('fail-closed: unsupported core ABI versions are rejected with the supported list', () => {
-  for (const abi of [0, 1, 5, 7]) {
+test('fail-closed: ABI 1-4 profiles and non-ABI5 core version probes are rejected with expected 5 / supported [5]', () => {
+  const masksByAbi = { 1: 0x7e, 2: 0xffe, 3: 0x1ffe, 4: 0x7ffe };
+  for (const [abi, caps] of Object.entries(masksByAbi)) {
+    const numericAbi = Number(abi);
     expectError(
-      () => createAnimKernelAdapter({ core: fakeV3({ coreAbi: abi, coreCaps: 0x1ffe }) }),
+      () => createAnimKernelAdapter({ core: fakeV5({ coreAbi: numericAbi, coreCaps: caps }) }),
       ANIM_KERNEL_ERROR.CORE_ABI_VERSION_MISMATCH,
-      `v3-shaped core abi ${abi}`,
+      `synthetic core abi ${abi}`,
       (error) => {
-        assert.equal(error.actual, abi);
-        assert.equal(error.expected, 3);
-        assert.deepEqual([...error.supported], [2, 3, 4]);
+        assert.equal(error.actual, numericAbi);
+        assert.equal(error.expected, 5);
+        assert.deepEqual([...error.supported], [5]);
         assert.equal(error.namespace, 'anim');
       },
     );
   }
-  // v1 cores never carried air_anim_*: rejected as ABI mismatch.
+
+  for (const abi of [0, 6, 7]) {
+    expectError(
+      () => createAnimKernelAdapter({ core: fakeV5({ coreAbi: abi, coreCaps: 0x7ffffffe }) }),
+      ANIM_KERNEL_ERROR.CORE_ABI_VERSION_MISMATCH,
+      `synthetic core abi ${abi}`,
+      (error) => {
+        assert.equal(error.actual, abi);
+        assert.equal(error.expected, 5);
+      },
+    );
+  }
+
   expectError(
-    () => createAnimKernelAdapter({ core: fakeV2({ coreAbi: 1, coreCaps: 0xffe }) }),
-    ANIM_KERNEL_ERROR.CORE_ABI_VERSION_MISMATCH,
-    'v2-shaped core abi 1',
-  );
-  // Non-u32 probe results are malformed output.
-  expectError(
-    () => createAnimKernelAdapter({ core: fakeV3({ coreAbi: 'x' }) }),
+    () => createAnimKernelAdapter({ core: fakeV5({ coreAbi: 'x' }) }),
     ANIM_KERNEL_ERROR.MALFORMED_OUTPUT,
     'string abi probe',
   );
+
+  // Loader and bootstrap reject legacy options.abi profiles with typed codes.
+  const bytes = readFileSync(CORE_V5_WASM_PATH);
+  for (const abi of [1, 2, 3, 4]) {
+    assert.throws(
+      () => loadCoreWasm({ wasmBytes: bytes, abi }),
+      (err) => err && err.code === 'CORE_LOADER_INVALID_OPTIONS',
+      `loadCoreWasm abi ${abi}`,
+    );
+    assert.throws(
+      () => bootstrapCore(loadCoreV5(), { abi }),
+      (err) => err && err.code === 'CORE_BOOTSTRAP_INVALID_OPTIONS',
+      `bootstrapCore abi ${abi}`,
+    );
+  }
 });
 
-test('fail-closed: per-ABI capability masks (v3 0x1ffe / v2 0xffe), reserved/unknown bits and missing CAP_ANIM', () => {
-  // v3 unknown bit 0x2000 (beyond 0x1ffe).
+test('fail-closed: ABI5 capability masks (0x7ffffffe), unknown/reserved bits, missing CAP_ANIM and wrapper mismatches', () => {
+  for (const mask of [0x80000000, 0x80000400, 0xffffffff]) {
+    expectError(
+      () => createAnimKernelAdapter({ core: fakeV5({ coreCaps: mask }) }),
+      ANIM_KERNEL_ERROR.CAPABILITIES_INVALID,
+      `unknown bits ${mask.toString(16)}`,
+    );
+  }
   expectError(
-    () => createAnimKernelAdapter({ core: fakeV3({ coreCaps: 0x2000 }) }),
+    () => createAnimKernelAdapter({ core: fakeV5({ coreCaps: 0x7fffffff }) }),
     ANIM_KERNEL_ERROR.CAPABILITIES_INVALID,
-    'v3 unknown bit only',
+    'reserved bit 0',
   );
   expectError(
-    () => createAnimKernelAdapter({ core: fakeV3({ coreCaps: 0x1ffe | 0x2000 }) }),
-    ANIM_KERNEL_ERROR.CAPABILITIES_INVALID,
-    'v3 known + unknown bit',
-  );
-  // Reserved bit 0 always rejected.
-  expectError(
-    () => createAnimKernelAdapter({ core: fakeV3({ coreCaps: 0x1fff }) }),
-    ANIM_KERNEL_ERROR.CAPABILITIES_INVALID,
-    'v3 reserved bit',
-  );
-  // v3 without CAP_ANIM fails closed.
-  expectError(
-    () => createAnimKernelAdapter({ core: fakeV3({ coreCaps: 0x1bfe }) }),
+    () => createAnimKernelAdapter({ core: fakeV5({ coreCaps: 0x7ffffbfe }) }),
     ANIM_KERNEL_ERROR.CAPABILITY_MISSING,
-    'v3 no CAP_ANIM',
+    'ABI5 no CAP_ANIM',
     (error) => {
       assert.equal(error.capabilityBit, 0x400);
-      assert.equal(error.capabilities, 0x1bfe);
+      assert.equal(error.capabilities, 0x7ffffbfe);
     },
   );
-  // v2 profile known mask is 0xffe: bit 12 (CAP_ARENA_HANDOFF) is unknown on v2.
   expectError(
-    () => createAnimKernelAdapter({ core: fakeV2({ coreCaps: 0x1ffe }) }),
-    ANIM_KERNEL_ERROR.CAPABILITIES_INVALID,
-    'v2 with v3 arena bit',
-  );
-  expectError(
-    () => createAnimKernelAdapter({ core: fakeV2({ coreCaps: 0xffe | 0x2000 }) }),
-    ANIM_KERNEL_ERROR.CAPABILITIES_INVALID,
-    'v2 unknown bit',
-  );
-  // v2 without CAP_ANIM.
-  expectError(
-    () => createAnimKernelAdapter({ core: fakeV2({ coreCaps: 0xbfe }) }),
-    ANIM_KERNEL_ERROR.CAPABILITY_MISSING,
-    'v2 no CAP_ANIM',
-  );
-  // Wrapper mask must agree with the probe under the same ABI profile.
-  expectError(
-    () => createAnimKernelAdapter({ core: fakeV3({ wrapperCaps: 0xffe }) }),
+    () => createAnimKernelAdapter({ core: fakeV5({ wrapperCaps: 0x7ffffffa }) }),
     ANIM_KERNEL_ERROR.CAPABILITIES_MISMATCH,
-    'v3 wrapper mismatch',
+    'wrapper mismatch',
   );
   expectError(
-    () => createAnimKernelAdapter({ core: fakeV3({ wrapperCaps: 0x3ffe }) }),
+    () => createAnimKernelAdapter({ core: fakeV5({ wrapperCaps: 0x80000400 }) }),
     ANIM_KERNEL_ERROR.CAPABILITIES_INVALID,
-    'v3 wrapper unknown bits',
+    'wrapper unknown bits',
   );
   expectError(
-    () => createAnimKernelAdapter({ core: fakeV3({ wrapperCaps: 'x' }) }),
+    () => createAnimKernelAdapter({ core: fakeV5({ wrapperCaps: 'x' }) }),
     ANIM_KERNEL_ERROR.CAPABILITIES_INVALID,
-    'v3 wrapper non-number',
+    'wrapper non-number',
   );
-  // Minimal v3 mask carrying only CAP_ANIM is accepted.
-  const minimal = createAnimKernelAdapter({ core: fakeV3({ coreCaps: 0x400 }) });
+  const minimal = createAnimKernelAdapter({ core: fakeV5({ coreCaps: 0x400 }) });
   assert.equal(minimal.capabilities, 0x400);
-  assert.equal(minimal.coreAbiVersion, 3);
-  // Full v3 mask incl. CAP_ARENA_HANDOFF accepted.
-  const full = createAnimKernelAdapter({ core: fakeV3({ coreCaps: 0x1ffe }) });
-  assert.equal(full.capabilities, 0x1ffe);
+  assert.equal(minimal.coreAbiVersion, 5);
+  const full = createAnimKernelAdapter({ core: fakeV5({ coreCaps: 0x7ffffffe }) });
+  assert.equal(full.capabilities, 0x7ffffffe);
+  assert.equal(full.coreAbiVersion, 5);
 });
 
-test('fail-closed: v3 core probes, exports, namespace ABI and memory conflicts', () => {
-  const core = loadV3Core();
-  // Missing air_core_* probes (standalone artifacts are not accepted).
+test('fail-closed: core probes, exports, namespace ABI and memory conflicts', () => {
+  const core = loadCoreV5();
   const noProbes = { memory: core.memory };
   for (const name of ANIM_KERNEL_REQUIRED_EXPORTS) noProbes[name] = core.exports[name];
   expectError(
     () => createAnimKernelAdapter({ core: { exports: noProbes, memory: core.memory } }),
     ANIM_KERNEL_ERROR.CORE_PROBES_MISSING,
-    'v3 missing probes',
+    'missing probes',
   );
   for (const missing of ['air_anim_sample', 'air_anim_session_new', 'air_anim_set_keyframes', 'air_anim_abi_version']) {
     expectError(
-      () => createAnimKernelAdapter({ core: fakeV3({ removeExport: missing }) }),
+      () => createAnimKernelAdapter({ core: fakeV5({ removeExport: missing }) }),
       ANIM_KERNEL_ERROR.MISSING_EXPORTS,
-      `v3 missing ${missing}`,
+      `missing ${missing}`,
     );
   }
   expectError(
-    () => createAnimKernelAdapter({ core: fakeV3({ overrideExports: { air_anim_abi_version: () => 2 } }) }),
+    () => createAnimKernelAdapter({ core: fakeV5({ overrideExports: { air_anim_abi_version: () => 2 } }) }),
     ANIM_KERNEL_ERROR.ABI_VERSION_MISMATCH,
-    'v3 anim namespace abi 2',
+    'anim namespace abi 2',
   );
   expectError(
-    () => createAnimKernelAdapter({ core: fakeV3({ overrideExports: { air_anim_abi_version: () => 'x' } }) }),
+    () => createAnimKernelAdapter({ core: fakeV5({ overrideExports: { air_anim_abi_version: () => 'x' } }) }),
     ANIM_KERNEL_ERROR.MALFORMED_OUTPUT,
-    'v3 anim abi non-number',
+    'anim abi non-number',
   );
   const otherMemory = { buffer: new ArrayBuffer(65536) };
   expectError(
-    () => createAnimKernelAdapter({ core: fakeV3({ memory: otherMemory }) }),
+    () => createAnimKernelAdapter({ core: fakeV5({ memory: otherMemory }) }),
     ANIM_KERNEL_ERROR.MEMORY_MISMATCH,
-    'v3 memory identity mismatch',
+    'memory identity mismatch',
   );
 });
 
 // ---------------------------------------------------------------------------
-// Parity: v3 output equals v2 output and the JS oracle
+// Parity: dist-v5 adapter output equals JS oracle and is source-independent
 // ---------------------------------------------------------------------------
 
-test('v3 sampling parity: adapter output equals v2 adapter and JS oracle on animations/transforms/borders', () => {
-  const adapterV2 = v2Adapter();
-  const adapterV3 = v3Adapter();
+test('ABI5 sampling parity: adapter output matches JS oracle and across independent core handles', () => {
+  const adapterA = createAnimKernelAdapter({ core: loadCoreV5() });
+  const adapterB = createAnimKernelAdapter({ wasmBytes: readFileSync(CORE_V5_WASM_PATH) });
   const pool = makeStringPool();
   const doc = {
     animations: [{ entries: [
@@ -530,31 +409,29 @@ test('v3 sampling parity: adapter output equals v2 adapter and JS oracle on anim
     { nodeId: 10, styleRow: 0, pseudo: 0 },
     { nodeId: 11, styleRow: 1, pseudo: 0 },
   ];
-  const bytes = encodeUst1Doc(doc);
-  const decoded = decodeUst1Doc(bytes);
+  const decoded = decodeUst1Doc(encodeUst1Doc(doc));
   const ust1 = packUst1SideTables(decoded);
   const keyframesWords = encodeKey1Keyframes({ keyframes });
   const kfByLower = keyframesForJs(keyframes);
   for (const t of [0, 125, 250, 500, 750, 1000]) {
     const input = { ust1, keyframes: keyframesWords, styleRows: rows, nodeRows: nodes, timeMs: t, flags: 1 };
-    const resV2 = adapterV2.sampleOnce(input);
-    const resV3 = adapterV3.sampleOnce(input);
-    assert.equal(resV3.status, 0, `v3 sample status t=${t}`);
-    assert.equal(resV3.rows.length, 2, `v3 row count t=${t}`);
+    const resA = adapterA.sampleOnce(input);
+    const resB = adapterB.sampleOnce(input);
+    assert.equal(resA.status, 0, `sample status t=${t}`);
+    assert.equal(resA.rows.length, 2, `row count t=${t}`);
     assert.deepEqual(
-      resV3.rows.map((r) => Array.from(r)),
-      resV2.rows.map((r) => Array.from(r)),
-      `v3 rows == v2 rows t=${t}`,
+      resA.rows.map((r) => Array.from(r)),
+      resB.rows.map((r) => Array.from(r)),
+      `handle A rows == handle B rows t=${t}`,
     );
-    assert.deepEqual(Array.from(resV3.sideTablesWords), Array.from(resV2.sideTablesWords), `v3 side words == v2 t=${t}`);
-    assert.deepEqual(resV3.sideTables, resV2.sideTables, `v3 side tables == v2 t=${t}`);
-    const tables = resV3.sideTables ? resV3.sideTables.tables : decoded.tables;
-    const tablesV2 = resV2.sideTables ? resV2.sideTables.tables : decoded.tables;
+    assert.deepEqual(Array.from(resA.sideTablesWords), Array.from(resB.sideTablesWords), `side words t=${t}`);
+    assert.deepEqual(resA.sideTables, resB.sideTables, `side tables t=${t}`);
+    const tables = resA.sideTables ? resA.sideTables.tables : decoded.tables;
     for (let i = 0; i < rows.length; i += 1) {
-      assertStrictDecode(assert, resV3.rows[i], tables, `v3 strict t=${t} row=${i}`);
-      const actual = decodeSampleRow(resV3.rows[i], tables);
-      const ours = decodeSampleRowFields(resV3.rows[i], resV3.sideTables ? resV3.sideTables : decoded);
-      assertSampleMatches(assert, ours, actual, `v3 fields t=${t} row=${i}`);
+      assertStrictDecode(assert, resA.rows[i], tables, `strict t=${t} row=${i}`);
+      const actual = decodeSampleRow(resA.rows[i], tables);
+      const ours = decodeSampleRowFields(resA.rows[i], resA.sideTables ? resA.sideTables : decoded);
+      assertSampleMatches(assert, ours, actual, `fields t=${t} row=${i}`);
       const js = runJsVisitWithKeyframes({
         row: rows[i],
         tables: decoded.tables,
@@ -566,22 +443,20 @@ test('v3 sampling parity: adapter output equals v2 adapter and JS oracle on anim
         pseudoKey: '',
         flags: 1,
       });
-      assertSampleMatches(assert, actual, js.final, `v3 vs oracle t=${t} row=${i}`);
-      assert.deepEqual(
-        decodeRowOverrides(rows[i], resV3.rows[i], tables),
-        decodeRowOverrides(rows[i], resV2.rows[i], tablesV2),
-        `v3 overrides == v2 overrides t=${t} row=${i}`,
-      );
+      assertSampleMatches(assert, actual, js.final, `ABI5 adapter vs oracle t=${t} row=${i}`);
     }
+    assert.deepEqual(
+      decodeRowOverrides(rows[0], resA.rows[0], tables),
+      decodeRowOverrides(rows[0], resB.rows[0], tables),
+      `overrides deterministic t=${t}`,
+    );
   }
 });
 
-test('v3 transition registry parity: matches v2 adapter registry and JS oracle across frames', () => {
-  const adapterV2 = v2Adapter();
-  const adapterV3 = v3Adapter();
+test('ABI5 transition registry parity: matches JS oracle across frames', () => {
+  const adapter = createAnimKernelAdapter({ core: loadCoreV5() });
   const oracleRegistry = createTransitionRegistryOracle();
-  const registryV2 = createAnimTransitionRegistry({ adapter: adapterV2 });
-  const registryV3 = createAnimTransitionRegistry({ adapter: adapterV3 });
+  const registry = createAnimTransitionRegistry({ adapter: adapter });
   const pool = makeStringPool();
   const doc = {
     animations: [{ entries: [
@@ -590,7 +465,6 @@ test('v3 transition registry parity: matches v2 adapter registry and JS oracle a
       transitionEntry(pool, { property: 'opacity', duration: 0.2, delay: 0.1, timing: 'linear' }),
     ] }],
     transforms: [transformRow([1, 0, 0, 1, 0, 0])],
-    shadows: [shadowRow(1, [shadowLayer({ x: 0, y: 0, blur: 0, spread: 0, color: [0, 0, 0, 1] })])],
     strings: pool.strings,
   };
   const decoded = decodeUst1Doc(encodeUst1Doc(doc));
@@ -606,7 +480,6 @@ test('v3 transition registry parity: matches v2 adapter registry and JS oracle a
     borderStyle: 1,
     radius: [0, 0, 0, 0],
     visibility: 0,
-    shadowRef: 1,
     animationsRef: 1,
   };
   const next = {
@@ -631,31 +504,29 @@ test('v3 transition registry parity: matches v2 adapter registry and JS oracle a
     { t: 950, style: base },
     { t: 1100, style: base },
   ];
-  const nodeV2 = {};
-  const nodeV3 = {};
+  const nodeAdapter = {};
   const nodeOracle = {};
-  for (const frame of frames) {
-    const row = makeStyleRow(frame.style);
-    const staticFields = decodeStatic(row, decoded.tables);
-    const computed = captureComputedForRegistry(staticFields);
-    const oracleResult = oracleRegistry.advance({
-      node: nodeOracle, pseudo: '', computed, transitionRecords, timeMs: frame.t, startMs: 0,
-    });
-    const resV2 = registryV2.advance({
-      node: nodeV2, pseudo: '', computed, transitionRecords, timeMs: frame.t, startMs: 0,
-    });
-    const resV3 = registryV3.advance({
-      node: nodeV3, pseudo: '', computed, transitionRecords, timeMs: frame.t, startMs: 0,
-    });
-    assert.deepEqual(resV3, resV2, `v3 registry result == v2 t=${frame.t}`);
-    assert.equal(resV3.runningCount, oracleResult.runningCount, `runningCount t=${frame.t}`);
-    const overrideKeys = resV3.overrides ? Object.keys(resV3.overrides).length : 0;
-    assert.equal(resV3.trackCount, overrideKeys, `trackCount == override keys t=${frame.t}`);
-    assert.ok(resV3.trackCount <= oracleResult.trackCount, `trackCount t=${frame.t}`);
-    const oracleStyle = applyRegistryOverridesToStaticFields(staticFields, oracleResult.overrides);
-    const adapterStyle = applyRegistryOverridesToStaticFields(staticFields, resV3.overrides);
-    assertSampleMatches(assert, adapterStyle, oracleStyle, `v3 registry parity t=${frame.t}`);
+  try {
+    for (const frame of frames) {
+      const row = makeStyleRow(frame.style);
+      const staticFields = decodeStatic(row, decoded.tables);
+      const computed = captureComputedForRegistry(staticFields);
+      const oracleResult = oracleRegistry.advance({
+        node: nodeOracle, pseudo: '', computed, transitionRecords, timeMs: frame.t, startMs: 0,
+      });
+      const resAdapter = registry.advance({
+        node: nodeAdapter, pseudo: '', computed, transitionRecords, timeMs: frame.t, startMs: 0,
+      });
+      assert.equal(resAdapter.runningCount, oracleResult.runningCount, `runningCount t=${frame.t}`);
+      const overrideKeys = resAdapter.overrides ? Object.keys(resAdapter.overrides).length : 0;
+      assert.equal(resAdapter.trackCount, overrideKeys, `trackCount == override keys t=${frame.t}`);
+      assert.ok(resAdapter.trackCount <= oracleResult.trackCount, `trackCount t=${frame.t}`);
+      const oracleStyle = applyRegistryOverridesToStaticFields(staticFields, oracleResult.overrides);
+      const adapterStyle = applyRegistryOverridesToStaticFields(staticFields, resAdapter.overrides);
+      assertSampleMatches(assert, adapterStyle, oracleStyle, `registry parity t=${frame.t}`);
+    }
+  } finally {
+    registry.clear();
+    registry.dispose();
   }
-  registryV2.clear();
-  registryV3.clear();
 });
