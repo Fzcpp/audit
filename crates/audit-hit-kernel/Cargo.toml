@@ -9,10 +9,10 @@ description = "Audit core ABI v2 Phase 5 hit-test kernel slice: HIT1 scene blob 
 
 [lib]
 name = "audit_hit_kernel"
-# cdylib: standalone dist/audit_hit_kernel.wasm for cross-language parity;
-# rlib: linked into audit-core later with default-features = false so the
-# eleven air_hit_* exports stay out of the core v1 module.
-crate-type = ["cdylib", "rlib"]
+# rlib-only: linked into the unified audit-core wasm (crates/audit-core/dist-v5)
+# with default-features = false so the eleven air_hit_* exports stay out of the
+# core v1 module.
+crate-type = ["rlib"]
 
 [features]
 default = ["wasm-abi"]

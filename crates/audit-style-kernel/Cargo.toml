@@ -11,19 +11,19 @@ description = "Audit style kernel PoC: native APR1 v1 decode, bucket-indexed sel
 default = []
 # M245 / core ABI v3: adds the `air_style_publish_segments` and
 # `air_style_segment_id` handoff-producer exports (17 `air_style_*` functions,
-# 20 wasm exports). Off by default so the standalone default dist keeps
+# 20 wasm exports). Off by default so the default surface keeps
 # 15 functions / 18 exports and core abi-v2 stays 156/159.
 abi-v3 = []
 # M252: adds the `air_style_content_count` / `air_style_content_ptr` /
 # `air_style_content_len` ContentInfo (`SCT1` table) exports (18 `air_style_*`
 # functions / 21 wasm exports with content-info alone, 20 / 23 combined with
-# abi-v3). Off by default so the standalone default dist keeps 15 / 18 and
-# the abi-v3 dist keeps 17 / 20.
+# abi-v3). Off by default so the default surface keeps 15 / 18 and
+# the abi-v3 surface keeps 17 / 20.
 content-info = []
 # M392: VNODE-1a selector parser slice — adds the `air_style_selector_*`
 # exports (8 functions: abi_version, parse, program_ptr/len, error_code,
 # error_position, error_message_ptr/len) backed by `src/selector_parse.rs`.
-# Off by default so the committed default / abi-v3 / content-info surfaces
+# Off by default so the default / abi-v3 / content-info surfaces
 # stay frozen (23 `air_style_*` functions / 26 wasm exports with
 # `selector-parse` alone; 28 / 31 combined with abi-v3 + content-info).
 selector-parse = []
@@ -31,14 +31,14 @@ selector-parse = []
 # `air_style_selector_query_*` exports (abi_version, program_ensure, query,
 # result_count, result_ptr) backed by `src/selector_query.rs` (CSP1 query
 # decoder + VQ1 snapshot decoder + matcher). Implies `selector-parse`; off by
-# default so the committed dists stay byte-identical (28 `air_style_*`
+# default so the surfaces stay byte-identical (28 `air_style_*`
 # functions / 31 wasm exports with `selector-query` alone).
 selector-query = ["selector-parse"]
 # M489: PARSE-1d values parse slice — adds the 11 `air_style_value_*`
 # exports (abi_version, parse_length, parse_color, parse_filter,
 # parse_transform, result_ptr, result_count, result_stride, text_ptr,
 # text_len, error_code) backed by `src/values_parse.rs` (bounded C ABI over
-# `src/values.rs`). Off by default so the existing committed dists stay
+# `src/values.rs`). Off by default so the existing surfaces stay
 # byte-identical (26 `air_style_*` functions / 29 wasm exports with
 # `values-parse` alone).
 values-parse = []
@@ -49,7 +49,7 @@ values-parse = []
 # `src/inline_grammar.rs` (bounded C ABI port of `src/air-vnode/style.mjs`
 # inline parsing / SHORTHAND_LONGHANDS expansion and the
 # `src/air-vnode/style-grammar.mjs` longhand validators). Off by default so
-# the existing committed dists stay byte-identical (26 `air_style_*`
+# the existing surfaces stay byte-identical (26 `air_style_*`
 # functions / 29 wasm exports with `inline-parse` alone).
 inline-parse = []
 # M514/M519: CSS `clip-path` <geometry-box> keyword parsing — no new basic-shape
@@ -65,13 +65,13 @@ inline-parse = []
 # functions / 21 wasm exports with `clip-geometry-box` alone; core_embed.rs
 # registers only the 2 map exports under cfg, so the embed surface is 17
 # functions with the feature on and stays 15 with it off). Off by default
-# so the existing committed dists stay byte-identical.
+# so the existing surfaces stay byte-identical.
 clip-geometry-box = []
 # M545: parser probe `air_style_clip_parse_box_kind` split out of the
 # `clip-geometry-box` feature so the unified core (which links
 # `clip-geometry-box` for the refbox map exports) no longer exports the
-# test probe. Implies `clip-geometry-box`; off by default so the standalone
-# `dist-clip-geometry-box` profile keeps its exact 21 exports (probe included)
+# test probe. Implies `clip-geometry-box`; off by default so the
+# `clip-geometry-box` profile keeps its exact 21 exports (probe included)
 # by building with `--features clip-parse-box-probe` while the core drops the
 # probe symbol cleanly at link time.
 clip-parse-box-probe = ["clip-geometry-box"]
@@ -80,7 +80,7 @@ clip-parse-box-probe = ["clip-geometry-box"]
 # background_position, background_size, clip_path, animation_shorthand,
 # transition_shorthand) backed by `src/values_ext.rs`, sharing the
 # `values-parse` result/text buffers and accessors. Implies `values-parse`;
-# off by default so every existing committed dist stays byte-identical
+# off by default so every existing surface stays byte-identical
 # (values-parse-ext alone is 20 functions / 23 wasm exports; combined with
 # inline-parse-ext 31 / 34).
 values-parse-ext = ["values-parse"]
@@ -88,19 +88,19 @@ values-parse-ext = ["values-parse"]
 # `air_style_inline_serialize_*` exports (serialize_entries,
 # serialize_result_ptr, serialize_result_len) backed by `src/inline_ext.rs`
 # (`inline::serialize_entries` over the thread-local inline entries). Implies
-# `inline-parse`; off by default so every existing committed dist stays
+# `inline-parse`; off by default so every existing surface stays
 # byte-identical (inline-parse-ext alone is 14 functions / 17 wasm exports).
 inline-parse-ext = ["inline-parse"]
 # M591 CARR-A: session-owned SCX1 (48-word computed extras rows) and SCR1
 # (raw custom property entries) side tables behind 8 additive
 # `air_style_extras_*` / `air_style_custom_props_*` exports. Off by default so
-# standalone default audit-style-kernel wasm stays byte-identical (15 / 18).
+# the default audit-style-kernel surface stays byte-identical (15 / 18).
 computed-extras = []
 
 [lib]
 name = "audit_style_kernel"
-# cdylib: standalone dist/audit_style_kernel.wasm; rlib: linked into audit-core.
-crate-type = ["cdylib", "rlib"]
+# rlib-only: linked into the unified audit-core wasm (crates/audit-core/dist-v5).
+crate-type = ["rlib"]
 
 [dependencies]
 audit-arena = { path = "../audit-arena" }

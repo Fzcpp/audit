@@ -9,13 +9,14 @@ description = "Audit animation/transition sampling kernel (core ABI v2 Phase 6/4
 
 [lib]
 name = "audit_anim_kernel"
-# cdylib: standalone dist/audit_anim_kernel.wasm; rlib: linked into audit-core later.
-crate-type = ["cdylib", "rlib"]
+# rlib-only: linked into the unified audit-core wasm
+# (crates/audit-core/dist-v5); leaf crates never build a standalone cdylib.
+crate-type = ["rlib"]
 
 [features]
-# The `air_anim_*` wasm C ABI export module is on by default for standalone
-# builds; when the crate is linked as an rlib into a unified core, the core
-# can turn it off (the namespace surface stays available through core_embed).
+# The `air_anim_*` wasm C ABI export module is on by default; the unified
+# core (crates/audit-core) links this crate as an rlib and can turn it off
+# (the namespace surface stays available through core_embed).
 default = ["wasm-abi"]
 wasm-abi = []
 # Additive opt-in animation ABI extension (M279): extends the existing
@@ -29,10 +30,10 @@ anim-v2 = []
 
 [dependencies]
 # UST1 codec only (default-features = false keeps the ust1_* test-harness wasm
-# ABI out of any linked cdylib). The CSS value parser is reused by source
+# ABI out of the unified core). The CSS value parser is reused by source
 # path in lib.rs from `crates/audit-style-kernel/src/values.rs` instead of a
 # path dependency: linking the style kernel rlib would leak its 15
-# `air_style_*` #[no_mangle] exports into this crate's standalone wasm.
+# `air_style_*` #[no_mangle] exports into this crate's linked surface.
 audit-ust1 = { path = "../audit-ust1", default-features = false }
 
 [profile.release]
