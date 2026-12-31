@@ -37,12 +37,15 @@ import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 
 import { createAirGameBoot } from '../../src/air-web-boot/index.mjs';
+import { bakeCssTextsToPrecompiledTable } from '../../tools/air-compiler/bake-rules.mjs';
 import {
   createFakeEnv,
   createFakeHost,
   createRecordingEvaluator,
   createStubAssemblyFactory,
 } from '../air-web-boot/helpers.mjs';
+
+const BAKED_RULES = bakeCssTextsToPrecompiledTable([]);
 
 const here = dirname(fileURLToPath(import.meta.url)); // .../audit/test/m733-crossy-road-audit
 const auditRoot = join(here, '..', '..');
@@ -88,6 +91,8 @@ function ownedHostBoot(envBundle, gameAttrs, extraOptions = {}) {
         },
       }).evaluate,
       mode: 'webgl2-3d',
+      precompiledRules: BAKED_RULES.bytes,
+      keyframes: BAKED_RULES.keyframes,
       ...extraOptions,
       deps: {
         createAssembly: createStubAssemblyFactory({}),
@@ -170,7 +175,7 @@ test('air-style parses the menu gradient/shadow/filter idioms', () => {
 });
 
 test('air-runtime/air-render paint backdrop-blur items and gradients', () => {
-  const plan = read(join(auditRoot, 'src/air-runtime/render-plan.mjs'));
+  const plan = read(join(auditRoot, 'src/air-runtime/render-plan-core.mjs'));
   assert.match(plan, /BACKDROP_BLUR/, 'BACKDROP_BLUR items emitted for backdrop-filter blur');
   assert.match(plan, /gradientFallback/, 'repeating-gradient fallbacks recorded');
   assert.match(plan, /angled-repeating/, 'angled repeating fallback reason present');
