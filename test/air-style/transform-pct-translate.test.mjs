@@ -1,11 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 
-import {
-  StyleResolver,
-  parseTransform,
-  resolveTransformPercentMatrix,
-} from '../../src/air-style/resolver.mjs';
+import { createValueCoreAdapter } from '../../src/air-style/value-core-adapter.mjs';
+import { resolveTransformPercentMatrix } from '../../src/air-style/transform-percent.mjs';
+import { createKernelTestHarness } from './helpers/kernel-test-harness.mjs';
 import { STYLE_V2_SIDE_REF } from '../../src/air-contracts/style-record-v2.mjs';
 import { doc, el } from './helpers.mjs';
 
@@ -17,8 +17,23 @@ import { doc, el } from './helpers.mjs';
 // prefix preceding each translate) and internTransform stores that record
 // shape behind TRANSFORM_REF. resolveTransformPercentMatrix folds a record
 // (or a plain matrix) back to a 6-number matrix for a concrete border box.
+//
+// parseTransform is the real value kernel (unified dist-v5 core bound through
+// value-core-adapter); the JS values.mjs parser is not used as an oracle.
 
 const VP = { width: 1000, height: 900 };
+
+const CORE_WASM_URL = new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url);
+const coreInstance = new WebAssembly.Instance(
+  new WebAssembly.Module(new Uint8Array(readFileSync(fileURLToPath(CORE_WASM_URL)))),
+  {},
+);
+const valueAdapter = createValueCoreAdapter({
+  exports: coreInstance.exports,
+  memory: coreInstance.exports.memory,
+});
+
+const parseTransform = (text, options) => valueAdapter.parseTransform(text, options);
 
 function nearMatrix(actual, expected, eps = 1e-9) {
   assert.ok(Array.isArray(actual), 'matrix present');
@@ -159,28 +174,41 @@ test('m922 percent translates intern as records behind TRANSFORM_REF', () => {
   const shifted = el('div', { style: { transform: 'translate(10px, 20px)' } });
   const again = el('div', { style: { transform: 'translateX(-50%)' } });
   const root = doc([centered, shifted, again]);
-  const res = new StyleResolver().resolveTree(root, { viewport: VP });
-  const refCentered = res.stylesV2.get(centered)[STYLE_V2_SIDE_REF.transformTableId];
-  const refAgain = res.stylesV2.get(again)[STYLE_V2_SIDE_REF.transformTableId];
-  const refShifted = res.stylesV2.get(shifted)[STYLE_V2_SIDE_REF.transformTableId];
-  assert.ok(refCentered > 0, 'percent translate has a transforms side row ref');
-  assert.equal(refCentered, refAgain, 'identical percent lists dedupe to one handle');
-  assert.notEqual(refCentered, refShifted);
-  const entry = res.sideTablesV2.transforms[refCentered - 1];
-  assert.ok(entry && typeof entry === 'object' && !Array.isArray(entry));
-  nearMatrix(entry.matrix, [1, 0, 0, 1, 0, 0]);
-  assert.equal(entry.translatePercentX, -50);
-  assert.equal(entry.translatePercentY, 0);
-  assert.equal(entry.translatePercentCrossX, 0);
-  assert.equal(entry.translatePercentCrossY, 0);
-  const shiftedEntry = res.sideTablesV2.transforms[refShifted - 1];
-  nearMatrix(shiftedEntry.matrix, [1, 0, 0, 1, 10, 20]);
-  assert.equal(shiftedEntry.translatePercentX, 0);
-  assert.equal(shiftedEntry.translatePercentY, 0);
-  assert.equal(res.sideTablesV2.transforms.length, 2);
-  // The record folds against the element box: -50% of 200px is -100px even
-  // though the viewport is 1000px wide.
-  nearMatrix(resolveTransformPercentMatrix({ ...entry, pctW: [entry.translatePercentX, 0], pctH: [entry.translatePercentY, 0] }, 200, 80), [1, 0, 0, 1, -100, 0]);
+  const h = createKernelTestHarness([]);
+  try {
+    h.resolveTree(root, { viewport: VP });
+    const refCentered = h.getStyleRecordV2(centered)[STYLE_V2_SIDE_REF.transformTableId];
+    const refAgain = h.getStyleRecordV2(again)[STYLE_V2_SIDE_REF.transformTableId];
+    const refShifted = h.getStyleRecordV2(shifted)[STYLE_V2_SIDE_REF.transformTableId];
+    assert.ok(refCentered > 0, 'percent translate has a transforms side row ref');
+    assert.equal(refCentered, refAgain, 'identical percent lists dedupe to one handle');
+    assert.notEqual(refCentered, refShifted);
+    const transforms = h.getStyleRecordV2SideTables().transforms;
+    const entry = transforms[refCentered - 1];
+    assert.ok(entry && typeof entry === 'object' && !Array.isArray(entry));
+    nearMatrix(entry.matrix, [1, 0, 0, 1, 0, 0]);
+    assert.equal(entry.translatePercentX, -50);
+    assert.equal(entry.translatePercentY, 0);
+    assert.equal(entry.translatePercentCrossX, 0);
+    assert.equal(entry.translatePercentCrossY, 0);
+    const shiftedEntry = transforms[refShifted - 1];
+    nearMatrix(shiftedEntry.matrix, [1, 0, 0, 1, 10, 20]);
+    assert.equal(shiftedEntry.translatePercentX, 0);
+    assert.equal(shiftedEntry.translatePercentY, 0);
+    assert.equal(transforms.length, 2);
+    // The record folds against the element box: -50% of 200px is -100px even
+    // though the viewport is 1000px wide.
+    nearMatrix(
+      resolveTransformPercentMatrix(
+        { ...entry, pctW: [entry.translatePercentX, 0], pctH: [entry.translatePercentY, 0] },
+        200,
+        80,
+      ),
+      [1, 0, 0, 1, -100, 0],
+    );
+  } finally {
+    h.dispose();
+  }
 });
 
 test('m922 viewport resize does not change the deferred coefficient', () => {

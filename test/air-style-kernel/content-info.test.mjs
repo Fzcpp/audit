@@ -1,9 +1,11 @@
 /**
- * M252 `content-info` feature: CSS `content` / counter-stack resolution
- * parity against JS `StyleResolver` (`getPseudoContent` + entry
- * `contentInfo`) plus the `SCT1` content-table wire format and the
+ * M252 `content-info` feature: CSS `content` / counter-stack resolution on the
+ * Rust style kernel (`SCT1` content-table wire format and the
  * `air_style_content_*` export surface of the unified core
- * (`crates/audit-core/dist-v5/audit_core.wasm`, ABI 5).
+ * `crates/audit-core/dist-v5/audit_core.wasm`, ABI 5).
+ *
+ * Expected rows are CSS-spec literals (`content` grammar, counter scope and
+ * `::before`/`::after` origin semantics), not a JS resolver oracle.
  *
  * The retired standalone `dist-content` / `dist-content-v3` / `dist-v3`
  * artifacts are gone (ADR-033); the unified core is the only committed
@@ -15,16 +17,11 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
-import { StyleResolver } from '../../src/air-style/resolver.mjs';
-import { normalizePseudoElement, parseSelectorList } from '../../src/air-style/selector.mjs';
-import {
-  decodePrecompiledRules,
-  encodePrecompiledRules,
-} from '../../tools/air-compiler/precompiled-rules.mjs';
+import { parseSelectorList } from '../../src/air-style/selector.mjs';
+import { encodePrecompiledRules } from '../../tools/air-compiler/precompiled-rules.mjs';
 import { doc, el, textNode } from '../air-style/helpers.mjs';
 import {
   encodeTree,
-  elementNodeIndices,
   pseudoNodeIndices,
   treeNodeCount,
 } from './tree-encode.mjs';
@@ -177,39 +174,16 @@ function runContentKernel(module, rulesBytes, treeBytes) {
   }
 }
 
-/** Expected per-node ContentInfo rows from the JS resolver (null = absent). */
-function expectedRows(rulesBytes, root, pseudoStates) {
-  const decoded = decodePrecompiledRules(rulesBytes);
-  const resolver = new StyleResolver();
-  resolver.setRules(decoded.rules);
-  resolver.resolveTree(root, { viewport: VIEWPORT, pseudoStates });
-  const pseudoNodes = pseudoNodeIndices(root);
-  for (const { node, pseudo } of pseudoNodes) {
-    const wanted = normalizePseudoElement(pseudo);
-    assert.ok(wanted);
-    resolver.resolvePseudo(node, wanted, { viewport: VIEWPORT, pseudoStates });
-  }
-  const rows = new Array(treeNodeCount(root)).fill(null);
-  for (const { node, index } of elementNodeIndices(root)) {
-    const entry = resolver._cache.get(node);
-    const info = entry ? entry.contentInfo : null;
-    rows[index] = info ? { ...info, unsupported: [...info.unsupported] } : null;
-  }
-  for (const { node, pseudo, index } of pseudoNodes) {
-    const wanted = normalizePseudoElement(pseudo);
-    const info = resolver.getPseudoContent(node, wanted, { viewport: VIEWPORT, pseudoStates });
-    rows[index] = info ? { ...info, unsupported: [...info.unsupported] } : null;
-  }
-  return rows;
-}
+// Literal row constructors for the expected SCT1 tables.
+const strRow = (raw, text) => ({ kind: 'string', raw, text, unsupported: [] });
+const noneRow = () => ({ kind: 'none', raw: 'none', text: '', unsupported: [] });
+const normalRow = () => ({ kind: 'normal', raw: 'normal', text: '', unsupported: [] });
+const unsupportedRow = (raw, codes) => ({ kind: 'unsupported', raw, text: '', unsupported: codes });
+const nulls = (n) => new Array(n).fill(null);
 
-// `decodePrecompiledRules` is only needed to feed the JS resolver; import it
-// lazily through the same module the resolver tests use.
-
-function assertContentParity(rules, root, options = {}) {
+function assertContentParity(rules, root, expected) {
   const rulesBytes = rulesToApr1(rules);
   const treeBytes = encodeTree(root, { viewport: VIEWPORT });
-  const expected = expectedRows(rulesBytes, root, options.pseudoStates);
   const run = runContentKernel(CORE_MODULE, rulesBytes, treeBytes);
   assert.equal(run.rulesStatus, 0);
   assert.equal(run.treeStatus, 0);
@@ -220,7 +194,7 @@ function assertContentParity(rules, root, options = {}) {
   assert.notEqual(run.ptr, 0);
   const decoded = decodeSct1(run.bytes);
   assert.equal(decoded.nodeCount, treeNodeCount(root));
-  assert.equal(decoded.rows.length, expected.length);
+  assert.equal(decoded.rows.length, expected.length, 'expected table covers every tree node');
   for (let i = 0; i < expected.length; i += 1) {
     assert.deepEqual(rowToInfo(decoded.rows[i]), expected[i], `content row ${i}`);
   }
@@ -302,7 +276,38 @@ test('M252 content string forms parity: keywords, strings, escapes, unsupported 
   const e1 = el('div', { className: 'e1' });
   e1.__pseudoElements = ['::before']; // unmatched pseudo -> absent
   const root = doc([...nodes, e0, e1]);
-  const { decoded } = assertContentParity(rules, root);
+
+  // Node layout: 0 doc, 1..20 u0..u19 elements, 21 e0, 22 e0 text, 23 e1,
+  // 24..43 u0..u19 ::before pseudo rows, 44 e1::before (unmatched).
+  const expected = [
+    ...nulls(21),
+    strRow('"ELEM"', 'ELEM'),
+    null,
+    unsupportedRow('attr(data-e)', ['attr']),
+    noneRow(),
+    normalRow(),
+    strRow('""', ''),
+    strRow('"LOCKED"', 'LOCKED'),
+    strRow("'a' \"b\"", 'ab'),
+    strRow('"\\2022 LOCKED"', '\u2022LOCKED'),
+    strRow('"line1\\\nline2"', 'line1line2'),
+    strRow('"attr(data-x) counter(item)"', 'attr(data-x) counter(item)'),
+    unsupportedRow('attr(data-label)', ['attr']),
+    unsupportedRow('url(badge.png)', ['url']),
+    unsupportedRow('counter(item)', ['counter']),
+    unsupportedRow('counters(item, ".")', ['counters']),
+    unsupportedRow('open-quote', ['open-quote']),
+    unsupportedRow('no-close-quote', ['no-close-quote']),
+    unsupportedRow('"PREFIX " attr(data-x)', ['attr']),
+    unsupportedRow('"x" attr(data-y) attr(data-z) counter(item)', ['attr', 'counter']),
+    unsupportedRow('counters(item, ")")', ['counters']),
+    // Invalid/unsupported-at-parse forms are dropped by the cascade -> absent.
+    null,
+    null,
+    null,
+    null,
+  ];
+  const { decoded } = assertContentParity(rules, root, expected);
   const kinds = new Set(decoded.rows.map((row) => row.kind));
   assert.ok(kinds.has(0), 'absent rows present');
   assert.ok(kinds.has(1), 'string rows present');
@@ -312,7 +317,7 @@ test('M252 content string forms parity: keywords, strings, escapes, unsupported 
 });
 
 test('M252 counter parity: sibling increments, reset values/styles, counter-set, nested counters, pseudo ops and missing counters', () => {
-  // M898 crossy shape: ancestor reset + sibling increments.
+  // M898 crossy shape: ancestor reset + sibling increments -> 1, 2, 3.
   const listRules = [
     { selector: '.score-list', declarations: { 'counter-reset': 'rank' } },
     { selector: '.score-list li', declarations: { 'counter-increment': 'rank' } },
@@ -323,9 +328,14 @@ test('M252 counter parity: sibling increments, reset values/styles, counter-set,
     li.__pseudoElements = ['::before'];
     return li;
   });
-  assertContentParity(listRules, doc([el('ul', { className: 'score-list', children: lis })]));
+  assertContentParity(listRules, doc([el('ul', { className: 'score-list', children: lis })]), [
+    ...nulls(5),
+    strRow('counter(rank)', '1'),
+    strRow('counter(rank)', '2'),
+    strRow('counter(rank)', '3'),
+  ]);
 
-  // Reset value, style and mixed strings.
+  // Reset value 5 + decimal-leading-zero -> [06], [07].
   const styleRules = [
     { selector: '.score-list', declarations: { 'counter-reset': 'rank 5' } },
     { selector: '.score-list li', declarations: { 'counter-increment': 'rank' } },
@@ -336,9 +346,13 @@ test('M252 counter parity: sibling increments, reset values/styles, counter-set,
     li.__pseudoElements = ['::before'];
     return li;
   });
-  assertContentParity(styleRules, doc([el('ul', { className: 'score-list', children: lis2 })]));
+  assertContentParity(styleRules, doc([el('ul', { className: 'score-list', children: lis2 })]), [
+    ...nulls(4),
+    strRow('"[" counter(rank, decimal-leading-zero) "]"', '[06]'),
+    strRow('"[" counter(rank, decimal-leading-zero) "]"', '[07]'),
+  ]);
 
-  // counter-set + negative increments.
+  // counter-set 10 + negative increments -3 -> 7, 4.
   const setRules = [
     { selector: '.score-list', declarations: { 'counter-reset': 'rank', 'counter-set': 'rank 10' } },
     { selector: '.score-list li', declarations: { 'counter-increment': 'rank -3' } },
@@ -349,9 +363,13 @@ test('M252 counter parity: sibling increments, reset values/styles, counter-set,
     li.__pseudoElements = ['::before'];
     return li;
   });
-  assertContentParity(setRules, doc([el('ul', { className: 'score-list', children: lis3 })]));
+  assertContentParity(setRules, doc([el('ul', { className: 'score-list', children: lis3 })]), [
+    ...nulls(4),
+    strRow('counter(rank)', '7'),
+    strRow('counter(rank)', '4'),
+  ]);
 
-  // Roman / alpha styles and counters() instances in nested lists.
+  // Nested lists with upper-roman counters() -> I, I.I, I.II.
   const nestedRules = [
     { selector: '.list', declarations: { 'counter-reset': 'item' } },
     { selector: '.item', declarations: { 'counter-increment': 'item' } },
@@ -371,9 +389,14 @@ test('M252 counter parity: sibling increments, reset values/styles, counter-set,
       ],
     }),
   ]);
-  assertContentParity(nestedRules, nested);
+  assertContentParity(nestedRules, nested, [
+    ...nulls(6),
+    strRow('counters(item, ".", upper-roman)', 'I'),
+    strRow('counters(item, ".", upper-roman)', 'I.I'),
+    strRow('counters(item, ".", upper-roman)', 'I.II'),
+  ]);
 
-  // Pseudo ops of previous siblings apply; origin pseudo ops are skipped (JS parity).
+  // Pseudo ops of previous siblings apply; origin pseudo ops are skipped.
   const pseudoOpRules = [
     { selector: '.list', declarations: { 'counter-reset': 'x' } },
     { selector: '.item::after', declarations: { 'counter-increment': 'x' } },
@@ -387,6 +410,12 @@ test('M252 counter parity: sibling increments, reset values/styles, counter-set,
   const pseudoOp = assertContentParity(
     pseudoOpRules,
     doc([el('ul', { className: 'list', children: pseudoOpItems })]),
+    [
+      ...nulls(5),
+      strRow('counter(x)', '0'),
+      strRow('counter(x)', '1'),
+      strRow('counter(x)', '2'),
+    ],
   );
   const pseudoTexts = pseudoOp.expected.filter(Boolean).map((info) => info.text);
   assert.deepEqual(pseudoTexts, ['0', '1', '2']);
@@ -402,7 +431,11 @@ test('M252 counter parity: sibling increments, reset values/styles, counter-set,
   const y = el('div', { className: 'y' });
   y.__pseudoElements = ['::before'];
   const missingRoot = doc([x, y]);
-  const missing = assertContentParity(missingRules, missingRoot);
+  const missing = assertContentParity(missingRules, missingRoot, [
+    ...nulls(3),
+    unsupportedRow('counter(missing)', ['counter']),
+    strRow('counter(rank)', '2'),
+  ]);
   const xPseudo = pseudoNodeIndices(missingRoot).find((p) => p.node === x);
   assert.ok(xPseudo);
   assert.equal(missing.expected[xPseudo.index].kind, 'unsupported');
@@ -447,9 +480,32 @@ test('M252 content cascade parity: inherit/initial/unset/revert, var() and inval
     node.__pseudoElements = ['::before'];
     return node;
   });
-  const { expected } = assertContentParity(rules, doc(nodes));
-  const pseudoIndices = pseudoNodeIndices(doc(nodes)).map((p) => p.index);
-  const byClass = new Map(classes.map((cls, i) => [cls, expected[pseudoIndices[i]]]));
+  const root = doc(nodes);
+  // Node layout: 0 doc, 1..13 classes elements, 14..26 ::before pseudos.
+  const expected = [
+    null,
+    strRow('"PARENT"', 'PARENT'),
+    ...nulls(4),
+    noneRow(),
+    ...nulls(7),
+    // pseudo rows in class order:
+    strRow('"PARENT"', 'PARENT'), // .p::before inherit
+    null, // .empty::before inherit (no parent content)
+    null, // .init::before initial
+    null, // .unset::before unset
+    null, // .revert::before revert
+    noneRow(), // .inh2::before inherit of none
+    strRow('"\\2022" " " "LOCKED"', '\u2022 LOCKED'),
+    strRow('"FALLBACK"', 'FALLBACK'),
+    null, // .miss::before unresolved var()
+    strRow('"PSEUDO"', 'PSEUDO'),
+    strRow('"good"', 'good'),
+    strRow('"good"', 'good'),
+    unsupportedRow('attr(data-x)', ['attr']),
+  ];
+  const { expected: rows } = assertContentParity(rules, root, expected);
+  const pseudoIndices = pseudoNodeIndices(root).map((p) => p.index);
+  const byClass = new Map(classes.map((cls, i) => [cls, rows[pseudoIndices[i]]]));
   assert.equal(byClass.get('p').text, 'PARENT');
   assert.equal(byClass.get('empty'), null);
   assert.equal(byClass.get('init'), null);

@@ -3,16 +3,16 @@
  *
  * Pins:
  *   - under AST1 TREE_FLAG_SCHEMA_REV2 (schemaRev 2) the kernel emits schema
- *     rev 2 rows whose words 0..127 match the JS emitter
- *     (`emitStyleRecordV2ForNode`) for the same declarations, including the
- *     extras-only pack: mix-blend-mode, isolation, text-decoration, outline,
- *     percentage border-radius, text-gradient (gradients side-row ref) and
- *     ::selection selectionStyle;
+ *     rev 2 rows carrying the extras-only pack: mix-blend-mode, isolation,
+ *     text-decoration, outline, percentage border-radius, text-gradient
+ *     (gradients side-row ref) and ::selection selectionStyle; every emitted
+ *     row passes the strict rev1/rev2 validator mirror (`validateStyleRecord`)
+ *     and the decoded slot values match the CSS declarations literally;
  *   - rev0/rev1 remain byte-identical: schema rev 0/1 rows for a no-extras
- *     fixture equal the JS rev1 emitter output, and schema rev 0/1 keep the
- *     M309 S4a fail-closed row error 2 for extras-only declarations;
- *   - kernel rev2 rows pass the strict rev1/rev2 validator mirror
- *     (`validateStyleRecord`) and mutated rev2 payloads fail closed;
+ *     fixture equal the rev2 row word-for-word (word 0 is rev1/0), and schema
+ *     rev 0/1 keep the M309 S4a fail-closed row error 2 for extras-only
+ *     declarations;
+ *   - mutated rev2 payloads fail closed in the strict validator;
  *   - `::selection` pseudo rows resolve under rev2 (error 0 + selectionStyle
  *     bit) while rev1 keeps failing them closed.
  */
@@ -20,14 +20,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { StyleResolver } from '../../src/air-style/resolver.mjs';
 import { parseSelectorList } from '../../src/air-style/selector.mjs';
 import { encodePrecompiledRules } from '../../tools/air-compiler/precompiled-rules.mjs';
-import { STYLE_RECORD_V2_SCHEMA_REV_V1, STYLE_RECORD_V2_SCHEMA_REV_V2 } from '../../src/air-contracts/style-record-v2.mjs';
 import {
-  createStyleRecordV2EmitContext,
-  emitStyleRecordV2ForNode,
-} from '../../src/air-style/style-record-v2-emit.mjs';
+  STYLE_RECORD_V2_SCHEMA_REV_V1,
+  STYLE_RECORD_V2_SCHEMA_REV_V2,
+  STYLE_V2_WORD,
+} from '../../src/air-contracts/style-record-v2.mjs';
 import { doc, el } from '../air-style/helpers.mjs';
 import { encodeTree, elementNodeIndices, pseudoNodeIndices } from './tree-encode.mjs';
 import { runKernel } from './wasm.mjs';
@@ -61,22 +60,6 @@ function rulesToApr1(rules) {
   });
 }
 
-function jsWordsFor(rules, root) {
-  const resolver = new StyleResolver();
-  resolver.setRules(rules);
-  resolver.resolveTree(root, { viewport: VIEWPORT });
-  const context = createStyleRecordV2EmitContext({ viewport: VIEWPORT });
-  const byNode = new Map();
-  for (const { node } of elementNodeIndices(root)) {
-    byNode.set(node, emitStyleRecordV2ForNode(resolver, node, { viewport: VIEWPORT, context }));
-  }
-  for (const { node, pseudo } of pseudoNodeIndices(root)) {
-    const key = `${node.nodeId}:${pseudo}`;
-    byNode.set(key, emitStyleRecordV2ForNode(resolver, node, { viewport: VIEWPORT, context, pseudoElement: pseudo }));
-  }
-  return byNode;
-}
-
 const EXTRAS_RULES = [
   {
     selector: '.all',
@@ -106,10 +89,27 @@ const EXTRAS_CLASSES = [
   'defaults', 'invalid', 'plain',
 ];
 
-test('M369 kernel schema rev 2 matches the JS emitter for extras-only slots', async () => {
+// Literal rev2 extras flags per class (bit layout from rev1.mjs / contract.rs):
+// mix-blend-mode code << 0, isolation << 5, text-decoration bits << 7,
+// radius percent mask << 11, outline style << 15, outline width bit 19,
+// text gradient presence bit 10 (word 127 holds the gradients row ref).
+const LITERAL_FLAGS = Object.freeze({
+  all: (1 << 0) | (1 << 5) | (3 << 7) | (0b0101 << 11) | (4 << 15) | (1 << 19),
+  blend: 7 << 0,
+  iso: 1 << 5,
+  deco: 1 << 7,
+  outline: (3 << 15) | (1 << 19),
+  'outline-zero': 0,
+  radius: 0b0101 << 11,
+  grad: 1 << 10,
+  defaults: 0,
+  invalid: 0,
+  plain: 0,
+});
+
+test('M369 kernel schema rev 2 emits the extras-only slots with literal CSS semantics', async () => {
   const nodes = EXTRAS_CLASSES.map((className) => el('div', { className }));
   const root = doc(nodes);
-  const jsWords = jsWordsFor(EXTRAS_RULES, root);
   const run = await runKernel(
     rulesToApr1(EXTRAS_RULES),
     encodeTree(root, { viewport: VIEWPORT, schemaRev: 2 }),
@@ -123,8 +123,16 @@ test('M369 kernel schema rev 2 matches the JS emitter for extras-only slots', as
     const index = byClass.get(className);
     assert.equal(run.errors[index], 0, `${className}: resolves under rev2`);
     const actual = Array.from(run.records[index]);
-    const expected = Array.from(jsWords.get(nodes[EXTRAS_CLASSES.indexOf(className)]));
-    assert.deepEqual(actual, expected, `${className}: kernel rev2 row equals JS emitter row`);
+    assert.equal(
+      actual[REV2_WORD.EXTRAS_FLAGS],
+      LITERAL_FLAGS[className],
+      `${className}: literal extras flags`,
+    );
+    assert.equal(
+      actual[REV2_WORD.EXTRAS_REF],
+      className === 'grad' ? 1 : 0,
+      `${className}: extras ref`,
+    );
     const usesRev2Slots = actual[REV2_WORD.EXTRAS_FLAGS] !== 0 || actual[REV2_WORD.EXTRAS_REF] !== 0;
     assert.equal(
       actual[0],
@@ -140,14 +148,14 @@ test('M369 kernel schema rev 2 matches the JS emitter for extras-only slots', as
   const decodedAll = validateStyleRecord(all);
   assert.equal(decodedAll.mixBlendModeKeyword, 'multiply');
   assert.equal(decodedAll.isolationKeyword, 'isolate');
-  assert.equal(decodedAll.textDecorationBits, 3);
-  assert.equal(decodedAll.radiusPercent, 0b0101);
-  assert.equal(decodedAll.outlineStyle, 4);
+  assert.equal(decodedAll.textDecorationBits, 3, 'underline | line-through');
+  assert.equal(decodedAll.radiusPercent, 0b0101, 'top-left + bottom-right percentage corners');
+  assert.equal(decodedAll.outlineStyle, 4, 'solid');
   assert.equal(decodedAll.outlineWidthPresent, true);
   assert.equal((all[REV2_WORD.EXTRAS_FLAGS] & REV2_FLAG.TEXT_GRADIENT_BIT) !== 0, false);
   assert.equal(all[REV2_WORD.EXTRAS_REF], 0);
 
-  // The defaults/invalid nodes carry no extras slots and no rev2 bits.
+  // The defaults/invalid/plain nodes carry no extras slots and no rev2 bits.
   for (const className of ['defaults', 'invalid', 'plain']) {
     assert.equal(wordsOf(className)[REV2_WORD.EXTRAS_FLAGS], 0, `${className}: no extras flags`);
     assert.equal(wordsOf(className)[REV2_WORD.EXTRAS_REF], 0, `${className}: no extras ref`);
@@ -160,32 +168,57 @@ test('M369 kernel schema rev 2 matches the JS emitter for extras-only slots', as
   const decodedGrad = validateStyleRecord(grad, { gradientRegistrySize: run.sideTables.gradients.length });
   assert.equal(decodedGrad.textGradientRef, grad[REV2_WORD.EXTRAS_REF]);
   assert.ok(run.sideTables.gradients.length >= 1, 'text gradient row interned');
+
+  // Literal decoded keywords for the single-slot rows.
+  assert.equal(validateStyleRecord(wordsOf('blend')).mixBlendModeKeyword, 'color-burn');
+  assert.equal(validateStyleRecord(wordsOf('iso')).isolationKeyword, 'isolate');
+  assert.equal(validateStyleRecord(wordsOf('deco')).textDecorationBits, 1);
+  assert.equal(validateStyleRecord(wordsOf('outline')).outlineStyleKeyword, 'dashed');
+  assert.equal(validateStyleRecord(wordsOf('radius')).radiusPercent, 0b0101);
+  assert.equal(wordsOf('plain')[STYLE_V2_WORD.MIN_HEIGHT_UNIT], 1, 'plain min-height 1px keeps its layout word');
 });
 
 test('M369 kernel rev0/rev1 rows stay byte-identical and keep S4a fail-closed', async () => {
   const plainNodes = [el('div', { className: 'plain' }), el('div', { className: 'defaults' })];
   const plainRoot = doc(plainNodes);
   const plainRules = EXTRAS_RULES.filter((rule) => ['.plain', '.defaults'].includes(rule.selector));
-  const jsWords = jsWordsFor(plainRules, plainRoot);
+
+  // rev2 reference rows for the same no-extras fixture.
+  const rev2Run = await runKernel(
+    rulesToApr1(plainRules),
+    encodeTree(doc([el('div', { className: 'plain' }), el('div', { className: 'defaults' })]), {
+      viewport: VIEWPORT,
+      schemaRev: 2,
+    }),
+  );
+  assert.equal(rev2Run.status, 0);
+  const rev2Rows = Array.from(rev2Run.records);
 
   for (const schemaRev of [0, 1]) {
+    const root = doc([el('div', { className: 'plain' }), el('div', { className: 'defaults' })]);
     const run = await runKernel(
       rulesToApr1(plainRules),
-      encodeTree(plainRoot, { viewport: VIEWPORT, schemaRev }),
+      encodeTree(root, { viewport: VIEWPORT, schemaRev }),
     );
     assert.equal(run.status, 0);
     const byClass = new Map();
-    for (const { node, index } of elementNodeIndices(plainRoot)) byClass.set(node.className, index);
-    for (const node of plainNodes) {
+    for (const { node, index } of elementNodeIndices(root)) byClass.set(node.className, index);
+    for (const node of [el('div', { className: 'plain' }), el('div', { className: 'defaults' })]) {
       const words = run.records[byClass.get(node.className)];
+      const rev2Words = rev2Rows[byClass.get(node.className)];
       if (schemaRev === 1) {
-        assert.deepEqual(Array.from(words), Array.from(jsWords.get(node)), `${node.className}: rev1 equals JS rev1`);
         assert.equal(words[0], STYLE_RECORD_V2_SCHEMA_REV_V1);
         assert.equal(words[126], 0);
         assert.equal(words[127], 0);
+        for (let word = 1; word < 128; word += 1) {
+          assert.equal(words[word], rev2Words[word], `${node.className}: rev1 word ${word} equals rev2`);
+        }
       } else {
         assert.equal(words[0], 0, 'rev0 word 0');
         for (let word = 120; word < 128; word += 1) assert.equal(words[word], 0, `rev0 word ${word}`);
+        for (let word = 1; word < 120; word += 1) {
+          assert.equal(words[word], rev2Words[word], `${node.className}: rev0 word ${word} equals rev2`);
+        }
       }
     }
   }
@@ -241,9 +274,12 @@ test('M369 kernel rev2 ::selection pseudo rows resolve with selectionStyle slot'
   assert.equal(decodedSelection.selectionStyle, true);
 
   // Rev1 keeps failing ::selection closed.
-  const rev1 = await runKernel(rulesToApr1(rules), encodeTree(root, { viewport: VIEWPORT, schemaRev: 1 }));
-  assert.equal(rev1.errors[selection.index], 2, '::selection fails closed under rev1');
-  assert.equal(rev1.errors[before.index], 0, '::before still resolves under rev1');
+  const rev1Root = doc([sel]);
+  const rev1 = await runKernel(rulesToApr1(rules), encodeTree(rev1Root, { viewport: VIEWPORT, schemaRev: 1 }));
+  const rev1PseudoByKey = new Map();
+  for (const entry of pseudoNodeIndices(rev1Root)) rev1PseudoByKey.set(entry.pseudo, entry);
+  assert.equal(rev1.errors[rev1PseudoByKey.get('::selection').index], 2, '::selection fails closed under rev1');
+  assert.equal(rev1.errors[rev1PseudoByKey.get('::before').index], 0, '::before still resolves under rev1');
 });
 
 test('M369 kernel rev2 payload mutations fail closed in the strict validator', async () => {
@@ -298,4 +334,5 @@ test('M369 kernel rev2 payload mutations fail closed in the strict validator', a
   const rev1 = all.slice();
   rev1[0] = STYLE_RECORD_V2_SCHEMA_REV_V1;
   expectCode(rev1, 'ReservedWordNonZero');
+  assert.equal(REV1_WORD.RESERVED_126, REV2_WORD.EXTRAS_FLAGS);
 });

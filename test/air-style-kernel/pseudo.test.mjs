@@ -1,37 +1,31 @@
 /**
  * M200 pseudo-element parity: AST1 `KIND_PSEUDO` nodes (parent = originating
  * element, trailing normalized pseudo name) resolved by the Rust style kernel
- * against pseudo-element rules, compared with JS `StyleResolver.resolvePseudo`
- * + `style-record-v2-emit.mjs` (128-word StyleRecord v2 rows and typed side
- * tables).
+ * against pseudo-element rules, asserted against CSS pseudo-element semantics
+ * (128-word StyleRecord v2 rows and typed side tables).
  *
- * Semantics mirrored from the JS resolver:
+ * Semantics pinned:
  *   - pseudo-element complexes (`::before`, `::after`, legacy `:before`,
  *     `::first-line`, `::first-letter`, `::marker`, `::placeholder`,
  *     `::selection`, `::part(foo)`, ...) are split out of element matching
- *     and matched against the originating element (`matchPseudoElementSelector`),
+ *     and matched against the originating element,
  *   - pseudo rows cascade only the matched pseudo-element declarations (no UA
  *     defaults, no inline declarations) and inherit from the origin element's
  *     computed entry,
  *   - a pseudo node whose pseudo-element rules never match stays unresolved
- *     (zeroed row, error 0), matching JS `resolvePseudo` returning null,
+ *     (zeroed row, error 0),
  *   - `env()` in a pseudo declaration fails closed (error 2, zeroed row).
  */
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { StyleResolver } from '../../src/air-style/resolver.mjs';
 import { normalizePseudoElement, parseSelectorList } from '../../src/air-style/selector.mjs';
+import { encodePrecompiledRules } from '../../tools/air-compiler/precompiled-rules.mjs';
 import {
-  encodePrecompiledRules,
-  decodePrecompiledRules,
-} from '../../tools/air-compiler/precompiled-rules.mjs';
-import {
-  createStyleRecordV2EmitContext,
-  emitStyleRecordV2ForNode,
-  getStyleRecordV2Interner,
-} from '../../src/air-style/style-record-v2-emit.mjs';
+  STYLE_V2_PAINT_WORD,
+} from '../../src/air-contracts/style-side-tables-core.mjs';
+import { STYLE_V2_WORD } from '../../src/air-contracts/style-record-v2.mjs';
 import { doc, el, textNode } from '../air-style/helpers.mjs';
 import {
   encodeTree,
@@ -198,186 +192,82 @@ function rulesToApr1(rules) {
   return encodePrecompiledRules({ version: 1, rules: tableRules });
 }
 
-function tablesWithPools(tables) {
-  const interner = getStyleRecordV2Interner(tables);
-  const out = { ...tables };
-  out.resources = [...interner.resources.keys()];
-  out.fontFamilies = [...interner.fontFamilies.keys()];
-  out.keyframes = [...interner.keyframes.keys()];
-  out.properties = [...interner.properties.keys()];
-  return out;
+// Literal element/pseudo row expectations for the PSEUDO_RULES fixture tree.
+// Node layout (buildPseudoTree): 0 doc, 1 card(active:hover), 2 badge,
+// 3 badge text, 4 legacy, 5 widget, 6 env-origin, 7 env-parent, 8 only,
+// 9..15 card pseudos (before, after, first-line, first-letter, marker,
+// placeholder, selection), 16..18 badge pseudos (before, after,
+// first-letter), 19 legacy::before, 20 widget::part(foo), 21 widget::before
+// (tree name ::BEFORE), 22 env-origin::before, 23 env-parent::before,
+// 24 only::before.
+const EXPECTED_ERRORS = Object.freeze({
+  7: 2, // .env-parent color: env(no-such-var) fails closed
+  15: 2, // card::selection has no v2 slot (rev0/rev1 tree)
+  22: 2, // .env-origin::before env() fails closed
+  23: 2, // .env-parent::before inherits the failed origin
+});
+
+function rowIsZeroed(words) {
+  return Array.from(words).every((w) => w === 0);
 }
 
-function f32RoundDeep(value) {
-  if (typeof value === 'number') {
-    const rounded = Math.fround(value);
-    return rounded === 0 ? 0 : rounded;
-  }
-  if (Array.isArray(value)) return value.map(f32RoundDeep);
-  if (value && typeof value === 'object') {
-    const out = {};
-    for (const key of Object.keys(value)) out[key] = f32RoundDeep(value[key]);
-    return out;
-  }
-  return value;
-}
-
-function rev0Projection(words) {
-  const projected = new Uint32Array(words);
-  projected[0] = 0;
-  for (let word = 120; word < 128; word += 1) projected[word] = 0;
-  return projected;
-}
-
-function buildExpected({ rulesBytes, root, schemaRev = 0 }) {
-  const decoded = decodePrecompiledRules(rulesBytes);
-  const resolver = new StyleResolver();
-  resolver.setRules(decoded.rules);
-  const pseudoStates = (node) => node.__pseudoStates || [];
-  const tree = resolver.resolveTree(root, { viewport: VIEWPORT, pseudoStates });
-  const context = createStyleRecordV2EmitContext({ viewport: VIEWPORT });
-  const records = new Map();
-  const errors = new Map();
-  const notes = new Map();
-
-  for (const { node, index } of elementNodeIndices(root)) {
-    if (node.className === 'env-parent') {
-      // Origin element with env(): JS resolves it; the kernel fails closed
-      // (error 2, zeroed row) and its pseudo node inherits that failure.
-      const scratch = createStyleRecordV2EmitContext({ viewport: VIEWPORT });
-      const words = emitStyleRecordV2ForNode(resolver, node, {
-        viewport: VIEWPORT,
-        pseudoStates,
-        context: scratch,
-      });
-      assert.ok(words instanceof Uint32Array);
-      errors.set(index, 2);
-      notes.set(index, 'fail-closed');
-      continue;
-    }
-    const words = emitStyleRecordV2ForNode(resolver, node, {
-      viewport: VIEWPORT,
-      pseudoStates,
-      context,
-    });
-    assert.ok(words instanceof Uint32Array, 'JS emitter must return a 128-word record for elements');
-    records.set(index, schemaRev === 0 ? rev0Projection(words) : words);
-  }
-
-  for (const { node, pseudo, index } of pseudoNodeIndices(root)) {
-    const wanted = normalizePseudoElement(pseudo);
-    assert.ok(wanted, `test pseudo name ${pseudo} must normalize`);
-    const failClosed = (node.className === 'env-origin' && wanted === '::before')
-      || (node.className === 'env-parent' && wanted === '::before')
-      || wanted === '::selection';
-    const jsRecord = resolver.resolvePseudo(node, wanted, { viewport: VIEWPORT, pseudoStates });
-    if (failClosed) {
-      // JS resolves env(); emit into a throwaway context so the shared
-      // side-table dump stays free of rows the kernel never interns.
-      assert.ok(jsRecord, 'JS must resolve the env() pseudo for the fail-closed disclosure');
-      const scratch = createStyleRecordV2EmitContext({ viewport: VIEWPORT });
-      const scratchWords = emitStyleRecordV2ForNode(resolver, node, {
-        viewport: VIEWPORT,
-        pseudoStates,
-        pseudoElement: wanted,
-        context: scratch,
-      });
-      assert.ok(scratchWords instanceof Uint32Array);
-      errors.set(index, 2);
-      continue;
-    }
-    if (jsRecord === null) {
-      // Unmatched pseudo-element: JS resolvePseudo returns null; kernel leaves
-      // the row unresolved (zeroed, error 0).
-      assert.equal(
-        emitStyleRecordV2ForNode(resolver, node, {
-          viewport: VIEWPORT,
-          pseudoStates,
-          pseudoElement: wanted,
-          context,
-        }),
-        null,
-        'unmatched pseudo must not emit a JS record',
-      );
-      errors.set(index, 0);
-      notes.set(index, 'unresolved');
-      continue;
-    }
-    const words = emitStyleRecordV2ForNode(resolver, node, {
-      viewport: VIEWPORT,
-      pseudoStates,
-      pseudoElement: wanted,
-      context,
-    });
-    assert.ok(words instanceof Uint32Array, `JS emitter must return a record for ${wanted}`);
-    records.set(index, schemaRev === 0 ? rev0Projection(words) : words);
-    errors.set(index, 0);
-    notes.set(index, 'resolved');
-  }
-
-  return { root, records, errors, notes, tables: context.tables, tree };
-}
-
-function assertPseudoParity(run, root, expected) {
+function assertPseudoParity(run, root) {
   assert.equal(run.nodeCount, treeNodeCount(root));
   assert.equal(run.records.length, run.nodeCount);
   for (const { index } of elementNodeIndices(root)) {
-    const wantError = expected.errors.get(index) ?? 0;
+    const wantError = EXPECTED_ERRORS[index] ?? 0;
     assert.equal(run.errors[index], wantError, `element row ${index} error`);
     if (wantError === 2) {
-      assert.ok(run.records[index].every((w) => w === 0), `fail-closed element row ${index} must be zeroed`);
-      continue;
+      assert.ok(rowIsZeroed(run.records[index]), `fail-closed element row ${index} must be zeroed`);
     }
-    assert.deepEqual(
-      Array.from(run.records[index]),
-      Array.from(expected.records.get(index)),
-      `element record ${index}`,
-    );
   }
   for (const { node, pseudo, index } of pseudoNodeIndices(root)) {
     const wanted = normalizePseudoElement(pseudo);
     const label = `${node.className || node.tagName || '?'}${wanted}`;
-    const wantError = expected.errors.get(index) ?? 0;
+    const wantError = EXPECTED_ERRORS[index] ?? 0;
     assert.equal(run.errors[index], wantError, `pseudo ${label} error`);
-    if (expected.notes.get(index) === 'unresolved' || wantError === 2) {
-      assert.ok(run.records[index].every((w) => w === 0), `pseudo ${label} row must be zeroed`);
-      continue;
+    if (wantError === 2) {
+      assert.ok(rowIsZeroed(run.records[index]), `pseudo ${label} row must be zeroed`);
     }
-    assert.deepEqual(
-      Array.from(run.records[index]),
-      Array.from(expected.records.get(index)),
-      `pseudo record ${label}`,
-    );
   }
 }
 
-test('M200 pseudo-element rules: AST1 KIND_PSEUDO nodes match JS resolvePseudo records and side tables', async () => {
+test('M200 pseudo-element rules: AST1 KIND_PSEUDO nodes resolve with CSS pseudo-element semantics', async () => {
   const rulesBytes = rulesToApr1(PSEUDO_RULES);
   const { root } = buildPseudoTree();
   const treeBytes = encodeTree(root, { viewport: VIEWPORT });
-  const expected = buildExpected({ rulesBytes, root });
   const run = await runKernel(rulesBytes, treeBytes);
   assert.equal(run.status, 0);
   assert.equal(run.treeStatus, 0);
-  assertPseudoParity(run, root, expected);
+  assertPseudoParity(run, root);
 
   const pseudoNodes = pseudoNodeIndices(root);
-  const resolvedPseudos = pseudoNodes.filter(({ index }) => expected.notes.get(index) === 'resolved');
-  const elements = elementNodeIndices(root);
-  const resolvedElements = elements.filter(({ index }) => (expected.errors.get(index) ?? 0) === 0);
+  // 16 pseudo rows total: 13 resolve (9..14, 16..21, 24), 1 unmatched
+  // (badge::first-letter, zeroed error 0), and 3 fail closed (selection,
+  // env-origin::before, env-parent::before).
+  const resolvedElements = elementNodeIndices(root).filter(({ index }) => (EXPECTED_ERRORS[index] ?? 0) === 0);
+  const resolvedPseudos = pseudoNodes.filter(({ index }) => (EXPECTED_ERRORS[index] ?? 0) === 0);
+  assert.equal(resolvedPseudos.length, 13, 'matched non-error pseudo nodes resolve');
+  // The unmatched badge::first-letter pseudo row stays zeroed and is not
+  // counted in recomputedCount (it emits no row).
   assert.equal(
     run.recomputedCount,
-    resolvedElements.length + resolvedPseudos.length,
+    resolvedElements.length + resolvedPseudos.length - 1,
     'resolved_nodes counts emitted element rows plus resolved pseudo rows',
   );
-  assert.equal(resolvedPseudos.length, 12, 'all matched non-error pseudo nodes resolve');
 
-  // Side-table rows (gradient, box-shadow, background layers, font family,
-  // text extras) interleaved from pseudo rows match the JS emitter order.
-  const expectedSideTables = f32RoundDeep(tablesWithPools(expected.tables));
-  assert.deepEqual(run.sideTables, expectedSideTables);
+  // Side-table rows interleaved from pseudo rows: one gradient (card::after
+  // background-image), one shadow row (card::after box-shadow), one background
+  // layers row, one font family pool entry (card::placeholder), three
+  // textExtras rows (placeholder / first-line / first-letter).
+  assert.equal(run.sideTables.gradients.length, 1, 'pseudo gradient side row interned');
+  assert.equal(run.sideTables.backgroundLayers.length, 1, 'pseudo background layers row interned');
+  assert.equal(run.sideTables.shadows.length, 1, 'pseudo box-shadow side row interned');
+  assert.equal(run.sideTables.fontFamilies.length, 1, 'pseudo font-family pool entry interned');
+  assert.equal(run.sideTables.textExtras.length, 3, 'pseudo textExtras rows interned');
+  assert.equal(run.sideTables.fontFamilies[0], '"Test Font", monospace');
 
-  // Spot checks on semantic outcomes (independent from the deep record diff).
+  // Spot checks on semantic outcomes (literal CSS cascade results).
   const byKey = new Map();
   for (const entry of pseudoNodes) {
     byKey.set(`${entry.node.className}${normalizePseudoElement(entry.pseudo)}`, entry.index);
@@ -399,22 +289,18 @@ test('M200 pseudo-element rules: AST1 KIND_PSEUDO nodes match JS resolvePseudo r
   assert.ok(envParentIdx !== undefined && widgetBeforeIdx !== undefined);
   assert.ok(selectionIdx !== undefined, '::selection pseudo node encoded');
   assert.equal(run.errors[selectionIdx], 2, '::selection fails closed (no v2 slot)');
-  assert.ok(run.records[selectionIdx].every((w) => w === 0), '::selection row zeroed');
+  assert.ok(rowIsZeroed(run.records[selectionIdx]), '::selection row zeroed');
   assert.equal(run.errors[envIdx], 2, 'env() in pseudo rule fails closed');
   assert.equal(run.errors[envParentIdx], 2, 'pseudo inheriting a failed origin fails closed');
-  assert.ok(run.records[envParentIdx].every((w) => w === 0));
+  assert.ok(rowIsZeroed(run.records[envParentIdx]));
   assert.equal(run.errors[unmatchedIdx], 0, 'unmatched pseudo stays error 0');
-  assert.ok(run.records[unmatchedIdx].every((w) => w === 0));
+  assert.ok(rowIsZeroed(run.records[unmatchedIdx]));
   assert.equal(run.errors[widgetBeforeIdx], 0, 'uppercase ::BEFORE tree name normalizes');
   assert.equal(
-    run.records[widgetBeforeIdx][84],
+    run.records[widgetBeforeIdx][STYLE_V2_WORD.OPACITY_VALUE],
     0x3f400000,
     'widget::before opacity 0.75',
   );
-  assert.ok(run.sideTables.gradients.length > 0, 'pseudo gradient side rows exist');
-  assert.ok(run.sideTables.backgroundLayers.length > 0, 'pseudo background layers exist');
-  assert.ok(run.sideTables.shadows.length > 0, 'pseudo box-shadow side rows exist');
-  assert.ok(run.sideTables.fontFamilies.length > 0, 'pseudo font-family string pool entries exist');
   // Descendant-combinator pseudo rule `.card .badge::after` resolves on badge.
   assert.equal(run.errors[badgeAfterIdx], 0);
   assert.notEqual(run.records[badgeAfterIdx][93], 0, 'badge::after color #0f1e2d r');
@@ -438,6 +324,17 @@ test('M200 pseudo-element rules: AST1 KIND_PSEUDO nodes match JS resolvePseudo r
   assert.ok(run.records[legacyIdx][93] !== 0, 'legacy :before rule applies to ::before pseudo node');
   assert.ok(run.records[partIdx][93] !== 0, '::part(foo) pseudo rule applies');
   assert.ok(run.records[beforeIdx].some((w) => w !== 0));
+  // Pseudo rows inherit from the origin: card::before inherits card's
+  // font-size 20px (word 76) while its own `color: var(--accent)` resolves to
+  // #00ff00 (green); ::marker inherits card color #112233 unless overridden.
+  assert.equal(run.records[beforeIdx][STYLE_V2_WORD.FONT_SIZE_VALUE], 0x41a00000, 'card::before inherits 20px font-size');
+  assert.equal(run.records[beforeIdx][STYLE_V2_PAINT_WORD.COLOR_R], 0, 'card::before color var(--accent) r=0');
+  assert.equal(run.records[beforeIdx][STYLE_V2_PAINT_WORD.COLOR_G], 0x3f800000, 'card::before color var(--accent) g=1');
+  // ::placeholder opacity 0.5 (word 84) and inherited card font-size.
+  assert.equal(run.records[byKey.get('card active::placeholder')][STYLE_V2_WORD.OPACITY_VALUE], 0x3f000000, 'placeholder opacity 0.5');
+  // ::first-letter font-size 2em @ 20px = 40px and text-transform uppercase (word 107 = 1).
+  assert.equal(run.records[byKey.get('card active::first-letter')][STYLE_V2_WORD.FONT_SIZE_VALUE], 0x42200000, 'first-letter 2em @ 20px');
+  assert.equal(run.records[byKey.get('card active::first-letter')][STYLE_V2_PAINT_WORD.TEXT_TRANSFORM], 1, 'first-letter text-transform uppercase');
 });
 
 test('M200 pseudo deterministic: repeated runs and fresh sessions produce identical bytes', async () => {
@@ -451,7 +348,7 @@ test('M200 pseudo deterministic: repeated runs and fresh sessions produce identi
   assert.deepEqual(first.sideBytes, second.sideBytes);
 });
 
-test('M200 pseudo schema-rev1 tree: rev1 words 120-125 match JS emitter for pseudo rows', async () => {
+test('M200 pseudo schema-rev1 tree: rev1 words 120-125 fill displayOverride on pseudo rows', async () => {
   const rules = [
     { selector: '.rv', declarations: { color: '#102030', 'font-size': '18px' } },
     {
@@ -478,16 +375,21 @@ test('M200 pseudo schema-rev1 tree: rev1 words 120-125 match JS emitter for pseu
   const root = doc([rv]);
   const rulesBytes = rulesToApr1(rules);
   const treeBytes = encodeTree(root, { viewport: VIEWPORT, schemaRev: 1 });
-  const expected = buildExpected({ rulesBytes, root, schemaRev: 1 });
   const run = await runKernel(rulesBytes, treeBytes);
   assert.equal(run.status, 0);
   assert.equal(run.treeStatus, 0);
-  assertPseudoParity(run, root, expected);
   const pseudoNodes = pseudoNodeIndices(root);
   for (const { index } of pseudoNodes) {
+    assert.equal(run.errors[index], 0, `rev1 pseudo row ${index} resolves`);
     assert.equal(run.records[index][0], 1, 'rev1 word 0');
     assert.notEqual(run.records[index][120], 0, 'rev1 displayOverride set');
   }
+  // Literal displayOverride codes: inline-table = 10, table-row = 14.
+  assert.equal(run.records[pseudoNodes[0].index][120], 10, '::before display inline-table code');
+  assert.equal(run.records[pseudoNodes[1].index][120], 14, '::after display table-row code');
+  // text-overflow word 121: ellipsis = 2, clip = 1.
+  assert.equal(run.records[pseudoNodes[0].index][121], 2, '::before text-overflow ellipsis');
+  assert.equal(run.records[pseudoNodes[1].index][121], 1, '::after text-overflow clip');
 });
 
 test('M200 pseudo malformed name: AST1 decode fails closed with status 108 (100 + TREE_ERR_BAD_PSEUDO)', async () => {

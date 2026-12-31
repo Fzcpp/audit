@@ -30,19 +30,9 @@ import {
   SIDE_TABLE_KIND,
   createSideTables,
 } from '../../src/air-contracts/style-side-tables-core.mjs';
-import { StyleResolver } from '../../src/air-style/resolver.mjs';
 import { parseSelectorList } from '../../src/air-style/selector.mjs';
-import {
-  createStyleRecordV2EmitContext,
-  emitStyleRecordV2ForNode,
-  getStyleRecordV2Interner,
-} from '../../src/air-style/style-record-v2-emit.mjs';
-import {
-  decodePrecompiledRules,
-  encodePrecompiledRules,
-} from '../../tools/air-compiler/precompiled-rules.mjs';
+import { encodePrecompiledRules } from '../../tools/air-compiler/precompiled-rules.mjs';
 import { doc, el } from '../air-style/helpers.mjs';
-import { elementNodeIndices } from './tree-encode.mjs';
 import {
   decodeSideTables as referenceDecodeSideTables,
   decodeUst1SideTables as referenceDecodeUst1SideTables,
@@ -500,31 +490,6 @@ function rulesToApr1(rules) {
   });
 }
 
-function jsEmitterSideTables(rulesBytes, root) {
-  const decoded = decodePrecompiledRules(rulesBytes);
-  const resolver = new StyleResolver();
-  resolver.setRules(decoded.rules);
-  const pseudoStates = (node) => node.__pseudoStates || [];
-  resolver.resolveTree(root, { viewport: VIEWPORT, pseudoStates });
-  const context = createStyleRecordV2EmitContext({ viewport: VIEWPORT });
-  for (const { node } of elementNodeIndices(root)) {
-    const words = emitStyleRecordV2ForNode(resolver, node, {
-      viewport: VIEWPORT,
-      pseudoStates,
-      context,
-    });
-    assert.ok(words instanceof Uint32Array, 'JS emitter must return a 128-word record');
-  }
-  const interner = getStyleRecordV2Interner(context.tables);
-  return {
-    ...context.tables,
-    resources: [...interner.resources.keys()],
-    fontFamilies: [...interner.fontFamilies.keys()],
-    keyframes: [...interner.keyframes.keys()],
-    properties: [...interner.properties.keys()],
-  };
-}
-
 function f32RoundDeep(value) {
   if (typeof value === 'number') {
     const rounded = Math.fround(value);
@@ -537,50 +502,6 @@ function f32RoundDeep(value) {
     return out;
   }
   return value;
-}
-
-// Replace 1-based local string refs with their resolved pool strings so the
-// Rust UST1 reconstruction (pool ids sorted by merged StringId) and the JS
-// emitter interner (insertion order) can be compared semantically.
-function stringResolveSideTables(tables) {
-  const ref = (pool, id, context) => {
-    if (!Number.isInteger(id) || id < 0 || id > tables[pool].length) {
-      throw new Error(`${context}: string ref ${id} out of range for pool ${pool} (${tables[pool].length})`);
-    }
-    return id === 0 ? 0 : tables[pool][id - 1];
-  };
-  const stringRefs = (rows, kind) => rows.map((row) => ({
-    steps: row.steps.map((step) => ({
-      ...step,
-      resourceId: ref('resources', step.resourceId, `${kind}.steps.resourceId`),
-    })),
-  }));
-  return {
-    ...tables,
-    // Category pool order is not semantic (the UST1 stream only keeps merged
-    // StringId order); refs are already replaced by their resolved strings.
-    resources: [...tables.resources].sort(),
-    fontFamilies: [...tables.fontFamilies].sort(),
-    keyframes: [...tables.keyframes].sort(),
-    properties: [...tables.properties].sort(),
-    filters: stringRefs(tables.filters, 'filters'),
-    backdropFilters: stringRefs(tables.backdropFilters, 'backdropFilters'),
-    animations: tables.animations.map((row) => ({
-      entries: row.entries.map((entry) => ({
-        ...entry,
-        keyframesRef: ref('keyframes', entry.keyframesRef, 'animations.keyframesRef'),
-        propertyId: ref('properties', entry.propertyId, 'animations.propertyId'),
-      })),
-    })),
-    textExtras: tables.textExtras.map((row) => ({
-      ...row,
-      fontFamilyId: ref('fontFamilies', row.fontFamilyId, 'textExtras.fontFamilyId'),
-    })),
-    images: tables.images.map((row) => ({
-      ...row,
-      resourceId: ref('resources', row.resourceId, 'images.resourceId'),
-    })),
-  };
 }
 
 test('M182 live kernel/bridge roundtrip for colliding cross-category string names', async () => {
@@ -624,10 +545,44 @@ test('M182 live kernel/bridge roundtrip for colliding cross-category string name
     );
   }
 
-  // Semantic Rust<->JS parity: every row string ref resolves to the same
-  // string the JS emitter interner assigns, and the f32-projected rows match.
-  const jsSide = f32RoundDeep(jsEmitterSideTables(rulesBytes, root));
-  assert.deepEqual(stringResolveSideTables(resolved.sideTables), stringResolveSideTables(jsSide));
+  // Literal side-table semantics: four animation rows (one per colliding
+  // class, each animation entry + transition entry) over three font families
+  // (spin, opacity, SomeFont), three keyframes names (spin, transform, other)
+  // and three transition properties (opacity, transform, color).
+  const st = resolved.sideTables;
+  assert.deepEqual(st.fontFamilies, ['spin', 'opacity', 'SomeFont'], 'font family pool literal order');
+  assert.deepEqual(st.keyframes, ['spin', 'transform', 'other'], 'keyframes pool literal order');
+  assert.deepEqual(st.properties, ['opacity', 'transform', 'color'], 'transition properties pool literal order');
+  assert.deepEqual(st.resources, [], 'no url resources in this fixture');
+  assert.equal(st.animations.length, 4, 'one animation row per element');
+  assert.equal(st.textExtras.length, 4, 'one textExtras row per element');
+  // Per-row entry counts: kp/fk/ctl carry animation + transition, fp only
+  // transition; every animation entry is linear 1s and every transition
+  // 0.3s with the named easing.
+  assert.deepEqual(st.animations.map((row) => row.entries.length), [2, 1, 1, 2]);
+  assert.deepEqual(
+    st.animations.map((row) => row.entries.map((entry) => entry.entryKind)),
+    [[1, 2], [1], [2], [1, 2]],
+  );
+  for (const row of st.animations) {
+    for (const entry of row.entries) {
+      if (entry.entryKind === 1) {
+        assert.equal(Math.fround(entry.duration), 1, 'animation duration 1s');
+        assert.equal(entry.easingKeyword, 1, 'animation easing linear');
+        assert.equal(entry.iterationCount, 1, 'single iteration');
+      } else {
+        assert.equal(Math.fround(entry.duration), Math.fround(0.3), 'transition duration 0.3s');
+        assert.equal(entry.easingKeyword, 2, 'transition easing ease');
+      }
+    }
+  }
+  // textExtras fontFamilyId 0..3: row 0 (root-less container element) has no
+  // font family, rows 1..3 point at the three literal family strings.
+  assert.deepEqual(st.textExtras.map((row) => row.fontFamilyId), [0, 1, 2, 3]);
+  assert.deepEqual(
+    st.textExtras.slice(1).map((row) => st.fontFamilies[row.fontFamilyId - 1]),
+    ['spin', 'opacity', 'SomeFont'],
+  );
 
   // Spot checks on the colliding rows: keyframe name == transition property
   // name, keyframe name == font family name, font family == transition
