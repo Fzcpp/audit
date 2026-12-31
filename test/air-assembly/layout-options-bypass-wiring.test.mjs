@@ -31,6 +31,11 @@ import {
   createResolverLayoutHooks,
 } from '../../src/air-assembly/layout-options.mjs';
 import {
+  createValueCoreAdapter,
+  getValueCoreAdapterProvider,
+  setValueCoreAdapterProvider,
+} from '../../src/air-style/value-core-adapter.mjs';
+import {
   createInlineCoreAdapter,
   getInlineCoreAdapterProvider,
   setInlineCoreAdapterProvider,
@@ -44,12 +49,20 @@ const coreInstance = new WebAssembly.Instance(
   {},
 );
 const inlineAdapter = createInlineCoreAdapter({ exports: coreInstance.exports, memory: coreInstance.exports.memory });
+const valueCoreAdapter = createValueCoreAdapter({
+  exports: coreInstance.exports,
+  memory: coreInstance.exports.memory,
+});
+let priorValueProvider = null;
 
 before(() => {
+  priorValueProvider = getValueCoreAdapterProvider();
+  setValueCoreAdapterProvider(() => valueCoreAdapter);
   setInlineCoreAdapterProvider(inlineAdapter);
 });
 
 after(() => {
+  setValueCoreAdapterProvider(priorValueProvider ?? null);
   setInlineCoreAdapterProvider(priorInlineProvider);
 });
 
