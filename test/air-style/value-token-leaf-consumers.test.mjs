@@ -266,7 +266,7 @@ test('TOKLEAF (c): all 6 consumers import the splitters from value-tokenize.mjs 
     'src/air-runtime/render-plan-anim-records.mjs': Object.freeze({
       tokenizeSpec: '../air-style/value-tokenize.mjs',
       tokenizeNames: ['splitTopLevel', 'splitValueTokens'],
-      valuesNames: ['evaluateTimingFunction', 'expandShorthand', 'parseAnimationShorthand', 'parseTransitionShorthand', 'resolveLength', 'sampleAnimationProgress'],
+      valuesNames: ['evaluateTimingFunction', 'expandShorthand', 'resolveLength', 'sampleAnimationProgress'],
     }),
   });
 

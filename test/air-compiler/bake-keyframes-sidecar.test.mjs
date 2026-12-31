@@ -16,6 +16,33 @@ import {
 import { compileCssTextsToRules } from './css-text-test-helper.mjs';
 import { StyleResolver } from '../../src/air-style/resolver.mjs';
 import { sampleAnimatedStyle } from '../../src/air-runtime/render-plan-anim-records.mjs';
+import {
+  createValueCoreAdapter,
+  getValueCoreAdapterProvider,
+  setValueCoreAdapterProvider,
+} from '../../src/air-style/value-core-adapter.mjs';
+
+const CORE_WASM_URL = new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url);
+const coreExports = new WebAssembly.Instance(
+  new WebAssembly.Module(new Uint8Array(fs.readFileSync(CORE_WASM_URL))),
+  {},
+).exports;
+const valueCoreAdapter = createValueCoreAdapter({ exports: coreExports, memory: coreExports.memory });
+const INITIAL_VALUE_CORE_PROVIDER = getValueCoreAdapterProvider();
+
+function withValueCoreProvider(provider, fn) {
+  const previous = getValueCoreAdapterProvider();
+  setValueCoreAdapterProvider(provider);
+  try {
+    return fn();
+  } finally {
+    setValueCoreAdapterProvider(previous);
+  }
+}
+
+test.afterEach(() => {
+  setValueCoreAdapterProvider(INITIAL_VALUE_CORE_PROVIDER);
+});
 
 const KEYFRAMES_CSS = [
   '@keyframes fade { from { opacity: 0; } to { opacity: 1; } }',
@@ -46,12 +73,16 @@ test('Phase F R-4b: bake result collects @keyframes in source order and matches 
   resolver.setRules(compiled.rules);
   resolver.setKeyframes(compiled.keyframes);
   const style = { opacity: 1, animation: 'fade 2s linear' };
+  const sampledAt = (timeMs) => withValueCoreProvider(valueCoreAdapter, () => ({
+    text: sampleAnimatedStyle({ style, keyframesOf: (name) => resolver.getKeyframes(name), timeMs }),
+    sidecar: sampleAnimatedStyle({ style, keyframesOf: sidecar, timeMs }),
+  }));
   for (const timeMs of [0, 250, 500, 1000, 1500]) {
-    const textSampled = sampleAnimatedStyle({ style, keyframesOf: (name) => resolver.getKeyframes(name), timeMs });
-    const sidecarSampled = sampleAnimatedStyle({ style, keyframesOf: sidecar, timeMs });
+    const { text: textSampled, sidecar: sidecarSampled } = sampledAt(timeMs);
     assert.ok(textSampled && sidecarSampled);
     assert.ok(Math.abs(textSampled.opacity - sidecarSampled.opacity) <= 1e-6, `opacity parity at ${timeMs}`);
   }
+  assert.equal(getValueCoreAdapterProvider(), INITIAL_VALUE_CORE_PROVIDER, 'value core provider restored after sampling');
 });
 
 test('Phase F R-4b: keyframes with malformed/empty frames are excluded exactly like StyleResolver.setKeyframes', () => {
