@@ -1,7 +1,7 @@
 /**
  * KT22 kernel-only verification: SVG kernel shape/path basic geometry
  * conversion exports on the committed unified core
- * `crates/audit-core/dist-v5/audit_core.wasm` (291 exports, ABI 5).
+ * `crates/audit-core/dist-v5/audit_core.wasm` (322 exports, ABI 5).
  *
  * Exercises only Rust kernel / facade / adapter paths over the committed
  * dist-v5 wasm — no `values.mjs`, no `resolver.mjs`, no `StyleResolver`:
@@ -21,10 +21,11 @@
  *   - fail-closed negative cases with fault-injected export wrappers (typed
  *     errors / non-zero statuses, never silent success).
  *
- * Known kernel bug (filed as a finding, not hidden): the kernel rejects
- * `circle(calc(50% - 4px))` (valid per CSS Values; percent-minus-length is
- * not provably negative) while accepting `circle(calc(10px + 2px))`. The
- * bug cases are asserted as the kernel's current fail-closed behaviour.
+ * Known kernel bug (filed as a finding, since fixed): the kernel previously
+ * rejected `circle(calc(50% - 4px))` (valid per CSS Values; percent-minus-length
+ * is not provably negative) while accepting `circle(calc(10px + 2px))`. The
+ * committed kernel now accepts the spec-valid calc radii and still fails closed
+ * on provably-negative radii.
  */
 
 import test from 'node:test';
@@ -165,12 +166,12 @@ const svgAdapter = createSvgCoreAdapter({
 // 1. Module/ABI surface of the committed dist-v5 core (kernel-only)
 // ---------------------------------------------------------------------------
 
-test('KT22 core surface: 300 exports, 0 imports, ABI 5, CAP_SVG, SVG/query/value/inline ABI 1', () => {
-  assert.equal(coreBytes.length, 2854139, 'committed dist-v5 wasm byte length');
+test('KT22 core surface: 322 exports, 0 imports, ABI 5, CAP_SVG, SVG/query/value/inline ABI 1', () => {
+  assert.equal(coreBytes.length, 2957985, 'committed dist-v5 wasm byte length');
   assert.deepEqual(Array.from(coreBytes.slice(0, 8)), [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]);
   assert.deepEqual(WebAssembly.Module.imports(coreModule), [], 'wasm32 core must have 0 imports');
   const exportNames = WebAssembly.Module.exports(coreModule).map((entry) => entry.name);
-  assert.equal(exportNames.length, 298, 'dist-v5 core export count');
+  assert.equal(exportNames.length, 322, 'dist-v5 core export count');
   for (const required of [
     'air_core_abi_version',
     'air_core_capabilities',
@@ -1219,20 +1220,25 @@ test('KT22 fault-injected export wrappers fail closed with typed errors (no sile
 });
 
 // ---------------------------------------------------------------------------
-// 9. Known kernel bug (filed as finding) — current fail-closed behaviour pinned
+// 9. CSS Values calc() clip-path geometry — percent-minus-length radii
 // ---------------------------------------------------------------------------
 
-test('KT22 known kernel bug: calc(percentage - length) circle radius is rejected (finding filed)', () => {
+test('KT22 calc(percentage - length) circle radius is accepted per CSS Values', () => {
   // CSS Values: calc(50% - 4px) is not provably negative when the percentage
-  // base is unknown, so circle(calc(50% - 4px)) is a valid radius. The
-  // committed kernel's check_math_provably_negative substitutes percent_base=0
-  // and returns null. This is filed as a bug finding (out of scope to fix);
-  // the assertions below pin the kernel's current fail-closed behaviour so a
-  // fix will flip them visibly.
-  assert.equal(valueAdapter.parseClipPath('circle(calc(50% - 4px))'), null, 'known kernel bug: rejected');
-  assert.equal(valueAdapter.parseClipPath('circle(calc(100% - 10px))'), null, 'known kernel bug: rejected');
-  assert.equal(valueAdapter.parseClipPath('ellipse(calc(50% - 4px) 10px)'), null, 'known kernel bug: rejected');
-  assert.equal(valueAdapter.parseClipPath('inset(10px round calc(50% - 4px))'), null, 'known kernel bug: rejected');
+  // base is unknown, so circle(calc(50% - 4px)) is a valid radius.
+  const circle = valueAdapter.parseClipPath('circle(calc(50% - 4px))');
+  assert.equal(circle.type, 'circle');
+  assert.deepEqual(circle.radius, { type: 'length', value: 0, unit: 'calc', expression: 'calc(50% - 4px)' });
+  const circle2 = valueAdapter.parseClipPath('circle(calc(100% - 10px))');
+  assert.equal(circle2.type, 'circle');
+  assert.deepEqual(circle2.radius, { type: 'length', value: 0, unit: 'calc', expression: 'calc(100% - 10px)' });
+  const ellipse = valueAdapter.parseClipPath('ellipse(calc(50% - 4px) 10px)');
+  assert.equal(ellipse.type, 'ellipse');
+  assert.deepEqual(ellipse.radiusX, { type: 'length', value: 0, unit: 'calc', expression: 'calc(50% - 4px)' });
+  assert.deepEqual(ellipse.radiusY, { type: 'length', value: 10, unit: 'px' });
+  const rounded = valueAdapter.parseClipPath('inset(10px round calc(50% - 4px))');
+  assert.equal(rounded.type, 'inset');
+  assert.deepEqual(rounded.round.horizontal[0], { type: 'length', value: 0, unit: 'calc', expression: 'calc(50% - 4px)' });
   // Same expression is accepted in inset offsets (non_negative=false path) and
   // when the percentage term cannot make the result negative.
   const inset = valueAdapter.parseClipPath('inset(calc(50% - 4px))');

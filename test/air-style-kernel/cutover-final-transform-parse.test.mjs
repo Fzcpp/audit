@@ -43,8 +43,8 @@ const WASM_PATH = fileURLToPath(
 const ADAPTER_SOURCE_PATH = fileURLToPath(
   new URL('../../src/air-style/value-core-adapter.mjs', import.meta.url),
 );
-const PINNED_WASM_SHA256 = 'f811a54f780674bc06bc3a945e9ffdaabb0d07e81de2ed69b68a3d6f4e4a537c';
-const PINNED_EXPORT_COUNT = 298;
+const PINNED_WASM_SHA256 = 'ba69c6d4c1ad647f7e61868321228dfddbe6b80e8c6283fa4af835743f56be1d';
+const PINNED_EXPORT_COUNT = 322;
 const TRANSFORM_STRIDE = 48;
 const FILTER_STRIDE = 44;
 const LENGTH_STRIDE = 16;
@@ -154,7 +154,7 @@ function assertTypedError(fn, code) {
   return caught;
 }
 
-test('KT03 dist-v5 surface: 300 exports, 0 imports, pinned sha256, value ABI 1 and transform export present', () => {
+test('KT03 dist-v5 surface: 322 exports, 0 imports, pinned sha256, value ABI 1 and transform export present', () => {
   assert.equal(wasmBytes.length > 0, true, 'committed dist-v5 wasm must be non-empty');
   assert.deepEqual(
     Array.from(wasmBytes.slice(0, 8)),
@@ -173,8 +173,8 @@ test('KT03 dist-v5 surface: 300 exports, 0 imports, pinned sha256, value ABI 1 a
   assert.equal(Object.keys(realExports).length, PINNED_EXPORT_COUNT);
   assert.equal(
     names.filter((name) => name.startsWith('air_style_value_')).length,
-    20,
-    '11 base values-parse + 9 values-parse-ext exports',
+    44,
+    '44 air_style_value_* exports (37 status functions + 7 accessors)',
   );
   for (const required of [
     'air_style_value_parse_transform',
