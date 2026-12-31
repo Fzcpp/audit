@@ -2542,10 +2542,22 @@ export function isStyleRecord(v) {
     && Boolean(v.f32) && Boolean(v.u32);
 }
 
+// M492 (S6-5d): true only for a StyleRecord value — a 128-word v2 row or a
+// legacy 80-word v1 record (wrapper `{buffer,f32,u32}`, ArrayBuffer or typed
+// array). Plain objects, Maps and arrays are resolved-style values and must
+// pass straight to normalizeResolved / normalizeResolvedPlain like before.
+function isStyleRecordValue(raw) {
+  if (!raw || typeof raw !== 'object') return false;
+  if (raw instanceof Map || Array.isArray(raw)) return false;
+  if (styleRecordV2WordsOf(raw) !== null) return true;
+  if (raw instanceof ArrayBuffer || ArrayBuffer.isView(raw)) return true;
+  return raw.buffer instanceof ArrayBuffer && Boolean(raw.f32) && Boolean(raw.u32);
+}
+
 // M492: resolve the StyleRecord v2 row for a node from any resolver shape.
-// `raw` is what resolveNode()/the resolver callback returned (v2 row, plain
-// object or a legacy v1 80-word record). A v1 record is never read: the row
-// comes from `resolver.getStyleRecordV2(node)` or the resolver cache entry's
+// `raw` is a StyleRecord value returned by resolveNode() (a v2 row or a
+// legacy v1 80-word record). A v1 record is never read: the row comes from
+// `resolver.getStyleRecordV2(node)` or the resolver cache entry's
 // `styleRecordV2` when present; otherwise null (documented non-v1 default).
 function styleRecordV2RowFromResolver(resolver, node, raw) {
   if (styleRecordV2WordsOf(raw) !== null) return raw;
@@ -3007,12 +3019,15 @@ export function resolveStyleFor(node, resolveStyle, knownInlineDecls) {
     } catch {
       return null;
     }
-    // M492 (S6-5d): read the resolver's StyleRecord v2 row (returned record
-    // when already v2, else getStyleRecordV2 / cache entry styleRecordV2).
-    // A legacy v1 80-word record has no v2 row and is never slot-read: the
-    // normalized base then stays null and the entry's effective map wins.
-    const v2Row = styleRecordV2RowFromResolver(resolveStyle, node, raw);
-    const base = normalizeResolved(v2Row);
+    // M492 (S6-5d): a StyleRecord return reads the resolver's v2 row
+    // (returned v2 row, else getStyleRecordV2 / cache entry styleRecordV2).
+    // A legacy v1 80-word record is never slot-read: no v2 row -> null base
+    // and the entry's effective map wins. Plain-object and Map returns are
+    // resolved-style values and normalize directly, exactly as before.
+    const baseInput = isStyleRecordValue(raw)
+      ? styleRecordV2RowFromResolver(resolveStyle, node, raw)
+      : raw;
+    const base = normalizeResolved(baseInput);
     const entry = readResolverEntry(resolveStyle, node);
     // M22 hot-path: one resolver-candidate walk serves both the resets
     // and direct-cascade passes (previously collectResolverCandidates ran
@@ -3596,16 +3611,15 @@ export function svgCssWidthPxOf(node, options = {}) {
       }
       else if (typeof resolveStyle.resolveNode === 'function') {
         raw = resolveStyle.resolveNode(node);
-        const v2Row = styleRecordV2RowFromResolver(resolveStyle, node, raw);
-        if (v2Row !== null) {
-          const ch = cssWidthRecordChannel(v2Row);
-          if (ch) channels.push(ch);
-        } else {
-          // No v2 row: a plain-object return contributes its width prop; a
-          // legacy 80-word record contributes nothing (no v1 slot reads).
-          if (raw && typeof raw === 'object' && !isStyleRecord(raw)) {
-            pushRawWidthChannels(channels, raw);
+        if (isStyleRecordValue(raw)) {
+          const v2Row = styleRecordV2RowFromResolver(resolveStyle, node, raw);
+          if (v2Row !== null) {
+            const ch = cssWidthRecordChannel(v2Row);
+            if (ch) channels.push(ch);
           }
+          // Legacy v1 record with no v2 row contributes no width channel
+          // (no v1 slot reads).
+        } else if (raw === null || raw === undefined) {
           // The live bridge returns the record from the assembly node; a
           // resolver without a paired entry may still expose the width
           // through its cascaded effective map.
@@ -3616,6 +3630,8 @@ export function svgCssWidthPxOf(node, options = {}) {
               channels.push({ kind: 'string', value: v });
             }
           }
+        } else if (raw && typeof raw === 'object') {
+          pushRawWidthChannels(channels, raw);
         }
       } else if (typeof resolveStyle.get === 'function') {
         raw = resolveStyle.get(node);
@@ -3623,7 +3639,7 @@ export function svgCssWidthPxOf(node, options = {}) {
           const ch = cssWidthRecordChannel(raw);
           if (ch) channels.push(ch);
         }
-        if (raw && typeof raw === 'object' && !isStyleRecord(raw)) {
+        if (raw && typeof raw === 'object') {
           pushRawWidthChannels(channels, raw);
         }
       }

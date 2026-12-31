@@ -26,7 +26,9 @@ import {
   normalizeResolved,
   svgCssWidthPxOf,
   rootEffectiveColor,
+  rootEffectiveFill,
   resolvedStyleSignature,
+  resolveStyleFor,
   cssWidthFromRaw,
   recordLengthPx,
   isStyleRecord,
@@ -316,4 +318,52 @@ test('M492 legacy v1 records yield documented non-v1 defaults, never v1 slot rea
   } finally {
     feedback.detach();
   }
+});
+
+test('M492 r1 P1-1: resolveNode plain-object and Map returns still normalize in resolveStyleFor and public svg-query functions', () => {
+  const node = { nodeType: 1, _attrs: new Map(), childNodes: [], style: {} };
+  const plainResolver = {
+    resolveNode: () => ({ color: '#abcdef', opacity: '0.5', width: '30px', fill: 'red' }),
+  };
+  const mapResolver = {
+    resolveNode: () => new Map([['color', '#abcdef'], ['fill', 'red']]),
+  };
+
+  const fromPlain = resolveStyleFor(node, plainResolver);
+  assert.equal(fromPlain.fill, 'red');
+  assert.equal(fromPlain.color, '#abcdef');
+  assert.equal(fromPlain.opacity, '0.5');
+
+  const fromMap = resolveStyleFor(node, mapResolver);
+  assert.equal(fromMap.fill, 'red');
+  assert.equal(fromMap.color, '#abcdef');
+
+  assert.equal(rootEffectiveColor(node, { resolveStyle: plainResolver }), '#abcdef');
+  assert.equal(rootEffectiveFill(node, { resolveStyle: plainResolver }), 'red');
+  assert.match(resolvedStyleSignature(node, plainResolver), /color=#abcdef/);
+  assert.deepEqual(svgCssWidthPxOf(node, { resolveStyle: plainResolver }), { kind: 'px', value: 30 });
+});
+
+test('M492 r1 P1-2: packSvg1 plain-object/Map resolveNode matches base packing; bare v1 records are never slot-read', () => {
+  const doc = createVirtualDocument();
+  const host = doc.createElement('div');
+  host.innerHTML = '<svg viewBox="0 0 24 24"><rect width="10" height="10"></rect></svg>';
+  doc.body.appendChild(host);
+  const svg = host.firstChild;
+  const styleValue = { color: 'rgb(1, 2, 3)', opacity: '0.5' };
+  const baseline = packSvg1(svg, { resolveStyle: () => styleValue });
+  const fromPlain = packSvg1(svg, { resolveStyle: { resolveNode: () => styleValue } });
+  const fromMap = packSvg1(svg, {
+    resolveStyle: { resolveNode: () => new Map([['color', 'rgb(1, 2, 3)'], ['opacity', '0.5']]) },
+  });
+  assert.deepEqual(fromPlain, baseline, 'plain-object resolveNode return packs identically');
+  assert.deepEqual(fromMap, baseline, 'Map resolveNode return packs identically');
+
+  // A bare 80-word v1 record has no v2 row and contributes no v1 slot reads.
+  const v1 = makeV1Record();
+  assert.deepEqual(packSvg1(svg, { resolveStyle: () => v1 }), packSvg1(svg, {}));
+  assert.deepEqual(
+    packSvg1(svg, { resolveStyle: { resolveNode: () => v1 } }),
+    packSvg1(svg, {}),
+  );
 });

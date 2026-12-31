@@ -259,6 +259,18 @@ function isV2StyleRecord(raw) {
     && styleWordLengthOf(raw) >= STYLE_RECORD_V2_STRIDE_WORDS;
 }
 
+// M492 (S6-5d): true only for a StyleRecord value — a 128-word v2 row or a
+// legacy 80-word v1 record (wrapper `{buffer,f32,u32}`, ArrayBuffer or typed
+// array). Plain objects, Maps and arrays are resolved-style values and pass
+// straight to normalizeResolvedPlain.
+function isStyleRecordValue(raw) {
+  if (!raw || typeof raw !== 'object') return false;
+  if (raw instanceof Map || Array.isArray(raw)) return false;
+  if (isV2StyleRecord(raw)) return true;
+  if (raw instanceof ArrayBuffer || ArrayBuffer.isView(raw)) return true;
+  return raw.buffer instanceof ArrayBuffer && Boolean(raw.f32) && Boolean(raw.u32);
+}
+
 function v2WordsOf(raw) {
   try {
     if (raw instanceof ArrayBuffer) {
@@ -311,8 +323,8 @@ function mapToPlainObject(map) {
 function normalizeResolvedPlain(raw) {
   if (raw === null || raw === undefined) return null;
   // M492 (S6-5d): v2 rows are the sole record source. A legacy 80-word v1
-  // record has no v2 row and is never slot-read; it falls through to the
-  // plain-object path and yields the documented non-v1 default (no props).
+  // record (or any other record-shaped buffer/view) has no v2 row and is
+  // never slot-read; it yields the documented non-v1 default (no props).
   if (isV2StyleRecord(raw)) {
     const words = v2WordsOf(raw);
     if (words) {
@@ -325,7 +337,7 @@ function normalizeResolvedPlain(raw) {
       return { record: true, recordOpacityCascade: false, direct: null, props: [['color', color], ['opacity', fmtNum(op)]], custom: [] };
     }
   }
-  if (isStyleRecord(raw)) return null;
+  if (isStyleRecord(raw) || raw instanceof ArrayBuffer || ArrayBuffer.isView(raw)) return null;
   const source = raw instanceof Map ? mapToPlainObject(raw) : raw;
   if (!source || typeof source !== 'object') return null;
   const props = [];
@@ -427,10 +439,12 @@ function resolveForNode(node, resolveStyle) {
       // source. A v1 80-word record returned by resolveNode has no v2 row and
       // is never slot-read: fall back to getStyleRecordV2 / the cache entry's
       // styleRecordV2, else the documented non-v1 default (entry props only).
-      let v2Row = raw;
-      if (!isV2StyleRecord(v2Row)) {
-        v2Row = null;
-        if (typeof resolveStyle.getStyleRecordV2 === 'function') {
+      // Plain-object and Map returns are resolved-style values and go straight
+      // to normalizeResolvedPlain like before.
+      let recordInput = raw;
+      if (isStyleRecordValue(raw)) {
+        let v2Row = isV2StyleRecord(raw) ? raw : null;
+        if (v2Row === null && typeof resolveStyle.getStyleRecordV2 === 'function') {
           try {
             const fetched = resolveStyle.getStyleRecordV2(node);
             if (isV2StyleRecord(fetched)) v2Row = fetched;
@@ -441,8 +455,9 @@ function resolveForNode(node, resolveStyle) {
         if (v2Row === null && entry && isV2StyleRecord(entry.styleRecordV2)) {
           v2Row = entry.styleRecordV2;
         }
+        recordInput = v2Row;
       }
-      const base = normalizeResolvedPlain(v2Row);
+      const base = normalizeResolvedPlain(recordInput);
       if (entry && typeof entry === 'object') {
         const merged = mergeResolverProps(base, entry);
         if (merged.props.length === 0 && merged.custom.length === 0) return null;
