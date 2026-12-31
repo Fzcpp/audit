@@ -44,8 +44,8 @@ import {
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const AUDIT_ROOT = path.resolve(HERE, '..', '..');
-const CORE_DIST = path.join(AUDIT_ROOT, 'crates/audit-core/dist-v5/audit_core.wasm');
-const CORE_BR_DIST = path.join(AUDIT_ROOT, 'crates/audit-core/dist-v5/audit_core.wasm.br');
+const CORE_DIST = path.join(AUDIT_ROOT, 'crates/audit-core/dist/audit_core.wasm');
+const CORE_BR_DIST = path.join(AUDIT_ROOT, 'crates/audit-core/dist/audit_core.wasm.br');
 
 const MANIFEST = {
   subpackages: [
@@ -218,10 +218,10 @@ test('M92 validateWasmModuleFinalForm: real core dist passes; stubs/corrupt/impo
   assert.equal(coreVerdict.pass, true, coreVerdict.message);
   assert.equal(coreVerdict.importCount, 0);
   assert.equal(coreVerdict.exportCount, COMMITTED_CORE_EXPORT_COUNT);
-  assert.equal(COMMITTED_CORE_EXPORT_COUNT, 322, 'committed dist-v5 exports 322 names');
-  assert.equal(COMMITTED_CORE_EXPORT_ENTRIES.filter((e) => e.kind === 'function').length, 321, 'committed dist-v5 exports 321 functions');
-  assert.equal(COMMITTED_CORE_EXPORT_ENTRIES.filter((e) => e.kind === 'memory').length, 1, 'committed dist-v5 exports exactly one memory');
-  assert.equal(COMMITTED_CORE_EXPORT_ENTRIES.filter((e) => e.kind === 'global').length, 0, 'committed dist-v5 exports 0 linker globals');
+  assert.equal(COMMITTED_CORE_EXPORT_COUNT, 322, 'committed dist exports 322 names');
+  assert.equal(COMMITTED_CORE_EXPORT_ENTRIES.filter((e) => e.kind === 'function').length, 321, 'committed dist exports 321 functions');
+  assert.equal(COMMITTED_CORE_EXPORT_ENTRIES.filter((e) => e.kind === 'memory').length, 1, 'committed dist exports exactly one memory');
+  assert.equal(COMMITTED_CORE_EXPORT_ENTRIES.filter((e) => e.kind === 'global').length, 0, 'committed dist exports 0 linker globals');
 
   // Zero-filled stub (the classic "renamed placeholder" trap).
   const stub = validateWasmModuleFinalForm(Buffer.alloc(60000, 0), AUDIT_WASM_FINAL_FORM.core);

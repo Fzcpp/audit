@@ -1,7 +1,7 @@
 // M395 RES-1: atlas-plan ABI surface + JS adapter fail-closed contract.
 //
 // Pins:
-//   1. the unified core artifact (`crates/audit-core/dist-v5/audit_core.wasm`)
+//   1. the unified core artifact (`crates/audit-core/dist/audit_core.wasm`)
 //      carries the full 18 fs_* function exports (0 imports / ABI 5) and the
 //      adapter accepts it;
 //   2. an ABI-5 core binding without the three `fs_atlas_plan*` exports is
@@ -9,7 +9,7 @@
 //   3. the adapter validates injected bindings, stages request pairs in the
 //      shared Font slot, decodes the output word layout and maps every
 //      fail-closed path to a typed `AtlasPlanKernelError`;
-//   4. `ATLAS_PLAN_ABI.ARTIFACT` points at the unified dist-v5 core artifact
+//   4. `ATLAS_PLAN_ABI.ARTIFACT` points at the unified dist core artifact
 //      (which includes the atlas-plan slice exports).
 
 import test from 'node:test';
@@ -28,7 +28,7 @@ import {
 } from '../../src/air-texture/atlas-plan-kernel.mjs';
 import { createAtlasPlanKernel as createFromIndex } from '../../src/air-texture/index.mjs';
 
-const CORE_WASM_URL = new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url);
+const CORE_WASM_URL = new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url);
 const CORE_BYTES = new Uint8Array(readFileSync(CORE_WASM_URL));
 
 // ABI-5 unified-core binding with the three additive fs_atlas_plan* exports
@@ -97,7 +97,7 @@ function makeMockBinding(options = {}) {
   return { exports: exportsTable, memory, calls, buffer };
 }
 
-test('unified dist-v5 core carries the 18 fs_* exports (0 imports / ABI 5 / 1 memory) and the adapter accepts it', () => {
+test('unified dist core carries the 18 fs_* exports (0 imports / ABI 5 / 1 memory) and the adapter accepts it', () => {
   const mod = new WebAssembly.Module(CORE_BYTES);
   assert.equal(WebAssembly.Module.imports(mod).length, 0);
   const entries = WebAssembly.Module.exports(mod);
@@ -317,8 +317,8 @@ test('adapter stages request pairs into the shared Font slot in order', () => {
   assert.deepEqual(binding.calls[1], ['fs_atlas_plan', 32, 32, 2, 3, 4, 2]);
 });
 
-test('ATLAS_PLAN_ABI.ARTIFACT points to the unified dist-v5 core exporting the atlas-plan surface', () => {
-  assert.equal(ATLAS_PLAN_ABI.ARTIFACT, 'crates/audit-core/dist-v5/audit_core.wasm');
+test('ATLAS_PLAN_ABI.ARTIFACT points to the unified dist core exporting the atlas-plan surface', () => {
+  assert.equal(ATLAS_PLAN_ABI.ARTIFACT, 'crates/audit-core/dist/audit_core.wasm');
   const artifactUrl = new URL(`../../${ATLAS_PLAN_ABI.ARTIFACT}`, import.meta.url);
   const bytes = new Uint8Array(readFileSync(artifactUrl));
   const mod = new WebAssembly.Module(bytes);
@@ -337,7 +337,7 @@ test('default dist is untouched by the adapter: JS oracle modules stay the defau
   assert.ok(source.includes('createGlyphPageSurface({'), 'glyph-atlas keeps its canonical JS shelf surface');
   assert.ok(source.includes('../air-texture/atlas-dirty.mjs'), 'glyph-atlas keeps the JS oracle module reference');
   assert.equal(ATLAS_PLAN_ABI.FEATURE, 'atlas-plan');
-  assert.equal(ATLAS_PLAN_ABI.ARTIFACT, 'crates/audit-core/dist-v5/audit_core.wasm');
+  assert.equal(ATLAS_PLAN_ABI.ARTIFACT, 'crates/audit-core/dist/audit_core.wasm');
   assert.equal(ATLAS_PLAN_ABI.MAX_GLYPHS, 1 << 18);
   assert.equal(ATLAS_PLAN_ABI.HEADER_WORDS + 4 * ATLAS_PLAN_ABI.GLYPH_WORDS, 3 + 16);
 });

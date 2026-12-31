@@ -1,6 +1,6 @@
 /**
  * M70 (KT17): kernel-only verification of the hit-test kernel on the committed
- * `crates/audit-core/dist-v5/audit_core.wasm`:
+ * `crates/audit-core/dist/audit_core.wasm`:
  *
  *   - transformed boxes: affine composition with transform-origin (px / % /
  *     keywords / unresolved fallback), percent translation, baked shifts,
@@ -71,7 +71,7 @@ import {
   STYLE_V2_SIDE_REF,
 } from '../../src/air-contracts/style-record-v2.mjs';
 
-const WASM_URL = new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url);
+const WASM_URL = new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url);
 const ADAPTER_SOURCE_URL = new URL('../../src/air-input/hit-core-adapter.mjs', import.meta.url);
 const PACKER_SOURCE_URL = new URL('../../src/air-input/hit1-pack.mjs', import.meta.url);
 const SELF_SOURCE_URL = new URL(import.meta.url);
@@ -290,13 +290,13 @@ function runRawScene(spec, probes, flags = 0) {
 }
 
 // ---------------------------------------------------------------------------
-// 1. dist-v5 export surface, ABI probes and session lifecycle
+// 1. dist export surface, ABI probes and session lifecycle
 // ---------------------------------------------------------------------------
 
-test('M70 dist-v5 committed wasm exports 322 symbols (321 fn + 1 memory) with core ABI 5 / caps 0x7ffffffe / hit ABI 1', () => {
+test('M70 dist committed wasm exports 322 symbols (321 fn + 1 memory) with core ABI 5 / caps 0x7ffffffe / hit ABI 1', () => {
   const ex = BASE_EXPORTS;
   const names = Object.keys(ex);
-  assert.equal(names.length, 322, 'committed dist-v5 export count');
+  assert.equal(names.length, 322, 'committed dist export count');
   assert.equal(ex.air_core_abi_version(), 5);
   assert.equal(ex.air_core_capabilities(), 0x7ffffffe);
   assert.equal(ex.air_core_capabilities(), 2147483646);
@@ -1986,7 +1986,7 @@ test('M70 CSSOM unbound inline provider and kernel faults fail closed with typed
 // 11. Determinism and source/module hygiene
 // ---------------------------------------------------------------------------
 
-test('M70 determinism: two fresh dist-v5 instances produce identical pack tokens and hit results', () => {
+test('M70 determinism: two fresh dist instances produce identical pack tokens and hit results', () => {
   const sceneSpec = () => {
     const d = createVirtualDocument();
     d.body.innerHTML = '<div id="under"></div><div id="card"></div>';
@@ -2073,8 +2073,8 @@ test('M70 hygiene: test imports no JS oracle/resolver, sources are pure LF and k
     assert.equal(src.includes(resolverFile), false, `${label} must not reference ${resolverFile}`);
     assert.equal(src.includes(styleResolverToken), false, `${label} must not reference ${styleResolverToken}`);
   }
-  // dist-v5 wasm committed in this worktree is a valid module with the hit namespace.
-  assert.ok(WASM_BYTES.length > 0, 'dist-v5 wasm must be non-empty');
-  assert.ok(WASM_BYTES.length > 1000000, 'dist-v5 wasm size sanity');
+  // dist wasm committed in this worktree is a valid module with the hit namespace.
+  assert.ok(WASM_BYTES.length > 0, 'dist wasm must be non-empty');
+  assert.ok(WASM_BYTES.length > 1000000, 'dist wasm size sanity');
   assert.ok(WASM_MODULE instanceof WebAssembly.Module);
 });

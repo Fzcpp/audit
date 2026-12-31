@@ -1,7 +1,7 @@
 /**
  * KT20 kernel-only verification: animation kernel transition progress,
  * duration, delay, easing and lifecycle on the committed unified core
- * `crates/audit-core/dist-v5/audit_core.wasm` (core ABI 5, CAP_ANIM 0x400,
+ * `crates/audit-core/dist/audit_core.wasm` (core ABI 5, CAP_ANIM 0x400,
  * anim namespace ABI 1, 12 `air_anim_*` exports, anim-v2 extension present).
  *
  * Kernel-only contract: every assertion drives the Rust kernel through the
@@ -15,7 +15,7 @@
  *
  * Covered:
  *   T1 progress / duration / delay / easing / lifecycle:
- *     1. committed dist-v5 surface pin (291 exports, 12 air_anim_*, abi 1);
+ *     1. committed dist surface pin (291 exports, 12 air_anim_*, abi 1);
  *     2. animation progress: duration, delay, negative delay, fill modes;
  *     3. animation easing keywords + cubic-bezier + steps() (all positions);
  *     4. animation lifecycle: iteration, direction, paused + pauseElapsed,
@@ -70,7 +70,7 @@ import { createSideTables } from '../../src/air-contracts/style-side-tables-core
 import { encodeUst1 } from '../../src/air-contracts/ust1-codec.mjs';
 
 const WASM_PATH = fileURLToPath(
-  new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url),
+  new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url),
 );
 const WASM_BYTES = readFileSync(WASM_PATH);
 const WASM_MODULE = new WebAssembly.Module(WASM_BYTES);
@@ -306,16 +306,16 @@ function adapterWithOverrides(overrides) {
 }
 
 // ---------------------------------------------------------------------------
-// T1.1 — committed dist-v5 surface pin
+// T1.1 — committed dist surface pin
 // ---------------------------------------------------------------------------
 
-test('dist-v5 committed core: 322 exports (321 fn + 1 memory), 12 air_anim_* functions, anim abi 1, CAP_ANIM bound', () => {
+test('dist committed core: 322 exports (321 fn + 1 memory), 12 air_anim_* functions, anim abi 1, CAP_ANIM bound', () => {
   const exports = WebAssembly.Module.exports(WASM_MODULE);
   const imports = WebAssembly.Module.imports(WASM_MODULE);
   assert.equal(imports.length, 0, 'core has 0 imports');
-  assert.equal(exports.length, 322, 'dist-v5 export count');
+  assert.equal(exports.length, 322, 'dist export count');
   const fnNames = exports.filter((e) => e.kind === 'function').map((e) => e.name);
-  assert.equal(fnNames.length, 321, 'dist-v5 function export count');
+  assert.equal(fnNames.length, 321, 'dist function export count');
   const animNames = fnNames.filter((n) => n.startsWith('air_anim_')).sort();
   assert.deepEqual(animNames, [...ANIM_KERNEL_REQUIRED_EXPORTS].sort(), 'exact 12-function air_anim_* surface');
   assert.equal(animNames.length, 12);

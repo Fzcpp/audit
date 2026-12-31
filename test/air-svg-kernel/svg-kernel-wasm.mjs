@@ -1,5 +1,5 @@
 /**
- * Node driver for the unified core `dist-v5/audit_core.wasm` `air_svg_*` surface:
+ * Node driver for the unified core `dist/audit_core.wasm` `air_svg_*` surface:
  * loads the unified core through raw `WebAssembly` (0 imports) and exposes the
  * SVG1 word-stream helpers.
  */
@@ -11,7 +11,7 @@ import { dirname, join } from 'node:path';
 const HERE = dirname(fileURLToPath(import.meta.url));
 
 export const WASM_PATH = join(
-  HERE, '..', '..', 'crates', 'audit-core', 'dist-v5', 'audit_core.wasm',
+  HERE, '..', '..', 'crates', 'audit-core', 'dist', 'audit_core.wasm',
 );
 export const wasmBytes = readFileSync(WASM_PATH);
 export const wasmModule = new WebAssembly.Module(wasmBytes);

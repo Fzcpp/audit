@@ -36,7 +36,7 @@ import {
   resolveObjectPositionOffsets,
 } from '../../src/air-assembly/image-resources.mjs';
 
-const WASM_URL = new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url);
+const WASM_URL = new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url);
 const WASM_BYTES = readFileSync(WASM_URL);
 const REAL_INSTANCE = new WebAssembly.Instance(new WebAssembly.Module(WASM_BYTES), {});
 const REAL_EXPORTS = REAL_INSTANCE.exports;

@@ -24,7 +24,7 @@
 //   so the runtime can be re-mounted cleanly.
 //
 // Kernel-only runtime: fixtures bind the committed unified core
-// `crates/audit-core/dist-v5/audit_core.wasm` (ABI 5) as `renderPlanCore` and
+// `crates/audit-core/dist/audit_core.wasm` (ABI 5) as `renderPlanCore` and
 // serve 128-word StyleRecord v2 rows through the resolver.
 
 import test from 'node:test';
@@ -43,7 +43,7 @@ import {
 } from '../../src/air-contracts/style-side-tables-core.mjs';
 
 const CORE_WASM = new Uint8Array(readFileSync(
-  new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url),
+  new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url),
 ));
 const CORE_INSTANCE = new WebAssembly.Instance(new WebAssembly.Module(CORE_WASM), {});
 const CORE_BINDING = { exports: CORE_INSTANCE.exports, memory: CORE_INSTANCE.exports.memory };

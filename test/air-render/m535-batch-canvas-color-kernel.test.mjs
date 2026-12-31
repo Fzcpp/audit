@@ -1,7 +1,7 @@
 /**
  * M535: batch.mjs and canvas-backend.mjs string color parsing through the
  * bound value-core adapter (`src/air-style/value-core-adapter.mjs` +
- * committed unified core `crates/audit-core/dist-v5/audit_core.wasm`).
+ * committed unified core `crates/audit-core/dist/audit_core.wasm`).
  * Self-contained pure Node: no cargo, no browser, never skipped.
  *
  * Layers:
@@ -46,7 +46,7 @@ import {
 } from '../../src/air-style/value-core-adapter.mjs';
 
 const WASM_PATH = fileURLToPath(
-  new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url),
+  new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url),
 );
 const wasmBytes = new Uint8Array(readFileSync(WASM_PATH));
 const wasmModule = new WebAssembly.Module(wasmBytes);

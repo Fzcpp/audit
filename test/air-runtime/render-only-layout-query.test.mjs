@@ -17,7 +17,7 @@ import {
 import { createAirRuntime } from '../../src/air-runtime/runtime.mjs';
 
 const CORE_WASM = new Uint8Array(readFileSync(
-  new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url),
+  new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url),
 ));
 const CORE_INSTANCE = new WebAssembly.Instance(new WebAssembly.Module(CORE_WASM), {});
 const CORE_BINDING = { exports: CORE_INSTANCE.exports, memory: CORE_INSTANCE.exports.memory };

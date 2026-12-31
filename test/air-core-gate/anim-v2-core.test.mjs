@@ -1,5 +1,5 @@
 // M307 (S2h-1) core anim-v2 test on the committed ABI v5 artifact
-// (`crates/audit-core/dist-v5/audit_core.wasm`, resolved via `CORE_WASM_RELATIVE_PATH`
+// (`crates/audit-core/dist/audit_core.wasm`, resolved via `CORE_WASM_RELATIVE_PATH`
 // from `src/air-kernel-core/core-loader.mjs`), which links `audit-anim-kernel/anim-v2`.
 // `air_anim_sample` accepts the two additive flag bits:
 //   - bit2 (0x4) `SAMPLE_FLAG_CONTEXT`: node table is an `ANC1` context
@@ -7,7 +7,7 @@
 //   - bit3 (0x8) `SAMPLE_FLAG_METADATA`: `ANM1` metadata block appended
 //     after the `nodeCount * 128` sampled rows.
 // Bits 4..31 stay rejected with status 2 and the default `air_anim_sample`
-// behaviour (flags 0/1/2/3, no trailing block) is unchanged. The dist-v5
+// behaviour (flags 0/1/2/3, no trailing block) is unchanged. The dist
 // export surface is 322 entries (321 functions + memory) with the
 // frozen 12 `air_anim_*` functions, core ABI 5, anim namespace ABI 1 and
 // capability mask 0x7ffffffe.
@@ -41,7 +41,7 @@ const AUDIT_DIR = path.resolve(TEST_DIR, '..', '..');
 const CORE_PROFILES = Object.freeze([
   {
     abi: 5,
-    label: 'dist-v5',
+    label: 'dist',
     wasmPath: path.join(AUDIT_DIR, CORE_WASM_RELATIVE_PATH),
     expectedAbiVersion: 5,
     expectedCapabilities: 0x7ffffffe,
@@ -286,7 +286,7 @@ function contextTable({ header, nodes, pauses = [] }) {
   return concatRows([header, ...nodes, ...pauses]);
 }
 
-test('M307 core ABI 5 (dist-v5) accepts anim-v2 flags 4/8 and rejects bits 4..31', async () => {
+test('M307 core ABI 5 (dist) accepts anim-v2 flags 4/8 and rejects bits 4..31', async () => {
   for (const profile of CORE_PROFILES) {
     const core = await loadCore(profile);
     const exports = core.exports;

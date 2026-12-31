@@ -30,7 +30,7 @@ import {
 
 // The VNode style proxy is kernel-only, so inline `style.setProperty` on the
 // virtual document needs an inline core provider bound for this suite.
-const CORE_WASM_URL = new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url);
+const CORE_WASM_URL = new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url);
 const coreInstance = new WebAssembly.Instance(
   new WebAssembly.Module(new Uint8Array(fs.readFileSync(CORE_WASM_URL))),
   {},

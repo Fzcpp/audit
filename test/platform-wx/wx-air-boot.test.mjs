@@ -39,8 +39,8 @@ import {
 const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
 const AUDIT_ROOT = path.resolve(TEST_DIR, '..', '..');
 const SRC_PATH = path.join(AUDIT_ROOT, 'src', 'platform', 'wx', 'wx-air-boot.mjs');
-const WASM_PATH = path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist-v5', 'audit_core.wasm');
-const CORE_WASM_PATH = path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist-v5', 'audit_core.wasm');
+const WASM_PATH = path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist', 'audit_core.wasm');
+const CORE_WASM_PATH = path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist', 'audit_core.wasm');
 const CORE_WASM_EXPORT_COUNT = WebAssembly.Module.exports(new WebAssembly.Module(fs.readFileSync(CORE_WASM_PATH))).length;
 
 function readWasmBytes() {
@@ -578,7 +578,7 @@ const CORE_WASM = readCoreWasmBytes();
 const TTF = buildTestTtf();
 
 // Offline CSS baking in this suite parses @keyframes through the bound value
-// core adapter (no JS fallback after VALCUT); bind the real dist-v5 core like
+// core adapter (no JS fallback after VALCUT); bind the real dist core like
 // the production boot does.
 const CORE_V5_INSTANCE = new WebAssembly.Instance(new WebAssembly.Module(CORE_WASM), {});
 const VALUE_CORE_ADAPTER = createValueCoreAdapter({

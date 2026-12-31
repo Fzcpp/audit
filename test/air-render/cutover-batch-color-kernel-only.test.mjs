@@ -1,7 +1,7 @@
 /**
  * M559: air-render/batch.mjs color parsing is kernel-only through the bound
  * value-core adapter (`resolveValueCoreAdapter().parseColor`) on the real
- * committed unified core `crates/audit-core/dist-v5/audit_core.wasm`.
+ * committed unified core `crates/audit-core/dist/audit_core.wasm`.
  *
  * Proves:
  *  1. Exported batch entry functions that parse style colors call the real
@@ -59,7 +59,7 @@ const TEST_DIR = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(TEST_DIR, '..', '..');
 const BATCH_SOURCE = readFileSync(join(REPO_ROOT, 'src', 'air-render', 'batch.mjs'), 'utf8');
 const DIST_V5_PATH = fileURLToPath(
-  new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url),
+  new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url),
 );
 const DIST_V5_MODULE = new WebAssembly.Module(new Uint8Array(readFileSync(DIST_V5_PATH)));
 
@@ -440,7 +440,7 @@ test('all src importers of air-render/batch.mjs dynamically import and work with
   }
 });
 
-test('real dist-v5 spy: all batch color-parsing entries call air_style_value_parse_color and match kernel parseColor', () => {
+test('real dist spy: all batch color-parsing entries call air_style_value_parse_color and match kernel parseColor', () => {
   const { adapter, spy } = makeSpiedAdapter();
   const reference = makeKernelReference();
   const prev = getValueCoreAdapterProvider();

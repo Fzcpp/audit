@@ -2,7 +2,7 @@
 // `src/air-assembly/background-geometry.mjs` and `src/air-assembly/image-resources.mjs`
 // through the value core adapter when a provider is bound.
 //
-// The committed unified core `crates/audit-core/dist-v5/audit_core.wasm`
+// The committed unified core `crates/audit-core/dist/audit_core.wasm`
 // carries both the base value exports (`air_style_value_parse_length`) and the
 // ext value exports (`air_style_value_parse_background_position`,
 // `air_style_value_parse_background_size`, `air_style_value_parse_object_position`,
@@ -10,7 +10,7 @@
 //
 // Coverage:
 //  1. Public surface parity (f32 tolerance 1e-5) between expected kernel
-//     oracle values (independent real dist-v5 adapter) and adapter-bound runs
+//     oracle values (independent real dist adapter) and adapter-bound runs
 //     over >25 position / size / object-position / length inputs (px, %, em,
 //     rem, vw, vh, ch, calc/min/clamp, keywords, edge offsets, cover / contain
 //     / auto, multi-layer lists, and invalid CSS strings), plus fail-closed
@@ -54,13 +54,13 @@ const {
 } = imageResources;
 
 const WASM_URL = new URL(
-  '../../crates/audit-core/dist-v5/audit_core.wasm',
+  '../../crates/audit-core/dist/audit_core.wasm',
   import.meta.url,
 );
 const wasmBytes = readFileSync(WASM_URL);
 const realExports = new WebAssembly.Instance(new WebAssembly.Module(wasmBytes), {}).exports;
 // Independent kernel adapter used only as the expected-value source inside
-// tests (never as a src fallback): real dist-v5 exports, not the bound provider.
+// tests (never as a src fallback): real dist exports, not the bound provider.
 const oracleAdapter = createValueCoreAdapter({ exports: realExports, memory: realExports.memory });
 
 const EPS = 1e-5;
@@ -157,7 +157,7 @@ const INITIAL_PROVIDER = getValueCoreAdapterProvider();
 let boundCoreAdapter = null;
 
 test.before(() => {
-  const coreBytes = readFileSync(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url));
+  const coreBytes = readFileSync(new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url));
   const coreInstance = new WebAssembly.Instance(new WebAssembly.Module(coreBytes), {});
   boundCoreAdapter = createValueCoreAdapter({ exports: coreInstance.exports, memory: coreInstance.exports.memory });
   setValueCoreAdapterProvider(boundCoreAdapter);
@@ -532,7 +532,7 @@ function oracleFitContain(text) {
 function runExpectedCase(entry) {
   if (entry.kind !== 'objectPosition') {
     // background-geometry entry/px paths are kernel-only since M162: expected
-    // values come from the independent real dist-v5 adapter (never unspied
+    // values come from the independent real dist adapter (never unspied
     // production fallback), mirroring the object-position oracle below.
     return withProvider(oracleAdapter, () => runCase(entry));
   }
@@ -737,7 +737,7 @@ test('M548 routing: inner parseLength calls and canonical parses route through a
   for (const entries of geometryEntries) {
     const effective = effectiveOf(entries);
     // background-geometry is kernel-only since M162: unbound fails closed, the
-    // expected record comes from the independent real dist-v5 oracle adapter.
+    // expected record comes from the independent real dist oracle adapter.
     const expected = withProvider(oracleAdapter, () => resolveBackgroundGeometry(effective, { layerCount: 2, ...CTX }));
     assert.throws(
       () => withProvider(null, () => resolveBackgroundGeometry(effective, { layerCount: 2, ...CTX })),

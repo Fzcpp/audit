@@ -2,7 +2,7 @@
  * M239/M606 unified-core layout UST1 side-table consumer acceptance test (pure
  * Node, read-only on committed artifacts).
  *
- * The committed unified core (`crates/audit-core/dist-v5/audit_core.wasm`,
+ * The committed unified core (`crates/audit-core/dist/audit_core.wasm`,
  * ABI 5) is the only core profile and embeds the layout kernel that consumes
  * UST1 side-table streams (M229 layout UST1 consumer, M224 ust1, M231
  * render-plan, M213 font, M236 style kernel):
@@ -63,7 +63,7 @@ const UST1_TABLE_KINDS = [
   'backgroundLayers', 'gridTracks', 'animations', 'textExtras', 'tableStyles', 'images',
 ];
 
-const CORE_V5_WASM = '../../crates/audit-core/dist-v5/audit_core.wasm';
+const CORE_V5_WASM = '../../crates/audit-core/dist/audit_core.wasm';
 
 function emptyTables() {
   const tables = {};
@@ -348,7 +348,7 @@ function runWire(api, corpus, words) {
   return { arena, session, setRc, relayoutRc, rows, boxes };
 }
 
-test('M239/M606 committed dist-v5 core (ABI 5) accepts UST1 layout side tables with AIRS parity', async () => {
+test('M239/M606 committed dist core (ABI 5) accepts UST1 layout side tables with AIRS parity', async () => {
   const api = await instantiateCore(CORE_V5_WASM);
   const corpus = gridCorpus();
   const airs = runWire(api, corpus, corpus.airs);
@@ -373,7 +373,7 @@ test('M239/M606 committed dist-v5 core (ABI 5) accepts UST1 layout side tables w
   api.air_layout_session_free(ust1.session.handle);
 });
 
-test('M239/M606 committed dist-v5 core (ABI 5) rejects corrupt UST1 side-table streams fail-closed', async () => {
+test('M239/M606 committed dist core (ABI 5) rejects corrupt UST1 side-table streams fail-closed', async () => {
   const api = await instantiateCore(CORE_V5_WASM);
   const corpus = gridCorpus();
   const arena = makeArena(api);

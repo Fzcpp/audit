@@ -2,7 +2,7 @@
  * M489 PARSE-1d: values parse ABI contract tests.
  *
  * Reads the committed unified core wasm
- * (`crates/audit-core/dist-v5/audit_core.wasm`, which links the `values-parse`
+ * (`crates/audit-core/dist/audit_core.wasm`, which links the `values-parse`
  * kernel) and verifies the bounded
  * `air_style_value_*` C ABI over `crates/audit-style-kernel/src/values.rs`:
  * ABI version, 0 imports, export surface, fixed-stride record layouts
@@ -28,7 +28,7 @@ import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
 const WASM_PATH = fileURLToPath(
-  new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url),
+  new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url),
 );
 
 const VALUE_ABI_VERSION = 1;

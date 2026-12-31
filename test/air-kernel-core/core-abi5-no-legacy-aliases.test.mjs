@@ -1,6 +1,6 @@
 // M561: no fake ABI 2/3/4 compatibility aliases remain on the core-loader,
 // core-bootstrap, or capability-router namespaces; ABI 1-4 inputs fail closed
-// with typed errors; ABI 5 (dist-v5, 322 exports / caps 0x7ffffffe) is intact.
+// with typed errors; ABI 5 (dist, 322 exports / caps 0x7ffffffe) is intact.
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -60,7 +60,7 @@ import {
 } from '../../src/air-kernel-core/handoff-segments.mjs';
 
 const AUDIT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
-const DIST_V5 = path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist-v5', 'audit_core.wasm');
+const DIST_V5 = path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist', 'audit_core.wasm');
 const V5_BYTES = fs.readFileSync(DIST_V5);
 
 const DELETED_LOADER_ALIASES = Object.freeze([
@@ -147,7 +147,7 @@ test('M561: core-loader/core-bootstrap/capability-router export zero legacy V2/V
 test('M561: ABI 5 profile tables and *_V5 exports are unchanged', () => {
   assert.equal(CORE_ABI_VERSION, 5);
   assert.equal(CORE_ABI_VERSION_V5, 5);
-  assert.equal(CORE_WASM_RELATIVE_PATH, 'crates/audit-core/dist-v5/audit_core.wasm');
+  assert.equal(CORE_WASM_RELATIVE_PATH, 'crates/audit-core/dist/audit_core.wasm');
   assert.equal(CORE_WASM_RELATIVE_PATH_V5, CORE_WASM_RELATIVE_PATH);
   assert.deepEqual(Object.keys(CORE_ABI_PROFILES), ['5']);
   assert.equal(CORE_FUNCTION_EXPORT_COUNT_V5, 321);
@@ -256,7 +256,7 @@ test('M561: profile resolvers and loadCoreWasm reject literal ABI 1,2,3,4 with t
   }
 });
 
-test('M561/M142: dist-v5 loads and exposes ABI 5, caps 0x7ffffffe, 322 exports, and bootstraps cleanly', () => {
+test('M561/M142: dist loads and exposes ABI 5, caps 0x7ffffffe, 322 exports, and bootstraps cleanly', () => {
   const loaded = loadCoreWasm({ wasmBytes: V5_BYTES });
   assert.equal(loaded.exports.air_core_abi_version(), 5);
   assert.equal(loaded.exports.air_core_capabilities(), 0x7ffffffe);

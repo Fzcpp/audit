@@ -11,9 +11,9 @@ const AUDIT_DIR = path.resolve(__dirname, '..', '..');
 const PROTO_URL_PATH = '/prototypes/mountir/index.html';
 
 // Both the layout kernel and the font shaper are served from the unified
-// ABI v5 core artifact (dist-v5); the standalone per-kernel dists are retired.
-export const OWN_KERNEL_WASM_REL = 'crates/audit-core/dist-v5/audit_core.wasm';
-export const FONT_SHAPER_WASM_REL = 'crates/audit-core/dist-v5/audit_core.wasm';
+// ABI v5 core artifact (dist); the standalone per-kernel dists are retired.
+export const OWN_KERNEL_WASM_REL = 'crates/audit-core/dist/audit_core.wasm';
+export const FONT_SHAPER_WASM_REL = 'crates/audit-core/dist/audit_core.wasm';
 export const MOUNTIR_FONT_ROUTE = '/__mountir-font';
 
 export function buildPrototypePath(options = {}) {

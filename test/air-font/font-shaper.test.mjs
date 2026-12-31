@@ -15,7 +15,7 @@ import {
 import { layoutText } from '../../src/air-font/text-layout.mjs';
 import * as airFont from '../../src/air-font/index.mjs';
 
-const WASM_URL = new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url);
+const WASM_URL = new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url);
 
 function readWasmBytes() {
   return new Uint8Array(fs.readFileSync(WASM_URL));
@@ -122,7 +122,7 @@ function buildTestTtf({ unitsPerEm = 1000 } = {}) {
   return out;
 }
 
-test('committed unified dist-v5 core exposes all expected fs_* exports and memory', () => {
+test('committed unified dist core exposes all expected fs_* exports and memory', () => {
   const bytes = readWasmBytes();
   const mod = new WebAssembly.Module(bytes);
   const names = WebAssembly.Module.exports(mod).map((e) => e.name);

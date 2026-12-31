@@ -44,7 +44,7 @@ import {
 
 const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
 const AUDIT_DIR = path.resolve(TEST_DIR, '..', '..');
-const DIST_V5_REL = 'crates/audit-core/dist-v5/audit_core.wasm';
+const DIST_V5_REL = 'crates/audit-core/dist/audit_core.wasm';
 const DIST_V5_PATH = path.join(AUDIT_DIR, DIST_V5_REL);
 
 function passingExports() {
@@ -137,19 +137,19 @@ test('gate resolveAbiProfile and evaluateCoreGate reject retired abi 1, 2, 3 and
   }
 });
 
-test('ABI 5 expected list anchors exactly to committed crates/audit-core/dist-v5/audit_core.wasm', () => {
+test('ABI 5 expected list anchors exactly to committed crates/audit-core/dist/audit_core.wasm', () => {
   const bytes = fs.readFileSync(DIST_V5_PATH);
   const parsed = parseWasm(bytes);
   assert.deepEqual(parsed.errors, []);
-  assert.equal(parsed.imports.length, 0, 'dist-v5 must have 0 imports');
-  assert.equal(parsed.memories.length, 1, 'dist-v5 must define exactly 1 memory');
+  assert.equal(parsed.imports.length, 0, 'dist must have 0 imports');
+  assert.equal(parsed.memories.length, 1, 'dist must define exactly 1 memory');
 
   const platform = WebAssembly.Module.exports(new WebAssembly.Module(bytes))
     .map((e) => `${e.name}:${e.kind}`).sort();
   const mine = parsed.exports.map((e) => `${e.name}:${e.kind}`).sort();
   assert.equal(platform.length, 322);
   assert.equal(platform.filter((entry) => entry.endsWith(':global')).length, 0);
-  assert.deepEqual(mine, platform, 'hand parser must agree with WebAssembly.Module on dist-v5');
+  assert.deepEqual(mine, platform, 'hand parser must agree with WebAssembly.Module on dist');
 
   const expectedMap = new Map(EXPECTED_EXPORTS.map((e) => [e.name, e.kind]));
   assert.equal(expectedMap.size, 322);
@@ -176,7 +176,7 @@ test('M111 namespaceOf buckets every ABI 5 prefixed family and host exports', ()
   assert.equal(namespaceOf('something_else'), 'other');
 });
 
-test('gate passes on committed dist-v5 with probeAbi and optional br twin', async () => {
+test('gate passes on committed dist with probeAbi and optional br twin', async () => {
   const bytes = fs.readFileSync(DIST_V5_PATH);
   const report = await evaluateCoreGate(bytes, {
     abi: 5,

@@ -16,7 +16,7 @@ import {
 import { bakeCssTextsToPrecompiledTable } from '../../tools/air-compiler/bake-rules.mjs';
 import { doc, el } from '../air-style/helpers.mjs';
 
-const CORE_V5_URL = new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url);
+const CORE_V5_URL = new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url);
 const VIEWPORT = Object.freeze({ width: 800, height: 600 });
 
 let coreModuleCache = null;
@@ -46,7 +46,7 @@ function layoutMap(entries) {
   return map;
 }
 
-test('CSD real dist-v5 kernel: absent pseudo and missing content stay normal no-content results', () => {
+test('CSD real dist kernel: absent pseudo and missing content stay normal no-content results', () => {
   const facade = makeFacade([
     '.card::before { content: "x"; color: #ff0000; }',
     '.nocard::before { color: #ff0000; }',
@@ -105,7 +105,7 @@ test('CSD real dist-v5 kernel: absent pseudo and missing content stay normal no-
   }
 });
 
-test('CSD real dist-v5 kernel: ::before content "x" resolves through the pseudo bridge', () => {
+test('CSD real dist kernel: ::before content "x" resolves through the pseudo bridge', () => {
   const facade = makeFacade(['.card::before { content: "x"; color: #ff0000; }']);
   try {
     const card = el('div', { className: 'card' });

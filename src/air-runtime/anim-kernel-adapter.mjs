@@ -18,7 +18,7 @@
  *     present and callable;
  *   - the capability mask is validated with the same rules as
  *     `capability-router.mjs` (`validateCapabilities(..., { abi: 5 })`:
- *     reserved bit 0 clear, no bits outside the dist-v5 known mask `0x7ffffffe`
+ *     reserved bit 0 clear, no bits outside the dist known mask `0x7ffffffe`
  *     incl. bits 22/23 `CAP_RENDER_FILTER_MATRIX 0x400000` and
  *     `CAP_RENDER_BG_GEOMETRY 0x800000` plus bits 24/25
  *     `CAP_LAYOUT_STICKY_V1 0x1000000`, `CAP_STYLE_SELECTOR_QUERY 0x2000000`,
@@ -158,7 +158,7 @@ const WORD_ANIMATIONS_REF = 116;
 export const ANIM_KERNEL_ADAPTER_SCHEMA = 'anim-kernel-adapter/1';
 export const ANIM_KERNEL_NAMESPACE = 'anim';
 export const ANIM_KERNEL_ABI_VERSION = 1;
-// S5-7b (M484): the anim adapter binds unified core ABI v5 only (dist-v5,
+// S5-7b (M484): the anim adapter binds unified core ABI v5 only (dist,
 // known capability mask 0x7ffffffe). Older ABI cores (v1..v4) fail closed as
 // CORE_ABI_VERSION_MISMATCH.
 export const ANIM_KERNEL_CORE_ABI_VERSION = CORE_ABI_VERSION_V5;
@@ -667,7 +667,7 @@ export function validateAnimKernelCore(core) {
   }
 
   // Unified-core probes: ABI version 5 + capabilities carrying CAP_ANIM
-  // (0x400) under the dist-v5 known mask.
+  // (0x400) under the dist known mask.
   const abiProbeRes = readProp(exportsObj, 'air_core_abi_version');
   const capsProbeRes = readProp(exportsObj, 'air_core_capabilities');
   if (!abiProbeRes.ok || !capsProbeRes.ok) {
@@ -848,7 +848,7 @@ function extractCoreFromValue(value, label) {
 }
 
 function loadAnimCoreWasm(loaderOptions, sourceKey, messagePrefix) {
-  // S5-7b (M484): only the ABI v5 profile is accepted (dist-v5); older core
+  // S5-7b (M484): only the ABI v5 profile is accepted (dist); older core
   // artifacts fail closed. ValidateAnimKernelCore re-validates the handle.
   try {
     return loadCoreWasm({ ...loaderOptions, abi: ANIM_KERNEL_CORE_ABI_VERSION_V5 });

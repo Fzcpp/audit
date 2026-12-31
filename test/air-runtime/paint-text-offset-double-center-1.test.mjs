@@ -14,7 +14,7 @@
 // their existing widths. Pure Node; no Chrome.
 //
 // Kernel-only runtime: the fixture binds the committed unified core
-// `crates/audit-core/dist-v5/audit_core.wasm` (ABI 5) as `renderPlanCore` and
+// `crates/audit-core/dist/audit_core.wasm` (ABI 5) as `renderPlanCore` and
 // serves 128-word StyleRecord v2 rows through the resolver.
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -26,7 +26,7 @@ import { createSideTables, STYLE_V2_PAINT_WORD } from '../../src/air-contracts/s
 import { createAirRuntime } from '../../src/air-runtime/runtime.mjs';
 
 const CORE_WASM = new Uint8Array(readFileSync(
-  new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url),
+  new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url),
 ));
 const CORE_INSTANCE = new WebAssembly.Instance(new WebAssembly.Module(CORE_WASM), {});
 const CORE_BINDING = { exports: CORE_INSTANCE.exports, memory: CORE_INSTANCE.exports.memory };

@@ -1,9 +1,9 @@
 // S5-7d (M486) + ADR-033 terminal ABI5 core contract:
 //
 // 1. The browser-adapter / build-game-adapter / sample-runner tools pin the
-//    unified core at `crates/audit-core/dist-v5/audit_core.wasm` (ABI v5,
+//    unified core at `crates/audit-core/dist/audit_core.wasm` (ABI v5,
 //    required capabilities 0x7ffffffe), and the adapter loads the committed
-//    dist-v5 artifact while rejecting synthetic non-ABI5 / malformed wasm.
+//    dist artifact while rejecting synthetic non-ABI5 / malformed wasm.
 // 2. `createAir1RuntimeAssembly` rejects the legacy `legacyWasm` opt-in and
 //    the standalone `layoutWasmUrl` (top-level or layoutOptions) fail-closed
 //    with typed `AIR_ASSEMBLY_INVALID_OPTIONS`, never fetches the standalone
@@ -149,25 +149,25 @@ function syntheticCoreWasm(abi, caps = ABI5_CAPS) {
 }
 
 // ---------------------------------------------------------------------------
-// 1. Tools pin dist-v5 / ABI 5 / capabilities 0x7ffffffe
+// 1. Tools pin dist / ABI 5 / capabilities 0x7ffffffe
 // ---------------------------------------------------------------------------
 
-test('S5-7d tools pin the unified core at dist-v5 with ABI 5 and capabilities 0x7ffffffe', () => {
-  assert.equal(ADAPTER_CORE_WASM_REL_PATH, 'crates/audit-core/dist-v5/audit_core.wasm');
+test('S5-7d tools pin the unified core at dist with ABI 5 and capabilities 0x7ffffffe', () => {
+  assert.equal(ADAPTER_CORE_WASM_REL_PATH, 'crates/audit-core/dist/audit_core.wasm');
   assert.equal(ADAPTER_CORE_ABI_VERSION, 5);
   assert.equal(ADAPTER_CORE_REQUIRED_CAPABILITIES, 0x7ffffffe);
-  assert.equal(BUILD_CORE_WASM_REL_PATH, 'crates/audit-core/dist-v5/audit_core.wasm');
-  assert.equal(BUILD_CORE_WASM_BR_REL_PATH, 'crates/audit-core/dist-v5/audit_core.wasm.br');
-  assert.equal(SAMPLE_CORE_WASM_PATH, '/crates/audit-core/dist-v5/audit_core.wasm');
-  assert.equal(SAMPLE_CORE_WASM_BR_PATH, '/crates/audit-core/dist-v5/audit_core.wasm.br');
-  assert.equal(resolveCoreWasmUrl('http://127.0.0.1:8080/game/x/'), 'http://127.0.0.1:8080/crates/audit-core/dist-v5/audit_core.wasm');
+  assert.equal(BUILD_CORE_WASM_REL_PATH, 'crates/audit-core/dist/audit_core.wasm');
+  assert.equal(BUILD_CORE_WASM_BR_REL_PATH, 'crates/audit-core/dist/audit_core.wasm.br');
+  assert.equal(SAMPLE_CORE_WASM_PATH, '/crates/audit-core/dist/audit_core.wasm');
+  assert.equal(SAMPLE_CORE_WASM_BR_PATH, '/crates/audit-core/dist/audit_core.wasm.br');
+  assert.equal(resolveCoreWasmUrl('http://127.0.0.1:8080/game/x/'), 'http://127.0.0.1:8080/crates/audit-core/dist/audit_core.wasm');
   const urls = resolveAdapterWasmUrls('https://example.test/__engine/');
-  assert.equal(urls.coreUrl, 'https://example.test/__engine/crates/audit-core/dist-v5/audit_core.wasm');
+  assert.equal(urls.coreUrl, 'https://example.test/__engine/crates/audit-core/dist/audit_core.wasm');
   assert.equal(urls.coreBrUrl, `${urls.coreUrl}.br`);
 });
 
-test('S5-7d adapter loads the committed dist-v5 core and rejects non-ABI5 or malformed wasm', async () => {
-  const v5 = readDist('crates/audit-core/dist-v5/audit_core.wasm');
+test('S5-7d adapter loads the committed dist core and rejects non-ABI5 or malformed wasm', async () => {
+  const v5 = readDist('crates/audit-core/dist/audit_core.wasm');
   const handle = await loadAdapterCoreWasm(v5);
   assert.equal(handle.exports.air_core_abi_version(), 5);
   assert.equal(handle.capabilities >>> 0, ABI5_CAPS);
@@ -284,7 +284,7 @@ test('S5-7d retired resolveLayoutKernelUrl* exports stay importable but throw ty
 // ---------------------------------------------------------------------------
 
 test('S5-7d assembly kernel clip resolves on unified core from StyleRecord v2 row with no standalone layout fetch', async () => {
-  const core = loadCoreWasm({ wasmBytes: readDist('crates/audit-core/dist-v5/audit_core.wasm'), abi: 5 });
+  const core = loadCoreWasm({ wasmBytes: readDist('crates/audit-core/dist/audit_core.wasm'), abi: 5 });
   const platform = createFakePlatform({ gl: createMockGL2({}), viewport: { width: 300, height: 200, dpr: 1 } });
   const html = '<div id="inset" style="width:100px;height:60px;padding:10px;border:5px solid #000000;background:#00ff00;clip-path:inset(2px)"></div>';
   const handle = createAir1RuntimeAssembly({
@@ -322,9 +322,9 @@ test('S5-7d assembly kernel clip resolves on unified core from StyleRecord v2 ro
   }
 });
 
-test('S5-7d real boot loads the dist-v5 unified core and forwards it to the assembly', async () => {
-  const coreUrl = 'https://games.test/crates/audit-core/dist-v5/audit_core.wasm';
-  const coreBytes = readDist('crates/audit-core/dist-v5/audit_core.wasm');
+test('S5-7d real boot loads the dist unified core and forwards it to the assembly', async () => {
+  const coreUrl = 'https://games.test/crates/audit-core/dist/audit_core.wasm';
+  const coreBytes = readDist('crates/audit-core/dist/audit_core.wasm');
   const calls = [];
   const envBundle = createFakeEnv({ gl: createMockGL2({}) });
   let boot;
@@ -347,10 +347,10 @@ test('S5-7d real boot loads the dist-v5 unified core and forwards it to the asse
       },
     });
     await boot.init();
-    assert.ok(boot.core, 'default boot loads the dist-v5 unified core');
+    assert.ok(boot.core, 'default boot loads the dist unified core');
     assert.equal(boot.core.exports.air_core_abi_version(), 5);
     assert.equal(boot.core.capabilities >>> 0, ABI5_CAPS);
-    assert.deepEqual(calls, [coreUrl], 'only the dist-v5 core candidate is fetched');
+    assert.deepEqual(calls, [coreUrl], 'only the dist core candidate is fetched');
     assert.equal(calls.some((url) => url.includes('audit_layout_kernel')), false);
     const frame = boot.render(16);
     assert.equal(frame.rendered, true);

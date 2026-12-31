@@ -2,7 +2,7 @@
 // with the canonical blur sum and stay fail-closed for `none` / invalid values.
 //
 // The kernel-only assembly (committed unified core
-// `crates/audit-core/dist-v5/audit_core.wasm`, ABI 5, kernel render plan) emits
+// `crates/audit-core/dist/audit_core.wasm`, ABI 5, kernel render plan) emits
 // backdrop-filter chains from the Rust style kernel into StyleRecord v2 ref
 // word 113 (`backdropFilters`) plus the v2 side tables, and render-plan-core
 // stages them directly into the plan `backdropBlurs` mirror and the composite
@@ -30,7 +30,7 @@ import {
 
 const WASM = readFontShaperWasm();
 const CORE_WASM_BYTES = new Uint8Array(
-  fs.readFileSync(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url)),
+  fs.readFileSync(new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url)),
 );
 let unifiedCoreCache = null;
 function unifiedCore() {

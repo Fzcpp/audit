@@ -20,7 +20,7 @@ import {
 const WASM = readFontShaperWasm();
 const EMPTY_RULES_BYTES = bakeCssTextsToPrecompiledTable([]).bytes;
 const CORE_V5_INSTANCE = new WebAssembly.Instance(
-  new WebAssembly.Module(readFileSync(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url))),
+  new WebAssembly.Module(readFileSync(new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url))),
   {},
 );
 const UNIFIED_CORE_V5 = {

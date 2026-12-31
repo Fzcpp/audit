@@ -163,7 +163,7 @@ export const WASM_PATH = path.join(
   REPO_ROOT,
   'crates',
   'audit-core',
-  'dist-v5',
+  'dist',
   'audit_core.wasm',
 );
 

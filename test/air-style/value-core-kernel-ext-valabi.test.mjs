@@ -1,5 +1,5 @@
 // M142 VALABI: 24 value-kernel C ABI exports and adapter methods on the
-// committed dist-v5 artifact. Every adapter method is exercised with at least
+// committed dist artifact. Every adapter method is exercised with at least
 // one CSS-spec literal plus boundary/negative cases; the instance surface is
 // pinned at 322 exports / 321 functions / 0 globals / 0 imports and all four
 // production export tables are cross-checked against the real wasm exports.
@@ -25,7 +25,7 @@ import { AUDIT_CORE_V5_ADDITIVE_EXPORTS } from '../../src/platform/wx/wx-wasm-lo
 import { AUDIT_WASM_FINAL_FORM_CORE_PROFILES } from '../../tools/wx-package-gate/package-gate.mjs';
 import { EXPECTED_EXPORTS_V5, EXPECTED_EXPORT_COUNT_V5, ABI_PROFILES } from '../../tools/air-core-gate/core-gate.mjs';
 
-const WASM_BYTES = readFileSync(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url));
+const WASM_BYTES = readFileSync(new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url));
 const MODULE = new WebAssembly.Module(WASM_BYTES);
 const INSTANCE = new WebAssembly.Instance(MODULE, {});
 const ex = INSTANCE.exports;
@@ -83,7 +83,7 @@ function assertClose(actual, expected, epsilon = 1e-6) {
 
 const adapter = createValueCoreAdapter({ exports: ex, memory: ex.memory });
 
-test('M142 dist-v5 instance surface: 322 exports / 321 functions / 0 globals / 0 imports / caps 0x7ffffffe', () => {
+test('M142 dist instance surface: 322 exports / 321 functions / 0 globals / 0 imports / caps 0x7ffffffe', () => {
   const moduleExports = WebAssembly.Module.exports(MODULE);
   const allNames = moduleExports.map((entry) => entry.name);
   const fnNames = moduleExports.filter((entry) => entry.kind === 'function').map((entry) => entry.name);

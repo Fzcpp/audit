@@ -57,7 +57,7 @@ const RETIRED_SEVEN = ['tableLayout', 'borderCollapse', 'borderSpacing', 'captio
 const priorInlineProvider = getInlineCoreAdapterProvider();
 const priorValueCoreProvider = getValueCoreAdapterProvider();
 const coreInstance = new WebAssembly.Instance(
-  new WebAssembly.Module(new Uint8Array(readFileSync(fileURLToPath(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url))))),
+  new WebAssembly.Module(new Uint8Array(readFileSync(fileURLToPath(new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url))))),
   {},
 );
 const inlineAdapter = createInlineCoreAdapter({ exports: coreInstance.exports, memory: coreInstance.exports.memory });

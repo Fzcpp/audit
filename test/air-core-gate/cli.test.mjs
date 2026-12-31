@@ -17,7 +17,7 @@ import { buildWasm, signedConstReturnBody } from './fixtures.mjs';
 const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
 const AUDIT_DIR = path.resolve(TEST_DIR, '..', '..');
 const CLI_PATH = path.join(AUDIT_DIR, 'tools', 'air-core-gate', 'check-core.mjs');
-const DIST_V5_WASM = path.join(AUDIT_DIR, 'crates', 'audit-core', 'dist-v5', 'audit_core.wasm');
+const DIST_V5_WASM = path.join(AUDIT_DIR, 'crates', 'audit-core', 'dist', 'audit_core.wasm');
 
 function withTempDir(prefix, fn) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -47,7 +47,7 @@ function runCli(args) {
   });
 }
 
-test('CLI happy path on committed dist-v5 with --abi 5: exit 0, probe values reported, no reports/ writes', () => {
+test('CLI happy path on committed dist with --abi 5: exit 0, probe values reported, no reports/ writes', () => {
   const distBefore = fs.readdirSync(path.dirname(DIST_V5_WASM)).sort();
   const r = runCli([DIST_V5_WASM, '--abi', '5', '--probe-abi', '--br-auto']);
   assert.equal(r.status, 0, `${r.stdout}\n${r.stderr}`);

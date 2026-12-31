@@ -1,8 +1,8 @@
 // HOSTKR (M602) terminal host-owned pre-assembly computed style:
 // a standalone host (no assembly handle, lazy computed-style supplier returns
 // null) resolves real computed CSS on its VirtualDocument through a persistent
-// Rust style-kernel resolver built from APR1 v1 bytes and the committed dist-v5
-// unified core (`crates/audit-core/dist-v5/audit_core.wasm`, real
+// Rust style-kernel resolver built from APR1 v1 bytes and the committed dist
+// unified core (`crates/audit-core/dist/audit_core.wasm`, real
 // `air_style_resolve` / `air_style_session_*` exports). Covers:
 //   (a) kernel-resolved values (color/background-color/display/size) and
 //       `::before` content without any assembly or JS engine fallback;
@@ -42,7 +42,7 @@ import {
 } from '../../src/air-vnode/inline-core-adapter.mjs';
 
 const CORE_WASM_PATH = fileURLToPath(
-  new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url),
+  new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url),
 );
 const VIEWPORT = { width: 800, height: 600, dpr: 1 };
 
@@ -141,7 +141,7 @@ function hostRulesBytes() {
   return apr1FromRules(HOST_RULES);
 }
 
-test('host-owned Rust kernel resolver: standalone host resolves APR1 bytes + dist-v5 binding without an assembly', () => {
+test('host-owned Rust kernel resolver: standalone host resolves APR1 bytes + dist binding without an assembly', () => {
   const core = createSpiedCore();
   const doc = buildDocumentFromHtml(
     '<html><head><style>#x { display: none; color: rgb(9, 9, 9); }</style></head>'

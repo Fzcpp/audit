@@ -1,4 +1,4 @@
-// Unified `crates/audit-core/dist-v5/audit_core.wasm` (+ `.wasm.br`, ABI 5,
+// Unified `crates/audit-core/dist/audit_core.wasm` (+ `.wasm.br`, ABI 5,
 // capabilities 0x7ffffffe) is the default web boot/assembly core source.
 // The real AIR1 assembly resolves the default core candidates on the kernel-only
 // path, fails closed on fetch/load failures, forwards the core to layout/style/
@@ -54,14 +54,14 @@ function readDist(rel) {
   return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength).slice();
 }
 
-const CORE_BYTES = readDist('crates/audit-core/dist-v5/audit_core.wasm');
-const CORE_BR_BYTES = readDist('crates/audit-core/dist-v5/audit_core.wasm.br');
+const CORE_BYTES = readDist('crates/audit-core/dist/audit_core.wasm');
+const CORE_BR_BYTES = readDist('crates/audit-core/dist/audit_core.wasm.br');
 
 function restoreDefaultLayoutWasm() {
   setDefaultLayoutWasmSource(readLayoutWasm());
 }
 
-test('M183 default real-assembly boot fetches ABI v5 dist-v5 core and wires layout/font/render consumers', async () => {
+test('M183 default real-assembly boot fetches ABI v5 dist core and wires layout/font/render consumers', async () => {
   clearDefaultLayoutWasmExports();
   const calls = [];
   const gl = createMockGL2({});

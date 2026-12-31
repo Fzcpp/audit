@@ -5,7 +5,7 @@
 //
 // The reader is module-private (`readKernelProtocolError`) and reached through
 // `createClipPathKernelAdapter` / `configureClipPathKernel` whenever a kernel
-// build or stage reports a non-zero protocol status. A real dist-v5 wasm
+// build or stage reports a non-zero protocol status. A real dist wasm
 // exports wrapper overrides `air_render_build` (returns fault status 3) and
 // stages attacker-controlled bytes into wasm linear memory exposed through
 // `air_render_protocol_error_ptr` / `air_render_protocol_error_len`.
@@ -28,7 +28,7 @@ import {
 } from '../../src/air-style/value-core-adapter.mjs';
 
 const CLIP_PATH_URL = new URL('../../src/air-assembly/clip-path.mjs', import.meta.url);
-const CORE_V5_PATH = new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url);
+const CORE_V5_PATH = new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url);
 
 const BOX = Object.freeze({ x: 10, y: 20, w: 120, h: 80 });
 const CTX = Object.freeze({
@@ -70,7 +70,7 @@ afterEach(() => {
   clearClipPathKernel();
 });
 
-// Wraps the real dist-v5 exports so the adapter passes ABI detection, then
+// Wraps the real dist exports so the adapter passes ABI detection, then
 // makes air_render_build fail with `buildStatus` after staging `errorBytes`
 // into linear memory and pointing the protocol-error getters at them.
 function createProtocolErrorKernel(errorBytes, buildStatus = 3) {

@@ -13,7 +13,7 @@ import {
 
 const previousInlineProvider = getInlineCoreAdapterProvider();
 const v5CoreInstance = new WebAssembly.Instance(
-  new WebAssembly.Module(new Uint8Array(readFileSync(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url)))),
+  new WebAssembly.Module(new Uint8Array(readFileSync(new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url)))),
   {},
 );
 const v5Exports = v5CoreInstance.exports;

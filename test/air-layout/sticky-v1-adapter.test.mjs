@@ -8,7 +8,7 @@
 // `Symbol.for('air-layout.sticky-v1-solver')` so the runtime can prefer the
 // kernel over its pure-JS oracle.
 //
-// The committed unified core (dist-v5) links the 4 additive `air_layout_sticky_*`
+// The committed unified core (dist) links the 4 additive `air_layout_sticky_*`
 // exports, so the default binding reports the sticky-v1 capability as available;
 // a binding stripped of those exports reports unavailable and
 // `solveStickyDisplacements` returns null. The parity matrix below runs against
@@ -42,7 +42,7 @@ const DEFAULT_DIST_WASM = path.join(
   AUDIT_DIR,
   'crates',
   'audit-core',
-  'dist-v5',
+  'dist',
   'audit_core.wasm',
 );
 const FEATURE_WASM = process.env.AUDIT_LAYOUT_STICKY_V1_WASM || DEFAULT_DIST_WASM;

@@ -3,7 +3,7 @@
 // `parseColorStringViaValueCore` in blur.mjs). The old 20-entry
 // NAMED_SHADOW_COLORS table and the hand-written rgba()/hex parsers are gone.
 //
-// The committed unified core `crates/audit-core/dist-v5/audit_core.wasm` is
+// The committed unified core `crates/audit-core/dist/audit_core.wasm` is
 // instantiated through `node:fs` + `WebAssembly` and installed as the
 // module-level provider with `setValueCoreAdapterProvider`; the previous
 // provider is restored in `afterEach`.
@@ -32,7 +32,7 @@ import { createMockGL } from './helpers.mjs';
 import { RENDER_KIND } from '../../src/air-contracts/instance-layout.mjs';
 
 const WASM_PATH = fileURLToPath(
-  new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url),
+  new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url),
 );
 const wasmModule = new WebAssembly.Module(new Uint8Array(readFileSync(WASM_PATH)));
 const realExports = new WebAssembly.Instance(wasmModule, {}).exports;

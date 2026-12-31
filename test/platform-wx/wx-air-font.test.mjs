@@ -1,7 +1,7 @@
 // M1459/M324: wx canonical AirFontShaper 桥单测（L1-static-host-shim 口径）。
 // createWxFontShaper 只消费调用方预注入的、经 audit-core profile 校验的统一核心
 // 导出表（coreExports）；自身不再加载 wasm，也不导出 createWxFontMetricsProvider。
-// 单测直接实例化 committed dist-v5 audit_core.wasm（M446 默认核心）并注入真实导出表，使 profile
+// 单测直接实例化 committed dist audit_core.wasm（M446 默认核心）并注入真实导出表，使 profile
 // 校验 + canonical createFontShaper/createFontMetricsProvider 全链路在纯 Node 下
 // 真实运行；不启动模拟器、不启浏览器。
 // 字体面用纯 JS 合成最小合法 TTF（与 air-font/font-shaper.test.mjs 同口径）
@@ -35,7 +35,7 @@ import { AirFontShaper } from '../../src/air-font/font-shaper.mjs';
 
 const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
 const AUDIT_ROOT = path.resolve(TEST_DIR, '..', '..');
-const CORE_WASM_PATH = path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist-v5', 'audit_core.wasm');
+const CORE_WASM_PATH = path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist', 'audit_core.wasm');
 const CORE_WASM_MODULE = new WebAssembly.Module(fs.readFileSync(CORE_WASM_PATH));
 const CORE_WASM_EXPORT_COUNT = WebAssembly.Module.exports(CORE_WASM_MODULE).length;
 const SRC_PATH = path.join(AUDIT_ROOT, 'src', 'platform', 'wx', 'wx-air-font.mjs');
@@ -153,7 +153,7 @@ function buildTestTtf({ unitsPerEm = 1000 } = {}) {
 const isAirFontError = (code) => (e) => e instanceof WxAirFontError && e.code === code && e.errCode === code;
 const isLoaderError = (code) => (e) => e instanceof WxWasmLoaderError && e.code === code && e.errCode === code;
 
-test('happy path: preloaded committed dist-v5 coreExports yields genuine AirFontShaper from the unified core namespace', async () => {
+test('happy path: preloaded committed dist coreExports yields genuine AirFontShaper from the unified core namespace', async () => {
   assert.equal(WX_AIR_FONT_SCHEMA_VERSION, 'audit-wx-air-font/1');
   // M186/M223/M232/M256/M386/M446/M518: the unified audit-core family profile
   // (ABI 5 only = 298 required / 300 allowed; probe-selected) is the only font
@@ -173,7 +173,7 @@ test('happy path: preloaded committed dist-v5 coreExports yields genuine AirFont
 
   assert.equal(result.profile, 'audit-core');
   assert.equal(WASM_EXPORT_PROFILES['audit-core'].expectedExportCount, AUDIT_CORE_V5_EXPORTS.length);
-  assert.equal(result.exportCount, CORE_WASM_EXPORT_COUNT, 'committed dist-v5 unified core export count');
+  assert.equal(result.exportCount, CORE_WASM_EXPORT_COUNT, 'committed dist unified core export count');
   for (const field of ['path', 'mode', 'hostKind', 'hostSource', 'usedByteFallback', 'usedBrFallback']) {
     assert.equal(Object.prototype.hasOwnProperty.call(result, field), false, `preloaded-only result must not carry loader provenance field ${field}`);
   }

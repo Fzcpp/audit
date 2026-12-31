@@ -8,7 +8,7 @@ license = "PolyForm-Noncommercial-1.0.0"
 
 [lib]
 name = "audit_font_shaper"
-# rlib-only: linked into the unified audit-core wasm (crates/audit-core/dist-v5).
+# rlib-only: linked into the unified audit-core wasm (crates/audit-core/dist).
 crate-type = ["rlib"]
 
 [features]
@@ -17,7 +17,7 @@ default = []
 # (`fs_atlas_plan`, `fs_atlas_plan_output_ptr`, `fs_atlas_plan_output_len`).
 # Off by default so the default 15 `fs_*` functions / 18 exports surface stays
 # unchanged; wired into `core_embed` by M396 (core ABI v5: 18 font functions in
-# the unified `crates/audit-core/dist-v5` artifact; see ATLAS_PLAN_ABI.md).
+# the unified `crates/audit-core/dist` artifact; see ATLAS_PLAN_ABI.md).
 atlas-plan = []
 
 [dependencies]

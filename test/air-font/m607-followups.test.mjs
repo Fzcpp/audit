@@ -52,7 +52,7 @@ test('M607 F1: re-addGlyph of existing key touches lastUsed without duplicating 
 });
 
 // F3: style 'oblique <angle>' 归一到 oblique 桶（注册侧与请求侧同口径）。
-const WASM_URL = new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url);
+const WASM_URL = new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url);
 function readWasmBytes() { return new Uint8Array(fs.readFileSync(WASM_URL)); }
 
 function buildTestTtf({ unitsPerEm = 1000 } = {}) {

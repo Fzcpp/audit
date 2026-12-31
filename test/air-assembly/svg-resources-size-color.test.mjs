@@ -33,10 +33,10 @@ import fs from 'node:fs';
 installSvgCoreForTest();
 
 // Kernel-only CSSOM: inline-style signatures route through the inline core
-// adapter provider; bind it to the same committed dist-v5 core.
+// adapter provider; bind it to the same committed dist core.
 const SVG_INLINE_CORE_EXPORTS = new WebAssembly.Instance(
   new WebAssembly.Module(new Uint8Array(fs.readFileSync(
-    new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url),
+    new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url),
   ))),
   {},
 ).exports;

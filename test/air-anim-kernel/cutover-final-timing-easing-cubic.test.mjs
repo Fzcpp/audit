@@ -1,7 +1,7 @@
 /**
  * KT18: kernel-only verification of CSS timing-function evaluation
  * (`linear`, the five bezier keywords, `cubic-bezier()`, `steps()` with all
- * six positions) on the committed `crates/audit-core/dist-v5/audit_core.wasm`
+ * six positions) on the committed `crates/audit-core/dist/audit_core.wasm`
  * present in this worktree.
  *
  * Every expected value is a literal computed independently from CSS Easing
@@ -50,12 +50,12 @@ import {
 } from '../../src/air-style/value-core-adapter.mjs';
 import { createSideTables } from '../../src/air-contracts/style-side-tables-core.mjs';
 
-const WASM_URL = new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url);
+const WASM_URL = new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url);
 const WASM_PATH = fileURLToPath(WASM_URL);
 const wasmBytes = new Uint8Array(readFileSync(WASM_PATH));
 const wasmModule = new WebAssembly.Module(wasmBytes);
 
-assert.equal(WebAssembly.Module.imports(wasmModule).length, 0, 'dist-v5 wasm has zero imports');
+assert.equal(WebAssembly.Module.imports(wasmModule).length, 0, 'dist wasm has zero imports');
 
 const F32_TOL = 1e-4;
 
@@ -981,11 +981,11 @@ test('T2 hygiene: test file imports no JS oracle modules and module surface stay
 
   // The committed wasm has the expected unified-core surface including M591 extras.
   const exportNames = WebAssembly.Module.exports(wasmModule).map((e) => e.name);
-  assert.ok(exportNames.length >= 298, `dist-v5 export count ${exportNames.length}`);
+  assert.ok(exportNames.length >= 298, `dist export count ${exportNames.length}`);
   assert.equal(exportNames.filter((name) => name.startsWith('air_anim_')).length, 12, 'exactly 12 air_anim_* exports');
   assert.ok(exportNames.some((name) => name.startsWith('air_style_extras_')), 'M591 extras exports present');
   for (const name of ['air_style_value_parse_animation_shorthand', 'air_style_value_parse_transition_shorthand']) {
-    assert.ok(exportNames.includes(name), `dist-v5 exports ${name}`);
+    assert.ok(exportNames.includes(name), `dist exports ${name}`);
   }
   // The value adapter and anim adapter are deterministic pure modules: the
   // same input sampled twice produces byte-identical output rows.

@@ -2,7 +2,7 @@
  * M432 VNODE-1b test helper: VQ1 snapshot encoder (mirrors the M427 survey
  * §2.3–2.5 rules and the `src/air-vnode/query.mjs` state derivations) plus a
  * Node harness for the selector-query surface carried by the unified core
- * (`crates/audit-core/dist-v5/audit_core.wasm`; the retired standalone
+ * (`crates/audit-core/dist/audit_core.wasm`; the retired standalone
  * `dist-selector-query` style-kernel artifact is gone, ADR-033).
  *
  * Test-only helper (reads the wasm artifact via node:fs) and M432 reference

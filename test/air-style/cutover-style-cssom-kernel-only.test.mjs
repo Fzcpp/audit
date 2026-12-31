@@ -2,7 +2,7 @@
  * M571: VStyleDeclaration CSSOM cutover to the inline Rust kernel only (zero JS
  * parser/expansion/validation/serializer fallback).
  *
- * Pure Node suite against committed `crates/audit-core/dist-v5/audit_core.wasm`:
+ * Pure Node suite against committed `crates/audit-core/dist/audit_core.wasm`:
  *   1. Bound CSSOM routes parse/expand/serialize through inline kernel exports
  *      (spy counters > 0) and matches direct `createInlineCoreAdapter` calls;
  *   2. Unbound CSSOM fails closed with typed `InlineCoreAdapterError` on every
@@ -36,7 +36,7 @@ import {
 } from '../../src/air-vnode/style.mjs';
 import { buildDocumentFromHtml } from '../../src/air-vnode/html-builder.mjs';
 
-const WASM_URL = new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url);
+const WASM_URL = new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url);
 const STYLE_SOURCE_URL = new URL('../../src/air-vnode/style.mjs', import.meta.url);
 const BASE_EXPORT_KEYS = [
   'VStyleDeclaration',

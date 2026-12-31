@@ -1,6 +1,6 @@
 /**
  * Node harness for the VNODE-1a selector parser wasm surface carried by the
- * unified core (`crates/audit-core/dist-v5/audit_core.wasm`; the retired
+ * unified core (`crates/audit-core/dist/audit_core.wasm`; the retired
  * standalone `dist-selector` / `dist-selector-query` style-kernel artifacts
  * are gone, ADR-033).
  *

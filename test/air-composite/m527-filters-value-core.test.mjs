@@ -1,6 +1,6 @@
 // M527: route filters.mjs parseCssFilter through the value core adapter.
 //
-// The committed unified core `crates/audit-core/dist-v5/audit_core.wasm` is
+// The committed unified core `crates/audit-core/dist/audit_core.wasm` is
 // instantiated through `node:fs` + `WebAssembly` and installed as the
 // module-level provider with `setValueCoreAdapterProvider`. The previous provider is restored in a
 // `finally` after every test so no binding leaks across files.
@@ -41,7 +41,7 @@ import {
 } from '../../src/air-style/value-core-adapter.mjs';
 
 const WASM_PATH = fileURLToPath(
-  new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url),
+  new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url),
 );
 const wasmBytes = await readFile(WASM_PATH);
 const wasmModule = new WebAssembly.Module(new Uint8Array(wasmBytes));

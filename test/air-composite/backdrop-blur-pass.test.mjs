@@ -10,7 +10,7 @@ import { createRenderPlanCoreAdapter } from '../../src/air-runtime/render-plan-c
 import { createKernelTestHarness } from '../air-style/helpers/kernel-test-harness.mjs';
 
 const RENDER_PLAN_CORE_BYTES = new Uint8Array(
-  readFileSync(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url)),
+  readFileSync(new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url)),
 );
 const renderPlanCoreInstance = new WebAssembly.Instance(new WebAssembly.Module(RENDER_PLAN_CORE_BYTES), {});
 const RENDER_PLAN_CORE_BINDING = {

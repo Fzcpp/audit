@@ -2,7 +2,7 @@
 // resolver failures (DISPOSED / kernel row errors / decode / protocol errors)
 // instead of swallowing them into null/undefined/'none' defaults.
 //
-// The real dist-v5 unified core backs a real `createStyleKernelResolver`
+// The real dist unified core backs a real `createStyleKernelResolver`
 // facade; fault cases wrap that facade to inject typed kernel errors. Plain
 // non-kernel errors keep the legacy fail-soft hook contract.
 
@@ -21,7 +21,7 @@ import {
 import { bakeCssTextsToPrecompiledTable } from '../../tools/air-compiler/bake-rules.mjs';
 import { doc, el } from '../air-style/helpers.mjs';
 
-const CORE_WASM_PATH = new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url);
+const CORE_WASM_PATH = new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url);
 const VIEWPORT = { width: 800, height: 600 };
 const ALT_VIEWPORT = { width: 400, height: 300 };
 

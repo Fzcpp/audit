@@ -1,6 +1,6 @@
 /**
  * Loader + thin wrapper around the unified core `air_hit_*` exports
- * (`crates/audit-core/dist-v5/audit_core.wasm`, core ABI 5, 0 imports; the
+ * (`crates/audit-core/dist/audit_core.wasm`, core ABI 5, 0 imports; the
  * standalone `crates/audit-hit-kernel/dist/audit_hit_kernel.wasm` is retired).
  */
 

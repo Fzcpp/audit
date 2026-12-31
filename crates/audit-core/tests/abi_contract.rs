@@ -569,7 +569,7 @@ fn abi_md_and_readme_document_v5_profile() {
         "CAP_LAYOUT_STICKY_V1",
         "CAP_STYLE_SELECTOR_QUERY",
         "KNOWN_CAPABILITIES",
-        "dist-v5",
+        "dist",
         "air_layout_text_measure",
         "air_layout_sticky_set_scroll",
         "air_layout_sticky_disp_count",
@@ -608,7 +608,7 @@ fn abi_md_and_readme_document_v5_profile() {
     ] {
         assert!(ABI_MD.contains(needle), "ABI.md must document unified token {needle}");
     }
-    for needle in ["dist-v5", "321", "322", "0x7ffffffe"] {
+    for needle in ["dist", "321", "322", "0x7ffffffe"] {
         assert!(README_MD.contains(needle), "README.md must mention unified token {needle}");
     }
     // The retired core meta-features must be documented as removed, and the

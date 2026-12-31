@@ -42,7 +42,7 @@ import {
 } from './helpers.mjs';
 
 const WASM = readFontShaperWasm();
-const CORE_V5_BYTES = fs.readFileSync(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url));
+const CORE_V5_BYTES = fs.readFileSync(new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url));
 const CORE_V5_INSTANCE = new WebAssembly.Instance(new WebAssembly.Module(CORE_V5_BYTES), {});
 const UNIFIED_CORE_V5 = {
   exports: CORE_V5_INSTANCE.exports,
@@ -51,7 +51,7 @@ const UNIFIED_CORE_V5 = {
 };
 
 // Conic/var resolution runs through the bound value core adapter (no JS
-// fallback after VALCUT); bind the real dist-v5 core like app boot does.
+// fallback after VALCUT); bind the real dist core like app boot does.
 const VALUE_CORE_ADAPTER = createValueCoreAdapter({
   exports: CORE_V5_INSTANCE.exports,
   memory: CORE_V5_INSTANCE.exports.memory,

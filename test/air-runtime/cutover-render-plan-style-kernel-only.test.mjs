@@ -2,7 +2,7 @@
 // kernel-only through the bound value core adapter, with zero JS
 // parseColor / parseLength / parseShadowList / parseFontStyle fallback.
 //
-// Loads the committed unified core `crates/audit-core/dist-v5/audit_core.wasm`
+// Loads the committed unified core `crates/audit-core/dist/audit_core.wasm`
 // (verified to carry `air_style_value_parse_color`,
 // `air_style_value_parse_length`, `air_style_value_parse_shadow_list` and
 // `air_style_value_parse_font_style`), wraps its exports with call-count spies
@@ -47,14 +47,14 @@ const SPY_EXPORTS = Object.freeze([
   FONT_STYLE_EXPORT,
 ]);
 
-const WASM_URL = new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url);
+const WASM_URL = new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url);
 const wasmBytes = readFileSync(WASM_URL);
 const wasmModule = new WebAssembly.Module(wasmBytes);
 const realExports = new WebAssembly.Instance(wasmModule, {}).exports;
 
-assert.equal(WebAssembly.Module.imports(wasmModule).length, 0, 'dist-v5 has zero imports');
+assert.equal(WebAssembly.Module.imports(wasmModule).length, 0, 'dist has zero imports');
 for (const name of SPY_EXPORTS) {
-  assert.equal(typeof realExports[name], 'function', `dist-v5 exports ${name}`);
+  assert.equal(typeof realExports[name], 'function', `dist exports ${name}`);
 }
 
 const INITIAL_PROVIDER = getValueCoreAdapterProvider();

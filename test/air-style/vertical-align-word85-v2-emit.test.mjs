@@ -8,7 +8,7 @@
  *     keyword, matching the Rust style kernel (`V2_VERTICAL_ALIGN` in
  *     `crates/audit-style-kernel/src/contract.rs`, `clean_css_keyword` +
  *     lookup in `emit.rs`) — cross-checked against the committed unified core
- *     `crates/audit-core/dist-v5/audit_core.wasm` kernel rows;
+ *     `crates/audit-core/dist/audit_core.wasm` kernel rows;
  *   - numeric values (px/%/em/rem/vw/vh, plain zero) keep word 85 == 0 and
  *     ride the rev1 numeric words 122/123 exactly as before;
  *   - `decodeStyleRecordV2Strict`, `decodeStyleRecordV2Fields().enums` and

@@ -122,9 +122,9 @@ test('serve: resolveRequestPath maps root, demo, src and crates to correct roots
   assert.equal(asm.ok, true);
   assert.equal(asm.filePath, path.join(AUDIT_ROOT, 'src', 'air-assembly', 'index.mjs'));
 
-  const wasm = resolveRequestPath('/crates/audit-core/dist-v5/audit_core.wasm');
+  const wasm = resolveRequestPath('/crates/audit-core/dist/audit_core.wasm');
   assert.equal(wasm.ok, true);
-  assert.equal(wasm.filePath, path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist-v5', 'audit_core.wasm'));
+  assert.equal(wasm.filePath, path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist', 'audit_core.wasm'));
   assert.ok(fs.existsSync(wasm.filePath));
 
   const deep = resolveRequestPath('/demo/air1-static/styles.css');
@@ -189,7 +189,7 @@ test('serve: HTTP server on ephemeral port serves HTML/MJS/WASM with correct MIM
   assert.equal(css.status, 200);
   assert.match(css.headers.get('content-type'), /text\/css/);
 
-  const wasm = await fetch(`${srv.url}/crates/audit-core/dist-v5/audit_core.wasm`);
+  const wasm = await fetch(`${srv.url}/crates/audit-core/dist/audit_core.wasm`);
   assert.equal(wasm.status, 200);
   assert.equal(wasm.headers.get('content-type'), 'application/wasm');
   const wasmBytes = new Uint8Array(await wasm.arrayBuffer());

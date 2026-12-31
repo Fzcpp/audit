@@ -3,7 +3,7 @@
 //   1. Source hygiene: zero `values.mjs` references (imports, comments) and
 //      zero `node:` imports in both scope modules; LF line endings; the named
 //      export surface is unchanged.
-//   2. Bound real dist-v5 kernel: background-geometry entry parsers,
+//   2. Bound real dist kernel: background-geometry entry parsers,
 //      geometry/tile helpers, conic params (incl. var() stop tokens through
 //      Map / plain object / lookup function carriers) produce the CSS-derived
 //      literal values, and layout-options statics (`isShorthand`,
@@ -72,7 +72,7 @@ const {
 } = layoutOptions;
 
 const WASM_BYTES = readFileSync(
-  new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url),
+  new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url),
 );
 const WASM_EXPORTS = new WebAssembly.Instance(new WebAssembly.Module(WASM_BYTES), {}).exports;
 

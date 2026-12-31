@@ -14,11 +14,11 @@
 #                   执行，透传真实退出码；无映射跑 smoke。在 pull_request 与 push 上均执行，供 kernel-gate needs。
 #   kernel-gate     Rust 内核门：layout-kernel cargo test（--offline --locked）+ audit-core cargo test（--offline --locked，无 --features：
 #                   统一核心直接由 [dependencies] features 构建 ABI 5 profile），
-#                   并直接校验已提交统一核心 crates/audit-core/dist-v5/audit_core.wasm：
+#                   并直接校验已提交统一核心 crates/audit-core/dist/audit_core.wasm：
 #                   verify-wasm.mjs --abi 5（291 导出 = 288 函数 + 3 linker / abi 5 / caps=0x7ffffffe）+
 #                   tools/air-core-gate/check-core.mjs --abi 5 --br-required（fail-closed 全量门 + .br 双生 Brotli 往返一致），
-#                   再对该 committed dist-v5 wasm 做实例化与 layout 导出冒烟（不比字节哈希）。
-#                   CI 不重跑 build-wasm 脚本改写 dist-v5，避免 .wasm 与 .br/manifest 失配。
+#                   再对该 committed dist wasm 做实例化与 layout 导出冒烟（不比字节哈希）。
+#                   CI 不重跑 build-wasm 脚本改写 dist，避免 .wasm 与 .br/manifest 失配。
 #
 # 路径过滤（pull_request）：src/**、tools/**、test/**、.github/**、crates/**、docs/**、reports/**、README.md、AGENTS.md 触发
 # （含纯 docs-only、纯 reports-only 与纯根文档-only PR：必需检查须出现且全绿才能合入，避免根文档-only PR 永不触发必需检查而无法合并）。
@@ -165,23 +165,23 @@ jobs:
           set -euo pipefail
           rustup run stable cargo test --offline --locked --manifest-path crates/audit-core/Cargo.toml
 
-      - name: 直接校验 committed dist-v5 统一核心（verify-wasm --abi 5 + air-core-gate --abi 5 --br-required）
+      - name: 直接校验 committed dist 统一核心（verify-wasm --abi 5 + air-core-gate --abi 5 --br-required）
         run: |
           set -euo pipefail
-          # 直接校验已提交的 crates/audit-core/dist-v5/audit_core.wasm 及其 .wasm.br 双生：
+          # 直接校验已提交的 crates/audit-core/dist/audit_core.wasm 及其 .wasm.br 双生：
           # ABI 5、291 导出（288 函数 + 3 linker）、caps=0x7ffffffe，缺导出/结构错误/Brotli 双生失配均 fail-closed 非零退出。
-          # 不在 CI 重编并覆盖 dist-v5：避免只写 .wasm 而不重打包 .br/manifest 造成双生失配。
-          node crates/audit-core/scripts/verify-wasm.mjs crates/audit-core/dist-v5/audit_core.wasm --abi 5
-          node tools/air-core-gate/check-core.mjs crates/audit-core/dist-v5/audit_core.wasm --abi 5 --br-required
+          # 不在 CI 重编并覆盖 dist：避免只写 .wasm 而不重打包 .br/manifest 造成双生失配。
+          node crates/audit-core/scripts/verify-wasm.mjs crates/audit-core/dist/audit_core.wasm --abi 5
+          node tools/air-core-gate/check-core.mjs crates/audit-core/dist/audit_core.wasm --abi 5 --br-required
 
-      - name: 对已提交 dist-v5 统一核心做实例化与 layout 导出冒烟（ABI 5 / caps 0x7ffffffe / layout ABI 2）
+      - name: 对已提交 dist 统一核心做实例化与 layout 导出冒烟（ABI 5 / caps 0x7ffffffe / layout ABI 2）
         run: |
           set -euo pipefail
-          # 统一核心内嵌 layout 命名空间：直接冒烟 committed dist-v5 wasm，
+          # 统一核心内嵌 layout 命名空间：直接冒烟 committed dist wasm，
           # 不依赖将随后续清理波次删除的独立 layout wasm 产物，也不比跨路径构建字节哈希。
           node --input-type=module -e '
             import { readFileSync } from "node:fs";
-            const p = "crates/audit-core/dist-v5/audit_core.wasm";
+            const p = "crates/audit-core/dist/audit_core.wasm";
             const bytes = readFileSync(p);
             const module = new WebAssembly.Module(bytes);
             const names = new Set(WebAssembly.Module.exports(module).map((e) => e.name));
@@ -217,5 +217,5 @@ jobs:
             const handle = instance.exports.air_layout_session_new();
             if (!(handle > 0)) throw new Error(p + " air_layout_session_new()=" + handle + " expected non-zero handle");
             instance.exports.air_layout_session_free(handle);
-            console.log("[pr-gate] kernel-gate committed dist-v5 smoke PASS " + p + " bytes=" + bytes.length + " exports=" + names.size + " layoutExports=" + layoutExports.length + " coreAbi=" + coreAbi + " caps=0x" + caps.toString(16) + " layoutAbi=" + layoutAbi + " stride=" + stride);
+            console.log("[pr-gate] kernel-gate committed dist smoke PASS " + p + " bytes=" + bytes.length + " exports=" + names.size + " layoutExports=" + layoutExports.length + " coreAbi=" + coreAbi + " caps=0x" + caps.toString(16) + " layoutAbi=" + layoutAbi + " stride=" + stride);
           '

@@ -23,7 +23,7 @@
  *     PARSE-1b: when a rule carries no usable compiler AST (the `selectorKey`
  *     string path), resolver selector parsing is `parseResolverSelectorList`,
  *     which is REQUIRED to run through the Rust selector-parse kernel
- *     (`crates/audit-core/dist-v5/audit_core.wasm`, ABI 1, decoded by the
+ *     (`crates/audit-core/dist/audit_core.wasm`, ABI 1, decoded by the
  *     CSP1 program decoder in `src/air-style/selector.mjs`). The kernel is
  *     instantiated lazily via `node:fs`; a missing wasm, missing
  *     `air_style_selector_*` exports, ABI mismatch or kernel-internal failure
@@ -54,7 +54,7 @@
  *
  * Node build-tool module (PARSE-1b): the resolver-selector string parse path
  * runs through the Rust selector-parse kernel (`parseResolverSelectorList`),
- * which reads `crates/audit-core/dist-v5/audit_core.wasm` via `node:fs` and
+ * which reads `crates/audit-core/dist/audit_core.wasm` via `node:fs` and
  * decodes the CSP1 program with `src/air-style/selector.mjs`. The JS resolver
  * oracle is reachable only through the explicit `{ parser: 'js' }` option
  * used by oracle parity tests; it is never the default.
@@ -85,7 +85,7 @@ export class SelectorKernelUnavailableError extends Error {
   }
 }
 
-const SELECTOR_KERNEL_WASM_URL = new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url);
+const SELECTOR_KERNEL_WASM_URL = new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url);
 let selectorKernelParser = null;
 
 function describeParserSource(value) {
@@ -107,7 +107,7 @@ function requireKernelParser(parser, label) {
 }
 
 /**
- * Lazily instantiate the Rust selector-parse kernel from the committed dist-v5
+ * Lazily instantiate the Rust selector-parse kernel from the committed dist
  * unified core (selector ABI 1) and return the frozen kernel-mode parser.
  * Missing wasm, missing selector-parse exports or an ABI mismatch fail closed
  * with `SelectorKernelUnavailableError`.

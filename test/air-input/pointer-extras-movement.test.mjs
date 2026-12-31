@@ -30,7 +30,7 @@ import {
 } from './helpers.mjs';
 
 const inlineCoreExports = new WebAssembly.Instance(
-  new WebAssembly.Module(new Uint8Array(readFileSync(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url)))),
+  new WebAssembly.Module(new Uint8Array(readFileSync(new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url)))),
   {},
 ).exports;
 const inlineCoreAdapter = createInlineCoreAdapter({ exports: inlineCoreExports, memory: inlineCoreExports.memory });

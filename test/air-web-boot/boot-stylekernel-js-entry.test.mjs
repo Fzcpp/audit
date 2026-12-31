@@ -5,7 +5,7 @@
 //   - createAirGameBoot fails closed at factory time with typed
 //     AirWebBootError AIR_WEB_BOOT_INVALID_OPTIONS for styleKernelMode 'js'
 //     and renderPlanMode 'js' (and any non-'kernel' value);
-//   - omitted / null / explicit 'kernel' modes still boot the real dist-v5 core
+//   - omitted / null / explicit 'kernel' modes still boot the real dist core
 //     and report effective diagnostics styleKernelMode / renderPlanMode 'kernel';
 //   - createWxAirBoot fails closed with typed WxAirBootError
 //     WX_AIR_BOOT_INVALID_OPTIONS for styleKernelMode 'js' / renderPlanMode 'js'
@@ -29,7 +29,7 @@ import { createFakeEnv, createMockGL2 } from './helpers.mjs';
 
 const BASE = 'https://games.test/m510/index.html';
 const CORE_V5_URL = resolveCoreWasmUrl(BASE);
-const CORE_V5_BYTES = readDist('crates/audit-core/dist-v5/audit_core.wasm');
+const CORE_V5_BYTES = readDist('crates/audit-core/dist/audit_core.wasm');
 
 const CSS = '.box{width:120px;height:40px;background:#ff0000}';
 const HTML = `<html><head><style>${CSS}</style></head><body><div class="box">A</div></body></html>`;
@@ -97,7 +97,7 @@ test('M510 web boot entry rejects styleKernelMode "js" and renderPlanMode "js" w
   }
 });
 
-test('M510 web boot accepts omitted/null/kernel modes on the real dist-v5 path and reports kernel diagnostics', async () => {
+test('M510 web boot accepts omitted/null/kernel modes on the real dist path and reports kernel diagnostics', async () => {
   const cases = [
     ['omitted', {}],
     ['null', { styleKernelMode: null, renderPlanMode: null }],
@@ -120,11 +120,11 @@ test('M510 web boot accepts omitted/null/kernel modes on the real dist-v5 path a
       });
       await boot.init();
       assert.equal(boot.state, 'ready', `${label}: boot reaches ready`);
-      assert.ok(boot.core, `${label}: real dist-v5 core resolved`);
+      assert.ok(boot.core, `${label}: real dist core resolved`);
       const diag = boot.getDiagnostics();
       assert.equal(diag.styleKernelMode, 'kernel', `${label}: effective styleKernelMode stays kernel`);
       assert.equal(diag.renderPlanMode, 'kernel', `${label}: effective renderPlanMode stays kernel`);
-      assert.deepEqual(calls, [CORE_V5_URL], `${label}: only dist-v5 core fetched`);
+      assert.deepEqual(calls, [CORE_V5_URL], `${label}: only dist core fetched`);
       const frame = boot.render(16);
       assert.equal(frame.rendered, true, `${label}: kernel-mode boot renders a frame`);
     } finally {

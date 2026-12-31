@@ -1,7 +1,7 @@
 /**
  * M554: svg query kernel-only configuration and fail-closed fault propagation.
  *
- * Uses the committed ABI v5 unified core (`crates/audit-core/dist-v5/audit_core.wasm`)
+ * Uses the committed ABI v5 unified core (`crates/audit-core/dist/audit_core.wasm`)
  * which always links the 6 `air_svg_query_*` exports. Verifies:
  *   - `configureSvgCore` binds both the core adapter and its query kernel;
  *   - the exported `svg-query.mjs` helpers route through `air_svg_query_*`
@@ -35,7 +35,7 @@ import {
   SVG_CORE_QUERY_REQUIRED_FUNCTIONS,
 } from '../../src/air-svg/svg-core-adapter.mjs';
 
-const CORE_WASM_URL = new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url);
+const CORE_WASM_URL = new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url);
 const coreBytes = readFileSync(CORE_WASM_URL);
 const wasmModule = new WebAssembly.Module(coreBytes);
 const wasmInstance = new WebAssembly.Instance(wasmModule, {});
@@ -138,14 +138,14 @@ function makeFixtures() {
   return { svg, scope, resolveStyle, calls };
 }
 
-test('M554 dist-v5 wasm exports all 6 air_svg_query_* functions and configureSvgCore binds/clears both bindings', () => {
+test('M554 dist wasm exports all 6 air_svg_query_* functions and configureSvgCore binds/clears both bindings', () => {
   const prev = snapshotState();
   try {
     const moduleExports = new Set(WebAssembly.Module.exports(wasmModule).map((entry) => entry.name));
     assert.equal(SVG_CORE_QUERY_REQUIRED_FUNCTIONS.length, 6);
     assert.equal(SVG_CORE_QUERY_ABI_VERSION, 1);
     for (const name of SVG_CORE_QUERY_REQUIRED_FUNCTIONS) {
-      assert.ok(moduleExports.has(name), `dist-v5 module exports ${name}`);
+      assert.ok(moduleExports.has(name), `dist module exports ${name}`);
       assert.equal(typeof realExports[name], 'function', `${name} is callable`);
     }
 

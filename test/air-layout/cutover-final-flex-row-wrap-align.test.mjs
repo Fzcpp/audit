@@ -1,7 +1,7 @@
 // M60 / KT07: kernel-only verification of flex row wrap layout (justify-content,
 // align-items, align-self, align-content, gaps, margins, padding, grow, order,
 // reverse axes) on the committed unified core
-// `crates/audit-core/dist-v5/audit_core.wasm` (322 exports, core ABI 5,
+// `crates/audit-core/dist/audit_core.wasm` (322 exports, core ABI 5,
 // layout ABI 2, capabilities 0x7ffffffe).
 //
 // Every geometry expectation below is a literal derived from CSS Flexbox /
@@ -44,7 +44,7 @@ import {
   setInlineCoreAdapterProvider,
 } from '../../src/air-vnode/inline-core-adapter.mjs';
 
-const WASM_URL = new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url);
+const WASM_URL = new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url);
 const wasmBytes = new Uint8Array(readFileSync(WASM_URL));
 const wasmModule = new WebAssembly.Module(wasmBytes);
 const core = loadCoreWasm({ wasmBytes, abi: 5 });
@@ -1180,13 +1180,13 @@ test('disposed engine rejects further layout passes with AIR_LAYOUT_DISPOSED', (
   );
 });
 
-test('hygiene: committed dist-v5 surface, LF source, and no JS style oracle imports', () => {
+test('hygiene: committed dist surface, LF source, and no JS style oracle imports', () => {
   assert.equal(WebAssembly.Module.imports(wasmModule).length, 0, 'wasm has no host imports');
   const exportNames = WebAssembly.Module.exports(wasmModule).map((entry) => entry.name);
-  assert.equal(exportNames.length, 322, 'dist-v5 export count');
+  assert.equal(exportNames.length, 322, 'dist export count');
   assert.ok(
     exportNames.some((name) => name.startsWith('air_style_extras_')),
-    'M591 extras exports are present on the committed dist-v5 surface',
+    'M591 extras exports are present on the committed dist surface',
   );
   assert.equal(API.air_core_abi_version(), 5, 'core ABI version');
   assert.equal(API.air_core_capabilities() >>> 0, 0x7ffffffe, 'core capability mask');

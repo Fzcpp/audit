@@ -15,9 +15,9 @@ import {
 } from '../../src/air-assembly/svg-resources.mjs';
 
 // M214/M318: serializeSvgNode / svg-resources registry route through the
-// unified core `air_svg_*` namespace; bind the committed dist-v5 core like
+// unified core `air_svg_*` namespace; bind the committed dist core like
 // boot.mjs (no JS serializer fallback exists).
-const CORE_V5_BYTES = fs.readFileSync(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url));
+const CORE_V5_BYTES = fs.readFileSync(new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url));
 const CORE_V5_INSTANCE = new WebAssembly.Instance(new WebAssembly.Module(CORE_V5_BYTES), {});
 const CORE_V5_EXPORTS = CORE_V5_INSTANCE.exports;
 const CORE_V5_MEMORY = CORE_V5_EXPORTS.memory;

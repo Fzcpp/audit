@@ -49,7 +49,7 @@ import {
 } from '../../src/air-vnode/inline-core-adapter.mjs';
 import { encodeFontAsset } from '../../src/air-font/font-asset.mjs';
 
-const cssomCoreBytes = fs.readFileSync(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url));
+const cssomCoreBytes = fs.readFileSync(new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url));
 const cssomCoreExports = new WebAssembly.Instance(new WebAssembly.Module(cssomCoreBytes), {}).exports;
 const cssomInlineAdapter = createInlineCoreAdapter({ exports: cssomCoreExports, memory: cssomCoreExports.memory });
 let priorInlineProvider = null;
@@ -76,7 +76,7 @@ import { createFakePlatform, createBackdropCapableGL2, createMockGL2 } from './h
 
 const VIEWPORT = { width: 800, height: 600, dpr: 1 };
 const ASSEMBLY_FILE_URL = new URL('../../src/air-assembly/assembly.mjs', import.meta.url);
-const DIST_V5_URL = new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url);
+const DIST_V5_URL = new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url);
 const WORD_FILTERS = SIDE_TABLE_REF_WORD.filters;
 const WORD_BACKDROP_FILTERS = SIDE_TABLE_REF_WORD.backdropFilters;
 
@@ -127,7 +127,7 @@ function testFontAsset() {
   });
 }
 
-// Wrapper export table over dist-v5 for `air_style_value_parse_filter` (the
+// Wrapper export table over dist for `air_style_value_parse_filter` (the
 // wasm export backing `createValueCoreAdapter(...).parseFilterList`). Keeps the
 // adapter error slot in sync on injected faults so `verifyErrorSlot` sees a
 // consistent status + `air_style_value_error_code()` pair.

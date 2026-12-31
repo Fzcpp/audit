@@ -29,7 +29,7 @@ import {
   createRenderPlanCoreAdapter,
 } from '../../src/air-runtime/render-plan-core.mjs';
 
-const V5_WASM = new Uint8Array(readFileSync(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url)));
+const V5_WASM = new Uint8Array(readFileSync(new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url)));
 const CONIC_HEADER_STRIDE_FLOATS = 16;
 const CONIC_STOP_STRIDE_FLOATS = 8;
 const VP = Object.freeze({ width: 400, height: 300, dpr: 1 });
@@ -647,7 +647,7 @@ function buildCssConicPlan(cssText, mutateConic) {
   }
 }
 
-test('M543 valid CSS conic stops outside [0, 1] and f32-rounded angleDeg 360 decode via dist-v5 buildPlan', () => {
+test('M543 valid CSS conic stops outside [0, 1] and f32-rounded angleDeg 360 decode via dist buildPlan', () => {
   const cases = [
     {
       label: 'conic-gradient(red 0%, blue 150%)',

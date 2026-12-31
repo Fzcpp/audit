@@ -18,7 +18,7 @@ import { encodePrecompiledRules } from '../../tools/air-compiler/precompiled-rul
 import { doc, el } from '../air-style/helpers.mjs';
 import { encodeTree, elementNodeIndices } from '../air-style-kernel/tree-encode.mjs';
 
-const CORE_WASM_URL = new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url);
+const CORE_WASM_URL = new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url);
 const STATUS_OK = 0;
 const STATUS_HIT1_BAD_ROW = 15;
 
@@ -105,7 +105,7 @@ function buildApr1(rules) {
   });
 }
 
-test('rev3 outline and rev2 mix-blend/outline rows downcast to rev1 and pass real dist-v5 hit kernel', () => {
+test('rev3 outline and rev2 mix-blend/outline rows downcast to rev1 and pass real dist hit kernel', () => {
   const ex = loadCore();
   assert.equal(ex.air_hit_abi_version(), 1);
   assert.equal(ex.air_core_abi_version(), 5);
@@ -193,7 +193,7 @@ test('rev3 outline and rev2 mix-blend/outline rows downcast to rev1 and pass rea
   }
 });
 
-test('end-to-end cascade on dist-v5 emits rev3 outline/background-clip and rev2 mix-blend rows that pack and hit', () => {
+test('end-to-end cascade on dist emits rev3 outline/background-clip and rev2 mix-blend rows that pack and hit', () => {
   const ex = loadCore();
   const styleAdapter = createStyleCoreAdapter({
     exports: ex,

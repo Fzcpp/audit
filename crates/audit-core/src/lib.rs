@@ -21,7 +21,7 @@
 //!   `air_layout_*` + 77 `air_style_*` + 101 `air_render_*` + 18 `fs_*` + 11
 //!   `air_hit_*` + 15 `air_svg_*` + 12 `air_anim_*`, plus the linker-generated
 //!   `memory` / `__data_end` / `__heap_base`); capabilities `0x7ffffffe`
-//!   (bits 1..30). Committed artifact: `dist-v5/audit_core.wasm` (+ `.wasm.br`
+//!   (bits 1..30). Committed artifact: `dist/audit_core.wasm` (+ `.wasm.br`
 //!   twin + manifest).
 //!
 //! `ABI.md` is the contract for the unified core surface. Names are

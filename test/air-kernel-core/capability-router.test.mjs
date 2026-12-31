@@ -2,7 +2,7 @@
  * Pure JS capability router tests for the ABI 5 contract.
  *
  * Matrix covers: ABI 5 bit definitions vs. the committed
- * crates/audit-core/dist-v5/audit_core.wasm export namespaces, mask validation
+ * crates/audit-core/dist/audit_core.wasm export namespaces, mask validation
  * (reserved bit, unknown bits above bit 30, non-u32), retired ABI 1-4 profile
  * and options.abi rejection, exports-object reading, canUseCore / decide /
  * route across every namespace x bit combination, forced modes, table routing
@@ -43,7 +43,7 @@ import {
   validateCapabilities,
 } from '../../src/air-kernel-core/capability-router.mjs';
 
-const DIST_V5_URL = new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url);
+const DIST_V5_URL = new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url);
 const FULL_MASK = CORE_KNOWN_MASK; // 0x7ffffffe (bits 1..30)
 const FOUR_NS_MASK = CORE_CAP.LAYOUT | CORE_CAP.STYLE | CORE_CAP.RENDER | CORE_CAP.FONT;
 
@@ -224,10 +224,10 @@ test('profile: ABI 5 is the only profile; abi 1, 2, 3, 4 fail closed with Capabi
   }
 });
 
-test('prefixes: CORE_NAMESPACE_PREFIX matches committed dist-v5 export names', () => {
+test('prefixes: CORE_NAMESPACE_PREFIX matches committed dist export names', () => {
   const module = new WebAssembly.Module(readFileSync(DIST_V5_URL));
   const entries = WebAssembly.Module.exports(module);
-  assert.equal(WebAssembly.Module.imports(module).length, 0, 'dist-v5 artifact must have 0 imports');
+  assert.equal(WebAssembly.Module.imports(module).length, 0, 'dist artifact must have 0 imports');
   const names = entries.filter((entry) => entry.kind === 'function').map((entry) => entry.name);
   const expectedCounts = { layout: 54, style: 101, render: 101, font: 18, hit: 11, svg: 15, anim: 12, arena: 7 };
 
@@ -237,7 +237,7 @@ test('prefixes: CORE_NAMESPACE_PREFIX matches committed dist-v5 export names', (
     assert.equal(prefixed.length, expectedCounts[ns], `${ns}: prefix ${prefix} count drifted`);
   }
 
-  // Every function export in dist-v5 belongs to exactly one router namespace
+  // Every function export in dist belongs to exactly one router namespace
   // except the two core probes (air_core_abi_version / air_core_capabilities).
   const nonHost = names.filter((name) => !name.startsWith('air_core_'));
   for (const name of nonHost) {

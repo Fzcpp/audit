@@ -5,7 +5,7 @@
 // since M387), explicit kernel values forward verbatim alongside the existing
 // render-plan kernel sources, invalid values (including the retired JS mode)
 // fail closed INVALID_OPTIONS at factory time, and the real assembly path
-// renders through the kernel adapter with the dist-v5 core by default.
+// renders through the kernel adapter with the dist core by default.
 // M413: the removed `renderPlanFallback` option is no longer validated or
 // forwarded and the handle exposes no `renderPlanFallback` getter.
 

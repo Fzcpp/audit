@@ -54,11 +54,11 @@ const LEGACY_LAYOUT_DIST = 'crates/audit-layout-kernel/dist/audit_layout_kernel.
 const LEGACY_SHAPER_DIST = 'crates/audit-font-shaper/dist/audit_font_shaper.wasm';
 
 // The prebake path (bakeGameSiteRulesSync) parses @keyframes through the bound
-// value core adapter (no JS fallback after VALCUT); bind the real dist-v5 core
+// value core adapter (no JS fallback after VALCUT); bind the real dist core
 // like the offline compiler entry does.
 const CORE_V5_INSTANCE = new WebAssembly.Instance(
   new WebAssembly.Module(new Uint8Array(fs.readFileSync(
-    path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist-v5', 'audit_core.wasm'),
+    path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist', 'audit_core.wasm'),
   ))),
   {},
 );

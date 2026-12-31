@@ -8,8 +8,8 @@ import {
 } from '../../src/air-assembly/svg-resources.mjs';
 
 // M214/M318: serializeSvgNode routes through the unified core `air_svg_*`
-// namespace; bind the committed dist-v5 core like boot.mjs.
-const CORE_V5_BYTES = fs.readFileSync(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url));
+// namespace; bind the committed dist core like boot.mjs.
+const CORE_V5_BYTES = fs.readFileSync(new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url));
 const CORE_V5_INSTANCE = new WebAssembly.Instance(new WebAssembly.Module(CORE_V5_BYTES), {});
 configureSvgCore({
   exports: CORE_V5_INSTANCE.exports,

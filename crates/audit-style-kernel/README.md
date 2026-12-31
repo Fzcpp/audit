@@ -1011,7 +1011,7 @@ string arena decode, fail-closed buffer reset, thread-local isolation) plus
 the M142 VALABI port unit tests in `src/values.rs` (`valabi_tests`).
 
 M142 VALABI also adds the 24 `air_style_value_*` exports to the unified core
-(`crates/audit-core/dist-v5`): style namespace 77 -> 101, functions
+(`crates/audit-core/dist`): style namespace 77 -> 101, functions
 297 -> 321, exports 298 -> 322 (0 globals, 0 imports, caps 0x7ffffffe).
 The JS bridge is `src/air-style/value-core-adapter.mjs` (24 new camelCase
 methods; `VALUE_CORE_FUNCTION_EXPORTS` stays 11 and

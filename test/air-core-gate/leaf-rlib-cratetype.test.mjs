@@ -1,5 +1,5 @@
 // M175 LEAFRLIB: ADR-033 build-chain hygiene — only crates/audit-core produces
-// the unified wasm artifact (crates/audit-core/dist-v5). Every other crate
+// the unified wasm artifact (crates/audit-core/dist). Every other crate
 // under crates/* is an rlib leaf linked into audit-core via path dependencies;
 // none of them may reintroduce a standalone cdylib wasm build.
 //

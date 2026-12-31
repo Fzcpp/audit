@@ -9,7 +9,7 @@
 //     （ADAPTER_FONT_ASSET_REQUIRED），不再回退 Canvas measureText 度量
 //   - scene.json：确定性元数据（schema=audit-air1-project/2，无时间戳/绝对路径；含 prebake 清单）
 // 共享引擎资产写入 <out-root>/__engine/（每次构建幂等重生成/覆盖，不删其它游戏目录）。
-// wasm 资产只有统一持久核心 ABI v5 `crates/audit-core/dist-v5/audit_core.wasm` 及其
+// wasm 资产只有统一持久核心 ABI v5 `crates/audit-core/dist/audit_core.wasm` 及其
 // `.wasm.br` 孪生（M183/M197/M256/M446），运行期以 unifiedCore 驱动 layout/font/render 能力；
 // 独立 layout / font-shaper 内核 dist 复制路径已退役
 // （`--legacy-wasm`／`options.legacyWasm` 一律 fail-closed）。
@@ -59,8 +59,8 @@ export const PREBAKE_KEYFRAMES_VERSION = 1;
 export const PREBAKE_FONT_ASSET_FORMAT = 'FAF1';
 export const PREBAKE_FONT_ASSET_VERSION = 2;
 
-export const CORE_WASM_REL_PATH = 'crates/audit-core/dist-v5/audit_core.wasm';
-export const CORE_WASM_BR_REL_PATH = 'crates/audit-core/dist-v5/audit_core.wasm.br';
+export const CORE_WASM_REL_PATH = 'crates/audit-core/dist/audit_core.wasm';
+export const CORE_WASM_BR_REL_PATH = 'crates/audit-core/dist/audit_core.wasm.br';
 
 const ENGINE_RUNTIME_ASSET_FILES = Object.freeze([
   { src: 'src', dest: 'src', kind: 'dir' },

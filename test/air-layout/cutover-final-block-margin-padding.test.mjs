@@ -1,11 +1,11 @@
 // KT06 (M59): kernel-only verification of the layout kernel's block box model
 // (margin / padding / border / box-sizing: content-box vs border-box) on the
-// committed unified core `crates/audit-core/dist-v5/audit_core.wasm` present in
+// committed unified core `crates/audit-core/dist/audit_core.wasm` present in
 // this worktree.
 //
 // The suite exercises ONLY the Rust kernel paths:
 //   - `createRustLayout({ layoutCore })` / `createLayoutEngine` /
-//     `createWasmLayoutAdapter` (src/air-layout/*) over the dist-v5 core's
+//     `createWasmLayoutAdapter` (src/air-layout/*) over the dist core's
 //     `air_layout_*` namespace;
 //   - direct `air_layout_*` wasm export calls with manual ptr/len memory writes
 //     and freshly rebuilt typed views after every call that may grow memory;
@@ -59,7 +59,7 @@ import {
   setInlineCoreAdapterProvider,
 } from '../../src/air-vnode/inline-core-adapter.mjs';
 
-const CORE_WASM_URL = new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url);
+const CORE_WASM_URL = new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url);
 const CORE_BYTES = new Uint8Array(readFileSync(CORE_WASM_URL));
 const CORE = loadCoreWasm({ wasmBytes: CORE_BYTES, abi: 5 });
 const VIEWPORT = Object.freeze({ width: 800, height: 600 });
@@ -257,12 +257,12 @@ function directLayout(styles, parents, viewport = VIEWPORT, mutate = null) {
 }
 
 // ---------------------------------------------------------------------------
-// T1: committed dist-v5 core surface + concrete box-model geometry
+// T1: committed dist core surface + concrete box-model geometry
 // ---------------------------------------------------------------------------
 
-test('dist-v5 core surface: 322 exports (321 fn + 1 memory), ABI 5, caps 0x7ffffffe, M591 extras present', () => {
+test('dist core surface: 322 exports (321 fn + 1 memory), ABI 5, caps 0x7ffffffe, M591 extras present', () => {
   const names = Object.keys(CORE.exports);
-  assert.equal(names.length, 322, 'dist-v5 export table has 322 entries');
+  assert.equal(names.length, 322, 'dist export table has 322 entries');
   assert.equal(CORE.exports.air_core_abi_version(), 5, 'core ABI is 5');
   assert.equal(CORE.capabilities, 0x7ffffffe, 'core capability mask is 0x7ffffffe');
   assert.ok(names.some((name) => name.startsWith('air_style_extras_')),
@@ -278,7 +278,7 @@ test('dist-v5 core surface: 322 exports (321 fn + 1 memory), ABI 5, caps 0x7ffff
     'air_layout_input_ensure_capacity',
     'air_layout_abi_version',
   ]) {
-    assert.equal(typeof CORE.exports[required], 'function', `dist-v5 exports ${required}`);
+    assert.equal(typeof CORE.exports[required], 'function', `dist exports ${required}`);
   }
   assert.equal(CORE.exports.air_layout_abi_version(), 2, 'layout namespace ABI is 2');
   assert.equal(CORE.exports.air_layout_output_stride(), 136, 'layout output row stride is 136 B');
@@ -1343,7 +1343,7 @@ test('hygiene: module sources are kernel-only (0 node: imports, LF) and test fil
 
   const self = readFileSync(new URL(import.meta.url), 'utf8');
   assert.equal(self.includes('\r'), false, 'test file uses LF line endings (0 CR)');
-  assert.ok(self.includes('crates/audit-core/dist-v5/audit_core.wasm'), 'test file targets committed dist-v5 core');
+  assert.ok(self.includes('crates/audit-core/dist/audit_core.wasm'), 'test file targets committed dist core');
   assert.ok(!/from\s+['"][^'"]*air-style\/values\.mjs['"]/.test(self), 'test file does not import values.mjs');
   assert.ok(!/from\s+['"][^'"]*air-style\/resolver\.mjs['"]/.test(self), 'test file does not import resolver.mjs');
   assert.ok(!/import\s*\{[^}]*\bStyleResolver\b/.test(self), 'test file does not import StyleResolver');

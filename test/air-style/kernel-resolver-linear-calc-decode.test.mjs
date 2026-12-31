@@ -7,7 +7,7 @@
 // - clip-path polygon/inset/circle/ellipse calc coordinates lost their point;
 // - transform-origin calc axes became null instead of the token string the
 //   BoxExtras strict validator and computed-style consumers expect.
-// This suite pins the decoded shapes against the real dist-v5 unified core.
+// This suite pins the decoded shapes against the real dist unified core.
 //
 // Parity limit (Rust-side, out of this JS scope): non-affine piecewise math
 // with mixed %/px branches (clamp(10px,50%,100px), min(10px,50%)) fails in

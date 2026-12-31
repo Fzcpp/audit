@@ -78,7 +78,7 @@ fn collect_rs_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
 
 #[test]
 fn unified_core_embeds_layout_exports_with_zero_imports() {
-    let wasm = include_bytes!("../../audit-core/dist-v5/audit_core.wasm");
+    let wasm = include_bytes!("../../audit-core/dist/audit_core.wasm");
     let parsed = parse_wasm(wasm);
     assert_eq!(parsed.imports, 0, "unified core wasm must have 0 imports");
 

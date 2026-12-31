@@ -3,7 +3,7 @@
  * (modernized for M571 kernel-only CSSOM).
  *
  * Self-contained Node suite (no cargo): instantiates the committed unified core
- * `crates/audit-core/dist-v5/audit_core.wasm` (full inline-parse-ext surface)
+ * `crates/audit-core/dist/audit_core.wasm` (full inline-parse-ext surface)
  * and pins that, with an inline core provider bound:
  *   1. `el.setAttribute('style', ...)` routes through
  *      `VStyleDeclaration._replaceFromAttributeValue` -> `adapter.parseCssText`
@@ -47,7 +47,7 @@ import {
   serializeStyleEntries,
 } from '../../src/air-vnode/index.mjs';
 
-const WASM_URL = new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url);
+const WASM_URL = new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url);
 const wasmModule = new WebAssembly.Module(new Uint8Array(readFileSync(fileURLToPath(WASM_URL))));
 const ex = new WebAssembly.Instance(wasmModule, {}).exports;
 const binding = { exports: ex, memory: ex.memory };
@@ -94,7 +94,7 @@ function makeElement(doc = createVirtualDocument()) {
 }
 
 /**
- * Binding whose kernel exports count calls on the dist-v5 core:
+ * Binding whose kernel exports count calls on the dist core:
  *   - `parseCssText`: `air_style_inline_parse_css_text` with a non-empty span;
  *   - `parseCssTextClear`: the `(0, 0)` clear call issued by `expandNewProperty`
  *     and `serializeEntries`;

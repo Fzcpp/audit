@@ -3,7 +3,7 @@
 // air-assembly/clip-path.mjs delegates parsing and box resolution to the
 // canonical value parsers; this suite pins the assembly geometry against
 // the canonical Rust value kernel (`value-core-adapter` over
-// crates/audit-core/dist-v5/audit_core.wasm):
+// crates/audit-core/dist/audit_core.wasm):
 //  - property parity over a large generated corpus (>=150 declarations across
 //    all basic shapes, px/%/em/rem/vw/vh/calc/min/max/clamp lengths, fill
 //    rules, 100+ vertex polygons, negative insets, round forms, 0-size boxes,
@@ -37,7 +37,7 @@ import {
 } from '../../src/air-style/value-core-adapter.mjs';
 
 const VALUE_CORE_EXPORTS = new WebAssembly.Instance(
-  new WebAssembly.Module(new Uint8Array(readFileSync(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url)))),
+  new WebAssembly.Module(new Uint8Array(readFileSync(new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url)))),
   {},
 ).exports;
 const adapter = createValueCoreAdapter({

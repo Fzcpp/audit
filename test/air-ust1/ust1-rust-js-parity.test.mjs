@@ -3,7 +3,7 @@
  *
  * The standalone `crates/audit-ust1/dist/audit_ust1.wasm` cdylib (M168 `ust1_*`
  * byte-stream ABI) is retired under ADR-033; the Rust UST1 codec is linked into
- * the unified core (`crates/audit-core/dist-v5/audit_core.wasm`, resolved via
+ * the unified core (`crates/audit-core/dist/audit_core.wasm`, resolved via
  * `CORE_WASM_RELATIVE_PATH` from `src/air-kernel-core/core-loader.mjs`) and is
  * exercised through its three real UST1 surfaces, each driven from Node through
  * raw `WebAssembly` with zero host imports:

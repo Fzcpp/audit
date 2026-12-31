@@ -1,7 +1,7 @@
 // M389 TEXT-1: layout kernel `text-layout-v1` slice contract (runs against the
 // default feature-off checkout, no Rust toolchain required):
 //   - Cargo.toml declares `text-layout-v1 = ["abi-v2"]` default-off;
-//   - the committed unified core (`crates/audit-core/dist-v5`) links the 5
+//   - the committed unified core (`crates/audit-core/dist`) links the 5
 //     additive `air_layout_text_*` slice exports with 0 imports (M131 retired
 //     the standalone layout dist);
 //   - `src/text_layout.rs` gates every export behind
@@ -41,7 +41,7 @@ import { STYLE_V2_ENUM } from '../../src/air-contracts/style-record-v2.mjs';
 
 const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
 const CRATE_DIR = path.join(AUDIT_DIR, 'crates', 'audit-layout-kernel');
-const DIST_WASM = path.join(AUDIT_DIR, 'crates', 'audit-core', 'dist-v5', 'audit_core.wasm');
+const DIST_WASM = path.join(AUDIT_DIR, 'crates', 'audit-core', 'dist', 'audit_core.wasm');
 
 const TEXT_LAYOUT_EXPORTS = Object.freeze([
   'air_layout_text_abi_version',

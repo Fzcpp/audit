@@ -10,7 +10,7 @@
 // recomputed whole SVG subtrees).
 //
 // The kernel-only assembly (committed unified core
-// `crates/audit-core/dist-v5/audit_core.wasm`, ABI 5, kernel render plan) emits
+// `crates/audit-core/dist/audit_core.wasm`, ABI 5, kernel render plan) emits
 // resolved clip geometry into the plan `clipTable` (one row per clip slot; the
 // item `auxHandle` indexes the row) and reports recompute counts through
 // `styleResolver.stats.recomputedCount` / `getStyleRecordV2(node)`.
@@ -29,7 +29,7 @@ import { createFakePlatform, createMockGL2, readFontShaperWasm } from './helpers
 
 const WASM = readFontShaperWasm();
 const CORE_WASM_BYTES = new Uint8Array(
-  fs.readFileSync(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url)),
+  fs.readFileSync(new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url)),
 );
 let unifiedCoreCache = null;
 function unifiedCore() {

@@ -1,7 +1,7 @@
 // M550: clip-path kernel-first routing and empirical parity.
 //
 // Exercises src/air-assembly/clip-path.mjs against the real committed abi-v8
-// clip kernel in crates/audit-core/dist-v5/audit_core.wasm (CAP_RENDER_GEOM_CLIP):
+// clip kernel in crates/audit-core/dist/audit_core.wasm (CAP_RENDER_GEOM_CLIP):
 //   1. >= 100 kernel-covered shape cases across inset (+ round), circle,
 //      ellipse, polygon (many points / percentages / mixed units), rect, xywh
 //      and border-box / padding-box / content-box / fill-box / stroke-box
@@ -50,7 +50,7 @@ import {
   setValueCoreAdapterProvider,
 } from '../../src/air-style/value-core-adapter.mjs';
 
-const CORE_V5_PATH = new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url);
+const CORE_V5_PATH = new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url);
 
 let cachedCore = null;
 function loadCoreV5() {
@@ -204,7 +204,7 @@ function assertShapeClose(actual, expected, label, eps = EPS) {
   }
 }
 
-// Wrap dist-v5 exports with counting spies on the build session functions the
+// Wrap dist exports with counting spies on the build session functions the
 // clip kernel adapter drives. Uses a plain wrapper object (wasm export tables
 // have non-configurable properties, so Proxy traps on them are unsafe).
 function createSpyKernelSource() {
@@ -424,7 +424,7 @@ function buildParityCases() {
 }
 
 // ---------------------------------------------------------------------------
-// 1. Empirical parity: >= 100 shape cases on real dist-v5 with kernel spy
+// 1. Empirical parity: >= 100 shape cases on real dist with kernel spy
 // ---------------------------------------------------------------------------
 
 test('M550 catalog covers every required shape family with >= 100 kernel-covered cases', () => {

@@ -23,7 +23,7 @@
 // - 主包字体（--font / --probe-font minimal -> fonts/*）与分包字体（--subpackage-font）
 //   保留探针/资产语义。wasm 采用严格规范 staging 白名单（M326）：build-wx 只会产出
 //   统一核心对 audit-wasm/audit_core.wasm + audit-wasm/audit_core.wasm.br，来源为
-//   crates/audit-core/dist-v5 或显式核心覆盖（auditWasmOverrides / coreWasmPath /
+//   crates/audit-core/dist 或显式核心覆盖（auditWasmOverrides / coreWasmPath /
 //   coreBrWasmPath）；--wasm 仅可指向 audit_core.wasm[.br] 且 --wasm-out 必须匹配
 //   规范路径，任何其他 wasm source/dest/wasmUrl 一律 fail-closed 拒绝
 //   （WX_BUILD_INVALID_WASM_URL）。plan 阶段校验探针 ABI exports（ABI 5 唯一 298 必需
@@ -153,7 +153,7 @@ export const WX_BUILD_DEFAULT_APPID = 'audit-wx-build';
 export const DEFAULT_OUT_DIR = 'out/wx-build';
 
 // M326 canonical audit wasm staging allowlist: the single unified persistent
-// core (`crates/audit-core/dist-v5/audit_core.wasm` + its committed brotli
+// core (`crates/audit-core/dist/audit_core.wasm` + its committed brotli
 // twin `audit_core.wasm.br`) at the runtime loader paths
 // (`WX_ENTRY_AUDIT_CORE_WASM_PATHS`), or an explicit core override, is the
 // ONLY wasm build-wx stages. Any other wasm source / destination / wasmUrl is
@@ -168,8 +168,8 @@ const AUDIT_CORE_DIST = Object.freeze({
   // crates/audit-core default features (abi 5, caps 0x7ffffffe; 298 exports total
   // = 298 allowed = 298 required: 297 functions + memory, 0 linker globals;
   // + memory; flipped from dist-v4 by M446).
-  distRel: ['crates', 'audit-core', 'dist-v5', 'audit_core.wasm'],
-  distBrRel: ['crates', 'audit-core', 'dist-v5', 'audit_core.wasm.br'],
+  distRel: ['crates', 'audit-core', 'dist', 'audit_core.wasm'],
+  distBrRel: ['crates', 'audit-core', 'dist', 'audit_core.wasm.br'],
 });
 
 export function auditCoreDistWasmPath(kind = 'wasm') {
@@ -233,7 +233,7 @@ const CANONICAL_AUDIT_WASM_SOURCE_MAP = new Map([
 ]);
 const AUDIT_CORE_ALLOWED_EXPORTS = new Set(AUDIT_CORE_EXPORTS);
 
-// M485 (S5-7b): the audit-core build contract is ABI 5 only (dist-v5, the
+// M485 (S5-7b): the audit-core build contract is ABI 5 only (dist, the
 // M446 default staged artifact): 298 required / 300 allowed exports, caps
 // known+required 0x7ffffffe. ABI 4 (dist-v4) and older cores fail closed on the
 // export surface and the air_core_abi_version() probe.
@@ -1813,7 +1813,7 @@ const DEFAULT_ENGINE_ENTRY_ABS = path.join(path.dirname(fileURLToPath(import.met
 
 // M326 strict canonical wasm staging allowlist + M341 array-only options. The
 // only wasm assets build-wx stages are the canonical unified core pair at
-// audit-wasm/audit_core.wasm[.br], sourced from crates/audit-core/dist-v5 or
+// audit-wasm/audit_core.wasm[.br], sourced from crates/audit-core/dist or
 // an explicit core override (auditWasmOverrides {core, coreBr} /
 // coreWasmPath / coreBrWasmPath). The legacy single-value M288 compat aliases
 // (`wasmSource` / `wasmUrl`) are retired: only the `wasmSources` / `wasmUrls`
@@ -1869,7 +1869,7 @@ function hasEngineBundleIntent(options) {
 //   'engine-bundle' – the ONLY real build (default when no mode flag is given):
 //                     engine bundle (default entry tools/wx-build/engine-entry.mjs
 //                     unless engineEntry/engineBundle overrides) + canonical
-//                     unified core pair staged from crates/audit-core/dist-v5.
+//                     unified core pair staged from crates/audit-core/dist.
 //   'probe-only'    – explicit evidence/test flag options.probeOnly / --probe-only:
 //                     no engine bundle, stub subpackage factory, probe-only
 //                     launcher, wasm-free unless the canonical core is explicitly
@@ -1963,7 +1963,7 @@ function validateWasmStagingInputs(options) {
   for (const src of rawSources) assertCanonicalAuditWasmSource(src);
   if (rawSources.length === 0 && rawDests.length > 0) {
     throw new WxBuildError(
-      'declared-only wasm staging is not allowed: wasm assets must be sourced from crates/audit-core/dist-v5 or an explicit core override (options.auditWasmOverrides.core/coreBr, coreWasmPath/coreBrWasmPath)',
+      'declared-only wasm staging is not allowed: wasm assets must be sourced from crates/audit-core/dist or an explicit core override (options.auditWasmOverrides.core/coreBr, coreWasmPath/coreBrWasmPath)',
       'WX_BUILD_INVALID_WASM_URL',
     );
   }
@@ -2049,7 +2049,7 @@ function resolveCoreWasmOverride(options, key) {
 }
 
 // M186/M232/M256/M386/M418/M485 fail-closed build-time validation of the
-// unified core pair (ABI 5 only, the default staged artifact is dist-v5):
+// unified core pair (ABI 5 only, the default staged artifact is dist):
 //   - plain wasm compiles, 0 imports, audit-core ABI 5 profile surface:
 //     298 required / 300 allowed (295 namespace exports incl. the 104 additive
 //     v5 slice exports, caps known+required 0x7ffffffe);
@@ -2351,7 +2351,7 @@ function collectWasmAssets(options, cwdAbs) {
     };
   });
   // M326: explicit canonical core assets occupy the canonical core slots;
-  // staging fills any missing logical slot from crates/audit-core/dist-v5.
+  // staging fills any missing logical slot from crates/audit-core/dist.
   const auditStaging = resolveAuditWasmAssets(options, cwdAbs, explicitAssets);
   return {
     assets: [...explicitAssets, ...auditStaging.assets],
@@ -3169,7 +3169,7 @@ export function usageText() {
     'Canonical audit wasm staging (M326 strict allowlist, final form): the ONLY',
     'wasm build-wx stages is the canonical unified core pair at the runtime',
     'loader paths audit-wasm/audit_core.wasm + audit-wasm/audit_core.wasm.br,',
-    'sourced from crates/audit-core/dist-v5 or an explicit core override',
+    'sourced from crates/audit-core/dist or an explicit core override',
     '(options.auditWasmOverrides {core, coreBr} / coreWasmPath / coreBrWasmPath).',
     'Every default real build (engine bundle) always stages ONLY that pair and',
     'validates the ABI v5 export surface (298 required) / 0 imports / core ABI /',

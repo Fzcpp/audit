@@ -30,7 +30,7 @@ const BOX_HTML = '<html><body><div id="box" style="width:120px;height:40px;font-
 const CSS_TEXTS = ['#box { width: 120px; height: 40px; font-family: TestSans; font-size: 20px; background: #ff0000; }'];
 
 const CORE_WASM_BYTES = new Uint8Array(
-  fs.readFileSync(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url)),
+  fs.readFileSync(new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url)),
 );
 const CORE_INSTANCE = new WebAssembly.Instance(new WebAssembly.Module(CORE_WASM_BYTES));
 const CORE_EXPORTS = CORE_INSTANCE.exports;
@@ -73,7 +73,7 @@ function closeHandle(handle) {
   }
 }
 
-// Build a handle backed by the committed ABI v5 dist-v5 exports so layout/style/
+// Build a handle backed by the committed ABI v5 dist exports so layout/style/
 // render exports stay consistent with the air_core_capabilities() probe mask.
 function buildCoreHandle(options = {}) {
   const capabilities = options.capabilities === undefined ? CORE_CAPS : options.capabilities;
@@ -114,7 +114,7 @@ function createAssembly(extra = {}) {
   });
 }
 
-test('unifiedCore feeds layout, shaper and runtime render-plan core adapter from dist-v5 without fetches', () => {
+test('unifiedCore feeds layout, shaper and runtime render-plan core adapter from dist without fetches', () => {
   withClearedDefaultLayout(() => {
     const { handle: coreHandle, exports: coreExports, calls } = buildCoreHandle();
     const platform = createFakePlatform({});
@@ -163,7 +163,7 @@ test('unifiedCore font binding attaches the handle memory when exports omit it',
 test('explicit shaperWasmBytes still wins over unifiedCore FONT capability', () => {
   withClearedDefaultLayout(() => {
     const fontWasm = new Uint8Array(
-      fs.readFileSync(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url)),
+      fs.readFileSync(new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url)),
     );
     const { handle: coreHandle, exports: coreExports } = buildCoreHandle();
     const assembly = createAssembly({ shaperWasmBytes: fontWasm, unifiedCore: coreHandle });

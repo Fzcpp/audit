@@ -24,7 +24,7 @@ import {
 } from '../../src/air-style/kernel-common.mjs';
 
 const CORE_WASM_PATH = fileURLToPath(
-  new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url),
+  new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url),
 );
 const VIEWPORT = { width: 800, height: 600, dpr: 1 };
 
@@ -126,7 +126,7 @@ function kernelError(code = STYLE_KERNEL_RESOLVER_ERROR.DISPOSED, message = 'ker
   return new StyleKernelResolverError(message, code, { operation: 'test' });
 }
 
-test('CSF: normal dist-v5 kernel path resolves inherited color and px width unchanged', () => {
+test('CSF: normal dist kernel path resolves inherited color and px width unchanged', () => {
   const { doc, facade, service } = makeKernelEnv();
   try {
     const parent = service.getComputedStyle(doc.getElementById('parent'));
@@ -140,7 +140,7 @@ test('CSF: normal dist-v5 kernel path resolves inherited color and px width unch
     const before = service.getComputedStyle(doc.getElementById('card'), '::before');
     assert.equal(before.getPropertyValue('content'), '"pre"');
     assert.equal(before.getPropertyValue('color'), 'rgb(200, 30, 40)');
-    assert.equal(facade.report().hasKernelContent, true, 'dist-v5 exposes kernel content rows');
+    assert.equal(facade.report().hasKernelContent, true, 'dist exposes kernel content rows');
   } finally {
     service.dispose();
     facade.dispose();

@@ -1,6 +1,6 @@
 /**
  * M393 SVG-1 parity: Rust `air_svg_query_*` exports in the unified core
- * (`crates/audit-core/dist-v5/audit_core.wasm`, resolved via
+ * (`crates/audit-core/dist/audit_core.wasm`, resolved via
  * `CORE_WASM_RELATIVE_PATH`) vs the JS oracle helpers in
  * `src/air-svg/svg-query.mjs`, plus the opt-in `configureSvgQueryKernel`
  * wiring and the SVGQ request negative matrix.

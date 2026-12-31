@@ -12,7 +12,7 @@
 //      malformed/incomplete table fails the frame closed (`STICKY_KERNEL_ERROR`)
 //      instead of falling back to the pure-JS sticky formula and painting a
 //      second set of positions.
-//   c) Real unified core (`crates/audit-core/dist-v5/audit_core.wasm`): the
+//   c) Real unified core (`crates/audit-core/dist/audit_core.wasm`): the
 //      kernel sticky solver path resolves a top:10px sticky box correctly at
 //      scroll 100 (dy +10) and at CB clamp scroll 500 (dy +70) with the base
 //      layout untouched (no reflow on scroll-only frames).
@@ -35,7 +35,7 @@ import { encodeStyleRecordV2 } from '../../src/air-contracts/style-record-v2.mjs
 import { createSideTables } from '../../src/air-contracts/style-side-tables-core.mjs';
 
 const CORE_WASM = new Uint8Array(readFileSync(
-  new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url),
+  new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url),
 ));
 const SOLVER_SYMBOL = Symbol.for('air-layout.sticky-v1-solver');
 const COMPOSED_SYMBOL = Symbol.for('air-runtime.sticky-composed-totals');
@@ -44,7 +44,7 @@ const VP = Object.freeze({ width: 300, height: 200, dpr: 1 });
 // The air-runtime source-scan gate restricts static test imports to node: and
 // ../../src/<module>/ specifiers, so the test-only SRH kernel harness
 // (test/air-style/helpers/kernel-test-harness.mjs) is loaded through dynamic
-// import(). Every style resolve below runs in the committed dist-v5 wasm.
+// import(). Every style resolve below runs in the committed dist wasm.
 const { createKernelTestHarness } = await import('../air-style/helpers/kernel-test-harness.mjs');
 
 const activeHarnesses = [];
@@ -495,7 +495,7 @@ test('RPCS (b): sticky solver plain throw and incomplete/malformed tables fail c
 });
 
 // ---------------------------------------------------------------------------
-// c) real unified-core sticky solver path (dist-v5)
+// c) real unified-core sticky solver path (dist)
 // ---------------------------------------------------------------------------
 
 function makeRealStickyScene() {
@@ -515,7 +515,7 @@ function makeRealStickyScene() {
   return { root, scroller, lead, sticky, tail, rows };
 }
 
-test('RPCS (c): real dist-v5 kernel sticky solver resolves top:10px sticky displacements without reflow', () => {
+test('RPCS (c): real dist kernel sticky solver resolves top:10px sticky displacements without reflow', () => {
   const scene = makeRealStickyScene();
   const renderCore = loadCore();
   const layoutCore = loadCore();

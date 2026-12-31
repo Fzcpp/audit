@@ -168,7 +168,7 @@ test('audit module invariants the menu path depends on (M609/M669)', () => {
 test('air-style parses the menu gradient/shadow/filter idioms', () => {
   const wasmExports = new WebAssembly.Instance(
     new WebAssembly.Module(
-      new Uint8Array(readFileSync(join(auditRoot, 'crates/audit-core/dist-v5/audit_core.wasm'))),
+      new Uint8Array(readFileSync(join(auditRoot, 'crates/audit-core/dist/audit_core.wasm'))),
     ),
     {},
   ).exports;

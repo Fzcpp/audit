@@ -3,7 +3,7 @@
  * parses selectors through the fail-closed selector-parse kernel only.
  *
  * Covers:
- *   - the committed dist-v5 unified core (`crates/audit-core/dist-v5/audit_core.wasm`)
+ *   - the committed dist unified core (`crates/audit-core/dist/audit_core.wasm`)
  *     created through the public `createStyleCoreAdapter` factory: the adapter
  *     detects the selector-parse surface, and `parseSelector` /
  *     `parseSelectorList` return kernel-backed ASTs (CSP1 program present)
@@ -50,7 +50,7 @@ import {
 } from '../../src/air-style/style-core-adapter.mjs';
 
 const V5_WASM_PATH = fileURLToPath(
-  new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url),
+  new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url),
 );
 const V5_MODULE = new WebAssembly.Module(new Uint8Array(readFileSync(V5_WASM_PATH)));
 
@@ -206,10 +206,10 @@ const INVALID_CORPUS = Object.freeze([
 ]);
 
 // ---------------------------------------------------------------------------
-// Real dist-v5 core: kernel-backed AST parity with the pure JS oracle
+// Real dist core: kernel-backed AST parity with the pure JS oracle
 // ---------------------------------------------------------------------------
 
-test('M499 real dist-v5 adapter: parseSelector / parseSelectorList are kernel-backed and match parseSelectorList', () => {
+test('M499 real dist adapter: parseSelector / parseSelectorList are kernel-backed and match parseSelectorList', () => {
   assert.ok(KERNEL_CORPUS.length >= 30, `corpus must cover >= 30 selectors (got ${KERNEL_CORPUS.length})`);
   const v5 = instantiateV5();
   const adapter = createStyleCoreAdapter({ exports: v5.exports, memory: v5.memory });
@@ -255,7 +255,7 @@ test('M499 real dist-v5 adapter: parseSelector / parseSelectorList are kernel-ba
   }
 });
 
-test('M499 real dist-v5 adapter: invalid selector text throws typed SelectorError from the kernel, never a JS AST', () => {
+test('M499 real dist adapter: invalid selector text throws typed SelectorError from the kernel, never a JS AST', () => {
   const v5 = instantiateV5();
   const adapter = createStyleCoreAdapter({ exports: v5.exports, memory: v5.memory });
   try {

@@ -46,7 +46,7 @@ export const CRATE_TEST_MAP = Object.freeze({
   }),
   'audit-core': Object.freeze({
     // 统一核心聚合 layout/style/render/font 等命名空间：自身门（air-kernel-core +
-    // air-core-gate）之外连带 style/render 两域测试；dist-v5/** 同属本 crate，一并覆盖。
+    // air-core-gate）之外连带 style/render 两域测试；dist/** 同属本 crate，一并覆盖。
     // 统一核心（ABI 5）直接由 [dependencies] features 构建，无 abi-v5 meta-feature：
     // 默认 cargo test 即统一核心（无 --features）。
     testDirs: Object.freeze(['air-core-gate', 'air-kernel-core', 'air-render-plan-kernel', 'air-style-kernel']),

@@ -111,7 +111,7 @@ function createRealBoot(options = {}) {
       evaluator: options.evaluator || createRecordingEvaluator().evaluate,
       // ADR-033 kernel-only final form: boot is fail-closed prebaked — inline
       // <style> texts are baked offline into APR1 v1 bytes, the @keyframes
-      // sidecar rides `keyframes`, and the committed ABI 5 dist-v5 core is
+      // sidecar rides `keyframes`, and the committed ABI 5 dist core is
       // supplied explicitly.
       precompiledRules: baked.bytes,
       keyframes: baked.keyframes,

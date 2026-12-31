@@ -1,11 +1,11 @@
 // KT24 kernel-only verification (FAF1 v2 font asset codec/validation binding and
-// fontHash consistency) against the committed dist-v5 unified core
-// (`crates/audit-core/dist-v5/audit_core.wasm`) in this worktree.
+// fontHash consistency) against the committed dist unified core
+// (`crates/audit-core/dist/audit_core.wasm`) in this worktree.
 //
 // The FAF1 v2 codec (src/air-font/font-asset.mjs) is the byte authority that the
 // Rust kernel re-validates in `decode_font_asset` when bytes are registered via
 // `air_layout_register_font_asset`. These tests pin:
-//   1. the committed dist-v5 export surface (291 exports, ABI 5, caps
+//   1. the committed dist export surface (291 exports, ABI 5, caps
 //      0x7ffffffe, 0 imports) actually carries the fs_* + air_layout_text_*
 //      kernel paths the codec binds to;
 //   2. concrete v2 header words, whole-buffer FNV-1a32 checksum, f32 px
@@ -68,7 +68,7 @@ import {
 } from '../../src/air-font/glyph-atlas.mjs';
 import { buildCustomTtf } from './ttf-builder.mjs';
 
-const CORE_WASM_URL = new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url);
+const CORE_WASM_URL = new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url);
 const V1_FIXTURE_URL = new URL(
   '../../crates/audit-layout-kernel/tests/fixtures/font_asset_v1.faf1',
   import.meta.url,
@@ -256,15 +256,15 @@ function rustRegisterStatus(bytes) {
 }
 
 // ---------------------------------------------------------------------------
-// 1. Committed dist-v5 surface the codec/kernel binding relies on
+// 1. Committed dist surface the codec/kernel binding relies on
 // ---------------------------------------------------------------------------
 
-test('KT24 dist-v5 exports the FAF1 kernel binding surface: ABI 5, caps 0x7ffffffe, 322 exports (321 fn + 1 memory), 0 imports', () => {
+test('KT24 dist exports the FAF1 kernel binding surface: ABI 5, caps 0x7ffffffe, 322 exports (321 fn + 1 memory), 0 imports', () => {
   const exports = freshCoreExports();
   const names = Object.keys(exports);
 
-  assert.equal(names.length, 322, 'dist-v5 carries exactly 322 exports (321 fn + 1 memory)');
-  assert.equal(WebAssembly.Module.imports(CORE_MODULE).length, 0, 'dist-v5 is import-free');
+  assert.equal(names.length, 322, 'dist carries exactly 322 exports (321 fn + 1 memory)');
+  assert.equal(WebAssembly.Module.imports(CORE_MODULE).length, 0, 'dist is import-free');
   assert.equal(typeof exports.memory, 'object');
   assert.ok(exports.memory.buffer.byteLength > 0);
 
@@ -277,7 +277,7 @@ test('KT24 dist-v5 exports the FAF1 kernel binding surface: ABI 5, caps 0x7fffff
 
   // The 15 fs_* font-shaper exports the codec/authority bind to.
   const fsExports = names.filter((name) => name.startsWith('fs_'));
-  assert.equal(fsExports.length, 18, 'dist-v5 carries the 15 core fs_* exports plus 3 atlas-plan exports');
+  assert.equal(fsExports.length, 18, 'dist carries the 15 core fs_* exports plus 3 atlas-plan exports');
   for (const name of [
     'fs_input_ptr', 'fs_input_capacity', 'fs_input_ensure_capacity',
     'fs_parse_face', 'fs_units_per_em', 'fs_font_hash',
@@ -837,7 +837,7 @@ test('KT24 direct air_layout_text_measure binding with manual arena writes retur
 // 8. Public adapter paths: font-core adapter + assembly font engine
 // ---------------------------------------------------------------------------
 
-test('KT24 font-core adapter and assembly font engine bind the committed dist-v5 kernel with literal values', () => {
+test('KT24 font-core adapter and assembly font engine bind the committed dist kernel with literal values', () => {
   const ttf = buildCustomTtf({
     unitsPerEm: 1000,
     ascender: 800,
@@ -858,7 +858,7 @@ test('KT24 font-core adapter and assembly font engine bind the committed dist-v5
   assert.equal(ttf.byteLength, 368);
   assert.equal(ttfWithBoxes.byteLength, 404);
 
-  // Font-core adapter over dist-v5: staged font bytes + parseFace + literal queries.
+  // Font-core adapter over dist: staged font bytes + parseFace + literal queries.
   const adapter = createFontCoreAdapter(freshCoreExports());
   assert.equal(adapter.mode, 'unified-core');
   assert.equal(adapter.coreAbiVersion, 5);
@@ -890,7 +890,7 @@ test('KT24 font-core adapter and assembly font engine bind the committed dist-v5
   adapter.parseFace(0, 20);
   assert.deepEqual(adapter.glyphBBox(0x41), { xMin: 10, yMin: -20, xMax: 110, yMax: 80 });
 
-  // Assembly font engine over dist-v5 + FAF1 v2 bytes: kernel-backed layout.
+  // Assembly font engine over dist + FAF1 v2 bytes: kernel-backed layout.
   const bytes = encodeFontAsset(verificationAsset());
   const exports = freshCoreExports();
   const initialProvider = getAtlasPlanKernelProvider();
@@ -1110,6 +1110,6 @@ test('KT24 hygiene: codec/kernel runs are deterministic and the test module avoi
     assert.equal(source.includes(forbidden), false, `test source must not reference ${forbidden}`);
   }
   assert.equal(source.includes('air-font/' + 'font-asset.mjs'), true);
-  assert.equal(source.includes('crates/audit-core/dist-v5/' + 'audit_core.wasm'), true);
+  assert.equal(source.includes('crates/audit-core/dist/' + 'audit_core.wasm'), true);
   assert.equal(source.includes('import' + '('), false, 'test uses static imports only (no dynamic loading of forbidden oracles)');
 });

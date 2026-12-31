@@ -37,7 +37,7 @@ import {
 } from '../../src/air-contracts/style-side-tables-core.mjs';
 
 const V5_WASM = new Uint8Array(
-  readFileSync(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url)),
+  readFileSync(new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url)),
 );
 const V5_CORE = (() => {
   const instance = new WebAssembly.Instance(new WebAssembly.Module(V5_WASM), {});

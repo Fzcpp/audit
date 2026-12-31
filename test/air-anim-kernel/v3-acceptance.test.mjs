@@ -1,9 +1,9 @@
 /**
  * Terminal ABI5 acceptance (ADR-033): `anim-kernel-adapter.mjs` accepts only
- * unified core ABI v5 (`crates/audit-core/dist-v5/audit_core.wasm`, caps
+ * unified core ABI v5 (`crates/audit-core/dist/audit_core.wasm`, caps
  * 0x7ffffffe, CAP_ANIM 0x400) and rejects retired ABI 1-4 profiles fail-closed.
  * Covers:
- *   - real dist-v5 core binding through core handle, alias keys, wasmBytes,
+ *   - real dist core binding through core handle, alias keys, wasmBytes,
  *     wasmModule, Uint8Array, exports+memory and bootstrap (abi 5);
  *   - fail-closed negatives: non-ABI5 core ABI versions via synthetic probe
  *     values (never loading retired artifacts), retired `options.abi` loader
@@ -67,7 +67,7 @@ import {
 } from './oracle.mjs';
 
 const CORE_V5_WASM_PATH = fileURLToPath(
-  new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url),
+  new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url),
 );
 
 let cachedCore = null;
@@ -85,7 +85,7 @@ test.after(() => {
   setValueCoreAdapterProvider(initialValueCoreProvider);
 });
 
-/** Build a synthetic core wrapper around real dist-v5 anim exports. */
+/** Build a synthetic core wrapper around real dist anim exports. */
 function fakeCore(options = {}) {
   const base = loadCoreV5().exports;
   const exportsObj = { memory: base.memory };
@@ -186,10 +186,10 @@ test('exported contract: ABI v5 is the only supported core ABI with known mask 0
 });
 
 // ---------------------------------------------------------------------------
-// Positive acceptance: real dist-v5 core
+// Positive acceptance: real dist core
 // ---------------------------------------------------------------------------
 
-test('accepts the real dist-v5 unified core (abi 5, caps 0x7ffffffe) through every source shape', () => {
+test('accepts the real dist unified core (abi 5, caps 0x7ffffffe) through every source shape', () => {
   const core = loadCoreV5();
   assert.equal(core.exports.air_core_abi_version(), 5);
   assert.equal(core.exports.air_anim_abi_version(), 1);
@@ -372,7 +372,7 @@ test('fail-closed: core probes, exports, namespace ABI and memory conflicts', ()
 });
 
 // ---------------------------------------------------------------------------
-// Parity: dist-v5 adapter output equals JS oracle and is source-independent
+// Parity: dist adapter output equals JS oracle and is source-independent
 // ---------------------------------------------------------------------------
 
 test('ABI5 sampling parity: adapter output matches JS oracle and across independent core handles', () => {

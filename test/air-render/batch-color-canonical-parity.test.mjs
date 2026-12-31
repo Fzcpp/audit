@@ -16,7 +16,7 @@ import {
 
 const priorValueProvider = getValueCoreAdapterProvider();
 const coreInstance = new WebAssembly.Instance(
-  new WebAssembly.Module(new Uint8Array(readFileSync(fileURLToPath(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url))))),
+  new WebAssembly.Module(new Uint8Array(readFileSync(fileURLToPath(new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url))))),
   {},
 );
 const valueCoreAdapter = createValueCoreAdapter({ exports: coreInstance.exports, memory: coreInstance.exports.memory });
@@ -27,7 +27,7 @@ test.after(() => {
 
 // M1446: per-property golden parity between air-render/batch.mjs parseColor
 // and the bound value core kernel adapter (`value-core-adapter.mjs` parseColor
-// over crates/audit-core/dist-v5/audit_core.wasm). The retired JS canonical
+// over crates/audit-core/dist/audit_core.wasm). The retired JS canonical
 // parser is no longer imported: literal CSS Color 4 spec goldens below pin the
 // expected channels per family (hex/rgb/hsl/hwb/lab/oklch/color()/color-mix/
 // named), while the corpus loop proves the batch wrapper forwards every valid

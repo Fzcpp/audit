@@ -13,7 +13,7 @@ import { approx } from './helpers.mjs';
 // ADR-030/033: the JS duplicate value parser was retired; every value
 // evaluation below runs on the real Rust kernel through value-core-adapter.
 const WASM_BYTES = readFileSync(
-  new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url),
+  new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url),
 );
 const VALUE_CORE_EXPORTS = new WebAssembly.Instance(
   new WebAssembly.Module(new Uint8Array(WASM_BYTES)),

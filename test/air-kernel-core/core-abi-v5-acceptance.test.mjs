@@ -1,8 +1,8 @@
 // M418/M442/M456: core ABI v5 acceptance across core-loader,
 // capability-router, core-bootstrap and handoff-segments. Exercises the
-// committed crates/audit-core/dist-v5/audit_core.wasm (322 exports = 321
+// committed crates/audit-core/dist/audit_core.wasm (322 exports = 321
 // functions + memory, 0 globals, abi 5, caps 0x7ffffffe) and
-// the ABI 4/5 candidate selection; the default core artifact is dist-v5.
+// the ABI 4/5 candidate selection; the default core artifact is dist.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -49,12 +49,12 @@ import {
 import { AUDIT_CORE_V5_ADDITIVE_EXPORTS } from '../../src/platform/wx/wx-wasm-loader.mjs';
 
 const AUDIT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
-const DIST_V5 = path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist-v5', 'audit_core.wasm');
+const DIST_V5 = path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist', 'audit_core.wasm');
 
 const V5_BYTES = fs.readFileSync(DIST_V5);
 
 // M555: dist-v4 is deleted from the tree. Retired ABI 4 core behavior is
-// proven with an in-memory reduced copy of dist-v5 whose export section drops
+// proven with an in-memory reduced copy of dist whose export section drops
 // the 95 additive v5 slice names (205 remaining = 191 v4 base + 2 core ABI +
 // memory + __data_end + __heap_base), so core-loader reports the 95 missing
 // ABI 5 function exports.
@@ -145,7 +145,7 @@ test('M418/M442/M456/M518/M531/M545/M142 core-loader ABI v5 profile tables: 321 
   assert.equal(CORE_FUNCTION_EXPORTS_V5.length, 321);
   assert.equal(CORE_REQUIRED_EXPORTS_V5.length, 322);
   assert.equal(new Set(CORE_FUNCTION_EXPORTS_V5).size, 321, 'no duplicate v5 function names');
-  assert.equal(CORE_WASM_RELATIVE_PATH_V5, 'crates/audit-core/dist-v5/audit_core.wasm');
+  assert.equal(CORE_WASM_RELATIVE_PATH_V5, 'crates/audit-core/dist/audit_core.wasm');
   assert.equal(CORE_CAPABILITY_BITS_V5.KNOWN_MASK, 0x7ffffffe);
   assert.equal(profile.capabilityBits.KNOWN_MASK, 0x7ffffffe);
   for (const bit of [
@@ -184,7 +184,7 @@ test('M418/M442/M456/M518/M531/M545/M142 core-loader ABI v5 profile tables: 321 
   );
 });
 
-test('M418/M442/M456/M518 core-loader loads the committed dist-v5 (abi 5 / 0x7ffffffe); retired abi 4 fails closed', () => {
+test('M418/M442/M456/M518 core-loader loads the committed dist (abi 5 / 0x7ffffffe); retired abi 4 fails closed', () => {
   const v5 = loadCoreWasm({ wasmBytes: V5_BYTES, abi: 5 });
   assert.equal(v5.capabilities, 0x7ffffffe);
   assert.equal(v5.exports.air_core_abi_version(), 5);
@@ -257,7 +257,7 @@ test('M418/M442/M456/M518 capability-router ABI v5 profile: known mask 0x7ffffff
   assert.equal(described.anyNamespace, true);
 });
 
-test('M418/M442 core-bootstrap ABI v5: committed dist-v5 bootstraps all eight namespaces', () => {
+test('M418/M442 core-bootstrap ABI v5: committed dist bootstraps all eight namespaces', () => {
   assert.equal(CORE_BOOTSTRAP_ABI_PROFILES[5].abiVersion, 5);
   assert.equal(resolveBootstrapAbiProfile(5), CORE_BOOTSTRAP_ABI_PROFILES[5]);
   const core = loadCoreWasm({ wasmBytes: V5_BYTES, abi: 5 });

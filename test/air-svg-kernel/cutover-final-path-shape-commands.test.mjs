@@ -1,10 +1,10 @@
 /**
  * KT22 kernel-only verification: SVG kernel shape/path basic geometry
  * conversion exports on the committed unified core
- * `crates/audit-core/dist-v5/audit_core.wasm` (322 exports, ABI 5).
+ * `crates/audit-core/dist/audit_core.wasm` (322 exports, ABI 5).
  *
  * Exercises only Rust kernel / facade / adapter paths over the committed
- * dist-v5 wasm — no `values.mjs`, no `resolver.mjs`, no `StyleResolver`:
+ * dist wasm — no `values.mjs`, no `resolver.mjs`, no `StyleResolver`:
  *   - `air_svg_query_*` geometry helpers through `svg-query.mjs`
  *     `createSvgQueryKernelAdapter` (parseViewBox, parseSvgLengthAttr,
  *     parseCssLengthPx, intrinsicSizeOf, aspectRatioOf, cssWidthPxOf) and
@@ -70,7 +70,7 @@ import {
   INLINE_CORE_ADAPTER_ERROR,
 } from '../../src/air-vnode/inline-core-adapter.mjs';
 
-const CORE_WASM_URL = new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url);
+const CORE_WASM_URL = new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url);
 const coreBytes = new Uint8Array(readFileSync(CORE_WASM_URL));
 const coreModule = new WebAssembly.Module(coreBytes);
 const coreExports = new WebAssembly.Instance(coreModule, {}).exports;
@@ -163,15 +163,15 @@ const svgAdapter = createSvgCoreAdapter({
 });
 
 // ---------------------------------------------------------------------------
-// 1. Module/ABI surface of the committed dist-v5 core (kernel-only)
+// 1. Module/ABI surface of the committed dist core (kernel-only)
 // ---------------------------------------------------------------------------
 
 test('KT22 core surface: 322 exports, 0 imports, ABI 5, CAP_SVG, SVG/query/value/inline ABI 1', () => {
-  assert.equal(coreBytes.length, 2957985, 'committed dist-v5 wasm byte length');
+  assert.equal(coreBytes.length, 2957985, 'committed dist wasm byte length');
   assert.deepEqual(Array.from(coreBytes.slice(0, 8)), [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]);
   assert.deepEqual(WebAssembly.Module.imports(coreModule), [], 'wasm32 core must have 0 imports');
   const exportNames = WebAssembly.Module.exports(coreModule).map((entry) => entry.name);
-  assert.equal(exportNames.length, 322, 'dist-v5 core export count');
+  assert.equal(exportNames.length, 322, 'dist core export count');
   for (const required of [
     'air_core_abi_version',
     'air_core_capabilities',
@@ -187,11 +187,11 @@ test('KT22 core surface: 322 exports, 0 imports, ABI 5, CAP_SVG, SVG/query/value
     'air_style_value_parse_color',
     'air_style_value_parse_transition_shorthand',
   ]) {
-    assert.ok(exportNames.includes(required), `dist-v5 core must export ${required}`);
+    assert.ok(exportNames.includes(required), `dist core must export ${required}`);
   }
   assert.ok(exportNames.some((n) => n.startsWith('air_style_extras_')), 'M591 extras exports present in this wasm');
   assert.equal(coreExports.air_core_abi_version(), 5, 'unified core ABI 5');
-  assert.equal(coreExports.air_core_capabilities() >>> 0, 0x7ffffffe, 'dist-v5 capability mask');
+  assert.equal(coreExports.air_core_capabilities() >>> 0, 0x7ffffffe, 'dist capability mask');
   assert.equal((coreExports.air_core_capabilities() & SVG_CORE_CAP_SVG) >>> 0, SVG_CORE_CAP_SVG);
   assert.equal(coreExports.air_svg_abi_version(), 1);
   assert.equal(coreExports.air_svg_query_abi_version(), 1);

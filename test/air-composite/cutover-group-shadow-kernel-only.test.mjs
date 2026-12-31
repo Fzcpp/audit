@@ -1,6 +1,6 @@
 // Cutover group-layer CSS shadow outset parsing to the value-core kernel only.
 //
-// Loads the real crates/audit-core/dist-v5/audit_core.wasm instance, installs a
+// Loads the real crates/audit-core/dist/audit_core.wasm instance, installs a
 // spy on `air_style_value_parse_shadow_list` on an exports view derived from
 // `WebAssembly.Instance.exports` before `createValueCoreAdapter`, and binds via
 // `setValueCoreAdapterProvider` (prior providers restored in `finally`).
@@ -25,7 +25,7 @@ import {
   VALUE_CORE_ADAPTER_ERROR,
 } from '../../src/air-style/value-core-adapter.mjs';
 
-const WASM_URL = new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url);
+const WASM_URL = new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url);
 const GROUP_LAYER_URL = new URL('../../src/air-composite/group-layer.mjs', import.meta.url);
 const coreModule = new WebAssembly.Module(new Uint8Array(readFileSync(fileURLToPath(WASM_URL))));
 

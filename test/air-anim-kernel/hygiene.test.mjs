@@ -1,7 +1,7 @@
 /**
  * Hygiene / structural invariants for crates/audit-anim-kernel:
  * the `air_anim_*` namespace is served by the unified core
- * (`crates/audit-core/dist-v5/audit_core.wasm`; the standalone crate dist is
+ * (`crates/audit-core/dist/audit_core.wasm`; the standalone crate dist is
  * retired), crate manifest + docs present, source stays pure Rust with no
  * node imports, no font binaries, LF line endings.
  */
@@ -52,7 +52,7 @@ function walk(dir, out = []) {
 
 test('unified core serves the exact 12-function air_anim_* surface, 0 imports, size budget', () => {
   assert.equal(existsSync(STANDALONE_DIST), false, 'standalone crates/audit-anim-kernel/dist is retired');
-  assert.ok(existsSync(WASM_PATH), 'crates/audit-core/dist-v5/audit_core.wasm exists');
+  assert.ok(existsSync(WASM_PATH), 'crates/audit-core/dist/audit_core.wasm exists');
   const bytes = readFileSync(WASM_PATH);
   assert.ok(bytes.length <= 8 * 1024 * 1024, `wasm size ${bytes.length} within 8 MiB budget`);
   assert.ok(bytes.length > 1024);

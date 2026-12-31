@@ -1,5 +1,5 @@
 // M254/M606: layout kernel (air-layout/rust-layout.mjs) ABI v5 handoff producer
-// and consumer seam against the committed dist-v5 core.
+// and consumer seam against the committed dist core.
 //
 //   - abi-v5 core acceptance in the unified-core binding contract (layoutCore);
 //   - publishSegments()/segmentId(): 9 layout output segment kinds with exact
@@ -7,7 +7,7 @@
 //     new layout pass / dispose, fail-closed before a layout pass and on
 //     retired ABI 1-4 or capability-less cores;
 //   - layoutTree(..., { handoff }) consumes STYLE_ROWS / STYLE_UST1 handoff
-//     segments published by the dist-v5 style namespace with box parity to the
+//     segments published by the dist style namespace with box parity to the
 //     staged JS path (including gridTracks side tables), and fails closed
 //     atomically on invalid / kind-mismatched / len-mismatched / stale
 //     segments.
@@ -30,7 +30,7 @@ import { loadCoreWasm } from '../../src/air-kernel-core/core-loader.mjs';
 import { decodeSideTables, encodeTree } from '../../src/air-kernel-bridge/style-kernel-bridge.mjs';
 import { encodePrecompiledRules } from '../../tools/air-compiler/precompiled-rules.mjs';
 
-const CORE_V5_WASM_URL = new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url);
+const CORE_V5_WASM_URL = new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url);
 const LAYOUT_WASM_URL = CORE_V5_WASM_URL;
 
 const EMPTY_RULES = encodePrecompiledRules({ version: 1, rules: [] });
@@ -489,7 +489,7 @@ test('M254/M606 layout: handoff fails closed on retired ABI 1-4 cores, standalon
   engine5.dispose();
 });
 
-test('M376/M606 layout handoff: an injected ABI 5 core mock (caps 0x7ffffffe) exposes the same handoff surface as committed dist-v5', () => {
+test('M376/M606 layout handoff: an injected ABI 5 core mock (caps 0x7ffffffe) exposes the same handoff surface as committed dist', () => {
   const core = loadV5Core();
   const exportsObj = Object.create(core.exports);
   Object.defineProperty(exportsObj, 'air_core_abi_version', { value: () => 5 });

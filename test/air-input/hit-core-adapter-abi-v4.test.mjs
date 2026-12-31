@@ -1,7 +1,7 @@
 // Terminal ABI5 hit-core-adapter contract (ADR-033): hit-core-adapter binds
-// unified core ABI v5 (dist-v5, caps 0x7ffffffe) only. Historical ABI 1-4
+// unified core ABI v5 (dist, caps 0x7ffffffe) only. Historical ABI 1-4
 // versions and masks are rejected fail-closed via synthetic probe values
-// layered over the committed dist-v5 exports (never loading legacy artifacts).
+// layered over the committed dist exports (never loading legacy artifacts).
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -18,7 +18,7 @@ import {
   HIT_CORE_SUPPORTED_ABI_VERSIONS,
 } from '../../src/air-input/hit-core-adapter.mjs';
 
-const CORE_V5_PATH = new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url);
+const CORE_V5_PATH = new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url);
 const core5 = loadCoreWasm({ wasmBytes: readFileSync(CORE_V5_PATH), abi: 5 });
 
 function coreWithProbes(abi, caps, wrapperCaps = caps) {
@@ -45,7 +45,7 @@ test('hit-core-adapter contract is ABI5-only with caps 0x7ffffffe', () => {
   assert.deepEqual([...HIT_CORE_SUPPORTED_ABI_VERSIONS], [5]);
 });
 
-test('hit-core-adapter accepts real dist-v5 and ABI5 capability subsets through validate and adapter', () => {
+test('hit-core-adapter accepts real dist and ABI5 capability subsets through validate and adapter', () => {
   const realValidated = validateHitCore({ core: core5 });
   assert.equal(realValidated.abiVersion, 5);
   assert.equal(realValidated.capabilities, 0x7ffffffe);
@@ -101,7 +101,7 @@ test('hit-core-adapter rejects ABI 1-4 and non-ABI5 versions fail-closed via syn
     );
   }
 
-  // Synthetic non-ABI5 version probes over full dist-v5 export tables must also
+  // Synthetic non-ABI5 version probes over full dist export tables must also
   // fail at validate time (never reaching the wasm calls).
   const v4Exports = coreWithProbes(4, 0x7ffe).exports;
   assert.equal(v4Exports.air_hit_abi_version(), core5.exports.air_hit_abi_version());

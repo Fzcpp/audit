@@ -39,8 +39,8 @@ import {
 import * as gateModule from '../../tools/wx-package-gate/package-gate.mjs';
 
 const AUDIT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
-const CORE_DIST = path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist-v5', 'audit_core.wasm');
-const CORE_BR_DIST = path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist-v5', 'audit_core.wasm.br');
+const CORE_DIST = path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist', 'audit_core.wasm');
+const CORE_BR_DIST = path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist', 'audit_core.wasm.br');
 const CORE_DIST_EXPORT_COUNT = WebAssembly.Module.exports(new WebAssembly.Module(fs.readFileSync(CORE_DIST))).length;
 const MiB = 1024 * 1024;
 
@@ -210,7 +210,7 @@ test('M1460 manifest schema for old keys unchanged (additive fields only)', () =
   });
 });
 
-test('M326 explicit wasmSources must be the canonical core artifacts; missing core slots are filled from dist-v5', () => {
+test('M326 explicit wasmSources must be the canonical core artifacts; missing core slots are filled from dist', () => {
   withTempDir('m326-fill-', (tmp) => {
     const custom = path.join(tmp, 'custom.wasm');
     fs.writeFileSync(custom, Buffer.from([0, 0x61, 0x73, 0x6d, 1, 0, 0, 0]));
@@ -245,7 +245,7 @@ test('M326 explicit wasmSources must be the canonical core artifacts; missing co
     assert.equal(buildInfo.wasmFiles[0].logicalName, 'core');
     assert.equal(buildInfo.wasmFiles[0].auditWasm, true);
     assert.equal(buildInfo.wasmFiles[0].auditCore, true);
-    assert.equal(buildInfo.wasmFiles[1].packagePath, WX_BUILD_AUDIT_CORE_WASM_PATHS.coreBr, 'missing canonical br slot filled from dist-v5');
+    assert.equal(buildInfo.wasmFiles[1].packagePath, WX_BUILD_AUDIT_CORE_WASM_PATHS.coreBr, 'missing canonical br slot filled from dist');
     assert.equal(buildInfo.wasmFiles[1].logicalName, 'core-br');
     assert.equal(buildInfo.wasmFiles[1].auditWasm, true);
     assert.equal(buildInfo.wasmFiles[1].auditCore, true);

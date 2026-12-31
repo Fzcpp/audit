@@ -2,7 +2,7 @@
  * M124: core-vs-legacy arm configuration + unified-core artifact metadata
  * validation for the air-perf ABBA/hardware measurement tooling.
  *
- * The unified persistent core (`crates/audit-core/dist-v5/audit_core.wasm`,
+ * The unified persistent core (`crates/audit-core/dist/audit_core.wasm`,
  * ABI 5, ADR-030) is the "core" arm; the per-kernel legacy artifacts are the
  * "legacy" arm. This module pins that arm configuration (exactly
  * ['legacy', 'core'], A=legacy / B=core in that order) and validates the

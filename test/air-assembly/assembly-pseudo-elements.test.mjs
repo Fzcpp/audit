@@ -25,7 +25,7 @@ import {
 } from './helpers.mjs';
 
 const CORE_V5_BYTES = new Uint8Array(
-  fs.readFileSync(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url)),
+  fs.readFileSync(new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url)),
 );
 let coreModuleCache = null;
 function unifiedCore() {

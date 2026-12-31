@@ -1,7 +1,7 @@
 /**
  * KT09 (M62): kernel-only verification for CSS positioning — absolute, fixed,
  * and sticky — against the committed unified core
- * `crates/audit-core/dist-v5/audit_core.wasm` (ABI 5, 288 functions / 291
+ * `crates/audit-core/dist/audit_core.wasm` (ABI 5, 288 functions / 291
  * exports incl. memory, __data_end, __heap_base).
  *
  * Every geometry expectation below is computed from CSS spec semantics
@@ -45,7 +45,7 @@ import { createStyleKernelResolver } from '../../src/air-style/kernel-resolver.m
 import { parseSelectorList } from '../../src/air-style/selector.mjs';
 import { encodePrecompiledRules } from '../../tools/air-compiler/precompiled-rules.mjs';
 
-const WASM_URL = new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url);
+const WASM_URL = new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url);
 const VIEWPORT = Object.freeze({ width: 800, height: 600 });
 
 const WASM_BYTES = new Uint8Array(readFileSync(fileURLToPath(WASM_URL)));
@@ -1013,10 +1013,10 @@ test('KT09 T2b: fault-injected sticky-v1 set_scroll fails closed and missing sti
   }
 });
 
-test('KT09 T2c: hygiene — committed dist-v5 surface, test determinism, and source LF/no-retired-imports', () => {
+test('KT09 T2c: hygiene — committed dist surface, test determinism, and source LF/no-retired-imports', () => {
   // Export surface: 321 functions + memory = 322, zero globals, zero imports.
   const module = new WebAssembly.Module(WASM_BYTES);
-  assert.equal(WebAssembly.Module.imports(module).length, 0, 'dist-v5 has 0 imports');
+  assert.equal(WebAssembly.Module.imports(module).length, 0, 'dist has 0 imports');
   const names = WebAssembly.Module.exports(module).map((entry) => entry.name);
   assert.equal(names.length, 322, '322 total exports');
   assert.equal(names.filter((n) => n !== 'memory').length, 321, '321 functions');
@@ -1024,7 +1024,7 @@ test('KT09 T2c: hygiene — committed dist-v5 surface, test determinism, and sou
   assert.ok(names.includes('air_layout_sticky_set_scroll'));
   assert.ok(names.includes('air_layout_sticky_disp_ptr'));
   assert.ok(names.includes('air_layout_sticky_ptr'));
-  assert.ok(names.some((n) => n.startsWith('air_style_extras_')), 'M591 extras exports present in committed dist-v5');
+  assert.ok(names.some((n) => n.startsWith('air_style_extras_')), 'M591 extras exports present in committed dist');
   assert.equal(CORE.exports.air_core_abi_version(), 5);
   assert.equal(CORE.exports.air_core_capabilities(), 0x7ffffffe);
   assert.equal(CORE.exports.air_layout_abi_version(), 2);

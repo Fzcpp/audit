@@ -35,7 +35,7 @@ test('M171 createAssemblyFontEngine wires shaperExports through the canonical fo
     assert.ok(engine.shaper instanceof AirFontShaper);
     assert.equal(isFontCoreAdapter(engine.shaper.adapter), true, 'shaper is backed by the canonical adapter');
     // The retired standalone audit_font_shaper.wasm is gone; the shaper fixture
-    // is the committed dist-v5 unified core, which advertises ABI 5 and the full
+    // is the committed dist unified core, which advertises ABI 5 and the full
     // capability mask, so the canonical adapter binds it in unified-core mode.
     assert.equal(engine.shaper.adapter.mode, 'unified-core');
     assert.equal(engine.shaper.adapter.coreAbiVersion, FONT_CORE_ABI_VERSION);

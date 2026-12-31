@@ -4,7 +4,7 @@ import {
   setDefaultLayoutWasmSource,
 } from '../../src/air-layout/rust-layout.mjs';
 
-setDefaultLayoutWasmSource(new Uint8Array(fs.readFileSync(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url))));
+setDefaultLayoutWasmSource(new Uint8Array(fs.readFileSync(new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url))));
 
 const defaultLayoutEngine = createRustLayout();
 export function layoutTree(root, options) {

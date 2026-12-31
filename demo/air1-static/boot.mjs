@@ -3,8 +3,8 @@
  *
  * Mounts the merged AIR1 runtime assembly over `air-platform` `createBrowserHost(env)` via
  * `browserBootstrapAir1`. The boot loads the unified persistent core
- * `crates/audit-core/dist-v5/audit_core.wasm` (ABI 5, with its `.wasm.br` twin
- * `crates/audit-core/dist-v5/audit_core.wasm.br` fallback through the web-boot wasm loader),
+ * `crates/audit-core/dist/audit_core.wasm` (ABI 5, with its `.wasm.br` twin
+ * `crates/audit-core/dist/audit_core.wasm.br` fallback through the web-boot wasm loader),
  * validates it with `loadCoreWasmAsync`, and forwards the single shared instance handle as
  * `unifiedCore` so layout, style, render-plan and font `fs_*` shaping all run on the same
  * instance/linear memory. Runtime CSS is supplied as precompiled APR1 bytes
@@ -57,10 +57,10 @@ export const AIR_DEMO_COLORS = Object.freeze({
   textColor: [0xf8, 0xf9, 0xfa, 255],
 });
 
-export const CORE_WASM_RELATIVE_PATH = 'crates/audit-core/dist-v5/audit_core.wasm';
-export const CORE_WASM_BR_RELATIVE_PATH = 'crates/audit-core/dist-v5/audit_core.wasm.br';
-export const DEFAULT_CORE_URL = new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url).href;
-export const DEFAULT_CORE_BR_URL = new URL('../../crates/audit-core/dist-v5/audit_core.wasm.br', import.meta.url).href;
+export const CORE_WASM_RELATIVE_PATH = 'crates/audit-core/dist/audit_core.wasm';
+export const CORE_WASM_BR_RELATIVE_PATH = 'crates/audit-core/dist/audit_core.wasm.br';
+export const DEFAULT_CORE_URL = new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url).href;
+export const DEFAULT_CORE_BR_URL = new URL('../../crates/audit-core/dist/audit_core.wasm.br', import.meta.url).href;
 
 export const DEFAULT_FONT_MANIFEST_URL = '/__fonts/manifest.json';
 

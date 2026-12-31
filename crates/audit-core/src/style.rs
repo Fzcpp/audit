@@ -14,7 +14,7 @@
 //! `air_style_clip_parse_box_kind` is gated on its own probe-only feature
 //! `clip-parse-box-probe` (implies `clip-geometry-box`), which the core does
 //! NOT enable: the probe symbol is not compiled into the unified core, so the
-//! linked dist-v5 artifact drops it cleanly while the standalone
+//! linked dist artifact drops it cleanly while the standalone
 //! `dist-clip-geometry-box` profile (built with `--features
 //! clip-parse-box-probe`) keeps its original 21 exports.
 //!

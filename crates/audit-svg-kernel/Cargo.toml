@@ -9,7 +9,7 @@ description = "Audit SVG kernel (core ABI v2 Phase 6, air_svg_* namespace): SVG1
 
 [lib]
 name = "audit_svg_kernel"
-# rlib-only: linked into the unified audit-core wasm (crates/audit-core/dist-v5)
+# rlib-only: linked into the unified audit-core wasm (crates/audit-core/dist)
 # with the air_svg_* namespace.
 crate-type = ["rlib"]
 

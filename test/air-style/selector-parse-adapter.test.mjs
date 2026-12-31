@@ -4,13 +4,13 @@
  * M392 added the default-off `selector-parse` Cargo feature to
  * `crates/audit-style-kernel` (8 `air_style_selector_*` exports). The
  * standalone `dist-selector` artifact is retired (ADR-033): the unified core
- * `crates/audit-core/dist-v5/audit_core.wasm` carries the 8 exports natively.
+ * `crates/audit-core/dist/audit_core.wasm` carries the 8 exports natively.
  * This suite covers the JS adapter wiring:
  *   - feature detection: `hasSelectorKernelExports` / `createSelectorParser`
  *     pick the kernel parser only when all 8 exports are present; the JS
  *     oracle `parseSelectorList` is the `createSelectorParser` fallback when
  *     the selector surface is absent, while the committed ABI 5 core
- *     (`dist-v5`) natively carries the 8 exports and selects the kernel parser;
+ *     (`dist`) natively carries the 8 exports and selects the kernel parser;
  *   - parity: kernel AST (style + query dialects), error message + UTF-16
  *     position parity vs the JS oracles, deterministic CSP1 program bytes,
  *     limits, malformed program rejection and fail-closed ABI checks;
@@ -234,21 +234,21 @@ test('M402 contract: selector kernel constants align with the 8-export ABI surfa
   assert.deepEqual([...STYLE_CORE_SELECTOR_FUNCTION_EXPORTS], [...SELECTOR_KERNEL_FUNCTION_EXPORTS]);
 });
 
-test('M402/M606 dist surface: the unified core dist-v5 exposes the 8 selector exports; non-selector dists and stripped mocks do not', () => {
+test('M402/M606 dist surface: the unified core dist exposes the 8 selector exports; non-selector dists and stripped mocks do not', () => {
   const mod = new WebAssembly.Module(new Uint8Array(readFileSync(CORE_V5_WASM_PATH)));
-  assert.deepEqual(WebAssembly.Module.imports(mod), [], 'dist-v5 must have 0 imports');
+  assert.deepEqual(WebAssembly.Module.imports(mod), [], 'dist must have 0 imports');
   const names = WebAssembly.Module.exports(mod).map((entry) => entry.name);
   for (const name of SELECTOR_KERNEL_FUNCTION_EXPORTS) {
-    assert.ok(names.includes(name), `dist-v5 must export ${name}`);
+    assert.ok(names.includes(name), `dist must export ${name}`);
   }
   assert.equal(coreV5.exports.air_style_selector_abi_version(), SELECTOR_KERNEL_ABI_VERSION);
   assert.equal(hasSelectorKernelExports(coreV5.exports), true);
 
-  // Committed ABI 5 unified core (dist-v5) carries the selector surface natively.
+  // Committed ABI 5 unified core (dist) carries the selector surface natively.
   assert.equal(coreV5.exports.air_core_abi_version(), 5);
   assert.equal(coreV5.exports.air_core_capabilities(), 0x7ffffffe);
   for (const name of SELECTOR_KERNEL_FUNCTION_EXPORTS) {
-    assert.equal(typeof coreV5.exports[name], 'function', `dist-v5 must export ${name}`);
+    assert.equal(typeof coreV5.exports[name], 'function', `dist must export ${name}`);
   }
   assert.equal(hasSelectorKernelExports(coreV5.exports), true);
   assert.equal(Object.keys(coreNoSelector).some((name) => name.startsWith('air_style_selector_')), false);
@@ -951,7 +951,7 @@ test('M402/M499/M606 style-core-adapter: unified core without selector exports f
   );
   assert.equal(adapter.dispose(), true);
 
-  // Committed ABI 5 dist-v5 natively carries the selector surface: kernel parser.
+  // Committed ABI 5 dist natively carries the selector surface: kernel parser.
   const coreAdapter = createStyleCoreAdapter({ exports: coreV5.exports, memory: coreV5.memory });
   assert.equal(coreAdapter.mode, 'unified-core');
   assert.equal(coreAdapter.coreAbiVersion, 5);

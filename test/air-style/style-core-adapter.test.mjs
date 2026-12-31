@@ -2146,8 +2146,8 @@ test('M130 report/fallback helper and dispose wiring', () => {
   assert.equal(forceAdapter.dispose(), true);
 });
 
-test('M471 style-core-adapter accepts the committed dist-v5 (abi 5 / caps 0x7ffffffe)', () => {
-  const bytes = readFileSync(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url));
+test('M471 style-core-adapter accepts the committed dist (abi 5 / caps 0x7ffffffe)', () => {
+  const bytes = readFileSync(new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url));
   const instance = new WebAssembly.Instance(new WebAssembly.Module(new Uint8Array(bytes)));
   const adapter = createStyleCoreAdapter({ exports: instance.exports, memory: instance.exports.memory });
   try {

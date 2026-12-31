@@ -8,10 +8,10 @@ import { loadCoreWasm } from '../../src/air-kernel-core/core-loader.mjs';
 const HERE = dirname(fileURLToPath(import.meta.url));
 let cachedHitCore = null;
 
-/** Shared unified core handle (ABI v5, CAP_HIT_TEST) loaded from dist-v5. */
+/** Shared unified core handle (ABI v5, CAP_HIT_TEST) loaded from dist. */
 export function getHitCore() {
   if (cachedHitCore) return cachedHitCore;
-  const bytes = readFileSync(join(HERE, '..', '..', 'crates', 'audit-core', 'dist-v5', 'audit_core.wasm'));
+  const bytes = readFileSync(join(HERE, '..', '..', 'crates', 'audit-core', 'dist', 'audit_core.wasm'));
   cachedHitCore = loadCoreWasm({ bytes, abi: 5 });
   return cachedHitCore;
 }

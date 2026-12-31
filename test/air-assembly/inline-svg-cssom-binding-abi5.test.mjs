@@ -36,7 +36,7 @@ import {
   normalizeSvgOptions,
 } from '../../src/air-assembly/svg-resources.mjs';
 
-const WASM_URL = new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url);
+const WASM_URL = new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url);
 const wasmBytes = new Uint8Array(fs.readFileSync(WASM_URL));
 const wasmInstance = new WebAssembly.Instance(new WebAssembly.Module(wasmBytes), {});
 const wasmExports = wasmInstance.exports;

@@ -2,7 +2,7 @@
 // Prefer importing this module (or ./core-gate.mjs) from other tools/tests
 // over shelling out to check-core.mjs.
 //
-// M483 S5-7a: ABI 5 (dist-v5) is the only gate profile; the ABI 1-4 export
+// M483 S5-7a: ABI 5 (dist) is the only gate profile; the ABI 1-4 export
 // tables and per-ABI gate profiles are retired.
 
 export {

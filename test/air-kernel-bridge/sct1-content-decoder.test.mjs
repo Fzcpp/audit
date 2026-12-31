@@ -5,7 +5,7 @@
  * synthetic valid/malformed tables (header/pool/rows/UTF-8/nibble codes), the
  * optional `air_style_content_*` export inspection and
  * `readStyleKernelContentTable` pointer/length/count checks with synthetic
- * export wrappers around the committed unified core `dist-v5` style surface,
+ * export wrappers around the committed unified core `dist` style surface,
  * and the real unified core content-info parity against the JS resolver
  * element `contentInfo` rows.
  */
@@ -39,7 +39,7 @@ import {
 import { doc, el, textNode } from '../air-style/helpers.mjs';
 
 const CORE_WASM_PATH = fileURLToPath(
-  new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url),
+  new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url),
 );
 const VIEWPORT = Object.freeze({ width: 1000, height: 800 });
 

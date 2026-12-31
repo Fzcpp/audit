@@ -25,7 +25,7 @@ import { el, doc } from './helpers.mjs';
 // parser; expected values are hand-derived CSS Text 3 §5.2 literals.
 const VALUE_CORE_EXPORTS = new WebAssembly.Instance(
   new WebAssembly.Module(new Uint8Array(readFileSync(
-    new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url),
+    new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url),
   ))),
   {},
 ).exports;

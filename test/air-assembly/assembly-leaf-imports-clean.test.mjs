@@ -10,7 +10,7 @@
 // 2. Leaf behavior on real code: matchesMedia evaluates media queries against
 //    viewports; getStyleRecordV2Interner returns the live string->id interner
 //    attached to a side-tables container.
-// 3. Real dist-v5 unified core (ABI 5): createAir1RuntimeAssembly constructs
+// 3. Real dist unified core (ABI 5): createAir1RuntimeAssembly constructs
 //    with bound inline/value adapters, resolves @media rules through the style
 //    kernel, renders, and seeds the kernel side-table interner through
 //    getStyleRecordV2Interner (font-family pool -> id 1).
@@ -50,7 +50,7 @@ import { STYLE_V2_WORD } from '../../src/air-contracts/style-record-v2.mjs';
 import { createFakePlatform, createMockGL2 } from './helpers.mjs';
 
 const ASSEMBLY_SOURCE_URL = new URL('../../src/air-assembly/assembly.mjs', import.meta.url);
-const DIST_V5_URL = new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url);
+const DIST_V5_URL = new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url);
 const VIEWPORT = { width: 300, height: 200, dpr: 1 };
 const FONT_FAMILY_LIST = '"Test Family", sans-serif';
 
@@ -228,19 +228,19 @@ test('ASMLEAF leaf matchesMedia and getStyleRecordV2Interner behave for real', (
 });
 
 // ---------------------------------------------------------------------------
-// 3. Real dist-v5 assembly: construction, media style resolution, interner seed
+// 3. Real dist assembly: construction, media style resolution, interner seed
 // ---------------------------------------------------------------------------
 
-test('ASMLEAF real dist-v5 assembly constructs, resolves media styles, and seeds the side-table interner', async () => {
+test('ASMLEAF real dist assembly constructs, resolves media styles, and seeds the side-table interner', async () => {
   const core = distV5Core();
   assert.equal(typeof core.exports.air_core_abi_version, 'function');
-  assert.equal(core.exports.air_core_abi_version() >>> 0, 5, 'committed dist-v5 core reports ABI 5');
+  assert.equal(core.exports.air_core_abi_version() >>> 0, 5, 'committed dist core reports ABI 5');
 
   const wasmExports = loadWasmExports();
   const inlineBinding = { exports: wasmExports, memory: wasmExports.memory };
   const valueBinding = { exports: wasmExports, memory: wasmExports.memory };
-  assert.ok(createInlineCoreAdapter(inlineBinding), 'inline adapter binds the dist-v5 exports');
-  assert.ok(createValueCoreAdapter(valueBinding), 'value adapter binds the dist-v5 exports');
+  assert.ok(createInlineCoreAdapter(inlineBinding), 'inline adapter binds the dist exports');
+  assert.ok(createValueCoreAdapter(valueBinding), 'value adapter binds the dist exports');
 
   for (const [viewport, expectedWidth] of [
     [{ width: 300, height: 200, dpr: 1 }, 120],
@@ -359,5 +359,5 @@ test('ASMLEAF explicit inlineCore: null and valueCore: null keep the unbound fai
   }
   assert.equal(getInlineCoreAdapterProvider(), inlineSentinel, 'sentinel inline provider restored after dispose');
   assert.equal(getValueCoreAdapterProvider(), valueSentinel, 'sentinel value provider restored after dispose');
-  assert.equal(core.exports.air_core_abi_version() >>> 0, 5, 'shared dist-v5 core stays usable');
+  assert.equal(core.exports.air_core_abi_version() >>> 0, 5, 'shared dist core stays usable');
 });

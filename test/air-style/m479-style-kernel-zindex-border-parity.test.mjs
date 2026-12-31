@@ -22,7 +22,7 @@ import {
 } from '../../src/air-contracts/style-record-v2.mjs';
 import { doc, el } from './helpers.mjs';
 
-const WASM_PATH = fileURLToPath(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url));
+const WASM_PATH = fileURLToPath(new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url));
 const VIEWPORT = Object.freeze({ width: 1000, height: 800 });
 const f32Bits = (value) => new Uint32Array(new Float32Array([value]).buffer)[0];
 

@@ -1,7 +1,7 @@
 /**
  * M64 KT11: kernel-only verification for inline-block vertical-align baseline
  * geometry with font metrics, run against the committed
- * `crates/audit-core/dist-v5/audit_core.wasm` (291 exports; no `air_style_extras_*`
+ * `crates/audit-core/dist/audit_core.wasm` (291 exports; no `air_style_extras_*`
  * exports exist on this core).
  *
  * Paths exercised (no JS style resolver or values oracle imports):
@@ -64,7 +64,7 @@ import { parseSelectorList } from '../../src/air-style/selector.mjs';
 import { encodePrecompiledRules } from '../../tools/air-compiler/precompiled-rules.mjs';
 import { SEGMENT_KIND, createCoreHandoffBinding } from '../../src/air-kernel-core/handoff-segments.mjs';
 
-const WASM_URL = new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url);
+const WASM_URL = new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url);
 const WASM_BYTES = new Uint8Array(readFileSync(fileURLToPath(WASM_URL)));
 const VIEWPORT = Object.freeze({ width: 800, height: 600 });
 const EPS = 1e-4;
@@ -320,12 +320,12 @@ function geometrySummary(result) {
 }
 
 // ---------------------------------------------------------------------------
-// 1. Committed dist-v5 core surface and layout binding
+// 1. Committed dist core surface and layout binding
 // ---------------------------------------------------------------------------
-test('KT11 core: committed dist-v5 surface (322 exports, ABI 5/2/1, caps 0x7ffffffe, extras present)', () => {
+test('KT11 core: committed dist surface (322 exports, ABI 5/2/1, caps 0x7ffffffe, extras present)', () => {
   const core = freshCore();
   const api = core.exports;
-  assert.equal(Object.keys(api).length, 322, 'committed dist-v5 export count (321 functions + memory)');
+  assert.equal(Object.keys(api).length, 322, 'committed dist export count (321 functions + memory)');
   assert.equal(api.air_core_abi_version(), 5, 'air_core ABI');
   assert.equal(api.air_layout_abi_version(), 2, 'air_layout ABI');
   assert.equal(api.air_style_abi_version(), 1, 'air_style ABI');

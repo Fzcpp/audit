@@ -2,7 +2,7 @@
  * M514: Rust style-kernel CSS `clip-path` <geometry-box> parsing slice tests.
  *
  * Reads the committed unified core
- * (`crates/audit-core/dist-v5/audit_core.wasm`, ABI 5), which links the style
+ * (`crates/audit-core/dist/audit_core.wasm`, ABI 5), which links the style
  * `clip-geometry-box` feature (the refbox map exports; the standalone
  * `clip-parse-box-probe` test probe is NOT compiled into the core per M545),
  * and verifies:
@@ -35,7 +35,7 @@ import { doc, el } from '../air-style/helpers.mjs';
 import { encodeTree } from './tree-encode.mjs';
 
 const CORE_WASM_PATH = fileURLToPath(
-  new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url),
+  new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url),
 );
 
 const CLIP_EXPORTS = [
@@ -153,20 +153,20 @@ function mapToPairs(map) {
 // 1. Artifact surface
 // ---------------------------------------------------------------------------
 
-test('M514 unified core dist-v5: 0 imports, clip refbox map exports linked, probe absent, style ABI 1', () => {
+test('M514 unified core dist: 0 imports, clip refbox map exports linked, probe absent, style ABI 1', () => {
   assert.deepEqual(
     WebAssembly.Module.imports(coreProfile.module),
     [],
-    'unified core dist-v5 must have 0 imports',
+    'unified core dist must have 0 imports',
   );
   const names = WebAssembly.Module.exports(coreProfile.module).map((entry) => entry.name);
   for (const name of CLIP_EXPORTS) {
-    assert.ok(names.includes(name), `dist-v5 must export ${name}`);
+    assert.ok(names.includes(name), `dist must export ${name}`);
   }
   assert.equal(
     names.includes(PROBE_EXPORT),
     false,
-    'dist-v5 must not export the clip-parse-box-probe test probe (M545)',
+    'dist must not export the clip-parse-box-probe test probe (M545)',
   );
   assert.equal(ex.air_style_abi_version(), 1, 'style kernel ABI version stays 1');
 });

@@ -18,7 +18,7 @@
  *      offline compiler rejects (pseudo-elements such as `::before`/`::after`
  *      are explicitly unsupported by selector-compile; some nested forms) fall
  *      back to `parseResolverSelectorList` (rule-adapter.mjs), which REQUIRES
- *      the Rust selector-parse kernel (`crates/audit-core/dist-v5/audit_core.wasm`,
+ *      the Rust selector-parse kernel (`crates/audit-core/dist/audit_core.wasm`,
  *      ABI 1, CSP1 decoded by `src/air-style/selector.mjs`): runtime-valid
  *      branches keep the same selector AST shape as the parsed rule records and
  *      the resolver still receives a materialized AST (no selector string

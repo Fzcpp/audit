@@ -6,7 +6,7 @@
 // (INVALID_STYLE_ROWS) and a kernel-mode frame with the default transition
 // registry active threw HOST_SAMPLER_KERNEL. Pins:
 //   - the unified core anim kernel accepts rev3 rows through the adapter
-//     contract (core probe wrapping the real dist-v5 wasm) and preserves word
+//     contract (core probe wrapping the real dist wasm) and preserves word
 //     0 / word 126 bit 20 in sampled rows;
 //   - default transition sampling runs frames on a rev3 row (baseline ->
 //     start -> mid -> settle) with the transition clock active;
@@ -34,9 +34,9 @@ import {
 } from '../../src/air-contracts/style-record-v2.mjs';
 
 // The anim kernel namespace is part of the committed unified core
-// `crates/audit-core/dist-v5/audit_core.wasm` (Core ABI 5, caps 0x7ffffffe).
+// `crates/audit-core/dist/audit_core.wasm` (Core ABI 5, caps 0x7ffffffe).
 const CORE_WASM = new Uint8Array(
-  readFileSync(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url)),
+  readFileSync(new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url)),
 );
 
 const VALUE_CORE_EXPORTS = new WebAssembly.Instance(new WebAssembly.Module(CORE_WASM), {}).exports;

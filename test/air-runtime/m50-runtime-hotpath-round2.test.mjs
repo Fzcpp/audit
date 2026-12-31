@@ -4,7 +4,7 @@
 // isolation, per-frame counters). Pure Node; helpers are self-contained here.
 //
 // Kernel-only runtime: the fixture binds the committed unified core
-// `crates/audit-core/dist-v5/audit_core.wasm` (ABI 5) as `renderPlanCore` and
+// `crates/audit-core/dist/audit_core.wasm` (ABI 5) as `renderPlanCore` and
 // supplies 128-word StyleRecord v2 rows through the resolver.
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -17,7 +17,7 @@ import { createDiagnosticsCollector } from '../../src/air-runtime/diagnostics.mj
 import { createAirRuntime } from '../../src/air-runtime/runtime.mjs';
 
 const CORE_WASM = new Uint8Array(readFileSync(
-  new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url),
+  new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url),
 ));
 const CORE_INSTANCE = new WebAssembly.Instance(new WebAssembly.Module(CORE_WASM), {});
 const CORE_BINDING = { exports: CORE_INSTANCE.exports, memory: CORE_INSTANCE.exports.memory };

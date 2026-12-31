@@ -21,7 +21,7 @@ const LENGTH_EXPORT = 'air_style_value_parse_length';
 const FONT_STYLE_EXPORT = 'air_style_value_parse_font_style';
 
 const wasmBytes = fs.readFileSync(
-  new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url),
+  new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url),
 );
 const wasmModule = new WebAssembly.Module(wasmBytes);
 const realExports = new WebAssembly.Instance(wasmModule, {}).exports;
@@ -230,7 +230,7 @@ function assertThrowsStatus11(run) {
   });
 }
 
-test('M552 layout-options binds to committed unified dist-v5 with parseLength and parseFontStyle exports', () => {
+test('M552 layout-options binds to committed unified dist with parseLength and parseFontStyle exports', () => {
   assert.equal(typeof realExports.air_style_value_abi_version, 'function');
   assert.equal(typeof realExports[LENGTH_EXPORT], 'function');
   assert.equal(typeof realExports[FONT_STYLE_EXPORT], 'function');

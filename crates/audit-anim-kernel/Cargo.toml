@@ -10,7 +10,7 @@ description = "Audit animation/transition sampling kernel (core ABI v2 Phase 6/4
 [lib]
 name = "audit_anim_kernel"
 # rlib-only: linked into the unified audit-core wasm
-# (crates/audit-core/dist-v5); leaf crates never build a standalone cdylib.
+# (crates/audit-core/dist); leaf crates never build a standalone cdylib.
 crate-type = ["rlib"]
 
 [features]

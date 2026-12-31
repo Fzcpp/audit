@@ -3,7 +3,7 @@
  * decoding, feature probe / fail-closed behavior, overrideMask-driven discrete
  * overrides, and transition-registry counters/tracks mapping.
  *
- * The committed dist-v5 unified core (the only accepted core artifact since
+ * The committed dist unified core (the only accepted core artifact since
  * S5-7a / M483) enables the `anim-v2` Cargo feature (M307), so the probe
  * reports `{ supported: true, status: 3 }` and the live core exercises the
  * anim-v2 paths. Unavailable-path coverage (probe status 2, INVALID_FLAGS
@@ -16,7 +16,7 @@
  *
  * Core ABI / capability pins are read from the live production constants
  * (core-loader.mjs, capability-router.mjs, anim-kernel-adapter.mjs) instead
- * of hardcoded dist-v5 export counts or masks.
+ * of hardcoded dist export counts or masks.
  */
 
 import test from 'node:test';
@@ -68,7 +68,7 @@ import { encodeUst1 } from '../../src/air-contracts/ust1-codec.mjs';
 import { createSideTables } from '../../src/air-contracts/style-side-tables-core.mjs';
 
 const CORE_V5_WASM_PATH = fileURLToPath(
-  new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url),
+  new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url),
 );
 
 let cachedV5 = null;
@@ -606,7 +606,7 @@ function createFakeAnimV1Core(baseCore) {
 // Feature probe and anim-v2-unavailable fail-closed fallback
 // ---------------------------------------------------------------------------
 
-test('probe: committed dist-v5 core accepts anim-v2 flag 8 (probe status 3)', () => {
+test('probe: committed dist core accepts anim-v2 flag 8 (probe status 3)', () => {
   assert.equal(ANIM_KERNEL_ANIM_V2_PROBE_FLAGS, 8);
   assert.equal(ANIM_KERNEL_SAMPLE_FLAGS_BASE, 3);
   assert.equal(ANIM_KERNEL_SAMPLE_FLAGS_ANIM_V2, 0xf);
@@ -618,7 +618,7 @@ test('probe: committed dist-v5 core accepts anim-v2 flag 8 (probe status 3)', ()
   assert.equal(CORE_CAPABILITY_BITS_V5.KNOWN_MASK, CORE_KNOWN_MASK_V5);
   assert.equal(CORE_FUNCTION_EXPORT_COUNT_V5, CORE_FUNCTION_EXPORTS_V5.length);
   for (const name of ANIM_KERNEL_REQUIRED_EXPORTS) {
-    assert.equal(typeof v5.exports[name], 'function', `committed dist-v5 exposes anim export ${name}`);
+    assert.equal(typeof v5.exports[name], 'function', `committed dist exposes anim export ${name}`);
   }
   for (const [label, core] of [['v5', v5]]) {
     const probe = probeAnimV2Support({ core });
@@ -1714,8 +1714,8 @@ test('M376/M484 anim-kernel-adapter binds core ABI v5 only with the live known c
   );
 });
 
-test('M471 anim-kernel-adapter accepts the committed dist-v5 (abi 5 / live known caps)', () => {
-  const bytes = readFileSync(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url));
+test('M471 anim-kernel-adapter accepts the committed dist (abi 5 / live known caps)', () => {
+  const bytes = readFileSync(new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url));
   const instance = new WebAssembly.Instance(new WebAssembly.Module(new Uint8Array(bytes)));
   const core = {
     exports: instance.exports,

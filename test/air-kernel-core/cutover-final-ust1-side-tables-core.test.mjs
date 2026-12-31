@@ -1,7 +1,7 @@
 /**
  * KT15/M68 kernel-only verification: UST1 side-table binary round-trip and
  * style-side-tables-core accessors on the committed ABI 5 unified core
- * (`crates/audit-core/dist-v5/audit_core.wasm`, 322 exports / 321 functions,
+ * (`crates/audit-core/dist/audit_core.wasm`, 322 exports / 321 functions,
  * caps 0x7ffffffe).
  *
  * Every expectation below is computed from CSS / wire-spec semantics and
@@ -117,7 +117,7 @@ import {
 import { parseSelectorList } from '../../src/air-style/selector.mjs';
 import { encodePrecompiledRules } from '../../tools/air-compiler/precompiled-rules.mjs';
 
-const CORE_V5_WASM_URL = new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url);
+const CORE_V5_WASM_URL = new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url);
 const CORE_BYTES = readFileSync(CORE_V5_WASM_URL);
 
 const CORE_ABI_VERSION = 5;
@@ -273,7 +273,7 @@ const GRID_TREE_BYTES = encodeTree(gridTree(), { viewport: VIEWPORT });
 
 function instantiateCore() {
   const module = new WebAssembly.Module(CORE_BYTES);
-  assert.equal(WebAssembly.Module.imports(module).length, 0, 'dist-v5 must have zero imports');
+  assert.equal(WebAssembly.Module.imports(module).length, 0, 'dist must have zero imports');
   const instance = new WebAssembly.Instance(module, {});
   assert.equal(instance.exports.air_core_abi_version(), CORE_ABI_VERSION);
   return instance.exports;
@@ -346,7 +346,7 @@ function resolveCorpus(exports) {
 // T1: substantive positive cases (UST1 binary round-trip + core accessors)
 // ---------------------------------------------------------------------------
 
-test('KT15/M68 T1.1 dist-v5 core surface and unified-core style adapter binding', () => {
+test('KT15/M68 T1.1 dist core surface and unified-core style adapter binding', () => {
   const moduleExports = WebAssembly.Module.exports(new WebAssembly.Module(CORE_BYTES));
   const allNames = moduleExports.map((entry) => entry.name);
   const fnNames = moduleExports.filter((entry) => entry.kind === 'function').map((entry) => entry.name);
@@ -373,7 +373,7 @@ test('KT15/M68 T1.1 dist-v5 core surface and unified-core style adapter binding'
     'air_style_side_bytes_len',
     'air_style_side_row_count',
   ]) {
-    assert.equal(typeof ex[name], 'function', `dist-v5 must export ${name}`);
+    assert.equal(typeof ex[name], 'function', `dist must export ${name}`);
   }
 
   const { adapter, out } = resolveCorpus(ex);

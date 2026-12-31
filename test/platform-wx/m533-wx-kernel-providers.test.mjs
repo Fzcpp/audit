@@ -1,11 +1,11 @@
 /**
  * M533 wx kernel providers: `createWxAirBoot` wires the validated unified core
- * (committed dist-v5 `audit_core.wasm`) into the document query/hit core
+ * (committed dist `audit_core.wasm`) into the document query/hit core
  * providers and the module-level SVG core adapter (mirroring air-web-boot
  * boot.mjs), and `dispose` detaches all three only while this boot owns them.
  *
  * Pure Node (L1-static-host-shim): minimal mock wx host + mock WebGL2 + baked
- * FontAsset/APR1 rules + injected committed dist-v5 core exports; no WeChat
+ * FontAsset/APR1 rules + injected committed dist core exports; no WeChat
  * runtime needed.
  */
 import test from 'node:test';
@@ -23,8 +23,8 @@ import { bakeCssTextsToPrecompiledTable } from '../../tools/air-compiler/bake-ru
 
 const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
 const AUDIT_ROOT = path.resolve(TEST_DIR, '..', '..');
-const CORE_V5_PATH = path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist-v5', 'audit_core.wasm');
-const FONT_SHAPER_WASM_PATH = path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist-v5', 'audit_core.wasm');
+const CORE_V5_PATH = path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist', 'audit_core.wasm');
+const FONT_SHAPER_WASM_PATH = path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist', 'audit_core.wasm');
 
 const CORE_V5_BYTES = new Uint8Array(fs.readFileSync(CORE_V5_PATH));
 const FONT_SHAPER_BYTES = new Uint8Array(fs.readFileSync(FONT_SHAPER_WASM_PATH));
@@ -85,7 +85,7 @@ function createMockWx() {
   return { wx, gl, screenCanvas };
 }
 
-/** Fresh dist-v5 instance per boot (shared memory per instance) + query spies. */
+/** Fresh dist instance per boot (shared memory per instance) + query spies. */
 async function instantiateCoreV5WithSpies() {
   const instance = await WebAssembly.instantiate(CORE_V5_BYTES, {});
   const real = instance.instance.exports;
@@ -137,7 +137,7 @@ test('M533 wx boot: wires document query/hit core providers and the SVG core ada
     assert.strictEqual(boot.doc._hitCoreProvider(), handleA, 'hit provider shares the same core handle');
 
     // doc.querySelector / querySelectorAll / matches / closest execute the
-    // kernel selector query (dist-v5 carries the selector-query surface).
+    // kernel selector query (dist carries the selector-query surface).
     let before = core.counts.queries;
     const one = boot.doc.querySelector('#a');
     assert.equal(one && one.id, 'a');
@@ -159,7 +159,7 @@ test('M533 wx boot: wires document query/hit core providers and the SVG core ada
     // configureSvgCore bound the unified core to the SVG adapter (module-level).
     const svgAdapter = getConfiguredSvgCore();
     assert.ok(svgAdapter, 'configureSvgCore installed the module-level SVG adapter');
-    assert.equal(svgAdapter.hasQueryKernel, true, 'dist-v5 carries air_svg_query_* so the SVG query kernel is bound');
+    assert.equal(svgAdapter.hasQueryKernel, true, 'dist carries air_svg_query_* so the SVG query kernel is bound');
   } finally {
     boot.dispose();
   }

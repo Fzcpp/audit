@@ -2,7 +2,7 @@
  * M507 PARSE-1c JS inline core adapter + style.mjs wiring tests (M571 CSSOM kernel-only).
  *
  * Self-contained Node suite (no cargo): instantiates the committed unified core
- * `crates/audit-core/dist-v5/audit_core.wasm` (adapter unit tests and CSSOM
+ * `crates/audit-core/dist/audit_core.wasm` (adapter unit tests and CSSOM
  * behavior, including `serializeEntries`), and exercises:
  *   1. ABI / version / export-surface validation and fail-closed typed
  *      errors for missing / partial / non-callable / wrong-ABI / invalid
@@ -50,7 +50,7 @@ import { createVirtualDocument } from '../../src/air-vnode/index.mjs';
 import { toCamelStyleProp } from '../../src/air-vnode/helpers.mjs';
 
 const WASM_PATH = fileURLToPath(
-  new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url),
+  new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url),
 );
 const STYLE_SOURCE_PATH = fileURLToPath(new URL('../../src/air-vnode/style.mjs', import.meta.url));
 
@@ -1000,7 +1000,7 @@ test('M571 unbound fail-closed + brand identity and named exports unchanged', ()
     assert.throws(() => seeded.cssText, isMissingExports);
   });
 
-  // Bound to dist-v5: full kernel-backed CSSOM round-trip works.
+  // Bound to dist: full kernel-backed CSSOM round-trip works.
   withProvider(v5Binding, () => {
     const decl = createStyleDeclaration();
     decl.cssText = 'color: red; margin: 1px 2px';

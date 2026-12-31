@@ -7,19 +7,19 @@ import { setDefaultLayoutWasmSource } from '../../src/air-layout/rust-layout.mjs
 import { fileURLToPath } from 'node:url';
 import { buildDocumentFromHtml } from '../../src/air-vnode/html-builder.mjs';
 
-const WASM_URL = new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url);
+const WASM_URL = new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url);
 
 export function readFontShaperWasm() {
   return new Uint8Array(fs.readFileSync(WASM_URL));
 }
 
-const LAYOUT_WASM_URL = new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url);
+const LAYOUT_WASM_URL = new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url);
 
 export function readLayoutWasm() {
   return new Uint8Array(fs.readFileSync(LAYOUT_WASM_URL));
 }
 
-const CORE_WASM_URL = new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url);
+const CORE_WASM_URL = new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url);
 
 export function readCoreWasm() {
   return new Uint8Array(fs.readFileSync(CORE_WASM_URL));

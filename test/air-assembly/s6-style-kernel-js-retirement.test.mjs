@@ -6,7 +6,7 @@
 //    closed with typed `AirAssemblyError(AIR_ASSEMBLY_ERROR.INVALID_OPTIONS)`
 //    explaining that the `'js'` mode is retired and the unified style kernel is
 //    the only production style resolver.
-// 2. A real kernel-mode assembly on the committed dist-v5 unified core resolves
+// 2. A real kernel-mode assembly on the committed dist unified core resolves
 //    a simple element from the Rust style kernel (128-word v2 row, expected
 //    background-color / font-size via `getStyleRecordV2`), exposes
 //    `handle.styleKernelMode === 'kernel'`, resolves `handle.ready` ok, serves
@@ -37,7 +37,7 @@ const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
 const AUDIT_ROOT = path.resolve(TEST_DIR, '..', '..');
 const ASSEMBLY_PATH = path.join(AUDIT_ROOT, 'src', 'air-assembly', 'assembly.mjs');
 const VIEWPORT = { width: 800, height: 600, dpr: 1 };
-const CORE_WASM_REL = 'crates/audit-core/dist-v5/audit_core.wasm';
+const CORE_WASM_REL = 'crates/audit-core/dist/audit_core.wasm';
 const EXPECTED_NAMED_EXPORTS = [
   'AIR1_ASSEMBLY_VERSION',
   'RENDER_PLAN_MODE_KERNEL',
@@ -174,7 +174,7 @@ test('M508 assembly still accepts omitted, null and kernel styleKernelMode', asy
 });
 
 // ---------------------------------------------------------------------------
-// 2. Real kernel-mode assembly on committed dist-v5 resolves from Rust kernel
+// 2. Real kernel-mode assembly on committed dist resolves from Rust kernel
 // ---------------------------------------------------------------------------
 
 test('M508 kernel-mode assembly resolves v2 rows from the Rust style kernel and ready resolves ok', async () => {

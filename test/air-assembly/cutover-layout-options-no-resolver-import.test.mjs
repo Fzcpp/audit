@@ -15,7 +15,7 @@ const LAYOUT_OPTIONS_URL = new URL('../../src/air-assembly/layout-options.mjs', 
 const MAIN_CHECKOUT_LAYOUT_OPTIONS_PATH = 'D:/Projects2027/lowpoly-game/src/air-assembly/layout-options.mjs';
 
 const VALUE_WASM_BYTES = fs.readFileSync(
-  new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url),
+  new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url),
 );
 const VALUE_WASM_EXPORTS = new WebAssembly.Instance(
   new WebAssembly.Module(VALUE_WASM_BYTES),

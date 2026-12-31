@@ -22,7 +22,7 @@ import { packRenderPlan, renderPlanItemToInstanceFields } from '../../src/air-ru
 import { createKernelTestHarness } from '../air-style/helpers/kernel-test-harness.mjs';
 
 const CORE_WASM_BYTES = new Uint8Array(
-  readFileSync(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url)),
+  readFileSync(new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url)),
 );
 const coreInstance = new WebAssembly.Instance(new WebAssembly.Module(CORE_WASM_BYTES), {});
 const coreBinding = { exports: coreInstance.exports, memory: coreInstance.exports.memory };

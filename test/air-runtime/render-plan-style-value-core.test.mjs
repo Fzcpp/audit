@@ -1,7 +1,7 @@
 /**
  * M521: render-plan-style color/length parsing through the bound value-core
  * adapter (`src/air-style/value-core-adapter.mjs` + committed unified core
- * `crates/audit-core/dist-v5/audit_core.wasm`, ABI 5). Self-contained pure
+ * `crates/audit-core/dist/audit_core.wasm`, ABI 5). Self-contained pure
  * Node: no cargo, no Chrome, never skipped.
  *
  * Covers:
@@ -40,7 +40,7 @@ import { NAMED_COLORS } from '../../src/air-style/value-tables.mjs';
 import { splitTopLevel, splitValueTokens } from '../../src/air-style/value-tokenize.mjs';
 
 const WASM_PATH = fileURLToPath(
-  new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url),
+  new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url),
 );
 const wasmBytes = new Uint8Array(readFileSync(WASM_PATH));
 const wasmModule = new WebAssembly.Module(wasmBytes);

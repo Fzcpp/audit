@@ -1,5 +1,5 @@
 // Demo boot against the terminal ABI5 unified core
-// (`crates/audit-core/dist-v5/audit_core.wasm`, air_core_abi_version() === 5,
+// (`crates/audit-core/dist/audit_core.wasm`, air_core_abi_version() === 5,
 // caps 0x7ffffffe). No standalone per-kernel dist
 // (`audit_layout_kernel.wasm` / `audit_font_shaper.wasm`) is fetched on any
 // path, and a missing core fails closed (`AIR_WEB_BOOT_CORE_WASM_FETCH_FAILED`)
@@ -30,7 +30,7 @@ function readDist(rel) {
   return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength).slice();
 }
 
-const CORE_WASM = readDist('crates/audit-core/dist-v5/audit_core.wasm');
+const CORE_WASM = readDist('crates/audit-core/dist/audit_core.wasm');
 const BOX_CSS = '.box { position:absolute;left:12px;top:18px;width:140px;height:50px;background:#e63946 }';
 const BOX_HTML = '<div id="box" class="box"></div>';
 const BOX_RULES = bakeCssTextsToPrecompiledTable([BOX_CSS]).bytes;
@@ -48,22 +48,22 @@ test.after(() => {
   assert.equal(hasDefaultLayoutWasmSource(), false);
 });
 
-test('unified core URL candidates prefer origin root over game base directory and point to dist-v5', () => {
+test('unified core URL candidates prefer origin root over game base directory and point to dist', () => {
   const base = 'http://127.0.0.1:8765/game/brick-breaker/index.html?x=1';
   const list = resolveCoreWasmUrlCandidates(base);
-  assert.equal(list[0], 'http://127.0.0.1:8765/crates/audit-core/dist-v5/audit_core.wasm');
+  assert.equal(list[0], 'http://127.0.0.1:8765/crates/audit-core/dist/audit_core.wasm');
   assert.equal(resolveCoreWasmUrl(base), list[0]);
-  assert.ok(list.includes('http://127.0.0.1:8765/game/brick-breaker/crates/audit-core/dist-v5/audit_core.wasm'));
-  assert.ok(list.every((u) => String(u).includes('crates/audit-core/dist-v5/audit_core.wasm')));
+  assert.ok(list.includes('http://127.0.0.1:8765/game/brick-breaker/crates/audit-core/dist/audit_core.wasm'));
+  assert.ok(list.every((u) => String(u).includes('crates/audit-core/dist/audit_core.wasm')));
 
   const custom = resolveCoreWasmUrlCandidates(base, '/custom/audit_core.wasm');
   assert.equal(custom[0], 'http://127.0.0.1:8765/custom/audit_core.wasm');
 });
 
-test('createAirGameBoot default unified-core boot fetches dist-v5 audit_core.wasm, never standalone kernel dists, runs core layout', async () => {
+test('createAirGameBoot default unified-core boot fetches dist audit_core.wasm, never standalone kernel dists, runs core layout', async () => {
   clearDefaultLayoutWasmExports();
   const baseUrl = 'http://127.0.0.1:18765/game/sample/';
-  const coreUrl = 'http://127.0.0.1:18765/crates/audit-core/dist-v5/audit_core.wasm';
+  const coreUrl = 'http://127.0.0.1:18765/crates/audit-core/dist/audit_core.wasm';
   const calls = [];
   const gl = createMockGL2({});
   const envBundle = createFakeEnv({ gl });
@@ -83,7 +83,7 @@ test('createAirGameBoot default unified-core boot fetches dist-v5 audit_core.was
     assert.ok(boot.core, 'default boot loads the unified core');
     assert.equal(boot.core.exports.air_core_abi_version(), 5);
     assert.equal(boot.core.capabilities >>> 0, 0x7ffffffe);
-    assert.deepEqual(calls, [coreUrl], 'only the default dist-v5 unified core is fetched');
+    assert.deepEqual(calls, [coreUrl], 'only the default dist unified core is fetched');
     assertNoStandaloneRequests(calls, 'default boot');
     const handle = boot.runtimeHandle;
     assert.ok(handle, 'real assembly handle exposed');

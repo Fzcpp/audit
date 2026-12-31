@@ -31,8 +31,8 @@ import { buildMinimalAir1BytesForTest } from './helpers.mjs';
 
 const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
 const AUDIT_ROOT = path.resolve(TEST_DIR, '..', '..');
-const LAYOUT_WASM_PATH = path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist-v5', 'audit_core.wasm');
-const FONT_WASM_PATH = path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist-v5', 'audit_core.wasm');
+const LAYOUT_WASM_PATH = path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist', 'audit_core.wasm');
+const FONT_WASM_PATH = path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist', 'audit_core.wasm');
 const BOOT_OK_RE = /^\[audit-wx-engine\] boot prewarm ok bootPrewarmMs=\d+(?:\.\d+)? wasmCoreMs=\d+(?:\.\d+)? moduleLoadMs=\d+(?:\.\d+)? clock=(?:performance|date|injected)$/;
 
 function withTempDir(prefix, fn) {

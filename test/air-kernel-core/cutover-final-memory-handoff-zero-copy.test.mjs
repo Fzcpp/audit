@@ -1,7 +1,7 @@
 // M67 (KT14): CoreArena / arena segment handoff ptr-len alignment and bounds
 // safety on the unified ABI 5 core.
 //
-// Pure Node suite against the committed `crates/audit-core/dist-v5/audit_core.wasm`
+// Pure Node suite against the committed `crates/audit-core/dist/audit_core.wasm`
 // present in this worktree (322 exports = 321 functions + memory;
 // air_core_abi_version() == 5, air_core_capabilities() == 0x7ffffffe,
 // air_arena_handoff_abi_version() == 1). It exercises the Rust kernel, the
@@ -91,7 +91,7 @@ import {
   makeStyleRow,
 } from '../air-anim-kernel/wasm.mjs';
 
-const WASM_URL = new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url);
+const WASM_URL = new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url);
 const WASM_BYTES = readFileSync(WASM_URL);
 const WASM_MODULE = new WebAssembly.Module(WASM_BYTES);
 const TEST_SOURCE_PATH = fileURLToPath(import.meta.url);
@@ -229,19 +229,19 @@ function boxesOf(result) {
 // 1. Unified core surface pins and CoreArena slot layout
 // ---------------------------------------------------------------------------
 
-test('dist-v5 unified core pins: 322 exports (321 fn + 1 memory), 7 arena registry exports, 16 handoff exports, 64-byte input slots', () => {
+test('dist unified core pins: 322 exports (321 fn + 1 memory), 7 arena registry exports, 16 handoff exports, 64-byte input slots', () => {
   const ex = freshExports();
   const moduleExports = WebAssembly.Module.exports(WASM_MODULE);
-  assert.equal(WebAssembly.Module.imports(WASM_MODULE).length, 0, 'dist-v5 must have zero imports');
+  assert.equal(WebAssembly.Module.imports(WASM_MODULE).length, 0, 'dist must have zero imports');
   assert.equal(moduleExports.length, 322, '321 functions + memory');
   assert.equal(moduleExports.filter((entry) => entry.kind === 'function').length, 321);
   const names = moduleExports.map((entry) => entry.name);
   assert.equal(names.filter((name) => name.startsWith('air_arena_')).length, 7);
   for (const name of CORE_HANDOFF_REQUIRED_EXPORTS) {
-    assert.equal(typeof ex[name], 'function', `dist-v5 exports ${name}`);
+    assert.equal(typeof ex[name], 'function', `dist exports ${name}`);
   }
   for (const name of CORE_HANDOFF_ALL_EXPORTS) {
-    assert.equal(typeof ex[name], 'function', `dist-v5 exports ${name}`);
+    assert.equal(typeof ex[name], 'function', `dist exports ${name}`);
   }
   assert.equal(u32(ex.air_core_abi_version()), 5);
   assert.equal(u32(ex.air_core_capabilities()), 0x7ffffffe);

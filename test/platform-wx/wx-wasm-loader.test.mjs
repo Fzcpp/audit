@@ -1,8 +1,8 @@
 // wx wasm loader 单测（L1-static-host-shim 口径，ABI v5 唯一 profile）。
 // 覆盖：统一 audit-core ABI v5（319 命名空间 + 2 core ABI + memory = 322 allowed / 322 required，0 globals，caps 0x7ffffffe）
-// 与 committed crates/audit-core/dist-v5/audit_core.wasm 对拍、包路径守卫负例矩阵、
+// 与 committed crates/audit-core/dist/audit_core.wasm 对拍、包路径守卫负例矩阵、
 // 假 WXWebAssembly 的 {instance}/直接 instance 两种返回形态（同步与 Promise）、
-// 注入宿主 path instantiate（测试侧 helper 负责用 Node WebAssembly + 读取 dist-v5 字节）、
+// 注入宿主 path instantiate（测试侧 helper 负责用 Node WebAssembly + 读取 dist 字节）、
 // 导出缺失/类型不符 fail-closed、明确错误码与 default host 适配。
 // 纯 Node 单测，不启动模拟器、不启浏览器。
 import test from 'node:test';
@@ -42,7 +42,7 @@ import * as indexExports from '../../src/platform/wx/index.mjs';
 
 const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
 const AUDIT_ROOT = path.resolve(TEST_DIR, '..', '..');
-const CORE_WASM_PATH = path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist-v5', 'audit_core.wasm');
+const CORE_WASM_PATH = path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist', 'audit_core.wasm');
 const CORE_WASM_EXPORT_COUNT = WebAssembly.Module.exports(new WebAssembly.Module(fs.readFileSync(CORE_WASM_PATH))).length;
 
 function makeFakeExports(names) {
@@ -70,7 +70,7 @@ function makeHost(impl) {
 
 const isLoaderError = (code) => (e) => e instanceof WxWasmLoaderError && e.code === code && e.errCode === code;
 
-test('export profiles: only the audit-core ABI v5 profile exists (322/322) and it matches committed dist-v5 export names', () => {
+test('export profiles: only the audit-core ABI v5 profile exists (322/322) and it matches committed dist export names', () => {
   assert.equal(WX_WASM_LOADER_SCHEMA_VERSION, 'audit-wx-wasm-loader/1');
   assert.equal(WX_WASM_LOADER_EVIDENCE_LAYER, 'L1-static-host-shim');
 
@@ -117,14 +117,14 @@ test('export profiles: only the audit-core ABI v5 profile exists (322/322) and i
   const mod = new WebAssembly.Module(fs.readFileSync(CORE_WASM_PATH));
   const entries = WebAssembly.Module.exports(mod);
   const actual = entries.map((e) => e.name).sort();
-  assert.equal(new Set(actual).size, actual.length, 'committed dist-v5 exports are unique');
-  assert.equal(CORE_WASM_EXPORT_COUNT, 322, `committed dist-v5 export count ${CORE_WASM_EXPORT_COUNT}`);
-  assert.equal(entries.filter((e) => e.kind === 'function').length, 321, 'committed dist-v5 exports 321 functions');
-  assert.equal(entries.filter((e) => e.kind === 'memory').length, 1, 'committed dist-v5 exports exactly one memory');
-  assert.equal(entries.filter((e) => e.kind === 'global').length, 0, 'committed dist-v5 exports 0 linker globals');
+  assert.equal(new Set(actual).size, actual.length, 'committed dist exports are unique');
+  assert.equal(CORE_WASM_EXPORT_COUNT, 322, `committed dist export count ${CORE_WASM_EXPORT_COUNT}`);
+  assert.equal(entries.filter((e) => e.kind === 'function').length, 321, 'committed dist exports 321 functions');
+  assert.equal(entries.filter((e) => e.kind === 'memory').length, 1, 'committed dist exports exactly one memory');
+  assert.equal(entries.filter((e) => e.kind === 'global').length, 0, 'committed dist exports 0 linker globals');
   assert.equal(CORE_WASM_EXPORT_COUNT, AUDIT_CORE_EXPORTS.length);
-  for (const name of AUDIT_CORE_REQUIRED_EXPORTS) assert.ok(actual.includes(name), 'committed dist-v5 carries required export ' + name);
-  for (const name of actual) assert.ok(AUDIT_CORE_EXPORTS.includes(name), 'committed dist-v5 export ' + name + ' is inside the pinned v5 allowed surface');
+  for (const name of AUDIT_CORE_REQUIRED_EXPORTS) assert.ok(actual.includes(name), 'committed dist carries required export ' + name);
+  for (const name of actual) assert.ok(AUDIT_CORE_EXPORTS.includes(name), 'committed dist export ' + name + ' is inside the pinned v5 allowed surface');
 
   for (const name of AUDIT_CORE_V5_REQUIRED_EXPORTS.slice(0, 20)) {
     const partial = makeFakeExports(AUDIT_CORE_REQUIRED_EXPORTS.filter((n) => n !== name));
@@ -301,7 +301,7 @@ test('default host adaptation binds WXWebAssembly only; no ambient WebAssembly h
   }
 });
 
-test('injected host path instantiate runs the committed dist-v5 core wasm through Node WebAssembly', async () => {
+test('injected host path instantiate runs the committed dist core wasm through Node WebAssembly', async () => {
   const calls = [];
   const byteHost = {
     async instantiate(packagePath, imports) {

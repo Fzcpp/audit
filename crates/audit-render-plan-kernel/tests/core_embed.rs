@@ -528,7 +528,7 @@ fn cargo_manifest_is_rlib_only() {
 fn committed_wasm_matches_embed_contract() {
     let path = concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../audit-core/dist-v5/audit_core.wasm"
+        "/../audit-core/dist/audit_core.wasm"
     );
     let bytes = std::fs::read(path).expect("read unified core wasm");
     assert!(bytes.len() > 1024, "unexpectedly small wasm artifact");

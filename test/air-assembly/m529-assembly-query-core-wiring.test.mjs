@@ -1,6 +1,6 @@
 // M529: assembly document selector-query core provider lifecycle.
 //
-// 1. Auto feature-detect: an assembly constructed on the committed dist-v5
+// 1. Auto feature-detect: an assembly constructed on the committed dist
 //    unified core (which carries the full selector-query surface) installs a
 //    document query core provider; doc.querySelector/querySelectorAll and
 //    element.matches/closest route through the real Rust selector-query kernel
@@ -45,7 +45,7 @@ const QUERY_HTML = '<div id="a" class="box"><span class="item">x</span><p class=
 let cachedCore = null;
 function loadUnifiedCore() {
   if (cachedCore === null) {
-    const buf = fs.readFileSync(path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist-v5', 'audit_core.wasm'));
+    const buf = fs.readFileSync(path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist', 'audit_core.wasm'));
     const wasmBytes = new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength).slice();
     cachedCore = loadCoreWasm({ wasmBytes, abi: 5 });
   }
@@ -128,13 +128,13 @@ test.afterEach(() => {
 });
 
 // ---------------------------------------------------------------------------
-// 1. Auto feature-detect on the committed dist-v5 core
+// 1. Auto feature-detect on the committed dist core
 // ---------------------------------------------------------------------------
 
 test('M529 auto feature-detect binds the document query provider and routes queries through the Rust selector-query kernel', async () => {
   const core = loadUnifiedCore();
   for (const name of QUERY_CORE_REQUIRED_EXPORTS) {
-    assert.equal(typeof core.exports[name], 'function', `dist-v5 exports ${name}`);
+    assert.equal(typeof core.exports[name], 'function', `dist exports ${name}`);
   }
   const counts = { queries: 0, parses: 0 };
   const wrapped = spiedCore(core, counts);
@@ -144,7 +144,7 @@ test('M529 auto feature-detect binds the document query provider and routes quer
   const handle = createAir1RuntimeAssembly(makeAssemblyOptions(doc, wrapped));
   try {
     const ready = await handle.ready;
-    assert.equal(ready.ok, true, 'assembly on dist-v5 core is ready');
+    assert.equal(ready.ok, true, 'assembly on dist core is ready');
     assert.equal(typeof doc.getQueryCoreProvider(), 'function', 'auto feature-detect installed the document query provider');
 
     const before = counts.queries;

@@ -1,7 +1,7 @@
 /**
  * M112 style-kernel resolver SCX1/SCR1 integration: `getComputedExtraStyle`
  * and `getRawCustom` against the committed
- * `crates/audit-core/dist-v5/audit_core.wasm` unified core (adapter path) and
+ * `crates/audit-core/dist/audit_core.wasm` unified core (adapter path) and
  * the wasm-bytes bridge path, plus graceful degradation on mock/legacy bindings
  * without the computed-extras exports.
  *
@@ -25,7 +25,7 @@ import { bakeCssTextsToPrecompiledTable } from '../../tools/air-compiler/bake-ru
 import { encodePrecompiledRules } from '../../tools/air-compiler/precompiled-rules.mjs';
 import { doc, el } from './helpers.mjs';
 
-const CORE_V5_PATH = fileURLToPath(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url));
+const CORE_V5_PATH = fileURLToPath(new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url));
 const VIEWPORT = Object.freeze({ width: 800, height: 600 });
 
 let cachedCoreBytes = null;
@@ -51,7 +51,7 @@ async function makeCoreFacade(cssTexts, options = {}) {
 
 function makeBridgeFacade(cssTexts, options = {}) {
   // Bridge-kind path: the unified core (ABI 5) is rejected by the legacy
-  // standalone bridge contract, so wrap the dist-v5 style namespace as a
+  // standalone bridge contract, so wrap the dist style namespace as a
   // standalone ABI-1 exports table (drop the core probe exports) and hand a
   // real `createStyleKernelBridge` instance to the resolver.
   const { instance } = coreInstanceCache();
@@ -122,15 +122,15 @@ function buildMainTree() {
 }
 
 // ---------------------------------------------------------------------------
-// 1. Real dist-v5 adapter path: getComputedExtraStyle
+// 1. Real dist adapter path: getComputedExtraStyle
 // ---------------------------------------------------------------------------
 
-test('M112 dist-v5: getComputedExtraStyle returns decoded SCX1 values for styled and inherited rows', async () => {
+test('M112 dist: getComputedExtraStyle returns decoded SCX1 values for styled and inherited rows', async () => {
   const facade = await makeCoreFacade([MAIN_CSS]);
   assert.equal(facade.kernelKind, 'adapter');
   assert.equal(facade.mode, 'unified-core');
-  assert.equal(facade.hasKernelExtras, true, 'dist-v5 links air_style_extras_*');
-  assert.equal(facade.hasKernelCustomProps, true, 'dist-v5 links air_style_custom_props_*');
+  assert.equal(facade.hasKernelExtras, true, 'dist links air_style_extras_*');
+  assert.equal(facade.hasKernelCustomProps, true, 'dist links air_style_custom_props_*');
   assert.equal(facade.report().hasKernelExtras, true);
   assert.equal(facade.report().hasKernelCustomProps, true);
 
@@ -229,10 +229,10 @@ test('M112 dist-v5: getComputedExtraStyle returns decoded SCX1 values for styled
 });
 
 // ---------------------------------------------------------------------------
-// 2. Real dist-v5: getRawCustom
+// 2. Real dist: getRawCustom
 // ---------------------------------------------------------------------------
 
-test('M112 dist-v5: getRawCustom returns SCR1 custom properties with exact raw values (incl. non-ASCII) and fresh Maps', async () => {
+test('M112 dist: getRawCustom returns SCR1 custom properties with exact raw values (incl. non-ASCII) and fresh Maps', async () => {
   const facade = await makeCoreFacade([MAIN_CSS]);
   const { root, host, child, plain } = buildMainTree();
   facade.resolveTree(root, { viewport: VIEWPORT });
@@ -275,7 +275,7 @@ test('M112 dist-v5: getRawCustom returns SCR1 custom properties with exact raw v
 // 3. Pseudo rows, cache invalidation and view forwarding
 // ---------------------------------------------------------------------------
 
-test('M112 dist-v5: pseudo-element rows, cache invalidation across resolves and view forwarding', async () => {
+test('M112 dist: pseudo-element rows, cache invalidation across resolves and view forwarding', async () => {
   const css = [
     '.host { direction: rtl; --brand-color: #123456; }',
     '.host::before { content: "X"; direction: ltr; --pseudo-prop: 9px; }',
@@ -515,7 +515,7 @@ test('M112 partial computed-extras export surface fails closed at construction (
 // 6. Concurrent sessions on one wasm instance stay isolated
 // ---------------------------------------------------------------------------
 
-test('M112 two resolvers on one dist-v5 instance do not alias each other SCX1/SCR1 data', async () => {
+test('M112 two resolvers on one dist instance do not alias each other SCX1/SCR1 data', async () => {
   const { instance } = await WebAssembly.instantiate(coreBytes(), {});
   const core = { exports: instance.exports, memory: instance.exports.memory };
   const facadeA = createStyleKernelResolver({

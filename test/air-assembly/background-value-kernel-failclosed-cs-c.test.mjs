@@ -56,7 +56,7 @@ import { bakeCssTextsToPrecompiledTable } from '../../tools/air-compiler/bake-ru
 import { createFakePlatform, createMockGL2, readFontShaperWasm } from './helpers.mjs';
 
 const WASM = readFontShaperWasm();
-const CORE_WASM_BYTES = fs.readFileSync(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url));
+const CORE_WASM_BYTES = fs.readFileSync(new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url));
 const CORE_EXPORTS = new WebAssembly.Instance(new WebAssembly.Module(CORE_WASM_BYTES), {}).exports;
 const VIEWPORT = { width: 800, height: 600, dpr: 1 };
 
@@ -89,7 +89,7 @@ function throwingProvider() {
   });
 }
 
-// Real adapter over dist-v5 exports with one kernel export replaced by a trap,
+// Real adapter over dist exports with one kernel export replaced by a trap,
 // mirroring a genuine wasm kernel failure (the adapter wraps it into a typed
 // KERNEL_FAILURE error).
 function trapAdapter(faultName) {

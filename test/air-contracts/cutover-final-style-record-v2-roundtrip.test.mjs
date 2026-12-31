@@ -1,7 +1,7 @@
 /**
  * KT29: kernel-only verification of the 128-word StyleRecord v2 contract
  * (`src/air-contracts/style-record-v2.mjs`) against the committed unified core
- * `crates/audit-core/dist-v5/audit_core.wasm` present in this worktree
+ * `crates/audit-core/dist/audit_core.wasm` present in this worktree
  * (core ABI 5, style ABI 1, layout ABI 2, value ABI 1, inline ABI 1; 291
  * exports). Every case exercises real Rust kernel/facade/adapter paths:
  *
@@ -85,7 +85,7 @@ import { createSideTables } from '../../src/air-contracts/style-side-tables-core
 import { encodePrecompiledRules } from '../../tools/air-compiler/precompiled-rules.mjs';
 
 const WASM_PATH = fileURLToPath(
-  new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url),
+  new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url),
 );
 const WASM_BYTES = new Uint8Array(readFileSync(WASM_PATH));
 const CORE_MODULE = new WebAssembly.Module(WASM_BYTES);
@@ -327,11 +327,11 @@ function layoutRcForWords(styleWords) {
 
 // ---- Kernel export surface + module hygiene --------------------------------
 
-test('KT29 kernel surface: committed dist-v5 wasm exports the style/layout/value/inline namespaces with locked ABI versions', () => {
+test('KT29 kernel surface: committed dist wasm exports the style/layout/value/inline namespaces with locked ABI versions', () => {
   const exportNames = WebAssembly.Module.exports(CORE_MODULE).map((entry) => entry.name);
   assert.equal(WebAssembly.Module.imports(CORE_MODULE).length, 0, 'kernel wasm must stay import-free');
   assert.equal(new Set(exportNames).size, exportNames.length, 'export names must be unique');
-  assert.equal(exportNames.length, 322, 'dist-v5 export count is 322 (321 fn + 1 memory)');
+  assert.equal(exportNames.length, 322, 'dist export count is 322 (321 fn + 1 memory)');
 
   // Required unified-core exports are asserted present below.
   for (const name of [

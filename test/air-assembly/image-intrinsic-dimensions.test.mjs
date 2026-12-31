@@ -11,7 +11,7 @@ import {
 import fs from 'node:fs';
 import { createRustLayout, setDefaultLayoutWasmSource } from '../../src/air-layout/rust-layout.mjs';
 
-setDefaultLayoutWasmSource(new Uint8Array(fs.readFileSync(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url))));
+setDefaultLayoutWasmSource(new Uint8Array(fs.readFileSync(new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url))));
 const rustLayout = createRustLayout();
 const layoutTree = (root, options) => rustLayout.layoutTree(root, options);
 import { encodeStyleRecordV2 } from '../../src/air-contracts/style-record-v2.mjs';

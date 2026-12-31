@@ -33,11 +33,11 @@ import { STYLE_V2_SIDE_REF } from '../../src/air-contracts/style-record-v2.mjs';
 import { doc, el } from '../air-style/helpers.mjs';
 
 // The transform parser lives in the unified value core; bind the committed
-// dist-v5 core once so `parseTransform` returns the kernel's {matrix, pctW, pctH}
+// dist core once so `parseTransform` returns the kernel's {matrix, pctW, pctH}
 // record (the JS values.mjs parser is retired as an oracle).
 const TRANSFORM_CORE_EXPORTS = new WebAssembly.Instance(
   new WebAssembly.Module(new Uint8Array(fs.readFileSync(
-    new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url),
+    new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url),
   ))),
   {},
 ).exports;

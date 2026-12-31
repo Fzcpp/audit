@@ -24,7 +24,7 @@ import {
 const previousProvider = getInlineCoreAdapterProvider();
 const coreInstance = new WebAssembly.Instance(
   new WebAssembly.Module(new Uint8Array(readFileSync(fileURLToPath(
-    new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url),
+    new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url),
   )))),
   {},
 );

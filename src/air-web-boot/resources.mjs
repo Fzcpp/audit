@@ -931,7 +931,7 @@ export function createWasmLoader(config) {
 // selecting the profile from the core's own air_core_abi_version() probe).
 // An explicit override is resolved against the bases only (no root/`rel`
 // fallbacks), mirroring the layout override contract.
-export const CORE_WASM_REL = 'crates/audit-core/dist-v5/audit_core.wasm';
+export const CORE_WASM_REL = 'crates/audit-core/dist/audit_core.wasm';
 export const CORE_WASM_ROOT_PATH = `/${CORE_WASM_REL}`;
 
 export function resolveCoreWasmUrlCandidates(baseUrl, override, envHref = null) {

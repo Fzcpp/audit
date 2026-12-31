@@ -13,7 +13,7 @@
 //     typed `ValueCoreAdapterError` (OOB, status 11) is never swallowed by
 //     host-animation-sampler pause callbacks or the renderFrame frame guard.
 //
-// Self-contained pure Node on the committed `crates/audit-core/dist-v5/audit_core.wasm`.
+// Self-contained pure Node on the committed `crates/audit-core/dist/audit_core.wasm`.
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -41,18 +41,18 @@ const ERROR_CODE_EXPORT = 'air_style_value_error_code';
 assert.ok(VALUE_CORE_FUNCTION_EXPORTS.includes(ERROR_CODE_EXPORT), `${ERROR_CODE_EXPORT} in VALUE_CORE_FUNCTION_EXPORTS`);
 assert.equal(VALUE_CORE_FUNCTION_EXPORTS.includes(SHORTHAND_EXPORT), false, 'shorthand is a values-parse-ext export');
 
-const WASM_URL = new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url);
+const WASM_URL = new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url);
 const RUNTIME_SOURCE_URL = new URL('../../src/air-runtime/runtime.mjs', import.meta.url);
 const wasmBytes = readFileSync(WASM_URL);
 const wasmModule = new WebAssembly.Module(wasmBytes);
 
-assert.equal(WebAssembly.Module.imports(wasmModule).length, 0, 'dist-v5 wasm has zero imports');
+assert.equal(WebAssembly.Module.imports(wasmModule).length, 0, 'dist wasm has zero imports');
 
 const referenceInstance = new WebAssembly.Instance(wasmModule, {});
 assert.equal(
   typeof referenceInstance.exports[SHORTHAND_EXPORT],
   'function',
-  `dist-v5 exports ${SHORTHAND_EXPORT}`,
+  `dist exports ${SHORTHAND_EXPORT}`,
 );
 const referenceAdapter = createValueCoreAdapter({
   exports: referenceInstance.exports,

@@ -2,7 +2,7 @@
  * M542 value and inline core adapter ext-method tests.
  *
  * Self-contained (no cargo, never skipped): instantiates the committed unified
- * core `crates/audit-core/dist-v5/audit_core.wasm` (the 11 base values exports
+ * core `crates/audit-core/dist/audit_core.wasm` (the 11 base values exports
  * + 9 values-parse-ext + 11 inline + 3 inline-parse-ext) and exercises:
  *   1. the 9 new value adapter methods (parseShadowList, parseFontStyle,
  *      parseGradient, parseObjectPosition, parseBackgroundPosition,
@@ -51,7 +51,7 @@ import {
 import { serializeStyleEntries } from '../../src/air-vnode/style.mjs';
 
 const EXT_WASM_PATH = fileURLToPath(
-  new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url),
+  new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url),
 );
 
 const extModule = new WebAssembly.Module(new Uint8Array(readFileSync(EXT_WASM_PATH)));

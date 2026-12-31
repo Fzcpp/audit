@@ -2,7 +2,7 @@
  * M260: style kernel mode in the runtime assembly (terminal ABI5 state,
  * ADR-033).
  *
- * The unified core is the committed `crates/audit-core/dist-v5/audit_core.wasm`
+ * The unified core is the committed `crates/audit-core/dist/audit_core.wasm`
  * artifact (`air_core_abi_version() === 5`, `air_core_capabilities() ===
  * 0x7ffffffe`). `styleKernelMode` is `'kernel'` only: `'js'` and every other
  * non-kernel value fail closed with typed `AirAssemblyError(INVALID_OPTIONS)`.
@@ -13,7 +13,7 @@
  * `resolveNode` / `resolvePseudo` / `getStyleRecordV2` / side tables /
  * computedBox-facing getters through it.
  *
- * Covered on ABI5 dist-v5:
+ * Covered on ABI5 dist:
  *   - mode selection: default + explicit kernel construct the facade; `'js'`
  *     and other values fail closed as retired;
  *   - kernel row fixtures: plain styles, gridTracks, env safe-area, media and
@@ -54,7 +54,7 @@ import {
   readLayoutWasm,
 } from './helpers.mjs';
 
-const CORE_WASM_PATH = new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url);
+const CORE_WASM_PATH = new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url);
 const STYLE_WASM_PATH = CORE_WASM_PATH;
 const CORE_ABI_VERSION = 5;
 const CORE_CAPS = 0x7ffffffe;
@@ -287,10 +287,10 @@ test('M260/M453 ABI5 kernel mode: default and kernel construct the facade, js fa
 });
 
 // ---------------------------------------------------------------------------
-// 2. Kernel row fixtures on ABI5 dist-v5
+// 2. Kernel row fixtures on ABI5 dist
 // ---------------------------------------------------------------------------
 
-test('M260 parity: plain styles + inherited layout rows (kernel rows on ABI5 dist-v5)', () => {
+test('M260 parity: plain styles + inherited layout rows (kernel rows on ABI5 dist)', () => {
   const queryViewport = { width: 800, height: 600 };
   const built = buildAssembly({
     html: '<div id="box" class="box"><span id="child" class="child">hi</span></div><p id="plain">p</p>',
@@ -346,7 +346,7 @@ test('M260 parity: plain styles + inherited layout rows (kernel rows on ABI5 dis
   }
 });
 
-test('M260 parity: gridTracks + env safe-area insets (kernel side tables on ABI5 dist-v5)', () => {
+test('M260 parity: gridTracks + env safe-area insets (kernel side tables on ABI5 dist)', () => {
   const cssTexts = [
     '.g-cols { display: grid; grid-template-columns: 1fr 1fr; }',
     '.g-rows { display: grid; grid-template-rows: 1fr 2fr; }',
@@ -388,7 +388,7 @@ test('M260 parity: gridTracks + env safe-area insets (kernel side tables on ABI5
   }
 });
 
-test('M260 parity: media + pseudo-state context across viewports (kernel rows on ABI5 dist-v5)', () => {
+test('M260 parity: media + pseudo-state context across viewports (kernel rows on ABI5 dist)', () => {
   const cssTexts = [
     '@media (pointer: coarse) { .m-pointer { color: #ff0000; } }',
     '@media (hover: none) { .m-hover-none { color: #00ff00; } }',
@@ -476,7 +476,7 @@ test('M260 parity: media + pseudo-state context across viewports (kernel rows on
   }
 });
 
-test('M260 parity: pseudo-element rows + kernel SCT1 content on ABI5 dist-v5', () => {
+test('M260 parity: pseudo-element rows + kernel SCT1 content on ABI5 dist', () => {
   const cssTexts = [
     'div::before { content: "x"; color: #ff0000; display: block; }',
     'div::after { content: none; color: #00ff00; }',
@@ -541,7 +541,7 @@ test('M260 parity: pseudo-element rows + kernel SCT1 content on ABI5 dist-v5', (
   }
 });
 
-test('M260 parity: counters resolve through the kernel SCT1 content rows on ABI5 dist-v5', () => {
+test('M260 parity: counters resolve through the kernel SCT1 content rows on ABI5 dist', () => {
   const cssTexts = [
     '.list { counter-reset: item; }',
     '.list > li::before { content: counter(item); counter-increment: item; display: inline; }',
@@ -564,7 +564,7 @@ test('M260 parity: counters resolve through the kernel SCT1 content rows on ABI5
   }
 });
 
-test('M260 parity: table styles, box extras side rows and computedBox-facing getters (ABI5 dist-v5)', () => {
+test('M260 parity: table styles, box extras side rows and computedBox-facing getters (ABI5 dist)', () => {
   const classRules = [
     '.table-a { display: table; table-layout: fixed; border-collapse: collapse; border-spacing: 2px 4px; caption-side: bottom; empty-cells: hide; }',
     '.table-b { display: table; table-layout: auto; border-collapse: separate; border-spacing: 3px; caption-side: top; empty-cells: show; }',
@@ -820,7 +820,7 @@ test('M260 kernel mode: layout boxes resolve from v2 rows + side tables; renderF
 });
 
 // ---------------------------------------------------------------------------
-// 4b. M347 render-plan determinism + fixture geometry (ABI5 dist-v5)
+// 4b. M347 render-plan determinism + fixture geometry (ABI5 dist)
 // ---------------------------------------------------------------------------
 
 const M347_PARITY_CSS = [
@@ -845,7 +845,7 @@ const M347_PARITY_HTML = [
 ].join('');
 const M347_PARITY_IDS = ['box', 'auto', 'row', 'i1', 'i2', 'ar', 'badge', 'g', 'g1', 'g2'];
 
-test('M347 style kernel mode: render plan determinism and fixture geometry on ABI5 dist-v5', () => {
+test('M347 style kernel mode: render plan determinism and fixture geometry on ABI5 dist', () => {
   const first = buildAssembly({ html: M347_PARITY_HTML, cssTexts: M347_PARITY_CSS });
   const second = buildAssembly({ html: M347_PARITY_HTML, cssTexts: M347_PARITY_CSS });
   try {
@@ -909,13 +909,13 @@ test('M347 style kernel mode: render plan determinism and fixture geometry on AB
 });
 
 // ---------------------------------------------------------------------------
-// 4c. M435 extras-only declaration on ABI5 dist-v5 (rev3 extras)
+// 4c. M435 extras-only declaration on ABI5 dist (rev3 extras)
 // ---------------------------------------------------------------------------
 
-test('M435 style kernel mode: extras-only declaration resolves via rev3 extras on the ABI5 dist-v5 core', () => {
+test('M435 style kernel mode: extras-only declaration resolves via rev3 extras on the ABI5 dist core', () => {
   // M369 rev2/rev3 words 126/127 carry extras-only paint state (mix-blend-mode,
   // isolation, text-decoration, outline*, percentage radii, text-gradient).
-  // The ABI5 dist-v5 core's style kernel emits a rev3 row (word 0 = 3, word 126
+  // The ABI5 dist core's style kernel emits a rev3 row (word 0 = 3, word 126
   // mixBlendMode multiply code 1) and the M435 anim-kernel rev3 acceptance lets
   // the default-transition kernel path sample it: the declaration resolves and
   // renders instead of a fail-closed STYLE_KERNEL_RESOLVER_NODE_UNSUPPORTED error.
@@ -957,7 +957,7 @@ test('M260 kernel mode: explicit styleKernel wasm/exports bindings and includeBa
   assert.equal(fs.existsSync(STYLE_WASM_PATH), true, 'unified core wasm exists on disk');
 
   // Explicit style-kernel wasm (bridge path) over the unified core layout
-  // binding: the wasm bytes are the committed dist-v5 core, which links the
+  // binding: the wasm bytes are the committed dist core, which links the
   // style namespace (SCT1 content rows and SCX1/SCR1 extras included).
   const styleWasmBytes = new Uint8Array(fs.readFileSync(STYLE_WASM_PATH));
   const viaBridge = buildAssembly({
@@ -1159,7 +1159,7 @@ test('M260 kernel mode negatives: missing binding / capability / ABI / rules fai
   );
 
   // Synthetic non-ABI5 core probe (ABI 4) is rejected fail-closed: the ABI5
-  // dist-v5 export table with only the version probe overridden.
+  // dist export table with only the version probe overridden.
   const abi4CoreExports = {
     ...styleInstance.exports,
     air_core_abi_version: () => 4,
@@ -1190,7 +1190,7 @@ test('M260 kernel mode negatives: missing binding / capability / ABI / rules fai
     'synthetic non-ABI5 core probe',
   );
 
-  // ABI5 dist-v5 exports with one required air_style_* export stripped fail closed.
+  // ABI5 dist exports with one required air_style_* export stripped fail closed.
   const strippedStyleExports = { ...makeCoreBinding().exports };
   delete strippedStyleExports.air_style_resolve;
   assertAirAssemblyError(

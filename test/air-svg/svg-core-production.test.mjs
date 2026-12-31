@@ -2,7 +2,7 @@
  * M214 production wiring: index.mjs serializeSvgNode, createSvgRasterCache
  * and createSvgResourceRegistry route SVG serialization through the unified
  * core (`air_svg_serialize`) via svg-core-adapter, and fail closed when no
- * CAP_SVG core is bound. The ABI 5 unified core (`dist-v5`) also supplies the
+ * CAP_SVG core is bound. The ABI 5 unified core (`dist`) also supplies the
  * kernel-only CSSOM inline core provider (M499/M520).
  */
 
@@ -216,8 +216,8 @@ test('M376/M606 svg-core-adapter accepts only core ABI 5 (caps 0x7ffffffe) and r
   }
 });
 
-test('M471/M606 svg-core-adapter accepts the committed dist-v5 (abi 5 / caps 0x7ffffffe)', () => {
-  const bytes = readFileSync(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url));
+test('M471/M606 svg-core-adapter accepts the committed dist (abi 5 / caps 0x7ffffffe)', () => {
+  const bytes = readFileSync(new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url));
   const core = loadCoreWasm({ wasmBytes: new Uint8Array(bytes) });
   assert.equal(core.exports.air_core_abi_version(), 5);
   assert.equal(core.capabilities, 0x7ffffffe);

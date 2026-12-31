@@ -1,6 +1,6 @@
 // M76 (KT23): kernel-only verification of the font namespace `fs_*` metrics,
 // advance, kerning, bbox and shaping exports on the committed unified core
-// (`crates/audit-core/dist-v5/audit_core.wasm`, ABI 5).
+// (`crates/audit-core/dist/audit_core.wasm`, ABI 5).
 //
 // Fixtures are minimal pure-byte TrueType blobs built in memory by the test
 // helpers (no font binary is committed). Every expected number below is
@@ -42,7 +42,7 @@ import { buildCustomTtf } from './ttf-builder.mjs';
 import { buildMinimalTtf } from './fixture.mjs';
 
 const SELF_URL = new URL(import.meta.url);
-const CORE_WASM_URL = new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url);
+const CORE_WASM_URL = new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url);
 const CORE_BYTES = new Uint8Array(fs.readFileSync(CORE_WASM_URL));
 const CORE_MODULE = new WebAssembly.Module(CORE_BYTES);
 
@@ -188,7 +188,7 @@ function expectShaperError(fn, code, check) {
 // T1: kernel/facade verification (positive, spec-derived values)
 // ---------------------------------------------------------------------------
 
-test('dist-v5 unified core exposes the ABI 5 font namespace with a single shared memory', () => {
+test('dist unified core exposes the ABI 5 font namespace with a single shared memory', () => {
   assert.deepEqual(Array.from(CORE_BYTES.subarray(0, 4)), [0x00, 0x61, 0x73, 0x6d], 'wasm magic');
   assert.equal(WebAssembly.Module.imports(CORE_MODULE).length, 0, 'unified core must be import-free');
 
@@ -201,7 +201,7 @@ test('dist-v5 unified core exposes the ABI 5 font namespace with a single shared
   assert.equal(FONT_CORE_REQUIRED_FUNCTIONS.length, 15);
   for (const name of FONT_CORE_REQUIRED_FUNCTIONS) {
     assert.ok(name.startsWith('fs_'), `${name} belongs to the font namespace`);
-    assert.ok(names.has(name), `dist-v5 must export ${name}`);
+    assert.ok(names.has(name), `dist must export ${name}`);
   }
   assert.equal(FONT_CORE_ABI_VERSION, 5);
   assert.equal(FONT_CORE_KNOWN_CAPABILITIES, KNOWN_CAPS);
@@ -615,7 +615,7 @@ test('font input arena: 64-byte alignment, high-water capacity, memory growth vi
   });
 });
 
-test('font-core-adapter binds dist-v5 as unified-core and exposes matching facade metrics/advances/kerning', () => {
+test('font-core-adapter binds dist as unified-core and exposes matching facade metrics/advances/kerning', () => {
   const adapter = createFontCoreAdapter({ exports: freshExports() });
   assert.equal(adapter.mode, 'unified-core');
   assert.equal(adapter.namespace, 'font');
@@ -785,7 +785,7 @@ test('AirFontShaper facade reads metrics/advances/kerning and isolates temporary
   closeTo(shaper.getMetrics(face).lineHeightPx, 22, 'registered face lineHeight after temp parse');
 });
 
-test('two fresh dist-v5 instances produce identical metric, advance, kern and bbox sequences', () => {
+test('two fresh dist instances produce identical metric, advance, kern and bbox sequences', () => {
   const sequence = () => {
     const exports = freshExports();
     stageDirect(exports, FIXTURE_TTF);
@@ -1266,7 +1266,7 @@ test('test source hygiene: LF-only, no JS oracle imports, no committed font bina
 
   // Only the committed core wasm and this test file are read from disk.
   assert.equal((source.match(/readFileSync\(/g) || []).length, 2);
-  assert.ok(CORE_WASM_URL.pathname.endsWith('crates/audit-core/dist-v5/audit_core.wasm'));
+  assert.ok(CORE_WASM_URL.pathname.endsWith('crates/audit-core/dist/audit_core.wasm'));
   assert.ok(CORE_BYTES.length > 0);
   assert.equal(CORE_BYTES[0], 0x00);
   assert.equal(CORE_BYTES[1], 0x61);

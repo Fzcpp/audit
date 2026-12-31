@@ -1,12 +1,12 @@
 // M503 S5-7a: air-web-boot unified core loading is strictly ABI 5 only.
 //
-// Pins the boot core path against the committed dist-v5 artifact
-// (crates/audit-core/dist-v5/audit_core.wasm, air_core_abi_version() = 5,
+// Pins the boot core path against the committed dist artifact
+// (crates/audit-core/dist/audit_core.wasm, air_core_abi_version() = 5,
 // air_core_capabilities() = 0x7ffffffe, 300 exports) so the web boot path
 // stays valid both on the current core-loader (ABI 1..5 profiles) and after
 // the ABI 1-4 retirement (M483):
 //   - default real-assembly init (default kernel render-plan/style modes, no
-//     explicit renderPlanMode) fetches only the dist-v5 core candidate and
+//     explicit renderPlanMode) fetches only the dist core candidate and
 //     loads core abi 5 / capabilities 0x7ffffffe;
 //   - boot passes the single candidate profile `abi: [5]` to the core loader;
 //   - retired ABI v4 / v3 core artifacts, a synthetic abi 3/4 probe on a full
@@ -31,9 +31,9 @@ import { createFakeEnv, createMockGL2 } from './helpers.mjs';
 
 const BASE = 'https://games.test/s5-7a/index.html';
 const CORE_V5_URL = resolveCoreWasmUrl(BASE);
-const CORE_V5_BYTES = readDist('crates/audit-core/dist-v5/audit_core.wasm');
-// In-memory retired-core fixtures built from dist-v5 (dist/ dist-v2/ dist-v3/
-// dist-v4/ unified core artifacts are deleted and never read): export section
+const CORE_V5_BYTES = readDist('crates/audit-core/dist/audit_core.wasm');
+// In-memory retired-core fixtures built from the committed dist (retired
+// dist-v1..dist-v5 unified core artifacts are deleted and never read): export section
 // filtered to drop the 95 additive v5 slice names so core-loader reports
 // CORE_LOADER_MISSING_EXPORT against its ABI 5 surface.
 const CORE_V4_BYTES = makeReducedCoreBytes();
@@ -138,17 +138,17 @@ function v5ExportsWith(overrides = {}) {
   return { exports: { ...graft, ...overrides }, memory: real.memory };
 }
 
-test('M503/M518 boot core ABI pins: core-loader v5 constants match committed dist-v5 (abi 5 / caps 0x7ffffffe)', () => {
+test('M503/M518 boot core ABI pins: core-loader v5 constants match committed dist (abi 5 / caps 0x7ffffffe)', () => {
   assert.equal(CORE_ABI_VERSION_V5, 5);
   assert.equal(CORE_CAPABILITY_BITS_V5.KNOWN_MASK, 0x7ffffffe);
   assert.equal(CORE_CAPABILITY_BITS_V5.RESERVED, 0x1);
-  assert.match(CORE_V5_URL, /\/crates\/audit-core\/dist-v5\/audit_core\.wasm$/);
+  assert.match(CORE_V5_URL, /\/crates\/audit-core\/dist\/audit_core\.wasm$/);
   const probe = instantiateV5Exports();
   assert.equal(probe.air_core_abi_version(), CORE_ABI_VERSION_V5);
   assert.equal(probe.air_core_capabilities() >>> 0, CORE_CAPABILITY_BITS_V5.KNOWN_MASK);
 });
 
-test('M503/M518 default boot init (default kernel mode) loads real dist-v5 core abi 5 / caps 0x7ffffffe and fetches only the dist-v5 URL', async () => {
+test('M503/M518 default boot init (default kernel mode) loads real dist core abi 5 / caps 0x7ffffffe and fetches only the dist URL', async () => {
   const calls = [];
   const envBundle = createFakeEnv({ gl: createMockGL2({}) });
   let boot;
@@ -165,7 +165,7 @@ test('M503/M518 default boot init (default kernel mode) loads real dist-v5 core 
     });
     await boot.init();
     assert.equal(boot.state, 'ready');
-    assert.ok(boot.core, 'default boot resolves the dist-v5 unified core');
+    assert.ok(boot.core, 'default boot resolves the dist unified core');
     assert.equal(boot.unifiedCore, boot.core, 'unifiedCore aliases core');
     assert.equal(boot.core.exports.air_core_abi_version(), 5, 'core reports ABI 5');
     assert.equal(boot.core.exports.air_core_capabilities() >>> 0, 0x7ffffffe, 'core reports caps 0x7ffffffe');
@@ -176,7 +176,7 @@ test('M503/M518 default boot init (default kernel mode) loads real dist-v5 core 
     );
     assert.ok(Object.keys(boot.core.exports).length >= 298, 'ABI v5 export surface (297 functions + memory + linker globals)');
 
-    assert.deepEqual(calls, [CORE_V5_URL], 'only the dist-v5 core candidate is fetched');
+    assert.deepEqual(calls, [CORE_V5_URL], 'only the dist core candidate is fetched');
     assert.equal(calls.some((url) => url.includes('dist-v3') || url.includes('dist-v4')), false, 'no retired core URL fetched');
     assert.equal(calls.some((url) => url.includes('audit_layout_kernel')), false, 'no standalone layout kernel fetch');
 
@@ -358,10 +358,10 @@ test('M503/M518 ABI 5 capability mask contract: accepts 0x7ffffffe only, rejects
   }
 });
 
-test('M503/M555 ABI 5 core-only dist-v5 artifact exists and retired fixture bytes are in-memory synthetic', () => {
-  const v5Path = fileURLToPath(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url));
+test('M503/M555 ABI 5 core-only dist artifact exists and retired fixture bytes are in-memory synthetic', () => {
+  const v5Path = fileURLToPath(new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url));
   assert.ok(v5Path.length > 0);
-  for (const dir of ['dist', 'dist-v2', 'dist-v3', 'dist-v4']) {
+  for (const dir of ['dist-v1', 'dist-v2', 'dist-v3', 'dist-v4', 'dist-v5']) {
     assert.equal(existsSync(fileURLToPath(new URL(`../../crates/audit-core/${dir}/audit_core.wasm`, import.meta.url))), false, `${dir} artifact must not exist`);
   }
   assert.ok(CORE_V4_BYTES.byteLength > 0, 'synthetic retired-ABI fixture bytes built in memory');

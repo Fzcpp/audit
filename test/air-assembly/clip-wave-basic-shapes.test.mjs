@@ -16,7 +16,7 @@
 //  - pure hit-test helpers (`clipShapeBounds` / `clipShapeContainsPoint`).
 //
 // The assembly integration tests below run the kernel-only assembly
-// (committed unified core `crates/audit-core/dist-v5/audit_core.wasm`, ABI 5,
+// (committed unified core `crates/audit-core/dist/audit_core.wasm`, ABI 5,
 // kernel render plan): resolved clip geometry lands in the plan `clipTable`
 // (the item `auxHandle` indexes the row) for the kernel clip grammar
 // (polygon / inset / circle / ellipse); `rect()` / `xywh()` are not part of
@@ -51,7 +51,7 @@ import {
 import { createFakePlatform, createMockGL2, readFontShaperWasm } from './helpers.mjs';
 
 const VALUE_CORE_EXPORTS = new WebAssembly.Instance(
-  new WebAssembly.Module(new Uint8Array(fs.readFileSync(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url)))),
+  new WebAssembly.Module(new Uint8Array(fs.readFileSync(new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url)))),
   {},
 ).exports;
 const adapter = createValueCoreAdapter({
@@ -70,7 +70,7 @@ const parseClipPath = (text, options) => adapter.parseClipPath(text, options);
 
 const WASM = readFontShaperWasm();
 const CORE_WASM_BYTES = new Uint8Array(
-  fs.readFileSync(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url)),
+  fs.readFileSync(new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url)),
 );
 let unifiedCoreCache = null;
 function unifiedCore() {

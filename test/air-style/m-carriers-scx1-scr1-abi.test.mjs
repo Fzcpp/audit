@@ -1,7 +1,7 @@
 // M591: CARRA SCX1/SCR1 computed-extras carriers and the layout native
-// math-expression setter linked into the unified dist-v5 core.
+// math-expression setter linked into the unified dist core.
 //
-// Exercises the committed crates/audit-core/dist-v5/audit_core.wasm via raw
+// Exercises the committed crates/audit-core/dist/audit_core.wasm via raw
 // WebAssembly (no browser, no cargo):
 //   - 298 exports = 297 functions + memory (the __data_end/__heap_base linker
 //     globals are stripped at build time), abi 5, caps 0x7ffffffe, zero imports;
@@ -30,7 +30,7 @@ import { encodeTree } from '../air-style-kernel/tree-encode.mjs';
 
 const { bakeCssTextsToPrecompiledTable } = await import('../../tools/air-compiler/bake-rules.mjs');
 
-const WASM_BYTES = readFileSync(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url));
+const WASM_BYTES = readFileSync(new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url));
 
 const SCX1_MAGIC = 0x31584353;
 const SCR1_MAGIC = 0x31524353;
@@ -53,11 +53,11 @@ const CARRIER_EXPORTS = Object.freeze([
 
 function instantiate(bytes) {
   const module = new WebAssembly.Module(bytes);
-  assert.equal(WebAssembly.Module.imports(module).length, 0, 'dist-v5 must have zero imports');
+  assert.equal(WebAssembly.Module.imports(module).length, 0, 'dist must have zero imports');
   return { module, exports: new WebAssembly.Instance(module, {}).exports };
 }
 
-test('M591 dist-v5 surface: >=298 exports / >=297 functions / abi 5 / caps 0x7ffffffe and all 9 carrier exports', () => {
+test('M591 dist surface: >=298 exports / >=297 functions / abi 5 / caps 0x7ffffffe and all 9 carrier exports', () => {
   const { module, exports: ex } = instantiate(WASM_BYTES);
   const all = WebAssembly.Module.exports(module);
   const fns = all.filter((e) => e.kind === 'function').map((e) => e.name);
@@ -69,14 +69,14 @@ test('M591 dist-v5 surface: >=298 exports / >=297 functions / abi 5 / caps 0x7ff
   assert.equal(ex.air_core_abi_version(), 5);
   assert.equal(ex.air_core_capabilities() >>> 0, 0x7ffffffe);
   for (const name of CARRIER_EXPORTS) {
-    assert.ok(fns.includes(name), `dist-v5 must export ${name}`);
+    assert.ok(fns.includes(name), `dist must export ${name}`);
     assert.equal(typeof ex[name], 'function', `${name} must be callable`);
   }
   assert.equal(ex.air_style_extras_stride_u32(), SCX1_STRIDE_U32);
   assert.equal(ex.air_style_custom_props_stride_u32(), SCR1_STRIDE_U32);
 });
 
-test('M591 SCX1/SCR1 wire tables over a real style session on dist-v5', () => {
+test('M591 SCX1/SCR1 wire tables over a real style session on dist', () => {
   const { exports: ex } = instantiate(WASM_BYTES);
   assert.equal(ex.air_style_extras_stride_u32(), 48);
   assert.equal(ex.air_style_custom_props_stride_u32(), 5);

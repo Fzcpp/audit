@@ -10,7 +10,7 @@
  *   - rule resolution through the kernel harness matches an AST-selector
  *     harness row-for-row;
  *   - resolveStyleCoreSelectorParser exposes the kernel parser for bindings
- *     that advertise the 8 selector-parse exports (the unified core dist-v5)
+ *     that advertise the 8 selector-parse exports (the unified core dist)
  *     and returns null (JS fallback) for absent / partial surfaces (exports
  *     without selector-parse, partial exports, non-object input);
  *   - a complete selector surface with a wrong selector ABI fails closed.
@@ -248,7 +248,7 @@ test('M477 resolveStyleCoreSelectorParser: kernel parser for selector-parse surf
   assert.equal(fromHandle.mode, 'kernel');
   assert.deepEqual(fromHandle.parseSelectorList('div#app.card > span, *[hidden] + p'), parseSelectorList('div#app.card > span, *[hidden] + p'));
 
-  // Production default core dist-v5 advertises selector-parse.
+  // Production default core dist advertises selector-parse.
   assert.equal(hasSelectorKernelExports(coreV5.exports), true);
   const fromV5 = resolveStyleCoreSelectorParser({ exports: coreV5.exports, memory: coreV5.memory });
   assert.ok(fromV5 !== null);

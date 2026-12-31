@@ -7,7 +7,7 @@
  *
  * Every expectation is a CSS-spec literal / contract word value asserted
  * against the style-kernel resolver facade (`createStyleKernelResolver`) on
- * the committed unified core `crates/audit-core/dist-v5/audit_core.wasm`.
+ * the committed unified core `crates/audit-core/dist/audit_core.wasm`.
  */
 
 import test, { after, before } from 'node:test';
@@ -41,11 +41,11 @@ import {
   setValueCoreAdapterProvider,
 } from '../../src/air-style/value-core-adapter.mjs';
 
-const WASM_PATH = fileURLToPath(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url));
-const CORE_WASM_PATH = fileURLToPath(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url));
+const WASM_PATH = fileURLToPath(new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url));
+const CORE_WASM_PATH = fileURLToPath(new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url));
 
 // The VNode style proxy and layout-options text getters are kernel-only, so
-// bind inline + value core providers from the dist-v5 unified core for this
+// bind inline + value core providers from the dist unified core for this
 // suite (restoring any prior providers afterwards).
 const unifiedCoreInstance = new WebAssembly.Instance(
   new WebAssembly.Module(new Uint8Array(readFileSync(CORE_WASM_PATH))),
@@ -881,7 +881,7 @@ test('M250 kernel binding paths: standalone adapter + async loader + unified cor
     Array.from(standaloneResult.stylesV2.get(root.childNodes[0])),
   );
 
-  // Unified core dist-v5 (ABI 5) resolves identically to the standalone
+  // Unified core dist (ABI 5) resolves identically to the standalone
   // kernel; the `styleCore` alias routes through the same adapter.
   const coreBytes = new Uint8Array(readFileSync(CORE_WASM_PATH));
   const { instance: coreInstance } = await WebAssembly.instantiate(coreBytes, {});

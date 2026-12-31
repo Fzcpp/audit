@@ -8,10 +8,10 @@ import { UNIT } from '../../src/air-contracts/style-contract.mjs';
 
 // ADR-030/033: the JS duplicate value parser is retired; every value
 // evaluation below runs on the real Rust kernel through value-core-adapter
-// (committed dist-v5 unified core).
+// (committed dist unified core).
 const VALUE_CORE_EXPORTS = new WebAssembly.Instance(
   new WebAssembly.Module(
-    new Uint8Array(readFileSync(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url))),
+    new Uint8Array(readFileSync(new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url))),
   ),
   {},
 ).exports;

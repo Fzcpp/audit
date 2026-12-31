@@ -36,7 +36,7 @@ import {
 import { createValueCoreAdapter } from '../../src/air-style/value-core-adapter.mjs';
 
 const WASM_BYTES = readFileSync(
-  new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url),
+  new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url),
 );
 const VALUE_CORE_EXPORTS = new WebAssembly.Instance(
   new WebAssembly.Module(new Uint8Array(WASM_BYTES)),

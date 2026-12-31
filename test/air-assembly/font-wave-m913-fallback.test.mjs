@@ -84,7 +84,7 @@ test('M913 assembly: options.metricsProvider injection fails closed (FontAsset i
 
 test('M913 assembly real fonts (skipped without Windows fonts): multi-face fontId runs', { skip: !hasRealFonts }, () => {
   const wasmBytes = new Uint8Array(readFileSync(new URL(
-    '../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url,
+    '../../crates/audit-core/dist/audit_core.wasm', import.meta.url,
   )));
   const seg = new Uint8Array(readFileSync(SEG_PATH));
   const msyh = new Uint8Array(readFileSync(MSYH_PATH));

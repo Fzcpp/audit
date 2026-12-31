@@ -7,7 +7,7 @@
  * resolver.mjs), that svg-core-adapter.mjs no longer exports
  * SVG_CORE_CORE_ABI_VERSION_V4, and that real svg-query behavior (matchesMedia
  * media filtering, STYLE_V2_PAINT_WORD color slots, kernel-routed helpers and
- * serializeSvgNode on the configured dist-v5 core) works unchanged.
+ * serializeSvgNode on the configured dist core) works unchanged.
  */
 
 import test, { after, before } from 'node:test';
@@ -29,7 +29,7 @@ import { serializeSvgNode } from '../../src/air-svg/svg-serialize.mjs';
 
 const SVG_QUERY_PATH = new URL('../../src/air-svg/svg-query.mjs', import.meta.url);
 const SVG_CORE_ADAPTER_PATH = new URL('../../src/air-svg/svg-core-adapter.mjs', import.meta.url);
-const CORE_WASM_URL = new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url);
+const CORE_WASM_URL = new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url);
 
 const EXPECTED_SVG_QUERY_EXPORTS = [
   'ALLOWED_XML_ATTRS', 'ATTR_ESCAPE_MAP', 'BACKGROUND_SYNTH_NAMES', 'BAKE_PROPS', 'BAKE_PROPS_LIST',
@@ -187,7 +187,7 @@ test('M583 runtime export surfaces and leaf module identity match', async () => 
   assert.equal(paintTablesMod.STYLE_V2_PAINT_WORD, emitMod.STYLE_V2_PAINT_WORD);
 });
 
-test('M583 leaf matchesMedia and STYLE_V2_PAINT_WORD drive real svg-query helpers and dist-v5 core stays bound', () => {
+test('M583 leaf matchesMedia and STYLE_V2_PAINT_WORD drive real svg-query helpers and dist core stays bound', () => {
   const prev = snapshotState();
   try {
     const { binding, counts } = wrapExportsWithSpies();

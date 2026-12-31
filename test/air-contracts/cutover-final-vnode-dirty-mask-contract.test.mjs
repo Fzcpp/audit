@@ -1,7 +1,7 @@
 // M83 / KT30: kernel-only verification suite for the vnode-contract DIRTY
 // bitmasks (`mergeDirtyMask`, DIRTY/DIRTY_CLASS_MASK/DIRTY_LEVEL) and the
 // platform / ABI / capability contract validators, exercised against the
-// committed unified core `crates/audit-core/dist-v5/audit_core.wasm` in this
+// committed unified core `crates/audit-core/dist/audit_core.wasm` in this
 // worktree (ABI 5, 291 exports = 288 functions + 3 linker objects).
 //
 // Every expected number below is computed from CSS spec semantics (sRGB
@@ -106,7 +106,7 @@ import {
   validateCapabilities,
 } from '../../src/air-kernel-core/capability-router.mjs';
 
-const DIST_V5_URL = new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url);
+const DIST_V5_URL = new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url);
 const distV5Bytes = new Uint8Array(readFileSync(fileURLToPath(DIST_V5_URL)));
 const distV5Module = new WebAssembly.Module(distV5Bytes);
 const realExports = new WebAssembly.Instance(distV5Module, {}).exports;
@@ -299,10 +299,10 @@ test('KT30 cross-module DIRTY_CLASS_MASK/DIRTY_LEVEL conversions and declared in
 });
 
 // ---------------------------------------------------------------------------
-// 2. dist-v5 ABI surface + platform/ABI/capability validators
+// 2. dist ABI surface + platform/ABI/capability validators
 // ---------------------------------------------------------------------------
 
-test('KT30 committed dist-v5 exports 322 entries (321 fn + 1 memory) with ABI 5 capabilities and namespace ABI versions', () => {
+test('KT30 committed dist exports 322 entries (321 fn + 1 memory) with ABI 5 capabilities and namespace ABI versions', () => {
   assert.equal(distV5Bytes[0], 0x00);
   assert.equal(distV5Bytes[1], 0x61);
   assert.equal(distV5Bytes[2], 0x73);
@@ -656,7 +656,7 @@ test('KT30 value-core adapter decodes gradients, shadows, clip-path, easing and 
 });
 
 // ---------------------------------------------------------------------------
-// 6. style kernel resolver: computed layout/paint records from dist-v5
+// 6. style kernel resolver: computed layout/paint records from dist
 // ---------------------------------------------------------------------------
 
 test('KT30 style kernel resolver computes concrete layout, paint and side-table values', () => {

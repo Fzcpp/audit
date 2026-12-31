@@ -648,7 +648,7 @@ export const ABI_PROFILES = Object.freeze({
   }),
 });
 
-export const RETIRED_ABI_MESSAGE = 'ABI v1..v4 unified core artifacts are retired; build/verify ABI 5 dist-v5 only';
+export const RETIRED_ABI_MESSAGE = 'ABI v1..v4 unified core artifacts are retired; build/verify ABI 5 dist only';
 
 export function resolveAbiProfile(abi) {
   const key = abi === undefined || abi === null ? 5 : abi;
@@ -889,7 +889,7 @@ export function verifyCoreWasm(input, options = {}) {
 }
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
-const DEFAULT_DIST_V5 = path.resolve(HERE, '..', 'dist-v5', 'audit_core.wasm');
+const DEFAULT_DIST_V5 = path.resolve(HERE, '..', 'dist', 'audit_core.wasm');
 export const DEFAULT_DIST = DEFAULT_DIST_V5;
 
 export function parseVerifyArgs(argv) {
