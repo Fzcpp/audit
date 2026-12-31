@@ -174,8 +174,8 @@
  * Conversion limits (documented, fail-safe):
  *   - Grid tracks are serialized back to canonical CSS track strings because air-layout's
  *     `getGridStyle` consumes raw CSS declaration objects (structured `{ type }` track objects
- *     are ignored by its parser). Units are validated through `parseLength` (value core
- *     when bound, else values.mjs) and numbers are exponent-free, so parse -> serialize -> parse is the identity for every shape
+ *     are ignored by its parser). Units are validated through the bound value core adapter's
+ *     `parseLength` (fail-closed when unbound) and numbers are exponent-free, so parse -> serialize -> parse is the identity for every shape
  *     `values.mjs parseGridTrackList` emits (M1494).
  *   - Named grid lines (`[name]`), custom line identifiers and `span N name` forms are preserved
  *     in the serialized track-list string only for line names; air-layout ignores line names and
@@ -231,13 +231,12 @@ import {
   evaluateCalc,
   expandShorthand,
   isShorthand,
-  parseFontStyle,
-  parseLength,
   parseTextOverflow,
   resolveVars,
   shorthandLonghands,
 } from '../air-style/values.mjs';
 import {
+  VALUE_CORE_ADAPTER_ERROR,
   ValueCoreAdapterError,
   resolveValueCoreAdapter,
 } from '../air-style/value-core-adapter.mjs';
@@ -249,7 +248,8 @@ import {
   parseTableLayout,
 } from '../air-style/table-style.mjs';
 import { isElementNode, matchSelector } from '../air-style/selector.mjs';
-import { matchesMedia, StyleResolver } from '../air-style/resolver.mjs';
+import { matchesMedia } from '../air-style/media-query.mjs';
+import { StyleResolver } from '../air-style/resolver.mjs';
 import { parseCssDeclarations } from './css-text.mjs';
 import { AIR_ASSEMBLY_ERROR, airAssemblyError, errorMessage } from './errors.mjs';
 import {
@@ -395,20 +395,35 @@ function formatTrackNumber(value) {
   return match[1] === '-' ? `-${expanded}` : expanded;
 }
 
-// Validate a track length unit through canonical `parseLength` (value core
-// when bound, else values.mjs) unit table (px/%/em/rem/vw/vh/ch) instead of keeping a duplicate list.
+// Validate a track length unit through the bound value core adapter's `parseLength`
+// unit table (px/%/em/rem/vw/vh/ch) instead of keeping a duplicate list; fail closed
+// with ValueCoreAdapterError when no adapter is bound.
 // M43: the seven canonical units resolve through a frozen membership table
 // (a pure speed-up of the same `parseLength` probe); every other string
 // still falls through to the probe, so exotic units keep byte-identical
 // validation (including quirks such as surrounding whitespace failing).
 function parseLengthValue(text) {
   const adapter = resolveValueCoreAdapter();
-  return adapter !== null ? adapter.parseLength(text) : parseLength(text);
+  if (adapter === null || adapter === undefined) {
+    throw new ValueCoreAdapterError(
+      'value core adapter: parseLength requires a bound value core adapter (no JS parser fallback)',
+      VALUE_CORE_ADAPTER_ERROR.MISSING_EXPORTS,
+      { operation: 'parseLength', reason: 'value-core-adapter-unbound' },
+    );
+  }
+  return adapter.parseLength(text);
 }
 
 function parseFontStyleValue(text) {
   const adapter = resolveValueCoreAdapter();
-  return adapter !== null ? adapter.parseFontStyle(text) : parseFontStyle(text);
+  if (adapter === null || adapter === undefined) {
+    throw new ValueCoreAdapterError(
+      'value core adapter: parseFontStyle requires a bound value core adapter (no JS parser fallback)',
+      VALUE_CORE_ADAPTER_ERROR.MISSING_EXPORTS,
+      { operation: 'parseFontStyle', reason: 'value-core-adapter-unbound' },
+    );
+  }
+  return adapter.parseFontStyle(text);
 }
 
 const CANONICAL_TRACK_UNITS = new Set(['px', '%', 'em', 'rem', 'vw', 'vh', 'ch']);
@@ -464,7 +479,7 @@ const SIMPLE_TRACK_TYPES = new Set(['length', 'fr', 'auto', 'min-content', 'max-
  * air-layout's `getGridStyle` consumes raw CSS declaration objects and ignores structured track
  * objects (`{ type, ... }`), so the serializer must emit syntax its parser understands. Output is
  * canonical and lossless for every shape `parseGridTrackList` emits — units are validated through
- * `parseLength` (value core when bound, else values.mjs) and numbers are exponent-free — so parse -> serialize -> parse is the
+ * the bound value core adapter's `parseLength` (fail-closed when unbound) and numbers are exponent-free — so parse -> serialize -> parse is the
  * identity. Unknown shapes degrade to `auto`. `calc()` tracks keep the documented contract:
  * evaluated to px when a calc context is available and the expression has no `%`, otherwise
  * `auto` (air-layout's track parser cannot read `calc()`, and `%` calc bases are container-sized).
@@ -2142,8 +2157,8 @@ export function createResolverLayoutHooks(resolver, options = {}) {
   const normalizeWordBreakKeyword = keywordNormalizer(WORD_BREAK_KEYWORDS);
   const normalizeOverflowWrapKeyword = keywordNormalizer(OVERFLOW_WRAP_KEYWORDS);
 
-  // M1494: base keyword/angle validation delegates to canonical `parseFontStyle`
-  // (value core when bound, else values.mjs; rejects bare angles like `10deg` exactly like the
+  // M1494: base keyword/angle validation delegates to the bound value core adapter's
+  // `parseFontStyle` (fail-closed when unbound; rejects bare angles like `10deg` exactly like the
   // resolver). An explicit `oblique <angle>` keeps its angle text for the
   // air-font descriptor consumers (locked by M1057 tests), while `parseFontStyle`
   // itself normalizes the angle to `oblique`.
@@ -3531,10 +3546,6 @@ export const LAYOUT_CORE_CAP_RENDER_BG_GEOMETRY = 0x800000;
 export const LAYOUT_CORE_KNOWN_CAP_MASK_V5 = 0x7ffffffe;
 // Default (unversioned) known mask: the ABI 5 mask is the only accepted one.
 export const LAYOUT_CORE_KNOWN_CAP_MASK = LAYOUT_CORE_KNOWN_CAP_MASK_V5;
-// Retired ABI 3/v4 names kept as ABI 5 aliases for out-of-scope importers; no
-// code path below accepts a v1-v4 core or a narrower mask.
-export const LAYOUT_CORE_ABI_VERSION_V4 = LAYOUT_CORE_ABI_VERSION_V5;
-export const LAYOUT_CORE_KNOWN_CAP_MASK_V3 = LAYOUT_CORE_KNOWN_CAP_MASK_V5;
 
 const INJECTION_GROUPS = Object.freeze([
   Object.freeze({ group: 'core', keys: LAYOUT_CORE_BINDING_KEYS }),
