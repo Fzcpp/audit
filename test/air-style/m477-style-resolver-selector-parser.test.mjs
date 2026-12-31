@@ -12,7 +12,8 @@
  *   - resolveStyleCoreSelectorParser exposes the kernel parser for bindings
  *     that advertise the 8 selector-parse exports (dist-selector wasm,
  *     dist-v5 unified core) and returns null (JS fallback) for absent /
- *     partial surfaces (dist-v4 core, partial exports, non-object input);
+ *     partial surfaces (exports without selector-parse, partial exports,
+ *     non-object input);
  *   - a complete selector surface with a wrong selector ABI fails closed.
  */
 
@@ -38,9 +39,6 @@ import { append, el, resetIds } from './helpers.mjs';
 const SELECTOR_WASM_PATH = fileURLToPath(
   new URL('../../crates/audit-style-kernel/dist-selector/audit_style_kernel.wasm', import.meta.url),
 );
-const CORE_V4_WASM_PATH = fileURLToPath(
-  new URL('../../crates/audit-core/dist-v4/audit_core.wasm', import.meta.url),
-);
 const CORE_V5_WASM_PATH = fileURLToPath(
   new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url),
 );
@@ -52,7 +50,6 @@ function instantiate(path) {
 }
 
 const selectorWasm = instantiate(SELECTOR_WASM_PATH);
-const coreV4 = instantiate(CORE_V4_WASM_PATH);
 const coreV5 = instantiate(CORE_V5_WASM_PATH);
 
 const SELECTOR_MATRIX = [
@@ -285,9 +282,17 @@ test('M477 resolveStyleCoreSelectorParser: kernel parser for selector-parse surf
   assert.equal(resolveStyleCoreSelectorParser(42), null);
   assert.equal(resolveStyleCoreSelectorParser({}), null);
 
-  // dist-v4 unified core: no selector-parse exports -> JS fallback.
-  assert.equal(hasSelectorKernelExports(coreV4.exports), false);
-  assert.equal(resolveStyleCoreSelectorParser({ exports: coreV4.exports, memory: coreV4.memory }), null);
+  // Surface without selector-parse exports -> JS fallback.
+  const noSelectorParse = new Proxy(coreV5.exports, {
+    get(target, prop, receiver) {
+      if (typeof prop === 'string' && prop.startsWith('air_style_selector_') && !prop.startsWith('air_style_selector_query_')) {
+        return undefined;
+      }
+      return Reflect.get(target, prop, receiver);
+    },
+  });
+  assert.equal(hasSelectorKernelExports(noSelectorParse), false);
+  assert.equal(resolveStyleCoreSelectorParser({ exports: noSelectorParse, memory: coreV5.memory }), null);
 
   // Partial selector surface is treated as absent -> JS fallback.
   const partial = { ...selectorWasm.exports };
