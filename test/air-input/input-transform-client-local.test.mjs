@@ -19,10 +19,40 @@ import {
 import { hitTestDocument } from '../../src/air-input/hit-test.mjs';
 import { getHitRect, normalizeTransformMatrix, readStyleTransform } from '../../src/air-input/transform.mjs';
 import { createVirtualDocument } from '../../src/air-vnode/index.mjs';
-import { parseTransform, resolveTransformPercentMatrix, StyleResolver } from '../../src/air-style/resolver.mjs';
+import { resolveTransformPercentMatrix } from '../../src/air-style/transform-percent.mjs';
+import {
+  createValueCoreAdapter,
+  getValueCoreAdapterProvider,
+  resolveValueCoreAdapter,
+  setValueCoreAdapterProvider,
+} from '../../src/air-style/value-core-adapter.mjs';
+import { createKernelTestHarness } from '../air-style/helpers/kernel-test-harness.mjs';
+import fs from 'node:fs';
 import { layoutTree } from '../air-layout/helpers.mjs';
 import { STYLE_V2_SIDE_REF } from '../../src/air-contracts/style-record-v2.mjs';
 import { doc, el } from '../air-style/helpers.mjs';
+
+// The transform parser lives in the unified value core; bind the committed
+// dist-v5 core once so `parseTransform` returns the kernel's {matrix, pctW, pctH}
+// record (the JS values.mjs parser is retired as an oracle).
+const TRANSFORM_CORE_EXPORTS = new WebAssembly.Instance(
+  new WebAssembly.Module(new Uint8Array(fs.readFileSync(
+    new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url),
+  ))),
+  {},
+).exports;
+const priorValueProvider = getValueCoreAdapterProvider();
+setValueCoreAdapterProvider(createValueCoreAdapter({
+  exports: TRANSFORM_CORE_EXPORTS,
+  memory: TRANSFORM_CORE_EXPORTS.memory,
+}));
+test.after(() => {
+  setValueCoreAdapterProvider(priorValueProvider);
+});
+
+function parseTransform(css) {
+  return resolveValueCoreAdapter().parseTransform(css);
+}
 
 function assertClose(actual, expected, eps = 1e-9, msg = 'value') {
   assert.ok(
@@ -322,15 +352,17 @@ test('CSS percentage translate resolves against box size before identity check (
   ]) {
     const fromCss = normalizeTransformMatrix(css, { boxWidth: BOX.width, boxHeight: BOX.height });
     const fromStyleParser = resolveTransformPercentMatrix(parseTransform(css), BOX.width, BOX.height);
-    assertMatrixClose(fromCss, fromStyleParser, 1e-9, css);
+    // The kernel transform parser stores its matrix in f32 words, so the
+    // resolved record carries ~1e-7 precision vs the JS double path.
+    assertMatrixClose(fromCss, fromStyleParser, 1e-6, css);
     const docPt = localToDocumentPoint(BOX, css, 12, 18);
     assertFinitePoint(docPt);
     assertPointClose(documentToLocalPoint(BOX, css, docPt), { x: 12, y: 18 }, 1e-9, `${css} round-trip`);
     assertPointClose(
       documentToLocalPoint(BOX, fromStyleParser, docPt),
       documentToLocalPoint(BOX, css, docPt),
-      1e-9,
-      `${css} css vs air-style matrix`,
+      1e-6,
+      `${css} css vs kernel-parsed matrix`,
     );
   }
 });
@@ -358,7 +390,7 @@ test('M922/M947 {matrix, pctW, pctH} records and descriptors keep percent coeffi
   const combinedExpected = localToDocumentPoint(BOX, [2, 0, 0, 2, 35, 0], 10, 20);
   assertPointClose(localToDocumentPoint(BOX, combinedRecord, 10, 20), combinedExpected);
 
-  // End-to-end StyleResolver side-table + StyleRecord ref + layout box (pre-transform rect).
+  // End-to-end style-kernel transform side-table + StyleRecord ref + layout box (pre-transform rect).
   const child = el('div', {
     style: {
       position: 'absolute', left: '100px', top: '100px', width: '50px', height: '50px',
@@ -371,16 +403,16 @@ test('M922/M947 {matrix, pctW, pctH} records and descriptors keep percent coeffi
   root.documentElement = child;
   root.ownerDocument = root;
   child.ownerDocument = root;
-  const resolver = new StyleResolver();
+  const resolver = createKernelTestHarness([]);
   const res = resolver.resolveTree(root, { viewport: { width: 1000, height: 900 } });
   const v2Tables = resolver.getStyleRecordV2SideTables();
   const layout = layoutTree(root, {
     viewport: { width: 1000, height: 900 },
-    getStyleRecordV2: (n) => res.stylesV2.get(n) || null,
+    getStyleRecordV2: (n) => resolver.getStyleRecordV2(n) || null,
     getStyleRecordV2SideTables: () => v2Tables,
   });
   const layoutBox = layout.nodes.get(child);
-  const row = res.stylesV2.get(child);
+  const row = resolver.getStyleRecordV2(child);
   const ref = row[STYLE_V2_SIDE_REF.transformTableId] >>> 0;
   const rawSideRecord = v2Tables.transforms[ref - 1];
   assert.ok(rawSideRecord && rawSideRecord.matrix, 'v2 side table stores transform record');
@@ -405,6 +437,7 @@ test('M922/M947 {matrix, pctW, pctH} records and descriptors keep percent coeffi
     { x: 10, y: 20 },
     1e-9,
   );
+  resolver.dispose();
 
   // Hostile getters on matrix/pct fields never throw out of the mapping helpers.
   const hostile = {};
