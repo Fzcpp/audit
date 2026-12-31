@@ -1,8 +1,8 @@
 // M130: pure JS style kernel namespace adapter driven by injected unified-core
 // exports/memory (and standalone style exports). Mock exports cover session
 // lifecycle, registerRules/setTree/resolve, 128-word record/error/SST1 byte
-// readers, fail-closed ABI/capability/memory validation, and the fallback /
-// report interface that leaves the default JS StyleResolver untouched.
+// readers, fail-closed ABI 5 / capability / memory validation, and the unbound /
+// report interface whose default resolver is 'kernel'.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -37,13 +37,13 @@ import {
   isStyleCoreAdapter,
   resolveStyleCoreAdapter,
 } from '../../src/air-style/style-core-adapter.mjs';
-import { CORE_STYLE_EXPORTS } from '../../src/air-kernel-core/core-loader.mjs';
+import { CORE_ABI_VERSION, CORE_STYLE_EXPORTS, CORE_STYLE_EXPORTS_V5 } from '../../src/air-kernel-core/core-loader.mjs';
 import { STYLE_RECORD_V2_STRIDE_WORDS } from '../../src/air-contracts/style-record-v2.mjs';
 import { SIDE_TABLE_KIND } from '../../src/air-contracts/style-side-tables-core.mjs';
 import { StyleResolver } from '../../src/air-style/resolver.mjs';
 import { el } from './helpers.mjs';
 
-const DEFAULT_CAPS = STYLE_CORE_CAPABILITY.STYLE | STYLE_CORE_CAPABILITY.SHARED_MEMORY;
+const DEFAULT_CAPS = STYLE_CORE_KNOWN_CAPABILITIES;
 const PAGE = 65536;
 const RECORDS_OFFSET = 8192;
 const INPUT_PTR = 1024;
@@ -201,7 +201,7 @@ function makeMock(options = {}) {
     air_style_abi_version() {
       log('air_style_abi_version', []);
       if (state.overrides.throwOn === 'air_style_abi_version') throw new Error('abi boom');
-      return state.overrides.styleAbiVersion === undefined ? 1 : state.overrides.styleAbiVersion;
+      return state.overrides.styleAbiVersion === undefined ? STYLE_KERNEL_ABI_VERSION : state.overrides.styleAbiVersion;
     },
     air_style_session_new() {
       log('air_style_session_new', []);
@@ -346,7 +346,7 @@ function makeMock(options = {}) {
     exportsObj.air_core_abi_version = function coreAbiVersion() {
       log('air_core_abi_version', []);
       if (state.overrides.throwOn === 'air_core_abi_version') throw new Error('core abi boom');
-      return state.overrides.coreAbiVersion === undefined ? 1 : state.overrides.coreAbiVersion;
+      return state.overrides.coreAbiVersion === undefined ? STYLE_CORE_ABI_VERSION : state.overrides.coreAbiVersion;
     };
     exportsObj.air_core_capabilities = function coreCapabilities() {
       log('air_core_capabilities', []);
@@ -374,13 +374,15 @@ function withCore(exportsObj, abiFn, capsFn) {
 }
 
 function coreFuncs(mock) {
-  return withCore(styleOnly(mock.exports), () => 1, () => DEFAULT_CAPS);
+  return withCore(styleOnly(mock.exports), () => STYLE_CORE_ABI_VERSION, () => DEFAULT_CAPS);
 }
 
 test('M130 module contract: constants align with contracts, core-loader and ABI surface', () => {
   assert.equal(STYLE_CORE_ADAPTER_NAME, 'style-core-adapter');
-  assert.equal(STYLE_CORE_DEFAULT_RESOLVER, 'js');
-  assert.equal(STYLE_CORE_ABI_VERSION, 3);
+  assert.equal(STYLE_CORE_DEFAULT_RESOLVER, 'kernel');
+  assert.equal(STYLE_CORE_ABI_VERSION, 5);
+  assert.equal(STYLE_CORE_ABI_VERSION, STYLE_CORE_ABI_VERSION_V5);
+  assert.equal(STYLE_CORE_ABI_VERSION, CORE_ABI_VERSION);
   assert.equal(STYLE_KERNEL_ABI_VERSION, 1);
   assert.equal(STYLE_CORE_RECORD_WORDS, 128);
   assert.equal(STYLE_CORE_RECORD_WORDS, STYLE_RECORD_V2_STRIDE_WORDS);
@@ -419,14 +421,15 @@ test('M130 module contract: constants align with contracts, core-loader and ABI 
   assert.equal(STYLE_CORE_KNOWN_CAPABILITIES_V5, 0x7ffffffe);
   assert.equal(STYLE_CORE_ABI_VERSION_V4, 4);
   assert.equal(STYLE_CORE_ABI_VERSION_V5, 5);
-  assert.deepEqual([...STYLE_CORE_SUPPORTED_ABI_VERSIONS], [1, 2, 3, 4, 5]);
+  assert.deepEqual([...STYLE_CORE_SUPPORTED_ABI_VERSIONS], [STYLE_CORE_ABI_VERSION]);
 
   assert.equal(STYLE_CORE_FUNCTION_EXPORTS.length, 15);
   assert.equal(new Set(STYLE_CORE_FUNCTION_EXPORTS).size, 15);
   for (const name of STYLE_CORE_FUNCTION_EXPORTS) {
     assert.ok(name.startsWith('air_style_'), `${name} must stay in the air_style_* namespace`);
   }
-  assert.deepEqual([...STYLE_CORE_FUNCTION_EXPORTS], [...CORE_STYLE_EXPORTS]);
+  assert.ok(STYLE_CORE_FUNCTION_EXPORTS.every((name) => CORE_STYLE_EXPORTS.includes(name)));
+  assert.ok(STYLE_CORE_FUNCTION_EXPORTS.every((name) => CORE_STYLE_EXPORTS_V5.includes(name)));
   assert.equal(STYLE_CORE_REQUIRED_EXPORTS.length, 16);
   assert.equal(STYLE_CORE_REQUIRED_EXPORTS[0], 'memory');
   assert.deepEqual([...STYLE_CORE_REQUIRED_EXPORTS.slice(1)], [...STYLE_CORE_FUNCTION_EXPORTS]);
@@ -500,7 +503,7 @@ test('M130 module contract: constants align with contracts, core-loader and ABI 
   assert.equal(apr1StatusToJsErrorName('x'), null);
 });
 
-test('M130 default/fallback interface: no source returns null and reports js-resolver fallback', () => {
+test('M130 unbound interface: no source returns null and reports kernel default mode', () => {
   assert.equal(resolveStyleCoreAdapter(), null);
   assert.equal(resolveStyleCoreAdapter(undefined), null);
   assert.equal(resolveStyleCoreAdapter(null), null);
@@ -527,8 +530,8 @@ test('M130 default/fallback interface: no source returns null and reports js-res
     useCore: false,
     fallback: true,
     reason: 'no-core-source',
-    defaultResolver: 'js',
-    mode: 'js-resolver',
+    defaultResolver: 'kernel',
+    mode: 'kernel',
     source: null,
     abiVersion: 1,
     coreAbiVersion: null,
@@ -547,11 +550,12 @@ test('M130 default/fallback interface: no source returns null and reports js-res
     assert.ok(Object.isFrozen(report.sessions));
   }
 
-  // The default pure-JS StyleResolver remains the default and works untouched.
+  // Standalone StyleResolver still works without a bound core adapter; the
+  // adapter itself never reports a JS resolver fallback.
   const resolver = new StyleResolver();
   const node = el('div');
   const result = resolver.resolveTree(node, { viewport: { width: 100, height: 100 } });
-  assert.ok(result.styles.has(node));
+  assert.ok(result.stylesV2.has(node));
   assert.equal(resolveStyleCoreAdapter(), null);
 });
 
@@ -693,8 +697,8 @@ test('M130 unified-core injection: exports+memory, wrappers, aliases, instance a
     assert.ok(isStyleCoreAdapter(adapter), entry.label);
     assert.equal(adapter.namespace, 'style', entry.label);
     assert.equal(adapter.mode, 'unified-core', entry.label);
-    assert.equal(adapter.abiVersion, 1, entry.label);
-    assert.equal(adapter.coreAbiVersion, 1, entry.label);
+    assert.equal(adapter.abiVersion, STYLE_KERNEL_ABI_VERSION, entry.label);
+    assert.equal(adapter.coreAbiVersion, STYLE_CORE_ABI_VERSION, entry.label);
     assert.equal(adapter.capabilities, DEFAULT_CAPS, entry.label);
     assert.equal(adapter.source, entry.source, entry.label);
     assert.equal(typeof adapter.exports, 'object', entry.label);
@@ -702,8 +706,8 @@ test('M130 unified-core injection: exports+memory, wrappers, aliases, instance a
     assert.equal(adapter.memory, entry.mock.memory, entry.label);
     assert.equal(adapter.disposed, false, entry.label);
     assert.equal(adapter.hasCapability(STYLE_CORE_CAPABILITY.STYLE), true, entry.label);
-    assert.equal(adapter.hasCapability(STYLE_CORE_CAPABILITY.SHARED_MEMORY), true, entry.label);
-    assert.equal(adapter.hasCapability(STYLE_CORE_CAPABILITY.LAYOUT), false, entry.label);
+    assert.equal(adapter.hasCapability(STYLE_CORE_CAPABILITY.SHARED_MEMORY), (DEFAULT_CAPS & STYLE_CORE_CAPABILITY.SHARED_MEMORY) !== 0, entry.label);
+    assert.equal(adapter.hasCapability(STYLE_CORE_CAPABILITY.LAYOUT), (DEFAULT_CAPS & STYLE_CORE_CAPABILITY.LAYOUT) !== 0, entry.label);
     assert.equal(adapter.hasCapability(STYLE_CORE_CAPABILITY.RESERVED), false, entry.label);
     assert.equal(adapter.hasCapability(0), false, entry.label);
     assert.equal(adapter.hasCapability('4'), false, entry.label);
@@ -720,11 +724,11 @@ test('M130 unified-core injection: exports+memory, wrappers, aliases, instance a
       useCore: true,
       fallback: false,
       reason: null,
-      defaultResolver: 'js',
+      defaultResolver: STYLE_CORE_DEFAULT_RESOLVER,
       mode: 'unified-core',
       source: entry.source,
-      abiVersion: 1,
-      coreAbiVersion: 1,
+      abiVersion: STYLE_KERNEL_ABI_VERSION,
+      coreAbiVersion: STYLE_CORE_ABI_VERSION,
       capabilities: DEFAULT_CAPS,
       hasStyleCapability: true,
       recordWords: 128,
@@ -791,7 +795,7 @@ test('M130 standalone style injection (no unified-core probes) and unified-surfa
   assert.equal(standaloneReport.hasStyleCapability, false);
   assert.equal(standaloneReport.available, true);
   assert.equal(standaloneReport.fallback, false);
-  assert.equal(standaloneReport.defaultResolver, 'js');
+  assert.equal(standaloneReport.defaultResolver, 'kernel');
   assert.equal(standalone.resolve({ rules: APR1_BYTES, tree: TREE_BYTES }).nodeCount, 3);
   assert.equal(standalone.dispose(), true);
 
@@ -810,7 +814,7 @@ test('M130 standalone style injection (no unified-core probes) and unified-surfa
     STYLE_CORE_KNOWN_CAPABILITIES,
   ]) {
     const adapter = createStyleCoreAdapter({
-      exports: withCore(sfuncs, () => 3, () => mask),
+      exports: withCore(sfuncs, () => STYLE_CORE_ABI_VERSION, () => mask),
       memory: styleOnlyMock.memory,
     });
     assert.equal(adapter.capabilities, mask);
@@ -871,41 +875,56 @@ test('M130 unified-core ABI/capability checks fail closed', () => {
   const funcs = styleOnly(mock.exports);
   const mem = mock.memory;
 
-  for (const abi of [6, 0, 1.5, '1', null]) {
-    expectAdapterError(
-      () => createStyleCoreAdapter({ exports: withCore(funcs, () => abi, () => DEFAULT_CAPS), memory: mem }),
-      STYLE_CORE_ADAPTER_ERROR.CORE_ABI_VERSION_MISMATCH,
-      (err) => err.expected === 3 && err.abiVersion === abi && Array.isArray(err.supported),
-    );
-  }
-  // M256: ABI 1/2/3 handles with their per-ABI known masks are all accepted;
-  // v3 unlocks CAP_ARENA_HANDOFF (0x1000); v2 keeps rejecting it as unknown.
-  // M376: ABI 4 (known mask 0x7ffe) is accepted as v3-or-better.
-  // M444/M456/M518: ABI 5 (known mask 0x7ffffffe) is accepted as v3-or-better.
+  // Retired core ABI 1–4 are rejected fail-closed with their historical masks.
   for (const [abi, mask] of [
     [1, 0x7e],
+    [1, 0x1004],
     [2, 0xffe],
     [3, 0x1ffe],
     [3, 0x1000 | STYLE_CORE_CAPABILITY.STYLE],
-    [4, 0x7ffe],
+    [4, STYLE_CORE_KNOWN_CAPABILITIES_V4],
     [4, 0x6000 | STYLE_CORE_CAPABILITY.STYLE],
-    [5, 0xfffffe],
-    [5, 0x7ffffffe],
-    [5, 0x7ffffffe & ~0x800000],
+  ]) {
+    expectAdapterError(
+      () => createStyleCoreAdapter({ exports: withCore(funcs, () => abi, () => mask), memory: mem }),
+      STYLE_CORE_ADAPTER_ERROR.CORE_ABI_VERSION_MISMATCH,
+      (err) => err.expected === STYLE_CORE_ABI_VERSION
+        && err.abiVersion === abi
+        && Array.isArray(err.supported)
+        && err.supported.length === 1
+        && err.supported[0] === STYLE_CORE_ABI_VERSION,
+    );
+  }
+  for (const abi of [6, 0, -1, 1.5, '5', null, undefined]) {
+    expectAdapterError(
+      () => createStyleCoreAdapter({ exports: withCore(funcs, () => abi, () => DEFAULT_CAPS), memory: mem }),
+      STYLE_CORE_ADAPTER_ERROR.CORE_ABI_VERSION_MISMATCH,
+      (err) => err.expected === STYLE_CORE_ABI_VERSION && err.abiVersion === abi && Array.isArray(err.supported),
+    );
+  }
+  // Only ABI 5 (known mask 0x7ffffffe) is accepted; any known subset mask with
+  // bit 0 clear and the STYLE bit set is valid on an ABI 5 core.
+  for (const mask of [
+    STYLE_CORE_CAPABILITY.STYLE,
+    DEFAULT_CAPS,
+    0xfffffe,
+    STYLE_CORE_KNOWN_CAPABILITIES_V4,
+    STYLE_CORE_KNOWN_CAPABILITIES,
+    STYLE_CORE_KNOWN_CAPABILITIES & ~0x800000,
   ]) {
     const adapter = createStyleCoreAdapter({
-      exports: withCore(funcs, () => abi, () => mask),
+      exports: withCore(funcs, () => STYLE_CORE_ABI_VERSION, () => mask),
       memory: mem,
     });
     assert.equal(adapter.mode, 'unified-core');
-    assert.equal(adapter.coreAbiVersion, abi);
+    assert.equal(adapter.coreAbiVersion, STYLE_CORE_ABI_VERSION);
     assert.equal(adapter.capabilities, mask);
     assert.equal(adapter.hasCapability(STYLE_CORE_CAPABILITY.STYLE), true);
     assert.equal(adapter.dispose(), true);
   }
-  for (const [abi, mask] of [[1, 0xffe], [2, 0x1ffe], [3, 0x7ffe], [4, 0xfffffe], [5, 0x7ffffffe | (1 << 31)]]) {
+  for (const mask of [0x80000000, 0x80000004, STYLE_CORE_KNOWN_CAPABILITIES + 0x80000000]) {
     expectAdapterError(
-      () => createStyleCoreAdapter({ exports: withCore(funcs, () => abi, () => mask), memory: mem }),
+      () => createStyleCoreAdapter({ exports: withCore(funcs, () => STYLE_CORE_ABI_VERSION, () => mask), memory: mem }),
       STYLE_CORE_ADAPTER_ERROR.CAPABILITIES_INVALID,
       (err) => err.reason === 'unknown-bits' && err.unknownBits !== 0,
     );
@@ -920,7 +939,7 @@ test('M130 unified-core ABI/capability checks fail closed', () => {
   );
   expectAdapterError(
     () => createStyleCoreAdapter({
-      exports: withCore(funcs, () => 1, () => { throw new Error('caps boom'); }),
+      exports: withCore(funcs, () => STYLE_CORE_ABI_VERSION, () => { throw new Error('caps boom'); }),
       memory: mem,
     }),
     STYLE_CORE_ADAPTER_ERROR.CORE_PROBE_FAILED,
@@ -930,28 +949,28 @@ test('M130 unified-core ABI/capability checks fail closed', () => {
   const badMasks = [NaN, Infinity, -Infinity, -1, 1.5, 0x100000000, '4', {}, [], null, undefined, true, 4n];
   for (const mask of badMasks) {
     expectAdapterError(
-      () => createStyleCoreAdapter({ exports: withCore(funcs, () => 1, () => mask), memory: mem }),
+      () => createStyleCoreAdapter({ exports: withCore(funcs, () => STYLE_CORE_ABI_VERSION, () => mask), memory: mem }),
       STYLE_CORE_ADAPTER_ERROR.CAPABILITIES_INVALID,
       (err) => err.reason === 'not-u32' && Object.is(err.capabilities, mask),
     );
   }
-  for (const mask of [STYLE_CORE_CAPABILITY.RESERVED, 0x7f, 0xffffffff, 0x05 | STYLE_CORE_CAPABILITY.STYLE]) {
+  for (const mask of [STYLE_CORE_CAPABILITY.RESERVED, 0x7f, 0xffffffff, STYLE_CORE_CAPABILITY.RESERVED | STYLE_CORE_CAPABILITY.STYLE]) {
     expectAdapterError(
-      () => createStyleCoreAdapter({ exports: withCore(funcs, () => 1, () => mask), memory: mem }),
+      () => createStyleCoreAdapter({ exports: withCore(funcs, () => STYLE_CORE_ABI_VERSION, () => mask), memory: mem }),
       STYLE_CORE_ADAPTER_ERROR.CAPABILITIES_INVALID,
       (err) => err.reason === 'reserved-bit-set' && err.capabilities === (mask >>> 0),
     );
   }
-  for (const mask of [0x2000, 0x2000 | DEFAULT_CAPS, 0x80000004, 0x1000004, 0x1ffe | 0x2000]) {
+  for (const mask of [0x80000002 + STYLE_CORE_CAPABILITY.STYLE, 0x80000004, STYLE_CORE_KNOWN_CAPABILITIES + 0x80000000]) {
     expectAdapterError(
-      () => createStyleCoreAdapter({ exports: withCore(funcs, () => 1, () => mask), memory: mem }),
+      () => createStyleCoreAdapter({ exports: withCore(funcs, () => STYLE_CORE_ABI_VERSION, () => mask), memory: mem }),
       STYLE_CORE_ADAPTER_ERROR.CAPABILITIES_INVALID,
       (err) => err.reason === 'unknown-bits' && err.unknownBits !== 0 && err.capabilities === (mask >>> 0),
     );
   }
   for (const mask of [0, STYLE_CORE_CAPABILITY.LAYOUT, 0x3a, 0x7a]) {
     expectAdapterError(
-      () => createStyleCoreAdapter({ exports: withCore(funcs, () => 1, () => mask), memory: mem }),
+      () => createStyleCoreAdapter({ exports: withCore(funcs, () => STYLE_CORE_ABI_VERSION, () => mask), memory: mem }),
       STYLE_CORE_ADAPTER_ERROR.CAPABILITY_UNSUPPORTED,
       (err) => err.namespace === 'style'
         && err.requiredBit === STYLE_CORE_CAPABILITY.STYLE
@@ -963,7 +982,7 @@ test('M130 unified-core ABI/capability checks fail closed', () => {
   // Wrapper capability checks: mismatch, invalid, multiple wrappers and hostile getters.
   expectAdapterError(
     () => createStyleCoreAdapter({
-      unifiedCore: { exports: withCore(funcs, () => 1, () => DEFAULT_CAPS), memory: mem, capabilities: STYLE_CORE_CAPABILITY.STYLE },
+      unifiedCore: { exports: withCore(funcs, () => STYLE_CORE_ABI_VERSION, () => DEFAULT_CAPS), memory: mem, capabilities: STYLE_CORE_CAPABILITY.STYLE },
     }),
     STYLE_CORE_ADAPTER_ERROR.CAPABILITIES_INVALID,
     (err) => err.reason === 'wrapper-vs-export' && err.expected === DEFAULT_CAPS && err.actual === STYLE_CORE_CAPABILITY.STYLE,
@@ -971,19 +990,19 @@ test('M130 unified-core ABI/capability checks fail closed', () => {
   for (const bad of ['0x04', -1, 1.5, {}, { mask: '4' }, true]) {
     expectAdapterError(
       () => createStyleCoreAdapter({
-        unifiedCore: { exports: withCore(funcs, () => 1, () => DEFAULT_CAPS), memory: mem, capabilities: bad },
+        unifiedCore: { exports: withCore(funcs, () => STYLE_CORE_ABI_VERSION, () => DEFAULT_CAPS), memory: mem, capabilities: bad },
       }),
       STYLE_CORE_ADAPTER_ERROR.CAPABILITIES_INVALID,
     );
   }
   expectAdapterError(
     () => createStyleCoreAdapter({
-      unifiedCore: { exports: withCore(funcs, () => 1, () => DEFAULT_CAPS), memory: mem, capabilities: 0x7f },
+      unifiedCore: { exports: withCore(funcs, () => STYLE_CORE_ABI_VERSION, () => DEFAULT_CAPS), memory: mem, capabilities: 0x7f },
     }),
     STYLE_CORE_ADAPTER_ERROR.CAPABILITIES_INVALID,
     (err) => err.reason === 'reserved-bit-set',
   );
-  const sharedWrapperExports = withCore(funcs, () => 1, () => 0x7e);
+  const sharedWrapperExports = withCore(funcs, () => STYLE_CORE_ABI_VERSION, () => DEFAULT_CAPS);
   expectAdapterError(
     () => createStyleCoreAdapter({
       styleCore: { exports: sharedWrapperExports, memory: mem, capabilities: STYLE_CORE_CAPABILITY.STYLE },
@@ -995,7 +1014,7 @@ test('M130 unified-core ABI/capability checks fail closed', () => {
   expectAdapterError(
     () => createStyleCoreAdapter({
       unifiedCore: {
-        exports: withCore(funcs, () => 1, () => DEFAULT_CAPS),
+        exports: withCore(funcs, () => STYLE_CORE_ABI_VERSION, () => DEFAULT_CAPS),
         memory: mem,
         get capabilities() { throw new Error('caps getter boom'); },
       },
@@ -1004,7 +1023,7 @@ test('M130 unified-core ABI/capability checks fail closed', () => {
     (err) => err.reason === 'getter-threw' && err.cause.message === 'caps getter boom',
   );
   // Top-level core-handle capabilities (M99 shape) are cross-checked against probes.
-  const coreHandleExports = withCore(funcs, () => 1, () => DEFAULT_CAPS);
+  const coreHandleExports = withCore(funcs, () => STYLE_CORE_ABI_VERSION, () => DEFAULT_CAPS);
   expectAdapterError(
     () => createStyleCoreAdapter({
       exports: coreHandleExports,
@@ -1037,7 +1056,7 @@ test('M130 unified-core ABI/capability checks fail closed', () => {
   expectAdapterError(
     () => createStyleCoreAdapter({
       unifiedCore: {
-        exports: withCore(funcs, () => 1, () => DEFAULT_CAPS),
+        exports: withCore(funcs, () => STYLE_CORE_ABI_VERSION, () => DEFAULT_CAPS),
         memory: mem,
         capabilities: { get mask() { throw new Error('mask getter boom'); } },
       },
@@ -1053,7 +1072,7 @@ test('M130 unified-core ABI/capability checks fail closed', () => {
   let capsThis = null;
   const boundExports = {
     ...boundFuncs,
-    _abi: 1,
+    _abi: STYLE_CORE_ABI_VERSION,
     _caps: STYLE_CORE_CAPABILITY.STYLE | STYLE_CORE_CAPABILITY.ZERO_COPY_ARENA,
     air_core_abi_version() { abiThis = this; return this._abi; },
     air_core_capabilities() { capsThis = this; return this._caps; },
@@ -2102,7 +2121,7 @@ test('M130 report/fallback helper and dispose wiring', () => {
   assert.equal(disposedReport.useCore, false);
   assert.equal(disposedReport.fallback, true);
   assert.equal(disposedReport.reason, 'disposed');
-  assert.equal(disposedReport.defaultResolver, 'js');
+  assert.equal(disposedReport.defaultResolver, 'kernel');
 
   const forceMock = makeMock();
   const forceAdapter = createStyleCoreAdapter({
