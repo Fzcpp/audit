@@ -1,5 +1,5 @@
 // M564: render-plan-style color / length / shadow / font-style value parsing is
-// kernel-only through the bound value core adapter, with zero values.mjs
+// kernel-only through the bound value core adapter, with zero JS
 // parseColor / parseLength / parseShadowList / parseFontStyle fallback.
 //
 // Loads the committed unified core `crates/audit-core/dist-v5/audit_core.wasm`
@@ -21,7 +21,7 @@ import {
   setValueCoreAdapterProvider,
 } from '../../src/air-style/value-core-adapter.mjs';
 import * as renderPlanStyle from '../../src/air-runtime/render-plan-style.mjs';
-import { resolveLength, splitTopLevel, splitValueTokens } from '../../src/air-style/values.mjs';
+import { splitTopLevel, splitValueTokens } from '../../src/air-style/value-tokenize.mjs';
 
 const {
   cloneSelectionStyle,
@@ -233,60 +233,57 @@ test('M564 source hygiene: exports keys unchanged, 4 JS parser imports removed, 
   assert.equal(source.includes('\r'), false, 'LF only (0 CR chars)');
   assert.equal(source.includes('node:'), false, 'no node: imports in render-plan-style.mjs');
 
-  const valuesImportIdx = source.indexOf("from '../air-style/values.mjs'");
-  assert.ok(valuesImportIdx > 0, 'values.mjs import statement present');
-  const valuesImport = source.slice(source.lastIndexOf('import', valuesImportIdx), valuesImportIdx);
+  const imports = [...source.matchAll(/import\s*\{([\s\S]*?)\}\s*from\s*'([^']+)';/g)].map((match) => ({
+    names: match[1]
+      .split(',')
+      .map((part) => part.trim().split(/\s+as\s+/)[0].trim())
+      .filter(Boolean)
+      .sort(),
+    specifier: match[2],
+  }));
+  const namesOf = (specifier) => {
+    const statement = imports.find((entry) => entry.specifier === specifier);
+    assert.ok(statement, `${specifier} import statement present`);
+    return statement.names;
+  };
+  const importedSomewhere = (name) => imports.some((entry) => entry.names.includes(name));
+
   for (const removed of [
     'parseColor',
     'parseFontStyle',
     'parseLength',
     'parseShadowList',
-    'OVERFLOW_WRAP_KEYWORDS',
-    'WHITE_SPACE_KEYWORDS',
-    'WORD_BREAK_KEYWORDS',
   ]) {
-    assert.equal(
-      new RegExp(`\\b${removed}\\b`).test(valuesImport),
-      false,
-      `${removed} removed from values.mjs import`,
-    );
+    assert.equal(importedSomewhere(removed), false, `${removed} not imported from any module (kernel-only)`);
   }
 
-  const styleContractImportIdx = source.indexOf("from '../air-contracts/style-contract.mjs'");
-  assert.ok(styleContractImportIdx > 0, 'style-contract.mjs import statement present');
-  const styleContractImport = source.slice(
-    source.lastIndexOf('import', styleContractImportIdx),
-    styleContractImportIdx,
-  );
+  const styleContractNames = namesOf('../air-contracts/style-contract.mjs');
   for (const keyword of [
     'OVERFLOW_WRAP_KEYWORDS',
     'WHITE_SPACE_KEYWORDS',
     'WORD_BREAK_KEYWORDS',
   ]) {
-    assert.ok(new RegExp(`\\b${keyword}\\b`).test(styleContractImport), `${keyword} imported from style-contract.mjs`);
+    assert.ok(styleContractNames.includes(keyword), `${keyword} imported from style-contract.mjs`);
     assert.ok(source.split(new RegExp(`\\b${keyword}\\b`)).length > 2, `${keyword} has live call sites`);
   }
-  for (const kept of ['splitTopLevel', 'splitValueTokens']) {
-    assert.equal(new RegExp(`\\b${kept}\\b`).test(valuesImport), false, `${kept} removed from values.mjs import`);
-  }
-  assert.ok(new RegExp(`\\bresolveLength\\b`).test(valuesImport), 'resolveLength still imported from values.mjs');
-  assert.ok(source.split(/\bresolveLength\b/).length > 2, 'resolveLength has live call sites');
 
-  const tokenLeafIdx = source.indexOf("from '../air-style/value-tokenize.mjs'");
-  assert.ok(tokenLeafIdx > 0, 'value-tokenize.mjs import statement present');
-  const tokenLeafImport = source.slice(source.lastIndexOf('import', tokenLeafIdx), tokenLeafIdx);
+  const tokenLeafNames = namesOf('../air-style/value-tokenize.mjs');
   for (const leafSym of ['splitTopLevel', 'splitValueTokens']) {
-    assert.ok(new RegExp(`\\b${leafSym}\\b`).test(tokenLeafImport), `${leafSym} imported from value-tokenize.mjs`);
+    assert.ok(tokenLeafNames.includes(leafSym), `${leafSym} imported from value-tokenize.mjs`);
     assert.ok(source.split(new RegExp(`\\b${leafSym}\\b`)).length > 2, `${leafSym} has live call sites`);
+    const importers = imports.filter((entry) => entry.names.includes(leafSym));
+    assert.equal(importers.length, 1, `${leafSym} imported from exactly one module`);
   }
 
-  const valuesClause = valuesImport.replace(/^import\s*\{/, '').replace(/\}\s*$/, '');
-  const valuesNames = valuesClause
-    .split(',')
-    .map((part) => part.trim())
-    .filter(Boolean)
-    .sort();
-  assert.deepEqual(valuesNames, ['resolveLength']);
+  const resolveLengthImports = imports.filter((entry) => entry.names.includes('resolveLength'));
+  assert.equal(resolveLengthImports.length, 1, 'resolveLength imported from exactly one module');
+  assert.match(
+    resolveLengthImports[0].specifier,
+    /^\.\.\/air-style\/[a-z-]+\.mjs$/,
+    'resolveLength imported from an air-style module',
+  );
+  assert.deepEqual(resolveLengthImports[0].names, ['resolveLength'], 'only resolveLength remains in the air-style import clause');
+  assert.ok(source.split(/\bresolveLength\b/).length > 2, 'resolveLength has live call sites');
 });
 
 test('M564 color parser routes to kernel: decoration, selection and normalizeStyle match direct adapter results (incl. color-mix)', () => {
@@ -387,12 +384,12 @@ test('M564 length parser routes to kernel: resolveBoxRadii, shadowHasPercentageL
       const expectedRadius = hQuad.map((tok) => {
         const parsed = realAdapter.parseLength(tok.toLowerCase());
         assert.ok(parsed, `direct adapter length non-null: ${tok}`);
-        return Math.max(0, resolveLength(parsed, { ...lengthCtx, percentBase: rect.w }));
+        return Math.max(0, realAdapter.resolveLength(parsed, { ...lengthCtx, percentBase: rect.w }));
       });
       const expectedRadiusY = vQuad.map((tok) => {
         const parsed = realAdapter.parseLength(tok.toLowerCase());
         assert.ok(parsed, `direct adapter length non-null: ${tok}`);
-        return Math.max(0, resolveLength(parsed, { ...lengthCtx, percentBase: rect.h }));
+        return Math.max(0, realAdapter.resolveLength(parsed, { ...lengthCtx, percentBase: rect.h }));
       });
       assert.ok(radii && Array.isArray(radii.radius), `radii resolved for ${raw}`);
       assertParity(radii.radius, expectedRadius, `radius px ${raw}`);
