@@ -14,8 +14,8 @@
 //     and currentColor), grayscale, hue-rotate, invert, opacity, saturate,
 //     sepia, url(#f), multi-step chains, >8 matrix steps and lengthCtx units.
 //     Expected summaries/functions are handwritten spec literals — the retired
-//     `values.mjs` parseFilterList oracle is gone; kernel adapter coverage of
-//     the same inputs lives in test/air-style-kernel/cutover-final-filter-shadow-parse.test.mjs.
+//     JS value parser oracle is gone; kernel adapter coverage of the same
+//     inputs lives in test/air-style-kernel/cutover-final-filter-shadow-parse.test.mjs.
 //  3. Invalid-chain partial diagnosis literals: the full chain returns kernel
 //     status 2 -> null, then each token is re-parsed through the kernel and
 //     invalid tokens keep their unsupported/warning diagnostics.
@@ -148,7 +148,7 @@ function emptySummary() {
 }
 
 // Independent spec expectation builder: applies one parsed filter step to a
-// summary. Steps are handwritten literal records (never produced by values.mjs).
+// summary. Steps are handwritten literal records (never produced by a JS parser).
 function applySpecStep(result, step) {
   result.functions.push(step);
   const type = step.name;
