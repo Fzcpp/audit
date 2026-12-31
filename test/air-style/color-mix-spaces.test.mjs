@@ -41,8 +41,7 @@ const EPS = 1e-5;
 const TIGHT = 1e-6;
 // f32 kernel channels: values the double-precision parser returned exactly
 // (0.1, 0.3, 1/3, ...) now carry f32 quantization (~6e-8); equality checks
-// against literal expectations use this bound, and 1:1 identity checks
-// between two kernel outputs stay exact.
+// against literal expectations use this bound.
 const F32_EQ = 1e-6;
 
 function assertRgba(actual, expected, eps, label) {
