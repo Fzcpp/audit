@@ -16,7 +16,7 @@ import {
   createAirRuntime,
   planBackdropDrawSegments,
 } from '../../src/air-runtime/runtime.mjs';
-import { buildRenderPlan } from '../../src/air-runtime/render-plan.mjs';
+import { buildRenderPlan } from './oracle/render-plan-oracle.mjs';
 
 // ---- pure segment planning ------------------------------------------------
 

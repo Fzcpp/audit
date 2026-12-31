@@ -25,7 +25,7 @@ import {
   buildRenderPlan,
   createTransitionRegistryOracle,
   sampleAnimatedStyle,
-} from '../../src/air-runtime/render-plan.mjs';
+} from './oracle/render-plan-oracle.mjs';
 import { createRenderPlanCoreAdapter } from '../../src/air-runtime/render-plan-core.mjs';
 import {
   HOST_SAMPLER_ERROR,

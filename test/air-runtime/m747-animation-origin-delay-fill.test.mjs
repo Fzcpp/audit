@@ -10,7 +10,7 @@ import {
   getAnimKernelAdapter,
   sampleAnimatedStyle,
   setAnimKernelAdapter,
-} from '../../src/air-runtime/render-plan.mjs';
+} from './oracle/render-plan-oracle.mjs';
 import { createAirRuntime } from '../../src/air-runtime/runtime.mjs';
 import { StyleResolver } from '../../src/air-style/resolver.mjs';
 import { parseAnimationShorthand, parseKeyframes } from '../../src/air-style/values.mjs';

@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import { createAir1RuntimeAssembly } from './helpers.mjs';
 import { StyleResolver } from '../../src/air-style/resolver.mjs';
 import { parseKeyframes } from '../../src/air-style/values.mjs';
-import { sampleAnimatedStyle } from '../../src/air-runtime/render-plan.mjs';
+import { sampleAnimatedStyle } from '../air-runtime/oracle/render-plan-oracle.mjs';
 import {
   createFakePlatform,
   createMockGL2,

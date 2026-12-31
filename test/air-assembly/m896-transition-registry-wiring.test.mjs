@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 
 import { createAir1RuntimeAssembly } from './helpers.mjs';
 import { AIR_ASSEMBLY_ERROR } from '../../src/air-assembly/errors.mjs';
-import { createTransitionRegistry } from '../../src/air-runtime/render-plan.mjs';
+import { createTransitionRegistry } from '../air-runtime/oracle/render-plan-oracle.mjs';
 import {
   createFakePlatform,
   createMockGL2,

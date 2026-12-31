@@ -8,7 +8,7 @@ import {
   buildRenderPlan,
   normalizeStyle,
   packRenderPlan,
-} from '../../src/air-runtime/render-plan.mjs';
+} from './oracle/render-plan-oracle.mjs';
 
 const VP = Object.freeze({ width: 1000, height: 800 });
 

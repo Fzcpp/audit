@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { buildRenderPlan } from '../../src/air-runtime/render-plan.mjs';
+import { buildRenderPlan } from './oracle/render-plan-oracle.mjs';
 import { OVERFLOW } from '../../src/air-contracts/style-contract.mjs';
 
 test('M710: zero-height overflow-hidden body does not cull viewport-spanning descendants', () => {

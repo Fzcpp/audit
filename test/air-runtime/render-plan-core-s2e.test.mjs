@@ -42,7 +42,7 @@ import {
   packRenderPlan,
   preparePseudoElements,
   renderPlanItemToInstanceFields,
-} from '../../src/air-runtime/render-plan.mjs';
+} from './oracle/render-plan-oracle.mjs';
 import { groupInstances } from '../../src/air-render/batch.mjs';
 import {
   RENDER_PLAN_CORE_CAPABILITY_V4,

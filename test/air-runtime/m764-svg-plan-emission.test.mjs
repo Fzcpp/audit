@@ -19,7 +19,7 @@ import {
   buildRenderPlan,
   packRenderPlan,
   renderPlanItemToInstanceFields,
-} from '../../src/air-runtime/render-plan.mjs';
+} from './oracle/render-plan-oracle.mjs';
 // NOTE: air-svg is outside this directory's source-scan import allowlist, so
 // the registry-shaped bridge is exercised with a duck-typed fake entry
 // ({ get(node) } -> { key }); the real registry chain is covered end-to-end

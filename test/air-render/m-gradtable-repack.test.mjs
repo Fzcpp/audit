@@ -7,7 +7,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { createGradientTableBuilder, packRenderPlan } from '../../src/air-runtime/render-plan.mjs';
+import { createGradientTableBuilder, packRenderPlan } from '../air-runtime/oracle/render-plan-oracle.mjs';
 import {
   GradientTableBuilder,
   createInstanceFields,

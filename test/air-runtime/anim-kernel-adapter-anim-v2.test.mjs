@@ -46,7 +46,7 @@ import {
   isAnimKernelAdapterError,
   probeAnimV2Support,
 } from '../../src/air-runtime/anim-kernel-adapter.mjs';
-import { createTransitionRegistryOracle } from '../../src/air-runtime/render-plan.mjs';
+import { createTransitionRegistryOracle } from './oracle/render-plan-oracle.mjs';
 import { encodeUst1 } from '../../src/air-contracts/ust1-codec.mjs';
 import { createSideTables } from '../../src/air-contracts/style-side-tables-core.mjs';
 

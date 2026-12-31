@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { RENDER_KIND } from '../../src/air-contracts/index.mjs';
-import { buildRenderPlan } from '../../src/air-runtime/render-plan.mjs';
+import { buildRenderPlan } from './oracle/render-plan-oracle.mjs';
 import { scanRenderPlanAnomalies } from '../../src/air-runtime/render-anomaly-probe.mjs';
 
 function glyphItem({ nodeId, text, rect, color = [0, 0, 0, 1], opacity = 1, ...extra } = {}) {

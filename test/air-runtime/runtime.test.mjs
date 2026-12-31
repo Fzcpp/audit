@@ -18,7 +18,7 @@ import {
   VISIBILITY,
 } from '../../src/air-contracts/index.mjs';
 import { createAirRuntime } from '../../src/air-runtime/runtime.mjs';
-import { INSTANCE_FLAGS } from '../../src/air-runtime/render-plan.mjs';
+import { INSTANCE_FLAGS } from './oracle/render-plan-oracle.mjs';
 import * as airRuntime from '../../src/air-runtime/index.mjs';
 
 function closeArray(actual, expected, eps = 1e-6) {

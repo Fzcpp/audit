@@ -15,7 +15,7 @@ import {
 } from '../../tools/air-compiler/bake-rules.mjs';
 import { compileCssTextsToRules } from './css-text-test-helper.mjs';
 import { StyleResolver } from '../../src/air-style/resolver.mjs';
-import { sampleAnimatedStyle } from '../../src/air-runtime/render-plan.mjs';
+import { sampleAnimatedStyle } from '../air-runtime/oracle/render-plan-oracle.mjs';
 
 const KEYFRAMES_CSS = [
   '@keyframes fade { from { opacity: 0; } to { opacity: 1; } }',

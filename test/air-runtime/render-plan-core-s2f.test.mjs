@@ -31,7 +31,7 @@ import { StyleResolver } from '../../src/air-style/resolver.mjs';
 import {
   buildRenderPlan,
   packRenderPlan,
-} from '../../src/air-runtime/render-plan.mjs';
+} from './oracle/render-plan-oracle.mjs';
 import {
   applyBackgroundGeometryToPlan,
   conicProceduralParams,

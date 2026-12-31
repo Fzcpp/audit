@@ -25,7 +25,7 @@ import { StyleResolver } from '../../src/air-style/resolver.mjs';
 import {
   buildRenderPlan,
   preparePseudoElements,
-} from '../../src/air-runtime/render-plan.mjs';
+} from './oracle/render-plan-oracle.mjs';
 import {
   RENDER_PLAN_CORE_ERROR,
   RenderPlanCoreError,

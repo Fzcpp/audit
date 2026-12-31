@@ -5,7 +5,7 @@ import path from 'node:path';
 
 import { encodeUst1 } from '../../src/air-contracts/ust1-codec.mjs';
 import { composeFilterMatrices, filterMatrixFor } from '../../src/air-composite/filters.mjs';
-import { createDrawRenderPlan } from '../../src/air-runtime/render-plan.mjs';
+import { createDrawRenderPlan } from '../air-runtime/oracle/render-plan-oracle.mjs';
 import {
   BLEND_MODE_BY_CODE,
   FILTER_KIND_NAME_BY_CODE,

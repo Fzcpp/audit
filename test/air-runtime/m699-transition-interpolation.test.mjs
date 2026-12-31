@@ -12,7 +12,7 @@ import {
   createTransitionRegistryOracle as createTransitionRegistry,
   normalizeStyle,
   sampleAnimatedStyle,
-} from '../../src/air-runtime/render-plan.mjs';
+} from './oracle/render-plan-oracle.mjs';
 import { createAirRuntime } from '../../src/air-runtime/runtime.mjs';
 import { StyleResolver } from '../../src/air-style/resolver.mjs';
 import { evaluateTimingFunction } from '../../src/air-style/values.mjs';

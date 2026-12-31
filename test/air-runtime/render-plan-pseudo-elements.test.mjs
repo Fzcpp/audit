@@ -18,7 +18,7 @@ import {
   packRenderPlan,
   preparePseudoElements,
   normalizePseudoElementName,
-} from '../../src/air-runtime/render-plan.mjs';
+} from './oracle/render-plan-oracle.mjs';
 import { createAirRuntime } from '../../src/air-runtime/runtime.mjs';
 
 function close(actual, expected, eps = 1e-6, msg) {

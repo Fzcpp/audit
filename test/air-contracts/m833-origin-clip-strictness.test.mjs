@@ -35,7 +35,7 @@ import {
 import { attachResolvedClipPath, resolveClipPathForBox } from '../../src/air-assembly/clip-path.mjs';
 import { parseTransformOrigin, StyleResolver } from '../../src/air-style/resolver.mjs';
 import { parseClipPath } from '../../src/air-style/values.mjs';
-import { normalizeBoxExtras, normalizeTransformOriginRecord } from '../../src/air-runtime/render-plan.mjs';
+import { normalizeBoxExtras, normalizeTransformOriginRecord } from '../air-runtime/oracle/render-plan-oracle.mjs';
 import { doc, el } from '../air-style/helpers.mjs';
 
 const VP = { width: 1000, height: 800 };

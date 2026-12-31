@@ -24,7 +24,7 @@ import { createAnimKernelAdapter } from '../../src/air-runtime/anim-kernel-adapt
 import {
   getAnimKernelAdapter,
   setAnimKernelAdapter,
-} from '../../src/air-runtime/render-plan.mjs';
+} from '../air-runtime/oracle/render-plan-oracle.mjs';
 
 export const TEST_CORE_V3_WASM_URL = new URL(
   '../../crates/audit-core/dist-v3/audit_core.wasm',

@@ -11,7 +11,7 @@ import {
   packRenderPlan,
   parseFontFamilyList,
   parseFontFamilyName,
-} from '../../src/air-runtime/render-plan.mjs';
+} from './oracle/render-plan-oracle.mjs';
 import { createAirRuntime } from '../../src/air-runtime/runtime.mjs';
 
 const VP = Object.freeze({ width: 400, height: 300, dpr: 1 });

@@ -18,7 +18,7 @@ import {
   createTransitionRegistryOracle as createTransitionRegistry,
   getAnimKernelAdapter,
   setAnimKernelAdapter,
-} from '../../src/air-runtime/render-plan.mjs';
+} from './oracle/render-plan-oracle.mjs';
 import { createAnimKernelAdapter } from '../../src/air-runtime/anim-kernel-adapter.mjs';
 import { loadCoreWasm } from '../../src/air-kernel-core/core-loader.mjs';
 import { createAir1RuntimeAssembly } from '../../src/air-assembly/assembly.mjs';

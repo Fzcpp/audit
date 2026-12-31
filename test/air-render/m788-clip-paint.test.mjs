@@ -14,7 +14,7 @@ import {
   writeRenderInstance,
 } from '../../src/air-render/batch.mjs';
 import { createWebGL2Renderer } from '../../src/air-render/renderer.mjs';
-import { buildRenderPlan, packRenderPlan } from '../../src/air-runtime/render-plan.mjs';
+import { buildRenderPlan, packRenderPlan } from '../air-runtime/oracle/render-plan-oracle.mjs';
 import { parseBasicClipPath, resolveClipPathForBox } from '../../src/air-assembly/clip-path.mjs';
 import {
   INSTANCE_FLAGS,

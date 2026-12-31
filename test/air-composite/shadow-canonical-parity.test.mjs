@@ -14,7 +14,7 @@ import {
 import {
   normalizeTextShadowLayers,
   sampleAnimatedStyle,
-} from '../../src/air-runtime/render-plan.mjs';
+} from '../air-runtime/oracle/render-plan-oracle.mjs';
 
 const EPS = 1e-6;
 const BLACK = Object.freeze({ r: 0, g: 0, b: 0, a: 1 });

@@ -10,7 +10,7 @@ import {
   encodeFontFamilySideTableValue,
   normalizeFontFaceOptions,
 } from '../../src/air-assembly/font-faces.mjs';
-import { parseFontFamilyName } from '../../src/air-runtime/render-plan.mjs';
+import { parseFontFamilyName } from '../air-runtime/oracle/render-plan-oracle.mjs';
 import {
   createFakePlatform,
   createMockGL2,

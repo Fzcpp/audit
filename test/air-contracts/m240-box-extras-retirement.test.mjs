@@ -19,7 +19,7 @@ import {
   validateClipGeometryRecord,
 } from '../../src/air-contracts/side-records.mjs';
 import { validateSideRecordContracts } from '../../src/air-contracts/validate.mjs';
-import { normalizeBoxExtras } from '../../src/air-runtime/render-plan.mjs';
+import { normalizeBoxExtras } from '../air-runtime/oracle/render-plan-oracle.mjs';
 
 const LIVE_FIELDS = [
   'objectFit', 'objectPosition', 'clipPath', 'filter', 'backdropFilter', 'fontVariantNumeric',

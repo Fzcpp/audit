@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { StyleResolver } from '../../src/air-style/resolver.mjs';
 import { BORDER_STYLE, STYLE_U32 } from '../../src/air-contracts/style-contract.mjs';
 import { RENDER_KIND } from '../../src/air-contracts/instance-layout.mjs';
-import { buildRenderPlan, normalizeStyle, packRenderPlan } from '../../src/air-runtime/render-plan.mjs';
+import { buildRenderPlan, normalizeStyle, packRenderPlan } from './oracle/render-plan-oracle.mjs';
 
 const VP = Object.freeze({ width: 800, height: 600, dpr: 1 });
 

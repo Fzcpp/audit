@@ -9,7 +9,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { StyleResolver } from '../../src/air-style/resolver.mjs';
-import { buildRenderPlan, normalizeStyle } from '../../src/air-runtime/render-plan.mjs';
+import { buildRenderPlan, normalizeStyle } from './oracle/render-plan-oracle.mjs';
 import {
   DISPLAY,
   STYLE_U32,

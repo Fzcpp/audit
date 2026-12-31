@@ -10,7 +10,7 @@ import {
   normalizeTextShadowLayers,
   parseColor,
 } from '../../src/air-render/batch.mjs';
-import { buildRenderPlan, packRenderPlan } from '../../src/air-runtime/render-plan.mjs';
+import { buildRenderPlan, packRenderPlan } from '../air-runtime/oracle/render-plan-oracle.mjs';
 import { NAMED_COLORS, parseColor as parseStyleColor } from '../../src/air-style/values.mjs';
 import { createMockGL2, fetchInstancedAttribute } from './mock-gl.mjs';
 import { createWebGL2Renderer } from '../../src/air-render/renderer.mjs';

@@ -31,7 +31,7 @@ import {
   RenderPlanCoreError,
   normalizeStyleRowForKernel,
 } from '../../src/air-runtime/render-plan-core.mjs';
-import { normalizeStyle } from '../../src/air-runtime/render-plan.mjs';
+import { normalizeStyle } from './oracle/render-plan-oracle.mjs';
 import {
   StyleRecordV2NormalizeError,
   normalizeStyleRecordV2Only,

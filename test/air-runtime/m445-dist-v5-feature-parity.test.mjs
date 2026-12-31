@@ -44,7 +44,7 @@ import {
   buildRenderPlan,
   createDrawRenderPlan,
   packRenderPlan,
-} from '../../src/air-runtime/render-plan.mjs';
+} from './oracle/render-plan-oracle.mjs';
 import {
   ITEM_INSTANCE_RANGE_STRIDE_U32,
   KERNEL_EXPANDED_INSTANCE_STREAM,

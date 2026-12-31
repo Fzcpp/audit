@@ -8,7 +8,7 @@ import { resolveTransformPercentMatrix } from '../../src/air-style/resolver.mjs'
 import {
   createGradientTableBuilder,
   resolveTransformOriginPx,
-} from '../../src/air-runtime/render-plan.mjs';
+} from '../air-runtime/oracle/render-plan-oracle.mjs';
 import { ClipShapeTableBuilder } from '../../src/air-render/batch.mjs';
 import {
   INSTANCE_STRIDE_FLOATS,

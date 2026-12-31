@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 
 
 import { IMAGE_PAGE_BASE } from '../../src/air-assembly/image-resources.mjs';
-import { buildRenderPlan } from '../../src/air-runtime/render-plan.mjs';
+import { buildRenderPlan } from '../air-runtime/oracle/render-plan-oracle.mjs';
 import {
   createFakeEnv,
   createFakeHost,

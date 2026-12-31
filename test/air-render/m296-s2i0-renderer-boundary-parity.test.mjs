@@ -14,7 +14,7 @@ import { readFileSync } from 'node:fs';
 
 import { StyleResolver } from '../../src/air-style/resolver.mjs';
 import { attachResolvedClipPath } from '../../src/air-assembly/clip-path.mjs';
-import { buildRenderPlan, packRenderPlan } from '../../src/air-runtime/render-plan.mjs';
+import { buildRenderPlan, packRenderPlan } from '../air-runtime/oracle/render-plan-oracle.mjs';
 import { createRenderPlanCoreAdapter } from '../../src/air-runtime/render-plan-core.mjs';
 import { createWebGL2Renderer } from '../../src/air-render/renderer.mjs';
 import { TEXTURE_UNIT_CLIP } from '../../src/air-render/shaders.mjs';

@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import {
   buildRenderPlan,
   packRenderPlan,
-} from '../../src/air-runtime/render-plan.mjs';
+} from '../air-runtime/oracle/render-plan-oracle.mjs';
 import { groupInstances } from '../../src/air-render/batch.mjs';
 import {
   INSTANCE_STRIDE_FLOATS,

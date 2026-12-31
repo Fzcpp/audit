@@ -15,7 +15,7 @@ import {
   packRenderPlan,
   normalizeStyle,
   resolveObjectFitGeometry,
-} from '../../src/air-runtime/render-plan.mjs';
+} from './oracle/render-plan-oracle.mjs';
 
 function close(actual, expected, eps = 1e-6, msg) {
   assert.ok(Math.abs(actual - expected) <= eps, msg || `expected ${actual} ~= ${expected}`);

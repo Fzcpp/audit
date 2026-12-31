@@ -33,7 +33,7 @@ import {
   STYLE_V2_WORD,
   decodeStyleRecordV2Strict,
 } from '../../src/air-contracts/style-record-v2.mjs';
-import { normalizeStyle } from '../../src/air-runtime/render-plan.mjs';
+import { normalizeStyle } from '../air-runtime/oracle/render-plan-oracle.mjs';
 import {
   normalizeStyleRecordV2Only,
   styleV2MetaOf,

@@ -24,7 +24,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 
 import { StyleResolver } from '../../src/air-style/resolver.mjs';
-import { buildRenderPlan } from '../../src/air-runtime/render-plan.mjs';
+import { buildRenderPlan } from '../air-runtime/oracle/render-plan-oracle.mjs';
 import { createRenderPlanCoreAdapter } from '../../src/air-runtime/render-plan-core.mjs';
 import { createAir1RuntimeAssembly } from '../../src/air-assembly/assembly.mjs';
 import { adaptBackgroundLayersForPaint } from '../../src/air-assembly/background-layers-adapter.mjs';

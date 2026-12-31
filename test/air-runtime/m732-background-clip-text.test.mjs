@@ -18,7 +18,7 @@ import {
   normalizeBoxExtras,
   normalizeStyle,
   normalizeTextFillColor,
-} from '../../src/air-runtime/render-plan.mjs';
+} from './oracle/render-plan-oracle.mjs';
 import { StyleResolver } from '../../src/air-style/resolver.mjs';
 let __id = 1;
 function el(tagName, opts = {}) {

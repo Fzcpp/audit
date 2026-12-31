@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createImageResourceUploader } from '../../src/air-texture/image-resource-uploader.mjs';
 import { createTextureManager } from '../../src/air-texture/texture-manager.mjs';
-import { buildRenderPlan } from '../../src/air-runtime/render-plan.mjs';
+import { buildRenderPlan } from '../air-runtime/oracle/render-plan-oracle.mjs';
 import { NODE_FLAGS } from '../../src/air-contracts/index.mjs';
 import { createVirtualDocument } from '../../src/air-vnode/document.mjs';
 import { createMockGL } from './helpers.mjs';
