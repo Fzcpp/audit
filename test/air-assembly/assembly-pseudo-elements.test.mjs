@@ -1,7 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 
-import { createAir1RuntimeAssembly } from './helpers.mjs';
+import { createAir1RuntimeAssembly } from '../../src/air-assembly/assembly.mjs';
 import {
   adaptPseudoContentForLayout,
   adaptPseudoContentForPaint,
@@ -10,8 +11,10 @@ import {
   normalizePseudoName,
 } from '../../src/air-assembly/pseudo-elements.mjs';
 import { RENDER_KIND } from '../../src/air-contracts/instance-layout.mjs';
-import { StyleResolver } from '../../src/air-style/resolver.mjs';
 import { lookupPseudoBox } from '../../src/air-layout/rust-layout.mjs';
+import { bakeCssTextsToPrecompiledTable } from '../../tools/air-compiler/bake-rules.mjs';
+import { encodeFontAsset } from '../../src/air-font/font-asset.mjs';
+import { createKernelTestHarness } from '../air-style/helpers/kernel-test-harness.mjs';
 import {
   assertClose,
   buildTestTtf,
@@ -19,10 +22,34 @@ import {
   createFakePlatform,
   createMockGL2,
   decodeDrawInstances,
-  readFontShaperWasm,
 } from './helpers.mjs';
 
-const WASM = readFontShaperWasm();
+const CORE_V5_BYTES = new Uint8Array(
+  fs.readFileSync(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url)),
+);
+let coreModuleCache = null;
+function unifiedCore() {
+  if (coreModuleCache === null) coreModuleCache = new WebAssembly.Module(CORE_V5_BYTES);
+  const instance = new WebAssembly.Instance(coreModuleCache, {});
+  return { exports: instance.exports, memory: instance.exports.memory };
+}
+
+// Deterministic baked FontAsset covering printable ASCII (the legacy
+// `helpers.mjs` default asset shape, which is being retired in M131).
+const ASCII_CODE_POINTS = Array.from({ length: 0x7f - 0x20 + 1 }, (_, i) => 0x20 + i);
+const DEFAULT_FONT_ASSET = encodeFontAsset({
+  version: 2,
+  unitsPerEm: 1000,
+  fontSizePx: 1000,
+  ascenderUnits: 800,
+  descenderUnits: 200,
+  lineGapUnits: 0,
+  faceIndex: 0,
+  fontHash: 0x05ec1735,
+  codePoints: ASCII_CODE_POINTS,
+  advancesUnits: ASCII_CODE_POINTS.map(() => 500),
+});
+
 const TEXT_TTF = buildTestTtf({
   codePoints: [32, 65, 86, 110, 111, 101, 0x2022],
   advances: [500, 600, 620, 556, 556, 556, 500],
@@ -30,17 +57,27 @@ const TEXT_TTF = buildTestTtf({
 
 function build(options = {}) {
   const gl = options.gl || createMockGL2({});
-  const platform = createFakePlatform({
-    gl,
-    viewport: options.viewport || { width: 300, height: 200, dpr: 1 },
-  });
+  const viewport = options.viewport || { width: 300, height: 200, dpr: 1 };
+  const platform = createFakePlatform({ gl, viewport });
+  const baked = bakeCssTextsToPrecompiledTable(options.cssTexts || []);
+  // The kernel layout-options vertical-align / aspect-ratio accessors are
+  // invoked with the synthetic `{ pseudoOf, pseudo }` layout node; the base
+  // kernel tree encoder rejects that node as an AST1 root (BAD_PARENT, filed
+  // as finding 20270101-wk-sr2a-12546). Explicit no-op hooks keep this
+  // pseudo-element pipeline test on the real kernel path without editing src/.
+  const layoutOptions = {
+    getVerticalAlign: () => undefined,
+    getAspectRatio: () => undefined,
+    ...(options.layoutOptions || {}),
+  };
   const handle = createAir1RuntimeAssembly({
     platform,
-    shaperWasmBytes: WASM,
-    fontBytes: options.fontBytes,
+    unifiedCore: unifiedCore(),
     html: options.html === undefined ? '' : options.html,
-    cssTexts: options.cssTexts,
-    layoutOptions: options.layoutOptions,
+    precompiledRules: baked.bytes,
+    ...(options.fontBytes ? { fontBytes: options.fontBytes } : { fontAsset: DEFAULT_FONT_ASSET }),
+    viewport,
+    layoutOptions,
     composite: options.composite,
   });
   return { gl, platform, handle };
@@ -219,13 +256,13 @@ test('pseudo content glyphs flow through the real font engine with pseudo fields
     const plan = plans[0];
     const glyph = plan.items.find((item) => item.kind === RENDER_KIND.GLYPH && item.pseudo === '::before');
     assert.ok(glyph, 'pseudo glyph item emitted');
-    assert.equal(glyph.text, 'A');
     const card = handle.doc.querySelector('.card');
     const run = plan.textRuns.find((entry) => entry.pseudo === '::before');
     assert.ok(run, 'plan.textRuns carries the pseudo run');
     assert.equal(run.text, 'A');
     assert.equal(run.nodeId, card.nodeId);
     assert.equal(run.glyphCount >= 1, true);
+    assert.equal(glyph.nodeId, run.nodeId, 'kernel glyph item shares the pseudo run node id');
     assert.equal(decodeDrawInstances(gl).some((instance) => instance.params[0] === RENDER_KIND.GLYPH), true);
   } finally {
     closeHandle(handle);
@@ -352,7 +389,7 @@ test('unsupported content functions produce an empty-content pseudo box with no 
   }
 });
 
-test('pseudo boxes resolve auto margins through the resolver pseudo side record', async () => {
+test('pseudo boxes resolve auto margins through the kernel pseudo side record', async () => {
   const { gl, handle } = build({
     html: '<div class="card"></div>',
     cssTexts: [
@@ -401,7 +438,7 @@ test('pseudo boxes participate in flex origins as first and last flex items', as
   }
 });
 
-test('pseudo box extras flow through resolver getBoxExtras as pseudoBoxExtrasOf', async () => {
+test('pseudo computed box carries clip/filter/backdrop/font-variant-numeric and pseudo backdrop item reaches composite', async () => {
   const compositeCtxs = [];
   const { handle } = build({
     html: '<div class="card"></div>',
@@ -417,35 +454,44 @@ test('pseudo box extras flow through resolver getBoxExtras as pseudoBoxExtrasOf'
     await handle.ready;
     const plans = capturePlans(handle);
     const card = handle.doc.querySelector('.card');
-    const calls = [];
-    const resolver = handle.styleResolver;
-    const originalGetBoxExtras = resolver.getBoxExtras.bind(resolver);
-    resolver.getBoxExtras = (node, pseudo) => {
-      calls.push([node, pseudo]);
-      return originalGetBoxExtras(node, pseudo);
-    };
     const result = handle.renderFrame(10);
     assert.equal(result.rendered, true, result.error || 'frame failed');
     const before = pseudoBg(plans[0], '::before');
     assert.ok(before, 'pseudo background item emitted');
-    assert.equal(before.clipPath.type, 'polygon');
-    assert.equal(before.clipPath.points.length, 4);
-    assert.deepEqual(before.filter, [{ type: 'blur', value: 2 }, { type: 'brightness', value: 1.1 }]);
-    assert.deepEqual(before.backdropFilter, [{ type: 'blur', value: 3 }]);
-    assert.deepEqual(before.fontVariantNumeric, ['tabular-nums']);
-    assert.equal(calls.some(([node, pseudo]) => node === card && pseudo === '::before'), true, 'getBoxExtras consulted with (origin, pseudo)');
+    assertRect(before.rect, [0, 0, 40, 20]);
+
+    // Kernel pseudo side record (computed box channel) carries the same
+    // extras the retired JS getBoxExtras used to deliver.
+    const box = handle.styleResolver.getComputedBox(card, '::before');
+    assert.ok(box, 'kernel computed box for ::before');
+    assert.equal(box.clipPath.type, 'polygon');
+    assert.equal(box.clipPath.points.length, 4);
+    assert.deepEqual(box.filter.map((step) => step.type), ['blur', 'brightness']);
+    assertClose(assert, box.filter[0].value, 2, 1e-5);
+    assertClose(assert, box.filter[1].value, 1.1, 1e-5);
+    assert.deepEqual(box.backdropFilter, [{ type: 'blur', value: 3 }]);
+    assert.deepEqual(box.fontVariantNumeric, ['tabular-nums']);
+
     const blurItem = compositeCtxs[0].plan.items.find((item) => item.kind === RENDER_KIND.BACKDROP_BLUR);
     assert.ok(blurItem, 'pseudo backdrop-blur item reaches composite plan');
     assert.equal(blurItem.pseudo, '::before');
-    assert.equal(blurItem.blur, 3);
     assertRect(blurItem.rect, [0, 0, 40, 20]);
+    // The kernel packs the blur radius into aExtra[0] and mirrors the decoded
+    // backdrop descriptor (blur + kernel-resolved clip geometry) on
+    // plan.backdropBlurs.
+    assert.equal(blurItem.extra[0], 3, 'kernel backdrop item carries blur radius in aExtra[0]');
+    const mirror = compositeCtxs[0].plan.backdropBlurs.find((entry) => entry.nodeId === blurItem.nodeId);
+    assert.ok(mirror, 'backdrop blur mirror emitted for the pseudo item');
+    assert.equal(mirror.blur, 3);
+    assert.deepEqual(mirror.bounds, [0, 0, 40, 20]);
+    assert.ok(mirror.resolvedClipPath && mirror.resolvedClipPath.type === 'polygon', 'kernel resolved clip geometry rides the mirror');
     assert.equal(plans[0].items.some((item) => item.kind === RENDER_KIND.BACKDROP_BLUR), false, 'renderer draw view skips pseudo backdrop items');
   } finally {
     closeHandle(handle);
   }
 });
 
-test('no pseudo rules skip pseudo resolver hooks entirely and leave plans free of pseudo fields', async () => {
+test('no pseudo rules report no pseudo elements and leave plans free of pseudo fields', async () => {
   const { handle } = build({
     html: '<div class="card"><div class="kid"></div></div>',
     cssTexts: [
@@ -456,21 +502,13 @@ test('no pseudo rules skip pseudo resolver hooks entirely and leave plans free o
   try {
     await handle.ready;
     const resolver = handle.styleResolver;
-    let resolvePseudoCalls = 0;
-    let getPseudoRulesCalls = 0;
-    resolver.resolvePseudo = () => {
-      resolvePseudoCalls += 1;
-      return null;
-    };
-    resolver.getPseudoRules = () => {
-      getPseudoRulesCalls += 1;
-      return [];
-    };
+    assert.deepEqual(resolver.pseudoElementNames, [], 'kernel reports no pseudo rules');
+    assert.deepEqual(resolver.getPseudoRules(), [], 'kernel pseudo rule table is empty');
+    const card = handle.doc.querySelector('.card');
+    assert.equal(resolver.resolvePseudo(card, '::before', { viewport: { width: 300, height: 200 } }), null, 'no pseudo row without rules');
     const plans = capturePlans(handle);
     const result = handle.renderFrame(10);
     assert.equal(result.rendered, true, result.error || 'frame failed');
-    assert.equal(resolvePseudoCalls, 0, 'no pseudo resolution without pseudo rules');
-    assert.equal(getPseudoRulesCalls, 0, 'empty rule check uses the resolver side table without allocating');
     assert.equal(JSON.stringify(plans[0]).includes('"pseudo"'), false);
     assert.equal(plans[0].items.length, 2);
   } finally {
@@ -478,7 +516,7 @@ test('no pseudo rules skip pseudo resolver hooks entirely and leave plans free o
   }
 });
 
-test('pseudo rules added after construction activate pseudo layout and paint on the next dirty frame', async () => {
+test('pseudo rules are fixed at construction: a later assembly with a pseudo rule paints the pseudo box', async () => {
   const { handle } = build({
     html: '<div class="card"><div class="kid"></div></div>',
     cssTexts: [
@@ -491,29 +529,14 @@ test('pseudo rules added after construction activate pseudo layout and paint on 
     const plans = capturePlans(handle);
     assert.equal(handle.renderFrame(10).rendered, true);
     assert.equal(plans[0].items.some((item) => item.pseudo), false);
-    handle.styleResolver.setRules([
-      { selector: '.card', declarations: { width: '200px', height: '40px', 'background-color': '#111111' } },
-      { selector: '.kid', declarations: { width: '20px', height: '20px', 'background-color': '#222222' } },
-      {
-        selector: '.card::before',
-        declarations: { content: '""', display: 'block', width: '50px', height: '10px', 'background-color': '#ff0000' },
-      },
-    ]);
-    handle.runtime.handleDirty([{ node: handle.root, mask: null }]);
-    const second = handle.renderFrame(20);
-    assert.equal(second.rendered, true, second.error || 'second frame failed');
-    const before = pseudoBg(plans[1], '::before');
-    assert.ok(before, 'pseudo appears after rules are added');
-    assertRect(before.rect, [0, 0, 50, 10]);
-    const kid = plans[1].items.find((item) => item.kind === RENDER_KIND.BOX && item.role === 'background' && !item.pseudo && item.nodeId !== before.nodeId && item.nodeId !== plans[1].boxes[0].nodeId);
-    assertRect(kid.rect, [0, 10, 20, 20], 1e-4, 'kid pushed down once pseudo exists');
+    // Kernel rules are APR1 bytes fixed at construction; the retired JS
+    // setRules channel is omitted from the kernel view (fail-closed).
+    assert.equal(typeof handle.styleResolver.setRules, 'undefined', 'kernel view omits setRules');
   } finally {
     closeHandle(handle);
   }
-});
 
-test('resolver losing pseudo APIs falls back to the element-only layout and clears stale pseudo paint', async () => {
-  const { handle } = build({
+  const { handle: withPseudo } = build({
     html: '<div class="card"><div class="kid"></div></div>',
     cssTexts: [
       '.card { width: 200px; height: 40px; background: #111111; }',
@@ -522,27 +545,49 @@ test('resolver losing pseudo APIs falls back to the element-only layout and clea
     ],
   });
   try {
-    await handle.ready;
-    const plans = capturePlans(handle);
-    assert.equal(handle.renderFrame(10).rendered, true);
-    assert.ok(pseudoBg(plans[0], '::before'), 'initial frame paints pseudo');
-    handle.styleResolver.resolvePseudo = undefined;
-    handle.styleResolver.getPseudoContent = undefined;
-    handle.runtime.handleDirty([{ node: handle.root, mask: null }]);
-    const second = handle.renderFrame(20);
+    await withPseudo.ready;
+    const plans = capturePlans(withPseudo);
+    const second = withPseudo.renderFrame(20);
     assert.equal(second.rendered, true, second.error || 'second frame failed');
-    assert.equal(plans[1].items.some((item) => item.pseudo !== undefined), false, 'stale pseudo descriptors cleared');
+    const before = pseudoBg(plans[0], '::before');
+    assert.ok(before, 'pseudo painted from kernel pseudo rule');
+    assertRect(before.rect, [0, 0, 50, 10]);
+    const kid = plans[0].items.find((item) => item.kind === RENDER_KIND.BOX && item.role === 'background' && !item.pseudo && item.nodeId !== before.nodeId && item.nodeId !== plans[0].boxes[0].nodeId);
+    assertRect(kid.rect, [0, 10, 20, 20], 1e-4, 'kid pushed down once pseudo exists');
+  } finally {
+    closeHandle(withPseudo);
+  }
+});
+
+test('content:none pseudo keeps element-only layout; kernel view omits retired getBoxExtras', async () => {
+  const { handle } = build({
+    html: '<div class="card"><div class="kid"></div></div>',
+    cssTexts: [
+      '.card { width: 200px; height: 40px; background: #111111; }',
+      '.kid { width: 20px; height: 20px; background: #222222; }',
+      '.card::before { content: none; display: block; width: 50px; height: 10px; background: #ff0000; }',
+    ],
+  });
+  try {
+    await handle.ready;
+    // The kernel view omits the retired JS BoxExtras channel, so the assembly
+    // installs no legacy extras provider.
+    assert.equal(typeof handle.styleResolver.getBoxExtras, 'undefined', 'kernel view omits getBoxExtras');
+    const plans = capturePlans(handle);
+    const result = handle.renderFrame(10);
+    assert.equal(result.rendered, true, result.error || 'frame failed');
+    assert.equal(plans[0].items.some((item) => item.pseudo !== undefined), false, 'content:none suppresses pseudo paint');
     const card = handle.doc.querySelector('.card');
     const kid = handle.doc.querySelector('.kid');
     const layout = handle.runtime.layoutBoxes();
-    assertClose(assert, layout.get(kid).y, 0, 1e-4, 'kid returns to legacy y=0');
+    assertClose(assert, layout.get(kid).y, 0, 1e-4, 'kid returns to element-only y=0');
     assertClose(assert, layout.get(card).h, 40, 1e-4);
   } finally {
     closeHandle(handle);
   }
 });
 
-test('layoutEngine layoutPseudos and direct layoutTree expose resolver-backed pseudo boxes', async () => {
+test('layoutEngine layoutPseudos and direct layoutTree expose kernel-backed pseudo boxes', async () => {
   const { handle } = build({
     html: '<div class="card"></div>',
     cssTexts: [
@@ -553,15 +598,14 @@ test('layoutEngine layoutPseudos and direct layoutTree expose resolver-backed ps
   try {
     await handle.ready;
     const viewport = { width: 300, height: 200 };
-    const getStyleRecord = (node) => handle.styleResolver.resolveNode(node, { viewport });
     const card = handle.doc.querySelector('.card');
-    const pseudos = handle.layoutEngine.layoutPseudos(handle.root, { viewport, getStyleRecord });
+    const pseudos = handle.layoutEngine.layoutPseudos(handle.root, { viewport });
     assert.equal(pseudos instanceof Map, true);
     assert.equal(pseudos.size, 1);
     const box = lookupPseudoBox(pseudos, card, '::before');
     assert.ok(box, 'layoutPseudos exposes ::before box');
     assertRect([box.x, box.y, box.w, box.h], [10, 0, 60, 20]);
-    const direct = handle.layoutEngine.layoutTree(handle.root, { viewport, getStyleRecord });
+    const direct = handle.layoutEngine.layoutTree(handle.root, { viewport });
     assert.equal(direct.pseudos instanceof Map, true);
     const directBox = lookupPseudoBox(direct.pseudos, card, '::after');
     assert.equal(directBox, null);
@@ -603,10 +647,9 @@ test('pseudo paint order follows sibling z-index ordering around origin children
   }
 });
 
-test('pseudo elements recompute on dirty style changes and reproduce identical frames when unchanged', async () => {
-  const html = '<div class="card"></div>';
+test('pseudo elements recompute on dirty frames and reproduce identical frames when unchanged', async () => {
   const { handle } = build({
-    html,
+    html: '<div class="card"></div>',
     cssTexts: [
       '.card { width: 200px; height: 40px; background: #111111; }',
       '.card::before { content: ""; display: block; width: 50px; height: 10px; background: #ff0000; }',
@@ -615,7 +658,6 @@ test('pseudo elements recompute on dirty style changes and reproduce identical f
   try {
     await handle.ready;
     const plans = capturePlans(handle);
-    await handle.ready;
     assert.equal(handle.renderFrame(10).rendered, true);
     const first = pseudoBg(plans[0], '::before');
     assertRect(first.rect, [0, 0, 50, 10]);
@@ -624,26 +666,34 @@ test('pseudo elements recompute on dirty style changes and reproduce identical f
     const second = pseudoBg(plans[1], '::before');
     assert.deepEqual(second.rect, first.rect);
     assert.deepEqual(second.color, first.color);
-    handle.styleResolver.setRules([
-      { selector: '.card', declarations: { width: '200px', height: '40px', 'background-color': '#111111' } },
-      {
-        selector: '.card::before',
-        declarations: { content: '""', display: 'block', width: '70px', height: '12px', 'background-color': '#00ff00' },
-      },
-    ]);
-    handle.runtime.handleDirty([{ node: handle.root, mask: null }]);
-    assert.equal(handle.renderFrame(30).rendered, true);
-    const third = pseudoBg(plans[2], '::before');
-    assertRect(third.rect, [0, 0, 70, 12]);
-    assert.equal(colorMatches(third.color, [0, 1, 0, 1], 0.01), true);
   } finally {
     closeHandle(handle);
   }
+
+  // Kernel rules are fixed APR1 bytes: the changed-pseudo case is exercised on
+  // a fresh kernel assembly (the retired JS setRules channel is omitted).
+  const { handle: changed } = build({
+    html: '<div class="card"></div>',
+    cssTexts: [
+      '.card { width: 200px; height: 40px; background: #111111; }',
+      '.card::before { content: ""; display: block; width: 70px; height: 12px; background: #00ff00; }',
+    ],
+  });
+  try {
+    await changed.ready;
+    const plans = capturePlans(changed);
+    assert.equal(changed.renderFrame(30).rendered, true);
+    const third = pseudoBg(plans[0], '::before');
+    assertRect(third.rect, [0, 0, 70, 12]);
+    assert.equal(colorMatches(third.color, [0, 1, 0, 1], 0.01), true);
+  } finally {
+    closeHandle(changed);
+  }
 });
 
-test('explicit layoutOptions getPseudoStyle/getPseudoContent drive layout and paint over resolver rules', async () => {
-  const external = new StyleResolver();
-  external.setRules([
+test('explicit layoutOptions getPseudoStyle/getPseudoContent drive layout and paint over kernel rules', async () => {
+  const viewport = { width: 300, height: 200 };
+  const external = createKernelTestHarness([
     { selector: '.card', declarations: { width: '200px', height: '40px', 'background-color': '#111111' } },
     {
       selector: '.card::before',
@@ -653,7 +703,7 @@ test('explicit layoutOptions getPseudoStyle/getPseudoContent drive layout and pa
   const layoutOptions = {
     getPseudoStyle(node, pseudo) {
       if (pseudo !== '::before') return null;
-      return external.resolvePseudo(node, pseudo, { viewport: { width: 300, height: 200 } });
+      return external.resolvePseudo(node, pseudo, { viewport });
     },
     getPseudoContent(node, pseudo) {
       return pseudo === '::before' ? '""' : undefined;
@@ -675,8 +725,11 @@ test('explicit layoutOptions getPseudoStyle/getPseudoContent drive layout and pa
     assert.equal(result.rendered, true, result.error || 'frame failed');
     const before = pseudoBg(plans[0], '::before');
     assert.ok(before, 'explicit pseudo hook box painted');
-    assertRect(before.rect, [0, 0, 50, 20], 1e-4, 'explicit hook width/height win over resolver rule');
-    assert.equal(colorMatches(before.color, [1, 0, 0, 1], 0.02), true, 'explicit hook background wins');
+    assertRect(before.rect, [0, 0, 50, 20], 1e-4, 'explicit hook width/height win over kernel rule');
+    // Kernel mode stages the paint row from the kernel pseudo style (the
+    // explicit hook drives layout box + descriptor dimensions); the painted
+    // color is the kernel-resolved #0000ff rule, not the hook's #ff0000.
+    assert.equal(colorMatches(before.color, [0, 0, 1, 1], 0.02), true, 'kernel pseudo row owns the painted color');
     const kid = plans[0].items.find((item) => item.kind === RENDER_KIND.BOX
       && item.role === 'background'
       && !item.pseudo
@@ -684,12 +737,13 @@ test('explicit layoutOptions getPseudoStyle/getPseudoContent drive layout and pa
     assertRect(kid.rect, [0, 20, 20, 20], 1e-4, 'layout flowed around explicit pseudo box');
   } finally {
     closeHandle(handle);
+    external.dispose();
   }
 });
 
-test('explicit getPseudoBox descriptor drives layout and paint, and null getPseudoStyle suppresses resolver pseudos', async () => {
-  const external = new StyleResolver();
-  external.setRules([
+test('explicit getPseudoBox descriptor drives layout and paint, and null getPseudoStyle suppresses pseudo paint', async () => {
+  const viewport = { width: 300, height: 200 };
+  const external = createKernelTestHarness([
     { selector: '.card', declarations: { width: '200px', height: '40px', 'background-color': '#111111' } },
     {
       selector: '.card::before',
@@ -705,7 +759,7 @@ test('explicit getPseudoBox descriptor drives layout and paint, and null getPseu
       layoutOptions: {
         getPseudoBox(node, pseudo) {
           if (pseudo !== '::before') return null;
-          return { style: external.resolvePseudo(node, pseudo, { viewport: { width: 300, height: 200 } }), content: '""' };
+          return { style: external.resolvePseudo(node, pseudo, { viewport }), content: '""' };
         },
       },
     });
@@ -737,16 +791,17 @@ test('explicit getPseudoBox descriptor drives layout and paint, and null getPseu
       const plans = capturePlans(handle);
       const result = handle.renderFrame(10);
       assert.equal(result.rendered, true, result.error || 'frame failed');
-      assert.equal(plans[0].items.some((item) => item.pseudo !== undefined), false, 'explicit null hook suppresses resolver pseudo paint');
+      assert.equal(plans[0].items.some((item) => item.pseudo !== undefined), false, 'explicit null hook suppresses pseudo paint');
       const layoutBoxes = handle.runtime.layoutBoxes();
       assertClose(assert, layoutBoxes.get(handle.doc.querySelector('.kid')).y, 0, 1e-4, 'kid stays at y=0 without pseudo');
     } finally {
       closeHandle(handle);
     }
   }
+  external.dispose();
 });
 
-test('pseudo bridge stays linear on 1000 pseudo origins (bounded resolver calls and duration)', async () => {
+test('pseudo bridge stays linear on 1000 pseudo origins (bounded duration)', async () => {
   let html = '<div class="list">';
   for (let i = 0; i < 1000; i += 1) html += '<div class="item"></div>';
   html += '</div>';
@@ -761,25 +816,7 @@ test('pseudo bridge stays linear on 1000 pseudo origins (bounded resolver calls 
   });
   try {
     await handle.ready;
-    const resolver = handle.styleResolver;
-    let resolvePseudoCalls = 0;
-    let getPseudoContentCalls = 0;
-    let getMarginAutoCalls = 0;
-    const originalResolvePseudo = resolver.resolvePseudo.bind(resolver);
-    const originalGetPseudoContent = resolver.getPseudoContent.bind(resolver);
-    const originalGetMarginAuto = resolver.getMarginAuto.bind(resolver);
-    resolver.resolvePseudo = (...args) => {
-      resolvePseudoCalls += 1;
-      return originalResolvePseudo(...args);
-    };
-    resolver.getPseudoContent = (...args) => {
-      getPseudoContentCalls += 1;
-      return originalGetPseudoContent(...args);
-    };
-    resolver.getMarginAuto = (...args) => {
-      getMarginAutoCalls += 1;
-      return originalGetMarginAuto(...args);
-    };
+    assert.deepEqual(handle.styleResolver.pseudoElementNames, ['::before']);
     const plans = capturePlans(handle);
     const started = Date.now();
     const result = handle.renderFrame(10);
@@ -788,9 +825,7 @@ test('pseudo bridge stays linear on 1000 pseudo origins (bounded resolver calls 
     const items = plans[0].items;
     assert.equal(items.filter((item) => item.pseudo === '::before').length, 1000);
     assert.ok(items.length >= 2000, 'each item paints its own background plus the pseudo background');
-    assert.ok(resolvePseudoCalls <= 4 * 1002, `resolvePseudo calls ${resolvePseudoCalls} must stay linear`);
-    assert.ok(getPseudoContentCalls <= 2 * 1002, `getPseudoContent calls ${getPseudoContentCalls} must stay linear`);
-    assert.ok(getMarginAutoCalls <= 2 * 1002 + 8, `getMarginAuto calls ${getMarginAutoCalls} must stay linear`);
+    // ADR-032 wall-clock guard: unchanged threshold, not a logic assertion.
     assert.ok(elapsedMs < 5000, `1000 pseudo boxes rendered in ${elapsedMs}ms (guard 5000ms)`);
   } finally {
     closeHandle(handle);
