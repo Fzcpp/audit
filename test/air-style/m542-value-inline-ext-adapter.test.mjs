@@ -8,10 +8,15 @@
  *      parseGradient, parseObjectPosition, parseBackgroundPosition,
  *      parseBackgroundSize, parseClipPath, parseAnimationShorthand,
  *      parseTransitionShorthand) over 316 valid + 133 invalid inputs
- *      (>=25 valid + >=10 invalid per method): every valid input must parse
- *      to the documented kernel record shape and every invalid input must
- *      fail closed to null, with hand-verified CSS-spec literal goldens for
- *      representative inputs per method;
+ *      (>=25 valid + >=10 invalid per method). The corpus itself is a
+ *      contract sweep: every valid input must parse to the documented kernel
+ *      record shape (STRUCTURE_CHECKS) and every invalid input must fail
+ *      closed to null. Exact value-level expectations for representative
+ *      inputs per method live in LITERAL_GOLDENS below, which are hand-verified
+ *      CSS-spec literals; the retired JS duplicate parser's differential parity
+ *      oracle that pinned every corpus record is gone with it. Per-method
+ *      value-level expectations beyond the goldens live in the
+ *      air-style-kernel cutover / box-extras / bg-image-kernel tests;
  *   2. strict / null-on-invalid status mapping, currentColor, lengthCtx
  *      handling, non-enumerable clip-path refBox;
  *   3. limit (status 4) and bad-UTF-8 (status 3) typed ValueCoreAdapterError;
@@ -200,10 +205,30 @@ const LITERAL_GOLDENS = [
   ['parseShadowList', '1em 2rem 3ch', { lengthCtx: { parentFontSize: 20, rootFontSize: 32 } }, [
     { offsetX: 20, offsetY: 64, blur: 30, spread: 0, color: { r: 0, g: 0, b: 0, a: 1 }, inset: false },
   ]],
+  ['parseShadowList', '1px 2px', { lengthCtx: LC }, [
+    { offsetX: 1, offsetY: 2, blur: 0, spread: 0, color: { r: 0, g: 0, b: 0, a: 1 }, inset: false },
+  ]],
   ['parseFontStyle', 'italic', undefined, 'italic'],
   ['parseFontStyle', 'normal', undefined, 'normal'],
   ['parseFontStyle', 'oblique 14deg', undefined, 'oblique'],
   ['parseFontStyle', 'OBLIQUE 30DEG', undefined, 'oblique'],
+  ['parseFontStyle', 'Italic', undefined, 'italic'],
+  ['parseGradient', 'linear-gradient(red, blue)', undefined, {
+    type: 'linear',
+    angle: null,
+    stops: [
+      { color: { r: 1, g: 0, b: 0, a: 1 }, position: null },
+      { color: { r: 0, g: 0, b: 1, a: 1 }, position: null },
+    ],
+  }],
+  ['parseGradient', 'linear-gradient(to right, red, blue)', undefined, {
+    type: 'linear',
+    angle: 90,
+    stops: [
+      { color: { r: 1, g: 0, b: 0, a: 1 }, position: null },
+      { color: { r: 0, g: 0, b: 1, a: 1 }, position: null },
+    ],
+  }],
   ['parseGradient', 'linear-gradient(45deg, red, blue)', undefined, {
     type: 'linear',
     angle: 45,
@@ -242,12 +267,43 @@ const LITERAL_GOLDENS = [
   ['parseObjectPosition', 'left', undefined, 'left center'],
   ['parseObjectPosition', 'center top', undefined, 'center top'],
   ['parseObjectPosition', '10px 20%', undefined, '10px 20%'],
+  ['parseObjectPosition', 'right bottom', undefined, 'right bottom'],
+  ['parseObjectPosition', 'top left', undefined, 'left top'],
   ['parseBackgroundPosition', 'center', undefined, 'center center'],
   ['parseBackgroundPosition', 'left 10px, right 5%', undefined, 'left 10px, right 5%'],
   ['parseBackgroundPosition', 'left 10px top 20px', undefined, 'left 10px top 20px'],
+  ['parseBackgroundPosition', 'left', undefined, 'left center'],
+  ['parseBackgroundPosition', 'top', undefined, 'center top'],
   ['parseBackgroundSize', 'cover', undefined, 'cover'],
   ['parseBackgroundSize', '10px 20%', undefined, '10px 20%'],
   ['parseBackgroundSize', 'cover, 10px 20%, contain', undefined, 'cover, 10px 20%, contain'],
+  ['parseBackgroundSize', '50%', undefined, '50%'],
+  ['parseBackgroundSize', 'auto', undefined, 'auto'],
+  ['parseClipPath', 'inset(10px)', undefined, {
+    type: 'inset',
+    top: { type: 'length', value: 10, unit: 'px' },
+    right: { type: 'length', value: 10, unit: 'px' },
+    bottom: { type: 'length', value: 10, unit: 'px' },
+    left: { type: 'length', value: 10, unit: 'px' },
+    round: null,
+  }],
+  ['parseClipPath', 'circle()', undefined, {
+    type: 'circle',
+    radius: { type: 'keyword', value: 'closest-side' },
+    position: {
+      x: { type: 'keyword', value: 'center' },
+      y: { type: 'keyword', value: 'center' },
+    },
+  }],
+  ['parseClipPath', 'polygon(0 0, 100% 0, 50% 100%)', undefined, {
+    type: 'polygon',
+    fillRule: 'nonzero',
+    points: [
+      { x: { type: 'length', value: 0, unit: 'px' }, y: { type: 'length', value: 0, unit: 'px' } },
+      { x: { type: 'length', value: 100, unit: '%' }, y: { type: 'length', value: 0, unit: 'px' } },
+      { x: { type: 'length', value: 50, unit: '%' }, y: { type: 'length', value: 100, unit: '%' } },
+    ],
+  }],
   ['parseClipPath', 'circle(50% at 30% 40%)', undefined, {
     type: 'circle',
     radius: { type: 'length', value: 50, unit: '%' },
@@ -303,6 +359,14 @@ const LITERAL_GOLDENS = [
       y: { type: 'keyword', value: 'center' },
     },
   }],
+  ['parseAnimationShorthand', 'fade', undefined, {
+    name: 'fade', duration: 0, delay: 0, timingFunction: 'ease',
+    iterationCount: 1, direction: 'normal', fillMode: 'none', playState: 'running',
+  }],
+  ['parseAnimationShorthand', '1s ease-in', undefined, {
+    name: null, duration: 1, delay: 0, timingFunction: 'ease-in',
+    iterationCount: 1, direction: 'normal', fillMode: 'none', playState: 'running',
+  }],
   ['parseAnimationShorthand', 'fade 1s', undefined, {
     name: 'fade', duration: 1, delay: 0, timingFunction: 'ease',
     iterationCount: 1, direction: 'normal', fillMode: 'none', playState: 'running',
@@ -321,6 +385,12 @@ const LITERAL_GOLDENS = [
       iterationCount: 'infinite', direction: 'normal', fillMode: 'none', playState: 'running',
     },
   ]],
+  ['parseTransitionShorthand', 'opacity 0.2s', undefined, {
+    property: 'opacity', duration: 0.2, delay: 0, timingFunction: 'ease',
+  }],
+  ['parseTransitionShorthand', 'all 0.5s', undefined, {
+    property: 'all', duration: 0.5, delay: 0, timingFunction: 'ease',
+  }],
   ['parseTransitionShorthand', 'opacity 0.2s ease-in 0.1s', undefined, {
     property: 'opacity', duration: 0.2, delay: 0.1, timingFunction: 'ease-in',
   }],

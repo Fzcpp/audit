@@ -19,12 +19,27 @@ const parseShadowList = (text, options) => adapter.parseShadowList(text, options
 
 // The kernel's resolveVars takes a Map/plain object of custom properties
 // (callback lookups are not supported). Materialize every custom property
-// referenced by the text through the test's pure lookup function.
+// reachable from the text through the test's pure lookup function, following
+// nested var() chains (a resolved value may reference another custom property
+// absent from the outer text) up to a small depth cap.
+const VAR_CHAIN_DEPTH = 8;
 const resolveVars = (text, lookup) => {
   const vars = {};
-  for (const name of new Set(text.match(/--[\w-]+/g) ?? [])) {
-    const value = lookup(name);
-    if (value !== undefined) vars[name] = value;
+  const seen = new Set();
+  let frontier = new Set(text.match(/--[\w-]+/g) ?? []);
+  for (let depth = 0; depth < VAR_CHAIN_DEPTH && frontier.size > 0; depth += 1) {
+    const next = new Set();
+    for (const name of frontier) {
+      if (seen.has(name)) continue;
+      seen.add(name);
+      const value = lookup(name);
+      if (value === undefined) continue;
+      vars[name] = value;
+      for (const nested of String(value).match(/--[\w-]+/g) ?? []) {
+        if (!seen.has(nested)) next.add(nested);
+      }
+    }
+    frontier = next;
   }
   return adapter.resolveVars(text, vars);
 };
@@ -95,6 +110,22 @@ test('M1254 var(--blade) resolves before mixing and feeds the box-shadow color s
   // unresolved var() stays null (parseColor does not resolve vars; declaration drops upstream)
   assert.equal(parseColor('color-mix(in srgb, var(--blade) 35%, transparent)'), null);
   assert.equal(resolveVars('color-mix(in srgb, var(--missing) 35%, transparent)', lookup), null);
+});
+
+test('M181 nested var() chain resolves when the inner custom property is absent from the outer text', () => {
+  const lookup = (name) => ({ '--a': 'var(--b)', '--b': 'red' })[name];
+  // --a's value references --b, which never appears in the declaration text;
+  // the local materializer must follow the chain before calling the kernel.
+  const resolved = resolveVars('color-mix(in srgb, var(--a) 50%, blue)', lookup);
+  assert.equal(resolved, 'color-mix(in srgb, red 50%, blue)');
+  closeColor(parseColor(resolved), { r: 0.5, g: 0, b: 0.5, a: 1 });
+  // fallback inside a nested value also resolves through the chain
+  const withFallback = resolveVars('color-mix(in srgb, var(--a, green) 50%, blue)', (name) => (
+    ({ '--a': 'var(--missing, green)' })[name]
+  ));
+  assert.equal(withFallback, 'color-mix(in srgb, green 50%, blue)');
+  // CSS named `green` is #008000: 50/50 srgb mix with blue is (0, 128/255/2, 0.5).
+  closeColor(parseColor(withFallback), { r: 0, g: 64 / 255, b: 0.5, a: 1 });
 });
 
 test('M1254 omitted percentage defaults to 100% - other (both orders, saturated premul)', () => {

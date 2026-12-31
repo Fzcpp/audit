@@ -698,7 +698,6 @@ test('M1502 R1: HSL/HWB powerless-hue epsilons (CSS Color 4 §4.4.1/§7.1/§8.1)
   // threshold, so the test-side forward oracle cannot be used at this edge.
   const edge = parseColor('hwb(120 59.999% 40%)');
   assert.ok(edge);
-  assert.ok(59.999 + 40 >= 100 - 1e-3, 'hwb edge: operand W+B at the powerless threshold');
   const edgeRgb = [edge.r, edge.g, edge.b];
   const edgeMix = parseColor('color-mix(in hwb, hwb(120 59.999% 40%), blue)');
   assert.ok(edgeMix, 'hwb edge mix parses');
