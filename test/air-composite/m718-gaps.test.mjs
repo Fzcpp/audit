@@ -5,6 +5,7 @@ import { createMockGL } from './helpers.mjs';
 import { createFboPool } from '../../src/air-composite/fbo-pool.mjs';
 import { createLayerCompositor } from '../../src/air-composite/group-layer.mjs';
 import {
+  createValueCoreAdapter,
   getValueCoreAdapterProvider,
   setValueCoreAdapterProvider,
 } from '../../src/air-style/value-core-adapter.mjs';
@@ -14,12 +15,12 @@ const coreExports = new WebAssembly.Instance(
   new WebAssembly.Module(new Uint8Array(readFileSync(CORE_WASM_URL))),
   {},
 ).exports;
-const CORE_VALUE_BINDING = { exports: coreExports, memory: coreExports.memory };
+const CORE_VALUE_ADAPTER = createValueCoreAdapter({ exports: coreExports, memory: coreExports.memory });
 
 let priorValueProvider = null;
 test.before(() => {
   priorValueProvider = getValueCoreAdapterProvider();
-  setValueCoreAdapterProvider(CORE_VALUE_BINDING);
+  setValueCoreAdapterProvider(() => CORE_VALUE_ADAPTER);
 });
 test.after(() => {
   setValueCoreAdapterProvider(priorValueProvider);
@@ -77,7 +78,12 @@ test('m718 tint: present non-finite alpha fails closed; missing alpha still defa
   }
   assert.deepEqual(normalizeTintColor([0.2, 0.4, 0.6]), [0.2, 0.4, 0.6, 1], 'missing alpha defaults to 1');
   assert.deepEqual(normalizeTintColor([255, 0, 0, 0.5]), [1, 0, 0, 0.5]);
-  assert.deepEqual(normalizeTintColor('#ff000080'), [1, 0, 0, 128 / 255]);
+  const hexTint = normalizeTintColor('#ff000080');
+  assert.deepEqual(hexTint.slice(0, 3), [1, 0, 0], 'hex channels normalize exactly');
+  assert.ok(
+    Math.abs(hexTint[3] - 128 / 255) <= 1e-6,
+    `hex alpha ${hexTint[3]} ~= ${128 / 255} (f32 kernel rounding)`,
+  );
 });
 
 // G3: targetOriginX/Y reached gl.viewport unvalidated (NaN produced compositeViewport [NaN,...]
