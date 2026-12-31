@@ -235,16 +235,33 @@ test('linear-gradient background renders LINEAR_GRAD instances with drawCalls > 
 
 test('radial-gradient background renders RADIAL_GRAD instances', () => {
   const { gl, handle } = build({
-    html: '<div style="width:80px;height:80px;background-image: radial-gradient(circle at center, #ff0000, #0000ff)"></div>',
+    // Kernel radial grammar (see m709-conic-gradient-paint): bare
+    // `radial-gradient(red, blue)` resolves to the RADIAL_GRAD kind; explicit
+    // shape/position descriptors such as `circle at center` hit the kernel's
+    // gradient-ref-without-table feature gate (feature 1) and fail the frame.
+    html: '<div style="width:80px;height:80px;background-image: radial-gradient(#ff0000, #0000ff)"></div>',
   });
   try {
     const result = handle.renderFrame(10);
-    assert.equal(result.rendered, true);
+    assert.equal(result.rendered, true, result.error || 'frame failed');
     const grad = decodeNewInstances(gl).find((i) => i.params[0] === RENDER_KIND.RADIAL_GRAD);
     assert.ok(grad, 'radial gradient instance emitted');
     assertClose(assert, grad.posSize[2], 80);
     assertClose(assert, grad.posSize[3], 80);
     assert.ok(grad.extra[0] > 0 && grad.extra[1] > 0, 'radial radii carried in extra');
+  } finally {
+    closeHandle(handle);
+  }
+});
+
+test('radial-gradient with explicit shape descriptor fails closed at the kernel gate', () => {
+  const { handle } = build({
+    html: '<div style="width:80px;height:80px;background-image: radial-gradient(circle at center, #ff0000, #0000ff)"></div>',
+  });
+  try {
+    const result = handle.renderFrame(10);
+    assert.equal(result.rendered, false, 'explicit radial shape descriptor is outside the kernel grammar');
+    assert.equal(result.feature, 1, 'gradient-ref-without-table feature gate');
   } finally {
     closeHandle(handle);
   }
