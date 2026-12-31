@@ -177,19 +177,26 @@ test('M790 hook reads ellipsis/clip from the kernel record (inline + rule)', () 
   }
 });
 
-test('M790 explicit resolver.getTextOverflow accessor wins; throwing/empty accessor fails safe', () => {
+test('M790 explicit resolver.getTextOverflow accessor wins; throwing/empty accessor fails safe to the side record', () => {
   const doc = buildDocumentFromHtml('<div class="c">ABCDEFGHIJ</div>');
   const div = findByTag(doc.documentElement, 'DIV');
 
+  // The kernel style facade carries `text-overflow` in the record's rev1 word
+  // and exposes the `getTextOverflow` accessor (no `_lookupSideEntry` side map),
+  // so the side-record fall-through contract is exercised with a resolver-shaped
+  // fixture carrying the documented `effective` side record.
+  const sideEntry = { effective: new Map([['text-overflow', 'ellipsis']]) };
   const accessorWins = createResolverLayoutHooks({
+    _lookupSideEntry: () => sideEntry,
     getTextOverflow: () => 'clip',
   }, { viewport: VP });
   assert.equal(accessorWins.getTextOverflow(div, VP), 'clip');
 
   const throwing = createResolverLayoutHooks({
+    _lookupSideEntry: () => sideEntry,
     getTextOverflow() { throw new Error('boom'); },
   }, { viewport: VP });
-  assert.equal(throwing.getTextOverflow(div, VP), undefined, 'throwing accessor fails safe');
+  assert.equal(throwing.getTextOverflow(div, VP), 'ellipsis', 'throwing accessor falls back to the side record');
 
   const empty = createResolverLayoutHooks({ getTextOverflow: () => 'bogus' }, { viewport: VP });
   assert.equal(empty.getTextOverflow(div, VP), undefined);

@@ -273,10 +273,6 @@ test('plain hook pseudo styles inherit origin typography and default to inline d
   approx(before.style.color[0], 12 / 255, 1e-3, 'plain style inherited color R');
   approx(before.style.color[1], 34 / 255, 1e-3, 'plain style inherited color G');
   approx(before.style.color[2], 56 / 255, 1e-3, 'plain style inherited color B');
-  // The kernel StyleRecord v2 row carries no font-family word read by the
-  // plain-hook inheritance channel (originInheritedStyle reads color/fontSize/
-  // fontWeight from the row), so the plain pseudo style omits fontFamily.
-  assert.equal(before.style.fontFamily, undefined);
 
   const after = descriptorFor(descriptors, '::after');
   assert.equal(after.content, '"hot"');
@@ -284,6 +280,45 @@ test('plain hook pseudo styles inherit origin typography and default to inline d
   assert.deepEqual(after.style.color, [0.5, 0.25, 0.125, 1], 'explicit plain color overrides inherited');
   assert.equal(after.style.fontSize, 22, 'plain style still inherits font-size');
   assert.equal(after.style.fontWeight, 600, 'plain style still inherits font-weight');
+  } finally {
+    resolver.dispose();
+  }
+});
+
+test('plain hook pseudo styles inherit origin font-family', { todo: 'kernel pseudo carrier gap: originInheritedStyle (src/air-assembly/pseudo-elements.mjs) reads entry.effective/_lookupSideEntry which the kernel resolver view omits, so the kernel side-table fontFamilies ["monospace"] never reaches the plain-hook pseudo style; filed as finding' }, () => {
+  const resolver = createKernelTestHarness([
+    {
+      selector: '.badge',
+      declarations: {
+        color: 'rgb(12, 34, 56)',
+        'font-size': '22px',
+        'font-weight': '600',
+        'font-family': 'monospace',
+      },
+    },
+  ]);
+  try {
+    const badge = element('DIV', 'badge');
+    resolver.resolveTree(badge, OPTIONS);
+
+    const descriptors = createPseudoElementsFromLayout({
+      root: badge,
+      layoutPseudos: layoutMap([[badge, ['::before', '::after']]]),
+      styleResolver: resolver,
+      viewport: VIEWPORT,
+      pseudoHooks: {
+        getPseudoStyle: (node, pseudo) => (pseudo === '::before'
+          ? { color: undefined }
+          : { display: 'inline-block', color: [0.5, 0.25, 0.125, 1] }),
+        getPseudoContent: (node, pseudo) => (pseudo === '::before' ? '"★"' : '"hot"'),
+      },
+    });
+
+    const before = descriptorFor(descriptors, '::before');
+    assert.equal(before.style.fontFamily, 'monospace');
+
+    const after = descriptorFor(descriptors, '::after');
+    assert.equal(after.style.fontFamily, 'monospace', 'plain style still inherits font-family');
   } finally {
     resolver.dispose();
   }
