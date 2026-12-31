@@ -27,9 +27,7 @@ import {
   evaluateCalc,
   resolveVars,
 } from '../../src/air-style/values.mjs';
-import {
-  StyleResolver,
-} from '../../src/air-style/resolver.mjs';
+import { createKernelTestHarness } from '../air-style/helpers/kernel-test-harness.mjs';
 import { STYLE_V2_WORD } from '../../src/air-contracts/style-record-v2.mjs';
 import { el } from '../air-style/helpers.mjs';
 
@@ -229,8 +227,7 @@ test('M1070 nested var() resolution composes with env() fallback and calc()', ()
   const envFallbackMissingVar = resolveVars('env(unknown-inset, var(--missing-pad))', lookup({}));
   assert.equal(envFallbackMissingVar, null, 'unresolvable var() inside unknown env fallback stays fail-closed');
 
-  const r = new StyleResolver();
-  r.setRules([{
+  const r = createKernelTestHarness([{
     selector: '.box',
     declarations: {
       '--top-offset': '12px',
@@ -242,9 +239,8 @@ test('M1070 nested var() resolution composes with env() fallback and calc()', ()
   }]);
   const node = el('div', { className: 'box' });
   const record = r.resolveNode(node, { viewport: env });
-  const view = new DataView(record.buffer, record.byteOffset, record.byteLength);
   const readValue = (rec, offset) => new DataView(rec.buffer, rec.byteOffset, rec.byteLength).getFloat32(offset * 4, true);
-  assert.ok(view.byteLength >= 128 * 4);
+  assert.ok(record instanceof Uint32Array && record.length === 128);
   assert.equal(readValue(record, STYLE_V2_WORD.PADDING_TOP_VALUE), 59);
   assert.equal(readValue(record, STYLE_V2_WORD.PADDING_BOTTOM_VALUE), 44);
   assert.equal(readValue(record, STYLE_V2_WORD.PADDING_LEFT_VALUE), 13);
@@ -256,6 +252,7 @@ test('M1070 nested var() resolution composes with env() fallback and calc()', ()
   assert.equal(readValue(zeroRecord, STYLE_V2_WORD.PADDING_BOTTOM_VALUE), 10);
   assert.equal(readValue(zeroRecord, STYLE_V2_WORD.PADDING_LEFT_VALUE), 0);
   assert.equal(readValue(zeroRecord, STYLE_V2_WORD.PADDING_RIGHT_VALUE), 0);
+  r.dispose();
 });
 
 test('M1070 malformed env() inputs never produce NaN or throw', () => {
