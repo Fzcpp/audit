@@ -65,7 +65,7 @@ import {
   STYLE_V2_REV1_WORD,
   STYLE_V2_WORD,
 } from '../air-contracts/style-record-v2.mjs';
-import { STYLE_V2_PAINT_WORD } from '../air-style/style-record-v2-emit.mjs';
+import { STYLE_V2_PAINT_WORD } from '../air-contracts/style-side-tables-core.mjs';
 
 export const PSEUDO_LAYOUT_ELEMENTS = Object.freeze(['::before', '::after']);
 

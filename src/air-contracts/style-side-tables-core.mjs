@@ -1085,3 +1085,67 @@ export function buildStyleRecordV2WithSideRefs(fields, sideRefs) {
   }
   return record;
 }
+
+/**
+ * Rust `typed_style_v2` paint/font word indices (`TYPED_STYLE_WORD_*` in
+ * `crates/audit-layout-kernel/src/style.rs`). The JS layout encoder never
+ * exposes these; the emitter layers the finite f32 paint payload words
+ * (89..106) onto the layout record exactly at the Rust constant indices.
+ * Enum words 86..88 and 107 have no keyword table in the merged contract.
+ */
+export const STYLE_V2_PAINT_WORD = Object.freeze({
+  BORDER_STYLE: 86,
+  VISIBILITY: 87,
+  POINTER_EVENTS: 88,
+  BACKGROUND_COLOR_R: 89,
+  BACKGROUND_COLOR_G: 90,
+  BACKGROUND_COLOR_B: 91,
+  BACKGROUND_COLOR_A: 92,
+  COLOR_R: 93,
+  COLOR_G: 94,
+  COLOR_B: 95,
+  COLOR_A: 96,
+  BORDER_COLOR_R: 97,
+  BORDER_COLOR_G: 98,
+  BORDER_COLOR_B: 99,
+  BORDER_COLOR_A: 100,
+  BORDER_RADIUS_TOP_LEFT: 101,
+  BORDER_RADIUS_TOP_RIGHT: 102,
+  BORDER_RADIUS_BOTTOM_RIGHT: 103,
+  BORDER_RADIUS_BOTTOM_LEFT: 104,
+  LETTER_SPACING: 105,
+  FONT_WEIGHT: 106,
+  TEXT_TRANSFORM: 107,
+});
+
+const STYLE_V2_TABLES_STATE = new WeakMap();
+
+export function styleRecordV2TablesState(tables) {
+  let state = STYLE_V2_TABLES_STATE.get(tables);
+  if (state === undefined) {
+    state = {
+      resources: new Map(),
+      fontFamilies: new Map(),
+      keyframes: new Map(),
+      properties: new Map(),
+      gridLineNames: new Map(),
+    };
+    STYLE_V2_TABLES_STATE.set(tables, state);
+  }
+  return state;
+}
+
+/**
+ * Return the live string→u32 interner attached to a side-tables container
+ * (`createSideTables()`). Ids start at 1; 0 means none. The interner is
+ * external to the emitted records and side tables (which carry ids only).
+ *
+ * @param {object} tables side-tables container
+ * @returns {{resources:Map<string,number>, fontFamilies:Map<string,number>, keyframes:Map<string,number>, properties:Map<string,number>, gridLineNames:Map<string,number>}}
+ */
+export function getStyleRecordV2Interner(tables) {
+  if (!tables || typeof tables !== 'object') {
+    throw new TypeError('getStyleRecordV2Interner: tables must be a side-tables container');
+  }
+  return styleRecordV2TablesState(tables);
+}

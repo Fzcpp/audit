@@ -134,14 +134,12 @@ import {
   SIDE_V2_FILL_MODE,
   SIDE_V2_ITERATION_KIND,
   SIDE_V2_PLAY_STATE,
+  STYLE_V2_PAINT_WORD,
+  getStyleRecordV2Interner,
 } from '../air-contracts/style-side-tables-core.mjs';
 import {
   STYLE_RECORD_V2_STRIDE_WORDS,
 } from '../air-contracts/style-record-v2.mjs';
-import {
-  STYLE_V2_PAINT_WORD,
-  getStyleRecordV2Interner,
-} from '../air-style/style-record-v2-emit.mjs';
 
 const WORD_BORDER_TOP_WIDTH_UNIT = 35;
 const WORD_BORDER_TOP_WIDTH_VALUE = 36;
