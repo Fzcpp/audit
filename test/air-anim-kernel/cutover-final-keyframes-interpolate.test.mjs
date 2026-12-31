@@ -1411,23 +1411,32 @@ test('KT19 T2.5 unbound and fault-injected value core providers fail closed on t
     rootFontSize: 10,
   });
 
-  // Unbound provider: transform string parsing requires the value core adapter.
+  // Unbound provider: shorthand resolution requires the value core adapter and
+  // fails closed before any property parsing (no JS oracle fallback).
   withValueCoreProvider(null, () => {
     assertTypedValueError(call, VALUE_CORE_ADAPTER_ERROR.MISSING_EXPORTS, 'unbound value core provider');
   });
   assert.equal(getValueCoreAdapterProvider(), INITIAL_VALUE_CORE_PROVIDER, 'provider restored after unbound check');
 
   // Fault-injected value core wrapper: parse_transform returns status 11
-  // (OUT_OF_BOUNDS) + error_code 11 -> typed OOB error out of the entry.
+  // (OUT_OF_BOUNDS) + error_code 11 -> typed OOB error out of the entry. The
+  // error-code slot override is gated on the parse_transform fault so the
+  // preceding animation-shorthand parse still passes the adapter's
+  // status/error-slot cross-check against the real kernel.
   const faultCore = newCoreExports();
+  let transformFaulted = false;
   const faultWrapper = wrapExports(faultCore, {
-    air_style_value_parse_transform: () => 11,
-    air_style_value_error_code: () => 11,
+    air_style_value_parse_transform: () => {
+      transformFaulted = true;
+      return 11;
+    },
+    air_style_value_error_code: () => (transformFaulted ? 11 : faultCore.air_style_value_error_code()),
   });
   const faultAdapter = createValueCoreAdapter({ exports: faultWrapper, memory: faultWrapper.memory });
   withValueCoreProvider(faultAdapter, () => {
     const caught = assertTypedValueError(call, VALUE_CORE_ADAPTER_ERROR.OOB, 'fault-injected parse_transform status 11', 11);
     assert.equal(caught.details.operation, 'parseTransform', 'fault error carries operation');
+    assert.equal(transformFaulted, true, 'fault-injected parse_transform export was reached');
   });
   assert.equal(getValueCoreAdapterProvider(), INITIAL_VALUE_CORE_PROVIDER, 'provider restored after fault check');
 
