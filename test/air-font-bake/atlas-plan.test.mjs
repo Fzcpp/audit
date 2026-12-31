@@ -21,7 +21,7 @@ import { createFontShaperAsync } from '../../src/air-font/font-shaper.mjs';
 import { buildCustomTtf } from '../air-font/ttf-builder.mjs';
 
 const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
-const WASM_PATH = path.resolve(TEST_DIR, '../../crates/audit-font-shaper/dist/audit_font_shaper.wasm');
+const WASM_PATH = path.resolve(TEST_DIR, '../../crates/audit-core/dist-v5/audit_core.wasm');
 const WASM_BYTES = fs.readFileSync(WASM_PATH);
 
 function buildFixtureFont() {

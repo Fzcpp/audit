@@ -139,7 +139,7 @@ test('M818 G1: family list fields + fontStretch reach the provider face; absent 
 
 test('M818 G1 end-to-end: layoutText fallback chain resolves through AirFontShaper provider (mixed CJK/Latin)', () => {
   const wasmBytes = new Uint8Array(readFileSync(new URL(
-    '../../crates/audit-font-shaper/dist/audit_font_shaper.wasm', import.meta.url,
+    '../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url,
   )));
   const shaper = createFontShaper({ wasmBytes });
   const bytes = buildM818Ttf();

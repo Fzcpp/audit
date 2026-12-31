@@ -163,7 +163,7 @@ test('unifiedCore font binding attaches the handle memory when exports omit it',
 test('explicit shaperWasmBytes still wins over unifiedCore FONT capability', () => {
   withClearedDefaultLayout(() => {
     const fontWasm = new Uint8Array(
-      fs.readFileSync(new URL('../../crates/audit-font-shaper/dist/audit_font_shaper.wasm', import.meta.url)),
+      fs.readFileSync(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url)),
     );
     const { handle: coreHandle, exports: coreExports } = buildCoreHandle();
     const assembly = createAssembly({ shaperWasmBytes: fontWasm, unifiedCore: coreHandle });

@@ -39,7 +39,6 @@ import {
 import * as gateModule from '../../tools/wx-package-gate/package-gate.mjs';
 
 const AUDIT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
-const FONT_DIST = path.join(AUDIT_ROOT, 'crates', 'audit-font-shaper', 'dist', 'audit_font_shaper.wasm');
 const CORE_DIST = path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist-v5', 'audit_core.wasm');
 const CORE_BR_DIST = path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist-v5', 'audit_core.wasm.br');
 const CORE_DIST_EXPORT_COUNT = WebAssembly.Module.exports(new WebAssembly.Module(fs.readFileSync(CORE_DIST))).length;
@@ -688,10 +687,17 @@ test('M186 validateAuditCoreArtifact: real committed pair passes; fake wasm / ba
     () => validateAuditCoreArtifact(core, Buffer.from('definitely-not-brotli', 'utf8')),
     isCode('WX_BUILD_AUDIT_CORE_BR_INVALID'),
   );
-  // Valid standalone font shaper wasm (18 exports, not the audit-core surface) fails the core export contract.
-  const font = fs.readFileSync(FONT_DIST);
+  // A valid wasm module that is not the audit-core surface (e.g. a minimal
+  // standalone module exporting one function) fails the core export contract.
+  const nonCoreWasm = new Uint8Array([
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+    0x01, 0x04, 0x01, 0x60, 0x00, 0x00,
+    0x03, 0x02, 0x01, 0x00,
+    0x07, 0x07, 0x01, 0x03, 0x66, 0x6f, 0x6f, 0x00, 0x00,
+    0x0a, 0x04, 0x01, 0x02, 0x00, 0x0b,
+  ]);
   assert.throws(
-    () => validateAuditCoreArtifact(font, brotliCompressSync(font)),
+    () => validateAuditCoreArtifact(nonCoreWasm, brotliCompressSync(nonCoreWasm)),
     isCode('WX_BUILD_AUDIT_CORE_EXPORTS'),
   );
 });

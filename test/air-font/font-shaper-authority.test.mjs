@@ -42,7 +42,7 @@ import { createFontShaper } from '../../src/air-font/font-shaper.mjs';
 
 const MODULE_URL = new URL('../../src/air-font/font-shaper-authority.mjs', import.meta.url);
 const WASM_BYTES = new Uint8Array(
-  fs.readFileSync(new URL('../../crates/audit-font-shaper/dist/audit_font_shaper.wasm', import.meta.url)),
+  fs.readFileSync(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url)),
 );
 const MINIMAL_TTF = buildMinimalTtf();
 
@@ -361,12 +361,12 @@ test('module contract: constants, required export surface, error table and defau
 // Real wasm behavior
 // ---------------------------------------------------------------------------
 
-test('real wasm: standalone raw exports report standalone mode and all query routes', () => {
+test('real wasm: unified core raw exports report unified-core mode and all query routes', () => {
   const real = freshExports();
   const authority = createFontShaperAuthority(real);
-  assert.equal(authority.mode, 'standalone');
-  assert.equal(authority.coreAbiVersion, null);
-  assert.equal(authority.capabilities, null);
+  assert.equal(authority.mode, 'unified-core');
+  assert.equal(authority.coreAbiVersion, 5);
+  assert.equal(authority.capabilities, 0x7ffffffe);
   assert.equal(authority.memory, real.memory);
   assert.equal(authority.exports, real);
   assert.equal(authority.hasFace, false);
@@ -773,7 +773,7 @@ test('real wasm: injection aliases (raw exports, instance, wrapper, memory alias
   ];
   for (const make of variants) {
     const authority = make();
-    assert.equal(authority.mode, 'standalone');
+    assert.equal(authority.mode, 'unified-core');
     const m = authority.parseFace(MINIMAL_TTF, { fontSizePx: 20 });
     assert.equal(m.unitsPerEm, 1000);
     assert.equal(authority.getAdvance(65), 12);

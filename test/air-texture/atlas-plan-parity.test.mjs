@@ -7,8 +7,9 @@
 //   - `createGlyphPageSurface` (src/air-texture/atlas-dirty.mjs) for the
 //     single-page `alloc` sequence with arbitrary `gap`.
 //
-// The Rust planner is the additive default-off `atlas-plan` profile
-// (`crates/audit-font-shaper/dist-atlas-plan/audit_font_shaper.wasm`).
+// The Rust planner is the additive `atlas-plan` slice of the unified core
+// (`crates/audit-core/dist-v5/audit_core.wasm`; the standalone font-shaper
+// dist-atlas-plan artifact is retired).
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -19,9 +20,9 @@ import { createAtlasPlanKernel } from '../../src/air-texture/atlas-plan-kernel.m
 import { createGlyphPageSurface } from '../../src/air-texture/atlas-dirty.mjs';
 import { createGlyphAtlas } from '../../src/air-font/glyph-atlas.mjs';
 
-const PROFILE_WASM_URL = new URL('../../crates/audit-font-shaper/dist-atlas-plan/audit_font_shaper.wasm', import.meta.url);
-const PROFILE_BYTES = new Uint8Array(readFileSync(PROFILE_WASM_URL));
-const KERNEL = createAtlasPlanKernel(new WebAssembly.Instance(new WebAssembly.Module(PROFILE_BYTES), {}));
+const CORE_WASM_URL = new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url);
+const CORE_BYTES = new Uint8Array(readFileSync(CORE_WASM_URL));
+const KERNEL = createAtlasPlanKernel(new WebAssembly.Instance(new WebAssembly.Module(CORE_BYTES), {}));
 
 const STATUS_BY_ATLAS_ERROR = Object.freeze({
   'glyph-too-large': 1,

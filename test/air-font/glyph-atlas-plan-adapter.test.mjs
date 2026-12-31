@@ -3,14 +3,15 @@
 // font-core adapter (`hasAtlasPlan` / `planAtlas`).
 //
 // Pins:
-//   1. the default 18-export `dist/audit_font_shaper.wasm` is feature-detected
-//      as having no atlas-plan surface: `adapter.hasAtlasPlan === false`,
-//      `planAtlas` fails closed with `ATLAS_PLAN_UNAVAILABLE`, and
-//      `planGlyphAtlas` stays on the JS shelf packing fallback;
-//   2. the default-off `atlas-plan` profile
-//      (`dist-atlas-plan/audit_font_shaper.wasm`, 21 exports) is detected:
-//      the adapter stages request pairs in the shared Font slot and decodes
-//      the output word layout, and `planGlyphAtlas` routes to the kernel;
+//   1. a unified-core binding without the three `fs_atlas_plan*` exports is
+//      feature-detected as having no atlas-plan surface:
+//      `adapter.hasAtlasPlan === false`, `planAtlas` fails closed with
+//      `ATLAS_PLAN_UNAVAILABLE`, and `planGlyphAtlas` stays on the JS shelf
+//      packing fallback;
+//   2. the unified `dist-v5` core (`crates/audit-core/dist-v5/audit_core.wasm`)
+//      carries the atlas-plan slice exports and is detected: the adapter stages
+//      request pairs in the shared Font slot and decodes the output word
+//      layout, and `planGlyphAtlas` routes to the kernel;
 //   3. kernel vs JS fallback vs `createGlyphAtlas` / `createGlyphPageSurface`
 //      oracle parity over randomized fresh-atlas sequences (gap === padding
 //      and arbitrary gap);
@@ -44,17 +45,25 @@ import {
 } from '../../src/air-texture/atlas-plan-kernel.mjs';
 import { createGlyphPageSurface } from '../../src/air-texture/atlas-dirty.mjs';
 
-const DEFAULT_WASM_URL = new URL('../../crates/audit-font-shaper/dist/audit_font_shaper.wasm', import.meta.url);
-const PROFILE_WASM_URL = new URL('../../crates/audit-font-shaper/dist-atlas-plan/audit_font_shaper.wasm', import.meta.url);
-const DEFAULT_BYTES = new Uint8Array(readFileSync(DEFAULT_WASM_URL));
-const PROFILE_BYTES = new Uint8Array(readFileSync(PROFILE_WASM_URL));
+const CORE_WASM_URL = new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url);
+const CORE_BYTES = new Uint8Array(readFileSync(CORE_WASM_URL));
+const CORE_MODULE = new WebAssembly.Module(CORE_BYTES);
 
-function freshDefaultInstance() {
-  return new WebAssembly.Instance(new WebAssembly.Module(DEFAULT_BYTES), {});
+function freshCoreInstance() {
+  return new WebAssembly.Instance(CORE_MODULE, {});
 }
 
-function freshProfileInstance() {
-  return new WebAssembly.Instance(new WebAssembly.Module(PROFILE_BYTES), {});
+// ABI-5 core binding with the three additive fs_atlas_plan* exports removed:
+// models a core without the atlas-plan surface (feature detection must fall
+// back to the JS shelf packing).
+function coreWithoutAtlasPlan() {
+  const instance = freshCoreInstance();
+  const exportsTable = {};
+  for (const key of Object.keys(instance.exports)) {
+    if (key === 'fs_atlas_plan' || key === 'fs_atlas_plan_output_ptr' || key === 'fs_atlas_plan_output_len') continue;
+    exportsTable[key] = instance.exports[key];
+  }
+  return { exports: exportsTable, memory: instance.exports.memory };
 }
 
 function expectAdapterError(fn, code, check = () => {}) {
@@ -240,14 +249,15 @@ function assertPlanMatchesOracle(result, oracle, label) {
 // Feature detection
 // ---------------------------------------------------------------------------
 
-test('default dist has no atlas-plan surface: adapter and glyph-atlas stay on the JS fallback', () => {
-  const mod = new WebAssembly.Module(DEFAULT_BYTES);
+test('a core without the atlas-plan surface: adapter and glyph-atlas stay on the JS fallback', () => {
+  const mod = CORE_MODULE;
   assert.equal(WebAssembly.Module.imports(mod).length, 0);
-  const names = WebAssembly.Module.exports(mod).map((entry) => entry.name);
-  assert.equal(names.length, 18);
-  for (const name of names) assert.equal(name.startsWith('fs_atlas_'), false, `default dist must not export ${name}`);
+  const binding = coreWithoutAtlasPlan();
+  const instance = { exports: binding.exports, memory: binding.memory };
+  for (const name of Object.keys(binding.exports)) {
+    if (name.startsWith('fs_atlas_')) assert.fail(`reduced binding must not export ${name}`);
+  }
 
-  const instance = freshDefaultInstance();
   assert.equal(hasAtlasPlanExports(instance.exports), false);
   const adapter = createFontCoreAdapter(instance);
   assert.equal(adapter.hasAtlasPlan, false);
@@ -277,13 +287,14 @@ test('default dist has no atlas-plan surface: adapter and glyph-atlas stay on th
   assert.equal(planGlyphAtlas(request, { adapter }).backend, GLYPH_ATLAS_PLAN_BACKEND.JS);
 });
 
-test('atlas-plan profile dist is detected: adapter exposes planAtlas and stages/decodes the ABI words', () => {
-  const mod = new WebAssembly.Module(PROFILE_BYTES);
+test('unified dist-v5 core is detected: adapter exposes planAtlas and stages/decodes the ABI words', () => {
+  const mod = CORE_MODULE;
   assert.equal(WebAssembly.Module.imports(mod).length, 0);
-  const profileNames = WebAssembly.Module.exports(mod).map((entry) => entry.name);
-  assert.equal(profileNames.length, 21);
+  const coreNames = WebAssembly.Module.exports(mod).map((entry) => entry.name);
+  const fsNames = coreNames.filter((name) => name.startsWith('fs_')).sort();
+  assert.equal(fsNames.length, 18, 'unified core carries the 15 required fs_* + 3 atlas-plan exports');
 
-  const instance = freshProfileInstance();
+  const instance = freshCoreInstance();
   assert.equal(hasAtlasPlanExports(instance.exports), true);
   const adapter = createFontCoreAdapter(instance);
   assert.equal(adapter.hasAtlasPlan, true);
@@ -356,7 +367,7 @@ test('planGlyphAtlas kernel matches the JS fallback and the createGlyphAtlas ora
     { pageWidth: 128, pageHeight: 64, padding: 2, maxPages: 2, seed: 0x4045 },
     { pageWidth: 24, pageHeight: 20, padding: 0, maxPages: 3, seed: 0x4046 },
   ];
-  const kernel = createAtlasPlanKernel(freshProfileInstance());
+  const kernel = createAtlasPlanKernel(freshCoreInstance());
   for (const config of configs) {
     const rng = makeRng(config.seed);
     const sizes = randomSizes(rng, config.pageWidth, config.pageHeight, 200);
@@ -389,7 +400,7 @@ test('planGlyphAtlas kernel matches the JS fallback for arbitrary gap (kernel-on
     { pageWidth: 48, pageHeight: 32, padding: 1, gap: 3, maxPages: 1, seed: 0x4052 },
     { pageWidth: 32, pageHeight: 32, padding: 4, gap: 2, maxPages: 1, seed: 0x4053 },
   ];
-  const kernel = createAtlasPlanKernel(freshProfileInstance());
+  const kernel = createAtlasPlanKernel(freshCoreInstance());
   for (const spec of cases) {
     const rng = makeRng(spec.seed);
     const sizes = randomSizes(rng, spec.pageWidth, spec.pageHeight, 150);
@@ -444,7 +455,7 @@ test('planGlyphAtlas kernel matches the JS fallback for arbitrary gap (kernel-on
 });
 
 test('planGlyphAtlas edge cases match the oracle (zero-size, oversized padding, exact fit, empty)', () => {
-  const kernel = createAtlasPlanKernel(freshProfileInstance());
+  const kernel = createAtlasPlanKernel(freshCoreInstance());
   const check = (config, sizes, label) => {
     const request = { ...config, gap: config.padding, glyphs: sizes };
     const kernelResult = planGlyphAtlas(request, { kernel });
@@ -730,8 +741,8 @@ test('planGlyphAtlas rejects malformed requests, kernels and kernel results fail
 });
 
 test('createGlyphAtlas feature-detects an injected kernel and keeps the JS default path intact', () => {
-  const profileAdapter = createFontCoreAdapter(freshProfileInstance());
-  const defaultAdapter = createFontCoreAdapter(freshDefaultInstance());
+  const profileAdapter = createFontCoreAdapter(freshCoreInstance());
+  const defaultAdapter = createFontCoreAdapter(coreWithoutAtlasPlan());
 
   const sizes = [[10, 10], [10, 10], [10, 10], [30, 20], [30, 10], [1, 1], [0, 0], [40, 4]];
   const config = { maxWidth: 32, maxHeight: 32, padding: 1, maxPages: 2 };
@@ -747,7 +758,7 @@ test('createGlyphAtlas feature-detects an injected kernel and keeps the JS defau
   assert.equal(plain.size, 0);
 
   // Kernel-injected atlas routes planGlyphs to the Rust planner.
-  const withKernel = createGlyphAtlas({ ...config, kernel: createAtlasPlanKernel(freshProfileInstance()) });
+  const withKernel = createGlyphAtlas({ ...config, kernel: createAtlasPlanKernel(freshCoreInstance()) });
   assert.equal(withKernel.hasAtlasPlanKernel, true);
   const kernelPlan = withKernel.planGlyphs(sizes);
   assert.equal(kernelPlan.backend, GLYPH_ATLAS_PLAN_BACKEND.KERNEL);
@@ -766,7 +777,7 @@ test('createGlyphAtlas feature-detects an injected kernel and keeps the JS defau
   assert.deepEqual(withDefaultAdapter.planGlyphs(sizes), plainPlan);
 
   // The atlas stateful JS path is unchanged: addGlyph still shelf-packs in JS.
-  const live = createGlyphAtlas({ ...config, kernel: createAtlasPlanKernel(freshProfileInstance()) });
+  const live = createGlyphAtlas({ ...config, kernel: createAtlasPlanKernel(freshCoreInstance()) });
   const first = live.addGlyph({ key: 'a', width: 10, height: 10 });
   assert.equal(first.pageIndex, 0);
   assert.equal(first.x, 1);
@@ -802,9 +813,10 @@ test('glyph-atlas and adapter expose the optional atlas-plan ABI constants', () 
   assert.equal(FONT_CORE_ERROR.ATLAS_PLAN_INPUT_STAGE_FAILED, 'ATLAS_PLAN_INPUT_STAGE_FAILED');
   assert.equal(FONT_CORE_ERROR.ATLAS_PLAN_FAILED, 'ATLAS_PLAN_FAILED');
   assert.equal(FONT_CORE_ERROR.ATLAS_PLAN_INVALID_RESULT, 'ATLAS_PLAN_INVALID_RESULT');
-  // Default dist stays 18 exports; the profile dist adds exactly the 3 exports.
-  const defaultNames = WebAssembly.Module.exports(new WebAssembly.Module(DEFAULT_BYTES)).map((e) => e.name).sort();
-  const profileNames = WebAssembly.Module.exports(new WebAssembly.Module(PROFILE_BYTES)).map((e) => e.name).sort();
-  assert.deepEqual(profileNames, [...defaultNames, 'fs_atlas_plan', 'fs_atlas_plan_output_len', 'fs_atlas_plan_output_ptr'].sort());
+  // The unified core carries the 3 atlas-plan exports over a reduced core
+  // surface that omits them.
+  const coreNames = WebAssembly.Module.exports(CORE_MODULE).map((e) => e.name).sort();
+  const reducedNames = Object.keys(coreWithoutAtlasPlan().exports).sort();
+  assert.deepEqual(coreNames, [...reducedNames, 'fs_atlas_plan', 'fs_atlas_plan_output_len', 'fs_atlas_plan_output_ptr'].sort());
   assert.equal(ATLAS_PLAN_ERROR.MISSING_EXPORTS, 'ATLAS_PLAN_MISSING_EXPORTS');
 });

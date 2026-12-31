@@ -24,7 +24,7 @@ import { bakeCssTextsToPrecompiledTable } from '../../tools/air-compiler/bake-ru
 const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
 const AUDIT_ROOT = path.resolve(TEST_DIR, '..', '..');
 const CORE_V5_PATH = path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist-v5', 'audit_core.wasm');
-const FONT_SHAPER_WASM_PATH = path.join(AUDIT_ROOT, 'crates', 'audit-font-shaper', 'dist', 'audit_font_shaper.wasm');
+const FONT_SHAPER_WASM_PATH = path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist-v5', 'audit_core.wasm');
 
 const CORE_V5_BYTES = new Uint8Array(fs.readFileSync(CORE_V5_PATH));
 const FONT_SHAPER_BYTES = new Uint8Array(fs.readFileSync(FONT_SHAPER_WASM_PATH));

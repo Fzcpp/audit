@@ -22,7 +22,7 @@ import {
   codePointInIntervals,
 } from '../../tools/font-asset-bake/font-asset-format.mjs';
 
-const WASM_PATH = new URL('../../crates/audit-font-shaper/dist/audit_font_shaper.wasm', import.meta.url);
+const WASM_PATH = new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url);
 
 function readWasmBytes() {
   return new Uint8Array(fs.readFileSync(WASM_PATH));

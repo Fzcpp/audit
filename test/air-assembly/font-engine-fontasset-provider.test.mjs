@@ -81,7 +81,7 @@ after(() => {
 });
 
 const FONT_SHAPER_WASM_URL = new URL(
-  '../../crates/audit-font-shaper/dist/audit_font_shaper.wasm',
+  '../../crates/audit-core/dist-v5/audit_core.wasm',
   import.meta.url,
 );
 const FAF1_FIXTURE_URL = new URL(
@@ -846,7 +846,7 @@ const SYSTEM_FONT_CANDIDATES = [
 ];
 const SYSTEM_FONT = SYSTEM_FONT_CANDIDATES.find((candidate) => existsSync(candidate)) || null;
 const BAKER_PATH = fileURLToPath(new URL('../../tools/font-asset-bake/bake-font-asset.mjs', import.meta.url));
-const BAKER_WASM_URL = new URL('../../crates/audit-font-shaper/dist/audit_font_shaper.wasm', import.meta.url);
+const BAKER_WASM_URL = new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url);
 const HAS_BAKER_CHECK = Boolean(SYSTEM_FONT) && existsSync(BAKER_PATH) && existsSync(BAKER_WASM_URL);
 
 test(

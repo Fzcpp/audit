@@ -18,7 +18,7 @@ import {
 import { buildMinimalTtf } from './fixture.mjs';
 
 const WASM_BYTES = new Uint8Array(
-  fs.readFileSync(new URL('../../crates/audit-font-shaper/dist/audit_font_shaper.wasm', import.meta.url)),
+  fs.readFileSync(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url)),
 );
 const MINIMAL_TTF = buildMinimalTtf();
 
