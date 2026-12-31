@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { createLayoutEngine } from '../../src/air-layout/engine.mjs';
-import { StyleResolver } from '../../src/air-style/resolver.mjs';
+import { createKernelTestHarness } from '../air-style/helpers/kernel-test-harness.mjs';
 import { layoutTree } from './helpers.mjs';
 import { encodeStyleRecordV2 } from '../../src/air-contracts/style-record-v2.mjs';
 
@@ -107,40 +107,46 @@ function vnode(tagName, className, children = []) {
   return node;
 }
 
-test('StyleResolver calc root font-size feeds layout rem/em chain at multiple viewports', () => {
-  const resolver = new StyleResolver();
-  resolver.setRules([
+test('kernel calc root font-size feeds layout rem/em chain at multiple viewports', () => {
+  const harness = createKernelTestHarness([
     { selector: ':root', declarations: { '--ui-scale': '1.5', fontSize: 'calc(clamp(12px,1.6vh,36px)*var(--ui-scale))' } },
     { selector: '.app', declarations: { width: '2rem', height: '1rem' } },
     { selector: '.app .item', declarations: { display: 'block', width: '2em', height: 'calc(1rem + 5px)' } },
   ]);
-  const item = vnode('SPAN', 'item');
-  const app = vnode('DIV', 'app', [item]);
-  const html = vnode('HTML', '', [app]);
+  try {
+    const item = vnode('SPAN', 'item');
+    const app = vnode('DIV', 'app', [item]);
+    const html = vnode('HTML', '', [app]);
 
-  const wide = { width: 800, height: 600 };
-  const resolvedWide = resolver.resolveTree(html, { viewport: wide });
-  const stylesWide = (node) => resolvedWide.styles.get(node) || null;
-  const r1 = layoutTree(html, {
-    getStyleRecord: stylesWide,
-    getRootFontSize: () => resolver.getRootFontSize(html, { viewport: wide }),
-    viewport: wide,
-  });
-  assert.equal(r1.nodes.get(app).w, 36);
-  assert.equal(r1.nodes.get(app).h, 18);
-  assert.equal(r1.nodes.get(item).w, 36);
-  assert.equal(r1.nodes.get(item).h, 23);
+    // clamp(12px, 1.6vh, 36px) * 1.5:
+    //   600px tall viewport -> clamp(12, 9.6, 36) = 12 -> 18px root font-size;
+    //   2000px tall viewport -> clamp(12, 32, 36) = 32 -> 48px root font-size.
+    const wide = { width: 800, height: 600 };
+    const resolvedWide = harness.resolveTree(html, { viewport: wide });
+    const stylesWide = (node) => resolvedWide.stylesV2.get(node) || null;
+    const r1 = layoutTree(html, {
+      getStyleRecord: stylesWide,
+      getRootFontSize: () => harness.getRootFontSize(html, { viewport: wide }),
+      viewport: wide,
+    });
+    assert.equal(r1.nodes.get(app).w, 36);
+    assert.equal(r1.nodes.get(app).h, 18);
+    assert.equal(r1.nodes.get(item).w, 36);
+    assert.equal(r1.nodes.get(item).h, 23);
 
-  const tall = { width: 800, height: 2000 };
-  const resolvedTall = resolver.resolveTree(html, { viewport: tall });
-  const stylesTall = (node) => resolvedTall.styles.get(node) || null;
-  const r2 = layoutTree(html, {
-    getStyleRecord: stylesTall,
-    getRootFontSize: () => resolver.getRootFontSize(html, { viewport: tall }),
-    viewport: tall,
-  });
-  assert.equal(r2.nodes.get(app).w, 96);
-  assert.equal(r2.nodes.get(app).h, 48);
-  assert.equal(r2.nodes.get(item).w, 96);
-  assert.equal(r2.nodes.get(item).h, 53);
+    const tall = { width: 800, height: 2000 };
+    const resolvedTall = harness.resolveTree(html, { viewport: tall });
+    const stylesTall = (node) => resolvedTall.stylesV2.get(node) || null;
+    const r2 = layoutTree(html, {
+      getStyleRecord: stylesTall,
+      getRootFontSize: () => harness.getRootFontSize(html, { viewport: tall }),
+      viewport: tall,
+    });
+    assert.equal(r2.nodes.get(app).w, 96);
+    assert.equal(r2.nodes.get(app).h, 48);
+    assert.equal(r2.nodes.get(item).w, 96);
+    assert.equal(r2.nodes.get(item).h, 53);
+  } finally {
+    harness.dispose();
+  }
 });

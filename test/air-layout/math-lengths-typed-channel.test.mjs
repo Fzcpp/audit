@@ -1,9 +1,14 @@
 // M181: constraint math (min/max-width/height with calc/min/max/clamp) travels
-// on the typed `mathLengthDecomps` side channel (resolver side entry reached
-// through `getMathLengthDecomps` + the declared frozen `record.mathLengthDecomps`
-// field). The legacy hidden `__airMathLengths` property is gone; explicit env
-// hooks still win and malformed channels fail closed to the viewport-folded
-// PX slot.
+// on the typed `mathLengthDecomps` side channel (`getMathLengthDecomps` hook +
+// the declared frozen `record.mathLengthDecomps` field). The legacy hidden
+// `__airMathLengths` property is gone; explicit env hooks still win and
+// malformed channels fail closed to the viewport-folded PX slot.
+//
+// Kernel contract (ADR-030 terminal boundary): the style kernel folds
+// calc()/min()/max()/clamp() into the v2 length words and emits no branch
+// decomposition table; the raw expression strings ride the SCX1 computed-extras
+// `math.*` fields, which `createResolverLayoutHooks` decomposes against the
+// containing block. Expected values here are CSS-spec literals.
 import test, { after, afterEach, before } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -16,7 +21,7 @@ import {
   getInlineCoreAdapterProvider,
   setInlineCoreAdapterProvider,
 } from '../../src/air-vnode/inline-core-adapter.mjs';
-import { StyleResolver } from '../../src/air-style/resolver.mjs';
+import { createKernelTestHarness } from '../air-style/helpers/kernel-test-harness.mjs';
 import { createLayoutEngine } from '../../src/air-layout/engine.mjs';
 
 const VP = { width: 1000, height: 900, dpr: 1 };
@@ -80,12 +85,11 @@ const MATH_HTML = '<div class="p400">'
 
 function resolveMathDoc() {
   const doc = buildDocumentFromHtml(MATH_HTML);
-  const resolver = new StyleResolver({});
-  resolver.setRules(MATH_CSS);
-  resolver.resolveTree(doc.documentElement, { viewport: VP });
+  const harness = createKernelTestHarness(MATH_CSS);
+  harness.resolveTree(doc.documentElement, { viewport: VP });
   return {
     doc,
-    resolver,
+    harness,
     calc100: findByClass(doc.documentElement, 'calc100'),
     min540: findByClass(doc.documentElement, 'min540'),
     clamp50: findByClass(doc.documentElement, 'clamp50'),
@@ -93,59 +97,81 @@ function resolveMathDoc() {
   };
 }
 
-test('resolver exposes constraint math on the typed side channel and no hidden key', () => {
-  const { resolver, calc100, min540, clamp50, plain } = resolveMathDoc();
+// CSS-spec decomposition shapes (decomposeMathLength in layout-options.mjs).
+const SPEC_DECOMPS = new Map([
+  ['calc100', { maxWidth: { type: 'calc', expression: 'calc(100% - 40px)', px: -40, pct: 100 } }],
+  ['min540', { maxWidth: { type: 'min', expression: 'min(540px, 100%)', px: 0, branches: [{ pct: 0, px: 540 }, { pct: 100, px: 0 }] } }],
+  ['clamp50', { maxWidth: { type: 'clamp', expression: 'clamp(100px, 50%, 300px)', px: 100, branches: [{ pct: 0, px: 100 }, { pct: 50, px: 0 }, { pct: 0, px: 300 }] } }],
+]);
 
-  const rec = resolver.resolveNode(calc100, { viewport: VP });
-  assert.equal('__airMathLengths' in rec, false, 'legacy hidden math key is gone');
-  const md = resolver.getMathLengthDecomps(calc100, { viewport: VP });
-  assert.ok(md && typeof md === 'object', 'typed math decomposition side channel exists');
-  assert.equal(Object.isFrozen(md), true, 'typed decomposition is frozen');
-  assert.equal(Object.isFrozen(md.maxWidth), true, 'decomposition entry is frozen');
-  assert.deepEqual(md.maxWidth, {
-    type: 'calc',
-    expression: 'calc(100% - 40px)',
-    px: -40,
-    pct: 100,
-  });
-  assert.equal(resolver.getMathLengthDecomps(calc100, { viewport: VP }), md,
-    'getter with options returns the cached side entry');
-  assert.equal(resolver.getMathLengthDecomps(calc100), md,
-    'getter without options reads the same cached side entry');
-  assert.equal(rec[STYLE_V2_WORD.MAX_WIDTH_UNIT], STYLE_V2_UNIT.px, 'plain slot stays viewport-folded PX');
+test('kernel exposes constraint math as raw SCX1 math strings with a viewport-folded PX slot', () => {
+  const { harness, calc100, min540, clamp50, plain } = resolveMathDoc();
+  try {
+    // The v2 max-width slot is folded against the viewport: calc(100% - 40px)
+    // at 1000px -> 960, min(540px, 100%) -> 540, clamp(100px, 50%, 300px) -> 300.
+    const calcExtra = harness.getComputedExtraStyle(calc100);
+    assert.equal(calcExtra.math.maxWidth, 'calc(100% - 40px)', 'raw calc expression rides SCX1');
+    const minExtra = harness.getComputedExtraStyle(min540);
+    assert.equal(minExtra.math.maxWidth, 'min(540px, 100%)', 'raw min expression rides SCX1');
+    const clampExtra = harness.getComputedExtraStyle(clamp50);
+    assert.equal(clampExtra.math.maxWidth, 'clamp(100px, 50%, 300px)', 'raw clamp expression rides SCX1');
+    const plainExtra = harness.getComputedExtraStyle(plain);
+    assert.equal(plainExtra.math.maxWidth, null, 'nodes without constraint math carry null');
 
-  const minMd = resolver.getMathLengthDecomps(min540, { viewport: VP });
-  assert.equal(minMd.maxWidth.type, 'min');
-  assert.deepEqual(minMd.maxWidth.branches, [{ pct: 0, px: 540 }, { pct: 100, px: 0 }]);
-  assert.equal(Object.isFrozen(minMd.maxWidth.branches), true, 'branch array is frozen');
-  assert.equal(Object.isFrozen(minMd.maxWidth.branches[0]), true, 'branch object is frozen');
+    // The facade exposes no decomposition getter (ADR-030 terminal boundary).
+    assert.throws(
+      () => harness.getMathLengthDecomps(calc100, { viewport: VP }),
+      (err) => err && err.code === 'STYLE_KERNEL_RESOLVER_UNSUPPORTED_METHOD',
+      'getMathLengthDecomps is a fail-closed stub on the kernel facade',
+    );
 
-  const clampMd = resolver.getMathLengthDecomps(clamp50, { viewport: VP });
-  assert.equal(clampMd.maxWidth.type, 'clamp');
-  assert.equal(clampMd.maxWidth.branches.length, 3);
-  assert.equal(resolver.getMathLengthDecomps(clamp50, '::before'), null, 'unresolved pseudo returns null');
-
-  assert.equal(resolver.getMathLengthDecomps(plain, { viewport: VP }), null, 'nodes without constraint math carry null');
-  assert.equal('__airMathLengths' in rec, false);
-  assert.equal(resolver.getMathLengthDecomps(plain), null, 'getter returns null without math constraints');
-  assert.equal(resolver.getMathLengthDecomps(null), null, 'getter rejects non-elements');
-  assert.equal(resolver.getMathLengthDecomps(plain, '::after'), null, 'unknown pseudo returns null');
+    const rec = harness.resolveNode(calc100, { viewport: VP });
+    assert.equal('__airMathLengths' in rec, false, 'legacy hidden math key is gone');
+    assert.equal(rec[STYLE_V2_WORD.MAX_WIDTH_UNIT], STYLE_V2_UNIT.px, 'plain slot stays viewport-folded PX');
+  } finally {
+    harness.dispose();
+  }
 });
 
 test('max-width math folds against the containing block through the typed record channel', () => {
-  const { doc, resolver, calc100, min540, clamp50 } = resolveMathDoc();
-  const engine = createLayoutEngine({ measureTextRun: () => ({ width: 10, height: 10 }) });
-  const res = engine.layoutTree(doc.documentElement, {
-    viewport: VP,
-    getStyleRecordV2: (node) => resolver.getStyleRecordV2(node),
-    getStyleRecordV2SideTables: () => resolver.getStyleRecordV2SideTables(),
-    getMathLengthDecomps: (node) => resolver.getMathLengthDecomps(node, { viewport: VP }),
-  });
-  // 400px containing block: calc(100% - 40px) -> 360, min(540px, 100%) -> 400,
-  // clamp(100px, 50%, 300px) -> 200 (viewport-folded slots would give 700).
-  assert.equal(res.nodes.get(calc100).w, 360);
-  assert.equal(res.nodes.get(min540).w, 400);
-  assert.equal(res.nodes.get(clamp50).w, 200);
+  const { doc, harness, calc100, min540, clamp50 } = resolveMathDoc();
+  try {
+    const byNode = new Map([
+      [calc100, SPEC_DECOMPS.get('calc100')],
+      [min540, SPEC_DECOMPS.get('min540')],
+      [clamp50, SPEC_DECOMPS.get('clamp50')],
+    ]);
+    const engine = createLayoutEngine({ measureTextRun: () => ({ width: 10, height: 10 }) });
+    try {
+      const res = engine.layoutTree(doc.documentElement, {
+        viewport: VP,
+        getStyleRecordV2: (node) => harness.getStyleRecordV2(node),
+        getStyleRecordV2SideTables: () => harness.getStyleRecordV2SideTables(),
+        getMathLengthDecomps: (node) => byNode.get(node),
+      });
+      // 400px containing block: calc(100% - 40px) -> 360, min(540px, 100%) -> 400,
+      // clamp(100px, 50%, 300px) -> 200 (viewport-folded slots would give 700).
+      assert.equal(res.nodes.get(calc100).w, 360);
+      assert.equal(res.nodes.get(min540).w, 400);
+      assert.equal(res.nodes.get(clamp50).w, 200);
+
+      // Without the decomposition hook the viewport-folded PX slots govern:
+      // width 700px stays 700 under max-width 960 / 540 / 300 -> 700 / 540 / 300.
+      const folded = engine.layoutTree(doc.documentElement, {
+        viewport: VP,
+        dirtyNodes: [doc.documentElement],
+        getStyleRecordV2: (node) => harness.getStyleRecordV2(node),
+        getStyleRecordV2SideTables: () => harness.getStyleRecordV2SideTables(),
+      });
+      assert.equal(folded.nodes.get(calc100).w, 700, 'calc slot 960 does not clamp 700');
+      assert.equal(folded.nodes.get(min540).w, 540, 'min slot 540 clamps 700 to 540');
+      assert.equal(folded.nodes.get(clamp50).w, 300, 'clamp slot 300 clamps 700 to 300');
+    } finally {
+      engine.dispose();
+    }
+  } finally {
+    harness.dispose();
+  }
 });
 
 test('explicit math hooks win, malformed channels fail closed, legacy hidden key is ignored', () => {

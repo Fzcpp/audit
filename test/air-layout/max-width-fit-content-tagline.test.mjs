@@ -19,7 +19,8 @@ import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
 import { buildDocumentFromHtml } from '../../src/air-vnode/html-builder.mjs';
-import { StyleResolver } from '../../src/air-style/resolver.mjs';
+import { createKernelTestHarness } from '../air-style/helpers/kernel-test-harness.mjs';
+import { createStyleKernelResolverView } from '../../src/air-style/kernel-resolver.mjs';
 import { compileCssTextsToRules } from '../air-compiler/css-text-test-helper.mjs';
 import { createLayoutEngine } from '../../src/air-layout/engine.mjs';
 import {
@@ -39,6 +40,8 @@ import {
   getInlineCoreAdapterProvider,
   setInlineCoreAdapterProvider,
 } from '../../src/air-vnode/inline-core-adapter.mjs';
+import { getStyleRecordV2Interner } from '../../src/air-style/style-record-v2-emit.mjs';
+import { evaluateCalc } from '../../src/air-style/values.mjs';
 
 const CORE_V5_BYTES = new Uint8Array(readFileSync(fileURLToPath(
   new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url),
@@ -126,25 +129,173 @@ function findByTag(node, tag) {
   return null;
 }
 
+// Kernel resolver view plus a typed math-length adapter: `getComputedExtraStyle`
+// exposes the SCX1 `math.*` expression strings; the test decomposes those into
+// the CSS-spec `{ pct, px }` / branch table air-layout folds against the
+// containing block (arithmetic only — `evaluateCalc` from values.mjs).
+function evaluateExpression(text, percentBase) {
+  const res = evaluateCalc(text, { parentFontSize: 16, rootFontSize: 16, viewport: VP1000, percentBase });
+  return res && res.unit === 'px' && Number.isFinite(res.value) ? res.value : null;
+}
+
+function decomposeConstraintMath(text) {
+  if (typeof text !== 'string') return null;
+  const trimmed = text.trim();
+  const m = /^(min|max|clamp|calc)\s*\(/i.exec(trimmed);
+  if (!m) return null;
+  const type = m[1].toLowerCase();
+  const out = { type, expression: trimmed };
+  if (type === 'calc') {
+    const v0 = evaluateExpression(trimmed, 0);
+    if (v0 === null) return null;
+    out.px = v0;
+    const v100 = evaluateExpression(trimmed, 100);
+    if (v100 !== null) out.pct = v100 - v0;
+    return out;
+  }
+  const open = trimmed.indexOf('(');
+  let depth = 0;
+  let close = -1;
+  for (let i = open; i < trimmed.length; i += 1) {
+    if (trimmed[i] === '(') depth += 1;
+    else if (trimmed[i] === ')') {
+      depth -= 1;
+      if (depth === 0) { close = i; break; }
+    }
+  }
+  if (close <= open) return null;
+  const args = [];
+  let start = open + 1;
+  let argDepth = 0;
+  for (let i = open + 1; i < close; i += 1) {
+    const ch = trimmed[i];
+    if (ch === '(') argDepth += 1;
+    else if (ch === ')') argDepth -= 1;
+    else if (ch === ',' && argDepth === 0) {
+      args.push(trimmed.slice(start, i).trim());
+      start = i + 1;
+    }
+  }
+  args.push(trimmed.slice(start, close).trim());
+  const expected = type === 'clamp' ? 3 : 2;
+  if (args.length !== expected) return null;
+  const branches = args.map((arg) => {
+    const b0 = evaluateExpression(arg, 0);
+    const b100 = evaluateExpression(arg, 100);
+    if (b0 === null || b100 === null) return null;
+    return { pct: b100 - b0, px: b0 };
+  });
+  if (branches.some((b) => b === null)) return null;
+  out.branches = branches;
+  const firstPx = branches[0] ? branches[0].px : 0;
+  out.px = firstPx;
+  return out;
+}
+
+const MATH_LENGTH_KEYS = ['minWidth', 'maxWidth', 'minHeight', 'maxHeight'];
+
+function mathDecompsOf(harness, node) {
+  if (!node || typeof node !== 'object') return undefined;
+  const extra = harness.getComputedExtraStyle(node);
+  if (!extra || !extra.math) return undefined;
+  const out = {};
+  for (const key of MATH_LENGTH_KEYS) {
+    const value = extra.math[key];
+    if (typeof value !== 'string') continue;
+    const d = decomposeConstraintMath(value);
+    if (d) out[key] = d;
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+function mathLayoutStyleSource(harness) {
+  const view = createStyleKernelResolverView(harness.kernel, { omit: ['resolveNode'] });
+  return {
+    ...view,
+    _lookupSideEntry(node) {
+      if (!node || typeof node !== 'object') return null;
+      const extra = harness.getComputedExtraStyle(node);
+      const effective = new Map();
+      if (extra && extra.math) {
+        for (const [key, value] of Object.entries(extra.math)) {
+          if (typeof value === 'string') {
+            effective.set(key.replace(/[A-Z]/g, (c) => `-${c.toLowerCase()}`), value);
+          }
+        }
+      }
+      return {
+        effective,
+        mathLengthDecomps: mathDecompsOf(harness, node) || null,
+        fontSize: 16,
+        rootFontSizeForChildren: 16,
+      };
+    },
+  };
+}
+
+// Seed the decoded string pools on the side tables before layout consumes them
+// (mirrors the assembly's kernel side-table seeding: the kernel returns the
+// pools and rust-layout remaps string ids through the same interner).
+function seedSideTablePools(tables) {
+  if (!tables || typeof tables !== 'object') return tables;
+  let interner;
+  try {
+    interner = getStyleRecordV2Interner(tables);
+  } catch {
+    return tables;
+  }
+  if (!interner || typeof interner !== 'object') return tables;
+  for (const key of ['resources', 'fontFamilies', 'keyframes', 'properties', 'gridLineNames']) {
+    const pool = tables[key];
+    if (!Array.isArray(pool)) continue;
+    const map = interner[key];
+    if (!(map instanceof Map)) continue;
+    for (let i = 0; i < pool.length; i += 1) {
+      const text = pool[i];
+      if (typeof text === 'string' && !map.has(text)) map.set(text, i + 1);
+    }
+  }
+  return tables;
+}
+
 function layoutWithResolver(html, css, viewport, findTarget) {
   const doc = buildDocumentFromHtml(html);
-  const resolver = new StyleResolver({});
   const compiled = compileCssTextsToRules([css]);
   assert.equal(compiled.stats.skippedRules, 0, 'CSS rules compile without skips');
-  resolver.setRules(compiled.rules);
-  resolver.resolveTree(doc.documentElement, { viewport });
+  const harness = createKernelTestHarness(compiled.rules);
   const measureTextRun = makeRealMeasurer();
-  const hooks = createResolverLayoutHooks(resolver, { viewport });
-  const engine = createLayoutEngine({ measureTextRun });
-  const ctx = buildLayoutCallContext({
-    viewport,
-    getStyleRecord: (node) => resolver.resolveNode(node, { viewport }),
-    getMathLengthDecomps: (node) => resolver.getMathLengthDecomps(node, { viewport }),
-    measureTextRun,
-  }, hooks, {}, viewport);
-  const res = engine.layoutTree(doc.documentElement, ctx);
-  const target = findTarget(doc.documentElement);
-  return { doc, resolver, res, target };
+  try {
+    harness.resolveTree(doc.documentElement, { viewport });
+    const rows = new Map(harness.resolveTree(doc.documentElement, { viewport }).stylesV2);
+    const hooks = createResolverLayoutHooks(mathLayoutStyleSource(harness), { viewport });
+    const engine = createLayoutEngine({ measureTextRun });
+    try {
+      const ctx = buildLayoutCallContext({
+        viewport,
+        getStyleRecordV2: (node) => harness.getStyleRecordV2(node),
+        getStyleRecordV2SideTables: () => seedSideTablePools(harness.getStyleRecordV2SideTables()),
+        // Constraint-math decompositions (min/max-width/height) derived from the
+        // kernel SCX1 `math.*` expression strings; explicit call hooks win over
+        // the layout-options hook chain (which only covers box width/height/inset).
+        getMathLengthDecomps: (node) => mathDecompsOf(harness, node),
+        measureTextRun,
+      }, hooks, {}, viewport);
+      const res = engine.layoutTree(doc.documentElement, ctx);
+      const target = findTarget(doc.documentElement);
+      const targetMath = target ? harness.getComputedExtraStyle(target).math : null;
+      return {
+        doc,
+        res,
+        target,
+        recOf: (node) => rows.get(node) || null,
+        mathOf: () => targetMath,
+      };
+    } finally {
+      engine.dispose();
+    }
+  } finally {
+    harness.dispose();
+  }
 }
 
 // Verbatim excerpt of games/sheep-sheep/styles.css for the menu card +
@@ -205,10 +356,10 @@ const SHEEP_HTML = `<section class="screen menu-screen"><div class="menu-card">`
 
 for (const [label, vp] of [['1000x900', VP1000], ['800x997', VP800]]) {
   test(`M1441 sheep .tagline at ${label}: max-width 540 honored, wraps to 2 lines with 层？ on line 2`, () => {
-    const { resolver, res, target } = layoutWithResolver(SHEEP_HTML, SHEEP_CSS, vp, (root) => findByClass(root, 'tagline'));
+    const { recOf, res, target } = layoutWithResolver(SHEEP_HTML, SHEEP_CSS, vp, (root) => findByClass(root, 'tagline'));
     assert.ok(target, '.tagline element exists');
 
-    const rec = resolver.resolveNode(target, { viewport: vp });
+    const rec = recOf(target);
     assert.equal(rec[STYLE_V2_WORD.MAX_WIDTH_UNIT], STYLE_V2_UNIT.px, 'max-width unit word is PX');
     assert.ok(Math.abs(readV2F32(rec, STYLE_V2_WORD.MAX_WIDTH_VALUE) - 540) <= 1e-6, 'max-width word value 540');
     assert.ok(Math.abs(readV2F32(rec, STYLE_V2_WORD.FONT_SIZE_VALUE) - 15) <= 1e-6, 'font-size 15px (700px media query inactive)');
@@ -472,18 +623,17 @@ test('M1441 max-width calc/min/clamp percentages fold against containing block, 
   );
   assert.ok(Math.abs(c2.res.nodes.get(c2.target).w - 540) <= 1e-6, `min(540px,100%) of 700 -> 540, got ${c2.res.nodes.get(c2.target).w}`);
 
-  const rec = c.resolver.resolveNode(c.target, { viewport: VP1000 });
+  const rec = c.recOf(c.target);
   assert.equal('__airMathLengths' in rec, false, 'legacy hidden math channel is gone');
   assert.equal(Object.prototype.hasOwnProperty.call(rec, '__airMathLengths'), false, 'record owns no hidden math key');
-  const attached = c.resolver.getMathLengthDecomps(c.target, { viewport: VP1000 });
-  assert.ok(attached && typeof attached === 'object', 'resolver exposes getMathLengthDecomps side data');
-  assert.equal(Object.isFrozen(attached), true, 'typed decomposition is frozen');
+  // The kernel carries the raw constraint-math expression on the SCX1
+  // computed-extras `math.maxWidth` channel (no branch table; the typed
+  // decomposition is produced by createResolverLayoutHooks from this string).
+  const math = c.mathOf(c.target);
+  assert.equal(math.maxWidth, 'min(540px, 100%)', 'SCX1 carries the raw min() expression');
   assert.equal(rec[STYLE_V2_WORD.MAX_WIDTH_UNIT], STYLE_V2_UNIT.px, 'plain word remains PX for other readers');
-  assert.ok(JSON.stringify(attached.maxWidth.branches) === JSON.stringify([{ pct: 0, px: 540 }, { pct: 100, px: 0 }]),
-    `min(540px,100%) branches: ${JSON.stringify(attached.maxWidth && attached.maxWidth.branches)}`);
-  const decompCalc = a.resolver.getMathLengthDecomps(a.target, { viewport: VP1000 });
-  assert.equal(decompCalc.maxWidth.pct, 100);
-  assert.equal(decompCalc.maxWidth.px, -40);
+  const decompCalc = a.mathOf(a.target);
+  assert.equal(decompCalc.maxWidth, 'calc(100% - 40px)', 'SCX1 carries the raw calc() expression');
 });
 
 test('M1441 math max-width works on grid/flex items and min-width/max-height fold against containing block', () => {

@@ -17,7 +17,8 @@
 // on overflow, pushing `投降` (x=988.2..1038.2) past the viewport edge.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { StyleResolver } from '../../src/air-style/resolver.mjs';
+import { createKernelTestHarness } from '../air-style/helpers/kernel-test-harness.mjs';
+import { createStyleKernelResolverView } from '../../src/air-style/kernel-resolver.mjs';
 import { parseCssTextToRules } from '../../src/air-assembly/css-text.mjs';
 import {
   buildLayoutCallContext,
@@ -259,18 +260,21 @@ function parseRules(cssTexts) {
 
 function layoutDocument(html, cssTexts, viewport = VP) {
   const doc = buildDocumentFromHtml(html);
-  const resolver = new StyleResolver({});
-  resolver.setRules(parseRules(cssTexts));
-  resolver.resolveTree(doc.documentElement, { viewport });
-  const hooks = createResolverLayoutHooks(resolver, { viewport });
-  const ctx = buildLayoutCallContext({
-    viewport,
-    getStyleRecord: (node) => resolver.resolveNode(node, { viewport }),
-    measureTextRun,
-    getSideTables: () => ({ transforms: resolver._tables.transforms }),
-  }, hooks, {}, viewport);
-  const res = layoutTree(doc.documentElement, ctx);
-  return { doc, resolver, res };
+  const harness = createKernelTestHarness(parseRules(cssTexts));
+  try {
+    harness.resolveTree(doc.documentElement, { viewport });
+    const hooks = createResolverLayoutHooks(createStyleKernelResolverView(harness.kernel, { omit: ['resolveNode'] }), { viewport });
+    const ctx = buildLayoutCallContext({
+      viewport,
+      getStyleRecordV2: (node) => harness.getStyleRecordV2(node),
+      getStyleRecordV2SideTables: () => harness.getStyleRecordV2SideTables(),
+      measureTextRun,
+    }, hooks, {}, viewport);
+    const res = layoutTree(doc.documentElement, ctx);
+    return { doc, res };
+  } finally {
+    harness.dispose();
+  }
 }
 
 function byClass(root, cls) {

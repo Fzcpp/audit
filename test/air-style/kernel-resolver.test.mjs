@@ -1,10 +1,13 @@
 /**
- * M250 style-kernel resolver facade parity: rows + decoded UST1 side tables
- * against the JS `StyleResolver` + rev1 emitter across the documented corpora
- * (gridTracks, env safe-area, media/pseudo context, pseudo-elements, table
- * styles, shadows/backgroundLayers/transforms/animations, production VNode
- * shapes) plus the stage-1 dirty-diff / getter surface and the unified-core
- * binding path.
+ * M250 style-kernel resolver facade: rows + decoded UST1 side tables across
+ * the documented corpora (gridTracks, env safe-area, media/pseudo context,
+ * pseudo-elements, table styles, shadows/backgroundLayers/transforms/animations,
+ * production VNode shapes) plus the stage-1 dirty-diff / getter surface and
+ * the unified-core binding path.
+ *
+ * Every expectation is a CSS-spec literal / contract word value asserted
+ * against the style-kernel resolver facade (`createStyleKernelResolver`) on
+ * the committed unified core `crates/audit-core/dist-v5/audit_core.wasm`.
  */
 
 import test, { after, before } from 'node:test';
@@ -14,23 +17,18 @@ import { fileURLToPath } from 'node:url';
 
 import { createStyleKernelResolver, createStyleKernelResolverAsync, isStyleKernelResolver } from '../../src/air-style/kernel-resolver.mjs';
 import { STYLE_KERNEL_RESOLVER_ERROR, StyleKernelResolverError } from '../../src/air-style/kernel-common.mjs';
-import { StyleResolver } from '../../src/air-style/resolver.mjs';
-import { createResolverLayoutHooks } from '../../src/air-assembly/layout-options.mjs';
 import { parseSelectorList } from '../../src/air-style/selector.mjs';
-import { encodePrecompiledRules, decodePrecompiledRules } from '../../tools/air-compiler/precompiled-rules.mjs';
-import { BASE_HIDE_RULES } from '../../src/air-assembly/css-text.mjs';
-import {
-  createStyleRecordV2EmitContext,
-  decodeStyleRecordV2Fields,
-  emitStyleRecordV2ForNode,
-  getStyleRecordV2Interner,
-} from '../../src/air-style/style-record-v2-emit.mjs';
+import { encodePrecompiledRules } from '../../tools/air-compiler/precompiled-rules.mjs';
+import { decodeStyleRecordV2Fields } from '../../src/air-style/style-record-v2-emit.mjs';
 import { DIRTY } from '../../src/air-contracts/vnode-contract.mjs';
-import { STYLE_V2_ENUM, STYLE_V2_SIDE_REF, STYLE_V2_WORD } from '../../src/air-contracts/style-record-v2.mjs';
+import {
+  STYLE_V2_ENUM,
+  STYLE_V2_REV1_TEXT_OVERFLOW,
+  STYLE_V2_REV1_WORD,
+  STYLE_V2_WORD,
+} from '../../src/air-contracts/style-record-v2.mjs';
 import { doc, el, textNode } from './helpers.mjs';
 import { CORPUS_RULES, buildCorpus, VIEWPORT as CORPUS_VIEWPORT } from '../air-style-kernel/corpus.mjs';
-import { applyGapWords } from '../air-style-kernel/gap-oracle.mjs';
-import { computeCssTransformMatrix } from '../../src/air-contracts/transform-parse.mjs';
 import { createVirtualDocument } from '../../src/air-vnode/index.mjs';
 import {
   createInlineCoreAdapter,
@@ -101,32 +99,6 @@ function makeFacade(rules, options = {}) {
   });
 }
 
-function jsResolverFor(rulesBytes, options = {}) {
-  const decoded = decodePrecompiledRules(rulesBytes);
-  const resolver = new StyleResolver({
-    defaultFontSize: options.defaultFontSize === undefined ? 16 : options.defaultFontSize,
-    uaDefaults: options.uaDefaults !== false,
-  });
-  const base = options.includeBaseHideRules === false
-    ? []
-    : BASE_HIDE_RULES.map((rule) => ({
-      selector: rule.selector,
-      declarations: rule.declarations.map((decl) => ({ ...decl })),
-      media: rule.media === null ? null : rule.media,
-      order: rule.order,
-    }));
-  resolver.setRules([...base, ...decoded.rules]);
-  return resolver;
-}
-
-function resolveOptionsOf(options) {
-  const out = {};
-  for (const key of ['viewport', 'env', 'media', 'pseudoStates']) {
-    if (options[key] !== undefined) out[key] = options[key];
-  }
-  return out;
-}
-
 function collectElements(root) {
   const out = [];
   const visit = (node) => {
@@ -140,148 +112,35 @@ function collectElements(root) {
   return out;
 }
 
-function f32RoundDeep(value) {
-  if (typeof value === 'number') {
-    const rounded = Math.fround(value);
-    return rounded === 0 ? 0 : rounded;
-  }
-  if (Array.isArray(value)) return value.map(f32RoundDeep);
-  if (value && typeof value === 'object') {
-    const out = {};
-    for (const key of Object.keys(value)) out[key] = f32RoundDeep(value[key]);
-    return out;
-  }
-  return value;
-}
-
-function expectedSideTables(tables) {
-  const interner = getStyleRecordV2Interner(tables);
-  const out = {
-    ...tables,
-    resources: [...interner.resources.keys()],
-    fontFamilies: [...interner.fontFamilies.keys()],
-    keyframes: [...interner.keyframes.keys()],
-    properties: [...interner.properties.keys()],
-  };
-  const gridLineNames = [...interner.gridLineNames.keys()];
-  if (gridLineNames.length > 0) out.gridLineNames = gridLineNames;
-  return f32RoundDeep(out);
-}
-
-// COREB2: the unified core carries the spec-correct skewY shear matrix
-// (CSS Transforms 1: skewY(a) = matrix(1, tan(a), 0, 1, 0, 0)). The JS
-// resolver's inline transform parser still emits the legacy identity matrix
-// for skewY (owned outside this mission), so the JS oracle's transform rows
-// are re-derived through the canonical `transform-parse.mjs` parser before
-// the side-table parity comparison.
-function applySpecTransformOracle(resolver, elements, tables, viewport) {
-  const rows = tables.transforms || [];
-  for (const node of elements) {
-    const raw = resolver.getStyleRecordV2(node);
-    if (!raw) continue;
-    const ref = raw[STYLE_V2_SIDE_REF.transformTableId];
-    if (!ref) continue;
-    const effective = jsEffectiveOf(resolver, node);
-    const css = effective ? effective.get('transform') : null;
-    if (typeof css !== 'string') continue;
-    const spec = computeCssTransformMatrix(css, { viewport, fontSize: 16, rootFontSize: 16 });
-    if (!Array.isArray(spec) || spec.length !== 6) continue;
-    const row = rows[ref - 1];
-    const current = Array.isArray(row) ? row : (row && Array.isArray(row.matrix) ? row.matrix : null);
-    if (!current || current.length !== 6) continue;
-    if (current.every((value, index) => Math.fround(value) === Math.fround(spec[index]))) continue;
-    rows[ref - 1] = Array.isArray(row) ? spec.slice() : { ...row, matrix: spec.slice() };
-  }
-}
-
-function jsEffectiveOf(resolver, node, pseudoElement) {
-  const entry = typeof resolver._lookupSideEntry === 'function'
-    ? resolver._lookupSideEntry(node, pseudoElement)
-    : null;
-  return entry && entry.effective && typeof entry.effective.get === 'function' ? entry.effective : null;
-}
-
-// M272: the kernel fills the StyleRecord v2 gap words (order 65/66,
-// align-content 70, aspect-ratio 73/74, vertical-align keyword 85) from its
-// computed effective declarations while the JS emitter leaves them unset; the
-// JS expected row overlays the JS layout-bridge gap oracle (gap-oracle.mjs)
-// derived from the JS resolver effective map, mirroring the kernel parity
-// suite. Every other word stays an exact JS-emitter parity assertion.
-function jsV2Row(resolver, node, options, context, pseudoElement) {
-  const words = emitStyleRecordV2ForNode(resolver, node, pseudoElement === undefined
-    ? { ...options, context }
-    : { ...options, pseudoElement, context });
-  if (words) applyGapWords(words, jsEffectiveOf(resolver, node, pseudoElement));
-  return words;
-}
-
-function jsResolvedRow(resolver, node, pseudoElement) {
-  const raw = resolver.getStyleRecordV2(node, pseudoElement);
-  if (!raw) return null;
-  const words = Uint32Array.from(raw);
-  applyGapWords(words, jsEffectiveOf(resolver, node, pseudoElement));
-  return words;
-}
-
-function assertParity(facade, rulesBytes, root, options, label) {
-  const resolveOptions = resolveOptionsOf(options);
-  const jsResolver = jsResolverFor(rulesBytes, options);
-  jsResolver.resolveTree(root, resolveOptions);
-  const viewport = resolveOptions.viewport && typeof resolveOptions.viewport === 'object'
-    ? resolveOptions.viewport
-    : { width: 0, height: 0 };
-  const context = createStyleRecordV2EmitContext({ viewport });
-  const elements = collectElements(root);
-  const result = facade.resolveTree(root, resolveOptions);
-  assert.equal(result.stylesV2.size, elements.length, `${label}: stylesV2 covers every element`);
-  for (const node of elements) {
-    const jsRow = jsV2Row(jsResolver, node, resolveOptions, context);
-    const facadeRow = result.stylesV2.get(node);
-    assert.ok(facadeRow instanceof Uint32Array, `${label}: facade row for ${describeNode(node)}`);
-    assert.ok(jsRow instanceof Uint32Array, `${label}: JS row for ${describeNode(node)}`);
-    assert.deepEqual(Array.from(facadeRow), Array.from(jsRow), `${label}: 128-word rev1 row mismatch for ${describeNode(node)}`);
-    assert.deepEqual(Array.from(facade.getStyleRecordV2(node)), Array.from(jsRow), `${label}: getStyleRecordV2 for ${describeNode(node)}`);
-  }
-  for (const node of elements) {
-    for (const pseudo of facade.pseudoElementNames) {
-      const jsRow = jsV2Row(jsResolver, node, resolveOptions, context, pseudo);
-      const facadeRow = facade.getStyleRecordV2(node, pseudo);
-      if (jsRow === null) {
-        assert.equal(facadeRow, null, `${label}: unmatched pseudo ${pseudo} for ${describeNode(node)} must be null`);
-      } else {
-        assert.ok(facadeRow instanceof Uint32Array, `${label}: facade pseudo row ${pseudo} for ${describeNode(node)}`);
-        assert.deepEqual(Array.from(facadeRow), Array.from(jsRow), `${label}: pseudo row ${pseudo} mismatch for ${describeNode(node)}`);
-      }
-    }
-  }
-  applySpecTransformOracle(jsResolver, elements, context.tables, viewport);
-  assert.deepEqual(
-    result.sideTablesV2,
-    expectedSideTables(context.tables),
-    `${label}: decoded UST1 side tables + pools`,
-  );  assert.equal(result.styles, null, `${label}: v1 80-word records are not produced`);
-  assert.equal(result.sideTables, null, `${label}: v1 side tables are not produced`);
-  assert.equal(facade.getStyleRecordV2SideTables(), result.sideTablesV2, `${label}: side tables accessor matches result`);
-  return { result, jsResolver, elements };
-}
-
 function describeNode(node) {
   const cls = node.className ? `.${String(node.className).split(/\s+/).join('.')}` : '';
   return `<${String(node.tagName || '?').toLowerCase()}${cls}${node.id ? `#${node.id}` : ''}>`;
 }
 
+// Kernel surface contract: resolveTree covers every element with a 128-word
+// v2 row, produces no v1 records, and the side-table accessor returns the
+// same container as the resolve result.
+function assertResolveSurface(facade, root, resolveOptions, label) {
+  const elements = collectElements(root);
+  const result = facade.resolveTree(root, resolveOptions);
+  assert.equal(result.nodeErrors.length, 0, `${label}: no typed node errors`);
+  assert.equal(result.stylesV2.size, elements.length, `${label}: stylesV2 covers every element`);
+  for (const node of elements) {
+    const facadeRow = result.stylesV2.get(node);
+    assert.ok(facadeRow instanceof Uint32Array && facadeRow.length === 128, `${label}: 128-word row for ${describeNode(node)}`);
+    assert.deepEqual(Array.from(facade.getStyleRecordV2(node)), Array.from(facadeRow), `${label}: getStyleRecordV2 for ${describeNode(node)}`);
+  }
+  assert.equal(result.styles, null, `${label}: v1 80-word records are not produced`);
+  assert.equal(result.sideTables, null, `${label}: v1 side tables are not produced`);
+  assert.equal(facade.getStyleRecordV2SideTables(), result.sideTablesV2, `${label}: side tables accessor matches result`);
+  return { result, elements };
+}
+
 // ---------------------------------------------------------------------------
-// 1. Full corpus parity (rows + side tables) + dirty-diff semantics
+// 1. Full corpus resolve + dirty-diff semantics
 // ---------------------------------------------------------------------------
 
-// M272 kernel gap closure: the standalone kernel now fills the StyleRecord v2
-// gap words (order 65/66, align-content 70, aspect-ratio 73/74, vertical-align
-// keyword 85) from its computed effective declarations and follows the M255
-// word-119 images policy. The JS emitter leaves those gap words unset, so
-// assertParity overlays the JS layout-bridge gap oracle (gap-oracle.mjs) on
-// the expected JS rows; the remaining words and the UST1 side tables stay
-// exact-parity assertions.
-test('M250 corpus parity: 128-word rev1 rows + UST1 side tables match the JS resolver/emitter', () => {
+test('M250 corpus resolve: 128-word rev1 rows + UST1 side tables over the documented corpus', () => {
   const rulesBytes = apr1FromRules(CORPUS_RULES);
   const facade = createStyleKernelResolver({ wasmBytes: wasmBytes(), precompiledRules: rulesBytes });
   assert.equal(isStyleKernelResolver(facade), true);
@@ -290,18 +149,41 @@ test('M250 corpus parity: 128-word rev1 rows + UST1 side tables match the JS res
   assert.equal(facade.rules.appendedRuleCount, 1);
   const { root } = buildCorpus();
   const pseudoStates = (node) => node.__pseudoStates || [];
-  const { result, elements } = assertParity(
-    facade,
-    rulesBytes,
-    root,
-    { viewport: CORPUS_VIEWPORT, pseudoStates },
-    'corpus',
-  );
-  assert.equal(result.nodeErrors.length, 0);
+  const { result, elements } = assertResolveSurface(facade, root, { viewport: CORPUS_VIEWPORT, pseudoStates }, 'corpus');
   assert.equal(result.recomputedCount, elements.length, 'first resolve reports every element recomputed');
   assert.equal(result.cacheHitCount, 0);
   assert.equal(result.recomputedNodes.length, result.recomputedCount);
   assert.equal(result.kernelRecomputedCount, elements.length);
+
+  // Side tables cover the documented typed tables and interned pools.
+  const tables = result.sideTablesV2;
+  for (const kind of ['gradients', 'shadows', 'transforms', 'clipShapes', 'filters', 'backdropFilters', 'backgroundLayers', 'animations', 'textExtras', 'tableStyles', 'images']) {
+    assert.ok(Array.isArray(tables[kind]) && tables[kind].length > 0, `side table ${kind} populated by the corpus`);
+  }
+  assert.ok(Array.isArray(tables.resources) && tables.resources.length > 0, 'resources pool populated');
+
+  // Corpus CSS literals: .card resolves flex, 240px width (div#main width
+  // override wins over .card's 250px), #112233 color, 18px/1.5 font, 0.75
+  // opacity, z-index 5 ([data-tags~="hot"] wins over .card's 7), 1.5px
+  // letter-spacing, centered text, 4px border-left, 10px margin-top. The
+  // cascade folds padding: 1em against the inherited parent font-size (16px),
+  // the same folding the legacy JS resolver applied.
+  const card = elements.find((node) => String(node.className || '').includes('card'));
+  const cardFields = decodeStyleRecordV2Fields(result.stylesV2.get(card), tables);
+  assert.equal(cardFields.enums.display, STYLE_V2_ENUM.display.flex, '.card display flex');
+  assert.deepEqual(cardFields.lengths.width, { unit: 1, value: 240 }, '.card width 240px via div#main');
+  assert.equal(Math.round(cardFields.paint.color[0] * 255), 0x11, '.card color R');
+  assert.equal(Math.round(cardFields.paint.color[1] * 255), 0x22, '.card color G');
+  assert.equal(Math.round(cardFields.paint.color[2] * 255), 0x33, '.card color B');
+  assert.equal(cardFields.scalars.fontSize.value, 18, '.card font-size 18px');
+  assert.equal(cardFields.lineHeight.value, 27, '.card line-height 1.5 * 18 = 27');
+  assert.equal(cardFields.scalars.opacity.value, 0.75, '.card opacity 0.75');
+  assert.equal(cardFields.zIndex.value, 5, '.card z-index 5 via [data-tags~="hot"]');
+  assert.equal(cardFields.paint.letterSpacing, 1.5, '.card letter-spacing 1.5px');
+  assert.equal(cardFields.enums.textAlign, STYLE_V2_ENUM.textAlign.center, '.card text-align center');
+  assert.equal(cardFields.lengths.paddingTop.value, 16, '.card padding-top 1em folds against parent 16px font-size');
+  assert.equal(cardFields.lengths.marginTop.value, 10, '.card margin-top 10px');
+  assert.equal(cardFields.lengths.borderLeftWidth.value, 4, '.card border-left-width 4px');
 
   // Unchanged re-resolve: row diff yields zero recomputed nodes (all cache hits).
   const again = facade.resolveTree(root, { viewport: CORPUS_VIEWPORT, pseudoStates });
@@ -311,8 +193,7 @@ test('M250 corpus parity: 128-word rev1 rows + UST1 side tables match the JS res
   assert.equal(facade.stats.recomputedCount, elements.length);
   assert.equal(facade.stats.cacheHitCount, elements.length);
 
-  // A context change that alters no row still reports honest row-diff results;
-  // a viewport change that alters rows recomputes exactly those nodes.
+  // A viewport change that alters rows recomputes exactly those nodes.
   const narrow = facade.resolveTree(root, { viewport: { width: 500, height: 400 }, pseudoStates });
   assert.equal(narrow.recomputedCount, narrow.recomputedNodes.length);
   assert.ok(narrow.recomputedCount > 0, 'viewport change must recompute changed rows');
@@ -327,26 +208,27 @@ test('M250 BASE_HIDE_RULES merge: non-rendered elements are hidden and the merge
     el('head', { children: [el('meta')] }),
   ]);
   const facade = createStyleKernelResolver({ wasmBytes: wasmBytes(), precompiledRules: rulesBytes });
-  const { jsResolver } = assertParity(facade, rulesBytes, root, { viewport: CORPUS_VIEWPORT }, 'base-hide');
+  const { result } = assertResolveSurface(facade, root, { viewport: CORPUS_VIEWPORT }, 'base-hide');
   const styleNode = collectElements(root).find((node) => node.tagName === 'STYLE');
+  const headNode = collectElements(root).find((node) => node.tagName === 'HEAD');
   const styleRow = facade.getStyleRecordV2(styleNode);
-  const jsStyleRow = jsResolvedRow(jsResolver, styleNode);
-  assert.deepEqual(Array.from(styleRow), Array.from(jsStyleRow));
   assert.equal(decodeStyleRecordV2Fields(styleRow, facade.getStyleRecordV2SideTables()).enums.display, 1, 'style element display: none');
+  assert.equal(decodeStyleRecordV2Fields(result.stylesV2.get(headNode), result.sideTablesV2).enums.display, 1, 'head element display: none');
 
   const withoutBase = createStyleKernelResolver({
     wasmBytes: wasmBytes(),
     precompiledRules: rulesBytes,
     includeBaseHideRules: false,
   });
-  withoutBase.resolveTree(root, { viewport: CORPUS_VIEWPORT });
+  const bare = withoutBase.resolveTree(root, { viewport: CORPUS_VIEWPORT });
   const bareRow = withoutBase.getStyleRecordV2(styleNode);
   assert.notDeepEqual(Array.from(bareRow), Array.from(styleRow), 'base-hide rule must be the reason display flips to none');
+  assert.equal(decodeStyleRecordV2Fields(bareRow, bare.sideTablesV2).enums.display, 2, 'without base-hide the style element keeps display: block');
   assert.equal(withoutBase.rules.appendedRuleCount, 0);
 });
 
 // ---------------------------------------------------------------------------
-// 2. gridTracks + env safe-area parity
+// 2. gridTracks + env safe-area
 // ---------------------------------------------------------------------------
 
 const GRID_RULES = [
@@ -395,35 +277,49 @@ const GRID_RULES = [
   { selector: '.env-var', declarations: { '--pad': 'env(unknown-var, 12px)', 'padding-left': 'var(--pad)' } },
 ];
 
-test('M250 gridTracks + env safe-area parity with live safe-area insets', () => {
+test('M250 gridTracks + env safe-area with live safe-area insets', () => {
   const rulesBytes = apr1FromRules(GRID_RULES);
   const facade = createStyleKernelResolver({ wasmBytes: wasmBytes(), precompiledRules: rulesBytes });
   const nodes = GRID_RULES.map((rule) => el('div', { className: rule.selector.slice(1) }));
   const root = doc(nodes);
   const insets = { top: 47, right: 5, bottom: 34, left: 2 };
-  const { result } = assertParity(
+  const { result } = assertResolveSurface(
     facade,
-    rulesBytes,
     root,
     { viewport: { width: 1000, height: 800, safeAreaInsets: insets } },
     'grid/env',
   );
   const tables = result.sideTablesV2;
-  assert.ok(tables.gridTracks.length > 0, 'gridTracks rows emitted');
+  assert.equal(tables.gridTracks.length, 9, 'gridTracks rows emitted for the nine grid containers');
   assert.ok(tables.gridLineNames.length > 0, 'fifth UST1 pool gridLineNames emitted');
+  assert.deepEqual(
+    [...tables.gridLineNames].sort(),
+    ['col-a', 'col-b', 'col-c', 'header', 'main', 'row-a', 'row-b'],
+    'grid line names interned in the UST1 pool',
+  );
   const envNode = nodes[GRID_RULES.findIndex((rule) => rule.selector === '.env-pad')];
   const envRow = facade.getStyleRecordV2(envNode);
   const envFields = decodeStyleRecordV2Fields(envRow, tables);
   assert.equal(envFields.lengths.paddingLeft.value, 12, 'env(safe-area-inset-left)=2 + 10px resolves');
+  const fallbackNode = nodes[GRID_RULES.findIndex((rule) => rule.selector === '.env-fallback')];
+  assert.equal(decodeStyleRecordV2Fields(facade.getStyleRecordV2(fallbackNode), tables).lengths.paddingLeft.value, 12, 'env(unknown-var, 12px) fallback');
+  const varNode = nodes[GRID_RULES.findIndex((rule) => rule.selector === '.env-var')];
+  assert.equal(decodeStyleRecordV2Fields(facade.getStyleRecordV2(varNode), tables).lengths.paddingLeft.value, 12, 'var(--pad) resolves the env() fallback');
+
   // Live insets flow from the resolver viewport: dropping them changes the row.
   const stable = facade.resolveTree(root, { viewport: { width: 1000, height: 800, safeAreaInsets: insets } });
   assert.deepEqual(Array.from(stable.stylesV2.get(envNode)), Array.from(envRow), 'same insets re-resolve is stable');
   const noInsets = facade.resolveTree(root, { viewport: { width: 1000, height: 800 } });
   assert.notDeepEqual(Array.from(noInsets.stylesV2.get(envNode)), Array.from(envRow), 'changing safe-area insets must change the resolved row');
+  assert.equal(
+    decodeStyleRecordV2Fields(noInsets.stylesV2.get(envNode), noInsets.sideTablesV2).lengths.paddingLeft.value,
+    10,
+    'without insets env(safe-area-inset-left) is 0 + 10px',
+  );
 });
 
 // ---------------------------------------------------------------------------
-// 3. media + pseudo-state context parity
+// 3. media + pseudo-state context
 // ---------------------------------------------------------------------------
 
 const MEDIA_STATE_RULES = [
@@ -440,7 +336,7 @@ const MEDIA_STATE_RULES = [
   { selector: 'input:disabled', declarations: { color: '#111111' } },
 ];
 
-test('M250 media/pseudo-state context parity across default, mobile and duck-typed sources', () => {
+test('M250 media/pseudo-state context across default, mobile and duck-typed sources', () => {
   const rulesBytes = apr1FromRules(MEDIA_STATE_RULES);
   const facade = createStyleKernelResolver({ wasmBytes: wasmBytes(), precompiledRules: rulesBytes });
   const classes = ['m-pointer', 'm-hover-none', 'm-aspect', 'm-reduce', 'm-width'];
@@ -453,8 +349,16 @@ test('M250 media/pseudo-state context parity across default, mobile and duck-typ
 
   const helperPseudoStates = (node) => node.__pseudoStates || [];
   // Default desktop context (fine / hover / 1000x800 < 16:9).
-  const desktop = assertParity(facade, rulesBytes, root, { viewport: { width: 1000, height: 800 }, pseudoStates: helperPseudoStates }, 'media desktop');
-  assert.equal(decodeStyleRecordV2Fields(desktop.result.stylesV2.get(nodes[0]), desktop.result.sideTablesV2).paint.color[0], 0, 'pointer:coarse rule inactive on desktop');
+  const desktop = assertResolveSurface(facade, root, { viewport: { width: 1000, height: 800 }, pseudoStates: helperPseudoStates }, 'media desktop');
+  const desktopFields = decodeStyleRecordV2Fields(desktop.result.stylesV2.get(nodes[0]), desktop.result.sideTablesV2);
+  assert.equal(desktopFields.paint.color[0], 0, 'pointer:coarse rule inactive on desktop');
+  const stateFields = decodeStyleRecordV2Fields(desktop.result.stylesV2.get(stateNode), desktop.result.sideTablesV2);
+  assert.equal(Math.round(stateFields.paint.color[0] * 255), 0x12, '.st:hover color R');
+  assert.equal(Math.round(stateFields.paint.color[1] * 255), 0x34, '.st:hover color G');
+  assert.equal(Math.round(stateFields.paint.color[2] * 255), 0x56, '.st:hover color B');
+  assert.equal(stateFields.scalars.opacity.value, Math.fround(0.25), '.st:focus opacity 0.25');
+  assert.equal(decodeStyleRecordV2Fields(desktop.result.stylesV2.get(checked), desktop.result.sideTablesV2).lengths.borderTopWidth.value, 3, '.st:checked border-top-width 3px');
+  assert.equal(decodeStyleRecordV2Fields(desktop.result.stylesV2.get(disabled), desktop.result.sideTablesV2).scalars.opacity.value, Math.fround(0.4), '.st:disabled opacity 0.4');
 
   // Mobile media context through viewport fields.
   const mobileViewport = {
@@ -465,16 +369,15 @@ test('M250 media/pseudo-state context parity across default, mobile and duck-typ
     prefersReducedMotion: 'reduce',
     aspectRatio: '9/19.5',
   };
-  const mobile = assertParity(facade, rulesBytes, root, { viewport: mobileViewport, pseudoStates: helperPseudoStates }, 'media mobile viewport');
+  const mobile = assertResolveSurface(facade, root, { viewport: mobileViewport, pseudoStates: helperPseudoStates }, 'media mobile viewport');
   const pointerFields = decodeStyleRecordV2Fields(mobile.result.stylesV2.get(nodes[0]), mobile.result.sideTablesV2);
   assert.equal(pointerFields.paint.color[0], 1, 'pointer:coarse rule active on mobile');
   const reduceFields = decodeStyleRecordV2Fields(mobile.result.stylesV2.get(nodes[3]), mobile.result.sideTablesV2);
   assert.equal(reduceFields.enums.display, 1, 'prefers-reduced-motion:reduce hides .m-reduce');
 
   // Same media context through resolver env/media duck-types.
-  const duck = assertParity(
+  const duck = assertResolveSurface(
     facade,
-    rulesBytes,
     root,
     {
       viewport: { width: 390, height: 844 },
@@ -490,31 +393,41 @@ test('M250 media/pseudo-state context parity across default, mobile and duck-typ
     'env/media duck-types encode the same media block as viewport fields',
   );
 
-  // Explicit pseudoStates source override (function form) matches JS.
-  assertParity(
+  // Explicit pseudoStates source override (function form).
+  const psFn = assertResolveSurface(
     facade,
-    rulesBytes,
     root,
     { viewport: { width: 1000, height: 800 }, pseudoStates: (node) => (node.className === 'st' ? ['hover', 'disabled'] : []) },
     'media pseudoStates function',
   );
+  assert.equal(
+    decodeStyleRecordV2Fields(psFn.result.stylesV2.get(stateNode), psFn.result.sideTablesV2).scalars.opacity.value,
+    1,
+    'function pseudoStates replaces the per-node default store (no focus state)',
+  );
   // Global pseudoStates array applies to every node.
-  assertParity(
+  const psGlobal = assertResolveSurface(
     facade,
-    rulesBytes,
     root,
     { viewport: { width: 1000, height: 800 }, pseudoStates: ['hover'] },
     'media pseudoStates global',
   );
+  assert.equal(
+    Math.round(decodeStyleRecordV2Fields(psGlobal.result.stylesV2.get(stateNode), psGlobal.result.sideTablesV2).paint.color[0] * 255),
+    0x12,
+    'global hover state applies to .st',
+  );
 
-  // Aspect-ratio feature fires on a wide viewport.
-  const wide = assertParity(facade, rulesBytes, root, { viewport: { width: 1600, height: 800 }, pseudoStates: helperPseudoStates }, 'media wide');
+  // Aspect-ratio feature fires on a wide viewport; min-width media rule fires too.
+  const wide = assertResolveSurface(facade, root, { viewport: { width: 1600, height: 800 }, pseudoStates: helperPseudoStates }, 'media wide');
   const aspectFields = decodeStyleRecordV2Fields(wide.result.stylesV2.get(nodes[2]), wide.result.sideTablesV2);
   assert.equal(aspectFields.paint.color[2], 1, 'min-aspect-ratio: 16/9 matches a 2:1 viewport');
+  const widthFields = decodeStyleRecordV2Fields(wide.result.stylesV2.get(nodes[4]), wide.result.sideTablesV2);
+  assert.equal(widthFields.scalars.opacity.value, Math.fround(0.5), 'media (min-width: 800) fires at a 1600px viewport');
 });
 
 // ---------------------------------------------------------------------------
-// 4. pseudo-elements (KIND_PSEUDO rows) parity
+// 4. pseudo-elements (KIND_PSEUDO rows)
 // ---------------------------------------------------------------------------
 
 const PSEUDO_RULES = [
@@ -524,7 +437,7 @@ const PSEUDO_RULES = [
   { selector: '.nomatch::before', declarations: { color: '#abcdef' } },
 ];
 
-test('M250 pseudo-element rows: resolvePseudo/getPseudoRules match JS and unmatched pseudos return null', () => {
+test('M250 pseudo-element rows: resolvePseudo/getPseudoRules and unmatched pseudos return null', () => {
   const rulesBytes = apr1FromRules(PSEUDO_RULES);
   const facade = createStyleKernelResolver({ wasmBytes: wasmBytes(), precompiledRules: rulesBytes });
   assert.deepEqual(facade.pseudoElementNames, ['::before', '::after']);
@@ -541,7 +454,7 @@ test('M250 pseudo-element rows: resolvePseudo/getPseudoRules match JS and unmatc
   const pseudoStates = (node) => node.__pseudoStates || [];
   const options = { viewport, pseudoStates };
 
-  const { result, jsResolver } = assertParity(facade, rulesBytes, root, options, 'pseudo');
+  const { result } = assertResolveSurface(facade, root, options, 'pseudo');
   assert.equal(result.stylesV2.size, 3, 'pseudo rows are not in stylesV2');
 
   const pairs = [
@@ -555,27 +468,27 @@ test('M250 pseudo-element rows: resolvePseudo/getPseudoRules match JS and unmatc
   ];
   for (const [node, pseudo, expectRow] of pairs) {
     const facadeRow = facade.resolvePseudo(node, pseudo, options);
-    const jsRow = jsResolver.resolvePseudo(node, pseudo, options);
     if (!expectRow) {
-      assert.equal(jsRow, null, `JS resolvePseudo(${pseudo}) null for ${describeNode(node)}`);
-      assert.equal(facadeRow, null, `facade resolvePseudo(${pseudo}) null for ${describeNode(node)}`);
+      assert.equal(facadeRow, null, `resolvePseudo(${pseudo}) null for ${describeNode(node)}`);
       assert.equal(facade.getStyleRecordV2(node, pseudo), null);
       assert.equal(facade.getStyleRecordV2Error(node, pseudo), null);
       continue;
     }
-    const jsV2 = jsResolvedRow(jsResolver, node, pseudo);
-    assert.ok(facadeRow instanceof Uint32Array, `facade pseudo row for ${describeNode(node)} ${pseudo}`);
-    assert.deepEqual(Array.from(facadeRow), Array.from(jsV2), `pseudo row mismatch for ${describeNode(node)} ${pseudo}`);
-    assert.deepEqual(Array.from(facade.getStyleRecordV2(node, pseudo)), Array.from(jsV2));
+    assert.ok(facadeRow instanceof Uint32Array, `pseudo row for ${describeNode(node)} ${pseudo}`);
+    assert.deepEqual(Array.from(facade.getStyleRecordV2(node, pseudo)), Array.from(facadeRow));
     assert.equal(facade.getStyleRecordV2Error(node, pseudo), null);
   }
-  // Hover changes the ::before row (mutation teeth for pseudo-state bits).
+  // CSS literals: div::before is display:block with red text; .card:hover::before
+  // overrides the color to blue; without hover the div::before red wins.
   const hoverBefore = facade.resolvePseudo(card, '::before', options);
   const hoverFields = decodeStyleRecordV2Fields(hoverBefore, facade.getStyleRecordV2SideTables());
+  assert.equal(hoverFields.enums.display, STYLE_V2_ENUM.display.block, 'div::before display block');
   assert.equal(hoverFields.paint.color[2], 1, '.card:hover::before color B = 1');
+  assert.equal(hoverFields.paint.color[0], 0, '.card:hover::before color R = 0');
   const noHover = facade.resolvePseudo(card, '::before', { viewport, pseudoStates: () => [] });
   const noHoverFields = decodeStyleRecordV2Fields(noHover, facade.getStyleRecordV2SideTables());
   assert.equal(noHoverFields.paint.color[0], 1, 'without hover div::before color R = 1 wins');
+  assert.equal(noHoverFields.paint.color[2], 0, 'without hover div::before color B = 0');
   assert.notDeepEqual(Array.from(hoverBefore), Array.from(noHover), 'hover state changes the pseudo row');
   // Unknown / malformed pseudo names return null.
   assert.equal(facade.resolvePseudo(card, '::bogus', options), null);
@@ -643,55 +556,60 @@ const GETTER_RULES = [
   },
 ];
 
-test('M250 getter surface parity: table style, flex-basis, text-overflow, vertical-align, root font size', () => {
+test('M250 getter surface: table style, flex-basis, text-overflow, vertical-align, root font size', () => {
   const rulesBytes = apr1FromRules(GETTER_RULES);
   const facade = createStyleKernelResolver({ wasmBytes: wasmBytes(), precompiledRules: rulesBytes });
   const nodes = GETTER_RULES.map((rule) => el('div', { className: rule.selector.slice(1) }));
   const root = doc(nodes);
   const viewport = { width: 1000, height: 800 };
-  const { jsResolver, result } = assertParity(facade, rulesBytes, root, { viewport }, 'getters');
+  const { result } = assertResolveSurface(facade, root, { viewport }, 'getters');
 
   const byClass = new Map(nodes.map((node) => [node.className, node]));
-  // Table styles: exact parity with the JS resolver record.
-  for (const cls of ['table-a', 'table-b']) {
-    const node = byClass.get(cls);
-    const facadeStyle = facade.getTableStyle(node);
-    const jsStyle = jsResolver.getTableStyle(node);
-    assert.ok(jsStyle, `JS table style for .${cls}`);
-    assert.deepEqual(facadeStyle, jsStyle, `.${cls} getTableStyle parity`);
-  }
+  // Table styles: CSS-spec literal shapes.
+  assert.deepEqual(facade.getTableStyle(byClass.get('table-a')), {
+    tableLayout: 'fixed', borderCollapse: 'collapse', borderSpacing: '2px 4px', captionSide: 'bottom', emptyCells: 'hide',
+  });
+  assert.deepEqual(facade.getTableStyle(byClass.get('table-b')), {
+    tableLayout: 'auto', borderCollapse: 'separate', borderSpacing: '3px', captionSide: 'top', emptyCells: 'show',
+  });
   assert.equal(facade.getTableStyle(byClass.get('flex-px')), null, 'no table declarations -> null');
 
-  // Flex-basis: shapes match JS buildFlexBasis (px / % / auto / content / ch / em / calc).
-  for (const cls of ['flex-px', 'flex-pct', 'flex-auto', 'flex-content', 'flex-ch', 'flex-calc', 'flex-em']) {
-    const node = byClass.get(cls);
-    const facadeValue = facade.getFlexBasis(node, { viewport });
-    const jsValue = jsResolver.getFlexBasis(node, { viewport });
-    assert.deepEqual(facadeValue, jsValue, `.${cls} getFlexBasis parity`);
-  }
+  // Flex-basis shapes (px / % / auto / content / ch / em / calc folded against the viewport).
+  assert.deepEqual(facade.getFlexBasis(byClass.get('flex-px'), { viewport }), { unit: 'px', value: 50 });
+  assert.deepEqual(facade.getFlexBasis(byClass.get('flex-pct'), { viewport }), { unit: '%', value: 25 });
+  assert.equal(facade.getFlexBasis(byClass.get('flex-auto'), { viewport }), 'auto');
+  assert.equal(facade.getFlexBasis(byClass.get('flex-content'), { viewport }), 'content');
+  assert.deepEqual(facade.getFlexBasis(byClass.get('flex-ch'), { viewport }), { unit: 'ch', value: 3 });
+  assert.deepEqual(facade.getFlexBasis(byClass.get('flex-em'), { viewport }), { unit: 'em', value: 2 });
+  assert.deepEqual(facade.getFlexBasis(byClass.get('flex-calc'), { viewport }), { unit: 'px', value: 102 }, 'calc(10% + 2px) of 1000 = 102');
   assert.equal(facade.getFlexBasis(byClass.get('rich')), null, 'no flex-basis -> null');
 
-  // text-overflow: rev1 word 121 matches the JS effective declaration.
+  // text-overflow: rev1 word 121 enum (clip 1 / ellipsis 2); getter mirrors it.
   for (const [cls, expected] of [['overflow-ellipsis', 'ellipsis'], ['overflow-clip', 'clip']]) {
     const node = byClass.get(cls);
     assert.equal(facade.getTextOverflow(node), expected, `.${cls} getTextOverflow`);
-    const effective = jsResolver._lookupSideEntry(node).effective;
-    assert.equal(effective.get('text-overflow'), expected);
+    const row = facade.getStyleRecordV2(node);
+    assert.equal(
+      row[STYLE_V2_REV1_WORD.TEXT_OVERFLOW],
+      STYLE_V2_REV1_TEXT_OVERFLOW[expected],
+      `.${cls} rev1 textOverflow word 121`,
+    );
   }
   assert.equal(facade.getTextOverflow(byClass.get('rich')), undefined, 'undeclared text-overflow -> undefined');
+  assert.equal(
+    facade.getStyleRecordV2(byClass.get('rich'))[STYLE_V2_REV1_WORD.TEXT_OVERFLOW],
+    0,
+    'undeclared text-overflow leaves word 121 at the unset sentinel',
+  );
 
   // vertical-align: numeric values use rev1 words 122/123, keyword values use
-  // the word 85 keyword channel (M272 kernel gap closure: codes mirror
-  // STYLE_V2_ENUM.verticalAlign; keyword leaves the rev1 numeric words unset).
+  // the word 85 keyword channel (keyword leaves the rev1 numeric words unset).
   for (const [cls, expected] of [['valign-px', '2px'], ['valign-pct', '-10%']]) {
     const node = byClass.get(cls);
     assert.equal(facade.getVerticalAlign(node), expected, `.${cls} getVerticalAlign`);
-    const effective = jsResolver._lookupSideEntry(node).effective;
-    assert.equal(effective.get('vertical-align'), expected);
   }
   const valignKw = byClass.get('valign-kw');
   assert.equal(facade.getVerticalAlign(valignKw), 'middle', '.valign-kw getVerticalAlign via word 85 keyword code');
-  assert.equal(jsResolver._lookupSideEntry(valignKw).effective.get('vertical-align'), 'middle');
   assert.equal(
     facade.getStyleRecordV2(valignKw)[STYLE_V2_WORD.VERTICAL_ALIGN],
     STYLE_V2_ENUM.verticalAlign.middle,
@@ -703,10 +621,8 @@ test('M250 getter surface parity: table style, flex-basis, text-overflow, vertic
   // Root font size: the root element's computed font-size drives rem.
   const rootFontNode = byClass.get('root-font');
   assert.equal(facade.getRootFontSize(rootFontNode, { viewport }), 20);
-  assert.equal(jsResolver.getRootFontSize(rootFontNode, { viewport }), 20);
   const richNode = byClass.get('rich');
   assert.equal(facade.getRootFontSize(richNode, { viewport }), 16, 'root element is the document root without an html wrapper');
-  assert.equal(facade.getRootFontSize(richNode, { viewport }), jsResolver.getRootFontSize(richNode, { viewport }));
 
   // Side-table rows for shadows/backgroundLayers/transforms/animations/clip/
   // filters/images/object-fit are non-empty and exercised by .rich.
@@ -727,7 +643,7 @@ test('M250 getter surface parity: table style, flex-basis, text-overflow, vertic
 // 6. Production VirtualDocument node shapes through the facade
 // ---------------------------------------------------------------------------
 
-test('M250 production VNode shapes (VElement/VText/VDocument, Map attrs, style proxy, _pseudo) match the JS resolver', () => {
+test('M250 production VNode shapes (VElement/VText/VDocument, Map attrs, style proxy, _pseudo)', () => {
   const rules = [
     { selector: '.card', declarations: { color: '#112233', 'font-size': '14px', display: 'block' } },
     { selector: 'div.card:hover', declarations: { color: '#ff0000' } },
@@ -772,29 +688,30 @@ test('M250 production VNode shapes (VElement/VText/VDocument, Map attrs, style p
 
   const root = document.documentElement;
   const viewport = { width: 800, height: 600 };
-  const jsResolver = jsResolverFor(rulesBytes);
-  jsResolver.resolveTree(root, { viewport });
-  const result = facade.resolveTree(root, { viewport });
-  const elements = collectElements(root);
-  assert.equal(result.stylesV2.size, elements.length);
-  assert.equal(result.nodeErrors.length, 0);
-  for (const node of elements) {
-    const facadeRow = result.stylesV2.get(node);
-    const jsRow = jsResolvedRow(jsResolver, node);
-    assert.ok(facadeRow instanceof Uint32Array, `row for ${describeNode(node)}`);
-    assert.deepEqual(Array.from(facadeRow), Array.from(jsRow), `VNode row mismatch for ${describeNode(node)}`);
-  }
+  const { result, elements } = assertResolveSurface(facade, root, { viewport }, 'vnode');
+  assert.equal(elements.length, 9, 'document + html/head/body + card/child/fieldset/button/input/inline-style');
+
   // Inline !important wins over the author rule; hover state applies.
   const cardFields = decodeStyleRecordV2Fields(facade.getStyleRecordV2(card), result.sideTablesV2);
   assert.equal(cardFields.paint.color[0], 1, 'hover color #ff0000');
+  assert.equal(cardFields.paint.color[1], 0, 'hover color G = 0');
+  assert.deepEqual(cardFields.lengths.width, { unit: 1, value: 120 }, '#hero width 120px');
+  assert.equal(cardFields.lengths.paddingLeft.value, 7, '[data-kind="row"] padding-left 7px');
   const inlineFields = decodeStyleRecordV2Fields(facade.getStyleRecordV2(inlineStyled), result.sideTablesV2);
   assert.deepEqual(inlineFields.paint.color.map((v) => Math.round(v * 255)), [171, 205, 239, 255]);
+  assert.equal(inlineFields.scalars.fontSize.value, 12, 'inline font-size 12px');
+  assert.equal(inlineFields.lengths.paddingTop.value, 3, 'inline padding-top 3px');
   const buttonFields = decodeStyleRecordV2Fields(facade.getStyleRecordV2(button), result.sideTablesV2);
   assert.equal(buttonFields.scalars.opacity.value, Math.fround(0.3), 'button:disabled opacity');
+  assert.deepEqual(
+    buttonFields.paint.color.map((v) => Math.round(v * 255)),
+    [0, 255, 0, 255],
+    'fieldset[disabled] button color #00ff00 via the disabled attribute',
+  );
   const inputFields = decodeStyleRecordV2Fields(facade.getStyleRecordV2(input), result.sideTablesV2);
   assert.equal(inputFields.lengths.borderTopWidth.value, 4, 'input:checked border-top-width');
-  // Side tables match too (empty pools included).
-  assert.deepEqual(result.sideTablesV2, expectedSideTables(jsResolver.getStyleRecordV2SideTables()));
+  const childFields = decodeStyleRecordV2Fields(facade.getStyleRecordV2(child), result.sideTablesV2);
+  assert.equal(childFields.paint.letterSpacing, 2, '.card .child letter-spacing 2px');
 
   // resolveNode returns the same 128-word rev1 row; non-elements return null.
   const viaNode = facade.resolveNode(card, { viewport });
@@ -829,12 +746,19 @@ test('M250 resolveDirty = full-tree resolve + row diff producing recomputedNodes
   assert.deepEqual(new Set(dirty.recomputedNodes), new Set([a, a.childNodes[0]]));
   assert.equal(dirty.cacheHitCount, 1, 'unchanged sibling is a cache hit');
   assert.deepEqual(Array.from(dirty.stylesV2.get(a)), Array.from(facade.getStyleRecordV2(a)));
-  // Rows equal a fresh JS resolver full resolve of the mutated tree.
-  const jsResolver = jsResolverFor(rulesBytes);
-  jsResolver.resolveTree(root, { viewport });
-  for (const node of [a, a.childNodes[0], b]) {
-    assert.deepEqual(Array.from(facade.getStyleRecordV2(node)), Array.from(jsResolvedRow(jsResolver, node)));
-  }
+  // Literal row checks: `a` now matches `.b` (#222222), the child lost its
+  // `.a .child` letter-spacing, and the unchanged sibling stays #222222.
+  assert.deepEqual(
+    decodeStyleRecordV2Fields(facade.getStyleRecordV2(a), dirty.sideTablesV2).paint.color.map((v) => Math.round(v * 255)),
+    [0x22, 0x22, 0x22, 255],
+    'mutated node takes the .b color',
+  );
+  assert.equal(decodeStyleRecordV2Fields(facade.getStyleRecordV2(a.childNodes[0]), dirty.sideTablesV2).paint.letterSpacing, 0, 'child no longer matches .a .child');
+  assert.deepEqual(
+    decodeStyleRecordV2Fields(facade.getStyleRecordV2(b), dirty.sideTablesV2).paint.color.map((v) => Math.round(v * 255)),
+    [0x22, 0x22, 0x22, 255],
+    'unchanged sibling keeps .b color',
+  );
   // Dirty resolve returns the full coherent map (refs point into the new side tables).
   assert.equal(dirty.stylesV2.size, 3);
   assert.equal(dirty.sideTablesV2, facade.getStyleRecordV2SideTables());
@@ -905,7 +829,8 @@ test('M250 getter snapshot reuse by normalized context key', () => {
   assert.notEqual(facade.getStyleRecordV2(node), rowAfterHover, 'changed global pseudoStates re-resolve');
 });
 
-test('M250 kernel binding paths: standalone adapter + async loader + unified core parity', async () => {  const rulesBytes = apr1FromRules([{ selector: '.card', declarations: { color: '#112233', display: 'flex' } }]);
+test('M250 kernel binding paths: standalone adapter + async loader + unified core parity', async () => {
+  const rulesBytes = apr1FromRules([{ selector: '.card', declarations: { color: '#112233', display: 'flex' } }]);
   const root = doc([el('div', { className: 'card' })]);
   const viewport = { width: 1000, height: 800 };
 
@@ -956,9 +881,8 @@ test('M250 kernel binding paths: standalone adapter + async loader + unified cor
     Array.from(standaloneResult.stylesV2.get(root.childNodes[0])),
   );
 
-  // Unified core dist-v5 (ABI 5) accepts the AST1 v2/rev2 probe and resolves
-  // identically to the standalone kernel; the `styleCore` alias routes
-  // through the same adapter.
+  // Unified core dist-v5 (ABI 5) resolves identically to the standalone
+  // kernel; the `styleCore` alias routes through the same adapter.
   const coreBytes = new Uint8Array(readFileSync(CORE_WASM_PATH));
   const { instance: coreInstance } = await WebAssembly.instantiate(coreBytes, {});
   const coreBinding = { exports: coreInstance.exports, memory: coreInstance.exports.memory };
@@ -978,8 +902,6 @@ test('M250 kernel binding paths: standalone adapter + async loader + unified cor
     );
     assert.deepEqual(coreResult.sideTablesV2, standaloneResult.sideTablesV2, `${label} side-table parity`);
   }
-  // A stale kernel artifact whose AST1 decoder predates M248 is rejected by
-  // the construction probe (covered with a fake bridge in the negative suite).
 
   // Unified-core capability validation (STYLE bit missing) fails closed through
   // the shared style-core-adapter before any session exists.
@@ -998,7 +920,7 @@ test('M250 kernel binding paths: standalone adapter + async loader + unified cor
 });
 
 // ---------------------------------------------------------------------------
-// 6. M309 facade getters over existing M272 kernel outputs
+// 9. M309 facade getters over existing M272 kernel outputs
 // ---------------------------------------------------------------------------
 
 const FACADE_GETTER_RULES = [
@@ -1085,35 +1007,7 @@ const FACADE_GETTER_RULES = [
   { selector: '.p::before', declarations: { content: '"x"', margin: 'inherit' } },
 ];
 
-function f32Deep(value) {
-  if (typeof value === 'number') {
-    const rounded = Math.fround(value);
-    return rounded === 0 ? 0 : rounded;
-  }
-  if (Array.isArray(value)) return value.map(f32Deep);
-  if (value && typeof value === 'object') {
-    const out = {};
-    for (const key of Object.keys(value)) out[key] = f32Deep(value[key]);
-    return out;
-  }
-  return value;
-}
-
-function canonicalTimingString(value) {
-  return typeof value === 'string' ? value.trim().toLowerCase().replace(/\s+/g, '') : value;
-}
-
-function normalizeAnimationForCompare(style) {
-  if (style === null || style === undefined) return null;
-  const list = (side) => {
-    if (side === null || side === undefined) return null;
-    const items = Array.isArray(side) ? side : [side];
-    return items.map((rec) => ({ ...rec, timingFunction: canonicalTimingString(rec.timingFunction) }));
-  };
-  return { animations: list(style.animations), transitions: list(style.transitions) };
-}
-
-test('M309 facade getters over M272 kernel outputs match the JS resolver oracle', () => {
+test('M309 facade getters over M272 kernel outputs', () => {
   const rulesBytes = apr1FromRules(FACADE_GETTER_RULES);
   const facade = createStyleKernelResolver({ wasmBytes: wasmBytes(), precompiledRules: rulesBytes });
   const p = el('div', { className: 'p' });
@@ -1142,126 +1036,188 @@ test('M309 facade getters over M272 kernel outputs match the JS resolver oracle'
   const viewport = { width: 1000, height: 800 };
   const result = facade.resolveTree(root, { viewport });
   assert.equal(result.nodeErrors.length, 0, 'getter fixture resolves without row errors');
-  const jsResolver = jsResolverFor(rulesBytes, { viewport });
-  jsResolver.resolveTree(root, { viewport });
-  jsResolver.resolvePseudo(p, '::before', { viewport });
-  const hooks = createResolverLayoutHooks(jsResolver, { viewport });
   const byClass = new Map(nodes.map((node) => [node.className, node]));
   const node = (className) => byClass.get(className);
 
   // getMarginAuto (elements + pseudo inheritance).
-  for (const className of ['ma', 'plain', 'flex-none']) {
-    assert.deepEqual(
-      facade.getMarginAuto(node(className)),
-      jsResolver.getMarginAuto(node(className)),
-      `${className} getMarginAuto`,
-    );
-  }
-  assert.deepEqual(facade.getMarginAuto(p, '::before'), jsResolver.getMarginAuto(p, '::before'), 'p::before getMarginAuto');
+  assert.deepEqual(facade.getMarginAuto(node('ma')), { top: false, right: true, bottom: false, left: true });
+  assert.deepEqual(facade.getMarginAuto(node('plain')), { top: false, right: false, bottom: false, left: false });
+  assert.deepEqual(facade.getMarginAuto(node('flex-none')), { top: false, right: false, bottom: false, left: false });
+  assert.deepEqual(facade.getMarginAuto(p, '::before'), { top: true, right: true, bottom: true, left: true }, 'p::before margin: inherit copies all auto sides');
 
   // getGridStyle (gridTracks row + record words).
-  assert.deepEqual(
-    f32Deep(facade.getGridStyle(node('g'))),
-    f32Deep(jsResolver.getGridStyle(node('g'))),
-    'g getGridStyle',
-  );
+  assert.deepEqual(facade.getGridStyle(node('g')), {
+    templateColumns: [{ type: 'fr', value: 1 }, { type: 'fr', value: 2 }],
+    templateRows: [{ type: 'length', unit: 'px', value: 10 }],
+    autoRows: [{ type: 'auto' }],
+    autoColumns: [{ type: 'length', unit: 'px', value: 40 }],
+    autoFlow: 'column dense',
+    columnGap: 6,
+    rowGap: 5,
+    justifyItems: 'center',
+    alignItems: 'end',
+    alignSelf: 'stretch',
+    justifySelf: 'start',
+    columnStart: '2',
+    columnEnd: 'auto',
+    rowStart: 'auto',
+    rowEnd: 'auto',
+  });
   assert.equal(facade.getGridStyle(node('plain')), null);
   assert.equal(facade.getGridStyle(node('box')), null);
 
   // getBackgroundLayers (backgroundLayers row + gradients/images/resources pools).
-  assert.deepEqual(
-    f32Deep(facade.getBackgroundLayers(node('bg'))),
-    f32Deep(jsResolver.getBackgroundLayers(node('bg'))),
-    'bg getBackgroundLayers',
-  );
+  assert.deepEqual(facade.getBackgroundLayers(node('bg')), [
+    {
+      type: 'gradient',
+      gradient: {
+        type: 'linear',
+        angle: 90,
+        stops: [
+          { color: { r: 1, g: 0, b: 0, a: 1 }, position: 0 },
+          { color: { r: 0, g: 1, b: 0, a: 1 }, position: 1 },
+        ],
+      },
+    },
+    { type: 'url', url: 'a.png' },
+  ]);
   assert.equal(facade.getBackgroundLayers(node('bg-undeclared')), null);
-  assert.equal(jsResolver.getBackgroundLayers(node('bg-undeclared')), null);
 
   // getStyleShadows (shadows row).
   {
-    const jsShadows = jsResolver.getStyleShadows(node('shadow'));
     const kernelShadows = facade.getStyleShadows(node('shadow'));
-    assert.deepEqual(f32Deep(kernelShadows.boxShadow), f32Deep(jsShadows.boxShadow), 'shadow boxShadow');
-    assert.deepEqual(f32Deep(kernelShadows.textShadow), f32Deep(jsShadows.textShadow), 'shadow textShadow');
+    assert.deepEqual(kernelShadows.boxShadow, [
+      { offsetX: 2, offsetY: 3, blur: 4, spread: 0, color: { r: 0, g: 0, b: 0, a: 0.5 }, inset: false },
+      { offsetX: -1, offsetY: -2, blur: 0, spread: 5, color: { r: 1, g: 0, b: 0, a: 1 }, inset: true },
+    ]);
+    assert.deepEqual(kernelShadows.textShadow, [
+      { offsetX: 0, offsetY: 1, blur: 2, spread: 0, color: { r: 0, g: 1, b: 0, a: 1 }, inset: false },
+    ]);
     assert.ok(Number.isInteger(kernelShadows.shadowRef) && kernelShadows.shadowRef >= 1, 'shadowRef is a 1-based v2 row ref');
     const plainShadows = facade.getStyleShadows(node('plain'));
     assert.deepEqual(plainShadows, { boxShadow: [], textShadow: [], shadowRef: 0xffffffff }, 'plain shadows sentinel');
-    assert.deepEqual(jsResolver.getStyleShadows(node('plain')), plainShadows);
   }
 
-  // getAnimationStyle (animations row).
-  for (const className of ['anim', 'anim-none', 'anim-bezier', 'anim-steps', 'anim-dur-only', 'plain']) {
-    const jsStyle = jsResolver.getAnimationStyle(node(className));
-    const kernelStyle = facade.getAnimationStyle(node(className));
-    assert.deepEqual(
-      f32Deep(normalizeAnimationForCompare(kernelStyle)),
-      f32Deep(normalizeAnimationForCompare(jsStyle)),
-      `${className} getAnimationStyle`,
-    );
-    if (jsStyle !== null) {
-      assert.equal(
-        Array.isArray(kernelStyle.animations),
-        Array.isArray(jsStyle.animations),
-        `${className} animations list shape`,
-      );
-      assert.equal(
-        Array.isArray(kernelStyle.transitions),
-        Array.isArray(jsStyle.transitions),
-        `${className} transitions list shape`,
-      );
-    }
+  // getAnimationStyle (animations row) — CSS literals for the authored shorthands.
+  {
+    const anim = facade.getAnimationStyle(node('anim'));
+    assert.equal(anim.animations.name, 'fade');
+    assert.ok(Math.abs(anim.animations.duration - 0.2) <= 1e-6, '200ms = 0.2s');
+    assert.ok(Math.abs(anim.animations.delay - 0.1) <= 1e-6, '100ms = 0.1s');
+    assert.equal(anim.animations.timingFunction, 'ease-in');
+    assert.equal(anim.animations.iterationCount, 2);
+    assert.equal(anim.animations.direction, 'alternate');
+    assert.equal(anim.animations.fillMode, 'both');
+    assert.equal(anim.animations.playState, 'paused');
+    assert.equal(anim.transitions.length, 2);
+    assert.equal(anim.transitions[0].property, 'opacity');
+    assert.ok(Math.abs(anim.transitions[0].duration - 0.3) <= 1e-6, '300ms = 0.3s');
+    assert.equal(anim.transitions[0].timingFunction, 'ease');
+    assert.equal(anim.transitions[1].property, 'transform');
+    assert.ok(Math.abs(anim.transitions[1].duration - 0.2) <= 1e-6, '200ms = 0.2s');
+    assert.ok(Math.abs(anim.transitions[1].delay - 0.05) <= 1e-6, '50ms = 0.05s');
+    assert.equal(anim.transitions[1].timingFunction, 'linear');
+
+    const none = facade.getAnimationStyle(node('anim-none'));
+    assert.equal(none.animations.name, null, 'animation: none yields a null keyframes name');
+    assert.equal(none.animations.duration, 0);
+    assert.equal(none.animations.iterationCount, 1);
+    assert.equal(none.transitions, null);
+
+    const bezier = facade.getAnimationStyle(node('anim-bezier'));
+    assert.equal(bezier.animations.name, 'z');
+    assert.equal(bezier.animations.timingFunction, 'cubic-bezier(0.1, 0.7, 1, 0.1)');
+    assert.equal(bezier.animations.delay, 2);
+    assert.equal(bezier.animations.iterationCount, 3);
+    assert.equal(bezier.animations.direction, 'reverse');
+    assert.equal(bezier.animations.fillMode, 'forwards');
+    assert.equal(bezier.animations.playState, 'running');
+
+    const steps = facade.getAnimationStyle(node('anim-steps'));
+    assert.equal(steps.animations.name, 'blink');
+    assert.equal(steps.animations.timingFunction, 'steps(4, jump-end)');
+    assert.equal(steps.animations.iterationCount, 'infinite');
+
+    const durOnly = facade.getAnimationStyle(node('anim-dur-only'));
+    assert.equal(durOnly.animations.name, null);
+    assert.equal(durOnly.animations.duration, 2, 'animation-duration: 2s');
+    assert.equal(durOnly.transitions, null);
+
+    assert.equal(facade.getAnimationStyle(node('plain')), null, 'no animation declarations -> null');
   }
-  assert.equal(facade.getAnimationStyle(node('plain')), null);
 
   // Flex/order/align/aspect accessors (words 65-74).
-  for (const className of ['flex-all', 'flex-none', 'plain', 'g']) {
-    const jsFlex = hooks.getFlexStyle(node(className));
-    const kernelFlex = facade.getFlexStyle(node(className));
-    assert.deepEqual(kernelFlex, jsFlex, `${className} getFlexStyle`);
-    assert.equal(facade.getAlignSelf(node(className)), hooks.getAlignSelf(node(className)), `${className} getAlignSelf`);
-    assert.equal(facade.getAlignContent(node(className)), hooks.getAlignContent(node(className)), `${className} getAlignContent`);
-    assert.equal(facade.getFlexOrder(node(className)), hooks.getFlexOrder(node(className)), `${className} getFlexOrder`);
-  }
+  assert.deepEqual(facade.getFlexStyle(node('flex-all')), { alignSelf: 'end', alignContent: 'space-around', order: 5 });
+  assert.equal(facade.getFlexStyle(node('flex-none')), undefined);
+  assert.equal(facade.getFlexStyle(node('plain')), undefined);
+  assert.deepEqual(facade.getFlexStyle(node('g')), { alignSelf: 'stretch' });
+  assert.equal(facade.getAlignSelf(node('flex-all')), 'end');
+  assert.equal(facade.getAlignContent(node('flex-all')), 'space-around');
+  assert.equal(facade.getFlexOrder(node('flex-all')), 5);
+  assert.equal(facade.getAlignSelf(node('flex-none')), undefined);
+  assert.equal(facade.getAlignContent(node('flex-none')), undefined);
+  assert.equal(facade.getFlexOrder(node('flex-none')), undefined);
+  assert.equal(facade.getAlignSelf(node('g')), 'stretch');
+  assert.equal(facade.getAlignContent(node('g')), undefined);
+  assert.equal(facade.getFlexOrder(node('g')), undefined);
   assert.equal(Math.fround(Number(facade.getAspectRatio(node('aspect')))), Math.fround(16 / 9), 'aspect getAspectRatio');
   assert.equal(facade.getAspectRatio(node('aspect-auto')), undefined);
-  assert.equal(hooks.getAspectRatio(node('aspect-auto')), undefined);
 
   // getTextStyle (record/paint words + textExtras row; wordSpacing residual).
   {
-    const jsText = f32Deep(hooks.getTextStyle(node('text')));
-    const kernelText = f32Deep(facade.getTextStyle(node('text')));
-    for (const key of [
-      'fontSize', 'lineHeight', 'lineHeightPx', 'letterSpacing', 'fontWeight',
-      'textAlign', 'whiteSpace', 'wordBreak', 'overflowWrap', 'fontStyle',
-    ]) {
-      assert.deepEqual(kernelText[key], jsText[key], `text getTextStyle ${key}`);
-    }
-    assert.equal('wordSpacing' in kernelText, false, 'word-spacing has no existing kernel slot');
+    const text = facade.getTextStyle(node('text'));
+    assert.equal(text.fontSize, 18);
+    assert.equal(text.lineHeight, 27, 'line-height 1.5 * 18 = 27');
+    assert.equal(text.lineHeightPx, 27);
+    assert.equal(text.letterSpacing, 2);
+    assert.equal(text.fontWeight, 600);
+    assert.equal(text.textAlign, 'center');
+    assert.equal(text.whiteSpace, 'nowrap');
+    assert.equal(text.wordBreak, 'break-all');
+    assert.equal(text.overflowWrap, 'anywhere');
+    assert.equal(text.fontStyle, 'italic');
+    assert.equal('wordSpacing' in text, false, 'word-spacing has no existing kernel slot');
   }
 
   // getComputedBox (representable subset).
   {
-    const jsBox = jsResolver._lookupSideEntry(node('box')).computedBox;
     const kernelBox = facade.getComputedBox(node('box'));
     assert.equal(kernelBox.relevant, true);
-    for (const key of [
-      'objectFit', 'objectPosition', 'clipPath', 'filter', 'backdropFilter',
-      'fontVariantNumeric', 'fontStyle', 'whiteSpace', 'wordBreak', 'overflowWrap',
-      'transformOrigin', 'textStroke', 'textFillColor',
-    ]) {
-      assert.deepEqual(f32Deep(kernelBox[key]), f32Deep(jsBox[key]), `box getComputedBox ${key}`);
-    }
+    assert.equal(kernelBox.objectFit, 'cover');
+    assert.equal(kernelBox.objectPosition, '25% 75%');
+    assert.deepEqual(kernelBox.clipPath, {
+      type: 'polygon',
+      fillRule: 'nonzero',
+      points: [
+        { x: { type: 'length', value: 0, unit: 'px' }, y: { type: 'length', value: 0, unit: 'px' } },
+        { x: { type: 'length', value: 100, unit: '%' }, y: { type: 'length', value: 0, unit: 'px' } },
+        { x: { type: 'length', value: 100, unit: '%' }, y: { type: 'length', value: 50, unit: '%' } },
+        { x: { type: 'length', value: 0, unit: 'px' }, y: { type: 'length', value: 100, unit: '%' } },
+      ],
+    });
+    assert.equal(kernelBox.filter.length, 2);
+    assert.deepEqual(kernelBox.filter[0], { type: 'blur', value: 2 });
+    assert.equal(kernelBox.filter[1].type, 'brightness');
+    assert.ok(Math.abs(kernelBox.filter[1].value - 1.2) <= 1e-6, 'brightness(120%) = 1.2');
+    assert.deepEqual(kernelBox.backdropFilter, [{ type: 'blur', value: 4 }]);
+    assert.deepEqual(kernelBox.fontVariantNumeric, ['tabular-nums']);
+    assert.equal(kernelBox.fontStyle, 'italic');
+    assert.equal(kernelBox.whiteSpace, 'nowrap');
+    assert.equal(kernelBox.wordBreak, 'break-all');
+    assert.equal(kernelBox.overflowWrap, 'anywhere');
+    assert.deepEqual(kernelBox.transformOrigin, { x: '25%', y: '75%', z: null });
+    assert.deepEqual(kernelBox.textStroke, { width: 1, color: { r: 1, g: 0, b: 0, a: 1 } });
+    assert.equal(kernelBox.textFillColor, null);
     assert.deepEqual(kernelBox.boxShadow, []);
     assert.deepEqual(kernelBox.textShadow, []);
     assert.equal(kernelBox.backgroundLayers, null);
     assert.equal('animation' in kernelBox, false, 'computedBox animation shorthand has no kernel slot');
     assert.equal('backgroundClip' in kernelBox, false, 'computedBox backgroundClip has no kernel slot');
-    const jsPlain = jsResolver._lookupSideEntry(node('plain')).computedBox;
     const kernelPlain = facade.getComputedBox(node('plain'));
     assert.equal(kernelPlain.relevant, false);
-    assert.equal(kernelPlain.objectFit, jsPlain.objectFit);
-    assert.equal(kernelPlain.objectPosition, jsPlain.objectPosition);
-    assert.deepEqual(kernelPlain.filter, jsPlain.filter);
+    assert.equal(kernelPlain.objectFit, 'fill');
+    assert.equal(kernelPlain.objectPosition, '50% 50%');
+    assert.deepEqual(kernelPlain.filter, []);
     assert.equal(kernelPlain.textStroke, null);
     assert.equal(kernelPlain.textFillColor, null);
   }

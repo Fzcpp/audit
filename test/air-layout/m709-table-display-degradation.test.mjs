@@ -3,12 +3,12 @@
 // table boxes dispatch to layoutTable (see m868-table-layout.test.mjs for the
 // table geometry pins). Orphan table-internal boxes outside a table keep the
 // documented BLOCK-flow degradation pinned here against explicit
-// display:block geometry, plus the resolver -> layout lockstep for HTML
+// display:block geometry, plus the style-kernel -> layout lockstep for HTML
 // table markup (which now lays out as a real table).
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { StyleResolver } from '../../src/air-style/resolver.mjs';
+import { createKernelTestHarness } from '../air-style/helpers/kernel-test-harness.mjs';
 import { DISPLAY } from '../../src/air-contracts/style-contract.mjs';
 import { createLayoutEngine } from '../../src/air-layout/engine.mjs';
 import { normalizeStyle } from '../../src/air-runtime/render-plan-style.mjs';
@@ -34,17 +34,26 @@ function rectOf(res, node) {
   return box ? [box.x, box.y, box.w, box.h] : null;
 }
 
+const rowCache = new Map();
+
 function v2RowForStyle(styleSpec) {
   const declarations = {};
   for (const [prop, value] of Object.entries(styleSpec)) {
     const cssName = prop.replace(/[A-Z]/g, (c) => `-${c.toLowerCase()}`);
     declarations[cssName] = typeof value === 'number' && prop !== 'lineHeight' ? `${value}px` : String(value);
   }
-  const resolver = new StyleResolver();
-  resolver.setRules([{ selector: 'div', declarations }]);
-  const dummy = { nodeType: 1, tagName: 'DIV', className: '', childNodes: [], attributes: {}, style: {} };
-  resolver.resolveTree(dummy, { viewport: VP });
-  return resolver.getStyleRecordV2(dummy);
+  const cacheKey = JSON.stringify(declarations);
+  if (rowCache.has(cacheKey)) return rowCache.get(cacheKey);
+  const harness = createKernelTestHarness([{ selector: 'div', declarations }]);
+  try {
+    const dummy = { nodeType: 1, tagName: 'DIV', className: '', childNodes: [], attributes: {}, style: {} };
+    harness.resolveTree(dummy, { viewport: VP });
+    const row = harness.getStyleRecordV2(dummy);
+    rowCache.set(cacheKey, row);
+    return row;
+  } finally {
+    harness.dispose();
+  }
 }
 
 function layoutWithV2(root, options = {}) {
@@ -100,14 +109,17 @@ test('M868 orphan table display ignores grid props and never calls options.getGr
   assert.deepEqual(rectOf(res, after), [0, 20, 40, 5]);
 });
 
-test('M709 resolver keeps table-cell enum in v2 style rows while orphan layout stacks as blocks', () => {
-  const resolver = new StyleResolver();
-  resolver.setRules([{ selector: '.t', declarations: { display: 'table-cell' } }]);
-  const node = { nodeId: 1, nodeType: 1, tagName: 'DIV', parentNode: null, childNodes: [], className: 't', attributes: {}, style: {} };
-  resolver.resolveTree(node, { viewport: VP });
-  const row = resolver.getStyleRecordV2(node);
-  assert.equal(
-    normalizeStyle(null, null, null, { words: row, tables: resolver.getStyleRecordV2SideTables() }).display,
-    DISPLAY.TABLE_CELL,
-  );
+test('M709 kernel keeps table-cell enum in v2 style rows while orphan layout stacks as blocks', () => {
+  const harness = createKernelTestHarness([{ selector: '.t', declarations: { display: 'table-cell' } }]);
+  try {
+    const node = { nodeId: 1, nodeType: 1, tagName: 'DIV', parentNode: null, childNodes: [], className: 't', attributes: {}, style: {} };
+    harness.resolveTree(node, { viewport: VP });
+    const row = harness.getStyleRecordV2(node);
+    assert.equal(
+      normalizeStyle(null, null, null, { words: row, tables: harness.getStyleRecordV2SideTables() }).display,
+      DISPLAY.TABLE_CELL,
+    );
+  } finally {
+    harness.dispose();
+  }
 });
