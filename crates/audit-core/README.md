@@ -207,14 +207,15 @@ slice into one exact profile — the only committed unified core artifact:
   `air_style_value_abi_version`, `air_style_inline_abi_version`,
   `air_svg_query_abi_version` = 1; `sticky-v1` has no version export).
 - The 128 aggregated v5 exports: 5 layout text-layout + 4 layout sticky-v1
-  + 1 layout math-expr-v1, 8 style selector-parse + 5 style selector-query +
-  11 style values-parse + 9 style values-parse-ext + 24 M142 VALABI value
-  exports + 11 style inline-parse + 3 style
-  inline-parse-ext + 2 style clip-geometry-box refbox map exports (folded
-  under `CAP_STYLE`, no new capability bit; M545 moved the
-  `#[no_mangle]` test probe `air_style_clip_parse_box_kind` behind its own
-  `clip-parse-box-probe` feature, so the probe is NOT compiled into the
-  core), 28 render-plan (4 S2f + 3 S2i Stage B + 2 GEOM-1
+  + 1 layout math-expr-v1 + 8 style computed-extras (SCX1/SCR1, folded
+  under `CAP_STYLE`, no new capability bit) + 8 style selector-parse +
+  5 style selector-query + 11 style values-parse + 9 style
+  values-parse-ext + 24 M142 VALABI value exports + 11 style
+  inline-parse + 3 style inline-parse-ext + 2 style clip-geometry-box
+  refbox map exports (folded under `CAP_STYLE`, no new capability bit;
+  M545 moved the `#[no_mangle]` test probe `air_style_clip_parse_box_kind`
+  behind its own `clip-parse-box-probe` feature, so the probe is NOT
+  compiled into the core), 28 render-plan (4 S2f + 3 S2i Stage B + 2 GEOM-1
   clip + 3 COMP-1 filter-matrix + 3 GEOM-2 bg-geometry + 3 COMP-1a
   filter-step-matrix + 3 COMP-1b bg-conic + 7 COMP-1d group-bounds), 6 SVG
   query and 3 font atlas-plan.
