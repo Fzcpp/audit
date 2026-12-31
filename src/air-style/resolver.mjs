@@ -380,6 +380,8 @@ import {
   parseLengthMemo,
   cleanMatrix,
 } from './transform-percent.mjs';
+import { multiplyMatrices } from '../air-contracts/transform-parse.mjs';
+import { parseTransformOrigin } from './transform-origin.mjs';
 
 export { resolveClipPath };
 export { matchesMedia };
@@ -1484,138 +1486,9 @@ function identityMatrix() {
   return [1, 0, 0, 1, 0, 0];
 }
 
-/**
- * Multiply two 2D affine matrices `[a, b, c, d, tx, ty]` (m1 applied after m2).
- * @param {number[]} m1
- * @param {number[]} m2
- * @returns {number[]}
- */
-export function multiplyMatrices(m1, m2) {
-  const a = m1[0] * m2[0] + m1[2] * m2[1];
-  const b = m1[1] * m2[0] + m1[3] * m2[1];
-  const c = m1[0] * m2[2] + m1[2] * m2[3];
-  const d = m1[1] * m2[2] + m1[3] * m2[3];
-  const tx = m1[0] * m2[4] + m1[2] * m2[5] + m1[4];
-  const ty = m1[1] * m2[4] + m1[3] * m2[5] + m1[5];
-  return [a, b, c, d, tx, ty];
-}
+export { multiplyMatrices } from '../air-contracts/transform-parse.mjs';
 
-/**
- * Parse a CSS `transform-origin` value into a normalized `{ x, y, z }`
- * record of verbatim length tokens (`z` is null when no third value is
- * present). Keywords map to percentages (`left`/`top` -> `0%`,
- * `center` -> `50%`, `right`/`bottom` -> `100%`); a lone horizontal keyword
- * or length centers the y axis, a lone `top`/`bottom` centers the x axis.
- * Length tokens accept px/em/rem/%/vw/vh and `calc()`/`clamp()`/`min()`/
- * `max()` expressions containing only those units (a bare number must be
- * `0`). More than three tokens, conflicting same-axis keywords, angle
- * tokens and unknown keywords return null. Callers resolve the tokens
- * against a concrete box (see air-input `resolveTransformOrigin`).
- *
- * @param {string} text
- * @returns {{x:string, y:string, z:string|null}|null}
- */
-export function parseTransformOrigin(text) {
-  if (typeof text !== 'string') return null;
-  const s = text.trim();
-  if (!s) return null;
-  const tokens = splitValueTokens(s);
-  if (tokens.length === 0 || tokens.length > 3) return null;
-  const keywordAxis = (tok) => {
-    const low = tok.toLowerCase();
-    if (low === 'left' || low === 'right') return 'x';
-    if (low === 'top' || low === 'bottom') return 'y';
-    return null;
-  };
-  const keywordValue = (tok) => {
-    const low = tok.toLowerCase();
-    if (low === 'left' || low === 'top') return '0%';
-    if (low === 'center') return '50%';
-    if (low === 'right' || low === 'bottom') return '100%';
-    return null;
-  };
-  const hasSpacedCalcOps = (tok) => {
-    let depth = 0;
-    for (let i = 0; i < tok.length; i += 1) {
-      const ch = tok[i];
-      if (ch === '(') depth += 1;
-      else if (ch === ')') depth = Math.max(0, depth - 1);
-      else if (depth >= 1 && (ch === '+' || ch === '-')) {
-        let prevIdx = i - 1;
-        while (prevIdx >= 0 && /\s/.test(tok[prevIdx])) prevIdx -= 1;
-        if (prevIdx < 0) continue;
-        const prevChar = tok[prevIdx];
-        if (prevChar === '(' || prevChar === ',' || prevChar === '+' || prevChar === '-' || prevChar === '*' || prevChar === '/') continue;
-        if ((prevChar === 'e' || prevChar === 'E') && prevIdx >= 1 && /[0-9.]/.test(tok[prevIdx - 1])) continue;
-        if (!/\s/.test(tok[i - 1] || '') || !/\s/.test(tok[i + 1] || '')) return false;
-      }
-    }
-    return true;
-  };
-  const isLengthToken = (tok) => {
-    const len = parseLengthMemo(tok);
-    if (!len) return false;
-    if (len.unit === 'px' || len.unit === 'em' || len.unit === 'rem' || len.unit === '%' || len.unit === 'vw' || len.unit === 'vh') return true;
-    if (len.unit === 'calc') return hasSpacedCalcOps(tok) && checkMathExpressionValid(len.expression);
-    return false;
-  };
-  const classify = (tok) => {
-    const kw = keywordValue(tok);
-    if (kw !== null) return { kind: 'keyword', axis: keywordAxis(tok), value: kw };
-    if (isLengthToken(tok)) return { kind: 'length', axis: null, value: tok };
-    return null;
-  };
-  const parsed = tokens.map(classify);
-  if (parsed.some((p) => p === null)) return null;
-  let x = null;
-  let y = null;
-  let z = null;
-  if (tokens.length === 1) {
-    const only = parsed[0];
-    if (only.kind === 'keyword' && only.axis === 'y') {
-      x = '50%';
-      y = only.value;
-    } else if (only.kind === 'keyword') {
-      x = only.value;
-      y = '50%';
-    } else {
-      x = only.value;
-      y = '50%';
-    }
-  } else {
-    const positional = parsed.slice(0, 2);
-    const firstAxis = positional[0].axis;
-    const secondAxis = positional[1].axis;
-    if (firstAxis === 'y' && secondAxis !== 'y') {
-      y = positional[0].value;
-      x = positional[1].value;
-    } else if (secondAxis === 'x' && firstAxis !== 'x') {
-      x = positional[1].value;
-      y = positional[0].value;
-    } else {
-      const axes = positional.map((p) => p.axis);
-      if (axes[0] && axes[1] && axes[0] === axes[1]) return null;
-      if (axes[0] === 'y' || axes[1] === 'x') return null;
-      x = positional[0].value;
-      y = positional[1].value;
-    }
-    if (tokens.length === 3) {
-      if (parsed[2].kind !== 'length') return null;
-      z = parsed[2].value;
-    }
-  }
-  return { x, y, z };
-}
-
-function checkMathExpressionValid(expression) {
-  const res = evaluateCalc(expression, {
-    parentFontSize: 0,
-    rootFontSize: 0,
-    viewport: { width: 0, height: 0 },
-    percentBase: 0,
-  });
-  return !!(res && Number.isFinite(res.value));
-}
+export { parseTransformOrigin } from './transform-origin.mjs';
 
 /**
  * Parse a CSS transform list into a 2D affine matrix `[a, b, c, d, tx, ty]`.

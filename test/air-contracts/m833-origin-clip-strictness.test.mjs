@@ -33,7 +33,13 @@ import {
   validateTransformOriginRecord,
 } from '../../src/air-contracts/side-records.mjs';
 import { attachResolvedClipPath, resolveClipPathForBox } from '../../src/air-assembly/clip-path.mjs';
-import { parseTransformOrigin, StyleResolver } from '../../src/air-style/resolver.mjs';
+import { parseTransformOrigin } from '../../src/air-style/transform-origin.mjs';
+import { StyleResolver } from '../../src/air-style/resolver.mjs';
+import { multiplyMatrices as leafMultiplyMatrices } from '../../src/air-contracts/transform-parse.mjs';
+import {
+  multiplyMatrices as resolverMultiplyMatrices,
+  parseTransformOrigin as resolverParseTransformOrigin,
+} from '../../src/air-style/resolver.mjs';
 import { parseClipPath } from '../../src/air-style/values.mjs';
 import { normalizeBoxExtras, normalizeTransformOriginRecord } from '../../src/air-runtime/render-plan-style.mjs';
 import { doc, el } from '../air-style/helpers.mjs';
@@ -248,4 +254,21 @@ test('M833 over-inset resolved rects (negative w/h) stay legal; finite-number ru
   // non-finite / missing rect components still reject
   assert.equal(validateResolvedClipPathRecord({ type: 'inset', rect: { x: 0, y: 0, w: NaN, h: 10 }, round: null }).ok, false);
   assert.equal(validateResolvedClipPathRecord({ type: 'inset', rect: { x: 0, y: 0, h: 10 }, round: null }).ok, false);
+});
+
+test('M133 leaves are single canonical exports re-exported by resolver; multiplyMatrices math is exact', () => {
+  assert.equal(resolverParseTransformOrigin, parseTransformOrigin, 'resolver re-exports the transform-origin leaf function');
+  assert.equal(resolverMultiplyMatrices, leafMultiplyMatrices, 'resolver re-exports the transform-parse leaf multiplyMatrices');
+  assert.equal(typeof leafMultiplyMatrices, 'function');
+
+  // Affine composition: m1 applied after m2. rotate(90deg) * translate(10, 20):
+  // a=0,b=1,c=-1,d=0; tx = 0*10 + -1*20 + 0 = -20; ty = 1*10 + 0*20 + 0 = 10.
+  assert.deepEqual(leafMultiplyMatrices([0, 1, -1, 0, 0, 0], [1, 0, 0, 1, 10, 20]), [0, 1, -1, 0, -20, 10]);
+  // Identity is the unit: both orders return the other matrix's components.
+  assert.deepEqual(leafMultiplyMatrices([1, 0, 0, 1, 0, 0], [2, 3, 4, 5, 6, 7]), [2, 3, 4, 5, 6, 7]);
+  assert.deepEqual(leafMultiplyMatrices([2, 3, 4, 5, 6, 7], [1, 0, 0, 1, 0, 0]), [2, 3, 4, 5, 6, 7]);
+  // Full expansion: a = a1*a2 + c1*b2, b = b1*a2 + d1*b2, c = a1*c2 + c1*d2,
+  // d = b1*c2 + d1*d2, tx = a1*tx2 + c1*ty2 + tx1, ty = b1*tx2 + d1*ty2 + ty1.
+  assert.deepEqual(leafMultiplyMatrices([2, 0.5, -0.5, 2, 10, -20], [1, 0, 0, 1, 30, 40]), [2, 0.5, -0.5, 2, 50, 75]);
+  assert.deepEqual(leafMultiplyMatrices([1, 2, 3, 4, 5, 6], [7, 8, 9, 10, 11, 12]), [31, 46, 39, 58, 52, 76]);
 });
