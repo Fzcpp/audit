@@ -330,10 +330,17 @@ function readKeys(source, keys) {
 function isArrayBufferLike(value) {
   if (!value || typeof value !== 'object') return false;
   try {
-    if (value instanceof ArrayBuffer) return true;
-    if (typeof SharedArrayBuffer !== 'undefined' && value instanceof SharedArrayBuffer) return true;
     const tag = Object.prototype.toString.call(value);
-    return tag === '[object ArrayBuffer]' || tag === '[object SharedArrayBuffer]';
+    let proto = null;
+    if (tag === '[object ArrayBuffer]') proto = ArrayBuffer.prototype;
+    else if (tag === '[object SharedArrayBuffer]') {
+      if (typeof SharedArrayBuffer === 'undefined') return false;
+      proto = SharedArrayBuffer.prototype;
+    } else return false;
+    const desc = Object.getOwnPropertyDescriptor(proto, 'byteLength');
+    if (!desc || typeof desc.get !== 'function') return false;
+    const length = desc.get.call(value);
+    return typeof length === 'number' && Number.isFinite(length) && length >= 0;
   } catch {
     return false;
   }
